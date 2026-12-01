@@ -41,7 +41,7 @@ The BlogInputForm SHALL call `submitJob(blogUrl)` to initiate photo extraction a
 | --- | --- |
 | Network error | `errorNetworkError` in the current locale |
 | Request timeout | `errorTimeout` in the current locale |
-| HTTP 503 after retries, no `error` string | `errorServerUnavailable` in the current locale |
+| HTTP 503 with no `error` string, after any retries the request is allowed | `errorServerUnavailable` in the current locale |
 | HTTP 500 without job status or `error` string | `errorServerError` in the current locale |
 | HTTP 404 with non-JSON body | `errorGeneric` in the current locale |
 | HTTP 400 with `{"error":"請貼上單篇 Naver 部落格文章的網址。"}` | `請貼上單篇 Naver 部落格文章的網址。` |

@@ -59,7 +59,7 @@ export class ApiError extends Error {
 
   /**
    * 是否為暫時性的伺服器錯誤（HTTP 502、503、504）。
-   * 503 對任何請求都會自動重試；502、504 只對帶 Idempotency-Key 或唯讀的請求自動重試。
+   * 只有帶 Idempotency-Key 或唯讀的請求遇到這類錯誤才會自動重試，其他請求只送一次。
    */
   get isRetryable(): boolean {
     return (
@@ -117,8 +117,9 @@ export async function apiPost<T>(
   new Headers(options?.headers).forEach((value, name) => {
     headers.set(name, value);
   });
-  // 網路錯誤、逾時、HTTP 502 與 504 時，無法確定後端有沒有處理請求，重送可能造成重複建立任務或打包：
-  // 502 可能是 Lambda 已經執行完才回了格式錯誤的回應，504 是 API Gateway 等不到 Lambda 回應就先逾時。
+  // 網路錯誤、逾時、HTTP 502、503 與 504 時，無法確定後端有沒有處理請求，重送可能造成重複建立任務或打包：
+  // 502 可能是 Lambda 已經執行完才回了格式錯誤的回應，504 是 API Gateway 等不到 Lambda 回應就先逾時，
+  // HTTP API 在整合逾時時也可能回 503。
   // 只有兩種請求重送才安全：帶 Idempotency-Key 的請求（後端用同一把鍵去重），
   // 以及呼叫端標示為唯讀的請求（重送不會改變伺服器狀態，例如查詢進度）。
   // 帶鍵的請求直接依標頭判斷，不另設開關：
@@ -167,7 +168,7 @@ export async function apiPost<T>(
     // 已取得回應，逾時計時器不再需要；在這之後的任何例外都不會經過上面的 catch
     clearTimeout(timeoutId);
 
-    // 以下是取得回應後的處理：除了 502、503、504 會依下方規則重試之外，
+    // 以下是取得回應後的處理：除了 502、503、504 對帶鍵或唯讀的請求會重試之外，
     // 其餘例外（含 TypeError）一律原樣往外丟，不包成 network 類型，也不重送請求
     if (!response.ok) {
       const statusCode = response.status;
@@ -178,10 +179,9 @@ export async function apiPost<T>(
 
       if (statusCode === 502 || statusCode === 503 || statusCode === 504) {
         lastError = buildHttpError(statusCode, serverMessage);
-        // 503 代表服務暫時無法接受請求、請求沒有被處理，任何請求都可以安全重送；
-        // 502、504 時後端可能已經處理了請求，只有帶鍵或唯讀的請求才重送，其他請求只送一次
-        const canRetry = statusCode === 503 || retryWhenOutcomeUncertain;
-        if (canRetry && attempt < MAX_RETRIES - 1) {
+        // 502、503、504 時後端都可能已經處理了請求（HTTP API 的整合逾時也可能以 503 回報），
+        // 只有帶鍵或唯讀的請求才重送，其他請求只送一次，避免重複建立任務或打包
+        if (retryWhenOutcomeUncertain && attempt < MAX_RETRIES - 1) {
           await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt));
           continue;
         }

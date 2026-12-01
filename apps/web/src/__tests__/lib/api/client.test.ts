@@ -358,7 +358,7 @@ describe("apiPost", () => {
     expect((emptyBody as ApiError).statusCode).toBe(404);
   });
 
-  it("still retries a 503 that carries an error message and uses it after the last retry fails", async () => {
+  it("唯讀請求遇到帶 error 訊息的 503 仍會重試，用完次數後保留該訊息", async () => {
     vi.useFakeTimers();
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() =>
       Promise.resolve(
@@ -368,7 +368,10 @@ describe("apiPost", () => {
       ),
     );
 
-    const failurePromise = apiPost("/api/test", {}).catch((e: unknown) => e);
+    // 503 只對帶鍵或唯讀的請求重送，所以以唯讀請求驗證重試
+    const failurePromise = apiPost("/api/test", {}, { readOnly: true }).catch(
+      (e: unknown) => e,
+    );
     await vi.advanceTimersByTimeAsync(3000);
     const failure = await failurePromise;
 
@@ -382,7 +385,7 @@ describe("apiPost", () => {
   });
 
   // spectra-scenario: web-app-foundation / Retry on 503 with exponential backoff
-  it("503 連續失敗兩次後，分別等 1 秒與 2 秒再重試，第三次成功就回傳結果", async () => {
+  it("唯讀請求遇到 503 連續失敗兩次後，分別等 1 秒與 2 秒再重試，第三次成功就回傳結果", async () => {
     vi.useFakeTimers();
     const startedAt = Date.now();
     // 每次 fetch 被呼叫時，距離起點經過的毫秒數
@@ -399,7 +402,12 @@ describe("apiPost", () => {
       return Promise.resolve(responses[callTimes.length - 1]);
     });
 
-    const resultPromise = apiPost<{ ok: boolean }>("/api/test", {});
+    // 503 只對帶鍵或唯讀的請求重送，所以以唯讀請求驗證退避時間
+    const resultPromise = apiPost<{ ok: boolean }>(
+      "/api/test",
+      {},
+      { readOnly: true },
+    );
     await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS + SECOND_BACKOFF_MS);
 
     await expect(resultPromise).resolves.toEqual({ ok: true });
@@ -452,6 +460,16 @@ describe("apiPost", () => {
       label: "Python 提交遇到 502",
       status: 502,
       send: (): Promise<unknown> => submitJob(ARTICLE_URL),
+    },
+    {
+      label: "Python 提交遇到 503",
+      status: 503,
+      send: (): Promise<unknown> => submitJob(ARTICLE_URL),
+    },
+    {
+      label: "打包請求遇到 503",
+      status: 503,
+      send: (): Promise<unknown> => requestPackage("job-1", [0, 2]),
     },
   ])(
     "$label：沒有鍵也不是唯讀，只送出一次就丟出帶狀態碼的 ApiError",
@@ -899,10 +917,10 @@ const FAILURE_CASES: FailureCase[] = [
     translationKey: "errorTimeout",
   },
   {
-    name: "HTTP 503 重試後仍失敗且沒有 error 字串：顯示 errorServerUnavailable",
+    name: "HTTP 503 且沒有 error 字串：顯示 errorServerUnavailable",
     respond: () => Promise.resolve(new Response("", { status: 503 })),
-    // 退避 1 秒 + 2 秒，共 3 次請求
-    advanceMs: 3000,
+    // 提交沒有 Idempotency-Key，遇到 503 只送一次，不需要等待退避
+    advanceMs: 0,
     expectedError: { type: "serverUnavailable" },
     translationKey: "errorServerUnavailable",
   },

@@ -29,7 +29,15 @@ PR #39 第三輪 LKAIKit 審查（commit `0ba0521`）指出 client 對 502、504
 
 - [x] 4.1 落實「502、504 只重送帶鍵或唯讀的請求」，涵蓋 API client with timeout, retry, and dual-layer JSON parsing。Luna 可修改 `apps/web/src/lib/api/client.ts` 與 `apps/web/src/__tests__/lib/api/client.test.ts`。完成後：`apiPost` 收到 502 或 504 時，只在請求帶 `Idempotency-Key` 或標為唯讀時依既有次數與退避重送，其他請求立即拋出 `ApiError`（失敗類型 `serverUnavailable`、帶 HTTP 狀態碼與後端說明）且只送出一次；503 維持對所有請求重送。既有測試「502 連續失敗三次後丟出 ApiError」目前以沒有鍵的 `apiPost` 呼叫，改為唯讀或帶鍵的請求並保留情境註記；新測試驗證沒有鍵也不是唯讀的請求遇到 504（以及 502）只送出一次並拋出帶狀態碼的 `ApiError`，且沒有鍵的請求遇到 503 仍重送。測試涵蓋規格情境「Exhaust retries on persistent 502」「Send an unkeyed submission once on 504」。主對話執行 `pnpm test`、`pnpm format:check` 與 `tsc -b`。
 - [x] 4.2 [after: 4.1] 主對話跑完整檢查。完成後：`spectra coverage` 沒有缺少測試的情境（含「Send an unkeyed submission once on 504」）；Go（`go test -race`）、Python（單元測試、`ruff`）、Web（`pnpm test`、`pnpm format:check`、旗標關閉與開啟的建置）與 `actionlint` 全部通過；結果寫回驗收紀錄。
-- [ ] 4.3 [after: 4.2] 主對話把修正 commit 到 `features/add-go-agent-photo-parser` 並 push 到 PR #39。完成後：推送前確認差異不含帳號 ID、ARN、測試 API 網址或 token；PR #39 的 Web CI、Backend CI、Backend Go CI 與 LKAIKit Review 檢查都通過；LKAIKit 對 `apps/web/src/lib/api/client.ts` 這則意見的追蹤結果寫回驗收紀錄。
+- [x] 4.3 [after: 4.2] 主對話把修正 commit 到 `features/add-go-agent-photo-parser` 並 push 到 PR #39。完成後：推送前確認差異不含帳號 ID、ARN、測試 API 網址或 token；PR #39 的 Web CI、Backend CI、Backend Go CI 與 LKAIKit Review 檢查都通過；LKAIKit 對 `apps/web/src/lib/api/client.ts` 這則意見的追蹤結果寫回驗收紀錄。
+
+## 5. 第四輪審查修正
+
+PR #39 第四輪 LKAIKit 審查（commit `be842de`）質疑 4.1 保留「503 對所有請求重送」的前提；查證後使用者決定 503 也比照 502、504，只重送帶鍵或唯讀的請求（proposal 第 12 項、design「502、503、504 只重送帶鍵或唯讀的請求」）。4.1 的勾選與檔案追蹤保留原狀，由 5.1 補正。版號不提升。
+
+- [x] 5.1 補正 4.1，涵蓋 API client with timeout, retry, and dual-layer JSON parsing 與 Fetch photos with three-phase progress。主對話可修改 `apps/web/src/lib/api/client.ts` 與 `apps/web/src/__tests__/lib/api/client.test.ts`。完成後：`apiPost` 收到 502、503、504 時一律只在請求帶 `Idempotency-Key` 或標為唯讀時重送，其他請求只送出一次並拋出帶狀態碼的 `ApiError`。目前以沒有鍵的 `apiPost` 驗證 503 重送的兩個測試（「503 連續失敗兩次後重試」與「帶 error 訊息的 503 仍重試」）改為唯讀請求並保留情境註記；「沒有鍵也不是唯讀只送出一次」的測試加入 503 案例；store 失敗案例表中「HTTP 503 重試後仍失敗」的案例改名為不暗示重試、等待時間改為不需退避，仍斷言顯示 `errorServerUnavailable`。新測試先在 4.1 版本的 `client.ts` 上確認 503 案例失敗。測試涵蓋規格情境「Retry on 503 with exponential backoff」「Send an unkeyed submission once on 504」。主對話執行 `pnpm test`、`pnpm format:check` 與 `tsc -b`。
+- [x] 5.2 [after: 5.1] 主對話跑完整檢查。完成後：`spectra coverage` 沒有缺少測試的情境；Go（`go test -race`）、Python（單元測試、`ruff`）、Web（`pnpm test`、`pnpm format:check`、旗標關閉與開啟的建置）與 `actionlint` 全部通過；結果寫回驗收紀錄。
+- [ ] 5.3 [after: 5.2] 主對話把修正 commit 到 `features/add-go-agent-photo-parser` 並 push 到 PR #39。完成後：推送前確認差異不含帳號 ID、ARN、測試 API 網址或 token；PR #39 的 Web CI、Backend CI、Backend Go CI 與 LKAIKit Review 檢查都通過；LKAIKit 對 503 前提這則意見的追蹤結果寫回驗收紀錄。
 
 ## 主對話驗證紀錄
 
@@ -71,4 +79,18 @@ PR #39 第三輪 LKAIKit 審查（commit `0ba0521`）指出 client 對 502、504
 - 既有測試「502 連續失敗三次」改以唯讀請求驗證；既有「503 連續失敗兩次後重試」以沒有鍵的請求驗證，確認 503 仍對所有請求重送；帶鍵的 AI 提交遇到 504 仍重送的既有測試維持通過。
 - 情境對應測試：`spectra coverage` 共 50 個情境全部有標註測試、沒有缺少；「Send an unkeyed submission once on 504」對應 `apps/web/src/__tests__/lib/api/client.test.ts` 的 3 個案例，斷言只送出一次並拋出帶狀態碼、失敗類型 `serverUnavailable` 與後端說明的 `ApiError`。
 - Web：27 個測試檔、242 項測試通過；`pnpm format:check`、`tsc -b` 通過；旗標關閉與開啟的建置都成功。
+- Go：`gofmt`、`go vet ./...`、`go test -race -count=1 ./...` 通過。Python：38 項單元測試、`ruff check`、`ruff format --check` 通過。`actionlint`：`web-ci.yml` 沒有訊息。
+
+### 4.3 commit 與 PR #39 CI（2026-12-01）
+
+- commit `be842de`（`fix(web): 502、504 只重送帶鍵或唯讀的請求`）推送到 `features/add-go-agent-photo-parser`；推送前確認差異不含帳號 ID、ARN、測試 API 網址或 token。
+- PR #39 檢查：Build, Test & Format、Lint & Format Check、Python Unit Tests、Format, Vet & Test、LKAIKit Review 全部通過；Auto-fix Formatting (PR only) 為 skipping。
+- LKAIKit 第四輪追蹤：`apps/web/src/lib/api/client.ts` 這則確認已修正並收掉；未收掉的仍是主規格情境位置（待封存）、`boto3` 版本下限與測試 API 節流（使用者決定不在本變更處理）。另提出 1 則新的 🟡：design 中「503 代表請求沒被處理」的前提未經證實，API Gateway HTTP API 在整合逾時時可能回 503；主對話查證 AWS 文件沒有明說 HTTP API 逾時的狀態碼，Serverless Framework 文件則提醒 HTTP API 可能以 503 回報已成功執行的 Lambda，交由使用者決定。
+
+### 5.1～5.2 第四輪修正與完整檢查（2026-12-01）
+
+- 測試先在 4.1 版本的 `client.ts` 上執行：「Python 提交遇到 503」「打包請求遇到 503」送出 3 次而失敗，store 的「HTTP 503 且沒有 error 字串」案例因等待退避逾時失敗，其餘 55 項通過；修改後全部通過。
+- 兩個 503 重送測試改以唯讀請求驗證並保留「Retry on 503 with exponential backoff」註記；「沒有鍵也不是唯讀只送出一次」的測試涵蓋 Python 提交與打包請求遇到 502、503、504。
+- 情境對應測試：`spectra coverage` 共 50 個情境全部有標註測試、沒有缺少。
+- Web：27 個測試檔、244 項測試通過；`pnpm format:check`、`tsc -b` 通過；旗標關閉與開啟的建置都成功。
 - Go：`gofmt`、`go vet ./...`、`go test -race -count=1 ./...` 通過。Python：38 項單元測試、`ruff check`、`ruff format --check` 通過。`actionlint`：`web-ci.yml` 沒有訊息。
