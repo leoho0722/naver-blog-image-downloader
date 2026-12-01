@@ -548,76 +548,35 @@ The Go worker SHALL emit one structured log record for each model call and one s
 - **WHEN** the worker publishes the job
 - **THEN** that model-call record reports 2 HTTP attempts
 
+#### Scenario: Fail fast when the secret cannot be accessed
+
+- **GIVEN** a processing job and a worker whose secret read was rejected with access denied
+- **WHEN** the worker receives the job's background event after the cooldown period
+- **THEN** it persists the job as `failed` with a permanent configuration category and does not read the secret again
+
 
 <!-- @trace
-source: add-go-agent-photo-parser
+source: fix-ai-parser-pr-review-findings
 updated: 2026-12-01
 code:
-  - .devcontainer/devcontainer.json
-  - .github/workflows/backend-ci.yml
-  - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
-  - README.md
-  - apps/backend-go/Dockerfile
   - apps/backend-go/README.md
-  - apps/backend-go/candidates.go
-  - apps/backend-go/go.mod
-  - apps/backend-go/go.sum
-  - apps/backend-go/job_store.go
-  - apps/backend-go/main.go
-  - apps/backend-go/observability.go
-  - apps/backend-go/parser.go
-  - apps/backend-go/secret.go
   - apps/backend-go/submit.go
-  - apps/backend-go/testdata/naver_smarteditor_mobile.html
   - apps/backend-go/worker.go
-  - apps/backend/pyproject.toml
-  - apps/backend/src/job_store/base.py
-  - apps/backend/src/job_store/job.py
   - apps/backend/src/routes/photos.py
-  - apps/web/.env.example
   - apps/web/.npmrc
-  - apps/web/leokit-scope-plugin.ts
-  - apps/web/package.json
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
-  - apps/web/src/components/blog-input/leokit-blog-controls.css
-  - apps/web/src/components/download/DownloadProgress.tsx
   - apps/web/src/lib/api/client.ts
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/api/types.ts
   - apps/web/src/lib/stores/use-blog-input-store.ts
   - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/src/vite-env.d.ts
-  - apps/web/vite.config.ts
-  - infra/README.md
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
 tests:
-  - apps/backend-go/candidates_test.go
-  - apps/backend-go/infra_contract_test.go
-  - apps/backend-go/job_state_test.go
   - apps/backend-go/observability_test.go
-  - apps/backend-go/parser_test.go
-  - apps/backend-go/secret_test.go
   - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
-  - apps/backend/tests/fixtures/ai-photo-jobs.json
   - apps/backend/tests/test_ai_image_download.py
-  - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
-  - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
-  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
-  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
 -->
 
 ---
@@ -630,12 +589,6 @@ The Go backend SHALL use a job ID and S3 task document compatible with the exist
 - **GIVEN** the test AI endpoint returned a job ID
 - **WHEN** a client polls `POST /api/photos` with `action: "status"` and that job ID before and after successful extraction
 - **THEN** Python reports `processing` while the job is active and `completed` with the resulting photo list when it finishes
-
-#### Scenario: Fail fast when the secret cannot be accessed
-
-- **GIVEN** a processing job and a worker whose secret read was rejected with access denied
-- **WHEN** the worker receives the job's background event after the cooldown period
-- **THEN** it persists the job as `failed` with a permanent configuration category and does not read the secret again
 
 #### Scenario: Reject a late completion after timeout
 
@@ -673,73 +626,104 @@ The Go backend SHALL use a job ID and S3 task document compatible with the exist
 - **WHEN** a client polls its status
 - **THEN** Python returns HTTP 500 with an `error` message and no job status
 
+
 <!-- @trace
-source: add-go-agent-photo-parser
+source: fix-ai-parser-pr-review-findings
 updated: 2026-12-01
 code:
-  - .devcontainer/devcontainer.json
-  - .github/workflows/backend-ci.yml
-  - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
-  - README.md
-  - apps/backend-go/Dockerfile
   - apps/backend-go/README.md
-  - apps/backend-go/candidates.go
-  - apps/backend-go/go.mod
-  - apps/backend-go/go.sum
-  - apps/backend-go/job_store.go
-  - apps/backend-go/main.go
-  - apps/backend-go/observability.go
-  - apps/backend-go/parser.go
-  - apps/backend-go/secret.go
   - apps/backend-go/submit.go
-  - apps/backend-go/testdata/naver_smarteditor_mobile.html
   - apps/backend-go/worker.go
-  - apps/backend/pyproject.toml
-  - apps/backend/src/job_store/base.py
-  - apps/backend/src/job_store/job.py
   - apps/backend/src/routes/photos.py
-  - apps/web/.env.example
   - apps/web/.npmrc
-  - apps/web/leokit-scope-plugin.ts
-  - apps/web/package.json
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
-  - apps/web/src/components/blog-input/leokit-blog-controls.css
-  - apps/web/src/components/download/DownloadProgress.tsx
   - apps/web/src/lib/api/client.ts
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/api/types.ts
   - apps/web/src/lib/stores/use-blog-input-store.ts
   - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/src/vite-env.d.ts
-  - apps/web/vite.config.ts
-  - infra/README.md
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
 tests:
-  - apps/backend-go/candidates_test.go
-  - apps/backend-go/infra_contract_test.go
-  - apps/backend-go/job_state_test.go
   - apps/backend-go/observability_test.go
-  - apps/backend-go/parser_test.go
-  - apps/backend-go/secret_test.go
   - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
-  - apps/backend/tests/fixtures/ai-photo-jobs.json
   - apps/backend/tests/test_ai_image_download.py
-  - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
-  - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
-  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
-  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
+-->
+
+---
+### Requirement: Failed AI jobs explain the failure in plain language
+
+When extraction fails, the Go worker SHALL store a job result whose `result.errors` contains only a fixed Traditional Chinese explanation chosen by the failure category, and SHALL NOT store the text of the underlying error. The failed job result SHALL NOT keep any error or image URL that the parser returned together with the failure. The failure category SHALL be recorded in the structured log without the error text. A failure caused by the extraction deadline SHALL keep the timeout explanation.
+
+#### Scenario: Keep internal error text out of the job result
+
+- **GIVEN** a claimed job whose parser fails with an error whose text contains an internal address
+- **WHEN** the worker publishes the job as `failed`
+- **THEN** `result.errors` contains only the fixed explanation for that failure category and no part of the error text
+
+#### Scenario: Discard the partial result of a failed parse
+
+- **GIVEN** a claimed job whose parser fails and also returns an error message containing an internal address and one image URL
+- **WHEN** the worker publishes the job as `failed`
+- **THEN** `result.errors` contains only the fixed explanation for that failure category and the job result has no image URLs
+
+
+<!-- @trace
+source: fix-ai-parser-pr-review-findings
+updated: 2026-12-01
+code:
+  - .github/workflows/web-ci.yml
+  - apps/backend-go/README.md
+  - apps/backend-go/submit.go
+  - apps/backend-go/worker.go
+  - apps/backend/src/routes/photos.py
+  - apps/web/.npmrc
+  - apps/web/src/lib/api/client.ts
+  - apps/web/src/lib/api/types.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/lib/stores/use-download-store.ts
+tests:
+  - apps/backend-go/observability_test.go
+  - apps/backend-go/submit_test.go
+  - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
+-->
+
+---
+### Requirement: Resubmitting an expired unaccepted job reports the timeout
+
+When a submission reuses the `Idempotency-Key` of a `processing` AI job that has passed `expires_at` and has neither a dispatch confirmation nor a worker claim, the Go endpoint SHALL persist the job as `failed` with the timeout explanation through a conditional write and SHALL return HTTP 500 with that explanation. When the conditional write conflicts, the endpoint SHALL respond according to the job state it reads again.
+
+#### Scenario: Resubmit an expired job that was never accepted
+
+- **GIVEN** a `processing` AI job past `expires_at` without `dispatch_confirmed_at` or `worker_claimed_at`
+- **WHEN** a client resubmits the same article with the same `Idempotency-Key`
+- **THEN** the endpoint returns HTTP 500 with the timeout explanation and the stored job is `failed`
+
+<!-- @trace
+source: fix-ai-parser-pr-review-findings
+updated: 2026-12-01
+code:
+  - .github/workflows/web-ci.yml
+  - apps/backend-go/README.md
+  - apps/backend-go/submit.go
+  - apps/backend-go/worker.go
+  - apps/backend/src/routes/photos.py
+  - apps/web/.npmrc
+  - apps/web/src/lib/api/client.ts
+  - apps/web/src/lib/api/types.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/lib/stores/use-download-store.ts
+tests:
+  - apps/backend-go/observability_test.go
+  - apps/backend-go/submit_test.go
+  - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
 -->

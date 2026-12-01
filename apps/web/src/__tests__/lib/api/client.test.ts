@@ -132,6 +132,7 @@ function responseWithBrokenBody(error: Error): Response {
 
 describe("apiPost", () => {
   // spectra-scenario: web-app-foundation / Successful API call with dual-layer JSON
+  // spectra-scenario: web-unit-tests / Dual-layer JSON parsing test
   it("parses dual-layer JSON response", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response(
@@ -385,6 +386,7 @@ describe("apiPost", () => {
   });
 
   // spectra-scenario: web-app-foundation / Retry on 503 with exponential backoff
+  // spectra-scenario: web-unit-tests / API client retry test
   it("唯讀請求遇到 503 連續失敗兩次後，分別等 1 秒與 2 秒再重試，第三次成功就回傳結果", async () => {
     vi.useFakeTimers();
     const startedAt = Date.now();

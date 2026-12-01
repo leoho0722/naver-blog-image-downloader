@@ -37,7 +37,9 @@ PR #39 第四輪 LKAIKit 審查（commit `be842de`）質疑 4.1 保留「503 對
 
 - [x] 5.1 補正 4.1，涵蓋 API client with timeout, retry, and dual-layer JSON parsing 與 Fetch photos with three-phase progress。主對話可修改 `apps/web/src/lib/api/client.ts` 與 `apps/web/src/__tests__/lib/api/client.test.ts`。完成後：`apiPost` 收到 502、503、504 時一律只在請求帶 `Idempotency-Key` 或標為唯讀時重送，其他請求只送出一次並拋出帶狀態碼的 `ApiError`。目前以沒有鍵的 `apiPost` 驗證 503 重送的兩個測試（「503 連續失敗兩次後重試」與「帶 error 訊息的 503 仍重試」）改為唯讀請求並保留情境註記；「沒有鍵也不是唯讀只送出一次」的測試加入 503 案例；store 失敗案例表中「HTTP 503 重試後仍失敗」的案例改名為不暗示重試、等待時間改為不需退避，仍斷言顯示 `errorServerUnavailable`。新測試先在 4.1 版本的 `client.ts` 上確認 503 案例失敗。測試涵蓋規格情境「Retry on 503 with exponential backoff」「Send an unkeyed submission once on 504」。主對話執行 `pnpm test`、`pnpm format:check` 與 `tsc -b`。
 - [x] 5.2 [after: 5.1] 主對話跑完整檢查。完成後：`spectra coverage` 沒有缺少測試的情境；Go（`go test -race`）、Python（單元測試、`ruff`）、Web（`pnpm test`、`pnpm format:check`、旗標關閉與開啟的建置）與 `actionlint` 全部通過；結果寫回驗收紀錄。
-- [ ] 5.3 [after: 5.2] 主對話把修正 commit 到 `features/add-go-agent-photo-parser` 並 push 到 PR #39。完成後：推送前確認差異不含帳號 ID、ARN、測試 API 網址或 token；PR #39 的 Web CI、Backend CI、Backend Go CI 與 LKAIKit Review 檢查都通過；LKAIKit 對 503 前提這則意見的追蹤結果寫回驗收紀錄。
+- [x] 5.3 [after: 5.2] 主對話把修正 commit 到 `features/add-go-agent-photo-parser` 並 push 到 PR #39。完成後：推送前確認差異不含帳號 ID、ARN、測試 API 網址或 token；PR #39 的 Web CI、Backend CI、Backend Go CI 與 LKAIKit Review 檢查都通過；LKAIKit 對 503 前提這則意見的追蹤結果寫回驗收紀錄。
+
+- [x] 5.4 [after: 5.3] 主對話處理 `/spectra-verify` 的警告與規格一致性建議，涵蓋 API client unit tests with MSW。完成後：proposal 對 CI 權限的描述與 design、實作一致（可寫入的 job 以 `--ignore-scripts` 安裝）；新增 web-unit-tests 的 MODIFIED delta，情境「API client retry test」限定為唯讀或帶 `Idempotency-Key` 的請求，避免封存後與 web-app-foundation 矛盾；`apps/web/src/__tests__/lib/api/client.test.ts` 在既有的雙層 JSON 與唯讀 503 重試測試上補 web-unit-tests 的情境註記（只加註解）；`spectra coverage` 沒有缺少測試的情境，`spectra analyze` 與 `spectra validate` 通過，`pnpm test` 與 `pnpm format:check` 通過。`ApiError.isRetryable` 未使用與 `format-autofix` checkout 保存憑證兩則建議不處理。
 
 ## 主對話驗證紀錄
 
@@ -94,3 +96,15 @@ PR #39 第四輪 LKAIKit 審查（commit `be842de`）質疑 4.1 保留「503 對
 - 情境對應測試：`spectra coverage` 共 50 個情境全部有標註測試、沒有缺少。
 - Web：27 個測試檔、244 項測試通過；`pnpm format:check`、`tsc -b` 通過；旗標關閉與開啟的建置都成功。
 - Go：`gofmt`、`go vet ./...`、`go test -race -count=1 ./...` 通過。Python：38 項單元測試、`ruff check`、`ruff format --check` 通過。`actionlint`：`web-ci.yml` 沒有訊息。
+
+### 5.3 commit 與 PR #39 CI（2026-12-01）
+
+- commit `abbc1af`（`fix(web): 503 也只重送帶鍵或唯讀的請求`）推送到 `features/add-go-agent-photo-parser`；推送前確認差異不含帳號 ID、ARN、測試 API 網址或 token。
+- PR #39 檢查：Build, Test & Format、Lint & Format Check、Python Unit Tests、Format, Vet & Test、LKAIKit Review 全部通過；Auto-fix Formatting (PR only) 為 skipping。
+- LKAIKit 第五輪追蹤：design 中 503 前提這則確認已修正並收掉；本輪沒有新的 🟡 或 🔴。未收掉的仍是主規格情境位置（待封存）、`boto3` 版本下限與測試 API 節流（使用者決定不在本變更處理）。另列出 3 則與本變更文件有關的 🟢：web-blog-input 與 web-download-flow 規格本文仍寫 502、503、504「after retries」，以及 proposal 的影響清單漏列 `apps/backend/tests/test_ai_image_download.py`，封存前一併更正。
+
+### 5.4 封存前處理 verify 結果（2026-12-01）
+
+- `/spectra-verify`：Critical 0 項；1 項警告（proposal 對 CI 權限的描述與 design、實作不一致）已改正 proposal 的解法第 1 項與成功條件；建議「web-unit-tests 主規格的 503 重試情境未限定請求類型」以新增的 web-unit-tests MODIFIED delta 處理；`ApiError.isRetryable` 未使用與 `format-autofix` checkout 保存憑證兩則建議不處理。
+- 依 LKAIKit 第五輪 🟢，web-blog-input 與 web-download-flow 規格本文的「after retries」改為「after any retries allowed for the request」，proposal 影響清單補列 `apps/backend/tests/test_ai_image_download.py`；對應譯本同步更新。
+- `apps/web/src/__tests__/lib/api/client.test.ts` 只新增 2 行 web-unit-tests 情境註記；`spectra coverage` 共 52 個情境全部有標註測試、沒有缺少；`spectra analyze` 沒有發現、`spectra validate` 通過；Web 27 個測試檔、244 項測試與 `pnpm format:check` 通過。

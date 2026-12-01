@@ -464,7 +464,7 @@ tests:
 ---
 ### Requirement: API client with timeout, retry, and dual-layer JSON parsing
 
-The API client at `lib/api/client.ts` SHALL wrap `fetch()` with: a 30-second timeout via `AbortController`, automatic retry for HTTP 502/503/504 (max 3 attempts, exponential backoff 1s/2s/4s), and dual-layer JSON parsing for API Gateway Lambda proxy responses where the `body` field is a JSON string. A request that carries an `Idempotency-Key`, or that is marked read-only such as a job or package status query, SHALL also retry a network error or a timeout with the same attempts and backoff, reusing the same headers. An HTTP 500 response SHALL be returned to the caller only when its body carries a job `status`; otherwise the client SHALL throw. Every error the client throws SHALL be an `ApiError` that records the failure type (network, timeout, server unavailable, server error, or other), the HTTP status when present, and the server's `error` string when present. The `ApiError` message SHALL be for debugging only and SHALL NOT be displayed to users.
+The API client at `lib/api/client.ts` SHALL wrap `fetch()` with: a 30-second timeout via `AbortController` and dual-layer JSON parsing for API Gateway Lambda proxy responses where the `body` field is a JSON string. A request that carries an `Idempotency-Key`, or that is marked read-only such as a job or package status query, SHALL be retried automatically on HTTP 502, HTTP 503, HTTP 504, a network error, or a timeout (max 3 attempts, exponential backoff 1s/2s/4s), reusing the same headers. Any other request SHALL be sent once when it receives HTTP 502, HTTP 503, or HTTP 504. An HTTP 500 response SHALL be returned to the caller only when its body carries a job `status`; otherwise the client SHALL throw. Every error the client throws SHALL be an `ApiError` that records the failure type (network, timeout, server unavailable, server error, or other), the HTTP status when present, and the server's `error` string when present. The `ApiError` message SHALL be for debugging only and SHALL NOT be displayed to users. Only an error thrown by the `fetch()` call itself SHALL be classified as a network failure; an error raised while reading or parsing a received response SHALL propagate unchanged and SHALL NOT be retried as a network failure.
 
 #### Scenario: Successful API call with dual-layer JSON
 
@@ -478,13 +478,21 @@ The API client at `lib/api/client.ts` SHALL wrap `fetch()` with: a 30-second tim
 
 #### Scenario: Retry on 503 with exponential backoff
 
+- **GIVEN** a read-only request or a request that carries an `Idempotency-Key`
 - **WHEN** the API returns HTTP 503 on the first two attempts and HTTP 200 on the third
 - **THEN** the client retries after 1s and 2s delays, then returns the successful response
 
 #### Scenario: Exhaust retries on persistent 502
 
+- **GIVEN** a read-only request or a request that carries an `Idempotency-Key`
 - **WHEN** the API returns HTTP 502 on all 3 attempts
 - **THEN** the client throws an error after the third failed attempt
+
+#### Scenario: Send an unkeyed submission once on 504
+
+- **GIVEN** a request that carries no `Idempotency-Key` and is not marked read-only
+- **WHEN** the API returns HTTP 504, HTTP 503, or HTTP 502
+- **THEN** the client sends the request once and throws an `ApiError` with failure type server unavailable and the received HTTP status
 
 #### Scenario: Keep polling through a brief network error
 
@@ -497,76 +505,35 @@ The API client at `lib/api/client.ts` SHALL wrap `fetch()` with: a 30-second tim
 - **WHEN** the API returns HTTP 404 with a non-JSON body
 - **THEN** the client throws an `ApiError` with failure type other, HTTP status 404, and no server `error` string
 
+#### Scenario: Keep response processing errors out of the network category
+
+- **GIVEN** a read-only request whose response body cannot be processed and raises a `TypeError`
+- **WHEN** the client handles the response
+- **THEN** the client sends the request once and rethrows that error instead of an `ApiError` with failure type network
+
 
 <!-- @trace
-source: add-go-agent-photo-parser
+source: fix-ai-parser-pr-review-findings
 updated: 2026-12-01
 code:
-  - .devcontainer/devcontainer.json
-  - .github/workflows/backend-ci.yml
-  - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
-  - README.md
-  - apps/backend-go/Dockerfile
   - apps/backend-go/README.md
-  - apps/backend-go/candidates.go
-  - apps/backend-go/go.mod
-  - apps/backend-go/go.sum
-  - apps/backend-go/job_store.go
-  - apps/backend-go/main.go
-  - apps/backend-go/observability.go
-  - apps/backend-go/parser.go
-  - apps/backend-go/secret.go
   - apps/backend-go/submit.go
-  - apps/backend-go/testdata/naver_smarteditor_mobile.html
   - apps/backend-go/worker.go
-  - apps/backend/pyproject.toml
-  - apps/backend/src/job_store/base.py
-  - apps/backend/src/job_store/job.py
   - apps/backend/src/routes/photos.py
-  - apps/web/.env.example
   - apps/web/.npmrc
-  - apps/web/leokit-scope-plugin.ts
-  - apps/web/package.json
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
-  - apps/web/src/components/blog-input/leokit-blog-controls.css
-  - apps/web/src/components/download/DownloadProgress.tsx
   - apps/web/src/lib/api/client.ts
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/api/types.ts
   - apps/web/src/lib/stores/use-blog-input-store.ts
   - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/src/vite-env.d.ts
-  - apps/web/vite.config.ts
-  - infra/README.md
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
 tests:
-  - apps/backend-go/candidates_test.go
-  - apps/backend-go/infra_contract_test.go
-  - apps/backend-go/job_state_test.go
   - apps/backend-go/observability_test.go
-  - apps/backend-go/parser_test.go
-  - apps/backend-go/secret_test.go
   - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
-  - apps/backend/tests/fixtures/ai-photo-jobs.json
   - apps/backend/tests/test_ai_image_download.py
-  - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
-  - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
-  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
-  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
 -->
 
 ---

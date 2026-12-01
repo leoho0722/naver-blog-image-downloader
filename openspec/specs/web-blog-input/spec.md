@@ -385,7 +385,7 @@ tests:
 ---
 ### Requirement: Fetch photos with three-phase progress
 
-The BlogInputForm SHALL call `submitJob(blogUrl)` to initiate photo extraction and then poll `checkJobStatus(jobId)` every 3 seconds (max 200 attempts). The UI SHALL display three progress phases: submitting, processing, and completed. On success, the HomePage effect SHALL first call `navigate()` to `/gallery/:blogId` with `fetchResult` and `jobId` as router state, then call `reset()` to clear the blog input store. The store reset MUST NOT occur before navigation is queued. Photo filenames extracted from image URLs SHALL be decoded via `decodeURIComponent()` before storage in the `PhotoEntity.filename` field. When a request fails with a string `error` from the server, the form SHALL display that string. When a request fails without such a string, the form SHALL display the message of the current locale for the failure type: `errorNetworkError` for a network error, `errorTimeout` for a request timeout, `errorServerUnavailable` for HTTP 502, 503, or 504 after retries, `errorServerError` for HTTP 500, and `errorGeneric` for any other failure. The form SHALL NOT display browser error text, HTTP status text, raw response text, or fixed Traditional Chinese text produced by the Web client.
+The BlogInputForm SHALL call `submitJob(blogUrl)` to initiate photo extraction and then poll `checkJobStatus(jobId)` every 3 seconds (max 200 attempts). The UI SHALL display three progress phases: submitting, processing, and completed. On success, the HomePage effect SHALL first call `navigate()` to `/gallery/:blogId` with `fetchResult` and `jobId` as router state, then call `reset()` to clear the blog input store. The store reset MUST NOT occur before navigation is queued. Photo filenames extracted from image URLs SHALL be decoded via `decodeURIComponent()` before storage in the `PhotoEntity.filename` field. When a request fails with a string `error` from the server, the form SHALL display that string. When a request fails without such a string, the form SHALL display the message of the current locale for the failure type: `errorNetworkError` for a network error, `errorTimeout` for a request timeout, `errorServerUnavailable` for HTTP 502, 503, or 504 after any retries allowed for the request, `errorServerError` for HTTP 500, and `errorGeneric` for any other failure. The form SHALL NOT display browser error text, HTTP status text, raw response text, or fixed Traditional Chinese text produced by the Web client. When a polled job status is `failed`, the form SHALL display the job's `result.errors`; when they are empty and the response carries a non-empty string `error`, the form SHALL display that string.
 
 #### Scenario: Successful fetch with navigation
 
@@ -424,81 +424,40 @@ The BlogInputForm SHALL call `submitJob(blogUrl)` to initiate photo extraction a
 | --- | --- |
 | Network error | `errorNetworkError` in the current locale |
 | Request timeout | `errorTimeout` in the current locale |
-| HTTP 503 after retries, no `error` string | `errorServerUnavailable` in the current locale |
+| HTTP 503 with no `error` string, after any retries allowed for the request | `errorServerUnavailable` in the current locale |
 | HTTP 500 without job status or `error` string | `errorServerError` in the current locale |
 | HTTP 404 with non-JSON body | `errorGeneric` in the current locale |
 | HTTP 400 with `{"error":"請貼上單篇 Naver 部落格文章的網址。"}` | `請貼上單篇 Naver 部落格文章的網址。` |
 
+#### Scenario: Show the top-level error of a failed job
+
+- **GIVEN** a submitted job
+- **WHEN** a status poll returns `{ "status": "failed", "error": "任務失敗" }` without `result.errors`
+- **THEN** the form displays `任務失敗`
+
 
 <!-- @trace
-source: add-go-agent-photo-parser
+source: fix-ai-parser-pr-review-findings
 updated: 2026-12-01
 code:
-  - .devcontainer/devcontainer.json
-  - .github/workflows/backend-ci.yml
-  - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
-  - README.md
-  - apps/backend-go/Dockerfile
   - apps/backend-go/README.md
-  - apps/backend-go/candidates.go
-  - apps/backend-go/go.mod
-  - apps/backend-go/go.sum
-  - apps/backend-go/job_store.go
-  - apps/backend-go/main.go
-  - apps/backend-go/observability.go
-  - apps/backend-go/parser.go
-  - apps/backend-go/secret.go
   - apps/backend-go/submit.go
-  - apps/backend-go/testdata/naver_smarteditor_mobile.html
   - apps/backend-go/worker.go
-  - apps/backend/pyproject.toml
-  - apps/backend/src/job_store/base.py
-  - apps/backend/src/job_store/job.py
   - apps/backend/src/routes/photos.py
-  - apps/web/.env.example
   - apps/web/.npmrc
-  - apps/web/leokit-scope-plugin.ts
-  - apps/web/package.json
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
-  - apps/web/src/components/blog-input/leokit-blog-controls.css
-  - apps/web/src/components/download/DownloadProgress.tsx
   - apps/web/src/lib/api/client.ts
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/api/types.ts
   - apps/web/src/lib/stores/use-blog-input-store.ts
   - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/src/vite-env.d.ts
-  - apps/web/vite.config.ts
-  - infra/README.md
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
 tests:
-  - apps/backend-go/candidates_test.go
-  - apps/backend-go/infra_contract_test.go
-  - apps/backend-go/job_state_test.go
   - apps/backend-go/observability_test.go
-  - apps/backend-go/parser_test.go
-  - apps/backend-go/secret_test.go
   - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
-  - apps/backend/tests/fixtures/ai-photo-jobs.json
   - apps/backend/tests/test_ai_image_download.py
-  - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
-  - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
-  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
-  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
 -->
 
 ---

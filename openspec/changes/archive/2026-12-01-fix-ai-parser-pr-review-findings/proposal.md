@@ -40,7 +40,7 @@ PR #39（`add-go-agent-photo-parser`，backend 1.6.0、web 1.7.0）的 LKAIKit �
 
 ## Proposed Solution
 
-1. `web-ci.yml` 的 workflow 層級權限降為 `contents: read` 與 `packages: read`，只在推送自動修正的步驟所在的 job 提高為 `contents: write`，且該 job 不把 token 交給安裝套件的步驟。
+1. `web-ci.yml` 的 workflow 層級權限降為 `contents: read` 與 `packages: read`，只在推送自動修正的 job 提高為 `contents: write`；執行相依套件安裝腳本的建置與測試 job 維持唯讀且不保存憑證，可寫入的 job 安裝套件時加上 `--ignore-scripts`，不執行任何相依套件的安裝腳本（安裝 LeoKit 仍需要唯讀的套件 token）。
 2. `apps/web/.npmrc` 加註解，說明驗證由 CI 的 `setup-node` `registry-url` 與 `NODE_AUTH_TOKEN` 提供、本機依 README 設定。
 3. worker 依錯誤類型對應固定的正體中文說明存進任務，底層錯誤只以分類寫進結構化紀錄。
 4. download store 每次開始打包時遞增世代編號，每個等待（計時器或網路請求）結束後都比對世代編號，不同就停止，不寫入結果也不導向 ZIP；`reset` 遞增世代編號。
@@ -65,7 +65,7 @@ PR #39（`add-go-agent-photo-parser`，backend 1.6.0、web 1.7.0）的 LKAIKit �
 
 ## Success Criteria
 
-- `web-ci.yml` 的 workflow 層級沒有 `contents: write`，安裝套件的步驟所在的 job 沒有寫入權限；`actionlint` 通過，PR #39 的 Web CI 仍能安裝 LeoKit。
+- `web-ci.yml` 的 workflow 層級沒有 `contents: write`；執行相依套件安裝腳本的建置與測試 job 沒有寫入權限，可寫入的 `format-autofix` job 安裝套件時不執行安裝腳本；`actionlint` 通過，PR #39 的 Web CI 仍能安裝 LeoKit。
 - Go：解析器回傳含內部字樣的錯誤時，任務說明只有固定白話句子；解析器在出錯的同時帶出錯誤或照片網址時，任務仍只有固定說明、沒有照片；重送已逾期未受理的任務得到 500 與逾時說明，任務變為 `failed`。
 - Python：`indices` 含非整數時回 400；含超出 `0` 到 `N-1` 的整數（包括所有負數）時略過該索引，其餘照片照常打包。
 - Web：沒有鍵也不是唯讀的請求遇到 502、503 或 504 只送出一次；帶鍵或唯讀的請求仍依原規則重送；重設後才回來的打包請求或狀態查詢不寫入結果、不導向；收到回應後才發生的 `TypeError` 不被當成網路錯誤；失敗任務只有頂層 `error` 時顯示該字串。
@@ -73,7 +73,7 @@ PR #39（`add-go-agent-photo-parser`，backend 1.6.0、web 1.7.0）的 LKAIKit �
 
 ## Impact
 
-- Affected specs: backend-ai-photo-parser、backend-image-packaging、web-download-flow、web-app-foundation、web-blog-input
+- Affected specs: backend-ai-photo-parser、backend-image-packaging、web-download-flow、web-app-foundation、web-blog-input、web-unit-tests
 - Affected code:
   - Modified:
     - .github/workflows/web-ci.yml
@@ -86,6 +86,7 @@ PR #39（`add-go-agent-photo-parser`，backend 1.6.0、web 1.7.0）的 LKAIKit �
     - apps/backend-go/README.md
     - apps/backend/src/routes/photos.py
     - apps/backend/tests/test_ai_packaging.py
+    - apps/backend/tests/test_ai_image_download.py
     - apps/web/src/lib/stores/use-download-store.ts
     - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
     - apps/web/src/lib/api/client.ts

@@ -8,7 +8,7 @@
 
 ### Requirement: Package action accepts job_id and optional indices
 
-The `/api/photos` endpoint SHALL accept `action: "package"` requests with a `job_id` (required) and an optional `indices` array of integers. When `indices` is omitted, all images from the original job SHALL be packaged. The endpoint SHALL return HTTP 202 with a `package_id` and `status: "processing"` for a new package job. In the test environment, both completed Go extraction jobs and completed Python extraction jobs SHALL be eligible for this same packaging action. Selection indexes SHALL refer to the published `image_urls` order of the supplied job. Python SHALL check that an AI job has a stored `completed` status before cache lookup, dispatch, or worker downloads. The package action SHALL reject an AI job without persisted completion with HTTP 409. The rejection message SHALL state that extraction failed for a `failed` job and that extraction is still running for a `processing` job, and the package worker SHALL record the same distinction. When an AI job document has malformed AI fields, such as an `expires_at` that cannot be parsed, the package action SHALL return HTTP 500 with an `error` message and no package status, the package worker SHALL mark the package as failed with an `error` message, and neither condition SHALL escape as an unhandled Lambda error.
+The `/api/photos` endpoint SHALL accept `action: "package"` requests with a `job_id` (required) and an optional `indices` array of integers. When `indices` is omitted, all images from the original job SHALL be packaged. The endpoint SHALL return HTTP 202 with a `package_id` and `status: "processing"` for a new package job. In the test environment, both completed Go extraction jobs and completed Python extraction jobs SHALL be eligible for this same packaging action. Selection indexes SHALL refer to the published `image_urls` order of the supplied job. Python SHALL check that an AI job has a stored `completed` status before cache lookup, dispatch, or worker downloads. The package action SHALL reject an AI job without persisted completion with HTTP 409. The rejection message SHALL state that extraction failed for a `failed` job and that extraction is still running for a `processing` job, and the package worker SHALL record the same distinction. When an AI job document has malformed AI fields, such as an `expires_at` that cannot be parsed, the package action SHALL return HTTP 500 with an `error` message and no package status, the package worker SHALL mark the package as failed with an `error` message, and neither condition SHALL escape as an unhandled Lambda error. When `indices` is present but is not an array of integers, the package action SHALL return HTTP 400 with an `error` message and SHALL NOT create a package. The package worker SHALL ignore each index outside the range from `0` to `N - 1`, where `N` is the number of published images, including every negative index, and SHALL package the remaining images.
 
 #### Scenario: Package all images from a completed job
 
@@ -55,76 +55,46 @@ The `/api/photos` endpoint SHALL accept `action: "package"` requests with a `job
 - **WHEN** a client requests a ZIP for the job, or a package worker receives that job
 - **THEN** the package action returns HTTP 500 with an `error` message and no package status, and the package worker marks the package as failed with an `error` message
 
+#### Scenario: Reject indices that are not integers
+
+- **WHEN** a client sends `{ "action": "package", "job_id": "<valid-job-id>", "indices": [0, "2"] }`
+- **THEN** the endpoint returns HTTP 400 with an `error` message and creates no package
+
+#### Scenario: Skip indices outside the published range
+
+- **GIVEN** a completed job with 3 published images
+- **WHEN** the package worker processes `indices: [0, -100, 2, 7]`
+- **THEN** the ZIP contains the first and third images and the package completes
+
+#### Scenario: Skip negative indices
+
+- **GIVEN** a completed job with 3 published images
+- **WHEN** the package worker processes `indices: [-1, 1]`
+- **THEN** the ZIP contains only the second image and the package completes
+
 
 <!-- @trace
-source: add-go-agent-photo-parser
+source: fix-ai-parser-pr-review-findings
 updated: 2026-12-01
 code:
-  - .devcontainer/devcontainer.json
-  - .github/workflows/backend-ci.yml
-  - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
-  - README.md
-  - apps/backend-go/Dockerfile
   - apps/backend-go/README.md
-  - apps/backend-go/candidates.go
-  - apps/backend-go/go.mod
-  - apps/backend-go/go.sum
-  - apps/backend-go/job_store.go
-  - apps/backend-go/main.go
-  - apps/backend-go/observability.go
-  - apps/backend-go/parser.go
-  - apps/backend-go/secret.go
   - apps/backend-go/submit.go
-  - apps/backend-go/testdata/naver_smarteditor_mobile.html
   - apps/backend-go/worker.go
-  - apps/backend/pyproject.toml
-  - apps/backend/src/job_store/base.py
-  - apps/backend/src/job_store/job.py
   - apps/backend/src/routes/photos.py
-  - apps/web/.env.example
   - apps/web/.npmrc
-  - apps/web/leokit-scope-plugin.ts
-  - apps/web/package.json
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
-  - apps/web/src/components/blog-input/leokit-blog-controls.css
-  - apps/web/src/components/download/DownloadProgress.tsx
   - apps/web/src/lib/api/client.ts
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/api/types.ts
   - apps/web/src/lib/stores/use-blog-input-store.ts
   - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/src/vite-env.d.ts
-  - apps/web/vite.config.ts
-  - infra/README.md
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
 tests:
-  - apps/backend-go/candidates_test.go
-  - apps/backend-go/infra_contract_test.go
-  - apps/backend-go/job_state_test.go
   - apps/backend-go/observability_test.go
-  - apps/backend-go/parser_test.go
-  - apps/backend-go/secret_test.go
   - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
-  - apps/backend/tests/fixtures/ai-photo-jobs.json
   - apps/backend/tests/test_ai_image_download.py
-  - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
-  - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
-  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
-  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
 -->
 
 ---
