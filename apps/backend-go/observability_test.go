@@ -572,7 +572,8 @@ func TestWorkerWritesNoModelCallRecordWhenArticleCannotBeRead(t *testing.T) {
 	if err != nil || job.Status != jobStatusFailed || job.Result == nil {
 		t.Fatalf("任務應為 failed：job=%+v err=%v", job, err)
 	}
-	const wantUserMessage = "AI 解析失敗：無法讀取 Naver 文章正文，請稍後重試。"
+	// 讀不到文章時，任務只保存這個分類的固定說明
+	const wantUserMessage = "無法讀取這篇文章，請確認網址是否正確，或稍後再試。"
 	if !reflect.DeepEqual(job.Result.Errors, []string{wantUserMessage}) || len(job.Result.ImageURLs) != 0 {
 		t.Fatalf("任務應帶白話的讀取失敗說明且不含照片：%+v", job.Result)
 	}

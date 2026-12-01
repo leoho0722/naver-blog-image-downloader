@@ -22,6 +22,20 @@ INVOKED_ARN = "arn:aws:lambda:us-east-1:123456789012:function:photos:test"
 PROCESSING_MESSAGE = "AI 解析尚未完成，請稍後再試。"
 FAILED_MESSAGE = "AI 解析已失敗，無法打包，請重新提交文章。"
 MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法打包。"
+# 打包請求的 indices 不是整數陣列時，預期收到的錯誤訊息
+INVALID_INDICES_MESSAGE = "照片選擇格式錯誤，請重新選擇照片後再試一次。"
+# 不是「整數陣列」的 indices：陣列裡混入字串、布林值、浮點數，以及整個不是陣列的字串與單一整數
+INVALID_INDICES_CASES = (
+    ("string_element", [0, "2"]),
+    ("boolean_element", [True]),
+    ("comma_separated_string", "0,2"),
+    ("float_element", [0, 2.0]),
+    ("bare_integer", 2),
+)
+# 含超出範圍索引的打包請求：-100 與 7 對只有 3 張照片的相簿都超出範圍，0 與 2 是有效的第 1、3 張
+OUT_OF_RANGE_INDICES = [0, -100, 2, 7]
+# 上面的請求預期打包出的檔名：第 1 張用原始檔名，第 3 張網址沒有檔名，依相簿位置 3 命名
+EXPECTED_RANGE_ZIP_NAMES = ["first.jpg", "photo_3.jpg"]
 # 到期時間 expires_at 無法解析的三種情況：欄位缺失、內容是字串、內容是布林值
 MALFORMED_EXPIRES_AT_CASES = (
     ("missing", {}),
@@ -486,6 +500,100 @@ class AIJobPackagingTests(unittest.TestCase):
                     [("package-1", PackageStatus.FAILED, {"error": MALFORMED_MESSAGE})],
                 )
                 self.assertEqual(package_store.zip_objects, {})
+
+    # spectra-scenario: backend-image-packaging / Reject indices that are not integers
+    def test_package_request_returns_400_and_creates_nothing_when_indices_are_not_integers(self):
+        job = {
+            "job_id": "ai-job-1",
+            "parser": "ai",
+            "status": JobStatus.COMPLETED,
+            "expires_at": 2_000,
+            "result": {"image_urls": [f"https://postfiles.pstatic.net/article/photo-{n}.jpg" for n in range(3)]},
+        }
+
+        for case_name, invalid_indices in INVALID_INDICES_CASES:
+            with self.subTest(case_name=case_name):
+                job_store = FakeJobStore({job["job_id"]: job})
+                package_store = FakePackageStore()
+                lambda_client_factory = mock.Mock(return_value=mock.Mock())
+                with (
+                    mock.patch.object(photos, "job_store", job_store),
+                    mock.patch.object(photos, "package_store", package_store),
+                    mock.patch.object(photos.boto3, "client", lambda_client_factory),
+                ):
+                    response = photos._handle_package(
+                        {"job_id": job["job_id"], "indices": invalid_indices},
+                        context_with_alias(),
+                    )
+
+                self.assertEqual(response["statusCode"], 400)
+                self.assertEqual(response_body(response), {"error": INVALID_INDICES_MESSAGE})
+                self.assertEqual(package_store.cache_lookups, [])
+                self.assertEqual(package_store.created_packages, [])
+                self.assertEqual(package_store.status_updates, [])
+                lambda_client_factory.assert_not_called()
+
+    # spectra-scenario: backend-image-packaging / Skip indices outside the published range
+    def test_package_worker_skips_indices_outside_the_published_range_and_packages_the_rest(self):
+        image_urls = [
+            "https://postfiles.pstatic.net/article/first.jpg",
+            "https://mblogthumb-phinf.pstatic.net/article/omitted.jpg",
+            # 結尾是斜線、沒有檔名：打包時改用相簿位置命名為 photo_3.jpg
+            "https://postfiles.pstatic.net/article/third-photo/",
+        ]
+        image_contents = {
+            url: f"photo-content-{index}".encode() + bytes([index]) * 256 for index, url in enumerate(image_urls)
+        }
+        requested_urls = []
+
+        def handler(request):
+            url = str(request.url)
+            requested_urls.append(url)
+            return httpx.Response(200, content=image_contents[url], request=request)
+
+        job = {
+            "job_id": "ai-job-1",
+            "parser": "ai",
+            "status": JobStatus.COMPLETED,
+            "expires_at": 2_000,
+            "result": {"image_urls": image_urls},
+        }
+        job_store = FakeJobStore({job["job_id"]: job})
+        package_store = FakePackageStore()
+        lambda_client = mock.Mock()
+        with (
+            mock.patch.object(photos, "job_store", job_store),
+            mock.patch.object(photos, "package_store", package_store),
+            mock.patch.object(photos, "log_store", FakeLogStore()),
+            mock.patch.object(photos.boto3, "client", return_value=lambda_client),
+            mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}),
+        ):
+            # 超出範圍的索引仍是整數，提交階段要照常受理並把原始索引交給 worker
+            response = photos._handle_package(
+                {"job_id": job["job_id"], "indices": OUT_OF_RANGE_INDICES},
+                context_with_alias(),
+            )
+            self.assertEqual(response["statusCode"], 202)
+            package_id = response_body(response)["package_id"]
+
+            invocation = json.loads(lambda_client.invoke.call_args.kwargs["Payload"])
+            self.assertEqual(invocation["indices"], OUT_OF_RANGE_INDICES)
+            photos.handle_package_worker(
+                invocation,
+                client_factory=lambda **kwargs: httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler),
+                    **kwargs,
+                ),
+            )
+
+        package = package_store.packages[package_id]
+        self.assertEqual(package["status"], PackageStatus.COMPLETED)
+        self.assertEqual(package["result"]["file_count"], len(EXPECTED_RANGE_ZIP_NAMES))
+        self.assertCountEqual(requested_urls, [image_urls[0], image_urls[2]])
+        with zipfile.ZipFile(io.BytesIO(package_store.zip_objects[package_id])) as archive:
+            self.assertEqual(archive.namelist(), EXPECTED_RANGE_ZIP_NAMES)
+            self.assertEqual(archive.read("first.jpg"), image_contents[image_urls[0]])
+            self.assertEqual(archive.read("photo_3.jpg"), image_contents[image_urls[2]])
 
     # spectra-scenario: backend-image-packaging / Package request with missing job_id
     # spectra-scenario: backend-image-packaging / Package request with invalid job_id

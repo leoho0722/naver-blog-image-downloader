@@ -1,0 +1,85 @@
+## Context
+
+PR #39 的 LKAIKit 審查（5 項建議修正、24 項可選優化）經主對話逐項核對，使用者決定修正 5 項建議修正與 4 項可選優化（見 proposal 的 Problem 1～9）。修正跨越 CI、Go、Python、Web 與規格，彼此獨立。核對時更正了審查的兩處說法：打包輪詢原本在計時器等待後就有檢查，漏洞只在網路請求的等待之後；情境放錯位置的問題，主規格與封存的 delta 錯在同一處，兩者並無不一致。
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- 安裝套件的步驟拿不到可寫入 repo 的 token。
+- 使用者看到的錯誤說明不含底層錯誤文字，逾期任務重送時給出可照做的說明。
+- 重設後不再被舊的打包結果覆寫畫面或導向舊 ZIP。
+- 錯誤分類準確：只有 `fetch()` 本身失敗才是網路錯誤；後端以頂層 `error` 回報的失敗原因能顯示。
+- 打包對不合法或超出範圍的索引有明確行為。
+
+**Non-Goals:**
+
+- 版號提升、其餘可選優化、修改封存的變更內容。
+
+## Decisions
+
+### Web CI 拆成唯讀建置與寫入自動修正兩個 job
+
+`web-ci.yml` 的 workflow 層級權限改為 `contents: read` 與 `packages: read`。`build-and-test` job 的 checkout 設 `persist-credentials: false`，執行安裝、型別檢查、測試、建置與格式檢查，並把格式檢查是否失敗輸出給下一個 job；main 上格式不符時照舊讓 job 失敗。新的 `format-autofix` job 只在 `pull_request` 事件且格式檢查失敗時執行，job 層級權限 `contents: write` 與 `packages: read`；安裝套件時加上 `--ignore-scripts`，不執行任何相依套件的安裝腳本，再執行 `pnpm format`、commit 並 push。替代方案：只降權限不拆 job，會讓自動修正無法推送，不採用。
+
+### npmrc 記錄驗證來源
+
+`apps/web/.npmrc` 加註解：CI 由 `actions/setup-node` 的 `registry-url` 搭配 `NODE_AUTH_TOKEN` 提供驗證，本機依根目錄 README「安裝 GitHub Packages 的 LeoKit」設定；不在檔案中寫入 token。
+
+### worker 依錯誤類型寫入固定說明
+
+`persistResult` 不再以錯誤字串組合說明。新增依錯誤類型（`errors.Is`）對應固定正體中文說明的函式：讀不到文章、找不到正文照片、照片全部無法驗證、模型或服務暫時無法完成、其他未分類錯誤各一句；解析期限已到維持現行的逾時收斂。底層錯誤只以分類（錯誤代號，不含錯誤文字）寫進結構化紀錄。
+
+### 逾期未受理任務重送時收斂為逾時失敗
+
+`replayResponse` 遇到「處理中、已逾期、沒有派送確認也沒有 worker 認領」的任務時，以 ETag 條件寫入與 worker 相同的逾期失敗內容（`expiredJob`），成功後回 500 與 `expiredJobMessage`；條件寫入競爭時重讀，依最新狀態重新走一次 `replayResponse`（最多與既有條件寫入相同的次數），讀取失敗或用完次數時才回 503。
+
+### 打包輪詢以世代編號判斷是否仍有效
+
+download store 新增「打包世代編號」：`startPackaging` 開始時遞增並記住自己的編號，`reset` 也遞增。打包請求、每次計時器等待與每次狀態查詢的等待結束後，只要目前編號不同於自己的編號就立即返回，不寫入任何狀態、不改變 `window.location.href`。
+
+### 打包索引的驗證與範圍
+
+`_handle_package` 在 `indices` 存在但不是整數陣列（含布林值）時回 400 與正體中文錯誤，不建立打包。`handle_package_worker` 只保留 `-N <= i < N` 的索引（N 為 `image_urls` 數量），略過其餘索引並照常打包；全部被略過時視同沒有可打包的照片，沿用既有的失敗處理。
+
+### 只有 fetch 本身失敗才是網路錯誤
+
+`apiPost` 以 try 區塊只包住 `fetch()` 呼叫來辨識網路錯誤與逾時；取得回應後的處理（讀取 body、解析 JSON、Lambda proxy 解包）拋出的例外原樣往外拋，不包成 `network` 類型、不觸發連線重試。
+
+### 失敗任務改用頂層錯誤字串
+
+`fetchPhotos` 的失敗分支：`result.errors` 有內容時沿用；為空且回應有非空字串 `error` 時，以它作為 `serverError` 的訊息；兩者都沒有時維持 `unknown`。
+
+### 情境移回正確的需求
+
+以 MODIFIED delta 把「Fail fast when the secret cannot be accessed」從「Python can look up a stable AI extraction result」移到「AI extraction records diagnostics and model usage」。測試的情境註記只含能力與情境名稱，不受影響。
+
+## Implementation Contract
+
+**行為**：見 Decisions 各節。
+
+**介面**：
+- `web-ci.yml`：`build-and-test` 新增輸出（例如 `format_failed`）；新增 `format-autofix` job。
+- Go：`persistResult` 寫入的說明改由新的對應函式產生；`replayResponse` 新增逾期未受理分支。
+- Python：`_handle_package` 對非整數陣列的 `indices` 回 400。
+- Web：download store 新增世代編號（內部狀態，不改公開 API）；`apiPost` 的網路錯誤判斷範圍縮小；`fetchPhotos` 失敗分支讀取頂層 `error`。
+
+**失敗模式**：
+- `format-autofix` 在 fork PR 沒有推送權限時失敗，與現況相同。
+- 逾期收斂的條件寫入持續競爭或讀取失敗時回 503，讓用戶端重試。
+
+**驗收**：
+- `actionlint` 通過，`web-ci.yml` 沒有 workflow 層級的 `contents: write`，PR #39 的 Web CI 通過。
+- Go：新測試以含內部字樣的解析錯誤驗證任務說明為固定句子；新測試驗證逾期未受理任務重送得到 500 與逾時說明、任務為 `failed`；`go test -race ./...` 通過。
+- Python：新測試驗證非整數 `indices` 回 400、超出範圍索引被略過；單元測試與 `ruff` 通過。
+- Web：新測試驗證重設後回來的打包請求與狀態查詢不寫入、不導向；回應處理中的 `TypeError` 不被歸為網路錯誤也不重送；失敗任務只有頂層 `error` 時顯示該字串；`pnpm test`、`pnpm format:check`、`pnpm build` 通過。
+- `spectra coverage` 沒有缺少測試的情境。
+
+**範圍**：
+- **範圍內**：proposal 列出的 9 項。
+- **範圍外**：版號、其餘可選優化、封存內容。
+
+## Risks / Trade-offs
+
+- [`--ignore-scripts` 讓 `pnpm format` 所需的套件缺少安裝後步驟] → Prettier 與其外掛不依賴安裝腳本；PR #39 推送後由 Web CI 實際驗證。
+- [逾期收斂由提交入口與 worker 兩處執行] → 兩處寫入相同的 `expiredJob` 內容並以條件寫入保護，競爭時以重讀後的狀態為準。

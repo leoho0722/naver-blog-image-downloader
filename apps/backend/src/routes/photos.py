@@ -34,6 +34,8 @@ _AI_STATUS_CONFLICT_MESSAGE = "任務狀態更新發生競爭，請稍後重試�
 _AI_STATUS_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法查詢狀態。"
 # 打包入口與打包 worker 發現 AI 任務資料格式錯誤（例如到期時間讀不懂）時，共用的錯誤訊息
 _AI_PACKAGE_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法打包。"
+# 打包請求的 indices（照片選擇）不是整數陣列時，回給使用者的錯誤訊息
+_PACKAGE_INDICES_INVALID_MESSAGE = "照片選擇格式錯誤，請重新選擇照片後再試一次。"
 
 
 def _dedup_urls(img_urls: list[str]) -> list[str]:
@@ -386,6 +388,36 @@ def _compute_cache_key(job_id: str, indices: list[int] | None) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def _is_package_index(value) -> bool:
+    """判斷單一個照片索引是否為整數
+
+    Python 的布林值（True / False）也算整數的一種，但照片索引不能是布林值，
+    所以這裡特別排除，避免 True 被當成第 2 張照片。
+
+    Args:
+        value: 要檢查的值
+
+    Returns:
+        bool: 是整數且不是布林值時為 True
+    """
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_package_indices(indices) -> bool:
+    """判斷打包請求的 indices 是否為「整數陣列」
+
+    indices 必須是陣列，且每個元素都是整數（不含布林值）。
+    空陣列也算合法，後續會因為沒有可打包的照片而失敗。
+
+    Args:
+        indices: 請求中的 indices（不含「沒有帶」的情況，沒有帶時由呼叫端另行處理）
+
+    Returns:
+        bool: 格式正確時為 True
+    """
+    return isinstance(indices, list) and all(_is_package_index(i) for i in indices)
+
+
 def _ai_package_rejection_message(job: dict | None) -> str:
     """依 AI 任務已保存的狀態決定不能打包的原因
 
@@ -414,11 +446,17 @@ def _handle_package(body, context):
 
     Returns:
         API Gateway 回應 dict（HTTP 200 快取命中 / HTTP 202 新任務 / 400/404/409 錯誤；
-        AI 任務資料格式錯誤回 500 且只帶 error）
+        indices 存在但不是整數陣列回 400；AI 任務資料格式錯誤回 500 且只帶 error）
     """
     job_id = body.get("job_id")
     if not job_id:
         return build_response(400, {"error": "缺少 job_id 參數"})
+
+    # 沒有帶 indices 代表打包全部照片；有帶就必須是整數陣列（布林值不算整數）。
+    # 先擋下格式錯誤的請求，這樣不會白讀一次任務，也不會查快取或建立打包
+    indices = body.get("indices")
+    if indices is not None and not _is_valid_package_indices(indices):
+        return build_response(400, {"error": _PACKAGE_INDICES_INVALID_MESSAGE})
 
     job, etag = job_store.get_job_with_etag(job_id)
     if not job:
@@ -439,7 +477,6 @@ def _handle_package(body, context):
         if job.get("status") != JobStatus.COMPLETED:
             return build_response(409, {"error": _ai_package_rejection_message(job)})
 
-    indices = body.get("indices")
     cache_key = _compute_cache_key(job_id, indices)
 
     # 檢查快取
@@ -820,7 +857,12 @@ def handle_package_worker(event, *, ai_image_hosts=None, client_factory=None):
         album_positions = None
         if indices is not None:
             total_count = len(image_urls)
-            selected_indices = [i for i in indices if i < total_count]
+            # 只保留落在 -N 到 N-1 之間的整數索引（N 為相簿照片數）；超出範圍或不是整數的索引一律略過，
+            # 其餘照片照常打包
+            selected_indices = [i for i in indices if _is_package_index(i) and -total_count <= i < total_count]
+            skipped_count = len(indices) - len(selected_indices)
+            if skipped_count:
+                helper.debug_print(f"打包 Worker 略過 {skipped_count} 個無效或超出範圍的索引，相簿共 {total_count} 張")
             # 負數索引代表從尾端數回來，換算成它在相簿中實際的位置（從 1 起算）
             album_positions = [(i if i >= 0 else total_count + i) + 1 for i in selected_indices]
             image_urls = [image_urls[i] for i in selected_indices]

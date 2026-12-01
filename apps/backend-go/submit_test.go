@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -323,6 +324,8 @@ const (
 	wantResultTooLargeMessage = "解析出來的照片資料太多，無法保存，請改用照片較少的文章。"
 	// wantFailedFallbackMessage 是已失敗任務沒有任何可顯示錯誤時預期的通用說明文字 (500)。
 	wantFailedFallbackMessage = "文章解析失敗，請稍後再重新提交。"
+	// wantExpiredJobMessage 是任務逾期而收斂為失敗時預期的說明文字 (500)；規格規定，且與 Python 後端保存的文字相同。
+	wantExpiredJobMessage = "AI 解析逾時，請重新提交文章。"
 )
 
 // internalTerms 是不可出現在使用者可見說明裡的內部用語；比對時不分大小寫。
@@ -384,6 +387,9 @@ type faultyJobStore struct {
 	getErr error
 	// updateErr 不為 nil 時，UpdateIfMatch 一律回傳這個錯誤，不改寫任務。
 	updateErr error
+	// beforeUpdate 不為 nil 時，每次 UpdateIfMatch 在判斷錯誤與轉給記憶體儲存之前先執行它，
+	// 可用來計算條件寫入的次數，或模擬競爭者在這次寫入之前先改了任務 (記憶體儲存的 ETag 因此改變)。
+	beforeUpdate func()
 }
 
 // CreateIfAbsent 有指定錯誤就回傳它，否則轉給記憶體儲存。
@@ -402,8 +408,11 @@ func (s *faultyJobStore) Get(ctx context.Context, jobID string) (Job, string, er
 	return s.delegate.Get(ctx, jobID)
 }
 
-// UpdateIfMatch 有指定錯誤就回傳它，否則轉給記憶體儲存。
+// UpdateIfMatch 先執行 beforeUpdate (有指定才執行)，再依設定處理：有指定錯誤就回傳它，否則轉給記憶體儲存。
 func (s *faultyJobStore) UpdateIfMatch(ctx context.Context, job Job, etag string) error {
+	if s.beforeUpdate != nil {
+		s.beforeUpdate()
+	}
 	if s.updateErr != nil {
 		return s.updateErr
 	}
@@ -1026,8 +1035,11 @@ func TestSubmitRejectsSameKeyForDifferentArticle(t *testing.T) {
 	}
 }
 
-// 已逾期的處理中任務即使沒有派送確認也不再派送，維持原本的 503 回應且不改動任務。
-func TestExpiredUnconfirmedReplayReturns503WithoutRedispatch(t *testing.T) {
+// TestReplayOfExpiredUnacceptedJobReportsTimeout 驗證處理中、已逾期、沒有派送確認也沒有認領的任務被重送時，
+// 回 500 與逾時說明，並以條件寫入把任務保存為 failed (說明與 worker 發現逾期時相同)，不派送；
+// 之後再重送，因為任務已是 failed，回同一則說明，不再改寫任務。
+// spectra-scenario: backend-ai-photo-parser / Resubmit an expired job that was never accepted
+func TestReplayOfExpiredUnacceptedJobReportsTimeout(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	pending := fixtures["new_pending"]
 	cases := []struct {
@@ -1041,26 +1053,271 @@ func TestExpiredUnconfirmedReplayReturns503WithoutRedispatch(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
+			logger, logs := newCapturedLogs()
 			store := newMemoryJobStore()
 			store.Seed(pending)
 			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(testCase.nowAt, 0)}, readyParser)
+			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(testCase.nowAt, 0).UTC()}, readyParser, WithSubmitterLogger(logger))
 			request := makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
 
-			for attempt := 0; attempt < 2; attempt++ {
-				response := submitter.Handle(context.Background(), request)
-				if response.StatusCode != http.StatusServiceUnavailable {
-					t.Fatalf("已逾期且未確認的重送預期回覆 503，實際為 %d", response.StatusCode)
-				}
+			response := submitter.Handle(context.Background(), request)
+			if response.StatusCode != http.StatusInternalServerError {
+				t.Fatalf("已逾期且未受理的重送預期回覆 500，實際為 %d：%s", response.StatusCode, response.Body)
 			}
+			body := decodeAPIResponse(t, response)
+			if body.Error != wantExpiredJobMessage || body.JobID != "" || body.Status != "" {
+				t.Fatalf("500 應只帶逾時說明：%+v", body)
+			}
+			requirePlainLanguage(t, response.Body)
 			if dispatcher.CallCount() != 0 {
 				t.Fatalf("已逾期的任務不可再次派送：%d", dispatcher.CallCount())
 			}
-			job, _, err := store.Get(context.Background(), pending.JobID)
-			if err != nil || job.Status != jobStatusProcessing || job.DispatchConfirmedAt != nil || job.WorkerClaimedAt != nil {
-				t.Fatalf("已逾期任務的重送不應改動任務：job=%+v err=%v", job, err)
+			job, etagAfterConverge, err := store.Get(context.Background(), pending.JobID)
+			if err != nil || job.Status != jobStatusFailed || job.Result == nil || len(job.Result.Errors) != 1 || job.Result.Errors[0] != wantExpiredJobMessage {
+				t.Fatalf("已逾期任務應保存為 failed 並帶逾時說明：job=%+v err=%v", job, err)
+			}
+			if len(job.Result.ImageURLs) != 0 || job.Result.TotalImages != 0 || job.Result.ElapsedTime != float64(testCase.nowAt-pending.CreatedAt) {
+				t.Fatalf("逾時失敗不應有照片，耗時應為建立到現在的秒數：%+v", job.Result)
+			}
+			if job.UpdatedAt == nil || *job.UpdatedAt != testCase.nowAt || job.DispatchConfirmedAt != nil || job.WorkerClaimedAt != nil || job.CreatedAt != pending.CreatedAt || job.ExpiresAt != pending.ExpiresAt {
+				t.Fatalf("收斂只應改狀態、結果與更新時間：%+v", job)
+			}
+			requireLogRecord(t, logs, map[string]string{"event": "submit_rejected", "reason": "expired_on_replay", "job_id": pending.JobID})
+			requireNoSecretsInLogs(t, logs, "blog.naver.com", "https://", pending.BlogURL)
+
+			retry := submitter.Handle(context.Background(), request)
+			if retry.StatusCode != http.StatusInternalServerError || decodeAPIResponse(t, retry).Error != wantExpiredJobMessage {
+				t.Fatalf("再次重送應得到同一則逾時說明：status=%d body=%s", retry.StatusCode, retry.Body)
+			}
+			_, etagAfterRetry, err := store.Get(context.Background(), pending.JobID)
+			if err != nil || etagAfterRetry != etagAfterConverge || dispatcher.CallCount() != 0 {
+				t.Fatalf("已是 failed 的任務重送不可改寫或派送：etag=%q 原 etag=%q calls=%d err=%v", etagAfterRetry, etagAfterConverge, dispatcher.CallCount(), err)
 			}
 		})
+	}
+}
+
+// 逾期未受理任務的收斂寫入輸給競爭者時，重讀任務並依最新狀態回應：
+// 已被認領、已確認派送或已完成都回 202，且任務保持競爭者寫入的樣子，不被改成失敗；
+// 已被別人保存為失敗，回那則已保存的說明；競爭者只是重存同樣的內容 (仍逾期未受理)，則用新 ETag 再收斂一次。
+func TestReplayOfExpiredJobFollowsLatestStateAfterConflict(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	expiredAt := pending.ExpiresAt + 60
+	// 競爭者寫入的各種任務狀態，都建立在 pending 之上，任務 ID 與文章網址維持不變。
+	claimed := pending
+	claimedAt := pending.CreatedAt + 30
+	claimed.WorkerClaimedAt = &claimedAt
+	claimed.UpdatedAt = &claimedAt
+	confirmed := pending
+	confirmedAt := pending.CreatedAt + 5
+	confirmed.DispatchConfirmedAt = &confirmedAt
+	confirmed.UpdatedAt = &confirmedAt
+	completed := claimed
+	completed.Status = jobStatusCompleted
+	completedAt := pending.CreatedAt + 90
+	completed.UpdatedAt = &completedAt
+	completed.Result = &JobResult{ImageURLs: []string{"https://blogfiles.pstatic.net/fixture/raced-photo.jpg?type=w3840"}, Errors: []string{}, TotalImages: 1, SuccessfulDownloads: 1}
+	failedByOther := pending
+	failedByOther.Status = jobStatusFailed
+	failedAt := expiredAt - 1
+	failedByOther.UpdatedAt = &failedAt
+	failedByOther.Result = &JobResult{ImageURLs: []string{}, Errors: []string{"其他寫入者保存的失敗說明。"}}
+
+	cases := []struct {
+		// name 是子測試名稱，說明競爭者寫入了什麼。
+		name string
+		// competitor 是競爭者在收斂寫入之前先寫入的任務。
+		competitor Job
+		// wantStatus 是預期的 HTTP 回應狀態碼。
+		wantStatus int
+		// wantError 是預期回應 error 欄位的內容；202 時為空字串。
+		wantError string
+	}{
+		{name: "claimed by a worker", competitor: claimed, wantStatus: http.StatusAccepted},
+		{name: "dispatch confirmed by another request", competitor: confirmed, wantStatus: http.StatusAccepted},
+		{name: "already completed", competitor: completed, wantStatus: http.StatusAccepted},
+		{name: "already failed by someone else", competitor: failedByOther, wantStatus: http.StatusInternalServerError, wantError: "其他寫入者保存的失敗說明。"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			delegate := newMemoryJobStore()
+			delegate.Seed(pending)
+			updateCalls := 0
+			store := &faultyJobStore{delegate: delegate}
+			store.beforeUpdate = func() {
+				updateCalls++
+				if updateCalls == 1 {
+					delegate.Seed(testCase.competitor)
+				}
+			}
+			dispatcher := &fakeDispatcher{}
+			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(expiredAt, 0).UTC()}, readyParser)
+
+			response := submitter.Handle(context.Background(), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
+			if response.StatusCode != testCase.wantStatus {
+				t.Fatalf("預期回覆 %d，實際為 %d：%s", testCase.wantStatus, response.StatusCode, response.Body)
+			}
+			body := decodeAPIResponse(t, response)
+			if testCase.wantStatus == http.StatusAccepted && (body.JobID != pending.JobID || body.Status != jobStatusProcessing || body.Error != "") {
+				t.Fatalf("202 應回傳原任務 ID：%+v", body)
+			}
+			if testCase.wantStatus == http.StatusInternalServerError && (body.Error != testCase.wantError || body.JobID != "") {
+				t.Fatalf("500 應回已保存的失敗說明 %q：%+v", testCase.wantError, body)
+			}
+			if updateCalls != 1 || dispatcher.CallCount() != 0 {
+				t.Fatalf("輸給競爭者後應重讀並依最新狀態回應，不再寫入也不派送：updates=%d calls=%d", updateCalls, dispatcher.CallCount())
+			}
+			stored, _, err := delegate.Get(context.Background(), pending.JobID)
+			if err != nil || !reflect.DeepEqual(stored, cloneJob(testCase.competitor)) {
+				t.Fatalf("競爭者寫入的任務 (含受理紀錄與結果) 不可被改動：stored=%+v competitor=%+v err=%v", stored, testCase.competitor, err)
+			}
+		})
+	}
+
+	t.Run("competitor only re-saved the same expired job", func(t *testing.T) {
+		delegate := newMemoryJobStore()
+		delegate.Seed(pending)
+		updateCalls := 0
+		store := &faultyJobStore{delegate: delegate}
+		store.beforeUpdate = func() {
+			updateCalls++
+			// 前 maxConditionalWrites-1 次寫入前，競爭者都先重存同樣的內容 (仍逾期未受理)，只換掉 ETag；
+			// 最後一次沒人搶，收斂成功。
+			if updateCalls < maxConditionalWrites {
+				delegate.Seed(pending)
+			}
+		}
+		dispatcher := &fakeDispatcher{}
+		submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(expiredAt, 0).UTC()}, readyParser)
+
+		response := submitter.Handle(context.Background(), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
+		if response.StatusCode != http.StatusInternalServerError || decodeAPIResponse(t, response).Error != wantExpiredJobMessage {
+			t.Fatalf("仍逾期未受理時，重試後應收斂為逾時失敗：status=%d body=%s", response.StatusCode, response.Body)
+		}
+		stored, _, err := delegate.Get(context.Background(), pending.JobID)
+		if err != nil || stored.Status != jobStatusFailed || updateCalls != maxConditionalWrites || dispatcher.CallCount() != 0 {
+			t.Fatalf("應在最後一次條件寫入成功且不派送：job=%+v updates=%d calls=%d err=%v", stored, updateCalls, dispatcher.CallCount(), err)
+		}
+	})
+}
+
+// 逾期未受理任務的收斂一直無法完成時回 503 (Web 會自動重試)，任務維持處理中、不派送，
+// 並以對應的 reason 寫進紀錄：反覆競爭、重讀失敗、寫入出錯各有各的代號。
+func TestReplayOfExpiredJobReturns503WhenConvergenceCannotFinish(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	expiredAt := pending.ExpiresAt + 60
+	cases := []struct {
+		// name 是子測試名稱，說明收斂為什麼無法完成。
+		name string
+		// configure 設定儲存替身的故障，並回傳條件寫入次數的計數器。
+		configure func(store *faultyJobStore) *int
+		// wantReason 是預期寫進紀錄的 reason。
+		wantReason string
+		// wantUpdates 是預期的條件寫入次數。
+		wantUpdates int
+	}{
+		{
+			name: "every conditional write conflicts",
+			configure: func(store *faultyJobStore) *int {
+				updates := 0
+				store.updateErr = ErrPrecondition
+				store.beforeUpdate = func() { updates++ }
+				return &updates
+			},
+			wantReason:  "expire_contention",
+			wantUpdates: maxConditionalWrites,
+		},
+		{
+			name: "write conflicts with S3 contention",
+			configure: func(store *faultyJobStore) *int {
+				updates := 0
+				store.updateErr = ErrWriteConflict
+				store.beforeUpdate = func() { updates++ }
+				return &updates
+			},
+			wantReason:  "expire_contention",
+			wantUpdates: maxConditionalWrites,
+		},
+		{
+			name: "the job cannot be read back after a conflict",
+			configure: func(store *faultyJobStore) *int {
+				updates := 0
+				store.updateErr = ErrPrecondition
+				store.beforeUpdate = func() {
+					updates++
+					store.getErr = errors.New("儲存暫時無法讀取")
+				}
+				return &updates
+			},
+			wantReason:  "store_read_failed",
+			wantUpdates: 1,
+		},
+		{
+			name: "the write fails for another reason",
+			configure: func(store *faultyJobStore) *int {
+				updates := 0
+				store.updateErr = errors.New("儲存暫時無法更新")
+				store.beforeUpdate = func() { updates++ }
+				return &updates
+			},
+			wantReason:  "expire_save_failed",
+			wantUpdates: 1,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			logger, logs := newCapturedLogs()
+			delegate := newMemoryJobStore()
+			delegate.Seed(pending)
+			_, seededETag, err := delegate.Get(context.Background(), pending.JobID)
+			if err != nil {
+				t.Fatalf("讀回種子任務失敗：%v", err)
+			}
+			store := &faultyJobStore{delegate: delegate}
+			updates := testCase.configure(store)
+			dispatcher := &fakeDispatcher{}
+			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(expiredAt, 0).UTC()}, readyParser, WithSubmitterLogger(logger))
+
+			response := submitter.Handle(context.Background(), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
+			if response.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("收斂無法完成應回 503，實際為 %d：%s", response.StatusCode, response.Body)
+			}
+			if body := decodeAPIResponse(t, response); body.Error != wantServiceBusyMessage || body.JobID != "" || body.Status != "" {
+				t.Fatalf("503 應只帶白話的忙碌說明：%+v", body)
+			}
+			requirePlainLanguage(t, response.Body)
+			requireLogRecord(t, logs, map[string]string{"event": "submit_rejected", "reason": testCase.wantReason, "job_id": pending.JobID})
+			requireNoSecretsInLogs(t, logs, "blog.naver.com", "https://", "儲存暫時")
+			if *updates != testCase.wantUpdates || dispatcher.CallCount() != 0 {
+				t.Fatalf("條件寫入次數或派送次數不符：updates=%d 預期=%d calls=%d", *updates, testCase.wantUpdates, dispatcher.CallCount())
+			}
+			stored, etag, err := delegate.Get(context.Background(), pending.JobID)
+			if err != nil || etag != seededETag || stored.Status != jobStatusProcessing || stored.Result != nil {
+				t.Fatalf("收斂失敗時任務應維持原樣：job=%+v etag=%q 原 etag=%q err=%v", stored, etag, seededETag, err)
+			}
+		})
+	}
+}
+
+// 距離期限還差一秒的處理中任務尚未逾期：重送維持原本的行為，重新派送同一個任務並確認，不會被改成失敗。
+func TestReplayJustBeforeDeadlineStillRedispatches(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	store := newMemoryJobStore()
+	store.Seed(pending)
+	dispatcher := &fakeDispatcher{}
+	replayAt := pending.ExpiresAt - 1
+	submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(replayAt, 0).UTC()}, readyParser)
+
+	response := submitter.Handle(context.Background(), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
+	if response.StatusCode != http.StatusAccepted {
+		t.Fatalf("未逾期的重送應照常派送並回 202，實際為 %d：%s", response.StatusCode, response.Body)
+	}
+	job, _, err := store.Get(context.Background(), pending.JobID)
+	if err != nil || job.Status != jobStatusProcessing || job.Result != nil || job.DispatchConfirmedAt == nil || *job.DispatchConfirmedAt != replayAt || dispatcher.CallCount() != 1 {
+		t.Fatalf("未逾期的任務不可被改成失敗，且應派送一次並記錄確認時間：job=%+v calls=%d err=%v", job, dispatcher.CallCount(), err)
 	}
 }
 
@@ -1786,9 +2043,24 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 				submitter := NewSubmitter(store, &fakeDispatcher{}, fixedClock{now: time.Unix(pending.ExpiresAt, 0).UTC()}, readyParser, WithSubmitterLogger(logger))
 				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
 			},
+			wantStatus:  http.StatusInternalServerError,
+			wantMessage: wantExpiredJobMessage,
+			wantLog:     map[string]string{"event": "submit_rejected", "reason": "expired_on_replay", "job_id": pending.JobID},
+		},
+		{
+			name: "replay of a job in an unexpected state without any acceptance record",
+			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
+				odd := pending
+				odd.Status = jobStatusCompleted
+				odd.Result = &JobResult{ImageURLs: []string{}, Errors: []string{}}
+				store := newMemoryJobStore()
+				store.Seed(odd)
+				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
+				return submitter, makeAPIGatewayRequest(odd.JobID, odd.BlogURL)
+			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "replay_not_dispatchable"},
+			wantLog:     map[string]string{"event": "submit_rejected", "reason": "replay_not_dispatchable", "job_id": pending.JobID},
 		},
 		{
 			name: "dispatch outcome unknown",

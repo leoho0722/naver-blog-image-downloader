@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -672,4 +674,299 @@ func TestWorkerDoesNotStartParserWhenClaimLeavesNoExtractionTime(t *testing.T) {
 		t.Fatalf("應只帶逾時說明且不含照片：result=%+v", job.Result)
 	}
 	requireOneSummary(t, logs, pending.JobID, "failed")
+}
+
+// 解析失敗說明測試用的預期值。這些值獨立寫在測試裡，不引用正式程式的常數，正式值被改動時測試才會發現落差。
+const (
+	// failureTestArticleUnreadableMessage 是讀不到文章時，預期保存給使用者看的說明。
+	failureTestArticleUnreadableMessage = "無法讀取這篇文章，請確認網址是否正確，或稍後再試。"
+	// failureTestNoBodyPhotoMessage 是找不到正文照片時，預期保存給使用者看的說明。
+	failureTestNoBodyPhotoMessage = "這篇文章找不到可下載的照片，請確認網址是否正確。"
+	// failureTestPhotosUnverifiableMessage 是照片全部無法驗證時，預期保存給使用者看的說明。
+	failureTestPhotosUnverifiableMessage = "文章中的照片暫時無法下載，請稍後再試。"
+	// failureTestModelUnavailableMessage 是 AI 解析服務暫時無法完成時，預期保存給使用者看的說明。
+	failureTestModelUnavailableMessage = "AI 解析服務暫時無法完成，請稍後再試。"
+	// failureTestOtherMessage 是其餘沒有對應分類的失敗，預期保存給使用者看的說明。
+	failureTestOtherMessage = "AI 解析失敗，請稍後重新提交文章。"
+
+	// failureTestCategoryArticleUnreadable 是讀不到文章時，預期寫進紀錄 failure_category 欄位的分類代號。
+	failureTestCategoryArticleUnreadable = "article_unreadable"
+	// failureTestCategoryNoBodyPhoto 是找不到正文照片時，預期的分類代號。
+	failureTestCategoryNoBodyPhoto = "no_body_photo"
+	// failureTestCategoryPhotosUnverifiable 是照片全部無法驗證時，預期的分類代號。
+	failureTestCategoryPhotosUnverifiable = "photos_unverifiable"
+	// failureTestCategoryModelUnavailable 是 AI 解析服務暫時無法完成時，預期的分類代號。
+	failureTestCategoryModelUnavailable = "model_unavailable"
+	// failureTestCategoryExtractionDeadline 是解析期限已到時，預期的分類代號。
+	failureTestCategoryExtractionDeadline = "extraction_deadline"
+	// failureTestCategoryOther 是其餘沒有對應分類的失敗，預期的分類代號。
+	failureTestCategoryOther = "other"
+
+	// failureTestInternalAddress 是模擬的內部網址，只出現在解析錯誤的文字裡，任務說明與紀錄都不可出現它。
+	failureTestInternalAddress = "https://internal.example/secret"
+	// failureTestInternalHost 是模擬內部網址的主機名稱，同樣不可出現在任務說明與紀錄。
+	failureTestInternalHost = "internal.example"
+)
+
+// failureTestTechnicalTerms 是使用者可見的失敗說明不可出現的技術用語 (不分大小寫)，
+// 補足 requirePlainLanguage 已檢查的內部用語清單。
+var failureTestTechnicalTerms = []string{"SDK", "HTTP", "API", "token", "https://"}
+
+// errorReturningParser 是解析器替身，每次 Parse 都回傳指定的錯誤與空的結果，不連網，也不產生模型用量紀錄，
+// 用來驗證 worker 依解析錯誤的類型保存失敗說明。
+type errorReturningParser struct {
+	// err 是每次 Parse 都會回傳的解析錯誤。
+	err error
+}
+
+// Parse 回傳空結果、空的診斷資料與預先指定的錯誤。
+func (p errorReturningParser) Parse(context.Context, string) (JobResult, ParseDiagnostics, error) {
+	return JobResult{}, ParseDiagnostics{}, p.err
+}
+
+// handleJobWithParseError 讓 worker 認領一個新任務，解析器回傳指定的錯誤，並回傳事件處理後讀回的 failed 任務與擷取的紀錄。
+// 事件沒有正常結束、或任務不是已認領的 failed 時讓測試失敗。
+func handleJobWithParseError(t *testing.T, parseErr error) (Job, *capturedLogs) {
+	t.Helper()
+	pending := loadAIPhotoJobFixtures(t)["new_pending"]
+	store := newMemoryJobStore()
+	store.Seed(pending)
+	logger, logs := newCapturedLogs()
+	worker := NewWorker(store, errorReturningParser{err: parseErr}, fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, WithWorkerLogger(logger))
+
+	if err := worker.Handle(context.Background(), WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: pending.JobID}); err != nil {
+		t.Fatalf("解析失敗時 worker 應把任務保存為 failed 並完成事件：%v", err)
+	}
+	job, _, readErr := store.Get(context.Background(), pending.JobID)
+	if readErr != nil || job.Status != jobStatusFailed || job.WorkerClaimedAt == nil || job.Result == nil {
+		t.Fatalf("解析失敗應保存已認領的 failed 任務：job=%+v err=%v", job, readErr)
+	}
+	return job, logs
+}
+
+// requireOneParseFailureRecord 確認紀錄中恰有一筆解析失敗紀錄，屬於指定任務、帶預期的分類代號與等級，
+// 而且只有約定的欄位 (沒有任何會帶入錯誤文字的欄位)，並回傳該筆紀錄。
+func requireOneParseFailureRecord(t *testing.T, logs *capturedLogs, jobID, wantCategory, wantLevel string) map[string]any {
+	t.Helper()
+	failures := recordsWithEvent(logs.records(t), "parse_failed")
+	if len(failures) != 1 {
+		t.Fatalf("解析失敗應恰有一筆紀錄：got=%d\n%s", len(failures), logs.text())
+	}
+	failure := failures[0]
+	if failure["job_id"] != jobID || failure["failure_category"] != wantCategory || failure["level"] != wantLevel {
+		t.Fatalf("解析失敗紀錄的任務、分類或等級不符：%v want job_id=%s failure_category=%s level=%s", failure, jobID, wantCategory, wantLevel)
+	}
+	for key := range failure {
+		switch key {
+		case "time", "level", "msg", "event", "job_id", "failure_category":
+		default:
+			t.Fatalf("解析失敗紀錄不可有約定以外的欄位 %q：%v", key, failure)
+		}
+	}
+	return failure
+}
+
+// requireStoredJobWithout 確認任務存成 JSON 後不含任何指定的文字。
+func requireStoredJobWithout(t *testing.T, job Job, forbidden ...string) {
+	t.Helper()
+	stored, err := json.Marshal(job)
+	if err != nil {
+		t.Fatalf("任務轉成 JSON 失敗：%v", err)
+	}
+	for _, text := range forbidden {
+		if text != "" && strings.Contains(string(stored), text) {
+			t.Fatalf("保存的任務不可包含 %q：%s", text, stored)
+		}
+	}
+}
+
+// requireNoTechnicalTerms 確認使用者可見的失敗說明不含 failureTestTechnicalTerms 列出的技術用語。
+func requireNoTechnicalTerms(t *testing.T, message string) {
+	t.Helper()
+	for _, term := range failureTestTechnicalTerms {
+		if strings.Contains(strings.ToLower(message), strings.ToLower(term)) {
+			t.Fatalf("使用者可見的說明不可含技術用語 %q：%q", term, message)
+		}
+	}
+}
+
+// TestWorkerKeepsInternalErrorTextOutOfFailedJob 驗證解析器回傳的錯誤文字含內部網址時，
+// 任務結果的說明只有該失敗分類的固定句子，不含錯誤文字的任何一部分；
+// 紀錄也不含內部網址，只帶失敗分類代號 (article_unreadable)，並仍寫出一筆任務合計紀錄。
+// spectra-scenario: backend-ai-photo-parser / Keep internal error text out of the job result
+func TestWorkerKeepsInternalErrorTextOutOfFailedJob(t *testing.T) {
+	parseErr := fmt.Errorf("%w：連線 %s 失敗", errArticleRead, failureTestInternalAddress)
+
+	job, logs := handleJobWithParseError(t, parseErr)
+
+	wantErrors := []string{failureTestArticleUnreadableMessage}
+	if !reflect.DeepEqual(job.Result.Errors, wantErrors) || len(job.Result.ImageURLs) != 0 {
+		t.Fatalf("任務說明應只有固定句子且不含照片：預期 %q，實際 %+v", wantErrors, job.Result)
+	}
+	requireStoredJobWithout(t, job, failureTestInternalAddress, failureTestInternalHost, parseErr.Error())
+	requireNoSecretsInLogs(t, logs, failureTestInternalAddress, failureTestInternalHost, parseErr.Error())
+	requireOneParseFailureRecord(t, logs, job.JobID, failureTestCategoryArticleUnreadable, "WARN")
+	requireOneSummary(t, logs, job.JobID, "failed")
+}
+
+// TestWorkerStoresFixedExplanationForEachFailureCategory 逐一驗證每種解析錯誤 (直接回傳或被包裝過) 對應的固定說明與分類代號：
+// 任務說明只有該類的固定句子、是白話且不含技術用語，保存的任務與紀錄都不含錯誤文字；
+// 沒有對應分類的錯誤也只給通用說明，紀錄等級為 error；解析期限已到仍以逾時說明收斂。
+// spectra-scenario: backend-ai-photo-parser / Keep internal error text out of the job result
+func TestWorkerStoresFixedExplanationForEachFailureCategory(t *testing.T) {
+	cases := []struct {
+		// name 是子測試名稱，說明這個案例的錯誤類型。
+		name string
+		// parseErr 是解析器回傳的錯誤，文字刻意含內部網址或底層細節。
+		parseErr error
+		// wantMessage 是預期保存給使用者看的說明。
+		wantMessage string
+		// wantCategory 是預期寫進紀錄 failure_category 欄位的分類代號。
+		wantCategory string
+		// wantLevel 是預期的紀錄等級。
+		wantLevel string
+	}{
+		{
+			name:         "讀不到文章",
+			parseErr:     errArticleRead,
+			wantMessage:  failureTestArticleUnreadableMessage,
+			wantCategory: failureTestCategoryArticleUnreadable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "讀不到文章且錯誤被包裝",
+			parseErr:     fmt.Errorf("讀取 %s 失敗：%w", failureTestInternalAddress, errArticleRead),
+			wantMessage:  failureTestArticleUnreadableMessage,
+			wantCategory: failureTestCategoryArticleUnreadable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "找不到正文照片",
+			parseErr:     errNoBodyPhotoSelected,
+			wantMessage:  failureTestNoBodyPhotoMessage,
+			wantCategory: failureTestCategoryNoBodyPhoto,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "找不到正文照片且錯誤被包裝",
+			parseErr:     fmt.Errorf("挑選 %s 失敗：%w", failureTestInternalAddress, errNoBodyPhotoSelected),
+			wantMessage:  failureTestNoBodyPhotoMessage,
+			wantCategory: failureTestCategoryNoBodyPhoto,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "照片全部無法驗證",
+			parseErr:     errNoVerifiedPhotos,
+			wantMessage:  failureTestPhotosUnverifiableMessage,
+			wantCategory: failureTestCategoryPhotosUnverifiable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "無法驗證圖片來源",
+			parseErr:     errImageVerification,
+			wantMessage:  failureTestPhotosUnverifiableMessage,
+			wantCategory: failureTestCategoryPhotosUnverifiable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "圖片驗證逾時",
+			parseErr:     errVerifyTimeout,
+			wantMessage:  failureTestPhotosUnverifiableMessage,
+			wantCategory: failureTestCategoryPhotosUnverifiable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "圖片目的地不受支援",
+			parseErr:     errUnsafeDestination,
+			wantMessage:  failureTestPhotosUnverifiableMessage,
+			wantCategory: failureTestCategoryPhotosUnverifiable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "重新導向次數超過限制",
+			parseErr:     errRedirectLimit,
+			wantMessage:  failureTestPhotosUnverifiableMessage,
+			wantCategory: failureTestCategoryPhotosUnverifiable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "照片無法驗證且錯誤被包裝",
+			parseErr:     fmt.Errorf("驗證 %s 失敗：%w", failureTestInternalAddress, errVerifyTimeout),
+			wantMessage:  failureTestPhotosUnverifiableMessage,
+			wantCategory: failureTestCategoryPhotosUnverifiable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "模型或服務暫時無法完成",
+			parseErr:     errModelUnavailable,
+			wantMessage:  failureTestModelUnavailableMessage,
+			wantCategory: failureTestCategoryModelUnavailable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "模型回應無法使用",
+			parseErr:     errModelResponseUnusable,
+			wantMessage:  failureTestModelUnavailableMessage,
+			wantCategory: failureTestCategoryModelUnavailable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "模型無法完成且錯誤被包裝",
+			parseErr:     fmt.Errorf("呼叫 %s 失敗：%w", failureTestInternalAddress, errModelUnavailable),
+			wantMessage:  failureTestModelUnavailableMessage,
+			wantCategory: failureTestCategoryModelUnavailable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "其他錯誤文字含內部網址",
+			parseErr:     errors.New("連線 " + failureTestInternalAddress + " 失敗"),
+			wantMessage:  failureTestOtherMessage,
+			wantCategory: failureTestCategoryOther,
+			wantLevel:    "ERROR",
+		},
+		{
+			name:         "其他錯誤且被包裝",
+			parseErr:     fmt.Errorf("讀取 %s 失敗：%w", failureTestInternalAddress, errors.New("底層連線錯誤")),
+			wantMessage:  failureTestOtherMessage,
+			wantCategory: failureTestCategoryOther,
+			wantLevel:    "ERROR",
+		},
+		{
+			name:         "標準函式庫的逾時錯誤沒有對應分類",
+			parseErr:     context.DeadlineExceeded,
+			wantMessage:  failureTestOtherMessage,
+			wantCategory: failureTestCategoryOther,
+			wantLevel:    "ERROR",
+		},
+		{
+			name:         "解析期限已到",
+			parseErr:     errExtractionDeadline,
+			wantMessage:  deadlineTestTimeoutMessage,
+			wantCategory: failureTestCategoryExtractionDeadline,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "解析期限已到且錯誤被包裝",
+			parseErr:     fmt.Errorf("驗證 %s 途中：%w", failureTestInternalAddress, errExtractionDeadline),
+			wantMessage:  deadlineTestTimeoutMessage,
+			wantCategory: failureTestCategoryExtractionDeadline,
+			wantLevel:    "WARN",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			job, logs := handleJobWithParseError(t, testCase.parseErr)
+
+			wantErrors := []string{testCase.wantMessage}
+			if !reflect.DeepEqual(job.Result.Errors, wantErrors) || len(job.Result.ImageURLs) != 0 {
+				t.Fatalf("任務說明應只有該類的固定句子且不含照片：預期 %q，實際 %+v", wantErrors, job.Result)
+			}
+			requirePlainLanguage(t, job.Result.Errors[0])
+			requireNoTechnicalTerms(t, job.Result.Errors[0])
+			requireStoredJobWithout(t, job, testCase.parseErr.Error(), failureTestInternalAddress, failureTestInternalHost)
+			requireNoSecretsInLogs(t, logs, testCase.parseErr.Error(), failureTestInternalAddress, failureTestInternalHost)
+			requireOneParseFailureRecord(t, logs, job.JobID, testCase.wantCategory, testCase.wantLevel)
+			requireOneSummary(t, logs, job.JobID, "failed")
+		})
+	}
 }

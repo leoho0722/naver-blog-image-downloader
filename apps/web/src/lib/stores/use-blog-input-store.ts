@@ -3,7 +3,12 @@ import { create } from "zustand";
 import { ApiError, type ApiFailureType } from "../api/client";
 import { checkJobStatus, submitAiPhotoJob, submitJob } from "../api/photos";
 import { isAiPhotoParserEnabled } from "../config/api";
-import type { FetchResult, JobStatus, PhotoEntity } from "../api/types";
+import type {
+  FetchResult,
+  JobStatus,
+  JobStatusResponse,
+  PhotoEntity,
+} from "../api/types";
 import { blogId } from "../services/blog-id";
 import { isValid, normalize } from "../services/url-validator";
 
@@ -69,6 +74,24 @@ function toFetchError(e: unknown): FetchError {
   return e.serverMessage === undefined
     ? { type }
     : { type, message: e.serverMessage };
+}
+
+/**
+ * 把「狀態為失敗」的任務回應轉成畫面要顯示的錯誤。
+ * - result.errors 有內容：把它們串起來當成後端說明，畫面原樣顯示。
+ * - result.errors 是空的，但頂層 error 是去除空白後仍有內容的字串：以它當成後端說明。
+ * - 兩者都沒有：只留 unknown，不帶訊息，畫面以目前語系顯示一般錯誤。
+ */
+function toFailedJobError(status: JobStatusResponse): FetchError {
+  const errors = status.result?.errors ?? [];
+  if (errors.length > 0) {
+    return { type: "serverError", message: errors.join(", ") };
+  }
+  // 後端有時只用頂層 error 字串回報失敗；用 typeof 擋掉非字串，用 trim 擋掉空白字串
+  if (typeof status.error === "string" && status.error.trim() !== "") {
+    return { type: "serverError", message: status.error };
+  }
+  return { type: "unknown" };
 }
 
 export const useBlogInputStore = create<BlogInputState>((set, get) => ({
@@ -142,14 +165,7 @@ export const useBlogInputStore = create<BlogInputState>((set, get) => ({
         }
 
         if (status.status === ("failed" as JobStatus)) {
-          const errors = status.result?.errors ?? [];
-          set({
-            fetchPhase: "error",
-            error:
-              errors.length > 0
-                ? { type: "serverError", message: errors.join(", ") }
-                : { type: "unknown" },
-          });
+          set({ fetchPhase: "error", error: toFailedJobError(status) });
           return;
         }
       }

@@ -61,6 +61,14 @@ const POLL_INTERVAL = 3000;
 /** 輪詢次數上限，用完仍沒有完成就視為逾時。 */
 const MAX_POLL_ATTEMPTS = 200;
 
+/**
+ * 打包世代編號：每次 startPackaging 開始與每次 reset 都加 1，只在這個檔案內使用，畫面看不到。
+ * 每一輪打包開始時會記住自己拿到的編號；等網路回應或計時器回來後，
+ * 目前編號若已經不是自己的，代表這一輪已被重設或被新的打包取代，
+ * 就要立刻結束，不可以再寫入狀態或把瀏覽器導向舊的 ZIP。
+ */
+let packagingGeneration = 0;
+
 /** 請求失敗類型對應到翻譯鍵的表；其他失敗一律顯示 packagingFailed。 */
 const ERROR_KEY_OF_FAILURE: Record<ApiFailureType, DownloadErrorKey> = {
   /** 網路錯誤 → errorNetworkError。 */
@@ -103,7 +111,7 @@ function toDownloadError(e: unknown): DownloadError {
 }
 
 /** 打包下載 store：送出打包請求、輪詢狀態，並保存結果與錯誤。 */
-export const useDownloadStore = create<DownloadState>((set, get) => ({
+export const useDownloadStore = create<DownloadState>((set) => ({
   packageId: null,
   downloadPhase: "idle",
   downloadUrl: null,
@@ -111,6 +119,13 @@ export const useDownloadStore = create<DownloadState>((set, get) => ({
   fileCount: 0,
 
   startPackaging: async (jobId, indices) => {
+    // 開始新的一輪：遞增世代編號並記住自己的編號，讓前一輪還沒回來的請求自動作廢
+    packagingGeneration++;
+    const generation = packagingGeneration;
+    // 這一輪是否已被作廢（期間有人呼叫 reset，或又開始了新的打包）。
+    // 只看世代編號就夠了：重設與新打包都會遞增編號，不必再比對 downloadPhase 或 packageId
+    const isSuperseded = () => generation !== packagingGeneration;
+
     set({
       downloadPhase: "packaging",
       error: null,
@@ -120,6 +135,8 @@ export const useDownloadStore = create<DownloadState>((set, get) => ({
 
     try {
       const response = await requestPackage(jobId, indices);
+      // 打包請求等待期間若已被重設或取代，回應直接丟掉，不寫入也不導向
+      if (isSuperseded()) return;
 
       if (response.status === "completed" && response.download_url) {
         set({
@@ -137,14 +154,13 @@ export const useDownloadStore = create<DownloadState>((set, get) => ({
       let attempts = 0;
       while (attempts < MAX_POLL_ATTEMPTS) {
         await new Promise((r) => setTimeout(r, POLL_INTERVAL));
-        if (
-          get().downloadPhase !== "packaging" ||
-          get().packageId !== response.package_id
-        )
-          return;
+        // 計時器等待期間若已被重設或取代，不再發出狀態查詢
+        if (isSuperseded()) return;
         attempts++;
 
         const status = await checkPackageStatus(response.package_id);
+        // 狀態查詢等待期間若已被重設或取代，回應直接丟掉，不寫入也不導向
+        if (isSuperseded()) return;
 
         if (status.status === "completed" && status.download_url) {
           set({
@@ -168,16 +184,21 @@ export const useDownloadStore = create<DownloadState>((set, get) => ({
 
       set({ downloadPhase: "error", error: { key: "packagingTimeout" } });
     } catch (e) {
+      // 請求在重設或被取代之後才失敗：舊的失敗不能覆寫重設後的畫面
+      if (isSuperseded()) return;
       set({ downloadPhase: "error", error: toDownloadError(e) });
     }
   },
 
-  reset: () =>
+  reset: () => {
+    // 遞增世代編號，讓還沒回來的打包請求與輪詢全部作廢
+    packagingGeneration++;
     set({
       packageId: null,
       downloadPhase: "idle",
       downloadUrl: null,
       error: null,
       fileCount: 0,
-    }),
+    });
+  },
 }));

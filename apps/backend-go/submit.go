@@ -101,7 +101,7 @@ const (
 
 // 提交入口寫進結構化紀錄用的事件名稱。欄位 event 讓 CloudWatch Logs Insights 可以直接篩選紀錄種類。
 const (
-	// logEventSubmitRejected 是提交入口沒有受理請求 (回 4xx 或 503) 時那一筆紀錄的事件名稱；
+	// logEventSubmitRejected 是提交入口沒有受理請求 (回 4xx 或 503，或重送已逾期未受理的任務而收斂為失敗的 500) 時那一筆紀錄的事件名稱；
 	// 欄位 reason 說明是哪一種情況，使用者看到的白話說明背後的技術原因由它查證。
 	logEventSubmitRejected = "submit_rejected"
 	// logEventDispatchFailure 是背景任務派送失敗時那一筆紀錄的事件名稱；欄位 failure_kind 區分確定拒絕與結果不明。
@@ -132,8 +132,15 @@ const (
 	submitReasonStoreCreateFailed = "store_create_failed"
 	// submitReasonCreateContention 代表建立任務時反覆遇到競爭，超過重試次數。
 	submitReasonCreateContention = "create_contention"
-	// submitReasonReplayNotDispatchable 代表重送的任務已逾期或不在可派送的狀態，所以不再派送。
+	// submitReasonReplayNotDispatchable 代表重送的任務不在可派送的狀態 (不是處理中也不是失敗，又沒有受理紀錄)，所以不再派送。
 	submitReasonReplayNotDispatchable = "replay_not_dispatchable"
+	// submitReasonExpiredOnReplay 代表重送時發現任務已逾期，又沒有派送確認也沒有 worker 認領，
+	// 已收斂為逾時失敗並回 500；這是正常收斂，不是錯誤。
+	submitReasonExpiredOnReplay = "expired_on_replay"
+	// submitReasonExpireSaveFailed 代表重送時發現任務已逾期未受理，但暫時無法把它保存為逾時失敗。
+	submitReasonExpireSaveFailed = "expire_save_failed"
+	// submitReasonExpireContention 代表重送時發現任務已逾期未受理，但把它保存為逾時失敗時反覆遇到競爭，超過重試次數。
+	submitReasonExpireContention = "expire_contention"
 	// submitReasonConfirmStateChanged 代表派送已確認，但任務已不是處理中 (例如已逾期或已失敗)，需要呼叫端重送。
 	submitReasonConfirmStateChanged = "confirm_state_changed"
 	// submitReasonConfirmSaveFailed 代表派送已確認，但暫時無法保存確認時間。
@@ -714,25 +721,55 @@ func (s *Submitter) handleReplay(ctx context.Context, input submissionInput, inv
 //   - 已失敗：回 500 與已保存的錯誤說明。
 //   - 處理中、未逾期、尚未確認也沒被認領：重新派送同一個任務，依派送結果回應。
 //     重複派送是安全的，worker 以 ETag 條件寫入認領，每個任務最多只會啟動一次付費解析。
-//   - 其餘情況（例如已逾期的處理中任務）：回 503，不派送。
+//   - 處理中、已逾期、尚未確認也沒被認領：以 ETag 條件寫入與 worker 相同的逾時失敗內容 (expiredJob)，回 500 與逾時說明，不派送。
+//     條件寫入輸給別人時重讀任務，依最新狀態重新判斷 (例如已被認領就回 202、已失敗就回 500)；
+//     重讀失敗，或競爭超過 maxConditionalWrites 次，回 503，讓呼叫端用同一把 Idempotency-Key 重試。
+//   - 其餘情況 (例如狀態不是處理中也不是失敗，又沒有受理紀錄)：回 503，不派送。
+//
+// 只有「處理中、已逾期、沒有任何受理紀錄」的任務才會被改成失敗；已完成或已受理的任務一律不會被這裡改寫。
 func (s *Submitter) replayResponse(ctx context.Context, existing Job, etag, requestedURL, invokedARN string) events.APIGatewayV2HTTPResponse {
-	if existing.JobID == "" || existing.Parser != jobParserAI {
-		return s.reject(slog.LevelInfo, http.StatusConflict, requestConflictOtherJobMessage, existing.JobID, submitReasonKeyBoundToOtherJob)
+	// attempt 是已經嘗試過的條件寫入次數；每次條件寫入輸掉就重讀，再用最新狀態重新判斷一輪。
+	for attempt := 0; ; attempt++ {
+		if existing.JobID == "" || existing.Parser != jobParserAI {
+			return s.reject(slog.LevelInfo, http.StatusConflict, requestConflictOtherJobMessage, existing.JobID, submitReasonKeyBoundToOtherJob)
+		}
+		existingURL, err := NormalizeBlogURL(existing.BlogURL)
+		if err != nil || existingURL != requestedURL {
+			return s.reject(slog.LevelInfo, http.StatusConflict, requestConflictOtherArticleMessage, existing.JobID, submitReasonKeyUsedForOtherArticle)
+		}
+		if hasAcceptance(existing) {
+			return acceptedResponse(existing.JobID)
+		}
+		if existing.Status == jobStatusFailed {
+			return failedJobResponse(existing)
+		}
+		if existing.Status != jobStatusProcessing {
+			return s.busy(existing.JobID, submitReasonReplayNotDispatchable)
+		}
+		now := s.clock.Now().UTC().Unix()
+		if existing.ExpiresAt > now {
+			return s.dispatchJob(ctx, existing, etag, invokedARN)
+		}
+
+		// 走到這裡的任務一定是「處理中、已逾期、沒有派送確認也沒有認領」：沒有人會再處理它，收斂為逾時失敗。
+		if attempt >= maxConditionalWrites {
+			return s.busy(existing.JobID, submitReasonExpireContention)
+		}
+		candidate := expiredJob(existing, now)
+		updateErr := s.store.UpdateIfMatch(ctx, candidate, etag)
+		if updateErr == nil {
+			s.logRejected(slog.LevelInfo, http.StatusInternalServerError, existing.JobID, submitReasonExpiredOnReplay)
+			return failedJobResponse(candidate)
+		}
+		if !isJobStateConflict(updateErr) {
+			return s.busy(existing.JobID, submitReasonExpireSaveFailed, errorDetailAttrs(updateErr)...)
+		}
+		current, currentETag, readErr := s.store.Get(ctx, existing.JobID)
+		if readErr != nil {
+			return s.busy(existing.JobID, submitReasonStoreReadFailed, errorDetailAttrs(readErr)...)
+		}
+		existing, etag = current, currentETag
 	}
-	existingURL, err := NormalizeBlogURL(existing.BlogURL)
-	if err != nil || existingURL != requestedURL {
-		return s.reject(slog.LevelInfo, http.StatusConflict, requestConflictOtherArticleMessage, existing.JobID, submitReasonKeyUsedForOtherArticle)
-	}
-	if hasAcceptance(existing) {
-		return acceptedResponse(existing.JobID)
-	}
-	if existing.Status == jobStatusFailed {
-		return failedJobResponse(existing)
-	}
-	if existing.Status == jobStatusProcessing && existing.ExpiresAt > s.clock.Now().UTC().Unix() {
-		return s.dispatchJob(ctx, existing, etag, invokedARN)
-	}
-	return s.busy(existing.JobID, submitReasonReplayNotDispatchable)
 }
 
 // dispatchJob 派送背景任務，並把結果分成三類處理（新任務與重送共用）：

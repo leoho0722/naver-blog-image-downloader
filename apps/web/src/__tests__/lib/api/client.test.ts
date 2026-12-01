@@ -50,6 +50,15 @@ const NOT_READY_MESSAGE = "AI 解析尚未完成，請稍後再試";
 /** 瀏覽器在網路錯誤時丟出的原文，畫面上不應該出現。 */
 const BROWSER_NETWORK_ERROR_TEXT = "Failed to fetch";
 
+/** 取得回應後處理內容時拋出的 TypeError 訊息；用來確認原錯誤被原樣丟出，沒有被換成別的錯誤。 */
+const RESPONSE_PROCESSING_ERROR_TEXT = "response body stream failed";
+
+/** 規格「Show the top-level error of a failed job」中，失敗任務以頂層 error 回報的字串。 */
+const FAILED_JOB_ERROR = "任務失敗";
+
+/** 失敗任務同時帶有 result.errors 時，其中的說明文字，用來確認 result.errors 優先於頂層 error。 */
+const RESULT_ERROR_MESSAGE = "無法讀取文章";
+
 /** 單次請求的等待上限（毫秒），規格是 30 秒，獨立於 client 內部的設定。 */
 const REQUEST_TIMEOUT_MS = 30_000;
 
@@ -106,6 +115,19 @@ function idempotencyKeysOf(
   return calls.map(([, init]) =>
     new Headers(init?.headers).get("Idempotency-Key"),
   );
+}
+
+/**
+ * 模擬「fetch 已經取得回應，但讀取內容時失敗」：
+ * 回應的狀態是 200，但 json() 與 text() 都會以指定的錯誤失敗（例如內容串流中途出錯）。
+ */
+function responseWithBrokenBody(error: Error): Response {
+  return {
+    ok: true,
+    status: 200,
+    json: () => Promise.reject(error),
+    text: () => Promise.reject(error),
+  } as unknown as Response;
 }
 
 describe("apiPost", () => {
@@ -1196,5 +1218,141 @@ describe("唯讀請求的連線重試", () => {
     expect(failure).toBeInstanceOf(ApiError);
     expect((failure as ApiError).failureType).toBe("network");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("回應處理失敗不歸為連線錯誤", () => {
+  // spectra-scenario: web-app-foundation / Keep response processing errors out of the network category
+  it("唯讀請求取得回應後處理內容丟出 TypeError 時，原樣丟出該錯誤、只送出一次請求，不歸為 network", async () => {
+    vi.useFakeTimers();
+    const processingError = new TypeError(RESPONSE_PROCESSING_ERROR_TEXT);
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(() =>
+        Promise.resolve(responseWithBrokenBody(processingError)),
+      );
+
+    const failurePromise = checkJobStatus(JOB_ID).catch((e: unknown) => e);
+    // 推進超過全部退避時間，確認不會有第二次請求
+    await vi.advanceTimersByTimeAsync(10_000);
+    const failure = await failurePromise;
+
+    // 丟出的就是原本那個 TypeError，沒有被包成 ApiError（連失敗類型 network 都不存在）
+    expect(failure).toBe(processingError);
+    expect(failure).not.toBeInstanceOf(ApiError);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    // 取得回應後逾時計時器已清除，沒有殘留的計時器
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("帶 Idempotency-Key 的提交取得回應後處理內容丟出 TypeError 時，不會重送，避免重複建立任務", async () => {
+    vi.useFakeTimers();
+    const key = "00000000-0000-4000-8000-000000000011";
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(key);
+    const processingError = new TypeError(RESPONSE_PROCESSING_ERROR_TEXT);
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(() =>
+        Promise.resolve(responseWithBrokenBody(processingError)),
+      );
+
+    const failurePromise = submitAiPhotoJob(ARTICLE_URL).catch(
+      (e: unknown) => e,
+    );
+    // 推進超過全部退避時間，確認不會有第二次請求
+    await vi.advanceTimersByTimeAsync(10_000);
+    const failure = await failurePromise;
+
+    expect(failure).toBe(processingError);
+    expect(failure).not.toBeInstanceOf(ApiError);
+    // 只送出一次，而且帶的是這次提交的鍵
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(idempotencyKeysOf(fetchSpy.mock.calls)).toEqual([key]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("輪詢任務狀態時回應處理丟出 TypeError，畫面只顯示一般錯誤，不顯示網路錯誤，也不重送狀態查詢", async () => {
+    vi.useFakeTimers();
+    const processingError = new TypeError(RESPONSE_PROCESSING_ERROR_TEXT);
+    // 兩次請求依序收到的回應：送出任務成功，第 1 次狀態查詢的回應內容讀取失敗
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(submitResponse(JOB_ID))
+      .mockResolvedValueOnce(responseWithBrokenBody(processingError));
+
+    useBlogInputStore.getState().setUrl(ARTICLE_URL);
+    const submission = useBlogInputStore.getState().fetchPhotos(false);
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    await submission;
+
+    const state = useBlogInputStore.getState();
+    expect(state.fetchPhase).toBe("error");
+    // 不是 ApiError，所以只留 unknown，不帶例外本身的文字，也不是 networkError
+    expect(state.error).toStrictEqual({ type: "unknown" });
+    // 1 次送出任務 + 1 次狀態查詢，沒有因為被當成網路錯誤而重送
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+/** 驅動一次「任務失敗」的擷取：送出任務後，第一次輪詢就回指定內容的失敗狀態。 */
+async function fetchFailedJob(
+  failedBody: Record<string, unknown>,
+  httpStatus: number,
+): Promise<void> {
+  vi.useFakeTimers();
+  vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(submitResponse(JOB_ID))
+    .mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ job_id: JOB_ID, status: "failed", ...failedBody }),
+        { status: httpStatus },
+      ),
+    );
+
+  useBlogInputStore.getState().setUrl(ARTICLE_URL);
+  const submission = useBlogInputStore.getState().fetchPhotos(false);
+  await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+  await submission;
+}
+
+describe("失敗任務的頂層錯誤字串", () => {
+  // spectra-scenario: web-blog-input / Show the top-level error of a failed job
+  it.each([200, 500])(
+    "狀態查詢回 failed 且只有頂層 error、沒有 result.errors 時（HTTP %i），錯誤為 serverError 並帶該字串",
+    async (httpStatus) => {
+      await fetchFailedJob({ error: FAILED_JOB_ERROR }, httpStatus);
+
+      const state = useBlogInputStore.getState();
+      expect(state.fetchPhase).toBe("error");
+      expect(state.error).toStrictEqual({
+        type: "serverError",
+        message: FAILED_JOB_ERROR,
+      });
+    },
+  );
+
+  it.each(["", "   "])(
+    "頂層 error 是空白字串（%j）時維持 unknown，不帶訊息",
+    async (blankError) => {
+      await fetchFailedJob({ error: blankError }, 200);
+
+      const state = useBlogInputStore.getState();
+      expect(state.fetchPhase).toBe("error");
+      expect(state.error).toStrictEqual({ type: "unknown" });
+    },
+  );
+
+  it("result.errors 有內容時，優先顯示它，不用頂層 error", async () => {
+    await fetchFailedJob(
+      { error: FAILED_JOB_ERROR, result: { errors: [RESULT_ERROR_MESSAGE] } },
+      200,
+    );
+
+    const state = useBlogInputStore.getState();
+    expect(state.fetchPhase).toBe("error");
+    expect(state.error).toStrictEqual({
+      type: "serverError",
+      message: RESULT_ERROR_MESSAGE,
+    });
   });
 });

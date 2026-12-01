@@ -95,6 +95,26 @@ const POLL_INTERVAL_MS = 3000;
 /** 輪詢次數上限，與 store 的設定一致。 */
 const MAX_POLL_ATTEMPTS = 200;
 
+/** 替身 location 一開始的網址；沒有被導向時 href 應該一直維持這個值。 */
+const INITIAL_HREF = "";
+
+/** 重設後的舊回應帶的後端失敗說明；重設後的畫面不該出現這段文字。 */
+const STALE_FAILURE_MESSAGE = "重設前的舊打包失敗說明";
+
+/** 重設後 store 預期的狀態：每個欄位都回到初始值。 */
+const RESET_DOWNLOAD_STATE = {
+  /** 打包任務編號：沒有進行中的任務。 */
+  packageId: null,
+  /** 打包階段：閒置。 */
+  downloadPhase: "idle",
+  /** 下載網址：沒有。 */
+  downloadUrl: null,
+  /** 錯誤內容：沒有。 */
+  error: null,
+  /** 照片張數：0。 */
+  fileCount: 0,
+};
+
 /** 「打包失敗」視窗的一種錯誤內容與預期顯示的文字（翻譯以鍵名代替）。 */
 interface ErrorCase {
   /** 情況名稱，同時是測試案例名稱的一部分。 */
@@ -138,6 +158,30 @@ function packageResponse(body: Record<string, unknown>): Response {
 /** 預設的假 fetch：多出來的請求一律失敗，讓「輪詢沒有停止」能被次數斷言抓到。 */
 function rejectUnexpectedRequest(): Promise<Response> {
   return Promise.reject(new Error("輪詢應該已經停止，不該再有請求"));
+}
+
+/** 可以由測試決定「何時」才回應的假請求。 */
+interface DeferredFetch {
+  /** 交給假 fetch 回傳的 Promise；在 respond 被呼叫之前一直處於等待中。 */
+  promise: Promise<Response>;
+  /** 放行這個請求，讓它回應指定的內容。 */
+  respond: (response: Response) => void;
+}
+
+/** 建立一個要等測試放行才會回應的假請求，用來模擬「回應還在路上」。 */
+function deferFetch(): DeferredFetch {
+  let respond!: (response: Response) => void;
+  const promise = new Promise<Response>((resolve) => {
+    respond = resolve;
+  });
+  return { promise, respond };
+}
+
+/** 模擬後端回 HTTP 400 並帶失敗說明（不會被自動重送，錯誤會直接寫進 store）。 */
+function staleFailureResponse(): Response {
+  return new Response(JSON.stringify({ error: STALE_FAILURE_MESSAGE }), {
+    status: 400,
+  });
 }
 
 function getDialog() {
@@ -355,5 +399,123 @@ describe("打包輪詢流程的既有情境", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       PACKAGING_FAILED_MESSAGE,
     );
+  });
+});
+
+describe("重設後作廢舊的打包回應", () => {
+  /** 打包流程用的替身 location；舊回應若在重設後仍導向 ZIP，href 就會被改成下載網址。 */
+  let fakeLocation: { href: string };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    // 完成時 store 會把 window.location.href 指向下載網址；用替身攔住，避免 jsdom 真的導航，
+    // 也讓測試可以檢查「有沒有被導向」。計時器與替身由最上層的 afterEach 還原
+    fakeLocation = { href: INITIAL_HREF };
+    vi.stubGlobal("location", fakeLocation);
+  });
+
+  // spectra-scenario: web-download-flow / Ignore a superseded packaging run
+  it("狀態查詢等待中被重設，之後回來的完成回應不寫入狀態也不導向", async () => {
+    const statusQuery = deferFetch();
+    // 依序回應：打包請求（處理中）、第一次狀態查詢（等到測試放行才回應）
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(packageResponse(PROCESSING_BODY))
+      .mockReturnValueOnce(statusQuery.promise)
+      .mockImplementation(rejectUnexpectedRequest);
+
+    const packaging = useDownloadStore.getState().startPackaging("job-1");
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    // 確認此時真的卡在第一次狀態查詢的等待中：已送出 2 次請求，打包任務編號也已寫入
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(useDownloadStore.getState().packageId).toBe(PACKAGE_ID);
+    expect(useDownloadStore.getState().downloadPhase).toBe("packaging");
+
+    // 使用者在回應回來前切換結果，圖庫頁會重設下載狀態
+    useDownloadStore.getState().reset();
+    // 舊的狀態查詢這時才回來，而且內容是「已完成」
+    statusQuery.respond(packageResponse(COMPLETED_BODY));
+    await packaging;
+    // 再推進很久，確認沒有新的輪詢
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 10);
+
+    expect(useDownloadStore.getState()).toMatchObject(RESET_DOWNLOAD_STATE);
+    expect(fakeLocation.href).toBe(INITIAL_HREF);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  // spectra-scenario: web-download-flow / Ignore a superseded packaging run
+  it.each([
+    { name: "處理中", body: PROCESSING_BODY },
+    { name: "已完成", body: COMPLETED_BODY },
+  ])(
+    "打包請求等待中被重設，之後回來的「$name」回應不寫入狀態、不導向也不開始輪詢",
+    async ({ body }) => {
+      const packageRequest = deferFetch();
+      // 打包請求要等測試放行才回應；多出來的請求一律失敗
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockReturnValueOnce(packageRequest.promise)
+        .mockImplementation(rejectUnexpectedRequest);
+
+      const packaging = useDownloadStore.getState().startPackaging("job-1");
+      // 確認此時真的卡在打包請求的等待中：請求已送出，階段為打包中
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(useDownloadStore.getState().downloadPhase).toBe("packaging");
+
+      useDownloadStore.getState().reset();
+      packageRequest.respond(packageResponse(body));
+      await packaging;
+      // 再推進很久，確認沒有開始輪詢
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 10);
+
+      expect(useDownloadStore.getState()).toMatchObject(RESET_DOWNLOAD_STATE);
+      expect(fakeLocation.href).toBe(INITIAL_HREF);
+      // 只有最初那 1 次打包請求，沒有任何狀態查詢
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  // spectra-scenario: web-download-flow / Ignore a superseded packaging run
+  it("打包請求等待中被重設，之後回來的失敗回應不寫入錯誤", async () => {
+    const packageRequest = deferFetch();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockReturnValueOnce(packageRequest.promise)
+      .mockImplementation(rejectUnexpectedRequest);
+
+    const packaging = useDownloadStore.getState().startPackaging("job-1");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    useDownloadStore.getState().reset();
+    // 舊的打包請求這時才回來，而且是帶後端說明的失敗
+    packageRequest.respond(staleFailureResponse());
+    await packaging;
+
+    expect(useDownloadStore.getState()).toMatchObject(RESET_DOWNLOAD_STATE);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  // spectra-scenario: web-download-flow / Ignore a superseded packaging run
+  it("狀態查詢等待中被重設，之後回來的失敗回應不寫入錯誤", async () => {
+    const statusQuery = deferFetch();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(packageResponse(PROCESSING_BODY))
+      .mockReturnValueOnce(statusQuery.promise)
+      .mockImplementation(rejectUnexpectedRequest);
+
+    const packaging = useDownloadStore.getState().startPackaging("job-1");
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    useDownloadStore.getState().reset();
+    // 舊的狀態查詢這時才回來，而且是帶後端說明的失敗
+    statusQuery.respond(staleFailureResponse());
+    await packaging;
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 10);
+
+    expect(useDownloadStore.getState()).toMatchObject(RESET_DOWNLOAD_STATE);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });

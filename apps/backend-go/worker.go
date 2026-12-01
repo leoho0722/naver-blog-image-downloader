@@ -16,6 +16,41 @@ import (
 // 使用者看到的說明不含技術細節，結果大小的上限與照片數量寫在這筆紀錄。
 const logEventResultTooLarge = "result_too_large"
 
+// logEventParseFailed 是解析失敗、任務即將改存為失敗時那一筆紀錄的事件名稱；
+// 紀錄只帶失敗分類代號，不帶底層錯誤文字，因為錯誤文字可能含網址或遠端回應內容。
+const logEventParseFailed = "parse_failed"
+
+// 解析失敗的分類代號，只寫進 parse_failed 紀錄的 failure_category 欄位，方便在 CloudWatch Logs Insights 依原因篩選，不會顯示給使用者。
+const (
+	// failureCategoryArticleUnreadable 代表讀不到文章，或讀到的頁面不是預期的那一篇文章。
+	failureCategoryArticleUnreadable = "article_unreadable"
+	// failureCategoryNoBodyPhoto 代表文章有候選圖片，卻判斷不出哪些是正文照片。
+	failureCategoryNoBodyPhoto = "no_body_photo"
+	// failureCategoryPhotosUnverifiable 代表選中的照片全部無法驗證、下載，或驗證途中被中止。
+	failureCategoryPhotosUnverifiable = "photos_unverifiable"
+	// failureCategoryModelUnavailable 代表 AI 解析服務暫時無法完成，例如解析器缺少必要依賴，或模型的回應無法使用。
+	failureCategoryModelUnavailable = "model_unavailable"
+	// failureCategoryExtractionDeadline 代表解析期限已到，任務以逾時失敗收斂。
+	failureCategoryExtractionDeadline = "extraction_deadline"
+	// failureCategoryOther 代表其餘沒有對應分類的失敗；這類失敗的原因尚未歸類，值得開發者留意。
+	failureCategoryOther = "other"
+)
+
+// 解析失敗時保存在任務結果 (errors)、會直接顯示給使用者看的固定說明，依失敗分類各一句。
+// 一律是固定的白話句子，不帶入底層錯誤文字、網址、金鑰或任何內部用語，並且告訴使用者下一步可以怎麼做。
+const (
+	// failureMessageArticleUnreadable 是讀不到文章時的說明。
+	failureMessageArticleUnreadable = "無法讀取這篇文章，請確認網址是否正確，或稍後再試。"
+	// failureMessageNoBodyPhoto 是找不到正文照片時的說明。
+	failureMessageNoBodyPhoto = "這篇文章找不到可下載的照片，請確認網址是否正確。"
+	// failureMessagePhotosUnverifiable 是照片全部無法驗證時的說明。
+	failureMessagePhotosUnverifiable = "文章中的照片暫時無法下載，請稍後再試。"
+	// failureMessageModelUnavailable 是 AI 解析服務暫時無法完成時的說明。
+	failureMessageModelUnavailable = "AI 解析服務暫時無法完成，請稍後再試。"
+	// failureMessageOther 是其餘沒有對應分類的失敗所用的說明。
+	failureMessageOther = "AI 解析失敗，請稍後重新提交文章。"
+)
+
 // errExtractionDeadline 代表解析期限已到：期限是任務期限扣掉保存結果的預留時間 (或更早的 Lambda 期限)，
 // 可能是認領後已經沒有時間開始解析，也可能是解析途中期限到了而被中止。
 // worker 看到它就以逾時失敗收斂任務，保存的是既有的「AI 解析逾時」說明，這個錯誤的文字不會顯示給使用者。
@@ -53,7 +88,7 @@ type Worker struct {
 	nextParserReloadAt time.Time
 	// clock 提供目前時間，worker 用它判斷任務是否已逾期，並記錄認領與更新時間，也用它計算重讀 secret 的冷卻時間。
 	clock Clock
-	// logger 是輸出結構化紀錄 (模型呼叫、任務合計、設定錯誤分類) 的 logger。
+	// logger 是輸出結構化紀錄 (模型呼叫、任務合計、設定錯誤分類、解析失敗分類) 的 logger。
 	logger *slog.Logger
 }
 
@@ -352,13 +387,17 @@ func (w *Worker) publishResult(ctx context.Context, claimedJob Job, result JobRe
 
 // persistResult 以條件寫入保存解析結果，回傳任務最後的終態；
 // 還無法確定終態（例如儲存失敗、需要重試）時回傳空字串和錯誤。
-// 解析期限已到 (parseErr 是 errExtractionDeadline) 時，不保存「解析失敗」的說明，改以逾時失敗收斂，內容與逾期任務完全相同。
+// 解析失敗時，任務保存的說明依錯誤類型挑選固定的白話句子 (見 classifyParseFailure)，不含底層錯誤文字；
+// 底層錯誤只以分類代號寫進 parse_failed 紀錄。
+// 解析期限已到 (parseErr 是 errExtractionDeadline) 時，不保存一般的失敗說明，改以逾時失敗收斂，內容與逾期任務完全相同。
 func (w *Worker) persistResult(ctx context.Context, claimedJob Job, result JobResult, parseErr error) (string, error) {
 	result = normalizeJobResult(result)
 	status := jobStatusCompleted
 	if parseErr != nil {
 		status = jobStatusFailed
-		result.Errors = append(result.Errors, "AI 解析失敗："+parseErr.Error())
+		category, message := classifyParseFailure(parseErr)
+		result.Errors = append(result.Errors, message)
+		logParseFailure(w.logger, claimedJob.JobID, category)
 	}
 	deadlineReached := errors.Is(parseErr, errExtractionDeadline)
 
@@ -421,6 +460,55 @@ func (w *Worker) persistResult(ctx context.Context, claimedJob Job, result JobRe
 		return current.Status, nil
 	}
 	return "", ErrWriteConflict
+}
+
+// classifyParseFailure 依解析錯誤的類型 (以 errors.Is 判斷，錯誤被包裝過也能辨識)，回傳失敗分類代號與要保存給使用者看的固定說明：
+//   - 解析期限已到 (errExtractionDeadline)：沿用逾時說明 (expiredJobMessage)。
+//   - 讀不到文章 (errArticleRead)：請使用者確認網址或稍後再試。
+//   - 找不到正文照片 (errNoBodyPhotoSelected)：請使用者確認網址。
+//   - 照片全部無法驗證 (errNoVerifiedPhotos、errImageVerification、errVerifyTimeout、errUnsafeDestination、errRedirectLimit)：請使用者稍後再試。
+//   - 模型或服務暫時無法完成 (errModelUnavailable、errModelResponseUnusable)：請使用者稍後再試。
+//   - 其餘錯誤 (含 nil)：只給通用說明。
+//
+// 回傳的說明一律是固定的常數字串，不含 parseErr 的文字，所以任何底層錯誤 (含網址、金鑰或遠端回應內容) 都不會寫進任務結果，預設分支也一樣。
+func classifyParseFailure(parseErr error) (category, message string) {
+	switch {
+	case errors.Is(parseErr, errExtractionDeadline):
+		return failureCategoryExtractionDeadline, expiredJobMessage
+	case errors.Is(parseErr, errArticleRead):
+		return failureCategoryArticleUnreadable, failureMessageArticleUnreadable
+	case errors.Is(parseErr, errNoBodyPhotoSelected):
+		return failureCategoryNoBodyPhoto, failureMessageNoBodyPhoto
+	case errors.Is(parseErr, errNoVerifiedPhotos),
+		errors.Is(parseErr, errImageVerification),
+		errors.Is(parseErr, errVerifyTimeout),
+		errors.Is(parseErr, errUnsafeDestination),
+		errors.Is(parseErr, errRedirectLimit):
+		return failureCategoryPhotosUnverifiable, failureMessagePhotosUnverifiable
+	case errors.Is(parseErr, errModelUnavailable),
+		errors.Is(parseErr, errModelResponseUnusable):
+		return failureCategoryModelUnavailable, failureMessageModelUnavailable
+	default:
+		return failureCategoryOther, failureMessageOther
+	}
+}
+
+// logParseFailure 在解析失敗、任務即將改存為失敗時寫入一筆紀錄，帶任務 ID 與失敗分類代號 (failure_category)。
+// 只記錄分類代號，不記錄底層錯誤文字，避免網址、金鑰或遠端回應內容出現在紀錄裡。
+// 分類為 other (原因尚未歸類) 時等級為 error，其餘已知原因為 warn。沒有 logger 時不寫紀錄。
+func logParseFailure(logger *slog.Logger, jobID, category string) {
+	if logger == nil {
+		return
+	}
+	level := slog.LevelWarn
+	if category == failureCategoryOther {
+		level = slog.LevelError
+	}
+	logger.LogAttrs(context.Background(), level, "AI 解析未能完成，任務將保存為失敗",
+		slog.String("event", logEventParseFailed),
+		slog.String("job_id", jobID),
+		slog.String("failure_category", category),
+	)
 }
 
 // logResultTooLarge 在解析結果太大、無法保存時寫入一筆 warn 紀錄，記下照片數量與任務文件的大小上限。

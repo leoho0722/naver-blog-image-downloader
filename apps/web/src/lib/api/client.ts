@@ -101,6 +101,8 @@ async function sleep(ms: number): Promise<void> {
 /**
  * 對後端送出 POST 請求，並解開 Lambda proxy 的外層回應。
  * 失敗時一律丟出 ApiError（或程式本身的例外），畫面不需要也不應該讀它的 message 來顯示。
+ * 只有 fetch() 本身失敗（逾時、斷線）才會包成連線層的 ApiError 並依規則重試；
+ * 取得回應後處理內容時拋出的例外（例如 TypeError）會原樣丟出，不歸為網路錯誤、也不重送。
  */
 export async function apiPost<T>(
   path: string,
@@ -127,71 +129,71 @@ export async function apiPost<T>(
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
+    // 取得的回應；只有 fetch() 成功回來後才會有值
+    let response: Response;
+    // 只有 fetch() 本身失敗（逾時或斷線）才算連線層的失敗，所以 try 區塊只包這一個呼叫。
+    // 取得回應之後（讀取內容、解析 JSON、解開 Lambda proxy）才拋出的例外，
+    // 代表伺服器已經回應了，不是連線問題，不能被歸類成網路錯誤，更不能因此重送請求，
+    // 否則帶 Idempotency-Key 的提交可能因為回應處理失敗而被重送。
     try {
       // 每次重試都沿用同一份 headers，所以 Idempotency-Key 不會改變
-      const response = await fetch(url, {
+      response = await fetch(url, {
         method: "POST",
         headers,
         body: requestBody,
         signal: controller.signal,
       });
-
-      clearTimeout(timeoutId);
-
-      if (!response.ok) {
-        const statusCode = response.status;
-        // 先讀出回應文字，若是 JSON 且帶有字串型別的 error，就記錄成後端說明
-        const text = await response.text().catch(() => "");
-        const payload = parseErrorPayload(text);
-        const serverMessage = extractServerError(payload?.value);
-
-        if (statusCode === 502 || statusCode === 503 || statusCode === 504) {
-          lastError = buildHttpError(statusCode, serverMessage);
-          if (attempt < MAX_RETRIES - 1) {
-            await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt));
-            continue;
-          }
-          throw lastError;
-        }
-        // HTTP 500：後端 failed 狀態回傳結構化 JSON，只有帶任務 status 時才交給 store 處理；
-        // 其他內容（例如 API Gateway 的 {"message":"Internal Server Error"}）一律視為錯誤，
-        // 失敗類型為 serverError，由 store 決定要顯示後端字串還是對應語系的訊息
-        if (statusCode === 500) {
-          if (payload && hasJobStatus(payload.value)) {
-            return payload.value as T;
-          }
-          throw buildHttpError(statusCode, serverMessage);
-        }
-        throw buildHttpError(statusCode, serverMessage);
-      }
-
-      const json = await response.json();
-      return parseLambdaProxyResponse<T>(json);
     } catch (error) {
       clearTimeout(timeoutId);
       // 連線層的失敗（逾時或網路錯誤）：包成 ApiError 並保留原始錯誤；
       // 只有帶 Idempotency-Key 的請求（用同一把鍵）與唯讀請求才會自動重試，其他請求直接丟錯。
       // 重試仍失敗時，丟出的錯誤與不重試時相同
       const transportError = toTransportError(error);
-      if (transportError) {
-        if (retryOnTransportError && attempt < MAX_RETRIES - 1) {
-          lastError = transportError;
-          await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt));
-          continue;
-        }
-        throw transportError;
+      if (!transportError) {
+        // 不是逾時也不是網路錯誤（例如程式本身的例外）：原樣丟出，不包裝、不重試
+        throw error;
       }
-      if (
-        error instanceof ApiError &&
-        error.isRetryable &&
-        attempt < MAX_RETRIES - 1
-      ) {
-        lastError = error;
+      if (retryOnTransportError && attempt < MAX_RETRIES - 1) {
+        lastError = transportError;
         await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt));
         continue;
       }
-      throw error;
+      throw transportError;
     }
+    // 已取得回應，逾時計時器不再需要；在這之後的任何例外都不會經過上面的 catch
+    clearTimeout(timeoutId);
+
+    // 以下是取得回應後的處理：除了 502、503、504 會依既有規則重試之外，
+    // 其餘例外（含 TypeError）一律原樣往外丟，不包成 network 類型，也不重送請求
+    if (!response.ok) {
+      const statusCode = response.status;
+      // 先讀出回應文字，若是 JSON 且帶有字串型別的 error，就記錄成後端說明
+      const text = await response.text().catch(() => "");
+      const payload = parseErrorPayload(text);
+      const serverMessage = extractServerError(payload?.value);
+
+      if (statusCode === 502 || statusCode === 503 || statusCode === 504) {
+        lastError = buildHttpError(statusCode, serverMessage);
+        if (attempt < MAX_RETRIES - 1) {
+          await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt));
+          continue;
+        }
+        throw lastError;
+      }
+      // HTTP 500：後端 failed 狀態回傳結構化 JSON，只有帶任務 status 時才交給 store 處理；
+      // 其他內容（例如 API Gateway 的 {"message":"Internal Server Error"}）一律視為錯誤，
+      // 失敗類型為 serverError，由 store 決定要顯示後端字串還是對應語系的訊息
+      if (statusCode === 500) {
+        if (payload && hasJobStatus(payload.value)) {
+          return payload.value as T;
+        }
+        throw buildHttpError(statusCode, serverMessage);
+      }
+      throw buildHttpError(statusCode, serverMessage);
+    }
+
+    const json = await response.json();
+    return parseLambdaProxyResponse<T>(json);
   }
 
   throw lastError ?? new ApiError("請求失敗，已用完重試次數", "other");
@@ -223,7 +225,8 @@ function buildHttpError(statusCode: number, serverMessage?: string): ApiError {
 }
 
 /**
- * 把連線層的失敗包成 ApiError 並保留原始錯誤：逾時為 timeout，網路錯誤為 network。
+ * 把 fetch() 本身拋出的連線層失敗包成 ApiError 並保留原始錯誤：逾時為 timeout，網路錯誤為 network。
+ * 只能用在 fetch() 的 catch 區塊；取得回應後處理內容的例外不可傳進來，否則會被誤判成網路錯誤。
  * 不是這兩種連線層失敗時回傳 null，由呼叫端照原樣處理。
  */
 function toTransportError(error: unknown): ApiError | null {
@@ -253,7 +256,10 @@ function isTimeoutError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
 }
 
-/** 是否為網路錯誤：fetch 在斷線、DNS 失敗等連線層問題時，瀏覽器會丟出 TypeError。 */
+/**
+ * 是否為網路錯誤：fetch 在斷線、DNS 失敗等連線層問題時，瀏覽器會丟出 TypeError。
+ * 只用來判斷 fetch() 本身拋出的錯誤，不用來判斷取得回應後的處理錯誤。
+ */
 function isNetworkError(error: unknown): error is TypeError {
   return error instanceof TypeError;
 }
