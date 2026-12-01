@@ -36,6 +36,10 @@ INVALID_INDICES_CASES = (
 OUT_OF_RANGE_INDICES = [0, -100, 2, 7]
 # 上面的請求預期打包出的檔名：第 1 張用原始檔名，第 3 張網址沒有檔名，依相簿位置 3 命名
 EXPECTED_RANGE_ZIP_NAMES = ["first.jpg", "photo_3.jpg"]
+# 含負數索引的打包請求：-1 不是「最後一張」而是超出範圍要略過，1 是有效的第 2 張
+NEGATIVE_INDICES = [-1, 1]
+# 上面的請求預期打包出的檔名：第 2 張網址沒有檔名，依相簿位置 2 命名（不是選取範圍內的第 1 個 photo_1.jpg）
+EXPECTED_NEGATIVE_ZIP_NAMES = ["photo_2.jpg"]
 # 到期時間 expires_at 無法解析的三種情況：欄位缺失、內容是字串、內容是布林值
 MALFORMED_EXPIRES_AT_CASES = (
     ("missing", {}),
@@ -594,6 +598,56 @@ class AIJobPackagingTests(unittest.TestCase):
             self.assertEqual(archive.namelist(), EXPECTED_RANGE_ZIP_NAMES)
             self.assertEqual(archive.read("first.jpg"), image_contents[image_urls[0]])
             self.assertEqual(archive.read("photo_3.jpg"), image_contents[image_urls[2]])
+
+    # spectra-scenario: backend-image-packaging / Skip negative indices
+    def test_package_worker_skips_negative_indices_instead_of_counting_from_the_end(self):
+        image_urls = [
+            "https://postfiles.pstatic.net/article/first.jpg",
+            # 結尾是斜線、沒有檔名：打包時改用相簿位置命名為 photo_2.jpg
+            "https://postfiles.pstatic.net/article/second-photo/",
+            "https://mblogthumb-phinf.pstatic.net/article/third.jpg",
+        ]
+        image_contents = {
+            url: f"photo-content-{index}".encode() + bytes([index]) * 256 for index, url in enumerate(image_urls)
+        }
+        requested_urls = []
+
+        def handler(request):
+            url = str(request.url)
+            requested_urls.append(url)
+            return httpx.Response(200, content=image_contents[url], request=request)
+
+        job = {
+            "job_id": "ai-job-1",
+            "parser": "ai",
+            "status": JobStatus.COMPLETED,
+            "expires_at": 2_000,
+            "result": {"image_urls": image_urls},
+        }
+        job_store = FakeJobStore({job["job_id"]: job})
+        package_store = FakePackageStore()
+        with (
+            mock.patch.object(photos, "job_store", job_store),
+            mock.patch.object(photos, "package_store", package_store),
+            mock.patch.object(photos, "log_store", FakeLogStore()),
+            mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}),
+        ):
+            photos.handle_package_worker(
+                {"package_id": "package-1", "job_id": job["job_id"], "indices": NEGATIVE_INDICES},
+                client_factory=lambda **kwargs: httpx.AsyncClient(
+                    transport=httpx.MockTransport(handler),
+                    **kwargs,
+                ),
+            )
+
+        package = package_store.packages["package-1"]
+        self.assertEqual(package["status"], PackageStatus.COMPLETED)
+        self.assertEqual(package["result"]["file_count"], len(EXPECTED_NEGATIVE_ZIP_NAMES))
+        # -1 若被當成「最後一張」，第 3 張也會被下載；這裡只能下載第 2 張
+        self.assertEqual(requested_urls, [image_urls[1]])
+        with zipfile.ZipFile(io.BytesIO(package_store.zip_objects["package-1"])) as archive:
+            self.assertEqual(archive.namelist(), EXPECTED_NEGATIVE_ZIP_NAMES)
+            self.assertEqual(archive.read("photo_2.jpg"), image_contents[image_urls[1]])
 
     # spectra-scenario: backend-image-packaging / Package request with missing job_id
     # spectra-scenario: backend-image-packaging / Package request with invalid job_id

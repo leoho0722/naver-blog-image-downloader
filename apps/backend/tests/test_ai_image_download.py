@@ -356,12 +356,12 @@ class AIImageDownloadTests(unittest.TestCase):
             self.assertIn(b"first", archive.read("first.jpg"))
 
     # spectra-scenario: backend-image-packaging / Name an undecodable photo by its album position
-    def test_ai_package_negative_index_uses_actual_album_position(self):
+    def test_ai_package_single_selection_uses_actual_album_position(self):
         base = "https://postfiles.pstatic.net/posts/"
         image_urls = [f"{base}first.jpg", f"{base}second.jpg", f"{base}%FFthird.jpg"]
 
-        # -1 代表最後一張（相簿第 3 張），備用檔名要用它實際的位置
-        with self.package_ai_photos(image_urls, indices=[-1]) as archive:
+        # 只選相簿第 3 張（索引 2）：備用檔名要用它在相簿中實際的位置 3，不是選取範圍內的第 1 個
+        with self.package_ai_photos(image_urls, indices=[2]) as archive:
             self.assertEqual(archive.namelist(), ["photo_3.jpg"])
             self.assertIn(b"third", archive.read("photo_3.jpg"))
 

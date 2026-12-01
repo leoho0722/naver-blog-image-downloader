@@ -12,7 +12,16 @@
 ## 2. 驗收與推送
 
 - [x] 2.1 [after: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6] 主對話落實「情境移回正確的需求」的驗收並跑完整檢查。確認 delta 規格中「Fail fast when the secret cannot be accessed」從 Python can look up a stable AI extraction result 移到 AI extraction records diagnostics and model usage，`spectra coverage` 仍對應到既有測試且沒有缺少測試的情境；執行 Go（`gofmt`、`go vet`、`go test -race`）、Python（單元測試、`ruff`）、Web（`pnpm test`、`pnpm format:check`、旗標關閉與開啟的 `pnpm build`）與 `actionlint`。完成後：所有檢查通過，結果寫回驗收紀錄。
-- [ ] 2.2 [after: 2.1] 主對話把修正 commit 到 `features/add-go-agent-photo-parser` 並 push 到 PR #39。完成後：PR #39 的 Web CI、Backend CI、Backend Go CI 與 LKAIKit Review 都通過，且 Web CI 在格式正確時沒有執行 `format-autofix` job；結果寫回驗收紀錄。
+- [x] 2.2 [after: 2.1] 主對話把修正 commit 到 `features/add-go-agent-photo-parser` 並 push 到 PR #39。完成後：PR #39 的 Web CI、Backend CI、Backend Go CI 與 LKAIKit Review 都通過，且 Web CI 在格式正確時沒有執行 `format-autofix` job；結果寫回驗收紀錄。
+
+## 3. 第二輪審查修正
+
+PR #39 第二輪 LKAIKit 審查（commit `dd417d6`）中使用者選定修正 2 則（proposal 第 10、11 項）。已完成的 1.2 以附加方式寫入固定說明、1.4 以 `-N` 為索引下界，這兩處由 3.1、3.2 補正；1.2、1.4 的勾選與檔案追蹤保留原狀。交辦方式與第 1 組相同，版號不提升。
+
+- [x] 3.1 補正 1.2 的「worker 依錯誤類型寫入固定說明」，涵蓋 Failed AI jobs explain the failure in plain language。Luna 可修改 `apps/backend-go/worker.go` 與 `apps/backend-go/worker_claim_test.go`。完成後：解析失敗時 `persistResult` 以只含該分類固定說明的新結果取代解析器回傳的結果，不保留解析器回傳的錯誤或照片網址；解析期限已到的逾時收斂與 `parse_failed` 紀錄維持不變。新測試以出錯時同時回傳含內部網址的錯誤訊息與一個照片網址的替身解析器，驗證任務的 `result.errors` 只有固定說明、沒有照片網址。測試涵蓋規格情境「Discard the partial result of a failed parse」。主對話執行 `gofmt -l .`、`go vet ./...`、`go test -race ./...` 與註解檢查。
+- [x] 3.2 補正 1.4 的「打包索引的驗證與範圍」，涵蓋 Package action accepts job_id and optional indices。Luna 可修改 `apps/backend/src/routes/photos.py` 與 `apps/backend/tests/test_ai_packaging.py`。完成後：`handle_package_worker` 只保留 `0 <= i < N` 的整數索引，負索引一律略過，相簿位置為索引加 1；既有測試以 `[0, -100, 2, 7]` 打包時仍只含第 1、3 張；新測試以 3 張照片的任務處理 `[-1, 1]`，ZIP 只含第 2 張且打包完成。測試涵蓋規格情境「Skip indices outside the published range」「Skip negative indices」。主對話執行 Python 單元測試、`ruff check` 與 `ruff format --check`。
+- [x] 3.3 [after: 3.1, 3.2] 主對話跑完整檢查。完成後：`spectra coverage` 沒有缺少測試的情境（含「Discard the partial result of a failed parse」與「Skip negative indices」）；Go（`gofmt`、`go vet`、`go test -race`）、Python（單元測試、`ruff`）、Web（`pnpm test`、`pnpm format:check`）與 `actionlint` 全部通過；結果寫回驗收紀錄。
+- [ ] 3.4 [after: 3.3] 主對話把補正 commit 到 `features/add-go-agent-photo-parser` 並 push 到 PR #39。完成後：推送前確認差異不含帳號 ID、ARN、測試 API 網址或 token；PR #39 的 Web CI、Backend CI、Backend Go CI 與 LKAIKit Review 檢查都通過；LKAIKit 對 `apps/backend-go/worker.go` 與 backend-image-packaging 規格這兩則意見的追蹤結果寫回驗收紀錄。
 
 ## 主對話驗證紀錄
 
@@ -25,3 +34,19 @@
 - Web：27 個測試檔、239 項測試通過；`pnpm format:check` 通過；`tsc -b` 通過；旗標關閉與開啟的建置都成功。
 - `actionlint`：`web-ci.yml` 沒有任何訊息；`backend-cd.yml` 有 2 則 shellcheck 風格與提示訊息（SC2001、SC2016），該檔案這次沒有修改，訊息在修改前就已存在。
 - 連帶更新：worker 改用固定說明後，`apps/backend-go/observability_test.go` 的讀不到文章測試改為新的固定說明；`apps/backend-go/README.md` 的失敗說明表、重送已逾期任務的回應（500 與逾時說明）與逾期收斂時機同步更新。
+
+### 2.2 commit 與 PR #39 CI（2026-12-01）
+
+- commit `dd417d6`（`fix(ai-parser): 修正 PR #39 AI 審查指出的問題`）推送到 `features/add-go-agent-photo-parser`；推送前確認差異不含帳號 ID、ARN、測試 API 網址或 token。
+- PR #39 檢查：Web CI 的 Build, Test & Format、Backend CI 的 Lint & Format Check 與 Python Unit Tests、Backend Go CI 的 Format, Vet & Test、LKAIKit Review 全部通過；格式正確，Auto-fix Formatting (PR only) 為 skipping。
+- Build, Test & Format 的 job 紀錄顯示 GITHUB_TOKEN 權限為 Contents: read、Metadata: read、Packages: read，安裝套件的 job 沒有寫入權限。
+- LKAIKit 這一輪確認上一輪 4 則已修正並收掉；主規格情境位置那 1 則要等本變更封存、delta 套用到主規格後才會更新。另提出 4 則新的 🟡 與數則 🟢，交由使用者決定是否處理。
+
+### 3.3 第二輪補正的完整檢查（2026-12-01）
+
+- 情境對應測試：`spectra coverage` 共 49 個情境全部有標註測試、沒有缺少；「Discard the partial result of a failed parse」對應 `apps/backend-go/worker_claim_test.go` 的 `TestWorkerDiscardsPartialResultOfFailedParse`（4 個子案例，含解析期限已到），「Skip negative indices」對應 `apps/backend/tests/test_ai_packaging.py` 的 `test_package_worker_skips_negative_indices_instead_of_counting_from_the_end`，兩者都斷言了規格的結果。
+- 連帶更新：`apps/backend/tests/test_ai_image_download.py` 原本以 `indices=[-1]` 驗證「Name an undecodable photo by its album position」，與新的索引範圍衝突，改為以 `indices=[2]` 驗證只選第 3 張時檔名為 `photo_3.jpg`；主規格該情境本身用 `[0, 2]`，不需修改。
+- Go：`gofmt` 沒有需要排版的檔案、`go vet ./...` 通過、`go test -race -count=1 ./...` 通過；新增識別字都有各自的註解。
+- Python：38 項單元測試通過，`ruff check` 與 `ruff format --check` 通過。
+- Web：27 個測試檔、239 項測試通過，`pnpm format:check` 通過（本輪沒有修改 Web 檔案）。
+- `actionlint`：`web-ci.yml` 沒有訊息；`backend-cd.yml` 既有的 SC2001、SC2016 各 1 則，本輪未修改該檔。

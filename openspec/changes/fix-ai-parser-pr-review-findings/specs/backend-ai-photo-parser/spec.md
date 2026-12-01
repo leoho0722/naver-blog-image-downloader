@@ -2,13 +2,19 @@
 
 ### Requirement: Failed AI jobs explain the failure in plain language
 
-When extraction fails, the Go worker SHALL store in `result.errors` a fixed Traditional Chinese explanation chosen by the failure category, and SHALL NOT store the text of the underlying error. The failure category SHALL be recorded in the structured log without the error text. A failure caused by the extraction deadline SHALL keep the timeout explanation.
+When extraction fails, the Go worker SHALL store a job result whose `result.errors` contains only a fixed Traditional Chinese explanation chosen by the failure category, and SHALL NOT store the text of the underlying error. The failed job result SHALL NOT keep any error or image URL that the parser returned together with the failure. The failure category SHALL be recorded in the structured log without the error text. A failure caused by the extraction deadline SHALL keep the timeout explanation.
 
 #### Scenario: Keep internal error text out of the job result
 
 - **GIVEN** a claimed job whose parser fails with an error whose text contains an internal address
 - **WHEN** the worker publishes the job as `failed`
 - **THEN** `result.errors` contains only the fixed explanation for that failure category and no part of the error text
+
+#### Scenario: Discard the partial result of a failed parse
+
+- **GIVEN** a claimed job whose parser fails and also returns an error message containing an internal address and one image URL
+- **WHEN** the worker publishes the job as `failed`
+- **THEN** `result.errors` contains only the fixed explanation for that failure category and the job result has no image URLs
 
 ### Requirement: Resubmitting an expired unaccepted job reports the timeout
 

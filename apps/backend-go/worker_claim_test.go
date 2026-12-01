@@ -724,15 +724,46 @@ func (p errorReturningParser) Parse(context.Context, string) (JobResult, ParseDi
 	return JobResult{}, ParseDiagnostics{}, p.err
 }
 
-// handleJobWithParseError 讓 worker 認領一個新任務，解析器回傳指定的錯誤，並回傳事件處理後讀回的 failed 任務與擷取的紀錄。
+// 解析失敗時一併帶出部分結果的測試用預期值。這些值獨立寫在測試裡，不引用正式程式的常數。
+const (
+	// failureTestPartialPhotoURL 是替身解析器在出錯的同時回傳的照片網址，失敗的任務不可保留它。
+	failureTestPartialPhotoURL = "https://postfiles.pstatic.net/partial.jpg"
+	// failureTestPartialErrorMessage 是替身解析器在出錯的同時放進結果的錯誤訊息，含內部網址，失敗的任務不可保留它。
+	failureTestPartialErrorMessage = "第 1 張照片無法驗證：" + failureTestInternalAddress
+	// failureTestPartialElapsedTime 是替身解析器在出錯的同時回傳的耗時 (秒)，用來確認失敗任務不沿用解析器的耗時。
+	failureTestPartialElapsedTime = 9.5
+)
+
+// partialResultParser 是解析器替身，每次 Parse 都同時回傳指定的 (部分) 結果與指定的錯誤，不連網，也不產生模型用量紀錄，
+// 用來驗證 worker 在解析失敗時不保留解析器隨錯誤一起回傳的結果，不依賴解析器出錯時一定回傳空結果。
+type partialResultParser struct {
+	// result 是每次 Parse 都會回傳的結果，內容刻意帶有錯誤訊息、照片網址與計數。
+	result JobResult
+	// err 是每次 Parse 都會回傳的解析錯誤。
+	err error
+}
+
+// Parse 回傳預先指定的結果、空的診斷資料與預先指定的錯誤。
+func (p partialResultParser) Parse(context.Context, string) (JobResult, ParseDiagnostics, error) {
+	return p.result, ParseDiagnostics{}, p.err
+}
+
+// handleJobWithParseError 讓 worker 認領一個新任務，解析器回傳指定的錯誤 (結果是空的)，並回傳事件處理後讀回的 failed 任務與擷取的紀錄。
 // 事件沒有正常結束、或任務不是已認領的 failed 時讓測試失敗。
 func handleJobWithParseError(t *testing.T, parseErr error) (Job, *capturedLogs) {
+	t.Helper()
+	return handleJobWithParser(t, errorReturningParser{err: parseErr})
+}
+
+// handleJobWithParser 讓 worker 認領一個新任務，由指定的解析器處理，並回傳事件處理後讀回的 failed 任務與擷取的紀錄。
+// 事件沒有正常結束、或任務不是已認領的 failed 時讓測試失敗。
+func handleJobWithParser(t *testing.T, parser PhotoParser) (Job, *capturedLogs) {
 	t.Helper()
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
 	store := newMemoryJobStore()
 	store.Seed(pending)
 	logger, logs := newCapturedLogs()
-	worker := NewWorker(store, errorReturningParser{err: parseErr}, fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, WithWorkerLogger(logger))
+	worker := NewWorker(store, parser, fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, WithWorkerLogger(logger))
 
 	if err := worker.Handle(context.Background(), WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: pending.JobID}); err != nil {
 		t.Fatalf("解析失敗時 worker 應把任務保存為 failed 並完成事件：%v", err)
@@ -965,6 +996,106 @@ func TestWorkerStoresFixedExplanationForEachFailureCategory(t *testing.T) {
 			requireNoTechnicalTerms(t, job.Result.Errors[0])
 			requireStoredJobWithout(t, job, testCase.parseErr.Error(), failureTestInternalAddress, failureTestInternalHost)
 			requireNoSecretsInLogs(t, logs, testCase.parseErr.Error(), failureTestInternalAddress, failureTestInternalHost)
+			requireOneParseFailureRecord(t, logs, job.JobID, testCase.wantCategory, testCase.wantLevel)
+			requireOneSummary(t, logs, job.JobID, "failed")
+		})
+	}
+}
+
+// TestWorkerDiscardsPartialResultOfFailedParse 驗證解析器在出錯的同時回傳了部分結果 (含內部網址的錯誤訊息、一個照片網址與計數) 時，
+// 任務結果被只含該分類固定說明的新結果完全取代：說明只有固定句子、照片清單為空、計數與耗時為零，
+// 保存的任務與紀錄都不含內部網址、照片網址與解析器回傳的錯誤訊息；解析期限已到時仍以逾時說明收斂，也沒有照片網址。
+// spectra-scenario: backend-ai-photo-parser / Discard the partial result of a failed parse
+func TestWorkerDiscardsPartialResultOfFailedParse(t *testing.T) {
+	cases := []struct {
+		// name 是子測試名稱，說明這個案例的錯誤類型。
+		name string
+		// parseErr 是解析器回傳的錯誤，文字刻意含內部網址。
+		parseErr error
+		// wantMessage 是預期保存給使用者看的說明。
+		wantMessage string
+		// wantCategory 是預期寫進紀錄 failure_category 欄位的分類代號。
+		wantCategory string
+		// wantLevel 是預期的紀錄等級。
+		wantLevel string
+		// wantElapsedSinceCreation 為 true 時，預期耗時是任務建立到收斂的秒數 (逾時收斂與逾期任務相同)；為 false 時預期耗時為 0。
+		wantElapsedSinceCreation bool
+	}{
+		{
+			name:         "照片全部無法驗證且錯誤被包裝",
+			parseErr:     fmt.Errorf("驗證 %s 失敗：%w", failureTestInternalAddress, errNoVerifiedPhotos),
+			wantMessage:  failureTestPhotosUnverifiableMessage,
+			wantCategory: failureTestCategoryPhotosUnverifiable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "讀不到文章且錯誤被包裝",
+			parseErr:     fmt.Errorf("讀取 %s 失敗：%w", failureTestInternalAddress, errArticleRead),
+			wantMessage:  failureTestArticleUnreadableMessage,
+			wantCategory: failureTestCategoryArticleUnreadable,
+			wantLevel:    "WARN",
+		},
+		{
+			name:         "沒有對應分類的其他錯誤",
+			parseErr:     errors.New("連線 " + failureTestInternalAddress + " 失敗"),
+			wantMessage:  failureTestOtherMessage,
+			wantCategory: failureTestCategoryOther,
+			wantLevel:    "ERROR",
+		},
+		{
+			name:                     "解析期限已到且帶出部分結果",
+			parseErr:                 fmt.Errorf("驗證 %s 途中：%w", failureTestInternalAddress, errExtractionDeadline),
+			wantMessage:              deadlineTestTimeoutMessage,
+			wantCategory:             failureTestCategoryExtractionDeadline,
+			wantLevel:                "WARN",
+			wantElapsedSinceCreation: true,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			parser := partialResultParser{
+				result: JobResult{
+					TotalImages:         3,
+					SuccessfulDownloads: 1,
+					FailureDownloads:    2,
+					ImageURLs:           []string{failureTestPartialPhotoURL},
+					Errors:              []string{failureTestPartialErrorMessage},
+					ElapsedTime:         failureTestPartialElapsedTime,
+				},
+				err: testCase.parseErr,
+			}
+
+			job, logs := handleJobWithParser(t, parser)
+
+			wantResult := &JobResult{
+				TotalImages:         0,
+				SuccessfulDownloads: 0,
+				FailureDownloads:    0,
+				ImageURLs:           []string{},
+				Errors:              []string{testCase.wantMessage},
+				ElapsedTime:         0,
+			}
+			if testCase.wantElapsedSinceCreation {
+				if job.UpdatedAt == nil {
+					t.Fatalf("逾時收斂的任務應有更新時間：%+v", job)
+				}
+				wantResult.ElapsedTime = float64(*job.UpdatedAt - job.CreatedAt)
+			}
+			if !reflect.DeepEqual(job.Result, wantResult) {
+				t.Fatalf("失敗任務應只保存固定說明，不保留解析器回傳的結果：預期 %+v，實際 %+v", wantResult, job.Result)
+			}
+			if job.Result.ElapsedTime == failureTestPartialElapsedTime {
+				t.Fatalf("失敗任務不可沿用解析器回傳的耗時：%+v", job.Result)
+			}
+			forbidden := []string{
+				failureTestPartialPhotoURL,
+				failureTestPartialErrorMessage,
+				failureTestInternalAddress,
+				failureTestInternalHost,
+				testCase.parseErr.Error(),
+			}
+			requireStoredJobWithout(t, job, forbidden...)
+			requireNoSecretsInLogs(t, logs, forbidden...)
 			requireOneParseFailureRecord(t, logs, job.JobID, testCase.wantCategory, testCase.wantLevel)
 			requireOneSummary(t, logs, job.JobID, "failed")
 		})

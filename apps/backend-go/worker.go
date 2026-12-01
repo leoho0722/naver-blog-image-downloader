@@ -387,18 +387,21 @@ func (w *Worker) publishResult(ctx context.Context, claimedJob Job, result JobRe
 
 // persistResult 以條件寫入保存解析結果，回傳任務最後的終態；
 // 還無法確定終態（例如儲存失敗、需要重試）時回傳空字串和錯誤。
-// 解析失敗時，任務保存的說明依錯誤類型挑選固定的白話句子 (見 classifyParseFailure)，不含底層錯誤文字；
+// 解析失敗時，任務保存的結果改為「只含該分類固定說明的新結果」，完全取代解析器回傳的結果：
+// 說明依錯誤類型挑選固定的白話句子 (見 classifyParseFailure)，不含底層錯誤文字；
+// 解析器隨失敗一起回傳的錯誤訊息、照片網址與計數都一律捨棄，不論解析器出錯時回傳的是不是空結果 (worker 不依賴解析器守規矩)；
 // 底層錯誤只以分類代號寫進 parse_failed 紀錄。
 // 解析期限已到 (parseErr 是 errExtractionDeadline) 時，不保存一般的失敗說明，改以逾時失敗收斂，內容與逾期任務完全相同。
 func (w *Worker) persistResult(ctx context.Context, claimedJob Job, result JobResult, parseErr error) (string, error) {
-	result = normalizeJobResult(result)
 	status := jobStatusCompleted
 	if parseErr != nil {
 		status = jobStatusFailed
 		category, message := classifyParseFailure(parseErr)
-		result.Errors = append(result.Errors, message)
+		// 失敗時不使用解析器回傳的結果：改用只有固定說明的新結果，其餘欄位維持零值 (計數為 0、照片清單為空、耗時為 0)。
+		result = JobResult{Errors: []string{message}}
 		logParseFailure(w.logger, claimedJob.JobID, category)
 	}
+	result = normalizeJobResult(result)
 	deadlineReached := errors.Is(parseErr, errExtractionDeadline)
 
 	for attempt := 0; attempt < maxConditionalWrites; attempt++ {

@@ -857,14 +857,16 @@ def handle_package_worker(event, *, ai_image_hosts=None, client_factory=None):
         album_positions = None
         if indices is not None:
             total_count = len(image_urls)
-            # 只保留落在 -N 到 N-1 之間的整數索引（N 為相簿照片數）；超出範圍或不是整數的索引一律略過，
-            # 其餘照片照常打包
-            selected_indices = [i for i in indices if _is_package_index(i) and -total_count <= i < total_count]
+            # 索引代表照片在已發布清單中的位置（從 0 起算），只保留落在 0 到 N-1 之間的整數索引（N 為相簿照片數）；
+            # 負數、大於等於 N 或不是整數的索引一律視為超出範圍而略過，其餘照片照常打包
+            selected_indices = [i for i in indices if _is_package_index(i) and 0 <= i < total_count]
             skipped_count = len(indices) - len(selected_indices)
             if skipped_count:
-                helper.debug_print(f"打包 Worker 略過 {skipped_count} 個無效或超出範圍的索引，相簿共 {total_count} 張")
-            # 負數索引代表從尾端數回來，換算成它在相簿中實際的位置（從 1 起算）
-            album_positions = [(i if i >= 0 else total_count + i) + 1 for i in selected_indices]
+                helper.debug_print(
+                    f"打包 Worker 略過 {skipped_count} 個無效或超出範圍的索引（含負數），相簿共 {total_count} 張"
+                )
+            # 索引加 1 就是照片在相簿中實際的位置（從 1 起算），檔名缺漏時用它命名
+            album_positions = [i + 1 for i in selected_indices]
             image_urls = [image_urls[i] for i in selected_indices]
 
         if not image_urls:
