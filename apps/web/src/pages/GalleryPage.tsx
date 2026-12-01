@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 
 import DownloadProgress from "../components/download/DownloadProgress";
 import ImageViewer from "../components/gallery/ImageViewer";
@@ -14,6 +14,7 @@ export default function GalleryPage() {
   const { t } = useTranslation();
   const location = useLocation();
   const navigate = useNavigate();
+  const routeBlogId = useParams().blogId ?? "";
   const photos = useGalleryStore((s) => s.photos);
   const jobId = useGalleryStore((s) => s.jobId);
   const blogId = useGalleryStore((s) => s.blogId);
@@ -25,27 +26,61 @@ export default function GalleryPage() {
   const [viewerPhoto, setViewerPhoto] = useState<{ index: number } | null>(
     null,
   );
-  const loadedRef = useRef(false);
+  const navigationState = location.state as {
+    fetchResult?: FetchResult;
+    jobId?: string;
+  } | null;
+  const fetchResult = navigationState?.fetchResult;
+  const resultMatchesRoute = fetchResult?.blogId === routeBlogId;
+  const routeJobId = navigationState?.jobId ?? "";
+  const resultMatchesNavigation =
+    !fetchResult ||
+    (resultMatchesRoute &&
+      jobId === routeJobId &&
+      blogUrl === fetchResult.blogUrl);
 
   useEffect(() => {
-    if (loadedRef.current) return;
-    const state = location.state as { fetchResult?: FetchResult } | null;
-    if (state?.fetchResult) {
-      const { fetchResult } = state;
-      const jid = (location.state as Record<string, unknown>)?.jobId as
-        | string
-        | undefined;
-      load(
-        fetchResult.photos,
-        fetchResult.blogId,
-        jid ?? "",
-        fetchResult.blogUrl,
-      );
-      loadedRef.current = true;
-    } else if (photos.length === 0) {
-      navigate("/app");
+    const current = useGalleryStore.getState();
+    if (fetchResult) {
+      if (!resultMatchesRoute) {
+        navigate("/app", { replace: true });
+        return;
+      }
+
+      const isSameResult =
+        current.blogId === fetchResult.blogId &&
+        current.jobId === routeJobId &&
+        current.blogUrl === fetchResult.blogUrl;
+
+      if (!isSameResult) {
+        load(
+          fetchResult.photos,
+          fetchResult.blogId,
+          routeJobId,
+          fetchResult.blogUrl,
+        );
+        resetDownload();
+        setViewerPhoto(null);
+      }
+      return;
     }
-  }, [location.state, load, navigate, photos.length]);
+
+    if (current.blogId !== routeBlogId) {
+      navigate("/app", { replace: true });
+    }
+  }, [
+    fetchResult,
+    location.key,
+    blogId,
+    blogUrl,
+    jobId,
+    load,
+    navigate,
+    resetDownload,
+    resultMatchesRoute,
+    routeBlogId,
+    routeJobId,
+  ]);
 
   const handleViewPhoto = useCallback(
     (photo: PhotoEntity) => {
@@ -72,7 +107,9 @@ export default function GalleryPage() {
     resetDownload();
   }, [resetDownload]);
 
-  if (photos.length === 0) return null;
+  if (!routeBlogId || blogId !== routeBlogId || !resultMatchesNavigation) {
+    return null;
+  }
 
   const displayUrl = blogUrl.replace(/^https?:\/\//, "");
 
@@ -100,13 +137,15 @@ export default function GalleryPage() {
         </button>
       </div>
 
-      <SelectionToolbar
-        onDownloadAll={handleDownloadAll}
-        onDownloadSelected={handleDownloadSelected}
-      />
+      {photos.length > 0 && (
+        <SelectionToolbar
+          onDownloadAll={handleDownloadAll}
+          onDownloadSelected={handleDownloadSelected}
+        />
+      )}
       <PhotoGrid onViewPhoto={handleViewPhoto} />
 
-      {viewerPhoto !== null && (
+      {photos.length > 0 && viewerPhoto !== null && (
         <ImageViewer
           photos={photos}
           initialIndex={viewerPhoto.index}
@@ -117,7 +156,7 @@ export default function GalleryPage() {
         />
       )}
 
-      {downloadPhase !== "idle" && (
+      {photos.length > 0 && downloadPhase !== "idle" && (
         <DownloadProgress onClose={handleCloseDownload} />
       )}
     </div>

@@ -1,0 +1,117 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Dedicated HTTP API for Naver Blog photo parser testing.
+
+Parameters:
+  GoLambdaArn:
+    Type: String
+    Description: Test Go Lambda ARN; accepts an unqualified ARN or alias ARN.
+    AllowedPattern: '^arn:(aws|aws-us-gov|aws-cn):lambda:[a-z0-9-]+:[0-9]{12}:function:[A-Za-z0-9_-]+(:[A-Za-z0-9_-]+)?$'
+    ConstraintDescription: 請填入完整的測試用 Go Lambda ARN，可以附上別名 (alias)。
+
+  PythonLambdaArn:
+    Type: String
+    Description: Test Python Lambda ARN; accepts an unqualified ARN or alias ARN.
+    AllowedPattern: '^arn:(aws|aws-us-gov|aws-cn):lambda:[a-z0-9-]+:[0-9]{12}:function:[A-Za-z0-9_-]+(:[A-Za-z0-9_-]+)?$'
+    ConstraintDescription: 請填入完整的測試用 Python Lambda ARN，可以附上別名 (alias)。
+
+  TestWebOrigin:
+    Type: String
+    Description: Test Web preview origin only, without a path or trailing slash.
+    AllowedPattern: '^(https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?|http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?)$'
+    ConstraintDescription: 請填入 HTTPS 網站來源，或 localhost、本機迴路位址 (loopback) 的 HTTP 網站來源，且不可包含路徑。
+
+Resources:
+  TestHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: test-ai-photo-parser
+      ProtocolType: HTTP
+      Description: Dedicated HTTP API for AI photo parser testing.
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref TestWebOrigin
+        AllowMethods:
+          - POST
+        AllowHeaders:
+          - Content-Type
+          - Idempotency-Key
+
+  GoLambdaIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TestHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri:
+        Fn::Sub:
+          - arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations
+          - FunctionArn: !Ref GoLambdaArn
+      PayloadFormatVersion: "2.0"
+
+  PythonLambdaIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TestHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri:
+        Fn::Sub:
+          - arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${FunctionArn}/invocations
+          - FunctionArn: !Ref PythonLambdaArn
+      PayloadFormatVersion: "2.0"
+
+  GoLambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref GoLambdaArn
+      Principal: apigateway.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${TestHttpApi}/test/POST/api/photos/agent
+
+  PythonLambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref PythonLambdaArn
+      Principal: apigateway.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${TestHttpApi}/test/POST/api/photos
+
+  GoPhotoRoute:
+    Type: AWS::ApiGatewayV2::Route
+    DependsOn:
+      - GoLambdaInvokePermission
+    Properties:
+      ApiId: !Ref TestHttpApi
+      RouteKey: POST /api/photos/agent
+      Target: !Sub integrations/${GoLambdaIntegration}
+
+  PythonPhotoRoute:
+    Type: AWS::ApiGatewayV2::Route
+    DependsOn:
+      - PythonLambdaInvokePermission
+    Properties:
+      ApiId: !Ref TestHttpApi
+      RouteKey: POST /api/photos
+      Target: !Sub integrations/${PythonLambdaIntegration}
+
+  TestApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn:
+      - GoPhotoRoute
+      - PythonPhotoRoute
+    Properties:
+      ApiId: !Ref TestHttpApi
+      StageName: test
+      AutoDeploy: true
+      Description: Automatically deploys test routes.
+
+Outputs:
+  TestApiBaseUrl:
+    Description: Base URL of the test HTTP API without the stage.
+    Value: !GetAtt TestHttpApi.ApiEndpoint
+
+  TestApiStage:
+    Description: Stage value for the test Web VITE_API_STAGE setting.
+    Value: !Ref TestApiStage

@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@leoho0722/leokit':
+        specifier: 0.1.0
+        version: 0.1.0
       '@oddbird/popover-polyfill':
         specifier: ^0.7.3
         version: 0.7.3
@@ -212,6 +215,10 @@ packages:
 
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
+
+  '@leoho0722/leokit@0.1.0':
+    resolution: {integrity: sha512-G38X+R4VnjwCsBN1uKNUg0hCJ1FYpljWKrmgnOZFCPao6vw7quHfi5h+uEk3QV5lY61Vwzsj/zXVZKm3IuZlkA==, tarball: https://npm.pkg.github.com/download/@leoho0722/leokit/0.1.0/896b57f7eaed4e7f8827037e39602f688c78c30f}
+    engines: {node: '>=26'}
 
   '@mswjs/interceptors@0.41.3':
     resolution: {integrity: sha512-cXu86tF4VQVfwz8W1SPbhoRyHJkti6mjH/XJIxp40jhO4j2k1m4KYrEykxqWPkFF3vrK4rgQppBh//AwyGSXPA==}
@@ -1408,6 +1415,8 @@ snapshots:
     dependencies:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.5.5
+
+  '@leoho0722/leokit@0.1.0': {}
 
   '@mswjs/interceptors@0.41.3':
     dependencies:

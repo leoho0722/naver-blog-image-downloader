@@ -1,32 +1,125 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import BlogInputForm from "../../../components/blog-input/BlogInputForm";
 import FetchProgress from "../../../components/blog-input/FetchProgress";
+import { API_BASE_URL } from "../../../lib/config/api";
+import en from "../../../lib/i18n/messages/en.json";
 import {
   useBlogInputStore,
   type FetchError,
 } from "../../../lib/stores/use-blog-input-store";
 
-vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+const mockI18n = vi.hoisted(() => ({
+  // 目前模擬的語系
+  locale: "zh-TW" as "zh-TW" | "en" | "ja" | "ko",
+  // 為 true 且語系是 en 時，labels 沒列出的鍵改讀 en.json 的真實英文翻譯，
+  // 專門用來驗證錯誤訊息顯示的是英文翻譯；預設 false，其他測試仍直接回傳鍵名
+  useRealEnglishMessages: false,
+  // 各語系的翻譯；沒列出的鍵直接回傳鍵名（useRealEnglishMessages 為 true 時 en 例外）。
+  // 只有 en 另外提供兩個按鈕的文字，專門用來驗證語系切換時按鈕文字會更新，
+  // 其他測試仍用鍵名（例如 blogInputPaste）查詢按鈕
+  labels: {
+    "zh-TW": {
+      blogInputUrlLabel: "Naver Blog 文章網址",
+      blogInputAiPhotoParser: "使用 AI 解析",
+    },
+    en: {
+      blogInputUrlLabel: "Naver Blog post URL",
+      blogInputAiPhotoParser: "Use AI photo extraction",
+      blogInputPaste: "Paste",
+      blogInputFetchButton: "Fetch photos",
+    },
+    ja: {
+      blogInputUrlLabel: "Naver Blog の記事 URL",
+      blogInputAiPhotoParser: "AIで写真を解析",
+    },
+    ko: {
+      blogInputUrlLabel: "Naver Blog 게시물 URL",
+      blogInputAiPhotoParser: "AI로 사진 분석",
+    },
+  },
 }));
 
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({
+    t: (key: string) => {
+      const labels: Record<string, string> = mockI18n.labels[mockI18n.locale];
+      const label = labels[key];
+      if (label !== undefined) return label;
+      // 指定改讀真實英文翻譯時，labels 沒列出的鍵回傳 en.json 的英文值
+      if (mockI18n.useRealEnglishMessages && mockI18n.locale === "en") {
+        const english = (en as Record<string, unknown>)[key];
+        if (typeof english === "string") return english;
+      }
+      return key;
+    },
+  }),
+}));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  mockI18n.locale = "zh-TW";
+  mockI18n.useRealEnglishMessages = false;
+});
+
+// 測試用的文章網址（與規格範例相同）
+const ARTICLE_URL = "https://blog.naver.com/user/12345";
+
+// 沿用 Python 解析的 API 路徑（相對於 API_BASE_URL）
+const PYTHON_ROUTE = "/api/photos";
+
+// 瀏覽器在網路錯誤時丟出的原文，畫面上不應該出現
+const BROWSER_NETWORK_ERROR_TEXT = "Failed to fetch";
+
+// 後端回報的錯誤字串（與規格範例相同：被拒絕的文章網址）
+const SERVER_ERROR_MESSAGE = "請貼上單篇 Naver 部落格文章的網址。";
+
+// 一種失敗類型與它在 en 語系預期顯示的訊息
+interface LocalizedErrorCase {
+  // 失敗類型（store 保存的錯誤類型），同時是測試案例名稱的一部分
+  type: FetchError["type"];
+  // 警示區預期顯示的英文訊息（取自 en.json 的真實翻譯）
+  expectedMessage: string;
+}
+
+// 沒有後端字串時的五種失敗類型，與規格範例前五列的對應：
+// 網路錯誤、請求逾時、HTTP 503 重試後仍失敗、HTTP 500、其他失敗（如非 JSON 的 404）
+const LOCALIZED_ERROR_CASES: LocalizedErrorCase[] = [
+  { type: "networkError", expectedMessage: en.errorNetworkError },
+  { type: "timeout", expectedMessage: en.errorTimeout },
+  { type: "serverUnavailable", expectedMessage: en.errorServerUnavailable },
+  { type: "serverError", expectedMessage: en.errorServerError },
+  { type: "unknown", expectedMessage: en.errorGeneric },
+];
+
+// 取得網址輸入框
 function getUrlInput() {
-  return screen.getByRole("textbox", { name: "blogInputUrlLabel" });
+  return screen.getByRole("textbox");
+}
+
+// 取得 LeoKit 的「使用 AI 解析」開關（只有旗標開啟時才有）
+function getLeoKitToggle(name = "使用 AI 解析") {
+  return screen.getByRole("switch", { name });
 }
 
 describe("BlogInputForm 無障礙", () => {
   beforeEach(() => {
+    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "false");
+    mockI18n.locale = "zh-TW";
     useBlogInputStore.getState().reset();
   });
 
   // spectra-scenario: web-blog-input / Input has a programmatic label
-  it("網址輸入框以 blogInputUrlLabel 命名，placeholder 只當格式提示", () => {
+  it("網址輸入框以隱藏 label 命名，placeholder 只當格式提示", () => {
     render(<BlogInputForm />);
 
     const input = getUrlInput();
+    expect(input).toHaveAccessibleName("Naver Blog 文章網址");
+    expect(screen.getByLabelText("Naver Blog 文章網址")).toBe(input);
     expect(input).toHaveAttribute("placeholder", "blogInputUrlHint");
     expect(input).toHaveAttribute("name", "blogUrl");
     expect(input).toBeRequired();
@@ -41,6 +134,14 @@ describe("BlogInputForm 無障礙", () => {
 
     const paste = screen.getByRole("button", { name: "blogInputPaste" });
     expect(paste).not.toHaveAttribute("aria-label");
+  });
+
+  // spectra-scenario: web-blog-input / Use production photo extraction
+  it("旗標關閉時不顯示 AI 開關", () => {
+    render(<BlogInputForm />);
+
+    expect(getUrlInput()).toBeInTheDocument();
+    expect(screen.queryByRole("switch")).toBeNull();
   });
 
   // spectra-scenario: web-blog-input / App validation replaces the native bubble
@@ -94,6 +195,414 @@ describe("BlogInputForm 無障礙", () => {
       }
     },
   );
+});
+
+describe("LeoKit 網址輸入區塊（旗標關閉）", () => {
+  beforeEach(() => {
+    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "false");
+    mockI18n.locale = "zh-TW";
+    useBlogInputStore.getState().reset();
+  });
+
+  // spectra-scenario: web-blog-input / Use LeoKit controls in every deployment
+  // spectra-scenario: web-blog-input / Use production photo extraction / Production submission uses the Python route
+  it("旗標關閉時以 LeoKit 呈現輸入框與兩個按鈕，沒有 AI 開關，送出走 Python 路徑", async () => {
+    const user = userEvent.setup();
+    const requests: { path: string; body: Record<string, unknown> }[] = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input).slice(API_BASE_URL.length);
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        requests.push({ path, body });
+        const responseBody =
+          body.action === "status"
+            ? { status: "failed", result: { errors: ["測試用讀取錯誤"] } }
+            : { job_id: "python-job" };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => responseBody,
+        } as Response;
+      },
+    );
+
+    const { container } = render(<BlogInputForm />);
+
+    // 輸入框是 LeoKit 的 TextField：外層有 .lk-field，輸入框本體有 .lk-input
+    const input = getUrlInput();
+    expect(input).toHaveClass("lk-input");
+    expect(input.closest(".lk-field")).not.toBeNull();
+
+    // 兩個按鈕都是 LeoKit 的 Button，畫面上也沒有其他按鈕
+    const paste = screen.getByRole("button", { name: "blogInputPaste" });
+    const fetchButton = screen.getByRole("button", {
+      name: "blogInputFetchButton",
+    });
+    expect(paste).toHaveClass("lk-btn");
+    expect(fetchButton).toHaveClass("lk-btn");
+    expect(container.querySelectorAll(".lk-btn")).toHaveLength(2);
+    expect(container.querySelectorAll("button")).toHaveLength(2);
+
+    // 「擷取圖片」是表單裡的送出按鈕，「貼上」不會送出表單；旗標關閉時沒有 AI 開關
+    const form = container.querySelector("form");
+    expect(fetchButton.closest("form")).toBe(form);
+    expect(fetchButton).toHaveAttribute("type", "submit");
+    expect(paste).toHaveAttribute("type", "button");
+    expect(screen.queryByRole("switch")).toBeNull();
+
+    // 在 LeoKit 輸入框打字後按「擷取圖片」，表單送出並走 Python 解析的路徑
+    await user.type(input, ARTICLE_URL);
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      fireEvent.click(fetchButton);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const submissions = requests.filter(
+      (request) => request.body.action !== "status",
+    );
+    expect(submissions.map((request) => request.path)).toEqual([PYTHON_ROUTE]);
+    expect(submissions[0].body).toMatchObject({
+      action: "download",
+      blog_url: ARTICLE_URL,
+    });
+  });
+
+  // spectra-scenario: web-blog-input / Show the fetching state on the LeoKit buttons
+  it("請求進行中兩個按鈕停用，擷取按鈕顯示 blogInputFetching 的文字", () => {
+    render(<BlogInputForm />);
+    const paste = screen.getByRole("button", { name: "blogInputPaste" });
+    const fetchButton = screen.getByRole("button", {
+      name: "blogInputFetchButton",
+    });
+    expect(paste).toBeEnabled();
+    expect(fetchButton).toBeEnabled();
+
+    // 請求送出中（submitting）與等待結果中（processing）都算進行中
+    for (const fetchPhase of ["submitting", "processing"] as const) {
+      act(() => {
+        useBlogInputStore.setState({ fetchPhase });
+      });
+
+      expect(paste).toBeDisabled();
+      expect(fetchButton).toBeDisabled();
+      expect(fetchButton.textContent).toBe("blogInputFetching");
+      expect(paste.textContent).toBe("blogInputPaste");
+    }
+
+    // 請求結束回到閒置後，按鈕恢復可按，擷取按鈕換回原本的文字
+    act(() => {
+      useBlogInputStore.setState({ fetchPhase: "idle" });
+    });
+    expect(paste).toBeEnabled();
+    expect(fetchButton).toBeEnabled();
+    expect(fetchButton.textContent).toBe("blogInputFetchButton");
+  });
+
+  // spectra-scenario: web-blog-input / Preserve paste and drop in the LeoKit URL field
+  it("貼上與拖放的網址都能透過表單送出", async () => {
+    const user = userEvent.setup();
+    const originalClipboard = Object.getOwnPropertyDescriptor(
+      navigator,
+      "clipboard",
+    );
+    const readText = vi
+      .fn()
+      .mockResolvedValue("https://blog.naver.com/pasted/1");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { readText },
+    });
+
+    const requestBodies: Record<string, unknown>[] = [];
+    let submittedCount = 0;
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        requestBodies.push(body);
+        const responseBody =
+          body.action === "download"
+            ? { job_id: `paste-drop-job-${++submittedCount}` }
+            : { status: "failed", result: { errors: ["測試用讀取錯誤"] } };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => responseBody,
+        } as Response;
+      },
+    );
+
+    try {
+      const { container } = render(<BlogInputForm />);
+      const input = getUrlInput();
+      await user.click(screen.getByRole("button", { name: "blogInputPaste" }));
+      expect(input).toHaveValue("https://blog.naver.com/pasted/1");
+
+      vi.useFakeTimers();
+      vi.stubGlobal("fetch", fetchMock);
+      fireEvent.click(
+        screen.getByRole("button", { name: "blogInputFetchButton" }),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(
+        requestBodies
+          .filter((body) => body.action === "download")
+          .map((body) => body.blog_url),
+      ).toEqual(["https://blog.naver.com/pasted/1"]);
+
+      fireEvent.drop(container.querySelector("form")!, {
+        dataTransfer: {
+          getData: () => "https://blog.naver.com/dropped/2",
+        },
+      });
+      expect(input).toHaveValue("https://blog.naver.com/dropped/2");
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "blogInputFetchButton" }),
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(
+        requestBodies
+          .filter((body) => body.action === "download")
+          .map((body) => body.blog_url),
+      ).toEqual([
+        "https://blog.naver.com/pasted/1",
+        "https://blog.naver.com/dropped/2",
+      ]);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+    }
+  });
+});
+
+describe("LeoKit 測試部署控制項", () => {
+  beforeEach(() => {
+    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
+    mockI18n.locale = "zh-TW";
+    useBlogInputStore.getState().reset();
+  });
+
+  // spectra-scenario: web-blog-input / Input has a programmatic label
+  it("TextField 保留隱藏標籤、原生網址屬性與錯誤關聯", () => {
+    const { container } = render(<BlogInputForm />);
+    const input = getUrlInput();
+
+    expect(container.querySelector("form")).toHaveAttribute("novalidate");
+    expect(input).toHaveAccessibleName("Naver Blog 文章網址");
+    expect(screen.getByLabelText("Naver Blog 文章網址")).toBe(input);
+    expect(input).toHaveAttribute("id");
+    expect(input).toHaveAttribute("name", "blogUrl");
+    expect(input).toHaveAttribute("type", "url");
+    expect(input).toBeRequired();
+    expect(input).toHaveAttribute("autocapitalize", "none");
+    expect(input).toHaveAttribute("autocorrect", "off");
+    expect(input).toHaveAttribute("spellcheck", "false");
+    expect(input).toHaveAttribute("enterkeyhint", "go");
+
+    act(() => {
+      useBlogInputStore.setState({
+        error: { type: "invalidUrl" } as FetchError,
+        fetchPhase: "error",
+      });
+    });
+
+    const alert = screen.getByRole("alert");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input).toHaveAttribute("aria-describedby", alert.id);
+  });
+
+  // spectra-scenario: web-blog-input / Use the switch by keyboard
+  it("開關以 Space 鍵切換且預設關閉", async () => {
+    const user = userEvent.setup();
+    render(<BlogInputForm />);
+
+    const toggle = getLeoKitToggle();
+    expect(toggle).toHaveTextContent("使用 AI 解析");
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+
+    toggle.focus();
+    await user.keyboard(" ");
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+
+    await user.keyboard(" ");
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+  });
+
+  // spectra-scenario: web-blog-input / Change the extraction route for the next submission
+  it("預設以 Python 路徑送出，開啟開關後下一次改走 AI 路徑，且各自用自己的任務編號輪詢", async () => {
+    const user = userEvent.setup();
+    const requests: { path: string; body: Record<string, unknown> }[] = [];
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input).slice(API_BASE_URL.length);
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        requests.push({ path, body });
+        const responseBody =
+          body.action === "status"
+            ? { status: "failed", result: { errors: ["測試用讀取錯誤"] } }
+            : { job_id: path.endsWith("/agent") ? "agent-job" : "python-job" };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => responseBody,
+        } as Response;
+      },
+    );
+
+    render(<BlogInputForm />);
+    const toggle = getLeoKitToggle();
+    await user.type(getUrlInput(), "https://blog.naver.com/route/1");
+    vi.stubGlobal("fetch", fetchMock);
+
+    // 送出後等輪詢拿到失敗結果，表單就會解除鎖定，才能再送出下一次
+    const submitAndPoll = async () => {
+      vi.useFakeTimers();
+      try {
+        fireEvent.click(
+          screen.getByRole("button", { name: "blogInputFetchButton" }),
+        );
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3000);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    };
+
+    // 第一次：開關維持預設（關閉）
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    await submitAndPoll();
+
+    // 第二次：先用 Space 鍵開啟開關
+    toggle.focus();
+    await user.keyboard(" ");
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    await submitAndPoll();
+
+    expect(
+      requests
+        .filter((request) => request.body.action !== "status")
+        .map((request) => request.path),
+    ).toEqual(["/api/photos", "/api/photos/agent"]);
+    expect(
+      requests
+        .filter((request) => request.body.action === "status")
+        .map((request) => request.body.job_id),
+    ).toEqual(["python-job", "agent-job"]);
+  });
+
+  // spectra-scenario: web-blog-input / Preserve focus while updating the URL field
+  it("連續輸入時保留同一個輸入節點與焦點", async () => {
+    const user = userEvent.setup();
+    render(<BlogInputForm />);
+    const input = getUrlInput();
+    await user.type(input, "https://blog.naver.com/user/1");
+
+    expect(getUrlInput()).toBe(input);
+    expect(input).toHaveValue("https://blog.naver.com/user/1");
+    expect(input).toHaveFocus();
+  });
+
+  // spectra-scenario: web-blog-input / Refresh accessible labels when the locale changes
+  // spectra-scenario: web-blog-input / Refresh accessible labels when the locale changes / Switch the test form from Traditional Chinese to English
+  it("語系改變時更新 TextField、Toggle 與按鈕的文字", () => {
+    const { rerender } = render(<BlogInputForm />);
+    const toggle = getLeoKitToggle();
+    const input = getUrlInput();
+    const paste = screen.getByRole("button", { name: "blogInputPaste" });
+    const fetchButton = screen.getByRole("button", {
+      name: "blogInputFetchButton",
+    });
+
+    mockI18n.locale = "en";
+    rerender(<BlogInputForm />);
+
+    expect(screen.getByRole("textbox", { name: "Naver Blog post URL" })).toBe(
+      input,
+    );
+    expect(
+      screen.getByRole("switch", { name: "Use AI photo extraction" }),
+    ).toBe(toggle);
+    expect(toggle).toHaveTextContent("Use AI photo extraction");
+    // 兩個按鈕也跟著換成新語系的文字，而且還是原本那兩個節點
+    expect(screen.getByRole("button", { name: "Paste" })).toBe(paste);
+    expect(screen.getByRole("button", { name: "Fetch photos" })).toBe(
+      fetchButton,
+    );
+  });
+
+  it("載入中停用輸入框、貼上、送出與 AI 開關", () => {
+    act(() => {
+      useBlogInputStore.setState({ fetchPhase: "submitting" });
+    });
+    render(<BlogInputForm />);
+
+    expect(getLeoKitToggle()).toBeDisabled();
+    expect(getUrlInput()).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "blogInputPaste" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "blogInputFetching" }),
+    ).toBeDisabled();
+  });
+});
+
+describe("BlogInputForm 錯誤訊息套用多語系", () => {
+  beforeEach(() => {
+    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "false");
+    // 英文語系，且 labels 沒列出的鍵改讀 en.json 的真實英文翻譯
+    mockI18n.locale = "en";
+    mockI18n.useRealEnglishMessages = true;
+    useBlogInputStore.getState().reset();
+  });
+
+  // spectra-scenario: web-blog-input / Show a localized network error
+  // spectra-scenario: web-blog-input / Show a localized network error / Failure type to displayed message
+  it.each(LOCALIZED_ERROR_CASES)(
+    "英文語系下失敗類型 $type 沒有後端字串時，警示區顯示對應的英文翻譯且不出現瀏覽器原文",
+    ({ type, expectedMessage }) => {
+      render(<BlogInputForm />);
+      act(() => {
+        // 只帶失敗類型、不帶 message，模擬沒有後端字串的失敗
+        useBlogInputStore.setState({ error: { type }, fetchPhase: "error" });
+      });
+
+      const alert = screen.getByRole("alert");
+      expect(alert.textContent).toBe(expectedMessage);
+      expect(alert).not.toHaveTextContent(BROWSER_NETWORK_ERROR_TEXT);
+    },
+  );
+
+  // spectra-scenario: web-blog-input / Show a localized network error / Failure type to displayed message
+  it("錯誤帶後端字串時，警示區顯示該字串而不是翻譯", () => {
+    render(<BlogInputForm />);
+    act(() => {
+      useBlogInputStore.setState({
+        error: { type: "unknown", message: SERVER_ERROR_MESSAGE },
+        fetchPhase: "error",
+      });
+    });
+
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe(SERVER_ERROR_MESSAGE);
+    expect(alert).not.toHaveTextContent(en.errorGeneric);
+  });
 });
 
 describe("FetchProgress 步驟語意", () => {

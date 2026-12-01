@@ -40,6 +40,56 @@ openspec/      — Spectra SDD specs 與 change proposals
 > 最後一版程式碼與規格保存在 `mobile-v1.6.1` tag，可用
 > `git checkout mobile-v1.6.1 -- apps/mobile openspec/specs` 取回。
 
+## 開發環境（Dev Container）
+
+repo 根目錄的 Dev Container 會掛載整個工作區，提供 Node.js 26、pnpm 10、Python 3.12、Go 1.27 與 AWS CLI v2。官方 Anthropic Go SDK v2.15.0 要求 Go 1.25 以上，Go 1.27 可供後續 Go 實作使用。
+
+### 使用 VS Code
+
+在 repo 根目錄開啟 VS Code：
+
+```bash
+code .
+```
+
+接著執行命令面板中的 `Dev Containers: Reopen in Container`。容器啟動後，在 VS Code 終端機執行下列版本檢查命令。
+
+### 使用 Dev Container CLI
+
+先切換到 repo 根目錄，再啟動並進入容器驗證版本：
+
+```bash
+devcontainer up --workspace-folder .
+devcontainer exec --workspace-folder . node --version
+devcontainer exec --workspace-folder . pnpm --version
+devcontainer exec --workspace-folder . python --version
+devcontainer exec --workspace-folder . go version
+devcontainer exec --workspace-folder . aws --version
+```
+
+預期輸出分別以 `v26.`、`10.`、`Python 3.12.`、`go version go1.27.` 和 `aws-cli/2.` 開頭。這些命令只驗證工具版本，不會登入 AWS。Dev Container 設定不掛載主機 AWS 憑證，也不在映像或設定檔內保存 AWS、GitHub Packages 或 Anthropic 憑證；需要服務存取權時，請在執行階段使用核准的登入方式。
+
+### 安裝 GitHub Packages 的 LeoKit
+
+Web 依賴的 LeoKit 發布在 GitHub Packages。先透過核准的本機憑證注入方式，將唯讀套件 token 提供給容器終端機的 `NODE_AUTH_TOKEN` 環境變數。不要將 token 寫入 repo、指令或設定檔。
+
+在 repo 根目錄執行下列命令。暫存的 npm 使用者設定只引用環境變數，不包含憑證值，並會在子 shell 結束時刪除：
+
+```bash
+cd apps/web
+(
+  set -eu
+  npm_userconfig_file="$(mktemp)"
+  trap 'rm -f "$npm_userconfig_file"' EXIT
+  cat > "$npm_userconfig_file" <<'EOF'
+//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
+EOF
+  NPM_CONFIG_USERCONFIG="$npm_userconfig_file" pnpm install --frozen-lockfile
+)
+```
+
+在 Dev Container 內安裝時，pnpm 的套件快取會放在容器使用者家目錄的 `/home/vscode/.local/share/pnpm/store`（由 `.devcontainer/devcontainer.json` 的 `npm_config_store_dir` 指定），不會出現在 repo 內。快取內含 LeoKit 套件內容，根目錄 `.gitignore` 也已排除 `.pnpm-store/`，避免誤提交。
+
 ## 快速開始
 
 ```bash
@@ -50,7 +100,7 @@ make deploy   # 建 image → 推 ECR → 更新 Lambda
 
 # Web
 cd apps/web
-pnpm install
+pnpm install --frozen-lockfile
 pnpm dev      # 開發伺服器 http://localhost:5173
 ```
 

@@ -7,7 +7,8 @@ import os
 import re
 import tempfile
 import zipfile
-from urllib.parse import unquote
+from collections.abc import Collection
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 import boto3
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -22,6 +23,17 @@ from router import route
 job_store = JobStore()
 log_store = LogStore()
 package_store = PackageStore()
+
+_AI_ALLOWED_IMAGE_HOSTS = frozenset({"postfiles.pstatic.net", "mblogthumb-phinf.pstatic.net"})
+_AI_IMAGE_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_AI_IMAGE_MAX_REDIRECTS = 4
+_AI_MAX_FILENAME_BYTES = 255
+_AI_PACKAGE_PROCESSING_MESSAGE = "AI 解析尚未完成，請稍後再試。"
+_AI_PACKAGE_FAILED_MESSAGE = "AI 解析已失敗，無法打包，請重新提交文章。"
+_AI_STATUS_CONFLICT_MESSAGE = "任務狀態更新發生競爭，請稍後重試。"
+_AI_STATUS_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法查詢狀態。"
+# 打包入口與打包 worker 發現 AI 任務資料格式錯誤（例如到期時間讀不懂）時，共用的錯誤訊息
+_AI_PACKAGE_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法打包。"
 
 
 def _dedup_urls(img_urls: list[str]) -> list[str]:
@@ -244,7 +256,7 @@ def _handle_submit(body, context):
 
     Args:
         body (dict): 請求內容，需包含 blog_url
-        context: Lambda context，用於取得 function_name 進行非同步自呼叫
+        context: Lambda context，用於取得 invoked_function_arn 進行非同步自呼叫
 
     Returns:
         API Gateway 回應 dict（HTTP 202 含 job_id，或 400 錯誤）
@@ -260,7 +272,7 @@ def _handle_submit(body, context):
 
     # 非同步呼叫自身處理
     boto3.client("lambda").invoke(
-        FunctionName=context.function_name,
+        FunctionName=context.invoked_function_arn,
         InvocationType="Event",
         Payload=json.dumps(
             {
@@ -277,14 +289,15 @@ def _handle_submit(body, context):
     return response
 
 
-def _handle_status(body):
+def _handle_status(body, now: int | None = None):
     """查詢任務狀態與結果
 
     Args:
         body (dict): 請求內容，需包含 job_id
 
     Returns:
-        API Gateway 回應 dict（HTTP 200/404/500 含任務狀態）
+        API Gateway 回應 dict（HTTP 200/404/500 含任務狀態；逾期收斂持續競爭回 503，
+        AI 任務資料格式錯誤回 500 且只帶 error）
     """
     job_id = body.get("job_id")
     if not job_id:
@@ -292,7 +305,26 @@ def _handle_status(body):
         helper.debug_print(f"Response: {response}")
         return response
 
-    job = job_store.get_job(job_id)
+    job, etag = job_store.get_job_with_etag(job_id)
+    if not job:
+        response = build_response(404, {"error": "任務不存在"})
+        helper.debug_print(f"Response: {response}")
+        return response
+
+    try:
+        job = job_store.expire_ai_job_if_needed(job_id, job, etag, now=now)
+    except RuntimeError as error:
+        # 逾期任務的收斂寫入一直被其他寫入搶先，請用戶端稍後再查詢
+        helper.debug_print(f"任務 {job_id} 逾期收斂持續競爭: {error}")
+        response = build_response(503, {"error": _AI_STATUS_CONFLICT_MESSAGE})
+        helper.debug_print(f"Response: {response}")
+        return response
+    except ValueError as error:
+        # 任務文件的 AI 欄位無法解析（例如 expires_at），不回傳任務狀態
+        helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
+        response = build_response(500, {"error": _AI_STATUS_MALFORMED_MESSAGE})
+        helper.debug_print(f"Response: {response}")
+        return response
     if not job:
         response = build_response(404, {"error": "任務不存在"})
         helper.debug_print(f"Response: {response}")
@@ -354,6 +386,23 @@ def _compute_cache_key(job_id: str, indices: list[int] | None) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def _ai_package_rejection_message(job: dict | None) -> str:
+    """依 AI 任務已保存的狀態決定不能打包的原因
+
+    已失敗的任務請使用者重新提交；其他情況（處理中、讀不到或無法判斷）一律請使用者稍後再試。
+
+    Args:
+        job (dict | None): 重新讀到的任務資料
+
+    Returns:
+        str: 正體中文的拒絕訊息
+    """
+    status = job.get("status") if isinstance(job, dict) else None
+    if status == JobStatus.FAILED:
+        return _AI_PACKAGE_FAILED_MESSAGE
+    return _AI_PACKAGE_PROCESSING_MESSAGE
+
+
 def _handle_package(body, context):
     """處理打包請求：檢查快取 → 建立 S3 任務 → 非同步呼叫 worker → 回傳 package_id
 
@@ -364,15 +413,31 @@ def _handle_package(body, context):
         context: Lambda context
 
     Returns:
-        API Gateway 回應 dict（HTTP 200 快取命中 / HTTP 202 新任務 / 400/404 錯誤）
+        API Gateway 回應 dict（HTTP 200 快取命中 / HTTP 202 新任務 / 400/404/409 錯誤；
+        AI 任務資料格式錯誤回 500 且只帶 error）
     """
     job_id = body.get("job_id")
     if not job_id:
         return build_response(400, {"error": "缺少 job_id 參數"})
 
-    job = job_store.get_job(job_id)
+    job, etag = job_store.get_job_with_etag(job_id)
     if not job:
         return build_response(404, {"error": "任務不存在"})
+
+    if job.get("parser") == "ai":
+        try:
+            job = job_store.expire_ai_job_if_needed(job_id, job, etag)
+        except RuntimeError:
+            # 逾期收斂一直被其他寫入搶先：重讀已保存的狀態，再決定拒絕訊息
+            return build_response(409, {"error": _ai_package_rejection_message(job_store.get_job(job_id))})
+        except ValueError as error:
+            # 任務文件的 AI 欄位無法解析（例如 expires_at）：不查快取、不派送 worker，也不回傳打包狀態
+            helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
+            return build_response(500, {"error": _AI_PACKAGE_MALFORMED_MESSAGE})
+        if not job:
+            return build_response(404, {"error": "任務不存在"})
+        if job.get("status") != JobStatus.COMPLETED:
+            return build_response(409, {"error": _ai_package_rejection_message(job)})
 
     indices = body.get("indices")
     cache_key = _compute_cache_key(job_id, indices)
@@ -400,7 +465,7 @@ def _handle_package(body, context):
     helper.debug_print(f"已建立打包任務: {package_id}，準備非同步呼叫 worker")
 
     boto3.client("lambda").invoke(
-        FunctionName=context.function_name,
+        FunctionName=context.invoked_function_arn,
         InvocationType="Event",
         Payload=json.dumps(
             {
@@ -450,12 +515,192 @@ def _handle_package_status(body):
     return build_response(200, response_body)
 
 
-async def _download_images_async(image_urls: list[str], tmp_dir: str) -> list[tuple[str, str]]:
+def _get_ai_image_hosts(config_value: str | Collection[str] | None = None) -> frozenset[str]:
+    """讀取並驗證 AI 任務可使用的圖片主機清單"""
+    configured_hosts = os.environ.get("AI_IMAGE_HOSTS") if config_value is None else config_value
+    if isinstance(configured_hosts, str):
+        entries = configured_hosts.split(",")
+    elif isinstance(configured_hosts, Collection):
+        entries = configured_hosts
+    else:
+        entries = ()
+
+    hosts = set()
+    for entry in entries:
+        if not isinstance(entry, str):
+            raise ValueError("AI_IMAGE_HOSTS 設定格式錯誤。")
+        host = entry.strip().lower()
+        if (
+            not host
+            or not re.fullmatch(r"[a-z0-9.-]+", host)
+            or host.endswith(".")
+            or host not in _AI_ALLOWED_IMAGE_HOSTS
+            or host in hosts
+        ):
+            raise ValueError("AI_IMAGE_HOSTS 必須只列出核准的 HTTPS 圖片主機。")
+        hosts.add(host)
+
+    if not hosts:
+        raise ValueError("AI_IMAGE_HOSTS 未設定或沒有有效的圖片主機。")
+    return frozenset(hosts)
+
+
+def _validate_ai_image_url(image_url: str, allowed_hosts: Collection[str]) -> str:
+    """在發出請求前驗證 AI 圖片網址的 HTTPS、主機與連接埠"""
+    if (
+        not isinstance(image_url, str)
+        or not image_url
+        or image_url != image_url.strip()
+        or any(ord(char) < 32 or ord(char) == 127 for char in image_url)
+    ):
+        raise ValueError("AI 圖片網址格式錯誤。")
+
+    try:
+        parsed = urlsplit(image_url)
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("AI 圖片網址格式錯誤。") from error
+
+    hostname = parsed.hostname
+    if (
+        parsed.scheme.lower() != "https"
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or port is not None
+        or parsed.netloc.lower() != hostname.lower()
+        or hostname.endswith(".")
+        or hostname.lower() not in allowed_hosts
+    ):
+        raise ValueError("AI 圖片網址未使用核准的 HTTPS 主機。")
+
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
+
+
+def _replace_unsafe_filename_chars(name: str) -> str:
+    """保留 Unicode 字母、數字與 _ . -，其他字元一律換成 _"""
+    return "".join(char if char.isalpha() or char.isdecimal() or char in "_.-" else "_" for char in name)
+
+
+def _unique_ai_zip_filenames(image_urls: list[str], album_positions: list[int] | None = None) -> list[str]:
+    """為 AI 圖片產生安全、大小寫不重複且避開暫存 ZIP 的檔名
+
+    檔名保留網址中的 Unicode 字母與數字（例如韓文），長度以 UTF-8 位元組計算。
+    無法使用原始檔名的照片會改叫 photo_<相簿位置>.jpg，編號是照片在相簿中的位置，
+    不是它在這次打包範圍裡的順序。
+
+    Args:
+        image_urls (list[str]): 這次要打包的圖片網址（已依選取範圍篩選）
+        album_positions (list[int] | None): 與 image_urls 一一對應、從 1 起算的相簿位置；
+            None 表示打包全部，位置就是 1 到 N
+
+    Returns:
+        與 image_urls 同順序的檔名列表
+
+    Raises:
+        ValueError: album_positions 的數量與 image_urls 不一致時拋出
+    """
+    if album_positions is None:
+        album_positions = list(range(1, len(image_urls) + 1))
+    elif len(album_positions) != len(image_urls):
+        raise ValueError("相簿位置的數量必須與圖片網址一致。")
+
+    used_names = {"images.zip"}
+    filenames = []
+
+    for album_position, image_url in zip(album_positions, image_urls, strict=True):
+        if not isinstance(image_url, str):
+            decoded_name = ""
+        else:
+            try:
+                encoded_name = urlsplit(image_url).path.rsplit("/", 1)[-1]
+                # 以嚴格模式解碼：不是合法 UTF-8 的檔名會拋出 ValueError，改用 photo_<相簿位置>.jpg
+                decoded_name = unquote(encoded_name, errors="strict")
+            except ValueError:
+                decoded_name = ""
+
+        if (
+            not decoded_name.strip()
+            or decoded_name in {".", ".."}
+            or "/" in decoded_name
+            or "\\" in decoded_name
+            or any(ord(char) < 32 or ord(char) == 127 for char in decoded_name)
+        ):
+            decoded_name = f"photo_{album_position}.jpg"
+
+        safe_name = _replace_unsafe_filename_chars(decoded_name).lstrip(".")
+        stem, extension = os.path.splitext(safe_name)
+        stem = stem.strip("._-")
+        if not stem:
+            stem = f"photo_{album_position}"
+        if not extension or not re.fullmatch(r"\.[A-Za-z0-9]{1,12}", extension):
+            extension = ".jpg"
+
+        suffix_text = ""
+        filename = _compose_ai_filename(stem, suffix_text, extension)
+        suffix = 2
+        while filename.casefold() in used_names:
+            suffix_text = f"_{suffix}"
+            filename = _compose_ai_filename(stem, suffix_text, extension)
+            suffix += 1
+        used_names.add(filename.casefold())
+        filenames.append(filename)
+
+    return filenames
+
+
+def _compose_ai_filename(stem: str, suffix: str, extension: str) -> str:
+    """依 UTF-8 位元組截短安全檔名，並為副檔名與重名後綴保留容量
+
+    整個檔名（含後綴與副檔名）不超過 255 位元組；截短時不會切開多位元組字元。
+    """
+    available_stem_bytes = _AI_MAX_FILENAME_BYTES - len(suffix.encode("utf-8")) - len(extension.encode("utf-8"))
+    if available_stem_bytes < 1:
+        raise ValueError("AI 圖片檔名無法符合檔案系統限制。")
+    # 先照位元組切，再丟掉尾端被切開、不完整的字元
+    truncated_stem = stem.encode("utf-8")[:available_stem_bytes].decode("utf-8", errors="ignore")
+    if not truncated_stem:
+        raise ValueError("AI 圖片檔名無法符合檔案系統限制。")
+    return f"{truncated_stem}{suffix}{extension}"
+
+
+async def _request_ai_image(client, image_url: str, allowed_hosts: Collection[str]):
+    """逐跳查核 AI 圖片重新導向，且只回傳核准目的地的回應"""
+    current_url = _validate_ai_image_url(image_url, allowed_hosts)
+    redirects_followed = 0
+
+    while True:
+        response = await client.get(current_url, follow_redirects=False)
+        if response.status_code not in _AI_IMAGE_REDIRECT_STATUSES:
+            return response
+
+        location = response.headers.get("location")
+        await response.aclose()
+        if not location or any(ord(char) < 32 or ord(char) == 127 for char in location):
+            raise ValueError("AI 圖片重新導向網址無效。")
+        if redirects_followed >= _AI_IMAGE_MAX_REDIRECTS:
+            raise ValueError("AI 圖片重新導向次數超過限制。")
+
+        current_url = _validate_ai_image_url(urljoin(current_url, location), allowed_hosts)
+        redirects_followed += 1
+
+
+async def _download_images_async(
+    image_urls: list[str],
+    tmp_dir: str,
+    ai_image_hosts: str | Collection[str] | None = None,
+    client_factory=None,
+    album_positions: list[int] | None = None,
+) -> list[tuple[str, str]]:
     """以 httpx AsyncClient 併發下載圖片至暫存目錄
 
     Args:
         image_urls (list[str]): 圖片 URL 列表
         tmp_dir (str): 暫存目錄路徑
+        ai_image_hosts: AI 任務核准的圖片主機；None 表示舊任務，不做主機檢查
+        client_factory: 建立 HTTP 用戶端的函式，測試時用來換成替身
+        album_positions (list[int] | None): 與 image_urls 一一對應、從 1 起算的相簿位置，
+            只供 AI 任務替無法使用原始檔名的照片命名；None 表示位置是 1 到 N
 
     Returns:
         成功下載的 (檔名, 檔案路徑) 列表
@@ -464,22 +709,28 @@ async def _download_images_async(image_urls: list[str], tmp_dir: str) -> list[tu
 
     downloaded = []
     max_concurrency = 8
+    allowed_ai_hosts = None if ai_image_hosts is None else _get_ai_image_hosts(ai_image_hosts)
+    ai_filenames = _unique_ai_zip_filenames(image_urls, album_positions) if allowed_ai_hosts is not None else None
+    client_constructor = client_factory or httpx.AsyncClient
 
-    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+    async with client_constructor(timeout=30.0, follow_redirects=allowed_ai_hosts is None) as client:
         for batch_start in range(0, len(image_urls), max_concurrency):
             batch = image_urls[batch_start : batch_start + max_concurrency]
             tasks = []
             for i, url in enumerate(batch):
                 idx = batch_start + i
-                # 從 URL path 提取原始檔名（去掉 query string，解碼 percent-encoding）
-                url_path = url.split("?")[0]
-                original_name = unquote(url_path.rsplit("/", 1)[-1])
-                if not original_name or "." not in original_name:
-                    ext = re.search(r"\.(jpg|jpeg|png|gif)", url, re.IGNORECASE)
-                    original_name = f"{idx + 1}{ext.group(0) if ext else '.jpg'}"
-                filename = original_name
+                if ai_filenames is not None:
+                    filename = ai_filenames[idx]
+                else:
+                    # 從 URL path 提取原始檔名（去掉 query string，解碼 percent-encoding）
+                    url_path = url.split("?")[0]
+                    original_name = unquote(url_path.rsplit("/", 1)[-1])
+                    if not original_name or "." not in original_name:
+                        ext = re.search(r"\.(jpg|jpeg|png|gif)", url, re.IGNORECASE)
+                        original_name = f"{idx + 1}{ext.group(0) if ext else '.jpg'}"
+                    filename = original_name
                 filepath = os.path.join(tmp_dir, filename)
-                tasks.append(_download_one(client, url, filepath, filename))
+                tasks.append(_download_one(client, url, filepath, filename, allowed_ai_hosts))
             results = await asyncio.gather(*tasks, return_exceptions=True)
             for result in results:
                 if isinstance(result, tuple):
@@ -489,7 +740,7 @@ async def _download_images_async(image_urls: list[str], tmp_dir: str) -> list[tu
     return downloaded
 
 
-async def _download_one(client, url: str, filepath: str, filename: str) -> tuple[str, str]:
+async def _download_one(client, url: str, filepath: str, filename: str, ai_image_hosts=None) -> tuple[str, str]:
     """下載單張圖片
 
     Args:
@@ -504,14 +755,17 @@ async def _download_one(client, url: str, filepath: str, filename: str) -> tuple
     Raises:
         Exception: 下載失敗時拋出
     """
-    resp = await client.get(url)
+    if ai_image_hosts is None:
+        resp = await client.get(url)
+    else:
+        resp = await _request_ai_image(client, url, ai_image_hosts)
     resp.raise_for_status()
     with open(filepath, "wb") as f:
         f.write(resp.content)
     return filename, filepath
 
 
-def handle_package_worker(event):
+def handle_package_worker(event, *, ai_image_hosts=None, client_factory=None):
     """背景 worker：下載圖片、打包為 ZIP、上傳至 S3
 
     由 _handle_package 透過 Lambda 非同步呼叫觸發。
@@ -526,21 +780,65 @@ def handle_package_worker(event):
     helper.debug_print(f"打包 Worker 開始: {package_id}，job: {job_id}，indices: {indices}")
 
     try:
-        job = job_store.get_job(job_id)
-        if not job or not job.get("result"):
+        job, etag = job_store.get_job_with_etag(job_id)
+        if not job:
             package_store.update_package(package_id, PackageStatus.FAILED, {"error": "原始任務不存在或無結果"})
             return
 
+        if job.get("parser") == "ai":
+            try:
+                job = job_store.expire_ai_job_if_needed(job_id, job, etag)
+            except RuntimeError:
+                # 逾期收斂一直被其他寫入搶先：重讀已保存的狀態，再決定失敗訊息
+                rejection = _ai_package_rejection_message(job_store.get_job(job_id))
+                package_store.update_package(package_id, PackageStatus.FAILED, {"error": rejection})
+                return
+            except ValueError as error:
+                # 任務文件的 AI 欄位無法解析（例如 expires_at）：把打包標為失敗，不下載圖片
+                helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
+                package_store.update_package(package_id, PackageStatus.FAILED, {"error": _AI_PACKAGE_MALFORMED_MESSAGE})
+                return
+            if not job:
+                package_store.update_package(package_id, PackageStatus.FAILED, {"error": "原始任務不存在或無結果"})
+                return
+            if job.get("status") != JobStatus.COMPLETED:
+                package_store.update_package(
+                    package_id,
+                    PackageStatus.FAILED,
+                    {"error": _ai_package_rejection_message(job)},
+                )
+                return
+
+        if not job.get("result"):
+            package_store.update_package(package_id, PackageStatus.FAILED, {"error": "原始任務不存在或無結果"})
+            return
+
+        allowed_ai_hosts = _get_ai_image_hosts(ai_image_hosts) if job.get("parser") == "ai" else None
+
         image_urls = job["result"].get("image_urls", [])
+        # 打包全部時為 None，檔名函式會把位置視為 1 到 N
+        album_positions = None
         if indices is not None:
-            image_urls = [image_urls[i] for i in indices if i < len(image_urls)]
+            total_count = len(image_urls)
+            selected_indices = [i for i in indices if i < total_count]
+            # 負數索引代表從尾端數回來，換算成它在相簿中實際的位置（從 1 起算）
+            album_positions = [(i if i >= 0 else total_count + i) + 1 for i in selected_indices]
+            image_urls = [image_urls[i] for i in selected_indices]
 
         if not image_urls:
             package_store.update_package(package_id, PackageStatus.FAILED, {"error": "沒有可打包的圖片"})
             return
 
         with tempfile.TemporaryDirectory(prefix="pkg_") as tmp_dir:
-            downloaded = asyncio.run(_download_images_async(image_urls, tmp_dir))
+            downloaded = asyncio.run(
+                _download_images_async(
+                    image_urls,
+                    tmp_dir,
+                    ai_image_hosts=allowed_ai_hosts,
+                    client_factory=client_factory,
+                    album_positions=album_positions,
+                )
+            )
 
             if not downloaded:
                 package_store.update_package(package_id, PackageStatus.FAILED, {"error": "所有圖片下載失敗"})

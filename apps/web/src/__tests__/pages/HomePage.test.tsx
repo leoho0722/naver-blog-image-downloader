@@ -20,7 +20,10 @@ vi.mock("../../lib/hooks/use-clipboard", () => ({
 }));
 
 vi.mock("../../components/blog-input/BlogInputForm", () => ({
-  default: () => <div data-testid="blog-input-form" />,
+  default: () => {
+    const errorMessage = useBlogInputStore((s) => s.error?.message);
+    return <div data-testid="blog-input-form">{errorMessage}</div>;
+  },
 }));
 
 vi.mock("../../components/blog-input/FetchProgress", () => ({
@@ -47,6 +50,14 @@ const FETCH_RESULT: FetchResult = {
   failureDownloads: 0,
 };
 
+const EMPTY_FETCH_RESULT: FetchResult = {
+  ...FETCH_RESULT,
+  photos: [],
+  blogId: "empty-post",
+  blogUrl: "https://blog.naver.com/empty-post",
+  totalImages: 0,
+};
+
 describe("HomePage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -60,6 +71,7 @@ describe("HomePage", () => {
     });
   });
 
+  // spectra-scenario: web-blog-input / Successful fetch with navigation
   it("fetchPhase 為 completed 且 fetchResult 存在時，導航到 gallery 並傳入正確 state", () => {
     render(<HomePage />);
 
@@ -78,6 +90,24 @@ describe("HomePage", () => {
     });
   });
 
+  // spectra-scenario: web-photo-gallery / No photos returned from fetch
+  it("完成但沒有照片時仍以該篇文章與 job ID 導覽到相簿", () => {
+    render(<HomePage />);
+
+    act(() => {
+      useBlogInputStore.setState({
+        fetchPhase: "completed",
+        fetchResult: EMPTY_FETCH_RESULT,
+        jobId: "empty-job-001",
+      });
+    });
+
+    expect(mockNavigate).toHaveBeenCalledWith("/app/gallery/empty-post", {
+      state: { fetchResult: EMPTY_FETCH_RESULT, jobId: "empty-job-001" },
+    });
+  });
+
+  // spectra-scenario: web-blog-input / Store reset after navigation
   it("navigate 後 store 被 reset", () => {
     render(<HomePage />);
 
@@ -98,6 +128,27 @@ describe("HomePage", () => {
     expect(state.jobId).toBeNull();
   });
 
+  // spectra-scenario: web-blog-input / Store reset after navigation
+  it("navigate 被呼叫的當下 store 還沒清空，之後才 reset", () => {
+    // 記錄 navigate 被呼叫那一刻的擷取階段：若 reset 先執行，這裡會是 idle
+    const phasesWhenNavigating: string[] = [];
+    mockNavigate.mockImplementationOnce(() => {
+      phasesWhenNavigating.push(useBlogInputStore.getState().fetchPhase);
+    });
+    render(<HomePage />);
+
+    act(() => {
+      useBlogInputStore.setState({
+        fetchPhase: "completed",
+        fetchResult: FETCH_RESULT,
+        jobId: "job-001",
+      });
+    });
+
+    expect(phasesWhenNavigating).toEqual(["completed"]);
+    expect(useBlogInputStore.getState().fetchPhase).toBe("idle");
+  });
+
   it("fetchPhase 非 completed 時不導航", () => {
     render(<HomePage />);
 
@@ -106,6 +157,24 @@ describe("HomePage", () => {
     });
 
     expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  // spectra-scenario: web-photo-gallery / Show a failed read on the blog input
+  // spectra-scenario: web-photo-gallery / Show a failed read on the blog input / Display the failed task error
+  it("讀取失敗時留在輸入頁並保留任務錯誤", () => {
+    useBlogInputStore.setState({
+      fetchPhase: "error",
+      fetchResult: null,
+      error: { type: "serverError", message: "無法讀取文章" },
+      jobId: "failed-job-001",
+    });
+
+    render(<HomePage />);
+
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(screen.getByTestId("blog-input-form")).toHaveTextContent(
+      "無法讀取文章",
+    );
   });
 
   it("首次造訪時顯示 onboarding card", () => {

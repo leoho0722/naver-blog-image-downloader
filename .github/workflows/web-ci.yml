@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: write
+  packages: read
 
 jobs:
   build-and-test:
@@ -37,11 +38,15 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: 26
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
+          registry-url: https://npm.pkg.github.com
+          scope: '@leoho0722'
 
       - name: Install dependencies
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
         run: pnpm install --frozen-lockfile
 
       - name: Type check
