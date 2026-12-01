@@ -8,26 +8,28 @@ on:
       - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
-  packages: read
-  pages: write
-  id-token: write
+# workflow 層級不授予任何權限，由各 job 只宣告自己需要的權限：
+# 安裝套件時會執行相依套件的安裝腳本，不能讓它們拿到部署 Pages 或申請 OIDC token 的權限。
+permissions: {}
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Deploy to GitHub Pages
+  build:
+    name: Build Pages artifact
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    # 只需要讀取 repo 內容，以及從 GitHub Packages 安裝 LeoKit
+    permissions:
+      contents: read
+      packages: read
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          # 不把 token 存進 .git/config，安裝腳本讀不到任何憑證
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v5
@@ -46,6 +48,7 @@ jobs:
       - name: Install web dependencies
         working-directory: apps/web
         env:
+          # 這個 job 只有唯讀權限，token 只能讀取套件
           NODE_AUTH_TOKEN: ${{ github.token }}
         run: pnpm install --frozen-lockfile
 
@@ -66,13 +69,25 @@ jobs:
           # 這裡把 index.html 複製為 404.html 讓 React Router 接管路由。
           cp pages-artifact/index.html pages-artifact/404.html
 
-      - name: Setup Pages
-        uses: actions/configure-pages@v6
-
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5.0.0
         with:
           path: pages-artifact
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    # 只有這個 job 能部署 Pages；它不 checkout、不安裝任何套件，不執行第三方套件的程式碼
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
 
       - name: Deploy to GitHub Pages
         id: deployment
