@@ -413,14 +413,17 @@ describe("apiPost", () => {
   });
 
   // spectra-scenario: web-app-foundation / Exhaust retries on persistent 502
-  it("502 連續失敗三次後丟出 ApiError，不會再送第四次請求", async () => {
+  it("唯讀請求遇到 502 連續失敗三次後丟出 ApiError，不會再送第四次請求", async () => {
     vi.useFakeTimers();
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy.mockImplementation(() =>
       Promise.resolve(new Response("", { status: 502 })),
     );
 
-    const failurePromise = apiPost("/api/test", {}).catch((e: unknown) => e);
+    // 502 只對帶鍵或唯讀的請求重送，所以以唯讀請求驗證重試次數
+    const failurePromise = apiPost("/api/test", {}, { readOnly: true }).catch(
+      (e: unknown) => e,
+    );
     // 退避 1 秒 + 2 秒，共 3 次請求
     await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS + SECOND_BACKOFF_MS);
     // 再多推進一段時間，確認第三次失敗後沒有第四次請求
@@ -432,6 +435,51 @@ describe("apiPost", () => {
     expect((failure as ApiError).failureType).toBe("serverUnavailable");
     expect(fetchSpy).toHaveBeenCalledTimes(3);
   });
+
+  // spectra-scenario: web-app-foundation / Send an unkeyed submission once on 504
+  it.each([
+    {
+      label: "Python 提交遇到 504",
+      status: 504,
+      send: (): Promise<unknown> => submitJob(ARTICLE_URL),
+    },
+    {
+      label: "打包請求遇到 504",
+      status: 504,
+      send: (): Promise<unknown> => requestPackage("job-1", [0, 2]),
+    },
+    {
+      label: "Python 提交遇到 502",
+      status: 502,
+      send: (): Promise<unknown> => submitJob(ARTICLE_URL),
+    },
+  ])(
+    "$label：沒有鍵也不是唯讀，只送出一次就丟出帶狀態碼的 ApiError",
+    async ({ status, send }) => {
+      vi.useFakeTimers();
+      // 後端回應中的說明，用來確認丟出的錯誤保留了它
+      const serverMessage = "服務暫時無法使用";
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ error: serverMessage }), { status }),
+        ),
+      );
+
+      const failurePromise = send().catch((e: unknown) => e);
+      // 推進超過全部退避時間，確認沒有第二次請求
+      await vi.advanceTimersByTimeAsync(
+        FIRST_BACKOFF_MS + SECOND_BACKOFF_MS + 10_000,
+      );
+      const failure = await failurePromise;
+
+      expect(failure).toBeInstanceOf(ApiError);
+      expect((failure as ApiError).statusCode).toBe(status);
+      expect((failure as ApiError).failureType).toBe("serverUnavailable");
+      expect((failure as ApiError).serverMessage).toBe(serverMessage);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    },
+  );
 
   // spectra-scenario: web-app-foundation / Request timeout after 30 seconds
   it("沒有回應滿 30 秒就中止請求並丟出 timeout 的 ApiError，沒有鍵且非唯讀的請求不重試", async () => {

@@ -4,6 +4,8 @@ PR #39 的 LKAIKit 審查（5 項建議修正、24 項可選優化）經主對�
 
 修正推送後（commit `dd417d6`），第二輪 LKAIKit 審查另提出 4 則建議修正。主對話核對：worker 失敗時沿用解析器結果一則，目前解析器出錯時一律回傳空結果，實際不會發生，但任務內容取決於解析器的寫法；負索引一則，worker 已把負索引換算成正的相簿位置，不會產生 `photo_-2.jpg`，但重複照片與快取 key 不一致屬實。使用者決定修正這兩則（proposal 第 10、11 項），`boto3` 版本下限與測試 API 節流不在本變更處理。
 
+第二輪補正推送後（commit `0ba0521`），第三輪 LKAIKit 審查指出 client 對 502、504 重送沒有鍵也不是唯讀的請求。主對話核對屬實：Python 提交沒有去重，打包快取只認得已完成的打包；此行為在 main 上就已存在。使用者決定一併修正後再封存（proposal 第 12 項）。
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -12,6 +14,7 @@ PR #39 的 LKAIKit 審查（5 項建議修正、24 項可選優化）經主對�
 - 使用者看到的錯誤說明不含底層錯誤文字，逾期任務重送時給出可照做的說明。
 - 重設後不再被舊的打包結果覆寫畫面或導向舊 ZIP。
 - 錯誤分類準確：只有 `fetch()` 本身失敗才是網路錯誤；後端以頂層 `error` 回報的失敗原因能顯示。
+- 結果不確定時（網路錯誤、逾時、502、504）只自動重送能去重或唯讀的請求。
 - 打包對不合法或超出範圍的索引有明確行為，索引只代表已發布清單中的位置。
 - 解析失敗的任務結果只有固定說明，不取決於解析器回傳了什麼。
 
@@ -55,6 +58,10 @@ download store 新增「打包世代編號」：`startPackaging` 開始時遞增
 
 `apiPost` 以 try 區塊只包住 `fetch()` 呼叫來辨識網路錯誤與逾時；取得回應後的處理（讀取 body、解析 JSON、Lambda proxy 解包）拋出的例外原樣往外拋，不包成 `network` 類型、不觸發連線重試。
 
+### 502、504 只重送帶鍵或唯讀的請求
+
+`apiPost` 收到 502 或 504 時，只在 `retryOnTransportError`（請求帶 `Idempotency-Key` 或標為唯讀）為真時依既有的次數與退避重送；否則立即拋出 `ApiError`（失敗類型 `serverUnavailable`、帶 HTTP 狀態碼與後端說明），不重送。503 維持對所有請求重送：API Gateway 與 Lambda 回 503 代表請求沒有被處理（例如服務暫時無法接受），重送不會重複建立。理由：502 可能是 Lambda 執行完才回傳格式錯誤的回應，504 是 API Gateway 等候整合逾時，兩者都可能已經建立任務或打包，與網路錯誤、逾時同屬結果不確定。替代方案：讓打包與 Python 提交也帶 `Idempotency-Key` 並由後端去重，需要修改 Python 後端與 API 契約，範圍過大，不採用。
+
 ### 失敗任務改用頂層錯誤字串
 
 `fetchPhotos` 的失敗分支：`result.errors` 有內容時沿用；為空且回應有非空字串 `error` 時，以它作為 `serverError` 的訊息；兩者都沒有時維持 `unknown`。
@@ -72,7 +79,7 @@ download store 新增「打包世代編號」：`startPackaging` 開始時遞增
 - Go：`persistResult` 寫入的說明改由新的對應函式產生；`replayResponse` 新增逾期未受理分支。
 - Go：`persistResult` 在解析失敗時以只含固定說明的新結果取代解析器回傳的結果。
 - Python：`_handle_package` 對非整數陣列的 `indices` 回 400；`handle_package_worker` 的索引下界為 `0`。
-- Web：download store 新增世代編號（內部狀態，不改公開 API）；`apiPost` 的網路錯誤判斷範圍縮小；`fetchPhotos` 失敗分支讀取頂層 `error`。
+- Web：download store 新增世代編號（內部狀態，不改公開 API）；`apiPost` 的網路錯誤判斷範圍縮小，502、504 的重送條件改為與網路錯誤相同；`fetchPhotos` 失敗分支讀取頂層 `error`。
 
 **失敗模式**：
 - `format-autofix` 在 fork PR 沒有推送權限時失敗，與現況相同。
@@ -83,15 +90,16 @@ download store 新增「打包世代編號」：`startPackaging` 開始時遞增
 - Go：新測試以含內部字樣的解析錯誤驗證任務說明為固定句子；新測試驗證逾期未受理任務重送得到 500 與逾時說明、任務為 `failed`；`go test -race ./...` 通過。
 - Go：新測試以出錯同時帶出錯誤與照片網址的替身解析器，驗證任務只保存固定說明、沒有照片。
 - Python：新測試驗證非整數 `indices` 回 400、超出範圍索引（含 `-1`）被略過；單元測試與 `ruff` 通過。
-- Web：新測試驗證重設後回來的打包請求與狀態查詢不寫入、不導向；回應處理中的 `TypeError` 不被歸為網路錯誤也不重送；失敗任務只有頂層 `error` 時顯示該字串；`pnpm test`、`pnpm format:check`、`pnpm build` 通過。
+- Web：新測試驗證重設後回來的打包請求與狀態查詢不寫入、不導向；回應處理中的 `TypeError` 不被歸為網路錯誤也不重送；沒有鍵也不是唯讀的請求遇到 504 只送出一次，帶鍵或唯讀的請求遇到 502 仍重送到用完次數；失敗任務只有頂層 `error` 時顯示該字串；`pnpm test`、`pnpm format:check`、`pnpm build` 通過。
 - `spectra coverage` 沒有缺少測試的情境。
 
 **範圍**：
-- **範圍內**：proposal 列出的 11 項。
-- **範圍外**：版號、其餘可選優化、封存內容、`boto3` 版本下限、測試 API 節流與並行上限、重複索引與快取 key 正規化。
+- **範圍內**：proposal 列出的 12 項。
+- **範圍外**：版號、其餘可選優化、封存內容、`boto3` 版本下限、測試 API 節流與並行上限、重複索引與快取 key 正規化、讓 Python 提交與打包請求帶 `Idempotency-Key` 並由後端去重。
 
 ## Risks / Trade-offs
 
 - [`--ignore-scripts` 讓 `pnpm format` 所需的套件缺少安裝後步驟] → Prettier 與其外掛不依賴安裝腳本；PR #39 推送後由 Web CI 實際驗證。
 - [負索引改為略過後，`[0, -1]` 與 `[0]` 打包內容相同但快取 key 不同] → 只會少命中一次快取、多打包一次，不影響正確性；Web 不送負索引。
+- [沒有鍵的 Python 提交與打包請求遇到短暫的 502、504 不再自動重送，使用者會看到「服務暫時無法使用」並需自行再試] → 換來不重複建立任務與打包；503 仍自動重送。
 - [逾期收斂由提交入口與 worker 兩處執行] → 兩處寫入相同的 `expiredJob` 內容並以條件寫入保護，競爭時以重讀後的狀態為準。
