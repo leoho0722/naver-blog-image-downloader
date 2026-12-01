@@ -464,7 +464,7 @@ tests:
 ---
 ### Requirement: API client with timeout, retry, and dual-layer JSON parsing
 
-The API client at `lib/api/client.ts` SHALL wrap `fetch()` with: a 30-second timeout via `AbortController`, automatic retry for HTTP 502/503/504 (max 3 attempts, exponential backoff 1s/2s/4s), and dual-layer JSON parsing for API Gateway Lambda proxy responses where the `body` field is a JSON string.
+The API client at `lib/api/client.ts` SHALL wrap `fetch()` with: a 30-second timeout via `AbortController` and dual-layer JSON parsing for API Gateway Lambda proxy responses where the `body` field is a JSON string. A request that carries an `Idempotency-Key`, or that is marked read-only such as a job or package status query, SHALL be retried automatically on HTTP 502, HTTP 503, HTTP 504, a network error, or a timeout (max 3 attempts, exponential backoff 1s/2s/4s), reusing the same headers. Any other request SHALL be sent once when it receives HTTP 502, HTTP 503, or HTTP 504. An HTTP 500 response SHALL be returned to the caller only when its body carries a job `status`; otherwise the client SHALL throw. Every error the client throws SHALL be an `ApiError` that records the failure type (network, timeout, server unavailable, server error, or other), the HTTP status when present, and the server's `error` string when present. The `ApiError` message SHALL be for debugging only and SHALL NOT be displayed to users. Only an error thrown by the `fetch()` call itself SHALL be classified as a network failure; an error raised while reading or parsing a received response SHALL propagate unchanged and SHALL NOT be retried as a network failure.
 
 #### Scenario: Successful API call with dual-layer JSON
 
@@ -478,89 +478,62 @@ The API client at `lib/api/client.ts` SHALL wrap `fetch()` with: a 30-second tim
 
 #### Scenario: Retry on 503 with exponential backoff
 
+- **GIVEN** a read-only request or a request that carries an `Idempotency-Key`
 - **WHEN** the API returns HTTP 503 on the first two attempts and HTTP 200 on the third
 - **THEN** the client retries after 1s and 2s delays, then returns the successful response
 
 #### Scenario: Exhaust retries on persistent 502
 
+- **GIVEN** a read-only request or a request that carries an `Idempotency-Key`
 - **WHEN** the API returns HTTP 502 on all 3 attempts
 - **THEN** the client throws an error after the third failed attempt
 
+#### Scenario: Send an unkeyed submission once on 504
+
+- **GIVEN** a request that carries no `Idempotency-Key` and is not marked read-only
+- **WHEN** the API returns HTTP 504, HTTP 503, or HTTP 502
+- **THEN** the client sends the request once and throws an `ApiError` with failure type server unavailable and the received HTTP status
+
+#### Scenario: Keep polling through a brief network error
+
+- **GIVEN** the Web client is polling a job status
+- **WHEN** one status request fails with a network error and its retry succeeds
+- **THEN** polling continues without showing an error and the job result is used when it completes
+
+#### Scenario: Record the failure type of a thrown error
+
+- **WHEN** the API returns HTTP 404 with a non-JSON body
+- **THEN** the client throws an `ApiError` with failure type other, HTTP status 404, and no server `error` string
+
+#### Scenario: Keep response processing errors out of the network category
+
+- **GIVEN** a read-only request whose response body cannot be processed and raises a `TypeError`
+- **WHEN** the client handles the response
+- **THEN** the client sends the request once and rethrows that error instead of an `ApiError` with failure type network
+
 
 <!-- @trace
-source: web-app-with-backend-packaging
-updated: 2026-04-12
+source: fix-ai-parser-pr-review-findings
+updated: 2026-12-01
 code:
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/tsconfig.tsbuildinfo
-  - apps/web/src/lib/i18n/messages/ja.json
-  - CLAUDE.md
-  - apps/web/src/lib/services/url-validator.ts
-  - apps/web/src/lib/services/blog-id.ts
-  - apps/web/CLAUDE.md
-  - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/index.html
-  - apps/backend/src/data_models.py
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/backend/src/routes/photos.py
-  - apps/web/package.json
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
-  - apps/web/src/components/gallery/ImageViewer.tsx
-  - apps/web/src/components/gallery/SelectionToolbar.tsx
-  - apps/backend/pyproject.toml
-  - apps/backend/src/response_builder.py
-  - apps/web/src/components/blog-input/FetchProgress.tsx
-  - apps/web/src/lib/api/types.ts
-  - apps/web/vite.config.ts
   - .github/workflows/web-ci.yml
-  - apps/web/src/lib/hooks/use-clipboard.ts
+  - apps/backend-go/README.md
+  - apps/backend-go/submit.go
+  - apps/backend-go/worker.go
+  - apps/backend/src/routes/photos.py
+  - apps/web/.npmrc
   - apps/web/src/lib/api/client.ts
-  - apps/web/src/App.tsx
-  - apps/backend/README.md
-  - apps/web/src/components/settings/SettingsDrawer.tsx
-  - apps/backend/CLAUDE.md
-  - apps/web/src/index.css
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
-  - apps/web/src/routes.tsx
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/stores/use-settings-store.ts
-  - apps/web/tsconfig.json
-  - apps/backend/requirements.txt
-  - apps/web/.gitkeep
-  - apps/web/public/icons/icon_new.png
-  - README.md
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/backend/src/job_store/package.py
-  - apps/web/.env.example
-  - apps/web/public/icons/icon_default.png
-  - apps/web/src/main.tsx
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/pages/HomePage.tsx
-  - apps/backend/.envExample
-  - apps/web/public/favicon.svg
-  - apps/web/src/lib/stores/use-gallery-store.ts
-  - apps/web/src/components/gallery/PhotoGrid.tsx
-  - apps/web/src/lib/i18n/config.ts
-  - apps/backend/src/app.py
+  - apps/web/src/lib/api/types.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
   - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/lib/hooks/use-polling.ts
-  - apps/backend/.env.example
-  - apps/backend/src/job_store/__init__.py
-  - apps/web/src/components/download/DownloadProgress.tsx
-  - apps/web/src/components/gallery/PhotoCard.tsx
 tests:
-  - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
-  - apps/web/src/__tests__/lib/services/blog-id.test.ts
-  - apps/backend/tests/api.http
-  - apps/web/src/__tests__/lib/hooks/use-polling.test.ts
-  - apps/web/src/__tests__/lib/services/url-validator.test.ts
-  - apps/web/src/__tests__/lib/stores/use-gallery-store.test.ts
+  - apps/backend-go/observability_test.go
+  - apps/backend-go/submit_test.go
+  - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
-  - apps/web/src/__tests__/setup.ts
 -->
 
 ---

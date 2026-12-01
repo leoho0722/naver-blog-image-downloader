@@ -7,6 +7,9 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
+import LeoKitBlogControls from "./LeoKitBlogControls";
+import { isAiPhotoParserEnabled } from "../../lib/config/api";
+import { useColorScheme } from "../../lib/hooks/use-color-scheme";
 import { isValid } from "../../lib/services/url-validator";
 import { useBlogInputStore } from "../../lib/stores/use-blog-input-store";
 
@@ -15,13 +18,19 @@ export default function BlogInputForm() {
   const { blogUrl, setUrl, fetchPhotos, fetchPhase, error } =
     useBlogInputStore();
   const [isDragOver, setIsDragOver] = useState(false);
+  const [aiPhotoParserEnabled, setAiPhotoParserEnabled] = useState(false);
   const isLoading = fetchPhase === "submitting" || fetchPhase === "processing";
   const inputId = useId();
   const errorId = useId();
+  const { resolvedScheme } = useColorScheme();
+  // 只有建置旗標開啟（測試部署）時才有「使用 AI 解析」開關；送出時是否走 AI 解析也以這個為準
+  const aiPhotoParserAvailable = isAiPhotoParserEnabled();
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!isLoading) fetchPhotos();
+    if (!isLoading) {
+      void fetchPhotos(aiPhotoParserAvailable && aiPhotoParserEnabled);
+    }
   };
 
   const handlePaste = async () => {
@@ -83,7 +92,7 @@ export default function BlogInputForm() {
       className="w-full"
     >
       <div
-        className={`flex items-center gap-1.5 rounded-[22px] border p-[7px] transition-all duration-300 ${
+        className={`flex items-center rounded-[22px] border p-[7px] transition-all duration-300 ${
           isDragOver
             ? "scale-[1.01] border-[var(--color-primary)] bg-[var(--color-primary-container)]/50"
             : "border-[var(--color-outline-variant)] bg-[var(--color-surface-container)]"
@@ -94,45 +103,29 @@ export default function BlogInputForm() {
         <label htmlFor={inputId} className="sr-only">
           {t("blogInputUrlLabel")}
         </label>
-        <input
-          id={inputId}
-          name="blogUrl"
-          type="url"
-          required
+        {/* 輸入框、「貼上」、「擷取圖片」與（旗標開啟時的）AI 開關都是 LeoKit 元件；
+            這個區塊在 <form> 裡面，「擷取圖片」才能送出表單 */}
+        <LeoKitBlogControls
           value={blogUrl}
-          onChange={(e) => setUrl(e.target.value)}
+          onValueChange={setUrl}
+          inputId={inputId}
+          inputLabel={t("blogInputUrlLabel")}
           placeholder={t("blogInputUrlHint")}
+          errorId={errorId}
+          hasInputError={isInputInvalid}
+          hasErrorMessage={Boolean(errorMessage)}
           disabled={isLoading}
-          // 網址不是一般文字：關掉自動大寫、自動校正與拼字檢查；手機鍵盤的 Enter 顯示「前往」
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          enterKeyHint="go"
-          aria-invalid={isInputInvalid || undefined}
-          aria-describedby={errorMessage ? errorId : undefined}
-          // 字級至少 16px，iOS Safari 聚焦輸入框時才不會自動放大整個畫面
-          className="min-w-0 flex-1 bg-transparent px-[18px] py-[13px] text-base outline-none placeholder:text-[var(--color-outline)]"
+          pasteLabel={t("blogInputPaste")}
+          onPaste={handlePaste}
+          fetchLabel={
+            isLoading ? t("blogInputFetching") : t("blogInputFetchButton")
+          }
+          aiPhotoParserAvailable={aiPhotoParserAvailable}
+          aiPhotoParserLabel={t("blogInputAiPhotoParser")}
+          aiPhotoParserEnabled={aiPhotoParserEnabled}
+          onAiPhotoParserChange={setAiPhotoParserEnabled}
+          resolvedScheme={resolvedScheme}
         />
-        <button
-          type="button"
-          onClick={handlePaste}
-          disabled={isLoading}
-          className="shrink-0 rounded-full px-3 text-[13.5px] font-semibold text-[var(--color-primary)] transition-all duration-200 hover:bg-[var(--color-primary-container)]/60 disabled:opacity-40"
-        >
-          {t("blogInputPaste")}
-        </button>
-        <button
-          type="submit"
-          disabled={isLoading}
-          className="shrink-0 rounded-full bg-[var(--color-primary)] px-[26px] py-[13px] text-[14.5px] font-bold text-[var(--color-on-primary)] transition-all duration-200 hover:brightness-[1.07] active:scale-95 disabled:opacity-55"
-          style={{
-            boxShadow: isLoading
-              ? "none"
-              : "0 4px 14px var(--color-primary-glow)",
-          }}
-        >
-          {isLoading ? t("blogInputFetching") : t("blogInputFetchButton")}
-        </button>
       </div>
       {errorMessage && (
         // role="alert"：錯誤一出現就主動唸給螢幕報讀器使用者聽；輸入框也透過 aria-describedby 連到這段文字

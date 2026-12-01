@@ -18,9 +18,17 @@ export interface PhotoDownloadResponse {
 export type JobStatus = "processing" | "completed" | "failed";
 
 export interface JobStatusResponse {
+  /** 任務編號。 */
   job_id: string;
+  /** 任務目前的狀態：處理中、已完成或已失敗。 */
   status: JobStatus;
+  /** 任務的結果；處理中時沒有，失敗時可能只帶 errors 而沒有照片。 */
   result?: PhotoDownloadResponse;
+  /**
+   * 任務失敗時，後端以頂層欄位回報的失敗原因（語言由後端決定）。
+   * 只有後端用頂層字串回報失敗時才會有；失敗原因放在 result.errors 時沒有這個欄位。
+   */
+  error?: string;
 }
 
 export type PackageStatus = "processing" | "completed" | "failed";

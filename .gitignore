@@ -14,6 +14,10 @@ __pycache__/
 # Node
 node_modules/
 
+# pnpm 套件快取：在 Dev Container 內若未指定快取位置，pnpm 會把它建在工作區根目錄，
+# 其中含權限受限的私有套件（LeoKit）內容，不可進版控
+.pnpm-store/
+
 # Editors
 .vscode/
 

@@ -22,6 +22,8 @@ export default function DownloadProgress({ onClose }: DownloadProgressProps) {
   const { downloadPhase, error, fileCount } = useDownloadStore();
   const titleId = useId();
   const isPackaging = downloadPhase === "packaging";
+  // 錯誤訊息：有後端字串就原樣顯示；沒有就用翻譯鍵以目前語系顯示；兩者都沒有退回 packagingFailed
+  const errorMessage = error?.message ?? t(error?.key ?? "packagingFailed");
 
   const { dialogRef, close } = useModalDialog({
     onClose,
@@ -94,7 +96,7 @@ export default function DownloadProgress({ onClose }: DownloadProgressProps) {
               id={titleId}
               className="text-center text-sm text-[var(--color-error)]"
             >
-              {error ?? t("packagingFailed")}
+              {errorMessage}
             </p>
           </>
         )}

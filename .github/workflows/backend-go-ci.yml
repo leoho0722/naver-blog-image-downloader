@@ -1,0 +1,60 @@
+name: Backend Go CI
+
+# 檢查 Go 版 AI 照片解析器：格式、靜態檢查與測試。
+# 一致性測試（infra_contract_test.go）會讀取 infra/ 底下的 CloudFormation 模板，
+# 所以 infra/ 變動時也要執行，避免模板與程式的字面值悄悄對不上。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/backend-go/**'
+      - 'apps/backend/tests/fixtures/**'
+      - 'infra/**'
+      - '.github/workflows/backend-go-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'apps/backend-go/**'
+      - 'apps/backend/tests/fixtures/**'
+      - 'infra/**'
+      - '.github/workflows/backend-go-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Format, Vet & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/backend-go
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Go 版本以 go.mod 為準，本機、CI 與正式映像使用同一個版本
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/backend-go/go.mod
+          cache-dependency-path: apps/backend-go/go.sum
+
+      - name: Check gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "$unformatted"
+            echo "::error::以上 Go 檔案的格式不符合 gofmt，請在 apps/backend-go 執行 gofmt -w . 後重新提交"
+            exit 1
+          fi
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Go test
+        run: go test -race ./...

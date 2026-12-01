@@ -289,88 +289,105 @@ tests:
 ---
 ### Requirement: Empty gallery state
 
-The gallery SHALL display a centered message when no photos are available.
+The gallery SHALL display a centered message when no photos are available. A successfully completed fetch with an empty photo list SHALL open the gallery and show the localized empty state without download actions. Opening the gallery without an available result for the requested article SHALL return to the blog input. A failed fetch SHALL show its error on the blog input and SHALL NOT open the empty gallery.
 
 #### Scenario: No photos returned from fetch
 
-- **WHEN** the gallery page loads with an empty photos array
-- **THEN** a centered "No photos" message is displayed
+- **WHEN** the gallery page loads with an empty photos array from a completed fetch
+- **THEN** a centered localized "No photos" message is displayed and download actions are unavailable
+
+#### Scenario: Open the gallery without a result
+
+- **WHEN** the user opens a gallery URL without a result for that article
+- **THEN** the Web app returns to the blog input
+
+##### Example: Open a gallery URL in a fresh tab
+
+- **GIVEN** the tab has no result for `sample-post`
+- **WHEN** the user opens `/app/gallery/sample-post`
+- **THEN** the Web app returns to `/app`
+
+#### Scenario: Show a failed read on the blog input
+
+- **WHEN** the user submits an article and extraction reports failure
+- **THEN** the Web app stays on the blog input and displays the extraction error
+
+##### Example: Display the failed task error
+
+- **GIVEN** the user has submitted a public article with the AI switch enabled
+- **WHEN** the status response contains `status: "failed"` and `result.errors: ["無法讀取文章"]`
+- **THEN** the blog input displays `無法讀取文章`
+
 
 <!-- @trace
-source: web-app-with-backend-packaging
-updated: 2026-04-12
+source: add-go-agent-photo-parser
+updated: 2026-12-01
 code:
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/tsconfig.tsbuildinfo
-  - apps/web/src/lib/i18n/messages/ja.json
-  - CLAUDE.md
-  - apps/web/src/lib/services/url-validator.ts
-  - apps/web/src/lib/services/blog-id.ts
-  - apps/web/CLAUDE.md
-  - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/index.html
-  - apps/backend/src/data_models.py
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/backend/src/routes/photos.py
-  - apps/web/package.json
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
-  - apps/web/src/components/gallery/ImageViewer.tsx
-  - apps/web/src/components/gallery/SelectionToolbar.tsx
-  - apps/backend/pyproject.toml
-  - apps/backend/src/response_builder.py
-  - apps/web/src/components/blog-input/FetchProgress.tsx
-  - apps/web/src/lib/api/types.ts
-  - apps/web/vite.config.ts
-  - apps/web/src/components/layout/RootLayout.tsx
+  - .devcontainer/devcontainer.json
+  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
-  - apps/web/src/lib/hooks/use-clipboard.ts
-  - apps/web/src/lib/api/client.ts
-  - apps/web/src/App.tsx
-  - apps/backend/README.md
-  - apps/web/src/components/settings/SettingsDrawer.tsx
-  - apps/backend/CLAUDE.md
-  - apps/web/src/index.css
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
-  - apps/web/src/routes.tsx
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/stores/use-settings-store.ts
-  - apps/web/tsconfig.json
-  - apps/backend/requirements.txt
-  - apps/web/.gitkeep
-  - apps/web/public/icons/icon_new.png
   - README.md
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/backend/src/job_store/package.py
+  - apps/backend-go/Dockerfile
+  - apps/backend-go/README.md
+  - apps/backend-go/candidates.go
+  - apps/backend-go/go.mod
+  - apps/backend-go/go.sum
+  - apps/backend-go/job_store.go
+  - apps/backend-go/main.go
+  - apps/backend-go/observability.go
+  - apps/backend-go/parser.go
+  - apps/backend-go/secret.go
+  - apps/backend-go/submit.go
+  - apps/backend-go/testdata/naver_smarteditor_mobile.html
+  - apps/backend-go/worker.go
+  - apps/backend/pyproject.toml
+  - apps/backend/src/job_store/base.py
+  - apps/backend/src/job_store/job.py
+  - apps/backend/src/routes/photos.py
   - apps/web/.env.example
-  - apps/web/public/icons/icon_default.png
-  - apps/web/src/main.tsx
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/pages/HomePage.tsx
-  - apps/backend/.envExample
-  - apps/web/public/favicon.svg
-  - apps/web/src/lib/stores/use-gallery-store.ts
-  - apps/web/src/components/gallery/PhotoGrid.tsx
-  - apps/web/src/lib/i18n/config.ts
-  - apps/backend/src/app.py
-  - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/lib/hooks/use-polling.ts
-  - apps/backend/.env.example
-  - apps/backend/src/job_store/__init__.py
+  - apps/web/.npmrc
+  - apps/web/leokit-scope-plugin.ts
+  - apps/web/package.json
+  - apps/web/src/components/blog-input/BlogInputForm.tsx
+  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
+  - apps/web/src/components/blog-input/leokit-blog-controls.css
   - apps/web/src/components/download/DownloadProgress.tsx
-  - apps/web/src/components/gallery/PhotoCard.tsx
+  - apps/web/src/lib/api/client.ts
+  - apps/web/src/lib/api/photos.ts
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/lib/stores/use-download-store.ts
+  - apps/web/src/pages/GalleryPage.tsx
+  - apps/web/src/vite-env.d.ts
+  - apps/web/vite.config.ts
+  - infra/README.md
+  - infra/test-api-gateway.yaml
+  - infra/test-photo-resources.yaml
 tests:
-  - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
-  - apps/web/src/__tests__/lib/services/blog-id.test.ts
-  - apps/backend/tests/api.http
-  - apps/web/src/__tests__/lib/hooks/use-polling.test.ts
-  - apps/web/src/__tests__/lib/services/url-validator.test.ts
-  - apps/web/src/__tests__/lib/stores/use-gallery-store.test.ts
+  - apps/backend-go/candidates_test.go
+  - apps/backend-go/infra_contract_test.go
+  - apps/backend-go/job_state_test.go
+  - apps/backend-go/observability_test.go
+  - apps/backend-go/parser_test.go
+  - apps/backend-go/secret_test.go
+  - apps/backend-go/submit_test.go
+  - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/fixtures/ai-photo-jobs.json
+  - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
+  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
+  - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
-  - apps/web/src/__tests__/setup.ts
+  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
+  - apps/web/src/__tests__/pages/HomePage.test.tsx
 -->
 
 ---

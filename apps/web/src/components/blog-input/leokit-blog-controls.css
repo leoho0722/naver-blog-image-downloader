@@ -1,0 +1,37 @@
+/* 控制項的最外層：三欄格線，輸入框（吃掉剩餘寬度）、「貼上」、「擷取圖片」同一列；開關獨佔下一列 */
+.leokit-blog-controls {
+  display: grid;
+  min-width: 0;
+  /* 在外框圓角容器（flex）裡撐滿整個寬度 */
+  flex: 1 1 auto;
+  /* 第一欄 minmax(0, 1fr) 讓輸入框能縮到比內容窄；兩顆按鈕的欄寬依文字決定，不會被擠扁 */
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  /* 輸入框與按鈕同高（44px），仍用置中對齊，避免語系文字高度不同時歪掉 */
+  align-items: center;
+  /* 輸入框與按鈕之間的距離，對應原本的 6px */
+  column-gap: 6px;
+  /* 第一列與開關那一列之間的距離 */
+  row-gap: 8px;
+  color: var(--text-primary);
+}
+
+/* 輸入框外層：撐滿第一欄 */
+.leokit-blog-controls .lk-field {
+  width: 100%;
+  min-width: 0;
+}
+
+/* 輸入框本體：高度與字級至少 44px／16px，iOS Safari 聚焦時才不會自動放大畫面 */
+.leokit-blog-controls .lk-input {
+  min-width: 0;
+  min-height: 44px;
+  font-size: 16px;
+}
+
+/* 開關：跨滿整列，排在輸入框那一列下方，寬度只佔自己需要的部分 */
+.leokit-blog-controls .lk-toggle {
+  grid-column: 1 / -1;
+  justify-self: start;
+  min-height: 44px;
+  font-size: 16px;
+}

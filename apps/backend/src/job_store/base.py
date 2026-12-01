@@ -67,13 +67,31 @@ class BaseStore(ABC):
         Returns:
             解析後的 JSON dict，若 key 不存在則回傳 None
         """
+        data, _ = self._get_json_with_etag(key_id)
+        return data
+
+    def _get_json_with_etag(self, key_id: str) -> tuple[dict | None, str | None]:
+        """讀取 JSON 與目前 ETag，供條件更新使用"""
         try:
             resp = self._s3.get_object(
                 Bucket=self._bucket,
                 Key=self._build_key(key_id),
             )
-            return json.loads(resp["Body"].read().decode("utf-8"))
+            data = json.loads(resp["Body"].read().decode("utf-8"))
+            return data, resp.get("ETag")
         except ClientError as e:
             if e.response["Error"]["Code"] == "NoSuchKey":
-                return None
+                return None, None
             raise
+
+    def _put_json_if_match(self, key_id: str, data: dict, etag: str):
+        """僅在物件 ETag 未變時更新 JSON"""
+        if not etag:
+            raise ValueError("S3 條件更新缺少 ETag")
+        self._s3.put_object(
+            Bucket=self._bucket,
+            Key=self._build_key(key_id),
+            Body=json.dumps(data, ensure_ascii=False),
+            ContentType="application/json",
+            IfMatch=etag,
+        )
