@@ -632,7 +632,7 @@ aws lambda get-policy --function-name "$PROD_FUNCTION" --query Policy --output t
 注意：
 
 - **匯入期間暫停合併會 bump 後端版號的 PR**，避免 Backend CD 在 stack 處於匯入狀態時部署。
-- 受管政策 `PythonPolicyName` 的版本數上限是 5：AWS 文件沒有說明版本已滿時 CloudFormation 更新它的行為，所以更新前先檢查版本數，滿了就先刪除非預設的舊版本（預設版本不動）：
+- 受管政策 `PythonPolicyName` 的版本數上限是 5。實測（2026-12-02 匯入後的第一次更新）：CloudFormation 更新政策內容時會新增一個版本並設為預設，**不會刪除上一個版本**，所以每次改到這份政策，版本數就多一個。AWS 文件沒有說明版本已滿時的行為，所以改到這份政策之前先檢查版本數，達到 4 個以上就先刪除非預設的舊版本（預設版本不動；`naver-prod-deployer` 沒有刪除版本的權限，由帳戶擁有者以 root 執行）：
 
   ```bash
   aws iam list-policy-versions --policy-arn <政策 ARN> --query 'Versions[].[VersionId,IsDefaultVersion]' --output table
@@ -804,6 +804,7 @@ rm -rf "$WORK_DIR"
 - [ ] Backend CI（含模板檢查）、Backend Go CI、Infra CI 都通過。
 - [ ] **共用模板或參數檔的變更，已經在測試環境預演過**：在本機以 `naver-test-deployer` 把這個分支的模板部署到測試環境（見「本機部署測試環境」，用 Deploy Test 不行，它固定使用 `main` 的模板）；或者合併後、bump 版號之前，先在 `main` 手動執行一次 Deploy Test，確認成功再 bump（這次合併的 Backend CD 會因版號未 bump 而失敗，屬於預期）。
 - [ ] 變更 IAM 權限、API 路由或刪除政策時，PR 說明有寫預期的變更集內容。
+- [ ] 改到 Python 的受管政策時，已確認正式政策的版本數少於 4，否則先請帳戶擁有者刪除非預設的舊版本（CloudFormation 每次更新都會多一個版本，不會自動清除）。
 - [ ] 沒有改動 export 名稱（已被匯入的 export 不能改名或移除）。
 - [ ] 沒有把帳號 ID、含帳號 ID 的 ARN、測試 API 的 ID 或網址、secret 的 ARN 寫進任何檔案。
 - [ ] 改帳戶模板的話，已確認大小仍低於 51,200 位元組，且知道要在合併後由本機部署。
