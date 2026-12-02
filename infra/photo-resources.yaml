@@ -7,6 +7,14 @@ Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、
 #   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
 # 記憶體、逾時與圖片主機清單等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Backend CD 部署。
 # Go AI 解析器的資源不放在這份模板 (見 infra/ai-parser.yaml)，這裡只放 Python 與共用的儲存資源。
+#
+# 【匯入用的過渡版本】這個版本只用來把 AWS 上已存在的正式資源「匯入」CloudFormation (任務 4.1)，
+# 正式那一側必須和 AWS 上的現況完全相同，不能多一個資源，也不能少寫任何一個與預設值不同的屬性。
+# 它和最終版本有以下四點不同，匯入完成後的下一個 commit (任務 4.2) 要改回來，再下一個 commit (任務 4.3) 移除公開入口：
+#   1. 每個資源都是 DeletionPolicy: Retain 與 UpdateReplacePolicy: Retain (CloudFormation 匯入資源的必要條件)。
+#   2. 沒有輸出區段 (匯入時不能新增輸出)，4.2 才加回儲存桶名稱與函式 ARN 的輸出與 export。
+#   3. 多了正式環境才有的 Function URL 與它的兩條公開權限 (Lambda 主控台建立觸發器時留下的)，4.3 會移除。
+#   4. 自呼叫權限只有不帶版本的函式 ARN，沒有 :* (正式現況如此)，4.2 才加上 :*。
 
 Parameters:
   # 環境名稱，只接受 test 與 prod。沒有預設值，每次部署都必須明確傳入 (由參數檔提供)。
@@ -25,6 +33,17 @@ Parameters:
       - "true"
       - "false"
     Description: 是否啟用 AI 解析器；啟用時 Python 函式會取得 AI_IMAGE_HOSTS。
+
+  # 【匯入用的過渡參數】是否建立正式函式現況就有的 Function URL 與它的兩條公開權限。
+  # 只有正式參數檔寫 "true"，預設 "false"，所以測試環境不需要寫。任務 4.3 移除公開入口時，這個參數、
+  # 條件 FunctionUrlEnabled 與正式參數檔裡的這一行一起刪除。
+  EnableFunctionUrl:
+    Type: String
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: 是否建立 Python 函式的 Function URL 與它的公開權限 (匯入正式資源用的過渡設定，之後會移除)。
 
   # Python 映像的完整位址，以 SHA-256 摘要 (digest) 固定版本。由部署流程在每次部署時傳入，不寫進參數檔。
   PythonImageUri:
@@ -137,6 +156,8 @@ Conditions:
   # --- 由參數推得 ---
   # AI 解析器開啟時，Python 函式取得 AI_IMAGE_HOSTS。
   AiParserEnabled: !Equals [!Ref EnableAiParser, "true"]
+  # 匯入用的過渡條件：正式函式現況有 Function URL 與兩條公開權限，EnableFunctionUrl 為 true 時才建立它們 (4.3 連同這個條件一起移除)。
+  FunctionUrlEnabled: !Equals [!Ref EnableFunctionUrl, "true"]
   # 有給網頁來源時，儲存桶才設定 CORS。
   HasWebOrigin: !Not [!Equals [!Ref WebOrigin, ""]]
   # Mappings 的 DebugMode 不是空字串時，Python 函式才設定 DEBUG_MODE。
@@ -148,18 +169,21 @@ Conditions:
   HasPythonBasicExecutionPolicyName: !Not [!Equals [!Ref PythonBasicExecutionPolicyName, ""]]
   HasPhotoBucketName: !Not [!Equals [!Ref PhotoBucketName, ""]]
 
-# 資源的刪除政策依性質分類 (infra/contract/shared 的一致性測試會檢查這張分類表)：
+# 【匯入用的過渡版本】每個資源一律 DeletionPolicy: Retain 與 UpdateReplacePolicy: Retain，
+# 包含只在正式環境才有的 Function URL 與它的兩條公開權限。匯入完成後的下一個 commit (任務 4.2) 要改回下面這張分類表。
+#
+# 最終版本的刪除政策依性質分類 (infra/contract/shared 的一致性測試會檢查這張分類表)：
 #   - 持有資料或對外識別的資源 (S3 儲存桶、Lambda 函式、IAM 角色與受管政策、日誌群組)：
 #     DeletionPolicy 用 RetainExceptOnCreate、UpdateReplacePolicy 用 Retain。
 #     已存在的資源在 stack 被刪除或資源被取代時都會保留；只有「建立這個資源的那一次操作失敗並回滾」時才會被刪除，
 #     所以建立失敗不會留下殘骸，下一次部署可以重新建立。
 #   - 可由模板重建的附屬資源 (路由、整合、AWS::Lambda::Permission) 與即將移除的 AWS::Lambda::Url：
-#     使用預設的刪除行為 (這份模板沒有這些資源，列在這裡只是讓分類表完整)。
+#     使用預設的刪除行為 (最終版本的這份模板沒有這些資源，列在這裡只是讓分類表完整)。
 Resources:
   # 日誌群組：由模板建立，讓保留天數受版控；函式的 LoggingConfig 明確指向它，確保它先於函式建立。
   PythonLogGroup:
     Type: AWS::Logs::LogGroup
-    DeletionPolicy: RetainExceptOnCreate
+    DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
       LogGroupName: !If
@@ -171,7 +195,7 @@ Resources:
   # S3 儲存桶：存放 AI 與一般任務的暫存檔 (jobs/)、打包的 ZIP (packages/) 與正式環境的 whatsnew/。
   PhotoBucket:
     Type: AWS::S3::Bucket
-    DeletionPolicy: RetainExceptOnCreate
+    DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
       # 正式環境用參數檔的名稱；測試環境不指定，由 CloudFormation 以 stack 名稱自動產生。
@@ -234,7 +258,7 @@ Resources:
   # 寫入日誌用的受管政策。正式環境是 Lambda 主控台產生的 AWSLambdaBasicExecutionRole-...，路徑 /service-role/。
   PythonBasicExecutionPolicy:
     Type: AWS::IAM::ManagedPolicy
-    DeletionPolicy: RetainExceptOnCreate
+    DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
       ManagedPolicyName: !If
@@ -242,6 +266,8 @@ Resources:
         - !Ref PythonBasicExecutionPolicyName
         - !Sub "${AWS::StackName}-python-basic-execution-policy"
       Path: !Ref PythonBasicExecutionPolicyPath
+      # 政策文件的 JSON 形狀 (只有一項時 Action 與 Resource 寫成字串、不包成清單) 照正式現況，
+      # 避免匯入後被漂移偵測誤判成有差異。
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -249,10 +275,8 @@ Resources:
           - !If
             - AllowLogGroupCreation
             - Effect: Allow
-              Action:
-                - logs:CreateLogGroup
-              Resource:
-                - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*"
+              Action: logs:CreateLogGroup
+              Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:*"
             - !Ref AWS::NoValue
           # 只能寫入自己這個函式的日誌群組。
           - Effect: Allow
@@ -268,7 +292,7 @@ Resources:
   # 存取 S3 與自呼叫的受管政策 (正式環境是 naver-blog-downloader-async-policy)。
   PythonPolicy:
     Type: AWS::IAM::ManagedPolicy
-    DeletionPolicy: RetainExceptOnCreate
+    DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Metadata:
       # cfn-lint 的 W3037 (檢查 IAM 動作名稱) 會把 s3:HeadObject 當成不存在的動作而警告；
@@ -283,6 +307,9 @@ Resources:
         - HasPythonPolicyName
         - !Ref PythonPolicyName
         - !Sub "${AWS::StackName}-python-photo-policy"
+      # 政策文件的 JSON 形狀 (只有一項時 Action、Resource 與條件值寫成字串、不包成清單) 照正式現況，
+      # 避免匯入後被漂移偵測誤判成有差異。正式的這個受管政策已有 5 個版本 (達到上限)，
+      # 為了修正形狀而更新它會多出一個版本，所以一開始就寫成與現況相同。
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -292,8 +319,7 @@ Resources:
             Action:
               - s3:PutObject
               - s3:GetObject
-            Resource:
-              - !Sub "${PhotoBucket.Arn}/jobs/*"
+            Resource: !Sub "${PhotoBucket.Arn}/jobs/*"
           # What's New 內容 (只有正式環境有 /api/whatsNew 路由)：物件的讀寫與限定 whatsnew/ 前綴的列舉。
           - !If
             - HasWhatsNewRoute
@@ -302,21 +328,17 @@ Resources:
               Action:
                 - s3:GetObject
                 - s3:PutObject
-              Resource:
-                - !Sub "${PhotoBucket.Arn}/whatsnew/*"
+              Resource: !Sub "${PhotoBucket.Arn}/whatsnew/*"
             - !Ref AWS::NoValue
           - !If
             - HasWhatsNewRoute
             - Sid: S3WhatsNewList
               Effect: Allow
-              Action:
-                - s3:ListBucket
-              Resource:
-                - !GetAtt PhotoBucket.Arn
+              Action: s3:ListBucket
+              Resource: !GetAtt PhotoBucket.Arn
               Condition:
                 StringLike:
-                  s3:prefix:
-                    - whatsnew/*
+                  s3:prefix: whatsnew/*
             - !Ref AWS::NoValue
           # 打包下載的 ZIP。
           - Sid: S3PackageStorage
@@ -325,48 +347,38 @@ Resources:
               - s3:PutObject
               - s3:GetObject
               - s3:HeadObject
-            Resource:
-              - !Sub "${PhotoBucket.Arn}/packages/*"
+            Resource: !Sub "${PhotoBucket.Arn}/packages/*"
           # 測試環境：中斷的分段上傳要能清除。
           - !If
             - CleanUpIncompleteUploads
             - Sid: S3PackageUploadAbort
               Effect: Allow
-              Action:
-                - s3:AbortMultipartUpload
-              Resource:
-                - !Sub "${PhotoBucket.Arn}/packages/*"
+              Action: s3:AbortMultipartUpload
+              Resource: !Sub "${PhotoBucket.Arn}/packages/*"
             - !Ref AWS::NoValue
           # 測試環境：確認物件是否存在需要對整個儲存桶的列舉權限。
           - !If
             - AllowBucketObjectCheck
             - Sid: S3BucketObjectCheck
               Effect: Allow
-              Action:
-                - s3:ListBucket
-              Resource:
-                - !GetAtt PhotoBucket.Arn
+              Action: s3:ListBucket
+              Resource: !GetAtt PhotoBucket.Arn
             - !Ref AWS::NoValue
-          # 自呼叫 (以非同步方式呼叫自己跑背景工作)：同時涵蓋不帶版本的函式 ARN 與任何帶版本或別名 (alias) 的 ARN (:*)，
-          # 日後改用 alias 或版本 ARN 時自呼叫才不會被拒絕。
+          # 自呼叫 (以非同步方式呼叫自己跑背景工作)。
+          # 【匯入用的過渡版本】只有不帶版本的函式 ARN，與正式現況相同。任務 4.2 要加上涵蓋任何版本或別名 (alias) 的 ARN (:*)，
+          # 日後改用 alias 或版本 ARN 時自呼叫才不會被拒絕；那時 Resource 要改回「兩個 ARN 的清單」。
           - Sid: LambdaSelfInvoke
             Effect: Allow
-            Action:
-              - lambda:InvokeFunction
-            Resource:
-              - !If
-                - HasPythonFunctionName
-                - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${PythonFunctionName}"
-                - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-photo-parser"
-              - !If
-                - HasPythonFunctionName
-                - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${PythonFunctionName}:*"
-                - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-photo-parser:*"
+            Action: lambda:InvokeFunction
+            Resource: !If
+              - HasPythonFunctionName
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${PythonFunctionName}"
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-photo-parser"
 
   # Python 函式的執行角色。權限都來自上面兩個受管政策，角色本身沒有內嵌政策。
   PythonRole:
     Type: AWS::IAM::Role
-    DeletionPolicy: RetainExceptOnCreate
+    DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
       RoleName: !If
@@ -394,7 +406,7 @@ Resources:
   # Python Lambda 函式 (容器映像)。
   PythonFunction:
     Type: AWS::Lambda::Function
-    DeletionPolicy: RetainExceptOnCreate
+    DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Properties:
       FunctionName: !If
@@ -428,17 +440,58 @@ Resources:
       Role: !GetAtt PythonRole.Arn
       Timeout: 120
 
-# 其他 stack 一律以 Fn::ImportValue 取得這兩個值，不自己重新推導。export 一旦被匯入就不能改名或移除，
-# 名稱由 infra/contract/shared 的一致性測試固定。
-Outputs:
-  PhotoBucketName:
-    Description: 儲存桶名稱，給同一環境的 AI 解析器 stack 匯入。
-    Value: !Ref PhotoBucket
-    Export:
-      Name: !Sub "${Environment}-PhotoBucketName"
+  # 【匯入用的過渡資源】Function URL：Lambda 主控台建立觸發器時留下的公開網址 (AuthType: NONE，任何人都能直接呼叫函式)，
+  # 只有正式環境有 (EnableFunctionUrl 為 true)。公開頁面與行動版都沒有使用它，本變更決定在接管後移除，
+  # 但匯入時必須先照現況寫出來，模板才會和 AWS 上的現況完全相同。
+  # 任務 4.2 把它的刪除政策改成預設的刪除行為，任務 4.3 從模板移除它與下面兩條公開權限。
+  # 現況的 Cors 沒有設定 AllowHeaders 與 ExposeHeaders (空清單)，所以這裡不寫。
+  PythonFunctionUrl:
+    Type: AWS::Lambda::Url
+    Condition: FunctionUrlEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AuthType: NONE
+      InvokeMode: BUFFERED
+      TargetFunctionArn: !GetAtt PythonFunction.Arn
+      Cors:
+        AllowCredentials: false
+        AllowMethods:
+          - POST
+        AllowOrigins:
+          - "*"
 
-  PythonFunctionArn:
-    Description: Python 函式的 ARN，給同一環境的 API Gateway stack 匯入。
-    Value: !GetAtt PythonFunction.Arn
-    Export:
-      Name: !Sub "${Environment}-PythonFunctionArn"
+  # 【匯入用的過渡資源】Function URL 的第一條公開權限：允許任何人透過沒有驗證 (AuthType 為 NONE) 的 Function URL 呼叫函式。
+  # 現況的權限名稱 (Sid) 是 FunctionURLAllowPublicAccess，匯入時以它辨識。
+  # 任務 4.2 把它的刪除政策改成預設的刪除行為，任務 4.3 與 Function URL 一起移除。
+  # FunctionName 寫成完整的函式 ARN，與現況資源政策裡的寫法一致。
+  PythonFunctionUrlPublicAccessPermission:
+    Type: AWS::Lambda::Permission
+    Condition: FunctionUrlEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Action: lambda:InvokeFunctionUrl
+      FunctionName: !GetAtt PythonFunction.Arn
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  # 【匯入用的過渡資源】Function URL 的第二條公開權限：允許任何人「經由 Function URL」執行 lambda:InvokeFunction。
+  # 現況的權限名稱 (Sid) 是 FunctionURLAllowInvokeAction，匯入時以它辨識。
+  # 任務 4.2 把它的刪除政策改成預設的刪除行為，任務 4.3 與 Function URL 一起移除。
+  PythonFunctionUrlInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: FunctionUrlEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !GetAtt PythonFunction.Arn
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+# 【匯入用的過渡版本】這份模板沒有輸出區段：CloudFormation 匯入資源時不能新增輸出。
+# 任務 4.2 要加回兩個輸出，其他 stack 一律以 Fn::ImportValue 取得這兩個值，不自己重新推導。
+# export 一旦被匯入就不能改名或移除，名稱由 infra/contract/shared 的一致性測試固定：
+#   - PhotoBucketName：值是儲存桶名稱 (!Ref PhotoBucket)，export 名稱是 !Sub "${Environment}-PhotoBucketName"，給 AI 解析器 stack 匯入。
+#   - PythonFunctionArn：值是函式 ARN (!GetAtt PythonFunction.Arn)，export 名稱是 !Sub "${Environment}-PythonFunctionArn"，給 API Gateway stack 匯入。
