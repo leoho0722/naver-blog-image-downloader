@@ -29,7 +29,7 @@
 - [ ] 5.2 [after: 2.3, 5.1] 主對話依「上線順序」步驟 2，取得使用者同意後以 `naver-prod-deployer` 更新 `naver-account-bootstrap`，執行前向使用者展示 change set。完成後：change set 只含正式 Go ECR、執行角色的 `prod-ai-parser-*` 範圍與部署角色的推送權限；更新後 stack 輸出正式 Go ECR 的 URI。
 - [ ] 5.3 [after: 2.2, 5.2] 主對話依「上線順序」步驟 3、4：以本分支的 Go 程式建置 `linux/amd64` 映像並推送到正式 Go ECR，取得使用者同意後經正式執行角色以 `infra/params/prod-ai-parser.json` 與 secret ARN（只在本機給定）建立 `prod-ai-parser` 並開啟 termination protection；再以本分支的模板與正式參數檔、現有的 `PythonImageUri` digest 更新 `prod-photo-resources` 與 `prod-api-gateway`；每次執行前展示 change set。完成後：第二步的 change set 只含 `AI_IMAGE_HOSTS`、AI 路由、整合、呼叫權限、AI 路由的節流與 CORS 允許標頭；正式 API 有 `POST /api/photos/agent` 路由、沒有 `OPTIONS` 路由，AI 路由的節流為每秒 2 個、突發 5 個。
 - [ ] 5.4 [after: 5.3] 主對話以 curl 驗收正式 API 並把結果記錄在本檔：AI 路由的預檢回應符合 Example「Preflight response headers」；`POST /api/photos` 的預檢仍允許來源 `*` 與方法 `OPTIONS,POST`；以 01 驗收使用的桌面版測試文章提交 AI 解析得到 23 張照片並完成打包下載；以無效 body 在一秒內送出 10 次 AI 請求，超出的請求回 429，同時 `POST /api/photos` 正常；取得使用者同意後演練緊急止血：以 `put-function-concurrency` 把正式 Go 函式的保留並行數設為 0，確認 AI 提交失敗、`POST /api/photos` 正常，再以 `delete-function-concurrency` 恢復並以 `get-function-concurrency` 確認沒有殘留設定；帳戶不允許設為 0 時記錄錯誤訊息，改演練以 `EnableAiParser=false` 經本機部署關閉 AI 路由並恢復，並以 `/spectra-ingest` 改寫 design「AI 費用的緊急關閉」。涵蓋規格情境「Accept AI submission in production」「Package an AI job in production」「Throttle only the AI route」「Answer the AI preflight in production」「Keep the Python routes' CORS origin and methods」「Stop AI extraction in an emergency」「Production extraction and packaging stay in the production environment」的正式驗證。
-- [ ] 5.5 [after: 4.2] 使用者審閱隱私政策四個語系的修改。第一階段任務。完成後：使用者同意上線，或提出的修改已完成並再次審閱。
+- [x] 5.5 [after: 4.2] 使用者審閱隱私政策四個語系的修改。第一階段任務。完成後：使用者同意上線，或提出的修改已完成並再次審閱。
 
 ## 6. 合併與驗收
 
@@ -66,3 +66,7 @@
 
 - 由 `sonnet-xhigh-implementer` 修改四個語系的 `dataCollection`（新增 AI 解析一條）、`thirdParty`（新增 Anthropic 一條）、`dataTransfer`（說明唯一例外，並把 AWS 的 SCC 限縮為只涵蓋 AWS），沒有新增或刪除鍵與章節；`PRIVACY_POLICY_LAST_UPDATED` 為 `2026-12-02`。內容依 1.2 (b)：只在使用者開啟「使用 AI 解析」時可能送出圖片的文字特徵（前後文字各最多 80 字），不送文章網址、整篇正文與圖片檔案；Anthropic 自身的資料處理只寫「請另行參閱其隱私政策」，不寫未經查證的保存期限或用途。
 - 主對話審閱英文版與繁中版逐條意思一致；在開發容器中 `pnpm exec tsc -b` 沒有錯誤、`pnpm test` 27 個測試檔 248 個測試通過（含 `privacy-parity.test.ts` 4 個測試）、`pnpm format:check` 與 `pnpm build` 通過。使用者審閱待 5.5。
+
+### 5.5 使用者審閱隱私政策（2026-12-02）
+
+- 主對話向使用者展示繁中版三個章節的新增與改寫，以及實作者提出的三點（資料用途章節未提 AI 解析、Anthropic 部分沒有寫出 GDPR 保障措施、文案使用「可能會」）。使用者選擇「同意上線」，四語系文案維持 4.2 的版本（commit `ee6c544`）。
