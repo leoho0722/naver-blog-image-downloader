@@ -1,0 +1,7 @@
+# 資源屬性裡的 BucketName 鍵重複兩次 (藏在很深的層級)：載入時必須失敗。
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: first
+      BucketName: second

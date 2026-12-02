@@ -1,0 +1,4 @@
+[
+  {"ParameterKey": "Environment", "ParameterValue": "test"},
+  {"ParameterKey": "Environment", "ParameterValue": "prod"}
+]

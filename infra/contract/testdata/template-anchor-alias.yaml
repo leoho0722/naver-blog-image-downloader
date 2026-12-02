@@ -1,0 +1,11 @@
+# 用 &common-name 定義 anchor，再用 *common-name 引用 (alias)：
+# 載入時必須失敗，因為 CloudFormation 不支援 YAML 的 anchor 與 alias，工具也可能各自展開得不一樣。
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: &common-name shared-name
+  Other:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: *common-name

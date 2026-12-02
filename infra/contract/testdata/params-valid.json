@@ -1,0 +1,5 @@
+[
+  {"ParameterKey": "Environment", "ParameterValue": "test"},
+  {"ParameterKey": "EnableAiParser", "ParameterValue": "false"},
+  {"ParameterKey": "NamePrefix", "ParameterValue": ""}
+]

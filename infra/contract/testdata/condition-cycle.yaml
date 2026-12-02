@@ -1,0 +1,16 @@
+# CycleA 引用 CycleB，CycleB 又引用 CycleA：求值時必須回傳錯誤，不能無限遞迴。
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [test, prod]
+
+Conditions:
+  CycleA: !And
+    - !Equals [!Ref Environment, test]
+    - !Condition CycleB
+  CycleB: !Not [!Condition CycleA]
+
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Condition: CycleA

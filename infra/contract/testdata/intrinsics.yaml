@@ -1,0 +1,157 @@
+# 簡寫標籤與條件求值用的固定樣本。
+# 這份檔案只給 infra/contract 的單元測試讀取，不是實際部署用的模板，也不需要通過 cfn-lint。
+#
+# 注意：YAML 一個節點只能有一個標籤，所以 `!ImportValue !Sub "..."` 這種連續簡寫是不合法的 YAML
+# (CloudFormation 官方文件也說簡寫函式不能這樣連續巢狀)。
+# 外層要改寫成長格式 `Fn::ImportValue:`，裡面的 `!Sub` 才能維持簡寫。
+AWSTemplateFormatVersion: "2010-09-09"
+Description: 涵蓋各種簡寫標籤的樣本模板
+
+Parameters:
+  # 沒有預設值，只允許兩個值：求值時一定要明確指定。
+  Environment:
+    Type: String
+    AllowedValues: [test, prod]
+  # 有預設值 "false"，只允許字串 "true" 與 "false"。
+  EnableAiParser:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "false"
+  # 一般的字串參數，沒有限定值。
+  NamePrefix:
+    Type: String
+    Default: demo
+  # 預設值是空字串 (和沒有預設值不同)，而且不回顯。
+  SecretArn:
+    Type: String
+    Default: ""
+    NoEcho: true
+
+Mappings:
+  EnvironmentSettings:
+    test:
+      LogRetentionDays: 7
+      ParserTimeout: 30
+    prod:
+      LogRetentionDays: 90
+      ParserTimeout: 60
+
+Conditions:
+  IsTest: !Equals [!Ref Environment, test]
+  IsProd: !Equals [!Ref Environment, prod]
+  AiParserEnabled: !Equals [!Ref EnableAiParser, "true"]
+  # YAML 的 true 是布林值，求值時要和字串 "true" 視為相同。
+  AiParserEnabledBool: !Equals [!Ref EnableAiParser, true]
+  # 字串常值寫在前面、參數的 Ref 寫在後面。
+  DefaultPrefix: !Equals [demo, !Ref NamePrefix]
+  TestWithAiParser: !And
+    - !Condition IsTest
+    - !Condition AiParserEnabled
+  ProdOrAiParser: !Or [!Condition IsProd, !Condition AiParserEnabled]
+  NotProd: !Not [!Condition IsProd]
+  # 對照表的值 90 是 YAML 整數，要能和字串 "90" 比較。
+  LongRetention: !Equals [!FindInMap [EnvironmentSettings, !Ref Environment, LogRetentionDays], "90"]
+
+Resources:
+  PhotoBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      Purpose: 樣本用的照片儲存桶
+    Properties:
+      BucketName: !Sub "${NamePrefix}-${Environment}-photos"
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  ParserRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Join ["-", [!Ref NamePrefix, !Ref Environment, parser]]
+      # 以長格式撰寫：Fn::If 與 Ref 都不是簡寫標籤。
+      Description:
+        Fn::If:
+          - IsProd
+          - 正式環境的解析角色
+          - Ref: AWS::StackName
+      # 長格式的 Ref: AWS::NoValue：測試環境下這個屬性要整個消失。
+      MaxSessionDuration:
+        Fn::If:
+          - IsProd
+          - 7200
+          - Ref: AWS::NoValue
+      PermissionsBoundary: !If
+        - IsTest
+        - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${NamePrefix}-boundary"
+        - !Ref AWS::NoValue
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        - !If
+          - IsProd
+          - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${NamePrefix}-prod-extra"
+          - !Ref AWS::NoValue
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+
+  ParserFunction:
+    Type: AWS::Lambda::Function
+    Condition: AiParserEnabled
+    DeletionPolicy: Delete
+    DependsOn:
+      - ParserRole
+      - PhotoBucket
+    Properties:
+      # !Sub 的清單形式：第一項是字串，第二項是變數對照。
+      FunctionName: !Sub
+        - "${NamePrefix}-${Suffix}"
+        - Suffix: parser
+      # !GetAtt 的點號字串形式。
+      Role: !GetAtt ParserRole.Arn
+      Timeout: !FindInMap [EnvironmentSettings, !Ref Environment, ParserTimeout]
+      Environment:
+        Variables:
+          # !GetAtt 的清單形式，和上面 Role 指向同一個資源與屬性。
+          ROLE_ARN: !GetAtt [ParserRole, Arn]
+          BUCKET_ARN: !GetAtt PhotoBucket.Arn
+          # 外層是長格式 Fn::ImportValue，裡面是簡寫 !Sub。
+          PHOTO_BUCKET:
+            Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
+          # 簡寫 !ImportValue 搭配純文字。
+          LEGACY_BUCKET: !ImportValue legacy-PhotoBucketName
+          FIRST_HOST: !Select [0, !Split [",", !Ref NamePrefix]]
+          SECRET_ARN: !Ref SecretArn
+
+  ParserPermission:
+    Type: AWS::Lambda::Permission
+    Condition: TestWithAiParser
+    # DependsOn 的單一字串寫法。
+    DependsOn: ParserFunction
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ParserFunction
+      Principal: apigateway.amazonaws.com
+
+  ProdAlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: IsProd
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TopicName: !Sub "${NamePrefix}-alarms"
+
+Outputs:
+  PhotoBucketName:
+    Description: 照片儲存桶名稱
+    Value: !Ref PhotoBucket
+    Export:
+      Name: !Sub "${Environment}-PhotoBucketName"
+  # 帶 Condition，而且沒有 Export。
+  ParserFunctionArn:
+    Condition: AiParserEnabled
+    Value: !GetAtt ParserFunction.Arn

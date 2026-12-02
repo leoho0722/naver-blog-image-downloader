@@ -1,0 +1,15 @@
+# 最上層的 permissions 鍵重複兩次：載入時必須失敗。
+name: Duplicate Key Workflow
+
+on: push
+
+permissions:
+  contents: read
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo test
