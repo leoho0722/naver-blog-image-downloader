@@ -376,6 +376,8 @@ IMAGE_TAG="$(git rev-parse --short=12 HEAD)-manual-$(date -u +%Y%m%d%H%M%S)"
 
 aws ecr get-login-password | docker login --username AWS --password-stdin "$ECR_REGISTRY"
 
+# apps/backend/.dockerignore 只讓 Dockerfile、requirements.txt 與 src/ 進入 build context，
+# 本機的 .env（可能還留著舊的 AWS 金鑰）不會被送進去，也就不可能被打包進映像
 docker build --platform linux/amd64 --provenance=false --sbom=false \
   -t "${ECR_REGISTRY}/${PYTHON_REPOSITORY}:${IMAGE_TAG}" \
   -f apps/backend/Dockerfile apps/backend

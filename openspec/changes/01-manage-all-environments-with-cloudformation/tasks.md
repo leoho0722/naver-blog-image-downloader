@@ -251,3 +251,10 @@
 - 權限邊界的結構檢查只比對服務前綴（`s3:`、`logs:`），攔不住 `s3:PutBucketPolicy`、`logs:DeleteLogGroup` 這類管理動作：改為明確的動作白名單 `boundaryAllowedActions`（`s3:GetObject`、`s3:PutObject`、`s3:AbortMultipartUpload`、`s3:ListBucket`、`logs:CreateLogStream`、`logs:PutLogEvents`、`lambda:InvokeFunction`、`secretsmanager:GetSecretValue`），邊界允許的動作必須和這份清單完全相同。在邊界暫時加入 `s3:PutBucketPolicy`，測試如預期失敗，還原後通過。
 - 驗收紀錄寫入了受保護參數 WebOrigin 的實際值：3.1 紀錄中的三處改為「與第一次給定的測試 Web 來源相同」等寫法，不寫出實際值。`infra/README.md` 說明本機預覽固定使用的來源，屬於取得這個值的操作說明，維持不變。
 - 驗證：`infra/contract` 的 `gofmt -l` 與 `go vet ./...` 沒有輸出，`go test -race -count=1 ./...` 全部通過；`spectra validate` 通過。
+
+### PR #40 第七輪 LKAIKit 審查的處理（2026-12-03）
+
+- 推送 `3417dc9` 後 CI 全部通過；第七輪審查結論為 🟡，新增 1 則行內留言：`infra/README.md` 的本機建置以整個 `apps/backend` 作為 build context，舊版文件則用 tar 只送出 `Dockerfile requirements.txt src`。本機的 `apps/backend/.env` 確實存在，可能還留著舊的 AWS 金鑰。
+- 查證：`apps/backend/Dockerfile` 只 `COPY requirements.txt` 與 `src/`，`.env` 不會進入映像層；在本機啟動 3.1 推送到測試 ECR 的 Python 映像檢查，映像中沒有任何 `.env` 檔，也沒有含 `AWS_SECRET_ACCESS_KEY` 字樣的檔案（只列出檔名與數量，沒有印出內容）。不過程式目錄混進了本機的 `.DS_Store` 與 `__pycache__`，表示 build context 沒有任何過濾。
+- 修正：新增白名單式的 `apps/backend/.dockerignore`（先排除 `*`，再只放行 `Dockerfile`、`requirements.txt`、`src/`，並排除 `__pycache__`、`*.pyc`、`.DS_Store`），本機與 CI 的建置都適用。以本機現有映像為基底建一次只複製 build context 的檢查映像：送入的只有 `src/` 的 14 個 `.py` 檔（與本機相同）及兩個建置檔案，沒有 `.env`、`__pycache__`、`.DS_Store`。新增後端單元測試 `tests/test_dockerignore.py`，確認第一條規則是 `*`、放行的項目只有這三個、沒有任何規則放行 `.env`。`infra/README.md` 的本機建置指令旁補上說明。
+- 驗證：後端 `python -m unittest discover -s tests` 41 個測試通過，`ruff check` 與 `ruff format --check` 通過；`spectra validate` 通過。這輪沒有更新任何 AWS 資源。
