@@ -13,7 +13,11 @@ jobs:
   # 先在 ubuntu 判斷要不要發版：版號沒有更新時就此結束，不必開 macOS runner
   version:
     name: Check Version
-    if: github.event.workflow_run.conclusion == 'success'
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
     outputs:
       skip: ${{ steps.version.outputs.skip }}
@@ -25,6 +29,18 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Verify commit is on main
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # 取不到 origin/main 時 fetch 會失敗，這個步驟跟著失敗，不會放行
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
+            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕判斷要不要發版"
+            exit 1
+          fi
+          echo "commit ${HEAD_SHA} 位於 main"
 
       - name: Extract version from package.json
         id: version
@@ -49,7 +65,12 @@ jobs:
   release:
     name: Tag & Release
     needs: version
-    if: needs.version.outputs.skip == 'false'
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main' &&
+      needs.version.outputs.skip == 'false'
     runs-on: xcode-27
     steps:
       - name: Checkout code
@@ -57,6 +78,18 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Verify commit is on main
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # 取不到 origin/main 時 fetch 會失敗，這個步驟跟著失敗，不會放行
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
+            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕建立 tag 與 Release"
+            exit 1
+          fi
+          echo "commit ${HEAD_SHA} 位於 main"
 
       - name: Get commits since last web tag
         env:
