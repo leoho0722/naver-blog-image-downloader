@@ -1,0 +1,99 @@
+name: Infra CI
+
+# 檢查基礎設施的檔案：infra/ 底下的 CloudFormation 模板、帳戶基礎 stack 的測試，以及 .github/workflows/ 底下的 workflow 檔。
+# 這個 workflow 只檢查、不部署；任何部署流程 (CD) 都不會以 workflow_run 監聽它，所以它的結果不會觸發部署。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'infra/**'
+      - '.github/workflows/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'infra/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+# 整個 workflow 只給讀取權限：不寫入 repo，也沒有任何 AWS 權限
+permissions:
+  contents: read
+
+jobs:
+  cfn-lint:
+    name: CloudFormation Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          # 不把 token 存進 .git/config，之後的步驟讀不到憑證
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # 固定 cfn-lint 的版本，與 Backend CI 的模板檢查相同；要升級時兩處一起改
+      - name: Install cfn-lint
+        run: pip install "cfn-lint==1.61.0"
+
+      # 檢查 infra/ 底下所有 YAML 模板，包含 AI 解析器模板；新增模板時不需要改這裡
+      - name: Lint all templates
+        run: cfn-lint infra/*.yaml
+
+  actionlint:
+    name: Workflow Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Go 版本以 infra/contract/go.mod 為準，與其他 job 使用同一個版本
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: infra/contract/go.mod
+          cache-dependency-path: infra/contract/go.sum
+
+      # 版本寫死在 @ 後面，不會因為上游出新版而改變結果；go install 會用 Go 的校驗和資料庫核對下載的內容，不需要額外權限或下載腳本
+      - name: Install actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          # 執行檔放在 GOBIN；沒有設定 GOBIN 時放在 GOPATH/bin，把那個資料夾加進後續步驟的 PATH
+          BIN_DIR="$(go env GOBIN)"
+          if [ -z "$BIN_DIR" ]; then
+            BIN_DIR="$(go env GOPATH)/bin"
+          fi
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+      # 不帶參數時，actionlint 會檢查 .github/workflows/ 底下所有 workflow 檔
+      - name: Run actionlint
+        run: actionlint
+
+  contract-tests:
+    name: Infra Contract Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Go 版本以 infra/contract/go.mod 為準
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: infra/contract/go.mod
+          cache-dependency-path: infra/contract/go.sum
+
+      # 只跑帳戶模板與 workflow 結構的子套件；AI 解析器的子套件由 Backend Go CI 執行，共用模板的子套件由 Backend CI 執行
+      - name: Run account and workflow contract tests
+        working-directory: infra/contract
+        run: go test -race ./account ./workflows

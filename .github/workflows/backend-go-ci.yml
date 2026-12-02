@@ -1,22 +1,33 @@
 name: Backend Go CI
 
 # 檢查 Go 版 AI 照片解析器：格式、靜態檢查與測試。
-# 一致性測試（infra_contract_test.go）會讀取 infra/ 底下的 CloudFormation 模板，
-# 所以 infra/ 變動時也要執行，避免模板與程式的字面值悄悄對不上。
+# 只有 Go 程式、它的測試資料、AI 解析器相關的模板與參數檔、infra/contract 的測試，
+# 以及 Go 測試會讀取的 infra/ 檔案變動時才會執行。
+# 一致性測試（apps/backend-go/infra_contract_test.go）會讀取 infra/photo-resources.yaml 的圖片主機清單，
+# 所以那份模板變動時也要執行，避免模板與程式的字面值悄悄對不上。
+# 其餘 infra/ 模板的 cfn-lint 與 workflow 檢查由 infra-ci.yml 負責。
 on:
   push:
     branches: [main]
     paths:
       - 'apps/backend-go/**'
       - 'apps/backend/tests/fixtures/**'
-      - 'infra/**'
+      - 'infra/ai-parser.yaml'
+      - 'infra/api-gateway.yaml'
+      - 'infra/photo-resources.yaml'
+      - 'infra/params/test-ai-parser.json'
+      - 'infra/contract/**'
       - '.github/workflows/backend-go-ci.yml'
   pull_request:
     branches: [main]
     paths:
       - 'apps/backend-go/**'
       - 'apps/backend/tests/fixtures/**'
-      - 'infra/**'
+      - 'infra/ai-parser.yaml'
+      - 'infra/api-gateway.yaml'
+      - 'infra/photo-resources.yaml'
+      - 'infra/params/test-ai-parser.json'
+      - 'infra/contract/**'
       - '.github/workflows/backend-go-ci.yml'
   workflow_dispatch:
 
@@ -58,3 +69,28 @@ jobs:
 
       - name: Go test
         run: go test -race ./...
+
+  aiparser-contract:
+    name: AI Parser Contract Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # 只跑測試，不需要寫入權限
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # Go 版本以 infra/contract/go.mod 為準，與 Infra CI 使用同一個版本
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: infra/contract/go.mod
+          cache-dependency-path: infra/contract/go.sum
+
+      # 只跑 AI 解析器模板的子套件；帳戶模板與 workflow 的子套件由 Infra CI 執行，共用模板的子套件由 Backend CI 執行
+      - name: Run AI parser contract tests
+        working-directory: infra/contract
+        run: go test -race ./aiparser
