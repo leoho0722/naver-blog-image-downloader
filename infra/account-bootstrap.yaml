@@ -461,14 +461,18 @@ Resources:
                   - logs:UntagLogGroup
                   - logs:ListTagsForResource
                   - logs:ListTagsLogGroup
+                  - logs:GetDataProtectionPolicy
                 Resource:
                   - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProdPythonFunctionName}
                   - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProdPythonFunctionName}:*
-              # DescribeLogGroups 要求資源是 log-group:*，只能讀取日誌群組的清單，不能修改。
-              - Sid: DescribeLogGroups
+              # 匯入與漂移偵測讀取日誌群組用的唯讀列表動作，不支援資源層級限定，只能用 *。
+              - Sid: ListLogGroupsAndPolicies
                 Effect: Allow
-                Action: logs:DescribeLogGroups
-                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
+                Action:
+                  - logs:DescribeLogGroups
+                  - logs:DescribeIndexPolicies
+                  - logs:DescribeResourcePolicies
+                Resource: "*"
               # 正式 HTTP API 與它底下的路由、整合、stage 等子資源，以參數傳入的 API ID 限定；
               # 標籤相關的路徑一併涵蓋，讓匯入後的更新能替正式 API 與 stage 加上 Environment 標籤。
               - Sid: ManageProdApi
@@ -651,14 +655,18 @@ Resources:
                   - logs:UntagLogGroup
                   - logs:ListTagsForResource
                   - logs:ListTagsLogGroup
+                  - logs:GetDataProtectionPolicy
                 Resource:
                   - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/test-*
                   - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/test-*:*
-              # DescribeLogGroups 要求資源是 log-group:*，只能讀取日誌群組的清單，不能修改。
-              - Sid: DescribeLogGroups
+              # 匯入與漂移偵測讀取日誌群組用的唯讀列表動作，不支援資源層級限定，只能用 *。
+              - Sid: ListLogGroupsAndPolicies
                 Effect: Allow
-                Action: logs:DescribeLogGroups
-                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
+                Action:
+                  - logs:DescribeLogGroups
+                  - logs:DescribeIndexPolicies
+                  - logs:DescribeResourcePolicies
+                Resource: "*"
               # 測試用 secret：只能確認 test/ 底下的 secret 存在，不能讀取內容 (模板只傳 ARN 給 Go 函式)。
               - Sid: DescribeTestSecrets
                 Effect: Allow

@@ -363,6 +363,13 @@ func testExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantAllowed("設定測試日誌群組的保留天數", "logs:PutRetentionPolicy", logGroupArn(testLogGroupName)),
 		wantAllowed("列出日誌群組", "logs:DescribeLogGroups", logGroupArn("*")),
 		wantImplicitDeny("建立其他專案的日誌群組", "logs:CreateLogGroup", logGroupArn(otherLogGroupName)),
+		// 匯入與漂移偵測時 CloudFormation 讀取日誌群組 (AWS::Logs::LogGroup 的讀取處理程序) 需要的動作：
+		// 資料保護政策可以限定資源，索引政策與資源政策的列表動作不支援資源層級限定，只能用 *。
+		wantAllowed("讀取測試日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", logGroupArn(testLogGroupName)),
+		wantAllowed("列出日誌群組的索引政策", "logs:DescribeIndexPolicies", "*"),
+		wantAllowed("列出日誌群組的資源政策", "logs:DescribeResourcePolicies", "*"),
+		wantImplicitDeny("讀取其他專案日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", logGroupArn(otherLogGroupName)),
+		wantExplicitDeny("讀取正式日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", prod.logGroupArn()),
 		wantAllowed("確認測試 secret 存在", "secretsmanager:DescribeSecret", secretArn(testSecretName)),
 		wantImplicitDeny("讀取測試 secret 的內容", "secretsmanager:GetSecretValue", secretArn(testSecretName)),
 		wantImplicitDeny("確認其他專案的 secret", "secretsmanager:DescribeSecret", secretArn(otherSecretName)),
@@ -514,6 +521,12 @@ func prodExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantAllowed("列出日誌群組", "logs:DescribeLogGroups", logGroupArn("*")),
 		wantImplicitDeny("修改測試日誌群組", "logs:PutRetentionPolicy", logGroupArn(testLogGroupName)),
 		wantImplicitDeny("修改其他專案的日誌群組", "logs:PutRetentionPolicy", logGroupArn(otherLogGroupName)),
+		// 匯入與漂移偵測時 CloudFormation 讀取日誌群組需要的動作 (同測試執行角色的說明)。
+		wantAllowed("讀取正式日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", prod.logGroupArn()),
+		wantAllowed("列出日誌群組的索引政策", "logs:DescribeIndexPolicies", "*"),
+		wantAllowed("列出日誌群組的資源政策", "logs:DescribeResourcePolicies", "*"),
+		wantImplicitDeny("讀取測試日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", logGroupArn(testLogGroupName)),
+		wantImplicitDeny("讀取其他專案日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", logGroupArn(otherLogGroupName)),
 
 		// 正式 API：只涵蓋參數傳入的 API ID 與它的子資源，不能建立新的 API。
 		wantAllowed("修改正式 API", "apigateway:PATCH", prod.api("")),
@@ -744,6 +757,10 @@ func TestExecutionRolesHaveReadAccessForCloudFormation(t *testing.T) {
 			wantAllowed("列出正式 bucket", "s3:ListBucket", bucketArn(prod.bucket)),
 			wantAllowed("列出日誌群組", "logs:DescribeLogGroups", logGroupArn("*")),
 			wantAllowed("列出正式日誌群組的標籤", "logs:ListTagsForResource", prod.logGroupArn()),
+			wantAllowed("讀取正式日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", prod.logGroupArn()),
+			wantAllowed("列出日誌群組的索引政策", "logs:DescribeIndexPolicies", "*"),
+			wantAllowed("列出日誌群組的資源政策", "logs:DescribeResourcePolicies", "*"),
+			wantImplicitDeny("讀取其他專案日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", logGroupArn(otherLogGroupName)),
 			wantAllowed("讀取正式 API", "apigateway:GET", prod.api("")),
 			wantAllowed("讀取正式 API 的路由", "apigateway:GET", prod.api("/routes")),
 			wantAllowed("拉取正式映像", "ecr:BatchGetImage", prodRepository),
@@ -764,6 +781,10 @@ func TestExecutionRolesHaveReadAccessForCloudFormation(t *testing.T) {
 			wantAllowed("列出測試 bucket", "s3:ListBucket", bucketArn(testBucketName)),
 			wantAllowed("列出日誌群組", "logs:DescribeLogGroups", logGroupArn("*")),
 			wantAllowed("列出測試日誌群組的標籤", "logs:ListTagsForResource", logGroupArn(testLogGroupName)),
+			wantAllowed("讀取測試日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", logGroupArn(testLogGroupName)),
+			wantAllowed("列出日誌群組的索引政策", "logs:DescribeIndexPolicies", "*"),
+			wantAllowed("列出日誌群組的資源政策", "logs:DescribeResourcePolicies", "*"),
+			wantImplicitDeny("讀取其他專案日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", logGroupArn(otherLogGroupName)),
 			wantAllowed("列出 HTTP API", "apigateway:GET", apiArn("/apis")),
 			wantAllowed("讀取帶測試標籤的 HTTP API", "apigateway:GET", apiArn("/apis/"+testAPIID), "aws:ResourceTag/Environment", "test"),
 			wantAllowed("讀取路由", "apigateway:GET", apiArn("/apis/"+testAPIID+"/routes/r1")),
