@@ -32,6 +32,21 @@ const (
 	pythonLogGroupID = "PythonLogGroup"
 )
 
+// 以下三個邏輯名稱與一個條件名稱屬於「正式函式現況就有、但本變更決定移除」的公開入口 (Function URL 與它的兩條公開權限)。
+// 它們在匯入之後到任務 4.3 之前 (4.2 到 4.3 之間) 只出現在正式環境；4.3 會把它們從模板移除，
+// 並加入「以正式參數檔求值時模板不含 AWS::Lambda::Url 與 principal 為 * 的 AWS::Lambda::Permission」的檢查，
+// 到時候這裡的常數、photoPublicEntryTypes 與 TestPhotoResourcesPublicFunctionUrl 都要一併刪除。
+const (
+	// pythonFunctionUrlID 是 Function URL 資源的邏輯名稱 (過渡，4.3 移除)。
+	pythonFunctionUrlID = "PythonFunctionUrl"
+	// pythonFunctionUrlPublicPermissionID 是 Function URL 第一條公開權限 (lambda:InvokeFunctionUrl) 的邏輯名稱 (過渡，4.3 移除)。
+	pythonFunctionUrlPublicPermissionID = "PythonFunctionUrlPublicAccessPermission"
+	// pythonFunctionUrlInvokePermissionID 是 Function URL 第二條公開權限 (經由 Function URL 的 lambda:InvokeFunction) 的邏輯名稱 (過渡，4.3 移除)。
+	pythonFunctionUrlInvokePermissionID = "PythonFunctionUrlInvokePermission"
+	// functionUrlCondition 是只在 EnableFunctionUrl 為 true (4.2 到 4.3 之間的正式環境) 時成立的條件名稱，三個公開入口資源都要帶它。
+	functionUrlCondition = "FunctionUrlEnabled"
+)
+
 const (
 	// prodFunctionName 是正式 Python 函式的名稱 (依 prod-inventory.md)。
 	prodFunctionName = "naver-blog-image-downloader"
@@ -82,6 +97,15 @@ var photoResourceTypes = []resourceTypeRule{
 	{pythonPolicyID, "AWS::IAM::ManagedPolicy"},
 	{pythonBasicPolicyID, "AWS::IAM::ManagedPolicy"},
 	{pythonLogGroupID, "AWS::Logs::LogGroup"},
+}
+
+// photoPublicEntryTypes 是 4.2 到 4.3 之間只在正式環境 (EnableFunctionUrl 為 true) 才會多建立的公開入口資源：
+// Function URL 與它的兩條公開權限。它們是預設刪除行為的附屬資源，不在 photoResourceTypes 裡 (那張表只列每個環境都有的六個資源)。
+// 4.3 移除這些資源時，連同這張表一起刪除。
+var photoPublicEntryTypes = []resourceTypeRule{
+	{pythonFunctionUrlID, "AWS::Lambda::Url"},
+	{pythonFunctionUrlPublicPermissionID, "AWS::Lambda::Permission"},
+	{pythonFunctionUrlInvokePermissionID, "AWS::Lambda::Permission"},
 }
 
 // loadPhotoResources 載入 photo-resources 模板並套上 stackName 的參數檔，extra 是額外疊上去的參數值 (沒有就傳 nil)。
@@ -165,30 +189,53 @@ func requireLifecycleRule(t *testing.T, what string, rule any, wantID, wantPrefi
 	}
 }
 
-// TestPhotoResourcesResourceSet 確認兩個環境都建立同一組資源：儲存桶、函式、角色、兩個受管政策與日誌群組，不多也不少。
+// TestPhotoResourcesResourceSet 確認各環境與開關組合下建立的資源：每個環境都有儲存桶、函式、角色、兩個受管政策與日誌群組，
+// 不多也不少；過渡期間 (4.2 到 4.3) 正式環境另外多出 Function URL 與它的兩條公開權限，測試環境，
+// 以及把 EnableFunctionUrl 改為 false 的正式環境都沒有它們。4.3 移除公開入口後，這個測試只剩前面六個資源。
 func TestPhotoResourcesResourceSet(t *testing.T) {
-	for _, stack := range photoResourcesStacks {
-		t.Run(stack, func(t *testing.T) {
-			view := loadPhotoResources(t, stack, nil)
-			wantIDs := make([]string, 0, len(photoResourceTypes))
-			for _, rule := range photoResourceTypes {
+	cases := []struct {
+		// name 是案例的說明，也是子測試的名稱。
+		name string
+		// stack 是參數檔所屬的 stack 名稱。
+		stack string
+		// extra 是額外疊在參數檔上的參數值，沒有就是 nil。
+		extra map[string]string
+		// withPublicEntry 表示這個案例是否預期多出公開入口 (Function URL 與它的兩條公開權限)。
+		withPublicEntry bool
+	}{
+		{"測試環境", photoResourcesStackTest, nil, false},
+		{"正式環境", photoResourcesStackProd, nil, true},
+		{"正式環境關閉 Function URL", photoResourcesStackProd, map[string]string{"EnableFunctionUrl": "false"}, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			view := loadPhotoResources(t, tc.stack, tc.extra)
+			wantRules := slices.Clone(photoResourceTypes)
+			if tc.withPublicEntry {
+				wantRules = append(wantRules, photoPublicEntryTypes...)
+			}
+
+			wantIDs := make([]string, 0, len(wantRules))
+			for _, rule := range wantRules {
 				wantIDs = append(wantIDs, rule.LogicalID)
 				resource, found := view.Active[rule.LogicalID]
 				if !found {
-					t.Errorf("%s：應該建立資源 %s，實際沒有", stack, rule.LogicalID)
+					t.Errorf("%s：應該建立資源 %s，實際沒有", tc.name, rule.LogicalID)
 					continue
 				}
 				if resource.Type != rule.ResourceType {
-					t.Errorf("%s：資源 %s 的類型應為 %s，實際是 %s", stack, rule.LogicalID, rule.ResourceType, resource.Type)
+					t.Errorf("%s：資源 %s 的類型應為 %s，實際是 %s", tc.name, rule.LogicalID, rule.ResourceType, resource.Type)
 				}
 			}
-			requireEqual(t, stack+" 實際建立的資源", slices.Sorted(maps.Keys(view.Active)), slices.Sorted(slices.Values(wantIDs)))
+			requireEqual(t, tc.name+" 實際建立的資源", slices.Sorted(maps.Keys(view.Active)), slices.Sorted(slices.Values(wantIDs)))
 		})
 	}
 }
 
-// TestPhotoResourcesParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod、兩個開關與映像參數沒有預設值
-// (每次部署都要明確傳入)、受保護的網頁來源不回顯且預設為空字串。
+// TestPhotoResourcesParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod、EnableAiParser 與映像參數沒有預設值
+// (每次部署都要明確傳入)、受保護的網頁來源不回顯且預設為空字串；
+// 4.2 到 4.3 之間的過渡參數 EnableFunctionUrl 預設為 false (只有正式參數檔開啟)，4.3 會移除它。
 func TestPhotoResourcesParametersDeclared(t *testing.T) {
 	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
 
@@ -208,6 +255,17 @@ func TestPhotoResourcesParametersDeclared(t *testing.T) {
 	requireEqual(t, "EnableAiParser 的 AllowedValues", enableAiParser.AllowedValues, []string{"true", "false"})
 	if enableAiParser.Default != nil {
 		t.Errorf("EnableAiParser 不應該有預設值 (每次部署都要明確傳入)，實際是 %q", *enableAiParser.Default)
+	}
+
+	// EnableFunctionUrl 是 4.2 到 4.3 之間的過渡參數 (4.3 移除)：只有正式參數檔寫 true，
+	// 預設為 false，所以測試環境不給值也不會建立公開入口。
+	enableFunctionUrl, declared := tpl.Parameters["EnableFunctionUrl"]
+	if !declared {
+		t.Fatal("模板應該宣告參數 EnableFunctionUrl")
+	}
+	requireEqual(t, "EnableFunctionUrl 的 AllowedValues", enableFunctionUrl.AllowedValues, []string{"true", "false"})
+	if enableFunctionUrl.Default == nil || *enableFunctionUrl.Default != "false" {
+		t.Error("EnableFunctionUrl 的預設值應為 false (沒有明確開啟的環境不建立公開入口)")
 	}
 
 	image, declared := tpl.Parameters["PythonImageUri"]
@@ -232,10 +290,13 @@ func TestPhotoResourcesParametersDeclared(t *testing.T) {
 
 // TestPhotoResourcesParameterFiles 確認兩個參數檔：只含模板宣告的參數、不含映像與受保護的值，
 // Environment 與檔名相符，EnableAiParser 測試為 true、正式為 false；正式參數檔寫出盤點到的既有名稱，測試參數檔不寫名稱 (由 stack 名稱衍生)。
+// 4.2 到 4.3 之間，正式參數檔另外有過渡參數 EnableFunctionUrl 為 true (保留正式現況的 Function URL)，測試參數檔不寫它 (預設 false)；
+// 4.3 移除公開入口時，這一行要跟著刪除。
 func TestPhotoResourcesParameterFiles(t *testing.T) {
 	prodValues := [][2]string{
 		{"Environment", "prod"},
 		{"EnableAiParser", "false"},
+		{"EnableFunctionUrl", "true"},
 		{"PythonFunctionName", prodFunctionName},
 		{"PythonRoleName", prodRoleName},
 		{"PythonRolePath", prodRolePath},
@@ -301,6 +362,8 @@ func TestPhotoResourcesConditionsFollowEnvironment(t *testing.T) {
 	prodTrue := []string{
 		"HasWhatsNewRoute",
 		"AllowLogGroupCreation",
+		// FunctionUrlEnabled 是 4.2 到 4.3 之間的過渡條件：正式參數檔把 EnableFunctionUrl 設為 true 才成立，4.3 移除。
+		functionUrlCondition,
 		"HasDebugMode",
 		"HasPythonFunctionName",
 		"HasPythonRoleName",
@@ -325,6 +388,10 @@ func TestPhotoResourcesConditionsFollowEnvironment(t *testing.T) {
 
 	requireConditions(t, loadPhotoResources(t, photoResourcesStackTest, nil), testTrue)
 	requireConditions(t, loadPhotoResources(t, photoResourcesStackProd, nil), prodTrue)
+
+	// 過渡期間 (4.2 到 4.3)：正式環境把 EnableFunctionUrl 改為 false，公開入口的條件就不成立，其餘條件不受影響。
+	prodWithoutFunctionUrl := slices.DeleteFunc(slices.Clone(prodTrue), func(name string) bool { return name == functionUrlCondition })
+	requireConditions(t, loadPhotoResources(t, photoResourcesStackProd, map[string]string{"EnableFunctionUrl": "false"}), prodWithoutFunctionUrl)
 
 	// 有給網頁來源時 (本機建立測試 stack 時額外傳入)，HasWebOrigin 才成立。
 	withOrigin := loadPhotoResources(t, photoResourcesStackTest, map[string]string{"WebOrigin": fakeWebOrigin})
@@ -518,6 +585,56 @@ func TestPhotoResourcesProductionPolicies(t *testing.T) {
 		newStatement("S3PackageStorage", []string{"s3:PutObject", "s3:GetObject", "s3:HeadObject"}, []string{bucketArn + "/packages/*"}),
 		newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + prodFunctionName, functionArnPrefix + prodFunctionName + ":*"}),
 	})
+}
+
+// TestPhotoResourcesPublicFunctionUrl 確認 4.2 到 4.3 之間只在正式環境出現的公開入口等於盤點結果 (prod-inventory.md)：
+// Function URL (沒有驗證、BUFFERED、Cors 來源 *、方法 POST、不帶認證) 與兩條公開權限 (principal 都是 *，
+// 一條是 lambda:InvokeFunctionUrl 且驗證類型為 NONE，一條是經由 Function URL 的 lambda:InvokeFunction)，
+// 三個資源都帶條件 FunctionUrlEnabled，屬性不多也不少；測試環境沒有它們。
+// 4.3 移除公開入口時，這個測試連同這些資源一起刪除，改為「以正式參數檔求值時，模板不含 AWS::Lambda::Url
+// 與 principal 為 * 的 AWS::Lambda::Permission」的檢查。
+func TestPhotoResourcesPublicFunctionUrl(t *testing.T) {
+	view := loadPhotoResources(t, photoResourcesStackProd, nil)
+
+	for _, rule := range photoPublicEntryTypes {
+		requireResourceCondition(t, view, rule.LogicalID, functionUrlCondition)
+	}
+
+	const urlWhat = "正式 Function URL"
+	urlProperties := view.properties(t, pythonFunctionUrlID)
+	requireFieldNames(t, urlWhat, urlProperties, "AuthType", "Cors", "InvokeMode", "TargetFunctionArn")
+	requireString(t, urlWhat+" 的 AuthType", urlProperties["AuthType"], "NONE")
+	requireString(t, urlWhat+" 的 InvokeMode", urlProperties["InvokeMode"], "BUFFERED")
+	requireString(t, urlWhat+" 的 TargetFunctionArn", urlProperties["TargetFunctionArn"], "${PythonFunction.Arn}")
+	cors := mustObject(t, urlWhat+" 的 Cors", urlProperties["Cors"])
+	requireFieldNames(t, urlWhat+" 的 Cors", cors, "AllowCredentials", "AllowMethods", "AllowOrigins")
+	requireString(t, urlWhat+" 的 AllowCredentials", cors["AllowCredentials"], "false")
+	requireStrings(t, urlWhat+" 的 AllowMethods", cors["AllowMethods"], "POST")
+	requireStrings(t, urlWhat+" 的 AllowOrigins", cors["AllowOrigins"], "*")
+
+	const accessWhat = "正式 Function URL 的第一條公開權限"
+	access := view.properties(t, pythonFunctionUrlPublicPermissionID)
+	requireFieldNames(t, accessWhat, access, "Action", "FunctionName", "FunctionUrlAuthType", "Principal")
+	requireString(t, accessWhat+" 的 Action", access["Action"], "lambda:InvokeFunctionUrl")
+	requireString(t, accessWhat+" 的 FunctionName", access["FunctionName"], "${PythonFunction.Arn}")
+	requireString(t, accessWhat+" 的 Principal", access["Principal"], "*")
+	requireString(t, accessWhat+" 的 FunctionUrlAuthType", access["FunctionUrlAuthType"], "NONE")
+
+	const invokeWhat = "正式 Function URL 的第二條公開權限"
+	invoke := view.properties(t, pythonFunctionUrlInvokePermissionID)
+	requireFieldNames(t, invokeWhat, invoke, "Action", "FunctionName", "InvokedViaFunctionUrl", "Principal")
+	requireString(t, invokeWhat+" 的 Action", invoke["Action"], "lambda:InvokeFunction")
+	requireString(t, invokeWhat+" 的 FunctionName", invoke["FunctionName"], "${PythonFunction.Arn}")
+	requireString(t, invokeWhat+" 的 Principal", invoke["Principal"], "*")
+	requireString(t, invokeWhat+" 的 InvokedViaFunctionUrl", invoke["InvokedViaFunctionUrl"], "true")
+
+	// 測試環境沒有公開入口：它們只存在於正式環境，而且很快就會移除。
+	testView := loadPhotoResources(t, photoResourcesStackTest, nil)
+	for _, rule := range photoPublicEntryTypes {
+		if _, created := testView.Active[rule.LogicalID]; created {
+			t.Errorf("測試環境不應該建立公開入口資源 %s", rule.LogicalID)
+		}
+	}
 }
 
 // TestPhotoResourcesTestEnvironmentResources 確認測試環境的資源：名稱由 stack 名稱衍生 (不寫死)、套用權限邊界、

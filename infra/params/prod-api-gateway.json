@@ -12,10 +12,6 @@
     "ParameterValue": "true"
   },
   {
-    "ParameterKey": "PythonFunctionName",
-    "ParameterValue": "naver-blog-image-downloader"
-  },
-  {
     "ParameterKey": "ApiName",
     "ParameterValue": "naver-blog-image-downloader-API"
   },

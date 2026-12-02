@@ -65,6 +65,9 @@ const (
 	aiParserCondition = "AiParserEnabled"
 	// whatsNewCondition 是只在有 /api/whatsNew 路由 (正式環境) 時成立的條件名稱。
 	whatsNewCondition = "HasWhatsNewRoute"
+	// consoleTriggerCondition 是只在 EnableConsoleTriggerRoute 為 true (4.2 到 4.3 之間的正式環境) 時成立的條件名稱，
+	// ANY 路由、整合與呼叫權限都要帶它 (過渡，4.3 移除)。
+	consoleTriggerCondition = "ConsoleTriggerRouteEnabled"
 	// pythonArnExport 是 Python 函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
 	pythonArnExport = "PythonFunctionArn"
 	// goArnExport 是 Go 函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
@@ -99,10 +102,14 @@ var (
 	apiWhatsNewRoute = apiRouteRule{"WhatsNewRoute", "WhatsNewIntegration", "WhatsNewInvokePermission", "POST /api/whatsNew", "/api/whatsNew", whatsNewCondition, pythonArnExport}
 	// apiAgentRoute 是 POST /api/photos/agent：Go 函式 (AI 解析器)，只有啟用 AI 解析器的環境有。
 	apiAgentRoute = apiRouteRule{"AiAgentRoute", "AiAgentIntegration", "AiAgentInvokePermission", "POST /api/photos/agent", "/api/photos/agent", aiParserCondition, goArnExport}
+	// apiConsoleTriggerRoute 是 ANY /naver-blog-image-downloader：Python 函式，Lambda 主控台建立觸發器時留下的路由，
+	// 4.2 到 4.3 之間只有正式環境有，也是模板裡唯一不是 POST 的路由。4.3 會把它從模板移除 (連同這條規則與下面的特例)，
+	// 並加入「以正式參數檔求值時，模板不含以 ANY 開頭的路由」的檢查。
+	apiConsoleTriggerRoute = apiRouteRule{"ConsoleTriggerRoute", "ConsoleTriggerIntegration", "ConsoleTriggerInvokePermission", "ANY /naver-blog-image-downloader", "/naver-blog-image-downloader", consoleTriggerCondition, pythonArnExport}
 )
 
-// apiRoutes 是模板擁有的全部路由，不多也不少。
-var apiRoutes = []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiAgentRoute}
+// apiRoutes 是模板擁有的全部路由，不多也不少 (含過渡期間只在正式環境出現的 ANY 路由，4.3 移除)。
+var apiRoutes = []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiAgentRoute, apiConsoleTriggerRoute}
 
 // apiGatewayCase 是「同一份模板套上某個環境的參數檔 (再疊上額外的值)」之後，預期建立哪些路由的一個案例。
 type apiGatewayCase struct {
@@ -117,12 +124,15 @@ type apiGatewayCase struct {
 }
 
 // apiGatewayCases 是各環境與開關組合下預期建立的路由：
-// 兩個環境各自的參數檔，再加上兩個把 EnableAiParser 反過來的組合，確認 AI 路由只由這個開關決定。
+// 兩個環境各自的參數檔，再加上兩個把 EnableAiParser 反過來的組合，確認 AI 路由只由這個開關決定；
+// 過渡期間 (4.2 到 4.3) 正式參數檔另外開啟 EnableConsoleTriggerRoute，所以正式環境多一條 ANY 路由，
+// 最後一個組合把它關掉，確認 ANY 路由只由這個開關決定。4.3 移除 ANY 路由時，要刪掉正式案例裡的它與最後一個組合。
 var apiGatewayCases = []apiGatewayCase{
 	{"測試環境", apiGatewayStackTest, nil, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
-	{"正式環境", apiGatewayStackProd, nil, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute}},
-	{"正式環境改為開啟 AI 解析器", apiGatewayStackProd, map[string]string{"EnableAiParser": "true"}, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiAgentRoute}},
+	{"正式環境", apiGatewayStackProd, nil, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiConsoleTriggerRoute}},
+	{"正式環境改為開啟 AI 解析器", apiGatewayStackProd, map[string]string{"EnableAiParser": "true"}, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiAgentRoute, apiConsoleTriggerRoute}},
 	{"測試環境改為關閉 AI 解析器", apiGatewayStackTest, map[string]string{"EnableAiParser": "false"}, []apiRouteRule{apiPhotosRoute}},
+	{"正式環境關閉 ANY 路由", apiGatewayStackProd, map[string]string{"EnableConsoleTriggerRoute": "false"}, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute}},
 }
 
 // resourceIDs 回傳這個案例預期建立的全部資源邏輯名稱 (API、stage 與每條路由的三個資源)，已排序。
@@ -289,7 +299,8 @@ func TestAPIGatewayResourceSet(t *testing.T) {
 }
 
 // TestAPIGatewayParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod、EnableAiParser 沒有預設值
-// (每次部署都要明確傳入)、兩個名稱參數預設為空字串 (測試環境由 stack 名稱或環境名稱衍生)、受保護的網頁來源不回顯且預設為空字串。
+// (每次部署都要明確傳入)、兩個名稱參數預設為空字串 (測試環境由 stack 名稱或環境名稱衍生)、受保護的網頁來源不回顯且預設為空字串；
+// 4.2 到 4.3 之間的過渡參數 EnableConsoleTriggerRoute 預設為 false (只有正式參數檔開啟)，4.3 會移除它。
 func TestAPIGatewayParametersDeclared(t *testing.T) {
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 
@@ -309,6 +320,17 @@ func TestAPIGatewayParametersDeclared(t *testing.T) {
 	requireEqual(t, "EnableAiParser 的 AllowedValues", enableAiParser.AllowedValues, []string{"true", "false"})
 	if enableAiParser.Default != nil {
 		t.Errorf("EnableAiParser 不應該有預設值 (每次部署都要明確傳入)，實際是 %q", *enableAiParser.Default)
+	}
+
+	// EnableConsoleTriggerRoute 是 4.2 到 4.3 之間的過渡參數 (4.3 移除)：只有正式參數檔寫 true，
+	// 預設為 false，所以測試環境不給值也不會建立 ANY 路由。
+	enableConsoleTriggerRoute, declared := tpl.Parameters["EnableConsoleTriggerRoute"]
+	if !declared {
+		t.Fatal("模板應該宣告參數 EnableConsoleTriggerRoute")
+	}
+	requireEqual(t, "EnableConsoleTriggerRoute 的 AllowedValues", enableConsoleTriggerRoute.AllowedValues, []string{"true", "false"})
+	if enableConsoleTriggerRoute.Default == nil || *enableConsoleTriggerRoute.Default != "false" {
+		t.Error("EnableConsoleTriggerRoute 的預設值應為 false (沒有明確開啟的環境不建立 ANY 路由)")
 	}
 
 	for _, name := range []string{"ApiName", "StageName"} {
@@ -337,6 +359,8 @@ func TestAPIGatewayParametersDeclared(t *testing.T) {
 // TestAPIGatewayParameterFiles 確認兩個參數檔：只含模板宣告的參數、不含受保護的網頁來源，
 // Environment 與檔名相符，EnableAiParser 測試為 true、正式為 false；
 // 正式參數檔寫出盤點到的既有 API 名稱與 stage 名稱，測試參數檔不寫名稱 (由 stack 名稱與環境名稱衍生)。
+// 4.2 到 4.3 之間，正式參數檔另外有過渡參數 EnableConsoleTriggerRoute 為 true (保留正式現況的 ANY 路由)，
+// 測試參數檔不寫它 (預設 false)；4.3 移除 ANY 路由時，這一行要跟著刪除。
 func TestAPIGatewayParameterFiles(t *testing.T) {
 	wantValues := map[string][][2]string{
 		apiGatewayStackTest: {
@@ -346,6 +370,7 @@ func TestAPIGatewayParameterFiles(t *testing.T) {
 		apiGatewayStackProd: {
 			{"Environment", "prod"},
 			{"EnableAiParser", "false"},
+			{"EnableConsoleTriggerRoute", "true"},
 			{"ApiName", prodAPIName},
 			{"StageName", prodStageName},
 		},
@@ -389,13 +414,16 @@ func TestAPIGatewayParameterFiles(t *testing.T) {
 // 網頁來源不是任何條件的依據，疊上它不能改變條件的結果。
 func TestAPIGatewayConditionsFollowEnvironment(t *testing.T) {
 	testTrue := []string{"ThrottleWholeStage", aiParserCondition}
-	prodTrue := []string{whatsNewCondition, "HasFixedCorsOrigin", "HasApiName", "HasStageName"}
+	// consoleTriggerCondition 是 4.2 到 4.3 之間的過渡條件：正式參數檔把 EnableConsoleTriggerRoute 設為 true 才成立，4.3 移除。
+	prodTrue := []string{whatsNewCondition, "HasFixedCorsOrigin", "HasApiName", "HasStageName", consoleTriggerCondition}
 
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, nil), testTrue)
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackProd, nil), prodTrue)
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin}), testTrue)
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackProd, map[string]string{"EnableAiParser": "true"}), append(slices.Clone(prodTrue), aiParserCondition))
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, map[string]string{"EnableAiParser": "false"}), []string{"ThrottleWholeStage"})
+	// 過渡期間 (4.2 到 4.3)：正式環境把 EnableConsoleTriggerRoute 改為 false，ANY 路由的條件就不成立，其餘條件不受影響。
+	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackProd, map[string]string{"EnableConsoleTriggerRoute": "false"}), []string{whatsNewCondition, "HasFixedCorsOrigin", "HasApiName", "HasStageName"})
 }
 
 // TestAPIGatewayReferenceOnlyFunctionalConditions 確認資源與輸出只引用「以功能命名」的條件：
@@ -527,7 +555,8 @@ func TestAPIGatewayRoutesIntegrationsAndPermissions(t *testing.T) {
 }
 
 // TestAPIGatewayRoutesAreSelfConsistent 不看預期的清單，直接從模板的內容確認路由、整合與呼叫權限彼此一致：
-// 每條路由只有 POST 方法 (沒有 ANY 這類萬用路由)、Target 指向一個整合、剛好依賴一個呼叫權限；
+// 每條路由只有 POST 方法 (沒有 ANY 這類萬用路由，唯一的特例是 4.2 到 4.3 之間只在正式環境出現的 apiConsoleTriggerRoute，4.3 移除它時也移除特例)、
+// Target 指向一個整合、剛好依賴一個呼叫權限；
 // 呼叫權限的 SourceArn 以路由的路徑結尾 (stage 與方法用萬用字元)、被授權的函式就是整合指向的函式；
 // 每個整合與呼叫權限都只屬於一條路由，不共用，也沒有沒人使用的整合或權限。
 func TestAPIGatewayRoutesAreSelfConsistent(t *testing.T) {
@@ -546,8 +575,10 @@ func TestAPIGatewayRoutesAreSelfConsistent(t *testing.T) {
 
 				routeKey, _ := properties["RouteKey"].(string)
 				method, path, hasPath := strings.Cut(routeKey, " ")
-				if method != "POST" || !hasPath || !strings.HasPrefix(path, "/") {
-					t.Errorf("%s：路由 %s 的 RouteKey %q 應該是「POST /路徑」，只有 POST 方法，不能是 ANY 這類萬用路由", tc.Name, routeID, routeKey)
+				// 過渡特例 (4.3 移除)：只有 ConsoleTriggerRoute 這個邏輯名稱、RouteKey 又完全等於預期的 ANY 路由時，才可以不是 POST。
+				isConsoleTrigger := routeID == apiConsoleTriggerRoute.RouteID && routeKey == apiConsoleTriggerRoute.RouteKey
+				if (method != "POST" && !isConsoleTrigger) || !hasPath || !strings.HasPrefix(path, "/") {
+					t.Errorf("%s：路由 %s 的 RouteKey %q 應該是「POST /路徑」，只有 POST 方法，不能是 ANY 這類萬用路由 (唯一的過渡特例是 %s)", tc.Name, routeID, routeKey, apiConsoleTriggerRoute.RouteKey)
 					continue
 				}
 
