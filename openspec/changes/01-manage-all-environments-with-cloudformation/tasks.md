@@ -139,9 +139,9 @@
 - 修正 2.5 的模板：由原實作者在測試執行角色與 `naver-test-boundary` 的建立段落（`aws:RequestTag/Environment=test`）加入 `apigateway:TagResource`，在管理段落（`aws:ResourceTag/Environment=test`）加入 `TagResource` 與 `UntagResource`；正式執行角色的 `ManageProdApi` 也加入兩者，資源範圍不變；政策模擬測試新增 31 個案例。`cfn-lint` 1.61.0 的 API Gateway 動作清單沒有這兩個動作（W3037），因此在這三個 IAM 資源層級忽略 W3037；`TestLintIgnoresAreLimitedToKnownCases` 限定只有這三個資源能忽略 W3037、三個 ECR repository 只能忽略 W2511，`TestIgnoredW3037OnlyHidesTagActionNames` 限定這三個資源中不在標準清單的 API Gateway 動作只能是這兩個。主對話把忽略暫時換成無效代碼重跑 `cfn-lint`，W3037 只出現在 `tagresource`（5 處）與 `untagresource`（3 處），這三個資源的其他動作名稱都通過檢查。修正後 `uvx cfn-lint infra/*.yaml` 沒有訊息；`gofmt -l`、`go vet ./...` 沒有訊息；`go test -race -count=1 ./...` 全部通過；模板 50,012 位元組。
 - 以 `naver-prod-deployer` 更新 `naver-account-bootstrap`：change set 修改 `ProdExecutionRole`、`TestExecutionRole` 的 `Policies` 與 `TestPermissionsBoundary` 的 `PolicyDocument`（另含 `Metadata`）；兩個部署角色也列為 Modify，但來源是 `ResourceAttribute`、評估為 `Dynamic`、起因為執行角色的 `Arn`（部署角色政策以 `!GetAtt` 引用，ARN 不會改變），全部 `Replacement: False`。執行後 `UPDATE_COMPLETE`。
 - 重新執行第一次建立：三個 stack 都是 `CREATE_COMPLETE`，`RoleARN` 都是 `naver-cfn-exec-test`。stage 建立成功，證實 `apigateway:TagResource` 是正確的動作名稱；`UntagResource` 這次沒有用到，尚未實測。
-- 第二次部署只傳 repo 參數檔與映像參數：三個 stack 都是空的 change set（沒有任何變更），受保護值沿用前值。前後比對：API 與 bucket 的 CORS 來源都是 `http://localhost:4173`；Go 函式的 secret ARN 與第一次給定的值相同（在腳本內比對，值未輸出）；兩個函式的映像 digest 不變。
-- 其他檢查：Go 函式的環境變數只有 secret ARN，沒有金鑰；記憶體 2048 MB、逾時 360 秒、`x86_64`，沒有保留並行數；兩個執行角色都帶 `naver-test-boundary`；`test-GoFunctionArn`、`test-PhotoBucketName`、`test-PythonFunctionArn` 三個 export 存在。預檢請求回傳 204，允許來源 `http://localhost:4173`，允許標頭 `content-type,idempotency-key`。
-- 端到端（1.3 的桌面版文章）：以腳本帶 `Origin: http://localhost:4173` 呼叫新 API，Python 模式與 AI 模式都完成並得到 23 張，兩者的打包都成功，下載的 ZIP 各有 23 個檔案（回報 23）。Go 函式日誌記錄 AI 模型呼叫 1 次、結果成功，任務 `photo_count` 為 23，表示新角色讀得到 secret。測試 preview 以新 API 設定重建（打包檔指向新的 API ID），以 Claude in Chrome 實際操作，AI 與 Python 模式都顯示 23 張，主控台沒有錯誤；瀏覽器端沒有按「下載全部」（會存檔到使用者電腦），ZIP 內容以腳本驗證。
+- 第二次部署只傳 repo 參數檔與映像參數：三個 stack 都是空的 change set（沒有任何變更），受保護值沿用前值。前後比對：API 與 bucket 的 CORS 來源都與第一次給定的測試 Web 來源相同（受保護值，紀錄不寫出實際值）；Go 函式的 secret ARN 與第一次給定的值相同（在腳本內比對，值未輸出）；兩個函式的映像 digest 不變。
+- 其他檢查：Go 函式的環境變數只有 secret ARN，沒有金鑰；記憶體 2048 MB、逾時 360 秒、`x86_64`，沒有保留並行數；兩個執行角色都帶 `naver-test-boundary`；`test-GoFunctionArn`、`test-PhotoBucketName`、`test-PythonFunctionArn` 三個 export 存在。預檢請求回傳 204，允許來源等於測試 Web 來源，允許標頭 `content-type,idempotency-key`。
+- 端到端（1.3 的桌面版文章）：以腳本帶測試 Web 來源作為 `Origin` 呼叫新 API，Python 模式與 AI 模式都完成並得到 23 張，兩者的打包都成功，下載的 ZIP 各有 23 個檔案（回報 23）。Go 函式日誌記錄 AI 模型呼叫 1 次、結果成功，任務 `photo_count` 為 23，表示新角色讀得到 secret。測試 preview 以新 API 設定重建（打包檔指向新的 API ID），以 Claude in Chrome 實際操作，AI 與 Python 模式都顯示 23 張，主控台沒有錯誤；瀏覽器端沒有按「下載全部」（會存檔到使用者電腦），ZIP 內容以腳本驗證。
 - 節流：stage 為每秒 2 次、突發 5 次，以上單人測試（每 3 秒輪詢）沒有任何請求被拒，節流值不需調整。
 
 ### 5.5 文件與移除手動部署腳本（2026-12-02）
@@ -244,3 +244,10 @@
   - 主對話另把 `aiparser` 中印出 secret 參數預設值的訊息改為只說明有預設值。
   - 其他子套件印出整段模板文字或測試用假帳號的訊息，只在模板被寫入真實帳號 ID 時才會洩漏，留給另開的重構 change 一併處理。
 - 驗證：`actionlint`、`uvx cfn-lint infra/*.yaml` 沒有訊息；`infra/contract` 的 `gofmt -l` 與 `go vet ./...` 沒有輸出，`go test -race -count=1 ./...` 全部通過；`spectra validate` 通過。這輪沒有更新任何 AWS 資源。
+
+### PR #40 第六輪 LKAIKit 審查的處理（2026-12-03）
+
+- 推送 `78fabbe` 後 CI 全部通過；第六輪審查結論仍為 🟡，新增 2 則行內留言，都不需要更新 AWS 資源，主對話直接修正。
+- 權限邊界的結構檢查只比對服務前綴（`s3:`、`logs:`），攔不住 `s3:PutBucketPolicy`、`logs:DeleteLogGroup` 這類管理動作：改為明確的動作白名單 `boundaryAllowedActions`（`s3:GetObject`、`s3:PutObject`、`s3:AbortMultipartUpload`、`s3:ListBucket`、`logs:CreateLogStream`、`logs:PutLogEvents`、`lambda:InvokeFunction`、`secretsmanager:GetSecretValue`），邊界允許的動作必須和這份清單完全相同。在邊界暫時加入 `s3:PutBucketPolicy`，測試如預期失敗，還原後通過。
+- 驗收紀錄寫入了受保護參數 WebOrigin 的實際值：3.1 紀錄中的三處改為「與第一次給定的測試 Web 來源相同」等寫法，不寫出實際值。`infra/README.md` 說明本機預覽固定使用的來源，屬於取得這個值的操作說明，維持不變。
+- 驗證：`infra/contract` 的 `gofmt -l` 與 `go vet ./...` 沒有輸出，`go test -race -count=1 ./...` 全部通過；`spectra validate` 通過。

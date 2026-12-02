@@ -820,6 +820,19 @@ func TestExecutionRolesHaveReadAccessForCloudFormation(t *testing.T) {
 	})
 }
 
+// boundaryAllowedActions 是權限邊界唯一允許的動作清單，也就是測試 Lambda 執行時真正需要的動作：
+// 讀寫與列出測試 bucket 的物件、清除未完成的分段上傳、寫入自己的日誌串流、自呼叫，以及讀取測試 secret。
+var boundaryAllowedActions = []string{
+	"s3:GetObject",
+	"s3:PutObject",
+	"s3:AbortMultipartUpload",
+	"s3:ListBucket",
+	"logs:CreateLogStream",
+	"logs:PutLogEvents",
+	"lambda:InvokeFunction",
+	"secretsmanager:GetSecretValue",
+}
+
 // TestPermissionsBoundaryAllowsOnlyTestLambdaRuntimeActions 檢查權限邊界政策：
 // 本身是獨立的客戶受管政策 naver-test-boundary，只涵蓋測試 Lambda 執行時需要的權限
 // (test- 開頭的 bucket 物件、函式自呼叫、test/ 底下的 secret、/aws/lambda/test-* 日誌串流的寫入)；
@@ -841,20 +854,23 @@ func TestPermissionsBoundaryAllowsOnlyTestLambdaRuntimeActions(t *testing.T) {
 		t.Errorf("權限邊界政策的 ARN 應該是 %s，實際是 %s", want, got)
 	}
 
-	// 結構檢查：Allow 只能出現 s3:、logs:、lambda:InvokeFunction 與 secretsmanager:GetSecretValue 這幾類明確的動作，
-	// 之後有人在邊界加入其他服務的動作 (例如 apigateway: 或 iam:) 就會失敗。
+	// 結構檢查：邊界允許的動作必須「剛好」是 boundaryAllowedActions 這份清單，不多也不少。
+	// 只比對服務前綴的話，有人在邊界加入 s3:PutBucketPolicy、logs:DeleteLogGroup 這類管理動作也不會失敗，
+	// 所以逐一比對明確的動作名稱；要增加動作時，必須同時修改這份清單並說明測試 Lambda 為什麼需要它。
 	statements := b.boundaryStatements(t)
+	var gotActions []string
 	for _, allow := range allowOnly(statements) {
 		for _, action := range allow.Actions {
 			if strings.Contains(action, "*") {
 				t.Errorf("權限邊界的 statement %s 使用了萬用字元動作 %s，邊界只能列出明確的動作", allow.Sid, action)
 			}
-			service, _, _ := strings.Cut(action, ":")
-			accepted := service == "s3" || service == "logs" || action == "lambda:InvokeFunction" || action == "secretsmanager:GetSecretValue"
-			if !accepted {
-				t.Errorf("權限邊界的 statement %s 允許了 %s：邊界只能涵蓋 s3:、logs:、lambda:InvokeFunction 與 secretsmanager:GetSecretValue (測試 Lambda 執行時需要的動作)", allow.Sid, action)
+			if !slices.Contains(gotActions, action) {
+				gotActions = append(gotActions, action)
 			}
 		}
+	}
+	if got, want := slices.Sorted(slices.Values(gotActions)), slices.Sorted(slices.Values(boundaryAllowedActions)); !slices.Equal(got, want) {
+		t.Errorf("權限邊界允許的動作必須剛好是測試 Lambda 執行時需要的 %q，實際是 %q", want, got)
 	}
 
 	requestTag := "aws:RequestTag/Environment"
