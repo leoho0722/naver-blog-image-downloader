@@ -7,7 +7,7 @@
 
 ## 2. 合併後確認
 
-- [ ] 2.1 [after: 1.2] 使用者或後續 session 在 PR #39 合併到 main 後確認實際部署。完成後：該次 push 觸發的 Deploy Pages 中 `build` 與 `deploy` 兩個 job 都成功，`deploy` job 的 `page_url` 可正常開啟網站首頁；失敗時記錄錯誤訊息並依 design 的風險處理調整，不擴大 `build` job 的權限。結果寫回驗收紀錄後再封存本變更。
+- [x] 2.1 [after: 1.2] 使用者或後續 session 在 PR #39 合併到 main 後確認實際部署。完成後：該次 push 觸發的 Deploy Pages 中 `build` 與 `deploy` 兩個 job 都成功，`deploy` job 的 `page_url` 可正常開啟網站首頁；失敗時記錄錯誤訊息並依 design 的風險處理調整，不擴大 `build` job 的權限。結果寫回驗收紀錄後再封存本變更。
 
 ## 主對話驗證紀錄
 
@@ -22,3 +22,10 @@
 - commit `0c7a5d1`（`ci(web): Pages 部署拆成唯讀建置與部署兩個 job`）推送到 `features/add-go-agent-photo-parser`；推送前確認差異不含帳號 ID、ARN、測試 API 網址或 token。
 - PR #39 檢查：Build, Test & Format、Lint & Format Check、Python Unit Tests、Format, Vet & Test、LKAIKit Review 全部通過；Auto-fix Formatting (PR only) 為 skipping。Deploy Pages 只在 push 到 main 時觸發，PR 階段不執行。
 - LKAIKit 第七輪追蹤：`.github/workflows/deploy-pages.yml` 這則確認已修正並收掉；本輪沒有新的 🟡 或 🔴 inline 意見。未收掉的仍是 `boto3` 版本下限與測試 API 節流（使用者決定不在 PR #39 處理）。
+
+### 2.1 合併後確認實際部署（2026-12-02）
+
+- PR #39 以 squash 合併為 main 的 `cccf85a`；該次 push 觸發的 Deploy Pages（run 46689946110）中，`Build Pages artifact` 與 `Deploy to GitHub Pages` 兩個 job 都成功，github-pages environment 最新部署的 sha 為 `cccf85a`。
+- `page_url`（`https://leoho0722.github.io/naver-blog-image-downloader/`）回 HTTP 200，標題為「Naver Blog 照片下載器」；SPA 路由 `/app` 由 `404.html` fallback 回應同一個應用程式（HTTP 404、標題相同），與修改前的行為一致。
+- 部署權限沒有不足的錯誤，`configure-pages` 在 `deploy` job 以 `pages: write` 正常執行，不需調整權限。
+- 另確認正式站載入的 2 個 JS 檔都不含 AI 端點字樣（AI 解析只在測試版），同次合併觸發的 Backend CD 與 Web CD 成功，建立 `backend-v1.6.0` 與 `web-v1.7.0` Release。
