@@ -21,7 +21,7 @@
 ## 4. 網站
 
 - [x] 4.1 [after: 1.1] 落實「正式網站開放 AI 開關」，涵蓋 Test web users can choose AI photo extraction（本變更更名為 Web users can choose AI photo extraction）。第一階段任務。Luna 可修改 `.github/workflows/deploy-pages.yml`、`apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx`、`apps/web/src/__tests__/lib/api/client.test.ts`、`apps/web/package.json`。完成後：Deploy Pages 的建置步驟設定 `VITE_ENABLE_AI_PHOTO_PARSER: 'true'`；原本以旗標關閉代表正式的測試改為旗標開啟、開關預設未勾選、送 `POST /api/photos`；新增開啟開關後送 `POST /api/photos/agent` 與新 `Idempotency-Key` 的正式情境測試；旗標關閉時沒有開關的測試保留在「Use LeoKit controls in every deployment」；Web 版號 `1.8.0`。測試的情境註解對應「Use production photo extraction」（含 Example「Production submission uses the Python route」）與「Use AI extraction in production」。主對話執行 Web CI 的 lint、格式檢查、單元測試與建置。
-- [ ] 4.2 [after: 1.2] 落實「隱私政策揭露 Anthropic 的處理」。第一階段任務。Luna 可修改 `apps/web/src/lib/i18n/messages/zh-TW.json`、`en.json`、`ja.json`、`ko.json` 與 `apps/web/src/lib/config/privacy-policy.ts`。完成後：四個語系的 `dataCollection`、`thirdParty`、`dataTransfer` 依 1.2 (b) 的結論說明開啟 AI 解析時送到 Anthropic 的內容，未開啟時的說明與現況相同，不寫未經查證的保存期限或用途；`PRIVACY_POLICY_LAST_UPDATED` 為實作當天。驗證：主對話審閱四語系內容一致，`privacy-parity.test.ts` 通過；使用者審閱記錄於 5.5。
+- [x] 4.2 [after: 1.2] 落實「隱私政策揭露 Anthropic 的處理」。第一階段任務。Luna 可修改 `apps/web/src/lib/i18n/messages/zh-TW.json`、`en.json`、`ja.json`、`ko.json` 與 `apps/web/src/lib/config/privacy-policy.ts`。完成後：四個語系的 `dataCollection`、`thirdParty`、`dataTransfer` 依 1.2 (b) 的結論說明開啟 AI 解析時送到 Anthropic 的內容，未開啟時的說明與現況相同，不寫未經查證的保存期限或用途；`PRIVACY_POLICY_LAST_UPDATED` 為實作當天。驗證：主對話審閱四語系內容一致，`privacy-parity.test.ts` 通過；使用者審閱記錄於 5.5。
 
 ## 5. 正式上線（合併前）
 
@@ -61,3 +61,8 @@
 - 由 `sonnet-xhigh-implementer` 實作：`deploy-pages.yml` 的建置加入 `VITE_ENABLE_AI_PHOTO_PARSER: 'true'`；`BlogInputForm.test.tsx` 與 `client.test.ts` 新增正式情境（旗標開啟、開關預設未勾選走 `POST /api/photos`；開啟後送 `POST /api/photos/agent` 並帶新的 `Idempotency-Key`、以回傳的任務編號走 Python 狀態路由）；旗標關閉時沒有開關的測試改對應「Use LeoKit controls in every deployment」；Web 版號 `1.8.0`。
 - 本機沒有 GitHub Packages 的 token，以既有開發容器映像與複製自 `naver-web-preview-nm` 的 volume `naver-web-02-nm` 執行：`pnpm exec tsc -b` 沒有錯誤；`pnpm test` 27 個測試檔、248 個測試全部通過；`pnpm format:check` 通過；`pnpm build` 成功。`actionlint .github/workflows/deploy-pages.yml` 沒有訊息。
 - 實作者指出不在本任務檔案清單內、內容已過時的註解：`apps/web/src/components/blog-input/BlogInputForm.tsx` 與 `apps/web/src/lib/config/api.ts` 仍把旗標描述為「測試部署」專用，留待後續任務一併更新。
+
+### 4.2 隱私政策揭露 Anthropic 的處理（2026-12-02）
+
+- 由 `sonnet-xhigh-implementer` 修改四個語系的 `dataCollection`（新增 AI 解析一條）、`thirdParty`（新增 Anthropic 一條）、`dataTransfer`（說明唯一例外，並把 AWS 的 SCC 限縮為只涵蓋 AWS），沒有新增或刪除鍵與章節；`PRIVACY_POLICY_LAST_UPDATED` 為 `2026-12-02`。內容依 1.2 (b)：只在使用者開啟「使用 AI 解析」時可能送出圖片的文字特徵（前後文字各最多 80 字），不送文章網址、整篇正文與圖片檔案；Anthropic 自身的資料處理只寫「請另行參閱其隱私政策」，不寫未經查證的保存期限或用途。
+- 主對話審閱英文版與繁中版逐條意思一致；在開發容器中 `pnpm exec tsc -b` 沒有錯誤、`pnpm test` 27 個測試檔 248 個測試通過（含 `privacy-parity.test.ts` 4 個測試）、`pnpm format:check` 與 `pnpm build` 通過。使用者審閱待 5.5。

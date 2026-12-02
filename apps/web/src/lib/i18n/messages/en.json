@@ -112,6 +112,7 @@
         "title": "What this project collects",
         "body": [
           "Naver Blog URLs you submit: sent from the Web app to the project's backend service solely to fetch and package images, and not used further once processing completes. The project does not actively persist submitted URLs to long-term storage; cloud infrastructure (AWS) system logs may briefly retain related technical traces and are rotated per AWS defaults.",
+          "When you turn on \"Use AI photo extraction\" (optional): only when you turn this option on may the backend send text features of each candidate image in the article to Anthropic's API for processing. These include the image's position and layout information (whether it is in the article body, the editor module type, and the image size), the image host and file name, the image's alternative text (alt) and caption, and the nearest text snippets before and after the image (up to 80 characters each), and are used to decide which images are the article's content photos. The article URL, the full article text, and the image files themselves are not sent. When this option is off, nothing is sent to Anthropic.",
           "Local data (not uploaded): your locale, theme preference, and whether you have dismissed the onboarding card are stored only in your browser's Local Storage, are never sent to any server, and can be cleared at any time from your browser settings."
         ]
       },
@@ -129,15 +130,16 @@
         "title": "Third-party services",
         "body": [
           "AWS Lambda + S3 (Amazon Web Services, Inc.): backend packaging pipeline and transient ZIP storage, operated by the project maintainer.",
-          "Naver: the URLs you provide point to Naver Blog. You are responsible for ensuring your use complies with Naver's Terms of Service. The project provides a technical tool only; it does not endorse any particular use and has no commercial or licensing relationship with Naver."
+          "Naver: the URLs you provide point to Naver Blog. You are responsible for ensuring your use complies with Naver's Terms of Service. The project provides a technical tool only; it does not endorse any particular use and has no commercial or licensing relationship with Naver.",
+          "Anthropic: used only when you turn on \"Use AI photo extraction\", to decide which images in an article are content photos. What is sent is described under \"What this project collects\"; when the option is off, Anthropic is not called. For how Anthropic itself handles the data it receives, please refer to its own privacy policy."
         ]
       },
       {
         "id": "dataTransfer",
         "title": "Cross-border data transfers",
         "body": [
-          "The backend packaging pipeline runs in an AWS region chosen by the project maintainer. Beyond that, the project does not transfer user data to any other region or third party.",
-          "For users located in the EU/EEA, such cross-border transfers rely on the Standard Contractual Clauses (SCC) published by Amazon Web Services as the appropriate safeguard under GDPR Article 46; for other users, continued use of this product indicates awareness of the above transfers."
+          "The backend packaging pipeline runs in an AWS region chosen by the project maintainer. Beyond that, the project does not transfer user data to any other region or third party, with one exception: when you choose to turn on \"Use AI photo extraction\", the text features described under \"What this project collects\" are sent to the third-party service Anthropic for processing (nothing is sent when the option is off).",
+          "For users located in the EU/EEA, the cross-border transfers involving AWS rely on the Standard Contractual Clauses (SCC) published by Amazon Web Services as the appropriate safeguard under GDPR Article 46 (this safeguard concerns AWS only and does not cover what is sent to Anthropic); for other users, continued use of this product indicates awareness of the above transfers."
         ]
       },
       {
