@@ -164,7 +164,7 @@ photo stack 成功但 API stack 失敗時，正式函式已換成新映像而沒
 
 CI 分工：
 - `backend-ci.yml` 的觸發路徑加入兩份共用模板、其參數檔與 `infra/contract/shared/**`，新增模板檢查 job（`contents: read`、`persist-credentials: false`）：對兩份共用模板執行 `cfn-lint` 與 `infra/contract` 的共用模板子套件，作為部署前的關卡。
-- `backend-go-ci.yml` 的觸發路徑縮為 Go 目錄、共用 fixtures、`infra/ai-parser.yaml`、`infra/api-gateway.yaml`（AI 路由字面值）與 AI 解析器參數檔，執行第 1 類檢查與 `infra/contract` 的 AI 解析器子套件。
+- `backend-go-ci.yml` 的觸發路徑縮為 Go 目錄、共用 fixtures、`infra/ai-parser.yaml`、`infra/api-gateway.yaml`（AI 路由字面值）、`infra/photo-resources.yaml`（Go 的一致性測試讀取其中的圖片主機清單）、AI 解析器參數檔與 `infra/contract/**`（AI 解析器子套件所在的模組），執行第 1 類檢查與 `infra/contract` 的 AI 解析器子套件。
 - 新增 `infra-ci.yml`：在 `infra/**` 或 `.github/workflows/**` 變更時觸發，執行全部模板的 `cfn-lint`、`actionlint`、帳戶模板與 workflow 結構子套件；不接任何 CD。
 
 因此任何 `infra/` 與 workflow 的變更都會被 lint，而 Backend CI 不需要編譯 Go Lambda 套件。`s3:HeadObject` 造成的動作名稱警告以受管政策資源層級的 `Metadata` 忽略；`Metadata` 只能放在資源層級，因此會忽略該資源上的這條規則，一致性測試另外確認該政策的動作清單等於盤點結果。
@@ -245,7 +245,7 @@ PR #39（backend 1.6.0）已於 2026-12-01 合併，舊 CD 已發布 `backend-v1
 - 共用模板參數：`Environment`、正式名稱參數（`PythonFunctionName`、`PythonRoleName`、`PythonRolePath`、`PythonPolicyName`、`PythonBasicExecutionPolicyName`、`PhotoBucketName`、API 名稱與 stage 名稱等，以 `prod-inventory.md` 為準）、`EnableAiParser`、`PythonImageUri`；受保護參數：測試 `WebOrigin`。設計上固定的值（含正式 CORS、描述、詳細指標、日誌保留、bucket 版本控制、`DEBUG_MODE`）以 `Mappings` 或字面值寫在模板。
 - AI 解析器模板參數：`Environment`、`GoImageUri`；受保護參數：Anthropic secret ARN。以 `Fn::ImportValue` 取得 bucket 名稱。
 - export：`<環境>-PhotoBucketName`、`<環境>-PythonFunctionArn`、`<環境>-GoFunctionArn`；`<環境>-api-gateway` 的 Outputs 含 API ID 與 stage 名稱（不 export）。
-- 參數檔：`infra/params/<stack 名稱>.json`，涵蓋六個環境 stack 與 `naver-account-bootstrap`。
+- 參數檔：`infra/params/<stack 名稱>.json`，涵蓋本變更的五個環境 stack 與 `naver-account-bootstrap`；`prod-ai-parser` 的參數檔由 `02-launch-ai-parser-in-production` 加入。
 - 帳戶基礎模板參數：`GitHubSubjectPrefix`（不可變 `sub` 前綴）、正式資源名稱與正式 API ID（供執行角色限定範圍）、三個 ECR repository 名稱；不含 OIDC provider 資源，以 `${AWS::AccountId}` 組成的 ARN 參照既有 provider；輸出部署角色 ARN、執行角色 ARN 與三個 ECR repository URI。
 - GitHub：`production`、`test` environment（部署分支 `main`）；repo 啟用 `use_immutable_subject`；secret 只有 `AWS_ACCOUNT_ID`；變數 `AWS_REGION`。CD 不再讀取 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_LAMBDA_FUNCTION_NAME`、`S3_BUCKET_NAME`、`AWS_ECR_REPOSITORY_URI`、`AWS_REGION` 等 repository secrets。
 - 一致性檢查：Go 模組 `infra/contract`（依模板分子套件）與 `apps/backend-go` 的 Go 常數檢查；新 workflow `infra-ci.yml`。

@@ -414,6 +414,8 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 	}
 }
 
+// spectra-scenario: infrastructure-environments / Release a new backend version / Function settings come from the template
+//
 // TestPhotoResourcesFunctionEnvironmentVariables 確認 Python 函式的環境變數：
 // 測試環境 (AI 解析器開啟) 有 AI_IMAGE_HOSTS 與 S3_BUCKET_NAME，正式環境 (AI 解析器關閉) 維持現況 DEBUG_MODE 與 S3_BUCKET_NAME；
 // AI_IMAGE_HOSTS 只由 EnableAiParser 決定，DEBUG_MODE 測試環境不設定 (Python 以「有值就開啟」判斷，連 "false" 都會開啟)。
@@ -435,6 +437,8 @@ func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
 	requireFieldNames(t, "測試環境關閉 AI 解析器後的環境變數", testWithoutAi, "S3_BUCKET_NAME")
 }
 
+// spectra-scenario: infrastructure-environments / Release a new backend version / Function settings come from the template
+//
 // TestPhotoResourcesProductionFunction 確認正式函式的每個屬性等於盤點結果 (prod-inventory.md)，且屬性不多也不少。
 func TestPhotoResourcesProductionFunction(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
