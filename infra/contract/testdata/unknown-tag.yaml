@@ -1,0 +1,6 @@
+# 含有不在已知清單內的標籤 !Bogus：載入時必須失敗，不能默默放行。
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Bogus some-name

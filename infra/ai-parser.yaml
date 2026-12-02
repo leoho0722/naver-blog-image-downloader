@@ -1,0 +1,176 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: 測試與正式共用的 Go AI 解析器資源 (Go Lambda 函式、執行角色、日誌群組與 Anthropic secret 讀取權限)，以參數 Environment 區分環境。
+
+# 這份模板只放 Go AI 解析器的運算資源，不放進共用的 photo-resources 模板：
+# Go 與 Python 由各自的 CD 與版號部署，只改 Go 不會牽動 Python 的正式部署。
+# 這份模板不由 Backend CD 部署：測試環境由測試部署 workflow 或本機部署，正式環境由日後的變更加入參數檔與 CD。
+#
+# 測試 (test) 與正式 (prod) 兩個環境共用這份模板，所有資源名稱都由 stack 名稱產生
+# (例如 test-ai-parser stack 會得到 test-ai-parser-go-photo-parser)，所以資源的邏輯名稱不含環境字樣。
+# 兩個環境的差異只有 Conditions 區段的條件 (目前只有「是否套用權限邊界」)，每個條件都以「功能」命名。
+#
+# 模型、圖片主機清單、記憶體、逾時與日誌保留天數等設計上固定的值，直接寫在資源裡，不做成參數：
+# 要改就改模板，經 PR 審查後再部署。只有 Go 映像位址與 Anthropic secret ARN 這兩個值由部署時傳入。
+#
+# 不設定保留並行數 (ReservedConcurrentExecutions)：帳戶的 Lambda 並行上限只有 10，無法替任何函式保留並行數，
+# 測試環境的 AI 費用改由 API stage 的節流限制 (見 infra/api-gateway.yaml)。
+#
+# stack 之間的介面 (名稱一律以「<環境>-」開頭)：
+#   - 匯入 <環境>-PhotoBucketName：photo-resources stack 匯出的儲存桶名稱，以 Fn::ImportValue 取得，不自己重新推導。
+#   - 匯出 <環境>-GoFunctionArn：給 api-gateway stack 的 /api/photos/agent 路由匯入。
+# 建立順序是 photo-resources -> ai-parser -> api-gateway。
+
+Parameters:
+  # 環境名稱，只接受 test 與 prod。沒有預設值，每次部署都必須明確傳入 (由參數檔提供)。
+  Environment:
+    Type: String
+    AllowedValues:
+      - test
+      - prod
+    Description: 部署的環境名稱，決定條件的結果，也是匯入儲存桶名稱與匯出函式 ARN 時 export 名稱的前綴。
+
+  # Go 映像的完整位址，以 SHA-256 摘要 (digest) 固定版本。由部署流程在每次部署時傳入，不寫進參數檔。
+  GoImageUri:
+    Type: String
+    Description: Go 容器映像的完整 ECR 位址，以 SHA-256 摘要 (digest) 固定映像版本。
+    AllowedPattern: '^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com(\.cn)?/[a-z0-9._-]+(/[a-z0-9._-]+)*@sha256:[0-9a-f]{64}$'
+    ConstraintDescription: 請填入完整的 ECR 映像位址，並以 SHA-256 摘要 (digest) 固定映像版本。
+
+  # Anthropic 金鑰所在的 Secrets Manager secret 的完整 ARN。ARN 含帳號 ID，屬於受保護的值：
+  # 只在本機第一次建立 stack 時給定，之後的部署不傳入，由 aws cloudformation deploy 沿用 stack 既有的值。
+  # 不寫進參數檔，也不放進 GitHub。函式設定只放這個 ARN，金鑰本身不放進函式設定。
+  AnthropicSecretArn:
+    Type: String
+    NoEcho: true
+    Description: 存放 Anthropic 金鑰的 Secrets Manager secret 的完整 ARN；函式在執行時才從這個 secret 讀取金鑰。
+    AllowedPattern: '^arn:(aws|aws-us-gov|aws-cn):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$'
+    ConstraintDescription: 請填入完整的 Secrets Manager secret ARN。
+
+# 條件一律以「功能」命名。條件只在這個區段由 Environment 推得一次，資源只引用條件名稱，
+# 不直接比對環境名稱；日後新增環境或調整差異時，只需要改這個區段。
+Conditions:
+  # 測試的執行角色必須套用權限邊界 naver-test-boundary，正式角色不套用 (與 photo-resources 相同)。
+  UsePermissionsBoundary: !Equals [!Ref Environment, test]
+
+# 資源的刪除政策依性質分類 (infra/contract/aiparser 的一致性測試會檢查這張分類表)：
+#   - 持有資料或對外識別的資源 (Lambda 函式、IAM 角色、日誌群組)：
+#     DeletionPolicy 用 RetainExceptOnCreate、UpdateReplacePolicy 用 Retain。
+#     已存在的資源在 stack 被刪除或資源被取代時都會保留；只有「建立這個資源的那一次操作失敗並回滾」時才會被刪除，
+#     所以建立失敗不會留下殘骸，下一次部署可以重新建立。
+#   - 這份模板沒有可由模板重建的附屬資源 (路由、整合、呼叫權限都在 api-gateway 模板)。
+Resources:
+  # 日誌群組：由模板建立，讓保留天數受版控；函式的 LoggingConfig 明確指向它，確保它先於函式建立。
+  GoLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-go-photo-parser"
+      RetentionInDays: 14
+
+  # Go 函式的執行角色，權限都寫在這個角色的內嵌政策，每一項都只涵蓋這個函式需要的範圍：
+  #   - 只能寫入自己這個函式的日誌群組。
+  #   - 只能呼叫自己 (以非同步方式呼叫自己跑背景工作)；同時涵蓋不帶版本的函式 ARN 與任何帶版本或別名 (alias) 的 ARN (:*)，
+  #     日後改用 alias 或版本 ARN 時自呼叫才不會被拒絕 (與 Python 函式相同)。
+  #   - 只能讀寫共用儲存桶的 jobs/ (任務暫存檔)，並列舉儲存桶以確認物件是否存在 (缺少的物件回 404 而不是 403)。
+  #   - 只能對「這一個」Anthropic secret 做 secretsmanager:GetSecretValue。
+  GoRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-go-photo-parser-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      # 測試環境必須附上權限邊界，限制測試角色最多能有哪些權限；正式環境不套用。
+      PermissionsBoundary: !If
+        - UsePermissionsBoundary
+        - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/naver-test-boundary"
+        - !Ref AWS::NoValue
+      Policies:
+        - PolicyName: GoPhotoParserPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-go-photo-parser:*"
+              - Sid: InvokeOwnFunction
+                Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-go-photo-parser"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-go-photo-parser:*"
+              # 儲存桶名稱來自 photo-resources stack 的 export；Fn::Sub 不能直接放 Fn::ImportValue，要放在變數對照裡。
+              - Sid: ReadAndWriteJobObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${BucketName}/jobs/*"
+                  - BucketName:
+                      Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
+              - Sid: CheckJobObjectExistence
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${BucketName}"
+                  - BucketName:
+                      Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
+              # 只授權讀取傳入的那一個 secret，不使用萬用字元，也不涵蓋其他 secret。
+              - Sid: ReadAnthropicSecret
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref AnthropicSecretArn
+
+  # Go Lambda 函式 (容器映像)。
+  GoFunction:
+    Type: AWS::Lambda::Function
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-go-photo-parser"
+      PackageType: Image
+      Architectures:
+        - x86_64
+      Code:
+        ImageUri: !Ref GoImageUri
+      Description: Go AI photo parser that extracts Naver blog photos with an Anthropic model.
+      Environment:
+        Variables:
+          # 任務暫存檔所在的儲存桶，與 Python 函式使用同一個。
+          S3_BUCKET_NAME:
+            Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
+          # 核准的圖片主機清單 (逗號分隔)，與 Python 函式的 AI_IMAGE_HOSTS 是同一份；Go 程式只接受核准清單內的主機。
+          AI_IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net
+          # 呼叫的 Anthropic 模型名稱，直接寫在模板；要換模型就改這裡，經 PR 審查後部署。
+          ANTHROPIC_MODEL: claude-sonnet-5-5
+          # 只放 secret 的 ARN，金鑰本身不放進函式設定；函式在初始化時從這個 secret 讀取金鑰。
+          ANTHROPIC_SECRET_ARN: !Ref AnthropicSecretArn
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref GoLogGroup
+      MemorySize: 2048
+      Role: !GetAtt GoRole.Arn
+      Timeout: 360
+
+# 其他 stack 一律以 Fn::ImportValue 取得這個值，不自己重新推導。export 一旦被匯入就不能改名或移除，
+# 名稱由 infra/contract/aiparser 的一致性測試固定。
+Outputs:
+  GoFunctionArn:
+    Description: Go 函式的 ARN，給同一環境的 API Gateway stack 匯入。
+    Value: !GetAtt GoFunction.Arn
+    Export:
+      Name: !Sub "${Environment}-GoFunctionArn"

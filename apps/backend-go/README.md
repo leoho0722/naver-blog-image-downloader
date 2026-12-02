@@ -217,6 +217,29 @@ go vet ./...
 go test -race ./...
 ```
 
-測試使用替身與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼、S3 任務狀態、背景派送、條件認領、逾期收斂、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。測試會讀取共用 fixture `../backend/tests/fixtures/ai-photo-jobs.json`，以及 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 核對模板與程式的字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
+測試使用替身與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼、S3 任務狀態、背景派送、條件認領、逾期收斂、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。測試會讀取共用 fixture `../backend/tests/fixtures/ai-photo-jobs.json`，以及 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 只核對 Go 常數與模板字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
 
-測試環境的部署步驟（ECR 映像、secret、CloudFormation）請見 [`infra/README.md`](../../infra/README.md)。
+### 測試範圍與 `infra/contract` 的分工
+
+模板的檢查依性質分兩處，避免同一件事檢查兩次，也避免 Go Lambda 的測試套件去解析整份模板的結構：
+
+| 檢查 | 位置 | 由哪個 CI 執行 |
+| --- | --- | --- |
+| Go 常數與模板字面值的一致性：API 模板的 AI 路由與呼叫權限路徑等於 `agentPhotoPath`、模型名稱符合 Go 的規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN` 而沒有 `ANTHROPIC_API_KEY`、兩份模板（`infra/photo-resources.yaml`、`infra/ai-parser.yaml`）的圖片主機清單等於 Go 的核准清單 | `apps/backend-go/infra_contract_test.go` | Backend Go CI |
+| AI 解析器模板 `infra/ai-parser.yaml` 的結構不變量：Go 角色只對單一 secret 授權、刪除政策分類、export 名稱、權限邊界、環境變數與固定值 | `infra/contract/aiparser` | Backend Go CI |
+| 兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）的結構不變量：不含 Go 資源、AI 路由只在 `AiParserEnabled` 時建立、刪除政策分類、自呼叫權限、export 名稱、正式環境沒有公開入口 | `infra/contract/shared` | Backend CI 的模板檢查 job |
+| 帳戶基礎模板 `infra/account-bootstrap.yaml` 的信任與權限範圍，以及模板與參數檔不含帳號 ID | `infra/contract/account` | Infra CI |
+| workflow 的結構：觸發條件、來源條件、權限分配、concurrency、映像標籤格式、每次部署都傳入參數檔 | `infra/contract/workflows` | Infra CI |
+
+在 repo 根目錄可以這樣在本機執行 `infra/contract`：
+
+```bash
+cd infra/contract
+go test -race ./...
+```
+
+### 測試環境的部署
+
+AI 解析器只部署到測試環境，由手動觸發的 **Deploy Test** workflow（`.github/workflows/deploy-test.yml`）完成：輸入要部署的分支或 commit，workflow 以該 commit 建置 Go 與 Python 映像，再以 `main` 上的模板與參數檔依序更新 `test-photo-resources`、`test-ai-parser` 與 `test-api-gateway`；Anthropic secret 與測試 Web 來源是受保護的值，不經過這個 workflow，由 stack 沿用前值。合併到 `main` 不會部署測試環境，正式環境也還沒有 AI 解析器。
+
+測試環境的首次建立、受保護值的給定方式、金鑰輪替與其他操作，請見 [`infra/README.md`](../../infra/README.md)。

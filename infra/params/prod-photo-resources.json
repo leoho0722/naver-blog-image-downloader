@@ -1,0 +1,38 @@
+[
+  {
+    "ParameterKey": "Environment",
+    "ParameterValue": "prod"
+  },
+  {
+    "ParameterKey": "EnableAiParser",
+    "ParameterValue": "false"
+  },
+  {
+    "ParameterKey": "PythonFunctionName",
+    "ParameterValue": "naver-blog-image-downloader"
+  },
+  {
+    "ParameterKey": "PythonRoleName",
+    "ParameterValue": "naver-blog-image-downloader-role-cwz6415f"
+  },
+  {
+    "ParameterKey": "PythonRolePath",
+    "ParameterValue": "/service-role/"
+  },
+  {
+    "ParameterKey": "PythonPolicyName",
+    "ParameterValue": "naver-blog-downloader-async-policy"
+  },
+  {
+    "ParameterKey": "PythonBasicExecutionPolicyName",
+    "ParameterValue": "AWSLambdaBasicExecutionRole-e6407ae6-50c6-45de-9bdf-2ad32963a3e8"
+  },
+  {
+    "ParameterKey": "PythonBasicExecutionPolicyPath",
+    "ParameterValue": "/service-role/"
+  },
+  {
+    "ParameterKey": "PhotoBucketName",
+    "ParameterValue": "naver-blog-download-jobs"
+  }
+]

@@ -1,0 +1,8 @@
+# 最上層的 Resources 鍵重複兩次：載入時必須失敗，不能讓後面的悄悄蓋掉前面的。
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+Resources:
+  Other:
+    Type: AWS::S3::Bucket

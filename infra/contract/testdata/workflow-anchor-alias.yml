@@ -1,0 +1,14 @@
+# 用 &runner 定義 anchor，再用 *runner 引用 (alias)：載入時必須失敗，避免檢查看不到被引用的內容。
+name: Anchor Alias Workflow
+
+on: push
+
+jobs:
+  first:
+    runs-on: &runner ubuntu-latest
+    steps:
+      - run: echo first
+  second:
+    runs-on: *runner
+    steps:
+      - run: echo second

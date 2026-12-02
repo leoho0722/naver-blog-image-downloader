@@ -1,0 +1,20 @@
+name: Sample Workflow
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+# job 的順序刻意不是字母順序 (test 在 build 前面)，用來確認 JobNames 依檔案順序回傳。
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo test
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo build

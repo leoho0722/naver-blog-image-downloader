@@ -1,0 +1,12 @@
+# 只把建置映像需要的檔案送進 Docker 的 build context：Dockerfile、requirements.txt 與 src/。
+# 其他檔案一律排除，特別是本機的 .env（可能還留著舊的 AWS 金鑰）。
+# 這樣即使之後 Dockerfile 改成較寬鬆的複製（例如 COPY . .），金鑰也不會被打包進映像。
+*
+!Dockerfile
+!requirements.txt
+!src/
+
+# src/ 底下由本機執行或作業系統產生的檔案，也不需要進入映像
+**/__pycache__
+**/*.pyc
+**/.DS_Store

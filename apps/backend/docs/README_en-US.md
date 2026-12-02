@@ -26,72 +26,64 @@ A utility API deployed on AWS Lambda with a modular routing architecture support
 ├── tests/                      # Tests
 │   └── api.http                #   REST Client API test file
 ├── mock/                       # Mock data for testing
-├── scripts/                    # Deployment scripts
-│   ├── deploy-image.sh         #   Build and upload Docker image to ECR
-│   ├── update-function.sh      #   Update Lambda function code and config
-│   └── setup-aws-resources.sh  #   First-time AWS resource init (S3, IAM, Lambda)
+├── scripts/                    # Management scripts
+│   └── manage_whats_new.py     #   Manage whatsNew JSON files in S3 (upload, list)
 ├── Dockerfile                  # Container image definition
-├── Makefile                    # Deployment commands
 ├── requirements.txt            # Python dependencies
-└── pyproject.toml              # Ruff linter configuration
+└── pyproject.toml              # Ruff linter configuration and backend version
 ```
+
+> The backend has no deployment scripts or Makefile deploy targets. Lambda, S3, IAM and API Gateway are all defined by the CloudFormation templates in the monorepo's [`infra/`](../../../infra/README.md) directory; see "Deployment" below.
 
 ## Environment Variables
 
-Rename `.envExample` to `.env` and configure the following:
+In `apps/backend`, copy `.env.example` to `.env` (`.env` is not committed) and fill in only the values used by local development and the management tools:
 
 ```bash
-# AWS Credentials
+# AWS region (used by tests/api.http and scripts/manage_whats_new.py)
 AWS_REGION=your_aws_region
-AWS_ACCESS_KEY_ID=your_access_key_id
-AWS_SECRET_ACCESS_KEY=your_secret_access_key
 
-# AWS ECR Configuration
-AWS_ECR_REPOSITORY_URI=your_account_id.dkr.ecr.your_aws_region.amazonaws.com
+# API Gateway ID (used by the REST Client tests in tests/api.http)
+API_GATEWAY_ID=your_api_gateway_id
 
-# Lambda Function Configuration
-AWS_LAMBDA_FUNCTION_NAME=your_lambda_function_name
-
-# S3 Configuration (async job storage)
+# S3 configuration (async job storage; also read by scripts/manage_whats_new.py)
 S3_BUCKET_NAME=your_s3_bucket_name
-
-# Docker Image Configuration
-IMAGE_NAME=your_lambda_container_image_name
-IMAGE_TAG=latest
-IMAGE_ARCH=linux/amd64
-DOCKERFILE_PATH=Dockerfile
-
-# Debug Mode (Optional)
-DEBUG_MODE=true
 ```
+
+**Do not put AWS keys in `.env`.** Deployment now goes entirely through CloudFormation and GitHub OIDC, so no deployment keys are needed on your machine. The environment variables the Lambda function uses at runtime (`S3_BUCKET_NAME`, `DEBUG_MODE`, `AI_IMAGE_HOSTS`, and so on) are set by `infra/photo-resources.yaml`, not by this file.
 
 ## Deployment
 
-### Prerequisites
+The backend is not deployed from a local machine. Every AWS resource is managed by the CloudFormation templates in [`infra/`](../../../infra/README.md), and deployment is done by GitHub Actions or by an approved local identity:
 
-- Docker
-- AWS CLI
-- AWS ECR Repository (create manually)
-- AWS Lambda Function (must use container image type)
-- AWS S3 Bucket (stores async job state, can be created via `scripts/setup-aws-resources.sh`)
+| Environment | How it is deployed | Notes |
+|-------------|--------------------|-------|
+| Production | Merge to `main`; **Backend CD** deploys automatically | Assumes the production deployment role through GitHub OIDC, builds the image, then updates `prod-photo-resources` and `prod-api-gateway` through CloudFormation in that order. The tag and Release are created only after both stacks succeed |
+| Test | Run the **Deploy Test** workflow manually (`.github/workflows/deploy-test.yml`) | Enter the branch or commit to deploy. The images are built from that commit; the templates and parameter files always come from `main`. Merging to `main` does not deploy the test environment |
+| Account base (deployment roles, execution roles, ECR repositories) | Deployed locally with a temporarily enabled `naver-prod-deployer` | Not deployed by CD; see [`infra/README.md`](../../../infra/README.md) |
 
-### 1. Build and Upload Docker Image
-
-```bash
-make deploy-image
-```
-
-### 2. Update Lambda Function
+To start a test deployment:
 
 ```bash
-make update-function
+gh workflow run deploy-test.yml --ref main -f ref=<branch or commit to deploy>
 ```
 
-### 3. Complete Deployment in One Step
+For rollback, emergency procedures and the pre-release checklist, see the sections "Rollback and emergency procedures" (回復與緊急程序) and "Release checklist" (發版檢查清單) in [`infra/README.md`](../../../infra/README.md), which is written in Traditional Chinese.
+
+### Managing What's New content
+
+The content for `/api/whatsNew` lives under `whatsnew/` in S3 and is managed with `scripts/manage_whats_new.py`. It needs write access, so use a temporarily enabled `naver-prod-deployer` (disabled by default; get approval before using it):
+
+1. **First remove any old AWS keys from your local `.env`** (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`). The script loads `.env` first, and keys in `.env` override the `AWS_PROFILE` below, so `naver-prod-deployer` would not actually be used.
+2. Temporarily enable the `naver-prod-deployer` access key (see the section "Local operator identities" (本機操作身分) in [`infra/README.md`](../../../infra/README.md) for how to enable and disable it).
+3. From `apps/backend`, run the script with `AWS_PROFILE`:
 
 ```bash
-make deploy
+AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py list
+AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py upload -v 1.5.0 -d mock/
 ```
+
+4. Disable the access key again as soon as you are done.
 
 ## API Usage
 
@@ -182,22 +174,26 @@ Response (HTTP 200):
 
 ## CI/CD (GitHub Actions)
 
-- **CI** (`.github/workflows/ci.yml`): Triggered on push to any branch and PRs to main. Runs Ruff lint + format checks.
-- **CD** (`.github/workflows/cd.yml`): Triggered on push to main. Executes in order:
-  1. Build Docker image and push to ECR
-  2. Update AWS Lambda function code and configuration
-  3. Update IAM Policy (S3 + Lambda self-invoke permissions)
-  4. Create git tag (`vYYMMDD.RUN_NUMBER`)
-  5. Generate release notes with LKAIKit's `lkai` CLI on a macOS runner (provider and model configured in `.github/lkai.json`)
-  6. Publish GitHub Release
+- **Backend CI** (`.github/workflows/backend-ci.yml`): Runs when `apps/backend/**`, the two shared templates (`infra/photo-resources.yaml`, `infra/api-gateway.yaml`), their four parameter files, or `infra/contract/shared/**` change. It has three jobs:
+  - Ruff lint + format checks (on PRs a failed check is auto-fixed and committed back to the PR branch; on `push` unformatted code fails the job).
+  - Python unit tests.
+  - Template checks: `cfn-lint` on the two shared templates plus the `shared` contract tests in `infra/contract`, as a gate before anything reaches production.
+- **Backend CD** (`.github/workflows/backend-cd.yml`): Triggered through `workflow_run` after Backend CI succeeds. All three jobs only handle commits that this repository pushed to `main`: CI must have succeeded, the trigger must be a `push`, the source repository must be this repository (not a fork), the branch must be `main`, and the checked-out commit must be an ancestor of `origin/main`, otherwise the job fails.
+  1. **build** (only `contents: read`, no AWS permissions): reads `project.version` from `apps/backend/pyproject.toml` to form the `backend-v<semver>` tag; fails if that tag already exists (bump the version before releasing); builds the Docker image and stores it as an artifact (kept for 1 day).
+  2. **deploy** (`environment: production`, the only job that can request an OIDC token): loads the image built by `build`, pushes it to the production ECR repository with the tag `<version>-<first 12 characters of the commit>`, then updates `prod-photo-resources` and `prod-api-gateway` in that order using the image digest, the parameter files in `infra/params/`, and the production CloudFormation execution role. This job installs no packages and runs no scripts from the commit.
+  3. **release** (only `contents: write`): collects the commits since the previous tag; generates release notes with LKAIKit's `lkai` CLI on a macOS runner (provider and model configured in `.github/lkai.json`); creates the git tag `backend-v<semver>` on the deployed commit and publishes the GitHub Release.
 
-**GitHub Secrets** (manual setup required): `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ECR_REPOSITORY_URI`, `AWS_LAMBDA_FUNCTION_NAME`, `S3_BUCKET_NAME`, `LKAI_ANTHROPIC_API_KEY`
+**GitHub settings**: the `production` environment (deployment branches limited to `main`) holds the secret `AWS_ACCOUNT_ID` and the variable `AWS_REGION`; the repository secret `LKAI_ANTHROPIC_API_KEY` is used for release notes. Backend CD no longer uses any AWS keys.
+
+**Release flow**: bump `project.version` in `apps/backend/pyproject.toml` → merge to main through a PR → Backend CI passes → Backend CD deploys and creates the `backend-v<version>` release. Any change to the code, the shared templates or their parameter files needs a version bump; without one, Backend CD fails in the build job and deploys nothing.
 
 ## Lambda Function Configuration
 
+The function's memory, timeout, environment variables and execution role permissions are all managed by `infra/photo-resources.yaml`, and every deployment applies the template's values. Do not change them in the console or with `aws lambda update-function-configuration`; the next deployment will overwrite the change. To adjust a setting, edit the template, review it in a PR, and deploy it with a backend version bump.
+
 - **Memory**: 2048 MB
 - **Timeout**: 120 seconds
-- **Ephemeral storage**: 512 MB or higher recommended
+- **Ephemeral storage**: 512 MB
 - **Runtime**: Container Image
 
 ## Notes

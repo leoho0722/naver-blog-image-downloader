@@ -1,0 +1,23 @@
+## MODIFIED Requirements
+
+### Requirement: Test extraction infrastructure can be provisioned independently
+
+CloudFormation SHALL provision the Python test Lambda function, its execution role, and a shared private S3 bucket from the shared photo resources template with `Environment` set to `test`, and SHALL provision the Go test Lambda function and its distinct execution role from the AI parser template with `Environment` set to `test`. The test API Gateway SHALL be its own stack and SHALL route `/api/photos/agent` to the Go function exported by the test AI parser stack. The stacks SHALL take both test container images as inputs, configure both functions to use the test bucket, and output the two function ARNs and the bucket name. An operator SHALL be able to update the test stacks either locally or through the manually triggered test deployment workflow. The roles SHALL limit asynchronous invocation to their respective function and data access to the test bucket. The test web origin SHALL be able to retrieve a ZIP using its signed S3 URL. The Go function SHALL receive the Anthropic credential only as the ARN of a Secrets Manager secret in `ANTHROPIC_SECRET_ARN`, SHALL read the `ANTHROPIC_API_KEY` field of that secret during initialization and, after a transient read failure, SHALL retry the read on a later invocation no more than once per cooldown period. A read rejected because the secret does not exist, access is denied, or the request is invalid SHALL be a permanent configuration error that is not retried, and its role SHALL allow `secretsmanager:GetSecretValue` only on that secret. The function configuration SHALL NOT contain the API key. The model parameter SHALL accept only identifiers that the Go parser accepts.
+
+#### Scenario: Provision test workers and storage from source control
+
+- **GIVEN** test images and test configuration are available
+- **WHEN** an operator deploys the shared photo resources template, the AI parser template with the test bucket, and the API Gateway template with the two test functions, all with `Environment` set to `test`
+- **THEN** the two routes invoke the dedicated test functions, and each function runs under its own test role and uses the same test bucket for task handoff
+
+#### Scenario: Keep the API key out of the function configuration
+
+- **GIVEN** the test infrastructure is deployed with a test secret ARN
+- **WHEN** an operator reads the Go function configuration
+- **THEN** its environment contains the secret ARN and no API key value
+
+#### Scenario: Rotate the API key without redeploying
+
+- **GIVEN** the Go function reads its key from the test secret
+- **WHEN** an operator stores a new key value in the same secret and a new execution environment starts
+- **THEN** the new execution environment uses the new key without a stack update

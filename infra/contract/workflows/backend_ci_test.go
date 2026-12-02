@@ -1,0 +1,275 @@
+package workflows
+
+import (
+	"maps"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/leoho0722/naver-blog-image-downloader/infra/contract"
+)
+
+// backendCITemplatesJob 是 Backend CI 檢查兩份共用模板的 job 名稱。
+const backendCITemplatesJob = "templates"
+
+// backendCIPushPaths 是 Backend CI 的 push 觸發路徑，必須剛好是這份清單：
+// push 到 main 之後 Backend CD 會接著執行，而 CD 在版號沒有 bump 時一定失敗，
+// 所以只保留「會影響正式部署」的檔案：後端程式、兩份共用模板、兩個正式參數檔與 workflow 本身。
+var backendCIPushPaths = []string{
+	"apps/backend/**",
+	"infra/photo-resources.yaml",
+	"infra/api-gateway.yaml",
+	"infra/params/prod-photo-resources.json",
+	"infra/params/prod-api-gateway.json",
+	".github/workflows/backend-ci.yml",
+}
+
+// backendCIPushSamples 是實際的後端檔案路徑，push 觸發路徑的萬用字元 (apps/backend/**) 必須涵蓋它們。
+var backendCIPushSamples = []string{
+	"apps/backend/Dockerfile",
+	"apps/backend/src/app.py",
+}
+
+// backendCIPullRequestOnlyPatterns 是 pull_request 觸發路徑必須另外列出、但 push 不能列出的樣式：
+// 測試環境的兩個參數檔，以及共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)。
+// 它們只影響測試環境與檢查本身，合併之前在 PR 階段檢查過就夠了，合併到 main 之後不能因為它們觸發 Backend CD。
+var backendCIPullRequestOnlyPatterns = []string{
+	"infra/params/test-photo-resources.json",
+	"infra/params/test-api-gateway.json",
+	"infra/contract/shared/**",
+	"infra/contract/*.go",
+	"infra/contract/go.mod",
+	"infra/contract/go.sum",
+}
+
+// backendCIPullRequestOnlySamples 是實際的檔案路徑：變更時 pull_request 必須觸發 Backend CI，push 不能觸發。
+// 這裡只取共用模板一致性檢查 (shared 子套件) 的兩個檔案當抽樣；根套件的檔案不逐一列出，
+// 由測試讀取 infra/contract 資料夾，確認每個 *.go 檔都被 pull_request 的樣式涵蓋。
+var backendCIPullRequestOnlySamples = []string{
+	"infra/contract/shared/photo_resources_test.go",
+	"infra/contract/shared/paths.go",
+	"infra/params/test-photo-resources.json",
+	"infra/params/test-api-gateway.json",
+	"infra/contract/go.mod",
+	"infra/contract/go.sum",
+}
+
+// backendCIExcludedPaths 是 Backend CI 的 push 與 pull_request 觸發路徑都不能涵蓋的檔案：
+// AI 解析器的模板、參數檔與它的一致性檢查只牽動 Go 的部署，不能觸發 Python 的正式部署。
+var backendCIExcludedPaths = []string{
+	"infra/ai-parser.yaml",
+	"infra/params/test-ai-parser.json",
+	"infra/params/prod-ai-parser.json",
+	"infra/contract/aiparser/ai_parser_test.go",
+}
+
+// cfnLintPin 比對 pip 的版本鎖定寫法 cfn-lint==X.Y.Z。
+var cfnLintPin = regexp.MustCompile(`^cfn-lint==[0-9]+\.[0-9]+\.[0-9]+$`)
+
+// triggerPaths 回傳 workflow 在某個事件 (例如 push、pull_request) 上設定的 paths 篩選清單，沒有設定時讓測試立刻失敗。
+func triggerPaths(t *testing.T, workflow *contract.Workflow, event string) []string {
+	t.Helper()
+	triggers, ok := workflow.Triggers()
+	if !ok {
+		t.Fatalf("%s 沒有 on 觸發設定", workflow.Path)
+	}
+	node, ok := contract.Lookup(triggers, event, "paths")
+	if !ok {
+		t.Fatalf("%s 的 %s 觸發沒有設定 paths", workflow.Path, event)
+	}
+	return stringList(t, node, "on."+event+".paths")
+}
+
+// spectra-scenario: infrastructure-environments / Leave the Python production stacks untouched by AI parser template changes
+// TestBackendCITriggerPaths 確認 Backend CI 的 push 與 pull_request 觸發路徑刻意不同。
+// push (合併到 main 之後，會接著觸發 Backend CD) 只有會影響正式部署的檔案：後端程式、兩份共用模板、兩個正式參數檔與 workflow 本身；
+// 測試環境參數檔與共用模板的一致性檢查變更時不能觸發，否則版號沒 bump 的合併會讓 Backend CD 失敗。
+// pull_request (合併之前的關卡) 涵蓋 push 的所有路徑，再加上測試環境參數檔、共用模板的一致性檢查 (shared 子套件)
+// 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)。
+// 兩者都不能涵蓋 AI 解析器的模板、參數檔與一致性檢查 (只牽動 Go 的部署，不能觸發 Python 的正式部署)。
+func TestBackendCITriggerPaths(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	push := triggerPaths(t, workflow, "push")
+	pullRequest := triggerPaths(t, workflow, "pull_request")
+
+	// push：剛好是會影響正式部署的那幾個路徑，不含 pull_request 專屬的樣式與抽樣的檔案
+	if got, want := slices.Sorted(slices.Values(push)), slices.Sorted(slices.Values(backendCIPushPaths)); !slices.Equal(got, want) {
+		t.Errorf("push 的觸發路徑必須剛好是 %q (只保留會影響正式部署的檔案，合併後才不會因版號未 bump 而讓 Backend CD 失敗)，實際是 %q", want, got)
+	}
+	for _, path := range backendCIPushSamples {
+		if !anyGlobMatches(push, path) {
+			t.Errorf("push 的觸發路徑沒有涵蓋 %s：這個後端檔案變更時 Backend CI 必須執行，實際的路徑是 %q", path, push)
+		}
+	}
+	for _, pattern := range backendCIPullRequestOnlyPatterns {
+		if slices.Contains(push, pattern) {
+			t.Errorf("push 的觸發路徑不能含 %s：它只屬於 pull_request 的關卡，合併後不能因它觸發 Backend CD", pattern)
+		}
+	}
+	for _, path := range backendCIPullRequestOnlySamples {
+		if anyGlobMatches(push, path) {
+			t.Errorf("push 的觸發路徑涵蓋了 %s：只改測試參數檔或一致性檢查的合併不能觸發 Backend CI，實際的路徑是 %q", path, push)
+		}
+	}
+
+	// pull_request：涵蓋 push 的所有樣式 (PR 通過的檢查才能代表 main 上的檢查)，再加上只屬於 PR 的樣式
+	for _, pattern := range slices.Concat(backendCIPushPaths, backendCIPullRequestOnlyPatterns) {
+		if !slices.Contains(pullRequest, pattern) {
+			t.Errorf("pull_request 的觸發路徑必須含 %s，實際的路徑是 %q", pattern, pullRequest)
+		}
+	}
+	for _, path := range slices.Concat(backendCIPushSamples, backendCIPullRequestOnlySamples) {
+		if !anyGlobMatches(pullRequest, path) {
+			t.Errorf("pull_request 的觸發路徑沒有涵蓋 %s：這個檔案變更時 Backend CI 必須在合併前執行，實際的路徑是 %q", path, pullRequest)
+		}
+	}
+	// 根套件的 Go 檔案不逐一列名：讀取 infra/contract 資料夾，每個 *.go 檔都必須被 pull_request 的樣式涵蓋，
+	// 之後新增根套件的檔案也會自動被檢查
+	contractDirectory, err := contract.RepoPath("infra", "contract")
+	if err != nil {
+		t.Fatalf("找不到 repo 根目錄：%v", err)
+	}
+	entries, err := os.ReadDir(contractDirectory)
+	if err != nil {
+		t.Fatalf("讀取資料夾 %s 失敗：%v", contractDirectory, err)
+	}
+	rootGoFiles := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		rootGoFiles++
+		if path := "infra/contract/" + entry.Name(); !anyGlobMatches(pullRequest, path) {
+			t.Errorf("pull_request 的觸發路徑沒有涵蓋根套件的 %s：共用模板的一致性檢查依賴根套件，它變更時必須在合併前執行，實際的路徑是 %q", path, pullRequest)
+		}
+	}
+	if rootGoFiles == 0 {
+		t.Errorf("資料夾 %s 底下沒有任何 .go 檔，掃描範圍不對，這項檢查等於沒有做", contractDirectory)
+	}
+
+	// 兩個事件都不能涵蓋 AI 解析器的檔案
+	for _, event := range []struct {
+		name  string
+		paths []string
+	}{{"push", push}, {"pull_request", pullRequest}} {
+		for _, path := range backendCIExcludedPaths {
+			if anyGlobMatches(event.paths, path) {
+				t.Errorf("%s 的觸發路徑涵蓋了 %s：AI 解析器的變更不能觸發 Backend CI，實際的路徑是 %q", event.name, path, event.paths)
+			}
+		}
+	}
+
+	// 觸發路徑裡寫的每個檔案 (沒有萬用字元的) 都要真的存在，避免檔名打錯時觸發條件悄悄失效
+	for _, path := range slices.Concat(push, pullRequest) {
+		if strings.ContainsAny(path, "*?[") {
+			continue
+		}
+		fullPath, err := contract.RepoPath(path)
+		if err != nil {
+			t.Fatalf("找不到 repo 根目錄：%v", err)
+		}
+		if _, err := os.Stat(fullPath); err != nil {
+			t.Errorf("觸發路徑 %s 指向的檔案不存在：%v", path, err)
+		}
+	}
+}
+
+// TestBackendCITemplateChecksJob 確認 Backend CI 的模板檢查 job：
+// 只有 contents: read 權限、checkout 不保存憑證、沒有 environment 與 secret；
+// 以鎖定版本的 cfn-lint 檢查兩份共用模板 (而且只檢查它們)，
+// 並在 infra/contract 目錄執行 go test 的 ./shared 子套件，Go 版本取自 infra/contract/go.mod。
+func TestBackendCITemplateChecksJob(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	job := mustJob(t, workflow, backendCITemplatesJob)
+
+	grants, present := permissionsOf(t, job, backendCITemplatesJob)
+	if !present || !maps.Equal(grants, map[string]string{"contents": "read"}) {
+		t.Errorf("模板檢查 job 的 permissions 必須只有 contents: read，實際是 %v (有宣告：%v)", grants, present)
+	}
+	if _, has := contract.Lookup(job, "environment"); has {
+		t.Errorf("模板檢查 job 不能宣告 environment：它不部署任何東西")
+	}
+	for _, text := range allTexts(job) {
+		if strings.Contains(text, "secrets.") || strings.Contains(text, "vars.") {
+			t.Errorf("模板檢查 job 不能讀取 secret 或 variable (%q)", text)
+		}
+	}
+
+	steps := jobSteps(t, job, backendCITemplatesJob)
+	checkout, ok := findStep(steps, func(step stepView) bool {
+		return strings.HasPrefix(step.Uses, "actions/checkout@")
+	})
+	if !ok {
+		t.Fatalf("模板檢查 job 必須 checkout 程式碼")
+	}
+	if checkout.With["persist-credentials"] != "false" {
+		t.Errorf("模板檢查 job 的 checkout 必須設 persist-credentials: false，實際是 %q", checkout.With["persist-credentials"])
+	}
+
+	installStep, ok := findStep(steps, func(step stepView) bool {
+		return len(findCommands(step.Run, "pip", "install")) > 0
+	})
+	if !ok {
+		t.Fatalf("模板檢查 job 必須以 pip install 安裝 cfn-lint")
+	}
+	pinned := slices.ContainsFunc(findCommands(installStep.Run, "pip", "install")[0], func(token string) bool {
+		return cfnLintPin.MatchString(token)
+	})
+	if !pinned {
+		t.Errorf("cfn-lint 必須鎖定版本 (cfn-lint==X.Y.Z)，實際的安裝指令是 %q", findCommands(installStep.Run, "pip", "install"))
+	}
+
+	lintStep, ok := findStep(steps, func(step stepView) bool {
+		return len(findCommands(step.Run, "cfn-lint")) > 0
+	})
+	if !ok {
+		t.Fatalf("模板檢查 job 必須執行 cfn-lint")
+	}
+	lintCommands := findCommands(lintStep.Run, "cfn-lint")
+	if len(lintCommands) != 1 {
+		t.Fatalf("模板檢查 job 必須剛好有一個 cfn-lint 指令，實際有 %d 個", len(lintCommands))
+	}
+	linted := slices.Sorted(slices.Values(lintCommands[0][1:]))
+	if want := slices.Sorted(slices.Values(backendSharedTemplates)); !slices.Equal(linted, want) {
+		t.Errorf("cfn-lint 必須剛好檢查兩份共用模板 %q，實際檢查的是 %q", want, linted)
+	}
+	if installStep.Index >= lintStep.Index {
+		t.Errorf("必須先安裝 cfn-lint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, lintStep.Index+1)
+	}
+
+	setupGo, ok := findStep(steps, func(step stepView) bool {
+		return strings.HasPrefix(step.Uses, "actions/setup-go@")
+	})
+	if !ok {
+		t.Fatalf("模板檢查 job 必須以 actions/setup-go 安裝 Go")
+	}
+	if setupGo.With["go-version-file"] != "infra/contract/go.mod" {
+		t.Errorf("Go 版本必須取自 infra/contract/go.mod，實際是 %q", setupGo.With["go-version-file"])
+	}
+	testStep, ok := findStep(steps, func(step stepView) bool {
+		return len(findCommands(step.Run, "go", "test")) > 0
+	})
+	if !ok {
+		t.Fatalf("模板檢查 job 必須執行 go test")
+	}
+	if testStep.WorkingDirectory != "infra/contract" {
+		t.Errorf("go test 必須在 infra/contract 目錄執行，實際是 %q", testStep.WorkingDirectory)
+	}
+	testCommands := findCommands(testStep.Run, "go", "test")
+	if len(testCommands) != 1 {
+		t.Fatalf("模板檢查 job 必須剛好有一個 go test 指令，實際有 %d 個", len(testCommands))
+	}
+	if !slices.Contains(testCommands[0], "./shared") {
+		t.Errorf("go test 必須測試 ./shared 子套件，實際的指令是 %q", testCommands[0])
+	}
+	for _, token := range testCommands[0] {
+		if token == "./..." || strings.HasPrefix(token, "./aiparser") || strings.HasPrefix(token, "./account") || strings.HasPrefix(token, "./workflows") {
+			t.Errorf("Backend CI 的 go test 只能測試 ./shared，不能含 %s (其他子套件由 Infra CI 與各自的 CI 檢查)", token)
+		}
+	}
+	if setupGo.Index >= testStep.Index {
+		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, testStep.Index+1)
+	}
+}

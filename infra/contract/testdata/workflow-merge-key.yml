@@ -1,0 +1,9 @@
+# 用合併鍵 << 把另一個 mapping 的內容併進 job：載入時必須失敗，避免檢查看不到被併入的內容。
+name: Merge Key Workflow
+
+on: push
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    <<: {steps: [{run: echo test}]}

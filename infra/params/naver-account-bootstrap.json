@@ -1,0 +1,54 @@
+[
+  {
+    "ParameterKey": "GitHubSubjectPrefix",
+    "ParameterValue": "repo:leoho0722@73574800/naver-blog-image-downloader@1207857578"
+  },
+  {
+    "ParameterKey": "ProdPythonFunctionName",
+    "ParameterValue": "naver-blog-image-downloader"
+  },
+  {
+    "ParameterKey": "ProdPythonRoleName",
+    "ParameterValue": "naver-blog-image-downloader-role-cwz6415f"
+  },
+  {
+    "ParameterKey": "ProdPythonRolePath",
+    "ParameterValue": "/service-role/"
+  },
+  {
+    "ParameterKey": "ProdPythonPolicyName",
+    "ParameterValue": "naver-blog-downloader-async-policy"
+  },
+  {
+    "ParameterKey": "ProdPythonPolicyPath",
+    "ParameterValue": "/"
+  },
+  {
+    "ParameterKey": "ProdPythonBasicExecutionPolicyName",
+    "ParameterValue": "AWSLambdaBasicExecutionRole-e6407ae6-50c6-45de-9bdf-2ad32963a3e8"
+  },
+  {
+    "ParameterKey": "ProdPythonBasicExecutionPolicyPath",
+    "ParameterValue": "/service-role/"
+  },
+  {
+    "ParameterKey": "ProdPhotoBucketName",
+    "ParameterValue": "naver-blog-download-jobs"
+  },
+  {
+    "ParameterKey": "ProdApiId",
+    "ParameterValue": "5dsrqoxfni"
+  },
+  {
+    "ParameterKey": "ProdEcrRepositoryName",
+    "ParameterValue": "naver-blog-image-downloader-lambda"
+  },
+  {
+    "ParameterKey": "TestGoEcrRepositoryName",
+    "ParameterValue": "test-go-agent-photo-parser"
+  },
+  {
+    "ParameterKey": "TestPythonEcrRepositoryName",
+    "ParameterValue": "test-python-photo-parser"
+  }
+]
