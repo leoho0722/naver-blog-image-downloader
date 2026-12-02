@@ -384,7 +384,7 @@ func TestBackendCDSplitsPermissionsByJob(t *testing.T) {
 	}
 	for _, text := range allTexts(build) {
 		if strings.Contains(text, "secrets.") || strings.Contains(text, "vars.") {
-			t.Errorf("build job 不能讀取 secret 或 variable，但出現了 %q", text)
+			t.Errorf("build job 不能讀取 secret 或 variable，但出現了 %q", redactDigits(text))
 		}
 	}
 	for _, step := range steps["build"] {
@@ -535,7 +535,7 @@ func TestBackendCDAssumesProductionRoleThroughOIDC(t *testing.T) {
 	}
 	wantRole := "arn:aws:iam::" + backendAccountIDExpression + ":role/" + backendDeployRoleName
 	if configure.With["role-to-assume"] != wantRole {
-		t.Errorf("role-to-assume 必須是 %s，實際是 %q", wantRole, configure.With["role-to-assume"])
+		t.Errorf("role-to-assume 必須是 %s，實際是 %q", wantRole, redactDigits(configure.With["role-to-assume"]))
 	}
 	if configure.With["aws-region"] != backendRegionExpression {
 		t.Errorf("aws-region 必須是 %s，實際是 %q", backendRegionExpression, configure.With["aws-region"])
@@ -606,11 +606,11 @@ func TestBackendCDNamesMatchAccountTemplate(t *testing.T) {
 	for _, deploy := range cloudFormationDeploys(steps["deploy"]) {
 		roles, _ := flagValues(deploy.Tokens, "--role-arn")
 		if len(roles) != 1 {
-			t.Errorf("步驟 %q 的 aws cloudformation deploy 必須剛好有一個 --role-arn，實際是 %q", deploy.Step.Name, roles)
+			t.Errorf("步驟 %q 的 aws cloudformation deploy 必須剛好有一個 --role-arn，實際是 %q", deploy.Step.Name, redactAll(roles))
 			continue
 		}
 		if got, ok := resolveVariable(roles[0], deploy.Step.Env); !ok || got != wantRole {
-			t.Errorf("步驟 %q 的 --role-arn 必須是正式執行角色 %s，實際是 %q", deploy.Step.Name, wantRole, got)
+			t.Errorf("步驟 %q 的 --role-arn 必須是正式執行角色 %s，實際是 %q", deploy.Step.Name, wantRole, redactDigits(got))
 		}
 	}
 }
@@ -657,7 +657,7 @@ func TestBackendCDImageTagAndDigest(t *testing.T) {
 		t.Errorf("推送步驟的 IMAGE_TAG 必須取自 build job 的輸出 %s，實際是 %q", backendImageTagOutput, push.Env["IMAGE_TAG"])
 	}
 	if push.Env["REPOSITORY_URI"] != backendRepositoryURIExpression {
-		t.Errorf("推送步驟的 REPOSITORY_URI 必須由帳號 ID、區域與 repository 名稱組成：%s，實際是 %q", backendRepositoryURIExpression, push.Env["REPOSITORY_URI"])
+		t.Errorf("推送步驟的 REPOSITORY_URI 必須由帳號 ID、區域與 repository 名稱組成：%s，實際是 %q", backendRepositoryURIExpression, redactDigits(push.Env["REPOSITORY_URI"]))
 	}
 
 	lookups := findCommands(push.Run, "aws", "ecr", "describe-images")
@@ -680,7 +680,7 @@ func TestBackendCDImageTagAndDigest(t *testing.T) {
 		t.Errorf("推送步驟只能在 ECR 回報 ImageNotFoundException 時推送新映像，其他查詢錯誤必須讓 job 失敗")
 	}
 	if pushes := findCommands(push.Run, "docker", "push"); len(pushes) != 1 || !slices.Equal(pushes[0], []string{"docker", "push", "${REPOSITORY_URI}:${IMAGE_TAG}"}) {
-		t.Errorf("推送步驟必須只推送一個 ${REPOSITORY_URI}:${IMAGE_TAG}，實際是 %q", pushes)
+		t.Errorf("推送步驟必須只推送一個 ${REPOSITORY_URI}:${IMAGE_TAG}，實際是 %s", redactCommands(pushes))
 	}
 	hasDigestOutput := slices.ContainsFunc(findCommands(push.Run, "echo"), func(command []string) bool {
 		return slices.Contains(command, "digest=${DIGEST}")
@@ -696,7 +696,7 @@ func TestBackendCDImageTagAndDigest(t *testing.T) {
 		t.Fatalf("deploy job 沒有更新 prod-photo-resources 的步驟")
 	}
 	if photoStep.Env["IMAGE_URI"] != backendRepositoryURIExpression+"@"+backendDigestOutput {
-		t.Errorf("更新 photo-resources 的映像必須以 digest 指定 (<repository>@<digest>)，實際是 %q", photoStep.Env["IMAGE_URI"])
+		t.Errorf("更新 photo-resources 的映像必須以 digest 指定 (<repository>@<digest>)，實際是 %q", redactDigits(photoStep.Env["IMAGE_URI"]))
 	}
 	if photoStep.Index <= push.Index {
 		t.Errorf("更新 stack 必須在推送映像 (第 %d 個步驟) 之後", push.Index+1)
@@ -1159,7 +1159,7 @@ func TestBackendCDDoesNotDeployAiParser(t *testing.T) {
 	for _, text := range allTexts(workflow.Document) {
 		lowered := strings.ToLower(text)
 		if strings.Contains(lowered, "ai-parser") || strings.Contains(lowered, "aiparser") {
-			t.Errorf("Backend CD 不能使用 AI 解析器模板或 stack，但出現了 %q", text)
+			t.Errorf("Backend CD 不能使用 AI 解析器模板或 stack，但出現了 %q", redactDigits(text))
 		}
 	}
 	for _, deploy := range cloudFormationDeploys(steps["deploy"]) {
@@ -1192,7 +1192,7 @@ func TestBackendCDSecretsAndVariablesAreScoped(t *testing.T) {
 		envNode, _ := contract.Lookup(mustJob(t, workflow, jobName), "env")
 		for _, text := range allTexts(envNode) {
 			if strings.Contains(text, "secrets.") {
-				t.Errorf("job %s 的 job 層級 env 不能放 secret (%q)：只在需要的步驟傳入", jobName, text)
+				t.Errorf("job %s 的 job 層級 env 不能放 secret (%q)：只在需要的步驟傳入", jobName, redactDigits(text))
 			}
 		}
 	}
@@ -1200,14 +1200,14 @@ func TestBackendCDSecretsAndVariablesAreScoped(t *testing.T) {
 	workflowEnv, _ := contract.Lookup(workflow.Document, "env")
 	for _, text := range allTexts(workflowEnv) {
 		if strings.Contains(text, "secrets.") || strings.Contains(text, "vars.") {
-			t.Errorf("workflow 層級的 env 不能讀取 secret 或 variable (%q)", text)
+			t.Errorf("workflow 層級的 env 不能讀取 secret 或 variable (%q)", redactDigits(text))
 		}
 	}
 
 	for _, text := range allTexts(workflow.Document) {
 		for _, name := range backendLegacyNames {
 			if strings.Contains(text, name) {
-				t.Errorf("workflow 不能再出現舊版的長期金鑰或 repository secret %s (出現在 %q)", name, text)
+				t.Errorf("workflow 不能再出現舊版的長期金鑰或 repository secret %s (出現在 %q)", name, redactDigits(text))
 			}
 		}
 	}
@@ -1219,11 +1219,11 @@ func TestBackendCDKeepsAccountIdentifiersOut(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCDFile)
 	for _, text := range allTexts(workflow.Document) {
 		if accountIDDigits.MatchString(text) {
-			t.Errorf("workflow 不能出現 12 位數字 (可能是帳號 ID)：%q", text)
+			t.Errorf("workflow 不能出現 12 位數字 (可能是帳號 ID，以下內容已遮蔽連續數字，以免公開的 CI log 洩漏)：%q", redactDigits(text))
 		}
 		for _, match := range iamARNAccount.FindAllStringSubmatch(text, -1) {
 			if match[1] != backendAccountIDExpression {
-				t.Errorf("IAM ARN 的帳號欄位必須是 %s，實際是 %q (出現在 %q)", backendAccountIDExpression, match[1], text)
+				t.Errorf("IAM ARN 的帳號欄位必須是 %s，實際是 %q (出現在 %q；連續數字已遮蔽，以免公開的 CI log 洩漏)", backendAccountIDExpression, redactDigits(match[1]), redactDigits(text))
 			}
 		}
 	}

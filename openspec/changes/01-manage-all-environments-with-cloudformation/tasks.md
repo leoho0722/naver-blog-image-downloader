@@ -228,3 +228,19 @@
 - Backend CD 的 `concurrency`：它在 job 的 `if` 求值之前就生效，所以 fork 從名為 `main` 的分支發的 PR、手動觸發的 Backend CI、main 上失敗的 CI，即使三個 job 都被略過，也會進入 `backend-cd` group，取代等待中的合法部署。修正為 group 依來源條件決定：與三個 job 的 `if` 相同的四個條件都成立時用 `backend-cd`，否則用 `backend-cd-skipped-<run_id>`，各自成組。新增 `TestBackendCDConcurrencyGroupSeparatesSkippedRuns`，確認 group 的條件與三個 job 的 `if` 是同一組，任一邊單獨修改都會失敗；另有自我測試 `TestBackendCDGroupProblems`（12 個案例）。`actionlint` 接受這個多行寫法，折疊後為單行表達式。design 改寫前後矛盾的 `queue: max` 描述，`infra/README.md` 同步更新。
 - 政策模擬的 API Gateway 標籤 ARN：AWS 實際送出的是內層 ARN 經 URL 編碼的格式（`/tags/arn%3A…%2Fapis%2F<id>`）。`apiTag()` 改以 `url.QueryEscape` 產生編碼後的格式，並保留未編碼版本；新增 11 個案例，確認模板的 `/tags/*<ApiId>*` 樣式在兩種寫法下命中結果相同，並以 `TestApiTagArnEncodesTheInnerArn` 固定編碼結果。既有案例的結果都沒有改變，模板不用改。
 - 驗證：`actionlint`、`uvx cfn-lint infra/*.yaml` 沒有訊息；`infra/contract` 的 `gofmt -l` 與 `go vet ./...` 沒有輸出，`go test -race -count=1 ./...` 全部通過；`spectra validate` 通過。這輪沒有更新任何 AWS 資源。
+
+### PR #40 第五輪 LKAIKit 審查的處理（2026-12-03）
+
+- 推送 `d4ef5a5` 後 CI 全部通過；第五輪審查結論仍為 🟡，新增 1 則行內留言。依使用者的指示（之後各輪直接修正、推送並解決留言，需要更新 AWS 資源或推翻先前決定時才先詢問），直接處理。
+- Deploy Test 會接受只存在於 fork PR 的 commit：本地找不到 ref 時，會以輸入值向 GitHub fetch，GitHub 允許用 SHA 抓取 fork PR 的 commit，未經審查的 Go 程式可能被部署成能讀取測試 Anthropic 金鑰的函式。由 `sonnet-xhigh-implementer` 修正：
+  - 移除以輸入值 fetch 與 `FETCH_HEAD` 的後備路徑。
+  - 解析出 SHA 後，以 `git for-each-ref --contains "$SHA" refs/remotes/origin refs/tags` 確認可從本 repo 的分支或 tag 到達，否則失敗。
+  - `Checkout main` 原本就是 `fetch-depth: 0`，不含 `refs/pull/*`。
+  - 新增 `TestDeployTestResolveRejectsCommitsOutsideRepoRefs`，以結構化斷言檢查沒有 fetch、`FETCH_HEAD`，可到達性的範圍、判斷與失敗順序，以及 checkout 的設定。
+  - 主對話在暫時的 clone 中實際執行解析步驟：分支名稱、`main`、縮寫 SHA 都能解析；不在任何分支或 tag 上的 commit、格式不符的輸入、不存在的分支都失敗。
+  - design 與 `infra/README.md` 同步更新。delta spec 的需求「Test environment deploys on demand」加入「解析出的 commit 必須可從本 repo 的分支或 tag 到達」，新增情境「Reject a commit that exists only on a fork」，審查譯本已重新寫入。
+- 總評另指出失敗訊息可能把帳號 ID 印進公開的 CI log：
+  - `workflows` 子套件新增 `redactDigits` 等遮蔽函式（自我測試不寫死任何像帳號 ID 的數字），兩個 workflow 的帳號 ID 檢查與其他可能印出 ARN、網址、指令的訊息都先遮蔽，約 31 處。
+  - 主對話另把 `aiparser` 中印出 secret 參數預設值的訊息改為只說明有預設值。
+  - 其他子套件印出整段模板文字或測試用假帳號的訊息，只在模板被寫入真實帳號 ID 時才會洩漏，留給另開的重構 change 一併處理。
+- 驗證：`actionlint`、`uvx cfn-lint infra/*.yaml` 沒有訊息；`infra/contract` 的 `gofmt -l` 與 `go vet ./...` 沒有輸出，`go test -race -count=1 ./...` 全部通過；`spectra validate` 通過。這輪沒有更新任何 AWS 資源。

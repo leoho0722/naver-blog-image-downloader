@@ -46,6 +46,35 @@ var varReference = regexp.MustCompile(`\bvars\.([A-Za-z0-9_]+)`)
 // shellVariable 比對單純的 shell 變數參照 ($NAME 或 ${NAME})，第一個括號是變數名稱。
 var shellVariable = regexp.MustCompile(`^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$`)
 
+// longDigitRun 比對 6 位以上的連續數字：AWS 帳號 ID 是 12 位數字，ECR 網址的開頭與 IAM ARN 的帳號欄位也是它。
+var longDigitRun = regexp.MustCompile(`[0-9]{6,}`)
+
+// redactDigits 把文字裡 6 位以上的連續數字換成 <連續數字>。
+// 失敗訊息可能印出 workflow 裡的 ARN、網址或整段指令，CI 的 log 是公開的，
+// 萬一裡面真的寫了帳號 ID，訊息不能把它印出來，所以印出這類內容之前都要先經過這個函式。
+func redactDigits(text string) string {
+	return longDigitRun.ReplaceAllString(text, "<連續數字>")
+}
+
+// redactAll 對清單的每一項套用 redactDigits，回傳新的清單，不改動原本的清單。
+func redactAll(values []string) []string {
+	redacted := make([]string, 0, len(values))
+	for _, value := range values {
+		redacted = append(redacted, redactDigits(value))
+	}
+	return redacted
+}
+
+// redactCommand 把一個指令 (token 清單) 以 %q 的樣子轉成文字，並遮蔽其中 6 位以上的連續數字，回傳的文字用 %s 印出。
+func redactCommand(command []string) string {
+	return redactDigits(fmt.Sprintf("%q", command))
+}
+
+// redactCommands 把多個指令以 %q 的樣子轉成文字，並遮蔽其中 6 位以上的連續數字，回傳的文字用 %s 印出。
+func redactCommands(commands [][]string) string {
+	return redactDigits(fmt.Sprintf("%q", commands))
+}
+
 // stepView 是 job 裡一個步驟解析後的樣子。
 type stepView struct {
 	// Index 是步驟在 job 裡的位置，從 0 開始。
@@ -434,6 +463,17 @@ func commandIndex(run string, words ...string) int {
 	return -1
 }
 
+// commandIndexAfter 回傳 shellCommands(run) 裡位置在 after 之後 (不含 after 本身)、第一個以 words 開頭的指令的位置，
+// 用來找出某個指令之後緊接著的檢查或 exit；找不到回傳 -1。
+func commandIndexAfter(run string, after int, words ...string) int {
+	for index, command := range shellCommands(run) {
+		if index > after && len(command) >= len(words) && slices.Equal(command[:len(words)], words) {
+			return index
+		}
+	}
+	return -1
+}
+
 // flagValues 回傳指令中某個選項後面的值：從選項的下一個 token 開始，到下一個以 - 開頭的 token (下一個選項) 之前。
 // 指令沒有這個選項時 found 為 false。
 func flagValues(command []string, flag string) (values []string, found bool) {
@@ -780,6 +820,12 @@ func TestShellCommands(t *testing.T) {
 	if index := commandIndex(run, "docker", "pull"); index != -1 {
 		t.Errorf("沒有 docker pull，位置應為 -1，實際是 %d", index)
 	}
+	if index := commandIndexAfter(run, 3, "exit", "1"); index != 5 {
+		t.Errorf("位置 3 之後的第一個 exit 1 應該在位置 5，實際位置是 %d", index)
+	}
+	if index := commandIndexAfter(run, 5, "exit", "1"); index != -1 {
+		t.Errorf("位置 5 之後沒有 exit 1，位置應為 -1，實際是 %d", index)
+	}
 
 	values, found := flagValues(got[2], "--repository-name")
 	if !found || !slices.Equal(values, []string{"$NAME", "2>$ERR"}) {
@@ -844,6 +890,46 @@ func TestDockerCommandsOutsideAllowlist(t *testing.T) {
 	total, violations := dockerCommandsOutsideAllowlist("docker load --input \"$F\"\ndocker image inspect \"$I\" > /dev/null\ndocker tag a b\ndocker push b")
 	if total != 4 || len(violations) != 0 {
 		t.Errorf("deploy job 實際會用到的四種 docker 指令都必須通過白名單：看到 %d 個指令，不在白名單內的有 %q", total, violations)
+	}
+}
+
+// redactCase 是 TestRedactDigits 的一組原文與遮蔽後的預期結果。
+type redactCase struct {
+	// text 是原文。
+	text string
+	// want 是遮蔽 6 位以上連續數字後的預期結果。
+	want string
+}
+
+// TestRedactDigits 確認失敗訊息用的遮蔽函式：6 位以上的連續數字 (帳號 ID、ECR 網址開頭、IAM ARN 的帳號欄位) 換成 <連續數字>，
+// 5 位以下的數字、版號與 ${{ secrets.AWS_ACCOUNT_ID }} 這類運算式不受影響。
+// 測試用的「帳號 ID」在執行時才組出來，原始碼裡不寫任何看起來像帳號 ID 的數字。
+func TestRedactDigits(t *testing.T) {
+	digits := strings.Repeat("7", 12)
+	cases := []redactCase{
+		{"arn:aws:iam::" + digits + ":role/x", "arn:aws:iam::<連續數字>:role/x"},
+		{digits + ".dkr.ecr.ap-northeast-1.amazonaws.com/repo", "<連續數字>.dkr.ecr.ap-northeast-1.amazonaws.com/repo"},
+		{"帳號 " + digits + " 與 " + digits + strings.Repeat("7", 3), "帳號 <連續數字> 與 <連續數字>"},
+		{"連續 5 位 12345，版號 1.6.2", "連續 5 位 12345，版號 1.6.2"},
+		{"連續 6 位 " + strings.Repeat("7", 6), "連續 6 位 <連續數字>"},
+		{"arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/x", "arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/x"},
+	}
+	for _, c := range cases {
+		if got := redactDigits(c.text); got != c.want {
+			t.Errorf("redactDigits(%q)：預期 %q，實際是 %q", c.text, c.want, got)
+		}
+	}
+
+	command := []string{"aws", "--role-arn", "arn:aws:iam::" + digits + ":role/x"}
+	if got := redactCommand(command); strings.Contains(got, digits) || !strings.Contains(got, "<連續數字>") {
+		t.Errorf("redactCommand 必須遮蔽指令裡的連續數字，實際是 %s", got)
+	}
+	if got := redactCommands([][]string{command}); strings.Contains(got, digits) || !strings.Contains(got, "<連續數字>") {
+		t.Errorf("redactCommands 必須遮蔽指令裡的連續數字，實際是 %s", got)
+	}
+	got := redactAll([]string{digits, "abc"})
+	if !slices.Equal(got, []string{"<連續數字>", "abc"}) {
+		t.Errorf("redactAll 必須對每一項遮蔽連續數字，實際是 %q", got)
 	}
 }
 

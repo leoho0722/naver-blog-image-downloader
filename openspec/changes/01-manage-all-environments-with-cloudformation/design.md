@@ -176,7 +176,7 @@ CI 分工：
 ### 測試環境手動觸發部署
 
 新增 `.github/workflows/deploy-test.yml`，只以 `workflow_dispatch` 觸發並從 `main` 執行（受 `test` environment 的部署分支限制），輸入要部署的分支或 commit。workflow 層級權限 `{}`，`concurrency` 設在 workflow 層級。輸入以 `env:` 傳入 shell，不直接展開在指令中。
-1. `build` job（`contents: read`，沒有 OIDC）：把輸入解析成 commit SHA；checkout 該 SHA（`persist-credentials: false`）到獨立目錄，只用來建 Go 與 Python 映像（`linux/amd64`、`--provenance=false --sbom=false`），不執行該 ref 中的任何本地 action 或腳本；`docker save` 後上傳 artifact（保存 1 天）。
+1. `build` job（`contents: read`，沒有 OIDC）：把輸入解析成 commit SHA，而且這個 commit 必須能從本 repo 的分支或 tag 到達，不以 SHA 直接向 GitHub 抓取（PR #40 第五輪審查：fork 或只存在於 pull request 的 commit 也抓得到，未經審查的 Go 程式會被部署成能讀取測試 Anthropic 金鑰的函式）；checkout 該 SHA（`persist-credentials: false`）到獨立目錄，只用來建 Go 與 Python 映像（`linux/amd64`、`--provenance=false --sbom=false`），不執行該 ref 中的任何本地 action 或腳本；`docker save` 後上傳 artifact（保存 1 天）。
 2. `deploy` job（`needs: build`，`environment: test`，`id-token: write`、`contents: read`）：checkout `main` 取得模板與參數檔；`docker load`；以 OIDC 取得測試部署角色；以 `<commit 前 12 碼>-<run_id>-<run_attempt>` 的唯一標籤推送到兩個測試 ECR（測試 repository 的標籤不可變）；以 `main` 的模板與參數檔依序更新 `test-photo-resources`、`test-ai-parser`、`test-api-gateway`，除參數檔外只傳入映像參數，受保護的值沿用 stack 前值。
 3. 執行摘要只輸出解析後的 commit SHA、映像 digest 與各 stack 狀態，不輸出測試 API ID 或網址；workflow 不以 `describe-stacks` 讀取 API ID，也不把它放進 `env:` 或步驟輸出。
 

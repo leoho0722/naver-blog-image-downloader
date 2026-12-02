@@ -229,8 +229,9 @@ func TestAIParserParametersDeclared(t *testing.T) {
 	if !secret.NoEcho {
 		t.Errorf("%s 含帳號 ID，是受保護的值，應該設 NoEcho: true", secretParameterID)
 	}
+	// 預設值若真的被寫成 secret ARN，就含帳號 ID；CI 的 log 是公開的，所以失敗訊息只說有預設值，不印出內容
 	if secret.Default != nil {
-		t.Errorf("%s 不應該有預設值，實際是 %q", secretParameterID, *secret.Default)
+		t.Errorf("%s 不應該有預設值，目前有 (長度 %d 個字元，內容不印出，避免帳號 ID 出現在公開的 CI log)", secretParameterID, len(*secret.Default))
 	}
 }
 

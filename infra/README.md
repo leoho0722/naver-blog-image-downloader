@@ -282,6 +282,7 @@ gh run watch
 ```
 
 - 輸入的 `ref` 以環境變數傳進 shell（不直接展開在指令中），驗證格式後解析成完整的 commit SHA。
+- **只能部署已經推送到本 repo 的分支或 tag 上的 commit**：fork 的 pull request 或只存在於 pull request 的 commit 會被拒絕。解析只看 checkout 已經取得的遠端分支、tag 與 commit（縮寫的 SHA 也可以），不會以輸入向 GitHub 另外抓取；解析出 SHA 之後，還會用 `git for-each-ref --contains` 確認它能從 `refs/remotes/origin` 的分支或 `refs/tags` 到達，沒有就失敗並說明原因。原因：GitHub 允許用 SHA 抓取 fork 的 pull request 裡的 commit，如果以輸入抓取，未經審查的 Go 程式就能被部署，成為能讀取測試用 Anthropic secret 的函式。要預演還沒合併的 fork 變更，先由有寫入權限的人把它推成本 repo 的分支。這個檢查需要完整歷史，所以解析之前的 checkout 設 `fetch-depth: 0`（取得所有遠端分支與 tag，不含 `refs/pull/*`）；`infra/contract/workflows` 的測試檢查這些設定。
 - **映像取自輸入的 commit，模板與參數檔一律取自 `main`**（經過審查的版本）。
 - `build` job 只有 `contents: read`、沒有 AWS 權限：輸入的 commit 被 checkout 到獨立資料夾，只用來建 Go 與 Python 映像，不執行裡面的本地 action 或腳本。
 - `deploy` job 宣告 `environment: test`，從 `main` checkout 模板；以標籤 `<commit 前 12 碼>-<run_id>-<run_attempt>` 推送到兩個測試 ECR（測試 repository 的標籤不可變，標籤必須唯一）；依序更新 `test-photo-resources`、`test-ai-parser`、`test-api-gateway`，除了參數檔只傳入映像參數，受保護的值沿用 stack 前值。這個 job 的 `docker` 指令與 Backend CD 相同，只允許 `load`、`image inspect`、`tag`、`push`（`login` 若出現也可以），不能執行或建立容器。

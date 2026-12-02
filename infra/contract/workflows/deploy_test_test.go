@@ -406,7 +406,7 @@ func TestDeployTestIsNotTriggeredByMerges(t *testing.T) {
 			for _, text := range allTexts(workflow.Document) {
 				for _, roleName := range []string{deployTestDeployRoleName, deployTestExecutionRoleName} {
 					if strings.Contains(text, roleName) {
-						t.Errorf("%s 提到測試角色 %s (%q)：只有測試環境部署 workflow 能使用測試角色", entry.Name(), roleName, text)
+						t.Errorf("%s 提到測試角色 %s (%q)：只有測試環境部署 workflow 能使用測試角色", entry.Name(), roleName, redactDigits(text))
 					}
 				}
 			}
@@ -428,7 +428,7 @@ func TestDeployTestIsNotTriggeredByMerges(t *testing.T) {
 					}
 					for _, token := range command {
 						if deployTestTouchesTestStack(token) {
-							t.Errorf("%s 的 aws cloudformation 指令指向測試環境 (%q)：合併到 main 不能更新測試 stack", entry.Name(), command)
+							t.Errorf("%s 的 aws cloudformation 指令指向測試環境 (%s)：合併到 main 不能更新測試 stack", entry.Name(), redactCommand(command))
 						}
 					}
 				}
@@ -442,7 +442,8 @@ func TestDeployTestIsNotTriggeredByMerges(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Deploy a feature branch to the test environment
 // TestDeployTestResolvesInputToCommitSHA 確認輸入的分支或 commit 在 build job 解析成完整的 commit SHA，並傳給 deploy job：
-// 先 checkout main (取得所有分支與 tag)，再以 git rev-parse 解析 (本地找不到時以 git fetch 取回)，
+// 先 checkout main (取得本 repo 所有的遠端分支與 tag)，再以 git rev-parse 依序嘗試遠端分支、tag、commit 解析 (只看本地，不向 GitHub 另外抓取，
+// 解析出的 commit 必須在本 repo 的分支或 tag 上，見 TestDeployTestResolveRejectsCommitsOutsideRepoRefs)，
 // SHA 寫成步驟輸出與 job 輸出，輸入的 commit 以 persist-credentials: false 放進獨立資料夾；
 // 輸入只經由解析步驟的 env 進入 shell，不出現在任何其他地方。
 func TestDeployTestResolvesInputToCommitSHA(t *testing.T) {
@@ -462,8 +463,11 @@ func TestDeployTestResolvesInputToCommitSHA(t *testing.T) {
 			t.Errorf("git rev-parse 必須以 ^{commit} 確認解析出來的是 commit，實際的指令是 %q", command)
 		}
 	}
-	if len(findCommands(resolve.Run, "git", "fetch")) == 0 {
-		t.Errorf("解析步驟必須能以 git fetch 取回本地沒有的分支或 commit")
+	// 依序嘗試遠端分支、tag、commit (完整或縮寫的 SHA 都靠最後一個解析)：順序固定，同名時分支優先於 tag，tag 優先於 SHA
+	loops := findCommands(resolve.Run, "for", "CANDIDATE", "in")
+	wantCandidates := []string{"refs/remotes/origin/${INPUT_REF}", "refs/tags/${INPUT_REF}", "${INPUT_REF}"}
+	if len(loops) != 1 || !slices.Equal(loops[0][3:], wantCandidates) {
+		t.Errorf("解析步驟必須以 for CANDIDATE in 依序嘗試 %q，實際的迴圈是 %q", wantCandidates, loops)
 	}
 	if !strings.Contains(resolve.Run, "[0-9a-f]{40}") {
 		t.Errorf("解析步驟必須確認解析出來的是 40 碼的完整 commit SHA")
@@ -540,6 +544,101 @@ func TestDeployTestResolvesInputToCommitSHA(t *testing.T) {
 	}
 }
 
+// deployTestForbiddenResolveGit 是解析步驟不能執行的 git 子指令：它們會向遠端另外取得輸入指定的內容，
+// 解析步驟只能使用 checkout 已經取得的遠端分支、tag 與 commit。
+var deployTestForbiddenResolveGit = []string{"fetch", "pull", "ls-remote"}
+
+// spectra-scenario: infrastructure-environments / Deploy a feature branch to the test environment
+// TestDeployTestResolveRejectsCommitsOutsideRepoRefs 確認測試環境部署只接受本 repo 分支或 tag 上的 commit：
+// GitHub 允許用 SHA 抓取 fork 的 pull request 裡的 commit，若解析步驟以輸入向 GitHub 另外抓取，未經審查的 Go 程式就能被部署，
+// 成為能讀取測試用 Anthropic secret 的函式。所以這個測試確認三件事。
+// 第一，解析步驟沒有 git fetch、git pull、git ls-remote，也沒有使用 FETCH_HEAD，只看 checkout 已經取得的內容。
+// 第二，解析出 SHA 之後，以 git for-each-ref --contains "$SHA" 在 refs/remotes/origin 與 refs/tags 底下找包含它的 ref
+// (不含 fork 或 pull request 的 ref)，沒有輸出就印出 ::error:: 並 exit 1，而且這個確認在寫出步驟輸出 sha 之前。
+// 第三，解析之前的 checkout 以 fetch-depth: 0 取得 main 與所有遠端分支、tag 的完整歷史，沒有關掉 tag 的抓取。
+func TestDeployTestResolveRejectsCommitsOutsideRepoRefs(t *testing.T) {
+	_, steps := loadDeployTest(t)
+	build := steps["build"]
+	resolve := deployTestStepByID(t, build, "build", "resolve")
+
+	// 1. 不以輸入向遠端另外取得內容
+	for _, command := range shellCommands(resolve.Run) {
+		if command[0] == "git" && len(command) > 1 && slices.Contains(deployTestForbiddenResolveGit, command[1]) {
+			t.Errorf("解析步驟不能執行 %q：只能使用 checkout 已經取得的遠端分支、tag 與 commit，不能以輸入向 GitHub 另外抓取 (fork 的 pull request 裡的 commit 可以用 SHA 抓到)", command)
+		}
+		if slices.ContainsFunc(command, func(token string) bool { return strings.Contains(token, "FETCH_HEAD") }) {
+			t.Errorf("解析步驟不能使用 FETCH_HEAD (%q)：它代表剛從遠端抓回來的內容，不能當作要部署的 commit", command)
+		}
+	}
+
+	// 2. 確認 commit 在本 repo 的分支或 tag 上：for-each-ref 的輸出存進變數，變數是空的就失敗
+	reachIndex := commandIndex(resolve.Run, "git", "for-each-ref")
+	if reachIndex < 0 {
+		t.Fatalf("解析步驟必須以 git for-each-ref --contains 確認 commit 位於本 repo 的分支或 tag 上")
+	}
+	if n := len(findCommands(resolve.Run, "git", "for-each-ref")); n != 1 {
+		t.Fatalf("解析步驟必須剛好有一個 git for-each-ref，實際有 %d 個", n)
+	}
+	commands := shellCommands(resolve.Run)
+	reach := commands[reachIndex]
+	contained, hasContains := flagValues(reach, "--contains")
+	if !hasContains || len(contained) < 1 || contained[0] != "$SHA" {
+		t.Fatalf("git for-each-ref 必須以 --contains \"$SHA\" 找出包含解析出的 commit 的 ref，實際的指令是 %q", reach)
+	}
+	patterns := contained[1:]
+	for _, want := range []string{"refs/remotes/origin", "refs/tags"} {
+		if !slices.Contains(patterns, want) {
+			t.Errorf("git for-each-ref 必須在 %s 底下找 (本 repo 的分支與 tag)，實際的範圍是 %q", want, patterns)
+		}
+	}
+	for _, pattern := range patterns {
+		if pattern != "refs/remotes/origin" && pattern != "refs/tags" {
+			t.Errorf("git for-each-ref 只能在 refs/remotes/origin 與 refs/tags 底下找，不能含 %q (fork 或 pull request 的 ref 不算)", pattern)
+		}
+	}
+
+	// 指令的輸出必須存進變數 (指令前一個指令是 NAME= 的賦值)，之後以 [ -z "$NAME" ] 判斷，沒有輸出就 ::error:: 並 exit 1
+	if reachIndex == 0 || len(commands[reachIndex-1]) != 1 || !strings.HasSuffix(commands[reachIndex-1][0], "=") {
+		t.Fatalf("git for-each-ref 的輸出必須存進變數 (NAME=$(git for-each-ref ...))，才能判斷有沒有輸出")
+	}
+	variable := strings.TrimSuffix(commands[reachIndex-1][0], "=")
+	checkIndex := commandIndexAfter(resolve.Run, reachIndex, "[", "-z", "$"+variable, "]")
+	if checkIndex < 0 {
+		t.Fatalf("解析步驟必須在 git for-each-ref 之後以 [ -z \"$%s\" ] 判斷有沒有輸出", variable)
+	}
+	exitIndex := commandIndexAfter(resolve.Run, checkIndex, "exit", "1")
+	if exitIndex < 0 {
+		t.Fatalf("沒有輸出 (commit 不在本 repo 的分支或 tag 上) 時，解析步驟必須 exit 1")
+	}
+	if errorIndex := commandIndexAfter(resolve.Run, checkIndex, "echo"); errorIndex < 0 || errorIndex > exitIndex ||
+		!slices.ContainsFunc(commands[errorIndex], func(token string) bool { return strings.HasPrefix(token, "::error::") }) {
+		t.Errorf("確認失敗時，解析步驟必須先以 ::error:: 說明原因 (只能部署本 repo 分支或 tag 上的 commit) 再 exit 1")
+	}
+	// 判斷必須在 SHA 解析出來之後、寫出步驟輸出之前，才擋得住所有解析出來的 commit
+	if resolveIndex := commandIndex(resolve.Run, "git", "rev-parse", "--verify"); resolveIndex < 0 || resolveIndex > reachIndex {
+		t.Errorf("必須先以 git rev-parse 解析出 SHA (位置 %d)，再確認它位於本 repo 的分支或 tag 上 (位置 %d)", resolveIndex, reachIndex)
+	}
+	if outputIndex := commandIndex(resolve.Run, "echo", "sha=${SHA}"); outputIndex < 0 || outputIndex < exitIndex {
+		t.Errorf("必須先確認 commit 位於本 repo 的分支或 tag 上 (位置 %d) 才能寫出步驟輸出 sha (位置 %d)", exitIndex, outputIndex)
+	}
+
+	// 3. 解析之前的 checkout 取得 main 與所有遠端分支、tag 的完整歷史
+	checkouts := deployTestCheckouts(build)
+	if len(checkouts) == 0 || checkouts[0].Index >= resolve.Index {
+		t.Fatalf("解析步驟之前必須先 checkout main")
+	}
+	mainCheckout := checkouts[0]
+	if mainCheckout.With["ref"] != "main" {
+		t.Errorf("解析之前的 checkout 必須取 main，實際的 ref 是 %q", mainCheckout.With["ref"])
+	}
+	if mainCheckout.With["fetch-depth"] != "0" {
+		t.Errorf("解析之前的 checkout 必須設 fetch-depth: 0：只有完整歷史才會取得所有遠端分支與 tag，確認 commit 位於它們之上才有依據，實際是 %q", mainCheckout.With["fetch-depth"])
+	}
+	if value, has := mainCheckout.With["fetch-tags"]; has && value != "true" {
+		t.Errorf("解析之前的 checkout 不能關掉 tag 的抓取 (fetch-tags: %s)：tag 也是可以部署的來源", value)
+	}
+}
+
 // spectra-scenario: infrastructure-environments / Build images without deployment credentials
 // TestDeployTestSplitsPermissionsByJob 確認兩個 job 的權限分開：build 只有 contents: read，deploy 只有 id-token: write 與 contents: read；
 // build 沒有 environment、secret、variable 與任何 AWS 指令，不呼叫取得 AWS 權限的 action，不用本地 action，
@@ -572,7 +671,7 @@ func TestDeployTestSplitsPermissionsByJob(t *testing.T) {
 	}
 	for _, text := range allTexts(build) {
 		if strings.Contains(text, "secrets.") || strings.Contains(text, "vars.") {
-			t.Errorf("build job 不能讀取 secret 或 variable，但出現了 %q", text)
+			t.Errorf("build job 不能讀取 secret 或 variable，但出現了 %q", redactDigits(text))
 		}
 	}
 	for _, step := range steps["build"] {
@@ -798,7 +897,7 @@ func TestDeployTestAssumesTestRoleThroughOIDC(t *testing.T) {
 	}
 	wantRole := "arn:aws:iam::" + deployTestAccountIDExpression + ":role/" + deployTestDeployRoleName
 	if configure.With["role-to-assume"] != wantRole {
-		t.Errorf("role-to-assume 必須是 %s，實際是 %q", wantRole, configure.With["role-to-assume"])
+		t.Errorf("role-to-assume 必須是 %s，實際是 %q", wantRole, redactDigits(configure.With["role-to-assume"]))
 	}
 	if configure.With["aws-region"] != deployTestRegionExpression {
 		t.Errorf("aws-region 必須是 %s，實際是 %q", deployTestRegionExpression, configure.With["aws-region"])
@@ -873,11 +972,11 @@ func TestDeployTestNamesMatchAccountTemplate(t *testing.T) {
 	for _, deploy := range cloudFormationDeploys(steps["deploy"]) {
 		roles, _ := flagValues(deploy.Tokens, "--role-arn")
 		if len(roles) != 1 {
-			t.Errorf("步驟 %q 的 aws cloudformation deploy 必須剛好有一個 --role-arn，實際是 %q", deploy.Step.Name, roles)
+			t.Errorf("步驟 %q 的 aws cloudformation deploy 必須剛好有一個 --role-arn，實際是 %q", deploy.Step.Name, redactAll(roles))
 			continue
 		}
 		if got, ok := resolveVariable(roles[0], deploy.Step.Env); !ok || got != wantRole {
-			t.Errorf("步驟 %q 的 --role-arn 必須是測試執行角色 %s，實際是 %q", deploy.Step.Name, wantRole, got)
+			t.Errorf("步驟 %q 的 --role-arn 必須是測試執行角色 %s，實際是 %q", deploy.Step.Name, wantRole, redactDigits(got))
 		}
 	}
 }
@@ -923,7 +1022,7 @@ func TestDeployTestImageTagsAreUniquePerRun(t *testing.T) {
 				t.Errorf("推送步驟的 IMAGE_TAG 必須取自組標籤步驟的輸出 %s，實際是 %q", deployTestTagOutput, push.Env["IMAGE_TAG"])
 			}
 			if wantURI := deployTestRepositoryURI(image.RepositoryVariable); push.Env["REPOSITORY_URI"] != wantURI {
-				t.Errorf("推送步驟的 REPOSITORY_URI 必須由帳號 ID、區域與 repository 名稱組成：%s，實際是 %q", wantURI, push.Env["REPOSITORY_URI"])
+				t.Errorf("推送步驟的 REPOSITORY_URI 必須由帳號 ID、區域與 repository 名稱組成：%s，實際是 %q", wantURI, redactDigits(push.Env["REPOSITORY_URI"]))
 			}
 
 			tags := findCommands(push.Run, "docker", "tag")
@@ -1005,9 +1104,9 @@ func TestDeployTestUpdatesTestStacksInOrder(t *testing.T) {
 			}
 			roles, _ := flagValues(deploy.Tokens, "--role-arn")
 			if len(roles) != 1 {
-				t.Errorf("%s 的 aws cloudformation deploy 必須剛好有一個 --role-arn，實際是 %q", want.Name, roles)
+				t.Errorf("%s 的 aws cloudformation deploy 必須剛好有一個 --role-arn，實際是 %q", want.Name, redactAll(roles))
 			} else if got, ok := resolveVariable(roles[0], deploy.Step.Env); !ok || got != wantRole {
-				t.Errorf("%s 的 --role-arn 必須是測試執行角色 %s，實際是 %q", want.Name, wantRole, got)
+				t.Errorf("%s 的 --role-arn 必須是測試執行角色 %s，實際是 %q", want.Name, wantRole, redactDigits(got))
 			}
 			if !slices.Contains(deploy.Tokens, "--no-fail-on-empty-changeset") {
 				t.Errorf("%s 必須帶 --no-fail-on-empty-changeset：同一個 commit 重跑時沒有變更不算失敗", want.Name)
@@ -1041,7 +1140,7 @@ func TestDeployTestUpdatesTestStacksInOrder(t *testing.T) {
 			}
 			wantURI := deployTestRepositoryURI(want.RepositoryVariable) + "@" + deployTestDigestOutput(want.PushStepID)
 			if deploy.Step.Env["IMAGE_URI"] != wantURI {
-				t.Errorf("%s 的映像必須以 digest 指定 (<repository>@<digest>，digest 取自推送步驟的輸出)：%s，實際是 %q", want.Name, wantURI, deploy.Step.Env["IMAGE_URI"])
+				t.Errorf("%s 的映像必須以 digest 指定 (<repository>@<digest>，digest 取自推送步驟的輸出)：%s，實際是 %q", want.Name, wantURI, redactDigits(deploy.Step.Env["IMAGE_URI"]))
 			}
 			push := deployTestStepByID(t, steps["deploy"], "deploy", want.PushStepID)
 			if deploy.Step.Index <= push.Index {
@@ -1116,7 +1215,7 @@ func TestDeployTestKeepsProtectedValuesOut(t *testing.T) {
 	for _, text := range allTexts(workflow.Document) {
 		for _, name := range deployTestProtectedParameters {
 			if strings.Contains(text, name) {
-				t.Errorf("workflow 不能提到受保護的參數 %s (出現在 %q)：部署時不傳入，沿用 stack 前值", name, text)
+				t.Errorf("workflow 不能提到受保護的參數 %s (出現在 %q)：部署時不傳入，沿用 stack 前值", name, redactDigits(text))
 			}
 		}
 	}
@@ -1135,11 +1234,11 @@ func TestDeployTestDoesNotReadTestAPIID(t *testing.T) {
 		lowered := strings.ToLower(text)
 		for _, fragment := range deployTestAPIIDFragments {
 			if strings.Contains(lowered, fragment) {
-				t.Errorf("workflow 不能出現 %q (%q)：測試 API 的識別值與網址不能經過 workflow", fragment, text)
+				t.Errorf("workflow 不能出現 %q (%q)：測試 API 的識別值與網址不能經過 workflow", fragment, redactDigits(text))
 			}
 		}
 		if deployTestCapitalOutputs.MatchString(text) {
-			t.Errorf("workflow 不能讀取 CloudFormation 的輸出 (Outputs)，但出現了 %q", text)
+			t.Errorf("workflow 不能讀取 CloudFormation 的輸出 (Outputs)，但出現了 %q", redactDigits(text))
 		}
 	}
 
@@ -1274,7 +1373,7 @@ func TestDeployTestSecretsAndVariablesAreScoped(t *testing.T) {
 		envNode, _ := contract.Lookup(job, "env")
 		for _, text := range allTexts(envNode) {
 			if strings.Contains(text, "secrets.") || strings.Contains(text, "vars.") {
-				t.Errorf("job %s 的 job 層級 env 不能放 secret 或 variable (%q)：只在需要的步驟傳入", jobName, text)
+				t.Errorf("job %s 的 job 層級 env 不能放 secret 或 variable (%q)：只在需要的步驟傳入", jobName, redactDigits(text))
 			}
 		}
 	}
@@ -1285,13 +1384,13 @@ func TestDeployTestSecretsAndVariablesAreScoped(t *testing.T) {
 	workflowEnv, _ := contract.Lookup(workflow.Document, "env")
 	for _, text := range allTexts(workflowEnv) {
 		if strings.Contains(text, "secrets.") || strings.Contains(text, "vars.") {
-			t.Errorf("workflow 層級的 env 不能讀取 secret 或 variable (%q)", text)
+			t.Errorf("workflow 層級的 env 不能讀取 secret 或 variable (%q)", redactDigits(text))
 		}
 	}
 	for _, text := range allTexts(workflow.Document) {
 		for _, name := range deployTestLegacyNames {
 			if strings.Contains(text, name) {
-				t.Errorf("workflow 不能出現長期金鑰名稱 %s (出現在 %q)", name, text)
+				t.Errorf("workflow 不能出現長期金鑰名稱 %s (出現在 %q)", name, redactDigits(text))
 			}
 		}
 	}
@@ -1303,11 +1402,11 @@ func TestDeployTestKeepsAccountIdentifiersOut(t *testing.T) {
 	workflow := loadWorkflowFile(t, deployTestFile)
 	for _, text := range allTexts(workflow.Document) {
 		if deployTestAccountIDDigits.MatchString(text) {
-			t.Errorf("workflow 不能出現 12 位數字 (可能是帳號 ID)：%q", text)
+			t.Errorf("workflow 不能出現 12 位數字 (可能是帳號 ID，以下內容已遮蔽連續數字，以免公開的 CI log 洩漏)：%q", redactDigits(text))
 		}
 		for _, match := range deployTestIAMARNAccount.FindAllStringSubmatch(text, -1) {
 			if match[1] != deployTestAccountIDExpression {
-				t.Errorf("IAM ARN 的帳號欄位必須是 %s，實際是 %q (出現在 %q)", deployTestAccountIDExpression, match[1], text)
+				t.Errorf("IAM ARN 的帳號欄位必須是 %s，實際是 %q (出現在 %q；連續數字已遮蔽，以免公開的 CI log 洩漏)", deployTestAccountIDExpression, redactDigits(match[1]), redactDigits(text))
 			}
 		}
 	}

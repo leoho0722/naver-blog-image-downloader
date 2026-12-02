@@ -4,6 +4,8 @@ name: Deploy Test
 #
 # 操作方式：在 main 上手動執行這個 workflow，輸入要部署的分支、tag 或 commit。
 # 映像由輸入的 commit 建置，但 CloudFormation 模板與參數檔一律使用 main 上經過審查的版本。
+# 只能部署已經推送到本 repo 的分支或 tag 上的 commit：fork 的 pull request 或只存在於 pull request 的 commit 會被拒絕，
+# 因為 GitHub 允許用 SHA 抓取那些 commit，未經審查的 Go 程式一旦被部署，就成為能讀取測試用 Anthropic secret 的函式。
 #
 # 拆成兩個 job，權限逐層縮小：
 # - build：只讀取 repo 內容、建置映像，沒有任何 AWS 權限。輸入的 commit 只被 checkout 到獨立資料夾，
@@ -17,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 要部署的分支名稱、tag 或 commit（完整 SHA 或縮寫都可以）；模板與參數檔一律使用 main
+        description: 要部署的分支名稱、tag 或 commit（完整 SHA 或縮寫都可以），必須已經推送到本 repo 的分支或 tag；模板與參數檔一律使用 main
         required: true
         type: string
 
@@ -51,7 +53,9 @@ jobs:
       # 輸入解析出來的完整 commit SHA，deploy job 與執行摘要都用它
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
-      # 先取得 main 與所有分支、tag，下一步才能把輸入解析成 commit
+      # 先取得 main 與本 repo 所有的遠端分支、tag（fetch-depth: 0 會抓取 refs/remotes/origin/* 與 refs/tags/* 的完整歷史），
+      # 下一步才能把輸入解析成 commit，也才能確認這個 commit 位於本 repo 的分支或 tag 上。
+      # 不會抓取 fork 或 pull request 的 ref（refs/pull/*），所以只存在於那裡的 commit，這個 checkout 裡根本不會有。
       - name: Checkout main
         uses: actions/checkout@v6
         with:
@@ -74,6 +78,8 @@ jobs:
             exit 1
           fi
 
+          # 只從上一個步驟取得的遠端分支、tag 與 commit 解析，不以輸入向 GitHub 另外抓取：
+          # GitHub 允許用 SHA 抓取 fork 的 pull request 裡的 commit，若以輸入抓取，未經審查的程式就能被部署。
           # 依序嘗試：遠端分支、tag、commit（完整或縮寫的 SHA）
           SHA=""
           for CANDIDATE in "refs/remotes/origin/${INPUT_REF}" "refs/tags/${INPUT_REF}" "${INPUT_REF}"; do
@@ -82,17 +88,21 @@ jobs:
             fi
           done
 
-          # 本地都找不到時，向 GitHub 要一次（例如只存在於 pull request 的 commit 完整 SHA）
           if [ -z "$SHA" ]; then
-            if ! git fetch --no-tags origin "$INPUT_REF"; then
-              echo "::error::找不到輸入的分支或 commit，請確認名稱或 SHA 正確，而且已經推送到 GitHub"
-              exit 1
-            fi
-            SHA=$(git rev-parse --verify "FETCH_HEAD^{commit}")
+            echo "::error::找不到輸入的分支、tag 或 commit，請確認名稱或 SHA 正確，而且已經推送到本 repo 的分支或 tag"
+            exit 1
           fi
 
           if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::解析出的 commit SHA 格式不符：${SHA}"
+            exit 1
+          fi
+
+          # 確認這個 commit 能從本 repo 的遠端分支或 tag 到達（for-each-ref 只列出包含它的分支或 tag，沒有輸出代表沒有）。
+          # 這樣即使是本地找得到的 commit，只要不在本 repo 的分支或 tag 上就不部署
+          CONTAINING_REF=$(git for-each-ref --count=1 --contains "$SHA" refs/remotes/origin refs/tags)
+          if [ -z "$CONTAINING_REF" ]; then
+            echo "::error::commit ${SHA} 不在本 repo 的任何分支或 tag 上：只能部署已經推送到本 repo 分支或 tag 的 commit，不接受 fork 或只存在於 pull request 的 commit"
             exit 1
           fi
 

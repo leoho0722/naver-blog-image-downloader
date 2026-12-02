@@ -183,12 +183,17 @@ When Backend CI succeeds for a push to `main` and the backend version has no rel
 
 ### Requirement: Test environment deploys on demand
 
-A test deployment workflow SHALL run only when triggered manually from `main` with a branch or commit to deploy, which it SHALL resolve to a commit SHA. It SHALL use the templates and parameter files from `main`, build the Go and Python images from that commit in a job without deployment credentials, push them to the test ECR repositories with tags unique to the run, and update the test photo resources, test AI parser, and test API Gateway stacks in that order. The test API ID SHALL NOT be passed through workflow environment variables, step outputs, or stack exports. The run summary SHALL report the deployed commit SHA, image digests, and stack states, and SHALL NOT include the test API ID or base URL. The test stage SHALL be throttled. Merging to `main` SHALL NOT deploy the test environment.
+A test deployment workflow SHALL run only when triggered manually from `main` with a branch or commit to deploy, which it SHALL resolve to a commit SHA. The resolved commit SHALL be reachable from a branch or tag of this repository; a commit that exists only on a fork or a pull request SHALL be rejected before any image is built. It SHALL use the templates and parameter files from `main`, build the Go and Python images from that commit in a job without deployment credentials, push them to the test ECR repositories with tags unique to the run, and update the test photo resources, test AI parser, and test API Gateway stacks in that order. The test API ID SHALL NOT be passed through workflow environment variables, step outputs, or stack exports. The run summary SHALL report the deployed commit SHA, image digests, and stack states, and SHALL NOT include the test API ID or base URL. The test stage SHALL be throttled. Merging to `main` SHALL NOT deploy the test environment.
 
 #### Scenario: Deploy a feature branch to the test environment
 
 - **WHEN** an operator triggers the test deployment workflow from `main` with a feature branch as input
 - **THEN** the test stacks run images built from that branch's commit with templates from `main`, and the run summary shows the deployed commit SHA without the test API ID or base URL
+
+#### Scenario: Reject a commit that exists only on a fork
+
+- **WHEN** an operator triggers the test deployment workflow from `main` with the SHA of a commit that is not on any branch or tag of this repository
+- **THEN** the workflow fails before building an image and no test stack is updated
 
 #### Scenario: Block a test deployment started from a feature branch
 
