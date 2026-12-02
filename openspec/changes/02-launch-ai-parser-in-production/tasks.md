@@ -5,7 +5,7 @@
 依 design「與 01 並行開發」分兩階段：第一階段（1.1、1.2、4.1、4.2、5.1、5.5）與 01 並行，只改 01 不改的檔案；第二階段從 1.3 開始，要等 01 合併並封存。所有工作都在 worktree `.spectra/worktrees/02-launch-ai-parser-in-production` 進行。`spectra` 以主工作目錄為專案根目錄（在 worktree 中執行也一樣，2026-12-02 實測）：本變更的目錄平常放在 worktree 並 commit 在本變更的分支；需要 Spectra 指令（`task start`、`task done`、`analyze`、`validate`、`/spectra-ingest`）時，才把 `openspec/changes/02-launch-ai-parser-in-production` 暫時移到主工作目錄，執行完立刻移回 worktree 再 commit；主工作目錄的 commit 不得包含它。
 
 - [x] 1.1 主對話依「與 01 並行開發」開分支與 worktree。先 `git fetch origin main`，以 `git worktree add -b features/launch-ai-parser-in-production .spectra/worktrees/02-launch-ai-parser-in-production origin/main` 從最新的 `main` 建立 worktree；在主工作目錄以 `spectra unpark 02-launch-ai-parser-in-production` 解除暫存，再把 `openspec/changes/02-launch-ai-parser-in-production` 移進 worktree，commit 為該分支的第一個 commit。完成後：`git worktree list` 列出該 worktree 與分支；分支的第一個 commit 只含本變更的文件；主工作目錄沒有本變更的檔案。
-- [ ] 1.2 [after: 1.1] 主對話查證兩件事並寫回 design：(b) 讀 `apps/backend-go/parser.go` 列出送給模型的內容，記錄在「隱私政策揭露 Anthropic 的處理」作為 4.2 的依據；(c) 依 GitHub 文件確認 `workflow_run` 觸發時 `uses: ./.github/workflows/…` 的解析來源，以及被呼叫 workflow 內宣告 `environment` 的 job 能讀取該 environment 的 secret，寫回「先抽出 CD 的共用部分」。結論與現有做法不同時，先以 `/spectra-ingest` 改寫再繼續。完成後：design 的兩節各記錄查證結論與出處。
+- [x] 1.2 [after: 1.1] 主對話查證兩件事並寫回 design：(b) 讀 `apps/backend-go/parser.go` 列出送給模型的內容，記錄在「隱私政策揭露 Anthropic 的處理」作為 4.2 的依據；(c) 依 GitHub 文件確認 `workflow_run` 觸發時 `uses: ./.github/workflows/…` 的解析來源，以及被呼叫 workflow 內宣告 `environment` 的 job 能讀取該 environment 的 secret，寫回「先抽出 CD 的共用部分」。結論與現有做法不同時，先以 `/spectra-ingest` 改寫再繼續。完成後：design 的兩節各記錄查證結論與出處。
 - [ ] 1.3 [after: 1.1] 主對話在 01 合併並封存後，依「與 01 並行開發」開始第二階段。`git fetch --tags origin`，確認 `openspec/changes/archive/` 下有 01、`openspec/specs/infrastructure-environments/spec.md` 存在、`infra/ai-parser.yaml` 與 `infra/contract` 在 `main`、`backend-v1.6.1` 與 `web-v1.7.1` 的 tag 與 Release 存在；在 worktree 中 `git rebase origin/main`，`apps/web/package.json` 的版號衝突取 `1.8.0`，其他衝突時停下回報。完成後：分支位於最新的 `main` 之上；Web CI 的單元測試與建置在 worktree 中通過；上述檢查結果寫進驗收紀錄。
 
 ## 2. 模板與參數檔
@@ -20,7 +20,7 @@
 
 ## 4. 網站
 
-- [ ] 4.1 [after: 1.1] 落實「正式網站開放 AI 開關」，涵蓋 Test web users can choose AI photo extraction（本變更更名為 Web users can choose AI photo extraction）。第一階段任務。Luna 可修改 `.github/workflows/deploy-pages.yml`、`apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx`、`apps/web/src/__tests__/lib/api/client.test.ts`、`apps/web/package.json`。完成後：Deploy Pages 的建置步驟設定 `VITE_ENABLE_AI_PHOTO_PARSER: 'true'`；原本以旗標關閉代表正式的測試改為旗標開啟、開關預設未勾選、送 `POST /api/photos`；新增開啟開關後送 `POST /api/photos/agent` 與新 `Idempotency-Key` 的正式情境測試；旗標關閉時沒有開關的測試保留在「Use LeoKit controls in every deployment」；Web 版號 `1.8.0`。測試的情境註解對應「Use production photo extraction」（含 Example「Production submission uses the Python route」）與「Use AI extraction in production」。主對話執行 Web CI 的 lint、格式檢查、單元測試與建置。
+- [x] 4.1 [after: 1.1] 落實「正式網站開放 AI 開關」，涵蓋 Test web users can choose AI photo extraction（本變更更名為 Web users can choose AI photo extraction）。第一階段任務。Luna 可修改 `.github/workflows/deploy-pages.yml`、`apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx`、`apps/web/src/__tests__/lib/api/client.test.ts`、`apps/web/package.json`。完成後：Deploy Pages 的建置步驟設定 `VITE_ENABLE_AI_PHOTO_PARSER: 'true'`；原本以旗標關閉代表正式的測試改為旗標開啟、開關預設未勾選、送 `POST /api/photos`；新增開啟開關後送 `POST /api/photos/agent` 與新 `Idempotency-Key` 的正式情境測試；旗標關閉時沒有開關的測試保留在「Use LeoKit controls in every deployment」；Web 版號 `1.8.0`。測試的情境註解對應「Use production photo extraction」（含 Example「Production submission uses the Python route」）與「Use AI extraction in production」。主對話執行 Web CI 的 lint、格式檢查、單元測試與建置。
 - [ ] 4.2 [after: 1.2] 落實「隱私政策揭露 Anthropic 的處理」。第一階段任務。Luna 可修改 `apps/web/src/lib/i18n/messages/zh-TW.json`、`en.json`、`ja.json`、`ko.json` 與 `apps/web/src/lib/config/privacy-policy.ts`。完成後：四個語系的 `dataCollection`、`thirdParty`、`dataTransfer` 依 1.2 (b) 的結論說明開啟 AI 解析時送到 Anthropic 的內容，未開啟時的說明與現況相同，不寫未經查證的保存期限或用途；`PRIVACY_POLICY_LAST_UPDATED` 為實作當天。驗證：主對話審閱四語系內容一致，`privacy-parity.test.ts` 通過；使用者審閱記錄於 5.5。
 
 ## 5. 正式上線（合併前）
@@ -50,3 +50,14 @@
 
 - 以 `git worktree add` 從 `origin/main`（`cccf85a`）建立 `.spectra/worktrees/02-launch-ai-parser-in-production` 與分支；`git worktree list` 列出該 worktree。
 - 在主工作目錄解除暫存後把本變更的目錄移進 worktree，分支的第一個 commit（建立時為 `bacbdd7`，勾選 1.1 後以 amend 併入本紀錄）只含本變更的 6 個文件檔；commit 前確認不含帳號 ID、ARN 或 API 網址。主工作目錄沒有本變更的檔案。
+
+### 1.2 查證（2026-12-02）
+
+- (b) 送給模型的內容：讀 `apps/backend-go/parser.go` 的 `selectionRequest` 與 `candidates.go` 的 `formatCandidatesForModel`，結論寫入 design「隱私政策揭露 Anthropic 的處理」：只有固定的系統提示與候選圖片清單（編號、位置、模組與 class、寬高、主機與檔名、alt、照片說明、前後各最多 80 字的鄰近文字），不送文章網址、整篇正文或圖片檔案。
+- (c) reusable workflow：依 GitHub 文件（Reuse workflows、Events that trigger workflows、OpenID Connect）寫入 design「先抽出 CD 的共用部分」：被呼叫的 workflow 來自呼叫端的 commit（`workflow_run` 時為 `main` 的最新 commit）；被呼叫的 job 可宣告 `environment` 並讀取其 secret，但呼叫端須傳入 secret（以 `required: true` 防止變成空字串）；權限只能沿呼叫鏈縮小；`sub` 與一般 job 相同。文件沒有說明 environment 變數是否傳入被呼叫的 job，3.1 改以輸入傳入或實測確認。結論與既有做法一致，不需要 ingest。
+
+### 4.1 正式網站開放 AI 開關（2026-12-02）
+
+- 由 `sonnet-xhigh-implementer` 實作：`deploy-pages.yml` 的建置加入 `VITE_ENABLE_AI_PHOTO_PARSER: 'true'`；`BlogInputForm.test.tsx` 與 `client.test.ts` 新增正式情境（旗標開啟、開關預設未勾選走 `POST /api/photos`；開啟後送 `POST /api/photos/agent` 並帶新的 `Idempotency-Key`、以回傳的任務編號走 Python 狀態路由）；旗標關閉時沒有開關的測試改對應「Use LeoKit controls in every deployment」；Web 版號 `1.8.0`。
+- 本機沒有 GitHub Packages 的 token，以既有開發容器映像與複製自 `naver-web-preview-nm` 的 volume `naver-web-02-nm` 執行：`pnpm exec tsc -b` 沒有錯誤；`pnpm test` 27 個測試檔、248 個測試全部通過；`pnpm format:check` 通過；`pnpm build` 成功。`actionlint .github/workflows/deploy-pages.yml` 沒有訊息。
+- 實作者指出不在本任務檔案清單內、內容已過時的註解：`apps/web/src/components/blog-input/BlogInputForm.tsx` 與 `apps/web/src/lib/config/api.ts` 仍把旗標描述為「測試部署」專用，留待後續任務一併更新。

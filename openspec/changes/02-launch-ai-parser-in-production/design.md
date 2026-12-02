@@ -79,7 +79,13 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 依 2026-12-02 架構審查第 12 項，在新增 Backend Go CD 之前，把 Backend CD 的 `build`、`deploy`、`release` 三個 job 抽成 reusable workflow（`workflow_call`），輸入包含元件名稱、版號檔路徑、tag 前綴、Dockerfile 與建置目錄、ECR repository 名稱、依序更新的 stack 與其參數檔、映像參數名稱、Release notes 路徑，以及版號已發布時要失敗或略過。Backend CD 與 Backend Go CD 都只剩觸發條件、來源條件與呼叫。01 的一致性檢查是解析後的結構斷言，改為檢查被呼叫的 workflow 與呼叫端的輸入。
 
-選 reusable workflow 而不是本地 composite action：`workflow_run` 觸發時，呼叫端以 `uses: ./.github/workflows/…` 取得的被呼叫 workflow 來自觸發當下的預設分支，不是被部署的 commit；composite action 則從部署 job checkout 的目錄載入，等於執行被部署版本的程式，違反 01「部署 job 只載入映像」的原則。被呼叫 workflow 內的 job 宣告 `environment` 後能否讀取該 environment 的 secret、`uses` 的實際解析來源，在 1.2 以 GitHub 文件確認並寫回本節。deploy-test 的形狀不同，不併入。
+選 reusable workflow 而不是本地 composite action：`workflow_run` 觸發時，呼叫端以 `uses: ./.github/workflows/…` 取得的被呼叫 workflow 來自觸發當下的預設分支，不是被部署的 commit；composite action 則從部署 job checkout 的目錄載入，等於執行被部署版本的程式，違反 01「部署 job 只載入映像」的原則。deploy-test 的形狀不同，不併入。
+
+1.2 查證（2026-12-02，GitHub 文件「Reuse workflows」「Events that trigger workflows」「OpenID Connect」）：
+- 以 `./.github/workflows/…` 參照同一 repo 的 reusable workflow 時，被呼叫的 workflow 來自與呼叫端相同的 commit；`workflow_run` 觸發的呼叫端 commit 是當下預設分支的最新 commit，所以被呼叫的部署步驟來自 `main`，不是被部署的 `head_sha`，符合上述選擇。
+- 被呼叫 workflow 的 job 可以宣告 `environment` 並讀取該 environment 的 secret；呼叫端的 job 不能用 `environment`，且仍須以 `secrets: inherit` 或指名傳入 secret，否則 secret 會變成空字串而不報錯。因此 reusable workflow 在 `on.workflow_call.secrets` 以 `required: true` 宣告 `AWS_ACCOUNT_ID`，呼叫端指名傳入。文件沒有說明 environment 變數（`vars`）是否傳到被呼叫的 job：`AWS_REGION` 改以 `workflow_call` 的輸入傳入或在 3.1 實測確認。
+- 權限在呼叫鏈中只能維持或縮小：呼叫端的 job 授予被呼叫 job 需要的最大權限（`contents: write`、`id-token: write`），被呼叫 workflow 的各 job 再各自縮小（`build` 只有 `contents: read`）。被呼叫 job 的 OIDC `sub` 與一般 job 相同（含 environment 名稱），01 的部署角色信任條件不必改。
+- environment 的保護規則套用在宣告它的被呼叫 job 上（依文件推論，3.1 以 01 的負向驗收方式確認）；巢狀最多十層，secret 只傳給直接被呼叫的 workflow。
 
 ### Go 的獨立版號與 Backend Go CD
 
@@ -100,6 +106,8 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 ### 隱私政策揭露 Anthropic 的處理
 
 `privacy.sections` 的 `dataCollection`、`thirdParty`、`dataTransfer` 目前只列 AWS 與 Naver，並寫明不會把資料移轉給其他第三方。本變更在四個語系同步說明：使用者開啟「使用 AI 解析」時，後端會把文章網址與文章內容中解析照片所需的部分送到 Anthropic 的 API 處理；關閉時與現況相同。送出的內容以 `apps/backend-go/parser.go` 實際組成的模型請求為準，不寫出未經查證的保存期限或用途；`PRIVACY_POLICY_LAST_UPDATED` 改為實作當天。文案由使用者審閱後才上線。
+
+1.2 查證（2026-12-02，`apps/backend-go/parser.go` 的 `selectionRequest` 與 `candidates.go` 的 `formatCandidatesForModel`）：Go 自己下載 Naver 文章頁面，送到 Anthropic 的只有一次請求，內容是固定的系統提示，加上一則使用者訊息：文章中每張候選圖片一行，欄位為編號、是否位於正文、編輯器模組類型與 class、頁面標示的寬高、圖片主機與檔名、alt 文字、照片說明，以及圖片前後最近的可讀文字。alt、說明、檔名與 class 各最多 200 字，前後文字各最多 80 字。文章網址本身、整篇正文與圖片檔案都不會送出。SmartEditor 規則已能判定時不呼叫模型（`selectBySmartEditorRule`）。隱私政策依此描述「開啟 AI 解析時，文章中圖片附近的文字片段與圖片的說明資訊會送到 Anthropic 處理」，不寫保存期限或用途。
 
 ### AI 費用的緊急關閉
 

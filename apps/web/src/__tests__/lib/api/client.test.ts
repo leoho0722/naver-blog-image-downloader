@@ -651,7 +651,95 @@ describe("apiPost", () => {
     expect(useBlogInputStore.getState().error).toEqual({ type: "unknown" });
   });
 
+  // spectra-scenario: web-blog-input / Use production photo extraction
   // spectra-scenario: web-blog-input / Use production photo extraction / Production submission uses the Python route
+  it("sends the Python request shape in production when the AI switch is left off", async () => {
+    vi.useFakeTimers();
+    // 正式網站的建置旗標是開啟的；使用者沒開開關，表單就以 fetchPhotos(false) 送出
+    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
+    const randomUuidSpy = vi.spyOn(crypto, "randomUUID");
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ job_id: "production-job" }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ job_id: "production-job", status: "failed" }),
+          { status: 200 },
+        ),
+      );
+
+    useBlogInputStore.getState().setUrl(ARTICLE_URL);
+    const submission = useBlogInputStore.getState().fetchPhotos(false);
+    await vi.advanceTimersByTimeAsync(3000);
+    await submission;
+
+    const [input, init] = fetchSpy.mock.calls[0];
+    expect(new URL(String(input)).pathname.endsWith("/api/photos")).toBe(true);
+    expect(JSON.parse(String(init?.body))).toEqual({
+      action: "download",
+      blog_url: ARTICLE_URL,
+    });
+    // 走 Python 路徑的提交不帶 Idempotency-Key，也不會產生新的鍵
+    expect(new Headers(init?.headers).has("Idempotency-Key")).toBe(false);
+    expect(randomUuidSpy).not.toHaveBeenCalled();
+    // 之後用回傳的任務編號，經同一條 Python 路徑查詢狀態
+    expect(JSON.parse(String(fetchSpy.mock.calls[1][1]?.body))).toEqual({
+      action: "status",
+      job_id: "production-job",
+    });
+  });
+
+  // spectra-scenario: web-blog-input / Use AI extraction in production
+  it("sends the production AI route with a new key and polls the returned job ID through the Python status route", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
+    const key = "00000000-0000-4000-8000-000000000012";
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(key);
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ job_id: "production-ai-job" }), {
+          status: 200,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ job_id: "production-ai-job", status: "failed" }),
+          { status: 200 },
+        ),
+      );
+
+    // 使用者開啟開關後送出，表單以 fetchPhotos(true) 呼叫
+    useBlogInputStore.getState().setUrl(ARTICLE_URL);
+    const submission = useBlogInputStore.getState().fetchPhotos(true);
+    await vi.advanceTimersByTimeAsync(3000);
+    await submission;
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const requests = fetchSpy.mock.calls.map(([input, init]) => ({
+      path: new URL(String(input)).pathname,
+      body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+      idempotencyKey: new Headers(init?.headers).get("Idempotency-Key"),
+    }));
+    // 第一個請求送到 AI 路徑，帶這次提交新產生的鍵，內容只有文章網址
+    expect(requests[0].path.endsWith("/api/photos/agent")).toBe(true);
+    expect(requests[0].body).toEqual({ blog_url: ARTICLE_URL });
+    expect(requests[0].idempotencyKey).toBe(key);
+    // 第二個請求用回傳的任務編號，經既有的 Python 狀態路徑查詢，不帶 Idempotency-Key
+    expect(requests[1].path.endsWith("/api/photos")).toBe(true);
+    expect(requests[1].body).toEqual({
+      action: "status",
+      job_id: "production-ai-job",
+    });
+    expect(requests[1].idempotencyKey).toBeNull();
+    expect(useBlogInputStore.getState().jobId).toBe("production-ai-job");
+  });
+
+  // 沒有開啟旗標的建置（本機開發或旗標被移除）沒有開關，即使收到 AI 解析的要求，也一律走 Python 路徑
   it("keeps the Python request shape when the AI flag is absent", async () => {
     vi.useFakeTimers();
     vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", undefined);

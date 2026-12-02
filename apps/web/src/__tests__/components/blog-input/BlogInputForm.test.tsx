@@ -106,6 +106,62 @@ function getLeoKitToggle(name = "使用 AI 解析") {
   return screen.getByRole("switch", { name });
 }
 
+// 假 fetch 記錄下來的一次請求
+interface RecordedRequest {
+  // 請求路徑（相對於 API_BASE_URL），例如 /api/photos 或 /api/photos/agent
+  path: string;
+  // 請求內容（JSON）
+  body: Record<string, unknown>;
+  // Idempotency-Key 標頭的值；請求沒有帶這個標頭時為 null
+  idempotencyKey: string | null;
+}
+
+// 建立會記錄每個請求的假 fetch。
+// 送出請求（Python 或 AI 路徑）依路徑回不同的任務編號，查詢狀態一律回「失敗」，
+// 讓表單輪詢一次就結束並解除鎖定
+function createRecordingFetch(requests: RecordedRequest[]) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input).slice(API_BASE_URL.length);
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    requests.push({
+      path,
+      body,
+      idempotencyKey: new Headers(init?.headers).get("Idempotency-Key"),
+    });
+    const responseBody =
+      body.action === "status"
+        ? { status: "failed", result: { errors: ["測試用讀取錯誤"] } }
+        : {
+            job_id: path.endsWith("/agent")
+              ? "production-ai-job"
+              : "production-python-job",
+          };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => responseBody,
+    } as Response;
+  });
+}
+
+// 按下「擷取圖片」並推進假時間，讓表單送出請求、輪詢一次後結束
+async function submitAndPollOnce(
+  fetchMock: ReturnType<typeof createRecordingFetch>,
+) {
+  vi.stubGlobal("fetch", fetchMock);
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(
+      screen.getByRole("button", { name: "blogInputFetchButton" }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 describe("BlogInputForm 無障礙", () => {
   beforeEach(() => {
     vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "false");
@@ -136,7 +192,7 @@ describe("BlogInputForm 無障礙", () => {
     expect(paste).not.toHaveAttribute("aria-label");
   });
 
-  // spectra-scenario: web-blog-input / Use production photo extraction
+  // spectra-scenario: web-blog-input / Use LeoKit controls in every deployment
   it("旗標關閉時不顯示 AI 開關", () => {
     render(<BlogInputForm />);
 
@@ -205,7 +261,6 @@ describe("LeoKit 網址輸入區塊（旗標關閉）", () => {
   });
 
   // spectra-scenario: web-blog-input / Use LeoKit controls in every deployment
-  // spectra-scenario: web-blog-input / Use production photo extraction / Production submission uses the Python route
   it("旗標關閉時以 LeoKit 呈現輸入框與兩個按鈕，沒有 AI 開關，送出走 Python 路徑", async () => {
     const user = userEvent.setup();
     const requests: { path: string; body: Record<string, unknown> }[] = [];
@@ -390,7 +445,7 @@ describe("LeoKit 網址輸入區塊（旗標關閉）", () => {
   });
 });
 
-describe("LeoKit 測試部署控制項", () => {
+describe("LeoKit AI 開關控制項（旗標開啟）", () => {
   beforeEach(() => {
     vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
     mockI18n.locale = "zh-TW";
@@ -560,6 +615,97 @@ describe("LeoKit 測試部署控制項", () => {
     expect(
       screen.getByRole("button", { name: "blogInputFetching" }),
     ).toBeDisabled();
+  });
+});
+
+describe("正式網站開放 AI 開關（旗標開啟）", () => {
+  beforeEach(() => {
+    // 正式網站由 Deploy Pages 建置，建置時旗標設為 "true"
+    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
+    mockI18n.locale = "zh-TW";
+    useBlogInputStore.getState().reset();
+  });
+
+  // spectra-scenario: web-blog-input / Use production photo extraction
+  // spectra-scenario: web-blog-input / Use production photo extraction / Production submission uses the Python route
+  it("正式網站的 AI 開關預設未勾選，沒開啟就送出時走 Python 路徑", async () => {
+    const user = userEvent.setup();
+    const requests: RecordedRequest[] = [];
+    const fetchMock = createRecordingFetch(requests);
+
+    render(<BlogInputForm />);
+
+    // 開關存在、有正確的名稱，而且預設是未勾選
+    expect(getLeoKitToggle()).toHaveAttribute("aria-checked", "false");
+
+    // 開關維持預設，送出規格範例的網址
+    await user.type(getUrlInput(), ARTICLE_URL);
+    await submitAndPollOnce(fetchMock);
+
+    // 只送出一次請求到 Python 路徑，內容是 download 與文章網址，不帶 Idempotency-Key
+    const submissions = requests.filter(
+      (request) => request.body.action !== "status",
+    );
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].path).toBe(PYTHON_ROUTE);
+    expect(submissions[0].body).toEqual({
+      action: "download",
+      blog_url: ARTICLE_URL,
+    });
+    expect(submissions[0].idempotencyKey).toBeNull();
+    // 用回傳的任務編號查詢狀態
+    expect(
+      requests
+        .filter((request) => request.body.action === "status")
+        .map((request) => request.body.job_id),
+    ).toEqual(["production-python-job"]);
+    // 送出後開關仍是未勾選
+    expect(getLeoKitToggle()).toHaveAttribute("aria-checked", "false");
+  });
+
+  // spectra-scenario: web-blog-input / Use AI extraction in production
+  it("正式網站開啟 AI 開關後送到 AI 路徑並帶新的 Idempotency-Key，再以回傳的任務編號走 Python 狀態路徑輪詢", async () => {
+    const user = userEvent.setup();
+    const newKey = "00000000-0000-4000-8000-000000000021";
+    const randomUuidSpy = vi.spyOn(crypto, "randomUUID");
+    randomUuidSpy.mockReturnValue(newKey);
+    const requests: RecordedRequest[] = [];
+    const fetchMock = createRecordingFetch(requests);
+
+    try {
+      render(<BlogInputForm />);
+      await user.type(getUrlInput(), ARTICLE_URL);
+
+      // 用 Space 鍵開啟開關
+      const toggle = getLeoKitToggle();
+      toggle.focus();
+      await user.keyboard(" ");
+      expect(toggle).toHaveAttribute("aria-checked", "true");
+
+      await submitAndPollOnce(fetchMock);
+    } finally {
+      randomUuidSpy.mockRestore();
+    }
+
+    // 只送出一次請求到 AI 路徑，帶這次提交新產生的鍵，內容只有文章網址
+    const submissions = requests.filter(
+      (request) => request.body.action !== "status",
+    );
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].path).toBe(`${PYTHON_ROUTE}/agent`);
+    expect(submissions[0].body).toEqual({ blog_url: ARTICLE_URL });
+    expect(submissions[0].idempotencyKey).toBe(newKey);
+    // 用回傳的任務編號，經既有的 Python 狀態路徑查詢，狀態查詢不帶 Idempotency-Key
+    const statusRequests = requests.filter(
+      (request) => request.body.action === "status",
+    );
+    expect(statusRequests.map((request) => request.path)).toEqual([
+      PYTHON_ROUTE,
+    ]);
+    expect(statusRequests.map((request) => request.body.job_id)).toEqual([
+      "production-ai-job",
+    ]);
+    expect(statusRequests[0].idempotencyKey).toBeNull();
   });
 });
 
