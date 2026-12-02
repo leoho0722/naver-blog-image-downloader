@@ -144,7 +144,7 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 | `naver-deploy-test` | 測試部署角色 | 同上，範圍換成 `test-` 開頭的 stack、兩個測試 ECR repository 與測試執行角色 |
 | `naver-cfn-exec-prod` | 正式的 CloudFormation 執行角色：實際建立與修改資源的是它 | 只能管理以參數傳入的正式資源（函式、角色、兩個受管政策、bucket、日誌群組）與正式 API ID 底下的 API Gateway 資源；沒有 `cloudformation:DeleteStack`；拒絕修改部署角色、執行角色與權限邊界 |
 | `naver-cfn-exec-test` | 測試的 CloudFormation 執行角色 | 只能管理 `test-` 開頭的函式、角色、受管政策與 bucket、`/aws/lambda/test-*` 日誌群組、`test/*` secret、帶 `Environment=test` 標籤的 HTTP API 與 stage，以及正式 API 以外的路由、整合與 deployment；建立角色必須附上 `naver-test-boundary`，且拒絕移除或換成其他邊界；明確拒絕正式資源與正式 API ID，也拒絕修改部署角色、執行角色與權限邊界 |
-| `naver-test-boundary` | 測試用的權限邊界（permissions boundary） | 測試的 Lambda 角色實際可用的權限，是「自己的政策」與「這份邊界」的交集；邊界不含 IAM 與 sts 權限，所以測試角色無法再建立或提升其他角色 |
+| `naver-test-boundary` | 測試用的權限邊界（permissions boundary） | 測試的 Lambda 角色實際可用的權限，是「自己的政策」與「這份邊界」的交集。邊界只涵蓋 Lambda 執行時需要的權限（測試 bucket 的物件讀寫、寫入 `/aws/lambda/test-*` 日誌、呼叫 `test-` 函式、讀取 `test/*` secret），不含 API Gateway、IAM、sts 與建立日誌群組的權限，所以測試角色即使政策寫錯，也無法修改任何 API 或再建立、提升其他角色 |
 | 三個 ECR repository | 正式 Python 映像、測試 Python 映像、測試 Go 映像（名稱寫在參數檔） | 生命週期只保留最近 10 個映像（依推送時間，不論標籤格式）；刪除 stack 時映像保留 |
 
 **登入與部署的流程**：GitHub Actions job → 以 OIDC 向 AWS 換取部署角色的短期憑證 → 部署角色只能建立「指定使用執行角色」的變更集 → CloudFormation 以執行角色的身分建立資源。所以 CD 即使被劫持，也只能做執行角色允許的事。
@@ -640,7 +640,7 @@ aws lambda get-policy --function-name "$PROD_FUNCTION" --query Policy --output t
 注意：
 
 - **匯入期間暫停合併會 bump 後端版號的 PR**，避免 Backend CD 在 stack 處於匯入狀態時部署。
-- 受管政策 `PythonPolicyName` 的版本數上限是 5。實測（2026-12-02 匯入後的第一次更新）：CloudFormation 更新政策內容時會新增一個版本並設為預設，**不會刪除上一個版本**，所以每次改到這份政策，版本數就多一個。AWS 文件沒有說明版本已滿時的行為，所以改到這份政策之前先檢查版本數，達到 4 個以上就先刪除非預設的舊版本（預設版本不動；`naver-prod-deployer` 沒有刪除版本的權限，由帳戶擁有者以 root 執行）：
+- 受管政策 `PythonPolicyName` 的版本數上限是 5。實測（2026-12-02）：CloudFormation 更新政策內容時會新增一個版本並設為預設，**保留上一個版本、刪除更早的版本**，所以由 CloudFormation 管理後，版本數維持在 2 個（匯入後第一次更新時 `naver-blog-downloader-async-policy` 從 v13 變成 v14、v13；`naver-test-boundary` 從 v1、v2 變成 v2、v3）。版本上限只會在 stack 之外另外建立版本時碰到，例如匯入前這份政策已有 5 個版本。匯入或重新匯入前先檢查版本數，已滿就先刪除非預設的舊版本（預設版本不動；`naver-prod-deployer` 沒有刪除版本的權限，由帳戶擁有者以 root 執行）：
 
   ```bash
   aws iam list-policy-versions --policy-arn <政策 ARN> --query 'Versions[].[VersionId,IsDefaultVersion]' --output table
@@ -812,7 +812,7 @@ rm -rf "$WORK_DIR"
 - [ ] Backend CI（含模板檢查）、Backend Go CI、Infra CI 都通過。
 - [ ] **共用模板或參數檔的變更，已經在測試環境預演過**：在本機以 `naver-test-deployer` 把這個分支的模板部署到測試環境（見「本機部署測試環境」，用 Deploy Test 不行，它固定使用 `main` 的模板）；或者合併後、bump 版號之前，先在 `main` 手動執行一次 Deploy Test，確認成功再 bump（這次合併的 Backend CD 會因版號未 bump 而失敗，屬於預期）。
 - [ ] 變更 IAM 權限、API 路由或刪除政策時，PR 說明有寫預期的變更集內容。
-- [ ] 改到 Python 的受管政策時，已確認正式政策的版本數少於 4，否則先請帳戶擁有者刪除非預設的舊版本（CloudFormation 每次更新都會多一個版本，不會自動清除）。
+- [ ] 改到 Python 的受管政策時，已確認正式政策的版本數少於 5；有人在 stack 之外替它建立過版本時，先請帳戶擁有者刪除非預設的舊版本（CloudFormation 更新時只保留上一個版本，正常情況下維持 2 個）。
 - [ ] 沒有改動 export 名稱（已被匯入的 export 不能改名或移除）。
 - [ ] 沒有把帳號 ID、含帳號 ID 的 ARN、測試 API 的 ID 或網址、secret 的 ARN 寫進任何檔案。
 - [ ] 改帳戶模板的話，已確認大小仍低於 51,200 位元組，且知道要在合併後由本機部署。

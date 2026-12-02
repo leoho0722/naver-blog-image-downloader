@@ -794,10 +794,11 @@ func TestExecutionRolesHaveReadAccessForCloudFormation(t *testing.T) {
 	})
 }
 
-// TestPermissionsBoundaryAllowsOnlyTestResources 檢查權限邊界政策：
-// 本身是獨立的客戶受管政策 naver-test-boundary，只允許 test- 開頭的函式與 bucket、secret:test/*、/aws/lambda/test-* 日誌群組
-// 與 API Gateway 的測試範圍，沒有任何 IAM 或 sts 權限，並明確拒絕正式 API。
-func TestPermissionsBoundaryAllowsOnlyTestResources(t *testing.T) {
+// TestPermissionsBoundaryAllowsOnlyTestLambdaRuntimeActions 檢查權限邊界政策：
+// 本身是獨立的客戶受管政策 naver-test-boundary，只涵蓋測試 Lambda 執行時需要的權限
+// (test- 開頭的 bucket 物件、函式自呼叫、test/ 底下的 secret、/aws/lambda/test-* 日誌串流的寫入)；
+// 不含 API Gateway (管理 API 的權限只在測試執行角色上)、日誌群組的建立與任何 IAM、sts 權限。
+func TestPermissionsBoundaryAllowsOnlyTestLambdaRuntimeActions(t *testing.T) {
 	b := loadBootstrap(t)
 	prod := b.prod(t)
 	resource := b.resource(t, permissionsBoundaryID)
@@ -814,16 +815,23 @@ func TestPermissionsBoundaryAllowsOnlyTestResources(t *testing.T) {
 		t.Errorf("權限邊界政策的 ARN 應該是 %s，實際是 %s", want, got)
 	}
 
+	// 結構檢查：Allow 只能出現 s3:、logs:、lambda:InvokeFunction 與 secretsmanager:GetSecretValue 這幾類明確的動作，
+	// 之後有人在邊界加入其他服務的動作 (例如 apigateway: 或 iam:) 就會失敗。
 	statements := b.boundaryStatements(t)
 	for _, allow := range allowOnly(statements) {
 		for _, action := range allow.Actions {
+			if strings.Contains(action, "*") {
+				t.Errorf("權限邊界的 statement %s 使用了萬用字元動作 %s，邊界只能列出明確的動作", allow.Sid, action)
+			}
 			service, _, _ := strings.Cut(action, ":")
-			if !slices.Contains([]string{"s3", "logs", "lambda", "secretsmanager", "apigateway"}, service) {
-				t.Errorf("權限邊界的 statement %s 允許了 %s：邊界只能涵蓋 s3、logs、lambda、secretsmanager 與 apigateway 的測試資源", allow.Sid, action)
+			accepted := service == "s3" || service == "logs" || action == "lambda:InvokeFunction" || action == "secretsmanager:GetSecretValue"
+			if !accepted {
+				t.Errorf("權限邊界的 statement %s 允許了 %s：邊界只能涵蓋 s3:、logs:、lambda:InvokeFunction 與 secretsmanager:GetSecretValue (測試 Lambda 執行時需要的動作)", allow.Sid, action)
 			}
 		}
 	}
 
+	requestTag := "aws:RequestTag/Environment"
 	resourceTag := "aws:ResourceTag/Environment"
 	runAccessCases(t, statements, []accessCase{
 		wantAllowed("讀取測試 bucket 的物件", "s3:GetObject", objectArn(testBucketName, "jobs/a.json")),
@@ -835,11 +843,6 @@ func TestPermissionsBoundaryAllowsOnlyTestResources(t *testing.T) {
 		wantAllowed("寫入測試函式的日誌串流", "logs:PutLogEvents", logGroupArn(testLogGroupName+":log-stream:s1")),
 		wantAllowed("建立測試函式的日誌串流", "logs:CreateLogStream", logGroupArn(testLogGroupName+":log-stream:s1")),
 		wantAllowed("讀取測試 secret", "secretsmanager:GetSecretValue", secretArn(testSecretName)),
-		wantAllowed("操作帶測試標籤的 HTTP API", "apigateway:PATCH", apiArn("/apis/"+testAPIID), resourceTag, "test"),
-		wantAllowed("操作任一 API 的路由", "apigateway:POST", apiArn("/apis/"+testAPIID+"/routes")),
-		wantAllowed("建立 stage 時替它加上測試標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages"), "aws:RequestTag/Environment", "test"),
-		wantAllowed("替已帶測試標籤的 stage 加標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages/test"), resourceTag, "test"),
-		wantAllowed("移除已帶測試標籤的 stage 的標籤", "apigateway:UntagResource", apiArn("/apis/"+testAPIID+"/stages/test"), resourceTag, "test"),
 
 		wantImplicitDeny("讀取正式 bucket 的物件", "s3:GetObject", objectArn(prod.bucket, "whatsnew/a.json")),
 		wantImplicitDeny("寫入其他專案的 bucket", "s3:PutObject", objectArn(otherBucketName, "a")),
@@ -856,13 +859,26 @@ func TestPermissionsBoundaryAllowsOnlyTestResources(t *testing.T) {
 		wantImplicitDeny("擔任其他角色", "sts:AssumeRole", roleArn("/", "naver-deploy-prod")),
 		wantImplicitDeny("操作 CloudFormation", "cloudformation:UpdateStack", stackArn("test-photo-resources")),
 		wantImplicitDeny("操作 ECR", "ecr:PutImage", repositoryArn(b.param(t, "TestGoEcrRepositoryName"))),
-		wantImplicitDeny("操作沒有標籤的 HTTP API", "apigateway:PATCH", apiArn("/apis/"+otherAPIID)),
-		wantExplicitDeny("操作正式 API (即使帶測試標籤)", "apigateway:PATCH", prod.api(""), resourceTag, "test"),
-		wantExplicitDeny("操作正式 API 的路由", "apigateway:POST", prod.api("/routes")),
-		wantImplicitDeny("替 stage 加標籤但沒有帶標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages")),
-		wantImplicitDeny("替 stage 加標籤但標籤是 prod", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages"), "aws:RequestTag/Environment", "prod"),
-		wantExplicitDeny("替正式 API 的 stage 加標籤 (即使帶測試標籤)", "apigateway:TagResource", prod.api("/stages"), "aws:RequestTag/Environment", "test"),
-		wantExplicitDeny("替正式 stage 加標籤 (即使帶測試標籤)", "apigateway:TagResource", prod.api("/stages/default"), resourceTag, "test"),
+
+		// 日誌群組由模板建立，測試 Lambda 的角色不需要也不能建立日誌群組。
+		wantImplicitDeny("建立測試函式的日誌群組", "logs:CreateLogGroup", logGroupArn(testLogGroupName)),
+		wantImplicitDeny("建立整個區域的日誌群組", "logs:CreateLogGroup", logGroupArn("*")),
+
+		// API Gateway：邊界完全沒有這類權限 (管理 API 的權限只在測試執行角色上)，所有請求都是預設拒絕。
+		wantImplicitDeny("建立帶 Environment=test 標籤的 HTTP API", "apigateway:POST", apiArn("/apis"), requestTag, "test"),
+		wantImplicitDeny("建立沒有標籤的 HTTP API", "apigateway:POST", apiArn("/apis")),
+		wantImplicitDeny("管理帶測試標籤的 HTTP API", "apigateway:PATCH", apiArn("/apis/"+testAPIID), resourceTag, "test"),
+		wantImplicitDeny("讀取帶測試標籤的 HTTP API", "apigateway:GET", apiArn("/apis/"+testAPIID), resourceTag, "test"),
+		wantImplicitDeny("建立帶測試標籤的 stage", "apigateway:POST", apiArn("/apis/"+testAPIID+"/stages"), requestTag, "test"),
+		wantImplicitDeny("替 stage 加標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages"), requestTag, "test"),
+		wantImplicitDeny("替已帶測試標籤的 stage 加標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages/test"), resourceTag, "test"),
+		wantImplicitDeny("移除 stage 的標籤", "apigateway:UntagResource", apiArn("/apis/"+testAPIID+"/stages/test"), resourceTag, "test"),
+		wantImplicitDeny("修改其他 API 的路由", "apigateway:POST", apiArn("/apis/"+otherAPIID+"/routes")),
+		wantImplicitDeny("修改其他 API 的整合", "apigateway:PATCH", apiArn("/apis/"+otherAPIID+"/integrations/i1")),
+		wantImplicitDeny("建立其他 API 的 deployment", "apigateway:POST", apiArn("/apis/"+otherAPIID+"/deployments")),
+		wantImplicitDeny("修改正式 API (即使帶測試標籤)", "apigateway:PATCH", prod.api(""), resourceTag, "test"),
+		wantImplicitDeny("建立正式 API 底下的路由", "apigateway:POST", prod.api("/routes")),
+		wantImplicitDeny("替正式 API 加標籤", "apigateway:TagResource", prod.apiTag(), requestTag, "test"),
 	})
 }
 
@@ -1199,15 +1215,14 @@ func TestIamDescriptionsOnlyUseCharactersIamAccepts(t *testing.T) {
 
 // TestLintIgnoresAreLimitedToKnownCases 確認以資源層級 Metadata 忽略 cfn-lint 規則的地方只有已知的幾處：
 // 三個 ECR repository 只能忽略 W2511 (repository policy 的 Version 是盤點到的舊版本 2008-10-17，匯入必須照實重現)，
-// 權限邊界與兩個執行角色只能忽略 W3037 (cfn-lint 的動作清單沒有 apigateway:TagResource 與 apigateway:UntagResource，
-// 但 AWS 實際的授權錯誤使用這個動作名稱)；其他資源不得忽略任何規則。
+// 兩個執行角色只能忽略 W3037 (cfn-lint 的動作清單沒有 apigateway:TagResource 與 apigateway:UntagResource，
+// 但 AWS 實際的授權錯誤使用這個動作名稱)；權限邊界已沒有 apigateway 動作，不再忽略 W3037，其他資源也不得忽略任何規則。
 func TestLintIgnoresAreLimitedToKnownCases(t *testing.T) {
 	b := loadBootstrap(t)
 	want := map[string][]string{
 		prodEcrRepositoryID:       {"W2511"},
 		testGoEcrRepositoryID:     {"W2511"},
 		testPythonEcrRepositoryID: {"W2511"},
-		permissionsBoundaryID:     {"W3037"},
 		prodExecutionRoleID:       {"W3037"},
 		testExecutionRoleID:       {"W3037"},
 	}
@@ -1217,7 +1232,7 @@ func TestLintIgnoresAreLimitedToKnownCases(t *testing.T) {
 		wantRules, listed := want[logicalID]
 		if !listed {
 			if found {
-				t.Errorf("資源 %s 不能忽略 cfn-lint 的規則：只有 ECR repository 與權限邊界、兩個執行角色有已知的理由可以忽略", logicalID)
+				t.Errorf("資源 %s 不能忽略 cfn-lint 的規則：只有 ECR repository 與兩個執行角色有已知的理由可以忽略", logicalID)
 			}
 			continue
 		}
@@ -1235,17 +1250,16 @@ func TestLintIgnoresAreLimitedToKnownCases(t *testing.T) {
 	}
 }
 
-// TestIgnoredW3037OnlyHidesTagActionNames 確認忽略 W3037 (IAM 動作名稱不在 cfn-lint 清單) 的三個資源
-// (權限邊界與兩個執行角色)，政策裡所有 apigateway 動作只能是 cfn-lint 清單內的 GET、POST、PUT、PATCH、DELETE、萬用的 apigateway:*，
+// TestIgnoredW3037OnlyHidesTagActionNames 確認忽略 W3037 (IAM 動作名稱不在 cfn-lint 清單) 的兩個資源
+// (正式與測試執行角色)，政策裡所有 apigateway 動作只能是 cfn-lint 清單內的 GET、POST、PUT、PATCH、DELETE、萬用的 apigateway:*，
 // 或 cfn-lint 清單沒有的 apigateway:TagResource 與 apigateway:UntagResource，避免忽略這條規則後藏住拼錯的動作名稱。
 func TestIgnoredW3037OnlyHidesTagActionNames(t *testing.T) {
 	b := loadBootstrap(t)
 	known := []string{"apigateway:GET", "apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE", "apigateway:*"}
 	tagActions := []string{"apigateway:TagResource", "apigateway:UntagResource"}
 	statementsByResource := map[string][]statement{
-		permissionsBoundaryID: b.boundaryStatements(t),
-		prodExecutionRoleID:   b.inlineStatements(t, prodExecutionRoleID),
-		testExecutionRoleID:   b.inlineStatements(t, testExecutionRoleID),
+		prodExecutionRoleID: b.inlineStatements(t, prodExecutionRoleID),
+		testExecutionRoleID: b.inlineStatements(t, testExecutionRoleID),
 	}
 	for _, logicalID := range slices.Sorted(maps.Keys(statementsByResource)) {
 		for _, candidate := range statementsByResource[logicalID] {

@@ -206,3 +206,10 @@
 - 主對話補上 design（Backend CI 兩種觸發範圍、Infra CI 執行全部套件、沒有任何 CORS 來源時不設 CORS）與 `prod-inventory.md`（兩列「待決定」註明 4.3 已移除、ingest 已完成）。
 - 驗證：`actionlint`、`uvx cfn-lint infra/*.yaml` 沒有訊息；`infra/contract` 的 `gofmt -l` 與 `go vet ./...` 沒有輸出，`go test -race -count=1 ./...` 全部通過；`apps/backend-go` 的 `TestInfra*` 通過；`spectra validate` 通過。
 - 先前紀錄中的 `go test -race . ./account ./workflows` 已由本輪的 `./...` 取代。
+
+### PR #40 第二輪 LKAIKit 審查的處理（2026-12-02）
+
+- 推送 `dec67f0` 後 CI 全部通過，第一輪的 9 則留言都已回覆並解決。第二輪審查結論仍為 🟡，只有 1 則新的行內留言：`naver-test-boundary` 只套用在測試 Lambda 的執行角色上，卻含有與測試執行角色相同範圍的 API Gateway 管理權限，比 Lambda 執行時需要的範圍寬。
+- 由原實作者（`sonnet-xhigh-implementer`）收窄：邊界只保留 `UseTestBuckets`（S3 四個動作）、`WriteTestLogs`（`CreateLogStream`、`PutLogEvents`）、`InvokeTestFunctions`、`ReadTestSecrets`。移除三段 API Gateway 權限、`DenyProdApi` 與 `logs:CreateLogGroup`（測試的角色政策沒有用到它，日誌群組由模板建立）。邊界不再需要忽略 W3037。測試改名為 `TestPermissionsBoundaryAllowsOnlyTestLambdaRuntimeActions`：結構檢查限定 Allow 只能是 `s3:`、`logs:`、`lambda:InvokeFunction`、`secretsmanager:GetSecretValue`，並以 14 個 API Gateway 案例與 `CreateLogGroup` 確認預設拒絕。模板從 50,234 縮小為 47,212 位元組。`cfn-lint`、`actionlint`、`gofmt`、`go vet`、`go test -race ./...` 都通過。design 與 `infra/README.md` 的邊界說明同步更新。
+- 帳戶 stack 的 change set 只有 `TestPermissionsBoundary` 的 `PolicyDocument` 與 `Metadata` 修改（`Replacement: False`），使用者同意後執行，`UPDATE_COMPLETE`。收窄後以測試 API 跑 1.3 的桌面版文章：Python 與 AI 模式都完成並得到 23 張，兩者打包的 ZIP 都有 23 個檔案；Go 日誌顯示 AI 模型呼叫成功、`photo_count` 23，沒有權限被拒。
+- 受管政策版本：邊界更新後為 v3（預設）與 v2，v1 已被刪除。CloudFormation 更新受管政策時保留上一個版本、刪除更早的版本，與 4.2 的 v14、v13 一致。`infra/README.md` 原本寫「每次更新版本數多一個」，已改正：由 CloudFormation 管理後版本數維持 2 個，上限只會在 stack 外另外建立版本時碰到。

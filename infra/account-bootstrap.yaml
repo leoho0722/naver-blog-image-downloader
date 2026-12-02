@@ -68,7 +68,7 @@ Parameters:
 
   ProdApiId:
     Type: String
-    Description: 正式 HTTP API 的 ID，正式執行角色只能管理它與它的子資源，測試執行角色與權限邊界明確拒絕它。
+    Description: 正式 HTTP API 的 ID，正式執行角色只能管理它與它的子資源，測試執行角色明確拒絕它。
     AllowedPattern: '^[a-z0-9]{10}$'
     ConstraintDescription: HTTP API ID 是 10 個小寫英數字。
 
@@ -208,18 +208,12 @@ Resources:
   # ------------------------------
   # 權限邊界 naver-test-boundary：測試執行角色建立的每個角色 (Lambda 執行角色) 都必須附上它，
   # 角色實際可用的權限是「自己的政策」與「這份邊界」的交集，所以測試角色再怎麼被改寫也碰不到正式資源。
-  # 範圍與測試執行角色相同：test- 開頭的函式與 bucket、secret:test/*、/aws/lambda/test-* 日誌群組，
-  # 以及 API Gateway 的測試資源；邊界不含任何 IAM 或 sts 權限，因此測試角色無法再建立或提升其他角色。
+  # 邊界只涵蓋測試 Lambda 執行時需要的權限：test- 開頭的 bucket 與函式、secret:test/*、/aws/lambda/test-* 的日誌串流；
+  # 管理 API Gateway 的權限只在測試執行角色上，不在邊界內；邊界也不含任何 IAM 或 sts 權限，測試角色無法建立或提升其他角色。
   # 它是這個 stack 唯一的受管政策，刪除政策為 RetainExceptOnCreate。
   # ------------------------------
   TestPermissionsBoundary:
     Type: AWS::IAM::ManagedPolicy
-    # cfn-lint 動作清單缺 apigateway:TagResource／UntagResource (AWS 授權錯誤用此名稱)，故忽略 W3037。
-    Metadata:
-      cfn-lint:
-        config:
-          ignore_checks:
-            - W3037
     DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
@@ -240,11 +234,10 @@ Resources:
             Resource:
               - !Sub arn:${AWS::Partition}:s3:::test-*
               - !Sub arn:${AWS::Partition}:s3:::test-*/*
-          # 測試日誌群組：只能寫入 /aws/lambda/test- 開頭的日誌群組。
+          # 測試日誌群組：只能寫日誌串流與日誌，不能建立日誌群組 (日誌群組由模板建立)，且只限 /aws/lambda/test- 開頭。
           - Sid: WriteTestLogs
             Effect: Allow
             Action:
-              - logs:CreateLogGroup
               - logs:CreateLogStream
               - logs:PutLogEvents
             Resource:
@@ -262,61 +255,6 @@ Resources:
             Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:test/*
-          # API Gateway 的測試資源 (與測試執行角色相同範圍)：建立時要求標籤 Environment=test，含 TagResource。
-          - Sid: CreateTaggedTestApis
-            Effect: Allow
-            Action:
-              - apigateway:POST
-              - apigateway:PUT
-              - apigateway:TagResource
-            Resource:
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages
-            Condition:
-              StringEquals:
-                aws:RequestTag/Environment: test
-          # HTTP API 與 stage 的修改、刪除、讀取與標籤異動：資源上已有標籤 Environment=test 才允許。
-          - Sid: ManageTaggedTestApis
-            Effect: Allow
-            Action:
-              - apigateway:GET
-              - apigateway:POST
-              - apigateway:PUT
-              - apigateway:PATCH
-              - apigateway:DELETE
-              - apigateway:TagResource
-              - apigateway:UntagResource
-            Resource:
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages/*
-            Condition:
-              StringEquals:
-                aws:ResourceTag/Environment: test
-          # 路由、整合與 deployment 不能加標籤，所以允許任何 API 底下的這些子資源，正式 API 由下面的 Deny 排除。
-          - Sid: ManageApiChildResources
-            Effect: Allow
-            Action:
-              - apigateway:GET
-              - apigateway:POST
-              - apigateway:PUT
-              - apigateway:PATCH
-              - apigateway:DELETE
-            Resource:
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/routes
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/routes/*
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/integrations
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/integrations/*
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/deployments
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/deployments/*
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/cors
-          # 明確拒絕正式 API 與它的子資源，即使正式 API 被加上 Environment=test 標籤也一樣。
-          - Sid: DenyProdApi
-            Effect: Deny
-            Action: apigateway:*
-            Resource:
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${ProdApiId}
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${ProdApiId}/*
-              - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*${ProdApiId}*
 
   # ------------------------------
   # 正式執行角色 naver-cfn-exec-prod：CloudFormation 更新 prod-* stack 時使用。
