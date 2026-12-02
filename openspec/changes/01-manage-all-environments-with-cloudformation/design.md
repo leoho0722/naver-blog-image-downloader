@@ -114,8 +114,11 @@ API ID 與 stage 名稱只作為 `<環境>-api-gateway` 的 Outputs，不 export
 - 每個環境一個部署角色（命名 `naver-deploy-<環境>`）：只能操作名稱以自己環境前綴（`prod-*` 或 `test-*`）開頭的 stack、推送自己環境的 ECR repository、把自己環境的執行角色交給 CloudFormation（`iam:PassRole`），沒有 `cloudformation:DeleteStack`。信任帳戶內既有的 GitHub OIDC provider（見下方），要求 audience `sts.amazonaws.com`；`sub` 以參數 `GitHubSubjectPrefix`（不可變格式 `repo:leoho0722@73574800/naver-blog-image-downloader@1207857578`，寫在參數檔）組成，正式只信任 `<前綴>:environment:production`，測試只信任 `<前綴>:environment:test`。
 - 每個環境一個 CloudFormation 執行角色（命名 `naver-cfn-exec-<環境>`），實際建立與修改資源的權限放在這裡，並具備 CloudFormation 處理資源時需要的讀取權限（Get、List、Describe）：
   - 正式執行角色只能管理以參數傳入的正式資源：函式、角色、受管政策、bucket、日誌群組，以及以參數傳入的正式 API ID 底下的 API Gateway 資源（`/apis/<ProdApiId>` 與其子資源）。
-  - 測試執行角色只能管理名稱以 `test-` 開頭的函式、角色、受管政策與 bucket、`/aws/lambda/test-*` 日誌群組、`test/*` secret，以及帶 `Environment=test` 標籤的 API Gateway 資源（建立時以 `aws:RequestTag/Environment` 要求帶標籤，修改時以 `aws:ResourceTag/Environment` 比對）；明確拒絕正式 API ID 與正式資源名稱。建立或更新角色時必須附上權限邊界 `naver-test-boundary`（以 `iam:PermissionsBoundary` 條件限定），並明確拒絕 `iam:DeleteRolePermissionsBoundary` 與改成其他邊界的 `iam:PutRolePermissionsBoundary`。HTTP API 的 route 與 integration 能否以 API 的標籤授權，在實作 2.5 前以 AWS 文件查證；不支援時改以測試 stack 的標籤與資源 ARN 組合限定，並把結論寫回本節。
-  - 權限邊界 `naver-test-boundary` 只允許測試資源：`test-` 函式與 bucket、`secret:test/*`、`log-group:/aws/lambda/test-*`、帶 `Environment=test` 標籤的 API Gateway 資源。
+  - 測試執行角色只能管理名稱以 `test-` 開頭的函式、角色、受管政策與 bucket、`/aws/lambda/test-*` 日誌群組、`test/*` secret，以及下述範圍的 API Gateway 資源；明確拒絕正式 API ID 與正式資源名稱。建立或更新角色時必須附上權限邊界 `naver-test-boundary`（以 `iam:PermissionsBoundary` 條件限定），並明確拒絕 `iam:DeleteRolePermissionsBoundary` 與改成其他邊界的 `iam:PutRolePermissionsBoundary`。
+  - API Gateway 的範圍（2026-12-02 查證後使用者決定）：HTTP API 本身與 stage 依標籤限定，建立時以 `aws:RequestTag/Environment` 要求 `test`，修改與刪除時以 `aws:ResourceTag/Environment` 比對 `test`；路由、整合與 deployment 等不能加標籤的子資源，允許 `/apis/*` 底下的操作，並明確拒絕以參數傳入的正式 API ID（`/apis/<ProdApiId>` 與其子資源）。另以一致性檢查（任務 2.3）確保共用模板中每個路由、整合與 stage 的 `ApiId` 都是指向同一份模板內 HTTP API 資源的 `!Ref`，讓 CloudFormation 只會改到自己建立的 API。
+  - 權限邊界 `naver-test-boundary` 只允許測試資源：`test-` 函式與 bucket、`secret:test/*`、`log-group:/aws/lambda/test-*`，以及與測試執行角色相同範圍的 API Gateway 資源（帶 `Environment=test` 標籤的 HTTP API 與 stage、正式 API 以外的子資源）。
+
+查證依據（AWS 文件「Tagging API Gateway resources」的支援資源清單、「Using tags to control access to API Gateway REST API resources」與 Service Authorization Reference「Amazon API Gateway Management V2」）：子資源繼承父資源標籤只記載於 REST API（V1）；HTTP API（V2）只有 Api、Stage、DomainName、VpcLink 能加標籤，路由與整合不能加標籤，文件也沒有說明會以所屬 API 的標籤授權。V2 建立 API（`apigateway:POST`）的條件鍵列有 `aws:RequestTag`，Api 與 Stage 的修改與刪除列有 `aws:ResourceTag`。`CreateIntegration` 另對應 `iam:PassRole`（只在整合帶 credentials 角色時需要，本專案的整合沒有），`CreateStage` 對應 `apigateway:POST` 與 `apigateway:PUT`。因此原設計「帶 `Environment=test` 標籤的 API Gateway 資源」對路由與整合不成立。替代方案：依測試 API ID 限定（範圍最窄，但每次重建測試 API 都要先在本機更新帳戶 stack），以及照原設計在 3.1 實測（文件未載明，實測成功也證明不了限制對其他 API 有效），都不採用。
   - 兩個執行角色都明確拒絕修改 `naver-deploy-*`、`naver-cfn-exec-*` 與權限邊界政策；兩者都具備 Lambda 拉取自己環境映像所需的 ECR 權限（`BatchGetImage`、`GetDownloadUrlForLayer`）。
 - 三個 ECR repository（正式 Python、測試 Python、測試 Go），以匯入接管；名稱寫在本 stack 的參數檔，repository policy、標籤可變性與掃描等於盤點結果；生命週期改為「保留最近 10 個發版映像」（設計值；ECR 生命週期只能依數量、時間與標籤篩選，表達不了「使用中的 digest」），回復時需要的前幾版映像因此仍在。
 
@@ -189,7 +192,7 @@ CI 分工：
 
 比照 `naver-test-deployer`，由 root 建立 IAM user `naver-prod-deployer` 與客戶受管政策 `NaverProdDeployerPolicy`：可讀取本變更涉及的服務設定，可操作 `prod-*` 與 `naver-account-bootstrap` stack（含開關 termination protection）、執行匯入、建立部署角色與執行角色、把正式執行角色交給 CloudFormation，並可讀、寫、刪除正式 bucket 的 `whatsnew/`（刪除供 `03-remove-whats-new` 使用）。它能建立部署角色，權限屬帳戶管理等級，不是受限身分；平時停用 access key，只在匯入、部署帳戶基礎 stack、管理 `whatsnew/` 內容與緊急修復時暫時啟用。建議以 MFA 保護，使用者 2026-12-02 選擇不在政策中強制 MFA（強制時每次使用都需要使用者輸入一次性驗證碼）。
 
-1.2 依盤點前的草稿建立，範圍較寬：可管理 GitHub OIDC provider、可修改所有 ECR repository 的設定、`whatsnew/` 不限 bucket。盤點發現帳戶內有其他專案、OIDC provider 屬於其他專案，因此在 5.1 部署帳戶基礎 stack 前，由 root 在使用者同意後更新政策：移除 OIDC provider 的管理權限，ECR 設定的寫入限定本專案的三個 repository，`whatsnew/` 限定 `naver-blog-download-jobs`，並加入 4.3 需要的 CloudWatch 指標讀取（`cloudwatch:GetMetricData`、`cloudwatch:GetMetricStatistics`、`cloudwatch:ListMetrics`）。政策版本上限為 5，更新時刪除不再使用的舊版本。
+1.2 依盤點前的草稿建立，範圍較寬：可管理 GitHub OIDC provider、可修改所有 ECR repository 的設定、`whatsnew/` 不限 bucket。盤點發現帳戶內有其他專案、OIDC provider 屬於其他專案，因此在 5.1 部署帳戶基礎 stack 前，由 root 在使用者同意後更新政策：移除 OIDC provider 的管理權限，ECR 設定的寫入限定本專案的三個 repository，`whatsnew/` 限定 `naver-blog-download-jobs`，加入 `03-remove-whats-new` 刪除版本控制留下的舊版本所需的 `s3:ListBucketVersions`（限定 `whatsnew/` 前綴）與 `s3:DeleteObjectVersion`（`whatsnew/*`），並加入 4.3 需要的 CloudWatch 指標讀取（`cloudwatch:GetMetricData`、`cloudwatch:GetMetricStatistics`、`cloudwatch:ListMetrics`）。政策版本上限為 5，更新時刪除不再使用的舊版本。
 
 ### 移除手動部署腳本
 
@@ -256,7 +259,7 @@ PR #39（backend 1.6.0）已於 2026-12-01 合併，舊 CD 已發布 `backend-v1
 - 刪除仍被匯入的 export 或其提供方 stack 時，CloudFormation 拒絕。
 
 **驗收**：
-- Backend CI 的模板檢查 job、Backend Go CI 與 `infra-ci.yml` 通過。`infra/contract` 檢查：photo-resources 不含 Go 資源；API 模板的 AI 路由、整合、權限都帶 `AiParserEnabled` 條件；刪除政策符合分類表；自呼叫權限涵蓋 `:*`；export 名稱；測試條件下的角色帶權限邊界；部署角色與執行角色的信任與權限範圍（含 stack 前綴、沒有 `DeleteStack`、帳戶模板不含 OIDC provider、信任以 `${AWS::AccountId}` 組成的 provider ARN 與不可變 `sub`）；以正式參數檔求值時模板不含 Function URL、principal 為 `*` 的呼叫權限與 `ANY` 路由；四份模板與參數檔不含 12 位數帳號 ID 或含帳號 ID 的 ARN；兩個 CD 的每個 job 都帶來源條件與 `main` 確認步驟；Backend CD 與測試部署的 workflow 層級權限為 `{}`、workflow 層級 concurrency、建置 job 沒有 `id-token`；checkout 不保存憑證；觸發條件、environment、OIDC、映像標籤格式、每次部署傳入參數檔、移除的步驟；測試 API ID 不出現在 `env:` 與步驟輸出。`apps/backend-go` 檢查 AI 路由路徑、模型規則、環境變數名稱與圖片主機清單和 Go 常數一致。
+- Backend CI 的模板檢查 job、Backend Go CI 與 `infra-ci.yml` 通過。`infra/contract` 檢查：photo-resources 不含 Go 資源；API 模板的 AI 路由、整合、權限都帶 `AiParserEnabled` 條件；路由、整合與 stage 的 `ApiId` 都以 `!Ref` 指向同一份模板的 HTTP API；刪除政策符合分類表；自呼叫權限涵蓋 `:*`；export 名稱；測試條件下的角色帶權限邊界；部署角色與執行角色的信任與權限範圍（含 stack 前綴、沒有 `DeleteStack`、帳戶模板不含 OIDC provider、信任以 `${AWS::AccountId}` 組成的 provider ARN 與不可變 `sub`）；以正式參數檔求值時模板不含 Function URL、principal 為 `*` 的呼叫權限與 `ANY` 路由；四份模板與參數檔不含 12 位數帳號 ID 或含帳號 ID 的 ARN；兩個 CD 的每個 job 都帶來源條件與 `main` 確認步驟；Backend CD 與測試部署的 workflow 層級權限為 `{}`、workflow 層級 concurrency、建置 job 沒有 `id-token`；checkout 不保存憑證；觸發條件、environment、OIDC、映像標籤格式、每次部署傳入參數檔、移除的步驟；測試 API ID 不出現在 `env:` 與步驟輸出。`apps/backend-go` 檢查 AI 路由路徑、模型規則、環境變數名稱與圖片主機清單和 Go 常數一致。
 - 測試環境以新模板經測試執行角色重建後，AI 與 Python 模式各跑 1.3 的桌面版文章得到 23 張，AI 任務的打包下載成功；只傳參數檔與映像參數的更新沿用受保護值。
 - 正式環境經正式執行角色匯入並對齊後漂移偵測沒有差異；匯入後 commit 的 change set 只含預期差異；套用後正式提交、狀態查詢、打包與 `/api/whatsNew` 都正常；移除公開入口後正式函式沒有 Function URL、資源政策不含 principal `*`、API 沒有 `ANY` 路由；正式 stack 與帳戶基礎 stack 的 termination protection 為開啟。
 - 合併後正式 CD 以 OIDC 部署 `1.6.1` 成功，Web CD 發布 `1.7.1` 成功；功能分支宣告 `production` 的 job 被擋下；測試部署從功能分支觸發時被擋下、從 `main` 觸發可部署功能分支。
@@ -272,7 +275,7 @@ PR #39（backend 1.6.0）已於 2026-12-01 合併，舊 CD 已發布 `backend-v1
 - [fork 觸發 CD 部署或發版] → 每個 CD job 檢查觸發事件、來源 repository 與分支，並確認 commit 位於 `main`；無法對正式環境實測，以一致性檢查與合併後的正向驗收為證據。
 - [同帳號內測試部署影響正式資源或其他專案的資源] → 測試執行角色以名稱、路徑與標籤限定測試資源，建立角色必須附權限邊界且不能移除或替換邊界，明確拒絕正式資源與部署相關角色；測試部署的模板與參數檔固定取自 `main`；建置不受信任程式的 job 沒有 OIDC 權限。
 - [執行角色缺少 CloudFormation 需要的讀取或 PassRole 權限] → 測試重建（3.1）與正式匯入、更新（4.1、4.2）都經由執行角色進行，合併前就發現並修正。
-- [HTTP API 的 route 與 integration 不支援以標籤授權] → 實作 2.5 前查證，不支援時改用替代限定方式並寫回 design。
+- [HTTP API 的路由與整合不能以標籤授權，測試執行角色對它們的範圍較寬] → 已查證（見「帳戶層級基礎 stack」）：API 與 stage 依標籤限定、子資源明確拒絕正式 API ID，並以一致性檢查確保共用模板只把路由、整合與 stage 掛在自己的 API 上。殘餘風險：其他專案（例如 `swiftui-sharing-news-backend`）API 的子資源，只靠「測試執行角色只由 CloudFormation 以 `main` 上經審查的模板使用」與這項一致性檢查保護。
 - [OIDC 設定錯誤導致 CD 無法部署] → 舊的長期金鑰保留到 OIDC 部署成功一次之後才停用；失敗時 CloudFormation 回滾，正式環境維持原狀。
 - [公開的 Actions log 洩漏識別值或測試網址] → 帳號 ID 只存為 secret 並遮蔽；測試 API ID 不經 workflow 傳遞；測試部署摘要不輸出網址；測試 stage 節流限制濫用的費用。
 - [受保護值只存在 stack 中，重建時遺失] → `infra/README.md` 列出每個受保護值與取得方式；3.1 確認沿用前值的行為。
@@ -294,7 +297,7 @@ PR #39（backend 1.6.0）已於 2026-12-01 合併，舊 CD 已發布 `backend-v1
 
 1. 確認 PR #39 已合併、`backend-v1.6.0` 與 `web-v1.7.0` 已發布；從最新的 `main` 開分支，先 commit `harden-deploy-pages-permissions` 的封存，再移入本變更。
 2. 由 root 建立 `naver-prod-deployer`，盤點正式資源現況、兩個測試 ECR repository、帳戶未保留並行數與 GitHub OIDC provider 是否存在（2026-12-02 完成，結果見 `prod-inventory.md`）。
-3. 建立 `infra/contract`，撰寫四份模板、參數檔與一致性檢查（2.5 前查證 HTTP API 的標籤授權）。
+3. 建立 `infra/contract`，撰寫四份模板、參數檔與一致性檢查（HTTP API 的標籤授權已查證，見「帳戶層級基礎 stack」）。`infra/contract` 完成後分三條線並行：共用與 AI 解析器模板、帳戶基礎模板與其部署、部署 workflow（2026-12-02 使用者決定）。
 4. 由 root 收窄 `NaverProdDeployerPolicy`；部署帳戶基礎 stack（三個 ECR repository 以匯入接管，再以下一個 commit 加入參照既有 OIDC provider 的角色與邊界），開啟 termination protection，設定 GitHub environment 並啟用不可變 `sub`。
 5. 本機以 `naver-test-deployer` 經測試執行角色刪除舊測試 stack（先清空 bucket、清除保留資源）並以新模板與參數檔重建三個測試 stack，驗收並確認受保護值沿用前值。
 6. 以 `naver-prod-deployer` 經正式執行角色用匯入用的 commit 匯入正式資源並對齊，再以匯入後的 commit 套用預期差異並驗收，開啟 termination protection，最後以移除公開入口的 commit 刪除 Function URL 與 `ANY` 路由；從匯入起凍結 bump 後端版號的合併。
