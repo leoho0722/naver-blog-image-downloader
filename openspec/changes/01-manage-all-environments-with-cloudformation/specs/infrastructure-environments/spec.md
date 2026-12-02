@@ -6,7 +6,7 @@ Define the test and production AWS environments with version-controlled CloudFor
 
 ### Requirement: Environments are defined by shared templates
 
-The repository SHALL define the photo resources and the HTTP API of both environments with the same two CloudFormation templates, selected by an `Environment` parameter that accepts only `test` and `prod`, and SHALL define the Go AI parser function, its role, log group, and reserved concurrency, and access to the Anthropic secret only in a separate AI parser template. The API Gateway template SHALL own every route of its API: the `/api/photos/agent` route, its integration, and its invoke permission SHALL exist only in an environment whose parameters enable the AI parser, and SHALL reach the Go function through the AI parser stack's export. The photo resources template SHALL NOT contain any Go resource, and the Backend CD workflow SHALL NOT deploy the AI parser template. In each environment where the AI parser is enabled, the Python function SHALL receive the same approved image hosts as the Go function; in an environment without it, the Python function SHALL keep its current environment variables. Values fixed by design, namely the model, the approved image hosts, throttling limits, reserved concurrency, memory, and timeout, SHALL be written in the templates rather than passed as parameters. The public parameters of each stack SHALL be kept in a version-controlled parameter file that every deployment passes explicitly, and only values that embed an account ID or must stay private SHALL be kept from the previous deployment of a stack. The templates and parameter files SHALL NOT contain an AWS account ID or an ARN that embeds an account ID. Resources that hold data or carry an external identifier SHALL be kept when their stack is deleted or they are replaced, except that a newly created resource SHALL be removed when the stack operation that created it rolls back; routes, integrations, and invoke permissions SHALL be deleted together with their template definition.
+The repository SHALL define the photo resources and the HTTP API of both environments with the same two CloudFormation templates, selected by an `Environment` parameter that accepts only `test` and `prod`, and SHALL define the Go AI parser function, its role, its log group, and access to the Anthropic secret only in a separate AI parser template. The API Gateway template SHALL own every route of its API: the `/api/photos/agent` route, its integration, and its invoke permission SHALL exist only in an environment whose parameters enable the AI parser, and SHALL reach the Go function through the AI parser stack's export. The photo resources template SHALL NOT contain any Go resource, and the Backend CD workflow SHALL NOT deploy the AI parser template. In each environment where the AI parser is enabled, the Python function SHALL receive the same approved image hosts as the Go function; in an environment without it, the Python function SHALL keep its current environment variables. Values fixed by design, namely the model, the approved image hosts, throttling limits, memory, and timeout, SHALL be written in the templates rather than passed as parameters. The public parameters of each stack SHALL be kept in a version-controlled parameter file that every deployment passes explicitly, and only values that embed an account ID or must stay private SHALL be kept from the previous deployment of a stack. The templates and parameter files SHALL NOT contain an AWS account ID or an ARN that embeds an account ID. Resources that hold data or carry an external identifier SHALL be kept when their stack is deleted or they are replaced, except that a newly created resource SHALL be removed when the stack operation that created it rolls back; routes, integrations, and invoke permissions SHALL be deleted together with their template definition.
 
 #### Scenario: Deploy the test environment from the templates
 
@@ -42,19 +42,30 @@ The repository SHALL define the photo resources and the HTTP API of both environ
 
 #### Scenario: Keep account resources when the account stack is deleted
 
-- **GIVEN** the account bootstrap stack manages the OIDC provider, the deployment and execution roles, the permissions boundary, and the ECR repositories
+- **GIVEN** the account bootstrap stack manages the deployment and execution roles, the permissions boundary, and the ECR repositories
 - **WHEN** the stack is deleted
 - **THEN** all of those resources and the images in the repositories still exist
 
 ### Requirement: Production resources are adopted without replacement
 
-The production API Gateway, Python Lambda function, its execution role and managed policy, S3 bucket, and log group SHALL be managed by the production stacks, and the production ECR repository and an existing GitHub OIDC provider by the account bootstrap stack, all adopted through resource import rather than recreated, and through the production CloudFormation execution role. The production API base URL, function name, bucket name, and objects stored in the bucket SHALL stay the same. The templates SHALL reproduce every production property that differs from its default, so that drift detection on the production stacks reports no differences, and the API Gateway integrations, which drift detection does not cover, SHALL match the recorded inventory. The production stacks and the account bootstrap stack SHALL have termination protection enabled, and no deployment role or execution role SHALL be allowed to delete a stack.
+The production API Gateway, Python Lambda function, its execution role and managed policy, S3 bucket, and log group SHALL be managed by the production stacks, and the production ECR repository by the account bootstrap stack, all adopted through resource import rather than recreated, and through the production CloudFormation execution role. The production API base URL, function name, bucket name, and objects stored in the bucket SHALL stay the same. The templates SHALL reproduce every production property that differs from its default, so that drift detection on the production stacks reports no differences, and the API Gateway integrations, which drift detection does not cover, SHALL match the recorded inventory. After adoption, a reviewed stack update SHALL remove the entry points that no client uses: the production function SHALL NOT have a function URL or a permission that lets any principal invoke it, and the production API SHALL NOT have the `ANY /naver-blog-image-downloader` route created by the Lambda console. The production stacks and the account bootstrap stack SHALL have termination protection enabled, and no deployment role or execution role SHALL be allowed to delete a stack.
 
 #### Scenario: Keep the production API after adoption
 
 - **GIVEN** the production resources are adopted and the reviewed update has been applied
 - **WHEN** a user submits an article, polls its status, and packages photos through the existing production API base URL
 - **THEN** every request succeeds and acts on the same function and bucket as before the import
+
+#### Scenario: Remove unused public entry points after adoption
+
+- **GIVEN** the production function URL, its two public invoke permissions, and the `ANY /naver-blog-image-downloader` route were adopted unchanged
+- **WHEN** the reviewed update that removes them is applied to the production stacks
+- **THEN** the production function has no function URL, its resource policy grants invocation to no principal `*`, the production API has no `ANY /naver-blog-image-downloader` route, and a user can still submit an article through `POST /api/photos`
+
+#### Scenario: Define no public function URL in the templates
+
+- **WHEN** the shared templates are evaluated with the production parameter files
+- **THEN** they define no `AWS::Lambda::Url`, no `AWS::Lambda::Permission` whose principal is `*`, and no route whose key starts with `ANY `
 
 #### Scenario: Detect no drift after adoption
 
@@ -74,12 +85,23 @@ The production API Gateway, Python Lambda function, its execution role and manag
 
 ### Requirement: Deployments use short-lived role credentials
 
-GitHub Actions SHALL obtain AWS credentials for deployments only by assuming an environment-specific deployment role through GitHub OIDC. The production deployment role SHALL trust only workflow runs that use the `production` GitHub environment of this repository, and the test deployment role SHALL trust only runs that use the `test` environment. Both GitHub environments SHALL allow deployments only from `main`. Each deployment role SHALL be limited to stacks whose names start with its environment prefix (`prod-` or `test-`) and to its environment's repositories, SHALL NOT be able to delete a stack, and SHALL pass its environment's CloudFormation execution role for resource changes. Each execution role SHALL be limited to its environment's resources and SHALL NOT be able to modify deployment roles, execution roles, or the permissions boundary policy. The test execution role SHALL be limited to functions, roles, policies, and buckets named with the `test-` prefix, log groups under `/aws/lambda/test-`, secrets under `test/`, and API Gateway resources tagged for the test environment; it SHALL NOT be able to modify production resources, SHALL create roles only with the test permissions boundary, and SHALL NOT be able to remove that boundary or replace it with another. Deployment workflows SHALL NOT read long-lived AWS access keys. A job that builds images or installs third-party packages SHALL NOT have permission to request an OIDC token, and the job that holds that permission SHALL NOT run code from the deployed revision other than loading its built images.
+GitHub Actions SHALL obtain AWS credentials for deployments only by assuming an environment-specific deployment role through GitHub OIDC. The deployment roles SHALL trust the account's existing GitHub OIDC provider without the repository's stacks managing that provider, SHALL require the `sts.amazonaws.com` audience, and SHALL identify this repository by the immutable owner and repository IDs in the OIDC subject. The production deployment role SHALL trust only workflow runs that use the `production` GitHub environment of this repository, and the test deployment role SHALL trust only runs that use the `test` environment. Both GitHub environments SHALL allow deployments only from `main`. Each deployment role SHALL be limited to stacks whose names start with its environment prefix (`prod-` or `test-`) and to its environment's repositories, SHALL NOT be able to delete a stack, and SHALL pass its environment's CloudFormation execution role for resource changes. Each execution role SHALL be limited to its environment's resources and SHALL NOT be able to modify deployment roles, execution roles, or the permissions boundary policy. The test execution role SHALL be limited to functions, roles, policies, and buckets named with the `test-` prefix, log groups under `/aws/lambda/test-`, secrets under `test/`, and API Gateway resources tagged for the test environment; it SHALL NOT be able to modify production resources, SHALL create roles only with the test permissions boundary, and SHALL NOT be able to remove that boundary or replace it with another. Deployment workflows SHALL NOT read long-lived AWS access keys. A job that builds images or installs third-party packages SHALL NOT have permission to request an OIDC token, and the job that holds that permission SHALL NOT run code from the deployed revision other than loading its built images.
 
 #### Scenario: Deploy production with the production role
 
 - **WHEN** the Backend CD workflow runs for `main` with the `production` environment
 - **THEN** it assumes the production deployment role through OIDC without any long-lived access key
+
+#### Scenario: Trust this repository by its immutable IDs
+
+- **WHEN** the account bootstrap template is evaluated with its parameter file
+- **THEN** it defines no OIDC provider, and each deployment role's trust policy refers to the provider through an ARN built from `AWS::AccountId` and requires the `sts.amazonaws.com` audience
+
+##### Example: Subjects accepted by the deployment roles
+
+- **GIVEN** the GitHub owner `leoho0722` with ID `73574800` and the repository `naver-blog-image-downloader` with ID `1207857578`
+- **WHEN** the trust conditions of the two deployment roles are read
+- **THEN** the production role accepts only the subject `repo:leoho0722@73574800/naver-blog-image-downloader@1207857578:environment:production`, the test role accepts only `repo:leoho0722@73574800/naver-blog-image-downloader@1207857578:environment:test`, and neither accepts `repo:leoho0722/naver-blog-image-downloader:environment:production`
 
 #### Scenario: Block production deployments from a feature branch
 
@@ -150,7 +172,7 @@ When Backend CI succeeds for a push to `main` and the backend version has no rel
 
 ### Requirement: Test environment deploys on demand
 
-A test deployment workflow SHALL run only when triggered manually from `main` with a branch or commit to deploy, which it SHALL resolve to a commit SHA. It SHALL use the templates and parameter files from `main`, build the Go and Python images from that commit in a job without deployment credentials, push them to the test ECR repositories with tags unique to the run, and update the test photo resources, test AI parser, and test API Gateway stacks in that order. The test API ID SHALL NOT be passed through workflow environment variables, step outputs, or stack exports. The run summary SHALL report the deployed commit SHA, image digests, and stack states, and SHALL NOT include the test API ID or base URL. The test stage SHALL be throttled and the Go function SHALL have reserved concurrency. Merging to `main` SHALL NOT deploy the test environment.
+A test deployment workflow SHALL run only when triggered manually from `main` with a branch or commit to deploy, which it SHALL resolve to a commit SHA. It SHALL use the templates and parameter files from `main`, build the Go and Python images from that commit in a job without deployment credentials, push them to the test ECR repositories with tags unique to the run, and update the test photo resources, test AI parser, and test API Gateway stacks in that order. The test API ID SHALL NOT be passed through workflow environment variables, step outputs, or stack exports. The run summary SHALL report the deployed commit SHA, image digests, and stack states, and SHALL NOT include the test API ID or base URL. The test stage SHALL be throttled. Merging to `main` SHALL NOT deploy the test environment.
 
 #### Scenario: Deploy a feature branch to the test environment
 
