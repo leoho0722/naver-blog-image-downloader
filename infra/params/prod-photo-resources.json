@@ -8,10 +8,6 @@
     "ParameterValue": "false"
   },
   {
-    "ParameterKey": "EnableFunctionUrl",
-    "ParameterValue": "true"
-  },
-  {
     "ParameterKey": "PythonFunctionName",
     "ParameterValue": "naver-blog-image-downloader"
   },

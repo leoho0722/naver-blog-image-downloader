@@ -7,11 +7,6 @@ Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、
 #   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
 # 記憶體、逾時與圖片主機清單等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Backend CD 部署。
 # Go AI 解析器的資源不放在這份模板 (見 infra/ai-parser.yaml)，這裡只放 Python 與共用的儲存資源。
-#
-# 【匯入之後、移除公開入口之前的過渡版本】正式函式現況有一個公開的 Function URL 與它的兩條公開權限
-# (Lambda 主控台建立觸發器時留下的)，匯入時已經照現況納入這份模板，只有正式環境 (EnableFunctionUrl 為 true) 才有。
-# 它們沒有已知的使用者，任務 4.3 會把它們連同參數 EnableFunctionUrl 與條件 FunctionUrlEnabled 一起從模板移除，
-# 並加入「模板不含 Function URL 與公開權限」的一致性檢查。在那之前它們是這份模板裡唯一不屬於最終樣子的部分。
 
 Parameters:
   # 環境名稱，只接受 test 與 prod。沒有預設值，每次部署都必須明確傳入 (由參數檔提供)。
@@ -30,17 +25,6 @@ Parameters:
       - "true"
       - "false"
     Description: 是否啟用 AI 解析器；啟用時 Python 函式會取得 AI_IMAGE_HOSTS。
-
-  # 【過渡參數】是否建立正式函式現況就有的 Function URL 與它的兩條公開權限。
-  # 只有正式參數檔寫 "true"，預設 "false"，所以測試環境不需要寫。任務 4.3 移除公開入口時，這個參數、
-  # 條件 FunctionUrlEnabled 與正式參數檔裡的這一行一起刪除。
-  EnableFunctionUrl:
-    Type: String
-    Default: "false"
-    AllowedValues:
-      - "true"
-      - "false"
-    Description: 是否建立 Python 函式的 Function URL 與它的公開權限 (正式環境現況就有的過渡設定，之後會移除)。
 
   # Python 映像的完整位址，以 SHA-256 摘要 (digest) 固定版本。由部署流程在每次部署時傳入，不寫進參數檔。
   PythonImageUri:
@@ -153,8 +137,6 @@ Conditions:
   # --- 由參數推得 ---
   # AI 解析器開啟時，Python 函式取得 AI_IMAGE_HOSTS。
   AiParserEnabled: !Equals [!Ref EnableAiParser, "true"]
-  # 過渡條件：正式函式現況有 Function URL 與兩條公開權限，EnableFunctionUrl 為 true 時才建立它們 (4.3 連同這個條件一起移除)。
-  FunctionUrlEnabled: !Equals [!Ref EnableFunctionUrl, "true"]
   # 有給網頁來源時，儲存桶才設定 CORS。
   HasWebOrigin: !Not [!Equals [!Ref WebOrigin, ""]]
   # Mappings 的 DebugMode 不是空字串時，Python 函式才設定 DEBUG_MODE。
@@ -172,8 +154,7 @@ Conditions:
 #     已存在的資源在 stack 被刪除或資源被取代時都會保留；只有「建立這個資源的那一次操作失敗並回滾」時才會被刪除，
 #     所以建立失敗不會留下殘骸，下一次部署可以重新建立。
 #   - 可由模板重建的附屬資源 (路由、整合、AWS::Lambda::Permission) 與即將移除的 AWS::Lambda::Url：
-#     使用預設的刪除行為。目前只有正式環境的 Function URL 與它的兩條公開權限屬於這一類 (4.3 移除後，
-#     這份模板就沒有這些資源，分類表仍保留這幾列讓它完整)。
+#     使用預設的刪除行為 (這份模板沒有這些資源，列在這裡只是讓分類表完整)。
 Resources:
   # 日誌群組：由模板建立，讓保留天數受版控；函式的 LoggingConfig 明確指向它，確保它先於函式建立。
   PythonLogGroup:
@@ -438,48 +419,6 @@ Resources:
       MemorySize: 2048
       Role: !GetAtt PythonRole.Arn
       Timeout: 120
-
-  # 【過渡資源，4.3 移除】Function URL：Lambda 主控台建立觸發器時留下的公開網址 (AuthType: NONE，任何人都能直接呼叫函式)，
-  # 只有正式環境有 (EnableFunctionUrl 為 true)。公開頁面與行動版都沒有使用它，本變更決定在接管後移除，
-  # 匯入時先照現況納入這份模板；任務 4.3 會把它與下面兩條公開權限從模板刪除，由 CloudFormation 真的刪掉它們。
-  # 現況的 Cors 沒有設定 AllowHeaders 與 ExposeHeaders (空清單)，所以這裡不寫。
-  # 沒有寫 DeletionPolicy 與 UpdateReplacePolicy：使用預設的刪除行為，從模板移除時才會真的從 AWS 移除。
-  PythonFunctionUrl:
-    Type: AWS::Lambda::Url
-    Condition: FunctionUrlEnabled
-    Properties:
-      AuthType: NONE
-      InvokeMode: BUFFERED
-      TargetFunctionArn: !GetAtt PythonFunction.Arn
-      Cors:
-        AllowCredentials: false
-        AllowMethods:
-          - POST
-        AllowOrigins:
-          - "*"
-
-  # 【過渡資源，4.3 移除】Function URL 的第一條公開權限：允許任何人透過沒有驗證 (AuthType 為 NONE) 的 Function URL 呼叫函式。
-  # 現況的權限名稱 (Sid) 是 FunctionURLAllowPublicAccess。使用預設的刪除行為，4.3 與 Function URL 一起移除。
-  # FunctionName 寫成完整的函式 ARN，與現況資源政策裡的寫法一致。
-  PythonFunctionUrlPublicAccessPermission:
-    Type: AWS::Lambda::Permission
-    Condition: FunctionUrlEnabled
-    Properties:
-      Action: lambda:InvokeFunctionUrl
-      FunctionName: !GetAtt PythonFunction.Arn
-      Principal: "*"
-      FunctionUrlAuthType: NONE
-
-  # 【過渡資源，4.3 移除】Function URL 的第二條公開權限：允許任何人「經由 Function URL」執行 lambda:InvokeFunction。
-  # 現況的權限名稱 (Sid) 是 FunctionURLAllowInvokeAction。使用預設的刪除行為，4.3 與 Function URL 一起移除。
-  PythonFunctionUrlInvokePermission:
-    Type: AWS::Lambda::Permission
-    Condition: FunctionUrlEnabled
-    Properties:
-      Action: lambda:InvokeFunction
-      FunctionName: !GetAtt PythonFunction.Arn
-      Principal: "*"
-      InvokedViaFunctionUrl: true
 
 # 其他 stack 一律以 Fn::ImportValue 取得這兩個值，不自己重新推導。export 一旦被匯入就不能改名或移除，
 # 名稱由 infra/contract/shared 的一致性測試固定。

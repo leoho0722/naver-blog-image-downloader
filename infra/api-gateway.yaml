@@ -11,12 +11,6 @@ Description: 測試與正式共用的 API Gateway 資源 (HTTP API、stage、這
 # 函式本身不在這份模板裡：Python 函式的 ARN 由 photo-resources stack 匯出，Go 函式的 ARN 由 ai-parser stack 匯出，
 # 這份模板一律以 Fn::ImportValue 取得 (名稱是「<環境>-PythonFunctionArn」與「<環境>-GoFunctionArn」)，不自己重新推導。
 # 建立順序是 photo-resources -> ai-parser -> api-gateway；正式環境沒有 AI 解析器 (EnableAiParser 為 false)，所以不會匯入 Go 函式。
-#
-# 【匯入之後、移除公開入口之前的過渡版本】正式 API 現況有一條 ANY /naver-blog-image-downloader 路由
-# (Lambda 主控台建立觸發器時留下的，Python 沒有這個路徑，請求只會得到 404)，匯入時已經照現況連同它的整合與呼叫權限
-# 納入這份模板，只有正式環境 (EnableConsoleTriggerRoute 為 true) 才有。它沒有已知的使用者，
-# 任務 4.3 會把這三個資源連同參數 EnableConsoleTriggerRoute 與條件 ConsoleTriggerRouteEnabled 一起從模板移除，
-# 並加入「模板不含 ANY 路由」的一致性檢查。在那之前它們是這份模板裡唯一不屬於最終樣子的部分。
 
 Parameters:
   # 環境名稱，只接受 test 與 prod。沒有預設值，每次部署都必須明確傳入 (由參數檔提供)。
@@ -35,17 +29,6 @@ Parameters:
       - "true"
       - "false"
     Description: 是否啟用 AI 解析器；啟用時 API 會多一條路由，把請求交給 Go 函式。
-
-  # 【過渡參數】是否建立正式 API 現況就有的 ANY /naver-blog-image-downloader 路由、整合與呼叫權限。
-  # 只有正式參數檔寫 "true"，預設 "false"，所以測試環境不需要寫。任務 4.3 移除公開入口時，這個參數、
-  # 條件 ConsoleTriggerRouteEnabled 與正式參數檔裡的這一行一起刪除。
-  EnableConsoleTriggerRoute:
-    Type: String
-    Default: "false"
-    AllowedValues:
-      - "true"
-      - "false"
-    Description: 是否建立 ANY /naver-blog-image-downloader 路由 (正式環境現況就有的過渡設定，之後會移除)。
 
   # 以下兩個名稱參數：正式環境在參數檔寫出既有資源的名稱 (匯入接管時名稱必須一致)；
   # 測試環境不給值 (保持預設的空字串)，API 名稱由 stack 名稱衍生，stage 名稱就是環境名稱 (test)。
@@ -118,8 +101,6 @@ Conditions:
   # --- 由參數推得 ---
   # AI 解析器開啟時，才建立 /api/photos/agent 路由、整合與呼叫權限。
   AiParserEnabled: !Equals [!Ref EnableAiParser, "true"]
-  # 過渡條件：EnableConsoleTriggerRoute 為 true 時才建立 ANY /naver-blog-image-downloader 路由、整合與呼叫權限 (4.3 連同這個條件一起移除)。
-  ConsoleTriggerRouteEnabled: !Equals [!Ref EnableConsoleTriggerRoute, "true"]
   # 參數檔有給名稱就用該名稱 (正式)；沒給就由 stack 名稱 (API) 或環境名稱 (stage) 衍生 (測試)。
   HasApiName: !Not [!Equals [!Ref ApiName, ""]]
   HasStageName: !Not [!Equals [!Ref StageName, ""]]
@@ -131,7 +112,6 @@ Conditions:
 #     所以建立失敗不會留下殘骸，下一次部署可以重新建立。
 #   - 可由模板重建的附屬資源 (路由、整合、AWS::Lambda::Permission)：
 #     使用預設的刪除行為，從模板刪掉的路由或權限會真的從 AWS 移除，替換呼叫權限也不會留下舊的授權。
-#     目前正式環境的 ANY 路由與它的整合、呼叫權限 (4.3 移除) 也使用預設的刪除行為。
 Resources:
   # HTTP API 本身。模板裡所有的路由、整合與 stage 都只掛在這個 API 上 (ApiId 一律是指向它的 Ref)，
   # 一致性測試會檢查這一點，讓 CloudFormation 只會改到自己建立的 API。
@@ -228,45 +208,6 @@ Resources:
       RouteKey: POST /api/whatsNew
       Target: !Sub "integrations/${WhatsNewIntegration}"
 
-  # --- ANY /naver-blog-image-downloader：Python 函式，只有正式環境有 (過渡，4.3 移除) ---
-  # 【過渡資源，4.3 移除】這條路由是 Lambda 主控台建立觸發器時留下的：Python 沒有這個路徑，請求只會得到 404，
-  # 沒有已知的使用者。本變更決定在接管後移除它，匯入時先照現況納入這份模板 (EnableConsoleTriggerRoute 為 true)；
-  # 任務 4.3 會把下面三個資源 (整合、呼叫權限、路由) 從模板刪除，由 CloudFormation 真的刪掉它們。
-  # 三個資源都使用預設的刪除行為 (不寫 DeletionPolicy 與 UpdateReplacePolicy)，與其他路由、整合與呼叫權限相同。
-  ConsoleTriggerIntegration:
-    Type: AWS::ApiGatewayV2::Integration
-    Condition: ConsoleTriggerRouteEnabled
-    Properties:
-      ApiId: !Ref HttpApi
-      IntegrationType: AWS_PROXY
-      IntegrationMethod: POST
-      IntegrationUri:
-        Fn::ImportValue: !Sub "${Environment}-PythonFunctionArn"
-      PayloadFormatVersion: "2.0"
-      TimeoutInMillis: 30000
-
-  # 【過渡資源，4.3 移除】呼叫權限：現況的 SourceArn 路徑是 /*/*/naver-blog-image-downloader (沒有 SourceAccount)。
-  ConsoleTriggerInvokePermission:
-    Type: AWS::Lambda::Permission
-    Condition: ConsoleTriggerRouteEnabled
-    Properties:
-      Action: lambda:InvokeFunction
-      FunctionName:
-        Fn::ImportValue: !Sub "${Environment}-PythonFunctionArn"
-      Principal: apigateway.amazonaws.com
-      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*/naver-blog-image-downloader"
-
-  # 【過渡資源，4.3 移除】路由：RouteKey 是現況的「ANY /naver-blog-image-downloader」，沒有授權、API key 或 request model。
-  ConsoleTriggerRoute:
-    Type: AWS::ApiGatewayV2::Route
-    Condition: ConsoleTriggerRouteEnabled
-    DependsOn:
-      - ConsoleTriggerInvokePermission
-    Properties:
-      ApiId: !Ref HttpApi
-      RouteKey: ANY /naver-blog-image-downloader
-      Target: !Sub "integrations/${ConsoleTriggerIntegration}"
-
   # --- POST /api/photos/agent：Go 函式 (AI 解析器)，只有 EnableAiParser 為 true 的環境有 ---
   # 這三個資源都帶 AiParserEnabled 條件；Go 函式的 ARN 由 ai-parser stack 匯出，只有這裡會匯入它。
   AiAgentIntegration:
@@ -303,7 +244,7 @@ Resources:
 
   # stage：自動部署 (AutoDeploy)，路由有變動時 API Gateway 會自動重新部署。
   # DependsOn 只能列一定會建立的路由 (沒有條件的 PhotosRoute)，確保 stage 建好時至少已有一條路由；
-  # 不能列帶條件的路由 (WhatsNewRoute、ConsoleTriggerRoute、AiAgentRoute)：條件不成立時那條路由不存在，
+  # 不能列帶條件的路由 (WhatsNewRoute、AiAgentRoute)：條件不成立時那條路由不存在，
   # CloudFormation 會以「Unresolved resource dependencies」拒絕模板，cfn-lint 也會報 E3005。
   # 條件成立才建立的路由由 AutoDeploy 在它們建好後自動重新部署，不需要在這裡等待。
   ApiStage:
