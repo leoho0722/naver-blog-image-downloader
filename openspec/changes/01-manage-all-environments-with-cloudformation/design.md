@@ -120,7 +120,7 @@ API ID 與 stage 名稱只作為 `<環境>-api-gateway` 的 Outputs，不 export
 
 查證依據（AWS 文件「Tagging API Gateway resources」的支援資源清單、「Using tags to control access to API Gateway REST API resources」與 Service Authorization Reference「Amazon API Gateway Management V2」）：子資源繼承父資源標籤只記載於 REST API（V1）；HTTP API（V2）只有 Api、Stage、DomainName、VpcLink 能加標籤，路由與整合不能加標籤，文件也沒有說明會以所屬 API 的標籤授權。V2 建立 API（`apigateway:POST`）的條件鍵列有 `aws:RequestTag`，Api 與 Stage 的修改與刪除列有 `aws:ResourceTag`。`CreateIntegration` 另對應 `iam:PassRole`（只在整合帶 credentials 角色時需要，本專案的整合沒有），`CreateStage` 對應 `apigateway:POST` 與 `apigateway:PUT`。因此原設計「帶 `Environment=test` 標籤的 API Gateway 資源」對路由與整合不成立。替代方案：依測試 API ID 限定（範圍最窄，但每次重建測試 API 都要先在本機更新帳戶 stack），以及照原設計在 3.1 實測（文件未載明，實測成功也證明不了限制對其他 API 有效），都不採用。
   - 兩個執行角色都明確拒絕修改 `naver-deploy-*`、`naver-cfn-exec-*` 與權限邊界政策；兩者都具備 Lambda 拉取自己環境映像所需的 ECR 權限（`BatchGetImage`、`GetDownloadUrlForLayer`）。
-- 三個 ECR repository（正式 Python、測試 Python、測試 Go），以匯入接管；名稱寫在本 stack 的參數檔，repository policy、標籤可變性與掃描等於盤點結果；生命週期改為「保留最近 10 個發版映像」（設計值；ECR 生命週期只能依數量、時間與標籤篩選，表達不了「使用中的 digest」），回復時需要的前幾版映像因此仍在。
+- 三個 ECR repository（正式 Python、測試 Python、測試 Go），以匯入接管；名稱寫在本 stack 的參數檔，repository policy、標籤可變性與掃描等於盤點結果；生命週期改為「保留最近 10 個映像，不分標籤」（設計值；ECR 生命週期只能依數量、時間與標籤篩選，表達不了「使用中的 digest」）。正式 repository 只有 Backend CD 會推送，所以等同保留最近 10 個發版映像，回復時需要的前幾版映像因此仍在。
 
 此 stack 定義 CD 自己的權限，由本機以 `naver-prod-deployer` 部署，不由 CD 部署；匯入同樣依「正式資源以匯入方式接管」的 commit 順序（先匯入三個 ECR repository，再以下一個 commit 加入角色、邊界與輸出）。帳戶內還有其他專案的資源（`x-media-downloader`、`xmd-github-cd`、`swiftui-sharing-news-backend` 等），部署角色、執行角色與權限邊界一律以名稱前綴、參數傳入的正式資源名稱與標籤限定，不涵蓋它們。
 
@@ -145,11 +145,11 @@ Backend CD 與 Web CD 的每個 job 都以 `if` 要求：`github.event.workflow_
 ### Backend CD 改用 CloudFormation 部署
 
 `backend-cd.yml` 的 workflow 層級權限改為 `{}`，`concurrency` 設在 workflow 層級（以整個 run 為單位序列化，不取消進行中的 run；2026-12-02 架構審查第 10 項），拆成三個 job，三者都帶上一節的來源條件：
-1. `build`：權限只有 `contents: read`；checkout `head_sha`（`persist-credentials: false`）並確認在 `main`；版號檢查（`backend-v<version>` tag 已存在時 job 失敗，沿用 `CLAUDE.md` 的 Fail）；建映像（`--provenance=false --sbom=false`），以 `docker save` 存成檔案並上傳為 artifact（保存 1 天）。這個 job 沒有 AWS 權限，映像建置中的 pip 與 Playwright 安裝在 Docker 建置容器內執行。
+1. `build`：權限只有 `contents: read`；checkout `head_sha`（`persist-credentials: false`）並確認在 `main`；版號檢查（`backend-v<version>` tag 已存在時 job 失敗，沿用 `CLAUDE.md` 的 Fail；`head_sha` 的版號不等於 `origin/main` 當下宣告的版號時也失敗，`deploy` job 在部署前再比對一次，見下方 concurrency 的說明）；建映像（`--provenance=false --sbom=false`），以 `docker save` 存成檔案並上傳為 artifact（保存 1 天）。這個 job 沒有 AWS 權限，映像建置中的 pip 與 Playwright 安裝在 Docker 建置容器內執行。
 2. `deploy`：`needs: build`，`environment: production`，權限只有 `id-token: write` 與 `contents: read`；checkout `head_sha`（`persist-credentials: false`）只取模板與參數檔；下載 artifact 並 `docker load`，不執行任何套件安裝或該 commit 的腳本；以帳號 ID 組成正式部署角色 ARN，以 OIDC 取得權限（`mask-aws-account-id: true`）；以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR（同一個標籤已存在時沿用其 digest，代表同一 commit 的重跑）；`aws cloudformation deploy` 依序更新 `prod-photo-resources` 與 `prod-api-gateway`，每次傳入該 stack 的參數檔與 `PythonImageUri`（`<repository>@<digest>`），帶 `--capabilities CAPABILITY_NAMED_IAM`、`--role-arn`（正式執行角色）與 `--no-fail-on-empty-changeset`。
-3. `release`：`needs: deploy`，權限只有 `contents: write`；checkout `head_sha` 並確認在 `main`，tag 與 Release notes（`PREVIOUS_TAG..HEAD`，路徑含 `apps/backend`、兩份共用模板與其參數檔）都建在部署的 commit 上；沿用現有的本地 action。
+3. `release`：`needs: deploy`，權限只有 `contents: write`；checkout `head_sha` 並確認在 `main`（這個 job 的 checkout 刻意保留憑證，因為本地 action 要以它推送 tag；`build`、`deploy` 都是 `persist-credentials: false`），tag 與 Release notes（`PREVIOUS_TAG..HEAD`，路徑含 `apps/backend`、兩份共用模板與其參數檔）都建在部署的 commit 上；沿用現有的本地 action。
 
-workflow 層級的 `concurrency` 依審查建議另設 `queue: max` 以保留所有等待中的 run；這個屬性要在實作時以 GitHub 文件、`actionlint` 與實際執行確認。不支援時接受 GitHub 預設的「新的等待 run 取代舊的」：`main` 是線性歷史，較新的 run 部署的 commit 已包含被取代的那一個，版號未發布時仍會發布。
+workflow 層級的 `concurrency` 依審查建議另設 `queue: max` 以保留所有等待中的 run；這個屬性要在實作時以 GitHub 文件、`actionlint` 與實際執行確認。實作時沒有加 `queue: max`（GitHub 文件未明確支援），接受預設的「新的等待 run 取代舊的」。CD run 的排隊順序取決於 Backend CI 何時跑完，不一定是 commit 的先後，因此「後排隊的 run 一定較新」不成立（2026-12-02 程式碼審查）：較舊的 commit 可能在較新的版本部署後才執行，或取代較新版本的等待 run。所以 `build` 與 `deploy` 都要求 `head_sha` 的版號等於 `origin/main` 當下宣告的版號，不相等就失敗、不推送映像也不更新 stack，正式環境不會被換回舊版；較新版本的 run 若因此被取代而取消，要手動重跑它。
 
 移除 `update-function-code`、`update-function-configuration` 與「Update IAM policy」步驟，不再讀取舊的 repository secrets。
 
@@ -165,7 +165,7 @@ photo stack 成功但 API stack 失敗時，正式函式已換成新映像而沒
 CI 分工：
 - `backend-ci.yml` 的觸發路徑加入兩份共用模板、其參數檔與 `infra/contract/shared/**`，新增模板檢查 job（`contents: read`、`persist-credentials: false`）：對兩份共用模板執行 `cfn-lint` 與 `infra/contract` 的共用模板子套件，作為部署前的關卡。
 - `backend-go-ci.yml` 的觸發路徑縮為 Go 目錄、共用 fixtures、`infra/ai-parser.yaml`、`infra/api-gateway.yaml`（AI 路由字面值）、`infra/photo-resources.yaml`（Go 的一致性測試讀取其中的圖片主機清單）、AI 解析器參數檔與 `infra/contract/**`（AI 解析器子套件所在的模組），執行第 1 類檢查與 `infra/contract` 的 AI 解析器子套件。
-- 新增 `infra-ci.yml`：在 `infra/**` 或 `.github/workflows/**` 變更時觸發，執行全部模板的 `cfn-lint`、`actionlint`、帳戶模板與 workflow 結構子套件；不接任何 CD。
+- 新增 `infra-ci.yml`：在 `infra/**` 或 `.github/workflows/**` 變更時觸發，執行全部模板的 `cfn-lint`、`actionlint`，以及 `infra/contract` 的根套件（模板載入、條件求值與化簡，所有子套件的檢查都建立在它上面）、帳戶模板與 workflow 結構子套件，並對 `infra/contract` 執行 `gofmt -l` 與 `go vet`；不接任何 CD。
 
 因此任何 `infra/` 與 workflow 的變更都會被 lint，而 Backend CI 不需要編譯 Go Lambda 套件。`s3:HeadObject` 造成的動作名稱警告以受管政策資源層級的 `Metadata` 忽略；`Metadata` 只能放在資源層級，因此會忽略該資源上的這條規則，一致性測試另外確認該政策的動作清單等於盤點結果。
 
@@ -204,7 +204,7 @@ CI 分工：
 
 依 2026-12-02 架構審查第 7 項：
 - **標準回復**：部署成功但功能壞掉時，revert 有問題的 commit 並 bump patch 版號，由 Backend CD 正常部署。重跑舊的 run 會因 tag 已存在而失敗，不作為回復方式。
-- **緊急回復**：等不及 CI 時，由使用者同意後以暫時啟用的 `naver-prod-deployer`，取前一個 `backend-v*` tag 的模板與參數檔，以該版映像的 digest（ECR 保留最近 10 個發版映像）經正式執行角色 `aws cloudformation deploy`；之後仍以 revert 與 bump 讓 `main` 跟上，否則下次 CD 會再部署壞掉的版本。
+- **緊急回復**：等不及 CI 時，由使用者同意後以暫時啟用的 `naver-prod-deployer`，取前一個 `backend-v*` tag 的模板與參數檔，以該版映像的 digest（正式 ECR 保留最近 10 個映像，只有 Backend CD 會推送）經正式執行角色 `aws cloudformation deploy`；之後仍以 revert 與 bump 讓 `main` 跟上，否則下次 CD 會再部署壞掉的版本。
 - **合併後到停用長期金鑰之前**以舊 `backend-cd.yml` 回滾時，它會在 stack 外改寫函式設定與受管政策（例如蓋掉自呼叫的 `:*`）；回滾後必須執行漂移偵測，再以模板重新套用。
 
 步驟寫進 `infra/README.md`。AI 費用的緊急關閉屬 02。
@@ -279,7 +279,7 @@ PR #39（backend 1.6.0）已於 2026-12-01 合併，舊 CD 已發布 `backend-v1
 - [OIDC 設定錯誤導致 CD 無法部署] → 舊的長期金鑰保留到 OIDC 部署成功一次之後才停用；失敗時 CloudFormation 回滾，正式環境維持原狀。
 - [公開的 Actions log 洩漏識別值或測試網址] → 帳號 ID 只存為 secret 並遮蔽；測試 API ID 不經 workflow 傳遞；測試部署摘要不輸出網址；測試 stage 節流限制濫用的費用。
 - [受保護值只存在 stack 中，重建時遺失] → `infra/README.md` 列出每個受保護值與取得方式；3.1 確認沿用前值的行為。
-- [`queue: max` 不受支援] → 接受預設的取代行為（線性歷史下較新的 run 已包含舊 commit），以實作時的實際執行確認。
+- [`queue: max` 不受支援、CD 的排隊順序不等於 commit 順序] → 接受預設的取代行為，以「版號必須等於 `origin/main` 宣告的版號」擋下較舊的 commit；較新版本的 run 被取代時需要手動重跑，錯誤訊息與 `infra/README.md` 有說明。
 - [一致性測試以 YAML 標籤解析不可行] → `infra/contract` 的第一個測試先確認 `yaml.v3` Node API 能保留 CloudFormation 簡寫標籤；不可行時改以 `cfn-lint` 的 JSON 轉換或長格式內建函式撰寫模板，並寫回 design。
 - [模板或參數檔變更也需要 bump 後端版號才會部署] → 沿用既有「未 bump 就失敗」的紀律；AI 解析器模板不觸發 Backend CD。
 - [節流的設計值未經實測] → 3.1 以端到端驗收確認不影響單人測試，必要時調整後記錄實際值。

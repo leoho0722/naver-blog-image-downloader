@@ -50,8 +50,9 @@ var infraCIKnownTemplates = []string{
 	"infra/photo-resources.yaml",
 }
 
-// infraCIContractPackages 是 Infra CI 的 go test 必須執行的子套件，不多也不少。
-var infraCIContractPackages = []string{"./account", "./workflows"}
+// infraCIContractPackages 是 Infra CI 的 go test 必須執行的套件，不多也不少：
+// "." 是 infra/contract 的根套件 (模板載入、條件求值與 !If 化簡)，另外兩個是帳戶模板與 workflow 結構的子套件。
+var infraCIContractPackages = []string{".", "./account", "./workflows"}
 
 // infraCIReadOnly 是只有讀取權限的設定，workflow 層級與 job 層級的 permissions 都只能是這一組。
 var infraCIReadOnly = map[string]string{"contents": "read"}
@@ -337,7 +338,7 @@ func TestInfraCIActionlintJob(t *testing.T) {
 	}
 }
 
-// TestInfraCIContractTestsJob 確認 Infra CI 在 infra/contract 以 -race 執行 go test，測試的套件正好是 ./account 與 ./workflows，
+// TestInfraCIContractTestsJob 確認 Infra CI 在 infra/contract 以 -race 執行 go test，測試的套件正好是根套件 (.) 與 ./account、./workflows，
 // Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前。
 func TestInfraCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
@@ -378,14 +379,83 @@ func TestInfraCIContractTestsJob(t *testing.T) {
 	if !slices.Contains(command, "-race") {
 		t.Errorf("go test 必須加上 -race，實際的指令是 %q", command)
 	}
+	// go test 的參數除了選項 (以 - 開頭) 之外都是套件；這個 job 只用沒有值的選項 (-race)，所以不會把選項的值誤當成套件
 	var packages []string
-	for _, token := range command {
-		if strings.HasPrefix(token, "./") {
+	for _, token := range command[2:] {
+		if !strings.HasPrefix(token, "-") {
 			packages = append(packages, token)
 		}
 	}
 	if want := slices.Sorted(slices.Values(infraCIContractPackages)); !slices.Equal(slices.Sorted(slices.Values(packages)), want) {
 		t.Errorf("go test 必須剛好測試 %q，實際是 %q", infraCIContractPackages, packages)
+	}
+}
+
+// TestInfraCIContractFormatAndVet 確認 Infra CI 執行 go test 的 job 也在 infra/contract 檢查格式與靜態寫法：
+// gofmt -l . 有輸出就失敗 (列出檔案後 exit 1)，go vet ./... 檢查整個模組，兩者都在安裝 Go 之後執行。
+// 沒有這兩項，根套件與各子套件的格式問題與可疑寫法不會被任何 CI 發現。
+func TestInfraCIContractFormatAndVet(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	testJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "go", "test")
+	if len(testJobs) != 1 {
+		t.Fatalf("Infra CI 必須剛好有一個 job 執行 go test，實際有 %d 個", len(testJobs))
+	}
+	job := testJobs[0]
+
+	setupGo, ok := findStep(job.Steps, func(step stepView) bool {
+		return strings.HasPrefix(step.Uses, "actions/setup-go@")
+	})
+	if !ok {
+		t.Fatalf("job %s 必須以 actions/setup-go 安裝 Go", job.Name)
+	}
+
+	// gofmt 的輸出以 "$(gofmt -l .)" 收集，引號內的指令不會被切開，所以直接比對這段文字
+	gofmtStep, ok := findStep(job.Steps, func(step stepView) bool {
+		return strings.Contains(step.Run, "gofmt -l .")
+	})
+	if !ok {
+		t.Fatalf("job %s 必須以 gofmt -l . 檢查格式", job.Name)
+	}
+	if setupGo.Index >= gofmtStep.Index {
+		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 gofmt (第 %d 個步驟)", setupGo.Index+1, gofmtStep.Index+1)
+	}
+	if gofmtStep.WorkingDirectory != infraCIContractDirectory {
+		t.Errorf("gofmt 必須在 %s 目錄執行，實際是 %q", infraCIContractDirectory, gofmtStep.WorkingDirectory)
+	}
+	emptyChecks := findCommands(gofmtStep.Run, "[", "-n", "$unformatted", "]")
+	if len(emptyChecks) != 1 {
+		t.Errorf("gofmt 步驟必須剛好以 [ -n \"$unformatted\" ] 判斷有沒有未格式化的檔案，實際有 %d 個這樣的判斷", len(emptyChecks))
+	}
+	if checkIndex, exitIndex := commandIndex(gofmtStep.Run, "[", "-n", "$unformatted", "]"), commandIndex(gofmtStep.Run, "exit", "1"); checkIndex < 0 || exitIndex < checkIndex {
+		t.Errorf("gofmt 有輸出時步驟必須 exit 1 (判斷位置 %d，exit 位置 %d)", checkIndex, exitIndex)
+	}
+	if commandIndex(gofmtStep.Run, "true") >= 0 || commandIndex(gofmtStep.Run, ":") >= 0 {
+		t.Errorf("gofmt 步驟不能以 || true 之類的寫法放行")
+	}
+	if !slices.ContainsFunc(findCommands(gofmtStep.Run, "echo"), func(command []string) bool {
+		return slices.ContainsFunc(command, func(token string) bool { return strings.HasPrefix(token, "::error::") })
+	}) {
+		t.Errorf("gofmt 失敗時必須以 ::error:: 說明原因與修正方式")
+	}
+
+	vetStep, ok := findStep(job.Steps, func(step stepView) bool {
+		return len(findCommands(step.Run, "go", "vet")) > 0
+	})
+	if !ok {
+		t.Fatalf("job %s 必須執行 go vet", job.Name)
+	}
+	if setupGo.Index >= vetStep.Index {
+		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go vet (第 %d 個步驟)", setupGo.Index+1, vetStep.Index+1)
+	}
+	if vetStep.WorkingDirectory != infraCIContractDirectory {
+		t.Errorf("go vet 必須在 %s 目錄執行，實際是 %q", infraCIContractDirectory, vetStep.WorkingDirectory)
+	}
+	vetCommands := findCommands(vetStep.Run, "go", "vet")
+	if len(vetCommands) != 1 || !slices.Equal(vetCommands[0], []string{"go", "vet", "./..."}) {
+		t.Errorf("go vet 必須剛好執行一次 go vet ./... (涵蓋整個模組)，實際是 %q", vetCommands)
+	}
+	if vetStep.ContinueOnError != "" || gofmtStep.ContinueOnError != "" {
+		t.Errorf("gofmt 與 go vet 步驟不能設 continue-on-error：檢查失敗時 job 必須失敗")
 	}
 }
 

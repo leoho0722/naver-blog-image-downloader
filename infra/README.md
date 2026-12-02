@@ -227,9 +227,9 @@ aws sts get-caller-identity
 | workflow | 何時執行 | 做什麼 | AWS 權限 |
 | --- | --- | --- | --- |
 | Backend CI（`backend-ci.yml`） | `apps/backend/**`、兩份共用模板、四個共用參數檔或 `infra/contract/shared/**` 變動 | Ruff、Python 單元測試、共用模板的 `cfn-lint` 與 `infra/contract` 的 `shared` 子套件 | 無 |
-| Backend CD（`backend-cd.yml`） | Backend CI 成功後（`workflow_run`） | 建置映像、部署兩個正式 stack、建立 tag 與 Release | 只有 `deploy` job 有 |
+| Backend CD（`backend-cd.yml`） | Backend CI 成功後（`workflow_run`） | 版號檢查（要部署的版號必須是 `main` 目前宣告的版號）、建置映像、部署兩個正式 stack、建立 tag 與 Release | 只有 `deploy` job 有 |
 | Backend Go CI（`backend-go-ci.yml`） | `apps/backend-go/**`、共用 fixtures、`infra/ai-parser.yaml`、兩份共用模板、AI 解析器參數檔或 `infra/contract/**` 變動 | Go 格式、`go vet`、測試，以及 `infra/contract` 的 `aiparser` 子套件 | 無 |
-| Infra CI（`infra-ci.yml`） | `infra/**` 或 `.github/workflows/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、`infra/contract` 的 `account` 與 `workflows` 子套件（只檢查、不部署） | 無 |
+| Infra CI（`infra-ci.yml`） | `infra/**` 或 `.github/workflows/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、`infra/contract` 的 `gofmt` 與 `go vet`，以及它的根套件、`account` 與 `workflows` 子套件的測試（只檢查、不部署） | 無 |
 | Deploy Test（`deploy-test.yml`） | 只能手動觸發（`workflow_dispatch`） | 建置 Go 與 Python 映像、更新三個測試 stack | 只有 `deploy` job 有 |
 | Web CD（`web-cd.yml`） | Web CI 成功後（`workflow_run`） | 版號檢查、建立 tag 與 Release（不部署） | 無 |
 
@@ -248,10 +248,10 @@ checkout `head_sha` 之後，還要用 `git merge-base --is-ancestor` 確認該 
 
 ### Backend CD：用 CloudFormation 部署正式環境
 
-workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在 workflow 層級、不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。同一時間只有一個執行中與一個等待中的 run，較新的等待 run 會取代較舊的；`main` 是線性歷史，較新的 run 部署的 commit 已包含被取代的那一個。三個 job，權限逐層縮小：
+workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在 workflow 層級、不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。同一時間只有一個執行中與一個等待中的 run，較新的等待 run 會取代較舊的。**排隊順序取決於 Backend CI 跑完的先後，不是 commit 的先後**，所以被取代或排在後面的 run，部署的不一定是較新的 commit；因此 `build` 與 `deploy` 都會比對「這次要部署的版號」與「`main` 目前宣告的版號」，不相等就失敗，不會把正式環境換回較舊的版本（見下方失敗時的處理）。三個 job，權限逐層縮小：
 
-1. **build**（只有 `contents: read`，沒有任何 AWS 權限）：checkout `head_sha`（不保存憑證）；讀取 `apps/backend/pyproject.toml` 的版號，`backend-v<version>` tag 已存在就失敗；建置映像（關閉 provenance 與 SBOM，Lambda 不接受 manifest list）並存成 artifact（保存 1 天）。映像裡的 pip 與 Playwright 安裝都在 Docker 建置容器內執行。
-2. **deploy**（`environment: production`、`id-token: write`、`contents: read`，唯一能申請 OIDC token 的 job）：載入映像，以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR（同一個標籤已存在時沿用它的 digest，代表同一個 commit 重跑）；再以映像 digest、參數檔、`CAPABILITY_NAMED_IAM` 與正式執行角色，依序更新 `prod-photo-resources`、`prod-api-gateway`，兩次都帶 `--no-fail-on-empty-changeset`。**這個 job 不執行套件安裝，也不執行該 commit 的腳本**（checkout 只為了取得模板與參數檔）。
+1. **build**（只有 `contents: read`，沒有任何 AWS 權限）：checkout `head_sha`（不保存憑證）；讀取 `apps/backend/pyproject.toml` 的版號，再以同樣的方式讀出 `origin/main` 上的版號，兩者不相等就失敗（不推送映像、不更新 stack）；`backend-v<version>` tag 已存在也失敗；建置映像（關閉 provenance 與 SBOM，Lambda 不接受 manifest list）並存成 artifact（保存 1 天）。映像裡的 pip 與 Playwright 安裝都在 Docker 建置容器內執行。
+2. **deploy**（`environment: production`、`id-token: write`、`contents: read`，唯一能申請 OIDC token 的 job）：載入映像後、取得 AWS 憑證之前，重新取得 `origin/main` 再比對一次版號（縮小 `build` 到部署之間 `main` 又前進的時間窗；這個 job 不執行任何語言環境，所以改以 `sed` 讀 `[project]` 區段的 `version`），不相等就失敗，不推送映像也不更新任何 stack；接著以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR（同一個標籤已存在時沿用它的 digest，代表同一個 commit 重跑）；再以映像 digest、參數檔、`CAPABILITY_NAMED_IAM` 與正式執行角色，依序更新 `prod-photo-resources`、`prod-api-gateway`，兩次都帶 `--no-fail-on-empty-changeset`。**這個 job 不執行套件安裝，也不執行該 commit 的腳本**（checkout 只為了取得模板與參數檔）。
 3. **release**（只有 `contents: write`）：兩個 stack 都成功才執行；在已部署的那個 commit 上建立 tag 與 Release，Release notes 涵蓋 `apps/backend`、兩份共用模板與四個參數檔的變動。
 
 失敗時：
@@ -260,6 +260,8 @@ workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在 workfl
 - `prod-photo-resources` 成功但 `prod-api-gateway` 失敗時，正式函式已換成新映像、但沒有 tag。在 GitHub 的 run 頁面選「Re-run failed jobs」（或重跑整個 run）即可補完：映像標籤已存在而沿用 digest、photo stack 變更集為空、API stack 重試。
 - 同一個版號、不同 commit 的部署（例如第一次部署失敗、修正後沒有 bump 版號）會推送新標籤與新映像，不會沿用修正前的映像。
 - **模板或參數檔的變更和程式變更一樣，要 bump 後端版號才會部署**；`infra/ai-parser.yaml` 的變更不觸發 Backend CD，也不部署 Python 的正式 stack。
+- **版號不是 `main` 目前宣告的版號時失敗**：例如先後合併 `1.6.2` 與 `1.6.3` 兩個 commit，若 `1.6.3` 的 Backend CI 先跑完並完成部署，`1.6.2` 的 run 之後才輪到時會在版號檢查失敗，不會把正式環境換回 `1.6.2`。這時什麼都不用做；`1.6.2` 的變更已包含在 `1.6.3` 的 commit 裡，但不會有 `backend-v1.6.2` 的 tag 與 Release。
+- **較新版號的 CD run 若被取消，要重跑它**：兩個 run 排隊時，若較舊版號的 run 取代了較新版號的等待 run，較新版號的 run 會被取消，而較舊版號的 run 又會因版號不符而失敗，結果沒有任何 run 部署 `main` 目前宣告的版號。到 GitHub Actions 找到被取消的那個 run（版號是 `main` 目前宣告的那個），選「Re-run all jobs」即可。
 - 重跑舊的 run 會因為 tag 已存在而失敗，所以**不能當成回復方式**。
 
 ### Deploy Test：手動觸發的測試環境部署
@@ -288,10 +290,11 @@ gh run watch
 
 | 子套件 | 檢查內容 | 由誰執行 |
 | --- | --- | --- |
+| `infra/contract`（根套件） | 各子套件共用的載入與求值工具本身：模板與參數檔的載入（保留 `!Ref`、`!If` 等簡寫標籤，拒絕未知標籤、重複的鍵、錨點與合併鍵）、條件求值、依參數化簡 `!If` 與資源求值、內建函式簡寫的辨識、workflow 載入、repo 路徑；這些工具出錯會讓所有子套件的檢查失真，所以也要執行測試 | Infra CI |
 | `infra/contract/shared` | 兩份共用模板：不含 Go 資源、AI 路由資源只在 `AiParserEnabled` 時建立、路由與整合都掛在同一份模板的 API、刪除政策分類、自呼叫權限、export 名稱、權限邊界條件、正式環境沒有公開入口（Function URL、`ANY` 路由、principal 為 `*` 的呼叫權限）、參數檔不含帳號 ID | Backend CI 的模板檢查 job |
 | `infra/contract/aiparser` | AI 解析器模板：Go 角色只對單一 secret 授權、刪除政策分類、export 名稱、權限邊界、環境變數與固定值 | Backend Go CI |
 | `infra/contract/account` | 帳戶模板：信任條件（含沒有 OIDC provider 資源、provider ARN 由 `AWS::AccountId` 組成、只接受不可變格式的 `sub`）、權限範圍、沒有 `DeleteStack`、`infra/*.yaml` 與 `infra/params/*.json` 都不含 12 位數帳號 ID 或含帳號 ID 的 ARN | Infra CI |
-| `infra/contract/workflows` | workflow 的結構：觸發條件、來源條件、權限分配、`needs`、environment、concurrency、映像標籤格式、每次部署都傳入參數檔、測試 API ID 不出現在 `env:` 與步驟輸出 | Infra CI |
+| `infra/contract/workflows` | workflow 的結構：觸發條件、來源條件、權限分配、`needs`、environment、concurrency、映像標籤格式、Backend CD 的 `build` 與 `deploy` 都比對 `origin/main` 的版號、每次部署都傳入參數檔、測試 API ID 不出現在 `env:` 與步驟輸出 | Infra CI |
 | `apps/backend-go/infra_contract_test.go` | 只核對 Go 常數與模板字面值：AI 路由路徑、模型名稱規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN`、圖片主機清單 | Backend Go CI |
 
 本機執行：
@@ -299,6 +302,9 @@ gh run watch
 ```bash
 # 一致性測試
 (cd infra/contract && go test -race ./...)
+
+# 格式與靜態檢查：Infra CI 對 infra/contract 整個模組執行，gofmt 有輸出就代表要修正
+(cd infra/contract && gofmt -l . && go vet ./...)
 
 # 模板檢查：CI 固定使用 cfn-lint 1.61.0
 uvx cfn-lint@1.61.0 infra/*.yaml
@@ -815,6 +821,7 @@ rm -rf "$WORK_DIR"
 - [ ] 正式 API 的提交、狀態查詢、打包與 `/api/whatsNew` 都正常。
 - [ ] 兩個正式 stack 的漂移偵測沒有差異。
 - [ ] 若 `prod-photo-resources` 成功而 `prod-api-gateway` 失敗，重跑同一個 run（見「CI／CD 與一致性檢查」）。
+- [ ] 短時間內連續合併了多個 bump 版號的 PR 時，確認 `main` 目前宣告的版號那一個 Backend CD run 有成功部署；若它被取消，重跑它（見「CI／CD 與一致性檢查」）。
 
 ## 災難復原
 

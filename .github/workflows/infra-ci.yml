@@ -1,6 +1,6 @@
 name: Infra CI
 
-# 檢查基礎設施的檔案：infra/ 底下的 CloudFormation 模板、帳戶基礎 stack 的測試，以及 .github/workflows/ 底下的 workflow 檔。
+# 檢查基礎設施的檔案：infra/ 底下的 CloudFormation 模板、infra/contract 的格式與靜態檢查、根套件與帳戶基礎 stack 的測試，以及 .github/workflows/ 底下的 workflow 檔。
 # 這個 workflow 只檢查、不部署；任何部署流程 (CD) 都不會以 workflow_run 監聽它，所以它的結果不會觸發部署。
 on:
   push:
@@ -93,7 +93,23 @@ jobs:
           go-version-file: infra/contract/go.mod
           cache-dependency-path: infra/contract/go.sum
 
-      # 只跑帳戶模板與 workflow 結構的子套件；AI 解析器的子套件由 Backend Go CI 執行，共用模板的子套件由 Backend CI 執行
-      - name: Run account and workflow contract tests
+      # 格式與靜態檢查涵蓋整個 infra/contract 模組（根套件與所有子套件），不分哪個 CI 負責執行測試
+      - name: Check gofmt
         working-directory: infra/contract
-        run: go test -race ./account ./workflows
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "$unformatted"
+            echo "::error::以上 Go 檔案的格式不符合 gofmt，請在 infra/contract 執行 gofmt -w . 後重新提交"
+            exit 1
+          fi
+
+      - name: Go vet
+        working-directory: infra/contract
+        run: go vet ./...
+
+      # 跑根套件（模板載入、條件求值與 !If 化簡）、帳戶模板與 workflow 結構的子套件；
+      # AI 解析器的子套件由 Backend Go CI 執行，共用模板的子套件由 Backend CI 執行
+      - name: Run root, account and workflow contract tests
+        working-directory: infra/contract
+        run: go test -race . ./account ./workflows

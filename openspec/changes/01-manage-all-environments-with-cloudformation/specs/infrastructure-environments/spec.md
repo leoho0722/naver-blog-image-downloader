@@ -140,7 +140,7 @@ Every workflow that deploys to production or creates a release tag, including th
 
 ### Requirement: Backend CD deploys production through CloudFormation
 
-When Backend CI succeeds for a push to `main` and the backend version has no release tag, the Backend CD workflow SHALL check out the commit that Backend CI verified, build the Python image, push it to the production ECR repository with a tag that contains the version and the commit, and update the production photo resources stack with the pushed image digest, then update the production API Gateway stack, passing each stack's parameter file from that commit. When the backend version already has a release tag, the workflow SHALL fail without pushing an image or updating a stack. An existing image tag SHALL be reused only when it was built from the same commit. Runs of the Backend CD workflow SHALL be serialized as whole runs. The function memory, timeout, and environment variables and the execution role's policies SHALL come from the templates and SHALL NOT be changed by workflow commands. The workflow SHALL create the release tag on the deployed commit only after both stack updates succeed. Changes to the shared templates or their parameter files SHALL trigger Backend CI, which SHALL lint the shared templates and run their contract checks before deployment; any change under `infra/` or `.github/workflows/` SHALL trigger an infrastructure check that lints every template and workflow and is not connected to any deployment; changes to the AI parser template SHALL NOT trigger Backend CI.
+When Backend CI succeeds for a push to `main` and the backend version has no release tag, the Backend CD workflow SHALL check out the commit that Backend CI verified, build the Python image, push it to the production ECR repository with a tag that contains the version and the commit, and update the production photo resources stack with the pushed image digest, then update the production API Gateway stack, passing each stack's parameter file from that commit. When the backend version already has a release tag, the workflow SHALL fail without pushing an image or updating a stack. When the backend version of the verified commit differs from the version declared on the latest `main`, both the build and the deployment SHALL fail without pushing an image or updating a stack. An existing image tag SHALL be reused only when it was built from the same commit. Runs of the Backend CD workflow SHALL be serialized as whole runs. The function memory, timeout, and environment variables and the execution role's policies SHALL come from the templates and SHALL NOT be changed by workflow commands. The workflow SHALL create the release tag on the deployed commit only after both stack updates succeed. Changes to the shared templates or their parameter files SHALL trigger Backend CI, which SHALL lint the shared templates and run their contract checks before deployment; any change under `infra/` or `.github/workflows/` SHALL trigger an infrastructure check that lints every template and workflow and is not connected to any deployment; changes to the AI parser template SHALL NOT trigger Backend CI.
 
 #### Scenario: Release a new backend version
 
@@ -169,6 +169,12 @@ When Backend CI succeeds for a push to `main` and the backend version has no rel
 
 - **WHEN** a commit that changes only the AI parser template is merged to `main`
 - **THEN** Backend CI does not run, Backend CD does not deploy, and the infrastructure check lints the template
+
+#### Scenario: Do not deploy an outdated commit
+
+- **GIVEN** a commit with version `1.6.2` and a later commit with version `1.6.3` are merged to `main` in that order
+- **WHEN** Backend CI for the `1.6.2` commit finishes after the `1.6.3` commit is on `main`
+- **THEN** Backend CD for the `1.6.2` commit fails, pushes no image, updates no stack, and creates no tag
 
 #### Scenario: Fail on an unchanged backend version
 

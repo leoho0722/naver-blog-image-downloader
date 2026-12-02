@@ -38,6 +38,10 @@ const (
 	backendPushStepID = "push_image"
 	// backendImageParameter 是共用 photo-resources 模板接收映像位置的參數名稱，不在參數檔裡，部署時另外傳入。
 	backendImageParameter = "PythonImageUri"
+	// backendPyprojectOnMain 是 origin/main 上後端版號檔的位置，git show 的參數寫法是 <ref>:<路徑>。
+	backendPyprojectOnMain = "origin/main:apps/backend/pyproject.toml"
+	// backendVersionOutput 是 deploy job 取得這次要部署的版號的運算式，版號由 build job 輸出。
+	backendVersionOutput = "${{ needs.build.outputs.version }}"
 )
 
 // backendCDJobs 是 Backend CD 依序擁有的三個 job，不多也不少。
@@ -614,6 +618,142 @@ func TestBackendCDFailsWhenReleaseTagExists(t *testing.T) {
 	if continueOnError, has := textAt(mustJob(t, workflow, "build"), "continue-on-error"); has {
 		t.Errorf("build job 設了 continue-on-error (%s)：tag 已存在時 job 必須失敗", continueOnError)
 	}
+}
+
+// mainVersionGuard 回傳 job 裡比對 origin/main 版號的步驟，也就是以 git show 讀出 origin/main 上後端版號檔的那個步驟；
+// 找不到時讓測試立刻失敗。步驟必須排在 checkout 與確認 main 兩個步驟之後 (第 3 個以後)，才讀得到已取得的 origin/main。
+func mainVersionGuard(t *testing.T, jobName string, steps []stepView) stepView {
+	t.Helper()
+	guard, ok := findStep(steps, func(step stepView) bool {
+		return len(findCommands(step.Run, "git", "show", backendPyprojectOnMain)) > 0
+	})
+	if !ok {
+		t.Fatalf("job %s 必須有步驟以 git show %s 讀出 main 目前宣告的版號", jobName, backendPyprojectOnMain)
+	}
+	if guard.Index < 2 {
+		t.Errorf("job %s 比對 main 版號的步驟 (第 %d 個) 必須在 checkout 與確認 main 兩個步驟之後", jobName, guard.Index+1)
+	}
+	return guard
+}
+
+// requireVersionMismatchFails 確認比對步驟在「這次的版號 $VERSION 不等於 main 的版號 $MAIN_VERSION」時會失敗：
+// 先讀出 main 的版號再比對，比對失敗的區塊 (到下一個 fi 之前) 先以 ::error:: 說明原因再 exit 1，
+// 沒有 || true 之類的放行寫法，步驟也沒有設 continue-on-error。
+func requireVersionMismatchFails(t *testing.T, jobName string, guard stepView) {
+	t.Helper()
+	compare := []string{"[", "$VERSION", "!=", "$MAIN_VERSION", "]"}
+	if found := findCommands(guard.Run, compare...); len(found) != 1 {
+		t.Fatalf("job %s 的比對步驟必須剛好有一個 [ \"$VERSION\" != \"$MAIN_VERSION\" ] 判斷，實際有 %d 個", jobName, len(found))
+	}
+	if showIndex, compareIndex := commandIndex(guard.Run, "git", "show", backendPyprojectOnMain), commandIndex(guard.Run, compare...); showIndex < 0 || showIndex > compareIndex {
+		t.Errorf("job %s 必須先讀出 main 的版號 (git show 位置 %d) 再比對 (比對位置 %d)", jobName, showIndex, compareIndex)
+	}
+
+	// 比對的那一行之後、下一個 fi 之前，必須有 ::error:: 的說明與 exit 1，也就是版號不符時步驟失敗
+	lines := strings.Split(guard.Run, "\n")
+	compareLine := -1
+	for i, line := range lines {
+		if strings.Contains(line, `"$VERSION" != "$MAIN_VERSION"`) {
+			compareLine = i
+			break
+		}
+	}
+	if compareLine < 0 {
+		t.Fatalf("job %s 的比對步驟沒有 \"$VERSION\" != \"$MAIN_VERSION\" 的判斷行", jobName)
+	}
+	explains, exits := false, false
+	for _, line := range lines[compareLine+1:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "fi" {
+			break
+		}
+		if strings.HasPrefix(trimmed, `echo "::error::`) {
+			explains = true
+		}
+		if trimmed == "exit 1" {
+			exits = true
+		}
+	}
+	if !explains || !exits {
+		t.Errorf("job %s 版號不符時必須以 ::error:: 說明原因並 exit 1 (有說明：%v，有 exit 1：%v)", jobName, explains, exits)
+	}
+	if commandIndex(guard.Run, "true") >= 0 || commandIndex(guard.Run, ":") >= 0 {
+		t.Errorf("job %s 的比對步驟不能以 || true 之類的寫法放行", jobName)
+	}
+	if guard.ContinueOnError != "" {
+		t.Errorf("job %s 的比對步驟設了 continue-on-error (%s)：版號不符時 job 必須失敗", jobName, guard.ContinueOnError)
+	}
+}
+
+// spectra-scenario: infrastructure-environments / Do not deploy an outdated commit
+//
+// TestBackendCDRejectsVersionNotDeclaredOnMain 確認 build 與 deploy 兩個 job 都比對「這次要部署的版號」與「origin/main 目前宣告的版號」，
+// 不相等就失敗 (不推送映像、不更新 stack、不建立 tag)：CD run 的排隊順序取決於 Backend CI 跑完的先後而不是 commit 的先後，
+// 較舊版號的 commit 可能在較新版號部署完成之後才輪到，沒有這項比對會把正式環境換回舊版。
+// build 的比對在建置映像之前，讀版號的方式與讀這次 commit 版號的方式相同 (python3 tomllib)；
+// deploy 的比對重新 fetch main，並且排在取得 AWS 憑證之前 (縮小 build 與部署之間 main 又前進的時間窗，失敗時不推送映像也不更新 stack)。
+func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
+	_, steps := loadBackendCD(t)
+
+	t.Run("build", func(t *testing.T) {
+		guard := mainVersionGuard(t, "build", steps["build"])
+		requireVersionMismatchFails(t, "build", guard)
+
+		// 這次 commit 的版號 (VERSION=) 要先取得才能比對
+		if assignIndex, compareIndex := commandIndex(guard.Run, "VERSION="), commandIndex(guard.Run, "[", "$VERSION", "!=", "$MAIN_VERSION", "]"); assignIndex < 0 || assignIndex > compareIndex {
+			t.Errorf("build job 必須先取得這次 commit 的版號 (VERSION= 位置 %d) 再比對 (比對位置 %d)", assignIndex, compareIndex)
+		}
+		// 讀 main 版號與讀這次 commit 版號的解析方式相同：兩個 python3 指令都以 tomllib 讀 ['project']['version']
+		pythons := findCommands(guard.Run, "python3")
+		if len(pythons) != 2 {
+			t.Errorf("build job 的版號步驟必須剛好有兩個 python3 指令 (這次 commit 與 main 各一個)，實際有 %d 個", len(pythons))
+		}
+		for _, command := range pythons {
+			if !slices.ContainsFunc(command, func(token string) bool {
+				return strings.Contains(token, "tomllib") && strings.Contains(token, "['project']['version']")
+			}) {
+				t.Errorf("build job 必須以 tomllib 讀出 ['project']['version']，實際的指令是 %q", command)
+			}
+		}
+
+		// 比對必須在建置映像之前；build 失敗時 deploy 不會執行，所以也不會推送映像
+		buildStep, ok := findStep(steps["build"], func(step stepView) bool {
+			return len(findCommands(step.Run, "docker", "build")) > 0
+		})
+		if !ok || guard.Index >= buildStep.Index {
+			t.Errorf("build job 比對 main 版號的步驟 (第 %d 個) 必須在 docker build 之前", guard.Index+1)
+		}
+	})
+
+	t.Run("deploy", func(t *testing.T) {
+		guard := mainVersionGuard(t, "deploy", steps["deploy"])
+		requireVersionMismatchFails(t, "deploy", guard)
+
+		if guard.Env["VERSION"] != backendVersionOutput {
+			t.Errorf("deploy job 比對步驟的 VERSION 必須取自 build job 的輸出 %s，實際是 %q", backendVersionOutput, guard.Env["VERSION"])
+		}
+		// main 在 build 之後可能又前進了，所以同一個步驟裡要重新 fetch origin 的 main，再讀版號
+		fetches := findCommands(guard.Run, "git", "fetch")
+		if len(fetches) != 1 || !slices.Contains(fetches[0], "origin") || !slices.ContainsFunc(fetches[0], func(token string) bool {
+			return strings.Contains(token, "refs/heads/main")
+		}) {
+			t.Errorf("deploy job 比對步驟必須先以 git fetch 重新取得 origin 的 main，實際的 git fetch 指令是 %q", fetches)
+		}
+		if fetchIndex, showIndex := commandIndex(guard.Run, "git", "fetch"), commandIndex(guard.Run, "git", "show"); fetchIndex < 0 || fetchIndex > showIndex {
+			t.Errorf("deploy job 必須先 git fetch (位置 %d) 再 git show (位置 %d)", fetchIndex, showIndex)
+		}
+
+		// 比對必須在取得 AWS 憑證之前：失敗時不推送映像，也不更新任何 stack
+		credentials, ok := findStep(steps["deploy"], func(step stepView) bool {
+			return strings.HasPrefix(step.Uses, "aws-actions/configure-aws-credentials@")
+		})
+		if !ok {
+			t.Fatalf("deploy job 沒有 aws-actions/configure-aws-credentials，無法確認比對步驟的位置")
+		}
+		if guard.Index >= credentials.Index {
+			t.Errorf("deploy job 比對 main 版號的步驟 (第 %d 個) 必須在取得 AWS 憑證 (第 %d 個步驟) 之前", guard.Index+1, credentials.Index+1)
+		}
+	})
 }
 
 // spectra-scenario: infrastructure-environments / Release a new backend version

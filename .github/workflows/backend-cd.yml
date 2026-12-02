@@ -21,7 +21,10 @@ permissions: {}
 
 # 以整個 run 為單位序列化，不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。
 # 同一個 group 同時只有一個執行中與一個等待中的 run：較新的等待 run 會取代較舊的等待 run。
-# main 是線性歷史，較新的 run 部署的 commit 已包含被取代的那一個，版號未發布時仍會發布。
+# run 的排隊順序取決於 Backend CI 跑完的先後，不是 commit 的先後，所以被取代或排在後面的 run，部署的不一定是較新的 commit。
+# 因此 build 與 deploy 都會比對「這次要部署的版號」和「main 目前宣告的版號」：
+# 不是 main 目前宣告的版號就失敗，不會把正式環境換回較舊的版本。
+# 副作用：如果 main 目前宣告的版號對應的 run 剛好被取代而取消，沒有任何 run 會部署它，要到 Actions 頁面重跑那個 run。
 concurrency:
   group: backend-cd
   cancel-in-progress: false
@@ -77,12 +80,27 @@ jobs:
         env:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
+          set -euo pipefail
           # 使用 Python tomllib 解析 pyproject.toml（ubuntu-latest 內建 Python 3.11+）
           VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('apps/backend/pyproject.toml','rb'))['project']['version'])")
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::apps/backend/pyproject.toml 的 version 必須是 X.Y.Z 三段版號，目前是「${VERSION}」"
             exit 1
           fi
+
+          # 這次要部署的版號必須就是 main 目前宣告的版號，否則較舊的 commit 可能在較新的版本部署完成之後才輪到，
+          # 把正式環境換回舊版。origin/main 是上一個步驟剛取得的；解析方式和上面取得 VERSION 的方式相同。
+          # 這個檢查在推送映像之前（推送映像是 deploy job 的事，build 失敗時 deploy 不會執行）。
+          MAIN_VERSION=$(git show origin/main:apps/backend/pyproject.toml | python3 -c "import sys, tomllib; print(tomllib.load(sys.stdin.buffer)['project']['version'])")
+          if ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::origin/main 的 apps/backend/pyproject.toml 的 version 必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
+            exit 1
+          fi
+          if [ "$VERSION" != "$MAIN_VERSION" ]; then
+            echo "::error::這次 commit 的版號 ${VERSION} 不是 main 目前宣告的版號 ${MAIN_VERSION}：main 上已宣告較新的版號，不能把較舊的 commit 部署到正式環境。這次不會推送映像，也不會更新任何 stack。若版號 ${MAIN_VERSION} 的 CD run 因為被取代而取消，請到 Actions 頁面重跑那個 run"
+            exit 1
+          fi
+
           TAG="backend-v${VERSION}"
           # 映像標籤：版號加上 commit 前 12 碼。同一版號的不同 commit 會得到不同標籤，不會互相覆蓋
           IMAGE_TAG="${VERSION}-${HEAD_SHA:0:12}"
@@ -192,6 +210,25 @@ jobs:
           # 確認載入的就是 build 這次建好的那個標籤
           docker image inspect "${IMAGE_NAME}:${IMAGE_TAG}" > /dev/null
 
+      - name: Verify version is still declared on main
+        env:
+          # 這次要部署的版號，來自 build job（build 已確認它是三段版號）
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          # 重新取得 main，才看得到 build 之後的新提交；checkout 沒有保存憑證，公開 repo 仍可匿名 fetch，取不到時步驟失敗
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          MAIN_VERSION=$(git show origin/main:apps/backend/pyproject.toml | sed -n '/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}')
+          if ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::origin/main 的 apps/backend/pyproject.toml 的 version 必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
+            exit 1
+          fi
+          if [ "$VERSION" != "$MAIN_VERSION" ]; then
+            echo "::error::這次 commit 的版號 ${VERSION} 不是 main 目前宣告的版號 ${MAIN_VERSION}：main 上已宣告較新的版號，不能把較舊的 commit 部署到正式環境。這次不會推送映像，也不會更新任何 stack。若版號 ${MAIN_VERSION} 的 CD run 因為被取代而取消，請到 Actions 頁面重跑那個 run"
+            exit 1
+          fi
+          echo "版號 ${VERSION} 就是 main 目前宣告的版號"
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v5
         with:
@@ -248,6 +285,10 @@ jobs:
             echo "- digest：\`${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # 更新任何 stack 之前的最後一道確認：build 的檢查到現在可能已過了好幾分鐘（建置映像、等待部署），
+      # main 這段時間可能又宣告了較新的版號。不是 main 目前宣告的版號就失敗，不更新任何 stack。
+      # 這個 job 不執行任何語言環境（Python 等），所以不用 tomllib，改以 sed 只讀 [project] 區段的 version；
+      # 讀不到合法的 X.Y.Z 時一樣失敗，不會放行。
       - name: Update production photo resources stack
         env:
           # 以 digest 指定映像：標籤可以被改指到別的映像，digest 不行
