@@ -1,0 +1,329 @@
+name: Deploy Test
+
+# 測試環境部署：只能由人手動觸發，把指定分支或 commit 的映像部署到測試環境。合併到 main 不會部署測試環境。
+#
+# 操作方式：在 main 上手動執行這個 workflow，輸入要部署的分支、tag 或 commit。
+# 映像由輸入的 commit 建置，但 CloudFormation 模板與參數檔一律使用 main 上經過審查的版本。
+#
+# 拆成兩個 job，權限逐層縮小：
+# - build：只讀取 repo 內容、建置映像，沒有任何 AWS 權限。輸入的 commit 只被 checkout 到獨立資料夾，
+#   只用來 docker build（pip 與 go 的安裝都在 Docker 建置容器內執行），不執行它裡面的任何本地 action 或腳本。
+# - deploy：唯一能申請 OIDC token 的 job。只載入 build 建好的映像、推送到測試 ECR、更新三個測試 stack，
+#   不安裝任何套件，也不執行輸入 commit 裡的腳本（checkout main 只為了取得模板與參數檔）。
+#
+# 測試部署角色只信任使用 test environment 的 job，而 test environment 只允許 main 部署：
+# 從其他分支手動執行這個 workflow 時，deploy job 會在取得 OIDC token 之前就被 GitHub 擋下。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 要部署的分支名稱、tag 或 commit（完整 SHA 或縮寫都可以）；模板與參數檔一律使用 main
+        required: true
+        type: string
+
+# workflow 層級不授予任何權限，由各 job 只宣告自己需要的權限
+permissions: {}
+
+# 以整個 run 為單位序列化，不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。
+# 同一個 group 同時只有一個執行中與一個等待中的 run。
+concurrency:
+  group: deploy-test
+  cancel-in-progress: false
+
+env:
+  # 兩個測試 ECR repository 的名稱（由 account-bootstrap stack 管理），也是本機映像的名稱
+  PYTHON_REPOSITORY: test-python-photo-parser
+  GO_REPOSITORY: test-go-agent-photo-parser
+  # 映像在 build 與 deploy 之間傳遞時使用的本機標籤；推送到 ECR 前才會改成唯一標籤
+  LOCAL_IMAGE_TAG: candidate
+  # Lambda 函式的架構
+  IMAGE_ARCH: linux/amd64
+
+jobs:
+  build:
+    name: Build images
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # 只讀取 repo 內容；沒有 id-token，建置過程拿不到任何 AWS 權限
+    permissions:
+      contents: read
+    outputs:
+      # 輸入解析出來的完整 commit SHA，deploy job 與執行摘要都用它
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      # 先取得 main 與所有分支、tag，下一步才能把輸入解析成 commit
+      - name: Checkout main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          # 不把 token 存進 .git/config，建置過程讀不到任何憑證
+          persist-credentials: false
+
+      - name: Resolve input to commit SHA
+        id: resolve
+        env:
+          # 輸入一律先放進環境變數，再用 shell 變數取用，不直接展開在指令裡
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+
+          # 輸入只接受分支、tag 與 commit 常見的字元，而且不能以符號開頭（避免被 git 當成選項）
+          if ! [[ "$INPUT_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::輸入的分支或 commit 格式不符，只接受英數字、點、底線、斜線與連字號，而且必須以英數字開頭"
+            exit 1
+          fi
+
+          # 依序嘗試：遠端分支、tag、commit（完整或縮寫的 SHA）
+          SHA=""
+          for CANDIDATE in "refs/remotes/origin/${INPUT_REF}" "refs/tags/${INPUT_REF}" "${INPUT_REF}"; do
+            if SHA=$(git rev-parse --verify --quiet "${CANDIDATE}^{commit}"); then
+              break
+            fi
+          done
+
+          # 本地都找不到時，向 GitHub 要一次（例如只存在於 pull request 的 commit 完整 SHA）
+          if [ -z "$SHA" ]; then
+            if ! git fetch --no-tags origin "$INPUT_REF"; then
+              echo "::error::找不到輸入的分支或 commit，請確認名稱或 SHA 正確，而且已經推送到 GitHub"
+              exit 1
+            fi
+            SHA=$(git rev-parse --verify "FETCH_HEAD^{commit}")
+          fi
+
+          if ! [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::解析出的 commit SHA 格式不符：${SHA}"
+            exit 1
+          fi
+
+          echo "輸入 ${INPUT_REF} 解析為 commit ${SHA}"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      # 輸入的 commit 放在獨立資料夾 candidate，只當作 docker build 的來源，
+      # 之後的步驟都不執行這個資料夾裡的本地 action 或腳本
+      - name: Checkout the commit to deploy
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+          path: candidate
+          persist-credentials: false
+
+      - name: Build Python image
+        run: |
+          # Lambda 只接受單一映像的 manifest，不接受 manifest list（OCI image index）。
+          # 新版 Docker（BuildKit）預設會附加 provenance／SBOM attestation，產出的就是 manifest list，
+          # 推上 ECR 後 Lambda 會拒絕這個映像，所以兩者都要關掉。
+          docker build \
+            --platform "$IMAGE_ARCH" \
+            --provenance=false \
+            --sbom=false \
+            -t "${PYTHON_REPOSITORY}:${LOCAL_IMAGE_TAG}" \
+            -f candidate/apps/backend/Dockerfile \
+            candidate/apps/backend
+
+      - name: Build Go image
+        run: |
+          # 同樣關掉 provenance 與 SBOM，產出 Lambda 接受的單一映像
+          docker build \
+            --platform "$IMAGE_ARCH" \
+            --provenance=false \
+            --sbom=false \
+            -t "${GO_REPOSITORY}:${LOCAL_IMAGE_TAG}" \
+            -f candidate/apps/backend-go/Dockerfile \
+            candidate/apps/backend-go
+
+      - name: Save images to a file
+        run: |
+          set -euo pipefail
+          docker save \
+            "${PYTHON_REPOSITORY}:${LOCAL_IMAGE_TAG}" \
+            "${GO_REPOSITORY}:${LOCAL_IMAGE_TAG}" | gzip > "$RUNNER_TEMP/test-images.tar.gz"
+
+      - name: Upload images artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-images
+          path: ${{ runner.temp }}/test-images.tar.gz
+          # 映像只是在 build 與 deploy 之間傳遞，保存 1 天即可
+          retention-days: 1
+          # 映像檔已經用 gzip 壓縮過，不再壓縮第二次
+          compression-level: 0
+          if-no-files-found: error
+          # 重新執行整個 run 時，同名的 artifact 直接覆蓋
+          overwrite: true
+
+  deploy:
+    name: Deploy to test environment
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # 只有 test environment 的 job 讀得到 AWS_ACCOUNT_ID 與 AWS_REGION，
+    # 測試部署角色也只信任使用 test environment 的 workflow（environment 只允許 main 部署）
+    environment: test
+    # 只有這個 job 能申請 OIDC token；它不安裝套件、不執行輸入 commit 的腳本，只載入 build 建好的映像
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      # 模板與參數檔一律來自 main；取得之後不執行 repo 裡的任何程式
+      - name: Checkout main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Download images artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: test-images
+          path: ${{ runner.temp }}/test-images
+
+      - name: Load built images
+        run: |
+          set -euo pipefail
+          docker load --input "$RUNNER_TEMP/test-images/test-images.tar.gz"
+          # 確認載入的就是 build 這次建好的兩個映像
+          docker image inspect "${PYTHON_REPOSITORY}:${LOCAL_IMAGE_TAG}" > /dev/null
+          docker image inspect "${GO_REPOSITORY}:${LOCAL_IMAGE_TAG}" > /dev/null
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-deploy-test
+          aws-region: ${{ vars.AWS_REGION }}
+          # 遮蔽 log 裡的帳號 ID
+          mask-aws-account-id: true
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # 映像標籤是「commit 前 12 碼-run_id-run_attempt」：同一個 commit 重新部署、或同一個 run 重跑時，
+      # 標籤都不會重複（測試 repository 的標籤不可變，重複的標籤會推送失敗）
+      - name: Decide image tag
+        id: tag
+        env:
+          COMMIT_SHA: ${{ needs.build.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          IMAGE_TAG="${COMMIT_SHA:0:12}-${RUN_ID}-${RUN_ATTEMPT}"
+          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Push Python image to ECR
+        id: push_python
+        env:
+          IMAGE_NAME: ${{ env.PYTHON_REPOSITORY }}
+          IMAGE_TAG: ${{ steps.tag.outputs.image_tag }}
+          REPOSITORY_URI: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.PYTHON_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          docker tag "${IMAGE_NAME}:${LOCAL_IMAGE_TAG}" "${REPOSITORY_URI}:${IMAGE_TAG}"
+          docker push "${REPOSITORY_URI}:${IMAGE_TAG}"
+          DIGEST=$(aws ecr describe-images \
+            --repository-name "$IMAGE_NAME" \
+            --image-ids "imageTag=${IMAGE_TAG}" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::取得的 Python 映像 digest 格式不符：${DIGEST}"
+            exit 1
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Push Go image to ECR
+        id: push_go
+        env:
+          IMAGE_NAME: ${{ env.GO_REPOSITORY }}
+          IMAGE_TAG: ${{ steps.tag.outputs.image_tag }}
+          REPOSITORY_URI: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.GO_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          docker tag "${IMAGE_NAME}:${LOCAL_IMAGE_TAG}" "${REPOSITORY_URI}:${IMAGE_TAG}"
+          docker push "${REPOSITORY_URI}:${IMAGE_TAG}"
+          DIGEST=$(aws ecr describe-images \
+            --repository-name "$IMAGE_NAME" \
+            --image-ids "imageTag=${IMAGE_TAG}" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::取得的 Go 映像 digest 格式不符：${DIGEST}"
+            exit 1
+          fi
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      # 三個 stack 依序更新：photo-resources 先，ai-parser 其次，API Gateway 最後
+      # （後面的 stack 會匯入前面 stack 匯出的值）。
+      # 每次部署除了參數檔，只多傳映像參數；受保護的值（Anthropic secret 與測試網頁來源）不傳，
+      # 由 aws cloudformation deploy 沿用 stack 既有的值。
+      - name: Update test photo resources stack
+        env:
+          # 以 digest 指定映像：標籤可以被改指到別的映像，digest 不行
+          IMAGE_URI: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.PYTHON_REPOSITORY }}@${{ steps.push_python.outputs.digest }}
+          EXECUTION_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-cfn-exec-test
+        run: |
+          # 參數檔裡沒有映像位置（每次部署的映像都不同），所以複製一份參數檔並補上 PythonImageUri。
+          # aws cloudformation deploy 的 --parameter-overrides 只讀第一個值：
+          # JSON 檔後面再接 Key=Value 會被默默忽略，所以不能分開傳。
+          jq '. + [{ParameterKey: "PythonImageUri", ParameterValue: env.IMAGE_URI}]' \
+            infra/params/test-photo-resources.json > "$RUNNER_TEMP/test-photo-resources.params.json"
+          aws cloudformation deploy \
+            --stack-name test-photo-resources \
+            --template-file infra/photo-resources.yaml \
+            --parameter-overrides "file://${RUNNER_TEMP}/test-photo-resources.params.json" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$EXECUTION_ROLE_ARN" \
+            --no-fail-on-empty-changeset
+
+      - name: Update test AI parser stack
+        env:
+          IMAGE_URI: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.GO_REPOSITORY }}@${{ steps.push_go.outputs.digest }}
+          EXECUTION_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-cfn-exec-test
+        run: |
+          # 同樣把 GoImageUri 補進參數檔的複本再傳入
+          jq '. + [{ParameterKey: "GoImageUri", ParameterValue: env.IMAGE_URI}]' \
+            infra/params/test-ai-parser.json > "$RUNNER_TEMP/test-ai-parser.params.json"
+          aws cloudformation deploy \
+            --stack-name test-ai-parser \
+            --template-file infra/ai-parser.yaml \
+            --parameter-overrides "file://${RUNNER_TEMP}/test-ai-parser.params.json" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$EXECUTION_ROLE_ARN" \
+            --no-fail-on-empty-changeset
+
+      - name: Update test API Gateway stack
+        env:
+          EXECUTION_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-cfn-exec-test
+        run: |
+          aws cloudformation deploy \
+            --stack-name test-api-gateway \
+            --template-file infra/api-gateway.yaml \
+            --parameter-overrides file://infra/params/test-api-gateway.json \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$EXECUTION_ROLE_ARN" \
+            --no-fail-on-empty-changeset
+
+      # 執行摘要只寫三樣東西：部署的 commit、兩個映像的 digest、三個 stack 的狀態。
+      # 不讀取 stack 的輸出，所以摘要與 log 都不會出現測試 API 的識別值或網址。
+      - name: Write run summary
+        env:
+          COMMIT_SHA: ${{ needs.build.outputs.sha }}
+          PYTHON_DIGEST: ${{ steps.push_python.outputs.digest }}
+          GO_DIGEST: ${{ steps.push_go.outputs.digest }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### 測試環境部署結果"
+            echo "- commit：\`${COMMIT_SHA}\`"
+            echo "- Python 映像 digest：\`${PYTHON_DIGEST}\`"
+            echo "- Go 映像 digest：\`${GO_DIGEST}\`"
+            echo ""
+            echo "#### Stack 狀態"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for STACK in test-photo-resources test-ai-parser test-api-gateway; do
+            STATUS=$(aws cloudformation describe-stacks \
+              --stack-name "$STACK" \
+              --query 'Stacks[0].StackStatus' \
+              --output text)
+            echo "- ${STACK}：\`${STATUS}\`" >> "$GITHUB_STEP_SUMMARY"
+          done
