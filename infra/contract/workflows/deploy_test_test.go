@@ -75,8 +75,21 @@ var deployTestAllowedAWSCommands = []string{
 	"ecr describe-images",
 }
 
-// deployTestAllowedOutputNames 是 workflow 允許寫進步驟輸出的名稱：解析後的 commit SHA、映像標籤與映像 digest。
-var deployTestAllowedOutputNames = []string{"sha", "image_tag", "digest"}
+// deployTestOutputSteps 是 workflow 裡唯一允許寫入步驟輸出 (GITHUB_OUTPUT) 的步驟，外層的鍵是 job 名稱，內層的鍵是步驟 id，
+// 值是該步驟允許寫入的輸出名稱：
+// build job 的 resolve 步驟只寫解析後的 commit SHA (sha)，
+// deploy job 的 tag 步驟只寫映像標籤 (image_tag)，push_python 與 push_go 步驟各自只寫推送後取得的映像 digest (digest)。
+// 不在這份清單內的步驟，run 裡完全不能出現 GITHUB_OUTPUT。
+var deployTestOutputSteps = map[string]map[string][]string{
+	"build": {
+		"resolve": {"sha"},
+	},
+	"deploy": {
+		"tag":         {"image_tag"},
+		"push_python": {"digest"},
+		"push_go":     {"digest"},
+	},
+}
 
 // deployTestForbiddenPrograms 是 deploy job 不能執行的程式：套件管理工具、語言執行環境，
 // 以及會執行 repo 腳本的 shell 與 make。build job 也不能把它們當作指令的程式執行。
@@ -1112,7 +1125,8 @@ func TestDeployTestKeepsProtectedValuesOut(t *testing.T) {
 // spectra-scenario: infrastructure-environments / Deploy a feature branch to the test environment
 // TestDeployTestDoesNotReadTestAPIID 確認測試 API 的識別值與網址不經過 workflow：
 // 整份 workflow 沒有任何和 API ID、API Gateway 或 stack 輸出有關的文字，aws 指令只有更新 stack、讀取 stack 狀態與讀取映像 digest，
-// 讀取 stack 狀態時只查 StackStatus，步驟輸出與 job 輸出只有 commit SHA、映像標籤與映像 digest，沒有寫入 GITHUB_ENV；
+// 讀取 stack 狀態時只查 StackStatus，步驟輸出只由 deployTestOutputSteps 列出的步驟、以唯一允許的 echo 寫法寫入 commit SHA、映像標籤與映像 digest
+// (任何其他出現 GITHUB_OUTPUT 的寫法都判定失敗)，job 輸出只有 commit SHA，沒有寫入 GITHUB_ENV；
 // 執行摘要是最後一個步驟，只寫 commit SHA、兩個映像的 digest 與三個 stack 的狀態。
 func TestDeployTestDoesNotReadTestAPIID(t *testing.T) {
 	workflow, steps := loadDeployTest(t)
@@ -1152,21 +1166,35 @@ func TestDeployTestDoesNotReadTestAPIID(t *testing.T) {
 					}
 				}
 			}
-			for _, command := range findCommands(step.Run, "echo") {
-				redirect := slices.Index(command, ">>")
-				if redirect < 0 || redirect+1 >= len(command) || command[redirect+1] != "$GITHUB_OUTPUT" {
-					continue
-				}
-				if len(command) < 2 {
-					t.Errorf("job %s 的步驟 %q 的步驟輸出沒有內容：%q", jobName, step.Name, command)
-					continue
-				}
-				if name, _, hasName := strings.Cut(command[1], "="); !hasName || !slices.Contains(deployTestAllowedOutputNames, name) {
-					t.Errorf("job %s 的步驟 %q 寫了不允許的步驟輸出 %q：只能輸出 %q", jobName, step.Name, command[1], deployTestAllowedOutputNames)
-				}
+		}
+	}
+
+	// 步驟輸出：只有白名單內的步驟 (deployTestOutputSteps) 能寫入，而且每一處寫入都必須是
+	// echo "<該步驟允許的名稱>=<值>" >> "$GITHUB_OUTPUT"；其他任何出現 GITHUB_OUTPUT 的寫法 (>> 後面沒有空白、printf、
+	// { ...; } 區塊、tee -a、${GITHUB_OUTPUT}、經由變數轉手等) 一律失敗，不會被略過
+	for _, jobName := range deployTestJobs {
+		requireGitHubOutputAllowlist(t, jobName, steps[jobName], deployTestOutputSteps[jobName])
+	}
+	// GITHUB_OUTPUT 只能出現在步驟的 run 裡：出現在 env、with 或其他欄位時，就可能被轉手後寫入，所以整份文件裡含它的文字數量，
+	// 必須等於 run 裡含它的步驟數量
+	documentMentions := 0
+	for _, text := range allTexts(workflow.Document) {
+		if strings.Contains(text, "GITHUB_OUTPUT") {
+			documentMentions++
+		}
+	}
+	runMentions := 0
+	for _, jobName := range deployTestJobs {
+		for _, step := range steps[jobName] {
+			if strings.Contains(step.Run, "GITHUB_OUTPUT") {
+				runMentions++
 			}
 		}
 	}
+	if documentMentions != runMentions {
+		t.Errorf("GITHUB_OUTPUT 只能出現在步驟的 run 裡 (共 %d 個步驟)，整份 workflow 卻有 %d 處文字含有它", runMentions, documentMentions)
+	}
+
 	if describeCount != 1 {
 		t.Errorf("workflow 必須剛好有一個 aws cloudformation describe-stacks (執行摘要讀取 stack 狀態)，實際有 %d 個", describeCount)
 	}

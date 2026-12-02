@@ -182,9 +182,15 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 **其他注意事項**：
 
 - 帳戶內還有其他專案的資源，所有角色與邊界都以名稱前綴、參數傳入的正式資源名稱與標籤限定範圍，不涵蓋它們。
+- **前提：帳戶內不得存在沒有權限邊界、名稱以 `test-` 開頭的角色。** 測試執行角色對 `test-` 角色做 `PutRolePolicy`、`DeleteRolePolicy`、`AttachRolePolicy`、`DetachRolePolicy` 時，要求目標角色帶 `naver-test-boundary`。但 `UpdateAssumeRolePolicy` 與受管政策版本相關的動作不支援這個條件，所以一旦出現沒有邊界的 `test-` 角色（例如手動建立的），它的信任政策或附加的受管政策仍可能被改寫。這種角色要以本機身分清除，不能經由測試執行角色處理。檢查方式：`aws iam list-roles --query 'Roles[?starts_with(RoleName, \`test-\`)].RoleName'` 列出的每個角色，`get-role` 都要看得到 `naver-test-boundary`。
 - 這個 stack 開啟 termination protection；模板大小有上限，見「本機操作正式環境與帳戶基礎 stack」。
 - **信任假設**：正式執行角色能改寫正式 Lambda 執行角色的受管政策，所以實際效果是「能把 commit 合併到 `main` 的人，等同擁有帳戶管理權限」，由 GitHub 的合併權限與 CD 的來源檢查守住。
-- **API Gateway 的限制**：HTTP API 的路由與整合不能加標籤，無法依標籤授權。所以 API 本身與 stage 依標籤限定（建立時要求 `Environment=test`，修改與刪除時比對 `Environment` 標籤），路由與整合等子資源則允許 `/apis/*` 底下的操作並明確拒絕正式 API ID；另由 `infra/contract/shared` 的測試確保共用模板中每個路由、整合與 stage 的 `ApiId` 都是指向同一份模板內 API 的 `!Ref`。殘餘風險：其他專案 API 的子資源，只靠「測試執行角色只由 CloudFormation 使用 `main` 上審查過的模板」與這項測試保護。
+- **API Gateway 的限制**：HTTP API 的路由與整合不能加標籤，無法依標籤授權。所以 API 本身與 stage 依標籤限定（建立時要求 `Environment=test`，修改與刪除時比對 `Environment` 標籤），路由與整合等子資源則允許 `/apis/*` 底下的操作並明確拒絕正式 API ID；另由 `infra/contract/shared` 的測試確保共用模板中每個路由、整合與 stage 的 `ApiId` 都是指向同一份模板內 API 的 `!Ref`。**已知的殘餘風險**（PR #40 審查，尚未收斂）：
+  - 其他專案 HTTP API 的路由、整合、deployment 與 CORS，都在測試執行角色的 `/apis/*` 範圍內，只排除本專案的正式 API。
+  - 只要其他專案的 API 也帶 `Environment=test` 標籤，它本身與它的 stage 也在範圍內。
+  - 「只執行 `main` 上審查過的模板」只對 Deploy Test 成立：持有 `naver-test-deployer` 的人可以在本機用尚未合併的模板，經由 `naver-cfn-exec-test` 部署（發版檢查清單也建議這樣預演），部署角色與本機身分都只限制執行角色、不限制模板內容。所以能修改其他專案 API 的實際門檻是「持有 `naver-test-deployer`」，`infra/contract/shared` 的一致性檢查只保護經 PR 審查的模板。
+  - 以測試 API ID 做允許清單不可行：路由與 API 在同一次 stack 建立中產生，事先不知道 ID，而且測試 API ID 不寫進公開的 repo。
+  - 後續變更會改用本專案專屬的標籤鍵，並另外設計子資源的限定方式。在那之前，`naver-test-deployer` 只發給帳戶擁有者，不交給其他人。
 - 建立帶標籤的 HTTP API stage 時，CloudFormation 另外會呼叫 `apigateway:TagResource`；帳戶模板已授權這個動作（以及 `UntagResource`）。
 
 ## 本機操作身分

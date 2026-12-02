@@ -524,6 +524,7 @@ Resources:
                   StringEquals:
                     iam:PermissionsBoundary: !Ref TestPermissionsBoundary
               # test- 開頭角色的其他修改與讀取 (邊界已在建立時附上，下面的 Deny 讓它無法被移除或換掉)。
+              # UpdateAssumeRolePolicy 與受管政策的版本動作不支援「目標帶邊界」的條件，所以前提是帳戶內不得存在沒有邊界的 test- 角色。
               - Sid: ManageTestRoles
                 Effect: Allow
                 Action:
@@ -531,14 +532,23 @@ Resources:
                   - iam:UpdateRole
                   - iam:UpdateRoleDescription
                   - iam:UpdateAssumeRolePolicy
-                  - iam:PutRolePolicy
-                  - iam:DeleteRolePolicy
                   - iam:TagRole
                   - iam:UntagRole
                   - iam:Get*
                   - iam:List*
                 Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/test-*
-              # 附加與卸除政策：只能是 test- 開頭的客戶受管政策。
+              # 改寫內嵌政策：目標角色必須已帶測試權限邊界 (iam:PermissionsBoundary 比對目標角色現有的邊界)，
+              # 所以沒有邊界的 test- 角色 (例如手動建立的) 不能被加上政策而繞過邊界。
+              - Sid: ChangeBoundedTestRoleInlinePolicies
+                Effect: Allow
+                Action:
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/test-*
+                Condition:
+                  StringEquals:
+                    iam:PermissionsBoundary: !Ref TestPermissionsBoundary
+              # 附加與卸除政策：只能是 test- 開頭的客戶受管政策，且目標角色必須已帶測試權限邊界。
               - Sid: AttachTestManagedPolicies
                 Effect: Allow
                 Action:
@@ -548,6 +558,8 @@ Resources:
                 Condition:
                   ArnLike:
                     iam:PolicyARN: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/test-*
+                  StringEquals:
+                    iam:PermissionsBoundary: !Ref TestPermissionsBoundary
               # test- 開頭的客戶受管政策本身。
               - Sid: ManageTestManagedPolicies
                 Effect: Allow

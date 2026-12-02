@@ -342,14 +342,29 @@ func testExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantAllowed("把測試角色交給 Lambda", "iam:PassRole", testRole, "iam:PassedToService", "lambda.amazonaws.com"),
 		wantImplicitDeny("把測試角色交給 EC2", "iam:PassRole", testRole, "iam:PassedToService", "ec2.amazonaws.com"),
 		wantImplicitDeny("交出測試角色時沒有指定服務", "iam:PassRole", testRole),
-		wantAllowed("改寫測試角色的內嵌政策", "iam:PutRolePolicy", testRole),
 		wantAllowed("改寫測試角色的信任政策", "iam:UpdateAssumeRolePolicy", testRole),
-		wantAllowed("附加測試受管政策", "iam:AttachRolePolicy", testRole, "iam:PolicyARN", testPolicy),
-		wantImplicitDeny("附加 AdministratorAccess", "iam:AttachRolePolicy", testRole, "iam:PolicyARN", administratorPolicyArn),
-		wantImplicitDeny("附加正式受管政策", "iam:AttachRolePolicy", testRole, "iam:PolicyARN", prod.policyArn()),
-		wantImplicitDeny("把權限邊界政策當一般政策附加", "iam:AttachRolePolicy", testRole, "iam:PolicyARN", boundaryPolicy),
+		wantAllowed("附加測試受管政策 (目標角色已帶邊界)", "iam:AttachRolePolicy", testRole, "iam:PermissionsBoundary", boundary, "iam:PolicyARN", testPolicy),
+		wantImplicitDeny("附加 AdministratorAccess (目標角色已帶邊界)", "iam:AttachRolePolicy", testRole, "iam:PermissionsBoundary", boundary, "iam:PolicyARN", administratorPolicyArn),
+		wantImplicitDeny("附加正式受管政策 (目標角色已帶邊界)", "iam:AttachRolePolicy", testRole, "iam:PermissionsBoundary", boundary, "iam:PolicyARN", prod.policyArn()),
+		wantImplicitDeny("把權限邊界政策當一般政策附加 (目標角色已帶邊界)", "iam:AttachRolePolicy", testRole, "iam:PermissionsBoundary", boundary, "iam:PolicyARN", boundaryPolicy),
 		wantAllowed("建立測試受管政策的新版本", "iam:CreatePolicyVersion", testPolicy),
 		wantImplicitDeny("改寫其他專案的角色", "iam:PutRolePolicy", roleArn("/", otherRoleName)),
+
+		// 改寫測試角色的政策 (Put、Delete 內嵌政策與 Attach、Detach 受管政策) 時，目標角色必須已帶 naver-test-boundary：
+		// 沒帶邊界或帶別的邊界 (例如帳戶內手動建立、沒有邊界的 test- 角色) 一律預設拒絕。
+		// UpdateAssumeRolePolicy 與受管政策的版本動作不支援這個條件，所以前提是帳戶內不得存在沒有邊界的 test- 角色。
+		wantAllowed("改寫已帶邊界的測試角色的內嵌政策", "iam:PutRolePolicy", testRole, "iam:PermissionsBoundary", boundary),
+		wantAllowed("刪除已帶邊界的測試角色的內嵌政策", "iam:DeleteRolePolicy", testRole, "iam:PermissionsBoundary", boundary),
+		wantAllowed("卸除已帶邊界的測試角色的受管政策", "iam:DetachRolePolicy", testRole, "iam:PermissionsBoundary", boundary, "iam:PolicyARN", testPolicy),
+		wantImplicitDeny("改寫沒有邊界的測試角色的內嵌政策", "iam:PutRolePolicy", testRole),
+		wantImplicitDeny("刪除沒有邊界的測試角色的內嵌政策", "iam:DeleteRolePolicy", testRole),
+		wantImplicitDeny("附加測試受管政策到沒有邊界的測試角色", "iam:AttachRolePolicy", testRole, "iam:PolicyARN", testPolicy),
+		wantImplicitDeny("卸除沒有邊界的測試角色的受管政策", "iam:DetachRolePolicy", testRole, "iam:PolicyARN", testPolicy),
+		wantImplicitDeny("改寫帶別的邊界的測試角色的內嵌政策", "iam:PutRolePolicy", testRole, "iam:PermissionsBoundary", otherBoundary),
+		wantImplicitDeny("刪除帶別的邊界的測試角色的內嵌政策", "iam:DeleteRolePolicy", testRole, "iam:PermissionsBoundary", otherBoundary),
+		wantImplicitDeny("附加測試受管政策到帶別的邊界的測試角色", "iam:AttachRolePolicy", testRole, "iam:PermissionsBoundary", otherBoundary, "iam:PolicyARN", testPolicy),
+		wantImplicitDeny("卸除帶別的邊界的測試角色的受管政策", "iam:DetachRolePolicy", testRole, "iam:PermissionsBoundary", otherBoundary, "iam:PolicyARN", testPolicy),
+		wantImplicitDeny("以 AdministratorAccess 當作邊界的角色上改寫內嵌政策", "iam:PutRolePolicy", testRole, "iam:PermissionsBoundary", administratorPolicyArn),
 
 		// S3 bucket：只涵蓋 test- 開頭 bucket 本身，不含物件。
 		wantAllowed("更新測試 bucket 的版本控制", "s3:PutBucketVersioning", bucketArn(testBucketName)),

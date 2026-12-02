@@ -512,6 +512,52 @@ func requireDockerAllowlist(t *testing.T, jobName string, steps []stepView) {
 	}
 }
 
+// githubOutputProblems 檢查 run 裡每一處寫入步驟輸出的地方，回傳「出現 GITHUB_OUTPUT (或已棄用的 ::set-output) 的行數」，
+// 以及其中不合規定的行 (前後空白已去掉)。反斜線接續的行會先接成一行再檢查。
+// 唯一合規的寫法是單獨一行 echo "<名稱>=<值>" >> "$GITHUB_OUTPUT"，而且名稱在 allowedNames 內。
+// 其他任何寫法都不合規，包含 >> 後面沒有空白、printf、{ ...; } 區塊、tee -a、${GITHUB_OUTPUT}、經由變數轉手、
+// 一行寫多個指令、名稱來自變數，以及連註解行裡提到 GITHUB_OUTPUT 也算 (要說明請寫在 run 之外的 YAML 註解)。
+// 這只是逐行比對本專案自己寫的指令，不處理以字串拼接出變數名稱等刻意的混淆。
+func githubOutputProblems(run string, allowedNames []string) (writes int, problems []string) {
+	joined := strings.ReplaceAll(run, "\\\n", " ")
+	for _, line := range strings.Split(joined, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.Contains(trimmed, "GITHUB_OUTPUT") && !strings.Contains(trimmed, "::set-output") {
+			continue
+		}
+		writes++
+		tokens := shellTokens(trimmed)
+		if len(tokens) == 4 && tokens[0] == "echo" && tokens[2] == ">>" && tokens[3] == "$GITHUB_OUTPUT" {
+			if name, _, hasName := strings.Cut(tokens[1], "="); hasName && slices.Contains(allowedNames, name) {
+				continue
+			}
+		}
+		problems = append(problems, trimmed)
+	}
+	return writes, problems
+}
+
+// requireGitHubOutputAllowlist 確認 job 裡只有 allowedByStepID 列出的步驟 (鍵是步驟 id) 寫入步驟輸出，
+// 而且每一處寫入都符合 githubOutputProblems 的規則、名稱在該步驟允許的清單內；
+// 其他任何出現 GITHUB_OUTPUT 的步驟與寫法都判定失敗，失敗訊息會指出步驟與該行內容。
+func requireGitHubOutputAllowlist(t *testing.T, jobName string, steps []stepView, allowedByStepID map[string][]string) {
+	t.Helper()
+	for _, step := range steps {
+		names, allowedStep := allowedByStepID[step.ID]
+		writes, problems := githubOutputProblems(step.Run, names)
+		if writes == 0 {
+			continue
+		}
+		if !allowedStep {
+			t.Errorf("job %s 的步驟 %q (id：%q) 寫入步驟輸出，但它不在允許寫入的步驟清單內 (%q)：%q", jobName, step.Name, step.ID, slices.Sorted(maps.Keys(allowedByStepID)), problems)
+			continue
+		}
+		for _, line := range problems {
+			t.Errorf("job %s 的步驟 %q 的這一行不符合步驟輸出的規定：%q；唯一允許的寫法是單獨一行 echo \"<名稱>=<值>\" >> \"$GITHUB_OUTPUT\"，名稱只能是 %q", jobName, step.Name, line, names)
+		}
+	}
+}
+
 // resolveVariable 把 $NAME 或 ${NAME} 形式的 token 換成步驟 env 裡該變數的值；
 // token 不是單純的變數參照，或 env 沒有這個變數時回傳 ("", false)。
 func resolveVariable(token string, env map[string]string) (string, bool) {
@@ -798,6 +844,66 @@ func TestDockerCommandsOutsideAllowlist(t *testing.T) {
 	total, violations := dockerCommandsOutsideAllowlist("docker load --input \"$F\"\ndocker image inspect \"$I\" > /dev/null\ndocker tag a b\ndocker push b")
 	if total != 4 || len(violations) != 0 {
 		t.Errorf("deploy job 實際會用到的四種 docker 指令都必須通過白名單：看到 %d 個指令，不在白名單內的有 %q", total, violations)
+	}
+}
+
+// githubOutputCase 是 TestGitHubOutputProblems 的一組 shell 內容與預期結果。
+type githubOutputCase struct {
+	// run 是要檢查的 shell 內容。
+	run string
+	// wantWrites 是預期看到的「出現 GITHUB_OUTPUT 或 ::set-output」的行數。
+	wantWrites int
+	// wantProblems 是預期不合規的行 (前後空白已去掉)，全部合規時是 nil。
+	wantProblems []string
+}
+
+// TestGitHubOutputProblems 確認步驟輸出寫法的比對規則 (允許的名稱是 digest 與 image_tag)：
+// 單獨一行的 echo "<允許的名稱>=<值>" >> "$GITHUB_OUTPUT" 通過 (含反斜線接續的行)；
+// >> 後面沒有空白、printf、{ ...; } 區塊、tee -a、${GITHUB_OUTPUT}、不在允許清單的名稱、名稱來自變數、
+// 一行寫多個指令、cat 檔案進去、經由變數轉手、註解行提到 GITHUB_OUTPUT、已棄用的 ::set-output，全部判定失敗。
+func TestGitHubOutputProblems(t *testing.T) {
+	allowed := []string{"digest", "image_tag"}
+	cases := []githubOutputCase{
+		// 合規的寫法
+		{"echo \"digest=${DIGEST}\" >> \"$GITHUB_OUTPUT\"", 1, nil},
+		{"set -euo pipefail\n  echo \"image_tag=${IMAGE_TAG}\" >> \"$GITHUB_OUTPUT\"\nexit 0", 1, nil},
+		{"echo \"digest=${DIGEST}\" \\\n  >> \"$GITHUB_OUTPUT\"", 1, nil},
+		{"echo \"digest=${DIGEST}\" >> \"$GITHUB_OUTPUT\"\necho \"image_tag=${IMAGE_TAG}\" >> \"$GITHUB_OUTPUT\"", 2, nil},
+		{"echo \"沒有寫入步驟輸出\"", 0, nil},
+		// 五種會被舊檢查略過的寫法
+		{"echo \"digest=${DIGEST}\" >>\"$GITHUB_OUTPUT\"", 1, []string{"echo \"digest=${DIGEST}\" >>\"$GITHUB_OUTPUT\""}},
+		{"printf 'digest=%s\\n' \"$DIGEST\" >> \"$GITHUB_OUTPUT\"", 1, []string{"printf 'digest=%s\\n' \"$DIGEST\" >> \"$GITHUB_OUTPUT\""}},
+		{"{\n  echo \"digest=${DIGEST}\"\n  echo \"image_tag=${IMAGE_TAG}\"\n} >> \"$GITHUB_OUTPUT\"", 1, []string{"} >> \"$GITHUB_OUTPUT\""}},
+		{"echo \"digest=${DIGEST}\" | tee -a \"$GITHUB_OUTPUT\"", 1, []string{"echo \"digest=${DIGEST}\" | tee -a \"$GITHUB_OUTPUT\""}},
+		{"echo \"digest=${DIGEST}\" >> \"${GITHUB_OUTPUT}\"", 1, []string{"echo \"digest=${DIGEST}\" >> \"${GITHUB_OUTPUT}\""}},
+		// 其他不合規的寫法
+		{"echo \"api_id=${API_ID}\" >> \"$GITHUB_OUTPUT\"", 1, []string{"echo \"api_id=${API_ID}\" >> \"$GITHUB_OUTPUT\""}},
+		{"echo \"${KEY}=${VALUE}\" >> \"$GITHUB_OUTPUT\"", 1, []string{"echo \"${KEY}=${VALUE}\" >> \"$GITHUB_OUTPUT\""}},
+		{"echo \"digest\" >> \"$GITHUB_OUTPUT\"", 1, []string{"echo \"digest\" >> \"$GITHUB_OUTPUT\""}},
+		{"echo -e \"digest=1\" >> \"$GITHUB_OUTPUT\"", 1, []string{"echo -e \"digest=1\" >> \"$GITHUB_OUTPUT\""}},
+		{"echo \"digest=1\" >> \"$GITHUB_OUTPUT\"; echo \"api_id=2\" >> \"$GITHUB_OUTPUT\"", 1, []string{"echo \"digest=1\" >> \"$GITHUB_OUTPUT\"; echo \"api_id=2\" >> \"$GITHUB_OUTPUT\""}},
+		{"cat result.txt >> \"$GITHUB_OUTPUT\"", 1, []string{"cat result.txt >> \"$GITHUB_OUTPUT\""}},
+		{"OUT=\"$GITHUB_OUTPUT\"\necho \"digest=1\" >> \"$OUT\"", 1, []string{"OUT=\"$GITHUB_OUTPUT\""}},
+		{"# 寫入 $GITHUB_OUTPUT", 1, []string{"# 寫入 $GITHUB_OUTPUT"}},
+		{"echo \"::set-output name=digest::${DIGEST}\"", 1, []string{"echo \"::set-output name=digest::${DIGEST}\""}},
+		{"echo \"digest=1\nfoo=2\" >> \"$GITHUB_OUTPUT\"", 1, []string{"foo=2\" >> \"$GITHUB_OUTPUT\""}},
+	}
+	for _, c := range cases {
+		writes, problems := githubOutputProblems(c.run, allowed)
+		if writes != c.wantWrites {
+			t.Errorf("run %q：預期有 %d 行寫入步驟輸出，實際是 %d 行", c.run, c.wantWrites, writes)
+		}
+		if !slices.Equal(problems, c.wantProblems) {
+			t.Errorf("run %q：不合規的行不符：\n實際 %q\n預期 %q", c.run, problems, c.wantProblems)
+		}
+	}
+
+	// 步驟層級：不在允許清單的步驟只要寫入步驟輸出就失敗，在清單內的步驟只能寫自己的名稱
+	if _, problems := githubOutputProblems("echo \"digest=1\" >> \"$GITHUB_OUTPUT\"", nil); len(problems) != 1 {
+		t.Errorf("沒有任何允許名稱時，任何寫入步驟輸出的行都必須失敗，實際不合規的行是 %q", problems)
+	}
+	if _, problems := githubOutputProblems("echo \"image_tag=1\" >> \"$GITHUB_OUTPUT\"", []string{"digest"}); len(problems) != 1 {
+		t.Errorf("名稱不在該步驟允許的清單 (只有 digest) 時必須失敗，實際不合規的行是 %q", problems)
 	}
 }
 

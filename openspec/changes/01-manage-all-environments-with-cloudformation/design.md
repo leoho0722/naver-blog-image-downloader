@@ -275,7 +275,7 @@ PR #39（backend 1.6.0）已於 2026-12-01 合併，舊 CD 已發布 `backend-v1
 - [fork 觸發 CD 部署或發版] → 每個 CD job 檢查觸發事件、來源 repository 與分支，並確認 commit 位於 `main`；無法對正式環境實測，以一致性檢查與合併後的正向驗收為證據。
 - [同帳號內測試部署影響正式資源或其他專案的資源] → 測試執行角色以名稱、路徑與標籤限定測試資源，建立角色必須附權限邊界且不能移除或替換邊界，明確拒絕正式資源與部署相關角色；測試部署的模板與參數檔固定取自 `main`；建置不受信任程式的 job 沒有 OIDC 權限。
 - [執行角色缺少 CloudFormation 需要的讀取或 PassRole 權限] → 測試重建（3.1）與正式匯入、更新（4.1、4.2）都經由執行角色進行，合併前就發現並修正。
-- [HTTP API 的路由與整合不能以標籤授權，測試執行角色對它們的範圍較寬] → 已查證（見「帳戶層級基礎 stack」）：API 與 stage 依標籤限定、子資源明確拒絕正式 API ID，並以一致性檢查確保共用模板只把路由、整合與 stage 掛在自己的 API 上。殘餘風險：其他專案（例如 `swiftui-sharing-news-backend`）API 的子資源，只靠「測試執行角色只由 CloudFormation 以 `main` 上經審查的模板使用」與這項一致性檢查保護。
+- [HTTP API 的路由與整合不能以標籤授權，測試執行角色對它們的範圍較寬] → 已查證（見「帳戶層級基礎 stack」）：API 與 stage 依標籤限定、子資源明確拒絕正式 API ID，並以一致性檢查確保共用模板只把路由、整合與 stage 掛在自己的 API 上。殘餘風險：其他專案（例如 `swiftui-sharing-news-backend`）API 的子資源，以及其他專案帶 `Environment=test` 標籤的 API，都在測試執行角色的範圍內。「只以 `main` 上經審查的模板使用」只對 Deploy Test 成立：持有 `naver-test-deployer` 的人可以在本機用未合併的模板經測試執行角色部署（PR #40 審查）。以測試 API ID 做允許清單不可行，因為路由與 API 在同一次建立中產生，而且測試 API ID 不寫進 repo。本變更先在 `infra/README.md` 寫明這個風險，並限定 `naver-test-deployer` 只發給帳戶擁有者；改用專案專屬標籤鍵並重新設計子資源的限定方式，留給後續變更。
 - [OIDC 設定錯誤導致 CD 無法部署] → 舊的長期金鑰保留到 OIDC 部署成功一次之後才停用；失敗時 CloudFormation 回滾，正式環境維持原狀。
 - [公開的 Actions log 洩漏識別值或測試網址] → 帳號 ID 只存為 secret 並遮蔽；測試 API ID 不經 workflow 傳遞；測試部署摘要不輸出網址；測試 stage 節流限制濫用的費用。
 - [受保護值只存在 stack 中，重建時遺失] → `infra/README.md` 列出每個受保護值與取得方式；3.1 確認沿用前值的行為。
