@@ -390,6 +390,23 @@ func testExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantExplicitDeny("建立正式 API 底下的 stage (即使帶測試標籤)", "apigateway:POST", prod.api("/stages"), envTag, "test"),
 		wantExplicitDeny("替正式 API 加上 Environment=test 標籤", "apigateway:POST", prod.apiTag(), envTag, "test"),
 
+		// API Gateway 的標籤動作：建立 stage 時 CloudFormation 另外呼叫 TagResource，條件與建立相同；之後的標籤異動要資源已帶測試標籤。
+		wantAllowed("建立 stage 時替它加上 Environment=test 標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages"), envTag, "test"),
+		wantAllowed("建立 HTTP API 時替它加上 Environment=test 標籤", "apigateway:TagResource", apiArn("/apis"), envTag, "test"),
+		wantImplicitDeny("替 stage 加標籤但沒有帶標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages")),
+		wantImplicitDeny("替 stage 加標籤但標籤是 prod", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages"), envTag, "prod"),
+		wantAllowed("替已帶測試標籤的 stage 加標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages/test"), resourceTag, "test"),
+		wantAllowed("替已帶測試標籤的 HTTP API 加標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID), resourceTag, "test"),
+		wantAllowed("移除已帶測試標籤的 stage 的標籤", "apigateway:UntagResource", apiArn("/apis/"+testAPIID+"/stages/test"), resourceTag, "test"),
+		wantImplicitDeny("替沒有標籤的 HTTP API 加標籤", "apigateway:TagResource", apiArn("/apis/"+otherAPIID)),
+		wantImplicitDeny("替標籤是 prod 的 HTTP API 加標籤", "apigateway:TagResource", apiArn("/apis/"+otherAPIID), resourceTag, "prod"),
+		wantImplicitDeny("移除沒有標籤的 HTTP API 的標籤", "apigateway:UntagResource", apiArn("/apis/"+otherAPIID)),
+		wantExplicitDeny("替正式 API 加標籤 (即使帶測試標籤)", "apigateway:TagResource", prod.api(""), resourceTag, "test"),
+		wantExplicitDeny("替正式 stage 加標籤 (即使帶測試標籤)", "apigateway:TagResource", prod.api("/stages/default"), resourceTag, "test"),
+		wantExplicitDeny("建立正式 API 底下的 stage 時加標籤", "apigateway:TagResource", prod.api("/stages"), envTag, "test"),
+		wantExplicitDeny("以標籤路徑替正式 API 加標籤", "apigateway:TagResource", prod.apiTag(), envTag, "test"),
+		wantExplicitDeny("移除正式 stage 的標籤", "apigateway:UntagResource", prod.api("/stages/default"), resourceTag, "test"),
+
 		// ECR：只能拉取兩個測試 repository 的映像。
 		wantAllowed("拉取測試 Go 映像", "ecr:BatchGetImage", goRepository),
 		wantAllowed("拉取測試 Python 映像的 layer", "ecr:GetDownloadUrlForLayer", pythonRepository),
@@ -504,6 +521,15 @@ func prodExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantAllowed("刪除正式 API 底下的整合", "apigateway:DELETE", prod.api("/integrations/i1")),
 		wantAllowed("修改正式 stage", "apigateway:PATCH", prod.api("/stages/default")),
 		wantAllowed("替正式 API 加上標籤", "apigateway:POST", prod.apiTag()),
+		wantAllowed("替正式 API 加標籤 (TagResource)", "apigateway:TagResource", prod.api("")),
+		wantAllowed("替正式 stage 加標籤 (TagResource)", "apigateway:TagResource", prod.api("/stages/default")),
+		wantAllowed("以標籤路徑替正式 API 加標籤 (TagResource)", "apigateway:TagResource", prod.apiTag()),
+		wantAllowed("移除正式 API 的標籤", "apigateway:UntagResource", prod.api("")),
+		wantAllowed("移除正式 stage 的標籤", "apigateway:UntagResource", prod.api("/stages/default")),
+		wantImplicitDeny("替其他專案的 API 加標籤", "apigateway:TagResource", apiArn("/apis/"+otherAPIID)),
+		wantImplicitDeny("替其他專案的 stage 加標籤", "apigateway:TagResource", apiArn("/apis/"+otherAPIID+"/stages/default")),
+		wantImplicitDeny("替測試 API 的 stage 加標籤 (即使帶測試標籤)", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages"), "aws:RequestTag/Environment", "test"),
+		wantImplicitDeny("移除其他專案的 API 的標籤", "apigateway:UntagResource", apiArn("/apis/"+otherAPIID)),
 		wantImplicitDeny("建立新的 HTTP API", "apigateway:POST", apiArn("/apis")),
 		wantImplicitDeny("修改其他專案的 API", "apigateway:PATCH", apiArn("/apis/"+otherAPIID)),
 		wantImplicitDeny("修改測試 API (即使帶測試標籤)", "apigateway:PATCH", apiArn("/apis/"+testAPIID), "aws:ResourceTag/Environment", "test"),
@@ -790,6 +816,9 @@ func TestPermissionsBoundaryAllowsOnlyTestResources(t *testing.T) {
 		wantAllowed("讀取測試 secret", "secretsmanager:GetSecretValue", secretArn(testSecretName)),
 		wantAllowed("操作帶測試標籤的 HTTP API", "apigateway:PATCH", apiArn("/apis/"+testAPIID), resourceTag, "test"),
 		wantAllowed("操作任一 API 的路由", "apigateway:POST", apiArn("/apis/"+testAPIID+"/routes")),
+		wantAllowed("建立 stage 時替它加上測試標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages"), "aws:RequestTag/Environment", "test"),
+		wantAllowed("替已帶測試標籤的 stage 加標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages/test"), resourceTag, "test"),
+		wantAllowed("移除已帶測試標籤的 stage 的標籤", "apigateway:UntagResource", apiArn("/apis/"+testAPIID+"/stages/test"), resourceTag, "test"),
 
 		wantImplicitDeny("讀取正式 bucket 的物件", "s3:GetObject", objectArn(prod.bucket, "whatsnew/a.json")),
 		wantImplicitDeny("寫入其他專案的 bucket", "s3:PutObject", objectArn(otherBucketName, "a")),
@@ -809,6 +838,10 @@ func TestPermissionsBoundaryAllowsOnlyTestResources(t *testing.T) {
 		wantImplicitDeny("操作沒有標籤的 HTTP API", "apigateway:PATCH", apiArn("/apis/"+otherAPIID)),
 		wantExplicitDeny("操作正式 API (即使帶測試標籤)", "apigateway:PATCH", prod.api(""), resourceTag, "test"),
 		wantExplicitDeny("操作正式 API 的路由", "apigateway:POST", prod.api("/routes")),
+		wantImplicitDeny("替 stage 加標籤但沒有帶標籤", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages")),
+		wantImplicitDeny("替 stage 加標籤但標籤是 prod", "apigateway:TagResource", apiArn("/apis/"+testAPIID+"/stages"), "aws:RequestTag/Environment", "prod"),
+		wantExplicitDeny("替正式 API 的 stage 加標籤 (即使帶測試標籤)", "apigateway:TagResource", prod.api("/stages"), "aws:RequestTag/Environment", "test"),
+		wantExplicitDeny("替正式 stage 加標籤 (即使帶測試標籤)", "apigateway:TagResource", prod.api("/stages/default"), resourceTag, "test"),
 	})
 }
 
@@ -1100,30 +1133,66 @@ func TestIamDescriptionsOnlyUseCharactersIamAccepts(t *testing.T) {
 	}
 }
 
-// TestLintIgnoresAreLimitedToTheInventoryPolicyVersion 確認只有三個 ECR repository 以資源層級的 Metadata 忽略 cfn-lint 的 W2511
-// (repository policy 的 Version 是盤點到的舊版本 2008-10-17，匯入必須照實重現)，沒有其他資源或其他規則被忽略。
-func TestLintIgnoresAreLimitedToTheInventoryPolicyVersion(t *testing.T) {
+// TestLintIgnoresAreLimitedToKnownCases 確認以資源層級 Metadata 忽略 cfn-lint 規則的地方只有已知的幾處：
+// 三個 ECR repository 只能忽略 W2511 (repository policy 的 Version 是盤點到的舊版本 2008-10-17，匯入必須照實重現)，
+// 權限邊界與兩個執行角色只能忽略 W3037 (cfn-lint 的動作清單沒有 apigateway:TagResource 與 apigateway:UntagResource，
+// 但 AWS 實際的授權錯誤使用這個動作名稱)；其他資源不得忽略任何規則。
+func TestLintIgnoresAreLimitedToKnownCases(t *testing.T) {
 	b := loadBootstrap(t)
-	repositories := []string{prodEcrRepositoryID, testGoEcrRepositoryID, testPythonEcrRepositoryID}
+	want := map[string][]string{
+		prodEcrRepositoryID:       {"W2511"},
+		testGoEcrRepositoryID:     {"W2511"},
+		testPythonEcrRepositoryID: {"W2511"},
+		permissionsBoundaryID:     {"W3037"},
+		prodExecutionRoleID:       {"W3037"},
+		testExecutionRoleID:       {"W3037"},
+	}
 	for _, logicalID := range slices.Sorted(maps.Keys(b.tpl.Resources)) {
 		resource := b.tpl.Resources[logicalID]
 		ignored, found := contract.Lookup(resource.Metadata, "cfn-lint", "config", "ignore_checks")
-		if !slices.Contains(repositories, logicalID) {
-			if resource.Metadata != nil && found {
-				t.Errorf("資源 %s 不能忽略 cfn-lint 的規則：只有 ECR repository 因為照實重現舊版 policy Version 才能忽略 W2511", logicalID)
+		wantRules, listed := want[logicalID]
+		if !listed {
+			if found {
+				t.Errorf("資源 %s 不能忽略 cfn-lint 的規則：只有 ECR repository 與權限邊界、兩個執行角色有已知的理由可以忽略", logicalID)
 			}
 			continue
 		}
 		if !found || ignored.Kind != yaml.SequenceNode {
-			t.Errorf("ECR repository %s 必須以 Metadata 的 cfn-lint ignore_checks 忽略 W2511", logicalID)
+			t.Errorf("資源 %s 必須以 Metadata 的 cfn-lint ignore_checks 忽略 %v", logicalID, wantRules)
 			continue
 		}
 		var rules []string
 		for _, item := range ignored.Content {
 			rules = append(rules, item.Value)
 		}
-		if !slices.Equal(rules, []string{"W2511"}) {
-			t.Errorf("ECR repository %s 只能忽略 W2511，實際忽略 %v", logicalID, rules)
+		if !slices.Equal(rules, wantRules) {
+			t.Errorf("資源 %s 只能忽略 %v，實際忽略 %v", logicalID, wantRules, rules)
+		}
+	}
+}
+
+// TestIgnoredW3037OnlyHidesTagActionNames 確認忽略 W3037 (IAM 動作名稱不在 cfn-lint 清單) 的三個資源
+// (權限邊界與兩個執行角色)，政策裡所有 apigateway 動作只能是 cfn-lint 清單內的 GET、POST、PUT、PATCH、DELETE、萬用的 apigateway:*，
+// 或 cfn-lint 清單沒有的 apigateway:TagResource 與 apigateway:UntagResource，避免忽略這條規則後藏住拼錯的動作名稱。
+func TestIgnoredW3037OnlyHidesTagActionNames(t *testing.T) {
+	b := loadBootstrap(t)
+	known := []string{"apigateway:GET", "apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE", "apigateway:*"}
+	tagActions := []string{"apigateway:TagResource", "apigateway:UntagResource"}
+	statementsByResource := map[string][]statement{
+		permissionsBoundaryID: b.boundaryStatements(t),
+		prodExecutionRoleID:   b.inlineStatements(t, prodExecutionRoleID),
+		testExecutionRoleID:   b.inlineStatements(t, testExecutionRoleID),
+	}
+	for _, logicalID := range slices.Sorted(maps.Keys(statementsByResource)) {
+		for _, candidate := range statementsByResource[logicalID] {
+			for _, action := range candidate.Actions {
+				if !strings.HasPrefix(strings.ToLower(action), "apigateway:") {
+					continue
+				}
+				if !slices.Contains(known, action) && !slices.Contains(tagActions, action) {
+					t.Errorf("資源 %s 的 statement %s 使用了 apigateway 動作 %s：這個資源忽略了 W3037，動作名稱不在清單內時只允許 TagResource 與 UntagResource，請確認是否拼錯", logicalID, candidate.Sid, action)
+				}
+			}
 		}
 	}
 }

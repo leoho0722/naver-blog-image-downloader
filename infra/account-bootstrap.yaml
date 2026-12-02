@@ -91,12 +91,12 @@ Parameters:
     ConstraintDescription: repository 名稱格式不符。
 
 Resources:
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   # ECR repository：三者都以匯入接管 (DeletionPolicy 為 Retain)，刪除 stack 或替換資源時映像都會保留。
   # 標籤可變性、掃描與加密等於 2026-12-02 的盤點結果；repository policy 是 Lambda 自動產生的版本。
   # 生命週期只保留最近 10 個映像：規則用 tagStatus any，不依賴標籤格式，
   # 正式的 <版號>-<commit> 標籤與測試的 <commit>-<run_id>-<attempt> 標籤都適用，依推送時間保留最新的 10 個。
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   ProdEcrRepository:
     Type: AWS::ECR::Repository
     # 盤點到的 policy Version 是 2008-10-17，匯入須照實重現，故忽略 cfn-lint 的舊版本警告 W2511。
@@ -205,15 +205,21 @@ Resources:
       LifecyclePolicy:
         LifecyclePolicyText: '{"rules":[{"rulePriority":1,"description":"Keep the 10 most recent images","selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},"action":{"type":"expire"}}]}'
 
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   # 權限邊界 naver-test-boundary：測試執行角色建立的每個角色 (Lambda 執行角色) 都必須附上它，
   # 角色實際可用的權限是「自己的政策」與「這份邊界」的交集，所以測試角色再怎麼被改寫也碰不到正式資源。
   # 範圍與測試執行角色相同：test- 開頭的函式與 bucket、secret:test/*、/aws/lambda/test-* 日誌群組，
   # 以及 API Gateway 的測試資源；邊界不含任何 IAM 或 sts 權限，因此測試角色無法再建立或提升其他角色。
   # 它是這個 stack 唯一的受管政策，刪除政策為 RetainExceptOnCreate。
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   TestPermissionsBoundary:
     Type: AWS::IAM::ManagedPolicy
+    # cfn-lint 動作清單缺 apigateway:TagResource／UntagResource (AWS 授權錯誤用此名稱)，故忽略 W3037。
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks:
+            - W3037
     DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
@@ -256,19 +262,20 @@ Resources:
             Effect: Allow
             Action: secretsmanager:GetSecretValue
             Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:test/*
-          # API Gateway 的測試資源 (與測試執行角色相同範圍)：建立時要求標籤 Environment=test。
+          # API Gateway 的測試資源 (與測試執行角色相同範圍)：建立時要求標籤 Environment=test，含 TagResource。
           - Sid: CreateTaggedTestApis
             Effect: Allow
             Action:
               - apigateway:POST
               - apigateway:PUT
+              - apigateway:TagResource
             Resource:
               - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis
               - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages
             Condition:
               StringEquals:
                 aws:RequestTag/Environment: test
-          # HTTP API 與 stage 的修改、刪除與讀取：資源上已有標籤 Environment=test 才允許。
+          # HTTP API 與 stage 的修改、刪除、讀取與標籤異動：資源上已有標籤 Environment=test 才允許。
           - Sid: ManageTaggedTestApis
             Effect: Allow
             Action:
@@ -277,6 +284,8 @@ Resources:
               - apigateway:PUT
               - apigateway:PATCH
               - apigateway:DELETE
+              - apigateway:TagResource
+              - apigateway:UntagResource
             Resource:
               - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*
               - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages/*
@@ -309,14 +318,20 @@ Resources:
               - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${ProdApiId}/*
               - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*${ProdApiId}*
 
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   # 正式執行角色 naver-cfn-exec-prod：CloudFormation 更新 prod-* stack 時使用。
   # 只能管理「參數傳入的正式資源」：一個函式、一個 Lambda 角色、兩個受管政策、一個 bucket 本身、一個日誌群組，
   # 以及正式 API ID 底下的 API Gateway 資源；不含任何其他專案的資源，也不能讀寫 bucket 裡的物件。
   # 沒有 cloudformation:DeleteStack；正式角色不使用權限邊界，所以沒有任何邊界相關權限。
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   ProdExecutionRole:
     Type: AWS::IAM::Role
+    # cfn-lint 動作清單缺 apigateway:TagResource／UntagResource (AWS 授權錯誤用此名稱)，故忽略 W3037。
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks:
+            - W3037
     DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
@@ -464,6 +479,8 @@ Resources:
                   - apigateway:PUT
                   - apigateway:PATCH
                   - apigateway:DELETE
+                  - apigateway:TagResource
+                  - apigateway:UntagResource
                 Resource:
                   - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${ProdApiId}
                   - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${ProdApiId}/*
@@ -485,15 +502,21 @@ Resources:
                   - cloudformation:DeleteStackSet
                 Resource: "*"
 
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   # 測試執行角色 naver-cfn-exec-test：CloudFormation 更新 test-* stack 時使用。
   # 只能管理 test- 開頭的函式、角色、受管政策與 bucket、/aws/lambda/test-* 日誌群組、test/* secret，
   # 以及 API Gateway 的測試範圍 (HTTP API 與 stage 依 Environment=test 標籤，路由與整合排除正式 API)。
   # 同帳號內測試部署會部署任意分支的程式，所以：建立角色必須附上 naver-test-boundary、不能移除或換掉邊界、
   # 明確拒絕正式資源與正式 API ID、明確拒絕修改部署角色、執行角色與邊界政策；沒有 cloudformation:DeleteStack。
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   TestExecutionRole:
     Type: AWS::IAM::Role
+    # cfn-lint 動作清單缺 apigateway:TagResource／UntagResource (AWS 授權錯誤用此名稱)，故忽略 W3037。
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks:
+            - W3037
     DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
     Properties:
@@ -641,19 +664,20 @@ Resources:
                 Effect: Allow
                 Action: secretsmanager:DescribeSecret
                 Resource: !Sub arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:test/*
-              # API Gateway 建立 HTTP API 與 stage：請求必須帶標籤 Environment=test。
+              # API Gateway 建立 HTTP API 與 stage：請求必須帶標籤 Environment=test；建 stage 時 CloudFormation 另會呼叫 TagResource，條件相同。
               - Sid: CreateTaggedTestApis
                 Effect: Allow
                 Action:
                   - apigateway:POST
                   - apigateway:PUT
+                  - apigateway:TagResource
                 Resource:
                   - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis
                   - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages
                 Condition:
                   StringEquals:
                     aws:RequestTag/Environment: test
-              # HTTP API 與 stage 的修改、刪除與讀取：資源上已有標籤 Environment=test 才允許。
+              # HTTP API 與 stage 的修改、刪除、讀取與標籤異動：資源上已有標籤 Environment=test 才允許。
               - Sid: ManageTaggedTestApis
                 Effect: Allow
                 Action:
@@ -662,6 +686,8 @@ Resources:
                   - apigateway:PUT
                   - apigateway:PATCH
                   - apigateway:DELETE
+                  - apigateway:TagResource
+                  - apigateway:UntagResource
                 Resource:
                   - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*
                   - !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages/*
@@ -752,14 +778,14 @@ Resources:
                   - cloudformation:DeleteStackSet
                 Resource: "*"
 
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   # 正式部署角色 naver-deploy-prod：只信任 production environment 的 workflow (OIDC)。
   # 信任帳戶內既有的 GitHub OIDC provider，要求 audience 為 sts.amazonaws.com，
   # sub 只接受「不可變前綴 + :environment:production」(StringEquals，不用萬用字元，
   # 所以 repo 改名或他人建立同名 repo 都無法冒用)。
   # 權限只有 prod- 開頭 stack 的變更集、正式映像的推送，以及把正式執行角色交給 CloudFormation；
   # 本身不能建立任何資源，也沒有 cloudformation:DeleteStack。
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   ProdDeployRole:
     Type: AWS::IAM::Role
     DeletionPolicy: RetainExceptOnCreate
@@ -841,10 +867,10 @@ Resources:
                   - cloudformation:DeleteStackSet
                 Resource: "*"
 
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   # 測試部署角色 naver-deploy-test：只信任 test environment 的 workflow (OIDC)，其餘設計與正式部署角色相同，
   # 範圍換成 test- 開頭的 stack、兩個測試 ECR repository 與測試執行角色。
-  # ---------------------------------------------------------------------------
+  # ------------------------------
   TestDeployRole:
     Type: AWS::IAM::Role
     DeletionPolicy: RetainExceptOnCreate

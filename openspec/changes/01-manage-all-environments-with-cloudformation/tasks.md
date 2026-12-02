@@ -15,7 +15,7 @@
 
 ## 3. 測試環境遷移
 
-- [ ] 3.1 [after: 2.4, 5.1] 主對話以新模板重建測試環境。執行前向使用者說明將清空的測試 bucket、刪除的 `test-photo-resources` 與 `test-api-gateway` 舊 stack 及要手動清除的保留資源，取得同意後執行；再以 `naver-test-deployer`、`--role-arn` 指定測試執行角色，以測試參數檔依序部署 `test-photo-resources`、`test-ai-parser` 與 `test-api-gateway`，受保護值（Anthropic secret ARN、測試 Web 來源）只在這次由本機給定（必要時先擴充 `NaverTestDeployerPolicy`，含對測試執行角色的 `iam:PassRole`）；之後以只傳參數檔與映像參數的 `aws cloudformation deploy` 再更新一次，確認受保護值沿用前值。完成後：三個 stack 由測試執行角色建立；測試 preview 以新 API 設定重建，AI 與 Python 模式各跑 1.3 的桌面版文章得到 23 張，AI 任務的打包下載成功；在節流下單人測試沒有被拒（若被拒，調整模板中的節流值並記錄實際值）；Go 函式的環境變數不含金鑰；受保護值在第二次更新後不變；結果寫回驗收紀錄。
+- [x] 3.1 [after: 2.4, 5.1] 主對話以新模板重建測試環境。執行前向使用者說明將清空的測試 bucket、刪除的 `test-photo-resources` 與 `test-api-gateway` 舊 stack 及要手動清除的保留資源，取得同意後執行；再以 `naver-test-deployer`、`--role-arn` 指定測試執行角色，以測試參數檔依序部署 `test-photo-resources`、`test-ai-parser` 與 `test-api-gateway`，受保護值（Anthropic secret ARN、測試 Web 來源）只在這次由本機給定（必要時先擴充 `NaverTestDeployerPolicy`，含對測試執行角色的 `iam:PassRole`）；之後以只傳參數檔與映像參數的 `aws cloudformation deploy` 再更新一次，確認受保護值沿用前值。完成後：三個 stack 由測試執行角色建立；測試 preview 以新 API 設定重建，AI 與 Python 模式各跑 1.3 的桌面版文章得到 23 張，AI 任務的打包下載成功；在節流下單人測試沒有被拒（若被拒，調整模板中的節流值並記錄實際值）；Go 函式的環境變數不含金鑰；受保護值在第二次更新後不變；結果寫回驗收紀錄。
   - spectra-exclude: backend-ai-photo-parser / Rotate the API key without redeploying | 需要新的 Lambda 執行環境讀取 Secrets Manager 才能觀察；本變更只改模板、不改讀取方式，以 add-go-agent-photo-parser 5.12 的輪替驗收為證據
 
 ## 4. 正式資源接管
@@ -131,3 +131,15 @@
 
 - 由 `haiku-max-implementer` 新增 `.github/workflows/infra-ci.yml`（`Infra CI`：push 與 PR 到 `main` 且變動 `infra/**` 或 `.github/workflows/**` 時觸發，workflow 層級 `contents: read`、checkout 不保存憑證；三個 job：`cfn-lint==1.61.0` 檢查 `infra/*.yaml`、以 `go install` 鎖定 `actionlint@v1.7.12` 後檢查全部 workflow、在 `infra/contract` 執行 `go test -race ./account ./workflows`），並把 `backend-go-ci.yml` 的觸發路徑縮為 Go 目錄、共用 fixtures、`infra/ai-parser.yaml`、兩份共用模板（`apps/backend-go/infra_contract_test.go` 讀它們）、`infra/params/test-ai-parser.json`、`infra/contract/**` 與自身，另加只有 `contents: read` 的 `go test -race ./aiparser` job。新增 `infra_ci_test.go` 與 `backend_go_ci_test.go`。
 - 一次通過：`actionlint`（全部 workflow）沒有訊息；`uvx cfn-lint infra/*.yaml`（含 5.5 才刪除的兩份舊測試模板）沒有訊息；`gofmt -l`、`go vet ./...` 沒有訊息；`go test -race -count=1 ./...` 全部通過（`workflows` 共 54 個頂層測試）。沒有任何 workflow 以 `workflow_run` 監聽 `Infra CI`。
+
+### 3.1 以新模板重建測試環境（2026-12-02）
+
+- 前置：使用者以 root 執行腳本，把 `NaverTestDeployerPolicy` 更新為 v3（stack 範圍加上 `test-ai-parser`，新增把 `naver-cfn-exec-test` 交給 CloudFormation 的 `iam:PassRole`）。兩個測試映像以標籤 `4721d3dcd56c-manual-31` 推送到測試 ECR。舊測試 bucket 原本就沒有物件；舊的 `test-api-gateway` 與 `test-photo-resources` 以 `naver-test-deployer` 自己的權限刪除（不帶 `--role-arn`，舊 HTTP API 沒有 `Environment` 標籤），舊模板沒有保留政策，資源隨 stack 一起刪除。測試 secret 的 ARN 只記在 repo 外。
+- 第一次建立：`test-photo-resources`、`test-ai-parser` 經測試執行角色 `CREATE_COMPLETE`；`test-api-gateway` 失敗，原因是建立帶標籤的 stage 時 CloudFormation 另外呼叫 `apigateway:TagResource`，測試執行角色沒有這個權限。失敗的 stack（`ROLLBACK_COMPLETE`）已刪除。
+- 修正 2.5 的模板：由原實作者在測試執行角色與 `naver-test-boundary` 的建立段落（`aws:RequestTag/Environment=test`）加入 `apigateway:TagResource`，在管理段落（`aws:ResourceTag/Environment=test`）加入 `TagResource` 與 `UntagResource`；正式執行角色的 `ManageProdApi` 也加入兩者，資源範圍不變；政策模擬測試新增 31 個案例。`cfn-lint` 1.61.0 的 API Gateway 動作清單沒有這兩個動作（W3037），因此在這三個 IAM 資源層級忽略 W3037；`TestLintIgnoresAreLimitedToKnownCases` 限定只有這三個資源能忽略 W3037、三個 ECR repository 只能忽略 W2511，`TestIgnoredW3037OnlyHidesTagActionNames` 限定這三個資源中不在標準清單的 API Gateway 動作只能是這兩個。主對話把忽略暫時換成無效代碼重跑 `cfn-lint`，W3037 只出現在 `tagresource`（5 處）與 `untagresource`（3 處），這三個資源的其他動作名稱都通過檢查。修正後 `uvx cfn-lint infra/*.yaml` 沒有訊息；`gofmt -l`、`go vet ./...` 沒有訊息；`go test -race -count=1 ./...` 全部通過；模板 50,012 位元組。
+- 以 `naver-prod-deployer` 更新 `naver-account-bootstrap`：change set 修改 `ProdExecutionRole`、`TestExecutionRole` 的 `Policies` 與 `TestPermissionsBoundary` 的 `PolicyDocument`（另含 `Metadata`）；兩個部署角色也列為 Modify，但來源是 `ResourceAttribute`、評估為 `Dynamic`、起因為執行角色的 `Arn`（部署角色政策以 `!GetAtt` 引用，ARN 不會改變），全部 `Replacement: False`。執行後 `UPDATE_COMPLETE`。
+- 重新執行第一次建立：三個 stack 都是 `CREATE_COMPLETE`，`RoleARN` 都是 `naver-cfn-exec-test`。stage 建立成功，證實 `apigateway:TagResource` 是正確的動作名稱；`UntagResource` 這次沒有用到，尚未實測。
+- 第二次部署只傳 repo 參數檔與映像參數：三個 stack 都是空的 change set（沒有任何變更），受保護值沿用前值。前後比對：API 與 bucket 的 CORS 來源都是 `http://localhost:4173`；Go 函式的 secret ARN 與第一次給定的值相同（在腳本內比對，值未輸出）；兩個函式的映像 digest 不變。
+- 其他檢查：Go 函式的環境變數只有 secret ARN，沒有金鑰；記憶體 2048 MB、逾時 360 秒、`x86_64`，沒有保留並行數；兩個執行角色都帶 `naver-test-boundary`；`test-GoFunctionArn`、`test-PhotoBucketName`、`test-PythonFunctionArn` 三個 export 存在。預檢請求回傳 204，允許來源 `http://localhost:4173`，允許標頭 `content-type,idempotency-key`。
+- 端到端（1.3 的桌面版文章）：以腳本帶 `Origin: http://localhost:4173` 呼叫新 API，Python 模式與 AI 模式都完成並得到 23 張，兩者的打包都成功，下載的 ZIP 各有 23 個檔案（回報 23）。Go 函式日誌記錄 AI 模型呼叫 1 次、結果成功，任務 `photo_count` 為 23，表示新角色讀得到 secret。測試 preview 以新 API 設定重建（打包檔指向新的 API ID），以 Claude in Chrome 實際操作，AI 與 Python 模式都顯示 23 張，主控台沒有錯誤；瀏覽器端沒有按「下載全部」（會存檔到使用者電腦），ZIP 內容以腳本驗證。
+- 節流：stage 為每秒 2 次、突發 5 次，以上單人測試（每 3 秒輪詢）沒有任何請求被拒，節流值不需調整。
