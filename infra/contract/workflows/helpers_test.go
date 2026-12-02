@@ -1,0 +1,734 @@
+package workflows
+
+import (
+	"fmt"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/leoho0722/naver-blog-image-downloader/infra/contract"
+	"gopkg.in/yaml.v3"
+)
+
+// 這個檔案放各 workflow 測試共用的輔助函式，命名不帶特定 workflow，
+// 之後其他 workflow 的測試檔 (測試環境部署、Web CD) 也從這裡取用。
+
+// headSHAExpression 是 workflow_run 觸發時「Backend CI 或 Web CI 驗證過的那個 commit」的運算式。
+const headSHAExpression = "${{ github.event.workflow_run.head_sha }}"
+
+// mainPushSourceClauses 是 workflow_run 觸發的 CD workflow，每個 job 的 if 都必須有的四個條件：
+// 觸發端的 CI 成功、由 push 觸發、來自本 repo (不是 fork)、分支是 main。
+var mainPushSourceClauses = []string{
+	"github.event.workflow_run.conclusion == 'success'",
+	"github.event.workflow_run.event == 'push'",
+	"github.event.workflow_run.head_repository.full_name == github.repository",
+	"github.event.workflow_run.head_branch == 'main'",
+}
+
+// statusFunctions 是會改變 job「前面的 job 失敗就不執行」預設行為的狀態函式；
+// 部署與發版的 job 不能使用它們，否則前一個 job 失敗後仍可能繼續往下跑。
+var statusFunctions = []string{"always()", "failure()", "cancelled()"}
+
+// shellBoundaries 是 shell 裡分隔兩個指令的符號；切出指令時，這些符號本身也是一個 token。
+var shellBoundaries = []string{";", ")", "$(", "&&", "||", "|"}
+
+// shellLeadingKeywords 是可能出現在指令最前面的 shell 關鍵字，切出指令時會先去掉，才能看到真正執行的程式。
+var shellLeadingKeywords = []string{"if", "!", "then", "else", "elif", "fi", "while", "do", "done", "{", "}"}
+
+// secretReference 比對運算式裡的 secrets.<名稱>，第一個括號是名稱。
+var secretReference = regexp.MustCompile(`secrets\.([A-Za-z0-9_]+)`)
+
+// varReference 比對運算式裡的 vars.<名稱>，第一個括號是名稱。
+var varReference = regexp.MustCompile(`\bvars\.([A-Za-z0-9_]+)`)
+
+// shellVariable 比對單純的 shell 變數參照 ($NAME 或 ${NAME})，第一個括號是變數名稱。
+var shellVariable = regexp.MustCompile(`^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$`)
+
+// stepView 是 job 裡一個步驟解析後的樣子。
+type stepView struct {
+	// Index 是步驟在 job 裡的位置，從 0 開始。
+	Index int
+	// Name 是步驟的 name，沒有寫時是空字串。
+	Name string
+	// ID 是步驟的 id，沒有寫時是空字串。
+	ID string
+	// Uses 是步驟呼叫的 action (uses)，不是 action 步驟時是空字串。
+	Uses string
+	// Run 是步驟的 shell 指令 (run)，不是指令步驟時是空字串。
+	Run string
+	// With 是步驟 with 底下的輸入，沒有寫時是空的 map。
+	With map[string]string
+	// Env 是步驟 env 底下的環境變數，沒有寫時是空的 map。
+	Env map[string]string
+	// ContinueOnError 是步驟的 continue-on-error 原文，沒有寫時是空字串。
+	ContinueOnError string
+	// WorkingDirectory 是步驟的 working-directory，沒有寫時是空字串 (在 repo 根目錄執行)。
+	WorkingDirectory string
+}
+
+// cloudFormationDeploy 是 job 裡的一個 aws cloudformation deploy 指令，連同它所在的步驟。
+type cloudFormationDeploy struct {
+	// Step 是指令所在的步驟。
+	Step stepView
+	// Tokens 是指令的 token，第一個是 aws。
+	Tokens []string
+	// StepCommands 是同一個步驟裡的所有指令，用來找出產生參數檔複本的 jq 指令。
+	StepCommands [][]string
+}
+
+// loadWorkflowFile 載入 .github/workflows 底下的一份 workflow，失敗時讓測試立刻失敗。
+func loadWorkflowFile(t *testing.T, fileName string) *contract.Workflow {
+	t.Helper()
+	path, err := contract.RepoPath(WorkflowsDir, fileName)
+	if err != nil {
+		t.Fatalf("找不到 %s 的位置：%v", fileName, err)
+	}
+	workflow, err := contract.LoadWorkflow(path)
+	if err != nil {
+		t.Fatalf("載入 %s 失敗：%v", fileName, err)
+	}
+	return workflow
+}
+
+// mustJob 取出指定名稱的 job 節點，找不到時讓測試立刻失敗。
+func mustJob(t *testing.T, workflow *contract.Workflow, name string) *yaml.Node {
+	t.Helper()
+	job, ok := workflow.Job(name)
+	if !ok {
+		t.Fatalf("%s 沒有名為 %s 的 job", workflow.Path, name)
+	}
+	return job
+}
+
+// scalarText 取出純量節點的文字；節點是 nil 或不是純量時回傳 ("", false)。
+func scalarText(node *yaml.Node) (string, bool) {
+	if node == nil || node.Kind != yaml.ScalarNode {
+		return "", false
+	}
+	return node.Value, true
+}
+
+// textAt 沿著 path 一層一層往下找，回傳最後那個純量的文字；找不到或最後不是純量時回傳 ("", false)。
+func textAt(node *yaml.Node, path ...string) (string, bool) {
+	found, ok := contract.Lookup(node, path...)
+	if !ok {
+		return "", false
+	}
+	return scalarText(found)
+}
+
+// mappingKeys 回傳 mapping 節點所有的鍵，順序和檔案裡寫的相同；節點是 nil 或不是 mapping 時回傳 nil。
+func mappingKeys(node *yaml.Node) []string {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	keys := make([]string, 0, len(node.Content)/2)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		keys = append(keys, node.Content[i].Value)
+	}
+	return keys
+}
+
+// stringMap 把「值都是純量」的 mapping 節點轉成 map；節點是 nil 時回傳空的 map，
+// 節點不是 mapping 或有值不是純量時讓測試立刻失敗。where 只用在失敗訊息。
+func stringMap(t *testing.T, node *yaml.Node, where string) map[string]string {
+	t.Helper()
+	result := map[string]string{}
+	if node == nil {
+		return result
+	}
+	if node.Kind != yaml.MappingNode {
+		t.Fatalf("%s 必須是 mapping (第 %d 行)", where, node.Line)
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		value, ok := scalarText(node.Content[i+1])
+		if !ok {
+			t.Fatalf("%s 的 %s 必須是單純的文字 (第 %d 行)", where, node.Content[i].Value, node.Content[i+1].Line)
+		}
+		result[node.Content[i].Value] = value
+	}
+	return result
+}
+
+// stringList 把「項目都是純量」的清單節點轉成字串清單；節點不是清單或有項目不是純量時讓測試立刻失敗。
+// where 只用在失敗訊息。
+func stringList(t *testing.T, node *yaml.Node, where string) []string {
+	t.Helper()
+	if node == nil || node.Kind != yaml.SequenceNode {
+		t.Fatalf("%s 必須是清單", where)
+	}
+	items := make([]string, 0, len(node.Content))
+	for _, item := range node.Content {
+		value, ok := scalarText(item)
+		if !ok {
+			t.Fatalf("%s 的項目必須是單純的文字 (第 %d 行)", where, item.Line)
+		}
+		items = append(items, value)
+	}
+	return items
+}
+
+// permissionsOf 回傳 workflow 或 job 的 permissions 設定。
+// 沒有 permissions 鍵時 present 為 false；有的話 grants 是「權限名稱 -> 值」，permissions: {} 回傳空的 map。
+// permissions 寫成字串 (例如 read-all) 時讓測試立刻失敗，因為本專案一律逐項列出權限。
+func permissionsOf(t *testing.T, node *yaml.Node, where string) (grants map[string]string, present bool) {
+	t.Helper()
+	found, ok := contract.Lookup(node, "permissions")
+	if !ok {
+		return nil, false
+	}
+	if found.Kind != yaml.MappingNode {
+		t.Fatalf("%s 的 permissions 必須逐項列出權限 (mapping)，不接受 read-all 這類簡寫 (第 %d 行)", where, found.Line)
+	}
+	return stringMap(t, found, where+" 的 permissions"), true
+}
+
+// jobSteps 解析 job 的 steps 清單；沒有 steps 或步驟的欄位型別不對時讓測試立刻失敗。
+func jobSteps(t *testing.T, job *yaml.Node, jobName string) []stepView {
+	t.Helper()
+	stepsNode, ok := contract.Lookup(job, "steps")
+	if !ok || stepsNode.Kind != yaml.SequenceNode {
+		t.Fatalf("job %s 沒有 steps 清單", jobName)
+	}
+	steps := make([]stepView, 0, len(stepsNode.Content))
+	for index, node := range stepsNode.Content {
+		where := fmt.Sprintf("job %s 的第 %d 個步驟", jobName, index+1)
+		withNode, _ := contract.Lookup(node, "with")
+		envNode, _ := contract.Lookup(node, "env")
+
+		step := stepView{
+			Index: index,
+			With:  stringMap(t, withNode, where+" 的 with"),
+			Env:   stringMap(t, envNode, where+" 的 env"),
+		}
+		step.Name, _ = textAt(node, "name")
+		step.ID, _ = textAt(node, "id")
+		step.Uses, _ = textAt(node, "uses")
+		step.Run, _ = textAt(node, "run")
+		step.ContinueOnError, _ = textAt(node, "continue-on-error")
+		step.WorkingDirectory, _ = textAt(node, "working-directory")
+		steps = append(steps, step)
+	}
+	return steps
+}
+
+// findStep 回傳第一個符合條件的步驟；找不到時第二個回傳值是 false。
+func findStep(steps []stepView, match func(stepView) bool) (stepView, bool) {
+	for _, step := range steps {
+		if match(step) {
+			return step, true
+		}
+	}
+	return stepView{}, false
+}
+
+// conditionClauses 把 if 條件以 && 切成一段一段，每段去掉前後空白並把連續的空白壓成一個空格。
+// 外層若包著 ${{ }} 會先去掉。
+func conditionClauses(expression string) []string {
+	expression = strings.TrimSpace(expression)
+	expression = strings.TrimSuffix(strings.TrimPrefix(expression, "${{"), "}}")
+	parts := strings.Split(expression, "&&")
+	clauses := make([]string, 0, len(parts))
+	for _, part := range parts {
+		clause := strings.Join(strings.Fields(part), " ")
+		if clause != "" {
+			clauses = append(clauses, clause)
+		}
+	}
+	return clauses
+}
+
+// requireMainPushConditions 確認 job 的 if 是以 && 串起來、且包含四個來源條件 (見 mainPushSourceClauses)，
+// 並且沒有 || 或會改變預設行為的狀態函式。
+func requireMainPushConditions(t *testing.T, workflow *contract.Workflow, jobName string) {
+	t.Helper()
+	job := mustJob(t, workflow, jobName)
+	expression, ok := textAt(job, "if")
+	if !ok {
+		t.Errorf("job %s 沒有 if 條件，fork 的 pull request 或非 main 的 run 也會執行它", jobName)
+		return
+	}
+	if strings.Contains(expression, "||") {
+		t.Errorf("job %s 的 if 含有 ||，來源條件必須全部成立才能執行：%s", jobName, expression)
+	}
+	clauses := conditionClauses(expression)
+	for _, want := range mainPushSourceClauses {
+		if !slices.Contains(clauses, want) {
+			t.Errorf("job %s 的 if 缺少條件 %q，實際的條件是 %q", jobName, want, clauses)
+		}
+	}
+	for _, function := range statusFunctions {
+		if strings.Contains(expression, function) {
+			t.Errorf("job %s 的 if 使用了 %s，前一個 job 失敗時它仍可能執行", jobName, function)
+		}
+	}
+}
+
+// requireMainCommitVerified 確認 job 的前兩個步驟是「checkout 觸發的 commit」與「確認它位於 origin/main」：
+// checkout 取 workflow_run.head_sha，確認步驟先取得 origin/main，再以 git merge-base --is-ancestor 檢查，
+// 檢查失敗時步驟會失敗 (沒有 || true 之類的放行寫法)。
+// forbidCredentials 為 true 時，checkout 還必須設 persist-credentials: false；
+// 需要用保存的憑證把 tag 推回 GitHub 的 job (例如 release) 傳 false。
+func requireMainCommitVerified(t *testing.T, jobName string, steps []stepView, forbidCredentials bool) {
+	t.Helper()
+	if len(steps) < 2 {
+		t.Fatalf("job %s 至少要有 checkout 與確認 main 兩個步驟，實際只有 %d 個", jobName, len(steps))
+	}
+	checkout, verify := steps[0], steps[1]
+
+	if !strings.HasPrefix(checkout.Uses, "actions/checkout@") {
+		t.Errorf("job %s 的第一個步驟必須是 actions/checkout，實際是 %q", jobName, checkout.Uses)
+	}
+	if checkout.With["ref"] != headSHAExpression {
+		t.Errorf("job %s 的 checkout 必須取 %s，實際是 %q", jobName, headSHAExpression, checkout.With["ref"])
+	}
+	if checkout.With["fetch-depth"] != "0" {
+		t.Errorf("job %s 的 checkout 必須取得完整歷史 (fetch-depth: 0)，才能判斷 commit 是否在 main，實際是 %q", jobName, checkout.With["fetch-depth"])
+	}
+	if forbidCredentials && checkout.With["persist-credentials"] != "false" {
+		t.Errorf("job %s 的 checkout 必須設 persist-credentials: false，實際是 %q", jobName, checkout.With["persist-credentials"])
+	}
+	if checkout.ContinueOnError != "" || verify.ContinueOnError != "" {
+		t.Errorf("job %s 的 checkout 與確認 main 的步驟不能設 continue-on-error", jobName)
+	}
+
+	if verify.Env["HEAD_SHA"] != headSHAExpression {
+		t.Errorf("job %s 確認 main 的步驟必須以 env 傳入 HEAD_SHA=%s，實際是 %q", jobName, headSHAExpression, verify.Env["HEAD_SHA"])
+	}
+	fetches := findCommands(verify.Run, "git", "fetch")
+	if len(fetches) != 1 || !slices.Contains(fetches[0], "origin") || !slices.ContainsFunc(fetches[0], func(token string) bool {
+		return strings.Contains(token, "refs/heads/main")
+	}) {
+		t.Errorf("job %s 確認 main 的步驟必須先以 git fetch 取得 origin 的 main，實際的 git fetch 指令是 %q", jobName, fetches)
+	}
+	ancestors := findCommands(verify.Run, "git", "merge-base", "--is-ancestor")
+	if len(ancestors) != 1 || len(ancestors[0]) < 5 || ancestors[0][3] != "$HEAD_SHA" || ancestors[0][4] != "origin/main" {
+		t.Errorf("job %s 確認 main 的步驟必須執行 git merge-base --is-ancestor \"$HEAD_SHA\" origin/main，實際是 %q", jobName, ancestors)
+	}
+	if fetchIndex, ancestorIndex := commandIndex(verify.Run, "git", "fetch"), commandIndex(verify.Run, "git", "merge-base"); fetchIndex < 0 || ancestorIndex < 0 || fetchIndex > ancestorIndex {
+		t.Errorf("job %s 必須先 git fetch 再 git merge-base (fetch 位置 %d，merge-base 位置 %d)", jobName, fetchIndex, ancestorIndex)
+	}
+	if commandIndex(verify.Run, "true") >= 0 || commandIndex(verify.Run, ":") >= 0 {
+		t.Errorf("job %s 確認 main 的步驟不能以 || true 之類的寫法放行", jobName)
+	}
+	if commandIndex(verify.Run, "exit", "1") < 0 {
+		t.Errorf("job %s 確認 main 的步驟在 commit 不在 main 時必須 exit 1", jobName)
+	}
+}
+
+// shellTokens 把一行 shell 指令切成 token：以空白分隔，單引號與雙引號內的內容算同一個 token (引號本身不留)，
+// 引號外的 ;、)、$(、&&、||、| 各自獨立成一個 token。這個切法只為了檢查本專案自己寫的指令，不是完整的 shell 剖析，
+// 不處理跳脫字元、heredoc 與引號內的 $(...)。
+func shellTokens(line string) []string {
+	var tokens []string
+	var current strings.Builder
+	inToken := false
+	var quote rune
+	flush := func() {
+		if inToken {
+			tokens = append(tokens, current.String())
+			current.Reset()
+			inToken = false
+		}
+	}
+
+	runes := []rune(line)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		next := rune(0)
+		if i+1 < len(runes) {
+			next = runes[i+1]
+		}
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				current.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			quote = r
+			inToken = true
+		case r == ' ' || r == '\t':
+			flush()
+		case r == ';' || r == ')':
+			flush()
+			tokens = append(tokens, string(r))
+		case r == '$' && next == '(':
+			flush()
+			tokens = append(tokens, "$(")
+			i++
+		case r == '&' && next == '&':
+			flush()
+			tokens = append(tokens, "&&")
+			i++
+		case r == '|' && next == '|':
+			flush()
+			tokens = append(tokens, "||")
+			i++
+		case r == '|':
+			flush()
+			tokens = append(tokens, "|")
+		default:
+			current.WriteRune(r)
+			inToken = true
+		}
+	}
+	flush()
+	return tokens
+}
+
+// shellCommands 把一段 run 的內容切成一個個指令，每個指令是一串 token。
+// 行尾反斜線接續的行會先接成一行；空白行與 # 開頭的註解行略過；
+// 以 ;、)、$(、&&、||、| 為界切開，並去掉指令最前面的 if、! 等關鍵字，所以 if ! grep -q x f 切出來的指令是 grep -q x f。
+func shellCommands(run string) [][]string {
+	joined := strings.ReplaceAll(run, "\\\n", " ")
+	var commands [][]string
+	for _, line := range strings.Split(joined, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		var current []string
+		finish := func() {
+			for len(current) > 0 && slices.Contains(shellLeadingKeywords, current[0]) {
+				current = current[1:]
+			}
+			if len(current) > 0 {
+				commands = append(commands, current)
+			}
+			current = nil
+		}
+		for _, token := range shellTokens(trimmed) {
+			if slices.Contains(shellBoundaries, token) {
+				finish()
+				continue
+			}
+			current = append(current, token)
+		}
+		finish()
+	}
+	return commands
+}
+
+// findCommands 回傳 run 裡所有「以 words 開頭」的指令，例如 findCommands(run, "aws", "ecr", "describe-images")。
+func findCommands(run string, words ...string) [][]string {
+	var found [][]string
+	for _, command := range shellCommands(run) {
+		if len(command) >= len(words) && slices.Equal(command[:len(words)], words) {
+			found = append(found, command)
+		}
+	}
+	return found
+}
+
+// commandIndex 回傳第一個以 words 開頭的指令在 shellCommands(run) 裡的位置，用來比較兩個指令的先後；找不到回傳 -1。
+func commandIndex(run string, words ...string) int {
+	for index, command := range shellCommands(run) {
+		if len(command) >= len(words) && slices.Equal(command[:len(words)], words) {
+			return index
+		}
+	}
+	return -1
+}
+
+// flagValues 回傳指令中某個選項後面的值：從選項的下一個 token 開始，到下一個以 - 開頭的 token (下一個選項) 之前。
+// 指令沒有這個選項時 found 為 false。
+func flagValues(command []string, flag string) (values []string, found bool) {
+	index := slices.Index(command, flag)
+	if index < 0 {
+		return nil, false
+	}
+	for _, token := range command[index+1:] {
+		if strings.HasPrefix(token, "-") {
+			break
+		}
+		values = append(values, token)
+	}
+	return values, true
+}
+
+// resolveVariable 把 $NAME 或 ${NAME} 形式的 token 換成步驟 env 裡該變數的值；
+// token 不是單純的變數參照，或 env 沒有這個變數時回傳 ("", false)。
+func resolveVariable(token string, env map[string]string) (string, bool) {
+	match := shellVariable.FindStringSubmatch(token)
+	if match == nil {
+		return "", false
+	}
+	value, ok := env[match[1]]
+	return value, ok
+}
+
+// cloudFormationDeploys 回傳步驟清單裡所有 aws cloudformation deploy 指令，順序是步驟先後再加上步驟內的先後。
+func cloudFormationDeploys(steps []stepView) []cloudFormationDeploy {
+	var deploys []cloudFormationDeploy
+	for _, step := range steps {
+		if step.Run == "" {
+			continue
+		}
+		for _, command := range findCommands(step.Run, "aws", "cloudformation", "deploy") {
+			deploys = append(deploys, cloudFormationDeploy{
+				Step:         step,
+				Tokens:       command,
+				StepCommands: shellCommands(step.Run),
+			})
+		}
+	}
+	return deploys
+}
+
+// parameterSource 找出一個 aws cloudformation deploy 指令傳入的參數檔，來自 repo 的哪一個檔案 (以 repo 根目錄起算)。
+//
+// --parameter-overrides 後面必須剛好一個 file:// 路徑：aws CLI 只讀第一個值，
+// 後面再接 Key=Value 會被默默忽略，所以不能把參數檔與別的參數分開傳。
+// 路徑可以直接指向 infra/params 底下的參數檔，
+// 也可以指向同一個步驟裡 jq 以 > 寫出的複本 (複本由 infra/params 的參數檔補上映像參數產生)，這時回傳 jq 讀取的那個參數檔。
+func parameterSource(deploy cloudFormationDeploy) (string, error) {
+	values, found := flagValues(deploy.Tokens, "--parameter-overrides")
+	if !found {
+		return "", fmt.Errorf("沒有 --parameter-overrides，部署沒有傳入參數檔")
+	}
+	if len(values) != 1 {
+		return "", fmt.Errorf("--parameter-overrides 必須剛好傳入一個 file:// 參數檔 (CLI 只讀第一個值)，實際有 %d 個值：%q", len(values), values)
+	}
+	path, isFile := strings.CutPrefix(values[0], "file://")
+	if !isFile {
+		return "", fmt.Errorf("--parameter-overrides 的值必須是 file:// 開頭的參數檔，實際是 %q", values[0])
+	}
+	path = strings.ReplaceAll(path, "${RUNNER_TEMP}", "$RUNNER_TEMP")
+	if strings.HasPrefix(path, "infra/params/") {
+		return path, nil
+	}
+
+	for _, command := range deploy.StepCommands {
+		if len(command) == 0 || command[0] != "jq" {
+			continue
+		}
+		redirect := slices.Index(command, ">")
+		if redirect < 0 || redirect+1 >= len(command) || command[redirect+1] != path {
+			continue
+		}
+		for _, argument := range command[1:redirect] {
+			if strings.HasPrefix(argument, "infra/params/") {
+				return argument, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("參數檔 %s 既不在 infra/params 底下，也不是由 infra/params 的參數檔以 jq 產生的複本", path)
+}
+
+// jobNeeds 回傳 job 的 needs 清單，單一字串與清單兩種寫法都攤平成清單；沒有 needs 時回傳 nil。
+func jobNeeds(t *testing.T, job *yaml.Node, jobName string) []string {
+	t.Helper()
+	node, ok := contract.Lookup(job, "needs")
+	if !ok {
+		return nil
+	}
+	if text, isText := scalarText(node); isText {
+		return []string{text}
+	}
+	return stringList(t, node, "job "+jobName+" 的 needs")
+}
+
+// requireActionInputs 確認呼叫本地 action (uses: ./.github/actions/<名稱>) 的步驟：
+// 傳入的每個 with 輸入都是 action.yml 宣告過的輸入，而且每個「必填又沒有預設值」的輸入都有傳。
+func requireActionInputs(t *testing.T, step stepView) {
+	t.Helper()
+	directory, isLocal := strings.CutPrefix(step.Uses, "./")
+	if !isLocal {
+		t.Errorf("步驟 %q 呼叫的不是本地 action：%s", step.Name, step.Uses)
+		return
+	}
+	path, err := contract.RepoPath(directory, "action.yml")
+	if err != nil {
+		t.Errorf("找不到本地 action %s 的 action.yml：%v", step.Uses, err)
+		return
+	}
+	// action.yml 與 workflow 一樣是單一份 YAML mapping，借用 LoadWorkflow 載入 (同樣會擋下重複的鍵)。
+	action, err := contract.LoadWorkflow(path)
+	if err != nil {
+		t.Errorf("載入本地 action %s 失敗：%v", step.Uses, err)
+		return
+	}
+	inputs, ok := contract.Lookup(action.Document, "inputs")
+	if !ok {
+		t.Errorf("本地 action %s 沒有宣告 inputs", step.Uses)
+		return
+	}
+
+	declared := mappingKeys(inputs)
+	for name := range step.With {
+		if !slices.Contains(declared, name) {
+			t.Errorf("步驟 %q 傳入的輸入 %s 沒有在 %s 宣告", step.Name, name, step.Uses)
+		}
+	}
+	for _, name := range declared {
+		required, _ := textAt(inputs, name, "required")
+		_, hasDefault := contract.Lookup(inputs, name, "default")
+		if required != "true" || hasDefault {
+			continue
+		}
+		if _, given := step.With[name]; !given {
+			t.Errorf("步驟 %q 沒有傳入 %s 的必填輸入 %s", step.Name, step.Uses, name)
+		}
+	}
+}
+
+// allTexts 回傳節點底下所有純量的文字 (mapping 的鍵與值、清單的項目都算)，順序和檔案裡寫的相同。
+func allTexts(node *yaml.Node) []string {
+	if node == nil {
+		return nil
+	}
+	var texts []string
+	if node.Kind == yaml.ScalarNode {
+		texts = append(texts, node.Value)
+	}
+	for _, child := range node.Content {
+		texts = append(texts, allTexts(child)...)
+	}
+	return texts
+}
+
+// referencedNames 回傳 texts 裡所有被 pattern 比對到的名稱 (pattern 的第一個括號)，去除重複並排序。
+func referencedNames(pattern *regexp.Regexp, texts []string) []string {
+	seen := map[string]bool{}
+	for _, text := range texts {
+		for _, match := range pattern.FindAllStringSubmatch(text, -1) {
+			seen[match[1]] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+// githubGlobMatches 判斷 GitHub Actions 的 paths 篩選樣式是否符合某個檔案路徑 (以 repo 根目錄起算)：
+// * 符合同一層內的任意字元 (不含斜線)，** 符合任意層，? 符合單一字元 (不含斜線)。
+// 不支援 ! 開頭的排除樣式與 [] 字元集合，本專案的 workflow 沒有使用。
+func githubGlobMatches(pattern, path string) bool {
+	var expression strings.Builder
+	expression.WriteString("^")
+	for i := 0; i < len(pattern); i++ {
+		switch {
+		case strings.HasPrefix(pattern[i:], "**/"):
+			expression.WriteString("(?:.*/)?")
+			i += 2
+		case strings.HasPrefix(pattern[i:], "**"):
+			expression.WriteString(".*")
+			i++
+		case pattern[i] == '*':
+			expression.WriteString("[^/]*")
+		case pattern[i] == '?':
+			expression.WriteString("[^/]")
+		default:
+			expression.WriteString(regexp.QuoteMeta(string(pattern[i])))
+		}
+	}
+	expression.WriteString("$")
+	matched, err := regexp.MatchString(expression.String(), path)
+	return err == nil && matched
+}
+
+// anyGlobMatches 判斷 patterns 裡是否至少有一個樣式符合這個路徑。
+func anyGlobMatches(patterns []string, path string) bool {
+	return slices.ContainsFunc(patterns, func(pattern string) bool {
+		return githubGlobMatches(pattern, path)
+	})
+}
+
+// TestShellCommands 確認 shell 指令的切法：註解行略過、反斜線接續的行接起來、
+// 指令以 ;、)、$( 為界切開、開頭的 if 與 ! 去掉、引號內的內容是同一個 token。
+func TestShellCommands(t *testing.T) {
+	run := strings.Join([]string{
+		"# 註解行會被略過",
+		"set -euo pipefail",
+		"if DIGEST=$(aws ecr describe-images \\",
+		"  --repository-name \"$NAME\" 2>\"$ERR\"); then",
+		"  docker push \"$URI\"",
+		"fi",
+		"if ! grep -q 'Not Found' \"$ERR\"; then",
+		"  exit 1",
+		"fi",
+		"jq '. + [1]' a.json > \"$TMP/b.json\"",
+	}, "\n")
+	want := [][]string{
+		{"set", "-euo", "pipefail"},
+		{"DIGEST="},
+		{"aws", "ecr", "describe-images", "--repository-name", "$NAME", "2>$ERR"},
+		{"docker", "push", "$URI"},
+		{"grep", "-q", "Not Found", "$ERR"},
+		{"exit", "1"},
+		{"jq", ". + [1]", "a.json", ">", "$TMP/b.json"},
+	}
+
+	got := shellCommands(run)
+	if !slices.EqualFunc(got, want, func(a, b []string) bool { return slices.Equal(a, b) }) {
+		t.Errorf("shellCommands 切出的指令不符：\n實際 %q\n預期 %q", got, want)
+	}
+
+	if index := commandIndex(run, "docker", "push"); index != 3 {
+		t.Errorf("docker push 應該是第 4 個指令 (位置 3)，實際位置是 %d", index)
+	}
+	if index := commandIndex(run, "docker", "pull"); index != -1 {
+		t.Errorf("沒有 docker pull，位置應為 -1，實際是 %d", index)
+	}
+
+	values, found := flagValues(got[2], "--repository-name")
+	if !found || !slices.Equal(values, []string{"$NAME", "2>$ERR"}) {
+		t.Errorf("flagValues 取到的值不符：%q (found=%v)", values, found)
+	}
+	if _, found := flagValues(got[2], "--query"); found {
+		t.Errorf("沒有 --query 選項，flagValues 不該回報找到")
+	}
+}
+
+// TestConditionClauses 確認 if 條件以 && 切開、空白被壓平、外層的 ${{ }} 被去掉。
+func TestConditionClauses(t *testing.T) {
+	got := conditionClauses("  a.b  ==  'x' &&\n  c.d == 'y'  ")
+	if want := []string{"a.b == 'x'", "c.d == 'y'"}; !slices.Equal(got, want) {
+		t.Errorf("條件切出的結果不符：實際 %q，預期 %q", got, want)
+	}
+	got = conditionClauses("${{ a == 'x' && b == 'y' }}")
+	if want := []string{"a == 'x'", "b == 'y'"}; !slices.Equal(got, want) {
+		t.Errorf("含 ${{ }} 的條件切出的結果不符：實際 %q，預期 %q", got, want)
+	}
+}
+
+// globCase 是 TestGitHubGlobMatches 的一組樣式、路徑與預期結果。
+type globCase struct {
+	// pattern 是 paths 篩選用的 glob 樣式。
+	pattern string
+	// path 是要比對的檔案路徑。
+	path string
+	// want 是預期是否符合。
+	want bool
+}
+
+// TestGitHubGlobMatches 確認 paths 篩選樣式的比對規則：* 不跨資料夾，** 跨資料夾，? 是單一字元，其餘字元照字面比對。
+func TestGitHubGlobMatches(t *testing.T) {
+	cases := []globCase{
+		{"apps/backend/**", "apps/backend/src/app.py", true},
+		{"apps/backend/**", "apps/backend-go/main.go", false},
+		{"infra/**", "infra/ai-parser.yaml", true},
+		{"infra/photo-resources.yaml", "infra/photo-resources.yaml", true},
+		{"infra/photo-resources.yaml", "infra/ai-parser.yaml", false},
+		{"infra/photo-resources.yaml", "infra/photo-resourcesxyaml", false},
+		{"infra/contract/*.go", "infra/contract/conditions.go", true},
+		{"infra/contract/*.go", "infra/contract/shared/helpers_test.go", false},
+		{"**/*.md", "docs/a/b.md", true},
+		{"**/*.md", "a.md", true},
+		{"a?c", "abc", true},
+		{"a?c", "a/c", false},
+	}
+	for _, c := range cases {
+		if got := githubGlobMatches(c.pattern, c.path); got != c.want {
+			t.Errorf("樣式 %q 比對 %q：預期 %v，實際 %v", c.pattern, c.path, c.want, got)
+		}
+	}
+	if !anyGlobMatches([]string{"a/*", "b/**"}, "b/c/d") {
+		t.Errorf("anyGlobMatches 應該在任一樣式符合時回傳 true")
+	}
+	if anyGlobMatches([]string{"a/*", "b/**"}, "c/d") {
+		t.Errorf("anyGlobMatches 在沒有任何樣式符合時應回傳 false")
+	}
+}

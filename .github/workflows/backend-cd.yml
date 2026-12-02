@@ -1,248 +1,319 @@
 name: Backend CD
 
+# 後端正式部署：Backend CI 在 main 通過後，以 CloudFormation 更新正式環境，兩個 stack 都成功才建立 tag 與 Release。
+#
+# 拆成三個 job，權限逐層縮小：
+# - build：只讀取 repo 內容、建置映像，沒有任何 AWS 權限。映像裡的 pip 與 Playwright 安裝都在 Docker 建置容器內執行。
+# - deploy：唯一能申請 OIDC token 的 job。只載入 build 建好的映像、推送到正式 ECR、更新兩個正式 stack，
+#   不安裝任何套件，也不執行該 commit 裡的腳本（checkout 只為了取得模板與參數檔）。
+# - release：只有 contents: write，只負責在已部署的 commit 上建立 tag 與 Release。
+#
+# 三個 job 都要求：Backend CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main；
+# 而且 checkout 的 commit 必須位於 origin/main，否則 job 失敗。
 on:
   workflow_run:
     workflows: [Backend CI]
     branches: [main]
     types: [completed]
 
-permissions:
-  contents: write
+# workflow 層級不授予任何權限，由各 job 只宣告自己需要的權限
+permissions: {}
+
+# 以整個 run 為單位序列化，不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。
+# 同一個 group 同時只有一個執行中與一個等待中的 run：較新的等待 run 會取代較舊的等待 run。
+# main 是線性歷史，較新的 run 部署的 commit 已包含被取代的那一個，版號未發布時仍會發布。
+concurrency:
+  group: backend-cd
+  cancel-in-progress: false
 
 env:
+  # 同時是正式 ECR repository 的名稱（由 account-bootstrap stack 管理）
   IMAGE_NAME: naver-blog-image-downloader-lambda
   IMAGE_ARCH: linux/amd64
   DOCKERFILE_PATH: apps/backend/Dockerfile
   BUILD_CONTEXT: apps/backend
 
 jobs:
-  deploy:
-    name: Build & Deploy to AWS Lambda
-    if: github.event.workflow_run.conclusion == 'success'
+  build:
+    name: Build image
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # 只讀取 repo 內容；沒有 id-token，建置過程拿不到任何 AWS 權限
+    permissions:
+      contents: read
     outputs:
-      tag: ${{ steps.image_tag.outputs.tag }}
-      version: ${{ steps.image_tag.outputs.version }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      image_tag: ${{ steps.version.outputs.image_tag }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
         with:
+          # 取 Backend CI 驗證過的那個 commit，不是 main 當下最新的 commit
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
+          # 不把 token 存進 .git/config，建置過程讀不到任何憑證
+          persist-credentials: false
 
-      - name: Extract version from pyproject.toml
-        id: image_tag
+      - name: Verify commit is on main
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch；取不到 origin/main 時這個步驟會失敗，不會放行
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
+            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕建置、部署與發版"
+            exit 1
+          fi
+          echo "commit ${HEAD_SHA} 位於 main"
+
+      - name: Extract version and check release tag
+        id: version
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           # 使用 Python tomllib 解析 pyproject.toml（ubuntu-latest 內建 Python 3.11+）
           VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('apps/backend/pyproject.toml','rb'))['project']['version'])")
-          if [ -z "$VERSION" ]; then
-            echo "::error::無法從 apps/backend/pyproject.toml 讀取 version 欄位"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::apps/backend/pyproject.toml 的 version 必須是 X.Y.Z 三段版號，目前是「${VERSION}」"
             exit 1
           fi
           TAG="backend-v${VERSION}"
+          # 映像標籤：版號加上 commit 前 12 碼。同一版號的不同 commit 會得到不同標籤，不會互相覆蓋
+          IMAGE_TAG="${VERSION}-${HEAD_SHA:0:12}"
+
           # 同步 remote tag，確保能偵測到已存在的 tag
           git fetch --tags --force
           if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
-            echo "::error::Tag ${TAG} 已存在；請先 bump apps/backend/pyproject.toml 的 version 後再部署"
+            echo "::error::Tag ${TAG} 已存在；請先 bump apps/backend/pyproject.toml 的 version 後再部署。這次不會推送映像，也不會更新任何 stack"
             exit 1
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v5
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ secrets.AWS_REGION }}
-
-      - name: Login to Amazon ECR
-        uses: aws-actions/amazon-ecr-login@v2
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "image_tag=${IMAGE_TAG}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build Docker image
+        env:
+          IMAGE_TAG: ${{ steps.version.outputs.image_tag }}
         run: |
           # Lambda 只接受單一映像的 manifest，不接受 manifest list（OCI image index）。
           # 新版 Docker（BuildKit）預設會附加 provenance／SBOM attestation，產出的就是 manifest list，
-          # 推上 ECR 後 update-function-code 會回 InvalidParameterValueException
-          # （image manifest, config or layer media type ... is not supported），所以兩者都要關掉。
+          # 推上 ECR 後 Lambda 會拒絕這個映像（image manifest, config or layer media type ... is not supported），
+          # 所以兩者都要關掉。
           docker build \
             --no-cache \
             --provenance=false \
             --sbom=false \
-            --platform ${{ env.IMAGE_ARCH }} \
-            -t ${{ env.IMAGE_NAME }}:${{ steps.image_tag.outputs.version }} \
-            -f ${{ env.DOCKERFILE_PATH }} \
-            ${{ env.BUILD_CONTEXT }}
+            --platform "$IMAGE_ARCH" \
+            -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+            -f "$DOCKERFILE_PATH" \
+            "$BUILD_CONTEXT"
 
-      - name: Tag and push image to ECR
+      - name: Save image to a file
+        env:
+          IMAGE_TAG: ${{ steps.version.outputs.image_tag }}
         run: |
-          IMAGE_URI=${{ secrets.AWS_ECR_REPOSITORY_URI }}/${{ env.IMAGE_NAME }}:${{ steps.image_tag.outputs.version }}
-          docker tag ${{ env.IMAGE_NAME }}:${{ steps.image_tag.outputs.version }} ${IMAGE_URI}
-          docker push ${IMAGE_URI}
+          set -euo pipefail
+          docker save "${IMAGE_NAME}:${IMAGE_TAG}" | gzip > "$RUNNER_TEMP/backend-image.tar.gz"
 
-      - name: Update Lambda function code
-        run: |
-          IMAGE_URI=${{ secrets.AWS_ECR_REPOSITORY_URI }}/${{ env.IMAGE_NAME }}:${{ steps.image_tag.outputs.version }}
-          aws lambda update-function-code \
-            --function-name ${{ secrets.AWS_LAMBDA_FUNCTION_NAME }} \
-            --image-uri ${IMAGE_URI} \
-            --no-cli-pager \
-            --output json
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-image
+          path: ${{ runner.temp }}/backend-image.tar.gz
+          # 映像只是在 build 與 deploy 之間傳遞，保存 1 天即可
+          retention-days: 1
+          # 映像檔已經用 gzip 壓縮過，不再壓縮第二次
+          compression-level: 0
+          if-no-files-found: error
+          # 重新執行整個 run 時，同名的 artifact 直接覆蓋
+          overwrite: true
 
-      - name: Wait for Lambda function update
-        run: |
-          aws lambda wait function-updated \
-            --function-name ${{ secrets.AWS_LAMBDA_FUNCTION_NAME }} \
-            --no-cli-pager
-
-      - name: Update Lambda function configuration
-        run: |
-          # 取得現有環境變數並合併 S3_BUCKET_NAME
-          EXISTING_ENV=$(aws lambda get-function-configuration \
-            --function-name ${{ secrets.AWS_LAMBDA_FUNCTION_NAME }} \
-            --query 'Environment.Variables' \
-            --output json \
-            --no-cli-pager 2>/dev/null || echo '{}')
-
-          NEW_ENV=$(echo "$EXISTING_ENV" | python3 -c "
-          import sys, json
-          env = json.load(sys.stdin) or {}
-          env['S3_BUCKET_NAME'] = '${{ secrets.S3_BUCKET_NAME }}'
-          print(json.dumps({'Variables': env}))
-          ")
-
-          aws lambda update-function-configuration \
-            --function-name ${{ secrets.AWS_LAMBDA_FUNCTION_NAME }} \
-            --memory-size 2048 \
-            --timeout 120 \
-            --environment "$NEW_ENV" \
-            --no-cli-pager \
-            --output json
-
-      - name: Wait for Lambda configuration update
-        run: |
-          aws lambda wait function-updated \
-            --function-name ${{ secrets.AWS_LAMBDA_FUNCTION_NAME }} \
-            --no-cli-pager
-
-      - name: Update IAM policy
-        run: |
-          # 取得 Lambda 執行角色與函數 ARN
-          ROLE_ARN=$(aws lambda get-function \
-            --function-name ${{ secrets.AWS_LAMBDA_FUNCTION_NAME }} \
-            --query 'Configuration.Role' \
-            --output text \
-            --no-cli-pager)
-          ROLE_NAME=$(echo "$ROLE_ARN" | sed 's|.*/||')
-
-          FUNCTION_ARN=$(aws lambda get-function \
-            --function-name ${{ secrets.AWS_LAMBDA_FUNCTION_NAME }} \
-            --query 'Configuration.FunctionArn' \
-            --output text \
-            --no-cli-pager)
-
-          POLICY_NAME="naver-blog-downloader-async-policy"
-          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text --no-cli-pager)
-          POLICY_ARN="arn:aws:iam::${ACCOUNT_ID}:policy/${POLICY_NAME}"
-
-          # 建立新版本的 policy（覆蓋現有版本）
-          POLICY_DOC=$(cat <<EOF
-          {
-              "Version": "2012-10-17",
-              "Statement": [
-                  {
-                      "Sid": "S3JobStorage",
-                      "Effect": "Allow",
-                      "Action": ["s3:PutObject", "s3:GetObject"],
-                      "Resource": "arn:aws:s3:::${{ secrets.S3_BUCKET_NAME }}/jobs/*"
-                  },
-                  {
-                      "Sid": "S3WhatsNewReadWrite",
-                      "Effect": "Allow",
-                      "Action": ["s3:GetObject", "s3:PutObject"],
-                      "Resource": "arn:aws:s3:::${{ secrets.S3_BUCKET_NAME }}/whatsnew/*"
-                  },
-                  {
-                      "Sid": "S3WhatsNewList",
-                      "Effect": "Allow",
-                      "Action": "s3:ListBucket",
-                      "Resource": "arn:aws:s3:::${{ secrets.S3_BUCKET_NAME }}",
-                      "Condition": {
-                          "StringLike": {
-                              "s3:prefix": "whatsnew/*"
-                          }
-                      }
-                  },
-                  {
-                      "Sid": "S3PackageStorage",
-                      "Effect": "Allow",
-                      "Action": ["s3:PutObject", "s3:GetObject", "s3:HeadObject"],
-                      "Resource": "arn:aws:s3:::${{ secrets.S3_BUCKET_NAME }}/packages/*"
-                  },
-                  {
-                      "Sid": "LambdaSelfInvoke",
-                      "Effect": "Allow",
-                      "Action": "lambda:InvokeFunction",
-                      "Resource": "${FUNCTION_ARN}"
-                  }
-              ]
-          }
-          EOF
-          )
-
-          # 嘗試建立 policy，若已存在則更新
-          if ! aws iam create-policy \
-            --policy-name "$POLICY_NAME" \
-            --policy-document "$POLICY_DOC" \
-            --no-cli-pager 2>/dev/null; then
-
-            # 刪除最舊的非預設版本，避免超過 5 版上限
-            OLDEST_VERSION=$(aws iam list-policy-versions \
-              --policy-arn "$POLICY_ARN" \
-              --query 'Versions[?IsDefaultVersion==`false`] | [-1].VersionId' \
-              --output text \
-              --no-cli-pager)
-            if [ -n "$OLDEST_VERSION" ] && [ "$OLDEST_VERSION" != "None" ]; then
-              aws iam delete-policy-version \
-                --policy-arn "$POLICY_ARN" \
-                --version-id "$OLDEST_VERSION" \
-                --no-cli-pager
-              echo "已刪除舊版本 ${OLDEST_VERSION}"
-            fi
-
-            aws iam create-policy-version \
-              --policy-arn "$POLICY_ARN" \
-              --policy-document "$POLICY_DOC" \
-              --set-as-default \
-              --no-cli-pager
-          fi
-
-          # 確保 policy 已附加到角色
-          aws iam attach-role-policy \
-            --role-name "$ROLE_NAME" \
-            --policy-arn "$POLICY_ARN" \
-            --no-cli-pager
-
-          echo "IAM policy 已更新並附加到角色 ${ROLE_NAME}"
-
-      - name: Verify Lambda function status
-        run: |
-          aws lambda get-function \
-            --function-name ${{ secrets.AWS_LAMBDA_FUNCTION_NAME }} \
-            --no-cli-pager \
-            --output table \
-            --query 'Configuration.{FunctionName: FunctionName, PackageType: PackageType, CodeSize: CodeSize, LastModified: LastModified, State: State, LastUpdateStatus: LastUpdateStatus}'
-
-  # Release Notes 由 LKAIKit 的 lkai 撰寫，而 lkai 只能在 macOS runner 執行，所以和部署分成兩個 job。
-  # 兩個 job 的 checkout 都不指定 ref，取的是這次 run 的 github.sha，tag 會建在已部署的那個 commit 上。
-  release:
-    name: Release Notes & GitHub Release
-    needs: deploy
-    runs-on: xcode-27
+  deploy:
+    name: Deploy to production
+    needs: build
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # 只有 production environment 的 job 讀得到 AWS_ACCOUNT_ID 與 AWS_REGION，
+    # 部署角色也只信任使用 production environment 的 workflow（environment 只允許 main 部署）
+    environment: production
+    # 只有這個 job 能申請 OIDC token；它不安裝套件、不執行該 commit 的腳本，只載入 build 建好的映像
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      version: ${{ needs.build.outputs.version }}
+      tag: ${{ needs.build.outputs.tag }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
         with:
+          # 只為了取得模板與參數檔；取得之後不執行 repo 裡的任何程式
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify commit is on main
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch；取不到 origin/main 時這個步驟會失敗，不會放行
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
+            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕建置、部署與發版"
+            exit 1
+          fi
+          echo "commit ${HEAD_SHA} 位於 main"
+
+      - name: Download image artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: backend-image
+          path: ${{ runner.temp }}/backend-image
+
+      - name: Load built image
+        env:
+          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+        run: |
+          docker load --input "$RUNNER_TEMP/backend-image/backend-image.tar.gz"
+          # 確認載入的就是 build 這次建好的那個標籤
+          docker image inspect "${IMAGE_NAME}:${IMAGE_TAG}" > /dev/null
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-deploy-prod
+          aws-region: ${{ vars.AWS_REGION }}
+          # 遮蔽 log 裡的帳號 ID
+          mask-aws-account-id: true
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push image to ECR
+        id: push_image
+        env:
+          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+          REPOSITORY_URI: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          ERROR_FILE="$RUNNER_TEMP/ecr-describe-images-error.txt"
+
+          # 標籤是「版號-commit 前 12 碼」，同一個 commit 重跑時標籤相同：
+          # 標籤已在 ECR 就沿用它的 digest，不重新推送。
+          # 只有「找不到映像」代表標籤沒用過；其他錯誤（沒權限、連線失敗）不能當成沒有，必須讓 job 失敗。
+          if DIGEST=$(aws ecr describe-images \
+            --repository-name "$IMAGE_NAME" \
+            --image-ids "imageTag=${IMAGE_TAG}" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text 2>"$ERROR_FILE"); then
+            echo "標籤 ${IMAGE_TAG} 已在 ECR，沿用既有映像，不重新推送"
+          else
+            if ! grep -q 'ImageNotFoundException' "$ERROR_FILE"; then
+              echo "::error::查詢 ECR 映像失敗，無法判斷標籤是否已存在"
+              cat "$ERROR_FILE"
+              exit 1
+            fi
+            docker tag "${IMAGE_NAME}:${IMAGE_TAG}" "${REPOSITORY_URI}:${IMAGE_TAG}"
+            docker push "${REPOSITORY_URI}:${IMAGE_TAG}"
+            DIGEST=$(aws ecr describe-images \
+              --repository-name "$IMAGE_NAME" \
+              --image-ids "imageTag=${IMAGE_TAG}" \
+              --query 'imageDetails[0].imageDigest' \
+              --output text)
+          fi
+
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::取得的映像 digest 格式不符：${DIGEST}"
+            exit 1
+          fi
+
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Backend image"
+            echo "- 標籤：\`${IMAGE_TAG}\`"
+            echo "- digest：\`${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Update production photo resources stack
+        env:
+          # 以 digest 指定映像：標籤可以被改指到別的映像，digest 不行
+          IMAGE_URI: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.IMAGE_NAME }}@${{ steps.push_image.outputs.digest }}
+          EXECUTION_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-cfn-exec-prod
+        run: |
+          # 參數檔裡沒有映像位置（每次部署的映像都不同），所以複製一份參數檔並補上 PythonImageUri。
+          # aws cloudformation deploy 的 --parameter-overrides 只讀第一個值：
+          # JSON 檔後面再接 Key=Value 會被默默忽略，所以不能分開傳。
+          jq '. + [{ParameterKey: "PythonImageUri", ParameterValue: env.IMAGE_URI}]' \
+            infra/params/prod-photo-resources.json > "$RUNNER_TEMP/prod-photo-resources.params.json"
+          # 函式的記憶體、逾時、環境變數與執行角色的政策都來自模板，不在這裡另外修改
+          aws cloudformation deploy \
+            --stack-name prod-photo-resources \
+            --template-file infra/photo-resources.yaml \
+            --parameter-overrides "file://${RUNNER_TEMP}/prod-photo-resources.params.json" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$EXECUTION_ROLE_ARN" \
+            --no-fail-on-empty-changeset
+
+      - name: Update production API Gateway stack
+        env:
+          EXECUTION_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-cfn-exec-prod
+        run: |
+          aws cloudformation deploy \
+            --stack-name prod-api-gateway \
+            --template-file infra/api-gateway.yaml \
+            --parameter-overrides file://infra/params/prod-api-gateway.json \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$EXECUTION_ROLE_ARN" \
+            --no-fail-on-empty-changeset
+
+  # Release Notes 由 LKAIKit 的 lkai 撰寫，而 lkai 只能在 macOS runner 執行，所以和部署分成不同的 job。
+  # 這個 job 只在兩個 stack 都更新成功後才會執行（needs: deploy），沒有任何 AWS 權限。
+  release:
+    name: Release Notes & GitHub Release
+    needs: deploy
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    # 只有建立 tag 與 Release 需要的寫入權限
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          # tag 要建在已部署的那個 commit 上，不是 main 當下最新的 commit
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          # 這裡刻意保留預設的憑證：後面的 create-release 要用它把 tag 推回 GitHub
+
+      - name: Verify commit is on main
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
+            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕建立 tag 與 Release"
+            exit 1
+          fi
+          echo "commit ${HEAD_SHA} 位於 main"
 
       - name: Get commits since last backend tag
         env:
@@ -250,12 +321,13 @@ jobs:
         run: |
           git fetch --tags --force
           PREVIOUS_TAG=$(git tag --list "backend-v*" --sort=-version:refname | grep -v "^${TAG}$" | head -n 1 || echo "")
-          if [ -z "$PREVIOUS_TAG" ]; then
-            COMMITS=$(git log --pretty=format:"- %s (%h)" -- apps/backend)
+          if [ -n "$PREVIOUS_TAG" ]; then
+            RANGE="${PREVIOUS_TAG}..HEAD"
           else
-            COMMITS=$(git log --pretty=format:"- %s (%h)" "${PREVIOUS_TAG}..HEAD" -- apps/backend)
+            RANGE="HEAD"
           fi
-          echo "$COMMITS" > "$RUNNER_TEMP/commits.txt"
+          # 後端版本涵蓋的路徑：後端程式、兩份共用模板與它們的參數檔（測試與正式）
+          git log --pretty=format:"- %s (%h)" "$RANGE" -- apps/backend infra/photo-resources.yaml infra/api-gateway.yaml infra/params/prod-photo-resources.json infra/params/prod-api-gateway.json infra/params/test-photo-resources.json infra/params/test-api-gateway.json > "$RUNNER_TEMP/commits.txt"
 
       - name: Generate release notes
         uses: ./.github/actions/generate-release-notes
