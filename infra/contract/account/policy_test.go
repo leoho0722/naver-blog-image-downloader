@@ -2,6 +2,7 @@ package account
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -336,6 +337,20 @@ func stackArn(name string) string {
 // apiArn 回傳 API Gateway 資源的 ARN，path 是 /apis/... 或 /tags/... 這種路徑 (API Gateway 的 ARN 沒有帳號)。
 func apiArn(path string) string {
 	return makeArn("apigateway", testRegion, "", path)
+}
+
+// apiTagArn 回傳 API Gateway TagResource 授權時使用的標籤路徑資源 ARN：
+// arn:<partition>:apigateway:<region>::/tags/<URL 編碼後的被標記資源 ARN>，內層 ARN 的 : 與 / 會被編碼成 %3A 與 %2F。
+// AWS 實際送出的是編碼後的 ARN，所以測試以它為主。
+// 編碼用 url.QueryEscape：url.PathEscape 不會編碼 :，只編碼 /，和 AWS 的格式不同 (QueryEscape 也會編碼 :)。
+func apiTagArn(apiID string) string {
+	return apiArn("/tags/" + url.QueryEscape(apiArn("/apis/"+apiID)))
+}
+
+// apiTagUnencodedArn 回傳內層 ARN 沒有編碼的標籤路徑資源 ARN (arn:...::/tags/arn:...::/apis/<id>)。
+// AWS 不會這樣送出，這個寫法只用來確認模板的樣式 (/tags/*<API ID>*) 在編碼與未編碼兩種寫法下結果相同，不依賴編碼。
+func apiTagUnencodedArn(apiID string) string {
+	return apiArn("/tags/" + apiArn("/apis/"+apiID))
 }
 
 // statement 是 IAM 政策裡的一條 statement，!Sub、!Ref、!GetAtt 都已經展開成純文字。
@@ -817,9 +832,14 @@ func (p prodNames) api(sub string) string {
 	return apiArn("/apis/" + p.apiID + sub)
 }
 
-// apiTag 回傳正式 HTTP API 的標籤路徑 (TagResource 使用的資源) 的 ARN。
+// apiTag 回傳正式 HTTP API 的標籤路徑 (TagResource 使用的資源) 的 ARN，內層 ARN 已編碼，格式同 AWS 實際送出的資源。
 func (p prodNames) apiTag() string {
-	return apiArn("/tags/" + apiArn("/apis/"+p.apiID))
+	return apiTagArn(p.apiID)
+}
+
+// apiTagUnencoded 回傳正式 HTTP API 的標籤路徑的 ARN，但內層 ARN 沒有編碼，用來確認模板的樣式不依賴編碼。
+func (p prodNames) apiTagUnencoded() string {
+	return apiTagUnencodedArn(p.apiID)
 }
 
 // TestParseStatementRejectsUnsupportedKeys 確認政策模擬器不會默默忽略不認得的 statement 鍵：

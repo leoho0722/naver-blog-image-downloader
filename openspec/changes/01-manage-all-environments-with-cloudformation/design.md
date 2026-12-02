@@ -149,7 +149,7 @@ Backend CD 與 Web CD 的每個 job 都以 `if` 要求：`github.event.workflow_
 2. `deploy`：`needs: build`，`environment: production`，權限只有 `id-token: write` 與 `contents: read`；checkout `head_sha`（`persist-credentials: false`）只取模板與參數檔；下載 artifact 並 `docker load`，不執行任何套件安裝或該 commit 的腳本；以帳號 ID 組成正式部署角色 ARN，以 OIDC 取得權限（`mask-aws-account-id: true`）；以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR（同一個標籤已存在時沿用其 digest，代表同一 commit 的重跑）；`aws cloudformation deploy` 依序更新 `prod-photo-resources` 與 `prod-api-gateway`，每次傳入該 stack 的參數檔與 `PythonImageUri`（`<repository>@<digest>`），帶 `--capabilities CAPABILITY_NAMED_IAM`、`--role-arn`（正式執行角色）與 `--no-fail-on-empty-changeset`。
 3. `release`：`needs: deploy`，權限只有 `contents: write`；checkout `head_sha` 並確認在 `main`（這個 job 的 checkout 刻意保留憑證，因為本地 action 要以它推送 tag；`build`、`deploy` 都是 `persist-credentials: false`），tag 與 Release notes（`PREVIOUS_TAG..HEAD`，路徑含 `apps/backend`、兩份共用模板與其參數檔）都建在部署的 commit 上；沿用現有的本地 action。
 
-workflow 層級的 `concurrency` 依審查建議另設 `queue: max` 以保留所有等待中的 run；這個屬性要在實作時以 GitHub 文件、`actionlint` 與實際執行確認。實作時沒有加 `queue: max`（GitHub 文件未明確支援），接受預設的「新的等待 run 取代舊的」。CD run 的排隊順序取決於 Backend CI 何時跑完，不一定是 commit 的先後，因此「後排隊的 run 一定較新」不成立（2026-12-02 程式碼審查）：較舊的 commit 可能在較新的版本部署後才執行，或取代較新版本的等待 run。所以 `build` 與 `deploy` 都要求 `head_sha` 的版號等於 `origin/main` 當下宣告的版號，不相等就失敗、不推送映像也不更新 stack，正式環境不會被換回舊版；較新版本的 run 若因此被取代而取消，要手動重跑它。
+`concurrency` 設在 workflow 層級。架構審查曾建議加上 `queue: max` 以保留所有等待中的 run，但 GitHub 文件沒有明確支援這個屬性，所以沒有採用，接受預設的「新的等待 run 取代舊的」。group 名稱依來源條件決定（PR #40 第四輪審查）：`concurrency` 在 job 的 `if` 之前就生效，所以 fork 從名為 `main` 的分支發的 PR、手動觸發的 Backend CI、main 上失敗的 CI 等不合格的 run，即使三個 job 都被略過，也會進入同一個 group，取代等待中的合法部署。因此只有與 job `if` 相同四個條件都成立的 run 使用 `backend-cd`，其他 run 以 `run_id` 各自成組，不會取代任何 run。CD run 的排隊順序取決於 Backend CI 何時跑完，不一定是 commit 的先後，因此「後排隊的 run 一定較新」不成立（2026-12-02 程式碼審查）：較舊的 commit 可能在較新的版本部署後才執行，或取代較新版本的等待 run。所以 `build` 與 `deploy` 都要求 `head_sha` 的版號等於 `origin/main` 當下宣告的版號，不相等就失敗、不推送映像也不更新 stack，正式環境不會被換回舊版；較新版本的 run 若因此被取代而取消，要手動重跑它。
 
 移除 `update-function-code`、`update-function-configuration` 與「Update IAM policy」步驟，不再讀取舊的 repository secrets。
 
@@ -279,7 +279,7 @@ PR #39（backend 1.6.0）已於 2026-12-01 合併，舊 CD 已發布 `backend-v1
 - [OIDC 設定錯誤導致 CD 無法部署] → 舊的長期金鑰保留到 OIDC 部署成功一次之後才停用；失敗時 CloudFormation 回滾，正式環境維持原狀。
 - [公開的 Actions log 洩漏識別值或測試網址] → 帳號 ID 只存為 secret 並遮蔽；測試 API ID 不經 workflow 傳遞；測試部署摘要不輸出網址；測試 stage 節流限制濫用的費用。
 - [受保護值只存在 stack 中，重建時遺失] → `infra/README.md` 列出每個受保護值與取得方式；3.1 確認沿用前值的行為。
-- [`queue: max` 不受支援、CD 的排隊順序不等於 commit 順序] → 接受預設的取代行為，以「版號必須等於 `origin/main` 宣告的版號」擋下較舊的 commit；較新版本的 run 被取代時需要手動重跑，錯誤訊息與 `infra/README.md` 有說明。
+- [`queue: max` 不受支援、CD 的排隊順序不等於 commit 順序] → 接受預設的取代行為，不合格的 run 以 `run_id` 各自成組、不會取代合法部署，以「版號必須等於 `origin/main` 宣告的版號」擋下較舊的 commit；較新版本的 run 被取代時需要手動重跑，錯誤訊息與 `infra/README.md` 有說明。
 - [一致性測試以 YAML 標籤解析不可行] → `infra/contract` 的第一個測試先確認 `yaml.v3` Node API 能保留 CloudFormation 簡寫標籤；不可行時改以 `cfn-lint` 的 JSON 轉換或長格式內建函式撰寫模板，並寫回 design。
 - [模板或參數檔變更也需要 bump 後端版號才會部署] → 沿用既有「未 bump 就失敗」的紀律；AI 解析器模板不觸發 Backend CD。
 - [節流的設計值未經實測] → 3.1 以端到端驗收確認不影響單人測試，必要時調整後記錄實際值。

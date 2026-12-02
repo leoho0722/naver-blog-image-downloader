@@ -1,6 +1,7 @@
 package workflows
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"regexp"
@@ -202,6 +203,141 @@ func TestBackendCDTriggerAndWorkflowSettings(t *testing.T) {
 	for _, name := range names {
 		if _, has := contract.Lookup(mustJob(t, workflow, name), "concurrency"); has {
 			t.Errorf("job %s 不能有自己的 concurrency：序列化要以整個 run 為單位，設在 workflow 層級", name)
+		}
+	}
+}
+
+const (
+	// backendCDQualifiedGroup 是合格的 run (符合來源條件) 在 concurrency.group 運算式裡使用的 group 字面值，所有合格的 run 共用它。
+	backendCDQualifiedGroup = "'backend-cd'"
+	// backendCDSkippedGroupFormat 是不合格的 run 的 group 要使用的運算式開頭：format(...) 帶上 github.run_id，
+	// 讓每個不合格的 run 各自一組。
+	backendCDSkippedGroupFormat = "format("
+)
+
+// backendCDGroupClauses 把 concurrency.group 的運算式拆開，回傳「合格條件」切出的條件清單與寫法上的問題。
+// 預期的形式是 ${{ (條件 && 條件 ...) && 'backend-cd' || format('backend-cd-skipped-{0}', github.run_id) }} (括號可有可無，
+// 空白與換行不拘)：以最外層的 || 分成「合格時」與「不合格時」兩段，合格時那段最後的 && 之後必須是 'backend-cd' 字面值，
+// 不合格時那段必須是帶 github.run_id 的 format(...)，而且不能再用 'backend-cd'。
+// 運算式的形式根本不對而無法拆開時，clauses 是 nil。
+func backendCDGroupClauses(expression string) (clauses []string, problems []string) {
+	body := strings.TrimSpace(expression)
+	body, wrapped := strings.CutPrefix(body, "${{")
+	body, wrappedEnd := strings.CutSuffix(body, "}}")
+	if !wrapped || !wrappedEnd {
+		return nil, []string{fmt.Sprintf("concurrency.group 必須是以 ${{ }} 包住的運算式，固定寫成字串會讓不合格的 run 也進入同一組，取代等待中的合法部署，實際是 %q", expression)}
+	}
+	body = strings.Join(strings.Fields(body), " ")
+
+	parts := strings.Split(body, " || ")
+	if len(parts) != 2 {
+		return nil, []string{fmt.Sprintf("concurrency.group 必須是「合格條件 && 'backend-cd' || 不合格時的 group」，以一個 || 分成兩段 (合格條件裡不能有 ||)，實際是 %q", body)}
+	}
+	qualified, skipped := parts[0], parts[1]
+	split := strings.LastIndex(qualified, " && ")
+	if split < 0 {
+		return nil, []string{fmt.Sprintf("concurrency.group 的合格那一段必須是「合格條件 && 'backend-cd'」，實際是 %q", qualified)}
+	}
+	condition, qualifiedGroup := qualified[:split], qualified[split+len(" && "):]
+	if qualifiedGroup != backendCDQualifiedGroup {
+		problems = append(problems, fmt.Sprintf("符合來源條件的 run 必須使用字面值 %s 當 group，實際是 %q", backendCDQualifiedGroup, qualifiedGroup))
+	}
+	if strings.HasPrefix(condition, "(") && strings.HasSuffix(condition, ")") {
+		condition = condition[1 : len(condition)-1]
+	}
+	if !strings.HasPrefix(skipped, backendCDSkippedGroupFormat) || !strings.Contains(skipped, "github.run_id") {
+		problems = append(problems, fmt.Sprintf("不符合來源條件的 run 必須使用帶 github.run_id 的 format(...) 當 group，才會各自一組、不取代任何 run，實際是 %q", skipped))
+	}
+	if strings.Contains(skipped, backendCDQualifiedGroup) {
+		problems = append(problems, fmt.Sprintf("不符合來源條件的 run 不能使用 %s：它們會進入合法部署的 group 並取代等待中的部署，實際是 %q", backendCDQualifiedGroup, skipped))
+	}
+	return conditionClauses(condition), problems
+}
+
+// backendCDGroupProblems 檢查 concurrency.group 的運算式 (形式見 backendCDGroupClauses)，
+// 並確認合格條件切出的條件，和 want 是同一組 (順序可以不同)；回傳所有不符規定的地方，空清單代表全部符合。
+func backendCDGroupProblems(expression string, want []string) []string {
+	clauses, problems := backendCDGroupClauses(expression)
+	if clauses != nil && !slices.Equal(slices.Sorted(slices.Values(clauses)), slices.Sorted(slices.Values(want))) {
+		problems = append(problems, fmt.Sprintf("concurrency.group 的合格條件必須是 %q (順序不拘)，實際是 %q", want, clauses))
+	}
+	return problems
+}
+
+// TestBackendCDConcurrencyGroupSeparatesSkippedRuns 確認 workflow 層級的 concurrency.group 把不合格的 run 放進各自獨立的 group：
+// concurrency 在 job 的 if 判斷之前就生效，如果 fork 的 PR、手動觸發的 Backend CI 或 main 上失敗的 Backend CI (三個 job 都會被略過)
+// 也進入共用的 backend-cd group，就會取代正在等待的合法部署。
+// 所以 group 必須依來源條件決定：合格的 run 用字面值 backend-cd，不合格的 run 用帶 github.run_id 的 format(...) 各自一組；
+// 而且 group 裡的來源條件必須和 build、deploy、release 三個 job 的 if 是同一組 (順序可以不同)。
+func TestBackendCDConcurrencyGroupSeparatesSkippedRuns(t *testing.T) {
+	workflow, _ := loadBackendCD(t)
+	group, ok := textAt(workflow.Document, "concurrency", "group")
+	if !ok {
+		t.Fatalf("workflow 層級必須有 concurrency.group")
+	}
+
+	for _, problem := range backendCDGroupProblems(group, mainPushSourceClauses) {
+		t.Errorf("%s", problem)
+	}
+
+	// 和每個 job 的 if 比對：group 的條件改了、job 的 if 沒跟著改 (或相反)，合格與不合格的判斷就會不一致
+	clauses, _ := backendCDGroupClauses(group)
+	if clauses == nil {
+		return
+	}
+	for _, jobName := range backendCDJobs {
+		expression, has := textAt(mustJob(t, workflow, jobName), "if")
+		if !has {
+			t.Errorf("job %s 沒有 if 條件，無法和 concurrency.group 的來源條件比對", jobName)
+			continue
+		}
+		jobClauses := conditionClauses(expression)
+		if !slices.Equal(slices.Sorted(slices.Values(clauses)), slices.Sorted(slices.Values(jobClauses))) {
+			t.Errorf("concurrency.group 的來源條件 %q 必須和 job %s 的 if 條件 %q 是同一組 (順序不拘)", clauses, jobName, jobClauses)
+		}
+	}
+}
+
+// backendCDGroupCase 是 TestBackendCDGroupProblems 的一個 concurrency.group 運算式與預期結果。
+type backendCDGroupCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// expression 是要檢查的 concurrency.group 運算式。
+	expression string
+	// wantValid 表示這個運算式是否應該完全符合規定 (沒有任何問題)。
+	wantValid bool
+}
+
+// TestBackendCDGroupProblems 確認 concurrency.group 運算式的比對規則：
+// 合格時用字面值 backend-cd、不合格時用帶 github.run_id 的 format(...)、來源條件是 mainPushSourceClauses 那四個 (順序與括號不拘) 才通過；
+// 固定字串、少一個條件、多一個條件、不合格時沒有 run_id 或也用 backend-cd、合格時用別的 group，或條件裡有 || 都不通過。
+func TestBackendCDGroupProblems(t *testing.T) {
+	conditions := strings.Join(mainPushSourceClauses, " && ")
+	reversed := slices.Clone(mainPushSourceClauses)
+	slices.Reverse(reversed)
+	const skipped = "format('backend-cd-skipped-{0}', github.run_id)"
+
+	cases := []backendCDGroupCase{
+		{"單行、有括號", "${{ (" + conditions + ") && 'backend-cd' || " + skipped + " }}", true},
+		{"多行與多餘的空白", "  ${{\n  (" + strings.Join(mainPushSourceClauses, " &&\n    ") + ")\n  && 'backend-cd'\n  || " + skipped + " }}\n", true},
+		{"沒有括號、條件順序顛倒", "${{ " + strings.Join(reversed, " && ") + " && 'backend-cd' || " + skipped + " }}", true},
+		{"固定字串", "backend-cd", false},
+		{"固定字串包在運算式裡", "${{ 'backend-cd' }}", false},
+		{"少一個條件", "${{ (" + strings.Join(mainPushSourceClauses[1:], " && ") + ") && 'backend-cd' || " + skipped + " }}", false},
+		{"多一個條件", "${{ (" + conditions + " && github.actor == 'someone') && 'backend-cd' || " + skipped + " }}", false},
+		{"不合格時沒有 run_id", "${{ (" + conditions + ") && 'backend-cd' || format('backend-cd-skipped-{0}', github.run_number) }}", false},
+		{"不合格時也用 backend-cd", "${{ (" + conditions + ") && 'backend-cd' || 'backend-cd' }}", false},
+		{"合格時用別的 group", "${{ (" + conditions + ") && 'backend-cd-other' || " + skipped + " }}", false},
+		{"條件裡有 ||", "${{ (" + conditions + " || github.event_name == 'push') && 'backend-cd' || " + skipped + " }}", false},
+		{"沒有不合格時的 group", "${{ (" + conditions + ") && 'backend-cd' }}", false},
+	}
+	for _, c := range cases {
+		problems := backendCDGroupProblems(c.expression, mainPushSourceClauses)
+		if c.wantValid && len(problems) != 0 {
+			t.Errorf("案例「%s」應該完全符合規定，但有問題：%q", c.name, problems)
+		}
+		if !c.wantValid && len(problems) == 0 {
+			t.Errorf("案例「%s」不符合規定，卻沒有被判定失敗：%q", c.name, c.expression)
 		}
 	}
 }

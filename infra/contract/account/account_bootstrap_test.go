@@ -427,6 +427,9 @@ func testExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantExplicitDeny("替正式 stage 加標籤 (即使帶測試標籤)", "apigateway:TagResource", prod.api("/stages/default"), resourceTag, "test"),
 		wantExplicitDeny("建立正式 API 底下的 stage 時加標籤", "apigateway:TagResource", prod.api("/stages"), envTag, "test"),
 		wantExplicitDeny("以標籤路徑替正式 API 加標籤", "apigateway:TagResource", prod.apiTag(), envTag, "test"),
+		wantExplicitDeny("以未編碼的標籤路徑替正式 API 加標籤", "apigateway:TagResource", prod.apiTagUnencoded(), envTag, "test"),
+		wantExplicitDeny("以標籤路徑移除正式 API 的標籤", "apigateway:UntagResource", prod.apiTag(), resourceTag, "test"),
+		wantExplicitDeny("以未編碼的標籤路徑移除正式 API 的標籤", "apigateway:UntagResource", prod.apiTagUnencoded(), resourceTag, "test"),
 		wantExplicitDeny("移除正式 stage 的標籤", "apigateway:UntagResource", prod.api("/stages/default"), resourceTag, "test"),
 
 		// ECR：只能拉取兩個測試 repository 的映像。
@@ -552,6 +555,14 @@ func prodExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantAllowed("替正式 API 加標籤 (TagResource)", "apigateway:TagResource", prod.api("")),
 		wantAllowed("替正式 stage 加標籤 (TagResource)", "apigateway:TagResource", prod.api("/stages/default")),
 		wantAllowed("以標籤路徑替正式 API 加標籤 (TagResource)", "apigateway:TagResource", prod.apiTag()),
+		// AWS 實際送出的標籤路徑是內層 ARN 編碼後的格式 (apiTag)；未編碼的案例 (apiTagUnencoded) 用來確認模板的樣式不依賴編碼。
+		wantAllowed("以未編碼的標籤路徑替正式 API 加標籤 (TagResource)", "apigateway:TagResource", prod.apiTagUnencoded()),
+		wantAllowed("以標籤路徑移除正式 API 的標籤 (UntagResource)", "apigateway:UntagResource", prod.apiTag()),
+		wantAllowed("以未編碼的標籤路徑移除正式 API 的標籤 (UntagResource)", "apigateway:UntagResource", prod.apiTagUnencoded()),
+		wantImplicitDeny("以標籤路徑替其他專案的 API 加標籤", "apigateway:TagResource", apiTagArn(otherAPIID)),
+		wantImplicitDeny("以未編碼的標籤路徑替其他專案的 API 加標籤", "apigateway:TagResource", apiTagUnencodedArn(otherAPIID)),
+		wantImplicitDeny("以標籤路徑移除其他專案的 API 的標籤", "apigateway:UntagResource", apiTagArn(otherAPIID)),
+		wantImplicitDeny("以未編碼的標籤路徑移除其他專案的 API 的標籤", "apigateway:UntagResource", apiTagUnencodedArn(otherAPIID)),
 		wantAllowed("移除正式 API 的標籤", "apigateway:UntagResource", prod.api("")),
 		wantAllowed("移除正式 stage 的標籤", "apigateway:UntagResource", prod.api("/stages/default")),
 		wantImplicitDeny("替其他專案的 API 加標籤", "apigateway:TagResource", apiArn("/apis/"+otherAPIID)),
@@ -894,6 +905,7 @@ func TestPermissionsBoundaryAllowsOnlyTestLambdaRuntimeActions(t *testing.T) {
 		wantImplicitDeny("修改正式 API (即使帶測試標籤)", "apigateway:PATCH", prod.api(""), resourceTag, "test"),
 		wantImplicitDeny("建立正式 API 底下的路由", "apigateway:POST", prod.api("/routes")),
 		wantImplicitDeny("替正式 API 加標籤", "apigateway:TagResource", prod.apiTag(), requestTag, "test"),
+		wantImplicitDeny("以未編碼的標籤路徑替正式 API 加標籤", "apigateway:TagResource", prod.apiTagUnencoded(), requestTag, "test"),
 	})
 }
 
@@ -1287,6 +1299,23 @@ func TestIgnoredW3037OnlyHidesTagActionNames(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestApiTagArnEncodesTheInnerArn 確認標籤路徑的內層 ARN 真的被編碼：: 變成 %3A、/ 變成 %2F，外層維持 arn:...::/tags/ 的樣子，
+// 與 AWS 實際送出的資源格式一致；未編碼版本則保持原樣。避免日後有人把編碼換成不會編碼 : 的做法 (例如 url.PathEscape)，
+// 讓測試又離真實格式更遠。
+func TestApiTagArnEncodesTheInnerArn(t *testing.T) {
+	const apiID = "abcdefghij"
+	wantEncoded := "arn:" + testPartition + ":apigateway:" + testRegion + "::/tags/arn%3A" + testPartition +
+		"%3Aapigateway%3A" + testRegion + "%3A%3A%2Fapis%2F" + apiID
+	if got := apiTagArn(apiID); got != wantEncoded {
+		t.Errorf("編碼後的標籤路徑應該是 %s，實際是 %s", wantEncoded, got)
+	}
+	wantPlain := "arn:" + testPartition + ":apigateway:" + testRegion + "::/tags/arn:" + testPartition +
+		":apigateway:" + testRegion + "::/apis/" + apiID
+	if got := apiTagUnencodedArn(apiID); got != wantPlain {
+		t.Errorf("未編碼的標籤路徑應該是 %s，實際是 %s", wantPlain, got)
 	}
 }
 
