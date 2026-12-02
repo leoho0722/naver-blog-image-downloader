@@ -30,72 +30,64 @@
 ├── tests/                      # 測試
 │   └── api.http                #   REST Client API 測試檔
 ├── mock/                       # 測試用 mock 資料
-├── scripts/                    # 部署腳本
-│   ├── deploy-image.sh         #   建構並上傳 Docker 映像至 ECR
-│   ├── update-function.sh      #   更新 Lambda 函數程式碼與設定
-│   └── setup-aws-resources.sh  #   首次 AWS 資源初始化（S3、IAM、Lambda）
+├── scripts/                    # 管理腳本
+│   └── manage_whats_new.py     #   管理 S3 上的 whatsNew JSON（上傳、列出）
 ├── Dockerfile                  # 容器映像定義
-├── Makefile                    # 部署相關指令
 ├── requirements.txt            # Python 依賴套件
-└── pyproject.toml              # Ruff linter 設定
+└── pyproject.toml              # Ruff linter 設定與後端版號
 ```
+
+> 後端沒有部署腳本或 Makefile 部署目標：Lambda、S3、IAM 與 API Gateway 都由 monorepo 的 [`infra/`](../../infra/README.md) CloudFormation 模板定義，部署流程見下方「部署」。
 
 ## 環境變數設定
 
-將 `.envExample` 改名為 `.env`，並設定以下環境變數：
+將 `.env.example` 複製為 `.env`（`.env` 不進版控），只需要填本機開發與管理工具用到的值：
 
 ```bash
-# AWS 認證資訊
+# AWS 區域（tests/api.http 與 scripts/manage_whats_new.py 使用）
 AWS_REGION=your_aws_region
-AWS_ACCESS_KEY_ID=your_access_key_id
-AWS_SECRET_ACCESS_KEY=your_secret_access_key
 
-# AWS ECR 設定
-AWS_ECR_REPOSITORY_URI=your_account_id.dkr.ecr.your_aws_region.amazonaws.com
+# API Gateway ID（tests/api.http 的 REST Client 測試使用）
+API_GATEWAY_ID=your_api_gateway_id
 
-# Lambda 函數設定
-AWS_LAMBDA_FUNCTION_NAME=your_lambda_function_name
-
-# S3 設定（非同步任務儲存）
+# S3 設定（非同步任務儲存；scripts/manage_whats_new.py 也會讀取）
 S3_BUCKET_NAME=your_s3_bucket_name
-
-# Docker 映像設定
-IMAGE_NAME=your_lambda_container_image_name
-IMAGE_TAG=latest
-IMAGE_ARCH=linux/amd64
-DOCKERFILE_PATH=Dockerfile
-
-# 除錯模式（選填）
-DEBUG_MODE=true
 ```
 
-## 部署步驟
+**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`AI_IMAGE_HOSTS` 等）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
 
-### 前置需求
+## 部署
 
-- Docker
-- AWS CLI
-- AWS ECR Repository（需自行建立）
-- AWS Lambda Function（需使用容器映像類型）
-- AWS S3 Bucket（儲存非同步任務狀態，可透過 `scripts/setup-aws-resources.sh` 自動建立）
+後端不從本機部署。所有 AWS 資源都由 [`infra/`](../../infra/README.md) 的 CloudFormation 模板管理，部署由 GitHub Actions 或有核准身分的本機操作完成：
 
-### 1. 建構並上傳 Docker 映像
+| 環境 | 怎麼部署 | 說明 |
+|------|----------|------|
+| 正式 | 合併到 `main`，由 **Backend CD** 自動部署 | 以 GitHub OIDC 取得正式部署角色，建好映像後經 CloudFormation 依序更新 `prod-photo-resources` 與 `prod-api-gateway`，兩個 stack 都成功才建立 tag 與 Release |
+| 測試 | 手動執行 **Deploy Test** workflow（`.github/workflows/deploy-test.yml`） | 輸入要部署的分支或 commit，映像取自該 commit，模板與參數檔一律取自 `main`；合併到 `main` 不會部署測試環境 |
+| 帳戶基礎（部署角色、執行角色、ECR repository） | 本機以暫時啟用的 `naver-prod-deployer` 部署 | 不由 CD 部署；步驟見 [`infra/README.md`](../../infra/README.md) |
+
+測試環境的手動觸發方式：
 
 ```bash
-make deploy-image
+gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 ```
 
-### 2. 更新 Lambda 函數
+部署出問題時的回復、緊急程序與發版前檢查清單，請看 [`infra/README.md`](../../infra/README.md) 的「回復與緊急程序」與「發版檢查清單」。
+
+### 管理 What's New 內容
+
+`/api/whatsNew` 的內容放在 S3 的 `whatsnew/`，用 `scripts/manage_whats_new.py` 管理，需要寫入權限，所以改用暫時啟用的 `naver-prod-deployer`（平時停用，使用前須取得核准）：
+
+1. **先移除本機 `.env` 中舊的 AWS 金鑰**（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_SESSION_TOKEN`）。這個腳本會先採用 `.env` 的設定，`.env` 裡有金鑰時，會蓋掉下面的 `AWS_PROFILE`，等於沒有用到 `naver-prod-deployer`。
+2. 暫時啟用 `naver-prod-deployer` 的 access key（啟用與停用的方式見 [`infra/README.md`](../../infra/README.md) 的「本機操作身分」）。
+3. 以 `AWS_PROFILE` 指定身分執行：
 
 ```bash
-make update-function
+AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py list
+AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py upload -v 1.5.0 -d mock/
 ```
 
-### 3. 一次完成部署
-
-```bash
-make deploy
-```
+4. 用完立刻停用 access key。
 
 ## API 使用方式
 
@@ -244,27 +236,26 @@ S3 路徑格式：`whatsnew/<version>/whats_new_<locale>.json`
 
 ## CI/CD（GitHub Actions）
 
-- **Backend CI**（`.github/workflows/backend-ci.yml`）：當 `apps/backend/**` 有變動時觸發，執行 Ruff lint + format 檢查。PR 事件下若檢查失敗會自動 `ruff --fix` 並 commit 回 PR branch；`push` 事件下若偵測到未 format 程式則直接 fail（防繞過）。
-- **Backend CD**（`.github/workflows/backend-cd.yml`）：Backend CI 成功後透過 `workflow_run` 觸發，依序執行：
-  1. 從 `apps/backend/pyproject.toml` 讀取 `project.version`，組成 `backend-v<semver>` tag
-  2. 若該 tag 已存在即 fail（強制發版前先 bump version）
-  3. 建構 Docker 映像（context = `apps/backend`，image tag = 純 semver）並推送至 ECR
-  4. 更新 AWS Lambda 函數程式碼與設定（memory=2048MB、timeout=120s）
-  5. 更新 IAM Policy（S3 jobs/whatsNew/packages 權限 + Lambda 自我呼叫權限）
-  6. 取得自上次 tag 以來的 commit 記錄
-  7. 在 macOS runner 以 LKAIKit 的 `lkai`（供應商與模型設定於 `.github/lkai.json`）生成正體中文 Release Notes（fallback: 原始 commit log）
-  8. 建立 git tag `backend-v<semver>` 並 push
-  9. 發布 GitHub Release（title = `Backend v<semver>`）
+- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）、四份對應的參數檔與 `infra/contract/shared/**` 有變動時觸發，包含三個 job：
+  - Ruff lint + format 檢查。PR 事件下若檢查失敗會自動 `ruff --fix` 並 commit 回 PR branch；`push` 事件下若偵測到未 format 程式則直接 fail（防繞過）。
+  - Python 單元測試。
+  - 模板檢查：對兩份共用模板執行 `cfn-lint`，並執行 `infra/contract` 的 `shared` 一致性測試，作為部署到正式環境前的關卡。
+- **Backend CD**（`.github/workflows/backend-cd.yml`）：Backend CI 成功後透過 `workflow_run` 觸發。三個 job 都只處理「本 repo 推送到 `main` 的 commit」：CI 必須成功、由 `push` 觸發、來源 repository 是本 repo（不是 fork）、分支是 `main`，而且 checkout 的 commit 必須是 `origin/main` 的祖先，否則 job 失敗。
+  1. **build**（只有 `contents: read`，沒有任何 AWS 權限）：從 `apps/backend/pyproject.toml` 讀取 `project.version`，組成 `backend-v<semver>` tag；該 tag 已存在即 fail（強制發版前先 bump version）；建構 Docker 映像（context = `apps/backend`）並存成 artifact（保存 1 天）。
+  2. **deploy**（`environment: production`，唯一能申請 OIDC token 的 job）：載入 build 建好的映像，以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR；再以映像 digest、`infra/params/` 的參數檔與正式 CloudFormation 執行角色，依序更新 `prod-photo-resources` 與 `prod-api-gateway`。這個 job 不安裝任何套件，也不執行該 commit 的腳本。
+  3. **release**（只有 `contents: write`）：取得自上次 tag 以來的 commit 記錄（路徑含 `apps/backend`、兩份共用模板與參數檔）；在 macOS runner 以 LKAIKit 的 `lkai`（供應商與模型設定於 `.github/lkai.json`）生成正體中文 Release Notes（fallback: 原始 commit log）；在已部署的 commit 上建立 git tag `backend-v<semver>` 並發布 GitHub Release（title = `Backend v<semver>`）。
 
-**GitHub Secrets**（需手動設定於 monorepo）：`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_REGION`、`AWS_ECR_REPOSITORY_URI`、`AWS_LAMBDA_FUNCTION_NAME`、`S3_BUCKET_NAME`、`LKAI_ANTHROPIC_API_KEY`
+**GitHub 設定**：`production` environment（部署分支只允許 `main`）的 secret `AWS_ACCOUNT_ID` 與變數 `AWS_REGION`；repository secret `LKAI_ANTHROPIC_API_KEY`（Release Notes）。Backend CD 不再使用任何 AWS 金鑰。
 
-**發版流程**：修改 `apps/backend/pyproject.toml` 的 `project.version` → 經 PR merge 到 main → Backend CI 綠 → Backend CD 自動觸發並建立 `backend-v<version>` release。
+**發版流程**：修改 `apps/backend/pyproject.toml` 的 `project.version` → 經 PR merge 到 main → Backend CI 綠 → Backend CD 自動部署並建立 `backend-v<version>` release。程式、共用模板或參數檔有變動都要 bump 版號，沒有 bump 時 Backend CD 在 build job 失敗、不部署。
 
-## Lambda 函數設定建議
+## Lambda 函式設定
+
+函式的記憶體、逾時、環境變數與執行角色權限都由 `infra/photo-resources.yaml` 管理，每次部署都會套用模板的值；不要在主控台或用 `aws lambda update-function-configuration` 手動改，下次部署會被蓋回。要調整就改模板，經 PR 審查後 bump 後端版號部署。
 
 - **Memory**: 2048 MB
 - **Timeout**: 120 秒
-- **Ephemeral storage**: 建議 512 MB 以上
+- **Ephemeral storage**: 512 MB
 - **Runtime**: Container Image
 
 ## 注意事項

@@ -67,13 +67,14 @@ pnpm format:check # 檢查格式是否正確（CI 用）
 ## CI/CD（GitHub Actions）
 
 - **Web CI**（`.github/workflows/web-ci.yml`）：當 `apps/web/**` 有變動時觸發，執行 TypeScript 型別檢查、單元測試、Vite build、Prettier 格式檢查。PR 事件下格式不符會自動 `prettier --write` 並 commit 回 PR branch；`push` 事件下直接 fail。
-- **Web CD**（`.github/workflows/web-cd.yml`）：Web CI 成功後透過 `workflow_run` 觸發，僅負責版號管理與發版：
-  1. 從 `apps/web/package.json` 讀取 `version`，組成 `web-v<semver>` tag
-  2. 若該 tag 已存在即跳過（版號未更新）
-  3. 取得自上次 tag 以來的 commit 記錄
-  4. 在 macOS runner 以 LKAIKit 的 `lkai`（供應商與模型設定於 `.github/lkai.json`）生成正體中文 Release Notes（fallback: 原始 commit log）
-  5. 建立 git tag `web-v<semver>` 並 push
-  6. 發布 GitHub Release（title = `Web v<semver>`）
+- **Web CD**（`.github/workflows/web-cd.yml`）：Web CI 成功後透過 `workflow_run` 觸發，僅負責版號管理與發版。**只處理本 repo 推送到 `main` 的 commit**：`version` 與 `release` 兩個 job 都要求 Web CI 成功、由 `push` 觸發、`head_repository` 是本 repo（不是 fork）、`head_branch` 是 `main`，並在 checkout `head_sha` 後以 `git merge-base --is-ancestor` 確認該 commit 是 `origin/main` 的祖先，否則 job 失敗。所以 fork 的 PR 就算從名為 `main` 的分支發出、CI 也成功，都不會發版。
+  1. 確認 commit 位於 `main`（上述來源檢查）
+  2. 從 `apps/web/package.json` 讀取 `version`，組成 `web-v<semver>` tag
+  3. 若該 tag 已存在即跳過（版號未更新）
+  4. 取得自上次 tag 以來的 commit 記錄
+  5. 在 macOS runner 以 LKAIKit 的 `lkai`（供應商與模型設定於 `.github/lkai.json`）生成正體中文 Release Notes（fallback: 原始 commit log）
+  6. 建立 git tag `web-v<semver>` 並 push
+  7. 發布 GitHub Release（title = `Web v<semver>`）
 - **Deploy Pages**（`.github/workflows/deploy-pages.yml`）：當 `apps/web/**` 有變動時觸發，負責 build + 部署：
   1. `pnpm install` → `pnpm build`（`VITE_BASE_PATH=/naver-blog-image-downloader/`）
   2. `apps/web/dist/` 整個複製為 `pages-artifact/`，並把 `index.html` 複製為 `404.html` 作為 SPA routing fallback（舊 URL 的 redirect 也靠這條路徑生效）

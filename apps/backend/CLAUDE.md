@@ -1,6 +1,7 @@
 # Backend 開發指引
 
-> 詳細部署流程、API 介面與環境變數請參閱 [README.md](README.md)。
+> API 介面、環境變數與 CI/CD 摘要請參閱 [README.md](README.md)。
+> 基礎設施與部署（CloudFormation 模板、參數檔、回復程序、發版檢查清單）請參閱 monorepo root 的 [infra/README.md](../../infra/README.md)。
 > 共用規範（正體中文註解、Conventional Commits、版號管理、Spectra SDD）請參閱 monorepo root [CLAUDE.md](../../CLAUDE.md)。
 
 ## 專案概述
@@ -36,8 +37,20 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 ### 管理腳本
 
 - `scripts/manage_whats_new.py` — whatsNew JSON 管理 CLI（上傳/列出）
-  - 用法：`uv run --with boto3 scripts/manage_whats_new.py upload -v 1.5.0 -l zh-TW -f mock/mock_whats_new_zh-TW.json`
+  - 用法：`AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py upload -v 1.5.0 -l zh-TW -f mock/mock_whats_new_zh-TW.json`
   - 支援 `--dry-run`、`--dir` 批次上傳、`list` 子命令
+  - 需要寫入 `whatsnew/` 的權限，改用暫時啟用的 `naver-prod-deployer`，用完立刻停用 access key。腳本會先採用本機 `.env` 的設定（優先於 `AWS_PROFILE`），所以使用前要先移除 `.env` 中舊的 AWS 金鑰，細節見 [README.md](README.md)「管理 What's New 內容」
+
+### 部署
+
+後端沒有手動部署腳本，也沒有 Makefile 部署目標。所有 AWS 資源都由 `infra/` 的 CloudFormation 模板定義：
+
+- **正式**：合併到 `main` 後由 Backend CD 經 CloudFormation 部署（OIDC 取得部署角色，更新 `prod-photo-resources` 與 `prod-api-gateway`）。
+- **測試**：手動觸發 Deploy Test workflow，輸入要部署的分支或 commit；模板與參數檔一律取自 `main`。
+- **帳戶基礎 stack**：本機以暫時啟用的 `naver-prod-deployer` 部署，不由 CD 部署。
+- 函式的記憶體、逾時、環境變數與 IAM 權限以 `infra/photo-resources.yaml` 為唯一來源；不要在主控台或用 AWS CLI 手動修改，下次部署會被蓋回。要改就改模板。
+- 後端程式、共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）或其參數檔有變動，都要 bump `pyproject.toml` 的 `project.version`，否則 Backend CD 在版號檢查失敗、不部署。
+- 新增或調整路由時，Lambda 的路由在 `src/routes/`，API Gateway 的路由與呼叫權限在 `infra/api-gateway.yaml`，兩邊都要改。
 
 ### 測試
 

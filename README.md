@@ -31,9 +31,11 @@ Lambda 執行 Playwright 爬蟲時間常超過 API Gateway 29 秒硬限制，因
 ## Monorepo 結構
 
 ```text
-apps/backend/  — Python AWS Lambda backend（詳見 apps/backend/README.md）
-apps/web/      — Vite + React 19 + TypeScript Web app（含 landing 頁與 Web SPA，詳見 apps/web/CLAUDE.md）
-openspec/      — Spectra SDD specs 與 change proposals
+apps/backend/     — Python AWS Lambda backend（詳見 apps/backend/README.md）
+apps/backend-go/  — Go AI 照片解析服務（目前只部署到測試環境，詳見 apps/backend-go/README.md）
+apps/web/         — Vite + React 19 + TypeScript Web app（含 landing 頁與 Web SPA，詳見 apps/web/CLAUDE.md）
+infra/            — CloudFormation 模板、各環境參數檔與一致性測試（詳見 infra/README.md）
+openspec/         — Spectra SDD specs 與 change proposals
 ```
 
 > 行動版 App（Flutter iOS/Android）已於 2026-08-31 停止維護並自 repo 移除。
@@ -93,10 +95,9 @@ EOF
 ## 快速開始
 
 ```bash
-# Backend
+# Backend（開發環境與測試；不從本機部署）
 cd apps/backend
 uv sync
-make deploy   # 建 image → 推 ECR → 更新 Lambda
 
 # Web
 cd apps/web
@@ -104,16 +105,20 @@ pnpm install --frozen-lockfile
 pnpm dev      # 開發伺服器 http://localhost:5173
 ```
 
+後端沒有本機部署指令：正式環境由 Backend CD 在合併到 `main` 後經 CloudFormation 自動部署，測試環境由手動觸發的 Deploy Test workflow 部署，細節見 [`infra/README.md`](infra/README.md)。
+
 各元件的完整設定、部署流程與細節請參閱：
 
 - [`apps/backend/README.md`](apps/backend/README.md)
+- [`apps/backend-go/README.md`](apps/backend-go/README.md)
 - [`apps/web/CLAUDE.md`](apps/web/CLAUDE.md)
+- [`infra/README.md`](infra/README.md)（基礎設施操作手冊：模板、參數、部署、回復程序）
 
 ## 技術棧速覽
 
 | 元件    | 技術棧                                                   | 部署                         |
 | ------- | -------------------------------------------------------- | ---------------------------- |
-| Backend | Python 3.10+ + Playwright + uv + Docker                  | AWS Lambda (Container) + ECR |
+| Backend | Python 3.10+ + Playwright + uv + Docker                  | AWS Lambda (Container) + ECR，經 CloudFormation 部署 |
 | Web     | Vite + React 19 + React Router v7 + Zustand + Tailwind 4 | GitHub Pages（靜態檔）       |
 
 ## 版號管理與發布流程
@@ -129,14 +134,17 @@ pnpm dev      # 開發伺服器 http://localhost:5173
 
 ## CI/CD（GitHub Actions）
 
-各元件皆有獨立的 CI/CD workflow，CI 成功後自動觸發 CD。Release Notes 與 PR 審查統一透過 [LKAIKit](https://github.com/leoho0722/LKAIKit) 的 `lkai` CLI 呼叫 AI（供應商與模型設定於 `.github/lkai.json`：PR 審查使用 `review` 設定，目前為 Anthropic `claude-opus-5-5`；Release Notes 使用 `default` 設定，目前為 `claude-sonnet-5-5`；`lkai` 只能在 macOS runner 執行），生成正體中文內容，Release Notes 在 AI 失敗時 fallback 至原始 commit log。
+各元件皆有獨立的 CI/CD workflow，CI 成功後自動觸發 CD。Backend CD 與 Web CD 只處理「本 repo 推送到 `main` 的 commit」：fork 或 PR 觸發的 CI 就算成功，CD 的 job 也不會執行。Release Notes 與 PR 審查統一透過 [LKAIKit](https://github.com/leoho0722/LKAIKit) 的 `lkai` CLI 呼叫 AI（供應商與模型設定於 `.github/lkai.json`：PR 審查使用 `review` 設定，目前為 Anthropic `claude-opus-5-5`；Release Notes 使用 `default` 設定，目前為 `claude-sonnet-5-5`；`lkai` 只能在 macOS runner 執行），生成正體中文內容，Release Notes 在 AI 失敗時 fallback 至原始 commit log。
 
 | Workflow | 觸發條件 | 說明 |
 |----------|----------|------|
-| Backend CI | `apps/backend/**` 變動 | Ruff lint + format 檢查 |
-| Backend CD | Backend CI 成功 | Docker build → ECR push → Lambda 更新 → git tag + Release |
+| Backend CI | `apps/backend/**`、兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）與其參數檔變動 | Ruff lint + format 檢查、Python 單元測試、共用模板的 `cfn-lint` 與一致性測試 |
+| Backend CD | Backend CI 成功（限本 repo 推送到 `main` 的 commit） | 建置映像（無 AWS 權限）→ 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 更新 `prod-photo-resources` 與 `prod-api-gateway` → git tag + Release |
+| Backend Go CI | `apps/backend-go/**`、AI 解析器相關模板與 `infra/contract/**` 變動 | Go 格式、靜態檢查與測試，以及 AI 解析器模板的一致性測試 |
+| Infra CI | `infra/**` 或 `.github/workflows/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、帳戶模板與 workflow 結構的一致性測試（只檢查，不部署） |
+| Deploy Test | 手動執行（`workflow_dispatch`） | 輸入要部署的分支或 commit，建置 Go 與 Python 映像並更新三個測試 stack；模板與參數檔一律取自 `main`，合併到 `main` 不會部署測試環境 |
 | Web CI | `apps/web/**` 變動 | TypeScript 檢查 + Vitest 測試 + Vite build + Prettier 格式檢查 |
-| Web CD | Web CI 成功 | 建立 git tag + GitHub Release（僅版號管理，不部署） |
+| Web CD | Web CI 成功（限本 repo 推送到 `main` 的 commit） | 建立 git tag + GitHub Release（僅版號管理，不部署） |
 | PR AI Review | PR 開啟／更新 | 以 LKAIKit 審查 PR diff，以一次 PR review 發布正體中文審查意見：總評放在本文，問題以 inline comment 標在程式碼行上（詳見下方說明） |
 | Deploy Pages | `apps/web/**` 變動 | Build web app（含 landing 頁與 SPA） → 產出 `apps/web/dist/` → 複製為 Pages artifact（附 404.html SPA fallback）→ 部署至 GitHub Pages |
 
