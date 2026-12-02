@@ -111,11 +111,11 @@
 | API CORS | 來源 `*`，方法含 `OPTIONS`，標頭只有 `content-type` | 測試 Web 來源，方法 `POST`，標頭含 `idempotency-key` | 兩個環境都由 API Gateway 處理，值依環境而定 |
 | stage 名稱、描述、詳細指標 | `default`、`Created by AWS Lambda`、開啟 | `test`、自訂描述、關閉 | 依環境的 `Mappings` |
 | `/api/whatsNew` 路由 | 有 | 無 | 以功能命名的條件 |
-| `ANY /naver-blog-image-downloader` 路由 | 有 | 無 | 待決定 |
+| `ANY /naver-blog-image-downloader` 路由 | 有 | 無 | 盤點時待決定；後來決定接管後移除，4.3 已移除（見 design「移除正式環境未使用的公開入口」） |
 | `/api/photos/agent` 路由 | 無 | 有 | `AiParserEnabled` |
 | 整合 URI 形式 | 函式 ARN | `…/invocations` | 統一用函式 ARN（測試重建時改變） |
 | 呼叫權限 | 每條路由一個，`/*/*/<路徑>`，無 `SourceAccount` | 限定 stage、方法、路徑並帶 `SourceAccount` | 匯入時如實重現，之後的收斂另行決定 |
-| Function URL 與其兩條權限 | 有 | 無 | 待決定 |
+| Function URL 與其兩條權限 | 有 | 無 | 盤點時待決定；後來決定接管後移除，4.3 已移除（見 design「移除正式環境未使用的公開入口」） |
 | 角色路徑 | `/service-role/` | `/` | 正式名稱參數與路徑依環境 |
 | 角色政策 | 兩個客戶受管政策 | 內嵌政策 | 兩個環境都改用受管政策；測試重建時改變 |
 | `CreateLogGroup` 權限 | 有（整個區域） | 無 | 依功能命名的條件 |
@@ -132,7 +132,7 @@
 
 ## 與 design 假設不同的項目
 
-以下項目推翻或修正了 design 的前提，需要以 `/spectra-ingest` 更新 design、規格與 tasks 後，再進行 2.2 以後的任務：
+以下項目推翻或修正了 design 的前提，需要以 `/spectra-ingest` 更新 design、規格與 tasks 後，再進行 2.2 以後的任務（2026-12-02 已完成 ingest，見 tasks.md 的「依 1.2 盤點更新 artifact」）：
 
 1. GitHub OIDC provider 屬於 `xmd-github-cd`，無法依 design 匯入 `naver-account-bootstrap`。
 2. 帳戶 Lambda 並行上限為 10，Go 函式的保留並行數 2 無法設定，規格「Test environment deploys on demand」要求的保留並行數無法達成。

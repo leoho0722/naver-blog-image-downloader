@@ -13,7 +13,7 @@ import (
 )
 
 // 這個檔案放各 workflow 測試共用的輔助函式，命名不帶特定 workflow，
-// 之後其他 workflow 的測試檔 (測試環境部署、Web CD) 也從這裡取用。
+// Backend CI／CD、Backend Go CI、Infra CI、Deploy Test 與 Web CD 的測試檔都從這裡取用。
 
 // headSHAExpression 是 workflow_run 觸發時「Backend CI 或 Web CI 驗證過的那個 commit」的運算式。
 const headSHAExpression = "${{ github.event.workflow_run.head_sha }}"
@@ -450,6 +450,68 @@ func flagValues(command []string, flag string) (values []string, found bool) {
 	return values, true
 }
 
+// allowedDockerCommands 是持有 OIDC 權限 (id-token: write) 的 deploy job 唯一允許的 docker 指令。
+// 每一項是 docker 後面必須接的詞 (從子指令開始)：載入 build job 建好的映像 (load)、確認映像存在 (image inspect，
+// 不含 image 的其他子指令)、改標籤 (tag)、推送到 ECR (push)，另外 docker login 若有出現也允許。
+// 其餘一律不允許，例如 run、exec、create、compose、build、save，避免 deploy job 在持有 AWS 權限時執行容器。
+var allowedDockerCommands = [][]string{
+	{"load"},
+	{"image", "inspect"},
+	{"tag"},
+	{"push"},
+	{"login"},
+}
+
+// isDockerProgram 判斷 token 是不是 docker 本身 (或 docker-compose)：含路徑的寫法 (/usr/bin/docker) 與反引號包住的寫法也算。
+func isDockerProgram(token string) bool {
+	name := strings.Trim(token, "`")
+	if slash := strings.LastIndex(name, "/"); slash >= 0 {
+		name = name[slash+1:]
+	}
+	return name == "docker" || name == "docker-compose"
+}
+
+// dockerCommandsOutsideAllowlist 回傳 run 裡的 docker 指令總數，以及其中不在白名單 (allowedDockerCommands) 內的指令。
+// 指令裡任何位置出現 docker 都會檢查 (例如 sudo docker run)，從 docker 後面的詞開始比對白名單；
+// docker 後面沒有詞，或是先接 -H 之類的全域選項 (選項會改變 docker 連到哪個 daemon) 也算不在白名單內。
+// 這只是逐詞比對本專案自己寫的指令，不處理變數展開 (例如 $DOCKER run) 與引號內的 $(...)。
+func dockerCommandsOutsideAllowlist(run string) (total int, violations [][]string) {
+	for _, command := range shellCommands(run) {
+		for index, token := range command {
+			if !isDockerProgram(token) {
+				continue
+			}
+			total++
+			rest := command[index+1:]
+			allowed := slices.ContainsFunc(allowedDockerCommands, func(prefix []string) bool {
+				return len(rest) >= len(prefix) && slices.Equal(rest[:len(prefix)], prefix)
+			})
+			if !allowed {
+				violations = append(violations, command)
+				break
+			}
+		}
+	}
+	return total, violations
+}
+
+// requireDockerAllowlist 確認 job 每個步驟裡的 docker 指令都在白名單 (allowedDockerCommands) 內，
+// 而且整個 job 至少看到一個 docker 指令 (避免掃描範圍不對，檢查等於沒有做)。
+func requireDockerAllowlist(t *testing.T, jobName string, steps []stepView) {
+	t.Helper()
+	total := 0
+	for _, step := range steps {
+		count, violations := dockerCommandsOutsideAllowlist(step.Run)
+		total += count
+		for _, command := range violations {
+			t.Errorf("job %s 的步驟 %q 執行了 %q：持有 id-token 的 job 只能執行 docker load、docker image inspect、docker tag、docker push (docker login 也可以)，不能執行或建立容器 (run、exec、create、compose)，也不能建置映像", jobName, step.Name, command)
+		}
+	}
+	if total == 0 {
+		t.Errorf("job %s 沒有任何 docker 指令：它必須以 docker load 載入映像，掃描範圍不對的話，白名單檢查等於沒有做", jobName)
+	}
+}
+
 // resolveVariable 把 $NAME 或 ${NAME} 形式的 token 換成步驟 env 裡該變數的值；
 // token 不是單純的變數參照，或 env 沒有這個變數時回傳 ("", false)。
 func resolveVariable(token string, env map[string]string) (string, bool) {
@@ -679,6 +741,63 @@ func TestShellCommands(t *testing.T) {
 	}
 	if _, found := flagValues(got[2], "--query"); found {
 		t.Errorf("沒有 --query 選項，flagValues 不該回報找到")
+	}
+}
+
+// dockerAllowlistCase 是 TestDockerCommandsOutsideAllowlist 的一組 shell 內容與預期結果。
+type dockerAllowlistCase struct {
+	// run 是要檢查的 shell 內容。
+	run string
+	// wantTotal 是預期看到的 docker 指令總數。
+	wantTotal int
+	// wantViolations 是預期不在白名單內的指令 (每個指令是一串 token)，沒有時是 nil。
+	wantViolations [][]string
+}
+
+// TestDockerCommandsOutsideAllowlist 確認 docker 白名單的比對規則：load、image inspect、tag、push、login 放行，
+// run、exec、create、compose、build、save、image 的其他子指令、沒有子指令、先接全域選項的寫法一律不放行；
+// 前面加 sudo、帶路徑、接在 $( 後面、以 && 接在別的指令後面的 docker 也會被檢查；引號內的文字與註解行不算指令。
+func TestDockerCommandsOutsideAllowlist(t *testing.T) {
+	cases := []dockerAllowlistCase{
+		{"docker load --input \"$FILE\"", 1, nil},
+		{"docker image inspect \"$IMAGE\" > /dev/null", 1, nil},
+		{"if ! docker image inspect \"$IMAGE\"; then\n  exit 1\nfi", 1, nil},
+		{"docker tag \"$LOCAL\" \"$REMOTE\"", 1, nil},
+		{"docker push \"$REMOTE\"", 1, nil},
+		{"docker login --username AWS --password-stdin \"$REGISTRY\"", 1, nil},
+		{"docker run --rm busybox", 1, [][]string{{"docker", "run", "--rm", "busybox"}}},
+		{"docker exec app ls", 1, [][]string{{"docker", "exec", "app", "ls"}}},
+		{"docker create busybox", 1, [][]string{{"docker", "create", "busybox"}}},
+		{"docker compose up", 1, [][]string{{"docker", "compose", "up"}}},
+		{"docker-compose up", 1, [][]string{{"docker-compose", "up"}}},
+		{"docker build .", 1, [][]string{{"docker", "build", "."}}},
+		{"docker save app", 1, [][]string{{"docker", "save", "app"}}},
+		{"docker image ls", 1, [][]string{{"docker", "image", "ls"}}},
+		{"docker image", 1, [][]string{{"docker", "image"}}},
+		{"docker", 1, [][]string{{"docker"}}},
+		{"docker -H tcp://example.invalid:2375 load --input f", 1, [][]string{{"docker", "-H", "tcp://example.invalid:2375", "load", "--input", "f"}}},
+		{"sudo docker run busybox", 1, [][]string{{"sudo", "docker", "run", "busybox"}}},
+		{"/usr/bin/docker run busybox", 1, [][]string{{"/usr/bin/docker", "run", "busybox"}}},
+		{"RESULT=$(docker run busybox)", 1, [][]string{{"docker", "run", "busybox"}}},
+		{"docker save app | gzip > out.tar.gz", 1, [][]string{{"docker", "save", "app"}}},
+		{"docker push \"$REMOTE\" && docker run busybox", 2, [][]string{{"docker", "run", "busybox"}}},
+		{"echo \"docker run is not allowed\"", 0, nil},
+		{"# docker run busybox", 0, nil},
+	}
+	for _, c := range cases {
+		total, violations := dockerCommandsOutsideAllowlist(c.run)
+		if total != c.wantTotal {
+			t.Errorf("run %q：預期看到 %d 個 docker 指令，實際是 %d 個", c.run, c.wantTotal, total)
+		}
+		if !slices.EqualFunc(violations, c.wantViolations, func(a, b []string) bool { return slices.Equal(a, b) }) {
+			t.Errorf("run %q：不在白名單內的指令不符：\n實際 %q\n預期 %q", c.run, violations, c.wantViolations)
+		}
+	}
+
+	// 整個 job 的檢查：白名單內的指令通過 (這個檢查會在 job 沒有任何 docker 指令時失敗，所以這裡也確認它看得到指令)
+	total, violations := dockerCommandsOutsideAllowlist("docker load --input \"$F\"\ndocker image inspect \"$I\" > /dev/null\ndocker tag a b\ndocker push b")
+	if total != 4 || len(violations) != 0 {
+		t.Errorf("deploy job 實際會用到的四種 docker 指令都必須通過白名單：看到 %d 個指令，不在白名單內的有 %q", total, violations)
 	}
 }
 

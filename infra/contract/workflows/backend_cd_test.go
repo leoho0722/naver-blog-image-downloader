@@ -304,6 +304,15 @@ func TestBackendCDDeployJobRunsNoRepositoryCode(t *testing.T) {
 	}
 }
 
+// TestBackendCDDeployJobDockerCommandsAreAllowlisted 確認持有 id-token 的 deploy job 裡，所有 docker 指令都在白名單內：
+// 只能 docker load (載入 build job 建好的映像)、docker image inspect (確認映像存在)、docker tag 與 docker push (推送到正式 ECR)，
+// docker login 若有出現也可以；docker run、exec、create、compose 等會執行容器或建置映像的指令一律不行。
+// 容器裡的程式能讀到 runner 的 AWS 憑證，所以持有 OIDC 權限的 job 不能執行它們 (比對規則與其他寫法見 requireDockerAllowlist)。
+func TestBackendCDDeployJobDockerCommandsAreAllowlisted(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	requireDockerAllowlist(t, "deploy", steps["deploy"])
+}
+
 // spectra-scenario: infrastructure-environments / Build images without deployment credentials
 // TestBackendCDBuildJobBuildsAndSavesImage 確認 build job 建置單一 manifest 的 linux/amd64 映像
 // (關閉 provenance 與 SBOM)，以 docker save 存成檔案後上傳為只保存 1 天的 artifact，且不推送映像。

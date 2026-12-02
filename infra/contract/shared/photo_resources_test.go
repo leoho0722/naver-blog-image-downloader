@@ -839,27 +839,17 @@ func TestDeletionClassificationTable(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Keep account identifiers out of the templates
 func TestSharedFilesHaveNoAccountIdentifiers(t *testing.T) {
-	// photo-resources 的模板與兩個參數檔必須存在，也必須乾淨。
+	// 兩份共用模板 (photo-resources 與 API Gateway) 與它們的四個參數檔都必須存在，也必須乾淨：
+	// 檔案不存在時 requireNoAccountIdentifiers 會讓測試失敗，不會略過。
 	for _, path := range []string{
 		PhotoResourcesTemplate,
 		parameterFilePath(photoResourcesStackTest),
 		parameterFilePath(photoResourcesStackProd),
-	} {
-		t.Run(path, func(t *testing.T) {
-			requireNoAccountIdentifiers(t, path)
-		})
-	}
-
-	// 另一份共用模板 (API Gateway) 與它的參數檔由別的任務建立，已經存在時一併檢查。
-	for _, path := range []string{
 		APIGatewayTemplate,
-		parameterFilePath("test-api-gateway"),
-		parameterFilePath("prod-api-gateway"),
+		parameterFilePath(apiGatewayStackTest),
+		parameterFilePath(apiGatewayStackProd),
 	} {
 		t.Run(path, func(t *testing.T) {
-			if !repoFileExists(t, path) {
-				t.Skipf("%s 還不存在，略過", path)
-			}
 			requireNoAccountIdentifiers(t, path)
 		})
 	}

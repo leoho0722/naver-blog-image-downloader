@@ -84,7 +84,7 @@ API ID 與 stage 名稱只作為 `<環境>-api-gateway` 的 Outputs，不 export
 
 ### 條件以功能命名
 
-依 2026-12-02 架構審查第 11 項，資源只引用以功能命名的條件，例如 `UsePermissionsBoundary`、`ThrottleWholeStage`、`HasWhatsNewRoute`、`AiParserEnabled`；這些條件只在 `Conditions` 區塊由 `Environment` 或參數推得一次。兩個環境都由 API Gateway 處理 CORS（1.2 盤點確認），因此不設 CORS 的條件：正式的來源、方法與標頭寫在以 `Environment` 為鍵的 `Mappings`，測試的來源取自受保護參數 `WebOrigin`。正式與測試的每一項差異、存在的原因與日後收斂的條件寫進 `infra/README.md`，不只留在本變更目錄的 `prod-inventory.md`，避免封存後失去紀錄。
+依 2026-12-02 架構審查第 11 項，資源只引用以功能命名的條件，例如 `UsePermissionsBoundary`、`ThrottleWholeStage`、`HasWhatsNewRoute`、`AiParserEnabled`；這些條件只在 `Conditions` 區塊由 `Environment` 或參數推得一次。兩個環境都由 API Gateway 處理 CORS（1.2 盤點確認），正式的來源、方法與標頭寫在以 `Environment` 為鍵的 `Mappings`，測試的來源取自受保護參數 `WebOrigin`；兩者都沒有（測試第一次建立時沒給 `WebOrigin`）時，API 與 bucket 都不設 CORS，以條件判斷是否有來源（PR #40 審查：原本 API 會送出空字串的來源）。正式與測試的每一項差異、存在的原因與日後收斂的條件寫進 `infra/README.md`，不只留在本變更目錄的 `prod-inventory.md`，避免封存後失去紀錄。
 
 ### 正式資源以匯入方式接管
 
@@ -163,9 +163,9 @@ photo stack 成功但 API stack 失敗時，正式函式已換成新映像而沒
 3. **文字比對證明不了的行為**（部署 job 不執行該 commit 的腳本、摘要不含測試 API ID 或網址、映像確實以 digest 部署）：明列由 6.2 的驗收負責，不寫成看似涵蓋的測試；結構上可檢查的部分（例如部署 job 沒有 `run` 執行套件管理工具）仍由第 2 類檢查。
 
 CI 分工：
-- `backend-ci.yml` 的觸發路徑加入兩份共用模板、其參數檔與 `infra/contract/shared/**`，新增模板檢查 job（`contents: read`、`persist-credentials: false`）：對兩份共用模板執行 `cfn-lint` 與 `infra/contract` 的共用模板子套件，作為部署前的關卡。
+- `backend-ci.yml` 的 `pull_request` 觸發路徑加入兩份共用模板、其參數檔、`infra/contract/shared/**` 與 `infra/contract` 的根套件（`*.go`、`go.mod`、`go.sum`）；`push` 只保留會影響正式部署的路徑（`apps/backend/**`、兩份共用模板、兩個正式參數檔與 workflow 本身），避免只改一致性檢查或測試參數的合併觸發 Backend CD 並因版號未 bump 而失敗（PR #40 審查）。新增模板檢查 job（`contents: read`、`persist-credentials: false`）：對兩份共用模板執行 `cfn-lint` 與 `infra/contract` 的共用模板子套件，作為部署前的關卡。
 - `backend-go-ci.yml` 的觸發路徑縮為 Go 目錄、共用 fixtures、`infra/ai-parser.yaml`、`infra/api-gateway.yaml`（AI 路由字面值）、`infra/photo-resources.yaml`（Go 的一致性測試讀取其中的圖片主機清單）、AI 解析器參數檔與 `infra/contract/**`（AI 解析器子套件所在的模組），執行第 1 類檢查與 `infra/contract` 的 AI 解析器子套件。
-- 新增 `infra-ci.yml`：在 `infra/**` 或 `.github/workflows/**` 變更時觸發，執行全部模板的 `cfn-lint`、`actionlint`，以及 `infra/contract` 的根套件（模板載入、條件求值與化簡，所有子套件的檢查都建立在它上面）、帳戶模板與 workflow 結構子套件，並對 `infra/contract` 執行 `gofmt -l` 與 `go vet`；不接任何 CD。
+- 新增 `infra-ci.yml`：在 `infra/**` 或 `.github/workflows/**` 變更時觸發，執行全部模板的 `cfn-lint`、`actionlint`，以及 `infra/contract` 的全部套件（`go test -race ./...`：根套件的模板載入、條件求值與化簡，加上四個子套件，修改根套件時所有依賴它的檢查都會重跑），並對 `infra/contract` 執行 `gofmt -l` 與 `go vet`；不接任何 CD。
 
 因此任何 `infra/` 與 workflow 的變更都會被 lint，而 Backend CI 不需要編譯 Go Lambda 套件。`s3:HeadObject` 造成的動作名稱警告以受管政策資源層級的 `Metadata` 忽略；`Metadata` 只能放在資源層級，因此會忽略該資源上的這條規則，一致性測試另外確認該政策的動作清單等於盤點結果。
 

@@ -1,23 +1,22 @@
 name: Backend CI
 
+# push 與 pull_request 的觸發路徑刻意不同：
+# - push（合併到 main 之後）：Backend CI 成功會接著觸發 Backend CD，而 CD 在版號沒有 bump 時一定失敗。
+#   所以 push 只保留「會影響正式部署」的檔案；只改一致性測試或測試環境參數檔的合併，不能因此觸發 CD。
+# - pull_request（合併之前）：當作關卡，範圍比 push 寬，額外包含測試環境參數檔、共用模板的一致性檢查與它依賴的根套件，
+#   這些變更在 PR 階段先檢查過，合併到 main 之後不需要再跑一次。
 on:
   push:
     branches: [main]
     paths:
       - 'apps/backend/**'
-      # 測試與正式共用的兩份模板與它們的參數檔：變更會經由 Backend CD 部署到正式環境，所以要先通過這裡的檢查。
+      # 兩份共用模板與它們的正式參數檔：變更會經由 Backend CD 部署到正式環境。
       # 刻意不含 infra/ai-parser.yaml：AI 解析器模板的變更不會觸發 Backend CI，也不會部署 Python 的正式 stack。
+      # 刻意不含測試環境的參數檔與 infra/contract 的一致性檢查（見上方說明）。
       - 'infra/photo-resources.yaml'
       - 'infra/api-gateway.yaml'
       - 'infra/params/prod-photo-resources.json'
       - 'infra/params/prod-api-gateway.json'
-      - 'infra/params/test-photo-resources.json'
-      - 'infra/params/test-api-gateway.json'
-      # 共用模板的一致性檢查（infra/contract 的 shared 子套件），與它依賴的根套件
-      - 'infra/contract/shared/**'
-      - 'infra/contract/*.go'
-      - 'infra/contract/go.mod'
-      - 'infra/contract/go.sum'
       - '.github/workflows/backend-ci.yml'
   pull_request:
     branches: [main]

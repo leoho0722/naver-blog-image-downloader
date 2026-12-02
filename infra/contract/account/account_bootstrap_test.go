@@ -1050,6 +1050,49 @@ func TestOutputsExposeRolesAndRepositories(t *testing.T) {
 	}
 }
 
+// compileAllowedPattern 把參數的 AllowedPattern 編譯成正規表示式，而且錨定成「整個值都要符合」：
+// CloudFormation 比對 AllowedPattern 時，整個值都必須符合規則，不是只要其中一段符合；
+// 直接用 regexp.MatchString 會讓沒寫 ^ 與 $ 的規則誤放行只有一部分符合的值，所以包成 ^(?:規則)$ 再編譯。
+// 規則本身有 | 時，外面的 (?:) 讓兩端的錨點套用在整個選擇上。規則寫錯時回傳編譯錯誤。
+func compileAllowedPattern(pattern string) (*regexp.Regexp, error) {
+	return regexp.Compile("^(?:" + pattern + ")$")
+}
+
+// TestAllowedPatternMatchesWholeValue 確認 compileAllowedPattern 編譯出來的規則要整個值都符合才算符合：
+// 沒寫 ^ 與 $ 的規則，只有一部分符合的值不會放行；有 | 的規則兩端的選擇都要整個符合；本來就寫了 ^ 與 $ 的規則行為不變。
+func TestAllowedPatternMatchesWholeValue(t *testing.T) {
+	cases := []struct {
+		// name 是案例的說明，同時當作子測試名稱。
+		name string
+		// pattern 是 AllowedPattern 的內容。
+		pattern string
+		// value 是要比對的值。
+		value string
+		// want 是預期的比對結果。
+		want bool
+	}{
+		{"沒錨點的規則：整個值符合", "[a-z]+", "abc", true},
+		{"沒錨點的規則：前面多出不符合的字元", "[a-z]+", "1abc", false},
+		{"沒錨點的規則：後面多出不符合的字元", "[a-z]+", "abc!", false},
+		{"含 | 的規則：左邊的選擇整個符合", "abc|xyz", "abc", true},
+		{"含 | 的規則：右邊的選擇只有一部分符合", "abc|xyz", "xyzw", false},
+		{"本來就有錨點的規則：符合", "^[0-9]{3}$", "123", true},
+		{"本來就有錨點的規則：不符合", "^[0-9]{3}$", "1234", false},
+		{"允許空字串的規則：空字串符合", "^$|^[a-z]+$", "", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			pattern, err := compileAllowedPattern(c.pattern)
+			if err != nil {
+				t.Fatalf("規則 %q 編譯失敗：%v", c.pattern, err)
+			}
+			if got := pattern.MatchString(c.value); got != c.want {
+				t.Errorf("規則 %q 比對 %q 應為 %t，實際是 %t", c.pattern, c.value, c.want, got)
+			}
+		})
+	}
+}
+
 // TestParameterFileMatchesTemplateParameters 確認參數檔提供模板宣告的每個參數、沒有多出未宣告的參數，
 // 每個值都符合該參數的 AllowedPattern 且不含萬用字元 (名稱會組成 IAM 的資源 ARN，帶入 * 會讓權限範圍變大)。
 // 失敗訊息只指出參數名稱，不印出值 (正式 API ID 不在訊息中出現)。
@@ -1076,7 +1119,7 @@ func TestParameterFileMatchesTemplateParameters(t *testing.T) {
 			t.Errorf("參數 %s 沒有 AllowedPattern：名稱類的參數必須限制可用字元", name)
 			continue
 		}
-		pattern, err := regexp.Compile(patternNode.Value)
+		pattern, err := compileAllowedPattern(patternNode.Value)
 		if err != nil {
 			t.Errorf("參數 %s 的 AllowedPattern 不是合法的正規表示式：%v", name, err)
 			continue

@@ -391,7 +391,13 @@ func (b *bootstrap) parseStatements(document *yaml.Node) ([]statement, error) {
 	return statements, nil
 }
 
+// supportedStatementKeys 是政策模擬器看得懂的 statement 鍵：只有這六個鍵會被解析並納入評估。
+// 其他的鍵 (例如 NotAction、NotResource、NotPrincipal) 模擬器不會評估，如果默默忽略，
+// 政策的實際效果就和測試以為的不一樣，所以 parseStatement 遇到這些鍵一律回傳錯誤。
+var supportedStatementKeys = []string{"Sid", "Effect", "Action", "Resource", "Principal", "Condition"}
+
 // parseStatement 解析一條 statement。
+// statement 含有不在 supportedStatementKeys 裡的鍵 (例如 NotAction) 時回傳錯誤，錯誤訊息會指出鍵名與 Sid。
 func (b *bootstrap) parseStatement(node *yaml.Node) (statement, error) {
 	var parsed statement
 	if node.Kind != yaml.MappingNode {
@@ -403,6 +409,12 @@ func (b *bootstrap) parseStatement(node *yaml.Node) (statement, error) {
 			return parsed, err
 		}
 		parsed.Sid = sid
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if key := node.Content[i].Value; !slices.Contains(supportedStatementKeys, key) {
+			return parsed, fmt.Errorf("第 %d 行的 statement (Sid %q) 含有測試不支援的鍵 %s：政策模擬器只評估 %s，其他的鍵會被默默忽略，請先在 policy_test.go 補上模擬",
+				node.Content[i].Line, parsed.Sid, key, strings.Join(supportedStatementKeys, "、"))
+		}
 	}
 	effectNode, found := contract.Lookup(node, "Effect")
 	if !found {
@@ -808,4 +820,72 @@ func (p prodNames) api(sub string) string {
 // apiTag 回傳正式 HTTP API 的標籤路徑 (TagResource 使用的資源) 的 ARN。
 func (p prodNames) apiTag() string {
 	return apiArn("/tags/" + apiArn("/apis/"+p.apiID))
+}
+
+// TestParseStatementRejectsUnsupportedKeys 確認政策模擬器不會默默忽略不認得的 statement 鍵：
+// 含有 NotAction、NotResource、NotPrincipal 的 statement 都會被拒絕，錯誤訊息要指出鍵名與 Sid；
+// 只含支援的鍵 (Sid、Effect、Action、Resource、Principal、Condition) 的 statement 照常解析。
+func TestParseStatementRejectsUnsupportedKeys(t *testing.T) {
+	cases := []struct {
+		// name 是案例的說明，同時當作子測試名稱。
+		name string
+		// source 是這個案例的 statement，寫成 YAML 文字。
+		source string
+		// sid 是 statement 的 Sid，被拒絕時錯誤訊息必須包含它。
+		sid string
+		// wantKey 是預期被拒絕的鍵名；空字串代表預期解析成功。
+		wantKey string
+	}{
+		{
+			name:   "只含支援的鍵時照常解析",
+			source: "Sid: AllowReadObject\nEffect: Allow\nAction: s3:GetObject\nResource: some-resource\n",
+			sid:    "AllowReadObject",
+		},
+		{
+			name:    "含 NotAction 的 statement 被拒絕",
+			source:  "Sid: DenyAllButRead\nEffect: Deny\nNotAction: s3:GetObject\nResource: some-resource\n",
+			sid:     "DenyAllButRead",
+			wantKey: "NotAction",
+		},
+		{
+			name:    "含 NotResource 的 statement 被拒絕",
+			source:  "Sid: AllowOutsideBucket\nEffect: Allow\nAction: s3:GetObject\nNotResource: some-resource\n",
+			sid:     "AllowOutsideBucket",
+			wantKey: "NotResource",
+		},
+		{
+			name:    "含 NotPrincipal 的 statement 被拒絕",
+			source:  "Sid: TrustEveryoneElse\nEffect: Allow\nAction: sts:AssumeRole\nNotPrincipal:\n  Service: lambda.amazonaws.com\n",
+			sid:     "TrustEveryoneElse",
+			wantKey: "NotPrincipal",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var document yaml.Node
+			if err := yaml.Unmarshal([]byte(c.source), &document); err != nil {
+				t.Fatalf("解析案例的 YAML 失敗：%v", err)
+			}
+			if len(document.Content) != 1 {
+				t.Fatalf("案例的 YAML 應該剛好有一個最上層節點，實際有 %d 個", len(document.Content))
+			}
+
+			parsed, err := (&bootstrap{}).parseStatement(document.Content[0])
+			if c.wantKey == "" {
+				if err != nil {
+					t.Errorf("只含支援的鍵的 statement 不該被拒絕：%v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("含有 %s 的 statement 應該被拒絕，實際解析成功 (Sid %q)", c.wantKey, parsed.Sid)
+			}
+			for _, want := range []string{c.wantKey, c.sid} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("錯誤訊息應該指出 %q，實際是：%v", want, err)
+				}
+			}
+		})
+	}
 }

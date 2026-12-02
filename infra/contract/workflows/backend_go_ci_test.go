@@ -19,12 +19,15 @@ const (
 	backendGoCIContractDirectory = "infra/contract"
 	// backendGoCIContractGoMod 是 infra/contract 的 go.mod，setup-go 的 Go 版本以它為準。
 	backendGoCIContractGoMod = "infra/contract/go.mod"
-	// backendGoCIAIParserPackage 是這個 workflow 在 infra/contract 執行的子套件，其他子套件由 Infra CI 或 Backend CI 負責。
+	// backendGoCIAIParserPackage 是這個 workflow 在 infra/contract 執行的子套件，其他子套件由 Infra CI 或 Backend CI 負責
+	// (Infra CI 以 ./... 執行整個模組，所以 ./aiparser 在 infra/** 變更時也會由它重跑)。
 	backendGoCIAIParserPackage = "./aiparser"
 )
 
 // backendGoCIExpectedPaths 是 Backend Go CI 的 push 與 pull_request 觸發路徑，必須恰好等於這份清單 (不含 infra/**)：
-// Go 程式與它的測試資料、AI 解析器的模板與參數檔、Go 測試會讀取的 photo-resources.yaml，以及 infra/contract 與 workflow 本身。
+// Go 程式與它的測試資料、AI 解析器的模板與參數檔、Go 一致性測試會讀取的兩份共用模板，以及 infra/contract 與 workflow 本身。
+// 兩份共用模板被納入的原因：photo-resources.yaml 含圖片主機清單，api-gateway.yaml 含 AI 路由 (POST /api/photos/agent) 與
+// 呼叫 Go 函式的權限路徑，apps/backend-go/infra_contract_test.go 會逐字比對它們與 Go 常數，模板變動時要重跑，避免兩邊悄悄對不上。
 var backendGoCIExpectedPaths = []string{
 	"apps/backend-go/**",
 	"apps/backend/tests/fixtures/**",

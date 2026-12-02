@@ -186,3 +186,23 @@
 - verify 的文件建議：design 的 ECR 保留規則改為「最近 10 個映像，不分標籤（正式只有 Backend CD 推送）」，並寫明 release job 刻意保留 checkout 憑證以推送 tag。以下三個情境的測試只檢查模板的刪除政策寫法，實際行為依據 CloudFormation 文件，本變更沒有在 AWS 觸發過：「Clean up after a failed creation」（`RetainExceptOnCreate` 在建立失敗回滾時刪除資源）、「Keep production data when a stack is deleted」與「Keep account resources when the account stack is deleted」（`Retain` 在刪除 stack 時保留資源）。
 - 留待之後：review 的 S1（`shared` 與 `aiparser` 各有一份約 600 行相同的化簡輔助函式與刪除政策分類表）範圍較大，另開 change 在 02 第二階段之前處理；verify 建議在 6.2 第一次部署測試環境時，確認 change set 只修改兩個受管政策的 `PolicyDocument`（字串寫法）。
 - 修正後 `actionlint` 沒有訊息；`infra/contract` 的 `gofmt -l`、`go vet ./...` 沒有訊息，`go test -race -count=1 ./...` 全部通過；`spectra validate` 通過。
+
+### PR #40 第一輪 LKAIKit 審查的處理（2026-12-02）
+
+- 使用者同意後推送分支並開 PR #40，CI 全部通過；LKAIKit 審查結論為 🟡，有 9 項建議修正（分支保護要求解決所有留言才能合併）與 16 項可選優化。使用者選擇修正 9 項 🟡 與幾項小型 🟢，重複的輔助函式與上一輪 S1 一起另開 change。
+- workflow 與 CI（`sonnet-xhigh-implementer`）：
+  - Backend CI 的 `push` 只保留會影響正式部署的路徑（`apps/backend/**`、兩份共用模板、兩個正式參數檔、workflow 本身），`pull_request` 維持全部路徑。只改一致性檢查或測試參數的合併不再觸發 Backend CD，也就不會因為版號沒有 bump 而失敗。
+  - 測試改為分別檢查兩個事件的路徑，並確認根套件的每個 `.go` 都被 `pull_request` 涵蓋。
+  - Infra CI 改為 `go test -race ./...`，修改根套件時所有子套件都會重跑。
+  - Backend CD 與 Deploy Test 持有 OIDC 權限的 deploy job，docker 子指令只允許 `load`、`image inspect`、`tag`、`push`、`login`，以共用的白名單檢查（含 24 組自我測試）。
+  - 一併修正：Backend CD 版號檢查的註解移到檢查步驟上方、過時註解、Backend Go CI 檔頭補上 `api-gateway.yaml` 的原因、steps 為空時改為可讀的失敗訊息而不是 panic。
+- 模板與一致性檢查（`sonnet-xhigh-implementer`）：
+  - `api-gateway.yaml` 新增 `HasWebOrigin`、`HasCorsOrigin`。沒有固定來源也沒有 `WebOrigin` 時，整個 `CorsConfiguration` 為 `AWS::NoValue`，不再送出 `AllowOrigins: [""]`。以 `naver-prod-deployer` 對 `prod-api-gateway` 建立比對用 change set，結果為「沒有變更」，隨即刪除；測試 stack 已給 `WebOrigin`，求值結果也不變。
+  - 政策模擬器遇到 `NotAction`、`NotResource`、`NotPrincipal` 等不支援的鍵時回傳錯誤。
+  - `FindInMap` 取到清單或 mapping 時改為遞迴化簡，`shared` 與 `aiparser` 同步修改，並移除 `corsList` 特例。
+  - API 模板與參數檔的帳號 ID 檢查改為必要檢查，不再略過。
+  - 公開入口偵測會展開 `Principal` 與 `RouteKey` 中所有 `Fn::If` 分支（含巢狀），自我測試加入藏在分支裡的寫法。
+  - `AllowedPattern` 以 `^(?:…)$` 錨定比對。
+- 主對話補上 design（Backend CI 兩種觸發範圍、Infra CI 執行全部套件、沒有任何 CORS 來源時不設 CORS）與 `prod-inventory.md`（兩列「待決定」註明 4.3 已移除、ingest 已完成）。
+- 驗證：`actionlint`、`uvx cfn-lint infra/*.yaml` 沒有訊息；`infra/contract` 的 `gofmt -l` 與 `go vet ./...` 沒有輸出，`go test -race -count=1 ./...` 全部通過；`apps/backend-go` 的 `TestInfra*` 通過；`spectra validate` 通過。
+- 先前紀錄中的 `go test -race . ./account ./workflows` 已由本輪的 `./...` 取代。

@@ -742,6 +742,15 @@ func TestDeployTestDeployJobRunsNoRepositoryCode(t *testing.T) {
 	}
 }
 
+// TestDeployTestDeployJobDockerCommandsAreAllowlisted 確認持有 id-token 的 deploy job 裡，所有 docker 指令都在白名單內：
+// 只能 docker load (載入 build job 建好的映像)、docker image inspect (確認映像存在)、docker tag 與 docker push (推送到測試 ECR)，
+// docker login 若有出現也可以；docker run、exec、create、compose 等會執行容器或建置映像的指令一律不行。
+// 容器裡的程式能讀到 runner 的 AWS 憑證，所以持有 OIDC 權限的 job 不能執行它們 (比對規則與其他寫法見 requireDockerAllowlist)。
+func TestDeployTestDeployJobDockerCommandsAreAllowlisted(t *testing.T) {
+	_, steps := loadDeployTest(t)
+	requireDockerAllowlist(t, "deploy", steps["deploy"])
+}
+
 // TestDeployTestAssumesTestRoleThroughOIDC 確認只有 deploy job 取得 AWS 權限，且是以 OIDC 擔任測試部署角色：
 // 角色 ARN 以 AWS_ACCOUNT_ID 組成，遮蔽帳號 ID，沒有任何長期金鑰輸入，
 // 並且所有 AWS、docker push 與 ECR 登入都在取得權限之後。
@@ -1166,6 +1175,10 @@ func TestDeployTestDoesNotReadTestAPIID(t *testing.T) {
 	}
 
 	deploy := steps["deploy"]
+	// 先確認 deploy job 有步驟，才能取最後一個；沒有步驟時直接給可讀的訊息，不讓測試因索引超出範圍而 panic
+	if len(deploy) == 0 {
+		t.Fatalf("deploy job 沒有任何步驟：最後一個步驟必須寫入執行摘要 (GITHUB_STEP_SUMMARY)")
+	}
 	summary := deploy[len(deploy)-1]
 	for _, step := range deploy {
 		if step.Index != summary.Index && strings.Contains(step.Run, "GITHUB_STEP_SUMMARY") {

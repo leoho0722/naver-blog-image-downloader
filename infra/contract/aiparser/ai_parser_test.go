@@ -119,13 +119,15 @@ func rawEnvironmentVariable(t *testing.T, view *environmentView, name string) *y
 }
 
 // parameterPattern 回傳模板參數的 AllowedPattern 編譯後的規則；沒有這項設定或規則寫錯時讓測試立刻失敗。
+// 規則會錨定成「整個值都要符合」(包成 ^(?:規則)$ 再編譯)：CloudFormation 比對 AllowedPattern 時整個值都必須符合，
+// 直接比對會讓沒寫 ^ 與 $ 的規則誤放行只有一部分符合的值。
 func parameterPattern(t *testing.T, tpl *contract.Template, name string) *regexp.Regexp {
 	t.Helper()
 	node, found := contract.Lookup(tpl.Document, "Parameters", name, "AllowedPattern")
 	if !found {
 		t.Fatalf("參數 %s 沒有 AllowedPattern", name)
 	}
-	pattern, err := regexp.Compile(node.Value)
+	pattern, err := regexp.Compile("^(?:" + node.Value + ")$")
 	if err != nil {
 		t.Fatalf("參數 %s 的 AllowedPattern 不是有效的規則：%v", name, err)
 	}

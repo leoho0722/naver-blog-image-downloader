@@ -180,68 +180,17 @@ func requireImportedFunctionArn(t *testing.T, what string, resource contract.Res
 	}
 }
 
-// corsList 回傳 API 的 CorsConfiguration 底下某個清單屬性 (AllowMethods 或 AllowHeaders) 實際的內容。
-// 模板把它們寫成 Fn::FindInMap，查到的是 Mappings 裡的字串清單；helpers_test.go 的化簡只支援純文字的對照值，
-// 遇到清單會得到空字串，所以這裡自己查表。屬性直接寫成清單時也能處理。
-func corsList(t *testing.T, view *environmentView, property string) []string {
-	t.Helper()
-	cors, found := contract.Lookup(view.Active[httpAPIID].Properties, "CorsConfiguration")
-	if !found {
-		t.Fatalf("%s：API 的 Properties 沒有 CorsConfiguration", view.Name)
-	}
-	resolved, err := contract.Resolve(cors, view.Conditions)
-	if err != nil {
-		t.Fatalf("%s：化簡 CorsConfiguration 失敗：%v", view.Name, err)
-	}
-	node, found := contract.Lookup(resolved, property)
-	if !found {
-		t.Fatalf("%s：CorsConfiguration 沒有 %s", view.Name, property)
-	}
-
-	if lookup, isFunction := contract.AsIntrinsic(node); isFunction && lookup.Name == "Fn::FindInMap" {
-		if lookup.Args.Kind != yaml.SequenceNode || len(lookup.Args.Content) != 3 {
-			t.Fatalf("%s：CorsConfiguration 的 %s 的 Fn::FindInMap 需要剛好 3 個運算元 (第 %d 行)", view.Name, property, lookup.Args.Line)
-		}
-		keys := make([]string, 0, len(lookup.Args.Content))
-		for _, operand := range lookup.Args.Content {
-			rendered, err := view.renderResolved(operand)
-			if err != nil {
-				t.Fatalf("%s：化簡 CorsConfiguration 的 %s 的 Fn::FindInMap 運算元失敗：%v", view.Name, property, err)
-			}
-			text, isText := rendered.(string)
-			if !isText {
-				t.Fatalf("%s：CorsConfiguration 的 %s 的 Fn::FindInMap 運算元必須化簡成字串 (第 %d 行)", view.Name, property, operand.Line)
-			}
-			keys = append(keys, text)
-		}
-		mapped, err := view.Template.FindInMap(keys[0], keys[1], keys[2])
-		if err != nil {
-			t.Fatalf("%s：查 CorsConfiguration 的 %s 對應的 Mappings 失敗：%v", view.Name, property, err)
-		}
-		return collectStrings(mapped)
-	}
-
-	rendered, err := view.renderResolved(node)
-	if err != nil {
-		t.Fatalf("%s：化簡 CorsConfiguration 的 %s 失敗：%v", view.Name, property, err)
-	}
-	items, isList := asStringList(rendered)
-	if !isList {
-		t.Fatalf("%s：CorsConfiguration 的 %s 應為字串清單，實際是 %s", view.Name, property, describeValue(rendered))
-	}
-	return items
-}
-
 // requireCors 確認 API 的 CORS 設定剛好是 AllowOrigins、AllowMethods、AllowHeaders 三項 (沒有 MaxAge、ExposeHeaders 等)，
 // 而且實際的內容等於 origins、methods 與 headers。
+// 方法與標頭在模板裡是 Fn::FindInMap，查到的是 Mappings 裡的字串清單，化簡後就是清單，直接比對即可。
 func requireCors(t *testing.T, view *environmentView, origins, methods, headers []string) {
 	t.Helper()
 	what := view.Name + " 的 CorsConfiguration"
 	cors := mustObject(t, what, mustDig(t, view.Name+" 的 API", view.properties(t, httpAPIID), "CorsConfiguration"))
 	requireFieldNames(t, what, cors, "AllowHeaders", "AllowMethods", "AllowOrigins")
 	requireStrings(t, what+" 的 AllowOrigins", cors["AllowOrigins"], origins...)
-	requireEqual(t, what+" 的 AllowMethods", corsList(t, view, "AllowMethods"), methods)
-	requireEqual(t, what+" 的 AllowHeaders", corsList(t, view, "AllowHeaders"), headers)
+	requireStrings(t, what+" 的 AllowMethods", cors["AllowMethods"], methods...)
+	requireStrings(t, what+" 的 AllowHeaders", cors["AllowHeaders"], headers...)
 }
 
 // requireAPIConditions 確認 trueNames 列出的條件都有宣告且成立，其餘的條件一律不成立；
@@ -386,14 +335,17 @@ func TestAPIGatewayParameterFiles(t *testing.T) {
 
 // TestAPIGatewayConditionsFollowEnvironment 確認每個條件在兩個環境與開關組合下的結果：
 // 沒有列在「成立」清單的條件一律必須是不成立，所以新增條件時要同步更新這張表。
-// 網頁來源不是任何條件的依據，疊上它不能改變條件的結果。
+// 網頁來源只影響兩個 CORS 相關的條件：HasWebOrigin (有給網頁來源就成立) 與 HasCorsOrigin (有固定來源或有網頁來源就成立)；
+// 沒給網頁來源的測試環境這兩個條件都不成立，其餘條件不受網頁來源影響。
 func TestAPIGatewayConditionsFollowEnvironment(t *testing.T) {
 	testTrue := []string{"ThrottleWholeStage", aiParserCondition}
-	prodTrue := []string{whatsNewCondition, "HasFixedCorsOrigin", "HasApiName", "HasStageName"}
+	prodTrue := []string{whatsNewCondition, "HasFixedCorsOrigin", "HasCorsOrigin", "HasApiName", "HasStageName"}
 
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, nil), testTrue)
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackProd, nil), prodTrue)
-	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin}), testTrue)
+	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, map[string]string{"WebOrigin": ""}), testTrue)
+	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin}), append(slices.Clone(testTrue), "HasWebOrigin", "HasCorsOrigin"))
+	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackProd, map[string]string{"WebOrigin": fakeWebOrigin}), append(slices.Clone(prodTrue), "HasWebOrigin"))
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackProd, map[string]string{"EnableAiParser": "true"}), append(slices.Clone(prodTrue), aiParserCondition))
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, map[string]string{"EnableAiParser": "false"}), []string{"ThrottleWholeStage"})
 }
@@ -479,9 +431,46 @@ func TestAPIGatewayTestEnvironmentApi(t *testing.T) {
 	if err != nil {
 		t.Fatalf("查測試環境的 CorsAllowOrigin 失敗：%v", err)
 	}
+	if testOrigin.Kind != yaml.ScalarNode {
+		t.Fatalf("測試環境的 Mappings 的 CorsAllowOrigin 應為純文字 (空字串)，實際是別種寫法 (第 %d 行)", testOrigin.Line)
+	}
 	if testOrigin.Value != "" {
 		t.Errorf("測試環境的 Mappings 不應該寫固定的 CORS 來源 (來源是受保護的參數)，實際是 %q", testOrigin.Value)
 	}
+}
+
+// TestAPIGatewayOmitsCorsWithoutWebOrigin 確認測試 API 的 CORS 只在有給網頁來源時才設定：
+// 沒給網頁來源 (不傳，或傳空字串) 時，API 的屬性裡沒有 CorsConfiguration，不會送出內容是空字串的來源；
+// 給了網頁來源時，AllowOrigins 剛好只有那個來源；正式環境有固定來源，沒給網頁來源也照樣設定 CORS。
+func TestAPIGatewayOmitsCorsWithoutWebOrigin(t *testing.T) {
+	const what = "測試 API"
+	withoutOrigin := []struct {
+		// name 是案例的說明，也是子測試的名稱。
+		name string
+		// extra 是額外疊在測試參數檔上的參數值。
+		extra map[string]string
+	}{
+		{"沒有傳入網頁來源", nil},
+		{"網頁來源是空字串", map[string]string{"WebOrigin": ""}},
+	}
+	for _, tc := range withoutOrigin {
+		t.Run(tc.name, func(t *testing.T) {
+			view := loadAPIGateway(t, apiGatewayStackTest, tc.extra)
+			api := view.properties(t, httpAPIID)
+			requireFieldNames(t, what, api, "Description", "IpAddressType", "Name", "ProtocolType", "Tags")
+			requireKeyMissing(t, what, api, "CorsConfiguration")
+		})
+	}
+
+	t.Run("有網頁來源", func(t *testing.T) {
+		view := loadAPIGateway(t, apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin})
+		requireCors(t, view, []string{fakeWebOrigin}, []string{"POST"}, []string{"content-type", "idempotency-key"})
+	})
+
+	t.Run("正式環境沒有網頁來源", func(t *testing.T) {
+		view := loadAPIGateway(t, apiGatewayStackProd, nil)
+		requireCors(t, view, []string{"*"}, []string{"POST", "OPTIONS"}, []string{"content-type"})
+	})
 }
 
 // TestAPIGatewayRoutesIntegrationsAndPermissions 確認每條路由、它專屬的整合與呼叫權限，屬性剛好等於預期，不多也不少：

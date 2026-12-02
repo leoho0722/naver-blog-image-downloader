@@ -51,8 +51,9 @@ var infraCIKnownTemplates = []string{
 }
 
 // infraCIContractPackages 是 Infra CI 的 go test 必須執行的套件，不多也不少：
-// "." 是 infra/contract 的根套件 (模板載入、條件求值與 !If 化簡)，另外兩個是帳戶模板與 workflow 結構的子套件。
-var infraCIContractPackages = []string{".", "./account", "./workflows"}
+// "./..." 涵蓋 infra/contract 整個模組 (根套件、shared、aiparser、account 與 workflows 子套件)，
+// 之後新增子套件也會自動被執行，不會因為漏列而沒有任何 CI 檢查它。
+var infraCIContractPackages = []string{"./..."}
 
 // infraCIReadOnly 是只有讀取權限的設定，workflow 層級與 job 層級的 permissions 都只能是這一組。
 var infraCIReadOnly = map[string]string{"contents": "read"}
@@ -338,8 +339,8 @@ func TestInfraCIActionlintJob(t *testing.T) {
 	}
 }
 
-// TestInfraCIContractTestsJob 確認 Infra CI 在 infra/contract 以 -race 執行 go test，測試的套件正好是根套件 (.) 與 ./account、./workflows，
-// Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前。
+// TestInfraCIContractTestsJob 確認 Infra CI 在 infra/contract 以 -race 執行 go test，測試的套件正好是 ./... (整個模組，
+// 包含根套件與 shared、aiparser、account、workflows 所有子套件)，Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前。
 func TestInfraCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	testJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "go", "test")
@@ -386,8 +387,9 @@ func TestInfraCIContractTestsJob(t *testing.T) {
 			packages = append(packages, token)
 		}
 	}
-	if want := slices.Sorted(slices.Values(infraCIContractPackages)); !slices.Equal(slices.Sorted(slices.Values(packages)), want) {
-		t.Errorf("go test 必須剛好測試 %q，實際是 %q", infraCIContractPackages, packages)
+	// 必須剛好是 ./...：逐一列出套件 (例如 . ./account ./workflows) 會在新增或漏列子套件時，讓部分子套件沒有任何 CI 重跑
+	if !slices.Equal(packages, infraCIContractPackages) {
+		t.Errorf("go test 必須剛好測試 %q (整個 infra/contract 模組)，實際是 %q", infraCIContractPackages, packages)
 	}
 }
 

@@ -210,6 +210,10 @@ jobs:
           # 確認載入的就是 build 這次建好的那個標籤
           docker image inspect "${IMAGE_NAME}:${IMAGE_TAG}" > /dev/null
 
+      # 取得 AWS 憑證與推送映像之前的版號確認：build 的檢查到現在可能已過了好幾分鐘（建置映像、等待部署），
+      # main 這段時間可能又宣告了較新的版號。不是 main 目前宣告的版號就失敗，不推送映像，也不更新任何 stack。
+      # 這個 job 不執行任何語言環境（Python 等），所以不用 tomllib，改以 sed 只讀 [project] 區段的 version；
+      # 讀不到合法的 X.Y.Z 時一樣失敗，不會放行。
       - name: Verify version is still declared on main
         env:
           # 這次要部署的版號，來自 build job（build 已確認它是三段版號）
@@ -285,10 +289,6 @@ jobs:
             echo "- digest：\`${DIGEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # 更新任何 stack 之前的最後一道確認：build 的檢查到現在可能已過了好幾分鐘（建置映像、等待部署），
-      # main 這段時間可能又宣告了較新的版號。不是 main 目前宣告的版號就失敗，不更新任何 stack。
-      # 這個 job 不執行任何語言環境（Python 等），所以不用 tomllib，改以 sed 只讀 [project] 區段的 version；
-      # 讀不到合法的 X.Y.Z 時一樣失敗，不會放行。
       - name: Update production photo resources stack
         env:
           # 以 digest 指定映像：標籤可以被改指到別的映像，digest 不行

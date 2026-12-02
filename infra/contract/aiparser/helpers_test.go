@@ -104,7 +104,7 @@ func loadEnvironmentView(t *testing.T, templatePath, stackName string, extra map
 // render 把一段模板節點化簡成一般的 Go 值，讓測試可以直接比對「這個環境實際的屬性」：
 // Fn::If 依條件結果換成被選中的分支，Ref: AWS::NoValue 的屬性整個消失 (節點本身就被移除時回傳 nil)；
 // 純文字一律是字串 (連 true、數字也是)；清單是 []any，mapping 是 map[string]any；
-// 參數的 Ref 與 Fn::FindInMap 換成實際的值，Fn::Sub 裡的參數與區域變數也換成實際的值；
+// 參數的 Ref 與 Fn::FindInMap 換成實際的值 (對照值是清單或 mapping 時，換成化簡後的清單或 mapping)，Fn::Sub 裡的參數與區域變數也換成實際的值；
 // 其餘還沒有值的東西 (資源的 Ref 與 Fn::GetAtt、AWS:: 開頭的虛擬參數、沒有值的參數) 寫成 ${名稱} 的樣子，
 // 例如 ${GoRole.Arn}、${AWS::StackName}、${GoImageUri}、${AnthropicSecretArn}；
 // Fn::ImportValue 化簡成 {"Fn::ImportValue": 化簡後的參數}；
@@ -243,7 +243,9 @@ func (v *environmentView) renderSub(args *yaml.Node) (any, error) {
 	}), nil
 }
 
-// renderFindInMap 化簡 Fn::FindInMap：三個運算元先化簡成字串，再到模板的 Mappings 查值。
+// renderFindInMap 化簡 Fn::FindInMap：三個運算元先化簡成字串，再到模板的 Mappings 查值，
+// 查到的值依它的形狀化簡：純文字是字串，清單是 []any，mapping 是 map[string]any，
+// 所以對照值是字串清單時，呼叫端拿到的就是那份清單 (不會變成空字串)。
 func (v *environmentView) renderFindInMap(args *yaml.Node) (any, error) {
 	if args.Kind != yaml.SequenceNode || len(args.Content) != 3 {
 		return nil, fmt.Errorf("Fn::FindInMap 需要剛好 3 個運算元 (第 %d 行)", args.Line)
@@ -264,7 +266,7 @@ func (v *environmentView) renderFindInMap(args *yaml.Node) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return found.Value, nil
+	return v.renderResolved(found)
 }
 
 // properties 回傳一個實際會建立的資源，其 Properties 化簡後的樣子 (一個 map)；

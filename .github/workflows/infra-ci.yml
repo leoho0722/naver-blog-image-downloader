@@ -1,6 +1,6 @@
 name: Infra CI
 
-# 檢查基礎設施的檔案：infra/ 底下的 CloudFormation 模板、infra/contract 的格式與靜態檢查、根套件與帳戶基礎 stack 的測試，以及 .github/workflows/ 底下的 workflow 檔。
+# 檢查基礎設施的檔案：infra/ 底下的 CloudFormation 模板、infra/contract 的格式與靜態檢查、整個 infra/contract 模組的測試，以及 .github/workflows/ 底下的 workflow 檔。
 # 這個 workflow 只檢查、不部署；任何部署流程 (CD) 都不會以 workflow_run 監聽它，所以它的結果不會觸發部署。
 on:
   push:
@@ -108,8 +108,10 @@ jobs:
         working-directory: infra/contract
         run: go vet ./...
 
-      # 跑根套件（模板載入、條件求值與 !If 化簡）、帳戶模板與 workflow 結構的子套件；
-      # AI 解析器的子套件由 Backend Go CI 執行，共用模板的子套件由 Backend CI 執行
-      - name: Run root, account and workflow contract tests
+      # 跑整個 infra/contract 模組的測試：根套件（模板載入、條件求值與 !If 化簡）、共用模板 (shared)、
+      # AI 解析器 (aiparser)、帳戶模板 (account) 與 workflow 結構 (workflows)。
+      # shared 與 aiparser 平常也分別由 Backend CI 與 Backend Go CI 執行，但那兩個 CI 只在各自的路徑變更時才會觸發；
+      # 這裡在 infra/** 或 workflow 變更時一律全部重跑，避免只改根套件時，依賴它的子套件沒有任何 CI 重跑。
+      - name: Run all infra contract tests
         working-directory: infra/contract
-        run: go test -race . ./account ./workflows
+        run: go test -race ./...

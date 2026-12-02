@@ -11,7 +11,7 @@ import (
 
 // TestEveryRepositoryWorkflowLoads 確認 .github/workflows 底下每一個 .yml／.yaml 檔都能被 LoadWorkflow 載入
 // (語法正確、沒有重複的鍵)，而且都有 on 觸發設定與至少一個 job。
-// 這是最基本的結構檢查，後續任務會在這個套件加入各 workflow 的細部斷言。
+// 這是最基本的結構檢查；各 workflow 的細部斷言 (觸發條件、權限、步驟內容等) 在同一個套件裡各自的測試檔。
 func TestEveryRepositoryWorkflowLoads(t *testing.T) {
 	dir, err := contract.RepoPath(WorkflowsDir)
 	if err != nil {
