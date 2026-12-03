@@ -3,7 +3,7 @@
 交辦時使用單一任務。主對話提供該項的完整需求、參考檔與可修改的路徑；共同參考為根目錄 `CLAUDE.md` 與本變更的 design。各任務中的「Luna」指當次交辦的實作者（Claude 實作 subagent，依難易度選 `haiku-max-implementer` 或 `sonnet-xhigh-implementer`）。依 design「由實作者執行 archify」，產生圖的任務中 Luna 可以執行 archify 的 `finalize` 與它的修正流程需要的指令，但不得執行 git 寫入；主對話負責審閱、git 與 GitHub 操作。repo 為公開，圖與任何紀錄都不得寫入帳號 ID、含帳號 ID 的 ARN、API ID 或網址、bucket 名稱、函式實際名稱、secret 名稱或本機絕對路徑。
 
 - [x] 1.1 主對話從最新的 `main` 以 `git checkout -b features/refresh-architecture-diagrams` 開分支，並確認 archify 可以執行：`node ~/.agents/skills/archify/bin/archify.mjs` 的版本或說明指令能正常輸出。完成後：分支位於 `origin/main` 的最新 commit 上，archify 的版本記錄在本檔的驗收紀錄。
-- [ ] 1.2 [after: 1.1] Luna 依 design「外觀套用 LeoKit」「LeoKit 樣式層的產生與套用」建立 `.archify/leokit/leokit-theme.css`（LeoKit 0.1.0 的 token 值，只覆寫 `classic` 亮暗兩組的非分類變數與字型，檔頭註明版本與對應規則）與 `.archify/leokit/apply-leokit-theme.mjs`（冪等地在 HTML 的 `</head>` 前加入或取代 `<style id="leokit-theme">`，缺少預期變數時失敗而不寫入）；LeoKit 的 token 值由主對話從 Web 檢查用 Docker volume 中的 `@leoho0722/leokit/dist/tokens.css` 提供。完成後：以舊圖 `naver-system.html` 的副本（放在 scratchpad，不改 repo 中的舊圖）執行腳本兩次，第二次檔案內容不變；`node ~/.agents/skills/archify/bin/archify.mjs check <副本> --json` 回 `ok: true`；主對話以 Claude in Chrome 開啟副本，`classic` 亮暗兩組呈現 LeoKit 的背景、面板、文字、框線與字型，元件分類色與 archify 相同，切到其他三種樣式時外觀不變；對一份刪掉 `--panel` 定義的副本執行時，腳本失敗且不寫入。
+- [x] 1.2 [after: 1.1] Luna 依 design「外觀套用 LeoKit」「LeoKit 樣式層的產生與套用」建立 `.archify/leokit/leokit-theme.css`（LeoKit 0.1.0 的 token 值，只覆寫 `classic` 亮暗兩組的非分類變數與字型，檔頭註明版本與對應規則）與 `.archify/leokit/apply-leokit-theme.mjs`（冪等地在 HTML 的 `</head>` 前加入或取代 `<style id="leokit-theme">`，缺少預期變數時失敗而不寫入）；LeoKit 的 token 值由主對話從 Web 檢查用 Docker volume 中的 `@leoho0722/leokit/dist/tokens.css` 提供。完成後：以舊圖 `naver-system.html` 的副本（放在 scratchpad，不改 repo 中的舊圖）執行腳本兩次，第二次檔案內容不變；`node ~/.agents/skills/archify/bin/archify.mjs check <副本> --json` 回 `ok: true`；主對話以 Claude in Chrome 開啟副本，`classic` 亮暗兩組呈現 LeoKit 的背景、面板、文字、框線與字型，元件分類色與 archify 相同，切到其他三種樣式時外觀不變；對一份刪掉 `--panel` 定義的副本執行時，腳本失敗且不寫入。
 
 ## 2. 產生架構圖
 
@@ -45,3 +45,9 @@
 
 - 以 `git checkout -b features/refresh-architecture-diagrams origin/main` 從 `6bb1626` 開分支。
 - archify 位於 `~/.agents/skills/archify`，套件版本 3.3.2（`package.json`；CLI 沒有 `--version`，`--help` 與 `check` 都能正常執行）；Node v26.13.1。
+
+### 1.2 LeoKit 樣式層與套用腳本（2026-12-04）
+
+- 由 `sonnet-xhigh-implementer` 建立 `.archify/leokit/leokit-theme.css`（LeoKit 0.1.0 的值，只覆寫 `classic` 亮暗兩組的 19 個非分類變數與字型，顏色包在 `@media not print` 中）與 `.archify/leokit/apply-leokit-theme.mjs`（只用 Node 內建模組；先檢查 `--panel`、`--arrow`、`--toolbar-bg`、`--text`，多個檔案時全部檢查通過才寫入；冪等，內容不變時不重寫）。與 design 原表格不同之處已寫回 design：`--mask` 改用 `--bg-surface`、`--lane-stroke` 改用 `--border-default`（主對話以 Chrome 檢查後調深）、列印排除、圖內文字用 `--font-mono`。
+- 實作者驗證（scratchpad 中的舊圖副本）：連續套用兩次後 sha256 相同；`archify check --json` 回 `ok: true`；刪掉 `--panel` 的副本執行時結束代碼 1 且檔案不變；沒有參數、檔案不存在、找不到 `</head>` 都明確失敗；`node --check` 通過。
+- 主對話以 Claude in Chrome（本機 HTTP 伺服器）檢查：`classic` 亮暗兩組呈現 LeoKit 的背景、面板、文字、框線與字型，元件分類色與 archify 相同，元件後方的箭頭被遮住，邊標籤清楚，圖內文字沒有超出方框；切換到 `signal-flow`、`blueprint`、`editorial` 後，`--panel`、`--text`、`--arrow`、`--lane-stroke`、`--bg` 與字型都和原圖逐一相同。調深 `--lane-stroke` 後重新套用，`archify check` 仍回 `ok: true`。

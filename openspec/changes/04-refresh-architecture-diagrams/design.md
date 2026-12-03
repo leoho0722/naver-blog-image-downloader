@@ -77,8 +77,8 @@ GitHub Workflows 用 `workflow`，因為 archify 的類型對照把 CI/CD 歸在
 
 | archify 變數 | 處理方式 | 對應的 LeoKit token（亮暗各取該主題的值） |
 | --- | --- | --- |
-| `--bg`、`--canvas-dot`、`--grid`、`--mask` | 改用 LeoKit | 畫布 `--bg-canvas`；點與格線取 `--border-subtle`；遮罩取 `--bg-scrim` |
-| `--panel`、`--panel-border`、`--lane-fill`、`--lane-stroke` | 改用 LeoKit | 面板 `--bg-surface`、框線 `--border-default`；泳道 `--bg-subtle` 與 `--border-subtle` |
+| `--bg`、`--canvas-dot`、`--grid`、`--mask` | 改用 LeoKit | 畫布 `--bg-canvas`；點與格線取 `--border-subtle`；遮罩取 `--bg-surface`（`--mask` 是畫在半透明元件填色後方、遮住箭頭的不透明底色，不能用半透明的 `--bg-scrim`；1.2 實作時依 archify 原始碼修正） |
+| `--panel`、`--panel-border`、`--lane-fill`、`--lane-stroke` | 改用 LeoKit | 面板 `--bg-surface`、框線 `--border-default`；泳道 `--bg-subtle` 與 `--border-default`（`--border-subtle` 在白底上太淡，1.2 以 Chrome 檢查後調深，接近 archify 原本的深淺） |
 | `--text`、`--text-muted`、`--text-dim`、`--text-faint` | 改用 LeoKit | `--text-primary`、`--text-secondary`、`--text-tertiary`、`--text-tertiary` |
 | `--arrow`、`--arrow-emphasis` | 改用 LeoKit | 一般箭頭 `--border-control`；強調箭頭 `--brand` |
 | `--toolbar-bg`、`--toolbar-border`、`--toolbar-text`、`--toolbar-hover`、`--toolbar-menu-bg` | 改用 LeoKit | `--bg-elevated`、`--border-default`、`--text-primary`、`--bg-subtle`、`--bg-elevated` |
@@ -86,7 +86,9 @@ GitHub Workflows 用 `workflow`，因為 archify 的類型對照把 CI/CD 歸在
 
 上表是起始對應；實作時以 Claude in Chrome 檢查亮暗兩組的對比與可讀性，必要時在同一組 LeoKit token 中調整（例如改用 `--border-strong`），並把最終對應寫在樣式檔的註解中。
 
-字型：HTML 介面（標題、副標、工具列、說明面板）改用 LeoKit 的 `--font-sans`，程式碼與路徑類文字用 `--font-mono`。archify 依它自己的字型計算方框大小，圖內（SVG）文字改用 LeoKit 字型後若有文字超出方框，圖內文字維持 archify 的字型，只有 HTML 介面套用，並把結果記錄在驗收紀錄。
+字型：HTML 介面（標題、副標、工具列、說明面板）改用 LeoKit 的 `--font-sans`，程式碼與路徑類文字用 `--font-mono`。archify 依它自己的等寬字型（JetBrains Mono）計算方框大小，所以圖內（SVG）文字用 LeoKit 的 `--font-mono`（字寬與 JetBrains Mono 相近，清單中也含它），不用比例字型的 `--font-sans`；樣式檔把這段寫成獨立、可刪除的一段。1.2 以 Chrome 檢查舊圖副本沒有文字超出方框，保留；之後某張圖若有溢出，刪除那一段，圖內回到 archify 原字型。
+
+列印：顏色覆寫包在 `@media not print` 中。archify 的列印樣式會把整頁改回亮色，若不排除列印，從暗色主題列印時會把 LeoKit 的暗色帶到紙上。
 
 選擇器只命中 `classic`：亮色為 `html[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"])`，暗色為 `html:is(:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"])`；其他三種樣式的選擇器帶 `[data-preset="…"]`，不受影響。
 
