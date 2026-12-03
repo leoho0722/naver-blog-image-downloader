@@ -72,7 +72,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 ### 正式 API 加入 AI 路由並只對 AI 路由節流
 
-拿掉開關之後，正式 API stack 依模板建立 `POST /api/photos/agent` 路由、與 `prod-GoFunctionArn` 的整合、呼叫權限，正式 Python 取得 `AI_IMAGE_HOSTS`。`infra/api-gateway.yaml` 的 stage 以 `DependsOn` 等候 `PhotosRoute` 與 AI 路由建立，並只在正式環境（以功能命名的條件，例如 `ThrottleAiRouteOnly`）以 `RouteSettings` 對 route key `POST /api/photos/agent` 設定每秒 2 個請求、突發 5 個（值寫在模板）；測試維持整個 stage 節流（`ThrottleWholeStage`），stage 預設節流與其他路由維持盤點結果。
+拿掉開關之後，正式 API stack 依模板建立 `POST /api/photos/agent` 路由、與 `prod-GoFunctionArn` 的整合、呼叫權限，正式 Python 取得 `AI_IMAGE_HOSTS`。`infra/api-gateway.yaml` 的 stage 以 `DependsOn` 等候 `PhotosRoute` 與 AI 路由建立，並只在正式環境（以功能命名的條件，例如 `ThrottleAiRouteOnly`）以 `RouteSettings` 對 route key `POST /api/photos/agent` 設定每秒 2 個請求、突發 5 個（值寫在模板）；測試維持整個 stage 節流（`ThrottleWholeStage`），stage 預設節流與其他路由維持盤點結果。AI 路由的 `RouteSettings` 另明確寫出與 stage 預設相同的詳細指標（`DetailedMetricsEnabled`，值取自 `Mappings`）：路由層級沒寫到的項目不一定沿用 stage 預設（2026-12-03 實作 2.2 時決定）。
 
 路由與節流在同一個模板，不會形成跨 stack 的依賴，也不需要額外的開關參數。調整 AI 路由的節流值要改共用模板並 bump 後端版號，與其他 API 設定相同。
 
@@ -116,9 +116,19 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 `infra/account-bootstrap.yaml` 新增正式 Go 的 ECR repository（新建、`DeletionPolicy: RetainExceptOnCreate`、標籤不可變、生命週期保留最近 10 個發版映像，名稱寫在帳戶基礎 stack 的參數檔），輸出其 URI。正式執行角色加入以前綴 `prod-ai-parser-*` 限定的 Lambda 函式、IAM 角色與日誌群組 `/aws/lambda/prod-ai-parser-*`，以及把這些角色交給 Lambda 的 `iam:PassRole`；正式部署角色加入推送該 repository 的權限（stack 範圍已是 01 的 `prod-*`）。既有的 Python 資源仍逐一列名。部署角色已有 01 補上的 `cloudformation:GetTemplateSummary`，`naver-test-boundary` 不需要改。帳戶模板直接送出的上限是 51,200 位元組（目前約 48,135）：加入正式 Go 後若超過，以精簡 YAML 註解處理，不另建 S3 bucket 上傳模板；`infra/contract/account` 的大小檢查守住這個上限。
 
+帳戶基礎 stack 由 `naver-prod-deployer` 自己的權限部署（不帶 `--role-arn`）。2026-12-03 查證：它的 `NaverProdDeployerPolicy` 只能修改既有三個 repository 的設定，沒有 `ecr:CreateRepository`，無法建立正式 Go repository。5.2 部署前由帳戶擁有者以 `--profile naver-root` 新增政策版本：對正式 Go repository 加上 `ecr:CreateRepository` 與 `ecr:DeleteRepository`（這個 repository 是 `RetainExceptOnCreate`，更新失敗回滾時 CloudFormation 會刪除剛建立的 repository），並把它納入既有的 ECR 設定修改權限；其他專案的 repository 仍不允許。政策差異與政策模擬結果在執行前展示並取得使用者同意。
+
 ### 正式網站開放 AI 開關
 
-`.github/workflows/deploy-pages.yml` 的建置步驟設定 `VITE_ENABLE_AI_PHOTO_PARSER: 'true'`，正式網站顯示預設關閉的「使用 AI 解析」開關；關閉時沿用既有 Python 路徑，開啟時送到正式 `POST /api/photos/agent`。程式不需要新增分支：`isAiPhotoParserEnabled` 與表單行為已由旗標控制。旗標寫在 repo 的 workflow 中，不改讀 repository 變數：狀態可在 PR 審查，代價是隱藏開關需要一次 Web patch 發版；緊急止血靠「AI 費用的緊急關閉」的 API 端關閉。`web-blog-input` 的需求名稱改為不限定測試網站；`apps/web/.env.example` 的預設值維持 `false`，本機開發不受影響。Web 版號 `1.8.0`。這項在第一階段完成，但要等本變更合併才會隨 Deploy Pages 上線。
+第一階段的做法，已由「拿掉網站的 AI 建置旗標」取代（4.1 完成的旗標設定由 4.3 移除）：`.github/workflows/deploy-pages.yml` 的建置步驟設定 `VITE_ENABLE_AI_PHOTO_PARSER: 'true'`，正式網站顯示預設關閉的「使用 AI 解析」開關；關閉時沿用既有 Python 路徑，開啟時送到正式 `POST /api/photos/agent`。程式不需要新增分支：`isAiPhotoParserEnabled` 與表單行為已由旗標控制。旗標寫在 repo 的 workflow 中，不改讀 repository 變數：狀態可在 PR 審查，代價是隱藏開關需要一次 Web patch 發版；緊急止血靠「AI 費用的緊急關閉」的 API 端關閉。`web-blog-input` 的需求名稱改為不限定測試網站；`apps/web/.env.example` 的預設值維持 `false`，本機開發不受影響。Web 版號 `1.8.0`。這項在第一階段完成，但要等本變更合併才會隨 Deploy Pages 上線。
+
+### 拿掉網站的 AI 建置旗標
+
+2026-12-03 使用者決定：拿掉建置旗標 `VITE_ENABLE_AI_PHOTO_PARSER`，所有建置（含正式網站與本機開發）都顯示預設關閉的「使用 AI 解析」開關；關閉時沿用既有 Python 路徑，開啟時送到該建置設定的 API 的 `POST /api/photos/agent`。這個旗標原本讓開關只出現在測試網站（`add-go-agent-photo-parser`「網址輸入框區塊全面採用 LeoKit」中的一項細節，該決定採用 LeoKit 的部分不變）；本變更讓 AI 路由在兩個環境都存在後，旗標不再區隔任何環境，與「拿掉 AI 路由的開關」一致。
+
+做法：移除 `apps/web/src/lib/config/api.ts` 的 `isAiPhotoParserEnabled`，`BlogInputForm` 一律顯示開關，`use-blog-input-store` 只依使用者的選擇決定路徑；移除 `apps/web/src/vite-env.d.ts` 的型別宣告、`apps/web/.env.example` 的項目、`.github/workflows/deploy-pages.yml` 的設定，以及 `infra/README.md` 測試網站建置指令中的旗標。Web 測試不再以 `vi.stubEnv` 設定旗標，改為驗證沒有任何 AI 相關建置設定時也顯示開關。`web-blog-input` 的需求 `Accessible URL input field` 原本要求未設定旗標的建置不顯示開關，一併改為每個建置都顯示。Web 版號維持 `1.8.0`（尚未發布）。
+
+代價：之後要隱藏開關，需要修改程式並發布 Web 版本，不能只改 workflow 的設定；緊急止血仍靠「AI 費用的緊急關閉」的 API 端關閉。
 
 ### 隱私政策揭露 Anthropic 的處理
 
@@ -130,7 +140,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 依 2026-12-02 架構審查第 7 項：
 - **立即止血**：由使用者決定，或主對話在使用者同意後，以暫時啟用的 `naver-prod-deployer` 執行 `aws lambda put-function-concurrency --reserved-concurrent-executions 0` 於正式 Go 函式。AI 提交立刻被 Lambda 節流而失敗，不會呼叫模型；Python 路由不受影響。這是 stack 外的手動變更，模板沒有保留並行數，漂移偵測也看不到這個屬性：恢復時執行 `aws lambda delete-function-concurrency`，再以 `aws lambda get-function-concurrency` 確認沒有殘留設定。帳戶並行上限 10 時能否把保留並行數設為 0 未經查證，5.4 演練時確認；不能設定時，立即止血改為以 `aws apigatewayv2 update-stage` 把正式 stage 中 AI 路由的 `RouteSettings` 暫時設為每秒 0 個請求、突發 0（AI 提交一律回 429，Python 路由不受影響）。這也是 stack 外的緊急修改：恢復時以本機 `aws cloudformation deploy` 經正式執行角色重新套用模板，再做漂移偵測確認沒有差異（2026-12-03 拿掉 AI 路由開關後，取代原本以 `EnableAiParser=false` 部署的備案）。
-- **長期關閉**：修改 `infra/api-gateway.yaml` 移除 AI 路由、整合與呼叫權限（必要時一併移除 Python 的 `AI_IMAGE_HOSTS`），經 PR 並 bump 後端版號由 Backend CD 部署；並以 Web patch 發版移除 Deploy Pages 的旗標。在那之前，立即止血的設定維持不動。
+- **長期關閉**：修改 `infra/api-gateway.yaml` 移除 AI 路由、整合與呼叫權限（必要時一併移除 Python 的 `AI_IMAGE_HOSTS`），經 PR 並 bump 後端版號由 Backend CD 部署；並發布 Web 版本移除網站的「使用 AI 解析」開關。在那之前，立即止血的設定維持不動。
 
 程序寫進 `apps/backend-go/README.md` 與 `infra/README.md`，並在上線驗收時演練一次立即止血與恢復。
 
@@ -142,7 +152,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 3. 以本分支的 Go 程式建置映像並推送到正式 Go ECR，經正式執行角色以 `infra/params/prod-ai-parser.json` 與 secret ARN 建立 `prod-ai-parser`。
 4. 經正式執行角色以本分支的模板與正式參數檔（已移除 `EnableAiParser`）更新 `prod-photo-resources` 與 `prod-api-gateway`，`PythonImageUri` 沿用現有 digest；change set 應只含 `AI_IMAGE_HOSTS`、AI 路由、整合、呼叫權限、AI 路由的節流與 CORS 允許標頭。
 5. 以 curl 驗收正式 AI 路由，並演練一次緊急止血與恢復。
-6. 合併：Backend CD 發布 `backend-v1.7.0`（共用 stack 為空變更或只換映像）、Backend Go CD 發布 `backend-go-v1.0.0`（`prod-ai-parser` 換成 `main` 建置的映像）、Web CD 發布 `web-v1.8.0`，Deploy Pages 以開啟旗標的建置部署。
+6. 合併：Backend CD 發布 `backend-v1.7.0`（共用 stack 為空變更或只換映像）、Backend Go CD 發布 `backend-go-v1.0.0`（`prod-ai-parser` 換成 `main` 建置的映像）、Web CD 發布 `web-v1.8.0`，Deploy Pages 部署一律顯示開關的建置。
 
 從步驟 4 到合併之間，凍結其他會 bump 後端版號的合併：Backend CD 若以 `main` 上仍以開關控制 AI 路由、正式參數檔關閉它的模板更新，會移除剛上線的 AI 路由。
 
@@ -160,7 +170,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 - 參數檔：新增 `infra/params/prod-ai-parser.json`；四個共用參數檔移除 `EnableAiParser`。
 - `infra/api-gateway.yaml`：AI 路由、整合與呼叫權限沒有條件；stage 的 `DependsOn` 含 AI 路由；正式 CORS `Mappings` 的允許標頭加上 `idempotency-key`；只在正式時 AI 路由的 `RouteSettings`；沒有 `OPTIONS` 路由。`infra/photo-resources.yaml`：Python 一律有 `AI_IMAGE_HOSTS`。
 - `apps/backend-go/VERSION`、tag `backend-go-v<version>`、reusable workflow 與 `backend-go-cd.yml`。
-- 建置旗標 `VITE_ENABLE_AI_PHOTO_PARSER=true` 只設定在 Deploy Pages 的正式建置。
+- `apps/web`、`.github/workflows` 與 `infra/README.md` 都不再有 `VITE_ENABLE_AI_PHOTO_PARSER`，表單在每個建置都顯示預設關閉的開關。
 
 **失敗模式**：
 - 正式 secret 不存在或無權讀取時，Go 依既有規則把它視為設定錯誤，AI 提交回 503，不影響 Python 路由。
@@ -171,12 +181,12 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 **驗收**：
 - `infra/contract` 檢查：正式 CORS 的允許標頭含 `idempotency-key`、允許來源與方法不變、模板沒有 `OPTIONS` 路由；模板與參數檔沒有 `EnableAiParser` 與 `AiParserEnabled`、AI 路由在兩個環境都存在且 stage 依賴它；AI 路由的 `RouteSettings` 只在正式存在、stage 的其他節流不變；正式參數檔的內容與不含帳號 ID；帳戶模板的正式 Go 範圍與 ECR；reusable workflow 與兩個呼叫端的結構（來源條件、權限分配、映像標籤格式、傳入參數檔、Go 為 Skip 與 Backend 為 Fail、各自依來源條件決定 group 的 workflow 層級 concurrency、build 與 deploy 的版號等於 main 宣告的版號、deploy job 的 docker 白名單）；Backend Go CI 的觸發路徑含正式 AI 解析器參數檔。`cfn-lint` 與 `actionlint` 通過。
-- Web 單元測試以開啟旗標的正式情境驗證開關預設關閉且送 Python 路徑；`privacy-parity.test.ts` 通過。
+- Web 單元測試驗證沒有任何 AI 相關建置設定時也顯示開關，且開關預設關閉、送 Python 路徑；`privacy-parity.test.ts` 通過。
 - 合併前以 curl 對正式 API 驗證：AI 提交與狀態查詢、01 驗收使用的桌面版測試文章得到 23 張照片、AI 任務打包下載、AI 路由與 `/api/photos` 的預檢標頭、AI 路由的 429，並演練緊急止血與恢復。
 - 合併後三個 CD 與 Deploy Pages 成功，以 Claude in Chrome 在正式網站開啟開關完成一次解析與下載。
 
 **範圍**：
-- **範圍內**：移除 `EnableAiParser` 開關、正式參數檔、API 模板的正式 CORS 允許標頭與 AI 路由節流、帳戶模板的正式 Go 範圍、reusable workflow、Go 版號與 Backend Go CD、Deploy Pages 旗標、Web 測試、隱私政策四語系、CLAUDE.md 與 README（含緊急關閉程序）、正式上線與驗收、第一階段的分支與 worktree。
+- **範圍內**：移除 `EnableAiParser` 開關、正式參數檔、API 模板的正式 CORS 允許標頭與 AI 路由節流、帳戶模板的正式 Go 範圍、reusable workflow、Go 版號與 Backend Go CD、拿掉網站的 AI 建置旗標、Web 測試、隱私政策四語系、CLAUDE.md 與 README（含緊急關閉程序）、正式上線與驗收、第一階段的分支與 worktree。
 - **範圍外**：Python 路由的節流與其他設定、Go 的 CORS 處理與 `OPTIONS` 路由、Go 函式的保留並行數、模型更換、What's New 公告、Anthropic 用量上限、正式 Go 角色的權限邊界。
 
 ## Risks / Trade-offs

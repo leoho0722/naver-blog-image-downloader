@@ -11,8 +11,8 @@
 - 新增 Backend Go CD 之前，先把 Backend CD 的建置、部署、發版 job 抽成 reusable workflow；兩個 CD 共用它，並保留 01 最終的保護（版號必須等於 `main` 宣告的版號、不合格的 run 不會取代等待中的部署、部署 job 只允許必要的 docker 指令）。
 - Go 有自己的版號檔 `apps/backend-go/VERSION`（首版 `1.0.0`）與 tag `backend-go-v<version>`；Backend Go CD 在 Backend Go CI 對 `main` 的 push 成功後以 OIDC 與參數檔更新 `prod-ai-parser`，未 bump 時略過並註明 AI 解析器模板是否有未部署的變更。
 - 帳戶基礎 stack 加入正式 Go 的 ECR repository，正式執行角色加入 `prod-ai-parser-*` 範圍。
-- 正式網站在建置時開啟「使用 AI 解析」開關（預設關閉）；開關關閉時仍走既有 Python 路徑。
-- 寫明 AI 費用的緊急關閉程序（立即把 Go 的保留並行數設為 0，帳戶不允許時改以 `update-stage` 把 AI 路由的節流暫時設為 0、事後以模板重新套用；長期關閉改為修改模板移除 AI 路由並經 PR 發版，搭配 Web 發版關閉開關），並在上線驗收時演練。
+- 網站拿掉 AI 建置旗標（2026-12-03 使用者決定）：所有建置（含正式網站）都顯示「使用 AI 解析」開關（預設關閉）；開關關閉時仍走既有 Python 路徑。
+- 寫明 AI 費用的緊急關閉程序（立即把 Go 的保留並行數設為 0，帳戶不允許時改以 `update-stage` 把 AI 路由的節流暫時設為 0、事後以模板重新套用；長期關閉改為修改模板移除 AI 路由並經 PR 發版，搭配 Web 發版移除開關），並在上線驗收時演練。
 - 開發分兩階段：第一階段在從 `main` 開的獨立 worktree 與 01 並行（查證、正式網站開關、隱私政策、正式 secret）；第二階段在 01 合併後 rebase，再做模板、CD 與正式上線。合併順序仍是 01 → 02 → 03。
 - 隱私政策四個語系的資料蒐集、第三方服務與跨境傳輸章節，如實說明開啟 AI 解析時文章內容會送到 Anthropic 處理，並更新最後更新日期。
 - 版號：後端 `1.7.0`、Go `1.0.0`、Web `1.8.0`。
@@ -27,13 +27,13 @@
 
 - `backend-ai-photo-parser`: AI 路由改為測試與正式環境都提供，各環境使用自己的資源；新增正式環境的 AI 解析資源、AI 路由節流、由 API Gateway 回應的跨來源預檢，以及 Go 的獨立版號與發布流程。
 - `infrastructure-environments`: AI 路由、整合與呼叫權限，以及 Python 取得的 AI 圖片主機，改為兩個環境都有，不再由參數開關控制。
-- `web-blog-input`: 「使用 AI 解析」開關改為正式網站也顯示（預設關閉），需求名稱不再限定測試網站。
+- `web-blog-input`: 「使用 AI 解析」開關改為每個建置都顯示（預設關閉），不再由建置旗標控制，需求名稱不再限定測試網站；`Accessible URL input field` 不再要求未設定旗標的建置隱藏開關。
 
 ## Impact
 
 - 新增 infra/params/prod-ai-parser.json；infra/photo-resources.yaml、infra/api-gateway.yaml 與四個共用參數檔（infra/params/test-photo-resources.json、prod-photo-resources.json、test-api-gateway.json、prod-api-gateway.json）移除 EnableAiParser；infra/api-gateway.yaml 的正式 CORS 允許標頭加上 idempotency-key 並加入 AI 路由節流；infra/account-bootstrap.yaml 與其參數檔加入正式 Go ECR 與角色範圍；infra/README.md。
 - 新增 apps/backend-go/VERSION、apps/backend-go/README.md；infra/contract 的 shared、aiparser、account、workflows 子套件。
 - 新增 Backend CD 與 Backend Go CD 共用的 reusable workflow 與 .github/workflows/backend-go-cd.yml；.github/workflows/backend-go-ci.yml 的觸發路徑加入正式 AI 解析器參數檔；apps/backend-go/infra_contract_test.go；.github/workflows/backend-cd.yml 改為呼叫 reusable workflow；.github/workflows/deploy-pages.yml 開啟 AI 開關旗標。
-- apps/web 的 BlogInputForm 與 API client 測試（正式情境改為開關預設關閉）、隱私政策四語系文案與 apps/web/src/lib/config/privacy-policy.ts；apps/web/package.json `1.8.0`；apps/backend/pyproject.toml `1.7.0`。
+- apps/web 拿掉 AI 建置旗標：apps/web/src/lib/config/api.ts、apps/web/src/components/blog-input/BlogInputForm.tsx、apps/web/src/lib/stores/use-blog-input-store.ts、apps/web/src/vite-env.d.ts、apps/web/.env.example、.github/workflows/deploy-pages.yml；BlogInputForm 與 API client 測試（開關一律顯示且預設關閉）、隱私政策四語系文案與 apps/web/src/lib/config/privacy-policy.ts；apps/web/package.json `1.8.0`；apps/backend/pyproject.toml `1.7.0`。
 - CLAUDE.md 的版號表加入 backend-go 一列。
 - AWS：正式 Secrets Manager secret（由使用者建立並寫入金鑰）、正式 Go ECR repository、stack `prod-ai-parser`；Anthropic API 的正式用量與費用。
