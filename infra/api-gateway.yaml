@@ -89,8 +89,6 @@ Mappings:
 # 不直接比對環境名稱；日後新增環境或調整差異時，只需要改這個區段。
 Conditions:
   # --- 由 Environment 推得 ---
-  # 正式環境有 /api/whatsNew 路由，測試環境沒有。
-  HasWhatsNewRoute: !Equals [!Ref Environment, prod]
   # 測試環境的 stage 對整個 stage 節流，限制公開網址被濫用時的模型費用；正式環境的 stage 預設沒有節流設定。
   ThrottleWholeStage: !Equals [!Ref Environment, test]
   # 正式環境只對 AI 路由 (POST /api/photos/agent) 節流，限制公開網址被濫用時的模型費用；
@@ -184,39 +182,6 @@ Resources:
       RouteKey: POST /api/photos
       Target: !Sub "integrations/${PhotosIntegration}"
 
-  # --- POST /api/whatsNew：Python 函式，只有正式環境有 ---
-  WhatsNewIntegration:
-    Type: AWS::ApiGatewayV2::Integration
-    Condition: HasWhatsNewRoute
-    Properties:
-      ApiId: !Ref HttpApi
-      IntegrationType: AWS_PROXY
-      IntegrationMethod: POST
-      IntegrationUri:
-        Fn::ImportValue: !Sub "${Environment}-PythonFunctionArn"
-      PayloadFormatVersion: "2.0"
-      TimeoutInMillis: 30000
-
-  WhatsNewInvokePermission:
-    Type: AWS::Lambda::Permission
-    Condition: HasWhatsNewRoute
-    Properties:
-      Action: lambda:InvokeFunction
-      FunctionName:
-        Fn::ImportValue: !Sub "${Environment}-PythonFunctionArn"
-      Principal: apigateway.amazonaws.com
-      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*/api/whatsNew"
-
-  WhatsNewRoute:
-    Type: AWS::ApiGatewayV2::Route
-    Condition: HasWhatsNewRoute
-    DependsOn:
-      - WhatsNewInvokePermission
-    Properties:
-      ApiId: !Ref HttpApi
-      RouteKey: POST /api/whatsNew
-      Target: !Sub "integrations/${WhatsNewIntegration}"
-
   # --- POST /api/photos/agent：Go 函式 (AI 解析器)，兩個環境都有 ---
   # 這三個資源沒有條件 (沒有關閉 AI 路由的開關)；Go 函式的 ARN 由 ai-parser stack 匯出，只有這裡會匯入它，
   # 所以每個環境都要先有自己的 ai-parser stack，才能建立或更新這份模板的 stack。
@@ -253,9 +218,9 @@ Resources:
   # DependsOn 只能列兩個環境一定會建立的路由 (沒有條件的資源)：
   #   - PhotosRoute：確保 stage 建好時至少已有一條路由。
   #   - AiAgentRoute：正式環境 RouteSettings 的路由鍵 (POST /api/photos/agent) 必須先存在，stage 才能對它設定節流。
-  # 不能列帶條件的路由 (WhatsNewRoute)：條件不成立時那條路由不存在，
-  # CloudFormation 會以「Unresolved resource dependencies」拒絕模板，cfn-lint 也會報 E3005。
-  # 帶條件的 WhatsNewRoute 由 AutoDeploy 在它建好後自動重新部署，不需要在這裡等待。
+  # 日後若新增帶條件的路由，不能列在這裡：條件不成立時那條路由不存在，
+  # CloudFormation 會以「Unresolved resource dependencies」拒絕模板，cfn-lint 也會報 E3005；
+  # 帶條件的路由由 AutoDeploy 在它建好後自動重新部署，不需要在這裡等待。
   ApiStage:
     Type: AWS::ApiGatewayV2::Stage
     DeletionPolicy: RetainExceptOnCreate

@@ -114,15 +114,13 @@ Conditions:
   # --- 由 Environment 推得 ---
   # 測試的執行角色必須套用權限邊界 naver-test-boundary，正式角色不套用。
   UsePermissionsBoundary: !Equals [!Ref Environment, test]
-  # 正式環境有 /api/whatsNew 路由，Python 需要讀寫 bucket 的 whatsnew/；測試環境沒有這條路由。
-  HasWhatsNewRoute: !Equals [!Ref Environment, prod]
   # 正式環境的日誌政策含整個區域的 logs:CreateLogGroup (Lambda 主控台產生的內容)；測試環境的日誌群組由模板建立，不需要。
   AllowLogGroupCreation: !Equals [!Ref Environment, prod]
   # 測試環境的 packages/ 也在 1 天後到期；正式環境的生命週期只有 jobs/ 一條規則。
   ExpireTemporaryPackages: !Equals [!Ref Environment, test]
   # 測試環境清除中斷的分段上傳 (儲存桶生命週期與 s3:AbortMultipartUpload 權限)；正式環境沒有。
   CleanUpIncompleteUploads: !Equals [!Ref Environment, test]
-  # 測試環境允許對整個儲存桶做 s3:ListBucket (確認物件是否存在)；正式環境只允許 whatsnew/ 前綴。
+  # 測試環境允許對整個儲存桶做 s3:ListBucket (確認物件是否存在)；正式環境沒有任何 s3:ListBucket 權限。
   AllowBucketObjectCheck: !Equals [!Ref Environment, test]
 
   # --- 由參數推得 ---
@@ -157,7 +155,7 @@ Resources:
         - !Sub "/aws/lambda/${AWS::StackName}-python-photo-parser"
       RetentionInDays: !FindInMap [EnvironmentSettings, !Ref Environment, LogRetentionInDays]
 
-  # S3 儲存桶：存放 AI 與一般任務的暫存檔 (jobs/)、打包的 ZIP (packages/) 與正式環境的 whatsnew/。
+  # S3 儲存桶：存放 AI 與一般任務的暫存檔 (jobs/) 與打包的 ZIP (packages/)。
   PhotoBucket:
     Type: AWS::S3::Bucket
     DeletionPolicy: RetainExceptOnCreate
@@ -272,8 +270,8 @@ Resources:
         - HasPythonPolicyName
         - !Ref PythonPolicyName
         - !Sub "${AWS::StackName}-python-photo-policy"
-      # 政策文件的 JSON 形狀 (只有一項時 Action、Resource 與條件值寫成字串、不包成清單) 照正式現況，
-      # 與匯入時的寫法一致：正式的這個受管政策已有 5 個版本 (達到上限)，不要為了形狀再多出一個版本。
+      # 政策文件的 JSON 形狀 (只有一項時 Action 與 Resource 寫成字串、不包成清單) 照正式現況，
+      # 與匯入時的寫法一致：不要只為了 JSON 的形狀多出一個政策版本 (CloudFormation 更新內容時會新增版本並保留上一個版本、刪除更早的版本，接管後版本數維持在 2 個)。
       # 只有自呼叫的 Resource 因為有兩個 ARN，是清單。
       PolicyDocument:
         Version: "2012-10-17"
@@ -285,26 +283,6 @@ Resources:
               - s3:PutObject
               - s3:GetObject
             Resource: !Sub "${PhotoBucket.Arn}/jobs/*"
-          # What's New 內容 (只有正式環境有 /api/whatsNew 路由)：物件的讀寫與限定 whatsnew/ 前綴的列舉。
-          - !If
-            - HasWhatsNewRoute
-            - Sid: S3WhatsNewReadWrite
-              Effect: Allow
-              Action:
-                - s3:GetObject
-                - s3:PutObject
-              Resource: !Sub "${PhotoBucket.Arn}/whatsnew/*"
-            - !Ref AWS::NoValue
-          - !If
-            - HasWhatsNewRoute
-            - Sid: S3WhatsNewList
-              Effect: Allow
-              Action: s3:ListBucket
-              Resource: !GetAtt PhotoBucket.Arn
-              Condition:
-                StringLike:
-                  s3:prefix: whatsnew/*
-            - !Ref AWS::NoValue
           # 打包下載的 ZIP。
           - Sid: S3PackageStorage
             Effect: Allow

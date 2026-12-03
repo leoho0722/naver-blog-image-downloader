@@ -18,6 +18,14 @@ import (
 // accountIDLength 是 AWS 帳號 ID 的位數；模板與參數檔裡不可以出現剛好這麼多位的數字。
 const accountIDLength = 12
 
+const (
+	// retiredWhatsNewCondition 是已移除的 What's New 路由條件的名稱，兩份共用模板都不能再宣告它。
+	retiredWhatsNewCondition = "HasWhatsNewRoute"
+	// retiredWhatsNewWord 是已移除的 What's New 功能在路由與 S3 key 裡的字樣 (全小寫)；
+	// 比對前一律先把文字轉成小寫，所以 whatsNew 與 whatsnew/ 都會被抓到。
+	retiredWhatsNewWord = "whatsnew"
+)
+
 // digitRun 比對一段連續的阿拉伯數字，用來找出長得像帳號 ID 的數字。
 var digitRun = regexp.MustCompile(`[0-9]+`)
 
@@ -534,6 +542,21 @@ func collectStrings(node *yaml.Node) []string {
 		texts = append(texts, collectStrings(child)...)
 	}
 	return texts
+}
+
+// requireNoWhatsNewInTemplate 確認模板已經沒有 What's New 的痕跡 (給 api-gateway 與 photo-resources 兩份共用模板使用)：
+// 沒有宣告 HasWhatsNewRoute 條件，而且模板裡的任何文字 (含 mapping 的鍵，不含 YAML 註解) 都不含 whatsnew (不分大小寫)，
+// 不論它在哪個條件下才會建立：資源名稱、路由鍵、呼叫權限的來源、政策的資源與條件值都涵蓋。
+func requireNoWhatsNewInTemplate(t *testing.T, view *environmentView) {
+	t.Helper()
+	if _, declared := view.Template.Conditions[retiredWhatsNewCondition]; declared {
+		t.Errorf("%s：模板不應該宣告條件 %s：What's New 已經移除", view.Name, retiredWhatsNewCondition)
+	}
+	for _, text := range collectStrings(view.Template.Document) {
+		if strings.Contains(strings.ToLower(text), retiredWhatsNewWord) {
+			t.Errorf("%s：模板仍然含有已移除的 What's New 內容 (出現在 %q)", view.Name, text)
+		}
+	}
 }
 
 // collectIntrinsicNames 走訪節點底下所有節點，把出現過的內建函式長格式名稱 (例如 Fn::If、Ref) 記進 names。

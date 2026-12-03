@@ -295,7 +295,6 @@ func TestPhotoResourcesConditionsFollowEnvironment(t *testing.T) {
 		"AllowBucketObjectCheck",
 	}
 	prodTrue := []string{
-		"HasWhatsNewRoute",
 		"AllowLogGroupCreation",
 		"HasDebugMode",
 		"HasPythonFunctionName",
@@ -507,7 +506,7 @@ func TestPhotoResourcesProductionBucketAndLogGroup(t *testing.T) {
 }
 
 // TestPhotoResourcesProductionPolicies 確認兩個正式受管政策等於盤點結果：名稱、路徑與完整的 statement 清單
-// (含整個區域的 logs:CreateLogGroup、whatsnew/ 權限、s3:HeadObject 與自呼叫)。
+// (含整個區域的 logs:CreateLogGroup、s3:HeadObject 與自呼叫；存取政策只有 jobs/、packages/ 與自呼叫，沒有任何 s3:ListBucket)。
 func TestPhotoResourcesProductionPolicies(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
 	const bucketArn = "${PhotoBucket.Arn}"
@@ -528,8 +527,6 @@ func TestPhotoResourcesProductionPolicies(t *testing.T) {
 	requirePolicyVersion(t, view, pythonPolicyID)
 	requireEqual(t, "正式存取政策的 statement", view.policyStatements(t, pythonPolicyID), []policyStatement{
 		newStatement("S3JobStorage", []string{"s3:PutObject", "s3:GetObject"}, []string{bucketArn + "/jobs/*"}),
-		newStatement("S3WhatsNewReadWrite", []string{"s3:GetObject", "s3:PutObject"}, []string{bucketArn + "/whatsnew/*"}),
-		newStatement("S3WhatsNewList", []string{"s3:ListBucket"}, []string{bucketArn}).withCondition("StringLike", "s3:prefix", "whatsnew/*"),
 		newStatement("S3PackageStorage", []string{"s3:PutObject", "s3:GetObject", "s3:HeadObject"}, []string{bucketArn + "/packages/*"}),
 		newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + prodFunctionName, functionArnPrefix + prodFunctionName + ":*"}),
 	})
@@ -587,7 +584,7 @@ func TestPhotoResourcesTestEnvironmentResources(t *testing.T) {
 }
 
 // TestPhotoResourcesTestEnvironmentPolicies 確認測試環境兩個受管政策的 statement：
-// 沒有整個區域的 logs:CreateLogGroup 與 whatsnew/ 權限，另有清除中斷上傳與對整個儲存桶列舉的權限。
+// 沒有整個區域的 logs:CreateLogGroup，另有清除中斷上傳與對整個儲存桶列舉的權限。
 func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackTest, nil)
 	const bucketArn = "${PhotoBucket.Arn}"
@@ -605,6 +602,59 @@ func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 		newStatement("S3BucketObjectCheck", []string{"s3:ListBucket"}, []string{bucketArn}),
 		newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + testDerivedFunctionName, functionArnPrefix + testDerivedFunctionName + ":*"}),
 	})
+}
+
+// spectra-scenario: backend-api-routes / Grant no What's New access in the templates
+//
+// TestPhotoResourcesGrantNoWhatsNewAccess 確認測試與正式兩個環境的 Python 執行角色都沒有 What's New 的權限：
+// 模板沒有宣告 HasWhatsNewRoute 條件，模板裡的任何文字也都不含 whatsnew；
+// 角色沒有內嵌政策，附加的每個受管政策 (日誌政策與存取政策) 的每個 statement，
+// Sid 不含 whatsnew、資源不指向 whatsnew/ 底下，條件值 (例如 s3:prefix) 也不含 whatsnew (都不分大小寫)。
+// 這樣日後有人把這項權限加回模板時，CI 會失敗。
+func TestPhotoResourcesGrantNoWhatsNewAccess(t *testing.T) {
+	for _, stack := range photoResourcesStacks {
+		t.Run(stack, func(t *testing.T) {
+			view := loadPhotoResources(t, stack, nil)
+			requireNoWhatsNewInTemplate(t, view)
+
+			// 角色的權限只來自附加的受管政策，不可以另外掛內嵌政策。
+			role := view.properties(t, pythonRoleID)
+			requireKeyMissing(t, stack+" 的 Python 執行角色", role, "Policies")
+			attached, isList := asStringList(role["ManagedPolicyArns"])
+			if !isList || len(attached) == 0 {
+				t.Fatalf("%s：Python 執行角色應該附加受管政策，實際是 %s", stack, describeValue(role["ManagedPolicyArns"]))
+			}
+
+			statementCount := 0
+			for _, reference := range attached {
+				// 受管政策以 !Ref 附加，化簡後是 ${邏輯名稱}。
+				logicalID := strings.TrimSuffix(strings.TrimPrefix(reference, "${"), "}")
+				for _, statement := range view.policyStatements(t, logicalID) {
+					statementCount++
+					if strings.Contains(strings.ToLower(statement.Sid), retiredWhatsNewWord) {
+						t.Errorf("%s：政策 %s 的 statement %q 的 Sid 含有已移除的 What's New", stack, logicalID, statement.Sid)
+					}
+					for _, resource := range statement.Resources {
+						if strings.Contains(strings.ToLower(resource), retiredWhatsNewWord) {
+							t.Errorf("%s：政策 %s 的 statement %q 的資源 %q 指向已移除的 whatsnew/", stack, logicalID, statement.Sid, resource)
+						}
+					}
+					for operator, keys := range statement.Conditions {
+						for key, values := range keys {
+							for _, value := range values {
+								if strings.Contains(strings.ToLower(value), retiredWhatsNewWord) {
+									t.Errorf("%s：政策 %s 的 statement %q 的條件 %s 的 %s 含有已移除的 whatsnew/：%q", stack, logicalID, statement.Sid, operator, key, value)
+								}
+							}
+						}
+					}
+				}
+			}
+			if statementCount == 0 {
+				t.Errorf("%s：附加的受管政策應該有 statement，實際一個都沒有", stack)
+			}
+		})
+	}
 }
 
 // TestPhotoResourcesLogGroupMatchesFunction 確認兩個環境的日誌群組名稱都是 /aws/lambda/<函式名稱>，
