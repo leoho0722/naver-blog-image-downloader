@@ -106,7 +106,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 ### Go 的獨立版號與 Backend Go CD
 
-新增 `apps/backend-go/VERSION`（內容為 semver 三段，首版 `1.0.0`）與 tag `backend-go-v<version>`，CLAUDE.md 的版號表加入一列。未 bump 時 CD 為 Skip：notice 註明自上一個 Go tag 以來 `infra/ai-parser.yaml` 或其正式參數檔是否有變更，避免模板變更靜默地等下一次發版才套用。
+新增 `apps/backend-go/VERSION`（內容為 semver 三段，首版 `1.0.0`）與 tag `backend-go-v<version>`，CLAUDE.md 的版號表加入一列。未 bump 時 CD 為 Skip：notice 註明自上一個 Go tag 以來 Go 程式（`apps/backend-go`）、`infra/ai-parser.yaml` 或其正式參數檔是否有變更，避免程式或模板的變更靜默地等下一次發版才套用（Go 程式一項為 2026-12-03 review 採納：修了 Go 程式卻忘記 bump 版號時，CD 綠燈但 notice 原本只寫模板與參數檔沒有變更，看不出修正沒有上線）。
 
 新增 `.github/workflows/backend-go-cd.yml`，以 `workflow_run` 接在 Backend Go CI 之後，套用 01「CD 只部署 main 上由 push 觸發的 commit」的條件，workflow 層級權限 `{}`，呼叫上一節的 reusable workflow：建置 `apps/backend-go/Dockerfile` 的 `linux/amd64` 映像（`--provenance=false --sbom=false`），以標籤 `<version>-<commit 前 12 碼>` 推送到正式 Go ECR，以 `aws cloudformation deploy --role-arn <正式執行角色>` 傳入 `infra/params/prod-ai-parser.json` 與 `GoImageUri`（`<repository>@<digest>`）更新 `prod-ai-parser`，成功後在部署的 commit 建立 tag 與 Release（notes 路徑為 `apps/backend-go`、`infra/ai-parser.yaml` 與其正式參數檔）。concurrency 設在 workflow 層級，與 Backend CD 各自獨立：方案 A 之後 Go 映像更新只動 `prod-ai-parser`，函式 ARN 不變，與 API stack 的更新沒有衝突。Backend Go CD 先檢查 tag：tag 已存在時略過（不建置、不部署，所以不需要比對版號）；tag 不存在時才要求被部署 commit 的 Go 版號等於 `origin/main` 宣告的版號，不相等時失敗，避免較舊的 commit 在較新的版本之後才部署。2026-12-03 review 採納這個順序：原本先比對版號，沒有 bump Go 版號的 commit 若遇到另一個 commit 同時 bump，會在 `main` 上留下一次沒有保護作用的失敗，也不會輸出略過的 notice。Backend CD 的失敗模式不論順序結果都相同。Backend Go CI 的觸發路徑加入 `infra/params/prod-ai-parser.json`，讓正式參數檔的變更也經過 Go 的一致性檢查。
 
@@ -169,7 +169,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 - 正式 AI 任務由正式 Go 函式解析，任務與 ZIP 存放在正式 bucket，正式 Python 能打包 AI 任務的照片。
 - 正式 API 對 `POST /api/photos/agent` 超過每秒 2 個、突發 5 個的請求回 429；其他路由的節流不變。
 - 瀏覽器對正式 API 的跨來源預檢得到 HTTP 204，允許來源 `*`、方法 `OPTIONS,POST`、標頭 `content-type,idempotency-key`；預檢不呼叫 Go 函式。
-- 合併到 `main` 且 `apps/backend-go/VERSION` 沒有對應 tag 時，Backend Go CD 更新 `prod-ai-parser` 並建立 `backend-go-v<version>`；tag 已存在時略過並輸出 notice，註明 AI 解析器模板或參數檔自上一個 Go tag 以來是否變更。
+- 合併到 `main` 且 `apps/backend-go/VERSION` 沒有對應 tag 時，Backend Go CD 更新 `prod-ai-parser` 並建立 `backend-go-v<version>`；tag 已存在時略過並輸出 notice，註明 Go 程式、AI 解析器模板或參數檔自上一個 Go tag 以來是否變更。
 - 把正式 Go 函式的保留並行數設為 0 時（若帳戶允許），AI 提交失敗且不呼叫模型，Python 路由正常。
 
 **介面**：

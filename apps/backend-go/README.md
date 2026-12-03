@@ -254,7 +254,7 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 
 - **版號**：`apps/backend-go/VERSION`，純文字，只有一行 X.Y.Z（首版 `1.0.0`）。Go 程式、AI 解析器模板（`infra/ai-parser.yaml`）或它的正式參數檔（`infra/params/prod-ai-parser.json`）有變動，都要 bump 這個版號才會部署；新功能或行為變更 bump minor，bug 修正 bump patch（規則見根目錄的 `CLAUDE.md`）。
 - **流程**：合併到 `main` 後，Backend Go CI 成功會觸發 **Backend Go CD**（`.github/workflows/backend-go-cd.yml`）：在沒有 AWS 權限的 job 以 `apps/backend-go/Dockerfile` 建置 `linux/amd64` 映像，推送到正式 Go ECR repository（標籤 `<版號>-<commit 前 12 碼>`），以 GitHub OIDC 取得正式部署角色，經正式 CloudFormation 執行角色更新 `prod-ai-parser`（傳入 `infra/params/prod-ai-parser.json` 與以 digest 指定的 `GoImageUri`），更新成功後才在部署的 commit 上建立 `backend-go-v<版號>` tag 與 Release。更新失敗時 CloudFormation 回滾，Backend Go CD 失敗，不建立 tag 與 Release。
-- **版號已發布時略過，不是失敗**：只改模板或正式參數檔、沒有 bump 版號的合併，Backend Go CD 不建置、不更新任何 stack，只輸出 notice，註明自上一個 Go tag 以來 `infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 有沒有變更；有變更代表還沒部署，要 bump 版號才會套用。Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 宣告的版號；tag 不存在才要求版號等於 `main` 宣告的版號，不相等時失敗（避免較舊的 commit 在較新的版本之後才部署）。
+- **版號已發布時略過，不是失敗**：只改 Go 程式、模板或正式參數檔、沒有 bump 版號的合併，Backend Go CD 不建置、不更新任何 stack，只輸出 notice，逐一註明自上一個 Go tag 以來 `apps/backend-go`、`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 各自有沒有變更（每個路徑一行）；有變更代表還沒部署，要 bump 版號才會套用。Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 宣告的版號；tag 不存在才要求版號等於 `main` 宣告的版號，不相等時失敗（避免較舊的 commit 在較新的版本之後才部署）。
 - **與 Python 互相獨立**：Backend Go CD 只更新 `prod-ai-parser`，不更新 `prod-photo-resources` 與 `prod-api-gateway`；Python 發版（Backend CD）也不會重新部署 Go。兩者共用同一個可重複使用的部署 workflow（`.github/workflows/deploy-backend-component.yml`），保護措施相同（只部署 `main` 上由 push 觸發的 commit、版號必須等於 `main` 宣告的版號、部署 job 不執行該 commit 的腳本等）。同一次合併同時改到兩條發版線互相依賴的檔案時，先發提供 export 或讀取資料的一方（規則見 [`infra/README.md`](../../infra/README.md) 的「兩條發版線的部署順序」）。
 - **正式 secret**：Anthropic 金鑰放在使用者在 Secrets Manager 建立的正式 secret，名稱在 `prod/` 之下，內容是 JSON，頂層欄位是 `ANTHROPIC_API_KEY`（與測試 secret 相同）。secret 的 ARN 含帳號 ID，不寫進 repo 或 GitHub：只在本機第一次建立 `prod-ai-parser` 時給定，之後 Backend Go CD 的更新不傳它，沿用 stack 上的現值。
 - **首次建立 `prod-ai-parser`** 與其他正式操作（緊急回復、金鑰輪替）見 [`infra/README.md`](../../infra/README.md)。
@@ -263,7 +263,7 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 
 正式 AI 路由有節流（每秒 2 個請求、突發 5 個，只限這一條路由），但沒有總量上限；建議同時在 Anthropic Console 設定用量上限（Anthropic 帳戶的設定，不在 repo）。需要立刻停止 AI 解析時：
 
-1. **立即止血（stack 外的手動變更，立刻生效、不需要發版）**：由使用者決定，或在使用者同意後，以暫時啟用的 `naver-prod-deployer` 把正式 Go 函式的保留並行數設為 0，AI 提交會被 Lambda 節流而失敗，不會呼叫模型；Python 路由不受影響：
+1. **立即止血（stack 外的手動變更，立刻生效、不需要發版）**：由使用者決定，或在使用者同意後，以暫時啟用的 `naver-prod-deployer` 把正式 Go 函式的保留並行數設為 0，AI 提交會被 Lambda 節流而失敗（2026-12-03 的演練實測回 HTTP 503），不會呼叫模型；Python 路由不受影響：
 
    ```bash
    aws lambda put-function-concurrency \
@@ -278,6 +278,6 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
    aws lambda get-function-concurrency --function-name prod-ai-parser-go-photo-parser
    ```
 
-   模板沒有設定保留並行數，漂移偵測看不到這個屬性，所以恢復一定要自己確認。帳戶的 Lambda 並行上限只有 10，保留並行數能否設成 0 要在上線驗收時實際演練確認；帳戶不允許時，改以 `aws apigatewayv2 update-stage` 把正式 stage 中 AI 路由的節流暫時設為每秒 0 個請求、突發 0（AI 提交一律回 429）；恢復時以 `update-stage` 把節流設回模板的值（每秒 2 個請求、突發 5 個，詳細指標與 stage 預設相同），以 `aws apigatewayv2 get-stage` 確認與模板相同，再對 `prod-api-gateway` 做漂移偵測確認沒有差異（模板沒有變更時重新部署只會得到空的變更集，不會把 stack 外的修改改回來，所以不以重新部署恢復）。這些指令需要的權限（`lambda:PutFunctionConcurrency`、`lambda:DeleteFunctionConcurrency`、`apigateway:PATCH`）來自上線 AI 解析時新增的 `NaverProdDeployerPolicy` 版本，實際能否執行在上線驗收演練時確認。完整指令見 [`infra/README.md`](../../infra/README.md) 的「AI 費用的緊急關閉」。
+   模板沒有設定保留並行數，漂移偵測看不到這個屬性，所以恢復一定要自己確認。這個做法已在 2026-12-03 的上線驗收演練成功：帳戶的 Lambda 並行上限雖然只有 10，仍允許把保留並行數設為 0，AI 請求回 HTTP 503、Python 路由維持正常；以 `delete-function-concurrency` 恢復後，`get-function-concurrency` 沒有輸出（沒有殘留設定）。備案（**尚未實測**，只在上面的做法失敗時才使用）：改以 `aws apigatewayv2 update-stage` 把正式 stage 中 AI 路由的節流暫時設為每秒 0 個請求、突發 0（預期 AI 提交一律回 429，API Gateway 是否接受 0 尚未確認）；恢復一律以 `update-stage` 把節流設回模板的值（每秒 2 個請求、突發 5 個，詳細指標與 stage 預設相同），以 `aws apigatewayv2 get-stage` 確認與模板相同，再對 `prod-api-gateway` 做漂移偵測確認沒有差異。模板沒有變更時重新部署只會得到空的變更集；有發版也不會恢復，因為 CloudFormation 只更新模板中屬性有變的資源，只有 `ApiStage` 本身的設定在模板中改變時才會重新套用 stage 的設定，所以不要期待 CD 自動恢復，也不必因此凍結其他發版。這些指令需要的權限（`lambda:PutFunctionConcurrency`、`lambda:DeleteFunctionConcurrency`、`apigateway:PATCH`）來自上線 AI 解析時新增的 `NaverProdDeployerPolicy` 版本；兩個 Lambda 權限已在演練中確認足夠，備案的 `apigateway:PATCH` 尚未實測。完整指令見 [`infra/README.md`](../../infra/README.md) 的「AI 費用的緊急關閉」。
 
 2. **長期關閉**：AI 路由沒有開關，要修改 `infra/api-gateway.yaml` 移除 AI 路由、整合與呼叫權限（必要時一併移除 Python 的 `AI_IMAGE_HOSTS`），經 PR 並 bump 後端版號由 Backend CD 部署；同時發布 Web 版本，移除網站的「使用 AI 解析」開關。在那之前，立即止血的設定維持不動。

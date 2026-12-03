@@ -10,9 +10,9 @@ name: Backend Go CD
 # 每個 job 確認 commit 位於 origin/main 等）都在 deploy-backend-component.yml，說明也在那裡。
 #
 # 和 Backend CD 的差異：
-# - 版號已經發布時是「略過」而不是「失敗」：Backend Go CI 的觸發路徑也包含 AI 解析器模板與正式參數檔，
+# - 版號已經發布時是「略過」而不是「失敗」：Backend Go CI 的觸發路徑涵蓋 Go 程式、AI 解析器模板與正式參數檔，
 #   只改它們卻沒有 bump 版號的合併會讓這個 workflow 跑起來，這時不建置、不部署，只輸出 notice，
-#   說明自上一個 Go tag 以來，模板或正式參數檔有沒有尚未部署的變更。
+#   逐一說明自上一個 Go tag 以來，Go 程式、模板與正式參數檔各自有沒有尚未部署的變更。
 # - 只更新一個 stack：prod-ai-parser。Go 映像更新只動這個 stack，函式 ARN 不變，不牽動 API Gateway 的 stack。
 #
 # 呼叫的 job 要符合四個來源條件：Backend Go CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
@@ -94,10 +94,12 @@ jobs:
         apps/backend-go
         infra/ai-parser.yaml
         infra/params/prod-ai-parser.json
-      # 版號對應的 tag 已存在時略過（不是失敗）：只改模板或正式參數檔、沒有 bump 版號的合併不會被擋下，也不會部署
+      # 版號對應的 tag 已存在時略過（不是失敗）：只改 Go 程式、模板或正式參數檔、沒有 bump 版號的合併不會被擋下，也不會部署
       on_tag_exists: skip
-      # 略過時，notice 會註明自該 tag 以來這兩個路徑有沒有變更：有變更代表有模板或參數檔的修改還沒部署，要 bump 版號才會套用
+      # 略過時，notice 會逐一註明自該 tag 以來這三個路徑各自有沒有變更（Go 程式、AI 解析器模板、正式參數檔，
+      # 與 Release Notes 的路徑相同）：有變更代表有程式、模板或參數檔的修改還沒部署，要 bump 版號才會套用
       skip_notice_paths: |
+        apps/backend-go
         infra/ai-parser.yaml
         infra/params/prod-ai-parser.json
     # secret 以指名的方式傳入，只傳 release 撰寫 Release Notes 用的三個金鑰，不使用 inherit。

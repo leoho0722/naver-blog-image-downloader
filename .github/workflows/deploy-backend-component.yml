@@ -100,10 +100,11 @@ on:
         description: "版號對應的 tag 已存在時要失敗還是略過，只能是 fail 或 skip"
         required: true
         type: string
-      # 選填：on_tag_exists 是 skip 而且 tag 已存在時，notice 會註明自該 tag 以來這些路徑有沒有變更
-      # （例如模板或參數檔改了卻沒有 bump 版號，變更不會自動部署），每行一個路徑；沒有填就只輸出略過的說明
+      # 選填：on_tag_exists 是 skip 而且 tag 已存在時，notice 會逐一註明自該 tag 以來每個路徑有沒有變更
+      # （例如程式、模板或參數檔改了卻沒有 bump 版號，變更不會自動部署，讀的人要能分辨是哪個路徑），每行一個路徑；
+      # 沒有填就只輸出略過的說明
       skip_notice_paths:
-        description: "略過時 notice 要檢查是否有變更的路徑，每行一個，可以不填"
+        description: "略過時 notice 要逐一檢查是否有變更的路徑，每行一個，可以不填"
         required: false
         default: ""
         type: string
@@ -382,8 +383,9 @@ jobs:
             echo "skip=${SKIP}"
           } >> "$GITHUB_OUTPUT"
 
-      # 版號已發布而略過時，說明這次沒有部署任何東西；若呼叫端指定了要留意的路徑，也註明自該 tag 以來這些路徑有沒有變更，
-      # 避免模板或參數檔的變更因為沒有 bump 版號而靜默地等到下一次發版才套用
+      # 版號已發布而略過時，說明這次沒有部署任何東西；若呼叫端指定了要留意的路徑，也逐一註明自該 tag 以來每個路徑有沒有變更，
+      # 讓讀的人分辨是哪個路徑有變更（例如 Go 程式、模板或參數檔改了卻沒有 bump 版號），
+      # 避免這些變更因為沒有 bump 版號而靜默地等到下一次發版才套用
       - name: Report skipped release
         if: steps.version.outputs.skip == 'true'
         env:
@@ -405,12 +407,18 @@ jobs:
             exit 0
           fi
 
-          CHANGED_COUNT=$(git rev-list --count "${TAG}..HEAD" -- "${PATHS[@]}")
-          if [ "$CHANGED_COUNT" -eq 0 ]; then
-            echo "::notice::${TAG} 已經發布，版號沒有 bump，這次略過建置、部署與發版；自 ${TAG} 以來，指定的路徑沒有任何變更"
-          else
-            echo "::notice::${TAG} 已經發布，版號沒有 bump，這次略過建置、部署與發版；自 ${TAG} 以來，指定的路徑有 ${CHANGED_COUNT} 個 commit 的變更，這些變更要 bump 版號後才會部署"
-          fi
+          echo "::notice::${TAG} 已經發布，版號沒有 bump，這次略過建置、部署與發版；以下逐一列出自 ${TAG} 以來各路徑有沒有變更"
+          # 每個路徑各自檢查、各輸出一行 notice，不把所有路徑合併成一次查詢：
+          # 合併之後只知道「有變更」，分不出是程式、模板還是參數檔
+          for CHECKED_PATH in "${PATHS[@]}"; do
+            # 自該 tag 以來，動到這個路徑的 commit 數
+            CHANGED_COUNT=$(git rev-list --count "${TAG}..HEAD" -- "${CHECKED_PATH}")
+            if [ "$CHANGED_COUNT" -eq 0 ]; then
+              echo "::notice::自 ${TAG} 以來，${CHECKED_PATH} 沒有變更"
+            else
+              echo "::notice::自 ${TAG} 以來，${CHECKED_PATH} 有 ${CHANGED_COUNT} 個 commit 的變更，這些變更要 bump 版號後才會部署"
+            fi
+          done
 
       - name: Build Docker image
         if: steps.version.outputs.skip != 'true'

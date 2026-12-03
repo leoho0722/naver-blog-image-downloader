@@ -235,11 +235,11 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 
 兩個政策的內容以 IAM 裡的實際版本為準（政策由帳戶擁有者以 root 建立，不在 repo）。政策有 5 個版本的上限，更新時要先刪除不再使用的舊版本。
 
-`NaverProdDeployerPolicy` 原本對 ECR、Lambda、API Gateway 與 Secrets Manager，除了既有三個 repository 的設定之外都只有讀取，所以無法建立正式 Go repository，也不能執行下面的緊急止血。正式 AI 解析上線需要下列權限，由帳戶擁有者在部署加入正式 Go 範圍的帳戶基礎 stack 之前，以 `--profile naver-root` 新增政策版本（政策不在 repo，實際內容以 IAM 裡的版本為準，這些權限是否足夠，在上線驗收演練時確認）：
+`NaverProdDeployerPolicy` 原本對 ECR、Lambda、API Gateway 與 Secrets Manager，除了既有三個 repository 的設定之外都只有讀取，所以無法建立正式 Go repository，也不能執行下面的緊急止血。正式 AI 解析上線需要下列權限，由帳戶擁有者在部署加入正式 Go 範圍的帳戶基礎 stack 之前，以 `--profile naver-root` 新增政策版本（政策不在 repo，實際內容以 IAM 裡的版本為準，這些權限是否足夠以實際使用的結果為準：緊急止血的兩個 Lambda 權限已在 2026-12-03 的上線驗收演練確認足夠，備案用的 `apigateway:PATCH` 尚未實測）：
 
 - **正式 Go repository**：`ecr:CreateRepository` 與 `ecr:DeleteRepository`（這個 repository 是 `RetainExceptOnCreate`，更新失敗回滾時 CloudFormation 會刪除剛建立的 repository），並納入既有的 ECR 設定修改權限；推送第一個映像需要的 `ecr:BatchCheckLayerAvailability`、`ecr:InitiateLayerUpload`、`ecr:UploadLayerPart`、`ecr:CompleteLayerUpload`、`ecr:PutImage`、`ecr:BatchGetImage`，只限這個 repository，加上不支援資源層級限定的 `ecr:GetAuthorizationToken`。
 - **正式 secret**：`secretsmanager:DescribeSecret`，只限 `prod/` 之下的 secret，用來確認 secret 存在並在本機取得 ARN，不能讀取內容。
-- **緊急止血**：`lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`，只限 `prod-ai-parser-*` 函式；備案用的 `apigateway:PATCH`，只限正式 API 的 stage。
+- **緊急止血**：`lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`，只限 `prod-ai-parser-*` 函式（2026-12-03 的演練已確認足夠）；備案用的 `apigateway:PATCH`，只限正式 API 的 stage（備案尚未實測，權限是否足夠還沒確認）。
 
 其他專案的資源仍不允許。政策的差異與政策模擬的結果，在執行前先給使用者看並取得同意。
 
@@ -332,7 +332,7 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 
 重點：
 
-- **版號已發布時略過，不是失敗**：Backend Go CI 的觸發路徑也包含 AI 解析器模板、正式參數檔與兩份共用模板，只改它們卻沒有 bump `apps/backend-go/VERSION` 的合併也會讓 Backend Go CD 跑起來。這時它不建置、不推送映像、不更新 stack，只在 log 輸出 notice，註明自上一個 `backend-go-v*` tag 以來，`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 有沒有變更。**看到「有 N 個 commit 的變更」的 notice，代表模板或正式參數檔改了但還沒部署，要 bump `apps/backend-go/VERSION` 才會套用**；沒有變更就是單純的略過。（Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 的版號，所以沒有 bump 版號的 commit 不會因為 `main` 剛好有人 bump 了版號而失敗，仍然輸出略過的 notice；tag 不存在才是要部署，這時版號必須等於 `main` 宣告的版號，不相等時失敗。）
+- **版號已發布時略過，不是失敗**：Backend Go CI 的觸發路徑涵蓋 Go 程式、AI 解析器模板、正式參數檔與兩份共用模板，只改它們卻沒有 bump `apps/backend-go/VERSION` 的合併也會讓 Backend Go CD 跑起來。這時它不建置、不推送映像、不更新 stack，只在 log 輸出 notice，逐一註明自上一個 `backend-go-v*` tag 以來，Go 程式（`apps/backend-go`）、AI 解析器模板（`infra/ai-parser.yaml`）與正式參數檔（`infra/params/prod-ai-parser.json`）各自有沒有變更，每個路徑一行，讀 notice 就分得出是哪個路徑有變更。**看到某個路徑「有 N 個 commit 的變更」的 notice，代表那個路徑的程式、模板或正式參數檔改了但還沒部署，要 bump `apps/backend-go/VERSION` 才會套用**；三個路徑都沒有變更就是單純的略過。（Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 的版號，所以沒有 bump 版號的 commit 不會因為 `main` 剛好有人 bump 了版號而失敗，仍然輸出略過的 notice；tag 不存在才是要部署，這時版號必須等於 `main` 宣告的版號，不相等時失敗。）
 - **更新 `prod-ai-parser` 時沿用 Anthropic secret 的 ARN**：參數檔只有 `Environment`，`deploy` 只補上 `GoImageUri`（`<repository>@<digest>`），`AnthropicSecretArn` 不傳，沿用 stack 上的現值（依據見「受保護值」）。`prod-ai-parser` 不存在時 Backend Go CD 無法建立它（缺少 `AnthropicSecretArn`），要先依「首次建立 `prod-ai-parser`」在本機建立。
 - **更新失敗不發版**：CloudFormation 更新失敗會自動回滾，Backend Go CD 失敗，不建立 `backend-go-v<version>` tag 與 Release。「Re-run failed jobs」可以重試：同一個 commit 的映像標籤已在 ECR，沿用它的 digest。
 - **只更新 `prod-ai-parser`**：Go 映像更新不改函式 ARN，不牽動 `prod-photo-resources` 與 `prod-api-gateway`；反過來，Python 發版也不會重新部署 Go。
@@ -978,11 +978,11 @@ rm -rf "$WORK_DIR"
 
 ### AI 費用的緊急關閉
 
-正式 API 的 `POST /api/photos/agent` 會呼叫 Anthropic 的模型，模型費用依用量計算。現有的防護有兩層：AI 路由的節流（每秒 2 個請求、突發 5 個，只限這一條路由，Python 路由不受影響），以及 Anthropic Console 的用量上限（Anthropic 帳戶的設定，不在 repo，建議一定要設）。節流只限制速度，沒有總量上限，所以需要一套可以立刻動手的關閉程序。程序分成「立即止血」與「長期關閉」：立即止血有兩種做法（1a 首選、1b 備案），都是 stack 外的手動變更，立刻生效、不需要發版；長期關閉（2）要改模板並發版。
+正式 API 的 `POST /api/photos/agent` 會呼叫 Anthropic 的模型，模型費用依用量計算。現有的防護有兩層：AI 路由的節流（每秒 2 個請求、突發 5 個，只限這一條路由，Python 路由不受影響），以及 Anthropic Console 的用量上限（Anthropic 帳戶的設定，不在 repo，建議一定要設）。節流只限制速度，沒有總量上限，所以需要一套可以立刻動手的關閉程序。程序分成「立即止血」與「長期關閉」：立即止血有兩種做法（1a 首選、1b 備案），都是 stack 外的手動變更，立刻生效、不需要發版：1a 已在 2026-12-03 的上線驗收演練成功，1b 沒有演練、是尚未實測的備案，只在 1a 失敗時才使用；長期關閉（2）要改模板並發版。
 
 **1a. 立即止血（首選）：把 Go 函式的保留並行數設為 0**
 
-由使用者決定，或在使用者同意後，以暫時啟用的 `naver-prod-deployer` 執行（用完立刻停用 access key）。`lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`（只限 `prod-ai-parser-*` 函式）來自上線 AI 解析時新增的政策版本，原政策對 Lambda 只有讀取（見「本機操作身分」）；實際能否執行，在上線驗收演練時確認。函式名稱是 stack 名稱加上固定的字尾：
+由使用者決定，或在使用者同意後，以暫時啟用的 `naver-prod-deployer` 執行（用完立刻停用 access key）。`lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`（只限 `prod-ai-parser-*` 函式）來自上線 AI 解析時新增的政策版本，原政策對 Lambda 只有讀取（見「本機操作身分」）；2026-12-03 的上線驗收演練已確認這兩個權限足夠，指令都能執行。函式名稱是 stack 名稱加上固定的字尾：
 
 ```bash
 export AWS_PROFILE=naver-prod-deployer
@@ -1004,9 +1004,11 @@ aws lambda delete-function-concurrency --function-name prod-ai-parser-go-photo-p
 aws lambda get-function-concurrency --function-name prod-ai-parser-go-photo-parser
 ```
 
-注意：帳戶的 Lambda 並行上限只有 10（見「不設定保留並行數」），保留並行數能否設成 0 要在上線驗收時實際演練確認。指令被拒絕時，改用 1b。
+演練結果（2026-12-03，取得使用者同意後對正式 Go 函式執行）：帳戶的 Lambda 並行上限只有 10（見「不設定保留並行數」），但這個帳戶允許把保留並行數設為 0。設為 0 之後，AI 請求回 HTTP 503，Python 路由維持正常；以 `delete-function-concurrency` 恢復後，`get-function-concurrency` 沒有輸出（沒有殘留設定）。所以 1a 可以直接使用；只有日後指令被拒絕（例如帳戶設定改變）時，才改用 1b。
 
-**1b. 立即止血（備案）：帳戶不允許時，以 `update-stage` 把 AI 路由的節流暫時設為 0**
+**1b. 立即止血（備案，尚未實測）：1a 失敗時，以 `update-stage` 把 AI 路由的節流暫時設為 0**
+
+**這個做法沒有演練過**：2026-12-03 的上線驗收只演練了 1a，因為帳戶允許設為 0，所以沒有執行 `update-stage`。API Gateway 是否接受節流值 0、`apigateway:PATCH` 的權限是否足夠，都還沒有確認；只在 1a 失敗時才使用，執行時要照下面的做法以 `get-stage` 確認結果。
 
 把正式 stage 中 AI 路由的 `RouteSettings` 暫時改成每秒 0 個請求、突發 0：AI 提交一律回 HTTP 429，不會呼叫 Go 函式，Python 路由不受影響。正式 stage 的 `RouteSettings` 只有 AI 路由這一項，所以整個取代不會動到其他路由；`DetailedMetricsEnabled` 維持和模板相同的值（正式環境是開啟，與 stage 預設相同）。這需要 `apigateway:PATCH`（只限正式 API 的 stage），同樣來自上線 AI 解析時新增的政策版本。
 
@@ -1033,9 +1035,9 @@ aws apigatewayv2 update-stage --api-id "$PROD_API_ID" --stage-name "$PROD_STAGE"
 aws apigatewayv2 get-stage --api-id "$PROD_API_ID" --stage-name "$PROD_STAGE" --query RouteSettings
 ```
 
-API Gateway 是否接受節流值 0，同樣在上線驗收的演練時確認；兩種做法都不能用時，回到長期關閉的做法（要走 PR 與發版），並先到 Anthropic Console 調低用量上限止血。
+API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都不能用時（1a 被拒絕、1b 又不被接受），回到長期關閉的做法（要走 PR 與發版），並先到 Anthropic Console 調低用量上限止血。
 
-為什麼不是「以模板重新套用」就好：模板沒有變更時，`aws cloudformation deploy` 的變更集是空的，CloudFormation 只比對模板，不會把 stack 外的修改改回來；要靠上面的 `update-stage` 設回，再用漂移偵測確認。之後只要有模板的變更（例如下一次 Backend CD），也會一併套用模板的值。
+為什麼不是「以模板重新套用」就好：模板沒有變更時，`aws cloudformation deploy` 的變更集是空的，CloudFormation 只比對模板，不會把 stack 外的修改改回來。有發版也一樣：CloudFormation 只更新模板中屬性有變的資源，只有 `ApiStage` 本身的設定在模板中改變時，才會重新套用 stage 的設定；其他發版（例如下一次 Backend CD 只改了別的資源）都不會恢復被 `update-stage` 改掉的節流。所以 1b 的恢復一律以上面的 `update-stage` 設回模板的值，並以 `get-stage` 與漂移偵測確認；不要期待 CD 自動恢復，也不必因此凍結其他發版。
 
 **2. 長期關閉：移除 AI 路由並發版**
 
@@ -1046,7 +1048,7 @@ API Gateway 是否接受節流值 0，同樣在上線驗收的演練時確認；
 3. 同時發布 Web 版本，移除網站的「使用 AI 解析」開關（Web CD 與 Deploy Pages；開關不再有建置旗標，要改程式才能隱藏）。
 4. 在這些完成之前，立即止血的設定維持不動；完成後再恢復（`delete-function-concurrency`），或保留。`prod-ai-parser` 本身可以留著（沒有路由就不會被呼叫），之後要不要刪除另行決定（它的 export 被 API stack 匯入時不能刪，路由移除後才可以）。
 
-程序在上線驗收時要實際演練一次立即止血與恢復。測試環境的 AI 費用則由整個 stage 的節流限制（見「不設定保留並行數」），測試 stage 本來就只承載測試用的路由，所以整個 stage 節流是安全的。
+1a 的立即止血與恢復已在 2026-12-03 的上線驗收演練過一次（結果見 1a）；1b 沒有演練。測試環境的 AI 費用則由整個 stage 的節流限制（見「不設定保留並行數」），測試 stage 本來就只承載測試用的路由，所以整個 stage 節流是安全的。
 
 ## 發版檢查清單
 
@@ -1069,7 +1071,7 @@ API Gateway 是否接受節流值 0，同樣在上線驗收的演練時確認；
 - [ ] Backend CD 的 `build`、`deploy`、`release` 三個 job 都成功，並建立了 `backend-v<version>` tag 與 Release。
 - [ ] 正式 API 的提交、狀態查詢、打包與 `/api/whatsNew` 都正常。
 - [ ] 兩個正式 stack 的漂移偵測沒有差異。
-- [ ] 有 bump `apps/backend-go/VERSION` 時，Backend Go CD 的 `build`、`deploy`、`release` 三個 job 都成功，並建立了 `backend-go-v<version>` tag 與 Release；`prod-ai-parser` 的漂移偵測沒有差異。沒有 bump 時它應該是成功並輸出略過的 notice：若 notice 說模板或正式參數檔有變更，代表那些變更還沒部署，要 bump `apps/backend-go/VERSION`。
+- [ ] 有 bump `apps/backend-go/VERSION` 時，Backend Go CD 的 `build`、`deploy`、`release` 三個 job 都成功，並建立了 `backend-go-v<version>` tag 與 Release；`prod-ai-parser` 的漂移偵測沒有差異。沒有 bump 時它應該是成功並輸出略過的 notice：若 notice 說 Go 程式、模板或正式參數檔有變更，代表那些變更還沒部署，要 bump `apps/backend-go/VERSION`。
 - [ ] 同一次合併同時改了兩條發版線互相依賴的檔案時，確認提供方的 CD 先成功（見「兩條發版線的部署順序」）。
 - [ ] 第一次合併後，確認兩個 CD 的 `deploy` job 讀得到 `production` environment 的 `AWS_ACCOUNT_ID`（取得 AWS 憑證前的檢查通過），environment 的部署分支規則與 OIDC `sub` 都套用在被呼叫的 `deploy` job（這些只能在實際執行後確認）。
 - [ ] 若 `prod-photo-resources` 成功而 `prod-api-gateway` 失敗，重跑同一個 run（見「CI／CD 與一致性檢查」）。
@@ -1148,7 +1150,7 @@ Go 函式（測試與正式）與 Python 函式都沒有設定 Lambda 的「保�
 - 帳戶的 Lambda 並行上限只有 10，由帳戶內所有函式共用；Lambda 一律保留 100 個未保留並行數，所以上限 10 的帳戶無法替任何函式設定保留並行數。
 - AI 費用改由 API stage 的節流限制：**測試環境整個 stage 節流**（每秒 2 個請求、突發 5 個），因為測試 stage 只有測試用的路由；**正式環境只對 AI 路由節流**（同樣每秒 2 個請求、突發 5 個），因為正式 stage 還承載既有的 Python 路由，不能整個 stage 節流（HTTP API 不支援 AWS WAF，路由層級的節流只能以 stage 的 `RouteSettings` 設定）。
 - 代價：10 個並行數是共用的，Go 函式（測試或正式）大量執行時，可能讓正式的 Python 函式或其他專案的函式被節流。
-- 要立刻停掉正式的 AI 解析時，保留並行數是「緊急止血」才用的手動設定，不由模板管理（見「AI 費用的緊急關閉」）。
+- 要立刻停掉正式的 AI 解析時，保留並行數是「緊急止血」才用的手動設定，不由模板管理（見「AI 費用的緊急關閉」）；2026-12-03 的演練確認這個帳戶允許把正式 Go 函式的保留並行數設為 0。
 - 日後在 Service Quotas 把帳戶的並行上限調高之後，可以用模板加回保留並行數。
 
 ### Python 自呼叫權限涵蓋帶版本的函式 ARN

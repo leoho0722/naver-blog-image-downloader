@@ -70,9 +70,10 @@ var backendGoProductionStacks = []productionStack{
 // backendGoReleaseNotesPaths 是 Go 版本涵蓋的路徑：Go 程式、AI 解析器模板與它的正式參數檔。
 var backendGoReleaseNotesPaths = []string{"apps/backend-go", backendGoTemplate, backendGoParameterFile}
 
-// backendGoSkipNoticePaths 是版號已發布而略過時，notice 要註明有沒有變更的路徑：AI 解析器模板與它的正式參數檔。
-// 這兩個檔案的變更如果沒有 bump 版號，不會自動部署，所以要在略過的說明裡提醒。
-var backendGoSkipNoticePaths = []string{backendGoTemplate, backendGoParameterFile}
+// backendGoSkipNoticePaths 是版號已發布而略過時，notice 要逐一註明有沒有變更的路徑：Go 程式、AI 解析器模板與它的正式參數檔，
+// 也就是 Go 版本涵蓋的全部路徑 (和 backendGoReleaseNotesPaths 相同)。
+// 這三個路徑的變更如果沒有 bump 版號，不會自動部署，所以要在略過的說明裡提醒。
+var backendGoSkipNoticePaths = []string{backendGoBuildContext, backendGoTemplate, backendGoParameterFile}
 
 // backendGoVersionPattern 比對三段的 semver 版號 (X.Y.Z)，和 reusable workflow 檢查版號的格式相同。
 var backendGoVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
@@ -612,11 +613,12 @@ func TestBackendGoCDParameterFileKeepsProtectedValue(t *testing.T) {
 }
 
 // spectra-scenario: backend-ai-photo-parser / Skip an unchanged Go version
-// TestBackendGoCDSkipsPublishedVersion 確認 Backend Go CD 在版號對應的 tag 已存在時略過 (不是失敗)，並註明 AI 解析器模板或正式參數檔有沒有變更：
-// 呼叫端傳入 on_tag_exists: skip 與 skip_notice_paths (AI 解析器模板與它的正式參數檔，兩者也都在 Release Notes 的路徑內)，
-// 這兩個檔案的變更都會觸發 Backend Go CI (否則 Backend Go CD 不會執行，也就沒有 notice)；
+// spectra-scenario: backend-ai-photo-parser / Report unreleased Go source changes
+// TestBackendGoCDSkipsPublishedVersion 確認 Backend Go CD 在版號對應的 tag 已存在時略過 (不是失敗)，並註明 Go 程式、AI 解析器模板或正式參數檔有沒有變更：
+// 呼叫端傳入 on_tag_exists: skip 與 skip_notice_paths (Go 程式、AI 解析器模板與它的正式參數檔，三者也都在 Release Notes 的路徑內)，
+// 這三個路徑的變更都會觸發 Backend Go CI (否則 Backend Go CD 不會執行，也就沒有 notice)；
 // reusable workflow 在 skip 時不建置、不上傳映像，deploy 的 if 多一個「skip 不是 true」的條件 (不推送映像、不更新 stack)，
-// release 依賴 deploy (也跟著略過)，輸出略過說明的步驟取用呼叫端傳入的路徑；
+// release 依賴 deploy (也跟著略過)，輸出略過說明的步驟取用呼叫端傳入的路徑 (逐一列出每個路徑的結果，見 TestBackendGoCDReportsEachNoticePath)；
 // 版號步驟先判斷 tag 是否已存在，讀出並比對 origin/main 版號的動作只在沒有略過時執行：
 // 略過不會部署任何東西，所以不比對版號，沒有 bump 版號的 commit 在 main 剛好有人 bump 時是略過 (有 notice)，不是失敗。
 func TestBackendGoCDSkipsPublishedVersion(t *testing.T) {
@@ -627,7 +629,7 @@ func TestBackendGoCDSkipsPublishedVersion(t *testing.T) {
 
 	noticePaths := inputLines(inputs["skip_notice_paths"])
 	if !slices.Equal(slices.Sorted(slices.Values(noticePaths)), slices.Sorted(slices.Values(backendGoSkipNoticePaths))) {
-		t.Errorf("skip_notice_paths 必須是 %q (AI 解析器模板與它的正式參數檔)，實際是 %q", backendGoSkipNoticePaths, noticePaths)
+		t.Errorf("skip_notice_paths 必須是 %q (Go 程式、AI 解析器模板與它的正式參數檔)，實際是 %q", backendGoSkipNoticePaths, noticePaths)
 	}
 	notes := inputLines(inputs["release_notes_paths"])
 	goCI := loadWorkflowFile(t, backendGoCIFile)
@@ -635,8 +637,16 @@ func TestBackendGoCDSkipsPublishedVersion(t *testing.T) {
 		if !slices.Contains(notes, path) {
 			t.Errorf("略過說明留意的路徑 %s 也必須在 Release Notes 的路徑內 (%q)：部署之後它的變更要進入 Release Notes", path, notes)
 		}
-		if !anyGlobMatches(triggerPaths(t, goCI, "push"), path) {
-			t.Errorf("%s 的變更必須觸發 Backend Go CI (push)：沒有觸發就不會有 Backend Go CD，也就看不到略過說明", path)
+		// 路徑是資料夾 (例如 Go 程式 apps/backend-go) 時，改以資料夾底下的一個檔案判斷：Backend Go CI 的觸發樣式是 apps/backend-go/** 這類樣式，
+		// 不會直接符合資料夾本身的路徑，但資料夾底下任何檔案的變更都要能觸發
+		sample := path
+		if fullPath, err := contract.RepoPath(path); err != nil {
+			t.Fatalf("找不到 repo 根目錄：%v", err)
+		} else if info, err := os.Stat(fullPath); err == nil && info.IsDir() {
+			sample = path + "/changed.go"
+		}
+		if !anyGlobMatches(triggerPaths(t, goCI, "push"), sample) {
+			t.Errorf("%s 的變更 (例如 %s) 必須觸發 Backend Go CI (push)：沒有觸發就不會有 Backend Go CD，也就看不到略過說明", path, sample)
 		}
 	}
 	requirePathsExist(t, "略過說明留意的路徑", noticePaths)
@@ -671,6 +681,51 @@ func TestBackendGoCDSkipsPublishedVersion(t *testing.T) {
 }
 
 // spectra-scenario: backend-ai-photo-parser / Skip an unchanged Go version
+// spectra-scenario: backend-ai-photo-parser / Report unreleased Go source changes
+// TestBackendGoCDReportsEachNoticePath 確認輸出略過說明的步驟「逐一」檢查並列出每個路徑，而不是把所有路徑合併成一次查詢：
+// 合併之後只知道「有變更」，讀的人分不出是 Go 程式、模板還是正式參數檔有變更，Report unreleased Go source changes 與 Skip an unchanged Go version
+// 兩個情境要求的說明 (Go 程式變更與模板變更各自被點名) 就做不到。固定的寫法是：
+//   - 以 for 迴圈走過 PATHS 陣列，每次一個路徑 (CHECKED_PATH)；
+//   - 只有一個 git rev-list --count，而且它在迴圈裡、只帶一個路徑 (不帶整個 PATHS 陣列)；
+//   - 沒有變更與有變更兩種輸出的 ::notice:: 都帶著 CHECKED_PATH，說明裡一定看得到是哪個路徑。
+func TestBackendGoCDReportsEachNoticePath(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	report := mustStepByName(t, steps["build"], "build", "Report skipped release")
+
+	loops := findCommands(report.Run, "for")
+	wantLoop := []string{"for", "CHECKED_PATH", "in", "${PATHS[@]}"}
+	if len(loops) != 1 || !slices.Equal(loops[0], wantLoop) {
+		t.Fatalf("輸出略過說明的步驟必須有一個 for 迴圈逐一走過 PATHS 陣列 (%q)，實際的 for 指令是 %q", wantLoop, loops)
+	}
+
+	counts := findCommands(report.Run, "git", "rev-list", "--count")
+	if len(counts) != 1 {
+		t.Fatalf("輸出略過說明的步驟必須剛好有一個 git rev-list --count (放在迴圈裡，每個路徑查一次)，實際有 %d 個", len(counts))
+	}
+	wantCount := []string{"git", "rev-list", "--count", "${TAG}..HEAD", "--", "${CHECKED_PATH}"}
+	if !slices.Equal(counts[0], wantCount) {
+		t.Errorf("git rev-list --count 每次只能帶迴圈目前的一個路徑 (%q)，不能把整個 PATHS 陣列一起帶入，實際是 %q", wantCount, counts[0])
+	}
+	if loopIndex, countIndex := commandIndex(report.Run, "for"), commandIndex(report.Run, "git", "rev-list", "--count"); loopIndex < 0 || countIndex < loopIndex {
+		t.Errorf("git rev-list --count 必須在 for 迴圈之內 (for 位置 %d，rev-list 位置 %d)", loopIndex, countIndex)
+	}
+
+	// 兩個結果 (沒有變更、有變更) 的 notice 都要帶著迴圈的路徑
+	pathNotices := 0
+	for _, command := range findCommands(report.Run, "echo") {
+		if slices.ContainsFunc(command, func(token string) bool {
+			return strings.HasPrefix(token, "::notice::") && strings.Contains(token, "${CHECKED_PATH}")
+		}) {
+			pathNotices++
+		}
+	}
+	if pathNotices != 2 {
+		t.Errorf("沒有變更與有變更兩種結果的 ::notice:: 都必須帶著 ${CHECKED_PATH} (共 2 個 echo)，實際有 %d 個", pathNotices)
+	}
+}
+
+// spectra-scenario: backend-ai-photo-parser / Skip an unchanged Go version
+// spectra-scenario: backend-ai-photo-parser / Report unreleased Go source changes
 // spectra-scenario: backend-ai-photo-parser / Release a new Go version
 // TestBackendGoCIReachesEveryReleasePath 確認 Backend Go CI 的 push 與 pull_request 都涵蓋 Backend Go CD 關心的每一個路徑：
 // Go 程式、版號檔、Dockerfile、AI 解析器模板與它的正式參數檔。
