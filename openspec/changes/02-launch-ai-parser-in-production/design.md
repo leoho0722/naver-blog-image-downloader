@@ -116,7 +116,13 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 `infra/account-bootstrap.yaml` 新增正式 Go 的 ECR repository（新建、`DeletionPolicy: RetainExceptOnCreate`、標籤不可變、生命週期保留最近 10 個發版映像，名稱寫在帳戶基礎 stack 的參數檔），輸出其 URI。正式執行角色加入以前綴 `prod-ai-parser-*` 限定的 Lambda 函式、IAM 角色與日誌群組 `/aws/lambda/prod-ai-parser-*`，以及把這些角色交給 Lambda 的 `iam:PassRole`；正式部署角色加入推送該 repository 的權限（stack 範圍已是 01 的 `prod-*`）。既有的 Python 資源仍逐一列名。部署角色已有 01 補上的 `cloudformation:GetTemplateSummary`，`naver-test-boundary` 不需要改。帳戶模板直接送出的上限是 51,200 位元組（目前約 48,135）：加入正式 Go 後若超過，以精簡 YAML 註解處理，不另建 S3 bucket 上傳模板；`infra/contract/account` 的大小檢查守住這個上限。
 
-帳戶基礎 stack 由 `naver-prod-deployer` 自己的權限部署（不帶 `--role-arn`）。2026-12-03 查證：它的 `NaverProdDeployerPolicy` 只能修改既有三個 repository 的設定，沒有 `ecr:CreateRepository`，無法建立正式 Go repository。5.2 部署前由帳戶擁有者以 `--profile naver-root` 新增政策版本：對正式 Go repository 加上 `ecr:CreateRepository` 與 `ecr:DeleteRepository`（這個 repository 是 `RetainExceptOnCreate`，更新失敗回滾時 CloudFormation 會刪除剛建立的 repository），並把它納入既有的 ECR 設定修改權限；其他專案的 repository 仍不允許。政策差異與政策模擬結果在執行前展示並取得使用者同意。
+帳戶基礎 stack 由 `naver-prod-deployer` 自己的權限部署（不帶 `--role-arn`）。2026-12-03 查證：它的 `NaverProdDeployerPolicy` 只能修改既有三個 repository 的設定，沒有 `ecr:CreateRepository`，無法建立正式 Go repository。5.2 部署前由帳戶擁有者以 `--profile naver-root` 新增政策版本，補上本變更上線需要、v2 沒有的權限（2026-12-03 對照 v2 查證：v2 對 ECR、Lambda、API Gateway 與 Secrets Manager 除了 ECR 設定外都只有讀取）：
+
+- 正式 Go repository：`ecr:CreateRepository` 與 `ecr:DeleteRepository`（這個 repository 是 `RetainExceptOnCreate`，更新失敗回滾時 CloudFormation 會刪除剛建立的 repository），並納入既有的 ECR 設定修改權限；5.3 推送第一個映像需要的 `ecr:BatchCheckLayerAvailability`、`InitiateLayerUpload`、`UploadLayerPart`、`CompleteLayerUpload`、`PutImage`、`BatchGetImage`，只限這個 repository，加上不支援資源層級的 `ecr:GetAuthorizationToken`。
+- 正式 secret：`secretsmanager:DescribeSecret`，只限 `prod/` 之下的 secret，用來確認 5.1 建立的 secret 並在本機取得 ARN，不能讀取內容。
+- 緊急止血：`lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`，只限 `prod-ai-parser-*` 函式；備案用的 `apigateway:PATCH`，只限正式 API 的 stage。
+
+其他專案的資源仍不允許。政策差異與政策模擬結果在執行前展示並取得使用者同意。
 
 ### 正式網站開放 AI 開關
 
@@ -139,7 +145,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 ### AI 費用的緊急關閉
 
 依 2026-12-02 架構審查第 7 項：
-- **立即止血**：由使用者決定，或主對話在使用者同意後，以暫時啟用的 `naver-prod-deployer` 執行 `aws lambda put-function-concurrency --reserved-concurrent-executions 0` 於正式 Go 函式。AI 提交立刻被 Lambda 節流而失敗，不會呼叫模型；Python 路由不受影響。這是 stack 外的手動變更，模板沒有保留並行數，漂移偵測也看不到這個屬性：恢復時執行 `aws lambda delete-function-concurrency`，再以 `aws lambda get-function-concurrency` 確認沒有殘留設定。帳戶並行上限 10 時能否把保留並行數設為 0 未經查證，5.4 演練時確認；不能設定時，立即止血改為以 `aws apigatewayv2 update-stage` 把正式 stage 中 AI 路由的 `RouteSettings` 暫時設為每秒 0 個請求、突發 0（AI 提交一律回 429，Python 路由不受影響）。這也是 stack 外的緊急修改：恢復時以本機 `aws cloudformation deploy` 經正式執行角色重新套用模板，再做漂移偵測確認沒有差異（2026-12-03 拿掉 AI 路由開關後，取代原本以 `EnableAiParser=false` 部署的備案）。
+- **立即止血**：由使用者決定，或主對話在使用者同意後，以暫時啟用的 `naver-prod-deployer` 執行 `aws lambda put-function-concurrency --reserved-concurrent-executions 0` 於正式 Go 函式。AI 提交立刻被 Lambda 節流而失敗，不會呼叫模型；Python 路由不受影響。這是 stack 外的手動變更，模板沒有保留並行數，漂移偵測也看不到這個屬性：恢復時執行 `aws lambda delete-function-concurrency`，再以 `aws lambda get-function-concurrency` 確認沒有殘留設定。帳戶並行上限 10 時能否把保留並行數設為 0 未經查證，5.4 演練時確認；不能設定時，立即止血改為以 `aws apigatewayv2 update-stage` 把正式 stage 中 AI 路由的 `RouteSettings` 暫時設為每秒 0 個請求、突發 0（AI 提交一律回 429，Python 路由不受影響）。這也是 stack 外的緊急修改：恢復時再以 `update-stage` 把 AI 路由設回模板的值（每秒 2 個請求、突發 5，詳細指標與 stage 預設相同），以 `aws apigatewayv2 get-stage` 確認與模板相同，並對 `prod-api-gateway` 做漂移偵測。模板沒有變更時重新部署只會得到空的 change set，不會把 stack 外的修改改回來，所以不以重新部署恢復（2026-12-03 實作 3.2 時修正；拿掉 AI 路由開關後，取代原本以 `EnableAiParser=false` 部署的備案）。
 - **長期關閉**：修改 `infra/api-gateway.yaml` 移除 AI 路由、整合與呼叫權限（必要時一併移除 Python 的 `AI_IMAGE_HOSTS`），經 PR 並 bump 後端版號由 Backend CD 部署；並發布 Web 版本移除網站的「使用 AI 解析」開關。在那之前，立即止血的設定維持不動。
 
 程序寫進 `apps/backend-go/README.md` 與 `infra/README.md`，並在上線驗收時演練一次立即止血與恢復。
@@ -193,7 +199,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 - [模型費用被公開網址濫用] → AI 路由節流（每秒 2 個、突發 5 個）；建議使用者在 Anthropic Console 設定用量上限；有寫明且演練過的緊急止血程序。Go 沒有保留並行數，同時執行的解析數只受帳戶並行上限限制。
 - [帳戶的 10 個並行數由所有函式共用] → 大量 AI 提交可能讓正式 Python 或其他專案的函式被節流；上線驗收記錄實際回應碼，必要時申請提高上限或以 ingest 調整節流值。
-- [緊急止血的「保留並行數設為 0」在上限 10 的帳戶無法設定] → 5.4 演練確認；不行時改以 `update-stage` 把 AI 路由的節流暫時設為 0，事後以模板重新套用並做漂移偵測。
+- [緊急止血的「保留並行數設為 0」在上限 10 的帳戶無法設定] → 5.4 演練確認；不行時改以 `update-stage` 把 AI 路由的節流暫時設為 0，事後以 `update-stage` 設回模板的值，以 `get-stage` 與漂移偵測確認。
 - [拿掉開關後，長期關閉 AI 需要修改模板並發版] → 立即止血不依賴模板；長期關閉經 PR 審查與 Backend CD，至少要一次完整的 CI 與部署時間。
 - [被呼叫的 workflow 讀不到 environment secret，或從被部署的 commit 載入] → 1.2 以 GitHub 文件確認；不成立時改為在兩個 CD 內嵌步驟，並以一致性檢查固定兩者一致。
 - [第二階段 rebase 衝突] → 第一階段只改 01 不改的檔案；預期只有 `apps/web/package.json` 的版號衝突，其他衝突時停下回報。

@@ -3,7 +3,7 @@ name: Deploy Backend Component
 # 後端元件（Python、Go）共用的正式部署流程：建置映像、推送到正式 ECR、以 CloudFormation 依序更新正式 stack，
 # 全部成功後在已部署的 commit 上建立 tag 與 Release。
 #
-# 這個 workflow 只能被別的 workflow 以 workflow_call 呼叫（目前是 Backend CD），自己不會被任何事件觸發。
+# 這個 workflow 只能被別的 workflow 以 workflow_call 呼叫（目前是 Backend CD 與 Backend Go CD），自己不會被任何事件觸發。
 # 以 `uses: ./.github/workflows/…` 呼叫時，被呼叫的 workflow 來自呼叫端的 commit；
 # 呼叫端以 workflow_run 觸發時，那個 commit 是 main 的最新 commit，所以這裡的部署步驟一律來自 main，
 # 不是被部署的那個 commit（這也是選擇 reusable workflow 而不是本地 composite action 的原因：

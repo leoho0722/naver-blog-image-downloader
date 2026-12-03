@@ -1,8 +1,11 @@
 name: Backend Go CI
 
 # 檢查 Go 版 AI 照片解析器：格式、靜態檢查與測試。
-# 只有 Go 程式、它的測試資料、AI 解析器相關的模板與參數檔、infra/contract 的測試，
-# 以及 Go 測試會讀取的 infra/ 檔案變動時才會執行。
+# 只有 Go 程式（含版號檔 apps/backend-go/VERSION）、它的測試資料、AI 解析器相關的模板與參數檔（測試與正式）、
+# infra/contract 的測試，以及 Go 測試會讀取的 infra/ 檔案變動時才會執行。
+# push 到 main 成功之後，會接著觸發 Backend Go CD（.github/workflows/backend-go-cd.yml）：
+# 它依 apps/backend-go/VERSION 決定要部署還是略過，所以正式參數檔 infra/params/prod-ai-parser.json 也要在這裡觸發，
+# 讓它的變更先經過 Go 的一致性檢查，也讓 Backend Go CD 看得到它的變更而輸出略過說明。
 # 一致性測試（apps/backend-go/infra_contract_test.go）會讀取 infra/photo-resources.yaml 的圖片主機清單，
 # 以及 infra/api-gateway.yaml 的 AI 路由與呼叫 Go 函式的權限路徑，
 # 所以這兩份模板變動時也要執行，避免模板與程式的字面值悄悄對不上。
@@ -17,6 +20,7 @@ on:
       - 'infra/api-gateway.yaml'
       - 'infra/photo-resources.yaml'
       - 'infra/params/test-ai-parser.json'
+      - 'infra/params/prod-ai-parser.json'
       - 'infra/contract/**'
       - '.github/workflows/backend-go-ci.yml'
   pull_request:
@@ -28,6 +32,7 @@ on:
       - 'infra/api-gateway.yaml'
       - 'infra/photo-resources.yaml'
       - 'infra/params/test-ai-parser.json'
+      - 'infra/params/prod-ai-parser.json'
       - 'infra/contract/**'
       - '.github/workflows/backend-go-ci.yml'
   workflow_dispatch:

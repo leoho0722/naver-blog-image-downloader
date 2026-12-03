@@ -54,10 +54,11 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 例如 Spectra 工具腳本、lint/format 規則調整皆屬 patch；新畫面、新 API、行為調整則屬 minor。
 
-| 元件    | version 檔案                  | Tag 格式             | 未 bump 時的 CD 行為 |
-|---------|-------------------------------|----------------------|----------------------|
-| backend | `apps/backend/pyproject.toml` | `backend-v<version>` | Fail                 |
-| web     | `apps/web/package.json`       | `web-v<version>`     | Skip（notice）         |
+| 元件       | version 檔案                  | Tag 格式                | 未 bump 時的 CD 行為 |
+|------------|-------------------------------|-------------------------|----------------------|
+| backend    | `apps/backend/pyproject.toml` | `backend-v<version>`    | Fail                 |
+| backend-go | `apps/backend-go/VERSION`     | `backend-go-v<version>` | Skip（notice）         |
+| web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice）         |
 
 `<version>` 為 semver 三段。CD workflow 會依此產生對應 tag 與 GitHub Release。
 

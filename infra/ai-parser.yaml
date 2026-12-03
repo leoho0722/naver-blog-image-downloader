@@ -3,7 +3,9 @@ Description: 測試與正式共用的 Go AI 解析器資源 (Go Lambda 函式、
 
 # 這份模板只放 Go AI 解析器的運算資源，不放進共用的 photo-resources 模板：
 # Go 與 Python 由各自的 CD 與版號部署，只改 Go 不會牽動 Python 的正式部署。
-# 這份模板不由 Backend CD 部署：測試環境由測試部署 workflow 或本機部署，正式環境由日後的變更加入參數檔與 CD。
+# 這份模板不由 Backend CD 部署：測試環境由測試部署 workflow (Deploy Test) 或本機部署；
+# 正式環境 (prod-ai-parser stack) 第一次建立由本機完成，之後的更新由 Backend Go CD 以正式參數檔
+# (infra/params/prod-ai-parser.json) 經正式執行角色部署，Go 以自己的版號 (apps/backend-go/VERSION) 發版。
 #
 # 測試 (test) 與正式 (prod) 兩個環境共用這份模板，所有資源名稱都由 stack 名稱產生
 # (例如 test-ai-parser stack 會得到 test-ai-parser-go-photo-parser)，所以資源的邏輯名稱不含環境字樣。
@@ -13,7 +15,10 @@ Description: 測試與正式共用的 Go AI 解析器資源 (Go Lambda 函式、
 # 要改就改模板，經 PR 審查後再部署。只有 Go 映像位址與 Anthropic secret ARN 這兩個值由部署時傳入。
 #
 # 不設定保留並行數 (ReservedConcurrentExecutions)：帳戶的 Lambda 並行上限只有 10，無法替任何函式保留並行數，
-# 測試環境的 AI 費用改由 API stage 的節流限制 (見 infra/api-gateway.yaml)。
+# AI 費用改由 API stage 的節流限制 (見 infra/api-gateway.yaml)：測試環境整個 stage 節流，
+# 正式環境只對 AI 路由節流 (正式 stage 還承載 Python 的路由)。
+# 需要立刻停掉正式的 AI 解析時，才以手動方式把保留並行數設為 0：那是 stack 外的緊急措施，模板不管理它，
+# 做法見 infra/README.md 的「AI 費用的緊急關閉」。
 #
 # stack 之間的介面 (名稱一律以「<環境>-」開頭)：
 #   - 匯入 <環境>-PhotoBucketName：photo-resources stack 匯出的儲存桶名稱，以 Fn::ImportValue 取得，不自己重新推導。

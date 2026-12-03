@@ -25,7 +25,10 @@ const (
 )
 
 // backendGoCIExpectedPaths 是 Backend Go CI 的 push 與 pull_request 觸發路徑，必須恰好等於這份清單 (不含 infra/**)：
-// Go 程式與它的測試資料、AI 解析器的模板與參數檔、Go 一致性測試會讀取的兩份共用模板，以及 infra/contract 與 workflow 本身。
+// Go 程式 (含版號檔 apps/backend-go/VERSION) 與它的測試資料、AI 解析器的模板與兩個環境的參數檔 (測試與正式)、
+// Go 一致性測試會讀取的兩份共用模板，以及 infra/contract 與 workflow 本身。
+// 正式參數檔 infra/params/prod-ai-parser.json 也要觸發：Backend Go CD 接在這個 workflow 之後，它的變更要先經過 Go 的一致性檢查，
+// 也要讓 Backend Go CD 跑起來，才能在版號沒有 bump 時輸出「模板或正式參數檔有變更」的略過說明。
 // 兩份共用模板被納入的原因：photo-resources.yaml 含圖片主機清單，api-gateway.yaml 含 AI 路由 (POST /api/photos/agent) 與
 // 呼叫 Go 函式的權限路徑，apps/backend-go/infra_contract_test.go 會逐字比對它們與 Go 常數，模板變動時要重跑，避免兩邊悄悄對不上。
 var backendGoCIExpectedPaths = []string{
@@ -35,6 +38,7 @@ var backendGoCIExpectedPaths = []string{
 	"infra/api-gateway.yaml",
 	"infra/photo-resources.yaml",
 	"infra/params/test-ai-parser.json",
+	"infra/params/prod-ai-parser.json",
 	"infra/contract/**",
 	".github/workflows/backend-go-ci.yml",
 }

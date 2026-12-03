@@ -530,12 +530,18 @@ const (
 	backendCDSkippedGroupFormat = "format("
 )
 
-// backendCDGroupClauses 把 concurrency.group 的運算式拆開，回傳「合格條件」切出的條件清單與寫法上的問題。
-// 預期的形式是 ${{ (條件 && 條件 ...) && 'backend-cd' || format('backend-cd-skipped-{0}', github.run_id) }} (括號可有可無，
-// 空白與換行不拘)：以最外層的 || 分成「合格時」與「不合格時」兩段，合格時那段最後的 && 之後必須是 'backend-cd' 字面值，
-// 不合格時那段必須是帶 github.run_id 的 format(...)，而且不能再用 'backend-cd'。
-// 運算式的形式根本不對而無法拆開時，clauses 是 nil。
+// backendCDGroupClauses 把 Backend CD 的 concurrency.group 的運算式拆開，回傳「合格條件」切出的條件清單與寫法上的問題；
+// 合格的 run 使用的 group 是 backendCDQualifiedGroup，拆解規則見 cdGroupClauses。
 func backendCDGroupClauses(expression string) (clauses []string, problems []string) {
+	return cdGroupClauses(expression, backendCDQualifiedGroup)
+}
+
+// cdGroupClauses 把 CD 呼叫端 workflow 的 concurrency.group 的運算式拆開，回傳「合格條件」切出的條件清單與寫法上的問題。
+// 預期的形式是 ${{ (條件 && 條件 ...) && '<合格的 group>' || format('<合格的 group>-skipped-{0}', github.run_id) }} (括號可有可無，
+// 空白與換行不拘)：以最外層的 || 分成「合格時」與「不合格時」兩段，合格時那段最後的 && 之後必須是 qualifiedGroup (帶單引號的字面值，
+// 例如 'backend-cd' 或 'backend-go-cd')，不合格時那段必須是帶 github.run_id 的 format(...)，而且不能再用 qualifiedGroup。
+// 運算式的形式根本不對而無法拆開時，clauses 是 nil。Backend CD 與 Backend Go CD 都以這個函式檢查，兩邊只差合格的 group 名稱。
+func cdGroupClauses(expression, qualifiedGroup string) (clauses []string, problems []string) {
 	body := strings.TrimSpace(expression)
 	body, wrapped := strings.CutPrefix(body, "${{")
 	body, wrappedEnd := strings.CutSuffix(body, "}}")
@@ -546,16 +552,16 @@ func backendCDGroupClauses(expression string) (clauses []string, problems []stri
 
 	parts := strings.Split(body, " || ")
 	if len(parts) != 2 {
-		return nil, []string{fmt.Sprintf("concurrency.group 必須是「合格條件 && 'backend-cd' || 不合格時的 group」，以一個 || 分成兩段 (合格條件裡不能有 ||)，實際是 %q", body)}
+		return nil, []string{fmt.Sprintf("concurrency.group 必須是「合格條件 && %s || 不合格時的 group」，以一個 || 分成兩段 (合格條件裡不能有 ||)，實際是 %q", qualifiedGroup, body)}
 	}
 	qualified, skipped := parts[0], parts[1]
 	split := strings.LastIndex(qualified, " && ")
 	if split < 0 {
-		return nil, []string{fmt.Sprintf("concurrency.group 的合格那一段必須是「合格條件 && 'backend-cd'」，實際是 %q", qualified)}
+		return nil, []string{fmt.Sprintf("concurrency.group 的合格那一段必須是「合格條件 && %s」，實際是 %q", qualifiedGroup, qualified)}
 	}
-	condition, qualifiedGroup := qualified[:split], qualified[split+len(" && "):]
-	if qualifiedGroup != backendCDQualifiedGroup {
-		problems = append(problems, fmt.Sprintf("符合來源條件的 run 必須使用字面值 %s 當 group，實際是 %q", backendCDQualifiedGroup, qualifiedGroup))
+	condition, group := qualified[:split], qualified[split+len(" && "):]
+	if group != qualifiedGroup {
+		problems = append(problems, fmt.Sprintf("符合來源條件的 run 必須使用字面值 %s 當 group，實際是 %q", qualifiedGroup, group))
 	}
 	if strings.HasPrefix(condition, "(") && strings.HasSuffix(condition, ")") {
 		condition = condition[1 : len(condition)-1]
@@ -563,16 +569,22 @@ func backendCDGroupClauses(expression string) (clauses []string, problems []stri
 	if !strings.HasPrefix(skipped, backendCDSkippedGroupFormat) || !strings.Contains(skipped, "github.run_id") {
 		problems = append(problems, fmt.Sprintf("不符合來源條件的 run 必須使用帶 github.run_id 的 format(...) 當 group，才會各自一組、不取代任何 run，實際是 %q", skipped))
 	}
-	if strings.Contains(skipped, backendCDQualifiedGroup) {
-		problems = append(problems, fmt.Sprintf("不符合來源條件的 run 不能使用 %s：它們會進入合法部署的 group 並取代等待中的部署，實際是 %q", backendCDQualifiedGroup, skipped))
+	if strings.Contains(skipped, qualifiedGroup) {
+		problems = append(problems, fmt.Sprintf("不符合來源條件的 run 不能使用 %s：它們會進入合法部署的 group 並取代等待中的部署，實際是 %q", qualifiedGroup, skipped))
 	}
 	return conditionClauses(condition), problems
 }
 
-// backendCDGroupProblems 檢查 concurrency.group 的運算式 (形式見 backendCDGroupClauses)，
+// backendCDGroupProblems 檢查 Backend CD 的 concurrency.group 的運算式 (形式見 cdGroupClauses)，
 // 並確認合格條件切出的條件，和 want 是同一組 (順序可以不同)；回傳所有不符規定的地方，空清單代表全部符合。
 func backendCDGroupProblems(expression string, want []string) []string {
-	clauses, problems := backendCDGroupClauses(expression)
+	return cdGroupProblems(expression, backendCDQualifiedGroup, want)
+}
+
+// cdGroupProblems 檢查 CD 呼叫端的 concurrency.group 的運算式 (形式見 cdGroupClauses，合格的 group 是 qualifiedGroup)，
+// 並確認合格條件切出的條件，和 want 是同一組 (順序可以不同)；回傳所有不符規定的地方，空清單代表全部符合。
+func cdGroupProblems(expression, qualifiedGroup string, want []string) []string {
+	clauses, problems := cdGroupClauses(expression, qualifiedGroup)
 	if clauses != nil && !slices.Equal(slices.Sorted(slices.Values(clauses)), slices.Sorted(slices.Values(want))) {
 		problems = append(problems, fmt.Sprintf("concurrency.group 的合格條件必須是 %q (順序不拘)，實際是 %q", want, clauses))
 	}
