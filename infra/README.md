@@ -197,7 +197,12 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 
 本機有兩個 IAM user，各自限定範圍。兩者都是長期金鑰，只在需要時使用；金鑰只存在自己電腦的 AWS profile 裡，不進 repo。
 
-`naver-prod-deployer` 的 access key 平時是停用狀態（2026-12-03 起），要操作正式環境或帳戶基礎 stack 時，再由帳戶擁有者暫時啟用。帳戶擁有者的 root access key 只存在本機的 `default` profile，不放進任何 CI 或 repo；AWS 建議盡量不要使用 root access key，root 操作可以改在主控台以 MFA 進行。
+`naver-prod-deployer` 的 access key 平時是停用狀態（2026-12-03 起），要操作正式環境或帳戶基礎 stack 時，再由帳戶擁有者暫時啟用。**過渡狀態：帳戶擁有者目前仍以本機 `default` profile 的 root access key 執行 root 才能做的操作**（例如更新兩個 deployer 的政策、啟用或停用金鑰）。root 金鑰無法用 IAM 政策或權限邊界限縮，一旦外洩影響整個帳戶，所以這不是長期做法。後續變更（與「改用專案專屬標籤鍵」同一個基礎設施變更）會：
+
+1. 改用 IAM Identity Center，或建立一個要求 MFA 的管理用 IAM 角色，承接這些操作。
+2. 確認新身分可用後，刪除 root access key；之後 root 才能做的事只在主控台以 MFA 進行。
+
+在那之前，root 金鑰只放在本機的 `default` profile，不放進任何 CI、repo 或 GitHub secret。
 
 | 身分 | 用途 | 範圍 | 使用規則 |
 | --- | --- | --- | --- |
@@ -925,6 +930,6 @@ Python 函式會以非同步方式呼叫自己來跑背景工作。兩個環境�
 
 - `apps/backend/scripts/deploy-image.sh`、`apps/backend/scripts/update-function.sh`、`apps/backend/scripts/setup-aws-resources.sh` 與 `apps/backend/Makefile` 的部署目標（`make deploy` 等）：以本機金鑰建映像、推 ECR、覆寫 Lambda 設定、建立 S3 與 IAM。正式部署改由 Backend CD 經 CloudFormation 完成，函式設定與權限以模板為唯一來源。
 - 測試環境專用的舊模板（`infra/test-photo-resources.yaml`、`infra/test-api-gateway.yaml`）：測試與正式現在共用 `photo-resources.yaml` 與 `api-gateway.yaml`，由 Deploy Test workflow 部署；stack 名稱 `test-photo-resources` 與 `test-api-gateway` 沿用。
-- Backend CD 原本的長期金鑰、`aws lambda update-function-code`、`update-function-configuration` 與「Update IAM policy」步驟，以及對應的 repository secrets（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_LAMBDA_FUNCTION_NAME`、`S3_BUCKET_NAME`、`AWS_ECR_REPOSITORY_URI`、`AWS_REGION`）：CD 不再讀取它們，這些 secrets 已於 2026-12-03 刪除。舊 CD 用的其實是 root 的 access key（帳戶內沒有另外的 CI 專用金鑰），因為它曾存放在 GitHub secret，已同時輪替：舊的 root 金鑰設為停用，本機改用新的 root 金鑰。
+- Backend CD 原本的長期金鑰、`aws lambda update-function-code`、`update-function-configuration` 與「Update IAM policy」步驟，以及對應的 repository secrets（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_LAMBDA_FUNCTION_NAME`、`S3_BUCKET_NAME`、`AWS_ECR_REPOSITORY_URI`、`AWS_REGION`）：CD 不再讀取它們，這些 secrets 已於 2026-12-03 刪除。舊 CD 用的其實是 root 的 access key（帳戶內沒有另外的 CI 專用金鑰），因為它曾存放在 GitHub secret，視為已外洩並輪替：本機改用新的 root 金鑰；以 CloudTrail 確認舊金鑰最近的使用都是本專案預期的呼叫後，舊金鑰與輪替前的 credentials 備份檔已於 2026-12-03 刪除。
 
 `apps/backend/scripts/manage_whats_new.py` 保留，用於管理 `whatsnew/` 的內容，改用暫時啟用的 `naver-prod-deployer`，細節見 [`apps/backend/README.md`](../apps/backend/README.md)。

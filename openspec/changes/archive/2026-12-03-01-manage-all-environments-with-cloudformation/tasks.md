@@ -299,3 +299,12 @@
   - design 的刪除政策改寫為與最終模板一致：最終模板一律 `RetainExceptOnCreate`；`Retain` 只用於匯入用的過渡 commit 與 ECR repository。
   - `TestAPIGatewayDeletionPolicyClassification` 補上「Keep production data when a stack is deleted」的標註。
 - 另外兩項建議留待之後處理：重複的輔助函式另開 change，Web CD 改為 job 層級權限屬於範圍外。
+
+### PR #42 審查的處理（2026-12-03，封存後補記）
+
+- PR #42（6.2 紀錄與封存）CI 全部通過；LKAIKit 審查為 🟡，有 3 則留言。
+- `infra/README.md` 原本把本機長期使用 root access key 寫得像常態：改為「過渡狀態」，說明 root 金鑰無法以政策限縮；並寫明後續變更（與改用專案專屬標籤鍵同一個基礎設施變更）會先改用 IAM Identity Center 或要求 MFA 的管理角色，確認可用後再刪除 root access key。
+- 曾放進 GitHub secret 的舊 root 金鑰 …OO7K 原本只停用、沒有刪除，輪替前的備份檔也還留著它的明文：
+  - 使用者同意後，以 root 唯讀查詢 CloudTrail（`ap-northeast-1` 與 `us-east-1`，每區最近 50 筆，涵蓋 11-26 至 12-03）。舊金鑰的使用都是本機 AWS CLI 的預期操作（建立兩個 deployer 與其政策、輪替金鑰、政策版本、Lambda 查詢與更新等），以及舊 CD 在 GitHub Actions 的 `GetCallerIdentity` 與 ECR `GetAuthorizationToken`，沒有不明用戶端或非預期的服務。
+  - 刪除舊金鑰 …OO7K 與 `~/.aws/credentials` 的輪替前備份檔。root 現在只剩新金鑰 …2ENN，本機 `default` profile 正常。README 已記錄刪除日期。
+- 封存時，`backend-ai-photo-parser` 主規格中「Test extraction infrastructure can be provisioned independently」的追蹤區塊被整份換成 01 的清單，Go 讀取 secret 的實作與測試（`secret.go`、`secret_test.go`、`main.go`、`worker.go` 等）失去出處。改為合併封存前（`add-go-agent-photo-parser`）與 01 的清單：`code` 104 個、`tests` 43 個，`source` 同時列出兩個 change。`spectra validate --specs` 的 15 份主規格全部通過。
