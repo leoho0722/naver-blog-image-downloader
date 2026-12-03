@@ -64,6 +64,24 @@ const (
 	otherAPIID = "zzzzzzzzzz"
 )
 
+// 模擬請求用的 Go 解析器資源名稱：資源名稱由 stack 名稱組成，正式的 stack 是 prod-ai-parser，測試的 stack 是 test-ai-parser。
+const (
+	// prodAiParserFunctionName 是正式 Go 函式的名稱。
+	prodAiParserFunctionName = "prod-ai-parser-go-photo-parser"
+	// prodAiParserRoleName 是正式 Go 函式執行角色的名稱。
+	prodAiParserRoleName = "prod-ai-parser-go-photo-parser-role"
+	// prodAiParserLogGroupName 是正式 Go 函式的日誌群組名稱。
+	prodAiParserLogGroupName = "/aws/lambda/" + prodAiParserFunctionName
+	// testAiParserFunctionName 是測試 Go 函式的名稱。
+	testAiParserFunctionName = "test-ai-parser-go-photo-parser"
+	// testAiParserRoleName 是測試 Go 函式執行角色的名稱。
+	testAiParserRoleName = "test-ai-parser-go-photo-parser-role"
+	// testAiParserLogGroupName 是測試 Go 函式的日誌群組名稱。
+	testAiParserLogGroupName = "/aws/lambda/" + testAiParserFunctionName
+	// prodAiParserPrefix 是正式執行角色管理 Go 資源時用的名稱前綴 (不含結尾的萬用字元)。
+	prodAiParserPrefix = "prod-ai-parser-"
+)
+
 // administratorPolicyArn 是 AWS 受管政策 AdministratorAccess 的 ARN，用來模擬「附加過大的政策」。
 var administratorPolicyArn = makeArn("iam", "", "aws", "policy/AdministratorAccess")
 
@@ -101,7 +119,7 @@ func allowOnly(statements []statement) []statement {
 	return allows
 }
 
-// TestTemplateDefinesExactlyTheExpectedResources 確認模板剛好有八個預期的資源 (四個角色、一個權限邊界、三個 ECR repository)，
+// TestTemplateDefinesExactlyTheExpectedResources 確認模板剛好有九個預期的資源 (四個角色、一個權限邊界、四個 ECR repository)，
 // 沒有多出沒有分類、沒有檢查過權限的資源。
 func TestTemplateDefinesExactlyTheExpectedResources(t *testing.T) {
 	b := loadBootstrap(t)
@@ -112,6 +130,7 @@ func TestTemplateDefinesExactlyTheExpectedResources(t *testing.T) {
 		testExecutionRoleID:       "AWS::IAM::Role",
 		permissionsBoundaryID:     "AWS::IAM::ManagedPolicy",
 		prodEcrRepositoryID:       "AWS::ECR::Repository",
+		prodGoEcrRepositoryID:     "AWS::ECR::Repository",
 		testGoEcrRepositoryID:     "AWS::ECR::Repository",
 		testPythonEcrRepositoryID: "AWS::ECR::Repository",
 	}
@@ -135,12 +154,13 @@ func TestTemplateDefinesExactlyTheExpectedResources(t *testing.T) {
 // spectra-scenario: infrastructure-environments / Keep account resources when the account stack is deleted
 //
 // TestKeepAccountResourcesWhenAccountStackIsDeleted 檢查刪除政策分類表：三個 ECR repository (匯入的資源) 是 Retain，
-// 角色與權限邊界 (本 stack 新建的資源) 是 RetainExceptOnCreate，所有資源的 UpdateReplacePolicy 都是 Retain；
-// 因此刪除 stack 或替換資源時，角色、邊界、repository 與其中的映像都還在。
+// 角色、權限邊界與正式 Go 的 ECR repository (本 stack 新建的資源) 是 RetainExceptOnCreate，所有資源的 UpdateReplacePolicy 都是 Retain；
+// 因此刪除 stack 或替換資源時，角色、邊界、repository 與其中的映像都還在 (新建的資源只有「建立當次失敗回滾」才會被刪除)。
 func TestKeepAccountResourcesWhenAccountStackIsDeleted(t *testing.T) {
 	b := loadBootstrap(t)
 	want := map[string]string{
 		prodEcrRepositoryID:       "Retain",
+		prodGoEcrRepositoryID:     "RetainExceptOnCreate",
 		testGoEcrRepositoryID:     "Retain",
 		testPythonEcrRepositoryID: "Retain",
 		prodDeployRoleID:          "RetainExceptOnCreate",
@@ -163,7 +183,7 @@ func TestKeepAccountResourcesWhenAccountStackIsDeleted(t *testing.T) {
 			t.Errorf("資源 %s 的 UpdateReplacePolicy 應該是 Retain (替換資源時不能刪掉舊的)，實際是 %q", logicalID, resource.UpdateReplacePolicy)
 		}
 	}
-	for _, logicalID := range []string{prodEcrRepositoryID, testGoEcrRepositoryID, testPythonEcrRepositoryID} {
+	for _, logicalID := range []string{prodEcrRepositoryID, prodGoEcrRepositoryID, testGoEcrRepositoryID, testPythonEcrRepositoryID} {
 		emptyOnDelete, found := contract.Lookup(b.resource(t, logicalID).Properties, "EmptyOnDelete")
 		if found && emptyOnDelete.Value != "false" {
 			t.Errorf("ECR repository %s 不能設定 EmptyOnDelete：刪除 stack 時它會連映像一起刪除", logicalID)
@@ -312,6 +332,7 @@ func testExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 	testPolicy := policyArn("/", testPolicyName)
 	goRepository := repositoryArn(b.param(t, "TestGoEcrRepositoryName"))
 	pythonRepository := repositoryArn(b.param(t, "TestPythonEcrRepositoryName"))
+	prodGoRepository := repositoryArn(b.param(t, "ProdGoEcrRepositoryName"))
 	deployProd := roleArn("/", "naver-deploy-prod")
 	deployTest := roleArn("/", "naver-deploy-test")
 	execProd := roleArn("/", "naver-cfn-exec-prod")
@@ -450,6 +471,14 @@ func testExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantExplicitDeny("寫入正式 bucket 的物件", "s3:PutObject", objectArn(prod.bucket, "whatsnew/a.json")),
 		wantExplicitDeny("修改正式日誌群組", "logs:PutRetentionPolicy", prod.logGroupArn()),
 
+		// 正式 Go 解析器 (prod-ai-parser-*)：測試角色的範圍只有 test- 開頭，本來就碰不到，沒有明確拒絕，由預設拒絕擋下。
+		wantImplicitDeny("更新正式 Go 函式", "lambda:UpdateFunctionCode", lambdaArn(prodAiParserFunctionName)),
+		wantImplicitDeny("替正式 Go 函式加權限", "lambda:AddPermission", lambdaArn(prodAiParserFunctionName)),
+		wantImplicitDeny("把正式 Go 角色交給 Lambda", "iam:PassRole", roleArn("/", prodAiParserRoleName), "iam:PassedToService", "lambda.amazonaws.com"),
+		wantImplicitDeny("改寫正式 Go 角色的內嵌政策 (帶邊界)", "iam:PutRolePolicy", roleArn("/", prodAiParserRoleName), "iam:PermissionsBoundary", boundary),
+		wantImplicitDeny("修改正式 Go 日誌群組", "logs:PutRetentionPolicy", logGroupArn(prodAiParserLogGroupName)),
+		wantImplicitDeny("拉取正式 Go 映像", "ecr:BatchGetImage", prodGoRepository),
+
 		// 明確拒絕修改部署角色、執行角色與權限邊界政策。
 		wantExplicitDeny("改寫正式部署角色", "iam:PutRolePolicy", deployProd),
 		wantExplicitDeny("改寫測試部署角色的信任政策", "iam:UpdateAssumeRolePolicy", deployTest),
@@ -587,10 +616,167 @@ func prodExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 // TestProductionExecutionRoleManagesOnlyParameterizedProductionResources 以政策模擬檢查正式執行角色：
 // 只能管理以參數傳入的正式函式、Lambda 角色、兩個受管政策、bucket 本身 (不含物件)、日誌群組與正式 API ID 底下的資源，
 // 附加的政策只能是那兩個受管政策，不涵蓋測試資源與帳戶內其他專案的資源，也沒有權限邊界相關的動作。
+// 正式 Go 解析器以名稱前綴限定的範圍由 TestProductionExecutionRoleManagesGoParserByPrefix 檢查。
 func TestProductionExecutionRoleManagesOnlyParameterizedProductionResources(t *testing.T) {
 	b := loadBootstrap(t)
 	statements := b.inlineStatements(t, prodExecutionRoleID)
 	runAccessCases(t, statements, prodExecutionCases(t, b))
+}
+
+// prodAiParserCases 列出正式執行角色對正式 Go 解析器 (stack prod-ai-parser) 的模擬請求：
+// 函式、執行角色與日誌群組只涵蓋名稱以 prod-ai-parser- 開頭的資源，其他前綴 (測試、其他正式 stack、其他專案) 一律預設拒絕。
+func prodAiParserCases(t *testing.T, b *bootstrap) []accessCase {
+	t.Helper()
+	prod := b.prod(t)
+	goFunction := lambdaArn(prodAiParserFunctionName)
+	goRole := roleArn("/", prodAiParserRoleName)
+	goLogGroup := logGroupArn(prodAiParserLogGroupName)
+	boundary := b.ref(t, permissionsBoundaryID)
+	prodGoRepository := repositoryArn(b.param(t, "ProdGoEcrRepositoryName"))
+	testGoRepository := repositoryArn(b.param(t, "TestGoEcrRepositoryName"))
+	lambdaOnly := "lambda.amazonaws.com"
+
+	return []accessCase{
+		// Go 函式：建立、更新、權限 (prod-api-gateway 的 AI 路由會對它加上或移除呼叫權限)、讀取與建立失敗時的回滾刪除。
+		wantAllowed("建立正式 Go 函式", "lambda:CreateFunction", goFunction),
+		wantAllowed("更新正式 Go 函式的程式碼", "lambda:UpdateFunctionCode", goFunction),
+		wantAllowed("更新正式 Go 函式的設定", "lambda:UpdateFunctionConfiguration", goFunction),
+		wantAllowed("更新帶版本的正式 Go 函式", "lambda:UpdateFunctionConfiguration", lambdaArn(prodAiParserFunctionName+":1")),
+		wantAllowed("替正式 Go 函式加上 API Gateway 呼叫權限", "lambda:AddPermission", goFunction),
+		wantAllowed("移除正式 Go 函式的 API Gateway 呼叫權限", "lambda:RemovePermission", goFunction),
+		wantAllowed("讀取正式 Go 函式的資源政策", "lambda:GetPolicy", goFunction),
+		wantAllowed("替正式 Go 函式加標籤", "lambda:TagResource", goFunction),
+		wantAllowed("刪除正式 Go 函式", "lambda:DeleteFunction", goFunction),
+		wantImplicitDeny("呼叫正式 Go 函式", "lambda:InvokeFunction", goFunction),
+		wantImplicitDeny("替正式 Go 函式建立 Function URL", "lambda:CreateFunctionUrlConfig", goFunction),
+		wantImplicitDeny("更新測試 Go 函式", "lambda:UpdateFunctionCode", lambdaArn(testAiParserFunctionName)),
+		wantImplicitDeny("更新名稱只到 prod-ai-parser 沒有後面連字號的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-ai-parser")),
+		wantImplicitDeny("更新名稱像前綴但多了字元的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-ai-parserx-go-photo-parser")),
+		wantImplicitDeny("更新其他前綴的正式函式", "lambda:UpdateFunctionCode", lambdaArn("production-ai-parser-go-photo-parser")),
+		wantImplicitDeny("更新其他正式 stack 的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-photo-resources-python-photo-parser")),
+		wantImplicitDeny("更新其他專案的函式", "lambda:UpdateFunctionCode", lambdaArn(otherFunctionName)),
+
+		// Go 執行角色：建立、信任政策、內嵌政策與讀取，交給 Lambda 要帶 iam:PassedToService；沒有受管政策與權限邊界的動作。
+		wantAllowed("建立正式 Go 執行角色", "iam:CreateRole", goRole),
+		wantAllowed("改寫正式 Go 執行角色的信任政策", "iam:UpdateAssumeRolePolicy", goRole),
+		wantAllowed("改寫正式 Go 執行角色的內嵌政策", "iam:PutRolePolicy", goRole),
+		wantAllowed("刪除正式 Go 執行角色的內嵌政策", "iam:DeleteRolePolicy", goRole),
+		wantAllowed("替正式 Go 執行角色加標籤", "iam:TagRole", goRole),
+		wantAllowed("刪除正式 Go 執行角色", "iam:DeleteRole", goRole),
+		wantAllowed("把正式 Go 執行角色交給 Lambda", "iam:PassRole", goRole, "iam:PassedToService", lambdaOnly),
+		wantImplicitDeny("把正式 Go 執行角色交給 EC2", "iam:PassRole", goRole, "iam:PassedToService", "ec2.amazonaws.com"),
+		wantImplicitDeny("交出正式 Go 執行角色但沒有指定服務", "iam:PassRole", goRole),
+		wantImplicitDeny("替正式 Go 執行角色附加 AdministratorAccess", "iam:AttachRolePolicy", goRole, "iam:PolicyARN", administratorPolicyArn),
+		wantImplicitDeny("卸除正式 Go 執行角色的受管政策", "iam:DetachRolePolicy", goRole, "iam:PolicyARN", administratorPolicyArn),
+		wantImplicitDeny("替正式 Go 執行角色設定權限邊界", "iam:PutRolePermissionsBoundary", goRole, "iam:PermissionsBoundary", boundary),
+		wantImplicitDeny("改寫測試 Go 執行角色的內嵌政策", "iam:PutRolePolicy", roleArn("/", testAiParserRoleName)),
+		wantImplicitDeny("把測試 Go 執行角色交給 Lambda", "iam:PassRole", roleArn("/", testAiParserRoleName), "iam:PassedToService", lambdaOnly),
+		wantImplicitDeny("改寫其他專案的角色", "iam:PutRolePolicy", roleArn("/", otherRoleName)),
+		wantImplicitDeny("把其他專案的角色交給 Lambda", "iam:PassRole", roleArn("/", otherRoleName), "iam:PassedToService", lambdaOnly),
+		wantImplicitDeny("改寫帶路徑的同名前綴角色", "iam:PutRolePolicy", roleArn("/service-role/", prodAiParserRoleName)),
+
+		// Go 日誌群組：建立、保留天數、標籤與資料保護政策，帶 :* 的日誌群組 ARN 也涵蓋；執行角色本身不寫日誌串流。
+		wantAllowed("建立正式 Go 日誌群組", "logs:CreateLogGroup", goLogGroup),
+		wantAllowed("建立正式 Go 日誌群組 (帶 :* 的 ARN)", "logs:CreateLogGroup", logGroupArn(prodAiParserLogGroupName+":*")),
+		wantAllowed("設定正式 Go 日誌群組的保留天數", "logs:PutRetentionPolicy", goLogGroup),
+		wantAllowed("刪除正式 Go 日誌群組", "logs:DeleteLogGroup", goLogGroup),
+		wantAllowed("替正式 Go 日誌群組加標籤", "logs:TagResource", goLogGroup),
+		wantImplicitDeny("寫入正式 Go 日誌串流", "logs:PutLogEvents", logGroupArn(prodAiParserLogGroupName+":log-stream:s1")),
+		wantImplicitDeny("修改測試 Go 日誌群組", "logs:PutRetentionPolicy", logGroupArn(testAiParserLogGroupName)),
+		wantImplicitDeny("修改其他專案的日誌群組", "logs:PutRetentionPolicy", logGroupArn(otherLogGroupName)),
+		wantImplicitDeny("修改其他前綴的日誌群組", "logs:PutRetentionPolicy", logGroupArn("/aws/lambda/production-ai-parser-go-photo-parser")),
+
+		// Go 映像：只能拉取正式 Go repository，不能推送或改它的 policy，也拿不到測試 repository 的映像。
+		wantAllowed("拉取正式 Go 映像", "ecr:BatchGetImage", prodGoRepository),
+		wantAllowed("拉取正式 Go 映像的 layer", "ecr:GetDownloadUrlForLayer", prodGoRepository),
+		wantImplicitDeny("推送正式 Go 映像", "ecr:PutImage", prodGoRepository),
+		wantImplicitDeny("改寫正式 Go repository 的 policy", "ecr:SetRepositoryPolicy", prodGoRepository),
+		wantImplicitDeny("拉取測試 Go 映像", "ecr:BatchGetImage", testGoRepository),
+
+		// 既有的 Python 資源仍照原樣被允許 (沒有因為加入 Go 範圍而改變)。
+		wantAllowed("更新正式 Python 函式的程式碼", "lambda:UpdateFunctionCode", prod.functionArn()),
+		wantAllowed("把正式 Python Lambda 角色交給 Lambda", "iam:PassRole", prod.roleArn(), "iam:PassedToService", lambdaOnly),
+		wantAllowed("設定正式 Python 日誌群組的保留天數", "logs:PutRetentionPolicy", prod.logGroupArn()),
+	}
+}
+
+// TestProductionExecutionRoleManagesGoParserByPrefix 以政策模擬檢查正式執行角色對正式 Go 解析器的範圍：
+// 可管理名稱以 prod-ai-parser- 開頭的 Lambda 函式 (含 AddPermission 與 RemovePermission)、執行角色 (含內嵌政策與交給 Lambda)
+// 與 /aws/lambda/prod-ai-parser-* 日誌群組，可拉取正式 Go 映像；
+// 不涵蓋測試前綴、其他前綴與其他專案的資源，沒有 Function URL、受管政策、權限邊界與呼叫函式的動作。
+func TestProductionExecutionRoleManagesGoParserByPrefix(t *testing.T) {
+	b := loadBootstrap(t)
+	statements := b.inlineStatements(t, prodExecutionRoleID)
+	runAccessCases(t, statements, prodAiParserCases(t, b))
+}
+
+// TestProductionExecutionRoleUsesPrefixWildcardsOnlyForGoParser 以結構檢查固定正式執行角色的萬用字元範圍：
+// 含 prod-ai-parser 的資源樣式剛好是函式、函式帶版本、角色、日誌群組與日誌群組帶串流這五種以 prod-ai-parser- 為前綴的樣式 (不能放寬成更短的前綴)；
+// 既有的 Python 資源仍逐一列名，不用萬用字元，只有帶版本或別名與日誌串流的 :* 結尾，以及 ListLogGroupsAndPolicies 的 * 例外 (API Gateway 由 API ID 限定)；
+// 涵蓋 Go 資源的 Allow 不含 Function URL、附加或卸除政策、權限邊界與呼叫函式的動作。
+func TestProductionExecutionRoleUsesPrefixWildcardsOnlyForGoParser(t *testing.T) {
+	b := loadBootstrap(t)
+	forbiddenForGo := []string{"FunctionUrl", "AttachRolePolicy", "DetachRolePolicy", "PermissionsBoundary", "InvokeFunction"}
+
+	var gotGo []string
+	for _, allow := range allowOnly(b.inlineStatements(t, prodExecutionRoleID)) {
+		touchesGo := false
+		for _, resource := range allow.Resources {
+			switch {
+			case strings.Contains(resource, "prod-ai-parser"):
+				touchesGo = true
+				if !slices.Contains(gotGo, resource) {
+					gotGo = append(gotGo, resource)
+				}
+			case resource == "*":
+				if allow.Sid != "ListLogGroupsAndPolicies" {
+					t.Errorf("statement %s 的資源是 *：只有 ListLogGroupsAndPolicies (列表動作不支援資源層級限定) 可以用", allow.Sid)
+				}
+			case strings.Contains(resource, ":apigateway:"):
+				// API Gateway 的範圍由參數傳入的 API ID 限定，樣式由其他案例檢查。
+			case strings.Contains(resource, "*"):
+				if !strings.HasSuffix(resource, ":*") || strings.Contains(strings.TrimSuffix(resource, ":*"), "*") {
+					t.Errorf("statement %s 的資源 %s 使用了萬用字元：既有的 Python 資源必須逐一列名，只有帶版本、別名與日誌串流的 :* 結尾可以例外", allow.Sid, resource)
+				}
+			}
+		}
+		if !touchesGo {
+			continue
+		}
+		for _, action := range allow.Actions {
+			for _, forbidden := range forbiddenForGo {
+				if strings.Contains(action, forbidden) {
+					t.Errorf("statement %s 涵蓋 Go 資源，卻允許了 %s：Go 範圍不含 Function URL、附加或卸除政策、權限邊界與呼叫函式的動作", allow.Sid, action)
+				}
+			}
+		}
+	}
+
+	wantGo := []string{
+		lambdaArn(prodAiParserPrefix + "*"),
+		lambdaArn(prodAiParserPrefix + "*:*"),
+		roleArn("/", prodAiParserPrefix+"*"),
+		logGroupArn("/aws/lambda/" + prodAiParserPrefix + "*"),
+		logGroupArn("/aws/lambda/" + prodAiParserPrefix + "*:*"),
+	}
+	if got, want := slices.Sorted(slices.Values(gotGo)), slices.Sorted(slices.Values(wantGo)); !slices.Equal(got, want) {
+		t.Errorf("正式執行角色涵蓋 Go 資源的樣式必須剛好是 %q，實際是 %q", want, got)
+	}
+}
+
+// TestProdGoEcrRepositoryHasItsOwnName 確認正式 Go 映像 repository 的名稱不是 test- 開頭，也不和另外三個 repository 重複
+// (名稱寫在參數檔，重複時匯入或建立會失敗，或兩個元件的映像混在同一個 repository)。
+func TestProdGoEcrRepositoryHasItsOwnName(t *testing.T) {
+	b := loadBootstrap(t)
+	name := b.param(t, "ProdGoEcrRepositoryName")
+	if strings.HasPrefix(name, "test-") {
+		t.Errorf("正式 Go repository 的名稱不能以 test- 開頭 (那是測試資源的前綴)")
+	}
+	for _, other := range []string{"ProdEcrRepositoryName", "TestGoEcrRepositoryName", "TestPythonEcrRepositoryName"} {
+		if name == b.param(t, other) {
+			t.Errorf("正式 Go repository 的名稱與參數 %s 重複", other)
+		}
+	}
 }
 
 // deployEnvironment 是一個環境的部署角色檢查範圍。
@@ -621,12 +807,12 @@ func deployEnvironments() []deployEnvironment {
 		{
 			name: "正式部署角色", roleID: prodDeployRoleID, stackPrefix: "prod", otherStackPrefix: "test", lookalikeStack: "production-photo-resources",
 			executionRoleID: prodExecutionRoleID, otherExecutionRoleID: testExecutionRoleID,
-			repositoryIDs: []string{prodEcrRepositoryID}, otherRepositoryIDs: []string{testGoEcrRepositoryID, testPythonEcrRepositoryID},
+			repositoryIDs: []string{prodEcrRepositoryID, prodGoEcrRepositoryID}, otherRepositoryIDs: []string{testGoEcrRepositoryID, testPythonEcrRepositoryID},
 		},
 		{
 			name: "測試部署角色", roleID: testDeployRoleID, stackPrefix: "test", otherStackPrefix: "prod", lookalikeStack: "testing-photo-resources",
 			executionRoleID: testExecutionRoleID, otherExecutionRoleID: prodExecutionRoleID,
-			repositoryIDs: []string{testGoEcrRepositoryID, testPythonEcrRepositoryID}, otherRepositoryIDs: []string{prodEcrRepositoryID},
+			repositoryIDs: []string{testGoEcrRepositoryID, testPythonEcrRepositoryID}, otherRepositoryIDs: []string{prodEcrRepositoryID, prodGoEcrRepositoryID},
 		},
 	}
 }
@@ -638,7 +824,7 @@ func deployCases(t *testing.T, b *bootstrap, env deployEnvironment) []accessCase
 	otherExecution := b.attribute(t, env.otherExecutionRoleID, "Arn")
 	var cases []accessCase
 
-	for _, suffix := range []string{"photo-resources", "api-gateway"} {
+	for _, suffix := range []string{"photo-resources", "ai-parser", "api-gateway"} {
 		stack := stackArn(env.stackPrefix + "-" + suffix)
 		cases = append(cases,
 			wantAllowed("建立 "+env.stackPrefix+"-"+suffix+" 的變更集 (帶自己環境的執行角色)", "cloudformation:CreateChangeSet", stack, "cloudformation:RoleArn", ownExecution),
@@ -738,7 +924,7 @@ func TestDeploymentRolesGrantOnlyDeploymentActions(t *testing.T) {
 // 因此部署角色刪不掉正式 stack，正式 stack 只能由先關閉 termination protection 的操作者刪除。
 func TestRolesCannotDeleteAnyStack(t *testing.T) {
 	b := loadBootstrap(t)
-	stacks := []string{"prod-photo-resources", "prod-api-gateway", "naver-account-bootstrap", "test-photo-resources", "test-ai-parser", "test-api-gateway"}
+	stacks := []string{"prod-photo-resources", "prod-ai-parser", "prod-api-gateway", "naver-account-bootstrap", "test-photo-resources", "test-ai-parser", "test-api-gateway"}
 	for _, roleID := range []string{prodDeployRoleID, testDeployRoleID, prodExecutionRoleID, testExecutionRoleID} {
 		statements := b.inlineStatements(t, roleID)
 		for _, stack := range stacks {
@@ -771,6 +957,7 @@ func TestExecutionRolesHaveReadAccessForCloudFormation(t *testing.T) {
 	testPolicy := policyArn("/", testPolicyName)
 	goRepository := repositoryArn(b.param(t, "TestGoEcrRepositoryName"))
 	prodRepository := repositoryArn(prod.repository)
+	prodGoRepository := repositoryArn(b.param(t, "ProdGoEcrRepositoryName"))
 
 	t.Run("正式執行角色", func(t *testing.T) {
 		runAccessCases(t, b.inlineStatements(t, prodExecutionRoleID), []accessCase{
@@ -795,6 +982,21 @@ func TestExecutionRolesHaveReadAccessForCloudFormation(t *testing.T) {
 			wantAllowed("讀取正式 API 的路由", "apigateway:GET", prod.api("/routes")),
 			wantAllowed("拉取正式映像", "ecr:BatchGetImage", prodRepository),
 			wantImplicitDeny("推送正式映像", "ecr:InitiateLayerUpload", prodRepository),
+
+			// 正式 Go 解析器 (prod-ai-parser-*) 的讀取：CloudFormation 的 Lambda、IAM 與日誌群組讀取處理程序，以及拉取 Go 映像。
+			wantAllowed("讀取正式 Go 函式", "lambda:GetFunction", lambdaArn(prodAiParserFunctionName)),
+			wantAllowed("讀取正式 Go 函式的資源政策", "lambda:GetPolicy", lambdaArn(prodAiParserFunctionName)),
+			wantAllowed("列出正式 Go 函式的標籤", "lambda:ListTags", lambdaArn(prodAiParserFunctionName)),
+			wantAllowed("讀取正式 Go 角色", "iam:GetRole", roleArn("/", prodAiParserRoleName)),
+			wantAllowed("列出正式 Go 角色的內嵌政策", "iam:ListRolePolicies", roleArn("/", prodAiParserRoleName)),
+			wantAllowed("讀取正式 Go 角色的內嵌政策", "iam:GetRolePolicy", roleArn("/", prodAiParserRoleName)),
+			wantAllowed("列出正式 Go 角色附加的政策", "iam:ListAttachedRolePolicies", roleArn("/", prodAiParserRoleName)),
+			wantAllowed("列出正式 Go 日誌群組的標籤", "logs:ListTagsForResource", logGroupArn(prodAiParserLogGroupName)),
+			wantAllowed("讀取正式 Go 日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", logGroupArn(prodAiParserLogGroupName)),
+			wantAllowed("拉取正式 Go 映像", "ecr:BatchGetImage", prodGoRepository),
+			wantImplicitDeny("推送正式 Go 映像", "ecr:InitiateLayerUpload", prodGoRepository),
+			wantImplicitDeny("讀取測試 Go 函式", "lambda:GetFunction", lambdaArn(testAiParserFunctionName)),
+			wantImplicitDeny("讀取測試 Go 角色", "iam:GetRole", roleArn("/", testAiParserRoleName)),
 		})
 	})
 	t.Run("測試執行角色", func(t *testing.T) {
@@ -939,6 +1141,8 @@ type repositoryExpectation struct {
 	mutability string
 	// scanOnPush 是推送時是否掃描，寫成 true 或 false。
 	scanOnPush string
+	// policyVersion 是 repository policy 的 Version：匯入的 repository 照盤點是 2008-10-17，新建的正式 Go repository 用目前的 2012-10-17。
+	policyVersion string
 }
 
 // lifecyclePolicy 是 ECR 生命週期政策 JSON 的結構。
@@ -981,15 +1185,17 @@ type lifecycleAction struct {
 	Type string `json:"type"`
 }
 
-// TestEcrRepositoriesMatchInventory 檢查三個 ECR repository 等於 prod-inventory.md 的盤點結果
+// TestEcrRepositoriesMatchInventory 檢查三個匯入的 ECR repository 等於 prod-inventory.md 的盤點結果
 // (名稱來自參數、標籤可變性、掃描、加密與 Lambda 自動產生的 repository policy)，
-// 生命週期只保留最近 10 個映像：規則不依標籤篩選，所以正式的 <版號>-<commit> 與測試的 <commit>-<run_id>-<attempt> 標籤都適用。
+// 新建的正式 Go repository 比照測試 Go repository (標籤不可變、推送時掃描、同樣的 policy 與加密)，只有 policy 的 Version 用目前的 2012-10-17；
+// 四個 repository 的生命週期都只保留最近 10 個映像：規則不依標籤篩選，所以正式的 <版號>-<commit> 與測試的 <commit>-<run_id>-<attempt> 標籤都適用。
 func TestEcrRepositoriesMatchInventory(t *testing.T) {
 	b := loadBootstrap(t)
 	expectations := []repositoryExpectation{
-		{logicalID: prodEcrRepositoryID, nameParameter: "ProdEcrRepositoryName", mutability: "MUTABLE", scanOnPush: "false"},
-		{logicalID: testGoEcrRepositoryID, nameParameter: "TestGoEcrRepositoryName", mutability: "IMMUTABLE", scanOnPush: "true"},
-		{logicalID: testPythonEcrRepositoryID, nameParameter: "TestPythonEcrRepositoryName", mutability: "IMMUTABLE", scanOnPush: "true"},
+		{logicalID: prodEcrRepositoryID, nameParameter: "ProdEcrRepositoryName", mutability: "MUTABLE", scanOnPush: "false", policyVersion: "2008-10-17"},
+		{logicalID: prodGoEcrRepositoryID, nameParameter: "ProdGoEcrRepositoryName", mutability: "IMMUTABLE", scanOnPush: "true", policyVersion: "2012-10-17"},
+		{logicalID: testGoEcrRepositoryID, nameParameter: "TestGoEcrRepositoryName", mutability: "IMMUTABLE", scanOnPush: "true", policyVersion: "2008-10-17"},
+		{logicalID: testPythonEcrRepositoryID, nameParameter: "TestPythonEcrRepositoryName", mutability: "IMMUTABLE", scanOnPush: "true", policyVersion: "2008-10-17"},
 	}
 	for _, want := range expectations {
 		t.Run(want.logicalID, func(t *testing.T) {
@@ -1017,8 +1223,8 @@ func TestEcrRepositoriesMatchInventory(t *testing.T) {
 			}
 
 			policyNode, _ := contract.Lookup(resource.Properties, "RepositoryPolicyText", "Version")
-			if policyNode == nil || policyNode.Value != "2008-10-17" {
-				t.Errorf("repository policy 的 Version 應該是 2008-10-17 (Lambda 自動產生的版本)")
+			if policyNode == nil || policyNode.Value != want.policyVersion {
+				t.Errorf("repository policy 的 Version 應該是 %s (匯入的 repository 是 Lambda 自動產生的 2008-10-17，新建的是 2012-10-17)", want.policyVersion)
 			}
 			statements := b.repositoryStatements(t, want.logicalID)
 			if len(statements) != 1 {
@@ -1074,7 +1280,7 @@ type expectedOutput struct {
 	attribute string
 }
 
-// TestOutputsExposeRolesAndRepositories 確認模板輸出四個角色的 ARN 與三個 ECR repository 的網址，輸出的值都是對應資源的 GetAtt。
+// TestOutputsExposeRolesAndRepositories 確認模板輸出四個角色的 ARN 與四個 ECR repository 的網址，輸出的值都是對應資源的 GetAtt。
 func TestOutputsExposeRolesAndRepositories(t *testing.T) {
 	b := loadBootstrap(t)
 	want := map[string]expectedOutput{
@@ -1083,6 +1289,7 @@ func TestOutputsExposeRolesAndRepositories(t *testing.T) {
 		"ProdExecutionRoleArn":       {logicalID: prodExecutionRoleID, attribute: "Arn"},
 		"TestExecutionRoleArn":       {logicalID: testExecutionRoleID, attribute: "Arn"},
 		"ProdEcrRepositoryUri":       {logicalID: prodEcrRepositoryID, attribute: "RepositoryUri"},
+		"ProdGoEcrRepositoryUri":     {logicalID: prodGoEcrRepositoryID, attribute: "RepositoryUri"},
 		"TestGoEcrRepositoryUri":     {logicalID: testGoEcrRepositoryID, attribute: "RepositoryUri"},
 		"TestPythonEcrRepositoryUri": {logicalID: testPythonEcrRepositoryID, attribute: "RepositoryUri"},
 	}
@@ -1211,6 +1418,7 @@ func TestParameterFileMatchesProductionInventory(t *testing.T) {
 		"ProdPythonBasicExecutionPolicyPath": "/service-role/",
 		"ProdPhotoBucketName":                "naver-blog-download-jobs",
 		"ProdEcrRepositoryName":              "naver-blog-image-downloader-lambda",
+		"ProdGoEcrRepositoryName":            "prod-go-agent-photo-parser",
 		"TestGoEcrRepositoryName":            "test-go-agent-photo-parser",
 		"TestPythonEcrRepositoryName":        "test-python-photo-parser",
 	}
@@ -1261,9 +1469,10 @@ func TestIamDescriptionsOnlyUseCharactersIamAccepts(t *testing.T) {
 }
 
 // TestLintIgnoresAreLimitedToKnownCases 確認以資源層級 Metadata 忽略 cfn-lint 規則的地方只有已知的幾處：
-// 三個 ECR repository 只能忽略 W2511 (repository policy 的 Version 是盤點到的舊版本 2008-10-17，匯入必須照實重現)，
+// 三個匯入的 ECR repository 只能忽略 W2511 (repository policy 的 Version 是盤點到的舊版本 2008-10-17，匯入必須照實重現)，
 // 兩個執行角色只能忽略 W3037 (cfn-lint 的動作清單沒有 apigateway:TagResource 與 apigateway:UntagResource，
-// 但 AWS 實際的授權錯誤使用這個動作名稱)；權限邊界已沒有 apigateway 動作，不再忽略 W3037，其他資源也不得忽略任何規則。
+// 但 AWS 實際的授權錯誤使用這個動作名稱)；新建的正式 Go repository 用 2012-10-17，不忽略任何規則；
+// 權限邊界已沒有 apigateway 動作，不再忽略 W3037，其他資源也不得忽略任何規則。
 func TestLintIgnoresAreLimitedToKnownCases(t *testing.T) {
 	b := loadBootstrap(t)
 	want := map[string][]string{
@@ -1279,7 +1488,7 @@ func TestLintIgnoresAreLimitedToKnownCases(t *testing.T) {
 		wantRules, listed := want[logicalID]
 		if !listed {
 			if found {
-				t.Errorf("資源 %s 不能忽略 cfn-lint 的規則：只有 ECR repository 與兩個執行角色有已知的理由可以忽略", logicalID)
+				t.Errorf("資源 %s 不能忽略 cfn-lint 的規則：只有三個匯入的 ECR repository 與兩個執行角色有已知的理由可以忽略", logicalID)
 			}
 			continue
 		}
@@ -1369,7 +1578,7 @@ func arnProblem(arn string) string {
 	return ""
 }
 
-// allStatements 收集模板裡所有政策的 statement：四個角色的信任政策與內嵌政策、權限邊界與三個 repository policy。
+// allStatements 收集模板裡所有政策的 statement：四個角色的信任政策與內嵌政策、權限邊界與四個 repository policy。
 func (b *bootstrap) allStatements(t *testing.T) []statement {
 	t.Helper()
 	var all []statement
@@ -1378,7 +1587,7 @@ func (b *bootstrap) allStatements(t *testing.T) []statement {
 		all = append(all, b.inlineStatements(t, roleID)...)
 	}
 	all = append(all, b.boundaryStatements(t)...)
-	for _, repositoryID := range []string{prodEcrRepositoryID, testGoEcrRepositoryID, testPythonEcrRepositoryID} {
+	for _, repositoryID := range []string{prodEcrRepositoryID, prodGoEcrRepositoryID, testGoEcrRepositoryID, testPythonEcrRepositoryID} {
 		all = append(all, b.repositoryStatements(t, repositoryID)...)
 	}
 	return all
