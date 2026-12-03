@@ -548,7 +548,8 @@ func TestDeployTestResolvesInputToCommitSHA(t *testing.T) {
 // 解析步驟只能使用 checkout 已經取得的遠端分支、tag 與 commit。
 var deployTestForbiddenResolveGit = []string{"fetch", "pull", "ls-remote"}
 
-// spectra-scenario: infrastructure-environments / Deploy a feature branch to the test environment
+// spectra-scenario: infrastructure-environments / Reject a commit that exists only on a fork
+//
 // TestDeployTestResolveRejectsCommitsOutsideRepoRefs 確認測試環境部署只接受本 repo 分支或 tag 上的 commit：
 // GitHub 允許用 SHA 抓取 fork 的 pull request 裡的 commit，若解析步驟以輸入向 GitHub 另外抓取，未經審查的 Go 程式就能被部署，
 // 成為能讀取測試用 Anthropic secret 的函式。所以這個測試確認三件事。

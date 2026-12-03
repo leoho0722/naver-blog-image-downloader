@@ -289,3 +289,13 @@
   - 使用者同意後刪除 6 個 repository secrets（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_LAMBDA_FUNCTION_NAME`、`S3_BUCKET_NAME`、`AWS_ECR_REPOSITORY_URI`、`AWS_REGION`）。
 - 完成條件：`aws iam list-access-keys` 顯示 …OO7K 與 …W5E3 都是 `Inactive`；`gh secret list` 只剩 `LKAI_ANTHROPIC_API_KEY`、`VITE_API_BASE_URL`、`VITE_API_STAGE`，`production`／`test` environment 各有 secret `AWS_ACCOUNT_ID` 與變數 `AWS_REGION`；`git grep -n -E 'AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY' -- .github/workflows` 沒有結果；`naver-prod-deployer` 的 profile 已無法通過驗證（`InvalidClientTokenId`）。
 - `infra/README.md`：刪除「停用長期金鑰之前的過渡期」一節；「已移除的舊流程」改為已完成的狀態並記錄 root 金鑰的輪替；「本機操作身分」補上 `naver-prod-deployer` 平時停用、root 金鑰只放本機。
+
+### 封存前的驗證（2026-12-03）
+
+- 封存前重跑 `/spectra-verify`：沒有 Critical；19 項任務全部完成，8 項需求都找得到實作；`infra/contract` 的 race 測試、`gofmt`、`go vet`，以及 `apps/backend-go` 的 `TestInfra*` 與 `actionlint` 都通過。
+- 依驗證結果修正三項警告與一項建議：
+  - `TestDeployTestResolveRejectsCommitsOutsideRepoRefs` 的情境標註改為「Reject a commit that exists only on a fork」。
+  - `backend-ai-photo-parser` 的 delta spec 原本寫「The model parameter SHALL …」，但模型已寫在模板，改為描述模板中的模型，審查譯本也重新寫入。
+  - design 的刪除政策改寫為與最終模板一致：最終模板一律 `RetainExceptOnCreate`；`Retain` 只用於匯入用的過渡 commit 與 ECR repository。
+  - `TestAPIGatewayDeletionPolicyClassification` 補上「Keep production data when a stack is deleted」的標註。
+- 另外兩項建議留待之後處理：重複的輔助函式另開 change，Web CD 改為 job 層級權限屬於範圍外。

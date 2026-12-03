@@ -102,7 +102,7 @@ API ID 與 stage 名稱只作為 `<環境>-api-gateway` 的 Outputs，不 export
 ### 資源的刪除政策與防誤刪
 
 依 2026-12-02 架構審查第 3 項，依資源性質分類，一致性測試檢查分類表：
-- **持有資料或對外識別的資源**（S3 bucket、HTTP API 與 stage、Lambda 函式、IAM 角色與受管政策、日誌群組、ECR repository）：匯入的資源 `DeletionPolicy: Retain`；本變更新建的資源 `DeletionPolicy: RetainExceptOnCreate`，建立失敗回滾時會被刪除、下次部署可以重建；兩者的 `UpdateReplacePolicy` 都是 `Retain`。
+- **持有資料或對外識別的資源**（S3 bucket、HTTP API 與 stage、Lambda 函式、IAM 角色與受管政策、日誌群組、ECR repository）：最終模板一律 `DeletionPolicy: RetainExceptOnCreate`：本變更新建的資源在建立失敗回滾時會被刪除、下次部署可以重建，對匯入的正式資源則等同 `Retain`（匯入不算建立）；`UpdateReplacePolicy` 都是 `Retain`。`DeletionPolicy: Retain` 只出現在匯入用的過渡 commit（匯入時每個資源都必須有刪除政策）與帳戶基礎 stack 的三個 ECR repository。
 - **可由模板重建的附屬資源**（Route、Integration、`AWS::Lambda::Permission`）：匯入時與其他資源一樣先設 `Retain`，匯入後的 commit 改為預設的刪除行為；新建的直接用預設行為。從模板刪掉的路由或權限因此會真的從 AWS 移除，替換 `Lambda::Permission` 也不會留下舊授權。
 - **即將移除的 Function URL**（`AWS::Lambda::Url`）：只存在於匯入用與匯入後的 commit；匯入時設 `Retain`，匯入後的 commit 改為預設刪除行為，再由下一個 commit 移除。最終模板不含這個資源類型。
 

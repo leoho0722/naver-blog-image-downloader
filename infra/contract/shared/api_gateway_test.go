@@ -835,6 +835,8 @@ func TestAPIGatewayOutputsAreNotExported(t *testing.T) {
 	}
 }
 
+// spectra-scenario: infrastructure-environments / Keep production data when a stack is deleted
+//
 // TestAPIGatewayDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合分類表 (見 helpers_test.go 的 deletionClassification)：
 // API 與 stage 是 RetainExceptOnCreate 加上 UpdateReplacePolicy 的 Retain，路由、整合與呼叫權限是預設的刪除行為。
 func TestAPIGatewayDeletionPolicyClassification(t *testing.T) {
