@@ -50,21 +50,31 @@ The repository SHALL define the photo resources and the HTTP API of both environ
 
 
 <!-- @trace
-source: 02-launch-ai-parser-in-production
+source: 01-manage-all-environments-with-cloudformation, 02-launch-ai-parser-in-production
 updated: 2026-12-04
 code:
   - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
   - .github/workflows/deploy-backend-component.yml
   - .github/workflows/deploy-pages.yml
+  - .github/workflows/deploy-test.yml
+  - .github/workflows/infra-ci.yml
+  - .github/workflows/web-cd.yml
   - CLAUDE.md
   - README.md
   - apps/backend-go/README.md
   - apps/backend-go/VERSION
+  - apps/backend/.env.example
+  - apps/backend/CLAUDE.md
   - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/web/.env.example
+  - apps/web/CLAUDE.md
+  - apps/web/package.json
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
   - apps/web/src/lib/config/api.ts
@@ -74,10 +84,45 @@ code:
   - infra/account-bootstrap.yaml
   - infra/ai-parser.yaml
   - infra/api-gateway.yaml
+  - infra/contract/account/doc.go
+  - infra/contract/account/paths.go
+  - infra/contract/aiparser/doc.go
+  - infra/contract/aiparser/paths.go
+  - infra/contract/conditions.go
+  - infra/contract/doc.go
+  - infra/contract/go.mod
+  - infra/contract/go.sum
+  - infra/contract/intrinsic.go
+  - infra/contract/params.go
+  - infra/contract/repo.go
+  - infra/contract/resolve.go
+  - infra/contract/shared/doc.go
+  - infra/contract/shared/paths.go
+  - infra/contract/template.go
+  - infra/contract/testdata/condition-cycle.yaml
+  - infra/contract/testdata/duplicate-key-nested.yaml
+  - infra/contract/testdata/duplicate-key-top-level.yaml
+  - infra/contract/testdata/intrinsics.yaml
+  - infra/contract/testdata/params-duplicate-key.json
+  - infra/contract/testdata/params-use-previous-value.json
+  - infra/contract/testdata/params-valid.json
+  - infra/contract/testdata/params-wrong-shape.json
+  - infra/contract/testdata/template-anchor-alias.yaml
+  - infra/contract/testdata/template-merge-key.yaml
+  - infra/contract/testdata/unknown-tag.yaml
+  - infra/contract/testdata/workflow-anchor-alias.yml
+  - infra/contract/testdata/workflow-duplicate-key.yml
+  - infra/contract/testdata/workflow-merge-key.yml
+  - infra/contract/testdata/workflow-sample.yml
+  - infra/contract/workflow.go
+  - infra/contract/workflows/doc.go
+  - infra/contract/workflows/paths.go
+  - infra/contract/yamlnode.go
   - infra/params/naver-account-bootstrap.json
   - infra/params/prod-ai-parser.json
   - infra/params/prod-api-gateway.json
   - infra/params/prod-photo-resources.json
+  - infra/params/test-ai-parser.json
   - infra/params/test-api-gateway.json
   - infra/params/test-photo-resources.json
   - infra/photo-resources.yaml
@@ -86,15 +131,31 @@ tests:
   - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
   - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/account/identifiers_test.go
   - infra/contract/account/policy_test.go
   - infra/contract/aiparser/ai_parser_test.go
+  - infra/contract/aiparser/helpers_test.go
+  - infra/contract/conditions_test.go
+  - infra/contract/helpers_test.go
+  - infra/contract/intrinsic_test.go
+  - infra/contract/params_test.go
+  - infra/contract/repo_test.go
+  - infra/contract/resolve_test.go
   - infra/contract/shared/api_gateway_test.go
+  - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
+  - infra/contract/shared/public_entry_test.go
+  - infra/contract/template_test.go
+  - infra/contract/workflow_test.go
   - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_ci_test.go
   - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
   - infra/contract/workflows/deploy_test_test.go
   - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/workflows_test.go
 -->
 
 ---

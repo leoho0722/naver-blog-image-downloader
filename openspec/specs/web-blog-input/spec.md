@@ -527,26 +527,58 @@ In every deployment the BlogInputForm SHALL use a LeoKit TextField for the URL i
 
 
 <!-- @trace
-source: 02-launch-ai-parser-in-production
+source: add-go-agent-photo-parser, 02-launch-ai-parser-in-production
 updated: 2026-12-04
 code:
+  - .devcontainer/devcontainer.json
   - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
   - .github/workflows/deploy-backend-component.yml
   - .github/workflows/deploy-pages.yml
+  - .github/workflows/web-ci.yml
   - CLAUDE.md
   - README.md
+  - apps/backend-go/Dockerfile
   - apps/backend-go/README.md
   - apps/backend-go/VERSION
+  - apps/backend-go/candidates.go
+  - apps/backend-go/go.mod
+  - apps/backend-go/go.sum
+  - apps/backend-go/job_store.go
+  - apps/backend-go/main.go
+  - apps/backend-go/observability.go
+  - apps/backend-go/parser.go
+  - apps/backend-go/secret.go
+  - apps/backend-go/submit.go
+  - apps/backend-go/testdata/naver_smarteditor_mobile.html
+  - apps/backend-go/worker.go
   - apps/backend/README.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/job_store/base.py
+  - apps/backend/src/job_store/job.py
+  - apps/backend/src/routes/photos.py
   - apps/web/.env.example
+  - apps/web/.npmrc
+  - apps/web/leokit-scope-plugin.ts
+  - apps/web/package.json
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
+  - apps/web/src/components/blog-input/leokit-blog-controls.css
+  - apps/web/src/components/download/DownloadProgress.tsx
+  - apps/web/src/lib/api/client.ts
+  - apps/web/src/lib/api/photos.ts
   - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
   - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/lib/stores/use-download-store.ts
+  - apps/web/src/pages/GalleryPage.tsx
   - apps/web/src/vite-env.d.ts
+  - apps/web/vite.config.ts
   - infra/README.md
   - infra/account-bootstrap.yaml
   - infra/ai-parser.yaml
@@ -559,9 +591,24 @@ code:
   - infra/params/test-photo-resources.json
   - infra/photo-resources.yaml
 tests:
+  - apps/backend-go/candidates_test.go
   - apps/backend-go/infra_contract_test.go
+  - apps/backend-go/job_state_test.go
+  - apps/backend-go/observability_test.go
+  - apps/backend-go/parser_test.go
+  - apps/backend-go/secret_test.go
+  - apps/backend-go/submit_test.go
+  - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/fixtures/ai-photo-jobs.json
+  - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
   - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
+  - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
+  - apps/web/src/__tests__/pages/HomePage.test.tsx
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/account/policy_test.go
   - infra/contract/aiparser/ai_parser_test.go
@@ -701,26 +748,58 @@ The blog input form SHALL provide a LeoKit Toggle below the URL input in every d
 - **THEN** the form sends `POST /api/photos/agent` to the production API with a new `Idempotency-Key` and polls the returned job ID through the existing Python status route
 
 <!-- @trace
-source: 02-launch-ai-parser-in-production
+source: add-go-agent-photo-parser, 02-launch-ai-parser-in-production
 updated: 2026-12-04
 code:
+  - .devcontainer/devcontainer.json
   - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
   - .github/workflows/deploy-backend-component.yml
   - .github/workflows/deploy-pages.yml
+  - .github/workflows/web-ci.yml
   - CLAUDE.md
   - README.md
+  - apps/backend-go/Dockerfile
   - apps/backend-go/README.md
   - apps/backend-go/VERSION
+  - apps/backend-go/candidates.go
+  - apps/backend-go/go.mod
+  - apps/backend-go/go.sum
+  - apps/backend-go/job_store.go
+  - apps/backend-go/main.go
+  - apps/backend-go/observability.go
+  - apps/backend-go/parser.go
+  - apps/backend-go/secret.go
+  - apps/backend-go/submit.go
+  - apps/backend-go/testdata/naver_smarteditor_mobile.html
+  - apps/backend-go/worker.go
   - apps/backend/README.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/job_store/base.py
+  - apps/backend/src/job_store/job.py
+  - apps/backend/src/routes/photos.py
   - apps/web/.env.example
+  - apps/web/.npmrc
+  - apps/web/leokit-scope-plugin.ts
+  - apps/web/package.json
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
+  - apps/web/src/components/blog-input/leokit-blog-controls.css
+  - apps/web/src/components/download/DownloadProgress.tsx
+  - apps/web/src/lib/api/client.ts
+  - apps/web/src/lib/api/photos.ts
   - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
   - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/lib/stores/use-download-store.ts
+  - apps/web/src/pages/GalleryPage.tsx
   - apps/web/src/vite-env.d.ts
+  - apps/web/vite.config.ts
   - infra/README.md
   - infra/account-bootstrap.yaml
   - infra/ai-parser.yaml
@@ -733,9 +812,24 @@ code:
   - infra/params/test-photo-resources.json
   - infra/photo-resources.yaml
 tests:
+  - apps/backend-go/candidates_test.go
   - apps/backend-go/infra_contract_test.go
+  - apps/backend-go/job_state_test.go
+  - apps/backend-go/observability_test.go
+  - apps/backend-go/parser_test.go
+  - apps/backend-go/secret_test.go
+  - apps/backend-go/submit_test.go
+  - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/fixtures/ai-photo-jobs.json
+  - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
   - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
+  - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
+  - apps/web/src/__tests__/pages/HomePage.test.tsx
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/account/policy_test.go
   - infra/contract/aiparser/ai_parser_test.go
