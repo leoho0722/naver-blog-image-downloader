@@ -2,7 +2,6 @@ import { create } from "zustand";
 
 import { ApiError, type ApiFailureType } from "../api/client";
 import { checkJobStatus, submitAiPhotoJob, submitJob } from "../api/photos";
-import { isAiPhotoParserEnabled } from "../config/api";
 import type {
   FetchResult,
   JobStatus,
@@ -39,6 +38,8 @@ interface BlogInputState {
   jobId: string | null;
 
   setUrl: (url: string) => void;
+  // 送出網址開始擷取；參數 useAiPhotoParser 是使用者對「使用 AI 解析」開關的選擇：
+  // true 送到 AI 解析路徑，沒帶或 false 走 Python 路徑，沒有其他條件會改變這個選擇
   fetchPhotos: (useAiPhotoParser?: boolean) => Promise<void>;
   reset: () => void;
 }
@@ -117,11 +118,10 @@ export const useBlogInputStore = create<BlogInputState>((set, get) => ({
     }
 
     const normalizedUrl = normalize(trimmed);
-    const shouldUseAiPhotoParser = useAiPhotoParser && isAiPhotoParserEnabled();
     set({ fetchPhase: "submitting", error: null, fetchResult: null });
 
     try {
-      const jobId = shouldUseAiPhotoParser
+      const jobId = useAiPhotoParser
         ? await submitAiPhotoJob(normalizedUrl)
         : await submitJob(normalizedUrl);
       set({ jobId, fetchPhase: "processing" });

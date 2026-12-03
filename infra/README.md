@@ -21,6 +21,8 @@
 | 從零建立測試環境，或重新給定測試的受保護值 | 本機部署測試環境 |
 | 發版前確認該做哪些事 | 發版檢查清單 |
 | 正式環境部署成功但功能壞了 | 回復與緊急程序 |
+| 正式的 AI 解析讓模型費用失控，要立刻或長期關掉 | 回復與緊急程序（AI 費用的緊急關閉） |
+| 第一次建立正式的 `prod-ai-parser`，或了解 Go 怎麼發版 | 本機操作正式環境與帳戶基礎 stack（首次建立 `prod-ai-parser`）、CI／CD 與一致性檢查（Backend Go CD、兩條發版線的部署順序） |
 | 刪掉測試 stack 之後清理留下來的資源 | 刪除政策與清除保留資源 |
 | 部署帳戶基礎 stack（角色、ECR） | 本機操作正式環境與帳戶基礎 stack |
 | 正式 stack 不見了或要重新接管 | 重新匯入正式資源、災難復原 |
@@ -33,15 +35,16 @@
 | --- | --- | --- | --- | --- |
 | `infra/photo-resources.yaml` | Python Lambda 函式、執行角色、兩個客戶受管政策（S3 與自呼叫權限、日誌權限）、S3 bucket、日誌群組 | `test-photo-resources`、`prod-photo-resources` | `infra/params/test-photo-resources.json`、`infra/params/prod-photo-resources.json` | 正式：Backend CD；測試：Deploy Test workflow |
 | `infra/api-gateway.yaml` | HTTP API、stage、這個 API 的全部路由、整合、CORS、Lambda 呼叫權限 | `test-api-gateway`、`prod-api-gateway` | `infra/params/test-api-gateway.json`、`infra/params/prod-api-gateway.json` | 正式：Backend CD；測試：Deploy Test workflow |
-| `infra/ai-parser.yaml` | Go AI 解析器的 Lambda 函式、執行角色、日誌群組與 Anthropic secret 的讀取權限 | 目前只有 `test-ai-parser` | `infra/params/test-ai-parser.json`（沒有正式參數檔） | 測試：Deploy Test workflow；正式環境尚未啟用 AI 解析器，Backend CD 不部署這份模板 |
-| `infra/account-bootstrap.yaml` | 兩個環境的部署角色與 CloudFormation 執行角色、測試的權限邊界 `naver-test-boundary`、三個 ECR repository | `naver-account-bootstrap` | `infra/params/naver-account-bootstrap.json` | 本機以暫時啟用的 `naver-prod-deployer`；不由 CD 部署 |
+| `infra/ai-parser.yaml` | Go AI 解析器的 Lambda 函式、執行角色、日誌群組與 Anthropic secret 的讀取權限 | `test-ai-parser`、`prod-ai-parser` | `infra/params/test-ai-parser.json`、`infra/params/prod-ai-parser.json`（兩個檔都只有 `Environment`） | 測試：Deploy Test workflow；正式：Backend Go CD 更新（以正式參數檔經正式執行角色部署），第一次建立由本機完成；Backend CD 不部署這份模板 |
+| `infra/account-bootstrap.yaml` | 兩個環境的部署角色與 CloudFormation 執行角色、測試的權限邊界 `naver-test-boundary`、四個 ECR repository | `naver-account-bootstrap` | `infra/params/naver-account-bootstrap.json` | 本機以暫時啟用的 `naver-prod-deployer`；不由 CD 部署 |
 
 重點：
 
 - **photo-resources 與 api-gateway 是兩個環境共用的模板**，用參數 `Environment`（只接受 `test` 與 `prod`）區分。正式環境的資源名稱寫在正式參數檔，與既有資源一致；測試環境不給名稱，由 stack 名稱衍生（例如函式是 `test-photo-resources-python-photo-parser`）。
-- **Go 的資源另放在 `ai-parser.yaml`，不放進共用模板**。Go 與 Python 由各自的流程與版號部署：只改 Go，不應該牽動 Python 的正式部署。
+- **Go 的資源另放在 `ai-parser.yaml`，不放進共用模板**。Go 與 Python 由各自的流程與版號部署（Go 是 `apps/backend-go/VERSION` 與 Backend Go CD，Python 是 `apps/backend/pyproject.toml` 與 Backend CD）：只改 Go，不應該牽動 Python 的正式部署，只改 Python 也不會重新部署 Go。
 - **每個 stack 都有對應的參數檔** `infra/params/<stack 名稱>.json`，內容是 `ParameterKey`／`ParameterValue` 的 JSON 清單，每次部署都明確傳入。
-- 模板裡的 **條件一律以「功能」命名**（例如 `UsePermissionsBoundary`、`HasWhatsNewRoute`、`ThrottleWholeStage`、`AiParserEnabled`），只在 `Conditions` 區段由 `Environment` 或參數推得一次，資源只引用條件名稱，不直接比對環境名稱。新增環境或調整差異時，只需要改 `Conditions` 區段。
+- 模板裡的 **條件一律以「功能」命名**（例如 `UsePermissionsBoundary`、`HasWhatsNewRoute`、`ThrottleWholeStage`、`ThrottleAiRouteOnly`），只在 `Conditions` 區段由 `Environment` 或參數推得一次，資源只引用條件名稱，不直接比對環境名稱。新增環境或調整差異時，只需要改 `Conditions` 區段。
+- **AI 路由沒有開關**：兩份共用模板與四個共用參數檔都沒有 `EnableAiParser` 參數與 `AiParserEnabled` 條件。`api-gateway.yaml` 在兩個環境一律建立 `POST /api/photos/agent` 的路由、整合與呼叫權限，`photo-resources.yaml` 的 Python 函式一律有 `AI_IMAGE_HOSTS`。原本的開關有一個缺陷：CloudFormation 不允許 `DependsOn` 指向有條件的資源，stage 就無法保證在 AI 路由建立之後才對它設定節流。長期關閉 AI 因此不再是改參數檔，而是修改模板移除 AI 路由並經 PR 發版（程序見「AI 費用的緊急關閉」）。
 
 ## 參數與設定值的來源
 
@@ -49,34 +52,49 @@
 
 | 性質 | 放在哪裡 | 例子 | 怎麼改 |
 | --- | --- | --- | --- |
-| 設計上固定的值 | 模板本身（兩個環境不同時，放在以 `Environment` 為鍵的 `Mappings`） | Python 記憶體 2048 MB 與逾時 120 秒；Go 記憶體 2048 MB 與逾時 360 秒；Go 的模型 `claude-sonnet-5-5`；核准的圖片主機清單；測試 stage 的節流（每秒 2 個請求、突發 5 個）；bucket 的生命週期規則與版本控制；日誌保留天數；正式 API 的 CORS；API、stage 與函式的描述；詳細指標開關；`DEBUG_MODE` | 改模板，經 PR 審查後由對應的流程部署 |
-| 公開的環境識別與開關 | `infra/params/<stack 名稱>.json` | `Environment`、`EnableAiParser`、正式資源名稱（函式、角色與路徑、兩個受管政策、bucket、API 名稱、stage 名稱）；帳戶 stack 的 `GitHubSubjectPrefix`、正式 API ID、三個 ECR repository 名稱 | 改參數檔，經 PR 審查；參數檔的變動會觸發對應的 CI |
+| 設計上固定的值 | 模板本身（兩個環境不同時，放在以 `Environment` 為鍵的 `Mappings`） | Python 記憶體 2048 MB 與逾時 120 秒；Go 記憶體 2048 MB 與逾時 360 秒；Go 的模型 `claude-sonnet-5-5`；核准的圖片主機清單；節流（測試整個 stage、正式只有 AI 路由，都是每秒 2 個請求、突發 5 個）；bucket 的生命週期規則與版本控制；日誌保留天數；兩個環境的 CORS（含允許的標頭）；API、stage 與函式的描述；詳細指標開關；`DEBUG_MODE` | 改模板，經 PR 審查後由對應的流程部署 |
+| 公開的環境識別與名稱 | `infra/params/<stack 名稱>.json` | `Environment`（四個共用參數檔與兩個 `ai-parser` 參數檔都有）、正式資源名稱（函式、角色與路徑、兩個受管政策、bucket、API 名稱、stage 名稱）；帳戶 stack 的 `GitHubSubjectPrefix`、正式 API ID、四個 ECR repository 名稱（正式與測試各一個 Python 與 Go 的 repository） | 改參數檔，經 PR 審查；參數檔的變動會觸發對應的 CI |
 | 每次部署才確定的值 | 部署時傳入，不寫進參數檔 | `PythonImageUri`、`GoImageUri`（映像的完整位址，以 `@sha256:` digest 固定版本） | CD、Deploy Test 與本機部署各自在部署時產生 |
-| 含帳號 ID 或需要保護的值 | 只存在 stack 裡，只在本機第一次建立 stack 時給定 | Anthropic secret 的 ARN（`AnthropicSecretArn`）、測試的 Web 來源（`WebOrigin`） | 見下方「受保護值」 |
-| GitHub 設定 | `production` 與 `test` 兩個 environment | environment secret `AWS_ACCOUNT_ID`、environment 變數 `AWS_REGION` | 見「帳戶基礎 stack 與部署身分」 |
+| 含帳號 ID 或需要保護的值 | 只存在 stack 裡，只在本機第一次建立 stack 時給定 | Anthropic secret 的 ARN（`AnthropicSecretArn`，測試與正式各一個）、測試的 Web 來源（`WebOrigin`） | 見下方「受保護值」 |
+| GitHub 設定 | `production` 與 `test` 兩個 environment | 兩個 environment 的 secret `AWS_ACCOUNT_ID`；`test` 的 environment 變數 `AWS_REGION`（`production` 不再讀它：Backend CD 與 Backend Go CD 的區域由呼叫端 workflow 傳入） | 見「帳戶基礎 stack 與部署身分」 |
 
-不放進 GitHub 的值：測試 API 的 ID、測試 bucket 名稱、測試 Web 來源與 Anthropic secret ARN。部署角色與執行角色的 ARN、ECR repository 的網址，都由 workflow 以 `AWS_ACCOUNT_ID`、區域與命名規則組成。
+不放進 GitHub 的值：測試 API 的 ID、測試 bucket 名稱、測試 Web 來源，以及測試與正式的 Anthropic secret ARN。部署角色與執行角色的 ARN、ECR repository 的網址，都由 workflow 以 `AWS_ACCOUNT_ID`、區域與命名規則組成。
+
+正式 CD（Backend CD 與 Backend Go CD）取得這兩個值的方式：
+- **區域**不是機密，由兩個呼叫端 workflow 以輸入 `aws_region`（`ap-northeast-1`）直接傳給可重複使用的 workflow。原本讀的是 `production` environment 的變數 `AWS_REGION`，但呼叫端的 job 不能使用 environment，GitHub 的文件也沒有說明被呼叫的 job 讀不讀得到 environment 的變數，所以不依賴它。
+- **帳號 ID** `AWS_ACCOUNT_ID` 只存在 `production` environment 的 secret，呼叫端讀不到、也不傳入（environment 的 secret 不能由呼叫端傳入）；被呼叫的 workflow 裡宣告 `environment: production` 的 `deploy` job 自己直接讀取，並在取得 AWS 憑證之前檢查它是 12 位數字（沒有設定時 secret 會是空字串而不是錯誤）。呼叫端只以指名的方式傳入 Release Notes 用的三個 `LKAI_*` 金鑰，不使用 `secrets: inherit`。
 
 為什麼不把所有值都做成「沿用 stack 前值」：這樣改了模板的預設值不會影響既有 stack、也不會報錯，模板就不再代表實際狀態。所以只有真的不能放進 repo 的值才這樣處理。
 
 ### 受保護值
 
-受保護的值有兩個，模板都設為 `NoEcho`（`describe-stacks` 只會顯示 `****`）：
+受保護的值有三個，模板都設為 `NoEcho`（`describe-stacks` 只會顯示 `****`）：
 
 | 值 | 參數 | 用在哪個 stack | 取得方式 |
 | --- | --- | --- | --- |
 | 測試用的 Anthropic secret 的完整 ARN | `AnthropicSecretArn` | `test-ai-parser` | 金鑰存放在 Secrets Manager 的測試 secret（名稱在 `test/` 底下，例如 `test/ai-photo-parser/anthropic`）。取得 ARN：`aws secretsmanager describe-secret --secret-id <secret 名稱> --query ARN --output text` |
+| 正式用的 Anthropic secret 的完整 ARN | `AnthropicSecretArn` | `prod-ai-parser` | 金鑰存放在 Secrets Manager 的正式 secret，命名規則見下方「正式 secret 的命名規則」。取得 ARN 的指令與測試相同，只在自己的終端機執行，ARN 不寫進任何公開的地方 |
 | 測試 Web 預覽的來源（協定加網址加連接埠，不含路徑與結尾斜線） | `WebOrigin` | `test-photo-resources`（bucket 的 CORS）、`test-api-gateway`（API 的 CORS） | 本機預覽固定用 4173 連接埠，所以是 `http://localhost:4173`；遠端來源必須是 HTTPS。必須與瀏覽器網址的來源完全相同 |
 
 行為與注意事項：
 
-- **只在第一次建立 stack 時由本機給定。之後的部署省略這兩個參數，`aws cloudformation deploy` 就沿用 stack 既有的值**（已實測：第二次部署時三個測試 stack 的變更集都是空的）。CD 與 Deploy Test workflow 因此完全不需要知道這些值。
-- 第一次建立 `test-photo-resources` 與 `test-api-gateway` 時**沒給 `WebOrigin`，bucket 與 API 就不會設 CORS**，瀏覽器會被擋下；`AnthropicSecretArn` 沒有預設值，沒給會讓建立失敗。
+- **只在第一次建立 stack 時由本機給定。之後的部署省略這些參數，`aws cloudformation deploy` 就沿用 stack 既有的值**（已實測：第二次部署時三個測試 stack 的變更集都是空的）。依據：AWS CLI 的 `deploy` 會把模板裡每個沒有列在 `--parameter-overrides` 的參數標成「沿用前值」（`UsePreviousValue`，見 AWS CLI 原始碼 `awscli/customizations/cloudformation/deploy.py` 的 `merge_parameters`），官方文件對 `--parameter-overrides` 的說明也是：更新 stack 時沒有指定的參數沿用 stack 既有的值，只有新建立的 stack 才必須給定沒有預設值的參數。Deploy Test、Backend CD 與 Backend Go CD 因此完全不需要知道這些值：正式參數檔 `infra/params/prod-ai-parser.json` 只有 `Environment`，Backend Go CD 只另外補上 `GoImageUri`，`AnthropicSecretArn` 不在其中，所以每次更新 `prod-ai-parser` 都沿用它上面的現值，不會變成預設值或空值（`infra/contract/workflows` 的測試守住這一點：參數檔與兩個 workflow 都不能出現這個參數，模板裡它也不能有預設值）。
+- 第一次建立 `test-photo-resources` 與 `test-api-gateway` 時**沒給 `WebOrigin`，bucket 與 API 就不會設 CORS**，瀏覽器會被擋下；`AnthropicSecretArn` 沒有預設值，第一次建立 `test-ai-parser` 或 `prod-ai-parser` 時沒給會讓建立失敗（所以 Backend Go CD 只能更新既有的 `prod-ai-parser`，不能建立它）。
 - 刪掉 stack 再重建時，這兩個值都要重新給定（做法見「本機部署測試環境」）。要**修改**受保護值，也是以相同方式在那一次明確傳入，之後的部署再省略。
 - 想確認目前 stack 實際用的值（結果含帳號 ID，只在自己的終端機看，不要貼到公開處）：
   - Web 來源：`aws apigatewayv2 get-api --api-id <測試 API ID> --query CorsConfiguration`（API ID 在 `test-api-gateway` 的 Outputs）。
   - Secret ARN：Go 函式的環境變數 `ANTHROPIC_SECRET_ARN`（需要 Lambda 讀取權限，見「本機操作身分」）。
 - 金鑰本身不在 CloudFormation 或 Lambda 設定裡：Go 函式只拿到 secret 的 ARN，在初始化時用自己的角色讀一次 Secrets Manager。細節見 [`apps/backend-go/README.md`](../apps/backend-go/README.md) 的「金鑰讀取」。
+
+### 正式 secret 的命名規則
+
+正式的 Anthropic 金鑰放在 Secrets Manager 的正式 secret，由使用者自己建立並輸入金鑰（金鑰只由使用者輸入，不經過 repo、CI 或對話）：
+
+- **名稱在 `prod/` 之下**，命名比照測試 secret 的 `test/ai-photo-parser/anthropic`，例如 `prod/ai-photo-parser/anthropic`（實際名稱以使用者建立的為準）。測試與正式以名稱前綴區分：測試角色只能讀 `test/*`，正式 Go 角色只對傳入的那一個 secret 授權。
+- **內容是 JSON，頂層欄位是 `ANTHROPIC_API_KEY`**（值是非空白的文字），與測試 secret 相同；Go 函式依這個欄位讀取金鑰。
+- **文件、PR、issue 與 log 都不寫 ARN**（ARN 含帳號 ID）。只在自己的終端機以 `aws secretsmanager describe-secret --secret-id <secret 名稱> --query ARN --output text` 取得，第一次建立 `prod-ai-parser` 時帶入（見「首次建立 `prod-ai-parser`」），之後 Backend Go CD 的更新沿用 stack 上的現值。
+- 輪替金鑰的做法與測試相同：以 `put-secret-value` 為同一個 secret 寫入新版本，不必更換 ARN，也不必重新部署（見「輪替 Anthropic 金鑰」，把 `--secret-id` 換成正式 secret 的名稱）。
+- 建議同時在 Anthropic Console 設定用量上限（Anthropic 帳戶的設定，不在 repo），作為費用失控時的最後一道防線（見「AI 費用的緊急關閉」）。
 
 ## stack 之間的介面與建立順序
 
@@ -86,13 +104,13 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 | --- | --- | --- |
 | `<環境>-photo-resources` | `<環境>-PhotoBucketName` | `<環境>-ai-parser` |
 | `<環境>-photo-resources` | `<環境>-PythonFunctionArn` | `<環境>-api-gateway` |
-| `<環境>-ai-parser` | `<環境>-GoFunctionArn` | `<環境>-api-gateway`（只在 `EnableAiParser` 為 `true` 時匯入） |
+| `<環境>-ai-parser` | `<環境>-GoFunctionArn` | `<環境>-api-gateway`（兩個環境一律匯入，沒有條件） |
 
 - API 的 ID 與 stage 名稱只是 `<環境>-api-gateway` 的 Outputs（`ApiId`、`StageName`），**不 export**：沒有其他 stack 需要它們，也不讓測試 API 的 ID 經過其他 stack。
 - **建立順序**：`photo-resources` → `ai-parser` → `api-gateway`。**刪除順序相反**：CloudFormation 不允許刪除還被別的 stack 匯入的 export，也不允許刪除提供方 stack。
 - export 一旦被匯入就**不能改名或移除**，名稱由 `infra/contract` 的一致性測試固定。
-- `api-gateway` 擁有這個 API 的全部路由（含 `/api/photos/agent`）：每條路由各有自己的整合與呼叫權限。`/api/photos/agent` 的三個資源只在 `AiParserEnabled`（參數檔的 `EnableAiParser` 為 `true`）時建立，所以 Go 映像更新只動 `ai-parser`，不動 API。
-- 正式環境沒有 AI 解析器（`EnableAiParser` 為 `false`），所以沒有 `prod-ai-parser`，`prod-api-gateway` 也不匯入 Go 函式的 ARN。
+- `api-gateway` 擁有這個 API 的全部路由（含 `/api/photos/agent`）：每條路由各有自己的整合與呼叫權限。`/api/photos/agent` 的三個資源在兩個環境一律建立、沒有條件，Go 函式的 ARN 一律以 `Fn::ImportValue` 匯入，所以 Go 映像更新只動 `ai-parser`，不動 API。
+- **每個環境都必須先有自己的 `ai-parser` stack，才能建立或更新 `api-gateway`**：匯入不到 `<環境>-GoFunctionArn` 時，API stack 的更新會失敗並回滾。正式環境的順序是 `prod-photo-resources` → `prod-ai-parser` → `prod-api-gateway`；`prod-ai-parser` 以 `infra/params/prod-ai-parser.json` 部署，檔案只有 `Environment: prod`，Go 映像位址與 Anthropic secret 的 ARN 在部署時才給定，不寫進檔案。第一次建立由本機完成（見「首次建立 `prod-ai-parser`」），之後 Go 映像與模板的更新由 Backend Go CD 負責；兩條發版線同時改到互相依賴的檔案時的先後順序，見「兩條發版線的部署順序」。
 
 ## 正式與測試的差異清單與收斂條件
 
@@ -102,11 +120,10 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 
 | 項目 | 正式 | 測試 | 為什麼不同 | 什麼時候可以收斂 |
 | --- | --- | --- | --- | --- |
-| API 的 CORS | 來源 `*`；方法 `POST`、`OPTIONS`；標頭 `content-type` | 來源是受保護參數 `WebOrigin`；方法 `POST`；標頭 `content-type`、`idempotency-key` | 正式是建立 API 時的現況；測試的來源是受保護值 | 正式要限定來源，或要多接受 `idempotency-key` 標頭時（例如啟用 AI 路由），改 `api-gateway.yaml` 的 `Mappings` |
+| API 的 CORS 來源與方法 | 來源 `*`；方法 `POST`、`OPTIONS` | 來源是受保護參數 `WebOrigin`；方法 `POST` | 正式是建立 API 時的現況；測試的來源是受保護值。兩個環境的允許標頭已經相同（`content-type`、`idempotency-key`：AI 路由上線時，正式加上 AI 提交會帶的 `idempotency-key`；預檢由 API Gateway 回應，模板沒有 `OPTIONS` 路由） | 正式要限定來源時，改 `api-gateway.yaml` 的 `Mappings` |
 | stage 名稱、API 與 stage 描述、詳細指標 | `default`、`Created by AWS Lambda`、開啟 | `test`、自訂描述、關閉 | stage 名稱是正式網址的一部分，改名會改網址 | stage 名稱不收斂；描述與詳細指標可隨時改 `Mappings` |
-| 節流 | 沒有 | 整個 stage 每秒 2 個請求、突發 5 個 | 測試網址公開、模型呼叫有費用 | 正式環境啟用 AI 路由時再評估 |
+| 節流的範圍 | 只對 AI 路由 `POST /api/photos/agent`：每秒 2 個請求、突發 5 個（stage 的 `RouteSettings`，條件 `ThrottleAiRouteOnly`）；stage 預設與其他路由沒有節流 | 整個 stage 每秒 2 個請求、突發 5 個（`ThrottleWholeStage`） | 兩邊的網址都公開、模型呼叫有費用；正式 stage 還承載既有的 Python 路由，不能整個 stage 節流 | 不收斂：節流值相同，範圍不同是為了不擋到正式的 Python 路由；要調整節流值，改共用模板並 bump 後端版號 |
 | `POST /api/whatsNew` 路由與 `whatsnew/` 的讀寫權限 | 有（`HasWhatsNewRoute`） | 沒有 | 正式網站使用 | What's New 功能移除時，連同路由與權限一併從模板刪除 |
-| `POST /api/photos/agent` 路由與 `AI_IMAGE_HOSTS` | 沒有 | 有（`AiParserEnabled`） | 正式環境尚未啟用 AI 解析器 | 正式啟用時：`prod-api-gateway.json` 與 `prod-photo-resources.json` 的 `EnableAiParser` 改 `true`，新增 `prod-ai-parser.json` 與部署流程；`infra/contract/aiparser` 目前有一個測試要求「不存在 `prod-ai-parser.json`」，加入時同步調整 |
 | 資源名稱 | 固定名稱，寫在參數檔（與既有資源一致，不能改） | 由 stack 名稱衍生；bucket 由 CloudFormation 產生名稱 | 正式名稱已在使用 | 不收斂 |
 | IAM 角色路徑 | 角色 `/service-role/`、日誌政策 `/service-role/`、存取政策 `/` | 全部 `/` | 正式是 Lambda 主控台建立的現況 | 不收斂（改路徑要替換角色） |
 | 日誌政策的 `logs:CreateLogGroup`（整個區域） | 有（`AllowLogGroupCreation`） | 沒有 | 正式是 Lambda 主控台產生的內容，如實保留 | 日誌群組已由模板建立，這條權限實際用不到；可在獨立的變更中移除 |
@@ -117,8 +134,8 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 | 日誌保留天數 | Python 7 天 | Python 與 Go 各 14 天 | 正式現況 | 可隨時改 `Mappings` |
 | 函式描述 | 空字串 | 有自訂描述 | 正式現況 | 可隨時改 `Mappings` |
 | `DEBUG_MODE` 環境變數 | `true` | 不設定 | Python 程式以「有值就開啟」判斷，連字串 `false` 都會被當成開啟，所以測試必須整個不設定 | 正式要關閉時，把 `Mappings` 的值改成空字串 |
-| 權限邊界 | 正式的 Python 執行角色不套用 | 測試的執行角色一律套用 `naver-test-boundary` | 避免改變正式現有權限 | 為正式 Lambda 角色加上不縮減現有權限的邊界，留待後續變更 |
-| ECR repository 設定 | 標籤可變、推送時不掃描 | 標籤不可變、推送時掃描 | 正式 repository 是既有的，設定如實接管 | 新流程的映像標籤都是唯一的，可評估正式也改為不可變與掃描，另行決定 |
+| 權限邊界 | 正式的 Python 與 Go 執行角色都不套用 | 測試的執行角色一律套用 `naver-test-boundary` | Python：避免改變正式現有權限；Go：沿用帳戶基礎 stack 記錄的信任假設，正式 Go 角色只有內嵌政策，只對傳入的那一個 secret 授權。**影響**：正式執行角色可以改寫 Python 角色的受管政策內容，也可以建立 `prod-ai-parser-*` 角色並寫入任意內嵌政策，而且正式 Go 角色沒有權限邊界；所以合併到 `main` 的模板變更，可以讓 Python 角色或新建的 Go 角色取得任意權限，包括帳戶管理權限與其他專案的資源。信任來源是 `main` 的審查，加上 `production` environment 只允許 `main` 部署；這是使用者在 2026-12-03 接受的風險（見「帳戶基礎 stack 與部署身分」的信任假設） | 留給後續的基礎設施變更：為正式 Python 與 Go 角色加上不縮減現有權限的邊界（含正式 Go 角色的權限邊界）、收窄正式 Go ECR repository policy 的 `aws:sourceArn`，以及處理帳戶模板的大小（目前約 50,938 位元組、上限 51,200，需要改經 S3 上傳或拆分模板） |
+| ECR repository 設定 | 正式 Python：標籤可變、推送時不掃描；正式 Go：標籤不可變、推送時掃描 | 標籤不可變、推送時掃描 | 正式 Python repository 是既有的，設定如實接管；正式 Go repository 是新建的，設定比照測試 | 新流程的映像標籤都是唯一的，可評估正式 Python 也改為不可變與掃描，另行決定 |
 
 ### 已經收斂的項目
 
@@ -128,7 +145,8 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 - Lambda 呼叫權限的 `SourceArn` 一律是 `<API>/*/*/<路徑>`，且不帶 `SourceAccount`（如實重現正式現況，要收緊是獨立的變更）。
 - 兩個環境都用兩個客戶受管政策，不再是「正式用受管政策、測試用內嵌政策」。
 - 自呼叫權限一律涵蓋不帶版本與帶版本的函式 ARN（見「其他設計決策」）。
-- 兩個環境都由 API Gateway 處理 CORS。
+- 兩個環境都由 API Gateway 處理 CORS，允許的標頭相同（`content-type`、`idempotency-key`）。
+- `POST /api/photos/agent` 的路由、整合與呼叫權限，以及 Python 的 `AI_IMAGE_HOSTS`，兩個環境一律存在，沒有開關（見上方「重點」）。
 
 ### 最終模板已經移除的項目
 
@@ -140,12 +158,12 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 
 | 資源 | 用途 | 權限範圍 |
 | --- | --- | --- |
-| `naver-deploy-prod` | GitHub Actions 以 OIDC 取得的正式部署角色 | 只能操作名稱以 `prod-` 開頭的 stack 的變更集、推送正式 ECR repository、把正式執行角色交給 CloudFormation；**本身不能建立資源，也沒有 `cloudformation:DeleteStack`** |
+| `naver-deploy-prod` | GitHub Actions 以 OIDC 取得的正式部署角色 | 只能操作名稱以 `prod-` 開頭的 stack 的變更集、推送兩個正式 ECR repository（Python 與 Go）、把正式執行角色交給 CloudFormation；**本身不能建立資源，也沒有 `cloudformation:DeleteStack`** |
 | `naver-deploy-test` | 測試部署角色 | 同上，範圍換成 `test-` 開頭的 stack、兩個測試 ECR repository 與測試執行角色 |
-| `naver-cfn-exec-prod` | 正式的 CloudFormation 執行角色：實際建立與修改資源的是它 | 只能管理以參數傳入的正式資源（函式、角色、兩個受管政策、bucket、日誌群組）與正式 API ID 底下的 API Gateway 資源；沒有 `cloudformation:DeleteStack`；拒絕修改部署角色、執行角色與權限邊界 |
+| `naver-cfn-exec-prod` | 正式的 CloudFormation 執行角色：實際建立與修改資源的是它 | 只能管理以參數傳入的正式 Python 資源（函式、角色、兩個受管政策、bucket、日誌群組）與正式 API ID 底下的 API Gateway 資源，以及以前綴限定的正式 Go 資源：名稱以 `prod-ai-parser-` 開頭的 Lambda 函式與 IAM 角色（角色只有內嵌政策，沒有受管政策與權限邊界的動作）、日誌群組 `/aws/lambda/prod-ai-parser-*`，和把這些角色交給 Lambda 的 `iam:PassRole`（只能交給 `lambda.amazonaws.com`）；既有的 Python 資源仍逐一列名；沒有 `cloudformation:DeleteStack`；拒絕修改部署角色、執行角色與權限邊界 |
 | `naver-cfn-exec-test` | 測試的 CloudFormation 執行角色 | 只能管理 `test-` 開頭的函式、角色、受管政策與 bucket、`/aws/lambda/test-*` 日誌群組、`test/*` secret、帶 `Environment=test` 標籤的 HTTP API 與 stage，以及正式 API 以外的路由、整合與 deployment；建立角色必須附上 `naver-test-boundary`，且拒絕移除或換成其他邊界；明確拒絕正式資源與正式 API ID，也拒絕修改部署角色、執行角色與權限邊界 |
 | `naver-test-boundary` | 測試用的權限邊界（permissions boundary） | 測試的 Lambda 角色實際可用的權限，是「自己的政策」與「這份邊界」的交集。邊界只涵蓋 Lambda 執行時需要的權限（測試 bucket 的物件讀寫、寫入 `/aws/lambda/test-*` 日誌、呼叫 `test-` 函式、讀取 `test/*` secret），不含 API Gateway、IAM、sts 與建立日誌群組的權限，所以測試角色即使政策寫錯，也無法修改任何 API 或再建立、提升其他角色 |
-| 三個 ECR repository | 正式 Python 映像、測試 Python 映像、測試 Go 映像（名稱寫在參數檔） | 生命週期只保留最近 10 個映像（依推送時間，不論標籤格式）；刪除 stack 時映像保留 |
+| 四個 ECR repository | 正式 Python 映像、正式 Go 映像（`prod-go-agent-photo-parser`，新建、標籤不可變、推送時掃描）、測試 Python 映像、測試 Go 映像（名稱都寫在參數檔） | 生命週期只保留最近 10 個映像（依推送時間，不論標籤格式）；刪除 stack 時映像保留 |
 
 **登入與部署的流程**：GitHub Actions job → 以 OIDC 向 AWS 換取部署角色的短期憑證 → 部署角色只能建立「指定使用執行角色」的變更集 → CloudFormation 以執行角色的身分建立資源。所以 CD 即使被劫持，也只能做執行角色允許的事。
 
@@ -163,7 +181,9 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 gh api repos/leoho0722/naver-blog-image-downloader/environments/production/deployment-branch-policies
 gh api repos/leoho0722/naver-blog-image-downloader/environments/test/deployment-branch-policies
 
-# secret 與變數的名稱（應各有 AWS_ACCOUNT_ID 與 AWS_REGION，值不會顯示）
+# secret 與變數的名稱（值不會顯示）：
+# production 只需要 secret AWS_ACCOUNT_ID（Backend CD 與 Backend Go CD 的區域由呼叫端 workflow 傳入，不讀變數 AWS_REGION，留著也無妨）；
+# test 需要 secret AWS_ACCOUNT_ID 與變數 AWS_REGION（Deploy Test 讀取）
 gh secret list --env production
 gh variable list --env production
 gh secret list --env test
@@ -184,7 +204,10 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 - 帳戶內還有其他專案的資源，所有角色與邊界都以名稱前綴、參數傳入的正式資源名稱與標籤限定範圍，不涵蓋它們。
 - **前提：帳戶內不得存在沒有權限邊界、名稱以 `test-` 開頭的角色。** 測試執行角色對 `test-` 角色做 `PutRolePolicy`、`DeleteRolePolicy`、`AttachRolePolicy`、`DetachRolePolicy` 時，要求目標角色帶 `naver-test-boundary`。但 `UpdateAssumeRolePolicy` 與受管政策版本相關的動作不支援這個條件，所以一旦出現沒有邊界的 `test-` 角色（例如手動建立的），它的信任政策或附加的受管政策仍可能被改寫。這種角色要以本機身分清除，不能經由測試執行角色處理。檢查方式：`aws iam list-roles --query 'Roles[?starts_with(RoleName, \`test-\`)].RoleName'` 列出的每個角色，`get-role` 都要看得到 `naver-test-boundary`。
 - 這個 stack 開啟 termination protection；模板大小有上限，見「本機操作正式環境與帳戶基礎 stack」。
-- **信任假設**：正式執行角色能改寫正式 Lambda 執行角色的受管政策，所以實際效果是「能把 commit 合併到 `main` 的人，等同擁有帳戶管理權限」，由 GitHub 的合併權限與 CD 的來源檢查守住。
+- **信任假設與已接受的殘餘風險**（使用者於 2026-12-03 接受）：正式執行角色能改寫正式 Lambda 執行角色的受管政策，所以實際效果是「能把 commit 合併到 `main` 的人，等同擁有帳戶管理權限」，由 GitHub 的合併權限與 CD 的來源檢查守住。
+  - **影響**：正式執行角色可以改寫 Python 角色的受管政策內容，也可以建立 `prod-ai-parser-*` 角色並寫入任意內嵌政策，而且正式 Go 角色沒有權限邊界。所以合併到 `main` 的模板變更，可以讓 Python 角色或新建的 Go 角色取得任意權限，包括帳戶管理權限與其他專案的資源。
+  - **信任來源**：`main` 的審查，加上 `production` environment 只允許 `main` 部署（見「CD 只部署 main 上由 push 觸發的 commit」）。
+  - **留給後續的基礎設施變更**：正式 Go 角色的權限邊界、正式 Go ECR repository policy 的 `aws:sourceArn` 收窄，以及帳戶模板的大小（目前約 50,938 位元組、上限 51,200，加上這些內容會超過，需要改經 S3 上傳或拆分模板）。在那之前，審查 `main` 的 IAM 變更時要把它們當成帳戶管理權限的變更看待。
 - **API Gateway 的限制**：HTTP API 的路由與整合不能加標籤，無法依標籤授權。所以 API 本身與 stage 依標籤限定（建立時要求 `Environment=test`，修改與刪除時比對 `Environment` 標籤），路由與整合等子資源則允許 `/apis/*` 底下的操作並明確拒絕正式 API ID；另由 `infra/contract/shared` 的測試確保共用模板中每個路由、整合與 stage 的 `ApiId` 都是指向同一份模板內 API 的 `!Ref`。**已知的殘餘風險**（PR #40 審查，尚未收斂）：
   - 其他專案 HTTP API 的路由、整合、deployment 與 CORS，都在測試執行角色的 `/apis/*` 範圍內，只排除本專案的正式 API。
   - 只要其他專案的 API 也帶 `Environment=test` 標籤，它本身與它的 stage 也在範圍內。
@@ -211,9 +234,17 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 | 身分 | 用途 | 範圍 | 使用規則 |
 | --- | --- | --- | --- |
 | `naver-test-deployer`（政策 `NaverTestDeployerPolicy`） | 本機部署與操作測試環境 | 操作 `test-photo-resources`、`test-ai-parser`、`test-api-gateway` 三個 stack、推送測試 ECR 映像、把 `naver-cfn-exec-test` 交給 CloudFormation（`iam:PassRole`） | 部署時一律以 `--role-arn` 指定測試執行角色。**沒有 Lambda 列表、日誌讀取等權限**，這類讀取檢查改用暫時啟用的 `naver-prod-deployer` |
-| `naver-prod-deployer`（政策 `NaverProdDeployerPolicy`） | 匯入正式資源、部署帳戶基礎 stack、管理 `whatsnew/` 內容、緊急修復；也用於讀取檢查 | 操作 `prod-*` 與 `naver-account-bootstrap` stack（含開關 termination protection）、執行匯入、建立部署角色與執行角色、把 `naver-cfn-exec-prod` 交給 CloudFormation、讀寫刪除正式 bucket 的 `whatsnew/`（含刪除舊版本）、讀取本專案涉及的服務設定與 CloudWatch 指標、修改本專案三個 ECR repository 的設定；**不能管理 OIDC provider，也不能修改帳戶內其他專案的資源** | **它能建立部署角色，權限屬於帳戶管理等級，不是受限身分**。平時停用 access key，只在上述情況暫時啟用，用完立刻停用；建議以 MFA 保護（目前政策沒有強制 MFA）；每次啟用前都要取得使用者同意 |
+| `naver-prod-deployer`（政策 `NaverProdDeployerPolicy`） | 匯入正式資源、部署帳戶基礎 stack、管理 `whatsnew/` 內容、緊急修復；也用於讀取檢查 | 操作 `prod-*` 與 `naver-account-bootstrap` stack（含開關 termination protection）、執行匯入、建立部署角色與執行角色、把 `naver-cfn-exec-prod` 交給 CloudFormation、讀寫刪除正式 bucket 的 `whatsnew/`（含刪除舊版本）、讀取本專案涉及的服務設定與 CloudWatch 指標、修改本專案四個 ECR repository 的設定；**上線 AI 解析時新增的政策版本另外涵蓋**（原政策對 ECR、Lambda、API Gateway 與 Secrets Manager 除了 ECR 設定之外都只有讀取）：正式 Go repository 的建立、刪除與推送（含 `ecr:GetAuthorizationToken`）、`prod/` 之下 secret 的 `secretsmanager:DescribeSecret`（不能讀取內容）、`prod-ai-parser-*` 函式的 `lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`、正式 API stage 的 `apigateway:PATCH`（細節見下方）；**不能管理 OIDC provider，也不能修改帳戶內其他專案的資源** | **它能建立部署角色，權限屬於帳戶管理等級，不是受限身分**。平時停用 access key，只在上述情況暫時啟用，用完立刻停用；建議以 MFA 保護（目前政策沒有強制 MFA）；每次啟用前都要取得使用者同意 |
 
 兩個政策的內容以 IAM 裡的實際版本為準（政策由帳戶擁有者以 root 建立，不在 repo）。政策有 5 個版本的上限，更新時要先刪除不再使用的舊版本。
+
+`NaverProdDeployerPolicy` 原本對 ECR、Lambda、API Gateway 與 Secrets Manager，除了既有三個 repository 的設定之外都只有讀取，所以無法建立正式 Go repository，也不能執行下面的緊急止血。正式 AI 解析上線需要下列權限，由帳戶擁有者在部署加入正式 Go 範圍的帳戶基礎 stack 之前，以 `--profile naver-root` 新增政策版本（政策不在 repo，實際內容以 IAM 裡的版本為準，這些權限是否足夠以實際使用的結果為準：緊急止血的兩個 Lambda 權限已在 2026-12-03 的上線驗收演練確認足夠，備案用的 `apigateway:PATCH` 尚未實測）：
+
+- **正式 Go repository**：`ecr:CreateRepository` 與 `ecr:DeleteRepository`（這個 repository 是 `RetainExceptOnCreate`，更新失敗回滾時 CloudFormation 會刪除剛建立的 repository），並納入既有的 ECR 設定修改權限；推送第一個映像需要的 `ecr:BatchCheckLayerAvailability`、`ecr:InitiateLayerUpload`、`ecr:UploadLayerPart`、`ecr:CompleteLayerUpload`、`ecr:PutImage`、`ecr:BatchGetImage`，只限這個 repository，加上不支援資源層級限定的 `ecr:GetAuthorizationToken`。
+- **正式 secret**：`secretsmanager:DescribeSecret`，只限 `prod/` 之下的 secret，用來確認 secret 存在並在本機取得 ARN，不能讀取內容。
+- **緊急止血**：`lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`，只限 `prod-ai-parser-*` 函式（2026-12-03 的演練已確認足夠）；備案用的 `apigateway:PATCH`，只限正式 API 的 stage（備案尚未實測，權限是否足夠還沒確認）。
+
+其他專案的資源仍不允許。政策的差異與政策模擬的結果，在執行前先給使用者看並取得同意。
 
 啟用與停用 `naver-prod-deployer` 的 access key（需要有 IAM 權限的管理身分，`<管理身分 profile>` 是帳戶擁有者自己的 profile，過渡期間是 `naver-root`）：
 
@@ -244,19 +275,21 @@ aws sts get-caller-identity
 | workflow | 何時執行 | 做什麼 | AWS 權限 |
 | --- | --- | --- | --- |
 | Backend CI（`backend-ci.yml`） | `pull_request`：`apps/backend/**`、兩份共用模板、四個共用參數檔（含測試環境）、`infra/contract/shared/**` 或根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）變動。`push` 到 `main`：只有 `apps/backend/**`、兩份共用模板、兩個正式參數檔或 workflow 本身變動 | Ruff、Python 單元測試、共用模板的 `cfn-lint` 與 `infra/contract` 的 `shared` 子套件 | 無 |
-| Backend CD（`backend-cd.yml`） | Backend CI 成功後（`workflow_run`） | 版號檢查（要部署的版號必須是 `main` 目前宣告的版號）、建置映像、部署兩個正式 stack、建立 tag 與 Release | 只有 `deploy` job 有 |
-| Backend Go CI（`backend-go-ci.yml`） | `apps/backend-go/**`、共用 fixtures、`infra/ai-parser.yaml`、兩份共用模板、AI 解析器參數檔或 `infra/contract/**` 變動 | Go 格式、`go vet`、測試，以及 `infra/contract` 的 `aiparser` 子套件 | 無 |
+| Backend CD（`backend-cd.yml`） | Backend CI 成功後（`workflow_run`） | 呼叫可重複使用的 workflow：版號檢查（要部署的版號必須是 `main` 目前宣告的版號）、建置 Python 映像、部署兩個正式 stack、建立 `backend-v<version>` tag 與 Release | 只有 `deploy` job 有 |
+| Backend Go CI（`backend-go-ci.yml`） | `apps/backend-go/**`（含版號檔 `VERSION`）、共用 fixtures、`infra/ai-parser.yaml`、兩份共用模板、AI 解析器參數檔（測試與正式）或 `infra/contract/**` 變動 | Go 格式、`go vet`、測試，以及 `infra/contract` 的 `aiparser` 子套件 | 無 |
+| Backend Go CD（`backend-go-cd.yml`） | Backend Go CI 成功後（`workflow_run`） | 呼叫同一個可重複使用的 workflow：版號檢查、建置 Go 映像、更新正式的 `prod-ai-parser`、建立 `backend-go-v<version>` tag 與 Release；版號已發布時略過並輸出 notice | 只有 `deploy` job 有 |
+| 可重複使用的部署 workflow（`deploy-backend-component.yml`） | 只能被 Backend CD 與 Backend Go CD 以 `workflow_call` 呼叫，不會被任何事件直接觸發 | `build`、`deploy`、`release` 三個 job 的全部步驟；元件的設定（版號檔、tag 前綴、Dockerfile、repository、stack 清單等）都由呼叫端以輸入傳入 | 只有 `deploy` job 有 |
 | Infra CI（`infra-ci.yml`） | `infra/**` 或 `.github/workflows/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、`infra/contract` 的 `gofmt` 與 `go vet`，以及整個 `infra/contract` 模組（根套件與 `shared`、`aiparser`、`account`、`workflows` 所有子套件）的 `go test -race ./...`（只檢查、不部署） | 無 |
 | Deploy Test（`deploy-test.yml`） | 只能手動觸發（`workflow_dispatch`） | 建置 Go 與 Python 映像、更新三個測試 stack | 只有 `deploy` job 有 |
 | Web CD（`web-cd.yml`） | Web CI 成功後（`workflow_run`） | 版號檢查、建立 tag 與 Release（不部署） | 無 |
 
 沒有任何 CD 以 `workflow_run` 監聽 Infra CI，所以它的結果不會觸發部署。
 
-**Backend CI 的 `push` 與 `pull_request` 觸發路徑刻意不同**：Backend CI 在 `main` 上成功後會接著觸發 Backend CD，而 CD 在版號沒有 bump 時一定失敗。所以 `push` 只保留會影響正式部署的檔案；測試環境的參數檔（`infra/params/test-*.json`）與 `infra/contract` 的一致性檢查（`shared` 子套件與根套件）只放在 `pull_request`，當作合併前的關卡，合併到 `main` 之後不會再觸發 Backend CI 與 Backend CD。`infra/ai-parser.yaml` 與它的參數檔則兩邊都不觸發。`infra/contract/workflows` 的測試分別檢查兩個事件的路徑。
+**Backend CI 的 `push` 與 `pull_request` 觸發路徑刻意不同**：Backend CI 在 `main` 上成功後會接著觸發 Backend CD，而 CD 在版號沒有 bump 時一定失敗。所以 `push` 只保留會影響正式部署的檔案；測試環境的參數檔（`infra/params/test-*.json`）與 `infra/contract` 的一致性檢查（`shared` 子套件與根套件）只放在 `pull_request`，當作合併前的關卡，合併到 `main` 之後不會再觸發 Backend CI 與 Backend CD。`infra/ai-parser.yaml` 與它的參數檔則兩邊都不觸發（它們改由 Backend Go CI 觸發，由 Backend Go CD 部署）。`infra/contract/workflows` 的測試分別檢查兩個事件的路徑。
 
 ### CD 只部署 main 上由 push 觸發的 commit
 
-Backend CD 與 Web CD 以 `workflow_run` 接在 CI 之後。`workflow_run` 的分支條件比對的是「觸發端 workflow 執行的分支」，fork 的 PR 從名為 `main` 的分支發出時也符合，所以光靠分支條件擋不住。因此兩個 CD 的**每個 job**（Backend CD 的 `build`、`deploy`、`release`，Web CD 的 `version`、`release`）都要同時滿足：
+Backend CD、Backend Go CD 與 Web CD 以 `workflow_run` 接在 CI 之後。`workflow_run` 的分支條件比對的是「觸發端 workflow 執行的分支」，fork 的 PR 從名為 `main` 的分支發出時也符合，所以光靠分支條件擋不住。因此每個 CD 的**每個 job**（Backend CD 與 Backend Go CD 的呼叫 job，以及它們呼叫的可重複使用 workflow 的 `build`、`deploy`、`release`；Web CD 的 `version`、`release`）都要同時滿足：
 
 - CI 的結論是成功；
 - 觸發事件是 `push`（不是 `pull_request`）；
@@ -267,7 +300,9 @@ checkout `head_sha` 之後，還要用 `git merge-base --is-ancestor` 確認該 
 
 ### Backend CD：用 CloudFormation 部署正式環境
 
-workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在 workflow 層級、不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。只有符合來源條件的 run（與下方三個 job 的 `if` 完全相同）才放進共用的 `backend-cd` group；不合格的 run（fork 從自己的 `main` 分支發的 PR、手動觸發的 Backend CI、`main` 上失敗的 Backend CI）同樣會觸發這個 workflow，三個 job 都會被略過，但 `concurrency` 在 job 的 `if` 判斷之前就生效，所以它們改以 `run_id` 各自放進獨立的 group（`backend-cd-skipped-<run_id>`），不會取代等待中的合法部署，外部人士開 fork PR 也無法藉此取消正式部署。合格的 run 在同一個 group 裡同一時間只有一個執行中與一個等待中，較新的等待 run 會取代較舊的。**排隊順序取決於 Backend CI 跑完的先後，不是 commit 的先後**，所以被取代或排在後面的 run，部署的不一定是較新的 commit；因此 `build` 與 `deploy` 都會比對「這次要部署的版號」與「`main` 目前宣告的版號」，不相等就失敗，不會把正式環境換回較舊的版本（見下方失敗時的處理）。三個 job，權限逐層縮小：
+Backend CD 的檔案（`backend-cd.yml`）只剩觸發條件、來源條件、workflow 層級的權限與 `concurrency`，以及一個傳入 Python 元件設定的呼叫 job；`build`、`deploy`、`release` 三個 job 的步驟都在可重複使用的 workflow `deploy-backend-component.yml`（Backend Go CD 也呼叫它，見下一節）。選可重複使用的 workflow 而不是本地 composite action 的原因：被呼叫的 workflow 來自呼叫端的 commit，而呼叫端以 `workflow_run` 觸發時，那是 `main` 的最新 commit，所以部署步驟一律來自 `main`，不是被部署的那個 commit；composite action 則從 `deploy` job checkout 的目錄載入，等於執行被部署版本的程式。呼叫端授予被呼叫 workflow 各 job 需要的最大權限（`contents: write`、`id-token: write`），被呼叫的 workflow 再逐 job 縮小。**區域與帳號 ID 的來源**見「參數與設定值的來源」：區域由呼叫端以輸入傳入，帳號 ID 由 `deploy` job 直接讀 `production` environment 的 secret。以下說明以 Python 元件的設定為例。
+
+workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在呼叫端的 workflow 層級、不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。只有符合來源條件的 run（與下方三個 job 的 `if` 完全相同）才放進共用的 `backend-cd` group；不合格的 run（fork 從自己的 `main` 分支發的 PR、手動觸發的 Backend CI、`main` 上失敗的 Backend CI）同樣會觸發這個 workflow，三個 job 都會被略過，但 `concurrency` 在 job 的 `if` 判斷之前就生效，所以它們改以 `run_id` 各自放進獨立的 group（`backend-cd-skipped-<run_id>`），不會取代等待中的合法部署，外部人士開 fork PR 也無法藉此取消正式部署。可重複使用的 workflow 自己不設 `concurrency`，避免兩邊的 group 互相卡死。合格的 run 在同一個 group 裡同一時間只有一個執行中與一個等待中，較新的等待 run 會取代較舊的。**排隊順序取決於 Backend CI 跑完的先後，不是 commit 的先後**，所以被取代或排在後面的 run，部署的不一定是較新的 commit；因此 `build` 與 `deploy` 都會比對「這次要部署的版號」與「`main` 目前宣告的版號」，不相等就失敗，不會把正式環境換回較舊的版本（見下方失敗時的處理）。三個 job，權限逐層縮小：
 
 1. **build**（只有 `contents: read`，沒有任何 AWS 權限）：checkout `head_sha`（不保存憑證）；讀取 `apps/backend/pyproject.toml` 的版號，再以同樣的方式讀出 `origin/main` 上的版號，兩者不相等就失敗（不推送映像、不更新 stack）；`backend-v<version>` tag 已存在也失敗；建置映像（關閉 provenance 與 SBOM，Lambda 不接受 manifest list）並存成 artifact（保存 1 天）。映像裡的 pip 與 Playwright 安裝都在 Docker 建置容器內執行。
 2. **deploy**（`environment: production`、`id-token: write`、`contents: read`，唯一能申請 OIDC token 的 job）：載入映像後、取得 AWS 憑證之前，重新取得 `origin/main` 再比對一次版號（縮小 `build` 到部署之間 `main` 又前進的時間窗；這個 job 不執行任何語言環境，所以改以 `sed` 讀 `[project]` 區段的 `version`），不相等就失敗，不推送映像也不更新任何 stack；接著以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR（同一個標籤已存在時沿用它的 digest，代表同一個 commit 重跑）；再以映像 digest、參數檔、`CAPABILITY_NAMED_IAM` 與正式執行角色，依序更新 `prod-photo-resources`、`prod-api-gateway`，兩次都帶 `--no-fail-on-empty-changeset`。**這個 job 不執行套件安裝，也不執行該 commit 的腳本**（checkout 只為了取得模板與參數檔）；其中的 `docker` 指令只允許 `load`、`image inspect`、`tag`、`push`（`login` 若出現也可以），不能執行或建立容器（`run`、`exec`、`create`、`compose`），由 `infra/contract/workflows` 的測試檢查。
@@ -278,10 +313,43 @@ workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在 workfl
 - CloudFormation 更新失敗會自動回滾，CD 失敗且不建立 tag。
 - `prod-photo-resources` 成功但 `prod-api-gateway` 失敗時，正式函式已換成新映像、但沒有 tag。在 GitHub 的 run 頁面選「Re-run failed jobs」（或重跑整個 run）即可補完：映像標籤已存在而沿用 digest、photo stack 變更集為空、API stack 重試。
 - 同一個版號、不同 commit 的部署（例如第一次部署失敗、修正後沒有 bump 版號）會推送新標籤與新映像，不會沿用修正前的映像。
-- **模板或參數檔的變更和程式變更一樣，要 bump 後端版號才會部署**；`infra/ai-parser.yaml` 的變更不觸發 Backend CD，也不部署 Python 的正式 stack。只改測試環境參數檔或 `infra/contract` 一致性檢查的合併，不會觸發 Backend CI（`push`），所以也不會觸發 Backend CD（不會因為版號沒有 bump 而失敗）；這兩類變更在 PR 階段由 Backend CI 檢查。
+- **模板或參數檔的變更和程式變更一樣，要 bump 後端版號才會部署**；`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 的變更不觸發 Backend CD，也不部署 Python 的正式 stack（它們由 Backend Go CD 部署，要 bump `apps/backend-go/VERSION`）。只改測試環境參數檔或 `infra/contract` 一致性檢查的合併，不會觸發 Backend CI（`push`），所以也不會觸發 Backend CD（不會因為版號沒有 bump 而失敗）；這兩類變更在 PR 階段由 Backend CI 檢查。
 - **版號不是 `main` 目前宣告的版號時失敗**：例如先後合併 `1.6.2` 與 `1.6.3` 兩個 commit，若 `1.6.3` 的 Backend CI 先跑完並完成部署，`1.6.2` 的 run 之後才輪到時會在版號檢查失敗，不會把正式環境換回 `1.6.2`。這時什麼都不用做；`1.6.2` 的變更已包含在 `1.6.3` 的 commit 裡，但不會有 `backend-v1.6.2` 的 tag 與 Release。
 - **較新版號的 CD run 若被取消，要重跑它**：兩個 run 排隊時，若較舊版號的 run 取代了較新版號的等待 run，較新版號的 run 會被取消，而較舊版號的 run 又會因版號不符而失敗，結果沒有任何 run 部署 `main` 目前宣告的版號。到 GitHub Actions 找到被取消的那個 run（版號是 `main` 目前宣告的那個），選「Re-run all jobs」即可。
 - 重跑舊的 run 會因為 tag 已存在而失敗，所以**不能當成回復方式**。
+
+### Backend Go CD：部署正式的 Go AI 解析器
+
+Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_run`），更新正式的 `prod-ai-parser`。它和 Backend CD 呼叫同一個可重複使用的 workflow，所以 `build`、`deploy`、`release` 三個 job 的步驟與保護都一樣（見上一節：四個來源條件、`origin/main` 祖先確認、版號必須等於 `main` 宣告的版號、`deploy` 取得憑證前再比對一次、`deploy` 的 `docker` 指令白名單、`release` 保留 checkout 憑證）；兩者的差別只在傳入的設定：
+
+| 設定 | Backend CD（Python） | Backend Go CD |
+| --- | --- | --- |
+| 版號檔 | `apps/backend/pyproject.toml` 的 `[project].version` | `apps/backend-go/VERSION`（純文字，第一行就是版號，首版 `1.0.0`） |
+| tag 與 Release | `backend-v<version>`、標題「Backend v<version>」 | `backend-go-v<version>`、標題「Backend Go v<version>」 |
+| 映像 | `apps/backend/Dockerfile` → 正式 Python repository（`naver-blog-image-downloader-lambda`） | `apps/backend-go/Dockerfile` → 正式 Go repository（`prod-go-agent-photo-parser`） |
+| 映像標籤 | `<version>-<commit 前 12 碼>` | 相同 |
+| 更新的 stack | `prod-photo-resources` → `prod-api-gateway`（只有前者接收 `PythonImageUri`） | 只有 `prod-ai-parser`（參數檔 `infra/params/prod-ai-parser.json`，接收 `GoImageUri`） |
+| 版號已發布（tag 已存在） | 失敗，要求先 bump | 略過，輸出 notice，不比對 `main` 的版號（見下） |
+| Release Notes 涵蓋的路徑 | `apps/backend`、兩份共用模板與四個參數檔 | `apps/backend-go`、`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` |
+| `concurrency` group | `backend-cd`（不合格的 run 是 `backend-cd-skipped-<run_id>`） | `backend-go-cd`（不合格的 run 是 `backend-go-cd-skipped-<run_id>`），兩條發版線各自序列化、互不等待 |
+
+重點：
+
+- **版號已發布時略過，不是失敗**：Backend Go CI 的觸發路徑涵蓋 Go 程式、AI 解析器模板、正式參數檔與兩份共用模板，只改它們卻沒有 bump `apps/backend-go/VERSION` 的合併也會讓 Backend Go CD 跑起來。這時它不建置、不推送映像、不更新 stack，只在 log 輸出 notice，逐一註明自上一個 `backend-go-v*` tag 以來，Go 程式（`apps/backend-go`）、AI 解析器模板（`infra/ai-parser.yaml`）與正式參數檔（`infra/params/prod-ai-parser.json`）各自有沒有變更，每個路徑一行，讀 notice 就分得出是哪個路徑有變更。**看到某個路徑「有 N 個 commit 的變更」的 notice，代表那個路徑的程式、模板或正式參數檔改了但還沒部署，要 bump `apps/backend-go/VERSION` 才會套用**；三個路徑都沒有變更就是單純的略過。（Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 的版號，所以沒有 bump 版號的 commit 不會因為 `main` 剛好有人 bump 了版號而失敗，仍然輸出略過的 notice；tag 不存在才是要部署，這時版號必須等於 `main` 宣告的版號，不相等時失敗。）
+- **更新 `prod-ai-parser` 時沿用 Anthropic secret 的 ARN**：參數檔只有 `Environment`，`deploy` 只補上 `GoImageUri`（`<repository>@<digest>`），`AnthropicSecretArn` 不傳，沿用 stack 上的現值（依據見「受保護值」）。`prod-ai-parser` 不存在時 Backend Go CD 無法建立它（缺少 `AnthropicSecretArn`），要先依「首次建立 `prod-ai-parser`」在本機建立。
+- **更新失敗不發版**：CloudFormation 更新失敗會自動回滾，Backend Go CD 失敗，不建立 `backend-go-v<version>` tag 與 Release。「Re-run failed jobs」可以重試：同一個 commit 的映像標籤已在 ECR，沿用它的 digest。
+- **只更新 `prod-ai-parser`**：Go 映像更新不改函式 ARN，不牽動 `prod-photo-resources` 與 `prod-api-gateway`；反過來，Python 發版也不會重新部署 Go。
+- **要部署（tag 不存在）時，版號必須是 `main` 目前宣告的版號**，處理方式與 Backend CD 相同（較舊版號的 run 失敗不是問題；較新版號的 run 被取消時要重跑它）；tag 已存在而略過時不比對。
+
+### 兩條發版線的部署順序
+
+Backend CD 與 Backend Go CD 各自獨立、可能同時執行，先後不定。同一次合併若同時改了「提供 export 或被讀取的一方」與「匯入或讀取它的一方」，順序錯了就會失敗。規則：**先發提供 export 或讀取資料的一方**。
+
+- 例如 `prod-api-gateway` 以 `Fn::ImportValue` 匯入 `prod-ai-parser` 的 `prod-GoFunctionArn`，所以先有 `prod-ai-parser`，才能建立或更新 API 的 AI 路由；匯入的 export 一旦被匯入就不能改名或移除。
+- S3 任務文件的格式改版時，先發讀取的一方（讓它同時看得懂新舊格式），再發寫入的一方。
+- 做法：把變更拆成兩個 PR，先合併提供方、確認它的 CD 成功，再合併匯入方；或兩邊都 bump 版號時，先確認提供方的 run 完成再放行另一邊。
+- 已經因順序失敗時：失敗的 stack 會回滾（沒有半套狀態），等提供方部署完成後，在失敗的 run 選「Re-run failed jobs」即可。
+- 目前只以這條規則處理，沒有自動化；出現一次因順序失敗的部署之後，再考慮自動化。
 
 ### Deploy Test：手動觸發的測試環境部署
 
@@ -311,11 +379,11 @@ gh run watch
 | 子套件 | 檢查內容 | 由誰執行 |
 | --- | --- | --- |
 | `infra/contract`（根套件） | 各子套件共用的載入與求值工具本身：模板與參數檔的載入（保留 `!Ref`、`!If` 等簡寫標籤，拒絕未知標籤、重複的鍵、錨點與合併鍵）、條件求值、依參數化簡 `!If` 與資源求值、內建函式簡寫的辨識、workflow 載入、repo 路徑；這些工具出錯會讓所有子套件的檢查失真，所以也要執行測試 | Infra CI（`./...`）；Backend CI 在 `pull_request` 因它變動而觸發，但只執行 `./shared` |
-| `infra/contract/shared` | 兩份共用模板：不含 Go 資源、AI 路由資源只在 `AiParserEnabled` 時建立、路由與整合都掛在同一份模板的 API、刪除政策分類、自呼叫權限、export 名稱、權限邊界條件、正式環境沒有公開入口（Function URL、`ANY` 路由、principal 為 `*` 的呼叫權限）、參數檔不含帳號 ID | Backend CI 的模板檢查 job（`./shared`）與 Infra CI（`./...`） |
-| `infra/contract/aiparser` | AI 解析器模板：Go 角色只對單一 secret 授權、刪除政策分類、export 名稱、權限邊界、環境變數與固定值 | Backend Go CI（`./aiparser`）與 Infra CI（`./...`） |
+| `infra/contract/shared` | 兩份共用模板：不含 Go 資源、沒有 `EnableAiParser`／`AiParserEnabled`、AI 路由資源在兩個環境一律建立且 stage 依賴它、正式 CORS 的允許標頭含 `idempotency-key` 且來源與方法不變、沒有 `OPTIONS` 路由、AI 路由的 `RouteSettings` 只在正式存在且 stage 其他節流不變、Python 一律有 `AI_IMAGE_HOSTS`、路由與整合都掛在同一份模板的 API、刪除政策分類、自呼叫權限、export 名稱、權限邊界條件、正式環境沒有公開入口（Function URL、`ANY` 路由、principal 為 `*` 的呼叫權限）、參數檔不含帳號 ID | Backend CI 的模板檢查 job（`./shared`）與 Infra CI（`./...`） |
+| `infra/contract/aiparser` | AI 解析器模板：Go 角色只對單一 secret 授權、刪除政策分類、export 名稱、權限邊界、環境變數與固定值；測試與正式兩個參數檔只有 `Environment`、正式函式設定只放 secret ARN 不放金鑰、參數檔不含帳號 ID | Backend Go CI（`./aiparser`）與 Infra CI（`./...`） |
 | `infra/contract/account` | 帳戶模板：信任條件（含沒有 OIDC provider 資源、provider ARN 由 `AWS::AccountId` 組成、只接受不可變格式的 `sub`）、權限範圍、沒有 `DeleteStack`、`infra/*.yaml` 與 `infra/params/*.json` 都不含 12 位數帳號 ID 或含帳號 ID 的 ARN | Infra CI（`./...`） |
-| `infra/contract/workflows` | workflow 的結構：觸發條件、來源條件、權限分配、`needs`、environment、concurrency（Backend CD 的 group 依來源條件決定，不合格的 run 各自一組）、映像標籤格式、Backend CD 的 `build` 與 `deploy` 都比對 `origin/main` 的版號、每次部署都傳入參數檔、測試 API ID 不出現在 `env:` 與步驟輸出、持有 OIDC 權限的 `deploy` job 的 `docker` 指令只能是 `load`、`image inspect`、`tag`、`push` | Infra CI（`./...`） |
-| `apps/backend-go/infra_contract_test.go` | 只核對 Go 常數與模板字面值：AI 路由路徑、模型名稱規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN`、圖片主機清單 | Backend Go CI |
+| `infra/contract/workflows` | workflow 的結構：觸發條件、來源條件、權限分配、`needs`、environment、concurrency（Backend CD 與 Backend Go CD 的 group 依來源條件決定，不合格的 run 各自一組，兩個 group 互不相同）、映像標籤格式、可重複使用的 workflow 的 `build` 與 `deploy` 都比對 `origin/main` 的版號、每次部署都傳入參數檔、測試 API ID 不出現在 `env:` 與步驟輸出、持有 OIDC 權限的 `deploy` job 的 `docker` 指令只能是 `load`、`image inspect`、`tag`、`push`；兩個呼叫端傳入的輸入與 secret（區域由呼叫端傳入、帳號 ID 不由呼叫端傳入）；Backend Go CD 的略過（含 notice 的路徑）、`prod-ai-parser` 的正式參數檔沒有 `AnthropicSecretArn`、Backend Go CI 的觸發路徑含 `infra/params/prod-ai-parser.json`、Go 與 Python 兩條發版線的 tag 前綴、版號檔、ECR repository、stack 互不重疊、`Dockerfile` 與 `linux/amd64` 建置方式相容 | Infra CI（`./...`） |
+| `apps/backend-go/infra_contract_test.go` | 只核對 Go 常數與模板字面值：AI 路由路徑、AI 路由與 Python 的 `AI_IMAGE_HOSTS` 沒有開關、模型名稱規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN`、圖片主機清單 | Backend Go CI |
 
 本機執行：
 
@@ -506,13 +574,13 @@ API 的基底網址是 `https://<ApiId>.execute-api.ap-northeast-1.amazonaws.com
 
 ```bash
 read -r -p "API 基底網址（不含 stage）：" VITE_API_BASE_URL
-export VITE_API_BASE_URL VITE_API_STAGE=test VITE_ENABLE_AI_PHOTO_PARSER=true
+export VITE_API_BASE_URL VITE_API_STAGE=test
 cd apps/web
 pnpm build
 pnpm preview --host 0.0.0.0 --port 4173 --strictPort
 ```
 
-Vite 在 build 時讀取這三個環境變數。開啟 preview 後，確認瀏覽器網址的來源與部署時給定的 `WebOrigin` 完全相同，否則 CORS 會擋下請求。
+Vite 在 build 時讀取這兩個環境變數。網頁的「使用 AI 解析」開關在每個建置都會顯示（預設關閉），不需要任何建置旗標。開啟 preview 後，確認瀏覽器網址的來源與部署時給定的 `WebOrigin` 完全相同，否則 CORS 會擋下請求。
 
 ### 輪替 Anthropic 金鑰
 
@@ -530,7 +598,71 @@ Go 函式只在初始化時讀取一次金鑰，所以新建立的執行環境�
 
 ## 本機操作正式環境與帳戶基礎 stack
 
-正式 stack 平常只由 Backend CD 更新。本機操作正式環境只用於：部署帳戶基礎 stack、重新匯入、緊急回復，以及讀取檢查，一律使用暫時啟用的 `naver-prod-deployer`，並經正式執行角色。
+正式 stack 平常只由 CD 更新：`prod-photo-resources` 與 `prod-api-gateway` 由 Backend CD，`prod-ai-parser` 由 Backend Go CD。本機操作正式環境只用於：部署帳戶基礎 stack、首次建立 `prod-ai-parser`、重新匯入、緊急回復與緊急關閉，以及讀取檢查，一律使用暫時啟用的 `naver-prod-deployer`，並經正式執行角色。
+
+### 首次建立 `prod-ai-parser`
+
+Backend Go CD 只更新既有的 `prod-ai-parser`：正式參數檔沒有 `AnthropicSecretArn`，stack 不存在時建立會失敗。所以第一次建立（或刪除後重建）由本機完成。前提：
+
+- `prod-photo-resources` 已存在（`prod-ai-parser` 匯入它的 `prod-PhotoBucketName`）；
+- 帳戶基礎 stack 已經部署（有正式 Go repository，執行角色有 `prod-ai-parser-*` 的範圍，見「部署帳戶基礎 stack」）；
+- 正式 secret 已建立，金鑰已由使用者放入（見「正式 secret 的命名規則」）；
+- `naver-prod-deployer` 已有上線 AI 解析時新增的政策版本（正式 Go repository 的推送、`prod/` 之下 secret 的 `DescribeSecret`，見「本機操作身分」）。
+
+建立完成後，API 的 AI 路由才能建立或更新（`prod-api-gateway` 匯入 `prod-GoFunctionArn`，順序見「stack 之間的介面與建立順序」）。
+
+```bash
+export AWS_PROFILE=naver-prod-deployer
+export AWS_REGION=ap-northeast-1
+
+AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+PROD_EXEC_ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/naver-cfn-exec-prod"
+GO_REPOSITORY="$(jq -r '.[] | select(.ParameterKey=="ProdGoEcrRepositoryName") | .ParameterValue' \
+  infra/params/naver-account-bootstrap.json)"
+# 正式 Go repository 的標籤不可變；手動推送的標籤加上 manual，不會和 CD 的標籤相撞
+IMAGE_TAG="$(cat apps/backend-go/VERSION)-$(git rev-parse --short=12 HEAD)-manual-$(date -u +%Y%m%d%H%M%S)"
+
+# 1. 建置並推送映像（和 CD 相同：linux/amd64、關閉 provenance 與 SBOM，Lambda 不接受 manifest list）
+aws ecr get-login-password | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+docker build --platform linux/amd64 --provenance=false --sbom=false \
+  -t "${ECR_REGISTRY}/${GO_REPOSITORY}:${IMAGE_TAG}" \
+  -f apps/backend-go/Dockerfile apps/backend-go
+docker push "${ECR_REGISTRY}/${GO_REPOSITORY}:${IMAGE_TAG}"
+GO_DIGEST="$(aws ecr describe-images --repository-name "$GO_REPOSITORY" \
+  --image-ids "imageTag=${IMAGE_TAG}" --query 'imageDetails[0].imageDigest' --output text)"
+
+# 2. 取得正式 secret 的 ARN（只在自己的終端機，不要貼到公開處；`secretsmanager:DescribeSecret` 來自上面新增的政策版本，只限 prod/ 之下的 secret、不能讀取內容）
+read -r -p "正式 secret 的名稱（在 prod/ 底下）：" PROD_SECRET_NAME
+PROD_ANTHROPIC_SECRET_ARN="$(aws secretsmanager describe-secret \
+  --secret-id "$PROD_SECRET_NAME" --query ARN --output text)"
+
+# 3. 以正式參數檔、映像 digest 與 secret ARN 建立 stack（走正式執行角色）
+WORK_DIR="$(mktemp -d)"
+jq --arg image "${ECR_REGISTRY}/${GO_REPOSITORY}@${GO_DIGEST}" --arg secret "$PROD_ANTHROPIC_SECRET_ARN" \
+  '. + [{ParameterKey: "GoImageUri", ParameterValue: $image},
+        {ParameterKey: "AnthropicSecretArn", ParameterValue: $secret}]' \
+  infra/params/prod-ai-parser.json > "$WORK_DIR/ai-parser.json"
+aws cloudformation deploy \
+  --stack-name prod-ai-parser \
+  --template-file infra/ai-parser.yaml \
+  --parameter-overrides "file://$WORK_DIR/ai-parser.json" \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --role-arn "$PROD_EXEC_ROLE_ARN" \
+  --no-fail-on-empty-changeset
+rm -rf "$WORK_DIR"
+
+# 4. 確認：stack 狀態，以及函式的環境變數「名稱」（只列名稱、不列值）：應有 ANTHROPIC_SECRET_ARN、ANTHROPIC_MODEL、
+#    AI_IMAGE_HOSTS、S3_BUCKET_NAME，而且沒有 ANTHROPIC_API_KEY
+aws cloudformation describe-stacks --stack-name prod-ai-parser --query 'Stacks[0].StackStatus' --output text
+aws lambda get-function-configuration --function-name prod-ai-parser-go-photo-parser \
+  --query 'keys(Environment.Variables)' --output json
+
+# 5. 開啟 termination protection（與其他正式 stack 相同；只擋刪除，不影響之後 Backend Go CD 的更新）
+aws cloudformation update-termination-protection --enable-termination-protection --stack-name prod-ai-parser
+```
+
+之後 Go 的更新交給 Backend Go CD，不再傳 `AnthropicSecretArn`。要**修改** secret 的 ARN（例如換成另一個 secret），只能在本機部署時明確傳入新值，不經 CD。
 
 ### 部署帳戶基礎 stack
 
@@ -568,16 +700,17 @@ aws cloudformation describe-stacks --stack-name naver-account-bootstrap \
 
 - 這個 stack **不帶 `--role-arn`**：由 `naver-prod-deployer` 自己的權限建立與修改角色。
 - 變更集中，部署角色可能出現「Modify」但 `Replacement` 是 `False`、起因是執行角色的 `Arn`：部署角色的政策以 `!GetAtt` 引用執行角色的 ARN，ARN 沒有改變，屬於正常現象。
-- **模板大小**：直接送出模板（`--template-file`）的上限是 51,200 位元組，這份模板目前約 50,012 位元組，已很接近上限；`infra/contract/account` 的測試守門，超過會讓測試失敗。超過時先考慮精簡模板；不得已才改成經 S3 上傳（需要一個暫存 bucket 與對應權限）。
+- **模板大小**：直接送出模板（`--template-file`）的上限是 51,200 位元組，這份模板目前約 50,938 位元組（加入正式 Go 的範圍之後，只精簡了 YAML 註解），離上限只剩約 260 位元組；`infra/contract/account` 的測試守門，超過會讓測試失敗。超過時先考慮精簡模板；不得已才改成經 S3 上傳（需要一個暫存 bucket 與對應權限）。
 - stack 的 termination protection 必須維持開啟。
-- 輸出（`describe-stacks` 的 Outputs）含部署角色 ARN、執行角色 ARN 與三個 repository 網址，含帳號 ID，只在自己的終端機看。
+- 輸出（`describe-stacks` 的 Outputs）含部署角色 ARN、執行角色 ARN 與四個 repository 網址，含帳號 ID，只在自己的終端機看。
+- **正式 Go repository 是帳戶基礎 stack 新建的**（不是匯入既有的）：部署前，`naver-prod-deployer` 的政策 `NaverProdDeployerPolicy` 要先由帳戶擁有者以 `--profile naver-root` 新增政策版本（見「本機操作身分」），否則它沒有 `ecr:CreateRepository`，變更集執行時會因權限不足而失敗。
 
 ### 驗證與漂移偵測
 
 「漂移」指 AWS 上實際的設定與 stack 記錄的模板不一致（例如有人在主控台改了設定）。**漂移偵測只比對模板有寫出的屬性**，模板沒寫的非預設值看不出來；另外 `AWS::ApiGatewayV2::Integration` 不支援漂移偵測，要用 `aws apigatewayv2 get-integrations --api-id <API ID>` 自己逐項比對。
 
 ```bash
-STACK=prod-photo-resources   # 或 prod-api-gateway、naver-account-bootstrap
+STACK=prod-photo-resources   # 或 prod-api-gateway、prod-ai-parser、naver-account-bootstrap
 DRIFT_ID="$(aws cloudformation detect-stack-drift --stack-name "$STACK" \
   --query StackDriftDetectionId --output text)"
 aws cloudformation describe-stack-drift-detection-status \
@@ -595,8 +728,12 @@ PROD_API_ID="$(jq -r '.[] | select(.ParameterKey=="ProdApiId") | .ParameterValue
 PROD_FUNCTION="$(jq -r '.[] | select(.ParameterKey=="PythonFunctionName") | .ParameterValue' \
   infra/params/prod-photo-resources.json)"
 
-# 正式 API 只應該有 POST /api/photos 與 POST /api/whatsNew 兩條路由
+# 正式 API 只應該有 POST /api/photos、POST /api/photos/agent 與 POST /api/whatsNew 三條路由
 aws apigatewayv2 get-routes --api-id "$PROD_API_ID" --query 'Items[].RouteKey'
+
+# AI 路由的節流：stage 的 RouteSettings 應只有 POST /api/photos/agent 一項，每秒 2 個請求、突發 5 個
+PROD_STAGE="$(jq -r '.[] | select(.ParameterKey=="StageName") | .ParameterValue' infra/params/prod-api-gateway.json)"
+aws apigatewayv2 get-stage --api-id "$PROD_API_ID" --stage-name "$PROD_STAGE" --query RouteSettings
 
 # 函式沒有 Function URL：應回報找不到設定（ResourceNotFoundException）
 aws lambda get-function-url-config --function-name "$PROD_FUNCTION"
@@ -617,7 +754,7 @@ aws lambda get-policy --function-name "$PROD_FUNCTION" --query Policy --output t
    - 刪除 `Outputs` 區段（匯入那一次不能新增或修改 Outputs）；
    - 每個資源都要有 `DeletionPolicy`（任何值皆可，用 `Retain` 最安全）；
    - 把 API 整合與呼叫權限裡的 `Fn::ImportValue`（函式 ARN）換成以 `!Sub` 組成的 ARN，因為 stack 不在時 export 也不存在；
-   - 不含正式尚不存在的資源（正式的 `EnableAiParser` 是 `false`）。
+   - 不含 AWS 上已經不存在的資源（匯入只能接管現有的資源）：例如 AI 路由、整合與呼叫權限在 AWS 上不存在時，從匯入用模板拿掉，並同步拿掉 stage 的 `DependsOn` 對 AI 路由的依賴與 `RouteSettings`，留到第 6 步的更新由正式模板建立。
 3. **準備 resources-to-import 檔**（放在 repo 外，含識別值）：一個 JSON 清單，每個要匯入的資源一筆：
 
    ```json
@@ -659,7 +796,7 @@ aws lambda get-policy --function-name "$PROD_FUNCTION" --query Policy --output t
 
 注意：
 
-- **匯入期間暫停合併會 bump 後端版號的 PR**，避免 Backend CD 在 stack 處於匯入狀態時部署。
+- **匯入期間暫停合併會 bump 後端版號（`apps/backend/pyproject.toml`）的 PR**，避免 Backend CD 在 stack 處於匯入狀態時部署；匯入的是 `prod-ai-parser` 時，暫停會 bump `apps/backend-go/VERSION` 的 PR，原因相同。
 - 受管政策 `PythonPolicyName` 的版本數上限是 5。實測（2026-12-02）：CloudFormation 更新政策內容時會新增一個版本並設為預設，**保留上一個版本、刪除更早的版本**，所以由 CloudFormation 管理後，版本數維持在 2 個（匯入後第一次更新時 `naver-blog-downloader-async-policy` 從 v13 變成 v14、v13；`naver-test-boundary` 從 v1、v2 變成 v2、v3）。版本上限只會在 stack 之外另外建立版本時碰到，例如匯入前這份政策已有 5 個版本。匯入或重新匯入前先檢查版本數，已滿就先刪除非預設的舊版本（預設版本不動；`naver-prod-deployer` 沒有刪除版本的權限，由帳戶擁有者以 root 執行）：
 
   ```bash
@@ -668,7 +805,7 @@ aws lambda get-policy --function-name "$PROD_FUNCTION" --query Policy --output t
   ```
 
 - 不要使用 drift-aware change set（`REVERT_DRIFT`）：它會把模板沒寫到的實際值改回模板值，並移除 stack 外附加的政策，風險比上面「先對齊再套用」更高。
-- 帳戶基礎 stack 用同一套做法接管 ECR repository：先匯入三個 repository，再以下一次更新加入角色、邊界與輸出。
+- 帳戶基礎 stack 用同一套做法接管 ECR repository：先匯入三個既有的 repository（正式 Python、測試 Python、測試 Go），再以下一次更新加入角色、邊界、輸出與新建的正式 Go repository。
 
 ## 刪除政策與清除保留資源
 
@@ -677,14 +814,15 @@ aws lambda get-policy --function-name "$PROD_FUNCTION" --query Policy --output t
 | 資源性質 | 資源 | `DeletionPolicy` | `UpdateReplacePolicy` | 效果 |
 | --- | --- | --- | --- | --- |
 | 持有資料或對外識別 | S3 bucket、HTTP API 與 stage、Lambda 函式、IAM 角色與受管政策、日誌群組 | `RetainExceptOnCreate` | `Retain` | 已存在的資源在 stack 被刪除或被替換時都保留；只有「建立這個資源的那一次操作失敗並回滾」時才會被刪除，所以建立失敗不留殘骸，下一次可以重新建立 |
-| 持有資料，以匯入接管 | 三個 ECR repository | `Retain` | `Retain` | 刪除 stack 或替換資源時映像都保留 |
+| 持有資料，以匯入接管 | 三個既有的 ECR repository（正式 Python、測試 Python、測試 Go） | `Retain` | `Retain` | 刪除 stack 或替換資源時映像都保留 |
+| 持有資料，新建 | 正式 Go ECR repository | `RetainExceptOnCreate` | `Retain` | 已存在時刪除 stack 或替換資源，映像都保留；只有建立它的那次更新失敗回滾時才會被刪除（所以 `naver-prod-deployer` 需要刪除這個 repository 的權限） |
 | 可由模板重建的附屬資源 | 路由、整合、`AWS::Lambda::Permission`（`AWS::Lambda::Url` 若再出現也一樣） | 預設（刪除） | 預設 | 從模板刪掉的路由或權限，會真的從 AWS 移除；替換呼叫權限也不會留下舊授權 |
 
 對匯入接管的正式資源，`RetainExceptOnCreate` 的效果等同 `Retain`。分類表由 `infra/contract` 的一致性測試檢查。
 
 **防誤刪的另一半在來源阻擋**：
 
-- 正式 stack（`prod-photo-resources`、`prod-api-gateway`）與帳戶基礎 stack 開啟 termination protection；
+- 正式 stack（`prod-photo-resources`、`prod-api-gateway`、`prod-ai-parser`）與帳戶基礎 stack 開啟 termination protection（`prod-ai-parser` 在首次建立之後開啟，見「首次建立 `prod-ai-parser`」）；
 - 部署角色與執行角色都沒有 `cloudformation:DeleteStack`。
 
 要真的刪除正式 stack，必須由有權限的人先關閉 termination protection（`aws cloudformation update-termination-protection --no-enable-termination-protection`），且資源因為 `Retain` 仍會留下。這是刻意的設計，不要為了方便而放寬。
@@ -765,9 +903,9 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 
 ### 標準回復
 
-部署成功但功能壞掉時：**revert 有問題的 commit，bump 後端的 patch 版號，經 PR 合併，由 Backend CD 正常部署。** 不要重跑舊的 run：tag 已存在，它會失敗。
+部署成功但功能壞掉時：**revert 有問題的 commit，bump 版號的 patch（Python 是 `apps/backend/pyproject.toml`，Go 是 `apps/backend-go/VERSION`），經 PR 合併，由 Backend CD 或 Backend Go CD 正常部署。** 不要重跑舊的 run：tag 已存在，Backend CD 會失敗，Backend Go CD 則只會略過、什麼都不部署。
 
-### 緊急回復
+### 緊急回復（Python）
 
 等不及走 PR 與 CI 時，在使用者同意後，以暫時啟用的 `naver-prod-deployer`，取前一個版本的模板與參數檔，用該版映像的 digest，經正式執行角色部署。ECR 保留最近 10 個映像，所以最近幾版的映像都還在。
 
@@ -814,9 +952,106 @@ rm -rf "$WORK_DIR"
 
 限制：`backend-v1.6.1` 是第一個由 CloudFormation 部署的版本，更早的 tag 沒有模板。若需要退回更早的映像，用目前的模板搭配那一版的映像 digest（舊流程的映像標籤是純版號，例如 `1.6.0`；ECR 只保留最近 10 個映像，太舊的可能已被清除）。
 
+### Go 的緊急回復
+
+做法與 Python 的緊急回復相同，只是對象換成 `prod-ai-parser`：在使用者同意後，以暫時啟用的 `naver-prod-deployer`，取前一個 `backend-go-v*` tag 的模板與參數檔，用該版映像的 digest（標籤是 `<版號>-<commit 前 12 碼>`，正式 Go repository 保留最近 10 個映像），經正式執行角色更新 `prod-ai-parser`。**不傳 `AnthropicSecretArn`**，沿用 stack 上的現值。`prod-ai-parser` 開啟了 termination protection，它只擋刪除，不影響這裡的更新。
+
+```bash
+# 假設已設定 AWS_PROFILE、AWS_REGION、AWS_ACCOUNT_ID、ECR_REGISTRY、PROD_EXEC_ROLE_ARN、GO_REPOSITORY（見「首次建立 prod-ai-parser」）
+git fetch --tags
+git tag --list 'backend-go-v*' --sort=-version:refname | head
+WORK_DIR="$(mktemp -d)"
+git archive <前一個 backend-go-v tag> infra | tar -x -C "$WORK_DIR"
+
+SHA12="$(git rev-parse --short=12 '<前一個 backend-go-v tag>^{commit}')"
+DIGEST="$(aws ecr describe-images --repository-name "$GO_REPOSITORY" \
+  --image-ids "imageTag=<版號>-${SHA12}" --query 'imageDetails[0].imageDigest' --output text)"
+
+jq --arg image "${ECR_REGISTRY}/${GO_REPOSITORY}@${DIGEST}" \
+  '. + [{ParameterKey: "GoImageUri", ParameterValue: $image}]' \
+  "$WORK_DIR/infra/params/prod-ai-parser.json" > "$WORK_DIR/ai-parser.params.json"
+aws cloudformation deploy --stack-name prod-ai-parser \
+  --template-file "$WORK_DIR/infra/ai-parser.yaml" \
+  --parameter-overrides "file://$WORK_DIR/ai-parser.params.json" \
+  --capabilities CAPABILITY_NAMED_IAM --role-arn "$PROD_EXEC_ROLE_ARN" --no-fail-on-empty-changeset
+rm -rf "$WORK_DIR"
+```
+
+之後仍要用 revert 加 bump `apps/backend-go/VERSION` 讓 `main` 跟上，並立刻停用 `naver-prod-deployer` 的 access key。限制：第一個 Go 版本 `backend-go-v1.0.0` 之前沒有更早的 tag 可退回；這時若問題出在 AI 解析本身，先依下一節停掉 AI 解析，再修正後發版。
+
 ### AI 費用的緊急關閉
 
-正式環境目前沒有 AI 解析器，沒有這個問題；啟用正式 AI 解析器時，再補上緊急關閉的做法。測試環境的 AI 費用由 stage 節流限制。
+正式 API 的 `POST /api/photos/agent` 會呼叫 Anthropic 的模型，模型費用依用量計算。現有的防護有兩層：AI 路由的節流（每秒 2 個請求、突發 5 個，只限這一條路由，Python 路由不受影響），以及 Anthropic Console 的用量上限（Anthropic 帳戶的設定，不在 repo，建議一定要設）。節流只限制速度，沒有總量上限，所以需要一套可以立刻動手的關閉程序。程序分成「立即止血」與「長期關閉」：立即止血有兩種做法（1a 首選、1b 備案），都是 stack 外的手動變更，立刻生效、不需要發版：1a 已在 2026-12-03 的上線驗收演練成功，1b 沒有演練、是尚未實測的備案，只在 1a 失敗時才使用；長期關閉（2）要改模板並發版。
+
+**1a. 立即止血（首選）：把 Go 函式的保留並行數設為 0**
+
+由使用者決定，或在使用者同意後，以暫時啟用的 `naver-prod-deployer` 執行（用完立刻停用 access key）。`lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`（只限 `prod-ai-parser-*` 函式）來自上線 AI 解析時新增的政策版本，原政策對 Lambda 只有讀取（見「本機操作身分」）；2026-12-03 的上線驗收演練已確認這兩個權限足夠，指令都能執行。函式名稱是 stack 名稱加上固定的字尾：
+
+```bash
+export AWS_PROFILE=naver-prod-deployer
+export AWS_REGION=ap-northeast-1
+
+# 止血：保留並行數 0，Lambda 一律節流這個函式的呼叫
+aws lambda put-function-concurrency \
+  --function-name prod-ai-parser-go-photo-parser \
+  --reserved-concurrent-executions 0
+```
+
+效果：AI 的提交與背景 worker 的呼叫都被 Lambda 節流而失敗，不會再呼叫模型；Python 路由不受影響（已經在執行中的解析會跑完）。**這是 stack 外的手動變更**：模板沒有設定保留並行數，漂移偵測也看不到這個屬性，所以恢復一定要自己做並確認，否則 AI 會一直失敗：
+
+```bash
+# 恢復：移除保留並行數的設定
+aws lambda delete-function-concurrency --function-name prod-ai-parser-go-photo-parser
+
+# 確認沒有殘留設定：回應裡不應該再有 ReservedConcurrentExecutions
+aws lambda get-function-concurrency --function-name prod-ai-parser-go-photo-parser
+```
+
+演練結果（2026-12-03，取得使用者同意後對正式 Go 函式執行）：帳戶的 Lambda 並行上限只有 10（見「不設定保留並行數」），但這個帳戶允許把保留並行數設為 0。設為 0 之後，AI 請求回 HTTP 503，Python 路由維持正常；以 `delete-function-concurrency` 恢復後，`get-function-concurrency` 沒有輸出（沒有殘留設定）。所以 1a 可以直接使用；只有日後指令被拒絕（例如帳戶設定改變）時，才改用 1b。
+
+**1b. 立即止血（備案，尚未實測）：1a 失敗時，以 `update-stage` 把 AI 路由的節流暫時設為 0**
+
+**這個做法沒有演練過**：2026-12-03 的上線驗收只演練了 1a，因為帳戶允許設為 0，所以沒有執行 `update-stage`。API Gateway 是否接受節流值 0、`apigateway:PATCH` 的權限是否足夠，都還沒有確認；只在 1a 失敗時才使用，執行時要照下面的做法以 `get-stage` 確認結果。
+
+把正式 stage 中 AI 路由的 `RouteSettings` 暫時改成每秒 0 個請求、突發 0：AI 提交一律回 HTTP 429，不會呼叫 Go 函式，Python 路由不受影響。正式 stage 的 `RouteSettings` 只有 AI 路由這一項，所以整個取代不會動到其他路由；`DetailedMetricsEnabled` 維持和模板相同的值（正式環境是開啟，與 stage 預設相同）。這需要 `apigateway:PATCH`（只限正式 API 的 stage），同樣來自上線 AI 解析時新增的政策版本。
+
+```bash
+PROD_API_ID="$(jq -r '.[] | select(.ParameterKey=="ProdApiId") | .ParameterValue' \
+  infra/params/naver-account-bootstrap.json)"
+PROD_STAGE="$(jq -r '.[] | select(.ParameterKey=="StageName") | .ParameterValue' infra/params/prod-api-gateway.json)"
+
+# 止血：AI 路由的節流設為 0
+aws apigatewayv2 update-stage --api-id "$PROD_API_ID" --stage-name "$PROD_STAGE" \
+  --route-settings '{"POST /api/photos/agent":{"ThrottlingRateLimit":0,"ThrottlingBurstLimit":0,"DetailedMetricsEnabled":true}}'
+
+# 確認
+aws apigatewayv2 get-stage --api-id "$PROD_API_ID" --stage-name "$PROD_STAGE" --query RouteSettings
+```
+
+這同樣是 stack 外的緊急修改，**恢復要把節流設回模板的值**（每秒 2 個請求、突發 5 個，詳細指標與 stage 預設相同，以 `infra/api-gateway.yaml` 為準，不要憑記憶），再以 `get-stage` 確認與模板相同，最後對 `prod-api-gateway` 做漂移偵測確認沒有差異（做法見「驗證與漂移偵測」）：
+
+```bash
+aws apigatewayv2 update-stage --api-id "$PROD_API_ID" --stage-name "$PROD_STAGE" \
+  --route-settings '{"POST /api/photos/agent":{"ThrottlingRateLimit":2,"ThrottlingBurstLimit":5,"DetailedMetricsEnabled":true}}'
+
+# 確認與模板相同：RouteSettings 只有 POST /api/photos/agent 一項，值是 2、5 與 true
+aws apigatewayv2 get-stage --api-id "$PROD_API_ID" --stage-name "$PROD_STAGE" --query RouteSettings
+```
+
+API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都不能用時（1a 被拒絕、1b 又不被接受），回到長期關閉的做法（要走 PR 與發版），並先到 Anthropic Console 調低用量上限止血。
+
+為什麼不是「以模板重新套用」就好：模板沒有變更時，`aws cloudformation deploy` 的變更集是空的，CloudFormation 只比對模板，不會把 stack 外的修改改回來。有發版也一樣：CloudFormation 只更新模板中屬性有變的資源，只有 `ApiStage` 本身的設定在模板中改變時，才會重新套用 stage 的設定；其他發版（例如下一次 Backend CD 只改了別的資源）都不會恢復被 `update-stage` 改掉的節流。所以 1b 的恢復一律以上面的 `update-stage` 設回模板的值，並以 `get-stage` 與漂移偵測確認；不要期待 CD 自動恢復，也不必因此凍結其他發版。
+
+**2. 長期關閉：移除 AI 路由並發版**
+
+立即止血只是暫時的。AI 路由沒有開關（見「模板與 stack 一覽」），要長期關閉 AI 解析就得改模板：
+
+1. 修改 `infra/api-gateway.yaml`：移除 AI 路由、整合與呼叫權限（`AiAgentRoute`、`AiAgentIntegration`、`AiAgentInvokePermission`），以及 stage 的 `DependsOn` 與 `RouteSettings` 裡對它的引用；必要時一併移除 Python 的 `AI_IMAGE_HOSTS`（`infra/photo-resources.yaml`）。
+2. 經 PR 審查，bump `apps/backend/pyproject.toml` 的版號，由 Backend CD 部署。
+3. 同時發布 Web 版本，移除網站的「使用 AI 解析」開關（Web CD 與 Deploy Pages；開關不再有建置旗標，要改程式才能隱藏）。
+4. 在這些完成之前，立即止血的設定維持不動；完成後再恢復（`delete-function-concurrency`），或保留。`prod-ai-parser` 本身可以留著（沒有路由就不會被呼叫），之後要不要刪除另行決定（它的 export 被 API stack 匯入時不能刪，路由移除後才可以）。
+
+1a 的立即止血與恢復已在 2026-12-03 的上線驗收演練過一次（結果見 1a）；1b 沒有演練。測試環境的 AI 費用則由整個 stage 的節流限制（見「不設定保留並行數」），測試 stage 本來就只承載測試用的路由，所以整個 stage 節流是安全的。
 
 ## 發版檢查清單
 
@@ -825,10 +1060,12 @@ rm -rf "$WORK_DIR"
 **合併前：**
 
 - [ ] 後端程式、共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）或其參數檔有變動，已 bump `apps/backend/pyproject.toml` 的 `project.version`（沒 bump，Backend CD 會在版號檢查失敗、不部署）。
+- [ ] Go 程式、`infra/ai-parser.yaml` 或 `infra/params/prod-ai-parser.json` 有變動，已 bump `apps/backend-go/VERSION`（沒 bump，Backend Go CD 只會略過並輸出 notice，變更不會部署）。
 - [ ] Backend CI（含模板檢查）、Backend Go CI、Infra CI 都通過。
 - [ ] **共用模板或參數檔的變更，已經在測試環境預演過**：在本機以 `naver-test-deployer` 把這個分支的模板部署到測試環境（見「本機部署測試環境」，用 Deploy Test 不行，它固定使用 `main` 的模板）；或者合併後、bump 版號之前，先在 `main` 手動執行一次 Deploy Test，確認成功再 bump（這次合併的 Backend CD 會因版號未 bump 而失敗，屬於預期）。
 - [ ] 變更 IAM 權限、API 路由或刪除政策時，PR 說明有寫預期的變更集內容。
 - [ ] 改到 Python 的受管政策時，已確認正式政策的版本數少於 5；有人在 stack 之外替它建立過版本時，先請帳戶擁有者刪除非預設的舊版本（CloudFormation 更新時只保留上一個版本，正常情況下維持 2 個）。
+- [ ] **首次上線（或刪除後重建）**：合併前已依「首次建立 `prod-ai-parser`」在本機建立 `prod-ai-parser`，並以新增的 `NaverProdDeployerPolicy` 版本部署帳戶基礎 stack。原因：`prod-api-gateway` 無條件匯入 `prod-GoFunctionArn`，`prod-ai-parser` 不存在時 Backend CD 的更新會失敗並回滾；Backend Go CD 也只能更新既有的 stack，不能建立它。
 - [ ] 沒有改動 export 名稱（已被匯入的 export 不能改名或移除）。
 - [ ] 沒有把帳號 ID、含帳號 ID 的 ARN、測試 API 的 ID 或網址、secret 的 ARN 寫進任何檔案。
 - [ ] 改帳戶模板的話，已確認大小仍低於 51,200 位元組，且知道要在合併後由本機部署。
@@ -838,6 +1075,9 @@ rm -rf "$WORK_DIR"
 - [ ] Backend CD 的 `build`、`deploy`、`release` 三個 job 都成功，並建立了 `backend-v<version>` tag 與 Release。
 - [ ] 正式 API 的提交、狀態查詢、打包與 `/api/whatsNew` 都正常。
 - [ ] 兩個正式 stack 的漂移偵測沒有差異。
+- [ ] 有 bump `apps/backend-go/VERSION` 時，Backend Go CD 的 `build`、`deploy`、`release` 三個 job 都成功，並建立了 `backend-go-v<version>` tag 與 Release；`prod-ai-parser` 的漂移偵測沒有差異。沒有 bump 時它應該是成功並輸出略過的 notice：若 notice 說 Go 程式、模板或正式參數檔有變更，代表那些變更還沒部署，要 bump `apps/backend-go/VERSION`。
+- [ ] 同一次合併同時改了兩條發版線互相依賴的檔案時，確認提供方的 CD 先成功（見「兩條發版線的部署順序」）。
+- [ ] 第一次合併後，確認兩個 CD 的 `deploy` job 讀得到 `production` environment 的 `AWS_ACCOUNT_ID`（取得 AWS 憑證前的檢查通過），environment 的部署分支規則與 OIDC `sub` 都套用在被呼叫的 `deploy` job（這些只能在實際執行後確認）。
 - [ ] 若 `prod-photo-resources` 成功而 `prod-api-gateway` 失敗，重跑同一個 run（見「CI／CD 與一致性檢查」）。
 - [ ] 短時間內連續合併了多個 bump 版號的 PR 時，確認 `main` 目前宣告的版號那一個 Backend CD run 有成功部署；若它被取消，重跑它（見「CI／CD 與一致性檢查」）。
 
@@ -848,6 +1088,7 @@ rm -rf "$WORK_DIR"
 | 情境 | 做法 |
 | --- | --- |
 | 正式 stack 被刪除，資源因 `Retain` 都還在 | 以 `naver-prod-deployer` 經正式執行角色重新匯入（見「重新匯入正式資源」） |
+| `prod-ai-parser` 被刪除（要先關閉 termination protection），函式、角色與日誌群組因保留而還在 | 直接用「首次建立」的做法重新建立會因名稱重複而失敗，要依「重新匯入正式資源」的做法把它們匯入新建的 stack（`prod-photo-resources` 還在時，它匯入的 `prod-PhotoBucketName` 也還在），匯入後再開啟 termination protection；secret ARN 要重新給定 |
 | 帳戶基礎 stack 的角色損壞或被刪 | CD 本身依賴這些角色，只能在本機以 `naver-prod-deployer` 重新部署（見「部署帳戶基礎 stack」） |
 | 正式 HTTP API 被刪除 | 正式執行角色以「既有的 API ID」限定範圍，新的 API 有新的 ID，執行角色管不到，**無法從零重建**。需要由帳戶擁有者以管理身分在 stack 外重建 API，更新 `infra/params/naver-account-bootstrap.json` 的 `ProdApiId` 並重新部署帳戶基礎 stack，再依「重新匯入正式資源」接管。**API ID 會改變，正式網址跟著改**，要更新 Web 的 `VITE_API_BASE_URL` 並重新部署 Pages。若需要重建正式 API 變成常態，改以標籤限定正式 API（與測試一致） |
 | `naver-prod-deployer` 的金鑰遺失 | 由帳戶擁有者以 root 重新建立金鑰，並重新設定本機 profile |
@@ -860,7 +1101,7 @@ GitHub Actions 用 OIDC 登入 AWS，需要帳戶裡有一個 OIDC provider（�
 - 共用不會讓兩個專案取得對方的權限：每個專案的角色各自以 `sub` 限定自己的 repo。
 - `xmd-github-cd` 對 provider 設了 `DeletionPolicy` 與 `UpdateReplacePolicy` 都是 `Retain`，刪除那個 stack 時 provider 仍然保留。
 
-**症狀**：Backend CD 或 Deploy Test 的 `deploy` job 在「Configure AWS credentials」步驟失敗，訊息指出找不到 OpenID Connect provider 或無法 assume role。
+**症狀**：Backend CD、Backend Go CD 或 Deploy Test 的 `deploy` job 在「Configure AWS credentials」步驟失敗，訊息指出找不到 OpenID Connect provider 或無法 assume role。
 
 **確認與重建**：
 
@@ -902,17 +1143,18 @@ repo:<owner>@<ownerId>/<repo>@<repoId>:environment:<production 或 test>
 
 2. 更新 `infra/params/naver-account-bootstrap.json` 的 `GitHubSubjectPrefix`，經 PR 審查合併。
 3. 以 `naver-prod-deployer` 在本機重新部署 `naver-account-bootstrap`（見「部署帳戶基礎 stack」；這一步完成之前 CD 無法登入）。
-4. 轉移後重新確認 GitHub 設定（見「帳戶基礎 stack 與部署身分」的 `gh` 指令）：兩個 environment 的部署分支規則、secret `AWS_ACCOUNT_ID`、變數 `AWS_REGION`，以及 `use_immutable_subject` 仍為 `true`。
+4. 轉移後重新確認 GitHub 設定（見「帳戶基礎 stack 與部署身分」的 `gh` 指令）：兩個 environment 的部署分支規則、secret `AWS_ACCOUNT_ID`、`test` environment 的變數 `AWS_REGION`，以及 `use_immutable_subject` 仍為 `true`。
 
 ## 其他設計決策
 
 ### 不設定保留並行數
 
-Go 函式與 Python 函式都沒有設定 Lambda 的「保留並行數」（`ReservedConcurrentExecutions`）：
+Go 函式（測試與正式）與 Python 函式都沒有設定 Lambda 的「保留並行數」（`ReservedConcurrentExecutions`）：
 
-- 帳戶的 Lambda 並行上限只有 10，由帳戶內所有函式共用；Lambda 一律保留 100 個未保留並行數，所以上限 10 的帳戶無法替任何函式設定保留並行數。
-- 測試環境的 AI 費用改由測試 stage 的節流（每秒 2 個請求、突發 5 個）限制。
-- 代價：10 個並行數是共用的，測試的 Go 函式大量執行時，可能讓正式的 Python 函式或其他專案的函式被節流。
+- 帳戶的 Lambda 並行上限只有 10，由帳戶內所有函式共用；Lambda 一律保留 100 個未保留並行數，所以上限 10 的帳戶無法替任何函式設定大於 0 的保留並行數。這條限制只針對大於 0 的值：保留並行數會從未保留的並行數池扣除，而未保留的部分必須至少留下上面說的 100 個，上限 10 做不到；設為 0 不會占用任何並行數，不受這條限制，所以可以用於緊急止血（2026-12-03 已演練，見「AI 費用的緊急關閉」）。
+- AI 費用改由 API stage 的節流限制：**測試環境整個 stage 節流**（每秒 2 個請求、突發 5 個），因為測試 stage 只有測試用的路由；**正式環境只對 AI 路由節流**（同樣每秒 2 個請求、突發 5 個），因為正式 stage 還承載既有的 Python 路由，不能整個 stage 節流（HTTP API 不支援 AWS WAF，路由層級的節流只能以 stage 的 `RouteSettings` 設定）。
+- 代價：10 個並行數是共用的，Go 函式（測試或正式）大量執行時，可能讓正式的 Python 函式或其他專案的函式被節流。
+- 要立刻停掉正式的 AI 解析時，保留並行數是「緊急止血」才用的手動設定，不由模板管理（見「AI 費用的緊急關閉」）；2026-12-03 的演練確認這個帳戶允許把正式 Go 函式的保留並行數設為 0。
 - 日後在 Service Quotas 把帳戶的並行上限調高之後，可以用模板加回保留並行數。
 
 ### Python 自呼叫權限涵蓋帶版本的函式 ARN

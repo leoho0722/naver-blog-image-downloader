@@ -101,14 +101,69 @@ function getUrlInput() {
   return screen.getByRole("textbox");
 }
 
-// 取得 LeoKit 的「使用 AI 解析」開關（只有旗標開啟時才有）
+// 取得 LeoKit 的「使用 AI 解析」開關（每個建置都有）
 function getLeoKitToggle(name = "使用 AI 解析") {
   return screen.getByRole("switch", { name });
 }
 
+// 假 fetch 記錄下來的一次請求
+interface RecordedRequest {
+  // 請求路徑（相對於 API_BASE_URL），例如 /api/photos 或 /api/photos/agent
+  path: string;
+  // 請求內容（JSON）
+  body: Record<string, unknown>;
+  // Idempotency-Key 標頭的值；請求沒有帶這個標頭時為 null
+  idempotencyKey: string | null;
+}
+
+// 建立會記錄每個請求的假 fetch。
+// 送出請求（Python 或 AI 路徑）依路徑回不同的任務編號，查詢狀態一律回「失敗」，
+// 讓表單輪詢一次就結束並解除鎖定
+function createRecordingFetch(requests: RecordedRequest[]) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input).slice(API_BASE_URL.length);
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    requests.push({
+      path,
+      body,
+      idempotencyKey: new Headers(init?.headers).get("Idempotency-Key"),
+    });
+    const responseBody =
+      body.action === "status"
+        ? { status: "failed", result: { errors: ["測試用讀取錯誤"] } }
+        : {
+            job_id: path.endsWith("/agent")
+              ? "production-ai-job"
+              : "production-python-job",
+          };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => responseBody,
+    } as Response;
+  });
+}
+
+// 按下「擷取圖片」並推進假時間，讓表單送出請求、輪詢一次後結束
+async function submitAndPollOnce(
+  fetchMock: ReturnType<typeof createRecordingFetch>,
+) {
+  vi.stubGlobal("fetch", fetchMock);
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(
+      screen.getByRole("button", { name: "blogInputFetchButton" }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 describe("BlogInputForm 無障礙", () => {
   beforeEach(() => {
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "false");
     mockI18n.locale = "zh-TW";
     useBlogInputStore.getState().reset();
   });
@@ -136,12 +191,13 @@ describe("BlogInputForm 無障礙", () => {
     expect(paste).not.toHaveAttribute("aria-label");
   });
 
-  // spectra-scenario: web-blog-input / Use production photo extraction
-  it("旗標關閉時不顯示 AI 開關", () => {
+  // spectra-scenario: web-blog-input / Use LeoKit controls in every deployment
+  // spectra-scenario: web-blog-input / Show the AI switch without a build setting
+  it("每個建置都顯示 AI 開關，預設為關閉", () => {
     render(<BlogInputForm />);
 
     expect(getUrlInput()).toBeInTheDocument();
-    expect(screen.queryByRole("switch")).toBeNull();
+    expect(getLeoKitToggle()).toHaveAttribute("aria-checked", "false");
   });
 
   // spectra-scenario: web-blog-input / App validation replaces the native bubble
@@ -197,16 +253,15 @@ describe("BlogInputForm 無障礙", () => {
   );
 });
 
-describe("LeoKit 網址輸入區塊（旗標關閉）", () => {
+describe("LeoKit 網址輸入區塊（開關維持預設）", () => {
   beforeEach(() => {
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "false");
     mockI18n.locale = "zh-TW";
     useBlogInputStore.getState().reset();
   });
 
   // spectra-scenario: web-blog-input / Use LeoKit controls in every deployment
-  // spectra-scenario: web-blog-input / Use production photo extraction / Production submission uses the Python route
-  it("旗標關閉時以 LeoKit 呈現輸入框與兩個按鈕，沒有 AI 開關，送出走 Python 路徑", async () => {
+  // spectra-scenario: web-blog-input / Show the AI switch without a build setting
+  it("以 LeoKit 呈現輸入框、兩個按鈕與預設關閉的 AI 開關，開關維持預設時送出走 Python 路徑", async () => {
     const user = userEvent.setup();
     const requests: { path: string; body: Record<string, unknown> }[] = [];
     const fetchMock = vi.fn(
@@ -233,22 +288,29 @@ describe("LeoKit 網址輸入區塊（旗標關閉）", () => {
     expect(input).toHaveClass("lk-input");
     expect(input.closest(".lk-field")).not.toBeNull();
 
-    // 兩個按鈕都是 LeoKit 的 Button，畫面上也沒有其他按鈕
+    // 兩個按鈕都是 LeoKit 的 Button；除了開關之外，畫面上也沒有其他按鈕
+    // （開關雖然也是 <button>，但角色是 switch，不算一般按鈕）
     const paste = screen.getByRole("button", { name: "blogInputPaste" });
     const fetchButton = screen.getByRole("button", {
       name: "blogInputFetchButton",
     });
     expect(paste).toHaveClass("lk-btn");
     expect(fetchButton).toHaveClass("lk-btn");
-    expect(container.querySelectorAll(".lk-btn")).toHaveLength(2);
-    expect(container.querySelectorAll("button")).toHaveLength(2);
+    const buttons = Array.from(container.querySelectorAll("button"));
+    const plainButtons = buttons.filter(
+      (button) => button.getAttribute("role") !== "switch",
+    );
+    expect(plainButtons).toEqual([paste, fetchButton]);
 
-    // 「擷取圖片」是表單裡的送出按鈕，「貼上」不會送出表單；旗標關閉時沒有 AI 開關
+    // 「擷取圖片」是表單裡的送出按鈕，「貼上」不會送出表單；
+    // AI 開關也在表單裡，預設是關閉的
     const form = container.querySelector("form");
     expect(fetchButton.closest("form")).toBe(form);
     expect(fetchButton).toHaveAttribute("type", "submit");
     expect(paste).toHaveAttribute("type", "button");
-    expect(screen.queryByRole("switch")).toBeNull();
+    const toggle = getLeoKitToggle();
+    expect(toggle.closest("form")).toBe(form);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
 
     // 在 LeoKit 輸入框打字後按「擷取圖片」，表單送出並走 Python 解析的路徑
     await user.type(input, ARTICLE_URL);
@@ -390,9 +452,8 @@ describe("LeoKit 網址輸入區塊（旗標關閉）", () => {
   });
 });
 
-describe("LeoKit 測試部署控制項", () => {
+describe("LeoKit AI 開關控制項", () => {
   beforeEach(() => {
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
     mockI18n.locale = "zh-TW";
     useBlogInputStore.getState().reset();
   });
@@ -519,7 +580,7 @@ describe("LeoKit 測試部署控制項", () => {
   });
 
   // spectra-scenario: web-blog-input / Refresh accessible labels when the locale changes
-  // spectra-scenario: web-blog-input / Refresh accessible labels when the locale changes / Switch the test form from Traditional Chinese to English
+  // spectra-scenario: web-blog-input / Refresh accessible labels when the locale changes / Switch the form from Traditional Chinese to English
   it("語系改變時更新 TextField、Toggle 與按鈕的文字", () => {
     const { rerender } = render(<BlogInputForm />);
     const toggle = getLeoKitToggle();
@@ -563,9 +624,126 @@ describe("LeoKit 測試部署控制項", () => {
   });
 });
 
+describe("正式網站開放 AI 開關", () => {
+  beforeEach(() => {
+    // 正式網站與其他建置一樣，開關不靠任何建置設定，使用者不動它就走 Python 路徑
+    mockI18n.locale = "zh-TW";
+    useBlogInputStore.getState().reset();
+  });
+
+  // spectra-scenario: web-blog-input / Use production photo extraction
+  // spectra-scenario: web-blog-input / Use production photo extraction / Production submission uses the Python route
+  it("正式網站的 AI 開關預設未勾選，沒開啟就送出時走 Python 路徑", async () => {
+    const user = userEvent.setup();
+    const requests: RecordedRequest[] = [];
+    const fetchMock = createRecordingFetch(requests);
+
+    render(<BlogInputForm />);
+
+    // 開關存在、有正確的名稱，而且預設是未勾選
+    expect(getLeoKitToggle()).toHaveAttribute("aria-checked", "false");
+
+    // 開關維持預設，送出規格範例的網址
+    await user.type(getUrlInput(), ARTICLE_URL);
+    await submitAndPollOnce(fetchMock);
+
+    // 只送出一次請求到 Python 路徑，內容是 download 與文章網址，不帶 Idempotency-Key
+    const submissions = requests.filter(
+      (request) => request.body.action !== "status",
+    );
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].path).toBe(PYTHON_ROUTE);
+    expect(submissions[0].body).toEqual({
+      action: "download",
+      blog_url: ARTICLE_URL,
+    });
+    expect(submissions[0].idempotencyKey).toBeNull();
+    // 用回傳的任務編號查詢狀態
+    expect(
+      requests
+        .filter((request) => request.body.action === "status")
+        .map((request) => request.body.job_id),
+    ).toEqual(["production-python-job"]);
+    // 送出後開關仍是未勾選
+    expect(getLeoKitToggle()).toHaveAttribute("aria-checked", "false");
+  });
+
+  // spectra-scenario: web-blog-input / Use AI extraction in production
+  it("正式網站開啟 AI 開關後送到 AI 路徑並帶新的 Idempotency-Key，再以回傳的任務編號走 Python 狀態路徑輪詢", async () => {
+    const user = userEvent.setup();
+    const newKey = "00000000-0000-4000-8000-000000000021";
+    const randomUuidSpy = vi.spyOn(crypto, "randomUUID");
+    randomUuidSpy.mockReturnValue(newKey);
+    const requests: RecordedRequest[] = [];
+    const fetchMock = createRecordingFetch(requests);
+
+    try {
+      render(<BlogInputForm />);
+      await user.type(getUrlInput(), ARTICLE_URL);
+
+      // 用 Space 鍵開啟開關
+      const toggle = getLeoKitToggle();
+      toggle.focus();
+      await user.keyboard(" ");
+      expect(toggle).toHaveAttribute("aria-checked", "true");
+
+      await submitAndPollOnce(fetchMock);
+    } finally {
+      randomUuidSpy.mockRestore();
+    }
+
+    // 只送出一次請求到 AI 路徑，帶這次提交新產生的鍵，內容只有文章網址
+    const submissions = requests.filter(
+      (request) => request.body.action !== "status",
+    );
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0].path).toBe(`${PYTHON_ROUTE}/agent`);
+    expect(submissions[0].body).toEqual({ blog_url: ARTICLE_URL });
+    expect(submissions[0].idempotencyKey).toBe(newKey);
+    // 用回傳的任務編號，經既有的 Python 狀態路徑查詢，狀態查詢不帶 Idempotency-Key
+    const statusRequests = requests.filter(
+      (request) => request.body.action === "status",
+    );
+    expect(statusRequests.map((request) => request.path)).toEqual([
+      PYTHON_ROUTE,
+    ]);
+    expect(statusRequests.map((request) => request.body.job_id)).toEqual([
+      "production-ai-job",
+    ]);
+    expect(statusRequests[0].idempotencyKey).toBeNull();
+  });
+});
+
+describe("沒有任何 AI 建置設定的建置", () => {
+  beforeEach(() => {
+    // 只設定網站一定要有的 API 位置與階段，除此之外沒有任何與 AI 解析有關的建置設定
+    vi.stubEnv("VITE_API_BASE_URL", "https://test.example.com");
+    vi.stubEnv("VITE_API_STAGE", "stage");
+    mockI18n.locale = "zh-TW";
+  });
+
+  // spectra-scenario: web-blog-input / Show the AI switch without a build setting
+  it("只設定 VITE_API_BASE_URL 與 VITE_API_STAGE 時，表單仍在網址輸入框下方顯示預設關閉的 AI 開關", async () => {
+    // 清掉已載入的模組，讓表單與它用到的設定檔以上面兩個設定重新載入
+    vi.resetModules();
+    const { default: FreshBlogInputForm } =
+      await import("../../../components/blog-input/BlogInputForm");
+
+    render(<FreshBlogInputForm />);
+
+    // 開關存在、有正確的名稱，而且預設是未勾選
+    const toggle = getLeoKitToggle();
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    // 開關在網址輸入框之後，畫面上位於輸入框下方
+    expect(
+      getUrlInput().compareDocumentPosition(toggle) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+});
+
 describe("BlogInputForm 錯誤訊息套用多語系", () => {
   beforeEach(() => {
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "false");
     // 英文語系，且 labels 沒列出的鍵改讀 en.json 的真實英文翻譯
     mockI18n.locale = "en";
     mockI18n.useRealEnglishMessages = true;

@@ -62,7 +62,7 @@ S3_BUCKET_NAME=your_s3_bucket_name
 
 | 環境 | 怎麼部署 | 說明 |
 |------|----------|------|
-| 正式 | 合併到 `main`，由 **Backend CD** 自動部署 | 以 GitHub OIDC 取得正式部署角色，建好映像後經 CloudFormation 依序更新 `prod-photo-resources` 與 `prod-api-gateway`，兩個 stack 都成功才建立 tag 與 Release |
+| 正式 | 合併到 `main`，由 **Backend CD** 自動部署 | 以 GitHub OIDC 取得正式部署角色，建好映像後經 CloudFormation 依序更新 `prod-photo-resources` 與 `prod-api-gateway`，兩個 stack 都成功才建立 tag 與 Release。Go 版 AI 解析器（`prod-ai-parser`）有自己的版號與 **Backend Go CD**，不在這裡部署，見 [`apps/backend-go/README.md`](../backend-go/README.md) |
 | 測試 | 手動執行 **Deploy Test** workflow（`.github/workflows/deploy-test.yml`） | 輸入要部署的分支或 commit，映像取自該 commit，模板與參數檔一律取自 `main`；合併到 `main` 不會部署測試環境 |
 | 帳戶基礎（部署角色、執行角色、ECR repository） | 本機以暫時啟用的 `naver-prod-deployer` 部署 | 不由 CD 部署；步驟見 [`infra/README.md`](../../infra/README.md) |
 
@@ -240,12 +240,14 @@ S3 路徑格式：`whatsnew/<version>/whats_new_<locale>.json`
   - Ruff lint + format 檢查。PR 事件下若檢查失敗會自動 `ruff --fix` 並 commit 回 PR branch；`push` 事件下若偵測到未 format 程式則直接 fail（防繞過）。
   - Python 單元測試。
   - 模板檢查：對兩份共用模板執行 `cfn-lint`，並執行 `infra/contract` 的 `shared` 一致性測試，作為部署到正式環境前的關卡。
-- **Backend CD**（`.github/workflows/backend-cd.yml`）：Backend CI 成功後透過 `workflow_run` 觸發。三個 job 都只處理「本 repo 推送到 `main` 的 commit」：CI 必須成功、由 `push` 觸發、來源 repository 是本 repo（不是 fork）、分支是 `main`，而且 checkout 的 commit 必須是 `origin/main` 的祖先，否則 job 失敗。
+- **Backend CD**（`.github/workflows/backend-cd.yml`）：Backend CI 成功後透過 `workflow_run` 觸發。檔案本身只剩觸發條件、來源條件、workflow 層級的權限與 `concurrency`，以及一個傳入 Python 元件設定的呼叫 job；`build`、`deploy`、`release` 三個 job 的步驟在可重複使用的 workflow `.github/workflows/deploy-backend-component.yml`（Backend Go CD 也呼叫它）。每個 job 都只處理「本 repo 推送到 `main` 的 commit」：CI 必須成功、由 `push` 觸發、來源 repository 是本 repo（不是 fork）、分支是 `main`，而且 checkout 的 commit 必須是 `origin/main` 的祖先，否則 job 失敗。
   1. **build**（只有 `contents: read`，沒有任何 AWS 權限）：從 `apps/backend/pyproject.toml` 讀取 `project.version`，組成 `backend-v<semver>` tag；該 tag 已存在即 fail（強制發版前先 bump version）；建構 Docker 映像（context = `apps/backend`）並存成 artifact（保存 1 天）。
   2. **deploy**（`environment: production`，唯一能申請 OIDC token 的 job）：載入 build 建好的映像，以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR；再以映像 digest、`infra/params/` 的參數檔與正式 CloudFormation 執行角色，依序更新 `prod-photo-resources` 與 `prod-api-gateway`。這個 job 不安裝任何套件，也不執行該 commit 的腳本。
   3. **release**（只有 `contents: write`）：取得自上次 tag 以來的 commit 記錄（路徑含 `apps/backend`、兩份共用模板與參數檔）；在 macOS runner 以 LKAIKit 的 `lkai`（供應商與模型設定於 `.github/lkai.json`）生成正體中文 Release Notes（fallback: 原始 commit log）；在已部署的 commit 上建立 git tag `backend-v<semver>` 並發布 GitHub Release（title = `Backend v<semver>`）。
 
-**GitHub 設定**：`production` environment（部署分支只允許 `main`）的 secret `AWS_ACCOUNT_ID` 與變數 `AWS_REGION`；repository secret `LKAI_ANTHROPIC_API_KEY`（Release Notes）。Backend CD 不再使用任何 AWS 金鑰。
+**GitHub 設定**：`production` environment（部署分支只允許 `main`）的 secret `AWS_ACCOUNT_ID`；repository secret `LKAI_ANTHROPIC_API_KEY`（Release Notes）。Backend CD 不再使用任何 AWS 金鑰。區域與帳號 ID 的來源：
+- **區域**（`ap-northeast-1`）由 `backend-cd.yml` 以輸入 `aws_region` 傳給可重複使用的 workflow，不再讀 `production` environment 的變數 `AWS_REGION`（呼叫端的 job 不能使用 environment，讀不到它）。
+- **帳號 ID** `AWS_ACCOUNT_ID` 不由呼叫端傳入：它是 `production` environment 的 secret，由被呼叫的 workflow 裡宣告 `environment: production` 的 `deploy` job 直接讀取，並在取得 AWS 憑證前檢查它是 12 位數字。呼叫端只以指名的方式傳入 Release Notes 用的三個 `LKAI_*` 金鑰。
 
 **發版流程**：修改 `apps/backend/pyproject.toml` 的 `project.version` → 經 PR merge 到 main → Backend CI 綠 → Backend CD 自動部署並建立 `backend-v<version>` release。程式、共用模板或參數檔有變動都要 bump 版號，沒有 bump 時 Backend CD 在 build job 失敗、不部署。
 

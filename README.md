@@ -32,7 +32,7 @@ Lambda 執行 Playwright 爬蟲時間常超過 API Gateway 29 秒硬限制，因
 
 ```text
 apps/backend/     — Python AWS Lambda backend（詳見 apps/backend/README.md）
-apps/backend-go/  — Go AI 照片解析服務（目前只部署到測試環境，詳見 apps/backend-go/README.md）
+apps/backend-go/  — Go AI 照片解析服務（測試與正式環境都有部署，有自己的版號與 Backend Go CD，詳見 apps/backend-go/README.md）
 apps/web/         — Vite + React 19 + TypeScript Web app（含 landing 頁與 Web SPA，詳見 apps/web/CLAUDE.md）
 infra/            — CloudFormation 模板、各環境參數檔與一致性測試（詳見 infra/README.md）
 openspec/         — Spectra SDD specs 與 change proposals
@@ -105,7 +105,7 @@ pnpm install --frozen-lockfile
 pnpm dev      # 開發伺服器 http://localhost:5173
 ```
 
-後端沒有本機部署指令：正式環境由 Backend CD 在合併到 `main` 後經 CloudFormation 自動部署，測試環境由手動觸發的 Deploy Test workflow 部署，細節見 [`infra/README.md`](infra/README.md)。
+後端沒有本機部署指令：正式環境在合併到 `main` 後經 CloudFormation 自動部署（Python 由 Backend CD，Go AI 解析器由 Backend Go CD，兩者各有自己的版號），測試環境由手動觸發的 Deploy Test workflow 部署，細節見 [`infra/README.md`](infra/README.md)。
 
 各元件的完整設定、部署流程與細節請參閱：
 
@@ -134,13 +134,15 @@ pnpm dev      # 開發伺服器 http://localhost:5173
 
 ## CI/CD（GitHub Actions）
 
-各元件皆有獨立的 CI/CD workflow，CI 成功後自動觸發 CD。Backend CD 與 Web CD 只處理「本 repo 推送到 `main` 的 commit」：fork 或 PR 觸發的 CI 就算成功，CD 的 job 也不會執行。Release Notes 與 PR 審查統一透過 [LKAIKit](https://github.com/leoho0722/LKAIKit) 的 `lkai` CLI 呼叫 AI（供應商與模型設定於 `.github/lkai.json`：PR 審查使用 `review` 設定，目前為 Anthropic `claude-opus-5-5`；Release Notes 使用 `default` 設定，目前為 `claude-sonnet-5-5`；`lkai` 只能在 macOS runner 執行），生成正體中文內容，Release Notes 在 AI 失敗時 fallback 至原始 commit log。
+各元件皆有獨立的 CI/CD workflow，CI 成功後自動觸發 CD。Backend CD、Backend Go CD 與 Web CD 只處理「本 repo 推送到 `main` 的 commit」：fork 或 PR 觸發的 CI 就算成功，CD 的 job 也不會執行。Release Notes 與 PR 審查統一透過 [LKAIKit](https://github.com/leoho0722/LKAIKit) 的 `lkai` CLI 呼叫 AI（供應商與模型設定於 `.github/lkai.json`：PR 審查使用 `review` 設定，目前為 Anthropic `claude-opus-5-5`；Release Notes 使用 `default` 設定，目前為 `claude-sonnet-5-5`；`lkai` 只能在 macOS runner 執行），生成正體中文內容，Release Notes 在 AI 失敗時 fallback 至原始 commit log。
 
 | Workflow | 觸發條件 | 說明 |
 |----------|----------|------|
 | Backend CI | `apps/backend/**`、兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）與其參數檔變動 | Ruff lint + format 檢查、Python 單元測試、共用模板的 `cfn-lint` 與一致性測試 |
-| Backend CD | Backend CI 成功（限本 repo 推送到 `main` 的 commit） | 建置映像（無 AWS 權限）→ 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 更新 `prod-photo-resources` 與 `prod-api-gateway` → git tag + Release |
-| Backend Go CI | `apps/backend-go/**`、AI 解析器相關模板與 `infra/contract/**` 變動 | Go 格式、靜態檢查與測試，以及 AI 解析器模板的一致性測試 |
+| Backend CD | Backend CI 成功（限本 repo 推送到 `main` 的 commit） | 呼叫可重複使用的部署 workflow：建置映像（無 AWS 權限）→ 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 更新 `prod-photo-resources` 與 `prod-api-gateway` → git tag（`backend-v<version>`）+ Release；版號已發布時失敗 |
+| Backend Go CI | `apps/backend-go/**`（含版號檔 `VERSION`）、AI 解析器模板與參數檔（測試與正式）、兩份共用模板或 `infra/contract/**` 變動 | Go 格式、靜態檢查與測試，以及 AI 解析器模板的一致性測試 |
+| Backend Go CD | Backend Go CI 成功（限本 repo 推送到 `main` 的 commit） | 呼叫同一個可重複使用的部署 workflow：建置 Go 映像（無 AWS 權限）→ 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 更新 `prod-ai-parser` → git tag（`backend-go-v<version>`）+ Release；版號已發布時略過並輸出 notice，逐一註明 Go 程式、模板與正式參數檔有沒有尚未部署的變更 |
+| 可重複使用的部署 workflow（`deploy-backend-component.yml`） | 只能被 Backend CD 與 Backend Go CD 呼叫，不會被事件直接觸發 | `build`、`deploy`、`release` 三個 job 的全部步驟；元件的設定（版號檔、tag 前綴、Dockerfile、stack 清單等）由呼叫端傳入 |
 | Infra CI | `infra/**` 或 `.github/workflows/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、帳戶模板與 workflow 結構的一致性測試（只檢查，不部署） |
 | Deploy Test | 手動執行（`workflow_dispatch`） | 輸入要部署的分支或 commit，建置 Go 與 Python 映像並更新三個測試 stack；模板與參數檔一律取自 `main`，合併到 `main` 不會部署測試環境 |
 | Web CI | `apps/web/**` 變動 | TypeScript 檢查 + Vitest 測試 + Vite build + Prettier 格式檢查 |

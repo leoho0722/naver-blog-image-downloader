@@ -4,10 +4,6 @@
     "ParameterValue": "prod"
   },
   {
-    "ParameterKey": "EnableAiParser",
-    "ParameterValue": "false"
-  },
-  {
     "ParameterKey": "ApiName",
     "ParameterValue": "naver-blog-image-downloader-API"
   },

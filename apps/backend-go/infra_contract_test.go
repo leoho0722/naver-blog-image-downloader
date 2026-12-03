@@ -32,7 +32,7 @@ const (
 	apiGatewayTemplateFile = "api-gateway.yaml"
 	// aiParserTemplateFile 是 AI 解析器模板的檔名，內含 Go 函式、執行角色與日誌群組，模型與圖片主機清單直接寫在裡面。
 	aiParserTemplateFile = "ai-parser.yaml"
-	// photoResourcesTemplateFile 是照片服務資源模板的檔名，內含 S3 儲存桶與 Python 函式 (開啟 AI 解析器時帶有圖片主機清單)。
+	// photoResourcesTemplateFile 是照片服務資源模板的檔名，內含 S3 儲存桶與 Python 函式 (兩個環境的 Python 函式都帶有圖片主機清單)。
 	photoResourcesTemplateFile = "photo-resources.yaml"
 )
 
@@ -40,6 +40,8 @@ const (
 const (
 	// aiRouteID 是 API Gateway 模板裡 Go 解析器的 AI 路由。
 	aiRouteID = "AiAgentRoute"
+	// aiIntegrationID 是 API Gateway 模板裡，把 AI 路由接到 Go 函式的整合。
+	aiIntegrationID = "AiAgentIntegration"
 	// aiPermissionID 是 API Gateway 模板裡，允許 API Gateway 呼叫 Go 函式的權限。
 	aiPermissionID = "AiAgentInvokePermission"
 	// goFunctionID 是 AI 解析器模板裡的 Go Lambda 函式。
@@ -94,6 +96,53 @@ func indentOf(line string) int {
 func isIgnorableLine(line string) bool {
 	trimmed := strings.TrimSpace(line)
 	return trimmed == "" || strings.HasPrefix(trimmed, "#")
+}
+
+// stripTrailingComment 去掉一行 YAML 後面的行尾註解：註解從「空白或 tab 加 #」開始，連同前面多出來的空白與 tab 一起去掉。
+// 引號字串裡的 # 不是註解：逐字掃描並記住目前是否在單引號或雙引號裡，只有不在引號裡的「空白或 tab 加 #」才算註解開頭；
+// 如果 # 之前有沒有成對的引號 (例如只有開頭的引號)，就當成還在字串裡，保留整行，不會誤刪內容。
+// 雙引號字串裡的反斜線會跳脫下一個字元 (例如 \")；單引號字串裡連續兩個單引號代表一個單引號，逐字掃描時會先關閉再開啟，結果相同。
+// 整行都是註解的行 (# 在行首或前面只有縮排) 不是這個函式要處理的對象，由 isIgnorableLine 判斷。
+func stripTrailingComment(line string) string {
+	// quote 是目前所在的引號字元 (單引號或雙引號)，不在引號裡時是 0
+	var quote byte
+	for index := 0; index < len(line); index++ {
+		char := line[index]
+		switch {
+		case quote != 0:
+			if char == '\\' && quote == '"' {
+				// 跳過被跳脫的下一個字元
+				index++
+			} else if char == quote {
+				quote = 0
+			}
+		case char == '\'' || char == '"':
+			quote = char
+		case char == '#' && index > 0 && (line[index-1] == ' ' || line[index-1] == '\t'):
+			return strings.TrimRight(line[:index], " \t")
+		}
+	}
+	return line
+}
+
+// removedSwitchNames 是已經從共用模板移除的開關名稱：參數 EnableAiParser 與條件 AiParserEnabled，
+// AI 路由在兩個環境一律建立，模板的程式碼裡不能再出現這兩個名稱。
+var removedSwitchNames = []string{"EnableAiParser", "AiParserEnabled"}
+
+// removedSwitchesIn 回傳這一行的程式碼部分仍然引用的已移除開關名稱 (依 removedSwitchNames 的順序)，沒有引用時回傳 nil。
+// 整行註解與行尾註解 (見 stripTrailingComment) 都不算：說明「原本的開關已移除」的註解可以寫出舊名稱，不會被誤判成還在引用。
+func removedSwitchesIn(line string) []string {
+	if isIgnorableLine(line) {
+		return nil
+	}
+	code := stripTrailingComment(line)
+	var found []string
+	for _, name := range removedSwitchNames {
+		if strings.Contains(code, name) {
+			found = append(found, name)
+		}
+	}
+	return found
 }
 
 // splitKeyValue 把「名稱: 值」拆成名稱與值；只有「名稱:」(後面沒有值) 時，值為空字串。
@@ -195,22 +244,6 @@ func (node yamlNode) hasKey(key string) bool {
 	return false
 }
 
-// listItems 依出現順序回傳這個區塊的「- 項目」清單項目 (去掉開頭的「- 」與前後空白)；
-// 只看直接子項目那一層的縮排，更深的內容不算。
-func (node yamlNode) listItems() []string {
-	indent := node.childIndent()
-	var items []string
-	for _, line := range node.lines {
-		if isIgnorableLine(line) || indentOf(line) != indent {
-			continue
-		}
-		if item, ok := strings.CutPrefix(strings.TrimSpace(line), "- "); ok {
-			items = append(items, strings.TrimSpace(item))
-		}
-	}
-	return items
-}
-
 // child 與 findChild 相同，但找不到時讓測試失敗並說明是哪一段不見了。
 func (node yamlNode) child(t *testing.T, key string) yamlNode {
 	t.Helper()
@@ -282,19 +315,15 @@ func invokePermissionPath(t *testing.T, template yamlNode, permissionID string) 
 }
 
 // imageHostsValue 取出函式環境變數 AI_IMAGE_HOSTS 在模板裡寫的圖片主機清單 (逗號分隔的字面值)。
-// 值直接寫在同一行 (Go 函式) 時取該值；寫成「!If」(Python 函式：AI 解析器開啟才設定) 時，
-// 取 !If 清單裡「條件成立」的那一項 (第二項)。
+// Go 函式與 Python 函式都沒有開關，兩個環境一律設定，所以值必須直接寫在同一行；
+// 寫成「!If」或其他內建函式 (代表又有條件才設定) 時讓測試失敗。
 func imageHostsValue(t *testing.T, variables yamlNode) string {
 	t.Helper()
 	value := variables.scalar(t, imageHostsEnvName)
-	if value != "!If" {
-		return unquoteYAMLScalar(value)
+	if strings.HasPrefix(value, "!") {
+		t.Fatalf("%s 的 %s 寫成 %q，必須直接寫成圖片主機清單的字面值：兩個函式都沒有開關，不能用 !If 或其他內建函式", variables.path, imageHostsEnvName, value)
 	}
-	items := variables.child(t, imageHostsEnvName).listItems()
-	if len(items) != 3 {
-		t.Fatalf("%s 的 %s 寫成 !If，應該剛好有「條件、成立時的值、不成立時的值」三項，實際有 %d 項：%q", variables.path, imageHostsEnvName, len(items), items)
-	}
-	return unquoteYAMLScalar(items[1])
+	return unquoteYAMLScalar(value)
 }
 
 // sortedHosts 把逗號分隔的主機清單拆開、去掉前後空白並排序，用來和 Go 的核准清單比對 (不看順序，重複或空白項目會讓兩邊不相等)。
@@ -338,6 +367,64 @@ func TestInfraAIInvokePermissionMatchesAgentPhotoPath(t *testing.T) {
 	}
 }
 
+// spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
+//
+// TestInfraAIResourcesHaveNoSwitch 驗證 AI 路由沒有關閉的開關：API 模板的 AI 路由、整合與呼叫權限都沒有 Condition
+// (兩個環境一律建立)，兩份共用模板 (API 模板與照片服務資源模板) 的有效程式行 (不含整行註解與行尾註解) 也沒有任何地方引用
+// 已移除的參數 EnableAiParser 與條件 AiParserEnabled。Python 函式的 AI_IMAGE_HOSTS 必須是字面值，由 imageHostsValue 檢查。
+// 求值後兩個環境實際建立的資源，由 infra/contract/shared 檢查。
+func TestInfraAIResourcesHaveNoSwitch(t *testing.T) {
+	apiGateway := loadInfraTemplate(t, apiGatewayTemplateFile)
+	resources := apiGateway.child(t, "Resources")
+	for _, resourceID := range []string{aiRouteID, aiIntegrationID, aiPermissionID} {
+		if resources.child(t, resourceID).hasKey("Condition") {
+			t.Errorf("%s 的資源 %s 有 Condition：AI 路由、整合與呼叫權限在兩個環境一律建立，不能有開關", apiGatewayTemplateFile, resourceID)
+		}
+	}
+
+	for _, fileName := range []string{apiGatewayTemplateFile, photoResourcesTemplateFile} {
+		template := loadInfraTemplate(t, fileName)
+		for _, line := range template.lines {
+			for _, removed := range removedSwitchesIn(line) {
+				t.Errorf("%s 仍然引用已移除的開關 %s：%q", fileName, removed, strings.TrimSpace(line))
+			}
+		}
+	}
+}
+
+// TestRemovedSwitchesIgnoreTrailingComments 驗證檢查舊開關名稱時，整行註解與行尾註解都不算引用，
+// 引號字串裡的 # 則不是註解，字串裡的舊名稱仍然算引用：
+// 只略過整行註解的話，「Foo: bar  # 原本的 AiParserEnabled 已移除」這種行尾註解會被誤判成還在引用。
+func TestRemovedSwitchesIgnoreTrailingComments(t *testing.T) {
+	cases := []struct {
+		// name 是案例名稱。
+		name string
+		// line 是模板裡的一行。
+		line string
+		// want 是預期找到的已移除開關名稱，沒有引用時是 nil。
+		want []string
+	}{
+		{"行尾註解提到舊名稱", "Foo: bar  # 原本的 AiParserEnabled 已移除", nil},
+		{"行尾以 tab 接 # 的註解提到舊名稱", "Foo: bar\t# 原本的 AiParserEnabled 已移除", nil},
+		{"整行註解提到舊名稱", "    # 原本的 EnableAiParser 已移除", nil},
+		{"程式碼引用舊名稱", "Condition: AiParserEnabled", []string{"AiParserEnabled"}},
+		{"程式碼引用舊名稱而且有行尾註解", "Default: !Ref EnableAiParser  # 說明", []string{"EnableAiParser"}},
+		{"兩個舊名稱都在程式碼裡", "Value: !If [AiParserEnabled, EnableAiParser, x]", []string{"EnableAiParser", "AiParserEnabled"}},
+		{"雙引號字串裡的 # 不是註解", `Description: "請見 # AiParserEnabled"`, []string{"AiParserEnabled"}},
+		{"單引號字串裡的 # 不是註解，之後的行尾註解才是", `Description: 'a # EnableAiParser'  # AiParserEnabled`, []string{"EnableAiParser"}},
+		{"# 前面沒有空白不是註解", "Foo: a#AiParserEnabled", []string{"AiParserEnabled"}},
+		{"# 之前有未成對的引號時保留整行", "Foo: it's # AiParserEnabled", []string{"AiParserEnabled"}},
+		{"沒有任何舊名稱", "Foo: bar  # 一般的註解", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := removedSwitchesIn(c.line); !slices.Equal(got, c.want) {
+				t.Errorf("%q 找到的舊開關必須是 %q，實際是 %q", c.line, c.want, got)
+			}
+		})
+	}
+}
+
 // spectra-scenario: infrastructure-environments / Change a fixed value through the template
 //
 // TestInfraGoModelMatchesGoPattern 驗證 AI 解析器模板直接寫在 Go 函式環境變數裡的模型名稱，符合 Go 程式實際用來檢查模型名稱的規則 modelNamePattern，
@@ -354,9 +441,11 @@ func TestInfraGoModelMatchesGoPattern(t *testing.T) {
 }
 
 // spectra-scenario: backend-ai-photo-parser / Keep the API key out of the function configuration
+// spectra-scenario: backend-ai-photo-parser / Keep the API key out of the production function configuration
 //
 // TestInfraGoFunctionPassesSecretARNAndNoAPIKey 驗證 Go 函式的環境變數只透過 secret ARN 取得金鑰：參照 AnthropicSecretArn 參數的變數名稱，
 // 就是 Go 程式讀取 secret ARN 的環境變數名稱 anthropicSecretARNEnv，而且函式設定裡沒有直接放金鑰的 ANTHROPIC_API_KEY。
+// 兩個環境共用同一份 AI 解析器模板，所以這個檢查同時適用正式函式 (正式參數檔求值後的檢查在 infra/contract/aiparser)。
 func TestInfraGoFunctionPassesSecretARNAndNoAPIKey(t *testing.T) {
 	template := loadInfraTemplate(t, aiParserTemplateFile)
 	variables := functionEnvironment(t, template, goFunctionID)
@@ -381,7 +470,7 @@ func TestInfraGoFunctionPassesSecretARNAndNoAPIKey(t *testing.T) {
 
 // TestInfraImageHostsMatchGoApprovedList 驗證兩份模板寫的圖片主機清單，都剛好等於 Go 程式的核准清單 approvedImageHosts：
 // AI 解析器模板的 Go 函式 (Go 程式只接受核准清單內的主機，多一個或少一個都會讓函式設定錯誤)，
-// 以及照片服務資源模板的 Python 函式 (AI 解析器開啟時，打包 AI 任務會讀取同一份清單)。比對時不看順序。
+// 以及照片服務資源模板的 Python 函式 (兩個環境一律設定，打包 AI 任務會讀取同一份清單)。比對時不看順序。
 func TestInfraImageHostsMatchGoApprovedList(t *testing.T) {
 	want := slices.Sorted(maps.Keys(approvedImageHosts))
 

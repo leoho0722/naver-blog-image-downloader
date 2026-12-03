@@ -44,6 +44,10 @@
     "ParameterValue": "naver-blog-image-downloader-lambda"
   },
   {
+    "ParameterKey": "ProdGoEcrRepositoryName",
+    "ParameterValue": "prod-go-agent-photo-parser"
+  },
+  {
     "ParameterKey": "TestGoEcrRepositoryName",
     "ParameterValue": "test-go-agent-photo-parser"
   },

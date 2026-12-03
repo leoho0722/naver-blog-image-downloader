@@ -26,7 +26,7 @@ const (
 	testAccount = "ACCOUNT"
 )
 
-// 帳戶基礎模板裡八個資源的邏輯名稱。
+// 帳戶基礎模板裡九個資源的邏輯名稱。
 const (
 	// prodDeployRoleID 是正式部署角色 naver-deploy-prod 的邏輯名稱。
 	prodDeployRoleID = "ProdDeployRole"
@@ -40,6 +40,8 @@ const (
 	permissionsBoundaryID = "TestPermissionsBoundary"
 	// prodEcrRepositoryID 是正式 Python 映像 repository 的邏輯名稱。
 	prodEcrRepositoryID = "ProdEcrRepository"
+	// prodGoEcrRepositoryID 是正式 Go 映像 repository 的邏輯名稱。
+	prodGoEcrRepositoryID = "ProdGoEcrRepository"
 	// testGoEcrRepositoryID 是測試 Go 映像 repository 的邏輯名稱。
 	testGoEcrRepositoryID = "TestGoEcrRepository"
 	// testPythonEcrRepositoryID 是測試 Python 映像 repository 的邏輯名稱。

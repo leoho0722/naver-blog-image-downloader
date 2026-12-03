@@ -290,6 +290,288 @@ func deployTestTouchesTestStack(token string) bool {
 		strings.Contains(token, "Environment=test")
 }
 
+const (
+	// deployTestTestStackLine 是一行指向測試 stack 與測試參數檔的 stacks 輸入，驗證輸入的格式必須擋下它。
+	deployTestTestStackLine = "test-photo-resources|infra/photo-resources.yaml|infra/params/test-photo-resources.json|PythonImageUri"
+	// deployTestMixedStackLine 是一行 stack 名稱是正式 stack、參數檔卻是測試參數檔的 stacks 輸入，驗證輸入的格式必須擋下它。
+	deployTestMixedStackLine = "prod-photo-resources|infra/photo-resources.yaml|infra/params/test-photo-resources.json|PythonImageUri"
+	// deployTestBareStackLine 是一行 stack 名稱沒有 prod- 前綴 (正式參數檔) 的 stacks 輸入，驗證輸入的格式必須擋下它。
+	deployTestBareStackLine = "photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|PythonImageUri"
+	// deployTestProdStackLine 是一行正式 stack 與正式參數檔的 stacks 輸入，驗證輸入的格式必須接受它。
+	deployTestProdStackLine = "prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|PythonImageUri"
+)
+
+// deployTestPatternRequiresProdStacks 判斷驗證 stacks 輸入用的格式 (正規表示式) 是否只接受正式 stack：
+// 接受正式 stack 與正式參數檔的那一行，並擋下 stack 是 test- 開頭、沒有 prod- 前綴、參數檔是測試參數檔的各種行；
+// 格式不是合法的正規表示式時也算不符合。
+func deployTestPatternRequiresProdStacks(pattern string) bool {
+	compiled, err := regexp.Compile(pattern)
+	if err != nil || !compiled.MatchString(deployTestProdStackLine) {
+		return false
+	}
+	for _, line := range []string{deployTestTestStackLine, deployTestMixedStackLine, deployTestBareStackLine} {
+		if compiled.MatchString(line) {
+			return false
+		}
+	}
+	return true
+}
+
+// deployTestFirstReadVariable 回傳 read 指令 (token 清單) 讀入的第一個變數名稱 (略過 -r、-u 3 這類選項)，沒有時回傳空字串。
+func deployTestFirstReadVariable(command []string) string {
+	index := slices.Index(command, "read")
+	if index < 0 {
+		return ""
+	}
+	for i := index + 1; i < len(command); i++ {
+		token := command[i]
+		switch {
+		case token == "-u":
+			// -u 後面接檔案描述元，連同它一起略過
+			i++
+		case strings.HasPrefix(token, "-"):
+			// 其他選項 (例如 -r) 略過
+		default:
+			return token
+		}
+	}
+	return ""
+}
+
+// deployTestCommandStarts 是可能緊接在「一個指令開頭」前面的 token：換行 (deployTestShellTokenStream 以 ; 表示)、then、else、{、do、&&、||。
+// 判斷 exit 1 或函式呼叫是不是真的被當成指令執行 (而不是 echo exit 1 這種當成文字的用法) 時使用。
+var deployTestCommandStarts = []string{";", "then", "else", "{", "do", "&&", "||"}
+
+// deployTestShellTokenStream 把一段 run 的內容依序切成一串 token (切法與 shellTokens 相同)：
+// 行尾反斜線接續的行先接成一行，空白行與 # 開頭的註解行略過，每一行之間補一個 ; (換行等於指令的結尾)。
+// 和 shellCommands 不同的是 if、!、then、fi、||、&& 這些關鍵字與符號都保留，
+// 才看得出一個比對是 if ! [[ ... ]] (不符才進入分支) 還是 if [[ ... ]] (符合才進入分支)。
+func deployTestShellTokenStream(run string) []string {
+	joined := strings.ReplaceAll(run, "\\\n", " ")
+	var tokens []string
+	for _, line := range strings.Split(joined, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		tokens = append(tokens, shellTokens(trimmed)...)
+		tokens = append(tokens, ";")
+	}
+	return tokens
+}
+
+// deployTestHasFailureCommand 判斷 token 清單裡有沒有一個「會讓步驟失敗」的指令：exit 1，或呼叫 failing 清單裡的函式 (那些函式的內容會 exit 1)。
+// 這個詞必須在指令的開頭 (前一個 token 見 deployTestCommandStarts)，echo exit 1 這種把它當成文字的寫法不算。
+func deployTestHasFailureCommand(tokens []string, failing []string) bool {
+	for i, token := range tokens {
+		if i > 0 && !slices.Contains(deployTestCommandStarts, tokens[i-1]) {
+			continue
+		}
+		if (token == "exit" && i+1 < len(tokens) && tokens[i+1] == "1") || slices.Contains(failing, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// deployTestFailingFunctions 回傳 token 清單裡以 NAME() { ... } 定義的函式之中，內容會 exit 1 的那些函式名稱
+// (函式內容算到第一個單獨的 } 為止)，例如驗證輸入的步驟用 fail_input 印出原因後 exit 1。
+func deployTestFailingFunctions(tokens []string) []string {
+	var names []string
+	for i := 0; i+2 < len(tokens); i++ {
+		name, isHeader := strings.CutSuffix(tokens[i], "(")
+		if !isHeader || name == "" || tokens[i+1] != ")" || tokens[i+2] != "{" {
+			continue
+		}
+		body := tokens[i+3:]
+		if end := slices.Index(body, "}"); end >= 0 {
+			body = body[:end]
+		}
+		if deployTestHasFailureCommand(body, nil) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// deployTestMismatchBranchFails 判斷從 matchAt 開始的比對 ([[ 變數 =~ $STACK_PATTERN ]]，共 5 個 token) 在「不符」時是否一定失敗，只認兩種寫法：
+//   - if ! [[ ... ]]; then ... fi：then 到 fi 之間有 exit 1 或呼叫會 exit 1 的函式，而且分支裡沒有巢狀的 if、elif 或 else；
+//   - [[ ... ]] || exit 1，或 || 後面接會 exit 1 的函式。
+//
+// 沒有加 ! 的 if [[ ... ]]; then exit 1 是「符合時」才失敗，不算；其他寫法保守地判定為不會失敗。
+func deployTestMismatchBranchFails(tokens []string, matchAt int, failing []string) bool {
+	// after 是比對結束符號 ]] 後面第一個 token 的位置
+	after := matchAt + 5
+	if after < len(tokens) && tokens[after] == "||" {
+		if matchAt > 0 && tokens[matchAt-1] == "!" {
+			return false
+		}
+		command := tokens[after+1:]
+		if end := slices.Index(command, ";"); end >= 0 {
+			command = command[:end]
+		}
+		return deployTestHasFailureCommand(command, failing)
+	}
+	if matchAt < 2 || tokens[matchAt-2] != "if" || tokens[matchAt-1] != "!" || after+1 >= len(tokens) || tokens[after] != ";" || tokens[after+1] != "then" {
+		return false
+	}
+	branch := tokens[after+2:]
+	end := slices.Index(branch, "fi")
+	if end < 0 {
+		return false
+	}
+	branch = branch[:end]
+	if slices.Contains(branch, "if") || slices.Contains(branch, "elif") || slices.Contains(branch, "else") {
+		return false
+	}
+	return deployTestHasFailureCommand(branch, failing)
+}
+
+// deployTestInStacksLoop 判斷從 matchAt 開始的比對是不是在「逐行讀入 stacks 輸入」的迴圈裡，而且比對的變數就是每一圈讀進來的那一行：
+// 往前最近的 while，條件是 read 讀入 variable (名稱不含 $)；迴圈結束的 done 後面接 <<< "$STACKS"。
+func deployTestInStacksLoop(tokens []string, matchAt int, variable string) bool {
+	whileAt := -1
+	for i := matchAt - 1; i >= 0 && whileAt < 0; i-- {
+		if tokens[i] == "while" {
+			whileAt = i
+		}
+	}
+	if whileAt < 0 {
+		return false
+	}
+	// doAt 是 while 條件結束的 do 距離 while 的位置
+	doAt := slices.Index(tokens[whileAt:], "do")
+	if doAt < 0 || whileAt+doAt > matchAt {
+		return false
+	}
+	if deployTestFirstReadVariable(tokens[whileAt+1:whileAt+doAt]) != variable {
+		return false
+	}
+	// doneAt 是比對之後第一個 done 距離比對的位置
+	doneAt := slices.Index(tokens[matchAt:], "done")
+	if doneAt < 0 {
+		return false
+	}
+	doneAt += matchAt
+	return doneAt+2 < len(tokens) && tokens[doneAt+1] == "<<<" && tokens[doneAt+2] == "$STACKS"
+}
+
+// deployTestRejectsUnmatchedStackLines 判斷指定 STACK_PATTERN 的那個步驟是不是真的用它擋下不符的 stacks 輸入，必須同時符合：
+//   - 步驟的 env STACKS 是 ${{ inputs.stacks }} (迴圈讀的就是呼叫端傳入的輸入)；
+//   - STACK_PATTERN 在步驟裡只指定一次，後面沒有被改寫成寬鬆的格式；
+//   - 指定之後有 [[ 變數 =~ $STACK_PATTERN ]] (也接受 ${STACK_PATTERN}；加引號會變成純文字比對，不算)，
+//     它在逐行讀入 STACKS 的迴圈裡 (見 deployTestInStacksLoop)，比對的變數就是每一圈讀進來的那一行；
+//   - 比對不符時一定失敗 (見 deployTestMismatchBranchFails)：直接 exit 1，或呼叫同一個步驟裡會 exit 1 的函式 (例如 fail_input)。
+func deployTestRejectsUnmatchedStackLines(step stepView) bool {
+	if step.Env["STACKS"] != "${{ inputs.stacks }}" {
+		return false
+	}
+	for _, quoted := range []string{`"$STACK_PATTERN"`, `"${STACK_PATTERN}"`, `'$STACK_PATTERN'`, `'${STACK_PATTERN}'`} {
+		if strings.Contains(step.Run, quoted) {
+			return false
+		}
+	}
+	tokens := deployTestShellTokenStream(step.Run)
+	// assignedAt 是 STACK_PATTERN= 指定所在的位置，assignments 是指定的次數
+	assignedAt, assignments := -1, 0
+	for i, token := range tokens {
+		if strings.HasPrefix(token, "STACK_PATTERN=") {
+			assignedAt = i
+			assignments++
+		}
+	}
+	if assignments != 1 {
+		return false
+	}
+	// failing 是這個步驟裡內容會 exit 1 的函式名稱 (例如 fail_input)
+	failing := deployTestFailingFunctions(tokens)
+	for i := assignedAt + 1; i+4 < len(tokens); i++ {
+		// isMatch 表示從位置 i 開始是不是 [[ $變數 =~ $STACK_PATTERN ]] 這 5 個 token
+		isMatch := tokens[i] == "[[" && tokens[i+2] == "=~" && tokens[i+4] == "]]" &&
+			(tokens[i+3] == "$STACK_PATTERN" || tokens[i+3] == "${STACK_PATTERN}") && strings.HasPrefix(tokens[i+1], "$")
+		if !isMatch {
+			continue
+		}
+		// variable 是被比對的變數名稱 (去掉 $ 與大括號)
+		variable := strings.Trim(tokens[i+1], "${}")
+		if variable != "" && deployTestInStacksLoop(tokens, i, variable) && deployTestMismatchBranchFails(tokens, i, failing) {
+			return true
+		}
+	}
+	return false
+}
+
+// deployTestValidatedStackVariables 回傳 workflow 裡「可以確認不是測試 stack」的 --stack-name 變數：
+// 鍵是步驟的 run 內容，值是變數 (例如 $STACK_NAME)，只有那個步驟裡的 aws cloudformation 指令可以用它指定 stack。
+// 必須同時符合，不符合的 workflow 回傳空的 map，它的 --stack-name 若是變數，照舊判定失敗：
+//   - workflow 只以 workflow_call 觸發 (任何事件都不能直接執行它，stack 只能由呼叫端以輸入傳入)；
+//   - 它有一個步驟驗證輸入，STACK_PATTERN 只接受 prod- 開頭的 stack 與正式參數檔 (見 deployTestPatternRequiresProdStacks)，
+//     而且那個步驟真的以 [[ 變數 =~ $STACK_PATTERN ]] 比對 STACKS 的每一行，不符就 exit 1 (見 deployTestRejectsUnmatchedStackLines)；
+//   - 變數是同一個步驟以 IFS='|' read ... 與 done 3<<< "$STACKS"，從 env STACKS (${{ inputs.stacks }}) 的第一個欄位讀出來的。
+func deployTestValidatedStackVariables(t *testing.T, workflow *contract.Workflow) map[string]string {
+	t.Helper()
+	validated := map[string]string{}
+	triggers, ok := workflow.Triggers()
+	if !ok || !slices.Equal(mappingKeys(triggers), []string{"workflow_call"}) {
+		return validated
+	}
+	jobNames, err := workflow.JobNames()
+	if err != nil {
+		t.Fatalf("取得 %s 的 job 清單失敗：%v", workflow.Path, err)
+	}
+	var allSteps []stepView
+	for _, name := range jobNames {
+		job := mustJob(t, workflow, name)
+		if _, hasSteps := contract.Lookup(job, "steps"); hasSteps {
+			allSteps = append(allSteps, jobSteps(t, job, name)...)
+		}
+	}
+
+	requiresProd := false
+	for _, step := range allSteps {
+		pattern, found := shellAssignmentValue(step.Run, "STACK_PATTERN")
+		if found && deployTestPatternRequiresProdStacks(pattern) && deployTestRejectsUnmatchedStackLines(step) {
+			requiresProd = true
+		}
+	}
+	if !requiresProd {
+		return validated
+	}
+	for _, step := range allSteps {
+		if step.Env["STACKS"] != "${{ inputs.stacks }}" || commandIndex(step.Run, "3<<<", "$STACKS") < 0 {
+			continue
+		}
+		reads := findCommands(step.Run, "IFS=|", "read")
+		if len(reads) != 1 {
+			continue
+		}
+		if variable := deployTestFirstReadVariable(reads[0]); variable != "" {
+			validated[step.Run] = "$" + variable
+		}
+	}
+	return validated
+}
+
+// deployTestRequireProductionStacks 確認呼叫 reusable workflow 的 job 傳入的 stacks 輸入 (text) 只更新正式 stack：
+// 每一行都符合格式 (parseStackLines)，stack 名稱以 prod- 開頭，而且每個欄位 (stack 名稱、模板、參數檔、映像參數名稱) 都不指向測試環境。
+func deployTestRequireProductionStacks(t *testing.T, workflowName, jobName, text string) {
+	t.Helper()
+	stacks, problems := parseStackLines(text)
+	for _, problem := range problems {
+		t.Errorf("%s 的 job %s 傳入的 stacks 不符規定：%s", workflowName, jobName, problem)
+	}
+	for _, stack := range stacks {
+		if !strings.HasPrefix(stack.Name, "prod-") {
+			t.Errorf("%s 的 job %s 傳入的 stack %s 不是 prod- 開頭：合併到 main 的 workflow 只能更新正式 stack", workflowName, jobName, stack.Name)
+		}
+		for _, field := range []string{stack.Name, stack.Template, stack.ParameterFile, stack.ImageParameter} {
+			if deployTestTouchesTestStack(field) {
+				t.Errorf("%s 的 job %s 傳入的 stacks 指向測試環境 (%s)：合併到 main 不能更新測試 stack", workflowName, jobName, redactDigits(field))
+			}
+		}
+	}
+}
+
 // deployTestFindDockerBuild 回傳步驟清單裡第一個以 -t 標記為 reference 的 docker build 指令，連同它所在的步驟。
 func deployTestFindDockerBuild(steps []stepView, reference string) (stepView, []string, bool) {
 	for _, step := range steps {
@@ -362,6 +644,11 @@ func TestDeployTestTriggerAndWorkflowSettings(t *testing.T) {
 // 測試環境部署自己只有 workflow_dispatch 一種觸發；其他 workflow 都不使用 test environment、不擔任測試部署角色或測試執行角色、
 // 不呼叫測試環境部署 workflow，也沒有任何 aws cloudformation 指令指向測試 stack
 // (包含 push 到 main 觸發的 workflow，以及由 CI 完成後觸發的 Backend CD 與 Web CD)。
+// aws cloudformation 指令的 --stack-name 必須直接寫出名稱 (好確認它不是測試 stack)，只有一種例外：
+// 只以 workflow_call 觸發的 reusable workflow，而且它驗證輸入的步驟以格式逐行比對 stacks 輸入、不符就 exit 1，格式要求 stack 名稱以 prod- 開頭，
+// 那麼同一個步驟裡從 stacks 輸入讀出來的那個變數可以當 --stack-name (見 deployTestValidatedStackVariables)；
+// 其他 workflow 與其他變數一律照舊判定失敗。呼應這個例外，呼叫 reusable workflow 的 job 傳入的 stacks 輸入，
+// 每一行都必須是 prod- 開頭的正式 stack，而且沒有任何欄位指向測試環境 (見 deployTestRequireProductionStacks)。
 func TestDeployTestIsNotTriggeredByMerges(t *testing.T) {
 	directory, err := contract.RepoPath(WorkflowsDir)
 	if err != nil {
@@ -403,6 +690,20 @@ func TestDeployTestIsNotTriggeredByMerges(t *testing.T) {
 					t.Errorf("job %s 使用了 test environment：只有測試環境部署 workflow 能使用，其他 workflow 不能更新測試環境", name)
 				}
 			}
+			// 呼叫 reusable workflow 的 job 傳入的 stacks 只能是正式 stack
+			for _, name := range jobNames {
+				stacksNode, hasStacks := contract.Lookup(mustJob(t, workflow, name), "with", "stacks")
+				if !hasStacks {
+					continue
+				}
+				text, isText := scalarText(stacksNode)
+				if !isText {
+					t.Errorf("%s 的 job %s 傳入的 stacks 必須是單純的文字", entry.Name(), name)
+					continue
+				}
+				deployTestRequireProductionStacks(t, entry.Name(), name, text)
+			}
+			validatedStackVariables := deployTestValidatedStackVariables(t, workflow)
 			for _, text := range allTexts(workflow.Document) {
 				for _, roleName := range []string{deployTestDeployRoleName, deployTestExecutionRoleName} {
 					if strings.Contains(text, roleName) {
@@ -422,8 +723,8 @@ func TestDeployTestIsNotTriggeredByMerges(t *testing.T) {
 				for _, command := range findCommands(script, "aws", "cloudformation") {
 					stackNames, _ := flagValues(command, "--stack-name")
 					for _, stackName := range stackNames {
-						if strings.HasPrefix(stackName, "$") {
-							t.Errorf("%s 的 aws cloudformation 指令以變數 %s 指定 stack，無法確認它不是測試 stack，請直接寫出 stack 名稱", entry.Name(), stackName)
+						if strings.HasPrefix(stackName, "$") && stackName != validatedStackVariables[script] {
+							t.Errorf("%s 的 aws cloudformation 指令以變數 %s 指定 stack，無法確認它不是測試 stack，請直接寫出 stack 名稱 (只有驗證過 prod- 前綴、從 stacks 輸入讀出的變數例外)", entry.Name(), stackName)
 						}
 					}
 					for _, token := range command {
@@ -437,6 +738,158 @@ func TestDeployTestIsNotTriggeredByMerges(t *testing.T) {
 	}
 	if !foundDeployTest {
 		t.Errorf("%s 底下沒有 %s，無法確認測試環境部署只由手動觸發", WorkflowsDir, deployTestFile)
+	}
+}
+
+// TestDeployTestPatternRequiresProdStacks 確認判斷 stacks 輸入格式的規則：只有同時要求 prod- 開頭的 stack 與 prod- 開頭的參數檔才算 (見 stackLinePattern)，
+// 允許 test- 的寫法、stack 沒有前綴、參數檔不分環境，或不是合法的正規表示式都不算。
+func TestDeployTestPatternRequiresProdStacks(t *testing.T) {
+	type patternCase struct {
+		// name 是案例名稱，只用在失敗訊息。
+		name string
+		// pattern 是要判斷的格式。
+		pattern string
+		// want 表示預期是否「只接受正式 stack」。
+		want bool
+	}
+	cases := []patternCase{
+		{"stackLinePattern", stackLinePattern, true},
+		{"stack 允許 prod 或 test", `^((?:prod|test)-[a-z0-9-]+)[|](infra/[A-Za-z0-9._-]+\.yaml)[|](infra/params/(?:prod|test)-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$`, false},
+		{"stack 沒有前綴", `^([a-z0-9-]+)[|](infra/[A-Za-z0-9._-]+\.yaml)[|](infra/params/prod-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$`, false},
+		{"參數檔不分環境", `^(prod-[a-z0-9-]+)[|](infra/[A-Za-z0-9._-]+\.yaml)[|](infra/params/[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$`, false},
+		{"什麼都接受", `^.*$`, false},
+		{"什麼都不接受", `^$`, false},
+		{"不是合法的正規表示式", `^(prod-`, false},
+	}
+	for _, c := range cases {
+		if got := deployTestPatternRequiresProdStacks(c.pattern); got != c.want {
+			t.Errorf("案例「%s」：格式只接受正式 stack 的判斷預期 %v，實際是 %v", c.name, c.want, got)
+		}
+	}
+
+	if got := deployTestFirstReadVariable([]string{"IFS=|", "read", "-r", "-u", "3", "STACK_NAME", "TEMPLATE_FILE"}); got != "STACK_NAME" {
+		t.Errorf("read 讀入的第一個變數必須是 STACK_NAME，實際是 %q", got)
+	}
+	if got := deployTestFirstReadVariable([]string{"read", "-r"}); got != "" {
+		t.Errorf("沒有變數時必須回傳空字串，實際是 %q", got)
+	}
+	if got := deployTestFirstReadVariable([]string{"echo", "STACK_NAME"}); got != "" {
+		t.Errorf("不是 read 指令時必須回傳空字串，實際是 %q", got)
+	}
+}
+
+// TestDeployTestValidatedStackVariables 確認哪些 workflow 可以用變數指定 --stack-name：
+// 真正的 reusable workflow (deploy-backend-component.yml) 只有一個可用的變數 $STACK_NAME，而且只限更新 stack 的那個步驟；
+// 呼叫端 (backend-cd.yml) 與 Deploy Test 沒有例外；
+// 合成的 workflow 只有「只以 workflow_call 觸發」、「驗證輸入的格式只接受正式 stack」、「那個步驟真的用格式逐行比對 stacks 輸入，不符就 exit 1」、
+// 「變數由 stacks 輸入讀出」四者都成立才有例外：格式放寬成可接受測試 stack、多了 workflow_dispatch 觸發、沒有驗證輸入的步驟，
+// 或是只指定格式卻沒有比對、比對不符時不 exit 1 (或比對沒有取反、比對的不是迴圈讀入的那一行、迴圈讀的不是 stacks 輸入、
+// 格式被改寫或被引號包住)，都不給例外；不符時呼叫會 exit 1 的函式 (例如 fail_input) 與 || exit 1 的寫法則和直接 exit 1 一樣給例外。
+func TestDeployTestValidatedStackVariables(t *testing.T) {
+	reusable := deployTestValidatedStackVariables(t, loadWorkflowFile(t, backendDeployWorkflowFile))
+	if len(reusable) != 1 {
+		t.Errorf("%s 必須剛好有一個可用變數指定 --stack-name 的步驟，實際有 %d 個：%q", backendDeployWorkflowFile, len(reusable), slices.Sorted(maps.Values(reusable)))
+	}
+	for script, variable := range reusable {
+		if variable != "$STACK_NAME" {
+			t.Errorf("%s 可用來指定 --stack-name 的變數必須是 $STACK_NAME，實際是 %q", backendDeployWorkflowFile, variable)
+		}
+		if len(findCommands(script, "aws", "cloudformation", "deploy")) != 1 {
+			t.Errorf("可用變數指定 --stack-name 的步驟必須是更新 stack 的那個步驟 (剛好一個 aws cloudformation deploy)")
+		}
+	}
+	for _, file := range []string{backendCDFile, deployTestFile} {
+		if got := deployTestValidatedStackVariables(t, loadWorkflowFile(t, file)); len(got) != 0 {
+			t.Errorf("%s 不是只以 workflow_call 觸發的 reusable workflow，不能有以變數指定 stack 的例外，實際是 %q", file, got)
+		}
+	}
+
+	const template = `on:
+  TRIGGERS
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        env:
+          STACKS: ${{ inputs.stacks }}
+        run: |
+          VALIDATE
+      - name: Update stacks
+        env:
+          STACKS: ${{ inputs.stacks }}
+        run: |
+          while IFS='|' read -r -u 3 STACK_NAME TEMPLATE_FILE PARAMETER_FILE IMAGE_PARAMETER; do
+            aws cloudformation deploy --stack-name "$STACK_NAME"
+          done 3<<< "$STACKS"
+`
+	// validateLines 把驗證輸入步驟 run 內容的每一行接起來，並補上 YAML 區塊文字的縮排 (和 template 裡 VALIDATE 那一行對齊)。
+	validateLines := func(lines ...string) string {
+		return strings.Join(lines, "\n          ")
+	}
+	// strictAssign 是指定「只接受正式 stack」格式的那一行。
+	strictAssign := "STACK_PATTERN='" + stackLinePattern + "'"
+	// looseAssign 是指定「也接受測試 stack」格式的那一行。
+	looseAssign := "STACK_PATTERN='^((?:prod|test)-[a-z0-9-]+)[|](infra/[A-Za-z0-9._-]+[.]yaml)[|](infra/params/[A-Za-z0-9._-]+[.]json)[|]([A-Za-z]*)?$'"
+	// failFunction 是驗證輸入常見的 fail_input 函式：印出原因後 exit 1。
+	failFunction := validateLines("fail_input() {", `  echo "::error::$1"`, "  exit 1", "}")
+	// loopOpen 是逐行讀入輸入的迴圈開頭，每一圈把一行讀進變數 LINE。
+	loopOpen := "while IFS= read -r LINE; do"
+	// loopClose 是迴圈結尾，迴圈讀的輸入是 STACKS。
+	loopClose := `done <<< "$STACKS"`
+	// loop 組出一段驗證輸入的 run 內容：先指定格式 assign，再逐行讀入輸入，迴圈裡是 check 那幾行，迴圈以 closing 結尾。
+	loop := func(assign, closing string, check ...string) string {
+		lines := append([]string{assign, loopOpen}, check...)
+		return validateLines(append(lines, closing)...)
+	}
+	// guard 是讀入 STACKS 的 loop：迴圈裡是 check 那幾行。
+	guard := func(assign string, check ...string) string {
+		return loop(assign, loopClose, check...)
+	}
+	// exitOnMismatch 是標準的檢查寫法：這一行不符合格式就 exit 1。
+	exitOnMismatch := []string{`if ! [[ "$LINE" =~ $STACK_PATTERN ]]; then`, `  echo "格式不符"`, `  exit 1`, `fi`}
+	type syntheticCase struct {
+		// name 是案例名稱，只用在失敗訊息。
+		name string
+		// triggers 是 on 底下的觸發設定 (已加好縮排)。
+		triggers string
+		// validate 是驗證輸入步驟的 run 內容。
+		validate string
+		// want 表示預期是否有例外。
+		want bool
+	}
+	cases := []syntheticCase{
+		{"只有 workflow_call、格式只接受正式 stack、比對不符就 exit 1", "workflow_call:", guard(strictAssign, exitOnMismatch...), true},
+		{"比對寫成 ${STACK_PATTERN}", "workflow_call:", guard(strictAssign, `if ! [[ "$LINE" =~ ${STACK_PATTERN} ]]; then`, `  exit 1`, `fi`), true},
+		{"不符時呼叫會 exit 1 的函式", "workflow_call:", validateLines(failFunction, guard(strictAssign, `if ! [[ "$LINE" =~ $STACK_PATTERN ]]; then`, `  fail_input "格式不符"`, `fi`)), true},
+		{"以 || exit 1 擋下不符的行", "workflow_call:", guard(strictAssign, `[[ "$LINE" =~ $STACK_PATTERN ]] || exit 1`), true},
+		{"格式放寬到接受測試 stack", "workflow_call:", guard(looseAssign, exitOnMismatch...), false},
+		{"沒有驗證輸入的步驟", "workflow_call:", "echo nothing", false},
+		{"多了 workflow_dispatch 觸發", "workflow_call:\n  workflow_dispatch:", guard(strictAssign, exitOnMismatch...), false},
+		{"只有 workflow_dispatch 觸發", "workflow_dispatch:", guard(strictAssign, exitOnMismatch...), false},
+		{"只指定 STACK_PATTERN 卻沒有比對", "workflow_call:", strictAssign, false},
+		{"有比對但不符時不 exit 1", "workflow_call:", guard(strictAssign, `if ! [[ "$LINE" =~ $STACK_PATTERN ]]; then`, `  echo "格式不符"`, `fi`), false},
+		{"不符時呼叫沒有 exit 1 的函式", "workflow_call:", validateLines("fail_input() {", `  echo "::error::$1"`, "}", guard(strictAssign, `if ! [[ "$LINE" =~ $STACK_PATTERN ]]; then`, `  fail_input "格式不符"`, `fi`)), false},
+		{"符合時才 exit 1 (比對沒有取反)", "workflow_call:", guard(strictAssign, `if [[ "$LINE" =~ $STACK_PATTERN ]]; then`, `  exit 1`, `fi`), false},
+		{"比對的變數不是迴圈讀入的那一行", "workflow_call:", guard(strictAssign, `if ! [[ "$OTHER" =~ $STACK_PATTERN ]]; then`, `  exit 1`, `fi`), false},
+		{"迴圈讀的不是 stacks 輸入", "workflow_call:", loop(strictAssign, `done <<< "$OTHER_INPUT"`, exitOnMismatch...), false},
+		{"比對前格式被改寫成寬鬆的格式", "workflow_call:", guard(strictAssign, `STACK_PATTERN='^.*$'`, `if ! [[ "$LINE" =~ $STACK_PATTERN ]]; then`, `  exit 1`, `fi`), false},
+		{"格式被引號包住 (變成純文字比對)", "workflow_call:", guard(strictAssign, `if ! [[ "$LINE" =~ "$STACK_PATTERN" ]]; then`, `  exit 1`, `fi`), false},
+	}
+	for _, c := range cases {
+		content := strings.NewReplacer("TRIGGERS", c.triggers, "VALIDATE", c.validate).Replace(template)
+		path := filepath.Join(t.TempDir(), "synthetic.yml")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("寫入合成的 workflow 失敗：%v", err)
+		}
+		workflow, err := contract.LoadWorkflow(path)
+		if err != nil {
+			t.Fatalf("案例「%s」載入合成的 workflow 失敗：%v", c.name, err)
+		}
+		got := deployTestValidatedStackVariables(t, workflow)
+		if has := len(got) == 1; has != c.want {
+			t.Errorf("案例「%s」：預期有例外 = %v，實際可用的變數是 %q", c.name, c.want, got)
+		}
 	}
 }
 
