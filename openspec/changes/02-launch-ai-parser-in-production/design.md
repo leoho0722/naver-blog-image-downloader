@@ -100,7 +100,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 1.2 查證（2026-12-02，GitHub 文件「Reuse workflows」「Events that trigger workflows」「OpenID Connect」）：
 - 以 `./.github/workflows/…` 參照同一 repo 的 reusable workflow 時，被呼叫的 workflow 來自與呼叫端相同的 commit；`workflow_run` 觸發的呼叫端 commit 是當下預設分支的最新 commit，所以被呼叫的部署步驟來自 `main`，不是被部署的 `head_sha`，符合上述選擇。
-- 被呼叫 workflow 的 job 可以宣告 `environment` 並讀取該 environment 的 secret；呼叫端的 job 不能用 `environment`，且仍須以 `secrets: inherit` 或指名傳入 secret，否則 secret 會變成空字串而不報錯。因此 reusable workflow 在 `on.workflow_call.secrets` 以 `required: true` 宣告 `AWS_ACCOUNT_ID`，呼叫端指名傳入。文件沒有說明 environment 變數（`vars`）是否傳到被呼叫的 job：`AWS_REGION` 改以 `workflow_call` 的輸入傳入或在 3.1 實測確認。
+- 被呼叫 workflow 的 job 可以宣告 `environment` 並讀取該 environment 的 secret；呼叫端的 job 不能用 `environment`，且仍須以 `secrets: inherit` 或指名傳入 secret，否則 secret 會變成空字串而不報錯。3.1 實作時查到 `AWS_ACCOUNT_ID` 只存在 production environment，呼叫端的 job 沒有 environment、讀不到它；依 GitHub 文件，environment secret 不能由呼叫端傳入，宣告 `environment` 的被呼叫 job 會使用該 environment 的 secret。因此 reusable workflow 以 `required: false` 宣告 `AWS_ACCOUNT_ID`，呼叫端不傳入，由宣告 `environment: production` 的 deploy job 直接讀取；呼叫端只指名傳入 repo 層級的三個 `LKAI_*`。被呼叫的 deploy job 讀得到這個 secret，要等合併後 6.1 的 CD 執行確認。文件沒有說明 environment 變數（`vars`）是否傳到被呼叫的 job：`AWS_REGION` 改以 `workflow_call` 的輸入傳入（3.1）。
 - 權限在呼叫鏈中只能維持或縮小：呼叫端的 job 授予被呼叫 job 需要的最大權限（`contents: write`、`id-token: write`），被呼叫 workflow 的各 job 再各自縮小（`build` 只有 `contents: read`）。被呼叫 job 的 OIDC `sub` 與一般 job 相同（含 environment 名稱），01 的部署角色信任條件不必改。
 - environment 的保護規則套用在宣告它的被呼叫 job 上（依文件推論，3.1 以 01 的負向驗收方式確認）；巢狀最多十層，secret 只傳給直接被呼叫的 workflow。
 

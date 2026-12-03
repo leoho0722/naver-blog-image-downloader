@@ -33,7 +33,7 @@
 
 - 新增 infra/params/prod-ai-parser.json；infra/photo-resources.yaml、infra/api-gateway.yaml 與四個共用參數檔（infra/params/test-photo-resources.json、prod-photo-resources.json、test-api-gateway.json、prod-api-gateway.json）移除 EnableAiParser；infra/api-gateway.yaml 的正式 CORS 允許標頭加上 idempotency-key 並加入 AI 路由節流；infra/account-bootstrap.yaml 與其參數檔加入正式 Go ECR 與角色範圍；infra/README.md。
 - 新增 apps/backend-go/VERSION、apps/backend-go/README.md；infra/contract 的 shared、aiparser、account、workflows 子套件。
-- 新增 Backend CD 與 Backend Go CD 共用的 reusable workflow 與 .github/workflows/backend-go-cd.yml；.github/workflows/backend-go-ci.yml 的觸發路徑加入正式 AI 解析器參數檔；apps/backend-go/infra_contract_test.go；.github/workflows/backend-cd.yml 改為呼叫 reusable workflow；.github/workflows/deploy-pages.yml 開啟 AI 開關旗標。
+- 新增 Backend CD 與 Backend Go CD 共用的 reusable workflow 與 .github/workflows/backend-go-cd.yml；.github/workflows/backend-go-ci.yml 的觸發路徑加入正式 AI 解析器參數檔；apps/backend-go/infra_contract_test.go；.github/workflows/backend-cd.yml 改為呼叫 reusable workflow。
 - apps/web 拿掉 AI 建置旗標：apps/web/src/lib/config/api.ts、apps/web/src/components/blog-input/BlogInputForm.tsx、apps/web/src/lib/stores/use-blog-input-store.ts、apps/web/src/vite-env.d.ts、apps/web/.env.example、.github/workflows/deploy-pages.yml；BlogInputForm 與 API client 測試（開關一律顯示且預設關閉）、隱私政策四語系文案與 apps/web/src/lib/config/privacy-policy.ts；apps/web/package.json `1.8.0`；apps/backend/pyproject.toml `1.7.0`。
 - CLAUDE.md 的版號表加入 backend-go 一列。
 - AWS：正式 Secrets Manager secret（由使用者建立並寫入金鑰）、正式 Go ECR repository、stack `prod-ai-parser`；Anthropic API 的正式用量與費用。
