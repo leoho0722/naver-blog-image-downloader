@@ -768,7 +768,8 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              # aws cloudformation deploy 需要的變更集動作與讀取：資源只限 prod- 開頭的 stack，
+              # aws cloudformation deploy 需要的變更集動作與讀取 (含更新既有 stack 前讀取參數的 GetTemplateSummary，
+              # 2026-12-03 第一次以 OIDC 部署時缺少它而失敗)：資源只限 prod- 開頭的 stack，
               # 所以碰不到 test- 開頭的 stack，也碰不到 naver-account-bootstrap。
               - Sid: UseProdStackChangeSets
                 Effect: Allow
@@ -780,6 +781,7 @@ Resources:
                   - cloudformation:DescribeStackEvents
                   - cloudformation:DescribeStackResources
                   - cloudformation:GetTemplate
+                  - cloudformation:GetTemplateSummary
                 Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/prod-*/*
               # 建立變更集必須指定正式執行角色 (沒帶或帶別的角色都不符合條件)，
               # 所以實際建立資源的永遠是受限的執行角色，不是部署角色自己。
@@ -853,7 +855,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              # aws cloudformation deploy 需要的變更集動作與讀取：資源只限 test- 開頭的 stack。
+              # aws cloudformation deploy 需要的變更集動作與讀取 (含 GetTemplateSummary)：資源只限 test- 開頭的 stack。
               - Sid: UseTestStackChangeSets
                 Effect: Allow
                 Action:
@@ -864,6 +866,7 @@ Resources:
                   - cloudformation:DescribeStackEvents
                   - cloudformation:DescribeStackResources
                   - cloudformation:GetTemplate
+                  - cloudformation:GetTemplateSummary
                 Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/test-*/*
               # 建立變更集必須指定測試執行角色。
               - Sid: CreateTestChangeSetsWithExecutionRole
