@@ -1,37 +1,36 @@
 name: Backend CD
 
-# 後端正式部署：Backend CI 在 main 通過後，以 CloudFormation 更新正式環境，兩個 stack 都成功才建立 tag 與 Release。
+# 後端 Python 正式部署：Backend CI 在 main 通過後，以 CloudFormation 更新正式環境，兩個 stack 都成功才建立 tag 與 Release。
 #
-# 拆成三個 job，權限逐層縮小：
-# - build：只讀取 repo 內容、建置映像，沒有任何 AWS 權限。映像裡的 pip 與 Playwright 安裝都在 Docker 建置容器內執行。
-# - deploy：唯一能申請 OIDC token 的 job。只載入 build 建好的映像、推送到正式 ECR、更新兩個正式 stack，
-#   不安裝任何套件，也不執行該 commit 裡的腳本（checkout 只為了取得模板與參數檔）。
-# - release：只有 contents: write，只負責在已部署的 commit 上建立 tag 與 Release。
+# 這個檔案只剩觸發條件、來源條件與呼叫：建置、部署與發版的步驟都在可重複使用的 workflow
+# deploy-backend-component.yml（Backend Go CD 也呼叫它），這裡只傳入 Python 元件的設定。
+# 保護措施（版號必須等於 main 宣告的版號、deploy job 不執行該 commit 的程式與只允許少數 docker 指令、
+# 每個 job 確認 commit 位於 origin/main 等）都在 deploy-backend-component.yml，說明也在那裡。
 #
-# 三個 job 都要求：Backend CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main；
-# 而且 checkout 的 commit 必須位於 origin/main，否則 job 失敗。
+# 呼叫的 job 要符合四個來源條件：Backend CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
 on:
   workflow_run:
     workflows: [Backend CI]
     branches: [main]
     types: [completed]
 
-# workflow 層級不授予任何權限，由各 job 只宣告自己需要的權限
+# workflow 層級不授予任何權限，由呼叫的 job 只宣告需要的權限
 permissions: {}
 
 # 以整個 run 為單位序列化，不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。
-# 只有「合格的 run」才放進共用的 group backend-cd。合格條件和下面三個 job 的 if 完全相同：
+# 只有「合格的 run」才放進共用的 group backend-cd。合格條件和下面呼叫 job 的 if（以及 deploy-backend-component.yml 裡三個 job 的 if）完全相同：
 # Backend CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
 # 不合格的 run（例如 fork 從自己的 main 分支發的 PR、手動觸發的 Backend CI、main 上失敗的 Backend CI）也會觸發這個 workflow，
-# 但三個 job 都會被略過、什麼都不做；而 concurrency 在 job 的 if 判斷之前就生效，
+# 但呼叫的 job 會被略過、什麼都不做；而 concurrency 在 job 的 if 判斷之前就生效，
 # 如果它們也進入 backend-cd，就會取代正在等待的合法部署，外部人士只要開 fork PR 就能反覆取消正式部署。
 # 所以不合格的 run 改以 run_id 各自放進獨立的 group（backend-cd-skipped-<run_id>），不會和任何 run 互相取代。
-# 修改合格條件時，這裡與三個 job 的 if 必須一起改。
+# 修改合格條件時，這裡、呼叫 job 的 if 與 deploy-backend-component.yml 三個 job 的 if 必須一起改。
 # 同一個 group 同時只有一個執行中與一個等待中的 run：較新的等待 run 會取代較舊的等待 run。
 # run 的排隊順序取決於 Backend CI 跑完的先後，不是 commit 的先後，所以被取代或排在後面的 run，部署的不一定是較新的 commit。
 # 因此 build 與 deploy 都會比對「這次要部署的版號」和「main 目前宣告的版號」：
 # 不是 main 目前宣告的版號就失敗，不會把正式環境換回較舊的版本。
 # 副作用：如果 main 目前宣告的版號對應的 run 剛好被取代而取消，沒有任何 run 會部署它，要到 Actions 頁面重跑那個 run。
+# concurrency 只能放在這裡：deploy-backend-component.yml 不設 concurrency，避免兩邊的 group 互相卡死。
 concurrency:
   group: >-
     ${{
@@ -43,360 +42,59 @@ concurrency:
     || format('backend-cd-skipped-{0}', github.run_id) }}
   cancel-in-progress: false
 
-env:
-  # 同時是正式 ECR repository 的名稱（由 account-bootstrap stack 管理）
-  IMAGE_NAME: naver-blog-image-downloader-lambda
-  IMAGE_ARCH: linux/amd64
-  DOCKERFILE_PATH: apps/backend/Dockerfile
-  BUILD_CONTEXT: apps/backend
-
 jobs:
-  build:
-    name: Build image
+  # 呼叫可重複使用的部署 workflow：建置映像、更新兩個正式 stack、建立 tag 與 Release
+  backend:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    # 只讀取 repo 內容；沒有 id-token，建置過程拿不到任何 AWS 權限
-    permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
-      image_tag: ${{ steps.version.outputs.image_tag }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-        with:
-          # 取 Backend CI 驗證過的那個 commit，不是 main 當下最新的 commit
-          ref: ${{ github.event.workflow_run.head_sha }}
-          fetch-depth: 0
-          # 不把 token 存進 .git/config，建置過程讀不到任何憑證
-          persist-credentials: false
-
-      - name: Verify commit is on main
-        env:
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch；取不到 origin/main 時這個步驟會失敗，不會放行
-          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
-          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
-            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕建置、部署與發版"
-            exit 1
-          fi
-          echo "commit ${HEAD_SHA} 位於 main"
-
-      - name: Extract version and check release tag
-        id: version
-        env:
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          set -euo pipefail
-          # 使用 Python tomllib 解析 pyproject.toml（ubuntu-latest 內建 Python 3.11+）
-          VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('apps/backend/pyproject.toml','rb'))['project']['version'])")
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::apps/backend/pyproject.toml 的 version 必須是 X.Y.Z 三段版號，目前是「${VERSION}」"
-            exit 1
-          fi
-
-          # 這次要部署的版號必須就是 main 目前宣告的版號，否則較舊的 commit 可能在較新的版本部署完成之後才輪到，
-          # 把正式環境換回舊版。origin/main 是上一個步驟剛取得的；解析方式和上面取得 VERSION 的方式相同。
-          # 這個檢查在推送映像之前（推送映像是 deploy job 的事，build 失敗時 deploy 不會執行）。
-          MAIN_VERSION=$(git show origin/main:apps/backend/pyproject.toml | python3 -c "import sys, tomllib; print(tomllib.load(sys.stdin.buffer)['project']['version'])")
-          if ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::origin/main 的 apps/backend/pyproject.toml 的 version 必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
-            exit 1
-          fi
-          if [ "$VERSION" != "$MAIN_VERSION" ]; then
-            echo "::error::這次 commit 的版號 ${VERSION} 不是 main 目前宣告的版號 ${MAIN_VERSION}：main 上已宣告較新的版號，不能把較舊的 commit 部署到正式環境。這次不會推送映像，也不會更新任何 stack。若版號 ${MAIN_VERSION} 的 CD run 因為被取代而取消，請到 Actions 頁面重跑那個 run"
-            exit 1
-          fi
-
-          TAG="backend-v${VERSION}"
-          # 映像標籤：版號加上 commit 前 12 碼。同一版號的不同 commit 會得到不同標籤，不會互相覆蓋
-          IMAGE_TAG="${VERSION}-${HEAD_SHA:0:12}"
-
-          # 同步 remote tag，確保能偵測到已存在的 tag
-          git fetch --tags --force
-          if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
-            echo "::error::Tag ${TAG} 已存在；請先 bump apps/backend/pyproject.toml 的 version 後再部署。這次不會推送映像，也不會更新任何 stack"
-            exit 1
-          fi
-
-          {
-            echo "version=${VERSION}"
-            echo "tag=${TAG}"
-            echo "image_tag=${IMAGE_TAG}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build Docker image
-        env:
-          IMAGE_TAG: ${{ steps.version.outputs.image_tag }}
-        run: |
-          # Lambda 只接受單一映像的 manifest，不接受 manifest list（OCI image index）。
-          # 新版 Docker（BuildKit）預設會附加 provenance／SBOM attestation，產出的就是 manifest list，
-          # 推上 ECR 後 Lambda 會拒絕這個映像（image manifest, config or layer media type ... is not supported），
-          # 所以兩者都要關掉。
-          docker build \
-            --no-cache \
-            --provenance=false \
-            --sbom=false \
-            --platform "$IMAGE_ARCH" \
-            -t "${IMAGE_NAME}:${IMAGE_TAG}" \
-            -f "$DOCKERFILE_PATH" \
-            "$BUILD_CONTEXT"
-
-      - name: Save image to a file
-        env:
-          IMAGE_TAG: ${{ steps.version.outputs.image_tag }}
-        run: |
-          set -euo pipefail
-          docker save "${IMAGE_NAME}:${IMAGE_TAG}" | gzip > "$RUNNER_TEMP/backend-image.tar.gz"
-
-      - name: Upload image artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: backend-image
-          path: ${{ runner.temp }}/backend-image.tar.gz
-          # 映像只是在 build 與 deploy 之間傳遞，保存 1 天即可
-          retention-days: 1
-          # 映像檔已經用 gzip 壓縮過，不再壓縮第二次
-          compression-level: 0
-          if-no-files-found: error
-          # 重新執行整個 run 時，同名的 artifact 直接覆蓋
-          overwrite: true
-
-  deploy:
-    name: Deploy to production
-    needs: build
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.head_branch == 'main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    # 只有 production environment 的 job 讀得到 AWS_ACCOUNT_ID 與 AWS_REGION，
-    # 部署角色也只信任使用 production environment 的 workflow（environment 只允許 main 部署）
-    environment: production
-    # 只有這個 job 能申請 OIDC token；它不安裝套件、不執行該 commit 的腳本，只載入 build 建好的映像
-    permissions:
-      id-token: write
-      contents: read
-    outputs:
-      version: ${{ needs.build.outputs.version }}
-      tag: ${{ needs.build.outputs.tag }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-        with:
-          # 只為了取得模板與參數檔；取得之後不執行 repo 裡的任何程式
-          ref: ${{ github.event.workflow_run.head_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify commit is on main
-        env:
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch；取不到 origin/main 時這個步驟會失敗，不會放行
-          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
-          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
-            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕建置、部署與發版"
-            exit 1
-          fi
-          echo "commit ${HEAD_SHA} 位於 main"
-
-      - name: Download image artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: backend-image
-          path: ${{ runner.temp }}/backend-image
-
-      - name: Load built image
-        env:
-          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
-        run: |
-          docker load --input "$RUNNER_TEMP/backend-image/backend-image.tar.gz"
-          # 確認載入的就是 build 這次建好的那個標籤
-          docker image inspect "${IMAGE_NAME}:${IMAGE_TAG}" > /dev/null
-
-      # 取得 AWS 憑證與推送映像之前的版號確認：build 的檢查到現在可能已過了好幾分鐘（建置映像、等待部署），
-      # main 這段時間可能又宣告了較新的版號。不是 main 目前宣告的版號就失敗，不推送映像，也不更新任何 stack。
-      # 這個 job 不執行任何語言環境（Python 等），所以不用 tomllib，改以 sed 只讀 [project] 區段的 version；
-      # 讀不到合法的 X.Y.Z 時一樣失敗，不會放行。
-      - name: Verify version is still declared on main
-        env:
-          # 這次要部署的版號，來自 build job（build 已確認它是三段版號）
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          set -euo pipefail
-          # 重新取得 main，才看得到 build 之後的新提交；checkout 沒有保存憑證，公開 repo 仍可匿名 fetch，取不到時步驟失敗
-          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
-          MAIN_VERSION=$(git show origin/main:apps/backend/pyproject.toml | sed -n '/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}')
-          if ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::origin/main 的 apps/backend/pyproject.toml 的 version 必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
-            exit 1
-          fi
-          if [ "$VERSION" != "$MAIN_VERSION" ]; then
-            echo "::error::這次 commit 的版號 ${VERSION} 不是 main 目前宣告的版號 ${MAIN_VERSION}：main 上已宣告較新的版號，不能把較舊的 commit 部署到正式環境。這次不會推送映像，也不會更新任何 stack。若版號 ${MAIN_VERSION} 的 CD run 因為被取代而取消，請到 Actions 頁面重跑那個 run"
-            exit 1
-          fi
-          echo "版號 ${VERSION} 就是 main 目前宣告的版號"
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v5
-        with:
-          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-deploy-prod
-          aws-region: ${{ vars.AWS_REGION }}
-          # 遮蔽 log 裡的帳號 ID
-          mask-aws-account-id: true
-
-      - name: Login to Amazon ECR
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Push image to ECR
-        id: push_image
-        env:
-          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
-          REPOSITORY_URI: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.IMAGE_NAME }}
-        run: |
-          set -euo pipefail
-          ERROR_FILE="$RUNNER_TEMP/ecr-describe-images-error.txt"
-
-          # 標籤是「版號-commit 前 12 碼」，同一個 commit 重跑時標籤相同：
-          # 標籤已在 ECR 就沿用它的 digest，不重新推送。
-          # 只有「找不到映像」代表標籤沒用過；其他錯誤（沒權限、連線失敗）不能當成沒有，必須讓 job 失敗。
-          if DIGEST=$(aws ecr describe-images \
-            --repository-name "$IMAGE_NAME" \
-            --image-ids "imageTag=${IMAGE_TAG}" \
-            --query 'imageDetails[0].imageDigest' \
-            --output text 2>"$ERROR_FILE"); then
-            echo "標籤 ${IMAGE_TAG} 已在 ECR，沿用既有映像，不重新推送"
-          else
-            if ! grep -q 'ImageNotFoundException' "$ERROR_FILE"; then
-              echo "::error::查詢 ECR 映像失敗，無法判斷標籤是否已存在"
-              cat "$ERROR_FILE"
-              exit 1
-            fi
-            docker tag "${IMAGE_NAME}:${IMAGE_TAG}" "${REPOSITORY_URI}:${IMAGE_TAG}"
-            docker push "${REPOSITORY_URI}:${IMAGE_TAG}"
-            DIGEST=$(aws ecr describe-images \
-              --repository-name "$IMAGE_NAME" \
-              --image-ids "imageTag=${IMAGE_TAG}" \
-              --query 'imageDetails[0].imageDigest' \
-              --output text)
-          fi
-
-          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::取得的映像 digest 格式不符：${DIGEST}"
-            exit 1
-          fi
-
-          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
-          {
-            echo "### Backend image"
-            echo "- 標籤：\`${IMAGE_TAG}\`"
-            echo "- digest：\`${DIGEST}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Update production photo resources stack
-        env:
-          # 以 digest 指定映像：標籤可以被改指到別的映像，digest 不行
-          IMAGE_URI: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ env.IMAGE_NAME }}@${{ steps.push_image.outputs.digest }}
-          EXECUTION_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-cfn-exec-prod
-        run: |
-          # 參數檔裡沒有映像位置（每次部署的映像都不同），所以複製一份參數檔並補上 PythonImageUri。
-          # aws cloudformation deploy 的 --parameter-overrides 只讀第一個值：
-          # JSON 檔後面再接 Key=Value 會被默默忽略，所以不能分開傳。
-          jq '. + [{ParameterKey: "PythonImageUri", ParameterValue: env.IMAGE_URI}]' \
-            infra/params/prod-photo-resources.json > "$RUNNER_TEMP/prod-photo-resources.params.json"
-          # 函式的記憶體、逾時、環境變數與執行角色的政策都來自模板，不在這裡另外修改
-          aws cloudformation deploy \
-            --stack-name prod-photo-resources \
-            --template-file infra/photo-resources.yaml \
-            --parameter-overrides "file://${RUNNER_TEMP}/prod-photo-resources.params.json" \
-            --capabilities CAPABILITY_NAMED_IAM \
-            --role-arn "$EXECUTION_ROLE_ARN" \
-            --no-fail-on-empty-changeset
-
-      - name: Update production API Gateway stack
-        env:
-          EXECUTION_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-cfn-exec-prod
-        run: |
-          aws cloudformation deploy \
-            --stack-name prod-api-gateway \
-            --template-file infra/api-gateway.yaml \
-            --parameter-overrides file://infra/params/prod-api-gateway.json \
-            --capabilities CAPABILITY_NAMED_IAM \
-            --role-arn "$EXECUTION_ROLE_ARN" \
-            --no-fail-on-empty-changeset
-
-  # Release Notes 由 LKAIKit 的 lkai 撰寫，而 lkai 只能在 macOS runner 執行，所以和部署分成不同的 job。
-  # 這個 job 只在兩個 stack 都更新成功後才會執行（needs: deploy），沒有任何 AWS 權限。
-  release:
-    name: Release Notes & GitHub Release
-    needs: deploy
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.event.workflow_run.head_branch == 'main'
-    runs-on: xcode-27
-    timeout-minutes: 30
-    # 只有建立 tag 與 Release 需要的寫入權限
+    # 授予被呼叫的 workflow 各 job 需要的最大權限：
+    # contents: write 給 release（推送 tag、建立 Release），id-token: write 給 deploy（申請 OIDC token）。
+    # 被呼叫的 workflow 只能維持或縮小這裡的權限，build 只會得到 contents: read。
     permissions:
       contents: write
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-        with:
-          # tag 要建在已部署的那個 commit 上，不是 main 當下最新的 commit
-          ref: ${{ github.event.workflow_run.head_sha }}
-          fetch-depth: 0
-          # 這裡刻意保留預設的憑證：後面的 create-release 要用它把 tag 推回 GitHub
-
-      - name: Verify commit is on main
-        env:
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
-          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
-            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕建立 tag 與 Release"
-            exit 1
-          fi
-          echo "commit ${HEAD_SHA} 位於 main"
-
-      - name: Get commits since last backend tag
-        env:
-          TAG: ${{ needs.deploy.outputs.tag }}
-        run: |
-          git fetch --tags --force
-          PREVIOUS_TAG=$(git tag --list "backend-v*" --sort=-version:refname | grep -v "^${TAG}$" | head -n 1 || echo "")
-          if [ -n "$PREVIOUS_TAG" ]; then
-            RANGE="${PREVIOUS_TAG}..HEAD"
-          else
-            RANGE="HEAD"
-          fi
-          # 後端版本涵蓋的路徑：後端程式、兩份共用模板與它們的參數檔（測試與正式）
-          git log --pretty=format:"- %s (%h)" "$RANGE" -- apps/backend infra/photo-resources.yaml infra/api-gateway.yaml infra/params/prod-photo-resources.json infra/params/prod-api-gateway.json infra/params/test-photo-resources.json infra/params/test-api-gateway.json > "$RUNNER_TEMP/commits.txt"
-
-      - name: Generate release notes
-        uses: ./.github/actions/generate-release-notes
-        with:
-          tag: ${{ needs.deploy.outputs.tag }}
-          commits_file: ${{ runner.temp }}/commits.txt
-          output_file: ${{ runner.temp }}/release_notes.md
-          anthropic_api_key: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
-          openai_api_key: ${{ secrets.LKAI_OPENAI_API_KEY }}
-          gemini_api_key: ${{ secrets.LKAI_GEMINI_API_KEY }}
-
-      - name: Create release
-        uses: ./.github/actions/create-release
-        with:
-          tag: ${{ needs.deploy.outputs.tag }}
-          title: "Backend v${{ needs.deploy.outputs.version }}"
-          notes_file: ${{ runner.temp }}/release_notes.md
+      id-token: write
+    uses: ./.github/workflows/deploy-backend-component.yml
+    with:
+      # 元件名稱，Release 標題是「Backend v<版號>」
+      component_name: Backend
+      # Python 的版號在 pyproject.toml 的 [project] 區段
+      version_file: apps/backend/pyproject.toml
+      # 以 pyproject 的方式讀取版號檔
+      version_format: pyproject
+      # tag 是 backend-v<版號>
+      tag_prefix: backend-v
+      # 映像由 apps/backend 的 Dockerfile 建置，建置目錄也是 apps/backend
+      dockerfile_path: apps/backend/Dockerfile
+      build_context: apps/backend
+      # 正式 ECR repository 的名稱（由 account-bootstrap stack 管理）
+      ecr_repository: naver-blog-image-downloader-lambda
+      # 區域不是機密。AWS_REGION 目前只是 production environment 的變數，呼叫的 job 沒有 environment、讀不到它，
+      # 所以直接寫出，值與那個變數相同
+      aws_region: ap-northeast-1
+      # 依序更新兩個正式 stack：photo-resources 先，API Gateway 後（API Gateway 以匯入的方式取得函式 ARN，所以函式 stack 要先更新）。
+      # 只有 photo-resources 接收映像（參數 PythonImageUri），API Gateway 的映像參數欄位留空，行尾保留最後一個 |
+      stacks: |
+        prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|PythonImageUri
+        prod-api-gateway|infra/api-gateway.yaml|infra/params/prod-api-gateway.json|
+      # 後端版本涵蓋的路徑：後端程式、兩份共用模板與它們的參數檔（測試與正式）
+      release_notes_paths: |
+        apps/backend
+        infra/photo-resources.yaml
+        infra/api-gateway.yaml
+        infra/params/prod-photo-resources.json
+        infra/params/prod-api-gateway.json
+        infra/params/test-photo-resources.json
+        infra/params/test-api-gateway.json
+      # 版號對應的 tag 已存在時失敗：要求先 bump apps/backend/pyproject.toml 的版號
+      on_tag_exists: fail
+    # secret 以指名的方式傳入，只傳 release 撰寫 Release Notes 用的三個金鑰，不使用 inherit。
+    # 刻意不傳 AWS_ACCOUNT_ID：它是 production environment 的 secret，呼叫的 job 不能使用 environment、讀不到它，
+    # 而 environment 的 secret 也不能由呼叫端傳入；被呼叫的 workflow 裡宣告 environment: production 的 deploy job，
+    # 會自己取得該 environment 的 AWS_ACCOUNT_ID（並檢查它是 12 位數字）。
+    secrets:
+      LKAI_ANTHROPIC_API_KEY: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
+      LKAI_OPENAI_API_KEY: ${{ secrets.LKAI_OPENAI_API_KEY }}
+      LKAI_GEMINI_API_KEY: ${{ secrets.LKAI_GEMINI_API_KEY }}

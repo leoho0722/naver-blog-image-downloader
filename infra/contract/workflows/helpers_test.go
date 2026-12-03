@@ -83,6 +83,8 @@ type stepView struct {
 	Name string
 	// ID 是步驟的 id，沒有寫時是空字串。
 	ID string
+	// If 是步驟的 if 條件原文，沒有寫時是空字串 (步驟一律執行，除非前面的步驟失敗)。
+	If string
 	// Uses 是步驟呼叫的 action (uses)，不是 action 步驟時是空字串。
 	Uses string
 	// Run 是步驟的 shell 指令 (run)，不是指令步驟時是空字串。
@@ -234,6 +236,7 @@ func jobSteps(t *testing.T, job *yaml.Node, jobName string) []stepView {
 		}
 		step.Name, _ = textAt(node, "name")
 		step.ID, _ = textAt(node, "id")
+		step.If, _ = textAt(node, "if")
 		step.Uses, _ = textAt(node, "uses")
 		step.Run, _ = textAt(node, "run")
 		step.ContinueOnError, _ = textAt(node, "continue-on-error")
@@ -472,6 +475,20 @@ func commandIndexAfter(run string, after int, words ...string) int {
 		}
 	}
 	return -1
+}
+
+// shellAssignmentValue 回傳 run 裡第一個「單獨一個指令的變數指定」NAME=值 的值 (引號內的內容算同一個 token，引號本身不留)，
+// 例如 STACK_PATTERN='^(prod-...)$' 會回傳 ^(prod-...)$；找不到時第二個回傳值是 false。
+// 這個切法和 shellCommands 相同，不處理變數展開，只用來取出 workflow 裡寫死的字串。
+func shellAssignmentValue(run, name string) (string, bool) {
+	for _, command := range shellCommands(run) {
+		if len(command) > 0 {
+			if value, found := strings.CutPrefix(command[0], name+"="); found {
+				return value, true
+			}
+		}
+	}
+	return "", false
 }
 
 // flagValues 回傳指令中某個選項後面的值：從選項的下一個 token 開始，到下一個以 - 開頭的 token (下一個選項) 之前。
@@ -720,6 +737,253 @@ func requireActionInputs(t *testing.T, step stepView) {
 		}
 		if _, given := step.With[name]; !given {
 			t.Errorf("步驟 %q 沒有傳入 %s 的必填輸入 %s", step.Name, step.Uses, name)
+		}
+	}
+}
+
+// productionStack 描述 CD 依序更新的一個正式 stack，也就是 reusable workflow 的 stacks 輸入裡的一行。
+type productionStack struct {
+	// Name 是 stack 名稱。
+	Name string
+	// Template 是 stack 使用的模板，以 repo 根目錄起算。
+	Template string
+	// ParameterFile 是 stack 的參數檔，以 repo 根目錄起算。
+	ParameterFile string
+	// ImageParameter 是 stack 接收映像位置的參數名稱 (例如 PythonImageUri)；不接收映像的 stack 是空字串。
+	ImageParameter string
+}
+
+// GetsImage 表示這個 stack 是否接收映像參數。
+func (stack productionStack) GetsImage() bool {
+	return stack.ImageParameter != ""
+}
+
+// stackLinePattern 是 reusable workflow 的 stacks 輸入，每一行必須符合的格式，
+// 內容和 workflow 驗證輸入的步驟裡的 STACK_PATTERN 完全相同 (有測試逐字比對)：
+// <stack 名稱>|<模板>|<參數檔>|<映像參數名稱，沒有就留空>，括號依序是這四個欄位。
+// stack 必須以 prod- 開頭，模板在 infra/ 底下，參數檔是 infra/params/ 底下 prod- 開頭的 .json。
+const stackLinePattern = `^(prod-[a-z0-9-]+)[|](infra/[A-Za-z0-9._-]+\.yaml)[|](infra/params/prod-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$`
+
+// stackLine 是編譯過的 stackLinePattern。
+var stackLine = regexp.MustCompile(stackLinePattern)
+
+// parseStackLines 把 stacks 輸入的內容 (一行一個 stack，空白行略過) 解析成 stack 清單，順序和輸入相同，
+// 同時回傳所有不符規定的地方 (空清單代表全部符合)：格式不符的行、重複的 stack、
+// 沒有任何 stack，以及沒有任何 stack 接收映像參數 (建好的映像不會被部署)。
+// 規則和 reusable workflow 驗證輸入的步驟相同。
+func parseStackLines(text string) (stacks []productionStack, problems []string) {
+	seen := map[string]bool{}
+	imageStacks := 0
+	for _, line := range strings.Split(text, "\n") {
+		if line == "" {
+			continue
+		}
+		match := stackLine.FindStringSubmatch(line)
+		if match == nil {
+			problems = append(problems, fmt.Sprintf("這一行的格式不符，必須是 stack 名稱|模板|參數檔|映像參數名稱 (沒有映像參數就留空)：%q", redactDigits(line)))
+			continue
+		}
+		stack := productionStack{Name: match[1], Template: match[2], ParameterFile: match[3], ImageParameter: match[4]}
+		if seen[stack.Name] {
+			problems = append(problems, fmt.Sprintf("stack %s 重複出現", stack.Name))
+		}
+		seen[stack.Name] = true
+		if stack.GetsImage() {
+			imageStacks++
+		}
+		stacks = append(stacks, stack)
+	}
+	if len(stacks) == 0 {
+		problems = append(problems, "至少要有一個 stack")
+	} else if imageStacks == 0 {
+		problems = append(problems, "至少要有一個 stack 接收映像參數，否則建好的映像不會被部署")
+	}
+	return stacks, problems
+}
+
+// inputLines 把多行的輸入拆成一行一項，空白行略過 (和 reusable workflow 的處理相同)。
+func inputLines(text string) []string {
+	var lines []string
+	for _, line := range strings.Split(text, "\n") {
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// reusableDeclaration 是 reusable workflow 在 on.workflow_call 宣告的一個輸入或 secret。
+type reusableDeclaration struct {
+	// Required 表示是否必填 (required: true)。
+	Required bool
+	// HasDefault 表示有沒有預設值 (default)。
+	HasDefault bool
+	// Type 是輸入的型別 (type)；secret 沒有型別，是空字串。
+	Type string
+}
+
+// workflowCallDeclarations 回傳 reusable workflow 在 on.workflow_call 底下宣告的輸入 (kind 傳 inputs) 或 secret (kind 傳 secrets)，
+// 鍵是名稱。沒有宣告時回傳空的 map。
+func workflowCallDeclarations(reusable *contract.Workflow, kind string) map[string]reusableDeclaration {
+	declarations := map[string]reusableDeclaration{}
+	node, ok := contract.Lookup(reusable.Document, "on", "workflow_call", kind)
+	if !ok {
+		return declarations
+	}
+	for _, name := range mappingKeys(node) {
+		required, _ := textAt(node, name, "required")
+		typeName, _ := textAt(node, name, "type")
+		_, hasDefault := contract.Lookup(node, name, "default")
+		declarations[name] = reusableDeclaration{Required: required == "true", HasDefault: hasDefault, Type: typeName}
+	}
+	return declarations
+}
+
+// requireReusableCall 確認呼叫端的 job 以 uses 呼叫同一個 repo 的 reusable workflow (./.github/workflows/<檔名>)，而且只是「呼叫」：
+// job 沒有 runs-on、steps，也沒有 environment (呼叫的 job 不能使用 environment)。
+// with 傳入的每個輸入都是 reusable workflow 在 on.workflow_call 宣告過的，每個「必填又沒有預設值」的輸入都有傳；
+// secret 以指名的方式逐一傳入 (不是 inherit)，每個都是宣告過的 secret、值是同名的 ${{ secrets.<名稱> }}，每個必填的 secret 都有傳。
+// 回傳 with 傳入的輸入 (名稱 -> 值)，讓呼叫端的測試再確認各輸入的值。
+func requireReusableCall(t *testing.T, caller *contract.Workflow, jobName, reusableFile string, reusable *contract.Workflow) map[string]string {
+	t.Helper()
+	job := mustJob(t, caller, jobName)
+
+	uses, _ := textAt(job, "uses")
+	if want := "./" + WorkflowsDir + "/" + reusableFile; uses != want {
+		t.Errorf("job %s 必須以 uses: %s 呼叫同一個 repo 的 reusable workflow，實際是 %q", jobName, want, uses)
+	}
+	for _, key := range []string{"runs-on", "steps", "environment"} {
+		if _, has := contract.Lookup(job, key); has {
+			t.Errorf("job %s 是呼叫 reusable workflow 的 job，不能有 %s：執行環境與步驟都在被呼叫的 workflow 裡，呼叫的 job 也不能使用 environment", jobName, key)
+		}
+	}
+
+	inputs := workflowCallDeclarations(reusable, "inputs")
+	withNode, _ := contract.Lookup(job, "with")
+	given := stringMap(t, withNode, "job "+jobName+" 的 with")
+	for _, name := range slices.Sorted(maps.Keys(given)) {
+		if _, declared := inputs[name]; !declared {
+			t.Errorf("job %s 傳入的輸入 %s 沒有在 %s 的 on.workflow_call.inputs 宣告", jobName, name, reusableFile)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(inputs)) {
+		if _, isGiven := given[name]; !isGiven && inputs[name].Required && !inputs[name].HasDefault {
+			t.Errorf("job %s 沒有傳入 %s 的必填輸入 %s", jobName, reusableFile, name)
+		}
+	}
+
+	secrets := workflowCallDeclarations(reusable, "secrets")
+	passed := map[string]string{}
+	secretsNode, hasSecrets := contract.Lookup(job, "secrets")
+	switch {
+	case !hasSecrets:
+		// 沒有傳入任何 secret，下面會檢查必填的 secret 是不是都有傳
+	case secretsNode.Kind != yaml.MappingNode:
+		t.Errorf("job %s 的 secrets 必須以指名的方式逐一傳入，不能寫成 %q (例如 inherit)", jobName, secretsNode.Value)
+	default:
+		passed = stringMap(t, secretsNode, "job "+jobName+" 的 secrets")
+	}
+	for _, name := range slices.Sorted(maps.Keys(passed)) {
+		if _, declared := secrets[name]; !declared {
+			t.Errorf("job %s 傳入的 secret %s 沒有在 %s 的 on.workflow_call.secrets 宣告", jobName, name, reusableFile)
+		}
+		if want := "${{ secrets." + name + " }}"; passed[name] != want {
+			t.Errorf("job %s 傳入的 secret %s 必須是 %s (同名的 secret)，實際是 %q", jobName, name, want, redactDigits(passed[name]))
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(secrets)) {
+		if _, isPassed := passed[name]; !isPassed && secrets[name].Required {
+			t.Errorf("job %s 沒有傳入 %s 的必填 secret %s：沒有傳入時，被呼叫的 workflow 讀到的是空字串", jobName, reusableFile, name)
+		}
+	}
+	return given
+}
+
+// stackLinesCase 是 TestParseStackLines 的一組 stacks 輸入與預期結果。
+type stackLinesCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// text 是 stacks 輸入的內容。
+	text string
+	// wantStacks 是預期解析出的 stack 數量。
+	wantStacks int
+	// wantValid 表示這份輸入是否應該完全符合規定 (沒有任何問題)。
+	wantValid bool
+}
+
+// TestParseStackLines 確認 stacks 輸入的格式規則：每行 <stack 名稱>|<模板>|<參數檔>|<映像參數名稱>，
+// stack 必須以 prod- 開頭、模板在 infra/ 底下、參數檔是 infra/params/prod-*.json、映像參數名稱可以留空 (行尾仍要有 |)；
+// 空白行略過，行首有空白、少一個欄位、重複的 stack、沒有任何 stack、沒有任何 stack 接收映像都不符合規定。
+func TestParseStackLines(t *testing.T) {
+	const photo = "prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|PythonImageUri"
+	const gateway = "prod-api-gateway|infra/api-gateway.yaml|infra/params/prod-api-gateway.json|"
+	cases := []stackLinesCase{
+		{"兩個 stack", photo + "\n" + gateway + "\n", 2, true},
+		{"沒有結尾換行、中間有空白行", photo + "\n\n" + gateway, 2, true},
+		{"只有一個 stack 而且接收映像", photo, 1, true},
+		{"沒有任何 stack", "\n\n", 0, false},
+		{"沒有任何 stack 接收映像", gateway, 1, false},
+		{"少最後一個 |", strings.TrimSuffix(gateway, "|"), 0, false},
+		{"stack 不是 prod- 開頭", "test-photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|PythonImageUri", 0, false},
+		{"stack 名稱含大寫", "prod-Photo|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|PythonImageUri", 0, false},
+		{"模板不在 infra 底下", "prod-photo-resources|apps/photo-resources.yaml|infra/params/prod-photo-resources.json|PythonImageUri", 0, false},
+		{"參數檔不是正式環境的", "prod-photo-resources|infra/photo-resources.yaml|infra/params/test-photo-resources.json|PythonImageUri", 0, false},
+		{"映像參數名稱以數字開頭", "prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|1Image", 0, false},
+		{"行首有空白", " " + photo, 0, false},
+		{"重複的 stack", photo + "\n" + photo, 2, false},
+	}
+	for _, c := range cases {
+		stacks, problems := parseStackLines(c.text)
+		if len(stacks) != c.wantStacks {
+			t.Errorf("案例「%s」：預期解析出 %d 個 stack，實際是 %d 個", c.name, c.wantStacks, len(stacks))
+		}
+		if valid := len(problems) == 0; valid != c.wantValid {
+			t.Errorf("案例「%s」：預期符合規定 = %v，實際的問題是 %q", c.name, c.wantValid, problems)
+		}
+	}
+
+	stacks, _ := parseStackLines(photo + "\n" + gateway + "\n")
+	want := []productionStack{
+		{"prod-photo-resources", "infra/photo-resources.yaml", "infra/params/prod-photo-resources.json", "PythonImageUri"},
+		{"prod-api-gateway", "infra/api-gateway.yaml", "infra/params/prod-api-gateway.json", ""},
+	}
+	if !slices.Equal(stacks, want) {
+		t.Errorf("解析出的 stack 不符：實際 %v，預期 %v", stacks, want)
+	}
+	if lines := inputLines("a\n\nb\n"); !slices.Equal(lines, []string{"a", "b"}) {
+		t.Errorf("inputLines 必須略過空白行，實際是 %q", lines)
+	}
+}
+
+// TestShellAssignmentValue 確認取出變數指定值的規則：單引號與雙引號內的內容算值 (引號不留，內容裡的 | 與括號不切開指令)，
+// 名稱必須完全相同 (VERSION 不會取到 MAIN_VERSION)，註解行與其他指令不算，找不到時回傳 false。
+func TestShellAssignmentValue(t *testing.T) {
+	run := strings.Join([]string{
+		"# STACK_PATTERN='不是指定，只是註解'",
+		"MAIN_VERSION=1.0.0",
+		"STACK_PATTERN='^(a|b)[|]c$'",
+		`NAME="two words"`,
+		"echo STACK_PATTERN=ignored",
+	}, "\n")
+
+	cases := []struct {
+		// name 是要取值的變數名稱。
+		name string
+		// want 是預期的值。
+		want string
+		// wantFound 表示預期是否找得到。
+		wantFound bool
+	}{
+		{"STACK_PATTERN", "^(a|b)[|]c$", true},
+		{"NAME", "two words", true},
+		{"MAIN_VERSION", "1.0.0", true},
+		{"VERSION", "", false},
+		{"MISSING", "", false},
+	}
+	for _, c := range cases {
+		got, found := shellAssignmentValue(run, c.name)
+		if got != c.want || found != c.wantFound {
+			t.Errorf("shellAssignmentValue(%q)：預期 (%q, %v)，實際是 (%q, %v)", c.name, c.want, c.wantFound, got, found)
 		}
 	}
 }
