@@ -126,7 +126,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 ### 正式網站開放 AI 開關
 
-第一階段的做法，已由「拿掉網站的 AI 建置旗標」取代（4.1 完成的旗標設定由 4.3 移除）：`.github/workflows/deploy-pages.yml` 的建置步驟設定 `VITE_ENABLE_AI_PHOTO_PARSER: 'true'`，正式網站顯示預設關閉的「使用 AI 解析」開關；關閉時沿用既有 Python 路徑，開啟時送到正式 `POST /api/photos/agent`。程式不需要新增分支：`isAiPhotoParserEnabled` 與表單行為已由旗標控制。旗標寫在 repo 的 workflow 中，不改讀 repository 變數：狀態可在 PR 審查，代價是隱藏開關需要一次 Web patch 發版；緊急止血靠「AI 費用的緊急關閉」的 API 端關閉。`web-blog-input` 的需求名稱改為不限定測試網站；`apps/web/.env.example` 的預設值維持 `false`，本機開發不受影響。Web 版號 `1.8.0`。這項在第一階段完成，但要等本變更合併才會隨 Deploy Pages 上線。
+第一階段的做法，已由「拿掉網站的 AI 建置旗標」取代（4.1 完成的旗標設定由 4.3 移除）：`.github/workflows/deploy-pages.yml` 的建置步驟設定 `VITE_ENABLE_AI_PHOTO_PARSER: 'true'`，正式網站顯示預設關閉的「使用 AI 解析」開關；關閉時沿用既有 Python 路徑，開啟時送到正式 `POST /api/photos/agent`。程式不需要新增分支：`isAiPhotoParserEnabled` 與表單行為已由旗標控制。旗標寫在 repo 的 workflow 中，不改讀 repository 變數：狀態可在 PR 審查，代價是隱藏開關需要一次 Web patch 發版；緊急止血靠「AI 費用的緊急關閉」的 API 端關閉。`web-blog-input` 的需求名稱改為不限定測試網站；`apps/web/.env.example` 的預設值維持 `false`，本機開發不受影響。Web 版號 `1.8.0`。這項在第一階段完成；旗標其後由 4.3 移除，所以 Deploy Pages 最終沒有變更，網站的開關改依「拿掉網站的 AI 建置旗標」隨本變更合併上線。
 
 ### 拿掉網站的 AI 建置旗標
 
@@ -138,7 +138,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 ### 隱私政策揭露 Anthropic 的處理
 
-`privacy.sections` 的 `dataCollection`、`thirdParty`、`dataTransfer` 目前只列 AWS 與 Naver，並寫明不會把資料移轉給其他第三方。本變更在四個語系同步說明：使用者開啟「使用 AI 解析」時，後端會把文章網址與文章內容中解析照片所需的部分送到 Anthropic 的 API 處理；關閉時與現況相同。送出的內容以 `apps/backend-go/parser.go` 實際組成的模型請求為準，不寫出未經查證的保存期限或用途；`PRIVACY_POLICY_LAST_UPDATED` 改為實作當天。文案由使用者審閱後才上線。
+`privacy.sections` 的 `dataCollection`、`thirdParty`、`dataTransfer` 目前只列 AWS 與 Naver，並寫明不會把資料移轉給其他第三方。本變更在四個語系同步說明：使用者開啟「使用 AI 解析」時，後端會把文章內容中解析照片所需的部分（依下面 1.2 的查證，是圖片附近的文字片段與圖片的說明資訊，不含文章網址本身、整篇正文與圖片檔案）送到 Anthropic 的 API 處理；關閉時與現況相同。送出的內容以 `apps/backend-go/parser.go` 實際組成的模型請求為準，不寫出未經查證的保存期限或用途；`PRIVACY_POLICY_LAST_UPDATED` 改為實作當天。文案由使用者審閱後才上線。
 
 1.2 查證（2026-12-02，`apps/backend-go/parser.go` 的 `selectionRequest` 與 `candidates.go` 的 `formatCandidatesForModel`）：Go 自己下載 Naver 文章頁面，送到 Anthropic 的只有一次請求，內容是固定的系統提示，加上一則使用者訊息：文章中每張候選圖片一行，欄位為編號、是否位於正文、編輯器模組類型與 class、頁面標示的寬高、圖片主機與檔名、alt 文字、照片說明，以及圖片前後最近的可讀文字。alt、說明、檔名與 class 各最多 200 字，前後文字各最多 80 字。文章網址本身、整篇正文與圖片檔案都不會送出。SmartEditor 規則已能判定時不呼叫模型（`selectBySmartEditorRule`）。隱私政策依此描述「開啟 AI 解析時，文章中圖片附近的文字片段與圖片的說明資訊會送到 Anthropic 處理」，不寫保存期限或用途。
 
@@ -215,5 +215,5 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 第一階段與 01 並行；第二階段依「上線順序」的六個步驟進行，前五步在合併前完成並驗收。
 
 回滾：
-- 合併前：以 `main` 上的模板與正式參數檔（仍以開關關閉 AI 路由、CORS 允許標頭只有 `content-type`）經正式執行角色更新兩個共用 stack，移除 AI 路由與 `AI_IMAGE_HOSTS`；再關閉 termination protection（若有開啟）後刪除 `prod-ai-parser`（新建資源為 `RetainExceptOnCreate`，刪除 stack 會保留函式、角色與日誌群組，需依 `infra/README.md` 手動清除）。正式網站尚未開啟旗標，使用者看不到開關。
+- 合併前：以 `main` 上的模板與正式參數檔（仍以開關關閉 AI 路由、CORS 允許標頭只有 `content-type`）經正式執行角色更新兩個共用 stack，移除 AI 路由與 `AI_IMAGE_HOSTS`；再關閉 termination protection（若有開啟）後刪除 `prod-ai-parser`（新建資源為 `RetainExceptOnCreate`，刪除 stack 會保留函式、角色與日誌群組，需依 `infra/README.md` 手動清除）。正式網站尚未部署一律顯示開關的 Web 版本，使用者看不到開關。
 - 合併後：依「AI 費用的緊急關閉」先止血，再以長期關閉的步驟移除路由與網站開關。

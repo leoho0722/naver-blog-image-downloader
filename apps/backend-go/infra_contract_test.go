@@ -98,8 +98,8 @@ func isIgnorableLine(line string) bool {
 	return trimmed == "" || strings.HasPrefix(trimmed, "#")
 }
 
-// stripTrailingComment 去掉一行 YAML 後面的行尾註解：註解從「空白加 #」開始，連同前面多出來的空白一起去掉。
-// 引號字串裡的 # 不是註解：逐字掃描並記住目前是否在單引號或雙引號裡，只有不在引號裡的「空白加 #」才算註解開頭；
+// stripTrailingComment 去掉一行 YAML 後面的行尾註解：註解從「空白或 tab 加 #」開始，連同前面多出來的空白與 tab 一起去掉。
+// 引號字串裡的 # 不是註解：逐字掃描並記住目前是否在單引號或雙引號裡，只有不在引號裡的「空白或 tab 加 #」才算註解開頭；
 // 如果 # 之前有沒有成對的引號 (例如只有開頭的引號)，就當成還在字串裡，保留整行，不會誤刪內容。
 // 雙引號字串裡的反斜線會跳脫下一個字元 (例如 \")；單引號字串裡連續兩個單引號代表一個單引號，逐字掃描時會先關閉再開啟，結果相同。
 // 整行都是註解的行 (# 在行首或前面只有縮排) 不是這個函式要處理的對象，由 isIgnorableLine 判斷。
@@ -118,8 +118,8 @@ func stripTrailingComment(line string) string {
 			}
 		case char == '\'' || char == '"':
 			quote = char
-		case char == '#' && index > 0 && line[index-1] == ' ':
-			return strings.TrimRight(line[:index], " ")
+		case char == '#' && index > 0 && (line[index-1] == ' ' || line[index-1] == '\t'):
+			return strings.TrimRight(line[:index], " \t")
 		}
 	}
 	return line
@@ -405,6 +405,7 @@ func TestRemovedSwitchesIgnoreTrailingComments(t *testing.T) {
 		want []string
 	}{
 		{"行尾註解提到舊名稱", "Foo: bar  # 原本的 AiParserEnabled 已移除", nil},
+		{"行尾以 tab 接 # 的註解提到舊名稱", "Foo: bar\t# 原本的 AiParserEnabled 已移除", nil},
 		{"整行註解提到舊名稱", "    # 原本的 EnableAiParser 已移除", nil},
 		{"程式碼引用舊名稱", "Condition: AiParserEnabled", []string{"AiParserEnabled"}},
 		{"程式碼引用舊名稱而且有行尾註解", "Default: !Ref EnableAiParser  # 說明", []string{"EnableAiParser"}},

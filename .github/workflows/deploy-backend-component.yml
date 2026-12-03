@@ -717,7 +717,7 @@ jobs:
           RELEASE_NOTES_PATHS: ${{ inputs.release_notes_paths }}
         run: |
           git fetch --tags --force
-          PREVIOUS_TAG=$(git tag --list "${TAG_PREFIX}*" --sort=-version:refname | grep -v "^${TAG}$" | head -n 1 || echo "")
+          PREVIOUS_TAG=$(git tag --list "${TAG_PREFIX}*" --sort=-version:refname | grep -vxF "${TAG}" | head -n 1 || echo "")
           if [ -n "$PREVIOUS_TAG" ]; then
             RANGE="${PREVIOUS_TAG}..HEAD"
           else
