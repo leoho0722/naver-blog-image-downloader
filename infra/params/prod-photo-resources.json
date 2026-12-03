@@ -4,10 +4,6 @@
     "ParameterValue": "prod"
   },
   {
-    "ParameterKey": "EnableAiParser",
-    "ParameterValue": "false"
-  },
-  {
     "ParameterKey": "PythonFunctionName",
     "ParameterValue": "naver-blog-image-downloader"
   },

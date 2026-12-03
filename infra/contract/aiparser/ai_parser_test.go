@@ -14,13 +14,13 @@ import (
 // 這個檔案檢查 AI 解析器模板 (infra/ai-parser.yaml) 的結構：資源、參數、條件、角色權限、刪除政策與 stack 之間的介面。
 // 模板裡有 Go 程式常數的對應值 (路由路徑、模型名稱規則、環境變數名稱、圖片主機清單)，
 // 那些比對放在 apps/backend-go/infra_contract_test.go，這裡不重複。
-// 檢查都只讀檔案、不連線 AWS；所有「測試環境」的預期，都以測試參數檔 test-ai-parser.json 為準，
-// 「正式環境」是把 Environment 改成 prod 後的樣子 (本變更沒有正式的參數檔，正式部署由接續的變更加入)。
+// 檢查都只讀檔案、不連線 AWS；兩個環境的預期，各自以參數檔為準：
+// 測試環境用 test-ai-parser.json，正式環境用 prod-ai-parser.json (兩個檔都只有 Environment 一個公開參數)。
 
 const (
 	// aiParserStack 是測試環境 AI 解析器 stack 的名稱，也是它的參數檔檔名 (不含副檔名)。
 	aiParserStack = "test-ai-parser"
-	// prodAIParserStack 是正式環境 AI 解析器 stack 的名稱；本變更沒有它的參數檔。
+	// prodAIParserStack 是正式環境 AI 解析器 stack 的名稱，也是它的參數檔檔名 (不含副檔名)。
 	prodAIParserStack = "prod-ai-parser"
 	// photoResourcesTemplate 是照片服務資源模板 (匯出儲存桶名稱) 以 repo 根目錄起算的路徑。
 	photoResourcesTemplate = "infra/photo-resources.yaml"
@@ -78,11 +78,11 @@ var aiParserResources = []resourceTypeRule{
 	{goFunctionID, "AWS::Lambda::Function"},
 }
 
-// loadAIParser 載入 AI 解析器模板，套上測試參數檔，再把 Environment 換成 environment (test 或 prod)，
-// 得到「這個環境實際的樣子」。正式環境沒有參數檔，所以用這個方式模擬。
+// loadAIParser 載入 AI 解析器模板，套上 environment (test 或 prod) 的參數檔 (<environment>-ai-parser.json)，
+// 得到「這個環境實際的樣子」。兩個環境都用自己真實的參數檔，不再把測試參數檔的 Environment 換掉來模擬。
 func loadAIParser(t *testing.T, environment string) *environmentView {
 	t.Helper()
-	view := loadEnvironmentView(t, AIParserTemplate, aiParserStack, map[string]string{"Environment": environment})
+	view := loadEnvironmentView(t, AIParserTemplate, environment+"-ai-parser", nil)
 	view.Name = "ai-parser (Environment=" + environment + ")"
 	return view
 }
@@ -277,31 +277,37 @@ func TestAIParserParameterPatterns(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Deploy the test environment from the templates
 //
-// TestAIParserParameterFile 確認測試參數檔：只有 Environment 一個參數且等於 test (與 stack 名稱的環境前綴相同)，
+// TestAIParserParameterFile 確認兩個環境的參數檔 (test-ai-parser.json 與 prod-ai-parser.json)：
+// 兩個檔都必須存在，各自只有 Environment 一個參數且等於 stack 名稱的環境前綴 (test 或 prod)，
 // 不含 Go 映像與 secret ARN (映像由部署流程每次傳入，secret ARN 是只存在 stack 的受保護值)。
-// 本變更沒有正式環境的參數檔：正式環境的 AI 解析器由接續的變更 (02-launch-ai-parser-in-production) 加入參數檔，
-// 加入時要同步調整這裡「沒有正式參數檔」的檢查。
+// 正式參數檔 prod-ai-parser.json 一定要存在：正式的 Go 發版與上線流程都以它部署 prod-ai-parser
+// (取代原本「不應該有正式參數檔」的檢查)。
 func TestAIParserParameterFile(t *testing.T) {
-	path, err := contract.RepoPath(parameterFilePath(aiParserStack))
-	if err != nil {
-		t.Fatalf("找不到 %s 的參數檔位置：%v", aiParserStack, err)
-	}
-	given, err := contract.LoadParameterFile(path)
-	if err != nil {
-		t.Fatalf("讀取 %s 的參數檔失敗：%v", aiParserStack, err)
-	}
+	for _, stack := range []string{aiParserStack, prodAIParserStack} {
+		t.Run(stack, func(t *testing.T) {
+			if !repoFileExists(t, parameterFilePath(stack)) {
+				t.Fatalf("缺少 %s 的參數檔 %s：兩個環境的 AI 解析器 stack 都由參數檔部署", stack, parameterFilePath(stack))
+			}
+			path, err := contract.RepoPath(parameterFilePath(stack))
+			if err != nil {
+				t.Fatalf("找不到 %s 的參數檔位置：%v", stack, err)
+			}
+			given, err := contract.LoadParameterFile(path)
+			if err != nil {
+				t.Fatalf("讀取 %s 的參數檔失敗：%v", stack, err)
+			}
 
-	requireEqual(t, aiParserStack+" 參數檔的內容", given, map[string]string{"Environment": "test"})
-	for _, name := range []string{"GoImageUri", secretParameterID} {
-		if _, found := given[name]; found {
-			t.Errorf("%s 的參數檔不應該含有 %s：映像由部署流程每次傳入，secret ARN 是只存在 stack 的受保護值", aiParserStack, name)
-		}
-	}
-	if prefix := strings.TrimSuffix(aiParserStack, "-ai-parser"); given["Environment"] != prefix {
-		t.Errorf("%s 的參數檔 Environment 應與 stack 名稱的環境前綴 %q 相同，實際是 %q", aiParserStack, prefix, given["Environment"])
-	}
-	if repoFileExists(t, parameterFilePath(prodAIParserStack)) {
-		t.Errorf("本變更只有測試參數檔，不應該有 %s；正式參數檔由接續的變更加入", parameterFilePath(prodAIParserStack))
+			prefix := strings.TrimSuffix(stack, "-ai-parser")
+			requireEqual(t, stack+" 參數檔的內容", given, map[string]string{"Environment": prefix})
+			for _, name := range []string{"GoImageUri", secretParameterID} {
+				if _, found := given[name]; found {
+					t.Errorf("%s 的參數檔不應該含有 %s：映像由部署流程每次傳入，secret ARN 是只存在 stack 的受保護值", stack, name)
+				}
+			}
+			if given["Environment"] != prefix {
+				t.Errorf("%s 的參數檔 Environment 應與 stack 名稱的環境前綴 %q 相同，實際是 %q", stack, prefix, given["Environment"])
+			}
+		})
 	}
 }
 
@@ -499,6 +505,37 @@ func TestAIParserFunctionConfigHasNoAPIKey(t *testing.T) {
 	for _, text := range collectStrings(view.Template.Document) {
 		if strings.Contains(text, "ANTHROPIC_API_KEY") {
 			t.Errorf("模板含有 %q：金鑰只能存在 Secrets Manager，函式設定與模板都不能出現金鑰欄位", text)
+		}
+	}
+	if !view.Template.Parameters[secretParameterID].NoEcho {
+		t.Errorf("%s 應該設 NoEcho: true", secretParameterID)
+	}
+}
+
+// spectra-scenario: backend-ai-photo-parser / Keep the API key out of the production function configuration
+//
+// TestAIParserProductionFunctionConfigHasNoAPIKey 確認「正式」Go 函式的設定只放 secret 的 ARN，不放金鑰：
+// 以正式參數檔 prod-ai-parser.json 求值，ANTHROPIC_SECRET_ARN 是對受保護參數的 Ref (實際的 ARN 只在本機部署時給定)，
+// 函式設定沒有 ANTHROPIC_API_KEY；正式參數檔只有 Environment，沒有 ARN、金鑰欄位名稱或像金鑰的字串 (sk-ant 開頭)，也沒有帳號 ID。
+// 正式角色只對傳入的那一個 secret 授權，由 TestAIParserRoleReadsOnlyTheSingleSecret 對兩個環境各檢查一次。
+func TestAIParserProductionFunctionConfigHasNoAPIKey(t *testing.T) {
+	view := loadAIParser(t, "prod")
+
+	requireEqual(t, view.Name+" 的參數檔內容", view.Given, map[string]string{"Environment": "prod"})
+
+	raw := rawEnvironmentVariable(t, view, "ANTHROPIC_SECRET_ARN")
+	in, isFunction := contract.AsIntrinsic(raw)
+	if !isFunction || in.Name != "Ref" || in.Args.Value != secretParameterID {
+		t.Errorf("正式 Go 函式的 ANTHROPIC_SECRET_ARN (第 %d 行) 應該寫成 !Ref %s", raw.Line, secretParameterID)
+	}
+	variables := environmentVariables(t, view)
+	requireString(t, view.Name+" 的 ANTHROPIC_SECRET_ARN", variables["ANTHROPIC_SECRET_ARN"], secretArnPlaceholder)
+	requireKeyMissing(t, view.Name+" 的環境變數", variables, "ANTHROPIC_API_KEY")
+
+	text := readRepoText(t, parameterFilePath(prodAIParserStack))
+	for _, forbidden := range []string{"ANTHROPIC_API_KEY", "sk-ant", "arn:"} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("%s 含有 %q：正式參數檔只放公開的環境識別，金鑰與 secret ARN 都不能寫進去", parameterFilePath(prodAIParserStack), forbidden)
 		}
 	}
 	if !view.Template.Parameters[secretParameterID].NoEcho {
@@ -756,12 +793,13 @@ func TestDeletionClassificationTable(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Keep account identifiers out of the templates
 //
-// TestAIParserFilesHaveNoAccountIdentifiers 確認 AI 解析器模板與它的參數檔沒有任何 12 位數字：
+// TestAIParserFilesHaveNoAccountIdentifiers 確認 AI 解析器模板與它的兩個參數檔 (測試與正式) 沒有任何 12 位數字：
 // 不寫死帳號 ID，也不含帳號 ID 的 ARN，帳號一律用 ${AWS::AccountId} 取得。
 func TestAIParserFilesHaveNoAccountIdentifiers(t *testing.T) {
 	for _, path := range []string{
 		AIParserTemplate,
 		parameterFilePath(aiParserStack),
+		parameterFilePath(prodAIParserStack),
 	} {
 		t.Run(path, func(t *testing.T) {
 			requireNoAccountIdentifiers(t, path)

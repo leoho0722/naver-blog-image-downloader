@@ -55,7 +55,7 @@ const (
 	functionArnPrefix = "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:"
 	// logGroupArnPrefix 是日誌群組 ARN 在群組名稱之前的部分，帳號、區域與分區都用佔位符。
 	logGroupArnPrefix = "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:"
-	// approvedImageHosts 是核准的圖片主機清單，AI 解析器開啟時 Python 函式以環境變數 AI_IMAGE_HOSTS 取得。
+	// approvedImageHosts 是核准的圖片主機清單，兩個環境的 Python 函式都以環境變數 AI_IMAGE_HOSTS 取得 (沒有開關)。
 	approvedImageHosts = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net"
 	// fakeWebOrigin 是測試用的假網站來源，只用來確認「有給網頁來源時儲存桶才設 CORS」，不是真實的網址。
 	fakeWebOrigin = "https://web.example.test"
@@ -187,8 +187,9 @@ func TestPhotoResourcesResourceSet(t *testing.T) {
 	}
 }
 
-// TestPhotoResourcesParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod、兩個開關與映像參數沒有預設值
-// (每次部署都要明確傳入)、受保護的網頁來源不回顯且預設為空字串。
+// TestPhotoResourcesParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod、映像參數沒有預設值
+// (每次部署都要明確傳入)、受保護的網頁來源不回顯且預設為空字串；
+// 而且沒有 AI 解析器的開關參數 EnableAiParser (AI_IMAGE_HOSTS 兩個環境一律設定，見 TestSharedFilesHaveNoAiParserSwitch)。
 func TestPhotoResourcesParametersDeclared(t *testing.T) {
 	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
 
@@ -201,13 +202,8 @@ func TestPhotoResourcesParametersDeclared(t *testing.T) {
 		t.Errorf("Environment 不應該有預設值 (每次部署都要明確傳入)，實際是 %q", *environment.Default)
 	}
 
-	enableAiParser, declared := tpl.Parameters["EnableAiParser"]
-	if !declared {
-		t.Fatal("模板應該宣告參數 EnableAiParser")
-	}
-	requireEqual(t, "EnableAiParser 的 AllowedValues", enableAiParser.AllowedValues, []string{"true", "false"})
-	if enableAiParser.Default != nil {
-		t.Errorf("EnableAiParser 不應該有預設值 (每次部署都要明確傳入)，實際是 %q", *enableAiParser.Default)
+	if _, declared := tpl.Parameters["EnableAiParser"]; declared {
+		t.Error("模板不應該宣告參數 EnableAiParser：AI 解析器沒有開關，Python 函式在兩個環境一律取得 AI_IMAGE_HOSTS")
 	}
 
 	image, declared := tpl.Parameters["PythonImageUri"]
@@ -231,11 +227,10 @@ func TestPhotoResourcesParametersDeclared(t *testing.T) {
 }
 
 // TestPhotoResourcesParameterFiles 確認兩個參數檔：只含模板宣告的參數、不含映像與受保護的值，
-// Environment 與檔名相符，EnableAiParser 測試為 true、正式為 false；正式參數檔寫出盤點到的既有名稱，測試參數檔不寫名稱 (由 stack 名稱衍生)。
+// Environment 與檔名相符，不含已移除的 EnableAiParser；正式參數檔寫出盤點到的既有名稱，測試參數檔不寫名稱 (由 stack 名稱衍生)。
 func TestPhotoResourcesParameterFiles(t *testing.T) {
 	prodValues := [][2]string{
 		{"Environment", "prod"},
-		{"EnableAiParser", "false"},
 		{"PythonFunctionName", prodFunctionName},
 		{"PythonRoleName", prodRoleName},
 		{"PythonRolePath", prodRolePath},
@@ -246,7 +241,6 @@ func TestPhotoResourcesParameterFiles(t *testing.T) {
 	}
 	testValues := [][2]string{
 		{"Environment", "test"},
-		{"EnableAiParser", "true"},
 	}
 	wantValues := map[string][][2]string{
 		photoResourcesStackTest: testValues,
@@ -265,6 +259,9 @@ func TestPhotoResourcesParameterFiles(t *testing.T) {
 				if _, found := view.Given[protected]; found {
 					t.Errorf("%s 的參數檔不應該含有 %s：映像由部署流程每次傳入，網頁來源是只存在 stack 的受保護值", stack, protected)
 				}
+			}
+			if _, found := view.Given["EnableAiParser"]; found {
+				t.Errorf("%s 的參數檔不應該含有 EnableAiParser：AI 解析器的開關已經移除", stack)
 			}
 
 			want := wantValues[stack]
@@ -296,7 +293,6 @@ func TestPhotoResourcesConditionsFollowEnvironment(t *testing.T) {
 		"ExpireTemporaryPackages",
 		"CleanUpIncompleteUploads",
 		"AllowBucketObjectCheck",
-		"AiParserEnabled",
 	}
 	prodTrue := []string{
 		"HasWhatsNewRoute",
@@ -417,24 +413,39 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 // spectra-scenario: infrastructure-environments / Release a new backend version / Function settings come from the template
 //
 // TestPhotoResourcesFunctionEnvironmentVariables 確認 Python 函式的環境變數：
-// 測試環境 (AI 解析器開啟) 有 AI_IMAGE_HOSTS 與 S3_BUCKET_NAME，正式環境 (AI 解析器關閉) 維持現況 DEBUG_MODE 與 S3_BUCKET_NAME；
-// AI_IMAGE_HOSTS 只由 EnableAiParser 決定，DEBUG_MODE 測試環境不設定 (Python 以「有值就開啟」判斷，連 "false" 都會開啟)。
+// 兩個環境一律有 AI_IMAGE_HOSTS (與 Go 函式共用的核准圖片主機清單) 與 S3_BUCKET_NAME，正式環境另外有 DEBUG_MODE；
+// DEBUG_MODE 測試環境不設定 (Python 以「有值就開啟」判斷，連 "false" 都會開啟)。
+// AI_IMAGE_HOSTS 沒有開關：模板裡直接寫成字面值，不是 Fn::If，也不引用任何條件或參數，
+// 所以不論哪個環境、不論給什麼參數值，Python 函式都拿得到它 (取代原本「關閉 AI 解析器時沒有 AI_IMAGE_HOSTS」的檢查)。
 func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
-	testVariables := functionVariables(t, loadPhotoResources(t, photoResourcesStackTest, nil))
+	testView := loadPhotoResources(t, photoResourcesStackTest, nil)
+	testVariables := functionVariables(t, testView)
 	requireFieldNames(t, "測試環境的環境變數", testVariables, "AI_IMAGE_HOSTS", "S3_BUCKET_NAME")
 	requireString(t, "測試環境的 AI_IMAGE_HOSTS", testVariables["AI_IMAGE_HOSTS"], approvedImageHosts)
 	requireString(t, "測試環境的 S3_BUCKET_NAME", testVariables["S3_BUCKET_NAME"], "${PhotoBucket}")
 
-	prodVariables := functionVariables(t, loadPhotoResources(t, photoResourcesStackProd, nil))
-	requireFieldNames(t, "正式環境的環境變數", prodVariables, "DEBUG_MODE", "S3_BUCKET_NAME")
+	prodView := loadPhotoResources(t, photoResourcesStackProd, nil)
+	prodVariables := functionVariables(t, prodView)
+	requireFieldNames(t, "正式環境的環境變數", prodVariables, "AI_IMAGE_HOSTS", "DEBUG_MODE", "S3_BUCKET_NAME")
+	requireString(t, "正式環境的 AI_IMAGE_HOSTS", prodVariables["AI_IMAGE_HOSTS"], approvedImageHosts)
 	requireString(t, "正式環境的 DEBUG_MODE", prodVariables["DEBUG_MODE"], "true")
 	requireString(t, "正式環境的 S3_BUCKET_NAME", prodVariables["S3_BUCKET_NAME"], "${PhotoBucket}")
 
-	prodWithAi := functionVariables(t, loadPhotoResources(t, photoResourcesStackProd, map[string]string{"EnableAiParser": "true"}))
-	requireString(t, "正式環境改為開啟 AI 解析器後的 AI_IMAGE_HOSTS", prodWithAi["AI_IMAGE_HOSTS"], approvedImageHosts)
+	// 有給網頁來源時 (測試環境在本機建立 stack 時額外傳入) 也一樣：AI_IMAGE_HOSTS 不受任何參數影響。
+	withOrigin := functionVariables(t, loadPhotoResources(t, photoResourcesStackTest, map[string]string{"WebOrigin": fakeWebOrigin}))
+	requireString(t, "測試環境有網頁來源時的 AI_IMAGE_HOSTS", withOrigin["AI_IMAGE_HOSTS"], approvedImageHosts)
 
-	testWithoutAi := functionVariables(t, loadPhotoResources(t, photoResourcesStackTest, map[string]string{"EnableAiParser": "false"}))
-	requireFieldNames(t, "測試環境關閉 AI 解析器後的環境變數", testWithoutAi, "S3_BUCKET_NAME")
+	// 模板裡的寫法：兩個環境看到的是同一個純文字字面值，沒有 Fn::If 與條件。
+	for _, view := range []*environmentView{testView, prodView} {
+		raw, found := contract.Lookup(view.Template.Resources[pythonFunctionID].Properties, "Environment", "Variables", "AI_IMAGE_HOSTS")
+		if !found {
+			t.Errorf("%s：Python 函式的環境變數裡找不到 AI_IMAGE_HOSTS", view.Name)
+			continue
+		}
+		if _, isFunction := contract.AsIntrinsic(raw); isFunction || raw.Kind != yaml.ScalarNode {
+			t.Errorf("%s：Python 函式的 AI_IMAGE_HOSTS (第 %d 行) 必須直接寫成純文字字面值：它沒有開關，不能用 Fn::If 或任何內建函式", view.Name, raw.Line)
+		}
+	}
 }
 
 // spectra-scenario: infrastructure-environments / Release a new backend version / Function settings come from the template
@@ -834,6 +845,45 @@ func TestDeletionClassificationTable(t *testing.T) {
 	}
 	if want := len(keepData) + len(defaultDelete); len(deletionClassification) != want {
 		t.Errorf("分類表應該有 %d 列，實際有 %d 列；新增或移除分類時，請同步更新這個測試", want, len(deletionClassification))
+	}
+}
+
+// spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
+//
+// TestSharedFilesHaveNoAiParserSwitch 確認兩份共用模板與它們的四個參數檔都沒有 AI 解析器的開關：
+// 模板沒有宣告參數 EnableAiParser 與條件 AiParserEnabled，模板的任何地方 (資源、輸出、條件) 都沒有引用它們，
+// 參數檔也沒有給 EnableAiParser。AI 路由、整合、呼叫權限與 AI_IMAGE_HOSTS 在兩個環境一律存在 (各自的存在與屬性，
+// 由 TestAPIGatewayAiResourcesExistInBothEnvironments 與 TestPhotoResourcesFunctionEnvironmentVariables 檢查)。
+func TestSharedFilesHaveNoAiParserSwitch(t *testing.T) {
+	const (
+		// switchParameter 是已移除的開關參數名稱。
+		switchParameter = "EnableAiParser"
+		// switchCondition 是已移除的開關條件名稱。
+		switchCondition = "AiParserEnabled"
+	)
+	views := []*environmentView{
+		loadPhotoResources(t, photoResourcesStackTest, nil),
+		loadPhotoResources(t, photoResourcesStackProd, nil),
+		loadAPIGateway(t, apiGatewayStackTest, nil),
+		loadAPIGateway(t, apiGatewayStackProd, nil),
+	}
+	for _, view := range views {
+		t.Run(view.Name, func(t *testing.T) {
+			if _, declared := view.Template.Parameters[switchParameter]; declared {
+				t.Errorf("%s：模板不應該宣告參數 %s", view.Name, switchParameter)
+			}
+			if _, declared := view.Template.Conditions[switchCondition]; declared {
+				t.Errorf("%s：模板不應該宣告條件 %s", view.Name, switchCondition)
+			}
+			if _, given := view.Given[switchParameter]; given {
+				t.Errorf("%s 的參數檔不應該含有 %s", view.Name, switchParameter)
+			}
+			for _, text := range collectStrings(view.Template.Document) {
+				if strings.Contains(text, switchParameter) || strings.Contains(text, switchCondition) {
+					t.Errorf("%s：模板仍然引用已移除的開關 (出現在 %q)", view.Name, text)
+				}
+			}
+		})
 	}
 }
 

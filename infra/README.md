@@ -33,7 +33,7 @@
 | --- | --- | --- | --- | --- |
 | `infra/photo-resources.yaml` | Python Lambda 函式、執行角色、兩個客戶受管政策（S3 與自呼叫權限、日誌權限）、S3 bucket、日誌群組 | `test-photo-resources`、`prod-photo-resources` | `infra/params/test-photo-resources.json`、`infra/params/prod-photo-resources.json` | 正式：Backend CD；測試：Deploy Test workflow |
 | `infra/api-gateway.yaml` | HTTP API、stage、這個 API 的全部路由、整合、CORS、Lambda 呼叫權限 | `test-api-gateway`、`prod-api-gateway` | `infra/params/test-api-gateway.json`、`infra/params/prod-api-gateway.json` | 正式：Backend CD；測試：Deploy Test workflow |
-| `infra/ai-parser.yaml` | Go AI 解析器的 Lambda 函式、執行角色、日誌群組與 Anthropic secret 的讀取權限 | 目前只有 `test-ai-parser` | `infra/params/test-ai-parser.json`（沒有正式參數檔） | 測試：Deploy Test workflow；正式環境尚未啟用 AI 解析器，Backend CD 不部署這份模板 |
+| `infra/ai-parser.yaml` | Go AI 解析器的 Lambda 函式、執行角色、日誌群組與 Anthropic secret 的讀取權限 | `test-ai-parser`、`prod-ai-parser` | `infra/params/test-ai-parser.json`、`infra/params/prod-ai-parser.json`（兩個檔都只有 `Environment`） | 測試：Deploy Test workflow；正式：以正式參數檔經正式執行角色部署，Backend CD 不部署這份模板 |
 | `infra/account-bootstrap.yaml` | 兩個環境的部署角色與 CloudFormation 執行角色、測試的權限邊界 `naver-test-boundary`、三個 ECR repository | `naver-account-bootstrap` | `infra/params/naver-account-bootstrap.json` | 本機以暫時啟用的 `naver-prod-deployer`；不由 CD 部署 |
 
 重點：
@@ -41,7 +41,8 @@
 - **photo-resources 與 api-gateway 是兩個環境共用的模板**，用參數 `Environment`（只接受 `test` 與 `prod`）區分。正式環境的資源名稱寫在正式參數檔，與既有資源一致；測試環境不給名稱，由 stack 名稱衍生（例如函式是 `test-photo-resources-python-photo-parser`）。
 - **Go 的資源另放在 `ai-parser.yaml`，不放進共用模板**。Go 與 Python 由各自的流程與版號部署：只改 Go，不應該牽動 Python 的正式部署。
 - **每個 stack 都有對應的參數檔** `infra/params/<stack 名稱>.json`，內容是 `ParameterKey`／`ParameterValue` 的 JSON 清單，每次部署都明確傳入。
-- 模板裡的 **條件一律以「功能」命名**（例如 `UsePermissionsBoundary`、`HasWhatsNewRoute`、`ThrottleWholeStage`、`AiParserEnabled`），只在 `Conditions` 區段由 `Environment` 或參數推得一次，資源只引用條件名稱，不直接比對環境名稱。新增環境或調整差異時，只需要改 `Conditions` 區段。
+- 模板裡的 **條件一律以「功能」命名**（例如 `UsePermissionsBoundary`、`HasWhatsNewRoute`、`ThrottleWholeStage`、`ThrottleAiRouteOnly`），只在 `Conditions` 區段由 `Environment` 或參數推得一次，資源只引用條件名稱，不直接比對環境名稱。新增環境或調整差異時，只需要改 `Conditions` 區段。
+- **AI 路由沒有開關**：兩份共用模板與四個共用參數檔都沒有 `EnableAiParser` 參數與 `AiParserEnabled` 條件。`api-gateway.yaml` 在兩個環境一律建立 `POST /api/photos/agent` 的路由、整合與呼叫權限，`photo-resources.yaml` 的 Python 函式一律有 `AI_IMAGE_HOSTS`。原本的開關有一個缺陷：CloudFormation 不允許 `DependsOn` 指向有條件的資源，stage 就無法保證在 AI 路由建立之後才對它設定節流。長期關閉 AI 因此不再是改參數檔，而是修改模板移除 AI 路由並經 PR 發版（程序見「AI 費用的緊急關閉」）。
 
 ## 參數與設定值的來源
 
@@ -49,8 +50,8 @@
 
 | 性質 | 放在哪裡 | 例子 | 怎麼改 |
 | --- | --- | --- | --- |
-| 設計上固定的值 | 模板本身（兩個環境不同時，放在以 `Environment` 為鍵的 `Mappings`） | Python 記憶體 2048 MB 與逾時 120 秒；Go 記憶體 2048 MB 與逾時 360 秒；Go 的模型 `claude-sonnet-5-5`；核准的圖片主機清單；測試 stage 的節流（每秒 2 個請求、突發 5 個）；bucket 的生命週期規則與版本控制；日誌保留天數；正式 API 的 CORS；API、stage 與函式的描述；詳細指標開關；`DEBUG_MODE` | 改模板，經 PR 審查後由對應的流程部署 |
-| 公開的環境識別與開關 | `infra/params/<stack 名稱>.json` | `Environment`、`EnableAiParser`、正式資源名稱（函式、角色與路徑、兩個受管政策、bucket、API 名稱、stage 名稱）；帳戶 stack 的 `GitHubSubjectPrefix`、正式 API ID、三個 ECR repository 名稱 | 改參數檔，經 PR 審查；參數檔的變動會觸發對應的 CI |
+| 設計上固定的值 | 模板本身（兩個環境不同時，放在以 `Environment` 為鍵的 `Mappings`） | Python 記憶體 2048 MB 與逾時 120 秒；Go 記憶體 2048 MB 與逾時 360 秒；Go 的模型 `claude-sonnet-5-5`；核准的圖片主機清單；節流（測試整個 stage、正式只有 AI 路由，都是每秒 2 個請求、突發 5 個）；bucket 的生命週期規則與版本控制；日誌保留天數；兩個環境的 CORS（含允許的標頭）；API、stage 與函式的描述；詳細指標開關；`DEBUG_MODE` | 改模板，經 PR 審查後由對應的流程部署 |
+| 公開的環境識別與名稱 | `infra/params/<stack 名稱>.json` | `Environment`（四個共用參數檔與兩個 `ai-parser` 參數檔都有）、正式資源名稱（函式、角色與路徑、兩個受管政策、bucket、API 名稱、stage 名稱）；帳戶 stack 的 `GitHubSubjectPrefix`、正式 API ID、三個 ECR repository 名稱 | 改參數檔，經 PR 審查；參數檔的變動會觸發對應的 CI |
 | 每次部署才確定的值 | 部署時傳入，不寫進參數檔 | `PythonImageUri`、`GoImageUri`（映像的完整位址，以 `@sha256:` digest 固定版本） | CD、Deploy Test 與本機部署各自在部署時產生 |
 | 含帳號 ID 或需要保護的值 | 只存在 stack 裡，只在本機第一次建立 stack 時給定 | Anthropic secret 的 ARN（`AnthropicSecretArn`）、測試的 Web 來源（`WebOrigin`） | 見下方「受保護值」 |
 | GitHub 設定 | `production` 與 `test` 兩個 environment | environment secret `AWS_ACCOUNT_ID`、environment 變數 `AWS_REGION` | 見「帳戶基礎 stack 與部署身分」 |
@@ -86,13 +87,13 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 | --- | --- | --- |
 | `<環境>-photo-resources` | `<環境>-PhotoBucketName` | `<環境>-ai-parser` |
 | `<環境>-photo-resources` | `<環境>-PythonFunctionArn` | `<環境>-api-gateway` |
-| `<環境>-ai-parser` | `<環境>-GoFunctionArn` | `<環境>-api-gateway`（只在 `EnableAiParser` 為 `true` 時匯入） |
+| `<環境>-ai-parser` | `<環境>-GoFunctionArn` | `<環境>-api-gateway`（兩個環境一律匯入，沒有條件） |
 
 - API 的 ID 與 stage 名稱只是 `<環境>-api-gateway` 的 Outputs（`ApiId`、`StageName`），**不 export**：沒有其他 stack 需要它們，也不讓測試 API 的 ID 經過其他 stack。
 - **建立順序**：`photo-resources` → `ai-parser` → `api-gateway`。**刪除順序相反**：CloudFormation 不允許刪除還被別的 stack 匯入的 export，也不允許刪除提供方 stack。
 - export 一旦被匯入就**不能改名或移除**，名稱由 `infra/contract` 的一致性測試固定。
-- `api-gateway` 擁有這個 API 的全部路由（含 `/api/photos/agent`）：每條路由各有自己的整合與呼叫權限。`/api/photos/agent` 的三個資源只在 `AiParserEnabled`（參數檔的 `EnableAiParser` 為 `true`）時建立，所以 Go 映像更新只動 `ai-parser`，不動 API。
-- 正式環境沒有 AI 解析器（`EnableAiParser` 為 `false`），所以沒有 `prod-ai-parser`，`prod-api-gateway` 也不匯入 Go 函式的 ARN。
+- `api-gateway` 擁有這個 API 的全部路由（含 `/api/photos/agent`）：每條路由各有自己的整合與呼叫權限。`/api/photos/agent` 的三個資源在兩個環境一律建立、沒有條件，Go 函式的 ARN 一律以 `Fn::ImportValue` 匯入，所以 Go 映像更新只動 `ai-parser`，不動 API。
+- **每個環境都必須先有自己的 `ai-parser` stack，才能建立或更新 `api-gateway`**：匯入不到 `<環境>-GoFunctionArn` 時，API stack 的更新會失敗並回滾。正式環境的順序是 `prod-photo-resources` → `prod-ai-parser` → `prod-api-gateway`；`prod-ai-parser` 以 `infra/params/prod-ai-parser.json` 部署，檔案只有 `Environment: prod`，Go 映像位址與 Anthropic secret 的 ARN 在部署時才給定，不寫進檔案。
 
 ## 正式與測試的差異清單與收斂條件
 
@@ -102,11 +103,10 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 
 | 項目 | 正式 | 測試 | 為什麼不同 | 什麼時候可以收斂 |
 | --- | --- | --- | --- | --- |
-| API 的 CORS | 來源 `*`；方法 `POST`、`OPTIONS`；標頭 `content-type` | 來源是受保護參數 `WebOrigin`；方法 `POST`；標頭 `content-type`、`idempotency-key` | 正式是建立 API 時的現況；測試的來源是受保護值 | 正式要限定來源，或要多接受 `idempotency-key` 標頭時（例如啟用 AI 路由），改 `api-gateway.yaml` 的 `Mappings` |
+| API 的 CORS 來源與方法 | 來源 `*`；方法 `POST`、`OPTIONS` | 來源是受保護參數 `WebOrigin`；方法 `POST` | 正式是建立 API 時的現況；測試的來源是受保護值。兩個環境的允許標頭已經相同（`content-type`、`idempotency-key`：AI 路由上線時，正式加上 AI 提交會帶的 `idempotency-key`；預檢由 API Gateway 回應，模板沒有 `OPTIONS` 路由） | 正式要限定來源時，改 `api-gateway.yaml` 的 `Mappings` |
 | stage 名稱、API 與 stage 描述、詳細指標 | `default`、`Created by AWS Lambda`、開啟 | `test`、自訂描述、關閉 | stage 名稱是正式網址的一部分，改名會改網址 | stage 名稱不收斂；描述與詳細指標可隨時改 `Mappings` |
-| 節流 | 沒有 | 整個 stage 每秒 2 個請求、突發 5 個 | 測試網址公開、模型呼叫有費用 | 正式環境啟用 AI 路由時再評估 |
+| 節流的範圍 | 只對 AI 路由 `POST /api/photos/agent`：每秒 2 個請求、突發 5 個（stage 的 `RouteSettings`，條件 `ThrottleAiRouteOnly`）；stage 預設與其他路由沒有節流 | 整個 stage 每秒 2 個請求、突發 5 個（`ThrottleWholeStage`） | 兩邊的網址都公開、模型呼叫有費用；正式 stage 還承載既有的 Python 路由，不能整個 stage 節流 | 不收斂：節流值相同，範圍不同是為了不擋到正式的 Python 路由；要調整節流值，改共用模板並 bump 後端版號 |
 | `POST /api/whatsNew` 路由與 `whatsnew/` 的讀寫權限 | 有（`HasWhatsNewRoute`） | 沒有 | 正式網站使用 | What's New 功能移除時，連同路由與權限一併從模板刪除 |
-| `POST /api/photos/agent` 路由與 `AI_IMAGE_HOSTS` | 沒有 | 有（`AiParserEnabled`） | 正式環境尚未啟用 AI 解析器 | 正式啟用時：`prod-api-gateway.json` 與 `prod-photo-resources.json` 的 `EnableAiParser` 改 `true`，新增 `prod-ai-parser.json` 與部署流程；`infra/contract/aiparser` 目前有一個測試要求「不存在 `prod-ai-parser.json`」，加入時同步調整 |
 | 資源名稱 | 固定名稱，寫在參數檔（與既有資源一致，不能改） | 由 stack 名稱衍生；bucket 由 CloudFormation 產生名稱 | 正式名稱已在使用 | 不收斂 |
 | IAM 角色路徑 | 角色 `/service-role/`、日誌政策 `/service-role/`、存取政策 `/` | 全部 `/` | 正式是 Lambda 主控台建立的現況 | 不收斂（改路徑要替換角色） |
 | 日誌政策的 `logs:CreateLogGroup`（整個區域） | 有（`AllowLogGroupCreation`） | 沒有 | 正式是 Lambda 主控台產生的內容，如實保留 | 日誌群組已由模板建立，這條權限實際用不到；可在獨立的變更中移除 |
@@ -128,7 +128,8 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 - Lambda 呼叫權限的 `SourceArn` 一律是 `<API>/*/*/<路徑>`，且不帶 `SourceAccount`（如實重現正式現況，要收緊是獨立的變更）。
 - 兩個環境都用兩個客戶受管政策，不再是「正式用受管政策、測試用內嵌政策」。
 - 自呼叫權限一律涵蓋不帶版本與帶版本的函式 ARN（見「其他設計決策」）。
-- 兩個環境都由 API Gateway 處理 CORS。
+- 兩個環境都由 API Gateway 處理 CORS，允許的標頭相同（`content-type`、`idempotency-key`）。
+- `POST /api/photos/agent` 的路由、整合與呼叫權限，以及 Python 的 `AI_IMAGE_HOSTS`，兩個環境一律存在，沒有開關（見上方「重點」）。
 
 ### 最終模板已經移除的項目
 
@@ -311,11 +312,11 @@ gh run watch
 | 子套件 | 檢查內容 | 由誰執行 |
 | --- | --- | --- |
 | `infra/contract`（根套件） | 各子套件共用的載入與求值工具本身：模板與參數檔的載入（保留 `!Ref`、`!If` 等簡寫標籤，拒絕未知標籤、重複的鍵、錨點與合併鍵）、條件求值、依參數化簡 `!If` 與資源求值、內建函式簡寫的辨識、workflow 載入、repo 路徑；這些工具出錯會讓所有子套件的檢查失真，所以也要執行測試 | Infra CI（`./...`）；Backend CI 在 `pull_request` 因它變動而觸發，但只執行 `./shared` |
-| `infra/contract/shared` | 兩份共用模板：不含 Go 資源、AI 路由資源只在 `AiParserEnabled` 時建立、路由與整合都掛在同一份模板的 API、刪除政策分類、自呼叫權限、export 名稱、權限邊界條件、正式環境沒有公開入口（Function URL、`ANY` 路由、principal 為 `*` 的呼叫權限）、參數檔不含帳號 ID | Backend CI 的模板檢查 job（`./shared`）與 Infra CI（`./...`） |
-| `infra/contract/aiparser` | AI 解析器模板：Go 角色只對單一 secret 授權、刪除政策分類、export 名稱、權限邊界、環境變數與固定值 | Backend Go CI（`./aiparser`）與 Infra CI（`./...`） |
+| `infra/contract/shared` | 兩份共用模板：不含 Go 資源、沒有 `EnableAiParser`／`AiParserEnabled`、AI 路由資源在兩個環境一律建立且 stage 依賴它、正式 CORS 的允許標頭含 `idempotency-key` 且來源與方法不變、沒有 `OPTIONS` 路由、AI 路由的 `RouteSettings` 只在正式存在且 stage 其他節流不變、Python 一律有 `AI_IMAGE_HOSTS`、路由與整合都掛在同一份模板的 API、刪除政策分類、自呼叫權限、export 名稱、權限邊界條件、正式環境沒有公開入口（Function URL、`ANY` 路由、principal 為 `*` 的呼叫權限）、參數檔不含帳號 ID | Backend CI 的模板檢查 job（`./shared`）與 Infra CI（`./...`） |
+| `infra/contract/aiparser` | AI 解析器模板：Go 角色只對單一 secret 授權、刪除政策分類、export 名稱、權限邊界、環境變數與固定值；測試與正式兩個參數檔只有 `Environment`、正式函式設定只放 secret ARN 不放金鑰、參數檔不含帳號 ID | Backend Go CI（`./aiparser`）與 Infra CI（`./...`） |
 | `infra/contract/account` | 帳戶模板：信任條件（含沒有 OIDC provider 資源、provider ARN 由 `AWS::AccountId` 組成、只接受不可變格式的 `sub`）、權限範圍、沒有 `DeleteStack`、`infra/*.yaml` 與 `infra/params/*.json` 都不含 12 位數帳號 ID 或含帳號 ID 的 ARN | Infra CI（`./...`） |
 | `infra/contract/workflows` | workflow 的結構：觸發條件、來源條件、權限分配、`needs`、environment、concurrency（Backend CD 的 group 依來源條件決定，不合格的 run 各自一組）、映像標籤格式、Backend CD 的 `build` 與 `deploy` 都比對 `origin/main` 的版號、每次部署都傳入參數檔、測試 API ID 不出現在 `env:` 與步驟輸出、持有 OIDC 權限的 `deploy` job 的 `docker` 指令只能是 `load`、`image inspect`、`tag`、`push` | Infra CI（`./...`） |
-| `apps/backend-go/infra_contract_test.go` | 只核對 Go 常數與模板字面值：AI 路由路徑、模型名稱規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN`、圖片主機清單 | Backend Go CI |
+| `apps/backend-go/infra_contract_test.go` | 只核對 Go 常數與模板字面值：AI 路由路徑、AI 路由與 Python 的 `AI_IMAGE_HOSTS` 沒有開關、模型名稱規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN`、圖片主機清單 | Backend Go CI |
 
 本機執行：
 
@@ -617,7 +618,7 @@ aws lambda get-policy --function-name "$PROD_FUNCTION" --query Policy --output t
    - 刪除 `Outputs` 區段（匯入那一次不能新增或修改 Outputs）；
    - 每個資源都要有 `DeletionPolicy`（任何值皆可，用 `Retain` 最安全）；
    - 把 API 整合與呼叫權限裡的 `Fn::ImportValue`（函式 ARN）換成以 `!Sub` 組成的 ARN，因為 stack 不在時 export 也不存在；
-   - 不含正式尚不存在的資源（正式的 `EnableAiParser` 是 `false`）。
+   - 不含 AWS 上已經不存在的資源（匯入只能接管現有的資源）：例如 AI 路由、整合與呼叫權限在 AWS 上不存在時，從匯入用模板拿掉，並同步拿掉 stage 的 `DependsOn` 對 AI 路由的依賴與 `RouteSettings`，留到第 6 步的更新由正式模板建立。
 3. **準備 resources-to-import 檔**（放在 repo 外，含識別值）：一個 JSON 清單，每個要匯入的資源一筆：
 
    ```json

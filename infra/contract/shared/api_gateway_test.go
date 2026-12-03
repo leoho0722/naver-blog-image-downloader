@@ -61,14 +61,38 @@ const (
 	lambdaInvokeAction = "lambda:InvokeFunction"
 	// apiGatewayPrincipal 是呼叫權限信任的服務，只有 API Gateway 可以呼叫函式。
 	apiGatewayPrincipal = "apigateway.amazonaws.com"
-	// aiParserCondition 是只在啟用 AI 解析器時成立的條件名稱，AI 路由、整合與呼叫權限都要帶它。
-	aiParserCondition = "AiParserEnabled"
 	// whatsNewCondition 是只在有 /api/whatsNew 路由 (正式環境) 時成立的條件名稱。
 	whatsNewCondition = "HasWhatsNewRoute"
 	// pythonArnExport 是 Python 函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
 	pythonArnExport = "PythonFunctionArn"
 	// goArnExport 是 Go 函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
 	goArnExport = "GoFunctionArn"
+	// throttleWholeStageCondition 是只在測試環境成立的條件名稱：整個 stage 節流。
+	throttleWholeStageCondition = "ThrottleWholeStage"
+	// throttleAiRouteCondition 是只在正式環境成立的條件名稱：只對 AI 路由節流，其他路由維持 stage 的預設設定。
+	throttleAiRouteCondition = "ThrottleAiRouteOnly"
+)
+
+const (
+	// aiRouteKey 是 AI 路由的 RouteKey，也是正式 stage 的 RouteSettings 用來設定節流的路由鍵。
+	aiRouteKey = "POST /api/photos/agent"
+	// throttleRateLimit 是節流每秒允許的請求數：正式對 AI 路由的 RouteSettings 與測試整個 stage 的節流都是這個值。
+	throttleRateLimit = "2"
+	// throttleBurstLimit 是節流的突發請求數上限：正式對 AI 路由的 RouteSettings 與測試整個 stage 的節流都是這個值。
+	throttleBurstLimit = "5"
+)
+
+const (
+	// prodCorsOrigin 是正式 API 允許的 CORS 來源：加入 AI 路由前後都是任何來源。
+	prodCorsOrigin = "*"
+	// prodCorsPreflightMethod 是正式 API 的預檢請求使用的 HTTP 方法，必須出現在允許的方法裡。
+	prodCorsPreflightMethod = "OPTIONS"
+	// prodCorsPostMethod 是正式 API 的路由使用的 HTTP 方法，必須出現在允許的方法裡。
+	prodCorsPostMethod = "POST"
+	// prodCorsContentType 是正式 API 在加入 AI 路由之前就允許的請求標頭 (標頭一律小寫)。
+	prodCorsContentType = "content-type"
+	// prodCorsIdempotencyKey 是 AI 提交會帶的請求標頭，加入 AI 路由時正式 API 才多允許它 (標頭一律小寫)。
+	prodCorsIdempotencyKey = "idempotency-key"
 )
 
 // apiGatewayStacks 是 api-gateway 在兩個環境的 stack 名稱，多數檢查要對兩個環境各跑一次。
@@ -97,8 +121,8 @@ var (
 	apiPhotosRoute = apiRouteRule{"PhotosRoute", "PhotosIntegration", "PhotosInvokePermission", "POST /api/photos", "/api/photos", "", pythonArnExport}
 	// apiWhatsNewRoute 是 POST /api/whatsNew：Python 函式，只有正式環境有。
 	apiWhatsNewRoute = apiRouteRule{"WhatsNewRoute", "WhatsNewIntegration", "WhatsNewInvokePermission", "POST /api/whatsNew", "/api/whatsNew", whatsNewCondition, pythonArnExport}
-	// apiAgentRoute 是 POST /api/photos/agent：Go 函式 (AI 解析器)，只有啟用 AI 解析器的環境有。
-	apiAgentRoute = apiRouteRule{"AiAgentRoute", "AiAgentIntegration", "AiAgentInvokePermission", "POST /api/photos/agent", "/api/photos/agent", aiParserCondition, goArnExport}
+	// apiAgentRoute 是 POST /api/photos/agent：Go 函式 (AI 解析器)，兩個環境都有，沒有條件 (沒有關閉 AI 路由的開關)。
+	apiAgentRoute = apiRouteRule{"AiAgentRoute", "AiAgentIntegration", "AiAgentInvokePermission", aiRouteKey, "/api/photos/agent", "", goArnExport}
 )
 
 // apiRoutes 是模板擁有的全部路由，不多也不少。
@@ -116,13 +140,13 @@ type apiGatewayCase struct {
 	Routes []apiRouteRule
 }
 
-// apiGatewayCases 是各環境與開關組合下預期建立的路由：
-// 兩個環境各自的參數檔，再加上兩個把 EnableAiParser 反過來的組合，確認 AI 路由只由這個開關決定。
+// apiGatewayCases 是各環境下預期建立的路由：兩個環境各自的參數檔都有 AI 路由 (沒有開關，取代原本「把開關反過來」的組合)，
+// 再加上兩個額外給了網頁來源 (受保護的參數) 的組合，確認路由的建立只由環境決定，不受任何其他參數影響。
 var apiGatewayCases = []apiGatewayCase{
 	{"測試環境", apiGatewayStackTest, nil, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
-	{"正式環境", apiGatewayStackProd, nil, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute}},
-	{"正式環境改為開啟 AI 解析器", apiGatewayStackProd, map[string]string{"EnableAiParser": "true"}, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiAgentRoute}},
-	{"測試環境改為關閉 AI 解析器", apiGatewayStackTest, map[string]string{"EnableAiParser": "false"}, []apiRouteRule{apiPhotosRoute}},
+	{"正式環境", apiGatewayStackProd, nil, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiAgentRoute}},
+	{"測試環境有網頁來源", apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin}, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
+	{"正式環境有網頁來源 (正式不使用)", apiGatewayStackProd, map[string]string{"WebOrigin": fakeWebOrigin}, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiAgentRoute}},
 }
 
 // resourceIDs 回傳這個案例預期建立的全部資源邏輯名稱 (API、stage 與每條路由的三個資源)，已排序。
@@ -209,7 +233,7 @@ func requireAPIConditions(t *testing.T, view *environmentView, trueNames []strin
 	}
 }
 
-// TestAPIGatewayResourceSet 確認各環境與開關組合下建立的資源：API、stage 與每條路由的路由、整合、呼叫權限，不多也不少，
+// TestAPIGatewayResourceSet 確認各環境下建立的資源：API、stage 與每條路由的路由、整合、呼叫權限，不多也不少，
 // 每個資源的類型符合預期，而且三個路由資源帶的 Condition 符合路由規則。
 func TestAPIGatewayResourceSet(t *testing.T) {
 	for _, tc := range apiGatewayCases {
@@ -237,8 +261,9 @@ func TestAPIGatewayResourceSet(t *testing.T) {
 	}
 }
 
-// TestAPIGatewayParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod、EnableAiParser 沒有預設值
-// (每次部署都要明確傳入)、兩個名稱參數預設為空字串 (測試環境由 stack 名稱或環境名稱衍生)、受保護的網頁來源不回顯且預設為空字串。
+// TestAPIGatewayParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod 且沒有預設值 (每次部署都要明確傳入)、
+// 兩個名稱參數預設為空字串 (測試環境由 stack 名稱或環境名稱衍生)、受保護的網頁來源不回顯且預設為空字串；
+// 而且沒有 AI 解析器的開關參數 EnableAiParser (AI 路由兩個環境一律建立，見 TestSharedFilesHaveNoAiParserSwitch)。
 func TestAPIGatewayParametersDeclared(t *testing.T) {
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 
@@ -251,13 +276,8 @@ func TestAPIGatewayParametersDeclared(t *testing.T) {
 		t.Errorf("Environment 不應該有預設值 (每次部署都要明確傳入)，實際是 %q", *environment.Default)
 	}
 
-	enableAiParser, declared := tpl.Parameters["EnableAiParser"]
-	if !declared {
-		t.Fatal("模板應該宣告參數 EnableAiParser")
-	}
-	requireEqual(t, "EnableAiParser 的 AllowedValues", enableAiParser.AllowedValues, []string{"true", "false"})
-	if enableAiParser.Default != nil {
-		t.Errorf("EnableAiParser 不應該有預設值 (每次部署都要明確傳入)，實際是 %q", *enableAiParser.Default)
+	if _, declared := tpl.Parameters["EnableAiParser"]; declared {
+		t.Error("模板不應該宣告參數 EnableAiParser：AI 路由沒有開關，兩個環境一律建立")
 	}
 
 	for _, name := range []string{"ApiName", "StageName"} {
@@ -284,17 +304,15 @@ func TestAPIGatewayParametersDeclared(t *testing.T) {
 }
 
 // TestAPIGatewayParameterFiles 確認兩個參數檔：只含模板宣告的參數、不含受保護的網頁來源，
-// Environment 與檔名相符，EnableAiParser 測試為 true、正式為 false；
+// Environment 與檔名相符，不含已移除的 EnableAiParser；
 // 正式參數檔寫出盤點到的既有 API 名稱與 stage 名稱，測試參數檔不寫名稱 (由 stack 名稱與環境名稱衍生)。
 func TestAPIGatewayParameterFiles(t *testing.T) {
 	wantValues := map[string][][2]string{
 		apiGatewayStackTest: {
 			{"Environment", "test"},
-			{"EnableAiParser", "true"},
 		},
 		apiGatewayStackProd: {
 			{"Environment", "prod"},
-			{"EnableAiParser", "false"},
 			{"ApiName", prodAPIName},
 			{"StageName", prodStageName},
 		},
@@ -310,6 +328,9 @@ func TestAPIGatewayParameterFiles(t *testing.T) {
 			}
 			if _, found := view.Given["WebOrigin"]; found {
 				t.Errorf("%s 的參數檔不應該含有 WebOrigin：網頁來源是只存在 stack 的受保護值", stack)
+			}
+			if _, found := view.Given["EnableAiParser"]; found {
+				t.Errorf("%s 的參數檔不應該含有 EnableAiParser：AI 解析器的開關已經移除", stack)
 			}
 
 			want := wantValues[stack]
@@ -333,21 +354,19 @@ func TestAPIGatewayParameterFiles(t *testing.T) {
 	}
 }
 
-// TestAPIGatewayConditionsFollowEnvironment 確認每個條件在兩個環境與開關組合下的結果：
+// TestAPIGatewayConditionsFollowEnvironment 確認每個條件在兩個環境下的結果 (測試是整個 stage 節流、正式只對 AI 路由節流)：
 // 沒有列在「成立」清單的條件一律必須是不成立，所以新增條件時要同步更新這張表。
 // 網頁來源只影響兩個 CORS 相關的條件：HasWebOrigin (有給網頁來源就成立) 與 HasCorsOrigin (有固定來源或有網頁來源就成立)；
 // 沒給網頁來源的測試環境這兩個條件都不成立，其餘條件不受網頁來源影響。
 func TestAPIGatewayConditionsFollowEnvironment(t *testing.T) {
-	testTrue := []string{"ThrottleWholeStage", aiParserCondition}
-	prodTrue := []string{whatsNewCondition, "HasFixedCorsOrigin", "HasCorsOrigin", "HasApiName", "HasStageName"}
+	testTrue := []string{throttleWholeStageCondition}
+	prodTrue := []string{whatsNewCondition, throttleAiRouteCondition, "HasFixedCorsOrigin", "HasCorsOrigin", "HasApiName", "HasStageName"}
 
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, nil), testTrue)
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackProd, nil), prodTrue)
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, map[string]string{"WebOrigin": ""}), testTrue)
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin}), append(slices.Clone(testTrue), "HasWebOrigin", "HasCorsOrigin"))
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackProd, map[string]string{"WebOrigin": fakeWebOrigin}), append(slices.Clone(prodTrue), "HasWebOrigin"))
-	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackProd, map[string]string{"EnableAiParser": "true"}), append(slices.Clone(prodTrue), aiParserCondition))
-	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, map[string]string{"EnableAiParser": "false"}), []string{"ThrottleWholeStage"})
 }
 
 // TestAPIGatewayReferenceOnlyFunctionalConditions 確認資源與輸出只引用「以功能命名」的條件：
@@ -391,8 +410,9 @@ func TestAPIGatewayReferenceOnlyFunctionalConditions(t *testing.T) {
 }
 
 // TestAPIGatewayProductionApi 確認正式 HTTP API 等於盤點結果 (prod-inventory.md)：
-// 名稱、描述、IpAddressType、Environment 標籤與 CORS (來源 *、方法 POST 與 OPTIONS、標頭 content-type)，屬性不多也不少；
+// 名稱、描述、IpAddressType、Environment 標籤與 CORS (來源 *、方法 POST 與 OPTIONS、標頭 content-type 與 idempotency-key)，屬性不多也不少；
 // 正式的 CORS 來源固定寫在 Mappings，不受網頁來源參數影響。
+// 標頭的 idempotency-key 是加入 AI 路由時才多允許的 (見 TestAPIGatewayProductionCorsAnswersAiPreflight)，其餘都是盤點結果。
 func TestAPIGatewayProductionApi(t *testing.T) {
 	const what = "正式 API"
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
@@ -404,11 +424,11 @@ func TestAPIGatewayProductionApi(t *testing.T) {
 	requireString(t, what+" 的 Description", api["Description"], prodAPIDescription)
 	requireString(t, what+" 的 IpAddressType", api["IpAddressType"], "ipv4")
 	requireEqual(t, what+" 的 Tags", api["Tags"], map[string]any{"Environment": "prod"})
-	requireCors(t, view, []string{"*"}, []string{"POST", "OPTIONS"}, []string{"content-type"})
+	requireCors(t, view, []string{prodCorsOrigin}, []string{prodCorsPostMethod, prodCorsPreflightMethod}, []string{prodCorsContentType, prodCorsIdempotencyKey})
 
 	// 正式環境不使用網頁來源參數：就算額外傳入，CORS 來源仍是固定的 *。
 	withOrigin := loadAPIGateway(t, apiGatewayStackProd, map[string]string{"WebOrigin": fakeWebOrigin})
-	requireCors(t, withOrigin, []string{"*"}, []string{"POST", "OPTIONS"}, []string{"content-type"})
+	requireCors(t, withOrigin, []string{prodCorsOrigin}, []string{prodCorsPostMethod, prodCorsPreflightMethod}, []string{prodCorsContentType, prodCorsIdempotencyKey})
 }
 
 // TestAPIGatewayTestEnvironmentApi 確認測試 HTTP API：名稱由 stack 名稱衍生 (不寫死)、描述、Environment 標籤，
@@ -469,8 +489,74 @@ func TestAPIGatewayOmitsCorsWithoutWebOrigin(t *testing.T) {
 
 	t.Run("正式環境沒有網頁來源", func(t *testing.T) {
 		view := loadAPIGateway(t, apiGatewayStackProd, nil)
-		requireCors(t, view, []string{"*"}, []string{"POST", "OPTIONS"}, []string{"content-type"})
+		requireCors(t, view, []string{prodCorsOrigin}, []string{prodCorsPostMethod, prodCorsPreflightMethod}, []string{prodCorsContentType, prodCorsIdempotencyKey})
 	})
+}
+
+// spectra-scenario: backend-ai-photo-parser / Answer the AI preflight in production
+//
+// TestAPIGatewayProductionCorsAnswersAiPreflight 確認正式 API 由 API Gateway 的 CORS 設定回應 AI 路由的預檢：
+// 允許來源 *、方法 OPTIONS 與 POST、請求標頭 content-type 與 idempotency-key (瀏覽器預檢要求 Content-Type 與 Idempotency-Key 時才會得到允許)；
+// 模板沒有任何 OPTIONS 或 ANY 路由 (不論條件是否成立都檢查每一條路由)，所以預檢由 API Gateway 直接回應、不會交給 Go 函式，
+// Go 也不需要輸出 CORS 標頭。預檢實際回傳 HTTP 204 與標頭是 API Gateway 的行為，需要真實部署才能觀察，這裡只檢查模板。
+func TestAPIGatewayProductionCorsAnswersAiPreflight(t *testing.T) {
+	view := loadAPIGateway(t, apiGatewayStackProd, nil)
+	requireCors(t, view, []string{prodCorsOrigin}, []string{prodCorsPostMethod, prodCorsPreflightMethod}, []string{prodCorsContentType, prodCorsIdempotencyKey})
+
+	// 預檢針對的 AI 路由實際存在：預檢的路徑對得到一條路由 (只是預檢本身不會進到它)。
+	if _, created := view.Active[apiAgentRoute.RouteID]; !created {
+		t.Errorf("正式環境應該建立 AI 路由 %s", apiAgentRoute.RouteID)
+	}
+
+	// 兩個環境共用同一份模板；每一條路由 (不論有沒有條件) 的方法都不能是 OPTIONS 或 ANY，否則預檢會被路由接走、不再由 CORS 設定回應。
+	routeIDs := resourceIDsOfType(view.Template, routeResourceType)
+	if len(routeIDs) == 0 {
+		t.Fatal("模板應該定義路由")
+	}
+	for _, logicalID := range routeIDs {
+		raw, found := contract.Lookup(view.Template.Resources[logicalID].Properties, "RouteKey")
+		if !found {
+			t.Errorf("路由 %s 沒有 RouteKey", logicalID)
+			continue
+		}
+		method, _, _ := strings.Cut(raw.Value, " ")
+		if method == prodCorsPreflightMethod || method == "ANY" {
+			t.Errorf("路由 %s 的 RouteKey (第 %d 行) 方法是 %q：不能有 OPTIONS 或 ANY 路由，預檢要由 API Gateway 的 CORS 設定回應、不呼叫 Go 函式", logicalID, raw.Line, method)
+		}
+	}
+}
+
+// spectra-scenario: backend-ai-photo-parser / Keep the Python routes' CORS origin and methods
+//
+// TestAPIGatewayProductionCorsKeepsPythonRoutes 確認加入 AI 路由沒有改變 Python 路由的 CORS：CORS 是整個 API 的設定，
+// 正式 API 允許的來源與方法仍然等於加入 AI 路由之前 (來源 *、方法 POST 與 OPTIONS)；
+// 允許的標頭相較之前 (只有 content-type) 只多了 idempotency-key，content-type 仍在、沒有別的標頭；
+// 設定的欄位仍然只有來源、方法、標頭三項 (沒有 MaxAge、ExposeHeaders、AllowCredentials 等)，
+// 兩個 Python 路由 (POST /api/photos 與 POST /api/whatsNew) 仍然在正式環境建立。
+func TestAPIGatewayProductionCorsKeepsPythonRoutes(t *testing.T) {
+	const what = "正式 API 的 CorsConfiguration"
+	view := loadAPIGateway(t, apiGatewayStackProd, nil)
+	cors := mustObject(t, what, mustDig(t, "正式 API", view.properties(t, httpAPIID), "CorsConfiguration"))
+
+	requireFieldNames(t, what, cors, "AllowHeaders", "AllowMethods", "AllowOrigins")
+	requireStrings(t, what+" 的 AllowOrigins", cors["AllowOrigins"], prodCorsOrigin)
+	requireStrings(t, what+" 的 AllowMethods", cors["AllowMethods"], prodCorsPostMethod, prodCorsPreflightMethod)
+
+	headers, isList := asStringList(cors["AllowHeaders"])
+	if !isList {
+		t.Fatalf("%s 的 AllowHeaders 應為字串清單，實際是 %s", what, describeValue(cors["AllowHeaders"]))
+	}
+	if !slices.Contains(headers, prodCorsContentType) {
+		t.Errorf("%s 的 AllowHeaders %q 應該仍然含有 %s (Python 路由原本就允許)", what, headers, prodCorsContentType)
+	}
+	added := slices.DeleteFunc(slices.Clone(headers), func(header string) bool { return header == prodCorsContentType })
+	requireEqual(t, what+" 相較加入 AI 路由之前多允許的標頭", added, []string{prodCorsIdempotencyKey})
+
+	for _, rule := range []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute} {
+		if _, created := view.Active[rule.RouteID]; !created {
+			t.Errorf("正式環境應該仍然建立 Python 路由 %s", rule.RouteKey)
+		}
+	}
 }
 
 // TestAPIGatewayRoutesIntegrationsAndPermissions 確認每條路由、它專屬的整合與呼叫權限，屬性剛好等於預期，不多也不少：
@@ -590,14 +676,15 @@ func TestAPIGatewayRoutesAreSelfConsistent(t *testing.T) {
 	}
 }
 
-// TestAPIGatewayProductionStage 確認正式 stage 等於盤點結果：名稱 default、自動部署、描述、開啟詳細指標、
-// 沒有節流設定，並帶 Environment 標籤，屬性不多也不少。
+// TestAPIGatewayProductionStage 確認正式 stage 等於盤點結果加上 AI 路由的節流：名稱 default、自動部署、描述、
+// stage 預設設定只有開啟詳細指標 (沒有預設節流)，並帶 Environment 標籤，屬性不多也不少；
+// 多出來的只有 RouteSettings 一項，內容見 TestAPIGatewayThrottlesOnlyTheAiRoute。
 func TestAPIGatewayProductionStage(t *testing.T) {
 	const what = "正式 stage"
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
 	stage := view.properties(t, apiStageID)
 
-	requireFieldNames(t, what, stage, "ApiId", "AutoDeploy", "DefaultRouteSettings", "Description", "StageName", "Tags")
+	requireFieldNames(t, what, stage, "ApiId", "AutoDeploy", "DefaultRouteSettings", "Description", "RouteSettings", "StageName", "Tags")
 	requireString(t, what+" 的 ApiId", stage["ApiId"], "${"+httpAPIID+"}")
 	requireString(t, what+" 的 StageName", stage["StageName"], prodStageName)
 	requireString(t, what+" 的 AutoDeploy", stage["AutoDeploy"], "true")
@@ -610,7 +697,8 @@ func TestAPIGatewayProductionStage(t *testing.T) {
 }
 
 // TestAPIGatewayTestEnvironmentStage 確認測試 stage：名稱取自環境名稱 (test)、自動部署、描述、不開詳細指標，
-// 整個 stage 節流為每秒 2 個請求、突發 5 個 (寫在模板)，並帶 Environment 標籤。
+// 整個 stage 節流為每秒 2 個請求、突發 5 個 (寫在模板)，並帶 Environment 標籤；
+// 屬性不多也不少，所以沒有 RouteSettings (測試維持整個 stage 節流，不另外對個別路由設定)。
 func TestAPIGatewayTestEnvironmentStage(t *testing.T) {
 	const what = "測試 stage"
 	view := loadAPIGateway(t, apiGatewayStackTest, nil)
@@ -630,15 +718,91 @@ func TestAPIGatewayTestEnvironmentStage(t *testing.T) {
 	requireString(t, what+" 的 ThrottlingBurstLimit", settings["ThrottlingBurstLimit"], "5")
 }
 
+// spectra-scenario: backend-ai-photo-parser / Throttle only the AI route
+//
+// TestAPIGatewayThrottlesOnlyTheAiRoute 確認節流只落在 AI 路由，不擋到 Python 路由：
+// 正式 stage 的 RouteSettings 剛好只有 AI 路由的路由鍵一項，內容是每秒 2 個請求、突發 5 個 (寫在模板)，
+// 路由鍵對得到模板實際建立的 AI 路由、不是 Python 的路由，stage 也依賴這條路由 (路由先存在才能對它設定節流)；
+// 正式 stage 的預設設定仍然只有詳細指標、沒有節流 (其他路由維持原本沒有節流的現況)；
+// 測試 stage 沒有 RouteSettings，仍然是整個 stage 節流每秒 2 個請求、突發 5 個；
+// 兩個節流條件各自只在一個環境成立。
+// 超過限制的請求收到 HTTP 429 是 API Gateway 的行為，需要真實部署才能觀察，這裡只檢查模板。
+func TestAPIGatewayThrottlesOnlyTheAiRoute(t *testing.T) {
+	const prodWhat = "正式 stage"
+	prodView := loadAPIGateway(t, apiGatewayStackProd, nil)
+	prodStage := prodView.properties(t, apiStageID)
+
+	routeSettings := mustObject(t, prodWhat+" 的 RouteSettings", prodStage["RouteSettings"])
+	requireFieldNames(t, prodWhat+" 的 RouteSettings", routeSettings, aiRouteKey)
+	aiSettings := mustObject(t, prodWhat+" 對 AI 路由的設定", routeSettings[aiRouteKey])
+	requireFieldNames(t, prodWhat+" 對 AI 路由的設定", aiSettings, "DetailedMetricsEnabled", "ThrottlingBurstLimit", "ThrottlingRateLimit")
+	// AI 路由的詳細指標必須與 stage 預設相同：路由層級沒寫到的項目不一定沿用預設，所以明確寫出並比對。
+	requireString(t, prodWhat+" 對 AI 路由的 DetailedMetricsEnabled", aiSettings["DetailedMetricsEnabled"], "true")
+	requireString(t, prodWhat+" 對 AI 路由的 ThrottlingRateLimit", aiSettings["ThrottlingRateLimit"], throttleRateLimit)
+	requireString(t, prodWhat+" 對 AI 路由的 ThrottlingBurstLimit", aiSettings["ThrottlingBurstLimit"], throttleBurstLimit)
+
+	// 路由鍵必須是模板實際建立的路由，而且 AI 路由的路由鍵對到 AI 路由、Python 路由沒有被設定節流。
+	routeIDByKey := make(map[string]string)
+	for logicalID, resource := range prodView.Active {
+		if resource.Type == routeResourceType {
+			routeKey, _ := prodView.properties(t, logicalID)["RouteKey"].(string)
+			routeIDByKey[routeKey] = logicalID
+		}
+	}
+	for routeKey := range routeSettings {
+		if _, exists := routeIDByKey[routeKey]; !exists {
+			t.Errorf("%s 的 RouteSettings 的路由鍵 %q 不是模板建立的任何路由", prodWhat, routeKey)
+		}
+	}
+	requireString(t, prodWhat+" 的 AI 路由鍵對到的路由", routeIDByKey[aiRouteKey], apiAgentRoute.RouteID)
+	for _, rule := range []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute} {
+		if _, throttled := routeSettings[rule.RouteKey]; throttled {
+			t.Errorf("%s 不應該對 Python 路由 %s 設定節流：節流只限制 AI 路由", prodWhat, rule.RouteKey)
+		}
+	}
+	if !slices.Contains(prodView.Active[apiStageID].DependsOn, apiAgentRoute.RouteID) {
+		t.Errorf("%s 的 DependsOn %q 應該含有 AI 路由 %s：路由先建立，stage 才能對它設定節流", prodWhat, prodView.Active[apiStageID].DependsOn, apiAgentRoute.RouteID)
+	}
+
+	// 其他路由的節流不變：正式 stage 的預設設定仍然只有詳細指標，沒有節流。
+	defaults := mustObject(t, prodWhat+" 的 DefaultRouteSettings", prodStage["DefaultRouteSettings"])
+	requireFieldNames(t, prodWhat+" 的 DefaultRouteSettings", defaults, "DetailedMetricsEnabled")
+	requireString(t, prodWhat+" 的 DetailedMetricsEnabled", defaults["DetailedMetricsEnabled"], "true")
+
+	// 測試環境：沒有 RouteSettings，維持整個 stage 節流。
+	const testWhat = "測試 stage"
+	testView := loadAPIGateway(t, apiGatewayStackTest, nil)
+	testStage := testView.properties(t, apiStageID)
+	requireKeyMissing(t, testWhat, testStage, "RouteSettings")
+	testDefaults := mustObject(t, testWhat+" 的 DefaultRouteSettings", testStage["DefaultRouteSettings"])
+	requireString(t, testWhat+" 的 ThrottlingRateLimit", testDefaults["ThrottlingRateLimit"], throttleRateLimit)
+	requireString(t, testWhat+" 的 ThrottlingBurstLimit", testDefaults["ThrottlingBurstLimit"], throttleBurstLimit)
+
+	// 兩個節流條件各自只在一個環境成立。
+	if !prodView.Conditions[throttleAiRouteCondition] || prodView.Conditions[throttleWholeStageCondition] {
+		t.Errorf("正式環境應該只有條件 %s 成立 (只對 AI 路由節流)，實際：%s=%t、%s=%t", throttleAiRouteCondition, throttleAiRouteCondition, prodView.Conditions[throttleAiRouteCondition], throttleWholeStageCondition, prodView.Conditions[throttleWholeStageCondition])
+	}
+	if testView.Conditions[throttleAiRouteCondition] || !testView.Conditions[throttleWholeStageCondition] {
+		t.Errorf("測試環境應該只有條件 %s 成立 (整個 stage 節流)，實際：%s=%t、%s=%t", throttleWholeStageCondition, throttleAiRouteCondition, testView.Conditions[throttleAiRouteCondition], throttleWholeStageCondition, testView.Conditions[throttleWholeStageCondition])
+	}
+}
+
 // TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes 確認 stage 的 DependsOn 只含沒有條件的路由、而且至少有一條，
-// 並且剛好是模板裡全部沒有條件的路由：帶條件的路由 (條件不成立時不存在) 不能被無條件的 stage 依賴，
-// 否則 CloudFormation 會以「Unresolved resource dependencies」拒絕模板；至少依賴一條一定存在的路由，stage 建好時才已有路由。
+// 並且剛好是模板裡全部沒有條件的路由，其中一定有 PhotosRoute 與 AI 路由：帶條件的路由 (條件不成立時不存在) 不能被無條件的 stage 依賴，
+// 否則 CloudFormation 會以「Unresolved resource dependencies」拒絕模板；至少依賴一條一定存在的路由，stage 建好時才已有路由；
+// 依賴 AI 路由，是因為正式 stage 要對它設定節流 (RouteSettings)，路由必須先建立。
+// AI 路由沒有條件 (沒有關閉它的開關)，所以 stage 可以直接依賴它。
 func TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes(t *testing.T) {
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 	stage := tpl.Resources[apiStageID]
 
 	if len(stage.DependsOn) == 0 {
 		t.Error("stage 的 DependsOn 至少要有一條一定會建立的路由，確保 stage 建好時已有路由")
+	}
+	for _, required := range []string{apiPhotosRoute.RouteID, apiAgentRoute.RouteID} {
+		if !slices.Contains(stage.DependsOn, required) {
+			t.Errorf("stage 的 DependsOn %q 應該含有路由 %s", stage.DependsOn, required)
+		}
 	}
 	for _, dependency := range stage.DependsOn {
 		resource, found := tpl.Resources[dependency]
@@ -661,7 +825,13 @@ func TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes(t *testing.T) {
 }
 
 // spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
-func TestAPIGatewayAiResourcesOnlyWhenAiParserEnabled(t *testing.T) {
+//
+// TestAPIGatewayAiResourcesExistInBothEnvironments 確認 API Gateway 模板與 Go 資源的分工，以及 AI 資源沒有開關：
+// 模板本身不含任何 Go 函式、角色、日誌群組或 Anthropic secret 權限 (這些屬於 AI 解析器模板)；
+// AI 路由、整合與呼叫權限都沒有 Condition，任何會匯入 Go 函式 ARN 的資源也沒有，
+// 所以兩個環境 (含額外給了網頁來源的組合) 實際建立的資源都有這三個，不再有「把開關反過來就沒有 AI 路由」的組合。
+// 「Backend CD 的任何步驟都不部署 AI 解析器模板」由 infra/contract/workflows 檢查，不在這份模板的範圍。
+func TestAPIGatewayAiResourcesExistInBothEnvironments(t *testing.T) {
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 
 	// 模板本身不含任何 Go 函式、角色、日誌群組或 Anthropic secret 權限：這些屬於 AI 解析器模板。
@@ -681,37 +851,34 @@ func TestAPIGatewayAiResourcesOnlyWhenAiParserEnabled(t *testing.T) {
 		}
 	}
 
-	// AI 路由、整合與呼叫權限都要帶 AiParserEnabled 條件；任何會匯入 Go 函式 ARN 的資源也都要帶它。
-	for _, logicalID := range []string{apiAgentRoute.RouteID, apiAgentRoute.IntegrationID, apiAgentRoute.PermissionID} {
+	// AI 路由、整合與呼叫權限都不帶 Condition；任何會匯入 Go 函式 ARN 的資源也都不帶。
+	aiResourceIDs := []string{apiAgentRoute.RouteID, apiAgentRoute.IntegrationID, apiAgentRoute.PermissionID}
+	for _, logicalID := range aiResourceIDs {
 		resource, found := tpl.Resources[logicalID]
 		if !found {
 			t.Errorf("模板應該定義 AI 資源 %s", logicalID)
 			continue
 		}
-		if resource.Condition != aiParserCondition {
-			t.Errorf("AI 資源 %s 的 Condition 應為 %s，實際是 %q", logicalID, aiParserCondition, resource.Condition)
+		if resource.Condition != "" {
+			t.Errorf("AI 資源 %s 不應該有 Condition (沒有關閉 AI 路由的開關)，實際是 %q", logicalID, resource.Condition)
 		}
 	}
 	for logicalID, resource := range tpl.Resources {
 		references := slices.ContainsFunc(collectStrings(resource.Node), func(text string) bool {
 			return strings.Contains(text, goArnExport)
 		})
-		if references && resource.Condition != aiParserCondition {
-			t.Errorf("資源 %s 匯入了 Go 函式的 ARN，卻沒有帶 %s 條件，實際是 %q", logicalID, aiParserCondition, resource.Condition)
+		if references && resource.Condition != "" {
+			t.Errorf("資源 %s 匯入了 Go 函式的 ARN，卻帶了條件 %s：AI 路由沒有開關，匯入 Go 函式 ARN 的資源不能有條件", logicalID, resource.Condition)
 		}
 	}
 
-	// 實際建立與否只由 EnableAiParser 決定。
+	// 兩個環境實際都會建立這三個資源。
 	for _, tc := range apiGatewayCases {
 		t.Run(tc.Name, func(t *testing.T) {
 			view := loadAPIGateway(t, tc.Stack, tc.Extra)
-			wantAi := view.Effective["EnableAiParser"] == "true"
-			if got := view.Conditions[aiParserCondition]; got != wantAi {
-				t.Errorf("%s：條件 %s 應為 %t，實際是 %t", tc.Name, aiParserCondition, wantAi, got)
-			}
-			for _, logicalID := range []string{apiAgentRoute.RouteID, apiAgentRoute.IntegrationID, apiAgentRoute.PermissionID} {
-				if _, created := view.Active[logicalID]; created != wantAi {
-					t.Errorf("%s：AI 資源 %s 的實際建立與否應為 %t (EnableAiParser 為 %q)，實際是 %t", tc.Name, logicalID, wantAi, view.Effective["EnableAiParser"], created)
+			for _, logicalID := range aiResourceIDs {
+				if _, created := view.Active[logicalID]; !created {
+					t.Errorf("%s：AI 資源 %s 應該實際建立 (兩個環境都有)，實際沒有", tc.Name, logicalID)
 				}
 			}
 		})
