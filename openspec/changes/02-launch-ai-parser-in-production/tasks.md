@@ -42,6 +42,7 @@
 ## 6. 合併與驗收
 
 - [ ] 6.1 [after: 3.2, 4.1, 4.3, 5.4, 5.5] 主對話推送分支並開 PR，CI 通過後依使用者指示合併。合併後確認 Backend CD 發布 `backend-v1.7.0`、Backend Go CD 發布 `backend-go-v1.0.0`、Web CD 發布 `web-v1.8.0`、Deploy Pages 成功；以 Claude in Chrome 在正式網站確認開關預設關閉、關閉時走 Python 路徑、開啟後完成一次解析與 ZIP 下載。完成後：三個 tag 與 Release 存在，Backend CD 與 Backend Go CD 的 deploy job 成功（證明被呼叫的 deploy job 讀得到 production environment 的 `AWS_ACCOUNT_ID`，environment 的部署分支規則與 OIDC `sub` 也套用在被呼叫的 job），瀏覽器驗收結果記錄在本檔。本變更的 worktree 已在 2026-12-03 第二階段移回主工作目錄時移除。涵蓋規格情境「Release a new Go version」「Use production photo extraction」「Use AI extraction in production」的正式驗證。 需要 `naver-prod-deployer` 的步驟，先由使用者以 `--profile naver-root` 暫時啟用，用完立即停用（見開頭說明）。
+  - 合併前的決定（2026-12-03，PR #43 第三輪審查後）：使用者維持 5.5 的決定先上線，隱私政策對歐盟／歐洲經濟區使用者的資料傳到 Anthropic 的傳輸依據以 issue #45 追蹤，之後補寫四個語系；使用者確認已在 Anthropic Console 為正式使用的 API key 設定用量上限（不記金額）。
 
 ## 變更紀錄
 
@@ -198,3 +199,4 @@
 - 既有的 500 問題開 issue #44 追蹤（使用者同意）。
 - 驗證：`actionlint`、`infra/contract` 與 `apps/backend-go` 的 `go test -race ./...` 通過，`gofmt` 與 `go vet` 乾淨；`spectra validate` 通過；`spectra coverage` 為 46 個有測試、6 個排除。
 - LKAIKit 第二輪（698f3b9）：確認上一輪 4 則已修正並自行解決；另 2 則由主對話回覆並解決（發布順序：正式環境已在合併前部署完成，不改程式；測試訊息：已在 698f3b9 改回「之後」，討論串因過時沒有被重新審查）。🟢 採納：上一個 tag 的排除改為 `grep -vxF "${TAG}"`（版號中的 `.` 不再是萬用字元）；`stripTrailingComment` 也接受 tab 加 `#` 並補測試案例；design 修正三處過時描述（送給 Anthropic 的內容依 1.2 的查證、第一階段旗標的去向、回滾時網站的狀態）。未處理：隱私政策對歐盟／歐洲經濟區使用者的傳輸依據屬法律文案，待使用者決定；`web-cd.yml` 中相同的 `grep -v` 寫法屬 01 的既有程式，不在本變更範圍；帳戶模板大小與 ECR policy 收窄已留給後續 change。驗證：`actionlint`、`infra/contract` 與 `apps/backend-go` 的 `go test -race ./...` 通過。
+- LKAIKit 第三輪（5ece62b）：CI 全部通過，2 則 🟡。上線順序：正式 API 的 AI 路由與 `prod-ai-parser` 已在合併前上線並通過 5.4，後端 CD 失敗時 CloudFormation 會回滾到已有 AI 路由的狀態，所以網站露出開關時後端一定可用；出事時無法不發版就隱藏開關，是 design「拿掉網站的 AI 建置旗標」記錄並由使用者接受的代價，不改程式。傳輸依據：使用者維持 5.5 的決定，記錄在 6.1，開 issue #45 追蹤。🟢 採納：`deployTestValidatedStackVariables` 另要求驗證步驟真的以 `STACK_PATTERN` 比對並在不符時 `exit 1`；`infra/README.md` 釐清保留並行數只有大於 0 才受帳戶上限限制；`apps/backend-go/README.md` 的緊急關閉改為條列。未採納：正式 Go ECR policy 收窄與執行角色的保留並行數動作需要重新部署帳戶 stack，依使用者決定留給後續 change；release 步驟加上 `set -eo pipefail` 只能在合併後實測，不在此時修改；「沒有任何 AI 建置設定」的 Web 測試是 4.3 的完成條件，保留；root access key 的替代由後續基礎設施 change 處理。
