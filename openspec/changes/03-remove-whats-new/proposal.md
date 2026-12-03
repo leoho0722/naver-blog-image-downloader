@@ -7,8 +7,8 @@
 - **BREAKING** 移除 `POST /api/whatsNew`：刪除 Python 的 `apps/backend/src/routes/whats_new.py` 與 `apps/backend/src/job_store/whats_new.py`（`WhatsNewStore`），路由套件與儲存套件不再匯入或匯出它們。部署後對這個路徑的請求得到 404。
 - 從共用模板移除 What's New：`infra/api-gateway.yaml` 刪除 `/api/whatsNew` 路由與 `HasWhatsNewRoute` 條件；`infra/photo-resources.yaml` 的 Python 執行政策刪除 `whatsnew/` 的讀寫與限定該前綴的 `ListBucket`。`infra/contract` 的一致性檢查改為確認兩者都不存在。
 - 移除管理工具與範例資料：`apps/backend/scripts/manage_whats_new.py`、`apps/backend/mock/` 的四份 What's New JSON、`apps/backend/tests/api.http` 的 What's New 段落，並更新後端文件、`apps/backend/CLAUDE.md` 與 `infra/README.md`。
-- 清除正式資料並收回權限：先把正式 bucket 的 `whatsnew/` 備份到 repo 外，經使用者同意後刪除；再從 `NaverProdDeployerPolicy` 移除 `whatsnew/` 權限，`naver-prod-deployer` 不再有例行用途，只用於匯入、帳戶基礎 stack 與緊急修復。
-- 後端版號從 `1.7.0`（02 發布的版本）升為 `2.0.0`：依根目錄 `CLAUDE.md`，API 破壞性變更屬 major。
+- 清除正式資料並收回權限：先把正式 bucket 的 `whatsnew/` 備份到 repo 外，經使用者同意後刪除；再從 `NaverProdDeployerPolicy` 移除 `whatsnew/` 權限，`naver-prod-deployer` 不再有例行用途，只用於匯入、帳戶基礎 stack、首次建立或重建 `prod-ai-parser`、AI 費用的緊急止血與其他緊急修復。
+- 後端版號從 `1.7.1`（02 實際發布的版本；原定的 `1.7.0` 沒有發布）升為 `2.0.0`：依根目錄 `CLAUDE.md`，API 破壞性變更屬 major。
 - 順序：2026-12-02 使用者決定與 01、02 同時開工。第一階段在從 `main` 開的獨立 worktree 先移除 Python 的 What's New、管理工具與範例資料；第二階段在 `01-manage-all-environments-with-cloudformation` 與 `02-launch-ai-parser-in-production` 都合併並封存後 rebase，再移除模板內容、改寫文件、合併並處理正式資料與權限。合併順序仍是 01 → 02 → 03。
 
 ## Capabilities

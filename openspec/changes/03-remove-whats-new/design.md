@@ -11,7 +11,7 @@
 
 - `01-manage-all-environments-with-cloudformation` 把正式 API Gateway、Python Lambda、執行角色與受管政策、S3 匯入 `infra/api-gateway.yaml` 與 `infra/photo-resources.yaml`。正式那一側含 `/api/whatsNew` 路由（以 `HasWhatsNewRoute` 條件只在正式建立）與上述兩段權限。匯入後路由、整合與呼叫權限使用預設刪除行為，從模板刪掉就會從 AWS 移除（01 的「資源的刪除政策與防誤刪」）。01 的盤點顯示正式 API 的三條路由各有獨立的整合，What's New 的呼叫權限 `SourceArn` 為 `/*/*/api/whatsNew`，兩者都只服務這條路由；正式 bucket 開啟版本控制。
 - 01 由 root 建立 `naver-prod-deployer` 與 `NaverProdDeployerPolicy`（2026-12-02 已建立）。該政策允許讀、寫、刪除正式 bucket 的 `whatsnew/`，因為 01 預期它用於管理 What's New 內容；01 的 5.1 收窄政策時，另加入刪除舊版本所需的 `s3:ListBucketVersions`（限定 `whatsnew/` 前綴）與 `s3:DeleteObjectVersion`（`whatsnew/*`）。2026-12-02 架構審查第 8 項指出：使用最頻繁的操作綁在帳戶管理等級的身分上。使用者決定不另設專用身分，改為之後整個移除 What's New。
-- `02-launch-ai-parser-in-production` 讓後端版號成為 `1.7.0`，並修改同一批模板、`infra/README.md` 與帳戶基礎 stack。
+- `02-launch-ai-parser-in-production` 修改同一批模板、`infra/README.md` 與帳戶基礎 stack，原定讓後端版號成為 `1.7.0`；它合併後修正 CD 時 patch bump，實際發布的是 `backend-v1.7.1`（`1.7.0` 沒有 tag）。02 也把 `NaverProdDeployerPolicy` 更新為 v3：在 v2 之外加入正式 Go repository 的建立與推送、`prod/` 之下 secret 的 `DescribeSecret`，以及 AI 費用緊急止血的保留並行數與正式 stage 的 `apigateway:PATCH`；`naver-prod-deployer` 因此多了首次建立或重建 `prod-ai-parser` 與 AI 緊急止血的用途。後端 CD 改由共用的 `deploy-backend-component.yml` 部署。
 - 2026-12-02 使用者決定 01、02、03 同時開工（見「與 01、02 並行開發」）。
 
 ## Goals / Non-Goals
@@ -21,7 +21,7 @@
 - 正式與測試的 API、Python 後端都不再提供 `/api/whatsNew`，請求得到 404。
 - 模板裡的 Python 執行政策與 `NaverProdDeployerPolicy` 都沒有 `whatsnew/` 權限，正式 bucket 沒有 `whatsnew/` 物件。
 - repo 內除了 Spectra 文件與 `.archify/` 之外，不再出現 What's New 的程式、工具、範例資料或操作說明。
-- `naver-prod-deployer` 沒有例行用途，只在匯入、部署帳戶基礎 stack 與緊急修復時暫時啟用。
+- `naver-prod-deployer` 沒有例行用途，只在匯入、部署帳戶基礎 stack、首次建立或重建 `prod-ai-parser`、AI 費用的緊急止血與其他緊急修復時暫時啟用。
 - 不需要 01、02 檔案的部分與 01、02 同時開發，縮短整體時程。
 
 **Non-Goals:**
@@ -42,14 +42,14 @@
 
 模板移除仍排在 01、02 之後：
 - **依賴 01**：01 完成後，路由與執行政策由模板管理。移除只要刪掉模板內容，CloudFormation 會先產生變更清單（change set）供檢視，再刪除路由並更新政策。
-- **排在 02 之後**：02 修改同一批模板、`infra/README.md` 與後端版號。排在後面可避免兩個分支修改同樣的地方，也讓版號以 02 發布的 `1.7.0` 為基準。
+- **排在 02 之後**：02 修改同一批模板、`infra/README.md` 與後端版號。排在後面可避免兩個分支修改同樣的地方，也讓版號以 02 發布的版本為基準（實際為 `1.7.1`，見「後端版號升為 2.0.0」）。
 
 01 的 `infrastructure-environments` 規格只描述匯入後既有路由仍可使用，不點名 `/api/whatsNew`，所以本變更不需修改那份規格。
 
 替代方案：在 01 之前移除。那時正式 API 不在模板內，刪除路由與修改政策都要用 root 手動執行；01、02 的編號、版號與文件也要重排。不採用。從 02 的分支開分支（疊在前一個分支上）可提早做模板部分，但 01、02 每次變動都要連帶 rebase，使用者選擇從 `main` 開分支。
 ### 後端版號升為 2.0.0
 
-移除對外 API 屬於根目錄 `CLAUDE.md` 的「API 破壞性變更」，所以後端從 `1.7.0` 升為 `2.0.0`。Backend CD 依此建立 `backend-v2.0.0` tag 與 Release。第一階段在 `main`（當時為 `1.6.0`）上直接把版號改為 `2.0.0`，第二階段 rebase 時版號衝突取 `2.0.0`。若實際順序改變，例如 02 未發布 `1.7.0`，就以第二階段開始時已 commit 的版號為基準重新計算，並以 `/spectra-ingest` 寫回。
+移除對外 API 屬於根目錄 `CLAUDE.md` 的「API 破壞性變更」，所以後端從 `1.7.0` 升為 `2.0.0`。Backend CD 依此建立 `backend-v2.0.0` tag 與 Release。第一階段在 `main`（當時為 `1.6.0`）上直接把版號改為 `2.0.0`，第二階段 rebase 時版號衝突取 `2.0.0`。若實際順序改變，例如 02 未發布 `1.7.0`，就以第二階段開始時已 commit 的版號為基準重新計算，並以 `/spectra-ingest` 寫回。2026-12-04 第二階段開始時 `main` 為 `1.7.1`（02 的 CD 修正 patch bump，`1.7.0` 沒有 tag），依此重新計算仍是 major 的 `2.0.0`，rebase 時版號衝突取 `2.0.0`。
 
 ### 已安裝的行動版 App 改用內建內容
 
@@ -59,7 +59,7 @@
 
 1. 合併後由 Backend CD 部署：新映像不再有 What's New 的處理程式，API stack 刪除路由，Python 執行角色失去 `whatsnew/` 權限。
 2. 部署驗收通過後，以 `naver-prod-deployer` 備份並刪除 `whatsnew/` 物件，以及版本控制留下的舊版本與刪除標記。刪除需要它現有的 `whatsnew/` 權限（含 01 的 5.1 加入的 `s3:ListBucketVersions` 與 `s3:DeleteObjectVersion`），所以必須在收回權限之前進行。
-3. 最後由使用者同意後以 root 更新 `NaverProdDeployerPolicy`，移除所有 `whatsnew/` 權限（含版本相關的兩項），再停用 `naver-prod-deployer` 的金鑰。
+3. 最後由使用者同意後以 root 更新 `NaverProdDeployerPolicy`，移除所有 `whatsnew/` 權限（含版本相關的兩項），再停用 `naver-prod-deployer` 的金鑰。新版本以 02 設定的 v3 為基礎，只移除 `whatsnew/` 相關的 statement，02 加入的正式 Go repository、正式 secret 與緊急止血權限都保留。
 
 文件（`infra/README.md` 等）在合併前就寫成最終狀態。合併到第 3 步完成之間，文件與實際權限會有一段落差；第 3 步完成後兩者一致。
 
