@@ -1,11 +1,11 @@
 ## RENAMED Requirements
 
-- FROM: `### Requirement: Test API submits AI photo extraction asynchronously`
-- TO: `### Requirement: API submits AI photo extraction asynchronously`
+FROM: `### Requirement: Test API submits AI photo extraction asynchronously`
+TO: `### Requirement: API submits AI photo extraction asynchronously`
 
 ## MODIFIED Requirements
 
-### Requirement: Test API submits AI photo extraction asynchronously
+### Requirement: API submits AI photo extraction asynchronously
 
 The test and production API Gateway deployments SHALL each route `POST /api/photos/agent` to the Go backend of the same environment. The request SHALL contain a `blog_url` identifying a single public Naver Blog article on `blog.naver.com` or `m.blog.naver.com` over HTTPS and a UUID in the `Idempotency-Key` header. Go SHALL accept the article forms `/{blogId}/{logNo}`, `/PostView.naver?blogId=…&logNo=…`, `/PostView.nhn?blogId=…&logNo=…`, and `/{blogId}?logNo=…` with other query parameters ignored, and SHALL normalize each to `https://blog.naver.com/{blogId}/{logNo}`. The Go backend SHALL persist the initial job with `expires_at` set to 8 minutes after submission and SHALL return HTTP 202 with `job_id` and `status: "processing"` after confirming background dispatch or worker receipt. When the Lambda initialization could not configure the photo parser, the endpoint SHALL return HTTP 503 without creating a job or dispatching. Dispatch outcomes SHALL be classified as confirmed, unknown, or definitely rejected: timeouts, missing responses, Lambda throttling (HTTP 429), function update conflicts (HTTP 409), and service-side errors SHALL be unknown and SHALL leave the job processing with an HTTP 503 response; only errors that a retry cannot change, such as access denied, missing function, or invalid request (HTTP 400, 403, 404, 413), SHALL be definite rejections that persist the job as `failed` and return HTTP 500 with an `error` message. Each environment's API, Lambda functions and their asynchronous workers, IAM roles and policies, and the S3 bucket for jobs and ZIP files SHALL be that environment's own resources: a test request SHALL NOT reach a production resource, and a production request SHALL NOT reach a test resource. The production Web build SHALL use the production API configuration. Error messages returned to the Web SHALL use plain language that a non-technical user can act on and SHALL NOT ask the user to act on internal identifiers such as the `Idempotency-Key`.
 

@@ -134,7 +134,7 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 | 日誌保留天數 | Python 7 天 | Python 與 Go 各 14 天 | 正式現況 | 可隨時改 `Mappings` |
 | 函式描述 | 空字串 | 有自訂描述 | 正式現況 | 可隨時改 `Mappings` |
 | `DEBUG_MODE` 環境變數 | `true` | 不設定 | Python 程式以「有值就開啟」判斷，連字串 `false` 都會被當成開啟，所以測試必須整個不設定 | 正式要關閉時，把 `Mappings` 的值改成空字串 |
-| 權限邊界 | 正式的 Python 與 Go 執行角色都不套用 | 測試的執行角色一律套用 `naver-test-boundary` | Python：避免改變正式現有權限；Go：沿用帳戶基礎 stack 記錄的信任假設，正式 Go 角色只有內嵌政策，只對傳入的那一個 secret 授權 | 為正式 Lambda 角色加上不縮減現有權限的邊界，留待後續變更 |
+| 權限邊界 | 正式的 Python 與 Go 執行角色都不套用 | 測試的執行角色一律套用 `naver-test-boundary` | Python：避免改變正式現有權限；Go：沿用帳戶基礎 stack 記錄的信任假設，正式 Go 角色只有內嵌政策，只對傳入的那一個 secret 授權。**影響**：正式執行角色可以改寫 Python 角色的受管政策內容，也可以建立 `prod-ai-parser-*` 角色並寫入任意內嵌政策，而且正式 Go 角色沒有權限邊界；所以合併到 `main` 的模板變更，可以讓 Python 角色或新建的 Go 角色取得任意權限，包括帳戶管理權限與其他專案的資源。信任來源是 `main` 的審查，加上 `production` environment 只允許 `main` 部署；這是使用者在 2026-12-03 接受的風險（見「帳戶基礎 stack 與部署身分」的信任假設） | 留給後續的基礎設施變更：為正式 Python 與 Go 角色加上不縮減現有權限的邊界（含正式 Go 角色的權限邊界）、收窄正式 Go ECR repository policy 的 `aws:sourceArn`，以及處理帳戶模板的大小（目前約 50,938 位元組、上限 51,200，需要改經 S3 上傳或拆分模板） |
 | ECR repository 設定 | 正式 Python：標籤可變、推送時不掃描；正式 Go：標籤不可變、推送時掃描 | 標籤不可變、推送時掃描 | 正式 Python repository 是既有的，設定如實接管；正式 Go repository 是新建的，設定比照測試 | 新流程的映像標籤都是唯一的，可評估正式 Python 也改為不可變與掃描，另行決定 |
 
 ### 已經收斂的項目
@@ -204,7 +204,10 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 - 帳戶內還有其他專案的資源，所有角色與邊界都以名稱前綴、參數傳入的正式資源名稱與標籤限定範圍，不涵蓋它們。
 - **前提：帳戶內不得存在沒有權限邊界、名稱以 `test-` 開頭的角色。** 測試執行角色對 `test-` 角色做 `PutRolePolicy`、`DeleteRolePolicy`、`AttachRolePolicy`、`DetachRolePolicy` 時，要求目標角色帶 `naver-test-boundary`。但 `UpdateAssumeRolePolicy` 與受管政策版本相關的動作不支援這個條件，所以一旦出現沒有邊界的 `test-` 角色（例如手動建立的），它的信任政策或附加的受管政策仍可能被改寫。這種角色要以本機身分清除，不能經由測試執行角色處理。檢查方式：`aws iam list-roles --query 'Roles[?starts_with(RoleName, \`test-\`)].RoleName'` 列出的每個角色，`get-role` 都要看得到 `naver-test-boundary`。
 - 這個 stack 開啟 termination protection；模板大小有上限，見「本機操作正式環境與帳戶基礎 stack」。
-- **信任假設**：正式執行角色能改寫正式 Lambda 執行角色的受管政策，所以實際效果是「能把 commit 合併到 `main` 的人，等同擁有帳戶管理權限」，由 GitHub 的合併權限與 CD 的來源檢查守住。
+- **信任假設與已接受的殘餘風險**（使用者於 2026-12-03 接受）：正式執行角色能改寫正式 Lambda 執行角色的受管政策，所以實際效果是「能把 commit 合併到 `main` 的人，等同擁有帳戶管理權限」，由 GitHub 的合併權限與 CD 的來源檢查守住。
+  - **影響**：正式執行角色可以改寫 Python 角色的受管政策內容，也可以建立 `prod-ai-parser-*` 角色並寫入任意內嵌政策，而且正式 Go 角色沒有權限邊界。所以合併到 `main` 的模板變更，可以讓 Python 角色或新建的 Go 角色取得任意權限，包括帳戶管理權限與其他專案的資源。
+  - **信任來源**：`main` 的審查，加上 `production` environment 只允許 `main` 部署（見「CD 只部署 main 上由 push 觸發的 commit」）。
+  - **留給後續的基礎設施變更**：正式 Go 角色的權限邊界、正式 Go ECR repository policy 的 `aws:sourceArn` 收窄，以及帳戶模板的大小（目前約 50,938 位元組、上限 51,200，加上這些內容會超過，需要改經 S3 上傳或拆分模板）。在那之前，審查 `main` 的 IAM 變更時要把它們當成帳戶管理權限的變更看待。
 - **API Gateway 的限制**：HTTP API 的路由與整合不能加標籤，無法依標籤授權。所以 API 本身與 stage 依標籤限定（建立時要求 `Environment=test`，修改與刪除時比對 `Environment` 標籤），路由與整合等子資源則允許 `/apis/*` 底下的操作並明確拒絕正式 API ID；另由 `infra/contract/shared` 的測試確保共用模板中每個路由、整合與 stage 的 `ApiId` 都是指向同一份模板內 API 的 `!Ref`。**已知的殘餘風險**（PR #40 審查，尚未收斂）：
   - 其他專案 HTTP API 的路由、整合、deployment 與 CORS，都在測試執行角色的 `/apis/*` 範圍內，只排除本專案的正式 API。
   - 只要其他專案的 API 也帶 `Environment=test` 標籤，它本身與它的 stage 也在範圍內。
@@ -1062,6 +1065,7 @@ API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都�
 - [ ] **共用模板或參數檔的變更，已經在測試環境預演過**：在本機以 `naver-test-deployer` 把這個分支的模板部署到測試環境（見「本機部署測試環境」，用 Deploy Test 不行，它固定使用 `main` 的模板）；或者合併後、bump 版號之前，先在 `main` 手動執行一次 Deploy Test，確認成功再 bump（這次合併的 Backend CD 會因版號未 bump 而失敗，屬於預期）。
 - [ ] 變更 IAM 權限、API 路由或刪除政策時，PR 說明有寫預期的變更集內容。
 - [ ] 改到 Python 的受管政策時，已確認正式政策的版本數少於 5；有人在 stack 之外替它建立過版本時，先請帳戶擁有者刪除非預設的舊版本（CloudFormation 更新時只保留上一個版本，正常情況下維持 2 個）。
+- [ ] **首次上線（或刪除後重建）**：合併前已依「首次建立 `prod-ai-parser`」在本機建立 `prod-ai-parser`，並以新增的 `NaverProdDeployerPolicy` 版本部署帳戶基礎 stack。原因：`prod-api-gateway` 無條件匯入 `prod-GoFunctionArn`，`prod-ai-parser` 不存在時 Backend CD 的更新會失敗並回滾；Backend Go CD 也只能更新既有的 stack，不能建立它。
 - [ ] 沒有改動 export 名稱（已被匯入的 export 不能改名或移除）。
 - [ ] 沒有把帳號 ID、含帳號 ID 的 ARN、測試 API 的 ID 或網址、secret 的 ARN 寫進任何檔案。
 - [ ] 改帳戶模板的話，已確認大小仍低於 51,200 位元組，且知道要在合併後由本機部署。

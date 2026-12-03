@@ -9,6 +9,12 @@ name: Deploy Backend Component
 # 不是被部署的那個 commit（這也是選擇 reusable workflow 而不是本地 composite action 的原因：
 # composite action 會從 job checkout 的目錄載入，等於執行被部署版本的程式）。
 #
+# 唯一的例外是 release job：它的 ./.github/actions/generate-release-notes 與 ./.github/actions/create-release 是本地 composite action，
+# 從 release job 以 head_sha 檢出的目錄載入，也就是被部署的那個 commit 版本，並不是 main 最新的版本。
+# 這是從原本的 Backend CD 沿用下來的例外，沒有改變：release job 在執行這兩個 action 之前，
+# 已先確認 commit 位於 main（Verify commit is on main 步驟），代表它已經過 main 的審查；
+# 而且 release job 沒有任何 AWS 權限，只有 contents: write，所以風險有限。
+#
 # 呼叫端負責：
 # - 觸發條件（workflow_run）、來源條件（job 的 if）與 workflow 層級的 concurrency。
 #   這裡刻意不設任何 concurrency，避免和呼叫端的 group 互相卡死。
@@ -521,6 +527,9 @@ jobs:
       # main 這段時間可能又宣告了較新的版號。不是 main 目前宣告的版號就失敗，不推送映像，也不更新任何 stack。
       # 這個 job 不執行任何語言環境（Python 等），所以不用 tomllib，改以 sed 只讀 [project] 區段的 version
       # （純文字的版號檔則讀第一行）；讀不到合法的 X.Y.Z 時一樣失敗，不會放行。
+      # 注意：這個 sed 只認雙引號，所以 pyproject.toml 的版號必須以雙引號書寫（version = "X.Y.Z"），
+      # 否則 deploy 會讀不到版號而失敗（build 的 tomllib 連單引號都讀得懂，所以 build 通過不代表這裡也會通過）。
+      # infra/contract/workflows 的 TestBackendCDDeploySedReadsPyprojectVersion 會以這裡的 sed 樣式檢查 apps/backend/pyproject.toml。
       - name: Verify version is still declared on main
         env:
           # 這次要部署的版號，來自 build job（build 已確認它是三段版號）
@@ -536,6 +545,7 @@ jobs:
           read_version() {
             case "$VERSION_FORMAT" in
               pyproject)
+                # 版號必須以雙引號書寫，否則這個 sed 讀不到，deploy 會失敗（見上方步驟前的說明）
                 sed -n '/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}'
                 ;;
               plain-text)
@@ -722,6 +732,8 @@ jobs:
           done <<< "$RELEASE_NOTES_PATHS"
           git log --pretty=format:"- %s (%h)" "$RANGE" -- "${PATHS[@]}" > "$RUNNER_TEMP/commits.txt"
 
+      # 檔頭說明過的例外：這個本地 composite action 從上面以 head_sha 檢出的目錄載入（被部署的那個 commit 版本），
+      # 不是 main 最新的版本。這是沿用的做法；commit 已在前面的 Verify commit is on main 步驟確認位於 main，所以風險有限
       - name: Generate release notes
         uses: ./.github/actions/generate-release-notes
         with:
@@ -732,6 +744,7 @@ jobs:
           openai_api_key: ${{ secrets.LKAI_OPENAI_API_KEY }}
           gemini_api_key: ${{ secrets.LKAI_GEMINI_API_KEY }}
 
+      # 同上，也是從 head_sha 檢出的目錄載入的例外（見檔頭）；這個 job 沒有任何 AWS 權限，只有 contents: write，所以風險有限
       - name: Create release
         uses: ./.github/actions/create-release
         with:

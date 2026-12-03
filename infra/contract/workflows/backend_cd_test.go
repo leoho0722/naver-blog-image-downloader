@@ -879,7 +879,7 @@ func TestBackendCDAssumesProductionRoleThroughOIDC(t *testing.T) {
 			len(findCommands(step.Run, "docker", "push")) > 0
 		// aws 指令可能接在 $( 後面，findCommands 已經以 $( 切開，所以這裡也能看到
 		if usesAWS && step.Index <= configure.Index {
-			t.Errorf("步驟 %q 使用 AWS，必須在 configure-aws-credentials (第 %d 個步驟) 之前", step.Name, configure.Index+1)
+			t.Errorf("步驟 %q 使用 AWS，必須在 configure-aws-credentials (第 %d 個步驟) 之後", step.Name, configure.Index+1)
 		}
 	}
 }
@@ -1373,6 +1373,160 @@ func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
 			t.Errorf("deploy job 比對 main 版號的步驟 (第 %d 個) 必須在取得 AWS 憑證 (第 %d 個步驟) 之前", guard.Index+1, credentials.Index+1)
 		}
 	})
+}
+
+// deploySedScriptPattern 把 deploy job 讀 pyproject 版號的 sed 指令稿拆成三段：範圍的起點樣式、範圍的終點樣式，以及範圍內的替換樣式。
+// 指令稿的格式是 /起點/,/終點/{s/樣式/\1/p;}，三段樣式都不含 /，所以以 [^/]+ 取出。
+var deploySedScriptPattern = regexp.MustCompile(`^/([^/]+)/,/([^/]+)/\{s/([^/]+)/\\1/p;\}$`)
+
+// bareParenthesisPattern 找出基本正規表示式 (sed 使用) 裡沒有跳脫的括號：在 sed 裡它是字面的括號，
+// 但轉成 Go 的語法之後會變成分組，意思就變了，所以出現時轉換要失敗，不能默默轉錯。
+var bareParenthesisPattern = regexp.MustCompile(`(^|[^\\])[()]`)
+
+// deploySedToRegexp 把 sed 的基本正規表示式轉成 Go 的正規表示式。
+// 兩邊的差別只在分組：sed 寫成 \( 與 \)，Go 直接寫 ( 與 )；其餘的語法 (^、*、[^"]、.、\[ 與 \]) 兩邊相同。
+// 樣式含有沒有跳脫的括號時回傳錯誤 (見 bareParenthesisPattern)。
+func deploySedToRegexp(basic string) (*regexp.Regexp, error) {
+	if bareParenthesisPattern.MatchString(basic) {
+		return nil, fmt.Errorf("sed 樣式 %q 含有沒有跳脫的括號，這個測試的轉換不支援，請同步更新測試", basic)
+	}
+	return regexp.Compile(strings.NewReplacer(`\(`, `(`, `\)`, `)`).Replace(basic))
+}
+
+// deploySedVersions 模擬 deploy job 讀 pyproject 版號的 sed 指令稿，回傳它會印出的每一行 (也就是每個符合的行取出的版號)。
+// sed 的做法是：從符合起點樣式的行 (這裡是 [project]) 開始，到下一個符合終點樣式的行 (任何以 [ 開頭的行) 為止，
+// 只對範圍內的行做替換；整行符合替換樣式時，印出括號裡的內容 (\1)。終點樣式從起點的下一行才開始比對，終點那一行仍在範圍內。
+// 指令稿的格式不符，或樣式無法轉成 Go 的正規表示式時回傳錯誤。
+func deploySedVersions(script, pyproject string) ([]string, error) {
+	parts := deploySedScriptPattern.FindStringSubmatch(script)
+	if parts == nil {
+		return nil, fmt.Errorf("sed 指令稿 %q 不是 /起點/,/終點/{s/樣式/\\1/p;} 的格式，請同步更新這個測試", script)
+	}
+	// start、end、substitute 依序是範圍的起點、終點與範圍內的替換樣式
+	var patterns [3]*regexp.Regexp
+	for i := range patterns {
+		pattern, err := deploySedToRegexp(parts[i+1])
+		if err != nil {
+			return nil, err
+		}
+		patterns[i] = pattern
+	}
+	start, end, substitute := patterns[0], patterns[1], patterns[2]
+
+	// versions 是 sed 會印出的版號，依出現的順序排列
+	var versions []string
+	// inRange 表示目前這一行是否在 [project] 範圍內
+	inRange := false
+	for _, line := range strings.Split(pyproject, "\n") {
+		// rangeEnds 表示這一行是範圍的最後一行 (符合終點樣式)，處理完這一行就離開範圍
+		rangeEnds := false
+		if !inRange {
+			inRange = start.MatchString(line)
+		} else {
+			rangeEnds = end.MatchString(line)
+		}
+		if inRange {
+			if match := substitute.FindStringSubmatch(line); match != nil {
+				versions = append(versions, match[1])
+			}
+		}
+		if rangeEnds {
+			inRange = false
+		}
+	}
+	return versions, nil
+}
+
+// TestBackendCDDeploySedReadsPyprojectVersion 確認 deploy job 讀 pyproject 版號的 sed，讀得到 apps/backend/pyproject.toml 的版號。
+// deploy job 為了不執行語言環境，以 sed 只比對 [project] 區段裡 version = "X.Y.Z" (雙引號) 的那一行；build job 則用 tomllib，單引號也讀得懂。
+// 所以版號如果改成單引號，或在 [project] 裡寫成別的格式，build 會通過，deploy 卻讀不到版號而失敗，這個測試先在 CI 擋下來。
+// sed 指令稿不是另外抄一份：測試從 deploy job 比對 main 版號的步驟 (findCommands 找 sed 指令，取含有 ^\[project\] 的 token) 取出實際的指令稿，
+// 再把樣式從 sed 的基本正規表示式轉成 Go 的正規表示式 (deploySedToRegexp)，對呼叫端傳入的版號檔逐行模擬 sed 的範圍與替換 (deploySedVersions)。
+// 要求 [project] 範圍內剛好有一行符合 (沒有或多於一行，deploy 都讀不到合法的版號)，而且取出的版號是 X.Y.Z 三段版號。
+func TestBackendCDDeploySedReadsPyprojectVersion(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	guard := mainVersionGuard(t, "deploy", steps["deploy"])
+
+	// script 是 deploy job 的 sed 指令稿 (含 ^\[project\] 的那個 token)
+	script := ""
+	for _, command := range findCommands(guard.Run, "sed") {
+		for _, token := range command {
+			if strings.Contains(token, `^\[project\]`) {
+				script = token
+			}
+		}
+	}
+	if script == "" {
+		t.Fatalf("deploy job 比對 main 版號的步驟找不到以 sed 讀 [project] 區段的指令")
+	}
+
+	inputs := backendCallerInputs(t)
+	if inputs["version_format"] != "pyproject" {
+		t.Fatalf("Backend CD 呼叫端的 version_format 必須是 pyproject，實際是 %q", inputs["version_format"])
+	}
+	versionPath, err := contract.RepoPath(inputs["version_file"])
+	if err != nil {
+		t.Fatalf("找不到 repo 根目錄：%v", err)
+	}
+	content, err := os.ReadFile(versionPath)
+	if err != nil {
+		t.Fatalf("讀不到版號檔 %s：%v", inputs["version_file"], err)
+	}
+
+	versions, err := deploySedVersions(script, string(content))
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	if len(versions) != 1 {
+		t.Fatalf("deploy job 的 sed 在 %s 的 [project] 區段必須剛好讀到一行版號，實際讀到 %d 行 (%q)：版號必須以雙引號書寫，寫成 version = \"X.Y.Z\"，否則 deploy 會讀不到版號而失敗", inputs["version_file"], len(versions), versions)
+	}
+	if !backendGoVersionPattern.MatchString(versions[0]) {
+		t.Errorf("deploy job 的 sed 從 %s 讀到的版號必須是 X.Y.Z 三段版號，實際是 %q", inputs["version_file"], versions[0])
+	}
+}
+
+// TestDeploySedVersions 確認模擬 deploy job 的 sed (deploySedVersions) 本身的行為，
+// 讓上面檢查實際 pyproject 的測試有依據：雙引號的版號讀得到 (等號兩邊的空白不拘)，單引號、沒有版號、
+// 只出現在 [project] 以外區段的版號都讀不到；指令稿格式不符與樣式含有沒有跳脫的括號時回傳錯誤。
+func TestDeploySedVersions(t *testing.T) {
+	// script 是和 deploy job 相同的 sed 指令稿
+	script := `/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}`
+	cases := []struct {
+		// name 是案例名稱
+		name string
+		// pyproject 是模擬的 pyproject.toml 內容
+		pyproject string
+		// want 是 sed 預期印出的版號，沒有任何符合時是 nil
+		want []string
+	}{
+		{"雙引號", "[project]\nname = \"app\"\nversion = \"1.2.3\"\n", []string{"1.2.3"}},
+		{"等號旁沒有空白", "[project]\nversion=\"1.2.3\"\n", []string{"1.2.3"}},
+		{"單引號讀不到", "[project]\nversion = '1.2.3'\n", nil},
+		{"沒有版號", "[project]\nname = \"app\"\n", nil},
+		{"版號在別的區段", "[project]\nname = \"app\"\n\n[tool.demo]\nversion = \"9.9.9\"\n", nil},
+		{"只取 project 區段", "[tool.demo]\nversion = \"9.9.9\"\n\n[project]\nversion = \"1.2.3\"\n\n[tool.other]\nversion = \"8.8.8\"\n", []string{"1.2.3"}},
+		{"縮排的版號讀不到", "[project]\n  version = \"1.2.3\"\n", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := deploySedVersions(script, c.pyproject)
+			if err != nil {
+				t.Fatalf("不應回傳錯誤：%v", err)
+			}
+			if !slices.Equal(got, c.want) {
+				t.Errorf("讀到的版號必須是 %q，實際是 %q", c.want, got)
+			}
+		})
+	}
+
+	// 指令稿格式不符
+	if _, err := deploySedVersions("s/a/b/", "[project]\n"); err == nil {
+		t.Errorf("指令稿格式不符時必須回傳錯誤")
+	}
+	// 樣式含有沒有跳脫的括號 (sed 的基本正規表示式裡是字面的括號，轉成 Go 的語法會變成分組)
+	if _, err := deploySedVersions(`/^\[project\]/,/^\[/{s/^version (a)/\1/p;}`, "[project]\n"); err == nil {
+		t.Errorf("樣式含有沒有跳脫的括號時必須回傳錯誤")
+	}
 }
 
 // spectra-scenario: infrastructure-environments / Release a new backend version

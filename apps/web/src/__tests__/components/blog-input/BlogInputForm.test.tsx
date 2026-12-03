@@ -580,7 +580,7 @@ describe("LeoKit AI 開關控制項", () => {
   });
 
   // spectra-scenario: web-blog-input / Refresh accessible labels when the locale changes
-  // spectra-scenario: web-blog-input / Refresh accessible labels when the locale changes / Switch the test form from Traditional Chinese to English
+  // spectra-scenario: web-blog-input / Refresh accessible labels when the locale changes / Switch the form from Traditional Chinese to English
   it("語系改變時更新 TextField、Toggle 與按鈕的文字", () => {
     const { rerender } = render(<BlogInputForm />);
     const toggle = getLeoKitToggle();

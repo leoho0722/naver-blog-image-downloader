@@ -248,6 +248,24 @@ func TestBackendGoCDCallerPassesGoInputs(t *testing.T) {
 	requirePathsExist(t, "Release Notes 的路徑", notes)
 }
 
+// TestBackendCDCallersPassSameRegion 確認 Backend CD 與 Backend Go CD 兩個呼叫端傳入的 aws_region 相同。
+// 區域不是機密，但 AWS_REGION 只是 production environment 的變數，呼叫的 job 沒有 environment 讀不到它，
+// 所以兩個呼叫端 (backend-cd.yml、backend-go-cd.yml) 各自直接寫出區域，沒有單一來源。
+// 這個測試就是讓兩處不會悄悄分岔：只改了其中一個，另一條發版線就會把正式環境部署到不同的區域，這裡要失敗。
+// 兩邊都沒傳或是空字串也算失敗，避免「兩個都是空的」被誤判成相同。
+func TestBackendCDCallersPassSameRegion(t *testing.T) {
+	// pythonRegion 是 Backend CD 呼叫端傳入的 aws_region。
+	pythonRegion := backendCallerInputs(t)["aws_region"]
+	// goRegion 是 Backend Go CD 呼叫端傳入的 aws_region。
+	goRegion := backendGoCallerInputs(t)["aws_region"]
+	if pythonRegion == "" || goRegion == "" {
+		t.Fatalf("兩個呼叫端都必須傳入 aws_region，實際 Backend CD 是 %q、Backend Go CD 是 %q", pythonRegion, goRegion)
+	}
+	if pythonRegion != goRegion {
+		t.Errorf("兩個呼叫端傳入的 aws_region 必須相同：Backend CD 是 %q，Backend Go CD 是 %q。區域改了要兩個 workflow 一起改", pythonRegion, goRegion)
+	}
+}
+
 // TestBackendGoVersionFile 確認 Go 的版號檔 apps/backend-go/VERSION 是純文字：只有一行，是 X.Y.Z 三段版號，結尾有換行。
 // reusable workflow 以 plain-text 的方式讀它的第一行，格式不符時 CD 在建置之前就失敗。
 func TestBackendGoVersionFile(t *testing.T) {

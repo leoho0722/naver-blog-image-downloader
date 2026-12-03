@@ -98,6 +98,53 @@ func isIgnorableLine(line string) bool {
 	return trimmed == "" || strings.HasPrefix(trimmed, "#")
 }
 
+// stripTrailingComment 去掉一行 YAML 後面的行尾註解：註解從「空白加 #」開始，連同前面多出來的空白一起去掉。
+// 引號字串裡的 # 不是註解：逐字掃描並記住目前是否在單引號或雙引號裡，只有不在引號裡的「空白加 #」才算註解開頭；
+// 如果 # 之前有沒有成對的引號 (例如只有開頭的引號)，就當成還在字串裡，保留整行，不會誤刪內容。
+// 雙引號字串裡的反斜線會跳脫下一個字元 (例如 \")；單引號字串裡連續兩個單引號代表一個單引號，逐字掃描時會先關閉再開啟，結果相同。
+// 整行都是註解的行 (# 在行首或前面只有縮排) 不是這個函式要處理的對象，由 isIgnorableLine 判斷。
+func stripTrailingComment(line string) string {
+	// quote 是目前所在的引號字元 (單引號或雙引號)，不在引號裡時是 0
+	var quote byte
+	for index := 0; index < len(line); index++ {
+		char := line[index]
+		switch {
+		case quote != 0:
+			if char == '\\' && quote == '"' {
+				// 跳過被跳脫的下一個字元
+				index++
+			} else if char == quote {
+				quote = 0
+			}
+		case char == '\'' || char == '"':
+			quote = char
+		case char == '#' && index > 0 && line[index-1] == ' ':
+			return strings.TrimRight(line[:index], " ")
+		}
+	}
+	return line
+}
+
+// removedSwitchNames 是已經從共用模板移除的開關名稱：參數 EnableAiParser 與條件 AiParserEnabled，
+// AI 路由在兩個環境一律建立，模板的程式碼裡不能再出現這兩個名稱。
+var removedSwitchNames = []string{"EnableAiParser", "AiParserEnabled"}
+
+// removedSwitchesIn 回傳這一行的程式碼部分仍然引用的已移除開關名稱 (依 removedSwitchNames 的順序)，沒有引用時回傳 nil。
+// 整行註解與行尾註解 (見 stripTrailingComment) 都不算：說明「原本的開關已移除」的註解可以寫出舊名稱，不會被誤判成還在引用。
+func removedSwitchesIn(line string) []string {
+	if isIgnorableLine(line) {
+		return nil
+	}
+	code := stripTrailingComment(line)
+	var found []string
+	for _, name := range removedSwitchNames {
+		if strings.Contains(code, name) {
+			found = append(found, name)
+		}
+	}
+	return found
+}
+
 // splitKeyValue 把「名稱: 值」拆成名稱與值；只有「名稱:」(後面沒有值) 時，值為空字串。
 func splitKeyValue(text string) (key string, value string, ok bool) {
 	if key, value, ok = strings.Cut(text, ": "); ok {
@@ -323,7 +370,7 @@ func TestInfraAIInvokePermissionMatchesAgentPhotoPath(t *testing.T) {
 // spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
 //
 // TestInfraAIResourcesHaveNoSwitch 驗證 AI 路由沒有關閉的開關：API 模板的 AI 路由、整合與呼叫權限都沒有 Condition
-// (兩個環境一律建立)，兩份共用模板 (API 模板與照片服務資源模板) 的有效程式行 (不含註解) 也沒有任何地方引用
+// (兩個環境一律建立)，兩份共用模板 (API 模板與照片服務資源模板) 的有效程式行 (不含整行註解與行尾註解) 也沒有任何地方引用
 // 已移除的參數 EnableAiParser 與條件 AiParserEnabled。Python 函式的 AI_IMAGE_HOSTS 必須是字面值，由 imageHostsValue 檢查。
 // 求值後兩個環境實際建立的資源，由 infra/contract/shared 檢查。
 func TestInfraAIResourcesHaveNoSwitch(t *testing.T) {
@@ -338,15 +385,42 @@ func TestInfraAIResourcesHaveNoSwitch(t *testing.T) {
 	for _, fileName := range []string{apiGatewayTemplateFile, photoResourcesTemplateFile} {
 		template := loadInfraTemplate(t, fileName)
 		for _, line := range template.lines {
-			if isIgnorableLine(line) {
-				continue
-			}
-			for _, removed := range []string{"EnableAiParser", "AiParserEnabled"} {
-				if strings.Contains(line, removed) {
-					t.Errorf("%s 仍然引用已移除的開關 %s：%q", fileName, removed, strings.TrimSpace(line))
-				}
+			for _, removed := range removedSwitchesIn(line) {
+				t.Errorf("%s 仍然引用已移除的開關 %s：%q", fileName, removed, strings.TrimSpace(line))
 			}
 		}
+	}
+}
+
+// TestRemovedSwitchesIgnoreTrailingComments 驗證檢查舊開關名稱時，整行註解與行尾註解都不算引用，
+// 引號字串裡的 # 則不是註解，字串裡的舊名稱仍然算引用：
+// 只略過整行註解的話，「Foo: bar  # 原本的 AiParserEnabled 已移除」這種行尾註解會被誤判成還在引用。
+func TestRemovedSwitchesIgnoreTrailingComments(t *testing.T) {
+	cases := []struct {
+		// name 是案例名稱。
+		name string
+		// line 是模板裡的一行。
+		line string
+		// want 是預期找到的已移除開關名稱，沒有引用時是 nil。
+		want []string
+	}{
+		{"行尾註解提到舊名稱", "Foo: bar  # 原本的 AiParserEnabled 已移除", nil},
+		{"整行註解提到舊名稱", "    # 原本的 EnableAiParser 已移除", nil},
+		{"程式碼引用舊名稱", "Condition: AiParserEnabled", []string{"AiParserEnabled"}},
+		{"程式碼引用舊名稱而且有行尾註解", "Default: !Ref EnableAiParser  # 說明", []string{"EnableAiParser"}},
+		{"兩個舊名稱都在程式碼裡", "Value: !If [AiParserEnabled, EnableAiParser, x]", []string{"EnableAiParser", "AiParserEnabled"}},
+		{"雙引號字串裡的 # 不是註解", `Description: "請見 # AiParserEnabled"`, []string{"AiParserEnabled"}},
+		{"單引號字串裡的 # 不是註解，之後的行尾註解才是", `Description: 'a # EnableAiParser'  # AiParserEnabled`, []string{"EnableAiParser"}},
+		{"# 前面沒有空白不是註解", "Foo: a#AiParserEnabled", []string{"AiParserEnabled"}},
+		{"# 之前有未成對的引號時保留整行", "Foo: it's # AiParserEnabled", []string{"AiParserEnabled"}},
+		{"沒有任何舊名稱", "Foo: bar  # 一般的註解", nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := removedSwitchesIn(c.line); !slices.Equal(got, c.want) {
+				t.Errorf("%q 找到的舊開關必須是 %q，實際是 %q", c.line, c.want, got)
+			}
+		})
 	}
 }
 

@@ -9,7 +9,7 @@
 - 正式 API 只對 AI 路由節流（每秒 2 個請求、突發 5 個），stage 以 `DependsOn` 等候 AI 路由建立後再套用；節流設定與路由在同一份 API 模板，其他路由維持現況。帳戶的 Lambda 並行上限只有 10，無法設定保留並行數，費用上限只靠這個節流與 Anthropic 用量上限。
 - 正式 API 的 CORS 由 API Gateway 處理（01 盤點確認），允許標頭加上 `idempotency-key`，讓 AI 提交的預檢通過；允許來源與方法不變，Go 不需要處理 CORS。
 - 新增 Backend Go CD 之前，先把 Backend CD 的建置、部署、發版 job 抽成 reusable workflow；兩個 CD 共用它，並保留 01 最終的保護（版號必須等於 `main` 宣告的版號、不合格的 run 不會取代等待中的部署、部署 job 只允許必要的 docker 指令）。
-- Go 有自己的版號檔 `apps/backend-go/VERSION`（首版 `1.0.0`）與 tag `backend-go-v<version>`；Backend Go CD 在 Backend Go CI 對 `main` 的 push 成功後以 OIDC 與參數檔更新 `prod-ai-parser`，未 bump 時略過並註明 AI 解析器模板是否有未部署的變更。
+- Go 有自己的版號檔 `apps/backend-go/VERSION`（首版 `1.0.0`）與 tag `backend-go-v<version>`；Backend Go CD 在 Backend Go CI 對 `main` 的 push 成功後以 OIDC 與參數檔更新 `prod-ai-parser`，未 bump 時略過並逐一註明 Go 程式、AI 解析器模板與正式參數檔是否有未部署的變更。
 - 帳戶基礎 stack 加入正式 Go 的 ECR repository，正式執行角色加入 `prod-ai-parser-*` 範圍。
 - 網站拿掉 AI 建置旗標（2026-12-03 使用者決定）：所有建置（含正式網站）都顯示「使用 AI 解析」開關（預設關閉）；開關關閉時仍走既有 Python 路徑。
 - 寫明 AI 費用的緊急關閉程序（立即把 Go 的保留並行數設為 0，帳戶不允許時改以 `update-stage` 把 AI 路由的節流暫時設為 0、事後設回模板的值並以漂移偵測確認；長期關閉改為修改模板移除 AI 路由並經 PR 發版，搭配 Web 發版移除開關），並在上線驗收時演練。

@@ -114,7 +114,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 ### 帳戶基礎 stack 的正式 Go 範圍
 
-`infra/account-bootstrap.yaml` 新增正式 Go 的 ECR repository（新建、`DeletionPolicy: RetainExceptOnCreate`、標籤不可變、生命週期保留最近 10 個發版映像，名稱寫在帳戶基礎 stack 的參數檔），輸出其 URI。正式執行角色加入以前綴 `prod-ai-parser-*` 限定的 Lambda 函式、IAM 角色與日誌群組 `/aws/lambda/prod-ai-parser-*`，以及把這些角色交給 Lambda 的 `iam:PassRole`；正式部署角色加入推送該 repository 的權限（stack 範圍已是 01 的 `prod-*`）。既有的 Python 資源仍逐一列名。部署角色已有 01 補上的 `cloudformation:GetTemplateSummary`，`naver-test-boundary` 不需要改。帳戶模板直接送出的上限是 51,200 位元組（目前約 48,135）：加入正式 Go 後若超過，以精簡 YAML 註解處理，不另建 S3 bucket 上傳模板；`infra/contract/account` 的大小檢查守住這個上限。
+`infra/account-bootstrap.yaml` 新增正式 Go 的 ECR repository（新建、`DeletionPolicy: RetainExceptOnCreate`、標籤不可變、生命週期保留最近 10 個發版映像，名稱寫在帳戶基礎 stack 的參數檔），輸出其 URI。正式執行角色加入以前綴 `prod-ai-parser-*` 限定的 Lambda 函式、IAM 角色與日誌群組 `/aws/lambda/prod-ai-parser-*`，以及把這些角色交給 Lambda 的 `iam:PassRole`；正式部署角色加入推送該 repository 的權限（stack 範圍已是 01 的 `prod-*`）。既有的 Python 資源仍逐一列名。部署角色已有 01 補上的 `cloudformation:GetTemplateSummary`，`naver-test-boundary` 不需要改。帳戶模板直接送出的上限是 51,200 位元組（加入正式 Go 後為 50,938，只剩約 260）：加入正式 Go 後若超過，以精簡 YAML 註解處理，不另建 S3 bucket 上傳模板；`infra/contract/account` 的大小檢查守住這個上限。
 
 帳戶基礎 stack 由 `naver-prod-deployer` 自己的權限部署（不帶 `--role-arn`）。2026-12-03 查證：它的 `NaverProdDeployerPolicy` 只能修改既有三個 repository 的設定，沒有 `ecr:CreateRepository`，無法建立正式 Go repository。5.2 部署前由帳戶擁有者以 `--profile naver-root` 新增政策版本，補上本變更上線需要、v2 沒有的權限（2026-12-03 對照 v2 查證：v2 對 ECR、Lambda、API Gateway 與 Secrets Manager 除了 ECR 設定外都只有讀取）：
 
@@ -197,6 +197,8 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 ## Risks / Trade-offs
 
+- [正式執行角色可以改寫 Python 角色的受管政策內容、建立 `prod-ai-parser-*` 角色並寫入任意內嵌政策，正式 Go 角色沒有權限邊界] → 合併到 `main` 的模板變更可以讓這些角色取得任意權限，包括帳戶管理權限；信任來源是 `main` 的審查與只允許 `main` 部署的 `production` environment。2026-12-03 使用者接受這個風險（PR #43 審查），README 寫明影響；正式 Go 角色的權限邊界與正式 Go ECR repository policy 的 `aws:sourceArn` 收窄留給後續的基礎設施 change。
+- [帳戶模板只剩約 260 位元組，上限 51,200] → 下一次加入帳戶層級資源時，精簡註解很可能不夠；在後續的基礎設施 change 決定改經 S3 上傳模板或拆分模板，再補回這次精簡掉的說明註解。
 - [模型費用被公開網址濫用] → AI 路由節流（每秒 2 個、突發 5 個）；建議使用者在 Anthropic Console 設定用量上限；有寫明且演練過的緊急止血程序。Go 沒有保留並行數，同時執行的解析數只受帳戶並行上限限制。
 - [帳戶的 10 個並行數由所有函式共用] → 大量 AI 提交可能讓正式 Python 或其他專案的函式被節流；上線驗收記錄實際回應碼，必要時申請提高上限或以 ingest 調整節流值。
 - [緊急止血的「保留並行數設為 0」在上限 10 的帳戶無法設定] → 5.4 演練確認；不行時改以 `update-stage` 把 AI 路由的節流暫時設為 0，事後以 `update-stage` 設回模板的值，以 `get-stage` 與漂移偵測確認。

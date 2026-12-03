@@ -72,7 +72,9 @@ jobs:
       # 正式 ECR repository 的名稱（由 account-bootstrap stack 管理）
       ecr_repository: naver-blog-image-downloader-lambda
       # 區域不是機密。AWS_REGION 目前只是 production environment 的變數，呼叫的 job 沒有 environment、讀不到它，
-      # 所以直接寫出，值與那個變數相同
+      # 所以直接寫出，值與那個變數相同。
+      # 區域沒有單一來源：backend-go-cd.yml 也寫了一份，兩份必須相同，
+      # 由 infra/contract/workflows 的 TestBackendCDCallersPassSameRegion 檢查，改區域時兩個檔案一起改
       aws_region: ap-northeast-1
       # 依序更新兩個正式 stack：photo-resources 先，API Gateway 後（API Gateway 以匯入的方式取得函式 ARN，所以函式 stack 要先更新）。
       # 只有 photo-resources 接收映像（參數 PythonImageUri），API Gateway 的映像參數欄位留空，行尾保留最後一個 |

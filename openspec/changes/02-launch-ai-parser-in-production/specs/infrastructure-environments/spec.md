@@ -41,7 +41,3 @@ The repository SHALL define the photo resources and the HTTP API of both environ
 - **GIVEN** the account bootstrap stack manages the deployment and execution roles, the permissions boundary, and the ECR repositories
 - **WHEN** the stack is deleted
 - **THEN** all of those resources and the images in the repositories still exist
-
-
-
----

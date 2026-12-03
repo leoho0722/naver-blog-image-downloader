@@ -1,11 +1,11 @@
 ## RENAMED Requirements
 
-- FROM: `### Requirement: Test web users can choose AI photo extraction`
-- TO: `### Requirement: Web users can choose AI photo extraction`
+FROM: `### Requirement: Test web users can choose AI photo extraction`
+TO: `### Requirement: Web users can choose AI photo extraction`
 
 ## MODIFIED Requirements
 
-### Requirement: Test web users can choose AI photo extraction
+### Requirement: Web users can choose AI photo extraction
 
 The blog input form SHALL provide a LeoKit Toggle below the URL input in every deployment, including production, and its presence SHALL NOT depend on any build-time setting. Its Traditional Chinese visible and accessible label SHALL be `使用 AI 解析`, with equivalent provider-neutral labels in the other supported locales. The switch SHALL be operable by keyboard and initially off. At submission the form SHALL capture the current choice. Off SHALL submit to `POST /api/photos` with `action: "download"`. On SHALL submit to `POST /api/photos/agent` with a new UUID in `Idempotency-Key` for each explicit submission. Any retry of that submission, including a retry after a network error or a request timeout, SHALL reuse the same key. In either mode the form SHALL use the returned `job_id` for existing Python status and packaging interactions. When a request fails with a JSON body that has a string `error` field, the form SHALL display that string instead of the raw response text. An HTTP 500 response whose body carries a job `status` SHALL keep being handled as a job state, and any other HTTP 500 response SHALL be shown as an error without starting or continuing status polling. Because the switch is initially off, a production submission made without turning it on SHALL use the existing Python extraction route.
 
@@ -132,7 +132,7 @@ In every deployment the BlogInputForm SHALL use a LeoKit TextField for the URL i
 - **WHEN** the locale changes while the URL form is mounted
 - **THEN** the URL field's accessible name and the AI switch label reflect the current locale
 
-##### Example: Switch the test form from Traditional Chinese to English
+##### Example: Switch the form from Traditional Chinese to English
 
 - **GIVEN** the form is mounted in `zh-TW` and the switch is labeled `使用 AI 解析`
 - **WHEN** the user changes the locale to `en`

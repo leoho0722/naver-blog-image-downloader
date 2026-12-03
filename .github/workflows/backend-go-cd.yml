@@ -82,7 +82,9 @@ jobs:
       # 和 Python 映像的 repository 分開
       ecr_repository: prod-go-agent-photo-parser
       # 區域不是機密。AWS_REGION 目前只是 production environment 的變數，呼叫的 job 沒有 environment、讀不到它，
-      # 所以直接寫出，值與那個變數相同
+      # 所以直接寫出，值與那個變數相同。
+      # 區域沒有單一來源：backend-cd.yml 也寫了一份，兩份必須相同，
+      # 由 infra/contract/workflows 的 TestBackendCDCallersPassSameRegion 檢查，改區域時兩個檔案一起改
       aws_region: ap-northeast-1
       # 只更新一個正式 stack：prod-ai-parser，以 AI 解析器模板與它的正式參數檔部署，映像參數是 GoImageUri。
       # 正式參數檔只有 Environment；Anthropic secret 的 ARN（AnthropicSecretArn）是受保護值，不放進參數檔也不由這裡傳入：
