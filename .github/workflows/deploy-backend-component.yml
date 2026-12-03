@@ -333,25 +333,22 @@ jobs:
             exit 1
           fi
 
-          # 這次要部署的版號必須就是 main 目前宣告的版號，否則較舊的 commit 可能在較新的版本部署完成之後才輪到，
-          # 把正式環境換回舊版。origin/main 是上一個步驟剛取得的；解析方式和上面取得 VERSION 的方式相同。
-          # 這個檢查在推送映像之前（推送映像是 deploy job 的事，build 失敗時 deploy 不會執行）。
-          MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version)
-          if ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::origin/main 的 ${VERSION_FILE} 的版號必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
-            exit 1
-          fi
-          if [ "$VERSION" != "$MAIN_VERSION" ]; then
-            echo "::error::這次 commit 的版號 ${VERSION} 不是 main 目前宣告的版號 ${MAIN_VERSION}：main 上已宣告較新的版號，不能把較舊的 commit 部署到正式環境。這次不會推送映像，也不會更新任何 stack。若版號 ${MAIN_VERSION} 的 CD run 因為被取代而取消，請到 Actions 頁面重跑那個 run"
-            exit 1
-          fi
-
+          # 這個版號對應的 tag 名稱：前綴加版號
           TAG="${TAG_PREFIX}${VERSION}"
           # 映像標籤：版號加上 commit 前 12 碼。同一版號的不同 commit 會得到不同標籤，不會互相覆蓋
           IMAGE_TAG="${VERSION}-${HEAD_SHA:0:12}"
 
+          # 先看這個版號有沒有發布過（tag 是否已存在），再決定要不要比對 main 的版號。順序的原因：
+          # - tag 已存在而且 on_tag_exists 是 skip：這次什麼都不會建置、部署，所以不需要比對版號。
+          #   若先比對，沒有 bump 版號的 commit 會在 main 剛好有人 bump 版號時失敗：這種失敗沒有保護作用
+          #   （它的 tag 已存在，略過也不會部署任何東西），卻會讓 main 出現紅色結果、錯誤訊息誤導操作者，也看不到略過的 notice。
+          # - tag 已存在而且 on_tag_exists 是 fail：不論先比對還是先檢查 tag，這次都會失敗，只差在錯誤訊息；
+          #   這裡在發現 tag 已存在時直接失敗，不再比對版號，讓 tag 的判斷自成一個區塊、讀起來最單純。
+          # - tag 不存在：才是真的要部署，必須通過下面的版號比對。
+          #
           # 同步 remote tag，確保能偵測到已存在的 tag
           git fetch --tags --force
+          # 這次是否略過建置、部署與發版：預設不略過，只有 tag 已存在而且 on_tag_exists 是 skip 時才改成 true
           SKIP=false
           if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
             # 這個版號已經發布過：fail 要求先 bump 版號；skip 則略過這次的建置、部署與發版
@@ -360,6 +357,22 @@ jobs:
               exit 1
             fi
             SKIP=true
+          fi
+
+          # 沒有略過（要部署）時，這次的版號必須就是 main 目前宣告的版號，否則較舊的 commit 可能在較新的版本部署完成之後才輪到，
+          # 把正式環境換回舊版。origin/main 是上一個步驟剛取得的；解析方式和上面取得 VERSION 的方式相同。
+          # 這個檢查在推送映像之前（推送映像是 deploy job 的事，build 失敗時 deploy 不會執行）。
+          # 略過時不比對：略過不會部署任何東西，也就不會把正式環境換回舊版。
+          if [ "$SKIP" = "false" ]; then
+            MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version)
+            if ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::origin/main 的 ${VERSION_FILE} 的版號必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
+              exit 1
+            fi
+            if [ "$VERSION" != "$MAIN_VERSION" ]; then
+              echo "::error::這次 commit 的版號 ${VERSION} 不是 main 目前宣告的版號 ${MAIN_VERSION}：main 上已宣告較新的版號，不能把較舊的 commit 部署到正式環境。這次不會推送映像，也不會更新任何 stack。若版號 ${MAIN_VERSION} 的 CD run 因為被取代而取消，請到 Actions 頁面重跑那個 run"
+              exit 1
+            fi
           fi
 
           {

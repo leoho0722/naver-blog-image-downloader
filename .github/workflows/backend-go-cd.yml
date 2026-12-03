@@ -36,8 +36,8 @@ permissions: {}
 # group 的名稱和 Backend CD 的 backend-cd 不同：兩條發版線各自序列化，互不等待。
 # 同一個 group 同時只有一個執行中與一個等待中的 run：較新的等待 run 會取代較舊的等待 run。
 # run 的排隊順序取決於 Backend Go CI 跑完的先後，不是 commit 的先後，所以被取代或排在後面的 run，部署的不一定是較新的 commit。
-# 因此 build 與 deploy 都會比對「這次要部署的版號」和「main 目前宣告的版號」：
-# 不是 main 目前宣告的版號就失敗，不會把正式環境換回較舊的版本。
+# 因此要部署時 (版號的 tag 還不存在)，build 與 deploy 都會比對「這次要部署的版號」和「main 目前宣告的版號」：
+# 不是 main 目前宣告的版號就失敗，不會把正式環境換回較舊的版本。tag 已存在時直接略過，不建置也不部署，所以不比對。
 # 副作用：如果 main 目前宣告的版號對應的 run 剛好被取代而取消，沒有任何 run 會部署它，要到 Actions 頁面重跑那個 run。
 # concurrency 只能放在這裡：deploy-backend-component.yml 不設 concurrency，避免兩邊的 group 互相卡死。
 concurrency:

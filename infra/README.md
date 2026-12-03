@@ -326,17 +326,17 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 | 映像 | `apps/backend/Dockerfile` → 正式 Python repository（`naver-blog-image-downloader-lambda`） | `apps/backend-go/Dockerfile` → 正式 Go repository（`prod-go-agent-photo-parser`） |
 | 映像標籤 | `<version>-<commit 前 12 碼>` | 相同 |
 | 更新的 stack | `prod-photo-resources` → `prod-api-gateway`（只有前者接收 `PythonImageUri`） | 只有 `prod-ai-parser`（參數檔 `infra/params/prod-ai-parser.json`，接收 `GoImageUri`） |
-| 版號已發布（tag 已存在） | 失敗，要求先 bump | 略過，輸出 notice（見下） |
+| 版號已發布（tag 已存在） | 失敗，要求先 bump | 略過，輸出 notice，不比對 `main` 的版號（見下） |
 | Release Notes 涵蓋的路徑 | `apps/backend`、兩份共用模板與四個參數檔 | `apps/backend-go`、`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` |
 | `concurrency` group | `backend-cd`（不合格的 run 是 `backend-cd-skipped-<run_id>`） | `backend-go-cd`（不合格的 run 是 `backend-go-cd-skipped-<run_id>`），兩條發版線各自序列化、互不等待 |
 
 重點：
 
-- **版號已發布時略過，不是失敗**：Backend Go CI 的觸發路徑也包含 AI 解析器模板、正式參數檔與兩份共用模板，只改它們卻沒有 bump `apps/backend-go/VERSION` 的合併也會讓 Backend Go CD 跑起來。這時它不建置、不推送映像、不更新 stack，只在 log 輸出 notice，註明自上一個 `backend-go-v*` tag 以來，`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 有沒有變更。**看到「有 N 個 commit 的變更」的 notice，代表模板或正式參數檔改了但還沒部署，要 bump `apps/backend-go/VERSION` 才會套用**；沒有變更就是單純的略過。（版號不等於 `main` 宣告的版號時仍然失敗，只有 tag 已存在才略過。）
+- **版號已發布時略過，不是失敗**：Backend Go CI 的觸發路徑也包含 AI 解析器模板、正式參數檔與兩份共用模板，只改它們卻沒有 bump `apps/backend-go/VERSION` 的合併也會讓 Backend Go CD 跑起來。這時它不建置、不推送映像、不更新 stack，只在 log 輸出 notice，註明自上一個 `backend-go-v*` tag 以來，`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 有沒有變更。**看到「有 N 個 commit 的變更」的 notice，代表模板或正式參數檔改了但還沒部署，要 bump `apps/backend-go/VERSION` 才會套用**；沒有變更就是單純的略過。（Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 的版號，所以沒有 bump 版號的 commit 不會因為 `main` 剛好有人 bump 了版號而失敗，仍然輸出略過的 notice；tag 不存在才是要部署，這時版號必須等於 `main` 宣告的版號，不相等時失敗。）
 - **更新 `prod-ai-parser` 時沿用 Anthropic secret 的 ARN**：參數檔只有 `Environment`，`deploy` 只補上 `GoImageUri`（`<repository>@<digest>`），`AnthropicSecretArn` 不傳，沿用 stack 上的現值（依據見「受保護值」）。`prod-ai-parser` 不存在時 Backend Go CD 無法建立它（缺少 `AnthropicSecretArn`），要先依「首次建立 `prod-ai-parser`」在本機建立。
 - **更新失敗不發版**：CloudFormation 更新失敗會自動回滾，Backend Go CD 失敗，不建立 `backend-go-v<version>` tag 與 Release。「Re-run failed jobs」可以重試：同一個 commit 的映像標籤已在 ECR，沿用它的 digest。
 - **只更新 `prod-ai-parser`**：Go 映像更新不改函式 ARN，不牽動 `prod-photo-resources` 與 `prod-api-gateway`；反過來，Python 發版也不會重新部署 Go。
-- **版號必須是 `main` 目前宣告的版號**，處理方式與 Backend CD 相同（較舊版號的 run 失敗不是問題；較新版號的 run 被取消時要重跑它）。
+- **要部署（tag 不存在）時，版號必須是 `main` 目前宣告的版號**，處理方式與 Backend CD 相同（較舊版號的 run 失敗不是問題；較新版號的 run 被取消時要重跑它）；tag 已存在而略過時不比對。
 
 ### 兩條發版線的部署順序
 

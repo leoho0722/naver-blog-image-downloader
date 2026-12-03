@@ -274,7 +274,11 @@ func TestBackendGoVersionFile(t *testing.T) {
 // TestBackendGoCDComparesVersionWithMain 確認 Backend Go CD 同樣要求被部署 commit 的 Go 版號等於 origin/main 宣告的版號：
 // 呼叫端以 plain-text 讀 apps/backend-go/VERSION，reusable workflow 的 build 與 deploy 兩個 job 都比對 origin/main 的版號，
 // 不相等就失敗 (比對的細節由 TestBackendCDRejectsVersionNotDeclaredOnMain 檢查，這裡確認 Go 的讀取方式也被涵蓋)；
-// 版號比對在「tag 已存在就略過」的判斷之前：版號不等於 main 宣告的版號時失敗，tag 已存在才是略過。
+// 版號步驟先判斷 tag 是否已存在 (git rev-parse --verify，skip 模式下已存在就設定 SKIP=true)，之後才讀出 main 的版號並比對：
+// tag 已存在而略過時不會部署任何東西，所以不比對版號 (先比對會讓沒有 bump 版號的 commit 在 main 剛好有人 bump 時白白失敗，
+// 而且看不到略過的 notice)；沒有略過 (要部署) 時比對仍然在任何建置、推送之前，版號不等於 main 宣告的版號時失敗。
+// (比對只在沒有略過時執行的結構，由 TestBackendGoCDSkipsPublishedVersion 檢查；fail 模式下 tag 已存在時失敗，
+// 由 TestBackendCDFailsWhenReleaseTagExists 檢查，兩項檢查的先後不影響 fail 模式的結果。)
 func TestBackendGoCDComparesVersionWithMain(t *testing.T) {
 	inputs := backendGoCallerInputs(t)
 	if inputs["version_format"] != backendGoVersionFormat || inputs["version_file"] != backendGoVersionFile {
@@ -289,11 +293,100 @@ func TestBackendGoCDComparesVersionWithMain(t *testing.T) {
 		})
 	}
 
+	// 版號步驟裡的先後順序：同步 tag、檢查 tag 是否已存在、skip 模式下設定 SKIP=true、讀出 main 的版號、比對
 	version := mustStepByID(t, steps["build"], "build", "version")
-	mismatchIndex := commandIndex(version.Run, "[", "$VERSION", "!=", "$MAIN_VERSION", "]")
+	fetchIndex := commandIndex(version.Run, "git", "fetch", "--tags")
+	checkIndex := commandIndex(version.Run, "git", "rev-parse", "--verify")
 	skipIndex := commandIndex(version.Run, "SKIP=true")
-	if mismatchIndex < 0 || skipIndex < 0 || mismatchIndex > skipIndex {
-		t.Errorf("build job 必須先比對 main 的版號 (位置 %d)，再依 tag 是否存在決定略過 (SKIP=true 位置 %d)：版號不是 main 宣告的版號時失敗，不能被略過蓋掉", mismatchIndex, skipIndex)
+	showIndex := commandIndex(version.Run, "git", "show", backendMainVersionRef)
+	mismatchIndex := commandIndex(version.Run, "[", "$VERSION", "!=", "$MAIN_VERSION", "]")
+	if fetchIndex < 0 || checkIndex < 0 || skipIndex < 0 || showIndex < 0 || mismatchIndex < 0 ||
+		fetchIndex > checkIndex || checkIndex > skipIndex || skipIndex > showIndex || showIndex > mismatchIndex {
+		t.Errorf("版號步驟必須先同步 tag (git fetch --tags 位置 %d)，檢查 tag 是否已存在 (git rev-parse --verify 位置 %d)，skip 模式下已存在就設定 SKIP=true (位置 %d)，之後才讀出 main 的版號 (git show 位置 %d) 並比對 (位置 %d)：略過時不會部署，不能先比對版號而讓它在略過之前失敗",
+			fetchIndex, checkIndex, skipIndex, showIndex, mismatchIndex)
+	}
+
+	// 沒有略過 (要部署) 時，比對仍在任何建置、推送之前：build job 的版號步驟排在建置、儲存與上傳映像的步驟之前，
+	// deploy job 重新比對的步驟排在推送映像之前 (再配合 deploy 的比對在取得 AWS 憑證之前，失敗時不推送映像也不更新 stack)
+	for _, step := range steps["build"] {
+		isImageStep := len(findCommands(step.Run, "docker", "build")) > 0 ||
+			len(findCommands(step.Run, "docker", "save")) > 0 ||
+			strings.HasPrefix(step.Uses, "actions/upload-artifact@")
+		if isImageStep && version.Index >= step.Index {
+			t.Errorf("build job 的版號步驟 (第 %d 個) 必須在建置與儲存、上傳映像的步驟 %q (第 %d 個) 之前：比對失敗時不能先建置映像", version.Index+1, step.Name, step.Index+1)
+		}
+	}
+	deployGuard := mainVersionGuard(t, "deploy", steps["deploy"])
+	push, ok := findStep(steps["deploy"], func(step stepView) bool {
+		return len(findCommands(step.Run, "docker", "push")) > 0
+	})
+	if !ok || deployGuard.Index >= push.Index {
+		t.Errorf("deploy job 重新比對 main 版號的步驟 (第 %d 個) 必須在推送映像的步驟 (第 %d 個) 之前", deployGuard.Index+1, push.Index+1)
+	}
+}
+
+// requireMainComparisonOnlyWhenNotSkipping 確認版號步驟裡「讀出並比對 origin/main 的版號」只在沒有略過 (SKIP 是 false) 時執行：
+// 先檢查 tag 是否已存在 (git rev-parse --verify)，skip 模式下已存在就設定 SKIP=true，
+// 再進入 if [ "$SKIP" = "false" ] 區塊；讀出 main 版號 (git show) 與比對 $VERSION 和 $MAIN_VERSION 兩個動作都在這個區塊裡面，
+// 所以 SKIP=true (tag 已存在而略過) 時不會比對，也就不會在略過不會部署任何東西的情況下失敗。
+// 以逐行掃描判斷：註解行與空白行不算，區塊的結尾是往後第一個縮排和 if 那一行相同的 fi。
+func requireMainComparisonOnlyWhenNotSkipping(t *testing.T, version stepView) {
+	t.Helper()
+	lines := strings.Split(version.Run, "\n")
+	// checkLine 是檢查 tag 是否已存在的那一行 (git rev-parse 檢查 refs/tags/)，-1 代表找不到
+	checkLine := -1
+	// skipTrueLine 是設定 SKIP=true 的那一行，-1 代表找不到
+	skipTrueLine := -1
+	// guardLine 是 if [ "$SKIP" = "false" ] 那一行，也就是「沒有略過才比對」的區塊起點，-1 代表找不到
+	guardLine := -1
+	// showLine 是以 git show 讀出 main 版號的那一行，-1 代表找不到
+	showLine := -1
+	// compareLine 是比對 "$VERSION" != "$MAIN_VERSION" 的那一行，-1 代表找不到
+	compareLine := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		switch {
+		case checkLine < 0 && strings.Contains(trimmed, "git rev-parse") && strings.Contains(trimmed, "refs/tags/"):
+			checkLine = i
+		case skipTrueLine < 0 && trimmed == "SKIP=true":
+			skipTrueLine = i
+		case guardLine < 0 && strings.HasPrefix(trimmed, `if [ "$SKIP" = "false" ]`):
+			guardLine = i
+		case showLine < 0 && strings.Contains(trimmed, "git show") && strings.Contains(trimmed, backendMainVersionRef):
+			showLine = i
+		case compareLine < 0 && strings.Contains(trimmed, `"$VERSION" != "$MAIN_VERSION"`):
+			compareLine = i
+		}
+	}
+	if checkLine < 0 || skipTrueLine < 0 || guardLine < 0 || showLine < 0 || compareLine < 0 {
+		t.Fatalf("版號步驟必須有檢查 tag (行 %d)、skip 模式下的 SKIP=true (行 %d)、if [ \"$SKIP\" = \"false\" ] 區塊 (行 %d)、讀出 main 版號的 git show (行 %d) 與版號比對 (行 %d)；-1 代表找不到",
+			checkLine, skipTrueLine, guardLine, showLine, compareLine)
+	}
+	if checkLine > skipTrueLine || skipTrueLine > guardLine {
+		t.Errorf("版號步驟必須先檢查 tag (行 %d)，再依 tag 設定 SKIP=true (行 %d)，之後才進入「沒有略過才比對」的區塊 (行 %d)", checkLine, skipTrueLine, guardLine)
+	}
+
+	// 區塊的結尾：往後第一個縮排和 if 那一行相同的 fi
+	guardText := lines[guardLine]
+	indent := guardText[:len(guardText)-len(strings.TrimLeft(guardText, " \t"))]
+	endLine := -1
+	for i := guardLine + 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], " \t\r") == indent+"fi" {
+			endLine = i
+			break
+		}
+	}
+	if endLine < 0 {
+		t.Fatalf("版號步驟的 if [ \"$SKIP\" = \"false\" ] 區塊 (行 %d) 找不到結尾的 fi", guardLine)
+	}
+	if showLine <= guardLine || showLine >= endLine {
+		t.Errorf("讀出 main 版號的 git show (行 %d) 必須在 SKIP 是 false 的區塊裡 (行 %d 到 %d)：略過時不需要讀 main 的版號", showLine, guardLine, endLine)
+	}
+	if compareLine <= guardLine || compareLine >= endLine {
+		t.Errorf("版號比對 (行 %d) 必須在 SKIP 是 false 的區塊裡 (行 %d 到 %d)：tag 已存在而略過時不能因為版號不是 main 宣告的版號而失敗", compareLine, guardLine, endLine)
 	}
 }
 
@@ -523,7 +616,9 @@ func TestBackendGoCDParameterFileKeepsProtectedValue(t *testing.T) {
 // 呼叫端傳入 on_tag_exists: skip 與 skip_notice_paths (AI 解析器模板與它的正式參數檔，兩者也都在 Release Notes 的路徑內)，
 // 這兩個檔案的變更都會觸發 Backend Go CI (否則 Backend Go CD 不會執行，也就沒有 notice)；
 // reusable workflow 在 skip 時不建置、不上傳映像，deploy 的 if 多一個「skip 不是 true」的條件 (不推送映像、不更新 stack)，
-// release 依賴 deploy (也跟著略過)，輸出略過說明的步驟取用呼叫端傳入的路徑。
+// release 依賴 deploy (也跟著略過)，輸出略過說明的步驟取用呼叫端傳入的路徑；
+// 版號步驟先判斷 tag 是否已存在，讀出並比對 origin/main 版號的動作只在沒有略過時執行：
+// 略過不會部署任何東西，所以不比對版號，沒有 bump 版號的 commit 在 main 剛好有人 bump 時是略過 (有 notice)，不是失敗。
 func TestBackendGoCDSkipsPublishedVersion(t *testing.T) {
 	inputs := backendGoCallerInputs(t)
 	if inputs["on_tag_exists"] != "skip" {
@@ -569,6 +664,10 @@ func TestBackendGoCDSkipsPublishedVersion(t *testing.T) {
 	if needs := jobNeeds(t, mustJob(t, reusable, "release"), "release"); !slices.Equal(needs, []string{"deploy"}) {
 		t.Errorf("release job 必須只依賴 deploy (deploy 略過時 release 跟著略過)，實際是 %q", needs)
 	}
+
+	// 固定順序：tag 已存在而略過時不比對 main 的版號。版號步驟先檢查 tag，讀出並比對 main 版號的動作在「SKIP 是 false」的區塊裡；
+	// 改回先比對版號，會讓沒有 bump 版號的 commit 在 main 剛好有人 bump 時失敗，而不是略過並輸出 notice
+	requireMainComparisonOnlyWhenNotSkipping(t, mustStepByID(t, steps["build"], "build", "version"))
 }
 
 // spectra-scenario: backend-ai-photo-parser / Skip an unchanged Go version

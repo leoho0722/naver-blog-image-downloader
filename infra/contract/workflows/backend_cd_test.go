@@ -1070,6 +1070,8 @@ func TestBackendCDImageTagAndDigest(t *testing.T) {
 // TestBackendCDFailsWhenReleaseTagExists 確認版號對應的 tag (呼叫端傳入的前綴 backend-v 加版號) 已存在時，
 // build job 在建置前就失敗 (Python 的 on_tag_exists 是 fail)：這時 deploy 與 release 都不會執行 (deploy 依賴 build)，
 // 所以不會推送映像、不會更新 stack，也不會重複發版。
+// 版號步驟先檢查 tag、再比對 main 的版號 (先後由 TestBackendGoCDComparesVersionWithMain 固定)，所以 tag 已存在時直接失敗、不再比對版號；
+// fail 模式下兩項檢查不論先後都會失敗，差別只在錯誤訊息，沒有保護因此變少 (版號比對的保護由 TestBackendCDRejectsVersionNotDeclaredOnMain 檢查)。
 func TestBackendCDFailsWhenReleaseTagExists(t *testing.T) {
 	workflow, steps := loadBackendCD(t)
 
@@ -1173,7 +1175,7 @@ func TestBackendCDReservesSkipForExistingTag(t *testing.T) {
 			t.Errorf("步驟 %q 的 if 必須是 %q (版號已發布而略過時不建置、不上傳)，實際是 %q", step.Name, backendSkipStepCondition, step.If)
 		}
 		if !isImageStep && step.If != "" && step.If != backendSkipReportCondition {
-			t.Errorf("步驟 %q 有預期之外的 if (%q)：版號與 main 的比對、輸入檢查等步驟不能因為略過而不執行", step.Name, step.If)
+			t.Errorf("步驟 %q 有預期之外的 if (%q)：輸入檢查、版號步驟等不能因為略過而不執行 (版號步驟裡 main 版號的比對只在沒有略過時執行，那是步驟內部的判斷，不是步驟的 if)", step.Name, step.If)
 		}
 	}
 	report := mustStepByName(t, steps["build"], "build", "Report skipped release")
@@ -1287,6 +1289,8 @@ func requireVersionMismatchFails(t *testing.T, jobName string, guard stepView) {
 // 較舊版號的 commit 可能在較新版號部署完成之後才輪到，沒有這項比對會把正式環境換回舊版。
 // 版號檔的路徑與讀取方式來自呼叫端傳入的輸入：
 // build 的比對在建置映像之前，讀 main 的版號與讀這次 commit 的版號用同一個函式 (pyproject 以 python3 tomllib 解析 [project].version，plain-text 讀第一行)；
+// build 的比對排在 tag 的判斷之後，只在沒有略過 (要部署) 時執行：tag 已存在而且 on_tag_exists 是 skip 時略過，不會部署任何東西，所以不比對
+// (這個順序由 TestBackendGoCDComparesVersionWithMain 與 TestBackendGoCDSkipsPublishedVersion 檢查；fail 模式 (Python) 下 tag 已存在時失敗，由 TestBackendCDFailsWhenReleaseTagExists 檢查)；
 // deploy 的比對重新 fetch main，並且排在取得 AWS 憑證之前 (縮小 build 與部署之間 main 又前進的時間窗，失敗時不推送映像也不更新 stack)，
 // 而且不執行任何語言環境 (pyproject 以 sed 只讀 [project] 區段，plain-text 讀第一行)。
 func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {

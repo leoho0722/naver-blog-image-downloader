@@ -179,3 +179,8 @@
 - 演練結束後以 `--profile naver-root` 停用 `naver-prod-deployer` 的金鑰（狀態 `Inactive`）。
 - 另外發現既有問題（不是 02 造成，02 沒有改動 Python 的程式或權限）：以不存在的 `job_id` 查詢 `POST /api/photos` 的 `status`，回 HTTP 500 `Internal Server Error`。日誌顯示正式 Python 角色沒有 `s3:ListBucket`，S3 對不存在的物件回 `AccessDenied` 而不是 `NoSuchKey`，程式沒有接住；預期應回 404「任務不存在」。留待另開變更處理。
 - 規格情境中只能在部署環境觀察的項目：「Accept AI submission in production」「Package an AI job in production」「Stop AI extraction in an emergency」「Production extraction and packaging stay in the production environment」與 Example「Preflight response headers」由本項驗證；「Test extraction and packaging stay in the test environment」所依據的測試 stack 在 2.2 的預覽 change set 中沒有任何變更，沿用 01 的端到端驗收。
+
+### verify 與 review 的處理（2026-12-03）
+
+- `/spectra-verify`：唯一的 CRITICAL 是 6.1 尚未完成（預期）。WARNING 處理：5.4 加上六個只能在部署後觀察的情境的 `spectra-exclude`（`spectra coverage` 為 45 個有測試、6 個排除、0 個缺漏）；design 的 `AWS_ACCOUNT_ID` 說明改為實際做法。SUGGESTION 處理：proposal 刪除 Deploy Pages 開啟旗標的過時說明。6.1 的完成條件改為確認被呼叫的 deploy job 讀得到 secret，worktree 已移除。
+- `/spectra-review`（部分審查，1.3 的 rebase 讓 Spectra 記錄的比對起點失效）：採納唯一的建議。`deploy-backend-component.yml` 的 build job 改為先 `git fetch --tags` 並檢查 tag，`skip` 模式且 tag 已存在時 `SKIP=true` 並略過 main 版號比對；沒有略過時才比對 `origin/main` 宣告的版號，不相等時失敗；`fail` 模式下 tag 已存在或版號不符都照舊失敗。`backend_go_cd_test.go` 的 `TestBackendGoCDComparesVersionWithMain` 改為固定新順序（`git fetch --tags` < `git rev-parse --verify` < `SKIP=true` < `git show origin/main` < 版號比對，且都在建置之前），新增 `requireMainComparisonOnlyWhenNotSkipping` 並在 `TestBackendGoCDSkipsPublishedVersion` 呼叫；`backend_cd_test.go` 只更新說明，01 的斷言都保留。design、`infra/README.md`、`apps/backend-go/README.md` 與 `backend-go-cd.yml` 的註解同步改寫。`actionlint` 與 `infra/contract` 的 `go test -race ./...` 通過。
