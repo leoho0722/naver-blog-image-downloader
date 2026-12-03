@@ -486,9 +486,9 @@ In every deployment the BlogInputForm SHALL use a LeoKit TextField for the URL i
 
 #### Scenario: Use LeoKit controls in every deployment
 
-- **GIVEN** the Web app is built without `VITE_ENABLE_AI_PHOTO_PARSER=true`
+- **GIVEN** the Web app is built for any deployment
 - **WHEN** the blog input form renders
-- **THEN** the URL field is a LeoKit TextField, the paste and fetch buttons are LeoKit Buttons, and no AI switch is displayed
+- **THEN** the URL field is a LeoKit TextField, the paste and fetch buttons are LeoKit Buttons, and the AI switch is a LeoKit Toggle
 
 #### Scenario: Show the fetching state on the LeoKit buttons
 
@@ -516,28 +516,33 @@ In every deployment the BlogInputForm SHALL use a LeoKit TextField for the URL i
 
 #### Scenario: Refresh accessible labels when the locale changes
 
-- **WHEN** the locale changes while the test URL form is mounted
+- **WHEN** the locale changes while the URL form is mounted
 - **THEN** the URL field's accessible name and the AI switch label reflect the current locale
 
-##### Example: Switch the test form from Traditional Chinese to English
+##### Example: Switch the form from Traditional Chinese to English
 
-- **GIVEN** the test form is mounted in `zh-TW` and the switch is labeled `使用 AI 解析`
-- **WHEN** the tester changes the locale to `en`
+- **GIVEN** the form is mounted in `zh-TW` and the switch is labeled `使用 AI 解析`
+- **WHEN** the user changes the locale to `en`
 - **THEN** the URL field uses the English value of `blogInputUrlLabel` and the switch uses its English AI parsing label
 
 
 <!-- @trace
-source: add-go-agent-photo-parser
-updated: 2026-12-01
+source: add-go-agent-photo-parser, 02-launch-ai-parser-in-production
+updated: 2026-12-04
 code:
   - .devcontainer/devcontainer.json
+  - .github/workflows/backend-cd.yml
   - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-backend-component.yml
   - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
+  - CLAUDE.md
   - README.md
   - apps/backend-go/Dockerfile
   - apps/backend-go/README.md
+  - apps/backend-go/VERSION
   - apps/backend-go/candidates.go
   - apps/backend-go/go.mod
   - apps/backend-go/go.sum
@@ -549,6 +554,7 @@ code:
   - apps/backend-go/submit.go
   - apps/backend-go/testdata/naver_smarteditor_mobile.html
   - apps/backend-go/worker.go
+  - apps/backend/README.md
   - apps/backend/pyproject.toml
   - apps/backend/src/job_store/base.py
   - apps/backend/src/job_store/job.py
@@ -574,8 +580,16 @@ code:
   - apps/web/src/vite-env.d.ts
   - apps/web/vite.config.ts
   - infra/README.md
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
+  - infra/account-bootstrap.yaml
+  - infra/ai-parser.yaml
+  - infra/api-gateway.yaml
+  - infra/params/naver-account-bootstrap.json
+  - infra/params/prod-ai-parser.json
+  - infra/params/prod-api-gateway.json
+  - infra/params/prod-photo-resources.json
+  - infra/params/test-api-gateway.json
+  - infra/params/test-photo-resources.json
+  - infra/photo-resources.yaml
 tests:
   - apps/backend-go/candidates_test.go
   - apps/backend-go/infra_contract_test.go
@@ -595,6 +609,16 @@ tests:
   - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/pages/GalleryPage.test.tsx
   - apps/web/src/__tests__/pages/HomePage.test.tsx
+  - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/account/policy_test.go
+  - infra/contract/aiparser/ai_parser_test.go
+  - infra/contract/shared/api_gateway_test.go
+  - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/deploy_test_test.go
+  - infra/contract/workflows/helpers_test.go
 -->
 
 ---
@@ -654,31 +678,37 @@ tests:
 -->
 
 ---
-### Requirement: Test web users can choose AI photo extraction
+### Requirement: Web users can choose AI photo extraction
 
-The blog input form SHALL provide a LeoKit Toggle below the URL input in the enabled test deployment. Its Traditional Chinese visible and accessible label SHALL be `使用 AI 解析`, with equivalent provider-neutral labels in the other supported locales. The switch SHALL be operable by keyboard and initially off. At submission the form SHALL capture the current choice. Off SHALL submit to `POST /api/photos` with `action: "download"`. On SHALL submit to `POST /api/photos/agent` with a new UUID in `Idempotency-Key` for each explicit submission. Any retry of that submission, including a retry after a network error or a request timeout, SHALL reuse the same key. In either mode the form SHALL use the returned `job_id` for existing Python status and packaging interactions. When a request fails with a JSON body that has a string `error` field, the form SHALL display that string instead of the raw response text. An HTTP 500 response whose body carries a job `status` SHALL keep being handled as a job state, and any other HTTP 500 response SHALL be shown as an error without starting or continuing status polling. The production deployment SHALL omit the switch and SHALL submit through the existing Python extraction route.
+The blog input form SHALL provide a LeoKit Toggle below the URL input in every deployment, including production, and its presence SHALL NOT depend on any build-time setting. Its Traditional Chinese visible and accessible label SHALL be `使用 AI 解析`, with equivalent provider-neutral labels in the other supported locales. The switch SHALL be operable by keyboard and initially off. At submission the form SHALL capture the current choice. Off SHALL submit to `POST /api/photos` with `action: "download"`. On SHALL submit to `POST /api/photos/agent` with a new UUID in `Idempotency-Key` for each explicit submission. Any retry of that submission, including a retry after a network error or a request timeout, SHALL reuse the same key. In either mode the form SHALL use the returned `job_id` for existing Python status and packaging interactions. When a request fails with a JSON body that has a string `error` field, the form SHALL display that string instead of the raw response text. An HTTP 500 response whose body carries a job `status` SHALL keep being handled as a job state, and any other HTTP 500 response SHALL be shown as an error without starting or continuing status polling. Because the switch is initially off, a production submission made without turning it on SHALL use the existing Python extraction route.
+
+#### Scenario: Show the AI switch without a build setting
+
+- **GIVEN** the Web app is built with only `VITE_API_BASE_URL` and `VITE_API_STAGE` set
+- **WHEN** the blog input form renders
+- **THEN** the form displays the AI switch below the URL input in its off state
 
 #### Scenario: Change the extraction route for the next submission
 
-- **GIVEN** a tester has opened the blog input form in the enabled test deployment
-- **WHEN** the tester submits a valid URL with the default switch state, then enables the switch and submits the URL again
+- **GIVEN** a user has opened the blog input form
+- **WHEN** the user submits a valid URL with the default switch state, then enables the switch and submits the URL again
 - **THEN** the first request uses the Python extraction route, the second uses the Go extraction route, and each request is polled using its own job ID
 
 #### Scenario: Reuse the request key during an HTTP retry
 
-- **GIVEN** a tester submits an article using AI and the first request returns HTTP 504
-- **WHEN** the Web client retries the request and the tester later intentionally submits the same article again
+- **GIVEN** a user submits an article using AI and the first request returns HTTP 504
+- **WHEN** the Web client retries the request and the user later intentionally submits the same article again
 - **THEN** the retry sends the same `Idempotency-Key` and the later submission sends a new key
 
 #### Scenario: Use the switch by keyboard
 
-- **GIVEN** the test form is displayed in Traditional Chinese
-- **WHEN** the tester focuses the enabled switch and presses Space
+- **GIVEN** the form with the AI switch is displayed in Traditional Chinese
+- **WHEN** the user focuses the enabled switch and presses Space
 - **THEN** the control is announced as `使用 AI 解析` with a switch role and its checked state changes
 
 #### Scenario: Display the server's error message
 
-- **GIVEN** a tester submits an article with the AI switch enabled
+- **GIVEN** a user submits an article with the AI switch enabled
 - **WHEN** the endpoint responds with a non-retryable error whose JSON body has an `error` string
 - **THEN** the form displays that string and does not display the raw JSON text
 
@@ -690,39 +720,50 @@ The blog input form SHALL provide a LeoKit Toggle below the URL input in the ena
 
 #### Scenario: Retry an AI submission after a network error
 
-- **GIVEN** a tester submits an article using AI
+- **GIVEN** a user submits an article using AI
 - **WHEN** the first request fails with a network error or times out and the Web client retries
 - **THEN** the retry sends the same `Idempotency-Key`
 
 #### Scenario: Show an error for a server crash
 
-- **GIVEN** a tester submits an article
+- **GIVEN** a user submits an article
 - **WHEN** the endpoint responds with HTTP 500 and body `{"message":"Internal Server Error"}`
 - **THEN** the form displays a server error and does not poll a job status
 
 #### Scenario: Use production photo extraction
 
-- **WHEN** a user opens the form and submits a valid article URL in production
-- **THEN** the form displays no AI switch and submits the article to the existing Python extraction route
+- **WHEN** a user opens the form in production and submits a valid article URL without turning on the AI switch
+- **THEN** the form displays the AI switch in its off state and submits the article to the existing Python extraction route
 
 ##### Example: Production submission uses the Python route
 
-- **GIVEN** the production Web build is open
+- **GIVEN** the production Web build is open and the AI switch is left off
 - **WHEN** the user submits `https://blog.naver.com/user/12345`
-- **THEN** the form sends `POST /api/photos` with `action: "download"` and `blog_url: "https://blog.naver.com/user/12345"` and displays no AI switch
+- **THEN** the form sends `POST /api/photos` with `action: "download"` and `blog_url: "https://blog.naver.com/user/12345"`, and the AI switch is displayed unchecked
+
+#### Scenario: Use AI extraction in production
+
+- **GIVEN** the production Web build is open
+- **WHEN** the user turns on the AI switch and submits a valid article URL
+- **THEN** the form sends `POST /api/photos/agent` to the production API with a new `Idempotency-Key` and polls the returned job ID through the existing Python status route
 
 <!-- @trace
-source: add-go-agent-photo-parser
-updated: 2026-12-01
+source: add-go-agent-photo-parser, 02-launch-ai-parser-in-production
+updated: 2026-12-04
 code:
   - .devcontainer/devcontainer.json
+  - .github/workflows/backend-cd.yml
   - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-backend-component.yml
   - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
+  - CLAUDE.md
   - README.md
   - apps/backend-go/Dockerfile
   - apps/backend-go/README.md
+  - apps/backend-go/VERSION
   - apps/backend-go/candidates.go
   - apps/backend-go/go.mod
   - apps/backend-go/go.sum
@@ -734,6 +775,7 @@ code:
   - apps/backend-go/submit.go
   - apps/backend-go/testdata/naver_smarteditor_mobile.html
   - apps/backend-go/worker.go
+  - apps/backend/README.md
   - apps/backend/pyproject.toml
   - apps/backend/src/job_store/base.py
   - apps/backend/src/job_store/job.py
@@ -759,8 +801,16 @@ code:
   - apps/web/src/vite-env.d.ts
   - apps/web/vite.config.ts
   - infra/README.md
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
+  - infra/account-bootstrap.yaml
+  - infra/ai-parser.yaml
+  - infra/api-gateway.yaml
+  - infra/params/naver-account-bootstrap.json
+  - infra/params/prod-ai-parser.json
+  - infra/params/prod-api-gateway.json
+  - infra/params/prod-photo-resources.json
+  - infra/params/test-api-gateway.json
+  - infra/params/test-photo-resources.json
+  - infra/photo-resources.yaml
 tests:
   - apps/backend-go/candidates_test.go
   - apps/backend-go/infra_contract_test.go
@@ -780,4 +830,14 @@ tests:
   - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/pages/GalleryPage.test.tsx
   - apps/web/src/__tests__/pages/HomePage.test.tsx
+  - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/account/policy_test.go
+  - infra/contract/aiparser/ai_parser_test.go
+  - infra/contract/shared/api_gateway_test.go
+  - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/deploy_test_test.go
+  - infra/contract/workflows/helpers_test.go
 -->
