@@ -2,7 +2,7 @@
 
 [繁體中文](README_zh-TW.md) | [English](README_en-US.md)
 
-這是一個部署在 AWS Lambda 上的工具 API，透過模組化路由架構支援多個端點。目前包含從 Naver Blog 文章擷取高畫質圖片 URL，以及新功能介紹等功能。採用 **API Gateway v2 (HTTP API)** + **非同步 Polling** 架構。
+這是一個部署在 AWS Lambda 上的工具 API，採用模組化路由架構。目前提供從 Naver Blog 文章擷取高畫質圖片 URL 的功能，並採用 **API Gateway v2 (HTTP API)** + **非同步 Polling** 架構。
 
 ## 專案架構
 
@@ -13,21 +13,16 @@
 │   ├── router.py               #   輕量級路由器（@route 裝飾器）
 │   ├── routes/                 #   路由模組套件
 │   │   ├── __init__.py         #     匯入所有路由模組
-│   │   ├── photos.py           #     /api/photos — 圖片擷取
-│   │   └── whats_new.py        #     /api/whatsNew — 新功能介紹
+│   │   └── photos.py           #     /api/photos — 圖片擷取
 │   ├── data_models.py          #   JobStatus enum、DownloadResult dataclass
 │   ├── job_store/              #   S3 儲存套件（OOP 架構）
 │   │   ├── base.py             #     BaseStore（ABC）
 │   │   ├── job.py              #     JobStore — 任務 CRUD
-│   │   ├── log.py              #     LogStore — debug log
-│   │   └── whats_new.py        #     WhatsNewStore — 新功能介紹資料
+│   │   └── log.py              #     LogStore — debug log
 │   ├── helper.py               #   輔助函數（時間計算、除錯輸出）
 │   └── response_builder.py     #   HTTP Response Builder
 ├── tests/                      # 測試
 │   └── api.http                #   REST Client API 測試檔
-├── mock/                       # 測試用 mock 資料
-├── scripts/                    # 管理腳本
-│   └── manage_whats_new.py     #   管理 S3 上的 whatsNew JSON（上傳、列出）
 ├── Dockerfile                  # 容器映像定義
 ├── requirements.txt            # Python 依賴套件
 └── pyproject.toml              # Ruff linter 設定與後端版號
@@ -37,16 +32,16 @@
 
 ## 環境變數設定
 
-在 `apps/backend` 將 `.env.example` 複製為 `.env`（`.env` 不進版控），只需要填本機開發與管理工具用到的值：
+在 `apps/backend` 將 `.env.example` 複製為 `.env`（`.env` 不進版控），只需要填本機開發用到的值：
 
 ```bash
-# AWS 區域（tests/api.http 與 scripts/manage_whats_new.py 使用）
+# AWS 區域（tests/api.http 使用）
 AWS_REGION=your_aws_region
 
 # API Gateway ID（tests/api.http 的 REST Client 測試使用）
 API_GATEWAY_ID=your_api_gateway_id
 
-# S3 設定（非同步任務儲存；scripts/manage_whats_new.py 也會讀取）
+# S3 設定（非同步任務儲存）
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
@@ -69,21 +64,6 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 ```
 
 部署出問題時的回復、緊急程序與發版前檢查清單，請看 [`infra/README.md`](../../../infra/README.md) 的「回復與緊急程序」與「發版檢查清單」。
-
-### 管理 What's New 內容
-
-`/api/whatsNew` 的內容放在 S3 的 `whatsnew/`，用 `scripts/manage_whats_new.py` 管理，需要寫入權限，所以改用暫時啟用的 `naver-prod-deployer`（平時停用，使用前須取得核准）：
-
-1. **先移除本機 `.env` 中舊的 AWS 金鑰**（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_SESSION_TOKEN`）。這個腳本會先採用 `.env` 的設定，`.env` 裡有金鑰時，會蓋掉下面的 `AWS_PROFILE`，等於沒有用到 `naver-prod-deployer`。
-2. 暫時啟用 `naver-prod-deployer` 的 access key（啟用與停用的方式見 [`infra/README.md`](../../../infra/README.md) 的「本機操作身分」）。
-3. 在 `apps/backend` 以 `AWS_PROFILE` 指定身分執行：
-
-```bash
-AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py list
-AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py upload -v 1.5.0 -d mock/
-```
-
-4. 用完立刻停用 access key。
 
 ## API 使用方式
 
@@ -133,29 +113,6 @@ AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py 
     "errors": [],
     "elapsed_time": 15.23
   }
-}
-```
-
-### `POST /api/whatsNew` — 新功能介紹
-
-依 App 版號與語系從 S3 取得對應的新功能介紹資料。
-
-S3 路徑格式：`whatsnew/<version>/whats_new_<locale>.json`
-
-```json
-{
-  "version": "1.4.0",
-  "locale": "zh-TW"
-}
-```
-
-回應（HTTP 200）：
-
-```json
-{
-  "version": "1.4.0",
-  "onboarding": [...],
-  "whatsNew": [...]
 }
 ```
 

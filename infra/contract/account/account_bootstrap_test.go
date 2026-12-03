@@ -468,7 +468,7 @@ func testExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantExplicitDeny("改寫正式 S3 權限政策", "iam:CreatePolicyVersion", prod.policyArn()),
 		wantExplicitDeny("改寫正式日誌權限政策", "iam:CreatePolicyVersion", prod.basicPolicyArn()),
 		wantExplicitDeny("更新正式 bucket 的設定", "s3:PutBucketVersioning", bucketArn(prod.bucket)),
-		wantExplicitDeny("寫入正式 bucket 的物件", "s3:PutObject", objectArn(prod.bucket, "whatsnew/a.json")),
+		wantExplicitDeny("寫入正式 bucket 的物件", "s3:PutObject", objectArn(prod.bucket, "jobs/a.json")),
 		wantExplicitDeny("修改正式日誌群組", "logs:PutRetentionPolicy", prod.logGroupArn()),
 
 		// 正式 Go 解析器 (prod-ai-parser-*)：測試角色的範圍只有 test- 開頭，本來就碰不到，沒有明確拒絕，由預設拒絕擋下。
@@ -557,7 +557,7 @@ func prodExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantAllowed("更新正式 bucket 的生命週期", "s3:PutLifecycleConfiguration", bucketArn(prod.bucket)),
 		wantAllowed("讀取正式 bucket 的加密設定", "s3:GetEncryptionConfiguration", bucketArn(prod.bucket)),
 		wantAllowed("讀取正式 bucket 的版本控制", "s3:GetBucketVersioning", bucketArn(prod.bucket)),
-		wantImplicitDeny("讀取正式 bucket 的物件", "s3:GetObject", objectArn(prod.bucket, "whatsnew/a.json")),
+		wantImplicitDeny("讀取正式 bucket 的物件", "s3:GetObject", objectArn(prod.bucket, "jobs/a.json")),
 		wantImplicitDeny("寫入正式 bucket 的物件", "s3:PutObject", objectArn(prod.bucket, "jobs/a.json")),
 		wantImplicitDeny("刪除正式 bucket 的物件", "s3:DeleteObject", objectArn(prod.bucket, "jobs/a.json")),
 		wantImplicitDeny("更新測試 bucket", "s3:PutBucketVersioning", bucketArn(testBucketName)),
@@ -1092,7 +1092,7 @@ func TestPermissionsBoundaryAllowsOnlyTestLambdaRuntimeActions(t *testing.T) {
 		wantAllowed("建立測試函式的日誌串流", "logs:CreateLogStream", logGroupArn(testLogGroupName+":log-stream:s1")),
 		wantAllowed("讀取測試 secret", "secretsmanager:GetSecretValue", secretArn(testSecretName)),
 
-		wantImplicitDeny("讀取正式 bucket 的物件", "s3:GetObject", objectArn(prod.bucket, "whatsnew/a.json")),
+		wantImplicitDeny("讀取正式 bucket 的物件", "s3:GetObject", objectArn(prod.bucket, "jobs/a.json")),
 		wantImplicitDeny("寫入其他專案的 bucket", "s3:PutObject", objectArn(otherBucketName, "a")),
 		wantImplicitDeny("呼叫正式函式", "lambda:InvokeFunction", prod.functionArn()),
 		wantImplicitDeny("呼叫其他專案的函式", "lambda:InvokeFunction", lambdaArn(otherFunctionName)),

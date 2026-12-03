@@ -61,8 +61,6 @@ const (
 	lambdaInvokeAction = "lambda:InvokeFunction"
 	// apiGatewayPrincipal 是呼叫權限信任的服務，只有 API Gateway 可以呼叫函式。
 	apiGatewayPrincipal = "apigateway.amazonaws.com"
-	// whatsNewCondition 是只在有 /api/whatsNew 路由 (正式環境) 時成立的條件名稱。
-	whatsNewCondition = "HasWhatsNewRoute"
 	// pythonArnExport 是 Python 函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
 	pythonArnExport = "PythonFunctionArn"
 	// goArnExport 是 Go 函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
@@ -99,6 +97,7 @@ const (
 var apiGatewayStacks = []string{apiGatewayStackTest, apiGatewayStackProd}
 
 // apiRouteRule 是 API 的一條路由，以及它專屬的整合與呼叫權限：每條路由各有自己的整合與權限，不共用。
+// 路由、整合與呼叫權限都不帶 Condition：兩個環境一律建立 (由 TestAPIGatewayResourceSet 檢查)。
 type apiRouteRule struct {
 	// RouteID 是路由資源的邏輯名稱。
 	RouteID string
@@ -110,23 +109,19 @@ type apiRouteRule struct {
 	RouteKey string
 	// Path 是路由的路徑，以斜線開頭，呼叫權限的 SourceArn 以它結尾。
 	Path string
-	// Condition 是這三個資源都要帶的 Condition 名稱；空字串代表兩個環境都建立、不帶條件。
-	Condition string
 	// FunctionExport 是整合與權限要匯入的函式 ARN 的 export 名稱，接在「<環境>-」之後。
 	FunctionExport string
 }
 
 var (
 	// apiPhotosRoute 是 POST /api/photos：Python 函式，兩個環境都有。
-	apiPhotosRoute = apiRouteRule{"PhotosRoute", "PhotosIntegration", "PhotosInvokePermission", "POST /api/photos", "/api/photos", "", pythonArnExport}
-	// apiWhatsNewRoute 是 POST /api/whatsNew：Python 函式，只有正式環境有。
-	apiWhatsNewRoute = apiRouteRule{"WhatsNewRoute", "WhatsNewIntegration", "WhatsNewInvokePermission", "POST /api/whatsNew", "/api/whatsNew", whatsNewCondition, pythonArnExport}
+	apiPhotosRoute = apiRouteRule{"PhotosRoute", "PhotosIntegration", "PhotosInvokePermission", "POST /api/photos", "/api/photos", pythonArnExport}
 	// apiAgentRoute 是 POST /api/photos/agent：Go 函式 (AI 解析器)，兩個環境都有，沒有條件 (沒有關閉 AI 路由的開關)。
-	apiAgentRoute = apiRouteRule{"AiAgentRoute", "AiAgentIntegration", "AiAgentInvokePermission", aiRouteKey, "/api/photos/agent", "", goArnExport}
+	apiAgentRoute = apiRouteRule{"AiAgentRoute", "AiAgentIntegration", "AiAgentInvokePermission", aiRouteKey, "/api/photos/agent", goArnExport}
 )
 
 // apiRoutes 是模板擁有的全部路由，不多也不少。
-var apiRoutes = []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiAgentRoute}
+var apiRoutes = []apiRouteRule{apiPhotosRoute, apiAgentRoute}
 
 // apiGatewayCase 是「同一份模板套上某個環境的參數檔 (再疊上額外的值)」之後，預期建立哪些路由的一個案例。
 type apiGatewayCase struct {
@@ -144,9 +139,9 @@ type apiGatewayCase struct {
 // 再加上兩個額外給了網頁來源 (受保護的參數) 的組合，確認路由的建立只由環境決定，不受任何其他參數影響。
 var apiGatewayCases = []apiGatewayCase{
 	{"測試環境", apiGatewayStackTest, nil, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
-	{"正式環境", apiGatewayStackProd, nil, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiAgentRoute}},
+	{"正式環境", apiGatewayStackProd, nil, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
 	{"測試環境有網頁來源", apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin}, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
-	{"正式環境有網頁來源 (正式不使用)", apiGatewayStackProd, map[string]string{"WebOrigin": fakeWebOrigin}, []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute, apiAgentRoute}},
+	{"正式環境有網頁來源 (正式不使用)", apiGatewayStackProd, map[string]string{"WebOrigin": fakeWebOrigin}, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
 }
 
 // resourceIDs 回傳這個案例預期建立的全部資源邏輯名稱 (API、stage 與每條路由的三個資源)，已排序。
@@ -234,7 +229,7 @@ func requireAPIConditions(t *testing.T, view *environmentView, trueNames []strin
 }
 
 // TestAPIGatewayResourceSet 確認各環境下建立的資源：API、stage 與每條路由的路由、整合、呼叫權限，不多也不少，
-// 每個資源的類型符合預期，而且三個路由資源帶的 Condition 符合路由規則。
+// 每個資源的類型符合預期，而且路由、整合與呼叫權限都沒有 Condition。
 func TestAPIGatewayResourceSet(t *testing.T) {
 	for _, tc := range apiGatewayCases {
 		t.Run(tc.Name, func(t *testing.T) {
@@ -246,9 +241,9 @@ func TestAPIGatewayResourceSet(t *testing.T) {
 				wantTypes[rule.RouteID] = routeResourceType
 				wantTypes[rule.IntegrationID] = integrationResourceType
 				wantTypes[rule.PermissionID] = permissionResourceType
-				requireResourceCondition(t, view, rule.RouteID, rule.Condition)
-				requireResourceCondition(t, view, rule.IntegrationID, rule.Condition)
-				requireResourceCondition(t, view, rule.PermissionID, rule.Condition)
+				requireResourceCondition(t, view, rule.RouteID, "")
+				requireResourceCondition(t, view, rule.IntegrationID, "")
+				requireResourceCondition(t, view, rule.PermissionID, "")
 			}
 			for logicalID, wantType := range wantTypes {
 				if resource, found := view.Active[logicalID]; found && resource.Type != wantType {
@@ -360,7 +355,7 @@ func TestAPIGatewayParameterFiles(t *testing.T) {
 // 沒給網頁來源的測試環境這兩個條件都不成立，其餘條件不受網頁來源影響。
 func TestAPIGatewayConditionsFollowEnvironment(t *testing.T) {
 	testTrue := []string{throttleWholeStageCondition}
-	prodTrue := []string{whatsNewCondition, throttleAiRouteCondition, "HasFixedCorsOrigin", "HasCorsOrigin", "HasApiName", "HasStageName"}
+	prodTrue := []string{throttleAiRouteCondition, "HasFixedCorsOrigin", "HasCorsOrigin", "HasApiName", "HasStageName"}
 
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackTest, nil), testTrue)
 	requireAPIConditions(t, loadAPIGateway(t, apiGatewayStackProd, nil), prodTrue)
@@ -532,7 +527,7 @@ func TestAPIGatewayProductionCorsAnswersAiPreflight(t *testing.T) {
 // 正式 API 允許的來源與方法仍然等於加入 AI 路由之前 (來源 *、方法 POST 與 OPTIONS)；
 // 允許的標頭相較之前 (只有 content-type) 只多了 idempotency-key，content-type 仍在、沒有別的標頭；
 // 設定的欄位仍然只有來源、方法、標頭三項 (沒有 MaxAge、ExposeHeaders、AllowCredentials 等)，
-// 兩個 Python 路由 (POST /api/photos 與 POST /api/whatsNew) 仍然在正式環境建立。
+// Python 路由 (POST /api/photos) 仍然在正式環境建立。
 func TestAPIGatewayProductionCorsKeepsPythonRoutes(t *testing.T) {
 	const what = "正式 API 的 CorsConfiguration"
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
@@ -552,10 +547,8 @@ func TestAPIGatewayProductionCorsKeepsPythonRoutes(t *testing.T) {
 	added := slices.DeleteFunc(slices.Clone(headers), func(header string) bool { return header == prodCorsContentType })
 	requireEqual(t, what+" 相較加入 AI 路由之前多允許的標頭", added, []string{prodCorsIdempotencyKey})
 
-	for _, rule := range []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute} {
-		if _, created := view.Active[rule.RouteID]; !created {
-			t.Errorf("正式環境應該仍然建立 Python 路由 %s", rule.RouteKey)
-		}
+	if _, created := view.Active[apiPhotosRoute.RouteID]; !created {
+		t.Errorf("正式環境應該仍然建立 Python 路由 %s", apiPhotosRoute.RouteKey)
 	}
 }
 
@@ -755,10 +748,8 @@ func TestAPIGatewayThrottlesOnlyTheAiRoute(t *testing.T) {
 		}
 	}
 	requireString(t, prodWhat+" 的 AI 路由鍵對到的路由", routeIDByKey[aiRouteKey], apiAgentRoute.RouteID)
-	for _, rule := range []apiRouteRule{apiPhotosRoute, apiWhatsNewRoute} {
-		if _, throttled := routeSettings[rule.RouteKey]; throttled {
-			t.Errorf("%s 不應該對 Python 路由 %s 設定節流：節流只限制 AI 路由", prodWhat, rule.RouteKey)
-		}
+	if _, throttled := routeSettings[apiPhotosRoute.RouteKey]; throttled {
+		t.Errorf("%s 不應該對 Python 路由 %s 設定節流：節流只限制 AI 路由", prodWhat, apiPhotosRoute.RouteKey)
 	}
 	if !slices.Contains(prodView.Active[apiStageID].DependsOn, apiAgentRoute.RouteID) {
 		t.Errorf("%s 的 DependsOn %q 應該含有 AI 路由 %s：路由先建立，stage 才能對它設定節流", prodWhat, prodView.Active[apiStageID].DependsOn, apiAgentRoute.RouteID)
@@ -1057,5 +1048,35 @@ func TestAPIGatewayRouteRemovedWithItsDefinition(t *testing.T) {
 				t.Errorf("資源 %s (類型 %s) 不屬於任何預期的路由，新增路由時請同步更新這個測試", logicalID, resourceType)
 			}
 		}
+	}
+}
+
+// spectra-scenario: backend-api-routes / Define no What's New route in the templates
+//
+// TestAPIGatewayHasNoWhatsNewRoute 確認 API 模板已經沒有 What's New 路由，以測試與正式兩份參數檔各求值一次：
+// 實際建立的每條路由，RouteKey 都不含 /api/whatsNew (不分大小寫)，而且至少有一條路由 (避免空轉就通過)；
+// 模板沒有宣告 HasWhatsNewRoute 條件，模板裡的任何文字 (資源名稱、路由鍵、呼叫權限的來源等，不含 YAML 註解) 也都不含 whatsnew。
+// 這樣日後有人把這條路由加回模板時，CI 會失敗。
+func TestAPIGatewayHasNoWhatsNewRoute(t *testing.T) {
+	for _, stack := range apiGatewayStacks {
+		t.Run(stack, func(t *testing.T) {
+			view := loadAPIGateway(t, stack, nil)
+			requireNoWhatsNewInTemplate(t, view)
+
+			routeCount := 0
+			for _, logicalID := range slices.Sorted(maps.Keys(view.Active)) {
+				if view.Active[logicalID].Type != routeResourceType {
+					continue
+				}
+				routeCount++
+				routeKey, _ := view.properties(t, logicalID)["RouteKey"].(string)
+				if strings.Contains(strings.ToLower(routeKey), "/api/"+retiredWhatsNewWord) {
+					t.Errorf("%s：路由 %s 的 RouteKey %q 含有已移除的 /api/whatsNew", stack, logicalID, routeKey)
+				}
+			}
+			if routeCount == 0 {
+				t.Errorf("%s：模板應該建立路由，實際一條都沒有", stack)
+			}
+		})
 	}
 }
