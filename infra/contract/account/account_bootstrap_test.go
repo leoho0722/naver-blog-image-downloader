@@ -649,6 +649,9 @@ func deployCases(t *testing.T, b *bootstrap, env deployEnvironment) []accessCase
 			wantAllowed("刪除 "+env.stackPrefix+"-"+suffix+" 的變更集", "cloudformation:DeleteChangeSet", stack),
 			wantAllowed("查看 "+env.stackPrefix+"-"+suffix+" 的狀態", "cloudformation:DescribeStacks", stack),
 			wantAllowed("查看 "+env.stackPrefix+"-"+suffix+" 的事件", "cloudformation:DescribeStackEvents", stack),
+			// aws cloudformation deploy 更新既有 stack 前，會以 stack 名稱呼叫 GetTemplateSummary 讀取參數；
+			// 2026-12-03 第一次以 OIDC 部署時缺少這個權限而失敗，所以在這裡固定下來。
+			wantAllowed("讀取 "+env.stackPrefix+"-"+suffix+" 的模板摘要", "cloudformation:GetTemplateSummary", stack),
 			wantImplicitDeny("不經變更集直接更新 "+env.stackPrefix+"-"+suffix, "cloudformation:UpdateStack", stack),
 			wantImplicitDeny("不經變更集直接建立 "+env.stackPrefix+"-"+suffix, "cloudformation:CreateStack", stack),
 			wantImplicitDeny("關閉 "+env.stackPrefix+"-"+suffix+" 的 termination protection", "cloudformation:UpdateTerminationProtection", stack),
@@ -660,6 +663,7 @@ func deployCases(t *testing.T, b *bootstrap, env deployEnvironment) []accessCase
 		cases = append(cases,
 			wantImplicitDeny("執行 "+name+" 的變更集", "cloudformation:ExecuteChangeSet", stack),
 			wantImplicitDeny("查看 "+name+" 的狀態", "cloudformation:DescribeStacks", stack),
+			wantImplicitDeny("讀取 "+name+" 的模板摘要", "cloudformation:GetTemplateSummary", stack),
 			wantImplicitDeny("建立 "+name+" 的變更集 (帶自己環境的執行角色)", "cloudformation:CreateChangeSet", stack, "cloudformation:RoleArn", ownExecution),
 		)
 	}

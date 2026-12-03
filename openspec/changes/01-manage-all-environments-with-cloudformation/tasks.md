@@ -39,7 +39,7 @@
 
 ## 6. 合併與驗收
 
-- [ ] 6.1 [after: 4.3, 5.1, 5.4, 5.5, 5.6] 依「合併時序」合併本變更。主對話在使用者同意後 push 分支並開 PR，確認 Backend CI（含模板檢查）、Backend Go CI、`infra-ci.yml` 與 Web CI（因 Web 版號變更而觸發）通過；合併由使用者執行或在使用者同意後執行。完成後：PR 已合併到 `main`，凍結 bump 後端版號的合併解除。
+- [x] 6.1 [after: 4.3, 5.1, 5.4, 5.5, 5.6] 依「合併時序」合併本變更。主對話在使用者同意後 push 分支並開 PR，確認 Backend CI（含模板檢查）、Backend Go CI、`infra-ci.yml` 與 Web CI（因 Web 版號變更而觸發）通過；合併由使用者執行或在使用者同意後執行。完成後：PR 已合併到 `main`，凍結 bump 後端版號的合併解除。
 - [ ] 6.2 [after: 6.1] 主對話驗收部署流程並停用長期金鑰。確認 Backend CD 的三個 job 依來源條件執行、以 OIDC 取得正式部署角色、以 `1.6.1-<commit>` 映像 digest 與參數檔更新兩個正式 stack 並在該 commit 建立 `backend-v1.6.1` tag 與 Release，正式函式設定為模板值，正式 API 的提交、狀態查詢、打包與 `/api/whatsNew` 成功，部署 job 的 log 沒有執行套件安裝或該 commit 的腳本；確認 Web CD 通過來源檢查並建立 `web-v1.7.1` tag 與 Release；從 `main` 觸發測試部署 workflow 並以一個功能分支作為輸入，確認測試 stack 更新且摘要不含 API ID 與網址；以 `gh workflow run deploy-test.yml --ref <功能分支>` 確認部署 job 被 GitHub 擋下；在功能分支上以暫時加入、push 觸發且宣告 `production` environment 的 workflow 確認被擋下，驗收後刪除該 workflow 與分支。之後向使用者說明將停用的 CI access key、將刪除的 repository secrets（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_LAMBDA_FUNCTION_NAME`、`S3_BUCKET_NAME`、`AWS_ECR_REPOSITORY_URI`、`AWS_REGION`）與 `naver-prod-deployer` 的金鑰，取得同意後執行。完成後：`aws iam list-access-keys` 顯示兩組金鑰為 `Inactive`；`gh secret list` 不含上述名稱；`git grep -n -E 'AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY' -- .github/workflows` 沒有結果。結果寫回驗收紀錄。
   - spectra-exclude: infrastructure-environments / Block production deployments from a feature branch | 由 GitHub environment 的部署分支規則執行，單元測試無法模擬；以 6.2 的負向驗收紀錄為證據
   - spectra-exclude: infrastructure-environments / Block a test deployment started from a feature branch | 由 GitHub environment 的部署分支規則執行，單元測試無法模擬；以 6.2 的負向驗收紀錄為證據
@@ -258,3 +258,19 @@
 - 查證：`apps/backend/Dockerfile` 只 `COPY requirements.txt` 與 `src/`，`.env` 不會進入映像層；在本機啟動 3.1 推送到測試 ECR 的 Python 映像檢查，映像中沒有任何 `.env` 檔，也沒有含 `AWS_SECRET_ACCESS_KEY` 字樣的檔案（只列出檔名與數量，沒有印出內容）。不過程式目錄混進了本機的 `.DS_Store` 與 `__pycache__`，表示 build context 沒有任何過濾。
 - 修正：新增白名單式的 `apps/backend/.dockerignore`（先排除 `*`，再只放行 `Dockerfile`、`requirements.txt`、`src/`，並排除 `__pycache__`、`*.pyc`、`.DS_Store`），本機與 CI 的建置都適用。以本機現有映像為基底建一次只複製 build context 的檢查映像：送入的只有 `src/` 的 14 個 `.py` 檔（與本機相同）及兩個建置檔案，沒有 `.env`、`__pycache__`、`.DS_Store`。新增後端單元測試 `tests/test_dockerignore.py`，確認第一條規則是 `*`、放行的項目只有這三個、沒有任何規則放行 `.env`。`infra/README.md` 的本機建置指令旁補上說明。
 - 驗證：後端 `python -m unittest discover -s tests` 41 個測試通過，`ruff check` 與 `ruff format --check` 通過；`spectra validate` 通過。這輪沒有更新任何 AWS 資源。
+
+### PR #40 第八輪審查與 6.1 合併（2026-12-03）
+
+- 推送 `1c33a93` 後 CI 全部通過；第八輪 LKAIKit 審查針對 `1c33a93`，結論為 🟢「沒有擋合併的問題」，沒有未解決的留言，11 項檢查全部通過。PR #40 歷經八輪審查，處理過程記錄在前面各輪的段落中。
+- 使用者同意後以 squash 合併 PR #40，`main` 上的 commit 為 `95e8f60`，後端版號凍結解除。`main` 上的 Backend CI、Backend Go CI、Infra CI、Web CI 與 Deploy Pages 都成功，Web CD 建立了 `web-v1.7.1`。
+- Backend CD 第一次以 OIDC 部署時失敗：build 成功並以 `1.6.1-<commit>` 推送映像到正式 ECR，但 `Update production photo resources stack` 執行 `aws cloudformation deploy` 時，`naver-deploy-prod` 缺少 `cloudformation:GetTemplateSummary`（更新既有 stack 前，以 stack 名稱讀取參數用），在建立 change set 之前就被拒絕。stack 沒有任何變更，也沒有建立 tag。2.5 的紀錄已把「部署角色沒給 `GetTemplateSummary`」列為待實測的假設。
+- 修正（分支 `fix/deploy-role-get-template-summary`）：以政策模擬檢查 `aws cloudformation deploy` 用到的動作，只缺 `GetTemplateSummary`（`ValidateTemplate`、`ListChangeSets` 也沒有授權，但用不到）。在 `UseProdStackChangeSets`、`UseTestStackChangeSets` 加入這個動作，範圍維持只限各自環境的 stack；`infra/contract/account` 新增自己環境允許、其他 stack 拒絕的案例，把動作拿掉時有 8 個案例失敗。帳戶 stack 的 change set 只修改兩個部署角色的 `Policies`（`Replacement: False`），使用者同意後執行，`UPDATE_COMPLETE`。
+- 只重跑 Backend CD 失敗的 job（第 2 次嘗試）：部署與 release 都成功，建立 `backend-v1.6.1` 的 tag 與 Release。驗收：
+  - 正式函式的映像 digest 等於 CD 推送的 digest，記憶體 2048 MB、逾時 120 秒，環境變數只有 `DEBUG_MODE` 與 `S3_BUCKET_NAME`。
+  - 兩個正式 stack 都是 `UPDATE_COMPLETE`、termination protection 為 true，漂移偵測 `IN_SYNC`。
+  - 經正式 API 以 Python 模式提交 1.3 的桌面版文章，回傳 202，狀態 completed、23 張，打包的 ZIP 有 23 個檔案；`/api/whatsNew` 回傳 200。
+- 6.2 待辦：
+  - 從 `main` 觸發 Deploy Test，確認測試 stack 更新，並確認 change set 只修改兩個受管政策的寫法。
+  - 負向檢查：從功能分支觸發 Deploy Test、功能分支上宣告 `production` 的 workflow，兩者都應被擋下。
+  - 確認 Backend CD 的 deploy job log 沒有執行套件安裝。
+  - 使用者同意後，停用舊的 CI access key 與 `naver-prod-deployer` 的金鑰，並刪除舊的 repository secrets。
