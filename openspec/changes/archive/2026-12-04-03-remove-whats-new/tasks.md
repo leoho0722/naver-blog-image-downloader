@@ -16,15 +16,15 @@
 
 ## 3. 合併與部署驗收
 
-- [ ] 3.1 [after: 2.4] 主對話依「合併前預覽正式 stack 的變更清單」預覽變更後開 PR。向使用者說明後暫時啟用 `naver-prod-deployer`，以分支上的模板、正式參數檔、`--role-arn` 指定的正式執行角色與正式函式目前的映像 digest，對 `prod-photo-resources` 與 `prod-api-gateway` 各建立一份不執行的 change set，向使用者逐項說明：預期只刪除 What's New 路由與其專屬整合、呼叫權限，並更新 Python 受管政策，沒有任何 `Replacement`；結果不符就停下並修正。說明完畢後刪除兩份 change set，取得使用者同意後 push 分支並開 PR。完成後：Backend CI（含模板檢查）、`infra-ci.yml` 與 Backend Go CI 通過；change set 的摘要（不含識別值）寫進驗收紀錄；PR 由使用者合併，或在使用者同意後合併。
-- [ ] 3.2 [after: 3.1] 主對話驗收正式部署。確認 Backend CD 以 `2.0.0` 映像更新兩個正式 stack，並在合併 commit 建立 `backend-v2.0.0` tag 與 Release；正式 API 的路由列表不含 `/api/whatsNew`；對正式 API 送 `POST /api/whatsNew` 得到 404；經同一網址提交文章、查詢狀態、打包照片與查詢打包狀態都成功；兩個正式 stack 的漂移偵測為 `IN_SYNC`。完成後：上述結果（不含識別值）寫進驗收紀錄。若 `/api/photos` 驗收失敗，依 design 的 Migration Plan 回滾，並回報原因。 補充（2026-12-04）：Backend CD 由共用的 `deploy-backend-component.yml` 部署；模板的變更也會觸發 Backend Go CI，Go 的 `1.0.1` 已發布，所以 Backend Go CD 應略過並輸出 notice，確認它沒有失敗。
+- [x] 3.1 [after: 2.4] 主對話依「合併前預覽正式 stack 的變更清單」預覽變更後開 PR。向使用者說明後暫時啟用 `naver-prod-deployer`，以分支上的模板、正式參數檔、`--role-arn` 指定的正式執行角色與正式函式目前的映像 digest，對 `prod-photo-resources` 與 `prod-api-gateway` 各建立一份不執行的 change set，向使用者逐項說明：預期只刪除 What's New 路由與其專屬整合、呼叫權限，並更新 Python 受管政策，沒有任何 `Replacement`；結果不符就停下並修正。說明完畢後刪除兩份 change set，取得使用者同意後 push 分支並開 PR。完成後：Backend CI（含模板檢查）、`infra-ci.yml` 與 Backend Go CI 通過；change set 的摘要（不含識別值）寫進驗收紀錄；PR 由使用者合併，或在使用者同意後合併。
+- [x] 3.2 [after: 3.1] 主對話驗收正式部署。確認 Backend CD 以 `2.0.0` 映像更新兩個正式 stack，並在合併 commit 建立 `backend-v2.0.0` tag 與 Release；正式 API 的路由列表不含 `/api/whatsNew`；對正式 API 送 `POST /api/whatsNew` 得到 404；經同一網址提交文章、查詢狀態、打包照片與查詢打包狀態都成功；兩個正式 stack 的漂移偵測為 `IN_SYNC`。完成後：上述結果（不含識別值）寫進驗收紀錄。若 `/api/photos` 驗收失敗，依 design 的 Migration Plan 回滾，並回報原因。 補充（2026-12-04）：Backend CD 由共用的 `deploy-backend-component.yml` 部署；模板的變更也會觸發 Backend Go CI，Go 的 `1.0.1` 已發布，所以 Backend Go CD 應略過並輸出 notice，確認它沒有失敗。
   - spectra-exclude: backend-api-routes / Reject a What's New request at the production API | 需要實際部署到正式環境才能觀察；以 3.2 的驗收紀錄為證據
 
 ## 4. 清除正式資料並收回權限
 
-- [ ] 4.1 [after: 3.2] 主對話依「正式資料先備份到 repo 外再刪除」清除 `whatsnew/` 物件。以 `naver-prod-deployer` 用 `aws s3 sync` 把正式 bucket 的 `whatsnew/` 下載到 repo 外的目錄，向使用者列出物件數量與備份位置；取得同意後以 `aws s3 rm --recursive` 刪除。正式 bucket 開啟版本控制（01 的盤點），所以另外以 `list-object-versions --prefix whatsnew/` 列出舊版本與刪除標記的數量，取得同意後一併刪除（需要 01 的 5.1 加入的 `s3:ListBucketVersions` 與 `s3:DeleteObjectVersion`）。權限不足時停下並向使用者說明，不改用其他身分自行執行。再以 `naver-test-deployer` 檢查測試 bucket 的 `whatsnew/`，有物件時走同一流程。完成後：兩個 bucket 以 `aws s3api list-objects-v2 --prefix whatsnew/` 列出的 `KeyCount` 為 0，正式 bucket 的 `list-object-versions --prefix whatsnew/` 沒有任何版本或刪除標記；物件數量與備份位置的說明（不含識別值）寫進驗收紀錄。
+- [x] 4.1 [after: 3.2] 主對話依「正式資料先備份到 repo 外再刪除」清除 `whatsnew/` 物件。以 `naver-prod-deployer` 用 `aws s3 sync` 把正式 bucket 的 `whatsnew/` 下載到 repo 外的目錄，向使用者列出物件數量與備份位置；取得同意後以 `aws s3 rm --recursive` 刪除。正式 bucket 開啟版本控制（01 的盤點），所以另外以 `list-object-versions --prefix whatsnew/` 列出舊版本與刪除標記的數量，取得同意後一併刪除（需要 01 的 5.1 加入的 `s3:ListBucketVersions` 與 `s3:DeleteObjectVersion`）。權限不足時停下並向使用者說明，不改用其他身分自行執行。再以 `naver-test-deployer` 檢查測試 bucket 的 `whatsnew/`，有物件時走同一流程。完成後：兩個 bucket 以 `aws s3api list-objects-v2 --prefix whatsnew/` 列出的 `KeyCount` 為 0，正式 bucket 的 `list-object-versions --prefix whatsnew/` 沒有任何版本或刪除標記；物件數量與備份位置的說明（不含識別值）寫進驗收紀錄。
   - spectra-exclude: backend-api-routes / Remove the retired data | 刪除正式資料是一次性的營運操作；以 4.1 的驗收紀錄為證據
-- [ ] 4.2 [after: 4.1] 主對話依「部署、刪除資料、收回權限的順序」收回 `whatsnew/` 權限。向使用者說明將以 root 為 `NaverProdDeployerPolicy` 以 02 的 v3 為基礎、只移除 `whatsnew/` 相關 statement（02 加入的正式 Go repository、正式 secret 與緊急止血權限保留），建立不含任何 `whatsnew/` 權限（含 `s3:ListBucketVersions` 與 `s3:DeleteObjectVersion`）的新預設版本（已有 5 個版本時先刪除最舊的非預設版本），取得同意後執行；若 `NaverTestDeployerPolicy` 也含 `whatsnew/` 權限，一併說明並移除。最後停用 `naver-prod-deployer` 的 access key。完成後：以 `aws iam simulate-principal-policy` 對 `naver-prod-deployer` 評估 `whatsnew/` 底下物件的 `s3:GetObject` 與 `s3:PutObject`，兩者都是 `implicitDeny`；`aws iam list-access-keys --user-name naver-prod-deployer` 顯示金鑰為 `Inactive`；結果寫進驗收紀錄。
+- [x] 4.2 [after: 4.1] 主對話依「部署、刪除資料、收回權限的順序」收回 `whatsnew/` 權限。向使用者說明將以 root 為 `NaverProdDeployerPolicy` 以 02 的 v3 為基礎、只移除 `whatsnew/` 相關 statement（02 加入的正式 Go repository、正式 secret 與緊急止血權限保留），建立不含任何 `whatsnew/` 權限（含 `s3:ListBucketVersions` 與 `s3:DeleteObjectVersion`）的新預設版本（已有 5 個版本時先刪除最舊的非預設版本），取得同意後執行；若 `NaverTestDeployerPolicy` 也含 `whatsnew/` 權限，一併說明並移除。最後停用 `naver-prod-deployer` 的 access key。完成後：以 `aws iam simulate-principal-policy` 對 `naver-prod-deployer` 評估 `whatsnew/` 底下物件的 `s3:GetObject` 與 `s3:PutObject`，兩者都是 `implicitDeny`；`aws iam list-access-keys --user-name naver-prod-deployer` 顯示金鑰為 `Inactive`；結果寫進驗收紀錄。
   - spectra-exclude: backend-api-routes / Revoke operator access to the retired prefix | 權限政策由 root 在 AWS 上修改、不在 repo 內；以 4.2 的政策模擬紀錄為證據
 
 ### 依 01、02 的最終狀態更新（2026-12-04，第二階段開始時）
@@ -89,3 +89,24 @@
 
 - `/spectra-verify`（比對起點 `ed849c2`）：程式、模板、測試與文件都符合規格與設計；3.1～4.2 尚未完成屬預期。建議採納：需求「Project identities cannot access retired What's New data」原本寫「不得授予該前綴的存取」，但測試環境的 Python 有整個測試 bucket 的 `s3:ListBucket`（01 的設計），字面上也涵蓋 `whatsnew/`；改為「不得授予該前綴下物件的讀寫，或限定於該前綴的列舉權限」，與情境實際檢查的範圍一致，審查譯本同步更新。
 - `/spectra-review`（`--base ed849c2`，Spectra 記錄的 13 個檔案）：沒有發現問題。第一階段兩個 commit 的 Python 變更不在 Spectra 的記錄範圍內，由主對話另外檢視 diff：只移除兩個套件對 What's New 模組的匯入、`api.http` 的 What's New 請求範例，以及刪除 What's New 專用的檔案，沒有問題。
+- PR #48：CI 全部通過，LKAIKit 審查為 🟢、沒有留言；使用者授權「CI 與 LKAIKit 都通過就代為合併」，squash 合併為 `76e4272`。
+
+### 3.2 正式部署驗收（2026-12-04）
+
+- 合併後 Backend CI、Backend Go CI、Infra CI 成功。Backend CD 推送 `2.0.0-76e42725da64`，`prod-photo-resources` 與 `prod-api-gateway` 都更新成功，建立 `backend-v2.0.0` 與 Release；正式 Python 函式的映像 digest 與推送的 digest 相同，`LastUpdateStatus` 為 `Successful`。Backend Go CD 的 build 成功、deploy 與 release 略過，notice 逐一列出 `apps/backend-go`、`infra/ai-parser.yaml`、`infra/params/prod-ai-parser.json` 自 `backend-go-v1.0.1` 以來都沒有變更。
+- 正式 API 的路由只剩 `POST /api/photos` 與 `POST /api/photos/agent`；`POST /api/whatsNew` 回 404。
+- 以桌面版測試文章對正式 API 跑 Python 模式：提交 202、狀態 completed、23 張照片，打包並下載的 ZIP 為 23 個檔案。
+- 漂移偵測：`prod-photo-resources` 與 `prod-api-gateway` 都是 `IN_SYNC`。
+
+### 4.1 備份並清除 whatsnew/ 物件（2026-12-04）
+
+- 以 `naver-prod-deployer` 唯讀列出正式 bucket 的 `whatsnew/`：14 個現行物件（12 個 JSON：1.4.0、1.4.2、1.5.0 各四個語系；另 2 個資料夾標記），共 459,668 位元組；版本控制另有 13 個舊版本與 5 個刪除標記。
+- 使用者同意後以 `aws s3 sync` 把現行物件備份到 repo 外的使用者家目錄（`~/naver-blog-whatsnew-backup-2026-12-04/whatsnew/`；舊版本不備份），核對備份為 12 個檔案、459,668 位元組，與 S3 相符後，以 `delete-objects` 逐一指定 `VersionId` 永久刪除 27 個版本與 5 個刪除標記（共 32 個），沒有錯誤。
+- 結果：正式 bucket `list-objects-v2 --prefix whatsnew/ --no-paginate` 的 `KeyCount` 為 0，`list-object-versions --prefix whatsnew/` 沒有任何版本或刪除標記。以 `naver-test-deployer` 檢查測試 bucket 的 `whatsnew/`：`KeyCount` 為 0，沒有版本或刪除標記。
+
+### 4.2 收回 whatsnew/ 權限並停用金鑰（2026-12-04）
+
+- 確認 AWS 上 `NaverProdDeployerPolicy` 的預設版本為 v3（版本數 3），內容與 02 記錄的 v3 相同；含 `whatsnew` 的只有 `WhatsNewObjects`（`s3:GetObject`、`PutObject`、`DeleteObject`、`DeleteObjectVersion`）與 `WhatsNewList`（`s3:ListBucket`、`ListBucketVersions`，限定 `whatsnew/*` 前綴）。`NaverTestDeployerPolicy`（v3）沒有任何 `whatsnew` 權限，不需要修改。
+- 使用者同意後以 `--profile naver-root` 建立 v4 並設為預設：v3 移除上述兩段 statement（15 段變 13 段），02 加入的權限都保留；版本數為 4。
+- 政策模擬 9 項全部符合：`whatsnew/` 物件的 `s3:GetObject`、`s3:PutObject`、`s3:DeleteObjectVersion` 與 `s3:prefix` 為 `whatsnew/` 的 `s3:ListBucket` 都是 `implicitDeny`；正式 stack 的 `CreateChangeSet`、推送正式 Go 映像、正式 secret 的 `DescribeSecret`、`prod-ai-parser-*` 的保留並行數與正式 stage 的 `apigateway:PATCH` 仍是 `allowed`。
+- 停用 `naver-prod-deployer` 的金鑰，`list-access-keys` 顯示 `Inactive`。
