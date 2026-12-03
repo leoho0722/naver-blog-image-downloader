@@ -101,7 +101,7 @@ function getUrlInput() {
   return screen.getByRole("textbox");
 }
 
-// 取得 LeoKit 的「使用 AI 解析」開關（只有旗標開啟時才有）
+// 取得 LeoKit 的「使用 AI 解析」開關（每個建置都有）
 function getLeoKitToggle(name = "使用 AI 解析") {
   return screen.getByRole("switch", { name });
 }
@@ -164,7 +164,6 @@ async function submitAndPollOnce(
 
 describe("BlogInputForm 無障礙", () => {
   beforeEach(() => {
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "false");
     mockI18n.locale = "zh-TW";
     useBlogInputStore.getState().reset();
   });
@@ -193,11 +192,12 @@ describe("BlogInputForm 無障礙", () => {
   });
 
   // spectra-scenario: web-blog-input / Use LeoKit controls in every deployment
-  it("旗標關閉時不顯示 AI 開關", () => {
+  // spectra-scenario: web-blog-input / Show the AI switch without a build setting
+  it("每個建置都顯示 AI 開關，預設為關閉", () => {
     render(<BlogInputForm />);
 
     expect(getUrlInput()).toBeInTheDocument();
-    expect(screen.queryByRole("switch")).toBeNull();
+    expect(getLeoKitToggle()).toHaveAttribute("aria-checked", "false");
   });
 
   // spectra-scenario: web-blog-input / App validation replaces the native bubble
@@ -253,15 +253,15 @@ describe("BlogInputForm 無障礙", () => {
   );
 });
 
-describe("LeoKit 網址輸入區塊（旗標關閉）", () => {
+describe("LeoKit 網址輸入區塊（開關維持預設）", () => {
   beforeEach(() => {
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "false");
     mockI18n.locale = "zh-TW";
     useBlogInputStore.getState().reset();
   });
 
   // spectra-scenario: web-blog-input / Use LeoKit controls in every deployment
-  it("旗標關閉時以 LeoKit 呈現輸入框與兩個按鈕，沒有 AI 開關，送出走 Python 路徑", async () => {
+  // spectra-scenario: web-blog-input / Show the AI switch without a build setting
+  it("以 LeoKit 呈現輸入框、兩個按鈕與預設關閉的 AI 開關，開關維持預設時送出走 Python 路徑", async () => {
     const user = userEvent.setup();
     const requests: { path: string; body: Record<string, unknown> }[] = [];
     const fetchMock = vi.fn(
@@ -288,22 +288,29 @@ describe("LeoKit 網址輸入區塊（旗標關閉）", () => {
     expect(input).toHaveClass("lk-input");
     expect(input.closest(".lk-field")).not.toBeNull();
 
-    // 兩個按鈕都是 LeoKit 的 Button，畫面上也沒有其他按鈕
+    // 兩個按鈕都是 LeoKit 的 Button；除了開關之外，畫面上也沒有其他按鈕
+    // （開關雖然也是 <button>，但角色是 switch，不算一般按鈕）
     const paste = screen.getByRole("button", { name: "blogInputPaste" });
     const fetchButton = screen.getByRole("button", {
       name: "blogInputFetchButton",
     });
     expect(paste).toHaveClass("lk-btn");
     expect(fetchButton).toHaveClass("lk-btn");
-    expect(container.querySelectorAll(".lk-btn")).toHaveLength(2);
-    expect(container.querySelectorAll("button")).toHaveLength(2);
+    const buttons = Array.from(container.querySelectorAll("button"));
+    const plainButtons = buttons.filter(
+      (button) => button.getAttribute("role") !== "switch",
+    );
+    expect(plainButtons).toEqual([paste, fetchButton]);
 
-    // 「擷取圖片」是表單裡的送出按鈕，「貼上」不會送出表單；旗標關閉時沒有 AI 開關
+    // 「擷取圖片」是表單裡的送出按鈕，「貼上」不會送出表單；
+    // AI 開關也在表單裡，預設是關閉的
     const form = container.querySelector("form");
     expect(fetchButton.closest("form")).toBe(form);
     expect(fetchButton).toHaveAttribute("type", "submit");
     expect(paste).toHaveAttribute("type", "button");
-    expect(screen.queryByRole("switch")).toBeNull();
+    const toggle = getLeoKitToggle();
+    expect(toggle.closest("form")).toBe(form);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
 
     // 在 LeoKit 輸入框打字後按「擷取圖片」，表單送出並走 Python 解析的路徑
     await user.type(input, ARTICLE_URL);
@@ -445,9 +452,8 @@ describe("LeoKit 網址輸入區塊（旗標關閉）", () => {
   });
 });
 
-describe("LeoKit AI 開關控制項（旗標開啟）", () => {
+describe("LeoKit AI 開關控制項", () => {
   beforeEach(() => {
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
     mockI18n.locale = "zh-TW";
     useBlogInputStore.getState().reset();
   });
@@ -618,10 +624,9 @@ describe("LeoKit AI 開關控制項（旗標開啟）", () => {
   });
 });
 
-describe("正式網站開放 AI 開關（旗標開啟）", () => {
+describe("正式網站開放 AI 開關", () => {
   beforeEach(() => {
-    // 正式網站由 Deploy Pages 建置，建置時旗標設為 "true"
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
+    // 正式網站與其他建置一樣，開關不靠任何建置設定，使用者不動它就走 Python 路徑
     mockI18n.locale = "zh-TW";
     useBlogInputStore.getState().reset();
   });
@@ -709,9 +714,36 @@ describe("正式網站開放 AI 開關（旗標開啟）", () => {
   });
 });
 
+describe("沒有任何 AI 建置設定的建置", () => {
+  beforeEach(() => {
+    // 只設定網站一定要有的 API 位置與階段，除此之外沒有任何與 AI 解析有關的建置設定
+    vi.stubEnv("VITE_API_BASE_URL", "https://test.example.com");
+    vi.stubEnv("VITE_API_STAGE", "stage");
+    mockI18n.locale = "zh-TW";
+  });
+
+  // spectra-scenario: web-blog-input / Show the AI switch without a build setting
+  it("只設定 VITE_API_BASE_URL 與 VITE_API_STAGE 時，表單仍在網址輸入框下方顯示預設關閉的 AI 開關", async () => {
+    // 清掉已載入的模組，讓表單與它用到的設定檔以上面兩個設定重新載入
+    vi.resetModules();
+    const { default: FreshBlogInputForm } =
+      await import("../../../components/blog-input/BlogInputForm");
+
+    render(<FreshBlogInputForm />);
+
+    // 開關存在、有正確的名稱，而且預設是未勾選
+    const toggle = getLeoKitToggle();
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    // 開關在網址輸入框之後，畫面上位於輸入框下方
+    expect(
+      getUrlInput().compareDocumentPosition(toggle) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+});
+
 describe("BlogInputForm 錯誤訊息套用多語系", () => {
   beforeEach(() => {
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "false");
     // 英文語系，且 labels 沒列出的鍵改讀 en.json 的真實英文翻譯
     mockI18n.locale = "en";
     mockI18n.useRealEnglishMessages = true;

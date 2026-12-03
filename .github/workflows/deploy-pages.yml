@@ -58,9 +58,6 @@ jobs:
           VITE_BASE_PATH: /naver-blog-image-downloader/
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
           VITE_API_STAGE: ${{ secrets.VITE_API_STAGE }}
-          # 正式網站顯示「使用 AI 解析」開關（預設關閉）。旗標寫在 workflow 而不是 repository 變數，
-          # 開關狀態才能在 PR 審查；代價是要隱藏開關得發一次 Web patch 版
-          VITE_ENABLE_AI_PHOTO_PARSER: 'true'
         run: pnpm build
 
       - name: Assemble Pages artifact

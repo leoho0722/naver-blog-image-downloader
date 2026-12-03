@@ -8,7 +8,6 @@ import {
 import { useTranslation } from "react-i18next";
 
 import LeoKitBlogControls from "./LeoKitBlogControls";
-import { isAiPhotoParserEnabled } from "../../lib/config/api";
 import { useColorScheme } from "../../lib/hooks/use-color-scheme";
 import { isValid } from "../../lib/services/url-validator";
 import { useBlogInputStore } from "../../lib/stores/use-blog-input-store";
@@ -18,18 +17,18 @@ export default function BlogInputForm() {
   const { blogUrl, setUrl, fetchPhotos, fetchPhase, error } =
     useBlogInputStore();
   const [isDragOver, setIsDragOver] = useState(false);
+  // 使用者是否打開「使用 AI 解析」開關；每個建置都有這個開關、預設關閉，
+  // 送出時走 Python 還是 AI 解析的路徑，只依這個選擇決定
   const [aiPhotoParserEnabled, setAiPhotoParserEnabled] = useState(false);
   const isLoading = fetchPhase === "submitting" || fetchPhase === "processing";
   const inputId = useId();
   const errorId = useId();
   const { resolvedScheme } = useColorScheme();
-  // 只有建置旗標開啟（測試部署）時才有「使用 AI 解析」開關；送出時是否走 AI 解析也以這個為準
-  const aiPhotoParserAvailable = isAiPhotoParserEnabled();
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!isLoading) {
-      void fetchPhotos(aiPhotoParserAvailable && aiPhotoParserEnabled);
+      void fetchPhotos(aiPhotoParserEnabled);
     }
   };
 
@@ -103,7 +102,7 @@ export default function BlogInputForm() {
         <label htmlFor={inputId} className="sr-only">
           {t("blogInputUrlLabel")}
         </label>
-        {/* 輸入框、「貼上」、「擷取圖片」與（旗標開啟時的）AI 開關都是 LeoKit 元件；
+        {/* 輸入框、「貼上」、「擷取圖片」與「使用 AI 解析」開關都是 LeoKit 元件；
             這個區塊在 <form> 裡面，「擷取圖片」才能送出表單 */}
         <LeoKitBlogControls
           value={blogUrl}
@@ -120,7 +119,6 @@ export default function BlogInputForm() {
           fetchLabel={
             isLoading ? t("blogInputFetching") : t("blogInputFetchButton")
           }
-          aiPhotoParserAvailable={aiPhotoParserAvailable}
           aiPhotoParserLabel={t("blogInputAiPhotoParser")}
           aiPhotoParserEnabled={aiPhotoParserEnabled}
           onAiPhotoParserChange={setAiPhotoParserEnabled}

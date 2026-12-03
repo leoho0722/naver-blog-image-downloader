@@ -223,7 +223,6 @@ describe("apiPost", () => {
 
   // spectra-scenario: web-blog-input / Display the server's error message
   it("shows the server error string in the form state instead of the raw JSON text", async () => {
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
     vi.spyOn(crypto, "randomUUID").mockReturnValue(
       "00000000-0000-4000-8000-000000000004",
     );
@@ -584,7 +583,6 @@ describe("apiPost", () => {
   // spectra-scenario: web-blog-input / Change the extraction route for the next submission
   it("uses each selected extraction route and polls with that response's job ID", async () => {
     vi.useFakeTimers();
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
     vi.spyOn(crypto, "randomUUID").mockReturnValue(
       "00000000-0000-4000-8000-000000000003",
     );
@@ -655,8 +653,7 @@ describe("apiPost", () => {
   // spectra-scenario: web-blog-input / Use production photo extraction / Production submission uses the Python route
   it("sends the Python request shape in production when the AI switch is left off", async () => {
     vi.useFakeTimers();
-    // 正式網站的建置旗標是開啟的；使用者沒開開關，表單就以 fetchPhotos(false) 送出
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
+    // 正式網站和其他建置一樣沒有任何 AI 建置設定；使用者沒開開關，表單就以 fetchPhotos(false) 送出
     const randomUuidSpy = vi.spyOn(crypto, "randomUUID");
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
@@ -696,7 +693,6 @@ describe("apiPost", () => {
   // spectra-scenario: web-blog-input / Use AI extraction in production
   it("sends the production AI route with a new key and polls the returned job ID through the Python status route", async () => {
     vi.useFakeTimers();
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
     const key = "00000000-0000-4000-8000-000000000012";
     vi.spyOn(crypto, "randomUUID").mockReturnValue(key);
     const fetchSpy = vi
@@ -739,10 +735,11 @@ describe("apiPost", () => {
     expect(useBlogInputStore.getState().jobId).toBe("production-ai-job");
   });
 
-  // 沒有開啟旗標的建置（本機開發或旗標被移除）沒有開關，即使收到 AI 解析的要求，也一律走 Python 路徑
-  it("keeps the Python request shape when the AI flag is absent", async () => {
+  // 沒有指定解析路徑（fetchPhotos 不帶參數）時，store 預設走 Python 路徑；
+  // 沒有任何建置設定會把預設改成 AI 路徑，只有使用者開啟開關（fetchPhotos(true)）才會走 AI 路徑
+  // spectra-scenario: web-blog-input / Use production photo extraction
+  it("uses the Python request shape when fetchPhotos is called without a route choice", async () => {
     vi.useFakeTimers();
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", undefined);
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(
@@ -758,7 +755,7 @@ describe("apiPost", () => {
       );
 
     useBlogInputStore.getState().setUrl("https://blog.naver.com/user/12345");
-    const submission = useBlogInputStore.getState().fetchPhotos(true);
+    const submission = useBlogInputStore.getState().fetchPhotos();
     await vi.advanceTimersByTimeAsync(3000);
     await submission;
 
@@ -801,7 +798,6 @@ describe("apiPost", () => {
   // spectra-scenario: web-blog-input / Show an error for a server crash
   it("shows a server error and never polls a job status after a 500 crash response", async () => {
     vi.useFakeTimers();
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
     vi.spyOn(crypto, "randomUUID").mockReturnValue(
       "00000000-0000-4000-8000-000000000005",
     );
@@ -937,7 +933,6 @@ describe("apiPost", () => {
   // spectra-scenario: web-blog-input / Fetch failure from server
   it("displays the failed task error carried by an HTTP 500 status response", async () => {
     vi.useFakeTimers();
-    vi.stubEnv("VITE_ENABLE_AI_PHOTO_PARSER", "true");
     vi.spyOn(crypto, "randomUUID").mockReturnValue(
       "00000000-0000-4000-8000-000000000010",
     );

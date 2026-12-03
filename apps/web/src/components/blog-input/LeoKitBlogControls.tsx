@@ -30,8 +30,6 @@ type LeoKitBlogControlsProps = {
   onPaste: () => void;
   // 「擷取圖片」按鈕目前該顯示的文字（請求進行中時是「擷取中」的文字）
   fetchLabel: string;
-  // 是否顯示「使用 AI 解析」開關；建置旗標沒開時為 false，整個開關不會建立
-  aiPhotoParserAvailable: boolean;
   // 「使用 AI 解析」開關的文字
   aiPhotoParserLabel: string;
   // 「使用 AI 解析」開關目前是否開啟
@@ -51,13 +49,13 @@ type MountedControls = {
   pasteButton: HTMLButtonElement;
   // 「擷取圖片」按鈕，type 為 submit，按下會送出外層表單
   fetchButton: HTMLButtonElement;
-  // 「使用 AI 解析」開關；建置旗標沒開時沒有建立，所以是 null
-  toggle: HTMLButtonElement | null;
+  // 「使用 AI 解析」開關，每個建置都會建立
+  toggle: HTMLButtonElement;
 };
 
 /**
  * 網址輸入區塊的 LeoKit 控制項：輸入框、「貼上」、「擷取圖片」，
- * 以及只在建置旗標開啟時才有的「使用 AI 解析」開關。
+ * 以及每個建置都有的「使用 AI 解析」開關。
  *
  * LeoKit 的元件是原生 DOM 元素，不是 React 元件，
  * 所以這裡用 effect 把它們放進容器，再在每次渲染後把最新的文字與狀態同步上去。
@@ -71,9 +69,8 @@ export default function LeoKitBlogControls(props: LeoKitBlogControlsProps) {
   // 永遠指向最新的 props，讓 LeoKit 元件的事件回呼不會拿到過期的函式
   const latestPropsRef = useRef(props);
   latestPropsRef.current = props;
-  // 開關有沒有存在是建置時就決定的事；它變了就要重建整組控制項，所以單獨拿出來當 effect 的依賴
-  const { aiPhotoParserAvailable } = props;
 
+  // 只在畫面掛上時建立一次整組控制項（含開關），卸載時清掉；之後的文字與狀態變化由下一個 effect 同步
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -109,16 +106,15 @@ export default function LeoKitBlogControls(props: LeoKitBlogControlsProps) {
       type: "submit",
       variant: "primary",
     });
-    const toggle = aiPhotoParserAvailable
-      ? Toggle({
-          checked: initialProps.aiPhotoParserEnabled,
-          class: "leokit-blog-controls__toggle",
-          disabled: initialProps.disabled,
-          label: initialProps.aiPhotoParserLabel,
-          onChange: (enabled) =>
-            latestPropsRef.current.onAiPhotoParserChange(enabled),
-        })
-      : null;
+    // 「使用 AI 解析」開關：預設關閉，使用者切換時通知外層，由外層決定送出走哪一條路徑
+    const toggle = Toggle({
+      checked: initialProps.aiPhotoParserEnabled,
+      class: "leokit-blog-controls__toggle",
+      disabled: initialProps.disabled,
+      label: initialProps.aiPhotoParserLabel,
+      onChange: (enabled) =>
+        latestPropsRef.current.onAiPhotoParserChange(enabled),
+    });
 
     mountedControlsRef.current = {
       field,
@@ -128,14 +124,13 @@ export default function LeoKitBlogControls(props: LeoKitBlogControlsProps) {
       toggle,
     };
     // 順序就是畫面上的順序：輸入框、「貼上」、「擷取圖片」同一列，開關在下一列
-    container.append(field, pasteButton, fetchButton);
-    if (toggle) container.append(toggle);
+    container.append(field, pasteButton, fetchButton, toggle);
 
     return () => {
       mountedControlsRef.current = null;
       container.replaceChildren();
     };
-  }, [aiPhotoParserAvailable]);
+  }, []);
 
   // 沒有依賴陣列：每次渲染後都把最新的 props 同步到已建立的 LeoKit 元件
   useLayoutEffect(() => {
@@ -180,12 +175,10 @@ export default function LeoKitBlogControls(props: LeoKitBlogControlsProps) {
     }
     fetchButton.disabled = current.disabled;
 
-    if (toggle) {
-      const toggleLabel = toggle.querySelector<HTMLElement>(".body");
-      if (toggleLabel) toggleLabel.textContent = current.aiPhotoParserLabel;
-      toggle.setAttribute("aria-checked", String(current.aiPhotoParserEnabled));
-      toggle.disabled = current.disabled;
-    }
+    const toggleLabel = toggle.querySelector<HTMLElement>(".body");
+    if (toggleLabel) toggleLabel.textContent = current.aiPhotoParserLabel;
+    toggle.setAttribute("aria-checked", String(current.aiPhotoParserEnabled));
+    toggle.disabled = current.disabled;
   });
 
   return (

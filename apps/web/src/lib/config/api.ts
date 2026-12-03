@@ -10,8 +10,3 @@ if (!STAGE) {
 }
 
 export const API_BASE_URL = `${BASE_URL}/${STAGE}`;
-
-/** 僅在明確啟用測試旗標時顯示並使用 AI 解析路徑。 */
-export function isAiPhotoParserEnabled(): boolean {
-  return import.meta.env.VITE_ENABLE_AI_PHOTO_PARSER === "true";
-}
