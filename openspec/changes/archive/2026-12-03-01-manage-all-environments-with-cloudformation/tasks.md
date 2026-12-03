@@ -40,7 +40,7 @@
 ## 6. 合併與驗收
 
 - [x] 6.1 [after: 4.3, 5.1, 5.4, 5.5, 5.6] 依「合併時序」合併本變更。主對話在使用者同意後 push 分支並開 PR，確認 Backend CI（含模板檢查）、Backend Go CI、`infra-ci.yml` 與 Web CI（因 Web 版號變更而觸發）通過；合併由使用者執行或在使用者同意後執行。完成後：PR 已合併到 `main`，凍結 bump 後端版號的合併解除。
-- [ ] 6.2 [after: 6.1] 主對話驗收部署流程並停用長期金鑰。確認 Backend CD 的三個 job 依來源條件執行、以 OIDC 取得正式部署角色、以 `1.6.1-<commit>` 映像 digest 與參數檔更新兩個正式 stack 並在該 commit 建立 `backend-v1.6.1` tag 與 Release，正式函式設定為模板值，正式 API 的提交、狀態查詢、打包與 `/api/whatsNew` 成功，部署 job 的 log 沒有執行套件安裝或該 commit 的腳本；確認 Web CD 通過來源檢查並建立 `web-v1.7.1` tag 與 Release；從 `main` 觸發測試部署 workflow 並以一個功能分支作為輸入，確認測試 stack 更新且摘要不含 API ID 與網址；以 `gh workflow run deploy-test.yml --ref <功能分支>` 確認部署 job 被 GitHub 擋下；在功能分支上以暫時加入、push 觸發且宣告 `production` environment 的 workflow 確認被擋下，驗收後刪除該 workflow 與分支。之後向使用者說明將停用的 CI access key、將刪除的 repository secrets（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_LAMBDA_FUNCTION_NAME`、`S3_BUCKET_NAME`、`AWS_ECR_REPOSITORY_URI`、`AWS_REGION`）與 `naver-prod-deployer` 的金鑰，取得同意後執行。完成後：`aws iam list-access-keys` 顯示兩組金鑰為 `Inactive`；`gh secret list` 不含上述名稱；`git grep -n -E 'AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY' -- .github/workflows` 沒有結果。結果寫回驗收紀錄。
+- [x] 6.2 [after: 6.1] 主對話驗收部署流程並停用長期金鑰。確認 Backend CD 的三個 job 依來源條件執行、以 OIDC 取得正式部署角色、以 `1.6.1-<commit>` 映像 digest 與參數檔更新兩個正式 stack 並在該 commit 建立 `backend-v1.6.1` tag 與 Release，正式函式設定為模板值，正式 API 的提交、狀態查詢、打包與 `/api/whatsNew` 成功，部署 job 的 log 沒有執行套件安裝或該 commit 的腳本；確認 Web CD 通過來源檢查並建立 `web-v1.7.1` tag 與 Release；從 `main` 觸發測試部署 workflow 並以一個功能分支作為輸入，確認測試 stack 更新且摘要不含 API ID 與網址；以 `gh workflow run deploy-test.yml --ref <功能分支>` 確認部署 job 被 GitHub 擋下；在功能分支上以暫時加入、push 觸發且宣告 `production` environment 的 workflow 確認被擋下，驗收後刪除該 workflow 與分支。之後向使用者說明將停用的 CI access key、將刪除的 repository secrets（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_LAMBDA_FUNCTION_NAME`、`S3_BUCKET_NAME`、`AWS_ECR_REPOSITORY_URI`、`AWS_REGION`）與 `naver-prod-deployer` 的金鑰，取得同意後執行。完成後：`aws iam list-access-keys` 顯示兩組金鑰為 `Inactive`；`gh secret list` 不含上述名稱；`git grep -n -E 'AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY' -- .github/workflows` 沒有結果。結果寫回驗收紀錄。
   - spectra-exclude: infrastructure-environments / Block production deployments from a feature branch | 由 GitHub environment 的部署分支規則執行，單元測試無法模擬；以 6.2 的負向驗收紀錄為證據
   - spectra-exclude: infrastructure-environments / Block a test deployment started from a feature branch | 由 GitHub environment 的部署分支規則執行，單元測試無法模擬；以 6.2 的負向驗收紀錄為證據
   - spectra-exclude: infrastructure-environments / Release from a push to main | 需要實際 push 到 main 並由 Web CD 發版才能觀察；條件由 5.6 的一致性檢查涵蓋，發版結果以 6.2 的驗收紀錄為證據
@@ -274,3 +274,43 @@
   - 負向檢查：從功能分支觸發 Deploy Test、功能分支上宣告 `production` 的 workflow，兩者都應被擋下。
   - 確認 Backend CD 的 deploy job log 沒有執行套件安裝。
   - 使用者同意後，停用舊的 CI access key 與 `naver-prod-deployer` 的金鑰，並刪除舊的 repository secrets。
+
+### 6.2 驗收部署流程並停用長期金鑰（2026-12-03）
+
+- PR #41（`8b176d7`，部署角色補上 `GetTemplateSummary`）CI 全部通過，LKAIKit 審查 🟢，使用者同意後以 squash 合併；它只修改帳戶模板與一致性檢查，沒有觸發任何部署。
+- Backend CD（`95e8f60` 的 run，第 2 次嘗試）：三個 job 依來源條件執行；deploy 以 OIDC 取得 `naver-deploy-prod`，以 `1.6.1-<commit>` 映像的 digest 與參數檔依序更新兩個正式 stack；release 在同一個 commit 建立 `backend-v1.6.1` 的 tag 與 Release。正式函式設定等於模板值，正式 API 的提交、狀態查詢、打包與 `/api/whatsNew` 都成功（見上一段）。deploy job 實際執行的只有 checkout、確認 commit 位於 main、下載並 `docker load` 映像、比對版號、取得憑證、登入 ECR、推送映像，以及兩次 `aws cloudformation deploy`；log 中沒有 `pip`、`npm`、`pnpm`、`go`、`uv`、`python`、`docker run`／`exec`，也沒有執行 repo 內的腳本。Web CD 通過來源檢查，建立 `web-v1.7.1` 的 tag 與 Release。
+- Deploy Test（從 `main` 觸發，輸入 `features/manage-all-environments-with-cloudformation`）：先以沿用前值的方式預覽 change set，確認除了映像之外，只有 `test-photo-resources` 的 `PythonPolicy` 改為字串寫法，`test-api-gateway` 沒有變更。實際執行後只更新 `PythonFunction`、`PythonPolicy` 與 `GoFunction`；CORS 來源與 Go 的 secret ARN 都與第一次給定的值相同；整份 log 中沒有測試 API 的 ID，也沒有 `execute-api` 網址。測試 API 的 Python 與 AI 模式各得到 23 張，打包成功。
+- 負向檢查：
+  - 以 `gh workflow run deploy-test.yml --ref features/manage-all-environments-with-cloudformation` 觸發：build job 完成，deploy job 在任何步驟之前被擋下（`Branch "features/manage-all-environments-with-cloudformation" is not allowed to deploy to test due to environment protection rules.`）。
+  - 在暫時分支 `tmp/verify-production-env-block` 推送一個以 push 觸發、宣告 `production` environment、要求 `id-token: write` 的 workflow：job 一個步驟都沒有執行就被擋下（`Branch "tmp/verify-production-env-block" is not allowed to deploy to production due to environment protection rules.`）。驗收後刪除該分支，workflow 從未進入 main。
+- 停用長期金鑰：
+  - 查證發現帳戶內只有 `naver-prod-deployer` 與 `naver-test-deployer` 兩個 IAM user，root 有一把 access key。舊 CD 在 12-01 仍成功發布 `backend-v1.6.0`，所以舊 CI 的 `AWS_ACCESS_KEY_ID` 只可能是 root 的金鑰（…OO7K），而它同時也是帳戶擁有者本機 `default` profile 使用的金鑰。design 假設有 CI 專用金鑰，與實際不同。
+  - 使用者選擇輪替：建立新的 root 金鑰（…2ENN），只寫進本機 `default` profile，未出現在對話或檔案中；確認可用後，把舊的 root 金鑰 …OO7K 設為 `Inactive`。同一個腳本把 `naver-prod-deployer` 的金鑰 …W5E3 也設為 `Inactive`。兩把金鑰都只停用、不刪除，`~/.aws/credentials` 已先備份。
+  - 使用者同意後刪除 6 個 repository secrets（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_LAMBDA_FUNCTION_NAME`、`S3_BUCKET_NAME`、`AWS_ECR_REPOSITORY_URI`、`AWS_REGION`）。
+- 完成條件：`aws iam list-access-keys` 顯示 …OO7K 與 …W5E3 都是 `Inactive`；`gh secret list` 只剩 `LKAI_ANTHROPIC_API_KEY`、`VITE_API_BASE_URL`、`VITE_API_STAGE`，`production`／`test` environment 各有 secret `AWS_ACCOUNT_ID` 與變數 `AWS_REGION`；`git grep -n -E 'AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY' -- .github/workflows` 沒有結果；`naver-prod-deployer` 的 profile 已無法通過驗證（`InvalidClientTokenId`）。
+- `infra/README.md`：刪除「停用長期金鑰之前的過渡期」一節；「已移除的舊流程」改為已完成的狀態並記錄 root 金鑰的輪替；「本機操作身分」補上 `naver-prod-deployer` 平時停用、root 金鑰只放本機。
+
+### 封存前的驗證（2026-12-03）
+
+- 封存前重跑 `/spectra-verify`：沒有 Critical；19 項任務全部完成，8 項需求都找得到實作；`infra/contract` 的 race 測試、`gofmt`、`go vet`，以及 `apps/backend-go` 的 `TestInfra*` 與 `actionlint` 都通過。
+- 依驗證結果修正三項警告與一項建議：
+  - `TestDeployTestResolveRejectsCommitsOutsideRepoRefs` 的情境標註改為「Reject a commit that exists only on a fork」。
+  - `backend-ai-photo-parser` 的 delta spec 原本寫「The model parameter SHALL …」，但模型已寫在模板，改為描述模板中的模型，審查譯本也重新寫入。
+  - design 的刪除政策改寫為與最終模板一致：最終模板一律 `RetainExceptOnCreate`；`Retain` 只用於匯入用的過渡 commit 與 ECR repository。
+  - `TestAPIGatewayDeletionPolicyClassification` 補上「Keep production data when a stack is deleted」的標註。
+- 另外兩項建議留待之後處理：重複的輔助函式另開 change，Web CD 改為 job 層級權限屬於範圍外。
+
+### PR #42 審查的處理（2026-12-03，封存後補記）
+
+- PR #42（6.2 紀錄與封存）CI 全部通過；LKAIKit 審查為 🟡，有 3 則留言。
+- `infra/README.md` 原本把本機長期使用 root access key 寫得像常態：改為「過渡狀態」，說明 root 金鑰無法以政策限縮；並寫明後續變更（與改用專案專屬標籤鍵同一個基礎設施變更）會先改用 IAM Identity Center 或要求 MFA 的管理角色，確認可用後再刪除 root access key。
+- 曾放進 GitHub secret 的舊 root 金鑰 …OO7K 原本只停用、沒有刪除，輪替前的備份檔也還留著它的明文：
+  - 使用者同意後，以 root 唯讀查詢 CloudTrail（`ap-northeast-1` 與 `us-east-1`，每區最近 50 筆，涵蓋 11-26 至 12-03）。舊金鑰的使用都是本機 AWS CLI 的預期操作（建立兩個 deployer 與其政策、輪替金鑰、政策版本、Lambda 查詢與更新等），以及舊 CD 在 GitHub Actions 的 `GetCallerIdentity` 與 ECR `GetAuthorizationToken`，沒有不明用戶端或非預期的服務。
+  - 刪除舊金鑰 …OO7K 與 `~/.aws/credentials` 的輪替前備份檔。root 現在只剩新金鑰 …2ENN，本機 `default` profile 正常。README 已記錄刪除日期。
+- 封存時，`backend-ai-photo-parser` 主規格中「Test extraction infrastructure can be provisioned independently」的追蹤區塊被整份換成 01 的清單，Go 讀取 secret 的實作與測試（`secret.go`、`secret_test.go`、`main.go`、`worker.go` 等）失去出處。改為合併封存前（`add-go-agent-photo-parser`）與 01 的清單：`code` 104 個、`tests` 43 個，`source` 同時列出兩個 change。`spectra validate --specs` 的 15 份主規格全部通過。
+- 第二輪審查（🟡，1 則）：上述 CloudTrail 只查兩個區域、每區最近 50 筆，不足以支持「只有預期使用」的結論。以 root 補做完整的唯讀排查（不做任何變更）：
+  - CloudTrail：以舊金鑰的 `AccessKeyId` 為條件，查詢所有 17 個已啟用區域、完整 90 天（自動分頁）。只有 `ap-northeast-1`（58 筆）與 `us-east-1`（44 筆）共 102 筆，最早一筆在 11-25；用戶端只有本機 AWS CLI 96 筆與 GitHub Actions 6 筆；建立或修改資源的事件（IAM 的 `CreateUser`、`CreatePolicy`、`CreatePolicyVersion`、`DeletePolicyVersion`、`CreateAccessKey`、`AttachUserPolicy`、`AttachRolePolicy`、`PutUserPolicy`，以及 Lambda 的程式與設定更新）都對應到已知的工作。
+  - IAM：user 只有兩個 deployer；access key 只有 `naver-test-deployer`（啟用）、`naver-prod-deployer`（停用）與新的 root 金鑰。90 天內建立的 role 只有本變更的四個角色、兩個測試 Lambda 角色，以及另一個專案在 9-28 建立的角色與 IAM Identity Center 的管理員角色（不在這把金鑰的事件中）。OIDC provider 只有既有的 GitHub provider，另有 1 個 Identity Center 的 SAML provider。
+  - 費用（9 月起）：只有 `ap-northeast-1` 約 3.55 美元，服務只有 ECR、Secrets Manager 與 S3，沒有其他區域或 EC2 的費用。
+  - 結論：沒有發現濫用的跡象。`infra/README.md` 改寫為實際的檢查範圍與限制（資料事件不在 CloudTrail 事件歷史中），並註明帳戶已有 IAM Identity Center 可沿用。GuardDuty 未啟用（會持續收費），留給使用者決定。
+- 第三輪審查（🟡，1 則）：root 金鑰放在本機 `default` profile，任何沒有指定 profile 的指令、腳本或第三方工具都會以 root 執行。使用者同意後，把 root 金鑰從 `[default]` 搬到具名 profile `naver-root`（`~/.aws/config` 的區域設定也複製一份），`default` 不再有任何金鑰。過程中先備份 credentials，金鑰內容沒有印出；確認 `naver-root` 的身分是 root、未指定 profile 的指令已取得不到憑證後，刪除暫時備份。`infra/README.md` 改為：root 操作一律明確指定 `--profile naver-root`，`default` 不放金鑰，且不要把 `AWS_PROFILE` 長期設成 `naver-root`。

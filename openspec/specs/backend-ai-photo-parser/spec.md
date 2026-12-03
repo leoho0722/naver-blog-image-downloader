@@ -149,12 +149,12 @@ tests:
 ---
 ### Requirement: Test extraction infrastructure can be provisioned independently
 
-CloudFormation SHALL provision the two dedicated test Lambda functions, their distinct execution roles, and a shared private S3 bucket in a stack separate from the test API Gateway. The stack SHALL take both test container images as inputs, configure both functions to use its bucket, and output the two function ARNs and the bucket name. The roles SHALL limit asynchronous invocation to their respective function and data access to the test bucket. The test web origin SHALL be able to retrieve a ZIP using its signed S3 URL. The Go function SHALL receive the Anthropic credential only as the ARN of a Secrets Manager secret in `ANTHROPIC_SECRET_ARN`, SHALL read the `ANTHROPIC_API_KEY` field of that secret during initialization and, after a transient read failure, SHALL retry the read on a later invocation no more than once per cooldown period. A read rejected because the secret does not exist, access is denied, or the request is invalid SHALL be a permanent configuration error that is not retried, and its role SHALL allow `secretsmanager:GetSecretValue` only on that secret. The function configuration SHALL NOT contain the API key. The model parameter SHALL accept only identifiers that the Go parser accepts.
+CloudFormation SHALL provision the Python test Lambda function, its execution role, and a shared private S3 bucket from the shared photo resources template with `Environment` set to `test`, and SHALL provision the Go test Lambda function and its distinct execution role from the AI parser template with `Environment` set to `test`. The test API Gateway SHALL be its own stack and SHALL route `/api/photos/agent` to the Go function exported by the test AI parser stack. The stacks SHALL take both test container images as inputs, configure both functions to use the test bucket, and output the two function ARNs and the bucket name. An operator SHALL be able to update the test stacks either locally or through the manually triggered test deployment workflow. The roles SHALL limit asynchronous invocation to their respective function and data access to the test bucket. The test web origin SHALL be able to retrieve a ZIP using its signed S3 URL. The Go function SHALL receive the Anthropic credential only as the ARN of a Secrets Manager secret in `ANTHROPIC_SECRET_ARN`, SHALL read the `ANTHROPIC_API_KEY` field of that secret during initialization and, after a transient read failure, SHALL retry the read on a later invocation no more than once per cooldown period. A read rejected because the secret does not exist, access is denied, or the request is invalid SHALL be a permanent configuration error that is not retried, and its role SHALL allow `secretsmanager:GetSecretValue` only on that secret. The function configuration SHALL NOT contain the API key. The model written in the AI parser template SHALL be an identifier that the Go parser accepts.
 
 #### Scenario: Provision test workers and storage from source control
 
 - **GIVEN** test images and test configuration are available
-- **WHEN** an operator deploys the test infrastructure and passes its function ARN outputs to the test Gateway stack
+- **WHEN** an operator deploys the shared photo resources template, the AI parser template with the test bucket, and the API Gateway template with the two test functions, all with `Environment` set to `test`
 - **THEN** the two routes invoke the dedicated test functions, and each function runs under its own test role and uses the same test bucket for task handoff
 
 #### Scenario: Keep the API key out of the function configuration
@@ -171,13 +171,17 @@ CloudFormation SHALL provision the two dedicated test Lambda functions, their di
 
 
 <!-- @trace
-source: add-go-agent-photo-parser
-updated: 2026-12-01
+source: add-go-agent-photo-parser, 01-manage-all-environments-with-cloudformation
+updated: 2026-12-03
 code:
   - .devcontainer/devcontainer.json
+  - .github/workflows/backend-cd.yml
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-ci.yml
   - .github/workflows/deploy-pages.yml
+  - .github/workflows/deploy-test.yml
+  - .github/workflows/infra-ci.yml
+  - .github/workflows/web-cd.yml
   - .github/workflows/web-ci.yml
   - README.md
   - apps/backend-go/Dockerfile
@@ -193,12 +197,22 @@ code:
   - apps/backend-go/submit.go
   - apps/backend-go/testdata/naver_smarteditor_mobile.html
   - apps/backend-go/worker.go
+  - apps/backend/.env.example
+  - apps/backend/CLAUDE.md
+  - apps/backend/Makefile
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
+  - apps/backend/scripts/deploy-image.sh
+  - apps/backend/scripts/setup-aws-resources.sh
+  - apps/backend/scripts/update-function.sh
   - apps/backend/src/job_store/base.py
   - apps/backend/src/job_store/job.py
   - apps/backend/src/routes/photos.py
   - apps/web/.env.example
   - apps/web/.npmrc
+  - apps/web/CLAUDE.md
   - apps/web/leokit-scope-plugin.ts
   - apps/web/package.json
   - apps/web/src/components/blog-input/BlogInputForm.tsx
@@ -218,6 +232,50 @@ code:
   - apps/web/src/vite-env.d.ts
   - apps/web/vite.config.ts
   - infra/README.md
+  - infra/account-bootstrap.yaml
+  - infra/ai-parser.yaml
+  - infra/api-gateway.yaml
+  - infra/contract/account/doc.go
+  - infra/contract/account/paths.go
+  - infra/contract/aiparser/doc.go
+  - infra/contract/aiparser/paths.go
+  - infra/contract/conditions.go
+  - infra/contract/doc.go
+  - infra/contract/go.mod
+  - infra/contract/go.sum
+  - infra/contract/intrinsic.go
+  - infra/contract/params.go
+  - infra/contract/repo.go
+  - infra/contract/resolve.go
+  - infra/contract/shared/doc.go
+  - infra/contract/shared/paths.go
+  - infra/contract/template.go
+  - infra/contract/testdata/condition-cycle.yaml
+  - infra/contract/testdata/duplicate-key-nested.yaml
+  - infra/contract/testdata/duplicate-key-top-level.yaml
+  - infra/contract/testdata/intrinsics.yaml
+  - infra/contract/testdata/params-duplicate-key.json
+  - infra/contract/testdata/params-use-previous-value.json
+  - infra/contract/testdata/params-valid.json
+  - infra/contract/testdata/params-wrong-shape.json
+  - infra/contract/testdata/template-anchor-alias.yaml
+  - infra/contract/testdata/template-merge-key.yaml
+  - infra/contract/testdata/unknown-tag.yaml
+  - infra/contract/testdata/workflow-anchor-alias.yml
+  - infra/contract/testdata/workflow-duplicate-key.yml
+  - infra/contract/testdata/workflow-merge-key.yml
+  - infra/contract/testdata/workflow-sample.yml
+  - infra/contract/workflow.go
+  - infra/contract/workflows/doc.go
+  - infra/contract/workflows/paths.go
+  - infra/contract/yamlnode.go
+  - infra/params/naver-account-bootstrap.json
+  - infra/params/prod-api-gateway.json
+  - infra/params/prod-photo-resources.json
+  - infra/params/test-ai-parser.json
+  - infra/params/test-api-gateway.json
+  - infra/params/test-photo-resources.json
+  - infra/photo-resources.yaml
   - infra/test-api-gateway.yaml
   - infra/test-photo-resources.yaml
 tests:
@@ -239,6 +297,31 @@ tests:
   - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/pages/GalleryPage.test.tsx
   - apps/web/src/__tests__/pages/HomePage.test.tsx
+  - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/account/identifiers_test.go
+  - infra/contract/account/policy_test.go
+  - infra/contract/aiparser/ai_parser_test.go
+  - infra/contract/aiparser/helpers_test.go
+  - infra/contract/conditions_test.go
+  - infra/contract/helpers_test.go
+  - infra/contract/intrinsic_test.go
+  - infra/contract/params_test.go
+  - infra/contract/repo_test.go
+  - infra/contract/resolve_test.go
+  - infra/contract/shared/api_gateway_test.go
+  - infra/contract/shared/helpers_test.go
+  - infra/contract/shared/photo_resources_test.go
+  - infra/contract/shared/public_entry_test.go
+  - infra/contract/template_test.go
+  - infra/contract/workflow_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/deploy_test_test.go
+  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/workflows_test.go
 -->
 
 ---
