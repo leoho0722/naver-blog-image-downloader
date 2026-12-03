@@ -308,3 +308,8 @@
   - 使用者同意後，以 root 唯讀查詢 CloudTrail（`ap-northeast-1` 與 `us-east-1`，每區最近 50 筆，涵蓋 11-26 至 12-03）。舊金鑰的使用都是本機 AWS CLI 的預期操作（建立兩個 deployer 與其政策、輪替金鑰、政策版本、Lambda 查詢與更新等），以及舊 CD 在 GitHub Actions 的 `GetCallerIdentity` 與 ECR `GetAuthorizationToken`，沒有不明用戶端或非預期的服務。
   - 刪除舊金鑰 …OO7K 與 `~/.aws/credentials` 的輪替前備份檔。root 現在只剩新金鑰 …2ENN，本機 `default` profile 正常。README 已記錄刪除日期。
 - 封存時，`backend-ai-photo-parser` 主規格中「Test extraction infrastructure can be provisioned independently」的追蹤區塊被整份換成 01 的清單，Go 讀取 secret 的實作與測試（`secret.go`、`secret_test.go`、`main.go`、`worker.go` 等）失去出處。改為合併封存前（`add-go-agent-photo-parser`）與 01 的清單：`code` 104 個、`tests` 43 個，`source` 同時列出兩個 change。`spectra validate --specs` 的 15 份主規格全部通過。
+- 第二輪審查（🟡，1 則）：上述 CloudTrail 只查兩個區域、每區最近 50 筆，不足以支持「只有預期使用」的結論。以 root 補做完整的唯讀排查（不做任何變更）：
+  - CloudTrail：以舊金鑰的 `AccessKeyId` 為條件，查詢所有 17 個已啟用區域、完整 90 天（自動分頁）。只有 `ap-northeast-1`（58 筆）與 `us-east-1`（44 筆）共 102 筆，最早一筆在 11-25；用戶端只有本機 AWS CLI 96 筆與 GitHub Actions 6 筆；建立或修改資源的事件（IAM 的 `CreateUser`、`CreatePolicy`、`CreatePolicyVersion`、`DeletePolicyVersion`、`CreateAccessKey`、`AttachUserPolicy`、`AttachRolePolicy`、`PutUserPolicy`，以及 Lambda 的程式與設定更新）都對應到已知的工作。
+  - IAM：user 只有兩個 deployer；access key 只有 `naver-test-deployer`（啟用）、`naver-prod-deployer`（停用）與新的 root 金鑰。90 天內建立的 role 只有本變更的四個角色、兩個測試 Lambda 角色，以及另一個專案在 9-28 建立的角色與 IAM Identity Center 的管理員角色（不在這把金鑰的事件中）。OIDC provider 只有既有的 GitHub provider，另有 1 個 Identity Center 的 SAML provider。
+  - 費用（9 月起）：只有 `ap-northeast-1` 約 3.55 美元，服務只有 ECR、Secrets Manager 與 S3，沒有其他區域或 EC2 的費用。
+  - 結論：沒有發現濫用的跡象。`infra/README.md` 改寫為實際的檢查範圍與限制（資料事件不在 CloudTrail 事件歷史中），並註明帳戶已有 IAM Identity Center 可沿用。GuardDuty 未啟用（會持續收費），留給使用者決定。
