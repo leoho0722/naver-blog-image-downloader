@@ -62,7 +62,7 @@
 
 正式 CD（Backend CD 與 Backend Go CD）取得這兩個值的方式：
 - **區域**不是機密，由兩個呼叫端 workflow 以輸入 `aws_region`（`ap-northeast-1`）直接傳給可重複使用的 workflow。原本讀的是 `production` environment 的變數 `AWS_REGION`，但呼叫端的 job 不能使用 environment，GitHub 的文件也沒有說明被呼叫的 job 讀不讀得到 environment 的變數，所以不依賴它。
-- **帳號 ID** `AWS_ACCOUNT_ID` 只存在 `production` environment 的 secret，呼叫端讀不到、也不傳入（environment 的 secret 不能由呼叫端傳入）；被呼叫的 workflow 裡宣告 `environment: production` 的 `deploy` job 自己直接讀取，並在取得 AWS 憑證之前檢查它是 12 位數字（沒有設定時 secret 會是空字串而不是錯誤）。呼叫端只以指名的方式傳入 Release Notes 用的三個 `LKAI_*` 金鑰，不使用 `secrets: inherit`。
+- **帳號 ID** `AWS_ACCOUNT_ID` 只存在 `production` environment 的 secret，兩個呼叫端（`backend-cd.yml` 與 `backend-go-cd.yml`）都以同名運算式指名傳入（`AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}`）：依 GitHub 文件（Reuse workflows 的 environment secret 一節），呼叫端仍須傳入 secret，即使它只存在 environment 也可以指名傳入；被呼叫的 workflow 裡宣告 `environment: production` 的 `deploy` job 拿到的是 environment 的值，並在取得 AWS 憑證之前檢查它是 12 位數字。呼叫端沒傳入時 secret 會解析為空字串而不是錯誤，所以可重複使用的 workflow 把它宣告為 `required: true`（只檢查呼叫端有沒有傳入，不檢查值，值由 `deploy` job 的檢查步驟負責）。呼叫端另以指名的方式傳入 Release Notes 用的三個 `LKAI_*` 金鑰，四個 secret 都不使用 `secrets: inherit`。
 
 為什麼不把所有值都做成「沿用 stack 前值」：這樣改了模板的預設值不會影響既有 stack、也不會報錯，模板就不再代表實際狀態。所以只有真的不能放進 repo 的值才這樣處理。
 
@@ -300,7 +300,7 @@ checkout `head_sha` 之後，還要用 `git merge-base --is-ancestor` 確認該 
 
 ### Backend CD：用 CloudFormation 部署正式環境
 
-Backend CD 的檔案（`backend-cd.yml`）只剩觸發條件、來源條件、workflow 層級的權限與 `concurrency`，以及一個傳入 Python 元件設定的呼叫 job；`build`、`deploy`、`release` 三個 job 的步驟都在可重複使用的 workflow `deploy-backend-component.yml`（Backend Go CD 也呼叫它，見下一節）。選可重複使用的 workflow 而不是本地 composite action 的原因：被呼叫的 workflow 來自呼叫端的 commit，而呼叫端以 `workflow_run` 觸發時，那是 `main` 的最新 commit，所以部署步驟一律來自 `main`，不是被部署的那個 commit；composite action 則從 `deploy` job checkout 的目錄載入，等於執行被部署版本的程式。呼叫端授予被呼叫 workflow 各 job 需要的最大權限（`contents: write`、`id-token: write`），被呼叫的 workflow 再逐 job 縮小。**區域與帳號 ID 的來源**見「參數與設定值的來源」：區域由呼叫端以輸入傳入，帳號 ID 由 `deploy` job 直接讀 `production` environment 的 secret。以下說明以 Python 元件的設定為例。
+Backend CD 的檔案（`backend-cd.yml`）只剩觸發條件、來源條件、workflow 層級的權限與 `concurrency`，以及一個傳入 Python 元件設定的呼叫 job；`build`、`deploy`、`release` 三個 job 的步驟都在可重複使用的 workflow `deploy-backend-component.yml`（Backend Go CD 也呼叫它，見下一節）。選可重複使用的 workflow 而不是本地 composite action 的原因：被呼叫的 workflow 來自呼叫端的 commit，而呼叫端以 `workflow_run` 觸發時，那是 `main` 的最新 commit，所以部署步驟一律來自 `main`，不是被部署的那個 commit；composite action 則從 `deploy` job checkout 的目錄載入，等於執行被部署版本的程式。呼叫端授予被呼叫 workflow 各 job 需要的最大權限（`contents: write`、`id-token: write`），被呼叫的 workflow 再逐 job 縮小。**區域與帳號 ID 的來源**見「參數與設定值的來源」：區域由呼叫端以輸入傳入，帳號 ID 由呼叫端以同名運算式指名傳入（`required: true`），宣告 `environment: production` 的 `deploy` job 拿到的是 `production` environment 的值。以下說明以 Python 元件的設定為例。
 
 workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在呼叫端的 workflow 層級、不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。只有符合來源條件的 run（與下方三個 job 的 `if` 完全相同）才放進共用的 `backend-cd` group；不合格的 run（fork 從自己的 `main` 分支發的 PR、手動觸發的 Backend CI、`main` 上失敗的 Backend CI）同樣會觸發這個 workflow，三個 job 都會被略過，但 `concurrency` 在 job 的 `if` 判斷之前就生效，所以它們改以 `run_id` 各自放進獨立的 group（`backend-cd-skipped-<run_id>`），不會取代等待中的合法部署，外部人士開 fork PR 也無法藉此取消正式部署。可重複使用的 workflow 自己不設 `concurrency`，避免兩邊的 group 互相卡死。合格的 run 在同一個 group 裡同一時間只有一個執行中與一個等待中，較新的等待 run 會取代較舊的。**排隊順序取決於 Backend CI 跑完的先後，不是 commit 的先後**，所以被取代或排在後面的 run，部署的不一定是較新的 commit；因此 `build` 與 `deploy` 都會比對「這次要部署的版號」與「`main` 目前宣告的版號」，不相等就失敗，不會把正式環境換回較舊的版本（見下方失敗時的處理）。三個 job，權限逐層縮小：
 
@@ -324,7 +324,7 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 
 | 設定 | Backend CD（Python） | Backend Go CD |
 | --- | --- | --- |
-| 版號檔 | `apps/backend/pyproject.toml` 的 `[project].version` | `apps/backend-go/VERSION`（純文字，第一行就是版號，首版 `1.0.0`） |
+| 版號檔 | `apps/backend/pyproject.toml` 的 `[project].version` | `apps/backend-go/VERSION`（純文字，第一行就是版號，第一個發布的版本是 `1.0.1`） |
 | tag 與 Release | `backend-v<version>`、標題「Backend v<version>」 | `backend-go-v<version>`、標題「Backend Go v<version>」 |
 | 映像 | `apps/backend/Dockerfile` → 正式 Python repository（`naver-blog-image-downloader-lambda`） | `apps/backend-go/Dockerfile` → 正式 Go repository（`prod-go-agent-photo-parser`） |
 | 映像標籤 | `<version>-<commit 前 12 碼>` | 相同 |
@@ -382,7 +382,7 @@ gh run watch
 | `infra/contract/shared` | 兩份共用模板：不含 Go 資源、沒有 `EnableAiParser`／`AiParserEnabled`、AI 路由資源在兩個環境一律建立且 stage 依賴它、正式 CORS 的允許標頭含 `idempotency-key` 且來源與方法不變、沒有 `OPTIONS` 路由、AI 路由的 `RouteSettings` 只在正式存在且 stage 其他節流不變、Python 一律有 `AI_IMAGE_HOSTS`、路由與整合都掛在同一份模板的 API、刪除政策分類、自呼叫權限、export 名稱、權限邊界條件、正式環境沒有公開入口（Function URL、`ANY` 路由、principal 為 `*` 的呼叫權限）、參數檔不含帳號 ID | Backend CI 的模板檢查 job（`./shared`）與 Infra CI（`./...`） |
 | `infra/contract/aiparser` | AI 解析器模板：Go 角色只對單一 secret 授權、刪除政策分類、export 名稱、權限邊界、環境變數與固定值；測試與正式兩個參數檔只有 `Environment`、正式函式設定只放 secret ARN 不放金鑰、參數檔不含帳號 ID | Backend Go CI（`./aiparser`）與 Infra CI（`./...`） |
 | `infra/contract/account` | 帳戶模板：信任條件（含沒有 OIDC provider 資源、provider ARN 由 `AWS::AccountId` 組成、只接受不可變格式的 `sub`）、權限範圍、沒有 `DeleteStack`、`infra/*.yaml` 與 `infra/params/*.json` 都不含 12 位數帳號 ID 或含帳號 ID 的 ARN | Infra CI（`./...`） |
-| `infra/contract/workflows` | workflow 的結構：觸發條件、來源條件、權限分配、`needs`、environment、concurrency（Backend CD 與 Backend Go CD 的 group 依來源條件決定，不合格的 run 各自一組，兩個 group 互不相同）、映像標籤格式、可重複使用的 workflow 的 `build` 與 `deploy` 都比對 `origin/main` 的版號、每次部署都傳入參數檔、測試 API ID 不出現在 `env:` 與步驟輸出、持有 OIDC 權限的 `deploy` job 的 `docker` 指令只能是 `load`、`image inspect`、`tag`、`push`；兩個呼叫端傳入的輸入與 secret（區域由呼叫端傳入、帳號 ID 不由呼叫端傳入）；Backend Go CD 的略過（含 notice 的路徑）、`prod-ai-parser` 的正式參數檔沒有 `AnthropicSecretArn`、Backend Go CI 的觸發路徑含 `infra/params/prod-ai-parser.json`、Go 與 Python 兩條發版線的 tag 前綴、版號檔、ECR repository、stack 互不重疊、`Dockerfile` 與 `linux/amd64` 建置方式相容 | Infra CI（`./...`） |
+| `infra/contract/workflows` | workflow 的結構：觸發條件、來源條件、權限分配、`needs`、environment、concurrency（Backend CD 與 Backend Go CD 的 group 依來源條件決定，不合格的 run 各自一組，兩個 group 互不相同）、映像標籤格式、可重複使用的 workflow 的 `build` 與 `deploy` 都比對 `origin/main` 的版號、每次部署都傳入參數檔、測試 API ID 不出現在 `env:` 與步驟輸出、持有 OIDC 權限的 `deploy` job 的 `docker` 指令只能是 `load`、`image inspect`、`tag`、`push`；兩個呼叫端傳入的輸入與 secret（區域由呼叫端以輸入傳入；`AWS_ACCOUNT_ID` 在可重複使用的 workflow 是 `required: true`，兩個呼叫端的 secret 剛好是它加三個 `LKAI_*`、值都是同名運算式，只有宣告 `environment: production` 的 job 引用它）；Backend Go CD 的略過（含 notice 的路徑）、`prod-ai-parser` 的正式參數檔沒有 `AnthropicSecretArn`、Backend Go CI 的觸發路徑含 `infra/params/prod-ai-parser.json`、Go 與 Python 兩條發版線的 tag 前綴、版號檔、ECR repository、stack 互不重疊、`Dockerfile` 與 `linux/amd64` 建置方式相容 | Infra CI（`./...`） |
 | `apps/backend-go/infra_contract_test.go` | 只核對 Go 常數與模板字面值：AI 路由路徑、AI 路由與 Python 的 `AI_IMAGE_HOSTS` 沒有開關、模型名稱規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN`、圖片主機清單 | Backend Go CI |
 
 本機執行：
@@ -977,7 +977,7 @@ aws cloudformation deploy --stack-name prod-ai-parser \
 rm -rf "$WORK_DIR"
 ```
 
-之後仍要用 revert 加 bump `apps/backend-go/VERSION` 讓 `main` 跟上，並立刻停用 `naver-prod-deployer` 的 access key。限制：第一個 Go 版本 `backend-go-v1.0.0` 之前沒有更早的 tag 可退回；這時若問題出在 AI 解析本身，先依下一節停掉 AI 解析，再修正後發版。
+之後仍要用 revert 加 bump `apps/backend-go/VERSION` 讓 `main` 跟上，並立刻停用 `naver-prod-deployer` 的 access key。限制：第一個 Go 版本 `backend-go-v1.0.1` 之前沒有更早的 tag 可退回；這時若問題出在 AI 解析本身，先依下一節停掉 AI 解析，再修正後發版。
 
 ### AI 費用的緊急關閉
 
@@ -1077,7 +1077,7 @@ API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都�
 - [ ] 兩個正式 stack 的漂移偵測沒有差異。
 - [ ] 有 bump `apps/backend-go/VERSION` 時，Backend Go CD 的 `build`、`deploy`、`release` 三個 job 都成功，並建立了 `backend-go-v<version>` tag 與 Release；`prod-ai-parser` 的漂移偵測沒有差異。沒有 bump 時它應該是成功並輸出略過的 notice：若 notice 說 Go 程式、模板或正式參數檔有變更，代表那些變更還沒部署，要 bump `apps/backend-go/VERSION`。
 - [ ] 同一次合併同時改了兩條發版線互相依賴的檔案時，確認提供方的 CD 先成功（見「兩條發版線的部署順序」）。
-- [ ] 第一次合併後，確認兩個 CD 的 `deploy` job 讀得到 `production` environment 的 `AWS_ACCOUNT_ID`（取得 AWS 憑證前的檢查通過），environment 的部署分支規則與 OIDC `sub` 都套用在被呼叫的 `deploy` job（這些只能在實際執行後確認）。
+- [ ] 第一次合併後，確認兩個 CD 的 `deploy` job 拿到 `production` environment 的 `AWS_ACCOUNT_ID`（兩個呼叫端都有指名傳入；取得 AWS 憑證前的檢查通過），environment 的部署分支規則與 OIDC `sub` 都套用在被呼叫的 `deploy` job（這些只能在實際執行後確認）。
 - [ ] 若 `prod-photo-resources` 成功而 `prod-api-gateway` 失敗，重跑同一個 run（見「CI／CD 與一致性檢查」）。
 - [ ] 短時間內連續合併了多個 bump 版號的 PR 時，確認 `main` 目前宣告的版號那一個 Backend CD run 有成功部署；若它被取消，重跑它（見「CI／CD 與一致性檢查」）。
 

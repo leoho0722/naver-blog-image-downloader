@@ -182,24 +182,16 @@ func TestBackendGoCDTriggerAndWorkflowSettings(t *testing.T) {
 
 // TestBackendGoCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-backend-component.yml 呼叫 reusable workflow，
 // 而且只是呼叫 (沒有 runs-on、steps 與 environment)；傳入的輸入都是 reusable workflow 宣告過的，必填的輸入都有傳；
-// secret 以指名的方式逐一傳入 (不是 inherit)，就是 release 用的三個金鑰，每個都是同名的 ${{ secrets.<名稱> }}；
-// 不傳也不引用 AWS_ACCOUNT_ID (production environment 的 secret，由被呼叫的 deploy job 自己取得)，也不讀取任何 variable。
+// secret 以指名的方式逐一傳入 (不是 inherit)，鍵剛好是 AWS_ACCOUNT_ID 加 release 用的三個 LKAI_* 金鑰，每個都是同名的 ${{ secrets.<名稱> }}
+// (帳號 ID 只存在 production environment，仍須由呼叫端傳入，沒傳時被呼叫的 workflow 讀到的是空字串；
+// 宣告 environment: production 的 deploy job 拿到的是 environment 的值)，呼叫端也不讀取任何 variable。
 func TestBackendGoCDCallsReusableWorkflow(t *testing.T) {
 	caller := loadBackendGoCaller(t)
 	reusable, _ := loadBackendCD(t)
 	requireReusableCall(t, caller, backendGoCDCallJob, backendDeployWorkflowFile, reusable)
+	requireCallerPassesSecrets(t, caller, backendGoCDCallJob)
 
-	secretsNode, _ := contract.Lookup(mustJob(t, caller, backendGoCDCallJob), "secrets")
-	if got, want := slices.Sorted(slices.Values(mappingKeys(secretsNode))), slices.Sorted(slices.Values(backendCallerSecrets)); !slices.Equal(got, want) {
-		t.Errorf("呼叫端必須以指名方式傳入的 secret 是 %q，實際是 %q", want, got)
-	}
-	if slices.Contains(mappingKeys(secretsNode), backendAccountIDSecret) {
-		t.Errorf("呼叫端不能傳入 %s：它是 production environment 的 secret，呼叫的 job 讀不到它 (會傳成空字串)，由被呼叫的 deploy job 自己取得", backendAccountIDSecret)
-	}
 	callerTexts := allTexts(caller.Document)
-	if slices.Contains(referencedNames(secretReference, callerTexts), backendAccountIDSecret) {
-		t.Errorf("呼叫端不能引用 secrets.%s：呼叫的 job 沒有 environment，讀不到它", backendAccountIDSecret)
-	}
 	if names := referencedNames(varReference, callerTexts); len(names) != 0 {
 		t.Errorf("呼叫端不能讀取 variable (呼叫的 job 沒有 environment，讀不到 environment 的變數)，實際讀取了 %q", names)
 	}

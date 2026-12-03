@@ -39,9 +39,11 @@ const (
 	// backendRegion 是呼叫端傳入的區域。區域不是機密，而 AWS_REGION 目前只是 production environment 的變數，
 	// 呼叫的 job 沒有 environment、讀不到它，所以呼叫端直接寫出這個值。
 	backendRegion = "ap-northeast-1"
-	// backendAccountIDSecret 是帳號 ID 的 secret 名稱。它只存在 production environment，不由呼叫端傳入。
+	// backendAccountIDSecret 是帳號 ID 的 secret 名稱。它只存在 production environment，
+	// 兩個呼叫端都以同名運算式指名傳入，宣告 environment: production 的 deploy job 拿到的是 environment 的值。
 	backendAccountIDSecret = "AWS_ACCOUNT_ID"
-	// backendAccountIDExpression 是帳號 ID 的運算式，帳號 ID 只存在 production environment 的 secret。
+	// backendAccountIDExpression 是帳號 ID 的運算式，帳號 ID 只存在 production environment 的 secret；
+	// 呼叫端傳入 secret 時使用它，deploy job 引用帳號 ID 時也使用它。
 	backendAccountIDExpression = "${{ secrets.AWS_ACCOUNT_ID }}"
 	// backendRegionExpression 是區域的運算式：區域由呼叫端以輸入傳入，不讀 environment 的變數。
 	backendRegionExpression = "${{ inputs.aws_region }}"
@@ -135,20 +137,23 @@ var backendAllowedDeployActions = []string{
 	"aws-actions/amazon-ecr-login@",
 }
 
-// backendCallerSecrets 是呼叫端以指名方式傳給 reusable workflow 的 secret：release 撰寫 Release Notes 用的三個金鑰。
-// 帳號 ID (AWS_ACCOUNT_ID) 不在其中：它是 production environment 的 secret，呼叫端的 job 不能使用 environment、讀不到它，
-// 而 environment 的 secret 也不能由呼叫端傳入，由宣告 environment: production 的 deploy job 自己取得。
-var backendCallerSecrets = []string{
+// backendReleaseSecrets 是 release 撰寫 Release Notes 用的三個金鑰 (lkai 使用)，都是選填，只有 release job 讀取。
+var backendReleaseSecrets = []string{
 	"LKAI_ANTHROPIC_API_KEY",
 	"LKAI_OPENAI_API_KEY",
 	"LKAI_GEMINI_API_KEY",
 }
 
-// backendSecretScopes 是 reusable workflow 每個 job 可以讀取的 secret 名稱；AWS_ACCOUNT_ID 只有 deploy job 讀得到。
+// backendCallerSecrets 是呼叫端以指名方式傳給 reusable workflow 的 secret，不多也不少：帳號 ID (AWS_ACCOUNT_ID) 加上 release 用的三個金鑰。
+// 依 GitHub 文件 (Reuse workflows 的 environment secret 一節)，呼叫端仍須傳入 secret，即使 AWS_ACCOUNT_ID 只存在 production environment 也要以同名運算式指名傳入；
+// 宣告 environment: production 的 deploy job 拿到的是 environment 的值。呼叫端沒傳時 secret 會解析為空字串而不報錯。
+var backendCallerSecrets = append([]string{backendAccountIDSecret}, backendReleaseSecrets...)
+
+// backendSecretScopes 是 reusable workflow 每個 job 可以引用的 secret 名稱；AWS_ACCOUNT_ID 只有宣告 environment: production 的 deploy job 引用。
 var backendSecretScopes = map[string][]string{
 	"build":   {},
-	"deploy":  {"AWS_ACCOUNT_ID"},
-	"release": {"LKAI_ANTHROPIC_API_KEY", "LKAI_OPENAI_API_KEY", "LKAI_GEMINI_API_KEY"},
+	"deploy":  {backendAccountIDSecret},
+	"release": backendReleaseSecrets,
 }
 
 // backendVariableScopes 是 reusable workflow 每個 job 可以讀取的 variable 名稱：三個 job 都不讀取任何 variable。
@@ -357,18 +362,43 @@ func TestBackendDeployWorkflowInterface(t *testing.T) {
 	}
 }
 
-// TestBackendDeployWorkflowDeclaresSecrets 確認 reusable workflow 在 on.workflow_call.secrets 宣告 AWS_ACCOUNT_ID，但不是必填
-// (required: false)：它是 production environment 的 secret，由宣告 environment: production 的 deploy job 取得，呼叫端不傳入；
-// 宣告名稱是為了讓 actionlint 認得 deploy job 引用的 secrets.AWS_ACCOUNT_ID，必填的話呼叫端沒傳就會失敗。
-// 另外只宣告 release 撰寫 Release Notes 用的三個金鑰 (選填)，沒有其他 secret。
+// requireCallerPassesSecrets 確認呼叫端 workflow 的 jobName 這個呼叫 job 以指名方式傳入 secret (不是 inherit)：
+// secrets 的鍵剛好是 backendCallerSecrets (帳號 ID 加三個 LKAI_*)，不多也不少，每個值都是同名的 ${{ secrets.<名稱> }}；
+// 而且整份呼叫端 workflow 引用的 secret 名稱也只有這四個，secrets 以外的地方不引用任何 secret。
+// 呼叫端沒傳 secret 時，被呼叫的 workflow 讀到的是空字串而不是錯誤，所以這個檢查不能省。
+func requireCallerPassesSecrets(t *testing.T, caller *contract.Workflow, jobName string) {
+	t.Helper()
+	secretsNode, has := contract.Lookup(mustJob(t, caller, jobName), "secrets")
+	if !has {
+		t.Errorf("%s 的 job %s 必須以指名方式傳入 secret %q，實際沒有 secrets", caller.Path, jobName, backendCallerSecrets)
+		return
+	}
+	passed := stringMap(t, secretsNode, caller.Path+" 的 job "+jobName+" 的 secrets")
+	if got, want := slices.Sorted(maps.Keys(passed)), slices.Sorted(slices.Values(backendCallerSecrets)); !slices.Equal(got, want) {
+		t.Errorf("%s 的 job %s 必須以指名方式傳入的 secret 剛好是 %q，實際是 %q", caller.Path, jobName, want, got)
+	}
+	for _, name := range backendCallerSecrets {
+		if want := "${{ secrets." + name + " }}"; passed[name] != want {
+			t.Errorf("%s 的 job %s 傳入的 secret %s 必須是同名運算式 %s，實際是 %q", caller.Path, jobName, name, want, redactDigits(passed[name]))
+		}
+	}
+	if got, want := referencedNames(secretReference, allTexts(caller.Document)), slices.Sorted(slices.Values(backendCallerSecrets)); !slices.Equal(got, want) {
+		t.Errorf("%s 只能在傳入 secret 的地方引用 %q，實際引用了 %q", caller.Path, want, got)
+	}
+}
+
+// TestBackendDeployWorkflowDeclaresSecrets 確認 reusable workflow 在 on.workflow_call.secrets 宣告 AWS_ACCOUNT_ID 為必填
+// (required: true)：呼叫端沒傳入時，secret 會解析為空字串而不是錯誤，必填才能讓沒傳的呼叫端在被呼叫的 workflow 一開始就失敗；
+// required: true 只檢查呼叫端有沒有傳入、不檢查值，值是否正確由 deploy job 的檢查步驟負責 (見 TestBackendCDChecksAccountIDSecret)。
+// 另外宣告 release 撰寫 Release Notes 用的三個金鑰 (選填，沒有金鑰時 Release Notes 改用 commit 記錄，不能讓發版失敗)，沒有其他 secret。
 func TestBackendDeployWorkflowDeclaresSecrets(t *testing.T) {
 	workflow, _ := loadBackendCD(t)
 	secrets := workflowCallDeclarations(workflow, "secrets")
 
-	if account, ok := secrets[backendAccountIDSecret]; !ok || account.Required {
-		t.Errorf("%s 必須宣告為非必填的 secret (required: false，由 production environment 提供，呼叫端不傳入)，實際是 %+v (有宣告：%v)", backendAccountIDSecret, account, ok)
+	if account, ok := secrets[backendAccountIDSecret]; !ok || !account.Required {
+		t.Errorf("%s 必須宣告為必填的 secret (required: true)：呼叫端沒傳入時 secret 會是空字串而不報錯，實際是 %+v (有宣告：%v)", backendAccountIDSecret, account, ok)
 	}
-	for _, name := range []string{"LKAI_ANTHROPIC_API_KEY", "LKAI_OPENAI_API_KEY", "LKAI_GEMINI_API_KEY"} {
+	for _, name := range backendReleaseSecrets {
 		declaration, ok := secrets[name]
 		if !ok {
 			t.Errorf("reusable workflow 必須宣告 secret %s：release job 要用它撰寫 Release Notes", name)
@@ -376,17 +406,22 @@ func TestBackendDeployWorkflowDeclaresSecrets(t *testing.T) {
 			t.Errorf("secret %s 必須是選填：沒有金鑰時 Release Notes 改用 commit 記錄，不能讓發版失敗", name)
 		}
 	}
-	declared := append([]string{backendAccountIDSecret}, backendCallerSecrets...)
-	if got, want := slices.Sorted(maps.Keys(secrets)), slices.Sorted(slices.Values(declared)); !slices.Equal(got, want) {
+	if got, want := slices.Sorted(maps.Keys(secrets)), slices.Sorted(slices.Values(backendCallerSecrets)); !slices.Equal(got, want) {
 		t.Errorf("reusable workflow 宣告的 secret 必須是 %q，實際是 %q", want, got)
 	}
 }
 
-// TestBackendCDAccountIDComesFromProductionEnvironment 確認帳號 ID 只由 production environment 提供：
-// reusable workflow 裡每個引用 secrets.AWS_ACCOUNT_ID 的 job 都宣告 environment: production (沒有宣告 environment 的 job 讀不到 environment 的 secret，只會得到空字串)，
-// 而且至少有一個 job 引用它 (deploy)；呼叫端不傳入也不引用它 (呼叫的 job 不能使用 environment，讀不到；environment 的 secret 也不能由呼叫端傳入)。
+// TestBackendCDAccountIDComesFromProductionEnvironment 確認帳號 ID 由 production environment 提供，而且呼叫端確實傳入：
+//   - reusable workflow 把 AWS_ACCOUNT_ID 宣告為必填，而且只有宣告 environment: production 的 job 引用 secrets.AWS_ACCOUNT_ID
+//     (沒有宣告 environment 的 job 拿不到 environment 的值，只會得到空字串)，至少有一個 job 引用它 (deploy)。
+//   - Backend CD 與 Backend Go CD 兩個呼叫端都以指名方式傳入，secrets 的鍵剛好是 AWS_ACCOUNT_ID 加三個 LKAI_*，值都是同名運算式，不使用 inherit
+//     (依 GitHub 文件，呼叫端仍須傳入，即使 secret 只存在 environment 也可以指名傳入)；呼叫的 job 本身不能宣告 environment。
 func TestBackendCDAccountIDComesFromProductionEnvironment(t *testing.T) {
 	workflow, _ := loadBackendCD(t)
+	if account, ok := workflowCallDeclarations(workflow, "secrets")[backendAccountIDSecret]; !ok || !account.Required {
+		t.Errorf("%s 必須宣告為必填的 secret (required: true)，否則呼叫端沒傳入時 secret 會是空字串而不報錯，實際是 %+v (有宣告：%v)", backendAccountIDSecret, account, ok)
+	}
+
 	referencing := 0
 	for _, jobName := range backendCDJobs {
 		job := mustJob(t, workflow, jobName)
@@ -395,36 +430,40 @@ func TestBackendCDAccountIDComesFromProductionEnvironment(t *testing.T) {
 		}
 		referencing++
 		if environment, has := textAt(job, "environment"); !has || environment != "production" {
-			t.Errorf("job %s 引用了 secrets.%s，就必須宣告 environment: production (它是 production environment 的 secret)，實際是 %q (有宣告：%v)", jobName, backendAccountIDSecret, environment, has)
+			t.Errorf("job %s 引用了 secrets.%s，就必須宣告 environment: production (只有宣告 environment 的 job 才拿得到 environment 的值)，實際是 %q (有宣告：%v)", jobName, backendAccountIDSecret, environment, has)
 		}
 	}
 	if referencing == 0 {
 		t.Errorf("reusable workflow 沒有任何 job 引用 secrets.%s，檢查等於沒有做", backendAccountIDSecret)
 	}
 
-	caller := loadBackendCaller(t)
-	secretsNode, _ := contract.Lookup(mustJob(t, caller, backendCDCallJob), "secrets")
-	if slices.Contains(mappingKeys(secretsNode), backendAccountIDSecret) {
-		t.Errorf("呼叫端不能傳入 %s：它是 production environment 的 secret，呼叫的 job 讀不到它 (會傳成空字串)，由被呼叫的 deploy job 自己取得", backendAccountIDSecret)
+	// callers 是兩個呼叫端 workflow 與各自的呼叫 job 名稱，兩個都必須傳入帳號 ID
+	callers := []struct {
+		// workflow 是呼叫端 workflow。
+		workflow *contract.Workflow
+		// jobName 是呼叫端 workflow 唯一的呼叫 job 名稱。
+		jobName string
+	}{
+		{loadBackendCaller(t), backendCDCallJob},
+		{loadBackendGoCaller(t), backendGoCDCallJob},
 	}
-	if slices.Contains(referencedNames(secretReference, allTexts(caller.Document)), backendAccountIDSecret) {
-		t.Errorf("呼叫端不能引用 secrets.%s：呼叫的 job 沒有 environment，讀不到它", backendAccountIDSecret)
+	for _, caller := range callers {
+		requireCallerPassesSecrets(t, caller.workflow, caller.jobName)
+		if _, has := contract.Lookup(mustJob(t, caller.workflow, caller.jobName), "environment"); has {
+			t.Errorf("%s 的呼叫 job %s 不能宣告 environment：environment 要在被呼叫的 workflow 的 deploy job 宣告", caller.workflow.Path, caller.jobName)
+		}
 	}
 }
 
 // TestBackendCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-backend-component.yml 呼叫 reusable workflow，
 // 而且只是呼叫 (沒有 runs-on、steps 與 environment)；傳入的輸入都是 reusable workflow 宣告過的，必填的輸入都有傳；
-// secret 以指名的方式逐一傳入 (不是 inherit)，就是 release 用的三個金鑰，每個都是同名的 ${{ secrets.<名稱> }}；
-// 不傳 AWS_ACCOUNT_ID (production environment 的 secret，由被呼叫的 deploy job 自己取得，見 TestBackendCDAccountIDComesFromProductionEnvironment)。
+// secret 以指名的方式逐一傳入 (不是 inherit)，鍵剛好是 AWS_ACCOUNT_ID 加 release 用的三個 LKAI_* 金鑰，每個都是同名的 ${{ secrets.<名稱> }}
+// (帳號 ID 只存在 production environment，仍須由呼叫端傳入，見 TestBackendCDAccountIDComesFromProductionEnvironment)。
 func TestBackendCDCallsReusableWorkflow(t *testing.T) {
 	caller := loadBackendCaller(t)
 	reusable, _ := loadBackendCD(t)
 	requireReusableCall(t, caller, backendCDCallJob, backendDeployWorkflowFile, reusable)
-
-	secretsNode, _ := contract.Lookup(mustJob(t, caller, backendCDCallJob), "secrets")
-	if got, want := slices.Sorted(slices.Values(mappingKeys(secretsNode))), slices.Sorted(slices.Values(backendCallerSecrets)); !slices.Equal(got, want) {
-		t.Errorf("呼叫端必須以指名方式傳入的 secret 是 %q，實際是 %q", want, got)
-	}
+	requireCallerPassesSecrets(t, caller, backendCDCallJob)
 }
 
 // TestBackendCDCallerPassesPythonInputs 確認呼叫端傳給 reusable workflow 的 Python 元件輸入：
@@ -885,8 +924,9 @@ func TestBackendCDAssumesProductionRoleThroughOIDC(t *testing.T) {
 }
 
 // TestBackendCDChecksAccountIDSecret 確認 deploy job 在取得 AWS 憑證之前，先檢查它取得的 AWS_ACCOUNT_ID 是 12 位數字：
-// production environment 沒有設定這個 secret 時它會是空字串而不是錯誤，不檢查的話角色 ARN 不完整，錯誤很難看出原因。
-// 檢查失敗時 exit 1，而且訊息不印出帳號 ID。
+// 呼叫端沒有傳入，或 production environment 沒有設定這個 secret 時它會是空字串而不是錯誤 (required: true 只檢查呼叫端有沒有傳入，不檢查值)，
+// 不檢查的話角色 ARN 不完整，錯誤很難看出原因。
+// 檢查失敗時 exit 1，而且訊息同時說明「呼叫端沒有傳入」與「production environment 沒有設定或內容不正確」兩種原因，不印出帳號 ID。
 func TestBackendCDChecksAccountIDSecret(t *testing.T) {
 	_, steps := loadBackendCD(t)
 	check, ok := findStep(steps["deploy"], func(step stepView) bool {
@@ -915,6 +955,12 @@ func TestBackendCDChecksAccountIDSecret(t *testing.T) {
 			if strings.Contains(token, "$AWS_ACCOUNT_ID") || strings.Contains(token, "${AWS_ACCOUNT_ID") {
 				t.Errorf("檢查帳號 ID 的步驟不能把帳號 ID 印出來，但指令 %q 展開了它", command)
 			}
+		}
+	}
+	// 錯誤訊息要讓人分得出兩種原因：呼叫端沒有傳入 (值為空)，以及 production environment 沒有設定或內容不正確
+	for _, reason := range []string{"呼叫端沒有傳入", "production environment 沒有設定"} {
+		if !strings.Contains(check.Run, reason) {
+			t.Errorf("檢查帳號 ID 的步驟的錯誤訊息必須說明可能的原因「%s」", reason)
 		}
 	}
 }
@@ -1865,7 +1911,7 @@ func TestBackendCDDoesNotDeployAiParser(t *testing.T) {
 // reusable workflow 中，AWS_ACCOUNT_ID 只有 deploy job 讀取，release job 只讀 lkai 的金鑰，build job 什麼都不讀，
 // 三個 job 都不讀取任何 variable (區域由呼叫端以輸入傳入，不依賴 environment 的變數)；
 // workflow 與 job 層級的 env 不含 secret，舊版讀取的長期金鑰與 repository secret 名稱在兩個 workflow 都不再出現；
-// 呼叫端不讀取任何 variable，只讀取指名傳入的三個 lkai 金鑰 (不讀取 AWS_ACCOUNT_ID)。
+// 呼叫端不讀取任何 variable，只讀取指名傳入的四個 secret (AWS_ACCOUNT_ID 加三個 lkai 金鑰)。
 func TestBackendCDSecretsAndVariablesAreScoped(t *testing.T) {
 	workflow, _ := loadBackendCD(t)
 

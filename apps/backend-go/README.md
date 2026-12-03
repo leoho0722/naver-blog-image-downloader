@@ -252,7 +252,7 @@ go test -race ./...
 
 Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 
-- **版號**：`apps/backend-go/VERSION`，純文字，只有一行 X.Y.Z（首版 `1.0.0`）。Go 程式、AI 解析器模板（`infra/ai-parser.yaml`）或它的正式參數檔（`infra/params/prod-ai-parser.json`）有變動，都要 bump 這個版號才會部署；新功能或行為變更 bump minor，bug 修正 bump patch（規則見根目錄的 `CLAUDE.md`）。
+- **版號**：`apps/backend-go/VERSION`，純文字，只有一行 X.Y.Z（第一個發布的版本是 `1.0.1`）。Go 程式、AI 解析器模板（`infra/ai-parser.yaml`）或它的正式參數檔（`infra/params/prod-ai-parser.json`）有變動，都要 bump 這個版號才會部署；新功能或行為變更 bump minor，bug 修正 bump patch（規則見根目錄的 `CLAUDE.md`）。
 - **流程**：合併到 `main` 後，Backend Go CI 成功會觸發 **Backend Go CD**（`.github/workflows/backend-go-cd.yml`）：在沒有 AWS 權限的 job 以 `apps/backend-go/Dockerfile` 建置 `linux/amd64` 映像，推送到正式 Go ECR repository（標籤 `<版號>-<commit 前 12 碼>`），以 GitHub OIDC 取得正式部署角色，經正式 CloudFormation 執行角色更新 `prod-ai-parser`（傳入 `infra/params/prod-ai-parser.json` 與以 digest 指定的 `GoImageUri`），更新成功後才在部署的 commit 上建立 `backend-go-v<版號>` tag 與 Release。更新失敗時 CloudFormation 回滾，Backend Go CD 失敗，不建立 tag 與 Release。
 - **版號已發布時略過，不是失敗**：只改 Go 程式、模板或正式參數檔、沒有 bump 版號的合併，Backend Go CD 不建置、不更新任何 stack，只輸出 notice，逐一註明自上一個 Go tag 以來 `apps/backend-go`、`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 各自有沒有變更（每個路徑一行）；有變更代表還沒部署，要 bump 版號才會套用。Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 宣告的版號；tag 不存在才要求版號等於 `main` 宣告的版號，不相等時失敗（避免較舊的 commit 在較新的版本之後才部署）。
 - **與 Python 互相獨立**：Backend Go CD 只更新 `prod-ai-parser`，不更新 `prod-photo-resources` 與 `prod-api-gateway`；Python 發版（Backend CD）也不會重新部署 Go。兩者共用同一個可重複使用的部署 workflow（`.github/workflows/deploy-backend-component.yml`），保護措施相同（只部署 `main` 上由 push 觸發的 commit、版號必須等於 `main` 宣告的版號、部署 job 不執行該 commit 的腳本等）。同一次合併同時改到兩條發版線互相依賴的檔案時，先發提供 export 或讀取資料的一方（規則見 [`infra/README.md`](../../infra/README.md) 的「兩條發版線的部署順序」）。

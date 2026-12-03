@@ -1,6 +1,6 @@
 [project]
 name = "naver-blog-image-downloader-lambda"
-version = "1.7.0"
+version = "1.7.1"
 requires-python = ">=3.10"
 
 [tool.ruff]
