@@ -100,7 +100,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 
 1.2 查證（2026-12-02，GitHub 文件「Reuse workflows」「Events that trigger workflows」「OpenID Connect」）：
 - 以 `./.github/workflows/…` 參照同一 repo 的 reusable workflow 時，被呼叫的 workflow 來自與呼叫端相同的 commit；`workflow_run` 觸發的呼叫端 commit 是當下預設分支的最新 commit，所以被呼叫的部署步驟來自 `main`，不是被部署的 `head_sha`，符合上述選擇。
-- 被呼叫 workflow 的 job 可以宣告 `environment` 並讀取該 environment 的 secret；呼叫端的 job 不能用 `environment`，且仍須以 `secrets: inherit` 或指名傳入 secret，否則 secret 會變成空字串而不報錯。3.1 實作時查到 `AWS_ACCOUNT_ID` 只存在 production environment，呼叫端的 job 沒有 environment、讀不到它；依 GitHub 文件，environment secret 不能由呼叫端傳入，宣告 `environment` 的被呼叫 job 會使用該 environment 的 secret。因此 reusable workflow 以 `required: false` 宣告 `AWS_ACCOUNT_ID`，呼叫端不傳入，由宣告 `environment: production` 的 deploy job 直接讀取；呼叫端只指名傳入 repo 層級的三個 `LKAI_*`。被呼叫的 deploy job 讀得到這個 secret，要等合併後 6.1 的 CD 執行確認。文件沒有說明 environment 變數（`vars`）是否傳到被呼叫的 job：`AWS_REGION` 改以 `workflow_call` 的輸入傳入（3.1）。
+- 被呼叫 workflow 的 job 可以宣告 `environment` 並讀取該 environment 的 secret；呼叫端的 job 不能用 `environment`，且仍須以 `secrets: inherit` 或指名傳入 secret，否則 secret 會變成空字串而不報錯。`AWS_ACCOUNT_ID` 只存在 production environment。依 GitHub 文件（Reuse workflows 的 environment secret 一節），呼叫端仍須傳入，即使 secret 只存在 environment 也可以指名傳入（`AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}`），宣告 `environment` 的被呼叫 job 會拿到 environment 的值；呼叫端沒傳時會解析為空字串而不報錯。因此 reusable workflow 以 `required: true` 宣告 `AWS_ACCOUNT_ID`，兩個呼叫端都指名傳入它與三個 `LKAI_*`（不用 `inherit`）。修正紀錄：3.1 驗證時誤讀文件，改成 `required: false`、呼叫端不傳，PR #43 合併後 Backend CD 與 Backend Go CD 都在取得 AWS 憑證前因 `AWS_ACCOUNT_ID` 為空而失敗（沒有改動任何 AWS 資源），由 6.2 改回本段的做法。文件沒有說明 environment 變數（`vars`）是否傳到被呼叫的 job：`AWS_REGION` 改以 `workflow_call` 的輸入傳入（3.1）。
 - 權限在呼叫鏈中只能維持或縮小：呼叫端的 job 授予被呼叫 job 需要的最大權限（`contents: write`、`id-token: write`），被呼叫 workflow 的各 job 再各自縮小（`build` 只有 `contents: read`）。被呼叫 job 的 OIDC `sub` 與一般 job 相同（含 environment 名稱），01 的部署角色信任條件不必改。
 - environment 的保護規則套用在宣告它的被呼叫 job 上（依文件推論，3.1 以 01 的負向驗收方式確認）；巢狀最多十層，secret 只傳給直接被呼叫的 workflow。
 
@@ -158,7 +158,7 @@ AI 解析器模板本身不需要修改。替代方案：正式 Go 資源名稱�
 3. 以本分支的 Go 程式建置映像並推送到正式 Go ECR，經正式執行角色以 `infra/params/prod-ai-parser.json` 與 secret ARN 建立 `prod-ai-parser`。
 4. 經正式執行角色以本分支的模板與正式參數檔（已移除 `EnableAiParser`）更新 `prod-photo-resources` 與 `prod-api-gateway`，`PythonImageUri` 沿用現有 digest；change set 應只含 `AI_IMAGE_HOSTS`、AI 路由、整合、呼叫權限、AI 路由的節流與 CORS 允許標頭。
 5. 以 curl 驗收正式 AI 路由，並演練一次緊急止血與恢復。
-6. 合併：Backend CD 發布 `backend-v1.7.0`（共用 stack 為空變更或只換映像）、Backend Go CD 發布 `backend-go-v1.0.0`（`prod-ai-parser` 換成 `main` 建置的映像）、Web CD 發布 `web-v1.8.0`，Deploy Pages 部署一律顯示開關的建置。
+6. 合併：Backend CD 發布後端版本（共用 stack 為空變更或只換映像）、Backend Go CD 發布 Go 版本（`prod-ai-parser` 換成 `main` 建置的映像）。PR #43 合併後兩個 CD 因 `AWS_ACCOUNT_ID` 為空而失敗，6.2 修正時依 CLAUDE.md 做 patch bump，實際發布 `backend-v1.7.1` 與 `backend-go-v1.0.1`、Web CD 發布 `web-v1.8.0`，Deploy Pages 部署一律顯示開關的建置。
 
 從步驟 4 到合併之間，凍結其他會 bump 後端版號的合併：Backend CD 若以 `main` 上仍以開關控制 AI 路由、正式參數檔關閉它的模板更新，會移除剛上線的 AI 路由。
 

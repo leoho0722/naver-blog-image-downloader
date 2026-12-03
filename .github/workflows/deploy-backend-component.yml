@@ -20,10 +20,12 @@ name: Deploy Backend Component
 #   這裡刻意不設任何 concurrency，避免和呼叫端的 group 互相卡死。
 # - 授予這裡各 job 需要的最大權限（contents: write、id-token: write）；權限只能沿呼叫鏈維持或縮小，
 #   所以這裡的 workflow 與各 job 再各自縮小。
-# - 以指名方式傳入 release 撰寫 Release Notes 用的三個金鑰（沒有傳入的 secret 在這裡會是空字串而不是錯誤）。
-#   帳號 ID（AWS_ACCOUNT_ID）不由呼叫端傳入：它是 production environment 的 secret，
-#   呼叫端的 job 不能使用 environment，讀不到它；被呼叫的 deploy job 宣告 environment: production，
-#   GitHub 會讓它使用該 environment 的 secret（environment 的 secret 不能由呼叫端傳入）。
+# - 以指名方式傳入四個 secret，不使用 secrets: inherit：帳號 ID（AWS_ACCOUNT_ID）與 release 撰寫 Release Notes 用的三個金鑰（LKAI_*）。
+#   依 GitHub 文件（Reuse workflows 的 environment secret 一節）：呼叫端仍須傳入 secret，
+#   即使 secret 只存在 environment，也要以同名運算式指名傳入（AWS_ACCOUNT_ID 就是這樣，它只存在 production environment）；
+#   被呼叫的 workflow 裡宣告 environment 的 job（這裡是 deploy job 的 environment: production）會拿到該 environment 的值。
+#   呼叫端沒有傳入時，secret 會解析為空字串而不是錯誤，所以 AWS_ACCOUNT_ID 在這裡宣告為 required: true；
+#   但 required: true 只檢查呼叫端有沒有傳入，不檢查值，值是否正確由 deploy job 的 Check account ID secret 步驟檢查。
 # - 以輸入傳入區域：呼叫端的 job 讀不到 environment 的變數，文件也沒有說明被呼叫的 job 是否讀得到，
 #   所以區域不依賴 vars，由呼叫端明確傳入。
 #
@@ -115,13 +117,15 @@ on:
         default: ""
         type: string
     secrets:
-      # 部署角色、執行角色與 ECR 網址使用的帳號 ID。它是 production environment 的 secret，不由呼叫端傳入：
-      # 只有宣告 environment: production 的 deploy job 能引用它（其他 job 讀到的是空字串）。
-      # 這裡仍要宣告名稱，actionlint 才認得 deploy job 裡的 secrets.AWS_ACCOUNT_ID；所以是 required: false，
-      # 呼叫端不傳也不會失敗。deploy job 會在取得 AWS 憑證前檢查它是 12 位數字，沒有設定時在那裡失敗
+      # 部署角色、執行角色與 ECR 網址使用的帳號 ID。它只存在 production environment：
+      # 呼叫端必須以同名運算式指名傳入（AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}），宣告 environment: production 的 deploy job 會拿到該 environment 的值；
+      # 只有 deploy job 引用它，其他 job 不引用。
+      # 呼叫端沒有傳入時，secret 會解析為空字串而不是錯誤，所以宣告為 required: true，讓沒傳的呼叫端在被呼叫的 workflow 一開始就失敗；
+      # required: true 只檢查呼叫端有沒有傳入，不檢查值，所以 deploy job 會在取得 AWS 憑證前再檢查它是 12 位數字，
+      # 值為空（沒傳入）或 production environment 沒有設定或內容不正確時，在那裡失敗
       AWS_ACCOUNT_ID:
-        description: "Provided by the production environment of the deploy job. Callers must not pass it."
-        required: false
+        description: "帳號 ID：呼叫端必須以同名的 secrets 運算式指名傳入；它只存在 production environment，宣告 environment: production 的 deploy job 會拿到 environment 的值"
+        required: true
       # 以下三個是 lkai 撰寫 Release Notes 用的金鑰，只有 release job 讀取；
       # 沒有傳入時 lkai 失敗，Release Notes 改用原始的 commit 記錄，不讓發版失敗
       LKAI_ANTHROPIC_API_KEY:
@@ -478,7 +482,7 @@ jobs:
       needs.build.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # 只有宣告 production environment 的 job 讀得到 AWS_ACCOUNT_ID（environment secret，呼叫端不傳入），
+    # 只有宣告 production environment 的 job 會拿到 environment 的 AWS_ACCOUNT_ID（呼叫端仍須以同名運算式指名傳入，見上方 secrets 的說明），
     # 部署角色也只信任使用 production environment 的 workflow（environment 只允許 main 部署）
     environment: production
     # 只有這個 job 能申請 OIDC token；它不安裝套件、不執行該 commit 的腳本，只載入 build 建好的映像
@@ -567,15 +571,16 @@ jobs:
           fi
           echo "版號 ${VERSION} 就是 main 目前宣告的版號"
 
-      # 這個 job 宣告了 environment: production，AWS_ACCOUNT_ID 取自該 environment 的 secret（不是呼叫端傳入的）。
-      # environment 沒有設定它時，secret 會是空字串而不是錯誤，這裡先擋下來；
+      # 這個 job 宣告了 environment: production，呼叫端以同名運算式指名傳入 AWS_ACCOUNT_ID，這個 job 拿到的是 environment 的值。
+      # 呼叫端沒有傳入，或 production environment 沒有設定它時，secret 會是空字串而不是錯誤
+      # （required: true 只檢查呼叫端有沒有傳入，不檢查值），這裡先擋下來；
       # 否則下一個步驟會以不完整的角色 ARN 取得 AWS 憑證，錯誤訊息很難看出原因。訊息不印出帳號 ID
       - name: Check account ID secret
         env:
           AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
         run: |
           if ! [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
-            echo "::error::AWS_ACCOUNT_ID 不是 12 位數字：production environment 沒有設定這個 secret，或內容不正確"
+            echo "::error::AWS_ACCOUNT_ID 不是 12 位數字：呼叫端沒有傳入這個 secret，或 production environment 沒有設定它、內容不正確"
             exit 1
           fi
 

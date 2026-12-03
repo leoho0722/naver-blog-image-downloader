@@ -247,7 +247,7 @@ S3 路徑格式：`whatsnew/<version>/whats_new_<locale>.json`
 
 **GitHub 設定**：`production` environment（部署分支只允許 `main`）的 secret `AWS_ACCOUNT_ID`；repository secret `LKAI_ANTHROPIC_API_KEY`（Release Notes）。Backend CD 不再使用任何 AWS 金鑰。區域與帳號 ID 的來源：
 - **區域**（`ap-northeast-1`）由 `backend-cd.yml` 以輸入 `aws_region` 傳給可重複使用的 workflow，不再讀 `production` environment 的變數 `AWS_REGION`（呼叫端的 job 不能使用 environment，讀不到它）。
-- **帳號 ID** `AWS_ACCOUNT_ID` 不由呼叫端傳入：它是 `production` environment 的 secret，由被呼叫的 workflow 裡宣告 `environment: production` 的 `deploy` job 直接讀取，並在取得 AWS 憑證前檢查它是 12 位數字。呼叫端只以指名的方式傳入 Release Notes 用的三個 `LKAI_*` 金鑰。
+- **帳號 ID** `AWS_ACCOUNT_ID` 只存在 `production` environment 的 secret，兩個呼叫端（`backend-cd.yml` 與 `backend-go-cd.yml`）都以同名運算式指名傳入（依 GitHub 文件，呼叫端仍須傳入 secret，即使它只存在 environment 也可以指名傳入）；被呼叫的 workflow 裡宣告 `environment: production` 的 `deploy` job 拿到的是 environment 的值，並在取得 AWS 憑證前檢查它是 12 位數字。沒傳入時 secret 會解析為空字串而不報錯，所以可重複使用的 workflow 把它宣告為 `required: true`（只檢查呼叫端有沒有傳入，不檢查值）。呼叫端另以指名的方式傳入 Release Notes 用的三個 `LKAI_*` 金鑰，不使用 `secrets: inherit`。
 
 **發版流程**：修改 `apps/backend/pyproject.toml` 的 `project.version` → 經 PR merge 到 main → Backend CI 綠 → Backend CD 自動部署並建立 `backend-v<version>` release。程式、共用模板或參數檔有變動都要 bump 版號，沒有 bump 時 Backend CD 在 build job 失敗、不部署。
 
