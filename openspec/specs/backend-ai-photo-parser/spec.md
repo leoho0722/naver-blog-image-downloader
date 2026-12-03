@@ -6,9 +6,9 @@ Provide a test-environment path for AI-assisted extraction of high-quality photo
 
 ## Requirements
 
-### Requirement: Test API submits AI photo extraction asynchronously
+### Requirement: API submits AI photo extraction asynchronously
 
-The test API Gateway deployment SHALL route `POST /api/photos/agent` to the Go backend. The request SHALL contain a `blog_url` identifying a single public Naver Blog article on `blog.naver.com` or `m.blog.naver.com` over HTTPS and a UUID in the `Idempotency-Key` header. Go SHALL accept the article forms `/{blogId}/{logNo}`, `/PostView.naver?blogId=…&logNo=…`, `/PostView.nhn?blogId=…&logNo=…`, and `/{blogId}?logNo=…` with other query parameters ignored, and SHALL normalize each to `https://blog.naver.com/{blogId}/{logNo}`. The Go backend SHALL persist the initial job with `expires_at` set to 8 minutes after submission and SHALL return HTTP 202 with `job_id` and `status: "processing"` after confirming background dispatch or worker receipt. When the Lambda initialization could not configure the photo parser, the endpoint SHALL return HTTP 503 without creating a job or dispatching. Dispatch outcomes SHALL be classified as confirmed, unknown, or definitely rejected: timeouts, missing responses, Lambda throttling (HTTP 429), function update conflicts (HTTP 409), and service-side errors SHALL be unknown and SHALL leave the job processing with an HTTP 503 response; only errors that a retry cannot change, such as access denied, missing function, or invalid request (HTTP 400, 403, 404, 413), SHALL be definite rejections that persist the job as `failed` and return HTTP 500 with an `error` message. The test API, Lambda functions and their asynchronous workers, IAM roles and policies, and the S3 bucket for jobs and ZIP files SHALL use dedicated test resources. The production API deployment SHALL reject the AI route. The production Web build SHALL use the production API configuration. Error messages returned to the Web SHALL use plain language that a non-technical user can act on and SHALL NOT ask the user to act on internal identifiers such as the `Idempotency-Key`.
+The test and production API Gateway deployments SHALL each route `POST /api/photos/agent` to the Go backend of the same environment. The request SHALL contain a `blog_url` identifying a single public Naver Blog article on `blog.naver.com` or `m.blog.naver.com` over HTTPS and a UUID in the `Idempotency-Key` header. Go SHALL accept the article forms `/{blogId}/{logNo}`, `/PostView.naver?blogId=…&logNo=…`, `/PostView.nhn?blogId=…&logNo=…`, and `/{blogId}?logNo=…` with other query parameters ignored, and SHALL normalize each to `https://blog.naver.com/{blogId}/{logNo}`. The Go backend SHALL persist the initial job with `expires_at` set to 8 minutes after submission and SHALL return HTTP 202 with `job_id` and `status: "processing"` after confirming background dispatch or worker receipt. When the Lambda initialization could not configure the photo parser, the endpoint SHALL return HTTP 503 without creating a job or dispatching. Dispatch outcomes SHALL be classified as confirmed, unknown, or definitely rejected: timeouts, missing responses, Lambda throttling (HTTP 429), function update conflicts (HTTP 409), and service-side errors SHALL be unknown and SHALL leave the job processing with an HTTP 503 response; only errors that a retry cannot change, such as access denied, missing function, or invalid request (HTTP 400, 403, 404, 413), SHALL be definite rejections that persist the job as `failed` and return HTTP 500 with an `error` message. Each environment's API, Lambda functions and their asynchronous workers, IAM roles and policies, and the S3 bucket for jobs and ZIP files SHALL be that environment's own resources: a test request SHALL NOT reach a production resource, and a production request SHALL NOT reach a test resource. The production Web build SHALL use the production API configuration. Error messages returned to the Web SHALL use plain language that a non-technical user can act on and SHALL NOT ask the user to act on internal identifiers such as the `Idempotency-Key`.
 
 #### Scenario: Accept an eligible test request
 
@@ -63,10 +63,10 @@ The test API Gateway deployment SHALL route `POST /api/photos/agent` to the Go b
 - **WHEN** background dispatch fails with Lambda throttling or a function update conflict
 - **THEN** the endpoint returns HTTP 503 and the job remains `processing`
 
-#### Scenario: Reject AI submission in production
+#### Scenario: Accept AI submission in production
 
-- **WHEN** a client sends `POST /api/photos/agent` to the production deployment
-- **THEN** production rejects the request before any AI extraction starts
+- **WHEN** a client submits a valid public Naver Blog article with an `Idempotency-Key` to the production AI endpoint and background dispatch succeeds
+- **THEN** the endpoint returns HTTP 202 with a job ID and `status: "processing"`, and the production Go function stores the job in the production bucket
 
 #### Scenario: Test extraction and packaging stay in the test environment
 
@@ -74,76 +74,108 @@ The test API Gateway deployment SHALL route `POST /api/photos/agent` to the Go b
 - **WHEN** a tester runs both extraction modes and downloads a selected subset
 - **THEN** each request and worker uses the corresponding test Lambda and its test IAM role, and the jobs and ZIP files are stored in the shared test bucket
 
+#### Scenario: Production extraction and packaging stay in the production environment
+
+- **GIVEN** the production Web build uses the production API
+- **WHEN** a user runs both extraction modes and downloads a selected subset
+- **THEN** each request and worker uses the corresponding production Lambda and its production IAM role, and the jobs and ZIP files are stored in the production bucket
+
 
 <!-- @trace
-source: add-go-agent-photo-parser
-updated: 2026-12-01
+source: 02-launch-ai-parser-in-production
+updated: 2026-12-04
 code:
-  - .devcontainer/devcontainer.json
-  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-backend-component.yml
   - .github/workflows/deploy-pages.yml
-  - .github/workflows/web-ci.yml
+  - CLAUDE.md
   - README.md
-  - apps/backend-go/Dockerfile
   - apps/backend-go/README.md
-  - apps/backend-go/candidates.go
-  - apps/backend-go/go.mod
-  - apps/backend-go/go.sum
-  - apps/backend-go/job_store.go
-  - apps/backend-go/main.go
-  - apps/backend-go/observability.go
-  - apps/backend-go/parser.go
-  - apps/backend-go/secret.go
-  - apps/backend-go/submit.go
-  - apps/backend-go/testdata/naver_smarteditor_mobile.html
-  - apps/backend-go/worker.go
+  - apps/backend-go/VERSION
+  - apps/backend/README.md
   - apps/backend/pyproject.toml
-  - apps/backend/src/job_store/base.py
-  - apps/backend/src/job_store/job.py
-  - apps/backend/src/routes/photos.py
   - apps/web/.env.example
-  - apps/web/.npmrc
-  - apps/web/leokit-scope-plugin.ts
-  - apps/web/package.json
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
-  - apps/web/src/components/blog-input/leokit-blog-controls.css
-  - apps/web/src/components/download/DownloadProgress.tsx
-  - apps/web/src/lib/api/client.ts
-  - apps/web/src/lib/api/photos.ts
   - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/lib/i18n/messages/zh-TW.json
   - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/pages/GalleryPage.tsx
   - apps/web/src/vite-env.d.ts
-  - apps/web/vite.config.ts
   - infra/README.md
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
+  - infra/account-bootstrap.yaml
+  - infra/ai-parser.yaml
+  - infra/api-gateway.yaml
+  - infra/params/naver-account-bootstrap.json
+  - infra/params/prod-ai-parser.json
+  - infra/params/prod-api-gateway.json
+  - infra/params/prod-photo-resources.json
+  - infra/params/test-api-gateway.json
+  - infra/params/test-photo-resources.json
+  - infra/photo-resources.yaml
 tests:
-  - apps/backend-go/candidates_test.go
   - apps/backend-go/infra_contract_test.go
-  - apps/backend-go/job_state_test.go
-  - apps/backend-go/observability_test.go
-  - apps/backend-go/parser_test.go
-  - apps/backend-go/secret_test.go
-  - apps/backend-go/submit_test.go
-  - apps/backend-go/worker_claim_test.go
-  - apps/backend/tests/fixtures/ai-photo-jobs.json
-  - apps/backend/tests/test_ai_image_download.py
-  - apps/backend/tests/test_ai_job_state.py
-  - apps/backend/tests/test_ai_packaging.py
-  - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
   - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
-  - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
-  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
+  - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/account/policy_test.go
+  - infra/contract/aiparser/ai_parser_test.go
+  - infra/contract/shared/api_gateway_test.go
+  - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/deploy_test_test.go
+  - infra/contract/workflows/helpers_test.go
+-->
+
+
+<!-- @trace
+source: 02-launch-ai-parser-in-production
+updated: 2026-12-04
+code:
+  - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-go-cd.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-backend-component.yml
+  - .github/workflows/deploy-pages.yml
+  - CLAUDE.md
+  - README.md
+  - apps/backend-go/README.md
+  - apps/backend-go/VERSION
+  - apps/backend/README.md
+  - apps/backend/pyproject.toml
+  - apps/web/.env.example
+  - apps/web/src/components/blog-input/BlogInputForm.tsx
+  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/vite-env.d.ts
+  - infra/README.md
+  - infra/account-bootstrap.yaml
+  - infra/ai-parser.yaml
+  - infra/api-gateway.yaml
+  - infra/params/naver-account-bootstrap.json
+  - infra/params/prod-ai-parser.json
+  - infra/params/prod-api-gateway.json
+  - infra/params/prod-photo-resources.json
+  - infra/params/test-api-gateway.json
+  - infra/params/test-photo-resources.json
+  - infra/photo-resources.yaml
+tests:
+  - apps/backend-go/infra_contract_test.go
+  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/account/policy_test.go
+  - infra/contract/aiparser/ai_parser_test.go
+  - infra/contract/shared/api_gateway_test.go
+  - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/deploy_test_test.go
+  - infra/contract/workflows/helpers_test.go
 -->
 
 ---
@@ -809,4 +841,229 @@ tests:
   - apps/backend/tests/test_ai_packaging.py
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
+-->
+
+---
+### Requirement: Production AI extraction runs on dedicated production resources
+
+CloudFormation SHALL provision the production Go Lambda function, its execution role, and its log group from the AI parser template with the production parameter file, in a stack separate from the production photo resources and API Gateway stacks, with resource names derived from that stack's name. The production AI parser stack SHALL read the production bucket name from the export of the production photo resources stack, so that the Go function uses the bucket that the production Python function uses. The production API Gateway stack SHALL add the `POST /api/photos/agent` route, its integration with the Go function exported by the production AI parser stack, and the invoke permission. Neither API Gateway stack SHALL define an `OPTIONS` route. The Go function SHALL receive the Anthropic credential only as the ARN of a production Secrets Manager secret in `ANTHROPIC_SECRET_ARN`, its role SHALL allow `secretsmanager:GetSecretValue` only on that secret, and the function configuration SHALL NOT contain the API key. The production stage SHALL throttle `POST /api/photos/agent` to 2 requests per second with a burst of 5 and SHALL keep the existing throttling of every other route. Setting the reserved concurrency of the production Go function to 0 SHALL stop AI extraction without affecting the Python routes.
+
+#### Scenario: Package an AI job in production
+
+- **GIVEN** the production AI parser stack is deployed and a production AI job has completed
+- **WHEN** a user requests a ZIP of that job's photos
+- **THEN** the production Python function packages the photos from the production bucket and returns a signed URL for the ZIP
+
+#### Scenario: Throttle only the AI route
+
+- **WHEN** a client sends more than 5 requests to `POST /api/photos/agent` of the production API within one second while another client submits to `POST /api/photos`
+- **THEN** the requests to the AI route beyond the limit receive HTTP 429, and the request to `POST /api/photos` is not rejected by that limit
+
+#### Scenario: Keep the API key out of the production function configuration
+
+- **GIVEN** the production AI parser stack is deployed with a production secret ARN
+- **WHEN** an operator reads the production Go function configuration
+- **THEN** its environment contains the secret ARN and no API key value
+
+#### Scenario: Stop AI extraction in an emergency
+
+- **GIVEN** the production AI route is deployed
+- **WHEN** an operator sets the reserved concurrency of the production Go function to 0 and a client submits an article to the AI endpoint
+- **THEN** the submission fails without a model request, and a submission to `POST /api/photos` still succeeds
+
+
+<!-- @trace
+source: 02-launch-ai-parser-in-production
+updated: 2026-12-04
+code:
+  - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-go-cd.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-backend-component.yml
+  - .github/workflows/deploy-pages.yml
+  - CLAUDE.md
+  - README.md
+  - apps/backend-go/README.md
+  - apps/backend-go/VERSION
+  - apps/backend/README.md
+  - apps/backend/pyproject.toml
+  - apps/web/.env.example
+  - apps/web/src/components/blog-input/BlogInputForm.tsx
+  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/vite-env.d.ts
+  - infra/README.md
+  - infra/account-bootstrap.yaml
+  - infra/ai-parser.yaml
+  - infra/api-gateway.yaml
+  - infra/params/naver-account-bootstrap.json
+  - infra/params/prod-ai-parser.json
+  - infra/params/prod-api-gateway.json
+  - infra/params/prod-photo-resources.json
+  - infra/params/test-api-gateway.json
+  - infra/params/test-photo-resources.json
+  - infra/photo-resources.yaml
+tests:
+  - apps/backend-go/infra_contract_test.go
+  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/account/policy_test.go
+  - infra/contract/aiparser/ai_parser_test.go
+  - infra/contract/shared/api_gateway_test.go
+  - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/deploy_test_test.go
+  - infra/contract/workflows/helpers_test.go
+-->
+
+---
+### Requirement: The AI route answers cross-origin requests in production
+
+The production API SHALL answer cross-origin preflight requests through its API Gateway CORS configuration, allowing the origin `*`, the methods `OPTIONS` and `POST`, and the request headers `content-type` and `idempotency-key`, without invoking the Go function. Adding the AI route SHALL NOT change the origin or methods that the production API allows for the existing Python routes; the only change to their CORS behavior SHALL be the additionally allowed `idempotency-key` header.
+
+#### Scenario: Answer the AI preflight in production
+
+- **WHEN** a browser on the production Web origin sends a preflight `OPTIONS` request for `POST /api/photos/agent` that asks to send `Content-Type` and `Idempotency-Key`
+- **THEN** the production API returns HTTP 204 with headers that allow that origin, the `POST` method, and both request headers, and the Go function is not invoked
+
+##### Example: Preflight response headers
+
+- **GIVEN** an `OPTIONS /api/photos/agent` request with `Access-Control-Request-Method: POST` and `Access-Control-Request-Headers: content-type,idempotency-key`
+- **WHEN** the production API responds
+- **THEN** the status is 204, `access-control-allow-origin` is `*`, `access-control-allow-methods` is `OPTIONS,POST`, and `access-control-allow-headers` is `content-type,idempotency-key`
+
+#### Scenario: Keep the Python routes' CORS origin and methods
+
+- **WHEN** a browser sends a preflight request for `POST /api/photos` to the production API that asks to send `Content-Type`
+- **THEN** the response is HTTP 204 and still allows the origin `*` and the methods `OPTIONS,POST`, as before the AI route was added
+
+
+<!-- @trace
+source: 02-launch-ai-parser-in-production
+updated: 2026-12-04
+code:
+  - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-go-cd.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-backend-component.yml
+  - .github/workflows/deploy-pages.yml
+  - CLAUDE.md
+  - README.md
+  - apps/backend-go/README.md
+  - apps/backend-go/VERSION
+  - apps/backend/README.md
+  - apps/backend/pyproject.toml
+  - apps/web/.env.example
+  - apps/web/src/components/blog-input/BlogInputForm.tsx
+  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/vite-env.d.ts
+  - infra/README.md
+  - infra/account-bootstrap.yaml
+  - infra/ai-parser.yaml
+  - infra/api-gateway.yaml
+  - infra/params/naver-account-bootstrap.json
+  - infra/params/prod-ai-parser.json
+  - infra/params/prod-api-gateway.json
+  - infra/params/prod-photo-resources.json
+  - infra/params/test-api-gateway.json
+  - infra/params/test-photo-resources.json
+  - infra/photo-resources.yaml
+tests:
+  - apps/backend-go/infra_contract_test.go
+  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/account/policy_test.go
+  - infra/contract/aiparser/ai_parser_test.go
+  - infra/contract/shared/api_gateway_test.go
+  - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/deploy_test_test.go
+  - infra/contract/workflows/helpers_test.go
+-->
+
+---
+### Requirement: Go releases deploy production through their own workflow
+
+The Go backend SHALL keep its semantic version in `apps/backend-go/VERSION`. When Backend Go CI succeeds for a push to `main` and that version has no `backend-go-v<version>` tag, the Backend Go CD workflow SHALL build the Go image in a job without deployment credentials, push it to the production Go ECR repository with a tag that contains the version and the commit, update the production AI parser stack through the production execution role by passing its parameter file and the new Go image, and create the `backend-go-v<version>` tag and Release on the deployed commit only after the stack update succeeds. When the tag already exists, the workflow SHALL skip deployment and report a notice that states whether the Go source under `apps/backend-go`, the AI parser template, or its production parameter file changed since the last Go release. Runs of the Backend Go CD workflow SHALL be serialized as whole runs. A Python release SHALL NOT redeploy the Go function, and a Go release SHALL NOT update the production photo resources or API Gateway stacks.
+
+#### Scenario: Release a new Go version
+
+- **WHEN** a commit that bumps `apps/backend-go/VERSION` to a version without a tag is pushed to `main` and passes Backend Go CI
+- **THEN** the production Go function runs the image built from that commit, and the `backend-go-v<version>` tag and Release point to that commit
+
+#### Scenario: Skip an unchanged Go version
+
+- **WHEN** a commit that changes the AI parser template without bumping `apps/backend-go/VERSION` is pushed to `main` and passes Backend Go CI
+- **THEN** Backend Go CD reports a notice that the AI parser template changed since the last Go release, pushes no image, and updates no stack
+
+#### Scenario: Report unreleased Go source changes
+
+- **WHEN** a commit that changes Go source under `apps/backend-go` without bumping `apps/backend-go/VERSION` is pushed to `main` and passes Backend Go CI
+- **THEN** Backend Go CD reports a notice that the Go source changed since the last Go release, pushes no image, and updates no stack
+
+#### Scenario: Keep Python and Go releases independent
+
+- **WHEN** a commit that bumps only the Python backend version is pushed to `main`
+- **THEN** Backend CD updates the production photo resources and API Gateway stacks, and the production AI parser stack is not updated
+
+#### Scenario: Do not release Go after a failed stack update
+
+- **WHEN** the production AI parser stack update fails and CloudFormation rolls back
+- **THEN** Backend Go CD fails and no `backend-go-v` tag or Release is created
+
+<!-- @trace
+source: 02-launch-ai-parser-in-production
+updated: 2026-12-04
+code:
+  - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-go-cd.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-backend-component.yml
+  - .github/workflows/deploy-pages.yml
+  - CLAUDE.md
+  - README.md
+  - apps/backend-go/README.md
+  - apps/backend-go/VERSION
+  - apps/backend/README.md
+  - apps/backend/pyproject.toml
+  - apps/web/.env.example
+  - apps/web/src/components/blog-input/BlogInputForm.tsx
+  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/vite-env.d.ts
+  - infra/README.md
+  - infra/account-bootstrap.yaml
+  - infra/ai-parser.yaml
+  - infra/api-gateway.yaml
+  - infra/params/naver-account-bootstrap.json
+  - infra/params/prod-ai-parser.json
+  - infra/params/prod-api-gateway.json
+  - infra/params/prod-photo-resources.json
+  - infra/params/test-api-gateway.json
+  - infra/params/test-photo-resources.json
+  - infra/photo-resources.yaml
+tests:
+  - apps/backend-go/infra_contract_test.go
+  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/account/policy_test.go
+  - infra/contract/aiparser/ai_parser_test.go
+  - infra/contract/shared/api_gateway_test.go
+  - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/deploy_test_test.go
+  - infra/contract/workflows/helpers_test.go
 -->

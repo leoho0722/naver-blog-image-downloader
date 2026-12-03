@@ -8,7 +8,7 @@ Define the test and production AWS environments with version-controlled CloudFor
 
 ### Requirement: Environments are defined by shared templates
 
-The repository SHALL define the photo resources and the HTTP API of both environments with the same two CloudFormation templates, selected by an `Environment` parameter that accepts only `test` and `prod`, and SHALL define the Go AI parser function, its role, its log group, and access to the Anthropic secret only in a separate AI parser template. The API Gateway template SHALL own every route of its API: the `/api/photos/agent` route, its integration, and its invoke permission SHALL exist only in an environment whose parameters enable the AI parser, and SHALL reach the Go function through the AI parser stack's export. The photo resources template SHALL NOT contain any Go resource, and the Backend CD workflow SHALL NOT deploy the AI parser template. In each environment where the AI parser is enabled, the Python function SHALL receive the same approved image hosts as the Go function; in an environment without it, the Python function SHALL keep its current environment variables. Values fixed by design, namely the model, the approved image hosts, throttling limits, memory, and timeout, SHALL be written in the templates rather than passed as parameters. The public parameters of each stack SHALL be kept in a version-controlled parameter file that every deployment passes explicitly, and only values that embed an account ID or must stay private SHALL be kept from the previous deployment of a stack. The templates and parameter files SHALL NOT contain an AWS account ID or an ARN that embeds an account ID. Resources that hold data or carry an external identifier SHALL be kept when their stack is deleted or they are replaced, except that a newly created resource SHALL be removed when the stack operation that created it rolls back; routes, integrations, and invoke permissions SHALL be deleted together with their template definition.
+The repository SHALL define the photo resources and the HTTP API of both environments with the same two CloudFormation templates, selected by an `Environment` parameter that accepts only `test` and `prod`, and SHALL define the Go AI parser function, its role, its log group, and access to the Anthropic secret only in a separate AI parser template. The API Gateway template SHALL own every route of its API: the `/api/photos/agent` route, its integration, and its invoke permission SHALL exist in every environment without a parameter that turns them off, and SHALL reach the Go function through the AI parser stack's export, so the AI parser stack of an environment SHALL exist before its API Gateway stack is created or updated. The photo resources template SHALL NOT contain any Go resource, and the Backend CD workflow SHALL NOT deploy the AI parser template. In every environment, the Python function SHALL receive the same approved image hosts as the Go function. Values fixed by design, namely the model, the approved image hosts, throttling limits, memory, and timeout, SHALL be written in the templates rather than passed as parameters. The public parameters of each stack SHALL be kept in a version-controlled parameter file that every deployment passes explicitly, and only values that embed an account ID or must stay private SHALL be kept from the previous deployment of a stack. The templates and parameter files SHALL NOT contain an AWS account ID or an ARN that embeds an account ID. Resources that hold data or carry an external identifier SHALL be kept when their stack is deleted or they are replaced, except that a newly created resource SHALL be removed when the stack operation that created it rolls back; routes, integrations, and invoke permissions SHALL be deleted together with their template definition.
 
 #### Scenario: Deploy the test environment from the templates
 
@@ -19,7 +19,7 @@ The repository SHALL define the photo resources and the HTTP API of both environ
 #### Scenario: Keep Go resources out of the shared templates
 
 - **WHEN** the shared photo resources and API Gateway templates are checked
-- **THEN** the photo resources template contains no Go function, Go role, Go log group, or Anthropic secret access, the AI route, AI integration, and AI invoke permission in the API Gateway template exist only when the AI parser is enabled, and no step of the Backend CD workflow deploys the AI parser template
+- **THEN** the photo resources template contains no Go function, Go role, Go log group, or Anthropic secret access, the AI route, AI integration, and AI invoke permission in the API Gateway template exist in both environments without a condition, and no step of the Backend CD workflow deploys the AI parser template
 
 #### Scenario: Keep account identifiers out of the templates
 
@@ -50,103 +50,51 @@ The repository SHALL define the photo resources and the HTTP API of both environ
 
 
 <!-- @trace
-source: 01-manage-all-environments-with-cloudformation
-updated: 2026-12-03
+source: 02-launch-ai-parser-in-production
+updated: 2026-12-04
 code:
   - .github/workflows/backend-cd.yml
-  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-test.yml
-  - .github/workflows/infra-ci.yml
-  - .github/workflows/web-cd.yml
+  - .github/workflows/deploy-backend-component.yml
+  - .github/workflows/deploy-pages.yml
+  - CLAUDE.md
   - README.md
   - apps/backend-go/README.md
-  - apps/backend/.env.example
-  - apps/backend/CLAUDE.md
-  - apps/backend/Makefile
+  - apps/backend-go/VERSION
   - apps/backend/README.md
-  - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
-  - apps/backend/scripts/deploy-image.sh
-  - apps/backend/scripts/setup-aws-resources.sh
-  - apps/backend/scripts/update-function.sh
-  - apps/web/CLAUDE.md
-  - apps/web/package.json
+  - apps/web/.env.example
+  - apps/web/src/components/blog-input/BlogInputForm.tsx
+  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/vite-env.d.ts
   - infra/README.md
   - infra/account-bootstrap.yaml
   - infra/ai-parser.yaml
   - infra/api-gateway.yaml
-  - infra/contract/account/doc.go
-  - infra/contract/account/paths.go
-  - infra/contract/aiparser/doc.go
-  - infra/contract/aiparser/paths.go
-  - infra/contract/conditions.go
-  - infra/contract/doc.go
-  - infra/contract/go.mod
-  - infra/contract/go.sum
-  - infra/contract/intrinsic.go
-  - infra/contract/params.go
-  - infra/contract/repo.go
-  - infra/contract/resolve.go
-  - infra/contract/shared/doc.go
-  - infra/contract/shared/paths.go
-  - infra/contract/template.go
-  - infra/contract/testdata/condition-cycle.yaml
-  - infra/contract/testdata/duplicate-key-nested.yaml
-  - infra/contract/testdata/duplicate-key-top-level.yaml
-  - infra/contract/testdata/intrinsics.yaml
-  - infra/contract/testdata/params-duplicate-key.json
-  - infra/contract/testdata/params-use-previous-value.json
-  - infra/contract/testdata/params-valid.json
-  - infra/contract/testdata/params-wrong-shape.json
-  - infra/contract/testdata/template-anchor-alias.yaml
-  - infra/contract/testdata/template-merge-key.yaml
-  - infra/contract/testdata/unknown-tag.yaml
-  - infra/contract/testdata/workflow-anchor-alias.yml
-  - infra/contract/testdata/workflow-duplicate-key.yml
-  - infra/contract/testdata/workflow-merge-key.yml
-  - infra/contract/testdata/workflow-sample.yml
-  - infra/contract/workflow.go
-  - infra/contract/workflows/doc.go
-  - infra/contract/workflows/paths.go
-  - infra/contract/yamlnode.go
   - infra/params/naver-account-bootstrap.json
+  - infra/params/prod-ai-parser.json
   - infra/params/prod-api-gateway.json
   - infra/params/prod-photo-resources.json
-  - infra/params/test-ai-parser.json
   - infra/params/test-api-gateway.json
   - infra/params/test-photo-resources.json
   - infra/photo-resources.yaml
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
 tests:
   - apps/backend-go/infra_contract_test.go
+  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
   - infra/contract/account/account_bootstrap_test.go
-  - infra/contract/account/identifiers_test.go
   - infra/contract/account/policy_test.go
   - infra/contract/aiparser/ai_parser_test.go
-  - infra/contract/aiparser/helpers_test.go
-  - infra/contract/conditions_test.go
-  - infra/contract/helpers_test.go
-  - infra/contract/intrinsic_test.go
-  - infra/contract/params_test.go
-  - infra/contract/repo_test.go
-  - infra/contract/resolve_test.go
   - infra/contract/shared/api_gateway_test.go
-  - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
-  - infra/contract/shared/public_entry_test.go
-  - infra/contract/template_test.go
-  - infra/contract/workflow_test.go
   - infra/contract/workflows/backend_cd_test.go
-  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
   - infra/contract/workflows/deploy_test_test.go
   - infra/contract/workflows/helpers_test.go
-  - infra/contract/workflows/infra_ci_test.go
-  - infra/contract/workflows/web_cd_test.go
-  - infra/contract/workflows/workflows_test.go
 -->
 
 ---

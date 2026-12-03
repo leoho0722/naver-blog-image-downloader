@@ -41,10 +41,10 @@
 
 ## 6. 合併與驗收
 
-- [ ] 6.1 [after: 3.2, 4.1, 4.3, 5.4, 5.5, 6.2] 主對話推送分支並開 PR，CI 通過後依使用者指示合併。合併後確認 Backend CD 發布 `backend-v1.7.1`、Backend Go CD 發布 `backend-go-v1.0.1`（PR #43 合併後兩者失敗，由 6.2 修正並 patch bump）、Web CD 發布 `web-v1.8.0`、Deploy Pages 成功；以 Claude in Chrome 在正式網站確認開關預設關閉、關閉時走 Python 路徑、開啟後完成一次解析與 ZIP 下載。完成後：三個 tag 與 Release 存在，Backend CD 與 Backend Go CD 的 deploy job 成功（證明被呼叫的 deploy job 讀得到 production environment 的 `AWS_ACCOUNT_ID`，environment 的部署分支規則與 OIDC `sub` 也套用在被呼叫的 job），瀏覽器驗收結果記錄在本檔。本變更的 worktree 已在 2026-12-03 第二階段移回主工作目錄時移除。涵蓋規格情境「Release a new Go version」「Use production photo extraction」「Use AI extraction in production」的正式驗證。 需要 `naver-prod-deployer` 的步驟，先由使用者以 `--profile naver-root` 暫時啟用，用完立即停用（見開頭說明）。
+- [x] 6.1 [after: 3.2, 4.1, 4.3, 5.4, 5.5, 6.2] 主對話推送分支並開 PR，CI 通過後依使用者指示合併。合併後確認 Backend CD 發布 `backend-v1.7.1`、Backend Go CD 發布 `backend-go-v1.0.1`（PR #43 合併後兩者失敗，由 6.2 修正並 patch bump）、Web CD 發布 `web-v1.8.0`、Deploy Pages 成功；以 Claude in Chrome 在正式網站確認開關預設關閉、關閉時走 Python 路徑、開啟後完成一次解析與 ZIP 下載。完成後：三個 tag 與 Release 存在，Backend CD 與 Backend Go CD 的 deploy job 成功（證明被呼叫的 deploy job 讀得到 production environment 的 `AWS_ACCOUNT_ID`，environment 的部署分支規則與 OIDC `sub` 也套用在被呼叫的 job），瀏覽器驗收結果記錄在本檔。本變更的 worktree 已在 2026-12-03 第二階段移回主工作目錄時移除。涵蓋規格情境「Release a new Go version」「Use production photo extraction」「Use AI extraction in production」的正式驗證。 需要 `naver-prod-deployer` 的步驟，先由使用者以 `--profile naver-root` 暫時啟用，用完立即停用（見開頭說明）。
   - 合併前的決定（2026-12-03，PR #43 第三輪審查後）：使用者維持 5.5 的決定先上線，隱私政策對歐盟／歐洲經濟區使用者的資料傳到 Anthropic 的傳輸依據以 issue #45 追蹤，之後補寫四個語系；使用者確認已在 Anthropic Console 為正式使用的 API key 設定用量上限（不記金額）。
 
-- [ ] 6.2 [after: 5.4] 修正 PR #43 合併後 Backend CD 與 Backend Go CD 的失敗：共用部署 workflow 的 deploy job 讀到空的 `AWS_ACCOUNT_ID`（3.1 誤改為 `required: false`、呼叫端不傳）。依 design「先抽出 CD 的共用部分」改回：reusable workflow 以 `required: true` 宣告 `AWS_ACCOUNT_ID`，`backend-cd.yml` 與 `backend-go-cd.yml` 都以 `AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}` 指名傳入（另三個 `LKAI_*` 不變，不用 `inherit`）。Luna 可修改 `.github/workflows/deploy-backend-component.yml`、`backend-cd.yml`、`backend-go-cd.yml`、`infra/contract/workflows` 的測試、`infra/README.md`、`apps/backend/README.md`、`apps/backend-go/README.md`，並依 CLAUDE.md 把 `apps/backend/pyproject.toml` 改為 `1.7.1`、`apps/backend-go/VERSION` 改為 `1.0.1`（CI／CD 修正屬 patch）。完成後：`infra/contract/workflows` 檢查 `AWS_ACCOUNT_ID` 為 required、兩個呼叫端都以同名運算式傳入、只有宣告 `environment: production` 的 job 引用它；文件不再寫「呼叫端不傳入」。主對話從 `main` 開分支 `fix/backend-cd-account-id-secret`，執行 `actionlint` 與 `infra/contract` 的 `go test -race ./...`，開 PR、CI 通過後依使用者指示合併，並確認 Backend CD 發布 `backend-v1.7.1`、Backend Go CD 發布 `backend-go-v1.0.1`。
+- [x] 6.2 [after: 5.4] 修正 PR #43 合併後 Backend CD 與 Backend Go CD 的失敗：共用部署 workflow 的 deploy job 讀到空的 `AWS_ACCOUNT_ID`（3.1 誤改為 `required: false`、呼叫端不傳）。依 design「先抽出 CD 的共用部分」改回：reusable workflow 以 `required: true` 宣告 `AWS_ACCOUNT_ID`，`backend-cd.yml` 與 `backend-go-cd.yml` 都以 `AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}` 指名傳入（另三個 `LKAI_*` 不變，不用 `inherit`）。Luna 可修改 `.github/workflows/deploy-backend-component.yml`、`backend-cd.yml`、`backend-go-cd.yml`、`infra/contract/workflows` 的測試、`infra/README.md`、`apps/backend/README.md`、`apps/backend-go/README.md`，並依 CLAUDE.md 把 `apps/backend/pyproject.toml` 改為 `1.7.1`、`apps/backend-go/VERSION` 改為 `1.0.1`（CI／CD 修正屬 patch）。完成後：`infra/contract/workflows` 檢查 `AWS_ACCOUNT_ID` 為 required、兩個呼叫端都以同名運算式傳入、只有宣告 `environment: production` 的 job 引用它；文件不再寫「呼叫端不傳入」。主對話從 `main` 開分支 `fix/backend-cd-account-id-secret`，執行 `actionlint` 與 `infra/contract` 的 `go test -race ./...`，開 PR、CI 通過後依使用者指示合併，並確認 Backend CD 發布 `backend-v1.7.1`、Backend Go CD 發布 `backend-go-v1.0.1`。
 ## 變更紀錄
 
 ### 改為與 01 並行開發、CORS 與費用上限（2026-12-02）
@@ -208,3 +208,18 @@
 - 原因：GitHub 文件寫明呼叫端仍須傳入 environment secret（可以指名傳入只存在 environment 的 secret），沒傳時解析為空字串而不報錯；3.1 驗證時誤讀成「environment secret 不能由呼叫端傳入」。新增 6.2 改回 1.2 查證時的做法，6.1 改接在 6.2 之後；使用者決定兩個元件都 patch bump（後端 `1.7.1`、Go `1.0.1`）。
 - `spectra analyze` 自 PR #43 的 RENAMED 修正後回報 GAP-1、GAP-2（MODIFIED 的新名稱在主規格找不到）：analyze 沒有先套用 RENAMED 再比對，屬於誤報；以暫存 repo 實際封存試跑時，兩個需求都先改名再套用修改（`total_renamed: 2`），`spectra validate` 也通過。
 - 6.2 實作（`sonnet-xhigh-implementer`，分支 `fix/backend-cd-account-id-secret`）：`deploy-backend-component.yml` 的 `AWS_ACCOUNT_ID` 改為 `required: true`，「Check account ID secret」的錯誤訊息同時提到「呼叫端沒有傳入」與「production environment 沒有設定」；`backend-cd.yml` 與 `backend-go-cd.yml` 都以 `AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}` 指名傳入（三個 `LKAI_*` 不變，不用 `inherit`）。測試新增 `requireCallerPassesSecrets`（secrets 必須是 mapping、鍵剛好四個、值為同名運算式），`TestBackendCDAccountIDComesFromProductionEnvironment` 改為新不變量（required、兩個呼叫端都傳、只有宣告 `environment: production` 的 job 引用、呼叫 job 不宣告 environment）。三份 README 改寫帳號 ID 的來源；版號 `apps/backend/pyproject.toml` 為 `1.7.1`、`apps/backend-go/VERSION` 為 `1.0.1`，README 中「首版 `1.0.0`」改為第一個發布的版本是 `1.0.1`。驗證：`actionlint`、`infra/contract` 與 `apps/backend-go` 的 `go test -race ./...` 通過。合併後確認兩個 CD 成功才勾選 6.2。
+
+### 6.2 修正後端 CD 讀不到 AWS_ACCOUNT_ID（2026-12-03）
+
+- PR #46（`fix/backend-cd-account-id-secret`）：CI 全部通過，LKAIKit 審查為 🟢；使用者同意後 squash 合併為 `e749073`。
+- 合併後 Backend CI、Backend Go CI、Infra CI 成功；Backend CD 與 Backend Go CD 的 build、deploy、release 三個 job 都成功，證明被呼叫的 deploy job 讀得到 production environment 的 `AWS_ACCOUNT_ID`，environment 的部署分支規則與 OIDC `sub` 也套用在被呼叫的 job。
+- Backend CD：推送 `1.7.1-e749073770c7`，`prod-photo-resources` 更新（Python 換成 1.7.1 的映像），`prod-api-gateway` 沒有變更；建立 `backend-v1.7.1` 與 Release。
+- Backend Go CD：推送 `1.0.1-e749073770c7`，`prod-ai-parser` 更新（Go 換成 `main` 建置的映像）；建立 `backend-go-v1.0.1` 與 Release。
+
+### 6.1 合併與正式網站驗收（2026-12-03～04）
+
+- PR #43 合併後 Web CD 發布 `web-v1.8.0`、Deploy Pages 成功；兩個後端 CD 的失敗與修正見 6.2，最終的 tag 與 Release 為 `backend-v1.7.1`、`backend-go-v1.0.1`、`web-v1.8.0`。
+- Claude in Chrome 開啟正式網站 `/app`（頁首版號 `v1.8.0`）：關閉首次使用的引導後，「使用 AI 解析」開關顯示在網址輸入框下方、位於表單內、`aria-checked="false"`。
+- 開關關閉時送出 01 的桌面版測試文章：預檢打 `/api/photos`（204），相簿頁顯示 23 張照片。
+- 開關開啟時送出同一篇文章（以頁面內的 fetch 攔截記錄）：`POST /api/photos/agent` 帶 `Idempotency-Key` 回 202，接著以 `POST /api/photos`（`action: status`）查詢回 200，相簿頁顯示 23 張照片。
+- 使用者同意後按「下載全部」：`package` 回 202、`package_status` 回 200，畫面顯示「打包好了！」，瀏覽器下載 `images.zip`（82,847,249 位元組、23 個檔案）。
