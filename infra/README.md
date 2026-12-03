@@ -197,12 +197,16 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 
 本機有兩個 IAM user，各自限定範圍。兩者都是長期金鑰，只在需要時使用；金鑰只存在自己電腦的 AWS profile 裡，不進 repo。
 
-`naver-prod-deployer` 的 access key 平時是停用狀態（2026-12-03 起），要操作正式環境或帳戶基礎 stack 時，再由帳戶擁有者暫時啟用。**過渡狀態：帳戶擁有者目前仍以本機 `default` profile 的 root access key 執行 root 才能做的操作**（例如更新兩個 deployer 的政策、啟用或停用金鑰）。root 金鑰無法用 IAM 政策或權限邊界限縮，一旦外洩影響整個帳戶，所以這不是長期做法。後續變更（與「改用專案專屬標籤鍵」同一個基礎設施變更）會：
+`naver-prod-deployer` 的 access key 平時是停用狀態（2026-12-03 起），要操作正式環境或帳戶基礎 stack 時，再由帳戶擁有者暫時啟用。**過渡狀態：帳戶擁有者目前仍以本機具名 profile `naver-root` 的 root access key 執行 root 才能做的操作**（例如更新兩個 deployer 的政策、啟用或停用金鑰）。root 金鑰無法用 IAM 政策或權限邊界限縮，一旦外洩影響整個帳戶，所以這不是長期做法。後續變更（與「改用專案專屬標籤鍵」同一個基礎設施變更）會：
 
 1. 改用 IAM Identity Center（帳戶已經有 Identity Center 的管理員權限集角色，可以直接沿用），或建立一個要求 MFA 的管理用 IAM 角色，承接這些操作。
 2. 確認新身分可用後，刪除 root access key；之後 root 才能做的事只在主控台以 MFA 進行。
 
-在那之前，root 金鑰只放在本機的 `default` profile，不放進任何 CI、repo 或 GitHub secret。
+在那之前：
+
+- root 金鑰只放在本機的具名 profile `naver-root`，不放進任何 CI、repo 或 GitHub secret。
+- 本機的 `default` profile 不放任何金鑰（2026-12-03 起）。AWS CLI、SDK 與其他工具在沒有指定 profile 時會讀 `default`；它沒有金鑰，忘了指定 profile 的指令就會直接失敗，不會默默以 root 執行。
+- root 操作一律明確寫出 `--profile naver-root`（或 `AWS_PROFILE=naver-root`），不要把 `AWS_PROFILE` 長期設成 `naver-root`。
 
 | 身分 | 用途 | 範圍 | 使用規則 |
 | --- | --- | --- | --- |
@@ -211,7 +215,7 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 
 兩個政策的內容以 IAM 裡的實際版本為準（政策由帳戶擁有者以 root 建立，不在 repo）。政策有 5 個版本的上限，更新時要先刪除不再使用的舊版本。
 
-啟用與停用 `naver-prod-deployer` 的 access key（需要有 IAM 權限的管理身分，`<管理身分 profile>` 是帳戶擁有者自己的 profile）：
+啟用與停用 `naver-prod-deployer` 的 access key（需要有 IAM 權限的管理身分，`<管理身分 profile>` 是帳戶擁有者自己的 profile，過渡期間是 `naver-root`）：
 
 ```bash
 # 查看金鑰 ID 與狀態

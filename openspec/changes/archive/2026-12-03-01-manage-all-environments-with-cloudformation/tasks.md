@@ -313,3 +313,4 @@
   - IAM：user 只有兩個 deployer；access key 只有 `naver-test-deployer`（啟用）、`naver-prod-deployer`（停用）與新的 root 金鑰。90 天內建立的 role 只有本變更的四個角色、兩個測試 Lambda 角色，以及另一個專案在 9-28 建立的角色與 IAM Identity Center 的管理員角色（不在這把金鑰的事件中）。OIDC provider 只有既有的 GitHub provider，另有 1 個 Identity Center 的 SAML provider。
   - 費用（9 月起）：只有 `ap-northeast-1` 約 3.55 美元，服務只有 ECR、Secrets Manager 與 S3，沒有其他區域或 EC2 的費用。
   - 結論：沒有發現濫用的跡象。`infra/README.md` 改寫為實際的檢查範圍與限制（資料事件不在 CloudTrail 事件歷史中），並註明帳戶已有 IAM Identity Center 可沿用。GuardDuty 未啟用（會持續收費），留給使用者決定。
+- 第三輪審查（🟡，1 則）：root 金鑰放在本機 `default` profile，任何沒有指定 profile 的指令、腳本或第三方工具都會以 root 執行。使用者同意後，把 root 金鑰從 `[default]` 搬到具名 profile `naver-root`（`~/.aws/config` 的區域設定也複製一份），`default` 不再有任何金鑰。過程中先備份 credentials，金鑰內容沒有印出；確認 `naver-root` 的身分是 root、未指定 profile 的指令已取得不到憑證後，刪除暫時備份。`infra/README.md` 改為：root 操作一律明確指定 `--profile naver-root`，`default` 不放金鑰，且不要把 `AWS_PROFILE` 長期設成 `naver-root`。
