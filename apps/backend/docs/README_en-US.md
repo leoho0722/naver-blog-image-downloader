@@ -2,7 +2,7 @@
 
 [繁體中文](README_zh-TW.md)
 
-A utility API deployed on AWS Lambda with a modular routing architecture supporting multiple endpoints. Currently includes extracting high-quality image URLs from Naver Blog articles and a What's New feature. Uses **API Gateway v2 (HTTP API)** + **async polling** architecture.
+A utility API deployed on AWS Lambda with a modular routing architecture. Currently it extracts high-quality image URLs from Naver Blog articles. Uses **API Gateway v2 (HTTP API)** + **async polling** architecture.
 
 ## Project Structure
 
@@ -13,21 +13,16 @@ A utility API deployed on AWS Lambda with a modular routing architecture support
 │   ├── router.py               #   Lightweight router (@route decorator)
 │   ├── routes/                 #   Route module package
 │   │   ├── __init__.py         #     Import all route modules
-│   │   ├── photos.py           #     /api/photos — image extraction
-│   │   └── whats_new.py        #     /api/whatsNew — What's New
+│   │   └── photos.py           #     /api/photos — image extraction
 │   ├── data_models.py          #   JobStatus enum, DownloadResult dataclass
 │   ├── job_store/              #   S3 storage package (OOP architecture)
 │   │   ├── base.py             #     BaseStore (ABC)
 │   │   ├── job.py              #     JobStore — job CRUD
-│   │   ├── log.py              #     LogStore — debug logs
-│   │   └── whats_new.py        #     WhatsNewStore — What's New data
+│   │   └── log.py              #     LogStore — debug logs
 │   ├── helper.py               #   Helper functions (time, debug output)
 │   └── response_builder.py     #   HTTP Response Builder
 ├── tests/                      # Tests
 │   └── api.http                #   REST Client API test file
-├── mock/                       # Mock data for testing
-├── scripts/                    # Management scripts
-│   └── manage_whats_new.py     #   Manage whatsNew JSON files in S3 (upload, list)
 ├── Dockerfile                  # Container image definition
 ├── requirements.txt            # Python dependencies
 └── pyproject.toml              # Ruff linter configuration and backend version
@@ -37,16 +32,16 @@ A utility API deployed on AWS Lambda with a modular routing architecture support
 
 ## Environment Variables
 
-In `apps/backend`, copy `.env.example` to `.env` (`.env` is not committed) and fill in only the values used by local development and the management tools:
+In `apps/backend`, copy `.env.example` to `.env` (`.env` is not committed) and fill in only the values used by local development:
 
 ```bash
-# AWS region (used by tests/api.http and scripts/manage_whats_new.py)
+# AWS region (used by tests/api.http)
 AWS_REGION=your_aws_region
 
 # API Gateway ID (used by the REST Client tests in tests/api.http)
 API_GATEWAY_ID=your_api_gateway_id
 
-# S3 configuration (async job storage; also read by scripts/manage_whats_new.py)
+# S3 configuration (async job storage)
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
@@ -69,21 +64,6 @@ gh workflow run deploy-test.yml --ref main -f ref=<branch or commit to deploy>
 ```
 
 For rollback, emergency procedures and the pre-release checklist, see the sections "Rollback and emergency procedures" (回復與緊急程序) and "Release checklist" (發版檢查清單) in [`infra/README.md`](../../../infra/README.md), which is written in Traditional Chinese.
-
-### Managing What's New content
-
-The content for `/api/whatsNew` lives under `whatsnew/` in S3 and is managed with `scripts/manage_whats_new.py`. It needs write access, so use a temporarily enabled `naver-prod-deployer` (disabled by default; get approval before using it):
-
-1. **First remove any old AWS keys from your local `.env`** (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`). The script loads `.env` first, and keys in `.env` override the `AWS_PROFILE` below, so `naver-prod-deployer` would not actually be used.
-2. Temporarily enable the `naver-prod-deployer` access key (see the section "Local operator identities" (本機操作身分) in [`infra/README.md`](../../../infra/README.md) for how to enable and disable it).
-3. From `apps/backend`, run the script with `AWS_PROFILE`:
-
-```bash
-AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py list
-AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py upload -v 1.5.0 -d mock/
-```
-
-4. Disable the access key again as soon as you are done.
 
 ## API Usage
 
@@ -133,29 +113,6 @@ Response (completed, HTTP 200):
     "errors": [],
     "elapsed_time": 15.23
   }
-}
-```
-
-### `POST /api/whatsNew` — What's New
-
-Retrieves What's New data from S3 based on app version and locale.
-
-S3 path format: `whatsnew/<version>/whats_new_<locale>.json`
-
-```json
-{
-  "version": "1.4.0",
-  "locale": "zh-TW"
-}
-```
-
-Response (HTTP 200):
-
-```json
-{
-  "version": "1.4.0",
-  "onboarding": [...],
-  "whatsNew": [...]
 }
 ```
 

@@ -111,7 +111,7 @@ Backend CD 部署時會直接執行變更，不會停下來等人檢視。所以
 
 - `apps/backend` 的 `PYTHONPATH=src python -m unittest discover -s tests`、`ruff check .`、`ruff format --check .`。
 - `infra/contract` 的 `go test -race ./...`，以及全部模板的 `cfn-lint`。
-- `git grep -n -i -E 'whats_?new' -- . ':!openspec' ':!.archify' ':!apps/backend/tests/test_routes.py'` 沒有輸出（新的路由測試刻意送出 `/api/whatsNew`，不在搜尋範圍內）。
+- `git grep -n -i -E 'whats_?new' -- . ':!openspec' ':!.archify' ':!apps/backend/tests/test_routes.py' ':!infra/contract/shared'` 沒有輸出（新的路由測試刻意送出 `/api/whatsNew`，`infra/contract/shared` 的回歸測試刻意斷言 What's New 不存在，兩者都不在搜尋範圍內；2026-12-04 實作 2.4 時補上後者）。
 - 部署後：正式 API 的 404 與 `/api/photos` 驗收、兩個正式 stack 的漂移偵測為 `IN_SYNC`、`whatsnew/` 列出為空、IAM 政策模擬對 `naver-prod-deployer` 回傳 `implicitDeny`。
 
 **範圍**

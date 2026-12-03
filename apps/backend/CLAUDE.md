@@ -6,7 +6,7 @@
 
 ## 專案概述
 
-Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模組化路由架構支援多個 API 端點。
+Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模組化路由架構提供 API 端點，目前只有 `/api/photos`。
 
 ## 程式結構
 
@@ -19,7 +19,6 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - `src/routes/` — 路由模組套件
   - `__init__.py` — 匯入所有路由模組，觸發 `@route` 裝飾器註冊
   - `photos.py` — `/api/photos`（POST）：圖片擷取（Playwright 爬取 + 非同步任務模式）
-  - `whats_new.py` — `/api/whatsNew`（POST）：依版號與語系從 S3 取得新功能介紹（同步回應）
 
 ### 共用基礎設施
 
@@ -29,17 +28,9 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
   - `job.py` — `JobStore(BaseStore)`：任務 CRUD（`create_job`、`update_job`、`get_job`）
   - `log.py` — `LogStore(BaseStore)`：debug log 儲存（`save_logs`）
   - `package.py` — `PackageStore(BaseStore)`：打包任務 CRUD + pre-signed URL 產生 + 快取索引查詢（`create_package`、`update_package`、`get_package`、`generate_download_url`、`find_by_cache_key`、`upload_zip`）
-  - `whats_new.py` — `WhatsNewStore(BaseStore)`：新功能介紹資料讀寫（`get_whats_new`、`put_whats_new`、`list_versions`）
-  - S3 key 格式：`jobs/{job_id}/{job_id}_results.json`、`jobs/{job_id}/{job_id}_logs.json`、`packages/{package_id}/{package_id}_results.json`、`packages/{package_id}/images.zip`、`packages/cache/{cache_key}.json`、`whatsnew/<version>/whats_new_<locale>.json`
+  - S3 key 格式：`jobs/{job_id}/{job_id}_results.json`、`jobs/{job_id}/{job_id}_logs.json`、`packages/{package_id}/{package_id}_results.json`、`packages/{package_id}/images.zip`、`packages/cache/{cache_key}.json`
 - `src/helper.py` — 工具函式（debug 輸出、log 收集 `get_logs`/`clear_logs`、時間計算）
 - `src/response_builder.py` — HTTP 回應格式建構（含 CORS headers）
-
-### 管理腳本
-
-- `scripts/manage_whats_new.py` — whatsNew JSON 管理 CLI（上傳/列出）
-  - 用法：`AWS_PROFILE=naver-prod-deployer uv run --with boto3 scripts/manage_whats_new.py upload -v 1.5.0 -l zh-TW -f mock/mock_whats_new_zh-TW.json`
-  - 支援 `--dry-run`、`--dir` 批次上傳、`list` 子命令
-  - 需要寫入 `whatsnew/` 的權限，改用暫時啟用的 `naver-prod-deployer`，用完立刻停用 access key。腳本會先採用本機 `.env` 的設定（優先於 `AWS_PROFILE`），所以使用前要先移除 `.env` 中舊的 AWS 金鑰，細節見 [README.md](README.md)「管理 What's New 內容」
 
 ### 部署
 
@@ -69,7 +60,6 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 | 路徑            | 方法 | 說明                                | 模式             |
 | --------------- | ---- | ----------------------------------- | ---------------- |
 | `/api/photos`   | POST | 圖片擷取（action: download/status）與圖片打包（action: package/package_status） | 非同步 + Polling |
-| `/api/whatsNew` | POST | 依版號與語系從 S3 取得新功能介紹    | 同步回應         |
 
 ### 新增路由方式
 
