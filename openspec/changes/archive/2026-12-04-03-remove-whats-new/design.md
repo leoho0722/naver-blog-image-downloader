@@ -99,7 +99,7 @@ Backend CD 部署時會直接執行變更，不會停下來等人檢視。所以
 
 - `routes` 套件只匯入 `photos`。`job_store` 套件匯出 `JobStore`、`LogStore`、`PackageStore`，不再有 `WhatsNewStore`。
 - `apps/backend/pyproject.toml` 的 `version` 為 `2.0.0`。
-- 模板：`infra/api-gateway.yaml` 沒有 What's New 路由與 `HasWhatsNewRoute` 條件；`infra/photo-resources.yaml` 的 Python 受管政策只剩 `jobs/`、`packages/` 與自呼叫的權限。
+- 模板：`infra/api-gateway.yaml` 沒有 What's New 路由與 `HasWhatsNewRoute` 條件；`infra/photo-resources.yaml` 的 Python 受管政策在正式環境只剩 `jobs/`、`packages/` 與自呼叫的權限；測試環境另保留 01 的整個 bucket `s3:ListBucket` 與清除中斷上傳的權限，沒有任何指向 `whatsnew/` 的資源或前綴條件。
 
 **失敗模式**
 
