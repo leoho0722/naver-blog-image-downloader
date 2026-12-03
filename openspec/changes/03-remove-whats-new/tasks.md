@@ -78,3 +78,14 @@
 - 由 `sonnet-xhigh-implementer` 實作：`apps/backend/README.md` 與兩份 `apps/backend/docs/README_*.md` 刪除 What's New 的 API 說明、目錄結構、管理腳本用法與 `naver-prod-deployer` 的指令；`apps/backend/CLAUDE.md` 的概述、目錄、S3 key 格式與 API 表只剩 `/api/photos`；`infra/README.md` 刪除差異清單中的 What's New 路由與條件範例，`naver-prod-deployer` 的用途改為匯入、部署帳戶基礎 stack、首次建立或重建 `prod-ai-parser`、AI 費用的緊急止血與其他緊急修復，`NaverProdDeployerPolicy` 的說明拿掉 `whatsnew/` 權限，並提醒沒有任何腳本再從本機 `.env` 載入 AWS 金鑰、舊金鑰應刪除；`infra/contract/account/account_bootstrap_test.go` 的範例物件名稱改為 `jobs/a.json`。主對話另改寫 `apps/backend/.env.example` 中提到管理腳本與 `whatsnew/` 的註解。
 - 完成條件的 `git grep` 補上排除 `infra/contract/shared`：2.2 新增的回歸測試刻意斷言 What's New 不存在，一定含有這個字（design 的驗收方式同步更新）。
 - 驗證：`git grep -n -i -E 'whats_?new' -- . ':!openspec' ':!.archify' ':!apps/backend/tests/test_routes.py' ':!infra/contract/shared'` 沒有輸出；`infra/contract` 的 `go test -race ./...` 通過；文件沒有帳號 ID、bucket 名稱或 API 網址。
+
+### 3.1 合併前預覽正式 stack 的變更（2026-12-04）
+
+- 使用者同意後以 `--profile naver-root` 啟用 `naver-prod-deployer` 的金鑰（`NaverProdDeployerPolicy` 預設版本為 v3），並決定一直用到 4.2 結束再停用。
+- 以 `naver-prod-deployer`、分支上的模板、正式參數檔與 `--role-arn` 指定的正式執行角色（`aws cloudformation deploy --no-execute-changeset`，`PythonImageUri` 與 `WebOrigin` 沿用現值）建立兩份不執行的 change set：`prod-photo-resources` 只修改 `PythonPolicy` 的 `PolicyDocument`（`Replacement: False`；目前 5 段 statement 中移除 `S3WhatsNewReadWrite` 與 `S3WhatsNewList`，保留 `S3JobStorage`、`S3PackageStorage`、`LambdaSelfInvoke`；受管政策目前 2 個版本）；`prod-api-gateway` 只刪除 `WhatsNewRoute`、`WhatsNewIntegration`、`WhatsNewInvokePermission`。沒有任何 `Replacement`，與預期相符；說明後刪除兩份 change set。
+- `prod-api-gateway` 另有一份 2026-12-03 Backend CD 留下、狀態為 `FAILED`（沒有變更）的 change set，不會被執行，保留不動。
+
+### 開 PR 前的 verify 與 review（2026-12-04）
+
+- `/spectra-verify`（比對起點 `ed849c2`）：程式、模板、測試與文件都符合規格與設計；3.1～4.2 尚未完成屬預期。建議採納：需求「Project identities cannot access retired What's New data」原本寫「不得授予該前綴的存取」，但測試環境的 Python 有整個測試 bucket 的 `s3:ListBucket`（01 的設計），字面上也涵蓋 `whatsnew/`；改為「不得授予該前綴下物件的讀寫，或限定於該前綴的列舉權限」，與情境實際檢查的範圍一致，審查譯本同步更新。
+- `/spectra-review`（`--base ed849c2`，Spectra 記錄的 13 個檔案）：沒有發現問題。第一階段兩個 commit 的 Python 變更不在 Spectra 的記錄範圍內，由主對話另外檢視 diff：只移除兩個套件對 What's New 模組的匯入、`api.http` 的 What's New 請求範例，以及刪除 What's New 專用的檔案，沒有問題。

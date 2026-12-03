@@ -30,7 +30,7 @@ The Python backend SHALL NOT register a handler for `/api/whatsNew`, and the sha
 
 ### Requirement: Project identities cannot access retired What's New data
 
-After the retirement, the production photo bucket SHALL hold no objects under the `whatsnew/` prefix. No Lambda execution role defined by the shared templates and no operator policy created for this project SHALL grant access to that prefix.
+After the retirement, the production photo bucket SHALL hold no objects under the `whatsnew/` prefix. No Lambda execution role defined by the shared templates and no operator policy created for this project SHALL grant read or write access to objects under that prefix or any listing permission limited to that prefix.
 
 #### Scenario: Grant no What's New access in the templates
 
