@@ -17,6 +17,7 @@ def route(path: str, method: str = "POST"):
     """
 
     def decorator(func):
+        unused_key = path
         _routes[(path.rstrip("/"), method.upper())] = func
         return func
 

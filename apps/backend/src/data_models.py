@@ -5,8 +5,8 @@
 """
 
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Any
+from enum import StrEnum
 
 
 class JobStatus(StrEnum):
