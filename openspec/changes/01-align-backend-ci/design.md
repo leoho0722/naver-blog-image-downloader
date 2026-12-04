@@ -17,7 +17,7 @@
 
 - 基底映像升級到 v1.65.3-noble，正式環境與 CI 都用 Python 3.12。
 - Python 的依賴、ruff、uv 與 Python 版本各只有一個來源，CI 與映像用同一份鎖定的依賴與同一個 Python 次版本。
-- 兩個後端 CI 的形狀一致：唯讀的檢查與測試、只在 PR 上執行且唯一可寫入的格式修正、只建置不推送的映像建置。
+- 兩個後端 CI 的形狀一致：唯讀的檢查與測試、只在本 repo 的 PR 上執行且唯一可寫入的格式修正、只建置不推送的映像建置，同一個 PR 只保留最新一次推送的 run。
 - 新的 job 結構由 `infra/contract/workflows` 的測試看守，之後的修改不會悄悄放寬權限或開始推送映像。
 
 **Non-Goals:**
@@ -27,6 +27,8 @@
 - 不改版號規則與 Backend CI 的觸發路徑（下一個 change）。
 - 不抽出共用的映像建置 composite action。
 - 不解決「以 GITHUB_TOKEN 推送的修正 commit 不會再觸發 CI」這個既有限制。
+- 不修改分支保護的必要檢查，由使用者在 GitHub 的 repo 設定自行調整。
+- 不 bump `apps/backend-go/VERSION`（見「版號」）。
 
 ## Decisions
 
@@ -72,7 +74,7 @@ ruff 改以 `py312` 檢查後，對 `src/data_models.py` 的 `JobStatus`、`Phot
 
 ### 映像以 uv.lock 安裝到使用系統 Python 的虛擬環境
 
-Dockerfile 從版本等於 `required-version` 的 `ghcr.io/astral-sh/uv` 映像複製 `uv` 執行檔；先複製 `pyproject.toml` 與 `uv.lock`，以 `uv sync --frozen --no-dev --no-install-project --no-cache` 安裝正式依賴（不含 ruff）到固定路徑 `/opt/venv`（`UV_PROJECT_ENVIRONMENT`）的虛擬環境。建立虛擬環境時以 `UV_PYTHON=3.12` 指定基底映像的系統 Python，並設定 `UV_PYTHON_DOWNLOADS=never`，避免 uv 下載另一個 Python；`UV_COMPILE_BYTECODE=1` 在建置時先編譯 `.pyc`，和原本 pip 安裝的預設行為相同（Lambda 的檔案系統唯讀，執行時無法寫入）。把虛擬環境的 `bin` 放到 `PATH` 最前面，所以 `ENTRYPOINT [ "python", "-m", "awslambdaric" ]` 與 `CMD` 不必改。`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` 照舊，虛擬環境裡的 Playwright 1.65.3 使用基底映像已經裝好的瀏覽器。
+Dockerfile 從版本等於 `required-version` 的 `ghcr.io/astral-sh/uv` 映像複製 `uv` 執行檔；先複製 `pyproject.toml` 與 `uv.lock`，以 `uv sync --frozen --no-dev --no-install-project --no-cache` 安裝正式依賴（不含 ruff）到固定路徑 `/opt/venv`（`UV_PROJECT_ENVIRONMENT`）的虛擬環境。建立虛擬環境時以 `UV_PYTHON=3.12` 指定基底映像的系統 Python，並設定 `UV_PYTHON_DOWNLOADS=never`，避免 uv 下載另一個 Python；`UV_COMPILE_BYTECODE=1` 在建置時先編譯 `.pyc`，和原本 pip 安裝的預設行為相同（Lambda 的檔案系統唯讀，執行時無法寫入）。把虛擬環境的 `bin` 放到 `PATH` 最前面，方便在映像裡直接執行 `python` 與工具；`ENTRYPOINT` 改為 `[ "/opt/venv/bin/python", "-m", "awslambdaric" ]`，以絕對路徑執行虛擬環境的 python：awslambdaric 只裝在虛擬環境，若函式的環境變數覆寫了 `PATH`，只寫 `python` 會改用沒有 awslambdaric 的系統 Python，每次冷啟動都失敗（PR #53 的 review 指出，2026-12-04 加入）。`CMD` 不變。`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright` 照舊，虛擬環境裡的 Playwright 1.65.3 使用基底映像已經裝好的瀏覽器。
 
 `.dockerignore` 維持「先排除全部、再列出需要的檔案」的白名單，放行項目改成 `Dockerfile`、`pyproject.toml`、`uv.lock` 與 `src/`；`tests/test_dockerignore.py` 的 `ALLOWED_ENTRIES` 同步更新。
 
@@ -86,6 +88,7 @@ Dockerfile 從版本等於 `required-version` 的 `ghcr.io/astral-sh/uv` 映像�
 - Dockerfile 的 `ghcr.io/astral-sh/uv:<版本>` 必須等於 `required-version` 鎖定的版本。
 - `.python-version` 的版本必須等於 `requires-python` 的下限與 ruff 的 `target-version`。
 - Dockerfile 的 `ENV UV_PYTHON` 必須等於 `.python-version`：它決定映像裡的虛擬環境用哪個 Python，只改 `.python-version` 而忘了它時，CI 與正式映像的 Python 次版本會不同。（實作時補入。）
+- Dockerfile 的 `ENTRYPOINT` 第一個元素必須等於 `ENV UV_PROJECT_ENVIRONMENT` 加上 `/bin/python`：改了虛擬環境的位置卻忘了入口點時，映像會找不到 python。（PR #53 review 後補入。）
 
 找不到、重複或格式不對時一律失敗，不會因為「找不到」而默默通過。
 
@@ -93,8 +96,8 @@ Dockerfile 從版本等於 `required-version` 的 `ghcr.io/astral-sh/uv` 映像�
 
 Backend CI：
 
-- `lint`：只有 `contents: read`，checkout 設 `persist-credentials: false`；以 `astral-sh/setup-uv`（`working-directory: apps/backend`）安裝 uv 與 Python，`uv sync --locked --only-dev` 只裝 ruff；`ruff check .` 與 `ruff format --check .` 設 `continue-on-error`，以 job output 回報是否有問題；PR 以外的事件（push、手動執行的 `workflow_dispatch`）有問題就失敗。
-- `lint-autofix`：`needs: lint`，只在 `pull_request` 且 `lint` 回報有問題時執行，是唯一 `contents: write` 的 job；checkout PR 分支（需要憑證才能推回）；`uv sync --locked --only-dev` 後執行 `ruff check . --fix --exit-zero` 與 `ruff format .`，有變更才 commit（訊息沿用「style: 自動修正程式碼風格 (Ruff)」）並推回；修正後再跑一次 `ruff check .` 與 `ruff format --check .`，仍有問題就讓這個 job 失敗。`--exit-zero` 讓修不掉的問題存在時，安全的修正仍會先推回，再由最後的檢查讓 job 失敗。
+- `lint`：只有 `contents: read`，checkout 設 `persist-credentials: false`，並以 `ref: ${{ github.event.pull_request.head.sha || github.sha }}` 取得 PR 分支最新的 commit（push 與手動執行時是觸發的 commit），也就是自動修正 job 會修改的版本；fork 的 PR 也適用，因為本 repo 會為每個 PR 保留 `refs/pull/<編號>/head`，不必以 `repository` 改從 fork 取得（fork 若是私人 repo，本 repo 的唯讀 token 可能讀不到）；以 `astral-sh/setup-uv`（`working-directory: apps/backend`）安裝 uv 與 Python，`uv sync --locked --only-dev` 只裝 ruff；`ruff check .` 與 `ruff format --check .` 設 `continue-on-error`，以 job output 回報是否有問題；不會自動修正的情況（PR 以外的事件，也就是 push 與手動執行的 `workflow_dispatch`，以及來自 fork 的 PR）有問題就失敗。
+- `lint-autofix`：`needs: lint`，只在 `pull_request`、PR 來自本 repo（`github.event.pull_request.head.repo.full_name == github.repository`）且 `lint` 回報有問題時執行，是唯一 `contents: write` 的 job；checkout PR 分支（需要憑證才能推回）；`uv sync --locked --only-dev` 後執行 `ruff check . --fix --exit-zero` 與 `ruff format .`，有變更才 commit（訊息沿用「style: 自動修正程式碼風格 (Ruff)」）並推回；修正後再跑一次 `ruff check .` 與 `ruff format --check .`，仍有問題就讓這個 job 失敗。`--exit-zero` 讓修不掉的問題存在時，安全的修正仍會先推回，再由最後的檢查讓 job 失敗。
 
 不再使用 `--unsafe-fixes`：不安全的修正可能改變程式語意，不應在沒有人審查的情況下自動推回；修不掉的問題會讓 PR 失敗，由人處理。修正 job 只安裝 ruff，版本與雜湊由 `uv.lock` 鎖定；ruff 在 GitHub 的 Linux x86_64 runner 上有預先編譯的 wheel，uv 直接安裝 wheel，不會執行套件的建置腳本。可寫入的修正 job 關閉 setup-uv 的快取（`enable-cache: false`），不還原快取內容。
 
@@ -102,7 +105,35 @@ Backend CI：
 
 `astral-sh/setup-uv` 沒有 `v10` 這種浮動的大版本 tag（2026-12-04 以 GitHub API 查詢只有 `v10.4.2` 等完整版號），所以寫完整版號 `astral-sh/setup-uv@v10.4.2`，repo 內已有 `actions/upload-pages-artifact@v5.0.0` 的先例。
 
-Backend Go CI 比照：gofmt 檢查留在 `test` job，設 `continue-on-error` 並以 job output 回報，PR 以外的事件不符就失敗；新增 `format-autofix` job，只在 `pull_request` 且檢查不符時執行，是唯一 `contents: write` 的 job，以 `actions/setup-go`（`go-version-file: apps/backend-go/go.mod`，`cache: false`）安裝 Go 後執行 `gofmt -w .`，有變更才 commit（訊息「style: 自動修正程式碼風格 (gofmt)」）並推回，再以 `gofmt -l .` 確認沒有剩餘。workflow 層級的 `permissions` 維持 `contents: read`（`TestBackendGoCIWorkflowPermissions` 看守）。
+Backend Go CI 比照：gofmt 檢查放在獨立的唯讀 job `format`（checkout 寫法和 `lint` 相同、不保留憑證，以 `actions/setup-go` 的 `go-version-file: apps/backend-go/go.mod` 安裝 Go 並關閉快取），設 `continue-on-error` 並以 job output 回報，不會自動修正的情況不符就失敗；`test` job 只做 go vet 與測試。新增 `format-autofix` job，`needs: format`，只在 `pull_request`、PR 來自本 repo 且檢查不符時執行，是唯一 `contents: write` 的 job，以 `actions/setup-go`（`go-version-file: apps/backend-go/go.mod`，`cache: false`）安裝 Go 後執行 `gofmt -w .`，有變更才 commit（訊息「style: 自動修正程式碼風格 (gofmt)」）並推回，再以 `gofmt -l .` 確認沒有剩餘。workflow 層級的 `permissions` 維持 `contents: read`（`TestBackendGoCIWorkflowPermissions` 看守）。
+
+gofmt 檢查原本放在 `test` job 裡，`format-autofix` 依賴 `test`，go vet 或測試失敗時格式就不會自動修正，gofmt 問題只留下不會失敗的註記；拆成獨立 job 後，格式修正不必等測試通過。（PR #53 的 review 指出，2026-12-04 調整。）
+
+### 來自 fork 的 PR 不自動修正，直接失敗
+
+`pull_request` 事件在 fork 的 PR 上拿到的是唯讀 token，自動修正推不回 fork；而 `actions/checkout` 的 `ref: ${{ github.head_ref }}` 會在本 repo 找同名分支，fork 的 PR 會改到別的分支或 checkout 失敗。原本的寫法下，fork 的 PR 有格式問題時，檢查 job 不失敗（只在 PR 以外失敗），修正 job 修的是本 repo 的同名分支、沒有可推的變更也會成功，結果所有檢查都通過，問題要到合併後 push 到 main 才失敗，Backend CD 也不會執行。（PR #53 的 review 指出，2026-12-04 加入。）
+
+所以：
+
+- 自動修正 job 的 `if` 都加上 `github.event.pull_request.head.repo.full_name == github.repository`，只在來自本 repo 的 PR 上執行。
+- 檢查 job 最後的失敗步驟改為「不會自動修正時就失敗」：`github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository`，和檢查有問題一起成立時失敗。
+- 檢查 job 的 checkout 改取 PR head 的 commit（見上一項決策），fork 的 PR 檢查的是 fork 的程式碼。
+
+替代方案：改用 `pull_request_target` 讓 fork 的 PR 也能自動修正。不採用，因為那會讓 fork 的程式碼在有寫入權限的環境執行。
+
+### 同一個 PR 只保留最新的 run
+
+兩個後端 CI 在 workflow 層級加上：
+
+```yaml
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: true
+```
+
+PR 上有新的推送時，舊的 run 會被取消：PR 只需要最新 commit 的結果，也避免舊 run 的修正 job 推送時撞上新的 commit 而因非快轉被拒（PR #53 的 review 指出，2026-12-04 加入）。push 與手動執行以 `run_id` 各自放進獨立的 group，不會被取消，也不會互相取代：Backend CD 與 Backend Go CD 只接在「成功」的 CI 之後，main 上的 run 被取消會讓那個 commit 不部署。寫法比照 `backend-cd.yml` 把不合格的 run 以 `run_id` 分組的做法。
+
+替代方案：只在修正 job 上設 job 層級的 concurrency，或推送前先 `git pull --rebase`。不採用，因為舊 run 的其他 job 仍會白跑，而且自動 rebase 可能把修正套到作者剛推上來、還沒檢查的 commit 上。
 
 ### Backend CI 的測試改用 uv
 
@@ -130,12 +161,12 @@ Backend CI 新增 `image` job、Backend Go CI 新增 `image` job：只有 `conte
 - `git check-ignore -v apps/backend/uv.lock` 沒有輸出，`uv.lock` 隨這個 change 一起 commit。
 - 在 `apps/backend` 執行 `uv lock --check` 成功；`uv sync --locked` 後以 `PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests` 全部通過，包含新的 `test_build_config.py`；`uv run --no-sync ruff check .` 與 `ruff format --check .` 在 `target-version = "py312"` 下沒有問題。
 - 刻意把 Dockerfile 的 uv 版本改成和 `required-version` 不同時，`test_build_config.py` 失敗（新測試在修改前確實能抓到不一致）。
-- 在本機以上面兩個 `docker build` 指令建置 Python 與 Go 映像都成功；以 `docker run --rm --entrypoint python <映像> -c "import app"`（工作目錄為 `/var/task`）能匯入 Python 的入口模組，映像內 `python --version` 為 3.12.x，`importlib.metadata.version('playwright')` 為 `1.65.3`。
+- 在本機以上面兩個 `docker build` 指令建置 Python 與 Go 映像都成功；以 `docker run --rm --entrypoint python <映像> -c "import app"`（工作目錄為 `/var/task`）能匯入 Python 的入口模組，映像內 `python --version` 為 3.12.x，`importlib.metadata.version('playwright')` 為 `1.65.3`；`docker inspect` 看到的 Entrypoint 是 `/opt/venv/bin/python -m awslambdaric`，以 `--entrypoint /opt/venv/bin/python` 能匯入 `awslambdaric` 與 `app`。
 - `cd infra/contract && go test ./...` 全部通過，包含新增的 workflow 測試；`actionlint` 對兩個 workflow 沒有錯誤。
-- 新的 workflow 測試至少檢查：Backend CI 與 Backend Go CI 只有修正 job 有 `contents: write`，而且它的 `if` 限定 `pull_request`；檢查、測試與 `image` job 的 checkout 都設 `persist-credentials: false`；`image` job 的 `docker build` 帶 `--provenance=false`、`--sbom=false`、`--platform linux/amd64`，job 內沒有 `docker push`、`docker login`、secret、variable 或 `id-token`；Backend CI 的 `test` 與 `lint` 以 `--locked` 執行 `uv sync`。
+- 新的 workflow 測試至少檢查：Backend CI 與 Backend Go CI 只有修正 job 有 `contents: write`，而且它的 `if` 限定 `pull_request` 與來自本 repo 的 PR；兩個 workflow 的 concurrency 和上面的 group 與 `cancel-in-progress: true` 相同；`lint` 與 `format` 的 checkout 取 PR head 的 commit、不改 `repository`，失敗步驟在 PR 以外與 fork 的 PR 上生效；Backend Go CI 的 `format` 只有 `contents: read`、`format-autofix` 只依賴 `format`、`test` 不再執行 gofmt；檢查、測試與 `image` job 的 checkout 都設 `persist-credentials: false`；`image` job 的 `docker build` 帶 `--provenance=false`、`--sbom=false`、`--platform linux/amd64`，job 內沒有 `docker push`、`docker login`、secret、variable 或 `id-token`；Backend CI 的 `test` 與 `lint` 以 `--locked` 執行 `uv sync`。
 - 驗收重點是 Playwright 1.55.0 → 1.65.3 與正式環境 Python 3.10 → 3.12：在測試環境以 Deploy Test 部署這個分支後，用至少三篇不同的真實文章（包含照片多的長文與較舊的文章）跑一般擷取，每篇找到的照片數量都和正式環境（仍是升級前的版本）一致，打包下載也成功（使用者手動驗收）。
 
-失敗模式：`uv.lock` 過期時 `lint` 與 `test` 失敗；`uv.lock` 沒有納入版控時 `lint`、`test` 與 `image` 都失敗；Dockerfile 與 `pyproject.toml`、`.python-version` 的版本不一致時 `test` 失敗；Dockerfile 壞掉時 `image` 失敗；PR 上 ruff 修不掉的問題讓 `lint-autofix` 失敗；PR 以外的格式或 lint 問題讓 `lint`（Python）或 `test`（Go）失敗。
+失敗模式：`uv.lock` 過期時 `lint` 與 `test` 失敗；`uv.lock` 沒有納入版控時 `lint`、`test` 與 `image` 都失敗；Dockerfile 與 `pyproject.toml`、`.python-version` 的版本不一致時 `test` 失敗；Dockerfile 壞掉時 `image` 失敗；PR 上 ruff 修不掉的問題讓 `lint-autofix` 失敗；PR 以外與來自 fork 的 PR，格式或 lint 問題讓 `lint`（Python）或 `format`（Go）失敗；同一個 PR 有新的推送時，舊的 run 顯示為取消。
 
 範圍邊界：只改 `.github/workflows/backend-ci.yml`、`.github/workflows/backend-go-ci.yml`、`apps/backend` 的建置與依賴檔（含 `.gitignore`）、`infra/contract/workflows` 的測試檔，以及提到 `requirements.txt`、pip 或這兩個 CI 的文件。擷取與打包的程式碼不在範圍內；唯一的例外是 `apps/backend/src/data_models.py` 的三個 enum 改為 `StrEnum`（見上方決策），輸出與目前正式環境相同。
 
@@ -149,6 +180,8 @@ Backend CI 新增 `image` job、Backend Go CI 新增 `image` job：只有 `conte
 - [建置時多了從 ghcr.io 拉取 uv 映像這個外部依賴] -> 以固定版本拉取，版本由 `test_build_config.py` 和 `required-version` 綁在一起；ghcr.io 暫時無法連線時建置失敗、不會產生不完整的映像。
 - [Python 映像很大，CI 多了建置映像的時間] -> `image` job 和其他 job 並行，不拖慢 lint 與測試的回饋；先不做快取，需要時再評估。
 - [修正 job 推回的 commit 不會再觸發 CI，PR 最新的 commit 可能沒有檢查結果] -> 既有限制，與 Web CI 相同；這次不處理，記在 Non-Goals。
+- [檢查 job 改名或拆分（Backend Go CI 的 `test` 改名、新增 `format`），分支保護若列了舊的 job 名稱會一直等待，若只列檢查 job，PR 上修不掉的問題只會讓修正 job 失敗] -> 合併前由使用者確認分支保護的必要檢查，需要時改列新的 job 名稱並加入修正 job。
+- [fork 的 PR 有格式問題時直接失敗，不會自動修正] -> 由提交者在本機修正；這比原本「全部通過、合併後才失敗」安全。
 
 ## Migration Plan
 

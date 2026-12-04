@@ -583,6 +583,23 @@ var contentsWriteOnly = map[string]string{"contents": "write"}
 // 可寫入的 job 的 if 以 && 切開後，必須有這一段。
 const pullRequestClause = "github.event_name == 'pull_request'"
 
+// sameRepositoryClause 是「PR 的分支來自本 repo (不是 fork)」的 if 條件；
+// fork 的 PR 拿到的是唯讀 token，修正 commit 推不回 fork，所以可寫入的 job 的 if 以 && 切開後，除了 pullRequestClause 也必須有這一段。
+const sameRepositoryClause = "github.event.pull_request.head.repo.full_name == github.repository"
+
+// pullRequestConcurrencyGroup 是 Backend CI 與 Backend Go CI 的 concurrency.group 必須有的內容 (多餘的空白與換行壓成一個空格之後比對)：
+// pull_request 以 PR 編號放進共用的 group，新的推送才能取消同一個 PR 還在執行的舊 run；
+// push 與手動執行以 run_id 各自放進獨立的 group，不會被取消或取代 (CD 只接在成功的 CI 之後，main 上的 run 被取消會讓那個 commit 不部署)。
+const pullRequestConcurrencyGroup = "${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}"
+
+// headCommitRef 是檢查用的 checkout 必須設的 ref (多餘的空白與換行壓成一個空格之後比對)：
+// PR 觸發時取 PR 分支最新的 commit，也就是自動修正 job 會修改的版本；push 與手動執行時沒有 PR，退回觸發的 commit。
+const headCommitRef = "${{ github.event.pull_request.head.sha || github.sha }}"
+
+// cannotAutofixClause 是「這次不會自動修正」的 if 條件：不是 pull_request 觸發 (push 與手動執行都沒有自動修正)，
+// 或是 PR 來自 fork (修正推不回 fork)。檢查 job 最後一個「不會自動修正時失敗」的步驟，if 必須有這一段。
+const cannotAutofixClause = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)"
+
 // registryActionPrefixes 是「登入映像倉庫、取得 AWS 權限或推送映像」的 action (uses 的開頭)；
 // 只建置映像的 job 不能使用它們，否則即使 run 裡沒有 docker login 與 docker push，也能經由 action 登入或推送。
 var registryActionPrefixes = []string{
@@ -644,9 +661,21 @@ func pullRequestOnlyConditionProblems(expression string) []string {
 	return problems
 }
 
+// sameRepositoryConditionProblems 檢查可寫入的 job 的 if 條件原文，回傳不符之處 (符合時是空清單)：
+// 以 && 切開後必須有一段剛好等於 sameRepositoryClause；缺少，或寫成 != 都算問題。
+// 沒有 if 的情況由 pullRequestOnlyConditionProblems 回報，這裡也會回報缺少這一段條件。
+func sameRepositoryConditionProblems(expression string) []string {
+	clauses := conditionClauses(expression)
+	if slices.Contains(clauses, sameRepositoryClause) {
+		return nil
+	}
+	return []string{fmt.Sprintf("if 缺少條件 %q (fork 的 PR 拿到的是唯讀 token，修正 commit 推不回 fork，只有來自本 repo 的 PR 才能執行可寫入的 job)，實際的條件是 %q", sameRepositoryClause, redactAll(clauses))}
+}
+
 // requireOnlyJobCanWrite 確認整份 workflow 只有 writerJob 這一個 job 能寫入：
 // workflow 層級不能有任何值為 write 的權限 (所有 job 都會繼承)，其他每個 job 的 permissions 也不能有 write；
-// writerJob 的 permissions 必須剛好是 contents: write，而且它的 if 符合 pullRequestOnlyConditionProblems 的規定 (限定 pull_request)。
+// writerJob 的 permissions 必須剛好是 contents: write，而且它的 if 符合 pullRequestOnlyConditionProblems 的規定 (限定 pull_request)，
+// 也符合 sameRepositoryConditionProblems 的規定 (PR 來自本 repo)。
 func requireOnlyJobCanWrite(t *testing.T, workflow *contract.Workflow, writerJob string) {
 	t.Helper()
 	names, err := workflow.JobNames()
@@ -676,6 +705,9 @@ func requireOnlyJobCanWrite(t *testing.T, workflow *contract.Workflow, writerJob
 		}
 		expression, _ := textAt(job, "if")
 		for _, problem := range pullRequestOnlyConditionProblems(expression) {
+			t.Errorf("job %s：%s", name, problem)
+		}
+		for _, problem := range sameRepositoryConditionProblems(expression) {
 			t.Errorf("job %s：%s", name, problem)
 		}
 	}
@@ -711,6 +743,133 @@ func requireCheckoutsDropCredentials(t *testing.T, workflow *contract.Workflow, 
 	t.Helper()
 	steps := jobSteps(t, mustJob(t, workflow, jobName), jobName)
 	for _, problem := range checkoutProblems(steps) {
+		t.Errorf("job %s：%s", jobName, problem)
+	}
+}
+
+// concurrencyProblems 檢查 workflow 層級的 concurrency，回傳所有不符之處 (全部符合時是空清單)：
+// present 表示有沒有 concurrency；group 是 concurrency.group 的原文，壓空白之後必須等於 pullRequestConcurrencyGroup；
+// cancelInProgress 是 concurrency.cancel-in-progress 的原文，必須是 true。沒有 concurrency 時只回報這一項，不再檢查另外兩項。
+func concurrencyProblems(group, cancelInProgress string, present bool) []string {
+	if !present {
+		return []string{"沒有 concurrency：PR 有新的推送時，舊的 run 不會被取消，舊 run 的自動修正 job 推送時可能撞上新的 commit 而被拒絕；必須在 workflow 層級設定 concurrency，PR 以 PR 編號共用 group 並設 cancel-in-progress: true，push 與手動執行以 run_id 各自分組"}
+	}
+	var problems []string
+	if normalized := strings.Join(strings.Fields(group), " "); normalized != pullRequestConcurrencyGroup {
+		problems = append(problems, fmt.Sprintf("concurrency.group 必須是 %s：pull_request 以 PR 編號共用 group，新的推送才能取消同一個 PR 的舊 run；push 與手動執行必須以 run_id 各自分組，否則 main 上的 run 可能被取消或被別的 run 取代，Backend CD 與 Backend Go CD 就不會部署那個 commit，實際是 %q", pullRequestConcurrencyGroup, redactDigits(normalized)))
+	}
+	if cancelInProgress != "true" {
+		problems = append(problems, fmt.Sprintf("concurrency.cancel-in-progress 必須是 true (同一個 PR 有新的推送時取消還在執行的舊 run；push 與手動執行各自一個 group，不會被取消)，實際是 %q", redactDigits(cancelInProgress)))
+	}
+	return problems
+}
+
+// requirePullRequestConcurrency 確認 workflow 層級的 concurrency 是 mapping、有 group 與 cancel-in-progress，而且符合 concurrencyProblems 的規定。
+// 寫成單一字串的簡寫 (concurrency: 群組名稱) 也算不符，因為簡寫沒有 cancel-in-progress，不會取消舊的 run。
+func requirePullRequestConcurrency(t *testing.T, workflow *contract.Workflow) {
+	t.Helper()
+	node, present := contract.Lookup(workflow.Document, "concurrency")
+	if present && node.Kind != yaml.MappingNode {
+		t.Errorf("%s 的 concurrency 必須寫成 mapping (有 group 與 cancel-in-progress)，不接受單一字串的簡寫：簡寫沒有 cancel-in-progress，不會取消舊的 run (第 %d 行)", workflow.Path, node.Line)
+		return
+	}
+	group, _ := textAt(node, "group")
+	cancelInProgress, _ := textAt(node, "cancel-in-progress")
+	for _, problem := range concurrencyProblems(group, cancelInProgress, present) {
+		t.Errorf("%s 的 workflow 層級：%s", workflow.Path, problem)
+	}
+}
+
+// headCheckoutProblems 檢查步驟清單裡的 actions/checkout 步驟，回傳所有不符之處 (全部符合時是空清單)：
+// 至少要有一個 checkout；每一個的 with.ref 壓空白之後都必須等於 headCommitRef (PR 分支最新的 commit)；
+// 而且不能設 repository。
+func headCheckoutProblems(steps []stepView) []string {
+	var problems []string
+	checkouts := 0
+	for _, step := range steps {
+		if !strings.HasPrefix(step.Uses, "actions/checkout@") {
+			continue
+		}
+		checkouts++
+		ref, hasRef := step.With["ref"]
+		switch normalized := strings.Join(strings.Fields(ref), " "); {
+		case !hasRef:
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 的 checkout 沒有設 ref：PR 觸發時預設取到的是 PR 合併進 main 之後的暫時 commit，不是自動修正會修改的 PR 分支最新 commit，必須設 ref: %s", step.Index+1, step.Name, headCommitRef))
+		case normalized != headCommitRef:
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 的 checkout 的 ref 必須是 %s：PR 觸發時取 PR 分支最新的 commit，push 與手動執行時退回觸發的 commit；不能用 github.head_ref，它會在本 repo 找同名分支，而 fork 的分支不在本 repo，實際是 %q", step.Index+1, step.Name, headCommitRef, redactDigits(normalized)))
+		}
+		if repository, set := step.With["repository"]; set {
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 的 checkout 不能設 repository，實際是 %q：fork 若是私人 repo，指向 fork 會讀不到；而且本 repo 保留每個 PR 的 head commit (refs/pull/<編號>/head)，fork 的 commit 只用 ref 就取得到", step.Index+1, step.Name, redactDigits(repository)))
+		}
+	}
+	if checkouts == 0 {
+		problems = append(problems, "沒有 checkout 步驟，就讀不到要檢查的程式，掃描範圍不對的話，檢查的 commit 是否正確等於沒有做")
+	}
+	return problems
+}
+
+// requireCheckoutsPullRequestHead 確認 workflow 裡 jobName 這個 job 至少有一個 checkout，而且每一個都取 PR 分支最新的 commit、不設 repository (見 headCheckoutProblems)。
+func requireCheckoutsPullRequestHead(t *testing.T, workflow *contract.Workflow, jobName string) {
+	t.Helper()
+	steps := jobSteps(t, mustJob(t, workflow, jobName), jobName)
+	for _, problem := range headCheckoutProblems(steps) {
+		t.Errorf("job %s：%s", jobName, problem)
+	}
+}
+
+// endsWithExitOne 判斷 run 最後一行 (略過空白行與註解行，反斜線接續的行先接成一行) 是不是單獨一行 exit 1。
+// 要求單獨一行是為了排除有條件的寫法 (cmd || exit 1、if 區塊裡的 exit 1) 與 exit 1 後面又接別的指令 (exit 1 || true)，
+// 這些寫法都可能讓步驟沒有以非零結束。
+func endsWithExitOne(run string) bool {
+	lines := strings.Split(strings.ReplaceAll(run, "\\\n", " "), "\n")
+	for index := len(lines) - 1; index >= 0; index-- {
+		trimmed := strings.TrimSpace(lines[index])
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		return trimmed == "exit 1"
+	}
+	return false
+}
+
+// autofixFallbackProblems 檢查檢查 job 最後一個步驟是不是「不會自動修正時失敗」的步驟，回傳所有不符之處 (全部符合時是空清單)：
+// 沒有任何步驟就無從檢查；最後一個步驟的 if 以 && 切開後必須剛好兩段，一段等於 failureClause (檢查有問題，壓空白之後比對)，
+// 另一段等於 cannotAutofixClause (PR 以外與 fork 的 PR)；
+// run 的最後必須單獨一行 exit 1 (見 endsWithExitOne)，而且不能設 continue-on-error，否則步驟失敗時 job 不會失敗。
+func autofixFallbackProblems(steps []stepView, failureClause string) []string {
+	if len(steps) == 0 {
+		return []string{"沒有任何步驟，找不到最後一個「不會自動修正時失敗」的步驟"}
+	}
+	last := steps[len(steps)-1]
+	var problems []string
+
+	clauses := conditionClauses(last.If)
+	wantFailure := strings.Join(strings.Fields(failureClause), " ")
+	if !slices.Contains(clauses, wantFailure) {
+		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 的 if 缺少條件 %q (檢查有問題才需要失敗)，實際的條件是 %q", last.Name, wantFailure, redactAll(clauses)))
+	}
+	if !slices.Contains(clauses, cannotAutofixClause) {
+		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 的 if 缺少條件 %q (PR 以外與來自 fork 的 PR 都不會自動修正，兩種情況都要失敗；只排除 push 會讓 fork 的 PR 與手動執行的問題被悄悄放過)，實際的條件是 %q", last.Name, cannotAutofixClause, redactAll(clauses)))
+	}
+	if len(clauses) != 2 {
+		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 的 if 必須剛好是兩段以 && 串起來的條件 (檢查有問題，以及不會自動修正)，實際有 %d 段：%q", last.Name, len(clauses), redactAll(clauses)))
+	}
+
+	if !endsWithExitOne(last.Run) {
+		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 的 run 最後必須單獨一行 exit 1，條件成立時它才會讓 job 失敗；沒有的話，不會自動修正的問題會被悄悄放過", last.Name))
+	}
+	if last.ContinueOnError != "" && last.ContinueOnError != "false" {
+		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 不能設 continue-on-error (實際是 %q)，否則這個步驟失敗時 job 仍然成功", last.Name, redactDigits(last.ContinueOnError)))
+	}
+	return problems
+}
+
+// requireAutofixFallback 確認 workflow 裡 jobName 這個 job 的最後一個步驟是「不會自動修正時失敗」的步驟 (見 autofixFallbackProblems)；
+// failureClause 是檢查有問題的條件，Backend CI 與 Backend Go CI 各自不同。
+func requireAutofixFallback(t *testing.T, workflow *contract.Workflow, jobName, failureClause string) {
+	t.Helper()
+	steps := jobSteps(t, mustJob(t, workflow, jobName), jobName)
+	for _, problem := range autofixFallbackProblems(steps, failureClause) {
 		t.Errorf("job %s：%s", jobName, problem)
 	}
 }
@@ -1566,6 +1725,28 @@ func TestPullRequestOnlyConditionProblems(t *testing.T) {
 	}
 }
 
+// TestSameRepositoryConditionProblems 確認可寫入的 job 的 if 條件必須有「PR 來自本 repo」這一段：
+// 以 && 串起來而且有 github.event.pull_request.head.repo.full_name == github.repository 才通過
+// (外層的 ${{ }}、多餘的空白與換行不影響，與 pull_request 的條件並存也可以)；
+// 沒有 if、缺少這一段 (只有 PR 條件)、寫成 !=、比對成別的 repo、與別的條件擠在同一段 (以 || 接) 都不通過。
+func TestSameRepositoryConditionProblems(t *testing.T) {
+	cases := []pullRequestConditionCase{
+		{"三段條件", "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.lint.outputs.issues_found == 'true'", ""},
+		{"外層包著 ${{ }}", "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.format.outputs.format_failed == 'true' }}", ""},
+		{"換行與多餘的空白", "github.event_name == 'pull_request' &&\n  github.event.pull_request.head.repo.full_name  ==  github.repository &&\n  needs.lint.outputs.issues_found == 'true'", ""},
+		{"順序不拘", "needs.lint.outputs.issues_found == 'true' && github.event.pull_request.head.repo.full_name == github.repository && github.event_name == 'pull_request'", ""},
+		{"沒有 if", "", "缺少條件"},
+		{"只有 PR 條件", "github.event_name == 'pull_request'", "缺少條件"},
+		{"PR 條件加上前一個 job 的輸出", "github.event_name == 'pull_request' && needs.lint.outputs.issues_found == 'true'", "缺少條件"},
+		{"寫成 !=", "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && needs.lint.outputs.issues_found == 'true'", "缺少條件"},
+		{"比對成別的 repo", "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'other/repo'", "缺少條件"},
+		{"與別的條件擠在同一段", "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository || needs.lint.outputs.issues_found == 'true'", "缺少條件"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, sameRepositoryConditionProblems(c.expression), c.wantProblem)
+	}
+}
+
 // TestWriteGrants 確認只挑出值是 write 的權限 (依名稱排序)：read、none 與沒有權限都不算。
 func TestWriteGrants(t *testing.T) {
 	cases := []struct {
@@ -1622,6 +1803,139 @@ func TestCheckoutProblems(t *testing.T) {
 	}
 	for _, c := range cases {
 		expectProblem(t, c.name, checkoutProblems(c.steps), c.wantProblem)
+	}
+}
+
+// concurrencyCase 是 TestConcurrencyProblems 的一組 concurrency 設定與預期結果。
+type concurrencyCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// group 是 concurrency.group 的原文。
+	group string
+	// cancelInProgress 是 concurrency.cancel-in-progress 的原文。
+	cancelInProgress string
+	// present 表示 workflow 層級有沒有 concurrency。
+	present bool
+	// wantProblem 是預期的問題裡必須含有的文字；空字串表示預期通過。
+	wantProblem string
+}
+
+// TestConcurrencyProblems 確認 concurrency 的規則：group 壓空白之後必須剛好等於 pullRequestConcurrencyGroup
+// (PR 以 PR 編號共用 group，push 與手動執行以 run_id 各自分組)，而且 cancel-in-progress 必須是 true 才通過；
+// 多餘的空白與換行不影響；沒有 concurrency、group 只用 workflow 與 ref、run_id 被換成 ref、
+// PR 那一邊也用 run_id (PR 不共用 group，舊 run 不會被取消)、cancel-in-progress 是 false 或空字串都不通過。
+func TestConcurrencyProblems(t *testing.T) {
+	cases := []concurrencyCase{
+		{"正確的 group 與 cancel-in-progress", pullRequestConcurrencyGroup, "true", true, ""},
+		{"多餘的空白與換行", "  ${{ github.event_name == 'pull_request'\n    &&  format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)\n    || format('{0}-run-{1}', github.workflow, github.run_id) }}\n", "true", true, ""},
+		{"沒有 concurrency", "", "", false, "沒有 concurrency"},
+		{"group 只用 workflow 與 ref", "${{ github.workflow }}-${{ github.ref }}", "true", true, "concurrency.group 必須是"},
+		{"push 與手動執行的 run_id 被換成 ref", strings.Replace(pullRequestConcurrencyGroup, "github.run_id", "github.ref", 1), "true", true, "concurrency.group 必須是"},
+		{"PR 那一邊也用 run_id", strings.Replace(pullRequestConcurrencyGroup, "github.event.pull_request.number", "github.run_id", 1), "true", true, "concurrency.group 必須是"},
+		{"沒有 group", "", "true", true, "concurrency.group 必須是"},
+		{"cancel-in-progress 是 false", pullRequestConcurrencyGroup, "false", true, "cancel-in-progress 必須是 true"},
+		{"cancel-in-progress 是空字串", pullRequestConcurrencyGroup, "", true, "cancel-in-progress 必須是 true"},
+		{"cancel-in-progress 是運算式", pullRequestConcurrencyGroup, "${{ github.event_name == 'pull_request' }}", true, "cancel-in-progress 必須是 true"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, concurrencyProblems(c.group, c.cancelInProgress, c.present), c.wantProblem)
+	}
+}
+
+// TestHeadCheckoutProblems 確認檢查用的 checkout 的規則：至少一個 checkout，每一個的 ref 壓空白之後都必須等於 headCommitRef
+// (PR 分支最新的 commit)，而且不能設 repository 才通過；
+// 沒有任何 checkout (含只有其他 action、run 裡提到 actions/checkout)、ref 是 github.head_ref 或 github.head_ref || github.ref_name
+// (fork 的分支不在本 repo)、只取 github.sha (PR 觸發時取不到 PR 分支)、沒有 ref、多設 repository、
+// 兩個 checkout 只有一個設對都不通過。
+func TestHeadCheckoutProblems(t *testing.T) {
+	head := map[string]string{"ref": headCommitRef, "persist-credentials": "false"}
+	cases := []checkoutCase{
+		{"一個 checkout 取 PR 分支最新的 commit", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: head}}, ""},
+		{"ref 換行與多餘的空白", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: map[string]string{"ref": "${{ github.event.pull_request.head.sha  ||\n  github.sha }}"}}}, ""},
+		{"兩個 checkout 都設對，還有別的步驟", []stepView{
+			{Name: "Checkout code", Uses: "actions/checkout@v6", With: head},
+			{Name: "Set up uv", Uses: "astral-sh/setup-uv@v10.4.2"},
+			{Name: "Checkout other", Uses: "actions/checkout@v6", With: head},
+		}, ""},
+		{"沒有任何步驟", nil, "沒有 checkout 步驟"},
+		{"只有其他 action", []stepView{{Name: "Set up uv", Uses: "astral-sh/setup-uv@v10.4.2", With: head}}, "沒有 checkout 步驟"},
+		{"run 裡提到 actions/checkout 不算", []stepView{{Name: "說明", Run: "echo actions/checkout@v6"}}, "沒有 checkout 步驟"},
+		{"ref 是 github.head_ref", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: map[string]string{"ref": "${{ github.head_ref }}"}}}, "不能用 github.head_ref"},
+		{"ref 是 github.head_ref || github.ref_name", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: map[string]string{"ref": "${{ github.head_ref || github.ref_name }}"}}}, "不能用 github.head_ref"},
+		{"ref 只有 github.sha", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: map[string]string{"ref": "${{ github.sha }}"}}}, "的 ref 必須是"},
+		{"with 沒有 ref", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: map[string]string{"persist-credentials": "false"}}}, "沒有設 ref"},
+		{"checkout 沒有 with", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6"}}, "沒有設 ref"},
+		{"多設了 repository", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: map[string]string{"ref": headCommitRef, "repository": "${{ github.event.pull_request.head.repo.full_name }}"}}}, "不能設 repository"},
+		{"第二個 checkout 的 ref 不對", []stepView{
+			{Name: "Checkout code", Uses: "actions/checkout@v6", With: head},
+			{Name: "Checkout other", Uses: "actions/checkout@v6", With: map[string]string{"ref": "${{ github.head_ref }}"}},
+		}, "(Checkout other)"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, headCheckoutProblems(c.steps), c.wantProblem)
+	}
+}
+
+// autofixFallbackCase 是 TestAutofixFallbackProblems 的一組步驟與預期結果。
+type autofixFallbackCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// steps 是檢查 job 的步驟。
+	steps []stepView
+	// failureClause 是檢查有問題的條件。
+	failureClause string
+	// wantProblem 是預期的問題裡必須含有的文字；空字串表示預期通過。
+	wantProblem string
+}
+
+// TestAutofixFallbackProblems 確認檢查 job 最後一個「不會自動修正時失敗」的步驟的規則：
+// if 剛好兩段，一段是檢查有問題的條件 (Backend CI 是 Ruff 的兩個步驟，Backend Go CI 是 gofmt)，另一段是 cannotAutofixClause
+// (順序、外層的 ${{ }}、多餘的空白與換行不影響)，run 最後單獨一行 exit 1，而且沒有 continue-on-error 才通過；
+// 條件只排除 push (舊寫法，fork 的 PR 不會失敗)、缺少或換成別的檢查條件、多一段條件、它不是最後一個步驟、
+// 沒有 exit 1 (含 exit 0、exit 1 後面還有指令、有條件的 exit 1)、設了 continue-on-error、完全沒有步驟都不通過。
+func TestAutofixFallbackProblems(t *testing.T) {
+	const pythonFailure = "(steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure')"
+	const goFailure = "steps.gofmt_check.outcome == 'failure'"
+	const failRun = "echo \"::error::這次不會自動修正，請修正後重新提交\"\nexit 1"
+	pythonFallback := stepView{Name: "Fail if Ruff issues cannot be auto-fixed", If: pythonFailure + " && " + cannotAutofixClause, Run: failRun}
+	goFallback := stepView{Name: "Fail if unformatted and cannot be auto-fixed", If: goFailure + " &&\n  " + cannotAutofixClause, Run: failRun}
+	check := stepView{Name: "Check gofmt", ID: "gofmt_check", Run: "gofmt -l .", ContinueOnError: "true"}
+
+	// withIf 與 withRun 回傳只改 if 或 run 的失敗步驟複本，讓每個案例只寫出和正確寫法不同的地方
+	withIf := func(step stepView, condition string) stepView {
+		step.If = condition
+		return step
+	}
+	withRun := func(step stepView, run string) stepView {
+		step.Run = run
+		return step
+	}
+
+	cases := []autofixFallbackCase{
+		{"Python：Ruff 檢查失敗的條件", []stepView{check, pythonFallback}, pythonFailure, ""},
+		{"Go：gofmt 檢查失敗的條件 (換行與多餘的空白)", []stepView{check, goFallback}, goFailure, ""},
+		{"兩段條件順序相反", []stepView{check, withIf(goFallback, cannotAutofixClause+" && "+goFailure)}, goFailure, ""},
+		{"外層包著 ${{ }}", []stepView{check, withIf(goFallback, "${{ "+goFailure+" && "+cannotAutofixClause+" }}")}, goFailure, ""},
+		{"run 最後有空白行與註解行", []stepView{check, withRun(goFallback, failRun+"\n\n# 以上就是整個步驟\n")}, goFailure, ""},
+		{"條件只排除 push (舊寫法)", []stepView{check, withIf(goFallback, goFailure+" && github.event_name != 'pull_request'")}, goFailure, "來自 fork 的 PR 都不會自動修正"},
+		{"條件只剩下檢查有問題", []stepView{check, withIf(goFallback, goFailure)}, goFailure, "來自 fork 的 PR 都不會自動修正"},
+		{"缺少檢查有問題的條件", []stepView{check, withIf(goFallback, cannotAutofixClause)}, goFailure, "檢查有問題才需要失敗"},
+		{"檢查有問題的條件換成別的檢查", []stepView{check, pythonFallback}, goFailure, "檢查有問題才需要失敗"},
+		{"沒有 if", []stepView{check, withIf(goFallback, "")}, goFailure, "檢查有問題才需要失敗"},
+		{"條件多了一段", []stepView{check, withIf(goFallback, goFailure+" && "+cannotAutofixClause+" && github.run_attempt == '1'")}, goFailure, "剛好是兩段"},
+		{"失敗步驟後面還有別的步驟", []stepView{check, goFallback, {Name: "Upload report", Run: "echo done"}}, goFailure, "最後一個步驟 (Upload report)"},
+		{"沒有 exit 1", []stepView{check, withRun(goFallback, "echo \"::error::這次不會自動修正\"")}, goFailure, "單獨一行 exit 1"},
+		{"exit 0", []stepView{check, withRun(goFallback, "echo \"::error::這次不會自動修正\"\nexit 0")}, goFailure, "單獨一行 exit 1"},
+		{"exit 1 後面還有指令", []stepView{check, withRun(goFallback, "exit 1\necho done")}, goFailure, "單獨一行 exit 1"},
+		{"exit 1 之後接 || true", []stepView{check, withRun(goFallback, "exit 1 || true")}, goFailure, "單獨一行 exit 1"},
+		{"有條件的 exit 1", []stepView{check, withRun(goFallback, "test -f missing || exit 1")}, goFailure, "單獨一行 exit 1"},
+		{"exit 1 寫在 if 區塊裡", []stepView{check, withRun(goFallback, "if test -f missing; then\n  exit 1\nfi")}, goFailure, "單獨一行 exit 1"},
+		{"不是指令步驟", []stepView{check, {Name: "Fail", If: goFallback.If, Uses: "actions/some-action@v1"}}, goFailure, "單獨一行 exit 1"},
+		{"設了 continue-on-error", []stepView{check, {Name: goFallback.Name, If: goFallback.If, Run: failRun, ContinueOnError: "true"}}, goFailure, "不能設 continue-on-error"},
+		{"沒有任何步驟", nil, goFailure, "沒有任何步驟"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, autofixFallbackProblems(c.steps, c.failureClause), c.wantProblem)
 	}
 }
 

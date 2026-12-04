@@ -32,6 +32,10 @@ const backendCIDockerfile = "apps/backend/Dockerfile"
 // backendCIBuildDirectory 是 image job 的建置目錄 (docker build 的最後一個參數)，以 repo 根目錄起算。
 const backendCIBuildDirectory = "apps/backend"
 
+// backendCILintFailureClause 是 lint job 最後一個「不會自動修正時失敗」的步驟，if 必須有的「Ruff 檢查有問題」條件：
+// Ruff 的 lint 檢查或 format 檢查任何一個失敗 (這兩個步驟都設了 continue-on-error，失敗時只留下 outcome)。
+const backendCILintFailureClause = "(steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure')"
+
 // backendCIPushPaths 是 Backend CI 的 push 觸發路徑，必須剛好是這份清單：
 // push 到 main 之後 Backend CD 會接著執行，而 CD 在版號沒有 bump 時一定失敗，
 // 所以只保留「會影響正式部署」的檔案：後端程式、兩份共用模板、兩個正式參數檔與 workflow 本身。
@@ -294,10 +298,27 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 
 // TestBackendCIOnlyAutofixJobCanWrite 確認整份 Backend CI 只有 lint-autofix 這一個 job 能寫入：
 // workflow 層級與其他 job 的 permissions 都沒有 write；lint-autofix 的 permissions 剛好是 contents: write，
-// 而且它的 if 限定 pull_request (沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit)。
+// 而且它的 if 限定 pull_request 與「PR 來自本 repo」(沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit，
+// fork 的 PR 拿到的是唯讀 token，也不會嘗試推送)。
 func TestBackendCIOnlyAutofixJobCanWrite(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	requireOnlyJobCanWrite(t, workflow, backendCILintAutofixJob)
+}
+
+// TestBackendCIConcurrency 確認 workflow 層級的 concurrency：pull_request 以 PR 編號共用 group 並取消還在執行的舊 run，
+// push 與手動執行以 run_id 各自分組，不會被取消 (Backend CD 只接在成功的 Backend CI 之後，main 上的 run 被取消會讓那個 commit 不部署)。
+func TestBackendCIConcurrency(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requirePullRequestConcurrency(t, workflow)
+}
+
+// TestBackendCILintChecksPullRequestHead 確認 lint job 檢查的是自動修正會修改的版本，而且不會自動修正的情況也會失敗：
+// checkout 取 PR 分支最新的 commit (push 與手動執行時是觸發的 commit)、不設 repository (fork 的 commit 由本 repo 的 refs/pull/<編號>/head 取得)；
+// 最後一個步驟在 Ruff 檢查有問題、而且不是 pull_request 觸發或 PR 來自 fork 時，以 exit 1 讓 job 失敗，所以這些情況的問題不會被悄悄放過。
+func TestBackendCILintChecksPullRequestHead(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireCheckoutsPullRequestHead(t, workflow, backendCILintJob)
+	requireAutofixFallback(t, workflow, backendCILintJob, backendCILintFailureClause)
 }
 
 // TestBackendCICheckoutsDropCredentials 確認 lint、test、image 三個 job 都至少有一個 checkout，而且每個 checkout 都設 persist-credentials: false；

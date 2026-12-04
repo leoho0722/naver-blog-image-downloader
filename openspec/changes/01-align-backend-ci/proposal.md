@@ -7,13 +7,14 @@
 - 基底映像升級為 `mcr.microsoft.com/playwright/python:v1.65.3-noble`（Ubuntu 24.04、Python 3.12），Playwright 從 1.55.0 升到 1.65.3；正式環境的 Python 從 3.10 升到 3.12，和 CI 現在用的版本一致。
 - Python 依賴與工具版本只留一個來源：依賴寫進 `apps/backend/pyproject.toml` 的 `[project].dependencies`（`playwright==1.65.3`），ruff 列為 `dev` 依賴群組並鎖版，uv 版本寫在 `[tool.uv]` 的 `required-version`，Python 版本寫在新的 `apps/backend/.python-version`（`3.12`），`requires-python` 與 ruff 的 `target-version` 同步改為 3.12；重新產生 `apps/backend/uv.lock` 並納入版控（`apps/backend/.gitignore` 的 `uv.lock` 忽略規則改為註解），刪除 `apps/backend/requirements.txt`。
 - ruff 改以 `py312` 檢查後回報的 UP042，以手動把 `JobStatus`、`PhotoAction`、`PackageStatus` 三個 enum 改為繼承 `StrEnum` 處理：Python 3.12 下 `(str, Enum)` 放進 f-string 會印出 `JobStatus.COMPLETED`，改用 `StrEnum` 才和目前正式環境（3.10）印出的 `completed` 一致；寫進 JSON 與和字串比較的結果不變。
-- Python 映像改從 `uv.lock` 安裝依賴：Dockerfile 從固定版本的 uv 映像複製 uv，以 `uv.lock` 把正式依賴安裝到使用基底映像系統 Python 的虛擬環境，不再用 pip；`.dockerignore` 的白名單改為放行 `pyproject.toml` 與 `uv.lock`。
-- 新增建置設定的一致性測試：Dockerfile 的 Playwright 基底映像版本必須等於 `pyproject.toml` 鎖定的 Playwright 版本，Dockerfile 的 uv 映像版本必須等於 `required-version`，`.python-version` 必須等於 `requires-python`、ruff 的 `target-version` 與 Dockerfile 的 `UV_PYTHON`。
-- Backend CI 的 lint 拆成兩個 job：唯讀的檢查 job（不保留憑證）與只在 PR 上、格式或 lint 不符時才執行的自動修正 job（唯一可寫入）；自動修正只套用安全的修正，修完再檢查一次，仍有問題就讓 PR 失敗；PR 以外（push 到 main、手動執行）一律直接失敗。
+- Python 映像改從 `uv.lock` 安裝依賴：Dockerfile 從固定版本的 uv 映像複製 uv，以 `uv.lock` 把正式依賴安裝到使用基底映像系統 Python 的虛擬環境，不再用 pip；Lambda 入口點以虛擬環境 python 的絕對路徑執行，不依賴 `PATH`；`.dockerignore` 的白名單改為放行 `pyproject.toml` 與 `uv.lock`。
+- 新增建置設定的一致性測試：Dockerfile 的 Playwright 基底映像版本必須等於 `pyproject.toml` 鎖定的 Playwright 版本，Dockerfile 的 uv 映像版本必須等於 `required-version`，`.python-version` 必須等於 `requires-python`、ruff 的 `target-version` 與 Dockerfile 的 `UV_PYTHON`，Dockerfile 的 `ENTRYPOINT` 必須以 `UV_PROJECT_ENVIRONMENT` 裡的 python 執行。
+- Backend CI 的 lint 拆成兩個 job：唯讀的檢查 job（不保留憑證）與只在 PR 上、格式或 lint 不符時才執行的自動修正 job（唯一可寫入）；自動修正只套用安全的修正，修完再檢查一次，仍有問題就讓 PR 失敗；自動修正只在來自本 repo 的 PR 上執行，PR 以外（push 到 main、手動執行）與來自 fork 的 PR 有問題就直接讓檢查 job 失敗；檢查 job 檢查的是 PR 分支最新的 commit（fork 的 PR 從 fork 取得）。
 - Backend CI 的測試改用 uv：以 `uv sync --locked` 安裝鎖定的依賴，Python 版本取自 `.python-version`。
-- Backend Go CI 的 gofmt 比照同樣的兩段式：檢查留在唯讀 job 並輸出結果，PR 上由另一個 job 執行 `gofmt -w` 並推回，PR 以外直接失敗。
+- Backend Go CI 的 gofmt 比照同樣的兩段式：檢查拆成獨立的唯讀 job（`format`）並輸出結果，PR 上由另一個 job 執行 `gofmt -w` 並推回，不必等 vet 與測試通過；原本的 `test` job 只做 go vet 與測試；PR 以外與來自 fork 的 PR 直接失敗。
+- 兩個後端的 CI 加上 workflow 層級的 concurrency：同一個 PR 有新的推送時取消還在執行的舊 run；push 到 main 與手動執行的 run 各自獨立，不會被取消或取代（Backend CD 只接在成功的 Backend CI 之後）。
 - 兩個後端的 CI 都新增建置映像的 job：以和 Backend CD 相同的旗標（關閉 provenance 與 SBOM、指定 linux/amd64）建置，只建置、不推送，沒有任何 AWS 權限。
-- `infra/contract/workflows` 補上新 job 的一致性測試：權限、checkout 憑證、只在 PR 執行的條件、建置旗標與不推送。
+- `infra/contract/workflows` 補上新 job 的一致性測試：權限、checkout 憑證、只在本 repo 的 PR 執行的條件、檢查 job 的 checkout 與失敗條件、Go 的 `format` job、concurrency、建置旗標與不推送。
 - 更新提到 `requirements.txt`、pip 或這兩個 CI 的文件：`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md`、`apps/backend/CLAUDE.md`、`infra/README.md`。
 - `apps/backend/pyproject.toml` 版號從 2.0.0 bump 到 2.0.1（patch）：映像的基底與安裝方式改變，而且 Backend CI 的 push 會接著觸發 Backend CD，沒有 bump 會失敗。
 
@@ -26,6 +27,8 @@
 - 不建立平台發版線：屬於第三個 change。
 - 不改 Backend CD、Backend Go CD、共用部署 workflow 與 Deploy Test 的步驟：它們照舊以 Dockerfile 建置映像，Dockerfile 改了就自動套用；把建置步驟抽成共用 composite action 不在這次範圍。
 - 不改 Web CI 與 Web 的部署方式。
+- 不修改分支保護的必要檢查：PR 上的格式與 lint 問題改由自動修正 job 回報，Backend Go CI 的 `test` job 改名、gofmt 改由新的 `format` job 檢查；需要時由使用者在 GitHub 的 repo 設定自行調整。
+- 不 bump `apps/backend-go/VERSION`：Go 映像內容不變，只有 CI 改變。
 - 不處理「自動修正推回的 commit 不會再觸發 CI」這個既有限制（以 GITHUB_TOKEN 推送的 commit 不會觸發 workflow），Web CI 現在也一樣。
 
 ## Impact

@@ -8,11 +8,13 @@
   兩邊版本不同，本機、CI 與映像安裝依賴的行為就可能不一樣。
 - Python：.python-version 決定本機與 CI 用的 Python 次版本，Dockerfile 的 UV_PYTHON 決定映像裡的虛擬環境用哪個 Python；
   pyproject.toml 的 requires-python 下限與 ruff 的 target-version 也必須和它一致。
+- 入口點：Dockerfile 的 ENTRYPOINT 以絕對路徑執行虛擬環境的 python，路徑必須和 UV_PROJECT_ENVIRONMENT 對得上，否則映像找不到 python。
 
 這個測試只用標準函式庫，從各檔案的文字取出版本再互相比對。
 找不到、格式不對或有重複時一律以 ValueError 大聲失敗，不會因為「找不到」而默默通過。
 """
 
+import json
 import pathlib
 import re
 import tomllib
@@ -56,6 +58,14 @@ _UV_TAG = re.compile(r"(\d+\.\d+\.\d+)(?:@sha256:[0-9a-f]+)?")
 
 # _UV_PYTHON_LINE 比對 Dockerfile 中單獨設定 UV_PYTHON 的 ENV 行（值可加雙引號），第二個群組是值。
 _UV_PYTHON_LINE = re.compile(r'^[ \t]*(?i:ENV)[ \t]+UV_PYTHON=("?)([^\s"]+)\1[ \t]*$', re.MULTILINE)
+
+# _UV_PROJECT_ENVIRONMENT_LINE 比對 Dockerfile 中單獨設定 UV_PROJECT_ENVIRONMENT 的 ENV 行（值可加雙引號），第二個群組是虛擬環境路徑。
+_UV_PROJECT_ENVIRONMENT_LINE = re.compile(
+    r'^[ \t]*(?i:ENV)[ \t]+UV_PROJECT_ENVIRONMENT=("?)([^\s"]+)\1[ \t]*$', re.MULTILINE
+)
+
+# _ENTRYPOINT_LINE 比對 Dockerfile 中的 ENTRYPOINT 行，第一個群組是 ENTRYPOINT 後面的整段內容（應為 JSON 陣列）。
+_ENTRYPOINT_LINE = re.compile(r"^[ \t]*(?i:ENTRYPOINT)[ \t]+(.*?)[ \t]*$", re.MULTILINE)
 
 # _PYTHON_MINOR 比對只有「主版號.次版號」的版本格式（例如 3.12），用來檢查 .python-version。
 _PYTHON_MINOR = re.compile(r"\d+\.\d+")
@@ -109,6 +119,46 @@ def _uv_python(dockerfile_text):
             f"但實際找到 {len(matches)} 行。"
         )
     return matches[0].group(2)
+
+
+def _uv_project_environment(dockerfile_text):
+    """從 Dockerfile 的 ENV UV_PROJECT_ENVIRONMENT=<路徑> 取出虛擬環境路徑；找不到或重複時丟出 ValueError。"""
+    matches = list(_UV_PROJECT_ENVIRONMENT_LINE.finditer(_dockerfile_instructions(dockerfile_text)))
+    if len(matches) != 1:
+        raise ValueError(
+            "Dockerfile 必須剛好有一行 ENV UV_PROJECT_ENVIRONMENT=<路徑>（值可加雙引號，且該行不能同時設定其他變數），"
+            f"但實際找到 {len(matches)} 行。"
+        )
+    return matches[0].group(2)
+
+
+def _entrypoint_program(dockerfile_text):
+    """從 Dockerfile 的 ENTRYPOINT 取出要執行的程式（JSON 陣列的第一個元素）；必須剛好一行且是 exec 形式，否則丟出 ValueError。"""
+    matches = _ENTRYPOINT_LINE.findall(_dockerfile_instructions(dockerfile_text))
+    if len(matches) != 1:
+        raise ValueError(f"Dockerfile 必須剛好有一行 ENTRYPOINT，但實際找到 {len(matches)} 行。")
+    try:
+        command = json.loads(matches[0])
+    except json.JSONDecodeError:
+        # 內容不是合法的 JSON，代表不是 exec 形式（例如 shell 形式），交給下面統一丟出錯誤。
+        command = None
+    if not isinstance(command, list) or not command or not isinstance(command[0], str):
+        raise ValueError(
+            f"Dockerfile 的 ENTRYPOINT「{matches[0]}」格式不對。ENTRYPOINT 必須是 exec 形式，"
+            '用方括號與雙引號寫成 JSON 陣列（例如 [ "/opt/venv/bin/python", "-m", "awslambdaric" ]），且第一個元素必須是字串；'
+            "shell 形式（例如 ENTRYPOINT python -m awslambdaric）不行。"
+        )
+    return command[0]
+
+
+def _virtualenv_python(environment):
+    """把虛擬環境的絕對路徑（例如 /opt/venv）換算成其中 python 的路徑（例如 /opt/venv/bin/python）；不是絕對路徑時丟出 ValueError。"""
+    root = environment.rstrip("/")
+    if not root.startswith("/"):
+        raise ValueError(
+            f"虛擬環境路徑「{environment}」格式不對，必須是去掉結尾斜線後仍有內容的絕對路徑（例如 /opt/venv）。"
+        )
+    return root + "/bin/python"
 
 
 def _pinned_version(requirement, name, *, reason=""):
@@ -262,6 +312,18 @@ class BuildConfigConsistencyTest(unittest.TestCase):
             "兩邊必須相同：請改 Dockerfile 的 ENV UV_PYTHON，或改 .python-version。",
         )
 
+    def test_entrypoint_runs_virtualenv_python(self):
+        """Dockerfile 的 ENTRYPOINT 必須以絕對路徑執行虛擬環境的 python，路徑和 UV_PROJECT_ENVIRONMENT 對得上。"""
+        dockerfile = _read_dockerfile()
+        expected = _virtualenv_python(_uv_project_environment(dockerfile))
+        program = _entrypoint_program(dockerfile)
+        self.assertEqual(
+            program,
+            expected,
+            f"Dockerfile 的 ENTRYPOINT 執行的是 {program}，但 UV_PROJECT_ENVIRONMENT 指向的虛擬環境 python 是 {expected}。"
+            "兩邊必須相同：請改 ENTRYPOINT 的第一個元素，或改 ENV UV_PROJECT_ENVIRONMENT，讓兩邊一致。",
+        )
+
 
 class BuildConfigParsingTest(unittest.TestCase):
     """直接餵「版本不一致或格式不對」的文字給解析函式，確認不一致會被比對出來、格式不對會大聲失敗。"""
@@ -409,6 +471,59 @@ class BuildConfigParsingTest(unittest.TestCase):
             _uv_python("ENV PYTHONUNBUFFERED=1 UV_PYTHON=3.12\n")
         with self.assertRaises(ValueError):
             _uv_python("# ENV UV_PYTHON=3.12\n")
+
+    def test_uv_project_environment_reads_value(self):
+        """ENV UV_PROJECT_ENVIRONMENT=/opt/venv 能取出路徑，路徑加雙引號也能解析。"""
+        self.assertEqual(_uv_project_environment("ENV UV_PROJECT_ENVIRONMENT=/opt/venv\n"), "/opt/venv")
+        self.assertEqual(_uv_project_environment('ENV UV_PROJECT_ENVIRONMENT="/opt/venv"\n'), "/opt/venv")
+
+    def test_uv_project_environment_requires_exactly_one_line(self):
+        """找不到 ENV UV_PROJECT_ENVIRONMENT、出現兩行、和別的變數寫在同一行，或只出現在註解行時，都要丟出 ValueError。"""
+        with self.assertRaises(ValueError):
+            _uv_project_environment("ENV UV_PYTHON=3.12\n")
+        with self.assertRaises(ValueError):
+            _uv_project_environment("ENV UV_PROJECT_ENVIRONMENT=/opt/venv\nENV UV_PROJECT_ENVIRONMENT=/opt/venv\n")
+        with self.assertRaises(ValueError):
+            _uv_project_environment("ENV A=1 UV_PROJECT_ENVIRONMENT=/opt/venv\n")
+        with self.assertRaises(ValueError):
+            _uv_project_environment("# ENV UV_PROJECT_ENVIRONMENT=/opt/venv\n")
+
+    def test_entrypoint_program_reads_exec_form(self):
+        """ENTRYPOINT 的 exec 形式（JSON 陣列）能取出第一個元素；前面的註解行不影響結果。"""
+        self.assertEqual(
+            _entrypoint_program('ENTRYPOINT [ "/opt/venv/bin/python", "-m", "awslambdaric" ]\n'),
+            "/opt/venv/bin/python",
+        )
+        text = '# ENTRYPOINT [ "python" ]\nENTRYPOINT [ "/opt/venv/bin/python", "-m", "awslambdaric" ]\n'
+        self.assertEqual(_entrypoint_program(text), "/opt/venv/bin/python")
+
+    def test_entrypoint_program_requires_exactly_one_exec_form(self):
+        """找不到 ENTRYPOINT、出現兩行、shell 形式、空陣列，或第一個元素不是字串時，都要丟出 ValueError。"""
+        with self.assertRaises(ValueError):
+            _entrypoint_program('CMD [ "app.lambda_handler" ]\n')
+        with self.assertRaises(ValueError):
+            _entrypoint_program('ENTRYPOINT [ "python" ]\nENTRYPOINT [ "python" ]\n')
+        with self.assertRaises(ValueError):
+            _entrypoint_program("ENTRYPOINT python -m awslambdaric\n")
+        with self.assertRaises(ValueError):
+            _entrypoint_program("ENTRYPOINT []\n")
+        with self.assertRaises(ValueError):
+            _entrypoint_program('ENTRYPOINT [1, "-m"]\n')
+
+    def test_entrypoint_program_differs_from_virtualenv_python(self):
+        """ENTRYPOINT 只寫 python 時，取出的 python 和虛擬環境裡的 python 路徑不相等，比對會失敗。"""
+        self.assertNotEqual(
+            _entrypoint_program('ENTRYPOINT [ "python", "-m", "awslambdaric" ]\n'),
+            _virtualenv_python("/opt/venv"),
+        )
+
+    def test_virtualenv_python_builds_absolute_path(self):
+        """虛擬環境的絕對路徑（有無結尾斜線都行）能換算成 bin/python；不是絕對路徑、只有根目錄或空字串時要丟出 ValueError。"""
+        self.assertEqual(_virtualenv_python("/opt/venv"), "/opt/venv/bin/python")
+        self.assertEqual(_virtualenv_python("/opt/venv/"), "/opt/venv/bin/python")
+        for environment in ("opt/venv", "/", ""):
+            with self.subTest(environment=environment), self.assertRaises(ValueError):
+                _virtualenv_python(environment)
 
     def test_python_version_file_value_requires_major_minor(self):
         """.python-version 去掉前後空白後必須是 X.Y；空的、含修訂號或寫成其他格式時要丟出 ValueError。"""

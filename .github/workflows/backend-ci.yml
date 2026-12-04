@@ -42,6 +42,17 @@ on:
 permissions:
   contents: read
 
+# 同一個 PR 有新的推送時，取消還在執行的舊 run：PR 只需要最新 commit 的結果，
+# 也避免舊 run 的自動修正 job 推送時撞上新的 commit 而被拒絕。
+# 只有 pull_request 以 PR 編號放進共用的 group；push 與手動執行以 run_id 各自放進獨立的 group，不會被取消或取代：
+# Backend CD 只接在成功的 Backend CI 之後，main 上的 run 被取消會讓那個 commit 不部署（寫法比照 backend-cd.yml）。
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request'
+    && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)
+    || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     name: Lint & Format Check
@@ -60,8 +71,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
         with:
-          # 檢查和自動修正看的是同一個分支
-          ref: ${{ github.head_ref || github.ref_name }}
+          # 檢查 PR 分支最新的 commit，也就是 lint-autofix 會修改的版本；push 與手動執行時是觸發的 commit。
+          # fork 的 PR 也適用：本 repo 會保留每個 PR 的 head commit（refs/pull/<編號>/head），不必從 fork 取得；
+          # 不用 head_ref，因為它會在本 repo 找同名分支，而 fork 的分支不在本 repo
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # 不把 token 存進 .git/config，安裝與檢查過程讀不到任何憑證
           persist-credentials: false
 
@@ -87,19 +100,25 @@ jobs:
         run: uv run --no-sync ruff format --check .
         continue-on-error: true
 
-      # 條件刻意寫「不是 pull_request」而不是「是 push」：
-      # 手動執行（workflow_dispatch）也沒有自動修正，若只看 push，手動執行時有問題會被悄悄放過（Backend Go CI 也是同樣寫法）
-      - name: Fail if Ruff issues outside PR
-        if: github.event_name != 'pull_request' && (steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure')
+      # 不會自動修正的情況有問題就失敗：PR 以外（push 與手動執行的 workflow_dispatch 都沒有自動修正，
+      # 若只看 push，手動執行時的問題會被悄悄放過），以及來自 fork 的 PR（修正推不回 fork）。Backend Go CI 也是同樣寫法
+      - name: Fail if Ruff issues cannot be auto-fixed
+        if: >-
+          (steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure') &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
         run: |
-          echo "::error::這次不是 PR 觸發，不會自動修正，但有程式碼未通過 Ruff 檢查，請在 apps/backend 修正後重新提交"
+          echo "::error::這次不會自動修正（不是 PR 觸發，或 PR 來自 fork），但有程式碼未通過 Ruff 檢查，請在 apps/backend 修正後重新提交"
           exit 1
 
   lint-autofix:
     name: Auto-fix Ruff (PR only)
     needs: lint
-    # 只有 PR 且 Ruff 檢查有問題時才執行；沒有問題時這個 job 會被略過
-    if: github.event_name == 'pull_request' && needs.lint.outputs.issues_found == 'true'
+    # 只有來自本 repo 的 PR、且 Ruff 檢查有問題時才執行；fork 的 PR 拿到的是唯讀 token，修正推不回 fork，改由 lint job 直接失敗。
+    # 沒有問題時這個 job 會被略過
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.lint.outputs.issues_found == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # 唯一可寫入的 job：只有它需要把修正 commit 推回 PR 分支

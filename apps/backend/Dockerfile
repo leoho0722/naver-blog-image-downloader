@@ -16,7 +16,7 @@ ENV UV_PYTHON=3.12
 ENV UV_PYTHON_DOWNLOADS=never
 # 安裝時先把套件編譯成 .pyc（和原本 pip 安裝的預設行為相同）：Lambda 的檔案系統唯讀，執行時無法再寫入，先編譯可縮短冷啟動
 ENV UV_COMPILE_BYTECODE=1
-# 虛擬環境的 bin 放在 PATH 最前面，ENTRYPOINT 執行的 python 就是虛擬環境裡的 python
+# 虛擬環境的 bin 放在 PATH 最前面，方便在映像裡直接執行 python 與工具；Lambda 入口點另以絕對路徑執行，不依賴 PATH
 ENV PATH="/opt/venv/bin:${PATH}"
 
 # 設置工作目錄
@@ -34,6 +34,7 @@ COPY src/ ${LAMBDA_TASK_ROOT}/
 # 設置工作目錄權限
 RUN chmod -R 777 /ms-playwright
 
-# Lambda 入口點
-ENTRYPOINT [ "python", "-m", "awslambdaric" ]
+# Lambda 入口點：以虛擬環境 python 的絕對路徑執行。awslambdaric 只裝在虛擬環境，函式的環境變數若覆寫了 PATH，
+# 只寫 python 會改用沒有 awslambdaric 的系統 Python；路徑必須等於 UV_PROJECT_ENVIRONMENT 的 bin/python（tests/test_build_config.py 會檢查）
+ENTRYPOINT [ "/opt/venv/bin/python", "-m", "awslambdaric" ]
 CMD [ "app.lambda_handler" ]

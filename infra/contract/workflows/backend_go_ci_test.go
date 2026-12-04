@@ -22,7 +22,12 @@ const (
 	// backendGoCIAIParserPackage 是這個 workflow 在 infra/contract 執行的子套件，其他子套件由 Infra CI 或 Backend CI 負責
 	// (Infra CI 以 ./... 執行整個模組，所以 ./aiparser 在 infra/** 變更時也會由它重跑)。
 	backendGoCIAIParserPackage = "./aiparser"
-	// backendGoCITestJob 是 Backend Go CI 檢查 gofmt、執行 go vet 與測試的 job 名稱，只檢查、不寫入。
+	// backendGoCIFormatJob 是 Backend Go CI 以 gofmt 檢查格式的 job 名稱，唯讀、不寫入；格式不符時由 format-autofix 修正。
+	backendGoCIFormatJob = "format"
+	// backendGoCIFormatFailureClause 是 format job 最後一個「不會自動修正時失敗」的步驟，if 必須有的「gofmt 檢查有問題」條件：
+	// gofmt 檢查的步驟 (id 是 gofmt_check，設了 continue-on-error) 失敗時只留下 outcome。
+	backendGoCIFormatFailureClause = "steps.gofmt_check.outcome == 'failure'"
+	// backendGoCITestJob 是 Backend Go CI 只執行 go vet 與測試的 job 名稱，不再檢查 gofmt (改由 format job 檢查)，不寫入。
 	backendGoCITestJob = "test"
 	// backendGoCIFormatAutofixJob 是 Backend Go CI 在 PR 上以 gofmt -w 自動修正並推回 PR 分支的 job 名稱，也是整份 workflow 唯一可寫入的 job。
 	backendGoCIFormatAutofixJob = "format-autofix"
@@ -236,18 +241,89 @@ func TestBackendGoCINoTemplateLint(t *testing.T) {
 
 // TestBackendGoCIOnlyFormatAutofixJobCanWrite 確認整份 Backend Go CI 只有 format-autofix 這一個 job 能寫入：
 // workflow 層級與其他 job 的 permissions 都沒有 write；format-autofix 的 permissions 剛好是 contents: write，
-// 而且它的 if 限定 pull_request (沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit)。
+// 而且它的 if 限定 pull_request 與「PR 來自本 repo」(沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit，
+// fork 的 PR 拿到的是唯讀 token，也不會嘗試推送)。
 func TestBackendGoCIOnlyFormatAutofixJobCanWrite(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	requireOnlyJobCanWrite(t, workflow, backendGoCIFormatAutofixJob)
 }
 
-// TestBackendGoCICheckoutsDropCredentials 確認 test、aiparser-contract、image 三個 job 都至少有一個 checkout，而且每個 checkout 都設 persist-credentials: false；
-// 這三個 job 會下載 Go 模組、執行測試或 docker build，不能讓它們讀到 token。
+// TestBackendGoCIConcurrency 確認 workflow 層級的 concurrency：pull_request 以 PR 編號共用 group 並取消還在執行的舊 run，
+// push 與手動執行以 run_id 各自分組，不會被取消 (Backend Go CD 只接在成功的 Backend Go CI 之後，main 上的 run 被取消會讓那個 commit 不部署)。
+func TestBackendGoCIConcurrency(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requirePullRequestConcurrency(t, workflow)
+}
+
+// TestBackendGoCIFormatJob 確認 format job 是唯讀的 gofmt 檢查：
+// permissions 剛好是 contents: read、checkout 不保存憑證、取 PR 分支最新的 commit (不設 repository)；
+// id 是 gofmt_check 的步驟執行 gofmt -l . 並設 continue-on-error: true (格式不符時先不讓 job 失敗)，
+// job 的 outputs.format_failed 是這個步驟有沒有失敗，交給 format-autofix 決定要不要修正；
+// 最後一個步驟在 gofmt 檢查失敗、而且不是 pull_request 觸發或 PR 來自 fork 時，以 exit 1 讓 job 失敗。
+func TestBackendGoCIFormatJob(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	job := mustJob(t, workflow, backendGoCIFormatJob)
+
+	grants, present := permissionsOf(t, job, "job "+backendGoCIFormatJob)
+	if !present || !maps.Equal(grants, contentsReadOnly) {
+		t.Errorf("job %s 的 permissions 必須剛好是 contents: read (只檢查格式，不寫入)，實際是 %v (有宣告：%v)", backendGoCIFormatJob, grants, present)
+	}
+	requireCheckoutsDropCredentials(t, workflow, backendGoCIFormatJob)
+	requireCheckoutsPullRequestHead(t, workflow, backendGoCIFormatJob)
+
+	steps := jobSteps(t, job, backendGoCIFormatJob)
+	check, ok := findStep(steps, func(step stepView) bool { return step.ID == "gofmt_check" })
+	switch {
+	case !ok:
+		t.Errorf("job %s 必須有 id 是 gofmt_check 的步驟，format-autofix 與最後的失敗步驟都靠它的結果判斷", backendGoCIFormatJob)
+	case check.ContinueOnError != "true":
+		t.Errorf("job %s 的 gofmt_check 步驟必須設 continue-on-error: true (格式不符時先不讓 job 失敗，是否失敗由 outputs 與最後一步決定)，實際是 %q", backendGoCIFormatJob, check.ContinueOnError)
+	}
+	// gofmt -l . 寫在引號內的 $(...) 裡，shellCommands 不處理，所以直接比對步驟的文字
+	if ok && !strings.Contains(check.Run, "gofmt -l .") {
+		t.Errorf("job %s 的 gofmt_check 步驟必須執行 gofmt -l . 列出格式不符的檔案，實際的 run 是 %q", backendGoCIFormatJob, check.Run)
+	}
+
+	outputs, _ := textAt(job, "outputs", "format_failed")
+	if want := "${{ steps.gofmt_check.outcome == 'failure' }}"; strings.Join(strings.Fields(outputs), " ") != want {
+		t.Errorf("job %s 的 outputs.format_failed 必須是 %s，實際是 %q", backendGoCIFormatJob, want, redactDigits(outputs))
+	}
+
+	requireAutofixFallback(t, workflow, backendGoCIFormatJob, backendGoCIFormatFailureClause)
+}
+
+// TestBackendGoCIFormatAutofixNeedsFormat 確認 format-autofix 剛好只依賴 format：
+// 不依賴 test，所以 go vet 或測試失敗時，gofmt 的問題仍會被自動修正，不必等到測試修好才處理格式。
+func TestBackendGoCIFormatAutofixNeedsFormat(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	job := mustJob(t, workflow, backendGoCIFormatAutofixJob)
+	if needs := jobNeeds(t, job, backendGoCIFormatAutofixJob); !slices.Equal(needs, []string{backendGoCIFormatJob}) {
+		t.Errorf("job %s 的 needs 必須剛好是 [%s] (不依賴 test，測試失敗時仍要修正格式)，實際是 %q", backendGoCIFormatAutofixJob, backendGoCIFormatJob, needs)
+	}
+}
+
+// TestBackendGoCITestJobSkipsGofmt 確認 test job 只執行 go vet 與測試，不再檢查 gofmt (改由 format job 檢查)：
+// 沒有任何步驟的 run 提到 gofmt，也沒有 outputs (outputs 是為了把 gofmt 的結果交給 format-autofix，現在在 format job)。
+func TestBackendGoCITestJobSkipsGofmt(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	job := mustJob(t, workflow, backendGoCITestJob)
+	for _, step := range jobSteps(t, job, backendGoCITestJob) {
+		// 直接找文字，不用 findCommands：gofmt 常寫在引號內的 $(...) 裡，findCommands 看不到
+		if strings.Contains(step.Run, "gofmt") {
+			t.Errorf("job %s 的步驟 %q 執行了 gofmt：test job 只執行 go vet 與測試，格式檢查由 %s job 負責", backendGoCITestJob, step.Name, backendGoCIFormatJob)
+		}
+	}
+	if _, has := contract.Lookup(job, "outputs"); has {
+		t.Errorf("job %s 不能有 outputs：gofmt 的結果由 %s job 的 outputs 交給 %s", backendGoCITestJob, backendGoCIFormatJob, backendGoCIFormatAutofixJob)
+	}
+}
+
+// TestBackendGoCICheckoutsDropCredentials 確認 format、test、aiparser-contract、image 四個 job 都至少有一個 checkout，而且每個 checkout 都設 persist-credentials: false；
+// 這四個 job 會安裝 Go、下載 Go 模組、執行 gofmt、測試或 docker build，不能讓它們讀到 token。
 // format-autofix 要用保留的憑證把修正 commit 推回 PR 分支，所以不在這裡檢查。
 func TestBackendGoCICheckoutsDropCredentials(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
-	for _, jobName := range []string{backendGoCITestJob, backendGoCIAIParserContractJob, backendGoCIImageJob} {
+	for _, jobName := range []string{backendGoCIFormatJob, backendGoCITestJob, backendGoCIAIParserContractJob, backendGoCIImageJob} {
 		requireCheckoutsDropCredentials(t, workflow, jobName)
 	}
 }

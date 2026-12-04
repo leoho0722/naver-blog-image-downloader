@@ -132,9 +132,9 @@ Response (completed, HTTP 200):
 
 ## CI/CD (GitHub Actions)
 
-- **Backend CI** (`.github/workflows/backend-ci.yml`): Runs when `apps/backend/**`, the two shared templates (`infra/photo-resources.yaml`, `infra/api-gateway.yaml`), their four parameter files, or `infra/contract/shared/**` change. It has five jobs:
-  - `lint`: read-only Ruff lint + format checks (ruff is installed with uv at the version locked in `uv.lock`; checkout keeps no credentials). Outside pull requests (`push`, manual runs) any issue fails the job.
-  - `lint-autofix`: runs only on pull requests when `lint` found issues, and is the only job with write access. It applies only Ruff's safe fixes (`ruff check --fix`, without `--unsafe-fixes`) and `ruff format`, commits any changes back to the PR branch, and fails the PR if issues remain so a person can fix them.
+- **Backend CI** (`.github/workflows/backend-ci.yml`): Runs when `apps/backend/**`, the two shared templates (`infra/photo-resources.yaml`, `infra/api-gateway.yaml`), their four parameter files, or `infra/contract/shared/**` change. It has five jobs. A new push to a pull request cancels that pull request's run still in progress; runs for pushes to `main` and manual runs are independent and never cancelled:
+  - `lint`: read-only Ruff lint + format checks (ruff is installed with uv at the version locked in `uv.lock`; checkout keeps no credentials). It checks the latest commit of the pull request branch. When nothing can fix issues automatically (`push`, manual runs, pull requests from forks), any issue fails the job.
+  - `lint-autofix`: runs only on pull requests from this repository when `lint` found issues (a fork's pull request gets a read-only token, so fixes cannot be pushed back to the fork), and is the only job with write access. It applies only Ruff's safe fixes (`ruff check --fix`, without `--unsafe-fixes`) and `ruff format`, commits any changes back to the PR branch, and fails the PR if issues remain so a person can fix them.
   - `test`: installs the dependencies locked in `uv.lock` with `uv sync --locked`, then runs the Python unit tests; it fails when `uv.lock` and `pyproject.toml` disagree.
   - `templates`: `cfn-lint` on the two shared templates plus the `shared` contract tests in `infra/contract`, as a gate before anything reaches production.
   - `image`: builds the Python image with the same flags as Backend CD (provenance and SBOM off, `linux/amd64`). It only builds, never pushes, and has no AWS permissions, so Dockerfile or dependency problems show up on the pull request.
