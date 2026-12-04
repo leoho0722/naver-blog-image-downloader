@@ -88,4 +88,17 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 ## 開發慣例
 
-- Linter：Ruff，設定於 `pyproject.toml`（src 路徑已配置為 `src/`）
+- Python 版本：3.12，寫在 `.python-version`；本機、CI 與 Lambda 映像（基底 `mcr.microsoft.com/playwright/python:v1.65.3-noble`）用同一個次版本。
+- 依賴一律以 uv 管理：宣告在 `pyproject.toml`（正式依賴在 `[project].dependencies`，ruff 在 `dev` 群組），鎖定版本在 `uv.lock`，不要用 pip 或 `requirements.txt`；uv 本身的版本寫在 `[tool.uv] required-version`。
+- 改了依賴就執行 `uv lock` 重新鎖定，並把 `uv.lock` 一起 commit；CI 以 `uv sync --locked` 安裝，`uv.lock` 過期會直接失敗。
+- 升級 Playwright 時，`pyproject.toml` 的 `playwright==X.Y.Z` 與 Dockerfile 基底映像的 `vX.Y.Z-noble` 要一起改；uv 版本（`required-version` 與 Dockerfile 的 uv 映像）、Python 版本（`.python-version`、`requires-python`、ruff 的 `target-version` 與 Dockerfile 的 `UV_PYTHON`）同理，`tests/test_build_config.py` 會檢查這幾處是否一致。
+- 常用指令（在 `apps/backend` 執行）：
+
+  ```bash
+  uv sync --locked                                                      # 安裝鎖定的依賴與 dev 群組（含 ruff）
+  PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests  # 單元測試
+  uv run --no-sync ruff check .                                         # lint（要自動修正安全問題就加 --fix）
+  uv run --no-sync ruff format --check .                                # 格式檢查（要直接排版就拿掉 --check）
+  ```
+
+- Linter：Ruff，設定於 `pyproject.toml`（src 路徑已配置為 `src/`，`target-version` 為 `py312`）。

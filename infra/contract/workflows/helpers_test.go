@@ -569,6 +569,365 @@ func requireDockerAllowlist(t *testing.T, jobName string, steps []stepView) {
 	}
 }
 
+// 以下是「CI workflow 的結構看守」共用的輔助函式：誰能寫入、checkout 是否保存憑證、uv sync 是否鎖定、映像是否只建置不推送。
+// 判斷的部分都寫成不需要 *testing.T 的純函式 (回傳問題清單，空清單代表通過)，方便用 table-driven 測試涵蓋通過與不通過的例子；
+// 名稱以 require 開頭的函式負責載入 workflow 並把問題轉成測試失敗。命名不帶特定 workflow，Backend CI 與 Backend Go CI 共用。
+
+// contentsReadOnly 是 permissions 只有 contents: read 的設定，唯讀的 job 必須剛好是這一組。
+var contentsReadOnly = map[string]string{"contents": "read"}
+
+// contentsWriteOnly 是 permissions 只有 contents: write 的設定，可寫入的 job (推送自動修正 commit) 必須剛好是這一組。
+var contentsWriteOnly = map[string]string{"contents": "write"}
+
+// pullRequestClause 是「只在 pull_request 觸發時執行」的 if 條件；
+// 可寫入的 job 的 if 以 && 切開後，必須有這一段。
+const pullRequestClause = "github.event_name == 'pull_request'"
+
+// registryActionPrefixes 是「登入映像倉庫、取得 AWS 權限或推送映像」的 action (uses 的開頭)；
+// 只建置映像的 job 不能使用它們，否則即使 run 裡沒有 docker login 與 docker push，也能經由 action 登入或推送。
+var registryActionPrefixes = []string{
+	"docker/login-action@",
+	"docker/build-push-action@",
+	"aws-actions/amazon-ecr-login@",
+	"aws-actions/configure-aws-credentials@",
+}
+
+// dockerBuildSetting 描述只建置映像的 job，docker build 必須帶的一個選項與它的值。
+type dockerBuildSetting struct {
+	// Option 是選項名稱，例如 --platform。
+	Option string
+	// Value 是選項必須有的值，每一次出現的值都必須等於它。
+	Value string
+	// Reason 是為什麼必須這樣設定，會寫進失敗訊息。
+	Reason string
+}
+
+// requiredDockerBuildSettings 是只建置映像的 job，docker build 必須帶的三個選項。
+// 和 Backend CD 與 Backend Go CD 共用的部署 workflow (deploy-backend-component.yml) 的建置旗標相同，
+// 所以 CI 建出來的映像和正式部署的是同一種形式。
+var requiredDockerBuildSettings = []dockerBuildSetting{
+	{Option: "--provenance", Value: "false", Reason: "Lambda 只接受單一映像，新版 Docker (BuildKit) 預設附加的 provenance 會讓映像變成 manifest list"},
+	{Option: "--sbom", Value: "false", Reason: "Lambda 只接受單一映像，新版 Docker (BuildKit) 預設附加的 SBOM 會讓映像變成 manifest list"},
+	{Option: "--platform", Value: "linux/amd64", Reason: "必須指定 linux/amd64，才會建出和正式部署相同架構的映像"},
+}
+
+// writeGrants 回傳 permissions 裡值是 write 的權限名稱，依名稱排序；沒有時回傳 nil。
+func writeGrants(grants map[string]string) []string {
+	var names []string
+	for _, name := range slices.Sorted(maps.Keys(grants)) {
+		if grants[name] == "write" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// pullRequestOnlyConditionProblems 檢查可寫入的 job 的 if 條件原文，回傳所有不符之處 (全部符合時是空清單)：
+// 必須有 if；以 && 切開後必須有 pullRequestClause 這一段；不能含 || (條件不成立時仍可能執行)；
+// 也不能使用 statusFunctions 的 always()、failure()、cancelled() (它們會讓條件被繞過)。
+func pullRequestOnlyConditionProblems(expression string) []string {
+	if strings.TrimSpace(expression) == "" {
+		return []string{"沒有 if 條件，push 到 main 與手動執行時也會執行這個可寫入的 job；它只能在 pull_request 觸發時執行"}
+	}
+	var problems []string
+	if strings.Contains(expression, "||") {
+		problems = append(problems, fmt.Sprintf("if 含有 ||，條件不成立時這個可寫入的 job 仍可能執行：%s", redactDigits(expression)))
+	}
+	if clauses := conditionClauses(expression); !slices.Contains(clauses, pullRequestClause) {
+		problems = append(problems, fmt.Sprintf("if 缺少條件 %q (只有 pull_request 觸發時才能執行可寫入的 job)，實際的條件是 %q", pullRequestClause, redactAll(clauses)))
+	}
+	for _, function := range statusFunctions {
+		if strings.Contains(expression, function) {
+			problems = append(problems, fmt.Sprintf("if 使用了 %s，它會讓 pull_request 的條件被繞過，這個可寫入的 job 在不是 pull_request 時也可能執行", function))
+		}
+	}
+	return problems
+}
+
+// requireOnlyJobCanWrite 確認整份 workflow 只有 writerJob 這一個 job 能寫入：
+// workflow 層級不能有任何值為 write 的權限 (所有 job 都會繼承)，其他每個 job 的 permissions 也不能有 write；
+// writerJob 的 permissions 必須剛好是 contents: write，而且它的 if 符合 pullRequestOnlyConditionProblems 的規定 (限定 pull_request)。
+func requireOnlyJobCanWrite(t *testing.T, workflow *contract.Workflow, writerJob string) {
+	t.Helper()
+	names, err := workflow.JobNames()
+	if err != nil {
+		t.Fatalf("%s 取得 job 清單失敗：%v", workflow.Path, err)
+	}
+	if !slices.Contains(names, writerJob) {
+		t.Fatalf("%s 沒有名為 %s 的 job，找不到唯一可寫入的 job (現有的 job：%q)", workflow.Path, writerJob, names)
+	}
+
+	workflowGrants, _ := permissionsOf(t, workflow.Document, workflow.Path+" 的 workflow 層級")
+	for _, name := range writeGrants(workflowGrants) {
+		t.Errorf("workflow 層級的 permissions 有 %s: write，所有 job 都會繼承它；預設只能讀取，要寫入的 %s 必須在自己的 job 層級單獨提高", name, writerJob)
+	}
+
+	for _, name := range names {
+		job := mustJob(t, workflow, name)
+		grants, present := permissionsOf(t, job, "job "+name)
+		if name != writerJob {
+			for _, grantName := range writeGrants(grants) {
+				t.Errorf("job %s 的 permissions 有 %s: write：只有 %s 可以寫入，其他 job 不能提高到寫入權限", name, grantName, writerJob)
+			}
+			continue
+		}
+		if !present || !maps.Equal(grants, contentsWriteOnly) {
+			t.Errorf("job %s 的 permissions 必須剛好是 contents: write (只為了把修正 commit 推回 PR 分支，不多給其他權限)，實際是 %v (有宣告：%v)", name, grants, present)
+		}
+		expression, _ := textAt(job, "if")
+		for _, problem := range pullRequestOnlyConditionProblems(expression) {
+			t.Errorf("job %s：%s", name, problem)
+		}
+	}
+}
+
+// checkoutProblems 檢查步驟清單裡的 actions/checkout 步驟，回傳所有不符之處 (全部符合時是空清單)：
+// 至少要有一個 checkout，而且每一個都必須設 persist-credentials: false，
+// 避免 token 留在 .git/config 裡，被之後安裝與執行的工具讀到。
+func checkoutProblems(steps []stepView) []string {
+	var problems []string
+	checkouts := 0
+	for _, step := range steps {
+		if !strings.HasPrefix(step.Uses, "actions/checkout@") {
+			continue
+		}
+		checkouts++
+		value, set := step.With["persist-credentials"]
+		switch {
+		case !set:
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 的 checkout 沒有設 persist-credentials: false，token 會留在 .git/config 裡，之後安裝與執行的工具都讀得到", step.Index+1, step.Name))
+		case value != "false":
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 的 checkout 必須設 persist-credentials: false，實際是 %q", step.Index+1, step.Name, redactDigits(value)))
+		}
+	}
+	if checkouts == 0 {
+		problems = append(problems, "沒有 checkout 步驟，就讀不到要檢查的程式，掃描範圍不對的話，憑證檢查等於沒有做")
+	}
+	return problems
+}
+
+// requireCheckoutsDropCredentials 確認 workflow 裡 jobName 這個 job 至少有一個 checkout，而且每一個都不保存憑證 (見 checkoutProblems)。
+func requireCheckoutsDropCredentials(t *testing.T, workflow *contract.Workflow, jobName string) {
+	t.Helper()
+	steps := jobSteps(t, mustJob(t, workflow, jobName), jobName)
+	for _, problem := range checkoutProblems(steps) {
+		t.Errorf("job %s：%s", jobName, problem)
+	}
+}
+
+// isUVProgram 判斷 token 是不是 uv 本身：含路徑的寫法 (/usr/local/bin/uv) 也算。
+func isUVProgram(token string) bool {
+	name := token
+	if slash := strings.LastIndex(name, "/"); slash >= 0 {
+		name = name[slash+1:]
+	}
+	return name == "uv"
+}
+
+// uvSyncProblems 檢查步驟清單裡所有的 uv sync 指令，回傳指令總數，以及沒有帶 --locked 的問題清單 (全部符合時是空清單)。
+// 指令裡任何位置出現 uv 後面緊接 sync 都會算 (例如 sudo uv sync)；uv run --no-sync 與 uv pip sync 不算 uv sync。
+// 只逐詞比對本專案自己寫的指令：uv 與 sync 之間若夾了全域選項 (uv --quiet sync) 不會被認出來。
+func uvSyncProblems(steps []stepView) (total int, problems []string) {
+	for _, step := range steps {
+		for _, command := range shellCommands(step.Run) {
+			for index := 0; index+1 < len(command); index++ {
+				if !isUVProgram(command[index]) || command[index+1] != "sync" {
+					continue
+				}
+				total++
+				if !slices.Contains(command[index:], "--locked") {
+					problems = append(problems, fmt.Sprintf("步驟 %q 執行了 %s，沒有帶 --locked：uv.lock 過期時不會失敗，CI 會悄悄裝到和鎖定檔不同的版本", step.Name, redactCommand(command[index:])))
+				}
+				break
+			}
+		}
+	}
+	return total, problems
+}
+
+// requireUVSyncLocked 確認 workflow 裡 jobName 這個 job 至少有一個 uv sync 指令，而且每一個都帶 --locked (見 uvSyncProblems)。
+func requireUVSyncLocked(t *testing.T, workflow *contract.Workflow, jobName string) {
+	t.Helper()
+	total, problems := uvSyncProblems(jobSteps(t, mustJob(t, workflow, jobName), jobName))
+	if total == 0 {
+		t.Errorf("job %s 沒有任何 uv sync 指令：它必須以 uv sync --locked 安裝鎖定的依賴，掃描範圍不對的話，鎖定檢查等於沒有做", jobName)
+	}
+	for _, problem := range problems {
+		t.Errorf("job %s：%s", jobName, problem)
+	}
+}
+
+// requireEveryUVSyncLocked 確認 workflow 裡每個 job 出現的每一個 uv sync 指令都帶 --locked；
+// 和 requireUVSyncLocked 不同，不要求每個 job 都有 uv sync (沒有 steps 的 job，例如呼叫 reusable workflow 的 job 略過)。
+func requireEveryUVSyncLocked(t *testing.T, workflow *contract.Workflow) {
+	t.Helper()
+	names, err := workflow.JobNames()
+	if err != nil {
+		t.Fatalf("%s 取得 job 清單失敗：%v", workflow.Path, err)
+	}
+	for _, name := range names {
+		job := mustJob(t, workflow, name)
+		if _, hasSteps := contract.Lookup(job, "steps"); !hasSteps {
+			continue
+		}
+		_, problems := uvSyncProblems(jobSteps(t, job, name))
+		for _, problem := range problems {
+			t.Errorf("job %s：%s", name, problem)
+		}
+	}
+}
+
+// optionValues 回傳指令裡所有以 names 其中之一指定的選項值，順序和指令裡寫的相同；沒有時回傳 nil。
+// 兩種寫法都認得：選項與值分開 (--platform linux/amd64、-f Dockerfile)，以及以 = 連接 (--platform=linux/amd64)；
+// 選項是最後一個 token (後面沒有值) 時，值記為空字串。
+// 不處理短選項與值直接黏在一起的寫法 (-fDockerfile) 或多個短選項合併 (-qf)，遇到這類寫法時檢查會失敗 (找不到選項)，不會被放行。
+func optionValues(command []string, names ...string) []string {
+	var values []string
+	for index, token := range command {
+		for _, name := range names {
+			switch {
+			case token == name:
+				if index+1 < len(command) {
+					values = append(values, command[index+1])
+				} else {
+					values = append(values, "")
+				}
+			case strings.HasPrefix(token, name+"="):
+				values = append(values, strings.TrimPrefix(token, name+"="))
+			}
+		}
+	}
+	return values
+}
+
+// dockerInvocations 回傳 run 裡每個 docker 指令從 docker 開始的 token (docker 前面的 sudo 之類不留)，
+// 每個指令只看第一個 docker；判斷 docker 的方式與 dockerCommandsOutsideAllowlist 相同 (isDockerProgram)。
+func dockerInvocations(run string) [][]string {
+	var invocations [][]string
+	for _, command := range shellCommands(run) {
+		if index := slices.IndexFunc(command, isDockerProgram); index >= 0 {
+			invocations = append(invocations, command[index:])
+		}
+	}
+	return invocations
+}
+
+// isDockerBuild 判斷一個從 docker 開始的指令是不是 docker build：第一個 token 是 docker 本身 (不是 docker-compose)，
+// 第二個 token 必須直接是 build，所以 docker buildx build 與先接全域選項的寫法 (docker -H 位址 build) 都不算。
+func isDockerBuild(invocation []string) bool {
+	return len(invocation) >= 2 && strings.HasSuffix(strings.Trim(invocation[0], "`"), "docker") && invocation[1] == "build"
+}
+
+// isImageExportOption 判斷 docker build 的一個參數是不是會把映像推送或匯出到別處的選項：
+// --push、--output (含 = 連接值的寫法)，以及短選項 -o (含值黏在一起的寫法)。
+func isImageExportOption(argument string) bool {
+	return argument == "--push" || strings.HasPrefix(argument, "--push=") ||
+		argument == "--output" || strings.HasPrefix(argument, "--output=") ||
+		(strings.HasPrefix(argument, "-o") && !strings.HasPrefix(argument, "--"))
+}
+
+// describeOptionValues 把 optionValues 的結果轉成失敗訊息用的描述：沒有值代表指令沒有帶這個選項，否則列出實際看到的值 (遮蔽 6 位以上的連續數字)。
+func describeOptionValues(values []string) string {
+	if len(values) == 0 {
+		return "沒有帶這個選項"
+	}
+	return "的值是 " + redactCommand(values)
+}
+
+// dockerBuildArgumentProblems 檢查一個 docker build 指令 (arguments 是 build 後面的參數) 的建置參數，回傳所有不符之處：
+// requiredDockerBuildSettings 的每個選項都要有而且值正確；-f (或 --file) 必須指定 dockerfile；
+// 建置目錄 buildDirectory 必須是最後一個參數；不能帶 --push、--output、-o。stepName 只用在失敗訊息。
+func dockerBuildArgumentProblems(stepName string, arguments []string, dockerfile, buildDirectory string) []string {
+	var problems []string
+	for _, setting := range requiredDockerBuildSettings {
+		values := optionValues(arguments, setting.Option)
+		if len(values) > 0 && !slices.ContainsFunc(values, func(value string) bool { return value != setting.Value }) {
+			continue
+		}
+		problems = append(problems, fmt.Sprintf("步驟 %q 的 docker build 必須帶 %s=%s (%s)，實際%s", stepName, setting.Option, setting.Value, setting.Reason, describeOptionValues(values)))
+	}
+
+	files := optionValues(arguments, "-f", "--file")
+	if len(files) == 0 || slices.ContainsFunc(files, func(file string) bool { return file != dockerfile }) {
+		problems = append(problems, fmt.Sprintf("步驟 %q 的 docker build 必須以 -f %s 指定 Dockerfile，才會建置到正式部署用的那一個，實際%s", stepName, dockerfile, describeOptionValues(files)))
+	}
+
+	switch {
+	case len(arguments) == 0:
+		problems = append(problems, fmt.Sprintf("步驟 %q 的 docker build 沒有任何參數，必須以 %s 當最後一個參數指定建置目錄", stepName, buildDirectory))
+	case arguments[len(arguments)-1] != buildDirectory:
+		problems = append(problems, fmt.Sprintf("步驟 %q 的 docker build 必須以 %s 當最後一個參數指定建置目錄，實際的最後一個參數是 %q", stepName, buildDirectory, redactDigits(arguments[len(arguments)-1])))
+	}
+
+	for _, argument := range arguments {
+		if isImageExportOption(argument) {
+			problems = append(problems, fmt.Sprintf("步驟 %q 的 docker build 帶了 %q：它會把建好的映像推送或匯出到別處，這個 job 只能把映像留在 runner 上", stepName, redactDigits(argument)))
+		}
+	}
+	return problems
+}
+
+// dockerBuildOnlyProblems 檢查「只建置映像、不推送」的 job 的步驟，回傳所有不符之處 (全部符合時是空清單)：
+// 不能使用 registryActionPrefixes 的 action；每個 docker 指令的子指令都必須是 build
+// (所以 docker push、login、save、run、buildx 都不行)；整個 job 剛好一個 docker build，
+// 而且它的參數符合 dockerBuildArgumentProblems 的規定 (dockerfile 是 -f 指定的 Dockerfile，buildDirectory 是建置目錄)。
+func dockerBuildOnlyProblems(steps []stepView, dockerfile, buildDirectory string) []string {
+	var problems []string
+	builds := 0
+	for _, step := range steps {
+		for _, prefix := range registryActionPrefixes {
+			if strings.HasPrefix(step.Uses, prefix) {
+				problems = append(problems, fmt.Sprintf("步驟 %q 使用了 %s：這個 job 不登入映像倉庫、不取得 AWS 權限，也不推送映像", step.Name, step.Uses))
+			}
+		}
+		for _, invocation := range dockerInvocations(step.Run) {
+			if !isDockerBuild(invocation) {
+				problems = append(problems, fmt.Sprintf("步驟 %q 執行了 %s：這個 job 只能建置映像，不能推送、登入、存成檔案或執行容器，docker 指令只能是 docker build (例如推送映像需要 ECR 權限，CI 的 image job 只能建置)", step.Name, redactCommand(invocation)))
+				continue
+			}
+			builds++
+			problems = append(problems, dockerBuildArgumentProblems(step.Name, invocation[2:], dockerfile, buildDirectory)...)
+		}
+	}
+	switch {
+	case builds == 0:
+		problems = append(problems, "沒有任何 docker build 指令：這個 job 必須建置映像，否則等於沒有檢查 Dockerfile 與依賴")
+	case builds > 1:
+		problems = append(problems, fmt.Sprintf("這個 job 必須剛好有一個 docker build 指令，實際有 %d 個", builds))
+	}
+	return problems
+}
+
+// requireImageBuildOnly 確認 workflow 裡 jobName 這個 job 只建置映像、不推送：
+// permissions 剛好是 contents: read (所以沒有 id-token，拿不到 AWS 權限)；沒有 environment；
+// job 內任何文字都不引用 secrets. 或 vars.；checkout 不保存憑證 (見 checkoutProblems)；
+// 步驟符合 dockerBuildOnlyProblems 的規定 (dockerfile 是 -f 指定的 Dockerfile，buildDirectory 是建置目錄)。
+func requireImageBuildOnly(t *testing.T, workflow *contract.Workflow, jobName, dockerfile, buildDirectory string) {
+	t.Helper()
+	job := mustJob(t, workflow, jobName)
+
+	grants, present := permissionsOf(t, job, "job "+jobName)
+	if !present || !maps.Equal(grants, contentsReadOnly) {
+		t.Errorf("job %s 的 permissions 必須剛好是 contents: read (沒有 id-token，拿不到 AWS 權限，也不能寫入)，實際是 %v (有宣告：%v)", jobName, grants, present)
+	}
+	if _, has := contract.Lookup(job, "environment"); has {
+		t.Errorf("job %s 不能宣告 environment：它只建置映像，不部署任何東西", jobName)
+	}
+	for _, text := range allTexts(job) {
+		if strings.Contains(text, "secrets.") || strings.Contains(text, "vars.") {
+			t.Errorf("job %s 不能讀取 secret 或 variable (%q)：它只建置映像，不需要任何機密或設定值", jobName, redactDigits(text))
+		}
+	}
+
+	steps := jobSteps(t, job, jobName)
+	for _, problem := range checkoutProblems(steps) {
+		t.Errorf("job %s：%s", jobName, problem)
+	}
+	for _, problem := range dockerBuildOnlyProblems(steps, dockerfile, buildDirectory) {
+		t.Errorf("job %s：%s", jobName, problem)
+	}
+}
+
 // githubOutputProblems 檢查 run 裡每一處寫入步驟輸出的地方，回傳「出現 GITHUB_OUTPUT (或已棄用的 ::set-output) 的行數」，
 // 以及其中不合規定的行 (前後空白已去掉)。反斜線接續的行會先接成一行再檢查。
 // 唯一合規的寫法是單獨一行 echo "<名稱>=<值>" >> "$GITHUB_OUTPUT"，而且名稱在 allowedNames 內。
@@ -1154,6 +1513,278 @@ func TestDockerCommandsOutsideAllowlist(t *testing.T) {
 	total, violations := dockerCommandsOutsideAllowlist("docker load --input \"$F\"\ndocker image inspect \"$I\" > /dev/null\ndocker tag a b\ndocker push b")
 	if total != 4 || len(violations) != 0 {
 		t.Errorf("deploy job 實際會用到的四種 docker 指令都必須通過白名單：看到 %d 個指令，不在白名單內的有 %q", total, violations)
+	}
+}
+
+// expectProblem 確認一組問題清單符合預期：wantProblem 是空字串時，清單必須是空的 (全部通過)；
+// 否則清單裡至少要有一項含有 wantProblem 這段文字。name 是案例名稱，只用在失敗訊息。
+func expectProblem(t *testing.T, name string, problems []string, wantProblem string) {
+	t.Helper()
+	if wantProblem == "" {
+		if len(problems) != 0 {
+			t.Errorf("案例「%s」：預期全部通過，實際的問題是 %q", name, problems)
+		}
+		return
+	}
+	if !slices.ContainsFunc(problems, func(problem string) bool { return strings.Contains(problem, wantProblem) }) {
+		t.Errorf("案例「%s」：預期有含「%s」的問題，實際的問題是 %q", name, wantProblem, problems)
+	}
+}
+
+// pullRequestConditionCase 是 TestPullRequestOnlyConditionProblems 的一組 if 條件與預期結果。
+type pullRequestConditionCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// expression 是 if 條件原文。
+	expression string
+	// wantProblem 是預期的問題裡必須含有的文字；空字串表示預期通過。
+	wantProblem string
+}
+
+// TestPullRequestOnlyConditionProblems 確認可寫入的 job 的 if 條件規則：以 && 串起來而且有 github.event_name == 'pull_request' 這一段才通過
+// (外層的 ${{ }}、多餘的空白與換行不影響)；沒有 if、缺少這一段 (包含寫成 != 或 == 'push')、含有 ||、
+// 使用 always()、failure()、cancelled() 都不通過。
+func TestPullRequestOnlyConditionProblems(t *testing.T) {
+	cases := []pullRequestConditionCase{
+		{"PR 加上前一個 job 的輸出", "github.event_name == 'pull_request' && needs.lint.outputs.issues_found == 'true'", ""},
+		{"外層包著 ${{ }}", "${{ github.event_name == 'pull_request' && needs.test.outputs.format_failed == 'true' }}", ""},
+		{"換行與多餘的空白", "github.event_name  ==  'pull_request' &&\n  needs.lint.outputs.issues_found == 'true'", ""},
+		{"只有 PR 條件", "github.event_name == 'pull_request'", ""},
+		{"沒有 if", "", "沒有 if 條件"},
+		{"只有空白", "   ", "沒有 if 條件"},
+		{"限定 push", "github.event_name == 'push' && needs.lint.outputs.issues_found == 'true'", "缺少條件"},
+		{"寫成不是 PR", "github.event_name != 'pull_request' && needs.lint.outputs.issues_found == 'true'", "缺少條件"},
+		{"完全沒有事件條件", "needs.lint.outputs.issues_found == 'true'", "缺少條件"},
+		{"以 || 接上別的條件", "github.event_name == 'pull_request' || needs.lint.outputs.issues_found == 'true'", "含有 ||"},
+		{"PR 只是 || 的其中一邊", "github.event_name == 'push' || github.event_name == 'pull_request'", "含有 ||"},
+		{"加上 always()", "always() && github.event_name == 'pull_request'", "使用了 always()"},
+		{"加上 failure()", "failure() && github.event_name == 'pull_request'", "使用了 failure()"},
+		{"加上 cancelled()", "github.event_name == 'pull_request' && cancelled()", "使用了 cancelled()"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, pullRequestOnlyConditionProblems(c.expression), c.wantProblem)
+	}
+}
+
+// TestWriteGrants 確認只挑出值是 write 的權限 (依名稱排序)：read、none 與沒有權限都不算。
+func TestWriteGrants(t *testing.T) {
+	cases := []struct {
+		// grants 是 permissions 的設定。
+		grants map[string]string
+		// want 是預期挑出的權限名稱。
+		want []string
+	}{
+		{map[string]string{"contents": "write", "packages": "write", "issues": "read", "actions": "none"}, []string{"contents", "packages"}},
+		{map[string]string{"id-token": "write"}, []string{"id-token"}},
+		{map[string]string{"contents": "read"}, nil},
+		{map[string]string{}, nil},
+		{nil, nil},
+	}
+	for _, c := range cases {
+		if got := writeGrants(c.grants); !slices.Equal(got, c.want) {
+			t.Errorf("writeGrants(%v)：預期 %q，實際是 %q", c.grants, c.want, got)
+		}
+	}
+}
+
+// checkoutCase 是 TestCheckoutProblems 的一組步驟與預期結果。
+type checkoutCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// steps 是 job 的步驟。
+	steps []stepView
+	// wantProblem 是預期的問題裡必須含有的文字；空字串表示預期通過。
+	wantProblem string
+}
+
+// TestCheckoutProblems 確認 checkout 的規則：至少一個 checkout，而且每一個都設 persist-credentials: false 才通過；
+// 沒有設、設成 true、設成運算式、兩個 checkout 只有一個設好、完全沒有 checkout (含只有其他 action) 都不通過。
+func TestCheckoutProblems(t *testing.T) {
+	keep := map[string]string{"persist-credentials": "false"}
+	cases := []checkoutCase{
+		{"一個 checkout 不保存憑證", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: keep}}, ""},
+		{"兩個 checkout 都不保存憑證，還有別的步驟", []stepView{
+			{Name: "Checkout code", Uses: "actions/checkout@v6", With: keep},
+			{Name: "Set up uv", Uses: "astral-sh/setup-uv@v10.4.2"},
+			{Name: "Checkout other", Uses: "actions/checkout@v6", With: keep},
+		}, ""},
+		{"checkout 沒有 with", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6"}}, "沒有設 persist-credentials: false"},
+		{"with 沒有 persist-credentials", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: map[string]string{"ref": "main"}}}, "沒有設 persist-credentials: false"},
+		{"persist-credentials 設成 true", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: map[string]string{"persist-credentials": "true"}}}, "實際是 \"true\""},
+		{"persist-credentials 是運算式", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6", With: map[string]string{"persist-credentials": "${{ inputs.keep }}"}}}, "必須設 persist-credentials: false"},
+		{"第二個 checkout 保存憑證", []stepView{
+			{Name: "Checkout code", Uses: "actions/checkout@v6", With: keep},
+			{Name: "Checkout other", Uses: "actions/checkout@v6"},
+		}, "Checkout other"},
+		{"沒有任何步驟", nil, "沒有 checkout 步驟"},
+		{"只有其他 action", []stepView{{Name: "Set up uv", Uses: "astral-sh/setup-uv@v10.4.2", With: keep}}, "沒有 checkout 步驟"},
+		{"run 裡提到 actions/checkout 不算", []stepView{{Name: "說明", Run: "echo actions/checkout@v6"}}, "沒有 checkout 步驟"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, checkoutProblems(c.steps), c.wantProblem)
+	}
+}
+
+// uvSyncCase 是 TestUVSyncProblems 的一段 shell 內容與預期結果。
+type uvSyncCase struct {
+	// run 是步驟的 shell 內容。
+	run string
+	// wantTotal 是預期看到的 uv sync 指令總數。
+	wantTotal int
+	// wantProblems 是預期沒有帶 --locked 的指令數量。
+	wantProblems int
+}
+
+// TestUVSyncProblems 確認 uv sync 的規則：每一個 uv sync 都要帶 --locked (位置不拘)；
+// 沒有帶、只帶 --frozen 或 --no-locked 不算；前面加 sudo、帶路徑、接在 && 後面的 uv sync 也會被檢查；
+// uv run --no-sync、uv pip sync、引號內的文字與註解行都不算 uv sync。
+func TestUVSyncProblems(t *testing.T) {
+	cases := []uvSyncCase{
+		{"uv sync --locked --only-dev", 1, 0},
+		{"uv sync --locked", 1, 0},
+		{"uv sync --only-dev --locked", 1, 0},
+		{"cd apps/backend && uv sync --locked", 1, 0},
+		{"uv sync", 1, 1},
+		{"uv sync --only-dev", 1, 1},
+		{"uv sync --frozen", 1, 1},
+		{"uv sync --no-locked", 1, 1},
+		{"uv sync --locked\nuv sync", 2, 1},
+		{"uv sync --locked\nuv sync --locked --only-dev", 2, 0},
+		{"sudo /usr/local/bin/uv sync", 1, 1},
+		{"if ! uv sync; then exit 1; fi", 1, 1},
+		{"uv run --no-sync ruff check .", 0, 0},
+		{"uv pip sync requirements.txt", 0, 0},
+		{"echo \"uv sync\"", 0, 0},
+		{"# uv sync", 0, 0},
+		{"", 0, 0},
+	}
+	for _, c := range cases {
+		total, problems := uvSyncProblems([]stepView{{Name: "Install", Run: c.run}})
+		if total != c.wantTotal || len(problems) != c.wantProblems {
+			t.Errorf("run %q：預期 %d 個 uv sync、%d 個沒帶 --locked，實際是 %d 個、%d 個 (%q)", c.run, c.wantTotal, c.wantProblems, total, len(problems), problems)
+		}
+	}
+
+	// 跨步驟的總數：每個步驟的 uv sync 都要算進去，問題訊息要指出是哪個步驟
+	total, problems := uvSyncProblems([]stepView{
+		{Name: "Install Ruff", Run: "uv sync --locked --only-dev"},
+		{Name: "Install dependencies", Run: "uv sync"},
+	})
+	if total != 2 || len(problems) != 1 || !strings.Contains(problems[0], "Install dependencies") {
+		t.Errorf("跨步驟的檢查必須看到 2 個 uv sync，並指出沒帶 --locked 的步驟 (Install dependencies)：看到 %d 個，問題是 %q", total, problems)
+	}
+}
+
+// optionValuesCase 是 TestOptionValues 的一組指令與預期結果。
+type optionValuesCase struct {
+	// command 是指令的 token。
+	command []string
+	// names 是要找的選項名稱。
+	names []string
+	// want 是預期取得的值。
+	want []string
+}
+
+// TestOptionValues 確認選項值的取法：選項與值分開寫、以 = 連接兩種寫法都認得，多次出現時依序全部回傳，
+// 多個名稱 (-f 與 --file) 一起找；選項在最後面沒有值時回傳空字串；名稱只是前綴相同的其他選項不算，沒有時回傳 nil。
+func TestOptionValues(t *testing.T) {
+	cases := []optionValuesCase{
+		{[]string{"docker", "build", "--platform", "linux/amd64", "."}, []string{"--platform"}, []string{"linux/amd64"}},
+		{[]string{"docker", "build", "--platform=linux/arm64", "."}, []string{"--platform"}, []string{"linux/arm64"}},
+		{[]string{"--platform", "linux/amd64", "--platform=linux/arm64"}, []string{"--platform"}, []string{"linux/amd64", "linux/arm64"}},
+		{[]string{"-f", "a/Dockerfile", "--file=b/Dockerfile", "--file", "c/Dockerfile"}, []string{"-f", "--file"}, []string{"a/Dockerfile", "b/Dockerfile", "c/Dockerfile"}},
+		{[]string{"docker", "build", "--platform"}, []string{"--platform"}, []string{""}},
+		{[]string{"--platform-extra=1", "--platformx", "linux/arm64"}, []string{"--platform"}, nil},
+		{[]string{"docker", "build", "."}, []string{"--platform"}, nil},
+		{nil, []string{"--platform"}, nil},
+	}
+	for _, c := range cases {
+		if got := optionValues(c.command, c.names...); !slices.Equal(got, c.want) {
+			t.Errorf("optionValues(%q, %q)：預期 %q，實際是 %q", c.command, c.names, c.want, got)
+		}
+	}
+}
+
+// dockerBuildOnlyCase 是 TestDockerBuildOnlyProblems 的一組步驟與預期結果。
+type dockerBuildOnlyCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// steps 是 job 的步驟。
+	steps []stepView
+	// wantProblem 是預期的問題裡必須含有的文字；空字串表示預期通過。
+	wantProblem string
+}
+
+// dockerBuildStep 回傳只有一個步驟、內容是 run 的步驟清單，讓 TestDockerBuildOnlyProblems 的案例寫得簡短。
+func dockerBuildStep(run string) []stepView {
+	return []stepView{{Name: "Build image", Run: run}}
+}
+
+// TestDockerBuildOnlyProblems 確認「只建置映像、不推送」的規則 (Dockerfile 是 apps/backend/Dockerfile，建置目錄是 apps/backend)：
+// 一個帶 --provenance=false、--sbom=false、--platform linux/amd64、-f Dockerfile、以建置目錄結尾的 docker build 才通過
+// (反斜線換行、--選項=值、--選項 值兩種寫法與多餘的 -t 都可以)；
+// 缺少或寫錯任何一個建置選項、帶 --push、--output、-o、docker 的子指令不是 build (push、login、save、run、buildx build、
+// docker-compose、先接全域選項)、兩個 docker build、沒有 docker build、使用登入或推送映像的 action 都不通過。
+func TestDockerBuildOnlyProblems(t *testing.T) {
+	const dockerfile = "apps/backend/Dockerfile"
+	const directory = "apps/backend"
+	const canonical = "docker build \\\n  --provenance=false \\\n  --sbom=false \\\n  --platform linux/amd64 \\\n  -f apps/backend/Dockerfile \\\n  apps/backend"
+	cases := []dockerBuildOnlyCase{
+		{"正式的寫法 (反斜線換行)", dockerBuildStep(canonical), ""},
+		{"全寫在同一行", dockerBuildStep("docker build --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), ""},
+		{"--platform= 連接的寫法", dockerBuildStep("docker build --provenance=false --sbom=false --platform=linux/amd64 -f apps/backend/Dockerfile apps/backend"), ""},
+		{"選項與值分開的寫法與 --file", dockerBuildStep("docker build --provenance false --sbom false --platform linux/amd64 --file apps/backend/Dockerfile apps/backend"), ""},
+		{"選項順序不同、多一個 -t 標籤", dockerBuildStep("docker build -t backend:ci -f apps/backend/Dockerfile --platform linux/amd64 --sbom=false --provenance=false apps/backend"), ""},
+		{"前面有其他指令", dockerBuildStep("set -euo pipefail\n" + canonical), ""},
+		{"缺 --sbom=false", dockerBuildStep("docker build --provenance=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), "--sbom=false"},
+		{"缺 --provenance=false", dockerBuildStep("docker build --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), "--provenance=false"},
+		{"--sbom=true", dockerBuildStep("docker build --provenance=false --sbom=true --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), "--sbom=false"},
+		{"--provenance=mode=max", dockerBuildStep("docker build --provenance=mode=max --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), "--provenance=false"},
+		{"--platform linux/arm64", dockerBuildStep("docker build --provenance=false --sbom=false --platform linux/arm64 -f apps/backend/Dockerfile apps/backend"), "--platform=linux/amd64"},
+		{"沒有 --platform", dockerBuildStep("docker build --provenance=false --sbom=false -f apps/backend/Dockerfile apps/backend"), "--platform=linux/amd64"},
+		{"--platform 同時有 amd64 與 arm64", dockerBuildStep("docker build --provenance=false --sbom=false --platform linux/amd64 --platform=linux/arm64 -f apps/backend/Dockerfile apps/backend"), "--platform=linux/amd64"},
+		{"-f 指到別的 Dockerfile", dockerBuildStep("docker build --provenance=false --sbom=false --platform linux/amd64 -f apps/backend-go/Dockerfile apps/backend"), "必須以 -f apps/backend/Dockerfile"},
+		{"沒有 -f", dockerBuildStep("docker build --provenance=false --sbom=false --platform linux/amd64 apps/backend"), "必須以 -f apps/backend/Dockerfile"},
+		{"建置目錄不對", dockerBuildStep("docker build --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile ."), "最後一個參數"},
+		{"建置目錄後面還有選項", dockerBuildStep("docker build --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend --quiet"), "最後一個參數"},
+		{"沒有任何參數", dockerBuildStep("docker build"), "沒有任何參數"},
+		{"--push", dockerBuildStep(canonical + " --push"), "--push"},
+		{"--push=true", dockerBuildStep("docker build --push=true --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), "--push=true"},
+		{"--output 推到倉庫", dockerBuildStep("docker build --output type=registry --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), "\"--output\""},
+		{"--output= 存成檔案", dockerBuildStep("docker build --output=type=tar,dest=image.tar --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), "推送或匯出"},
+		{"-o 匯出", dockerBuildStep("docker build -o type=local,dest=out --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), "\"-o\""},
+		{"多了 docker push", dockerBuildStep(canonical + "\ndocker push \"$IMAGE\""), "\"docker\" \"push\""},
+		{"多了 docker login", dockerBuildStep("docker login --username AWS --password-stdin \"$REGISTRY\"\n" + canonical), "\"docker\" \"login\""},
+		{"多了 docker save", dockerBuildStep(canonical + "\ndocker save backend:ci -o image.tar"), "\"docker\" \"save\""},
+		{"多了 docker run", dockerBuildStep(canonical + "\ndocker run --rm backend:ci"), "\"docker\" \"run\""},
+		{"docker buildx build", dockerBuildStep("docker buildx build --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), "\"docker\" \"buildx\""},
+		{"docker-compose build", dockerBuildStep("docker-compose build"), "\"docker-compose\" \"build\""},
+		{"先接全域選項", dockerBuildStep("docker -H tcp://example.invalid:2375 build --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend"), "\"-H\""},
+		{"以 && 接 docker push", dockerBuildStep(canonical + " && docker push \"$IMAGE\""), "\"docker\" \"push\""},
+		{"兩個 docker build", dockerBuildStep(canonical + "\n" + canonical), "剛好有一個 docker build"},
+		{"沒有 docker 指令", dockerBuildStep("echo 只是說明"), "沒有任何 docker build"},
+		{"docker build 只出現在註解", dockerBuildStep("# docker build ."), "沒有任何 docker build"},
+		{"沒有任何步驟", nil, "沒有任何 docker build"},
+		{"使用 docker/login-action", append([]stepView{{Name: "Login", Uses: "docker/login-action@v3"}}, dockerBuildStep(canonical)...), "docker/login-action@v3"},
+		{"使用 docker/build-push-action", []stepView{{Name: "Build and push", Uses: "docker/build-push-action@v6"}}, "docker/build-push-action@v6"},
+		{"使用 amazon-ecr-login", append([]stepView{{Name: "ECR login", Uses: "aws-actions/amazon-ecr-login@v2"}}, dockerBuildStep(canonical)...), "aws-actions/amazon-ecr-login@v2"},
+		{"使用 configure-aws-credentials", append([]stepView{{Name: "AWS", Uses: "aws-actions/configure-aws-credentials@v6"}}, dockerBuildStep(canonical)...), "aws-actions/configure-aws-credentials@v6"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, dockerBuildOnlyProblems(c.steps, dockerfile, directory), c.wantProblem)
+	}
+
+	// 輔助函式的參數可以指定 Dockerfile 與建置目錄 (Backend Go CI 用同一組輔助函式)：換成 Go 的路徑時，Go 的寫法通過，Python 的寫法不通過
+	goBuild := dockerBuildStep("docker build \\\n  --provenance=false \\\n  --sbom=false \\\n  --platform linux/amd64 \\\n  -f apps/backend-go/Dockerfile \\\n  apps/backend-go")
+	expectProblem(t, "Go 的路徑通過", dockerBuildOnlyProblems(goBuild, "apps/backend-go/Dockerfile", "apps/backend-go"), "")
+	expectProblem(t, "Go 的寫法對 Python 的路徑不通過", dockerBuildOnlyProblems(goBuild, dockerfile, directory), "必須以 -f apps/backend/Dockerfile")
+
+	// 失敗訊息不能印出 6 位以上的連續數字 (例如 ECR 網址裡的帳號 ID)
+	account := strings.Repeat("7", 12)
+	for _, problem := range dockerBuildOnlyProblems(dockerBuildStep("docker push "+account+".dkr.ecr.ap-northeast-1.amazonaws.com/repo:tag"), dockerfile, directory) {
+		if strings.Contains(problem, account) {
+			t.Errorf("失敗訊息不能印出帳號 ID：%s", problem)
+		}
 	}
 }
 

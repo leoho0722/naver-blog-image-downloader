@@ -1,10 +1,32 @@
 [project]
 name = "naver-blog-image-downloader-lambda"
-version = "2.0.0"
-requires-python = ">=3.10"
+version = "2.0.1"
+requires-python = ">=3.12"
+# 正式環境（Lambda 映像）需要的套件；實際安裝的版本由 uv.lock 鎖定。
+dependencies = [
+    # 必須和 Dockerfile 的 Playwright 基底映像版本相同，映像裡預先裝好的瀏覽器才對得上（tests/test_build_config.py 會檢查）
+    "playwright==1.65.3",
+    # 呼叫 AWS 服務（以 S3 儲存任務與打包結果、以 Lambda 非同步呼叫背景工作）
+    "boto3",
+    # 讓容器映像能以 Lambda 函式的方式執行（Dockerfile 的 ENTRYPOINT）
+    "awslambdaric",
+    # 下載圖片用的 HTTP 用戶端
+    "httpx",
+]
+
+# 只在開發與 CI 使用、不會裝進正式映像的工具。
+[dependency-groups]
+dev = [
+    # 程式碼檢查與排版工具；鎖定版本，讓本機與 CI 的檢查結果一致
+    "ruff==0.17.6",
+]
+
+[tool.uv]
+# uv 本身的版本：CI 的 astral-sh/setup-uv 從這裡讀取，Dockerfile 複製 uv 的映像版本也必須相同（tests/test_build_config.py 會檢查）
+required-version = "==0.13.10"
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py312"
 line-length = 120
 src = ["src"]
 

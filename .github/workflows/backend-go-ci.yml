@@ -1,6 +1,7 @@
 name: Backend Go CI
 
 # 檢查 Go 版 AI 照片解析器：格式、靜態檢查與測試。
+# 在 PR 上若發現 gofmt 格式不符，會由 format-autofix job 自動修正並推回 PR 分支；其他情況（push 到 main、手動執行）格式不符會直接失敗。
 # 只有 Go 程式（含版號檔 apps/backend-go/VERSION）、它的測試資料、AI 解析器相關的模板與參數檔（測試與正式）、
 # infra/contract 的測試，以及 Go 測試會讀取的 infra/ 檔案變動時才會執行。
 # push 到 main 成功之後，會接著觸發 Backend Go CD（.github/workflows/backend-go-cd.yml）：
@@ -48,6 +49,9 @@ jobs:
     defaults:
       run:
         working-directory: apps/backend-go
+    # 把 gofmt 檢查是否失敗交給 format-autofix job 決定要不要自動修正
+    outputs:
+      format_failed: ${{ steps.gofmt_check.outcome == 'failure' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -61,12 +65,15 @@ jobs:
           go-version-file: apps/backend-go/go.mod
           cache-dependency-path: apps/backend-go/go.sum
 
+      # 格式不符時先不讓整個 job 失敗，讓後面的 vet 與測試照常執行；是否失敗改由 job output 與最後一步決定
       - name: Check gofmt
+        id: gofmt_check
+        continue-on-error: true
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
             echo "$unformatted"
-            echo "::error::以上 Go 檔案的格式不符合 gofmt，請在 apps/backend-go 執行 gofmt -w . 後重新提交"
+            echo "::error::以上 Go 檔案的格式不符合 gofmt。PR 上會由 format-autofix 自動修正；其他情況請在 apps/backend-go 執行 gofmt -w . 後重新提交"
             exit 1
           fi
 
@@ -75,6 +82,61 @@ jobs:
 
       - name: Go test
         run: go test -race ./...
+
+      # 條件刻意寫「不是 pull_request」而不是「是 push」：
+      # 手動執行（workflow_dispatch）也沒有自動修正，若只看 push，手動執行時格式不符會被悄悄放過
+      - name: Fail if unformatted outside PR
+        if: github.event_name != 'pull_request' && steps.gofmt_check.outcome == 'failure'
+        run: |
+          echo "::error::這次不是 PR 觸發，不會自動修正，但有 Go 檔案未通過 gofmt 格式檢查，請在 apps/backend-go 執行 gofmt -w . 後重新提交"
+          exit 1
+
+  format-autofix:
+    name: Auto-fix gofmt (PR only)
+    needs: test
+    # 只有 PR 且 gofmt 檢查失敗時才執行；沒有格式問題時這個 job 會被略過
+    if: github.event_name == 'pull_request' && needs.test.outputs.format_failed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 只有這個 job 需要推送 commit，所以只在這裡提高為可寫入
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: apps/backend-go
+    steps:
+      # 這裡不設 persist-credentials: false，因為要用保留下來的憑證把修正 commit 推回 PR 分支
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.head_ref }}
+
+      # Go 版本以 go.mod 為準；gofmt 不需要下載模組，而且可寫入的 job 不還原快取，所以關掉快取
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/backend-go/go.mod
+          cache: false
+
+      # git add 只加入 apps/backend-go 底下的變更；沒有變更就不 commit
+      - name: Auto-fix gofmt and push
+        run: |
+          gofmt -w .
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A -- .
+          git diff --cached --quiet || git commit -m "style: 自動修正程式碼風格 (gofmt)"
+          git push
+
+      # 修正後再檢查一次，確認沒有剩餘的格式問題
+      - name: Verify no remaining gofmt issues
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "$unformatted"
+            echo "::error::自動修正後仍有 Go 檔案的格式不符合 gofmt，請在本機檢查"
+            exit 1
+          fi
 
   aiparser-contract:
     name: AI Parser Contract Tests
@@ -100,3 +162,32 @@ jobs:
       - name: Run AI parser contract tests
         working-directory: infra/contract
         run: go test -race ./aiparser
+
+  # 只建置 Go 映像、不推送：Dockerfile 或依賴出錯時在 PR 階段就會發現，不必等到合併後 Backend Go CD 才知道。
+  # 關閉 provenance／SBOM 與指定 linux/amd64 的旗標和 Backend Go CD 的共用部署 workflow（deploy-backend-component.yml）相同
+  # （CD 另外加的 --no-cache 在這裡不需要：CI 的 runner 每次都是全新的，本來就沒有建置快取）；
+  # 這個 job 沒有任何 AWS 權限，不登入、不推送、也不把映像存成檔案。
+  image:
+    name: Build Container Image (no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # 只讀取 repo 內容來建置映像，不需要寫入權限
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          # 不把 token 存進 .git/config，建置過程讀不到任何憑證
+          persist-credentials: false
+
+      # Lambda 只接受單一映像，新版 Docker（BuildKit）預設附加的 provenance／SBOM 會產出 manifest list，
+      # 所以和 CD 一樣關掉兩者，並指定 linux/amd64，建出和正式部署相同形式的映像
+      - name: Build Go image
+        run: |
+          docker build \
+            --provenance=false \
+            --sbom=false \
+            --platform linux/amd64 \
+            -f apps/backend-go/Dockerfile \
+            apps/backend-go

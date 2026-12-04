@@ -23,9 +23,10 @@
 │   └── response_builder.py     #   HTTP Response Builder
 ├── tests/                      # 測試
 │   └── api.http                #   REST Client API 測試檔
-├── Dockerfile                  # 容器映像定義
-├── requirements.txt            # Python 依賴套件
-└── pyproject.toml              # Ruff linter 設定與後端版號
+├── Dockerfile                  # 容器映像定義（基底 mcr.microsoft.com/playwright/python:v1.65.3-noble，Python 3.12）
+├── .python-version             # Python 版本（3.12），本機、CI 與映像共用
+├── pyproject.toml              # 後端版號、依賴（正式與 dev 群組）、uv 版本與 Ruff 設定
+└── uv.lock                     # 依賴的鎖定版本（以 uv lock 產生，不要手動編輯）
 ```
 
 > 後端沒有部署腳本或 Makefile 部署目標：Lambda、S3、IAM 與 API Gateway 都由 monorepo 的 [`infra/`](../../../infra/README.md) CloudFormation 模板定義，部署流程見下方「部署」。
@@ -131,10 +132,12 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 ## CI/CD（GitHub Actions）
 
-- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）、四份對應的參數檔與 `infra/contract/shared/**` 有變動時觸發，包含三個 job：
-  - Ruff lint + format 檢查（PR 事件下檢查失敗會自動 `ruff --fix` 並 commit 回 PR branch；`push` 事件下偵測到未 format 程式則直接 fail）。
-  - Python 單元測試。
-  - 模板檢查：對兩份共用模板執行 `cfn-lint`，並執行 `infra/contract` 的 `shared` 一致性測試，作為部署到正式環境前的關卡。
+- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）、四份對應的參數檔與 `infra/contract/shared/**` 有變動時觸發，包含五個 job：
+  - `lint`：唯讀的 Ruff lint + format 檢查（以 uv 安裝 `uv.lock` 鎖定版本的 ruff，checkout 不保存憑證）。PR 以外（`push`、手動執行）有問題就直接 fail。
+  - `lint-autofix`：只在 PR 上、`lint` 發現問題時執行，是唯一可寫入的 job；只套用 Ruff 的安全修正（`ruff check --fix`，不帶 `--unsafe-fixes`）與 `ruff format`，有變更就 commit 回 PR branch，修正後仍有問題就讓 PR 失敗，由人處理。
+  - `test`：以 `uv sync --locked` 安裝 `uv.lock` 鎖定的依賴後執行 Python 單元測試；`uv.lock` 與 `pyproject.toml` 不一致時直接失敗。
+  - `templates`：對兩份共用模板執行 `cfn-lint`，並執行 `infra/contract` 的 `shared` 一致性測試，作為部署到正式環境前的關卡。
+  - `image`：以和 Backend CD 相同的旗標（關閉 provenance 與 SBOM、`linux/amd64`）建置 Python 映像，只建置、不推送，沒有任何 AWS 權限；Dockerfile 或依賴出錯在 PR 階段就會發現。
 - **Backend CD**（`.github/workflows/backend-cd.yml`）：Backend CI 成功後透過 `workflow_run` 觸發。三個 job 都只處理「本 repo 推送到 `main` 的 commit」：CI 必須成功、由 `push` 觸發、來源 repository 是本 repo（不是 fork）、分支是 `main`，而且 checkout 的 commit 必須是 `origin/main` 的祖先，否則 job 失敗。
   1. **build**（只有 `contents: read`，沒有任何 AWS 權限）：從 `apps/backend/pyproject.toml` 讀取 `project.version`，組成 `backend-v<semver>` tag；該 tag 已存在即 fail（強制發版前先 bump version）；建構 Docker 映像並存成 artifact（保存 1 天）。
   2. **deploy**（`environment: production`，唯一能申請 OIDC token 的 job）：載入 build 建好的映像，以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR；再以映像 digest、`infra/params/` 的參數檔與正式 CloudFormation 執行角色，依序更新 `prod-photo-resources` 與 `prod-api-gateway`。這個 job 不安裝任何套件，也不執行該 commit 的腳本。

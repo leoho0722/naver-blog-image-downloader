@@ -14,6 +14,24 @@ import (
 // backendCITemplatesJob 是 Backend CI 檢查兩份共用模板的 job 名稱。
 const backendCITemplatesJob = "templates"
 
+// backendCILintJob 是 Backend CI 以 Ruff 檢查程式碼風格的 job 名稱，只檢查、不寫入。
+const backendCILintJob = "lint"
+
+// backendCILintAutofixJob 是 Backend CI 在 PR 上自動修正 Ruff 問題並推回 PR 分支的 job 名稱，也是整份 workflow 唯一可寫入的 job。
+const backendCILintAutofixJob = "lint-autofix"
+
+// backendCITestJob 是 Backend CI 執行 Python 單元測試的 job 名稱。
+const backendCITestJob = "test"
+
+// backendCIImageJob 是 Backend CI 只建置 Python 映像、不推送的 job 名稱。
+const backendCIImageJob = "image"
+
+// backendCIDockerfile 是 image job 建置映像使用的 Dockerfile，以 repo 根目錄起算，必須和 Backend CD 部署的是同一個。
+const backendCIDockerfile = "apps/backend/Dockerfile"
+
+// backendCIBuildDirectory 是 image job 的建置目錄 (docker build 的最後一個參數)，以 repo 根目錄起算。
+const backendCIBuildDirectory = "apps/backend"
+
 // backendCIPushPaths 是 Backend CI 的 push 觸發路徑，必須剛好是這份清單：
 // push 到 main 之後 Backend CD 會接著執行，而 CD 在版號沒有 bump 時一定失敗，
 // 所以只保留「會影響正式部署」的檔案：後端程式、兩份共用模板、兩個正式參數檔與 workflow 本身。
@@ -272,4 +290,41 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	if setupGo.Index >= testStep.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, testStep.Index+1)
 	}
+}
+
+// TestBackendCIOnlyAutofixJobCanWrite 確認整份 Backend CI 只有 lint-autofix 這一個 job 能寫入：
+// workflow 層級與其他 job 的 permissions 都沒有 write；lint-autofix 的 permissions 剛好是 contents: write，
+// 而且它的 if 限定 pull_request (沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit)。
+func TestBackendCIOnlyAutofixJobCanWrite(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireOnlyJobCanWrite(t, workflow, backendCILintAutofixJob)
+}
+
+// TestBackendCICheckoutsDropCredentials 確認 lint、test、image 三個 job 都至少有一個 checkout，而且每個 checkout 都設 persist-credentials: false；
+// 這三個 job 會安裝並執行第三方工具 (Ruff、uv 與 Python 套件、docker build)，不能讓它們讀到 token。
+// lint-autofix 要用保留的憑證把修正 commit 推回 PR 分支，所以不在這裡檢查。
+func TestBackendCICheckoutsDropCredentials(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	for _, jobName := range []string{backendCILintJob, backendCITestJob, backendCIImageJob} {
+		requireCheckoutsDropCredentials(t, workflow, jobName)
+	}
+}
+
+// TestBackendCIUVSyncLocked 確認 lint 與 test 兩個 job 都以 --locked 執行 uv sync (uv.lock 過期時直接失敗，不會悄悄裝到別的版本)；
+// 另外整份 workflow 出現的每一個 uv sync 都要帶 --locked，包含 lint-autofix。
+func TestBackendCIUVSyncLocked(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	for _, jobName := range []string{backendCILintJob, backendCITestJob} {
+		requireUVSyncLocked(t, workflow, jobName)
+	}
+	requireEveryUVSyncLocked(t, workflow)
+}
+
+// TestBackendCIImageBuildOnly 確認 image job 只建置映像、不推送：
+// permissions 剛好是 contents: read、沒有 environment、沒有 secret 與 variable、checkout 不保存憑證；
+// 剛好一個 docker build，帶 --provenance=false、--sbom=false、--platform linux/amd64，以 apps/backend/Dockerfile 建置 apps/backend 目錄，
+// 不帶 --push 與 --output；job 裡沒有 docker push、docker login 等其他 docker 指令。
+func TestBackendCIImageBuildOnly(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireImageBuildOnly(t, workflow, backendCIImageJob, backendCIDockerfile, backendCIBuildDirectory)
 }

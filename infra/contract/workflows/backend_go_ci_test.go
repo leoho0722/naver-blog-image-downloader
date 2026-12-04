@@ -22,6 +22,14 @@ const (
 	// backendGoCIAIParserPackage 是這個 workflow 在 infra/contract 執行的子套件，其他子套件由 Infra CI 或 Backend CI 負責
 	// (Infra CI 以 ./... 執行整個模組，所以 ./aiparser 在 infra/** 變更時也會由它重跑)。
 	backendGoCIAIParserPackage = "./aiparser"
+	// backendGoCITestJob 是 Backend Go CI 檢查 gofmt、執行 go vet 與測試的 job 名稱，只檢查、不寫入。
+	backendGoCITestJob = "test"
+	// backendGoCIFormatAutofixJob 是 Backend Go CI 在 PR 上以 gofmt -w 自動修正並推回 PR 分支的 job 名稱，也是整份 workflow 唯一可寫入的 job。
+	backendGoCIFormatAutofixJob = "format-autofix"
+	// backendGoCIAIParserContractJob 是 Backend Go CI 執行 AI 解析器模板一致性測試的 job 名稱。
+	backendGoCIAIParserContractJob = "aiparser-contract"
+	// backendGoCIImageJob 是 Backend Go CI 只建置 Go 映像、不推送的 job 名稱。
+	backendGoCIImageJob = "image"
 )
 
 // backendGoCIExpectedPaths 是 Backend Go CI 的 push 與 pull_request 觸發路徑，必須恰好等於這份清單 (不含 infra/**)：
@@ -224,4 +232,31 @@ func TestBackendGoCINoTemplateLint(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestBackendGoCIOnlyFormatAutofixJobCanWrite 確認整份 Backend Go CI 只有 format-autofix 這一個 job 能寫入：
+// workflow 層級與其他 job 的 permissions 都沒有 write；format-autofix 的 permissions 剛好是 contents: write，
+// 而且它的 if 限定 pull_request (沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit)。
+func TestBackendGoCIOnlyFormatAutofixJobCanWrite(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requireOnlyJobCanWrite(t, workflow, backendGoCIFormatAutofixJob)
+}
+
+// TestBackendGoCICheckoutsDropCredentials 確認 test、aiparser-contract、image 三個 job 都至少有一個 checkout，而且每個 checkout 都設 persist-credentials: false；
+// 這三個 job 會下載 Go 模組、執行測試或 docker build，不能讓它們讀到 token。
+// format-autofix 要用保留的憑證把修正 commit 推回 PR 分支，所以不在這裡檢查。
+func TestBackendGoCICheckoutsDropCredentials(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	for _, jobName := range []string{backendGoCITestJob, backendGoCIAIParserContractJob, backendGoCIImageJob} {
+		requireCheckoutsDropCredentials(t, workflow, jobName)
+	}
+}
+
+// TestBackendGoCIImageBuildOnly 確認 image job 只建置 Go 映像、不推送：
+// permissions 剛好是 contents: read、沒有 environment、沒有 secret 與 variable、checkout 不保存憑證；
+// 剛好一個 docker build，帶 --provenance=false、--sbom=false、--platform linux/amd64，以 apps/backend-go/Dockerfile 建置 apps/backend-go 目錄，
+// 不帶 --push 與 --output；job 裡沒有 docker push、docker login 等其他 docker 指令。
+func TestBackendGoCIImageBuildOnly(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requireImageBuildOnly(t, workflow, backendGoCIImageJob, backendGoDockerfile, backendGoBuildContext)
 }
