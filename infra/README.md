@@ -277,7 +277,7 @@ aws sts get-caller-identity
 | --- | --- | --- | --- |
 | Backend CI（`backend-ci.yml`） | `pull_request`：`apps/backend/**`、兩份共用模板、四個共用參數檔（含測試環境）、`infra/contract/shared/**` 或根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）變動。`push` 到 `main`：只有 `apps/backend/**`、兩份共用模板、兩個正式參數檔或 workflow 本身變動 | Ruff 檢查（唯讀；來自本 repo 的 PR 上有問題時由唯一可寫入的 `lint-autofix` job 套用安全修正，再檢查通過才推回、修不掉就不推回並失敗，push、手動執行與 fork 的 PR 有問題直接失敗；和 Backend Go CI 的修正 job 排隊執行，兩邊同時有問題時不會互相讓推送被拒）、以 uv 安裝 `uv.lock` 鎖定的依賴後執行 Python 單元測試、共用模板的 `cfn-lint` 與 `infra/contract` 的 `shared` 子套件，以及只建置、不推送的 Python 映像（`image`）；同一個 PR 有新的推送時取消舊的 run | 無 |
 | Backend CD（`backend-cd.yml`） | Backend CI 成功後（`workflow_run`） | 呼叫可重複使用的 workflow：版號檢查（要部署的版號必須是 `main` 目前宣告的版號）、建置 Python 映像、部署兩個正式 stack、建立 `backend-v<version>` tag 與 Release | 只有 `deploy` job 有 |
-| Backend Go CI（`backend-go-ci.yml`） | `apps/backend-go/**`（含版號檔 `VERSION`）、共用 fixtures、`infra/ai-parser.yaml`、兩份共用模板、AI 解析器參數檔（測試與正式）或 `infra/contract/**` 變動 | Go 格式（唯讀的 `format` job；來自本 repo 的 PR 上不符時由唯一可寫入的 `format-autofix` job 以 `gofmt -w` 修正並推回，不必等測試通過；push、手動執行與 fork 的 PR 不符直接失敗；和 Backend CI 的修正 job 排隊執行，兩邊同時有問題時不會互相讓推送被拒）、`go vet` 與測試（`test` job）、`infra/contract` 的 `aiparser` 子套件，以及只建置、不推送的 Go 映像（`image`）；同一個 PR 有新的推送時取消舊的 run | 無 |
+| Backend Go CI（`backend-go-ci.yml`） | `apps/backend-go/**`（含版號檔 `VERSION`）、共用 fixtures、`infra/ai-parser.yaml`、兩份共用模板、AI 解析器參數檔（測試與正式）或 `infra/contract/**` 變動 | Go 格式（唯讀的 `format` job；來自本 repo 的 PR 上不符時由唯一可寫入的 `format-autofix` job 以 `gofmt -w` 修正、以 `gofmt -l` 確認沒有剩餘後才推回（順序和 Backend CI 的 `lint-autofix` 相同，確認失敗就不推回並失敗），不必等測試通過；push、手動執行與 fork 的 PR 不符直接失敗；和 Backend CI 的修正 job 排隊執行，兩邊同時有問題時不會互相讓推送被拒）、`go vet` 與測試（`test` job）、`infra/contract` 的 `aiparser` 子套件，以及只建置、不推送的 Go 映像（`image`）；同一個 PR 有新的推送時取消舊的 run | 無 |
 | Backend Go CD（`backend-go-cd.yml`） | Backend Go CI 成功後（`workflow_run`） | 呼叫同一個可重複使用的 workflow：版號檢查、建置 Go 映像、更新正式的 `prod-ai-parser`、建立 `backend-go-v<version>` tag 與 Release；版號已發布時略過並輸出 notice | 只有 `deploy` job 有 |
 | 可重複使用的部署 workflow（`deploy-backend-component.yml`） | 只能被 Backend CD 與 Backend Go CD 以 `workflow_call` 呼叫，不會被任何事件直接觸發 | `build`、`deploy`、`release` 三個 job 的全部步驟；元件的設定（版號檔、tag 前綴、Dockerfile、repository、stack 清單等）都由呼叫端以輸入傳入 | 只有 `deploy` job 有 |
 | Infra CI（`infra-ci.yml`） | `infra/**` 或 `.github/workflows/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、`infra/contract` 的 `gofmt` 與 `go vet`，以及整個 `infra/contract` 模組（根套件與 `shared`、`aiparser`、`account`、`workflows` 所有子套件）的 `go test -race ./...`（只檢查、不部署） | 無 |
@@ -285,6 +285,8 @@ aws sts get-caller-identity
 | Web CD（`web-cd.yml`） | Web CI 成功後（`workflow_run`） | 版號檢查、建立 tag 與 Release（不部署） | 無 |
 
 沒有任何 CD 以 `workflow_run` 監聽 Infra CI，所以它的結果不會觸發部署。
+
+**設定分支保護的必要檢查時，兩個修正 job 也要列入**：來自本 repo 的 PR 上，Ruff 或 gofmt 的問題不會讓檢查 job 失敗：Backend CI 的 `Lint & Format Check`（`lint`）與 Backend Go CI 的 `Format Check`（`format`）這時維持通過，改由修正 job 套用修正；修不掉的時候，只有修正 job（`Auto-fix Ruff (PR only)`、`Auto-fix gofmt (PR only)`）失敗。只把檢查 job 列為必要檢查的話，修不掉的問題仍可能被合併，所以兩個修正 job 都要列入。修正 job 沒有要修的東西時顯示為略過（skipped），GitHub 把略過的 job 當成成功，不會擋住合併。`push` 到 `main`、手動執行與 fork 的 PR 不會自動修正，有問題時檢查 job 本身就失敗。
 
 **Backend CI 的 `push` 與 `pull_request` 觸發路徑刻意不同**：Backend CI 在 `main` 上成功後會接著觸發 Backend CD，而 CD 在版號沒有 bump 時一定失敗。所以 `push` 只保留會影響正式部署的檔案；測試環境的參數檔（`infra/params/test-*.json`）與 `infra/contract` 的一致性檢查（`shared` 子套件與根套件）只放在 `pull_request`，當作合併前的關卡，合併到 `main` 之後不會再觸發 Backend CI 與 Backend CD。`infra/ai-parser.yaml` 與它的參數檔則兩邊都不觸發（它們改由 Backend Go CI 觸發，由 Backend Go CD 部署）。`infra/contract/workflows` 的測試分別檢查兩個事件的路徑。
 
@@ -325,7 +327,7 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 
 | 設定 | Backend CD（Python） | Backend Go CD |
 | --- | --- | --- |
-| 版號檔 | `apps/backend/pyproject.toml` 的 `[project].version` | `apps/backend-go/VERSION`（純文字，第一行就是版號，第一個發布的版本是 `1.0.1`） |
+| 版號檔 | `apps/backend/pyproject.toml` 的 `[project].version`（`uv.lock` 也記錄同一個版號，以 `uv version --bump` 修改才會兩邊一起更新） | `apps/backend-go/VERSION`（純文字，第一行就是版號，第一個發布的版本是 `1.0.1`） |
 | tag 與 Release | `backend-v<version>`、標題「Backend v<version>」 | `backend-go-v<version>`、標題「Backend Go v<version>」 |
 | 映像 | `apps/backend/Dockerfile` → 正式 Python repository（`naver-blog-image-downloader-lambda`） | `apps/backend-go/Dockerfile` → 正式 Go repository（`prod-go-agent-photo-parser`） |
 | 映像標籤 | `<version>-<commit 前 12 碼>` | 相同 |
@@ -904,7 +906,7 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 
 ### 標準回復
 
-部署成功但功能壞掉時：**revert 有問題的 commit，bump 版號的 patch（Python 是 `apps/backend/pyproject.toml`，Go 是 `apps/backend-go/VERSION`），經 PR 合併，由 Backend CD 或 Backend Go CD 正常部署。** 不要重跑舊的 run：tag 已存在，Backend CD 會失敗，Backend Go CD 則只會略過、什麼都不部署。
+部署成功但功能壞掉時：**revert 有問題的 commit，bump 版號的 patch（Python 在 `apps/backend` 執行 `uv version --bump patch`，它會一併更新 `pyproject.toml` 與 `uv.lock`；Go 是 `apps/backend-go/VERSION`），經 PR 合併，由 Backend CD 或 Backend Go CD 正常部署。** 不要重跑舊的 run：tag 已存在，Backend CD 會失敗，Backend Go CD 則只會略過、什麼都不部署。
 
 ### 緊急回復（Python）
 
@@ -1048,7 +1050,7 @@ API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都�
 立即止血只是暫時的。AI 路由沒有開關（見「模板與 stack 一覽」），要長期關閉 AI 解析就得改模板：
 
 1. 修改 `infra/api-gateway.yaml`：移除 AI 路由、整合與呼叫權限（`AiAgentRoute`、`AiAgentIntegration`、`AiAgentInvokePermission`），以及 stage 的 `DependsOn` 與 `RouteSettings` 裡對它的引用；必要時一併移除 Python 的 `AI_IMAGE_HOSTS`（`infra/photo-resources.yaml`）。
-2. 經 PR 審查，bump `apps/backend/pyproject.toml` 的版號，由 Backend CD 部署。
+2. 經 PR 審查，在 `apps/backend` 以 `uv version --bump patch` bump 後端版號（同時更新 `pyproject.toml` 與 `uv.lock`），由 Backend CD 部署。
 3. 同時發布 Web 版本，移除網站的「使用 AI 解析」開關（Web CD 與 Deploy Pages；開關不再有建置旗標，要改程式才能隱藏）。
 4. 在這些完成之前，立即止血的設定維持不動；完成後再恢復（`delete-function-concurrency`），或保留。`prod-ai-parser` 本身可以留著（沒有路由就不會被呼叫），之後要不要刪除另行決定（它的 export 被 API stack 匯入時不能刪，路由移除後才可以）。
 
@@ -1060,7 +1062,7 @@ API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都�
 
 **合併前：**
 
-- [ ] 後端程式、共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）或其參數檔有變動，已 bump `apps/backend/pyproject.toml` 的 `project.version`（沒 bump，Backend CD 會在版號檢查失敗、不部署）。
+- [ ] 後端程式、共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）或其參數檔有變動，已在 `apps/backend` 以 `uv version --bump patch`（或 `minor`、`major`）bump `pyproject.toml` 的 `project.version`，`uv.lock` 跟著更新（沒 bump，Backend CD 會在版號檢查失敗、不部署；只改 `pyproject.toml` 而沒更新 `uv.lock`，CI 的 `uv sync --locked` 會失敗）。
 - [ ] Go 程式、`infra/ai-parser.yaml` 或 `infra/params/prod-ai-parser.json` 有變動，已 bump `apps/backend-go/VERSION`（沒 bump，Backend Go CD 只會略過並輸出 notice，變更不會部署）。
 - [ ] Backend CI（含模板檢查）、Backend Go CI、Infra CI 都通過。
 - [ ] **共用模板或參數檔的變更，已經在測試環境預演過**：在本機以 `naver-test-deployer` 把這個分支的模板部署到測試環境（見「本機部署測試環境」，用 Deploy Test 不行，它固定使用 `main` 的模板）；或者合併後、bump 版號之前，先在 `main` 手動執行一次 Deploy Test，確認成功再 bump（這次合併的 Backend CD 會因版號未 bump 而失敗，屬於預期）。

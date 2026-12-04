@@ -118,7 +118,7 @@ pnpm dev      # 開發伺服器 http://localhost:5173
 
 | 元件    | 技術棧                                                   | 部署                         |
 | ------- | -------------------------------------------------------- | ---------------------------- |
-| Backend | Python 3.10+ + Playwright + uv + Docker                  | AWS Lambda (Container) + ECR，經 CloudFormation 部署 |
+| Backend | Python 3.12 + Playwright + uv + Docker                   | AWS Lambda (Container) + ECR，經 CloudFormation 部署 |
 | Web     | Vite + React 19 + React Router v7 + Zustand + Tailwind 4 | GitHub Pages（靜態檔）       |
 
 ## 版號管理與發布流程
@@ -130,7 +130,7 @@ pnpm dev      # 開發伺服器 http://localhost:5173
 | backend | `apps/backend/pyproject.toml` | `backend-v<version>` | Fail                 |
 | web     | `apps/web/package.json`       | `web-v<version>`     | Skip（notice）       |
 
-`<version>` 為 semver 三段。每次發版前須先 bump 對應元件的 version 檔案。
+`<version>` 為 semver 三段。每次發版前須先 bump 對應元件的 version 檔案。backend 請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），`uv.lock` 裡記錄的專案版號會一併更新；只改 `pyproject.toml` 會讓 CI 的 `uv sync --locked` 失敗。
 
 ## CI/CD（GitHub Actions）
 

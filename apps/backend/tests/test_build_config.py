@@ -1,4 +1,4 @@
-"""看守建置設定的一致性：Dockerfile、pyproject.toml 與 .python-version 各自寫了版本，必須互相對得上。
+"""看守建置設定的一致性：Dockerfile、pyproject.toml、.python-version 與 uv.lock 各自寫了版本，必須互相對得上。
 
 這幾個檔案各自寫著同一件事的版本。只改其中一處、忘了改另一處時，建置出來的映像就會和 CI 的環境不一致，
 而且不會立刻出錯，要等到部署後才發現。例如：
@@ -9,6 +9,8 @@
 - Python：.python-version 決定本機與 CI 用的 Python 次版本，Dockerfile 的 UV_PYTHON 決定映像裡的虛擬環境用哪個 Python；
   pyproject.toml 的 requires-python 下限與 ruff 的 target-version 也必須和它一致。
 - 入口點：Dockerfile 的 ENTRYPOINT 以絕對路徑執行虛擬環境的 python，路徑必須和 UV_PROJECT_ENVIRONMENT 對得上，否則映像找不到 python。
+- 專案版號：uv.lock 除了記錄各依賴套件的版本，也記錄專案本身的版號，必須和 pyproject.toml 的 project.version 相同；
+  只改 pyproject.toml 的版號而沒有重新鎖定時，CI 的 uv sync --locked 會失敗，但它的訊息不直覺，所以在本機測試就先擋下來並說清楚怎麼修。
 
 這個測試只用標準函式庫，從各檔案的文字取出版本再互相比對。
 找不到、格式不對或有重複時一律以 ValueError 大聲失敗，不會因為「找不到」而默默通過。
@@ -18,6 +20,7 @@ Backend CI 的自動修正 job 會把 Ruff 的修正 commit 推回 PR，只能�
 因為不安全的修正可能改變程式行為，沒有人審查就不該自動推回。workflow 的旗標另有測試看守，但 Ruff 也能從設定檔打開不安全的修正，所以這裡確認：
 - pyproject.toml 的 [tool.ruff] 沒有把 unsafe-fixes 設為 true。
 - apps/backend 底下沒有另外的 Ruff 設定檔（Ruff 對每個檔案找「離它最近」的設定檔，子資料夾放一份就能繞過上面那一條）。
+  隱藏資料夾（名稱以 . 開頭）也要檢查，因為 Ruff 會進去處理；只有 Ruff 預設就會排除的資料夾（見 _NON_SOURCE_DIR_NAMES）可以略過。
 - pyproject.toml 的 [tool.ruff] 沒有設定 extend（它會引入另一個設定檔，那個檔案可以打開 unsafe-fixes，這裡卻看不到）。
 [tool.ruff.lint] 的 extend-safe-fixes 是逐條規則、經人審查後才把某些修正升為安全，允許使用，不在限制範圍內。
 """
@@ -30,7 +33,7 @@ import tempfile
 import tomllib
 import unittest
 
-# BACKEND_DIR 是 apps/backend 資料夾，Dockerfile、pyproject.toml 與 .python-version 都放在這裡。
+# BACKEND_DIR 是 apps/backend 資料夾，Dockerfile、pyproject.toml、.python-version 與 uv.lock 都放在這裡。
 BACKEND_DIR = pathlib.Path(__file__).resolve().parent.parent
 
 # DOCKERFILE 是 Lambda 映像的建置檔路徑。
@@ -42,6 +45,9 @@ PYPROJECT = BACKEND_DIR / "pyproject.toml"
 # PYTHON_VERSION_FILE 是 .python-version 的路徑，它是整個後端「用哪個 Python 次版本」的唯一依據。
 PYTHON_VERSION_FILE = BACKEND_DIR / ".python-version"
 
+# UV_LOCK 是 uv 鎖定檔 uv.lock 的路徑，裡面除了依賴套件的版本，也記錄了專案本身的版號。
+UV_LOCK = BACKEND_DIR / "uv.lock"
+
 # PLAYWRIGHT_PIN_REASON 說明 Playwright 為什麼必須在 pyproject.toml 固定版本，會附在錯誤訊息後面。
 PLAYWRIGHT_PIN_REASON = (
     "映像裡預先裝好的瀏覽器版本是跟著 Dockerfile 的 Playwright 基底映像走的，"
@@ -50,6 +56,14 @@ PLAYWRIGHT_PIN_REASON = (
 
 # UV_PIN_REASON 說明 uv 為什麼必須在 pyproject.toml 的 required-version 固定版本，會附在錯誤訊息後面。
 UV_PIN_REASON = "CI 與 Dockerfile 用的 uv 必須是同一個版本，沒有固定版本就無法和 Dockerfile 的 uv 映像比對。"
+
+# UV_LOCK_VERSION_REASON 說明 uv.lock 記錄的專案版號為什麼必須和 pyproject.toml 相同，以及怎麼修，會附在錯誤訊息後面。
+UV_LOCK_VERSION_REASON = (
+    "uv.lock 除了記錄各依賴套件的版本，也記錄專案本身的版號；只改 pyproject.toml 的版號而沒有重新鎖定，兩邊就會對不上，"
+    "CI 的 uv sync --locked 會失敗，而它的訊息（lockfile needs to be updated）很難看出是版號造成的。"
+    "改後端版號請在 apps/backend 執行 uv version --bump patch（或 minor、major），它會一併更新 uv.lock；"
+    "如果是手動改了 pyproject.toml 的版號，請接著在 apps/backend 執行 uv lock。"
+)
 
 # _PLAYWRIGHT_FROM_LINE 比對 Dockerfile 中以 Playwright 官方映像為基底的 FROM 行，並取出冒號後面的整段標籤。
 _PLAYWRIGHT_FROM_LINE = re.compile(
@@ -89,6 +103,9 @@ _RUFF_TARGET = re.compile(r"py(\d)(\d{1,2})")
 # _LINE_CONTINUATION 比對 Dockerfile 行尾的反斜線（後面可以有空白）與換行，也就是「指令接到下一行」的寫法。
 _LINE_CONTINUATION = re.compile(r"\\[ \t]*\n")
 
+# _PACKAGE_NAME_SEPARATORS 比對 Python 套件名稱裡連續出現的分隔字元（-、_、.），正規化名稱時要把它們換成單一個 -（PEP 503）。
+_PACKAGE_NAME_SEPARATORS = re.compile(r"[-_.]+")
+
 # RUFF_UNSAFE_FIXES_REASON 說明為什麼不能從 Ruff 的設定打開不安全的修正，會附在錯誤訊息後面。
 RUFF_UNSAFE_FIXES_REASON = (
     "Backend CI 的自動修正 job 會把 Ruff 的修正直接 commit 推回 PR，沒有人逐一審查；"
@@ -111,9 +128,41 @@ _RUFF_CONFIG_FILE_NAMES = ("ruff.toml", ".ruff.toml")
 # _PYPROJECT_FILE_NAME 是專案設定檔的檔名；子資料夾的 pyproject.toml 只有含 [tool.ruff] 時，Ruff 才會把它當成設定檔。
 _PYPROJECT_FILE_NAME = "pyproject.toml"
 
-# _NON_SOURCE_DIR_NAMES 是不屬於專案原始碼的資料夾名稱（虛擬環境、Ruff 快取、Python 編譯快取、git 資料），找設定檔時整個略過。
-# 其他名稱以 . 開頭的資料夾（例如 .pytest_cache、.idea）也一併略過，判斷見 _is_non_source_dir。
-_NON_SOURCE_DIR_NAMES = frozenset({".venv", ".ruff_cache", "__pycache__", ".git"})
+# _NON_SOURCE_DIR_NAMES 是找 Ruff 設定檔時要整個略過的資料夾名稱：Ruff 自己預設就不會處理的資料夾，再加上 Python 編譯快取 __pycache__。
+# 清單來源是 Ruff 的 exclude 預設值，以專案固定的 Ruff 0.17.6 執行 ruff check --show-settings 實測（2026-12-05）；升級 Ruff 時要重新確認。
+# 注意：Ruff 官方文件（docs.astral.sh/ruff/settings/#exclude，同日查詢）列出的預設值少了 .ipynb_checkpoints、.pyenv、.pytest_cache、.vscode、site-packages 這五個，
+# 但實際執行 ruff check --show-files 時它們都會被排除，所以以實測為準。
+# 名稱以 . 開頭但不在清單內的資料夾（例如 .scripts、.idea）Ruff 照樣會進去處理，也會套用裡面的設定檔，所以不能略過；判斷見 _is_non_source_dir。
+_NON_SOURCE_DIR_NAMES = frozenset(
+    {
+        ".bzr",  # Bazaar 版本控制的資料
+        ".direnv",  # direnv 工具自動產生的環境資料
+        ".eggs",  # 舊式打包工具下載的 egg 套件
+        ".git",  # git 版本控制的資料
+        ".git-rewrite",  # git 改寫歷史（例如 filter-branch）時的暫存資料
+        ".hg",  # Mercurial 版本控制的資料
+        ".ipynb_checkpoints",  # Jupyter Notebook 的自動存檔
+        ".mypy_cache",  # mypy 型別檢查的快取
+        ".nox",  # nox 測試工具建立的虛擬環境
+        ".pants.d",  # Pants 建置工具的輸出
+        ".pyenv",  # pyenv 安裝的 Python 版本
+        ".pytest_cache",  # pytest 的快取
+        ".pytype",  # pytype 型別檢查的快取
+        ".ruff_cache",  # Ruff 自己的快取
+        ".svn",  # Subversion 版本控制的資料
+        ".tox",  # tox 測試工具建立的虛擬環境
+        ".venv",  # 最常見的虛擬環境資料夾
+        ".vscode",  # VS Code 的編輯器設定
+        "__pycache__",  # Python 的編譯快取（Ruff 預設清單沒有，另外加上；裡面不會有設定檔）
+        "__pypackages__",  # PEP 582 的套件資料夾
+        "_build",  # 文件或套件建置的輸出
+        "buck-out",  # Buck 建置工具的輸出
+        "dist",  # 打包完成的發行檔
+        "node_modules",  # Node.js 的依賴套件
+        "site-packages",  # 虛擬環境或 Python 安裝處存放第三方套件的資料夾
+        "venv",  # 另一種常見的虛擬環境資料夾
+    }
+)
 
 
 def _dockerfile_instructions(dockerfile_text):
@@ -271,6 +320,48 @@ def _toml_value(data, *path):
     return current
 
 
+def _normalize_package_name(name):
+    """把 Python 套件名稱換成正規化的寫法（PEP 503）：全部小寫，連續的 -、_、. 都視同一個 -。
+
+    例如 Naver_Blog.Image 與 naver-blog-image 指的是同一個套件，比對套件名稱前都要先經過這個換算。
+    """
+    return _PACKAGE_NAME_SEPARATORS.sub("-", name).lower()
+
+
+def _uv_lock_project_version(lock, project_name):
+    """從 uv.lock 解析後的內容取出專案本身的版號；找不到、找到不只一筆或格式不對時丟出 ValueError。
+
+    uv.lock 的 [[package]] 清單裡，專案自己也有一筆：name 是 pyproject.toml 的 project.name，version 是專案版號，
+    source 是 { virtual = "." }。這裡只用名稱找（不看 source，因為專案有打包設定時 source 會寫成別的形式）；
+    名稱依 Python 套件名稱的正規化規則比對，大小寫與 -、_、. 的差異不影響，其他套件就算版號剛好相同也不會被誤認。
+    """
+    packages = lock.get("package") if isinstance(lock, dict) else None
+    if not isinstance(packages, list):
+        raise ValueError(
+            "uv.lock 找不到 [[package]] 清單，檔案可能已損壞或格式不對。請在 apps/backend 執行 uv lock 重新產生。"
+        )
+    wanted = _normalize_package_name(project_name)
+    found = [
+        package
+        for package in packages
+        if isinstance(package, dict)
+        and isinstance(package.get("name"), str)
+        and _normalize_package_name(package["name"]) == wanted
+    ]
+    if len(found) != 1:
+        raise ValueError(
+            f"uv.lock 必須剛好有一筆名稱為 {project_name} 的專案 [[package]]，但實際找到 {len(found)} 筆。"
+            "uv.lock 可能過期或格式不對，請在 apps/backend 執行 uv lock 重新產生。"
+        )
+    version = found[0].get("version")
+    if not isinstance(version, str):
+        raise ValueError(
+            f"uv.lock 裡專案 {project_name} 那一筆沒有字串形式的 version（實際是 {version!r}）。"
+            "uv.lock 可能過期或格式不對，請在 apps/backend 執行 uv lock 重新產生。"
+        )
+    return version
+
+
 def _read_dockerfile():
     """讀出 Dockerfile 的完整文字。"""
     return DOCKERFILE.read_text(encoding="utf-8")
@@ -279,6 +370,12 @@ def _read_dockerfile():
 def _read_pyproject():
     """讀出 pyproject.toml 並解析成字典。"""
     with PYPROJECT.open("rb") as file:
+        return tomllib.load(file)
+
+
+def _read_uv_lock():
+    """讀出 uv.lock 並解析成字典。"""
+    with UV_LOCK.open("rb") as file:
         return tomllib.load(file)
 
 
@@ -331,8 +428,12 @@ def _ruff_extend(pyproject):
 
 
 def _is_non_source_dir(name):
-    """判斷資料夾名稱是不是不屬於專案原始碼（虛擬環境、各種快取、git 資料），是的話找 Ruff 設定檔時要略過。"""
-    return name in _NON_SOURCE_DIR_NAMES or name.startswith(".")
+    """判斷資料夾名稱是不是 Ruff 預設就會排除的資料夾（見 _NON_SOURCE_DIR_NAMES），是的話找 Ruff 設定檔時要略過。
+
+    只看名稱在不在清單內，不用「是否以 . 開頭」判斷：Ruff 會進入清單以外的隱藏資料夾（例如 .scripts）、處理裡面的 .py，
+    也會套用那裡的 ruff.toml，所以這些資料夾裡的設定檔一樣要被找出來。
+    """
+    return name in _NON_SOURCE_DIR_NAMES
 
 
 def _virtualenv_skip_dirs(root, uv_project_environment):
@@ -372,7 +473,8 @@ def _find_extra_ruff_configs(root, skip_dirs=()):
     - root 以外、含有 [tool.ruff] 的 pyproject.toml。
     root 自己的 pyproject.toml 是唯一合法的設定來源，不算在內；沒有 [tool.ruff] 的 pyproject.toml，Ruff 會略過，也不算。
 
-    不屬於專案原始碼的資料夾（見 _is_non_source_dir）與 skip_dirs 列出的資料夾整個略過；
+    Ruff 預設就會排除的資料夾（見 _is_non_source_dir）與 skip_dirs 列出的資料夾整個略過；
+    其他資料夾（包含名稱以 . 開頭、但不在 Ruff 預設排除清單內的隱藏資料夾）都要檢查。
     不會跟著捷徑（符號連結）走進其他資料夾。
     """
     # 先換成真實路徑，臨時資料夾或有捷徑的路徑才能和 skip_dirs 正確比對。
@@ -463,6 +565,18 @@ class BuildConfigConsistencyTest(unittest.TestCase):
             expected,
             f"Dockerfile 的 ENTRYPOINT 執行的是 {program}，但 UV_PROJECT_ENVIRONMENT 指向的虛擬環境 python 是 {expected}。"
             "兩邊必須相同：請改 ENTRYPOINT 的第一個元素，或改 ENV UV_PROJECT_ENVIRONMENT，讓兩邊一致。",
+        )
+
+    def test_uv_lock_project_version_matches_pyproject_version(self):
+        """uv.lock 記錄的專案版號必須等於 pyproject.toml 的 project.version，否則 CI 的 uv sync --locked 會失敗。"""
+        pyproject = _read_pyproject()
+        project_version = _toml_value(pyproject, "project", "version")
+        lock_version = _uv_lock_project_version(_read_uv_lock(), _toml_value(pyproject, "project", "name"))
+        self.assertEqual(
+            lock_version,
+            project_version,
+            f"uv.lock 記錄的專案版號是 {lock_version}，但 pyproject.toml 的 project.version 是 {project_version}。"
+            f"兩邊必須相同。{UV_LOCK_VERSION_REASON}",
         )
 
     def test_ruff_unsafe_fixes_not_enabled(self):
@@ -735,6 +849,93 @@ class BuildConfigParsingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _toml_value(data, "project", "requires-python")
 
+    def _lock_of(self, *packages):
+        """把一組組 (名稱, 版號) 包成 uv.lock 解析後的字典（只保留 [[package]] 清單，其他欄位不影響這裡的測試）。"""
+        return {"version": 1, "package": [{"name": name, "version": version} for name, version in packages]}
+
+    def test_normalize_package_name_follows_pep_503(self):
+        """套件名稱正規化：全部小寫，連續的 -、_、. 都換成單一個 -；已經正規化的名稱不變。"""
+        self.assertEqual(_normalize_package_name("Naver_Blog.Image--Downloader"), "naver-blog-image-downloader")
+        self.assertEqual(_normalize_package_name("a-_.b"), "a-b")
+        self.assertEqual(_normalize_package_name("ABC"), "abc")
+        self.assertEqual(_normalize_package_name("already-normal"), "already-normal")
+
+    def test_uv_lock_project_version_reads_project_entry(self):
+        """uv.lock 裡專案那一筆（source 為 virtual）的版號能取出來，同一份清單裡的其他套件不影響結果。"""
+        lock = {
+            "version": 1,
+            "package": [
+                {"name": "anyio", "version": "4.16.0", "source": {"registry": "https://pypi.org/simple"}},
+                {
+                    "name": "naver-blog-image-downloader-lambda",
+                    "version": "2.0.1",
+                    "source": {"virtual": "."},
+                    "dependencies": [{"name": "anyio"}],
+                },
+                {"name": "zipp", "version": "3.0.0", "source": {"registry": "https://pypi.org/simple"}},
+            ],
+        }
+        self.assertEqual(_uv_lock_project_version(lock, "naver-blog-image-downloader-lambda"), "2.0.1")
+
+    def test_uv_lock_project_version_matches_name_after_normalization(self):
+        """專案名稱的大小寫或 -、_、. 寫法和 uv.lock 不同時，仍要找得到同一個專案。"""
+        lock = self._lock_of(("naver-blog-image-downloader-lambda", "2.0.1"))
+        for project_name in ("Naver_Blog.Image_Downloader.Lambda", "NAVER-BLOG-IMAGE-DOWNLOADER-LAMBDA"):
+            with self.subTest(project_name=project_name):
+                self.assertEqual(_uv_lock_project_version(lock, project_name), "2.0.1")
+        self.assertEqual(_uv_lock_project_version(self._lock_of(("My_Project", "1.0.0")), "my-project"), "1.0.0")
+
+    def test_uv_lock_project_version_differs_from_project_version(self):
+        """uv.lock 記錄的版號和 pyproject.toml 的 project.version 不同時，兩邊取出的版號不相等，比對會失敗。"""
+        lock_version = _uv_lock_project_version(self._lock_of(("demo", "2.0.1")), "demo")
+        self.assertEqual(lock_version, "2.0.1")
+        self.assertNotEqual(lock_version, "2.0.2")
+
+    def test_uv_lock_project_version_requires_exactly_one_entry(self):
+        """uv.lock 裡找不到專案、名稱只有開頭相同，或重複出現（含正規化後同名）時，都要丟出 ValueError，並說明 uv.lock 的問題。"""
+        for lock, project_name in (
+            (self._lock_of(), "demo"),
+            (self._lock_of(("anyio", "4.16.0")), "demo"),
+            (self._lock_of(("demo-extra", "1.0.0"), ("pre-demo", "1.0.0"), ("dem", "1.0.0")), "demo"),
+            (self._lock_of(("demo", "1.0.0"), ("demo", "1.0.0")), "demo"),
+            (self._lock_of(("demo", "1.0.0"), ("Demo", "1.0.1")), "demo"),
+            (self._lock_of(("my_demo", "1.0.0"), ("my.demo", "1.0.0")), "my-demo"),
+        ):
+            with self.subTest(lock=lock, project_name=project_name):
+                with self.assertRaises(ValueError) as context:
+                    _uv_lock_project_version(lock, project_name)
+                self.assertIn("uv.lock", str(context.exception))
+
+    def test_uv_lock_project_version_requires_package_list(self):
+        """uv.lock 沒有 [[package]] 清單、清單格式不對，或整份內容不是字典時，都要丟出 ValueError。"""
+        for lock in ({}, {"version": 1}, {"package": "demo"}, {"package": {"name": "demo"}}, None, []):
+            with self.subTest(lock=lock):
+                with self.assertRaises(ValueError) as context:
+                    _uv_lock_project_version(lock, "demo")
+                self.assertIn("uv.lock", str(context.exception))
+
+    def test_uv_lock_project_version_requires_string_version(self):
+        """專案那一筆沒有 version（例如版號是動態的）或 version 不是字串時，要丟出 ValueError，不能當成沒事。"""
+        for package in ({"name": "demo"}, {"name": "demo", "version": 2}, {"name": "demo", "version": None}):
+            with self.subTest(package=package):
+                with self.assertRaises(ValueError) as context:
+                    _uv_lock_project_version({"package": [package]}, "demo")
+                self.assertIn("uv.lock", str(context.exception))
+
+    def test_uv_lock_project_version_ignores_other_packages_with_same_version(self):
+        """其他套件剛好和專案同版號時不會被誤認：專案版號不同時要取到專案自己的，專案不在清單裡時要丟出 ValueError。"""
+        lock = self._lock_of(("anyio", "2.0.1"), ("demo", "2.0.2"), ("zipp", "2.0.1"))
+        self.assertEqual(_uv_lock_project_version(lock, "demo"), "2.0.2")
+        with self.assertRaises(ValueError):
+            _uv_lock_project_version(self._lock_of(("anyio", "2.0.1"), ("zipp", "2.0.1")), "demo")
+
+    def test_uv_lock_version_reason_explains_how_to_fix(self):
+        """uv.lock 版號不一致的說明要寫出怎麼修：用 uv version --bump 改版號，手動改了就執行 uv lock，也提到 CI 的 uv sync --locked。"""
+        self.assertIn("uv version --bump patch", UV_LOCK_VERSION_REASON)
+        self.assertIn("minor、major", UV_LOCK_VERSION_REASON)
+        self.assertIn("uv lock", UV_LOCK_VERSION_REASON)
+        self.assertIn("uv sync --locked", UV_LOCK_VERSION_REASON)
+
     def test_ruff_unsafe_fixes_is_off_by_default(self):
         """沒設定 unsafe-fixes、設成 false，或另外設了 extend-safe-fixes 時都算沒打開，檢查會通過。"""
         for pyproject in (
@@ -848,14 +1049,46 @@ class BuildConfigParsingTest(unittest.TestCase):
             self.assertEqual(_find_extra_ruff_configs(root), [])
 
     def test_find_extra_ruff_configs_skips_non_source_dirs(self):
-        """虛擬環境、快取、git 資料與名稱以 . 開頭的資料夾不屬於專案原始碼，裡面的設定檔不算。"""
-        for dir_name in (".venv", ".ruff_cache", "__pycache__", ".git", ".pytest_cache", ".hidden"):
+        """Ruff 預設就會排除的資料夾（虛擬環境、各種快取、git 資料、node_modules）與 __pycache__ 不算專案原始碼，裡面的設定檔不算。"""
+        for dir_name in (
+            ".venv",
+            ".ruff_cache",
+            "__pycache__",
+            ".git",
+            "node_modules",
+            ".mypy_cache",
+            ".pytest_cache",
+            ".vscode",
+            "site-packages",
+        ):
             with self.subTest(dir_name=dir_name), tempfile.TemporaryDirectory() as directory:
                 root = pathlib.Path(directory)
                 self._write_file(root, f"{dir_name}/ruff.toml", "line-length = 100\n")
                 self._write_file(root, f"{dir_name}/lib/.ruff.toml", "line-length = 100\n")
                 self._write_file(root, f"{dir_name}/pyproject.toml", "[tool.ruff]\nline-length = 100\n")
                 self.assertEqual(_find_extra_ruff_configs(root), [])
+
+    def test_find_extra_ruff_configs_finds_hidden_dirs_not_excluded_by_ruff(self):
+        """名稱以 . 開頭、但不在 Ruff 預設排除清單內的資料夾，Ruff 照樣會處理，裡面的設定檔都要被找出來。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            self._write_file(root, ".hidden/ruff.toml", "line-length = 100\n")
+            self._write_file(root, ".scripts/.ruff.toml", "unsafe-fixes = true\n")
+            self._write_file(root, ".idea/ruff.toml", "line-length = 100\n")
+            self._write_file(root, ".config/pyproject.toml", "[tool.ruff]\nline-length = 100\n")
+            self.assertEqual(
+                _find_extra_ruff_configs(root),
+                [".config/pyproject.toml", ".hidden/ruff.toml", ".idea/ruff.toml", ".scripts/.ruff.toml"],
+            )
+
+    def test_is_non_source_dir_only_matches_listed_names(self):
+        """只有清單內的名稱算不屬於原始碼；名稱以 . 開頭但不在清單內的資料夾，與名稱只是相近的資料夾都不算。"""
+        for name in (".venv", ".git", ".ruff_cache", "__pycache__", "node_modules", "dist", "venv"):
+            with self.subTest(name=name):
+                self.assertTrue(_is_non_source_dir(name))
+        for name in (".hidden", ".scripts", ".idea", ".github", "src", "tests", "build", ".venv2", "my.venv"):
+            with self.subTest(name=name):
+                self.assertFalse(_is_non_source_dir(name))
 
     def test_find_extra_ruff_configs_skips_non_source_dirs_at_any_depth(self):
         """在更深的子資料夾裡的 .venv 一樣要略過，但同一層旁邊的一般資料夾仍然要檢查。"""

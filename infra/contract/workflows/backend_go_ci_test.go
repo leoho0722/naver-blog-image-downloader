@@ -27,6 +27,9 @@ const (
 	// backendGoCIFormatFailureClause 是 format job 最後一個「不會自動修正時失敗」的步驟，if 必須有的「gofmt 檢查有問題」條件：
 	// gofmt 檢查的步驟 (id 是 gofmt_check，設了 continue-on-error) 失敗時只留下 outcome。
 	backendGoCIFormatFailureClause = "steps.gofmt_check.outcome == 'failure'"
+	// backendGoCIFormatOutputName 是 format job 宣告、交給 format-autofix 判斷要不要自動修正的輸出名稱：gofmt 檢查有沒有失敗。
+	// format-autofix 的 if 以 needs.format.outputs.format_failed 讀它；輸出若改名而 if 沒跟著改，format-autofix 會永遠被略過。
+	backendGoCIFormatOutputName = "format_failed"
 	// backendGoCITestJob 是 Backend Go CI 只執行 go vet 與測試的 job 名稱，不再檢查 gofmt (改由 format job 檢查)，不寫入。
 	backendGoCITestJob = "test"
 	// backendGoCIFormatAutofixJob 是 Backend Go CI 在 PR 上以 gofmt -w 自動修正並推回 PR 分支的 job 名稱，也是整份 workflow 唯一可寫入的 job。
@@ -305,6 +308,15 @@ func TestBackendGoCIFormatJob(t *testing.T) {
 	requireAutofixFallback(t, workflow, backendGoCIFormatJob, backendGoCIFormatFailureClause)
 }
 
+// TestBackendGoCIFormatAutofixUsesFormatOutput 確認 format-autofix 的 if 接得上 format job 的輸出：
+// if 以 && 切開後有剛好一段 needs.format.outputs.format_failed == 'true'，而且 format_failed 是 format job 的 outputs 實際宣告的名稱。
+// 輸出若改名而 if 沒跟著改，needs.format.outputs.<不存在的名稱> 會是空字串，format-autofix 永遠被略過，其他測試卻都通過。
+// format job 本身的輸出與步驟由 TestBackendGoCIFormatJob 檢查，這裡不重複。
+func TestBackendGoCIFormatAutofixUsesFormatOutput(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requireNeedsOutputCondition(t, workflow, backendGoCIFormatAutofixJob, backendGoCIFormatJob, backendGoCIFormatOutputName)
+}
+
 // TestBackendGoCIFormatAutofixNeedsFormat 確認 format-autofix 剛好只依賴 format：
 // 不依賴 test，所以 go vet 或測試失敗時，gofmt 的問題仍會被自動修正，不必等到測試修好才處理格式。
 func TestBackendGoCIFormatAutofixNeedsFormat(t *testing.T) {
@@ -313,6 +325,18 @@ func TestBackendGoCIFormatAutofixNeedsFormat(t *testing.T) {
 	if needs := jobNeeds(t, job, backendGoCIFormatAutofixJob); !slices.Equal(needs, []string{backendGoCIFormatJob}) {
 		t.Errorf("job %s 的 needs 必須剛好是 [%s] (不依賴 test，測試失敗時仍要修正格式)，實際是 %q", backendGoCIFormatAutofixJob, backendGoCIFormatJob, needs)
 	}
+}
+
+// TestBackendGoCIFormatAutofixPushesAfterVerification 確認 format-autofix 先確認、通過才推送：
+// 含 git push 的步驟排在執行 gofmt -l (只列出格式不符的檔案，不帶 -w，見 gofmtPushVerifications) 的步驟之後，
+// 這個確認步驟沒有 continue-on-error 與 if，推送步驟沒有 if 與 continue-on-error。
+// 以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再確認失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 沒有任何檢查，容易被忽略、甚至被合併；
+// 確認失敗時推送也不能執行 (確認不能 continue-on-error，推送不能用 always() 或 failure() 之類的 if)；
+// 推送本身也不能 continue-on-error，否則推送失敗會被當成成功，job 顯示通過，修正卻沒有推回 PR 分支；
+// 另外確認步驟必須有 exit 加上固定的非 0 整數 (例如 exit 1)：gofmt -l 列出不符的檔案時結束碼也是 0，只靠 exit 1 才會讓確認失敗的步驟失敗、擋下後面的推送。
+func TestBackendGoCIFormatAutofixPushesAfterVerification(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requirePushAfterVerification(t, workflow, backendGoCIFormatAutofixJob, gofmtPushVerifications)
 }
 
 // TestBackendGoCITestJobSkipsGofmt 確認 test job 只執行 go vet 與測試，不再檢查 gofmt (改由 format job 檢查)：

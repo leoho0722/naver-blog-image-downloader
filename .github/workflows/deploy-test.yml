@@ -9,7 +9,7 @@ name: Deploy Test
 #
 # 拆成兩個 job，權限逐層縮小：
 # - build：只讀取 repo 內容、建置映像，沒有任何 AWS 權限。輸入的 commit 只被 checkout 到獨立資料夾，
-#   只用來 docker build（pip 與 go 的安裝都在 Docker 建置容器內執行），不執行它裡面的任何本地 action 或腳本。
+#   只用來 docker build（uv 與 go 的安裝都在 Docker 建置容器內執行），不執行它裡面的任何本地 action 或腳本。
 # - deploy：唯一能申請 OIDC token 的 job。只載入 build 建好的映像、推送到測試 ECR、更新三個測試 stack，
 #   不安裝任何套件，也不執行輸入 commit 裡的腳本（checkout main 只為了取得模板與參數檔）。
 #

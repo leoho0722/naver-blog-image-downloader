@@ -173,25 +173,29 @@ jobs:
           go-version-file: apps/backend-go/go.mod
           cache: false
 
-      # git add 只加入 apps/backend-go 底下的變更；沒有變更就不 commit
-      - name: Auto-fix gofmt and push
-        run: |
-          gofmt -w .
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A -- .
-          git diff --cached --quiet || git commit -m "style: 自動修正程式碼風格 (gofmt)"
-          git push
+      # gofmt -w 直接改寫格式不符的檔案；檔案有語法錯誤時以非零結束，後面的步驟都不會執行
+      - name: Auto-fix gofmt
+        run: gofmt -w .
 
-      # 修正後再檢查一次，確認沒有剩餘的格式問題
+      # 推回之前先確認：以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，確認要擋在推送之前才有意義，順序和 Backend CI 的 lint-autofix 相同。
+      # 仍有不符時讓 job 失敗，下一步不會執行，不會推回任何 commit
       - name: Verify no remaining gofmt issues
         run: |
           unformatted="$(gofmt -l .)"
           if [ -n "$unformatted" ]; then
             echo "$unformatted"
-            echo "::error::自動修正後仍有 Go 檔案的格式不符合 gofmt，請在本機檢查"
+            echo "::error::自動修正後仍有 Go 檔案的格式不符合 gofmt，這次不推回任何修正；請在本機的 apps/backend-go 執行 gofmt -w . 後再推送"
             exit 1
           fi
+
+      # 確認通過才推回；git add 只加入 apps/backend-go 底下的變更，沒有變更就不 commit
+      - name: Commit and push fixes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A -- .
+          git diff --cached --quiet || git commit -m "style: 自動修正程式碼風格 (gofmt)"
+          git push
 
   aiparser-contract:
     name: AI Parser Contract Tests

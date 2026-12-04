@@ -195,7 +195,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 ## CI/CD（GitHub Actions）
 
 - **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）、四份對應的參數檔與 `infra/contract/shared/**` 有變動時觸發，包含五個 job；同一個 PR 有新的推送時會取消還在執行的舊 run，`push` 到 `main` 與手動執行的 run 各自獨立、不會被取消：
-  - `lint`：唯讀的 Ruff lint + format 檢查（以 uv 安裝 `uv.lock` 鎖定版本的 ruff，checkout 不保存憑證）。檢查的是 PR 分支最新的 commit；不會自動修正的情況（`push`、手動執行、來自 fork 的 PR）有問題就直接 fail。
+  - `lint`：唯讀的 Ruff lint + format 檢查（以 uv 安裝 `uv.lock` 鎖定版本的 ruff，checkout 不保存憑證）。檢查的是 PR 分支最新的 commit；不會自動修正的情況（`push`、手動執行、來自 fork 的 PR）有問題就直接 fail。來自本 repo 的 PR 上有問題時這個 job 維持通過，改由 `lint-autofix` 修正並回報結果；設定分支保護的必要檢查時，兩個修正 job 也要列入，見 [`infra/README.md`](../../infra/README.md) 的「workflow 一覽」。
   - `lint-autofix`：只在來自本 repo 的 PR 上、`lint` 發現問題時執行（fork 的 PR 拿到的是唯讀 token，修正推不回 fork），是唯一可寫入的 job；只套用 Ruff 的安全修正（`ruff check --fix`，不帶 `--unsafe-fixes`）與 `ruff format`，修正後先檢查，通過才把變更 commit 回 PR branch；仍有問題就不推回任何修正、讓 PR 失敗，由人在本機處理（以自動修正推回的 commit 不會再觸發 CI，先檢查才能讓失敗結果留在 PR 最新的 commit 上）。和 Backend Go CI 的 `format-autofix` 排隊執行（共用同一個 concurrency group），兩邊同時有問題時不會互相讓推送被拒。
   - `test`：以 `uv sync --locked` 安裝 `uv.lock` 鎖定的依賴後執行 Python 單元測試；`uv.lock` 與 `pyproject.toml` 不一致時直接失敗。
   - `templates`：對兩份共用模板執行 `cfn-lint`，並執行 `infra/contract` 的 `shared` 一致性測試，作為部署到正式環境前的關卡。
@@ -209,7 +209,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 - **區域**（`ap-northeast-1`）由 `backend-cd.yml` 以輸入 `aws_region` 傳給可重複使用的 workflow，不再讀 `production` environment 的變數 `AWS_REGION`（呼叫端的 job 不能使用 environment，讀不到它）。
 - **帳號 ID** `AWS_ACCOUNT_ID` 只存在 `production` environment 的 secret，兩個呼叫端（`backend-cd.yml` 與 `backend-go-cd.yml`）都以同名運算式指名傳入（依 GitHub 文件，呼叫端仍須傳入 secret，即使它只存在 environment 也可以指名傳入）；被呼叫的 workflow 裡宣告 `environment: production` 的 `deploy` job 拿到的是 environment 的值，並在取得 AWS 憑證前檢查它是 12 位數字。沒傳入時 secret 會解析為空字串而不報錯，所以可重複使用的 workflow 把它宣告為 `required: true`（只檢查呼叫端有沒有傳入，不檢查值）。呼叫端另以指名的方式傳入 Release Notes 用的三個 `LKAI_*` 金鑰，不使用 `secrets: inherit`。
 
-**發版流程**：修改 `apps/backend/pyproject.toml` 的 `project.version` → 經 PR merge 到 main → Backend CI 綠 → Backend CD 自動部署並建立 `backend-v<version>` release。程式、共用模板或參數檔有變動都要 bump 版號，沒有 bump 時 Backend CD 在 build job 失敗、不部署。
+**發版流程**：在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），它會同時修改 `pyproject.toml` 的 `project.version` 與 `uv.lock` 裡記錄的專案版號（只改 `pyproject.toml` 的話，CI 的 `uv sync --locked` 會失敗；手動改了就接著執行 `uv lock`）→ 經 PR merge 到 main → Backend CI 綠 → Backend CD 自動部署並建立 `backend-v<version>` release。程式、共用模板或參數檔有變動都要 bump 版號，沒有 bump 時 Backend CD 在 build job 失敗、不部署。
 
 ## Lambda 函式設定
 

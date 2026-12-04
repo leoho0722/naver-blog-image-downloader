@@ -42,6 +42,20 @@ const backendCISetupUVCacheKey = "enable-cache"
 // Ruff 的 lint 檢查或 format 檢查任何一個失敗 (這兩個步驟都設了 continue-on-error，失敗時只留下 outcome)。
 const backendCILintFailureClause = "(steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure')"
 
+// backendCILintOutputName 是 lint job 宣告、交給 lint-autofix 判斷要不要自動修正的輸出名稱：Ruff 檢查有沒有問題。
+// lint-autofix 的 if 以 needs.lint.outputs.issues_found 讀它；輸出若改名而 if 沒跟著改，lint-autofix 會永遠被略過。
+const backendCILintOutputName = "issues_found"
+
+// backendCILintOutputExpression 是 lint job 的 outputs.issues_found 必須有的內容 (多餘的空白與換行壓成一個空格之後比對)：
+// Ruff 的 lint 檢查或 format 檢查任何一個失敗 (這兩個步驟都設了 continue-on-error，失敗時只留下 outcome)。
+const backendCILintOutputExpression = "${{ steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure' }}"
+
+// backendCILintCheckStepID 是 lint job 執行 ruff check (只檢查) 的步驟 id，設了 continue-on-error，輸出與最後的失敗步驟靠它的 outcome 判斷。
+const backendCILintCheckStepID = "lint_check"
+
+// backendCIFormatCheckStepID 是 lint job 執行 ruff format --check 的步驟 id，設了 continue-on-error，輸出與最後的失敗步驟靠它的 outcome 判斷。
+const backendCIFormatCheckStepID = "format_check"
+
 // backendCIPushPaths 是 Backend CI 的 push 觸發路徑，必須剛好是這份清單：
 // push 到 main 之後 Backend CD 會接著執行，而 CD 在版號沒有 bump 時一定失敗，
 // 所以只保留「會影響正式部署」的檔案：後端程式、兩份共用模板、兩個正式參數檔與 workflow 本身。
@@ -336,6 +350,43 @@ func TestBackendCILintChecksPullRequestHead(t *testing.T) {
 	requireAutofixFallback(t, workflow, backendCILintJob, backendCILintFailureClause)
 }
 
+// TestBackendCILintJob 確認 lint job 的輸出與步驟，以及 lint-autofix 的 if 接得上它的輸出：
+// outputs.issues_found 是 ${{ steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure' }}；
+// lint_check 與 format_check 兩個步驟都存在、都設 continue-on-error: true (有問題時先不讓 job 失敗，是否失敗由輸出與最後一步決定)，
+// 分別執行只檢查的 ruff check 與 ruff format --check；
+// lint-autofix 依賴 lint，而且它的 if 有剛好一段 needs.lint.outputs.issues_found == 'true'：
+// 輸出若改名而 if 沒跟著改，needs.lint.outputs.<不存在的名稱> 會是空字串，lint-autofix 永遠被略過，其他測試卻都通過。
+func TestBackendCILintJob(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	job := mustJob(t, workflow, backendCILintJob)
+
+	outputs, _ := textAt(job, "outputs", backendCILintOutputName)
+	if normalized := strings.Join(strings.Fields(outputs), " "); normalized != backendCILintOutputExpression {
+		t.Errorf("job %s 的 outputs.%s 必須是 %s，實際是 %q", backendCILintJob, backendCILintOutputName, backendCILintOutputExpression, redactDigits(normalized))
+	}
+
+	steps := jobSteps(t, job, backendCILintJob)
+	// requireCheckStep 確認 id 是 id 的步驟存在、設 continue-on-error: true，而且執行 matches 認得的檢查指令 (description 說明是哪一種檢查，只用在失敗訊息)
+	requireCheckStep := func(id string, matches func(command []string) bool, description string) {
+		t.Helper()
+		check, ok := findStep(steps, func(step stepView) bool { return step.ID == id })
+		switch {
+		case !ok:
+			t.Errorf("job %s 必須有 id 是 %s 的步驟，outputs.%s 與最後的失敗步驟都靠它的結果判斷", backendCILintJob, id, backendCILintOutputName)
+			return
+		case check.ContinueOnError != "true":
+			t.Errorf("job %s 的 %s 步驟必須設 continue-on-error: true (有問題時先不讓 job 失敗，是否失敗由 outputs 與最後一步決定)，實際是 %q", backendCILintJob, id, redactDigits(check.ContinueOnError))
+		}
+		if !slices.ContainsFunc(shellCommands(check.Run), matches) {
+			t.Errorf("job %s 的 %s 步驟必須執行 %s，實際的 run 是 %q", backendCILintJob, id, description, redactDigits(check.Run))
+		}
+	}
+	requireCheckStep(backendCILintCheckStepID, isRuffLintCheck, "ruff check (只檢查：不帶 --fix 與 --exit-zero)")
+	requireCheckStep(backendCIFormatCheckStepID, isRuffFormatCheck, "ruff format --check")
+
+	requireNeedsOutputCondition(t, workflow, backendCILintAutofixJob, backendCILintJob, backendCILintOutputName)
+}
+
 // TestBackendCICheckoutsDropCredentials 確認 lint、test、image 三個 job 都至少有一個 checkout，而且每個 checkout 都設 persist-credentials: false；
 // 這三個 job 會安裝並執行第三方工具 (Ruff、uv 與 Python 套件、docker build)，不能讓它們讀到 token。
 // lint-autofix 要用保留的憑證把修正 commit 推回 PR 分支，所以不在這裡檢查。
@@ -366,12 +417,14 @@ func TestBackendCIImageBuildOnly(t *testing.T) {
 }
 
 // TestBackendCILintAutofixPushesAfterVerification 確認 lint-autofix 先檢查、通過才推送：
-// 含 git push 的步驟排在執行 ruff check 與 ruff format --check 的步驟之後，這些檢查步驟沒有 continue-on-error 與 if，推送步驟沒有 if。
+// 含 git push 的步驟排在執行 ruff check 與 ruff format --check (ruffPushVerifications) 的步驟之後，這些檢查步驟沒有 continue-on-error 與 if，推送步驟沒有 if 與 continue-on-error。
 // 以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再檢查失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 沒有任何檢查，容易被忽略、甚至被合併；
-// 檢查失敗時推送也不能執行 (檢查不能 continue-on-error，推送不能用 always() 或 failure() 之類的 if)。
+// 檢查失敗時推送也不能執行 (檢查不能 continue-on-error，推送不能用 always() 或 failure() 之類的 if)；
+// 推送本身也不能 continue-on-error，否則推送失敗會被當成成功，job 顯示通過，修正卻沒有推回 PR 分支；
+// 另外確認步驟必須有 exit 加上固定的非 0 整數 (例如 exit 1)：Ruff 的結束碼被 || status=1 收下，只靠 exit 1 才會讓確認失敗的步驟失敗、擋下後面的推送。
 func TestBackendCILintAutofixPushesAfterVerification(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
-	requirePushAfterVerification(t, workflow, backendCILintAutofixJob)
+	requirePushAfterVerification(t, workflow, backendCILintAutofixJob, ruffPushVerifications)
 }
 
 // TestBackendCINoUnsafeFixes 確認整份 Backend CI 沒有任何步驟的指令帶 --unsafe-fixes (含 --unsafe-fixes=true 之類的寫法)：

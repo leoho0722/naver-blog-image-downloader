@@ -12,12 +12,15 @@
 - Backend CI 的 lint 拆成兩個 job：唯讀的檢查 job（不保留憑證）與只在 PR 上、格式或 lint 不符時才執行的自動修正 job（唯一可寫入）；自動修正只套用安全的修正，修完先在同一個 job 內再檢查一次，通過才推回；仍有問題就不推回任何 commit、讓 PR 最新的 commit 顯示失敗（以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，先推回再失敗會讓失敗結果掛在舊的 commit 上）；不安全的修正也不能從 Ruff 的設定檔打開；自動修正只在來自本 repo 的 PR 上執行，PR 以外（push 到 main、手動執行）與來自 fork 的 PR 有問題就直接讓檢查 job 失敗；檢查 job 檢查的是 PR 分支最新的 commit（fork 的 PR 從 fork 取得）。
 - Backend CI 的測試改用 uv：以 `uv sync --locked` 安裝鎖定的依賴，Python 版本取自 `.python-version`。
 - Backend CI 三處 `astral-sh/setup-uv` 改以完整 commit SHA 固定（`36300bab3f61b84e19f32b6bd26b7897f3c7e951`，即 v10.4.2）：`lint-autofix` 可寫入、checkout 時保留了推送用的 token，第三方 action 的 tag 可以被移動，上游被入侵時能讀到 token；SHA 不會被移動。
-- Backend Go CI 的 gofmt 比照同樣的兩段式：檢查拆成獨立的唯讀 job（`format`）並輸出結果，PR 上由另一個 job 執行 `gofmt -w` 並推回，不必等 vet 與測試通過；原本的 `test` job 只做 go vet 與測試，並明確宣告唯讀權限；PR 以外與來自 fork 的 PR 直接失敗。
+- Backend Go CI 的 gofmt 比照同樣的兩段式：檢查拆成獨立的唯讀 job（`format`）並輸出結果，PR 上由另一個 job 執行 `gofmt -w`、確認沒有剩餘後才推回（順序和 Ruff 的修正 job 相同），不必等 vet 與測試通過；原本的 `test` job 只做 go vet 與測試，並明確宣告唯讀權限；PR 以外與來自 fork 的 PR 直接失敗。
 - 兩個後端的 CI 加上 workflow 層級的 concurrency：同一個 PR 有新的推送時取消還在執行的舊 run；push 到 main 與手動執行的 run 各自獨立，不會被取消或取代（Backend CD 只接在成功的 Backend CI 之後）。
 - 兩個修正 job（`lint-autofix` 與 `format-autofix`）分屬兩個 workflow、卻推到同一個 PR 分支，同一個 commit 的 Python 與 Go 都有格式問題時，後推的那個會被拒絕（6.3 驗收時實際發生）；兩個修正 job 改為共用同一個以 PR 編號命名的 job 層級 concurrency group 排隊執行，後執行的那個等前一個推完才 checkout，不必 rebase。
 - 兩個後端的 CI 都新增建置映像的 job：以和 Backend CD 相同的旗標（關閉 provenance 與 SBOM、指定 linux/amd64）建置，只建置、不推送，沒有任何 AWS 權限；兩個 job 的顯示名稱不同（`Build Python Image (no push)`、`Build Go Image (no push)`），之後要設成分支保護的必要檢查時才分得開。
 - `infra/contract/workflows` 補上新 job 的一致性測試：權限、checkout 憑證、只在本 repo 的 PR 執行的條件、檢查 job 的 checkout 與失敗條件、Go 的 `format` job、concurrency、建置旗標與不推送、Ruff 修正 job 檢查通過才推送、不帶 `--unsafe-fixes`、可寫入的修正 job 關閉快取、可寫入 job 裡非 GitHub 官方的 action 以 SHA 固定；`apps/backend/tests/test_build_config.py` 另外看守 Ruff 設定沒有打開不安全的修正。
 - 更新提到 `requirements.txt`、pip 或這兩個 CI 的文件：`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md`、`apps/backend/CLAUDE.md`、`infra/README.md`。
+- 後端改版號要一併更新 `uv.lock`：`uv.lock` 記錄了專案本身的版號，只改 `pyproject.toml` 的版號會讓 CI 的 `uv sync --locked` 失敗（已實測）；文件改寫成以 `uv version --bump patch` 改版號（或改完執行 `uv lock`），`test_build_config.py` 也看守兩邊的版號相同，本機就能看到清楚的錯誤訊息。
+- 文件補上分支保護的必要檢查說明：本 repo 的 PR 上修不掉的問題只會讓修正 job 失敗、檢查 job 維持通過，設定必要檢查時兩個修正 job 也要列入。
+- 同步更新因這個 change 而過時的文件：根目錄 `README.md` 技術棧的 Python 版本、`.github/workflows/deploy-test.yml` 提到 pip 的註解、`.archify` 的 GitHub Workflows 圖（Backend CI 與 Backend Go CI 的節點與說明卡）。
 - `apps/backend/pyproject.toml` 版號從 2.0.0 bump 到 2.0.1（patch）：映像的基底與安裝方式改變，而且 Backend CI 的 push 會接著觸發 Backend CD，沒有 bump 會失敗。
 
 ## Non-Goals (optional)
@@ -61,6 +64,10 @@
     - `apps/backend/docs/README_en-US.md`
     - `apps/backend/CLAUDE.md`
     - `infra/README.md`
+    - `README.md`
+    - `CLAUDE.md`
+    - `.github/workflows/deploy-test.yml`（只改註解）
+    - `.archify/workflow-naver-github-workflows-20261204-075349/naver-github-workflows.html`
   - Removed:
     - `apps/backend/requirements.txt`
 - Compatibility: no capability-level observable behavior changes。合併後 Backend CD 會以新的基底映像與 `uv.lock` 建出的映像部署正式環境：Playwright 從 1.55.0 升到 1.65.3（Chromium 跟著更新）、Python 從 3.10 升到 3.12、其他依賴從「建置當下的最新版」變成鎖定版本；三個 enum 改為 `StrEnum` 後，API 回應與 S3 裡的狀態字串、debug log 的輸出都和目前正式環境相同。合併前要先以 Deploy Test 在測試環境用多篇真實文章驗收擷取結果；Go 映像內容不變，Backend Go CD 會因版號未 bump 而略過。
