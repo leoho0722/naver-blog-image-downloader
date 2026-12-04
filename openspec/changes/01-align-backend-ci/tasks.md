@@ -49,7 +49,7 @@
 - [x] 6.1 [after: 5.2] 使用者以 Deploy Test 把這個分支部署到測試環境，再以本機 Web 預覽，用至少三篇不同的真實文章（包含照片多的長文與較舊的文章）跑一般擷取，並對同樣的文章在正式網站（仍是升級前的 Playwright 1.55.0 與 Python 3.10）各跑一次；verification：每篇在測試環境找到的照片數量都和正式網站一致，且打包下載成功。
 - [x] 6.2 [after: 5.2] 使用者在 PR 的檢查結果確認新結構：Backend CI 的 `lint`、`test`、`templates`、`image` 通過、`lint-autofix` 因沒有問題而略過；Backend Go CI 的 `format`、`test`、`aiparser-contract`、`image` 通過、`format-autofix` 略過；verification：PR 的 Checks 頁面。
 - [x] 6.3 [after: 6.2, 5.3] 使用者在這個 change 的 PR 上推一個 Python 與 Go 都故意格式不符的 commit：`lint-autofix` 與 `format-autofix` 各推回一個修正 commit，且兩個修正 job 第一次執行就都成功、不必重新執行；修正後的程式碼與原本一致，不必另外移除。以 GITHUB_TOKEN 推回的 commit 不會再觸發 CI，驗收後再推一個 commit 讓最新的 commit 有檢查結果；verification：PR 上出現兩個由 github-actions 推回的修正 commit。
-- [ ] 6.4 [after: 5.4] 在這個 change 的 PR 上驗收 2.6：先推一個同時有能安全修正（import 順序 I001）與修不掉（沒有使用的區域變數 F841，它的修正屬於不安全的修正）的 Python 問題的 commit，`lint-autofix` 失敗、沒有推回任何 commit，失敗結果在 PR 最新的 commit 上；再推一個只拿掉 F841 的 commit，`lint-autofix` 推回一個修正 commit 並成功，修正後的程式碼與驗收前一致；之後再推一個 commit 讓最新的 commit 有檢查結果，檢查清單出現 `Build Python Image (no push)` 與 `Build Go Image (no push)`；verification：PR 上的 run 紀錄與 commit 清單。
+- [x] 6.4 [after: 5.4] 在這個 change 的 PR 上驗收 2.6：先推一個同時有能安全修正（import 順序 I001）與修不掉（沒有使用的區域變數 F841，它的修正屬於不安全的修正）的 Python 問題的 commit，`lint-autofix` 失敗、沒有推回任何 commit，失敗結果在 PR 最新的 commit 上；再推一個只拿掉 F841 的 commit，`lint-autofix` 推回一個修正 commit 並成功，修正後的程式碼與驗收前一致；之後再推一個 commit 讓最新的 commit 有檢查結果，檢查清單出現 `Build Python Image (no push)` 與 `Build Go Image (no push)`；verification：PR 上的 run 紀錄與 commit 清單。
 
 ### 實作中的更新（2026-12-04）
 
@@ -78,4 +78,4 @@
 - spectra-review 指出兩個 `image` job 的顯示名稱相同，之後無法分別設成必要檢查：新增 2.7、3.8 改名。
 - spectra-verify 建議看守「不帶 `--unsafe-fixes`」與「可寫入的修正 job 關閉快取」兩項 design 決策，並讓 Backend Go CI 的 `test` job 明確宣告權限：新增 3.8、3.9。查 Ruff 文件時發現不安全的修正也能從 `[tool.ruff]` 的 `unsafe-fixes = true` 打開，只看守 workflow 的旗標不夠，新增 1.7。實作 1.7 時實測發現 `[tool.ruff]` 的 `extend` 引入的設定檔也能打開 `unsafe-fixes`，依 design「沒有另外的 Ruff 設定檔」的說法一併禁止 `extend`；子資料夾的 `ruff.toml`、`.ruff.toml` 與含 `[tool.ruff]` 的 `pyproject.toml` 也會被找出來。
 - 使用者決定以上全部在這個 PR 處理，6.4 改在 PR 上實際驗收新的順序；版號不再 bump（`apps/backend/pyproject.toml` 已是 2.0.1，`apps/backend-go/VERSION` 依 Non-Goals 不 bump）。
-
+- 6.4 驗收通過（實測）：1.7～5.4 完成並推送 `c8ed0f6`（全部檢查通過，檢查清單出現 `Build Python Image (no push)` 與 `Build Go Image (no push)`）。第一步推送 `02219c6`（`data_models.py` 對調兩行 import 造成 I001，`router.py` 加上沒有使用的區域變數造成 F841）：Backend CI（run 47377897066）的 `lint-autofix` 在「Verify no remaining Ruff issues」失敗，log 只剩 F841 並顯示「這次不推回任何修正」的提示，遠端分支仍是 `02219c6`，失敗結果在 PR 最新的 commit 上。第二步推送只拿掉 F841 的 `04f28c6`：Backend CI（run 47378201459）第一次執行就成功，`lint-autofix` 推回 `c5f8aee`，`apps` 底下的程式碼和 `c8ed0f6` 完全一致。最新的 commit 由本次勾選 6.4 的 commit 取得檢查結果。
