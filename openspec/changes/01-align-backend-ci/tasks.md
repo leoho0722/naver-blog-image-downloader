@@ -47,7 +47,7 @@
 - [x] 4.5 [after: 3.11] 文件補上分支保護與 Go 修正順序：`infra/README.md` 的 workflow 一覽之後加一段「設定分支保護的必要檢查」說明（本 repo 的 PR 上修不掉的問題只讓修正 job 失敗、檢查 job 維持通過，所以 `Auto-fix Ruff (PR only)` 與 `Auto-fix gofmt (PR only)` 也要列入；修正 job 沒有問題時顯示為略過，GitHub 把略過的 job 當成成功），Backend Go CI 那一列改成「修正後先確認、通過才推回」；三份後端 README 的 `lint` 說明各補一句「本 repo 的 PR 上有問題時這個 job 維持通過，改由 `lint-autofix` 回報，設定必要檢查見 `infra/README.md`」；verification：agent 內容審查，三份 README 說法一致，`infra/README.md` 表格每列欄位數不變。
 - [x] 4.6 [after: 1.9] 文件寫明改後端版號要一併更新 `uv.lock`：`apps/backend/CLAUDE.md`、三份後端 README 的發版流程、`infra/README.md` 的版號說明、發版檢查清單與緊急回復，以及根目錄 `CLAUDE.md` 的版號表，凡是要人修改 `apps/backend/pyproject.toml` 版號的地方，都寫明在 `apps/backend` 執行 `uv version --bump patch`（或 minor、major），手動改版號時要接著執行 `uv lock`；verification：agent 內容審查，`git grep -n "pyproject.toml" -- '*.md' ':!openspec'` 列出的版號說明都有提到 `uv version` 或 `uv lock`。
 - [x] 4.7 [after: 4.5] 同步更新因這個 change 而過時的文件：根目錄 `README.md` 技術棧表的 Backend 由 Python 3.10+ 改為 Python 3.12；`.github/workflows/deploy-test.yml` 開頭註解的「pip 與 go 的安裝」改為「uv 與 go 的安裝」；verification：`git grep -n -i "python 3.10" -- README.md` 與 `grep -n pip .github/workflows/deploy-test.yml` 沒有結果，`actionlint .github/workflows/deploy-test.yml` 沒有錯誤。
-- [ ] 4.8 [after: 3.11] 更新 `.archify` 的 GitHub Workflows 圖：以本機的 `candidate.json` 修改 Backend CI（`ci_py`）與 Backend Go CI（`ci_go`）節點的說明與來源行號（Backend CI 有 lint、lint-autofix、test、templates、image；Backend Go CI 有 format、format-autofix、test、aiparser-contract、image），「觸發與 CI」說明卡的自動修正描述改成「本 repo 的 PR 上 Ruff、gofmt 或 Prettier 格式不符時自動修正，確認通過才推回；`main` 與 fork 的 PR 上格式不符則失敗」，再以 archify 重新產生 `naver-github-workflows.html` 並以 `.archify/leokit/apply-leokit-theme.mjs` 套用 LeoKit 外觀；只有 HTML 納入版控；verification：archify 的驗證通過，以瀏覽器開啟新的 HTML 截圖確認兩個節點與說明卡的文字、LeoKit 外觀和其他節點不變。
+- [x] 4.8 [after: 3.11] 更新 `.archify` 的 GitHub Workflows 圖：以本機的 `candidate.json` 修改 Backend CI（`ci_py`）與 Backend Go CI（`ci_go`）節點的說明與來源行號（Backend CI 有 lint、lint-autofix、test、templates、image；Backend Go CI 有 format、format-autofix、test、aiparser-contract、image），「觸發與 CI」說明卡的自動修正描述改成「本 repo 的 PR 上 Ruff、gofmt 或 Prettier 格式不符時自動修正，確認通過才推回；`main` 與 fork 的 PR 上格式不符則失敗」，再以 archify 重新產生 `naver-github-workflows.html` 並以 `.archify/leokit/apply-leokit-theme.mjs` 套用 LeoKit 外觀；只有 HTML 納入版控；verification：archify 的驗證通過，以瀏覽器開啟新的 HTML 截圖確認兩個節點與說明卡的文字、LeoKit 外觀和其他節點不變。
 
 ## 5. 整體驗證
 
@@ -56,7 +56,7 @@
 - [x] 5.3 [after: 3.7, 4.3] 2.5～4.3 完成後重新做本機檢查：`actionlint` 對兩個 workflow 沒有錯誤，`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
 - [x] 5.4 [after: 1.7, 3.9, 4.4] 1.7～4.4 完成後重新做本機檢查：在 `apps/backend` 執行 `uv lock --check`、`PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests`、`uv run --no-sync ruff check .` 與 `ruff format --check .`；`actionlint` 對兩個 workflow 沒有錯誤；`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
 - [x] 5.5 [after: 3.10] 2.8～3.10 完成後重新做本機檢查：`actionlint` 對兩個 workflow 沒有錯誤，`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
-- [ ] 5.6 [after: 1.8, 1.9, 3.12, 3.13, 3.14, 4.5, 4.6, 4.7, 4.8] 1.8～4.8 與 3.14 完成後重新做本機檢查：在 `apps/backend` 執行 `uv lock --check`、unittest、`ruff check` 與 `ruff format --check`；`actionlint` 對所有 workflow 沒有錯誤；`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
+- [x] 5.6 [after: 1.8, 1.9, 3.12, 3.13, 3.14, 4.5, 4.6, 4.7, 4.8] 1.8～4.8 與 3.14 完成後重新做本機檢查：在 `apps/backend` 執行 `uv lock --check`、unittest、`ruff check` 與 `ruff format --check`；`actionlint` 對所有 workflow 沒有錯誤；`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
 
 ## 6. 使用者驗收
 
@@ -106,3 +106,5 @@
 - 已完成任務的描述不變；版號不再 bump。
 - 3.12 實作時發現：兩個確認步驟都不是靠檢查工具本身的結束碼讓 job 失敗（Ruff 的結束碼被 `|| status=1` 收下以便兩種檢查都跑完；`gofmt -l` 永遠回傳 0），真正擋下推送的是步驟裡的 `exit 1`，原本的看守沒有涵蓋，另以 3.14 補上。
 - 1.8 實作時以專案固定的 Ruff 0.17.6 實測：預設排除的資料夾比官方文件多 `.ipynb_checkpoints`、`.pyenv`、`.pytest_cache`、`.vscode`、`site-packages` 五項，所以 `.pytest_cache` 底下的設定檔不會被 Ruff 套用，改列為略過；以實際行為為準（design 已記錄）。
+- 4.8 實作時查證：Web CI 的 `format-autofix` 對所有 PR（含 fork）都會執行，所以「觸發與 CI」說明卡沒有照 4.8 原文把三者寫在一起，改成分開說明：Web CI 在 PR 上自動修正 Prettier；Backend CI 與 Backend Go CI 只在本 repo 的 PR 上自動修正，確認沒有剩餘才推回。圖的來源釘在 `a14f72c`，archify 驗證 75 處來源引用；產生時加 `--no-update-notice`，和原本納入版控的 HTML 一樣不含 archify 的更新提示。
+- 5.6 驗證（`a14f72c` 加上重新產生的圖）：`uv lock --check` 通過；unittest 109 項通過；`ruff check`、`ruff format --check` 通過；`actionlint` 對所有 workflow 沒有錯誤；`infra/contract` 的 `gofmt -l` 沒有輸出、`go vet` 通過、`go test -race ./...` 五個套件全部 ok。
