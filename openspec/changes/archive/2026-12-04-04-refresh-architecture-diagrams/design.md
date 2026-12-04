@@ -92,7 +92,7 @@ GitHub Workflows 用 `workflow`，因為 archify 的類型對照把 CI/CD 歸在
 | `--arrow`、`--arrow-emphasis` | 改用 LeoKit | 一般箭頭 `--border-control`；強調箭頭 `--brand` |
 | `--toolbar-bg`、`--toolbar-border`、`--toolbar-text`、`--toolbar-hover`、`--toolbar-menu-bg` | 改用 LeoKit | `--bg-elevated`、`--border-default`、`--text-primary`、`--bg-subtle`、`--bg-elevated` |
 | `--edge-label` | 改用 LeoKit | `--text-secondary`。archify 3.3.x 才有這個變數（訊息與邊的文字），暗色原本指向 `--arrow`，換成 LeoKit 的箭頭色後對比只有 4.13:1，所以明確指定（2.6 實作時加入，暗色對比 7.8:1） |
-| 循序圖的 `--lane-fill` | 改用 LeoKit | `--bg-surface`（與 `--mask` 相同），只命中 `svg[data-motion-choreography="sequence"]`。循序圖的訊息文字都在泳道內，底下有 `--mask` 色的不透明底；泳道用 `--bg-subtle` 時文字底色會變成一塊塊色塊（2.6 實作時加入） |
+| 循序圖的 `--lane-fill` | 改用 LeoKit | `--bg-surface`（與 `--mask` 相同），只命中含循序圖的頁面：`html:has(svg[data-motion-choreography="sequence"])` 本身與其中帶 `data-theme` 的元素（4.4 由原本寫在 `svg` 上改為此寫法，見下方「匯出」）。循序圖的訊息文字都在泳道內，底下有 `--mask` 色的不透明底；泳道用 `--bg-subtle` 時文字底色會變成一塊塊色塊（2.6 實作時加入） |
 | `--arrow-dashed`、`--arrow-security`、`--reader-accent` | 保留 archify | 不覆寫：由分類色衍生（背景處理、安全或預檢訊息的箭頭與亮色的小字強調） |
 | 7 種元件類型（`frontend`、`backend`、`database`、`cloud`、`security`、`messagebus`、`external`）的 `-fill` 與 `-stroke`，共 14 個 | 保留 archify | 不覆寫 |
 
@@ -104,7 +104,7 @@ archify 3.3.2 的輸出（不分圖的類型）在 `classic` 暗色有 36 個、
 
 列印：顏色覆寫包在 `@media not print` 中。archify 的列印樣式會把整頁改回亮色，若不排除列印，從暗色主題列印時會把 LeoKit 的暗色帶到紙上。
 
-選擇器只命中 `classic`：亮色為 `html[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"])`，暗色為 `html:is(:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"])`；其他三種樣式的選擇器帶 `[data-preset="…"]`，不受影響。
+選擇器只命中 `classic`：亮色為 `[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"])`，暗色為 `:is(html:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"])`（4.4 起不限定 `html`，原因見下方「匯出」）；其他三種樣式的選擇器帶 `[data-preset="…"]`，不受影響。
 
 匯出（2026-12-04 review 後補充）：圖工具列的 SVG 匯出不讀畫面上 `html` 的值，而是在 `body` 中放一個暫時的 `div`（帶 `data-theme` 與 `data-preset`，`html` 沒有指定樣式時為 `classic`），從它讀取顏色變數再寫進匯出檔；點陣圖匯出則讀 `html` 的值。所以 LeoKit 的規則必須同時命中 `html` 與這個 `div`：亮色選擇器為 `[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"])`，暗色為 `:is(html:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"])`，權重仍高於 archify 的單一屬性選擇器。循序圖的泳道底色不再寫在 `svg` 上，改為在含循序圖的頁面（`html:has(svg[data-motion-choreography="sequence"])`）命中 `html` 本身與其中帶 `data-theme` 的元素，匯出與畫面才一致。`@media not print` 維持：暫時的 `div` 在螢幕媒體下計算樣式，不受影響。
 
