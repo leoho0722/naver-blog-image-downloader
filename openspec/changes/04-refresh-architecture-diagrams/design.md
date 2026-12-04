@@ -61,7 +61,7 @@ GitHub Workflows 用 `workflow`，因為 archify 的類型對照把 CI/CD 歸在
 
 ### 不放進圖的識別值
 
-圖中不得出現帳號 ID、含帳號 ID 的 ARN、API ID 或網址、bucket 名稱、Lambda 函式的實際名稱、secret 的名稱或 ARN，以及本機絕對路徑（例如 `/Users/`）。資源一律用上面的共用名詞稱呼。
+圖中不得出現帳號 ID、含帳號 ID 的 ARN、API ID 或網址、bucket 名稱、Lambda 函式的實際名稱、Secrets Manager 中 secret 的名稱或 ARN，以及本機絕對路徑（例如 `/Users/`）。資源一律用上面的共用名詞稱呼。GitHub Actions secret 的鍵名（例如 `AWS_ACCOUNT_ID`、`LKAI_*`，不含值）、IAM 角色名稱（例如 `naver-deploy-prod`）與 stack 名稱已寫在公開的 workflow 與模板中，可以出現（2026-12-04 依 PR 審查補充）。
 
 ### 由實作者執行 archify
 
@@ -153,7 +153,7 @@ archify 3.3.2 的輸出（不分圖的類型）在 `classic` 暗色有 36 個、
 - Claude in Chrome 中：`classic` 亮色與暗色呈現 LeoKit 的背景、面板、文字、框線與字型，元件分類色與 archify 相同；切換到 `signal-flow`、`blueprint`、`editorial` 時外觀與 archify 原本相同；文字沒有超出方框。
 - `git status`（本變更的分支，排除 `openspec/`）只出現五個新 HTML、`.archify/leokit/` 的兩個檔案、兩個刪除的舊 HTML，以及 `.gitignore` 與 `.gitattributes` 的修改；候選檔、瀏覽器檢查報告與截圖都不出現。
 - HTML 都不含 `data-archify-update-notice`（依「不顯示 archify 的更新提示」）。
-- 對 HTML 執行 `perl -ne 'print "$ARGV:$.\n" if /(?<![0-9A-Za-z.])[0-9]{12}(?![0-9A-Za-z.])|arn:aws|execute-api|amazonaws\.com|\/Users\//; close ARGV if eof' <html>...`，沒有輸出；12 位數字以前後不接英數字與小數點判斷，因為 archify 輸出的 SVG 座標小數（例如 `272.29999999999995`）與內嵌字型授權註記的雜湊會被單純的 `[0-9]{12}` 誤判。搜尋 `infra/params/` 中的 bucket 名稱、API ID 與函式名稱，都沒有結果；正式 Python 函式的名稱與 repo 名稱相同，搜尋它之前先移除 repo 的 GitHub 路徑 `leoho0722/naver-blog-image-downloader`（原始碼引用連結與 repo 標籤），其餘位置不得出現。
+- 對 HTML 執行 `perl -ne 'print "$ARGV:$.\n" if /(?<![0-9A-Za-z.])[0-9]{12}(?![0-9A-Za-z])(?!\.[0-9])|arn:aws|execute-api|amazonaws\.com|\/Users\/|\/private\/tmp/; close ARGV if eof' <html>...`，沒有輸出；12 位數字以前後不接英數字、前面不接小數點、後面不接「小數點加數字」判斷，因為 archify 輸出的 SVG 座標小數（例如 `272.29999999999995`）與內嵌字型授權註記的雜湊會被單純的 `[0-9]{12}` 誤判，而句尾接句點的 12 位數字（例如 `123456789012.`）仍要抓到；`/private/tmp` 是 scratchpad 的路徑。搜尋 `infra/params/` 中的 bucket 名稱、API ID 與函式名稱，都沒有結果；正式 Python 函式的名稱與 repo 名稱相同，搜尋它之前先移除 repo 的 GitHub 路徑 `leoho0722/naver-blog-image-downloader`（原始碼引用連結與 repo 標籤），其餘位置不得出現。
 - 主對話以 Claude in Chrome 開啟五張圖（本機以簡易 HTTP 伺服器提供，或在擴充功能允許時以 `file://` 開啟），亮色與暗色主題都清楚可讀，元件、關係與 workflow 的先後順序和程式碼一致。
 - 第 6 張 `naver-api-flow.html` 同樣通過 `finalize` 的四項檢查、加入 LeoKit 樣式層後 `archify check` 回 `ok: true`，但 `git check-ignore` 確認它被忽略，`git status` 中不出現。
 - 發布一個 artifact：首頁列出 6 張圖，點選後能開啟各張圖，`classic` 亮暗兩組都是 LeoKit 外觀；首頁與 6 個檔案都不含識別值。
@@ -163,7 +163,8 @@ archify 3.3.2 的輸出（不分圖的類型）在 `classic` 暗色有 36 個、
 
 - [`finalize` 反覆失敗] → 依 archify delivery contract 的修正步驟與次數上限處理；仍失敗時停下並回報失敗的檢查，由主對話決定。
 - [圖之後又和程式碼不同步] → 這次的圖附上原始碼依據；之後有架構變更時，以新的 change 重新產生。
-- [五個 HTML 約 4 MB，以舊圖每張約 0.8 MB 估計，未實測] → 標記為 `linguist-generated`，不影響 PR 審查；實際大小在 2.x 完成後記錄。
+- [五個 HTML 約 4 MB，以舊圖每張約 0.8 MB 估計，未實測] → 標記為 `linguist-generated`，不影響 PR 審查；實際大小在 2.x 完成後記錄。實測（4.5）合計約 5.1 MB，大部分是內嵌字型與腳本。
+- [之後每次重新產生圖，git 歷史會再增加約 5 MB；`linguist-generated` 只影響 PR 顯示，不會縮小 clone] → 接受：圖只在架構變更時重新產生。若累積成問題，以新的 change 評估改用 Git LFS，或只把圖放在 artifact（2026-12-04 依 PR 審查補充）。
 - [循序圖（`sequence`）的 `classic` 變數與架構圖不同，套用腳本缺少預期變數而失敗] → 2.6 時先對照循序圖的變數，必要時讓樣式檔與套用腳本依圖的類型處理，再以最終的樣式檔重新套用全部 6 張（4.1）。
 - [archify 的 HTML 在 artifact 中受限而無法互動或顯示] → 發布後以 Claude in Chrome 開啟 artifact 檢查；無法正常顯示時停下回報，由使用者決定改用其他呈現方式。
 - [archify 改版後變數名稱改變，樣式層失效] → 套用腳本先檢查預期的變數，缺少時失敗而不寫入；之後升級 archify 時重新對照變數清單。

@@ -47,5 +47,9 @@ node_modules/
 !.archify/workflow-naver-github-workflows-20261204-075349/
 .archify/workflow-naver-github-workflows-20261204-075349/*
 !.archify/workflow-naver-github-workflows-20261204-075349/naver-github-workflows.html
-# LeoKit 樣式層：手寫的樣式檔與套用腳本（每張圖由 archify 產生後，再以腳本加入 LeoKit 外觀）
+# LeoKit 樣式層：手寫的樣式檔與套用腳本（每張圖由 archify 產生後，再以腳本加入 LeoKit 外觀）；
+# 寫法同上，只放行這兩個檔案，資料夾中的暫存或測試副本不會進版控
 !.archify/leokit/
+.archify/leokit/*
+!.archify/leokit/leokit-theme.css
+!.archify/leokit/apply-leokit-theme.mjs

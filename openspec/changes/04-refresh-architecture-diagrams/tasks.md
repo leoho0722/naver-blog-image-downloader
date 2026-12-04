@@ -60,7 +60,7 @@
 ### 2.3 Go AI 解析器架構圖（2026-12-04）
 
 - 由 `sonnet-xhigh-implementer` 產生 `.archify/architecture-naver-backend-go-20261204-074418/naver-backend-go.html`：14 個元件（Web 網站、HTTP API、AI 路由節流、Python 函式、Go 的 Lambda 入口、提交入口、派送器、背景 worker、解析器、SmartEditor 規則、Anthropic API、Naver 部落格、正式 Anthropic secret、照片 bucket）、17 條關係與 6 張說明卡片，39 筆原始碼引用在 `d57e917` 驗證。第 1 次 finalize 以自動版面在 validate 失敗（畫布過寬、字級過小），改為手動座標後通過；最終一次 validate、deliver、strict check、browser-check 都通過。
-- 加入 LeoKit 樣式層後連續套用兩次結果相同；finalize 在 HTML 旁產生的交付紀錄 `<slug>.delivery.json` 記錄的是套用前的雜湊，所以 `archify check` 回報 `delivery/provenance-mismatch`；實作者把它改名為 `.delivery.pre-leokit.json`（不進 git）後 `check` 回 `ok: true`。這個步驟將統一寫進套用腳本（見 4.1 前的處理）。
+- 加入 LeoKit 樣式層後連續套用兩次結果相同；finalize 在 HTML 旁產生的交付紀錄 `<slug>.delivery.json` 記錄的是套用前的雜湊，所以 `archify check` 回報 `delivery/provenance-mismatch`；實作者把它改名為 `.delivery.pre-leokit.json`（不進 git）後 `check` 回 `ok: true`。這個步驟將統一寫進套用腳本（見 3.2）。
 - 識別值：`arn:aws`、`execute-api`、`amazonaws.com`、`/Users/`、bucket 名稱、secret 與環境變數名稱都是 0 筆。`[0-9]{12}` 的 9 筆是 SVG 座標的小數與字型授權註記中的雜湊片段，以前後不接數字或字母的寫法為 0 筆；函式名稱與 repo 名稱相同，只出現在 repo 網址與原始碼引用連結中。
 - 主對話以 Claude in Chrome 檢查：`classic` 亮暗兩組都是 LeoKit 外觀，元件、關係、節流與 secret 的畫法和原始碼一致，說明卡片與節點索引清楚可讀，沒有文字超出方框。
 - archify 回報可更新到 3.3.4（目前 3.3.2）並提供 Code Analysis，依 design 都沒有執行。
@@ -69,7 +69,7 @@
 
 - 由 `sonnet-xhigh-implementer` 產生 `.archify/architecture-naver-web-20261204-074316/naver-web.html`：3 個邊界（使用者的瀏覽器、GitHub Actions 的 Deploy Pages、AWS 後端）、25 個元件、29 條關係與 6 張說明卡片（頁面與路由、Zustand 狀態管理、使用 AI 解析開關、API client、LeoKit 控制項、GitHub Pages 部署），48 筆原始碼引用在 `d57e917` 驗證。環境變數只寫名稱（`VITE_API_BASE_URL` 等）。
 - 第 1 次 finalize 以自動版面通過但有 10 個交叉；依 archify 的修正流程改為手動座標的樹狀分層後交叉為 0。為避免交叉刪掉 2 條關係（HomePage 讀取擷取狀態、build job 注入 API 網址變數），改寫進對應的說明卡片與元件副標。圖例字樣改為「頁面與介面（瀏覽器內）」等，避免把瀏覽器內的 store 標成後端。最終一次 validate、deliver、strict check、browser-check 都通過。
-- 加入 LeoKit 樣式層後連續套用兩次結果相同；與 2.3 相同，交付紀錄 `naver-web.delivery.json` 使原地 `archify check` 回報 `delivery/provenance-mismatch`，複製到沒有交付紀錄的位置檢查回 `ok: true`（交付紀錄的處理統一寫進套用腳本，見 4.1 前的處理）。
+- 加入 LeoKit 樣式層後連續套用兩次結果相同；與 2.3 相同，交付紀錄 `naver-web.delivery.json` 使原地 `archify check` 回報 `delivery/provenance-mismatch`，複製到沒有交付紀錄的位置檢查回 `ok: true`（交付紀錄的處理統一寫進套用腳本，見 3.2）。
 - 識別值：`arn:aws`、`execute-api`、`amazonaws.com`、`/Users/` 都是 0 筆；`[0-9]{12}` 的 13 筆是 SVG 座標小數與字型授權註記中的雜湊片段，以前後不接數字或字母的寫法為 0 筆。
 - 主對話以 Claude in Chrome 檢查：`classic` 亮暗兩組都是 LeoKit 外觀，路由、store、API 呼叫與 AI 開關的畫法和原始碼一致，工具列與說明卡片清楚可讀，沒有文字超出方框。
 
@@ -164,3 +164,8 @@
 - Claude in Chrome：6 張圖以 archify 匯出相同方式建立的暫時 `div` 讀出 `classic` 亮色 `#f5f6f8`、`#ffffff`、`#14171a`、`#7e858f`，暗色 `#0e1116`、`#161a20`、`#ebeef2`、`#737c88`，`editorial` 為 archify 原值；循序圖的 `html` 與暫時 `div` 的 `--lane-fill` 亮暗為 `#ffffff`／`#161a20`，其他圖為 `#eceef2`／`#232935`；畫面外觀與修改前相同。
 - 大小（bytes）：`naver-overview.html` 1,033,332；`naver-web.html` 1,033,611；`naver-backend.html` 1,007,751；`naver-backend-go.html` 1,003,385；`naver-github-workflows.html` 1,053,020；`naver-api-flow.html`（只在本機與 artifact）990,679。進 git 的 5 個合計 5,131,099。
 - 以同一個 artifact 重新發布（第 3 版）6 個 HTML；以 Claude in Chrome 開啟，從首頁系統圖點選「Python 函式」可進入 Python Backend 圖，外觀為 LeoKit。
+
+### PR #50 的 LKAIKit 審查（2026-12-04）
+
+- LKAIKit 的結論為「有建議修正的問題」：1 則 🟡 指出 `.archify/leokit/` 的樣式檔與套用腳本沒有被送審（審查依 base 分支的 `.gitattributes` 判斷自動產生的檔案，本 PR 新增的 `-linguist-generated` 例外尚未生效），另有 5 則 🟢 可選優化。使用者決定先把 `.gitattributes` 的例外以 PR #51 單獨合併，再把本分支 rebase 到新的 `main` 重新審查；5 則 🟢 全部採納。
+- 採納的 🟢：`.gitignore` 對 `.archify/leokit/` 改為只放行兩個檔案；design 的識別值搜尋改為也能抓到句尾接句點的 12 位數字，並把 `/private/tmp` 寫進 Implementation Contract；design 的 Risks 補上每次重新產生使 git 歷史增加約 5 MB 的取捨；2.1 與 2.3 紀錄的「見 4.1 前的處理」改為「見 3.2」；design「不放進圖的識別值」寫明禁止的是 Secrets Manager 的 secret 名稱，GitHub Actions secret 的鍵名、IAM 角色名稱與 stack 名稱可以出現。
