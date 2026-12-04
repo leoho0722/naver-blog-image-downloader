@@ -13,6 +13,7 @@
 - Backend CI 的測試改用 uv：以 `uv sync --locked` 安裝鎖定的依賴，Python 版本取自 `.python-version`。
 - Backend Go CI 的 gofmt 比照同樣的兩段式：檢查拆成獨立的唯讀 job（`format`）並輸出結果，PR 上由另一個 job 執行 `gofmt -w` 並推回，不必等 vet 與測試通過；原本的 `test` job 只做 go vet 與測試；PR 以外與來自 fork 的 PR 直接失敗。
 - 兩個後端的 CI 加上 workflow 層級的 concurrency：同一個 PR 有新的推送時取消還在執行的舊 run；push 到 main 與手動執行的 run 各自獨立，不會被取消或取代（Backend CD 只接在成功的 Backend CI 之後）。
+- 兩個修正 job（`lint-autofix` 與 `format-autofix`）分屬兩個 workflow、卻推到同一個 PR 分支，同一個 commit 的 Python 與 Go 都有格式問題時，後推的那個會被拒絕（6.3 驗收時實際發生）；兩個修正 job 改為共用同一個以 PR 編號命名的 job 層級 concurrency group 排隊執行，後執行的那個等前一個推完才 checkout，不必 rebase。
 - 兩個後端的 CI 都新增建置映像的 job：以和 Backend CD 相同的旗標（關閉 provenance 與 SBOM、指定 linux/amd64）建置，只建置、不推送，沒有任何 AWS 權限。
 - `infra/contract/workflows` 補上新 job 的一致性測試：權限、checkout 憑證、只在本 repo 的 PR 執行的條件、檢查 job 的 checkout 與失敗條件、Go 的 `format` job、concurrency、建置旗標與不推送。
 - 更新提到 `requirements.txt`、pip 或這兩個 CI 的文件：`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md`、`apps/backend/CLAUDE.md`、`infra/README.md`。
@@ -30,6 +31,8 @@
 - 不修改分支保護的必要檢查：PR 上的格式與 lint 問題改由自動修正 job 回報，Backend Go CI 的 `test` job 改名、gofmt 改由新的 `format` job 檢查；需要時由使用者在 GitHub 的 repo 設定自行調整。
 - 不 bump `apps/backend-go/VERSION`：Go 映像內容不變，只有 CI 改變。
 - 不處理「自動修正推回的 commit 不會再觸發 CI」這個既有限制（以 GITHUB_TOKEN 推送的 commit 不會觸發 workflow），Web CI 現在也一樣。
+- 不把 Web CI 的 `format-autofix` 加入修正 job 的排隊 group：同一個 PR 同時改到 Web 與後端時，Web 的修正推送仍可能和後端的撞車；Web CI 不在這次範圍，之後要處理時讓它使用同一個 group 名稱即可。
+- 不處理打包時 `/tmp` 空間不足的既有問題：6.1 驗收時一篇 34 張、共 181 MB 的文章，打包因 `EphemeralStorage`（512 MB）空間不足而失敗，正式環境的舊映像也以同樣錯誤失敗，與這次升級無關；另開 change 處理（例如加大 `EphemeralStorage` 或改變打包方式）。
 
 ## Impact
 

@@ -592,6 +592,12 @@ const sameRepositoryClause = "github.event.pull_request.head.repo.full_name == g
 // push 與手動執行以 run_id 各自放進獨立的 group，不會被取消或取代 (CD 只接在成功的 CI 之後，main 上的 run 被取消會讓那個 commit 不部署)。
 const pullRequestConcurrencyGroup = "${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}"
 
+// autofixQueueGroup 是兩個自動修正 job (Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix) 的 concurrency.group 必須有的內容 (多餘的空白與換行壓成一個空格之後比對)：
+// 兩個 job 分屬兩個 workflow、卻推到同一個 PR 分支；concurrency 的 group 在整個 repo 內共用 (不分 workflow)，
+// 所以兩邊必須用完全相同的名稱 (以 PR 編號區分不同的 PR)，才會排隊：後執行的那個等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕。
+// 名稱裡不能放 github.workflow，否則兩個 workflow 的名稱不同，就不會排隊。
+const autofixQueueGroup = "autofix-pr-${{ github.event.pull_request.number }}"
+
 // headCommitRef 是檢查用的 checkout 必須設的 ref (多餘的空白與換行壓成一個空格之後比對)：
 // PR 觸發時取 PR 分支最新的 commit，也就是自動修正 job 會修改的版本；push 與手動執行時沒有 PR，退回觸發的 commit。
 const headCommitRef = "${{ github.event.pull_request.head.sha || github.sha }}"
@@ -777,6 +783,42 @@ func requirePullRequestConcurrency(t *testing.T, workflow *contract.Workflow) {
 	cancelInProgress, _ := textAt(node, "cancel-in-progress")
 	for _, problem := range concurrencyProblems(group, cancelInProgress, present) {
 		t.Errorf("%s 的 workflow 層級：%s", workflow.Path, problem)
+	}
+}
+
+// autofixQueueProblems 檢查自動修正 job 層級的 concurrency，回傳所有不符之處 (全部符合時是空清單)：
+// present 表示有沒有 concurrency；group 是 concurrency.group 的原文，壓空白之後必須等於 autofixQueueGroup (不能含 github.workflow，兩個 workflow 必須完全相同)；
+// cancelInProgress 是 concurrency.cancel-in-progress 的原文，必須是 false (沒寫的空字串也算不符，要明確寫出來)。
+// 沒有 concurrency 時只回報這一項，不再檢查另外兩項。
+func autofixQueueProblems(group, cancelInProgress string, present bool) []string {
+	if !present {
+		return []string{fmt.Sprintf("沒有 concurrency：兩個自動修正 job 分屬兩個 workflow、卻推到同一個 PR 分支，沒有排隊時會同時執行，後推的那個會因遠端已有新 commit 而被拒絕；必須在 job 層級設定 concurrency，group 是 %s (兩個 workflow 完全相同)，並明確寫 cancel-in-progress: false", autofixQueueGroup)}
+	}
+	var problems []string
+	if normalized := strings.Join(strings.Fields(group), " "); normalized != autofixQueueGroup {
+		problems = append(problems, fmt.Sprintf("concurrency.group 必須是 %s：兩個自動修正 job 分屬兩個 workflow，group 名稱必須完全相同才會排隊 (後執行的等前一個結束才 checkout，已包含前一個的修正)；名稱不能含 github.workflow，否則兩邊的名稱不同、不會排隊，後推的修正 commit 會因遠端已有新 commit 而被拒絕，實際是 %q", autofixQueueGroup, redactDigits(normalized)))
+	}
+	if cancelInProgress != "false" {
+		problems = append(problems, fmt.Sprintf("concurrency.cancel-in-progress 必須明確寫 false (執行中的自動修正 job 不能被另一個 workflow 的修正 job 取消，否則可能停在推送途中)，實際是 %q", redactDigits(cancelInProgress)))
+	}
+	return problems
+}
+
+// requireAutofixQueue 確認 workflow 裡 jobName 這個自動修正 job 的 job 層級 concurrency 是 mapping、有 group 與 cancel-in-progress，而且符合 autofixQueueProblems 的規定。
+// 寫成單一字串的簡寫 (concurrency: 群組名稱) 也算不符，因為簡寫沒有 cancel-in-progress，要求明確寫出 cancel-in-progress: false；
+// 這個情況沒辦法用只收三個文字的 autofixQueueProblems 表達，所以由這個函式直接檢查節點的種類。
+func requireAutofixQueue(t *testing.T, workflow *contract.Workflow, jobName string) {
+	t.Helper()
+	job := mustJob(t, workflow, jobName)
+	node, present := contract.Lookup(job, "concurrency")
+	if present && node.Kind != yaml.MappingNode {
+		t.Errorf("job %s 的 concurrency 必須寫成 mapping (有 group 與 cancel-in-progress)，不接受單一字串的簡寫：必須明確寫出 cancel-in-progress: false，才看得出執行中的修正 job 不會被取消 (第 %d 行)", jobName, node.Line)
+		return
+	}
+	group, _ := textAt(node, "group")
+	cancelInProgress, _ := textAt(node, "cancel-in-progress")
+	for _, problem := range autofixQueueProblems(group, cancelInProgress, present) {
+		t.Errorf("job %s：%s", jobName, problem)
 	}
 }
 
@@ -1806,7 +1848,7 @@ func TestCheckoutProblems(t *testing.T) {
 	}
 }
 
-// concurrencyCase 是 TestConcurrencyProblems 的一組 concurrency 設定與預期結果。
+// concurrencyCase 是 TestConcurrencyProblems 與 TestAutofixQueueProblems 的一組 concurrency 設定與預期結果。
 type concurrencyCase struct {
 	// name 是案例名稱，只用在失敗訊息。
 	name string
@@ -1814,7 +1856,7 @@ type concurrencyCase struct {
 	group string
 	// cancelInProgress 是 concurrency.cancel-in-progress 的原文。
 	cancelInProgress string
-	// present 表示 workflow 層級有沒有 concurrency。
+	// present 表示有沒有 concurrency (TestConcurrencyProblems 指 workflow 層級，TestAutofixQueueProblems 指 job 層級)。
 	present bool
 	// wantProblem 是預期的問題裡必須含有的文字；空字串表示預期通過。
 	wantProblem string
@@ -1839,6 +1881,31 @@ func TestConcurrencyProblems(t *testing.T) {
 	}
 	for _, c := range cases {
 		expectProblem(t, c.name, concurrencyProblems(c.group, c.cancelInProgress, c.present), c.wantProblem)
+	}
+}
+
+// TestAutofixQueueProblems 確認兩個自動修正 job 排隊用的 concurrency 規則：group 壓空白之後必須剛好等於 autofixQueueGroup
+// (不能含 github.workflow，兩個 workflow 必須完全相同)，而且 cancel-in-progress 必須明確寫 false 才通過；
+// 多餘的空白與換行不影響；沒有 concurrency、group 含 github.workflow (兩邊名稱不同、不會排隊)、group 少了 PR 編號 (所有 PR 的修正都排在一起)、
+// group 用了 workflow 層級那個 (含 github.workflow 與 run_id) 的運算式、沒有 group、cancel-in-progress 是 true 或沒寫 (空字串) 都不通過。
+// 寫成單一字串的簡寫無法用這張表格表達，由 requireAutofixQueue 檢查節點的種類。
+func TestAutofixQueueProblems(t *testing.T) {
+	cases := []concurrencyCase{
+		{"正確的 group 與 cancel-in-progress", autofixQueueGroup, "false", true, ""},
+		{"多餘的空白與換行", "  autofix-pr-${{  github.event.pull_request.number\n    }}\n", "false", true, ""},
+		{"沒有 concurrency", "", "", false, "沒有 concurrency"},
+		{"group 含 github.workflow", "autofix-${{ github.workflow }}-pr-${{ github.event.pull_request.number }}", "false", true, "concurrency.group 必須是"},
+		{"group 以 github.workflow 開頭", "${{ github.workflow }}-autofix-pr-${{ github.event.pull_request.number }}", "false", true, "concurrency.group 必須是"},
+		{"group 少了 PR 編號", "autofix-pr", "false", true, "concurrency.group 必須是"},
+		{"group 的前綴不同", "autofix-${{ github.event.pull_request.number }}", "false", true, "concurrency.group 必須是"},
+		{"group 用了 workflow 層級的運算式", pullRequestConcurrencyGroup, "false", true, "concurrency.group 必須是"},
+		{"沒有 group", "", "false", true, "concurrency.group 必須是"},
+		{"cancel-in-progress 是 true", autofixQueueGroup, "true", true, "cancel-in-progress 必須明確寫 false"},
+		{"cancel-in-progress 沒寫", autofixQueueGroup, "", true, "cancel-in-progress 必須明確寫 false"},
+		{"cancel-in-progress 是運算式", autofixQueueGroup, "${{ github.event_name == 'pull_request' }}", true, "cancel-in-progress 必須明確寫 false"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, autofixQueueProblems(c.group, c.cancelInProgress, c.present), c.wantProblem)
 	}
 }
 

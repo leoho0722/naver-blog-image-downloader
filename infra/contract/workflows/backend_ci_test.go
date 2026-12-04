@@ -312,6 +312,15 @@ func TestBackendCIConcurrency(t *testing.T) {
 	requirePullRequestConcurrency(t, workflow)
 }
 
+// TestBackendCIAutofixQueue 確認 lint-autofix 的 job 層級 concurrency：group 是 autofix-pr-${{ github.event.pull_request.number }}，
+// 和 Backend Go CI 的 format-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
+// 兩個修正 job 分屬兩個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
+// 執行中的修正 job 不能被另一個 workflow 的修正 job 取消，否則可能停在推送途中。
+func TestBackendCIAutofixQueue(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireAutofixQueue(t, workflow, backendCILintAutofixJob)
+}
+
 // TestBackendCILintChecksPullRequestHead 確認 lint job 檢查的是自動修正會修改的版本，而且不會自動修正的情況也會失敗：
 // checkout 取 PR 分支最新的 commit (push 與手動執行時是觸發的 commit)、不設 repository (fork 的 commit 由本 repo 的 refs/pull/<編號>/head 取得)；
 // 最後一個步驟在 Ruff 檢查有問題、而且不是 pull_request 觸發或 PR 來自 fork 時，以 exit 1 讓 job 失敗，所以這些情況的問題不會被悄悄放過。

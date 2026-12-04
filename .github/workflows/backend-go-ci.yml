@@ -142,6 +142,12 @@ jobs:
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       needs.format.outputs.format_failed == 'true'
+    # 和 Backend CI 的 lint-autofix 共用同一個 group（名稱不含 workflow，兩個 workflow 必須完全相同），兩個修正 job 排隊執行：
+    # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
+    # cancel-in-progress 必須是 false：執行中的修正 job 不能被另一個 workflow 的修正 job 取消，否則可能停在推送途中
+    concurrency:
+      group: autofix-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # 只有這個 job 需要推送 commit，所以只在這裡提高為可寫入

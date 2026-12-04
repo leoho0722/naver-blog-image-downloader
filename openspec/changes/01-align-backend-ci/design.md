@@ -17,7 +17,7 @@
 
 - 基底映像升級到 v1.65.3-noble，正式環境與 CI 都用 Python 3.12。
 - Python 的依賴、ruff、uv 與 Python 版本各只有一個來源，CI 與映像用同一份鎖定的依賴與同一個 Python 次版本。
-- 兩個後端 CI 的形狀一致：唯讀的檢查與測試、只在本 repo 的 PR 上執行且唯一可寫入的格式修正、只建置不推送的映像建置，同一個 PR 只保留最新一次推送的 run。
+- 兩個後端 CI 的形狀一致：唯讀的檢查與測試、只在本 repo 的 PR 上執行且唯一可寫入的格式修正、只建置不推送的映像建置，同一個 PR 只保留最新一次推送的 run；兩個 workflow 的修正 job 排隊執行，不會互相讓對方的推送被拒絕。
 - 新的 job 結構由 `infra/contract/workflows` 的測試看守，之後的修改不會悄悄放寬權限或開始推送映像。
 
 **Non-Goals:**
@@ -29,6 +29,8 @@
 - 不解決「以 GITHUB_TOKEN 推送的修正 commit 不會再觸發 CI」這個既有限制。
 - 不修改分支保護的必要檢查，由使用者在 GitHub 的 repo 設定自行調整。
 - 不 bump `apps/backend-go/VERSION`（見「版號」）。
+- 不把 Web CI 的 `format-autofix` 加入修正 job 的排隊 group（見「兩個修正 job 共用排隊的 concurrency group」）。
+- 不處理打包時 `/tmp` 空間不足的既有問題（6.1 驗收時發現，正式環境的舊映像也一樣），另開 change。
 
 ## Decisions
 
@@ -135,6 +137,27 @@ PR 上有新的推送時，舊的 run 會被取消：PR 只需要最新 commit �
 
 替代方案：只在修正 job 上設 job 層級的 concurrency，或推送前先 `git pull --rebase`。不採用，因為舊 run 的其他 job 仍會白跑，而且自動 rebase 可能把修正套到作者剛推上來、還沒檢查的 commit 上。
 
+### 兩個修正 job 共用排隊的 concurrency group
+
+6.3 驗收時實際發生：推一個 Python 與 Go 都格式不符的 commit 後，`format-autofix`（Backend Go CI）先推回修正，`lint-autofix`（Backend CI）在那之前已經 checkout 舊的 commit，推送因遠端已有新 commit 而被拒（fetch first），job 失敗；重新執行失敗的 job 才補上修正。兩個修正 job 分屬兩個 workflow，上一項的 workflow 層級 concurrency 管不到彼此，卻推到同一個 PR 分支。（2026-12-04 驗收發現。）
+
+兩個修正 job 都加上 job 層級的 concurrency，group 名稱相同、不含 `github.workflow`：
+
+```yaml
+concurrency:
+  group: autofix-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+```
+
+- concurrency group 在整個 repo 共用（不分 workflow），同一個 group 一次只有一個 job 執行；後到的 job 進入等待，等前一個結束才開始，所以它 checkout PR 分支時已經包含前一個推回的修正，推送不會被拒，也不必 rebase。
+- `cancel-in-progress: false`：執行中的修正 job 不能被另一個 workflow 的修正 job 取消，否則可能停在推送途中。
+- 同一個 group 預設最多只有一個等待中的 job（`queue: single`），更新的等待者會取代舊的；那只會發生在 PR 又有新的推送時，而舊 run 本來就會被上一項的 workflow 層級 concurrency 取消，不影響結果。
+- 修正 job 只在 `pull_request` 上執行，group 一律有 PR 編號；group 名稱以 PR 編號區分，不同 PR 的修正 job 互不等待。
+
+這和上一項決策中不採用的「只在修正 job 上設 job 層級的 concurrency」不同：那是拿來取代 workflow 層級的取消，這裡是在 workflow 層級的取消之外，另外讓兩個 workflow 的修正 job 排隊。
+
+替代方案：推送被拒時先 `git pull --rebase` 再重試。不採用，理由和上一項相同：自動 rebase 可能把修正套到作者剛推上來、還沒檢查的 commit 上；只在「遠端的新 commit 全是另一個修正 job 推的」時才 rebase 可以避開，但 shell 邏輯多、不容易看守。
+
 ### Backend CI 的測試改用 uv
 
 `test` job 以 `astral-sh/setup-uv` 安裝 uv 與 `.python-version` 指定的 Python，`uv sync --locked` 安裝正式依賴與 dev 群組，再以 `PYTHONPATH=src` 執行 `uv run --no-sync python -m unittest discover -s tests`。`--locked` 在 `uv.lock` 與 `pyproject.toml` 不一致時直接失敗，所以忘記重新鎖定的 PR 會被擋下。
@@ -163,8 +186,9 @@ Backend CI 新增 `image` job、Backend Go CI 新增 `image` job：只有 `conte
 - 刻意把 Dockerfile 的 uv 版本改成和 `required-version` 不同時，`test_build_config.py` 失敗（新測試在修改前確實能抓到不一致）。
 - 在本機以上面兩個 `docker build` 指令建置 Python 與 Go 映像都成功；以 `docker run --rm --entrypoint python <映像> -c "import app"`（工作目錄為 `/var/task`）能匯入 Python 的入口模組，映像內 `python --version` 為 3.12.x，`importlib.metadata.version('playwright')` 為 `1.65.3`；`docker inspect` 看到的 Entrypoint 是 `/opt/venv/bin/python -m awslambdaric`，以 `--entrypoint /opt/venv/bin/python` 能匯入 `awslambdaric` 與 `app`。
 - `cd infra/contract && go test ./...` 全部通過，包含新增的 workflow 測試；`actionlint` 對兩個 workflow 沒有錯誤。
-- 新的 workflow 測試至少檢查：Backend CI 與 Backend Go CI 只有修正 job 有 `contents: write`，而且它的 `if` 限定 `pull_request` 與來自本 repo 的 PR；兩個 workflow 的 concurrency 和上面的 group 與 `cancel-in-progress: true` 相同；`lint` 與 `format` 的 checkout 取 PR head 的 commit、不改 `repository`，失敗步驟在 PR 以外與 fork 的 PR 上生效；Backend Go CI 的 `format` 只有 `contents: read`、`format-autofix` 只依賴 `format`、`test` 不再執行 gofmt；檢查、測試與 `image` job 的 checkout 都設 `persist-credentials: false`；`image` job 的 `docker build` 帶 `--provenance=false`、`--sbom=false`、`--platform linux/amd64`，job 內沒有 `docker push`、`docker login`、secret、variable 或 `id-token`；Backend CI 的 `test` 與 `lint` 以 `--locked` 執行 `uv sync`。
+- 新的 workflow 測試至少檢查：Backend CI 與 Backend Go CI 只有修正 job 有 `contents: write`，而且它的 `if` 限定 `pull_request` 與來自本 repo 的 PR；兩個 workflow 的 concurrency 和上面的 group 與 `cancel-in-progress: true` 相同；`lint` 與 `format` 的 checkout 取 PR head 的 commit、不改 `repository`，失敗步驟在 PR 以外與 fork 的 PR 上生效；Backend Go CI 的 `format` 只有 `contents: read`、`format-autofix` 只依賴 `format`、`test` 不再執行 gofmt；檢查、測試與 `image` job 的 checkout 都設 `persist-credentials: false`；`image` job 的 `docker build` 帶 `--provenance=false`、`--sbom=false`、`--platform linux/amd64`，job 內沒有 `docker push`、`docker login`、secret、variable 或 `id-token`；Backend CI 的 `test` 與 `lint` 以 `--locked` 執行 `uv sync`；`lint-autofix` 與 `format-autofix` 都有 job 層級的 concurrency，group 都是 `autofix-pr-${{ github.event.pull_request.number }}`（兩個 workflow 完全相同）且 `cancel-in-progress: false`。
 - 驗收重點是 Playwright 1.55.0 → 1.65.3 與正式環境 Python 3.10 → 3.12：在測試環境以 Deploy Test 部署這個分支後，用至少三篇不同的真實文章（包含照片多的長文與較舊的文章）跑一般擷取，每篇找到的照片數量都和正式環境（仍是升級前的版本）一致，打包下載也成功（使用者手動驗收）。
+- 在 PR 上推一個 Python 與 Go 都故意格式不符的 commit：`lint-autofix` 與 `format-autofix` 第一次執行就都成功，各推回一個修正 commit，不必重新執行。
 
 失敗模式：`uv.lock` 過期時 `lint` 與 `test` 失敗；`uv.lock` 沒有納入版控時 `lint`、`test` 與 `image` 都失敗；Dockerfile 與 `pyproject.toml`、`.python-version` 的版本不一致時 `test` 失敗；Dockerfile 壞掉時 `image` 失敗；PR 上 ruff 修不掉的問題讓 `lint-autofix` 失敗；PR 以外與來自 fork 的 PR，格式或 lint 問題讓 `lint`（Python）或 `format`（Go）失敗；同一個 PR 有新的推送時，舊的 run 顯示為取消。
 
@@ -182,6 +206,8 @@ Backend CI 新增 `image` job、Backend Go CI 新增 `image` job：只有 `conte
 - [修正 job 推回的 commit 不會再觸發 CI，PR 最新的 commit 可能沒有檢查結果] -> 既有限制，與 Web CI 相同；這次不處理，記在 Non-Goals。
 - [檢查 job 改名或拆分（Backend Go CI 的 `test` 改名、新增 `format`），分支保護若列了舊的 job 名稱會一直等待，若只列檢查 job，PR 上修不掉的問題只會讓修正 job 失敗] -> 合併前由使用者確認分支保護的必要檢查，需要時改列新的 job 名稱並加入修正 job。
 - [fork 的 PR 有格式問題時直接失敗，不會自動修正] -> 由提交者在本機修正；這比原本「全部通過、合併後才失敗」安全。
+- [兩個修正 job 排隊後，後執行的那個要多等前一個跑完（實測 Go 的修正 job 約 10 秒，Ruff 約 12 秒）] -> 只在兩邊同時有格式問題時才會等待，影響很小。
+- [Web CI 的 `format-autofix` 也會推回同一個 PR 分支，同一個 PR 同時改到 Web 與後端時仍可能撞車] -> Web CI 不在這次範圍；之後讓它的修正 job 使用同一個 group 名稱即可一起排隊。
 
 ## Migration Plan
 

@@ -13,6 +13,7 @@
 - [x] 2.2 [after: 1.3, 2.1] Backend CI 新增 `image` job，只建置 Python 映像、不推送：只有 `contents: read`、checkout 設 `persist-credentials: false`、沒有 environment、secret、variable 與 `id-token`，執行 `docker build --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend`，沒有 `docker push`、`docker login`、`docker save`；verification：agent 內容審查，`actionlint .github/workflows/backend-ci.yml` 沒有錯誤。
 - [x] 2.3 [after: 2.2] `infra/contract/workflows/backend_ci_test.go` 看守 Backend CI 的新結構，可共用的檢查寫成 `infra/contract/workflows/helpers_test.go` 的輔助函式：只有 `lint-autofix` 有 `contents: write` 且 `if` 限定 `pull_request`；`lint`、`test`、`image` 的 checkout 都設 `persist-credentials: false`；`lint` 與 `test` 以 `--locked` 執行 `uv sync`；`image` 的 `docker build` 帶 `--provenance=false`、`--sbom=false`、`--platform linux/amd64`，job 內沒有 `docker push`、`docker login`、secret、variable 或 `id-token`；verification：`cd infra/contract && go test ./workflows/` 通過，且暫時拿掉 `image` job 的 `--sbom=false` 時對應測試失敗，改回後通過。
 - [x] 2.4 [after: 2.3] 落實 design 的「同一個 PR 只保留最新的 run」與「來自 fork 的 PR 不自動修正，直接失敗」，`.github/workflows/backend-ci.yml`：workflow 層級加上 design 寫明的 concurrency（group 與 `cancel-in-progress: true`）；`lint` 的 checkout 改為 `ref: ${{ github.event.pull_request.head.sha || github.sha }}`（不改 `repository`）；`lint` 最後的失敗步驟改為檢查有問題且「PR 以外或 PR 來自 fork」時失敗；`lint-autofix` 的 `if` 加上 `github.event.pull_request.head.repo.full_name == github.repository`；verification：agent 內容審查，`actionlint .github/workflows/backend-ci.yml` 沒有錯誤。
+- [x] 2.5 [after: 2.4] 落實 design 的「兩個修正 job 共用排隊的 concurrency group」，`.github/workflows/backend-ci.yml` 的 `lint-autofix` 加上 job 層級的 concurrency：`group: autofix-pr-${{ github.event.pull_request.number }}`、`cancel-in-progress: false`，並以註解說明它和 Backend Go CI 的 `format-autofix` 共用同一個 group、排隊執行；workflow 層級的 concurrency 與其他 job 不變；verification：agent 內容審查，`actionlint .github/workflows/backend-ci.yml` 沒有錯誤。
 
 ## 3. Backend Go CI
 
@@ -21,22 +22,26 @@
 - [x] 3.3 [after: 2.3, 3.2] `infra/contract/workflows/backend_go_ci_test.go` 看守 Backend Go CI 的新結構，沿用 2.3 的輔助函式：只有 `format-autofix` 有 `contents: write` 且 `if` 限定 `pull_request`；`test`、`aiparser-contract`、`image` 的 checkout 都設 `persist-credentials: false`；`image` 的建置旗標與禁止事項和 2.3 相同；既有的 `TestBackendGoCIWorkflowPermissions` 與 `TestBackendGoCIAIParserContractJob` 照常通過；verification：`cd infra/contract && go test ./workflows/` 通過，且暫時拿掉 Go `image` job 的 `persist-credentials: false` 時對應測試失敗，改回後通過。
 - [x] 3.4 [after: 3.3] Backend Go CI 比照 2.4，並把 gofmt 拆成獨立 job，`.github/workflows/backend-go-ci.yml`：workflow 層級加上和 2.4 相同的 concurrency；新增唯讀的 `format` job（checkout 寫法和 2.4 的 `lint` 相同、不保留憑證，以 `actions/setup-go` 的 `go-version-file: apps/backend-go/go.mod` 安裝 Go 並關閉快取，gofmt 檢查設 `continue-on-error` 並以 job output 回報，不會自動修正時失敗）；`test` job 移除 gofmt 檢查與它的 output、失敗步驟，只做 go vet 與測試；`format-autofix` 改為 `needs: format`，`if` 加上來自本 repo 的條件；workflow 層級的 `permissions` 維持 `contents: read`，Go 版號不 bump；verification：agent 內容審查，`actionlint .github/workflows/backend-go-ci.yml` 沒有錯誤。
 - [x] 3.5 [after: 2.4, 3.4] `infra/contract/workflows` 看守 2.4、3.4 的新結構，可共用的檢查放在 `helpers_test.go`：兩個 workflow 的修正 job 的 `if` 都含來自本 repo 的條件；兩個 workflow 的 concurrency 的 group 與 `cancel-in-progress` 和 design 相同；`lint` 與 `format` 的 checkout 取 PR head 的 commit、不改 `repository`，失敗步驟的條件涵蓋 PR 以外與 fork 的 PR；Backend Go CI 的 `format` 只有 `contents: read`、checkout 不保存憑證，`format-autofix` 只依賴 `format`，`test` 不再執行 gofmt；2.3、3.3 的既有測試照常通過；verification：`cd infra/contract && go test ./workflows/` 通過，且暫時拿掉 `format-autofix` 的來自本 repo 條件、或把 concurrency group 的 `github.run_id` 改掉時，對應測試失敗，改回後通過。
+- [x] 3.6 [after: 3.4] `.github/workflows/backend-go-ci.yml` 的 `format-autofix` 加上和 2.5 完全相同的 job 層級 concurrency（group 字串一字不差、`cancel-in-progress: false`），註解說明和 Backend CI 的 `lint-autofix` 共用；workflow 層級的 concurrency 與其他 job 不變；verification：agent 內容審查，`actionlint .github/workflows/backend-go-ci.yml` 沒有錯誤。
+- [x] 3.7 [after: 2.5, 3.6] `infra/contract/workflows` 看守 2.5、3.6：`lint-autofix` 與 `format-autofix` 都有 job 層級的 concurrency，group 正規化空白後等於 `autofix-pr-${{ github.event.pull_request.number }}`、兩個 workflow 的值相同，`cancel-in-progress` 是 `false`；concurrency 寫成單一字串簡寫、缺少 group 或 `cancel-in-progress` 為 `true` 時都報錯，可共用的檢查放在 `helpers_test.go`；2.3、3.3、3.5 的既有測試照常通過；verification：`cd infra/contract && go test ./workflows/` 通過，且暫時把其中一個 workflow 的 group 改成含 `github.workflow`、或把 `cancel-in-progress` 改成 `true` 時，對應測試失敗，改回後通過。
 
 ## 4. 文件
 
 - [x] 4.1 [after: 1.3, 2.2, 3.2] 文件描述和新的依賴管理、基底映像與 CI 結構一致：`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md` 的目錄結構不再列出 `requirements.txt`、Backend CI 的 job 說明改成 `lint`、`lint-autofix`、`test`、`templates`、`image`，提到基底映像或 Python 版本之處改為 v1.65.3-noble 與 3.12；`apps/backend/CLAUDE.md` 的開發慣例補上以 uv 安裝依賴、執行測試與 ruff 的指令；`infra/README.md` 的 `.dockerignore` 說明改為放行 `pyproject.toml` 與 `uv.lock`，CI 一覽表補上兩個 CI 的 `image` 與格式修正 job；verification：agent 內容審查，且 `git grep -n -e "requirements.txt" -e "v1.55.0" -- apps/backend infra/README.md` 不再有指向舊安裝方式或舊基底映像的說明（`openspec/` 裡既有 spec 的追溯清單不在範圍內）。
 - [x] 4.2 [after: 2.4, 3.4] 文件描述和 2.4、3.4 的 CI 結構一致：`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md` 的 Backend CI 說明補上「自動修正只在來自本 repo 的 PR 上執行，fork 的 PR 與 PR 以外有問題就讓 `lint` 失敗」與「同一個 PR 有新的推送時取消舊的 run」；`infra/README.md` 的 CI 一覽表中 Backend CI 與 Backend Go CI 兩列改為新的 job 結構（Go 的 `format`、只做 vet 與測試的 `test`、fork 的處理與 concurrency）；verification：agent 內容審查，`git grep -n "Format, Vet" -- apps/backend infra/README.md` 沒有結果。
+- [x] 4.3 [after: 2.5, 3.6] 文件補上修正 job 排隊執行的說明：`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md` 的 `lint-autofix` 說明，以及 `infra/README.md` CI 一覽表的 Backend CI 與 Backend Go CI 兩列，各補一句「和另一個後端 CI 的修正 job 排隊執行，兩邊同時有問題時不會互相讓推送被拒」；verification：agent 內容審查，三份 README 的說法一致。
 
 ## 5. 整體驗證
 
 - [x] 5.1 [after: 1.4, 1.5, 2.3, 3.3, 4.1] 本機完整檢查通過：在 `apps/backend` 執行 `uv lock --check`、`uv run --no-sync ruff check .`、`uv run --no-sync ruff format --check .` 與單元測試；在 `apps/backend-go` 執行 `gofmt -l .` 沒有輸出；`actionlint` 對兩個 workflow 沒有錯誤；`cd infra/contract && go test -race ./...` 通過；Python 與 Go 兩個映像以 2.2、3.2 的指令建置成功；verification：上述指令的實際輸出。
 - [x] 5.2 [after: 1.6, 3.5, 4.2] PR #53 review 後的改進完成後重新做 5.1 的完整檢查，並確認 Python 映像的入口點：5.1 的指令全部再跑一次且通過；`docker inspect` 看到 Python 映像的 Entrypoint 是 `/opt/venv/bin/python -m awslambdaric`，以 `--entrypoint /opt/venv/bin/python` 能匯入 `awslambdaric` 與 `app`；verification：上述指令的實際輸出。
+- [x] 5.3 [after: 3.7, 4.3] 2.5～4.3 完成後重新做本機檢查：`actionlint` 對兩個 workflow 沒有錯誤，`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
 
 ## 6. 使用者驗收
 
-- [ ] 6.1 [after: 5.2] 使用者以 Deploy Test 把這個分支部署到測試環境，再以本機 Web 預覽，用至少三篇不同的真實文章（包含照片多的長文與較舊的文章）跑一般擷取，並對同樣的文章在正式網站（仍是升級前的 Playwright 1.55.0 與 Python 3.10）各跑一次；verification：每篇在測試環境找到的照片數量都和正式網站一致，且打包下載成功。
-- [ ] 6.2 [after: 5.2] 使用者在 PR 的檢查結果確認新結構：Backend CI 的 `lint`、`test`、`templates`、`image` 通過、`lint-autofix` 因沒有問題而略過；Backend Go CI 的 `format`、`test`、`aiparser-contract`、`image` 通過、`format-autofix` 略過；verification：PR 的 Checks 頁面。
-- [ ] 6.3 [after: 6.2] 使用者在這個 change 的 PR 上推一個 Python 與 Go 都故意格式不符的 commit：`lint-autofix` 與 `format-autofix` 各推回一個修正 commit，且修正 job 本身成功；修正後的程式碼與原本一致，不必另外移除。以 GITHUB_TOKEN 推回的 commit 不會再觸發 CI，驗收後再推一個 commit 讓最新的 commit 有檢查結果；verification：PR 上出現兩個由 github-actions 推回的修正 commit。
+- [x] 6.1 [after: 5.2] 使用者以 Deploy Test 把這個分支部署到測試環境，再以本機 Web 預覽，用至少三篇不同的真實文章（包含照片多的長文與較舊的文章）跑一般擷取，並對同樣的文章在正式網站（仍是升級前的 Playwright 1.55.0 與 Python 3.10）各跑一次；verification：每篇在測試環境找到的照片數量都和正式網站一致，且打包下載成功。
+- [x] 6.2 [after: 5.2] 使用者在 PR 的檢查結果確認新結構：Backend CI 的 `lint`、`test`、`templates`、`image` 通過、`lint-autofix` 因沒有問題而略過；Backend Go CI 的 `format`、`test`、`aiparser-contract`、`image` 通過、`format-autofix` 略過；verification：PR 的 Checks 頁面。
+- [ ] 6.3 [after: 6.2, 5.3] 使用者在這個 change 的 PR 上推一個 Python 與 Go 都故意格式不符的 commit：`lint-autofix` 與 `format-autofix` 各推回一個修正 commit，且兩個修正 job 第一次執行就都成功、不必重新執行；修正後的程式碼與原本一致，不必另外移除。以 GITHUB_TOKEN 推回的 commit 不會再觸發 CI，驗收後再推一個 commit 讓最新的 commit 有檢查結果；verification：PR 上出現兩個由 github-actions 推回的修正 commit。
 
 ### 實作中的更新（2026-12-04）
 
@@ -51,3 +56,10 @@
 - 使用者決定不 bump `apps/backend-go/VERSION`，分支保護的必要檢查由使用者自行調整（見 proposal 的 Non-Goals）；「以 GITHUB_TOKEN 推回的 commit 不會再觸發 CI」維持 Non-Goals。
 - 實作 2.4 時發現：以 `repository` 指向 fork 做 checkout，fork 若是私人 repo，本 repo 的唯讀 token 可能讀不到；改為只設 `ref` 為 PR head 的 commit（本 repo 保留 `refs/pull/<編號>/head`），design、2.4 與 3.5 的描述同步修改，已完成的 3.4 實作一併改用這個寫法。
 - 已完成的 2.1、3.1 描述的是當時的結構（gofmt 在 `test` job、失敗條件只看 PR 以外），描述不變，改由 2.4、3.4 接續；沒有取消任何任務。
+
+### 6.1～6.3 驗收（2026-12-04）
+
+- 6.1（實測）：Deploy Test（run 47364998361）把 `216260d` 部署到測試環境，以 API 對 5 篇真實文章各跑一次擷取，同樣的文章也在正式環境（升級前的映像）各跑一次：edament 的 2025-08、2025-09、2026-04、2026-11 各一篇（分別 33、41、23、34 張），以及另一個部落格 naver_search 的 2026-03 一篇（1 張）。5 篇在兩個環境找到的照片數量、網址與順序完全一致。測試環境打包下載 4 篇成功（zip 檔數等於 `file_count`、內容完整）；第 5 篇（34 張、共 181 MB）打包因 `/tmp` 空間不足（`EphemeralStorage` 512 MB）失敗，正式環境的舊映像連續兩次也以同樣錯誤失敗，屬既有問題、與升級無關，使用者決定 6.1 視為通過，空間不足另開 change（見 proposal 的 Non-Goals）。另外觀察到：新映像剛部署後第一次呼叫約 37 秒（冷啟動），暖機後擷取約 5.5 秒，正式環境約 10.7 秒。
+- 6.2（實測）：`216260d` 的檢查結果符合新結構：Backend CI 的 `lint`、`test`、`templates`、`image` 通過、`lint-autofix` 略過；Backend Go CI 的 `format`、`test`、`aiparser-contract`、`image` 通過、`format-autofix` 略過。
+- 6.3 第一次驗收未通過（實測）：推送 `59cf4d0`（Python 與 Go 都故意格式不符）後，`format-autofix` 先推回 `0d31058`；`lint-autofix` 已 checkout 舊的 commit，推送被拒（fetch first）而失敗，重新執行失敗的 job 後才推回 `9d08468`，程式碼和 `216260d` 完全一致。根因是兩個修正 job 分屬兩個 workflow、推到同一個 PR 分支。使用者決定在這個 change 修好，做法是兩個修正 job 共用排隊的 concurrency group（見 design），新增 2.5、3.6、3.7、4.3、5.3，6.3 改在 5.3 之後重做。已完成任務的描述不變。
+
