@@ -7,9 +7,10 @@
  *
  * 做的事（對每個指定的 HTML）：
  *   1. 讀檔。
- *   2. 確認 HTML 裡有 archify classic 樣式預期的顏色變數；缺少時代表 archify 的輸出可能改版了，
- *      樣式層會失效，所以印出錯誤並結束（結束代碼非 0），不寫入任何檔案。
- *   3. 讀同資料夾的 leokit-theme.css。
+ *   2. 確認 HTML 裡 archify classic 的兩個顏色區塊（暗色與亮色）都有預期的變數；缺少時代表 archify 的輸出
+ *      可能改版了，樣式層會失效，所以印出是哪個區塊缺少哪些變數並結束（結束代碼非 0），不寫入任何檔案。
+ *      預期的變數、比對的範圍與例外，見下方「關於必要變數的檢查」。
+ *   3. 讀同資料夾的 leokit-theme.css（執行一開始就讀，必要變數也是從它推算出來的）。
  *   4. 若 HTML 已有 <style id="leokit-theme">…</style>，整段取代；沒有就加在 </head> 前。
  *   5. 寫回原檔。
  *   6. 若第 5 步寫入成功或確認已是最新，就把同資料夾的交付紀錄 <檔名>.delivery.json 改名為
@@ -37,16 +38,29 @@
  *   - 同名的 .delivery.pre-leokit.json 已存在時會被直接取代，只留最近一次改名的紀錄。
  *   - 只有寫入或確認已是最新的 HTML 才會改名；任何檔案檢查失敗時，所有交付紀錄都維持原樣。
  *
+ * 關於必要變數的檢查（2026-12-04 review 後加嚴）：
+ *   - 為什麼要檢查：樣式層是靠「蓋過 archify 的變數」生效的；archify 改版時若把某個變數改名或移除，
+ *     樣式層對那個變數就失效了，但畫面不會報錯，只是外觀悄悄跑掉，所以套用前先擋下來。
+ *   - 檢查哪些變數：從同資料夾的 leokit-theme.css 讀出亮色基本規則覆寫的全部變數，
+ *     扣掉只有 archify 3.3.x 才有的 --edge-label（NEW_VERSION_ONLY_VARIABLES），共 19 個；
+ *     舊版輸出沒有 --edge-label，把它列為必要會讓舊圖無法套用。
+ *     樣式檔多覆寫一個變數，這裡就多檢查一個，不需要再手動維護清單。
+ *   - 在哪裡檢查：只看 HTML 裡 classic 的兩個「最外層」區塊（不在 @media 之內），選擇器正好是
+ *     `:root, [data-theme="dark"]`（暗色）與 `[data-theme="light"]`（亮色）；兩個區塊都要有每個必要變數的定義。
+ *     不在整份 HTML 裡找，是因為 signal-flow、blueprint、editorial 與列印的區塊也定義了同名的變數，
+ *     classic 的定義被改名時，其他區塊會讓整份搜尋誤以為變數還在。
+ *   - 錯誤訊息會指出是哪個區塊缺少哪些變數，或找不到哪個區塊。
+ *
  * 關於圖的類型與 archify 版本（2026-12-04 以循序圖 sequence 實測後補充）：
  *   - 這支腳本與樣式檔適用於所有圖的類型（architecture、workflow、sequence…），腳本本身不判斷類型。
  *   - archify 的 classic 變數數量與「圖的類型」無關，而是與 archify 的版本有關：
  *     舊版（2026-10-24 產生的兩張舊圖）是 33 個；archify 3.3.x 的所有類型都是暗色 36 個、亮色 37 個
  *     （多了 --edge-label、--arrow-dashed、--arrow-security，亮色另多 --reader-accent）。
- *     下面的 REQUIRED_VARIABLES 是新舊版本都有的共同變數，所以兩種輸出都能通過檢查。
+ *     必要變數是樣式檔覆寫的變數中新舊版本都有的共同變數，所以兩種輸出都能通過檢查。
  *   - 新版多出的變數怎麼處理，寫在 leokit-theme.css 的檔頭（--edge-label 改用 LeoKit；
  *     --arrow-dashed、--arrow-security、--reader-accent 屬於分類色，不覆寫）。
  *   - 只有某一種圖的類型才需要的樣式（例如循序圖的泳道底色），寫在 leokit-theme.css 裡，
- *     以 svg 的屬性（data-motion-choreography）限定，不需要腳本分辨類型。
+ *     以「頁面裡有帶該屬性的 svg」（html:has(svg[data-motion-choreography="sequence"])）限定，不需要腳本分辨類型。
  */
 
 import { existsSync, renameSync } from 'node:fs';
@@ -69,11 +83,25 @@ const PRE_LEOKIT_RECORD_SUFFIX = '.delivery.pre-leokit.json';
 const HTML_EXTENSION_PATTERN = /\.html?$/i;
 
 /**
- * archify 的 classic 樣式一定會定義的顏色變數（新舊版 archify、各種圖的類型都有的共同變數）。
- * 這些變數若不存在，代表 archify 改版了（變數改名或移除），樣式層會失效，必須先停下來檢查。
- * 只有新版才有的變數（例如 --edge-label）不放在這裡，否則舊版輸出會無法套用。
+ * 樣式檔中「亮色基本規則」的選擇器（空白已整理成單一空格）。
+ * 腳本從這條規則讀出樣式檔覆寫了哪些變數，據此決定 HTML 裡必須有哪些變數；
+ * 所以 leokit-theme.css 的亮色基本規則若改了選擇器，這裡也要一起改。
  */
-const REQUIRED_VARIABLES = ['--panel', '--arrow', '--toolbar-bg', '--text'];
+const LIGHT_RULE_SELECTOR = '[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"])';
+
+/**
+ * 只有 archify 3.3.x 才有的變數：樣式檔有覆寫，但舊版 archify 的輸出沒有，所以不列入必要變數。
+ * 目前只有 --edge-label（訊息與邊的文字色，舊版輸出沒有這個變數）；
+ * 其餘樣式檔覆寫的變數，新舊版 archify 都有。
+ * 其他只有新版才有的變數（--arrow-dashed、--arrow-security、--reader-accent）樣式檔沒有覆寫，不需要列在這裡。
+ */
+const NEW_VERSION_ONLY_VARIABLES = ['--edge-label'];
+
+/** archify classic 暗色區塊（也是預設主題）的選擇器；比對時空白已整理成單一空格，所以換行與縮排不影響。 */
+const ARCHIFY_DARK_SELECTOR = ':root, [data-theme="dark"]';
+
+/** archify classic 亮色區塊的選擇器。 */
+const ARCHIFY_LIGHT_SELECTOR = '[data-theme="light"]';
 
 /** 結束代碼：處理過程有任何錯誤（檔案問題、缺少變數、找不到 </head> 等）。 */
 const EXIT_FAILURE = 1;
@@ -93,6 +121,15 @@ const EXISTING_BLOCK_PATTERN = new RegExp(
 /** 比對 HTML 的 </head> 結束標籤（不分大小寫，允許標籤內多餘的空白）。 */
 const HEAD_END_PATTERN = /<\/head\s*>/i;
 
+/** 比對 HTML 中的 <style> 標籤（含屬性），取出標籤裡的 CSS 文字；不分大小寫。帶 g 旗標，供 matchAll 使用。 */
+const STYLE_ELEMENT_PATTERN = /<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi;
+
+/** 比對 CSS 註解（含跨行）。 */
+const CSS_COMMENT_PATTERN = /\/\*[\s\S]*?\*\//g;
+
+/** 比對區塊內的變數定義：變數名稱後面接冒號；名稱前面必須是行首、空白、分號或左大括號，才不會誤認別的字串。帶 g 旗標，供 matchAll 使用。 */
+const VARIABLE_DEFINITION_PATTERN = /(?:^|[\s;{])(--[a-zA-Z0-9-]+)\s*:/g;
+
 /**
  * 以樣式檔的內容組出完整的 <style> 區塊。
  * @param {string} css 樣式檔的文字
@@ -103,17 +140,129 @@ function buildStyleBlock(css) {
 }
 
 /**
- * 找出 HTML 中沒有被定義的必要變數。
+ * 把選擇器的空白整理成固定寫法：連續空白變成一個空格，逗號後面固定一個空格。
+ * archify 把暗色選擇器寫成兩行（`:root,` 換行縮排 `[data-theme="dark"]`），整理後才能與常數比對。
+ * @param {string} selector 原本的選擇器文字
+ * @returns {string} 整理後的選擇器
+ */
+function normalizeSelector(selector) {
+  return selector.trim().replace(/\s+/g, ' ').replace(/\s*,\s*/g, ', ');
+}
+
+/**
+ * 把一段 CSS 文字拆成「帶大括號的區塊」清單，記下每個區塊的選擇器（或 @ 規則的開頭）、內容與巢狀深度。
+ * 這不是完整的 CSS 解析器，只處理 archify 與樣式檔用到的寫法：
+ * 先去掉註解，再逐字掃描大括號，字串（引號）內的大括號不算；
+ * @media 之類的區塊也是一個區塊，裡面的規則深度加一，所以可以用深度分辨「最外層」與「在 @media 裡」。
+ * @param {string} css CSS 文字
+ * @returns {{selector: string, body: string, depth: number}[]} 區塊清單，順序為「結束」的先後；
+ *   各欄位：selector 是整理過空白的選擇器；body 是大括號內的文字（不含大括號）；depth 是巢狀深度，最外層為 0
+ */
+function parseCssBlocks(css) {
+  const text = css.replace(CSS_COMMENT_PATTERN, '');
+  const blocks = [];
+  /** 還沒遇到結束大括號的區塊；每筆記著它的選擇器文字與內容的起點。 */
+  const openBlocks = [];
+  /** 目前這段選擇器文字的起點：上一個大括號或分號之後。 */
+  let preludeStart = 0;
+  /** 正在字串（引號）裡時，記著是哪一種引號；不在字串裡時為空字串。 */
+  let quote = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quote !== '') {
+      if (char === '\\') {
+        index += 1;
+      } else if (char === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === '{') {
+      openBlocks.push({ prelude: text.slice(preludeStart, index), bodyStart: index + 1 });
+      preludeStart = index + 1;
+    } else if (char === '}') {
+      const opened = openBlocks.pop();
+      if (opened) {
+        blocks.push({
+          selector: normalizeSelector(opened.prelude),
+          body: text.slice(opened.bodyStart, index),
+          depth: openBlocks.length,
+        });
+      }
+      preludeStart = index + 1;
+    } else if (char === ';' && openBlocks.length === 0) {
+      // 最外層的 @import、@charset 之類沒有大括號的規則，結束後下一段選擇器才從這裡之後算起
+      preludeStart = index + 1;
+    }
+  }
+  return blocks;
+}
+
+/**
+ * 找出一段 CSS 區塊內容中有定義的變數名稱。
  * 判斷方式：找「變數名稱後面接冒號」的寫法，例如 `--panel: …`；
  * 單純被 var(--panel) 引用不算定義，`--panel-border:` 也不會被誤認成 `--panel:`。
- * @param {string} html 要檢查的 HTML（呼叫前必須先移除既有的樣式層，否則樣式層自己的定義會讓檢查失去意義）
- * @returns {string[]} 缺少的變數名稱；全部都有時為空陣列
+ * @param {string} body 區塊內容（已去掉註解）
+ * @returns {Set<string>} 有定義的變數名稱
  */
-function findMissingVariables(html) {
-  return REQUIRED_VARIABLES.filter((name) => {
-    const definition = new RegExp(`(?:^|[\\s;{])${name}\\s*:`);
-    return !definition.test(html);
-  });
+function collectDefinedVariables(body) {
+  return new Set(Array.from(body.matchAll(VARIABLE_DEFINITION_PATTERN), (match) => match[1]));
+}
+
+/**
+ * 從樣式檔算出「HTML 裡 classic 區塊必須有」的變數：亮色基本規則覆寫的全部變數，扣掉只有新版 archify 才有的。
+ * @param {string} css 樣式檔的文字
+ * @returns {string[]} 必要變數名稱，依樣式檔中出現的順序、不重複
+ * @throws {Error} 樣式檔找不到亮色基本規則，或規則裡一個變數都沒有時，錯誤訊息為正體中文
+ */
+function deriveRequiredVariables(css) {
+  const lightRule = parseCssBlocks(css).find((block) => block.selector === LIGHT_RULE_SELECTOR);
+  if (!lightRule) {
+    throw new Error(
+      `leokit-theme.css 找不到亮色基本規則（選擇器 ${LIGHT_RULE_SELECTOR}），無法推算必要變數；` +
+        '若樣式檔的選擇器改了，請同步修改這支腳本的 LIGHT_RULE_SELECTOR。',
+    );
+  }
+  const required = Array.from(collectDefinedVariables(lightRule.body)).filter(
+    (name) => !NEW_VERSION_ONLY_VARIABLES.includes(name),
+  );
+  if (required.length === 0) {
+    throw new Error('leokit-theme.css 的亮色基本規則沒有任何變數定義，無法推算必要變數。');
+  }
+  return required;
+}
+
+/**
+ * 檢查 HTML 裡 archify classic 的暗色與亮色區塊，找出缺少的必要變數。
+ * 只看最外層（不在 @media 之內）、選擇器正好是 ARCHIFY_DARK_SELECTOR 或 ARCHIFY_LIGHT_SELECTOR 的區塊；
+ * 同一個選擇器若有多個最外層區塊，把它們的定義合起來看（瀏覽器也會合併）。
+ * @param {string} html 要檢查的 HTML（呼叫前必須先移除既有的樣式層，否則樣式層自己的定義會讓檢查失去意義）
+ * @param {string[]} requiredVariables 必要變數名稱
+ * @returns {string[]} 問題說明，一個區塊一條；全部都有時為空陣列
+ */
+function findMissingVariables(html, requiredVariables) {
+  const blocks = Array.from(html.matchAll(STYLE_ELEMENT_PATTERN), (match) => parseCssBlocks(match[1])).flat();
+  const targets = [
+    { label: '暗色', selector: ARCHIFY_DARK_SELECTOR },
+    { label: '亮色', selector: ARCHIFY_LIGHT_SELECTOR },
+  ];
+
+  const problems = [];
+  for (const { label, selector } of targets) {
+    const matched = blocks.filter((block) => block.depth === 0 && block.selector === selector);
+    if (matched.length === 0) {
+      problems.push(`找不到 classic ${label}區塊（最外層、選擇器為 ${selector}）`);
+      continue;
+    }
+    const defined = new Set(matched.flatMap((block) => Array.from(collectDefinedVariables(block.body))));
+    const missing = requiredVariables.filter((name) => !defined.has(name));
+    if (missing.length > 0) {
+      problems.push(`classic ${label}區塊（${selector}）缺少變數：${missing.join('、')}`);
+    }
+  }
+  return problems;
 }
 
 /**
@@ -122,16 +271,17 @@ function findMissingVariables(html) {
  * 沒有就加在 </head> 前。
  * @param {string} html 原本的 HTML
  * @param {string} css 樣式檔的文字
+ * @param {string[]} requiredVariables HTML 的 classic 暗色與亮色區塊都必須有的變數名稱
  * @returns {string} 加入（或取代）樣式層之後的 HTML
  * @throws {Error} 缺少預期的變數、樣式檔內含 </style>、或找不到 </head> 時，錯誤訊息為正體中文
  */
-function applyTheme(html, css) {
+function applyTheme(html, css, requiredVariables) {
   // 先把既有的樣式層拿掉再檢查變數：樣式層本身也定義了這些變數，不拿掉會讓缺少變數的 HTML 誤判為正常
   const baseHtml = html.replace(EXISTING_BLOCK_PATTERN, '');
-  const missing = findMissingVariables(baseHtml);
-  if (missing.length > 0) {
+  const problems = findMissingVariables(baseHtml, requiredVariables);
+  if (problems.length > 0) {
     throw new Error(
-      `找不到 classic 樣式預期的變數定義：${missing.join('、')}。` +
+      `${problems.join('；')}。` +
         'archify 的輸出可能已改版（變數改名或移除），樣式層可能不再有效；' +
         '請先對照新版 archify 的變數清單，更新 leokit-theme.css 與這支腳本，再重新套用。',
     );
@@ -167,10 +317,11 @@ function applyTheme(html, css) {
  * 讀取一個 HTML 並算出套用樣式層後的內容，但還不寫入。
  * @param {string} filePath HTML 檔案路徑
  * @param {string} css 樣式檔的文字
+ * @param {string[]} requiredVariables 必要變數名稱
  * @returns {Promise<{filePath: string, original: string, updated: string}>} 原內容與新內容
  * @throws {Error} 讀檔失敗或套用規則不符時，錯誤訊息為正體中文
  */
-async function prepareFile(filePath, css) {
+async function prepareFile(filePath, css, requiredVariables) {
   let original;
   try {
     original = await readFile(filePath, 'utf8');
@@ -180,7 +331,7 @@ async function prepareFile(filePath, css) {
     }
     throw new Error(`無法讀取檔案（${error.code ?? error.message}）。`);
   }
-  return { filePath, original, updated: applyTheme(original, css) };
+  return { filePath, original, updated: applyTheme(original, css, requiredVariables) };
 }
 
 /**
@@ -238,12 +389,22 @@ async function main(filePaths) {
     return;
   }
 
+  // 必要變數從樣式檔推算；推算失敗（樣式檔被改壞）時一個檔案都不處理
+  let requiredVariables;
+  try {
+    requiredVariables = deriveRequiredVariables(css);
+  } catch (error) {
+    console.error(`錯誤：${THEME_CSS_PATH}\n  ${error.message}`);
+    process.exitCode = EXIT_FAILURE;
+    return;
+  }
+
   // 第一階段：逐一檢查並算出新內容，不寫入；錯誤先收集起來，一次全部列出
   const prepared = [];
   let failed = false;
   for (const filePath of filePaths) {
     try {
-      prepared.push(await prepareFile(filePath, css));
+      prepared.push(await prepareFile(filePath, css, requiredVariables));
     } catch (error) {
       failed = true;
       console.error(`錯誤：${filePath}\n  ${error.message}`);

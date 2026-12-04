@@ -6159,20 +6159,46 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
  * 【循序圖的泳道】循序圖（sequence）的「階段」是畫在整張圖上的泳道，所有訊息文字與標籤都在泳道裡面，
  *   而標籤與說明文字的底下有一塊 --mask 色的不透明底（用來遮住底下的線）。
  *   架構圖的 --lane-fill 用 LeoKit 的 --bg-subtle 時，標籤底色（--bg-surface）比泳道淺（亮色）或深（暗色），
- *   在循序圖會變成一塊一塊貼紙；所以循序圖（svg 帶 data-motion-choreography="sequence"）的泳道底色
+ *   在循序圖會變成一塊一塊貼紙；所以循序圖頁面的泳道底色
  *   改成與 --mask 相同的 --bg-surface，只靠泳道框線（--border-default）分出階段，
  *   與 archify 原本幾乎透明的泳道底色相近，標籤底色就和泳道融在一起。
- *   架構圖與其他類型的圖不受影響（選擇器只命中循序圖的 svg）。
+ *   「循序圖頁面」指頁面裡有 svg 帶 data-motion-choreography="sequence"，
+ *   以 html:has(svg[data-motion-choreography="sequence"]) 判斷。
+ *   這個規則不是寫在 svg 上，而是寫在這種頁面的 html 本身，以及其中帶 data-theme 的元素
+ *   （匯出時放的暫時 div，原因見下方「為什麼不能只寫 html」）：
+ *   原本寫在 svg 上時，html 與暫時 div 都讀不到這個值，匯出的 SVG 泳道底色會退回 --bg-subtle（變成色塊）。
+ *   現在 html 與暫時 div 讀到的 --lane-fill 都是 --bg-surface，畫面上的 svg 再從 html 繼承，畫面與匯出一致。
+ *   選擇器比一般的亮暗規則多了 :has() 的條件，權重較高；架構圖與其他類型的圖沒有這種 svg，不受影響。
+ *   archify 的 --lane-fill 只用在 svg 內的泳道（.c-lane、.c-lane-wash），HTML 介面不會被影響。
  *
  * 【加入方式】由 apply-leokit-theme.mjs 把這個檔案的全部內容放進一個 id 為 leokit-theme 的
  *   style 標籤，插在 HTML 的 head 結束標籤前；重複執行會整段取代，結果相同。
  *   因為內容會被放進 style 標籤，這個檔案裡不可以出現 style 結束標籤的字樣（腳本會檢查）。
+ *   腳本也會讀這個檔案的亮色基本規則（下方「一、亮色主題」），把裡面覆寫的變數（扣掉只有新版 archify
+ *   才有的 --edge-label）當成「HTML 裡 classic 區塊必須有的變數」來檢查；
+ *   所以亮色基本規則的選擇器若要改，腳本裡的 LIGHT_RULE_SELECTOR 要一起改。
  *
  * 【選擇器說明】archify 的 classic 變數寫在 `:root, [data-theme="dark"]`（暗色，也是預設）
  *   與 `[data-theme="light"]`（亮色）。下面兩組選擇器的權重都比它們高，而且只命中 classic，
  *   所以不需要 !important，也不會碰到其他樣式：
- *   - 亮色：html 的 data-theme 為 light，且沒有 data-preset 或 data-preset 為 classic。
- *   - 暗色：html 沒有 data-theme 或 data-theme 為 dark，且沒有 data-preset 或 data-preset 為 classic。
+ *   - 亮色：`[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"])`
+ *     命中「data-theme 為 light，且沒有 data-preset 或 data-preset 為 classic」的元素。
+ *   - 暗色：`:is(html:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"])`
+ *     命中「html 沒有 data-theme，或任何元素的 data-theme 為 dark」，而且沒有 data-preset 或 data-preset 為 classic 的元素。
+ *     只有 html 沒有 data-theme 時算暗色（沒指定主題時的預設）；其他元素沒有 data-theme 時要繼承 html 的值，所以不算。
+ *   權重（ID、屬性與偽類、標籤，由高到低）：亮色 (0,2,0)、暗色 (0,2,1)；
+ *   archify 的 `:root`、`[data-theme="dark"]`、`[data-theme="light"]` 都是 (0,1,0)，所以不需要 !important。
+ *   :is() 的權重取括號內最高的一項，:not() 取括號內的權重。
+ *
+ * 【為什麼不能只寫 html】圖工具列的「匯出 SVG」不直接讀畫面上 html 的值：
+ *   它會在 body 裡放一個暫時的 div（帶 data-theme，以及與 html 相同的 data-preset；html 沒有 data-preset 時用 classic），
+ *   再從這個 div 的計算樣式讀出顏色變數，寫進匯出的檔案。
+ *   選擇器若以 html 開頭（例如 html[data-theme="light"]），碰不到這個暫時 div，匯出的 SVG 會拿到 archify 原本的顏色，
+ *   不是 LeoKit 的。所以上面兩組選擇器不限定 html，而是命中「任何帶 data-theme 的元素」，包含這個暫時 div。
+ *   點陣圖（PNG 等）匯出在沒有指定主題時，直接讀 html 的值，所以 html 也要命中，兩者都涵蓋。
+ *   暫時 div 是在螢幕媒體下計算樣式，不是列印，所以下面包住顏色規則的 `@media not print` 不影響匯出。
+ *   data-preset 為其他樣式（signal-flow、blueprint、editorial）時，暫時 div 也帶同樣的 data-preset，
+ *   不會命中這裡的規則，匯出的是 archify 原本的顏色。
  */
 
 /*
@@ -6183,7 +6209,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 @media not print {
 
   /* ========== 一、亮色主題（classic） ========== */
-  html[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"]) {
+  [data-theme="light"]:is(:not([data-preset]), [data-preset="classic"]) {
     /* 畫布與格線 */
     --bg: #f5f6f8;                 /* LeoKit --bg-canvas：整頁背景 */
     --grid: #e4e7ec;               /* LeoKit --border-subtle：格線（classic 不畫格線，仍保持一致） */
@@ -6218,7 +6244,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   }
 
   /* ========== 二、暗色主題（classic，也是沒有指定主題時的預設） ========== */
-  html:is(:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"]) {
+  :is(html:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"]) {
     /* 畫布與格線 */
     --bg: #0e1116;                 /* LeoKit --bg-canvas：整頁背景 */
     --grid: #262c36;               /* LeoKit --border-subtle：格線（classic 不畫格線，仍保持一致） */
@@ -6252,14 +6278,21 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     --toolbar-menu-bg: #1d222a;    /* LeoKit --bg-elevated：下拉選單底色 */
   }
 
-  /* ========== 三之一、循序圖（sequence）的泳道底色，原因見檔頭「循序圖的泳道」 ========== */
+  /*
+   * ========== 三之一、循序圖（sequence）的泳道底色，原因見檔頭「循序圖的泳道」 ==========
+   * 每組各有兩個選擇器：第一個命中含循序圖頁面的 html 本身，第二個命中其中帶 data-theme 的元素
+   *（匯出時放在 body 裡的暫時 div）。權重比上面的亮暗規則高，所以會蓋過上面的 --lane-fill。
+   */
+
   /* 亮色：與 --mask 相同的 LeoKit --bg-surface */
-  html[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"]) svg[data-motion-choreography="sequence"] {
+  html:has(svg[data-motion-choreography="sequence"])[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"]),
+  html:has(svg[data-motion-choreography="sequence"]) [data-theme="light"]:is(:not([data-preset]), [data-preset="classic"]) {
     --lane-fill: #ffffff;          /* LeoKit --bg-surface：與 --mask 相同，標籤底色才不會在泳道裡露出一塊 */
   }
 
   /* 暗色（也是沒有指定主題時的預設） */
-  html:is(:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"]) svg[data-motion-choreography="sequence"] {
+  html:has(svg[data-motion-choreography="sequence"]):is(html:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"]),
+  html:has(svg[data-motion-choreography="sequence"]) [data-theme="dark"]:is(:not([data-preset]), [data-preset="classic"]) {
     --lane-fill: #161a20;          /* LeoKit --bg-surface：與 --mask 相同 */
   }
 }

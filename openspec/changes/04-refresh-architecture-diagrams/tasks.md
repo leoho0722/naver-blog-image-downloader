@@ -26,8 +26,8 @@
 - [x] 4.1 [after: 3.1, 3.3] 主對話依 design「不放進圖的識別值」與「內容與畫法」的共用名詞，驗收 6 張圖的整體一致性與識別值：先以最終的 `.archify/leokit/` 樣式檔與套用腳本對 6 個 HTML 重新套用一次。完成後：對 6 個 HTML（5 張進 git、第 6 張只在本機）執行 design Implementation Contract 中的識別值搜尋指令沒有輸出，以及依該處的做法搜尋 `infra/params/` 中的 bucket 名稱、API ID 與函式名稱，都沒有結果；6 個 HTML 都含 `<style id="leokit-theme">` 且都不含 `data-archify-update-notice`，再對 6 個檔案執行一次套用腳本後檔案內容都不變，`archify check --json` 都回 `ok: true`；以 Claude in Chrome 依序開啟 6 張圖，總覽與細節圖的元件名稱一致，`classic` 亮暗兩組都是 LeoKit 外觀；6 個 HTML 的實際大小記錄在本檔的驗收紀錄。
 - [x] 4.2 [after: 4.1] 主對話依 design「Artifact 發布」發布一個 artifact「Naver Blog 圖片下載器｜架構圖」：先執行 Artifact 工具的 quickstart 並讀 artifact-design 指引，首頁以 LeoKit 的 token 呈現並列出 6 張圖的標題、說明與入口，6 個已套用 LeoKit 樣式層的 HTML 以檔案形式放在同一個 artifact；首頁與暫存檔放在 scratchpad。完成後：發布成功且 artifact 為私有；以 Claude in Chrome 開啟 artifact，首頁可進入每張圖，各圖的 `classic` 亮暗兩組是 LeoKit 外觀；首頁不含識別值；artifact 的網址只回報給使用者，不寫進 repo。
 - [ ] 4.3 [after: 4.1, 4.5] 主對話推送分支並開 PR，PR 說明列出五張圖與各自涵蓋的範圍。完成後：PR 的 CI 全部通過、審查沒有需要修正的問題，依使用者指示合併；PR 編號與合併 commit 記錄在本檔的驗收紀錄。
-- [ ] 4.4 [after: 4.2] Luna 依 design「外觀套用 LeoKit」的匯出一段與「LeoKit 樣式層的產生與套用」的檢查範圍，修改 `.archify/leokit/leokit-theme.css` 與 `apply-leokit-theme.mjs`：顏色規則同時命中 `html` 與 archify 匯出時放在 `body` 中的暫時 `div`；循序圖的泳道底色改為命中含循序圖頁面的 `html` 與其中帶 `data-theme` 的元素；必要變數改為樣式檔覆寫的變數中新舊版都有的全部變數，只在 `classic` 的兩個區塊中比對。完成後：在 scratchpad 的圖副本上，以 archify 匯出程式相同的方式（暫時 `div`）讀出的變數，`classic` 亮暗兩組都是 LeoKit 的值，`editorial` 等其他樣式仍是 archify 的值；循序圖副本的 `html` 與暫時 `div` 的 `--lane-fill` 都是 `--bg-surface` 的值；舊圖副本與新圖副本套用後原地 `archify check --json` 回 `ok: true`、再套用內容不變；刪除 `classic` 區塊中任一個必要變數（例如 `--mask`）但其他樣式仍有定義的副本，腳本結束代碼 1 且不寫入。
-- [ ] 4.5 [after: 4.4] 主對話以 4.4 之後的樣式檔與腳本對 6 個 HTML 重新套用，重跑 4.1 的檢查（識別值、`infra/params/` 的值、更新提示、`archify check`、冪等），以 Claude in Chrome 確認畫面上的 `classic` 亮暗兩組仍是 LeoKit 外觀，並以與匯出相同的暫時 `div` 讀出 LeoKit 的值；再以同一個 artifact 重新發布 6 個 HTML。完成後：6 個 HTML 的新大小與上述結果記錄在本檔的驗收紀錄，artifact 的新版本以 Claude in Chrome 開啟可進入各圖。
+- [x] 4.4 [after: 4.2] Luna 依 design「外觀套用 LeoKit」的匯出一段與「LeoKit 樣式層的產生與套用」的檢查範圍，修改 `.archify/leokit/leokit-theme.css` 與 `apply-leokit-theme.mjs`：顏色規則同時命中 `html` 與 archify 匯出時放在 `body` 中的暫時 `div`；循序圖的泳道底色改為命中含循序圖頁面的 `html` 與其中帶 `data-theme` 的元素；必要變數改為樣式檔覆寫的變數中新舊版都有的全部變數，只在 `classic` 的兩個區塊中比對。完成後：在 scratchpad 的圖副本上，以 archify 匯出程式相同的方式（暫時 `div`）讀出的變數，`classic` 亮暗兩組都是 LeoKit 的值，`editorial` 等其他樣式仍是 archify 的值；循序圖副本的 `html` 與暫時 `div` 的 `--lane-fill` 都是 `--bg-surface` 的值；舊圖副本與新圖副本套用後原地 `archify check --json` 回 `ok: true`、再套用內容不變；刪除 `classic` 區塊中任一個必要變數（例如 `--mask`）但其他樣式仍有定義的副本，腳本結束代碼 1 且不寫入。
+- [x] 4.5 [after: 4.4] 主對話以 4.4 之後的樣式檔與腳本對 6 個 HTML 重新套用，重跑 4.1 的檢查（識別值、`infra/params/` 的值、更新提示、`archify check`、冪等），以 Claude in Chrome 確認畫面上的 `classic` 亮暗兩組仍是 LeoKit 外觀，並以與匯出相同的暫時 `div` 讀出 LeoKit 的值；再以同一個 artifact 重新發布 6 個 HTML。完成後：6 個 HTML 的新大小與上述結果記錄在本檔的驗收紀錄，artifact 的新版本以 Claude in Chrome 開啟可進入各圖。
 
 ## 變更紀錄
 
@@ -151,3 +151,16 @@
 
 - `/spectra-review` 指出：圖工具列匯出的 SVG 不是 LeoKit 配色（archify 從暫時的 `div` 讀變數，樣式檔只寫在 `html` 上）；循序圖匯出時泳道底色變回色塊；套用腳本的必要變數檢查只查 4 個且在整份 HTML 中找。`/spectra-verify` 也建議只在 `classic` 區塊中比對。使用者決定兩個都修。主對話讀 archify 的匯出程式確認原因：`@media not print` 不影響暫時 `div` 的計算樣式，不需要改。design 已補上匯出與檢查範圍；新增 4.4（修改樣式檔與腳本）與 4.5（重新套用、重跑驗收、重新發布 artifact），4.3 改為在 4.5 之後。4.1 與 4.2 的紀錄保留，4.5 補上新的結果。
 - `/spectra-verify` 另指出 proposal 與 design 的完成條件漏列 `.gitattributes`，已補上。
+
+### 4.4 匯出時的 LeoKit 配色與必要變數檢查（2026-12-04）
+
+- 由 `sonnet-xhigh-implementer` 修改 `.archify/leokit/leokit-theme.css`：亮色選擇器改為 `[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"])`、暗色改為 `:is(html:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"])`（權重 (0,2,0)／(0,2,1)，高於 archify 的 (0,1,0)），同時命中 `html` 與 archify 匯出時放在 `body` 中的暫時 `div`；循序圖的泳道底色改為命中 `html:has(svg[data-motion-choreography="sequence"])` 本身與其中帶 `data-theme` 的元素，刪除原本寫在 `svg` 上的規則；`@media not print` 與字型規則不變。
+- 修改 `apply-leokit-theme.mjs`：必要變數改為從樣式檔亮色基本規則推算（19 個，例外 `--edge-label`），只在 HTML 最外層、選擇器正好是 `:root, [data-theme="dark"]` 與 `[data-theme="light"]` 的區塊比對，錯誤訊息指出缺少的區塊與變數；樣式檔的亮色選擇器若改了而腳本的 `LIGHT_RULE_SELECTOR` 沒跟著改，結束代碼 1 並說明。其他行為不變。
+- 實作者驗證（scratchpad 副本）：套用、冪等、`archify check` 回 `ok: true`；以暫時 `div` 讀出的 `classic` 亮暗兩組是 LeoKit 的值、其他三種樣式與沒有樣式層時逐一相同；循序圖 `html` 與暫時 `div` 的 `--lane-fill` 為 `#ffffff`／`#161a20`；畫面上全部元素的顏色與字型計算值和修改前相同（循序圖只差 `html` 上的 `--lane-fill`，即本次修正）；刪除 `classic` 暗色或亮色區塊的 `--mask`（其他樣式仍有定義）時結束代碼 1 且不寫入；舊版輸出副本照常套用。主對話審閱了程式碼差異。匯出 SVG 的字型由 archify 固定為 JetBrains Mono，不在本次範圍。
+
+### 4.5 重新套用、驗收與重新發布（2026-12-04）
+
+- 以 4.4 之後的樣式檔與腳本對 6 個 HTML 重新套用：6 個都「已套用」，再套用一次 6 個都「已是最新」且 sha256 相同。識別值搜尋（另加 `/private/tmp`）沒有輸出；`infra/params/` 的 12 個參數值（排除一般字串）在 6 個 HTML 中都是 0 筆；6 個都不含更新提示、都含一個樣式層，原地 `archify check --json` 都回 `ok: true`。
+- Claude in Chrome：6 張圖以 archify 匯出相同方式建立的暫時 `div` 讀出 `classic` 亮色 `#f5f6f8`、`#ffffff`、`#14171a`、`#7e858f`，暗色 `#0e1116`、`#161a20`、`#ebeef2`、`#737c88`，`editorial` 為 archify 原值；循序圖的 `html` 與暫時 `div` 的 `--lane-fill` 亮暗為 `#ffffff`／`#161a20`，其他圖為 `#eceef2`／`#232935`；畫面外觀與修改前相同。
+- 大小（bytes）：`naver-overview.html` 1,033,332；`naver-web.html` 1,033,611；`naver-backend.html` 1,007,751；`naver-backend-go.html` 1,003,385；`naver-github-workflows.html` 1,053,020；`naver-api-flow.html`（只在本機與 artifact）990,679。進 git 的 5 個合計 5,131,099。
+- 以同一個 artifact 重新發布（第 3 版）6 個 HTML；以 Claude in Chrome 開啟，從首頁系統圖點選「Python 函式」可進入 Python Backend 圖，外觀為 LeoKit。
