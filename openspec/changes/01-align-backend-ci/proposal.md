@@ -21,6 +21,7 @@
 - 後端改版號要一併更新 `uv.lock`：`uv.lock` 記錄了專案本身的版號，只改 `pyproject.toml` 的版號會讓 CI 的 `uv sync --locked` 失敗（已實測）；文件改寫成以 `uv version --bump patch` 改版號（或改完執行 `uv lock`），`test_build_config.py` 也看守兩邊的版號相同，本機就能看到清楚的錯誤訊息。
 - 文件補上分支保護的必要檢查說明：本 repo 的 PR 上修不掉的問題只會讓修正 job 失敗、檢查 job 維持通過，設定必要檢查時兩個修正 job 也要列入。
 - 同步更新因這個 change 而過時的文件：根目錄 `README.md` 技術棧的 Python 版本、`.github/workflows/deploy-test.yml` 提到 pip 的註解、`.archify` 的 GitHub Workflows 圖（Backend CI 與 Backend Go CI 的節點與說明卡）。
+- 依 PR AI Review（LKAIKit）的可選優化，使用者選擇一併處理：Dockerfile 的基底映像與 uv 映像改以 `tag@sha256:<digest>` 固定，`test_build_config.py` 看守兩處都帶 digest；`COPY src/` 之後以虛擬環境的 python 預先編譯 `/var/task` 的程式，縮短冷啟動；Ruff 預設排除資料夾的清單綁定實測時的 Ruff 版本，升級 Ruff 就提醒重新確認；兩個修正 job 的 `cancel-in-progress: false` 註解改寫得更精確；英文 README 補上英文的章節說明；`isUVProgram` 改用 `programName`；`infra/contract/workflows/helpers_test.go` 與 `apps/backend/tests/test_build_config.py` 依主題拆檔（只搬移，不改行為）。
 - `apps/backend/pyproject.toml` 版號從 2.0.0 bump 到 2.0.1（patch）：映像的基底與安裝方式改變，而且 Backend CI 的 push 會接著觸發 Backend CD，沒有 bump 會失敗。
 
 ## Non-Goals (optional)
@@ -46,7 +47,7 @@
   - New:
     - `apps/backend/.python-version`
     - `apps/backend/uv.lock`（本機原本就有，但被忽略、從未納入版控）
-    - `apps/backend/tests/test_build_config.py`
+    - `apps/backend/tests/test_build_config.py`（依主題拆成 `test_build_config_dockerfile.py`、`test_build_config_versions.py`、`test_build_config_ruff.py` 與共用的 `build_config_support.py`，原檔刪除）
   - Modified:
     - `apps/backend/pyproject.toml`
     - `apps/backend/.gitignore`
@@ -58,7 +59,7 @@
     - `.github/workflows/backend-go-ci.yml`
     - `infra/contract/workflows/backend_ci_test.go`
     - `infra/contract/workflows/backend_go_ci_test.go`
-    - `infra/contract/workflows/helpers_test.go`
+    - `infra/contract/workflows/helpers_test.go`（依主題拆出六個 `*_rules_test.go`）
     - `apps/backend/README.md`
     - `apps/backend/docs/README_zh-TW.md`
     - `apps/backend/docs/README_en-US.md`

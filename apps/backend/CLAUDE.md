@@ -40,7 +40,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - **測試**：手動觸發 Deploy Test workflow，輸入要部署的分支或 commit；模板與參數檔一律取自 `main`。
 - **帳戶基礎 stack**：本機以暫時啟用的 `naver-prod-deployer` 部署，不由 CD 部署。
 - 函式的記憶體、逾時、環境變數與 IAM 權限以 `infra/photo-resources.yaml` 為唯一來源；不要在主控台或用 AWS CLI 手動修改，下次部署會被蓋回。要改就改模板。
-- 後端程式、共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）或其參數檔有變動，都要 bump `pyproject.toml` 的 `project.version`，否則 Backend CD 在版號檢查失敗、不部署。改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），它會一併更新 `uv.lock` 裡記錄的專案版號；手動改了 `pyproject.toml` 的版號就要接著執行 `uv lock`，否則 CI 的 `uv sync --locked` 會失敗（`tests/test_build_config.py` 也會檢查兩邊的版號是否相同）。
+- 後端程式、共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）或其參數檔有變動，都要 bump `pyproject.toml` 的 `project.version`，否則 Backend CD 在版號檢查失敗、不部署。改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），它會一併更新 `uv.lock` 裡記錄的專案版號；手動改了 `pyproject.toml` 的版號就要接著執行 `uv lock`，否則 CI 的 `uv sync --locked` 會失敗（`tests/test_build_config_versions.py` 也會檢查兩邊的版號是否相同）。
 - 新增或調整路由時，Lambda 的路由在 `src/routes/`，API Gateway 的路由與呼叫權限在 `infra/api-gateway.yaml`，兩邊都要改。
 
 ### 測試
@@ -91,7 +91,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - Python 版本：3.12，寫在 `.python-version`；本機、CI 與 Lambda 映像（基底 `mcr.microsoft.com/playwright/python:v1.65.3-noble`）用同一個次版本。
 - 依賴一律以 uv 管理：宣告在 `pyproject.toml`（正式依賴在 `[project].dependencies`，ruff 在 `dev` 群組），鎖定版本在 `uv.lock`，不要用 pip 或 `requirements.txt`；uv 本身的版本寫在 `[tool.uv] required-version`。
 - 改了依賴就執行 `uv lock` 重新鎖定，並把 `uv.lock` 一起 commit；CI 以 `uv sync --locked` 安裝，`uv.lock` 過期會直接失敗。
-- 升級 Playwright 時，`pyproject.toml` 的 `playwright==X.Y.Z` 與 Dockerfile 基底映像的 `vX.Y.Z-noble` 要一起改；uv 版本（`required-version` 與 Dockerfile 的 uv 映像）、Python 版本（`.python-version`、`requires-python`、ruff 的 `target-version` 與 Dockerfile 的 `UV_PYTHON`）同理，`tests/test_build_config.py` 會檢查這幾處是否一致。
+- 升級 Playwright 時，`pyproject.toml` 的 `playwright==X.Y.Z` 與 Dockerfile 基底映像的 `vX.Y.Z-noble` 要一起改；uv 版本（`required-version` 與 Dockerfile 的 uv 映像）、Python 版本（`.python-version`、`requires-python`、ruff 的 `target-version` 與 Dockerfile 的 `UV_PYTHON`）同理，`tests/test_build_config_dockerfile.py` 與 `tests/test_build_config_versions.py` 會檢查這幾處是否一致。Dockerfile 的基底映像與 uv 映像都以 `tag@sha256:<digest>` 固定（tag 可被重新指向，digest 鎖定確切內容，映像才能重現），升級時 digest 要一起改，以 `docker buildx imagetools inspect <映像:tag>` 查多架構 index 的 Digest（不是單一架構的）；`tests/test_build_config_dockerfile.py` 會檢查兩處都帶 digest。
 - 常用指令（在 `apps/backend` 執行）：
 
   ```bash

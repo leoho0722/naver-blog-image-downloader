@@ -9,6 +9,10 @@
 - [x] 1.7 [after: 1.4] 落實 design 的「不安全的修正也不能從 Ruff 的設定打開」：`apps/backend/tests/test_build_config.py` 看守 `pyproject.toml` 的 `[tool.ruff]` 沒有把 `unsafe-fixes` 設為 true、`apps/backend` 沒有 `ruff.toml` 或 `.ruff.toml`；`lint.extend-safe-fixes` 不受限制；verification：`PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests` 通過，且暫時在 `[tool.ruff]` 加上 `unsafe-fixes = true`、或建立空的 `apps/backend/ruff.toml` 時，對應測試失敗，改回後通過。
 - [x] 1.8 [after: 1.7] 落實 design 修訂後的「找設定檔時略過的資料夾」：`apps/backend/tests/test_build_config.py` 找另外的 Ruff 設定檔時，只略過 Ruff 預設排除清單中的資料夾名稱、`__pycache__` 與 `UV_PROJECT_ENVIRONMENT` 指向的資料夾，不再一概略過 `.` 開頭的資料夾；verification：unittest 全部通過，原本「`.hidden` 底下的設定檔不算」的案例改成必須被找到，且暫時建立 `apps/backend/.scripts/ruff.toml` 時 `test_no_extra_ruff_config_files` 失敗，刪除後通過。
 - [x] 1.9 [after: 1.7] 落實 design「版號」的 `uv.lock` 規則：`apps/backend/tests/test_build_config.py` 看守 `uv.lock` 裡專案本身（名稱等於 `project.name`）的版號等於 `pyproject.toml` 的 `project.version`，失敗訊息提示以 `uv version --bump patch` 改版號或改完執行 `uv lock`；verification：unittest 全部通過，且暫時只把 `pyproject.toml` 的版號改成 2.0.2 時對應測試失敗，改回後通過。
+- [x] 1.10 [after: 1.9] 落實 design「映像以 digest 固定」：`apps/backend/Dockerfile` 的基底映像改為 `mcr.microsoft.com/playwright/python:v1.65.3-noble@sha256:480ed4660a817474a498c4d4f8cd58871a6d4354e57aa048d8ed53c3f2cc17f6`、uv 映像改為 `ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f`；`test_build_config.py` 看守兩處都帶 64 碼的 `@sha256:` digest，版號比對照舊；`apps/backend/CLAUDE.md` 的升級說明寫明版號與 digest 要一起改，以及以 `docker buildx imagetools inspect <映像:tag>` 查詢 index 的 digest；verification：unittest 通過，且在 scratchpad 副本拿掉任一個 digest 時對應測試失敗。
+- [x] 1.11 [after: 1.10] 落實 design「預先編譯應用程式」：`apps/backend/Dockerfile` 在 `COPY src/` 之後，以虛擬環境的 python（`UV_PROJECT_ENVIRONMENT` 的 `bin/python`）執行 `compileall` 編譯 `${LAMBDA_TASK_ROOT}`，註解說明原因；`test_build_config.py` 看守這個步驟排在 `COPY src/` 之後、使用虛擬環境的 python；verification：unittest 通過，且在 scratchpad 副本拿掉這個步驟或移到 `COPY src/` 之前時對應測試失敗；映像建置與容器內的確認在 5.7 進行。
+- [x] 1.12 [after: 1.9] 落實 design「測試的維護性調整」的 Ruff 版本綁定：`test_build_config.py` 以常數記錄 `_NON_SOURCE_DIR_NAMES` 實測時的 Ruff 版本（0.17.6），和 `pyproject.toml` dev 群組 `ruff==` 的版本比對，不同就失敗並提示以 `ruff check --show-settings` 重新確認清單後再更新常數；verification：unittest 通過，且在 scratchpad 副本把 `ruff==` 改成 0.17.7 時對應測試失敗。
+- [x] 1.13 [after: 1.10, 1.11, 1.12] `apps/backend/tests/test_build_config.py` 依主題拆檔（例如 Dockerfile 與映像、Python 與 uv 版本、Ruff 設定看守、uv.lock），共用的讀檔與解析函式放在一個共用模組；只搬移、不改任何函式內容與測試行為；verification：拆檔前後以 unittest 列出的測試名稱（不含模組名稱）清單相同、數量相同，unittest 全部通過，`ruff check` 與 `ruff format --check` 通過。
 
 ## 2. Backend CI
 
@@ -37,6 +41,10 @@
 - [x] 3.12 [after: 3.11] `infra/contract/workflows` 看守 3.11 與 verify 的建議，可共用的檢查放在 `helpers_test.go`：「推送排在檢查之後」的檢查改成可依 job 指定檢查指令，`format-autofix` 的推送必須排在執行 `gofmt -l` 的步驟之後；推送步驟也不能有 `continue-on-error`；`isDockerBuild` 改以 `programName` 判斷程式名稱剛好是 `docker`；既有測試照常通過；verification：`cd infra/contract && go test ./workflows/` 通過，且暫時把 `format-autofix` 的推送移到確認之前、或在 `lint-autofix` 的推送步驟加上 `continue-on-error: true` 時，對應測試失敗，改回後通過；表格測試涵蓋 `nvidia-docker build` 不算 docker build。
 - [x] 3.13 [after: 3.12] `infra/contract/workflows` 看守檢查 job 的輸出和修正 job 的 `if` 接得上：Backend CI 的 `lint` 的 `outputs.issues_found` 引用 `lint_check` 與 `format_check` 兩個步驟的結果，這兩個步驟都設 `continue-on-error: true`；Backend Go CI 比照既有的 `TestBackendGoCIFormatJob`；兩個修正 job 的 `if` 以 `&&` 切開後各有一段剛好是 `needs.<檢查 job>.outputs.<名稱> == 'true'`，輸出名稱必須是檢查 job 實際宣告的；可共用的檢查放在 `helpers_test.go`；verification：`go test ./workflows/` 通過，且暫時把 `lint` 的輸出改名成 `ruff_failed`（不改 `lint-autofix` 的 `if`）、或拿掉 `lint_check` 的 `continue-on-error` 時，對應測試失敗，改回後通過。
 - [x] 3.14 [after: 3.12] `infra/contract/workflows` 看守兩個修正 job 的確認步驟在發現問題時以非零結束：`lint-autofix` 的確認步驟以 `|| status=1` 收下 Ruff 的結束碼、`format-autofix` 的 `gofmt -l` 本身永遠回傳 0，兩者都只靠步驟裡的 `exit 1` 讓 job 失敗、擋下推送；確認步驟必須有一個指令是 `exit` 加上非 0 的數字；可共用的檢查放在 `helpers_test.go`；verification：`go test ./workflows/` 通過，且暫時拿掉任一個確認步驟的 `exit 1` 時對應測試失敗，改回後通過。
+- [x] 3.15 [after: 3.14] 落實 design 修訂後的 `--config` 規則：`infra/contract/workflows` 的 `--unsafe-fixes` 看守一併把 `--config`（含 `--config=` 寫法）算成問題，步驟的 `run` 與 `with` 輸入都檢查，規則與錯誤訊息說明 `--config` 能直接寫入 `unsafe-fixes = true` 或指向 `apps/backend` 以外的設定檔；verification：`go test ./workflows/` 通過，表格測試涵蓋 `--config "unsafe-fixes = true"`、`--config=unsafe-fixes=true`、`--config ../../.github/ruff-ci.toml` 與 `with.args` 帶 `--config`，且暫時在 `lint-autofix` 的 `ruff check . --fix --exit-zero` 加上 `--config "unsafe-fixes = true"` 時 `TestBackendCINoUnsafeFixes` 失敗，改回後通過。
+- [x] 3.16 [after: 3.15] 落實 design「測試的維護性調整」的註解修正：`.github/workflows/backend-ci.yml` 的 `lint-autofix` 與 `.github/workflows/backend-go-ci.yml` 的 `format-autofix`，`cancel-in-progress: false` 的註解改成說明「避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回」，不再寫「避免停在推送途中」；只改註解；verification：`actionlint` 沒有錯誤，`git diff` 只有註解行。
+- [x] 3.17 [after: 3.15] `infra/contract/workflows/helpers_test.go` 的 `isUVProgram` 改為以 `programName` 判斷，註解跟著更新；verification：`go test ./workflows/` 通過。
+- [x] 3.18 [after: 3.16, 3.17] `infra/contract/workflows/helpers_test.go` 依主題拆檔（例如權限與 concurrency、checkout 與 uv sync、自動修正、第三方 action 固定、映像建置），共用的解析函式留在 `helpers_test.go`；只搬移、不改任何函式內容與測試行為；verification：拆檔前後 `go test -list . ./workflows/` 的測試名稱清單相同，`gofmt -l`、`go vet ./...`、`go test -race ./workflows/` 通過。
 
 ## 4. 文件
 
@@ -48,6 +56,7 @@
 - [x] 4.6 [after: 1.9] 文件寫明改後端版號要一併更新 `uv.lock`：`apps/backend/CLAUDE.md`、三份後端 README 的發版流程、`infra/README.md` 的版號說明、發版檢查清單與緊急回復，以及根目錄 `CLAUDE.md` 的版號表，凡是要人修改 `apps/backend/pyproject.toml` 版號的地方，都寫明在 `apps/backend` 執行 `uv version --bump patch`（或 minor、major），手動改版號時要接著執行 `uv lock`；verification：agent 內容審查，`git grep -n "pyproject.toml" -- '*.md' ':!openspec'` 列出的版號說明都有提到 `uv version` 或 `uv lock`。
 - [x] 4.7 [after: 4.5] 同步更新因這個 change 而過時的文件：根目錄 `README.md` 技術棧表的 Backend 由 Python 3.10+ 改為 Python 3.12；`.github/workflows/deploy-test.yml` 開頭註解的「pip 與 go 的安裝」改為「uv 與 go 的安裝」；verification：`git grep -n -i "python 3.10" -- README.md` 與 `grep -n pip .github/workflows/deploy-test.yml` 沒有結果，`actionlint .github/workflows/deploy-test.yml` 沒有錯誤。
 - [x] 4.8 [after: 3.11] 更新 `.archify` 的 GitHub Workflows 圖：以本機的 `candidate.json` 修改 Backend CI（`ci_py`）與 Backend Go CI（`ci_go`）節點的說明與來源行號（Backend CI 有 lint、lint-autofix、test、templates、image；Backend Go CI 有 format、format-autofix、test、aiparser-contract、image），「觸發與 CI」說明卡的自動修正描述改成「本 repo 的 PR 上 Ruff、gofmt 或 Prettier 格式不符時自動修正，確認通過才推回；`main` 與 fork 的 PR 上格式不符則失敗」，再以 archify 重新產生 `naver-github-workflows.html` 並以 `.archify/leokit/apply-leokit-theme.mjs` 套用 LeoKit 外觀；只有 HTML 納入版控；verification：archify 的驗證通過，以瀏覽器開啟新的 HTML 截圖確認兩個節點與說明卡的文字、LeoKit 外觀和其他節點不變。
+- [x] 4.9 英文 README 的章節說明：`apps/backend/docs/README_en-US.md` 的 `lint` 說明裡 “workflow 一覽” 改成 “the workflow overview section (「workflow 一覽」)”；verification：agent 內容審查。
 
 ## 5. 整體驗證
 
@@ -57,6 +66,7 @@
 - [x] 5.4 [after: 1.7, 3.9, 4.4] 1.7～4.4 完成後重新做本機檢查：在 `apps/backend` 執行 `uv lock --check`、`PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests`、`uv run --no-sync ruff check .` 與 `ruff format --check .`；`actionlint` 對兩個 workflow 沒有錯誤；`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
 - [x] 5.5 [after: 3.10] 2.8～3.10 完成後重新做本機檢查：`actionlint` 對兩個 workflow 沒有錯誤，`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
 - [x] 5.6 [after: 1.8, 1.9, 3.12, 3.13, 3.14, 4.5, 4.6, 4.7, 4.8] 1.8～4.8 與 3.14 完成後重新做本機檢查：在 `apps/backend` 執行 `uv lock --check`、unittest、`ruff check` 與 `ruff format --check`；`actionlint` 對所有 workflow 沒有錯誤；`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
+- [ ] 5.7 [after: 1.13, 3.15, 3.18, 4.9] 3.15 與 1.10～4.9 完成後重新做本機檢查：在 `apps/backend` 執行 `uv lock --check`、unittest、`ruff check` 與 `ruff format --check`；`actionlint` 對所有 workflow 沒有錯誤；`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；本機以 `docker build` 建置 Python 映像成功，並以 `docker run --read-only` 在容器內確認 Python 3.12、`import app` 成功，且 `python -v` 顯示 `app` 由 `/var/task/__pycache__` 的 `.pyc` 載入；推送後 PR 上的檢查全部通過；verification：上述指令的實際輸出與 PR 上的 run 紀錄。
 
 ## 6. 使用者驗收
 
@@ -109,3 +119,12 @@
 - 4.8 實作時查證：Web CI 的 `format-autofix` 對所有 PR（含 fork）都會執行，所以「觸發與 CI」說明卡沒有照 4.8 原文把三者寫在一起，改成分開說明：Web CI 在 PR 上自動修正 Prettier；Backend CI 與 Backend Go CI 只在本 repo 的 PR 上自動修正，確認沒有剩餘才推回。圖的來源釘在 `a14f72c`，archify 驗證 75 處來源引用；產生時加 `--no-update-notice`，和原本納入版控的 HTML 一樣不含 archify 的更新提示。
 - 5.6 驗證（`a14f72c` 加上重新產生的圖）：`uv lock --check` 通過；unittest 109 項通過；`ruff check`、`ruff format --check` 通過；`actionlint` 對所有 workflow 沒有錯誤；`infra/contract` 的 `gofmt -l` 沒有輸出、`go vet` 通過、`go test -race ./...` 五個套件全部 ok。
 - 6.6 驗收（2026-12-05）：推送只有 Go 格式不符的 `ad7e3b6`（`apps/backend-go/main.go` 的 bucket 指派）後，Backend Go CI（run 47393461711）的 `Format Check` 通過並交給修正 job，`Auto-fix gofmt (PR only)` 依序執行 `Auto-fix gofmt`、`Verify no remaining gofmt issues`、`Commit and push fixes` 三個步驟都成功，第一次執行就推回 `6832784`；`6832784` 的 `apps/backend-go` 與 `f0cc0ef` 完全一致。之後以本次 commit 讓最新的 commit 有檢查結果。
+
+### 第三輪 verify 與 review 後的調整（2026-12-05）
+
+- spectra-verify：沒有 Critical 與 Warning；兩項建議（分支保護的必要檢查之後再設、`templates` job 的 cfn-lint 仍以 pip 安裝）已分別由 `infra/README.md` 的說明與 proposal 的 Non-Goals 涵蓋，不另加任務。
+- spectra-review 的 Warning：Ruff 的 `--config` 能直接打開不安全的修正，原本的看守擋不到（已以 Ruff 0.17.6 實測）。使用者選擇在 PR 53 補上看守（3.15，design 已更新），之後重新做本機與 PR 檢查（5.7）。
+- spectra-review 的建議：兩個 `image` job 在 push 到 `main` 時也執行，部署延後約 20～40 秒（實測）。使用者選擇維持現狀，design 的風險段補記這項代價，不另加任務。
+- 已完成任務的描述不變；版號不再 bump。
+- PR AI Review（LKAIKit）的可選優化，使用者選擇在 PR 53 處理 7 項：映像以 digest 固定（1.10）、預先編譯應用程式（1.11）、Ruff 排除清單綁定版本（1.12）、`cancel-in-progress` 註解（3.16）、`isUVProgram` 改用 `programName`（3.17）、英文 README 的章節說明（4.9）、兩個大型測試檔依主題拆檔（1.13、3.18）；5.7 改為在這些任務之後一起重新檢查，並加上本機建置映像與容器內的確認。不處理：fallback 與確認步驟的 exit 判定規則（兩者用途不同，目前都正確）。
+- 1.13 拆檔後刪除了 `test_build_config.py`（拆成三個主題檔與共用模組，見 design「測試的維護性調整」），Dockerfile、`pyproject.toml`、`apps/backend/CLAUDE.md` 與 `backend_ci_test.go` 註解裡的舊檔名一併改成新檔名；已完成任務（1.1～1.12）描述裡的 `test_build_config.py` 保留原文，指的就是這組檔案。1.11 的 `compileall` 實作時加上 `--invalidation-mode unchecked-hash`，理由與代價記在 design。

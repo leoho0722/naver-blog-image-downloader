@@ -121,7 +121,7 @@ jobs:
       needs.lint.outputs.issues_found == 'true'
     # 和 Backend Go CI 的 format-autofix 共用同一個 group（名稱不含 workflow，兩個 workflow 必須完全相同），兩個修正 job 排隊執行：
     # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
-    # cancel-in-progress 必須是 false：執行中的修正 job 不能被另一個 workflow 的修正 job 取消，否則可能停在推送途中
+    # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）
     concurrency:
       group: autofix-pr-${{ github.event.pull_request.number }}
       cancel-in-progress: false

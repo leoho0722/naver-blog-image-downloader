@@ -103,7 +103,7 @@ Backend CI：
 
 先檢查、通過才推送（spectra-review 指出，2026-12-05 調整；Supersedes：本決策原本的「`--exit-zero` 讓修不掉的問題存在時，安全的修正仍會先推回，再由最後的檢查讓 job 失敗」）：以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，先推回再失敗時，失敗結果掛在已經不是最新的 commit 上，PR 最新的 commit 沒有任何檢查，在 PR 頁面上不容易發現；`main` 目前沒有必要檢查，這樣的 PR 仍可合併，合併後 `main` 上的 `lint` 失敗，Backend CD 也不會部署。改成先檢查後，修不掉的問題讓失敗留在 PR 最新的 commit 上。代價是修不掉的問題存在時，能安全修正的部分也不會自動推回；這些問題本來就要人在本機處理，本機執行 `ruff check --fix` 會一併修好。
 
-不再使用 `--unsafe-fixes`：不安全的修正可能改變程式語意，不應在沒有人審查的情況下自動推回；修不掉的問題會讓 PR 失敗，由人處理。不安全的修正也可以從 Ruff 的設定打開（`[tool.ruff]` 的 `unsafe-fixes = true`），Ruff 也會讀取另外放的 `ruff.toml` 或 `.ruff.toml`，所以除了 workflow 測試看守 Backend CI 沒有任何步驟帶 `--unsafe-fixes`，`test_build_config.py` 也看守 `pyproject.toml` 沒有打開 `unsafe-fixes`、`apps/backend` 沒有另外的 Ruff 設定檔，`[tool.ruff]` 也不以 `extend` 引入其他設定檔（被引入的檔案同樣能打開 `unsafe-fixes`，Ruff 設定一律直接寫在 `apps/backend/pyproject.toml`）。找設定檔時只略過 Ruff 預設也會排除的資料夾名稱（以專案固定的 Ruff 0.17.6 實測的 `exclude` 預設值為準，共 25 項，例如 `.git`、`.venv`、`.ruff_cache`、`.pytest_cache`、`node_modules`、`dist`；官方文件列的預設值少了 `.ipynb_checkpoints`、`.pyenv`、`.pytest_cache`、`.vscode`、`site-packages` 五項，實際行為會略過它們，2026-12-05 實測）、`__pycache__` 與 `UV_PROJECT_ENVIRONMENT` 指向的虛擬環境，其他以 `.` 開頭的資料夾（例如 `.hidden`、`.scripts`、`.idea`）照樣檢查；升級 Ruff 時要重新確認這份清單：Ruff 會處理隱藏資料夾裡的程式並套用其中的設定檔（PR AI Review 與 spectra-review 指出，2026-12-05 調整）；`lint.extend-safe-fixes` 是逐條規則、經人審查的設定，不在禁止之列。修正 job 只安裝 ruff，版本與雜湊由 `uv.lock` 鎖定；ruff 在 GitHub 的 Linux x86_64 runner 上有預先編譯的 wheel，uv 直接安裝 wheel，不會執行套件的建置腳本。可寫入的修正 job 關閉 setup-uv 的快取（`enable-cache: false`），不還原快取內容；`format-autofix` 的 setup-go 同樣設 `cache: false`，兩者都由 workflow 測試看守。
+不再使用 `--unsafe-fixes`：不安全的修正可能改變程式語意，不應在沒有人審查的情況下自動推回；修不掉的問題會讓 PR 失敗，由人處理。不安全的修正也可以從 Ruff 的設定打開（`[tool.ruff]` 的 `unsafe-fixes = true`），Ruff 也會讀取另外放的 `ruff.toml` 或 `.ruff.toml`，Ruff 的 `--config` 也能直接寫入設定值（例如 `--config "unsafe-fixes = true"`）或指向任何位置的設定檔（2026-12-05 以 Ruff 0.17.6 實測，`unsafe_fixes` 由 `hint` 變成 `enabled`；Ruff 的環境變數沒有能打開不安全修正的），所以除了 workflow 測試看守 Backend CI 沒有任何步驟帶 `--unsafe-fixes` 或 `--config`（Ruff 設定一律寫在 `pyproject.toml`，不從指令列另外傳入；spectra-review 指出，2026-12-05 調整），`test_build_config.py` 也看守 `pyproject.toml` 沒有打開 `unsafe-fixes`、`apps/backend` 沒有另外的 Ruff 設定檔，`[tool.ruff]` 也不以 `extend` 引入其他設定檔（被引入的檔案同樣能打開 `unsafe-fixes`，Ruff 設定一律直接寫在 `apps/backend/pyproject.toml`）。找設定檔時只略過 Ruff 預設也會排除的資料夾名稱（以專案固定的 Ruff 0.17.6 實測的 `exclude` 預設值為準，共 25 項，例如 `.git`、`.venv`、`.ruff_cache`、`.pytest_cache`、`node_modules`、`dist`；官方文件列的預設值少了 `.ipynb_checkpoints`、`.pyenv`、`.pytest_cache`、`.vscode`、`site-packages` 五項，實際行為會略過它們，2026-12-05 實測）、`__pycache__` 與 `UV_PROJECT_ENVIRONMENT` 指向的虛擬環境，其他以 `.` 開頭的資料夾（例如 `.hidden`、`.scripts`、`.idea`）照樣檢查；升級 Ruff 時要重新確認這份清單：Ruff 會處理隱藏資料夾裡的程式並套用其中的設定檔（PR AI Review 與 spectra-review 指出，2026-12-05 調整）；`lint.extend-safe-fixes` 是逐條規則、經人審查的設定，不在禁止之列。修正 job 只安裝 ruff，版本與雜湊由 `uv.lock` 鎖定；ruff 在 GitHub 的 Linux x86_64 runner 上有預先編譯的 wheel，uv 直接安裝 wheel，不會執行套件的建置腳本。可寫入的修正 job 關閉 setup-uv 的快取（`enable-cache: false`），不還原快取內容；`format-autofix` 的 setup-go 同樣設 `cache: false`，兩者都由 workflow 測試看守。
 
 「PR 以外就失敗」而不是「push 上失敗」：手動執行也沒有自動修正，只看 push 的話，手動執行時的問題會被悄悄放過。（實作時決定，兩個 CI 相同。）
 
@@ -175,6 +175,22 @@ Backend CI 新增 `image` job、Backend Go CI 新增 `image` job：只有 `conte
 
 不執行 `docker push`、`docker login`、`docker save`。和 CD 相同的旗標由新的一致性測試看守。CD 另外帶的 `--no-cache` 不需要：CI 的 runner 每次都是全新的，本來就沒有建置快取。
 
+### 映像以 digest 固定，並預先編譯應用程式
+
+PR AI Review（LKAIKit）建議、使用者選擇在這個 change 處理（2026-12-05）：
+
+- **基底映像與 uv 映像以 `tag@sha256:<digest>` 固定**：tag 可以被重新指向，正式映像的內容因此無法完全重現；這和可寫入 job 的 `setup-uv` 改以 commit SHA 固定是同一個理由，而這兩個映像會直接打包進正式 Lambda 映像。寫法保留可讀的版號、再鎖定內容：`mcr.microsoft.com/playwright/python:v1.65.3-noble@sha256:480ed4660a817474a498c4d4f8cd58871a6d4354e57aa048d8ed53c3f2cc17f6`、`ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f`。兩者都是多架構 index 的 digest（2026-12-05 以 `docker buildx imagetools inspect` 查詢；Lambda 是 x86_64，由 index 選出 linux/amd64），內容和目前的 tag 相同。`test_build_config.py` 原本就從標籤取出版號比對，另外看守兩處都必須帶 64 碼的 `@sha256:` digest。repo 沒有 Dependabot 或 Renovate，升級時版號與 digest 要一起改，`apps/backend/CLAUDE.md` 寫明查詢方式。
+- **`COPY src/` 之後預先編譯 `/var/task` 的程式**：`UV_COMPILE_BYTECODE=1` 只編譯虛擬環境裡的套件，應用程式碼沒有 `.pyc`；Lambda 的檔案系統唯讀，每次冷啟動都要在記憶體裡重新編譯，`__pycache__` 也寫不進去。改為在 `COPY src/` 之後以虛擬環境的 python 執行 `compileall`。編譯時帶 `--invalidation-mode unchecked-hash`（實作時決定）：`.pyc` 記錄原始檔的內容雜湊、載入時不再比對檔案修改時間，映像日後即使被重新打包、檔案時間被改寫，預先編譯的 `.pyc` 也不會被當成過期；代價是之後若有步驟在編譯後又改動 `/var/task` 的程式，舊 `.pyc` 不會失效，所以編譯步驟要維持在複製程式碼之後、映像內不再改動程式碼。這會改變正式映像的內容（多了應用程式的 `.pyc`），但程式行為不變；版號沿用這個 PR 已 bump、尚未發布的 2.0.1。不重做測試環境驗收：映像的其他內容不變，改以本機建置映像、在唯讀檔案系統下確認 `import app` 會載入預先編譯的 `.pyc`（5.7）。「基底映像的系統 Python 與虛擬環境各裝了一份 Playwright」牽涉依賴安裝方式的調整，不在這次範圍。
+
+### 測試的維護性調整
+
+同樣是 PR AI Review 的可選優化、使用者選擇處理（2026-12-05）：
+
+- `test_build_config.py` 的 Ruff 預設排除清單是依 Ruff 0.17.6 實測手寫的，升級 Ruff 時沒有機制提醒重新確認。以常數記錄清單實測時的 Ruff 版本，和 `pyproject.toml` dev 群組 `ruff==` 的版本比對，不同就失敗並提示以 `ruff check --show-settings` 重新確認清單。
+- `infra/contract/workflows/helpers_test.go` 的 `isUVProgram` 自己去掉路徑再比對名稱，和 `programName` 重複，改用 `programName`。
+- 兩個修正 job 的 `cancel-in-progress: false` 註解原本寫「避免修正 job 停在推送途中」，不完全成立：workflow 層級的 `cancel-in-progress: true` 仍會在同一個 PR 有新推送時取消舊 run 裡的修正 job，而 `git push` 在遠端是原子更新，不會停在一半。改寫成「避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回」。
+- `helpers_test.go`（超過 2000 行）與 `test_build_config.py` 依主題拆檔，只搬移、不改任何函式內容與測試行為；拆檔前後的測試名稱清單必須相同。拆檔排在其他修改之後，避免同時改動同一個檔案。實際拆法（1.13、3.18 完成時記錄）：`test_build_config.py` 拆成 `tests/test_build_config_dockerfile.py`（Dockerfile 與映像）、`tests/test_build_config_versions.py`（Python 版本、依賴固定版本、uv.lock 專案版號）、`tests/test_build_config_ruff.py`（Ruff 設定看守），共用的路徑、讀檔與解析函式放在 `tests/build_config_support.py`，原檔刪除；這份 design 其他段落與已完成任務提到的 `test_build_config.py`，指的就是這組檔案。`helpers_test.go` 拆出 `permission_rules_test.go`、`checkout_uv_rules_test.go`、`autofix_rules_test.go`、`push_verification_rules_test.go`、`action_pinning_rules_test.go`、`image_build_rules_test.go`，共用的解析函式與 CD／部署用的輔助函式留在 `helpers_test.go`。Dockerfile、`pyproject.toml`、`apps/backend/CLAUDE.md` 與 `backend_ci_test.go` 註解裡的舊檔名同步改成新檔名。
+
 ### 版號
 
 `apps/backend/pyproject.toml` 從 2.0.0 bump 到 2.0.1（patch）：映像的基底與依賴安裝方式改變，而且 Backend CI 的 push 會觸發 Backend CD，在目前「版號已發布就失敗」的規則下不 bump 會失敗。`apps/backend-go/VERSION` 不 bump：Go 映像內容沒有改變，Backend Go CD 會因 tag 已存在而略過，並在 notice 列出未部署的路徑。
@@ -200,7 +216,7 @@ Backend CI 新增 `image` job、Backend Go CI 新增 `image` job：只有 `conte
 
 失敗模式：`uv.lock` 過期時 `lint` 與 `test` 失敗；`uv.lock` 沒有納入版控時 `lint`、`test` 與 `image` 都失敗；Dockerfile 與 `pyproject.toml`、`.python-version` 的版本不一致時 `test` 失敗；Dockerfile 壞掉時 `image` 失敗；PR 上 ruff 修不掉的問題讓 `lint-autofix` 失敗，而且不推回任何 commit；PR 以外與來自 fork 的 PR，格式或 lint 問題讓 `lint`（Python）或 `format`（Go）失敗；同一個 PR 有新的推送時，舊的 run 顯示為取消。
 
-範圍邊界：只改 `.github/workflows/backend-ci.yml`、`.github/workflows/backend-go-ci.yml`、`apps/backend` 的建置與依賴檔（含 `.gitignore`）、`infra/contract/workflows` 的測試檔，以及提到 `requirements.txt`、pip、後端版號或這兩個 CI 的文件，和因這個 change 而過時的文件（根目錄 `README.md` 的 Python 版本、`.github/workflows/deploy-test.yml` 的註解、`.archify` 的 GitHub Workflows 圖）。擷取與打包的程式碼不在範圍內；唯一的例外是 `apps/backend/src/data_models.py` 的三個 enum 改為 `StrEnum`（見上方決策），輸出與目前正式環境相同。
+範圍邊界：只改 `.github/workflows/backend-ci.yml`、`.github/workflows/backend-go-ci.yml`、`apps/backend` 的建置與依賴檔（含 `.gitignore`）、`infra/contract/workflows` 的測試檔，以及提到 `requirements.txt`、pip、後端版號或這兩個 CI 的文件，PR AI Review 可選優化涉及的 Dockerfile（digest 與預先編譯）與測試檔拆檔，和因這個 change 而過時的文件（根目錄 `README.md` 的 Python 版本、`.github/workflows/deploy-test.yml` 的註解、`.archify` 的 GitHub Workflows 圖）。擷取與打包的程式碼不在範圍內；唯一的例外是 `apps/backend/src/data_models.py` 的三個 enum 改為 `StrEnum`（見上方決策），輸出與目前正式環境相同。
 
 ## Risks / Trade-offs
 
@@ -210,7 +226,7 @@ Backend CI 新增 `image` job、Backend Go CI 新增 `image` job：只有 `conte
 - [依賴版本改由 `uv.lock` 鎖定後，正式映像裡 `boto3`、`httpx`、`awslambdaric` 的版本可能和目前線上不同] -> 同一次測試環境驗收涵蓋；有問題就調整鎖定版本後重新產生 `uv.lock`。驗收失敗時，可以分別建置「只換基底映像」與「只換依賴鎖定」的映像比對，找出原因。
 - [ruff 的 `target-version` 改為 `py312` 後，可能出現新的語法升級建議] -> 在 1.2 執行 ruff，只套用安全的修正；修不掉的問題在這個 change 內處理，不留給 CI。實際只出現 UP042，處理方式見上方決策。
 - [建置時多了從 ghcr.io 拉取 uv 映像這個外部依賴] -> 以固定版本拉取，版本由 `test_build_config.py` 和 `required-version` 綁在一起；ghcr.io 暫時無法連線時建置失敗、不會產生不完整的映像。
-- [Python 映像很大，CI 多了建置映像的時間] -> `image` job 和其他 job 並行，不拖慢 lint 與測試的回饋；先不做快取，需要時再評估。
+- [Python 映像很大，CI 多了建置映像的時間] -> `image` job 和其他 job 並行，不拖慢 lint 與測試的回饋；先不做快取，需要時再評估。push 到 `main` 時 `image` job 也會執行：Backend CD 要等整個 Backend CI 完成才開始，部署因此延後（`464fa9d` 的 run 實測：Backend CI 最慢的 job 由 38 秒變成映像的 58 秒，約多 20 秒；Backend Go CI 由 34 秒變成 72 秒，約多 40 秒），CI 建好的映像也不會被 CD 沿用，CD 會再建一次。延遲只有數十秒，保留「`main` 上映像建置失敗就不觸發 CD」的行為，維持在 push 時也建置（spectra-review 建議，使用者決定維持現狀）。
 - [修正 job 推回的 commit 不會再觸發 CI，PR 最新的 commit 可能沒有檢查結果] -> 既有限制，與 Web CI 相同；這次不處理，記在 Non-Goals。Ruff 修不掉問題的情況已改為不推回，失敗留在最新的 commit；只有修正成功時，最新的 commit 才沒有檢查結果。
 - [修不掉的問題存在時，能安全修正的部分也不會自動推回] -> 修不掉的問題本來就要人在本機處理；`lint-autofix` 失敗時提示在本機執行 `uv run ruff check --fix .` 與 `uv run ruff format .`，一併修好。
 - [檢查 job 改名或拆分（Backend Go CI 的 `test` 改名、新增 `format`），分支保護若列了舊的 job 名稱會一直等待，若只列檢查 job，PR 上修不掉的問題只會讓修正 job 失敗] -> 合併前由使用者確認分支保護的必要檢查，需要時改列新的 job 名稱並加入修正 job；`infra/README.md` 寫明設定必要檢查時兩個修正 job 也要列入（修正 job 沒有問題時顯示為略過，GitHub 把略過的 job 當成成功，不會擋合併）。

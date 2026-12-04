@@ -427,8 +427,10 @@ func TestBackendCILintAutofixPushesAfterVerification(t *testing.T) {
 	requirePushAfterVerification(t, workflow, backendCILintAutofixJob, ruffPushVerifications)
 }
 
-// TestBackendCINoUnsafeFixes 確認整份 Backend CI 沒有任何步驟的指令帶 --unsafe-fixes (含 --unsafe-fixes=true 之類的寫法)：
-// 不安全的修正可能改變程式的行為，而 lint-autofix 會把修正結果自動推回 PR 分支、沒有人審查。
+// TestBackendCINoUnsafeFixes 確認整份 Backend CI 沒有任何步驟的指令帶 --unsafe-fixes (含 --unsafe-fixes=true 之類的寫法)，也沒有帶 --config (含 --config=...)：
+// 不安全的修正可能改變程式的行為，而 lint-autofix 會把修正結果自動推回 PR 分支、沒有人審查；
+// --config 能直接寫入 unsafe-fixes = true，或指向 apps/backend 以外的設定檔，繞過 pyproject.toml 與 test_build_config_ruff.py 的看守，
+// Ruff 設定一律寫在 apps/backend/pyproject.toml，不從指令列另外傳入。
 func TestBackendCINoUnsafeFixes(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	requireNoUnsafeFixes(t, workflow)
