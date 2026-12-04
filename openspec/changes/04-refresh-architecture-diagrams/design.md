@@ -69,6 +69,15 @@ GitHub Workflows 用 `workflow`，因為 archify 的類型對照把 CI/CD 歸在
 
 替代方案：主對話自己以 archify skill 畫五張圖。工作量大，五張圖也無法平行；分給實作者後，主對話專心審閱。
 
+### 不顯示 archify 的更新提示
+
+2026-12-04 使用者決定：archify 3.3.2 在可更新時，會在輸出的 HTML 頁首嵌入固定的「Archify 3.3.4 可用，複製更新指令」提示（`data-archify-update-notice`）。圖進 git 後提示不會消失，archify 更新後就過時；舊圖沒有這個提示。所以本變更的每張圖都以 `finalize ... --no-update-notice` 輸出（archify 規定只有使用者明確要求時才能略過提醒）。已完成的 2.1～2.4 與 2.6 以各自資料夾中最終的 `candidate.json` 重新執行 `finalize`（帶新的 `--out-dir`，候選檔不變，所以圖的內容不變），再重新套用 LeoKit 樣式層；2.5 一開始就帶這個參數。本變更不更新 archify（維持 3.3.2），要不要更新另外決定。
+
+替代方案：
+- 先更新 archify 到 3.3.4 再重新輸出：需要下載安裝，新版輸出可能不同，6 張圖都要重新審閱。
+- 保留提示：每次開啟都會顯示一個會過時的版本提示。
+- 直接從 HTML 刪掉提示元素：修改 archify 的輸出結構，可能影響它的腳本與檢查。
+
 ### 外觀套用 LeoKit
 
 2026-12-04 使用者決定：圖的外觀改用 LeoKit，只套用預設的 `classic` 樣式（亮暗兩組），元件分類色保留 archify 的。
@@ -82,7 +91,12 @@ GitHub Workflows 用 `workflow`，因為 archify 的類型對照把 CI/CD 歸在
 | `--text`、`--text-muted`、`--text-dim`、`--text-faint` | 改用 LeoKit | `--text-primary`、`--text-secondary`、`--text-tertiary`、`--text-tertiary` |
 | `--arrow`、`--arrow-emphasis` | 改用 LeoKit | 一般箭頭 `--border-control`；強調箭頭 `--brand` |
 | `--toolbar-bg`、`--toolbar-border`、`--toolbar-text`、`--toolbar-hover`、`--toolbar-menu-bg` | 改用 LeoKit | `--bg-elevated`、`--border-default`、`--text-primary`、`--bg-subtle`、`--bg-elevated` |
+| `--edge-label` | 改用 LeoKit | `--text-secondary`。archify 3.3.x 才有這個變數（訊息與邊的文字），暗色原本指向 `--arrow`，換成 LeoKit 的箭頭色後對比只有 4.13:1，所以明確指定（2.6 實作時加入，暗色對比 7.8:1） |
+| 循序圖的 `--lane-fill` | 改用 LeoKit | `--bg-surface`（與 `--mask` 相同），只命中 `svg[data-motion-choreography="sequence"]`。循序圖的訊息文字都在泳道內，底下有 `--mask` 色的不透明底；泳道用 `--bg-subtle` 時文字底色會變成一塊塊色塊（2.6 實作時加入） |
+| `--arrow-dashed`、`--arrow-security`、`--reader-accent` | 保留 archify | 不覆寫：由分類色衍生（背景處理、安全或預檢訊息的箭頭與亮色的小字強調） |
 | 7 種元件類型（`frontend`、`backend`、`database`、`cloud`、`security`、`messagebus`、`external`）的 `-fill` 與 `-stroke`，共 14 個 | 保留 archify | 不覆寫 |
+
+archify 3.3.2 的輸出（不分圖的類型）在 `classic` 暗色有 36 個、亮色 37 個變數，比舊圖（33 個）多 `--edge-label`、`--arrow-dashed`、`--arrow-security` 與亮色的 `--reader-accent`；差異來自 archify 版本，不是圖的類型，所以套用腳本不需要依類型處理，類型專屬的規則寫在樣式檔並以 svg 的屬性限定。
 
 上表是起始對應；實作時以 Claude in Chrome 檢查亮暗兩組的對比與可讀性，必要時在同一組 LeoKit token 中調整（例如改用 `--border-strong`），並把最終對應寫在樣式檔的註解中。
 
@@ -104,7 +118,8 @@ GitHub Workflows 用 `workflow`，因為 archify 的類型對照把 CI/CD 歸在
   - 確認 HTML 中有 `classic` 預期的變數（例如 `--panel`、`--arrow`、`--toolbar-bg`），缺少時失敗並說明 archify 的輸出可能已改版，不寫入。
   - 以 `<style id="leokit-theme">…</style>` 加在 `</head>` 前；已有同 id 的區塊時整段取代，所以重複執行結果相同（冪等）。
   - 只讀寫指定的檔案，不連網、不需要 LeoKit 套件。
-- 每張圖的流程：archify `finalize` 成功 → 執行套用腳本 → `node <archify>/bin/archify.mjs check <html> --json` 回 `ok: true`。之後若重新執行 `finalize` 修正圖，必須重新套用。
+  - 交付紀錄：`finalize` 在 HTML 旁產生 `<slug>.delivery.json`，記錄交付當下 HTML 的雜湊；加入樣式層後內容不同，`archify check` 會回報 `delivery/provenance-mismatch`。套用腳本在寫入（或確認已是最新）後，若同一資料夾有 `<檔名>.delivery.json`，把它改名為 `<檔名>.delivery.pre-leokit.json`（已有同名檔時取代），保留交付紀錄供查閱，也讓 `check` 檢查加入樣式層後的檔案。兩個檔案都不進 git。副作用：加入樣式層後無法再用 `visual-check --require-provenance`。2.1、2.3、2.6 實作時發現，舊圖副本旁沒有這個檔案，所以 1.2 沒有遇到。
+- 每張圖的流程：archify `finalize` 成功 → 執行套用腳本 → `node <archify>/bin/archify.mjs check <html> --json` 回 `ok: true`。之後若重新執行 `finalize` 修正圖，必須重新套用，且要帶新的 `--out-dir`（輸出路徑已有前一次的瀏覽器檢查證據時，archify 會回報 `viewer/evidence-path-conflict`）。
 
 ### 第 6 張：API 完整呼叫流程（只在 artifact）
 
@@ -133,7 +148,8 @@ GitHub Workflows 用 `workflow`，因為 archify 的類型對照把 CI/CD 歸在
 - 五個 HTML 都含 `<style id="leokit-theme">`，且套用後 `archify check --json` 回 `ok: true`；對同一個 HTML 再執行一次套用腳本，檔案內容不變。
 - Claude in Chrome 中：`classic` 亮色與暗色呈現 LeoKit 的背景、面板、文字、框線與字型，元件分類色與 archify 相同；切換到 `signal-flow`、`blueprint`、`editorial` 時外觀與 archify 原本相同；文字沒有超出方框。
 - `git status`（本變更的分支，排除 `openspec/`）只出現五個新 HTML、`.archify/leokit/` 的兩個檔案、兩個刪除的舊 HTML 與 `.gitignore` 的修改；候選檔、瀏覽器檢查報告與截圖都不出現。
-- 對五個 HTML 執行 `grep -n -E '[0-9]{12}|arn:aws|execute-api|amazonaws\.com|/Users/'`，以及搜尋 `infra/params/` 中的 bucket 名稱、API ID 與函式名稱，都沒有結果。
+- HTML 都不含 `data-archify-update-notice`（依「不顯示 archify 的更新提示」）。
+- 對 HTML 執行 `perl -ne 'print "$ARGV:$.\n" if /(?<![0-9A-Za-z.])[0-9]{12}(?![0-9A-Za-z.])|arn:aws|execute-api|amazonaws\.com|\/Users\//; close ARGV if eof' <html>...`，沒有輸出；12 位數字以前後不接英數字與小數點判斷，因為 archify 輸出的 SVG 座標小數（例如 `272.29999999999995`）與內嵌字型授權註記的雜湊會被單純的 `[0-9]{12}` 誤判。搜尋 `infra/params/` 中的 bucket 名稱、API ID 與函式名稱，都沒有結果；正式 Python 函式的名稱與 repo 名稱相同，搜尋它之前先移除 repo 的 GitHub 路徑 `leoho0722/naver-blog-image-downloader`（原始碼引用連結與 repo 標籤），其餘位置不得出現。
 - 主對話以 Claude in Chrome 開啟五張圖（本機以簡易 HTTP 伺服器提供，或在擴充功能允許時以 `file://` 開啟），亮色與暗色主題都清楚可讀，元件、關係與 workflow 的先後順序和程式碼一致。
 - 第 6 張 `naver-api-flow.html` 同樣通過 `finalize` 的四項檢查、加入 LeoKit 樣式層後 `archify check` 回 `ok: true`，但 `git check-ignore` 確認它被忽略，`git status` 中不出現。
 - 發布一個 artifact：首頁列出 6 張圖，點選後能開啟各張圖，`classic` 亮暗兩組都是 LeoKit 外觀；首頁與 6 個檔案都不含識別值。
