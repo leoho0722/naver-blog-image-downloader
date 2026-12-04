@@ -13,6 +13,8 @@
 
 # archify 產生的架構圖
 .archify/** linguist-generated
+# LeoKit 樣式層是手寫的樣式檔與腳本，不是產生的檔案，PR 中要正常顯示差異以便審閱
+.archify/leokit/** -linguist-generated
 
 # 套件管理工具產生的 lockfile
 **/pnpm-lock.yaml linguist-generated
