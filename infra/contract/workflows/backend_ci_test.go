@@ -387,3 +387,19 @@ func TestBackendCILintAutofixCacheDisabled(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	requireSetupCacheDisabled(t, workflow, backendCILintAutofixJob, backendCISetupUVActionPrefix, backendCISetupUVCacheKey)
 }
+
+// TestBackendCIWriteJobsPinThirdPartyActions 確認 Backend CI 每個可寫入的 job (目前只有 lint-autofix) 裡的第三方 action 都以 40 碼小寫十六進位的 commit SHA 固定：
+// GitHub 官方的 actions/* (checkout、setup-go 等) 維持版本 tag，repo 內 ./ 開頭的本地 action 不需要版本。
+// lint-autofix 的 checkout 刻意保留推送用的 token (存在 .git/config)，之後才執行第三方 action (astral-sh/setup-uv)；
+// 第三方 action 的 tag 可以被移動或覆寫，上游被入侵時，那個步驟就讀得到 token、能推送到本 repo 的任何分支，commit SHA 不會被移動。
+func TestBackendCIWriteJobsPinThirdPartyActions(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireWriteJobsPinThirdPartyActions(t, workflow)
+}
+
+// TestBackendCISetupUVSameRef 確認 Backend CI 各 job (lint、lint-autofix、test) 引用的 astral-sh/setup-uv 完全相同 (含固定的 commit SHA)：
+// 升級時必須一起改，只升級其中一處會讓同一份 workflow 同時存在不同版本的 setup-uv。
+func TestBackendCISetupUVSameRef(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireSameActionRef(t, workflow, backendCISetupUVActionPrefix)
+}

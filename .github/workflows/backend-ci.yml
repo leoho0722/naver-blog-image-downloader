@@ -81,7 +81,7 @@ jobs:
       # uv 的版本取自 apps/backend/pyproject.toml 的 required-version，Python 版本取自 apps/backend/.python-version；
       # 這裡不另外指定，讓本機與 CI 使用同一組版本
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           working-directory: apps/backend
 
@@ -141,8 +141,9 @@ jobs:
           ref: ${{ github.head_ref }}
 
       # uv 與 Python 的版本來源和 lint job 相同；可寫入的 job 不還原快取，避免快取內容影響會推回 repo 的修正，所以關掉快取
+      # 以 commit SHA 固定第三方 action：這個 job 可寫入，checkout 保留了推送用的 token，tag 可以被移動，SHA 不會；升級時三處一起改，行尾註解寫對應的版本
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           working-directory: apps/backend
           enable-cache: false
@@ -198,7 +199,7 @@ jobs:
       # uv 的版本取自 apps/backend/pyproject.toml 的 required-version，Python 版本取自 apps/backend/.python-version；
       # 這裡不另外指定，讓本機與 CI 使用同一組版本
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           working-directory: apps/backend
 

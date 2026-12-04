@@ -17,6 +17,7 @@
 - [x] 2.5 [after: 2.4] 落實 design 的「兩個修正 job 共用排隊的 concurrency group」，`.github/workflows/backend-ci.yml` 的 `lint-autofix` 加上 job 層級的 concurrency：`group: autofix-pr-${{ github.event.pull_request.number }}`、`cancel-in-progress: false`，並以註解說明它和 Backend Go CI 的 `format-autofix` 共用同一個 group、排隊執行；workflow 層級的 concurrency 與其他 job 不變；verification：agent 內容審查，`actionlint .github/workflows/backend-ci.yml` 沒有錯誤。
 - [x] 2.6 [after: 2.5] 落實 design 修訂後的「Lint 與格式修正拆成唯讀檢查與 PR 專用的修正 job」（取代 2.1 完成時「先推回、再檢查」的順序）：`.github/workflows/backend-ci.yml` 的 `lint-autofix` 依序執行三個步驟——套用安全修正（`ruff check . --fix --exit-zero`、`ruff format .`）、檢查（`ruff check .` 與 `ruff format --check .`，不設 `continue-on-error`，任一項失敗時以 `::error::` 提示在本機執行 `uv run ruff check --fix .` 與 `uv run ruff format .`）、通過後才 commit 並推回（沒有變更就不 commit，推送步驟沒有 `if` 條件）；註解說明為什麼要先檢查；job 的 `if`、權限、concurrency 與其他 job 不變；verification：agent 內容審查，`actionlint .github/workflows/backend-ci.yml` 沒有錯誤。
 - [x] 2.7 [after: 2.2] `.github/workflows/backend-ci.yml` 的 `image` job 顯示名稱改為 `Build Python Image (no push)`，job id 仍是 `image`；verification：`actionlint .github/workflows/backend-ci.yml` 沒有錯誤，`git grep -n "Build Container Image" -- .github infra apps` 在 3.8 完成後沒有結果。
+- [x] 2.8 [after: 2.6] 落實 design 修訂後的 setup-uv 固定方式：`.github/workflows/backend-ci.yml` 三處 `astral-sh/setup-uv@v10.4.2`（`lint`、`lint-autofix`、`test`）改為 `astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2`，並以註解說明為什麼用 SHA；`with` 的內容不變；verification：`actionlint .github/workflows/backend-ci.yml` 沒有錯誤，`git grep -n "setup-uv@v" -- .github` 沒有結果。
 
 ## 3. Backend Go CI
 
@@ -29,6 +30,7 @@
 - [x] 3.7 [after: 2.5, 3.6] `infra/contract/workflows` 看守 2.5、3.6：`lint-autofix` 與 `format-autofix` 都有 job 層級的 concurrency，group 正規化空白後等於 `autofix-pr-${{ github.event.pull_request.number }}`、兩個 workflow 的值相同，`cancel-in-progress` 是 `false`；concurrency 寫成單一字串簡寫、缺少 group 或 `cancel-in-progress` 為 `true` 時都報錯，可共用的檢查放在 `helpers_test.go`；2.3、3.3、3.5 的既有測試照常通過；verification：`cd infra/contract && go test ./workflows/` 通過，且暫時把其中一個 workflow 的 group 改成含 `github.workflow`、或把 `cancel-in-progress` 改成 `true` 時，對應測試失敗，改回後通過。
 - [x] 3.8 [after: 3.6] `.github/workflows/backend-go-ci.yml`：`image` job 顯示名稱改為 `Build Go Image (no push)`（job id 仍是 `image`）；`test` job 明確宣告 `permissions: contents: read` 並以註解說明；其他 job 不變；verification：`actionlint .github/workflows/backend-go-ci.yml` 沒有錯誤，`cd infra/contract && go test ./workflows/` 照常通過。
 - [x] 3.9 [after: 2.6, 2.7, 3.8] `infra/contract/workflows` 看守 2.6 與 design 的快取決策，可共用的檢查放在 `helpers_test.go`（純函式回傳問題清單，配表格測試）：`lint-autofix` 含 `git push` 的步驟排在執行 `ruff check .` 與 `ruff format --check .` 的步驟之後，這些檢查步驟沒有 `continue-on-error`，推送步驟沒有 `if`；Backend CI 沒有任何步驟的指令帶 `--unsafe-fixes`；`lint-autofix` 的 `astral-sh/setup-uv` 步驟 `enable-cache` 為 `false`、`format-autofix` 的 `actions/setup-go` 步驟 `cache` 為 `false`；既有測試照常通過；verification：`cd infra/contract && go test ./workflows/` 通過，且暫時把推送移到檢查之前、在檢查步驟加上 `continue-on-error: true`、在修正指令加上 `--unsafe-fixes`、或把 `enable-cache`／`cache` 改成 `true` 時，對應測試失敗，改回後通過。
+- [x] 3.10 [after: 2.8, 3.9] `infra/contract/workflows` 看守 2.8，可共用的檢查放在 `helpers_test.go`（純函式回傳問題清單，配表格測試）：Backend CI 與 Backend Go CI 裡有 `contents: write` 的 job，每個 `uses` 不是 `actions/` 開頭或 `./` 開頭的步驟，`@` 後面都必須是 40 碼小寫十六進位的 commit SHA；Backend CI 各 job 引用的 `astral-sh/setup-uv` 完全相同；既有測試照常通過；verification：`cd infra/contract && go test ./workflows/` 通過，且暫時把 `lint-autofix` 的 setup-uv 改回 `@v10.4.2`、或只把 `lint` 的 SHA 改成另一個 40 碼的值時，對應測試失敗，改回後通過。
 
 ## 4. 文件
 
@@ -43,6 +45,7 @@
 - [x] 5.2 [after: 1.6, 3.5, 4.2] PR #53 review 後的改進完成後重新做 5.1 的完整檢查，並確認 Python 映像的入口點：5.1 的指令全部再跑一次且通過；`docker inspect` 看到 Python 映像的 Entrypoint 是 `/opt/venv/bin/python -m awslambdaric`，以 `--entrypoint /opt/venv/bin/python` 能匯入 `awslambdaric` 與 `app`；verification：上述指令的實際輸出。
 - [x] 5.3 [after: 3.7, 4.3] 2.5～4.3 完成後重新做本機檢查：`actionlint` 對兩個 workflow 沒有錯誤，`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
 - [x] 5.4 [after: 1.7, 3.9, 4.4] 1.7～4.4 完成後重新做本機檢查：在 `apps/backend` 執行 `uv lock --check`、`PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests`、`uv run --no-sync ruff check .` 與 `ruff format --check .`；`actionlint` 對兩個 workflow 沒有錯誤；`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
+- [x] 5.5 [after: 3.10] 2.8～3.10 完成後重新做本機檢查：`actionlint` 對兩個 workflow 沒有錯誤，`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
 
 ## 6. 使用者驗收
 
@@ -50,6 +53,7 @@
 - [x] 6.2 [after: 5.2] 使用者在 PR 的檢查結果確認新結構：Backend CI 的 `lint`、`test`、`templates`、`image` 通過、`lint-autofix` 因沒有問題而略過；Backend Go CI 的 `format`、`test`、`aiparser-contract`、`image` 通過、`format-autofix` 略過；verification：PR 的 Checks 頁面。
 - [x] 6.3 [after: 6.2, 5.3] 使用者在這個 change 的 PR 上推一個 Python 與 Go 都故意格式不符的 commit：`lint-autofix` 與 `format-autofix` 各推回一個修正 commit，且兩個修正 job 第一次執行就都成功、不必重新執行；修正後的程式碼與原本一致，不必另外移除。以 GITHUB_TOKEN 推回的 commit 不會再觸發 CI，驗收後再推一個 commit 讓最新的 commit 有檢查結果；verification：PR 上出現兩個由 github-actions 推回的修正 commit。
 - [x] 6.4 [after: 5.4] 在這個 change 的 PR 上驗收 2.6：先推一個同時有能安全修正（import 順序 I001）與修不掉（沒有使用的區域變數 F841，它的修正屬於不安全的修正）的 Python 問題的 commit，`lint-autofix` 失敗、沒有推回任何 commit，失敗結果在 PR 最新的 commit 上；再推一個只拿掉 F841 的 commit，`lint-autofix` 推回一個修正 commit 並成功，修正後的程式碼與驗收前一致；之後再推一個 commit 讓最新的 commit 有檢查結果，檢查清單出現 `Build Python Image (no push)` 與 `Build Go Image (no push)`；verification：PR 上的 run 紀錄與 commit 清單。
+- [ ] 6.5 [after: 5.5] 推送後在 PR 上確認以 SHA 固定的 setup-uv 實際可用：Backend CI 的 `lint` 與 `test` 都成功（兩者都執行 setup-uv）；verification：PR 上的 run 紀錄。
 
 ### 實作中的更新（2026-12-04）
 
@@ -79,3 +83,5 @@
 - spectra-verify 建議看守「不帶 `--unsafe-fixes`」與「可寫入的修正 job 關閉快取」兩項 design 決策，並讓 Backend Go CI 的 `test` job 明確宣告權限：新增 3.8、3.9。查 Ruff 文件時發現不安全的修正也能從 `[tool.ruff]` 的 `unsafe-fixes = true` 打開，只看守 workflow 的旗標不夠，新增 1.7。實作 1.7 時實測發現 `[tool.ruff]` 的 `extend` 引入的設定檔也能打開 `unsafe-fixes`，依 design「沒有另外的 Ruff 設定檔」的說法一併禁止 `extend`；子資料夾的 `ruff.toml`、`.ruff.toml` 與含 `[tool.ruff]` 的 `pyproject.toml` 也會被找出來。
 - 使用者決定以上全部在這個 PR 處理，6.4 改在 PR 上實際驗收新的順序；版號不再 bump（`apps/backend/pyproject.toml` 已是 2.0.1，`apps/backend-go/VERSION` 依 Non-Goals 不 bump）。
 - 6.4 驗收通過（實測）：1.7～5.4 完成並推送 `c8ed0f6`（全部檢查通過，檢查清單出現 `Build Python Image (no push)` 與 `Build Go Image (no push)`）。第一步推送 `02219c6`（`data_models.py` 對調兩行 import 造成 I001，`router.py` 加上沒有使用的區域變數造成 F841）：Backend CI（run 47377897066）的 `lint-autofix` 在「Verify no remaining Ruff issues」失敗，log 只剩 F841 並顯示「這次不推回任何修正」的提示，遠端分支仍是 `02219c6`，失敗結果在 PR 最新的 commit 上。第二步推送只拿掉 F841 的 `04f28c6`：Backend CI（run 47378201459）第一次執行就成功，`lint-autofix` 推回 `c5f8aee`，`apps` 底下的程式碼和 `c8ed0f6` 完全一致。最新的 commit 由本次勾選 6.4 的 commit 取得檢查結果。
+- 6.4 之後 PR AI Review 新留一則建議（`backend-ci.yml` 的 setup-uv）：`lint-autofix` 可寫入、checkout 保留了 token，之後執行的第三方 action `astral-sh/setup-uv@v10.4.2` 的 tag 可以被移動，上游被入侵時能讀到 token。使用者決定改以 commit SHA 固定並加上看守，design 以 Supersedes 記錄取代原本「寫完整版號」的決策，新增 2.8、3.10、5.5、6.5。Web CI 與 CD 的第三方 action 不在範圍，記在 proposal 的 Non-Goals。
+

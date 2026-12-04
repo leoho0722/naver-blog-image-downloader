@@ -11,11 +11,12 @@
 - 新增建置設定的一致性測試：Dockerfile 的 Playwright 基底映像版本必須等於 `pyproject.toml` 鎖定的 Playwright 版本，Dockerfile 的 uv 映像版本必須等於 `required-version`，`.python-version` 必須等於 `requires-python`、ruff 的 `target-version` 與 Dockerfile 的 `UV_PYTHON`，Dockerfile 的 `ENTRYPOINT` 必須以 `UV_PROJECT_ENVIRONMENT` 裡的 python 執行。
 - Backend CI 的 lint 拆成兩個 job：唯讀的檢查 job（不保留憑證）與只在 PR 上、格式或 lint 不符時才執行的自動修正 job（唯一可寫入）；自動修正只套用安全的修正，修完先在同一個 job 內再檢查一次，通過才推回；仍有問題就不推回任何 commit、讓 PR 最新的 commit 顯示失敗（以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，先推回再失敗會讓失敗結果掛在舊的 commit 上）；不安全的修正也不能從 Ruff 的設定檔打開；自動修正只在來自本 repo 的 PR 上執行，PR 以外（push 到 main、手動執行）與來自 fork 的 PR 有問題就直接讓檢查 job 失敗；檢查 job 檢查的是 PR 分支最新的 commit（fork 的 PR 從 fork 取得）。
 - Backend CI 的測試改用 uv：以 `uv sync --locked` 安裝鎖定的依賴，Python 版本取自 `.python-version`。
+- Backend CI 三處 `astral-sh/setup-uv` 改以完整 commit SHA 固定（`36300bab3f61b84e19f32b6bd26b7897f3c7e951`，即 v10.4.2）：`lint-autofix` 可寫入、checkout 時保留了推送用的 token，第三方 action 的 tag 可以被移動，上游被入侵時能讀到 token；SHA 不會被移動。
 - Backend Go CI 的 gofmt 比照同樣的兩段式：檢查拆成獨立的唯讀 job（`format`）並輸出結果，PR 上由另一個 job 執行 `gofmt -w` 並推回，不必等 vet 與測試通過；原本的 `test` job 只做 go vet 與測試，並明確宣告唯讀權限；PR 以外與來自 fork 的 PR 直接失敗。
 - 兩個後端的 CI 加上 workflow 層級的 concurrency：同一個 PR 有新的推送時取消還在執行的舊 run；push 到 main 與手動執行的 run 各自獨立，不會被取消或取代（Backend CD 只接在成功的 Backend CI 之後）。
 - 兩個修正 job（`lint-autofix` 與 `format-autofix`）分屬兩個 workflow、卻推到同一個 PR 分支，同一個 commit 的 Python 與 Go 都有格式問題時，後推的那個會被拒絕（6.3 驗收時實際發生）；兩個修正 job 改為共用同一個以 PR 編號命名的 job 層級 concurrency group 排隊執行，後執行的那個等前一個推完才 checkout，不必 rebase。
 - 兩個後端的 CI 都新增建置映像的 job：以和 Backend CD 相同的旗標（關閉 provenance 與 SBOM、指定 linux/amd64）建置，只建置、不推送，沒有任何 AWS 權限；兩個 job 的顯示名稱不同（`Build Python Image (no push)`、`Build Go Image (no push)`），之後要設成分支保護的必要檢查時才分得開。
-- `infra/contract/workflows` 補上新 job 的一致性測試：權限、checkout 憑證、只在本 repo 的 PR 執行的條件、檢查 job 的 checkout 與失敗條件、Go 的 `format` job、concurrency、建置旗標與不推送、Ruff 修正 job 檢查通過才推送、不帶 `--unsafe-fixes`、可寫入的修正 job 關閉快取；`apps/backend/tests/test_build_config.py` 另外看守 Ruff 設定沒有打開不安全的修正。
+- `infra/contract/workflows` 補上新 job 的一致性測試：權限、checkout 憑證、只在本 repo 的 PR 執行的條件、檢查 job 的 checkout 與失敗條件、Go 的 `format` job、concurrency、建置旗標與不推送、Ruff 修正 job 檢查通過才推送、不帶 `--unsafe-fixes`、可寫入的修正 job 關閉快取、可寫入 job 裡非 GitHub 官方的 action 以 SHA 固定；`apps/backend/tests/test_build_config.py` 另外看守 Ruff 設定沒有打開不安全的修正。
 - 更新提到 `requirements.txt`、pip 或這兩個 CI 的文件：`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md`、`apps/backend/CLAUDE.md`、`infra/README.md`。
 - `apps/backend/pyproject.toml` 版號從 2.0.0 bump 到 2.0.1（patch）：映像的基底與安裝方式改變，而且 Backend CI 的 push 會接著觸發 Backend CD，沒有 bump 會失敗。
 
@@ -32,6 +33,7 @@
 - 不 bump `apps/backend-go/VERSION`：Go 映像內容不變，只有 CI 改變。
 - 不處理「自動修正推回的 commit 不會再觸發 CI」這個既有限制（以 GITHUB_TOKEN 推送的 commit 不會觸發 workflow），Web CI 現在也一樣。
 - 不把 Web CI 的 `format-autofix` 加入修正 job 的排隊 group：同一個 PR 同時改到 Web 與後端時，Web 的修正推送仍可能和後端的撞車；Web CI 不在這次範圍，之後要處理時讓它使用同一個 group 名稱即可。
+- 不處理其他 workflow 的第三方 action 固定方式：Web CI 可寫入的 `format-autofix` 用 `pnpm/action-setup@v5`、CD 用 `aws-actions/*` 的大版本 tag，都不在這次範圍；之後可比照 Backend CI 改以 SHA 固定。
 - 不處理打包時 `/tmp` 空間不足的既有問題：6.1 驗收時一篇 34 張、共 181 MB 的文章，打包因 `EphemeralStorage`（512 MB）空間不足而失敗，正式環境的舊映像也以同樣錯誤失敗，與這次升級無關；另開 change 處理（例如加大 `EphemeralStorage` 或改變打包方式）。
 
 ## Impact

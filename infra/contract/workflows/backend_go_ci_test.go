@@ -356,3 +356,12 @@ func TestBackendGoCIFormatAutofixCacheDisabled(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	requireSetupCacheDisabled(t, workflow, backendGoCIFormatAutofixJob, backendGoCISetupGoActionPrefix, backendGoCISetupGoCacheKey)
 }
+
+// TestBackendGoCIWriteJobsPinThirdPartyActions 確認 Backend Go CI 每個可寫入的 job (目前只有 format-autofix) 裡的第三方 action 都以 40 碼小寫十六進位的 commit SHA 固定：
+// GitHub 官方的 actions/* (checkout、setup-go) 維持版本 tag，repo 內 ./ 開頭的本地 action 不需要版本。
+// format-autofix 的 checkout 刻意保留推送用的 token，之後若加進第三方 action，tag 被移動或覆寫時，那個步驟就讀得到 token；commit SHA 不會被移動。
+// 目前這個 job 只用 GitHub 官方的 action，所以必須通過；之後新增第三方 action 時，這個測試會要求改用 SHA。
+func TestBackendGoCIWriteJobsPinThirdPartyActions(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requireWriteJobsPinThirdPartyActions(t, workflow)
+}
