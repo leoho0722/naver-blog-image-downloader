@@ -65,7 +65,7 @@
 - [x] 6.3 [after: 6.2, 5.3] 使用者在這個 change 的 PR 上推一個 Python 與 Go 都故意格式不符的 commit：`lint-autofix` 與 `format-autofix` 各推回一個修正 commit，且兩個修正 job 第一次執行就都成功、不必重新執行；修正後的程式碼與原本一致，不必另外移除。以 GITHUB_TOKEN 推回的 commit 不會再觸發 CI，驗收後再推一個 commit 讓最新的 commit 有檢查結果；verification：PR 上出現兩個由 github-actions 推回的修正 commit。
 - [x] 6.4 [after: 5.4] 在這個 change 的 PR 上驗收 2.6：先推一個同時有能安全修正（import 順序 I001）與修不掉（沒有使用的區域變數 F841，它的修正屬於不安全的修正）的 Python 問題的 commit，`lint-autofix` 失敗、沒有推回任何 commit，失敗結果在 PR 最新的 commit 上；再推一個只拿掉 F841 的 commit，`lint-autofix` 推回一個修正 commit 並成功，修正後的程式碼與驗收前一致；之後再推一個 commit 讓最新的 commit 有檢查結果，檢查清單出現 `Build Python Image (no push)` 與 `Build Go Image (no push)`；verification：PR 上的 run 紀錄與 commit 清單。
 - [x] 6.5 [after: 5.5] 推送後在 PR 上確認以 SHA 固定的 setup-uv 實際可用：Backend CI 的 `lint` 與 `test` 都成功（兩者都執行 setup-uv）；verification：PR 上的 run 紀錄。
-- [ ] 6.6 [after: 5.6] 推送後在 PR 上驗收 3.11：推一個只有 Go 格式不符的 commit，`format-autofix` 第一次執行就成功並推回一個修正 commit，修正後的程式碼與驗收前一致；之後再推一個 commit 讓最新的 commit 有檢查結果，全部檢查通過；verification：PR 上的 run 紀錄與 commit 清單。
+- [x] 6.6 [after: 5.6] 推送後在 PR 上驗收 3.11：推一個只有 Go 格式不符的 commit，`format-autofix` 第一次執行就成功並推回一個修正 commit，修正後的程式碼與驗收前一致；之後再推一個 commit 讓最新的 commit 有檢查結果，全部檢查通過；verification：PR 上的 run 紀錄與 commit 清單。
 
 ### 實作中的更新（2026-12-04）
 
@@ -108,3 +108,4 @@
 - 1.8 實作時以專案固定的 Ruff 0.17.6 實測：預設排除的資料夾比官方文件多 `.ipynb_checkpoints`、`.pyenv`、`.pytest_cache`、`.vscode`、`site-packages` 五項，所以 `.pytest_cache` 底下的設定檔不會被 Ruff 套用，改列為略過；以實際行為為準（design 已記錄）。
 - 4.8 實作時查證：Web CI 的 `format-autofix` 對所有 PR（含 fork）都會執行，所以「觸發與 CI」說明卡沒有照 4.8 原文把三者寫在一起，改成分開說明：Web CI 在 PR 上自動修正 Prettier；Backend CI 與 Backend Go CI 只在本 repo 的 PR 上自動修正，確認沒有剩餘才推回。圖的來源釘在 `a14f72c`，archify 驗證 75 處來源引用；產生時加 `--no-update-notice`，和原本納入版控的 HTML 一樣不含 archify 的更新提示。
 - 5.6 驗證（`a14f72c` 加上重新產生的圖）：`uv lock --check` 通過；unittest 109 項通過；`ruff check`、`ruff format --check` 通過；`actionlint` 對所有 workflow 沒有錯誤；`infra/contract` 的 `gofmt -l` 沒有輸出、`go vet` 通過、`go test -race ./...` 五個套件全部 ok。
+- 6.6 驗收（2026-12-05）：推送只有 Go 格式不符的 `ad7e3b6`（`apps/backend-go/main.go` 的 bucket 指派）後，Backend Go CI（run 47393461711）的 `Format Check` 通過並交給修正 job，`Auto-fix gofmt (PR only)` 依序執行 `Auto-fix gofmt`、`Verify no remaining gofmt issues`、`Commit and push fixes` 三個步驟都成功，第一次執行就推回 `6832784`；`6832784` 的 `apps/backend-go` 與 `f0cc0ef` 完全一致。之後以本次 commit 讓最新的 commit 有檢查結果。
