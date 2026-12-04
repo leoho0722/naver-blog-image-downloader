@@ -52,7 +52,7 @@ func (h *lambdaHandler) Handle(ctx context.Context, raw json.RawMessage) (any, e
 // AWS 憑證使用 Lambda 執行角色的預設憑證鏈；接著建立 S3 任務儲存、Lambda 派送器與 worker (含 AI 解析器，
 // 讀取 secret 暫時失敗時由 worker 在冷卻時間過後自行重讀，不必重新啟動 Lambda)。
 func newRuntimeHandler(ctx context.Context) (*lambdaHandler, error) {
-	bucket:=strings.TrimSpace( os.Getenv("S3_BUCKET_NAME") )
+	bucket := strings.TrimSpace(os.Getenv("S3_BUCKET_NAME"))
 	if bucket == "" {
 		return nil, ErrS3BucketRequired
 	}
