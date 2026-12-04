@@ -41,7 +41,7 @@
 
 - [x] 6.1 [after: 5.2] 使用者以 Deploy Test 把這個分支部署到測試環境，再以本機 Web 預覽，用至少三篇不同的真實文章（包含照片多的長文與較舊的文章）跑一般擷取，並對同樣的文章在正式網站（仍是升級前的 Playwright 1.55.0 與 Python 3.10）各跑一次；verification：每篇在測試環境找到的照片數量都和正式網站一致，且打包下載成功。
 - [x] 6.2 [after: 5.2] 使用者在 PR 的檢查結果確認新結構：Backend CI 的 `lint`、`test`、`templates`、`image` 通過、`lint-autofix` 因沒有問題而略過；Backend Go CI 的 `format`、`test`、`aiparser-contract`、`image` 通過、`format-autofix` 略過；verification：PR 的 Checks 頁面。
-- [ ] 6.3 [after: 6.2, 5.3] 使用者在這個 change 的 PR 上推一個 Python 與 Go 都故意格式不符的 commit：`lint-autofix` 與 `format-autofix` 各推回一個修正 commit，且兩個修正 job 第一次執行就都成功、不必重新執行；修正後的程式碼與原本一致，不必另外移除。以 GITHUB_TOKEN 推回的 commit 不會再觸發 CI，驗收後再推一個 commit 讓最新的 commit 有檢查結果；verification：PR 上出現兩個由 github-actions 推回的修正 commit。
+- [x] 6.3 [after: 6.2, 5.3] 使用者在這個 change 的 PR 上推一個 Python 與 Go 都故意格式不符的 commit：`lint-autofix` 與 `format-autofix` 各推回一個修正 commit，且兩個修正 job 第一次執行就都成功、不必重新執行；修正後的程式碼與原本一致，不必另外移除。以 GITHUB_TOKEN 推回的 commit 不會再觸發 CI，驗收後再推一個 commit 讓最新的 commit 有檢查結果；verification：PR 上出現兩個由 github-actions 推回的修正 commit。
 
 ### 實作中的更新（2026-12-04）
 
@@ -62,4 +62,4 @@
 - 6.1（實測）：Deploy Test（run 47364998361）把 `216260d` 部署到測試環境，以 API 對 5 篇真實文章各跑一次擷取，同樣的文章也在正式環境（升級前的映像）各跑一次：edament 的 2025-08、2025-09、2026-04、2026-11 各一篇（分別 33、41、23、34 張），以及另一個部落格 naver_search 的 2026-03 一篇（1 張）。5 篇在兩個環境找到的照片數量、網址與順序完全一致。測試環境打包下載 4 篇成功（zip 檔數等於 `file_count`、內容完整）；第 5 篇（34 張、共 181 MB）打包因 `/tmp` 空間不足（`EphemeralStorage` 512 MB）失敗，正式環境的舊映像連續兩次也以同樣錯誤失敗，屬既有問題、與升級無關，使用者決定 6.1 視為通過，空間不足另開 change（見 proposal 的 Non-Goals）。另外觀察到：新映像剛部署後第一次呼叫約 37 秒（冷啟動），暖機後擷取約 5.5 秒，正式環境約 10.7 秒。
 - 6.2（實測）：`216260d` 的檢查結果符合新結構：Backend CI 的 `lint`、`test`、`templates`、`image` 通過、`lint-autofix` 略過；Backend Go CI 的 `format`、`test`、`aiparser-contract`、`image` 通過、`format-autofix` 略過。
 - 6.3 第一次驗收未通過（實測）：推送 `59cf4d0`（Python 與 Go 都故意格式不符）後，`format-autofix` 先推回 `0d31058`；`lint-autofix` 已 checkout 舊的 commit，推送被拒（fetch first）而失敗，重新執行失敗的 job 後才推回 `9d08468`，程式碼和 `216260d` 完全一致。根因是兩個修正 job 分屬兩個 workflow、推到同一個 PR 分支。使用者決定在這個 change 修好，做法是兩個修正 job 共用排隊的 concurrency group（見 design），新增 2.5、3.6、3.7、4.3、5.3，6.3 改在 5.3 之後重做。已完成任務的描述不變。
-
+- 6.3 重新驗收通過（實測）：2.5～5.3 完成並推送 `c0579c9`（全部檢查通過）後，推送 `1b20687`（同樣只動 `router.py` 的 `route()` 與 `main.go` 的 `bucket` 那一行的格式）。Backend Go CI（run 47371057760）的 `format-autofix` 推回 `c706e20`；Backend CI（run 47371057913）的 `lint-autofix` 在 `lint` 結束時就建立（16:00:31 UTC），但等到 `format-autofix` 結束（16:00:39）之後才開始（16:00:42），checkout 時已包含 `c706e20`，推回 `6156678`。兩個 run 都是第一次執行就成功，PR 上有兩個由 github-actions 推回的修正 commit，`apps/backend` 與 `apps/backend-go` 和 `c0579c9` 完全一致。最新的 commit 由本次勾選 6.3 的 commit 取得檢查結果。
