@@ -25,7 +25,7 @@
 
 - [x] 4.1 [after: 3.1, 3.3] 主對話依 design「不放進圖的識別值」與「內容與畫法」的共用名詞，驗收 6 張圖的整體一致性與識別值：先以最終的 `.archify/leokit/` 樣式檔與套用腳本對 6 個 HTML 重新套用一次。完成後：對 6 個 HTML（5 張進 git、第 6 張只在本機）執行 design Implementation Contract 中的識別值搜尋指令沒有輸出，以及依該處的做法搜尋 `infra/params/` 中的 bucket 名稱、API ID 與函式名稱，都沒有結果；6 個 HTML 都含 `<style id="leokit-theme">` 且都不含 `data-archify-update-notice`，再對 6 個檔案執行一次套用腳本後檔案內容都不變，`archify check --json` 都回 `ok: true`；以 Claude in Chrome 依序開啟 6 張圖，總覽與細節圖的元件名稱一致，`classic` 亮暗兩組都是 LeoKit 外觀；6 個 HTML 的實際大小記錄在本檔的驗收紀錄。
 - [x] 4.2 [after: 4.1] 主對話依 design「Artifact 發布」發布一個 artifact「Naver Blog 圖片下載器｜架構圖」：先執行 Artifact 工具的 quickstart 並讀 artifact-design 指引，首頁以 LeoKit 的 token 呈現並列出 6 張圖的標題、說明與入口，6 個已套用 LeoKit 樣式層的 HTML 以檔案形式放在同一個 artifact；首頁與暫存檔放在 scratchpad。完成後：發布成功且 artifact 為私有；以 Claude in Chrome 開啟 artifact，首頁可進入每張圖，各圖的 `classic` 亮暗兩組是 LeoKit 外觀；首頁不含識別值；artifact 的網址只回報給使用者，不寫進 repo。
-- [ ] 4.3 [after: 4.1, 4.5] 主對話推送分支並開 PR，PR 說明列出五張圖與各自涵蓋的範圍。完成後：PR 的 CI 全部通過、審查沒有需要修正的問題，依使用者指示合併；PR 編號與合併 commit 記錄在本檔的驗收紀錄。
+- [x] 4.3 [after: 4.1, 4.5] 主對話推送分支並開 PR，PR 說明列出五張圖與各自涵蓋的範圍。完成後：PR 的 CI 全部通過、審查沒有需要修正的問題，依使用者指示合併；PR 編號與合併 commit 記錄在本檔的驗收紀錄。
 - [x] 4.4 [after: 4.2] Luna 依 design「外觀套用 LeoKit」的匯出一段與「LeoKit 樣式層的產生與套用」的檢查範圍，修改 `.archify/leokit/leokit-theme.css` 與 `apply-leokit-theme.mjs`：顏色規則同時命中 `html` 與 archify 匯出時放在 `body` 中的暫時 `div`；循序圖的泳道底色改為命中含循序圖頁面的 `html` 與其中帶 `data-theme` 的元素；必要變數改為樣式檔覆寫的變數中新舊版都有的全部變數，只在 `classic` 的兩個區塊中比對。完成後：在 scratchpad 的圖副本上，以 archify 匯出程式相同的方式（暫時 `div`）讀出的變數，`classic` 亮暗兩組都是 LeoKit 的值，`editorial` 等其他樣式仍是 archify 的值；循序圖副本的 `html` 與暫時 `div` 的 `--lane-fill` 都是 `--bg-surface` 的值；舊圖副本與新圖副本套用後原地 `archify check --json` 回 `ok: true`、再套用內容不變；刪除 `classic` 區塊中任一個必要變數（例如 `--mask`）但其他樣式仍有定義的副本，腳本結束代碼 1 且不寫入。
 - [x] 4.5 [after: 4.4] 主對話以 4.4 之後的樣式檔與腳本對 6 個 HTML 重新套用，重跑 4.1 的檢查（識別值、`infra/params/` 的值、更新提示、`archify check`、冪等），以 Claude in Chrome 確認畫面上的 `classic` 亮暗兩組仍是 LeoKit 外觀，並以與匯出相同的暫時 `div` 讀出 LeoKit 的值；再以同一個 artifact 重新發布 6 個 HTML。完成後：6 個 HTML 的新大小與上述結果記錄在本檔的驗收紀錄，artifact 的新版本以 Claude in Chrome 開啟可進入各圖。
 
@@ -169,3 +169,10 @@
 
 - LKAIKit 的結論為「有建議修正的問題」：1 則 🟡 指出 `.archify/leokit/` 的樣式檔與套用腳本沒有被送審（審查依 base 分支的 `.gitattributes` 判斷自動產生的檔案，本 PR 新增的 `-linguist-generated` 例外尚未生效），另有 5 則 🟢 可選優化。使用者決定先把 `.gitattributes` 的例外以 PR #51 單獨合併，再把本分支 rebase 到新的 `main` 重新審查；5 則 🟢 全部採納。
 - 採納的 🟢：`.gitignore` 對 `.archify/leokit/` 改為只放行兩個檔案；design 的識別值搜尋改為也能抓到句尾接句點的 12 位數字，並把 `/private/tmp` 寫進 Implementation Contract；design 的 Risks 補上每次重新產生使 git 歷史增加約 5 MB 的取捨；2.1 與 2.3 紀錄的「見 4.1 前的處理」改為「見 3.2」；design「不放進圖的識別值」寫明禁止的是 Secrets Manager 的 secret 名稱，GitHub Actions secret 的鍵名、IAM 角色名稱與 stack 名稱可以出現。
+
+### 4.3 PR 與合併（2026-12-04）
+
+- 推送 `features/refresh-architecture-diagrams` 並開 PR #50。GitHub Actions 當時效能降低，PR AI Review 在開 PR 約 18 分鐘後才觸發；第一輪 LKAIKit 為「有建議修正的問題」（`.archify/leokit/` 的兩個檔案因 base 的 `.gitattributes` 被當成自動產生而略過，另有 5 則 🟢），處理方式見上方「PR #50 的 LKAIKit 審查」。
+- 依使用者決定先開 PR #51 只合併 `.gitattributes` 的例外（LKAIKit 🟢 沒有擋合併的問題，squash 合併為 `cf372ad`），再把本分支 rebase 到新的 `main`（沒有衝突，`.gitattributes` 的修改已在 `main`）並以 `--force-with-lease` 推送。第二輪 LKAIKit 送審 7 個檔案（含樣式檔與套用腳本），結論為「🟢 沒有擋合併的問題」，原本的 🟡 留言由審查工具收掉，PR 狀態為 CLEAN。
+- 依使用者指示 squash 合併 PR #50，合併 commit 為 `5bfc194`（2026-12-04）。兩次合併都沒有在 `main` 觸發任何 workflow，與 design 的預期相同。
+- 第二輪 LKAIKit 的 🟢 可選優化：design 第 95 與 107 行的選擇器描述停在 4.4 之前，已在封存前修正（本紀錄所在的 commit）。其餘 4 則記為後續事項，不在本變更處理：套用腳本檔頭「全有或全無」只涵蓋檢查階段（寫入或改名失敗不會回復已處理的檔案，可改為先寫暫存檔再取代）；為 CSS 區塊解析與變數檢查加上 `node:test` 測試；必要變數改取亮暗兩條基本規則的聯集或在不一致時報錯；樣式檔是否含 `</style` 的檢查移到讀完樣式檔後只做一次。
