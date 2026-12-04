@@ -106,6 +106,8 @@ archify 3.3.2 的輸出（不分圖的類型）在 `classic` 暗色有 36 個、
 
 選擇器只命中 `classic`：亮色為 `html[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"])`，暗色為 `html:is(:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"])`；其他三種樣式的選擇器帶 `[data-preset="…"]`，不受影響。
 
+匯出（2026-12-04 review 後補充）：圖工具列的 SVG 匯出不讀畫面上 `html` 的值，而是在 `body` 中放一個暫時的 `div`（帶 `data-theme` 與 `data-preset`，`html` 沒有指定樣式時為 `classic`），從它讀取顏色變數再寫進匯出檔；點陣圖匯出則讀 `html` 的值。所以 LeoKit 的規則必須同時命中 `html` 與這個 `div`：亮色選擇器為 `[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"])`，暗色為 `:is(html:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"])`，權重仍高於 archify 的單一屬性選擇器。循序圖的泳道底色不再寫在 `svg` 上，改為在含循序圖的頁面（`html:has(svg[data-motion-choreography="sequence"])`）命中 `html` 本身與其中帶 `data-theme` 的元素，匯出與畫面才一致。`@media not print` 維持：暫時的 `div` 在螢幕媒體下計算樣式，不受影響。
+
 替代方案：
 - 修改 archify 本身加入自訂主題：不屬於本 repo，也會在 archify 更新時遺失。
 - 選用 archify 的其他樣式（例如 `editorial`）：都不是 LeoKit 的配色。
@@ -115,7 +117,7 @@ archify 3.3.2 的輸出（不分圖的類型）在 `classic` 暗色有 36 個、
 
 - `.archify/leokit/leokit-theme.css`：上表的對應，值直接寫 LeoKit 0.1.0 的 token 值（不依賴執行時載入 LeoKit），檔頭註明 LeoKit 版本與對應規則；正體中文註解。
 - `.archify/leokit/apply-leokit-theme.mjs`：Node 腳本，參數為一個或多個 archify 輸出的 HTML。對每個檔案：
-  - 確認 HTML 中有 `classic` 預期的變數（例如 `--panel`、`--arrow`、`--toolbar-bg`），缺少時失敗並說明 archify 的輸出可能已改版，不寫入。
+  - 確認 HTML 中有 `classic` 預期的變數，缺少時失敗並說明 archify 的輸出可能已改版，不寫入。檢查範圍（2026-12-04 review 後補充）：樣式檔覆寫的變數中，archify 新舊版都有的全部變數（只有 archify 3.3.x 才有的 `--edge-label` 除外），而且只在 `classic` 的兩個區塊（`:root, [data-theme="dark"]` 與 `[data-theme="light"]`）中比對；原本只查 4 個變數又在整份 HTML 中找，archify 改版時大部分改名都擋不下來。
   - 以 `<style id="leokit-theme">…</style>` 加在 `</head>` 前；已有同 id 的區塊時整段取代，所以重複執行結果相同（冪等）。
   - 只讀寫指定的檔案，不連網、不需要 LeoKit 套件。
   - 交付紀錄：`finalize` 在 HTML 旁產生 `<slug>.delivery.json`，記錄交付當下 HTML 的雜湊；加入樣式層後內容不同，`archify check` 會回報 `delivery/provenance-mismatch`。套用腳本在寫入（或確認已是最新）後，若同一資料夾有 `<檔名>.delivery.json`，把它改名為 `<檔名>.delivery.pre-leokit.json`（已有同名檔時取代），保留交付紀錄供查閱，也讓 `check` 檢查加入樣式層後的檔案。兩個檔案都不進 git。副作用：加入樣式層後無法再用 `visual-check --require-provenance`。2.1、2.3、2.6 實作時發現，舊圖副本旁沒有這個檔案，所以 1.2 沒有遇到。
@@ -149,7 +151,7 @@ archify 3.3.2 的輸出（不分圖的類型）在 `classic` 暗色有 36 個、
 - 完成後，`.archify/` 下有五個新資料夾，各自的 `<slug>.html` 由 `finalize` 成功產生；實作者回報的 finalize 結果中，validate、deliver、strict check 與 browser-check 都通過。
 - 五個 HTML 都含 `<style id="leokit-theme">`，且套用後 `archify check --json` 回 `ok: true`；對同一個 HTML 再執行一次套用腳本，檔案內容不變。
 - Claude in Chrome 中：`classic` 亮色與暗色呈現 LeoKit 的背景、面板、文字、框線與字型，元件分類色與 archify 相同；切換到 `signal-flow`、`blueprint`、`editorial` 時外觀與 archify 原本相同；文字沒有超出方框。
-- `git status`（本變更的分支，排除 `openspec/`）只出現五個新 HTML、`.archify/leokit/` 的兩個檔案、兩個刪除的舊 HTML 與 `.gitignore` 的修改；候選檔、瀏覽器檢查報告與截圖都不出現。
+- `git status`（本變更的分支，排除 `openspec/`）只出現五個新 HTML、`.archify/leokit/` 的兩個檔案、兩個刪除的舊 HTML，以及 `.gitignore` 與 `.gitattributes` 的修改；候選檔、瀏覽器檢查報告與截圖都不出現。
 - HTML 都不含 `data-archify-update-notice`（依「不顯示 archify 的更新提示」）。
 - 對 HTML 執行 `perl -ne 'print "$ARGV:$.\n" if /(?<![0-9A-Za-z.])[0-9]{12}(?![0-9A-Za-z.])|arn:aws|execute-api|amazonaws\.com|\/Users\//; close ARGV if eof' <html>...`，沒有輸出；12 位數字以前後不接英數字與小數點判斷，因為 archify 輸出的 SVG 座標小數（例如 `272.29999999999995`）與內嵌字型授權註記的雜湊會被單純的 `[0-9]{12}` 誤判。搜尋 `infra/params/` 中的 bucket 名稱、API ID 與函式名稱，都沒有結果；正式 Python 函式的名稱與 repo 名稱相同，搜尋它之前先移除 repo 的 GitHub 路徑 `leoho0722/naver-blog-image-downloader`（原始碼引用連結與 repo 標籤），其餘位置不得出現。
 - 主對話以 Claude in Chrome 開啟五張圖（本機以簡易 HTTP 伺服器提供，或在擴充功能允許時以 `file://` 開啟），亮色與暗色主題都清楚可讀，元件、關係與 workflow 的先後順序和程式碼一致。

@@ -25,7 +25,9 @@
 
 - [x] 4.1 [after: 3.1, 3.3] 主對話依 design「不放進圖的識別值」與「內容與畫法」的共用名詞，驗收 6 張圖的整體一致性與識別值：先以最終的 `.archify/leokit/` 樣式檔與套用腳本對 6 個 HTML 重新套用一次。完成後：對 6 個 HTML（5 張進 git、第 6 張只在本機）執行 design Implementation Contract 中的識別值搜尋指令沒有輸出，以及依該處的做法搜尋 `infra/params/` 中的 bucket 名稱、API ID 與函式名稱，都沒有結果；6 個 HTML 都含 `<style id="leokit-theme">` 且都不含 `data-archify-update-notice`，再對 6 個檔案執行一次套用腳本後檔案內容都不變，`archify check --json` 都回 `ok: true`；以 Claude in Chrome 依序開啟 6 張圖，總覽與細節圖的元件名稱一致，`classic` 亮暗兩組都是 LeoKit 外觀；6 個 HTML 的實際大小記錄在本檔的驗收紀錄。
 - [x] 4.2 [after: 4.1] 主對話依 design「Artifact 發布」發布一個 artifact「Naver Blog 圖片下載器｜架構圖」：先執行 Artifact 工具的 quickstart 並讀 artifact-design 指引，首頁以 LeoKit 的 token 呈現並列出 6 張圖的標題、說明與入口，6 個已套用 LeoKit 樣式層的 HTML 以檔案形式放在同一個 artifact；首頁與暫存檔放在 scratchpad。完成後：發布成功且 artifact 為私有；以 Claude in Chrome 開啟 artifact，首頁可進入每張圖，各圖的 `classic` 亮暗兩組是 LeoKit 外觀；首頁不含識別值；artifact 的網址只回報給使用者，不寫進 repo。
-- [ ] 4.3 [after: 4.1] 主對話推送分支並開 PR，PR 說明列出五張圖與各自涵蓋的範圍。完成後：PR 的 CI 全部通過、審查沒有需要修正的問題，依使用者指示合併；PR 編號與合併 commit 記錄在本檔的驗收紀錄。
+- [ ] 4.3 [after: 4.1, 4.5] 主對話推送分支並開 PR，PR 說明列出五張圖與各自涵蓋的範圍。完成後：PR 的 CI 全部通過、審查沒有需要修正的問題，依使用者指示合併；PR 編號與合併 commit 記錄在本檔的驗收紀錄。
+- [ ] 4.4 [after: 4.2] Luna 依 design「外觀套用 LeoKit」的匯出一段與「LeoKit 樣式層的產生與套用」的檢查範圍，修改 `.archify/leokit/leokit-theme.css` 與 `apply-leokit-theme.mjs`：顏色規則同時命中 `html` 與 archify 匯出時放在 `body` 中的暫時 `div`；循序圖的泳道底色改為命中含循序圖頁面的 `html` 與其中帶 `data-theme` 的元素；必要變數改為樣式檔覆寫的變數中新舊版都有的全部變數，只在 `classic` 的兩個區塊中比對。完成後：在 scratchpad 的圖副本上，以 archify 匯出程式相同的方式（暫時 `div`）讀出的變數，`classic` 亮暗兩組都是 LeoKit 的值，`editorial` 等其他樣式仍是 archify 的值；循序圖副本的 `html` 與暫時 `div` 的 `--lane-fill` 都是 `--bg-surface` 的值；舊圖副本與新圖副本套用後原地 `archify check --json` 回 `ok: true`、再套用內容不變；刪除 `classic` 區塊中任一個必要變數（例如 `--mask`）但其他樣式仍有定義的副本，腳本結束代碼 1 且不寫入。
+- [ ] 4.5 [after: 4.4] 主對話以 4.4 之後的樣式檔與腳本對 6 個 HTML 重新套用，重跑 4.1 的檢查（識別值、`infra/params/` 的值、更新提示、`archify check`、冪等），以 Claude in Chrome 確認畫面上的 `classic` 亮暗兩組仍是 LeoKit 外觀，並以與匯出相同的暫時 `div` 讀出 LeoKit 的值；再以同一個 artifact 重新發布 6 個 HTML。完成後：6 個 HTML 的新大小與上述結果記錄在本檔的驗收紀錄，artifact 的新版本以 Claude in Chrome 開啟可進入各圖。
 
 ## 變更紀錄
 
@@ -144,3 +146,8 @@
 - 依 design「Artifact 發布」先執行 Artifact 工具的 quickstart 並依其頁面設計指引，在 scratchpad 寫首頁：以 LeoKit 0.1.0 的 token（畫布、面板、文字、框線、品牌藍與字型，亮暗兩組）呈現，上方是可點選的系統圖（使用者、Web 網站、HTTP API、Python 函式、Go AI 解析器、照片 bucket、GitHub Actions，元件框線沿用 archify 的分類色，滑過卡片時標出該圖涵蓋的範圍），下方是 6 張圖的卡片（標題、類型、說明、元件與引用數、入口），第 6 張標明只在 artifact。6 個已套用 LeoKit 樣式層的 HTML 以 `diagrams/` 下的檔案放在同一個 artifact。
 - 發布前以 design 的識別值搜尋（另加 `/private/tmp`）檢查首頁與 6 個檔案，沒有輸出。發布成功，artifact 為私有；網址只回報給使用者，不寫進 repo。第 2 版移除首頁系統圖中太靠近方框的「HTTPS」標籤。
 - 以 Claude in Chrome 開啟 artifact：首頁的系統圖與 6 張卡片完整顯示；從卡片進入 Go AI 解析器與 API 完整呼叫流程，圖可正常開啟，`classic` 暗色與亮色都是 LeoKit 外觀。
+
+### review 後修正匯出與必要變數檢查（2026-12-04，4.2 完成後）
+
+- `/spectra-review` 指出：圖工具列匯出的 SVG 不是 LeoKit 配色（archify 從暫時的 `div` 讀變數，樣式檔只寫在 `html` 上）；循序圖匯出時泳道底色變回色塊；套用腳本的必要變數檢查只查 4 個且在整份 HTML 中找。`/spectra-verify` 也建議只在 `classic` 區塊中比對。使用者決定兩個都修。主對話讀 archify 的匯出程式確認原因：`@media not print` 不影響暫時 `div` 的計算樣式，不需要改。design 已補上匯出與檢查範圍；新增 4.4（修改樣式檔與腳本）與 4.5（重新套用、重跑驗收、重新發布 artifact），4.3 改為在 4.5 之後。4.1 與 4.2 的紀錄保留，4.5 補上新的結果。
+- `/spectra-verify` 另指出 proposal 與 design 的完成條件漏列 `.gitattributes`，已補上。

@@ -37,6 +37,6 @@
 - Affected specs: none
 - Affected code:
   - New: `.archify/` 下五個圖的資料夾中的最終 HTML（資料夾名稱由 archify 依產生時間決定，格式為 `.archify/<type>-<slug>-<YYYYMMDD-HHMMSS>/<slug>.html`）；.archify/leokit/leokit-theme.css；.archify/leokit/apply-leokit-theme.mjs
-  - Modified: .gitignore
+  - Modified: .gitignore、.gitattributes
   - Removed: .archify/architecture-naver-system-20261024-120117/naver-system.html、.archify/architecture-naver-system-20261024-120117/naver-delivery.html
 - Compatibility: no capability-level observable behavior changes
