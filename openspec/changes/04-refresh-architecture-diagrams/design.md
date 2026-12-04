@@ -142,6 +142,8 @@ archify 3.3.2 的輸出（不分圖的類型）在 `classic` 暗色有 36 個、
 
 以 `git rm` 刪除兩張舊圖；`.gitignore` 的白名單改成五個新資料夾中的最終 HTML，寫法比照舊的（先放行資料夾、再忽略資料夾內全部、最後放行 HTML），另放行 `.archify/leokit/`（只有樣式檔與套用腳本）；舊圖的白名單刪除。
 
+`.gitattributes` 把 `.archify/**` 標為 `linguist-generated`，GitHub 的 PR 差異預設會收合這類檔案；`.archify/leokit/` 是手寫的樣式檔與腳本，需要審閱，所以加上 `.archify/leokit/** -linguist-generated` 排除（3.1 實作時加入）。
+
 ## Implementation Contract
 
 - 完成後，`.archify/` 下有五個新資料夾，各自的 `<slug>.html` 由 `finalize` 成功產生；實作者回報的 finalize 結果中，validate、deliver、strict check 與 browser-check 都通過。

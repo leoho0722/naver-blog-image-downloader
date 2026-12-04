@@ -1,0 +1,219 @@
+/*
+ * LeoKit 樣式層：把 archify 產生的架構圖 HTML 換上 LeoKit 的外觀。
+ *
+ * 【來源版本】@leoho0722/leokit 0.1.0（dist/tokens.css）。
+ *   下面的色票與字型都是直接抄 LeoKit 0.1.0 的 token 值，不在執行時載入 LeoKit，
+ *   所以圖檔單獨開啟、離線開啟都是同樣的外觀。
+ *   LeoKit 改版、token 值改變時，要以新的 change 更新這個檔案並重新套用到每張圖。
+ *
+ * 【作用範圍】只影響 archify 的預設樣式 classic（亮色、暗色各一組）。
+ *   signal-flow、blueprint、editorial 三種樣式的選擇器都帶 [data-preset="..."]，
+ *   不會命中下面的規則，外觀維持 archify 原樣。
+ *
+ * 【對應規則】archify 的 classic 顏色變數，在不同版本的輸出中數量不同：
+ *   - 舊版輸出（2026-10-24 產生的兩張舊圖）：33 個。
+ *   - archify 3.3.x 的輸出（架構圖、工作流程圖、循序圖都一樣，與圖的類型無關）：暗色 36 個、亮色 37 個，
+ *     比舊版多 --edge-label、--arrow-dashed、--arrow-security，亮色另多 --reader-accent。
+ *   這裡覆寫其中 20 個「非分類」變數（畫布、面板、泳道、文字、箭頭、箭頭標籤、遮罩、工具列）；
+ *   7 種元件類型（frontend、backend、database、cloud、security、messagebus、external）
+ *   的 -fill 與 -stroke 共 14 個變數不覆寫，保留 archify 的分類色；
+ *   --arrow-dashed、--arrow-security（循序圖中「背景處理」與「安全／預檢」兩種訊息的箭頭色）
+ *   與 --reader-accent（亮色主題下由 --frontend-stroke 加深而來的小字強調色）
+ *   同樣是分類色或由分類色衍生，也不覆寫。
+ *
+ *   archify 變數          LeoKit token（亮暗各取該主題的值）
+ *   --bg                  --bg-canvas
+ *   --grid                --border-subtle
+ *   --canvas-dot          --border-subtle
+ *   --text                --text-primary
+ *   --text-muted          --text-secondary
+ *   --text-dim            --text-tertiary
+ *   --text-faint          --text-tertiary
+ *   --panel               --bg-surface
+ *   --panel-border        --border-default
+ *   --lane-fill           --bg-subtle
+ *   --lane-stroke         --border-default（Chrome 檢查後由 --border-subtle 調深，接近 archify 原本的深淺）
+ *   --arrow               --border-control
+ *   --arrow-emphasis      --brand
+ *   --edge-label          --text-secondary（archify 3.3.x 才有；原本暗色指向 --arrow，換成 LeoKit 較暗的箭頭色後
+ *                         訊息文字對比不足，所以明確指定，詳見下方「--edge-label 說明」）
+ *   --mask                --bg-surface（與 design 的起始對應不同，原因見下方「--mask」說明）
+ *   --toolbar-bg          --bg-elevated
+ *   --toolbar-border      --border-default
+ *   --toolbar-text        --text-primary
+ *   --toolbar-hover       --bg-subtle
+ *   --toolbar-menu-bg     --bg-elevated
+ *
+ *   這個對應是起始版本；以瀏覽器檢查亮暗兩組的對比與可讀性後，
+ *   若有調整，會在對應的那一行註解寫明改用哪個 token、為什麼。
+ *
+ * 【--mask 說明】archify 用 --mask 當「不透明遮罩色」：畫在半透明的元件填色與箭頭標籤後面，
+ *   把底下的箭頭線遮住。LeoKit 的 --bg-scrim 是半透明黑色（亮色 0.4、暗色 0.6 的透明度），
+ *   拿來當遮罩會讓箭頭從元件與標籤後面透出來，亮色主題的元件也會變灰黑，所以不能直接對應。
+ *   改用不透明的 --bg-surface：它同時就是 --panel（圖的畫布底色），
+ *   遮罩與畫布一致，標籤與元件後面的箭頭才會被乾淨地遮住，這也符合 archify 原本的設計
+ *   （原本亮色的 --mask 與 --panel 都是白色）。
+ *
+ * 【--edge-label 說明】archify 3.3.x 的暗色主題把 --edge-label 定義成 var(--arrow)，也就是訊息文字與箭頭同色。
+ *   --arrow 換成 LeoKit 的 --border-control（暗色 #737c88）之後，文字在暗色畫布上的對比只有約 4.1:1，
+ *   低於 4.5:1，所以兩個主題都明確指定為 --text-secondary，不再跟著 --arrow 變。
+ *   亮色主題原本就指向 --text-muted（本檔已對應到 --text-secondary），這裡明確寫出，結果相同。
+ *   舊版（33 個變數）的輸出沒有 --edge-label，多定義一個沒人使用的變數沒有影響。
+ *
+ * 【循序圖的泳道】循序圖（sequence）的「階段」是畫在整張圖上的泳道，所有訊息文字與標籤都在泳道裡面，
+ *   而標籤與說明文字的底下有一塊 --mask 色的不透明底（用來遮住底下的線）。
+ *   架構圖的 --lane-fill 用 LeoKit 的 --bg-subtle 時，標籤底色（--bg-surface）比泳道淺（亮色）或深（暗色），
+ *   在循序圖會變成一塊一塊貼紙；所以循序圖（svg 帶 data-motion-choreography="sequence"）的泳道底色
+ *   改成與 --mask 相同的 --bg-surface，只靠泳道框線（--border-default）分出階段，
+ *   與 archify 原本幾乎透明的泳道底色相近，標籤底色就和泳道融在一起。
+ *   架構圖與其他類型的圖不受影響（選擇器只命中循序圖的 svg）。
+ *
+ * 【加入方式】由 apply-leokit-theme.mjs 把這個檔案的全部內容放進一個 id 為 leokit-theme 的
+ *   style 標籤，插在 HTML 的 head 結束標籤前；重複執行會整段取代，結果相同。
+ *   因為內容會被放進 style 標籤，這個檔案裡不可以出現 style 結束標籤的字樣（腳本會檢查）。
+ *
+ * 【選擇器說明】archify 的 classic 變數寫在 `:root, [data-theme="dark"]`（暗色，也是預設）
+ *   與 `[data-theme="light"]`（亮色）。下面兩組選擇器的權重都比它們高，而且只命中 classic，
+ *   所以不需要 !important，也不會碰到其他樣式：
+ *   - 亮色：html 的 data-theme 為 light，且沒有 data-preset 或 data-preset 為 classic。
+ *   - 暗色：html 沒有 data-theme 或 data-theme 為 dark，且沒有 data-preset 或 data-preset 為 classic。
+ */
+
+/*
+ * 列印時不套用：archify 在列印時會強制改用自己的「全亮色」配色，避免從暗色主題列印出整片深色底。
+ * 這裡的選擇器權重比它的列印規則高，若不排除列印，從暗色主題列印時會把 LeoKit 的暗色帶到紙上，
+ * 所以把兩組顏色包在「不是列印」的條件裡，列印時一律回到 archify 的列印配色。
+ */
+@media not print {
+
+  /* ========== 一、亮色主題（classic） ========== */
+  html[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"]) {
+    /* 畫布與格線 */
+    --bg: #f5f6f8;                 /* LeoKit --bg-canvas：整頁背景 */
+    --grid: #e4e7ec;               /* LeoKit --border-subtle：格線（classic 不畫格線，仍保持一致） */
+    --canvas-dot: #e4e7ec;         /* LeoKit --border-subtle：畫布上的點狀底紋 */
+
+    /* 文字 */
+    --text: #14171a;               /* LeoKit --text-primary：主要文字 */
+    --text-muted: #4e555e;         /* LeoKit --text-secondary：次要文字 */
+    --text-dim: #646c76;           /* LeoKit --text-tertiary：圖內的淡色註記文字 */
+    --text-faint: #646c76;         /* LeoKit --text-tertiary：介面上的提示文字 */
+
+    /* 面板與泳道 */
+    --panel: #ffffff;              /* LeoKit --bg-surface：面板與圖的畫布底色 */
+    --panel-border: #d3d8df;       /* LeoKit --border-default：面板框線 */
+    --lane-fill: #eceef2;          /* LeoKit --bg-subtle：泳道（分組區塊）底色 */
+    --lane-stroke: #d3d8df;        /* LeoKit --border-default：泳道與邊標籤框線（--border-subtle 在白底上太淡，2026-12-04 以 Chrome 檢查後調深） */
+
+    /* 箭頭 */
+    --arrow: #7e858f;              /* LeoKit --border-control：一般箭頭 */
+    --arrow-emphasis: #1e5fcc;     /* LeoKit --brand：強調箭頭 */
+    --edge-label: #4e555e;         /* LeoKit --text-secondary：訊息文字（archify 3.3.x 才有，原本就指向文字次要色） */
+
+    /* 遮罩（不透明，用來遮住元件與標籤後面的箭頭，原因見檔頭「--mask 說明」） */
+    --mask: #ffffff;               /* LeoKit --bg-surface */
+
+    /* 工具列與選單 */
+    --toolbar-bg: #ffffff;         /* LeoKit --bg-elevated：工具列底色 */
+    --toolbar-border: #d3d8df;     /* LeoKit --border-default：工具列框線 */
+    --toolbar-text: #14171a;       /* LeoKit --text-primary：工具列文字 */
+    --toolbar-hover: #eceef2;      /* LeoKit --bg-subtle：工具列按鈕滑過時的底色 */
+    --toolbar-menu-bg: #ffffff;    /* LeoKit --bg-elevated：下拉選單底色 */
+  }
+
+  /* ========== 二、暗色主題（classic，也是沒有指定主題時的預設） ========== */
+  html:is(:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"]) {
+    /* 畫布與格線 */
+    --bg: #0e1116;                 /* LeoKit --bg-canvas：整頁背景 */
+    --grid: #262c36;               /* LeoKit --border-subtle：格線（classic 不畫格線，仍保持一致） */
+    --canvas-dot: #262c36;         /* LeoKit --border-subtle：畫布上的點狀底紋 */
+
+    /* 文字 */
+    --text: #ebeef2;               /* LeoKit --text-primary：主要文字 */
+    --text-muted: #a6aeb9;         /* LeoKit --text-secondary：次要文字 */
+    --text-dim: #8a929e;           /* LeoKit --text-tertiary：圖內的淡色註記文字 */
+    --text-faint: #8a929e;         /* LeoKit --text-tertiary：介面上的提示文字 */
+
+    /* 面板與泳道 */
+    --panel: #161a20;              /* LeoKit --bg-surface：面板與圖的畫布底色 */
+    --panel-border: #333a45;       /* LeoKit --border-default：面板框線 */
+    --lane-fill: #232935;          /* LeoKit --bg-subtle：泳道（分組區塊）底色 */
+    --lane-stroke: #333a45;        /* LeoKit --border-default：泳道與邊標籤框線（與亮色同樣調深一級） */
+
+    /* 箭頭 */
+    --arrow: #737c88;              /* LeoKit --border-control：一般箭頭 */
+    --arrow-emphasis: #5b9bff;     /* LeoKit --brand：強調箭頭 */
+    --edge-label: #a6aeb9;         /* LeoKit --text-secondary：訊息文字（archify 3.3.x 才有，原本指向 --arrow，對比不足所以明確指定） */
+
+    /* 遮罩（不透明，用來遮住元件與標籤後面的箭頭，原因見檔頭「--mask 說明」） */
+    --mask: #161a20;               /* LeoKit --bg-surface */
+
+    /* 工具列與選單 */
+    --toolbar-bg: #1d222a;         /* LeoKit --bg-elevated：工具列底色 */
+    --toolbar-border: #333a45;     /* LeoKit --border-default：工具列框線 */
+    --toolbar-text: #ebeef2;       /* LeoKit --text-primary：工具列文字 */
+    --toolbar-hover: #232935;      /* LeoKit --bg-subtle：工具列按鈕滑過時的底色 */
+    --toolbar-menu-bg: #1d222a;    /* LeoKit --bg-elevated：下拉選單底色 */
+  }
+
+  /* ========== 三之一、循序圖（sequence）的泳道底色，原因見檔頭「循序圖的泳道」 ========== */
+  /* 亮色：與 --mask 相同的 LeoKit --bg-surface */
+  html[data-theme="light"]:is(:not([data-preset]), [data-preset="classic"]) svg[data-motion-choreography="sequence"] {
+    --lane-fill: #ffffff;          /* LeoKit --bg-surface：與 --mask 相同，標籤底色才不會在泳道裡露出一塊 */
+  }
+
+  /* 暗色（也是沒有指定主題時的預設） */
+  html:is(:not([data-theme]), [data-theme="dark"]):is(:not([data-preset]), [data-preset="classic"]) svg[data-motion-choreography="sequence"] {
+    --lane-fill: #161a20;          /* LeoKit --bg-surface：與 --mask 相同 */
+  }
+}
+
+/* ========== 三、HTML 介面的字型（標題、副標、工具列、說明面板） ========== */
+
+/*
+ * 整頁的預設字型改用 LeoKit 的 --font-sans。
+ * 標題、副標、工具列按鈕、說明面板與各種選單都從 body 繼承字型，所以只要改這裡。
+ * 只命中 classic（沒有 data-preset 或 data-preset 為 classic）。
+ */
+html:is(:not([data-preset]), [data-preset="classic"]) body {
+  font-family: -apple-system, "SF Pro Text", "Segoe UI Variable Text", Roboto, "PingFang TC", "Noto Sans TC", system-ui, sans-serif; /* LeoKit --font-sans */
+}
+
+/*
+ * 程式碼與路徑類文字改用 LeoKit 的 --font-mono：
+ *   code                                  節點識別字（語意護照）與原始碼行號
+ *   kbd                                   鍵盤快捷鍵提示
+ *   .semantic-passport-source small       原始碼的檔案路徑
+ *   .semantic-passport-repository         儲存庫名稱與版本（例如「名稱 @ 版本」）
+ * archify 原本在這些元素上寫 `font: inherit`（跟著 body 的字型），
+ * 這裡的選擇器權重比那些規則高，所以能蓋過去。
+ */
+html:is(:not([data-preset]), [data-preset="classic"]) :is(code, kbd, .semantic-passport-source small, .semantic-passport-repository) {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, monospace; /* LeoKit --font-mono */
+}
+
+/* ========== 四、圖內（SVG）文字的字型 ========== */
+
+/* ===== [可刪除] 圖內文字字型：開始 =====
+ *
+ * 這一整段（從「開始」到「結束」標記）是獨立的，刪掉之後：
+ *   - 上面三個區塊（顏色、HTML 介面字型、程式碼與路徑字型）完全不受影響；
+ *   - 圖內文字會回到 archify 原本的字型（內嵌的 JetBrains Mono，中文用系統字型）。
+ *
+ * 為什麼有這一段：design 規定圖內文字先套用 LeoKit 字型，再以瀏覽器檢查；
+ *   若文字超出方框，就刪掉這一段，讓圖內維持 archify 的字型，只有 HTML 介面套用 LeoKit。
+ *
+ * 為什麼選 --font-mono 而不是 --font-sans：archify 是以「等寬字型」（每個字元寬度相同）
+ *   計算每個方框要多大。LeoKit 的 --font-mono 同樣是等寬字型，字寬與 archify 原本的
+ *   JetBrains Mono 幾乎相同，方框大小不用重算；改成比例字型的 --font-sans 後，
+ *   寬的字母（例如 W、M、全大寫的標籤）會比預期寬，更容易超出方框。
+ *
+ * 注意：LeoKit 的 --font-mono 清單裡有 "JetBrains Mono"，而 archify 的 HTML 內嵌了這套字型，
+ *   所以在沒有安裝 SF Mono、Cascadia Mono 的電腦上，實際看到的仍是 JetBrains Mono。
+ *
+ * 選擇器只命中 classic；SVG 圖示與圖內文字都從 svg 繼承字型。
+ */
+html:is(:not([data-preset]), [data-preset="classic"]) svg {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, monospace; /* LeoKit --font-mono */
+}
+/* ===== [可刪除] 圖內文字字型：結束 ===== */

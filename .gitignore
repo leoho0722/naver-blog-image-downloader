@@ -27,10 +27,25 @@ node_modules/
 # Spectra 向量索引 cache
 .spectra/
 
-# archify 產生的架構圖輸出：中間檔（瀏覽器檢查報告、重複副本、打包檔）只留在本機，
-# 其中含本機絕對路徑；只把最終架構圖放進版控
+# archify 產生的架構圖輸出：中間檔（候選檔、瀏覽器檢查報告、交付紀錄、截圖）只留在本機，
+# 其中含本機絕對路徑；只把五張最終架構圖（已加入 LeoKit 樣式層）放進版控。
+# 寫法：先放行資料夾、再忽略資料夾內全部、最後放行最終 HTML。
+# 第 6 張「API 完整呼叫流程」（sequence-naver-api-flow-*）只放在 artifact，不放行。
 .archify/*
-!.archify/architecture-naver-system-20261024-120117/
-.archify/architecture-naver-system-20261024-120117/*
-!.archify/architecture-naver-system-20261024-120117/naver-system.html
-!.archify/architecture-naver-system-20261024-120117/naver-delivery.html
+!.archify/architecture-naver-overview-20261204-082039/
+.archify/architecture-naver-overview-20261204-082039/*
+!.archify/architecture-naver-overview-20261204-082039/naver-overview.html
+!.archify/architecture-naver-web-20261204-074316/
+.archify/architecture-naver-web-20261204-074316/*
+!.archify/architecture-naver-web-20261204-074316/naver-web.html
+!.archify/architecture-naver-backend-20261204-074316/
+.archify/architecture-naver-backend-20261204-074316/*
+!.archify/architecture-naver-backend-20261204-074316/naver-backend.html
+!.archify/architecture-naver-backend-go-20261204-074418/
+.archify/architecture-naver-backend-go-20261204-074418/*
+!.archify/architecture-naver-backend-go-20261204-074418/naver-backend-go.html
+!.archify/workflow-naver-github-workflows-20261204-075349/
+.archify/workflow-naver-github-workflows-20261204-075349/*
+!.archify/workflow-naver-github-workflows-20261204-075349/naver-github-workflows.html
+# LeoKit 樣式層：手寫的樣式檔與套用腳本（每張圖由 archify 產生後，再以腳本加入 LeoKit 外觀）
+!.archify/leokit/
