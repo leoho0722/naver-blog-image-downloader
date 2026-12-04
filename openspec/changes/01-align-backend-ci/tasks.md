@@ -53,7 +53,7 @@
 - [x] 6.2 [after: 5.2] 使用者在 PR 的檢查結果確認新結構：Backend CI 的 `lint`、`test`、`templates`、`image` 通過、`lint-autofix` 因沒有問題而略過；Backend Go CI 的 `format`、`test`、`aiparser-contract`、`image` 通過、`format-autofix` 略過；verification：PR 的 Checks 頁面。
 - [x] 6.3 [after: 6.2, 5.3] 使用者在這個 change 的 PR 上推一個 Python 與 Go 都故意格式不符的 commit：`lint-autofix` 與 `format-autofix` 各推回一個修正 commit，且兩個修正 job 第一次執行就都成功、不必重新執行；修正後的程式碼與原本一致，不必另外移除。以 GITHUB_TOKEN 推回的 commit 不會再觸發 CI，驗收後再推一個 commit 讓最新的 commit 有檢查結果；verification：PR 上出現兩個由 github-actions 推回的修正 commit。
 - [x] 6.4 [after: 5.4] 在這個 change 的 PR 上驗收 2.6：先推一個同時有能安全修正（import 順序 I001）與修不掉（沒有使用的區域變數 F841，它的修正屬於不安全的修正）的 Python 問題的 commit，`lint-autofix` 失敗、沒有推回任何 commit，失敗結果在 PR 最新的 commit 上；再推一個只拿掉 F841 的 commit，`lint-autofix` 推回一個修正 commit 並成功，修正後的程式碼與驗收前一致；之後再推一個 commit 讓最新的 commit 有檢查結果，檢查清單出現 `Build Python Image (no push)` 與 `Build Go Image (no push)`；verification：PR 上的 run 紀錄與 commit 清單。
-- [ ] 6.5 [after: 5.5] 推送後在 PR 上確認以 SHA 固定的 setup-uv 實際可用：Backend CI 的 `lint` 與 `test` 都成功（兩者都執行 setup-uv）；verification：PR 上的 run 紀錄。
+- [x] 6.5 [after: 5.5] 推送後在 PR 上確認以 SHA 固定的 setup-uv 實際可用：Backend CI 的 `lint` 與 `test` 都成功（兩者都執行 setup-uv）；verification：PR 上的 run 紀錄。
 
 ### 實作中的更新（2026-12-04）
 
@@ -84,4 +84,4 @@
 - 使用者決定以上全部在這個 PR 處理，6.4 改在 PR 上實際驗收新的順序；版號不再 bump（`apps/backend/pyproject.toml` 已是 2.0.1，`apps/backend-go/VERSION` 依 Non-Goals 不 bump）。
 - 6.4 驗收通過（實測）：1.7～5.4 完成並推送 `c8ed0f6`（全部檢查通過，檢查清單出現 `Build Python Image (no push)` 與 `Build Go Image (no push)`）。第一步推送 `02219c6`（`data_models.py` 對調兩行 import 造成 I001，`router.py` 加上沒有使用的區域變數造成 F841）：Backend CI（run 47377897066）的 `lint-autofix` 在「Verify no remaining Ruff issues」失敗，log 只剩 F841 並顯示「這次不推回任何修正」的提示，遠端分支仍是 `02219c6`，失敗結果在 PR 最新的 commit 上。第二步推送只拿掉 F841 的 `04f28c6`：Backend CI（run 47378201459）第一次執行就成功，`lint-autofix` 推回 `c5f8aee`，`apps` 底下的程式碼和 `c8ed0f6` 完全一致。最新的 commit 由本次勾選 6.4 的 commit 取得檢查結果。
 - 6.4 之後 PR AI Review 新留一則建議（`backend-ci.yml` 的 setup-uv）：`lint-autofix` 可寫入、checkout 保留了 token，之後執行的第三方 action `astral-sh/setup-uv@v10.4.2` 的 tag 可以被移動，上游被入侵時能讀到 token。使用者決定改以 commit SHA 固定並加上看守，design 以 Supersedes 記錄取代原本「寫完整版號」的決策，新增 2.8、3.10、5.5、6.5。Web CI 與 CD 的第三方 action 不在範圍，記在 proposal 的 Non-Goals。
-
+- 6.5 驗收通過（實測）：2.8～5.5 推送為 `2eb205e`，Backend CI（run 47380847727）的 `lint` 與 `test` 都以 SHA 固定的 setup-uv 執行並成功，Backend Go CI、Infra CI 與 PR AI Review 也都通過；PR AI Review 對 setup-uv 的留言已解決，PR 可以合併。
