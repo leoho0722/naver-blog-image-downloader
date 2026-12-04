@@ -24,7 +24,7 @@
 ## 4. 驗收與合併
 
 - [x] 4.1 [after: 3.1, 3.3] 主對話依 design「不放進圖的識別值」與「內容與畫法」的共用名詞，驗收 6 張圖的整體一致性與識別值：先以最終的 `.archify/leokit/` 樣式檔與套用腳本對 6 個 HTML 重新套用一次。完成後：對 6 個 HTML（5 張進 git、第 6 張只在本機）執行 design Implementation Contract 中的識別值搜尋指令沒有輸出，以及依該處的做法搜尋 `infra/params/` 中的 bucket 名稱、API ID 與函式名稱，都沒有結果；6 個 HTML 都含 `<style id="leokit-theme">` 且都不含 `data-archify-update-notice`，再對 6 個檔案執行一次套用腳本後檔案內容都不變，`archify check --json` 都回 `ok: true`；以 Claude in Chrome 依序開啟 6 張圖，總覽與細節圖的元件名稱一致，`classic` 亮暗兩組都是 LeoKit 外觀；6 個 HTML 的實際大小記錄在本檔的驗收紀錄。
-- [ ] 4.2 [after: 4.1] 主對話依 design「Artifact 發布」發布一個 artifact「Naver Blog 圖片下載器｜架構圖」：先執行 Artifact 工具的 quickstart 並讀 artifact-design 指引，首頁以 LeoKit 的 token 呈現並列出 6 張圖的標題、說明與入口，6 個已套用 LeoKit 樣式層的 HTML 以檔案形式放在同一個 artifact；首頁與暫存檔放在 scratchpad。完成後：發布成功且 artifact 為私有；以 Claude in Chrome 開啟 artifact，首頁可進入每張圖，各圖的 `classic` 亮暗兩組是 LeoKit 外觀；首頁不含識別值；artifact 的網址只回報給使用者，不寫進 repo。
+- [x] 4.2 [after: 4.1] 主對話依 design「Artifact 發布」發布一個 artifact「Naver Blog 圖片下載器｜架構圖」：先執行 Artifact 工具的 quickstart 並讀 artifact-design 指引，首頁以 LeoKit 的 token 呈現並列出 6 張圖的標題、說明與入口，6 個已套用 LeoKit 樣式層的 HTML 以檔案形式放在同一個 artifact；首頁與暫存檔放在 scratchpad。完成後：發布成功且 artifact 為私有；以 Claude in Chrome 開啟 artifact，首頁可進入每張圖，各圖的 `classic` 亮暗兩組是 LeoKit 外觀；首頁不含識別值；artifact 的網址只回報給使用者，不寫進 repo。
 - [ ] 4.3 [after: 4.1] 主對話推送分支並開 PR，PR 說明列出五張圖與各自涵蓋的範圍。完成後：PR 的 CI 全部通過、審查沒有需要修正的問題，依使用者指示合併；PR 編號與合併 commit 記錄在本檔的驗收紀錄。
 
 ## 變更紀錄
@@ -138,3 +138,9 @@
 - Claude in Chrome（本機 HTTP 伺服器）：6 張圖的 `classic` 亮色都是 `--bg #f5f6f8`、`--panel #ffffff`、`--text #14171a`、`--arrow #7e858f`，暗色都是 `#0e1116`、`#161a20`、`#ebeef2`、`#737c88`（LeoKit 0.1.0）；切到 `editorial` 時是 archify 原本的值。各圖已在 2.1～2.6 逐張審閱亮暗兩組。
 - 名稱一致性（以 6 個候選檔的節點名稱比對）：Web 網站、HTTP API、Python 函式、Go AI 解析器、照片 bucket、正式 Anthropic secret、Anthropic API、Naver Blog、Backend CD、Backend Go CD、共用部署 workflow 在出現的圖中寫法相同；Python 圖的「Naver Blog 文章頁」「Naver 圖片主機」是更細的拆分，Web 圖把 GitHub Pages 畫成獨立節點、總覽併入 Web 網站的副標。
 - 實際大小（bytes）：`naver-overview.html` 1,029,889；`naver-web.html` 1,030,168；`naver-backend.html` 1,004,308；`naver-backend-go.html` 999,942；`naver-github-workflows.html` 1,049,577；`naver-api-flow.html`（只在本機與 artifact）987,236。進 git 的 5 個合計 5,113,884。
+
+### 4.2 Artifact 發布（2026-12-04）
+
+- 依 design「Artifact 發布」先執行 Artifact 工具的 quickstart 並依其頁面設計指引，在 scratchpad 寫首頁：以 LeoKit 0.1.0 的 token（畫布、面板、文字、框線、品牌藍與字型，亮暗兩組）呈現，上方是可點選的系統圖（使用者、Web 網站、HTTP API、Python 函式、Go AI 解析器、照片 bucket、GitHub Actions，元件框線沿用 archify 的分類色，滑過卡片時標出該圖涵蓋的範圍），下方是 6 張圖的卡片（標題、類型、說明、元件與引用數、入口），第 6 張標明只在 artifact。6 個已套用 LeoKit 樣式層的 HTML 以 `diagrams/` 下的檔案放在同一個 artifact。
+- 發布前以 design 的識別值搜尋（另加 `/private/tmp`）檢查首頁與 6 個檔案，沒有輸出。發布成功，artifact 為私有；網址只回報給使用者，不寫進 repo。第 2 版移除首頁系統圖中太靠近方框的「HTTPS」標籤。
+- 以 Claude in Chrome 開啟 artifact：首頁的系統圖與 6 張卡片完整顯示；從卡片進入 Go AI 解析器與 API 完整呼叫流程，圖可正常開啟，`classic` 暗色與亮色都是 LeoKit 外觀。
