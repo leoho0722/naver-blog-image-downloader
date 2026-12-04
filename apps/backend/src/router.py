@@ -5,7 +5,7 @@ from collections.abc import Callable
 _routes: dict[tuple[str, str], Callable] = {}
 
 
-def route(path: str, method: str = "POST"):
+def route(path: str,   method: str = 'POST'):
     """路由裝飾器：註冊 (path, method) → handler 映射
 
     Args:
