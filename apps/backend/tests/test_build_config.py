@@ -76,11 +76,20 @@ _REQUIRES_PYTHON_FLOOR = re.compile(r"\s*>=\s*(\d+\.\d+)\s*")
 # _RUFF_TARGET 比對 ruff 的 target-version（例如 py312），第一個群組是主版號、第二個群組是次版號。
 _RUFF_TARGET = re.compile(r"py(\d)(\d{1,2})")
 
+# _LINE_CONTINUATION 比對 Dockerfile 行尾的反斜線（後面可以有空白）與換行，也就是「指令接到下一行」的寫法。
+_LINE_CONTINUATION = re.compile(r"\\[ \t]*\n")
+
 
 def _dockerfile_instructions(dockerfile_text):
-    """去掉 Dockerfile 裡以 # 開頭的註解行，避免註解中提到的映像名稱被誤當成真正的設定。"""
+    """整理 Dockerfile 的文字，讓每個指令只佔一行，方便逐行比對。
+
+    先去掉以 # 開頭的註解行，避免註解中提到的映像名稱被誤當成真正的設定；
+    再把行尾的反斜線（後面可以有空白）和換行換成一個空白，讓拆成多行的指令接回一行，
+    例如分兩行寫的 ENTRYPOINT [ ... ] 才能當成一個完整的 JSON 陣列讀取。Docker 也是先略過註解行再接續多行指令。
+    """
     lines = dockerfile_text.splitlines()
-    return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+    text = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+    return _LINE_CONTINUATION.sub(" ", text)
 
 
 def _playwright_base_version(dockerfile_text):
@@ -495,6 +504,13 @@ class BuildConfigParsingTest(unittest.TestCase):
             "/opt/venv/bin/python",
         )
         text = '# ENTRYPOINT [ "python" ]\nENTRYPOINT [ "/opt/venv/bin/python", "-m", "awslambdaric" ]\n'
+        self.assertEqual(_entrypoint_program(text), "/opt/venv/bin/python")
+
+    def test_entrypoint_program_reads_exec_form_split_across_lines(self):
+        """以行尾反斜線拆成多行的 exec 形式仍是合法的 JSON 陣列，能取出第一個元素；反斜線後的空白與中間夾的註解行不影響結果。"""
+        text = 'ENTRYPOINT [ "/opt/venv/bin/python", \\\n  "-m", "awslambdaric" ]\n'
+        self.assertEqual(_entrypoint_program(text), "/opt/venv/bin/python")
+        text = 'ENTRYPOINT [ "/opt/venv/bin/python", \\  \n# 說明\n  "-m", "awslambdaric" ]\n'
         self.assertEqual(_entrypoint_program(text), "/opt/venv/bin/python")
 
     def test_entrypoint_program_requires_exactly_one_exec_form(self):

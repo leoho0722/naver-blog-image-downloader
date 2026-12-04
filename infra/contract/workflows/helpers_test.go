@@ -1706,7 +1706,7 @@ type pullRequestConditionCase struct {
 func TestPullRequestOnlyConditionProblems(t *testing.T) {
 	cases := []pullRequestConditionCase{
 		{"PR 加上前一個 job 的輸出", "github.event_name == 'pull_request' && needs.lint.outputs.issues_found == 'true'", ""},
-		{"外層包著 ${{ }}", "${{ github.event_name == 'pull_request' && needs.test.outputs.format_failed == 'true' }}", ""},
+		{"外層包著 ${{ }}", "${{ github.event_name == 'pull_request' && needs.format.outputs.format_failed == 'true' }}", ""},
 		{"換行與多餘的空白", "github.event_name  ==  'pull_request' &&\n  needs.lint.outputs.issues_found == 'true'", ""},
 		{"只有 PR 條件", "github.event_name == 'pull_request'", ""},
 		{"沒有 if", "", "沒有 if 條件"},

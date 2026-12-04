@@ -16,8 +16,9 @@ ENV UV_PYTHON=3.12
 ENV UV_PYTHON_DOWNLOADS=never
 # 安裝時先把套件編譯成 .pyc（和原本 pip 安裝的預設行為相同）：Lambda 的檔案系統唯讀，執行時無法再寫入，先編譯可縮短冷啟動
 ENV UV_COMPILE_BYTECODE=1
-# 虛擬環境的 bin 放在 PATH 最前面，方便在映像裡直接執行 python 與工具；Lambda 入口點另以絕對路徑執行，不依賴 PATH
-ENV PATH="/opt/venv/bin:${PATH}"
+# 虛擬環境的 bin 放在 PATH 最前面，方便在映像裡直接執行 python 與工具；Lambda 入口點另以絕對路徑執行，不依賴 PATH。
+# 路徑取自上面的 UV_PROJECT_ENVIRONMENT，改虛擬環境位置時不必再改這一行
+ENV PATH="${UV_PROJECT_ENVIRONMENT}/bin:${PATH}"
 
 # 設置工作目錄
 WORKDIR ${LAMBDA_TASK_ROOT}
