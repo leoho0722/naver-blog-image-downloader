@@ -31,6 +31,10 @@ const (
 	backendGoCITestJob = "test"
 	// backendGoCIFormatAutofixJob 是 Backend Go CI 在 PR 上以 gofmt -w 自動修正並推回 PR 分支的 job 名稱，也是整份 workflow 唯一可寫入的 job。
 	backendGoCIFormatAutofixJob = "format-autofix"
+	// backendGoCISetupGoActionPrefix 是安裝 Go 的 action (actions/setup-go) 在步驟 uses 的開頭，含 @ 才不會誤認名稱只是前綴相同的其他 action。
+	backendGoCISetupGoActionPrefix = "actions/setup-go@"
+	// backendGoCISetupGoCacheKey 是 setup-go 控制快取的 with 輸入名稱；format-autofix 必須明確把它設成 false。
+	backendGoCISetupGoCacheKey = "cache"
 	// backendGoCIAIParserContractJob 是 Backend Go CI 執行 AI 解析器模板一致性測試的 job 名稱。
 	backendGoCIAIParserContractJob = "aiparser-contract"
 	// backendGoCIImageJob 是 Backend Go CI 只建置 Go 映像、不推送的 job 名稱。
@@ -344,4 +348,11 @@ func TestBackendGoCICheckoutsDropCredentials(t *testing.T) {
 func TestBackendGoCIImageBuildOnly(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	requireImageBuildOnly(t, workflow, backendGoCIImageJob, backendGoDockerfile, backendGoBuildContext)
+}
+
+// TestBackendGoCIFormatAutofixCacheDisabled 確認 format-autofix 的 actions/setup-go 步驟明確寫 cache: false：
+// 快取的內容可能被別的 run 寫入，可寫入、會把修正推回 repo 的 job 不還原快取；沒寫就是用預設值，預設可能開啟快取，所以沒寫也算不符。
+func TestBackendGoCIFormatAutofixCacheDisabled(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requireSetupCacheDisabled(t, workflow, backendGoCIFormatAutofixJob, backendGoCISetupGoActionPrefix, backendGoCISetupGoCacheKey)
 }

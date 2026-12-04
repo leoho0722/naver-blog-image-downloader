@@ -99,15 +99,17 @@ Dockerfile 從版本等於 `required-version` 的 `ghcr.io/astral-sh/uv` 映像�
 Backend CI：
 
 - `lint`：只有 `contents: read`，checkout 設 `persist-credentials: false`，並以 `ref: ${{ github.event.pull_request.head.sha || github.sha }}` 取得 PR 分支最新的 commit（push 與手動執行時是觸發的 commit），也就是自動修正 job 會修改的版本；fork 的 PR 也適用，因為本 repo 會為每個 PR 保留 `refs/pull/<編號>/head`，不必以 `repository` 改從 fork 取得（fork 若是私人 repo，本 repo 的唯讀 token 可能讀不到）；以 `astral-sh/setup-uv`（`working-directory: apps/backend`）安裝 uv 與 Python，`uv sync --locked --only-dev` 只裝 ruff；`ruff check .` 與 `ruff format --check .` 設 `continue-on-error`，以 job output 回報是否有問題；不會自動修正的情況（PR 以外的事件，也就是 push 與手動執行的 `workflow_dispatch`，以及來自 fork 的 PR）有問題就失敗。
-- `lint-autofix`：`needs: lint`，只在 `pull_request`、PR 來自本 repo（`github.event.pull_request.head.repo.full_name == github.repository`）且 `lint` 回報有問題時執行，是唯一 `contents: write` 的 job；checkout PR 分支（需要憑證才能推回）；`uv sync --locked --only-dev` 後執行 `ruff check . --fix --exit-zero` 與 `ruff format .`，有變更才 commit（訊息沿用「style: 自動修正程式碼風格 (Ruff)」）並推回；修正後再跑一次 `ruff check .` 與 `ruff format --check .`，仍有問題就讓這個 job 失敗。`--exit-zero` 讓修不掉的問題存在時，安全的修正仍會先推回，再由最後的檢查讓 job 失敗。
+- `lint-autofix`：`needs: lint`，只在 `pull_request`、PR 來自本 repo（`github.event.pull_request.head.repo.full_name == github.repository`）且 `lint` 回報有問題時執行，是唯一 `contents: write` 的 job；checkout PR 分支（需要憑證才能推回）；`uv sync --locked --only-dev` 後執行 `ruff check . --fix --exit-zero` 與 `ruff format .`，接著在同一個 job 內再跑一次 `ruff check .` 與 `ruff format --check .`；兩者都通過才 commit（訊息沿用「style: 自動修正程式碼風格 (Ruff)」，沒有變更就不 commit）並推回，仍有問題就讓這個 job 失敗、不推回任何 commit，並提示在本機執行 `uv run ruff check --fix .` 與 `uv run ruff format .`。`--exit-zero` 讓修不掉的問題存在時，`ruff format .` 與後面的檢查照常執行，檢查會列出所有修不掉的問題。
 
-不再使用 `--unsafe-fixes`：不安全的修正可能改變程式語意，不應在沒有人審查的情況下自動推回；修不掉的問題會讓 PR 失敗，由人處理。修正 job 只安裝 ruff，版本與雜湊由 `uv.lock` 鎖定；ruff 在 GitHub 的 Linux x86_64 runner 上有預先編譯的 wheel，uv 直接安裝 wheel，不會執行套件的建置腳本。可寫入的修正 job 關閉 setup-uv 的快取（`enable-cache: false`），不還原快取內容。
+先檢查、通過才推送（spectra-review 指出，2026-12-05 調整；Supersedes：本決策原本的「`--exit-zero` 讓修不掉的問題存在時，安全的修正仍會先推回，再由最後的檢查讓 job 失敗」）：以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，先推回再失敗時，失敗結果掛在已經不是最新的 commit 上，PR 最新的 commit 沒有任何檢查，在 PR 頁面上不容易發現；`main` 目前沒有必要檢查，這樣的 PR 仍可合併，合併後 `main` 上的 `lint` 失敗，Backend CD 也不會部署。改成先檢查後，修不掉的問題讓失敗留在 PR 最新的 commit 上。代價是修不掉的問題存在時，能安全修正的部分也不會自動推回；這些問題本來就要人在本機處理，本機執行 `ruff check --fix` 會一併修好。
+
+不再使用 `--unsafe-fixes`：不安全的修正可能改變程式語意，不應在沒有人審查的情況下自動推回；修不掉的問題會讓 PR 失敗，由人處理。不安全的修正也可以從 Ruff 的設定打開（`[tool.ruff]` 的 `unsafe-fixes = true`），Ruff 也會讀取另外放的 `ruff.toml` 或 `.ruff.toml`，所以除了 workflow 測試看守 Backend CI 沒有任何步驟帶 `--unsafe-fixes`，`test_build_config.py` 也看守 `pyproject.toml` 沒有打開 `unsafe-fixes`、`apps/backend` 沒有另外的 Ruff 設定檔，`[tool.ruff]` 也不以 `extend` 引入其他設定檔（被引入的檔案同樣能打開 `unsafe-fixes`，Ruff 設定一律直接寫在 `apps/backend/pyproject.toml`）；`lint.extend-safe-fixes` 是逐條規則、經人審查的設定，不在禁止之列。修正 job 只安裝 ruff，版本與雜湊由 `uv.lock` 鎖定；ruff 在 GitHub 的 Linux x86_64 runner 上有預先編譯的 wheel，uv 直接安裝 wheel，不會執行套件的建置腳本。可寫入的修正 job 關閉 setup-uv 的快取（`enable-cache: false`），不還原快取內容；`format-autofix` 的 setup-go 同樣設 `cache: false`，兩者都由 workflow 測試看守。
 
 「PR 以外就失敗」而不是「push 上失敗」：手動執行也沒有自動修正，只看 push 的話，手動執行時的問題會被悄悄放過。（實作時決定，兩個 CI 相同。）
 
 `astral-sh/setup-uv` 沒有 `v10` 這種浮動的大版本 tag（2026-12-04 以 GitHub API 查詢只有 `v10.4.2` 等完整版號），所以寫完整版號 `astral-sh/setup-uv@v10.4.2`，repo 內已有 `actions/upload-pages-artifact@v5.0.0` 的先例。
 
-Backend Go CI 比照：gofmt 檢查放在獨立的唯讀 job `format`（checkout 寫法和 `lint` 相同、不保留憑證，以 `actions/setup-go` 的 `go-version-file: apps/backend-go/go.mod` 安裝 Go 並關閉快取），設 `continue-on-error` 並以 job output 回報，不會自動修正的情況不符就失敗；`test` job 只做 go vet 與測試。新增 `format-autofix` job，`needs: format`，只在 `pull_request`、PR 來自本 repo 且檢查不符時執行，是唯一 `contents: write` 的 job，以 `actions/setup-go`（`go-version-file: apps/backend-go/go.mod`，`cache: false`）安裝 Go 後執行 `gofmt -w .`，有變更才 commit（訊息「style: 自動修正程式碼風格 (gofmt)」）並推回，再以 `gofmt -l .` 確認沒有剩餘。workflow 層級的 `permissions` 維持 `contents: read`（`TestBackendGoCIWorkflowPermissions` 看守）。
+Backend Go CI 比照：gofmt 檢查放在獨立的唯讀 job `format`（checkout 寫法和 `lint` 相同、不保留憑證，以 `actions/setup-go` 的 `go-version-file: apps/backend-go/go.mod` 安裝 Go 並關閉快取），設 `continue-on-error` 並以 job output 回報，不會自動修正的情況不符就失敗；`test` job 只做 go vet 與測試。新增 `format-autofix` job，`needs: format`，只在 `pull_request`、PR 來自本 repo 且檢查不符時執行，是唯一 `contents: write` 的 job，以 `actions/setup-go`（`go-version-file: apps/backend-go/go.mod`，`cache: false`）安裝 Go 後執行 `gofmt -w .`，有變更才 commit（訊息「style: 自動修正程式碼風格 (gofmt)」）並推回，再以 `gofmt -l .` 確認沒有剩餘。Go 這邊維持先推回、再確認的順序：gofmt 沒有「修不掉」的格式問題，檔案有語法錯誤時 `gofmt -w .` 本身就以非零結束，步驟在推送前停止，不會出現先推回再失敗的情況。workflow 層級的 `permissions` 維持 `contents: read`（`TestBackendGoCIWorkflowPermissions` 看守）；`test` job 也明確宣告 `contents: read`，和其他 job 的寫法一致（原本沿用 workflow 層級的設定，spectra-verify 建議，2026-12-05 調整）。
 
 gofmt 檢查原本放在 `test` job 裡，`format-autofix` 依賴 `test`，go vet 或測試失敗時格式就不會自動修正，gofmt 問題只留下不會失敗的註記；拆成獨立 job 後，格式修正不必等測試通過。（PR #53 的 review 指出，2026-12-04 調整。）
 
@@ -169,6 +171,8 @@ Backend CI 新增 `image` job、Backend Go CI 新增 `image` job：只有 `conte
 - Python：`docker build --provenance=false --sbom=false --platform linux/amd64 -f apps/backend/Dockerfile apps/backend`
 - Go：`docker build --provenance=false --sbom=false --platform linux/amd64 -f apps/backend-go/Dockerfile apps/backend-go`
 
+兩個 job 的顯示名稱分別是 `Build Python Image (no push)` 與 `Build Go Image (no push)`：GitHub 的必要檢查以顯示名稱辨識，名稱相同時之後無法分別設成必要檢查（spectra-review 指出，2026-12-05 調整）。
+
 不執行 `docker push`、`docker login`、`docker save`。和 CD 相同的旗標由新的一致性測試看守。CD 另外帶的 `--no-cache` 不需要：CI 的 runner 每次都是全新的，本來就沒有建置快取。
 
 ### 版號
@@ -186,11 +190,13 @@ Backend CI 新增 `image` job、Backend Go CI 新增 `image` job：只有 `conte
 - 刻意把 Dockerfile 的 uv 版本改成和 `required-version` 不同時，`test_build_config.py` 失敗（新測試在修改前確實能抓到不一致）。
 - 在本機以上面兩個 `docker build` 指令建置 Python 與 Go 映像都成功；以 `docker run --rm --entrypoint python <映像> -c "import app"`（工作目錄為 `/var/task`）能匯入 Python 的入口模組，映像內 `python --version` 為 3.12.x，`importlib.metadata.version('playwright')` 為 `1.65.3`；`docker inspect` 看到的 Entrypoint 是 `/opt/venv/bin/python -m awslambdaric`，以 `--entrypoint /opt/venv/bin/python` 能匯入 `awslambdaric` 與 `app`。
 - `cd infra/contract && go test ./...` 全部通過，包含新增的 workflow 測試；`actionlint` 對兩個 workflow 沒有錯誤。
-- 新的 workflow 測試至少檢查：Backend CI 與 Backend Go CI 只有修正 job 有 `contents: write`，而且它的 `if` 限定 `pull_request` 與來自本 repo 的 PR；兩個 workflow 的 concurrency 和上面的 group 與 `cancel-in-progress: true` 相同；`lint` 與 `format` 的 checkout 取 PR head 的 commit、不改 `repository`，失敗步驟在 PR 以外與 fork 的 PR 上生效；Backend Go CI 的 `format` 只有 `contents: read`、`format-autofix` 只依賴 `format`、`test` 不再執行 gofmt；檢查、測試與 `image` job 的 checkout 都設 `persist-credentials: false`；`image` job 的 `docker build` 帶 `--provenance=false`、`--sbom=false`、`--platform linux/amd64`，job 內沒有 `docker push`、`docker login`、secret、variable 或 `id-token`；Backend CI 的 `test` 與 `lint` 以 `--locked` 執行 `uv sync`；`lint-autofix` 與 `format-autofix` 都有 job 層級的 concurrency，group 都是 `autofix-pr-${{ github.event.pull_request.number }}`（兩個 workflow 完全相同）且 `cancel-in-progress: false`。
+- 新的 workflow 測試至少檢查：Backend CI 與 Backend Go CI 只有修正 job 有 `contents: write`，而且它的 `if` 限定 `pull_request` 與來自本 repo 的 PR；兩個 workflow 的 concurrency 和上面的 group 與 `cancel-in-progress: true` 相同；`lint` 與 `format` 的 checkout 取 PR head 的 commit、不改 `repository`，失敗步驟在 PR 以外與 fork 的 PR 上生效；Backend Go CI 的 `format` 只有 `contents: read`、`format-autofix` 只依賴 `format`、`test` 不再執行 gofmt；檢查、測試與 `image` job 的 checkout 都設 `persist-credentials: false`；`image` job 的 `docker build` 帶 `--provenance=false`、`--sbom=false`、`--platform linux/amd64`，job 內沒有 `docker push`、`docker login`、secret、variable 或 `id-token`；Backend CI 的 `test` 與 `lint` 以 `--locked` 執行 `uv sync`；`lint-autofix` 與 `format-autofix` 都有 job 層級的 concurrency，group 都是 `autofix-pr-${{ github.event.pull_request.number }}`（兩個 workflow 完全相同）且 `cancel-in-progress: false`；`lint-autofix` 含 `git push` 的步驟排在執行 `ruff check .` 與 `ruff format --check .` 的步驟之後，這些檢查步驟與推送步驟都沒有 `continue-on-error` 與 `if` 條件（檢查步驟被條件略過時，推送一樣會執行）；Backend CI 沒有任何步驟帶 `--unsafe-fixes`，`run` 的指令與 `with` 的輸入都算；`lint-autofix` 的 setup-uv 設 `enable-cache: false`、`format-autofix` 的 setup-go 設 `cache: false`。
+- `test_build_config.py` 看守 `pyproject.toml` 的 `[tool.ruff]` 沒有把 `unsafe-fixes` 設為 true，`apps/backend` 沒有 `ruff.toml` 或 `.ruff.toml`（子資料夾也一樣），也沒有其他含 `[tool.ruff]` 的 `pyproject.toml`，`[tool.ruff]` 沒有設定 `extend`。
 - 驗收重點是 Playwright 1.55.0 → 1.65.3 與正式環境 Python 3.10 → 3.12：在測試環境以 Deploy Test 部署這個分支後，用至少三篇不同的真實文章（包含照片多的長文與較舊的文章）跑一般擷取，每篇找到的照片數量都和正式環境（仍是升級前的版本）一致，打包下載也成功（使用者手動驗收）。
 - 在 PR 上推一個 Python 與 Go 都故意格式不符的 commit：`lint-autofix` 與 `format-autofix` 第一次執行就都成功，各推回一個修正 commit，不必重新執行。
+- 在 PR 上推一個同時有能安全修正（例如 import 順序）與修不掉（例如沒有使用的區域變數 F841，它的修正屬於不安全的修正）的 Python 問題的 commit：`lint-autofix` 失敗、沒有推回任何 commit，失敗結果在 PR 最新的 commit 上；再推一個只拿掉修不掉問題的 commit：`lint-autofix` 推回一個修正 commit 並成功。PR 的檢查清單出現 `Build Python Image (no push)` 與 `Build Go Image (no push)`。
 
-失敗模式：`uv.lock` 過期時 `lint` 與 `test` 失敗；`uv.lock` 沒有納入版控時 `lint`、`test` 與 `image` 都失敗；Dockerfile 與 `pyproject.toml`、`.python-version` 的版本不一致時 `test` 失敗；Dockerfile 壞掉時 `image` 失敗；PR 上 ruff 修不掉的問題讓 `lint-autofix` 失敗；PR 以外與來自 fork 的 PR，格式或 lint 問題讓 `lint`（Python）或 `format`（Go）失敗；同一個 PR 有新的推送時，舊的 run 顯示為取消。
+失敗模式：`uv.lock` 過期時 `lint` 與 `test` 失敗；`uv.lock` 沒有納入版控時 `lint`、`test` 與 `image` 都失敗；Dockerfile 與 `pyproject.toml`、`.python-version` 的版本不一致時 `test` 失敗；Dockerfile 壞掉時 `image` 失敗；PR 上 ruff 修不掉的問題讓 `lint-autofix` 失敗，而且不推回任何 commit；PR 以外與來自 fork 的 PR，格式或 lint 問題讓 `lint`（Python）或 `format`（Go）失敗；同一個 PR 有新的推送時，舊的 run 顯示為取消。
 
 範圍邊界：只改 `.github/workflows/backend-ci.yml`、`.github/workflows/backend-go-ci.yml`、`apps/backend` 的建置與依賴檔（含 `.gitignore`）、`infra/contract/workflows` 的測試檔，以及提到 `requirements.txt`、pip 或這兩個 CI 的文件。擷取與打包的程式碼不在範圍內；唯一的例外是 `apps/backend/src/data_models.py` 的三個 enum 改為 `StrEnum`（見上方決策），輸出與目前正式環境相同。
 
@@ -203,7 +209,8 @@ Backend CI 新增 `image` job、Backend Go CI 新增 `image` job：只有 `conte
 - [ruff 的 `target-version` 改為 `py312` 後，可能出現新的語法升級建議] -> 在 1.2 執行 ruff，只套用安全的修正；修不掉的問題在這個 change 內處理，不留給 CI。實際只出現 UP042，處理方式見上方決策。
 - [建置時多了從 ghcr.io 拉取 uv 映像這個外部依賴] -> 以固定版本拉取，版本由 `test_build_config.py` 和 `required-version` 綁在一起；ghcr.io 暫時無法連線時建置失敗、不會產生不完整的映像。
 - [Python 映像很大，CI 多了建置映像的時間] -> `image` job 和其他 job 並行，不拖慢 lint 與測試的回饋；先不做快取，需要時再評估。
-- [修正 job 推回的 commit 不會再觸發 CI，PR 最新的 commit 可能沒有檢查結果] -> 既有限制，與 Web CI 相同；這次不處理，記在 Non-Goals。
+- [修正 job 推回的 commit 不會再觸發 CI，PR 最新的 commit 可能沒有檢查結果] -> 既有限制，與 Web CI 相同；這次不處理，記在 Non-Goals。Ruff 修不掉問題的情況已改為不推回，失敗留在最新的 commit；只有修正成功時，最新的 commit 才沒有檢查結果。
+- [修不掉的問題存在時，能安全修正的部分也不會自動推回] -> 修不掉的問題本來就要人在本機處理；`lint-autofix` 失敗時提示在本機執行 `uv run ruff check --fix .` 與 `uv run ruff format .`，一併修好。
 - [檢查 job 改名或拆分（Backend Go CI 的 `test` 改名、新增 `format`），分支保護若列了舊的 job 名稱會一直等待，若只列檢查 job，PR 上修不掉的問題只會讓修正 job 失敗] -> 合併前由使用者確認分支保護的必要檢查，需要時改列新的 job 名稱並加入修正 job。
 - [fork 的 PR 有格式問題時直接失敗，不會自動修正] -> 由提交者在本機修正；這比原本「全部通過、合併後才失敗」安全。
 - [兩個修正 job 排隊後，後執行的那個要多等前一個跑完（實測 Go 的修正 job 約 10 秒，Ruff 約 12 秒）] -> 只在兩邊同時有格式問題時才會等待，影響很小。

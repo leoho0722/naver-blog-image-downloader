@@ -111,6 +111,9 @@ jobs:
     name: Vet & Test
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # 只需要讀取程式碼；明確寫出來，和其他 job 一致，不依賴 workflow 層級的設定
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: apps/backend-go
@@ -220,7 +223,8 @@ jobs:
   # （CD 另外加的 --no-cache 在這裡不需要：CI 的 runner 每次都是全新的，本來就沒有建置快取）；
   # 這個 job 沒有任何 AWS 權限，不登入、不推送、也不把映像存成檔案。
   image:
-    name: Build Container Image (no push)
+    # 顯示名稱和 Backend CI 的 image job 不同，之後設成分支保護的必要檢查時才分得開
+    name: Build Go Image (no push)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # 只讀取 repo 內容來建置映像，不需要寫入權限

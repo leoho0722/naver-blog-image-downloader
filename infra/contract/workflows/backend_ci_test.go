@@ -32,6 +32,12 @@ const backendCIDockerfile = "apps/backend/Dockerfile"
 // backendCIBuildDirectory 是 image job 的建置目錄 (docker build 的最後一個參數)，以 repo 根目錄起算。
 const backendCIBuildDirectory = "apps/backend"
 
+// backendCISetupUVActionPrefix 是安裝 uv 的 action (astral-sh/setup-uv) 在步驟 uses 的開頭，含 @ 才不會誤認名稱只是前綴相同的其他 action。
+const backendCISetupUVActionPrefix = "astral-sh/setup-uv@"
+
+// backendCISetupUVCacheKey 是 setup-uv 控制快取的 with 輸入名稱；lint-autofix 必須明確把它設成 false。
+const backendCISetupUVCacheKey = "enable-cache"
+
 // backendCILintFailureClause 是 lint job 最後一個「不會自動修正時失敗」的步驟，if 必須有的「Ruff 檢查有問題」條件：
 // Ruff 的 lint 檢查或 format 檢查任何一個失敗 (這兩個步驟都設了 continue-on-error，失敗時只留下 outcome)。
 const backendCILintFailureClause = "(steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure')"
@@ -357,4 +363,27 @@ func TestBackendCIUVSyncLocked(t *testing.T) {
 func TestBackendCIImageBuildOnly(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	requireImageBuildOnly(t, workflow, backendCIImageJob, backendCIDockerfile, backendCIBuildDirectory)
+}
+
+// TestBackendCILintAutofixPushesAfterVerification 確認 lint-autofix 先檢查、通過才推送：
+// 含 git push 的步驟排在執行 ruff check 與 ruff format --check 的步驟之後，這些檢查步驟沒有 continue-on-error 與 if，推送步驟沒有 if。
+// 以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再檢查失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 沒有任何檢查，容易被忽略、甚至被合併；
+// 檢查失敗時推送也不能執行 (檢查不能 continue-on-error，推送不能用 always() 或 failure() 之類的 if)。
+func TestBackendCILintAutofixPushesAfterVerification(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requirePushAfterVerification(t, workflow, backendCILintAutofixJob)
+}
+
+// TestBackendCINoUnsafeFixes 確認整份 Backend CI 沒有任何步驟的指令帶 --unsafe-fixes (含 --unsafe-fixes=true 之類的寫法)：
+// 不安全的修正可能改變程式的行為，而 lint-autofix 會把修正結果自動推回 PR 分支、沒有人審查。
+func TestBackendCINoUnsafeFixes(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireNoUnsafeFixes(t, workflow)
+}
+
+// TestBackendCILintAutofixCacheDisabled 確認 lint-autofix 的 astral-sh/setup-uv 步驟明確寫 enable-cache: false：
+// 快取的內容可能被別的 run 寫入，可寫入、會把修正推回 repo 的 job 不還原快取；沒寫就是用預設值，預設可能開啟快取，所以沒寫也算不符。
+func TestBackendCILintAutofixCacheDisabled(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireSetupCacheDisabled(t, workflow, backendCILintAutofixJob, backendCISetupUVActionPrefix, backendCISetupUVCacheKey)
 }

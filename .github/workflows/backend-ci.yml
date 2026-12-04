@@ -151,24 +151,33 @@ jobs:
       - name: Install Ruff
         run: uv sync --locked --only-dev
 
-      # --exit-zero：有修不掉的問題時，也先把能安全修正的部分推回，之後由下一步再讓 job 失敗。
+      # --exit-zero：有修不掉的問題時也繼續執行 ruff format，修不掉的問題交給下一步的檢查一次列出。
       # 不帶 --unsafe-fixes：不安全的修正可能改變程式行為，沒有人審查時不自動推回。
-      # git add 只加入 apps/backend 底下的變更；沒有變更就不 commit
-      - name: Auto-fix with Ruff and push
+      - name: Auto-fix with Ruff
         run: |
           uv run --no-sync ruff check . --fix --exit-zero
           uv run --no-sync ruff format .
+
+      # 推回之前先檢查：以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 反而沒有任何檢查。
+      # 兩項檢查都會執行，任一項有問題就讓 job 失敗；失敗時下一步不會執行，不會推回任何 commit，修不掉的問題由人在本機處理
+      - name: Verify no remaining Ruff issues
+        run: |
+          status=0
+          uv run --no-sync ruff check . || status=1
+          uv run --no-sync ruff format --check . || status=1
+          if [ "$status" -ne 0 ]; then
+            echo "::error::自動修正後仍有 Ruff 修不掉的問題，這次不推回任何修正；請在本機的 apps/backend 執行 uv run ruff check --fix . 與 uv run ruff format .，處理剩下的問題後再推送"
+            exit 1
+          fi
+
+      # 檢查通過才推回；git add 只加入 apps/backend 底下的變更，沒有變更就不 commit
+      - name: Commit and push fixes
+        run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A -- .
           git diff --cached --quiet || git commit -m "style: 自動修正程式碼風格 (Ruff)"
           git push
-
-      # 修正後再檢查一次；修不掉的問題要由人處理，所以任何一項仍有問題就讓這個 job 失敗
-      - name: Verify no remaining Ruff issues
-        run: |
-          uv run --no-sync ruff check .
-          uv run --no-sync ruff format --check .
 
   test:
     name: Python Unit Tests
@@ -242,7 +251,8 @@ jobs:
   # （CD 另外加的 --no-cache 在這裡不需要：CI 的 runner 每次都是全新的，本來就沒有建置快取）；
   # 這個 job 沒有任何 AWS 權限，不登入、不推送、也不把映像存成檔案。
   image:
-    name: Build Container Image (no push)
+    # 顯示名稱和 Backend Go CI 的 image job 不同，之後設成分支保護的必要檢查時才分得開
+    name: Build Python Image (no push)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # 只讀取 repo 內容來建置映像，不需要寫入權限

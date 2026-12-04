@@ -9,13 +9,13 @@
 - ruff 改以 `py312` 檢查後回報的 UP042，以手動把 `JobStatus`、`PhotoAction`、`PackageStatus` 三個 enum 改為繼承 `StrEnum` 處理：Python 3.12 下 `(str, Enum)` 放進 f-string 會印出 `JobStatus.COMPLETED`，改用 `StrEnum` 才和目前正式環境（3.10）印出的 `completed` 一致；寫進 JSON 與和字串比較的結果不變。
 - Python 映像改從 `uv.lock` 安裝依賴：Dockerfile 從固定版本的 uv 映像複製 uv，以 `uv.lock` 把正式依賴安裝到使用基底映像系統 Python 的虛擬環境，不再用 pip；Lambda 入口點以虛擬環境 python 的絕對路徑執行，不依賴 `PATH`；`.dockerignore` 的白名單改為放行 `pyproject.toml` 與 `uv.lock`。
 - 新增建置設定的一致性測試：Dockerfile 的 Playwright 基底映像版本必須等於 `pyproject.toml` 鎖定的 Playwright 版本，Dockerfile 的 uv 映像版本必須等於 `required-version`，`.python-version` 必須等於 `requires-python`、ruff 的 `target-version` 與 Dockerfile 的 `UV_PYTHON`，Dockerfile 的 `ENTRYPOINT` 必須以 `UV_PROJECT_ENVIRONMENT` 裡的 python 執行。
-- Backend CI 的 lint 拆成兩個 job：唯讀的檢查 job（不保留憑證）與只在 PR 上、格式或 lint 不符時才執行的自動修正 job（唯一可寫入）；自動修正只套用安全的修正，修完再檢查一次，仍有問題就讓 PR 失敗；自動修正只在來自本 repo 的 PR 上執行，PR 以外（push 到 main、手動執行）與來自 fork 的 PR 有問題就直接讓檢查 job 失敗；檢查 job 檢查的是 PR 分支最新的 commit（fork 的 PR 從 fork 取得）。
+- Backend CI 的 lint 拆成兩個 job：唯讀的檢查 job（不保留憑證）與只在 PR 上、格式或 lint 不符時才執行的自動修正 job（唯一可寫入）；自動修正只套用安全的修正，修完先在同一個 job 內再檢查一次，通過才推回；仍有問題就不推回任何 commit、讓 PR 最新的 commit 顯示失敗（以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，先推回再失敗會讓失敗結果掛在舊的 commit 上）；不安全的修正也不能從 Ruff 的設定檔打開；自動修正只在來自本 repo 的 PR 上執行，PR 以外（push 到 main、手動執行）與來自 fork 的 PR 有問題就直接讓檢查 job 失敗；檢查 job 檢查的是 PR 分支最新的 commit（fork 的 PR 從 fork 取得）。
 - Backend CI 的測試改用 uv：以 `uv sync --locked` 安裝鎖定的依賴，Python 版本取自 `.python-version`。
-- Backend Go CI 的 gofmt 比照同樣的兩段式：檢查拆成獨立的唯讀 job（`format`）並輸出結果，PR 上由另一個 job 執行 `gofmt -w` 並推回，不必等 vet 與測試通過；原本的 `test` job 只做 go vet 與測試；PR 以外與來自 fork 的 PR 直接失敗。
+- Backend Go CI 的 gofmt 比照同樣的兩段式：檢查拆成獨立的唯讀 job（`format`）並輸出結果，PR 上由另一個 job 執行 `gofmt -w` 並推回，不必等 vet 與測試通過；原本的 `test` job 只做 go vet 與測試，並明確宣告唯讀權限；PR 以外與來自 fork 的 PR 直接失敗。
 - 兩個後端的 CI 加上 workflow 層級的 concurrency：同一個 PR 有新的推送時取消還在執行的舊 run；push 到 main 與手動執行的 run 各自獨立，不會被取消或取代（Backend CD 只接在成功的 Backend CI 之後）。
 - 兩個修正 job（`lint-autofix` 與 `format-autofix`）分屬兩個 workflow、卻推到同一個 PR 分支，同一個 commit 的 Python 與 Go 都有格式問題時，後推的那個會被拒絕（6.3 驗收時實際發生）；兩個修正 job 改為共用同一個以 PR 編號命名的 job 層級 concurrency group 排隊執行，後執行的那個等前一個推完才 checkout，不必 rebase。
-- 兩個後端的 CI 都新增建置映像的 job：以和 Backend CD 相同的旗標（關閉 provenance 與 SBOM、指定 linux/amd64）建置，只建置、不推送，沒有任何 AWS 權限。
-- `infra/contract/workflows` 補上新 job 的一致性測試：權限、checkout 憑證、只在本 repo 的 PR 執行的條件、檢查 job 的 checkout 與失敗條件、Go 的 `format` job、concurrency、建置旗標與不推送。
+- 兩個後端的 CI 都新增建置映像的 job：以和 Backend CD 相同的旗標（關閉 provenance 與 SBOM、指定 linux/amd64）建置，只建置、不推送，沒有任何 AWS 權限；兩個 job 的顯示名稱不同（`Build Python Image (no push)`、`Build Go Image (no push)`），之後要設成分支保護的必要檢查時才分得開。
+- `infra/contract/workflows` 補上新 job 的一致性測試：權限、checkout 憑證、只在本 repo 的 PR 執行的條件、檢查 job 的 checkout 與失敗條件、Go 的 `format` job、concurrency、建置旗標與不推送、Ruff 修正 job 檢查通過才推送、不帶 `--unsafe-fixes`、可寫入的修正 job 關閉快取；`apps/backend/tests/test_build_config.py` 另外看守 Ruff 設定沒有打開不安全的修正。
 - 更新提到 `requirements.txt`、pip 或這兩個 CI 的文件：`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md`、`apps/backend/CLAUDE.md`、`infra/README.md`。
 - `apps/backend/pyproject.toml` 版號從 2.0.0 bump 到 2.0.1（patch）：映像的基底與安裝方式改變，而且 Backend CI 的 push 會接著觸發 Backend CD，沒有 bump 會失敗。
 

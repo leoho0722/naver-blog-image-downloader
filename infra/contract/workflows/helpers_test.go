@@ -978,6 +978,217 @@ func requireEveryUVSyncLocked(t *testing.T, workflow *contract.Workflow) {
 	}
 }
 
+// 以下是「會把修正推回 repo 的自動修正 job」共用的安全規則：先檢查、通過才推送，不帶不安全的修正，不還原快取。
+// 判斷的部分同樣寫成不需要 *testing.T 的純函式 (回傳問題清單，空清單代表通過)，
+// 名稱以 require 開頭的函式負責載入 workflow 並把問題轉成測試失敗。命名不帶特定 workflow，Backend CI 與 Backend Go CI 共用。
+
+// unsafeFixesFlag 是 Ruff 允許套用「不安全的修正」的選項；
+// 不安全的修正可能改變程式的行為，自動修正的 job 會把結果直接推回 PR 分支、沒有人審查，所以任何步驟都不能帶它。
+const unsafeFixesFlag = "--unsafe-fixes"
+
+// programName 回傳指令第一個詞的程式名稱：含路徑的寫法 (.venv/bin/ruff) 只留最後一段 (ruff)。
+func programName(token string) string {
+	if slash := strings.LastIndex(token, "/"); slash >= 0 {
+		return token[slash+1:]
+	}
+	return token
+}
+
+// ruffSubcommandIndex 回傳指令裡「ruff 後面緊接著 subcommand」的 ruff 位置；沒有時回傳 -1。
+// ruff 出現在任何位置都會算，所以 uv run --no-sync ruff check . 這種前面帶 uv run 與選項的寫法也認得。
+func ruffSubcommandIndex(command []string, subcommand string) int {
+	for index := 0; index+1 < len(command); index++ {
+		if programName(command[index]) == "ruff" && command[index+1] == subcommand {
+			return index
+		}
+	}
+	return -1
+}
+
+// isRuffLintCheck 判斷一個指令是不是只檢查、不修正的 ruff check：
+// ruff 後面緊接 check，而且指令裡沒有 --fix (含 --fix-only 這類以 --fix 開頭的選項) 與 --exit-zero (有問題也回傳成功，等於沒有檢查)。
+func isRuffLintCheck(command []string) bool {
+	index := ruffSubcommandIndex(command, "check")
+	if index < 0 {
+		return false
+	}
+	return !slices.ContainsFunc(command[index:], func(token string) bool {
+		return strings.HasPrefix(token, "--fix") || strings.HasPrefix(token, "--exit-zero")
+	})
+}
+
+// isRuffFormatCheck 判斷一個指令是不是只檢查格式、不改檔案的 ruff format --check：ruff 後面緊接 format，而且指令裡有 --check。
+func isRuffFormatCheck(command []string) bool {
+	index := ruffSubcommandIndex(command, "format")
+	return index >= 0 && slices.Contains(command[index:], "--check")
+}
+
+// isGitPush 判斷一個指令是不是 git push：git 後面緊接 push，git 出現在任何位置都會算 (例如 sudo git push)。
+// 只逐詞比對本專案自己寫的指令：git 與 push 之間若夾了全域選項 (git -C 目錄 push) 不會被認出來。
+func isGitPush(command []string) bool {
+	for index := 0; index+1 < len(command); index++ {
+		if programName(command[index]) == "git" && command[index+1] == "push" {
+			return true
+		}
+	}
+	return false
+}
+
+// pushAfterVerificationProblems 檢查自動修正 job 的步驟，回傳所有不符之處 (全部符合時是空清單)：「先檢查、通過才推送」。
+// 以 GITHUB_TOKEN 推回的 commit 不會觸發 CI；若先推回再檢查失敗，失敗結果會掛在舊的 commit 上，
+// PR 最新的 commit 沒有任何檢查，容易被忽略、甚至被合併。所以規則是：
+//   - 必須有執行 git push 的步驟，以及執行 ruff check (不帶 --fix 與 --exit-zero) 與 ruff format --check 的步驟，缺任何一種都算問題；
+//   - 每個推送步驟的位置都必須在兩種檢查最後出現的位置「之後」，推送與檢查放在同一個步驟也算問題；
+//   - 檢查步驟不能設 continue-on-error (否則檢查失敗後步驟仍算成功，後面的推送照樣執行)，也不能有 if (否則條件不成立時檢查被略過，推送照樣執行)；
+//   - 推送步驟不能有 if：if: always() 或 failure() 會讓檢查失敗時仍然推送，沒有特殊需要就一律禁止。
+//
+// 先後以步驟在清單裡的位置判斷 (jobSteps 回傳的清單位置就是步驟在 job 裡的位置)。
+// 只逐詞比對本專案自己寫的指令，不處理 || true 或 set +e 這類在步驟內部吞掉失敗的寫法。
+func pushAfterVerificationProblems(steps []stepView) []string {
+	var problems []string
+	lastLint, lastFormat := -1, -1
+	var pushes []int
+	for index, step := range steps {
+		commands := shellCommands(step.Run)
+		verifiesLint := slices.ContainsFunc(commands, isRuffLintCheck)
+		verifiesFormat := slices.ContainsFunc(commands, isRuffFormatCheck)
+		if verifiesLint {
+			lastLint = index
+		}
+		if verifiesFormat {
+			lastFormat = index
+		}
+		if verifiesLint || verifiesFormat {
+			if step.ContinueOnError != "" && step.ContinueOnError != "false" {
+				problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 是推送之前的 Ruff 檢查，不能設 continue-on-error (實際是 %q)：檢查失敗後步驟仍會算成功，後面的推送照樣執行，沒通過檢查的修正就被推回 PR 分支", index+1, step.Name, redactDigits(step.ContinueOnError)))
+			}
+			if strings.TrimSpace(step.If) != "" {
+				problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 是推送之前的 Ruff 檢查，不能有 if (實際是 %q)：條件不成立時檢查會被略過，後面的推送卻照樣執行，沒檢查過的修正就被推回 PR 分支", index+1, step.Name, redactDigits(step.If)))
+			}
+		}
+		if slices.ContainsFunc(commands, isGitPush) {
+			pushes = append(pushes, index)
+		}
+	}
+
+	if len(pushes) == 0 {
+		problems = append(problems, "沒有任何步驟執行 git push：自動修正 job 要把修正推回 PR 分支，掃描範圍不對的話，「先檢查、通過才推送」的檢查等於沒有做")
+	}
+	if lastLint < 0 {
+		problems = append(problems, "沒有任何步驟執行 ruff check (只檢查：不帶 --fix 與 --exit-zero)：推送之前必須先確認沒有剩下的 Ruff 問題；以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，沒有這項檢查，推回之後就沒有任何檢查會看到它")
+	}
+	if lastFormat < 0 {
+		problems = append(problems, "沒有任何步驟執行 ruff format --check：推送之前必須先確認格式沒有剩下的問題；以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，沒有這項檢查，推回之後就沒有任何檢查會看到它")
+	}
+
+	lastCheck := max(lastLint, lastFormat)
+	for _, index := range pushes {
+		push := steps[index]
+		if strings.TrimSpace(push.If) != "" {
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 執行 git push，不能有 if (實際是 %q)：if: always() 或 failure() 會讓檢查失敗時仍然推送；推送只該在前面所有步驟都成功時才執行，沒有特殊需要就不要寫 if", index+1, push.Name, redactDigits(push.If)))
+		}
+		if lastCheck >= 0 && index <= lastCheck {
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 執行 git push，但最後一次 Ruff 檢查在第 %d 個步驟 (%s)：推送必須排在所有檢查之後 (和檢查放在同一個步驟也不行)。以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再檢查失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 沒有任何檢查，容易被忽略、甚至被合併", index+1, push.Name, lastCheck+1, steps[lastCheck].Name))
+		}
+	}
+	return problems
+}
+
+// requirePushAfterVerification 確認 workflow 裡 jobName 這個自動修正 job 先檢查、通過才推送 (見 pushAfterVerificationProblems)。
+func requirePushAfterVerification(t *testing.T, workflow *contract.Workflow, jobName string) {
+	t.Helper()
+	steps := jobSteps(t, mustJob(t, workflow, jobName), jobName)
+	for _, problem := range pushAfterVerificationProblems(steps) {
+		t.Errorf("job %s：%s", jobName, problem)
+	}
+}
+
+// isUnsafeFixesToken 判斷一個 token 是不是 --unsafe-fixes：以它開頭都算，所以 --unsafe-fixes=true 之類的寫法也抓得到 (--no-unsafe-fixes 是關閉，不算)。
+func isUnsafeFixesToken(token string) bool {
+	return strings.HasPrefix(token, unsafeFixesFlag)
+}
+
+// unsafeFixesProblems 檢查步驟清單，回傳所有帶了 --unsafe-fixes 的地方 (全部沒有時是空清單)：
+// 每個步驟 run 裡的每個指令，以及 with 底下的每個輸入 (例如 ruff 的 action 以 args 傳入選項)，只要有 token 以 --unsafe-fixes 開頭就算問題。
+// 引號內的整段文字是一個 token (例如 echo 的說明)，除非整段文字就是以 --unsafe-fixes 開頭，否則不算；註解行不算。
+func unsafeFixesProblems(steps []stepView) []string {
+	var problems []string
+	for index, step := range steps {
+		for _, command := range shellCommands(step.Run) {
+			if slices.ContainsFunc(command, isUnsafeFixesToken) {
+				problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 執行了 %s，帶了 %s：不安全的修正可能改變程式的行為，而自動修正的 job 會把結果直接推回 PR 分支、沒有人審查，所以任何步驟都不能帶它", index+1, step.Name, redactCommand(command), unsafeFixesFlag))
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(step.With)) {
+			if slices.ContainsFunc(shellTokens(step.With[name]), isUnsafeFixesToken) {
+				problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 的 with.%s 帶了 %s (實際是 %q)：不安全的修正可能改變程式的行為，而自動修正的 job 會把結果直接推回 PR 分支、沒有人審查，所以任何步驟都不能帶它", index+1, step.Name, name, unsafeFixesFlag, redactDigits(step.With[name])))
+			}
+		}
+	}
+	return problems
+}
+
+// requireNoUnsafeFixes 確認 workflow 每個 job 的每個步驟都沒有帶 --unsafe-fixes (見 unsafeFixesProblems)；
+// 沒有 steps 的 job (例如呼叫 reusable workflow 的 job) 略過，但整份 workflow 至少要掃到一個步驟，避免掃描範圍不對、檢查等於沒有做。
+func requireNoUnsafeFixes(t *testing.T, workflow *contract.Workflow) {
+	t.Helper()
+	names, err := workflow.JobNames()
+	if err != nil {
+		t.Fatalf("%s 取得 job 清單失敗：%v", workflow.Path, err)
+	}
+	scanned := 0
+	for _, name := range names {
+		job := mustJob(t, workflow, name)
+		if _, hasSteps := contract.Lookup(job, "steps"); !hasSteps {
+			continue
+		}
+		steps := jobSteps(t, job, name)
+		scanned += len(steps)
+		for _, problem := range unsafeFixesProblems(steps) {
+			t.Errorf("job %s：%s", name, problem)
+		}
+	}
+	if scanned == 0 {
+		t.Errorf("%s 沒有掃到任何步驟，掃描範圍不對的話，--unsafe-fixes 的檢查等於沒有做", workflow.Path)
+	}
+}
+
+// setupCacheProblems 檢查步驟清單裡的安裝工具步驟，回傳所有不符之處 (全部符合時是空清單)：
+// 至少要有一個 uses 以 actionPrefix 開頭的步驟 (prefix 要含 @，才不會誤認名稱只是前綴相同的其他 action)，
+// 而且每一個的 with.<key> 都必須明確寫 false；沒寫 (預設值可能開啟快取) 或寫成其他值 (true、運算式) 都算問題。
+// 快取的內容可能被別的 run 寫入，可寫入、會把修正推回 repo 的 job 不還原快取。
+func setupCacheProblems(steps []stepView, actionPrefix, key string) []string {
+	action := strings.TrimSuffix(actionPrefix, "@")
+	var problems []string
+	found := 0
+	for index, step := range steps {
+		if !strings.HasPrefix(step.Uses, actionPrefix) {
+			continue
+		}
+		found++
+		value, set := step.With[key]
+		switch {
+		case !set:
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 的 %s 沒有設 %s: false：沒寫就是用預設值，而預設可能開啟快取；快取內容可能被別的 run 寫入，可寫入、會把修正推回 repo 的 job 不還原快取", index+1, step.Name, action, key))
+		case value != "false":
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 的 %s 必須設 %s: false，實際是 %q：快取內容可能被別的 run 寫入，可寫入、會把修正推回 repo 的 job 不還原快取", index+1, step.Name, action, key, redactDigits(value)))
+		}
+	}
+	if found == 0 {
+		problems = append(problems, fmt.Sprintf("沒有使用 %s 的步驟：這個 job 必須明確把 %s 設成 false，掃描範圍不對的話，關閉快取的檢查等於沒有做", action, key))
+	}
+	return problems
+}
+
+// requireSetupCacheDisabled 確認 workflow 裡 jobName 這個可寫入的 job，每個 uses 以 actionPrefix 開頭的步驟都明確把 with.<key> 設成 false (見 setupCacheProblems)。
+func requireSetupCacheDisabled(t *testing.T, workflow *contract.Workflow, jobName, actionPrefix, key string) {
+	t.Helper()
+	steps := jobSteps(t, mustJob(t, workflow, jobName), jobName)
+	for _, problem := range setupCacheProblems(steps, actionPrefix, key) {
+		t.Errorf("job %s：%s", jobName, problem)
+	}
+}
+
 // optionValues 回傳指令裡所有以 names 其中之一指定的選項值，順序和指令裡寫的相同；沒有時回傳 nil。
 // 兩種寫法都認得：選項與值分開 (--platform linux/amd64、-f Dockerfile)，以及以 = 連接 (--platform=linux/amd64)；
 // 選項是最後一個 token (後面沒有值) 時，值記為空字串。
@@ -2053,6 +2264,224 @@ func TestUVSyncProblems(t *testing.T) {
 	})
 	if total != 2 || len(problems) != 1 || !strings.Contains(problems[0], "Install dependencies") {
 		t.Errorf("跨步驟的檢查必須看到 2 個 uv sync，並指出沒帶 --locked 的步驟 (Install dependencies)：看到 %d 個，問題是 %q", total, problems)
+	}
+}
+
+// stepProblemCase 是 TestPushAfterVerificationProblems 與 TestUnsafeFixesProblems 的一組步驟與預期結果。
+type stepProblemCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// steps 是自動修正 job 的步驟。
+	steps []stepView
+	// wantProblem 是預期的問題裡必須含有的文字；空字串表示預期通過。
+	wantProblem string
+}
+
+// TestPushAfterVerificationProblems 確認「先檢查、通過才推送」的規則：
+// 有 ruff check (不帶 --fix 與 --exit-zero) 與 ruff format --check 兩種檢查，推送排在它們最後出現的位置之後，
+// 檢查步驟沒有 continue-on-error (明確寫 false 可以) 與 if，推送步驟沒有 if 才通過 (兩種檢查放在同一個步驟或分開的步驟都可以)；
+// 推送在檢查之前或中間、和檢查放在同一個步驟、其中一個推送步驟在檢查之前、只有一種檢查 (修正指令與沒帶 --check 的 ruff format 都不算檢查)、
+// 檢查步驟設 continue-on-error: true 或運算式、檢查步驟有 if、推送步驟有 if (always()、failure()、success() 與一般條件都不行)、
+// 沒有推送 (引號內與註解裡的 git push 不算)、沒有任何步驟都不通過。
+func TestPushAfterVerificationProblems(t *testing.T) {
+	fix := stepView{Name: "Auto-fix with Ruff", Run: "uv run --no-sync ruff check . --fix --exit-zero\nuv run --no-sync ruff format ."}
+	verify := stepView{Name: "Verify no remaining Ruff issues", Run: "status=0\nuv run --no-sync ruff check . || status=1\nuv run --no-sync ruff format --check . || status=1\nif [ \"$status\" -ne 0 ]; then\n  echo \"::error::自動修正後仍有 Ruff 修不掉的問題，這次不推回任何修正\"\n  exit 1\nfi"}
+	lintCheck := stepView{Name: "Ruff lint check", Run: "uv run --no-sync ruff check ."}
+	formatCheck := stepView{Name: "Ruff format check", Run: "uv run --no-sync ruff format --check ."}
+	push := stepView{Name: "Commit and push fixes", Run: "git config user.name \"github-actions[bot]\"\ngit add -A -- .\ngit diff --cached --quiet || git commit -m \"style: 自動修正程式碼風格 (Ruff)\"\ngit push"}
+	report := stepView{Name: "Print summary", Run: "echo done"}
+
+	// withContinueOnError、withIf 與 withRun 回傳只改 continue-on-error、if 或 run 的步驟複本，讓每個案例只寫出和正確寫法不同的地方
+	withContinueOnError := func(step stepView, value string) stepView {
+		step.ContinueOnError = value
+		return step
+	}
+	withIf := func(step stepView, condition string) stepView {
+		step.If = condition
+		return step
+	}
+	withRun := func(step stepView, run string) stepView {
+		step.Run = run
+		return step
+	}
+
+	const (
+		wantOrder        = "推送必須排在所有檢查之後"
+		wantNoPush       = "沒有任何步驟執行 git push"
+		wantNoLint       = "沒有任何步驟執行 ruff check"
+		wantNoFormat     = "沒有任何步驟執行 ruff format --check"
+		wantContinue     = "不能設 continue-on-error"
+		wantCheckIf      = "是推送之前的 Ruff 檢查，不能有 if"
+		wantPushIf       = "執行 git push，不能有 if"
+		wantPushIfReason = "if: always() 或 failure()"
+	)
+	cases := []stepProblemCase{
+		{"修正、一個步驟做兩項檢查、推送", []stepView{fix, verify, push}, ""},
+		{"兩項檢查分成兩個步驟，推送在最後", []stepView{fix, lintCheck, formatCheck, push}, ""},
+		{"檢查與推送之間還有別的步驟", []stepView{fix, verify, report, push}, ""},
+		{"檢查設 continue-on-error: false", []stepView{fix, withContinueOnError(verify, "false"), push}, ""},
+		{"uv run 不帶 --no-sync 與帶路徑的 ruff", []stepView{
+			withRun(lintCheck, "uv run ruff check ."),
+			withRun(formatCheck, ".venv/bin/ruff format --check ."),
+			push,
+		}, ""},
+		{"git push 帶遠端與分支", []stepView{fix, verify, withRun(push, "git push origin HEAD:refs/heads/fix")}, ""},
+
+		{"推送在檢查之前", []stepView{fix, push, verify}, wantOrder},
+		{"推送夾在兩項檢查中間", []stepView{lintCheck, push, formatCheck}, wantOrder},
+		{"檢查、推送、再檢查", []stepView{verify, push, verify}, wantOrder},
+		{"兩個推送步驟，其中一個在檢查之前", []stepView{push, verify, push}, wantOrder},
+		{"推送與檢查在同一個步驟", []stepView{fix, withRun(verify, verify.Run+"\ngit push")}, wantOrder},
+		{"推送是第一個步驟", []stepView{push, verify}, wantOrder},
+
+		{"只有 ruff check，沒有 ruff format --check", []stepView{fix, lintCheck, push}, wantNoFormat},
+		{"只有 ruff format --check，沒有 ruff check", []stepView{fix, formatCheck, push}, wantNoLint},
+		{"修正指令不算檢查", []stepView{fix, push}, wantNoLint},
+		{"修正指令不算 format 檢查", []stepView{fix, push}, wantNoFormat},
+		{"ruff format 沒有 --check 不算檢查", []stepView{lintCheck, withRun(formatCheck, "uv run --no-sync ruff format ."), push}, wantNoFormat},
+		{"ruff check 帶 --fix 不算檢查", []stepView{withRun(lintCheck, "uv run --no-sync ruff check . --fix"), formatCheck, push}, wantNoLint},
+		{"ruff check 帶 --fix-only 不算檢查", []stepView{withRun(lintCheck, "uv run --no-sync ruff check . --fix-only"), formatCheck, push}, wantNoLint},
+		{"ruff check 帶 --exit-zero 不算檢查", []stepView{withRun(lintCheck, "uv run --no-sync ruff check . --exit-zero"), formatCheck, push}, wantNoLint},
+		{"檢查寫在引號內不算", []stepView{lintCheck, withRun(formatCheck, "echo \"uv run ruff format --check .\""), push}, wantNoFormat},
+
+		{"檢查設 continue-on-error: true", []stepView{fix, withContinueOnError(verify, "true"), push}, wantContinue},
+		{"檢查的 continue-on-error 是運算式", []stepView{fix, withContinueOnError(verify, "${{ github.event_name == 'push' }}"), push}, wantContinue},
+		{"分開的兩個檢查步驟，format 檢查設 continue-on-error: true", []stepView{fix, lintCheck, withContinueOnError(formatCheck, "true"), push}, wantContinue},
+		{"分開的兩個檢查步驟，lint 檢查設 continue-on-error: true", []stepView{fix, withContinueOnError(lintCheck, "true"), formatCheck, push}, wantContinue},
+		{"檢查步驟有 if", []stepView{fix, withIf(verify, "github.event_name == 'pull_request'"), push}, wantCheckIf},
+		{"檢查步驟的 if 是 false", []stepView{fix, withIf(verify, "${{ false }}"), push}, wantCheckIf},
+
+		{"推送有 if: always()", []stepView{fix, verify, withIf(push, "always()")}, wantPushIf},
+		{"推送有 if: failure()", []stepView{fix, verify, withIf(push, "failure()")}, wantPushIf},
+		{"推送有 if: success()", []stepView{fix, verify, withIf(push, "success()")}, wantPushIf},
+		{"推送有一般條件的 if", []stepView{fix, verify, withIf(push, "github.event_name == 'pull_request'")}, wantPushIf},
+		{"推送的 if 寫在 ${{ }} 裡", []stepView{fix, verify, withIf(push, "${{ always() }}")}, wantPushIfReason},
+
+		{"沒有推送步驟", []stepView{fix, verify}, wantNoPush},
+		{"只有 echo 與註解提到 git push", []stepView{fix, verify, withRun(report, "echo \"git push\"\n# git push")}, wantNoPush},
+		{"git commit 不算推送", []stepView{fix, verify, withRun(push, "git commit -m style")}, wantNoPush},
+		{"沒有任何步驟", nil, wantNoPush},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, pushAfterVerificationProblems(c.steps), c.wantProblem)
+	}
+
+	// 沒有任何步驟時，三種缺少的東西 (推送、兩種檢查) 都要各自回報
+	problems := pushAfterVerificationProblems(nil)
+	for _, want := range []string{wantNoPush, wantNoLint, wantNoFormat} {
+		expectProblem(t, "沒有任何步驟時也要回報："+want, problems, want)
+	}
+
+	// 失敗訊息要指出是哪個步驟：推送在檢查之前時，訊息要有推送與檢查各自的步驟名稱與位置
+	problems = pushAfterVerificationProblems([]stepView{fix, push, verify})
+	if len(problems) != 1 || !strings.Contains(problems[0], "第 2 個步驟 (Commit and push fixes)") || !strings.Contains(problems[0], "第 3 個步驟 (Verify no remaining Ruff issues)") {
+		t.Errorf("推送在檢查之前時，必須剛好一個問題，並指出推送 (第 2 個步驟) 與最後的檢查 (第 3 個步驟)，實際的問題是 %q", problems)
+	}
+
+	// 檢查與推送都設好時，一個問題也不能有
+	if problems := pushAfterVerificationProblems([]stepView{fix, verify, push}); len(problems) != 0 {
+		t.Errorf("正確的寫法 (修正、檢查、推送) 不能有任何問題，實際是 %q", problems)
+	}
+}
+
+// TestUnsafeFixesProblems 確認 --unsafe-fixes 的規則：任何步驟的任何指令，只要有 token 以 --unsafe-fixes 開頭 (含 --unsafe-fixes=true) 就不通過，
+// 不論它接在 &&、換行、反斜線接續或 if 區塊後面，也不論是 run 的指令或 with 底下的輸入 (例如 action 的 args)；
+// 沒帶、--no-unsafe-fixes (關閉)、引號內整段說明文字、註解行、沒有任何步驟都通過。
+func TestUnsafeFixesProblems(t *testing.T) {
+	const wantUnsafe = "--unsafe-fixes"
+	cases := []stepProblemCase{
+		{"沒有任何步驟", nil, ""},
+		{"只帶 --fix 的修正", []stepView{{Name: "Auto-fix with Ruff", Run: "uv run --no-sync ruff check . --fix --exit-zero\nuv run --no-sync ruff format ."}}, ""},
+		{"--no-unsafe-fixes 是關閉，不算", []stepView{{Name: "Auto-fix with Ruff", Run: "uv run --no-sync ruff check . --fix --no-unsafe-fixes"}}, ""},
+		{"引號內的說明文字不算", []stepView{{Name: "說明", Run: "echo \"不帶 --unsafe-fixes：不安全的修正可能改變程式行為\""}}, ""},
+		{"註解行不算", []stepView{{Name: "Auto-fix with Ruff", Run: "# 不要加 --unsafe-fixes\nuv run --no-sync ruff check . --fix"}}, ""},
+		{"with 沒有帶", []stepView{{Name: "Ruff", Uses: "astral-sh/ruff-action@v3", With: map[string]string{"args": "check --fix"}}}, ""},
+
+		{"帶 --unsafe-fixes", []stepView{{Name: "Auto-fix with Ruff", Run: "uv run --no-sync ruff check . --fix --unsafe-fixes"}}, wantUnsafe},
+		{"帶 --unsafe-fixes=true", []stepView{{Name: "Auto-fix with Ruff", Run: "uv run --no-sync ruff check . --fix --unsafe-fixes=true"}}, wantUnsafe},
+		{"接在 && 後面", []stepView{{Name: "Auto-fix with Ruff", Run: "cd apps/backend && uv run --no-sync ruff check --unsafe-fixes --fix ."}}, wantUnsafe},
+		{"反斜線接續的下一行", []stepView{{Name: "Auto-fix with Ruff", Run: "uv run --no-sync ruff check . \\\n  --fix \\\n  --unsafe-fixes"}}, wantUnsafe},
+		{"第二行指令", []stepView{{Name: "Auto-fix with Ruff", Run: "uv run --no-sync ruff format .\nuv run --no-sync ruff check . --fix --unsafe-fixes"}}, wantUnsafe},
+		{"if 區塊裡", []stepView{{Name: "Auto-fix with Ruff", Run: "if true; then\n  ruff check . --fix --unsafe-fixes\nfi"}}, wantUnsafe},
+		{"第二個步驟才帶", []stepView{
+			{Name: "Auto-fix with Ruff", Run: "uv run --no-sync ruff check . --fix"},
+			{Name: "Second pass", Run: "uv run --no-sync ruff check . --unsafe-fixes"},
+		}, "第 2 個步驟 (Second pass)"},
+		{"with 的 args 帶 --unsafe-fixes", []stepView{{Name: "Ruff", Uses: "astral-sh/ruff-action@v3", With: map[string]string{"args": "check --fix --unsafe-fixes"}}}, "with.args"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, unsafeFixesProblems(c.steps), c.wantProblem)
+	}
+
+	// 兩個步驟都帶時，兩個都要回報
+	problems := unsafeFixesProblems([]stepView{
+		{Name: "First", Run: "ruff check --unsafe-fixes ."},
+		{Name: "Second", Run: "ruff check --unsafe-fixes=true ."},
+	})
+	if len(problems) != 2 {
+		t.Errorf("兩個步驟都帶 --unsafe-fixes 時必須回報兩個問題，實際是 %q", problems)
+	}
+}
+
+// setupCacheCase 是 TestSetupCacheProblems 的一組步驟、要檢查的 action 與預期結果。
+type setupCacheCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// steps 是可寫入的 job 的步驟。
+	steps []stepView
+	// actionPrefix 是要檢查的 action，uses 的開頭 (含 @)。
+	actionPrefix string
+	// key 是控制快取的 with 輸入名稱。
+	key string
+	// wantProblem 是預期的問題裡必須含有的文字；空字串表示預期通過。
+	wantProblem string
+}
+
+// TestSetupCacheProblems 確認可寫入的 job 關閉快取的規則 (setup-uv 的 enable-cache、setup-go 的 cache)：
+// 每個符合的 action 步驟都明確寫 false 才通過；沒有 with、with 沒有這個輸入 (沒寫就是預設值)、寫 true、寫 auto、寫運算式、
+// 兩個步驟只有一個設好、沒有那個 action 的步驟 (含名稱只是前綴相同的 action、run 裡提到的名稱、別的 action 設了同名輸入)、
+// 輸入名稱不對 (setup-go 寫 enable-cache) 都不通過。
+func TestSetupCacheProblems(t *testing.T) {
+	const (
+		uvPrefix = "astral-sh/setup-uv@"
+		uvKey    = "enable-cache"
+		goPrefix = "actions/setup-go@"
+		goKey    = "cache"
+	)
+	uvOff := stepView{Name: "Set up uv", Uses: "astral-sh/setup-uv@v10.4.2", With: map[string]string{"working-directory": "apps/backend", "enable-cache": "false"}}
+	goOff := stepView{Name: "Set up Go", Uses: "actions/setup-go@v6", With: map[string]string{"go-version-file": "apps/backend-go/go.mod", "cache": "false"}}
+
+	// withInputs 回傳 with 換成指定內容的步驟複本，讓每個案例只寫出和正確寫法不同的地方
+	withInputs := func(step stepView, inputs map[string]string) stepView {
+		step.With = inputs
+		return step
+	}
+
+	cases := []setupCacheCase{
+		{"setup-uv 的 enable-cache: false", []stepView{uvOff}, uvPrefix, uvKey, ""},
+		{"setup-go 的 cache: false", []stepView{goOff}, goPrefix, goKey, ""},
+		{"前後還有別的步驟", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6"}, uvOff, {Name: "Install", Run: "uv sync --locked"}}, uvPrefix, uvKey, ""},
+		{"兩個 setup-uv 都設 false", []stepView{uvOff, uvOff}, uvPrefix, uvKey, ""},
+
+		{"setup-uv 的 with 沒有 enable-cache", []stepView{withInputs(uvOff, map[string]string{"working-directory": "apps/backend"})}, uvPrefix, uvKey, "沒有設 enable-cache: false"},
+		{"setup-uv 沒有 with", []stepView{withInputs(uvOff, nil)}, uvPrefix, uvKey, "沒有設 enable-cache: false"},
+		{"setup-go 的 with 沒有 cache", []stepView{withInputs(goOff, map[string]string{"go-version-file": "apps/backend-go/go.mod"})}, goPrefix, goKey, "沒有設 cache: false"},
+		{"setup-uv 的 enable-cache: true", []stepView{withInputs(uvOff, map[string]string{"enable-cache": "true"})}, uvPrefix, uvKey, "實際是 \"true\""},
+		{"setup-go 的 cache: true", []stepView{withInputs(goOff, map[string]string{"cache": "true"})}, goPrefix, goKey, "實際是 \"true\""},
+		{"setup-uv 的 enable-cache: auto", []stepView{withInputs(uvOff, map[string]string{"enable-cache": "auto"})}, uvPrefix, uvKey, "實際是 \"auto\""},
+		{"enable-cache 是運算式", []stepView{withInputs(uvOff, map[string]string{"enable-cache": "${{ inputs.cache }}"})}, uvPrefix, uvKey, "必須設 enable-cache: false"},
+		{"enable-cache 是空字串", []stepView{withInputs(uvOff, map[string]string{"enable-cache": ""})}, uvPrefix, uvKey, "必須設 enable-cache: false"},
+		{"兩個 setup-uv 只有第一個設 false", []stepView{uvOff, withInputs(uvOff, map[string]string{})}, uvPrefix, uvKey, "第 2 個步驟 (Set up uv)"},
+
+		{"沒有任何步驟", nil, uvPrefix, uvKey, "沒有使用 astral-sh/setup-uv 的步驟"},
+		{"只有其他 action", []stepView{goOff}, uvPrefix, uvKey, "沒有使用 astral-sh/setup-uv 的步驟"},
+		{"別的 action 設了同名輸入不算", []stepView{{Name: "Other", Uses: "someone/other-action@v1", With: map[string]string{"enable-cache": "false"}}}, uvPrefix, uvKey, "沒有使用 astral-sh/setup-uv 的步驟"},
+		{"名稱只是前綴相同的 action 不算", []stepView{{Name: "Set up uv", Uses: "astral-sh/setup-uv-extra@v1", With: map[string]string{"enable-cache": "false"}}}, uvPrefix, uvKey, "沒有使用 astral-sh/setup-uv 的步驟"},
+		{"run 裡提到 action 的名稱不算", []stepView{{Name: "說明", Run: "echo astral-sh/setup-uv@v10"}}, uvPrefix, uvKey, "沒有使用 astral-sh/setup-uv 的步驟"},
+		{"setup-go 只設了 enable-cache，沒有 cache", []stepView{withInputs(goOff, map[string]string{"enable-cache": "false"})}, goPrefix, goKey, "沒有設 cache: false"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, setupCacheProblems(c.steps, c.actionPrefix, c.key), c.wantProblem)
 	}
 }
 
