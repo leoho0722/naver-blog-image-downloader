@@ -71,7 +71,7 @@
 - [x] 5.6 [after: 1.8, 1.9, 3.12, 3.13, 3.14, 4.5, 4.6, 4.7, 4.8] 1.8～4.8 與 3.14 完成後重新做本機檢查：在 `apps/backend` 執行 `uv lock --check`、unittest、`ruff check` 與 `ruff format --check`；`actionlint` 對所有 workflow 沒有錯誤；`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；verification：上述指令的實際輸出。
 - [x] 5.7 [after: 1.13, 3.15, 3.18, 4.9] 3.15 與 1.10～4.9 完成後重新做本機檢查：在 `apps/backend` 執行 `uv lock --check`、unittest、`ruff check` 與 `ruff format --check`；`actionlint` 對所有 workflow 沒有錯誤；`cd infra/contract && gofmt -l . && go vet ./... && go test -race ./...` 通過；本機以 `docker build` 建置 Python 映像成功，並以 `docker run --read-only` 在容器內確認 Python 3.12、`import app` 成功，且 `python -v` 顯示 `app` 由 `/var/task/__pycache__` 的 `.pyc` 載入；推送後 PR 上的檢查全部通過；verification：上述指令的實際輸出與 PR 上的 run 紀錄。
 - [x] 5.8 [after: 4.11] 4.10、4.11 推送後，PR 上的檢查全部通過，PR AI Review 這一輪提出的兩則留言（必要檢查的說明、5.7 的驗證紀錄）與 998c4ae 這一輪提出的 paths 過濾留言都已處理；verification：PR 上的 run 紀錄與審查留言狀態。
-- [ ] 5.9 [after: 3.19] 3.19 推送後，PR 上的檢查全部通過，沒有未解決的審查留言；verification：PR 上的 run 紀錄與審查留言狀態。
+- [x] 5.9 [after: 3.19] 3.19 推送後，PR 上的檢查全部通過，沒有未解決的審查留言；verification：PR 上的 run 紀錄與審查留言狀態。
 
 ## 6. 使用者驗收
 
@@ -138,3 +138,4 @@
 - PR AI Review 在 998c4ae 指出：四個 CI 都有 paths 過濾，沒觸發的 workflow 會讓必要檢查一直停在 Pending，文件「必要檢查要列入修正 job」的建議照做會擋住無關的 PR。使用者決定這個 change 只修正建議（4.11），不受 paths 過濾影響的必要檢查另開 change、四個 CI 一起設計，先以 `/spectra-discuss` 比較做法；5.8 改為在 4.11 之後確認。
 - 5.8 的驗證紀錄（2026-12-05）：be094fe 推送後 PR 上的檢查全部通過（Backend CI run 47468755962、Backend Go CI run 47468755480、Infra CI run 47468755592、PR AI Review run 47468755839，兩個修正 job 為略過），mergeState 為 CLEAN；b9fcf5f 那一輪的兩則留言（必要檢查的說明、5.7 的驗證紀錄）與 998c4ae 那一輪的 paths 過濾留言都已標為解決，沒有未解決的審查留言。
 - 第四輪 verify 與 review（2026-12-05）：兩者都沒有 Critical 或 Warning。使用者決定在 PR 53 修正剩下的過時文字：Go 看守測試的取消理由與舊檔名（3.19）；design「兩個修正 job 共用排隊的 concurrency group」的 `cancel-in-progress` 說明改為新的理由；proposal 第一條必要檢查說明標註已由下一條取代。已完成的 4.7 保留原文；它的檢查指令 `grep -n pip` 會比對到 `set -euo pipefail`，正確的檢查是 `grep -nw pip .github/workflows/deploy-test.yml` 沒有結果（2026-12-05 確認）。
+- 5.9 的驗證紀錄（2026-12-05）：654b350 推送後，Backend CI run 47472454051、Backend Go CI run 47472453974、Infra CI run 47472453956 全部通過（兩個修正 job 為略過），沒有未解決的審查留言。PR AI Review run 47472453958 失敗：LKAIKit 呼叫 Anthropic API 時兩段審查都在約 0.4 秒內回傳「無法處理這個請求」，重跑一次結果相同；使用者確認是 API Key 的額度用完，決定先不儲值、5.9 不等 AI 審查。之後的推送 AI 審查也會因同樣原因失敗，儲值後可以重跑。
