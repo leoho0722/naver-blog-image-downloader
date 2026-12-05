@@ -409,7 +409,7 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Release a new backend version / Function settings come from the template
+// spectra-scenario: delivery-pipelines / Release a new backend version / Function settings come from the template
 //
 // TestPhotoResourcesFunctionEnvironmentVariables 確認 Python 函式的環境變數：
 // 兩個環境一律有 AI_IMAGE_HOSTS (與 Go 函式共用的核准圖片主機清單) 與 S3_BUCKET_NAME，正式環境另外有 DEBUG_MODE；
@@ -447,7 +447,7 @@ func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Release a new backend version / Function settings come from the template
+// spectra-scenario: delivery-pipelines / Release a new backend version / Function settings come from the template
 //
 // TestPhotoResourcesProductionFunction 確認正式函式的每個屬性等於盤點結果 (prod-inventory.md)，且屬性不多也不少。
 func TestPhotoResourcesProductionFunction(t *testing.T) {

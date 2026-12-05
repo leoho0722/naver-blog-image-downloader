@@ -110,6 +110,21 @@ var backendSharedTemplates = []string{
 	"infra/api-gateway.yaml",
 }
 
+// backendSkipNoticePaths 是 Backend CD 版號已發布而略過時，notice 要逐一註明「自該 tag 以來有沒有變更」的五個路徑，順序就是 notice 的順序。
+// 它們正是 Backend CD 實際部署的內容：後端程式、兩份共用模板、兩個正式參數檔。刻意不含測試環境的參數檔，那兩個由 Deploy Test 或本機部署套用。
+var backendSkipNoticePaths = []string{
+	// apps/backend 是後端 Python 程式的目錄，程式有變更卻沒有 bump 版號，就不會部署。
+	"apps/backend",
+	// infra/photo-resources.yaml 是 photo-resources stack 的模板，兩個正式 stack 中先更新的那個。
+	"infra/photo-resources.yaml",
+	// infra/api-gateway.yaml 是 API Gateway stack 的模板，後更新。
+	"infra/api-gateway.yaml",
+	// infra/params/prod-photo-resources.json 是 photo-resources 正式 stack 的參數檔。
+	"infra/params/prod-photo-resources.json",
+	// infra/params/prod-api-gateway.json 是 API Gateway 正式 stack 的參數檔。
+	"infra/params/prod-api-gateway.json",
+}
+
 // backendLegacyNames 是舊版 Backend CD 讀取的長期金鑰與 repository secret 名稱，新版 workflow 任何地方都不能再出現。
 var backendLegacyNames = []string{
 	"AWS_ACCESS_KEY_ID",
@@ -468,11 +483,12 @@ func TestBackendCDCallsReusableWorkflow(t *testing.T) {
 	requireCallerPassesSecrets(t, caller, backendCDCallJob)
 }
 
-// TestBackendCDCallerPassesPythonInputs 確認呼叫端傳給 reusable workflow 的 Python 元件輸入：
+// TestBackendCDCallerPassesPythonInputs 確認呼叫端以輸入傳給 reusable workflow 的 Python 元件設定：
 // 元件名稱 Backend (Release 標題是 Backend v<版號>)、版號檔是 apps/backend/pyproject.toml 並以 pyproject 方式讀取、tag 前綴 backend-v、
-// Dockerfile 與建置目錄在 apps/backend、正式 ECR repository、區域、版號已發布時失敗 (不是略過)，
-// 依序更新 prod-photo-resources 與 prod-api-gateway 與各自的正式參數檔 (只有前者接收 PythonImageUri)，
-// 以及 Release Notes 的路徑；而且這些檔案與路徑都真的存在。
+// Dockerfile 與建置目錄在 apps/backend、正式 ECR repository、區域，
+// 依序更新 prod-photo-resources 與 prod-api-gateway 與各自的正式參數檔 (只有前者接收 PythonImageUri)；
+// 版號檔、Dockerfile 與建置目錄也都真的存在。
+// 版號已發布時的處理由 TestBackendCDSkipsPublishedVersion 檢查。
 func TestBackendCDCallerPassesPythonInputs(t *testing.T) {
 	inputs := backendCallerInputs(t)
 
@@ -485,15 +501,11 @@ func TestBackendCDCallerPassesPythonInputs(t *testing.T) {
 		"build_context":   "apps/backend",
 		"ecr_repository":  backendRepositoryName,
 		"aws_region":      backendRegion,
-		"on_tag_exists":   "fail",
 	}
 	for _, name := range slices.Sorted(maps.Keys(want)) {
 		if got := inputs[name]; got != want[name] {
 			t.Errorf("呼叫端傳入的輸入 %s 必須是 %q，實際是 %q", name, want[name], got)
 		}
-	}
-	if _, has := inputs["skip_notice_paths"]; has {
-		t.Errorf("Backend CD 版號已發布時是失敗，不是略過，不需要傳入 skip_notice_paths")
 	}
 
 	stacks, problems := parseStackLines(inputs["stacks"])
@@ -511,6 +523,39 @@ func TestBackendCDCallerPassesPythonInputs(t *testing.T) {
 		}
 		if _, err := os.Stat(fullPath); err != nil {
 			t.Errorf("呼叫端傳入的路徑 %s 不存在：%v", path, err)
+		}
+	}
+}
+
+// spectra-scenario: delivery-pipelines / Skip an unchanged backend version
+// spectra-scenario: delivery-pipelines / Merge a contract-only change without a version bump
+// TestBackendCDSkipsPublishedVersion 確認 Backend CD 呼叫端的「版號已發布時略過」設定 (不是失敗)：
+// 呼叫端傳入 on_tag_exists: skip，所以版號已發布時 workflow 仍然成功，不會讓 main 出現紅色結果；
+// 略過時 notice 逐一註明的 skip_notice_paths 依序剛好是 backendSkipNoticePaths (Backend CD 實際部署的五個路徑)，
+// 每個路徑也都在 release_notes_paths 內，而且不含兩個測試環境的參數檔。
+// 略過時 workflow 的步驟接線 (哪些步驟不執行、說明步驟怎麼取用路徑) 由 TestBackendCDReservesSkipForExistingTag 檢查。
+func TestBackendCDSkipsPublishedVersion(t *testing.T) {
+	inputs := backendCallerInputs(t)
+	if got := inputs["on_tag_exists"]; got != "skip" {
+		t.Errorf("Backend CD 傳入的 on_tag_exists 必須是 skip：版號已發布時略過並以 notice 列出未部署的變更，不是失敗，實際是 %q", got)
+	}
+
+	// 略過說明逐一檢查的路徑：必須依序剛好是 backendSkipNoticePaths (Backend CD 實際部署的五個路徑)，多一個、少一個或順序不同都會失敗
+	noticePaths := inputLines(inputs["skip_notice_paths"])
+	if !slices.Equal(noticePaths, backendSkipNoticePaths) {
+		t.Errorf("呼叫端傳入的 skip_notice_paths 必須依序剛好是 %q (Backend CD 實際部署的五個路徑)，實際是 %q", backendSkipNoticePaths, noticePaths)
+	}
+	// 每個略過說明留意的路徑也必須在 Release Notes 的路徑內：部署之後它的變更要進入 Release Notes
+	releaseNotesPaths := inputLines(inputs["release_notes_paths"])
+	for _, path := range noticePaths {
+		if !slices.Contains(releaseNotesPaths, path) {
+			t.Errorf("略過說明留意的路徑 %s 也必須在 release_notes_paths 內 (%q)：部署之後它的變更要進入 Release Notes", path, releaseNotesPaths)
+		}
+	}
+	// 兩個測試環境的參數檔不能出現在略過說明裡：它們由 Deploy Test 或本機部署套用，bump 後端版號也不會部署它們
+	for _, path := range []string{"infra/params/test-photo-resources.json", "infra/params/test-api-gateway.json"} {
+		if slices.Contains(noticePaths, path) {
+			t.Errorf("skip_notice_paths 不能含測試環境的參數檔 %s：它由 Deploy Test 或本機部署套用，bump 後端版號也不會部署它", path)
 		}
 	}
 }
@@ -676,7 +721,7 @@ func TestBackendCDGroupProblems(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Ignore a fork pull request that passes CI
+// spectra-scenario: delivery-pipelines / Ignore a fork pull request that passes CI
 // TestBackendCDOnlyRunsForMainPushes 確認呼叫端的 job 與 reusable workflow 的每個 job 都帶四個來源條件
 // (CI 成功、push 觸發、來自本 repo、分支是 main)，並且 reusable workflow 的每個 job 在 checkout 觸發的 commit 後，先確認它位於 origin/main。
 // release 以外的 job 還必須不保存 checkout 的憑證 (release 要用憑證把 tag 推回 GitHub)。
@@ -1026,7 +1071,7 @@ func TestBackendCDNamesMatchAccountTemplate(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Deploy a fix that kept the same version
+// spectra-scenario: delivery-pipelines / Deploy a fix that kept the same version
 // TestBackendCDImageTagAndDigest 確認映像標籤是「版號-commit 前 12 碼」(同一版號的不同 commit 不會得到同一個標籤)，
 // 推送前先查同一標籤是否已存在 (已存在才沿用它的 digest，只有「找不到映像」才推送，其他錯誤讓 job 失敗)，
 // 而且之後更新 stack 用的是推送步驟輸出的 digest。
@@ -1114,13 +1159,12 @@ func TestBackendCDImageTagAndDigest(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Fail on an unchanged backend version
-// TestBackendCDFailsWhenReleaseTagExists 確認版號對應的 tag (呼叫端傳入的前綴 backend-v 加版號) 已存在時，
-// build job 在建置前就失敗 (Python 的 on_tag_exists 是 fail)：這時 deploy 與 release 都不會執行 (deploy 依賴 build)，
-// 所以不會推送映像、不會更新 stack，也不會重複發版。
+// TestBackendDeployWorkflowFailsWhenReleaseTagExistsInFailMode 確認共用的部署 workflow 在 on_tag_exists 是 fail 時，版號對應的 tag (呼叫端傳入的前綴加版號) 已存在就失敗：
+// build job 在建置前就失敗，這時 deploy 與 release 都不會執行 (deploy 依賴 build)，所以不會推送映像、不會更新 stack，也不會重複發版。
+// fail 是共用 workflow 保留的合法輸入；目前兩個呼叫端都傳 skip (見 TestBackendCDSkipsPublishedVersion 與 TestBackendGoCDSkipsPublishedVersion)，這個測試守住 fail 模式的行為。
 // 版號步驟先檢查 tag、再比對 main 的版號 (先後由 TestBackendGoCDComparesVersionWithMain 固定)，所以 tag 已存在時直接失敗、不再比對版號；
 // fail 模式下兩項檢查不論先後都會失敗，差別只在錯誤訊息，沒有保護因此變少 (版號比對的保護由 TestBackendCDRejectsVersionNotDeclaredOnMain 檢查)。
-func TestBackendCDFailsWhenReleaseTagExists(t *testing.T) {
+func TestBackendDeployWorkflowFailsWhenReleaseTagExistsInFailMode(t *testing.T) {
 	workflow, steps := loadBackendCD(t)
 
 	version := mustStepByID(t, steps["build"], "build", "version")
@@ -1132,9 +1176,6 @@ func TestBackendCDFailsWhenReleaseTagExists(t *testing.T) {
 	}
 	if version.Env["ON_TAG_EXISTS"] != "${{ inputs.on_tag_exists }}" {
 		t.Errorf("版號步驟的 ON_TAG_EXISTS 必須取自輸入 on_tag_exists，實際是 %q", version.Env["ON_TAG_EXISTS"])
-	}
-	if got := backendCallerInputs(t)["on_tag_exists"]; got != "fail" {
-		t.Errorf("Backend CD 傳入的 on_tag_exists 必須是 fail (tag 已存在時失敗，不是略過)，實際是 %q", got)
 	}
 	fetchIndex := commandIndex(version.Run, "git", "fetch", "--tags")
 	checkIndex := commandIndex(version.Run, "git", "rev-parse", "--verify")
@@ -1191,7 +1232,9 @@ func TestBackendCDFailsWhenReleaseTagExists(t *testing.T) {
 	}
 }
 
-// TestBackendCDReservesSkipForExistingTag 確認 reusable workflow 已預留「版號已發布時略過」的做法 (之後的 Backend Go CD 使用，Backend CD 用的是 fail)：
+// spectra-scenario: delivery-pipelines / Skip an unchanged backend version
+// spectra-scenario: delivery-pipelines / Merge a contract-only change without a version bump
+// TestBackendCDReservesSkipForExistingTag 確認 reusable workflow 的「版號已發布時略過」做法 (Backend CD 與 Backend Go CD 都使用)：
 // on_tag_exists 是 skip 而且 tag 已存在時，版號步驟輸出 skip=true (預設 false)，build job 把它轉成輸出；
 // 建置、儲存與上傳映像的步驟只在 skip 不是 true 時執行，輸出略過說明的步驟只在 skip 是 true 時執行 (說明以 ::notice:: 輸出，
 // 並以 git rev-list --count 註明自該 tag 以來指定的路徑有沒有變更)；
@@ -1330,7 +1373,7 @@ func requireVersionMismatchFails(t *testing.T, jobName string, guard stepView) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Do not deploy an outdated commit
+// spectra-scenario: delivery-pipelines / Do not deploy an outdated commit
 //
 // TestBackendCDRejectsVersionNotDeclaredOnMain 確認 build 與 deploy 兩個 job 都比對「這次要部署的版號」與「origin/main 目前宣告的版號」，
 // 不相等就失敗 (不推送映像、不更新 stack、不建立 tag)：CD run 的排隊順序取決於 Backend CI 跑完的先後而不是 commit 的先後，
@@ -1338,7 +1381,7 @@ func requireVersionMismatchFails(t *testing.T, jobName string, guard stepView) {
 // 版號檔的路徑與讀取方式來自呼叫端傳入的輸入：
 // build 的比對在建置映像之前，讀 main 的版號與讀這次 commit 的版號用同一個函式 (pyproject 以 python3 tomllib 解析 [project].version，plain-text 讀第一行)；
 // build 的比對排在 tag 的判斷之後，只在沒有略過 (要部署) 時執行：tag 已存在而且 on_tag_exists 是 skip 時略過，不會部署任何東西，所以不比對
-// (這個順序由 TestBackendGoCDComparesVersionWithMain 與 TestBackendGoCDSkipsPublishedVersion 檢查；fail 模式 (Python) 下 tag 已存在時失敗，由 TestBackendCDFailsWhenReleaseTagExists 檢查)；
+// (這個順序由 TestBackendGoCDComparesVersionWithMain 與 TestBackendGoCDSkipsPublishedVersion 檢查，兩個呼叫端共用同一個版號步驟；fail 模式下 tag 已存在時失敗，由 TestBackendDeployWorkflowFailsWhenReleaseTagExistsInFailMode 檢查)；
 // deploy 的比對重新 fetch main，並且排在取得 AWS 憑證之前 (縮小 build 與部署之間 main 又前進的時間窗，失敗時不推送映像也不更新 stack)，
 // 而且不執行任何語言環境 (pyproject 以 sed 只讀 [project] 區段，plain-text 讀第一行)。
 func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
@@ -1577,7 +1620,7 @@ func TestDeploySedVersions(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Release a new backend version
+// spectra-scenario: delivery-pipelines / Release a new backend version
 // TestBackendCDUpdatesProductionStacksInOrder 確認依序更新兩個正式 stack：
 // 呼叫端依序傳入 prod-photo-resources 與 prod-api-gateway 與各自的正式參數檔 (環境是 prod)，只有 photo-resources 接收 PythonImageUri；
 // reusable workflow 的 deploy job 以一個步驟逐行讀取 stacks 輸入，對每個 stack 以 aws cloudformation deploy 更新：
@@ -1707,8 +1750,8 @@ func TestBackendCDParameterFilesMatchTemplates(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Release a new backend version
-// spectra-scenario: infrastructure-environments / Do not release after a failed stack update
+// spectra-scenario: delivery-pipelines / Release a new backend version
+// spectra-scenario: delivery-pipelines / Do not release after a failed stack update
 // TestBackendCDReleasesOnlyAfterDeploy 確認 release job 只在 deploy 成功後才執行，
 // 而且 tag 與 Release 只由 release job 在已部署的 commit 上建立 (沿用本地 action 並傳對輸入，標題是「<呼叫端傳入的元件名稱> v<版號>」)：
 // deploy 的任何步驟失敗都會讓 workflow 失敗 (沒有 continue-on-error 或 || true)，所以不會建立 tag 與 Release。
@@ -1781,7 +1824,7 @@ func TestBackendCDReleasesOnlyAfterDeploy(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Release a new backend version
+// spectra-scenario: delivery-pipelines / Release a new backend version
 // TestBackendCDReleaseNotesCoverDeployedPaths 確認 Release Notes 的 commit 範圍涵蓋這次部署會帶動的所有路徑：
 // reusable workflow 以 git log 把呼叫端傳入的路徑 (release_notes_paths，逐行放進陣列) 當範圍，上一個 tag 只在呼叫端傳入的 tag 前綴之中找；
 // 呼叫端傳入後端程式、兩份共用模板與它們的四個參數檔，這些路徑都真的存在，而且不含 AI 解析器模板。
@@ -1844,7 +1887,7 @@ func TestBackendCDReleaseNotesCoverDeployedPaths(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Release a new backend version / Function settings come from the template
+// spectra-scenario: delivery-pipelines / Release a new backend version / Function settings come from the template
 // TestBackendCDChangesNoFunctionSettings 確認 workflow 沒有任何 Lambda 或 IAM 指令：
 // 函式的記憶體、逾時與環境變數、執行角色的政策都來自模板，不由 workflow 另外修改。
 // workflow 裡唯一的 aws 指令只有 cloudformation deploy 與 ecr describe-images。
@@ -1880,7 +1923,7 @@ func TestBackendCDChangesNoFunctionSettings(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Leave the Python production stacks untouched by AI parser template changes
+// spectra-scenario: delivery-pipelines / Leave the Python production stacks untouched by AI parser template changes
 // spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
 // TestBackendCDDoesNotDeployAiParser 確認 Backend CD 沒有任何地方使用 AI 解析器模板 (infra/ai-parser.yaml)：
 // 呼叫端與 reusable workflow 的任何文字都不含 ai-parser，

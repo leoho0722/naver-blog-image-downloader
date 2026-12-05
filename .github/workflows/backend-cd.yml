@@ -90,8 +90,16 @@ jobs:
         infra/params/prod-api-gateway.json
         infra/params/test-photo-resources.json
         infra/params/test-api-gateway.json
-      # 版號對應的 tag 已存在時失敗：要求先 bump apps/backend/pyproject.toml 的版號
-      on_tag_exists: fail
+      # 版號對應的 tag 已存在時略過（不是失敗），只改程式、模板、參數檔、CI 檔或一致性檢查而沒有 bump 版號的合併不會被擋下，也不會部署。
+      on_tag_exists: skip
+      # 略過時，notice 會逐一註明自該 tag 以來這五個路徑各自有沒有變更（Backend CD 實際部署的內容：後端程式、兩份共用模板、兩個正式參數檔），
+      # 有變更代表要 bump 版號才會部署。刻意不列 release_notes_paths 裡的兩個測試環境參數檔，因為它們由 Deploy Test 或本機部署套用，bump 後端版號也不會部署它們。
+      skip_notice_paths: |
+        apps/backend
+        infra/photo-resources.yaml
+        infra/api-gateway.yaml
+        infra/params/prod-photo-resources.json
+        infra/params/prod-api-gateway.json
     # secret 以指名的方式傳入五個，不使用 inherit：帳號 ID（AWS_ACCOUNT_ID）與 release 撰寫 Release Notes 用的四個金鑰
     # （LKAI_*：三個 API 金鑰與 Codex 的 access token），
     # 每個都是同名的運算式。依 GitHub 文件（Reuse workflows 的 environment secret 一節），呼叫端仍須傳入 secret，

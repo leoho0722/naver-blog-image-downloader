@@ -56,7 +56,7 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 | 元件       | version 檔案                  | Tag 格式                | 未 bump 時的 CD 行為 |
 |------------|-------------------------------|-------------------------|----------------------|
-| backend    | `apps/backend/pyproject.toml` | `backend-v<version>`    | Fail                 |
+| backend    | `apps/backend/pyproject.toml` | `backend-v<version>`    | Skip（notice）         |
 | backend-go | `apps/backend-go/VERSION`     | `backend-go-v<version>` | Skip（notice）         |
 | web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice）         |
 

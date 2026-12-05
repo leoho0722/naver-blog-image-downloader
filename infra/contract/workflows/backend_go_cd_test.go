@@ -289,7 +289,7 @@ func TestBackendGoVersionFile(t *testing.T) {
 // tag 已存在而略過時不會部署任何東西，所以不比對版號 (先比對會讓沒有 bump 版號的 commit 在 main 剛好有人 bump 時白白失敗，
 // 而且看不到略過的 notice)；沒有略過 (要部署) 時比對仍然在任何建置、推送之前，版號不等於 main 宣告的版號時失敗。
 // (比對只在沒有略過時執行的結構，由 TestBackendGoCDSkipsPublishedVersion 檢查；fail 模式下 tag 已存在時失敗，
-// 由 TestBackendCDFailsWhenReleaseTagExists 檢查，兩項檢查的先後不影響 fail 模式的結果。)
+// 由 TestBackendDeployWorkflowFailsWhenReleaseTagExistsInFailMode 檢查，兩項檢查的先後不影響 fail 模式的結果。)
 func TestBackendGoCDComparesVersionWithMain(t *testing.T) {
 	inputs := backendGoCallerInputs(t)
 	if inputs["version_format"] != backendGoVersionFormat || inputs["version_file"] != backendGoVersionFile {
