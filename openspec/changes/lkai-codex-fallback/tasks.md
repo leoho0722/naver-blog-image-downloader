@@ -23,7 +23,7 @@
 
 ## 5. 驗收
 
-- [ ] 5.1 [after: 1.1, 3.3, 3.4, 3.5, 3.6, 3.7, 4.1] PR 驗收：PR #56 的 PR AI Review 實際改用 Codex 完成審查。Anthropic 額度已恢復，PR 一開始的 run 不會走到 fallback，所以推一個暫時的 commit 讓主要模型失敗：把 `.github/lkai.json` 的 `review.model` 暫時改成不存在的 `claude-opus-5-5-fallback-test`，並在 `fallback.models` 加上它對應 `gpt-6.2-astra`；verification：這個 commit 觸發的 PR AI Review log 有「主要供應商失敗，改用 fallback（codex / gpt-6.2-astra）」的 warning，發布的 review 標題是 `codex / gpt-6.2-astra`；確認後推一個 commit 把 `.github/lkai.json` 還原（`git diff` 確認和暫時 commit 之前相同），還原後的 run 由 Anthropic 完成、其餘檢查通過或略過；把兩個 run id、標題與 warning 記在下方變更紀錄。若 Codex 端點被擋或模型不可用，仍要還原 `.github/lkai.json`，記錄 lkai 的錯誤訊息並回報，不標記完成。
+- [x] 5.1 [after: 1.1, 3.3, 3.4, 3.5, 3.6, 3.7, 4.1] PR 驗收：PR #56 的 PR AI Review 實際改用 Codex 完成審查。Anthropic 額度已恢復，PR 一開始的 run 不會走到 fallback，所以推一個暫時的 commit 讓主要模型失敗：把 `.github/lkai.json` 的 `review.model` 暫時改成不存在的 `claude-opus-5-5-fallback-test`，並在 `fallback.models` 加上它對應 `gpt-6.2-astra`；verification：這個 commit 觸發的 PR AI Review log 有「主要供應商失敗，改用 fallback（codex / gpt-6.2-astra）」的 warning，發布的 review 標題是 `codex / gpt-6.2-astra`；確認後推一個 commit 把 `.github/lkai.json` 還原（`git diff` 確認和暫時 commit 之前相同），還原後的 run 由 Anthropic 完成、其餘檢查通過或略過；把兩個 run id、標題與 warning 記在下方變更紀錄。若 Codex 端點被擋或模型不可用，仍要還原 `.github/lkai.json`，記錄 lkai 的錯誤訊息並回報，不標記完成。
 
 ## 變更紀錄
 
@@ -45,3 +45,7 @@
   - 3.6：`pr-ai-review.yml` 的 `timeout-minutes` 由 60 改為 90，註解說明估算；`actionlint` 只剩 main 上既有的 `deploy-pages.yml` SC2336。
 - 2026-12-05 ingest（5.1 暫時 commit 的 Codex 審查）：暫時 commit ade9435 觸發的 PR AI Review（run 47524313160）改用 `codex / gpt-6.2-astra` 完成審查，提出三項意見：🔴「合併前須還原刻意失敗的審查模型」已由還原 commit 7742cd7 處理；🔴「不要把個人 Codex 登入憑證交給 PR 可修改的程式碼」屬於 design「在公開 repo 使用 Codex access token（使用者已接受風險）」已接受的風險，交由使用者決定；🟡「`default` 為 `null` 或 `false` 時被當成沒寫」是 2.1 的缺陷，新增補償任務 3.7，5.1 改為等 3.7 完成後以最後一次 run 驗收。
 - 已執行的驗證（2026-12-05，3.7）：修改前的 script 對 `"default": null`、`"default": false`（`review` 自己寫齊欄位）以退出碼 0 解析成功，修改後以退出碼 1 失敗並說明 default 必須是物件；`node --test .github/scripts/resolve-lkai-config.test.mjs` 與 `LKAI_TEST_BASH=/bin/bash` 版本各 67 個測試通過；`shellcheck -x` 通過；repo 設定的 `review`、`default` 仍分別解析出 `gpt-6.2-astra`、`gpt-6.2-sol`；兩層 node 測試共 242 個通過。根目錄 README 與 design 中「GitHub runner 呼叫 Codex 會不會被擋還沒驗證」的敘述，依 run 47524313160 的結果更新。
+- 5.1 驗收結果（2026-12-05）：
+  - 暫時 commit ade9435 觸發的 PR AI Review（run 47524313160，成功）：Setup lkai 顯示模型 `claude-opus-5-5-fallback-test`、fallback `codex / gpt-6.2-astra`；第 1 段的 Anthropic 請求回「無法處理這個請求」（Details: model: claude-opus-5-5-fallback-test），接著是「主要供應商 anthropic / claude-opus-5-5-fallback-test 失敗（退出碼 1），改用 fallback codex / gpt-6.2-astra 重送」與 warning「第 1 段：主要供應商失敗，改用 fallback（codex / gpt-6.2-astra）」；發布的 review 標題是 `codex / gpt-6.2-astra`。同一個 commit 的 GitHub Scripts Test（run 47524313167）失敗，原因是讀 repo 實際設定的測試預期 `claude-opus-5-5`，屬預期結果。
+  - 還原 commit 7742cd7：`git diff --quiet d2daec8 -- .github/lkai.json` 確認和暫時 commit 之前相同；PR AI Review（run 47524623113）標題是 `anthropic / claude-opus-5-5`，GitHub Scripts Test、Infra CI、Backend Go CI 都通過。
+  - 3.7 之後的最後一次 run（commit 7004bcf）：PR AI Review（run 47525059352）由 `anthropic / claude-opus-5-5` 作答、第 1 段退出碼 0、沒有改用 fallback；GitHub Scripts Test（47525059345）、Infra CI（47525059368）、Backend Go CI（47525059349）都通過。
