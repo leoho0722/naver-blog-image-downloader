@@ -1,11 +1,15 @@
-"""資料模型定義：任務狀態列舉與下載結果資料類別"""
+"""資料模型定義：任務狀態列舉與下載結果資料類別
+
+狀態與操作類型都繼承 StrEnum：放進 JSON、f-string 或 log 時輸出的是值本身（例如 completed），
+而不是 JobStatus.COMPLETED，和字串比較的結果也和一般字串相同。
+"""
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class JobStatus(str, Enum):
+class JobStatus(StrEnum):
     """非同步任務狀態
 
     Attributes:
@@ -19,7 +23,7 @@ class JobStatus(str, Enum):
     FAILED = "failed"
 
 
-class PhotoAction(str, Enum):
+class PhotoAction(StrEnum):
     """照片 API 的操作類型
 
     Attributes:
@@ -35,7 +39,7 @@ class PhotoAction(str, Enum):
     PACKAGE_STATUS = "package_status"
 
 
-class PackageStatus(str, Enum):
+class PackageStatus(StrEnum):
     """圖片打包任務狀態
 
     Attributes:

@@ -38,60 +38,147 @@ on:
       - '.github/workflows/backend-ci.yml'
   workflow_dispatch:
 
-# 預設只給讀取權限；需要推送自動修正 commit 的 lint job 在 job 層級單獨提高
+# 預設只給讀取權限；需要推送自動修正 commit 的 lint-autofix job 在 job 層級單獨提高
 permissions:
   contents: read
+
+# 同一個 PR 有新的推送時，取消還在執行的舊 run：PR 只需要最新 commit 的結果，
+# 也避免舊 run 的自動修正 job 推送時撞上新的 commit 而被拒絕。
+# 只有 pull_request 以 PR 編號放進共用的 group；push 與手動執行以 run_id 各自放進獨立的 group，不會被取消或取代：
+# Backend CD 只接在成功的 Backend CI 之後，main 上的 run 被取消會讓那個 commit 不部署（寫法比照 backend-cd.yml）。
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request'
+    && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)
+    || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: true
 
 jobs:
   lint:
     name: Lint & Format Check
     runs-on: ubuntu-latest
-    # 自動修正格式後要 git push 回 PR 分支，所以這個 job 需要寫入權限
+    timeout-minutes: 10
+    # 只檢查，不需要寫入權限；可寫入的是 lint-autofix job
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/backend
+    # 把 Ruff 檢查是否有問題交給 lint-autofix job 決定要不要自動修正
+    outputs:
+      issues_found: ${{ steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          # 檢查 PR 分支最新的 commit，也就是 lint-autofix 會修改的版本；push 與手動執行時是觸發的 commit。
+          # fork 的 PR 也適用：本 repo 會保留每個 PR 的 head commit（refs/pull/<編號>/head），不必從 fork 取得；
+          # 不用 head_ref，因為它會在本 repo 找同名分支，而 fork 的分支不在本 repo
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # 不把 token 存進 .git/config，安裝與檢查過程讀不到任何憑證
+          persist-credentials: false
+
+      # uv 的版本取自 apps/backend/pyproject.toml 的 required-version，Python 版本取自 apps/backend/.python-version；
+      # 這裡不另外指定，讓本機與 CI 使用同一組版本
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          working-directory: apps/backend
+
+      # 只安裝 dev 群組的 ruff，版本與雜湊由 uv.lock 鎖定；--locked 讓 uv.lock 過期時直接失敗
+      - name: Install Ruff
+        run: uv sync --locked --only-dev
+
+      # 檢查有問題時先不讓整個 job 失敗；是否失敗改由 job output 與最後一步決定
+      - name: Ruff lint check
+        id: lint_check
+        run: uv run --no-sync ruff check .
+        continue-on-error: true
+
+      - name: Ruff format check
+        id: format_check
+        run: uv run --no-sync ruff format --check .
+        continue-on-error: true
+
+      # 不會自動修正的情況有問題就失敗：PR 以外（push 與手動執行的 workflow_dispatch 都沒有自動修正，
+      # 若只看 push，手動執行時的問題會被悄悄放過），以及來自 fork 的 PR（修正推不回 fork）。Backend Go CI 也是同樣寫法
+      - name: Fail if Ruff issues cannot be auto-fixed
+        if: >-
+          (steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure') &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
+        run: |
+          echo "::error::這次不會自動修正（不是 PR 觸發，或 PR 來自 fork），但有程式碼未通過 Ruff 檢查，請在 apps/backend 修正後重新提交"
+          exit 1
+
+  lint-autofix:
+    name: Auto-fix Ruff (PR only)
+    needs: lint
+    # 只有來自本 repo 的 PR、且 Ruff 檢查有問題時才執行；fork 的 PR 拿到的是唯讀 token，修正推不回 fork，改由 lint job 直接失敗。
+    # 沒有問題時這個 job 會被略過
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.lint.outputs.issues_found == 'true'
+    # 和 Backend Go CI 的 format-autofix 共用同一個 group（名稱不含 workflow，兩個 workflow 必須完全相同），兩個修正 job 排隊執行：
+    # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
+    # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）
+    concurrency:
+      group: autofix-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 唯一可寫入的 job：只有它需要把修正 commit 推回 PR 分支
     permissions:
       contents: write
     defaults:
       run:
         working-directory: apps/backend
     steps:
+      # 這裡不設 persist-credentials: false，因為要用保留下來的憑證把修正 commit 推回 PR 分支
       - name: Checkout code
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
+          ref: ${{ github.head_ref }}
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      # uv 與 Python 的版本來源和 lint job 相同；可寫入的 job 不還原快取，避免快取內容影響會推回 repo 的修正，所以關掉快取
+      # 以 commit SHA 固定第三方 action：這個 job 可寫入，checkout 保留了推送用的 token，tag 可以被移動，SHA 不會；升級時三處一起改，行尾註解寫對應的版本
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.12"
+          working-directory: apps/backend
+          enable-cache: false
 
+      # 只安裝 dev 群組的 ruff，版本與雜湊由 uv.lock 鎖定；ruff 以預先編譯的 wheel 安裝，不會執行任何套件的建置腳本
       - name: Install Ruff
-        run: pip install ruff
+        run: uv sync --locked --only-dev
 
-      - name: Ruff lint check
-        id: lint_check
-        run: ruff check .
-        continue-on-error: true
-
-      - name: Ruff format check
-        id: format_check
-        run: ruff format --check .
-        continue-on-error: true
-
-      - name: Auto-fix lint & formatting (PR only)
-        if: github.event_name == 'pull_request' && (steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure')
+      # --exit-zero：有修不掉的問題時也繼續執行 ruff format，修不掉的問題交給下一步的檢查一次列出。
+      # 不帶 --unsafe-fixes：不安全的修正可能改變程式行為，沒有人審查時不自動推回。
+      - name: Auto-fix with Ruff
         run: |
-          ruff check . --fix --unsafe-fixes
-          ruff format .
+          uv run --no-sync ruff check . --fix --exit-zero
+          uv run --no-sync ruff format .
+
+      # 推回之前先檢查：以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 反而沒有任何檢查。
+      # 兩項檢查都會執行，任一項有問題就讓 job 失敗；失敗時下一步不會執行，不會推回任何 commit，修不掉的問題由人在本機處理
+      - name: Verify no remaining Ruff issues
+        run: |
+          status=0
+          uv run --no-sync ruff check . || status=1
+          uv run --no-sync ruff format --check . || status=1
+          if [ "$status" -ne 0 ]; then
+            echo "::error::自動修正後仍有 Ruff 修不掉的問題，這次不推回任何修正；請在本機的 apps/backend 執行 uv run ruff check --fix . 與 uv run ruff format .，處理剩下的問題後再推送"
+            exit 1
+          fi
+
+      # 檢查通過才推回；git add 只加入 apps/backend 底下的變更，沒有變更就不 commit
+      - name: Commit and push fixes
+        run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add -A -- .
           git diff --cached --quiet || git commit -m "style: 自動修正程式碼風格 (Ruff)"
           git push
-
-      - name: Fail if unformatted on main
-        if: github.event_name == 'push' && (steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure')
-        run: |
-          echo "::error::main 上有未通過 Ruff 檢查的程式碼；PR CI 應該已 auto-commit 修正，代表流程被繞過"
-          exit 1
 
   test:
     name: Python Unit Tests
@@ -109,18 +196,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      # uv 的版本取自 apps/backend/pyproject.toml 的 required-version，Python 版本取自 apps/backend/.python-version；
+      # 這裡不另外指定，讓本機與 CI 使用同一組版本
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: apps/backend/requirements.txt
+          working-directory: apps/backend
 
+      # 安裝 uv.lock 鎖定的正式依賴與 dev 群組；--locked 讓 uv.lock 過期時直接失敗
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: uv sync --locked
 
       - name: Run unit tests
-        run: PYTHONPATH=src python -m unittest discover -s tests
+        run: PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests
 
   # 兩份共用模板會由 Backend CD 部署到正式環境，在這裡先做模板檢查，作為部署前的關卡
   templates:
@@ -158,3 +246,33 @@ jobs:
       - name: Run shared template contract tests
         working-directory: infra/contract
         run: go test -race ./shared
+
+  # 只建置 Python 映像、不推送：Dockerfile 或依賴（uv.lock）出錯時在 PR 階段就會發現，不必等到合併後 Backend CD 才知道。
+  # 關閉 provenance／SBOM 與指定 linux/amd64 的旗標和 Backend CD 的共用部署 workflow（deploy-backend-component.yml）相同
+  # （CD 另外加的 --no-cache 在這裡不需要：CI 的 runner 每次都是全新的，本來就沒有建置快取）；
+  # 這個 job 沒有任何 AWS 權限，不登入、不推送、也不把映像存成檔案。
+  image:
+    # 顯示名稱和 Backend Go CI 的 image job 不同，之後設成分支保護的必要檢查時才分得開
+    name: Build Python Image (no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # 只讀取 repo 內容來建置映像，不需要寫入權限
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          # 不把 token 存進 .git/config，建置過程讀不到任何憑證
+          persist-credentials: false
+
+      # Lambda 只接受單一映像，新版 Docker（BuildKit）預設附加的 provenance／SBOM 會產出 manifest list，
+      # 所以和 CD 一樣關掉兩者，並指定 linux/amd64，建出和正式部署相同形式的映像
+      - name: Build Python image
+        run: |
+          docker build \
+            --provenance=false \
+            --sbom=false \
+            --platform linux/amd64 \
+            -f apps/backend/Dockerfile \
+            apps/backend

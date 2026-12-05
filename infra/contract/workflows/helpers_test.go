@@ -14,6 +14,9 @@ import (
 
 // 這個檔案放各 workflow 測試共用的輔助函式，命名不帶特定 workflow，
 // Backend CI／CD、Backend Go CI、Infra CI、Deploy Test 與 Web CD 的測試檔都從這裡取用。
+// CI workflow 的結構看守規則 (誰能寫入、checkout 與 uv、自動修正、第三方 action 固定、映像建置)
+// 依主題拆到同資料夾的 *_rules_test.go，這裡只留被多個主題共用的解析、讀取與遮蔽函式，
+// 以及 CD／部署 workflow 測試用的輔助函式。
 
 // headSHAExpression 是 workflow_run 觸發時「Backend CI 或 Web CI 驗證過的那個 commit」的運算式。
 const headSHAExpression = "${{ github.event.workflow_run.head_sha }}"
@@ -567,6 +570,24 @@ func requireDockerAllowlist(t *testing.T, jobName string, steps []stepView) {
 	if total == 0 {
 		t.Errorf("job %s 沒有任何 docker 指令：它必須以 docker load 載入映像，掃描範圍不對的話，白名單檢查等於沒有做", jobName)
 	}
+}
+
+// 以下是「CI workflow 的結構看守」共用的輔助函式：誰能寫入、checkout 是否保存憑證、uv sync 是否鎖定、映像是否只建置不推送。
+// 判斷的部分都寫成不需要 *testing.T 的純函式 (回傳問題清單，空清單代表通過)，方便用 table-driven 測試涵蓋通過與不通過的例子；
+// 名稱以 require 開頭的函式負責載入 workflow 並把問題轉成測試失敗。命名不帶特定 workflow，Backend CI 與 Backend Go CI 共用。
+
+// contentsReadOnly 是 permissions 只有 contents: read 的設定，唯讀的 job 必須剛好是這一組。
+var contentsReadOnly = map[string]string{"contents": "read"}
+
+// contentsWriteOnly 是 permissions 只有 contents: write 的設定，可寫入的 job (推送自動修正 commit) 必須剛好是這一組。
+var contentsWriteOnly = map[string]string{"contents": "write"}
+
+// programName 回傳指令第一個詞的程式名稱：含路徑的寫法 (.venv/bin/ruff) 只留最後一段 (ruff)。
+func programName(token string) string {
+	if slash := strings.LastIndex(token, "/"); slash >= 0 {
+		return token[slash+1:]
+	}
+	return token
 }
 
 // githubOutputProblems 檢查 run 裡每一處寫入步驟輸出的地方，回傳「出現 GITHUB_OUTPUT (或已棄用的 ::set-output) 的行數」，
@@ -1155,6 +1176,31 @@ func TestDockerCommandsOutsideAllowlist(t *testing.T) {
 	if total != 4 || len(violations) != 0 {
 		t.Errorf("deploy job 實際會用到的四種 docker 指令都必須通過白名單：看到 %d 個指令，不在白名單內的有 %q", total, violations)
 	}
+}
+
+// expectProblem 確認一組問題清單符合預期：wantProblem 是空字串時，清單必須是空的 (全部通過)；
+// 否則清單裡至少要有一項含有 wantProblem 這段文字。name 是案例名稱，只用在失敗訊息。
+func expectProblem(t *testing.T, name string, problems []string, wantProblem string) {
+	t.Helper()
+	if wantProblem == "" {
+		if len(problems) != 0 {
+			t.Errorf("案例「%s」：預期全部通過，實際的問題是 %q", name, problems)
+		}
+		return
+	}
+	if !slices.ContainsFunc(problems, func(problem string) bool { return strings.Contains(problem, wantProblem) }) {
+		t.Errorf("案例「%s」：預期有含「%s」的問題，實際的問題是 %q", name, wantProblem, problems)
+	}
+}
+
+// stepProblemCase 是 TestPushAfterVerificationProblems 與 TestUnsafeFixesProblems 的一組步驟與預期結果。
+type stepProblemCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// steps 是自動修正 job 的步驟。
+	steps []stepView
+	// wantProblem 是預期的問題裡必須含有的文字；空字串表示預期通過。
+	wantProblem string
 }
 
 // redactCase 是 TestRedactDigits 的一組原文與遮蔽後的預期結果。

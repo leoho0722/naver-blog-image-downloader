@@ -275,9 +275,9 @@ aws sts get-caller-identity
 
 | workflow | 何時執行 | 做什麼 | AWS 權限 |
 | --- | --- | --- | --- |
-| Backend CI（`backend-ci.yml`） | `pull_request`：`apps/backend/**`、兩份共用模板、四個共用參數檔（含測試環境）、`infra/contract/shared/**` 或根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）變動。`push` 到 `main`：只有 `apps/backend/**`、兩份共用模板、兩個正式參數檔或 workflow 本身變動 | Ruff、Python 單元測試、共用模板的 `cfn-lint` 與 `infra/contract` 的 `shared` 子套件 | 無 |
+| Backend CI（`backend-ci.yml`） | `pull_request`：`apps/backend/**`、兩份共用模板、四個共用參數檔（含測試環境）、`infra/contract/shared/**` 或根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）變動。`push` 到 `main`：只有 `apps/backend/**`、兩份共用模板、兩個正式參數檔或 workflow 本身變動 | Ruff 檢查（唯讀；來自本 repo 的 PR 上有問題時由唯一可寫入的 `lint-autofix` job 套用安全修正，再檢查通過才推回、修不掉就不推回並失敗，push、手動執行與 fork 的 PR 有問題直接失敗；和 Backend Go CI 的修正 job 排隊執行，兩邊同時有問題時不會互相讓推送被拒）、以 uv 安裝 `uv.lock` 鎖定的依賴後執行 Python 單元測試、共用模板的 `cfn-lint` 與 `infra/contract` 的 `shared` 子套件，以及只建置、不推送的 Python 映像（`image`）；同一個 PR 有新的推送時取消舊的 run | 無 |
 | Backend CD（`backend-cd.yml`） | Backend CI 成功後（`workflow_run`） | 呼叫可重複使用的 workflow：版號檢查（要部署的版號必須是 `main` 目前宣告的版號）、建置 Python 映像、部署兩個正式 stack、建立 `backend-v<version>` tag 與 Release | 只有 `deploy` job 有 |
-| Backend Go CI（`backend-go-ci.yml`） | `apps/backend-go/**`（含版號檔 `VERSION`）、共用 fixtures、`infra/ai-parser.yaml`、兩份共用模板、AI 解析器參數檔（測試與正式）或 `infra/contract/**` 變動 | Go 格式、`go vet`、測試，以及 `infra/contract` 的 `aiparser` 子套件 | 無 |
+| Backend Go CI（`backend-go-ci.yml`） | `apps/backend-go/**`（含版號檔 `VERSION`）、共用 fixtures、`infra/ai-parser.yaml`、兩份共用模板、AI 解析器參數檔（測試與正式）或 `infra/contract/**` 變動 | Go 格式（唯讀的 `format` job；來自本 repo 的 PR 上不符時由唯一可寫入的 `format-autofix` job 以 `gofmt -w` 修正、以 `gofmt -l` 確認沒有剩餘後才推回（順序和 Backend CI 的 `lint-autofix` 相同，確認失敗就不推回並失敗），不必等測試通過；push、手動執行與 fork 的 PR 不符直接失敗；和 Backend CI 的修正 job 排隊執行，兩邊同時有問題時不會互相讓推送被拒）、`go vet` 與測試（`test` job）、`infra/contract` 的 `aiparser` 子套件，以及只建置、不推送的 Go 映像（`image`）；同一個 PR 有新的推送時取消舊的 run | 無 |
 | Backend Go CD（`backend-go-cd.yml`） | Backend Go CI 成功後（`workflow_run`） | 呼叫同一個可重複使用的 workflow：版號檢查、建置 Go 映像、更新正式的 `prod-ai-parser`、建立 `backend-go-v<version>` tag 與 Release；版號已發布時略過並輸出 notice | 只有 `deploy` job 有 |
 | 可重複使用的部署 workflow（`deploy-backend-component.yml`） | 只能被 Backend CD 與 Backend Go CD 以 `workflow_call` 呼叫，不會被任何事件直接觸發 | `build`、`deploy`、`release` 三個 job 的全部步驟；元件的設定（版號檔、tag 前綴、Dockerfile、repository、stack 清單等）都由呼叫端以輸入傳入 | 只有 `deploy` job 有 |
 | Infra CI（`infra-ci.yml`） | `infra/**` 或 `.github/workflows/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、`infra/contract` 的 `gofmt` 與 `go vet`，以及整個 `infra/contract` 模組（根套件與 `shared`、`aiparser`、`account`、`workflows` 所有子套件）的 `go test -race ./...`（只檢查、不部署） | 無 |
@@ -285,6 +285,10 @@ aws sts get-caller-identity
 | Web CD（`web-cd.yml`） | Web CI 成功後（`workflow_run`） | 版號檢查、建立 tag 與 Release（不部署） | 無 |
 
 沒有任何 CD 以 `workflow_run` 監聽 Infra CI，所以它的結果不會觸發部署。
+
+**目前不建議把這幾個 CI 的 job 設成必要檢查**：Backend CI、Backend Go CI、Web CI 與 Infra CI 都有 paths 過濾。GitHub 只有在 job 被 job 層級的 `if` 略過時才把它當成成功（顯示為 skipped）；整個 workflow 因 paths 過濾沒有觸發時，它的檢查會一直停在 Pending，要求這些檢查通過的 PR 無法合併，例如把 Backend CI 的 job 設成必要檢查後，只改 Web 的 PR 就會一直等不到結果。之後改成不受 paths 過濾影響的設計（另開 change 處理）時再設必要檢查，屆時兩個修正 job 也要計入：來自本 repo 的 PR 上，Ruff 或 gofmt 的問題不會讓檢查 job 失敗，Backend CI 的 `Lint & Format Check`（`lint`）與 Backend Go CI 的 `Format Check`（`format`）這時維持通過，改由修正 job 套用修正；修不掉的時候，只有修正 job（`Auto-fix Ruff (PR only)`、`Auto-fix gofmt (PR only)`）失敗，只把檢查 job 列為必要檢查的話，修不掉的問題仍可能被合併。修正 job 沒有要修的東西時顯示為略過（skipped），GitHub 把略過的 job 當成成功，不會擋住合併。`push` 到 `main`、手動執行與 fork 的 PR 不會自動修正，有問題時檢查 job 本身就失敗。
+
+**修正推回的 commit 不會觸發 CI**：兩個修正 job 以 `GITHUB_TOKEN` 推回修正，GitHub 不會為這種推送建立新的 workflow run，所以修正成功後，PR 最新的 commit 上沒有任何檢查結果。目前沒有設必要檢查，不影響合併；之後設了必要檢查時（不論有沒有計入修正 job），PR 會停在「等待檢查回報」，這時在本機以 `git pull` 取得修正後再推一個 commit，CI 就會在新的 commit 上重新執行；沒有其他要改的東西時，可以推一個空的 commit（`git commit --allow-empty -m "ci: 重新執行檢查"`）。修不掉問題的時候修正 job 不會推回，失敗結果留在 PR 最新的 commit 上，不受這個限制影響。改用 GitHub App 的安裝 token 推送、讓推回的 commit 像一般推送一樣觸發 CI，由 change `02-push-autofix-with-app-token` 處理。
 
 **Backend CI 的 `push` 與 `pull_request` 觸發路徑刻意不同**：Backend CI 在 `main` 上成功後會接著觸發 Backend CD，而 CD 在版號沒有 bump 時一定失敗。所以 `push` 只保留會影響正式部署的檔案；測試環境的參數檔（`infra/params/test-*.json`）與 `infra/contract` 的一致性檢查（`shared` 子套件與根套件）只放在 `pull_request`，當作合併前的關卡，合併到 `main` 之後不會再觸發 Backend CI 與 Backend CD。`infra/ai-parser.yaml` 與它的參數檔則兩邊都不觸發（它們改由 Backend Go CI 觸發，由 Backend Go CD 部署）。`infra/contract/workflows` 的測試分別檢查兩個事件的路徑。
 
@@ -305,7 +309,7 @@ Backend CD 的檔案（`backend-cd.yml`）只剩觸發條件、來源條件、wo
 
 workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在呼叫端的 workflow 層級、不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。只有符合來源條件的 run（與下方三個 job 的 `if` 完全相同）才放進共用的 `backend-cd` group；不合格的 run（fork 從自己的 `main` 分支發的 PR、手動觸發的 Backend CI、`main` 上失敗的 Backend CI）同樣會觸發這個 workflow，三個 job 都會被略過，但 `concurrency` 在 job 的 `if` 判斷之前就生效，所以它們改以 `run_id` 各自放進獨立的 group（`backend-cd-skipped-<run_id>`），不會取代等待中的合法部署，外部人士開 fork PR 也無法藉此取消正式部署。可重複使用的 workflow 自己不設 `concurrency`，避免兩邊的 group 互相卡死。合格的 run 在同一個 group 裡同一時間只有一個執行中與一個等待中，較新的等待 run 會取代較舊的。**排隊順序取決於 Backend CI 跑完的先後，不是 commit 的先後**，所以被取代或排在後面的 run，部署的不一定是較新的 commit；因此 `build` 與 `deploy` 都會比對「這次要部署的版號」與「`main` 目前宣告的版號」，不相等就失敗，不會把正式環境換回較舊的版本（見下方失敗時的處理）。三個 job，權限逐層縮小：
 
-1. **build**（只有 `contents: read`，沒有任何 AWS 權限）：checkout `head_sha`（不保存憑證）；讀取 `apps/backend/pyproject.toml` 的版號，再以同樣的方式讀出 `origin/main` 上的版號，兩者不相等就失敗（不推送映像、不更新 stack）；`backend-v<version>` tag 已存在也失敗；建置映像（關閉 provenance 與 SBOM，Lambda 不接受 manifest list）並存成 artifact（保存 1 天）。映像裡的 pip 與 Playwright 安裝都在 Docker 建置容器內執行。
+1. **build**（只有 `contents: read`，沒有任何 AWS 權限）：checkout `head_sha`（不保存憑證）；讀取 `apps/backend/pyproject.toml` 的版號，再以同樣的方式讀出 `origin/main` 上的版號，兩者不相等就失敗（不推送映像、不更新 stack）；`backend-v<version>` tag 已存在也失敗；建置映像（關閉 provenance 與 SBOM，Lambda 不接受 manifest list）並存成 artifact（保存 1 天）。映像裡的依賴安裝（uv 依 `uv.lock` 安裝）都在 Docker 建置容器內執行。
 2. **deploy**（`environment: production`、`id-token: write`、`contents: read`，唯一能申請 OIDC token 的 job）：載入映像後、取得 AWS 憑證之前，重新取得 `origin/main` 再比對一次版號（縮小 `build` 到部署之間 `main` 又前進的時間窗；這個 job 不執行任何語言環境，所以改以 `sed` 讀 `[project]` 區段的 `version`），不相等就失敗，不推送映像也不更新任何 stack；接著以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR（同一個標籤已存在時沿用它的 digest，代表同一個 commit 重跑）；再以映像 digest、參數檔、`CAPABILITY_NAMED_IAM` 與正式執行角色，依序更新 `prod-photo-resources`、`prod-api-gateway`，兩次都帶 `--no-fail-on-empty-changeset`。**這個 job 不執行套件安裝，也不執行該 commit 的腳本**（checkout 只為了取得模板與參數檔）；其中的 `docker` 指令只允許 `load`、`image inspect`、`tag`、`push`（`login` 若出現也可以），不能執行或建立容器（`run`、`exec`、`create`、`compose`），由 `infra/contract/workflows` 的測試檢查。
 3. **release**（只有 `contents: write`）：兩個 stack 都成功才執行；在已部署的那個 commit 上建立 tag 與 Release，Release notes 涵蓋 `apps/backend`、兩份共用模板與四個參數檔的變動。
 
@@ -325,7 +329,7 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 
 | 設定 | Backend CD（Python） | Backend Go CD |
 | --- | --- | --- |
-| 版號檔 | `apps/backend/pyproject.toml` 的 `[project].version` | `apps/backend-go/VERSION`（純文字，第一行就是版號，第一個發布的版本是 `1.0.1`） |
+| 版號檔 | `apps/backend/pyproject.toml` 的 `[project].version`（`uv.lock` 也記錄同一個版號，以 `uv version --bump` 修改才會兩邊一起更新） | `apps/backend-go/VERSION`（純文字，第一行就是版號，第一個發布的版本是 `1.0.1`） |
 | tag 與 Release | `backend-v<version>`、標題「Backend v<version>」 | `backend-go-v<version>`、標題「Backend Go v<version>」 |
 | 映像 | `apps/backend/Dockerfile` → 正式 Python repository（`naver-blog-image-downloader-lambda`） | `apps/backend-go/Dockerfile` → 正式 Go repository（`prod-go-agent-photo-parser`） |
 | 映像標籤 | `<version>-<commit 前 12 碼>` | 相同 |
@@ -456,7 +460,7 @@ IMAGE_TAG="$(git rev-parse --short=12 HEAD)-manual-$(date -u +%Y%m%d%H%M%S)"
 
 aws ecr get-login-password | docker login --username AWS --password-stdin "$ECR_REGISTRY"
 
-# apps/backend/.dockerignore 只讓 Dockerfile、requirements.txt 與 src/ 進入 build context，
+# apps/backend/.dockerignore 只讓 Dockerfile、pyproject.toml、uv.lock 與 src/ 進入 build context，
 # 本機的 .env（可能還留著舊的 AWS 金鑰）不會被送進去，也就不可能被打包進映像
 docker build --platform linux/amd64 --provenance=false --sbom=false \
   -t "${ECR_REGISTRY}/${PYTHON_REPOSITORY}:${IMAGE_TAG}" \
@@ -904,7 +908,7 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 
 ### 標準回復
 
-部署成功但功能壞掉時：**revert 有問題的 commit，bump 版號的 patch（Python 是 `apps/backend/pyproject.toml`，Go 是 `apps/backend-go/VERSION`），經 PR 合併，由 Backend CD 或 Backend Go CD 正常部署。** 不要重跑舊的 run：tag 已存在，Backend CD 會失敗，Backend Go CD 則只會略過、什麼都不部署。
+部署成功但功能壞掉時：**revert 有問題的 commit，bump 版號的 patch（Python 在 `apps/backend` 執行 `uv version --bump patch`，它會一併更新 `pyproject.toml` 與 `uv.lock`；Go 是 `apps/backend-go/VERSION`），經 PR 合併，由 Backend CD 或 Backend Go CD 正常部署。** 不要重跑舊的 run：tag 已存在，Backend CD 會失敗，Backend Go CD 則只會略過、什麼都不部署。
 
 ### 緊急回復（Python）
 
@@ -1048,7 +1052,7 @@ API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都�
 立即止血只是暫時的。AI 路由沒有開關（見「模板與 stack 一覽」），要長期關閉 AI 解析就得改模板：
 
 1. 修改 `infra/api-gateway.yaml`：移除 AI 路由、整合與呼叫權限（`AiAgentRoute`、`AiAgentIntegration`、`AiAgentInvokePermission`），以及 stage 的 `DependsOn` 與 `RouteSettings` 裡對它的引用；必要時一併移除 Python 的 `AI_IMAGE_HOSTS`（`infra/photo-resources.yaml`）。
-2. 經 PR 審查，bump `apps/backend/pyproject.toml` 的版號，由 Backend CD 部署。
+2. 經 PR 審查，在 `apps/backend` 以 `uv version --bump patch` bump 後端版號（同時更新 `pyproject.toml` 與 `uv.lock`），由 Backend CD 部署。
 3. 同時發布 Web 版本，移除網站的「使用 AI 解析」開關（Web CD 與 Deploy Pages；開關不再有建置旗標，要改程式才能隱藏）。
 4. 在這些完成之前，立即止血的設定維持不動；完成後再恢復（`delete-function-concurrency`），或保留。`prod-ai-parser` 本身可以留著（沒有路由就不會被呼叫），之後要不要刪除另行決定（它的 export 被 API stack 匯入時不能刪，路由移除後才可以）。
 
@@ -1060,7 +1064,7 @@ API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都�
 
 **合併前：**
 
-- [ ] 後端程式、共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）或其參數檔有變動，已 bump `apps/backend/pyproject.toml` 的 `project.version`（沒 bump，Backend CD 會在版號檢查失敗、不部署）。
+- [ ] 後端程式、共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）或其參數檔有變動，已在 `apps/backend` 以 `uv version --bump patch`（或 `minor`、`major`）bump `pyproject.toml` 的 `project.version`，`uv.lock` 跟著更新（沒 bump，Backend CD 會在版號檢查失敗、不部署；只改 `pyproject.toml` 而沒更新 `uv.lock`，CI 的 `uv sync --locked` 會失敗）。
 - [ ] Go 程式、`infra/ai-parser.yaml` 或 `infra/params/prod-ai-parser.json` 有變動，已 bump `apps/backend-go/VERSION`（沒 bump，Backend Go CD 只會略過並輸出 notice，變更不會部署）。
 - [ ] Backend CI（含模板檢查）、Backend Go CI、Infra CI 都通過。
 - [ ] **共用模板或參數檔的變更，已經在測試環境預演過**：在本機以 `naver-test-deployer` 把這個分支的模板部署到測試環境（見「本機部署測試環境」，用 Deploy Test 不行，它固定使用 `main` 的模板）；或者合併後、bump 版號之前，先在 `main` 手動執行一次 Deploy Test，確認成功再 bump（這次合併的 Backend CD 會因版號未 bump 而失敗，屬於預期）。

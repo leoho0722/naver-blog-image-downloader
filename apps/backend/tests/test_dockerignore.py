@@ -10,8 +10,8 @@ import unittest
 # DOCKERIGNORE 是要檢查的 .dockerignore 檔案路徑（與 Dockerfile 同一個資料夾）。
 DOCKERIGNORE = pathlib.Path(__file__).resolve().parent.parent / ".dockerignore"
 
-# ALLOWED_ENTRIES 是唯一可以重新放行（以 ! 開頭）的項目：Dockerfile 只複製 requirements.txt 與 src/。
-ALLOWED_ENTRIES = {"!Dockerfile", "!requirements.txt", "!src/"}
+# ALLOWED_ENTRIES 是唯一可以重新放行（以 ! 開頭）的項目：Dockerfile 只複製 pyproject.toml、uv.lock 與 src/。
+ALLOWED_ENTRIES = {"!Dockerfile", "!pyproject.toml", "!uv.lock", "!src/"}
 
 
 def _patterns():
@@ -28,7 +28,7 @@ class DockerignoreTest(unittest.TestCase):
         self.assertEqual(_patterns()[0], "*")
 
     def test_only_allows_build_inputs(self):
-        """以 ! 放行的項目只能是 Dockerfile、requirements.txt 與 src/。"""
+        """以 ! 放行的項目只能是 Dockerfile、pyproject.toml、uv.lock 與 src/。"""
         allowed = {pattern for pattern in _patterns() if pattern.startswith("!")}
         self.assertEqual(allowed, ALLOWED_ENTRIES)
 

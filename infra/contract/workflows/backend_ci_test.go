@@ -14,6 +14,48 @@ import (
 // backendCITemplatesJob 是 Backend CI 檢查兩份共用模板的 job 名稱。
 const backendCITemplatesJob = "templates"
 
+// backendCILintJob 是 Backend CI 以 Ruff 檢查程式碼風格的 job 名稱，只檢查、不寫入。
+const backendCILintJob = "lint"
+
+// backendCILintAutofixJob 是 Backend CI 在 PR 上自動修正 Ruff 問題並推回 PR 分支的 job 名稱，也是整份 workflow 唯一可寫入的 job。
+const backendCILintAutofixJob = "lint-autofix"
+
+// backendCITestJob 是 Backend CI 執行 Python 單元測試的 job 名稱。
+const backendCITestJob = "test"
+
+// backendCIImageJob 是 Backend CI 只建置 Python 映像、不推送的 job 名稱。
+const backendCIImageJob = "image"
+
+// backendCIDockerfile 是 image job 建置映像使用的 Dockerfile，以 repo 根目錄起算，必須和 Backend CD 部署的是同一個。
+const backendCIDockerfile = "apps/backend/Dockerfile"
+
+// backendCIBuildDirectory 是 image job 的建置目錄 (docker build 的最後一個參數)，以 repo 根目錄起算。
+const backendCIBuildDirectory = "apps/backend"
+
+// backendCISetupUVActionPrefix 是安裝 uv 的 action (astral-sh/setup-uv) 在步驟 uses 的開頭，含 @ 才不會誤認名稱只是前綴相同的其他 action。
+const backendCISetupUVActionPrefix = "astral-sh/setup-uv@"
+
+// backendCISetupUVCacheKey 是 setup-uv 控制快取的 with 輸入名稱；lint-autofix 必須明確把它設成 false。
+const backendCISetupUVCacheKey = "enable-cache"
+
+// backendCILintFailureClause 是 lint job 最後一個「不會自動修正時失敗」的步驟，if 必須有的「Ruff 檢查有問題」條件：
+// Ruff 的 lint 檢查或 format 檢查任何一個失敗 (這兩個步驟都設了 continue-on-error，失敗時只留下 outcome)。
+const backendCILintFailureClause = "(steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure')"
+
+// backendCILintOutputName 是 lint job 宣告、交給 lint-autofix 判斷要不要自動修正的輸出名稱：Ruff 檢查有沒有問題。
+// lint-autofix 的 if 以 needs.lint.outputs.issues_found 讀它；輸出若改名而 if 沒跟著改，lint-autofix 會永遠被略過。
+const backendCILintOutputName = "issues_found"
+
+// backendCILintOutputExpression 是 lint job 的 outputs.issues_found 必須有的內容 (多餘的空白與換行壓成一個空格之後比對)：
+// Ruff 的 lint 檢查或 format 檢查任何一個失敗 (這兩個步驟都設了 continue-on-error，失敗時只留下 outcome)。
+const backendCILintOutputExpression = "${{ steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure' }}"
+
+// backendCILintCheckStepID 是 lint job 執行 ruff check (只檢查) 的步驟 id，設了 continue-on-error，輸出與最後的失敗步驟靠它的 outcome 判斷。
+const backendCILintCheckStepID = "lint_check"
+
+// backendCIFormatCheckStepID 是 lint job 執行 ruff format --check 的步驟 id，設了 continue-on-error，輸出與最後的失敗步驟靠它的 outcome 判斷。
+const backendCIFormatCheckStepID = "format_check"
+
 // backendCIPushPaths 是 Backend CI 的 push 觸發路徑，必須剛好是這份清單：
 // push 到 main 之後 Backend CD 會接著執行，而 CD 在版號沒有 bump 時一定失敗，
 // 所以只保留「會影響正式部署」的檔案：後端程式、兩份共用模板、兩個正式參數檔與 workflow 本身。
@@ -272,4 +314,147 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	if setupGo.Index >= testStep.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, testStep.Index+1)
 	}
+}
+
+// TestBackendCIOnlyAutofixJobCanWrite 確認整份 Backend CI 只有 lint-autofix 這一個 job 能寫入：
+// workflow 層級與其他 job 的 permissions 都沒有 write；lint-autofix 的 permissions 剛好是 contents: write，
+// 而且它的 if 限定 pull_request 與「PR 來自本 repo」(沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit，
+// fork 的 PR 拿到的是唯讀 token，也不會嘗試推送)。
+func TestBackendCIOnlyAutofixJobCanWrite(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireOnlyJobCanWrite(t, workflow, backendCILintAutofixJob)
+}
+
+// TestBackendCIConcurrency 確認 workflow 層級的 concurrency：pull_request 以 PR 編號共用 group 並取消還在執行的舊 run，
+// push 與手動執行以 run_id 各自分組，不會被取消 (Backend CD 只接在成功的 Backend CI 之後，main 上的 run 被取消會讓那個 commit 不部署)。
+func TestBackendCIConcurrency(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requirePullRequestConcurrency(t, workflow)
+}
+
+// TestBackendCIAutofixQueue 確認 lint-autofix 的 job 層級 concurrency：group 是 autofix-pr-${{ github.event.pull_request.number }}，
+// 和 Backend Go CI 的 format-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
+// 兩個修正 job 分屬兩個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
+// 排隊時不取消執行中的修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回 (git push 在遠端是原子更新，被取消也不會停在一半)。
+func TestBackendCIAutofixQueue(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireAutofixQueue(t, workflow, backendCILintAutofixJob)
+}
+
+// TestBackendCILintChecksPullRequestHead 確認 lint job 檢查的是自動修正會修改的版本，而且不會自動修正的情況也會失敗：
+// checkout 取 PR 分支最新的 commit (push 與手動執行時是觸發的 commit)、不設 repository (fork 的 commit 由本 repo 的 refs/pull/<編號>/head 取得)；
+// 最後一個步驟在 Ruff 檢查有問題、而且不是 pull_request 觸發或 PR 來自 fork 時，以 exit 1 讓 job 失敗，所以這些情況的問題不會被悄悄放過。
+func TestBackendCILintChecksPullRequestHead(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireCheckoutsPullRequestHead(t, workflow, backendCILintJob)
+	requireAutofixFallback(t, workflow, backendCILintJob, backendCILintFailureClause)
+}
+
+// TestBackendCILintJob 確認 lint job 的輸出與步驟，以及 lint-autofix 的 if 接得上它的輸出：
+// outputs.issues_found 是 ${{ steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure' }}；
+// lint_check 與 format_check 兩個步驟都存在、都設 continue-on-error: true (有問題時先不讓 job 失敗，是否失敗由輸出與最後一步決定)，
+// 分別執行只檢查的 ruff check 與 ruff format --check；
+// lint-autofix 依賴 lint，而且它的 if 有剛好一段 needs.lint.outputs.issues_found == 'true'：
+// 輸出若改名而 if 沒跟著改，needs.lint.outputs.<不存在的名稱> 會是空字串，lint-autofix 永遠被略過，其他測試卻都通過。
+func TestBackendCILintJob(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	job := mustJob(t, workflow, backendCILintJob)
+
+	outputs, _ := textAt(job, "outputs", backendCILintOutputName)
+	if normalized := strings.Join(strings.Fields(outputs), " "); normalized != backendCILintOutputExpression {
+		t.Errorf("job %s 的 outputs.%s 必須是 %s，實際是 %q", backendCILintJob, backendCILintOutputName, backendCILintOutputExpression, redactDigits(normalized))
+	}
+
+	steps := jobSteps(t, job, backendCILintJob)
+	// requireCheckStep 確認 id 是 id 的步驟存在、設 continue-on-error: true，而且執行 matches 認得的檢查指令 (description 說明是哪一種檢查，只用在失敗訊息)
+	requireCheckStep := func(id string, matches func(command []string) bool, description string) {
+		t.Helper()
+		check, ok := findStep(steps, func(step stepView) bool { return step.ID == id })
+		switch {
+		case !ok:
+			t.Errorf("job %s 必須有 id 是 %s 的步驟，outputs.%s 與最後的失敗步驟都靠它的結果判斷", backendCILintJob, id, backendCILintOutputName)
+			return
+		case check.ContinueOnError != "true":
+			t.Errorf("job %s 的 %s 步驟必須設 continue-on-error: true (有問題時先不讓 job 失敗，是否失敗由 outputs 與最後一步決定)，實際是 %q", backendCILintJob, id, redactDigits(check.ContinueOnError))
+		}
+		if !slices.ContainsFunc(shellCommands(check.Run), matches) {
+			t.Errorf("job %s 的 %s 步驟必須執行 %s，實際的 run 是 %q", backendCILintJob, id, description, redactDigits(check.Run))
+		}
+	}
+	requireCheckStep(backendCILintCheckStepID, isRuffLintCheck, "ruff check (只檢查：不帶 --fix 與 --exit-zero)")
+	requireCheckStep(backendCIFormatCheckStepID, isRuffFormatCheck, "ruff format --check")
+
+	requireNeedsOutputCondition(t, workflow, backendCILintAutofixJob, backendCILintJob, backendCILintOutputName)
+}
+
+// TestBackendCICheckoutsDropCredentials 確認 lint、test、image 三個 job 都至少有一個 checkout，而且每個 checkout 都設 persist-credentials: false；
+// 這三個 job 會安裝並執行第三方工具 (Ruff、uv 與 Python 套件、docker build)，不能讓它們讀到 token。
+// lint-autofix 要用保留的憑證把修正 commit 推回 PR 分支，所以不在這裡檢查。
+func TestBackendCICheckoutsDropCredentials(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	for _, jobName := range []string{backendCILintJob, backendCITestJob, backendCIImageJob} {
+		requireCheckoutsDropCredentials(t, workflow, jobName)
+	}
+}
+
+// TestBackendCIUVSyncLocked 確認 lint 與 test 兩個 job 都以 --locked 執行 uv sync (uv.lock 過期時直接失敗，不會悄悄裝到別的版本)；
+// 另外整份 workflow 出現的每一個 uv sync 都要帶 --locked，包含 lint-autofix。
+func TestBackendCIUVSyncLocked(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	for _, jobName := range []string{backendCILintJob, backendCITestJob} {
+		requireUVSyncLocked(t, workflow, jobName)
+	}
+	requireEveryUVSyncLocked(t, workflow)
+}
+
+// TestBackendCIImageBuildOnly 確認 image job 只建置映像、不推送：
+// permissions 剛好是 contents: read、沒有 environment、沒有 secret 與 variable、checkout 不保存憑證；
+// 剛好一個 docker build，帶 --provenance=false、--sbom=false、--platform linux/amd64，以 apps/backend/Dockerfile 建置 apps/backend 目錄，
+// 不帶 --push 與 --output；job 裡沒有 docker push、docker login 等其他 docker 指令。
+func TestBackendCIImageBuildOnly(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireImageBuildOnly(t, workflow, backendCIImageJob, backendCIDockerfile, backendCIBuildDirectory)
+}
+
+// TestBackendCILintAutofixPushesAfterVerification 確認 lint-autofix 先檢查、通過才推送：
+// 含 git push 的步驟排在執行 ruff check 與 ruff format --check (ruffPushVerifications) 的步驟之後，這些檢查步驟沒有 continue-on-error 與 if，推送步驟沒有 if 與 continue-on-error。
+// 以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再檢查失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 沒有任何檢查，容易被忽略、甚至被合併；
+// 檢查失敗時推送也不能執行 (檢查不能 continue-on-error，推送不能用 always() 或 failure() 之類的 if)；
+// 推送本身也不能 continue-on-error，否則推送失敗會被當成成功，job 顯示通過，修正卻沒有推回 PR 分支；
+// 另外確認步驟必須有 exit 加上固定的非 0 整數 (例如 exit 1)：Ruff 的結束碼被 || status=1 收下，只靠 exit 1 才會讓確認失敗的步驟失敗、擋下後面的推送。
+func TestBackendCILintAutofixPushesAfterVerification(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requirePushAfterVerification(t, workflow, backendCILintAutofixJob, ruffPushVerifications)
+}
+
+// TestBackendCINoUnsafeFixes 確認整份 Backend CI 沒有任何步驟的指令帶 --unsafe-fixes (含 --unsafe-fixes=true 之類的寫法)，也沒有帶 --config (含 --config=...)：
+// 不安全的修正可能改變程式的行為，而 lint-autofix 會把修正結果自動推回 PR 分支、沒有人審查；
+// --config 能直接寫入 unsafe-fixes = true，或指向 apps/backend 以外的設定檔，繞過 pyproject.toml 與 test_build_config_ruff.py 的看守，
+// Ruff 設定一律寫在 apps/backend/pyproject.toml，不從指令列另外傳入。
+func TestBackendCINoUnsafeFixes(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireNoUnsafeFixes(t, workflow)
+}
+
+// TestBackendCILintAutofixCacheDisabled 確認 lint-autofix 的 astral-sh/setup-uv 步驟明確寫 enable-cache: false：
+// 快取的內容可能被別的 run 寫入，可寫入、會把修正推回 repo 的 job 不還原快取；沒寫就是用預設值，預設可能開啟快取，所以沒寫也算不符。
+func TestBackendCILintAutofixCacheDisabled(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireSetupCacheDisabled(t, workflow, backendCILintAutofixJob, backendCISetupUVActionPrefix, backendCISetupUVCacheKey)
+}
+
+// TestBackendCIWriteJobsPinThirdPartyActions 確認 Backend CI 每個可寫入的 job (目前只有 lint-autofix) 裡的第三方 action 都以 40 碼小寫十六進位的 commit SHA 固定：
+// GitHub 官方的 actions/* (checkout、setup-go 等) 維持版本 tag，repo 內 ./ 開頭的本地 action 不需要版本。
+// lint-autofix 的 checkout 刻意保留推送用的 token (存在 .git/config)，之後才執行第三方 action (astral-sh/setup-uv)；
+// 第三方 action 的 tag 可以被移動或覆寫，上游被入侵時，那個步驟就讀得到 token、能推送到本 repo 的任何分支，commit SHA 不會被移動。
+func TestBackendCIWriteJobsPinThirdPartyActions(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireWriteJobsPinThirdPartyActions(t, workflow)
+}
+
+// TestBackendCISetupUVSameRef 確認 Backend CI 各 job (lint、lint-autofix、test) 引用的 astral-sh/setup-uv 完全相同 (含固定的 commit SHA)：
+// 升級時必須一起改，只升級其中一處會讓同一份 workflow 同時存在不同版本的 setup-uv。
+func TestBackendCISetupUVSameRef(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireSameActionRef(t, workflow, backendCISetupUVActionPrefix)
 }

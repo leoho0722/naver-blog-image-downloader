@@ -1,6 +1,8 @@
 name: Backend Go CI
 
-# 檢查 Go 版 AI 照片解析器：格式、靜態檢查與測試。
+# 檢查 Go 版 AI 照片解析器：格式、靜態檢查與測試；格式檢查是獨立的 format job。
+# 在來自本 repo 的 PR 上若 gofmt 格式不符，由 format-autofix job 自動修正並推回 PR 分支；
+# 其他情況（push 到 main、手動執行、來自 fork 的 PR）格式不符會直接讓 format job 失敗。
 # 只有 Go 程式（含版號檔 apps/backend-go/VERSION）、它的測試資料、AI 解析器相關的模板與參數檔（測試與正式）、
 # infra/contract 的測試，以及 Go 測試會讀取的 infra/ 檔案變動時才會執行。
 # push 到 main 成功之後，會接著觸發 Backend Go CD（.github/workflows/backend-go-cd.yml）：
@@ -40,11 +42,78 @@ on:
 permissions:
   contents: read
 
+# 同一個 PR 有新的推送時，取消還在執行的舊 run：PR 只需要最新 commit 的結果，
+# 也避免舊 run 的自動修正 job 推送時撞上新的 commit 而被拒絕。
+# 只有 pull_request 以 PR 編號放進共用的 group；push 與手動執行以 run_id 各自放進獨立的 group，不會被取消或取代：
+# Backend Go CD 只接在成功的 Backend Go CI 之後，main 上的 run 被取消會讓那個 commit 不部署（寫法比照 backend-cd.yml）。
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request'
+    && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)
+    || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: true
+
 jobs:
+  format:
+    name: Format Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 只檢查，不需要寫入權限；可寫入的是 format-autofix job
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/backend-go
+    # 把 gofmt 檢查是否失敗交給 format-autofix job 決定要不要自動修正
+    outputs:
+      format_failed: ${{ steps.gofmt_check.outcome == 'failure' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          # 檢查 PR 分支最新的 commit，也就是 format-autofix 會修改的版本；push 與手動執行時是觸發的 commit。
+          # fork 的 PR 也適用：本 repo 會保留每個 PR 的 head commit（refs/pull/<編號>/head），不必從 fork 取得；
+          # 不用 head_ref，因為它會在本 repo 找同名分支，而 fork 的分支不在本 repo
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # 不把 token 存進 .git/config，檢查過程讀不到任何憑證
+          persist-credentials: false
+
+      # Go 版本以 go.mod 為準；gofmt 不需要下載模組，所以關掉快取
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/backend-go/go.mod
+          cache: false
+
+      # 格式不符時先不讓 job 失敗；是否失敗改由 job output 與最後一步決定
+      - name: Check gofmt
+        id: gofmt_check
+        continue-on-error: true
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "$unformatted"
+            echo "::error::以上 Go 檔案的格式不符合 gofmt。PR 上會由 format-autofix 自動修正；其他情況請在 apps/backend-go 執行 gofmt -w . 後重新提交"
+            exit 1
+          fi
+
+      # 不會自動修正的情況格式不符就失敗：PR 以外（push 與手動執行的 workflow_dispatch 都沒有自動修正，
+      # 若只看 push，手動執行時的問題會被悄悄放過），以及來自 fork 的 PR（修正推不回 fork）。Backend CI 也是同樣寫法
+      - name: Fail if unformatted and cannot be auto-fixed
+        if: >-
+          steps.gofmt_check.outcome == 'failure' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
+        run: |
+          echo "::error::這次不會自動修正（不是 PR 觸發，或 PR 來自 fork），但有 Go 檔案未通過 gofmt 格式檢查，請在 apps/backend-go 執行 gofmt -w . 後重新提交"
+          exit 1
+
   test:
-    name: Format, Vet & Test
+    name: Vet & Test
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # 只需要讀取程式碼；明確寫出來，和其他 job 一致，不依賴 workflow 層級的設定
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: apps/backend-go
@@ -61,20 +130,72 @@ jobs:
           go-version-file: apps/backend-go/go.mod
           cache-dependency-path: apps/backend-go/go.sum
 
-      - name: Check gofmt
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "$unformatted"
-            echo "::error::以上 Go 檔案的格式不符合 gofmt，請在 apps/backend-go 執行 gofmt -w . 後重新提交"
-            exit 1
-          fi
-
       - name: Go vet
         run: go vet ./...
 
       - name: Go test
         run: go test -race ./...
+
+  format-autofix:
+    name: Auto-fix gofmt (PR only)
+    needs: format
+    # 只有來自本 repo 的 PR、且 gofmt 檢查失敗時才執行；fork 的 PR 拿到的是唯讀 token，修正推不回 fork，改由 format job 直接失敗。
+    # 沒有格式問題時這個 job 會被略過
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.format.outputs.format_failed == 'true'
+    # 和 Backend CI 的 lint-autofix 共用同一個 group（名稱不含 workflow，兩個 workflow 必須完全相同），兩個修正 job 排隊執行：
+    # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
+    # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）
+    concurrency:
+      group: autofix-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 只有這個 job 需要推送 commit，所以只在這裡提高為可寫入
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: apps/backend-go
+    steps:
+      # 這裡不設 persist-credentials: false，因為要用保留下來的憑證把修正 commit 推回 PR 分支
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.head_ref }}
+
+      # Go 版本以 go.mod 為準；gofmt 不需要下載模組，而且可寫入的 job 不還原快取，所以關掉快取
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/backend-go/go.mod
+          cache: false
+
+      # gofmt -w 直接改寫格式不符的檔案；檔案有語法錯誤時以非零結束，後面的步驟都不會執行
+      - name: Auto-fix gofmt
+        run: gofmt -w .
+
+      # 推回之前先確認：以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，確認要擋在推送之前才有意義，順序和 Backend CI 的 lint-autofix 相同。
+      # 仍有不符時讓 job 失敗，下一步不會執行，不會推回任何 commit
+      - name: Verify no remaining gofmt issues
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "$unformatted"
+            echo "::error::自動修正後仍有 Go 檔案的格式不符合 gofmt，這次不推回任何修正；請在本機的 apps/backend-go 執行 gofmt -w . 後再推送"
+            exit 1
+          fi
+
+      # 確認通過才推回；git add 只加入 apps/backend-go 底下的變更，沒有變更就不 commit
+      - name: Commit and push fixes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A -- .
+          git diff --cached --quiet || git commit -m "style: 自動修正程式碼風格 (gofmt)"
+          git push
 
   aiparser-contract:
     name: AI Parser Contract Tests
@@ -100,3 +221,33 @@ jobs:
       - name: Run AI parser contract tests
         working-directory: infra/contract
         run: go test -race ./aiparser
+
+  # 只建置 Go 映像、不推送：Dockerfile 或依賴出錯時在 PR 階段就會發現，不必等到合併後 Backend Go CD 才知道。
+  # 關閉 provenance／SBOM 與指定 linux/amd64 的旗標和 Backend Go CD 的共用部署 workflow（deploy-backend-component.yml）相同
+  # （CD 另外加的 --no-cache 在這裡不需要：CI 的 runner 每次都是全新的，本來就沒有建置快取）；
+  # 這個 job 沒有任何 AWS 權限，不登入、不推送、也不把映像存成檔案。
+  image:
+    # 顯示名稱和 Backend CI 的 image job 不同，之後設成分支保護的必要檢查時才分得開
+    name: Build Go Image (no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # 只讀取 repo 內容來建置映像，不需要寫入權限
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          # 不把 token 存進 .git/config，建置過程讀不到任何憑證
+          persist-credentials: false
+
+      # Lambda 只接受單一映像，新版 Docker（BuildKit）預設附加的 provenance／SBOM 會產出 manifest list，
+      # 所以和 CD 一樣關掉兩者，並指定 linux/amd64，建出和正式部署相同形式的映像
+      - name: Build Go image
+        run: |
+          docker build \
+            --provenance=false \
+            --sbom=false \
+            --platform linux/amd64 \
+            -f apps/backend-go/Dockerfile \
+            apps/backend-go

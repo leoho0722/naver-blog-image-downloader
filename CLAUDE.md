@@ -62,6 +62,8 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 `<version>` 為 semver 三段。CD workflow 會依此產生對應 tag 與 GitHub Release。
 
+backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`）：`uv.lock` 也記錄了專案本身的版號，只改 `pyproject.toml` 會讓 CI 的 `uv sync --locked` 失敗；手動改了就接著執行 `uv lock`。
+
 ### Commit 風格
 
 使用正體中文撰寫 Conventional Commits：`<type>(<scope>): <描述>`
