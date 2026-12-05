@@ -1,7 +1,7 @@
 import type { AppLocale, ThemeMode } from "../stores/use-settings-store";
 
 /** 畫面實際呈現的配色；「系統」模式會依作業系統的設定解析成其中一種 */
-export type ColorScheme = 'light'|"dark"
+export type ColorScheme = "light" | "dark";
 
 type ThemeLabelKey =
   | "settingsThemeSystem"
