@@ -19,7 +19,7 @@
 - `infra/contract/workflows` 補上新 job 的一致性測試：權限、checkout 憑證、只在本 repo 的 PR 執行的條件、檢查 job 的 checkout 與失敗條件、Go 的 `format` job、concurrency、建置旗標與不推送、Ruff 修正 job 檢查通過才推送、不帶 `--unsafe-fixes`、可寫入的修正 job 關閉快取、可寫入 job 裡非 GitHub 官方的 action 以 SHA 固定；`apps/backend/tests/test_build_config.py` 另外看守 Ruff 設定沒有打開不安全的修正。
 - 更新提到 `requirements.txt`、pip 或這兩個 CI 的文件：`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md`、`apps/backend/CLAUDE.md`、`infra/README.md`。
 - 後端改版號要一併更新 `uv.lock`：`uv.lock` 記錄了專案本身的版號，只改 `pyproject.toml` 的版號會讓 CI 的 `uv sync --locked` 失敗（已實測）；文件改寫成以 `uv version --bump patch` 改版號（或改完執行 `uv lock`），`test_build_config.py` 也看守兩邊的版號相同，本機就能看到清楚的錯誤訊息。
-- 文件補上分支保護的必要檢查說明：本 repo 的 PR 上修不掉的問題只會讓修正 job 失敗、檢查 job 維持通過，設定必要檢查時兩個修正 job 也要列入。
+- 文件補上分支保護的必要檢查說明：本 repo 的 PR 上修不掉的問題只會讓修正 job 失敗、檢查 job 維持通過，設定必要檢查時兩個修正 job 也要列入（「設定必要檢查時要列入」這個建議已由下一條取代：因為 paths 過濾，目前不建議設必要檢查）。
 - 同步更新因這個 change 而過時的文件：根目錄 `README.md` 技術棧的 Python 版本、`.github/workflows/deploy-test.yml` 提到 pip 的註解、`.archify` 的 GitHub Workflows 圖（Backend CI 與 Backend Go CI 的節點與說明卡）。
 - 依 PR AI Review（LKAIKit）的可選優化，使用者選擇一併處理：Dockerfile 的基底映像與 uv 映像改以 `tag@sha256:<digest>` 固定，`test_build_config.py` 看守兩處都帶 digest；`COPY src/` 之後以虛擬環境的 python 預先編譯 `/var/task` 的程式，縮短冷啟動；Ruff 預設排除資料夾的清單綁定實測時的 Ruff 版本，升級 Ruff 就提醒重新確認；兩個修正 job 的 `cancel-in-progress: false` 註解改寫得更精確；英文 README 補上英文的章節說明；`isUVProgram` 改用 `programName`；`infra/contract/workflows/helpers_test.go` 與 `apps/backend/tests/test_build_config.py` 依主題拆檔（只搬移，不改行為）。
 - 修正分支保護必要檢查的建議：Backend CI、Backend Go CI、Web CI、Infra CI 都有 paths 過濾，整個 workflow 沒觸發時它的檢查會一直停在 Pending、PR 無法合併，所以文件改為目前不建議把這些 CI 的 job 設成必要檢查，之後改成不受 paths 過濾影響的設計時，兩個修正 job 也要計入。

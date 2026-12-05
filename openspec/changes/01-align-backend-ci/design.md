@@ -152,7 +152,7 @@ concurrency:
 ```
 
 - concurrency group 在整個 repo 共用（不分 workflow），同一個 group 一次只有一個 job 執行；後到的 job 進入等待，等前一個結束才開始，所以它 checkout PR 分支時已經包含前一個推回的修正，推送不會被拒，也不必 rebase。
-- `cancel-in-progress: false`：執行中的修正 job 不能被另一個 workflow 的修正 job 取消，否則可能停在推送途中。
+- `cancel-in-progress: false`：排隊時不取消執行中的修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（原本寫的「否則可能停在推送途中」不成立，見「測試的維護性調整」）。
 - 同一個 group 預設最多只有一個等待中的 job（`queue: single`），更新的等待者會取代舊的；那只會發生在 PR 又有新的推送時，而舊 run 本來就會被上一項的 workflow 層級 concurrency 取消，不影響結果。
 - 修正 job 只在 `pull_request` 上執行，group 一律有 PR 編號；group 名稱以 PR 編號區分，不同 PR 的修正 job 互不等待。
 

@@ -166,7 +166,7 @@ func autofixQueueProblems(group, cancelInProgress string, present bool) []string
 		problems = append(problems, fmt.Sprintf("concurrency.group 必須是 %s：兩個自動修正 job 分屬兩個 workflow，group 名稱必須完全相同才會排隊 (後執行的等前一個結束才 checkout，已包含前一個的修正)；名稱不能含 github.workflow，否則兩邊的名稱不同、不會排隊，後推的修正 commit 會因遠端已有新 commit 而被拒絕，實際是 %q", autofixQueueGroup, redactDigits(normalized)))
 	}
 	if cancelInProgress != "false" {
-		problems = append(problems, fmt.Sprintf("concurrency.cancel-in-progress 必須明確寫 false (執行中的自動修正 job 不能被另一個 workflow 的修正 job 取消，否則可能停在推送途中)，實際是 %q", redactDigits(cancelInProgress)))
+		problems = append(problems, fmt.Sprintf("concurrency.cancel-in-progress 必須明確寫 false (排隊時不取消執行中的自動修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回)，實際是 %q", redactDigits(cancelInProgress)))
 	}
 	return problems
 }

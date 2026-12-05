@@ -150,7 +150,7 @@ var forbiddenRuffFlags = []forbiddenRuffFlag{
 	{
 		Flag:    ruffConfigFlag,
 		Matches: isRuffConfigToken,
-		Reason:  "--config 能直接寫入 unsafe-fixes = true，也能指向 apps/backend 以外 (例如 ../../.github/ruff-ci.toml) 的設定檔，繞過 pyproject.toml 與 apps/backend 底下設定檔掃描 (test_build_config.py) 的看守；Ruff 設定一律寫在 apps/backend/pyproject.toml，不從指令列另外傳入，所以任何步驟都不能帶它",
+		Reason:  "--config 能直接寫入 unsafe-fixes = true，也能指向 apps/backend 以外 (例如 ../../.github/ruff-ci.toml) 的設定檔，繞過 pyproject.toml 與 apps/backend 底下設定檔掃描 (test_build_config_ruff.py) 的看守；Ruff 設定一律寫在 apps/backend/pyproject.toml，不從指令列另外傳入，所以任何步驟都不能帶它",
 	},
 }
 

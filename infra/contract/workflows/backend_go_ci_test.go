@@ -265,7 +265,7 @@ func TestBackendGoCIConcurrency(t *testing.T) {
 // TestBackendGoCIAutofixQueue 確認 format-autofix 的 job 層級 concurrency：group 是 autofix-pr-${{ github.event.pull_request.number }}，
 // 和 Backend CI 的 lint-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
 // 兩個修正 job 分屬兩個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
-// 執行中的修正 job 不能被另一個 workflow 的修正 job 取消，否則可能停在推送途中。
+// 排隊時不取消執行中的修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回 (git push 在遠端是原子更新，被取消也不會停在一半)。
 func TestBackendGoCIAutofixQueue(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	requireAutofixQueue(t, workflow, backendGoCIFormatAutofixJob)
