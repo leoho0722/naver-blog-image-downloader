@@ -310,6 +310,40 @@ describe('resolve-lkai-config.sh 查出 fallback', () => {
       assertFailed(runWithConfig(config, 'review'), 'fallback.models', '必須是文字');
     });
   }
+
+  // spectra-scenario: pr-ai-review / Fallback identical to the primary pair stops the review
+  // spectra-scenario: pr-ai-review / Fallback identical to the primary pair stops the review / Opus mapped to itself
+  it('fallback 的供應商與模型都和主要的相同時失敗，訊息含用途名稱與兩者的組合', () => {
+    const config = baseConfig();
+    config.fallback = { provider: 'anthropic', models: { 'claude-opus-5-5': 'claude-opus-5-5' } };
+
+    assertFailed(runWithConfig(config, 'review'), 'review', 'anthropic / claude-opus-5-5');
+  });
+
+  it('fallback 供應商與主要相同、模型不同時成功', () => {
+    const config = baseConfig();
+    config.fallback = { provider: 'anthropic', models: { 'claude-opus-5-5': 'claude-sonnet-5-5' } };
+
+    assertResolved(runWithConfig(config, 'review'), {
+      provider: 'anthropic',
+      model: 'claude-opus-5-5',
+      fallbackProvider: 'anthropic',
+      fallbackModel: 'claude-sonnet-5-5',
+    });
+  });
+
+  it('fallback 模型名稱與主要相同、供應商不同時成功', () => {
+    const config = baseConfig();
+    config.review = { provider: 'openai', model: 'shared-model' };
+    config.fallback = { provider: 'codex', models: { 'shared-model': 'shared-model' } };
+
+    assertResolved(runWithConfig(config, 'review'), {
+      provider: 'openai',
+      model: 'shared-model',
+      fallbackProvider: 'codex',
+      fallbackModel: 'shared-model',
+    });
+  });
 });
 
 describe('resolve-lkai-config.sh 檢查主要供應商與模型', () => {

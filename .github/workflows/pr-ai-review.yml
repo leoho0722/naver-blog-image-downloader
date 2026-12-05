@@ -25,8 +25,10 @@ jobs:
     name: LKAIKit Review
     # lkai 只能在 macOS runner 執行（見 .github/actions/setup-lkai）
     runs-on: xcode-27
-    # 估計可容納 40 段以上（見 design「多段並行送審並延後印出 lkai 訊息」）
-    timeout-minutes: 60
+    # 一般情況估計可容納 40 段以上（見 design「多段並行送審並延後印出 lkai 訊息」）。
+    # 主要供應商逾時才改用 fallback 時，每批與彙整請求的最長耗時都從 5 分鐘變成 10 分鐘，
+    # 所以由 60 調為 90 分鐘：依 lkai 的 --timeout 推算，最壞情況約可容納 21 段（見 change lkai-codex-fallback 的 design）
+    timeout-minutes: 90
     env:
       PR_NUMBER: ${{ github.event.pull_request.number }}
       REPO: ${{ github.repository }}

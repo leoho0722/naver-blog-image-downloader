@@ -2,7 +2,7 @@
 
 ### Requirement: Model configuration is validated before any request
 
-Before collecting threads or planning, the review SHALL read the provider and model of the `review` profile in `.github/lkai.json`, where the profile's fields override the fields of `default`. The name `fallback` SHALL be reserved for the fallback setting and SHALL NOT be accepted as a profile. The provider SHALL be one of `anthropic`, `openai`, `google`, or `codex`, and the model SHALL be non-empty and consist only of ASCII letters, digits, `.`, `_`, and `-`. When `.github/lkai.json` defines `fallback`, its `provider` SHALL satisfy the same provider rule, its `models` object SHALL map the primary model to a fallback model, and that fallback model SHALL satisfy the same model rule. When any of these checks fails, the workflow SHALL fail with an error that names the setting to fix, SHALL NOT send any model request, and SHALL NOT publish a review. When `.github/lkai.json` does not define `fallback`, the review SHALL run without a fallback.
+Before collecting threads or planning, the review SHALL read the provider and model of the `review` profile in `.github/lkai.json`, where the profile's fields override the fields of `default`. The name `fallback` SHALL be reserved for the fallback setting and SHALL NOT be accepted as a profile. The provider SHALL be one of `anthropic`, `openai`, `google`, or `codex`, and the model SHALL be non-empty and consist only of ASCII letters, digits, `.`, `_`, and `-`. When `.github/lkai.json` defines `fallback`, its `provider` SHALL satisfy the same provider rule, its `models` object SHALL map the primary model to a fallback model, and that fallback model SHALL satisfy the same model rule. The fallback pair SHALL differ from the primary pair in its provider, its model, or both. When any of these checks fails, the workflow SHALL fail with an error that names the setting to fix, SHALL NOT send any model request, and SHALL NOT publish a review. When `.github/lkai.json` does not define `fallback`, the review SHALL run without a fallback.
 
 #### Scenario: Fallback model is resolved from the primary model
 
@@ -19,6 +19,17 @@ Before collecting threads or planning, the review SHALL read the provider and mo
 
 - **WHEN** `.github/lkai.json` defines `fallback` but its `models` object has no entry for the primary model
 - **THEN** the workflow fails with an error naming the primary model, no model request is sent, and no review is published
+
+#### Scenario: Fallback identical to the primary pair stops the review
+
+- **WHEN** the fallback provider equals the primary provider and the model mapped from the primary model equals the primary model
+- **THEN** the workflow fails with an error naming that pair, no model request is sent, and no review is published
+
+##### Example: Opus mapped to itself
+
+- **GIVEN** `.github/lkai.json` has `review` with provider `anthropic` and model `claude-opus-5-5`, and `fallback` with provider `anthropic` and models `{"claude-opus-5-5": "claude-opus-5-5"}`
+- **WHEN** the review reads its configuration
+- **THEN** the configuration check fails with an error naming `anthropic / claude-opus-5-5`
 
 #### Scenario: Unsupported provider stops the review
 

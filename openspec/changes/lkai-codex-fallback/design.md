@@ -51,7 +51,7 @@ LKAIKit 0.2.0（tag `0.2.0` → `5bc42f337464aa304591243e0042692635a02e8a`）新
 }
 ```
 
-fallback 模型由主要模型查表取得，而不是在每個用途各寫一份：換某個用途的主要模型時，若忘了補對應，設定檢查直接失敗並指出缺少哪個模型，不會靜默地改用不相稱的模型。沒有 `fallback` 鍵時沒有 fallback，行為和現在相同。供應商白名單加上 `codex`（主要與 fallback 都適用）；模型名稱只允許英數字與 `.`、`_`、`-`，因為它會寫進 `GITHUB_OUTPUT` 與 workflow warning。
+fallback 模型由主要模型查表取得，而不是在每個用途各寫一份：換某個用途的主要模型時，若忘了補對應，設定檢查直接失敗並指出缺少哪個模型，不會靜默地改用不相稱的模型。沒有 `fallback` 鍵時沒有 fallback，行為和現在相同。供應商白名單加上 `codex`（主要與 fallback 都適用）；模型名稱只允許英數字與 `.`、`_`、`-`，因為它會寫進 `GITHUB_OUTPUT` 與 workflow warning。fallback 組合（供應商與查表得到的模型）不得和主要組合完全相同（2026-12-05 依 PR #56 的 AI 審查補上）：相同時重送的是同一個請求，而且 `lkai_fallback_warning` 以「`.used` 和主要組合不同」判斷是否改用了 fallback，實際重送了也不會發出 warning；設定檢查直接拒絕這種設定。
 
 ### 只在沒有收到回答時改用 fallback，而且只重送一次
 
@@ -93,6 +93,7 @@ fallback 放在 `lkai-helpers.sh` 的 `run_lkai`，PR AI Review 與 Release Note
   - `ask_lkai`：對外行為不變（呼叫 `run_lkai` 後印出 `.err`）。
   - 新增 `lkai_fallback_warning <輸出檔> <請求名稱>`：`.used` 和主要組合不同時，印出一行 `::warning::<請求名稱>：主要供應商失敗，改用 fallback（<組合>）`；相同或沒有 `.used` 時不印。
 - `pr-ai-review.yml` 的「分段送審」步驟 env 加上 `LKAI_FALLBACK_PROVIDER`、`LKAI_FALLBACK_MODEL`（setup-lkai 的輸出）與 `LKAI_CODEX_ACCESS_TOKEN: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}`；其他步驟不拿到這個 secret。
+- `pr-ai-review.yml` 的 job `timeout-minutes` 由 60 調為 90，容納主要供應商逾時後改用 fallback 的最長耗時（估算見 Risks）。
 - `generate-release-notes`：新增選填 input `codex_access_token`；生成步驟 env 加上 fallback 兩個變數與 `LKAI_CODEX_ACCESS_TOKEN`；action 的 `provider`、`model` 輸出改述為「設定的主要供應商、模型」。
 - Web CD 傳入 `codex_access_token: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}`；`deploy-backend-component.yml` 的 `workflow_call.secrets` 新增選填的 `LKAI_CODEX_ACCESS_TOKEN`，只有 release job 讀取並傳給 action；`backend-cd.yml` 與 `backend-go-cd.yml` 以同名運算式指名傳入。
 - `github-scripts-test.yml` 以 `node --test '.github/scripts/*.test.mjs' '.github/scripts/ai-review/*.test.mjs'` 執行兩層的測試；pull_request 與 push 的路徑篩選除了 `.github/scripts/**` 也包含 `.github/lkai.json`，只改設定檔的 PR 也會執行設定檔測試。
@@ -120,7 +121,7 @@ fallback 放在 `lkai-helpers.sh` 的 `run_lkai`，PR AI Review 與 Release Note
 - [公開 repo 使用 ChatGPT 登入的 token，違反 Codex 對 CI 的要求，OpenAI 可能修改或封鎖端點] -> 使用者 2026-12-05 已知並接受；被封鎖時 fallback 失敗，結果等同沒有 fallback。
 - [token 代表使用者的 ChatGPT 帳號登入，範圍比 API 金鑰大] -> 只傳給呼叫 lkai 的步驟；fork 的 PR 拿不到 secret；GitHub 會在 log 中遮蔽 secret 的值。PR AI Review 會執行 PR 分支上的 script，來自本 repo 的 PR 作者因此讀得到它，和目前的 Anthropic 金鑰相同（這類作者本來就有寫入權限）。
 - [token 最多約 10 天到期] -> lkai 到期前 5 分鐘起以退出碼 64 拒絕，log 寫出到期時間；README 寫明更新方式；到期期間 PR AI Review 審查不完整、Release Notes 改用 commit 記錄。
-- [主要供應商逾時才改用 fallback 時，單一請求最長耗時加倍] -> 段落 300 秒、彙整 300 秒、Release Notes 180 秒各變成兩倍（依 lkai 的 `--timeout` 推算的上限）；額度用完時主要供應商約 0.3 秒就回錯誤（run 47488707396 實測），實際只多一次 fallback 的時間。Release job 的 `timeout-minutes: 30` 足以容納 Release Notes 的 6 分鐘上限。
+- [主要供應商逾時才改用 fallback 時，單一請求最長耗時加倍] -> 段落 300 秒、彙整 300 秒、Release Notes 180 秒各變成兩倍（依 lkai 的 `--timeout` 推算的上限）；額度用完時主要供應商約 0.3 秒就回錯誤（run 47488707396 實測），實際只多一次 fallback 的時間。Release job 的 `timeout-minutes: 30` 足以容納 Release Notes 的 6 分鐘上限。PR AI Review 每批最多同時送 3 段，最長耗時從每批 5 分鐘變成 10 分鐘，彙整請求同樣從 5 分鐘變成 10 分鐘：12 段約為 4 批 × 10 分鐘 + 彙整 10 分鐘 = 50 分鐘，再加上建置 lkai 與收集、規劃、發布的時間（估算，依 `--timeout` 推算，沒有實測；以實際 run 的步驟耗時確認），會逼近原本 job 的 `timeout-minutes: 60`，被取消時連已取得的結果都發不出去。因此調為 90（依同樣的估算，約可容納 21 段）；超過 6 段時本來就會提醒拆小 PR。
 - [CI 與使用者自己的 Codex 共用 ChatGPT 方案額度] -> 額度用完時 lkai 回報額度錯誤（退出碼 1），fallback 失敗。
 - [`gpt-6.2-astra`、`gpt-6.2-sol` 是否在使用者方案中可用尚未驗證] -> PR 驗收時以實際審查確認；不可用時服務回報錯誤，只需修改對應表。
 

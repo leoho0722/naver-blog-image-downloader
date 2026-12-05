@@ -12,6 +12,7 @@
 #   沒有 fallback 時，fallback_provider 與 fallback_model 輸出空字串，呼叫端不會改用其他供應商。
 # - 設定的解析與檢查由 .github/scripts/resolve-lkai-config.sh 負責（可以在本機直接執行測試）：
 #   供應商只能是 anthropic、openai、google、codex；模型只能由英文字母、數字、「.」、「_」、「-」組成；
+#   fallback 的供應商與模型不能兩者都和主要的相同（等於重送同一個請求）；
 #   設定有問題時，這個 action 會在建置 lkai 之前就失敗。
 # - API 金鑰由呼叫端以環境變數交給 lkai：
 #   anthropic：LKAI_ANTHROPIC_API_KEY

@@ -20,6 +20,7 @@
 # - fallback 是保留名稱，不是用途：它描述「主要供應商失敗時改用哪個供應商」，
 #   以及「依主要模型查表得到的 fallback 模型」，格式如下。沒有 fallback 時，代表失敗時不改用其他供應商。
 #     "fallback": { "provider": "codex", "models": { "<主要模型>": "<fallback 模型>" } }
+# - fallback 的供應商與模型不能兩者都和主要的相同：改用 fallback 等於重送同一個請求，所以會失敗；只換供應商或只換模型都可以。
 # - provider 只能是 anthropic、openai、google、codex（主要與 fallback 都一樣）。
 # - model 必須是文字，不能是空的，只能由英文字母、數字、「.」、「_」、「-」組成。
 #   這些值之後會寫進 GITHUB_OUTPUT 與 workflow 的訊息，所以不能含換行或其他特殊字元。
@@ -233,6 +234,11 @@ main() {
     fi
     require_model_name ".github/lkai.json 的 fallback.models 中，「${model}」對應的 fallback 模型" "$fallback_model_json"
     fallback_model="$checked_value"
+
+    # fallback 的供應商與模型兩者都和主要的相同時，改用 fallback 等於重送同一個請求，沒有意義，所以視為設定錯誤
+    if [ "$fallback_provider" = "$provider" ] && [ "$fallback_model" = "$model" ]; then
+      fail ".github/lkai.json 的「${profile}」設定中，fallback 的供應商與模型和主要的完全相同（${provider} / ${model}），改用 fallback 等於重送同一個請求；請在 .github/lkai.json 的 fallback 改用不同的供應商或模型"
+    fi
   fi
 
   # 全部檢查都通過才印出結果
