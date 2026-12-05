@@ -103,7 +103,10 @@ jobs:
     # 和 Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix 共用同一個 group（名稱不含 workflow，三個 workflow 必須完全相同），三個修正 job 排隊執行：
     # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
     # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免三個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）。
-    # GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時原本等待的會被取消；被取消的那個會在前一個推回後，由新的 run 重新判斷，修正不會遺失
+    # GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時，原本等待的那個會被取消。
+    # 被取消的那個能不能補上，要看執行中的那個修正 job 有沒有把 commit 推回：推回的 commit 會觸發新的 run，由新的 run 重新判斷還有沒有東西要修，這時才補得上；
+    # 執行中的那個若沒有推回（例如後端的 Ruff 或 gofmt 修不掉、推回前確認失敗，Web 的 Prettier 遇到語法錯誤，或設定檢查、產生 App token 失敗），就不會有新的 run，被取消的那個沒有人補：
+    # 它所屬 workflow 的檢查 job 在同 repo 的 PR 上維持通過，只留下一個顯示為已取消（cancelled）的修正 job，格式問題要等下一次推送（觸發新的 run 重新判斷）或手動重新執行那個 run 才會處理，做法見 infra/README.md
     # （actionlint 1.7.12 不認得 queue: max，所以不使用）
     concurrency:
       group: autofix-pr-${{ github.event.pull_request.number }}
@@ -163,15 +166,15 @@ jobs:
           ref: ${{ github.head_ref }}
           token: ${{ steps.app-token.outputs.token }}
 
-      # 以 commit SHA 固定第三方 action：這個 job 可寫入，checkout 保留了推送用的 token，tag 可以被移動，SHA 不會；升級時兩個 job 一起改，行尾註解寫對應的版本。
-      # cache 預設就是 false，這裡明寫出來：可寫入的 job 不還原快取
+      # 以 commit SHA 固定第三方 action：這個 job 讀得到 App 的私鑰，checkout 也保留了推送用的 App token，tag 可以被移動，SHA 不會；升級時兩個 job 一起改，行尾註解寫對應的版本。
+      # cache 預設就是 false，這裡明寫出來：會把修正推回 repo 的 job 不還原快取
       - name: Setup pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 10
           cache: false
 
-      # 可寫入的 job 不還原快取（快取內容可能被別的 run 寫入，會影響推回 repo 的修正），所以拿掉 cache: pnpm。
+      # 會把修正推回 repo 的 job 不還原快取（快取內容可能被別的 run 寫入，會影響推回 repo 的修正），所以拿掉 cache: pnpm。
       # apps/web/package.json 沒有 packageManager 欄位，setup-node 的自動快取目前不會啟動；
       # 明寫 package-manager-cache: false，避免日後加了這個欄位後悄悄開啟
       - name: Setup Node.js
@@ -182,7 +185,11 @@ jobs:
           registry-url: https://npm.pkg.github.com
           scope: '@leoho0722'
 
-      # 不執行任何相依套件的安裝腳本：這個 job 的 checkout 保留了可寫入的 App token（在 .git/config），Prettier 不需要安裝腳本。
+      # 不執行任何相依套件的安裝腳本：這個 job 的 checkout 保留了推送用的 App token（在 .git/config），Prettier 不需要安裝腳本。
+      # 注意 --ignore-scripts 只是減少不必要執行的程式，不是把 PR 的程式隔離在外：Prettier 的版本來自 PR 分支的 pnpm-lock.yaml，
+      # 執行 pnpm format 時也會載入 PR 分支上的 Prettier 設定檔（例如 prettier.config.js）與 plugin，這些都可能是可執行的程式。
+      # 這樣的風險可以接受：這個 job 只在來自本 repo 的 PR 上執行（PR 作者本來就有寫入權限，fork 的 PR 不會進來），
+      # 而且 App 沒有 Workflows 權限、推不動 workflow 檔，所以風險和原本用可寫入的 GITHUB_TOKEN 推回時相同。
       # NODE_AUTH_TOKEN 用 GITHUB_TOKEN，它只有讀取 GitHub Packages 的權限，讀取 @leoho0722 的套件就夠了
       - name: Install dependencies without lifecycle scripts
         env:

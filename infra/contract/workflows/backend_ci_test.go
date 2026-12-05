@@ -373,7 +373,10 @@ func TestBackendCIConcurrency(t *testing.T) {
 // 三個修正 job (Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix、Web CI 的 format-autofix) 分屬三個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：
 // 後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
 // 排隊時不取消執行中的修正 job，避免不同 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回 (git push 在遠端是原子更新，被取消也不會停在一半)。
-// GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時原本等待的會被取消，被取消的那個由推回的 commit 觸發的新 run 重新判斷，修正不會遺失。
+// GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時原本等待的會被取消；
+// 被取消的那個能不能補上，要看執行中的那個修正 job 有沒有把 commit 推回：推回的 commit 會觸發新的 run，由新的 run 重新判斷還有沒有東西要修，這時才補得上；
+// 執行中的那個若沒有推回 (例如推回前確認失敗而修不掉、設定檢查失敗或產生 App token 失敗)，就不會有新的 run，被取消的那個沒有人補，
+// 它所屬 workflow 的檢查 job 在同 repo 的 PR 上維持通過，只留下一個顯示為已取消的修正 job，要等下一次推送或手動重新執行那個 run 才會處理 (這部分是 GitHub 的行為，測試只確認 group 與 cancel-in-progress)。
 func TestBackendCIAutofixQueue(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	requireAutofixQueue(t, workflow, backendCILintAutofixJob)

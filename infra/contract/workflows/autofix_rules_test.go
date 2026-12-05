@@ -219,7 +219,8 @@ func requireNoUnsafeFixes(t *testing.T, workflow *contract.Workflow) {
 }
 
 // setupCacheProblems 檢查步驟清單裡的安裝工具步驟，回傳所有不符之處 (全部符合時是空清單)：
-// 至少要有一個 uses 以 actionPrefix 開頭的步驟 (prefix 要含 @，才不會誤認名稱只是前綴相同的其他 action)，
+// 至少要有一個 uses 指向 actionPrefix 去掉結尾 @ 之後的名稱的步驟，
+// 比對方式見 usesActionNamed：不分大小寫 (GitHub 解析 action 名稱時不分大小寫，Astral-Sh/Setup-UV@v10 也是同一個 action)，名稱只是前綴相同的其他 action 不算；
 // 而且每一個的 with.<key> 都必須明確寫 false；沒寫 (預設值可能開啟快取) 或寫成其他值 (true、運算式) 都算問題。
 // 快取的內容可能被別的 run 寫入，可寫入、會把修正推回 repo 的 job 不還原快取。
 func setupCacheProblems(steps []stepView, actionPrefix, key string) []string {
@@ -227,7 +228,7 @@ func setupCacheProblems(steps []stepView, actionPrefix, key string) []string {
 	var problems []string
 	found := 0
 	for index, step := range steps {
-		if !strings.HasPrefix(step.Uses, actionPrefix) {
+		if !usesActionNamed(step.Uses, action) {
 			continue
 		}
 		found++
@@ -245,7 +246,7 @@ func setupCacheProblems(steps []stepView, actionPrefix, key string) []string {
 	return problems
 }
 
-// requireSetupCacheDisabled 確認 workflow 裡 jobName 這個可寫入的 job，每個 uses 以 actionPrefix 開頭的步驟都明確把 with.<key> 設成 false (見 setupCacheProblems)。
+// requireSetupCacheDisabled 確認 workflow 裡 jobName 這個可寫入的 job，每個 uses 指向 actionPrefix (去掉結尾 @ 之後的名稱，不分大小寫) 的步驟都明確把 with.<key> 設成 false (見 setupCacheProblems)。
 func requireSetupCacheDisabled(t *testing.T, workflow *contract.Workflow, jobName, actionPrefix, key string) {
 	t.Helper()
 	steps := jobSteps(t, mustJob(t, workflow, jobName), jobName)
@@ -483,8 +484,10 @@ type setupCacheCase struct {
 }
 
 // TestSetupCacheProblems 確認可寫入的 job 關閉快取的規則 (setup-uv 的 enable-cache、setup-go 的 cache)：
-// 每個符合的 action 步驟都明確寫 false 才通過；沒有 with、with 沒有這個輸入 (沒寫就是預設值)、寫 true、寫 auto、寫運算式、
-// 兩個步驟只有一個設好、沒有那個 action 的步驟 (含名稱只是前綴相同的 action、run 裡提到的名稱、別的 action 設了同名輸入)、
+// 每個符合的 action 步驟都明確寫 false 才通過 (action 名稱大小寫不同，例如 Astral-Sh/Setup-UV@v10.4.2，只要設對了一樣通過)；
+// 沒有 with、with 沒有這個輸入 (沒寫就是預設值)、寫 true、寫 auto、寫運算式、
+// 兩個步驟只有一個設好、action 名稱大小寫不同、又設了不允許的值 (不能因為換個大小寫就躲過檢查)、
+// 沒有那個 action 的步驟 (含名稱只是前綴相同的 action、run 裡提到的名稱、別的 action 設了同名輸入)、
 // 輸入名稱不對 (setup-go 寫 enable-cache) 都不通過。
 func TestSetupCacheProblems(t *testing.T) {
 	const (
@@ -502,9 +505,17 @@ func TestSetupCacheProblems(t *testing.T) {
 		return step
 	}
 
+	// withUses 回傳 uses 換成指定內容的步驟複本，用來寫出 action 名稱大小寫不同的案例
+	withUses := func(step stepView, uses string) stepView {
+		step.Uses = uses
+		return step
+	}
+
 	cases := []setupCacheCase{
 		{"setup-uv 的 enable-cache: false", []stepView{uvOff}, uvPrefix, uvKey, ""},
 		{"setup-go 的 cache: false", []stepView{goOff}, goPrefix, goKey, ""},
+		{"action 名稱大小寫不同的 setup-uv，enable-cache: false", []stepView{withUses(uvOff, "Astral-Sh/Setup-UV@v10.4.2")}, uvPrefix, uvKey, ""},
+		{"action 名稱大小寫不同的 setup-go，cache: false", []stepView{withUses(goOff, "Actions/Setup-Go@v6")}, goPrefix, goKey, ""},
 		{"前後還有別的步驟", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6"}, uvOff, {Name: "Install", Run: "uv sync --locked"}}, uvPrefix, uvKey, ""},
 		{"兩個 setup-uv 都設 false", []stepView{uvOff, uvOff}, uvPrefix, uvKey, ""},
 
@@ -517,6 +528,9 @@ func TestSetupCacheProblems(t *testing.T) {
 		{"enable-cache 是運算式", []stepView{withInputs(uvOff, map[string]string{"enable-cache": "${{ inputs.cache }}"})}, uvPrefix, uvKey, "必須設 enable-cache: false"},
 		{"enable-cache 是空字串", []stepView{withInputs(uvOff, map[string]string{"enable-cache": ""})}, uvPrefix, uvKey, "必須設 enable-cache: false"},
 		{"兩個 setup-uv 只有第一個設 false", []stepView{uvOff, withInputs(uvOff, map[string]string{})}, uvPrefix, uvKey, "第 2 個步驟 (Set up uv)"},
+		{"action 名稱大小寫不同的 setup-uv，enable-cache: true", []stepView{withUses(withInputs(uvOff, map[string]string{"enable-cache": "true"}), "Astral-Sh/Setup-UV@v10.4.2")}, uvPrefix, uvKey, "實際是 \"true\""},
+		{"action 名稱全大寫的 setup-uv，沒有 enable-cache", []stepView{withUses(withInputs(uvOff, map[string]string{"working-directory": "apps/backend"}), "ASTRAL-SH/SETUP-UV@v10.4.2")}, uvPrefix, uvKey, "沒有設 enable-cache: false"},
+		{"action 名稱大小寫不同的 setup-go，沒有 cache", []stepView{withUses(withInputs(goOff, map[string]string{"go-version-file": "apps/backend-go/go.mod"}), "Actions/Setup-Go@v6")}, goPrefix, goKey, "沒有設 cache: false"},
 
 		{"沒有任何步驟", nil, uvPrefix, uvKey, "沒有使用 astral-sh/setup-uv 的步驟"},
 		{"只有其他 action", []stepView{goOff}, uvPrefix, uvKey, "沒有使用 astral-sh/setup-uv 的步驟"},

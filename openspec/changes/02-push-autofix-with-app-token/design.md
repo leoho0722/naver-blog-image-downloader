@@ -63,7 +63,7 @@ GitHub App 已由使用者建立並安裝（2026-12-05）：名稱 `naverblog-im
 
 不採用 `gh auth setup-git`：它多一個設定 git 憑證的步驟，效果相同。
 
-看守規則要求：App token 步驟排在 checkout 之前，checkout 的 `token` 等於 `${{ steps.<App token 步驟的 id>.outputs.token }}`。修正 job 之後執行的 `uv sync` 與 ruff、gofmt、`pnpm install --ignore-scripts` 與 Prettier 讀得到這個憑證，和現在讀得到可寫入的 `GITHUB_TOKEN` 相同；它們只安裝 lockfile 鎖定的工具、不執行 PR 的程式（Web 以 `--ignore-scripts` 不執行相依套件的安裝腳本，維持現狀）。
+看守規則要求：App token 步驟排在 checkout 之前，checkout 的 `token` 等於 `${{ steps.<App token 步驟的 id>.outputs.token }}`。修正 job 之後執行的 `uv sync` 與 ruff、gofmt、`pnpm install --ignore-scripts` 與 Prettier 讀得到這個憑證，和改版前讀得到可寫入的 `GITHUB_TOKEN` 相同。這些工具都由 PR 分支決定：ruff 的版本來自 PR 分支的 `uv.lock`，gofmt 來自 `go.mod` 指定的 Go 版本，Prettier 的版本來自 PR 分支的 lockfile，Prettier 還會載入 PR 分支上的設定檔（例如 `prettier.config.js`）與 plugin，這些都可能是可執行的程式。修正 job 只在來自本 repo 的 PR 上執行，PR 作者本來就有這個 repo 的寫入權限；App 也沒有 Workflows 權限，所以風險和改版前相同。Web 以 `--ignore-scripts` 不執行相依套件的安裝腳本（維持現狀），這是減少不必要執行的程式，不是隔離（2026-12-05 PR #55 的 AI 審查指出原本「不執行 PR 的程式」的說法不精確）。
 
 ### 修正 commit 的作者改為 App 的 bot
 
@@ -98,7 +98,7 @@ Web 的修正 job 讀得到私鑰之後，要符合和後端修正 job 相同的
 - **`pnpm/action-setup` 以 commit SHA 固定**：讀得到私鑰的 job 一樣要以 SHA 固定第三方 action（`requireWriteJobsPinThirdPartyActions`）；`build-and-test` 也改用同一個 SHA，兩個 job 引用完全相同（`requireSameActionRef`），和 Backend CI 的 `astral-sh/setup-uv` 做法一致。01-align-backend-ci 的 Non-Goal 已記錄「之後可比照 Backend CI 改以 SHA 固定」。
 - **不還原快取**：`format-autofix` 的 `pnpm/action-setup` 明確設 `cache: false`（預設就是 false，明寫讓看守規則檢查得到）；`actions/setup-node` 拿掉 `cache: pnpm` 與 `cache-dependency-path`，並設 `package-manager-cache: false`。`apps/web/package.json` 沒有 `packageManager` 欄位，setup-node 的自動快取目前不會啟動，明寫 false 是避免日後加了欄位後悄悄開啟；setup-node 的 README 也建議權限較高的 workflow 關閉自動快取。和 01-align-backend-ci「可寫入的修正 job 關閉快取」的理由相同：快取內容可能被別的 run 寫入，會把修正推回 repo 的 job 不還原快取。`build-and-test` 是唯讀 job，維持 `cache: pnpm`。
 
-排隊的限制：GitHub 的 concurrency group 預設最多只有一個 pending，第三個排進來時，原本 pending 的那個會被取消。`queue: max` 可以讓多個 pending 排隊，但 Infra CI 使用的 actionlint 1.7.12 不認得 `queue`（2026-12-05 實測：`unexpected key "queue" for "concurrency" section`），所以不使用。三個修正 job 同時要排隊時（同一個 PR 同時有 Python、Go 與 Web 的格式問題），被取消的那個 workflow 會在執行中的修正 job 推回後、由 App token 觸發的新 run 重新判斷並修正，修正仍會推回；代價是較舊的 commit 上留下一個被取消的 job。
+排隊的限制：GitHub 的 concurrency group 預設最多只有一個 pending，第三個排進來時，原本 pending 的那個會被取消。`queue: max` 可以讓多個 pending 排隊，但 Infra CI 使用的 actionlint 1.7.12 不認得 `queue`（2026-12-05 實測：`unexpected key "queue" for "concurrency" section`），所以不使用。三個修正 job 同時要排隊時（同一個 PR 同時有 Python、Go 與 Web 的格式問題），被取消的那個要靠執行中的修正 job 真的推回：推回的 commit 觸發新的 run，由新的 run 重新判斷並修正，代價是較舊的 commit 上留下一個被取消的 job。執行中的修正 job 沒有推回時（後端推回前的確認失敗、Prettier 遇到語法錯誤、設定檢查或產生 App token 失敗），不會有新的 run，被取消的修正沒有人補：那個 workflow 的檢查 job 在來自本 repo 的 PR 上維持通過，只留下一個顯示為已取消的修正 job，要等下一次推送或在 Actions 頁面重新執行（Re-run）那個 run 才會處理；`infra/README.md` 寫明看到已取消的修正 job 時的處理方式（2026-12-05 PR #55 的 AI 審查指出原本「修正仍會推回」的說法過度）。
 
 ### 推回後的連鎖執行
 
@@ -162,7 +162,8 @@ App token 推回的 commit 會觸發 `pull_request` 的 `synchronize`，這時�
 - [`main` 沒有分支保護時，App token 能直接推到 `main`] -> 和現在可寫入的 `GITHUB_TOKEN` 相同；修正 job 只在 PR 上執行，推送目標是 PR 分支（checkout 的 `ref` 是 PR 分支）。
 - [日後移除 App 或設定] -> 來自本 repo 的 PR 有格式問題時修正 job 會失敗，錯誤訊息說明要設定什麼。
 - [每次自動修正都會多跑一輪 CI 與 PR AI Review] -> 這正是讓必要檢查能運作所需要的；修正 job 只在有問題時執行，次數和現在相同。
-- [三個修正 job 同時排隊時，其中一個 pending 會被取消] -> 見「Web CI 修正 job 的配套」的排隊限制；App token 推回後的新 run 會補上修正。
+- [三個修正 job 同時排隊時，其中一個 pending 會被取消] -> 見「Web CI 修正 job 的配套」的排隊限制：執行中的修正 job 推回時，由推回的 commit 觸發的新 run 補上；它沒有推回時，被取消的修正要等下一次推送或手動重新執行那個 run，處理方式寫在 `infra/README.md`。
+- [修正 job 會執行 PR 分支決定的工具與設定（ruff、gofmt、Prettier 的版本，以及 Prettier 的設定檔與 plugin），它們讀得到 checkout 留下的 App token] -> 修正 job 只在來自本 repo 的 PR 上執行，PR 作者本來就有寫入權限；App 只有 Contents 讀寫、沒有 Workflows 權限，token 只涵蓋這個 repo、job 結束時撤銷；風險和改版前使用可寫入的 `GITHUB_TOKEN` 相同。
 - [Web CI 在 fork 的 PR 上本來就無法正確 checkout] -> `build-and-test` 以 `github.head_ref` 為 `ref` checkout 本 repo，fork 的分支不存在時 checkout 失敗；屬既有問題，不在這次範圍（見 Non-Goals）。
 - [`actions/create-github-app-token` 與 `pnpm/action-setup` 的版本要手動更新] -> repo 沒有 Dependabot 或 Renovate；以 commit SHA 固定並在註解標明版本，升級時連同 SHA 一起改，和其他以 SHA 固定的 action 相同。
 

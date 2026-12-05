@@ -48,7 +48,8 @@ const (
 )
 
 // setupNodeCacheUnsetProblems 檢查步驟清單裡的 actions/setup-node 步驟，回傳所有不符之處 (全部符合時是空清單)：
-// 至少要有一個 uses 以 webCISetupNodeActionPrefix 開頭的步驟 (含 @，才不會誤認名稱只是前綴相同的其他 action)，
+// 至少要有一個 uses 指向 actions/setup-node (webCISetupNodeActionPrefix 去掉 @ 之後的名稱) 的步驟，
+// 比對方式見 usesActionNamed：不分大小寫 (GitHub 解析 action 名稱時不分大小寫，Actions/Setup-Node@v6 也是同一個 action)，名稱只是前綴相同的其他 action 不算；
 // 而且每一個的 with 都不能設 cache：輸入名稱不分大小寫 (CACHE 與 cache 是同一個輸入)，不論值是 pnpm、false 還是運算式都算問題。
 // 可寫入、會把修正推回 repo 的 job 不還原快取：快取的內容可能被別的 run 寫入，會影響推回 repo 的修正；
 // 關閉快取是 package-manager-cache: false (由 requireSetupCacheDisabled 檢查)，這裡再確認沒有另外設 cache 把快取開回來。
@@ -57,7 +58,7 @@ func setupNodeCacheUnsetProblems(steps []stepView) []string {
 	var problems []string
 	found := 0
 	for index, step := range steps {
-		if !strings.HasPrefix(step.Uses, webCISetupNodeActionPrefix) {
+		if !usesActionNamed(step.Uses, action) {
 			continue
 		}
 		found++
@@ -208,8 +209,10 @@ func TestWebCISetupPnpmSameRef(t *testing.T) {
 }
 
 // TestSetupNodeCacheUnsetProblems 確認 actions/setup-node 不能設 cache 的規則：
-// 每個 actions/setup-node 步驟的 with 都沒有 cache 才通過 (沒有 with、只設 package-manager-cache: false 與其他輸入、前後還有別的步驟都可以)；
+// 每個 actions/setup-node 步驟的 with 都沒有 cache 才通過 (沒有 with、只設 package-manager-cache: false 與其他輸入、前後還有別的步驟、
+// action 名稱大小寫不同 (例如 Actions/Setup-Node@v6，GitHub 解析 action 名稱時不分大小寫) 而且沒有設 cache 都可以)；
 // 設了 cache: pnpm、設了 cache: false (不論值是什麼，有設就不行)、輸入名稱大小寫不同的 CACHE、兩個步驟只有一個設好、
+// action 名稱大小寫不同、又設了 cache (不能因為換個大小寫就躲過檢查)、
 // 沒有 actions/setup-node 的步驟 (含名稱只是前綴相同的 action、run 裡提到的名稱、別的 action 設了同名輸入)、完全沒有步驟都不通過。
 func TestSetupNodeCacheUnsetProblems(t *testing.T) {
 	// nodeOff 是符合規定的 setup-node 步驟：關閉自動快取、保留 GitHub Packages 的設定，沒有設 cache
@@ -218,6 +221,12 @@ func TestSetupNodeCacheUnsetProblems(t *testing.T) {
 	// withInputs 回傳 with 換成指定內容的步驟複本，讓每個案例只寫出和正確寫法不同的地方
 	withInputs := func(step stepView, inputs map[string]string) stepView {
 		step.With = inputs
+		return step
+	}
+
+	// withUses 回傳 uses 換成指定內容的步驟複本，用來寫出 action 名稱大小寫不同的案例
+	withUses := func(step stepView, uses string) stepView {
+		step.Uses = uses
 		return step
 	}
 
@@ -230,6 +239,7 @@ func TestSetupNodeCacheUnsetProblems(t *testing.T) {
 		{"沒有 with", []stepView{withInputs(nodeOff, nil)}, ""},
 		{"前後還有別的步驟", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6"}, nodeOff, {Name: "Install", Run: "pnpm install --frozen-lockfile --ignore-scripts"}}, ""},
 		{"兩個步驟都沒有設 cache", []stepView{nodeOff, nodeOff}, ""},
+		{"action 名稱大小寫不同 (Actions/Setup-Node) 而且沒有設 cache", []stepView{withUses(nodeOff, "Actions/Setup-Node@v6")}, ""},
 
 		{"cache: pnpm", []stepView{withInputs(nodeOff, map[string]string{"node-version": "26", "cache": "pnpm"})}, wantCache},
 		{"cache: pnpm 加上 cache-dependency-path (舊寫法)", []stepView{withInputs(nodeOff, map[string]string{"node-version": "26", "cache": "pnpm", "cache-dependency-path": "apps/web/pnpm-lock.yaml"})}, wantCache},
@@ -237,6 +247,8 @@ func TestSetupNodeCacheUnsetProblems(t *testing.T) {
 		{"cache 是運算式", []stepView{withInputs(nodeOff, map[string]string{"cache": "${{ inputs.cache }}"})}, wantCache},
 		{"輸入名稱大小寫不同的 CACHE", []stepView{withInputs(nodeOff, map[string]string{"CACHE": "pnpm"})}, "設了 CACHE"},
 		{"兩個步驟只有第二個設了 cache", []stepView{nodeOff, withInputs(nodeOff, map[string]string{"cache": "pnpm"})}, "第 2 個步驟 (Setup Node.js)"},
+		{"action 名稱大小寫不同 (Actions/Setup-Node) 而且設了 cache: pnpm", []stepView{withUses(withInputs(nodeOff, map[string]string{"node-version": "26", "cache": "pnpm"}), "Actions/Setup-Node@v6")}, wantCache},
+		{"action 名稱全大寫而且設了 cache: false", []stepView{withUses(withInputs(nodeOff, map[string]string{"node-version": "26", "cache": "false"}), "ACTIONS/SETUP-NODE@v6")}, wantCache},
 
 		{"沒有任何步驟", nil, wantNone},
 		{"只有其他 action", []stepView{{Name: "Checkout code", Uses: "actions/checkout@v6"}}, wantNone},

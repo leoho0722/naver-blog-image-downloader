@@ -18,7 +18,7 @@ import (
 // 另外，修正 job 的 checkout 必須用這個 token (checkout 的 token 輸入取自 App token 步驟的輸出)，留在 .git/config 的憑證才是 App token，
 // 之後的 git push 才會以它推送，推回的 commit 才會觸發 CI。
 // 規則只看一個 job 的步驟清單，job 層級與 workflow 層級的 env 不在範圍內。
-// 預計由 Backend CI、Backend Go CI 與 Web CI 的測試，對各自的自動修正 job 呼叫 requireAppTokenStep 與 requireCheckoutUsesAppToken；每條規則都有對應的表格測試。
+// 由 Backend CI、Backend Go CI 與 Web CI 的測試，對各自的自動修正 job 呼叫 requireAppTokenStep 與 requireCheckoutUsesAppToken；每條規則都有對應的表格測試。
 
 // appTokenActionPrefix 是產生 GitHub App 安裝 token 的 action 在步驟 uses 的開頭 (含 @，才不會誤認名稱只是前綴相同的其他 action)。
 const appTokenActionPrefix = "actions/create-github-app-token@"
