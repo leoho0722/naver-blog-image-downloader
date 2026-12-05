@@ -182,7 +182,7 @@ func TestBackendGoCDTriggerAndWorkflowSettings(t *testing.T) {
 
 // TestBackendGoCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-backend-component.yml 呼叫 reusable workflow，
 // 而且只是呼叫 (沒有 runs-on、steps 與 environment)；傳入的輸入都是 reusable workflow 宣告過的，必填的輸入都有傳；
-// secret 以指名的方式逐一傳入 (不是 inherit)，鍵剛好是 AWS_ACCOUNT_ID 加 release 用的三個 LKAI_* 金鑰，每個都是同名的 ${{ secrets.<名稱> }}
+// secret 以指名的方式逐一傳入 (不是 inherit)，鍵剛好是 AWS_ACCOUNT_ID 加 release 用的四個 LKAI_* 金鑰，每個都是同名的 ${{ secrets.<名稱> }}
 // (帳號 ID 只存在 production environment，仍須由呼叫端傳入，沒傳時被呼叫的 workflow 讀到的是空字串；
 // 宣告 environment: production 的 deploy job 拿到的是 environment 的值)，呼叫端也不讀取任何 variable。
 func TestBackendGoCDCallsReusableWorkflow(t *testing.T) {

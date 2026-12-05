@@ -20,7 +20,8 @@ name: Deploy Backend Component
 #   這裡刻意不設任何 concurrency，避免和呼叫端的 group 互相卡死。
 # - 授予這裡各 job 需要的最大權限（contents: write、id-token: write）；權限只能沿呼叫鏈維持或縮小，
 #   所以這裡的 workflow 與各 job 再各自縮小。
-# - 以指名方式傳入四個 secret，不使用 secrets: inherit：帳號 ID（AWS_ACCOUNT_ID）與 release 撰寫 Release Notes 用的三個金鑰（LKAI_*）。
+# - 以指名方式傳入五個 secret，不使用 secrets: inherit：帳號 ID（AWS_ACCOUNT_ID）與 release 撰寫 Release Notes 用的四個金鑰
+#   （LKAI_*：三個 API 金鑰與 Codex 的 access token）。
 #   依 GitHub 文件（Reuse workflows 的 environment secret 一節）：呼叫端仍須傳入 secret，
 #   即使 secret 只存在 environment，也要以同名運算式指名傳入（AWS_ACCOUNT_ID 就是這樣，它只存在 production environment）；
 #   被呼叫的 workflow 裡宣告 environment 的 job（這裡是 deploy job 的 environment: production）會拿到該 environment 的值。
@@ -126,8 +127,9 @@ on:
       AWS_ACCOUNT_ID:
         description: "帳號 ID：呼叫端必須以同名的 secrets 運算式指名傳入；它只存在 production environment，宣告 environment: production 的 deploy job 會拿到 environment 的值"
         required: true
-      # 以下三個是 lkai 撰寫 Release Notes 用的金鑰，只有 release job 讀取；
-      # 沒有傳入時 lkai 失敗，Release Notes 改用原始的 commit 記錄，不讓發版失敗
+      # 以下四個是 lkai 撰寫 Release Notes 用的金鑰（三個 API 金鑰與 Codex 的 access token），只有 release job 讀取；
+      # 主要供應商沒有回答時，lkai 會改用 fallback 供應商重送一次；Codex 的 access token 只有 fallback 供應商是 codex 時才用得到；
+      # 沒有傳入、或兩次都失敗時，Release Notes 改用原始的 commit 記錄，不讓發版失敗
       LKAI_ANTHROPIC_API_KEY:
         description: "lkai 使用的 Anthropic API 金鑰"
         required: false
@@ -136,6 +138,9 @@ on:
         required: false
       LKAI_GEMINI_API_KEY:
         description: "lkai 使用的 Gemini API 金鑰"
+        required: false
+      LKAI_CODEX_ACCESS_TOKEN:
+        description: "lkai 使用的 Codex access token（Codex auth.json 的 tokens.access_token，約 10 天到期）"
         required: false
 
 # workflow 層級不授予任何權限，由各 job 只宣告自己需要的權限
@@ -748,6 +753,7 @@ jobs:
           anthropic_api_key: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
           openai_api_key: ${{ secrets.LKAI_OPENAI_API_KEY }}
           gemini_api_key: ${{ secrets.LKAI_GEMINI_API_KEY }}
+          codex_access_token: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}
 
       # 同上，也是從 head_sha 檢出的目錄載入的例外（見檔頭）；這個 job 沒有任何 AWS 權限，只有 contents: write，所以風險有限
       - name: Create release

@@ -1,16 +1,22 @@
 name: GitHub Scripts Test
 
-# 執行 .github/scripts/ 底下 Node script 的單元測試（目前是 PR AI 審查用的 ai-review/）。
-# 只在這些 script 或這個 workflow 本身有變動時執行。
+# 執行 .github/scripts/ 底下兩層的 Node 單元測試：
+#   - .github/scripts/*.test.mjs：lkai 的設定解析與共用函式（resolve-lkai-config、lkai-helpers）
+#   - .github/scripts/ai-review/*.test.mjs：PR AI 審查
+# 在這些 script、lkai 設定檔（.github/lkai.json）或這個 workflow 本身有變動時執行：
+# 設定檔測試會讀 repo 實際的 .github/lkai.json，只改設定檔的 PR 也要跑，
+# 缺少 fallback 對應時才會在 PR 階段就失敗，不會等到發版的 release job。
 on:
   pull_request:
     paths:
       - '.github/scripts/**'
+      - '.github/lkai.json'
       - '.github/workflows/github-scripts-test.yml'
   push:
     branches: [main]
     paths:
       - '.github/scripts/**'
+      - '.github/lkai.json'
       - '.github/workflows/github-scripts-test.yml'
 
 permissions:
@@ -32,5 +38,5 @@ jobs:
           node-version: 24
 
       # 以 glob 指定測試檔：Node 24 的 --test 不接受資料夾參數（會把資料夾當成要執行的模組）
-      - name: Run ai-review tests
-        run: node --test '.github/scripts/ai-review/*.test.mjs'
+      - name: Run .github/scripts tests (lkai config and helpers, PR AI review)
+        run: node --test '.github/scripts/*.test.mjs' '.github/scripts/ai-review/*.test.mjs'

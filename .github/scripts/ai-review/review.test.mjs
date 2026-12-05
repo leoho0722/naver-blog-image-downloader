@@ -8,11 +8,18 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildReview, COMMENT_MARKER, loadChunkResults, REVIEW_MARKER, ReviewError, runMarker } from './review.mjs';
+import { buildModelLabel, buildReview, COMMENT_MARKER, loadChunkResults, REVIEW_MARKER, ReviewError, runMarker } from './review.mjs';
 
+// ai-review.mjs（命令列進入點）的絕對路徑
 const CLI = join(dirname(fileURLToPath(import.meta.url)), 'ai-review.mjs');
+// 測試用的 PR head SHA（40 個字元）
 const HEAD = 'a'.repeat(40);
+// 測試用的 run 識別字串
 const RUN_ID = '123-1';
+// 主要供應商與模型（run_lkai 寫在 .used 的格式）
+const PRIMARY_LABEL = 'anthropic / claude-opus-5-5';
+// fallback 的供應商與模型（run_lkai 寫在 .used 的格式）
+const FALLBACK_LABEL = 'codex / gpt-6.2-astra';
 
 /**
  * 產生一份 plan：每段的檔案都是 reviewed，可留言行是 1–20。
@@ -67,24 +74,36 @@ function withResults(chunks, callback) {
   }
 }
 
-/** 直接以 buildReview 組出結果 */
+/**
+ * 直接以 buildReview 組出結果。
+ * 各段實際作答的組合（.used）以資料帶入：chunkOutputs 每一筆的 used 欄位，不經過檔案；
+ * 彙整請求的組合用 options.synthesisUsed；沒有指定的 modelLabel 預設是主要組合，指定 undefined 表示沒有主要組合。
+ */
 function build(plan, chunkOutputs, options = {}) {
   let output;
   withResults(chunkOutputs, (dir) => {
     output = buildReview({
       plan,
-      results: loadChunkResults(plan, dir),
+      results: loadChunkResults(plan, dir).map((result, i) => ({ ...result, used: chunkOutputs[i]?.used ?? null })),
       synthesisRaw: options.synthesisRaw ?? null,
+      synthesisUsed: options.synthesisUsed ?? null,
       headSha: options.headSha ?? HEAD,
       runId: RUN_ID,
       warnChunks: options.warnChunks,
-      modelLabel: 'anthropic / claude-opus-5-5',
+      modelLabel: Object.hasOwn(options, 'modelLabel') ? options.modelLabel : PRIMARY_LABEL,
     });
   });
   return output;
 }
 
-const ok = (value) => ({ status: '0', out: answer(value) });
+/** 一段成功的結果；used 是這一段實際作答的組合（.used 的內容），沒有記錄時省略 */
+const ok = (value, used = null) => ({ status: '0', out: answer(value), used });
+
+/** 取出 review 本文中的標題那一行 */
+const headingOf = (review) => review.body.split('\n').find((line) => line.startsWith('### 🤖 LKAIKit Review'));
+
+/** 彙整請求的合格回答 */
+const synthesisAnswer = answer({ summary: '彙整', conclusion: '結論' });
 
 // spectra-scenario: pr-ai-review / Single chunk skips synthesis
 test('只有一段時不送彙整請求，直接使用那一段的總評，並發出 inline comment', () => {
@@ -609,4 +628,224 @@ test('自動產生檔很多時，本文的清單只列 100 個並註明數量，
   assert.ok(!outcome.warnings.some((warning) => warning.includes('長度上限')));
   assert.match(summaryMarkdown, /number-2999\/SKILL\.md/);
   assert.doesNotMatch(summaryMarkdown, /另有 2900 個/);
+});
+
+// ---------------------------------------------------------------------------
+// 標題的模型標籤：由 build-review 依「實際被採用」的請求組出
+// ---------------------------------------------------------------------------
+
+test('buildModelLabel：依送出順序列出，重複的只列第一次，以「、」串接', () => {
+  assert.equal(buildModelLabel([PRIMARY_LABEL], PRIMARY_LABEL), PRIMARY_LABEL);
+  assert.equal(buildModelLabel([PRIMARY_LABEL, FALLBACK_LABEL], PRIMARY_LABEL), `${PRIMARY_LABEL}、${FALLBACK_LABEL}`);
+  // 順序依送出順序，不是依字母排序
+  assert.equal(buildModelLabel([FALLBACK_LABEL, PRIMARY_LABEL], PRIMARY_LABEL), `${FALLBACK_LABEL}、${PRIMARY_LABEL}`);
+  // 重複的組合保留第一次出現的位置
+  assert.equal(
+    buildModelLabel([PRIMARY_LABEL, FALLBACK_LABEL, PRIMARY_LABEL, FALLBACK_LABEL], PRIMARY_LABEL),
+    `${PRIMARY_LABEL}、${FALLBACK_LABEL}`,
+  );
+  // 全部相同只列一個
+  assert.equal(buildModelLabel([FALLBACK_LABEL, FALLBACK_LABEL], PRIMARY_LABEL), FALLBACK_LABEL);
+});
+
+test('buildModelLabel：略過 null、undefined、空字串與只有空白的項目', () => {
+  assert.equal(buildModelLabel([null, FALLBACK_LABEL, undefined, '', '  ', PRIMARY_LABEL], PRIMARY_LABEL), `${FALLBACK_LABEL}、${PRIMARY_LABEL}`);
+  // 前後的空白不影響去重
+  assert.equal(buildModelLabel([`${FALLBACK_LABEL}\n`, ` ${FALLBACK_LABEL}`], PRIMARY_LABEL), FALLBACK_LABEL);
+});
+
+test('buildModelLabel：全部被略過或沒有請求時回傳主要組合；主要組合也沒有時回傳空字串', () => {
+  assert.equal(buildModelLabel([null, '', undefined], PRIMARY_LABEL), PRIMARY_LABEL);
+  assert.equal(buildModelLabel([], PRIMARY_LABEL), PRIMARY_LABEL);
+  assert.equal(buildModelLabel([null, ''], undefined), '');
+  assert.equal(buildModelLabel([], undefined), '');
+});
+
+// spectra-scenario: pr-ai-review / Primary failure is answered by the fallback model / Anthropic credits are exhausted
+test('單段改用 fallback 並取得有效結果：標題是 fallback 的組合，不含主要組合', () => {
+  const plan = makePlan([['a.ts']]);
+  const { review } = build(plan, [ok({ summary: '總評', verdict: 'no_concerns', findings: [] }, FALLBACK_LABEL)]);
+
+  assert.equal(headingOf(review), `### 🤖 LKAIKit Review（${FALLBACK_LABEL}）`);
+  assert.doesNotMatch(headingOf(review), /anthropic/);
+});
+
+// spectra-scenario: pr-ai-review / Mixed providers are all named in the heading
+// spectra-scenario: pr-ai-review / Mixed providers are all named in the heading / second chunk falls back
+test('兩段都有效、第 2 段改用 fallback、彙整被採用：標題依送出順序列出兩個組合，重複的只列一次', () => {
+  const plan = makePlan([['a.ts'], ['b.ts']]);
+  const { review } = build(
+    plan,
+    [
+      ok({ summary: '一', verdict: 'no_concerns', findings: [] }, PRIMARY_LABEL),
+      ok({ summary: '二', verdict: 'no_concerns', findings: [] }, FALLBACK_LABEL),
+    ],
+    { synthesisRaw: synthesisAnswer, synthesisUsed: PRIMARY_LABEL },
+  );
+
+  assert.equal(headingOf(review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}、${FALLBACK_LABEL}）`);
+});
+
+// spectra-scenario: pr-ai-review / Mixed providers are all named in the heading
+test('被採用的彙整的組合排在各段之後：各段都用主要組合、彙整改用 fallback 時兩個都列出', () => {
+  const plan = makePlan([['a.ts'], ['b.ts']]);
+  const { review } = build(
+    plan,
+    [
+      ok({ summary: '一', verdict: 'no_concerns', findings: [] }, PRIMARY_LABEL),
+      ok({ summary: '二', verdict: 'no_concerns', findings: [] }, PRIMARY_LABEL),
+    ],
+    { synthesisRaw: synthesisAnswer, synthesisUsed: FALLBACK_LABEL },
+  );
+
+  assert.equal(headingOf(review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}、${FALLBACK_LABEL}）`);
+});
+
+test('回答格式不合格的段落不列入標題：就算那一段是 fallback 作答、退出碼也是 0', () => {
+  const plan = makePlan([['a.ts'], ['b.ts']]);
+
+  // 只有一段，而且它的回答格式不合格：沒有任何有效結果，標題退回主要組合
+  const onlyInvalid = build(plan, [
+    { status: '0', out: '我忘了輸出 JSON', used: FALLBACK_LABEL },
+    { status: '1', out: '', used: null },
+  ]);
+  assert.equal(headingOf(onlyInvalid.review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}）`);
+
+  // 另一段有效時，只列有效那一段的組合；只有一段有效，不會有彙整
+  const oneValid = build(plan, [
+    ok({ summary: '一', verdict: 'no_concerns', findings: [] }, PRIMARY_LABEL),
+    { status: '0', out: '```json\n{"summary": 壞掉\n```', used: FALLBACK_LABEL },
+  ]);
+  assert.equal(headingOf(oneValid.review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}）`);
+  assert.deepEqual(oneValid.outcome.failedChunks, [2]);
+});
+
+test('失敗的段落不列入標題：主要與 fallback 都失敗時，.used 是 fallback 的組合也不列入', () => {
+  const plan = makePlan([['a.ts'], ['b.ts']]);
+  const { review } = build(plan, [
+    ok({ summary: '一', verdict: 'no_concerns', findings: [] }, PRIMARY_LABEL),
+    // 退出碼 64：兩次嘗試都失敗，.used 記的是最後一次嘗試（fallback）的組合
+    { status: '64', out: '', used: FALLBACK_LABEL },
+  ]);
+
+  assert.equal(headingOf(review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}）`);
+});
+
+test('彙整沒有被採用時，彙整的組合不列入標題：解析失敗、沒有彙整結果、或有效段落不到兩段', () => {
+  const plan = makePlan([['a.ts'], ['b.ts']]);
+  const validChunks = [
+    ok({ summary: '一', verdict: 'no_concerns', findings: [] }, PRIMARY_LABEL),
+    ok({ summary: '二', verdict: 'no_concerns', findings: [] }, PRIMARY_LABEL),
+  ];
+
+  // 彙整的回答不是合格的 JSON：改列各段總評，彙整的組合（fallback）不列入
+  const unparsable = build(plan, validChunks, { synthesisRaw: '這不是 JSON', synthesisUsed: FALLBACK_LABEL });
+  assert.equal(headingOf(unparsable.review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}）`);
+  assert.ok(unparsable.outcome.warnings.some((warning) => warning.includes('彙整總評失敗')));
+
+  // 沒有彙整結果（彙整請求失敗，沒有回答可用），就算還留著 .used 也不列入
+  const missing = build(plan, validChunks, { synthesisRaw: null, synthesisUsed: FALLBACK_LABEL });
+  assert.equal(headingOf(missing.review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}）`);
+
+  // 只有一段有效時不採用彙整（即使有彙整回答），彙整的組合不列入
+  const oneValid = build(plan, [validChunks[0], { status: '1', out: '', used: FALLBACK_LABEL }], {
+    synthesisRaw: synthesisAnswer,
+    synthesisUsed: FALLBACK_LABEL,
+  });
+  assert.equal(headingOf(oneValid.review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}）`);
+});
+
+test('有效段落或被採用的彙整的 .used 遺失時，只略過那一筆，其他照常列出', () => {
+  const plan = makePlan([['a.ts'], ['b.ts']]);
+
+  // 第 1 段的 .used 遺失（null）：只列第 2 段與彙整的組合
+  const firstMissing = build(
+    plan,
+    [
+      ok({ summary: '一', verdict: 'no_concerns', findings: [] }, null),
+      ok({ summary: '二', verdict: 'no_concerns', findings: [] }, FALLBACK_LABEL),
+    ],
+    { synthesisRaw: synthesisAnswer, synthesisUsed: null },
+  );
+  assert.equal(headingOf(firstMissing.review), `### 🤖 LKAIKit Review（${FALLBACK_LABEL}）`);
+
+  // 全部遺失：退回主要組合
+  const allMissing = build(
+    plan,
+    [ok({ summary: '一', verdict: 'no_concerns', findings: [] }, null), ok({ summary: '二', verdict: 'no_concerns', findings: [] }, '')],
+    { synthesisRaw: synthesisAnswer, synthesisUsed: null },
+  );
+  assert.equal(headingOf(allMissing.review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}）`);
+});
+
+test('沒有任何有效結果：標題是主要組合；連主要組合都沒有時標題不帶括號', () => {
+  const plan = makePlan([['a.ts'], ['b.ts']]);
+  const failedChunks = [
+    { status: '1', out: '', used: FALLBACK_LABEL },
+    { status: '2', out: '```json\n{"summary": "被截斷', used: PRIMARY_LABEL },
+  ];
+  assert.equal(headingOf(build(plan, failedChunks).review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}）`);
+  assert.equal(headingOf(build(plan, failedChunks, { modelLabel: undefined }).review), '### 🤖 LKAIKit Review');
+
+  // 沒有可審查的檔案（沒有任何段落）時也一樣
+  const noChunks = makePlan([]);
+  assert.equal(headingOf(build(noChunks, []).review), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}）`);
+  assert.equal(headingOf(build(noChunks, [], { modelLabel: undefined }).review), '### 🤖 LKAIKit Review');
+});
+
+/**
+ * 以命令列執行 build-review，回傳 review 本文中的標題那一行。
+ * plan 寫在 dir 底下的 plan.json，各段結果與 .used 也由呼叫端先寫在 dir 底下。
+ *
+ * @param {string} dir 放 plan 與各段結果的暫存資料夾
+ * @param {object} plan plan.json 的內容
+ * @param {string[]} extraArgs 要多加的命令列參數（例如 --synthesis、--model-label）
+ * @returns {string | undefined}
+ */
+function buildReviewHeadingByCli(dir, plan, extraArgs) {
+  const planPath = join(dir, 'plan.json');
+  writeFileSync(planPath, JSON.stringify(plan));
+  const out = join(dir, 'review');
+  const result = spawnSync(
+    process.execPath,
+    [CLI, 'build-review', '--plan', planPath, '--results', dir, '--head-sha', HEAD, '--run-id', RUN_ID, ...extraArgs, '--out', out],
+    { encoding: 'utf8' },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  return headingOf(JSON.parse(readFileSync(join(out, 'review.json'), 'utf8')));
+}
+
+// spectra-scenario: pr-ai-review / Mixed providers are all named in the heading
+test('命令列 build-review 讀取各段與彙整的 .used：只取第一行，只列有效的段落，空檔與遺失的略過', () => {
+  const plan = makePlan([['a.ts'], ['b.ts'], ['c.ts'], ['d.ts'], ['e.ts']]);
+  const valid = ok({ summary: '總評', verdict: 'no_concerns', findings: [] });
+  const chunks = [valid, valid, valid, valid, { status: '1', out: '' }];
+
+  withResults(chunks, (dir) => {
+    // 第 1 段：多行時只取第一行；第 2 段：fallback；第 3 段：空檔；第 4 段：沒有 .used；第 5 段：失敗（不列入）
+    writeFileSync(join(dir, 'chunk-1.out.used'), `${PRIMARY_LABEL}\n${FALLBACK_LABEL}\n`);
+    writeFileSync(join(dir, 'chunk-2.out.used'), `${FALLBACK_LABEL}\n`);
+    writeFileSync(join(dir, 'chunk-3.out.used'), '');
+    writeFileSync(join(dir, 'chunk-5.out.used'), 'openai / gpt-test\n');
+    // 彙整結果有被採用，它的 .used 是主要組合（和第 1 段重複，只列一次）
+    writeFileSync(join(dir, 'synthesis.out'), synthesisAnswer);
+    writeFileSync(join(dir, 'synthesis.out.used'), `${PRIMARY_LABEL}\n`);
+
+    const heading = buildReviewHeadingByCli(dir, plan, ['--synthesis', join(dir, 'synthesis.out'), '--model-label', PRIMARY_LABEL]);
+    assert.equal(heading, `### 🤖 LKAIKit Review（${PRIMARY_LABEL}、${FALLBACK_LABEL}）`);
+  });
+});
+
+test('命令列 build-review：沒有任何可用的 .used 時，標題使用 --model-label；沒有 --model-label 時不帶括號', () => {
+  const plan = makePlan([['a.ts'], ['b.ts']]);
+  const chunks = [ok({ summary: '一', verdict: 'no_concerns', findings: [] }), ok({ summary: '二', verdict: 'no_concerns', findings: [] })];
+
+  withResults(chunks, (dir) => {
+    // 各段與彙整都沒有 .used；彙整的 .used 也遺失
+    writeFileSync(join(dir, 'synthesis.out'), synthesisAnswer);
+    const synthesisArgs = ['--synthesis', join(dir, 'synthesis.out')];
+
+    assert.equal(buildReviewHeadingByCli(dir, plan, [...synthesisArgs, '--model-label', PRIMARY_LABEL]), `### 🤖 LKAIKit Review（${PRIMARY_LABEL}）`);
+    assert.equal(buildReviewHeadingByCli(dir, plan, synthesisArgs), '### 🤖 LKAIKit Review');
+  });
 });

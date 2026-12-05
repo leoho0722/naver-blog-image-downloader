@@ -113,6 +113,7 @@ jobs:
           anthropic_api_key: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
           openai_api_key: ${{ secrets.LKAI_OPENAI_API_KEY }}
           gemini_api_key: ${{ secrets.LKAI_GEMINI_API_KEY }}
+          codex_access_token: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}
 
       - name: Create release
         uses: ./.github/actions/create-release

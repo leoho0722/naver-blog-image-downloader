@@ -4,7 +4,9 @@
 # 用法：bash run-review.sh <collect | plan | review | publish>
 #   collect  收集上一輪仍未 resolve 的 AI 討論串，寫出 threads.json（需要 GH_TOKEN）
 #   plan     fetch base commit，產生 diff、替檔案分類並切段，並把要判斷的討論串放進提示詞（ai-review.mjs plan）
-#   review   分批送審每一段、需要時送彙整請求，最後組出要發布的 review（ai-review.mjs build-review）
+#   review   分批送審每一段、需要時送彙整請求，最後組出要發布的 review（ai-review.mjs build-review）；
+#            主要供應商沒有回答的請求會改用 fallback 重送一次，並發出 warning；
+#            標題的模型標籤由 build-review 依各請求實際作答的組合（.used）組出
 #   publish  發布 review（被拒時改發只有本文的版本）與檔案層級留言，對要收掉的討論串回覆並 resolve，並判定結果（需要 GH_TOKEN）
 #
 # 環境變數：
@@ -12,6 +14,10 @@
 #   PR_NUMBER、REPO               PR 編號與 owner/name
 #   GH_TOKEN                      gh 使用的 token，只有 collect 與 publish 需要（這個 script 不讀、不印）
 #   LKAI_PROVIDER、LKAI_MODEL     setup-lkai 輸出的供應商與模型；API 金鑰由 lkai 自己讀取
+#   LKAI_FALLBACK_PROVIDER、LKAI_FALLBACK_MODEL
+#                                 （選填）setup-lkai 輸出的 fallback 供應商與模型；主要供應商沒有回答時改用它重送一次，
+#                                 兩個都有值才啟用，只有其中一個或兩個都空就不啟用
+#   LKAI_CODEX_ACCESS_TOKEN       （選填）fallback 使用 codex 時的 access token，由 lkai 自己讀取；這個 script 不讀、不印
 #   MAX_CHUNK_LINES               每段的行數上限（預設 6000）
 #   MAX_PARALLEL_CHUNKS           同時送審的段數上限（預設 3）
 #   WARN_CHUNKS                   段數超過多少時發出警告（預設 6）
@@ -168,7 +174,12 @@ command_review() {
   total="$(jq '.chunks | length' "${plan_dir}/plan.json")" || fail "無法讀取規劃結果"
   echo "共 ${total} 段，每批最多同時送審 ${max_parallel} 段"
 
-  local start=1 end n
+  # 這一批的第一段段號
+  local start=1
+  # 這一批的最後一段段號
+  local end
+  # 目前處理的段號
+  local n
   while [ "$start" -le "$total" ]; do
     end=$((start + max_parallel - 1))
     [ "$end" -le "$total" ] || end="$total"
@@ -187,6 +198,8 @@ command_review() {
       if [ -s "${results_dir}/chunk-${n}.out.err" ]; then
         print_untrusted_text "$(cat "${results_dir}/chunk-${n}.out.err")" || true
       fi
+      # 這一段若改用了 fallback，發出 warning（同樣要等整批結束後才能印）
+      lkai_fallback_warning "${results_dir}/chunk-${n}.out" "第 ${n} 段"
       n=$((n + 1))
     done
     start=$((end + 1))
@@ -201,11 +214,16 @@ command_review() {
     local synthesis_status=0
     ask_lkai "${work_dir}/synthesis.md" "${work_dir}/synthesis.out" --max-output-tokens 16000 --timeout 300 || synthesis_status=$?
     echo "彙整請求：lkai 退出碼 ${synthesis_status}"
+    # 彙整請求若改用了 fallback，發出 warning
+    lkai_fallback_warning "${work_dir}/synthesis.out" "彙整請求"
     if [ "$synthesis_status" -eq 0 ]; then
       synthesis_args=(--synthesis "${work_dir}/synthesis.out")
     fi
   fi
 
+  # --model-label 是「沒有有效結果時標題顯示的主要供應商與模型」。
+  # 有有效結果時，標題的標籤由 build-review 依各請求的 .used（實際作答的供應商與模型）組出：
+  # 只列入它判斷為有效的段落與被採用的彙整，這裡不判斷退出碼，也不收集 .used。
   if ! node "$cli" build-review \
     --plan "${plan_dir}/plan.json" \
     --results "$results_dir" \
