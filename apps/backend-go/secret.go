@@ -84,7 +84,7 @@ func newAWSSecretClient(ctx context.Context) (secretValueGetter, error) {
 //
 // 讀到的金鑰只存在記憶體中，這裡不會把它寫進任何紀錄或錯誤文字。
 func resolveAnthropicAPIKey(ctx context.Context, getenv func(string) string, newClient secretClientFactory) (string, error) {
-	secretARN := strings.TrimSpace(getenv(anthropicSecretARNEnv))
+	secretARN  :=   strings.TrimSpace( getenv(anthropicSecretARNEnv) )
 	if secretARN == "" {
 		return getenv(anthropicAPIKeyEnv), nil
 	}
