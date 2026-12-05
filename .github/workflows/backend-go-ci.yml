@@ -1,7 +1,7 @@
 name: Backend Go CI
 
 # 檢查 Go 版 AI 照片解析器：格式、靜態檢查與測試；格式檢查是獨立的 format job。
-# 在來自本 repo 的 PR 上若 gofmt 格式不符，由 format-autofix job 自動修正並推回 PR 分支；
+# 在來自本 repo 的 PR 上若 gofmt 格式不符，由 format-autofix job 自動修正，並以 GitHub App 的安裝 token 推回 PR 分支（推回的 commit 會像一般推送一樣觸發 CI）；
 # 其他情況（push 到 main、手動執行、來自 fork 的 PR）格式不符會直接讓 format job 失敗。
 # 只有 Go 程式（含版號檔 apps/backend-go/VERSION）、它的測試資料、AI 解析器相關的模板與參數檔（測試與正式）、
 # infra/contract 的測試，以及 Go 測試會讀取的 infra/ 檔案變動時才會執行。
@@ -58,7 +58,7 @@ jobs:
     name: Format Check
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # 只檢查，不需要寫入權限；可寫入的是 format-autofix job
+    # 只檢查，不需要寫入權限；推回修正是 format-autofix job 的事，它以 GitHub App 的 token 寫入
     permissions:
       contents: read
     defaults:
@@ -139,34 +139,79 @@ jobs:
   format-autofix:
     name: Auto-fix gofmt (PR only)
     needs: format
-    # 只有來自本 repo 的 PR、且 gofmt 檢查失敗時才執行；fork 的 PR 拿到的是唯讀 token，修正推不回 fork，改由 format job 直接失敗。
+    # 只有來自本 repo 的 PR、且 gofmt 檢查失敗時才執行；fork 的 PR 拿不到 App 的私鑰（GitHub 不把 secret 交給 fork 的 PR），修正推不回 fork，改由 format job 直接失敗。
     # 沒有格式問題時這個 job 會被略過
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       needs.format.outputs.format_failed == 'true'
-    # 和 Backend CI 的 lint-autofix 共用同一個 group（名稱不含 workflow，兩個 workflow 必須完全相同），兩個修正 job 排隊執行：
+    # 和 Backend CI 的 lint-autofix、Web CI 的 format-autofix 共用同一個 group（名稱不含 workflow，三個 workflow 必須完全相同），三個修正 job 排隊執行：
     # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
-    # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）
+    # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免三個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）。
+    # GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時，原本等待的那個會被取消。
+    # 被取消的那個能不能補上，要看執行中的那個修正 job 有沒有把 commit 推回：推回的 commit 會觸發新的 run，由新的 run 重新判斷還有沒有東西要修，這時才補得上；
+    # 執行中的那個若沒有推回（例如後端的 Ruff 或 gofmt 修不掉、推回前確認失敗，Web 的 Prettier 遇到語法錯誤，或設定檢查、產生 App token 失敗），就不會有新的 run，被取消的那個沒有人補：
+    # 它所屬 workflow 的檢查 job 在同 repo 的 PR 上維持通過，只留下一個顯示為已取消（cancelled）的修正 job，格式問題要等下一次推送（觸發新的 run 重新判斷）或手動重新執行那個 run 才會處理，做法見 infra/README.md
+    # （actionlint 1.7.12 不認得 queue: max，所以不用）
     concurrency:
       group: autofix-pr-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # 只有這個 job 需要推送 commit，所以只在這裡提高為可寫入
+    # 寫入改由下面產生的 GitHub App token 負責（用它把修正推回 PR 分支），GITHUB_TOKEN 在這裡只能讀取
     permissions:
-      contents: write
+      contents: read
     defaults:
       run:
         working-directory: apps/backend-go
     steps:
-      # 這裡不設 persist-credentials: false，因為要用保留下來的憑證把修正 commit 推回 PR 分支
+      # 先確認 GitHub App 的設定都在：缺少時直接說明要設定什麼並讓 job 失敗，
+      # 不悄悄退回用 GITHUB_TOKEN 推送（那樣推回的 commit 不會觸發 CI，PR 又會停在等待檢查，而且不容易察覺）。
+      # 環境變數只放「是否已設定」的 true 或 false，不把私鑰本身放進環境變數。
+      # 這個步驟排在 checkout 之前，apps/backend-go 目錄還不存在，所以不能用上面預設的工作目錄，改在 repo 根目錄執行
+      - name: Check GitHub App settings
+        working-directory: .
+        env:
+          # 變數 AUTOFIX_APP_CLIENT_ID（GitHub App 的 Client ID）是否已設定
+          HAS_CLIENT_ID: ${{ vars.AUTOFIX_APP_CLIENT_ID != '' }}
+          # secret AUTOFIX_APP_PRIVATE_KEY（GitHub App 的私鑰）是否已設定
+          HAS_PRIVATE_KEY: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY != '' }}
+        run: |
+          missing=false
+          if [ "$HAS_CLIENT_ID" != "true" ]; then
+            echo "::error::沒有設定 AUTOFIX_APP_CLIENT_ID（GitHub App 的 Client ID）：請到 repo 的 Settings → Secrets and variables → Actions → Variables 新增這個變數，詳見 infra/README.md"
+            missing=true
+          fi
+          if [ "$HAS_PRIVATE_KEY" != "true" ]; then
+            echo "::error::沒有設定 AUTOFIX_APP_PRIVATE_KEY（GitHub App 的私鑰）：請到 repo 的 Settings → Secrets and variables → Actions → Secrets 新增這個 secret，詳見 infra/README.md"
+            missing=true
+          fi
+          if [ "$missing" = "true" ]; then
+            exit 1
+          fi
+
+      # 用 GitHub App 產生推送用的 token：推回的 commit 才會像一般推送一樣觸發 CI（GITHUB_TOKEN 推送的 commit 不會觸發）。
+      # token 只要求 contents 寫入、只涵蓋目前這個 repo；job 結束時這個 action 會自動撤銷 token。
+      # 以 commit SHA 固定（版本 v3.4.0）：這個步驟拿得到 App 的私鑰，tag 可以被移動或覆寫，commit SHA 不會被移動。
+      # 這個步驟不能設 env：action 會讀 INPUT_ 開頭的環境變數，用 env 能繞過 with 的設定
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.AUTOFIX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}
+          permission-contents: write
+          repositories: ${{ github.event.repository.name }}
+
+      # checkout 改用 App token：留在 .git/config 的憑證就是 App token，之後的 git push 用它把修正 commit 推回 PR 分支。
+      # 這裡不設 persist-credentials: false，因為要保留這個 App token 才推得回去
       - name: Checkout code
         uses: actions/checkout@v6
         with:
           ref: ${{ github.head_ref }}
+          token: ${{ steps.app-token.outputs.token }}
 
-      # Go 版本以 go.mod 為準；gofmt 不需要下載模組，而且可寫入的 job 不還原快取，所以關掉快取
+      # Go 版本以 go.mod 為準；gofmt 不需要下載模組，而且會把修正推回 repo 的 job 不還原快取，所以關掉快取
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
@@ -177,7 +222,7 @@ jobs:
       - name: Auto-fix gofmt
         run: gofmt -w .
 
-      # 推回之前先確認：以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，確認要擋在推送之前才有意義，順序和 Backend CI 的 lint-autofix 相同。
+      # 推回之前先確認：先確認再推回，沒修好的結果不會被推回 PR 分支，順序和 Backend CI 的 lint-autofix 相同。
       # 仍有不符時讓 job 失敗，下一步不會執行，不會推回任何 commit
       - name: Verify no remaining gofmt issues
         run: |
@@ -188,11 +233,20 @@ jobs:
             exit 1
           fi
 
-      # 確認通過才推回；git add 只加入 apps/backend-go 底下的變更，沒有變更就不 commit
+      # 確認通過才推回；git add 只加入 apps/backend-go 底下的變更，沒有變更就不 commit。
+      # commit 以 App 的 bot 身分署名，和實際推送的身分一致（做法來自 actions/create-github-app-token 的 README）：
+      # App 的 slug 取自上面步驟的輸出，bot 的 user id 用 App token 向 GitHub 查詢，兩者都不寫死，App 更名或重建時不必改 workflow。
+      # 值一律經由 env 傳入，不直接把運算式展開在 run 裡；查不到 user id 時步驟會失敗，不會用錯的身分 commit
       - name: Commit and push fixes
+        env:
+          # App 的 slug（名稱），用來組出 bot 的帳號名稱 <slug>[bot]
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          # App token，給 gh 查詢 bot 的 user id 用
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          bot_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
           git add -A -- .
           git diff --cached --quiet || git commit -m "style: 自動修正程式碼風格 (gofmt)"
           git push

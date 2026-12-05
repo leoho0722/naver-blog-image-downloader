@@ -1,6 +1,6 @@
 [project]
 name = "naver-blog-image-downloader-lambda"
-version = "2.0.1"
+version = "2.0.2"
 requires-python = ">=3.12"
 # 正式環境（Lambda 映像）需要的套件；實際安裝的版本由 uv.lock 鎖定。
 dependencies = [

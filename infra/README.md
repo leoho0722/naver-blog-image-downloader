@@ -275,22 +275,49 @@ aws sts get-caller-identity
 
 | workflow | 何時執行 | 做什麼 | AWS 權限 |
 | --- | --- | --- | --- |
-| Backend CI（`backend-ci.yml`） | `pull_request`：`apps/backend/**`、兩份共用模板、四個共用參數檔（含測試環境）、`infra/contract/shared/**` 或根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）變動。`push` 到 `main`：只有 `apps/backend/**`、兩份共用模板、兩個正式參數檔或 workflow 本身變動 | Ruff 檢查（唯讀；來自本 repo 的 PR 上有問題時由唯一可寫入的 `lint-autofix` job 套用安全修正，再檢查通過才推回、修不掉就不推回並失敗，push、手動執行與 fork 的 PR 有問題直接失敗；和 Backend Go CI 的修正 job 排隊執行，兩邊同時有問題時不會互相讓推送被拒）、以 uv 安裝 `uv.lock` 鎖定的依賴後執行 Python 單元測試、共用模板的 `cfn-lint` 與 `infra/contract` 的 `shared` 子套件，以及只建置、不推送的 Python 映像（`image`）；同一個 PR 有新的推送時取消舊的 run | 無 |
+| Backend CI（`backend-ci.yml`） | `pull_request`：`apps/backend/**`、兩份共用模板、四個共用參數檔（含測試環境）、`infra/contract/shared/**` 或根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）變動。`push` 到 `main`：只有 `apps/backend/**`、兩份共用模板、兩個正式參數檔或 workflow 本身變動 | Ruff 檢查（唯讀；來自本 repo 的 PR 上有問題時由 `lint-autofix` job 套用安全修正，再檢查通過才以 GitHub App 的安裝 token 推回（推回的 commit 會觸發 CI）、修不掉就不推回並失敗，push、手動執行與 fork 的 PR 有問題直接失敗；和 Backend Go CI、Web CI 的修正 job 排隊執行，三邊同時有問題時不會互相讓推送被拒）、以 uv 安裝 `uv.lock` 鎖定的依賴後執行 Python 單元測試、共用模板的 `cfn-lint` 與 `infra/contract` 的 `shared` 子套件，以及只建置、不推送的 Python 映像（`image`）；同一個 PR 有新的推送時取消舊的 run | 無 |
 | Backend CD（`backend-cd.yml`） | Backend CI 成功後（`workflow_run`） | 呼叫可重複使用的 workflow：版號檢查（要部署的版號必須是 `main` 目前宣告的版號）、建置 Python 映像、部署兩個正式 stack、建立 `backend-v<version>` tag 與 Release | 只有 `deploy` job 有 |
-| Backend Go CI（`backend-go-ci.yml`） | `apps/backend-go/**`（含版號檔 `VERSION`）、共用 fixtures、`infra/ai-parser.yaml`、兩份共用模板、AI 解析器參數檔（測試與正式）或 `infra/contract/**` 變動 | Go 格式（唯讀的 `format` job；來自本 repo 的 PR 上不符時由唯一可寫入的 `format-autofix` job 以 `gofmt -w` 修正、以 `gofmt -l` 確認沒有剩餘後才推回（順序和 Backend CI 的 `lint-autofix` 相同，確認失敗就不推回並失敗），不必等測試通過；push、手動執行與 fork 的 PR 不符直接失敗；和 Backend CI 的修正 job 排隊執行，兩邊同時有問題時不會互相讓推送被拒）、`go vet` 與測試（`test` job）、`infra/contract` 的 `aiparser` 子套件，以及只建置、不推送的 Go 映像（`image`）；同一個 PR 有新的推送時取消舊的 run | 無 |
+| Backend Go CI（`backend-go-ci.yml`） | `apps/backend-go/**`（含版號檔 `VERSION`）、共用 fixtures、`infra/ai-parser.yaml`、兩份共用模板、AI 解析器參數檔（測試與正式）或 `infra/contract/**` 變動 | Go 格式（唯讀的 `format` job；來自本 repo 的 PR 上不符時由 `format-autofix` job 以 `gofmt -w` 修正、以 `gofmt -l` 確認沒有剩餘後，才以 GitHub App 的安裝 token 推回（推回的 commit 會觸發 CI；順序和 Backend CI 的 `lint-autofix` 相同，確認失敗就不推回並失敗），不必等測試通過；push、手動執行與 fork 的 PR 不符直接失敗；和 Backend CI、Web CI 的修正 job 排隊執行，三邊同時有問題時不會互相讓推送被拒）、`go vet` 與測試（`test` job）、`infra/contract` 的 `aiparser` 子套件，以及只建置、不推送的 Go 映像（`image`）；同一個 PR 有新的推送時取消舊的 run | 無 |
 | Backend Go CD（`backend-go-cd.yml`） | Backend Go CI 成功後（`workflow_run`） | 呼叫同一個可重複使用的 workflow：版號檢查、建置 Go 映像、更新正式的 `prod-ai-parser`、建立 `backend-go-v<version>` tag 與 Release；版號已發布時略過並輸出 notice | 只有 `deploy` job 有 |
 | 可重複使用的部署 workflow（`deploy-backend-component.yml`） | 只能被 Backend CD 與 Backend Go CD 以 `workflow_call` 呼叫，不會被任何事件直接觸發 | `build`、`deploy`、`release` 三個 job 的全部步驟；元件的設定（版號檔、tag 前綴、Dockerfile、repository、stack 清單等）都由呼叫端以輸入傳入 | 只有 `deploy` job 有 |
 | Infra CI（`infra-ci.yml`） | `infra/**` 或 `.github/workflows/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、`infra/contract` 的 `gofmt` 與 `go vet`，以及整個 `infra/contract` 模組（根套件與 `shared`、`aiparser`、`account`、`workflows` 所有子套件）的 `go test -race ./...`（只檢查、不部署） | 無 |
 | Deploy Test（`deploy-test.yml`） | 只能手動觸發（`workflow_dispatch`） | 建置 Go 與 Python 映像、更新三個測試 stack | 只有 `deploy` job 有 |
+| Web CI（`web-ci.yml`） | `push` 到 `main` 與 `pull_request`（目標 `main`）：`apps/web/**` 或 `.github/workflows/web-ci.yml` 變動；也可以手動執行（`workflow_dispatch`） | 安裝依賴後依序做型別檢查（`pnpm exec tsc -b`）、測試、建置與 Prettier 格式檢查（`pnpm format:check`），都在 `build-and-test` job（顯示名稱 `Build, Test & Format`）；格式不符時，來自本 repo 的 PR 由 `format-autofix` job（顯示名稱 `Auto-fix Formatting (PR only)`）以 `pnpm format` 修正，再以 GitHub App 的安裝 token 推回（推回的 commit 會觸發 CI；它不做推回前的再確認，Prettier 遇到語法錯誤會直接失敗、不推回）；push、手動執行與 fork 的 PR 格式不符時，`build-and-test` 的最後一步直接失敗；和 Backend CI、Backend Go CI 的修正 job 排隊執行 | 無 |
 | Web CD（`web-cd.yml`） | Web CI 成功後（`workflow_run`） | 版號檢查、建立 tag 與 Release（不部署） | 無 |
 
 沒有任何 CD 以 `workflow_run` 監聽 Infra CI，所以它的結果不會觸發部署。
 
-**目前不建議把這幾個 CI 的 job 設成必要檢查**：Backend CI、Backend Go CI、Web CI 與 Infra CI 都有 paths 過濾。GitHub 只有在 job 被 job 層級的 `if` 略過時才把它當成成功（顯示為 skipped）；整個 workflow 因 paths 過濾沒有觸發時，它的檢查會一直停在 Pending，要求這些檢查通過的 PR 無法合併，例如把 Backend CI 的 job 設成必要檢查後，只改 Web 的 PR 就會一直等不到結果。之後改成不受 paths 過濾影響的設計（另開 change 處理）時再設必要檢查，屆時兩個修正 job 也要計入：來自本 repo 的 PR 上，Ruff 或 gofmt 的問題不會讓檢查 job 失敗，Backend CI 的 `Lint & Format Check`（`lint`）與 Backend Go CI 的 `Format Check`（`format`）這時維持通過，改由修正 job 套用修正；修不掉的時候，只有修正 job（`Auto-fix Ruff (PR only)`、`Auto-fix gofmt (PR only)`）失敗，只把檢查 job 列為必要檢查的話，修不掉的問題仍可能被合併。修正 job 沒有要修的東西時顯示為略過（skipped），GitHub 把略過的 job 當成成功，不會擋住合併。`push` 到 `main`、手動執行與 fork 的 PR 不會自動修正，有問題時檢查 job 本身就失敗。
+**目前不建議把這幾個 CI 的 job 設成必要檢查**：Backend CI、Backend Go CI、Web CI 與 Infra CI 都有 paths 過濾。GitHub 只有在 job 被 job 層級的 `if` 略過時才把它當成成功（顯示為 skipped）；整個 workflow 因 paths 過濾沒有觸發時，它的檢查會一直停在 Pending，要求這些檢查通過的 PR 無法合併，例如把 Backend CI 的 job 設成必要檢查後，只改 Web 的 PR 就會一直等不到結果。之後改成不受 paths 過濾影響的設計（另開 change 處理）時再設必要檢查，屆時三個修正 job 也要計入：來自本 repo 的 PR 上，Ruff、gofmt 或 Prettier 的格式問題不會讓檢查 job 失敗，Backend CI 的 `Lint & Format Check`（`lint`）、Backend Go CI 的 `Format Check`（`format`）與 Web CI 的 `Build, Test & Format`（`build-and-test`；型別檢查、測試與建置失敗仍會讓它失敗，只有格式不符不會）這時維持通過，改由修正 job 套用修正；修不掉的時候，只有修正 job（`Auto-fix Ruff (PR only)`、`Auto-fix gofmt (PR only)`、`Auto-fix Formatting (PR only)`）失敗，只把檢查 job 列為必要檢查的話，修不掉的問題仍可能被合併。修正 job 沒有要修的東西時顯示為略過（skipped），GitHub 把略過的 job 當成成功，不會擋住合併。`push` 到 `main`、手動執行與 fork 的 PR 不會自動修正，有問題時檢查 job 本身就失敗。
 
-**修正推回的 commit 不會觸發 CI**：兩個修正 job 以 `GITHUB_TOKEN` 推回修正，GitHub 不會為這種推送建立新的 workflow run，所以修正成功後，PR 最新的 commit 上沒有任何檢查結果。目前沒有設必要檢查，不影響合併；之後設了必要檢查時（不論有沒有計入修正 job），PR 會停在「等待檢查回報」，這時在本機以 `git pull` 取得修正後再推一個 commit，CI 就會在新的 commit 上重新執行；沒有其他要改的東西時，可以推一個空的 commit（`git commit --allow-empty -m "ci: 重新執行檢查"`）。修不掉問題的時候修正 job 不會推回，失敗結果留在 PR 最新的 commit 上，不受這個限制影響。改用 GitHub App 的安裝 token 推送、讓推回的 commit 像一般推送一樣觸發 CI，由 change `02-push-autofix-with-app-token` 處理。
+**修正 job 以 GitHub App 推回，推回的 commit 會觸發 CI**：三個修正 job（Backend CI 的 `lint-autofix`、Backend Go CI 與 Web CI 的 `format-autofix`）都以 GitHub App 的安裝 token 推回修正；三份 CI 的 `GITHUB_TOKEN`（GitHub 替每次 workflow 執行自動發出的存取憑證）都只能讀取，沒有任何 job 能用它寫入（Web 的修正 job 另有 `packages: read`，用來安裝 `@leoho0722` 的套件）。不用 `GITHUB_TOKEN` 推回的原因：GitHub 不會為它推送的 commit 建立任何 workflow run，修正成功後 PR 最新的 commit 上沒有任何檢查結果；設了必要檢查之後，PR 會停在「等待檢查回報」，合併不了。以 App 的 token 推回則和一般推送一樣，會觸發 PR 上所有 workflow，在新的 commit 上重新檢查；這次沒有東西要修時，修正 job 顯示為略過（skipped）。修正 commit 的作者是 App 的 bot（`<app-slug>[bot]`），PR 的時間軸上看得出是 App 推回的。修不掉問題的時候修正 job 不會推回（Web 是 Prettier 遇到語法錯誤時），失敗結果留在 PR 最新的 commit 上。
+
+三個修正 job 共用 job 層級的 concurrency group `autofix-pr-<PR 編號>`（`cancel-in-progress: false`，排隊時不取消執行中的修正 job），推到同一個 PR 分支時一個接一個排隊執行：後執行的那個 checkout 時已經包含前一個的修正，推送不會因為遠端已有新 commit 而被拒。限制是 GitHub 同一個 group 預設只保留一個等待中的 job：三個修正 job 同時有東西要修時，第三個排進來會把原本等待的那個取消（它在舊的 commit 上顯示為已取消）。被取消的那個修正能不能補上，要看執行中的那個修正 job 有沒有推回：有推回的話，推回的 commit 會觸發新的 run，由新的 run 重新判斷還有沒有東西要修，被取消的那個就補上了；執行中的那個沒有推回的話（後端修不掉、推回前確認失敗，Web 的 `pnpm format` 遇到語法錯誤，或設定檢查、產生 App token 失敗），不會有新的 run，被取消的那個沒有人補，它所屬 workflow 的檢查 job（`lint`、`format`、`build-and-test`）在來自本 repo 的 PR 上維持通過，只留下一個顯示為已取消（cancelled）的修正 job。
+
+**維運者看到已取消的修正 job 時怎麼處理**：先看同一個 PR 上另一個修正 job 有沒有推回。有推回的話，會由新的 run 補上，不用處理；它失敗、沒有推回的話，把那個問題修好再推送即可（推送會觸發新的 run，重新判斷所有格式問題），或到 GitHub 的 Actions 頁面，對被取消的那個 run 選「Re-run all jobs」重新執行（修正 job 的 checkout 取的是 PR 分支最新的內容，重新執行時會處理當下的格式問題）。
 
 **Backend CI 的 `push` 與 `pull_request` 觸發路徑刻意不同**：Backend CI 在 `main` 上成功後會接著觸發 Backend CD，而 CD 在版號沒有 bump 時一定失敗。所以 `push` 只保留會影響正式部署的檔案；測試環境的參數檔（`infra/params/test-*.json`）與 `infra/contract` 的一致性檢查（`shared` 子套件與根套件）只放在 `pull_request`，當作合併前的關卡，合併到 `main` 之後不會再觸發 Backend CI 與 Backend CD。`infra/ai-parser.yaml` 與它的參數檔則兩邊都不觸發（它們改由 Backend Go CI 觸發，由 Backend Go CD 部署）。`infra/contract/workflows` 的測試分別檢查兩個事件的路徑。
+
+### GitHub App 與 repo 設定
+
+修正 job 用的 GitHub App 與 repo 設定如下，由維運者在 GitHub 網頁上建立與設定；私鑰只存在 repo 的 secret，不會出現在任何檔案裡：
+
+- **App**：名稱是 `naverblog-image-downloader-autofix`。權限只有 Repository permissions 的 Contents: Read and write（Metadata: Read-only 是 GitHub 強制附帶的唯讀權限），其他都不給；Webhook 不啟用（它不需要接收任何事件）；只安裝到這個 repo（Only select repositories）。不用個人 token（Personal Access Token）的原因：它綁定個人帳號，帳號的權限一變動就失效，而且會過期，過期後修正悄悄推不回去；App 不屬於任何人的帳號，私鑰也不會自動過期。
+- **repo 的設定**：放在 repo 的 Settings → Secrets and variables → Actions，一共兩項。Variables 分頁的變數 `AUTOFIX_APP_CLIENT_ID`，值是 App 的 Client ID（App 設定頁上看得到，不是機密，所以放變數）；Secrets 分頁的 secret `AUTOFIX_APP_PRIVATE_KEY`，值是 App 的私鑰（`.pem` 檔的全文）。這兩項是 repo 層級的設定（不是 environment 層級），三份 CI 的修正 job 共用。可以用 `gh` 確認名稱都在：
+
+  ```bash
+  # 應該各有 AUTOFIX_APP_CLIENT_ID（變數）與 AUTOFIX_APP_PRIVATE_KEY（secret）；secret 只列名稱，不會顯示內容
+  gh variable list
+  gh secret list
+  ```
+
+- **缺少設定時**：修正 job 的第一步（`Check GitHub App settings`）會檢查，變數或 secret 缺少時，以 `::error::` 說明要設定什麼並讓 job 失敗，不會悄悄退回 `GITHUB_TOKEN`（退回的話，推回的 commit 不會觸發 CI，又不容易察覺）。修正 job 只在檢查發現問題時才執行，所以缺少設定時，沒有格式問題的 PR 看不到這個失敗。
+- **fork 的 PR**：GitHub 不把 secret 交給 fork 的 PR，修正 job 不會執行，改由檢查 job 直接失敗。
+- **token 的範圍**：修正 job 每次執行時才產生 token，只要求 contents 寫入、只涵蓋這個 repo，job 結束時自動撤銷。產生 token 的 `actions/create-github-app-token` 以 commit SHA 固定（它拿得到私鑰，tag 可以被移動，SHA 不會）。只有修正 job 能引用私鑰：三份 CI 各只有一個修正 job 讀得到 `AUTOFIX_APP_PRIVATE_KEY`，由 `infra/contract/workflows` 的看守測試確認（App token 步驟的輸入、權限與固定方式也由這些測試檢查）。
+- **輪替私鑰**（懷疑私鑰外洩，或定期更換時）：
+  1. 在 App 設定頁的 Private keys 區塊按 Generate a private key，下載新的 `.pem`。App 可以同時有多把私鑰，所以先加新的、確認後再刪舊的，修正不會中斷。
+  2. 把新私鑰的全文更新到 secret `AUTOFIX_APP_PRIVATE_KEY`（repo 的 Settings → Secrets and variables → Actions → Secrets）。
+  3. 確認修正 job 正常：例如開一個測試用的 PR、故意放一個格式不符的檔案，看修正 job 成功推回、推回的 commit 也有觸發 CI。
+  4. 確認後回到 App 設定頁刪除舊的私鑰（刪除後立刻失效），並刪掉本機下載的 `.pem`。
 
 ### CD 只部署 main 上由 push 觸發的 commit
 

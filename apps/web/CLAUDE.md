@@ -66,7 +66,7 @@ pnpm format:check # 檢查格式是否正確（CI 用）
 
 ## CI/CD（GitHub Actions）
 
-- **Web CI**（`.github/workflows/web-ci.yml`）：當 `apps/web/**` 有變動時觸發，執行 TypeScript 型別檢查、單元測試、Vite build、Prettier 格式檢查。PR 事件下格式不符會自動 `prettier --write` 並 commit 回 PR branch；`push` 事件下直接 fail。
+- **Web CI**（`.github/workflows/web-ci.yml`）：當 `apps/web/**` 或 `.github/workflows/web-ci.yml` 有變動時觸發（push 到 `main` 與目標為 `main` 的 PR），也可以手動執行。執行 TypeScript 型別檢查、單元測試、Vite build、Prettier 格式檢查。格式不符時，來自本 repo 的 PR 會由修正 job（`format-autofix`）以 GitHub App 的安裝 token 執行 `prettier --write`（`pnpm format`），並以 App 的 bot 身分 commit 推回 PR branch，推回的 commit 會觸發 CI；`push`、手動執行與來自 fork 的 PR 格式不符時直接 fail（fork 的 PR 拿不到 App 的私鑰，修正推不回 fork）。App 與 repo 設定（變數 `AUTOFIX_APP_CLIENT_ID`、secret `AUTOFIX_APP_PRIVATE_KEY`）見 [`infra/README.md`](../../infra/README.md) 的「GitHub App 與 repo 設定」。
 - **Web CD**（`.github/workflows/web-cd.yml`）：Web CI 成功後透過 `workflow_run` 觸發，僅負責版號管理與發版。**只處理本 repo 推送到 `main` 的 commit**：`version` 與 `release` 兩個 job 都要求 Web CI 成功、由 `push` 觸發、`head_repository` 是本 repo（不是 fork）、`head_branch` 是 `main`，並在 checkout `head_sha` 後以 `git merge-base --is-ancestor` 確認該 commit 是 `origin/main` 的祖先，否則 job 失敗。所以 fork 的 PR 就算從名為 `main` 的分支發出、CI 也成功，都不會發版。
   1. 確認 commit 位於 `main`（上述來源檢查）
   2. 從 `apps/web/package.json` 讀取 `version`，組成 `web-v<semver>` tag
@@ -80,7 +80,7 @@ pnpm format:check # 檢查格式是否正確（CI 用）
   2. `apps/web/dist/` 整個複製為 `pages-artifact/`，並把 `index.html` 複製為 `404.html` 作為 SPA routing fallback（舊 URL 的 redirect 也靠這條路徑生效）
   3. 上傳 `pages-artifact/` 並部署至 GitHub Pages（build artifacts 不進 git）
 
-**GitHub Secrets**（需手動設定於 monorepo）：`VITE_API_BASE_URL`、`VITE_API_STAGE`、`LKAI_ANTHROPIC_API_KEY`
+**GitHub Secrets**（需手動設定於 monorepo）：`VITE_API_BASE_URL`、`VITE_API_STAGE`、`LKAI_ANTHROPIC_API_KEY`、`AUTOFIX_APP_PRIVATE_KEY`（Web CI 修正 job 用的 GitHub App 私鑰）。另需設定 repo 變數 `AUTOFIX_APP_CLIENT_ID`（GitHub App 的 Client ID），兩者詳見 [`infra/README.md`](../../infra/README.md) 的「GitHub App 與 repo 設定」。
 
 **發版流程**：修改 `apps/web/package.json` 的 `version` → 經 PR merge 到 main → Web CI 綠 → Web CD 建立 tag + release；同時 Deploy Pages 自動 build + 部署。
 

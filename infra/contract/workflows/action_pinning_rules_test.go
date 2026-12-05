@@ -11,13 +11,14 @@ import (
 )
 
 // 這個檔案放「第三方 action 固定」這一類的 CI workflow 檢查規則：
-// 可寫入的 job 裡，第三方 action 必須以 commit SHA 固定，
+// 可寫入的 job (permissions 有 write，或讀得到 App 私鑰的 job) 裡，第三方 action 必須以 commit SHA 固定，
 // 而且同一個 action 在各處用的版本必須一致。
-// Backend CI 與 Backend Go CI 共用，每條規則都有對應的表格測試。
+// Backend CI、Backend Go CI 與 Web CI 共用，每條規則都有對應的表格測試。
 
 // 以下是「可寫入的 job 裡，第三方 action 必須以 commit SHA 固定」與「同一個 action 在各處的版本必須一致」的規則。
-// 可寫入的 job (例如自動修正 job) 會刻意保留推送用的 token (存在 .git/config)，之後才執行第三方 action；
-// 第三方 action 的 tag 與分支可以被移動或覆寫，上游被入侵時，那個步驟就讀得到 token、能推送到本 repo 的任何分支；commit SHA 不會被移動。
+// 可寫入的 job (例如自動修正 job) 手上握有能推送的憑證：用 GITHUB_TOKEN 寫入時是刻意保留的 token (存在 .git/config)，
+// 用 GitHub App 的安裝 token 推送時，是 checkout 保留的 App token，以及能產生這個 token 的私鑰 (job 引用了私鑰的 secret，GITHUB_TOKEN 本身已降為唯讀)；
+// 之後才執行第三方 action。第三方 action 的 tag 與分支可以被移動或覆寫，上游被入侵時，那個步驟就讀得到憑證、能推送到本 repo 的任何分支；commit SHA 不會被移動。
 // 同樣寫成不需要 *testing.T 的純函式 (回傳問題清單，空清單代表通過)，名稱以 require 開頭的函式負責載入 workflow 並把問題轉成測試失敗。
 
 // commitSHAPattern 比對 40 碼小寫十六進位的 git commit SHA；整段文字都必須符合，所以 39 碼、41 碼與大寫的十六進位都不算。
@@ -38,13 +39,16 @@ const localActionPrefix = "./"
 const dockerActionPrefix = "docker://"
 
 // unpinnedActionReason 是「第三方 action 沒有以 commit SHA 固定」失敗訊息共用的原因說明。
-const unpinnedActionReason = "tag 與分支都可以被移動或覆寫，上游被入侵時，可寫入的 job 保留著推送用的 token，這個步驟就讀得到它、能推送到本 repo 的任何分支；commit SHA 不會被移動"
+const unpinnedActionReason = "tag 與分支都可以被移動或覆寫，上游被入侵時，可寫入的 job (permissions 有 write，或讀得到 App 私鑰) 手上握有推送用的憑證 (保留在 .git/config 的 token，或能產生寫入 token 的私鑰)，這個步驟就讀得到它、能推送到本 repo 的任何分支；commit SHA 不會被移動"
 
-// isWritableJob 判斷一個 job 是不是「可寫入的 job」：workflowGrants 是 workflow 層級的 permissions，jobGrants 是 job 層級的 (沒寫時傳 nil)。
+// isWritableJob 判斷一個 job 是不是「可寫入的 job」：workflowGrants 是 workflow 層級的 permissions，jobGrants 是 job 層級的 (沒寫時傳 nil)，
+// readsPrivateKey 表示這個 job 讀不讀得到 App 的私鑰 (見 jobReadsPrivateKey)。
 // job 層級有任何一項權限是 write 就算；workflow 層級有任何一項是 write 時，所有 job 都算 (防呆：
-// 這代表預設就能寫入，即使某個 job 自己又寫了唯讀的 permissions，也保守地當作可寫入)。
-func isWritableJob(workflowGrants, jobGrants map[string]string) bool {
-	return len(writeGrants(workflowGrants)) > 0 || len(writeGrants(jobGrants)) > 0
+// 這代表預設就能寫入，即使某個 job 自己又寫了唯讀的 permissions，也保守地當作可寫入)；
+// 讀得到 App 私鑰的 job 也算：GITHUB_TOKEN 降為唯讀之後，自動修正 job 的 permissions 沒有 write，
+// 但它拿得到私鑰，就能產生可以推送到本 repo 任何分支的 App token，風險和有 write 權限相同。
+func isWritableJob(workflowGrants, jobGrants map[string]string, readsPrivateKey bool) bool {
+	return len(writeGrants(workflowGrants)) > 0 || len(writeGrants(jobGrants)) > 0 || readsPrivateKey
 }
 
 // unpinnedActionProblems 檢查步驟清單裡每個步驟的 uses，回傳所有不符之處 (全部符合時是空清單)：
@@ -80,8 +84,9 @@ func unpinnedActionProblems(steps []stepView) []string {
 	return problems
 }
 
-// requireWriteJobsPinThirdPartyActions 確認 workflow 裡每個「可寫入的 job」(見 isWritableJob：job 層級或 workflow 層級的 permissions 有 write)，
-// 它的第三方 action 都以 commit SHA 固定 (見 unpinnedActionProblems)；唯讀的 job 不檢查。
+// requireWriteJobsPinThirdPartyActions 確認 workflow 裡每個「可寫入的 job」(見 isWritableJob：job 層級或 workflow 層級的 permissions 有 write，
+// 或 job 讀得到 App 的私鑰，也就是 job 底下的文字引用了 secret AUTOFIX_APP_PRIVATE_KEY 或整包取用 secrets；workflow 層級讀得到私鑰時所有 job 都算)，
+// 它的第三方 action 都以 commit SHA 固定 (見 unpinnedActionProblems)；既沒有 write 也讀不到私鑰的唯讀 job 不檢查。
 // 整份 workflow 找不到任何可寫入的 job 時也算失敗，避免掃描範圍不對、檢查等於沒有做。
 // 可寫入的 job 必須有 steps：沒有 steps 的 job (例如呼叫 reusable workflow) 會讓測試立刻失敗，不會悄悄略過。
 func requireWriteJobsPinThirdPartyActions(t *testing.T, workflow *contract.Workflow) {
@@ -92,11 +97,14 @@ func requireWriteJobsPinThirdPartyActions(t *testing.T, workflow *contract.Workf
 	}
 	workflowGrants, _ := permissionsOf(t, workflow.Document, workflow.Path+" 的 workflow 層級")
 
+	// workflow 層級 (jobs 以外) 讀得到私鑰時，所有 job 都會拿到，和 workflow 層級有 write 一樣，所有 job 都算可寫入
+	workflowReadsKey := jobReadsPrivateKey(workflowLevelTexts(workflow))
+
 	writable := 0
 	for _, name := range names {
 		job := mustJob(t, workflow, name)
 		jobGrants, _ := permissionsOf(t, job, "job "+name)
-		if !isWritableJob(workflowGrants, jobGrants) {
+		if !isWritableJob(workflowGrants, jobGrants, workflowReadsKey || jobReadsPrivateKey(allTexts(job))) {
 			continue
 		}
 		writable++
@@ -105,7 +113,7 @@ func requireWriteJobsPinThirdPartyActions(t *testing.T, workflow *contract.Workf
 		}
 	}
 	if writable == 0 {
-		t.Errorf("%s 找不到任何可寫入的 job (job 層級或 workflow 層級的 permissions 有 write)：掃描範圍不對的話，第三方 action 是否以 commit SHA 固定的檢查等於沒有做", workflow.Path)
+		t.Errorf("%s 找不到任何可寫入的 job (job 層級或 workflow 層級的 permissions 有 write，或 job 讀得到 App 的私鑰 %s)：掃描範圍不對的話，第三方 action 是否以 commit SHA 固定的檢查等於沒有做", workflow.Path, autofixPrivateKeySecret)
 	}
 }
 
@@ -176,7 +184,8 @@ func requireSameActionRef(t *testing.T, workflow *contract.Workflow, actionPrefi
 
 // TestIsWritableJob 確認「可寫入的 job」的判斷：job 層級有任何一項權限是 write (不只 contents) 就算；
 // workflow 層級有任何一項是 write 時所有 job 都算 (即使 job 自己另外寫了唯讀的 permissions)；
-// 只有 read 與 none、沒有任何權限設定都不算。
+// 讀得到 App 私鑰的 job 也算 (即使 permissions 只有 read，GITHUB_TOKEN 降為唯讀後的自動修正 job 就是這樣)；
+// 只有 read 與 none、沒有任何權限設定，而且讀不到私鑰的都不算。
 func TestIsWritableJob(t *testing.T) {
 	cases := []struct {
 		// name 是案例名稱，只用在失敗訊息。
@@ -185,23 +194,30 @@ func TestIsWritableJob(t *testing.T) {
 		workflowGrants map[string]string
 		// jobGrants 是 job 層級的 permissions，沒寫時是 nil。
 		jobGrants map[string]string
+		// readsPrivateKey 表示這個 job 讀不讀得到 App 的私鑰。
+		readsPrivateKey bool
 		// want 是預期這個 job 是否算可寫入。
 		want bool
 	}{
-		{"job 層級的 contents: write", contentsReadOnly, contentsWriteOnly, true},
-		{"job 層級的其他權限是 write", contentsReadOnly, map[string]string{"id-token": "write"}, true},
-		{"job 層級 read 與 write 並存", contentsReadOnly, map[string]string{"contents": "read", "pull-requests": "write"}, true},
-		{"workflow 層級是 write，job 沒有寫 permissions (繼承)", contentsWriteOnly, nil, true},
-		{"workflow 層級是 write，job 自己寫了唯讀 (保守當作可寫入)", contentsWriteOnly, contentsReadOnly, true},
-		{"workflow 與 job 都只有 read", contentsReadOnly, contentsReadOnly, false},
-		{"job 沒有寫 permissions，workflow 層級只有 read", contentsReadOnly, nil, false},
-		{"job 的權限是 none", contentsReadOnly, map[string]string{"contents": "none"}, false},
-		{"job 是空的 permissions", contentsReadOnly, map[string]string{}, false},
-		{"兩邊都沒有權限設定", nil, nil, false},
+		{"job 層級的 contents: write", contentsReadOnly, contentsWriteOnly, false, true},
+		{"job 層級的其他權限是 write", contentsReadOnly, map[string]string{"id-token": "write"}, false, true},
+		{"job 層級 read 與 write 並存", contentsReadOnly, map[string]string{"contents": "read", "pull-requests": "write"}, false, true},
+		{"workflow 層級是 write，job 沒有寫 permissions (繼承)", contentsWriteOnly, nil, false, true},
+		{"workflow 層級是 write，job 自己寫了唯讀 (保守當作可寫入)", contentsWriteOnly, contentsReadOnly, false, true},
+		{"job 只有 read，但讀得到 App 私鑰", contentsReadOnly, contentsReadOnly, true, true},
+		{"job 沒有寫 permissions，但讀得到 App 私鑰", contentsReadOnly, nil, true, true},
+		{"Web 的修正 job (contents: read、packages: read) 讀得到 App 私鑰", map[string]string{"contents": "read", "packages": "read"}, map[string]string{"contents": "read", "packages": "read"}, true, true},
+		{"兩邊都沒有權限設定，但讀得到 App 私鑰", nil, nil, true, true},
+		{"job 有 write 又讀得到 App 私鑰", contentsReadOnly, contentsWriteOnly, true, true},
+		{"workflow 與 job 都只有 read，讀不到私鑰", contentsReadOnly, contentsReadOnly, false, false},
+		{"job 沒有寫 permissions，workflow 層級只有 read", contentsReadOnly, nil, false, false},
+		{"job 的權限是 none", contentsReadOnly, map[string]string{"contents": "none"}, false, false},
+		{"job 是空的 permissions", contentsReadOnly, map[string]string{}, false, false},
+		{"兩邊都沒有權限設定", nil, nil, false, false},
 	}
 	for _, c := range cases {
-		if got := isWritableJob(c.workflowGrants, c.jobGrants); got != c.want {
-			t.Errorf("案例「%s」：workflow 層級 %v、job 層級 %v，預期可寫入是 %v，實際是 %v", c.name, c.workflowGrants, c.jobGrants, c.want, got)
+		if got := isWritableJob(c.workflowGrants, c.jobGrants, c.readsPrivateKey); got != c.want {
+			t.Errorf("案例「%s」：workflow 層級 %v、job 層級 %v、讀得到私鑰 %v，預期可寫入是 %v，實際是 %v", c.name, c.workflowGrants, c.jobGrants, c.readsPrivateKey, c.want, got)
 		}
 	}
 }

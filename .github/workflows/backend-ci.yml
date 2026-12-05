@@ -38,7 +38,8 @@ on:
       - '.github/workflows/backend-ci.yml'
   workflow_dispatch:
 
-# 預設只給讀取權限；需要推送自動修正 commit 的 lint-autofix job 在 job 層級單獨提高
+# GITHUB_TOKEN 在整份 workflow 都只給讀取權限，沒有任何 job 能用它寫入；
+# 需要推送自動修正 commit 的 lint-autofix job，改用 GitHub App 的安裝 token 推送（見該 job 的說明）
 permissions:
   contents: read
 
@@ -58,7 +59,7 @@ jobs:
     name: Lint & Format Check
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # 只檢查，不需要寫入權限；可寫入的是 lint-autofix job
+    # 只檢查，不需要寫入權限；推送修正的是 lint-autofix job，它改用 GitHub App 的 token，不靠 GITHUB_TOKEN
     permissions:
       contents: read
     defaults:
@@ -113,42 +114,88 @@ jobs:
   lint-autofix:
     name: Auto-fix Ruff (PR only)
     needs: lint
-    # 只有來自本 repo 的 PR、且 Ruff 檢查有問題時才執行；fork 的 PR 拿到的是唯讀 token，修正推不回 fork，改由 lint job 直接失敗。
+    # 只有來自本 repo 的 PR、且 Ruff 檢查有問題時才執行；fork 的 PR 拿不到 App 的私鑰（GitHub 不把 secret 交給 fork 的 PR），修正推不回 fork，改由 lint job 直接失敗。
     # 沒有問題時這個 job 會被略過
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       needs.lint.outputs.issues_found == 'true'
-    # 和 Backend Go CI 的 format-autofix 共用同一個 group（名稱不含 workflow，兩個 workflow 必須完全相同），兩個修正 job 排隊執行：
+    # 和 Backend Go CI、Web CI 的 format-autofix 共用同一個 group（名稱不含 workflow，三個 workflow 必須完全相同），
+    # 三個修正 job（Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix、Web CI 的 format-autofix）排隊執行：
     # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
-    # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）
+    # GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時，原本等待的那個會被取消。
+    # 被取消的那個能不能補上，要看執行中的那個修正 job 有沒有把 commit 推回：推回的 commit 會觸發新的 run，由新的 run 重新判斷還有沒有東西要修，這時才補得上；
+    # 執行中的那個若沒有推回（例如後端的 Ruff 或 gofmt 修不掉、推回前確認失敗，Web 的 Prettier 遇到語法錯誤，或設定檢查、產生 App token 失敗），就不會有新的 run，被取消的那個沒有人補：
+    # 它所屬 workflow 的檢查 job 在同 repo 的 PR 上維持通過，只留下一個顯示為已取消（cancelled）的修正 job，格式問題要等下一次推送（觸發新的 run 重新判斷）或手動重新執行那個 run 才會處理，做法見 infra/README.md
+    # （actionlint 1.7.12 不認得 queue: max，所以不用它讓多個 job 同時排隊）。
+    # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免不同 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）
     concurrency:
       group: autofix-pr-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # 唯一可寫入的 job：只有它需要把修正 commit 推回 PR 分支
+    # GITHUB_TOKEN 只能讀取：把修正 commit 推回 PR 分支的寫入權限，改由下面產生的 GitHub App 安裝 token 負責。
+    # 用 GITHUB_TOKEN 推回的 commit 不會觸發任何 workflow，用 App token 推回的才會像一般推送一樣觸發 PR 上所有 workflow
     permissions:
-      contents: write
+      contents: read
     defaults:
       run:
         working-directory: apps/backend
     steps:
-      # 這裡不設 persist-credentials: false，因為要用保留下來的憑證把修正 commit 推回 PR 分支
+      # 先確認 GitHub App 的設定都在：缺少時直接失敗並說明要設定什麼，不悄悄退回 GITHUB_TOKEN 推送（退回後推回的 commit 不會觸發 CI，PR 會停在等待檢查，也不容易察覺）。
+      # env 只放「是否已設定」的結果（true 或 false），不放私鑰本身。
+      # 這個步驟排在 checkout 之前，apps/backend 目錄還不存在，所以不能用上面預設的工作目錄，改在 repo 根目錄執行
+      - name: Check GitHub App settings
+        working-directory: .
+        env:
+          HAS_CLIENT_ID: ${{ vars.AUTOFIX_APP_CLIENT_ID != '' }}
+          HAS_PRIVATE_KEY: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY != '' }}
+        run: |
+          missing=0
+          if [ "$HAS_CLIENT_ID" != "true" ]; then
+            echo "::error::尚未設定 GitHub App 的 Client ID，無法把自動修正推回 PR：請到 repo 的 Settings → Secrets and variables → Actions → Variables，新增變數 AUTOFIX_APP_CLIENT_ID（值是 GitHub App 的 Client ID），詳見 infra/README.md"
+            missing=1
+          fi
+          if [ "$HAS_PRIVATE_KEY" != "true" ]; then
+            echo "::error::尚未設定 GitHub App 的私鑰，無法把自動修正推回 PR：請到 repo 的 Settings → Secrets and variables → Actions → Secrets，新增 secret AUTOFIX_APP_PRIVATE_KEY（值是 GitHub App 的私鑰），詳見 infra/README.md"
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      # 產生 GitHub App 的安裝 token，用它推送，推回的 commit 才會觸發 CI。
+      # 只要求 contents 寫入權限、只涵蓋目前這個 repo；job 結束時這個 action 會自動撤銷 token，外洩了也很快失效。
+      # 以 commit SHA 固定這個第三方 action（行尾註解寫對應的版本）：這個步驟拿得到 App 的私鑰，tag 可以被移動，SHA 不會。
+      # 這個步驟不能設 env：action 會讀 INPUT_ 開頭的環境變數，用 env 就能繞過下面對輸入的限制
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.AUTOFIX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}
+          permission-contents: write
+          repositories: ${{ github.event.repository.name }}
+
+      # checkout 改用 App token：留在 .git/config 的憑證就是 App token，最後一步的 git push 用它把修正 commit 推回 PR 分支。
+      # 這裡不設 persist-credentials: false（保留預設，會保存憑證），否則 git push 沒有憑證可用
       - name: Checkout code
         uses: actions/checkout@v6
         with:
           ref: ${{ github.head_ref }}
+          token: ${{ steps.app-token.outputs.token }}
 
-      # uv 與 Python 的版本來源和 lint job 相同；可寫入的 job 不還原快取，避免快取內容影響會推回 repo 的修正，所以關掉快取
-      # 以 commit SHA 固定第三方 action：這個 job 可寫入，checkout 保留了推送用的 token，tag 可以被移動，SHA 不會；升級時三處一起改，行尾註解寫對應的版本
+      # uv 與 Python 的版本來源和 lint job 相同；這個 job 會把修正推回 repo，不還原快取，避免快取內容影響推回的修正，所以關掉快取
+      # 以 commit SHA 固定第三方 action：這個 job 讀得到 App 的私鑰，checkout 也保留了推送用的 App token，tag 可以被移動，SHA 不會；升級時三處一起改，行尾註解寫對應的版本
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           working-directory: apps/backend
           enable-cache: false
 
-      # 只安裝 dev 群組的 ruff，版本與雜湊由 uv.lock 鎖定；ruff 以預先編譯的 wheel 安裝，不會執行任何套件的建置腳本
+      # 只安裝 dev 群組的 ruff，版本與雜湊由 uv.lock 鎖定；ruff 以預先編譯的 wheel 安裝，不會執行任何套件的建置腳本。
+      # 這只是減少不必要執行的程式，不是把 PR 的內容隔離在外：ruff 的版本來自 PR 分支的 uv.lock，檢查與修正時也讀 PR 分支的 pyproject.toml 設定。
+      # 這樣的風險可以接受：這個 job 只在來自本 repo 的 PR 上執行（PR 作者本來就有寫入權限），App 也沒有 Workflows 權限，風險和原本用可寫入的 GITHUB_TOKEN 推回時相同
       - name: Install Ruff
         run: uv sync --locked --only-dev
 
@@ -159,7 +206,8 @@ jobs:
           uv run --no-sync ruff check . --fix --exit-zero
           uv run --no-sync ruff format .
 
-      # 推回之前先檢查：以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 反而沒有任何檢查。
+      # 推回之前先檢查：先確認再推回，修不掉的問題不會被推回 PR 分支。
+      # 推回的 commit 雖然會觸發 CI，但把沒修好的結果推回去，只會讓 PR 多一個必定失敗的 commit。
       # 兩項檢查都會執行，任一項有問題就讓 job 失敗；失敗時下一步不會執行，不會推回任何 commit，修不掉的問題由人在本機處理
       - name: Verify no remaining Ruff issues
         run: |
@@ -171,11 +219,19 @@ jobs:
             exit 1
           fi
 
-      # 檢查通過才推回；git add 只加入 apps/backend 底下的變更，沒有變更就不 commit
+      # 檢查通過才推回；git add 只加入 apps/backend 底下的變更，沒有變更就不 commit。
+      # 以 GitHub App 的 bot 身分 commit，和實際推送的身分一致，PR 的時間軸上看得出是哪個 App 推回的（做法來自 actions/create-github-app-token 的說明）；
+      # App 的 slug 取自產生 token 那一步的輸出，bot 的 user id 用 App token 向 GitHub 查詢，兩者都不寫死，App 更名或重建時不必改這個 workflow。
+      # 查不到 user id 時指令會失敗、步驟跟著失敗（shell 預設遇到錯誤就停止），不會用錯的身分 commit。
+      # 值都經由 env 傳入，不直接把運算式展開在指令裡
       - name: Commit and push fixes
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          bot_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
           git add -A -- .
           git diff --cached --quiet || git commit -m "style: 自動修正程式碼風格 (Ruff)"
           git push

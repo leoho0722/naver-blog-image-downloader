@@ -574,12 +574,15 @@ func requireDockerAllowlist(t *testing.T, jobName string, steps []stepView) {
 
 // 以下是「CI workflow 的結構看守」共用的輔助函式：誰能寫入、checkout 是否保存憑證、uv sync 是否鎖定、映像是否只建置不推送。
 // 判斷的部分都寫成不需要 *testing.T 的純函式 (回傳問題清單，空清單代表通過)，方便用 table-driven 測試涵蓋通過與不通過的例子；
-// 名稱以 require 開頭的函式負責載入 workflow 並把問題轉成測試失敗。命名不帶特定 workflow，Backend CI 與 Backend Go CI 共用。
+// 名稱以 require 開頭的函式負責載入 workflow 並把問題轉成測試失敗。命名不帶特定 workflow，Backend CI、Backend Go CI 與 Web CI 共用。
 
 // contentsReadOnly 是 permissions 只有 contents: read 的設定，唯讀的 job 必須剛好是這一組。
 var contentsReadOnly = map[string]string{"contents": "read"}
 
-// contentsWriteOnly 是 permissions 只有 contents: write 的設定，可寫入的 job (推送自動修正 commit) 必須剛好是這一組。
+// contentsWriteOnly 是 permissions 只有 contents: write 的設定。
+// 現在沒有任何 job 使用它：自動修正 job 改用 GitHub App 的安裝 token 推送，permissions 只留 contents: read；
+// 它只在表格測試裡當作「write 權限」的範例：確認 workflow 層級或 job 層級出現 contents: write 時，
+// 該 job 會被當成可寫入的 job (第三方 action 必須以 commit SHA 固定)，GITHUB_TOKEN 不得有寫入權限的規則也會回報。
 var contentsWriteOnly = map[string]string{"contents": "write"}
 
 // programName 回傳指令第一個詞的程式名稱：含路徑的寫法 (.venv/bin/ruff) 只留最後一段 (ruff)。
