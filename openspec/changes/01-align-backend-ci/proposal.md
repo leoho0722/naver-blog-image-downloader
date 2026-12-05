@@ -22,6 +22,7 @@
 - 文件補上分支保護的必要檢查說明：本 repo 的 PR 上修不掉的問題只會讓修正 job 失敗、檢查 job 維持通過，設定必要檢查時兩個修正 job 也要列入。
 - 同步更新因這個 change 而過時的文件：根目錄 `README.md` 技術棧的 Python 版本、`.github/workflows/deploy-test.yml` 提到 pip 的註解、`.archify` 的 GitHub Workflows 圖（Backend CI 與 Backend Go CI 的節點與說明卡）。
 - 依 PR AI Review（LKAIKit）的可選優化，使用者選擇一併處理：Dockerfile 的基底映像與 uv 映像改以 `tag@sha256:<digest>` 固定，`test_build_config.py` 看守兩處都帶 digest；`COPY src/` 之後以虛擬環境的 python 預先編譯 `/var/task` 的程式，縮短冷啟動；Ruff 預設排除資料夾的清單綁定實測時的 Ruff 版本，升級 Ruff 就提醒重新確認；兩個修正 job 的 `cancel-in-progress: false` 註解改寫得更精確；英文 README 補上英文的章節說明；`isUVProgram` 改用 `programName`；`infra/contract/workflows/helpers_test.go` 與 `apps/backend/tests/test_build_config.py` 依主題拆檔（只搬移，不改行為）。
+- 修正分支保護必要檢查的建議：Backend CI、Backend Go CI、Web CI、Infra CI 都有 paths 過濾，整個 workflow 沒觸發時它的檢查會一直停在 Pending、PR 無法合併，所以文件改為目前不建議把這些 CI 的 job 設成必要檢查，之後改成不受 paths 過濾影響的設計時，兩個修正 job 也要計入。
 - 修正分支保護必要檢查的說明：兩個修正 job 以 `GITHUB_TOKEN` 推回的 commit 不會觸發任何 workflow，設了必要檢查時，自動修正成功後 PR 會停在等待檢查回報；`infra/README.md` 與三份後端 README 補上這個限制與暫時的做法（在本機取得修正後再推一個 commit）。
 - `apps/backend/pyproject.toml` 版號從 2.0.0 bump 到 2.0.1（patch）：映像的基底與安裝方式改變，而且 Backend CI 的 push 會接著觸發 Backend CD，沒有 bump 會失敗。
 
@@ -38,6 +39,7 @@
 - 不 bump `apps/backend-go/VERSION`：Go 映像內容不變，只有 CI 改變。
 - 不處理「自動修正推回的 commit 不會再觸發 CI」這個既有限制（以 GITHUB_TOKEN 推送的 commit 不會觸發 workflow），Web CI 現在也一樣；這次只在文件寫明它對必要檢查的影響。改用 GitHub App 的安裝 token 推送、讓推回的 commit 正常觸發 CI，另開 change `02-push-autofix-with-app-token` 處理（需要使用者先建立 GitHub App 並存好 secret）。
 - 不把 Web CI 的 `format-autofix` 加入修正 job 的排隊 group：同一個 PR 同時改到 Web 與後端時，Web 的修正推送仍可能和後端的撞車；Web CI 不在這次範圍，之後要處理時讓它使用同一個 group 名稱即可。
+- 不在這個 change 讓必要檢查不受 paths 過濾影響（例如拿掉 `pull_request` 的 paths 過濾、改由判斷變更範圍的 job 決定其他 job 要不要執行）：四個 CI 都有同樣的問題，要用同一種設計，另開 change 處理，先以 `/spectra-discuss` 比較做法。
 - 不處理其他 workflow 的第三方 action 固定方式：Web CI 可寫入的 `format-autofix` 用 `pnpm/action-setup@v5`、CD 用 `aws-actions/*` 的大版本 tag，都不在這次範圍；之後可比照 Backend CI 改以 SHA 固定。
 - 不處理打包時 `/tmp` 空間不足的既有問題：6.1 驗收時一篇 34 張、共 181 MB 的文章，打包因 `EphemeralStorage`（512 MB）空間不足而失敗，正式環境的舊映像也以同樣錯誤失敗，與這次升級無關；另開 change 處理（例如加大 `EphemeralStorage` 或改變打包方式）。
 

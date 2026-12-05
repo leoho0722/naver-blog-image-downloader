@@ -202,6 +202,15 @@ PR AI Review 指出（2026-12-05）：`infra/README.md` 建議把兩個修正 jo
 - **不採用的做法**：推回後以 `workflow_dispatch` 在新的 commit 上重跑 CI，要給修正 job 加上 `actions: write`，而且只補得到自己那個 workflow，Infra CI、PR AI Review 若列為必要檢查仍會卡住；只靠文件與推回後的提示，設了必要檢查後每次自動修正成功都要手動再推一次，自動修正失去意義，只適合當成過渡。
 - 目前 `main` 沒有設分支保護，這個限制要等使用者設了必要檢查才會影響合併。
 
+### 必要檢查與 paths 過濾：這次只修正建議
+
+PR AI Review 在 998c4ae 指出（2026-12-05）：文件建議把兩個修正 job 列為必要檢查，但 Backend CI 與 Backend Go CI 都有 paths 過濾。GitHub 官方文件寫明：workflow 因 paths 過濾、分支過濾或 commit 訊息而沒有執行時，它的檢查會停在 Pending，要求這些檢查通過的 PR 無法合併；被 job 層級 `if` 略過的 job 才會當成成功。Web CI 與 Infra CI 也有 paths 過濾，所以把這些 CI 的任何 job 設成必要檢查，沒改到對應路徑的 PR（例如只改 Web 的 PR 對上 Backend CI 的檢查）都會一直卡住，不只是修正 job 的問題。
+
+使用者決定（2026-12-05）：
+
+- **這個 change 只修正建議**：`infra/README.md` 與三份後端 README 改為說明 paths 過濾的限制，目前不建議把這幾個 CI 的 job 設成必要檢查；之後改成不受 paths 過濾影響的設計時，兩個修正 job 也要計入（理由不變：來自本 repo 的 PR 上，修不掉的問題只會讓修正 job 失敗），而且修正 job 推回的 commit 不會觸發 CI（見上一節）。Supersedes 本 change 先前在文件寫的「設定分支保護的必要檢查時，兩個修正 job 也要列入」。
+- **不受 paths 過濾影響的必要檢查另開 change**：做法例如拿掉 `pull_request` 的 paths 過濾，改由一個判斷變更範圍的 job 決定其他 job 要不要執行（略過的 job 算成功），或新增彙總結果的 workflow；四個 CI 要用同一種設計，Web CI 與 Infra CI 不在這個 change 的範圍，所以另開 change，先以 `/spectra-discuss` 比較做法。它和 `02-push-autofix-with-app-token` 各自有價值：沒有設必要檢查時，App token 也讓修正後的 commit 跑到測試。
+
 ### 版號
 
 `apps/backend/pyproject.toml` 從 2.0.0 bump 到 2.0.1（patch）：映像的基底與依賴安裝方式改變，而且 Backend CI 的 push 會觸發 Backend CD，在目前「版號已發布就失敗」的規則下不 bump 會失敗。`apps/backend-go/VERSION` 不 bump：Go 映像內容沒有改變，Backend Go CD 會因 tag 已存在而略過，並在 notice 列出未部署的路徑。
@@ -240,7 +249,7 @@ PR AI Review 指出（2026-12-05）：`infra/README.md` 建議把兩個修正 jo
 - [Python 映像很大，CI 多了建置映像的時間] -> `image` job 和其他 job 並行，不拖慢 lint 與測試的回饋；先不做快取，需要時再評估。push 到 `main` 時 `image` job 也會執行：Backend CD 要等整個 Backend CI 完成才開始，部署因此延後（`464fa9d` 的 run 實測：Backend CI 最慢的 job 由 38 秒變成映像的 58 秒，約多 20 秒；Backend Go CI 由 34 秒變成 72 秒，約多 40 秒），CI 建好的映像也不會被 CD 沿用，CD 會再建一次。延遲只有數十秒，保留「`main` 上映像建置失敗就不觸發 CD」的行為，維持在 push 時也建置（spectra-review 建議，使用者決定維持現狀）。
 - [修正 job 推回的 commit 不會再觸發 CI，PR 最新的 commit 可能沒有檢查結果] -> 既有限制，與 Web CI 相同；這次不處理，記在 Non-Goals。Ruff 修不掉問題的情況已改為不推回，失敗留在最新的 commit；只有修正成功時，最新的 commit 才沒有檢查結果；設了必要檢查時，這會讓 PR 停在等待檢查回報，要再推一個 commit 才會重新執行 CI。文件寫明暫時的做法，根本的改進（改用 GitHub App 安裝 token 推送）由 change `02-push-autofix-with-app-token` 處理。
 - [修不掉的問題存在時，能安全修正的部分也不會自動推回] -> 修不掉的問題本來就要人在本機處理；`lint-autofix` 失敗時提示在本機執行 `uv run ruff check --fix .` 與 `uv run ruff format .`，一併修好。
-- [檢查 job 改名或拆分（Backend Go CI 的 `test` 改名、新增 `format`），分支保護若列了舊的 job 名稱會一直等待，若只列檢查 job，PR 上修不掉的問題只會讓修正 job 失敗] -> 合併前由使用者確認分支保護的必要檢查，需要時改列新的 job 名稱並加入修正 job；`infra/README.md` 寫明設定必要檢查時兩個修正 job 也要列入（修正 job 沒有問題時顯示為略過，GitHub 把略過的 job 當成成功，不會擋合併）。
+- [檢查 job 改名或拆分（Backend Go CI 的 `test` 改名、新增 `format`），分支保護若列了舊的 job 名稱會一直等待，若只列檢查 job，PR 上修不掉的問題只會讓修正 job 失敗] -> 目前 `main` 沒有設必要檢查；`infra/README.md` 寫明這幾個 CI 有 paths 過濾、目前不建議設成必要檢查，之後改成不受 paths 過濾影響的設計時再設，屆時要改列新的 job 名稱並計入修正 job（修正 job 沒有問題時顯示為略過，GitHub 把略過的 job 當成成功，不會擋合併）。
 - [fork 的 PR 有格式問題時直接失敗，不會自動修正] -> 由提交者在本機修正；這比原本「全部通過、合併後才失敗」安全。
 - [兩個修正 job 排隊後，後執行的那個要多等前一個跑完（實測 Go 的修正 job 約 10 秒，Ruff 約 12 秒）] -> 只在兩邊同時有格式問題時才會等待，影響很小。
 - [以 SHA 固定後，repo 沒有 Dependabot，setup-uv 不會自動升級] -> 升級時手動查詢新版本 tag 指向的 commit，三處一起更新並改掉行尾的版本註解；workflow 測試確保三處一致。
