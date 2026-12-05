@@ -48,7 +48,7 @@ jobs:
           # （fetch base commit 走公開 repo 的匿名存取）
           persist-credentials: false
 
-      # 建置 lkai 並讀出 .github/lkai.json 中 review 設定的供應商與模型；要換審查用的模型只改那個設定
+      # 建置 lkai 並讀出 .github/lkai.json 中 review 設定的供應商、模型與 fallback；要換審查用的模型只改那個設定
       - name: Setup lkai
         id: lkai
         uses: ./.github/actions/setup-lkai
@@ -65,15 +65,23 @@ jobs:
       - name: 規劃審查
         run: bash .github/scripts/ai-review/run-review.sh plan
 
-      # 分批送審每一段（每批最多 MAX_PARALLEL_CHUNKS 段），需要時再送一次彙整請求，最後組出 review
+      # 分批送審每一段（每批最多 MAX_PARALLEL_CHUNKS 段），需要時再送一次彙整請求，最後組出 review。
+      # 主要供應商（Anthropic）沒有回答的請求，改用 .github/lkai.json 的 fallback（Codex）重送一次，
+      # 並發出 warning；review 標題會列出實際作答成功的供應商與模型
       - name: 分段送審
         env:
           LKAI_PROVIDER: ${{ steps.lkai.outputs.provider }}
           LKAI_MODEL: ${{ steps.lkai.outputs.model }}
-          # 三個金鑰都傳入，lkai 只讀所選供應商的那一個；沒有設定的 secret 是空字串
+          # fallback 的供應商與模型；.github/lkai.json 沒有設定 fallback 時是空字串，這時不啟用 fallback
+          LKAI_FALLBACK_PROVIDER: ${{ steps.lkai.outputs.fallback_provider }}
+          LKAI_FALLBACK_MODEL: ${{ steps.lkai.outputs.fallback_model }}
+          # 三個 API 金鑰都傳入，lkai 只讀實際使用的供應商（主要或 fallback）的那一個；沒有設定的 secret 是空字串
           LKAI_ANTHROPIC_API_KEY: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
           LKAI_OPENAI_API_KEY: ${{ secrets.LKAI_OPENAI_API_KEY }}
           LKAI_GEMINI_API_KEY: ${{ secrets.LKAI_GEMINI_API_KEY }}
+          # Codex 用的 access token，是 Codex auth.json 裡的 tokens.access_token，約 10 天到期，
+          # 到期後 fallback 會失敗（退出碼 64），必須手動更新這個 secret；只有這一步需要，其他步驟不要加
+          LKAI_CODEX_ACCESS_TOKEN: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}
         run: bash .github/scripts/ai-review/run-review.sh review
 
       # 發布 review（被拒時改發只有本文的版本），對 AI 確認已修正的討論串回覆並收掉，並依審查結果判定成敗

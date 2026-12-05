@@ -5,6 +5,9 @@
 //   plan             產生 diff、替檔案分類、切段，寫出 plan.json 與每段的提示詞 chunk-<n>.md
 //   synthesis-prompt 兩段以上取得有效結果時，寫出彙整請求的提示詞；否則不寫檔案
 //   build-review     組出要發布的 review（review.json、review-body-only.json）、檔案層級留言（file-comments*.json）、summary.md 與 outcome.json
+//                    標題的模型標籤依有效結果組出：列出有效段落（讀 <--results>/chunk-<n>.out.used）與被採用的彙整
+//                    （讀 <--synthesis 指定的檔案>.used）實際作答的「供應商 / 模型」；
+//                    --model-label 是沒有有效結果時顯示的主要供應商與模型
 //
 // 用法：node ai-review.mjs <子命令> --<參數> <值> ...
 // 出錯時把原因寫到 stderr，並以非 0 退出碼結束；呼叫端依退出碼判斷是否繼續。
@@ -174,19 +177,42 @@ function commandSynthesisPrompt(options) {
 }
 
 /**
+ * 讀取 .used 檔（run_lkai 寫的、實際作答的「供應商 / 模型」）的第一行。
+ * 檔案不存在或沒有內容時回傳 null，由 buildReview 略過這一筆。
+ *
+ * @param {string} path .used 檔的路徑
+ * @returns {string | null}
+ */
+function readUsedLabel(path) {
+  if (!existsSync(path)) {
+    return null;
+  }
+  const firstLine = readFileSync(path, 'utf8').split(/\r?\n/)[0].trim();
+  return firstLine === '' ? null : firstLine;
+}
+
+/**
  * build-review 子命令。
  *
  * @param {Record<string, string>} options
  */
 function commandBuildReview(options) {
   const plan = readPlan(required(options, 'plan'));
-  const results = loadChunkResults(plan, required(options, 'results'));
+  const resultsDir = required(options, 'results');
+  // 每段的結果補上實際作答的組合（chunk-<n>.out.used）；哪些段落列進標題，由 buildReview 依段落是否有效決定
+  const results = loadChunkResults(plan, resultsDir).map((result) => ({
+    ...result,
+    used: readUsedLabel(join(resultsDir, `chunk-${result.index}.out.used`)),
+  }));
   const synthesisPath = options.synthesis;
   const synthesisRaw = synthesisPath && existsSync(synthesisPath) ? readFileSync(synthesisPath, 'utf8') : null;
+  // 彙整請求實際作答的組合（<彙整輸出檔>.used）；彙整結果有被採用時才會列進標題
+  const synthesisUsed = synthesisPath ? readUsedLabel(`${synthesisPath}.used`) : null;
   const output = buildReview({
     plan,
     results,
     synthesisRaw,
+    synthesisUsed,
     headSha: required(options, 'head-sha'),
     runId: required(options, 'run-id'),
     warnChunks: positiveInteger(options['warn-chunks'], 'warn-chunks', DEFAULT_WARN_CHUNKS),

@@ -52,6 +52,8 @@ export class ReviewError extends Error {
  * @property {string} [error] 失敗原因
  * @property {string} raw 模型的原始回答（失敗時放進摺疊區塊）
  * @property {{ summary: string, verdict: string, findings: Array<object> }} [value] 解析後的結果
+ * @property {string | null} [used] 這一段實際作答的「供應商 / 模型」（chunk-<n>.out.used 的第一行）；
+ *   由 build-review 讀檔後補上，loadChunkResults 不會填；沒有記錄（檔案遺失或是空的）時為 null 或不存在
  */
 
 /**
@@ -110,6 +112,28 @@ export function summarizeResults(plan, results) {
     openThreadSeverities: threads.openThreadSeverities,
   });
   return { verdict, findings, threads };
+}
+
+/**
+ * 組出標題的模型標籤：把各請求實際作答的「供應商 / 模型」依送出順序列出，重複的只列第一次，以「、」串接。
+ * 呼叫端只傳入「結果被採用」的請求（有效的段落、被採用的彙整），格式不合格或沒被採用的請求不能傳進來，
+ * 這樣標籤和 review 實際採用的內容一致。
+ * 沒有任何可用的組合（全部是 null 或空字串，或根本沒有請求）時，退回主要組合。
+ *
+ * @param {Array<string | null | undefined>} usedLabels 依送出順序排列的組合；沒有記錄的請求放 null、undefined 或空字串，會被略過
+ * @param {string} [primaryLabel] 主要供應商與模型；沒有任何可用的組合時使用，也沒有時回傳空字串（標題就不帶括號）
+ * @returns {string}
+ */
+export function buildModelLabel(usedLabels, primaryLabel) {
+  /** @type {string[]} */
+  const labels = [];
+  for (const usedLabel of usedLabels) {
+    const label = typeof usedLabel === 'string' ? usedLabel.trim() : '';
+    if (label !== '' && !labels.includes(label)) {
+      labels.push(label);
+    }
+  }
+  return labels.length > 0 ? labels.join('、') : (primaryLabel ?? '');
 }
 
 /** 意見的位置文字：`path:line` 或只有 `path` */
@@ -178,14 +202,17 @@ function fileListBlock(title, paths, limit = Number.POSITIVE_INFINITY) {
  * @param {object} input.plan plan.json 的內容
  * @param {ChunkResult[]} input.results loadChunkResults 的結果
  * @param {string | null} input.synthesisRaw 彙整請求的原始回答；沒有送彙整請求或沒有結果時為 null
+ * @param {string | null} [input.synthesisUsed] 彙整請求實際作答的「供應商 / 模型」（彙整輸出檔的 .used 第一行）；
+ *   只有彙整結果被採用時才會列進標題；沒有記錄時為 null
  * @param {string} input.headSha workflow 給的 PR head SHA，必須與 plan.headSha 相同
  * @param {string} input.runId 這次 run 的識別字串
  * @param {number} [input.warnChunks] 段數超過這個值時發出警告
- * @param {string} [input.modelLabel] 標題中顯示的供應商與模型
+ * @param {string} [input.modelLabel] 沒有任何有效結果時，標題顯示的主要供應商與模型；
+ *   有有效結果時，標題改列有效段落（依段落順序）與被採用的彙整實際作答的組合（見 buildModelLabel）
  * @returns {{ review: object, bodyOnly: object, fileComments: Array<{ path: string, body: string }>, fallbackFileComments: Array<{ path: string, body: string }>, summaryMarkdown: string, outcome: object }}
  *   fileComments：review 發布後要送的檔案層級留言；fallbackFileComments：改發 bodyOnly 時要送的檔案層級留言
  */
-export function buildReview({ plan, results, synthesisRaw, headSha, runId, warnChunks = DEFAULT_WARN_CHUNKS, modelLabel }) {
+export function buildReview({ plan, results, synthesisRaw, synthesisUsed = null, headSha, runId, warnChunks = DEFAULT_WARN_CHUNKS, modelLabel }) {
   if (typeof headSha !== 'string' || headSha !== plan.headSha) {
     throw new ReviewError(`head SHA（${headSha}）與規劃時的 head SHA（${plan.headSha}）不一致，不發布 review，避免 inline comment 對到錯的 commit`);
   }
@@ -209,6 +236,8 @@ export function buildReview({ plan, results, synthesisRaw, headSha, runId, warnC
   // 總評：多段時用彙整結果；只有一段時用那一段的總評；全部失敗或沒有可審查內容時另外說明
   let summary = '';
   let conclusion = null;
+  // 彙整結果是否被採用（解析成功才算）；只有被採用的彙整，實際作答的組合才會列進標題
+  let synthesisAdopted = false;
   if (plan.chunks.length === 0) {
     summary = '這個 PR 沒有可以審查的變更：所有檔案都是自動產生、已刪除或二進位的檔案。';
   } else if (succeeded.length === 0) {
@@ -218,6 +247,7 @@ export function buildReview({ plan, results, synthesisRaw, headSha, runId, warnC
   } else {
     const parsed = synthesisRaw === null ? null : parseSynthesisResult(synthesisRaw);
     if (parsed?.ok) {
+      synthesisAdopted = true;
       summary = closeOpenFences(sanitizeModelText(parsed.value.summary));
       conclusion = closeOpenFences(sanitizeModelText(parsed.value.conclusion));
     } else {
@@ -252,7 +282,13 @@ export function buildReview({ plan, results, synthesisRaw, headSha, runId, warnC
   const truncatedFiles = plan.files.filter((file) => file.truncated).map((file) => file.path);
   const reviewedCount = plan.files.filter((file) => file.category === 'reviewed').length;
 
-  const title = modelLabel ? `### 🤖 LKAIKit Review（${modelLabel}）` : '### 🤖 LKAIKit Review';
+  // 標題的模型標籤：依送出順序（先各段、再彙整）列出被採用的請求實際作答的組合，沒有任何有效結果時退回主要組合
+  const usedLabels = succeeded.map((result) => result.used);
+  if (synthesisAdopted) {
+    usedLabels.push(synthesisUsed);
+  }
+  const resolvedModelLabel = buildModelLabel(usedLabels, modelLabel);
+  const title = resolvedModelLabel ? `### 🤖 LKAIKit Review（${resolvedModelLabel}）` : '### 🤖 LKAIKit Review';
   const headSections = [
     `${REVIEW_MARKER}\n${runMarker(runId)}`,
     ...notes,

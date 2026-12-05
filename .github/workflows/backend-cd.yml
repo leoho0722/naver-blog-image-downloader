@@ -92,7 +92,8 @@ jobs:
         infra/params/test-api-gateway.json
       # 版號對應的 tag 已存在時失敗：要求先 bump apps/backend/pyproject.toml 的版號
       on_tag_exists: fail
-    # secret 以指名的方式傳入四個，不使用 inherit：帳號 ID（AWS_ACCOUNT_ID）與 release 撰寫 Release Notes 用的三個金鑰（LKAI_*），
+    # secret 以指名的方式傳入五個，不使用 inherit：帳號 ID（AWS_ACCOUNT_ID）與 release 撰寫 Release Notes 用的四個金鑰
+    # （LKAI_*：三個 API 金鑰與 Codex 的 access token），
     # 每個都是同名的運算式。依 GitHub 文件（Reuse workflows 的 environment secret 一節），呼叫端仍須傳入 secret，
     # 即使 AWS_ACCOUNT_ID 只存在 production environment 也要指名傳入；被呼叫的 workflow 裡宣告 environment: production 的 deploy job，
     # 會拿到該 environment 的值（並檢查它是 12 位數字）。呼叫端沒有傳入時，secret 會解析為空字串而不是錯誤，
@@ -102,3 +103,4 @@ jobs:
       LKAI_ANTHROPIC_API_KEY: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
       LKAI_OPENAI_API_KEY: ${{ secrets.LKAI_OPENAI_API_KEY }}
       LKAI_GEMINI_API_KEY: ${{ secrets.LKAI_GEMINI_API_KEY }}
+      LKAI_CODEX_ACCESS_TOKEN: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}
