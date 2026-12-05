@@ -1,6 +1,7 @@
 package workflows
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"regexp"
@@ -57,44 +58,36 @@ const backendCILintCheckStepID = "lint_check"
 // backendCIFormatCheckStepID 是 lint job 執行 ruff format --check 的步驟 id，設了 continue-on-error，輸出與最後的失敗步驟靠它的 outcome 判斷。
 const backendCIFormatCheckStepID = "format_check"
 
-// backendCIPushPaths 是 Backend CI 的 push 觸發路徑，必須剛好是這份清單：
-// push 到 main 之後 Backend CD 會接著執行，而 CD 在版號沒有 bump 時一定失敗，
-// 所以只保留「會影響正式部署」的檔案：後端程式、兩份共用模板、兩個正式參數檔與 workflow 本身。
-var backendCIPushPaths = []string{
+// backendCITriggerPaths 是 Backend CI 的 push 與 pull_request 觸發路徑都必須恰好等於的清單 (元素與順序都相同)：
+// 後端程式、兩份共用模板、測試與正式環境的四個參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)，以及 workflow 本身。
+// 兩個事件監聽同一組路徑：合併到 main 之後 Backend CI 成功會接著觸發 Backend CD，CD 依版號決定部署或略過
+// (版號已發布時略過，並以 notice 列出沒有部署的變更)，所以只改一致性檢查或測試環境參數檔的合併，Backend CI 照常執行、Backend CD 成功略過，不必 bump 版號。
+// 不含 AI 解析器的檔案，見 backendCIExcludedPaths。
+var backendCITriggerPaths = []string{
 	"apps/backend/**",
 	"infra/photo-resources.yaml",
 	"infra/api-gateway.yaml",
 	"infra/params/prod-photo-resources.json",
 	"infra/params/prod-api-gateway.json",
-	".github/workflows/backend-ci.yml",
-}
-
-// backendCIPushSamples 是實際的後端檔案路徑，push 觸發路徑的萬用字元 (apps/backend/**) 必須涵蓋它們。
-var backendCIPushSamples = []string{
-	"apps/backend/Dockerfile",
-	"apps/backend/src/app.py",
-}
-
-// backendCIPullRequestOnlyPatterns 是 pull_request 觸發路徑必須另外列出、但 push 不能列出的樣式：
-// 測試環境的兩個參數檔，以及共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)。
-// 它們只影響測試環境與檢查本身，合併之前在 PR 階段檢查過就夠了，合併到 main 之後不能因為它們觸發 Backend CD。
-var backendCIPullRequestOnlyPatterns = []string{
 	"infra/params/test-photo-resources.json",
 	"infra/params/test-api-gateway.json",
 	"infra/contract/shared/**",
 	"infra/contract/*.go",
 	"infra/contract/go.mod",
 	"infra/contract/go.sum",
+	".github/workflows/backend-ci.yml",
 }
 
-// backendCIPullRequestOnlySamples 是實際的檔案路徑：變更時 pull_request 必須觸發 Backend CI，push 不能觸發。
-// 這裡只取共用模板一致性檢查 (shared 子套件) 的兩個檔案當抽樣；根套件的檔案不逐一列出，
-// 由測試讀取 infra/contract 資料夾，確認每個 *.go 檔都被 pull_request 的樣式涵蓋。
-var backendCIPullRequestOnlySamples = []string{
-	"infra/contract/shared/photo_resources_test.go",
-	"infra/contract/shared/paths.go",
+// backendCITriggerSamples 是實際的檔案路徑，push 與 pull_request 的觸發路徑都必須涵蓋它們 (這些檔案變更時 Backend CI 都要執行)：
+// 後端檔案 (由萬用字元 apps/backend/** 涵蓋)、測試環境的兩個參數檔、共用模板一致性檢查 (shared 子套件) 的兩個檔案，以及根套件的 go.mod 與 go.sum。
+// 根套件的 *.go 檔不逐一列出，由測試讀取 infra/contract 資料夾，確認每個 *.go 檔都被涵蓋。
+var backendCITriggerSamples = []string{
+	"apps/backend/Dockerfile",
+	"apps/backend/src/app.py",
 	"infra/params/test-photo-resources.json",
 	"infra/params/test-api-gateway.json",
+	"infra/contract/shared/photo_resources_test.go",
+	"infra/contract/shared/paths.go",
 	"infra/contract/go.mod",
 	"infra/contract/go.sum",
 }
@@ -125,50 +118,51 @@ func triggerPaths(t *testing.T, workflow *contract.Workflow, event string) []str
 	return stringList(t, node, "on."+event+".paths")
 }
 
-// spectra-scenario: infrastructure-environments / Leave the Python production stacks untouched by AI parser template changes
-// TestBackendCITriggerPaths 確認 Backend CI 的 push 與 pull_request 觸發路徑刻意不同。
-// push (合併到 main 之後，會接著觸發 Backend CD) 只有會影響正式部署的檔案：後端程式、兩份共用模板、兩個正式參數檔與 workflow 本身；
-// 測試環境參數檔與共用模板的一致性檢查變更時不能觸發，否則版號沒 bump 的合併會讓 Backend CD 失敗。
-// pull_request (合併之前的關卡) 涵蓋 push 的所有路徑，再加上測試環境參數檔、共用模板的一致性檢查 (shared 子套件)
-// 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)。
-// 兩者都不能涵蓋 AI 解析器的模板、參數檔與一致性檢查 (只牽動 Go 的部署，不能觸發 Python 的正式部署)。
+// backendCIPathDifference 比較兩份觸發路徑清單，回傳白話的差異說明；元素與順序都相同時回傳空字串。
+// leftName 與 rightName 是兩份清單的稱呼 (例如 push、pull_request)，只用在說明文字裡：
+// 依序說明只在 left 有的路徑、只在 right 有的路徑；兩邊的路徑集合相同、但順序或重複的次數不同時，改說明這一點。
+func backendCIPathDifference(leftName string, left []string, rightName string, right []string) string {
+	if slices.Equal(left, right) {
+		return ""
+	}
+	// onlyLeft 是只在 left 有的路徑
+	onlyLeft := slices.DeleteFunc(slices.Clone(left), func(path string) bool { return slices.Contains(right, path) })
+	// onlyRight 是只在 right 有的路徑
+	onlyRight := slices.DeleteFunc(slices.Clone(right), func(path string) bool { return slices.Contains(left, path) })
+	// differences 是要回報的差異說明，依序是只在 left 有的路徑、只在 right 有的路徑
+	var differences []string
+	if len(onlyLeft) > 0 {
+		differences = append(differences, fmt.Sprintf("只在 %s 有 %q", leftName, onlyLeft))
+	}
+	if len(onlyRight) > 0 {
+		differences = append(differences, fmt.Sprintf("只在 %s 有 %q", rightName, onlyRight))
+	}
+	if len(differences) == 0 {
+		differences = append(differences, "兩邊的路徑相同，但順序或重複的次數不同")
+	}
+	return strings.Join(differences, "；")
+}
+
+// spectra-scenario: delivery-pipelines / Leave the Python production stacks untouched by AI parser template changes
+// spectra-scenario: delivery-pipelines / Merge a contract-only change without a version bump
+// TestBackendCITriggerPaths 確認 Backend CI 的 push 與 pull_request 監聽同一組觸發路徑。
+// 兩個事件的路徑清單必須完全相同 (元素與順序都一樣，不同時訊息會列出兩邊的差異)，而且都恰好等於 backendCITriggerPaths：
+// 後端程式、兩份共用模板、測試與正式環境的參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)，以及 workflow 本身。
+// 合併到 main 之後 Backend CI 成功會接著觸發 Backend CD，CD 依版號決定部署或略過 (版號已發布時略過，並以 notice 列出沒有部署的變更)，
+// 所以只改共用模板一致性檢查或測試環境參數檔的合併，Backend CI 照常執行、Backend CD 成功略過，不必 bump 版號。
+// 兩個事件都必須涵蓋後端檔案、測試環境參數檔、共用模板的一致性檢查，以及 infra/contract 根套件的每個 *.go 檔；
+// 而且都不能涵蓋 AI 解析器的模板、參數檔與一致性檢查 (只牽動 Go 的部署，不能觸發 Python 的正式部署)；路徑裡沒有萬用字元的檔案都要真的存在。
 func TestBackendCITriggerPaths(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	push := triggerPaths(t, workflow, "push")
 	pullRequest := triggerPaths(t, workflow, "pull_request")
 
-	// push：剛好是會影響正式部署的那幾個路徑，不含 pull_request 專屬的樣式與抽樣的檔案
-	if got, want := slices.Sorted(slices.Values(push)), slices.Sorted(slices.Values(backendCIPushPaths)); !slices.Equal(got, want) {
-		t.Errorf("push 的觸發路徑必須剛好是 %q (只保留會影響正式部署的檔案，合併後才不會因版號未 bump 而讓 Backend CD 失敗)，實際是 %q", want, got)
-	}
-	for _, path := range backendCIPushSamples {
-		if !anyGlobMatches(push, path) {
-			t.Errorf("push 的觸發路徑沒有涵蓋 %s：這個後端檔案變更時 Backend CI 必須執行，實際的路徑是 %q", path, push)
-		}
-	}
-	for _, pattern := range backendCIPullRequestOnlyPatterns {
-		if slices.Contains(push, pattern) {
-			t.Errorf("push 的觸發路徑不能含 %s：它只屬於 pull_request 的關卡，合併後不能因它觸發 Backend CD", pattern)
-		}
-	}
-	for _, path := range backendCIPullRequestOnlySamples {
-		if anyGlobMatches(push, path) {
-			t.Errorf("push 的觸發路徑涵蓋了 %s：只改測試參數檔或一致性檢查的合併不能觸發 Backend CI，實際的路徑是 %q", path, push)
-		}
+	// push 與 pull_request 必須監聽同一組路徑 (元素與順序都相同)，不同時列出兩邊的差異
+	if diff := backendCIPathDifference("push", push, "pull_request", pullRequest); diff != "" {
+		t.Errorf("push 與 pull_request 的觸發路徑必須完全相同 (元素與順序都一樣)：%s。push 是 %q，pull_request 是 %q", diff, push, pullRequest)
 	}
 
-	// pull_request：涵蓋 push 的所有樣式 (PR 通過的檢查才能代表 main 上的檢查)，再加上只屬於 PR 的樣式
-	for _, pattern := range slices.Concat(backendCIPushPaths, backendCIPullRequestOnlyPatterns) {
-		if !slices.Contains(pullRequest, pattern) {
-			t.Errorf("pull_request 的觸發路徑必須含 %s，實際的路徑是 %q", pattern, pullRequest)
-		}
-	}
-	for _, path := range slices.Concat(backendCIPushSamples, backendCIPullRequestOnlySamples) {
-		if !anyGlobMatches(pullRequest, path) {
-			t.Errorf("pull_request 的觸發路徑沒有涵蓋 %s：這個檔案變更時 Backend CI 必須在合併前執行，實際的路徑是 %q", path, pullRequest)
-		}
-	}
-	// 根套件的 Go 檔案不逐一列名：讀取 infra/contract 資料夾，每個 *.go 檔都必須被 pull_request 的樣式涵蓋，
+	// 根套件的 Go 檔案不逐一列名：讀取 infra/contract 資料夾，每個 *.go 檔都必須被兩個事件的樣式涵蓋，
 	// 之後新增根套件的檔案也會自動被檢查
 	contractDirectory, err := contract.RepoPath("infra", "contract")
 	if err != nil {
@@ -178,43 +172,53 @@ func TestBackendCITriggerPaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("讀取資料夾 %s 失敗：%v", contractDirectory, err)
 	}
-	rootGoFiles := 0
+	var rootGoFiles []string
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
 			continue
 		}
-		rootGoFiles++
-		if path := "infra/contract/" + entry.Name(); !anyGlobMatches(pullRequest, path) {
-			t.Errorf("pull_request 的觸發路徑沒有涵蓋根套件的 %s：共用模板的一致性檢查依賴根套件，它變更時必須在合併前執行，實際的路徑是 %q", path, pullRequest)
-		}
+		rootGoFiles = append(rootGoFiles, "infra/contract/"+entry.Name())
 	}
-	if rootGoFiles == 0 {
+	if len(rootGoFiles) == 0 {
 		t.Errorf("資料夾 %s 底下沒有任何 .go 檔，掃描範圍不對，這項檢查等於沒有做", contractDirectory)
 	}
 
-	// 兩個事件都不能涵蓋 AI 解析器的檔案
 	for _, event := range []struct {
 		name  string
 		paths []string
 	}{{"push", push}, {"pull_request", pullRequest}} {
+		// 恰好等於預期清單：任何一邊多出或少了路徑都會失敗
+		if diff := backendCIPathDifference(event.name, event.paths, "預期清單", backendCITriggerPaths); diff != "" {
+			t.Errorf("%s 的觸發路徑必須恰好是 %q (元素與順序都一樣)，差異：%s", event.name, backendCITriggerPaths, diff)
+		}
+		for _, path := range backendCITriggerSamples {
+			if !anyGlobMatches(event.paths, path) {
+				t.Errorf("%s 的觸發路徑沒有涵蓋 %s：這個檔案變更時 Backend CI 必須執行，實際的路徑是 %q", event.name, path, event.paths)
+			}
+		}
+		for _, path := range rootGoFiles {
+			if !anyGlobMatches(event.paths, path) {
+				t.Errorf("%s 的觸發路徑沒有涵蓋根套件的 %s：共用模板的一致性檢查依賴根套件，它變更時 Backend CI 必須執行，實際的路徑是 %q", event.name, path, event.paths)
+			}
+		}
+		// 兩個事件都不能涵蓋 AI 解析器的檔案
 		for _, path := range backendCIExcludedPaths {
 			if anyGlobMatches(event.paths, path) {
 				t.Errorf("%s 的觸發路徑涵蓋了 %s：AI 解析器的變更不能觸發 Backend CI，實際的路徑是 %q", event.name, path, event.paths)
 			}
 		}
-	}
-
-	// 觸發路徑裡寫的每個檔案 (沒有萬用字元的) 都要真的存在，避免檔名打錯時觸發條件悄悄失效
-	for _, path := range slices.Concat(push, pullRequest) {
-		if strings.ContainsAny(path, "*?[") {
-			continue
-		}
-		fullPath, err := contract.RepoPath(path)
-		if err != nil {
-			t.Fatalf("找不到 repo 根目錄：%v", err)
-		}
-		if _, err := os.Stat(fullPath); err != nil {
-			t.Errorf("觸發路徑 %s 指向的檔案不存在：%v", path, err)
+		// 觸發路徑裡寫的每個檔案 (沒有萬用字元的) 都要真的存在，避免檔名打錯時觸發條件悄悄失效
+		for _, path := range event.paths {
+			if strings.ContainsAny(path, "*?[") {
+				continue
+			}
+			fullPath, err := contract.RepoPath(path)
+			if err != nil {
+				t.Fatalf("找不到 repo 根目錄：%v", err)
+			}
+			if _, err := os.Stat(fullPath); err != nil {
+				t.Errorf("%s 的觸發路徑 %s 指向的檔案不存在：%v", event.name, path, err)
+			}
 		}
 	}
 }

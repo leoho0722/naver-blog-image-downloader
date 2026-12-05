@@ -223,7 +223,7 @@ func TestInfraCICheckoutsDoNotPersistCredentials(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Leave the Python production stacks untouched by AI parser template changes
+// spectra-scenario: delivery-pipelines / Leave the Python production stacks untouched by AI parser template changes
 // TestInfraCICfnLintCoversAllTemplates 確認 Infra CI 用鎖定版本的 cfn-lint，在 repo 根目錄檢查 infra/*.yaml，
 // 所以 AI 解析器模板的變更也會被檢查；這個檢查只讀檔案、不會部署任何東西，Python 正式 stack 不受影響。
 func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {

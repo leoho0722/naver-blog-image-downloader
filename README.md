@@ -125,12 +125,13 @@ pnpm dev      # 開發伺服器 http://localhost:5173
 
 各元件獨立管理 semver，CD workflow 依 version 檔案產生對應 tag 與 GitHub Release：
 
-| 元件    | Version 檔案                  | Tag 格式             | 未 bump 時的 CD 行為 |
-| ------- | ----------------------------- | -------------------- | -------------------- |
-| backend | `apps/backend/pyproject.toml` | `backend-v<version>` | Fail                 |
-| web     | `apps/web/package.json`       | `web-v<version>`     | Skip（notice）       |
+| 元件       | Version 檔案                  | Tag 格式                | 未 bump 時的 CD 行為 |
+| ---------- | ----------------------------- | ----------------------- | -------------------- |
+| backend    | `apps/backend/pyproject.toml` | `backend-v<version>`    | Skip（notice）       |
+| backend-go | `apps/backend-go/VERSION`     | `backend-go-v<version>` | Skip（notice）       |
+| web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice）       |
 
-`<version>` 為 semver 三段。每次發版前須先 bump 對應元件的 version 檔案。backend 請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），`uv.lock` 裡記錄的專案版號會一併更新；只改 `pyproject.toml` 會讓 CI 的 `uv sync --locked` 失敗。
+`<version>` 為 semver 三段。每次發版前須先 bump 對應元件的 version 檔案；沒有 bump 時，CD 不會建立 tag 與 Release，只輸出 notice；backend 與 backend-go 也不會建置與部署，notice 還會逐一列出尚未部署的變更。backend 請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），`uv.lock` 裡記錄的專案版號會一併更新；只改 `pyproject.toml` 會讓 CI 的 `uv sync --locked` 失敗。
 
 ## CI/CD（GitHub Actions）
 
@@ -138,8 +139,8 @@ pnpm dev      # 開發伺服器 http://localhost:5173
 
 | Workflow | 觸發條件 | 說明 |
 |----------|----------|------|
-| Backend CI | `apps/backend/**`、兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）與其參數檔變動 | Ruff lint + format 檢查、Python 單元測試、共用模板的 `cfn-lint` 與一致性測試 |
-| Backend CD | Backend CI 成功（限本 repo 推送到 `main` 的 commit） | 呼叫可重複使用的部署 workflow：建置映像（無 AWS 權限）→ 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 更新 `prod-photo-resources` 與 `prod-api-gateway` → git tag（`backend-v<version>`）+ Release；版號已發布時失敗 |
+| Backend CI | `apps/backend/**`、兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）與其參數檔（測試與正式）、`infra/contract` 的共用模板一致性檢查（`shared` 子套件與根套件）變動；`push` 與 PR 的觸發路徑相同 | Ruff lint + format 檢查、Python 單元測試、共用模板的 `cfn-lint` 與一致性測試 |
+| Backend CD | Backend CI 成功（限本 repo 推送到 `main` 的 commit） | 呼叫可重複使用的部署 workflow：建置映像（無 AWS 權限）→ 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 更新 `prod-photo-resources` 與 `prod-api-gateway` → git tag（`backend-v<version>`）+ Release；版號已發布時略過並輸出 notice，逐一註明後端程式、兩份共用模板與兩個正式參數檔有沒有尚未部署的變更 |
 | Backend Go CI | `apps/backend-go/**`（含版號檔 `VERSION`）、AI 解析器模板與參數檔（測試與正式）、兩份共用模板或 `infra/contract/**` 變動 | Go 格式、靜態檢查與測試，以及 AI 解析器模板的一致性測試 |
 | Backend Go CD | Backend Go CI 成功（限本 repo 推送到 `main` 的 commit） | 呼叫同一個可重複使用的部署 workflow：建置 Go 映像（無 AWS 權限）→ 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 更新 `prod-ai-parser` → git tag（`backend-go-v<version>`）+ Release；版號已發布時略過並輸出 notice，逐一註明 Go 程式、模板與正式參數檔有沒有尚未部署的變更 |
 | 可重複使用的部署 workflow（`deploy-backend-component.yml`） | 只能被 Backend CD 與 Backend Go CD 呼叫，不會被事件直接觸發 | `build`、`deploy`、`release` 三個 job 的全部步驟；元件的設定（版號檔、tag 前綴、Dockerfile、stack 清單等）由呼叫端傳入 |
