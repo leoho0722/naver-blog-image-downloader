@@ -39,7 +39,7 @@ def dispatch(path: str, method: str, body: dict, event: dict, context) -> dict |
     handler = _routes.get((path.rstrip("/"), method.upper()))
     if handler is None:
         return None
-    return handler( body = body,event=event , context=context )
+    return handler(body=body, event=event, context=context)
 
 
 def extract_route_info(event: dict) -> tuple[str, str]:
