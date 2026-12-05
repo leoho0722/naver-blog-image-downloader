@@ -347,7 +347,7 @@ workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在呼叫�
 - 同一個版號、不同 commit 的部署（例如第一次部署失敗、修正後沒有 bump 版號）會推送新標籤與新映像，不會沿用修正前的映像。
 - **模板或參數檔的變更和程式變更一樣，要 bump 後端版號才會部署**；`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 的變更不觸發 Backend CD，也不部署 Python 的正式 stack（它們由 Backend Go CD 部署，要 bump `apps/backend-go/VERSION`）。沒有 bump 時 Backend CD 不會失敗，而是略過並輸出 notice，逐一註明五個路徑自 `backend-v<version>` tag 以來有沒有變更；看到某個路徑「有 N 個 commit 的變更」，代表它的變更還沒部署，要 bump 版號才會套用。只改測試環境參數檔或共用模板一致性檢查（`infra/contract/shared/**` 與根套件 `infra/contract/*.go`、`go.mod`、`go.sum`）的合併，也會觸發 Backend CI 與 Backend CD，CD 只是略過（`infra/contract` 的其他子套件，例如 `workflows`、`account`、`aiparser`，不觸發 Backend CI）；測試環境參數檔不列在 notice 裡，因為 Backend CD 不部署它們（要經 Deploy Test 或本機部署才會套用到測試環境）。
 - **版號不是 `main` 目前宣告的版號時失敗**（這個比對只在 `backend-v<version>` tag 不存在、要部署時進行；tag 已存在就略過，不比對）：例如先後合併 `1.6.2` 與 `1.6.3` 兩個 commit，若 `1.6.3` 的 Backend CI 先跑完並完成部署，`1.6.2` 的 run 之後才輪到時會在版號檢查失敗，不會把正式環境換回 `1.6.2`。這時什麼都不用做；`1.6.2` 的變更已包含在 `1.6.3` 的 commit 裡，但不會有 `backend-v1.6.2` 的 tag 與 Release。
-- **較新版號的 CD run 若被取消，要重跑它**：兩個 run 排隊時，若較舊版號的 run 取代了較新版號的等待 run，較新版號的 run 會被取消，而較舊版號的 run 又會因版號不符而失敗（它的 tag 已存在時則是略過），結果沒有任何 run 部署 `main` 目前宣告的版號。到 GitHub Actions 找到被取消的那個 run（版號是 `main` 目前宣告的那個），選「Re-run all jobs」即可。
+- **較新版號的 CD run 若被取消，要重跑它**：兩個 run 排隊時，若較舊版號的 run 取代了較新版號的等待 run，較新版號的 run 會被取消，而較舊版號的 run 又會因版號不符而失敗（它的 tag 已存在時則是略過），結果沒有任何 run 部署 `main` 目前宣告的版號。到 GitHub Actions 找到被取消的那個 run（版號是 `main` 目前宣告的那個），選「Re-run all jobs」即可。略過的 run 結果是綠色，這種情況不會有紅色的 run 提醒，所以**合併 bump 版號的 PR 之後，確認 `main` 宣告的版號有對應的 `backend-v` tag 與 Release**；沒有的話，就是部署它的 run 被取消了，照上面的方式重跑。
 - 重跑舊的 run 會因為 tag 已存在而略過、不部署任何東西，所以**不能當成回復方式**。
 
 ### Backend Go CD：部署正式的 Go AI 解析器

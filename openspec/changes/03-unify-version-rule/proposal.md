@@ -7,7 +7,7 @@
 - Backend CD 呼叫共用部署 workflow 時改傳 `on_tag_exists: skip`，並傳入 `skip_notice_paths`（Backend CD 實際部署的五個路徑：後端程式、兩份共用模板與兩個正式參數檔；`release_notes_paths` 的七個路徑中，兩個測試環境參數檔不列）：版號已發布時不建置、不部署、不發版，只輸出 notice，逐一列出自上一個 `backend-v` tag 以來各路徑有沒有變更，和 Backend Go CD 相同。
 - 「要部署（tag 不存在）時，版號必須是 `main` 目前宣告的版號，否則失敗」的關卡不變。
 - Backend CI 的 `push` 觸發路徑改成和 `pull_request` 完全相同（補上測試環境參數檔、`infra/contract/shared/**` 與 `infra/contract` 根套件），檔頭說明改寫。只改 CI 檔、一致性檢查或測試環境參數檔的合併，Backend CD 會略過而不是失敗。
-- `infra/contract/workflows` 的看守測試同步：Backend CD 必須傳 `skip` 與和 Release Notes 路徑相同的 `skip_notice_paths`；Backend CI 的 `push` 與 `pull_request` 路徑必須相同。
+- `infra/contract/workflows` 的看守測試同步：Backend CD 必須傳 `skip`，以及恰好五個、每個都在 Release Notes 路徑內的 `skip_notice_paths`；Backend CI 的 `push` 與 `pull_request` 路徑必須相同。
 - 新增 capability spec `delivery-pipelines`，負責 CI 檢查、版號關卡、部署與發版流程。`infrastructure-environments` 的兩個發版 requirement 搬過去，搬的同時把「版號沒 bump 時 Backend CD 失敗」改成略過；`infrastructure-environments` 只留環境、stack、角色與資源接管。
 - 文件改成略過：根目錄 `CLAUDE.md` 的版號表（backend 列改為 `Skip（notice）`）、根目錄 `README.md`、`infra/README.md` 與 `apps/backend/CLAUDE.md`。
 

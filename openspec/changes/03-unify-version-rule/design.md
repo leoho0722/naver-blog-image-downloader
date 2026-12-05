@@ -25,6 +25,7 @@
 - 不改 Web 的管線：Web 部署改成先過 CI 與版號關卡、抽出共用的發版流程，都屬於 CI/CD 第二批。
 - 不做平台發版線（下一個 change），也不做不受 paths 過濾影響的必要檢查（另開 change，先以 `/spectra-discuss` 比較做法）。
 - 不把 Go 的發版需求（`backend-ai-photo-parser` 的「Go releases deploy production through their own workflow」）搬到 `delivery-pipelines`，這次只搬計畫指定的兩個。
+- 不在略過時檢查「`main` 目前宣告的版號是否已經有 tag」：這個 warning 要改共用部署 workflow，留給下一個會修改它的 change「平台發版線」實作（見 Risks 的排隊取代）。
 
 ## Decisions
 
@@ -123,7 +124,7 @@ Backend CD 傳入的 `skip_notice_paths` 依序是 `apps/backend`、`infra/photo
     - 合併前檢查清單中「Backend CD 會因版號失敗」的敘述。
     - workflow 一覽表的 Backend CI 觸發條件與 Backend CD 說明、一致性檢查表的根套件列，以及標準回復段落中「重跑舊 run 時 Backend CD 會失敗」的敘述。
   - `apps/backend/CLAUDE.md` 的版號說明改成「沒 bump 時 Backend CD 略過，變更不會部署」。
-  - 文件中「要部署時版號必須等於 `main` 宣告的版號」「重跑舊 run 會因 tag 已存在而失敗」等仍然成立的敘述保留。
+  - 文件中「要部署時版號必須等於 `main` 宣告的版號」等仍然成立的敘述保留。
     - 重跑舊 run 現在會改成略過。凡是提到這件事的段落，都要改成「不會部署舊版本，所以仍不能當成回復方式」。
 
 **失敗模式**
@@ -154,3 +155,6 @@ Backend CD 傳入的 `skip_notice_paths` 依序是 `apps/backend`、`infra/photo
 
 - [忘記 bump 版號時，變更不會部署，而且 main 上是綠色] → notice 逐一列出哪個路徑有變更、要 bump 才會部署。`infra/README.md` 的合併前檢查清單保留「有改後端程式、模板或正式參數檔就要 bump」。Backend Go CD 一直是這個做法。
 - [Backend CI 在 main 上多跑幾次] → 多出的觸發只來自測試環境參數檔與一致性檢查的變更。Backend CD 的略過 run 不建置映像，所以多出來的時間只有 checkout 與版號檢查。實際長度沒有量過，可以在合併後的那次 run 確認。
+- [略過的綠色 run 可能取代等待中的部署 run] → `backend-cd` group 只保留一個執行中與一個等待中的 run，較新的等待 run 會取代較舊的；排隊順序取決於 Backend CI 跑完的先後。例如 bump 到新版號的 commit 的 run 正在等待時，一個較早、版號已經發布過的 commit 的 run 進來取代它，輪到時因 tag 已存在而略過，結果是綠色，新版號沒有部署，只剩被取消的那個 run 留下痕跡。舊規則下這類 run 會失敗而顯示紅色；push 路徑放寬之後，這種組合也比較容易出現。（PR #57 的 AI Review 指出。）
+  - 發現方式寫進 `infra/README.md`：合併 bump 版號的 PR 之後，確認 `main` 宣告的版號有對應的 `backend-v` tag 與 Release；沒有就找被取消的 Backend CD run 重跑。
+  - 後續改進：略過時比對 `origin/main` 宣告的版號，那個版號還沒有 tag 就輸出 `::warning::`。這要改共用部署 workflow，由「平台發版線」實作（見 Non-Goals），屆時三條使用略過的發版線都適用。

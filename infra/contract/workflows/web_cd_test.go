@@ -1,7 +1,6 @@
 package workflows
 
 import (
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +9,10 @@ import (
 )
 
 const (
+	// webCDSkipTrueLine 是 tag 已存在時，version 步驟輸出 skip=true 的那一行 (去掉前後空白後必須完全相同)。
+	webCDSkipTrueLine = `echo "skip=true" >> "$GITHUB_OUTPUT"`
+	// webCDSkipFalseLine 是 tag 不存在時，version 步驟輸出 skip=false 的那一行 (去掉前後空白後必須完全相同)。
+	webCDSkipFalseLine = `echo "skip=false" >> "$GITHUB_OUTPUT"`
 	// webCDFile 是 Web CD workflow 的檔名。
 	webCDFile = "web-cd.yml"
 	// webCIFile 是 Web CI workflow 的檔名，Web CD 以它的 name 當觸發來源。
@@ -105,10 +108,37 @@ const (
 	webCDActionTagInput = "${{ inputs.tag }}"
 )
 
-// webCDSkipBranches 比對 version 步驟裡判斷 tag 是否已存在的 if / else 結構：
-// git rev-parse --verify 找得到 tag (then 那一支) 輸出 skip=true，找不到 tag (else 那一支) 輸出 skip=false，最後以 fi 結束。
-// 兩個輸出的先後順序與所在的分支不對 (例如對調) 時比對不到。
-var webCDSkipBranches = regexp.MustCompile(`(?s)\bif git rev-parse --verify [^\n]*;\s*then\b.*\bskip=true\b.*\belse\b.*\bskip=false\b.*\bfi\b`)
+// webCDTagCheckBlock 從 version 步驟的腳本裡找出判斷 tag 是否已存在的那個 if 區塊，回傳 if 開頭行與 fi 行之間的行 (每行已去掉前後空白)。
+// 找不到以 if git rev-parse --verify 開頭、以 ; then 結尾的開頭行，找不到結尾的 fi，或中間又有以 if 開頭的巢狀 if 時，回傳 false。
+func webCDTagCheckBlock(run string) ([]string, bool) {
+	// lines 是腳本的每一行，已去掉前後空白
+	lines := strings.Split(run, "\n")
+	// index 是目前處理的行號，從 0 開始
+	for index := range lines {
+		lines[index] = strings.TrimSpace(lines[index])
+	}
+	// start 是判斷 tag 的 if 開頭行的行號，找不到時是 -1
+	start := slices.IndexFunc(lines, func(line string) bool {
+		return strings.HasPrefix(line, "if git rev-parse --verify ") && strings.HasSuffix(line, "; then")
+	})
+	if start < 0 {
+		return nil, false
+	}
+	// fiOffset 是 if 開頭行之後、第一個內容剛好是 fi 的行，離開頭行隔了幾行；找不到時是 -1
+	fiOffset := slices.Index(lines[start+1:], "fi")
+	if fiOffset < 0 {
+		return nil, false
+	}
+	// block 是 if 開頭行與 fi 行之間的行
+	block := lines[start+1 : start+1+fiOffset]
+	// 中間不能再有以 if 或 elif 開頭的行 (巢狀的 if 或多出的分支)，否則分不清 skip 的值屬於哪一支
+	if slices.ContainsFunc(block, func(line string) bool {
+		return strings.HasPrefix(line, "if ") || strings.HasPrefix(line, "elif ")
+	}) {
+		return nil, false
+	}
+	return block, true
+}
 
 // webCDStepsUsing 回傳步驟清單裡 uses 以 prefix 開頭的步驟，順序和清單相同；沒有時回傳 nil。
 func webCDStepsUsing(steps []stepView, prefix string) []stepView {
@@ -183,8 +213,39 @@ func TestWebCDReleasesOnTriggeringCommit(t *testing.T) {
 			t.Errorf("version 步驟必須剛好有一行 echo \"%s\" >> \"$GITHUB_OUTPUT\"，實際有 %d 行", output, len(got))
 		}
 	}
-	if !webCDSkipBranches.MatchString(extract.Run) {
-		t.Errorf("version 步驟必須是 if git rev-parse --verify ...; then (tag 已存在) 輸出 skip=true，else (tag 不存在) 輸出 skip=false，fi 結束")
+	// 判斷 tag 是否存在的 if 區塊：else 之前是 tag 已存在的那一支 (then)，else 之後是 tag 不存在的那一支 (else)，兩支各自輸出的 skip 值都要對
+	// block 是 if 開頭行與 fi 行之間的行；找不到這個區塊時 found 為 false
+	block, found := webCDTagCheckBlock(extract.Run)
+	// elseCount 是區塊裡內容剛好是 else 的行數；找不到區塊時是 0
+	elseCount := 0
+	for _, line := range block {
+		if line == "else" {
+			elseCount++
+		}
+	}
+	if !found {
+		t.Errorf("version 步驟必須是 if git rev-parse --verify ...; then (tag 已存在) 輸出 skip=true，else (tag 不存在) 輸出 skip=false，fi 結束；找不到這樣的 if 區塊 (缺少 if 開頭行或 fi，或中間又有巢狀的 if 或 elif)")
+	} else if elseCount != 1 {
+		t.Errorf("version 步驟的 if 區塊必須剛好有一行 else，用來分開 tag 已存在與不存在兩支，實際有 %d 行", elseCount)
+	} else {
+		// elseAt 是 else 那一行在區塊裡的行號
+		elseAt := slices.Index(block, "else")
+		// thenText 是 tag 已存在那一支 (else 之前) 的所有行，以換行接起來
+		thenText := strings.Join(block[:elseAt], "\n")
+		// elseText 是 tag 不存在那一支 (else 之後) 的所有行，以換行接起來
+		elseText := strings.Join(block[elseAt+1:], "\n")
+		if !slices.Contains(block[:elseAt], webCDSkipTrueLine) {
+			t.Errorf("version 步驟的 if 區塊中，tag 已存在 (else 之前) 的那一支必須有一行 %s，實際沒有", webCDSkipTrueLine)
+		}
+		if strings.Contains(thenText, "skip=false") {
+			t.Errorf("version 步驟的 if 區塊中，tag 已存在 (else 之前) 的那一支不能輸出 skip=false，skip 的值可能放到錯的分支")
+		}
+		if !slices.Contains(block[elseAt+1:], webCDSkipFalseLine) {
+			t.Errorf("version 步驟的 if 區塊中，tag 不存在 (else 之後) 的那一支必須有一行 %s，實際沒有", webCDSkipFalseLine)
+		}
+		if strings.Contains(elseText, "skip=true") {
+			t.Errorf("version 步驟的 if 區塊中，tag 不存在 (else 之後) 的那一支不能輸出 skip=true，skip 的值可能放到錯的分支")
+		}
 	}
 
 	// release job：依賴 version job、只在 tag 不存在時執行
