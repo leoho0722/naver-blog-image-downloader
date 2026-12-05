@@ -145,7 +145,7 @@ jobs:
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       needs.format.outputs.format_failed == 'true'
-    # 三個修正 job（Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix、Web CI 的 format-autofix）共用同一個 group（名稱不含 workflow，三個 workflow 必須完全相同），三個修正 job 排隊執行：
+    # 和 Backend CI 的 lint-autofix、Web CI 的 format-autofix 共用同一個 group（名稱不含 workflow，三個 workflow 必須完全相同），三個修正 job 排隊執行：
     # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
     # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免三個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）。
     # GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時，原本等待的那個會被取消。
