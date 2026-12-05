@@ -26,7 +26,7 @@
 - 不改 Infra CI、Web CI、Backend CD、Backend Go CD、共用部署 workflow 與 Deploy Test 的步驟。
 - 不改版號規則與 Backend CI 的觸發路徑（下一個 change）。
 - 不抽出共用的映像建置 composite action。
-- 不解決「以 GITHUB_TOKEN 推送的修正 commit 不會再觸發 CI」這個既有限制。
+- 不解決「以 GITHUB_TOKEN 推送的修正 commit 不會再觸發 CI」這個既有限制；改用 GitHub App 的安裝 token 推送由 change `02-push-autofix-with-app-token` 處理（見下方「修正推回的 commit 不會觸發 CI」）。
 - 不修改分支保護的必要檢查，由使用者在 GitHub 的 repo 設定自行調整。
 - 不 bump `apps/backend-go/VERSION`（見「版號」）。
 - 不把 Web CI 的 `format-autofix` 加入修正 job 的排隊 group（見「兩個修正 job 共用排隊的 concurrency group」）。
@@ -191,6 +191,17 @@ PR AI Review（LKAIKit）建議、使用者選擇在這個 change 處理（2026-
 - 兩個修正 job 的 `cancel-in-progress: false` 註解原本寫「避免修正 job 停在推送途中」，不完全成立：workflow 層級的 `cancel-in-progress: true` 仍會在同一個 PR 有新推送時取消舊 run 裡的修正 job，而 `git push` 在遠端是原子更新，不會停在一半。改寫成「避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回」。
 - `helpers_test.go`（超過 2000 行）與 `test_build_config.py` 依主題拆檔，只搬移、不改任何函式內容與測試行為；拆檔前後的測試名稱清單必須相同。拆檔排在其他修改之後，避免同時改動同一個檔案。實際拆法（1.13、3.18 完成時記錄）：`test_build_config.py` 拆成 `tests/test_build_config_dockerfile.py`（Dockerfile 與映像）、`tests/test_build_config_versions.py`（Python 版本、依賴固定版本、uv.lock 專案版號）、`tests/test_build_config_ruff.py`（Ruff 設定看守），共用的路徑、讀檔與解析函式放在 `tests/build_config_support.py`，原檔刪除；這份 design 其他段落與已完成任務提到的 `test_build_config.py`，指的就是這組檔案。`helpers_test.go` 拆出 `permission_rules_test.go`、`checkout_uv_rules_test.go`、`autofix_rules_test.go`、`push_verification_rules_test.go`、`action_pinning_rules_test.go`、`image_build_rules_test.go`，共用的解析函式與 CD／部署用的輔助函式留在 `helpers_test.go`。Dockerfile、`pyproject.toml`、`apps/backend/CLAUDE.md` 與 `backend_ci_test.go` 註解裡的舊檔名同步改成新檔名。
 
+### 修正推回的 commit 不會觸發 CI：這次只修正文件
+
+PR AI Review 指出（2026-12-05）：`infra/README.md` 建議把兩個修正 job 列為必要檢查，但修正 job 以 `GITHUB_TOKEN` 推回的 commit 不會觸發任何 workflow（GitHub 官方文件：`GITHUB_TOKEN` 觸發的事件除了 `workflow_dispatch`、`repository_dispatch` 之外不會建立新的 workflow run）。問題不限於修正 job：只要設了任何必要檢查，自動修正成功後 PR 最新的 commit 上就沒有任何檢查結果，PR 會停在「等待檢查回報」，要有人再推一個 commit 才會重新執行 CI（6.6 驗收時 bot 推回 6832784 後就是這個狀態，直到下一次推送）。
+
+使用者決定（2026-12-05）：
+
+- **這個 change 只修正文件**：`infra/README.md` 的必要檢查段落與三份後端 README，寫明推回的 commit 不會觸發 CI、設了必要檢查時 PR 會停在等待，以及暫時的做法：在本機取得修正（`git pull`）後再推一個 commit，沒有其他改動時可推空的 commit（`git commit --allow-empty`）。修正 job 仍要列入必要檢查的理由不變（修不掉的問題只會讓修正 job 失敗）。
+- **改用 GitHub App 的安裝 token 推送另開 change `02-push-autofix-with-app-token`**：官方文件指出改用 GitHub App 安裝 token 或個人 token 推送，推回的 commit 就會像一般推送一樣觸發 workflow，必要檢查能正常運作；個人 token 綁定個人帳號且會過期，所以選 GitHub App（只給 contents: write）。需要使用者先建立 App、安裝到 repo 並存兩個 secret，範圍和這個 change 不同，等使用者準備好再實作。
+- **不採用的做法**：推回後以 `workflow_dispatch` 在新的 commit 上重跑 CI，要給修正 job 加上 `actions: write`，而且只補得到自己那個 workflow，Infra CI、PR AI Review 若列為必要檢查仍會卡住；只靠文件與推回後的提示，設了必要檢查後每次自動修正成功都要手動再推一次，自動修正失去意義，只適合當成過渡。
+- 目前 `main` 沒有設分支保護，這個限制要等使用者設了必要檢查才會影響合併。
+
 ### 版號
 
 `apps/backend/pyproject.toml` 從 2.0.0 bump 到 2.0.1（patch）：映像的基底與依賴安裝方式改變，而且 Backend CI 的 push 會觸發 Backend CD，在目前「版號已發布就失敗」的規則下不 bump 會失敗。`apps/backend-go/VERSION` 不 bump：Go 映像內容沒有改變，Backend Go CD 會因 tag 已存在而略過，並在 notice 列出未部署的路徑。
@@ -227,7 +238,7 @@ PR AI Review（LKAIKit）建議、使用者選擇在這個 change 處理（2026-
 - [ruff 的 `target-version` 改為 `py312` 後，可能出現新的語法升級建議] -> 在 1.2 執行 ruff，只套用安全的修正；修不掉的問題在這個 change 內處理，不留給 CI。實際只出現 UP042，處理方式見上方決策。
 - [建置時多了從 ghcr.io 拉取 uv 映像這個外部依賴] -> 以固定版本拉取，版本由 `test_build_config.py` 和 `required-version` 綁在一起；ghcr.io 暫時無法連線時建置失敗、不會產生不完整的映像。
 - [Python 映像很大，CI 多了建置映像的時間] -> `image` job 和其他 job 並行，不拖慢 lint 與測試的回饋；先不做快取，需要時再評估。push 到 `main` 時 `image` job 也會執行：Backend CD 要等整個 Backend CI 完成才開始，部署因此延後（`464fa9d` 的 run 實測：Backend CI 最慢的 job 由 38 秒變成映像的 58 秒，約多 20 秒；Backend Go CI 由 34 秒變成 72 秒，約多 40 秒），CI 建好的映像也不會被 CD 沿用，CD 會再建一次。延遲只有數十秒，保留「`main` 上映像建置失敗就不觸發 CD」的行為，維持在 push 時也建置（spectra-review 建議，使用者決定維持現狀）。
-- [修正 job 推回的 commit 不會再觸發 CI，PR 最新的 commit 可能沒有檢查結果] -> 既有限制，與 Web CI 相同；這次不處理，記在 Non-Goals。Ruff 修不掉問題的情況已改為不推回，失敗留在最新的 commit；只有修正成功時，最新的 commit 才沒有檢查結果。
+- [修正 job 推回的 commit 不會再觸發 CI，PR 最新的 commit 可能沒有檢查結果] -> 既有限制，與 Web CI 相同；這次不處理，記在 Non-Goals。Ruff 修不掉問題的情況已改為不推回，失敗留在最新的 commit；只有修正成功時，最新的 commit 才沒有檢查結果；設了必要檢查時，這會讓 PR 停在等待檢查回報，要再推一個 commit 才會重新執行 CI。文件寫明暫時的做法，根本的改進（改用 GitHub App 安裝 token 推送）由 change `02-push-autofix-with-app-token` 處理。
 - [修不掉的問題存在時，能安全修正的部分也不會自動推回] -> 修不掉的問題本來就要人在本機處理；`lint-autofix` 失敗時提示在本機執行 `uv run ruff check --fix .` 與 `uv run ruff format .`，一併修好。
 - [檢查 job 改名或拆分（Backend Go CI 的 `test` 改名、新增 `format`），分支保護若列了舊的 job 名稱會一直等待，若只列檢查 job，PR 上修不掉的問題只會讓修正 job 失敗] -> 合併前由使用者確認分支保護的必要檢查，需要時改列新的 job 名稱並加入修正 job；`infra/README.md` 寫明設定必要檢查時兩個修正 job 也要列入（修正 job 沒有問題時顯示為略過，GitHub 把略過的 job 當成成功，不會擋合併）。
 - [fork 的 PR 有格式問題時直接失敗，不會自動修正] -> 由提交者在本機修正；這比原本「全部通過、合併後才失敗」安全。
