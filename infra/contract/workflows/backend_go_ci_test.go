@@ -32,7 +32,7 @@ const (
 	backendGoCIFormatOutputName = "format_failed"
 	// backendGoCITestJob 是 Backend Go CI 只執行 go vet 與測試的 job 名稱，不再檢查 gofmt (改由 format job 檢查)，不寫入。
 	backendGoCITestJob = "test"
-	// backendGoCIFormatAutofixJob 是 Backend Go CI 在 PR 上以 gofmt -w 自動修正並推回 PR 分支的 job 名稱，也是整份 workflow 唯一可寫入的 job。
+	// backendGoCIFormatAutofixJob 是 Backend Go CI 在 PR 上以 gofmt -w 自動修正並推回 PR 分支的 job 名稱，也是整份 workflow 唯一產生 GitHub App token、唯一引用 App 私鑰的 job (GITHUB_TOKEN 在整份 workflow 都只能讀取)。
 	backendGoCIFormatAutofixJob = "format-autofix"
 	// backendGoCISetupGoActionPrefix 是安裝 Go 的 action (actions/setup-go) 在步驟 uses 的開頭，含 @ 才不會誤認名稱只是前綴相同的其他 action。
 	backendGoCISetupGoActionPrefix = "actions/setup-go@"
@@ -246,13 +246,48 @@ func TestBackendGoCINoTemplateLint(t *testing.T) {
 	}
 }
 
-// TestBackendGoCIOnlyFormatAutofixJobCanWrite 確認整份 Backend Go CI 只有 format-autofix 這一個 job 能寫入：
-// workflow 層級與其他 job 的 permissions 都沒有 write；format-autofix 的 permissions 剛好是 contents: write，
-// 而且它的 if 限定 pull_request 與「PR 來自本 repo」(沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit，
-// fork 的 PR 拿到的是唯讀 token，也不會嘗試推送)。
-func TestBackendGoCIOnlyFormatAutofixJobCanWrite(t *testing.T) {
+// TestBackendGoCINoGitHubTokenWrite 確認整份 Backend Go CI 沒有任何 job (含 workflow 層級) 以 GITHUB_TOKEN 寫入：
+// workflow 層級與每個 job 的 permissions 都沒有 write，每個 job 也都明確宣告 permissions (或由 workflow 層級宣告)，不套用 repo 設定的預設權限 (預設可能含寫入)；
+// 寫入改由 format-autofix 產生的 GitHub App 安裝 token 負責，GITHUB_TOKEN 只能讀取。
+func TestBackendGoCINoGitHubTokenWrite(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
-	requireOnlyJobCanWrite(t, workflow, backendGoCIFormatAutofixJob)
+	requireNoGitHubTokenWrite(t, workflow)
+}
+
+// TestBackendGoCIPrivateKeyOnlyInAutofix 確認整份 Backend Go CI 只有 format-autofix 引用 GitHub App 的私鑰 secret (AUTOFIX_APP_PRIVATE_KEY)：
+// workflow 層級與其他 job 都不能引用它，任何 job 也不能整包或動態取用 secrets、不能寫 secrets: inherit；
+// 其他 job 若拿到私鑰，就能自己產生可以推送到本 repo 任何分支的 App token。
+func TestBackendGoCIPrivateKeyOnlyInAutofix(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requirePrivateKeyOnlyIn(t, workflow, backendGoCIFormatAutofixJob)
+}
+
+// TestBackendGoCIAutofixRunsOnlyForSameRepositoryPullRequests 確認 format-autofix 的 if 限定 pull_request 與「PR 來自本 repo」
+// (沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit；
+// fork 的 PR 拿不到 App 的私鑰，GitHub 不把 secret 交給 fork 的 PR，修正推不回 fork，所以也不會執行)。
+func TestBackendGoCIAutofixRunsOnlyForSameRepositoryPullRequests(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requireAutofixJobCondition(t, workflow, backendGoCIFormatAutofixJob)
+}
+
+// TestBackendGoCIFormatAutofixUsesAppToken 確認 format-autofix 以 GitHub App 的安裝 token 推送：
+// 剛好一個以 commit SHA 固定的 actions/create-github-app-token 步驟 (client-id 取自變數 AUTOFIX_APP_CLIENT_ID、private-key 取自 secret AUTOFIX_APP_PRIVATE_KEY、
+// 只要求 permission-contents: write、repositories 只涵蓋目前這個 repo、沒有 env、不設 skip-token-revoke)，
+// 而且每個 checkout 都排在它之後、以它的輸出當 token 且不關掉 persist-credentials，留在 .git/config 的憑證才是 App token，
+// 之後的 git push 才會以它推送，推回的 commit 才會像一般推送一樣觸發 CI。
+func TestBackendGoCIFormatAutofixUsesAppToken(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requireAppTokenStep(t, workflow, backendGoCIFormatAutofixJob)
+	requireCheckoutUsesAppToken(t, workflow, backendGoCIFormatAutofixJob)
+}
+
+// TestBackendGoCIFormatAutofixPreCheckoutWorkingDirectory 確認 format-autofix 排在 checkout 之前的 run 步驟 (檢查 GitHub App 設定) 自己指定了工作目錄：
+// 這個 job 的 defaults.run.working-directory 是 apps/backend-go，但 checkout 之前這個資料夾還不存在，
+// run 步驟沒有自己指定工作目錄 (例如 working-directory: .) 的話，會因為找不到工作目錄而失敗；
+// actionlint 不會抓這種錯，只有修正 job 真的被觸發時才會發現。
+func TestBackendGoCIFormatAutofixPreCheckoutWorkingDirectory(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requirePreCheckoutWorkingDirectory(t, workflow, backendGoCIFormatAutofixJob)
 }
 
 // TestBackendGoCIConcurrency 確認 workflow 層級的 concurrency：pull_request 以 PR 編號共用 group 並取消還在執行的舊 run，
@@ -263,9 +298,9 @@ func TestBackendGoCIConcurrency(t *testing.T) {
 }
 
 // TestBackendGoCIAutofixQueue 確認 format-autofix 的 job 層級 concurrency：group 是 autofix-pr-${{ github.event.pull_request.number }}，
-// 和 Backend CI 的 lint-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
-// 兩個修正 job 分屬兩個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
-// 排隊時不取消執行中的修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回 (git push 在遠端是原子更新，被取消也不會停在一半)。
+// 和 Backend CI 的 lint-autofix、Web CI 的 format-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
+// 三個修正 job 分屬三個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
+// 排隊時不取消執行中的修正 job，避免三個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回 (git push 在遠端是原子更新，被取消也不會停在一半)。
 func TestBackendGoCIAutofixQueue(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	requireAutofixQueue(t, workflow, backendGoCIFormatAutofixJob)
@@ -330,7 +365,7 @@ func TestBackendGoCIFormatAutofixNeedsFormat(t *testing.T) {
 // TestBackendGoCIFormatAutofixPushesAfterVerification 確認 format-autofix 先確認、通過才推送：
 // 含 git push 的步驟排在執行 gofmt -l (只列出格式不符的檔案，不帶 -w，見 gofmtPushVerifications) 的步驟之後，
 // 這個確認步驟沒有 continue-on-error 與 if，推送步驟沒有 if 與 continue-on-error。
-// 以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再確認失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 沒有任何檢查，容易被忽略、甚至被合併；
+// 先確認再推回，沒修好的結果就不會被推回 PR 分支，PR 上不會多出一個仍有格式問題的修正 commit；
 // 確認失敗時推送也不能執行 (確認不能 continue-on-error，推送不能用 always() 或 failure() 之類的 if)；
 // 推送本身也不能 continue-on-error，否則推送失敗會被當成成功，job 顯示通過，修正卻沒有推回 PR 分支；
 // 另外確認步驟必須有 exit 加上固定的非 0 整數 (例如 exit 1)：gofmt -l 列出不符的檔案時結束碼也是 0，只靠 exit 1 才會讓確認失敗的步驟失敗、擋下後面的推送。
@@ -357,7 +392,7 @@ func TestBackendGoCITestJobSkipsGofmt(t *testing.T) {
 
 // TestBackendGoCICheckoutsDropCredentials 確認 format、test、aiparser-contract、image 四個 job 都至少有一個 checkout，而且每個 checkout 都設 persist-credentials: false；
 // 這四個 job 會安裝 Go、下載 Go 模組、執行 gofmt、測試或 docker build，不能讓它們讀到 token。
-// format-autofix 要用保留的憑證把修正 commit 推回 PR 分支，所以不在這裡檢查。
+// format-autofix 要用保留在 .git/config 的 App token 把修正 commit 推回 PR 分支，所以不在這裡檢查 (它的 checkout 由 TestBackendGoCIFormatAutofixUsesAppToken 檢查，必須使用 App token)。
 func TestBackendGoCICheckoutsDropCredentials(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	for _, jobName := range []string{backendGoCIFormatJob, backendGoCITestJob, backendGoCIAIParserContractJob, backendGoCIImageJob} {
@@ -375,16 +410,17 @@ func TestBackendGoCIImageBuildOnly(t *testing.T) {
 }
 
 // TestBackendGoCIFormatAutofixCacheDisabled 確認 format-autofix 的 actions/setup-go 步驟明確寫 cache: false：
-// 快取的內容可能被別的 run 寫入，可寫入、會把修正推回 repo 的 job 不還原快取；沒寫就是用預設值，預設可能開啟快取，所以沒寫也算不符。
+// 快取的內容可能被別的 run 寫入，讀得到 App 私鑰、會把修正推回 repo 的 job 不還原快取；沒寫就是用預設值，預設可能開啟快取，所以沒寫也算不符。
 func TestBackendGoCIFormatAutofixCacheDisabled(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	requireSetupCacheDisabled(t, workflow, backendGoCIFormatAutofixJob, backendGoCISetupGoActionPrefix, backendGoCISetupGoCacheKey)
 }
 
-// TestBackendGoCIWriteJobsPinThirdPartyActions 確認 Backend Go CI 每個可寫入的 job (目前只有 format-autofix) 裡的第三方 action 都以 40 碼小寫十六進位的 commit SHA 固定：
+// TestBackendGoCIWriteJobsPinThirdPartyActions 確認 Backend Go CI 每個可寫入的 job (permissions 有 write，或讀得到 App 私鑰；目前只有 format-autofix) 裡的第三方 action 都以 40 碼小寫十六進位的 commit SHA 固定：
 // GitHub 官方的 actions/* (checkout、setup-go) 維持版本 tag，repo 內 ./ 開頭的本地 action 不需要版本。
-// format-autofix 的 checkout 刻意保留推送用的 token，之後若加進第三方 action，tag 被移動或覆寫時，那個步驟就讀得到 token；commit SHA 不會被移動。
+// format-autofix 的 checkout 刻意保留推送用的 App token，job 也讀得到 App 的私鑰，之後若加進第三方 action，tag 被移動或覆寫時，那個步驟就讀得到它們；commit SHA 不會被移動。
 // 目前這個 job 只用 GitHub 官方的 action，所以必須通過；之後新增第三方 action 時，這個測試會要求改用 SHA。
+// (actions/create-github-app-token 雖然屬於官方前綴，仍以 commit SHA 固定，由 TestBackendGoCIFormatAutofixUsesAppToken 檢查。)
 func TestBackendGoCIWriteJobsPinThirdPartyActions(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	requireWriteJobsPinThirdPartyActions(t, workflow)

@@ -14,7 +14,8 @@ on:
   workflow_dispatch:
 
 # 預設只給讀取權限：安裝套件時會執行相依套件的安裝腳本，不能讓它們拿到可寫入 repo 的 token。
-# 需要推送自動修正 commit 的 format-autofix job 在 job 層級單獨提高權限。
+# 需要推送自動修正 commit 的 format-autofix job 改用 GitHub App 的安裝 token 推送，
+# 所以 GITHUB_TOKEN 在整份 workflow 都不能寫入；以 App token 推回的 commit 也才會觸發 PR 上的 workflow。
 permissions:
   contents: read
   packages: read
@@ -37,8 +38,9 @@ jobs:
           # 不把 token 存進 .git/config，安裝腳本讀不到任何憑證
           persist-credentials: false
 
+      # 以 commit SHA 固定第三方 action：tag 可以被移動，SHA 不會；升級時兩個 job 一起改，行尾註解寫對應的版本
       - name: Setup pnpm
-        uses: pnpm/action-setup@v5
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 10
 
@@ -73,61 +75,135 @@ jobs:
           VITE_API_STAGE: ${{ secrets.VITE_API_STAGE }}
         run: pnpm build
 
+      # 格式不符時先不讓 job 失敗；是否失敗改由 job output 與最後一步決定
       - name: Format check
         id: format_check
         run: pnpm format:check
         continue-on-error: true
 
-      - name: Fail if unformatted on main
-        if: github.event_name == 'push' && steps.format_check.outcome == 'failure'
+      # 不會自動修正的情況格式不符就失敗：PR 以外（push 與手動執行的 workflow_dispatch 都沒有自動修正，
+      # 若只看 push，手動執行時的問題會被悄悄放過），以及來自 fork 的 PR（拿不到 App 的私鑰，修正推不回 fork）。Backend CI 也是同樣寫法
+      - name: Fail if unformatted and cannot be auto-fixed
+        if: >-
+          steps.format_check.outcome == 'failure' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
         run: |
-          echo "::error::main 上有未通過 Prettier 格式檢查的程式碼"
+          echo "::error::這次不會自動修正（不是 PR 觸發，或 PR 來自 fork），但有程式碼未通過 Prettier 格式檢查，請在 apps/web 執行 pnpm format 後重新提交"
           exit 1
 
   format-autofix:
     name: Auto-fix Formatting (PR only)
     needs: build-and-test
-    # 只有 PR 且格式檢查失敗時才執行；沒有格式問題時這個 job 會被略過
-    if: github.event_name == 'pull_request' && needs.build-and-test.outputs.format_failed == 'true'
+    # 只有來自本 repo 的 PR、且格式檢查失敗時才執行；fork 的 PR 拿不到 App 的私鑰（GitHub 不把 secret 交給 fork 的 PR），改由 build-and-test 直接失敗。
+    # 沒有格式問題時這個 job 會被略過
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.build-and-test.outputs.format_failed == 'true'
+    # 和 Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix 共用同一個 group（名稱不含 workflow，三個 workflow 必須完全相同），三個修正 job 排隊執行：
+    # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
+    # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免三個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）。
+    # GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時原本等待的會被取消；被取消的那個會在前一個推回後，由新的 run 重新判斷，修正不會遺失
+    # （actionlint 1.7.12 不認得 queue: max，所以不使用）
+    concurrency:
+      group: autofix-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
-    # 只有這個 job 需要推送 commit，所以只在這裡提高為可寫入
+    # 這個 job 手上有能產生寫入 token 的私鑰，設定時間上限，避免安裝套件卡住時一直佔用
+    timeout-minutes: 10
+    # 寫入改由 GitHub App 的安裝 token 負責，GITHUB_TOKEN 只保留讀取 GitHub Packages 的權限（安裝 @leoho0722 的套件要用）；
+    # App 沒有 Packages 權限，所以這個權限不能拿掉
     permissions:
-      contents: write
+      contents: read
       packages: read
     defaults:
       run:
         working-directory: apps/web
     steps:
+      # 產生 App token 之前先確認設定都在：缺少時直接失敗並說明要設定什麼，不悄悄退回 GITHUB_TOKEN 推送（退回後推回的 commit 不會觸發 CI，又不容易察覺）。
+      # 這裡只傳「是否已設定」的布林值給 env，不把私鑰本身放進環境變數。
+      # 這個步驟排在 checkout 之前，apps/web 目錄還不存在，所以不能用上面預設的工作目錄，改在 repo 根目錄執行
+      - name: Check GitHub App settings
+        working-directory: .
+        env:
+          HAS_CLIENT_ID: ${{ vars.AUTOFIX_APP_CLIENT_ID != '' }}
+          HAS_PRIVATE_KEY: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY != '' }}
+        run: |
+          missing=0
+          if [ "$HAS_CLIENT_ID" != "true" ]; then
+            echo "::error::尚未設定 GitHub App 的 Client ID：請到 repo 的 Settings → Secrets and variables → Actions → Variables 新增變數 AUTOFIX_APP_CLIENT_ID（值是 GitHub App 的 Client ID），詳見 infra/README.md"
+            missing=1
+          fi
+          if [ "$HAS_PRIVATE_KEY" != "true" ]; then
+            echo "::error::尚未設定 GitHub App 的私鑰：請到 repo 的 Settings → Secrets and variables → Actions → Secrets 新增 secret AUTOFIX_APP_PRIVATE_KEY（值是 GitHub App 的私鑰），詳見 infra/README.md"
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      # 產生 GitHub App 的安裝 token，用來把修正推回 PR 分支：以 App token 推回的 commit 才會觸發 PR 上的 workflow（以 GITHUB_TOKEN 推送則不會）。
+      # token 只有這個 repo 的 contents 寫入權限，job 結束時自動撤銷。
+      # 以 commit SHA 固定這個 action：這一步拿得到私鑰，tag 可以被移動，SHA 不會；升級時行尾註解寫對應的版本。
+      # 這個步驟不能設 env：action 會讀 INPUT_ 開頭的環境變數，用 env 就能繞過下面 with 的設定
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.AUTOFIX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}
+          permission-contents: write
+          repositories: ${{ github.event.repository.name }}
+
+      # checkout 改用 App token，並且不設 persist-credentials: false：
+      # 憑證會保留在 .git/config，之後的 git push 就用它把修正 commit 推回 PR 分支
       - name: Checkout code
         uses: actions/checkout@v6
         with:
           ref: ${{ github.head_ref }}
+          token: ${{ steps.app-token.outputs.token }}
 
+      # 以 commit SHA 固定第三方 action：這個 job 可寫入，checkout 保留了推送用的 token，tag 可以被移動，SHA 不會；升級時兩個 job 一起改，行尾註解寫對應的版本。
+      # cache 預設就是 false，這裡明寫出來：可寫入的 job 不還原快取
       - name: Setup pnpm
-        uses: pnpm/action-setup@v5
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           version: 10
+          cache: false
 
+      # 可寫入的 job 不還原快取（快取內容可能被別的 run 寫入，會影響推回 repo 的修正），所以拿掉 cache: pnpm。
+      # apps/web/package.json 沒有 packageManager 欄位，setup-node 的自動快取目前不會啟動；
+      # 明寫 package-manager-cache: false，避免日後加了這個欄位後悄悄開啟
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: 26
-          cache: pnpm
-          cache-dependency-path: apps/web/pnpm-lock.yaml
+          package-manager-cache: false
           registry-url: https://npm.pkg.github.com
           scope: '@leoho0722'
 
+      # 不執行任何相依套件的安裝腳本：這個 job 的 checkout 保留了可寫入的 App token（在 .git/config），Prettier 不需要安裝腳本。
+      # NODE_AUTH_TOKEN 用 GITHUB_TOKEN，它只有讀取 GitHub Packages 的權限，讀取 @leoho0722 的套件就夠了
       - name: Install dependencies without lifecycle scripts
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
-        # 這個 job 的 token 可以寫入 repo，因此不執行任何相依套件的安裝腳本；Prettier 不需要安裝腳本
         run: pnpm install --frozen-lockfile --ignore-scripts
 
-      - name: Auto-fix formatting and push
+      # pnpm format 直接改寫格式不符的檔案；檔案有語法錯誤時 Prettier 以非零結束，後面的 commit 與推送都不會執行
+      - name: Auto-fix formatting
+        run: pnpm format
+
+      # 以 App 的 bot 身分 commit 並推回（作法來自 actions/create-github-app-token 的說明），PR 的時間軸上看得出是哪個 App 推回的。
+      # bot 的名稱取自 App token 步驟的輸出，user id 以 App token 向 GitHub 查詢，都不寫死，App 更名或重建時不必改 workflow；值經由 env 傳入，不在 run 裡直接展開。
+      # git add 只加入 apps/web 底下的變更（目前所在的資料夾），沒有變更就不 commit
+      - name: Commit and push fixes
+        env:
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          pnpm format
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A
+          bot_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git add -A -- .
           git diff --cached --quiet || git commit -m "style(web): 自動修正程式碼格式 (Prettier)"
           git push

@@ -13,7 +13,8 @@ import (
 
 // 這個檔案放「先檢查、通過才推送」這一類的 CI workflow 檢查規則：
 // 自動修正 job 把修正 commit 推回 PR 分支之前，必須先重新執行檢查 (Ruff 的 lint 與 format、gofmt -l)，
-// 檢查沒通過就以非零結束碼停下來，推送不能排在檢查前面，也不能被檢查的失敗略過。
+// 檢查沒通過就以非零結束碼停下來，推送不能排在檢查前面，也不能被檢查的失敗略過：
+// 修不掉的問題不能被推回 PR 分支 (推回的 commit 雖然會觸發 CI，但那只會讓 PR 多一個必定失敗的 commit)。
 // 其他自動修正 job 的安全規則放在 autofix_rules_test.go。
 // Backend CI 與 Backend Go CI 共用，每條規則都有對應的表格測試。
 
@@ -125,8 +126,8 @@ var gofmtPushVerifications = []pushVerification{
 
 // pushAfterVerificationProblems 檢查自動修正 job 的步驟，回傳所有不符之處 (全部符合時是空清單)：「先檢查、通過才推送」。
 // verifications 是這個 job 推送之前必須出現的檢查 (Python 版是 ruffPushVerifications，Go 版是 gofmtPushVerifications)。
-// 以 GITHUB_TOKEN 推回的 commit 不會觸發 CI；若先推回再檢查失敗，失敗結果會掛在舊的 commit 上，
-// PR 最新的 commit 沒有任何檢查，容易被忽略、甚至被合併。所以規則是：
+// 先確認再推回，修不掉的問題才不會被推回 PR 分支：推回的 commit 雖然會觸發 CI，但把沒修好的結果推回去，
+// 只會讓 PR 多一個必定失敗的 commit，PR 分支最新的內容也被換成那個沒修好的結果。所以規則是：
 //   - 必須有執行 git push 的步驟，以及 verifications 的每一種檢查，缺任何一種都算問題；
 //   - 每個推送步驟的位置都必須在所有檢查最後出現的位置「之後」，推送與檢查放在同一個步驟也算問題；
 //   - 檢查步驟不能設 continue-on-error (否則檢查失敗後步驟仍算成功，後面的推送照樣執行)，也不能有 if (否則條件不成立時檢查被略過，推送照樣執行)；
@@ -171,7 +172,7 @@ func pushAfterVerificationProblems(steps []stepView, verifications []pushVerific
 	}
 	for i, verification := range verifications {
 		if lastIndexes[i] < 0 {
-			problems = append(problems, fmt.Sprintf("沒有任何步驟執行 %s：%s；以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，沒有這項檢查，推回之後就沒有任何檢查會看到它", verification.Name, verification.MissingReason))
+			problems = append(problems, fmt.Sprintf("沒有任何步驟執行 %s：%s；沒有這項檢查，修不掉的問題也會被推回 PR 分支 (推回的 commit 雖然會觸發 CI，但那只會讓 PR 多一個必定失敗的 commit)", verification.Name, verification.MissingReason))
 		}
 	}
 
@@ -189,7 +190,7 @@ func pushAfterVerificationProblems(steps []stepView, verifications []pushVerific
 			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 執行 git push，不能設 continue-on-error (實際是 %q)：推送失敗 (例如遠端已有新 commit 而被拒絕) 會被當成成功，job 顯示通過，修正卻沒有推回 PR 分支", index+1, push.Name, redactDigits(push.ContinueOnError)))
 		}
 		if lastCheck >= 0 && index <= lastCheck {
-			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 執行 git push，但最後一次檢查在第 %d 個步驟 (%s)：推送必須排在所有檢查之後 (和檢查放在同一個步驟也不行)。以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再檢查失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 沒有任何檢查，容易被忽略、甚至被合併", index+1, push.Name, lastCheck+1, steps[lastCheck].Name))
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 執行 git push，但最後一次檢查在第 %d 個步驟 (%s)：推送必須排在所有檢查之後 (和檢查放在同一個步驟也不行)。先確認再推回，修不掉的問題才不會被推回 PR 分支：推回的 commit 雖然會觸發 CI，但把沒修好的結果推回去，只會讓 PR 多一個必定失敗的 commit，PR 分支最新的內容也被換成那個沒修好的結果", index+1, push.Name, lastCheck+1, steps[lastCheck].Name))
 		}
 	}
 	return problems
@@ -209,7 +210,9 @@ func isExitNonZero(command []string) bool {
 // verificationExitProblems 檢查自動修正 job 推送之前的確認步驟，回傳所有不符之處 (全部符合時是空清單)：
 // 確認步驟 (任何一種 verifications 認得的檢查所在的步驟，認法與 pushAfterVerificationProblems 相同) 至少要有一個指令是 exit 加上固定的非 0 整數 (見 isExitNonZero)；
 // 一個確認步驟都沒有時也算問題 (沒有東西可以檢查，掃描範圍不對的話，這項檢查等於沒有做)。
-// 本專案的兩個自動修正 job 都靠步驟裡的 exit 1 讓確認失敗：Ruff 的結束碼被 || status=1 收下，gofmt -l 列出不符的檔案時也回傳 0。
+// 本專案靠步驟裡的 exit 1 讓確認失敗的自動修正 job 有兩個：Backend CI 的 lint-autofix (Ruff 的結束碼被 || status=1 收下)，
+// 與 Backend Go CI 的 format-autofix (gofmt -l 列出不符的檔案時也回傳 0)。
+// Web CI 的 format-autofix 沒有推送前的確認步驟：pnpm format 遇到語法錯誤會直接以非零結束，所以不套用這條規則。
 // 沒有 exit 非 0，確認失敗時步驟仍算成功，後面的推送照樣執行，沒通過確認的修正就被推回 PR 分支。
 // 這個規則只適用於這種靠 exit 擋下推送的寫法；確認指令直接放在步驟裡、自己的結束碼就能讓步驟失敗時，不需要 exit，所以不併入 pushAfterVerificationProblems，由呼叫端決定要不要套用。
 // 只逐詞比對本專案自己寫的指令，不判斷 exit 是不是在正確的條件下執行 (例如被 || true 吞掉)。

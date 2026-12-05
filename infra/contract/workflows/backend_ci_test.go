@@ -17,7 +17,8 @@ const backendCITemplatesJob = "templates"
 // backendCILintJob 是 Backend CI 以 Ruff 檢查程式碼風格的 job 名稱，只檢查、不寫入。
 const backendCILintJob = "lint"
 
-// backendCILintAutofixJob 是 Backend CI 在 PR 上自動修正 Ruff 問題並推回 PR 分支的 job 名稱，也是整份 workflow 唯一可寫入的 job。
+// backendCILintAutofixJob 是 Backend CI 在 PR 上自動修正 Ruff 問題並推回 PR 分支的 job 名稱，
+// 也是整份 workflow 唯一能取得 App 私鑰、以 App 的安裝 token 推送的 job (GITHUB_TOKEN 在整份 workflow 都只能讀取)。
 const backendCILintAutofixJob = "lint-autofix"
 
 // backendCITestJob 是 Backend CI 執行 Python 單元測試的 job 名稱。
@@ -316,13 +317,48 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	}
 }
 
-// TestBackendCIOnlyAutofixJobCanWrite 確認整份 Backend CI 只有 lint-autofix 這一個 job 能寫入：
-// workflow 層級與其他 job 的 permissions 都沒有 write；lint-autofix 的 permissions 剛好是 contents: write，
-// 而且它的 if 限定 pull_request 與「PR 來自本 repo」(沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit，
-// fork 的 PR 拿到的是唯讀 token，也不會嘗試推送)。
-func TestBackendCIOnlyAutofixJobCanWrite(t *testing.T) {
+// TestBackendCINoGitHubTokenWrite 確認整份 Backend CI 沒有任何 job 以 GITHUB_TOKEN 寫入：
+// workflow 層級與每個 job (含 lint-autofix) 的 permissions 都沒有 write，而且每個 job 都有明確的 permissions (自己宣告，或由 workflow 層級宣告)。
+// 把修正推回 PR 分支的寫入權限改由 GitHub App 的安裝 token 負責：以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，以 App token 推回的才會。
+func TestBackendCINoGitHubTokenWrite(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
-	requireOnlyJobCanWrite(t, workflow, backendCILintAutofixJob)
+	requireNoGitHubTokenWrite(t, workflow)
+}
+
+// TestBackendCIPrivateKeyOnlyInAutofix 確認整份 Backend CI 只有 lint-autofix 這一個 job 引用 App 的私鑰 secret (AUTOFIX_APP_PRIVATE_KEY)：
+// workflow 層級與其他 job 都不能引用，任何 job 也不能整包取用 secrets (toJSON(secrets) 之類) 或寫 secrets: inherit。
+// 有了私鑰就能產生可以推送到本 repo 任何分支的 App token，所以只有修正 job 拿得到。
+func TestBackendCIPrivateKeyOnlyInAutofix(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requirePrivateKeyOnlyIn(t, workflow, backendCILintAutofixJob)
+}
+
+// TestBackendCIAutofixRunsOnlyForSameRepositoryPullRequests 確認 lint-autofix 的 if 限定 pull_request 與「PR 來自本 repo」：
+// 沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit；
+// fork 的 PR 拿不到 App 的私鑰 (GitHub 不把 secret 交給 fork 的 PR)，修正推不回 fork，所以也不會嘗試推送，改由 lint job 直接失敗。
+func TestBackendCIAutofixRunsOnlyForSameRepositoryPullRequests(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireAutofixJobCondition(t, workflow, backendCILintAutofixJob)
+}
+
+// TestBackendCILintAutofixUsesAppToken 確認 lint-autofix 以 GitHub App 的安裝 token 推送：
+// 有剛好一個以 commit SHA 固定的 actions/create-github-app-token 步驟 (client-id 取自 repo 變數 AUTOFIX_APP_CLIENT_ID、private-key 取自 secret AUTOFIX_APP_PRIVATE_KEY、
+// 只要求 permission-contents: write、repositories 只涵蓋目前這個 repo、有 id、沒有 env 與 skip-token-revoke)；
+// 而且 checkout 排在它之後、token 取自它的輸出 (steps.<id>.outputs.token)、沒有關掉 persist-credentials：
+// 留在 .git/config 的憑證才是 App token，之後的 git push 推回的 commit 才會觸發 CI。
+func TestBackendCILintAutofixUsesAppToken(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requireAppTokenStep(t, workflow, backendCILintAutofixJob)
+	requireCheckoutUsesAppToken(t, workflow, backendCILintAutofixJob)
+}
+
+// TestBackendCILintAutofixPreCheckoutWorkingDirectory 確認 lint-autofix 排在 checkout 之前的 run 步驟 (檢查 GitHub App 設定) 自己指定了工作目錄：
+// 這個 job 的 defaults.run.working-directory 是 apps/backend，但 checkout 之前這個資料夾還不存在，
+// run 步驟沒有自己指定工作目錄 (例如 working-directory: .) 的話，會因為找不到工作目錄而失敗；
+// actionlint 不會抓這種錯，只有修正 job 真的被觸發時才會發現。
+func TestBackendCILintAutofixPreCheckoutWorkingDirectory(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendCIFile)
+	requirePreCheckoutWorkingDirectory(t, workflow, backendCILintAutofixJob)
 }
 
 // TestBackendCIConcurrency 確認 workflow 層級的 concurrency：pull_request 以 PR 編號共用 group 並取消還在執行的舊 run，
@@ -333,9 +369,11 @@ func TestBackendCIConcurrency(t *testing.T) {
 }
 
 // TestBackendCIAutofixQueue 確認 lint-autofix 的 job 層級 concurrency：group 是 autofix-pr-${{ github.event.pull_request.number }}，
-// 和 Backend Go CI 的 format-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
-// 兩個修正 job 分屬兩個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
-// 排隊時不取消執行中的修正 job，避免兩個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回 (git push 在遠端是原子更新，被取消也不會停在一半)。
+// 和 Backend Go CI、Web CI 的 format-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
+// 三個修正 job (Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix、Web CI 的 format-autofix) 分屬三個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：
+// 後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
+// 排隊時不取消執行中的修正 job，避免不同 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回 (git push 在遠端是原子更新，被取消也不會停在一半)。
+// GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時原本等待的會被取消，被取消的那個由推回的 commit 觸發的新 run 重新判斷，修正不會遺失。
 func TestBackendCIAutofixQueue(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	requireAutofixQueue(t, workflow, backendCILintAutofixJob)
@@ -389,7 +427,7 @@ func TestBackendCILintJob(t *testing.T) {
 
 // TestBackendCICheckoutsDropCredentials 確認 lint、test、image 三個 job 都至少有一個 checkout，而且每個 checkout 都設 persist-credentials: false；
 // 這三個 job 會安裝並執行第三方工具 (Ruff、uv 與 Python 套件、docker build)，不能讓它們讀到 token。
-// lint-autofix 要用保留的憑證把修正 commit 推回 PR 分支，所以不在這裡檢查。
+// lint-autofix 要用 checkout 保留的 App token 把修正 commit 推回 PR 分支，所以不在這裡檢查 (它的 checkout 由 TestBackendCILintAutofixUsesAppToken 檢查)。
 func TestBackendCICheckoutsDropCredentials(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	for _, jobName := range []string{backendCILintJob, backendCITestJob, backendCIImageJob} {
@@ -418,7 +456,7 @@ func TestBackendCIImageBuildOnly(t *testing.T) {
 
 // TestBackendCILintAutofixPushesAfterVerification 確認 lint-autofix 先檢查、通過才推送：
 // 含 git push 的步驟排在執行 ruff check 與 ruff format --check (ruffPushVerifications) 的步驟之後，這些檢查步驟沒有 continue-on-error 與 if，推送步驟沒有 if 與 continue-on-error。
-// 以 GITHUB_TOKEN 推回的 commit 不會觸發 CI，若先推回再檢查失敗，失敗結果會掛在舊的 commit 上，PR 最新的 commit 沒有任何檢查，容易被忽略、甚至被合併；
+// 先確認再推回，修不掉的問題才不會被推回 PR 分支 (推回的 commit 雖然會觸發 CI，但把沒修好的結果推回去，只會讓 PR 多一個必定失敗的 commit)；
 // 檢查失敗時推送也不能執行 (檢查不能 continue-on-error，推送不能用 always() 或 failure() 之類的 if)；
 // 推送本身也不能 continue-on-error，否則推送失敗會被當成成功，job 顯示通過，修正卻沒有推回 PR 分支；
 // 另外確認步驟必須有 exit 加上固定的非 0 整數 (例如 exit 1)：Ruff 的結束碼被 || status=1 收下，只靠 exit 1 才會讓確認失敗的步驟失敗、擋下後面的推送。
@@ -444,8 +482,10 @@ func TestBackendCILintAutofixCacheDisabled(t *testing.T) {
 }
 
 // TestBackendCIWriteJobsPinThirdPartyActions 確認 Backend CI 每個可寫入的 job (目前只有 lint-autofix) 裡的第三方 action 都以 40 碼小寫十六進位的 commit SHA 固定：
-// GitHub 官方的 actions/* (checkout、setup-go 等) 維持版本 tag，repo 內 ./ 開頭的本地 action 不需要版本。
-// lint-autofix 的 checkout 刻意保留推送用的 token (存在 .git/config)，之後才執行第三方 action (astral-sh/setup-uv)；
+// lint-autofix 的 permissions 只有 contents: read，但它讀得到 App 的私鑰、能產生寫入 token，所以也算可寫入；
+// GitHub 官方的 actions/* (checkout、setup-go 等) 維持版本 tag，repo 內 ./ 開頭的本地 action 不需要版本
+// (產生 App token 的 actions/create-github-app-token 雖然屬於官方前綴，這份 workflow 仍以 commit SHA 固定它，由 App token 步驟的規則檢查)。
+// lint-autofix 的 checkout 刻意保留推送用的 App token (存在 .git/config)，之後才執行第三方 action (astral-sh/setup-uv)；
 // 第三方 action 的 tag 可以被移動或覆寫，上游被入侵時，那個步驟就讀得到 token、能推送到本 repo 的任何分支，commit SHA 不會被移動。
 func TestBackendCIWriteJobsPinThirdPartyActions(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
