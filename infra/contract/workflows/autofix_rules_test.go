@@ -14,12 +14,14 @@ import (
 // 檢查 job 最後要有「不會自動修正時失敗」的保險步驟，自動修正 job 的 if 要對得上檢查 job 的輸出，
 // 任何步驟都不能帶不安全的修正 (--unsafe-fixes) 與 --config，安裝工具的 action 要明確關閉快取。
 // 「先檢查、通過才推送」的規則放在 push_verification_rules_test.go。
-// Backend CI 與 Backend Go CI 共用，每條規則都有對應的表格測試。
+// Backend CI、Backend Go CI 與 Web CI 共用，每條規則都有對應的表格測試：
+// 「不會自動修正時失敗」的保險步驟、自動修正 job 的 if 對得上檢查 job 的輸出、安裝工具的 action 關閉快取，三個 workflow 都會用到；
+// 不帶不安全的修正與 --config 的規則 (requireNoUnsafeFixes) 目前只有 Backend CI 呼叫。
 
 // 以下是「會把修正推回 repo 的自動修正 job」共用的安全規則：先檢查、通過才推送，不帶不安全的修正，不還原快取，
 // 第三方 action 以 commit SHA 固定 (另外還有「同一個 action 在各處的版本一致」的檢查)。
 // 判斷的部分同樣寫成不需要 *testing.T 的純函式 (回傳問題清單，空清單代表通過)，
-// 名稱以 require 開頭的函式負責載入 workflow 並把問題轉成測試失敗。命名不帶特定 workflow，Backend CI 與 Backend Go CI 共用。
+// 名稱以 require 開頭的函式負責載入 workflow 並把問題轉成測試失敗。命名不帶特定 workflow，Backend CI、Backend Go CI 與 Web CI 共用。
 
 // cannotAutofixClause 是「這次不會自動修正」的 if 條件：不是 pull_request 觸發 (push 與手動執行都沒有自動修正)，
 // 或是 PR 來自 fork (修正推不回 fork)。檢查 job 最後一個「不會自動修正時失敗」的步驟，if 必須有這一段。

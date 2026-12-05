@@ -41,7 +41,7 @@ GitHub App 已由使用者建立並安裝（2026-12-05）：名稱 `naverblog-im
 ### token 的範圍與設定的存放位置
 
 - **App 本身**（使用者已建立）：Repository permissions 只給 Contents: Read and write（Metadata: Read-only 是 GitHub 強制的預設），不給 Workflows 權限，不啟用 webhook，只安裝到這個 repo。沒有 Workflows 權限時，App token 無法推送 `.github/workflows` 底下的改動；Ruff、gofmt 與 Prettier 只改 `apps/backend`、`apps/backend-go`、`apps/web` 的程式，不受影響。
-- **token**：`permission-contents: write` 是唯一的 `permission-*` 輸入，`repositories: ${{ github.event.repository.name }}` 只涵蓋這個 repo；action 預設在 job 結束時撤銷 token（不設 `skip-token-revoke`）。
+- **token**：`permission-contents: write` 是唯一的 `permission-*` 輸入，`repositories: ${{ github.event.repository.name }}` 只涵蓋這個 repo；action 預設在 job 結束時撤銷 token（不設 `skip-token-revoke`）。不允許 `owner` 輸入：沒設時預設是目前 repo 的擁有者；設了 `owner` 時 token 對應 `<owner>/<repositories>`，App 日後若也安裝到別的帳號，token 會涵蓋那個帳號底下同名的 repo，「只涵蓋這個 repo」就守不住（2026-12-05 程式碼審查提出，三份 workflow 都沒有用到 `owner`）。
 - **Client ID 放 repo 變數 `AUTOFIX_APP_CLIENT_ID`，私鑰放 secret `AUTOFIX_APP_PRIVATE_KEY`**：action 的 `client-id` 輸入取代已標為 deprecated 的 `app-id`；Client ID 不是機密，放變數方便查看，私鑰才是機密。
 - 來自 fork 的 PR 拿不到 secret；修正 job 只在來自本 repo 的 PR 上執行（後端兩個本來就是，Web 的這次補上，見「Web CI 修正 job 的配套」）。
 
@@ -76,6 +76,10 @@ GitHub App 已由使用者建立並安裝（2026-12-05）：名稱 `naverblog-im
 在產生 token 之前加一個檢查步驟，以 `${{ vars.AUTOFIX_APP_CLIENT_ID != '' }}` 與 `${{ secrets.AUTOFIX_APP_PRIVATE_KEY != '' }}` 判斷兩者是否已設定，不把私鑰本身放進步驟的環境變數。任一個沒設定，就輸出 `::error::`，白話說明要在 repo 設定哪個變數或 secret（指向 `infra/README.md` 的說明），然後 `exit 1`。
 
 不悄悄退回 `GITHUB_TOKEN` 推送：退回會讓 PR 又停在等待檢查，而且不容易察覺。
+
+### checkout 之前的步驟在 repo 根目錄執行
+
+三個修正 job 都以 job 層級的 `defaults.run.working-directory` 指定預設工作目錄（`apps/backend`、`apps/backend-go`、`apps/web`），但設定檢查步驟排在 checkout 之前，那時這些資料夾還不存在，run 步驟會因找不到工作目錄而失敗。actionlint 不檢查這種情況，只有修正 job 真的被觸發時才會發現（3.1–3.3 實作時發現，2026-12-05）。因此設定檢查步驟以 `working-directory: .` 在 repo 根目錄執行，並加上看守規則：修正 job 中排在第一個 `actions/checkout` 之前的 run 步驟必須自己指定 `working-directory`。實際生效的預設工作目錄以 job 層級為準，job 層級沒設時看 workflow 層級的 `defaults.run.working-directory`（GitHub 對兩層 `defaults` 的規則），所以日後把預設工作目錄移到 workflow 層級時，規則仍然有效。
 
 ### Web CI 的修正 job 一併改用 App token
 
@@ -138,16 +142,17 @@ App token 推回的 commit 會觸發 `pull_request` 的 `synchronize`，這時�
 
 - 修正 job 沒有剛好一個以 commit SHA 固定的 `actions/create-github-app-token` 步驟。
 - App token 步驟的 `client-id` 不是 `${{ vars.AUTOFIX_APP_CLIENT_ID }}`，或 `private-key` 不是 `${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}`。
-- App token 步驟要求了 `permission-contents: write` 以外的權限，或 `repositories` 沒有限定在這個 repo。
+- App token 步驟要求了 `permission-contents: write` 以外的權限、`repositories` 沒有限定在這個 repo，或設了 `owner`。
 - checkout 沒有使用 App token，或 App token 步驟排在 checkout 之後。
 - 任何 job 或 workflow 層級以 `GITHUB_TOKEN` 寫入。
 - 修正 job 以外的 job 引用私鑰 secret。
 - 讀得到私鑰的 job 用了沒有以 SHA 固定的第三方 action。
+- 修正 job 中排在 checkout 之前的 run 步驟沒有自己指定 `working-directory`，而 job 層級（或 job 沒設時 workflow 層級）有預設工作目錄。
 - Web CI：`format-autofix` 的 `if` 沒有限定 `pull_request` 與來自本 repo 的 PR、沒有接上 `build-and-test` 的 `format_failed`；`build-and-test` 最後一個步驟不是「不會自動修正時失敗」；`format-autofix` 不在 `autofix-pr-<PR 編號>` group 或 `cancel-in-progress` 不是 false；兩個 job 的 `pnpm/action-setup` 引用不同；`format-autofix` 的 `pnpm/action-setup` 沒有 `cache: false`、`actions/setup-node` 沒有 `package-manager-cache: false` 或設了 `cache`。
 
 **範圍：**
 
-- 只改 `.github/workflows/backend-ci.yml`、`.github/workflows/backend-go-ci.yml`、`.github/workflows/web-ci.yml`、`infra/contract/workflows` 的看守規則與測試（新增 `web_ci_test.go`）、`infra/README.md`、三份後端 README、`apps/web/CLAUDE.md`，以及後端與 Web 的版號（`apps/backend/pyproject.toml`、`apps/backend/uv.lock`、`apps/web/package.json`）。
+- 只改 `.github/workflows/backend-ci.yml`、`.github/workflows/backend-go-ci.yml`、`.github/workflows/web-ci.yml`、`infra/contract/workflows` 的看守規則與測試（新增 `app_token_rules_test.go`、`web_ci_test.go`、`working_directory_rules_test.go`）、`infra/README.md`、三份後端 README、`apps/web/CLAUDE.md`，以及後端與 Web 的版號（`apps/backend/pyproject.toml`、`apps/backend/uv.lock`、`apps/web/package.json`）。
 - 不改 CD 與任何應用程式碼。
 - 能力層級可觀察的行為（API、擷取、打包、Web 介面）不變。
 

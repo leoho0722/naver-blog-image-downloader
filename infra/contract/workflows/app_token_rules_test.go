@@ -13,7 +13,7 @@ import (
 // 這個檔案放「App token 步驟」這一類的 CI workflow 檢查規則：
 // 會把修正推回 PR 分支的自動修正 job (Backend CI 的 lint-autofix、Backend Go CI 與 Web CI 的 format-autofix)，
 // 改用 GitHub App 的安裝 token 推送 (以 actions/create-github-app-token 產生)，推回的 commit 才會像一般推送一樣觸發 CI。
-// 這個 token 能做的事必須盡量小：只有目前這個 repo 的 contents 寫入權限、產生它的 action 以 commit SHA 固定、
+// 這個 token 能做的事必須盡量小：只有目前這個 repo (repositories 限定為這個 repo，也不能設 owner 把 token 導到別的帳號底下的同名 repo) 的 contents 寫入權限、產生它的 action 以 commit SHA 固定、
 // job 結束時自動撤銷，而且 App 的識別與私鑰只能取自指定的 repo 變數與 secret。
 // 另外，修正 job 的 checkout 必須用這個 token (checkout 的 token 輸入取自 App token 步驟的輸出)，留在 .git/config 的憑證才是 App token，
 // 之後的 git push 才會以它推送，推回的 commit 才會觸發 CI。
@@ -32,7 +32,7 @@ const appTokenClientIDExpression = "${{ vars.AUTOFIX_APP_CLIENT_ID }}"
 const appTokenPrivateKeyExpression = "${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}"
 
 // appTokenRepositoriesExpression 是 App token 步驟的 repositories 必須設的運算式 (多餘的空白與換行壓成一個空格之後比對)：
-// 只涵蓋目前這個 repo；沒設時 token 會涵蓋 App 安裝到的所有 repo。
+// 只涵蓋目前這個 repo；沒設時 token 會涵蓋 App 安裝到的所有 repo。搭配不設 owner (見 appTokenOwnerInput)，token 才只涵蓋目前這個帳號底下的這個 repo。
 const appTokenRepositoriesExpression = "${{ github.event.repository.name }}"
 
 // appTokenContentsInput 是 App token 步驟唯一允許的權限輸入名稱 (小寫)，值必須是 write。
@@ -41,10 +41,15 @@ const appTokenContentsInput = "permission-contents"
 // appTokenPermissionPrefix 是權限輸入名稱的開頭 (小寫)；App token 步驟只能有 appTokenContentsInput 這一個以它開頭的輸入。
 const appTokenPermissionPrefix = "permission-"
 
+// appTokenOwnerInput 是 App token 步驟的 owner 輸入名稱 (小寫)，一律不允許設定：
+// 沒設時 token 的擁有者預設是目前這個 repo 的擁有者；設了 owner 之後，token 會對應「owner 底下、名稱同 repositories 的 repo」，
+// App 也裝在那個帳號時，token 就會涵蓋別的帳號底下的同名 repo，「token 只涵蓋這個 repo」的規則就守不住。
+const appTokenOwnerInput = "owner"
+
 // appTokenAllowedInputs 是 App token 步驟的 with 底下允許的輸入名稱 (小寫)：
-// client-id、private-key、permission-contents、repositories，以及 owner (指定安裝的擁有者，不會放寬 token 的權限，所以不限制它的值)。
-// 其他輸入一律不允許：它們可能放寬 token 的範圍、改變 token 送往的位置或延長 token 的壽命。
-var appTokenAllowedInputs = []string{"client-id", "private-key", appTokenContentsInput, "repositories", "owner"}
+// 只有 client-id、private-key、permission-contents、repositories 這四個。
+// 不允許 owner (原因見 appTokenOwnerInput，會有專屬的失敗訊息)，其他輸入也一律不允許：它們可能放寬 token 的範圍、改變 token 送往的位置或延長 token 的壽命。
+var appTokenAllowedInputs = []string{"client-id", "private-key", appTokenContentsInput, "repositories"}
 
 // appTokenPinReason 是「App token 步驟沒有以 commit SHA 固定」失敗訊息的原因說明。
 const appTokenPinReason = "這個步驟拿得到 App 的私鑰，tag 與分支都可以被移動或覆寫，上游被入侵時私鑰就會外洩，攻擊者能用它產生本 repo 的寫入 token；commit SHA 不會被移動"
@@ -141,6 +146,7 @@ func appTokenPinProblems(label, uses string) []string {
 //   - private-key 必須是 appTokenPrivateKeyExpression，訊息不印出它的實際內容 (寫死的私鑰不能被印進公開的 log)；
 //   - permission-contents 必須剛好是 write，而且它必須是唯一一個以 permission- 開頭的輸入；
 //   - repositories 必須是 appTokenRepositoriesExpression (列多個 repo 或寫死別的名稱都不行)；
+//   - 不能設 owner (不論值，連 ${{ github.repository_owner }} 也不行)：沒設時預設是目前這個 repo 的擁有者，設了就能把 token 導到別的帳號底下的同名 repo；
 //   - 不能設 skip-token-revoke (不論值)；
 //   - 其他不在 appTokenAllowedInputs 內的輸入都算問題；同一個輸入以不同大小寫寫了兩次也算問題。
 //
@@ -197,14 +203,19 @@ func appTokenInputProblems(label string, with map[string]string) []string {
 		problems = append(problems, fmt.Sprintf("%s 的 repositories 必須是 %s，實際是 %q：只能涵蓋目前這個 repo，列出多個 repo (逗號分隔) 或寫死別的名稱都不行", label, appTokenRepositoriesExpression, redactDigits(collapseSpaces(repositories))))
 	}
 
+	// 擁有者：一律不設 owner，沒設時預設是目前這個 repo 的擁有者
+	if owner, ownerSet := inputs[appTokenOwnerInput]; ownerSet {
+		problems = append(problems, fmt.Sprintf("%s 設了 %s (值是 %q)：沒設時 token 的擁有者預設是目前這個 repo 的擁有者；設了之後，token 會對應「%s 底下、名稱同 repositories 的 repo」，App 也裝在那個帳號時，token 就會涵蓋別的帳號底下的同名 repo，不再只限這個 repo；不論值是什麼都不接受 (連 ${{ github.repository_owner }} 也不必寫，預設就是它)，必須不設 %s", label, appTokenOwnerInput, redactDigits(owner), appTokenOwnerInput, appTokenOwnerInput))
+	}
+
 	// 壽命：預設在 job 結束時撤銷 token，一律不設 skip-token-revoke
 	if skip, skipSet := inputs["skip-token-revoke"]; skipSet {
 		problems = append(problems, fmt.Sprintf("%s 設了 skip-token-revoke (值是 %q)：這個 action 預設會在 job 結束時撤銷 token，讓外洩的 token 很快失效；設了這個輸入就可能讓 token 一直有效，不論值是 true 或 false 都不接受 (預設就是撤銷，不必寫)", label, redactDigits(skip)))
 	}
 
-	// 其他輸入 (app-id、skip-token-revoke 與 permission-* 上面已經逐項說明過)
+	// 其他輸入 (app-id、owner、skip-token-revoke 與 permission-* 上面已經逐項說明過)
 	for _, name := range slices.Sorted(maps.Keys(inputs)) {
-		if slices.Contains(appTokenAllowedInputs, name) || name == "app-id" || name == "skip-token-revoke" || strings.HasPrefix(name, appTokenPermissionPrefix) {
+		if slices.Contains(appTokenAllowedInputs, name) || name == "app-id" || name == appTokenOwnerInput || name == "skip-token-revoke" || strings.HasPrefix(name, appTokenPermissionPrefix) {
 			continue
 		}
 		problems = append(problems, fmt.Sprintf("%s 的 with 設了未預期的輸入 %q：這個步驟只允許 %s；其他輸入 (例如 github-api-url 會把用私鑰簽出的憑證送到別的網址) 可能放寬 token 的範圍、改變它送往的位置或延長它的壽命", label, redactDigits(name), strings.Join(appTokenAllowedInputs, "、")))
@@ -356,12 +367,13 @@ func requireCheckoutUsesAppToken(t *testing.T, workflow *contract.Workflow, jobN
 // TestAppTokenStepProblems 確認 App token 步驟的規則：
 // 剛好一個 actions/create-github-app-token 步驟，以 40 碼小寫十六進位的 commit SHA 固定、有 id、沒有 env，
 // with 的 client-id 是 ${{ vars.AUTOFIX_APP_CLIENT_ID }}、private-key 是 ${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}、
-// permission-contents 是 write 而且是唯一的 permission-* 輸入、repositories 是 ${{ github.event.repository.name }}、沒有設 skip-token-revoke 才通過
-// (運算式的多餘空白與換行、輸入名稱的大小寫、另外設了 owner 都不影響)；
+// permission-contents 是 write 而且是唯一的 permission-* 輸入、repositories 是 ${{ github.event.repository.name }}、沒有設 owner、沒有設 skip-token-revoke 才通過
+// (運算式的多餘空白與換行、輸入名稱的大小寫都不影響)；
 // 缺少步驟 (含只有其他 action、名稱只是前綴相同的 action、run 裡提到名稱)、兩個以上的步驟 (含換大小寫躲起來的第二個)、action 寫法大小寫不同或接了子目錄、
 // 以 tag 或分支固定、沒有 id、設了 env、缺 permission-contents 或值不是 write、多要求其他權限 (含大寫的輸入名稱)、
 // client-id 改讀 secret 或別的變數或寫死或大括號裡沒有空白、設了 app-id、private-key 不是指定的 secret 或寫死、
-// 沒有限制 repositories 或列了多個 repo、設了 skip-token-revoke (含 false)、設了未預期的輸入 (例如 github-api-url)、同一個輸入以不同大小寫寫兩次都不通過。
+// 沒有限制 repositories 或列了多個 repo、設了 owner (不論值，含大寫的輸入名稱，設了就能把 token 導到別的帳號底下的同名 repo)、
+// 設了 skip-token-revoke (含 false)、設了未預期的輸入 (例如 github-api-url)、同一個輸入以不同大小寫寫兩次都不通過。
 func TestAppTokenStepProblems(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	if len(sha) != 40 {
@@ -411,7 +423,6 @@ func TestAppTokenStepProblems(t *testing.T) {
 		{"輸入名稱的大小寫不同 (GitHub 不分大小寫)", []stepView{modified(func(step *stepView) {
 			step.With = map[string]string{"CLIENT-ID": appTokenClientIDExpression, "Private-Key": appTokenPrivateKeyExpression, "PERMISSION-CONTENTS": "write", "Repositories": appTokenRepositoriesExpression}
 		})}, ""},
-		{"另外設了 owner 不算問題", []stepView{withInput("owner", "${{ github.repository_owner }}")}, ""},
 
 		{"沒有任何步驟", nil, wantMissing},
 		{"只有其他 action", []stepView{checkout}, wantMissing},
@@ -464,6 +475,10 @@ func TestAppTokenStepProblems(t *testing.T) {
 		{"repositories 列了多個 repo", []stepView{withInput("repositories", appTokenRepositoriesExpression+",other-repo")}, "repositories 必須是"},
 		{"repositories 寫死別的 repo", []stepView{withInput("repositories", "other-repo")}, "repositories 必須是"},
 
+		{"設了 owner: 別的帳號", []stepView{withInput("owner", "other-account")}, "設了 owner"},
+		{"owner 用大寫的輸入名稱", []stepView{withInput("OWNER", "other-account")}, "設了 owner"},
+		{"owner 是目前 repo 的擁有者也不行", []stepView{withInput("owner", "${{ github.repository_owner }}")}, "設了 owner"},
+
 		{"設了 skip-token-revoke: true", []stepView{withInput("skip-token-revoke", "true")}, "設了 skip-token-revoke"},
 		{"設了 skip-token-revoke: false 也不行", []stepView{withInput("skip-token-revoke", "false")}, "設了 skip-token-revoke"},
 		{"skip-token-revoke 用大寫的輸入名稱", []stepView{withInput("SKIP-TOKEN-REVOKE", "true")}, "設了 skip-token-revoke"},
@@ -473,6 +488,14 @@ func TestAppTokenStepProblems(t *testing.T) {
 	}
 	for _, c := range cases {
 		expectProblem(t, c.name, appTokenStepProblems(c.steps), c.wantProblem)
+	}
+
+	// 設了 owner 時，必須剛好回報一個問題 (專屬的說明)，不能再多報一個「未預期的輸入」；訊息要看得出是 owner 不被允許，並帶出設定的值
+	for _, name := range []string{"owner", "OWNER"} {
+		problems := appTokenStepProblems([]stepView{withInput(name, "other-account")})
+		if len(problems) != 1 || !strings.Contains(problems[0], "設了 owner") || !strings.Contains(problems[0], `"other-account"`) || !strings.Contains(problems[0], "別的帳號底下的同名 repo") {
+			t.Errorf("輸入名稱寫成 %s 時必須剛好一個問題，說明設了 owner、值是 other-account，並指出 token 會涵蓋別的帳號底下的同名 repo，實際是 %q", name, problems)
+		}
 	}
 
 	// 多個毛病同時出現時，每一個都要回報，而且不多報：tag、沒有 id、設了 skip-token-revoke、多要求 workflows 權限
@@ -503,7 +526,7 @@ func TestAppTokenStepProblems(t *testing.T) {
 	leaky.Name = "Create App token " + digits
 	leaky.Uses = appTokenActionPrefix + "v" + digits
 	leaky.Env = map[string]string{"ENV_" + digits: "x"}
-	leaky.With = map[string]string{"client-id": digits, "private-key": keyMarker + digits, "permission-contents": digits, "permission-" + digits: "write", "repositories": digits, "skip-token-revoke": digits, "app-id": digits, "extra-" + digits: "x"}
+	leaky.With = map[string]string{"client-id": digits, "private-key": keyMarker + digits, "permission-contents": digits, "permission-" + digits: "write", "repositories": digits, "owner": digits, "skip-token-revoke": digits, "app-id": digits, "extra-" + digits: "x"}
 	problems = appTokenStepProblems([]stepView{leaky})
 	if len(problems) == 0 {
 		t.Fatal("故意放進 6 位以上連續數字與寫死私鑰的步驟必須產生問題，否則遮蔽的檢查沒有做")

@@ -191,7 +191,8 @@ func TestWebCIBuildAndTestFallback(t *testing.T) {
 }
 
 // TestWebCIWriteJobsPinThirdPartyActions 確認 Web CI 每個可寫入的 job (讀得到 App 私鑰的 job，目前只有 format-autofix) 裡的第三方 action 都以 40 碼小寫十六進位的 commit SHA 固定：
-// GitHub 官方的 actions/* (checkout、setup-node、create-github-app-token) 維持版本 tag 即可，repo 內 ./ 開頭的本地 action 不需要版本。
+// GitHub 官方的 actions/* (checkout、setup-node) 維持版本 tag 即可，repo 內 ./ 開頭的本地 action 不需要版本
+// (產生 App token 的 actions/create-github-app-token 雖然屬於官方前綴，但它拿得到 App 的私鑰，這份 workflow 以 commit SHA 固定它，由 requireAppTokenStep 另外要求)。
 // format-autofix 的 checkout 刻意保留推送用的 App token (存在 .git/config)，job 也讀得到能產生這個 token 的私鑰，之後才執行第三方 action (pnpm/action-setup)；
 // 第三方 action 的 tag 可以被移動或覆寫，上游被入侵時，那個步驟就讀得到憑證、能推送到本 repo 的任何分支，commit SHA 不會被移動。
 func TestWebCIWriteJobsPinThirdPartyActions(t *testing.T) {

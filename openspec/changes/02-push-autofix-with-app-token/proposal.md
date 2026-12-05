@@ -9,7 +9,7 @@ Backend CI 的 `lint-autofix`、Backend Go CI 的 `format-autofix` 與 Web CI �
 - 修正 commit 的作者改為 App 的 bot 身分（`<app-slug>[bot]`），和實際推送的身分一致。
 - 變數或 secret 沒有設定時，修正 job 在產生 token 前就以白話的錯誤訊息失敗，說明要設定什麼，不推回任何修正。
 - Web CI 的修正 job 補上和後端修正 job 相同的配套，讓讀得到私鑰的 job 符合同一套看守規則：只在來自本 repo 的 PR 上執行（fork 的 PR 拿不到 secret），push、手動執行與 fork 的 PR 格式不符時改由檢查 job 直接失敗；加入後端兩個修正 job 共用的排隊 concurrency group，三個修正 job 不會同時推送；`pnpm/action-setup` 改以 commit SHA 固定（兩個 job 用同一個）；不還原 pnpm 與 setup-node 的快取。
-- `infra/contract/workflows` 的看守測試跟著調整：產生 App token 的步驟必須以 SHA 固定、只要求 `contents: write`、只涵蓋這個 repo，而且只有修正 job 能讀到私鑰；修正 job 的 checkout 必須使用 App token；`GITHUB_TOKEN` 沒有任何 job 能寫入；讀得到私鑰的 job 一樣要以 SHA 固定第三方 action。Web CI 目前沒有看守測試，新增 `web_ci_test.go` 套用上述規則與 Web 的配套。
+- `infra/contract/workflows` 的看守測試跟著調整：產生 App token 的步驟必須以 SHA 固定、只要求 `contents: write`、只涵蓋這個 repo（不允許 `owner` 輸入），而且只有修正 job 能讀到私鑰；修正 job 的 checkout 必須使用 App token；`GITHUB_TOKEN` 沒有任何 job 能寫入；讀得到私鑰的 job 一樣要以 SHA 固定第三方 action；修正 job 裡排在 checkout 之前的 run 步驟必須自己指定工作目錄（實作時發現的問題，見 design「checkout 之前的步驟在 repo 根目錄執行」）。Web CI 目前沒有看守測試，新增 `web_ci_test.go` 套用上述規則與 Web 的配套。
 - `infra/README.md`、三份後端 README 與 `apps/web/CLAUDE.md`：拿掉「推回的 commit 不會觸發 CI，設了必要檢查時要再推一次」的暫時做法，改寫成 App token 的運作方式、使用者建立的 App 與設定，以及變數或 secret 缺少時的行為；`infra/README.md` 的 workflow 一覽表補上目前缺少的 Web CI 一列。
 - 後端版號 patch bump（`uv version --bump patch`）：這個 change 修改 `.github/workflows/backend-ci.yml` 與 `apps/backend` 底下的 README，合併到 `main` 後會觸發 Backend CI 與 Backend CD，CD 在版號沒有 bump 時會失敗。
 - Web 版號 patch bump（`apps/web/package.json` 由 1.8.0 改為 1.8.1）：依專案規範，CI 的改動屬於 patch；合併後 Web CD 會建立 `web-v1.8.1` 的 tag 與 Release（Web CD 不部署）。
@@ -27,15 +27,18 @@ Backend CI 的 `lint-autofix`、Backend Go CI 的 `format-autofix` 與 Web CI �
 - Affected specs: none
 - Affected code:
   - New:
+    - infra/contract/workflows/app_token_rules_test.go
     - infra/contract/workflows/web_ci_test.go
+    - infra/contract/workflows/working_directory_rules_test.go
   - Modified:
     - .github/workflows/backend-ci.yml
     - .github/workflows/backend-go-ci.yml
     - .github/workflows/web-ci.yml
     - infra/contract/workflows/permission_rules_test.go
-    - infra/contract/workflows/checkout_uv_rules_test.go
     - infra/contract/workflows/action_pinning_rules_test.go
+    - infra/contract/workflows/push_verification_rules_test.go
     - infra/contract/workflows/autofix_rules_test.go
+    - infra/contract/workflows/helpers_test.go
     - infra/contract/workflows/backend_ci_test.go
     - infra/contract/workflows/backend_go_ci_test.go
     - infra/README.md
