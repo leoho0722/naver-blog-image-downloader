@@ -15,6 +15,7 @@
 - [x] 3.4 [after: 2.2] `.github/workflows/github-scripts-test.yml` 的 pull_request 與 push 路徑篩選加上 `.github/lkai.json`，只改設定檔的 PR 也會執行讀取 repo 實際設定的 `resolve-lkai-config.test.mjs`，缺少 fallback 對應時在 PR 階段就失敗，不會等到發版的 release job；verification：`actionlint` 除了 main 上既有的 `deploy-pages.yml` SC2336 之外沒有錯誤，並以 `git diff` 確認兩個事件的 `paths` 都列出 `.github/lkai.json`。
 - [x] 3.5 [after: 2.1] 依 spec「Model configuration is validated before any request」新增的 Scenario「Fallback identical to the primary pair stops the review」：`.github/scripts/resolve-lkai-config.sh` 在 fallback 供應商等於主要供應商、且查表得到的模型等於主要模型時，以 `::error::` 指出那個組合並以退出碼 1 結束、stdout 為空；`resolve-lkai-config.test.mjs` 新增「組合相同時失敗」與「供應商相同但模型不同時成功」「模型名稱相同但供應商不同時成功」的測試，第一個加上該 Scenario 的標註；verification：`node --test .github/scripts/resolve-lkai-config.test.mjs` 與 `LKAI_TEST_BASH=/bin/bash` 版本通過、`shellcheck -x` 通過、`bash .github/scripts/resolve-lkai-config.sh .github/lkai.json review` 仍印出 `fallback_model=gpt-6.2-astra`。
 - [x] 3.6 [after: 3.1] 依 design Risks 的估算，`.github/workflows/pr-ai-review.yml` 的 job `timeout-minutes` 由 60 調為 90，旁邊註解說明是為了容納主要供應商逾時後改用 fallback 的最長耗時；verification：`actionlint` 除了 main 上既有的 `deploy-pages.yml` SC2336 之外沒有錯誤，`git diff` 確認只改了這個值與註解。
+- [x] 3.7 [after: 2.1] 補償 2.1（PR #56 的 Codex 審查指出）：`.github/scripts/resolve-lkai-config.sh` 檢查 `default` 是否為物件時用了 `.default // {}`，把明確寫成 `null` 或 `false` 的 `default` 當成沒寫，導致 `review` 自己寫齊欄位時解析成功、發版解析 `default` 時才失敗；改以 `has("default")` 區分「沒有 `default` 鍵」（照舊允許）與「有 `default` 鍵但不是物件」（以 `::error::` 失敗、退出碼 1、stdout 為空），讀取欄位的寫法維持以 `default` 為底再套上用途的欄位；`resolve-lkai-config.test.mjs` 新增 `default` 為 `null`、`false` 時解析 `review` 也失敗的測試，並保留「沒有 `default` 時用途自己寫齊也可以」的既有測試；verification：`node --test .github/scripts/resolve-lkai-config.test.mjs` 與 `LKAI_TEST_BASH=/bin/bash` 版本通過、`shellcheck -x` 通過、`bash .github/scripts/resolve-lkai-config.sh .github/lkai.json review` 仍印出 `fallback_model=gpt-6.2-astra`。
 
 ## 4. 文件
 
@@ -22,7 +23,7 @@
 
 ## 5. 驗收
 
-- [ ] 5.1 [after: 1.1, 3.3, 3.4, 3.5, 3.6, 4.1] PR 驗收：PR #56 的 PR AI Review 實際改用 Codex 完成審查。Anthropic 額度已恢復，PR 一開始的 run 不會走到 fallback，所以推一個暫時的 commit 讓主要模型失敗：把 `.github/lkai.json` 的 `review.model` 暫時改成不存在的 `claude-opus-5-5-fallback-test`，並在 `fallback.models` 加上它對應 `gpt-6.2-astra`；verification：這個 commit 觸發的 PR AI Review log 有「主要供應商失敗，改用 fallback（codex / gpt-6.2-astra）」的 warning，發布的 review 標題是 `codex / gpt-6.2-astra`；確認後推一個 commit 把 `.github/lkai.json` 還原（`git diff` 確認和暫時 commit 之前相同），還原後的 run 由 Anthropic 完成、其餘檢查通過或略過；把兩個 run id、標題與 warning 記在下方變更紀錄。若 Codex 端點被擋或模型不可用，仍要還原 `.github/lkai.json`，記錄 lkai 的錯誤訊息並回報，不標記完成。
+- [ ] 5.1 [after: 1.1, 3.3, 3.4, 3.5, 3.6, 3.7, 4.1] PR 驗收：PR #56 的 PR AI Review 實際改用 Codex 完成審查。Anthropic 額度已恢復，PR 一開始的 run 不會走到 fallback，所以推一個暫時的 commit 讓主要模型失敗：把 `.github/lkai.json` 的 `review.model` 暫時改成不存在的 `claude-opus-5-5-fallback-test`，並在 `fallback.models` 加上它對應 `gpt-6.2-astra`；verification：這個 commit 觸發的 PR AI Review log 有「主要供應商失敗，改用 fallback（codex / gpt-6.2-astra）」的 warning，發布的 review 標題是 `codex / gpt-6.2-astra`；確認後推一個 commit 把 `.github/lkai.json` 還原（`git diff` 確認和暫時 commit 之前相同），還原後的 run 由 Anthropic 完成、其餘檢查通過或略過；把兩個 run id、標題與 warning 記在下方變更紀錄。若 Codex 端點被擋或模型不可用，仍要還原 `.github/lkai.json`，記錄 lkai 的錯誤訊息並回報，不標記完成。
 
 ## 變更紀錄
 
@@ -42,3 +43,5 @@
 - 已執行的驗證（2026-12-05，3.5、3.6）：
   - 3.5：`node --test .github/scripts/resolve-lkai-config.test.mjs` 與 `LKAI_TEST_BASH=/bin/bash` 版本各 65 個測試通過；`shellcheck -x` 通過；`bash .github/scripts/resolve-lkai-config.sh .github/lkai.json review` 仍印出 `fallback_model=gpt-6.2-astra`；組合相同的設定以退出碼 1 失敗並指出 `anthropic / claude-opus-5-5`。`setup-lkai` 檔頭的設定規則註解同步加上這一條。兩層 node 測試共 240 個通過。
   - 3.6：`pr-ai-review.yml` 的 `timeout-minutes` 由 60 改為 90，註解說明估算；`actionlint` 只剩 main 上既有的 `deploy-pages.yml` SC2336。
+- 2026-12-05 ingest（5.1 暫時 commit 的 Codex 審查）：暫時 commit ade9435 觸發的 PR AI Review（run 47524313160）改用 `codex / gpt-6.2-astra` 完成審查，提出三項意見：🔴「合併前須還原刻意失敗的審查模型」已由還原 commit 7742cd7 處理；🔴「不要把個人 Codex 登入憑證交給 PR 可修改的程式碼」屬於 design「在公開 repo 使用 Codex access token（使用者已接受風險）」已接受的風險，交由使用者決定；🟡「`default` 為 `null` 或 `false` 時被當成沒寫」是 2.1 的缺陷，新增補償任務 3.7，5.1 改為等 3.7 完成後以最後一次 run 驗收。
+- 已執行的驗證（2026-12-05，3.7）：修改前的 script 對 `"default": null`、`"default": false`（`review` 自己寫齊欄位）以退出碼 0 解析成功，修改後以退出碼 1 失敗並說明 default 必須是物件；`node --test .github/scripts/resolve-lkai-config.test.mjs` 與 `LKAI_TEST_BASH=/bin/bash` 版本各 67 個測試通過；`shellcheck -x` 通過；repo 設定的 `review`、`default` 仍分別解析出 `gpt-6.2-astra`、`gpt-6.2-sol`；兩層 node 測試共 242 個通過。根目錄 README 與 design 中「GitHub runner 呼叫 Codex 會不會被擋還沒驗證」的敘述，依 run 47524313160 的結果更新。

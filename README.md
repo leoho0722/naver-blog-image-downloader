@@ -180,7 +180,7 @@ pnpm dev      # 開發伺服器 http://localhost:5173
   ```
 
 - **在公開 repo 使用的風險**：
-  - LKAIKit 的說明寫明 Codex access token 只建議用在私有 repo 的 CI，而這個 repo 是公開的。OpenAI 可能修改或封鎖這個用法，被封鎖時 fallback 會失敗，結果等同沒有 fallback；從 GitHub 的 runner 呼叫會不會被擋，目前還沒有驗證。這是 2026-12-05 決定接受的風險。
+  - LKAIKit 的說明寫明 Codex access token 只建議用在私有 repo 的 CI，而這個 repo 是公開的。OpenAI 可能修改或封鎖這個用法，被封鎖時 fallback 會失敗，結果等同沒有 fallback；2026-12-05 已在 GitHub 的 runner 實測可以改用 Codex 完成審查（PR #56），但之後仍可能被封鎖。這是 2026-12-05 決定接受的風險。
   - 這個 token 代表 repo 擁有者的 ChatGPT 帳號登入，權限比 API 金鑰大。它只傳給呼叫 `lkai` 的步驟，fork 的 PR 拿不到這個 secret，GitHub 也會在 log 中遮蔽它的值；但和 Anthropic 金鑰一樣，同 repo 的 PR（只有具寫入權限的協作者能開）可以修改審查 script 取得它。
   - CI 與擁有者自己使用 Codex 共用 ChatGPT 方案的額度，額度用完時 fallback 會失敗。
 

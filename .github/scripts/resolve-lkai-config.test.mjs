@@ -409,6 +409,17 @@ describe('resolve-lkai-config.sh 檢查主要供應商與模型', () => {
 
     assertFailed(runWithConfig(config, 'review'), 'default');
   });
+
+  // default 寫成 null 或 false 時，即使用途自己寫齊 provider 與 model 也要失敗。
+  // 不能因為 jq 的 // 會把 null、false 換成 {} 就放行，否則要等發版解析 default 時才會失敗。
+  for (const [label, value] of [['null', null], ['false', false]]) {
+    it(`default 是 ${label} 時失敗，即使用途自己寫齊 provider 與 model`, () => {
+      const config = baseConfig();
+      config.default = value;
+
+      assertFailed(runWithConfig(config, 'review'), 'default', '物件');
+    });
+  }
 });
 
 describe('resolve-lkai-config.sh 檢查用途名稱與設定檔', () => {

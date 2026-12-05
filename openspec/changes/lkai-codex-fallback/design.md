@@ -23,7 +23,7 @@ LKAIKit 0.2.0（tag `0.2.0` → `5bc42f337464aa304591243e0042692635a02e8a`）新
 **Non-Goals:**
 
 - 不自動更新 token，也不在到期前提醒：lkai 不讀 refresh token；到期後 fallback 以退出碼 64 失敗，行為等同沒有 fallback。需要時另開 change 做到期提醒。
-- 不改用 self-hosted runner：LKAIKit README 寫明從 GitHub-hosted runner 呼叫 Codex 端點會不會被擋還沒有驗證，這次以 PR 驗收確認，被擋時再評估。
+- 不改用 self-hosted runner：LKAIKit README 寫明從 GitHub-hosted runner 呼叫 Codex 端點會不會被擋還沒有驗證，這次以 PR 驗收確認，被擋時再評估（2026-12-05 PR #56 的 run 47524313160 已確認沒有被擋）。
 - 不以 OpenAI API 金鑰（`--provider openai`）當 fallback：使用者 2026-12-05 選擇照原需求使用 Codex。
 - 不鏈接第三個供應商，fallback 只有一層。
 - 不改變審查結果的判定規則：只改變「一個請求何時算失敗」，段落失敗、彙整失敗的後續處理照舊。
@@ -123,7 +123,7 @@ fallback 放在 `lkai-helpers.sh` 的 `run_lkai`，PR AI Review 與 Release Note
 - [token 最多約 10 天到期] -> lkai 到期前 5 分鐘起以退出碼 64 拒絕，log 寫出到期時間；README 寫明更新方式；到期期間 PR AI Review 審查不完整、Release Notes 改用 commit 記錄。
 - [主要供應商逾時才改用 fallback 時，單一請求最長耗時加倍] -> 段落 300 秒、彙整 300 秒、Release Notes 180 秒各變成兩倍（依 lkai 的 `--timeout` 推算的上限）；額度用完時主要供應商約 0.3 秒就回錯誤（run 47488707396 實測），實際只多一次 fallback 的時間。Release job 的 `timeout-minutes: 30` 足以容納 Release Notes 的 6 分鐘上限。PR AI Review 每批最多同時送 3 段，最長耗時從每批 5 分鐘變成 10 分鐘，彙整請求同樣從 5 分鐘變成 10 分鐘：12 段約為 4 批 × 10 分鐘 + 彙整 10 分鐘 = 50 分鐘，再加上建置 lkai 與收集、規劃、發布的時間（估算，依 `--timeout` 推算，沒有實測；以實際 run 的步驟耗時確認），會逼近原本 job 的 `timeout-minutes: 60`，被取消時連已取得的結果都發不出去。因此調為 90（依同樣的估算，約可容納 21 段）；超過 6 段時本來就會提醒拆小 PR。
 - [CI 與使用者自己的 Codex 共用 ChatGPT 方案額度] -> 額度用完時 lkai 回報額度錯誤（退出碼 1），fallback 失敗。
-- [`gpt-6.2-astra`、`gpt-6.2-sol` 是否在使用者方案中可用尚未驗證] -> PR 驗收時以實際審查確認；不可用時服務回報錯誤，只需修改對應表。
+- [`gpt-6.2-astra`、`gpt-6.2-sol` 是否在使用者方案中可用尚未驗證] -> PR 驗收時以實際審查確認；不可用時服務回報錯誤，只需修改對應表。2026-12-05 run 47524313160 已確認 `gpt-6.2-astra` 可用；`gpt-6.2-sol` 只用在 Release Notes，要等之後發版、而且 Anthropic 失敗時才會實際呼叫，目前仍未驗證。
 
 ## Migration Plan
 

@@ -141,6 +141,7 @@ require_model_name() {
 
 # read_profile_field <欄位名稱>：讀出指定用途（以 default 為底再套上用途自己的欄位）的欄位，
 # 以 JSON 文字印到 stdout（欄位不存在時是 null）
+# 這裡的 // {} 只會在設定檔沒有 default 時生效：main 已先檢查過，default 不是沒有，就是物件（null、false 在 main 就會失敗）
 read_profile_field() {
   jq -r --arg p "$profile" --arg f "$1" '((.default // {}) + .[$p])[$f] | tojson' "$config" 2>/dev/null
 }
@@ -202,8 +203,10 @@ main() {
   if ! jq -e --arg p "$profile" 'has($p)' "$config" >/dev/null 2>&1; then
     fail ".github/lkai.json 沒有名為「${profile}」的設定"
   fi
-  if ! jq -e --arg p "$profile" '(.[$p] | type) == "object" and ((.default // {}) | type) == "object"' "$config" >/dev/null 2>&1; then
-    fail ".github/lkai.json 的「${profile}」設定與 default 設定都必須是物件（{ ... }）"
+  # 用途與 default 都必須是物件。沒有 default 這個鍵時允許；有寫 default 時，值一定要是物件。
+  # 不能用 (.default // {})：jq 的 // 會把 null、false 也換成 {}，讓錯誤的 default 被放行，等到發版解析 default 時才會失敗。
+  if ! jq -e --arg p "$profile" '(.[$p] | type) == "object" and ((has("default") | not) or (.default | type) == "object")' "$config" >/dev/null 2>&1; then
+    fail ".github/lkai.json 的「${profile}」設定與 default 設定都必須是物件（{ ... }）；不需要 default 時請整段刪除 default 這個鍵，不要寫成 null 或 false"
   fi
 
   # 主要供應商與模型
