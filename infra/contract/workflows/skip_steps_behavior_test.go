@@ -32,7 +32,10 @@ import (
 //     在 GitHub 上會失敗或算出不同的數字，在這個臨時 repo 裡也一樣，測試才抓得到；
 //   - 步驟 env 的值由測試直接給定 (${{ }} 運算式只有 GitHub 會展開)，而且 env 的鍵必須和 workflow 步驟宣告的剛好相同，
 //     之後有人替步驟新增環境變數時，測試會立刻失敗，不會拿缺值的環境變數跑過；
-//   - 以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行腳本檔。
+//   - 以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行腳本檔；
+//   - 逾時與卡住的處理 (見 runCommand)：git 與 bash 都自成一個行程群組，逾時 (scriptTimeout) 時殺掉整個群組，不只殺掉直接啟動的那一個，
+//     並限制等待輸出管線的時間 (pipeCloseDelay)，所以子行程留在背景佔住輸出管線時，測試不會一直等到它自己結束。
+//     這兩件事的平台相依部分與對應的測試在 process_group_unix_test.go (非 unix 的版本在 process_group_other_test.go)。
 //
 // 斷言的對象是 GitHub 會解析的 workflow 命令 (::warning::、::notice::，帶參數的 ::warning 參數:: 也算)、填進去的值 (版號、tag、路徑、commit 數)、行數與順序、結束碼，
 // 不比對整句措辭，所以句子改寫不會讓測試失敗。唯一的例外是 commit 數：略過說明的「沒有變更」與「有變更」兩個分支沒有其他標記可以分辨，
@@ -46,8 +49,11 @@ import (
 const (
 	// skipStepsJob 是兩個略過步驟所在的 job 名稱。
 	skipStepsJob = "build"
-	// scriptTimeout 是單一個 git 指令或一次步驟腳本最久可以執行的時間，超過就終止並視為失敗，避免測試卡住。
+	// scriptTimeout 是單一個 git 指令或一次步驟腳本最久可以執行的時間，超過就連同它的子行程一起終止並視為失敗，避免測試卡住。
 	scriptTimeout = 60 * time.Second
+	// pipeCloseDelay 是 git 指令或步驟腳本已經結束 (或已被終止) 之後，最久再等多久讓輸出管線關閉；超過就強制關閉管線並視為失敗。
+	// 正常結束時管線會立刻關閉，用不到這段時間；只有子行程留在背景佔住輸出管線時才會等到它，所以不需要很長。
+	pipeCloseDelay = 5 * time.Second
 	// commandKey 是 GitHub 解析 workflow 命令的標記：一行輸出 (去掉行首空白之後) 以它開頭，runner 就會嘗試把這一行當成 workflow 命令，
 	// 標準輸出與標準錯誤都一樣。
 	commandKey = "::"
@@ -130,6 +136,72 @@ func isolatedEnv(root, home string) []string {
 		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"LC_ALL=C",
 		"GIT_CEILING_DIRECTORIES=" + filepath.Dir(root),
+	}
+}
+
+// commandLimits 是執行一個外部指令時的兩個時間上限。
+type commandLimits struct {
+	// Timeout 是指令最久可以執行的時間，超過就連同它的子行程 (整個行程群組) 一起終止，視為失敗。
+	Timeout time.Duration
+	// PipeDelay 是指令結束 (或被終止) 之後，最久再等多久讓輸出管線關閉，超過就強制關閉管線，視為失敗。
+	// 子行程繼承了標準輸出又一直不結束時，沒有這個上限的話，讀取輸出的動作會一直等下去 (Timeout 管不到：指令本身已經結束了)。
+	PipeDelay time.Duration
+}
+
+// defaultCommandLimits 是 git 與步驟腳本使用的時間上限。
+var defaultCommandLimits = commandLimits{Timeout: scriptTimeout, PipeDelay: pipeCloseDelay}
+
+// commandOutput 是一個外部指令正常跑完 (沒有逾時，也沒有卡在輸出管線上) 的結果。
+type commandOutput struct {
+	// ExitCode 是指令結束時的結束碼；被訊號終止時是 -1。
+	ExitCode int
+	// Stdout 是指令寫到標準輸出的全文。
+	Stdout string
+	// Stderr 是指令寫到標準錯誤的全文。
+	Stderr string
+}
+
+// runCommand 在 dir 目錄以 env 當環境變數執行 name，收集標準輸出與標準錯誤，並把整個過程限制在 limits 的時間上限內。
+// git 與步驟腳本都透過它執行，所以測試不會因為腳本或子行程卡住而一直等下去：
+//   - 指令自成一個行程群組 (見 isolateProcessGroup)：逾時 (超過 limits.Timeout) 時殺掉整個群組，不只殺掉直接啟動的 bash 或 git。
+//     只殺它一個的話，它啟動的子行程 (例如 sleep) 仍然活著而且佔住輸出管線，讀取輸出的動作會一直等到子行程自己結束；
+//   - 設定 WaitDelay：指令已經結束，卻有子行程留在背景佔住輸出管線時，等 limits.PipeDelay 之後強制關閉管線並回傳，不會一直卡住。
+//
+// 指令以非 0 結束碼結束不算錯誤，結果放在 ExitCode。回傳的 error 不是 nil 時，commandOutput 是已經收到的部分輸出，原因有三種：
+//   - 逾時 (error 包住 context.DeadlineExceeded)，整個行程群組已被終止；
+//   - 指令已經結束，但它留在背景的子行程一直佔住輸出管線 (error 包住 exec.ErrWaitDelay)，管線已被強制關閉，殘留的行程群組也已被終止；
+//   - 指令無法啟動 (例如找不到執行檔)。
+func runCommand(parent context.Context, limits commandLimits, dir string, env []string, name string, args ...string) (commandOutput, error) {
+	ctx, cancel := context.WithTimeout(parent, limits.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	isolateProcessGroup(cmd)
+	cmd.WaitDelay = limits.PipeDelay
+
+	err := cmd.Run()
+	output := commandOutput{Stdout: stdout.String(), Stderr: stderr.String()}
+
+	var exitError *exec.ExitError
+	switch {
+	case err == nil:
+		return output, nil
+	case errors.Is(err, exec.ErrWaitDelay):
+		// 這個判斷必須排在逾時之前：指令自己結束之後才逾時 (等管線的時候 context 到期) 並沒有被終止過，真正的問題是子行程佔住管線。
+		// 管線被強制關閉只是讓這裡不再等，留在背景的子行程還活著，所以一併終止整個群組，不留下殘留的行程。
+		killProcessGroup(cmd)
+		return output, fmt.Errorf("指令已經結束，但它留在背景的子行程一直佔住輸出管線，等了 %s 仍然沒有放手，已強制關閉管線並終止殘留的行程群組：%w", limits.PipeDelay, err)
+	case ctx.Err() != nil:
+		return output, fmt.Errorf("指令超過 %s 仍然沒有結束，已連同它的子行程 (整個行程群組) 一起終止：%w", limits.Timeout, ctx.Err())
+	case errors.As(err, &exitError):
+		output.ExitCode = exitError.ExitCode()
+		return output, nil
+	default:
+		return output, fmt.Errorf("無法執行 %s：%w", name, err)
 	}
 }
 
@@ -219,22 +291,19 @@ func newRepoFixture(t *testing.T, tools scriptTools) *repoFixture {
 	return f
 }
 
-// git 在 dir 目錄執行一個 git 指令 (帶 gitBaseArgs 與隔離的環境)，回傳去掉前後空白的標準輸出；指令失敗時讓測試立刻失敗。
+// git 在 dir 目錄執行一個 git 指令 (帶 gitBaseArgs 與隔離的環境)，回傳去掉前後空白的標準輸出；
+// 指令失敗 (結束碼不是 0、逾時或卡在輸出管線上，見 runCommand) 時讓測試立刻失敗。
 // dir 一律是這組 repo 的臨時目錄，絕不是真正的 repo。
 func (f *repoFixture) git(dir string, args ...string) string {
 	f.t.Helper()
-	ctx, cancel := context.WithTimeout(f.t.Context(), scriptTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, f.tools.git, slices.Concat(gitBaseArgs, args)...)
-	cmd.Dir = dir
-	cmd.Env = f.env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		f.t.Fatalf("在 %s 執行 git %s 失敗：%v\n標準輸出：%s\n標準錯誤：%s", dir, strings.Join(args, " "), err, stdout.String(), stderr.String())
+	output, err := runCommand(f.t.Context(), defaultCommandLimits, dir, f.env, f.tools.git, slices.Concat(gitBaseArgs, args)...)
+	if err != nil {
+		f.t.Fatalf("在 %s 執行 git %s 失敗：%v\n標準輸出：%s\n標準錯誤：%s", dir, strings.Join(args, " "), err, output.Stdout, output.Stderr)
 	}
-	return strings.TrimSpace(stdout.String())
+	if output.ExitCode != 0 {
+		f.t.Fatalf("在 %s 執行 git %s 失敗：結束碼 %d\n標準輸出：%s\n標準錯誤：%s", dir, strings.Join(args, " "), output.ExitCode, output.Stdout, output.Stderr)
+	}
+	return strings.TrimSpace(output.Stdout)
 }
 
 // writeFile 在「遠端」repo 寫出一個檔案 (需要的子目錄一併建立)，path 以 / 分隔、從 repo 根目錄起算。
@@ -292,7 +361,7 @@ func (f *repoFixture) cloneAt(revision string) {
 // run 在 clone 裡執行步驟的 run 腳本：env 是測試給定的步驟環境變數，鍵必須和 workflow 步驟宣告的 env 剛好相同；
 // 腳本寫成檔案 (放在 clone 之外，不會變成 repo 的內容)，以 bash --noprofile --norc -eo pipefail 執行，
 // 和 GitHub 對 shell: bash 的作法相同。回傳結束碼與輸出；步驟不是 run 步驟 (沒有腳本，空腳本會「成功」而且沒有輸出，讓測試空轉)、
-// 或 bash 無法啟動時，讓測試立刻失敗。
+// bash 無法啟動、腳本逾時，或腳本結束後留下的子行程一直佔住輸出管線 (見 runCommand) 時，讓測試立刻失敗。
 func (f *repoFixture) run(step stepView, env map[string]string) scriptResult {
 	f.t.Helper()
 	if step.Run == "" {
@@ -306,32 +375,16 @@ func (f *repoFixture) run(step stepView, env map[string]string) scriptResult {
 	if err := os.WriteFile(scriptPath, []byte(step.Run), 0o600); err != nil {
 		f.t.Fatalf("寫出步驟腳本失敗：%v", err)
 	}
-	ctx, cancel := context.WithTimeout(f.t.Context(), scriptTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, f.tools.bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
-	cmd.Dir = f.clone
-	cmd.Env = slices.Clone(f.env)
+	// scriptEnv 是這次執行腳本的完整環境變數：基本環境加上步驟自己的 env
+	scriptEnv := slices.Clone(f.env)
 	for _, name := range slices.Sorted(maps.Keys(env)) {
-		cmd.Env = append(cmd.Env, name+"="+env[name])
+		scriptEnv = append(scriptEnv, name+"="+env[name])
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	result := scriptResult{}
-	err := cmd.Run()
-	var exitError *exec.ExitError
-	switch {
-	case err == nil:
-		// 結束碼 0
-	case errors.As(err, &exitError):
-		result.ExitCode = exitError.ExitCode()
-	default:
-		f.t.Fatalf("無法執行 %s 來跑步驟 %q：%v", f.tools.bash, step.Name, err)
+	output, err := runCommand(f.t.Context(), defaultCommandLimits, f.clone, scriptEnv, f.tools.bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+	if err != nil {
+		f.t.Fatalf("執行 %s 來跑步驟 %q 失敗：%v\n標準輸出：%s\n標準錯誤：%s", f.tools.bash, step.Name, err, output.Stdout, output.Stderr)
 	}
-	result.Stdout = splitLines(stdout.String())
-	result.Stderr = stderr.String()
-	return result
+	return scriptResult{ExitCode: output.ExitCode, Stdout: splitLines(output.Stdout), Stderr: output.Stderr}
 }
 
 // loadSkipStep 從 Backend CD 的 reusable workflow 的 build job，依名稱取出一個略過步驟，找不到時讓測試立刻失敗；

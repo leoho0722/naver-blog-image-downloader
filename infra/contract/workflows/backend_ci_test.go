@@ -34,6 +34,10 @@ const backendCIDockerfile = "apps/backend/Dockerfile"
 // backendCIBuildDirectory 是 image job 的建置目錄 (docker build 的最後一個參數)，以 repo 根目錄起算。
 const backendCIBuildDirectory = "apps/backend"
 
+// backendCISharedPackage 是 Backend CI 模板檢查 job 在 infra/contract 執行 go test 的唯一套件，也就是共用模板的一致性檢查 (shared 子套件)；
+// 其他子套件由 Infra CI、Platform CI 與各自的 CI 負責。
+const backendCISharedPackage = "./shared"
+
 // backendCISetupUVActionPrefix 是安裝 uv 的 action (astral-sh/setup-uv) 在步驟 uses 的開頭，含 @ 才不會誤認名稱只是前綴相同的其他 action。
 const backendCISetupUVActionPrefix = "astral-sh/setup-uv@"
 
@@ -230,7 +234,8 @@ func TestBackendCITriggerPaths(t *testing.T) {
 // TestBackendCITemplateChecksJob 確認 Backend CI 的模板檢查 job：
 // 只有 contents: read 權限、checkout 不保存憑證、沒有 environment 與 secret；
 // 以鎖定版本的 cfn-lint 檢查 photo-resources 模板 (而且只檢查它)，
-// 並在 infra/contract 目錄執行 go test 的 ./shared 子套件，Go 版本取自 infra/contract/go.mod。
+// 並在 infra/contract 目錄執行 go test，指令逐字等於 go test -race ./shared
+// (不能多加 -run、-short、-count 等選項，也不能多列或少列套件；共用的比對規則見 goTestCommandProblem)，Go 版本取自 infra/contract/go.mod。
 func TestBackendCITemplateChecksJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	job := mustJob(t, workflow, backendCITemplatesJob)
@@ -312,14 +317,10 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	if len(testCommands) != 1 {
 		t.Fatalf("模板檢查 job 必須剛好有一個 go test 指令，實際有 %d 個", len(testCommands))
 	}
-	if !slices.Contains(testCommands[0], "./shared") {
-		t.Errorf("go test 必須測試 ./shared 子套件，實際的指令是 %q", testCommands[0])
-	}
-	for _, token := range testCommands[0] {
-		if token == "./..." || strings.HasPrefix(token, "./aiparser") || strings.HasPrefix(token, "./account") || strings.HasPrefix(token, "./workflows") || strings.HasPrefix(token, "./platform") {
-			t.Errorf("Backend CI 的 go test 只能測試 ./shared，不能含 %s (其他子套件由 Infra CI、Platform CI 與各自的 CI 檢查)", token)
-		}
-	}
+	// 指令必須逐字等於 go test -race ./shared，所以也不會含其他子套件 (./...、./aiparser、./account、./workflows、./platform)：
+	// 那些子套件由 Infra CI、Platform CI 與各自的 CI 檢查；多加 -run、-short、-count 等選項，
+	// 也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
+	requireExactGoTestCommand(t, testCommands[0], backendCISharedPackage)
 	if setupGo.Index >= testStep.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, testStep.Index+1)
 	}

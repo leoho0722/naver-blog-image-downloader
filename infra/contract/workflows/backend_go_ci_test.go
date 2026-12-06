@@ -149,7 +149,9 @@ func TestBackendGoCIWorkflowPermissions(t *testing.T) {
 }
 
 // TestBackendGoCIAIParserContractJob 確認剛好有一個 job 在 infra/contract 執行 go test -race ./aiparser，
-// 這個 job 的權限只有 contents: read、checkout 不保存憑證、Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前。
+// 這個 job 的權限只有 contents: read、checkout 不保存憑證、Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前；
+// 找出這個 job 靠的是指令裡有 ./aiparser，指令本身必須逐字等於 go test -race ./aiparser
+// (不能多加 -run、-short、-count 等選項，也不能多列或少列套件；共用的比對規則見 goTestCommandProblem)。
 func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	names, steps := backendGoCIJobSteps(t, workflow)
@@ -218,19 +220,9 @@ func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	if len(testCommands) != 1 {
 		t.Fatalf("job %s 必須剛好有一個 go test 指令，實際有 %d 個", jobName, len(testCommands))
 	}
-	command := testCommands[0]
-	if !slices.Contains(command, "-race") {
-		t.Errorf("go test 必須加上 -race，實際的指令是 %q", command)
-	}
-	var packages []string
-	for _, token := range command {
-		if strings.HasPrefix(token, "./") {
-			packages = append(packages, token)
-		}
-	}
-	if !slices.Equal(packages, []string{backendGoCIAIParserPackage}) {
-		t.Errorf("go test 必須剛好測試 %s，實際是 %q", backendGoCIAIParserPackage, packages)
-	}
+	// 指令必須逐字等於 go test -race ./aiparser：多加 -run、-short、-count 等選項，或多列、少列套件，
+	// 都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
+	requireExactGoTestCommand(t, testCommands[0], backendGoCIAIParserPackage)
 }
 
 // TestBackendGoCINoTemplateLint 確認 Backend Go CI 沒有對全部模板執行 cfn-lint，全部模板的檢查已移到 Infra CI。

@@ -22,7 +22,10 @@ type PublicEntryFinding struct {
 //   - 清單逐項走訪；其他的內建函式 (例如參數的 Ref) 與純文字，用 view 依這個環境化簡成文字後收進來。
 //
 // 這樣就算把公開的值藏在 Fn::If 目前沒被選中的分支，也逃不過檢查。
-// Fn::If 的運算元不是剛好 3 個，或化簡失敗 (不支援的內建函式) 時回傳錯誤，不會默默略過。
+// 下列情況都回傳錯誤，不會默默略過，因為這時候無法確認有沒有公開入口：
+//   - Fn::If 的運算元不是剛好 3 個。
+//   - 化簡失敗 (不支援的內建函式)。
+//   - 化簡後不是文字也不是文字清單，例如寫成 Fn::ImportValue：實際的值由另一個 stack 決定，這份模板看不到，不能當成沒有公開入口。
 func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
 	if node == nil {
 		return nil, nil
@@ -56,14 +59,19 @@ func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("化簡第 %d 行的值失敗：%w", node.Line, err)
 	}
-	// 化簡成 mapping 這類不是文字的結果 (例如 Fn::ImportValue) 不可能是公開入口的字面值，略過。
-	values, _ := AsStringList(rendered)
+	// 化簡後必須是文字 (或文字清單) 才能判斷是不是公開入口。
+	// 變成 mapping 這類不是文字的結果 (例如 Fn::ImportValue) 代表真正的值在別處，無法確認，所以回報錯誤而不是略過。
+	values, isText := AsStringList(rendered)
+	if !isText {
+		return nil, fmt.Errorf("第 %d 行的值化簡後不是文字 (例如由 Fn::ImportValue 從其他 stack 取得)，無法確認是不是公開入口", node.Line)
+	}
 	return values, nil
 }
 
 // propertyLiterals 收集資源的某個屬性 (例如 Principal、RouteKey) 可能出現的全部字面值，做法見 literalValues。
-// 資源沒有 Properties 或沒有這個屬性時回傳空的結果；Properties 不是一般的 mapping (例如整段包在內建函式裡) 時回傳錯誤，
-// 因為這樣就無法確認裡面有沒有公開入口。
+// 資源沒有 Properties 或沒有這個屬性時回傳空的結果 (確定沒有)；
+// Properties 不是一般的 mapping (例如整段包在內建函式裡)，或屬性的值化簡後不是文字 (例如寫成 Fn::ImportValue) 時回傳錯誤，
+// 因為這樣就無法確認裡面有沒有公開入口；錯誤訊息會附上資源名稱與屬性名稱。
 func propertyLiterals(view *EnvironmentView, logicalID string, resource Resource, property string) ([]string, error) {
 	if resource.Properties == nil {
 		return nil, nil
@@ -90,6 +98,8 @@ func propertyLiterals(view *EnvironmentView, logicalID string, resource Resource
 // Principal 與 RouteKey 不是只看「目前這個環境」化簡後的值：屬性寫成 Fn::If 時，每個分支 (含巢狀的 Fn::If) 的字面值都一起判斷，
 // 任何一個分支是公開入口就算違規，所以不能把公開入口藏在另一個環境或另一種開關才會選中的分支裡。
 // view 用來化簡參數的 Ref 等內建函式；化簡失敗時回傳錯誤。
+// Principal 或 RouteKey 化簡後不是文字 (例如寫成 Fn::ImportValue，實際的值由另一個 stack 決定) 時也回傳錯誤：
+// 這時候無法確認有沒有公開入口，不會當成沒有公開入口而通過。
 func FindPublicEntryPoints(view *EnvironmentView, resources map[string]Resource) ([]PublicEntryFinding, error) {
 	var findings []PublicEntryFinding
 	for _, logicalID := range slices.Sorted(maps.Keys(resources)) {

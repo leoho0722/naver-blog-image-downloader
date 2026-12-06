@@ -510,6 +510,29 @@ func flagValues(command []string, flag string) (values []string, found bool) {
 	return values, true
 }
 
+// goTestCommandProblem 檢查 CI 在 infra/contract 執行的 go test 指令 (token 切片，含開頭的 go 與 test) 是否逐字等於 go test -race <pkg>；
+// 符合時回傳空字串，不符合時回傳白話的說明 (含實際的指令)。
+// 一定要逐字比對，不能只確認有 -race：多加 -run、-short、-count 之類的選項，或多列、少列套件，
+// 都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功，看起來有檢查、其實什麼都沒檢查。
+// 選項的順序不同也不接受，這樣各 CI 的寫法才會一致。
+func goTestCommandProblem(command []string, pkg string) string {
+	// want 是預期的完整指令
+	want := []string{"go", "test", "-race", pkg}
+	if slices.Equal(command, want) {
+		return ""
+	}
+	return fmt.Sprintf("go test 指令必須逐字等於 %q，實際是 %q：多加 -run、-short、-count 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功", strings.Join(want, " "), strings.Join(command, " "))
+}
+
+// requireExactGoTestCommand 確認 CI 的 go test 指令 (token 切片，含開頭的 go 與 test) 逐字等於 go test -race <pkg>，
+// 不符合時讓測試失敗並顯示 goTestCommandProblem 的說明。Backend CI、Backend Go CI、Platform CI 與 Infra CI 共用這個檢查。
+func requireExactGoTestCommand(t *testing.T, command []string, pkg string) {
+	t.Helper()
+	if problem := goTestCommandProblem(command, pkg); problem != "" {
+		t.Error(problem)
+	}
+}
+
 // allowedDockerCommands 是持有 OIDC 權限 (id-token: write) 的 deploy job 唯一允許的 docker 指令。
 // 每一項是 docker 後面必須接的詞 (從子指令開始)：載入 build job 建好的映像 (load)、確認映像存在 (image inspect，
 // 不含 image 的其他子指令)、改標籤 (tag)、推送到 ECR (push)，另外 docker login 若有出現也允許。
@@ -1426,5 +1449,67 @@ func TestGitHubGlobMatches(t *testing.T) {
 	}
 	if anyGlobMatches([]string{"a/*", "b/**"}, "c/d") {
 		t.Errorf("anyGlobMatches 在沒有任何樣式符合時應回傳 false")
+	}
+}
+
+// goTestCommandCase 是 TestGoTestCommandProblem 的一組說明、workflow 裡的 run 內容、預期的套件與預期結果。
+type goTestCommandCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// run 是 workflow 步驟的 run 內容，裡面必須剛好有一個 go test 指令；測試會用 findCommands 切出指令，和各 CI 的看守測試取得指令的方式相同。
+	run string
+	// pkg 是預期的套件，也就是傳給 goTestCommandProblem 的第二個參數。
+	pkg string
+	// wantAccepted 是預期指令是否被接受 (逐字等於 go test -race <pkg>)。
+	wantAccepted bool
+}
+
+// TestGoTestCommandProblem 確認 go test 指令的逐字比對：
+// 只有 go test -race <預期的套件> 被接受；
+// 多加 -run=^$ (一個測試都不執行)、-short、-count=1、-v，把 -run 的值寫成分開的 token，多列一個套件，
+// 少了 -race，套件與預期不同，沒有套件，選項順序不同，一律拒絕。
+// 拒絕時的說明必須含實際的指令，失敗訊息才看得出是哪一個。
+func TestGoTestCommandProblem(t *testing.T) {
+	cases := []goTestCommandCase{
+		// 接受的寫法
+		{"平台的子套件", "go test -race ./platform", "./platform", true},
+		{"共用模板的子套件", "go test -race ./shared", "./shared", true},
+		{"AI 解析器的子套件", "go test -race ./aiparser", "./aiparser", true},
+		{"整個模組", "go test -race ./...", "./...", true},
+		{"行尾反斜線接續的寫法，切出來的指令相同", "go test -race \\\n  ./platform", "./platform", true},
+		// 加上其他選項
+		{"加上 -run=^$：一個測試都不執行", "go test -race -run=^$ ./platform", "./platform", false},
+		{"-run 的值寫成分開的 token", "go test -race -run '^$' ./platform", "./platform", false},
+		{"加上 -short：略過耗時的測試", "go test -race -short ./platform", "./platform", false},
+		{"加上 -count=1：改變快取行為", "go test -race -count=1 ./platform", "./platform", false},
+		{"加上 -v", "go test -race -v ./platform", "./platform", false},
+		// 套件不對
+		{"多列一個套件", "go test -race ./platform ./shared", "./platform", false},
+		{"套件與預期不同", "go test -race ./shared", "./platform", false},
+		{"預期整個模組卻只測一個子套件", "go test -race ./platform", "./...", false},
+		{"預期子套件卻測整個模組", "go test -race ./...", "./platform", false},
+		{"沒有套件", "go test -race", "./platform", false},
+		// 少了 -race 或順序不同
+		{"少了 -race", "go test ./platform", "./platform", false},
+		{"選項與套件的順序不同", "go test ./platform -race", "./platform", false},
+	}
+	for _, c := range cases {
+		commands := findCommands(c.run, "go", "test")
+		if len(commands) != 1 {
+			t.Errorf("案例「%s」：run %q 必須剛好有一個 go test 指令，實際有 %d 個", c.name, c.run, len(commands))
+			continue
+		}
+		problem := goTestCommandProblem(commands[0], c.pkg)
+		if accepted := problem == ""; accepted != c.wantAccepted {
+			t.Errorf("案例「%s」：run %q 對套件 %s 預期被接受是 %v，實際的說明是 %q", c.name, c.run, c.pkg, c.wantAccepted, problem)
+			continue
+		}
+		// 拒絕時的說明必須含實際的指令與預期的指令，看失敗訊息就知道差在哪裡
+		if !c.wantAccepted {
+			actual := strings.Join(commands[0], " ")
+			if want := "go test -race " + c.pkg; !strings.Contains(problem, actual) || !strings.Contains(problem, want) {
+				t.Errorf("案例「%s」：拒絕的說明必須同時含實際的指令 %q 與預期的指令 %q，實際的說明是 %q", c.name, actual, want, problem)
+			}
+		}
 	}
 }

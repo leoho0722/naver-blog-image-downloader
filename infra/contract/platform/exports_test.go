@@ -103,11 +103,40 @@ func importedNames(t *testing.T, templatePath string, tpl *contract.Template) ma
 	return imported
 }
 
+// exportNameConflict 是兩份模板 export 了同一個名稱的一筆衝突。
+type exportNameConflict struct {
+	// Name 是重複的 export 名稱 (接在 ${Environment}- 後面的部分)。
+	Name string
+	// FirstOutput 是第一份模板裡 export 這個名稱的輸出名稱。
+	FirstOutput string
+	// SecondOutput 是第二份模板裡 export 這個名稱的輸出名稱。
+	SecondOutput string
+}
+
+// conflictingExportNames 比對兩份匯出集合 (由 exportedNames 產生)，回傳兩邊都 export 的名稱，依名稱排序，
+// 並記下每一邊是哪個輸出 export 它。只要名稱一樣就算衝突，不管兩邊的輸出名稱是否相同；沒有衝突時結果是空的。
+func conflictingExportNames(first, second map[string]string) []exportNameConflict {
+	var conflicts []exportNameConflict
+	for _, name := range slices.Sorted(maps.Keys(first)) {
+		secondOutput, shared := second[name]
+		if !shared {
+			continue
+		}
+		conflicts = append(conflicts, exportNameConflict{
+			Name:         name,
+			FirstOutput:  first[name],
+			SecondOutput: secondOutput,
+		})
+	}
+	return conflicts
+}
+
 // TestAPIGatewayImportsMatchExportedNames 確認 API Gateway 匯入的函式 ARN，另一邊真的有人 export：
 // API Gateway 模板匯入的每個名稱，扣掉 AI 解析器模板輸出的名稱 (Go 函式 ARN，由 infra/contract/aiparser 檢查它與 AI 解析器模板的對應) 之後，
 // 都必須是 photo-resources 模板輸出的 export 名稱 (兩邊都寫成 !Sub "${Environment}-<名稱>")，
 // 而且 photo-resources 輸出的 PythonFunctionArn 確實被 API Gateway 匯入 (Python 路由不會因為少了匯入而默默消失)。
 // AI 解析器模板輸出的名稱是從模板的 Outputs 讀出來的，不寫死名稱。
+// 另外也會檢查 photo-resources 與 AI 解析器兩個提供方的匯出名稱不重複：同一個名稱不能被兩邊同時 export。
 //
 // 為什麼需要這個對照：photo-resources 屬於後端發版線，API Gateway 屬於平台發版線，
 // 兩條線的 CI 各自只檢查自己的模板，只改其中一邊的 export 或匯入名稱時，兩邊的 CI 都會通過，
@@ -122,6 +151,12 @@ func TestAPIGatewayImportsMatchExportedNames(t *testing.T) {
 	imported := importedNames(t, APIGatewayTemplate, apiGateway)
 	photoExports := exportedNames(t, PhotoResourcesTemplate, photoResources)
 	aiParserExports := exportedNames(t, AIParserTemplate, aiParser)
+
+	// 兩份模板不能 export 同一個名稱：同一個帳號與區域裡，同一個 export 名稱只能有一個，否則後部署的 stack 會失敗。
+	for _, conflict := range conflictingExportNames(photoExports, aiParserExports) {
+		t.Errorf("%s 的輸出 %s 與 %s 的輸出 %s 都 export 了 %s%s：同一個帳號與區域的 export 名稱必須唯一，後部署的 stack 會失敗",
+			PhotoResourcesTemplate, conflict.FirstOutput, AIParserTemplate, conflict.SecondOutput, environmentExportPrefix, conflict.Name)
+	}
 
 	// 沒有任何匯入代表檢查沒有對象，不能因此默默通過。
 	if len(imported) == 0 {
@@ -158,5 +193,59 @@ func TestAPIGatewayImportsMatchExportedNames(t *testing.T) {
 			t.Errorf("%s 輸出 %s 的 export 名稱是 %s%s，但 %s 沒有匯入它：API Gateway 的 Python 路由不會指向 Python 函式",
 				PhotoResourcesTemplate, pythonArnOutput, environmentExportPrefix, exportName, APIGatewayTemplate)
 		}
+	}
+}
+
+// TestConflictingExportNames 以已知樣本確認 conflictingExportNames：沒有交集、有一個交集、有多個交集 (依名稱排序)，
+// 以及其中一邊完全沒有 export 的情況，結果都要符合預期。
+func TestConflictingExportNames(t *testing.T) {
+	tests := []struct {
+		// name 是子測試的名稱，失敗時用來分辨是哪一個樣本。
+		name string
+		// first 是第一份模板的匯出集合 (名稱對輸出名稱)。
+		first map[string]string
+		// second 是第二份模板的匯出集合 (名稱對輸出名稱)。
+		second map[string]string
+		// want 是預期的衝突結果，沒有衝突時為 nil。
+		want []exportNameConflict
+	}{
+		{
+			name:   "沒有交集",
+			first:  map[string]string{"PhotoTableName": "PhotoTable", "PythonFunctionArn": "PythonFunctionArn"},
+			second: map[string]string{"ParserFunctionArn": "ParserFunction", "ParserQueueUrl": "ParserQueue"},
+			want:   nil,
+		},
+		{
+			name:   "有一個交集",
+			first:  map[string]string{"PhotoTableName": "PhotoTable", "PythonFunctionArn": "PythonFunctionArn"},
+			second: map[string]string{"PythonFunctionArn": "ParserPythonArn", "ParserQueueUrl": "ParserQueue"},
+			want: []exportNameConflict{
+				{Name: "PythonFunctionArn", FirstOutput: "PythonFunctionArn", SecondOutput: "ParserPythonArn"},
+			},
+		},
+		{
+			name:   "有多個交集，依名稱排序",
+			first:  map[string]string{"Zeta": "ZetaFirst", "Alpha": "AlphaFirst", "Mid": "MidFirst", "Only": "OnlyFirst"},
+			second: map[string]string{"Mid": "MidSecond", "Zeta": "ZetaSecond", "Alpha": "AlphaSecond"},
+			want: []exportNameConflict{
+				{Name: "Alpha", FirstOutput: "AlphaFirst", SecondOutput: "AlphaSecond"},
+				{Name: "Mid", FirstOutput: "MidFirst", SecondOutput: "MidSecond"},
+				{Name: "Zeta", FirstOutput: "ZetaFirst", SecondOutput: "ZetaSecond"},
+			},
+		},
+		{
+			name:   "其中一邊完全沒有 export",
+			first:  map[string]string{},
+			second: map[string]string{"ParserFunctionArn": "ParserFunction"},
+			want:   nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := conflictingExportNames(tt.first, tt.second)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("衝突結果是 %+v，預期是 %+v", got, tt.want)
+			}
+		})
 	}
 }

@@ -78,13 +78,11 @@ Resources:
       RouteKey: !If [DormantEnabled, "POST /x", "POST /y"]
 `
 
-// TestPublicEntryDetectorFindsKnownPatterns 確認偵測函式本身有效：
-// Function URL、Principal 為 * 的權限與 ANY 路由都抓得到，指定服務的權限與 POST 路由不會誤報；
-// 帶不成立條件的 Function URL 只有「不論條件」的掃描找得到，「實際會建立」的掃描不會列出它；
-// Principal 或 RouteKey 寫成 Fn::If 時 (含巢狀)，公開入口藏在目前沒被選中的分支也抓得到，兩個分支都安全的不會誤報。
-// photo-resources 與 API Gateway 兩份模板的公開入口檢查共用 FindPublicEntryPoints，所以這個自我檢查只在根套件做一次。
-func TestPublicEntryDetectorFindsKnownPatterns(t *testing.T) {
-	path := writeTempFile(t, "sample.yaml", publicEntrySample)
+// newPublicEntryView 把一小份模板文字 (不含任何參數) 載入後，建出一個沒有給任何參數值的 EnvironmentView，
+// 讓公開入口偵測的自我檢查可以直接餵樣本進去；任何一步失敗都讓測試立刻失敗。
+func newPublicEntryView(t *testing.T, content string) *EnvironmentView {
+	t.Helper()
+	path := writeTempFile(t, "sample.yaml", content)
 	tpl, err := LoadTemplate(path)
 	if err != nil {
 		t.Fatalf("載入自我檢查用的模板失敗：%v", err)
@@ -97,7 +95,7 @@ func TestPublicEntryDetectorFindsKnownPatterns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("篩選自我檢查用模板的資源失敗：%v", err)
 	}
-	view := &EnvironmentView{
+	return &EnvironmentView{
 		Name:       "自我檢查用的模板",
 		Template:   tpl,
 		Given:      map[string]string{},
@@ -105,6 +103,15 @@ func TestPublicEntryDetectorFindsKnownPatterns(t *testing.T) {
 		Conditions: conditions,
 		Active:     active,
 	}
+}
+
+// TestPublicEntryDetectorFindsKnownPatterns 確認偵測函式本身有效：
+// Function URL、Principal 為 * 的權限與 ANY 路由都抓得到，指定服務的權限與 POST 路由不會誤報；
+// 帶不成立條件的 Function URL 只有「不論條件」的掃描找得到，「實際會建立」的掃描不會列出它；
+// Principal 或 RouteKey 寫成 Fn::If 時 (含巢狀)，公開入口藏在目前沒被選中的分支也抓得到，兩個分支都安全的不會誤報。
+// photo-resources 與 API Gateway 兩份模板的公開入口檢查共用 FindPublicEntryPoints，所以這個自我檢查只在根套件做一次。
+func TestPublicEntryDetectorFindsKnownPatterns(t *testing.T) {
+	view := newPublicEntryView(t, publicEntrySample)
 
 	logicalIDs := func(findings []PublicEntryFinding) []string {
 		ids := make([]string, 0, len(findings))
@@ -131,4 +138,127 @@ func TestPublicEntryDetectorFindsKnownPatterns(t *testing.T) {
 		t.Fatalf("掃描全部宣告的資源失敗：%v", err)
 	}
 	requireIDs("全部宣告的資源裡的公開入口", logicalIDs(declaredFindings), []string{"AnyRoute", "DormantUrl", "HiddenAnyRoute", "HiddenNestedPrincipalPermission", "HiddenPrincipalPermission", "PublicPermission", "PublicUrl"})
+}
+
+// publicEntryUnresolvedHeader 是「無法確認」自我檢查用模板的開頭 (資源段落接在它後面，縮排兩格)：
+// 一個永遠不成立的條件 DormantEnabled，讓 Fn::If 可以一個分支寫文字、另一個分支寫 Fn::ImportValue。
+const publicEntryUnresolvedHeader = `AWSTemplateFormatVersion: "2010-09-09"
+Conditions:
+  DormantEnabled: !Equals ["yes", "no"]
+Resources:
+`
+
+// TestPublicEntryDetectorRejectsUnresolvedValues 確認 Principal 或 RouteKey 化簡後不是文字時，偵測函式回報錯誤而不是略過：
+// 值寫成 Fn::ImportValue (簡寫或長格式) 時，真正的值由另一個 stack 決定，這份模板看不到，無法確認有沒有公開入口，
+// 所以不能當成沒有公開入口而通過；Fn::If 其中一個分支是 Fn::ImportValue 時 (不論條件選哪一邊) 也一樣。
+// 錯誤訊息必須指出是哪個資源的哪個屬性，並說明原因。
+func TestPublicEntryDetectorRejectsUnresolvedValues(t *testing.T) {
+	cases := []struct {
+		// name 是這個樣本的說明，也是子測試的名稱。
+		name string
+		// resources 是接在 publicEntryUnresolvedHeader 後面的資源段落。
+		resources string
+		// wantLogicalID 是預期錯誤訊息要指出的資源邏輯名稱。
+		wantLogicalID string
+		// wantProperty 是預期錯誤訊息要指出的屬性名稱。
+		wantProperty string
+	}{
+		{
+			name: "Principal 寫成簡寫 !ImportValue",
+			resources: `  ImportedPrincipalPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !ImportValue some-export
+`,
+			wantLogicalID: "ImportedPrincipalPermission",
+			wantProperty:  "Principal",
+		},
+		{
+			name: "Principal 寫成長格式 Fn::ImportValue",
+			resources: `  LongFormPrincipalPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal:
+        Fn::ImportValue: some-export
+`,
+			wantLogicalID: "LongFormPrincipalPermission",
+			wantProperty:  "Principal",
+		},
+		{
+			name: "RouteKey 寫成簡寫 !ImportValue",
+			resources: `  ImportedRouteKeyRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: !ImportValue some-export
+`,
+			wantLogicalID: "ImportedRouteKeyRoute",
+			wantProperty:  "RouteKey",
+		},
+		{
+			name: "Principal 的 Fn::If 其中一個分支 (條件不成立時選中的那邊) 是 !ImportValue",
+			resources: `  IfPrincipalPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !If [DormantEnabled, apigateway.amazonaws.com, !ImportValue some-export]
+`,
+			wantLogicalID: "IfPrincipalPermission",
+			wantProperty:  "Principal",
+		},
+		{
+			name: "RouteKey 的 Fn::If 其中一個分支 (條件成立時選中的那邊，目前沒被選中) 是 !ImportValue",
+			resources: `  IfRouteKeyRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: !If [DormantEnabled, !ImportValue some-export, "POST /x"]
+`,
+			wantLogicalID: "IfRouteKeyRoute",
+			wantProperty:  "RouteKey",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			view := newPublicEntryView(t, publicEntryUnresolvedHeader+tc.resources)
+			findings, err := FindPublicEntryPoints(view, view.Template.Resources)
+			requireErrorContains(t, err, "資源 "+tc.wantLogicalID+" 的 "+tc.wantProperty, "化簡後不是文字", "無法確認是不是公開入口")
+			if len(findings) != 0 {
+				t.Errorf("無法確認時不該同時回傳公開入口清單，實際是：%s", DescribeValue(findings))
+			}
+		})
+	}
+}
+
+// TestPublicEntryDetectorIgnoresImportValueInOtherProperties 確認只有 Principal 與 RouteKey 化簡後不是文字才會回報錯誤：
+// 其他屬性 (例如 FunctionName、SourceArn、Target) 寫成 Fn::ImportValue 是正常的寫法 (API Gateway 模板就是這樣匯入函式的 ARN)，
+// 只要 Principal 與 RouteKey 是文字、不是公開入口，就不能回報錯誤或公開入口。
+func TestPublicEntryDetectorIgnoresImportValueInOtherProperties(t *testing.T) {
+	resources := `  ImportedFunctionPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !ImportValue some-export
+      Principal: apigateway.amazonaws.com
+      SourceArn: !ImportValue another-export
+  ImportedTargetRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: POST /something
+      Target: !ImportValue some-export
+`
+	view := newPublicEntryView(t, publicEntryUnresolvedHeader+resources)
+	findings, err := FindPublicEntryPoints(view, view.Template.Resources)
+	if err != nil {
+		t.Fatalf("其他屬性寫成 Fn::ImportValue 不該回報錯誤：%v", err)
+	}
+	if len(findings) != 0 {
+		t.Errorf("Principal 與 RouteKey 都不是公開入口，不該有任何發現，實際是：%s", DescribeValue(findings))
+	}
 }

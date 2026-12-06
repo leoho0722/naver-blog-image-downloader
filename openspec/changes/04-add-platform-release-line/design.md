@@ -24,7 +24,7 @@
 **Non-Goals:**
 
 - 不搬照片 bucket（下一個階段「照片 bucket 拆出」）。
-- 不抽出三條線共用的發版流程、不把共用部署 workflow 改名（CI/CD 對齊第二批）。
+- 不抽出三條線共用的發版流程（CI/CD 對齊第二批）。共用部署 workflow 改名原本也在這裡，已由決策「共用部署 workflow 改名為 deploy-component.yml」提前處理。
 - 不統一 cfn-lint 的版號來源（`01-align-backend-ci` 的 Non-Goals 已排給第二批）。
 - 不改 API Gateway 的資源、路由、CORS 或節流；不改帳戶基礎 stack 與 AWS 上的角色。
 - 不抽出三個模板子套件共用的測試輔助套件（見決策「API Gateway 的一致性檢查拆成 platform 子套件」）。
@@ -136,6 +136,20 @@ Python、Go、Web 都不升版：這次沒有改到會部署的程式。合併�
 - Backend Go CD：`backend-go-v1.0.1` 已存在而略過，`apps/backend-go` 會顯示有變更（只有測試檔與 README，不會部署）。
 - Platform CD：`platform-v1.0.0` 不存在，第一次部署 `prod-api-gateway`，預期沒有變更，成功後建立 tag 與 Release。
 
+### PR #78 第二次 AI 審查的修正
+
+PR #78 第二次推送（commit `fccf081`）的 LKAIKit Review 結論是「有建議修正的問題」，列出 6 項；使用者決定修第 2 到第 6 項，第 1 項維持後續事項。這些修正讓既有的檢查更嚴格，不改變 spec 描述的部署行為。
+
+- 範圍內：
+  - 公開入口偵測：`Principal`、`RouteKey` 化簡後不是文字（例如寫成 `Fn::ImportValue`，實際值由另一個 stack 決定）時，回報「無法確認」的錯誤，不再當成沒有公開入口。原本的略過是從 `shared`、`platform` 原樣搬到根套件的既有寫法。
+  - `platform` 的匯出名稱對照：先確認 photo-resources 與 ai-parser 的匯出名稱沒有交集（同一個帳號與區域的 export 名稱必須唯一），再檢查匯入。比對邏輯抽成不依賴模板的函式，以已知樣本測試。
+  - 四個 CI（Backend CI、Backend Go CI、Platform CI、Infra CI）對 `infra/contract` 執行 `go test` 的看守：改成共用一個檢查，要求指令逐字等於 `go test -race <套件>`。原本只確認有 `-race` 並略過其他選項，`go test -race -run=^$ ./platform` 這種一個測試都不執行的指令也會通過；四處是同一種寫法，所以一起改在共用的檢查。
+  - 行為測試的腳本執行：逾時時終止整個行程群組並設定 `WaitDelay`，背景子行程佔住輸出管線時測試也會在限定時間內結束。
+  - `apps/backend/CLAUDE.md` 的版號規則：要 bump 的是「模板或正式參數檔」（和兩條 CD 的 `skip_notice_paths` 一致）；只改測試參數檔時以 Deploy Test 套用到測試環境，不必 bump 正式版號。
+- 範圍外：
+  - 第 1 項，Platform CD 不等 Go 端 `apps/backend-go/infra_contract_test.go` 的 API Gateway 路由檢查：要跨 Go 模組調整 Platform CI，屬於設計變更，維持後續事項。
+  - 🟢 可選的 `backend_cd_test.go` 映像輸入計數測試（改成實際執行 `Validate inputs` 腳本）。
+
 ## Implementation Contract
 
 **行為（合併後）**
@@ -186,7 +200,11 @@ Python、Go、Web 都不升版：這次沒有改到會部署的程式。合併�
   - 「AI 費用的緊急關閉」：長期關閉的步驟改成 bump `infra/platform/VERSION`，由 Platform CD 部署；若一併移除 Python 的 `AI_IMAGE_HOSTS`（在 `infra/photo-resources.yaml`），另外 bump 後端版號。
   - 「發版檢查清單」：合併前的版號項目分成後端與平台兩條，CI 清單加上 Platform CI；合併後加上 Platform CD 與 `platform-v` tag，「兩個正式 stack」「兩個 CD」「兩個呼叫端」改成實際的數量，拿掉「`prod-photo-resources` 成功而 `prod-api-gateway` 失敗時重跑同一個 run」。
   - export 表、workflow 一覽、一致性檢查表，以及「較新版號的 CD run 若被取消」那一項：提到 Platform CD、新的 warning 與誤報的判斷方式（先看 main 最新 commit 的 CI 與等待中的 CD run），並保留「合併 bump 版號的 PR 之後確認 tag」的手動檢查。
-  - `apps/backend/CLAUDE.md`：「共用模板或其參數檔有變動要 bump `pyproject.toml`」只剩 photo-resources；API Gateway 的變更改 bump `infra/platform/VERSION`；新增或調整路由要改兩個檔案、bump 兩個版號，並照上面的順序分成兩個 PR。
+  - `apps/backend/CLAUDE.md`：「共用模板或其參數檔有變動要 bump `pyproject.toml`」只剩 photo-resources；API Gateway 的變更改 bump `infra/platform/VERSION`；新增或調整路由要改兩個檔案、bump 兩個版號，並照上面的順序分成兩個 PR。要 bump 的是模板或正式參數檔，只改測試參數檔時以 Deploy Test 套用，不必 bump（見決策「PR #78 第二次 AI 審查的修正」）。
+- 一致性檢查與看守測試的補強（見決策「PR #78 第二次 AI 審查的修正」）：
+  - 根套件的公開入口偵測：`Principal`、`RouteKey` 化簡後不是文字時回傳錯誤。
+  - `platform` 的匯出名稱對照：photo-resources 與 ai-parser 的匯出名稱有交集時失敗，列出名稱與兩邊的輸出名稱。
+  - `infra/contract/workflows`：四個 CI 的 `go test` 看守共用一個「指令逐字等於 `go test -race <套件>`」的檢查；行為測試的腳本逾時時終止整個行程群組，並以 `WaitDelay` 限制等待輸出管線的時間。
 
 **失敗模式**
 
@@ -243,4 +261,4 @@ Python、Go、Web 都不升版：這次沒有改到會部署的程式。合併�
 - 照片 bucket 拆出時：`platform` 會需要 S3 的刪除政策分類。分類表已在這個 change 搬到根套件（任務 2.4），屆時只改根套件那一份。
 - 照片 bucket 拆出時：`photo-storage` 進平台線之後，stack 層級仍是單向（`photo-storage` 在最底層，兩個函式 stack 匯入它，API Gateway 再匯入函式），但發版線層級的平台會同時在兩條函式線的上游與下游。這次「三條線互不等待」成立，是因為平台只在下游；屆時 Platform CD 的一個 run 會依序更新兩個 stack，中間可能隔著別條線的部署，bucket export 的搬移也會同時動到三個子套件各自寫的名稱，要在那個 change 重新設計部署順序。
 - CI/CD 對齊第二批：跨線的看守規則（concurrency group 互不相同、區域相同、tag 前綴互不為開頭、每個正式 stack 只屬於一條線）改成對一張發版線表逐對檢查，加入 Web 時不必再寫一份；共用部署 workflow 的測試從 `backend_cd_test.go` 搬出（workflow 已在這個 change 改名為 `deploy-component.yml`，測試檔還沒搬）。
-- Platform CD 的部署關卡不含 Go 端 `apps/backend-go/infra_contract_test.go` 對 API Gateway 模板（AI 路由與呼叫權限路徑）的檢查：它只在 Backend Go CI 執行，main 上 Backend Go CI 失敗不會擋下平台部署。PR 階段兩邊都會執行，拆線前 Backend CD 也沒有等它，所以不是回歸（PR #78 的 AI 審查提出）；之後若要擋，再評估把這項檢查搬進 `infra/contract/platform` 或讓 Platform CD 等 Backend Go CI。
+- Platform CD 的部署關卡不含 Go 端 `apps/backend-go/infra_contract_test.go` 對 API Gateway 模板（AI 路由與呼叫權限路徑）的檢查：它只在 Backend Go CI 執行，main 上 Backend Go CI 失敗不會擋下平台部署。PR 階段兩邊都會執行，拆線前 Backend CD 也沒有等它，所以不是回歸（PR #78 的 AI 審查提出，第二次審查再次提出，使用者決定維持後續事項）；之後若要擋，再評估把這項檢查搬進 `infra/contract/platform` 或讓 Platform CD 等 Backend Go CI。

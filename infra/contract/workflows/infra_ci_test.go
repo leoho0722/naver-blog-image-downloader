@@ -27,6 +27,10 @@ const (
 	infraCIContractDirectory = "infra/contract"
 	// infraCIContractGoMod 是 infra/contract 的 go.mod，setup-go 的 Go 版本以它為準。
 	infraCIContractGoMod = "infra/contract/go.mod"
+	// infraCIContractPackage 是 Infra CI 的 go test 必須執行的套件，不多也不少：
+	// "./..." 涵蓋 infra/contract 整個模組 (根套件、shared、aiparser、account 與 workflows 子套件)，
+	// 之後新增子套件也會自動被執行，不會因為漏列而沒有任何 CI 檢查它。
+	infraCIContractPackage = "./..."
 )
 
 // infraCIRequiredPaths 是 Infra CI 的 push 與 pull_request 觸發路徑都必須包含的樣式：infra/ 與 workflow 檔的任何變更都要檢查。
@@ -49,11 +53,6 @@ var infraCIKnownTemplates = []string{
 	"infra/platform/api-gateway.yaml",
 	"infra/photo-resources.yaml",
 }
-
-// infraCIContractPackages 是 Infra CI 的 go test 必須執行的套件，不多也不少：
-// "./..." 涵蓋 infra/contract 整個模組 (根套件、shared、aiparser、account 與 workflows 子套件)，
-// 之後新增子套件也會自動被執行，不會因為漏列而沒有任何 CI 檢查它。
-var infraCIContractPackages = []string{"./..."}
 
 // infraCIReadOnly 是只有讀取權限的設定，workflow 層級與 job 層級的 permissions 都只能是這一組。
 var infraCIReadOnly = map[string]string{"contents": "read"}
@@ -417,8 +416,9 @@ func TestInfraCIActionlintJob(t *testing.T) {
 	}
 }
 
-// TestInfraCIContractTestsJob 確認 Infra CI 在 infra/contract 以 -race 執行 go test，測試的套件正好是 ./... (整個模組，
-// 包含根套件與 shared、aiparser、account、workflows 所有子套件)，Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前。
+// TestInfraCIContractTestsJob 確認 Infra CI 在 infra/contract 以 -race 執行 go test，指令逐字等於 go test -race ./... (整個模組，
+// 包含根套件與 shared、aiparser、account、workflows 所有子套件；不能多加其他選項，共用的比對規則見 goTestCommandProblem)，
+// Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前。
 func TestInfraCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	testJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "go", "test")
@@ -454,21 +454,10 @@ func TestInfraCIContractTestsJob(t *testing.T) {
 	if len(testCommands) != 1 {
 		t.Fatalf("job %s 必須剛好有一個 go test 指令，實際有 %d 個", job.Name, len(testCommands))
 	}
-	command := testCommands[0]
-	if !slices.Contains(command, "-race") {
-		t.Errorf("go test 必須加上 -race，實際的指令是 %q", command)
-	}
-	// go test 的參數除了選項 (以 - 開頭) 之外都是套件；這個 job 只用沒有值的選項 (-race)，所以不會把選項的值誤當成套件
-	var packages []string
-	for _, token := range command[2:] {
-		if !strings.HasPrefix(token, "-") {
-			packages = append(packages, token)
-		}
-	}
-	// 必須剛好是 ./...：逐一列出套件 (例如 . ./account ./workflows) 會在新增或漏列子套件時，讓部分子套件沒有任何 CI 重跑
-	if !slices.Equal(packages, infraCIContractPackages) {
-		t.Errorf("go test 必須剛好測試 %q (整個 infra/contract 模組)，實際是 %q", infraCIContractPackages, packages)
-	}
+	// 指令必須逐字等於 go test -race ./...：
+	// 套件必須剛好是 ./...，逐一列出套件 (例如 . ./account ./workflows) 會在新增或漏列子套件時，讓部分子套件沒有任何 CI 重跑；
+	// 多加 -run、-short、-count 等選項也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
+	requireExactGoTestCommand(t, testCommands[0], infraCIContractPackage)
 }
 
 // TestInfraCIContractFormatAndVet 確認 Infra CI 執行 go test 的 job 也在 infra/contract 檢查格式與靜態寫法：

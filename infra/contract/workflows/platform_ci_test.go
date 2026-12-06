@@ -280,7 +280,8 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
 // TestPlatformCIContractTestsJob 確認剛好一個 job (contract-tests) 在 infra/contract 以 -race 執行 go test，而且只測 ./platform：
 // 安裝 Go 在測試之前；Go 版本取自 infra/contract/go.mod，快取依據是 infra/contract/go.sum；
-// 工作目錄是 infra/contract；只有一個 go test 指令，帶 -race，測試的套件剛好是 ./platform。
+// 工作目錄是 infra/contract；只有一個 go test 指令，而且逐字等於 go test -race ./platform
+// (不能多加 -run、-short、-count 等選項，也不能多列或少列套件；共用的比對規則見 goTestCommandProblem)。
 func TestPlatformCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, platformCIFile)
 	names, steps := platformCIJobSteps(t, workflow)
@@ -319,20 +320,9 @@ func TestPlatformCIContractTestsJob(t *testing.T) {
 	if len(testCommands) != 1 {
 		t.Fatalf("job %s 必須剛好有一個 go test 指令，實際有 %d 個", platformCIContractTestsJob, len(testCommands))
 	}
-	command := testCommands[0]
-	if !slices.Contains(command, "-race") {
-		t.Errorf("go test 必須加上 -race，實際的指令是 %q", command)
-	}
-	// go test 的參數除了選項 (以 - 開頭) 之外都是套件；這裡唯一的選項 -race 沒有值，不會把選項的值誤當成套件
-	var packages []string
-	for _, token := range command[2:] {
-		if !strings.HasPrefix(token, "-") {
-			packages = append(packages, token)
-		}
-	}
-	if !slices.Equal(packages, []string{platformCIContractPackage}) {
-		t.Errorf("go test 必須剛好測試 %s，實際是 %q", platformCIContractPackage, packages)
-	}
+	// 指令必須逐字等於 go test -race ./platform：多加 -run、-short、-count 等選項，或多列、少列套件，
+	// 都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
+	requireExactGoTestCommand(t, testCommands[0], platformCIContractPackage)
 }
 
 // TestPlatformCIConcurrency 確認 workflow 層級的 concurrency 比照 Backend Go CI：
