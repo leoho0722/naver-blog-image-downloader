@@ -163,6 +163,19 @@ PR #78 第三次推送（commit `bcd9c2e`）的 LKAIKit Review 確認上一輪 4
   - 第 1 項（Platform CD 不等 Go 端的 API Gateway 路由檢查）：審查仍標為未解決，使用者先前決定維持後續事項。
   - 公開入口偵測那則意見：任務 2.5 已修正（化簡後不是文字時回報錯誤），審查這一輪沒有重新判斷所以仍標為未解決，不另外處理。
 
+### PR #78 第四次 AI 審查的修正
+
+PR #78 第四次推送（commit `cc43f15`）的 LKAIKit Review 確認上一輪 5 項已修正，但審查本身沒有完成（第 2 段的回答被截斷，PR AI Review 的 check 失敗）；已完成的部分與被截斷的原始回答共提出 5 項建議修正，使用者決定修第 1、2、4、5 項，第 3 項留在後續事項。
+
+- 範圍內：
+  - 文件：`infra/README.md`「部署成功但功能壞掉」的回復程序，bump 要從目前已發布的版號（該發版線最新的 tag）往上，並確認新版號的 tag 還不存在；只 revert 再把 revert 後的版號加一，可能得到已發布過的版號（例如有問題的 commit 把 `1.0.0` 升成 `1.0.1`，revert 後回到 `1.0.0`，再加一又是 `1.0.1`），CD 會因 tag 已存在而略過，正式環境仍是有問題的版本。
+  - 文件：Platform CD 部署失敗後的重試（design 的 Migration Plan 與 `infra/README.md` 的 Platform CD 說明）分成兩種：暫時性的失敗在原本的 run 選「Re-run failed jobs」（重跑使用原本的 commit 與 workflow 檔）；需要新 commit 的修正，若只動到 Platform CI 觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`），合併不會觸發 Platform CI，也就不會有 Platform CD，這時在同一個 PR bump `infra/platform/VERSION`（在觸發路徑內），合併後由新的 Platform CI 觸發 Platform CD 部署修正後的 commit。
+  - `platform` 的匯出名稱對照：修正任務 2.7 過嚴的地方。帶 `Condition` 的輸出只有在名稱被 API Gateway 匯入時才回報問題；沒有被匯入的帶條件輸出（例如只給測試工具用的 export）不擋平台發版，但仍參與兩個提供方的名稱重複檢查。
+  - 行為測試的腳本執行：stdout 與 stderr 各自有容量上限，超過時停止指令並讓測試以「輸出超過上限」失敗，不拿被截斷的內容做斷言。
+- 範圍外：
+  - 第 3 項，只改提供方（photo-resources 或 ai-parser）的 export 時，Backend CD 與 Backend Go CD 不等 `platform` 的名稱衝突檢查：和第 1 項同樣是「一條線的 CD 不等別條線的檢查」，要調整 CI 的組成，屬於設計變更，記在後續事項。
+  - 第 1 項（Platform CD 不等 Go 端的 API Gateway 路由檢查）與公開入口偵測那則意見，處理方式同第三次審查。
+
 ## Implementation Contract
 
 **行為（合併後）**
@@ -221,6 +234,10 @@ PR #78 第三次推送（commit `bcd9c2e`）的 LKAIKit Review 確認上一輪 4
 - 第三次 AI 審查的補強（見決策「PR #78 第三次 AI 審查的修正」）：
   - `platform` 的匯出名稱對照：被匯出的輸出帶 `Condition` 時回報問題。
   - 行為測試的腳本執行：任何結束方式都在回傳前終止這次指令的行程群組；Linux 上殭屍行程視為已終止。
+- 第四次 AI 審查的補強（見決策「PR #78 第四次 AI 審查的修正」）：
+  - `platform` 的匯出名稱對照：帶 `Condition` 的輸出只有被 API Gateway 匯入時才回報。
+  - 行為測試的腳本執行：stdout 與 stderr 各自有容量上限，超過時停止指令並回報錯誤。
+  - `infra/README.md` 的回復程序從已發布的版號往上 bump；Platform CD 部署失敗後的重試分成重跑原 run 與新 commit 兩種，只動觸發路徑以外的檔案時要一併 bump 平台版號。
   - 三份後端 README 的發版流程與 `infra/README.md` 的平台部署說明限定正式參數檔；長期關閉 AI 的步驟補上同一個 PR 要更新的一致性檢查。
 
 **失敗模式**
@@ -267,7 +284,7 @@ PR #78 第三次推送（commit `bcd9c2e`）的 LKAIKit Review 確認上一輪 4
 2. （可選，由使用者以有權限的 profile 執行）合併前對 `prod-api-gateway` 做一次漂移偵測（`aws cloudformation detect-stack-drift` 後以 `describe-stack-resource-drifts` 查看），當作交接的基準：空的變更集只證明模板沒變，不證明 stack 之外沒有人改過。
 3. 合併：Platform CI 通過後 Platform CD 第一次執行，部署 `prod-api-gateway`（預期沒有變更）並建立 `platform-v1.0.0`；Backend CD、Backend Go CD 略過。
 4. 回復方式：
-   - Platform CD 的部署失敗：CloudFormation 會自動回滾，正式 API 維持原狀；修正後以新的 commit 重新觸發（版號仍是 `1.0.0`，tag 不存在就會再部署）。
+   - Platform CD 的部署失敗：CloudFormation 會自動回滾，正式 API 維持原狀。暫時性的失敗在原本的 run 選「Re-run failed jobs」（重跑使用原本的 commit 與 workflow 檔）。需要新 commit 的修正：修正若動到 Platform CI 的觸發路徑（例如模板或正式參數檔），合併後就會重新觸發，版號仍是 `1.0.0`、tag 不存在就會再部署；若只動到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`），合併不會觸發 Platform CI，要在同一個 PR bump `infra/platform/VERSION`（例如改成 `1.0.1`），合併後由新的 Platform CI 觸發 Platform CD 部署修正後的 commit。
    - 要退回由 Backend CD 部署 API Gateway：revert 這個 PR，並由使用者一併刪除 `platform-v1.0.0` 的 tag 與 Release（否則日後重新合併時 Platform CD 會因 tag 已存在而略過，第一次接手部署的驗收不會發生，tag 也指向被 revert 的 commit）；不刪的話，重新合併時把版號改成 `1.0.1`。revert 後模板回到 `infra/api-gateway.yaml`，內容、stack 名稱與參數檔都沒有變。
    - revert 只在還沒有後續平台發版時適用：之後再 revert，API Gateway 會交回 Backend CD，但 Python 的版號已經發布，Backend CD 只會略過，不會部署。那時改以平台線往前修正，或依 `infra/README.md` 的平台緊急回復處理。
 
@@ -279,3 +296,4 @@ PR #78 第三次推送（commit `bcd9c2e`）的 LKAIKit Review 確認上一輪 4
 - 照片 bucket 拆出時：`photo-storage` 進平台線之後，stack 層級仍是單向（`photo-storage` 在最底層，兩個函式 stack 匯入它，API Gateway 再匯入函式），但發版線層級的平台會同時在兩條函式線的上游與下游。這次「三條線互不等待」成立，是因為平台只在下游；屆時 Platform CD 的一個 run 會依序更新兩個 stack，中間可能隔著別條線的部署，bucket export 的搬移也會同時動到三個子套件各自寫的名稱，要在那個 change 重新設計部署順序。
 - CI/CD 對齊第二批：跨線的看守規則（concurrency group 互不相同、區域相同、tag 前綴互不為開頭、每個正式 stack 只屬於一條線）改成對一張發版線表逐對檢查，加入 Web 時不必再寫一份；共用部署 workflow 的測試從 `backend_cd_test.go` 搬出（workflow 已在這個 change 改名為 `deploy-component.yml`，測試檔還沒搬）。
 - Platform CD 的部署關卡不含 Go 端 `apps/backend-go/infra_contract_test.go` 對 API Gateway 模板（AI 路由與呼叫權限路徑）的檢查：它只在 Backend Go CI 執行，main 上 Backend Go CI 失敗不會擋下平台部署。PR 階段兩邊都會執行，拆線前 Backend CD 也沒有等它，所以不是回歸（PR #78 的 AI 審查提出，第二次審查再次提出，使用者決定維持後續事項）；之後若要擋，再評估把這項檢查搬進 `infra/contract/platform` 或讓 Platform CD 等 Backend Go CI。
+- 反方向也有同樣的缺口（PR #78 第四次 AI 審查提出）：只改提供方（photo-resources 或 ai-parser）的 export 時，`platform` 的名稱衝突與匯入對照（`TestAPIGatewayImportsMatchExportedNames`）只在 Infra CI 執行，Backend CD 與 Backend Go CD 不等它，可能送出注定被 CloudFormation 拒絕的正式更新（失敗會回滾，不改到現有資源）。和上一項一起評估：讓提供方的 CI 也執行這項對照，或改成發版線之間的共同關卡。

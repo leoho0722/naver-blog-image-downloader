@@ -17,19 +17,21 @@ import (
 )
 
 // 這個檔案放 unix (Linux 與 macOS 都是) 才有的行程群組處理，以及確認它真的有用的測試。
-// skip_steps_behavior_test.go 的 runCommand 用 isolateProcessGroup 讓 git 與 bash 自成一個行程群組，逾時時殺掉整個群組，
-// 並用 killProcessGroup 在指令啟動成功之後、回傳之前，不論指令怎麼結束 (結束碼 0、非 0、逾時、等管線逾時) 都清掉殘留的行程；
+// skip_steps_behavior_test.go 的 runCommand 用 isolateProcessGroup 讓 git 與 bash 自成一個行程群組，逾時或輸出超過上限時殺掉整個群組，
+// 並用 killProcessGroup 在指令啟動成功之後、回傳之前，不論指令怎麼結束 (結束碼 0、非 0、逾時、等管線逾時、輸出超過上限) 都清掉殘留的行程；
 // 這些要用 syscall 的 Setpgid 與 Kill，所以放在 build tag 為 unix 的檔案，非 unix 的版本見 process_group_other_test.go。
+// 輸出容量上限 (limitedBuffer) 本身與平台無關，它的單元測試在 output_limit_test.go；
+// 這個檔案的 TestScriptRunnerStopsOnOversizedOutput 與 TestScriptRunnerOutputLimitBoundary 則真的執行 bash、yes、head，確認 runCommand 整個流程 (停止指令、分類錯誤) 沒有問題。
 //
 // 判斷背景行程「已經終止」也有平台差異 (見 processGone)：macOS 看 kill(pid, 0)；Linux 上被終止的孤兒行程在沒有 init 回收的環境
 // (例如沒有 init 的容器) 會一直停在殭屍狀態，kill(pid, 0) 仍然成功，所以另外讀 /proc/<pid>/stat，狀態是 Z (殭屍) 也算已終止。
 
-// isolateProcessGroup 讓 cmd 與它啟動的子行程自成一個新的行程群組，並讓逾時時終止整個群組 (不只 cmd 本身)。
+// isolateProcessGroup 讓 cmd 與它啟動的子行程自成一個新的行程群組，並讓逾時或輸出超過上限時終止整個群組 (不只 cmd 本身)。
 // 必須在 cmd.Start (或 cmd.Run) 之前呼叫，而且 cmd 要由 exec.CommandContext 建立 (逾時才會呼叫 cmd.Cancel)。
 func isolateProcessGroup(cmd *exec.Cmd) {
 	// Setpgid 讓 cmd 啟動時另外成立一個行程群組 (群組代號就是 cmd 自己的行程代號)，它啟動的子行程預設留在同一個群組裡。
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// Cancel 在逾時 (context 到期) 時由 os/exec 呼叫；預設只殺掉 cmd 本身，這裡改成殺掉整個行程群組。
+	// Cancel 在 context 結束 (逾時，或輸出超過上限時 runCommand 主動取消) 時由 os/exec 呼叫；預設只殺掉 cmd 本身，這裡改成殺掉整個行程群組。
 	// kill 的行程代號寫成負值，代表對整個行程群組送出訊號。
 	cmd.Cancel = func() error {
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -42,7 +44,7 @@ func isolateProcessGroup(cmd *exec.Cmd) {
 }
 
 // killProcessGroup 終止 cmd 所在的整個行程群組：runCommand 在 cmd 啟動成功之後、回傳之前一定會呼叫它，
-// 不論 cmd 怎麼結束 (結束碼 0、非 0、逾時、等管線逾時)，避免它留在背景的子行程殘留；cmd 必須已經啟動過，已經被 Wait 回收也可以。
+// 不論 cmd 怎麼結束 (結束碼 0、非 0、逾時、等管線逾時、輸出超過上限)，避免它留在背景的子行程殘留；cmd 必須已經啟動過，已經被 Wait 回收也可以。
 // 錯誤一律忽略，目的只是確保不留下殘留的行程：
 //   - 群組裡已經沒有任何行程時 (cmd 正常結束又沒有留下子行程，這是最常見的情況) kill 會回報 ESRCH (找不到行程)，等於目的已經達成；
 //   - 其他錯誤 (例如群組裡有沒有權限終止的行程) 也不處理：這只是測試的善後，不能讓善後的失敗蓋掉指令本身的結果。
@@ -243,7 +245,8 @@ func TestScriptRunnerStopsLingeringChildProcess(t *testing.T) {
 				t.Fatalf("寫出測試腳本失敗：%v", err)
 			}
 			env := append(isolatedEnv(dir, dir), lingerPidFileEnv+"="+pidFile)
-			limits := commandLimits{Timeout: lingerTimeout, PipeDelay: lingerPipeDelay}
+			// 這個測試的腳本沒有任何輸出，輸出上限用 git 與步驟腳本一樣的預設值就好 (零值是一個位元組都不收，要明確給值)
+			limits := commandLimits{Timeout: lingerTimeout, PipeDelay: lingerPipeDelay, OutputLimit: defaultCommandLimits.OutputLimit}
 
 			started := time.Now()
 			output, err := runCommand(t.Context(), limits, dir, env, tools.bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
@@ -266,6 +269,193 @@ func TestScriptRunnerStopsLingeringChildProcess(t *testing.T) {
 				t.Errorf("runCommand 預期回傳結束碼 %d，實際是 %d", c.wantExitCode, output.ExitCode)
 			}
 			requireProcessGone(t, pid)
+		})
+	}
+}
+
+const (
+	// oversizeLimit 是輸出上限測試給指令的上限 (64 KiB)：比 git 與步驟腳本用的 outputLimit (1 MiB) 小很多，指令不用輸出太多就會超過，測試才快。
+	oversizeLimit = 64 << 10
+	// oversizeTimeout 是輸出上限測試給指令的逾時上限，刻意比 oversizeDeadline 長很多：
+	// 測試要確認指令是因為輸出超過上限而被停止，不是一直跑到逾時才被停止 (逾時的錯誤是 context.DeadlineExceeded，不是 errOutputTooLarge)。
+	oversizeTimeout = 30 * time.Second
+	// oversizePipeDelay 是輸出上限測試給輸出管線的等待上限，同樣比 oversizeDeadline 長：
+	// 停止指令時若沒有確實終止整個行程群組，輸出管線會一直開著，要等到這個上限才會被強制關閉，runCommand 就會超過 oversizeDeadline 才回傳，測試跟著失敗。
+	oversizePipeDelay = 20 * time.Second
+	// oversizeDeadline 是 runCommand 必須回傳的時限：輸出超過上限之後，指令必須很快就被停止，遠小於 oversizeTimeout 與 oversizePipeDelay。
+	oversizeDeadline = 10 * time.Second
+	// oversizeSafetyBytes 是「快速輸出」腳本最多會輸出的位元組數 (64 MiB，是 oversizeLimit 的 1024 倍)，由腳本裡的 head 限制。
+	// 這是給測試自己的安全網：有人拿掉 runCommand 的輸出上限來驗證這個測試時，指令不會真的一路輸出到逾時 (yes 一秒可以輸出上 GB，收集輸出的記憶體會被吃光)，
+	// 而是在 64 MiB 之後自己結束，runCommand 回傳 nil，測試以「沒有回報輸出超過上限」失敗。
+	oversizeSafetyBytes = 64 << 20
+	// trickleScriptLoop 是「慢速輸出」腳本的共同部分：永遠不會自己結束，每圈輸出 4096 個字元 (一個 0 填滿到 4096 位數)，再睡 1 毫秒。
+	// 它只有被停止才會結束，用來確認 runCommand 真的會把還在輸出的指令停下來；輸出速度有限 (每秒幾 MB)，
+	// 所以就算輸出上限被拿掉，指令跑到逾時 (oversizeTimeout) 為止收集到的輸出也不會大到吃光記憶體。
+	trickleScriptLoop = "printf '%04096d' 0"
+)
+
+// fastStdoutScript 用 yes 以最快的速度寫出標準輸出，最多 oversizeSafetyBytes 個位元組 (見 oversizeSafetyBytes)；
+// 用來確認輸出速度很快、管線隨時是滿的時候，runCommand 仍然能停止指令 (管線的另一端有被讀走，不會卡住指令也不會卡住 runCommand)。
+var fastStdoutScript = "yes | head -c " + strconv.Itoa(oversizeSafetyBytes) + "\n"
+
+// fastStderrScript 和 fastStdoutScript 一樣，但寫出的是標準錯誤。
+var fastStderrScript = "yes | head -c " + strconv.Itoa(oversizeSafetyBytes) + " >&2\n"
+
+// trickleStdoutScript 是永遠不會自己結束的慢速腳本 (見 trickleScriptLoop)，寫出標準輸出。
+const trickleStdoutScript = "while :; do " + trickleScriptLoop + "; sleep 0.001; done\n"
+
+// trickleStderrScript 和 trickleStdoutScript 一樣，但寫出的是標準錯誤。
+const trickleStderrScript = "while :; do " + trickleScriptLoop + " >&2; sleep 0.001; done\n"
+
+// requireCommands 確認 names 列出的外部程式都找得到；任何一個找不到時以 t.Skip 結束測試並寫出原因，不讓測試靜默通過。
+func requireCommands(t *testing.T, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skipf("找不到 %s，無法執行這個測試用的腳本，略過這個行為測試：%v", name, err)
+		}
+	}
+}
+
+// runBashScript 把 script 寫成檔案，用和步驟腳本相同的方式 (bash --noprofile --norc -eo pipefail) 在臨時目錄裡以 limits 的上限執行，回傳 runCommand 的結果。
+func runBashScript(t *testing.T, tools scriptTools, limits commandLimits, script string) (commandOutput, error) {
+	t.Helper()
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "output.sh")
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		t.Fatalf("寫出測試腳本失敗：%v", err)
+	}
+	return runCommand(t.Context(), limits, dir, isolatedEnv(dir, dir), tools.bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+}
+
+// TestScriptRunnerStopsOnOversizedOutput 確認 runCommand 遇到一直輸出的指令時，會在輸出超過上限的時候把它停下來，不會一路收集到逾時 (記憶體也會跟著一直長大)：
+// 腳本持續寫出標準輸出或標準錯誤，runCommand 必須在 oversizeDeadline (10 秒) 內回傳 (逾時是 30 秒、等管線是 20 秒，都比時限長很多)、
+// 回報包住 errOutputTooLarge 的錯誤而且不是逾時 (不包住 context.DeadlineExceeded)，
+// 超過上限的那個串流只保留剛好上限長度的內容 (被截斷)，另一個串流沒有輸出。分成兩種輸出方式、各寫到標準輸出與標準錯誤：
+//   - 快速 (yes)：輸出速度極快、管線隨時是滿的，確認 runCommand 讀走並丟掉超過的內容，沒有卡住指令也沒有卡住自己；
+//   - 慢速 (每圈 4 KiB 再睡 1 毫秒的無窮迴圈)：不會自己結束，確認指令是被 runCommand 停止的。
+//
+// 沒有輸出上限時：快速腳本輸出到 oversizeSafetyBytes 就自己結束，runCommand 回傳 nil；慢速腳本一直跑到逾時，runCommand 回傳逾時的錯誤，兩者都讓這個測試失敗。
+func TestScriptRunnerStopsOnOversizedOutput(t *testing.T) {
+	tools := requireScriptTools(t)
+	requireCommands(t, "yes", "head", "sleep")
+
+	// cases 是四種一直輸出的腳本
+	cases := []struct {
+		// name 是子測試名稱。
+		name string
+		// script 是要執行的 bash 腳本。
+		script string
+		// onStderr 表示腳本寫的是標準錯誤；false 是標準輸出。
+		onStderr bool
+	}{
+		{name: "stdout-fast", script: fastStdoutScript},
+		{name: "stderr-fast", script: fastStderrScript, onStderr: true},
+		{name: "stdout-trickle", script: trickleStdoutScript},
+		{name: "stderr-trickle", script: trickleStderrScript, onStderr: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			limits := commandLimits{Timeout: oversizeTimeout, PipeDelay: oversizePipeDelay, OutputLimit: oversizeLimit}
+
+			started := time.Now()
+			output, err := runBashScript(t, tools, limits, c.script)
+			elapsed := time.Since(started)
+
+			if elapsed >= oversizeDeadline {
+				t.Errorf("runCommand 花了 %s 才回傳，必須在 %s 內回傳 (逾時 %s、等管線 %s)：輸出超過上限之後必須馬上停止指令", elapsed, oversizeDeadline, oversizeTimeout, oversizePipeDelay)
+			}
+			if !errors.Is(err, errOutputTooLarge) {
+				t.Errorf("runCommand 預期回報輸出超過上限 (%v)，實際是：%v", errOutputTooLarge, err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("輸出超過上限被停止不是逾時，錯誤不能包住 %v，實際是：%v", context.DeadlineExceeded, err)
+			}
+
+			// wantStdoutLen 與 wantStderrLen 是兩個串流預期保留的長度：超過上限的那個剛好是上限，另一個沒有輸出
+			wantStdoutLen, wantStderrLen := oversizeLimit, 0
+			if c.onStderr {
+				wantStdoutLen, wantStderrLen = 0, oversizeLimit
+			}
+			if len(output.Stdout) != wantStdoutLen || len(output.Stderr) != wantStderrLen {
+				t.Errorf("標準輸出與標準錯誤預期保留 %d 與 %d 個位元組，實際是 %d 與 %d", wantStdoutLen, wantStderrLen, len(output.Stdout), len(output.Stderr))
+			}
+		})
+	}
+}
+
+// TestScriptRunnerOutputLimitBoundary 確認輸出上限的邊界與計算方式：
+//   - 標準輸出與標準錯誤各自計算，不是加總：兩個串流都剛好寫滿上限 (加起來是兩倍) 時不算超過，內容完整保留，結束碼照常回傳；
+//   - 只多一個位元組就算超過：指令寫完之後自己以結束碼 0 結束，runCommand 仍然回報包住 errOutputTooLarge 的錯誤
+//     (輸出已經被截斷，不能拿去做判斷)，錯誤指出是哪一個串流超過，超過的串流只保留上限長度的內容。
+func TestScriptRunnerOutputLimitBoundary(t *testing.T) {
+	tools := requireScriptTools(t)
+	requireCommands(t, "head")
+
+	// writeZeros 回傳一行寫出 count 個位元組 (全是 0) 的指令：onStdout 是 true 時寫到標準輸出，否則寫到標準錯誤
+	writeZeros := func(count int, onStdout bool) string {
+		command := "head -c " + strconv.Itoa(count) + " /dev/zero"
+		if !onStdout {
+			command += " >&2"
+		}
+		return command + "\n"
+	}
+
+	// cases 是各種寫入量與預期的結果
+	cases := []struct {
+		// name 是子測試名稱。
+		name string
+		// script 是要執行的 bash 腳本。
+		script string
+		// wantStream 是預期超過上限的串流名稱 (出現在錯誤訊息裡)；空字串代表預期沒有超過、不回報錯誤。
+		wantStream string
+		// wantStdoutLen 是預期保留的標準輸出長度。
+		wantStdoutLen int
+		// wantStderrLen 是預期保留的標準錯誤長度。
+		wantStderrLen int
+	}{
+		{
+			name:          "both-streams-exactly-at-limit",
+			script:        writeZeros(oversizeLimit, true) + writeZeros(oversizeLimit, false),
+			wantStdoutLen: oversizeLimit,
+			wantStderrLen: oversizeLimit,
+		},
+		{
+			name:          "stdout-one-byte-over",
+			script:        writeZeros(oversizeLimit+1, true),
+			wantStream:    "stdout",
+			wantStdoutLen: oversizeLimit,
+		},
+		{
+			name:          "stderr-one-byte-over",
+			script:        writeZeros(oversizeLimit+1, false),
+			wantStream:    "stderr",
+			wantStderrLen: oversizeLimit,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			limits := commandLimits{Timeout: oversizeTimeout, PipeDelay: oversizePipeDelay, OutputLimit: oversizeLimit}
+
+			output, err := runBashScript(t, tools, limits, c.script)
+
+			if c.wantStream == "" {
+				if err != nil {
+					t.Errorf("兩個串流都沒有超過上限，runCommand 預期不回報錯誤，實際是：%v", err)
+				}
+				if output.ExitCode != 0 {
+					t.Errorf("腳本以結束碼 0 結束，runCommand 預期回傳結束碼 0，實際是 %d", output.ExitCode)
+				}
+			} else {
+				if !errors.Is(err, errOutputTooLarge) {
+					t.Errorf("runCommand 預期回報輸出超過上限 (%v)，實際是：%v", errOutputTooLarge, err)
+				} else if !strings.Contains(err.Error(), c.wantStream) {
+					t.Errorf("錯誤訊息必須指出超過上限的是 %s，實際是：%v", c.wantStream, err)
+				}
+			}
+			if len(output.Stdout) != c.wantStdoutLen || len(output.Stderr) != c.wantStderrLen {
+				t.Errorf("標準輸出與標準錯誤預期保留 %d 與 %d 個位元組，實際是 %d 與 %d", c.wantStdoutLen, c.wantStderrLen, len(output.Stdout), len(output.Stderr))
+			}
 		})
 	}
 }

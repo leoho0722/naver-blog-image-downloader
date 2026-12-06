@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,8 +37,11 @@ import (
 //   - 以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行腳本檔；
 //   - 逾時與卡住的處理 (見 runCommand)：git 與 bash 都自成一個行程群組，逾時 (scriptTimeout) 時殺掉整個群組，不只殺掉直接啟動的那一個，
 //     並限制等待輸出管線的時間 (pipeCloseDelay)，所以子行程留在背景佔住輸出管線時，測試不會一直等到它自己結束；
-//     而且不論指令怎麼結束 (結束碼 0、非 0、逾時、等管線逾時)，回傳之前都會再終止一次整個行程群組，背景子行程不會殘留在測試機器上。
-//     這幾件事的平台相依部分與對應的測試在 process_group_unix_test.go (非 unix 的版本在 process_group_other_test.go)。
+//     而且不論指令怎麼結束 (結束碼 0、非 0、逾時、等管線逾時、輸出超過上限)，回傳之前都會再終止一次整個行程群組，背景子行程不會殘留在測試機器上；
+//   - 輸出容量上限 (見 runCommand 與 limitedBuffer)：標準輸出與標準錯誤各自最多收集 outputLimit 個位元組，超過就停止指令 (終止整個行程群組)，
+//     並回傳 errOutputTooLarge 讓測試失敗，所以測試不會拿被截斷的內容做判斷，也不會讓一個一直輸出的指令 (例如 yes) 把測試機器的記憶體吃光。
+//     這幾件事的平台相依部分與對應的測試在 process_group_unix_test.go (非 unix 的版本在 process_group_other_test.go)，
+//     輸出上限本身與平台無關的部分 (limitedBuffer) 由 output_limit_test.go 測試。
 //
 // 斷言的對象是 GitHub 會解析的 workflow 命令 (::warning::、::notice::，帶參數的 ::warning 參數:: 也算)、填進去的值 (版號、tag、路徑、commit 數)、行數與順序、結束碼，
 // 不比對整句措辭，所以句子改寫不會讓測試失敗。唯一的例外是 commit 數：略過說明的「沒有變更」與「有變更」兩個分支沒有其他標記可以分辨，
@@ -56,6 +60,9 @@ const (
 	// pipeCloseDelay 是 git 指令或步驟腳本已經結束 (或已被終止) 之後，最久再等多久讓輸出管線關閉；超過就強制關閉管線並視為失敗。
 	// 正常結束時管線會立刻關閉，用不到這段時間；只有子行程留在背景佔住輸出管線時才會等到它，所以不需要很長。
 	pipeCloseDelay = 5 * time.Second
+	// outputLimit 是 git 指令或步驟腳本的標準輸出與標準錯誤「各自」最多收集的位元組數 (1 MiB)：超過就停止指令並視為失敗 (見 runCommand)。
+	// 正常的 git 指令與步驟腳本只輸出幾行文字，遠小於這個數字；會超過的只有失控的指令 (例如一直輸出的腳本)。
+	outputLimit = 1 << 20
 	// commandKey 是 GitHub 解析 workflow 命令的標記：一行輸出 (去掉行首空白之後) 以它開頭，runner 就會嘗試把這一行當成 workflow 命令，
 	// 標準輸出與標準錯誤都一樣。
 	commandKey = "::"
@@ -141,34 +148,112 @@ func isolatedEnv(root, home string) []string {
 	}
 }
 
-// commandLimits 是執行一個外部指令時的兩個時間上限。
+// commandLimits 是執行一個外部指令時的上限：兩個時間上限，以及輸出的容量上限。
+// 三個欄位都要明確給值，沒有「不設上限」的預設：欄位留成零值時，時間欄位會立刻到期 (Timeout) 或一直等下去 (PipeDelay)，輸出容量則是一個位元組都不收 (見 OutputLimit)。
 type commandLimits struct {
 	// Timeout 是指令最久可以執行的時間，超過就連同它的子行程 (整個行程群組) 一起終止，視為失敗。
 	Timeout time.Duration
 	// PipeDelay 是指令結束 (或被終止) 之後，最久再等多久讓輸出管線關閉，超過就強制關閉管線，視為失敗。
 	// 子行程繼承了標準輸出又一直不結束時，沒有這個上限的話，讀取輸出的動作會一直等下去 (Timeout 管不到：指令本身已經結束了)。
 	PipeDelay time.Duration
+	// OutputLimit 是標準輸出與標準錯誤「各自」最多收集的位元組數 (兩個串流分開計算，不是加總)：
+	// 任何一個串流超過就停止指令 (連同它的子行程一起終止) 並回傳 errOutputTooLarge，視為失敗。
+	// 剛好等於上限不算超過。零值代表一個位元組的輸出都不收 (指令一有輸出就算超過)，不是不設上限，免得漏填時悄悄失去保護。
+	OutputLimit int
 }
 
-// defaultCommandLimits 是 git 與步驟腳本使用的時間上限。
-var defaultCommandLimits = commandLimits{Timeout: scriptTimeout, PipeDelay: pipeCloseDelay}
+// defaultCommandLimits 是 git 與步驟腳本使用的上限。
+var defaultCommandLimits = commandLimits{Timeout: scriptTimeout, PipeDelay: pipeCloseDelay, OutputLimit: outputLimit}
+
+// errOutputTooLarge 是指令的標準輸出或標準錯誤超過容量上限時 (見 commandLimits 的 OutputLimit) runCommand 回傳的錯誤所包住的錯誤，
+// 呼叫端與測試用 errors.Is 辨認它。這時 commandOutput 只有上限內的內容 (是被截斷的)，不能拿來做判斷。
+var errOutputTooLarge = errors.New("輸出超過上限")
+
+// limitedBuffer 是有容量上限的輸出收集器，給 os/exec 收集一個串流 (標準輸出或標準錯誤) 用：
+// 只保留最前面 limit 個位元組，之後的內容直接丟掉；第一次有內容被丟掉的時候，呼叫一次 onExceed 通知 runCommand 停止指令。
+//
+// Write 超過上限之後仍然回報「全部寫入成功」(回傳 len(p) 與 nil)，不回傳錯誤，原因是 os/exec 的做法：
+//   - os/exec 為每個串流開一個 goroutine，用 io.Copy 把管線的內容複製到這個 Write，Wait 要等這個 goroutine 結束才回傳；
+//   - 如果 Write 回傳錯誤，io.Copy 會立刻停止並關掉管線的讀取端，指令之後再寫就會碰到 SIGPIPE 或寫入失敗，要不要因此結束完全看指令自己 (忽略 SIGPIPE 的指令會繼續空轉)，
+//     而且這個錯誤只有在指令自己以結束碼 0 結束時才會被 Wait 回報，其他情況會被省略，不能靠它判斷；
+//   - 回傳 nil 的話 goroutine 照常把管線讀到底 (超過的內容直接丟掉，管線不會塞滿而卡住指令)，由 runCommand 在 onExceed 裡取消 context，
+//     os/exec 就呼叫 cmd.Cancel 終止整個行程群組，管線隨之關閉 (EOF)，goroutine 自然結束。
+//     萬一有行程逃出群組一直佔住管線，os/exec 在 context 到期的那一刻就開始計算 WaitDelay，時間到會強制關閉管線，所以不會卡住。
+//
+// 兩個串流各有一個 limitedBuffer，各自計算上限；每個 limitedBuffer 由一個 goroutine 寫入、由 runCommand 在 Wait 之後讀取，
+// 仍用互斥鎖保護內部狀態，不依賴「Wait 之後才讀」的呼叫順序，也讓它可以被多個 goroutine 同時寫入。
+type limitedBuffer struct {
+	// limit 是最多保留的位元組數；小於 0 視同 0。
+	limit int
+	// onExceed 是第一次有內容因為超過上限被丟掉時呼叫的函式，只會呼叫一次，而且不在持有 mu 的時候呼叫 (呼叫它不會造成死結)。
+	onExceed func()
+
+	// mu 保護下面兩個欄位。
+	mu sync.Mutex
+	// data 是已經保留的內容，長度不會超過 limit。
+	data bytes.Buffer
+	// exceeded 記錄是否已經有內容因為超過上限而被丟掉；一旦為 true 就不會再變回 false。
+	exceeded bool
+}
+
+// Write 把 p 加進收集器：放得下的部分保留，超過 limit 的部分丟掉並記下「已超過」，第一次超過時呼叫 onExceed。
+// 一律回傳 len(p) 與 nil (理由見 limitedBuffer)。
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	// remaining 是還能保留的位元組數；limit 小於 0 時視同 0，所以不會是負數
+	remaining := max(b.limit-b.data.Len(), 0)
+	if len(p) <= remaining {
+		b.data.Write(p)
+		b.mu.Unlock()
+		return len(p), nil
+	}
+	if remaining > 0 {
+		b.data.Write(p[:remaining])
+	}
+	// firstExceed 是這次寫入是不是第一次超過上限，只有第一次才通知 onExceed
+	firstExceed := !b.exceeded
+	b.exceeded = true
+	b.mu.Unlock()
+
+	if firstExceed && b.onExceed != nil {
+		b.onExceed()
+	}
+	return len(p), nil
+}
+
+// String 回傳目前保留的內容 (超過上限時只有最前面 limit 個位元組)。
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.data.String()
+}
+
+// Exceeded 回報是否已經有內容因為超過上限而被丟掉，也就是 String 的內容是被截斷的。
+func (b *limitedBuffer) Exceeded() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.exceeded
+}
 
 // commandOutput 是一個外部指令跑完的結果 (回傳 error 時是已經收到的部分輸出，見 runCommand)。
 type commandOutput struct {
 	// ExitCode 是指令結束時的結束碼；被訊號終止時是 -1。
 	ExitCode int
-	// Stdout 是指令寫到標準輸出的全文。
+	// Stdout 是指令寫到標準輸出的內容；最多 commandLimits 的 OutputLimit 個位元組，超過時 runCommand 會回傳 errOutputTooLarge，這裡就只是被截斷的前半段。
 	Stdout string
-	// Stderr 是指令寫到標準錯誤的全文。
+	// Stderr 是指令寫到標準錯誤的內容；最多 commandLimits 的 OutputLimit 個位元組，超過時的情況同 Stdout。
 	Stderr string
 }
 
-// runCommand 在 dir 目錄以 env 當環境變數執行 name，收集標準輸出與標準錯誤，並把整個過程限制在 limits 的時間上限內。
-// git 與步驟腳本都透過它執行，所以測試不會因為腳本或子行程卡住而一直等下去，也不會在機器上留下殘留的行程：
+// runCommand 在 dir 目錄以 env 當環境變數執行 name，收集標準輸出與標準錯誤，並把整個過程限制在 limits 的時間與輸出容量上限內。
+// git 與步驟腳本都透過它執行，所以測試不會因為腳本或子行程卡住而一直等下去，不會被一直輸出的指令把記憶體吃光，也不會在機器上留下殘留的行程：
 //   - 指令自成一個行程群組 (見 isolateProcessGroup)：逾時 (超過 limits.Timeout) 時殺掉整個群組，不只殺掉直接啟動的 bash 或 git。
 //     只殺它一個的話，它啟動的子行程 (例如 sleep) 仍然活著而且佔住輸出管線，讀取輸出的動作會一直等到子行程自己結束；
 //   - 設定 WaitDelay：指令已經結束，卻有子行程留在背景佔住輸出管線時，等 limits.PipeDelay 之後強制關閉管線並回傳，不會一直卡住；
-//   - 指令啟動成功之後，不論它怎麼結束 (結束碼 0、結束碼非 0、逾時、等管線逾時)，回傳之前都會再終止一次整個行程群組 (見 killProcessGroup)。
+//   - 標準輸出與標準錯誤各自最多收集 limits.OutputLimit 個位元組 (見 limitedBuffer，兩個串流分開計算)：任何一個超過就停止指令 (取消 context，
+//     os/exec 就呼叫 cmd.Cancel，和逾時一樣終止整個行程群組)，超過的內容丟掉，並回傳包住 errOutputTooLarge 的錯誤。
+//     指令一直輸出時沒有這個上限，收集輸出的記憶體會跟著一直長大，直到逾時才停；而且就算上限內的內容看起來正常，被截斷的輸出也不能拿來做判斷，所以超過上限一律是失敗；
+//   - 指令啟動成功之後，不論它怎麼結束 (結束碼 0、結束碼非 0、逾時、等管線逾時、輸出超過上限)，回傳之前都會再終止一次整個行程群組 (見 killProcessGroup)。
 //     不能只在「等管線逾時」時才清理：指令以非 0 結束碼結束時，os/exec 回傳的是 *exec.ExitError，不會回傳 exec.ErrWaitDelay
 //     (Wait 只有在指令本身沒有錯誤時才會回報等管線逾時，已經有結束碼的錯誤時就把它省略掉)，所以「腳本留下背景子行程之後 exit 1」
 //     若靠錯誤種類判斷要不要清理，背景子行程就會一直殘留。指令正常結束、群組裡已經沒有其他行程時，這次終止找不到行程，會被忽略，沒有副作用。
@@ -177,30 +262,43 @@ type commandOutput struct {
 //   - 指令自己結束 (不論結束碼是多少)：error 是 nil，結束碼放在 ExitCode，非 0 結束碼不算錯誤，由呼叫端判斷。
 //     就算它結束之後有子行程佔住輸出管線、等了 limits.PipeDelay 管線才被強制關閉，只要結束碼不是 0，一樣回傳 nil 與它的結束碼
 //     (os/exec 這時回傳的是 ExitError，等管線逾時的訊息被省略了，這裡分辨不出來)；呼叫端看結束碼就知道失敗，殘留的行程群組已經被終止；
-//   - 被訊號終止，而且不是逾時造成的：error 是 nil，ExitCode 是 -1；
-//   - error 不是 nil 時，commandOutput 是已經收到的部分輸出 (ExitCode 沒有意義)，原因有三種：
+//   - 被訊號終止，而且不是逾時或輸出超過上限造成的：error 是 nil，ExitCode 是 -1；
+//   - error 不是 nil 時，commandOutput 是已經收到的部分輸出 (ExitCode 沒有意義)，原因有四種：
+//     輸出超過上限 (error 包住 errOutputTooLarge，標準輸出或標準錯誤有一個超過 limits.OutputLimit，整個行程群組已被終止)，
+//     這時 commandOutput 的 Stdout 與 Stderr 是被截斷的 (超過的那個串流剛好是上限的長度)，呼叫端不能拿它們做判斷，只能讓測試失敗並印出來給人看。
+//     這個判斷排在其他所有判斷之前：不論指令是被這次停止終止的、剛好自己以任何結束碼結束、或之後才逾時、才等管線逾時，只要有內容被丟掉，輸出就不完整，一律回報這個錯誤，
+//     而且這個錯誤不包住 context.DeadlineExceeded (不是逾時)；
 //     逾時 (error 包住 context.DeadlineExceeded，指令還在執行時就超過 limits.Timeout，整個行程群組已被終止)；
 //     指令以結束碼 0 結束，但它留在背景的子行程一直佔住輸出管線 (error 包住 exec.ErrWaitDelay，管線已被強制關閉，殘留的行程群組也已被終止)；
 //     指令無法啟動 (例如找不到執行檔)。
 func runCommand(parent context.Context, limits commandLimits, dir string, env []string, name string, args ...string) (commandOutput, error) {
-	ctx, cancel := context.WithTimeout(parent, limits.Timeout)
-	defer cancel()
+	// timeoutCtx 到期就是逾時 (也會跟著上層 parent 一起結束)。
+	timeoutCtx, cancelTimeout := context.WithTimeout(parent, limits.Timeout)
+	defer cancelTimeout()
+	// ctx 是真正交給指令的 context，由 timeoutCtx 衍生：逾時時它跟著結束 (Err 是 context.DeadlineExceeded)，
+	// 另外輸出超過上限時由 stopCommand 主動把它結束 (Err 是 context.Canceled)，os/exec 看到它結束就呼叫 cmd.Cancel 終止指令。
+	ctx, stopCommand := context.WithCancel(timeoutCtx)
+	defer stopCommand()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// stdout 與 stderr 各自收集、各自計算上限；超過上限的那一刻呼叫 stopCommand 停止指令 (見 limitedBuffer)
+	stdout := &limitedBuffer{limit: limits.OutputLimit, onExceed: stopCommand}
+	stderr := &limitedBuffer{limit: limits.OutputLimit, onExceed: stopCommand}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	isolateProcessGroup(cmd)
 	cmd.WaitDelay = limits.PipeDelay
 
-	// timedOut 記錄「指令還在執行時 context 就到期了」：os/exec 只有在這種情況才會呼叫 cmd.Cancel，指令先自己結束的話不會呼叫。
-	// 不能改用 ctx.Err() 判斷有沒有逾時：指令自己結束之後，等輸出管線的時候 context 也可能到期，那時 ctx.Err() 不是 nil，但指令並沒有被終止過。
-	var timedOut atomic.Bool
+	// canceled 記錄「指令還在執行時 context 就結束了」：os/exec 只有在這種情況才會呼叫 cmd.Cancel，指令先自己結束的話不會呼叫。
+	// context 結束的原因有逾時、輸出超過上限 (stopCommand) 與上層 parent 被取消；輸出超過上限由下面最先判斷的 stdout.Exceeded 與 stderr.Exceeded 辨認，不看這個旗標，
+	// 所以輪到這個旗標的時候，只剩逾時 (或 parent 被取消) 的可能。
+	// 不能改用 ctx.Err() 判斷指令有沒有被終止：指令自己結束之後，等輸出管線的時候 context 也可能到期，那時 ctx.Err() 不是 nil，但指令並沒有被終止過。
+	var canceled atomic.Bool
 	// terminate 是 cmd.Cancel 原本的做法 (unix 是終止整個行程群組，其他平台是殺掉 cmd 本身)，下面包一層只為了記下有被呼叫過。
 	terminate := cmd.Cancel
 	cmd.Cancel = func() error {
-		timedOut.Store(true)
+		canceled.Store(true)
 		return terminate()
 	}
 
@@ -212,6 +310,21 @@ func runCommand(parent context.Context, limits commandLimits, dir string, env []
 		killProcessGroup(cmd)
 	}
 	output := commandOutput{Stdout: stdout.String(), Stderr: stderr.String()}
+
+	// 輸出超過上限要最先判斷，排在 err 的任何一種結果之前：
+	// 輸出被截斷之後，不論 err 是 nil、結束碼非 0、被這次停止終止 (SIGKILL，Wait 回傳 *exec.ExitError)、等管線逾時或逾時，內容都不完整，
+	// 不能讓呼叫端拿它去做判斷；也不能把「因為輸出超過上限而被終止」誤報成逾時 (終止時 canceled 也會是 true)。
+	// exceededStreams 是超過上限的串流名稱，兩個都超過時兩個都列出來。
+	var exceededStreams []string
+	if stdout.Exceeded() {
+		exceededStreams = append(exceededStreams, "stdout")
+	}
+	if stderr.Exceeded() {
+		exceededStreams = append(exceededStreams, "stderr")
+	}
+	if len(exceededStreams) > 0 {
+		return output, fmt.Errorf("指令的 %s 超過 %d 位元組的上限，已停止指令；測試不拿被截斷的內容做判斷：%w", strings.Join(exceededStreams, " 與 "), limits.OutputLimit, errOutputTooLarge)
+	}
 
 	// 判斷順序 (os/exec 實際回傳什麼，見上面的回傳約定)：
 	//   - 指令以結束碼 0 結束、卻有子行程佔住管線：回傳 exec.ErrWaitDelay；
@@ -225,7 +338,7 @@ func runCommand(parent context.Context, limits commandLimits, dir string, env []
 		// 這個判斷必須排在逾時之前：指令自己結束之後才逾時 (等管線的時候 context 到期) 並沒有被終止過，真正的問題是子行程佔住管線。
 		// 管線被強制關閉只是讓這裡不再等；留在背景的子行程已經在上面的 killProcessGroup 一併終止。
 		return output, fmt.Errorf("指令已經結束，但它留在背景的子行程一直佔住輸出管線，等了 %s 仍然沒有放手，已強制關閉管線並終止殘留的行程群組：%w", limits.PipeDelay, err)
-	case timedOut.Load():
+	case canceled.Load():
 		return output, fmt.Errorf("指令超過 %s 仍然沒有結束，已連同它的子行程 (整個行程群組) 一起終止：%w", limits.Timeout, ctx.Err())
 	case errors.As(err, &exitError):
 		// 指令自己結束 (結束碼不是 0；含「結束之後又因為子行程佔住管線而等到 context 到期」，這時沒有被逾時終止，只是結束碼不是 0)，
@@ -324,7 +437,7 @@ func newRepoFixture(t *testing.T, tools scriptTools) *repoFixture {
 }
 
 // git 在 dir 目錄執行一個 git 指令 (帶 gitBaseArgs 與隔離的環境)，回傳去掉前後空白的標準輸出；
-// 指令失敗 (結束碼不是 0、逾時或卡在輸出管線上，見 runCommand) 時讓測試立刻失敗。
+// 指令失敗 (結束碼不是 0、逾時、卡在輸出管線上，或輸出超過上限 (輸出被截斷，不能拿來用)，見 runCommand) 時讓測試立刻失敗。
 // dir 一律是這組 repo 的臨時目錄，絕不是真正的 repo。
 func (f *repoFixture) git(dir string, args ...string) string {
 	f.t.Helper()
@@ -393,7 +506,7 @@ func (f *repoFixture) cloneAt(revision string) {
 // run 在 clone 裡執行步驟的 run 腳本：env 是測試給定的步驟環境變數，鍵必須和 workflow 步驟宣告的 env 剛好相同；
 // 腳本寫成檔案 (放在 clone 之外，不會變成 repo 的內容)，以 bash --noprofile --norc -eo pipefail 執行，
 // 和 GitHub 對 shell: bash 的作法相同。回傳結束碼與輸出；步驟不是 run 步驟 (沒有腳本，空腳本會「成功」而且沒有輸出，讓測試空轉)、
-// bash 無法啟動、腳本逾時，或腳本結束後留下的子行程一直佔住輸出管線 (見 runCommand) 時，讓測試立刻失敗。
+// bash 無法啟動、腳本逾時、腳本結束後留下的子行程一直佔住輸出管線，或輸出超過上限 (輸出被截斷，不能拿來斷言) (見 runCommand) 時，讓測試立刻失敗。
 func (f *repoFixture) run(step stepView, env map[string]string) scriptResult {
 	f.t.Helper()
 	if step.Run == "" {

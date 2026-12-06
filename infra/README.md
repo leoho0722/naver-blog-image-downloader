@@ -410,7 +410,9 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 
 - **版號已發布時略過，不是失敗**：Platform CI 的觸發路徑涵蓋平台模板資料夾與兩個 API Gateway 參數檔，只改它們卻沒有 bump `infra/platform/VERSION` 的合併也會讓 Platform CD 跑起來。這時它不更新 stack，只輸出 notice，逐一註明自上一個 `platform-v*` tag 以來，`infra/platform` 與 `infra/params/prod-api-gateway.json` 各自有沒有變更，每個路徑一行。**看到某個路徑「有 N 個 commit 的變更」的 notice，代表那些變更還沒部署，要 bump `infra/platform/VERSION` 才會套用**；測試環境參數檔不列在 notice 裡，因為它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它。
 - **只更新 `prod-api-gateway`**：它匯入 `prod-PythonFunctionArn` 與 `prod-GoFunctionArn`，匯入不到時更新失敗並回滾（見「stack 之間的介面與建立順序」）。Python 或 Go 換映像不改變函式 ARN，不需要重新部署 API Gateway。
-- **更新失敗不發版**：CloudFormation 更新失敗會自動回滾，正式 API 維持原狀，Platform CD 失敗，不建立 tag 與 Release。修正後以新的 commit 重新觸發（版號沒有發布過就會再部署），或在 run 頁面選「Re-run failed jobs」重試。
+- **更新失敗不發版**：CloudFormation 更新失敗會自動回滾，正式 API 維持原狀，Platform CD 失敗，不建立 tag 與 Release。處理方式分兩種：
+  - **暫時性的失敗**（例如 AWS 或 GitHub 暫時出錯，程式與設定都沒有問題）：在原本的 run 頁面選「Re-run failed jobs」重跑。它使用原本的 commit 與 workflow 檔，不含之後的修正。
+  - **需要新 commit 的修正**：合併後會不會觸發 Platform CI，要看改到的檔案。改到觸發路徑內的檔案（`infra/platform/` 底下的檔案、`infra/params/prod-api-gateway.json`、`infra/params/test-api-gateway.json`、`infra/contract/platform/` 底下的檔案、`infra/contract/` 根目錄的 Go 檔與 `go.mod`、`go.sum`、`.github/workflows/platform-ci.yml`）時，合併後會觸發 Platform CI，它成功後接著觸發 Platform CD，版號沒有發布過就會再部署。只改到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`）時，合併不會觸發 Platform CI，也就不會有 Platform CD。這時要在同一個 PR bump `infra/platform/VERSION`，也就是改成一個還沒有 tag 的新版號（做法見「標準回復」），合併後由新的 Platform CI 觸發 Platform CD，部署修正後的 commit。
 - **要部署（tag 不存在）時，版號必須是 `main` 目前宣告的版號**，處理方式與 Backend CD 相同（較舊版號的 run 失敗不是問題；較新版號的 run 被取消時要重跑它）；合併 bump 平台版號的 PR 之後，確認 `main` 宣告的版號有對應的 `platform-v` tag 與 Release。
 - **第一次由 Platform CD 部署（`1.0.0`）**：模板內容與 `backend-v2.0.2` 部署的 API Gateway 模板（搬移之前的檔案）相同（只有註解不同），參數檔沒有變動，所以預期 CloudFormation 回報 `prod-api-gateway` 沒有變更，Platform CD 仍會建立 `platform-v1.0.0` 的 tag 與 Release。這份 Release Notes 內容很少但是正確：`git log` 不會跟著路徑搬移之前的歷史，只列出模板搬到 `infra/platform` 之後的 commit。
 
@@ -983,7 +985,16 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 
 ### 標準回復
 
-部署成功但功能壞掉時：**revert 有問題的 commit，bump 版號的 patch（Python 在 `apps/backend` 執行 `uv version --bump patch`，它會一併更新 `pyproject.toml` 與 `uv.lock`；Go 是 `apps/backend-go/VERSION`，平台（API Gateway）是 `infra/platform/VERSION`），經 PR 合併，由 Backend CD、Backend Go CD 或 Platform CD 正常部署。** 不要重跑舊的 run：tag 已存在，三個 CD 都只會略過、什麼都不部署。
+部署成功但功能壞掉時：**revert 有問題的 commit，再 bump 版號的 patch，經 PR 合併，由 Backend CD、Backend Go CD 或 Platform CD 正常部署。** 不要重跑舊的 run：tag 已存在，三個 CD 都只會略過、什麼都不部署。
+
+bump 的起點是「目前已發布的版號」，也就是該發版線最新的 tag（Python 是 `backend-v*`，Go 是 `backend-go-v*`，平台是 `platform-v*`），新版號要比它更新，而不是 revert 之後檔案裡剩下的版號。查最新的 tag 前先 `git fetch --tags`，再執行 `git tag --list 'platform-v*' --sort=-v:refname | head -1`（Python 與 Go 換成對應的前綴）。新版號的 tag 也要還不存在，例如要發 `1.0.2`，`git tag --list 'platform-v1.0.2'` 必須沒有輸出，否則 CD 只會略過。
+
+**只把 revert 後的版號加一，會得到已發布的版號，CD 只會略過**：例如有問題的 commit 把版號從 `1.0.0` 升成 `1.0.1` 並已發布。revert 後版號回到 `1.0.0`，若只加一又是 `1.0.1`，tag 已經存在，CD 只會略過，正式環境仍是有問題的版本。這時要改成 `1.0.2`，也就是比最新的 tag `1.0.1` 再加一。
+
+改版號的方式：
+
+- Python 在 `apps/backend` 執行 `uv version 1.0.2` 直接指定版號，會一併更新 `pyproject.toml` 與 `uv.lock`。revert 之後不要直接用 `uv version --bump patch`，它是從檔案裡的版號加一，可能又得到已發布的版號。
+- Go 是 `apps/backend-go/VERSION`，平台（API Gateway）是 `infra/platform/VERSION`，兩者都是純文字檔，直接改第一行。
 
 ### 緊急回復（Python）
 
@@ -1025,7 +1036,7 @@ rm -rf "$WORK_DIR"
 之後：
 
 1. 做漂移偵測與正式 API 的提交、狀態查詢確認功能恢復（見「驗證與漂移偵測」）。
-2. **仍要用 revert 加 bump 後端版號讓 `main` 跟上**，否則下次 CD 會再把有問題的版本部署回去。
+2. **仍要用 revert 加 bump 後端版號讓 `main` 跟上**（版號要比最新的 `backend-v*` tag 更新，做法見「標準回復」），否則下次 CD 會再把有問題的版本部署回去。
 3. 立刻停用 `naver-prod-deployer` 的 access key。
 
 限制：`backend-v1.6.1` 是第一個由 CloudFormation 部署的版本，更早的 tag 沒有模板。若需要退回更早的映像，用目前的模板搭配那一版的映像 digest（舊流程的映像標籤是純版號，例如 `1.6.0`；ECR 只保留最近 10 個映像，太舊的可能已被清除）。
@@ -1055,7 +1066,7 @@ aws cloudformation deploy --stack-name prod-ai-parser \
 rm -rf "$WORK_DIR"
 ```
 
-之後仍要用 revert 加 bump `apps/backend-go/VERSION` 讓 `main` 跟上，並立刻停用 `naver-prod-deployer` 的 access key。限制：第一個 Go 版本 `backend-go-v1.0.1` 之前沒有更早的 tag 可退回；這時若問題出在 AI 解析本身，先依下面的「AI 費用的緊急關閉」停掉 AI 解析，再修正後發版。
+之後仍要用 revert 加 bump `apps/backend-go/VERSION` 讓 `main` 跟上（版號要比最新的 `backend-go-v*` tag 更新，做法見「標準回復」），並立刻停用 `naver-prod-deployer` 的 access key。限制：第一個 Go 版本 `backend-go-v1.0.1` 之前沒有更早的 tag 可退回；這時若問題出在 AI 解析本身，先依下面的「AI 費用的緊急關閉」停掉 AI 解析，再修正後發版。
 
 ### 平台的緊急回復
 
@@ -1082,7 +1093,7 @@ rm -rf "$WORK_DIR"
 之後：
 
 1. 做漂移偵測與正式 API 的提交、狀態查詢確認功能恢復（見「驗證與漂移偵測」）。
-2. **仍要用 revert 加 bump `infra/platform/VERSION` 讓 `main` 跟上**，否則下次 Platform CD 會再把有問題的版本部署回去。
+2. **仍要用 revert 加 bump `infra/platform/VERSION` 讓 `main` 跟上**（版號要比最新的 `platform-v*` tag 更新，做法見「標準回復」），否則下次 Platform CD 會再把有問題的版本部署回去。
 3. 立刻停用 `naver-prod-deployer` 的 access key。
 
 限制：`platform-v1.0.0` 是第一個平台版本，它之前沒有更早的 `platform-v*` tag 可退回。這時要退回，只能取 `backend-v2.0.2`（API Gateway 改由平台發版線部署之前，由 Backend CD 部署的版本）的模板，它在搬移之前的路徑（見下面的指令），參數檔的路徑沒有變。把上面的兩個 `git show` 換成下面兩行，其餘步驟相同：
