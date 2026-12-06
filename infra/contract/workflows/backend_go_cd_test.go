@@ -674,7 +674,7 @@ func TestBackendGoCDSkipsPublishedVersion(t *testing.T) {
 	requirePathsExist(t, "略過說明留意的路徑", noticePaths)
 
 	reusable, steps := loadBackendCD(t)
-	report := mustStepByName(t, steps["build"], "build", "Report skipped release")
+	report := mustStepByName(t, steps["build"], "build", backendReportStepName)
 	if report.If != backendSkipReportCondition {
 		t.Errorf("輸出略過說明的步驟的 if 必須是 %q，實際是 %q", backendSkipReportCondition, report.If)
 	}
@@ -712,7 +712,7 @@ func TestBackendGoCDSkipsPublishedVersion(t *testing.T) {
 //   - 沒有變更與有變更兩種輸出的 ::notice:: 都帶著 CHECKED_PATH，說明裡一定看得到是哪個路徑。
 func TestBackendGoCDReportsEachNoticePath(t *testing.T) {
 	_, steps := loadBackendCD(t)
-	report := mustStepByName(t, steps["build"], "build", "Report skipped release")
+	report := mustStepByName(t, steps["build"], "build", backendReportStepName)
 
 	loops := findCommands(report.Run, "for")
 	wantLoop := []string{"for", "CHECKED_PATH", "in", "${PATHS[@]}"}

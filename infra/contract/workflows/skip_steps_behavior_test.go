@@ -25,48 +25,60 @@ import (
 //
 // 做法：
 //   - 從 deploy-backend-component.yml 的 build job 依步驟名稱取出 run 腳本 (Warn if main's version is unreleased 與 Report skipped release)；
-//   - 在 t.TempDir() 建立臨時 git repo：一個當「遠端」(origin)，另一個是它的 clone，clone 裡有 origin/main 與 tag，
-//     和 GitHub 上 checkout 完整歷史之後的樣子相同，clone 檢查的是某個已發布的 commit (detached HEAD)；
+//   - 在 t.TempDir() 建立臨時 git repo：一個當「遠端」(origin)，另一個比照 actions/checkout 以 SHA 加 fetch-depth: 0 取出的做法建立
+//     (git init、加入 origin、把所有遠端分支抓成 refs/remotes/origin/* 並抓所有 tag、再以 detached HEAD 切到被檢查的 commit)：
+//     只有 origin/* 遠端分支與 tag，沒有任何本機分支 (特別是沒有本機 main)，被檢查的 commit 也可以落後於 origin/main，
+//     所以腳本若誤用本機分支 (例如把 origin/main 寫成 main)，或把「到 HEAD 為止」寫成「到 origin/main 為止」，
+//     在 GitHub 上會失敗或算出不同的數字，在這個臨時 repo 裡也一樣，測試才抓得到；
 //   - 步驟 env 的值由測試直接給定 (${{ }} 運算式只有 GitHub 會展開)，而且 env 的鍵必須和 workflow 步驟宣告的剛好相同，
 //     之後有人替步驟新增環境變數時，測試會立刻失敗，不會拿缺值的環境變數跑過；
 //   - 以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行腳本檔。
 //
-// 斷言的對象是 GitHub 會解析的 workflow 命令 (::warning::、::notice::)、填進去的值 (版號、tag、路徑、commit 數)、行數與順序、結束碼，
+// 斷言的對象是 GitHub 會解析的 workflow 命令 (::warning::、::notice::，帶參數的 ::warning 參數:: 也算)、填進去的值 (版號、tag、路徑、commit 數)、行數與順序、結束碼，
 // 不比對整句措辭，所以句子改寫不會讓測試失敗。唯一的例外是 commit 數：略過說明的「沒有變更」與「有變更」兩個分支沒有其他標記可以分辨，
 // 只能取出「<數字> 個 commit」的數字 (見 commitCountPattern)。
+// GitHub 對標準輸出與標準錯誤的每一行都會嘗試解析 workflow 命令，所以標準輸出以外，標準錯誤也不能有任何以 :: 開頭的行 (見 requireOutputLines)。
 //
 // 依賴與隔離：需要 bash 與 git (GitHub 的 ubuntu runner 都有，不需要網路)，找不到時以 t.Skip 寫出原因，不會靜默通過。
 // 所有指令都只在 t.TempDir() 底下執行；環境變數不整份繼承，只帶 PATH 與 isolatedEnv 列出的幾個，
-// 不讀使用者與系統的 git 設定、不簽章、只用本機路徑 clone (不連網)，所以不會碰到真正的 repo，結果也不受開發者機器的設定影響。
+// 不讀使用者與系統的 git 設定、不簽章、只用本機路徑 fetch (不連網)，所以不會碰到真正的 repo，結果也不受開發者機器的設定影響。
 
 const (
 	// skipStepsJob 是兩個略過步驟所在的 job 名稱。
 	skipStepsJob = "build"
-	// reportSkippedStepName 是 build job 裡輸出略過說明的步驟名稱。
-	reportSkippedStepName = "Report skipped release"
 	// scriptTimeout 是單一個 git 指令或一次步驟腳本最久可以執行的時間，超過就終止並視為失敗，避免測試卡住。
 	scriptTimeout = 60 * time.Second
-	// warningCommandPrefix 是 GitHub 解析的 warning 命令的開頭，輸出的一行以它開頭才會顯示成 warning。
-	warningCommandPrefix = "::warning::"
-	// noticeCommandPrefix 是 GitHub 解析的 notice 命令的開頭，輸出的一行以它開頭才會顯示成 notice。
-	noticeCommandPrefix = "::notice::"
+	// commandKey 是 GitHub 解析 workflow 命令的標記：一行輸出 (去掉行首空白之後) 以它開頭，runner 就會嘗試把這一行當成 workflow 命令，
+	// 標準輸出與標準錯誤都一樣。
+	commandKey = "::"
+	// commandIndentChars 是 runner 在判斷一行是不是 workflow 命令之前，會先從行首去掉的字元 (空白與 tab)。
+	commandIndentChars = " \t"
+	// warningCommand 是 warning 命令的名稱：寫成 ::warning::訊息，或帶參數的 ::warning 參數::訊息，GitHub 都會顯示成 warning。
+	warningCommand = "warning"
+	// noticeCommand 是 notice 命令的名稱：寫成 ::notice::訊息，或帶參數的 ::notice 參數::訊息，GitHub 都會顯示成 notice。
+	noticeCommand = "notice"
 	// otherLineTagPrefix 是「另一條發版線」的 tag 前綴，用來確認 main 的版號只有別條發版線的 tag 時，仍然要提醒。
 	otherLineTagPrefix = "other-line-v"
+	// unbornBranch 是臨時 repo 的 clone 在 git init 時的預設分支名稱：刻意不叫 main，而且它是未出生的分支 (沒有 commit)，
+	// 之後 checkout --detach 不會讓它變成實際存在的本機分支，clone 裡因此沒有任何本機分支。
+	unbornBranch = "unborn-checkout"
 )
 
-// 以下是 Report skipped release 步驟的測試 repo 用到的固定內容，三個路徑就是 Backend CD 呼叫端傳入的 skip_notice_paths。
-const (
-	// reportTag 是測試 repo 已經發布的 tag，也是步驟 env 的 TAG。
-	reportTag = "backend-v2.0.2"
+// 以下是 Report skipped release 步驟的測試 repo 用到的固定內容。三個要留意的路徑直接取自 backendSkipNoticePaths (Backend CD 呼叫端傳入的 skip_notice_paths，順序相同)，
+// 不另外再寫一份，它們的內容與順序由 TestBackendCDSkipsPublishedVersion 檢查。
+var (
 	// reportBackendDir 是後端程式的目錄，第一個要留意的路徑。
-	reportBackendDir = "apps/backend"
-	// reportBackendFile 是後端目錄底下的一個程式檔，改它就算改到 reportBackendDir。
-	reportBackendFile = "apps/backend/app/main.py"
+	reportBackendDir = backendSkipNoticePaths[0]
 	// reportTemplate 是 photo-resources 模板，第二個要留意的路徑。
-	reportTemplate = "infra/photo-resources.yaml"
+	reportTemplate = backendSkipNoticePaths[1]
 	// reportParameterFile 是 photo-resources 的正式參數檔，第三個要留意的路徑。
-	reportParameterFile = "infra/params/prod-photo-resources.json"
+	reportParameterFile = backendSkipNoticePaths[2]
+	// reportBackendFile 是後端目錄底下的一個程式檔，改它就算改到 reportBackendDir，所以它必須在 backendSkipNoticePaths[0] 底下。
+	reportBackendFile = reportBackendDir + "/app/main.py"
 )
+
+// reportTag 是 Report skipped release 步驟的測試 repo 已經發布的 tag，也是步驟 env 的 TAG。
+const reportTag = "backend-v2.0.2"
 
 // gitBaseArgs 是每個 git 指令都帶的全域選項：commit 需要的名字與信箱 (信箱用保留網域 .invalid，不會是真人)，
 // 以及 commit 與 tag 都不簽章 (測試 repo 沒有金鑰，tag 一律是 lightweight tag)。
@@ -129,13 +141,37 @@ func splitLines(output string) []string {
 	return strings.Split(strings.TrimSuffix(output, "\n"), "\n")
 }
 
+// startsWithCommandKey 判斷一行輸出是不是以 :: 開頭 (先去掉行首的空白與 tab，和 GitHub 的 runner 相同)；
+// 這樣的行 GitHub 都會嘗試解析成 workflow 命令，不論它出現在標準輸出還是標準錯誤。
+func startsWithCommandKey(line string) bool {
+	return strings.HasPrefix(strings.TrimLeft(line, commandIndentChars), commandKey)
+}
+
+// workflowCommandName 取出一行輸出的 workflow 命令名稱 (例如 warning、notice)；這一行不是 workflow 命令時 isCommand 是 false。
+// 兩種形式都算：::名稱::訊息，以及帶參數的 ::名稱 參數::訊息 (像 ::warning title=標題::訊息，GitHub 一樣會顯示成 warning)。
+// 不是命令的情況：不以 :: 開頭 (見 startsWithCommandKey)，或找不到結尾的 :: (runner 要求兩個 :: 都在)。
+func workflowCommandName(line string) (name string, isCommand bool) {
+	rest, found := strings.CutPrefix(strings.TrimLeft(line, commandIndentChars), commandKey)
+	if !found {
+		return "", false
+	}
+	header, _, closed := strings.Cut(rest, commandKey)
+	if !closed {
+		return "", false
+	}
+	name, _, _ = strings.Cut(header, " ")
+	return name, true
+}
+
 // scriptResult 是步驟腳本執行完的結果。
 type scriptResult struct {
 	// ExitCode 是 bash 結束時的結束碼。
 	ExitCode int
-	// Stdout 是腳本寫到標準輸出的每一行 (GitHub 只從標準輸出解析 workflow 命令)；沒有任何輸出時是空的。
+	// Stdout 是腳本寫到標準輸出的每一行，沒有任何輸出時是空的。
+	// GitHub 對標準輸出與標準錯誤的每一行都會嘗試解析 workflow 命令，這裡把兩者分開收集，是為了對標準輸出斷言行數與順序 (見 requireOutputLines)。
 	Stdout []string
-	// Stderr 是腳本寫到標準錯誤的全文，只用在失敗訊息，測試不對它斷言 (git 找不到檔案時印出錯誤是正常的)。
+	// Stderr 是腳本寫到標準錯誤的全文。除了失敗訊息，測試只檢查它沒有以 :: 開頭的行 (見 requireOutputLines)，
+	// 其他內容不斷言 (git 找不到檔案時印出的 fatal: 錯誤是正常的)。
 	Stderr string
 }
 
@@ -144,7 +180,7 @@ func (r scriptResult) String() string {
 	return fmt.Sprintf("結束碼 %d；標準輸出 %q；標準錯誤 %q", r.ExitCode, r.Stdout, r.Stderr)
 }
 
-// repoFixture 是一組臨時 git repo：origin 是「遠端」，clone 是它的 clone，步驟腳本在 clone 裡執行。
+// repoFixture 是一組臨時 git repo：origin 是「遠端」，clone 是比照 actions/checkout 從它取出的工作目錄，步驟腳本在 clone 裡執行。
 type repoFixture struct {
 	// t 是建立這組 repo 的測試，失敗訊息與暫存目錄都屬於它。
 	t *testing.T
@@ -156,7 +192,7 @@ type repoFixture struct {
 	env []string
 	// origin 是「遠端」repo 的目錄，commit 與 tag 都建立在這裡。
 	origin string
-	// clone 是 origin 的 clone 的目錄，cloneAt 之後才存在；步驟腳本以它當工作目錄。
+	// clone 是從 origin 取出的工作目錄，cloneAt 之後才存在；步驟腳本以它當工作目錄。
 	clone string
 }
 
@@ -236,21 +272,31 @@ func (f *repoFixture) tag(name, revision string) {
 	f.git(f.origin, "tag", name, revision)
 }
 
-// cloneAt 把「遠端」repo clone 到 f.clone (只用本機路徑，不連網；clone 之後就有 origin/main 與所有 tag)，
-// 再以 detached HEAD 切到 revision，樣子和 GitHub 上 checkout 觸發 run 的那個 commit 相同。
+// cloneAt 比照 actions/checkout 以 SHA 加 fetch-depth: 0 取出 revision 的做法，在 f.clone 建立工作目錄 (只用本機路徑，不連網)：
+// git init 建立空 repo、加入 origin、把所有遠端分支抓成 refs/remotes/origin/* 並抓所有 tag，最後以 detached HEAD 切到 revision。
+// 結果只有 origin/* 遠端分支與 tag，沒有任何本機分支 (所以也沒有本機 main)，HEAD 停在 revision，而 revision 可以落後於 origin/main。
+// 不能改用 git clone：clone 會留下指向 origin 預設分支的本機 main，腳本誤用 main 時，這個測試就看不出來，但在 GitHub 上會失敗。
 func (f *repoFixture) cloneAt(revision string) {
 	f.t.Helper()
-	f.git(f.root, "clone", "--quiet", f.origin, f.clone)
+	f.git(f.root, "init", "--quiet", "-b", unbornBranch, f.clone)
+	f.git(f.clone, "remote", "add", "origin", f.origin)
+	f.git(f.clone, "fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*")
 	f.git(f.clone, "checkout", "--quiet", "--detach", revision)
+
+	// 確認真的沒有任何本機分支 (任何一個都不行，尤其是 main)：有人改回 git clone 或多建分支時，立刻讓測試失敗
+	if branches := f.git(f.clone, "for-each-ref", "--format=%(refname)", "refs/heads"); branches != "" {
+		f.t.Fatalf("clone 不能有任何本機分支 (GitHub 以 SHA 取出時只有 origin/* 與 tag)，實際有：%s", strings.ReplaceAll(branches, "\n", "、"))
+	}
 }
 
 // run 在 clone 裡執行步驟的 run 腳本：env 是測試給定的步驟環境變數，鍵必須和 workflow 步驟宣告的 env 剛好相同；
 // 腳本寫成檔案 (放在 clone 之外，不會變成 repo 的內容)，以 bash --noprofile --norc -eo pipefail 執行，
-// 和 GitHub 對 shell: bash 的作法相同。回傳結束碼與輸出；bash 無法啟動時讓測試立刻失敗。
+// 和 GitHub 對 shell: bash 的作法相同。回傳結束碼與輸出；步驟不是 run 步驟 (沒有腳本，空腳本會「成功」而且沒有輸出，讓測試空轉)、
+// 或 bash 無法啟動時，讓測試立刻失敗。
 func (f *repoFixture) run(step stepView, env map[string]string) scriptResult {
 	f.t.Helper()
 	if step.Run == "" {
-		f.t.Fatalf("步驟 %q 沒有 run 腳本，無法執行", step.Name)
+		f.t.Fatalf("步驟 %q 必須是 run 步驟 (這個測試要執行它的腳本)，實際沒有 run 腳本", step.Name)
 	}
 	if given, declared := slices.Sorted(maps.Keys(env)), slices.Sorted(maps.Keys(step.Env)); !slices.Equal(given, declared) {
 		f.t.Fatalf("步驟 %q 在 workflow 宣告的 env 是 %q，測試給定的是 %q：兩邊必須剛好相同，否則測試會拿缺值的環境變數執行腳本 (或漏給新增的變數)", step.Name, declared, given)
@@ -288,15 +334,12 @@ func (f *repoFixture) run(step stepView, env map[string]string) scriptResult {
 	return result
 }
 
-// loadSkipStep 從 Backend CD 的 reusable workflow 的 build job，依名稱取出一個略過步驟，找不到或不是 run 步驟時讓測試立刻失敗。
+// loadSkipStep 從 Backend CD 的 reusable workflow 的 build job，依名稱取出一個略過步驟，找不到時讓測試立刻失敗；
+// 步驟是不是 run 步驟 (有沒有腳本可以執行) 由 run 檢查。
 func loadSkipStep(t *testing.T, name string) stepView {
 	t.Helper()
 	_, steps := loadBackendCD(t)
-	step := mustStepByName(t, steps[skipStepsJob], skipStepsJob, name)
-	if step.Run == "" {
-		t.Fatalf("job %s 的步驟 %q 必須是 run 步驟 (這個測試要執行它的腳本)", skipStepsJob, name)
-	}
-	return step
+	return mustStepByName(t, steps[skipStepsJob], skipStepsJob, name)
 }
 
 // requireSuccess 確認腳本以結束碼 0 結束；不是 0 時讓測試立刻失敗 (結束碼不對時，後面對輸出的檢查沒有意義)。
@@ -307,16 +350,25 @@ func (r scriptResult) requireSuccess(t *testing.T) {
 	}
 }
 
-// requireOutputLines 確認標準輸出剛好有 len(prefixes) 行，而且第 i 行以 prefixes[i] 開頭 (workflow 命令)；
-// 不傳 prefixes 代表整個步驟沒有任何輸出。行數不對時讓測試立刻失敗，之後可以放心取用 result.Stdout 的各行。
-func requireOutputLines(t *testing.T, result scriptResult, prefixes ...string) {
+// requireOutputLines 確認步驟的輸出裡，GitHub 會解析的 workflow 命令剛好是 commands 依序列出的那些：
+//   - 標準錯誤沒有任何以 :: 開頭的行 (GitHub 對標準錯誤的每一行也會解析 workflow 命令，這樣的行會多出一個沒被算進來的 warning 或 notice；
+//     git 的錯誤訊息以 fatal: 開頭，不受影響)；
+//   - 標準輸出剛好有 len(commands) 行，第 i 行是名稱為 commands[i] 的 workflow 命令 (::名稱::訊息 與帶參數的 ::名稱 參數::訊息 兩種形式都算，見 workflowCommandName)。
+//
+// 不傳 commands 代表整個步驟沒有任何輸出。標準輸出的行數不對時讓測試立刻失敗，之後可以放心取用 result.Stdout 的各行。
+func requireOutputLines(t *testing.T, result scriptResult, commands ...string) {
 	t.Helper()
-	if len(result.Stdout) != len(prefixes) {
-		t.Fatalf("標準輸出必須剛好 %d 行，實際有 %d 行：%v", len(prefixes), len(result.Stdout), result)
+	for i, line := range splitLines(result.Stderr) {
+		if startsWithCommandKey(line) {
+			t.Errorf("標準錯誤的第 %d 行以 %s 開頭，GitHub 一樣會把它解析成 workflow 命令 (會多出一個沒被算進來的 warning 或 notice)，實際是 %q", i+1, commandKey, line)
+		}
 	}
-	for i, prefix := range prefixes {
-		if !strings.HasPrefix(result.Stdout[i], prefix) {
-			t.Errorf("標準輸出的第 %d 行必須以 %s 開頭 (GitHub 才會解析成 workflow 命令)，實際是 %q", i+1, prefix, result.Stdout[i])
+	if len(result.Stdout) != len(commands) {
+		t.Fatalf("標準輸出必須剛好 %d 行，實際有 %d 行：%v", len(commands), len(result.Stdout), result)
+	}
+	for i, command := range commands {
+		if name, isCommand := workflowCommandName(result.Stdout[i]); !isCommand || name != command {
+			t.Errorf("標準輸出的第 %d 行必須是 %s 命令 (寫成 ::%s::訊息 或 ::%s 參數::訊息，GitHub 才會解析成 %s)，實際是 %q", i+1, command, command, command, command, result.Stdout[i])
 		}
 	}
 }
@@ -460,7 +512,7 @@ func TestSkipStepWarnReportsUnreleasedMainVersion(t *testing.T) {
 					result := f.run(step, kind.stepEnv())
 
 					result.requireSuccess(t)
-					requireOutputLines(t, result, warningCommandPrefix)
+					requireOutputLines(t, result, warningCommand)
 					requireContains(t, result.Stdout[0], "warning 的內容", kind.next, kind.tagPrefix+kind.next)
 				})
 			}
@@ -512,7 +564,7 @@ func TestSkipStepWarnReportsUnreadableMainVersion(t *testing.T) {
 					result := f.run(step, kind.stepEnv())
 
 					result.requireSuccess(t)
-					requireOutputLines(t, result, warningCommandPrefix)
+					requireOutputLines(t, result, warningCommand)
 					requireContains(t, result.Stdout[0], "warning 的內容", kind.path)
 				})
 			}
@@ -520,22 +572,37 @@ func TestSkipStepWarnReportsUnreadableMainVersion(t *testing.T) {
 	}
 }
 
+// reportHistory 描述 Report skipped release 步驟的測試 repo 在 reportTag 之後的歷史：被檢查的 commit 是哪一個，以及它之後 origin/main 上還有哪些 commit。
+// 兩個欄位都是 commit 的清單，每一個 map (路徑 -> 新內容) 建立一個 commit，依序排列。
+type reportHistory struct {
+	// commitsAfterTag 是 reportTag 之後、一直到被檢查的 commit 為止的 commit；被檢查的 commit 是最後一個，沒有的話就是打上 reportTag 的那個 commit。
+	// clone 之後 HEAD 停在被檢查的 commit，也就是 GitHub 上 actions/checkout 以 SHA 取出的、觸發這次 run 的那個 commit。
+	commitsAfterTag []map[string]string
+	// commitsAfterChecked 是被檢查的 commit 之後，才合併進 origin/main 的 commit：它們不屬於被檢查的 commit，所以不能被算進「自 tag 以來的變更」；
+	// 有的話，clone 之後 origin/main 比 HEAD 新 (GitHub 上常見：CD 開始執行時，main 已經有更新的 commit)，沒有的話兩者相同。
+	commitsAfterChecked []map[string]string
+}
+
 // newReportFixture 建立 Report skipped release 步驟的測試 repo：第一個 commit 建立三個要留意的路徑底下的檔案 (reportBackendFile 在 reportBackendDir 底下)，
-// 並打上 reportTag；之後 commitsAfterTag 的每一個 map (路徑 -> 新內容) 各建立一個 commit；clone 之後 HEAD 停在最後一個 commit。
-func newReportFixture(t *testing.T, tools scriptTools, commitsAfterTag ...map[string]string) *repoFixture {
+// 並打上 reportTag；接著依 history 建立 commit，clone 之後 HEAD 停在被檢查的 commit (見 reportHistory)。
+func newReportFixture(t *testing.T, tools scriptTools, history reportHistory) *repoFixture {
 	t.Helper()
 	f := newRepoFixture(t, tools)
-	head := f.commit("release 2.0.2", map[string]string{
+	// checked 是被檢查的 commit，先是打上 reportTag 的 commit，之後被 history.commitsAfterTag 的最後一個 commit 取代
+	checked := f.commit("release 2.0.2", map[string]string{
 		"apps/backend/pyproject.toml": "[project]\nname = \"backend\"\nversion = \"2.0.2\"\n",
 		reportBackendFile:             "version 1\n",
 		reportTemplate:                "version 1\n",
 		reportParameterFile:           "{}\n",
 	})
-	f.tag(reportTag, head)
-	for i, files := range commitsAfterTag {
-		head = f.commit(fmt.Sprintf("change %d after the tag", i+1), files)
+	f.tag(reportTag, checked)
+	for i, files := range history.commitsAfterTag {
+		checked = f.commit(fmt.Sprintf("change %d after the tag", i+1), files)
 	}
-	f.cloneAt(head)
+	for i, files := range history.commitsAfterChecked {
+		f.commit(fmt.Sprintf("change %d after the checked commit", i+1), files)
+	}
+	f.cloneAt(checked)
 	return f
 }
 
@@ -559,7 +626,7 @@ func reportedCommitCount(t *testing.T, line string) (count int, found bool) {
 // wantCommits 沒有列出的路徑預期沒有變更：那一行不寫 commit 數 (寫 0 也算沒有變更)。
 func requireSkipReport(t *testing.T, result scriptResult, tag string, paths []string, wantCommits map[string]int) {
 	t.Helper()
-	requireOutputLines(t, result, slices.Repeat([]string{noticeCommandPrefix}, len(paths)+1)...)
+	requireOutputLines(t, result, slices.Repeat([]string{noticeCommand}, len(paths)+1)...)
 	requireContains(t, result.Stdout[0], "第 1 行 (說明已經發布)", tag)
 
 	for i, path := range paths {
@@ -589,17 +656,21 @@ func requireSkipReport(t *testing.T, result scriptResult, tag string, paths []st
 // backend-v2.0.2 之後只有一個 commit 改了 infra/photo-resources.yaml，SKIP_NOTICE_PATHS 取自 Backend CD 呼叫端真正傳入的 skip_notice_paths 輸入 (三個路徑)，
 // 結束碼 0；依序輸出一行含 backend-v2.0.2 的 ::notice::，接著三個路徑各一行 ::notice::，
 // 只有 infra/photo-resources.yaml 那一行寫出 1 個 commit，apps/backend 與 infra/params/prod-photo-resources.json 沒有變更。
+// 這個 Example 的前提只有「tag 之後一個 commit 改了模板」，所以 origin/main 在被檢查的 commit 之後沒有多的 commit (不像 TestSkipStepReportCountsCommitsPerPath)。
 func TestSkipStepReportMarksChangedPaths(t *testing.T) {
 	tools := requireScriptTools(t)
-	step := loadSkipStep(t, reportSkippedStepName)
+	step := loadSkipStep(t, backendReportStepName)
 
-	// noticePaths 是呼叫端真正傳入的 skip_notice_paths，測試 repo 的檔案依這三個路徑建立，所以順序與內容都必須相同
+	// noticePaths 是呼叫端真正傳入的 skip_notice_paths；測試 repo 的檔案取自 backendSkipNoticePaths 的三個路徑，
+	// 所以呼叫端傳入的內容與順序必須和它相同，否則步驟檢查的路徑和測試 repo 對不起來 (這裡先失敗，免得後面的失敗訊息讓人看不懂)
 	noticePaths := backendCallerInputs(t)["skip_notice_paths"]
-	if got, want := inputLines(noticePaths), []string{reportBackendDir, reportTemplate, reportParameterFile}; !slices.Equal(got, want) {
-		t.Fatalf("Backend CD 呼叫端傳入的 skip_notice_paths 是 %q，這個測試的 repo 是依 %q 建立的，兩邊必須相同", got, want)
+	if got := inputLines(noticePaths); !slices.Equal(got, backendSkipNoticePaths) {
+		t.Fatalf("Backend CD 呼叫端傳入的 skip_notice_paths 是 %q，這個測試的 repo 是依 backendSkipNoticePaths (%q) 建立的，兩邊必須相同", got, backendSkipNoticePaths)
 	}
 
-	f := newReportFixture(t, tools, map[string]string{reportTemplate: "version 2\n"})
+	f := newReportFixture(t, tools, reportHistory{
+		commitsAfterTag: []map[string]string{{reportTemplate: "version 2\n"}},
+	})
 	result := f.run(step, map[string]string{"TAG": reportTag, "SKIP_NOTICE_PATHS": noticePaths})
 
 	result.requireSuccess(t)
@@ -608,23 +679,29 @@ func TestSkipStepReportMarksChangedPaths(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Skip an unchanged backend version
 // TestSkipStepReportCountsCommitsPerPath 實際執行 Report skipped release 步驟，確認每個路徑各自計算自 tag 以來動到它的 commit 數：
-// tag 之後 apps/backend 有 2 個 commit、infra/photo-resources.yaml 有 1 個 (其中一個 commit 同時改了這兩個路徑，兩邊各算一次)、
-// infra/params/prod-photo-resources.json 沒有，另外還有一個只改無關檔案的 commit，不能被算進任何路徑。
-// 計數範圍被改壞 (例如不限定路徑、改成數整段歷史而不是 tag 之後、把三個路徑合併成一次查詢) 時，數字都會和這裡的預期不同。
+// tag 之後 apps/backend 有 2 個 commit、infra/photo-resources.yaml 有 1 個 (其中一個 commit 同時改了這兩個路徑，兩邊各算一次)，
+// 另外還有一個只改無關檔案的 commit，不能被算進任何路徑。
+// 被檢查的 commit 之後，origin/main 還有一個只改 infra/params/prod-photo-resources.json 的 commit (HEAD 比 origin/main 舊，沒有本機 main)：
+// 它不屬於被檢查的 commit，所以這個參數檔預期沒有變更 (0 個 commit)；計數的終點若不是 HEAD (改成 origin/main 會多算 1 個，改成本機 main 會因為沒有這個分支而失敗)，結果就和預期不同。
+// 計數範圍被改壞 (例如不限定路徑、改成數整段歷史而不是 tag 之後、把三個路徑合併成一次查詢) 時，數字也都會和這裡的預期不同。
 func TestSkipStepReportCountsCommitsPerPath(t *testing.T) {
 	tools := requireScriptTools(t)
-	step := loadSkipStep(t, reportSkippedStepName)
+	step := loadSkipStep(t, backendReportStepName)
 
-	f := newReportFixture(t, tools,
-		map[string]string{reportBackendFile: "version 2\n"},
-		map[string]string{reportBackendFile: "version 3\n", reportTemplate: "version 2\n"},
-		map[string]string{"README.md": "與三個路徑無關的變更\n", "infra/params/test-photo-resources.json": "{}\n"},
-	)
-	paths := []string{reportBackendDir, reportTemplate, reportParameterFile}
-	result := f.run(step, map[string]string{"TAG": reportTag, "SKIP_NOTICE_PATHS": strings.Join(paths, "\n") + "\n"})
+	f := newReportFixture(t, tools, reportHistory{
+		commitsAfterTag: []map[string]string{
+			{reportBackendFile: "version 2\n"},
+			{reportBackendFile: "version 3\n", reportTemplate: "version 2\n"},
+			{"README.md": "與三個路徑無關的變更\n", "infra/params/test-photo-resources.json": "{}\n"},
+		},
+		commitsAfterChecked: []map[string]string{
+			{reportParameterFile: "{\"changed\": \"after the checked commit\"}\n"},
+		},
+	})
+	result := f.run(step, map[string]string{"TAG": reportTag, "SKIP_NOTICE_PATHS": strings.Join(backendSkipNoticePaths, "\n") + "\n"})
 
 	result.requireSuccess(t)
-	requireSkipReport(t, result, reportTag, paths, map[string]int{reportBackendDir: 2, reportTemplate: 1})
+	requireSkipReport(t, result, reportTag, backendSkipNoticePaths, map[string]int{reportBackendDir: 2, reportTemplate: 1})
 }
 
 // TestSkipStepReportWithoutPaths 實際執行 Report skipped release 步驟，確認呼叫端沒有指定要留意的路徑 (SKIP_NOTICE_PATHS 是空白) 時：
@@ -632,12 +709,14 @@ func TestSkipStepReportCountsCommitsPerPath(t *testing.T) {
 // 這是步驟的另一個分支，spec 沒有對應的 Scenario，所以沒有 spectra-scenario 標註。
 func TestSkipStepReportWithoutPaths(t *testing.T) {
 	tools := requireScriptTools(t)
-	step := loadSkipStep(t, reportSkippedStepName)
+	step := loadSkipStep(t, backendReportStepName)
 
-	f := newReportFixture(t, tools, map[string]string{reportTemplate: "version 2\n"})
+	f := newReportFixture(t, tools, reportHistory{
+		commitsAfterTag: []map[string]string{{reportTemplate: "version 2\n"}},
+	})
 	result := f.run(step, map[string]string{"TAG": reportTag, "SKIP_NOTICE_PATHS": ""})
 
 	result.requireSuccess(t)
-	requireOutputLines(t, result, noticeCommandPrefix)
+	requireOutputLines(t, result, noticeCommand)
 	requireContains(t, result.Stdout[0], "唯一的一行 notice", reportTag)
 }

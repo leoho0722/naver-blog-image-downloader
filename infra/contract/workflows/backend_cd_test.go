@@ -78,6 +78,8 @@ const (
 	backendSkipStepCondition = backendNotSkippedCondition + " && " + backendHasImageCondition
 	// backendSkipReportCondition 是 build job 裡輸出略過說明的步驟，以及略過時提醒 main 版號還沒有 tag 的步驟的 if：只在版號已發布而略過時執行。
 	backendSkipReportCondition = "steps.version.outputs.skip == 'true'"
+	// backendReportStepName 是 build job 裡「略過時輸出略過說明 (自 tag 以來各路徑有沒有變更)」的步驟名稱。
+	backendReportStepName = "Report skipped release"
 	// backendWarnStepName 是 build job 裡「略過時，main 宣告的版號還沒有 tag 就輸出 warning」的步驟名稱。
 	backendWarnStepName = "Warn if main's version is unreleased"
 	// backendReleaseTitle 是 release job 建立 Release 的標題：元件名稱加上版號，元件名稱由呼叫端傳入。
@@ -1337,7 +1339,7 @@ func TestBackendCDReservesSkipForExistingTag(t *testing.T) {
 			t.Errorf("步驟 %q 有預期之外的 if (%q)：輸入檢查、版號步驟等不能因為略過而不執行 (版號步驟裡 main 版號的比對只在沒有略過時執行，那是步驟內部的判斷，不是步驟的 if)", step.Name, step.If)
 		}
 	}
-	report := mustStepByName(t, steps["build"], "build", "Report skipped release")
+	report := mustStepByName(t, steps["build"], "build", backendReportStepName)
 	if report.If != backendSkipReportCondition {
 		t.Errorf("輸出略過說明的步驟的 if 必須是 %q，實際是 %q", backendSkipReportCondition, report.If)
 	}
@@ -1869,7 +1871,7 @@ func TestBackendDeployWorkflowReadVersionIsIdentical(t *testing.T) {
 // 步驟「結論一律成功」由 TestBackendDeployWorkflowWarnStepNeverFails 檢查；這個看守測試只讀腳本的文字，實際執行腳本的結果 (範例 Main declares 2.0.3 after backend-v2.0.2、已有 tag、讀不到版號) 由 skip_steps_behavior_test.go 的 TestSkipStepWarn* 在臨時 git repo 執行檢查。
 func TestBackendDeployWorkflowWarnsWhenMainVersionUnreleased(t *testing.T) {
 	_, steps := loadBackendCD(t)
-	report := mustStepByName(t, steps["build"], "build", "Report skipped release")
+	report := mustStepByName(t, steps["build"], "build", backendReportStepName)
 	warn := mustStepByName(t, steps["build"], "build", backendWarnStepName)
 
 	// 位置與條件：Report skipped release 之後，建置、儲存、上傳映像的步驟之前；if 和 Report skipped release 相同

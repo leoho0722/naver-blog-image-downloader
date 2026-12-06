@@ -73,7 +73,7 @@ build job 在 Report skipped release 之後新增一個獨立的步驟 `Warn if 
 
 ### 兩個略過步驟以行為測試實際執行腳本
 
-在 `infra/contract/workflows` 新增行為測試：從 `deploy-backend-component.yml` 的 build job 取出 `Warn if main's version is unreleased` 與 `Report skipped release` 兩個步驟的 `run` 腳本，在 `t.TempDir()` 建立臨時 git repo（一個當遠端、一個 clone，提供 `origin/main` 與 tag），步驟 `env` 的值由測試直接給定（`${{ }}` 運算式只有 GitHub 會展開），以 GitHub 對 `shell: bash` 使用的 `/bin/bash --noprofile --norc -eo pipefail` 執行，檢查結束碼與輸出。
+在 `infra/contract/workflows` 新增行為測試：從 `deploy-backend-component.yml` 的 build job 取出 `Warn if main's version is unreleased` 與 `Report skipped release` 兩個步驟的 `run` 腳本，在 `t.TempDir()` 建立臨時 git repo（一個當遠端；另一個比照 actions/checkout 以 SHA 取出的做法，只 fetch 遠端分支到 `origin/*` 與所有 tag、沒有本機分支、detached HEAD，被檢查的 commit 可以落後於 `origin/main`），步驟 `env` 的值由測試直接給定（`${{ }}` 運算式只有 GitHub 會展開），以 PATH 找到的 bash 加上 GitHub 對 `shell: bash` 使用的參數 `--noprofile --norc -eo pipefail` 執行，檢查結束碼、標準輸出與標準錯誤（GitHub 兩者都會解析 workflow 命令）。
 
 - 理由：現有的看守測試讀的是腳本文字（會失敗的指令只在 `if` 條件裡、沒有 `exit`），能擋住結構被改壞，卻看不到分支實際輸出的值：warning 有沒有寫出 `main` 的版號與缺少的 tag，略過說明替每個路徑算出幾個 commit。這兩個步驟都由分支決定輸出，屬於要測試的範圍。warning 原本只在任務 1.2 以 scratchpad 的臨時 git repo 手動模擬一次，之後修改腳本的人沒有東西擋；改成永久的測試，由 Infra CI 每次執行。
 - 斷言的對象：GitHub 會解析的 workflow 命令（`::warning::`、`::notice::`）、填進去的值（版號、tag、路徑、commit 數）、行數與順序、結束碼；不比對整句措辭，句子改寫不應讓測試失敗。
@@ -190,7 +190,7 @@ Python、Go、Web 都不升版：這次沒有改到會部署的程式。合併�
   - `actionlint` 沒有新錯誤（main 上既有的 `deploy-pages.yml` SC2336 除外）；`cfn-lint infra/*.yaml infra/platform/*.yaml` 通過。
   - 每個任務修改 workflow 前，新的看守測試會失敗；修改後通過。
   - 把 `backend-v2.0.2` 的 `infra/api-gateway.yaml` 與新的 `infra/platform/api-gateway.yaml` 各自解析成資料結構（忽略註解）後相同。
-  - `infra/contract/workflows` 的行為測試以 `/bin/bash --noprofile --norc -eo pipefail`（GitHub 對 `shell: bash` 使用的參數）實際執行 warning 步驟與略過說明步驟的腳本：`main` 宣告的版號沒有 tag 時輸出 warning、有 tag 時沒有輸出、版號檔讀不到時輸出另一種 warning，三種情況都以 0 結束，pyproject 與純文字兩種版號檔都涵蓋；略過說明對每個路徑輸出一行 notice，commit 數正確。把腳本的 warning 分支拿掉，或把 commit 數的計算改壞時，測試失敗。（任務 1.2 實作時先以 scratchpad 的臨時 git repo 手動模擬過，結果記在 tasks.md 的變更紀錄；之後改由這個測試永久檢查。）
+  - `infra/contract/workflows` 的行為測試以 PATH 找到的 bash 加上 `--noprofile --norc -eo pipefail`（GitHub 對 `shell: bash` 的做法）實際執行 warning 步驟與略過說明步驟的腳本：`main` 宣告的版號沒有 tag 時輸出 warning、有 tag 時沒有輸出、版號檔讀不到時輸出另一種 warning，三種情況都以 0 結束，pyproject 與純文字兩種版號檔都涵蓋；略過說明對每個路徑輸出一行 notice，commit 數正確。把腳本的 warning 分支拿掉，或把 commit 數的計算改壞時，測試失敗。（任務 1.2 實作時先以 scratchpad 的臨時 git repo 手動模擬過，結果記在 tasks.md 的變更紀錄；之後改由這個測試永久檢查。）
   - 在 scratchpad 的副本把 photo-resources 的 `PythonFunctionArn` export 改名時，`platform` 的對照測試失敗。
 - PR 上：Backend CI、Backend Go CI、Infra CI 與新的 Platform CI 都被觸發並通過。
 - 合併後的 main：
