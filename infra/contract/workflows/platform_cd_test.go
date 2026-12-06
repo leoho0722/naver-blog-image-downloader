@@ -15,7 +15,7 @@ import (
 //   - platform-cd.yml 是呼叫端：只有觸發條件 (workflow_run，接在 Platform CI 之後)、workflow 層級的權限與 concurrency、
 //     一個帶來源條件的呼叫 job，以及傳入平台元件的輸入與 secret。它不傳三個映像輸入 (dockerfile_path、build_context、ecr_repository)，
 //     所以不建置、不載入、不推送任何映像，只更新 prod-api-gateway 一個 stack。
-//   - deploy-backend-component.yml 是被呼叫的 reusable workflow，步驟與 job 的保護由 backend_cd_test.go 檢查；
+//   - deploy-component.yml 是被呼叫的 reusable workflow，步驟與 job 的保護由 backend_cd_test.go 檢查；
 //     這個檔案只檢查平台這一邊傳進去的值、平台才有的設定 (沒有映像、版號已發布時略過、版號檔放在 infra/platform)，
 //     以及平台與 Python、Go 兩條發版線互不牽動。
 //
@@ -197,7 +197,7 @@ func TestPlatformCDTriggerAndWorkflowSettings(t *testing.T) {
 	}
 }
 
-// TestPlatformCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-backend-component.yml 呼叫 reusable workflow，
+// TestPlatformCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-component.yml 呼叫 reusable workflow，
 // 而且只是呼叫 (沒有 runs-on、steps 與 environment，所以呼叫端沒有任何 run，也就沒有展開 ${{ }} 的指令)；
 // 傳入的輸入都是 reusable workflow 宣告過的，必填的輸入都有傳；
 // secret 以指名的方式逐一傳入 (不是 inherit)，鍵剛好是 AWS_ACCOUNT_ID 加 release 用的四個 LKAI_* 金鑰，每個都是同名的 ${{ secrets.<名稱> }}
@@ -274,7 +274,7 @@ func TestPlatformCDCallerPassesPlatformInputs(t *testing.T) {
 // 呼叫端沒有傳 dockerfile_path、build_context、ecr_repository 三個輸入；
 // reusable workflow 的這三個輸入預設值都是空字串，空字串就是「沒有填」，
 // 而 build job 建置、儲存、上傳映像的步驟，與 deploy job 下載、載入映像、登入 ECR、推送映像的步驟，if 都要求 ecr_repository 不是空字串
-// (其他步驟的細節由 TestBackendDeployWorkflowImageStepsNeedImage 檢查，這裡確認 Platform CD 走的是那條「沒有映像」的路)。
+// (其他步驟的細節由 TestDeployComponentWorkflowImageStepsNeedImage 檢查，這裡確認 Platform CD 走的是那條「沒有映像」的路)。
 func TestPlatformCDPassesNoImageInputs(t *testing.T) {
 	inputs := platformCallerInputs(t)
 	for _, name := range backendImageInputs {
@@ -519,7 +519,7 @@ func TestPlatformCDGrantsReusableJobPermissions(t *testing.T) {
 // 而且不含測試環境的參數檔；
 // reusable workflow 在 skip 時 deploy 的 if 多一個「skip 不是 true」的條件 (不推送映像、不更新 stack)，
 // release 依賴 deploy (也跟著略過)，輸出略過說明的步驟取用呼叫端傳入的路徑 (逐一列出每個路徑的結果，見 TestBackendGoCDReportsEachNoticePath)，
-// 略過時另外有「Warn if main's version is unreleased」步驟 (條件與略過說明相同，由 TestBackendDeployWorkflowWarnsWhenMainVersionUnreleased 檢查細節)；
+// 略過時另外有「Warn if main's version is unreleased」步驟 (條件與略過說明相同，由 TestDeployComponentWorkflowWarnsWhenMainVersionUnreleased 檢查細節)；
 // 版號步驟先判斷 tag 是否已存在，讀出並比對 origin/main 版號的動作只在沒有略過時執行：
 // 略過不會部署任何東西，所以不比對版號，沒有 bump 版號的 commit 在 main 剛好有人 bump 時是略過 (有 notice)，不是失敗。
 // 路徑的變更都會觸發 Platform CI 由 TestPlatformCIReachesEveryReleasePath 檢查 (沒有觸發就不會有 Platform CD，也就看不到略過說明)。

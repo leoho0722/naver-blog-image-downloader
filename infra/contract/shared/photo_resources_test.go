@@ -336,10 +336,10 @@ func TestPhotoResourcesReferenceOnlyFunctionalConditions(t *testing.T) {
 		if resource.Condition != "" {
 			referenced[resource.Condition] = true
 		}
-		collectIfConditionNames(resource.Node, referenced)
+		contract.CollectIfConditionNames(resource.Node, referenced)
 
 		functions := make(map[string]bool)
-		collectIntrinsicNames(resource.Node, functions)
+		contract.CollectIntrinsicNames(resource.Node, functions)
 		for _, comparison := range []string{"Fn::Equals", "Fn::And", "Fn::Or", "Fn::Not", "Condition"} {
 			if functions[comparison] {
 				t.Errorf("資源 %s 直接使用了 %s：條件的比對只能寫在 Conditions 區段，資源只引用條件名稱", logicalID, comparison)
@@ -350,7 +350,7 @@ func TestPhotoResourcesReferenceOnlyFunctionalConditions(t *testing.T) {
 		if output.Condition != "" {
 			referenced[output.Condition] = true
 		}
-		collectIfConditionNames(output.Value, referenced)
+		contract.CollectIfConditionNames(output.Value, referenced)
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(referenced)) {
@@ -375,7 +375,7 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 		t.Run(stack, func(t *testing.T) {
 			view := loadPhotoResources(t, stack, nil)
 
-			for _, text := range collectStrings(view.Template.Document) {
+			for _, text := range contract.CollectStrings(view.Template.Document) {
 				lowered := strings.ToLower(text)
 				for _, word := range forbiddenWords {
 					if strings.Contains(lowered, word) {
@@ -620,9 +620,9 @@ func TestPhotoResourcesGrantNoWhatsNewAccess(t *testing.T) {
 			// 角色的權限只來自附加的受管政策，不可以另外掛內嵌政策。
 			role := view.properties(t, pythonRoleID)
 			requireKeyMissing(t, stack+" 的 Python 執行角色", role, "Policies")
-			attached, isList := asStringList(role["ManagedPolicyArns"])
+			attached, isList := contract.AsStringList(role["ManagedPolicyArns"])
 			if !isList || len(attached) == 0 {
-				t.Fatalf("%s：Python 執行角色應該附加受管政策，實際是 %s", stack, describeValue(role["ManagedPolicyArns"]))
+				t.Fatalf("%s：Python 執行角色應該附加受管政策，實際是 %s", stack, contract.DescribeValue(role["ManagedPolicyArns"]))
 			}
 
 			statementCount := 0
@@ -631,18 +631,18 @@ func TestPhotoResourcesGrantNoWhatsNewAccess(t *testing.T) {
 				logicalID := strings.TrimSuffix(strings.TrimPrefix(reference, "${"), "}")
 				for _, statement := range view.policyStatements(t, logicalID) {
 					statementCount++
-					if strings.Contains(strings.ToLower(statement.Sid), retiredWhatsNewWord) {
+					if strings.Contains(strings.ToLower(statement.Sid), contract.RetiredWhatsNewWord) {
 						t.Errorf("%s：政策 %s 的 statement %q 的 Sid 含有已移除的 What's New", stack, logicalID, statement.Sid)
 					}
 					for _, resource := range statement.Resources {
-						if strings.Contains(strings.ToLower(resource), retiredWhatsNewWord) {
+						if strings.Contains(strings.ToLower(resource), contract.RetiredWhatsNewWord) {
 							t.Errorf("%s：政策 %s 的 statement %q 的資源 %q 指向已移除的 whatsnew/", stack, logicalID, statement.Sid, resource)
 						}
 					}
 					for operator, keys := range statement.Conditions {
 						for key, values := range keys {
 							for _, value := range values {
-								if strings.Contains(strings.ToLower(value), retiredWhatsNewWord) {
+								if strings.Contains(strings.ToLower(value), contract.RetiredWhatsNewWord) {
 									t.Errorf("%s：政策 %s 的 statement %q 的條件 %s 的 %s 含有已移除的 whatsnew/：%q", stack, logicalID, statement.Sid, operator, key, value)
 								}
 							}
@@ -679,10 +679,10 @@ func TestPhotoResourcesHeadObjectLintIgnore(t *testing.T) {
 	usesHeadObject := 0
 	for _, logicalID := range slices.Sorted(maps.Keys(tpl.Resources)) {
 		resource := tpl.Resources[logicalID]
-		uses := slices.Contains(collectStrings(resource.Node), "s3:HeadObject")
+		uses := slices.Contains(contract.CollectStrings(resource.Node), "s3:HeadObject")
 		var ignored []string
 		if node, found := contract.Lookup(resource.Metadata, "cfn-lint", "config", "ignore_checks"); found {
-			ignored = collectStrings(node)
+			ignored = contract.CollectStrings(node)
 		}
 
 		switch {
@@ -791,13 +791,13 @@ func TestPhotoResourcesExports(t *testing.T) {
 					continue
 				}
 
-				value, err := view.render(output.Value)
+				value, err := view.Render(output.Value)
 				if err != nil {
 					t.Fatalf("%s：化簡輸出 %s 的值失敗：%v", stack, want.name, err)
 				}
 				requireString(t, stack+" 的輸出 "+want.name+" 的值", value, want.value)
 
-				exportName, err := view.render(output.ExportName)
+				exportName, err := view.Render(output.ExportName)
 				if err != nil {
 					t.Fatalf("%s：化簡輸出 %s 的 export 名稱失敗：%v", stack, want.name, err)
 				}
@@ -854,49 +854,10 @@ func TestPhotoResourcesCleanUpAfterFailedCreation(t *testing.T) {
 	}
 }
 
-// TestPhotoResourcesDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合分類表 (見 helpers_test.go 的 deletionClassification)，
-// 沒有列在分類表裡的資源類型也算失敗。
+// TestPhotoResourcesDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合根套件的分類表 (見 contract.CheckDeletionPolicies)，
+// 沒有列在分類表裡的資源類型也算失敗。分類表本身的檢查 (TestDeletionClassificationTable) 三份模板共用，只在根套件做一次。
 func TestPhotoResourcesDeletionPolicyClassification(t *testing.T) {
 	requireDeletionPolicyClassification(t, loadPhotoResources(t, photoResourcesStackTest, nil).Template)
-}
-
-// TestDeletionClassificationTable 確認分類表本身：持有資料的資源類型與附屬資源類型各自歸對類別，
-// 其中 AWS::Lambda::Url (只出現在匯入的過渡版本) 要列為預設刪除行為，未知的類型查不到。
-// 這份分類表與 infra/contract/platform、infra/contract/aiparser 的內容相同，所以三個套件各有一個同名的表格測試。
-func TestDeletionClassificationTable(t *testing.T) {
-	keepData := []string{
-		"AWS::S3::Bucket",
-		"AWS::ApiGatewayV2::Api",
-		"AWS::ApiGatewayV2::Stage",
-		"AWS::Lambda::Function",
-		"AWS::IAM::Role",
-		"AWS::IAM::ManagedPolicy",
-		"AWS::Logs::LogGroup",
-		"AWS::ECR::Repository",
-	}
-	defaultDelete := []string{
-		"AWS::ApiGatewayV2::Route",
-		"AWS::ApiGatewayV2::Integration",
-		"AWS::Lambda::Permission",
-		"AWS::Lambda::Url",
-	}
-
-	for _, resourceType := range keepData {
-		if class, classified := deletionClassOf(resourceType); !classified || class != deletionKeepData {
-			t.Errorf("資源類型 %s 應該歸在「持有資料或對外識別」(RetainExceptOnCreate) 這一類", resourceType)
-		}
-	}
-	for _, resourceType := range defaultDelete {
-		if class, classified := deletionClassOf(resourceType); !classified || class != deletionDefault {
-			t.Errorf("資源類型 %s 應該歸在「預設刪除行為」這一類", resourceType)
-		}
-	}
-	if _, classified := deletionClassOf("AWS::Unknown::Thing"); classified {
-		t.Error("分類表不應該認得未知的資源類型")
-	}
-	if want := len(keepData) + len(defaultDelete); len(deletionClassification) != want {
-		t.Errorf("分類表應該有 %d 列，實際有 %d 列；新增或移除分類時，請同步更新這個測試", want, len(deletionClassification))
-	}
 }
 
 // spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
@@ -928,7 +889,7 @@ func TestSharedFilesHaveNoAiParserSwitch(t *testing.T) {
 			if _, given := view.Given[switchParameter]; given {
 				t.Errorf("%s 的參數檔不應該含有 %s", view.Name, switchParameter)
 			}
-			for _, text := range collectStrings(view.Template.Document) {
+			for _, text := range contract.CollectStrings(view.Template.Document) {
 				if strings.Contains(text, switchParameter) || strings.Contains(text, switchCondition) {
 					t.Errorf("%s：模板仍然引用已移除的開關 (出現在 %q)", view.Name, text)
 				}
@@ -947,8 +908,8 @@ func TestSharedFilesHaveNoAccountIdentifiers(t *testing.T) {
 	// 檔案不存在時 requireNoAccountIdentifiers 會讓測試失敗，不會略過。
 	for _, path := range []string{
 		PhotoResourcesTemplate,
-		parameterFilePath(photoResourcesStackTest),
-		parameterFilePath(photoResourcesStackProd),
+		contract.ParameterFilePath(photoResourcesStackTest),
+		contract.ParameterFilePath(photoResourcesStackProd),
 	} {
 		t.Run(path, func(t *testing.T) {
 			requireNoAccountIdentifiers(t, path)

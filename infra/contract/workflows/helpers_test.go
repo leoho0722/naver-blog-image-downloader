@@ -784,10 +784,11 @@ func (stack productionStack) GetsImage() bool {
 
 // stackLinePattern 是 reusable workflow 的 stacks 輸入，每一行必須符合的格式，
 // 內容和 workflow 驗證輸入的步驟裡的 STACK_PATTERN 完全相同 (有測試逐字比對)：
-// <stack 名稱>|<模板>|<參數檔>|<映像參數名稱，沒有就留空>，這四個欄位依序是第 1、2、4、5 組括號 (模板欄位裡的子目錄也是一組，是第 3 組，用不到)。
-// stack 必須以 prod- 開頭，模板在 infra/ 底下 (或 infra/ 底下再一層只含小寫英數與連字號的子目錄，例如 infra/platform/api-gateway.yaml)，
+// <stack 名稱>|<模板>|<參數檔>|<映像參數名稱，沒有就留空>，這四個欄位依序是第 1、2、4、5 組括號 (模板欄位裡的 platform/ 也是一組，是第 3 組，不是 platform/ 時是空的，用不到)。
+// stack 必須以 prod- 開頭，模板只能放在 infra/ 根目錄 (例如 infra/x.yaml) 或 infra/platform/ (例如 infra/platform/api-gateway.yaml)，這是白名單：
+// 其他子目錄 (例如 infra/params/、infra/contract/) 與兩層以上的路徑都不接受；新增發版線的模板目錄時，要明確改這個格式與它的看守測試。
 // 參數檔是 infra/params/ 底下 prod- 開頭的 .json。
-const stackLinePattern = `^(prod-[a-z0-9-]+)[|](infra/([a-z0-9-]+/)?[A-Za-z0-9._-]+\.yaml)[|](infra/params/prod-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$`
+const stackLinePattern = `^(prod-[a-z0-9-]+)[|](infra/(platform/)?[A-Za-z0-9._-]+\.yaml)[|](infra/params/prod-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$`
 
 // stackLine 是編譯過的 stackLinePattern。
 var stackLine = regexp.MustCompile(stackLinePattern)
@@ -816,7 +817,7 @@ func parseStackLinesWithImage(text string, hasImage bool) (stacks []productionSt
 			problems = append(problems, fmt.Sprintf("這一行的格式不符，必須是 stack 名稱|模板|參數檔|映像參數名稱 (沒有映像參數就留空)：%q", redactDigits(line)))
 			continue
 		}
-		// 第 3 組括號是模板裡的子目錄，用不到，所以參數檔與映像參數名稱分別是第 4、5 組
+		// 第 3 組括號是模板裡的 platform/，用不到，所以參數檔與映像參數名稱分別是第 4、5 組
 		stack := productionStack{Name: match[1], Template: match[2], ParameterFile: match[4], ImageParameter: match[5]}
 		if seen[stack.Name] {
 			problems = append(problems, fmt.Sprintf("stack %s 重複出現", stack.Name))
@@ -949,10 +950,10 @@ type stackLinesCase struct {
 }
 
 // TestParseStackLines 確認 stacks 輸入的格式規則：每行 <stack 名稱>|<模板>|<參數檔>|<映像參數名稱>，
-// stack 必須以 prod- 開頭、模板在 infra/ 底下 (或 infra/ 底下再一層只含小寫英數與連字號的子目錄)、
+// stack 必須以 prod- 開頭、模板只能在 infra/ 根目錄或 infra/platform/ (白名單)、
 // 參數檔是 infra/params/prod-*.json、映像參數名稱可以留空 (行尾仍要有 |)；
 // 空白行略過，行首有空白、少一個欄位、重複的 stack、沒有任何 stack 都不符合規定；
-// 模板的子目錄超過一層、含 ..、含大寫或底線也不符合規定。
+// 模板在 infra/params/、infra/contract/ 或其他子目錄底下、含 ..、含大寫或底線也不符合規定。
 // 接收映像的 stack 數量取決於有沒有映像：有映像 (parseStackLines) 時沒有任何 stack 接收映像不符合規定，
 // 沒有映像 (parseStackLinesWithImage 的 hasImage 是 false) 時有任何 stack 接收映像不符合規定。
 func TestParseStackLines(t *testing.T) {
@@ -976,8 +977,12 @@ func TestParseStackLines(t *testing.T) {
 		{"映像參數名稱以數字開頭", "prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|1Image", 0, false},
 		{"行首有空白", " " + photo, 0, false},
 		{"重複的 stack", photo + "\n" + photo, 2, false},
-		{"模板在 infra 底下一層子目錄", photoWithTemplate("infra/platform/photo-resources.yaml"), 1, true},
-		{"子目錄名稱含數字與連字號", photoWithTemplate("infra/platform-2/photo-resources.yaml"), 1, true},
+		{"模板在白名單子目錄 infra/platform/", photoWithTemplate("infra/platform/photo-resources.yaml"), 1, true},
+		{"模板在 infra/platform/ 底下的 x.yaml", photoWithTemplate("infra/platform/x.yaml"), 1, true},
+		{"子目錄 platform-2 不在白名單 (只認 platform)", photoWithTemplate("infra/platform-2/photo-resources.yaml"), 0, false},
+		{"模板在 infra/params/ 底下 (參數檔目錄)", photoWithTemplate("infra/params/x.yaml"), 0, false},
+		{"模板在 infra/contract/ 底下", photoWithTemplate("infra/contract/x.yaml"), 0, false},
+		{"模板在其他子目錄 infra/other/ 底下", photoWithTemplate("infra/other/x.yaml"), 0, false},
 		{"模板在兩層子目錄", photoWithTemplate("infra/a/b/photo-resources.yaml"), 0, false},
 		{"模板含 ..", photoWithTemplate("infra/../photo-resources.yaml"), 0, false},
 		{"子目錄是 ..", photoWithTemplate("infra/../platform/photo-resources.yaml"), 0, false},
@@ -997,11 +1002,12 @@ func TestParseStackLines(t *testing.T) {
 		}
 	}
 
-	// 沒有映像的發版線 (hasImage 是 false)：沒有任何 stack 接收映像才符合規定；gateway 的模板在一層子目錄 infra/platform
+	// 沒有映像的發版線 (hasImage 是 false)：沒有任何 stack 接收映像才符合規定；gateway 的模板在白名單子目錄 infra/platform/
 	// platformExtra 是另一個不接收映像的 stack (名稱與 gateway 不同)，用來組出「兩個 stack 都不接收映像」的案例。
 	const platformExtra = "prod-platform-extra|infra/platform/extra.yaml|infra/params/prod-platform-extra.json|"
 	noImageCases := []stackLinesCase{
-		{"沒有映像，只有一個不接收映像的 stack (一層子目錄的模板)", gateway, 1, true},
+		{"沒有映像，只有一個不接收映像的 stack (模板在 infra/platform/)", gateway, 1, true},
+		{"沒有映像，模板在 infra/platform/ 底下的 x.yaml", "prod-x|infra/platform/x.yaml|infra/params/prod-x.json|", 1, true},
 		{"沒有映像，兩個都不接收映像的 stack", gateway + "\n" + platformExtra, 2, true},
 		{"沒有映像，卻有 stack 接收映像", photo, 1, false},
 		{"沒有映像，一個接收映像、一個不接收", photo + "\n" + gateway, 2, false},
@@ -1031,7 +1037,7 @@ func TestParseStackLines(t *testing.T) {
 	if !slices.Equal(stacks, want) {
 		t.Errorf("解析出的 stack 不符：實際 %v，預期 %v", stacks, want)
 	}
-	// 模板有一層子目錄時，模板欄位是完整的路徑 (含子目錄)，參數檔與映像參數名稱不會因為子目錄多一組括號而錯位
+	// 模板在 infra/platform/ 底下時，模板欄位是完整的路徑 (含 platform/)，參數檔與映像參數名稱不會因為多了 platform/ 這一組括號而錯位
 	subdirectoryStacks, _ := parseStackLinesWithImage(photoWithTemplate("infra/platform/photo-resources.yaml")+"\n"+gateway, true)
 	wantSubdirectory := []productionStack{
 		{"prod-photo-resources", "infra/platform/photo-resources.yaml", "infra/params/prod-photo-resources.json", "PythonImageUri"},

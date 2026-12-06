@@ -277,7 +277,7 @@ jobs:
         run: go test -race ./aiparser
 
   # 只建置 Go 映像、不推送：Dockerfile 或依賴出錯時在 PR 階段就會發現，不必等到合併後 Backend Go CD 才知道。
-  # 關閉 provenance／SBOM 與指定 linux/amd64 的旗標和 Backend Go CD 的共用部署 workflow（deploy-backend-component.yml）相同
+  # 關閉 provenance／SBOM 與指定 linux/amd64 的旗標和 Backend Go CD 的共用部署 workflow（deploy-component.yml）相同
   # （CD 另外加的 --no-cache 在這裡不需要：CI 的 runner 每次都是全新的，本來就沒有建置快取）；
   # 這個 job 沒有任何 AWS 權限，不登入、不推送、也不把映像存成檔案。
   image:

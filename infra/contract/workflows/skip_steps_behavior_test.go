@@ -24,7 +24,7 @@ import (
 // 這兩個步驟輸出什麼完全由分支決定，所以改成在臨時 git repo 裡真的跑一次，檢查結束碼與輸出。
 //
 // 做法：
-//   - 從 deploy-backend-component.yml 的 build job 依步驟名稱取出 run 腳本 (Warn if main's version is unreleased 與 Report skipped release)；
+//   - 從 deploy-component.yml 的 build job 依步驟名稱取出 run 腳本 (Warn if main's version is unreleased 與 Report skipped release)；
 //   - 在 t.TempDir() 建立臨時 git repo：一個當「遠端」(origin)，另一個比照 actions/checkout 以 SHA 加 fetch-depth: 0 取出的做法建立
 //     (git init、加入 origin、把所有遠端分支抓成 refs/remotes/origin/* 並抓所有 tag、再以 detached HEAD 切到被檢查的 commit)：
 //     只有 origin/* 遠端分支與 tag，沒有任何本機分支 (特別是沒有本機 main)，被檢查的 commit 也可以落後於 origin/main，

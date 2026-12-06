@@ -15,7 +15,7 @@ import (
 // Backend CD 由兩個檔案組成，這個檔案的測試依下面的分工檢查：
 //   - backend-cd.yml 是呼叫端：只有觸發條件 (workflow_run)、workflow 層級的權限與 concurrency、一個帶來源條件的呼叫 job，
 //     以及傳入 Python 元件的輸入與 secret。
-//   - deploy-backend-component.yml 是被呼叫的 reusable workflow：build、deploy、release 三個 job 與它們的全部步驟都在這裡，
+//   - deploy-component.yml 是被呼叫的 reusable workflow：build、deploy、release 三個 job 與它們的全部步驟都在這裡，
 //     Backend Go CD 與 Platform CD (沒有映像) 也呼叫它，所以和元件有關的值 (版號檔、tag 前綴、stack 清單等) 一律由輸入傳入。
 //
 // 抽出之前 backend-cd.yml 的每一項保護，現在分別由這兩個檔案的測試守住：
@@ -25,7 +25,7 @@ const (
 	// backendCDFile 是 Backend CD 呼叫端 workflow 的檔名。
 	backendCDFile = "backend-cd.yml"
 	// backendDeployWorkflowFile 是被呼叫的 reusable workflow 的檔名，build、deploy、release 三個 job 都在這裡。
-	backendDeployWorkflowFile = "deploy-backend-component.yml"
+	backendDeployWorkflowFile = "deploy-component.yml"
 	// backendCDCallJob 是呼叫端 workflow 唯一的 job 名稱，這個 job 以 uses 呼叫 reusable workflow。
 	backendCDCallJob = "backend"
 	// backendCIFile 是 Backend CI workflow 的檔名，Backend CD 以它的 name 當觸發來源。
@@ -320,12 +320,12 @@ func TestBackendCDTriggerAndWorkflowSettings(t *testing.T) {
 	}
 }
 
-// TestBackendDeployWorkflowIsOnlyCallable 確認被呼叫的 reusable workflow 只能由 workflow_call 觸發 (任何事件都不會直接執行它)，
+// TestDeployComponentWorkflowIsOnlyCallable 確認被呼叫的 reusable workflow 只能由 workflow_call 觸發 (任何事件都不會直接執行它)，
 // workflow 層級不授予任何權限 (permissions: {})，沒有自己的 concurrency (workflow 層級與 job 層級都沒有：
 // 序列化只由呼叫端 workflow 層級的 concurrency 負責，兩邊都設會互相卡死)，
 // 所有輸入的型別都是字串 (workflow_call 的輸入只能是字串、數字或布林)，
 // 而且只有 build、deploy、release 三個 job (任何新增的 job 都要補上來源條件與測試)。
-func TestBackendDeployWorkflowIsOnlyCallable(t *testing.T) {
+func TestDeployComponentWorkflowIsOnlyCallable(t *testing.T) {
 	workflow, _ := loadBackendCD(t)
 
 	triggers, ok := workflow.Triggers()
@@ -365,12 +365,12 @@ func TestBackendDeployWorkflowIsOnlyCallable(t *testing.T) {
 	}
 }
 
-// TestBackendDeployWorkflowInterface 確認 reusable workflow 宣告的輸入就是 backendDeployInputs 列出的那些，必填與選填也相同：
+// TestDeployComponentWorkflowInterface 確認 reusable workflow 宣告的輸入就是 backendDeployInputs 列出的那些，必填與選填也相同：
 // 元件名稱、版號檔路徑與讀取方式、tag 前綴、區域、依序更新的 stack 清單、
 // Release Notes 路徑、版號已發布時的處理是必填，Dockerfile 與建置目錄、ECR repository (三個映像輸入)、略過說明路徑是選填 (有預設值)。
 // 輸入多了、少了或必填條件變了，所有呼叫端都要跟著改，所以要讓測試失敗。
-// 三個映像輸入的預設值與其他細節由 TestBackendDeployWorkflowImageInputsAreOptional 檢查。
-func TestBackendDeployWorkflowInterface(t *testing.T) {
+// 三個映像輸入的預設值與其他細節由 TestDeployComponentWorkflowImageInputsAreOptional 檢查。
+func TestDeployComponentWorkflowInterface(t *testing.T) {
 	workflow, _ := loadBackendCD(t)
 	inputs := workflowCallDeclarations(workflow, "inputs")
 
@@ -392,11 +392,11 @@ func TestBackendDeployWorkflowInterface(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Release the first platform version
-// TestBackendDeployWorkflowImageInputsAreOptional 確認三個映像輸入 (dockerfile_path、build_context、ecr_repository) 都是選填的字串，
+// TestDeployComponentWorkflowImageInputsAreOptional 確認三個映像輸入 (dockerfile_path、build_context、ecr_repository) 都是選填的字串，
 // 預設值是空字串 (空字串就代表沒有填)：沒有映像的發版線 (例如只更新 CloudFormation 模板的平台發版線) 可以一個都不傳，
 // 它們在 workflow 層級的 env (DOCKERFILE_PATH、BUILD_CONTEXT、IMAGE_NAME) 仍然取自這三個輸入，沒有映像時是空字串。
-// 其他輸入的必填與選填由 TestBackendDeployWorkflowInterface 檢查，三個映像輸入「都填或都不填」由 TestBackendDeployWorkflowRequiresAllOrNoImageInputs 檢查。
-func TestBackendDeployWorkflowImageInputsAreOptional(t *testing.T) {
+// 其他輸入的必填與選填由 TestDeployComponentWorkflowInterface 檢查，三個映像輸入「都填或都不填」由 TestDeployComponentWorkflowRequiresAllOrNoImageInputs 檢查。
+func TestDeployComponentWorkflowImageInputsAreOptional(t *testing.T) {
 	workflow, _ := loadBackendCD(t)
 	inputs := workflowCallDeclarations(workflow, "inputs")
 	for _, name := range backendImageInputs {
@@ -454,11 +454,11 @@ func requireCallerPassesSecrets(t *testing.T, caller *contract.Workflow, jobName
 	}
 }
 
-// TestBackendDeployWorkflowDeclaresSecrets 確認 reusable workflow 在 on.workflow_call.secrets 宣告 AWS_ACCOUNT_ID 為必填
+// TestDeployComponentWorkflowDeclaresSecrets 確認 reusable workflow 在 on.workflow_call.secrets 宣告 AWS_ACCOUNT_ID 為必填
 // (required: true)：呼叫端沒傳入時，secret 會解析為空字串而不是錯誤，必填才能讓沒傳的呼叫端在被呼叫的 workflow 一開始就失敗；
 // required: true 只檢查呼叫端有沒有傳入、不檢查值，值是否正確由 deploy job 的檢查步驟負責 (見 TestBackendCDChecksAccountIDSecret)。
 // 另外宣告 release 撰寫 Release Notes 用的四個金鑰 (三個 API 金鑰與 Codex 的 access token，選填，沒有金鑰時 Release Notes 改用 commit 記錄，不能讓發版失敗)，沒有其他 secret。
-func TestBackendDeployWorkflowDeclaresSecrets(t *testing.T) {
+func TestDeployComponentWorkflowDeclaresSecrets(t *testing.T) {
 	workflow, _ := loadBackendCD(t)
 	secrets := workflowCallDeclarations(workflow, "secrets")
 
@@ -523,7 +523,7 @@ func TestBackendCDAccountIDComesFromProductionEnvironment(t *testing.T) {
 	}
 }
 
-// TestBackendCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-backend-component.yml 呼叫 reusable workflow，
+// TestBackendCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-component.yml 呼叫 reusable workflow，
 // 而且只是呼叫 (沒有 runs-on、steps 與 environment)；傳入的輸入都是 reusable workflow 宣告過的，必填的輸入都有傳；
 // secret 以指名的方式逐一傳入 (不是 inherit)，鍵剛好是 AWS_ACCOUNT_ID 加 release 用的四個 LKAI_* 金鑰，每個都是同名的 ${{ secrets.<名稱> }}
 // (帳號 ID 只存在 production environment，仍須由呼叫端傳入，見 TestBackendCDAccountIDComesFromProductionEnvironment)。
@@ -902,8 +902,8 @@ func TestBackendCDDeployJobRunsNoRepositoryCode(t *testing.T) {
 	if !ok || download.Index >= loadStep.Index {
 		t.Errorf("deploy job 必須先下載 build job 上傳的映像 artifact，再 docker load")
 	}
-	if download.With["name"] != "backend-image" {
-		t.Errorf("deploy job 下載的 artifact 必須和 build job 上傳的同名 (backend-image)，實際是 %q", download.With["name"])
+	if download.With["name"] != "component-image" {
+		t.Errorf("deploy job 下載的 artifact 必須和 build job 上傳的同名 (component-image)，實際是 %q", download.With["name"])
 	}
 }
 
@@ -969,8 +969,8 @@ func TestBackendCDBuildJobBuildsAndSavesImage(t *testing.T) {
 	if upload.With["retention-days"] != "1" {
 		t.Errorf("映像 artifact 只在 build 與 deploy 之間傳遞，retention-days 必須是 1，實際是 %q", upload.With["retention-days"])
 	}
-	if upload.With["name"] != "backend-image" {
-		t.Errorf("映像 artifact 的名稱必須是 backend-image (deploy job 以同名下載)，實際是 %q", upload.With["name"])
+	if upload.With["name"] != "component-image" {
+		t.Errorf("映像 artifact 的名稱必須是 component-image (deploy job 以同名下載)，實際是 %q", upload.With["name"])
 	}
 }
 
@@ -1229,12 +1229,12 @@ func TestBackendCDImageTagAndDigest(t *testing.T) {
 	}
 }
 
-// TestBackendDeployWorkflowFailsWhenReleaseTagExistsInFailMode 確認共用的部署 workflow 在 on_tag_exists 是 fail 時，版號對應的 tag (呼叫端傳入的前綴加版號) 已存在就失敗：
+// TestDeployComponentWorkflowFailsWhenReleaseTagExistsInFailMode 確認共用的部署 workflow 在 on_tag_exists 是 fail 時，版號對應的 tag (呼叫端傳入的前綴加版號) 已存在就失敗：
 // build job 在建置前就失敗，這時 deploy 與 release 都不會執行 (deploy 依賴 build)，所以不會推送映像、不會更新 stack，也不會重複發版。
 // fail 是共用 workflow 保留的合法輸入；目前三個呼叫端都傳 skip (見 TestBackendCDSkipsPublishedVersion、TestBackendGoCDSkipsPublishedVersion 與 TestPlatformCDSkipsPublishedVersion)，這個測試守住 fail 模式的行為。
 // 版號步驟先檢查 tag、再比對 main 的版號 (先後由 TestBackendGoCDComparesVersionWithMain 固定)，所以 tag 已存在時直接失敗、不再比對版號；
 // fail 模式下兩項檢查不論先後都會失敗，差別只在錯誤訊息，沒有保護因此變少 (版號比對的保護由 TestBackendCDRejectsVersionNotDeclaredOnMain 檢查)。
-func TestBackendDeployWorkflowFailsWhenReleaseTagExistsInFailMode(t *testing.T) {
+func TestDeployComponentWorkflowFailsWhenReleaseTagExistsInFailMode(t *testing.T) {
 	workflow, steps := loadBackendCD(t)
 
 	version := mustStepByID(t, steps["build"], "build", "version")
@@ -1306,7 +1306,7 @@ func TestBackendDeployWorkflowFailsWhenReleaseTagExistsInFailMode(t *testing.T) 
 // spectra-scenario: delivery-pipelines / Merge a contract-only change without a version bump
 // TestBackendCDReservesSkipForExistingTag 確認 reusable workflow 的「版號已發布時略過」做法 (Backend CD 與 Backend Go CD 都使用)：
 // on_tag_exists 是 skip 而且 tag 已存在時，版號步驟輸出 skip=true (預設 false)，build job 把它轉成輸出；
-// 建置、儲存與上傳映像的步驟只在 skip 不是 true 而且有映像時執行 (有沒有映像見 TestBackendDeployWorkflowImageStepsNeedImage)，輸出略過說明的步驟只在 skip 是 true 時執行 (說明以 ::notice:: 輸出，
+// 建置、儲存與上傳映像的步驟只在 skip 不是 true 而且有映像時執行 (有沒有映像見 TestDeployComponentWorkflowImageStepsNeedImage)，輸出略過說明的步驟只在 skip 是 true 時執行 (說明以 ::notice:: 輸出，
 // 並以 git rev-list --count 註明自該 tag 以來指定的路徑有沒有變更)；
 // deploy 的 if 在四個來源條件之外多一個「skip 不是 true」的條件，release 依賴 deploy，所以也跟著略過；build 與 release 的 if 沒有這個條件。
 func TestBackendCDReservesSkipForExistingTag(t *testing.T) {
@@ -1451,7 +1451,7 @@ func requireVersionMismatchFails(t *testing.T, jobName string, guard stepView) {
 // 版號檔的路徑與讀取方式來自呼叫端傳入的輸入：
 // build 的比對在建置映像之前，讀 main 的版號與讀這次 commit 的版號用同一個函式 (pyproject 以 sed 只讀 [project] 區段的 version，樣式和 deploy 的相同，plain-text 讀第一行，不執行任何語言環境)；
 // build 的比對排在 tag 的判斷之後，只在沒有略過 (要部署) 時執行：tag 已存在而且 on_tag_exists 是 skip 時略過，不會部署任何東西，所以不比對
-// (這個順序由 TestBackendGoCDComparesVersionWithMain 與 TestBackendGoCDSkipsPublishedVersion 檢查 (Platform CD 由 TestPlatformCDComparesVersionWithMain 與 TestPlatformCDSkipsPublishedVersion 檢查)，三個呼叫端共用同一個版號步驟；fail 模式下 tag 已存在時失敗，由 TestBackendDeployWorkflowFailsWhenReleaseTagExistsInFailMode 檢查)；
+// (這個順序由 TestBackendGoCDComparesVersionWithMain 與 TestBackendGoCDSkipsPublishedVersion 檢查 (Platform CD 由 TestPlatformCDComparesVersionWithMain 與 TestPlatformCDSkipsPublishedVersion 檢查)，三個呼叫端共用同一個版號步驟；fail 模式下 tag 已存在時失敗，由 TestDeployComponentWorkflowFailsWhenReleaseTagExistsInFailMode 檢查)；
 // deploy 的比對重新 fetch main，並且排在取得 AWS 憑證之前 (縮小 build 與部署之間 main 又前進的時間窗，失敗時不推送映像也不更新 stack)，
 // 而且不執行任何語言環境 (pyproject 以 sed 只讀 [project] 區段，plain-text 讀第一行)。
 func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
@@ -1602,7 +1602,7 @@ func deploySedVersions(script, pyproject string) ([]string, error) {
 // 三份都以 sed 只比對 [project] 區段裡 version = "X.Y.Z" (雙引號) 的那一行，不執行任何語言環境 (deploy job 持有 AWS 憑證，不能執行語言環境)；
 // 版號如果改成單引號，或在 [project] 裡寫成別的格式，三份都讀不到版號：build job 在建置映像之前就會失敗，不會等到 deploy 才失敗，這個測試先在 CI 擋下來。
 // sed 指令稿不是另外抄一份：測試從三個步驟 (versionReaderSteps) 各取出實際的指令稿 (pyprojectSedScript，找 sed 指令中含有 ^\[project\] 的 token)，
-// 要求三份相同 (三份 read_version 逐字相同由 TestBackendDeployWorkflowReadVersionIsIdentical 檢查，這裡再從指令稿確認)，
+// 要求三份相同 (三份 read_version 逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，這裡再從指令稿確認)，
 // 再把樣式從 sed 的基本正規表示式轉成 Go 的正規表示式 (deploySedToRegexp)，對呼叫端傳入的版號檔逐行模擬 sed 的範圍與替換 (deploySedVersions)。
 // 要求 [project] 範圍內剛好有一行符合 (沒有或多於一行，都讀不到合法的版號)，而且取出的版號是 X.Y.Z 三段版號。
 func TestBackendCDDeploySedReadsPyprojectVersion(t *testing.T) {
@@ -1702,7 +1702,7 @@ type versionReaderStep struct {
 // versionReaderSteps 回傳 reusable workflow 裡各自定義一份 read_version 的三個步驟，順序固定：
 // build job 的版號步驟 (Extract version and check release tag)、build job 略過時輸出 warning 的步驟 (Warn if main's version is unreleased)、
 // deploy job 的比對步驟 (Verify version is still declared on main)。
-// GitHub Actions 的步驟之間不能共用 shell 函式，所以三個步驟各留一份，三份必須逐字相同 (見 TestBackendDeployWorkflowReadVersionIsIdentical)。
+// GitHub Actions 的步驟之間不能共用 shell 函式，所以三個步驟各留一份，三份必須逐字相同 (見 TestDeployComponentWorkflowReadVersionIsIdentical)。
 func versionReaderSteps(t *testing.T, steps map[string][]stepView) []versionReaderStep {
 	t.Helper()
 	return []versionReaderStep{
@@ -1824,7 +1824,7 @@ func TestFailingCommandsOutsideIf(t *testing.T) {
 	}
 }
 
-// TestBackendDeployWorkflowReadVersionIsIdentical 確認三份 read_version 逐字相同：
+// TestDeployComponentWorkflowReadVersionIsIdentical 確認三份 read_version 逐字相同：
 // build 的版號步驟 (Extract version and check release tag)、略過時輸出 warning 的步驟、deploy 的比對步驟 (Verify version is still declared on main) 各定義一份。
 // GitHub Actions 的步驟之間不能共用 shell 函式 (抽成腳本檔或本機 action 會從被部署的 commit 讀程式；放進環境變數再 eval，
 // actionlint、shellcheck 與這裡的測試都看不到函式內容)，所以保留三份，由這個測試綁住：
@@ -1832,7 +1832,7 @@ func TestFailingCommandsOutsideIf(t *testing.T) {
 // 三份都不執行語言環境 (沒有 python3 或 tomllib)，只以 sed 讀版號，所以版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗；
 // 三個步驟的 VERSION_FORMAT 都取自呼叫端的輸入 (函式依它決定怎麼讀)。
 // sed 的樣式讀不讀得到實際的 pyproject 版號，由 TestBackendCDDeploySedReadsPyprojectVersion 檢查。
-func TestBackendDeployWorkflowReadVersionIsIdentical(t *testing.T) {
+func TestDeployComponentWorkflowReadVersionIsIdentical(t *testing.T) {
 	_, steps := loadBackendCD(t)
 
 	// want 是第一份找到的定義全文，後面的定義都和它比對；haveWant 表示已經有了可以比對的定義
@@ -1859,7 +1859,7 @@ func TestBackendDeployWorkflowReadVersionIsIdentical(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Warn after a skipped run replaces a waiting deployment
 // spectra-scenario: delivery-pipelines / Stay quiet when the version on main is released
-// TestBackendDeployWorkflowWarnsWhenMainVersionUnreleased 確認 build job 在略過時會檢查 main 宣告的版號有沒有 tag，沒有就輸出 warning：
+// TestDeployComponentWorkflowWarnsWhenMainVersionUnreleased 確認 build job 在略過時會檢查 main 宣告的版號有沒有 tag，沒有就輸出 warning：
 //   - 獨立的步驟 Warn if main's version is unreleased，排在 Report skipped release 之後、建置映像的步驟之前，
 //     if 和 Report skipped release 相同 (只在版號已發布而略過時執行)；env 只有 VERSION_FILE、VERSION_FORMAT、TAG_PREFIX，都取自呼叫端的輸入；
 //   - 讀的是 origin/main 的同一個版號檔 (git show origin/main:${VERSION_FILE})，以 read_version 讀出，而且要是 X.Y.Z 三段版號；
@@ -1868,8 +1868,8 @@ func TestBackendDeployWorkflowReadVersionIsIdentical(t *testing.T) {
 //     再重跑被取消或失敗的 run；讀不到合法版號時，寫出版號檔路徑與「無法確認」；
 //   - main 的版號已有 tag 時什麼都不輸出：沒有 tag 的 warning 在「tag 不存在」的區塊裡，整個步驟沒有其他的 echo。
 //
-// 步驟「結論一律成功」由 TestBackendDeployWorkflowWarnStepNeverFails 檢查；這個看守測試只讀腳本的文字，實際執行腳本的結果 (範例 Main declares 2.0.3 after backend-v2.0.2、已有 tag、讀不到版號) 由 skip_steps_behavior_test.go 的 TestSkipStepWarn* 在臨時 git repo 執行檢查。
-func TestBackendDeployWorkflowWarnsWhenMainVersionUnreleased(t *testing.T) {
+// 步驟「結論一律成功」由 TestDeployComponentWorkflowWarnStepNeverFails 檢查；這個看守測試只讀腳本的文字，實際執行腳本的結果 (範例 Main declares 2.0.3 after backend-v2.0.2、已有 tag、讀不到版號) 由 skip_steps_behavior_test.go 的 TestSkipStepWarn* 在臨時 git repo 執行檢查。
+func TestDeployComponentWorkflowWarnsWhenMainVersionUnreleased(t *testing.T) {
 	_, steps := loadBackendCD(t)
 	report := mustStepByName(t, steps["build"], "build", backendReportStepName)
 	warn := mustStepByName(t, steps["build"], "build", backendWarnStepName)
@@ -1989,12 +1989,12 @@ func warningMessage(command []string) string {
 
 // spectra-scenario: delivery-pipelines / Warn after a skipped run replaces a waiting deployment
 // spectra-scenario: delivery-pipelines / Stay quiet when the version on main is released
-// TestBackendDeployWorkflowWarnStepNeverFails 確認 Warn if main's version is unreleased 步驟的結論一律是成功：
+// TestDeployComponentWorkflowWarnStepNeverFails 確認 Warn if main's version is unreleased 步驟的結論一律是成功：
 // 略過照常成功，不論 main 的版號有沒有 tag、讀不讀得到，這個步驟都只輸出 warning，不會讓 build job 失敗而變成紅色結果。做法是：
 //   - 不設 continue-on-error (build job 的看守測試禁止任何步驟設它)，沒有 exit 指令，開頭是 set -euo pipefail (git show 失敗時整條管線失敗，走到 else 的分支)；
 //   - 會失敗的指令 (git show、git rev-parse，以及 read_version 的呼叫) 只寫在 if 的條件裡 (見 failingCommandsOutsideIf)：
 //     條件裡的指令失敗時 bash 不會因為 set -e 中止步驟，只是走到 else，所以步驟一定以 0 結束。
-func TestBackendDeployWorkflowWarnStepNeverFails(t *testing.T) {
+func TestDeployComponentWorkflowWarnStepNeverFails(t *testing.T) {
 	_, steps := loadBackendCD(t)
 	warn := mustStepByName(t, steps["build"], "build", backendWarnStepName)
 
@@ -2432,7 +2432,7 @@ func TestBackendCDShellScriptsDoNotExpandExpressions(t *testing.T) {
 	}
 }
 
-// inputPatternCase 是 TestBackendDeployWorkflowValidatesInputs 的一組輸入驗證規則與測試值。
+// inputPatternCase 是 TestDeployComponentWorkflowValidatesInputs 的一組輸入驗證規則與測試值。
 type inputPatternCase struct {
 	// name 是 require_match 檢查的輸入名稱 (require_path 裡以 $1 代表)。
 	name string
@@ -2442,13 +2442,13 @@ type inputPatternCase struct {
 	reject []string
 }
 
-// TestBackendDeployWorkflowValidatesInputs 確認 build job 在建置之前就嚴格驗證呼叫端傳入的輸入：
+// TestDeployComponentWorkflowValidatesInputs 確認 build job 在建置之前就嚴格驗證呼叫端傳入的輸入：
 // 驗證步驟排在 checkout 與確認 main 之後、版號步驟之前，格式不符時 exit 1 而且不能放行；
 // reusable workflow 宣告的每個輸入都以 ${{ inputs.<名稱> }} 接進這個步驟 (或 workflow 層級的 env)，新增輸入卻漏了驗證會讓測試失敗；
 // 每個輸入都有對應的檢查 (路徑、多行路徑、單一值的格式)，而且從 workflow 取出的格式 (正規表示式) 對合法與不合法的值判斷正確
-// (三個映像輸入的檢查只在三個都填時執行，放在 if 區塊裡，仍找得到；都填或都不填的規則見 TestBackendDeployWorkflowRequiresAllOrNoImageInputs)；
-// stacks 的格式 (STACK_PATTERN) 與測試使用的 stackLinePattern 逐字相同 (模板可以在 infra/ 底下一層子目錄，見 TestBackendDeployWorkflowStackTemplatePath)。
-func TestBackendDeployWorkflowValidatesInputs(t *testing.T) {
+// (三個映像輸入的檢查只在三個都填時執行，放在 if 區塊裡，仍找得到；都填或都不填的規則見 TestDeployComponentWorkflowRequiresAllOrNoImageInputs)；
+// stacks 的格式 (STACK_PATTERN) 與測試使用的 stackLinePattern 逐字相同 (模板只能在 infra/ 根目錄或 infra/platform/，見 TestDeployComponentWorkflowStackTemplatePath)。
+func TestDeployComponentWorkflowValidatesInputs(t *testing.T) {
 	workflow, steps := loadBackendCD(t)
 	validate := mustStepByName(t, steps["build"], "build", "Validate inputs")
 	version := mustStepByID(t, steps["build"], "build", "version")
@@ -2577,13 +2577,13 @@ func shellBlockFails(lines []string) bool {
 }
 
 // spectra-scenario: delivery-pipelines / Release the first platform version
-// TestBackendDeployWorkflowRequiresAllOrNoImageInputs 確認驗證輸入的步驟要求三個映像輸入「都填或都不填」，不放過只填一部分的模糊狀態：
+// TestDeployComponentWorkflowRequiresAllOrNoImageInputs 確認驗證輸入的步驟要求三個映像輸入「都填或都不填」，不放過只填一部分的模糊狀態：
 //   - 以 for 迴圈把 $DOCKERFILE_PATH、$BUILD_CONTEXT、$IMAGE_NAME 中不是空字串的 (-n) 算進 IMAGE_INPUT_COUNT (從 0 開始)；
 //   - 填寫的數量不是 0 也不是 3 時 (IMAGE_INPUT_COUNT -ne 0 且 -ne 3) 以 fail_input 失敗，而且這個判斷在映像輸入的格式檢查與 stacks 的檢查之前；
 //   - 格式檢查 (dockerfile_path、build_context 的路徑格式，ecr_repository 的名稱格式) 與檔案存在檢查 (Dockerfile 是檔案、建置目錄是目錄)
 //     只在三個都填時 (IMAGE_INPUT_COUNT -eq 3) 執行，而且都在這個 if 區塊裡，沒有映像時不會對空字串誤判失敗；
 //   - 其他輸入 (版號檔、區域、tag 前綴、Release Notes 路徑等) 的檢查不受影響，不論有沒有映像都執行。
-func TestBackendDeployWorkflowRequiresAllOrNoImageInputs(t *testing.T) {
+func TestDeployComponentWorkflowRequiresAllOrNoImageInputs(t *testing.T) {
 	_, steps := loadBackendCD(t)
 	validate := mustStepByName(t, steps["build"], "build", "Validate inputs")
 
@@ -2651,12 +2651,12 @@ func TestBackendDeployWorkflowRequiresAllOrNoImageInputs(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Release the first platform version
-// TestBackendDeployWorkflowMatchesStacksWithImage 確認驗證輸入的步驟把 stacks 接收映像的情形，和「有沒有映像」對上，兩者對不上就在建置之前失敗：
+// TestDeployComponentWorkflowMatchesStacksWithImage 確認驗證輸入的步驟把 stacks 接收映像的情形，和「有沒有映像」對上，兩者對不上就在建置之前失敗：
 //   - 有映像 (IMAGE_INPUT_COUNT -eq 3) 卻沒有任何 stack 接收映像 (IMAGE_STACK_COUNT -eq 0) 時失敗：建好的映像不會被部署；
 //   - 沒有映像 (IMAGE_INPUT_COUNT -eq 0) 卻有 stack 接收映像 (IMAGE_STACK_COUNT -gt 0) 時失敗：沒有映像位置可以傳給它；
 //   - 兩項判斷都在逐行檢查 stacks 的迴圈之後 (迴圈結束才知道接收映像的 stack 有幾個)；
 //   - 過去不分有沒有映像、一律要求至少一個 stack 接收映像的寫法不能留下，否則沒有映像的發版線永遠通不過驗證。
-func TestBackendDeployWorkflowMatchesStacksWithImage(t *testing.T) {
+func TestDeployComponentWorkflowMatchesStacksWithImage(t *testing.T) {
 	_, steps := loadBackendCD(t)
 	validate := mustStepByName(t, steps["build"], "build", "Validate inputs")
 
@@ -2688,13 +2688,14 @@ func TestBackendDeployWorkflowMatchesStacksWithImage(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Release the first platform version
-// TestBackendDeployWorkflowStackTemplatePath 確認 stacks 輸入的模板欄位可以放在 infra/ 底下一層子目錄 (平台發版線的 infra/platform/api-gateway.yaml)，
-// 但只放寬一層：從 workflow 驗證輸入的步驟取出 STACK_PATTERN，
-// 接受 infra/x.yaml 與 infra/platform/api-gateway.yaml，
-// 不接受兩層子目錄 (infra/a/b/x.yaml)、.. (infra/../x.yaml)、含大寫或底線的子目錄、infra/ 之外的路徑；
+// TestDeployComponentWorkflowStackTemplatePath 確認 stacks 輸入的模板欄位是白名單：只能放在 infra/ 根目錄，或 infra/platform/ (平台發版線的 infra/platform/api-gateway.yaml)，
+// 從 workflow 驗證輸入的步驟取出 STACK_PATTERN，
+// 接受 infra/x.yaml、infra/platform/x.yaml 與 infra/platform/api-gateway.yaml，
+// 不接受 infra/params/、infra/contract/、其他子目錄 (例如 infra/platform-2/)、兩層子目錄 (infra/a/b/x.yaml)、.. (infra/../x.yaml)、含大寫或底線的子目錄、infra/ 之外的路徑；
 // stack 必須是 prod- 開頭、參數檔必須是 infra/params/prod-*.json 的規則不變。
-// STACK_PATTERN 與測試使用的 stackLinePattern 逐字相同，由 TestBackendDeployWorkflowValidatesInputs 檢查。
-func TestBackendDeployWorkflowStackTemplatePath(t *testing.T) {
+// 新增發版線的模板目錄時，要同時改 workflow 的 STACK_PATTERN 與 stackLinePattern (兩者逐字相同)，並在這裡補案例。
+// STACK_PATTERN 與測試使用的 stackLinePattern 逐字相同，由 TestDeployComponentWorkflowValidatesInputs 檢查。
+func TestDeployComponentWorkflowStackTemplatePath(t *testing.T) {
 	_, steps := loadBackendCD(t)
 	validate := mustStepByName(t, steps["build"], "build", "Validate inputs")
 	pattern, found := shellAssignmentValue(validate.Run, "STACK_PATTERN")
@@ -2714,13 +2715,17 @@ func TestBackendDeployWorkflowStackTemplatePath(t *testing.T) {
 		"infra/photo-resources.yaml",
 		"infra/x.yaml",
 		"infra/platform/api-gateway.yaml",
-		"infra/platform-2/api-gateway.yaml",
+		"infra/platform/x.yaml",
 	} {
 		if !compiled.MatchString(line(template)) {
-			t.Errorf("STACK_PATTERN 必須接受模板 %q：模板可以在 infra/ 底下，或 infra/ 底下一層子目錄", template)
+			t.Errorf("STACK_PATTERN 必須接受模板 %q：模板只能在 infra/ 根目錄或 infra/platform/ 底下", template)
 		}
 	}
 	for _, template := range []string{
+		"infra/platform-2/api-gateway.yaml",
+		"infra/params/x.yaml",
+		"infra/contract/x.yaml",
+		"infra/other/x.yaml",
 		"infra/a/b/x.yaml",
 		"infra/platform/a/x.yaml",
 		"infra/../x.yaml",
@@ -2738,11 +2743,11 @@ func TestBackendDeployWorkflowStackTemplatePath(t *testing.T) {
 		"x.yaml",
 	} {
 		if compiled.MatchString(line(template)) {
-			t.Errorf("STACK_PATTERN 必須擋下模板 %q：只放寬 infra/ 底下一層小寫英數與連字號的子目錄", template)
+			t.Errorf("STACK_PATTERN 必須擋下模板 %q：模板只能在 infra/ 根目錄或 infra/platform/ 底下，其他子目錄與兩層以上的路徑都不接受", template)
 		}
 	}
 
-	// 模板以外的欄位規則不變：放寬子目錄不能連帶放寬 stack 名稱與參數檔
+	// 模板以外的欄位規則不變：白名單多收 platform/ 不能連帶放寬 stack 名稱與參數檔
 	for _, rejected := range []string{
 		"test-example|infra/platform/x.yaml|infra/params/prod-example.json|",
 		"example|infra/platform/x.yaml|infra/params/prod-example.json|",
@@ -2780,13 +2785,13 @@ func backendImageStepsOf(steps []stepView) []stepView {
 }
 
 // spectra-scenario: delivery-pipelines / Release the first platform version
-// TestBackendDeployWorkflowImageStepsNeedImage 確認沒有映像時不建置、不傳遞、不推送任何映像，其餘步驟照常執行：
+// TestDeployComponentWorkflowImageStepsNeedImage 確認沒有映像時不建置、不傳遞、不推送任何映像，其餘步驟照常執行：
 //   - build job 的 Build Docker image、Save image to a file、Upload image artifact，if 同時要求「沒有略過」與「有映像」(ecr_repository 不是空字串)；
 //   - deploy job 的 Download image artifact、Load built image、Login to Amazon ECR、Push image to ECR，if 要求「有映像」，條件和 build job 的相同；
 //   - deploy job 其他的步驟 (含 Verify version is still declared on main、Check account ID secret、Configure AWS credentials、Update production stacks) 沒有 if，
 //     不論有沒有映像都執行：版號關卡、帳號 ID 檢查、OIDC 與更新 stack 不能因為沒有映像而被略過；
 //   - 三個 job 的 if 沒有映像條件 (沒有映像時 job 仍要執行)，job 的名稱不變 (Build image、Deploy to production、Release Notes & GitHub Release)。
-func TestBackendDeployWorkflowImageStepsNeedImage(t *testing.T) {
+func TestDeployComponentWorkflowImageStepsNeedImage(t *testing.T) {
 	workflow, steps := loadBackendCD(t)
 
 	// build job：建置、存檔、上傳要求沒有略過而且有映像

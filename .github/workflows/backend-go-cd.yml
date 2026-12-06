@@ -5,9 +5,9 @@ name: Backend Go CD
 # 和 Python 的 Backend CD 各自獨立：只改 Go 不必 bump Python 的版號，只改 Python 也不會重新部署 Go。
 #
 # 這個檔案只剩觸發條件、來源條件與呼叫：建置、部署與發版的步驟都在可重複使用的 workflow
-# deploy-backend-component.yml（Backend CD 也呼叫它），這裡只傳入 Go 元件的設定。
+# deploy-component.yml（Backend CD 也呼叫它），這裡只傳入 Go 元件的設定。
 # 保護措施（版號必須等於 main 宣告的版號、deploy job 不執行該 commit 的程式與只允許少數 docker 指令、
-# 每個 job 確認 commit 位於 origin/main 等）都在 deploy-backend-component.yml，說明也在那裡。
+# 每個 job 確認 commit 位於 origin/main 等）都在 deploy-component.yml，說明也在那裡。
 #
 # 和 Backend CD 的差異：
 # - 版號已經發布時是「略過」而不是「失敗」：Backend Go CI 的觸發路徑涵蓋 Go 程式、AI 解析器模板與正式參數檔，
@@ -26,20 +26,20 @@ on:
 permissions: {}
 
 # 以整個 run 為單位序列化，不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。
-# 只有「合格的 run」才放進共用的 group backend-go-cd。合格條件和下面呼叫 job 的 if（以及 deploy-backend-component.yml 裡三個 job 的 if）完全相同：
+# 只有「合格的 run」才放進共用的 group backend-go-cd。合格條件和下面呼叫 job 的 if（以及 deploy-component.yml 裡三個 job 的 if）完全相同：
 # Backend Go CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
 # 不合格的 run（例如 fork 從自己的 main 分支發的 PR、手動觸發的 Backend Go CI、main 上失敗的 Backend Go CI）也會觸發這個 workflow，
 # 但呼叫的 job 會被略過、什麼都不做；而 concurrency 在 job 的 if 判斷之前就生效，
 # 如果它們也進入 backend-go-cd，就會取代正在等待的合法部署，外部人士只要開 fork PR 就能反覆取消正式部署。
 # 所以不合格的 run 改以 run_id 各自放進獨立的 group（backend-go-cd-skipped-<run_id>），不會和任何 run 互相取代。
-# 修改合格條件時，這裡、呼叫 job 的 if 與 deploy-backend-component.yml 三個 job 的 if 必須一起改。
+# 修改合格條件時，這裡、呼叫 job 的 if 與 deploy-component.yml 三個 job 的 if 必須一起改。
 # group 的名稱和 Backend CD 的 backend-cd、Platform CD 的 platform-cd 都不同：三條發版線各自序列化，互不等待。
 # 同一個 group 同時只有一個執行中與一個等待中的 run：較新的等待 run 會取代較舊的等待 run。
 # run 的排隊順序取決於 Backend Go CI 跑完的先後，不是 commit 的先後，所以被取代或排在後面的 run，部署的不一定是較新的 commit。
 # 因此要部署時 (版號的 tag 還不存在)，build 與 deploy 都會比對「這次要部署的版號」和「main 目前宣告的版號」：
 # 不是 main 目前宣告的版號就失敗，不會把正式環境換回較舊的版本。tag 已存在時直接略過，不建置也不部署，所以不比對。
 # 副作用：如果 main 目前宣告的版號對應的 run 剛好被取代而取消，沒有任何 run 會部署它，要到 Actions 頁面重跑那個 run。
-# concurrency 只能放在這裡：deploy-backend-component.yml 不設 concurrency，避免兩邊的 group 互相卡死。
+# concurrency 只能放在這裡：deploy-component.yml 不設 concurrency，避免兩邊的 group 互相卡死。
 concurrency:
   group: >-
     ${{
@@ -65,7 +65,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
-    uses: ./.github/workflows/deploy-backend-component.yml
+    uses: ./.github/workflows/deploy-component.yml
     with:
       # 元件名稱，Release 標題是「Backend Go v<版號>」
       component_name: Backend Go

@@ -35,7 +35,7 @@ type dockerBuildSetting struct {
 }
 
 // requiredDockerBuildSettings 是只建置映像的 job，docker build 必須帶的三個選項。
-// 和 Backend CD 與 Backend Go CD 共用的部署 workflow (deploy-backend-component.yml) 的建置旗標相同，
+// 和 Backend CD 與 Backend Go CD 共用的部署 workflow (deploy-component.yml) 的建置旗標相同，
 // 所以 CI 建出來的映像和正式部署的是同一種形式。
 var requiredDockerBuildSettings = []dockerBuildSetting{
 	{Option: "--provenance", Value: "false", Reason: "Lambda 只接受單一映像，新版 Docker (BuildKit) 預設附加的 provenance 會讓映像變成 manifest list"},

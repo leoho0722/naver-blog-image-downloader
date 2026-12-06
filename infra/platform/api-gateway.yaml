@@ -5,7 +5,7 @@ Description: 測試與正式共用的 API Gateway 資源 (HTTP API、stage、這
 #   1. 參數檔 infra/params/<環境>-api-gateway.json：環境識別、正式的 API 名稱與 stage 名稱。
 #   2. Mappings 的 EnvironmentSettings：以 Environment 為鍵的固定值 (描述、詳細指標、CORS 的方法與標頭、正式的 CORS 來源)。
 #   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
-# 節流值、整合的逾時與路由路徑等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Platform CD 部署（版號檔 infra/platform/VERSION）。
+# 節流值、整合的逾時與路由路徑等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Platform CD 部署 (版號檔 infra/platform/VERSION)。
 # 節流的範圍依環境不同：測試對整個 stage 節流 (ThrottleWholeStage)，正式只對 AI 路由節流 (ThrottleAiRouteOnly)，
 # 因為正式 stage 還承載既有的 Python 路由，不能整個 stage 節流。
 #

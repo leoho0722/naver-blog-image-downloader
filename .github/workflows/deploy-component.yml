@@ -1,7 +1,8 @@
-name: Deploy Backend Component
+name: Deploy Component
 
-# 後端元件（Python、Go）共用的正式部署流程：建置映像、推送到正式 ECR、以 CloudFormation 依序更新正式 stack，
-# 全部成功後在已部署的 commit 上建立 tag 與 Release。映像是選填的，這條 workflow 也支援沒有映像的發版線。
+# 三條發版線（Python 後端、Go 後端、平台）共用的正式部署流程：建置映像、推送到正式 ECR、以 CloudFormation 依序更新正式 stack，
+# 全部成功後在已部署的 commit 上建立 tag 與 Release。映像是選填的，沒有映像的發版線（例如平台）不建置也不推送映像。
+# stacks 輸入的模板只能放在 infra/ 根目錄或 infra/platform/（白名單，新增發版線的模板目錄時要明確改這個格式與它的看守測試），格式細節見 stacks 輸入的說明。
 #
 # 有沒有映像由三個輸入決定：dockerfile_path、build_context、ecr_repository。
 # - 三個都填：有映像（Backend CD、Backend Go CD）。建置、存檔、上傳映像，部署時下載、載入、推送映像，再更新 stack。
@@ -102,8 +103,9 @@ on:
         type: string
       # 依序更新的正式 stack 清單，每行一個 stack，欄位以 | 分隔：
       #   <stack 名稱>|<模板>|<參數檔>|<映像參數名稱>
-      # - stack 名稱必須以 prod- 開頭，模板在 infra/ 底下（也可以在 infra/ 底下再多一層子目錄，
-      #   子目錄名稱只能是小寫英文、數字與連字號，例如 infra/platform/api-gateway.yaml；不能有兩層，也不能含 ..），
+      # - stack 名稱必須以 prod- 開頭。模板只能放在 infra/ 根目錄（例如 infra/photo-resources.yaml）或 infra/platform/（例如 infra/platform/api-gateway.yaml），
+      #   這是白名單：其他子目錄（例如 infra/params/、infra/contract/）、兩層以上的路徑、含 .. 的路徑都不接受。
+      #   新增發版線的模板目錄時，要明確改這個格式與 infra/contract/workflows 的看守測試。
       #   參數檔是 infra/params/prod- 開頭的 .json。
       # - 映像參數名稱是模板接收映像位置的參數；映像以 digest 指定，補進該 stack 參數檔的複本後才傳給 CloudFormation。
       #   不接收映像的 stack 把這個欄位留空，行尾仍要保留最後一個 |。
@@ -112,7 +114,7 @@ on:
       #   沒有映像時不能有任何 stack 接收映像，因為沒有映像位置可以傳給它。
       # 每一行的格式在 build job 以正規表示式嚴格驗證，格式不符就在建置之前失敗。
       stacks:
-        description: "依序更新的 stack 清單，每行一個，格式是 stack 名稱|模板|參數檔|映像參數名稱"
+        description: "依序更新的 stack 清單，每行一個，格式是 stack 名稱|模板|參數檔|映像參數名稱；模板只能在 infra/ 根目錄或 infra/platform/（白名單）"
         required: true
         type: string
       # Release Notes 涵蓋的路徑，每行一個，以 repo 根目錄起算；
@@ -316,11 +318,12 @@ jobs:
 
           # stack 清單每一行的格式：<stack 名稱>|<模板>|<參數檔>|<映像參數名稱，沒有就留空>
           # stack 必須是 prod- 開頭的正式 stack，參數檔必須是正式環境的參數檔（infra/params/prod-*.json）；
-          # 模板放在 infra/ 底下，或 infra/ 底下再一層小寫英數與連字號的子目錄（infra/<子目錄>/<檔名>.yaml），
-          # 只放寬一層：子目錄名稱不含 . 與 /，所以 .. 與兩層以上的路徑都不符合。
+          # 模板只能放在 infra/ 根目錄（infra/<檔名>.yaml）或 infra/platform/（infra/platform/<檔名>.yaml），這是白名單：
+          # 其他子目錄（例如 infra/params/、infra/contract/）、兩層以上的路徑、含 .. 的路徑都不符合。
+          # 新增發版線的模板目錄時，要明確改這個格式與 infra/contract/workflows 的看守測試。
           # bash 的正規表示式每個括號都是一組，BASH_REMATCH 的編號依左括號出現的順序：
-          # 1 是 stack 名稱，2 是模板（整段），3 是模板裡的子目錄（用不到），4 是參數檔，5 是映像參數名稱。
-          STACK_PATTERN='^(prod-[a-z0-9-]+)[|](infra/([a-z0-9-]+/)?[A-Za-z0-9._-]+\.yaml)[|](infra/params/prod-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$'
+          # 1 是 stack 名稱，2 是模板（整段），3 是模板裡的 platform/（不是 platform/ 時是空的，用不到），4 是參數檔，5 是映像參數名稱。
+          STACK_PATTERN='^(prod-[a-z0-9-]+)[|](infra/(platform/)?[A-Za-z0-9._-]+\.yaml)[|](infra/params/prod-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$'
           STACK_COUNT=0
           IMAGE_STACK_COUNT=0
           SEEN_STACKS=" "
@@ -564,14 +567,14 @@ jobs:
           IMAGE_TAG: ${{ steps.version.outputs.image_tag }}
         run: |
           set -euo pipefail
-          docker save "${IMAGE_NAME}:${IMAGE_TAG}" | gzip > "$RUNNER_TEMP/backend-image.tar.gz"
+          docker save "${IMAGE_NAME}:${IMAGE_TAG}" | gzip > "$RUNNER_TEMP/component-image.tar.gz"
 
       - name: Upload image artifact
         if: steps.version.outputs.skip != 'true' && inputs.ecr_repository != ''
         uses: actions/upload-artifact@v7
         with:
-          name: backend-image
-          path: ${{ runner.temp }}/backend-image.tar.gz
+          name: component-image
+          path: ${{ runner.temp }}/component-image.tar.gz
           # 映像只是在 build 與 deploy 之間傳遞，保存 1 天即可
           retention-days: 1
           # 映像檔已經用 gzip 壓縮過，不再壓縮第二次
@@ -629,15 +632,15 @@ jobs:
         if: inputs.ecr_repository != ''
         uses: actions/download-artifact@v8
         with:
-          name: backend-image
-          path: ${{ runner.temp }}/backend-image
+          name: component-image
+          path: ${{ runner.temp }}/component-image
 
       - name: Load built image
         if: inputs.ecr_repository != ''
         env:
           IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
         run: |
-          docker load --input "$RUNNER_TEMP/backend-image/backend-image.tar.gz"
+          docker load --input "$RUNNER_TEMP/component-image/component-image.tar.gz"
           # 確認載入的就是 build 這次建好的那個標籤
           docker image inspect "${IMAGE_NAME}:${IMAGE_TAG}" > /dev/null
 

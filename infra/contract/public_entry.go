@@ -1,0 +1,122 @@
+package contract
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// PublicEntryFinding 是偵測到的一個公開入口：任何人不需要經過 API Gateway 的設定與驗證就能呼叫函式的資源。
+type PublicEntryFinding struct {
+	// LogicalID 是這個資源的邏輯名稱。
+	LogicalID string
+	// Reason 是它被視為公開入口的原因，只用在失敗訊息。
+	Reason string
+}
+
+// literalValues 收集一段屬性節點「可能變成」的全部字面值 (文字)，不看條件的結果：
+//   - Fn::If 的兩個分支都要走訪，巢狀的 Fn::If 也一併展開；不論條件在哪個環境成立或不成立，每個分支的值都會被收進來。
+//   - 清單逐項走訪；其他的內建函式 (例如參數的 Ref) 與純文字，用 view 依這個環境化簡成文字後收進來。
+//
+// 這樣就算把公開的值藏在 Fn::If 目前沒被選中的分支，也逃不過檢查。
+// Fn::If 的運算元不是剛好 3 個，或化簡失敗 (不支援的內建函式) 時回傳錯誤，不會默默略過。
+func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
+	if node == nil {
+		return nil, nil
+	}
+	if in, isFunction := AsIntrinsic(node); isFunction && in.Name == "Fn::If" {
+		if in.Args == nil || in.Args.Kind != yaml.SequenceNode || len(in.Args.Content) != 3 {
+			return nil, fmt.Errorf("第 %d 行的 Fn::If 需要剛好 3 個運算元 (條件名稱、條件為真時的值、條件為假時的值)", node.Line)
+		}
+		var values []string
+		for _, branch := range in.Args.Content[1:] {
+			branchValues, err := literalValues(view, branch)
+			if err != nil {
+				return nil, err
+			}
+			values = append(values, branchValues...)
+		}
+		return values, nil
+	}
+	if _, isFunction := AsIntrinsic(node); !isFunction && node.Kind == yaml.SequenceNode {
+		var values []string
+		for _, item := range node.Content {
+			itemValues, err := literalValues(view, item)
+			if err != nil {
+				return nil, err
+			}
+			values = append(values, itemValues...)
+		}
+		return values, nil
+	}
+	rendered, err := view.renderResolved(node)
+	if err != nil {
+		return nil, fmt.Errorf("化簡第 %d 行的值失敗：%w", node.Line, err)
+	}
+	// 化簡成 mapping 這類不是文字的結果 (例如 Fn::ImportValue) 不可能是公開入口的字面值，略過。
+	values, _ := AsStringList(rendered)
+	return values, nil
+}
+
+// propertyLiterals 收集資源的某個屬性 (例如 Principal、RouteKey) 可能出現的全部字面值，做法見 literalValues。
+// 資源沒有 Properties 或沒有這個屬性時回傳空的結果；Properties 不是一般的 mapping (例如整段包在內建函式裡) 時回傳錯誤，
+// 因為這樣就無法確認裡面有沒有公開入口。
+func propertyLiterals(view *EnvironmentView, logicalID string, resource Resource, property string) ([]string, error) {
+	if resource.Properties == nil {
+		return nil, nil
+	}
+	if _, isFunction := AsIntrinsic(resource.Properties); isFunction || resource.Properties.Kind != yaml.MappingNode {
+		return nil, fmt.Errorf("資源 %s 的 Properties (第 %d 行) 不是一般的 mapping，無法確認 %s 有沒有公開入口", logicalID, resource.Properties.Line, property)
+	}
+	value, found := Lookup(resource.Properties, property)
+	if !found {
+		return nil, nil
+	}
+	values, err := literalValues(view, value)
+	if err != nil {
+		return nil, fmt.Errorf("資源 %s 的 %s：%w", logicalID, property, err)
+	}
+	return values, nil
+}
+
+// FindPublicEntryPoints 掃描 resources 裡的資源，回傳其中的公開入口 (依邏輯名稱排序)：
+//   - 類型是 AWS::Lambda::Url (Function URL)：函式有了自己的公開網址，繞過 API Gateway。
+//   - 類型是 AWS::Lambda::Permission，而且 Principal 是 *：任何人都能呼叫函式。
+//   - 類型是 AWS::ApiGatewayV2::Route，而且 RouteKey 以「ANY 」開頭：萬用方法的路由，不屬於本專案設計的 POST 路由。
+//
+// Principal 與 RouteKey 不是只看「目前這個環境」化簡後的值：屬性寫成 Fn::If 時，每個分支 (含巢狀的 Fn::If) 的字面值都一起判斷，
+// 任何一個分支是公開入口就算違規，所以不能把公開入口藏在另一個環境或另一種開關才會選中的分支裡。
+// view 用來化簡參數的 Ref 等內建函式；化簡失敗時回傳錯誤。
+func FindPublicEntryPoints(view *EnvironmentView, resources map[string]Resource) ([]PublicEntryFinding, error) {
+	var findings []PublicEntryFinding
+	for _, logicalID := range slices.Sorted(maps.Keys(resources)) {
+		resource := resources[logicalID]
+		switch resource.Type {
+		case "AWS::Lambda::Url":
+			findings = append(findings, PublicEntryFinding{logicalID, "類型是 AWS::Lambda::Url (Function URL)"})
+		case "AWS::Lambda::Permission":
+			principals, err := propertyLiterals(view, logicalID, resource, "Principal")
+			if err != nil {
+				return nil, err
+			}
+			if slices.Contains(principals, "*") {
+				findings = append(findings, PublicEntryFinding{logicalID, "呼叫權限的 Principal 是 * (含 Fn::If 各分支的值；任何人都能呼叫函式)"})
+			}
+		case "AWS::ApiGatewayV2::Route":
+			routeKeys, err := propertyLiterals(view, logicalID, resource, "RouteKey")
+			if err != nil {
+				return nil, err
+			}
+			for _, routeKey := range routeKeys {
+				if strings.HasPrefix(routeKey, "ANY ") {
+					findings = append(findings, PublicEntryFinding{logicalID, fmt.Sprintf("路由 %q 以 ANY 開頭 (含 Fn::If 各分支的值；萬用方法的路由)", routeKey)})
+					break
+				}
+			}
+		}
+	}
+	return findings, nil
+}

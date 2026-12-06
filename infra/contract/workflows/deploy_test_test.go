@@ -784,7 +784,7 @@ func TestDeployTestPatternRequiresProdStacks(t *testing.T) {
 }
 
 // TestDeployTestValidatedStackVariables 確認哪些 workflow 可以用變數指定 --stack-name：
-// 真正的 reusable workflow (deploy-backend-component.yml) 只有一個可用的變數 $STACK_NAME，而且只限更新 stack 的那個步驟；
+// 真正的 reusable workflow (deploy-component.yml) 只有一個可用的變數 $STACK_NAME，而且只限更新 stack 的那個步驟；
 // 三個呼叫端 (backend-cd.yml、backend-go-cd.yml、platform-cd.yml) 與 Deploy Test 沒有例外；
 // 合成的 workflow 只有「只以 workflow_call 觸發」、「驗證輸入的格式只接受正式 stack」、「那個步驟真的用格式逐行比對 stacks 輸入，不符就 exit 1」、
 // 「變數由 stacks 輸入讀出」四者都成立才有例外：格式放寬成可接受測試 stack、多了 workflow_dispatch 觸發、沒有驗證輸入的步驟，

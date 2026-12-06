@@ -377,10 +377,10 @@ func TestAPIGatewayReferenceOnlyFunctionalConditions(t *testing.T) {
 		if resource.Condition != "" {
 			referenced[resource.Condition] = true
 		}
-		collectIfConditionNames(resource.Node, referenced)
+		contract.CollectIfConditionNames(resource.Node, referenced)
 
 		functions := make(map[string]bool)
-		collectIntrinsicNames(resource.Node, functions)
+		contract.CollectIntrinsicNames(resource.Node, functions)
 		for _, comparison := range []string{"Fn::Equals", "Fn::And", "Fn::Or", "Fn::Not", "Condition"} {
 			if functions[comparison] {
 				t.Errorf("資源 %s 直接使用了 %s：條件的比對只能寫在 Conditions 區段，資源只引用條件名稱", logicalID, comparison)
@@ -391,7 +391,7 @@ func TestAPIGatewayReferenceOnlyFunctionalConditions(t *testing.T) {
 		if output.Condition != "" {
 			referenced[output.Condition] = true
 		}
-		collectIfConditionNames(output.Value, referenced)
+		contract.CollectIfConditionNames(output.Value, referenced)
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(referenced)) {
@@ -540,9 +540,9 @@ func TestAPIGatewayProductionCorsKeepsPythonRoutes(t *testing.T) {
 	requireStrings(t, what+" 的 AllowOrigins", cors["AllowOrigins"], prodCorsOrigin)
 	requireStrings(t, what+" 的 AllowMethods", cors["AllowMethods"], prodCorsPostMethod, prodCorsPreflightMethod)
 
-	headers, isList := asStringList(cors["AllowHeaders"])
+	headers, isList := contract.AsStringList(cors["AllowHeaders"])
 	if !isList {
-		t.Fatalf("%s 的 AllowHeaders 應為字串清單，實際是 %s", what, describeValue(cors["AllowHeaders"]))
+		t.Fatalf("%s 的 AllowHeaders 應為字串清單，實際是 %s", what, contract.DescribeValue(cors["AllowHeaders"]))
 	}
 	if !slices.Contains(headers, prodCorsContentType) {
 		t.Errorf("%s 的 AllowHeaders %q 應該仍然含有 %s (Python 路由原本就允許)", what, headers, prodCorsContentType)
@@ -836,7 +836,7 @@ func TestAPIGatewayAiResourcesExistInBothEnvironments(t *testing.T) {
 			}
 		}
 	}
-	for _, text := range collectStrings(tpl.Document) {
+	for _, text := range contract.CollectStrings(tpl.Document) {
 		lowered := strings.ToLower(text)
 		for _, word := range []string{"anthropic", "secretsmanager"} {
 			if strings.Contains(lowered, word) {
@@ -858,7 +858,7 @@ func TestAPIGatewayAiResourcesExistInBothEnvironments(t *testing.T) {
 		}
 	}
 	for logicalID, resource := range tpl.Resources {
-		references := slices.ContainsFunc(collectStrings(resource.Node), func(text string) bool {
+		references := slices.ContainsFunc(contract.CollectStrings(resource.Node), func(text string) bool {
 			return strings.Contains(text, goArnExport)
 		})
 		if references && resource.Condition != "" {
@@ -986,7 +986,7 @@ func TestAPIGatewayOutputsAreNotExported(t *testing.T) {
 				if output.ExportName != nil {
 					t.Errorf("%s：輸出 %s 不應該 export (沒有匯入方，也不讓測試 API ID 經過其他 stack)", stack, want.name)
 				}
-				value, err := view.render(output.Value)
+				value, err := view.Render(output.Value)
 				if err != nil {
 					t.Fatalf("%s：化簡輸出 %s 的值失敗：%v", stack, want.name, err)
 				}
@@ -998,49 +998,11 @@ func TestAPIGatewayOutputsAreNotExported(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Keep production data when a stack is deleted
 //
-// TestAPIGatewayDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合分類表 (見 helpers_test.go 的 deletionClassification)：
+// TestAPIGatewayDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合根套件的分類表 (見 contract.CheckDeletionPolicies)：
 // API 與 stage 是 RetainExceptOnCreate 加上 UpdateReplacePolicy 的 Retain，路由、整合與呼叫權限是預設的刪除行為。
+// 分類表本身的檢查 (TestDeletionClassificationTable) 三份模板共用，只在根套件做一次。
 func TestAPIGatewayDeletionPolicyClassification(t *testing.T) {
 	requireDeletionPolicyClassification(t, loadAPIGateway(t, apiGatewayStackTest, nil).Template)
-}
-
-// TestDeletionClassificationTable 確認分類表本身：持有資料的資源類型與附屬資源類型各自歸對類別，
-// 其中 AWS::Lambda::Url (只出現在匯入的過渡版本) 要列為預設刪除行為，未知的類型查不到。
-// 這份分類表與 infra/contract/shared、infra/contract/aiparser 的內容相同，所以三個套件各有一個同名的表格測試。
-func TestDeletionClassificationTable(t *testing.T) {
-	keepData := []string{
-		"AWS::S3::Bucket",
-		"AWS::ApiGatewayV2::Api",
-		"AWS::ApiGatewayV2::Stage",
-		"AWS::Lambda::Function",
-		"AWS::IAM::Role",
-		"AWS::IAM::ManagedPolicy",
-		"AWS::Logs::LogGroup",
-		"AWS::ECR::Repository",
-	}
-	defaultDelete := []string{
-		"AWS::ApiGatewayV2::Route",
-		"AWS::ApiGatewayV2::Integration",
-		"AWS::Lambda::Permission",
-		"AWS::Lambda::Url",
-	}
-
-	for _, resourceType := range keepData {
-		if class, classified := deletionClassOf(resourceType); !classified || class != deletionKeepData {
-			t.Errorf("資源類型 %s 應該歸在「持有資料或對外識別」(RetainExceptOnCreate) 這一類", resourceType)
-		}
-	}
-	for _, resourceType := range defaultDelete {
-		if class, classified := deletionClassOf(resourceType); !classified || class != deletionDefault {
-			t.Errorf("資源類型 %s 應該歸在「預設刪除行為」這一類", resourceType)
-		}
-	}
-	if _, classified := deletionClassOf("AWS::Unknown::Thing"); classified {
-		t.Error("分類表不應該認得未知的資源類型")
-	}
-	if want := len(keepData) + len(defaultDelete); len(deletionClassification) != want {
-		t.Errorf("分類表應該有 %d 列，實際有 %d 列；新增或移除分類時，請同步更新這個測試", want, len(deletionClassification))
-	}
 }
 
 // spectra-scenario: infrastructure-environments / Remove a route with its template definition
@@ -1112,7 +1074,7 @@ func TestAPIGatewayHasNoWhatsNewRoute(t *testing.T) {
 				}
 				routeCount++
 				routeKey, _ := view.properties(t, logicalID)["RouteKey"].(string)
-				if strings.Contains(strings.ToLower(routeKey), "/api/"+retiredWhatsNewWord) {
+				if strings.Contains(strings.ToLower(routeKey), "/api/"+contract.RetiredWhatsNewWord) {
 					t.Errorf("%s：路由 %s 的 RouteKey %q 含有已移除的 /api/whatsNew", stack, logicalID, routeKey)
 				}
 			}
@@ -1152,7 +1114,7 @@ func TestPlatformFilesHaveNoAiParserSwitch(t *testing.T) {
 			if _, given := view.Given[switchParameter]; given {
 				t.Errorf("%s 的參數檔不應該含有 %s", view.Name, switchParameter)
 			}
-			for _, text := range collectStrings(view.Template.Document) {
+			for _, text := range contract.CollectStrings(view.Template.Document) {
 				if strings.Contains(text, switchParameter) || strings.Contains(text, switchCondition) {
 					t.Errorf("%s：模板仍然引用已移除的開關 (出現在 %q)", view.Name, text)
 				}
@@ -1171,8 +1133,8 @@ func TestPlatformFilesHaveNoAccountIdentifiers(t *testing.T) {
 	// 檔案不存在時 requireNoAccountIdentifiers 會讓測試失敗，不會略過。
 	for _, path := range []string{
 		APIGatewayTemplate,
-		parameterFilePath(apiGatewayStackTest),
-		parameterFilePath(apiGatewayStackProd),
+		contract.ParameterFilePath(apiGatewayStackTest),
+		contract.ParameterFilePath(apiGatewayStackProd),
 	} {
 		t.Run(path, func(t *testing.T) {
 			requireNoAccountIdentifiers(t, path)

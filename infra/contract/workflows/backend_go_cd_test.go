@@ -15,7 +15,7 @@ import (
 // Backend Go CD 和 Backend CD 一樣由兩個檔案組成，這個檔案的測試依下面的分工檢查：
 //   - backend-go-cd.yml 是呼叫端：只有觸發條件 (workflow_run，接在 Backend Go CI 之後)、workflow 層級的權限與 concurrency、
 //     一個帶來源條件的呼叫 job，以及傳入 Go 元件的輸入與 secret。
-//   - deploy-backend-component.yml 是被呼叫的 reusable workflow，步驟與 job 的保護由 backend_cd_test.go 檢查；
+//   - deploy-component.yml 是被呼叫的 reusable workflow，步驟與 job 的保護由 backend_cd_test.go 檢查；
 //     這個檔案只檢查 Go 這一邊傳進去的值、Go 才有的設定 (版號已發布時略過)，以及 Go 與 Python 兩條發版線互不牽動。
 //
 // 規格 backend-ai-photo-parser 的需求「Go releases deploy production through their own workflow」，
@@ -180,7 +180,7 @@ func TestBackendGoCDTriggerAndWorkflowSettings(t *testing.T) {
 	}
 }
 
-// TestBackendGoCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-backend-component.yml 呼叫 reusable workflow，
+// TestBackendGoCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-component.yml 呼叫 reusable workflow，
 // 而且只是呼叫 (沒有 runs-on、steps 與 environment)；傳入的輸入都是 reusable workflow 宣告過的，必填的輸入都有傳；
 // secret 以指名的方式逐一傳入 (不是 inherit)，鍵剛好是 AWS_ACCOUNT_ID 加 release 用的四個 LKAI_* 金鑰，每個都是同名的 ${{ secrets.<名稱> }}
 // (帳號 ID 只存在 production environment，仍須由呼叫端傳入，沒傳時被呼叫的 workflow 讀到的是空字串；
@@ -301,7 +301,7 @@ func TestBackendGoVersionFile(t *testing.T) {
 // tag 已存在而略過時不會部署任何東西，所以不比對版號 (先比對會讓沒有 bump 版號的 commit 在 main 剛好有人 bump 時白白失敗，
 // 而且看不到略過的 notice)；沒有略過 (要部署) 時比對仍然在任何建置、推送之前，版號不等於 main 宣告的版號時失敗。
 // (比對只在沒有略過時執行的結構，由 TestBackendGoCDSkipsPublishedVersion 檢查；fail 模式下 tag 已存在時失敗，
-// 由 TestBackendDeployWorkflowFailsWhenReleaseTagExistsInFailMode 檢查，兩項檢查的先後不影響 fail 模式的結果。)
+// 由 TestDeployComponentWorkflowFailsWhenReleaseTagExistsInFailMode 檢查，兩項檢查的先後不影響 fail 模式的結果。)
 func TestBackendGoCDComparesVersionWithMain(t *testing.T) {
 	inputs := backendGoCallerInputs(t)
 	if inputs["version_format"] != backendGoVersionFormat || inputs["version_file"] != backendGoVersionFile {
