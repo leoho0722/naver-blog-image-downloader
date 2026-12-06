@@ -1,7 +1,9 @@
 package contract
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -260,5 +262,171 @@ func TestPublicEntryDetectorIgnoresImportValueInOtherProperties(t *testing.T) {
 	}
 	if len(findings) != 0 {
 		t.Errorf("Principal 與 RouteKey 都不是公開入口，不該有任何發現，實際是：%s", DescribeValue(findings))
+	}
+}
+
+// publicEntryParameterHeader 是「參數沒有值」自我檢查用模板的開頭 (資源段落接在它後面，縮排兩格)：
+// NoValueParam 沒有預設值，參數檔也不會給值，所以這個環境沒有它的值；
+// StarParam 沒有預設值，樣本會以參數檔的方式給它 *；DefaultStarParam 有預設值 *，不需要參數檔也有值。
+const publicEntryParameterHeader = `AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  NoValueParam:
+    Type: String
+  StarParam:
+    Type: String
+  DefaultStarParam:
+    Type: String
+    Default: "*"
+Resources:
+`
+
+// applyParameterValues 照 LoadEnvironmentView 的做法，把參數的值放進樣本的 EnvironmentView：
+// 先放進每個有預設值的參數，再疊上 given (相當於參數檔給的值)；沒有預設值也沒有 given 的參數不會出現在 Effective，也就是沒有值。
+// 樣本不經過參數檔，所以直接在這裡設定。
+func applyParameterValues(view *EnvironmentView, given map[string]string) {
+	for name, parameter := range view.Template.Parameters {
+		if parameter.Default != nil {
+			view.Effective[name] = *parameter.Default
+		}
+	}
+	for name, value := range given {
+		view.Given[name] = value
+		view.Effective[name] = value
+	}
+}
+
+// lineNumberOf 回傳 text 裡第一次出現 needle 的那一行的行號 (從 1 開始)；找不到就讓測試立刻失敗。
+// 錯誤訊息裡的行號要和樣本文字對得上，所以用這個函式算，不用手數。
+func lineNumberOf(t *testing.T, text, needle string) int {
+	t.Helper()
+	for index, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, needle) {
+			return index + 1
+		}
+	}
+	t.Fatalf("樣本文字裡找不到 %q", needle)
+	return 0
+}
+
+// TestPublicEntryDetectorRejectsParametersWithoutValue 確認 Principal 或 RouteKey 用到沒有值的參數時回報錯誤：
+// 參數沒有預設值、參數檔也沒有給值，部署時會沿用 stack 現有的值，測試無從得知它是不是 *，不能當成沒有公開入口而通過。
+// 寫成 Ref (Principal) 與 Fn::Sub (RouteKey) 都要回報；錯誤訊息要指出是哪個資源的哪個屬性、第幾行，以及參數名稱。
+func TestPublicEntryDetectorRejectsParametersWithoutValue(t *testing.T) {
+	cases := []struct {
+		// name 是這個樣本的說明，也是子測試的名稱。
+		name string
+		// resources 是接在 publicEntryParameterHeader 後面的資源段落。
+		resources string
+		// valueLine 是樣本文字裡用到沒有值的參數那一行的內容，用來算出預期的行號。
+		valueLine string
+		// wantLogicalID 是預期錯誤訊息要指出的資源邏輯名稱。
+		wantLogicalID string
+		// wantProperty 是預期錯誤訊息要指出的屬性名稱。
+		wantProperty string
+	}{
+		{
+			name: "Principal 寫成沒有預設值的參數的 Ref",
+			resources: `  NoValuePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !Ref NoValueParam
+`,
+			valueLine:     "Principal: !Ref NoValueParam",
+			wantLogicalID: "NoValuePermission",
+			wantProperty:  "Principal",
+		},
+		{
+			name: "RouteKey 寫成含沒有預設值的參數的 Fn::Sub",
+			resources: `  NoValueRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: !Sub 'ANY /${NoValueParam}'
+`,
+			valueLine:     "RouteKey: !Sub 'ANY /${NoValueParam}'",
+			wantLogicalID: "NoValueRoute",
+			wantProperty:  "RouteKey",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text := publicEntryParameterHeader + tc.resources
+			view := newPublicEntryView(t, text)
+			applyParameterValues(view, nil)
+			findings, err := FindPublicEntryPoints(view, view.Template.Resources)
+			wantLine := lineNumberOf(t, text, tc.valueLine)
+			requireErrorContains(t, err, "資源 "+tc.wantLogicalID+" 的 "+tc.wantProperty, fmt.Sprintf("第 %d 行", wantLine), "NoValueParam", "沒有預設值", "無法確認是不是公開入口")
+			if len(findings) != 0 {
+				t.Errorf("無法確認時不該同時回傳公開入口清單，實際是：%s", DescribeValue(findings))
+			}
+		})
+	}
+}
+
+// TestPublicEntryDetectorJudgesParametersWithValue 確認參數有值時照常判斷，新規則不會誤報：
+// 參數檔給了 * 或預設值是 *，Principal 用到它時找到公開入口；Principal 含虛擬參數 ${AWS::AccountId} 時不回報錯誤，也不是公開入口。
+func TestPublicEntryDetectorJudgesParametersWithValue(t *testing.T) {
+	cases := []struct {
+		// name 是這個樣本的說明，也是子測試的名稱。
+		name string
+		// resources 是接在 publicEntryParameterHeader 後面的資源段落。
+		resources string
+		// given 是參數檔給的值 (沒有就是 nil)，會套用到這個樣本的 EnvironmentView 上。
+		given map[string]string
+		// wantFindings 是預期找到的公開入口邏輯名稱 (依排序)；沒有公開入口時是 nil。
+		wantFindings []string
+	}{
+		{
+			name: "參數檔給了 * 的參數用在 Principal，找到公開入口",
+			resources: `  GivenStarPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !Ref StarParam
+`,
+			given:        map[string]string{"StarParam": "*"},
+			wantFindings: []string{"GivenStarPermission"},
+		},
+		{
+			name: "預設值是 * 的參數用在 Principal，找到公開入口",
+			resources: `  DefaultStarPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !Ref DefaultStarParam
+`,
+			wantFindings: []string{"DefaultStarPermission"},
+		},
+		{
+			name: "Principal 含虛擬參數 ${AWS::AccountId}，不回報錯誤也不是公開入口",
+			resources: `  AccountPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			view := newPublicEntryView(t, publicEntryParameterHeader+tc.resources)
+			applyParameterValues(view, tc.given)
+			findings, err := FindPublicEntryPoints(view, view.Template.Resources)
+			if err != nil {
+				t.Fatalf("參數有值或是虛擬參數時不該回報錯誤：%v", err)
+			}
+			got := make([]string, 0, len(findings))
+			for _, finding := range findings {
+				got = append(got, finding.LogicalID)
+			}
+			if !slices.Equal(got, tc.wantFindings) {
+				t.Errorf("公開入口不符：\n實際：%s\n預期：%s", DescribeValue(got), DescribeValue(tc.wantFindings))
+			}
+		})
 	}
 }

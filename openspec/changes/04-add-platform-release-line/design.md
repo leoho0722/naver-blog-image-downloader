@@ -92,7 +92,7 @@ build job 在 Report skipped release 之後新增一個獨立的步驟 `Warn if 
 
 ### Platform CI 獨立於 Infra CI
 
-新增 `.github/workflows/platform-ci.yml`（名稱 `Platform CI`）：`push` 與 `pull_request` 監聽同一組路徑，兩個 job 都只讀取。`template-lint` 以鎖定版本的 cfn-lint 檢查 `infra/platform/*.yaml`；`contract-tests` 在 `infra/contract` 執行 `go test -race ./platform`。concurrency 的寫法比照 Backend Go CI：PR 以編號分組並取消舊 run，push 與手動執行以 run_id 各自成組，不會被取消。不加自動修正 job：`infra/contract` 的 gofmt 由 Infra CI 檢查，自動修正排在第二批。
+新增 `.github/workflows/platform-ci.yml`（名稱 `Platform CI`）：`push` 與 `pull_request` 監聽同一組路徑，兩個 job 都只讀取。`template-lint` 以鎖定版本的 cfn-lint 檢查 `infra/platform/*.yaml`；`contract-tests` 在 `infra/contract` 執行 `go test -race -count=1 . ./platform`（根套件與 `platform` 子套件，見決策「PR #78 第五次 AI 審查的修正」）。concurrency 的寫法比照 Backend Go CI：PR 以編號分組並取消舊 run，push 與手動執行以 run_id 各自成組，不會被取消。不加自動修正 job：`infra/contract` 的 gofmt 由 Infra CI 檢查，自動修正排在第二批。
 
 - 理由：Infra CI 依 `01-manage-all-environments-with-cloudformation` 的設計刻意不接任何 CD；Platform CD 需要一個「通過才部署」的 CI，和 Backend CI 之於 Backend CD 相同。
 - cfn-lint 的版號：照樣寫 `cfn-lint==1.61.0`，看守測試確認三個 CI（Backend CI、Infra CI、Platform CI）寫的是同一個版本；只留一處是第二批的事。
@@ -120,7 +120,7 @@ Backend CD 的 `stacks` 只剩 `prod-photo-resources`；`release_notes_paths` �
 - 共用的輔助函式放在根套件：`shared` 與 `platform` 共用的、不依賴 `*testing.T` 的部分（模板在各環境的取值與化簡、取值輔助、公開入口偵測、帳號識別值偵測），以及 `shared`、`aiparser`、`platform` 三份相同的刪除政策分類表與分類檢查，移到根套件 `infra/contract` 的非測試檔，以回傳值、error 或問題清單提供（根套件的非測試檔不 import `testing`，沿用根套件既有的慣例）。各子套件的 `helpers_test.go` 只留接 `testing.T` 的薄包裝與自己專用的輔助函式；偵測與分類邏輯的自我測試（公開入口偵測的已知樣本、`TestDeletionClassificationTable`）在根套件只留一份。根套件的變動會觸發 Backend CI、Backend Go CI、Platform CI 與 Infra CI（觸發路徑都含 `infra/contract/*.go` 或 `infra/contract/**`），所以共用程式改壞時，每條線的 CI 都會跑到。
 - Supersedes：原決策「輔助函式各自一份」（`platform` 自帶一份和 `shared` 相同的輔助函式與完整分類表，三份分類表逐字相同，任務 2.2 照它實作）。PR #78 的 AI 審查指出化簡邏輯一邊修了、另一邊沒跟上時沒有測試會失敗，使用者決定在這個 change 去重複，由任務 2.4 修改。
 - `shared` 不改名：它仍是「各環境共用的模板」的檢查，改名要動 Backend CI 的路徑、spec 情境「Merge a contract-only change without a version bump」與文件，換不到實際好處；照片 bucket 拆出時再評估。`platform` 裡由三個「涵蓋兩份模板」的檢查拆出的那一半以 `TestPlatform` 開頭命名，`shared` 裡原本 `TestShared` 開頭的名稱不變。
-- Python 的 export 與平台的匯入：拆開之前，`PythonFunctionArn` 在 photo-resources 的輸出檢查與 API Gateway 的匯入檢查各寫一份字面值，因為兩者同在 `shared`、同一個 CI 才總是一起執行；拆開後只改其中一邊，三個 CI 都會通過，要到部署時才被 CloudFormation 拒絕。所以 `platform` 新增一個對照測試，同時讀 photo-resources 模板的輸出與 API Gateway 模板的匯入，比照 Go 已有的 `TestAIParserInterfaceMatchesOtherTemplates`。它在 Platform CI 與 Infra CI（在 `infra/contract` 執行 `go test -race ./...`，`infra/` 底下任何變更都會觸發）執行，所以只改 photo-resources 的 export 時也會在 PR 上失敗；不必把 photo-resources 加進 Platform CI 的觸發路徑。
+- Python 的 export 與平台的匯入：拆開之前，`PythonFunctionArn` 在 photo-resources 的輸出檢查與 API Gateway 的匯入檢查各寫一份字面值，因為兩者同在 `shared`、同一個 CI 才總是一起執行；拆開後只改其中一邊，三個 CI 都會通過，要到部署時才被 CloudFormation 拒絕。所以 `platform` 新增一個對照測試，同時讀 photo-resources 模板的輸出與 API Gateway 模板的匯入，比照 Go 已有的 `TestAIParserInterfaceMatchesOtherTemplates`。它在 Platform CI 與 Infra CI（在 `infra/contract` 執行 `go test -race -count=1 ./...`，`infra/` 底下任何變更都會觸發）執行，所以只改 photo-resources 的 export 時也會在 PR 上失敗；不必把 photo-resources 加進 Platform CI 的觸發路徑。
 
 ### Backend Go CI、Deploy Test 與 Infra CI 只更新路徑
 
@@ -143,7 +143,7 @@ PR #78 第二次推送（commit `fccf081`）的 LKAIKit Review 結論是「有�
 - 範圍內：
   - 公開入口偵測：`Principal`、`RouteKey` 化簡後不是文字（例如寫成 `Fn::ImportValue`，實際值由另一個 stack 決定）時，回報「無法確認」的錯誤，不再當成沒有公開入口。原本的略過是從 `shared`、`platform` 原樣搬到根套件的既有寫法。
   - `platform` 的匯出名稱對照：先確認 photo-resources 與 ai-parser 的匯出名稱沒有交集（同一個帳號與區域的 export 名稱必須唯一），再檢查匯入。比對邏輯抽成不依賴模板的函式，以已知樣本測試。
-  - 四個 CI（Backend CI、Backend Go CI、Platform CI、Infra CI）對 `infra/contract` 執行 `go test` 的看守：改成共用一個檢查，要求指令逐字等於 `go test -race <套件>`。原本只確認有 `-race` 並略過其他選項，`go test -race -run=^$ ./platform` 這種一個測試都不執行的指令也會通過；四處是同一種寫法，所以一起改在共用的檢查。
+  - 四個 CI（Backend CI、Backend Go CI、Platform CI、Infra CI）對 `infra/contract` 執行 `go test` 的看守：改成共用一個檢查，要求指令逐字等於 `go test -race <套件>`。原本只確認有 `-race` 並略過其他選項，`go test -race -run=^$ ./platform` 這種一個測試都不執行的指令也會通過；四處是同一種寫法，所以一起改在共用的檢查。（之後由決策「PR #78 第五次 AI 審查的修正」改為逐字等於 `go test -race -count=1 <套件…>`，並涵蓋整個 job 的所有步驟。）
   - 行為測試的腳本執行：逾時時終止整個行程群組並設定 `WaitDelay`，背景子行程佔住輸出管線時測試也會在限定時間內結束。
   - `apps/backend/CLAUDE.md` 的版號規則：要 bump 的是「模板或正式參數檔」（和兩條 CD 的 `skip_notice_paths` 一致）；只改測試參數檔時以 Deploy Test 套用到測試環境，不必 bump 正式版號。
 - 範圍外：
@@ -175,6 +175,18 @@ PR #78 第四次推送（commit `cc43f15`）的 LKAIKit Review 確認上一輪 5
 - 範圍外：
   - 第 3 項，只改提供方（photo-resources 或 ai-parser）的 export 時，Backend CD 與 Backend Go CD 不等 `platform` 的名稱衝突檢查：和第 1 項同樣是「一條線的 CD 不等別條線的檢查」，要調整 CI 的組成，屬於設計變更，記在後續事項。
   - 第 1 項（Platform CD 不等 Go 端的 API Gateway 路由檢查）與公開入口偵測那則意見，處理方式同第三次審查。
+
+### PR #78 第五次 AI 審查的修正
+
+PR #78 第五次推送（commit `4043cce`）的四個 CI 與 PR AI Review 都是 success，LKAIKit Review 確認上一輪 5 項已修正，另提出 4 項建議修正；查證後都成立，使用者決定全部修正，並一併修正同型的 Backend Go CI 對 `apps/backend-go` 的測試。
+
+- 範圍內：
+  - 根套件的自測回到三條發版線的 CI：把共用函式搬到 `infra/contract` 根套件之後（決策「共用函式移到 infra/contract 根套件」），公開入口偵測、刪除政策分類表等共用函式的自測只剩 Infra CI 會執行；Platform CD、Backend CD、Backend Go CD 只等各自的 CI，偵測器退化成一律回傳空清單時，現有模板的「不得有公開入口」測試仍會通過，部署關卡擋不住。改成 Platform CI 執行 `. ./platform`、Backend CI 執行 `. ./shared`、Backend Go CI 的契約測試執行 `. ./aiparser`（`.` 是根套件；三條 CI 的觸發路徑本來就包含根套件的檔案）。這是本 change 搬到根套件造成的回歸。
+  - 停用 Go 的測試結果快取：Go 判斷能不能沿用上次的測試結果時，不會重新檢查模組以外的檔案（`cmd/go/internal/test` 的 `computeTestInputsID` 對模組外的檔案直接略過）；契約測試讀的模板、參數檔與 workflow 都在 `infra/contract` 模組以外。CI 以 `actions/setup-go` 還原 Go 的快取，Go 程式沒變、只改了模板時，`go test` 可能直接顯示上次的 `(cached)` 成功結果，新模板沒有真的被檢查，CD 卻照樣接著部署。四個 CI 的 `go test` 都加上 `-count=1`；Backend Go CI 對 `apps/backend-go` 的 `go test -race ./...` 也會讀 `infra/platform/api-gateway.yaml`（模組外），同型一併加上，並新增它的看守。文件裡給開發者在本機執行的指令也一併加上（本機一樣會沿用快取）。
+  - CI 指令的看守：Supersedes 決策「PR #78 第二次 AI 審查的修正」中「指令逐字等於 `go test -race <套件>`」的規定，改為逐字等於 `go test -race -count=1 <套件…>`（套件依序列出，例如 `. ./platform`）；並且不再只看 job 裡第一個含 `go test` 的步驟，改成收集整個 job 所有步驟的 `go test` 指令，要求剛好一個，再檢查它的工作目錄與安裝 Go 的順序。
+  - 公開入口偵測遇到沒有值的參數：`Principal`、`RouteKey` 化簡後若仍含有模板參數的 `${名稱}`（參數沒有預設值、參數檔也沒有給值），代表部署時沿用 stack 現有的值（`aws cloudformation deploy` 對沒給的參數沿用現值），測試無從得知是不是 `*`，改成回報錯誤；虛擬參數（`${AWS::AccountId}` 等）與資源的 `Ref`、`Fn::GetAtt` 不受影響。目前的模板沒有這種寫法，屬於潛在漏洞。
+- 範圍外：
+  - 先前留在後續事項的兩項（Platform CD 不等 Go 端的 API Gateway 路由檢查；提供方的 CD 不等 `platform` 的名稱衝突檢查）維持不變。
 
 ## Implementation Contract
 
@@ -208,7 +220,7 @@ PR #78 第四次推送（commit `cc43f15`）的 LKAIKit Review 確認上一輪 5
   - deploy job 持有 OIDC 時允許的 docker 指令清單不變。
 - `.github/workflows/platform-cd.yml`：輸入 `component_name: Platform`、`version_file: infra/platform/VERSION`、`version_format: plain-text`、`tag_prefix: platform-v`、`aws_region: ap-northeast-1`、`stacks` 一行 `prod-api-gateway|infra/platform/api-gateway.yaml|infra/params/prod-api-gateway.json|`、`release_notes_paths` 三行、`on_tag_exists: skip`、`skip_notice_paths` 兩行（`infra/platform`、`infra/params/prod-api-gateway.json`）；以指名方式傳入和 Backend CD 相同的五個 secret；呼叫 job 的權限 `contents: write`、`id-token: write`。
 - `.github/workflows/backend-cd.yml`：`stacks` 一行（photo-resources）、`release_notes_paths` 四行、`skip_notice_paths` 三行；檔頭與註解改成「更新正式 stack」單數，並說明 API Gateway 由 Platform CD 部署。
-- `.github/workflows/backend-ci.yml`：兩組觸發路徑都是 `apps/backend/**`、`infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json`、`infra/params/test-photo-resources.json`、`infra/contract/shared/**`、`infra/contract/*.go`、`infra/contract/go.mod`、`infra/contract/go.sum`、`.github/workflows/backend-ci.yml`；模板檢查 job 只 lint `infra/photo-resources.yaml`，照樣執行 `go test -race ./shared`。
+- `.github/workflows/backend-ci.yml`：兩組觸發路徑都是 `apps/backend/**`、`infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json`、`infra/params/test-photo-resources.json`、`infra/contract/shared/**`、`infra/contract/*.go`、`infra/contract/go.mod`、`infra/contract/go.sum`、`.github/workflows/backend-ci.yml`；模板檢查 job 只 lint `infra/photo-resources.yaml`，照樣執行 `go test -race -count=1 . ./shared`（根套件與 `shared` 子套件）。
 - `.github/workflows/backend-go-ci.yml`、`.github/workflows/deploy-test.yml`、`.github/workflows/infra-ci.yml`：只改模板路徑與 cfn-lint 範圍（見決策）。
 - 一致性檢查：
   - `infra/contract/platform`：`doc.go`（由 Platform CI 執行）、`paths.go`（`APIGatewayTemplate = "infra/platform/api-gateway.yaml"`，另記對照測試要讀的 `PhotoResourcesTemplate = "infra/photo-resources.yaml"`，以及對照測試扣掉 AI 解析器輸出的名稱時要讀的 `AIParserTemplate = "infra/ai-parser.yaml"`）、API Gateway 的檢查、只涵蓋 API Gateway 模板與兩個參數檔的公開入口、帳號識別值、AI 開關檢查（`TestPlatform` 開頭）、完整的刪除政策分類表與 `TestDeletionClassificationTable`，以及 `helpers_test.go`。既有的 `spectra-scenario` 標註隨測試一起搬。
@@ -230,7 +242,7 @@ PR #78 第四次推送（commit `cc43f15`）的 LKAIKit Review 確認上一輪 5
 - 一致性檢查與看守測試的補強（見決策「PR #78 第二次 AI 審查的修正」）：
   - 根套件的公開入口偵測：`Principal`、`RouteKey` 化簡後不是文字時回傳錯誤。
   - `platform` 的匯出名稱對照：photo-resources 與 ai-parser 的匯出名稱有交集時失敗，列出名稱與兩邊的輸出名稱。
-  - `infra/contract/workflows`：四個 CI 的 `go test` 看守共用一個「指令逐字等於 `go test -race <套件>`」的檢查；行為測試的腳本逾時時終止整個行程群組，並以 `WaitDelay` 限制等待輸出管線的時間。
+  - `infra/contract/workflows`：四個 CI 的 `go test` 看守共用一個「指令逐字等於 `go test -race -count=1 <套件…>`」的檢查（第五次 AI 審查前是 `go test -race <套件>`），並收集整個 job 所有步驟的 `go test`，要求剛好一個；行為測試的腳本逾時時終止整個行程群組，並以 `WaitDelay` 限制等待輸出管線的時間。
 - 第三次 AI 審查的補強（見決策「PR #78 第三次 AI 審查的修正」）：
   - `platform` 的匯出名稱對照：被匯出的輸出帶 `Condition` 時回報問題。
   - 行為測試的腳本執行：任何結束方式都在回傳前終止這次指令的行程群組；Linux 上殭屍行程視為已終止。
@@ -238,6 +250,10 @@ PR #78 第四次推送（commit `cc43f15`）的 LKAIKit Review 確認上一輪 5
   - `platform` 的匯出名稱對照：帶 `Condition` 的輸出只有被 API Gateway 匯入時才回報。
   - 行為測試的腳本執行：stdout 與 stderr 各自有容量上限，超過時停止指令並回報錯誤。
   - `infra/README.md` 的回復程序從已發布的版號往上 bump；Platform CD 部署失敗後的重試分成重跑原 run 與新 commit 兩種，只動觸發路徑以外的檔案時要一併 bump 平台版號。
+- 第五次 AI 審查的補強（見決策「PR #78 第五次 AI 審查的修正」）：
+  - CI：Platform CI 執行 `go test -race -count=1 . ./platform`、Backend CI 執行 `go test -race -count=1 . ./shared`、Backend Go CI 的契約測試執行 `go test -race -count=1 . ./aiparser`、Infra CI 執行 `go test -race -count=1 ./...`、Backend Go CI 對 `apps/backend-go` 執行 `go test -race -count=1 ./...`。
+  - 看守：共用檢查要求指令逐字等於 `go test -race -count=1 <套件…>`，並收集整個 job 所有步驟的 `go test`，要求剛好一個。
+  - 公開入口偵測：`Principal`、`RouteKey` 化簡後仍含沒有值的模板參數時回報錯誤。
   - 三份後端 README 的發版流程與 `infra/README.md` 的平台部署說明限定正式參數檔；長期關閉 AI 的步驟補上同一個 PR 要更新的一致性檢查。
 
 **失敗模式**

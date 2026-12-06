@@ -304,9 +304,14 @@ jobs:
           go-version-file: infra/contract/go.mod
           cache-dependency-path: infra/contract/go.sum
 
+      # 跑根套件（.）與共用模板的子套件（./shared）。
+      # 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測：Backend CD 只等這份 CI，
+      # 根套件的自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以這裡也要跑（這份 CI 的觸發路徑本來就含根套件的檔案）。
+      # -count=1 讓 Go 不沿用上次的測試結果：Go 判斷能不能沿用時，不會重新檢查模組以外的檔案，
+      # 而契約測試讀的模板、參數檔都在 infra/contract 模組之外；CI 還原 Go 的快取後，只改模板可能直接顯示上次的成功結果（cached），新模板沒有真的被檢查
       - name: Run shared template contract tests
         working-directory: infra/contract
-        run: go test -race ./shared
+        run: go test -race -count=1 . ./shared
 
   # 只建置 Python 映像、不推送：Dockerfile 或依賴（uv.lock）出錯時在 PR 階段就會發現，不必等到合併後 Backend CD 才知道。
   # 關閉 provenance／SBOM 與指定 linux/amd64 的旗標和 Backend CD 的共用部署 workflow（deploy-component.yml）相同

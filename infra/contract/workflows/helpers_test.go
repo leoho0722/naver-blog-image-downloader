@@ -510,27 +510,89 @@ func flagValues(command []string, flag string) (values []string, found bool) {
 	return values, true
 }
 
-// goTestCommandProblem 檢查 CI 在 infra/contract 執行的 go test 指令 (token 切片，含開頭的 go 與 test) 是否逐字等於 go test -race <pkg>；
-// 符合時回傳空字串，不符合時回傳白話的說明 (含實際的指令)。
-// 一定要逐字比對，不能只確認有 -race：多加 -run、-short、-count 之類的選項，或多列、少列套件，
+// goTestCommandProblem 檢查 CI 的 go test 指令 (token 切片，含開頭的 go 與 test) 是否逐字等於 go test -race -count=1 <套件…>；
+// packages 是預期的套件，一個一個依序列出 (例如根套件 "." 與 "./platform")，指令裡的套件必須和它們完全一樣、順序也相同。
+// 符合時回傳空字串，不符合時回傳白話的說明 (含實際的指令與預期的指令)。
+// 一定要逐字比對，不能只確認有 -race：多加 -run、-short 之類的選項，或多列、少列套件，
 // 都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功，看起來有檢查、其實什麼都沒檢查。
-// 選項的順序不同也不接受，這樣各 CI 的寫法才會一致。
-func goTestCommandProblem(command []string, pkg string) string {
-	// want 是預期的完整指令
-	want := []string{"go", "test", "-race", pkg}
+// -count=1 是必備的：Go 判斷能不能沿用上次的測試結果時，不會重新檢查模組以外的檔案，
+// 而契約測試讀的模板、參數檔與 workflow 都在模組之外；CI 以 setup-go 還原快取時，只改模板可能直接顯示 (cached) 的成功結果，新模板沒有真的被檢查。
+// -count=2 或其他寫法也不接受 (只認 -count=1)；選項的順序不同也不接受，這樣各 CI 的寫法才會一致。
+func goTestCommandProblem(command []string, packages ...string) string {
+	// want 是預期的完整指令：go test -race -count=1 後面依序接預期的套件
+	want := append([]string{"go", "test", "-race", "-count=1"}, packages...)
 	if slices.Equal(command, want) {
 		return ""
 	}
-	return fmt.Sprintf("go test 指令必須逐字等於 %q，實際是 %q：多加 -run、-short、-count 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功", strings.Join(want, " "), strings.Join(command, " "))
+	return fmt.Sprintf("go test 指令必須逐字等於 %q，實際是 %q：少了 -count=1 會讓 Go 沿用上次的測試結果，多加 -run、-short 等選項，或多列、少列、換順序套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功", strings.Join(want, " "), strings.Join(command, " "))
 }
 
-// requireExactGoTestCommand 確認 CI 的 go test 指令 (token 切片，含開頭的 go 與 test) 逐字等於 go test -race <pkg>，
-// 不符合時讓測試失敗並顯示 goTestCommandProblem 的說明。Backend CI、Backend Go CI、Platform CI 與 Infra CI 共用這個檢查。
-func requireExactGoTestCommand(t *testing.T, command []string, pkg string) {
+// requireExactGoTestCommand 確認 CI 的 go test 指令 (token 切片，含開頭的 go 與 test) 逐字等於 go test -race -count=1 <套件…>，
+// packages 是預期的套件 (依序列出，見 goTestCommandProblem)；不符合時讓測試失敗並顯示 goTestCommandProblem 的說明。
+// Backend CI、Backend Go CI、Platform CI 與 Infra CI 共用這個檢查。
+func requireExactGoTestCommand(t *testing.T, command []string, packages ...string) {
 	t.Helper()
-	if problem := goTestCommandProblem(command, pkg); problem != "" {
+	if problem := goTestCommandProblem(command, packages...); problem != "" {
 		t.Error(problem)
 	}
+}
+
+// goTestInvocation 是 job 裡的一個 go test 指令，連同它所在的步驟。
+type goTestInvocation struct {
+	// Step 是指令所在的步驟，用來檢查它的工作目錄與它排在安裝 Go 之前還是之後。
+	Step stepView
+	// Command 是指令的 token，第一個是 go、第二個是 test。
+	Command []string
+}
+
+// collectGoTestCommands 收集一個 job 所有步驟裡的 go test 指令 (依步驟的順序，同一個步驟裡的指令也依出現的順序)，連同各自所在的步驟；一個都沒有時回傳空清單。
+// 不能只看第一個含 go test 的步驟：job 裡若另外多了一個 go test (例如排在後面、帶了 -run 篩選或測別的套件)，
+// 只看第一個步驟就看不到它，多出來的指令沒有被任何檢查看守。
+func collectGoTestCommands(steps []stepView) []goTestInvocation {
+	var invocations []goTestInvocation
+	for _, step := range steps {
+		for _, command := range findCommands(step.Run, "go", "test") {
+			invocations = append(invocations, goTestInvocation{Step: step, Command: command})
+		}
+	}
+	return invocations
+}
+
+// requireSingleGoTest 確認一個 job 所有步驟 (steps) 合起來剛好只有一個 go test 指令，回傳它連同所在的步驟；
+// 沒有或超過一個時讓測試立刻失敗，訊息列出每一個 go test 所在的步驟與指令。jobName 只用在失敗訊息。
+// 剛好一個才能讓逐字比對 (requireExactGoTestCommand) 涵蓋這個 job 所有的測試。
+func requireSingleGoTest(t *testing.T, jobName string, steps []stepView) goTestInvocation {
+	t.Helper()
+	invocations := collectGoTestCommands(steps)
+	if len(invocations) != 1 {
+		found := make([]string, 0, len(invocations))
+		for _, invocation := range invocations {
+			found = append(found, fmt.Sprintf("第 %d 個步驟 (%s) 的 %s", invocation.Step.Index+1, invocation.Step.Name, strings.Join(invocation.Command, " ")))
+		}
+		t.Fatalf("job %s 的所有步驟合起來必須剛好有一個 go test 指令，實際有 %d 個：%s", jobName, len(invocations), redactDigits(strings.Join(found, "；")))
+	}
+	return invocations[0]
+}
+
+// resolveStepWorkingDirectory 回傳 run 步驟實際的工作目錄：步驟自己有設 working-directory 就用它 (步驟優先，即使 job 的預設設了別的)，
+// 沒設時用 defaultDirectory (job 層級優先、再看 workflow 層級的預設，見 effectiveDefaultWorkingDirectory)；
+// 兩邊都沒設時是空字串，表示在 repo 根目錄執行。
+func resolveStepWorkingDirectory(step stepView, defaultDirectory string) string {
+	if step.WorkingDirectory != "" {
+		return step.WorkingDirectory
+	}
+	return defaultDirectory
+}
+
+// workflowStepWorkingDirectory 回傳 workflow 裡 jobName 這個 job 的 step 實際的工作目錄：
+// 讀出 job 層級與 workflow 層級的 defaults.run.working-directory (job 層級優先，見 effectiveDefaultWorkingDirectory)，再交給 resolveStepWorkingDirectory。
+// 找不到 job 時讓測試立刻失敗。
+func workflowStepWorkingDirectory(t *testing.T, workflow *contract.Workflow, jobName string, step stepView) string {
+	t.Helper()
+	job := mustJob(t, workflow, jobName)
+	workflowDefault, _ := textAt(workflow.Document, "defaults", "run", "working-directory")
+	jobDefault, _ := textAt(job, "defaults", "run", "working-directory")
+	return resolveStepWorkingDirectory(step, effectiveDefaultWorkingDirectory(workflowDefault, jobDefault))
 }
 
 // allowedDockerCommands 是持有 OIDC 權限 (id-token: write) 的 deploy job 唯一允許的 docker 指令。
@@ -1458,40 +1520,57 @@ type goTestCommandCase struct {
 	name string
 	// run 是 workflow 步驟的 run 內容，裡面必須剛好有一個 go test 指令；測試會用 findCommands 切出指令，和各 CI 的看守測試取得指令的方式相同。
 	run string
-	// pkg 是預期的套件，也就是傳給 goTestCommandProblem 的第二個參數。
-	pkg string
-	// wantAccepted 是預期指令是否被接受 (逐字等於 go test -race <pkg>)。
+	// packages 是預期的套件 (依序列出)，也就是傳給 goTestCommandProblem 的第二個起的參數。
+	packages []string
+	// wantAccepted 是預期指令是否被接受 (逐字等於 go test -race -count=1 <套件…>)。
 	wantAccepted bool
 }
 
 // TestGoTestCommandProblem 確認 go test 指令的逐字比對：
-// 只有 go test -race <預期的套件> 被接受；
-// 多加 -run=^$ (一個測試都不執行)、-short、-count=1、-v，把 -run 的值寫成分開的 token，多列一個套件，
-// 少了 -race，套件與預期不同，沒有套件，選項順序不同，一律拒絕。
-// 拒絕時的說明必須含實際的指令，失敗訊息才看得出是哪一個。
+// 只有 go test -race -count=1 <預期的套件，依序> 被接受，涵蓋單一套件、根套件加子套件 (. ./platform) 與整個模組 (./...)；
+// 少了 -count=1，寫成 -count=2 或把 -count 的值寫成分開的 token，多加 -run=^$ (一個測試都不執行)、-short、-v，把 -run 的值寫成分開的 token，
+// 少了 -race，少列根套件 (.)，多列套件，套件順序不同，套件與預期不同，沒有套件，選項順序不同，一律拒絕。
+// 拒絕時的說明必須含實際的指令與預期的指令，失敗訊息才看得出是哪一個。
 func TestGoTestCommandProblem(t *testing.T) {
+	// withRoot 是根套件加上一個子套件的預期套件清單 (根套件是 infra/contract 的最上層，寫成 .)
+	withRoot := []string{".", "./platform"}
 	cases := []goTestCommandCase{
-		// 接受的寫法
-		{"平台的子套件", "go test -race ./platform", "./platform", true},
-		{"共用模板的子套件", "go test -race ./shared", "./shared", true},
-		{"AI 解析器的子套件", "go test -race ./aiparser", "./aiparser", true},
-		{"整個模組", "go test -race ./...", "./...", true},
-		{"行尾反斜線接續的寫法，切出來的指令相同", "go test -race \\\n  ./platform", "./platform", true},
+		// 接受的寫法：單一套件
+		{"平台的子套件", "go test -race -count=1 ./platform", []string{"./platform"}, true},
+		{"共用模板的子套件", "go test -race -count=1 ./shared", []string{"./shared"}, true},
+		{"AI 解析器的子套件", "go test -race -count=1 ./aiparser", []string{"./aiparser"}, true},
+		{"整個模組", "go test -race -count=1 ./...", []string{"./..."}, true},
+		{"行尾反斜線接續的寫法，切出來的指令相同", "go test -race -count=1 \\\n  ./platform", []string{"./platform"}, true},
+		// 接受的寫法：多個套件，依序列出
+		{"根套件加平台的子套件", "go test -race -count=1 . ./platform", withRoot, true},
+		{"根套件加共用模板的子套件", "go test -race -count=1 . ./shared", []string{".", "./shared"}, true},
+		{"根套件加 AI 解析器的子套件", "go test -race -count=1 . ./aiparser", []string{".", "./aiparser"}, true},
+		{"多個套件的行尾反斜線接續寫法", "go test -race -count=1 \\\n  . \\\n  ./platform", withRoot, true},
+		// -count 不對
+		{"少了 -count=1：Go 會沿用上次的測試結果", "go test -race ./platform", []string{"./platform"}, false},
+		{"根套件加子套件，少了 -count=1", "go test -race . ./platform", withRoot, false},
+		{"-count=2：不是 -count=1", "go test -race -count=2 . ./platform", withRoot, false},
+		{"-count=0：也是不接受的寫法", "go test -race -count=0 . ./platform", withRoot, false},
+		{"-count 的值寫成分開的 token", "go test -race -count 1 . ./platform", withRoot, false},
 		// 加上其他選項
-		{"加上 -run=^$：一個測試都不執行", "go test -race -run=^$ ./platform", "./platform", false},
-		{"-run 的值寫成分開的 token", "go test -race -run '^$' ./platform", "./platform", false},
-		{"加上 -short：略過耗時的測試", "go test -race -short ./platform", "./platform", false},
-		{"加上 -count=1：改變快取行為", "go test -race -count=1 ./platform", "./platform", false},
-		{"加上 -v", "go test -race -v ./platform", "./platform", false},
+		{"加上 -run=^$：一個測試都不執行", "go test -race -count=1 -run=^$ . ./platform", withRoot, false},
+		{"-run 的值寫成分開的 token", "go test -race -count=1 -run '^$' . ./platform", withRoot, false},
+		{"加上 -short：略過耗時的測試", "go test -race -count=1 -short . ./platform", withRoot, false},
+		{"加上 -v", "go test -race -count=1 -v ./platform", []string{"./platform"}, false},
 		// 套件不對
-		{"多列一個套件", "go test -race ./platform ./shared", "./platform", false},
-		{"套件與預期不同", "go test -race ./shared", "./platform", false},
-		{"預期整個模組卻只測一個子套件", "go test -race ./platform", "./...", false},
-		{"預期子套件卻測整個模組", "go test -race ./...", "./platform", false},
-		{"沒有套件", "go test -race", "./platform", false},
+		{"少列 . (根套件)", "go test -race -count=1 ./platform", withRoot, false},
+		{"多列一個套件", "go test -race -count=1 . ./platform ./shared", withRoot, false},
+		{"單一套件的預期卻多列一個", "go test -race -count=1 ./platform ./shared", []string{"./platform"}, false},
+		{"套件順序不同", "go test -race -count=1 ./platform .", withRoot, false},
+		{"套件與預期不同", "go test -race -count=1 . ./shared", withRoot, false},
+		{"預期整個模組卻只測一個子套件", "go test -race -count=1 ./platform", []string{"./..."}, false},
+		{"預期整個模組卻只列根套件與一個子套件", "go test -race -count=1 . ./platform", []string{"./..."}, false},
+		{"預期子套件卻測整個模組", "go test -race -count=1 ./...", []string{"./platform"}, false},
+		{"沒有套件", "go test -race -count=1", withRoot, false},
 		// 少了 -race 或順序不同
-		{"少了 -race", "go test ./platform", "./platform", false},
-		{"選項與套件的順序不同", "go test ./platform -race", "./platform", false},
+		{"少了 -race", "go test -count=1 . ./platform", withRoot, false},
+		{"-race 與 -count=1 的順序不同", "go test -count=1 -race . ./platform", withRoot, false},
+		{"選項與套件的順序不同", "go test -count=1 ./platform -race", []string{"./platform"}, false},
 	}
 	for _, c := range cases {
 		commands := findCommands(c.run, "go", "test")
@@ -1499,17 +1578,133 @@ func TestGoTestCommandProblem(t *testing.T) {
 			t.Errorf("案例「%s」：run %q 必須剛好有一個 go test 指令，實際有 %d 個", c.name, c.run, len(commands))
 			continue
 		}
-		problem := goTestCommandProblem(commands[0], c.pkg)
+		problem := goTestCommandProblem(commands[0], c.packages...)
 		if accepted := problem == ""; accepted != c.wantAccepted {
-			t.Errorf("案例「%s」：run %q 對套件 %s 預期被接受是 %v，實際的說明是 %q", c.name, c.run, c.pkg, c.wantAccepted, problem)
+			t.Errorf("案例「%s」：run %q 對套件 %q 預期被接受是 %v，實際的說明是 %q", c.name, c.run, c.packages, c.wantAccepted, problem)
 			continue
 		}
 		// 拒絕時的說明必須含實際的指令與預期的指令，看失敗訊息就知道差在哪裡
 		if !c.wantAccepted {
 			actual := strings.Join(commands[0], " ")
-			if want := "go test -race " + c.pkg; !strings.Contains(problem, actual) || !strings.Contains(problem, want) {
+			if want := "go test -race -count=1 " + strings.Join(c.packages, " "); !strings.Contains(problem, actual) || !strings.Contains(problem, want) {
 				t.Errorf("案例「%s」：拒絕的說明必須同時含實際的指令 %q 與預期的指令 %q，實際的說明是 %q", c.name, actual, want, problem)
 			}
+		}
+	}
+}
+
+// goTestCollectCase 是 TestCollectGoTestCommands 的一組說明、job 的步驟與預期收集到的 go test 指令 (依序，每個指令連同所在步驟的名稱)。
+type goTestCollectCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// steps 是 job 的步驟，順序就是步驟的先後。
+	steps []stepView
+	// wantCommands 是預期依序收集到的 go test 指令，每個以空白接成一個字串；一個都沒有時是空清單。
+	wantCommands []string
+	// wantSteps 是預期依序收集到的指令各自所在步驟的名稱，長度和 wantCommands 相同。
+	wantSteps []string
+}
+
+// TestCollectGoTestCommands 確認收集整個 job 所有步驟的 go test 指令：
+// 每個步驟的每個 go test 都收集，連同所在的步驟與依出現的順序；
+// 只看第一個步驟的話會漏掉後面多加的 go test，所以兩個步驟各有一個、同一個步驟有兩個 (分行或以 && 接起來) 時都要收集到；
+// go vet、註解掉的 go test、字串裡的 go test 與 uses 步驟不算；cd 之後以 && 接著的 go test 算。
+func TestCollectGoTestCommands(t *testing.T) {
+	setup := stepView{Index: 0, Name: "Set up Go", Uses: "actions/setup-go@v6"}
+	cases := []goTestCollectCase{
+		{"沒有任何步驟", nil, nil, nil},
+		{"只有 uses 步驟", []stepView{setup}, nil, nil},
+		{"只有 go vet", []stepView{setup, {Index: 1, Name: "Go vet", Run: "go vet ./..."}}, nil, nil},
+		{
+			"一個步驟一個 go test",
+			[]stepView{setup, {Index: 1, Name: "Run tests", Run: "go test -race -count=1 ./..."}},
+			[]string{"go test -race -count=1 ./..."},
+			[]string{"Run tests"},
+		},
+		{
+			"兩個步驟各有一個 go test：只看第一個步驟會漏掉後面那個",
+			[]stepView{
+				setup,
+				{Index: 1, Name: "Run tests", Run: "go test -race -count=1 . ./platform"},
+				{Index: 2, Name: "Run extra tests", Run: "go test -race -count=1 ./shared"},
+			},
+			[]string{"go test -race -count=1 . ./platform", "go test -race -count=1 ./shared"},
+			[]string{"Run tests", "Run extra tests"},
+		},
+		{
+			"同一個步驟分行寫兩個 go test",
+			[]stepView{setup, {Index: 1, Name: "Run tests", Run: "go test -race -count=1 .\ngo test -race -count=1 ./platform"}},
+			[]string{"go test -race -count=1 .", "go test -race -count=1 ./platform"},
+			[]string{"Run tests", "Run tests"},
+		},
+		{
+			"同一行以 && 接兩個 go test",
+			[]stepView{setup, {Index: 1, Name: "Run tests", Run: "go test -race -count=1 . && go test -race -count=1 ./platform"}},
+			[]string{"go test -race -count=1 .", "go test -race -count=1 ./platform"},
+			[]string{"Run tests", "Run tests"},
+		},
+		{
+			"go vet 與 go test 在同一個步驟，只收集 go test",
+			[]stepView{setup, {Index: 1, Name: "Vet and test", Run: "go vet ./...\ngo test -race -count=1 ./..."}},
+			[]string{"go test -race -count=1 ./..."},
+			[]string{"Vet and test"},
+		},
+		{
+			"cd 之後以 && 接著的 go test 也算",
+			[]stepView{setup, {Index: 1, Name: "Run tests", Run: "cd infra/contract && go test -race -count=1 ./..."}},
+			[]string{"go test -race -count=1 ./..."},
+			[]string{"Run tests"},
+		},
+		{
+			"註解掉的 go test 與字串裡的 go test 不算",
+			[]stepView{setup, {Index: 1, Name: "Notes", Run: "# go test -race ./...\necho \"go test -race ./...\""}},
+			nil,
+			nil,
+		},
+	}
+	for _, c := range cases {
+		invocations := collectGoTestCommands(c.steps)
+		if len(invocations) != len(c.wantCommands) {
+			t.Errorf("案例「%s」：預期收集到 %d 個 go test，實際有 %d 個：%v", c.name, len(c.wantCommands), len(invocations), invocations)
+			continue
+		}
+		for index, invocation := range invocations {
+			if got := strings.Join(invocation.Command, " "); got != c.wantCommands[index] {
+				t.Errorf("案例「%s」：第 %d 個 go test 預期是 %q，實際是 %q", c.name, index+1, c.wantCommands[index], got)
+			}
+			if invocation.Step.Name != c.wantSteps[index] {
+				t.Errorf("案例「%s」：第 %d 個 go test 預期在步驟 %q，實際在 %q", c.name, index+1, c.wantSteps[index], invocation.Step.Name)
+			}
+		}
+	}
+}
+
+// stepDirectoryCase 是 TestResolveStepWorkingDirectory 的一組步驟自己的工作目錄、job 預設的工作目錄與預期結果。
+type stepDirectoryCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// stepDirectory 是步驟自己的 working-directory，沒設時是空字串。
+	stepDirectory string
+	// defaultDirectory 是 job 實際生效的預設工作目錄 (job 層級優先、再看 workflow 層級)，沒設時是空字串。
+	defaultDirectory string
+	// want 是預期步驟實際的工作目錄；兩邊都沒設時是空字串，表示在 repo 根目錄執行。
+	want string
+}
+
+// TestResolveStepWorkingDirectory 確認步驟實際工作目錄的決定方式：
+// 步驟自己有設就用它 (即使 job 的預設設了別的，含步驟設成 . 的情況)；步驟沒設才用 job 的預設；兩邊都沒設就是空字串 (repo 根目錄)。
+// 這是為了 Backend Go CI 對 apps/backend-go 的測試 job：它的工作目錄寫在 job 層級的 defaults.run.working-directory，步驟本身沒有寫。
+func TestResolveStepWorkingDirectory(t *testing.T) {
+	cases := []stepDirectoryCase{
+		{"兩邊都沒設", "", "", ""},
+		{"只有步驟設了", "infra/contract", "", "infra/contract"},
+		{"只有 job 預設設了", "", "apps/backend-go", "apps/backend-go"},
+		{"兩邊都設了，以步驟為準", "infra/contract", "apps/backend-go", "infra/contract"},
+		{"步驟設成 . 覆蓋 job 的預設", ".", "apps/backend-go", "."},
+	}
+	for _, c := range cases {
+		if got := resolveStepWorkingDirectory(stepView{WorkingDirectory: c.stepDirectory}, c.defaultDirectory); got != c.want {
+			t.Errorf("案例「%s」：步驟的工作目錄是 %q、job 預設是 %q 時預期 %q，實際是 %q", c.name, c.stepDirectory, c.defaultDirectory, c.want, got)
 		}
 	}
 }

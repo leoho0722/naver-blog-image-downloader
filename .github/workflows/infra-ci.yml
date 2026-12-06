@@ -111,8 +111,10 @@ jobs:
 
       # 跑整個 infra/contract 模組的測試：根套件（模板載入、條件求值與 !If 化簡）、共用模板 (shared)、
       # AI 解析器 (aiparser)、帳戶模板 (account) 與 workflow 結構 (workflows)。
-      # shared 與 aiparser 平常也分別由 Backend CI 與 Backend Go CI 執行，但那兩個 CI 只在各自的路徑變更時才會觸發；
-      # 這裡在 infra/** 或 workflow 變更時一律全部重跑，避免只改根套件時，依賴它的子套件沒有任何 CI 重跑。
+      # shared 與 aiparser 平常也分別（連同根套件）由 Backend CI 與 Backend Go CI 執行，平台的子套件（platform）連同根套件由 Platform CI 執行，
+      # 但那三個 CI 只在各自的路徑變更時才會觸發；這裡在 infra/** 或 workflow 變更時一律全部重跑，避免只改根套件時，依賴它的子套件沒有任何 CI 重跑。
+      # -count=1 讓 Go 不沿用上次的測試結果：Go 判斷能不能沿用時，不會重新檢查模組以外的檔案，
+      # 而契約測試讀的模板、參數檔與 workflow 都在 infra/contract 模組之外；CI 還原 Go 的快取後，只改模板可能直接顯示上次的成功結果（cached），新模板沒有真的被檢查
       - name: Run all infra contract tests
         working-directory: infra/contract
-        run: go test -race ./...
+        run: go test -race -count=1 ./...

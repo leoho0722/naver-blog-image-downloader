@@ -27,11 +27,12 @@ const (
 	infraCIContractDirectory = "infra/contract"
 	// infraCIContractGoMod 是 infra/contract 的 go.mod，setup-go 的 Go 版本以它為準。
 	infraCIContractGoMod = "infra/contract/go.mod"
-	// infraCIContractPackage 是 Infra CI 的 go test 必須執行的套件，不多也不少：
-	// "./..." 涵蓋 infra/contract 整個模組 (根套件、shared、aiparser、account 與 workflows 子套件)，
-	// 之後新增子套件也會自動被執行，不會因為漏列而沒有任何 CI 檢查它。
-	infraCIContractPackage = "./..."
 )
+
+// infraCIContractPackages 是 Infra CI 的 go test 必須列出的套件，不多也不少：
+// 只有一個 "./..."，涵蓋 infra/contract 整個模組 (根套件、shared、aiparser、account、platform 與 workflows 子套件)，
+// 之後新增子套件也會自動被執行，不會因為漏列而沒有任何 CI 檢查它。
+var infraCIContractPackages = []string{"./..."}
 
 // infraCIRequiredPaths 是 Infra CI 的 push 與 pull_request 觸發路徑都必須包含的樣式：infra/ 與 workflow 檔的任何變更都要檢查。
 var infraCIRequiredPaths = []string{"infra/**", ".github/workflows/**"}
@@ -416,8 +417,9 @@ func TestInfraCIActionlintJob(t *testing.T) {
 	}
 }
 
-// TestInfraCIContractTestsJob 確認 Infra CI 在 infra/contract 以 -race 執行 go test，指令逐字等於 go test -race ./... (整個模組，
-// 包含根套件與 shared、aiparser、account、workflows 所有子套件；不能多加其他選項，共用的比對規則見 goTestCommandProblem)，
+// TestInfraCIContractTestsJob 確認 Infra CI 在 infra/contract 以 -race 並停用測試結果快取執行 go test：整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，
+// 指令逐字等於 go test -race -count=1 ./... (整個模組，包含根套件與 shared、aiparser、account、platform、workflows 所有子套件；
+// 不能少掉 -count=1，也不能多加其他選項，共用的比對規則見 goTestCommandProblem)，
 // Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前。
 func TestInfraCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
@@ -437,27 +439,19 @@ func TestInfraCIContractTestsJob(t *testing.T) {
 		t.Errorf("Go 版本必須取自 %s，實際是 %q", infraCIContractGoMod, setupGo.With["go-version-file"])
 	}
 
-	testStep, ok := findStep(job.Steps, func(step stepView) bool {
-		return len(findCommands(step.Run, "go", "test")) > 0
-	})
-	if !ok {
-		t.Fatalf("job %s 必須執行 go test", job.Name)
+	// 收集整個 job 所有步驟的 go test，必須剛好一個：不能只看第一個含 go test 的步驟，後面另外多加的 go test 也要被看到
+	goTest := requireSingleGoTest(t, job.Name, job.Steps)
+	if setupGo.Index >= goTest.Step.Index {
+		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}
-	if setupGo.Index >= testStep.Index {
-		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, testStep.Index+1)
+	if goTest.Step.WorkingDirectory != infraCIContractDirectory {
+		t.Errorf("go test 必須在 %s 目錄執行，實際是 %q", infraCIContractDirectory, goTest.Step.WorkingDirectory)
 	}
-	if testStep.WorkingDirectory != infraCIContractDirectory {
-		t.Errorf("go test 必須在 %s 目錄執行，實際是 %q", infraCIContractDirectory, testStep.WorkingDirectory)
-	}
-
-	testCommands := findCommands(testStep.Run, "go", "test")
-	if len(testCommands) != 1 {
-		t.Fatalf("job %s 必須剛好有一個 go test 指令，實際有 %d 個", job.Name, len(testCommands))
-	}
-	// 指令必須逐字等於 go test -race ./...：
+	// 指令必須逐字等於 go test -race -count=1 ./...：
 	// 套件必須剛好是 ./...，逐一列出套件 (例如 . ./account ./workflows) 會在新增或漏列子套件時，讓部分子套件沒有任何 CI 重跑；
-	// 多加 -run、-short、-count 等選項也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
-	requireExactGoTestCommand(t, testCommands[0], infraCIContractPackage)
+	// 少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
+	// 多加 -run、-short 等選項也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
+	requireExactGoTestCommand(t, goTest.Command, infraCIContractPackages...)
 }
 
 // TestInfraCIContractFormatAndVet 確認 Infra CI 執行 go test 的 job 也在 infra/contract 檢查格式與靜態寫法：

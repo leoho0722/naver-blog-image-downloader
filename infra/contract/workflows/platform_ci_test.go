@@ -29,9 +29,14 @@ const (
 	platformCIContractGoMod = "infra/contract/go.mod"
 	// platformCIContractGoSum 是 infra/contract 的 go.sum，setup-go 的快取以它為依據。
 	platformCIContractGoSum = "infra/contract/go.sum"
-	// platformCIContractPackage 是 contract-tests 唯一執行的套件，也就是平台的子套件。
-	platformCIContractPackage = "./platform"
 )
+
+// platformCIContractPackages 是 contract-tests 的 go test 必須依序列出的套件，不多也不少：
+// 根套件 (.) 與平台的子套件 (./platform)。
+// 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測；Platform CD 只等 Platform CI，
+// 這些自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以 Platform CI 也要執行根套件 (觸發路徑本來就含根套件的檔案)。
+// 其他子套件由 Backend CI、Backend Go CI 與 Infra CI 負責。
+var platformCIContractPackages = []string{".", "./platform"}
 
 // platformCIExpectedPaths 是 Platform CI 的 push 與 pull_request 觸發路徑，必須恰好等於這份清單 (元素與順序都相同)：
 // 平台模板與版號檔 (infra/platform 底下的全部，含 VERSION)、API Gateway 的兩個參數檔 (測試與正式)、
@@ -278,10 +283,11 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
-// TestPlatformCIContractTestsJob 確認剛好一個 job (contract-tests) 在 infra/contract 以 -race 執行 go test，而且只測 ./platform：
+// TestPlatformCIContractTestsJob 確認剛好一個 job (contract-tests) 在 infra/contract 以 -race 並停用測試結果快取執行 go test，只測根套件 (.) 與 ./platform：
 // 安裝 Go 在測試之前；Go 版本取自 infra/contract/go.mod，快取依據是 infra/contract/go.sum；
-// 工作目錄是 infra/contract；只有一個 go test 指令，而且逐字等於 go test -race ./platform
-// (不能多加 -run、-short、-count 等選項，也不能多列或少列套件；共用的比對規則見 goTestCommandProblem)。
+// 整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，它所在步驟的工作目錄是 infra/contract，
+// 而且逐字等於 go test -race -count=1 . ./platform
+// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；共用的比對規則見 goTestCommandProblem)。
 func TestPlatformCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, platformCIFile)
 	names, steps := platformCIJobSteps(t, workflow)
@@ -303,26 +309,18 @@ func TestPlatformCIContractTestsJob(t *testing.T) {
 		t.Errorf("Go 的快取依據必須是 %s，實際是 %q", platformCIContractGoSum, setupGo.With["cache-dependency-path"])
 	}
 
-	testStep, ok := findStep(own, func(step stepView) bool {
-		return len(findCommands(step.Run, "go", "test")) > 0
-	})
-	if !ok {
-		t.Fatalf("job %s 必須執行 go test", platformCIContractTestsJob)
+	// 收集整個 job 所有步驟的 go test，必須剛好一個：不能只看第一個含 go test 的步驟，後面另外多加的 go test 也要被看到
+	goTest := requireSingleGoTest(t, platformCIContractTestsJob, own)
+	if setupGo.Index >= goTest.Step.Index {
+		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}
-	if setupGo.Index >= testStep.Index {
-		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, testStep.Index+1)
+	if goTest.Step.WorkingDirectory != platformCIContractDirectory {
+		t.Errorf("go test 必須在 %s 目錄執行，實際是 %q", platformCIContractDirectory, goTest.Step.WorkingDirectory)
 	}
-	if testStep.WorkingDirectory != platformCIContractDirectory {
-		t.Errorf("go test 必須在 %s 目錄執行，實際是 %q", platformCIContractDirectory, testStep.WorkingDirectory)
-	}
-
-	testCommands := findCommands(testStep.Run, "go", "test")
-	if len(testCommands) != 1 {
-		t.Fatalf("job %s 必須剛好有一個 go test 指令，實際有 %d 個", platformCIContractTestsJob, len(testCommands))
-	}
-	// 指令必須逐字等於 go test -race ./platform：多加 -run、-short、-count 等選項，或多列、少列套件，
-	// 都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
-	requireExactGoTestCommand(t, testCommands[0], platformCIContractPackage)
+	// 指令必須逐字等於 go test -race -count=1 . ./platform：少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
+	// 少列根套件 (.)，根套件的自測就沒有任何會擋住 Platform CD 的 CI 執行；
+	// 多加 -run、-short 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
+	requireExactGoTestCommand(t, goTest.Command, platformCIContractPackages...)
 }
 
 // TestPlatformCIConcurrency 確認 workflow 層級的 concurrency 比照 Backend Go CI：

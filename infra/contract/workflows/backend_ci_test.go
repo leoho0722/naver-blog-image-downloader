@@ -34,9 +34,12 @@ const backendCIDockerfile = "apps/backend/Dockerfile"
 // backendCIBuildDirectory 是 image job 的建置目錄 (docker build 的最後一個參數)，以 repo 根目錄起算。
 const backendCIBuildDirectory = "apps/backend"
 
-// backendCISharedPackage 是 Backend CI 模板檢查 job 在 infra/contract 執行 go test 的唯一套件，也就是共用模板的一致性檢查 (shared 子套件)；
+// backendCISharedPackages 是 Backend CI 模板檢查 job 在 infra/contract 執行 go test 必須依序列出的套件，不多也不少：
+// 根套件 (.) 與共用模板的一致性檢查 (shared 子套件)。
+// 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測；Backend CD 只等 Backend CI，
+// 這些自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以 Backend CI 也要執行根套件 (觸發路徑本來就含根套件的檔案)。
 // 其他子套件由 Infra CI、Platform CI 與各自的 CI 負責。
-const backendCISharedPackage = "./shared"
+var backendCISharedPackages = []string{".", "./shared"}
 
 // backendCISetupUVActionPrefix 是安裝 uv 的 action (astral-sh/setup-uv) 在步驟 uses 的開頭，含 @ 才不會誤認名稱只是前綴相同的其他 action。
 const backendCISetupUVActionPrefix = "astral-sh/setup-uv@"
@@ -234,8 +237,9 @@ func TestBackendCITriggerPaths(t *testing.T) {
 // TestBackendCITemplateChecksJob 確認 Backend CI 的模板檢查 job：
 // 只有 contents: read 權限、checkout 不保存憑證、沒有 environment 與 secret；
 // 以鎖定版本的 cfn-lint 檢查 photo-resources 模板 (而且只檢查它)，
-// 並在 infra/contract 目錄執行 go test，指令逐字等於 go test -race ./shared
-// (不能多加 -run、-short、-count 等選項，也不能多列或少列套件；共用的比對規則見 goTestCommandProblem)，Go 版本取自 infra/contract/go.mod。
+// 並在 infra/contract 目錄執行 go test：整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，
+// 指令逐字等於 go test -race -count=1 . ./shared
+// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；共用的比對規則見 goTestCommandProblem)，Go 版本取自 infra/contract/go.mod。
 func TestBackendCITemplateChecksJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	job := mustJob(t, workflow, backendCITemplatesJob)
@@ -304,25 +308,18 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	if setupGo.With["go-version-file"] != "infra/contract/go.mod" {
 		t.Errorf("Go 版本必須取自 infra/contract/go.mod，實際是 %q", setupGo.With["go-version-file"])
 	}
-	testStep, ok := findStep(steps, func(step stepView) bool {
-		return len(findCommands(step.Run, "go", "test")) > 0
-	})
-	if !ok {
-		t.Fatalf("模板檢查 job 必須執行 go test")
+	// 收集整個 job 所有步驟的 go test，必須剛好一個：不能只看第一個含 go test 的步驟，後面另外多加的 go test 也要被看到
+	goTest := requireSingleGoTest(t, backendCITemplatesJob, steps)
+	if goTest.Step.WorkingDirectory != "infra/contract" {
+		t.Errorf("go test 必須在 infra/contract 目錄執行，實際是 %q", goTest.Step.WorkingDirectory)
 	}
-	if testStep.WorkingDirectory != "infra/contract" {
-		t.Errorf("go test 必須在 infra/contract 目錄執行，實際是 %q", testStep.WorkingDirectory)
-	}
-	testCommands := findCommands(testStep.Run, "go", "test")
-	if len(testCommands) != 1 {
-		t.Fatalf("模板檢查 job 必須剛好有一個 go test 指令，實際有 %d 個", len(testCommands))
-	}
-	// 指令必須逐字等於 go test -race ./shared，所以也不會含其他子套件 (./...、./aiparser、./account、./workflows、./platform)：
-	// 那些子套件由 Infra CI、Platform CI 與各自的 CI 檢查；多加 -run、-short、-count 等選項，
-	// 也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
-	requireExactGoTestCommand(t, testCommands[0], backendCISharedPackage)
-	if setupGo.Index >= testStep.Index {
-		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, testStep.Index+1)
+	// 指令必須逐字等於 go test -race -count=1 . ./shared，所以也不會含其他子套件 (./...、./aiparser、./account、./workflows、./platform)：
+	// 那些子套件由 Infra CI、Platform CI 與各自的 CI 檢查；少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
+	// 少列根套件 (.)，根套件的自測就沒有任何會擋住 Backend CD 的 CI 執行；
+	// 多加 -run、-short 等選項，也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
+	requireExactGoTestCommand(t, goTest.Command, backendCISharedPackages...)
+	if setupGo.Index >= goTest.Step.Index {
+		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}
 }
 

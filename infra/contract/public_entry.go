@@ -26,6 +26,7 @@ type PublicEntryFinding struct {
 //   - Fn::If 的運算元不是剛好 3 個。
 //   - 化簡失敗 (不支援的內建函式)。
 //   - 化簡後不是文字也不是文字清單，例如寫成 Fn::ImportValue：實際的值由另一個 stack 決定，這份模板看不到，不能當成沒有公開入口。
+//   - 化簡後的文字還留著沒有值的參數的 ${名稱} (參數沒有預設值、參數檔也沒有給值)：部署時會沿用 stack 現有的值，測試無從得知實際是什麼，不能當成沒有公開入口。
 func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
 	if node == nil {
 		return nil, nil
@@ -65,13 +66,36 @@ func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
 	if !isText {
 		return nil, fmt.Errorf("第 %d 行的值化簡後不是文字 (例如由 Fn::ImportValue 從其他 stack 取得)，無法確認是不是公開入口", node.Line)
 	}
+	// 文字裡還留著沒有值的參數的 ${名稱}：部署時這個參數會沿用 stack 現有的值，無法確認是不是公開入口，所以回報錯誤，並指出行號與參數名稱。
+	for _, value := range values {
+		if name, found := findParameterWithoutValue(view, value); found {
+			return nil, fmt.Errorf("第 %d 行的值用到參數 %s，它沒有預設值、參數檔也沒有給值，部署時會沿用 stack 現有的值，無法確認是不是公開入口", node.Line, name)
+		}
+	}
 	return values, nil
+}
+
+// findParameterWithoutValue 找出文字裡第一個「沒有值的參數」，回傳參數名稱與 true；找不到就回傳 ("", false)。
+// 文字裡的 ${名稱} 必須同時符合兩點才算：名稱是模板宣告的參數 (Template.Parameters 有它)，而且這個環境沒有它的值 (Effective 沒有它，也就是沒有預設值、參數檔也沒有給值)。
+// 虛擬參數 (${AWS::AccountId} 等) 與資源的 ${名稱} (${PhotoBucket}、${PythonFunction.Arn} 等) 不是模板的參數，不會被找到。
+func findParameterWithoutValue(view *EnvironmentView, text string) (string, bool) {
+	for _, placeholder := range subPlaceholder.FindAllString(text, -1) {
+		// 去掉開頭的 "${" 與結尾的 "}" 就是名稱。
+		name := placeholder[2 : len(placeholder)-1]
+		if _, isParameter := view.Template.Parameters[name]; !isParameter {
+			continue
+		}
+		if _, hasValue := view.Effective[name]; !hasValue {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // propertyLiterals 收集資源的某個屬性 (例如 Principal、RouteKey) 可能出現的全部字面值，做法見 literalValues。
 // 資源沒有 Properties 或沒有這個屬性時回傳空的結果 (確定沒有)；
-// Properties 不是一般的 mapping (例如整段包在內建函式裡)，或屬性的值化簡後不是文字 (例如寫成 Fn::ImportValue) 時回傳錯誤，
-// 因為這樣就無法確認裡面有沒有公開入口；錯誤訊息會附上資源名稱與屬性名稱。
+// Properties 不是一般的 mapping (例如整段包在內建函式裡)、屬性的值化簡後不是文字 (例如寫成 Fn::ImportValue)，
+// 或化簡後的文字還留著沒有值的參數的 ${名稱} 時，回傳錯誤，因為這樣就無法確認裡面有沒有公開入口；錯誤訊息會附上資源名稱與屬性名稱。
 func propertyLiterals(view *EnvironmentView, logicalID string, resource Resource, property string) ([]string, error) {
 	if resource.Properties == nil {
 		return nil, nil
@@ -100,6 +124,8 @@ func propertyLiterals(view *EnvironmentView, logicalID string, resource Resource
 // view 用來化簡參數的 Ref 等內建函式；化簡失敗時回傳錯誤。
 // Principal 或 RouteKey 化簡後不是文字 (例如寫成 Fn::ImportValue，實際的值由另一個 stack 決定) 時也回傳錯誤：
 // 這時候無法確認有沒有公開入口，不會當成沒有公開入口而通過。
+// Principal 或 RouteKey 化簡後的文字還留著沒有值的參數的 ${名稱} (參數沒有預設值、參數檔也沒有給值) 時，同樣回傳錯誤，錯誤訊息會指出行號與參數名稱：
+// 部署時會沿用 stack 現有的值，無法確認它是不是 * 或 ANY 開頭的路由。虛擬參數 (${AWS::AccountId} 等)、資源的 Ref 與 Fn::GetAtt 不受影響。
 func FindPublicEntryPoints(view *EnvironmentView, resources map[string]Resource) ([]PublicEntryFinding, error) {
 	var findings []PublicEntryFinding
 	for _, logicalID := range slices.Sorted(maps.Keys(resources)) {
