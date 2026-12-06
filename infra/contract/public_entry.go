@@ -26,7 +26,7 @@ type PublicEntryFinding struct {
 //   - Fn::If 的運算元不是剛好 3 個。
 //   - 化簡失敗 (不支援的內建函式)。
 //   - 化簡後不是文字也不是文字清單，例如寫成 Fn::ImportValue：實際的值由另一個 stack 決定，這份模板看不到，不能當成沒有公開入口。
-//   - 化簡後的文字還留著沒有值的參數的 ${名稱} (參數沒有預設值、參數檔也沒有給值)：部署時會沿用 stack 現有的值，測試無從得知實際是什麼，不能當成沒有公開入口。
+//   - 化簡後的文字還留著沒有值的參數的 ${名稱} (參數檔沒有給值，模板的預設值不算數)：部署更新既有 stack 時會沿用 stack 現有的值，預設值不能代表實際值，測試無從得知實際是什麼，不能當成沒有公開入口。
 func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
 	if node == nil {
 		return nil, nil
@@ -66,17 +66,18 @@ func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
 	if !isText {
 		return nil, fmt.Errorf("第 %d 行的值化簡後不是文字 (例如由 Fn::ImportValue 從其他 stack 取得)，無法確認是不是公開入口", node.Line)
 	}
-	// 文字裡還留著沒有值的參數的 ${名稱}：部署時這個參數會沿用 stack 現有的值，無法確認是不是公開入口，所以回報錯誤，並指出行號與參數名稱。
+	// 文字裡還留著沒有值的參數的 ${名稱} (參數檔沒有給值)：部署更新既有 stack 時這個參數會沿用現有的值，模板預設值不能代表實際值，無法確認是不是公開入口，所以回報錯誤，並指出行號與參數名稱。
 	for _, value := range values {
 		if name, found := findParameterWithoutValue(view, value); found {
-			return nil, fmt.Errorf("第 %d 行的值用到參數 %s，它沒有預設值、參數檔也沒有給值，部署時會沿用 stack 現有的值，無法確認是不是公開入口", node.Line, name)
+			return nil, fmt.Errorf("第 %d 行的值用到參數 %s，參數檔沒有給值，更新既有 stack 時會沿用現有的值，模板預設值不能代表實際值，請在參數檔明確給值，無法確認是不是公開入口", node.Line, name)
 		}
 	}
 	return values, nil
 }
 
 // findParameterWithoutValue 找出文字裡第一個「沒有值的參數」，回傳參數名稱與 true；找不到就回傳 ("", false)。
-// 文字裡的 ${名稱} 必須同時符合兩點才算：名稱是模板宣告的參數 (Template.Parameters 有它)，而且這個環境沒有它的值 (Effective 沒有它，也就是沒有預設值、參數檔也沒有給值)。
+// 文字裡的 ${名稱} 必須同時符合兩點才算：名稱是模板宣告的參數 (Template.Parameters 有它)，而且 view 的 Effective 沒有它的值。
+// 呼叫端傳入的是只用參數檔值的檢視 (見 FindPublicEntryPoints 建立的 givenOnly)，所以 Effective 沒有它，就代表參數檔沒有給值；模板的預設值不算數。
 // 虛擬參數 (${AWS::AccountId} 等) 與資源的 ${名稱} (${PhotoBucket}、${PythonFunction.Arn} 等) 不是模板的參數，不會被找到。
 func findParameterWithoutValue(view *EnvironmentView, text string) (string, bool) {
 	for _, placeholder := range subPlaceholder.FindAllString(text, -1) {
@@ -93,6 +94,7 @@ func findParameterWithoutValue(view *EnvironmentView, text string) (string, bool
 }
 
 // propertyLiterals 收集資源的某個屬性 (例如 Principal、RouteKey) 可能出現的全部字面值，做法見 literalValues。
+// view 必須是只用參數檔值的檢視 (見 FindPublicEntryPoints)，這樣只有預設值的參數才會保留 ${名稱} 並被回報。
 // 資源沒有 Properties 或沒有這個屬性時回傳空的結果 (確定沒有)；
 // Properties 不是一般的 mapping (例如整段包在內建函式裡)、屬性的值化簡後不是文字 (例如寫成 Fn::ImportValue)，
 // 或化簡後的文字還留著沒有值的參數的 ${名稱} 時，回傳錯誤，因為這樣就無法確認裡面有沒有公開入口；錯誤訊息會附上資源名稱與屬性名稱。
@@ -121,12 +123,19 @@ func propertyLiterals(view *EnvironmentView, logicalID string, resource Resource
 //
 // Principal 與 RouteKey 不是只看「目前這個環境」化簡後的值：屬性寫成 Fn::If 時，每個分支 (含巢狀的 Fn::If) 的字面值都一起判斷，
 // 任何一個分支是公開入口就算違規，所以不能把公開入口藏在另一個環境或另一種開關才會選中的分支裡。
+// Principal 與 RouteKey 化簡時只用參數檔給的值，不用模板的預設值：部署更新既有 stack 時，參數檔沒給的參數會沿用 stack 現有的值，
+// 模板的預設值只在第一次建立 stack 時才用到，所以預設值不能代表正式環境實際的 Principal 與 RouteKey。
 // view 用來化簡參數的 Ref 等內建函式；化簡失敗時回傳錯誤。
 // Principal 或 RouteKey 化簡後不是文字 (例如寫成 Fn::ImportValue，實際的值由另一個 stack 決定) 時也回傳錯誤：
 // 這時候無法確認有沒有公開入口，不會當成沒有公開入口而通過。
-// Principal 或 RouteKey 化簡後的文字還留著沒有值的參數的 ${名稱} (參數沒有預設值、參數檔也沒有給值) 時，同樣回傳錯誤，錯誤訊息會指出行號與參數名稱：
+// Principal 或 RouteKey 化簡後的文字還留著沒有值的參數的 ${名稱} (參數檔沒有給值，模板的預設值不算數) 時，同樣回傳錯誤，錯誤訊息會指出行號與參數名稱：
 // 部署時會沿用 stack 現有的值，無法確認它是不是 * 或 ANY 開頭的路由。虛擬參數 (${AWS::AccountId} 等)、資源的 Ref 與 Fn::GetAtt 不受影響。
 func FindPublicEntryPoints(view *EnvironmentView, resources map[string]Resource) ([]PublicEntryFinding, error) {
+	// givenOnly 是 view 的複本，只把 Effective 換成 Given (參數檔給的值，加上呼叫端額外指定的值)，專門用來化簡 Principal 與 RouteKey。
+	// 這樣只有模板預設值的參數在這裡沒有值，化簡後會保留 ${名稱}，交給 findParameterWithoutValue 回報錯誤。
+	// 條件結果與實際會建立的資源仍沿用 view 原本的，view 本身不會被改動；Given 只會被讀取、不會被寫入，讓 Effective 指向它不會有問題。
+	givenOnly := *view
+	givenOnly.Effective = view.Given
 	var findings []PublicEntryFinding
 	for _, logicalID := range slices.Sorted(maps.Keys(resources)) {
 		resource := resources[logicalID]
@@ -134,7 +143,7 @@ func FindPublicEntryPoints(view *EnvironmentView, resources map[string]Resource)
 		case "AWS::Lambda::Url":
 			findings = append(findings, PublicEntryFinding{logicalID, "類型是 AWS::Lambda::Url (Function URL)"})
 		case "AWS::Lambda::Permission":
-			principals, err := propertyLiterals(view, logicalID, resource, "Principal")
+			principals, err := propertyLiterals(&givenOnly, logicalID, resource, "Principal")
 			if err != nil {
 				return nil, err
 			}
@@ -142,7 +151,7 @@ func FindPublicEntryPoints(view *EnvironmentView, resources map[string]Resource)
 				findings = append(findings, PublicEntryFinding{logicalID, "呼叫權限的 Principal 是 * (含 Fn::If 各分支的值；任何人都能呼叫函式)"})
 			}
 		case "AWS::ApiGatewayV2::Route":
-			routeKeys, err := propertyLiterals(view, logicalID, resource, "RouteKey")
+			routeKeys, err := propertyLiterals(&givenOnly, logicalID, resource, "RouteKey")
 			if err != nil {
 				return nil, err
 			}

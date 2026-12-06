@@ -266,6 +266,8 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 	if !ok {
 		t.Fatalf("job %s 必須執行 cfn-lint", platformCITemplateLintJob)
 	}
+	// 模板檢查是 Platform CD 部署前的關卡：job 與執行 cfn-lint 的步驟都必須無條件執行，不能被 if 略過、被 continue-on-error 放行，job 也不能有 needs
+	requireUnconditionalChecks(t, platformCITemplateLintJob, job, lintStep)
 	if installStep.Index >= lintStep.Index {
 		t.Errorf("必須先安裝 cfn-lint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, lintStep.Index+1)
 	}
@@ -311,6 +313,8 @@ func TestPlatformCIContractTestsJob(t *testing.T) {
 
 	// 收集整個 job 所有步驟的 go test，必須剛好一個：不能只看第一個含 go test 的步驟，後面另外多加的 go test 也要被看到
 	goTest := requireSingleGoTest(t, platformCIContractTestsJob, own)
+	// 契約測試是 Platform CD 部署前的關卡：job 與執行 go test 的步驟都必須無條件執行，不能被 if 略過 (例如只在 pull_request 執行、main 的 push 略過)、被 continue-on-error 放行，job 也不能有 needs
+	requireUnconditionalChecks(t, platformCIContractTestsJob, mustJob(t, workflow, platformCIContractTestsJob), goTest.Step)
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}

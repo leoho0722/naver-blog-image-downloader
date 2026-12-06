@@ -184,9 +184,21 @@ PR #78 第五次推送（commit `4043cce`）的四個 CI 與 PR AI Review 都是
   - 根套件的自測回到三條發版線的 CI：把共用函式搬到 `infra/contract` 根套件之後（決策「共用函式移到 infra/contract 根套件」），公開入口偵測、刪除政策分類表等共用函式的自測只剩 Infra CI 會執行；Platform CD、Backend CD、Backend Go CD 只等各自的 CI，偵測器退化成一律回傳空清單時，現有模板的「不得有公開入口」測試仍會通過，部署關卡擋不住。改成 Platform CI 執行 `. ./platform`、Backend CI 執行 `. ./shared`、Backend Go CI 的契約測試執行 `. ./aiparser`（`.` 是根套件；三條 CI 的觸發路徑本來就包含根套件的檔案）。這是本 change 搬到根套件造成的回歸。
   - 停用 Go 的測試結果快取：Go 判斷能不能沿用上次的測試結果時，不會重新檢查模組以外的檔案（`cmd/go/internal/test` 的 `computeTestInputsID` 對模組外的檔案直接略過）；契約測試讀的模板、參數檔與 workflow 都在 `infra/contract` 模組以外。CI 以 `actions/setup-go` 還原 Go 的快取，Go 程式沒變、只改了模板時，`go test` 可能直接顯示上次的 `(cached)` 成功結果，新模板沒有真的被檢查，CD 卻照樣接著部署。四個 CI 的 `go test` 都加上 `-count=1`；Backend Go CI 對 `apps/backend-go` 的 `go test -race ./...` 也會讀 `infra/platform/api-gateway.yaml`（模組外），同型一併加上，並新增它的看守。文件裡給開發者在本機執行的指令也一併加上（本機一樣會沿用快取）。
   - CI 指令的看守：Supersedes 決策「PR #78 第二次 AI 審查的修正」中「指令逐字等於 `go test -race <套件>`」的規定，改為逐字等於 `go test -race -count=1 <套件…>`（套件依序列出，例如 `. ./platform`）；並且不再只看 job 裡第一個含 `go test` 的步驟，改成收集整個 job 所有步驟的 `go test` 指令，要求剛好一個，再檢查它的工作目錄與安裝 Go 的順序。
-  - 公開入口偵測遇到沒有值的參數：`Principal`、`RouteKey` 化簡後若仍含有模板參數的 `${名稱}`（參數沒有預設值、參數檔也沒有給值），代表部署時沿用 stack 現有的值（`aws cloudformation deploy` 對沒給的參數沿用現值），測試無從得知是不是 `*`，改成回報錯誤；虛擬參數（`${AWS::AccountId}` 等）與資源的 `Ref`、`Fn::GetAtt` 不受影響。目前的模板沒有這種寫法，屬於潛在漏洞。
+  - 公開入口偵測遇到沒有值的參數：`Principal`、`RouteKey` 化簡後若仍含有模板參數的 `${名稱}`（參數沒有預設值、參數檔也沒有給值），代表部署時沿用 stack 現有的值（`aws cloudformation deploy` 對沒給的參數沿用現值），測試無從得知是不是 `*`，改成回報錯誤；虛擬參數（`${AWS::AccountId}` 等）與資源的 `Ref`、`Fn::GetAtt` 不受影響。目前的模板沒有這種寫法，屬於潛在漏洞。（之後由決策「PR #78 第六次 AI 審查的修正」改為：只有參數檔明確給值的參數才算有值，只有模板預設值的參數也回報錯誤。）
 - 範圍外：
   - 先前留在後續事項的兩項（Platform CD 不等 Go 端的 API Gateway 路由檢查；提供方的 CD 不等 `platform` 的名稱衝突檢查）維持不變。
+
+### PR #78 第六次 AI 審查的修正
+
+PR #78 第六次推送（commit `33a4b54`）的四個 CI 與 PR AI Review 都是 success，LKAIKit Review 確認上一輪 4 項已修正，另提出 3 項建議修正與 2 項可選優化；使用者決定修正第 1、2 項與兩項可選優化，第 3 項不改。
+
+- 範圍內：
+  - 公開入口偵測只接受參數檔明確給的值：Supersedes 決策「PR #78 第五次 AI 審查的修正」中「參數沒有預設值、參數檔也沒有給值才回報」的規則。`aws cloudformation deploy` 更新既有 stack 時，參數檔沒有給的參數一律沿用 stack 現有的值（AWS CLI `merge_parameters` 對不在 `--parameter-overrides` 的參數設定 `UsePreviousValue`），模板的 `Default` 只在第一次建立 stack 時使用，所以預設值不能證明正式環境的實際值。檢查 `Principal`、`RouteKey` 時改用只含參數檔值（`EnvironmentView.Given`）的化簡結果，引用只有預設值的參數也回報錯誤，要求在參數檔明確給值。其他一致性檢查沿用預設值的做法不變（範圍外）。
+  - 部署關卡的必要檢查不得被略過或放行失敗：三條發版線 CI（Platform CI、Backend CI、Backend Go CI）中，CD 依賴的檢查 job（看守已經驗證的模板 lint 與契約測試 job，以及 Backend Go CI 對 `apps/backend-go` 的測試 job）不得有 job 層級的 `if`、`continue-on-error`，也不得 `needs` 其他 job（被依賴的 job 若被略過，這個 job 也會被略過，workflow 卻仍然成功）；這些 job 裡執行檢查的步驟（`cfn-lint`、`go test`）不得有 `if` 與 `continue-on-error`。Infra CI 的同一類 job 一併套用（看守共用同一個檢查）。以反例測試涵蓋：步驟 `if: github.event_name == 'pull_request'`、步驟 `continue-on-error: true`、job 層級 `if`、job 層級 `continue-on-error`、job 有 `needs`。
+  - 文件：`infra/README.md` 的部署 workflow 一覽改成直接列出兩種允許的模板位置（`infra/<檔名>.yaml` 與 `infra/platform/<檔名>.yaml`），與 `deploy-component.yml` 的 `STACK_PATTERN` 一致；design 的本機驗收指令對 `apps/backend-go` 加上 `-race -count=1`。
+- 範圍外（不採納）：
+  - 第 3 項，行為測試以開發者的本機權限執行 workflow 腳本：對 PR 執行 `go test` 本來就會以同樣的權限執行 PR 裡的 Go 測試程式，惡意的 PR 改任何 `_test.go` 就能做到同樣的事，把 workflow 腳本另外隔離不會降低風險；CI 上則在 GitHub 提供的 runner 執行，fork 的 PR 拿不到 secrets。審查不受信任的 PR 時，本來就不應在本機直接執行它的測試。
+  - 先前留在後續事項的兩項維持不變。
 
 ## Implementation Contract
 
@@ -254,6 +266,10 @@ PR #78 第五次推送（commit `4043cce`）的四個 CI 與 PR AI Review 都是
   - CI：Platform CI 執行 `go test -race -count=1 . ./platform`、Backend CI 執行 `go test -race -count=1 . ./shared`、Backend Go CI 的契約測試執行 `go test -race -count=1 . ./aiparser`、Infra CI 執行 `go test -race -count=1 ./...`、Backend Go CI 對 `apps/backend-go` 執行 `go test -race -count=1 ./...`。
   - 看守：共用檢查要求指令逐字等於 `go test -race -count=1 <套件…>`，並收集整個 job 所有步驟的 `go test`，要求剛好一個。
   - 公開入口偵測：`Principal`、`RouteKey` 化簡後仍含沒有值的模板參數時回報錯誤。
+- 第六次 AI 審查的補強（見決策「PR #78 第六次 AI 審查的修正」）：
+  - 公開入口偵測：只有參數檔明確給值的參數才算有值，引用只有模板預設值的參數也回報錯誤。
+  - CI 看守：部署關卡依賴的檢查 job 不得有 `if`、`continue-on-error`、`needs`，執行 `cfn-lint`、`go test` 的步驟不得有 `if`、`continue-on-error`。
+  - 文件：部署 workflow 一覽列出兩種允許的模板位置。
   - 三份後端 README 的發版流程與 `infra/README.md` 的平台部署說明限定正式參數檔；長期關閉 AI 的步驟補上同一個 PR 要更新的一致性檢查。
 
 **失敗模式**
@@ -266,7 +282,7 @@ PR #78 第五次推送（commit `4043cce`）的四個 CI 與 PR AI Review 都是
 **驗收**
 
 - 本機：
-  - `cd infra/contract && gofmt -l . && go vet ./... && go test -race -count=1 ./...` 通過；`cd apps/backend-go && go test ./...` 通過。
+  - `cd infra/contract && gofmt -l . && go vet ./... && go test -race -count=1 ./...` 通過；`cd apps/backend-go && go test -race -count=1 ./...` 通過。
   - `actionlint` 沒有新錯誤（main 上既有的 `deploy-pages.yml` SC2336 除外）；`cfn-lint infra/*.yaml infra/platform/*.yaml` 通過。
   - 每個任務修改 workflow 前，新的看守測試會失敗；修改後通過。
   - 把 `backend-v2.0.2` 的 `infra/api-gateway.yaml` 與新的 `infra/platform/api-gateway.yaml` 各自解析成資料結構（忽略註解）後相同。

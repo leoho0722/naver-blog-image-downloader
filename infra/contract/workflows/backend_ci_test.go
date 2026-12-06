@@ -310,6 +310,9 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	}
 	// 收集整個 job 所有步驟的 go test，必須剛好一個：不能只看第一個含 go test 的步驟，後面另外多加的 go test 也要被看到
 	goTest := requireSingleGoTest(t, backendCITemplatesJob, steps)
+	// 模板檢查與契約測試是 Backend CD 部署前的關卡：job 與執行 cfn-lint、go test 的步驟都必須無條件執行，
+	// 不能被 if 略過 (例如只在 pull_request 執行、main 的 push 略過)、被 continue-on-error 放行，job 也不能有 needs
+	requireUnconditionalChecks(t, backendCITemplatesJob, job, lintStep, goTest.Step)
 	if goTest.Step.WorkingDirectory != "infra/contract" {
 		t.Errorf("go test 必須在 infra/contract 目錄執行，實際是 %q", goTest.Step.WorkingDirectory)
 	}

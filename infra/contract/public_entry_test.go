@@ -267,7 +267,9 @@ func TestPublicEntryDetectorIgnoresImportValueInOtherProperties(t *testing.T) {
 
 // publicEntryParameterHeader 是「參數沒有值」自我檢查用模板的開頭 (資源段落接在它後面，縮排兩格)：
 // NoValueParam 沒有預設值，參數檔也不會給值，所以這個環境沒有它的值；
-// StarParam 沒有預設值，樣本會以參數檔的方式給它 *；DefaultStarParam 有預設值 *，不需要參數檔也有值。
+// StarParam 沒有預設值，樣本會以參數檔的方式給它 *；
+// DefaultStarParam 有預設值 *，但參數檔沒給值時預設值不算數，所以這個環境沒有它的值；
+// SafeDefaultParam 有安全的預設值 (固定的帳號 ARN，不是 *)，參數檔沒給值時同樣不算數。這裡刻意不寫 12 位數字的帳號 ID，免得測試檔出現長得像帳號 ID 的數字。
 const publicEntryParameterHeader = `AWSTemplateFormatVersion: "2010-09-09"
 Parameters:
   NoValueParam:
@@ -277,11 +279,15 @@ Parameters:
   DefaultStarParam:
     Type: String
     Default: "*"
+  SafeDefaultParam:
+    Type: String
+    Default: "arn:aws:iam::example-account:root"
 Resources:
 `
 
 // applyParameterValues 照 LoadEnvironmentView 的做法，把參數的值放進樣本的 EnvironmentView：
-// 先放進每個有預設值的參數，再疊上 given (相當於參數檔給的值)；沒有預設值也沒有 given 的參數不會出現在 Effective，也就是沒有值。
+// 先把每個有預設值的參數的預設值放進 Effective，再把 given (相當於參數檔給的值) 同時放進 Given 與 Effective；
+// 只有預設值的參數只在 Effective 裡、不會進到 Given，沒有預設值也沒有 given 的參數兩邊都沒有，也就是沒有值。
 // 樣本不經過參數檔，所以直接在這裡設定。
 func applyParameterValues(view *EnvironmentView, given map[string]string) {
 	for name, parameter := range view.Template.Parameters {
@@ -309,7 +315,9 @@ func lineNumberOf(t *testing.T, text, needle string) int {
 }
 
 // TestPublicEntryDetectorRejectsParametersWithoutValue 確認 Principal 或 RouteKey 用到沒有值的參數時回報錯誤：
-// 參數沒有預設值、參數檔也沒有給值，部署時會沿用 stack 現有的值，測試無從得知它是不是 *，不能當成沒有公開入口而通過。
+// 參數檔沒有給值就等於沒有值，不論模板有沒有預設值 (預設值是 * 或安全的帳號 ARN 都一樣)。
+// 部署更新既有 stack 時，參數檔沒給的參數會沿用 stack 現有的值，模板的預設值只在第一次建立 stack 時才用到，
+// 所以預設值不能代表實際的值，測試無從得知它是不是 *，不能當成沒有公開入口而通過。
 // 寫成 Ref (Principal) 與 Fn::Sub (RouteKey) 都要回報；錯誤訊息要指出是哪個資源的哪個屬性、第幾行，以及參數名稱。
 func TestPublicEntryDetectorRejectsParametersWithoutValue(t *testing.T) {
 	cases := []struct {
@@ -323,6 +331,8 @@ func TestPublicEntryDetectorRejectsParametersWithoutValue(t *testing.T) {
 		wantLogicalID string
 		// wantProperty 是預期錯誤訊息要指出的屬性名稱。
 		wantProperty string
+		// wantParameter 是預期錯誤訊息要指出的參數名稱。
+		wantParameter string
 	}{
 		{
 			name: "Principal 寫成沒有預設值的參數的 Ref",
@@ -336,6 +346,7 @@ func TestPublicEntryDetectorRejectsParametersWithoutValue(t *testing.T) {
 			valueLine:     "Principal: !Ref NoValueParam",
 			wantLogicalID: "NoValuePermission",
 			wantProperty:  "Principal",
+			wantParameter: "NoValueParam",
 		},
 		{
 			name: "RouteKey 寫成含沒有預設值的參數的 Fn::Sub",
@@ -348,6 +359,35 @@ func TestPublicEntryDetectorRejectsParametersWithoutValue(t *testing.T) {
 			valueLine:     "RouteKey: !Sub 'ANY /${NoValueParam}'",
 			wantLogicalID: "NoValueRoute",
 			wantProperty:  "RouteKey",
+			wantParameter: "NoValueParam",
+		},
+		{
+			name: "Principal 寫成預設值是 * 的參數的 Ref (參數檔沒給值，預設值不算數)",
+			resources: `  DefaultStarPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !Ref DefaultStarParam
+`,
+			valueLine:     "Principal: !Ref DefaultStarParam",
+			wantLogicalID: "DefaultStarPermission",
+			wantProperty:  "Principal",
+			wantParameter: "DefaultStarParam",
+		},
+		{
+			name: "Principal 寫成預設值是安全的帳號 ARN 的參數的 Ref (參數檔沒給值，預設值不算數)",
+			resources: `  SafeDefaultPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !Ref SafeDefaultParam
+`,
+			valueLine:     "Principal: !Ref SafeDefaultParam",
+			wantLogicalID: "SafeDefaultPermission",
+			wantProperty:  "Principal",
+			wantParameter: "SafeDefaultParam",
 		},
 	}
 	for _, tc := range cases {
@@ -355,9 +395,12 @@ func TestPublicEntryDetectorRejectsParametersWithoutValue(t *testing.T) {
 			text := publicEntryParameterHeader + tc.resources
 			view := newPublicEntryView(t, text)
 			applyParameterValues(view, nil)
+			if len(view.Given) != 0 {
+				t.Fatalf("樣本沒有給任何參數值，參數檔的值 Given 應該是空的 (只有預設值的參數不能進到 Given)，實際是：%s", DescribeValue(view.Given))
+			}
 			findings, err := FindPublicEntryPoints(view, view.Template.Resources)
 			wantLine := lineNumberOf(t, text, tc.valueLine)
-			requireErrorContains(t, err, "資源 "+tc.wantLogicalID+" 的 "+tc.wantProperty, fmt.Sprintf("第 %d 行", wantLine), "NoValueParam", "沒有預設值", "無法確認是不是公開入口")
+			requireErrorContains(t, err, "資源 "+tc.wantLogicalID+" 的 "+tc.wantProperty, fmt.Sprintf("第 %d 行", wantLine), tc.wantParameter, "參數檔沒有給值", "模板預設值不能代表實際值", "請在參數檔明確給值", "無法確認是不是公開入口")
 			if len(findings) != 0 {
 				t.Errorf("無法確認時不該同時回傳公開入口清單，實際是：%s", DescribeValue(findings))
 			}
@@ -365,8 +408,9 @@ func TestPublicEntryDetectorRejectsParametersWithoutValue(t *testing.T) {
 	}
 }
 
-// TestPublicEntryDetectorJudgesParametersWithValue 確認參數有值時照常判斷，新規則不會誤報：
-// 參數檔給了 * 或預設值是 *，Principal 用到它時找到公開入口；Principal 含虛擬參數 ${AWS::AccountId} 時不回報錯誤，也不是公開入口。
+// TestPublicEntryDetectorJudgesParametersWithValue 確認參數檔給了值時照常判斷，新規則不會誤報：
+// 參數檔給了 * 的參數用在 Principal 時找到公開入口；參數檔給了安全值、蓋過預設值 * 時，用參數檔的值判斷，不是公開入口；
+// Principal 含虛擬參數 ${AWS::AccountId} 時不回報錯誤，也不是公開入口。
 func TestPublicEntryDetectorJudgesParametersWithValue(t *testing.T) {
 	cases := []struct {
 		// name 是這個樣本的說明，也是子測試的名稱。
@@ -391,15 +435,15 @@ func TestPublicEntryDetectorJudgesParametersWithValue(t *testing.T) {
 			wantFindings: []string{"GivenStarPermission"},
 		},
 		{
-			name: "預設值是 * 的參數用在 Principal，找到公開入口",
-			resources: `  DefaultStarPermission:
+			name: "參數檔給了安全值、蓋過預設值 * 的參數用在 Principal，不是公開入口",
+			resources: `  GivenSafePermission:
     Type: AWS::Lambda::Permission
     Properties:
       Action: lambda:InvokeFunction
       FunctionName: some-function
       Principal: !Ref DefaultStarParam
 `,
-			wantFindings: []string{"DefaultStarPermission"},
+			given: map[string]string{"DefaultStarParam": "apigateway.amazonaws.com"},
 		},
 		{
 			name: "Principal 含虛擬參數 ${AWS::AccountId}，不回報錯誤也不是公開入口",
