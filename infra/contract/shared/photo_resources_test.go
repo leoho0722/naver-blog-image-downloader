@@ -862,6 +862,7 @@ func TestPhotoResourcesDeletionPolicyClassification(t *testing.T) {
 
 // TestDeletionClassificationTable 確認分類表本身：持有資料的資源類型與附屬資源類型各自歸對類別，
 // 其中 AWS::Lambda::Url (只出現在匯入的過渡版本) 要列為預設刪除行為，未知的類型查不到。
+// 這份分類表與 infra/contract/platform、infra/contract/aiparser 的內容相同，所以三個套件各有一個同名的表格測試。
 func TestDeletionClassificationTable(t *testing.T) {
 	keepData := []string{
 		"AWS::S3::Bucket",
@@ -900,10 +901,11 @@ func TestDeletionClassificationTable(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
 //
-// TestSharedFilesHaveNoAiParserSwitch 確認兩份共用模板與它們的四個參數檔都沒有 AI 解析器的開關：
+// TestSharedFilesHaveNoAiParserSwitch 確認 photo-resources 模板與它的兩個參數檔 (測試與正式) 都沒有 AI 解析器的開關：
 // 模板沒有宣告參數 EnableAiParser 與條件 AiParserEnabled，模板的任何地方 (資源、輸出、條件) 都沒有引用它們，
-// 參數檔也沒有給 EnableAiParser。AI 路由、整合、呼叫權限與 AI_IMAGE_HOSTS 在兩個環境一律存在 (各自的存在與屬性，
-// 由 TestAPIGatewayAiResourcesExistInBothEnvironments 與 TestPhotoResourcesFunctionEnvironmentVariables 檢查)。
+// 參數檔也沒有給 EnableAiParser。AI_IMAGE_HOSTS 在兩個環境一律存在
+// (存在與屬性由 TestPhotoResourcesFunctionEnvironmentVariables 檢查；AI 路由、整合與呼叫權限由 infra/contract/platform 的 TestAPIGatewayAiResourcesExistInBothEnvironments 檢查)。
+// 這個檢查的另一半是 infra/contract/platform 的 TestPlatformFilesHaveNoAiParserSwitch，兩邊各自涵蓋自己的模板與參數檔。
 func TestSharedFilesHaveNoAiParserSwitch(t *testing.T) {
 	const (
 		// switchParameter 是已移除的開關參數名稱。
@@ -914,8 +916,6 @@ func TestSharedFilesHaveNoAiParserSwitch(t *testing.T) {
 	views := []*environmentView{
 		loadPhotoResources(t, photoResourcesStackTest, nil),
 		loadPhotoResources(t, photoResourcesStackProd, nil),
-		loadAPIGateway(t, apiGatewayStackTest, nil),
-		loadAPIGateway(t, apiGatewayStackProd, nil),
 	}
 	for _, view := range views {
 		t.Run(view.Name, func(t *testing.T) {
@@ -938,16 +938,17 @@ func TestSharedFilesHaveNoAiParserSwitch(t *testing.T) {
 }
 
 // spectra-scenario: infrastructure-environments / Keep account identifiers out of the templates
+//
+// TestSharedFilesHaveNoAccountIdentifiers 確認 photo-resources 模板與它的兩個參數檔 (測試與正式) 沒有任何 12 位數字：
+// 不寫死帳號 ID，也不含帳號 ID 的 ARN，帳號一律用 ${AWS::AccountId} 取得。
+// 這個檢查的另一半是 infra/contract/platform 的 TestPlatformFilesHaveNoAccountIdentifiers，兩邊各自涵蓋自己的模板與參數檔。
 func TestSharedFilesHaveNoAccountIdentifiers(t *testing.T) {
-	// 兩份共用模板 (photo-resources 與 API Gateway) 與它們的四個參數檔都必須存在，也必須乾淨：
+	// 模板與它的兩個參數檔都必須存在，也必須乾淨：
 	// 檔案不存在時 requireNoAccountIdentifiers 會讓測試失敗，不會略過。
 	for _, path := range []string{
 		PhotoResourcesTemplate,
 		parameterFilePath(photoResourcesStackTest),
 		parameterFilePath(photoResourcesStackProd),
-		APIGatewayTemplate,
-		parameterFilePath(apiGatewayStackTest),
-		parameterFilePath(apiGatewayStackProd),
 	} {
 		t.Run(path, func(t *testing.T) {
 			requireNoAccountIdentifiers(t, path)

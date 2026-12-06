@@ -40,9 +40,10 @@ jobs:
       - name: Install cfn-lint
         run: pip install "cfn-lint==1.61.0"
 
-      # 檢查 infra/ 底下所有 YAML 模板，包含 AI 解析器模板；新增模板時不需要改這裡
+      # 檢查 infra/ 根目錄與 infra/platform/ 底下的 YAML 模板，包含 AI 解析器模板；新增這兩個位置的模板時不需要改這裡。
+      # 平台模板在 infra/platform/；不用 infra/**/*.yaml，因為 infra/contract/testdata/ 有刻意寫壞的 YAML 樣本。
       - name: Lint all templates
-        run: cfn-lint infra/*.yaml
+        run: cfn-lint infra/*.yaml infra/platform/*.yaml
 
   actionlint:
     name: Workflow Lint

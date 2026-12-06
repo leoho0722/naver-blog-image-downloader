@@ -1,0 +1,233 @@
+## Context
+
+- **現況**：
+  - API Gateway 模板在 `infra/api-gateway.yaml`，由 Backend CD 在更新 `prod-photo-resources` 之後一起部署（共用部署 workflow 的 `stacks` 輸入有兩行）。
+  - Backend CI 監聽並檢查兩份共用模板；一致性檢查 `infra/contract/shared` 同時涵蓋 photo-resources 與 API Gateway。
+  - Backend Go CI 也監聽 API Gateway 模板，因為 `apps/backend-go/infra_contract_test.go` 與 `infra/contract/aiparser` 會讀它的 AI 路由與呼叫權限。
+  - Deploy Test 以同一份模板部署 `test-api-gateway`；Infra CI 以 `cfn-lint infra/*.yaml` 檢查所有模板，刻意不接任何 CD。
+- **共用部署 workflow**（`deploy-backend-component.yml`）：映像是必填，`stacks` 至少要有一個接收映像的 stack，模板路徑只接受 `infra/<檔名>.yaml`。版號已發布而略過時，不比對 `main` 的版號（`03-unify-version-rule` 刻意的順序）。
+- **已確認的事實（2026-12-05）**：
+  - 自 `backend-v2.0.2` 以來，`infra/api-gateway.yaml` 與 `infra/params/prod-api-gateway.json` 沒有任何 commit（`03-unify-version-rule` 合併後 Backend CD 的略過說明也這樣顯示），所以正式的 `prod-api-gateway` 與 repo 的模板一致。
+  - 正式部署角色 `naver-deploy-prod` 的 CloudFormation 權限範圍是 `stack/prod-*/*`，信任條件是 `production` environment，不限定 workflow 名稱（`infra/account-bootstrap.yaml`）。
+  - 還沒有任何 `platform-v` tag；API Gateway 模板在歷史上有 3 個 commit，它的兩個參數檔有 2 個（#40、#43）。
+- **計畫依據**：「後端與 CI/CD 對齊計畫」artifact（2026-12-04 定案）的「平台發版線」決策，以及 `03-unify-version-rule` 的 Non-Goals「不在略過時檢查 `main` 目前宣告的版號是否已經有 tag：這個 warning 要改共用部署 workflow，留給下一個會修改它的 change『平台發版線』實作」。
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- API Gateway 改由獨立的平台發版線部署：版號檔 `infra/platform/VERSION`、tag `platform-v<版號>`、自己的 CI 與 CD；Backend CD 不再部署它。
+- 共用部署 workflow 支援不建置映像的發版線，兩個後端的行為不變。
+- 略過的 run 發現 `main` 宣告的版號還沒有 tag 時，輸出 warning。
+- 合併後第一次由 Platform CD 部署 `prod-api-gateway`，CloudFormation 回報沒有變更，並建立 `platform-v1.0.0`。
+
+**Non-Goals:**
+
+- 不搬照片 bucket（下一個階段「照片 bucket 拆出」）。
+- 不抽出三條線共用的發版流程、不把共用部署 workflow 改名（CI/CD 對齊第二批）。
+- 不統一 cfn-lint 的版號來源（`01-align-backend-ci` 的 Non-Goals 已排給第二批）。
+- 不改 API Gateway 的資源、路由、CORS 或節流；不改帳戶基礎 stack 與 AWS 上的角色。
+- 不抽出三個模板子套件共用的測試輔助套件（見決策「API Gateway 的一致性檢查拆成 platform 子套件」）。
+- 不重畫 `.archify/` 的架構圖：`.archify/workflow-naver-github-workflows-20261204-075349` 是 2026-12-04 的快照，照片 bucket 拆出與 CI/CD 對齊第二批都還會改 workflow 的結構，等第二批完成後一次重畫；在那之前以 `infra/README.md` 的 workflow 一覽為準。
+
+## Decisions
+
+### 平台發版線的檔案位置與首版版號
+
+新增 `infra/platform/`：版號檔 `infra/platform/VERSION`（純文字，第一行是 `1.0.0`），API Gateway 模板以 `git mv` 搬到 `infra/platform/api-gateway.yaml`；之後的 `photo-storage.yaml` 也放這裡。參數檔照舊留在 `infra/params/`（`prod-api-gateway.json`、`test-api-gateway.json`），stack 名稱不變。tag 前綴 `platform-v`，和 `backend-v`、`backend-go-v`、`web-v` 互不為開頭，找「上一個 tag」時不會混到其他元件。
+
+- 理由：照計畫的定案。版號檔用純文字，沿用共用 workflow 已支援的 `plain-text` 讀法（和 Go 的 `VERSION` 相同），不需要新的讀取方式。
+- 替代方案：模板留在原位，只新增 `infra/platform/VERSION`。不採用：「哪些模板歸平台發版線」要靠清單記住，路徑本身看不出來；放進同一個目錄後，Platform CI 的觸發路徑與略過說明都能直接用 `infra/platform`。
+
+### 共用部署 workflow 改成映像可選
+
+`dockerfile_path`、`build_context`、`ecr_repository` 三個輸入改為選填（預設空字串）。驗證規則：三個都填或都不填，只填一部分就在建置前失敗。都填時規則不變（檔案要存在、至少一個 stack 接收映像）；都不填時，`stacks` 不能有接收映像參數的 stack。沒有映像時：build job 照樣驗證輸入、檢查版號與 tag、輸出略過說明，但不建置、不存檔、不上傳映像；deploy job 照樣確認 commit 在 main、確認版號仍是 main 宣告的版號、檢查帳號 ID、以 OIDC 取得憑證、依序更新 stack，但不下載、不載入映像、不登入 ECR、不推送。job 的 id 與名稱不變（`Build image`、`Deploy to production`、`Release Notes & GitHub Release`），兩個後端的 run 看起來和現在相同。
+
+- 理由：計畫的定案「共用部署 workflow 改成映像可選」。版號關卡、main 檢查、concurrency 的責任分工與發版都已經在共用 workflow，平台只是少了映像。延續 `02-launch-ai-parser-in-production` 的「先抽出 CD 的共用部分」：選 reusable workflow 是因為部署步驟一律來自 main，不會執行被部署版本的程式。
+- 替代方案一：為平台另寫一份不含映像的 workflow。不採用：版號關卡、main 檢查、略過說明與發版會有兩份，日後只改一份就會不一致。
+- 替代方案二：job 名稱依有沒有映像動態改變。不採用：看守測試與文件都以固定名稱指認 job，動態名稱只換來 Platform CD 畫面上少一個「Build image」字樣；改在 build job 的 log 說明這條線沒有映像。
+
+### 模板路徑允許 infra/ 底下一層子目錄
+
+`stacks` 每一行的模板欄位從 `infra/<檔名>.yaml` 放寬為 `infra/<檔名>.yaml` 或 `infra/<小寫子目錄>/<檔名>.yaml`（只多一層，子目錄名稱只能是小寫英數與連字號）。stack 名稱必須以 `prod-` 開頭、參數檔必須是 `infra/params/prod-*.json` 的規則不變。
+
+- 理由：平台模板放在 `infra/platform/`。只放寬一層，仍然擋得住 `..` 與 `infra/` 之外的路徑。
+
+### 略過時 main 的版號還沒有 tag 就輸出 warning
+
+build job 在 Report skipped release 之後新增一個獨立的步驟 `Warn if main's version is unreleased`，條件和 Report skipped release 相同（`steps.version.outputs.skip == 'true'`）。它讀取 `origin/main` 同一個版號檔宣告的版號（build job 前面的步驟已取得 `origin/main` 與所有 tag），那個版號沒有同一前綴的 tag 時輸出一行 `::warning::`；讀不到合法的三段版號時，輸出另一行 warning 說明無法確認。這個步驟一定以 0 結束：會失敗的指令都寫在 `if` 的條件裡，沒有 `exit`，也不設 `continue-on-error`（build job 的看守測試禁止任何步驟設它）。版號步驟 Extract version and check release tag 的關卡邏輯（略過時不比對 main、出錯就失敗）與對應的看守測試不動，只有讀版號的方式依下一個決策改成 sed。三條使用略過的發版線（Backend CD、Backend Go CD、Platform CD）都適用。
+
+- 理由：`03-unify-version-rule` 的 Risks「略過的綠色 run 可能取代等待中的部署 run」：被取代的部署 run 只留下 cancelled，這個 warning 讓取代它的那個 run 留下黃色提醒。
+- 不放進版號步驟：版號步驟是「不把舊 commit 部署到正式環境」的關卡，現有的三個看守測試把它固定成「略過時不讀 main」「剛好呼叫兩次 `read_version`」「沒有 `true`、`:` 之類的放行寫法」。把一定不能失敗的提醒放進同一段腳本，兩種相反的失敗政策只能靠程式的位置區分，之後修改這個步驟的人要同時顧兩套規則。獨立成步驟後，關卡維持嚴格，提醒的「不影響結論」也由它自己的看守測試保證。
+- 代價：`read_version` 在檔案裡多一份（build 的版號步驟、deploy 的比對步驟、這個步驟各一份）。三份的寫法依下一個決策統一，由看守測試確認逐字相同。
+- 不讓它失敗：`03-unify-version-rule` 刻意讓略過不比對版號，避免沒有保護作用的紅色結果；warning 只提醒，不改變略過的結論。
+- 已知誤報：沒有 bump 的 commit 與 bump 版號的 commit 先後合併時，前者的 CD 略過的那一刻，後者的 CI 可能還在執行，還沒有任何 CD run；較新版號的部署 run 在 group 裡等待時也一樣。所以 warning 先請讀的人排除這兩種情況，再去找被取消或失敗的 run。warning 只出現在綠色 run 的註記裡，`infra/README.md` 既有的「合併 bump 版號的 PR 之後，確認 `main` 宣告的版號有對應的 tag」保留，不因為有了 warning 而拿掉。
+
+### 三份 read_version 統一用 sed 讀版號
+
+共用部署 workflow 裡讀版號的 `read_version` 有三份：build 的版號步驟、deploy 的 Verify version is still declared on main，以及上一個決策新增的 warning 步驟。三份統一成 deploy 現在的寫法：pyproject 以 `sed -n '/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}'` 只讀 `[project]` 區段裡雙引號的 `version`，純文字讀第一行（`sed -n 1p`）。build 的版號步驟不再以 `python3` 的 `tomllib` 解析，三份函式逐字相同，由看守測試確認。
+
+- 理由：改之前 build 用 `tomllib`、deploy 用 sed（deploy job 持有 AWS 憑證，規則是不執行任何語言環境）。`tomllib` 能讀的寫法比 sed 多，例如單引號的 `version = '2.0.3'`：這種版號檔在 build 通過、建好映像，到 deploy 才失敗。deploy 本來就要求 sed 讀得懂，`tomllib` 多接受的寫法最後一樣會失敗，所以統一成 sed 不會擋掉原本能部署的情況，反而讓這種錯誤在建置映像之前就出現。`TestBackendCDDeploySedReadsPyprojectVersion` 已經以這個 sed 樣式檢查 `apps/backend/pyproject.toml`，`uv version --bump` 寫出的也是雙引號。
+- 關卡的邏輯不變：build 的版號步驟照樣先檢查 tag、只在沒有略過時比對 main、出錯就失敗，只改讀版號的那一行；它的看守測試從「剛好一個 `python3` 而且用 `tomllib`」改成「沒有 `python3`、sed 樣式和 deploy 的相同」。
+- 不抽成只有一份：GitHub Actions 的步驟之間不能共用 shell 函式。抽成腳本檔或本機 action 會從被部署的 commit 讀程式（版號關卡的邏輯應該來自 `main`，持有憑證的 deploy job 也不執行被部署版本的內容）；放進 workflow 層級的環境變數再 `eval`，actionlint、shellcheck 與看守測試都看不到函式內容。所以保留三份，以測試綁住。
+
+### 兩個略過步驟以行為測試實際執行腳本
+
+在 `infra/contract/workflows` 新增行為測試：從 `deploy-backend-component.yml` 的 build job 取出 `Warn if main's version is unreleased` 與 `Report skipped release` 兩個步驟的 `run` 腳本，在 `t.TempDir()` 建立臨時 git repo（一個當遠端、一個 clone，提供 `origin/main` 與 tag），步驟 `env` 的值由測試直接給定（`${{ }}` 運算式只有 GitHub 會展開），以 GitHub 對 `shell: bash` 使用的 `/bin/bash --noprofile --norc -eo pipefail` 執行，檢查結束碼與輸出。
+
+- 理由：現有的看守測試讀的是腳本文字（會失敗的指令只在 `if` 條件裡、沒有 `exit`），能擋住結構被改壞，卻看不到分支實際輸出的值：warning 有沒有寫出 `main` 的版號與缺少的 tag，略過說明替每個路徑算出幾個 commit。這兩個步驟都由分支決定輸出，屬於要測試的範圍。warning 原本只在任務 1.2 以 scratchpad 的臨時 git repo 手動模擬一次，之後修改腳本的人沒有東西擋；改成永久的測試，由 Infra CI 每次執行。
+- 斷言的對象：GitHub 會解析的 workflow 命令（`::warning::`、`::notice::`）、填進去的值（版號、tag、路徑、commit 數）、行數與順序、結束碼；不比對整句措辭，句子改寫不應讓測試失敗。
+- 代價：這是 repo 裡第一個執行外部程式的測試，依賴 runner 上的 `bash` 與 `git`（GitHub 的 ubuntu runner 都有，測試不需要網路）；找不到時以 `t.Skip` 寫出原因，不靜默通過。執行時間會多幾秒（估計，以 `go test -v` 顯示的耗時確認）。
+- 不做：build job 的其他步驟（版號步驟、映像步驟需要 `GITHUB_OUTPUT`、Docker 或 AWS）不執行，維持現有的結構檢查。
+
+### Platform CI 獨立於 Infra CI
+
+新增 `.github/workflows/platform-ci.yml`（名稱 `Platform CI`）：`push` 與 `pull_request` 監聽同一組路徑，兩個 job 都只讀取。`template-lint` 以鎖定版本的 cfn-lint 檢查 `infra/platform/*.yaml`；`contract-tests` 在 `infra/contract` 執行 `go test -race ./platform`。concurrency 的寫法比照 Backend Go CI：PR 以編號分組並取消舊 run，push 與手動執行以 run_id 各自成組，不會被取消。不加自動修正 job：`infra/contract` 的 gofmt 由 Infra CI 檢查，自動修正排在第二批。
+
+- 理由：Infra CI 依 `01-manage-all-environments-with-cloudformation` 的設計刻意不接任何 CD；Platform CD 需要一個「通過才部署」的 CI，和 Backend CI 之於 Backend CD 相同。
+- cfn-lint 的版號：照樣寫 `cfn-lint==1.61.0`，看守測試確認三個 CI（Backend CI、Infra CI、Platform CI）寫的是同一個版本；只留一處是第二批的事。
+
+### Platform CD 接在 Platform CI 之後並自成 concurrency group
+
+新增 `.github/workflows/platform-cd.yml`（名稱 `Platform CD`），寫法比照 Backend Go CD：以 `workflow_run` 接在 Platform CI 之後，四個來源條件（成功、push、本 repo、main）同時用在 concurrency group 與呼叫 job 的 `if`；合格的 run 進 `platform-cd`，不合格的進 `platform-cd-skipped-<run_id>`，`cancel-in-progress: false`。呼叫共用部署 workflow 時不傳三個映像輸入，`stacks` 只有 `prod-api-gateway`。
+
+- 理由：三條發版線各自序列化、互不等待。函式 stack 與 API Gateway stack 可以同時更新：換映像不改變函式 ARN；export 名稱由兩邊各自的測試與新增的對照測試固定（見 Implementation Contract）。新增 export 時順序錯了，CloudFormation 會直接失敗（匯入不到 export），不會改到現有資源（計畫的「為什麼要有平台發版線」）。
+- 部署順序不再自動保證：這次之前，Backend CD 在同一個 run 先更新 `prod-photo-resources` 再更新 `prod-api-gateway`，新增 Python 路由時 handler 一定先上線。拆線後，對既有函式新增路由、改整合屬性（payload 格式、逾時）或 CORS 標頭時，匯入的 ARN 沒有變，CloudFormation 不會失敗，路由可能比程式先上線；Platform CD 不建置映像，通常會比 Backend CD 先跑完（推論，沒有量測）。規則沿用 `infra/README.md`「兩條發版線的部署順序」既有的做法：需要程式配合的路由或整合變更，先合併並發布提供方（bump 後端版號），確認部署成功後，再以另一個 PR bump 平台版號。Go 的路由本來就照這個規則，這次只是 Python 也適用。不為此加自動化：README 已寫明出現一次失敗再考慮。
+
+### Backend CD 只部署 photo-resources，略過說明改為三個路徑
+
+**Supersedes**: 03-unify-version-rule / 略過說明列出 Backend CD 會部署的五個路徑
+
+Backend CD 的 `stacks` 只剩 `prod-photo-resources`；`release_notes_paths` 改為 `apps/backend`、`infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json`、`infra/params/test-photo-resources.json`；`skip_notice_paths` 改為 `apps/backend`、`infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json`。Backend CI 的觸發路徑與模板檢查拿掉 API Gateway 的模板與兩個參數檔。
+
+- 理由：`03-unify-version-rule` 的原則不變：略過說明只列 Backend CD 實際會部署的內容，每個路徑都在 Release Notes 的路徑內。API Gateway 改由平台部署之後，它的模板與參數檔不再屬於 Backend CD，留在清單裡會誤導成「要 bump Python 才會部署」。
+
+### API Gateway 的一致性檢查拆成 platform 子套件
+
+新增 `infra/contract/platform`，由 Platform CI 執行：API Gateway 的全部檢查從 `shared` 搬過來，包括 `shared` 裡「涵蓋兩份模板」的三個檢查中屬於 API Gateway 的那一半（沒有公開入口、沒有帳號識別值、沒有 AI 開關）。`shared` 只留 photo-resources 的檢查，照樣由 Backend CI 執行，套件名稱不變。`platform` 自己帶一份 `helpers_test.go`，只放搬過去的檢查用得到的輔助函式（含公開入口偵測與它的自我檢查）。
+
+- 理由：照計畫的定案「`infra/contract/shared` 拆成兩個子套件」，每條發版線的 CI 只執行自己部署內容的檢查，觸發路徑也才能分開。
+- 輔助函式各自一份：`aiparser`、`account` 兩個子套件本來就各帶自己的 `helpers_test.go`，根套件只放回傳值與錯誤的函式（不接 `testing.T`），這次沿用同一個慣例。刪除政策分類表比照 `aiparser`：`platform` 帶一份和 `shared` 內容相同的完整分類表與它自己的 `TestDeletionClassificationTable`，不只留 API Gateway 用得到的類型，三份分類表才能逐字比對。代價是 `shared` 與 `platform` 有一段相同的輔助函式，修正其中一份時要一起看另一份；抽成內部共用套件要改動三個子套件上千行的呼叫，不在這次範圍。
+- `shared` 不改名：它仍是「各環境共用的模板」的檢查，改名要動 Backend CI 的路徑、spec 情境「Merge a contract-only change without a version bump」與文件，換不到實際好處；照片 bucket 拆出時再評估。`platform` 裡由三個「涵蓋兩份模板」的檢查拆出的那一半以 `TestPlatform` 開頭命名，`shared` 裡原本 `TestShared` 開頭的名稱不變。
+- Python 的 export 與平台的匯入：拆開之前，`PythonFunctionArn` 在 photo-resources 的輸出檢查與 API Gateway 的匯入檢查各寫一份字面值，因為兩者同在 `shared`、同一個 CI 才總是一起執行；拆開後只改其中一邊，三個 CI 都會通過，要到部署時才被 CloudFormation 拒絕。所以 `platform` 新增一個對照測試，同時讀 photo-resources 模板的輸出與 API Gateway 模板的匯入，比照 Go 已有的 `TestAIParserInterfaceMatchesOtherTemplates`。它在 Platform CI 與 Infra CI（在 `infra/contract` 執行 `go test -race ./...`，`infra/` 底下任何變更都會觸發）執行，所以只改 photo-resources 的 export 時也會在 PR 上失敗；不必把 photo-resources 加進 Platform CI 的觸發路徑。
+
+### Backend Go CI、Deploy Test 與 Infra CI 只更新路徑
+
+- Backend Go CI：兩組觸發路徑的 `infra/api-gateway.yaml` 改成 `infra/platform/api-gateway.yaml`；`apps/backend-go/infra_contract_test.go` 與 `infra/contract/aiparser` 讀模板的路徑一起改。
+- Deploy Test：`test-api-gateway` 的模板改成 `infra/platform/api-gateway.yaml`，其餘不變（`02-launch-ai-parser-in-production` 已決定 Deploy Test 的形狀不同，不併入共用 workflow）。
+- Infra CI：cfn-lint 的範圍改成 `infra/*.yaml infra/platform/*.yaml`。不用 `infra/**/*.yaml`，因為 `infra/contract/testdata/` 有刻意寫壞的 YAML 樣本。
+
+### 版號：只有平台從 1.0.0 起算
+
+Python、Go、Web 都不升版：這次沒有改到會部署的程式。合併後的連帶結果：
+
+- Backend CD：`backend-v2.0.2` 已存在而略過，`apps/backend` 會顯示有變更（只有文件），另外兩個路徑沒有變更。
+- Backend Go CD：`backend-go-v1.0.1` 已存在而略過，`apps/backend-go` 會顯示有變更（只有測試檔與 README，不會部署）。
+- Platform CD：`platform-v1.0.0` 不存在，第一次部署 `prod-api-gateway`，預期沒有變更，成功後建立 tag 與 Release。
+
+## Implementation Contract
+
+**行為（合併後）**
+
+- Platform CI：
+  - 觸發路徑（`push` 與 `pull_request` 相同，順序也相同）：`infra/platform/**`、`infra/params/prod-api-gateway.json`、`infra/params/test-api-gateway.json`、`infra/contract/platform/**`、`infra/contract/*.go`、`infra/contract/go.mod`、`infra/contract/go.sum`、`.github/workflows/platform-ci.yml`；另有 `workflow_dispatch`。
+  - workflow 權限 `contents: read`，checkout 都是 `persist-credentials: false`，沒有任何寫入或 AWS 權限。
+- Platform CD（`platform-v` tag 不存在時）：
+  - build job 驗證輸入、確認版號等於 `origin/main` 宣告的版號，不建置映像（Build Docker image、Save image to a file、Upload image artifact 三個步驟顯示 skipped）。
+  - deploy job 以 `naver-deploy-prod` 與 `naver-cfn-exec-prod` 執行 `aws cloudformation deploy --stack-name prod-api-gateway --template-file infra/platform/api-gateway.yaml --parameter-overrides file://infra/params/prod-api-gateway.json ... --no-fail-on-empty-changeset`；下載、載入映像、登入 ECR、推送映像四個步驟顯示 skipped。
+  - release job 建立 `platform-v<版號>` 的 tag 與標題「Platform v<版號>」的 Release，Release Notes 涵蓋 `infra/platform`、`infra/params/prod-api-gateway.json`、`infra/params/test-api-gateway.json`。
+- Platform CD（tag 已存在時）：結論 success，notice 依序是「`platform-v<版號>` 已經發布…以下逐一列出…」、`infra/platform`、`infra/params/prod-api-gateway.json` 各一行；deploy 與 release 為 skipped。
+- Backend CD：要部署時只更新 `prod-photo-resources`；略過時 notice 列出三個路徑。
+- 三條發版線略過時：`origin/main` 宣告的版號沒有 tag，build job 的 `Warn if main's version is unreleased` 步驟輸出一行 `::warning::`；有 tag 則這個步驟沒有輸出。這個步驟的結論一律是 success。
+- Backend CI：只改 API Gateway 模板或它的參數檔時不觸發。
+
+**介面**
+
+- 共用部署 workflow `.github/workflows/deploy-backend-component.yml`：
+  - `dockerfile_path`、`build_context`、`ecr_repository` 為 `required: false`、`default: ""`，說明改成「選填，三個都填或都不填」。檔頭與 `stacks` 的說明改寫：stack 可以都不接收映像（沒有映像時必須都不接收），模板可以在 `infra/` 底下一層子目錄。
+  - Validate inputs 步驟：
+    - 三個映像輸入填寫的數量只能是 0 或 3，否則 `::error::` 並失敗。
+    - 3 個時沿用現有的格式與檔案存在檢查，並要求至少一個 stack 接收映像。
+    - 0 個時跳過那三項檢查，並要求沒有任何 stack 接收映像。
+    - 模板欄位的正規表示式允許 `infra/<小寫英數與連字號>/` 一層子目錄。
+  - 建置與傳遞映像的步驟以「沒有略過而且有映像」為條件；deploy job 下載、載入映像、登入 ECR、推送映像的步驟以「有映像」為條件。更新 stack 的迴圈不變（沒有 stack 接收映像時不會用到映像位置）。
+  - Extract version and check release tag 步驟：關卡邏輯不變，`read_version` 的 pyproject 分支從 `python3` 的 `tomllib` 改成和 deploy 相同的 sed；檔頭與 deploy 步驟前「build 的 tomllib 連單引號都讀得懂」的註解改寫。
+  - 新步驟 `Warn if main's version is unreleased`：排在 Report skipped release 之後、映像步驟之前，`if: steps.version.outputs.skip == 'true'`；環境變數 `VERSION_FILE`、`VERSION_FORMAT`、`TAG_PREFIX` 取自輸入；自己定義一份 `read_version`（三份逐字相同，見決策「三份 read_version 統一用 sed 讀版號」）；`git show "origin/main:${VERSION_FILE}"`、`read_version`、`git rev-parse` 只出現在 `if` 的條件裡；沒有 `exit` 指令，不設 `continue-on-error`。
+  - warning 的文字：main 的版號沒有 tag 時寫出 main 宣告的版號、缺少的 tag 名稱，以及「如果 main 最新 commit 的 CI 還在執行，或有正在執行、等待中的 CD run，等它們跑完再確認；都沒有的話，到 Actions 頁面找到被取消或失敗的 CD run 重跑」；讀不到合法版號時寫出版號檔路徑與「無法確認 main 宣告的版號是否已經發布」。
+  - deploy job 持有 OIDC 時允許的 docker 指令清單不變。
+- `.github/workflows/platform-cd.yml`：輸入 `component_name: Platform`、`version_file: infra/platform/VERSION`、`version_format: plain-text`、`tag_prefix: platform-v`、`aws_region: ap-northeast-1`、`stacks` 一行 `prod-api-gateway|infra/platform/api-gateway.yaml|infra/params/prod-api-gateway.json|`、`release_notes_paths` 三行、`on_tag_exists: skip`、`skip_notice_paths` 兩行（`infra/platform`、`infra/params/prod-api-gateway.json`）；以指名方式傳入和 Backend CD 相同的五個 secret；呼叫 job 的權限 `contents: write`、`id-token: write`。
+- `.github/workflows/backend-cd.yml`：`stacks` 一行（photo-resources）、`release_notes_paths` 四行、`skip_notice_paths` 三行；檔頭與註解改成「更新正式 stack」單數，並說明 API Gateway 由 Platform CD 部署。
+- `.github/workflows/backend-ci.yml`：兩組觸發路徑都是 `apps/backend/**`、`infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json`、`infra/params/test-photo-resources.json`、`infra/contract/shared/**`、`infra/contract/*.go`、`infra/contract/go.mod`、`infra/contract/go.sum`、`.github/workflows/backend-ci.yml`；模板檢查 job 只 lint `infra/photo-resources.yaml`，照樣執行 `go test -race ./shared`。
+- `.github/workflows/backend-go-ci.yml`、`.github/workflows/deploy-test.yml`、`.github/workflows/infra-ci.yml`：只改模板路徑與 cfn-lint 範圍（見決策）。
+- 一致性檢查：
+  - `infra/contract/platform`：`doc.go`（由 Platform CI 執行）、`paths.go`（`APIGatewayTemplate = "infra/platform/api-gateway.yaml"`，另記對照測試要讀的 `PhotoResourcesTemplate = "infra/photo-resources.yaml"`，以及對照測試扣掉 AI 解析器輸出的名稱時要讀的 `AIParserTemplate = "infra/ai-parser.yaml"`）、API Gateway 的檢查、只涵蓋 API Gateway 模板與兩個參數檔的公開入口、帳號識別值、AI 開關檢查（`TestPlatform` 開頭）、完整的刪除政策分類表與 `TestDeletionClassificationTable`，以及 `helpers_test.go`。既有的 `spectra-scenario` 標註隨測試一起搬。
+  - `platform` 的對照測試：API Gateway 模板匯入的每個名稱，扣掉 AI 解析器模板輸出的名稱後，都必須是 photo-resources 模板輸出的 export 名稱（兩邊都寫成 `${Environment}-<名稱>`），而且 photo-resources 輸出的 `PythonFunctionArn` 確實被匯入。
+  - `infra/contract/shared`：只留 photo-resources 的檢查，三個「涵蓋兩份模板」的檢查只剩 photo-resources 與它的兩個參數檔；`doc.go` 改寫。
+  - `infra/contract/doc.go`：子套件清單加上 `platform`（由 Platform CI 執行），`shared` 改成只有 photo-resources。
+  - `infra/contract/workflows`：新增 Platform CI、Platform CD 的看守測試（比照 Backend Go CI／CD 的測試：觸發與設定、concurrency group 獨立、來源條件、呼叫的輸入、沒有映像輸入、stack 清單與參數檔對得上模板、略過說明的每個路徑都在 Release Notes 路徑內、Platform CI 涵蓋每個 Release Notes 路徑、權限）；三個呼叫端傳入相同區域；三個 CI 的 cfn-lint 版本相同；共用部署 workflow 的映像可選與 warning 步驟、三份 `read_version` 逐字相同（版號步驟的看守測試只改「用 `tomllib` 讀版號」那一項）；Backend CD、Backend CI、Backend Go CI、Deploy Test、Infra CI 的預期值改成新路徑與新清單。`backend_cd_test.go` 的 `backendSharedTemplates` 同時是 Backend CI 的 lint 範圍與 Backend CD 能部署的模板，兩邊在同一個任務一起縮成 photo-resources。
+  - `infra/contract/workflows` 的行為測試（見決策「兩個略過步驟以行為測試實際執行腳本」）：warning 步驟涵蓋 `main` 的版號沒有 tag（spec 的 Example「Main declares 2.0.3 after backend-v2.0.2」）、已有 tag、版號檔讀不到或不是三段版號三種情況，pyproject（`apps/backend/pyproject.toml`、`backend-v`）與純文字（`infra/platform/VERSION`、`platform-v`）兩種版號檔都涵蓋；略過說明步驟涵蓋 Example「Template changed after backend-v2.0.2」（一行「已經發布」的 notice，接著三個路徑各一行，只有 `infra/photo-resources.yaml` 是 1 個 commit 的變更）。
+- 文件：根目錄 `CLAUDE.md` 的版號表加入 `platform | infra/platform/VERSION | platform-v<version> | Skip（notice）`；`README.md`、`infra/README.md`、`apps/backend/CLAUDE.md`、`apps/backend/README.md`、`apps/backend/docs/README_en-US.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend-go/README.md` 改成新路徑與新分工。除了路徑，`infra/README.md` 有幾節要改的是內容：
+  - 「Backend CD：用 CloudFormation 部署正式環境」：deploy 與 release 的說明、對照表改成只更新一個 stack，新增 Platform CI／Platform CD 的說明。
+  - 「兩條發版線的部署順序」：改成三條線，加上 Python 路由的例子（先 bump 後端版號部署 handler，確認成功後再以另一個 PR bump 平台版號加路由）。
+  - 「緊急回復（Python）」：只更新 `prod-photo-resources`，不再碰 `prod-api-gateway`（`backend-v` tag 的樹之後沒有 API Gateway 模板，它的平台模板也可能含有尚未發版的平台變更）。
+  - 新增平台的緊急回復：取前一個 `platform-v` tag 的 `infra/platform/api-gateway.yaml` 與 `infra/params/prod-api-gateway.json` 更新 `prod-api-gateway`；`platform-v1.0.0` 之前沒有平台 tag，要退回只能取 `backend-v2.0.2` 的 `infra/api-gateway.yaml`。
+  - 「AI 費用的緊急關閉」：長期關閉的步驟改成 bump `infra/platform/VERSION`，由 Platform CD 部署；若一併移除 Python 的 `AI_IMAGE_HOSTS`（在 `infra/photo-resources.yaml`），另外 bump 後端版號。
+  - 「發版檢查清單」：合併前的版號項目分成後端與平台兩條，CI 清單加上 Platform CI；合併後加上 Platform CD 與 `platform-v` tag，「兩個正式 stack」「兩個 CD」「兩個呼叫端」改成實際的數量，拿掉「`prod-photo-resources` 成功而 `prod-api-gateway` 失敗時重跑同一個 run」。
+  - export 表、workflow 一覽、一致性檢查表，以及「較新版號的 CD run 若被取消」那一項：提到 Platform CD、新的 warning 與誤報的判斷方式（先看 main 最新 commit 的 CI 與等待中的 CD run），並保留「合併 bump 版號的 PR 之後確認 tag」的手動檢查。
+  - `apps/backend/CLAUDE.md`：「共用模板或其參數檔有變動要 bump `pyproject.toml`」只剩 photo-resources；API Gateway 的變更改 bump `infra/platform/VERSION`；新增或調整路由要改兩個檔案、bump 兩個版號，並照上面的順序分成兩個 PR。
+
+**失敗模式**
+
+- 三個映像輸入只填一部分、沒有映像卻有 stack 接收映像、有映像卻沒有 stack 接收映像、模板路徑超過一層子目錄：build job 在建置前失敗，不推送、不部署。
+- 略過時讀不到 `origin/main` 的版號：只輸出 warning，略過照常成功。
+- Platform CD 要部署時版號不等於 `main` 宣告的版號：build 與 deploy 照舊失敗，不更新 stack。
+- `prod-api-gateway` 更新失敗：deploy 失敗，release 不執行，不建立 tag。
+
+**驗收**
+
+- 本機：
+  - `cd infra/contract && gofmt -l . && go vet ./... && go test -race -count=1 ./...` 通過；`cd apps/backend-go && go test ./...` 通過。
+  - `actionlint` 沒有新錯誤（main 上既有的 `deploy-pages.yml` SC2336 除外）；`cfn-lint infra/*.yaml infra/platform/*.yaml` 通過。
+  - 每個任務修改 workflow 前，新的看守測試會失敗；修改後通過。
+  - 把 `backend-v2.0.2` 的 `infra/api-gateway.yaml` 與新的 `infra/platform/api-gateway.yaml` 各自解析成資料結構（忽略註解）後相同。
+  - `infra/contract/workflows` 的行為測試以 `/bin/bash --noprofile --norc -eo pipefail`（GitHub 對 `shell: bash` 使用的參數）實際執行 warning 步驟與略過說明步驟的腳本：`main` 宣告的版號沒有 tag 時輸出 warning、有 tag 時沒有輸出、版號檔讀不到時輸出另一種 warning，三種情況都以 0 結束，pyproject 與純文字兩種版號檔都涵蓋；略過說明對每個路徑輸出一行 notice，commit 數正確。把腳本的 warning 分支拿掉，或把 commit 數的計算改壞時，測試失敗。（任務 1.2 實作時先以 scratchpad 的臨時 git repo 手動模擬過，結果記在 tasks.md 的變更紀錄；之後改由這個測試永久檢查。）
+  - 在 scratchpad 的副本把 photo-resources 的 `PythonFunctionArn` export 改名時，`platform` 的對照測試失敗。
+- PR 上：Backend CI、Backend Go CI、Infra CI 與新的 Platform CI 都被觸發並通過。
+- 合併後的 main：
+  - Platform CD 成功，deploy job 的 log 顯示 `prod-api-gateway` 沒有變更，`platform-v1.0.0` 的 tag 與 Release 建立在合併的 commit 上。
+  - Backend CD 略過，notice 是三個路徑，沒有「main 的版號沒有 tag」的 warning；Backend Go CD 略過，同樣沒有 warning。
+
+**範圍**
+
+- 範圍內：上面列出的 workflow、一致性檢查、模板搬移與版號檔、Go 測試的模板路徑、`infra/ai-parser.yaml` 與模板檔頭的註解、文件、兩份 delta spec。
+- 範圍外：見 Non-Goals；API Gateway 模板除了檔頭與路徑相關的註解，不改任何內容。
+
+## Risks / Trade-offs
+
+- [第一次由 Platform CD 部署 `prod-api-gateway` 就套用了非預期的變更] → 合併前比對 `backend-v2.0.2` 的模板與新模板解析後相同、參數檔自該 tag 以來沒有變更；`aws cloudformation deploy` 對沒有變更的變更集會以 `--no-fail-on-empty-changeset` 正常結束。
+- [合併時有舊的 Backend CD run 正在等待，它以舊的 workflow 定義同時部署 API Gateway] → 合併前確認 Actions 上沒有執行中或等待中的 Backend CD run；目前 `backend-v2.0.2` 已發布，沒有待部署的 Python 版本。
+- [warning 誤報：main 最新 commit 的 CI 還在執行，或較新版號的部署 run 只是在等待] → 文字先請讀的人排除這兩種情況，`infra/README.md` 說明判斷方式；「合併 bump 後確認 tag」的手動檢查保留。
+- [拆線後 Python 路由可能比 handler 先上線] → 同一個 PR bump 兩個版號時，兩條 CD 同時執行、不保證順序；需要程式配合的變更照「先發提供方、分成兩個 PR」，寫進 `infra/README.md` 與 `apps/backend/CLAUDE.md`。新增路由時只是短暫由舊程式回 404；改整合屬性而且需要程式配合時，順序錯的那段時間正式路由會出錯。
+- [只改 Python 的 export 或只改平台的匯入] → `platform` 的對照測試由 Infra CI 在 PR 上執行，不必等到部署才被 CloudFormation 拒絕。
+- [`shared` 與 `platform` 各有一份相同的輔助函式] → 文件與兩個 `doc.go` 註明修改時要一起看；抽成內部共用套件留給日後。
+- [Backend Go CD 的略過說明顯示 `apps/backend-go` 有變更，但變更只是測試檔與 README] → 合併後的驗收紀錄寫明原因；這是既有的規則（路徑層級的說明），不改。
+- [平台的第一份 Release Notes 涵蓋範圍]：`git log` 沒有跟著搬移前的路徑，`infra/platform` 只有這次的 commit，兩個參數檔有過去的 2 個 commit；內容少但正確，不另外處理。
+- [共用部署 workflow 的名稱寫著 backend，卻也部署平台] → 檔頭說明寫明三個呼叫端；改名與抽出共用發版流程屬於第二批。
+
+## Migration Plan
+
+1. PR 通過後、合併前：確認 Actions 上沒有執行中或等待中的 Backend CD run。
+2. 合併：Platform CI 通過後 Platform CD 第一次執行，部署 `prod-api-gateway`（預期沒有變更）並建立 `platform-v1.0.0`；Backend CD、Backend Go CD 略過。
+3. （可選，由使用者以有權限的 profile 執行）合併前對 `prod-api-gateway` 做一次漂移偵測（`aws cloudformation detect-stack-drift` 後以 `describe-stack-resource-drifts` 查看），當作交接的基準：空的變更集只證明模板沒變，不證明 stack 之外沒有人改過。
+4. 回復方式：
+   - Platform CD 的部署失敗：CloudFormation 會自動回滾，正式 API 維持原狀；修正後以新的 commit 重新觸發（版號仍是 `1.0.0`，tag 不存在就會再部署）。
+   - 要退回由 Backend CD 部署 API Gateway：revert 這個 PR，並由使用者一併刪除 `platform-v1.0.0` 的 tag 與 Release（否則日後重新合併時 Platform CD 會因 tag 已存在而略過，第一次接手部署的驗收不會發生，tag 也指向被 revert 的 commit）；不刪的話，重新合併時把版號改成 `1.0.1`。revert 後模板回到 `infra/api-gateway.yaml`，內容、stack 名稱與參數檔都沒有變。
+   - revert 只在還沒有後續平台發版時適用：之後再 revert，API Gateway 會交回 Backend CD，但 Python 的版號已經發布，Backend CD 只會略過，不會部署。那時改以平台線往前修正，或依 `infra/README.md` 的平台緊急回復處理。
+
+## 後續事項
+
+這次不做，記下觸發條件，留給之後的 change：
+
+- 照片 bucket 拆出時：`platform` 會需要 S3 的刪除政策分類，同一張分類表要改三處（`shared`、`aiparser`、`platform`）。在那個 change 先把分類表搬到根套件（它只回傳值與錯誤，符合根套件的慣例），再加 S3。
+- 照片 bucket 拆出時：`photo-storage` 進平台線之後，stack 層級仍是單向（`photo-storage` 在最底層，兩個函式 stack 匯入它，API Gateway 再匯入函式），但發版線層級的平台會同時在兩條函式線的上游與下游。這次「三條線互不等待」成立，是因為平台只在下游；屆時 Platform CD 的一個 run 會依序更新兩個 stack，中間可能隔著別條線的部署，bucket export 的搬移也會同時動到三個子套件各自寫的名稱，要在那個 change 重新設計部署順序。
+- CI/CD 對齊第二批：跨線的看守規則（concurrency group 互不相同、區域相同、tag 前綴互不為開頭、每個正式 stack 只屬於一條線）改成對一張發版線表逐對檢查，加入 Web 時不必再寫一份；共用部署 workflow 的測試從 `backend_cd_test.go` 搬出，和 workflow 改名一起做。

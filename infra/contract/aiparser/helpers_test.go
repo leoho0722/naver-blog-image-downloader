@@ -625,7 +625,7 @@ type deletionRule struct {
 	Class deletionClass
 }
 
-// deletionClassification 是刪除政策分類表 (與 infra/contract/shared 的分類表內容相同)，AI 解析器模板的所有資源都必須落在這張表裡。
+// deletionClassification 是刪除政策分類表 (與 infra/contract/shared、infra/contract/platform 的分類表內容相同，三份要一起改)，AI 解析器模板的所有資源都必須落在這張表裡。
 // 新增資源類型時要先決定它屬於哪一類，再把它加進來；沒有分類的資源類型會讓檢查失敗，避免漏掉防誤刪設定。
 var deletionClassification = []deletionRule{
 	{"AWS::S3::Bucket", deletionKeepData},

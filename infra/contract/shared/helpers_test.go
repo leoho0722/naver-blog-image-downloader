@@ -19,7 +19,7 @@ import (
 const accountIDLength = 12
 
 const (
-	// retiredWhatsNewCondition 是已移除的 What's New 路由條件的名稱，兩份共用模板都不能再宣告它。
+	// retiredWhatsNewCondition 是已移除的 What's New 路由條件的名稱，模板不能再宣告它。
 	retiredWhatsNewCondition = "HasWhatsNewRoute"
 	// retiredWhatsNewWord 是已移除的 What's New 功能在路由與 S3 key 裡的字樣 (全小寫)；
 	// 比對前一律先把文字轉成小寫，所以 whatsNew 與 whatsnew/ 都會被抓到。
@@ -544,7 +544,7 @@ func collectStrings(node *yaml.Node) []string {
 	return texts
 }
 
-// requireNoWhatsNewInTemplate 確認模板已經沒有 What's New 的痕跡 (給 api-gateway 與 photo-resources 兩份共用模板使用)：
+// requireNoWhatsNewInTemplate 確認模板已經沒有 What's New 的痕跡：
 // 沒有宣告 HasWhatsNewRoute 條件，而且模板裡的任何文字 (含 mapping 的鍵，不含 YAML 註解) 都不含 whatsnew (不分大小寫)，
 // 不論它在哪個條件下才會建立：資源名稱、路由鍵、呼叫權限的來源、政策的資源與條件值都涵蓋。
 func requireNoWhatsNewInTemplate(t *testing.T, view *environmentView) {
@@ -607,7 +607,7 @@ type deletionRule struct {
 	Class deletionClass
 }
 
-// deletionClassification 是刪除政策分類表，所有共用模板的資源都必須落在這張表裡。
+// deletionClassification 是刪除政策分類表 (與 infra/contract/platform、infra/contract/aiparser 的分類表內容相同，三份要一起改)，照片服務模板的所有資源都必須落在這張表裡。
 // 新增資源類型時要先決定它屬於哪一類，再把它加進來；沒有分類的資源類型會讓檢查失敗，避免漏掉防誤刪設定。
 // AWS::Lambda::Url 列為預設刪除行為：它只會出現在匯入用與匯入後的過渡版本 (之後會被移除)，最終的模板不含這個資源。
 var deletionClassification = []deletionRule{

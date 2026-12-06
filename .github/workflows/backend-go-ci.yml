@@ -9,7 +9,7 @@ name: Backend Go CI
 # 它依 apps/backend-go/VERSION 決定要部署還是略過，所以正式參數檔 infra/params/prod-ai-parser.json 也要在這裡觸發，
 # 讓它的變更先經過 Go 的一致性檢查，也讓 Backend Go CD 看得到它的變更而輸出略過說明。
 # 一致性測試（apps/backend-go/infra_contract_test.go）會讀取 infra/photo-resources.yaml 的圖片主機清單，
-# 以及 infra/api-gateway.yaml 的 AI 路由與呼叫 Go 函式的權限路徑，
+# 以及 infra/platform/api-gateway.yaml 的 AI 路由與呼叫 Go 函式的權限路徑，
 # 所以這兩份模板變動時也要執行，避免模板與程式的字面值悄悄對不上。
 # 其餘 infra/ 模板的 cfn-lint 與 workflow 檢查由 infra-ci.yml 負責。
 on:
@@ -19,7 +19,7 @@ on:
       - 'apps/backend-go/**'
       - 'apps/backend/tests/fixtures/**'
       - 'infra/ai-parser.yaml'
-      - 'infra/api-gateway.yaml'
+      - 'infra/platform/api-gateway.yaml'
       - 'infra/photo-resources.yaml'
       - 'infra/params/test-ai-parser.json'
       - 'infra/params/prod-ai-parser.json'
@@ -31,7 +31,7 @@ on:
       - 'apps/backend-go/**'
       - 'apps/backend/tests/fixtures/**'
       - 'infra/ai-parser.yaml'
-      - 'infra/api-gateway.yaml'
+      - 'infra/platform/api-gateway.yaml'
       - 'infra/photo-resources.yaml'
       - 'infra/params/test-ai-parser.json'
       - 'infra/params/prod-ai-parser.json'

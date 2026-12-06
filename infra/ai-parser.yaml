@@ -15,7 +15,7 @@ Description: 測試與正式共用的 Go AI 解析器資源 (Go Lambda 函式、
 # 要改就改模板，經 PR 審查後再部署。只有 Go 映像位址與 Anthropic secret ARN 這兩個值由部署時傳入。
 #
 # 不設定保留並行數 (ReservedConcurrentExecutions)：帳戶的 Lambda 並行上限只有 10，無法替任何函式保留並行數，
-# AI 費用改由 API stage 的節流限制 (見 infra/api-gateway.yaml)：測試環境整個 stage 節流，
+# AI 費用改由 API stage 的節流限制 (見 infra/platform/api-gateway.yaml)：測試環境整個 stage 節流，
 # 正式環境只對 AI 路由節流 (正式 stage 還承載 Python 的路由)。
 # 需要立刻停掉正式的 AI 解析時，才以手動方式把保留並行數設為 0：那是 stack 外的緊急措施，模板不管理它，
 # 做法見 infra/README.md 的「AI 費用的緊急關閉」。

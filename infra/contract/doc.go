@@ -9,8 +9,9 @@
 //
 // 這個根套件只放共用的輔助函式 (載入模板、求值條件、取出屬性、載入 workflow 與參數檔)。
 // 根套件自己的測試 (模板載入、條件求值與化簡) 由 infra-ci.yml 執行，所有子套件的檢查都建立在它上面。
-// 真正的檢查依模板分成四個子套件，各自由對應的 CI 執行：
-//   - shared：兩份共用模板，由 Backend CI 的模板檢查 job 執行。
+// 真正的檢查依模板分成五個子套件，各自由對應的 CI 執行：
+//   - shared：照片服務的 photo-resources 模板，由 Backend CI 的模板檢查 job 執行。
+//   - platform：平台的 API Gateway 模板，由 Platform CI 執行。
 //   - aiparser：AI 解析器模板，由 Backend Go CI 執行。
 //   - account：帳戶基礎模板，由 infra-ci.yml 執行。
 //   - workflows：.github/workflows 底下的 workflow，由 infra-ci.yml 執行。

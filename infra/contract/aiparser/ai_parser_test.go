@@ -25,7 +25,7 @@ const (
 	// photoResourcesTemplate 是照片服務資源模板 (匯出儲存桶名稱) 以 repo 根目錄起算的路徑。
 	photoResourcesTemplate = "infra/photo-resources.yaml"
 	// apiGatewayTemplate 是 API Gateway 模板 (匯入 Go 函式 ARN) 以 repo 根目錄起算的路徑。
-	apiGatewayTemplate = "infra/api-gateway.yaml"
+	apiGatewayTemplate = "infra/platform/api-gateway.yaml"
 )
 
 const (

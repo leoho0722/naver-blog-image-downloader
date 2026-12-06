@@ -1,4 +1,4 @@
-package shared
+package platform
 
 import (
 	"maps"
@@ -16,6 +16,9 @@ const (
 	// apiGatewayStackProd 是正式環境 api-gateway stack 的名稱，也是它的參數檔檔名 (不含副檔名)。
 	apiGatewayStackProd = "prod-api-gateway"
 )
+
+// fakeWebOrigin 是測試用的假網站來源，只用來確認「有給網頁來源時 API 才設 CORS」，不是真實的網址。
+const fakeWebOrigin = "https://web.example.test"
 
 const (
 	// httpAPIID 是 HTTP API 資源的邏輯名稱。
@@ -258,7 +261,7 @@ func TestAPIGatewayResourceSet(t *testing.T) {
 
 // TestAPIGatewayParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod 且沒有預設值 (每次部署都要明確傳入)、
 // 兩個名稱參數預設為空字串 (測試環境由 stack 名稱或環境名稱衍生)、受保護的網頁來源不回顯且預設為空字串；
-// 而且沒有 AI 解析器的開關參數 EnableAiParser (AI 路由兩個環境一律建立，見 TestSharedFilesHaveNoAiParserSwitch)。
+// 而且沒有 AI 解析器的開關參數 EnableAiParser (AI 路由兩個環境一律建立，見 TestPlatformFilesHaveNoAiParserSwitch)。
 func TestAPIGatewayParametersDeclared(t *testing.T) {
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 
@@ -1001,6 +1004,45 @@ func TestAPIGatewayDeletionPolicyClassification(t *testing.T) {
 	requireDeletionPolicyClassification(t, loadAPIGateway(t, apiGatewayStackTest, nil).Template)
 }
 
+// TestDeletionClassificationTable 確認分類表本身：持有資料的資源類型與附屬資源類型各自歸對類別，
+// 其中 AWS::Lambda::Url (只出現在匯入的過渡版本) 要列為預設刪除行為，未知的類型查不到。
+// 這份分類表與 infra/contract/shared、infra/contract/aiparser 的內容相同，所以三個套件各有一個同名的表格測試。
+func TestDeletionClassificationTable(t *testing.T) {
+	keepData := []string{
+		"AWS::S3::Bucket",
+		"AWS::ApiGatewayV2::Api",
+		"AWS::ApiGatewayV2::Stage",
+		"AWS::Lambda::Function",
+		"AWS::IAM::Role",
+		"AWS::IAM::ManagedPolicy",
+		"AWS::Logs::LogGroup",
+		"AWS::ECR::Repository",
+	}
+	defaultDelete := []string{
+		"AWS::ApiGatewayV2::Route",
+		"AWS::ApiGatewayV2::Integration",
+		"AWS::Lambda::Permission",
+		"AWS::Lambda::Url",
+	}
+
+	for _, resourceType := range keepData {
+		if class, classified := deletionClassOf(resourceType); !classified || class != deletionKeepData {
+			t.Errorf("資源類型 %s 應該歸在「持有資料或對外識別」(RetainExceptOnCreate) 這一類", resourceType)
+		}
+	}
+	for _, resourceType := range defaultDelete {
+		if class, classified := deletionClassOf(resourceType); !classified || class != deletionDefault {
+			t.Errorf("資源類型 %s 應該歸在「預設刪除行為」這一類", resourceType)
+		}
+	}
+	if _, classified := deletionClassOf("AWS::Unknown::Thing"); classified {
+		t.Error("分類表不應該認得未知的資源類型")
+	}
+	if want := len(keepData) + len(defaultDelete); len(deletionClassification) != want {
+		t.Errorf("分類表應該有 %d 列，實際有 %d 列；新增或移除分類時，請同步更新這個測試", want, len(deletionClassification))
+	}
+}
+
 // spectra-scenario: infrastructure-environments / Remove a route with its template definition
 func TestAPIGatewayRouteRemovedWithItsDefinition(t *testing.T) {
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
@@ -1077,6 +1119,63 @@ func TestAPIGatewayHasNoWhatsNewRoute(t *testing.T) {
 			if routeCount == 0 {
 				t.Errorf("%s：模板應該建立路由，實際一條都沒有", stack)
 			}
+		})
+	}
+}
+
+// spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
+//
+// TestPlatformFilesHaveNoAiParserSwitch 確認 API Gateway 模板與它的兩個參數檔 (測試與正式) 都沒有 AI 解析器的開關：
+// 模板沒有宣告參數 EnableAiParser 與條件 AiParserEnabled，模板的任何地方 (資源、輸出、條件) 都沒有引用它們，
+// 參數檔也沒有給 EnableAiParser。AI 路由、整合與呼叫權限在兩個環境一律存在
+// (各自的存在與屬性，由 TestAPIGatewayAiResourcesExistInBothEnvironments 檢查)。
+// 這個檢查是 infra/contract/shared 的 TestSharedFilesHaveNoAiParserSwitch 拆出來的一半，兩邊各自涵蓋自己的模板與參數檔。
+func TestPlatformFilesHaveNoAiParserSwitch(t *testing.T) {
+	const (
+		// switchParameter 是已移除的開關參數名稱。
+		switchParameter = "EnableAiParser"
+		// switchCondition 是已移除的開關條件名稱。
+		switchCondition = "AiParserEnabled"
+	)
+	views := []*environmentView{
+		loadAPIGateway(t, apiGatewayStackTest, nil),
+		loadAPIGateway(t, apiGatewayStackProd, nil),
+	}
+	for _, view := range views {
+		t.Run(view.Name, func(t *testing.T) {
+			if _, declared := view.Template.Parameters[switchParameter]; declared {
+				t.Errorf("%s：模板不應該宣告參數 %s", view.Name, switchParameter)
+			}
+			if _, declared := view.Template.Conditions[switchCondition]; declared {
+				t.Errorf("%s：模板不應該宣告條件 %s", view.Name, switchCondition)
+			}
+			if _, given := view.Given[switchParameter]; given {
+				t.Errorf("%s 的參數檔不應該含有 %s", view.Name, switchParameter)
+			}
+			for _, text := range collectStrings(view.Template.Document) {
+				if strings.Contains(text, switchParameter) || strings.Contains(text, switchCondition) {
+					t.Errorf("%s：模板仍然引用已移除的開關 (出現在 %q)", view.Name, text)
+				}
+			}
+		})
+	}
+}
+
+// spectra-scenario: infrastructure-environments / Keep account identifiers out of the templates
+//
+// TestPlatformFilesHaveNoAccountIdentifiers 確認 API Gateway 模板與它的兩個參數檔 (測試與正式) 沒有任何 12 位數字：
+// 不寫死帳號 ID，也不含帳號 ID 的 ARN，帳號一律用 ${AWS::AccountId} 取得。
+// 這個檢查是 infra/contract/shared 的 TestSharedFilesHaveNoAccountIdentifiers 拆出來的一半，兩邊各自涵蓋自己的模板與參數檔。
+func TestPlatformFilesHaveNoAccountIdentifiers(t *testing.T) {
+	// 模板與它的兩個參數檔都必須存在，也必須乾淨：
+	// 檔案不存在時 requireNoAccountIdentifiers 會讓測試失敗，不會略過。
+	for _, path := range []string{
+		APIGatewayTemplate,
+		parameterFilePath(apiGatewayStackTest),
+		parameterFilePath(apiGatewayStackProd),
+	} {
+		t.Run(path, func(t *testing.T) {
+			requireNoAccountIdentifiers(t, path)
 		})
 	}
 }

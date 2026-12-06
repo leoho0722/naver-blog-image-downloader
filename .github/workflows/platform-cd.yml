@@ -1,0 +1,120 @@
+name: Platform CD
+
+# 平台發版線的正式部署：Platform CI 在 main 通過後，以 CloudFormation 更新正式的 prod-api-gateway stack（共用的 API Gateway），
+# 更新成功才建立 tag 與 Release。平台有自己的版號檔（infra/platform/VERSION）與 tag（platform-v<版號>），
+# 和 Backend CD、Backend Go CD 各自獨立：只改平台不必 bump Python 或 Go 的版號，只改 Python 或 Go 也不會重新部署平台。
+#
+# 這個檔案只剩觸發條件、來源條件與呼叫：驗證、部署與發版的步驟都在可重複使用的 workflow
+# deploy-backend-component.yml（Backend CD、Backend Go CD 也呼叫它），這裡只傳入平台的設定。
+# 保護措施（版號必須等於 main 宣告的版號、deploy job 不執行該 commit 的程式、
+# 每個 job 確認 commit 位於 origin/main 等）都在 deploy-backend-component.yml，說明也在那裡。
+#
+# 和 Backend Go CD 的差異：
+# - 沒有映像：不傳 dockerfile_path、build_context、ecr_repository 三個輸入，所以不建置、不載入、不推送任何映像，
+#   只用 API Gateway 的模板與正式參數檔更新 stack；deploy-backend-component.yml 的映像步驟在沒有映像時都會略過。
+# - 只更新一個 stack：prod-api-gateway。Python 與 Go 兩個函式的 stack 不在這裡更新，各由自己的發版線負責。
+# - 版號已經發布時是「略過」而不是「失敗」：Platform CI 的觸發路徑涵蓋平台模板與版號檔（infra/platform）、兩個 API Gateway 參數檔，
+#   只改它們卻沒有 bump 版號的合併會讓這個 workflow 跑起來，這時不部署，只輸出 notice，
+#   逐一說明自上一個 platform-v tag 以來，平台模板資料夾（infra/platform）與正式參數檔各自有沒有尚未部署的變更。
+#
+# 部署順序：函式的 stack 與這裡的 API Gateway stack 可以同時更新，先後不定，不再有自動保證的順序。
+# 換映像不會改變函式的 ARN，匯入的 export 名稱由兩邊各自的測試固定；新增 export 時順序錯了，CloudFormation 會直接失敗，不會改到現有資源。
+# 但是對既有函式新增路由、改整合屬性或 CORS 標頭時，路由可能比程式先上線。
+# 規則：需要程式配合的路由或整合變更，先合併並發布提供方（bump 後端版號），確認部署成功後，再以另一個 PR bump 平台版號。
+# 詳見 infra/README.md 的「部署順序」。
+#
+# 呼叫的 job 要符合四個來源條件：Platform CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
+on:
+  workflow_run:
+    workflows: [Platform CI]
+    branches: [main]
+    types: [completed]
+
+# workflow 層級不授予任何權限，由呼叫的 job 只宣告需要的權限
+permissions: {}
+
+# 以整個 run 為單位序列化，不取消進行中的部署（取消到一半的 CloudFormation 更新風險比等待更高）。
+# 只有「合格的 run」才放進共用的 group platform-cd。合格條件和下面呼叫 job 的 if（以及 deploy-backend-component.yml 裡三個 job 的 if）完全相同：
+# Platform CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
+# 不合格的 run（例如 fork 從自己的 main 分支發的 PR、手動觸發的 Platform CI、main 上失敗的 Platform CI）也會觸發這個 workflow，
+# 但呼叫的 job 會被略過、什麼都不做；而 concurrency 在 job 的 if 判斷之前就生效，
+# 如果它們也進入 platform-cd，就會取代正在等待的合法部署，外部人士只要開 fork PR 就能反覆取消正式部署。
+# 所以不合格的 run 改以 run_id 各自放進獨立的 group（platform-cd-skipped-<run_id>），不會和任何 run 互相取代。
+# 修改合格條件時，這裡、呼叫 job 的 if 與 deploy-backend-component.yml 三個 job 的 if 必須一起改。
+# group 的名稱和 Backend CD 的 backend-cd、Backend Go CD 的 backend-go-cd 都不同：三條發版線各自序列化，互不等待。
+# 同一個 group 同時只有一個執行中與一個等待中的 run：較新的等待 run 會取代較舊的等待 run。
+# run 的排隊順序取決於 Platform CI 跑完的先後，不是 commit 的先後，所以被取代或排在後面的 run，部署的不一定是較新的 commit。
+# 因此要部署時 (版號的 tag 還不存在)，build 與 deploy 都會比對「這次要部署的版號」和「main 目前宣告的版號」：
+# 不是 main 目前宣告的版號就失敗，不會把正式環境換回較舊的版本。tag 已存在時直接略過，不部署，所以不比對。
+# 副作用：如果 main 目前宣告的版號對應的 run 剛好被取代而取消，沒有任何 run 會部署它，要到 Actions 頁面重跑那個 run。
+# concurrency 只能放在這裡：deploy-backend-component.yml 不設 concurrency，避免兩邊的 group 互相卡死。
+concurrency:
+  group: >-
+    ${{
+    (github.event.workflow_run.conclusion == 'success' &&
+    github.event.workflow_run.event == 'push' &&
+    github.event.workflow_run.head_repository.full_name == github.repository &&
+    github.event.workflow_run.head_branch == 'main')
+    && 'platform-cd'
+    || format('platform-cd-skipped-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  # 呼叫可重複使用的部署 workflow：驗證輸入、更新正式的 prod-api-gateway stack、建立 tag 與 Release（沒有映像，不建置也不推送）
+  platform:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
+    # 授予被呼叫的 workflow 各 job 需要的最大權限：
+    # contents: write 給 release（推送 tag、建立 Release），id-token: write 給 deploy（申請 OIDC token）。
+    # 被呼叫的 workflow 只能維持或縮小這裡的權限，build 只會得到 contents: read。
+    permissions:
+      contents: write
+      id-token: write
+    uses: ./.github/workflows/deploy-backend-component.yml
+    with:
+      # 元件名稱，Release 標題是「Platform v<版號>」
+      component_name: Platform
+      # 平台的版號放在純文字的 VERSION 檔，第一行就是版號，和 Go 的 VERSION 相同
+      version_file: infra/platform/VERSION
+      # 以純文字的方式讀取版號檔（讀第一行）
+      version_format: plain-text
+      # tag 是 platform-v<版號>。這個前綴和 backend-v、backend-go-v、web-v 互不為開頭，找「上一個 tag」時不會混到其他發版線的 tag
+      tag_prefix: platform-v
+      # 沒有映像：dockerfile_path、build_context、ecr_repository 三個輸入一個都不傳（三個都填或都不填，平台一個都不填）
+      # 區域不是機密。AWS_REGION 目前只是 production environment 的變數，呼叫的 job 沒有 environment、讀不到它，
+      # 所以直接寫出，值與那個變數相同。
+      # 區域沒有單一來源：backend-cd.yml 與 backend-go-cd.yml 也各寫了一份，三份必須相同，
+      # 由 infra/contract/workflows 的 TestBackendCDCallersPassSameRegion 檢查，改區域時三個檔案一起改
+      aws_region: ap-northeast-1
+      # 只更新一個正式 stack：prod-api-gateway，以 API Gateway 模板與它的正式參數檔部署。
+      # API Gateway 不接收映像，映像參數欄位留空，行尾保留最後一個 |。
+      # 參數檔沒有列出的參數，aws cloudformation deploy 會沿用 stack 上的現值
+      stacks: |
+        prod-api-gateway|infra/platform/api-gateway.yaml|infra/params/prod-api-gateway.json|
+      # 平台版本涵蓋的路徑：平台模板資料夾（含版號檔），以及 API Gateway 的正式與測試參數檔
+      release_notes_paths: |
+        infra/platform
+        infra/params/prod-api-gateway.json
+        infra/params/test-api-gateway.json
+      # 版號對應的 tag 已存在時略過（不是失敗）：只改模板或正式參數檔、沒有 bump 版號的合併不會被擋下，也不會部署
+      on_tag_exists: skip
+      # 略過時，notice 會逐一註明自該 tag 以來這兩個路徑各自有沒有變更（Platform CD 實際部署的內容：平台模板資料夾與正式參數檔），
+      # 有變更代表要 bump 版號才會部署。刻意不列 release_notes_paths 裡的測試環境參數檔，因為它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它
+      skip_notice_paths: |
+        infra/platform
+        infra/params/prod-api-gateway.json
+    # secret 以指名的方式傳入五個，不使用 inherit：帳號 ID（AWS_ACCOUNT_ID）與 release 撰寫 Release Notes 用的四個金鑰
+    # （LKAI_*：三個 API 金鑰與 Codex 的 access token），
+    # 每個都是同名的運算式。依 GitHub 文件（Reuse workflows 的 environment secret 一節），呼叫端仍須傳入 secret，
+    # 即使 AWS_ACCOUNT_ID 只存在 production environment 也要指名傳入；被呼叫的 workflow 裡宣告 environment: production 的 deploy job，
+    # 會拿到該 environment 的值（並檢查它是 12 位數字）。呼叫端沒有傳入時，secret 會解析為空字串而不是錯誤，
+    # 所以被呼叫的 workflow 把 AWS_ACCOUNT_ID 宣告為 required: true。
+    secrets:
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+      LKAI_ANTHROPIC_API_KEY: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
+      LKAI_OPENAI_API_KEY: ${{ secrets.LKAI_OPENAI_API_KEY }}
+      LKAI_GEMINI_API_KEY: ${{ secrets.LKAI_GEMINI_API_KEY }}
+      LKAI_CODEX_ACCESS_TOKEN: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}

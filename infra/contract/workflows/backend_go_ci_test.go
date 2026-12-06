@@ -49,13 +49,13 @@ const (
 // Go 一致性測試會讀取的兩份共用模板，以及 infra/contract 與 workflow 本身。
 // 正式參數檔 infra/params/prod-ai-parser.json 也要觸發：Backend Go CD 接在這個 workflow 之後，它的變更要先經過 Go 的一致性檢查，
 // 也要讓 Backend Go CD 跑起來，才能在版號沒有 bump 時輸出「Go 程式、模板或正式參數檔有變更」的略過說明。
-// 兩份共用模板被納入的原因：photo-resources.yaml 含圖片主機清單，api-gateway.yaml 含 AI 路由 (POST /api/photos/agent) 與
+// 兩份共用模板被納入的原因：photo-resources.yaml 含圖片主機清單，infra/platform/api-gateway.yaml 含 AI 路由 (POST /api/photos/agent) 與
 // 呼叫 Go 函式的權限路徑，apps/backend-go/infra_contract_test.go 會逐字比對它們與 Go 常數，模板變動時要重跑，避免兩邊悄悄對不上。
 var backendGoCIExpectedPaths = []string{
 	"apps/backend-go/**",
 	"apps/backend/tests/fixtures/**",
 	"infra/ai-parser.yaml",
-	"infra/api-gateway.yaml",
+	"infra/platform/api-gateway.yaml",
 	"infra/photo-resources.yaml",
 	"infra/params/test-ai-parser.json",
 	"infra/params/prod-ai-parser.json",

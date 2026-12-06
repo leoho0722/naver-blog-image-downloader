@@ -307,7 +307,7 @@ jobs:
         run: |
           aws cloudformation deploy \
             --stack-name test-api-gateway \
-            --template-file infra/api-gateway.yaml \
+            --template-file infra/platform/api-gateway.yaml \
             --parameter-overrides file://infra/params/test-api-gateway.json \
             --capabilities CAPABILITY_NAMED_IAM \
             --role-arn "$EXECUTION_ROLE_ARN" \

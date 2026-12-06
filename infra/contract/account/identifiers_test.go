@@ -29,8 +29,14 @@ func findAccountIdentifiers(line string) []string {
 	return problems
 }
 
-// scannedFiles 列出目前要掃描的檔案：infra 底下所有的 .yaml 與 .yml 模板，以及 infra/params 底下所有的 .json 參數檔。
+// platformTemplateSample 是平台發版線目錄 infra/platform 底下的一份模板 (API Gateway)，
+// 帳號識別值的掃描用它確認掃描範圍有涵蓋 infra/platform 子目錄。
+const platformTemplateSample = "infra/platform/api-gateway.yaml"
+
+// scannedFiles 列出目前要掃描的檔案：infra 根目錄與平台發版線目錄 infra/platform 底下所有的 .yaml 與 .yml 模板，
+// 以及 infra/params 底下所有的 .json 參數檔。
 // 用檔案清單而不是寫死四份模板，所以任務還沒全部完成時也能掃描當下存在的檔案，之後新增的模板與參數檔會自動納入。
+// 不用遞迴掃描整個 infra：infra/contract/testdata 放的是檢查工具自己的測試樣本，不是部署用的模板。
 func scannedFiles(t *testing.T) []string {
 	t.Helper()
 	root, err := contract.RepoRoot()
@@ -38,7 +44,7 @@ func scannedFiles(t *testing.T) []string {
 		t.Fatalf("找不到 repo 根目錄：%v", err)
 	}
 	var files []string
-	for _, pattern := range []string{"infra/*.yaml", "infra/*.yml", "infra/params/*.json"} {
+	for _, pattern := range []string{"infra/*.yaml", "infra/*.yml", "infra/platform/*.yaml", "infra/platform/*.yml", "infra/params/*.json"} {
 		matches, err := filepath.Glob(filepath.Join(root, filepath.FromSlash(pattern)))
 		if err != nil {
 			t.Fatalf("列出檔案 %s 失敗：%v", pattern, err)
@@ -73,6 +79,14 @@ func TestNoAccountIdentifiersInTemplatesAndParameterFiles(t *testing.T) {
 		if !slices.Contains(files, required) {
 			t.Errorf("掃描清單沒有包含 %s，這項檢查沒有涵蓋到帳戶基礎模板與參數檔", required)
 		}
+	}
+	// 平台發版線的模板放在 infra/platform 子目錄，確認掃描範圍沒有漏掉它
+	platformTemplatePath, err := contract.RepoPath(platformTemplateSample)
+	if err != nil {
+		t.Fatalf("找不到平台模板的路徑：%v", err)
+	}
+	if !slices.Contains(files, platformTemplatePath) {
+		t.Errorf("掃描清單沒有包含 %s，這項檢查沒有涵蓋到 infra/platform 底下的平台模板", platformTemplateSample)
 	}
 
 	for _, file := range files {
