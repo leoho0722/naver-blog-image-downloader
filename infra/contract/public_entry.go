@@ -27,6 +27,7 @@ type PublicEntryFinding struct {
 //   - 化簡失敗 (不支援的內建函式)。
 //   - 化簡後不是文字也不是文字清單，例如寫成 Fn::ImportValue：實際的值由另一個 stack 決定，這份模板看不到，不能當成沒有公開入口。
 //   - 化簡後的文字還留著沒有值的參數的 ${名稱} (參數檔沒有給值，模板的預設值不算數)：部署更新既有 stack 時會沿用 stack 現有的值，預設值不能代表實際值，測試無從得知實際是什麼，不能當成沒有公開入口。
+//   - 化簡後的文字含有 CloudFormation 動態參照 {{resolve:…}}：部署時才會換成參數儲存區或 Secrets Manager 的值，這份模板看不到實際的值，不能當成沒有公開入口。
 func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
 	if node == nil {
 		return nil, nil
@@ -66,8 +67,12 @@ func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
 	if !isText {
 		return nil, fmt.Errorf("第 %d 行的值化簡後不是文字 (例如由 Fn::ImportValue 從其他 stack 取得)，無法確認是不是公開入口", node.Line)
 	}
+	// 文字裡含有 CloudFormation 動態參照 {{resolve:…}}：部署時才會換成參數儲存區或 Secrets Manager 的值，這份模板看不到實際的值，無法確認是不是公開入口，所以回報錯誤，並指出行號。
 	// 文字裡還留著沒有值的參數的 ${名稱} (參數檔沒有給值)：部署更新既有 stack 時這個參數會沿用現有的值，模板預設值不能代表實際值，無法確認是不是公開入口，所以回報錯誤，並指出行號與參數名稱。
 	for _, value := range values {
+		if containsDynamicReference(value) {
+			return nil, fmt.Errorf("第 %d 行的值含有 CloudFormation 動態參照 ({{resolve:…}})，部署時才會換成參數儲存區或 Secrets Manager 的值，無法確認是不是公開入口", node.Line)
+		}
 		if name, found := findParameterWithoutValue(view, value); found {
 			return nil, fmt.Errorf("第 %d 行的值用到參數 %s，參數檔沒有給值，更新既有 stack 時會沿用現有的值，模板預設值不能代表實際值，請在參數檔明確給值，無法確認是不是公開入口", node.Line, name)
 		}
@@ -93,11 +98,17 @@ func findParameterWithoutValue(view *EnvironmentView, text string) (string, bool
 	return "", false
 }
 
+// containsDynamicReference 回報文字裡是否含有 CloudFormation 動態參照 {{resolve:…}}，例如 {{resolve:ssm:…}} 或 {{resolve:secretsmanager:…}}。
+// 只比對開頭的 {{resolve: 就夠了，不解析參照的內容：不論內容是什麼，部署時都會換成別的值，從模板本身無法確認，所以不需要知道它指向哪裡。
+func containsDynamicReference(text string) bool {
+	return strings.Contains(text, "{{resolve:")
+}
+
 // propertyLiterals 收集資源的某個屬性 (例如 Principal、RouteKey) 可能出現的全部字面值，做法見 literalValues。
 // view 必須是只用參數檔值的檢視 (見 FindPublicEntryPoints)，這樣只有預設值的參數才會保留 ${名稱} 並被回報。
 // 資源沒有 Properties 或沒有這個屬性時回傳空的結果 (確定沒有)；
 // Properties 不是一般的 mapping (例如整段包在內建函式裡)、屬性的值化簡後不是文字 (例如寫成 Fn::ImportValue)，
-// 或化簡後的文字還留著沒有值的參數的 ${名稱} 時，回傳錯誤，因為這樣就無法確認裡面有沒有公開入口；錯誤訊息會附上資源名稱與屬性名稱。
+// 或化簡後的文字還留著沒有值的參數的 ${名稱}、或含有 CloudFormation 動態參照 {{resolve:…}} 時，回傳錯誤，因為這樣就無法確認裡面有沒有公開入口；錯誤訊息會附上資源名稱與屬性名稱。
 func propertyLiterals(view *EnvironmentView, logicalID string, resource Resource, property string) ([]string, error) {
 	if resource.Properties == nil {
 		return nil, nil
@@ -130,6 +141,8 @@ func propertyLiterals(view *EnvironmentView, logicalID string, resource Resource
 // 這時候無法確認有沒有公開入口，不會當成沒有公開入口而通過。
 // Principal 或 RouteKey 化簡後的文字還留著沒有值的參數的 ${名稱} (參數檔沒有給值，模板的預設值不算數) 時，同樣回傳錯誤，錯誤訊息會指出行號與參數名稱：
 // 部署時會沿用 stack 現有的值，無法確認它是不是 * 或 ANY 開頭的路由。虛擬參數 (${AWS::AccountId} 等)、資源的 Ref 與 Fn::GetAtt 不受影響。
+// Principal 或 RouteKey 化簡後的文字含有 CloudFormation 動態參照 {{resolve:…}} 時，同樣回傳錯誤，錯誤訊息會指出行號：
+// 部署時才會換成參數儲存區或 Secrets Manager 的值，從模板本身無法確認它是不是 * 或 ANY 開頭的路由。
 func FindPublicEntryPoints(view *EnvironmentView, resources map[string]Resource) ([]PublicEntryFinding, error) {
 	// givenOnly 是 view 的複本，只把 Effective 換成 Given (參數檔給的值，加上呼叫端額外指定的值)，專門用來化簡 Principal 與 RouteKey。
 	// 這樣只有模板預設值的參數在這裡沒有值，化簡後會保留 ${名稱}，交給 findParameterWithoutValue 回報錯誤。

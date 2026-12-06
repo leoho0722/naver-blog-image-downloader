@@ -143,7 +143,7 @@ func TestPublicEntryDetectorFindsKnownPatterns(t *testing.T) {
 }
 
 // publicEntryUnresolvedHeader 是「無法確認」自我檢查用模板的開頭 (資源段落接在它後面，縮排兩格)：
-// 一個永遠不成立的條件 DormantEnabled，讓 Fn::If 可以一個分支寫文字、另一個分支寫 Fn::ImportValue。
+// 一個永遠不成立的條件 DormantEnabled，讓 Fn::If 可以一個分支寫文字、另一個分支寫 Fn::ImportValue 或動態參照。
 const publicEntryUnresolvedHeader = `AWSTemplateFormatVersion: "2010-09-09"
 Conditions:
   DormantEnabled: !Equals ["yes", "no"]
@@ -472,5 +472,97 @@ func TestPublicEntryDetectorJudgesParametersWithValue(t *testing.T) {
 				t.Errorf("公開入口不符：\n實際：%s\n預期：%s", DescribeValue(got), DescribeValue(tc.wantFindings))
 			}
 		})
+	}
+}
+
+// TestPublicEntryDetectorRejectsDynamicReferences 確認 Principal 或 RouteKey 化簡後含有 CloudFormation 動態參照 {{resolve:…}} 時回報錯誤：
+// 動態參照部署時才會換成參數儲存區或 Secrets Manager 的值，從模板本身無法確認是不是公開入口，所以不能當成沒有公開入口而通過；
+// 寫在 Fn::If 目前沒被選中的分支也一樣。錯誤訊息要指出是哪個資源的哪個屬性、第幾行，並說明原因。
+// 最後確認一般文字 (Principal 是服務名稱、RouteKey 是 POST 路由) 照常判斷，不回報錯誤，也不是公開入口。
+func TestPublicEntryDetectorRejectsDynamicReferences(t *testing.T) {
+	cases := []struct {
+		// name 是這個樣本的說明，也是子測試的名稱。
+		name string
+		// resources 是接在 publicEntryUnresolvedHeader 後面的資源段落。
+		resources string
+		// valueLine 是樣本文字裡含有動態參照那一行的內容，用來算出預期的行號。
+		valueLine string
+		// wantLogicalID 是預期錯誤訊息要指出的資源邏輯名稱。
+		wantLogicalID string
+		// wantProperty 是預期錯誤訊息要指出的屬性名稱。
+		wantProperty string
+	}{
+		{
+			name: "Principal 寫成 {{resolve:ssm:…}} 動態參照",
+			resources: `  DynamicPrincipalPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: '{{resolve:ssm:/example/principal}}'
+`,
+			valueLine:     "Principal: '{{resolve:ssm:/example/principal}}'",
+			wantLogicalID: "DynamicPrincipalPermission",
+			wantProperty:  "Principal",
+		},
+		{
+			name: "RouteKey 寫成含 {{resolve:ssm:…}} 動態參照的 Fn::Sub",
+			resources: `  DynamicRouteKeyRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: !Sub 'ANY /{{resolve:ssm:/example/path}}'
+`,
+			valueLine:     "RouteKey: !Sub 'ANY /{{resolve:ssm:/example/path}}'",
+			wantLogicalID: "DynamicRouteKeyRoute",
+			wantProperty:  "RouteKey",
+		},
+		{
+			name: "Principal 的 Fn::If 其中一個分支 (條件成立時選中的那邊，目前沒被選中) 含有動態參照",
+			resources: `  DynamicIfPrincipalPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !If [DormantEnabled, '{{resolve:ssm:/example/principal}}', apigateway.amazonaws.com]
+`,
+			valueLine:     "Principal: !If [DormantEnabled, '{{resolve:ssm:/example/principal}}', apigateway.amazonaws.com]",
+			wantLogicalID: "DynamicIfPrincipalPermission",
+			wantProperty:  "Principal",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text := publicEntryUnresolvedHeader + tc.resources
+			view := newPublicEntryView(t, text)
+			findings, err := FindPublicEntryPoints(view, view.Template.Resources)
+			wantLine := lineNumberOf(t, text, tc.valueLine)
+			requireErrorContains(t, err, "資源 "+tc.wantLogicalID+" 的 "+tc.wantProperty, fmt.Sprintf("第 %d 行", wantLine), "{{resolve:", "部署時才會換成參數儲存區或 Secrets Manager 的值", "無法確認是不是公開入口")
+			if len(findings) != 0 {
+				t.Errorf("無法確認時不該同時回傳公開入口清單，實際是：%s", DescribeValue(findings))
+			}
+		})
+	}
+
+	// 一般文字照常判斷：沒有 {{resolve:，不回報錯誤，也不是公開入口。
+	plainText := publicEntryUnresolvedHeader + `  PlainPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: apigateway.amazonaws.com
+  PlainRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: POST /something
+`
+	view := newPublicEntryView(t, plainText)
+	findings, err := FindPublicEntryPoints(view, view.Template.Resources)
+	if err != nil {
+		t.Fatalf("一般文字不該回報動態參照的錯誤：%v", err)
+	}
+	if len(findings) != 0 {
+		t.Errorf("一般文字不是公開入口，不該有任何發現，實際是：%s", DescribeValue(findings))
 	}
 }

@@ -226,6 +226,7 @@ func TestInfraCICheckoutsDoNotPersistCredentials(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Leave the Python production stacks untouched by AI parser template changes
 // TestInfraCICfnLintCoversAllTemplates 確認 Infra CI 用鎖定版本的 cfn-lint，在 repo 根目錄檢查 infra/*.yaml 與 infra/platform/*.yaml，
 // 所以 AI 解析器模板的變更也會被檢查；這個檢查只讀檔案、不會部署任何東西，Python 正式 stack 不受影響。
+// 執行 cfn-lint 的步驟實際的工作目錄必須是 repo 根目錄：以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)。
 func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	lintJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "cfn-lint")
@@ -256,9 +257,8 @@ func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 	if installStep.Index >= lintStep.Index {
 		t.Errorf("必須先安裝 cfn-lint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, lintStep.Index+1)
 	}
-	if lintStep.WorkingDirectory != "" {
-		t.Errorf("cfn-lint 必須在 repo 根目錄執行 (infra/*.yaml 以根目錄起算)，實際的 working-directory 是 %q", lintStep.WorkingDirectory)
-	}
+	// 以實際生效的工作目錄判斷 (空字串是 repo 根目錄)：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
+	requireStepWorkingDirectory(t, workflow, job.Name, lintStep, "cfn-lint (infra/*.yaml 以 repo 根目錄起算)", "")
 
 	lintCommands := findCommands(lintStep.Run, "cfn-lint")
 	if len(lintCommands) != 1 {
@@ -364,7 +364,7 @@ func TestCfnLintVersionMatchesAcrossCIs(t *testing.T) {
 }
 
 // TestInfraCIActionlintJob 確認 actionlint 以鎖定版本的 go install 安裝，安裝在執行之前，安裝位置也寫進了 $GITHUB_PATH，
-// 而且執行時在 repo 根目錄檢查 workflow 檔 (不指定其他資料夾)。
+// 而且執行時在 repo 根目錄檢查 workflow 檔 (不指定其他資料夾；以實際生效的工作目錄判斷，見 workflowStepWorkingDirectory)。
 func TestInfraCIActionlintJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	lintJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "actionlint")
@@ -401,9 +401,8 @@ func TestInfraCIActionlintJob(t *testing.T) {
 	if installStep.Index >= runStep.Index {
 		t.Errorf("必須先安裝 actionlint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, runStep.Index+1)
 	}
-	if runStep.WorkingDirectory != "" {
-		t.Errorf("actionlint 必須在 repo 根目錄執行，才會檢查到 .github/workflows/，實際的 working-directory 是 %q", runStep.WorkingDirectory)
-	}
+	// 以實際生效的工作目錄判斷 (空字串是 repo 根目錄)：步驟沒寫時會繼承 job 或 workflow 層級的預設
+	requireStepWorkingDirectory(t, workflow, job.Name, runStep, "actionlint (要在 repo 根目錄才會檢查到 .github/workflows/)", "")
 	if runCommands := findCommands(runStep.Run, "actionlint"); len(runCommands) != 1 {
 		t.Errorf("actionlint 步驟必須剛好執行一次，實際有 %d 次", len(runCommands))
 	}
@@ -420,8 +419,10 @@ func TestInfraCIActionlintJob(t *testing.T) {
 }
 
 // TestInfraCIContractTestsJob 確認 Infra CI 在 infra/contract 以 -race 並停用測試結果快取執行 go test：整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，
-// 指令逐字等於 go test -race -count=1 ./... (整個模組，包含根套件與 shared、aiparser、account、platform、workflows 所有子套件；
-// 不能少掉 -count=1，也不能多加其他選項，共用的比對規則見 goTestCommandProblem)，
+// 指令與步驟的 run 都逐字等於 go test -race -count=1 ./... (整個模組，包含根套件與 shared、aiparser、account、platform、workflows 所有子套件；
+// 不能少掉 -count=1，也不能多加其他選項；run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，
+// 不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，
+// 它所在步驟實際的工作目錄是 infra/contract (以實際生效的值判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
 // Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前。
 func TestInfraCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
@@ -448,18 +449,18 @@ func TestInfraCIContractTestsJob(t *testing.T) {
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}
-	if goTest.Step.WorkingDirectory != infraCIContractDirectory {
-		t.Errorf("go test 必須在 %s 目錄執行，實際是 %q", infraCIContractDirectory, goTest.Step.WorkingDirectory)
-	}
-	// 指令必須逐字等於 go test -race -count=1 ./...：
+	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
+	requireStepWorkingDirectory(t, workflow, job.Name, goTest.Step, "go test", infraCIContractDirectory)
+	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 ./...：
 	// 套件必須剛好是 ./...，逐一列出套件 (例如 . ./account ./workflows) 會在新增或漏列子套件時，讓部分子套件沒有任何 CI 重跑；
 	// 少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
-	// 多加 -run、-short 等選項也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
-	requireExactGoTestCommand(t, goTest.Command, infraCIContractPackages...)
+	// 多加 -run、-short 等選項也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
+	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果
+	requireExactGoTestStep(t, goTest, infraCIContractPackages...)
 }
 
 // TestInfraCIContractFormatAndVet 確認 Infra CI 執行 go test 的 job 也在 infra/contract 檢查格式與靜態寫法：
-// gofmt -l . 有輸出就失敗 (列出檔案後 exit 1)，go vet ./... 檢查整個模組，兩者都在安裝 Go 之後執行。
+// gofmt -l . 有輸出就失敗 (列出檔案後 exit 1)，go vet ./... 檢查整個模組，兩者都在安裝 Go 之後執行，實際的工作目錄都是 infra/contract (以實際生效的值判斷，見 workflowStepWorkingDirectory)。
 // 沒有這兩項，根套件與各子套件的格式問題與可疑寫法不會被任何 CI 發現。
 func TestInfraCIContractFormatAndVet(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
@@ -486,9 +487,8 @@ func TestInfraCIContractFormatAndVet(t *testing.T) {
 	if setupGo.Index >= gofmtStep.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 gofmt (第 %d 個步驟)", setupGo.Index+1, gofmtStep.Index+1)
 	}
-	if gofmtStep.WorkingDirectory != infraCIContractDirectory {
-		t.Errorf("gofmt 必須在 %s 目錄執行，實際是 %q", infraCIContractDirectory, gofmtStep.WorkingDirectory)
-	}
+	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設
+	requireStepWorkingDirectory(t, workflow, job.Name, gofmtStep, "gofmt", infraCIContractDirectory)
 	emptyChecks := findCommands(gofmtStep.Run, "[", "-n", "$unformatted", "]")
 	if len(emptyChecks) != 1 {
 		t.Errorf("gofmt 步驟必須剛好以 [ -n \"$unformatted\" ] 判斷有沒有未格式化的檔案，實際有 %d 個這樣的判斷", len(emptyChecks))
@@ -514,9 +514,8 @@ func TestInfraCIContractFormatAndVet(t *testing.T) {
 	if setupGo.Index >= vetStep.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go vet (第 %d 個步驟)", setupGo.Index+1, vetStep.Index+1)
 	}
-	if vetStep.WorkingDirectory != infraCIContractDirectory {
-		t.Errorf("go vet 必須在 %s 目錄執行，實際是 %q", infraCIContractDirectory, vetStep.WorkingDirectory)
-	}
+	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設
+	requireStepWorkingDirectory(t, workflow, job.Name, vetStep, "go vet", infraCIContractDirectory)
 	vetCommands := findCommands(vetStep.Run, "go", "vet")
 	if len(vetCommands) != 1 || !slices.Equal(vetCommands[0], []string{"go", "vet", "./..."}) {
 		t.Errorf("go vet 必須剛好執行一次 go vet ./... (涵蓋整個模組)，實際是 %q", vetCommands)

@@ -2583,6 +2583,10 @@ func shellBlockFails(lines []string) bool {
 //   - 格式檢查 (dockerfile_path、build_context 的路徑格式，ecr_repository 的名稱格式) 與檔案存在檢查 (Dockerfile 是檔案、建置目錄是目錄)
 //     只在三個都填時 (IMAGE_INPUT_COUNT -eq 3) 執行，而且都在這個 if 區塊裡，沒有映像時不會對空字串誤判失敗；
 //   - 其他輸入 (版號檔、區域、tag 前綴、Release Notes 路徑等) 的檢查不受影響，不論有沒有映像都執行。
+//
+// 這個測試讀的是腳本的文字，只能確認結構 (有 for 迴圈、有 IMAGE_INPUT_COUNT=0、有 -n 判斷、判斷與檢查的先後順序)，看不出「判斷成立時真的有累加」：
+// 累加那一行被改成不做事時，這裡的檢查仍然全部通過。實際執行腳本、確認八種填寫組合的結果的測試是 TestDeployComponentValidateInputsRunsAllOrNoImageInputs
+// (image_inputs_behavior_test.go，unix 專用)，兩個測試互補，這個文字檢查保留，在沒有 bash 的環境仍然守住結構。
 func TestDeployComponentWorkflowRequiresAllOrNoImageInputs(t *testing.T) {
 	_, steps := loadBackendCD(t)
 	validate := mustStepByName(t, steps["build"], "build", "Validate inputs")

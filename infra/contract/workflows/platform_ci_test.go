@@ -224,7 +224,10 @@ func TestPlatformCICheckoutsDropCredentials(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
 // TestPlatformCITemplateLintJob 確認剛好一個 job (template-lint) 以鎖定版本的 cfn-lint 檢查平台模板：
 // 先安裝 Python，再 pip install cfn-lint==X.Y.Z (版本符合 cfnLintPin)，然後在 repo 根目錄執行 cfn-lint infra/platform/*.yaml，參數剛好是這一組；
-// job 不能設定 defaults，否則預設的工作目錄會改變 cfn-lint 的起點。
+// 執行 cfn-lint 的步驟，run 去掉前後空白、把反斜線續行接回一行之後必須逐字等於 cfn-lint infra/platform/*.yaml
+// (不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，否則檢查沒有真的執行、或沒有決定步驟的結果，CI 仍然顯示成功，Platform CD 照樣部署；共用的比對規則見 exactRunProblem)；
+// 步驟實際的工作目錄必須是 repo 根目錄：以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
+// 所以只在 workflow 層級設了預設目錄也會被抓到；job 另外不能設定 defaults。
 func TestPlatformCITemplateLintJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, platformCIFile)
 	names, steps := platformCIJobSteps(t, workflow)
@@ -268,12 +271,13 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 	}
 	// 模板檢查是 Platform CD 部署前的關卡：job 與執行 cfn-lint 的步驟都必須無條件執行，不能被 if 略過、被 continue-on-error 放行，job 也不能有 needs
 	requireUnconditionalChecks(t, platformCITemplateLintJob, job, lintStep)
+	// run 必須只有那一個 cfn-lint 指令：只看抽出來的指令與參數，看不到前面的 exit 0、後面的 || true 這類 shell 控制流程
+	requireExactRun(t, lintStep, "cfn-lint "+platformCICfnLintPattern)
 	if installStep.Index >= lintStep.Index {
 		t.Errorf("必須先安裝 cfn-lint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, lintStep.Index+1)
 	}
-	if lintStep.WorkingDirectory != "" {
-		t.Errorf("cfn-lint 必須在 repo 根目錄執行 (infra/platform/*.yaml 以根目錄起算)，實際的 working-directory 是 %q", lintStep.WorkingDirectory)
-	}
+	// 以實際生效的工作目錄判斷 (空字串是 repo 根目錄)：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
+	requireStepWorkingDirectory(t, workflow, platformCITemplateLintJob, lintStep, "cfn-lint (infra/platform/*.yaml 以 repo 根目錄起算)", "")
 
 	lintCommands := findCommands(lintStep.Run, "cfn-lint")
 	if len(lintCommands) != 1 {
@@ -287,9 +291,11 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
 // TestPlatformCIContractTestsJob 確認剛好一個 job (contract-tests) 在 infra/contract 以 -race 並停用測試結果快取執行 go test，只測根套件 (.) 與 ./platform：
 // 安裝 Go 在測試之前；Go 版本取自 infra/contract/go.mod，快取依據是 infra/contract/go.sum；
-// 整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，它所在步驟的工作目錄是 infra/contract，
-// 而且逐字等於 go test -race -count=1 . ./platform
-// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；共用的比對規則見 goTestCommandProblem)。
+// 整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，它所在步驟實際的工作目錄是 infra/contract
+// (以實際生效的值判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
+// 而且指令與步驟的 run 都逐字等於 go test -race -count=1 . ./platform
+// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；
+// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)。
 func TestPlatformCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, platformCIFile)
 	names, steps := platformCIJobSteps(t, workflow)
@@ -318,13 +324,13 @@ func TestPlatformCIContractTestsJob(t *testing.T) {
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}
-	if goTest.Step.WorkingDirectory != platformCIContractDirectory {
-		t.Errorf("go test 必須在 %s 目錄執行，實際是 %q", platformCIContractDirectory, goTest.Step.WorkingDirectory)
-	}
-	// 指令必須逐字等於 go test -race -count=1 . ./platform：少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
+	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
+	requireStepWorkingDirectory(t, workflow, platformCIContractTestsJob, goTest.Step, "go test", platformCIContractDirectory)
+	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 . ./platform：少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
 	// 少列根套件 (.)，根套件的自測就沒有任何會擋住 Platform CD 的 CI 執行；
-	// 多加 -run、-short 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
-	requireExactGoTestCommand(t, goTest.Command, platformCIContractPackages...)
+	// 多加 -run、-short 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
+	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Platform CD 照樣部署
+	requireExactGoTestStep(t, goTest, platformCIContractPackages...)
 }
 
 // TestPlatformCIConcurrency 確認 workflow 層級的 concurrency 比照 Backend Go CI：

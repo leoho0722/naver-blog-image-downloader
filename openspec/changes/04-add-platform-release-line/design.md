@@ -200,6 +200,21 @@ PR #78 第六次推送（commit `33a4b54`）的四個 CI 與 PR AI Review 都是
   - 第 3 項，行為測試以開發者的本機權限執行 workflow 腳本：對 PR 執行 `go test` 本來就會以同樣的權限執行 PR 裡的 Go 測試程式，惡意的 PR 改任何 `_test.go` 就能做到同樣的事，把 workflow 腳本另外隔離不會降低風險；CI 上則在 GitHub 提供的 runner 執行，fork 的 PR 拿不到 secrets。審查不受信任的 PR 時，本來就不應在本機直接執行它的測試。
   - 先前留在後續事項的兩項維持不變。
 
+### PR #78 第七次 AI 審查的修正
+
+PR #78 第七次推送（commit `7d8a4df`）的四個 CI 與 PR AI Review 都是 success，LKAIKit Review 確認上一輪 2 項已修正，另提出 7 則建議修正（其中 2 則是同一件事）；使用者決定修正同版號競爭以外的 5 項，同版號競爭另開 change（見後續事項），並由主對話在 PR 上回覆第六次審查不採納那則意見的理由後 resolve。
+
+- 範圍內：
+  - 公開入口偵測拒絕動態參照：`Principal`、`RouteKey` 化簡後的文字含有 CloudFormation 動態參照（`{{resolve:`，例如 `{{resolve:ssm:…}}`、`{{resolve:secretsmanager:…}}`）時回報錯誤：部署時才會換成參數儲存區或 Secrets Manager 的值，離線無法確認是不是 `*`。
+  - 映像輸入計數改以實際執行驗證：`deploy-component.yml` 驗證輸入的步驟以 for 迴圈計算填了幾個映像輸入，原本的測試只靜態確認有迴圈、初始值與 `-n` 判斷，沒有確認判斷成立時真的會累加。改成取出該步驟的 `run` 腳本，以三個映像輸入的八種填寫組合實際執行：都不填與都填時通過計數檢查，只填一或兩個時以「三個都填或三個都不填」的訊息失敗。
+  - `go test` 步驟的 `run` 只能有那一個指令：只比對從 `run` 抽出的 `go test` 參數，看不到周圍的 shell 控制流程；在指令前加 `exit 0`、在後面加 `|| true` 或 `; true`，看守仍會通過，main 上卻沒有測試真的決定步驟的結果。改成要求這些步驟的 `run`（去掉前後空白、把反斜線續行接回一行之後）逐字等於預期的指令。
+  - 工作目錄一律以實際生效的值判斷：步驟沒有寫 `working-directory` 時，會繼承 job 或 workflow 層級的 `defaults.run.working-directory`；Platform CI 的模板 lint 與契約測試、Backend CI、Backend Go CI 的契約測試與 Infra CI 的看守原本只看步驟自己的欄位，改用 3.11 新增的實際工作目錄判斷，並以「只有 workflow 層級設了預設目錄」的反例測試。
+  - 第一次交接的變更集預覽：Migration Plan 加入合併前由使用者執行的「只建立、不執行」變更集預覽，必須是沒有變更才合併（任務 5.2 的合併前步驟）。
+  - 部署失敗後的回復先確認 stack 狀態：Migration Plan 與 `infra/README.md` 的部署失敗處理，改成重試或提交修正之前先確認 stack 狀態，`UPDATE_ROLLBACK_FAILED` 時先排除原因並以 `continue-update-rollback` 完成回滾、確認正式 API 可用。
+- 範圍外：
+  - 同版號發版的競爭：共用部署 workflow 既有的行為，三條線都有，修法要改 `delivery-pipelines` spec，另開 change（見後續事項）。
+  - 先前留在後續事項的兩項維持不變。
+
 ## Implementation Contract
 
 **行為（合併後）**
@@ -270,6 +285,11 @@ PR #78 第六次推送（commit `33a4b54`）的四個 CI 與 PR AI Review 都是
   - 公開入口偵測：只有參數檔明確給值的參數才算有值，引用只有模板預設值的參數也回報錯誤。
   - CI 看守：部署關卡依賴的檢查 job 不得有 `if`、`continue-on-error`、`needs`，執行 `cfn-lint`、`go test` 的步驟不得有 `if`、`continue-on-error`。
   - 文件：部署 workflow 一覽列出兩種允許的模板位置。
+- 第七次 AI 審查的補強（見決策「PR #78 第七次 AI 審查的修正」）：
+  - 公開入口偵測：`Principal`、`RouteKey` 含 `{{resolve:` 動態參照時回報錯誤。
+  - 映像輸入計數：以八種填寫組合實際執行驗證輸入的腳本。
+  - CI 看守：`go test` 步驟的 `run` 逐字等於預期指令；工作目錄一律以實際生效的值（含 job 與 workflow 層級預設值）判斷。
+  - 文件：部署失敗後先確認 stack 狀態；第一次交接合併前預覽變更集。
   - 三份後端 README 的發版流程與 `infra/README.md` 的平台部署說明限定正式參數檔；長期關閉 AI 的步驟補上同一個 PR 要更新的一致性檢查。
 
 **失敗模式**
@@ -313,16 +333,19 @@ PR #78 第六次推送（commit `33a4b54`）的四個 CI 與 PR AI Review 都是
 ## Migration Plan
 
 1. PR 通過後、合併前：確認 Actions 上沒有執行中或等待中的 Backend CD run。
-2. （可選，由使用者以有權限的 profile 執行）合併前對 `prod-api-gateway` 做一次漂移偵測（`aws cloudformation detect-stack-drift` 後以 `describe-stack-resource-drifts` 查看），當作交接的基準：空的變更集只證明模板沒變，不證明 stack 之外沒有人改過。
-3. 合併：Platform CI 通過後 Platform CD 第一次執行，部署 `prod-api-gateway`（預期沒有變更）並建立 `platform-v1.0.0`；Backend CD、Backend Go CD 略過。
-4. 回復方式：
-   - Platform CD 的部署失敗：CloudFormation 會自動回滾，正式 API 維持原狀。暫時性的失敗在原本的 run 選「Re-run failed jobs」（重跑使用原本的 commit 與 workflow 檔）。需要新 commit 的修正：修正若動到 Platform CI 的觸發路徑（例如模板或正式參數檔），合併後就會重新觸發，版號仍是 `1.0.0`、tag 不存在就會再部署；若只動到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`），合併不會觸發 Platform CI，要在同一個 PR bump `infra/platform/VERSION`（例如改成 `1.0.1`），合併後由新的 Platform CI 觸發 Platform CD 部署修正後的 commit。
+2. 合併前由使用者以有權限的 profile 預覽第一次交接的變更集（只建立、不執行）：`aws cloudformation deploy --stack-name prod-api-gateway --template-file infra/platform/api-gateway.yaml --parameter-overrides file://infra/params/prod-api-gateway.json --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset`，輸出必須是沒有變更（`No changes to deploy`）；若建立了非空的變更集，不要合併，先以 `aws cloudformation describe-change-set` 列出差異並刪除這個變更集（`aws cloudformation delete-change-set`），確認差異的來源再決定。比對 Git 裡的模板與參數檔不能證明線上 stack 目前用的是同一份，Platform CD 的 `--no-fail-on-empty-changeset` 也不會拒絕非空的變更集，所以第一次交接的零變更要在合併前確認（PR #78 第七次 AI 審查提出）。
+3. （可選，由使用者以有權限的 profile 執行）合併前對 `prod-api-gateway` 做一次漂移偵測（`aws cloudformation detect-stack-drift` 後以 `describe-stack-resource-drifts` 查看），當作交接的基準：空的變更集只證明模板沒變，不證明 stack 之外沒有人改過。
+4. 合併：Platform CI 通過後 Platform CD 第一次執行，部署 `prod-api-gateway`（預期沒有變更）並建立 `platform-v1.0.0`；Backend CD、Backend Go CD 略過。
+5. 回復方式：
+   - Platform CD 的部署失敗：CloudFormation 會自動回滾，但失敗不保證 stack 已經回到原狀，重試或提交修正之前先確認 stack 狀態（`aws cloudformation describe-stacks --stack-name prod-api-gateway --query 'Stacks[0].StackStatus'`）：`UPDATE_ROLLBACK_COMPLETE` 代表已回到原狀、可以再更新；`UPDATE_ROLLBACK_IN_PROGRESS` 要等回滾結束；`UPDATE_ROLLBACK_FAILED` 要先以 `describe-stack-events` 找出回滾失敗的原因、排除後執行 `aws cloudformation continue-update-rollback`，回到 `UPDATE_ROLLBACK_COMPLETE` 並確認正式 API 可用之後，才依失敗原因重跑或提交修正。暫時性的失敗在原本的 run 選「Re-run failed jobs」（重跑使用原本的 commit 與 workflow 檔）。需要新 commit 的修正：修正若動到 Platform CI 的觸發路徑（例如模板或正式參數檔），合併後就會重新觸發，版號仍是 `1.0.0`、tag 不存在就會再部署；若只動到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`），合併不會觸發 Platform CI，要在同一個 PR bump `infra/platform/VERSION`（例如改成 `1.0.1`），合併後由新的 Platform CI 觸發 Platform CD 部署修正後的 commit。
    - 要退回由 Backend CD 部署 API Gateway：revert 這個 PR，並由使用者一併刪除 `platform-v1.0.0` 的 tag 與 Release（否則日後重新合併時 Platform CD 會因 tag 已存在而略過，第一次接手部署的驗收不會發生，tag 也指向被 revert 的 commit）；不刪的話，重新合併時把版號改成 `1.0.1`。revert 後模板回到 `infra/api-gateway.yaml`，內容、stack 名稱與參數檔都沒有變。
    - revert 只在還沒有後續平台發版時適用：之後再 revert，API Gateway 會交回 Backend CD，但 Python 的版號已經發布，Backend CD 只會略過，不會部署。那時改以平台線往前修正，或依 `infra/README.md` 的平台緊急回復處理。
 
 ## 後續事項
 
 這次不做，記下觸發條件，留給之後的 change：
+
+- 同版號發版的競爭（PR #78 第七次 AI 審查提出，使用者決定另開 change）：commit A 調升版號、commit B 在 A 的 tag 建立之前修正模板或正式參數檔而沿用同一版號時，A 與 B 的版號都等於 `main` 宣告的版號；若 A 先部署並建立 tag，B 的 CD 會因 tag 已存在而略過，正式環境留下 A 的內容。這是共用部署 workflow 既有的行為，Python、Go 與平台三條線都有。要處理時在 `deploy-component.yml` 部署前，除了比對版號，再比對候選 commit 與 `origin/main` 的部署內容（模板、正式參數檔，有映像的線還有映像的來源），內容已落後就不部署也不建立 tag，並在 `delivery-pipelines` spec 加入 A、B 同版號但內容不同的情境。
 
 - 照片 bucket 拆出時：`platform` 會需要 S3 的刪除政策分類。分類表已在這個 change 搬到根套件（任務 2.4），屆時只改根套件那一份。
 - 照片 bucket 拆出時：`photo-storage` 進平台線之後，stack 層級仍是單向（`photo-storage` 在最底層，兩個函式 stack 匯入它，API Gateway 再匯入函式），但發版線層級的平台會同時在兩條函式線的上游與下游。這次「三條線互不等待」成立，是因為平台只在下游；屆時 Platform CD 的一個 run 會依序更新兩個 stack，中間可能隔著別條線的部署，bucket export 的搬移也會同時動到三個子套件各自寫的名稱，要在那個 change 重新設計部署順序。

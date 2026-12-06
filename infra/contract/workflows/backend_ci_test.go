@@ -236,10 +236,12 @@ func TestBackendCITriggerPaths(t *testing.T) {
 
 // TestBackendCITemplateChecksJob 確認 Backend CI 的模板檢查 job：
 // 只有 contents: read 權限、checkout 不保存憑證、沒有 environment 與 secret；
-// 以鎖定版本的 cfn-lint 檢查 photo-resources 模板 (而且只檢查它)，
+// 以鎖定版本的 cfn-lint 檢查 photo-resources 模板 (而且只檢查它)：執行 cfn-lint 的步驟，run 去掉前後空白、把反斜線續行接回一行之後必須逐字等於 cfn-lint infra/photo-resources.yaml
+// (不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 exactRunProblem)，而且實際在 repo 根目錄執行；
 // 並在 infra/contract 目錄執行 go test：整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，
-// 指令逐字等於 go test -race -count=1 . ./shared
-// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；共用的比對規則見 goTestCommandProblem)，Go 版本取自 infra/contract/go.mod。
+// 指令與步驟的 run 都逐字等於 go test -race -count=1 . ./shared
+// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；run 也不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，Go 版本取自 infra/contract/go.mod。
+// 兩個步驟的工作目錄都以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)。
 func TestBackendCITemplateChecksJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	job := mustJob(t, workflow, backendCITemplatesJob)
@@ -287,6 +289,11 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	if !ok {
 		t.Fatalf("模板檢查 job 必須執行 cfn-lint")
 	}
+	// run 必須只有那一個 cfn-lint 指令，逐字等於 cfn-lint 後面依序接 photo-resources 模板：
+	// 只看抽出來的指令與參數，看不到前面的 exit 0、後面的 || true 這類 shell 控制流程
+	requireExactRun(t, lintStep, "cfn-lint "+strings.Join(backendSharedTemplates, " "))
+	// 以實際生效的工作目錄判斷 (空字串是 repo 根目錄)：infra/photo-resources.yaml 以根目錄起算，步驟沒寫時會繼承 job 或 workflow 層級的預設
+	requireStepWorkingDirectory(t, workflow, backendCITemplatesJob, lintStep, "cfn-lint (模板路徑以 repo 根目錄起算)", "")
 	lintCommands := findCommands(lintStep.Run, "cfn-lint")
 	if len(lintCommands) != 1 {
 		t.Fatalf("模板檢查 job 必須剛好有一個 cfn-lint 指令，實際有 %d 個", len(lintCommands))
@@ -313,14 +320,14 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	// 模板檢查與契約測試是 Backend CD 部署前的關卡：job 與執行 cfn-lint、go test 的步驟都必須無條件執行，
 	// 不能被 if 略過 (例如只在 pull_request 執行、main 的 push 略過)、被 continue-on-error 放行，job 也不能有 needs
 	requireUnconditionalChecks(t, backendCITemplatesJob, job, lintStep, goTest.Step)
-	if goTest.Step.WorkingDirectory != "infra/contract" {
-		t.Errorf("go test 必須在 infra/contract 目錄執行，實際是 %q", goTest.Step.WorkingDirectory)
-	}
-	// 指令必須逐字等於 go test -race -count=1 . ./shared，所以也不會含其他子套件 (./...、./aiparser、./account、./workflows、./platform)：
+	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
+	requireStepWorkingDirectory(t, workflow, backendCITemplatesJob, goTest.Step, "go test", "infra/contract")
+	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 . ./shared，所以也不會含其他子套件 (./...、./aiparser、./account、./workflows、./platform)：
 	// 那些子套件由 Infra CI、Platform CI 與各自的 CI 檢查；少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
 	// 少列根套件 (.)，根套件的自測就沒有任何會擋住 Backend CD 的 CI 執行；
-	// 多加 -run、-short 等選項，也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
-	requireExactGoTestCommand(t, goTest.Command, backendCISharedPackages...)
+	// 多加 -run、-short 等選項，也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
+	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend CD 照樣部署
+	requireExactGoTestStep(t, goTest, backendCISharedPackages...)
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}

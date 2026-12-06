@@ -183,9 +183,11 @@ func TestBackendGoCIGoTestJobs(t *testing.T) {
 
 // TestBackendGoCIAIParserContractJob 確認 aiparser-contract 這個 job 在 infra/contract 執行 go test，只測根套件 (.) 與 ./aiparser：
 // 這個 job 的權限只有 contents: read、checkout 不保存憑證、Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前；
-// 整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，它所在步驟的工作目錄是 infra/contract，
-// 而且逐字等於 go test -race -count=1 . ./aiparser
-// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；共用的比對規則見 goTestCommandProblem)。
+// 整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，它所在步驟實際的工作目錄是 infra/contract
+// (以實際生效的值判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
+// 而且指令與步驟的 run 都逐字等於 go test -race -count=1 . ./aiparser
+// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；
+// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)。
 func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	_, steps := backendGoCIJobSteps(t, workflow)
@@ -230,21 +232,22 @@ func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}
-	if goTest.Step.WorkingDirectory != backendGoCIContractDirectory {
-		t.Errorf("go test 必須在 %s 目錄執行，實際是 %q", backendGoCIContractDirectory, goTest.Step.WorkingDirectory)
-	}
-	// 指令必須逐字等於 go test -race -count=1 . ./aiparser：少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
+	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
+	requireStepWorkingDirectory(t, workflow, jobName, goTest.Step, "go test", backendGoCIContractDirectory)
+	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 . ./aiparser：少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
 	// 少列根套件 (.)，根套件的自測就沒有任何會擋住 Backend Go CD 的 CI 執行；
-	// 多加 -run、-short 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功
-	requireExactGoTestCommand(t, goTest.Command, backendGoCIAIParserPackages...)
+	// 多加 -run、-short 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
+	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend Go CD 照樣部署
+	requireExactGoTestStep(t, goTest, backendGoCIAIParserPackages...)
 }
 
 // TestBackendGoCITestJob 確認 test job 在 apps/backend-go 測 Go 後端：安裝 Go 在測試之前；
 // 整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，它實際的工作目錄是 apps/backend-go
 // (這個 job 把工作目錄寫在 job 層級的 defaults.run.working-directory，步驟自己沒寫時就用它；步驟若自己指定了別的資料夾，以步驟為準)，
-// 而且逐字等於 go test -race -count=1 ./...
+// 而且指令與步驟的 run 都逐字等於 go test -race -count=1 ./...
 // (不能少掉 -count=1：apps/backend-go 的 infra_contract_test.go 會讀模組以外的模板，少了它 Go 可能沿用上次的測試結果；
-// 也不能多加 -run、-short 等選項，或改列別的套件；共用的比對規則見 goTestCommandProblem)。
+// 也不能多加 -run、-short 等選項，或改列別的套件；
+// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)。
 func TestBackendGoCITestJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	_, steps := backendGoCIJobSteps(t, workflow)
@@ -264,11 +267,11 @@ func TestBackendGoCITestJob(t *testing.T) {
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}
-	if directory := workflowStepWorkingDirectory(t, workflow, backendGoCITestJob, goTest.Step); directory != backendGoCIModuleDirectory {
-		t.Errorf("go test 必須在 %s 目錄執行 (步驟自己指定，或取自 job 層級的 defaults.run.working-directory)，實際是 %q", backendGoCIModuleDirectory, directory)
-	}
-	// 指令必須逐字等於 go test -race -count=1 ./...：少掉 -count=1，Go 可能沿用上次的測試結果，api-gateway.yaml 改了也沒有重新檢查
-	requireExactGoTestCommand(t, goTest.Command, backendGoCIModulePackages...)
+	// 以實際生效的工作目錄判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory
+	requireStepWorkingDirectory(t, workflow, backendGoCITestJob, goTest.Step, "go test", backendGoCIModuleDirectory)
+	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 ./...：少掉 -count=1，Go 可能沿用上次的測試結果，api-gateway.yaml 改了也沒有重新檢查；
+	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend Go CD 照樣部署
+	requireExactGoTestStep(t, goTest, backendGoCIModulePackages...)
 }
 
 // TestBackendGoCINoTemplateLint 確認 Backend Go CI 沒有對全部模板執行 cfn-lint，全部模板的檢查已移到 Infra CI。
