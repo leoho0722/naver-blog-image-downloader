@@ -145,7 +145,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 **GitHub 設定**：`production` environment（部署分支只允許 `main`）的 secret `AWS_ACCOUNT_ID` 與變數 `AWS_REGION`；repository secret `LKAI_ANTHROPIC_API_KEY`（Release Notes）。Backend CD 不再使用任何 AWS 金鑰。
 
-**發版流程**：在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），它會同時修改 `pyproject.toml` 的 `project.version` 與 `uv.lock` 裡記錄的專案版號（只改 `pyproject.toml` 的話，CI 的 `uv sync --locked` 會失敗；手動改了就接著執行 `uv lock`）→ 經 PR merge 到 main → Backend CI 綠 → Backend CD 自動部署並建立 `backend-v<version>` release。程式、photo-resources 模板或參數檔有變動都要 bump 版號；沒有 bump 時 Backend CD 略過部署，只輸出 notice 列出尚未部署的變更。API Gateway 的模板或參數檔有變動，則要 bump `infra/platform/VERSION`，由 Platform CD 部署。
+**發版流程**：在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），它會同時修改 `pyproject.toml` 的 `project.version` 與 `uv.lock` 裡記錄的專案版號（只改 `pyproject.toml` 的話，CI 的 `uv sync --locked` 會失敗；手動改了就接著執行 `uv lock`）→ 經 PR merge 到 main → Backend CI 綠 → Backend CD 自動部署並建立 `backend-v<version>` release。程式、photo-resources 模板或它的正式參數檔（`infra/params/prod-photo-resources.json`）有變動都要 bump 版號；沒有 bump 時 Backend CD 略過部署，只輸出 notice 列出尚未部署的變更。API Gateway 的模板或它的正式參數檔（`infra/params/prod-api-gateway.json`）有變動，則要 bump `infra/platform/VERSION`，由 Platform CD 部署。兩條 CD 只套用正式參數檔；只改測試參數檔（`infra/params/test-*.json`）時，合併到 `main` 後以 Deploy Test 套用到測試環境，不必 bump 版號。
 
 ## Lambda 函式設定
 

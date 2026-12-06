@@ -1,7 +1,10 @@
 package platform
 
 import (
+	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -54,13 +57,15 @@ func environmentSuffix(template string) (string, bool) {
 	return suffix, true
 }
 
-// exportedNames 回傳 tpl 輸出裡有 export 的名稱：鍵是接在 ${Environment}- 後面的名稱，值是提供它的輸出名稱。
-// 沒有 Export 的輸出不算 (其他 stack 匯入不到它)。
-// 有 Export 但名稱不是 !Sub "${Environment}-<名稱>" 的寫法，或兩個輸出 export 同一個名稱時，
-// 以 templatePath 說明是哪一份模板的哪一個輸出並回報錯誤，這個輸出不會出現在回傳的結果裡。
-func exportedNames(t *testing.T, templatePath string, tpl *contract.Template) map[string]string {
-	t.Helper()
+// readExportedNames 讀取 tpl 輸出裡有 export 的名稱，回傳兩樣東西。
+// 第一樣是匯出集合：鍵是接在 ${Environment}- 後面的名稱，值是提供它的輸出名稱。沒有 Export 的輸出不算 (其他 stack 匯入不到它)。
+// 第二樣是問題清單：每一則都是一句要給人看的說明，沒有問題時是 nil。templatePath 只用來在說明裡寫出是哪一份模板。
+// 問題有三種：export 名稱不是 !Sub "${Environment}-<名稱>" 的寫法、兩個輸出 export 同一個名稱、被 export 的輸出帶有 Condition。
+// 前兩種的輸出不會出現在匯出集合裡；第三種 (帶條件) 的輸出仍會放進集合，原因見函式內的註解。
+// 這個函式不接 testing.T，樣本測試可以直接檢查它回報了哪些問題；正式的檢查則由 exportedNames 把每一則問題變成測試失敗。
+func readExportedNames(templatePath string, tpl *contract.Template) (map[string]string, []string) {
 	exported := make(map[string]string)
+	var problems []string
 	for _, outputName := range slices.Sorted(maps.Keys(tpl.Outputs)) {
 		output := tpl.Outputs[outputName]
 		if output.ExportName == nil {
@@ -69,14 +74,30 @@ func exportedNames(t *testing.T, templatePath string, tpl *contract.Template) ma
 		text, isSub := subTemplateText(output.ExportName)
 		suffix, formatted := environmentSuffix(text)
 		if !isSub || !formatted {
-			t.Errorf("%s 的輸出 %s 的 export 名稱 (第 %d 行) 應該寫成 !Sub \"%s<名稱>\"：名稱被其他 stack 匯入後不能改，環境名稱不能寫死", templatePath, outputName, output.ExportName.Line, environmentExportPrefix)
+			problems = append(problems, fmt.Sprintf("%s 的輸出 %s 的 export 名稱 (第 %d 行) 應該寫成 !Sub \"%s<名稱>\"：名稱被其他 stack 匯入後不能改，環境名稱不能寫死", templatePath, outputName, output.ExportName.Line, environmentExportPrefix))
 			continue
 		}
+		// 帶有 Condition 的輸出只在條件成立的環境才會 export，其他環境部署時 API Gateway 會匯入不到，所以要回報。
+		// 它的名稱仍放進集合：這一則問題已經說明了原因，名稱若被拿掉，API Gateway 的匯入檢查會再報一次「沒有 export 這個名稱」，同一個原因就報了兩次。
+		if output.Condition != "" {
+			problems = append(problems, fmt.Sprintf("%s 的輸出 %s 帶有條件 %s，只在條件成立的環境才會 export %s%s：API Gateway 在每個環境都會匯入它，條件不成立的環境部署時會匯入不到", templatePath, outputName, output.Condition, environmentExportPrefix, suffix))
+		}
 		if other, duplicated := exported[suffix]; duplicated {
-			t.Errorf("%s 的輸出 %s 與輸出 %s 的 export 名稱相同 (%s%s)：export 名稱不能重複", templatePath, outputName, other, environmentExportPrefix, suffix)
+			problems = append(problems, fmt.Sprintf("%s 的輸出 %s 與輸出 %s 的 export 名稱相同 (%s%s)：export 名稱不能重複", templatePath, outputName, other, environmentExportPrefix, suffix))
 			continue
 		}
 		exported[suffix] = outputName
+	}
+	return exported, problems
+}
+
+// exportedNames 是 readExportedNames 的測試包裝：回傳匯出集合，並把它回報的每一則問題都變成測試失敗 (t.Error)。
+// 呼叫端 (photo-resources 與 AI 解析器的對照) 因此照舊在測試裡看到這些問題。
+func exportedNames(t *testing.T, templatePath string, tpl *contract.Template) map[string]string {
+	t.Helper()
+	exported, problems := readExportedNames(templatePath, tpl)
+	for _, problem := range problems {
+		t.Error(problem)
 	}
 	return exported
 }
@@ -137,6 +158,7 @@ func conflictingExportNames(first, second map[string]string) []exportNameConflic
 // 而且 photo-resources 輸出的 PythonFunctionArn 確實被 API Gateway 匯入 (Python 路由不會因為少了匯入而默默消失)。
 // AI 解析器模板輸出的名稱是從模板的 Outputs 讀出來的，不寫死名稱。
 // 另外也會檢查 photo-resources 與 AI 解析器兩個提供方的匯出名稱不重複：同一個名稱不能被兩邊同時 export。
+// 被 export 的輸出也不能帶有 Condition：API Gateway 在每個環境都會匯入它們，帶條件的輸出只在部分環境存在，其他環境會匯入不到 (由 exportedNames 回報)。
 //
 // 為什麼需要這個對照：photo-resources 屬於後端發版線，API Gateway 屬於平台發版線，
 // 兩條線的 CI 各自只檢查自己的模板，只改其中一邊的 export 或匯入名稱時，兩邊的 CI 都會通過，
@@ -184,7 +206,7 @@ func TestAPIGatewayImportsMatchExportedNames(t *testing.T) {
 		t.Errorf("%s 的輸出 %s 沒有 export：API Gateway 匯入不到 Python 函式的 ARN", PhotoResourcesTemplate, pythonArnOutput)
 		return
 	}
-	// export 名稱的寫法不合規定時，exportedNames 已經回報錯誤，所以這裡只處理寫法正確的 export。
+	// export 名稱的寫法不合規定時，exportedNames 已經回報錯誤，所以這裡只處理寫法正確的 export (帶條件的 export 也在內，它的問題同樣由 exportedNames 回報)。
 	for exportName, outputName := range photoExports {
 		if outputName != pythonArnOutput {
 			continue
@@ -245,6 +267,97 @@ func TestConflictingExportNames(t *testing.T) {
 			got := conflictingExportNames(tt.first, tt.second)
 			if !slices.Equal(got, tt.want) {
 				t.Errorf("衝突結果是 %+v，預期是 %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// writeSampleTemplate 把 content 寫成這個測試專屬暫存資料夾裡的 sample.yaml，回傳檔案路徑；測試結束後會自動清除。
+// 樣本一律用 contract.LoadTemplate 從檔案載入，解析規則與正式模板完全相同。
+func writeSampleTemplate(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "sample.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("寫入樣本模板 %s 失敗：%v", path, err)
+	}
+	return path
+}
+
+// TestReadExportedNamesRejectsConditionalOutputs 以樣本模板確認 readExportedNames 對帶條件輸出的處理。
+// 第一個樣本是只在測試環境提供 export 的輸出 (帶 Condition)：必須回報一則問題，說明是哪個輸出、哪個條件，而且名稱仍放進集合。
+// 第二個樣本是同樣的輸出但沒有條件：不回報問題。第三個樣本是帶條件但沒有 export 的輸出：其他 stack 本來就匯入不到它，所以也不回報。
+func TestReadExportedNamesRejectsConditionalOutputs(t *testing.T) {
+	// sampleTemplateHead 是樣本模板 Outputs 區段之前的內容：宣告 Environment 參數，以及只在測試環境成立的 IsTest 條件。
+	const sampleTemplateHead = `Parameters:
+  Environment:
+    Type: String
+Conditions:
+  IsTest: !Equals [!Ref Environment, test]
+Outputs:
+`
+	tests := []struct {
+		// name 是子測試的名稱，失敗時用來分辨是哪一個樣本。
+		name string
+		// outputs 是接在 Outputs: 後面的 YAML 內容，輸出名稱要縮排兩格，與 sampleTemplateHead 的寫法一致。
+		outputs string
+		// wantExports 是預期的匯出集合 (名稱對輸出名稱)。
+		wantExports map[string]string
+		// wantProblems 是預期的問題則數，沒有問題時是 0。
+		wantProblems int
+		// mentions 是預期的問題清單裡必須出現的文字 (輸出名稱與條件名稱)，樣本沒有問題時留空。
+		mentions []string
+	}{
+		{
+			name: "只在測試環境 export 的輸出帶有條件：回報一則問題，名稱仍放進集合",
+			outputs: `  SomeOutput:
+    Value: !Ref Environment
+    Condition: IsTest
+    Export:
+      Name: !Sub "${Environment}-SomeArn"
+`,
+			wantExports:  map[string]string{"SomeArn": "SomeOutput"},
+			wantProblems: 1,
+			mentions:     []string{"SomeOutput", "IsTest"},
+		},
+		{
+			name: "同樣的輸出沒有條件：不回報問題",
+			outputs: `  SomeOutput:
+    Value: !Ref Environment
+    Export:
+      Name: !Sub "${Environment}-SomeArn"
+`,
+			wantExports:  map[string]string{"SomeArn": "SomeOutput"},
+			wantProblems: 0,
+		},
+		{
+			name: "帶條件但沒有 export 的輸出：不回報問題，也不進集合",
+			outputs: `  SomeOutput:
+    Value: !Ref Environment
+    Condition: IsTest
+`,
+			wantExports:  map[string]string{},
+			wantProblems: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeSampleTemplate(t, sampleTemplateHead+tt.outputs)
+			tpl, err := contract.LoadTemplate(path)
+			if err != nil {
+				t.Fatalf("載入樣本模板失敗：%v", err)
+			}
+			exported, problems := readExportedNames(path, tpl)
+			if !maps.Equal(exported, tt.wantExports) {
+				t.Errorf("匯出集合是 %v，預期是 %v", exported, tt.wantExports)
+			}
+			if len(problems) != tt.wantProblems {
+				t.Fatalf("問題清單有 %d 則 (%q)，預期是 %d 則", len(problems), problems, tt.wantProblems)
+			}
+			text := strings.Join(problems, "\n")
+			for _, mention := range tt.mentions {
+				if !strings.Contains(text, mention) {
+					t.Errorf("問題清單應該提到 %s，實際是 %q", mention, text)
+				}
 			}
 		})
 	}

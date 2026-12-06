@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -34,8 +35,9 @@ import (
 //     之後有人替步驟新增環境變數時，測試會立刻失敗，不會拿缺值的環境變數跑過；
 //   - 以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行腳本檔；
 //   - 逾時與卡住的處理 (見 runCommand)：git 與 bash 都自成一個行程群組，逾時 (scriptTimeout) 時殺掉整個群組，不只殺掉直接啟動的那一個，
-//     並限制等待輸出管線的時間 (pipeCloseDelay)，所以子行程留在背景佔住輸出管線時，測試不會一直等到它自己結束。
-//     這兩件事的平台相依部分與對應的測試在 process_group_unix_test.go (非 unix 的版本在 process_group_other_test.go)。
+//     並限制等待輸出管線的時間 (pipeCloseDelay)，所以子行程留在背景佔住輸出管線時，測試不會一直等到它自己結束；
+//     而且不論指令怎麼結束 (結束碼 0、非 0、逾時、等管線逾時)，回傳之前都會再終止一次整個行程群組，背景子行程不會殘留在測試機器上。
+//     這幾件事的平台相依部分與對應的測試在 process_group_unix_test.go (非 unix 的版本在 process_group_other_test.go)。
 //
 // 斷言的對象是 GitHub 會解析的 workflow 命令 (::warning::、::notice::，帶參數的 ::warning 參數:: 也算)、填進去的值 (版號、tag、路徑、commit 數)、行數與順序、結束碼，
 // 不比對整句措辭，所以句子改寫不會讓測試失敗。唯一的例外是 commit 數：略過說明的「沒有變更」與「有變更」兩個分支沒有其他標記可以分辨，
@@ -151,7 +153,7 @@ type commandLimits struct {
 // defaultCommandLimits 是 git 與步驟腳本使用的時間上限。
 var defaultCommandLimits = commandLimits{Timeout: scriptTimeout, PipeDelay: pipeCloseDelay}
 
-// commandOutput 是一個外部指令正常跑完 (沒有逾時，也沒有卡在輸出管線上) 的結果。
+// commandOutput 是一個外部指令跑完的結果 (回傳 error 時是已經收到的部分輸出，見 runCommand)。
 type commandOutput struct {
 	// ExitCode 是指令結束時的結束碼；被訊號終止時是 -1。
 	ExitCode int
@@ -162,15 +164,24 @@ type commandOutput struct {
 }
 
 // runCommand 在 dir 目錄以 env 當環境變數執行 name，收集標準輸出與標準錯誤，並把整個過程限制在 limits 的時間上限內。
-// git 與步驟腳本都透過它執行，所以測試不會因為腳本或子行程卡住而一直等下去：
+// git 與步驟腳本都透過它執行，所以測試不會因為腳本或子行程卡住而一直等下去，也不會在機器上留下殘留的行程：
 //   - 指令自成一個行程群組 (見 isolateProcessGroup)：逾時 (超過 limits.Timeout) 時殺掉整個群組，不只殺掉直接啟動的 bash 或 git。
 //     只殺它一個的話，它啟動的子行程 (例如 sleep) 仍然活著而且佔住輸出管線，讀取輸出的動作會一直等到子行程自己結束；
-//   - 設定 WaitDelay：指令已經結束，卻有子行程留在背景佔住輸出管線時，等 limits.PipeDelay 之後強制關閉管線並回傳，不會一直卡住。
+//   - 設定 WaitDelay：指令已經結束，卻有子行程留在背景佔住輸出管線時，等 limits.PipeDelay 之後強制關閉管線並回傳，不會一直卡住；
+//   - 指令啟動成功之後，不論它怎麼結束 (結束碼 0、結束碼非 0、逾時、等管線逾時)，回傳之前都會再終止一次整個行程群組 (見 killProcessGroup)。
+//     不能只在「等管線逾時」時才清理：指令以非 0 結束碼結束時，os/exec 回傳的是 *exec.ExitError，不會回傳 exec.ErrWaitDelay
+//     (Wait 只有在指令本身沒有錯誤時才會回報等管線逾時，已經有結束碼的錯誤時就把它省略掉)，所以「腳本留下背景子行程之後 exit 1」
+//     若靠錯誤種類判斷要不要清理，背景子行程就會一直殘留。指令正常結束、群組裡已經沒有其他行程時，這次終止找不到行程，會被忽略，沒有副作用。
 //
-// 指令以非 0 結束碼結束不算錯誤，結果放在 ExitCode。回傳的 error 不是 nil 時，commandOutput 是已經收到的部分輸出，原因有三種：
-//   - 逾時 (error 包住 context.DeadlineExceeded)，整個行程群組已被終止；
-//   - 指令已經結束，但它留在背景的子行程一直佔住輸出管線 (error 包住 exec.ErrWaitDelay)，管線已被強制關閉，殘留的行程群組也已被終止；
-//   - 指令無法啟動 (例如找不到執行檔)。
+// 回傳約定：
+//   - 指令自己結束 (不論結束碼是多少)：error 是 nil，結束碼放在 ExitCode，非 0 結束碼不算錯誤，由呼叫端判斷。
+//     就算它結束之後有子行程佔住輸出管線、等了 limits.PipeDelay 管線才被強制關閉，只要結束碼不是 0，一樣回傳 nil 與它的結束碼
+//     (os/exec 這時回傳的是 ExitError，等管線逾時的訊息被省略了，這裡分辨不出來)；呼叫端看結束碼就知道失敗，殘留的行程群組已經被終止；
+//   - 被訊號終止，而且不是逾時造成的：error 是 nil，ExitCode 是 -1；
+//   - error 不是 nil 時，commandOutput 是已經收到的部分輸出 (ExitCode 沒有意義)，原因有三種：
+//     逾時 (error 包住 context.DeadlineExceeded，指令還在執行時就超過 limits.Timeout，整個行程群組已被終止)；
+//     指令以結束碼 0 結束，但它留在背景的子行程一直佔住輸出管線 (error 包住 exec.ErrWaitDelay，管線已被強制關閉，殘留的行程群組也已被終止)；
+//     指令無法啟動 (例如找不到執行檔)。
 func runCommand(parent context.Context, limits commandLimits, dir string, env []string, name string, args ...string) (commandOutput, error) {
 	ctx, cancel := context.WithTimeout(parent, limits.Timeout)
 	defer cancel()
@@ -183,21 +194,42 @@ func runCommand(parent context.Context, limits commandLimits, dir string, env []
 	isolateProcessGroup(cmd)
 	cmd.WaitDelay = limits.PipeDelay
 
-	err := cmd.Run()
+	// timedOut 記錄「指令還在執行時 context 就到期了」：os/exec 只有在這種情況才會呼叫 cmd.Cancel，指令先自己結束的話不會呼叫。
+	// 不能改用 ctx.Err() 判斷有沒有逾時：指令自己結束之後，等輸出管線的時候 context 也可能到期，那時 ctx.Err() 不是 nil，但指令並沒有被終止過。
+	var timedOut atomic.Bool
+	// terminate 是 cmd.Cancel 原本的做法 (unix 是終止整個行程群組，其他平台是殺掉 cmd 本身)，下面包一層只為了記下有被呼叫過。
+	terminate := cmd.Cancel
+	cmd.Cancel = func() error {
+		timedOut.Store(true)
+		return terminate()
+	}
+
+	// 不用 cmd.Run，拆成 Start 與 Wait (Run 就是先 Start 再 Wait)：Start 成功之後，不論 Wait 回傳什麼 (包含各種錯誤)，
+	// 都要在回傳前終止行程群組。Start 失敗時沒有行程，不需要清理。
+	err := cmd.Start()
+	if err == nil {
+		err = cmd.Wait()
+		killProcessGroup(cmd)
+	}
 	output := commandOutput{Stdout: stdout.String(), Stderr: stderr.String()}
 
+	// 判斷順序 (os/exec 實際回傳什麼，見上面的回傳約定)：
+	//   - 指令以結束碼 0 結束、卻有子行程佔住管線：回傳 exec.ErrWaitDelay；
+	//   - 指令以非 0 結束碼結束、又有子行程佔住管線：回傳 *exec.ExitError，exec.ErrWaitDelay 被省略；
+	//   - 指令被逾時終止：unix 上是被 SIGKILL 殺掉，回傳 *exec.ExitError (結束碼 -1)，所以逾時要排在 ExitError 之前判斷。
 	var exitError *exec.ExitError
 	switch {
 	case err == nil:
 		return output, nil
 	case errors.Is(err, exec.ErrWaitDelay):
 		// 這個判斷必須排在逾時之前：指令自己結束之後才逾時 (等管線的時候 context 到期) 並沒有被終止過，真正的問題是子行程佔住管線。
-		// 管線被強制關閉只是讓這裡不再等，留在背景的子行程還活著，所以一併終止整個群組，不留下殘留的行程。
-		killProcessGroup(cmd)
+		// 管線被強制關閉只是讓這裡不再等；留在背景的子行程已經在上面的 killProcessGroup 一併終止。
 		return output, fmt.Errorf("指令已經結束，但它留在背景的子行程一直佔住輸出管線，等了 %s 仍然沒有放手，已強制關閉管線並終止殘留的行程群組：%w", limits.PipeDelay, err)
-	case ctx.Err() != nil:
+	case timedOut.Load():
 		return output, fmt.Errorf("指令超過 %s 仍然沒有結束，已連同它的子行程 (整個行程群組) 一起終止：%w", limits.Timeout, ctx.Err())
 	case errors.As(err, &exitError):
+		// 指令自己結束 (結束碼不是 0；含「結束之後又因為子行程佔住管線而等到 context 到期」，這時沒有被逾時終止，只是結束碼不是 0)，
+		// 或被訊號終止 (結束碼 -1)。都不算錯誤，結果放在 ExitCode。
 		output.ExitCode = exitError.ExitCode()
 		return output, nil
 	default:

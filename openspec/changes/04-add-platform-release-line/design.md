@@ -150,6 +150,19 @@ PR #78 第二次推送（commit `fccf081`）的 LKAIKit Review 結論是「有�
   - 第 1 項，Platform CD 不等 Go 端 `apps/backend-go/infra_contract_test.go` 的 API Gateway 路由檢查：要跨 Go 模組調整 Platform CI，屬於設計變更，維持後續事項。
   - 🟢 可選的 `backend_cd_test.go` 映像輸入計數測試（改成實際執行 `Validate inputs` 腳本）。
 
+### PR #78 第三次 AI 審查的修正
+
+PR #78 第三次推送（commit `bcd9c2e`）的 LKAIKit Review 確認上一輪 4 項已修正，另提出 5 項建議修正，使用者決定全部修正；之後每一輪審查若再有建議修正，照同樣方式查證後由使用者逐項決定。
+
+- 範圍內：
+  - 文件：`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md` 的「發版流程」，把「模板或參數檔有變動要 bump」改成「模板或正式參數檔」，並說明只改測試參數檔時以 Deploy Test 套用；`infra/README.md` 說 Platform CD 部署「API Gateway 的模板與兩個參數檔」的地方改成模板與正式參數檔。
+  - 文件：`infra/README.md`「長期關閉：移除 AI 路由並發版」的步驟補上：同一個 PR 要一起更新會要求 AI 路由存在的一致性檢查（`platform` 的 `TestAPIGatewayAiResourcesExistInBothEnvironments` 等、Go 的 `apps/backend-go/infra_contract_test.go`；若一併移除 `AI_IMAGE_HOSTS`，還有 `shared` 對環境變數的檢查），把預期改成兩個環境都沒有這個入口，否則 Platform CI 會失敗、Platform CD 不會部署。
+  - `platform` 的匯出名稱對照：export 給 API Gateway 匯入的輸出不可以帶 `Condition`（帶條件的輸出只在某些環境存在，名稱對照會誤以為每個環境都能匯入）；檢查邏輯改成回傳問題清單的函式，並以「只在測試環境提供的輸出」樣本測試。
+  - 行為測試的腳本執行：不論腳本以 0 或非 0 結束、或逾時，回傳前都終止這次指令的行程群組，背景子行程不會殘留；Linux 上判斷行程是否已終止時，殭屍狀態（`/proc/<pid>/stat` 的狀態是 `Z`）視為已終止，避免在沒有 init 回收孤兒的容器裡誤判。
+- 範圍外：
+  - 第 1 項（Platform CD 不等 Go 端的 API Gateway 路由檢查）：審查仍標為未解決，使用者先前決定維持後續事項。
+  - 公開入口偵測那則意見：任務 2.5 已修正（化簡後不是文字時回報錯誤），審查這一輪沒有重新判斷所以仍標為未解決，不另外處理。
+
 ## Implementation Contract
 
 **行為（合併後）**
@@ -205,6 +218,10 @@ PR #78 第二次推送（commit `fccf081`）的 LKAIKit Review 結論是「有�
   - 根套件的公開入口偵測：`Principal`、`RouteKey` 化簡後不是文字時回傳錯誤。
   - `platform` 的匯出名稱對照：photo-resources 與 ai-parser 的匯出名稱有交集時失敗，列出名稱與兩邊的輸出名稱。
   - `infra/contract/workflows`：四個 CI 的 `go test` 看守共用一個「指令逐字等於 `go test -race <套件>`」的檢查；行為測試的腳本逾時時終止整個行程群組，並以 `WaitDelay` 限制等待輸出管線的時間。
+- 第三次 AI 審查的補強（見決策「PR #78 第三次 AI 審查的修正」）：
+  - `platform` 的匯出名稱對照：被匯出的輸出帶 `Condition` 時回報問題。
+  - 行為測試的腳本執行：任何結束方式都在回傳前終止這次指令的行程群組；Linux 上殭屍行程視為已終止。
+  - 三份後端 README 的發版流程與 `infra/README.md` 的平台部署說明限定正式參數檔；長期關閉 AI 的步驟補上同一個 PR 要更新的一致性檢查。
 
 **失敗模式**
 
