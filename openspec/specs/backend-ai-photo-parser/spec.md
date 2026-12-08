@@ -1000,18 +1000,20 @@ The Go backend SHALL keep its semantic version in `apps/backend-go/VERSION`. Whe
 
 #### Scenario: Skip an unchanged Go version
 
+- **GIVEN** the Go version already has a `backend-go-v` tag
 - **WHEN** a commit that changes the AI parser template without bumping `apps/backend-go/VERSION` is pushed to `main` and passes Backend Go CI
 - **THEN** Backend Go CD reports a notice that the AI parser template changed since the last Go release, pushes no image, and updates no stack
 
 #### Scenario: Report unreleased Go source changes
 
+- **GIVEN** the Go version already has a `backend-go-v` tag
 - **WHEN** a commit that changes Go source under `apps/backend-go` without bumping `apps/backend-go/VERSION` is pushed to `main` and passes Backend Go CI
 - **THEN** Backend Go CD reports a notice that the Go source changed since the last Go release, pushes no image, and updates no stack
 
 #### Scenario: Keep Python and Go releases independent
 
 - **WHEN** a commit that bumps only the Python backend version is pushed to `main`
-- **THEN** Backend CD updates the production photo resources and API Gateway stacks, and the production AI parser stack is not updated
+- **THEN** Backend CD updates the production photo resources stack, and neither the production AI parser stack nor the production API Gateway stack is updated
 
 #### Scenario: Do not release Go after a failed stack update
 
@@ -1019,49 +1021,72 @@ The Go backend SHALL keep its semantic version in `apps/backend-go/VERSION`. Whe
 - **THEN** Backend Go CD fails and no `backend-go-v` tag or Release is created
 
 <!-- @trace
-source: 02-launch-ai-parser-in-production
-updated: 2026-12-04
+source: 04-add-platform-release-line
+updated: 2026-12-08
 code:
   - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
   - .github/workflows/deploy-backend-component.yml
-  - .github/workflows/deploy-pages.yml
+  - .github/workflows/deploy-component.yml
+  - .github/workflows/deploy-test.yml
+  - .github/workflows/infra-ci.yml
+  - .github/workflows/platform-cd.yml
+  - .github/workflows/platform-ci.yml
   - CLAUDE.md
   - README.md
   - apps/backend-go/README.md
-  - apps/backend-go/VERSION
+  - apps/backend/CLAUDE.md
   - apps/backend/README.md
-  - apps/backend/pyproject.toml
-  - apps/web/.env.example
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/src/vite-env.d.ts
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
   - infra/README.md
-  - infra/account-bootstrap.yaml
   - infra/ai-parser.yaml
-  - infra/api-gateway.yaml
-  - infra/params/naver-account-bootstrap.json
-  - infra/params/prod-ai-parser.json
-  - infra/params/prod-api-gateway.json
-  - infra/params/prod-photo-resources.json
-  - infra/params/test-api-gateway.json
-  - infra/params/test-photo-resources.json
-  - infra/photo-resources.yaml
+  - infra/contract/account_ids.go
+  - infra/contract/aiparser/doc.go
+  - infra/contract/collect.go
+  - infra/contract/deletion.go
+  - infra/contract/doc.go
+  - infra/contract/environment_view.go
+  - infra/contract/platform/doc.go
+  - infra/contract/platform/paths.go
+  - infra/contract/public_entry.go
+  - infra/contract/retired_whats_new.go
+  - infra/contract/shared/doc.go
+  - infra/contract/shared/paths.go
+  - infra/contract/values.go
+  - infra/platform/VERSION
+  - infra/platform/api-gateway.yaml
 tests:
   - apps/backend-go/infra_contract_test.go
-  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
-  - apps/web/src/__tests__/lib/api/client.test.ts
-  - infra/contract/account/account_bootstrap_test.go
-  - infra/contract/account/policy_test.go
+  - infra/contract/account/identifiers_test.go
   - infra/contract/aiparser/ai_parser_test.go
+  - infra/contract/aiparser/helpers_test.go
+  - infra/contract/deletion_test.go
+  - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/exports_test.go
+  - infra/contract/platform/helpers_test.go
+  - infra/contract/platform/public_entry_test.go
+  - infra/contract/public_entry_test.go
   - infra/contract/shared/api_gateway_test.go
+  - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
+  - infra/contract/shared/public_entry_test.go
   - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_ci_test.go
   - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
   - infra/contract/workflows/deploy_test_test.go
   - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/image_build_rules_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/output_limit_test.go
+  - infra/contract/workflows/permission_rules_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/process_group_other_test.go
+  - infra/contract/workflows/process_group_unix_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
 -->
