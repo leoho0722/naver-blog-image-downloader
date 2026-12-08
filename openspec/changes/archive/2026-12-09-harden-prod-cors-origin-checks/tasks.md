@@ -16,6 +16,7 @@
 ## 4. 驗收與封存
 
 - [x] 4.1 [after: 3.2] 執行 `/spectra-verify harden-prod-cors-origin-checks`，確認任務與 design 的 Implementation Contract 都對得上；驗證：verify 報告沒有 Critical。
-- [ ] 4.2 [after: 4.1] 以正體中文 Conventional Commits（type `test`、scope `infra`，body 用列點）提交並開 PR，PR 說明寫 `Closes #84`；Infra CI、Platform CI、Backend Go CI 通過，PR 的 AI 審查依 design 決策「合併門檻：#84 的四個勾選項做完就停」處理，延後的項目在 #81 留言記錄，並在原討論串回覆後 resolve；驗證：PR 頁面三個 CI 都通過，AI 審查的討論串都已回覆。
-- [ ] 4.3 [after: 4.2] 使用者確認 AI 審查只剩延後到 #81 的項目，同意結束審查循環；驗證：使用者在對話中明確同意。
-- [ ] 4.4 [after: 4.3] 在同一個 PR 的分支執行 `/spectra-archive harden-prod-cors-origin-checks` 並推上去，讓實作與封存一起合併；驗證：change 移到 `openspec/changes/archive/` 底下、`spectra list` 不再列出它，推上去後三個 CI 仍然通過。
+- [x] 4.2 [after: 4.1] 以正體中文 Conventional Commits（type `test`、scope `infra`，body 用列點）提交並開 PR，PR 說明寫 `Closes #84`；Infra CI、Platform CI、Backend Go CI 通過，PR 的 AI 審查依 design 決策「合併門檻：#84 的四個勾選項做完就停」處理，延後的項目在 #81 留言記錄，並在原討論串回覆後 resolve；驗證：PR 頁面三個 CI 都通過，AI 審查的討論串都已回覆。
+  - 紀錄（2026-12-09，PR #85）：Infra CI、Platform CI、Backend Go CI 的檢查全部通過；`LKAIKit Review` 因額度不足失敗、沒有產生審查意見，使用者指示不處理。`/spectra-verify` 的 Suggestion（`TestBrowserOriginProblem` 鎖住回報的原因）依合併門檻記到 #81。
+- [x] 4.3 [after: 4.2] 使用者確認 AI 審查只剩延後到 #81 的項目，同意結束審查循環；驗證：使用者在對話中明確同意。
+- [x] 4.4 [after: 4.3] 在同一個 PR 的分支執行 `/spectra-archive harden-prod-cors-origin-checks` 並推上去，讓實作與封存一起合併；驗證：change 移到 `openspec/changes/archive/` 底下、`spectra list` 不再列出它，推上去後三個 CI 仍然通過。
