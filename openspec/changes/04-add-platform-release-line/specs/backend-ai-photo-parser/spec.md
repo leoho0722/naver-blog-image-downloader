@@ -11,11 +11,13 @@ The Go backend SHALL keep its semantic version in `apps/backend-go/VERSION`. Whe
 
 #### Scenario: Skip an unchanged Go version
 
+- **GIVEN** the Go version already has a `backend-go-v` tag
 - **WHEN** a commit that changes the AI parser template without bumping `apps/backend-go/VERSION` is pushed to `main` and passes Backend Go CI
 - **THEN** Backend Go CD reports a notice that the AI parser template changed since the last Go release, pushes no image, and updates no stack
 
 #### Scenario: Report unreleased Go source changes
 
+- **GIVEN** the Go version already has a `backend-go-v` tag
 - **WHEN** a commit that changes Go source under `apps/backend-go` without bumping `apps/backend-go/VERSION` is pushed to `main` and passes Backend Go CI
 - **THEN** Backend Go CD reports a notice that the Go source changed since the last Go release, pushes no image, and updates no stack
 

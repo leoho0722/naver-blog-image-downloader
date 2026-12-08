@@ -34,12 +34,13 @@ When Backend CI succeeds for a push to `main` and the backend version has no rel
 
 #### Scenario: Do not deploy an outdated commit
 
-- **GIVEN** a commit with version `1.6.2` and a later commit with version `1.6.3` are merged to `main` in that order
+- **GIVEN** a commit with version `1.6.2` and a later commit with version `1.6.3` are merged to `main` in that order, and no `backend-v1.6.2` tag exists
 - **WHEN** Backend CI for the `1.6.2` commit finishes after the `1.6.3` commit is on `main`
 - **THEN** Backend CD for the `1.6.2` commit fails, pushes no image, updates no stack, and creates no tag
 
 #### Scenario: Skip an unchanged backend version
 
+- **GIVEN** the backend version already has a `backend-v` tag
 - **WHEN** a commit that changes the photo resources template without bumping the backend version is pushed to `main` and passes Backend CI
 - **THEN** Backend CD succeeds, pushes no image, updates no stack, creates no tag or Release, and its notices say which of the three deployed paths changed since the release tag
 
@@ -75,7 +76,7 @@ The platform release line SHALL keep its semantic version in `infra/platform/VER
 
 #### Scenario: Skip an unchanged platform version
 
-- **GIVEN** the platform version already has a `platform-v` tag
+- **GIVEN** the platform version already has a `platform-v` tag and no commit since that tag changed `infra/platform/`
 - **WHEN** a commit that changes only `infra/params/prod-api-gateway.json` is pushed to `main` and passes Platform CI
 - **THEN** Platform CD succeeds, updates no stack, creates no tag or Release, and its notices mark `infra/params/prod-api-gateway.json` as changed and `infra/platform` as unchanged since the release tag
 
@@ -91,7 +92,7 @@ The platform release line SHALL keep its semantic version in `infra/platform/VER
 
 #### Scenario: Do not deploy an outdated platform commit
 
-- **GIVEN** a commit with platform version `1.0.1` and a later commit with platform version `1.0.2` are merged to `main` in that order
+- **GIVEN** a commit with platform version `1.0.1` and a later commit with platform version `1.0.2` are merged to `main` in that order, and no `platform-v1.0.1` tag exists
 - **WHEN** Platform CI for the `1.0.1` commit finishes after the `1.0.2` commit is on `main`
 - **THEN** Platform CD for the `1.0.1` commit fails and updates no stack
 
