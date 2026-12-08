@@ -8,7 +8,7 @@ import (
 )
 
 // publicEntrySample 是偵測函式的自我檢查用的小模板，不含任何帳號識別值：
-// 一個 Function URL、一條 Principal 為 * 的權限、一條 ANY 路由，以及三個不該被誤判的資源 (指定服務的權限、POST 路由、
+// 一個 Function URL、一條 Principal 為 * 的權限、一條 ANY 路由、一條 $default 路由，以及三個不該被誤判的資源 (指定服務的權限、POST 路由、
 // 另一條只授權給 API Gateway 的權限)；DormantUrl 帶一個永遠不成立的條件，只有「不論條件」的掃描找得到它。
 // 另外有三個把公開入口藏在 Fn::If 沒被選中的分支 (DormantEnabled 永遠不成立，所以目前實際化簡的值都是安全的)：
 // HiddenPrincipalPermission (Principal 的真分支是 *)、HiddenNestedPrincipalPermission (藏在巢狀 Fn::If 的分支)、
@@ -39,6 +39,11 @@ Resources:
     Properties:
       ApiId: some-api
       RouteKey: ANY /something
+  DefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: $default
   PostRoute:
     Type: AWS::ApiGatewayV2::Route
     Properties:
@@ -108,7 +113,7 @@ func newPublicEntryView(t *testing.T, content string) *EnvironmentView {
 }
 
 // TestPublicEntryDetectorFindsKnownPatterns 確認偵測函式本身有效：
-// Function URL、Principal 為 * 的權限與 ANY 路由都抓得到，指定服務的權限與 POST 路由不會誤報；
+// Function URL、Principal 為 * 的權限、ANY 路由與 $default 路由都抓得到，指定服務的權限與 POST 路由不會誤報；
 // 帶不成立條件的 Function URL 只有「不論條件」的掃描找得到，「實際會建立」的掃描不會列出它；
 // Principal 或 RouteKey 寫成 Fn::If 時 (含巢狀)，公開入口藏在目前沒被選中的分支也抓得到，兩個分支都安全的不會誤報。
 // photo-resources 與 API Gateway 兩份模板的公開入口檢查共用 FindPublicEntryPoints，所以這個自我檢查只在根套件做一次。
@@ -133,13 +138,20 @@ func TestPublicEntryDetectorFindsKnownPatterns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("掃描實際會建立的資源失敗：%v", err)
 	}
-	requireIDs("實際會建立的資源裡的公開入口", logicalIDs(activeFindings), []string{"AnyRoute", "HiddenAnyRoute", "HiddenNestedPrincipalPermission", "HiddenPrincipalPermission", "PublicPermission", "PublicUrl"})
+	requireIDs("實際會建立的資源裡的公開入口", logicalIDs(activeFindings), []string{"AnyRoute", "DefaultRoute", "HiddenAnyRoute", "HiddenNestedPrincipalPermission", "HiddenPrincipalPermission", "PublicPermission", "PublicUrl"})
+
+	// $default 路由的原因說明要提到 $default，讓看到公開入口清單的人知道它是哪一種路由。
+	for _, finding := range activeFindings {
+		if finding.LogicalID == "DefaultRoute" && !strings.Contains(finding.Reason, "$default") {
+			t.Errorf("DefaultRoute 的原因說明要提到 $default，實際是：%s", finding.Reason)
+		}
+	}
 
 	declaredFindings, err := FindPublicEntryPoints(view, view.Template.Resources)
 	if err != nil {
 		t.Fatalf("掃描全部宣告的資源失敗：%v", err)
 	}
-	requireIDs("全部宣告的資源裡的公開入口", logicalIDs(declaredFindings), []string{"AnyRoute", "DormantUrl", "HiddenAnyRoute", "HiddenNestedPrincipalPermission", "HiddenPrincipalPermission", "PublicPermission", "PublicUrl"})
+	requireIDs("全部宣告的資源裡的公開入口", logicalIDs(declaredFindings), []string{"AnyRoute", "DefaultRoute", "DormantUrl", "HiddenAnyRoute", "HiddenNestedPrincipalPermission", "HiddenPrincipalPermission", "PublicPermission", "PublicUrl"})
 }
 
 // publicEntryUnresolvedHeader 是「無法確認」自我檢查用模板的開頭 (資源段落接在它後面，縮排兩格)：

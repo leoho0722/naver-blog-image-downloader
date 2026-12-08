@@ -11,7 +11,7 @@
 // 以及 shared 與 platform 子套件共用的檢查邏輯 (刪除政策分類表連 aiparser 也共用)：
 //   - environment_view.go：模板套上某個環境的參數檔之後的檢視 (EnvironmentView)，含各種內建函式的化簡 (Render、Fn::Sub 等)。
 //   - values.go 與 collect.go：化簡後的取值輔助，以及走訪節點收集文字、內建函式名稱與 Fn::If 條件名稱的函式。
-//   - public_entry.go：公開入口偵測 (Function URL、Principal 為 * 的呼叫權限、ANY 路由)。
+//   - public_entry.go：公開入口偵測 (Function URL、Principal 為 * 的呼叫權限、ANY 路由與 $default 路由)。
 //   - deletion.go：刪除政策分類表與檢查；photo-resources、API Gateway 與 AI 解析器三份模板共用同一張表，只在這裡維護。
 //   - account_ids.go：模板與參數檔不可以寫死 12 位數帳號 ID 的偵測。
 //   - retired_whats_new.go：已移除的 What's New 痕跡偵測。

@@ -10,7 +10,7 @@ import (
 //
 // TestPlatformTemplatesDefineNoPublicEntryPoints 確認 API Gateway 模板 (api-gateway) 沒有公開入口：
 // 以正式參數檔求值時 (本變更要求的情境)，實際會建立的資源不含 AWS::Lambda::Url、Principal 為 * 的 AWS::Lambda::Permission，
-// 也不含 RouteKey 以「ANY 」開頭的路由；以測試參數檔求值時也檢查一次。
+// 也不含 RouteKey 以「ANY 」開頭或等於 $default 的路由；以測試參數檔求值時也檢查一次。
 // 另外不論條件是否成立，模板裡「宣告的」每個資源都檢查一次：不能把公開入口藏在關閉的開關後面再靠參數檔打開。
 // Principal 與 RouteKey 寫成 Fn::If 時，每個分支的字面值都一起判斷，不能把公開入口藏在目前沒被選中的分支。
 // 偵測的做法在根套件的 contract.FindPublicEntryPoints，它的自我檢查 (TestPublicEntryDetectorFindsKnownPatterns) 也只在根套件做一次。

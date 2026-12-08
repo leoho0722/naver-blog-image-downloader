@@ -243,6 +243,29 @@ PR #78 第九次推送（commit `3f275cd`）的四個 CI 都是 success；PR AI 
   - 讀版號改用 sed 後會接受引號後有多餘文字的無效 TOML（第 6 項，第 3 段原始回答）：Backend CI 在 `apps/backend` 以 `uv sync --locked` 嚴格解析 `pyproject.toml`，無效的 TOML 會讓 Backend CI 失敗，Backend CD 只在 Backend CI 成功後執行，所以進不到部署。
   - LKAIKit 的 Anthropic API 額度由使用者處理；額度不足時下一輪審查仍會改用備用供應商。
 
+### PR #78 第十次 AI 審查的修正
+
+PR #78 第十次推送（commit `11defed`）的四個 CI 與 PR AI Review 都是 success（LKAIKit 的主要供應商額度仍不足，三段都由備用的 codex 完成），確認上一輪 3 項已修正，另提出 8 項建議修正；使用者原本決定修 1、2、3、5、6、8，4、7 不改，之後依決策「PR #78 的合併門檻」改為只修 1、2、8，3、5、6 移到後續事項。
+
+- 範圍內：
+  - 部署失敗後的狀態判斷再放寬到所有可以更新的穩定狀態：`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以重試（建立或匯入後沒更新過的 stack，更新前就失敗時會停在 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`）；`ROLLBACK_COMPLETE` 是建立失敗，不能更新。`infra/README.md` 與 Migration Plan 一併修改。
+  - 公開入口偵測：`AWS::ApiGatewayV2::Route` 的 `RouteKey` 等於 `$default`（接收所有沒命中其他路由的請求）也算公開入口，和 `ANY ` 開頭的路由一樣。
+  - Migration Plan 第 5 步的回復指令都寫出 `--profile` 與 `--region`，沿用第 2 步核對過的正式帳號。
+- 範圍外（不改，理由回覆在討論串並記在這裡）：
+  - 第 3（必要步驟的訊息遮蔽步驟名稱的數字）、5（映像輸入完整但與 stack 不相容的兩個行為測試反例）、6（必要檢查 job 的 checkout 只能測觸發的 commit）項：屬於看守加強與測試補強，依決策「PR #78 的合併門檻」移到後續事項。
+  - 必要步驟生效的 `shell`（第 4 項）：要刻意寫成 `bash -n {0}` 這類只檢查語法的設定才會讓指令不執行，不是會不小心發生的改動；看守的目標是擋下不小心的漂移，這一項記成已知限制。
+  - 逐行讀版號遇到三引號多行字串（第 7 項）：讀不到版號或讀到多行時，版號步驟的 `X.Y.Z` 格式檢查都會在建置映像前明確失敗，不會讀錯版號；`apps/backend/pyproject.toml` 目前也沒有多行字串。和第九次審查第 6 項的理由相同。
+
+### PR #78 的合併門檻
+
+Supersedes：決策「PR #78 第十次 AI 審查的修正」原本列入範圍內的第 3、5、6 項（任務 3.20、3.21、3.22 在完成前取消），改列後續事項。
+
+PR #78 的 AI 審查跑了十輪，每輪 4–8 項建議修正，沒有收斂：每輪的修正本身增加新的審查範圍（PR 已有 68 個檔案），部分項目是前一輪修正帶進來的，而「CI 看守能不能被刻意的設定繞過」沒有盡頭。使用者決定之後套用合併門檻。
+
+- 本 PR 只修會讓平台發版線部署錯誤、或維運照著文件做會出事的問題（例如部署失敗後的狀態判斷、回復指令指向錯誤的帳號、公開入口漏判）。
+- 看守再加強、測試覆蓋補強、訊息細節等，記進「後續事項」的看守補強清單，不在本 PR 逐輪修正；之後的 AI 審查提出這類項目時，同樣直接記進清單，在討論串回覆移到後續後 resolve。
+- 5.1 的完成條件不變（四個 CI 通過、PR AI Review 沒有擋合併的問題），「擋合併的問題」以這個門檻判斷：AI 審查只剩看守補強這類項目時，由使用者決定是否結束審查循環並勾選 5.1。
+
 ## Implementation Contract
 
 **行為（合併後）**
@@ -322,13 +345,16 @@ PR #78 第九次推送（commit `3f275cd`）的四個 CI 都是 success；PR AI 
   - 公開入口偵測：`AWS::SSM::Parameter::Value<…>` 型別的參數視為沒有值。
   - CI 看守：指令不符的訊息遮蔽數字；續行依 bash 行為接回；Infra CI 的 `cfn-lint` 比對 `run` 全文。
   - 行為測試：以監督行程維持群組，終止群組後才回收。
-  - 文件：`UPDATE_COMPLETE` 與 `UPDATE_ROLLBACK_COMPLETE` 都可以再更新；指令指定區域，交接預覽先核對 `StackId`。
+  - 文件：`UPDATE_COMPLETE` 與 `UPDATE_ROLLBACK_COMPLETE` 都可以再更新（第十次審查再擴大為所有可以更新的穩定狀態，見下方）；指令指定區域，交接預覽先核對 `StackId`。
 - 第九次 AI 審查的補強（見決策「PR #78 第九次 AI 審查的修正」）：
   - 公開入口偵測：`AWS::` 虛擬參數以外留下的 `${名稱}`（資源的 `Ref`、`Fn::GetAtt`）回報無法確認。
   - 部署映像的四個步驟的 `if` 逐字等於有映像的條件。
   - `go test` 看守：workflow、job、步驟的 `env` 不能設定 `GOFLAGS`，步驟也不能寫入它。
   - 略過發版的報告：正式參數檔有變更時回報 1 個 commit 的行為測試。
   - 文件：交接預覽的行內指令寫出 profile 與區域。
+- 第十次 AI 審查的補強（見決策「PR #78 第十次 AI 審查的修正」）：
+  - 文件：所有可以更新的穩定狀態都可以重試；回復指令寫出 profile 與區域。
+  - 公開入口偵測：`RouteKey` 等於 `$default` 也算公開入口。
   - 三份後端 README 的發版流程與 `infra/README.md` 的平台部署說明限定正式參數檔；長期關閉 AI 的步驟補上同一個 PR 要更新的一致性檢查。
 
 **失敗模式**
@@ -376,7 +402,7 @@ PR #78 第九次推送（commit `3f275cd`）的四個 CI 都是 success；PR AI 
 3. （可選，由使用者以有權限的 profile 執行）合併前對 `prod-api-gateway` 做一次漂移偵測（`aws cloudformation detect-stack-drift` 後以 `describe-stack-resource-drifts` 查看），當作交接的基準：空的變更集只證明模板沒變，不證明 stack 之外沒有人改過。
 4. 合併：Platform CI 通過後 Platform CD 第一次執行，部署 `prod-api-gateway`（預期沒有變更）並建立 `platform-v1.0.0`；Backend CD、Backend Go CD 略過。
 5. 回復方式：
-   - Platform CD 的部署失敗：CloudFormation 會自動回滾，但失敗不保證 stack 已經回到原狀，重試或提交修正之前先確認 stack 狀態（`aws cloudformation describe-stacks --stack-name prod-api-gateway --region ap-northeast-1 --query 'Stacks[0].StackStatus'`）：失敗發生在更新開始之前（例如取得憑證或建立變更集時）stack 會維持 `UPDATE_COMPLETE`，更新開始後失敗則會回滾到 `UPDATE_ROLLBACK_COMPLETE`，這兩種都可以再更新；`UPDATE_ROLLBACK_IN_PROGRESS` 要等回滾結束；`UPDATE_ROLLBACK_FAILED` 要先以 `describe-stack-events` 找出回滾失敗的原因、排除後執行 `aws cloudformation continue-update-rollback`，回到 `UPDATE_ROLLBACK_COMPLETE` 並確認正式 API 可用之後，才依失敗原因重跑或提交修正。暫時性的失敗在原本的 run 選「Re-run failed jobs」（重跑使用原本的 commit 與 workflow 檔）。需要新 commit 的修正：修正若動到 Platform CI 的觸發路徑（例如模板或正式參數檔），合併後就會重新觸發，版號仍是 `1.0.0`、tag 不存在就會再部署；若只動到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`），合併不會觸發 Platform CI，要在同一個 PR bump `infra/platform/VERSION`（例如改成 `1.0.1`），合併後由新的 Platform CI 觸發 Platform CD 部署修正後的 commit。
+   - Platform CD 的部署失敗：CloudFormation 會自動回滾，但失敗不保證 stack 已經回到原狀，重試或提交修正之前先以第 2 步核對過的同一個正式 profile 與區域確認 stack 狀態（`aws cloudformation describe-stacks --profile naver-prod-deployer --region ap-northeast-1 --stack-name prod-api-gateway --query 'Stacks[0].StackStatus'`；下面的 `describe-stack-events` 與 `continue-update-rollback` 也都加上同樣的 `--profile` 與 `--region`）：失敗發生在更新開始之前（例如取得憑證或建立變更集時）stack 會維持原本的穩定狀態（建立或匯入後沒更新過的 stack 是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`，更新過的是 `UPDATE_COMPLETE`），更新開始後失敗則會回滾到 `UPDATE_ROLLBACK_COMPLETE`；`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗，不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS` 要等回滾結束；`UPDATE_ROLLBACK_FAILED` 要先以 `describe-stack-events` 找出回滾失敗的原因、排除後執行 `aws cloudformation continue-update-rollback`，回到 `UPDATE_ROLLBACK_COMPLETE` 並確認正式 API 可用之後，才依失敗原因重跑或提交修正。暫時性的失敗在原本的 run 選「Re-run failed jobs」（重跑使用原本的 commit 與 workflow 檔）。需要新 commit 的修正：修正若動到 Platform CI 的觸發路徑（例如模板或正式參數檔），合併後就會重新觸發，版號仍是 `1.0.0`、tag 不存在就會再部署；若只動到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`），合併不會觸發 Platform CI，要在同一個 PR bump `infra/platform/VERSION`（例如改成 `1.0.1`），合併後由新的 Platform CI 觸發 Platform CD 部署修正後的 commit。
    - 要退回由 Backend CD 部署 API Gateway：revert 這個 PR，並由使用者一併刪除 `platform-v1.0.0` 的 tag 與 Release（否則日後重新合併時 Platform CD 會因 tag 已存在而略過，第一次接手部署的驗收不會發生，tag 也指向被 revert 的 commit）；不刪的話，重新合併時把版號改成 `1.0.1`。revert 後模板回到 `infra/api-gateway.yaml`，內容、stack 名稱與參數檔都沒有變。
    - revert 只在還沒有後續平台發版時適用：之後再 revert，API Gateway 會交回 Backend CD，但 Python 的版號已經發布，Backend CD 只會略過，不會部署。那時改以平台線往前修正，或依 `infra/README.md` 的平台緊急回復處理。
 
@@ -391,3 +417,9 @@ PR #78 第九次推送（commit `3f275cd`）的四個 CI 都是 success；PR AI 
 - CI/CD 對齊第二批：跨線的看守規則（concurrency group 互不相同、區域相同、tag 前綴互不為開頭、每個正式 stack 只屬於一條線）改成對一張發版線表逐對檢查，加入 Web 時不必再寫一份；共用部署 workflow 的測試從 `backend_cd_test.go` 搬出（workflow 已在這個 change 改名為 `deploy-component.yml`，測試檔還沒搬）。
 - Platform CD 的部署關卡不含 Go 端 `apps/backend-go/infra_contract_test.go` 對 API Gateway 模板（AI 路由與呼叫權限路徑）的檢查：它只在 Backend Go CI 執行，main 上 Backend Go CI 失敗不會擋下平台部署。PR 階段兩邊都會執行，拆線前 Backend CD 也沒有等它，所以不是回歸（PR #78 的 AI 審查提出，第二次審查再次提出，使用者決定維持後續事項）；之後若要擋，再評估把這項檢查搬進 `infra/contract/platform` 或讓 Platform CD 等 Backend Go CI。
 - 反方向也有同樣的缺口（PR #78 第四次 AI 審查提出）：只改提供方（photo-resources 或 ai-parser）的 export 時，`platform` 的名稱衝突與匯入對照（`TestAPIGatewayImportsMatchExportedNames`）只在 Infra CI 執行，Backend CD 與 Backend Go CD 不等它，可能送出注定被 CloudFormation 拒絕的正式更新（失敗會回滾，不改到現有資源）。和上一項一起評估：讓提供方的 CI 也執行這項對照，或改成發版線之間的共同關卡。
+- CI 看守補強清單（依決策「PR #78 的合併門檻」移出本 PR，之後另開 change 一起處理；之後 AI 審查提出的同類項目也加在這裡）：
+  - 必要步驟的看守（`unconditionalCheckProblems`）在訊息裡印出的步驟名稱也經過數字遮蔽（第十次 AI 審查第 3 項）。
+  - 映像輸入的行為測試補兩個反例：三個映像輸入都填但沒有 stack 接收映像、三個都不填卻有 stack 接收映像（第十次第 5 項；`deploy-component.yml` 這兩個拒絕分支目前只有靜態檢查）。
+  - CI 必要檢查 job 的 checkout 只測觸發的 commit：不能指定 `repository`，`ref` 只能不寫或寫成事件本身的 commit；不小心寫成 `ref: main` 時 CI 測到的可能是另一個 commit（第十次第 6 項）。
+  - 必要步驟生效的 `shell`（第十次第 4 項，目前記為已知限制）：要刻意寫成 `bash -n {0}` 這類設定才會發生；若要處理，比照工作目錄依步驟、job、workflow 的順序檢查生效的 shell。
+- 公開入口的 spec 文字：主 spec `infrastructure-environments` 的公開入口情境只寫「沒有以 `ANY ` 開頭的路由」，任務 2.14 讓實作另外擋下 `$default` 路由（比 spec 嚴格，不違反 spec）；下次修改這個 spec 時把 `$default` 寫進去。
