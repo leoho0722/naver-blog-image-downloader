@@ -59,7 +59,7 @@
 
 ## 5. 驗收
 
-- [ ] 5.1 [after: 2.14, 4.10, 4.11, 4.12] PR 驗收：開 PR 後，Backend CI、Backend Go CI、Infra CI 與新的 Platform CI 都被觸發並通過，PR AI Review 沒有擋合併的問題；verification：以 `gh pr checks` 與各 run 的結論確認，run id 記在變更紀錄。
+- [x] 5.1 [after: 2.14, 4.10, 4.11, 4.12] PR 驗收：開 PR 後，Backend CI、Backend Go CI、Infra CI 與新的 Platform CI 都被觸發並通過，PR AI Review 沒有擋合併的問題；verification：以 `gh pr checks` 與各 run 的結論確認，run id 記在變更紀錄。
 - [ ] 5.2 [after: 5.1] 合併後驗收（使用者合併 PR 之後）：合併前由使用者預覽第一次交接的變更集（只建立、不執行，指令見 design Migration Plan 第 2 步），結果必須是沒有變更才合併，非空時不合併、列出差異並刪除變更集；合併前確認 Actions 上沒有執行中或等待中的 Backend CD run（可選：使用者先對 `prod-api-gateway` 做一次漂移偵測當作交接基準，見 design Migration Plan）；合併後 main 上的 Platform CI 成功，Platform CD 結論 success，deploy job 的 log 顯示 `prod-api-gateway` 沒有變更，`platform-v1.0.0` 的 tag 與標題「Platform v1.0.0」的 Release 建立在合併的 commit 上；Backend CD 略過，notice 是三個路徑，Backend Go CD 略過，兩者的 `Warn if main's version is unreleased` 步驟都沒有輸出 warning；verification：`gh run list`／`gh run view` 的 log 與 job 結論、`git ls-remote --tags origin 'platform-v*'`、`gh release view platform-v1.0.0`，run id 記在變更紀錄。這個 change 在 5.2 完成後另開 PR 封存。
   - spectra-exclude: delivery-pipelines / Release the first platform version / Take over the stack without changes | 需要真實的 CloudFormation 部署才能觀察，本機與 CI 的測試觀察不到；由本任務合併後 Platform CD 的 deploy job log 驗收
 
@@ -152,3 +152,4 @@
 - 2026-12-08 5.1 第十二次推送（commit `9bf844d`，PR #78）：Infra CI `48058557926`、Backend CI `48058557884`、Backend Go CI `48058557932`、Platform CI `48058557893`、PR AI Review `48058558006` 都是 success；LKAIKit Review 確認上一輪 A、B 已修正，另提出 7 項（4 項與後續清單重複，已回覆並 resolve；3 項新的維運文件問題），所以 5.1 不勾選。
 - 2026-12-08 ingest（第十六次）：使用者決定修第十二次審查的 1（發版檢查清單的預演前提）、2（漂移偵測要等完成），3（緊急回復沒有 `set -e`）列後續，並在這輪推送後四個 CI 通過就勾選 5.1、不再等下一輪 AI 審查。新增任務 4.12；Migration Plan 第 3 步改為輪詢漂移偵測狀態，第 5 步的 `describe-stack-events` 寫出完整指令；design 新增決策「PR #78 第十二次 AI 審查的修正與審查循環的結束」。5.1 改為在 4.12 之後。spec 不變；不升版號。
 - 2026-12-08 apply 4.12（主對話直接修改，只有一句文件）：`infra/README.md` 發版檢查清單的預演項目補上「合併後、bump 版號之前執行 Deploy Test」的前提（目前宣告的版號已有對應的發版 tag；沒有 tag 時合併後 CI 成功就會觸發正式部署，只能在合併前用分支的模板在本機預演）。驗收的檢查符合預期。只改文件，沒有程式碼變更。
+- 2026-12-08 5.1 第十三次推送（commit `2e5ff73`，PR #78）：Infra CI `48059882939`、Backend CI `48059882917`、Backend Go CI `48059882972`、Platform CI `48059883023` 都是 success。依決策「PR #78 第十二次 AI 審查的修正與審查循環的結束」，四個 CI 通過即勾選 5.1，不等 PR AI Review `48059882964`（勾選時仍在執行）；它與之後的 AI 審查意見不在本 PR 修正，由後續的看守補強 change 整理處理。先前各輪已解決或列入後續的討論串都已回覆；未 resolve 的只剩後續事項的四則（Go 路由檢查、提供方 CD 不等 export 對照、同版號競爭兩則）與等待 AI 確認的修正。
