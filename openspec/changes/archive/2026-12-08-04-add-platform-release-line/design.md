@@ -181,7 +181,7 @@ PR #78 第四次推送（commit `cc43f15`）的 LKAIKit Review 確認上一輪 5
 PR #78 第五次推送（commit `4043cce`）的四個 CI 與 PR AI Review 都是 success，LKAIKit Review 確認上一輪 5 項已修正，另提出 4 項建議修正；查證後都成立，使用者決定全部修正，並一併修正同型的 Backend Go CI 對 `apps/backend-go` 的測試。
 
 - 範圍內：
-  - 根套件的自測回到三條發版線的 CI：把共用函式搬到 `infra/contract` 根套件之後（決策「共用函式移到 infra/contract 根套件」），公開入口偵測、刪除政策分類表等共用函式的自測只剩 Infra CI 會執行；Platform CD、Backend CD、Backend Go CD 只等各自的 CI，偵測器退化成一律回傳空清單時，現有模板的「不得有公開入口」測試仍會通過，部署關卡擋不住。改成 Platform CI 執行 `. ./platform`、Backend CI 執行 `. ./shared`、Backend Go CI 的契約測試執行 `. ./aiparser`（`.` 是根套件；三條 CI 的觸發路徑本來就包含根套件的檔案）。這是本 change 搬到根套件造成的回歸。
+  - 根套件的自測回到三條發版線的 CI：把共用函式搬到 `infra/contract` 根套件之後（決策「API Gateway 的一致性檢查拆成 platform 子套件」的「共用的輔助函式放在根套件」），公開入口偵測、刪除政策分類表等共用函式的自測只剩 Infra CI 會執行；Platform CD、Backend CD、Backend Go CD 只等各自的 CI，偵測器退化成一律回傳空清單時，現有模板的「不得有公開入口」測試仍會通過，部署關卡擋不住。改成 Platform CI 執行 `. ./platform`、Backend CI 執行 `. ./shared`、Backend Go CI 的契約測試執行 `. ./aiparser`（`.` 是根套件；三條 CI 的觸發路徑本來就包含根套件的檔案）。這是本 change 搬到根套件造成的回歸。
   - 停用 Go 的測試結果快取：Go 判斷能不能沿用上次的測試結果時，不會重新檢查模組以外的檔案（`cmd/go/internal/test` 的 `computeTestInputsID` 對模組外的檔案直接略過）；契約測試讀的模板、參數檔與 workflow 都在 `infra/contract` 模組以外。CI 以 `actions/setup-go` 還原 Go 的快取，Go 程式沒變、只改了模板時，`go test` 可能直接顯示上次的 `(cached)` 成功結果，新模板沒有真的被檢查，CD 卻照樣接著部署。四個 CI 的 `go test` 都加上 `-count=1`；Backend Go CI 對 `apps/backend-go` 的 `go test -race ./...` 也會讀 `infra/platform/api-gateway.yaml`（模組外），同型一併加上，並新增它的看守。文件裡給開發者在本機執行的指令也一併加上（本機一樣會沿用快取）。
   - CI 指令的看守：Supersedes 決策「PR #78 第二次 AI 審查的修正」中「指令逐字等於 `go test -race <套件>`」的規定，改為逐字等於 `go test -race -count=1 <套件…>`（套件依序列出，例如 `. ./platform`）；並且不再只看 job 裡第一個含 `go test` 的步驟，改成收集整個 job 所有步驟的 `go test` 指令，要求剛好一個，再檢查它的工作目錄與安裝 Go 的順序。
   - 公開入口偵測遇到沒有值的參數：`Principal`、`RouteKey` 化簡後若仍含有模板參數的 `${名稱}`（參數沒有預設值、參數檔也沒有給值），代表部署時沿用 stack 現有的值（`aws cloudformation deploy` 對沒給的參數沿用現值），測試無從得知是不是 `*`，改成回報錯誤；虛擬參數（`${AWS::AccountId}` 等）與資源的 `Ref`、`Fn::GetAtt` 不受影響。目前的模板沒有這種寫法，屬於潛在漏洞。（之後由決策「PR #78 第六次 AI 審查的修正」改為：只有參數檔明確給值的參數才算有值，只有模板預設值的參數也回報錯誤。）
@@ -291,6 +291,14 @@ PR #78 第十二次推送（commit `9bf844d`）的四個 CI 與 PR AI Review 都
 - 範圍外：
   - 3：緊急回復的指令區塊沒有 `set -euo pipefail`，`aws cloudformation deploy` 失敗後最後的 `rm -rf` 仍會執行。`aws` 會在畫面印出失敗訊息，不會無聲失敗；Python、Go 的緊急回復在 `main` 上本來就是同樣的寫法。列進後續事項，四個緊急回復段落一起改。
 - 審查循環到此結束：之後 AI 審查的新意見一律記進後續事項，不在本 PR 修正。
+
+### 封存前補上 spec 情境的前提
+
+PR #78 合併、任務 5.2 驗收通過後，封存前處理 AI 審查循環結束後提出、移到後續的 spec 寫法項目（spec 情境的 GIVEN 少了實作本來就依賴的前提），因為封存會把 delta spec 併進主 spec，之後再改要另開 change：
+
+- 共用部署 workflow 先判斷 tag 是否存在，存在就略過、不再比對版號，所以「舊版提交應失敗」的情境要加上「舊版號沒有 tag」（`backend-v1.6.2`、`platform-v1.0.1`），「未 bump 就略過」的情境要加上「目前版號已有 tag」（Python 的 Skip an unchanged backend version、Go 的 Skip an unchanged Go version 與 Report unreleased Go source changes）；略過報告比較的是 tag 以來的整段歷史，所以 Skip an unchanged platform version 加上「tag 以來沒有 commit 改過 `infra/platform/`」。
+- 只補前提，不改情境名稱、WHEN、THEN 與 Example；實作與測試的行為本來就符合，不需要程式變更，也沒有新任務。
+- 範圍外：其餘移到後續的項目記在「後續事項」。
 
 ## Implementation Contract
 
@@ -454,3 +462,12 @@ PR #78 第十二次推送（commit `9bf844d`）的四個 CI 與 PR AI Review 都
   - 平台拒絕映像輸入的看守訊息只回報多出的輸入名稱，不印出值（第十一次 E）。
   - 讀版號的已知限制（第十一次 F）：若要處理，在不持有部署憑證的 build 或 Backend CI 比對 `tomllib` 解析的 `project.version` 與 sed 讀到的值，不一致就失敗。
 - 維運文件補強（第十二次 AI 審查第 3 項）：Python、Go、平台的緊急回復與其他以 `rm -rf "$WORK_DIR"` 結尾的指令區塊，改成在 `set -euo pipefail` 的 Bash 子 shell 裡執行並以 `trap` 清理暫存目錄，取檔或部署失敗時保留失敗的結束狀態。
+- 封存前整理的後續項目（PR #78 審查循環結束後的 AI 審查與 `/spectra-verify` 提出，討論串已回覆並 resolve）：
+  - 恢復正式節流的維運文件：先以 `aws cloudformation get-template` 讀取 `prod-api-gateway` 目前部署的模板，再依它與正式參數恢復，不以工作目錄的模板為準（這段文字在本 change 之前就存在）。
+  - 只重跑 release 的維運文件：部署成功、release 失敗後若已有後續部署，重跑前先核對 stack 目前的部署內容與 tag、Release 是否已建立，已有後續部署時依歷史發版處理。
+  - 交接或預覽正式變更集的文件：從已通過 CI 的提交建立乾淨的 worktree 執行並記錄提交 SHA（這次交接實際上是在工作目錄乾淨、HEAD 等於 PR 最新提交 `907fbbb` 時執行）。
+  - `platform` 的匯出名稱對照改成分別以 `test`、`prod` 參數求出有效的匯入與匯出再逐環境比對，只限測試環境的匯入不擋平台發版（目前的誤判方向是讓 CI 失敗，不會放行錯誤的模板）。
+  - Backend CD 的看守：略過發版的條件只准兩個通知步驟使用，其他非映像步驟一律不寫 `if`，補 `Validate inputs` 誤設條件的反例。
+  - 失敗訊息的遮蔽：Backend Go CD 跨線的區域比對只列出發版線名稱、不印原值；Platform CI 的 cfn-lint 版本檢查只回報步驟位置，不印完整的 `pip install` 參數。
+  - 略過報告的行為測試補平台的路徑：tag 用 `platform-v1.0.0`、tag 之後只有一個 commit 改 `infra/params/prod-api-gateway.json`，參數檔那一行是 1 個 commit、`infra/platform` 那一行沒有變更（`/spectra-verify` 建議；目前由 `platform_cd_test.go` 確認傳入的路徑，加上 Python 路徑的行為測試間接證明）。
+  - `aws-actions/configure-aws-credentials@v5` 以 Node.js 20 為目標，GitHub Actions 已改用 Node.js 24 強制執行並輸出棄用 warning（合併後的 Platform CD 觀察到）；升級到支援 Node.js 24 的版本時，三條 CD 與 Deploy Test 一起改。
