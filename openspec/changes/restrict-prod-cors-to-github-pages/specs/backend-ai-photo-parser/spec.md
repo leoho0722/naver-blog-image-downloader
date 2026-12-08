@@ -2,7 +2,7 @@
 
 ### Requirement: The AI route answers cross-origin requests in production
 
-The production API SHALL answer cross-origin preflight requests through its API Gateway CORS configuration, allowing only the GitHub Pages origin `https://leoho0722.github.io`, the methods `OPTIONS` and `POST`, and the request headers `content-type` and `idempotency-key`, without invoking the Go function or the Python function. The CORS configuration covers the whole production API, so the Python route `POST /api/photos` SHALL allow the same origin, methods, and request headers as the AI route `POST /api/photos/agent`. The production API SHALL NOT allow the wildcard origin `*`, and a preflight request from any origin other than `https://leoho0722.github.io` SHALL NOT receive an `access-control-allow-origin` header.
+The production API SHALL answer cross-origin preflight requests through its API Gateway CORS configuration, allowing only the GitHub Pages origin `https://leoho0722.github.io`, the methods `OPTIONS` and `POST`, and the request headers `content-type` and `idempotency-key`, without invoking the Go function or the Python function. The CORS configuration covers the whole production API, so the Python route `POST /api/photos` SHALL allow the same origin, methods, and request headers as the AI route `POST /api/photos/agent`. The production API SHALL NOT allow the wildcard origin `*`, and a preflight request from any origin other than `https://leoho0722.github.io` SHALL NOT receive an `access-control-allow-origin` header. A request that a browser sends without a preflight from any other origin SHALL NOT receive an `access-control-allow-origin` header either, even though the Python function returns its own CORS headers.
 
 #### Scenario: Answer the AI preflight in production
 
@@ -36,3 +36,14 @@ The production API SHALL answer cross-origin preflight requests through its API 
 | `http://localhost:5173` | `POST /api/photos` | local `pnpm dev` on its default port |
 | `http://localhost:4173` | `POST /api/photos/agent` | local preview; local development calls the test API instead |
 | `https://other.example` | `POST /api/photos/agent` | third-party website |
+
+#### Scenario: Refuse other origins without a preflight
+
+- **WHEN** a page on any origin other than `https://leoho0722.github.io` sends a `POST /api/photos` request that the browser does not preflight, such as one with `Content-Type: text/plain`
+- **THEN** the production API response does not include an `access-control-allow-origin` header, even though the Python function returns `Access-Control-Allow-Origin: *`, so the page cannot read the response
+
+##### Example: Simple POST from a third-party website
+
+- **GIVEN** a `POST /api/photos` request with `Origin: https://other.example`, `Content-Type: text/plain` and the body `{}`
+- **WHEN** the production API responds
+- **THEN** the response has no `access-control-allow-origin` header

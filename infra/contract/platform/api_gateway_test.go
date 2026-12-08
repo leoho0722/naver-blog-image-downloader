@@ -2,6 +2,7 @@ package platform
 
 import (
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -557,8 +558,9 @@ func TestAPIGatewayProductionCorsCoversPythonRoutes(t *testing.T) {
 // spectra-scenario: backend-ai-photo-parser / Refuse other origins in production / Origins the production API refuses
 //
 // TestAPIGatewayProductionCorsRefusesOtherOrigins 確認正式 API 的 CORS 設定只放行 GitHub Pages 這一個來源，沒有留下放行其他來源的空隙：
-// Mappings 的正式固定來源必須是純文字、不含 * (不是任何來源)、以 https:// 開頭 (不是 http://)、
-// 沒有路徑也沒有結尾斜線 (瀏覽器送出的來源只有協定加主機，多一個斜線或路徑就永遠對不上)，而且剛好等於 prodCorsOrigin；
+// Mappings 的正式固定來源必須是純文字，而且是瀏覽器會送出的那種來源 (由 browserOriginProblem 檢查：
+// 不含 *、以小寫的 https:// 開頭、主機全小寫、沒有帳號密碼、路徑、結尾斜線、問號或井號；
+// 瀏覽器送出的來源只有協定加主機，多任何一個字元就永遠對不上)，而且剛好等於 prodCorsOrigin；
 // 正式 HttpApi 的 CorsConfiguration.AllowOrigins 剛好只有一個元素、等於 prodCorsOrigin，
 // 就算額外傳入網頁來源 (測試用的受保護參數，正式不使用) 也一樣，所以 localhost 與其他網站的來源都不在清單裡。
 // 實際上「其他來源 (例如 http://localhost:5173、http://localhost:4173、https://other.example) 的預檢拿不到 access-control-allow-origin」
@@ -566,7 +568,7 @@ func TestAPIGatewayProductionCorsCoversPythonRoutes(t *testing.T) {
 func TestAPIGatewayProductionCorsRefusesOtherOrigins(t *testing.T) {
 	const (
 		// why 是來源檢查失敗時共用的原因說明，讓看到失敗訊息的人知道為什麼不能放寬。
-		why = "正式 API 只能允許 GitHub Pages 的來源，不能是 *、http:// 或帶路徑與結尾斜線的來源：任何網站都能借訪客的瀏覽器呼叫並讀取結果"
+		why = "正式 API 只能允許 GitHub Pages 的來源，不能是 *、http:// 或帶路徑、結尾斜線、問號、井號的來源：任何網站都能借訪客的瀏覽器呼叫並讀取結果，寫錯格式則會擋掉自己的網站"
 		// mappingWhat 是 Mappings 的正式固定來源在失敗訊息裡的名稱。
 		mappingWhat = "Mappings 的正式 CorsAllowOrigin"
 	)
@@ -581,15 +583,8 @@ func TestAPIGatewayProductionCorsRefusesOtherOrigins(t *testing.T) {
 		t.Fatalf("%s 應為純文字，實際是別種寫法 (第 %d 行)：%s", mappingWhat, fixedOrigin.Line, why)
 	}
 	origin := fixedOrigin.Value
-	if strings.Contains(origin, "*") {
-		t.Errorf("%s %q (第 %d 行) 不可以含有 *：%s", mappingWhat, origin, fixedOrigin.Line, why)
-	}
-	hostAndPort, isHTTPS := strings.CutPrefix(origin, "https://")
-	if !isHTTPS {
-		t.Errorf("%s %q (第 %d 行) 必須以 https:// 開頭：%s", mappingWhat, origin, fixedOrigin.Line, why)
-	}
-	if strings.Contains(hostAndPort, "/") {
-		t.Errorf("%s %q (第 %d 行) 不可以有路徑或結尾斜線，只能是協定加主機：%s", mappingWhat, origin, fixedOrigin.Line, why)
+	if problem := browserOriginProblem(origin); problem != "" {
+		t.Errorf("%s %q (第 %d 行) 不是瀏覽器會送出的來源，%s：%s", mappingWhat, origin, fixedOrigin.Line, problem, why)
 	}
 	if origin != prodCorsOrigin {
 		t.Errorf("%s 應為 %q，實際是 %q：%s", mappingWhat, prodCorsOrigin, origin, why)
@@ -619,6 +614,84 @@ func TestAPIGatewayProductionCorsRefusesOtherOrigins(t *testing.T) {
 				t.Errorf("%s 的 AllowOrigins 應該剛好只有 1 個來源，實際有 %d 個：%q：%s", what, len(origins), origins, why)
 			}
 			requireStrings(t, what+" 的 AllowOrigins ("+why+")", cors["AllowOrigins"], prodCorsOrigin)
+		})
+	}
+}
+
+// browserOriginProblem 檢查 origin 是不是瀏覽器會送出的那種來源，也就是剛好「https:// 加主機」，後面沒有別的字元。
+// 合格時回傳空字串；不合格時回傳一段白話的原因。瀏覽器送出的 Origin 標頭只有協定加主機 (有連接埠時再加連接埠)，
+// 所以模板裡多一個斜線、路徑、問號、井號、大寫字母或帳號密碼，正式網站的請求就永遠對不上而被擋下。
+// 這個檢查不依賴 prodCorsOrigin：模板與常數被一起改錯時，它仍然會失敗。
+func browserOriginProblem(origin string) string {
+	if strings.Contains(origin, "*") {
+		return "不能含有 *：* 代表任何網站都能呼叫"
+	}
+	if !strings.HasPrefix(origin, "https://") {
+		return "必須以小寫的 https:// 開頭：正式網站只用 HTTPS"
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return "不是合法的網址：" + err.Error()
+	}
+	if parsed.User != nil {
+		return "不能帶帳號密碼"
+	}
+	if parsed.Host == "" {
+		return "缺少主機名稱"
+	}
+	if parsed.Host != strings.ToLower(parsed.Host) {
+		return "主機名稱必須全小寫：瀏覽器送出的來源一律是小寫"
+	}
+	if parsed.Path != "" || parsed.RawPath != "" {
+		return "不能有路徑或結尾斜線"
+	}
+	if parsed.RawQuery != "" || parsed.ForceQuery {
+		return "不能有問號或查詢字串"
+	}
+	if parsed.Fragment != "" || parsed.RawFragment != "" {
+		return "不能有井號或片段"
+	}
+	// 上面各項都通過後，整串還必須剛好等於「https:// 加主機」：只有井號這類被解析丟掉的字元，靠這一條擋下。
+	if origin != "https://"+parsed.Host {
+		return "只能是 https:// 加主機，後面不能再接任何字元"
+	}
+	return ""
+}
+
+// TestBrowserOriginProblem 是 browserOriginProblem 本身的測試：GitHub Pages 的來源要合格，
+// 瀏覽器不會送出的各種寫法都要被判定不合格，確保模板與 prodCorsOrigin 被一起改錯時，格式檢查仍然會失敗。
+func TestBrowserOriginProblem(t *testing.T) {
+	cases := []struct {
+		// name 是案例的說明，也是子測試的名稱。
+		name string
+		// origin 是要檢查的來源字串。
+		origin string
+		// wantOK 為 true 代表這個來源應該合格 (回傳空字串)，false 代表應該被判定不合格。
+		wantOK bool
+	}{
+		{"GitHub Pages 的來源", "https://leoho0722.github.io", true},
+		{"任何來源", "*", false},
+		{"空字串", "", false},
+		{"只有協定沒有主機", "https://", false},
+		{"不是 HTTPS", "http://leoho0722.github.io", false},
+		{"結尾斜線", "https://leoho0722.github.io/", false},
+		{"帶路徑", "https://leoho0722.github.io/naver-blog-image-downloader", false},
+		{"帶查詢字串", "https://leoho0722.github.io?x", false},
+		{"只有問號", "https://leoho0722.github.io?", false},
+		{"只有井號", "https://leoho0722.github.io#", false},
+		{"主機有大寫", "https://LeoHo0722.github.io", false},
+		{"協定是大寫", "HTTPS://leoho0722.github.io", false},
+		{"帶帳號", "https://user@leoho0722.github.io", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			problem := browserOriginProblem(tc.origin)
+			if tc.wantOK && problem != "" {
+				t.Errorf("%q 應該是合格的來源，卻被判定不合格：%s", tc.origin, problem)
+			}
+			if !tc.wantOK && problem == "" {
+				t.Errorf("%q 不是瀏覽器會送出的來源，應該被判定不合格，卻通過了檢查", tc.origin)
+			}
 		})
 	}
 }

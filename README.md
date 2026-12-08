@@ -99,10 +99,10 @@ EOF
 cd apps/backend
 uv sync
 
-# Web
+# Web（本機一律連測試環境的 API，.env 的寫法見 apps/web/CLAUDE.md 的「開發規範」）
 cd apps/web
 pnpm install --frozen-lockfile
-pnpm dev      # 開發伺服器 http://localhost:5173
+pnpm dev --port 4173 --strictPort   # 開發伺服器 http://localhost:4173（測試 API 只放行這個來源）
 ```
 
 後端沒有本機部署指令：正式環境在合併到 `main` 後經 CloudFormation 自動部署（Python 由 Backend CD，Go AI 解析器由 Backend Go CD，平台的 API Gateway 由 Platform CD，三者各有自己的版號），測試環境由手動觸發的 Deploy Test workflow 部署，細節見 [`infra/README.md`](infra/README.md)。
