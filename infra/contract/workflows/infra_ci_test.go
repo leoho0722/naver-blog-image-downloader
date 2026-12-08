@@ -226,6 +226,7 @@ func TestInfraCICheckoutsDoNotPersistCredentials(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Leave the Python production stacks untouched by AI parser template changes
 // TestInfraCICfnLintCoversAllTemplates 確認 Infra CI 用鎖定版本的 cfn-lint，在 repo 根目錄檢查 infra/*.yaml 與 infra/platform/*.yaml，
 // 所以 AI 解析器模板的變更也會被檢查；這個檢查只讀檔案、不會部署任何東西，Python 正式 stack 不受影響。
+// 執行 cfn-lint 的步驟的 run 全文必須逐字等於 cfn-lint 加上 infraCICfnLintPattern (見 requireExactRun)。
 // 執行 cfn-lint 的步驟實際的工作目錄必須是 repo 根目錄：以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)。
 func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
@@ -254,6 +255,8 @@ func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 	}
 	// Infra CI 沒有 CD，但看守和其他 CI 共用同一套寫法：job 與執行 cfn-lint 的步驟都必須無條件執行
 	requireUnconditionalChecks(t, job.Name, job.Node, lintStep)
+	// 步驟的 run 全文也必須逐字等於這一行：前面加 exit 0、後面加 || true 或多一行其他指令時，cfn-lint 指令本身仍然對，只有比對 run 全文才抓得到 (見 requireExactRun)
+	requireExactRun(t, lintStep, "cfn-lint "+infraCICfnLintPattern)
 	if installStep.Index >= lintStep.Index {
 		t.Errorf("必須先安裝 cfn-lint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, lintStep.Index+1)
 	}

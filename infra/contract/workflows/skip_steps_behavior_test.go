@@ -35,9 +35,11 @@ import (
 //   - 步驟 env 的值由測試直接給定 (${{ }} 運算式只有 GitHub 會展開)，而且 env 的鍵必須和 workflow 步驟宣告的剛好相同，
 //     之後有人替步驟新增環境變數時，測試會立刻失敗，不會拿缺值的環境變數跑過；
 //   - 以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行腳本檔；
-//   - 逾時與卡住的處理 (見 runCommand)：git 與 bash 都自成一個行程群組，逾時 (scriptTimeout) 時殺掉整個群組，不只殺掉直接啟動的那一個，
+//   - 逾時與卡住的處理 (見 runCommand)：每個指令 (git 與 bash) 都加入一個由測試先啟動、不會自己結束的「監督行程」所在的行程群組 (見 process_group_unix_test.go 的 processGroup)，
+//     逾時 (scriptTimeout) 時殺掉整個群組，不只殺掉直接啟動的那一個，
 //     並限制等待輸出管線的時間 (pipeCloseDelay)，所以子行程留在背景佔住輸出管線時，測試不會一直等到它自己結束；
-//     而且不論指令怎麼結束 (結束碼 0、非 0、逾時、等管線逾時、輸出超過上限)，回傳之前都會再終止一次整個行程群組，背景子行程不會殘留在測試機器上；
+//     而且不論指令怎麼結束 (結束碼 0、非 0、逾時、等管線逾時、輸出超過上限)，回傳之前都會先終止整個行程群組 (含監督行程) 再回收監督行程，
+//     背景子行程與監督行程都不會殘留在測試機器上；
 //   - 輸出容量上限 (見 runCommand 與 limitedBuffer)：標準輸出與標準錯誤各自最多收集 outputLimit 個位元組，超過就停止指令 (終止整個行程群組)，
 //     並回傳 errOutputTooLarge 讓測試失敗，所以測試不會拿被截斷的內容做判斷，也不會讓一個一直輸出的指令 (例如 yes) 把測試機器的記憶體吃光。
 //     這幾件事的平台相依部分與對應的測試在 process_group_unix_test.go (非 unix 的版本在 process_group_other_test.go)，
@@ -243,20 +245,27 @@ type commandOutput struct {
 	Stdout string
 	// Stderr 是指令寫到標準錯誤的內容；最多 commandLimits 的 OutputLimit 個位元組，超過時的情況同 Stdout。
 	Stderr string
+	// ProcessGroup 是指令所在的行程群組的代號，也就是 runCommand 替它啟動的監督行程的行程代號 (見 processGroup)；非 unix 沒有行程群組，一律是 0。
+	// 只有測試用它確認「指令加入的是監督行程的群組」與「runCommand 回傳後監督行程已經不存在」。
+	// runCommand 回傳時監督行程已經終止並回收，這個代號隨時可能被系統配給別的行程，所以不能再對它送出任何訊號 (只能用訊號 0 檢查它還在不在)。
+	ProcessGroup int
 }
 
 // runCommand 在 dir 目錄以 env 當環境變數執行 name，收集標準輸出與標準錯誤，並把整個過程限制在 limits 的時間與輸出容量上限內。
 // git 與步驟腳本都透過它執行，所以測試不會因為腳本或子行程卡住而一直等下去，不會被一直輸出的指令把記憶體吃光，也不會在機器上留下殘留的行程：
-//   - 指令自成一個行程群組 (見 isolateProcessGroup)：逾時 (超過 limits.Timeout) 時殺掉整個群組，不只殺掉直接啟動的 bash 或 git。
-//     只殺它一個的話，它啟動的子行程 (例如 sleep) 仍然活著而且佔住輸出管線，讀取輸出的動作會一直等到子行程自己結束；
+//   - 指令加入一個由 runCommand 先啟動的監督行程所在的行程群組 (見 processGroup)：逾時 (超過 limits.Timeout) 時殺掉整個群組，不只殺掉直接啟動的 bash 或 git。
+//     只殺它一個的話，它啟動的子行程 (例如 sleep) 仍然活著而且佔住輸出管線，讀取輸出的動作會一直等到子行程自己結束。
+//     群組的 leader 是監督行程而不是指令自己，原因是群組代號的安全：指令自己當 leader 的話，Wait 回收它之後群組代號 (就是它的行程代號) 就可能被系統重用，
+//     之後再對這個代號終止群組可能誤殺別的行程；監督行程在整個過程中都沒有被回收，所以群組代號不會被重用 (細節見 processGroup)；
 //   - 設定 WaitDelay：指令已經結束，卻有子行程留在背景佔住輸出管線時，等 limits.PipeDelay 之後強制關閉管線並回傳，不會一直卡住；
 //   - 標準輸出與標準錯誤各自最多收集 limits.OutputLimit 個位元組 (見 limitedBuffer，兩個串流分開計算)：任何一個超過就停止指令 (取消 context，
 //     os/exec 就呼叫 cmd.Cancel，和逾時一樣終止整個行程群組)，超過的內容丟掉，並回傳包住 errOutputTooLarge 的錯誤。
 //     指令一直輸出時沒有這個上限，收集輸出的記憶體會跟著一直長大，直到逾時才停；而且就算上限內的內容看起來正常，被截斷的輸出也不能拿來做判斷，所以超過上限一律是失敗；
-//   - 指令啟動成功之後，不論它怎麼結束 (結束碼 0、結束碼非 0、逾時、等管線逾時、輸出超過上限)，回傳之前都會再終止一次整個行程群組 (見 killProcessGroup)。
+//   - 指令結束 (Wait 回傳) 之後，不論它怎麼結束 (結束碼 0、結束碼非 0、逾時、等管線逾時、輸出超過上限)，甚至指令根本沒能啟動，回傳之前一律照這個順序收尾：
+//     先終止整個行程群組 (含監督行程)，再回收監督行程 (見 processGroup 的 stop)，最後才分類錯誤並回傳，所以回傳之後不會留下背景子行程，也不會留下監督行程。
 //     不能只在「等管線逾時」時才清理：指令以非 0 結束碼結束時，os/exec 回傳的是 *exec.ExitError，不會回傳 exec.ErrWaitDelay
 //     (Wait 只有在指令本身沒有錯誤時才會回報等管線逾時，已經有結束碼的錯誤時就把它省略掉)，所以「腳本留下背景子行程之後 exit 1」
-//     若靠錯誤種類判斷要不要清理，背景子行程就會一直殘留。指令正常結束、群組裡已經沒有其他行程時，這次終止找不到行程，會被忽略，沒有副作用。
+//     若靠錯誤種類判斷要不要清理，背景子行程就會一直殘留。指令正常結束、群組裡除了監督行程已經沒有其他行程時，終止群組只會終止監督行程，沒有其他副作用。
 //
 // 回傳約定：
 //   - 指令自己結束 (不論結束碼是多少)：error 是 nil，結束碼放在 ExitCode，非 0 結束碼不算錯誤，由呼叫端判斷。
@@ -270,7 +279,7 @@ type commandOutput struct {
 //     而且這個錯誤不包住 context.DeadlineExceeded (不是逾時)；
 //     逾時 (error 包住 context.DeadlineExceeded，指令還在執行時就超過 limits.Timeout，整個行程群組已被終止)；
 //     指令以結束碼 0 結束，但它留在背景的子行程一直佔住輸出管線 (error 包住 exec.ErrWaitDelay，管線已被強制關閉，殘留的行程群組也已被終止)；
-//     指令無法啟動 (例如找不到執行檔)。
+//     指令無法啟動 (例如找不到執行檔)，或指令之前要先啟動的監督行程無法啟動 (例如找不到 sleep；這時指令根本沒有執行，commandOutput 是空的)。
 func runCommand(parent context.Context, limits commandLimits, dir string, env []string, name string, args ...string) (commandOutput, error) {
 	// timeoutCtx 到期就是逾時 (也會跟著上層 parent 一起結束)。
 	timeoutCtx, cancelTimeout := context.WithTimeout(parent, limits.Timeout)
@@ -279,6 +288,17 @@ func runCommand(parent context.Context, limits commandLimits, dir string, env []
 	// 另外輸出超過上限時由 stopCommand 主動把它結束 (Err 是 context.Canceled)，os/exec 看到它結束就呼叫 cmd.Cancel 終止指令。
 	ctx, stopCommand := context.WithCancel(timeoutCtx)
 	defer stopCommand()
+
+	// group 是這次指令所在行程群組的監督行程 (見 processGroup)，必須在指令之前先啟動，指令才能加入它的群組。
+	// 先啟動才能保證群組存在、leader 也還沒被回收；啟動不了就不執行指令 (非 unix 不會失敗)。
+	group, err := startProcessGroup()
+	if err != nil {
+		return commandOutput{}, fmt.Errorf("無法執行 %s：無法先啟動維持行程群組用的監督行程：%w", name, err)
+	}
+	// 下面 Start 與 Wait 之後會立刻呼叫 group.stop 收尾；這個 defer 只是保險 (例如中途發生 panic 時也不留下監督行程)，
+	// stop 只會做一次，重複呼叫不會再送訊號 (已回收的代號可能被重用，再送訊號就可能誤殺，見 processGroup)。
+	defer group.stop()
+
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	cmd.Env = env
@@ -287,7 +307,8 @@ func runCommand(parent context.Context, limits commandLimits, dir string, env []
 	stderr := &limitedBuffer{limit: limits.OutputLimit, onExceed: stopCommand}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	isolateProcessGroup(cmd)
+	// 讓指令加入監督行程的群組，並把 cmd.Cancel 換成終止整個群組 (必須在 cmd.Start 之前，也要在下面包 cmd.Cancel 之前)
+	group.join(cmd)
 	cmd.WaitDelay = limits.PipeDelay
 
 	// canceled 記錄「指令還在執行時 context 就結束了」：os/exec 只有在這種情況才會呼叫 cmd.Cancel，指令先自己結束的話不會呼叫。
@@ -295,21 +316,22 @@ func runCommand(parent context.Context, limits commandLimits, dir string, env []
 	// 所以輪到這個旗標的時候，只剩逾時 (或 parent 被取消) 的可能。
 	// 不能改用 ctx.Err() 判斷指令有沒有被終止：指令自己結束之後，等輸出管線的時候 context 也可能到期，那時 ctx.Err() 不是 nil，但指令並沒有被終止過。
 	var canceled atomic.Bool
-	// terminate 是 cmd.Cancel 原本的做法 (unix 是終止整個行程群組，其他平台是殺掉 cmd 本身)，下面包一層只為了記下有被呼叫過。
+	// terminate 是 cmd.Cancel 原本的做法 (unix 是 group.join 設定的終止整個行程群組，其他平台是 os/exec 預設的殺掉 cmd 本身)，下面包一層只為了記下有被呼叫過。
 	terminate := cmd.Cancel
 	cmd.Cancel = func() error {
 		canceled.Store(true)
 		return terminate()
 	}
 
-	// 不用 cmd.Run，拆成 Start 與 Wait (Run 就是先 Start 再 Wait)：Start 成功之後，不論 Wait 回傳什麼 (包含各種錯誤)，
-	// 都要在回傳前終止行程群組。Start 失敗時沒有行程，不需要清理。
-	err := cmd.Start()
+	// 不用 cmd.Run，拆成 Start 與 Wait (Run 就是先 Start 再 Wait)：Start 成功之後才有指令行程可以等；
+	// 不論 Start 或 Wait 回傳什麼 (包含各種錯誤)，都一定要接著收尾：先終止整個行程群組，再回收監督行程，最後才分類錯誤。
+	// 順序不能換：群組代號就是監督行程的行程代號，要等群組終止之後才能回收監督行程，回收之後就不能再對這個代號送訊號 (見 processGroup)。
+	err = cmd.Start()
 	if err == nil {
 		err = cmd.Wait()
-		killProcessGroup(cmd)
 	}
-	output := commandOutput{Stdout: stdout.String(), Stderr: stderr.String()}
+	group.stop()
+	output := commandOutput{Stdout: stdout.String(), Stderr: stderr.String(), ProcessGroup: group.id()}
 
 	// 輸出超過上限要最先判斷，排在 err 的任何一種結果之前：
 	// 輸出被截斷之後，不論 err 是 nil、結束碼非 0、被這次停止終止 (SIGKILL，Wait 回傳 *exec.ExitError)、等管線逾時或逾時，內容都不完整，
@@ -336,7 +358,7 @@ func runCommand(parent context.Context, limits commandLimits, dir string, env []
 		return output, nil
 	case errors.Is(err, exec.ErrWaitDelay):
 		// 這個判斷必須排在逾時之前：指令自己結束之後才逾時 (等管線的時候 context 到期) 並沒有被終止過，真正的問題是子行程佔住管線。
-		// 管線被強制關閉只是讓這裡不再等；留在背景的子行程已經在上面的 killProcessGroup 一併終止。
+		// 管線被強制關閉只是讓這裡不再等；留在背景的子行程已經在上面的 group.stop 一併終止。
 		return output, fmt.Errorf("指令已經結束，但它留在背景的子行程一直佔住輸出管線，等了 %s 仍然沒有放手，已強制關閉管線並終止殘留的行程群組：%w", limits.PipeDelay, err)
 	case canceled.Load():
 		return output, fmt.Errorf("指令超過 %s 仍然沒有結束，已連同它的子行程 (整個行程群組) 一起終止：%w", limits.Timeout, ctx.Err())

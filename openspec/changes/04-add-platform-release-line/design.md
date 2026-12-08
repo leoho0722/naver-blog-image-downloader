@@ -215,6 +215,19 @@ PR #78 第七次推送（commit `7d8a4df`）的四個 CI 與 PR AI Review 都是
   - 同版號發版的競爭：共用部署 workflow 既有的行為，三條線都有，修法要改 `delivery-pipelines` spec，另開 change（見後續事項）。
   - 先前留在後續事項的兩項維持不變。
 
+### PR #78 第八次 AI 審查的修正
+
+PR #78 第八次推送（commit `198b2ec`）的四個 CI 與 PR AI Review 都是 success，LKAIKit Review 確認上一輪 6 項已修正，另提出 7 項建議修正（其中幾項是上一輪修正本身帶進來的）；使用者決定全部修正。
+
+- 範圍內：
+  - 部署失敗後的狀態判斷：修正第七次審查的文件寫得過嚴的地方。失敗發生在更新開始之前（取得憑證、建立變更集時）stack 會維持 `UPDATE_COMPLETE`，不會進入 `UPDATE_ROLLBACK_COMPLETE`；兩種狀態都可以再更新，只有 `*_IN_PROGRESS` 要等、`UPDATE_ROLLBACK_FAILED` 要先處理。`infra/README.md` 與 Migration Plan 的指令一併指定 `--region ap-northeast-1`。
+  - 交接預覽指向正確的 stack：Migration Plan 的變更集預覽明確指定正式 profile 與 `--region ap-northeast-1`，先以 `describe-stacks` 核對 `StackId` 的帳號與區域，之後的預覽、查看與刪除變更集都用同一組設定。
+  - 公開入口偵測不把 SSM 型別參數的鍵當成值：型別是 `AWS::SSM::Parameter::Value<…>` 的參數，參數檔給的是 Parameter Store 的鍵，部署時 `Ref` 才換成實際值；檢查 `Principal`、`RouteKey` 時把這類參數視為沒有值，回報無法離線確認（`Ref` 與 `Fn::Sub` 都涵蓋）。
+  - CI 看守的細節：`go test` 指令不符時的錯誤訊息也經過數字遮蔽；`normalizeRun` 依 bash 的行為把「反斜線加換行」直接刪除、不補空格，分詞只把空格與 tab 當成分隔；Infra CI 的 `cfn-lint` 步驟也比對 `run` 全文。
+  - 行為測試清理行程群組時不再依可能被重用的代號送訊號：先啟動一個不會自己結束的監督行程當群組 leader，指令加入它的群組；指令結束後終止整個群組，再回收監督行程。leader 還沒被回收前，群組代號不會被系統重用，所以不會誤殺其他群組；只依先前記錄的子行程代號補送 SIGKILL 的做法拿掉，改成只回報。
+- 範圍外：
+  - 同版號發版的競爭與先前留在後續事項的兩項維持不變。
+
 ## Implementation Contract
 
 **行為（合併後）**
@@ -290,6 +303,11 @@ PR #78 第七次推送（commit `7d8a4df`）的四個 CI 與 PR AI Review 都是
   - 映像輸入計數：以八種填寫組合實際執行驗證輸入的腳本。
   - CI 看守：`go test` 步驟的 `run` 逐字等於預期指令；工作目錄一律以實際生效的值（含 job 與 workflow 層級預設值）判斷。
   - 文件：部署失敗後先確認 stack 狀態；第一次交接合併前預覽變更集。
+- 第八次 AI 審查的補強（見決策「PR #78 第八次 AI 審查的修正」）：
+  - 公開入口偵測：`AWS::SSM::Parameter::Value<…>` 型別的參數視為沒有值。
+  - CI 看守：指令不符的訊息遮蔽數字；續行依 bash 行為接回；Infra CI 的 `cfn-lint` 比對 `run` 全文。
+  - 行為測試：以監督行程維持群組，終止群組後才回收。
+  - 文件：`UPDATE_COMPLETE` 與 `UPDATE_ROLLBACK_COMPLETE` 都可以再更新；指令指定區域，交接預覽先核對 `StackId`。
   - 三份後端 README 的發版流程與 `infra/README.md` 的平台部署說明限定正式參數檔；長期關閉 AI 的步驟補上同一個 PR 要更新的一致性檢查。
 
 **失敗模式**
@@ -333,11 +351,11 @@ PR #78 第七次推送（commit `7d8a4df`）的四個 CI 與 PR AI Review 都是
 ## Migration Plan
 
 1. PR 通過後、合併前：確認 Actions 上沒有執行中或等待中的 Backend CD run。
-2. 合併前由使用者以有權限的 profile 預覽第一次交接的變更集（只建立、不執行）：`aws cloudformation deploy --stack-name prod-api-gateway --template-file infra/platform/api-gateway.yaml --parameter-overrides file://infra/params/prod-api-gateway.json --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset`，輸出必須是沒有變更（`No changes to deploy`）；若建立了非空的變更集，不要合併，先以 `aws cloudformation describe-change-set` 列出差異並刪除這個變更集（`aws cloudformation delete-change-set`），確認差異的來源再決定。比對 Git 裡的模板與參數檔不能證明線上 stack 目前用的是同一份，Platform CD 的 `--no-fail-on-empty-changeset` 也不會拒絕非空的變更集，所以第一次交接的零變更要在合併前確認（PR #78 第七次 AI 審查提出）。
+2. 合併前由使用者以有權限的正式 profile（例如暫時啟用的 `naver-prod-deployer`）預覽第一次交接的變更集（只建立、不執行），每個指令都明確指定同一個 profile 與 `--region ap-northeast-1`（與 Platform CD 相同）：先以 `aws cloudformation describe-stacks --stack-name prod-api-gateway --query 'Stacks[0].StackId'` 確認回傳的 stack ARN 裡的帳號與區域是正式帳號與 `ap-northeast-1`（不是別的帳號或區域裡同名的 stack）；再執行 `aws cloudformation deploy --stack-name prod-api-gateway --template-file infra/platform/api-gateway.yaml --parameter-overrides file://infra/params/prod-api-gateway.json --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset`，輸出必須是沒有變更（`No changes to deploy`）；若建立了非空的變更集，不要合併，先以 `aws cloudformation describe-change-set` 列出差異並刪除這個變更集（`aws cloudformation delete-change-set`），確認差異的來源再決定。比對 Git 裡的模板與參數檔不能證明線上 stack 目前用的是同一份，Platform CD 的 `--no-fail-on-empty-changeset` 也不會拒絕非空的變更集，所以第一次交接的零變更要在合併前確認（PR #78 第七次 AI 審查提出）。
 3. （可選，由使用者以有權限的 profile 執行）合併前對 `prod-api-gateway` 做一次漂移偵測（`aws cloudformation detect-stack-drift` 後以 `describe-stack-resource-drifts` 查看），當作交接的基準：空的變更集只證明模板沒變，不證明 stack 之外沒有人改過。
 4. 合併：Platform CI 通過後 Platform CD 第一次執行，部署 `prod-api-gateway`（預期沒有變更）並建立 `platform-v1.0.0`；Backend CD、Backend Go CD 略過。
 5. 回復方式：
-   - Platform CD 的部署失敗：CloudFormation 會自動回滾，但失敗不保證 stack 已經回到原狀，重試或提交修正之前先確認 stack 狀態（`aws cloudformation describe-stacks --stack-name prod-api-gateway --query 'Stacks[0].StackStatus'`）：`UPDATE_ROLLBACK_COMPLETE` 代表已回到原狀、可以再更新；`UPDATE_ROLLBACK_IN_PROGRESS` 要等回滾結束；`UPDATE_ROLLBACK_FAILED` 要先以 `describe-stack-events` 找出回滾失敗的原因、排除後執行 `aws cloudformation continue-update-rollback`，回到 `UPDATE_ROLLBACK_COMPLETE` 並確認正式 API 可用之後，才依失敗原因重跑或提交修正。暫時性的失敗在原本的 run 選「Re-run failed jobs」（重跑使用原本的 commit 與 workflow 檔）。需要新 commit 的修正：修正若動到 Platform CI 的觸發路徑（例如模板或正式參數檔），合併後就會重新觸發，版號仍是 `1.0.0`、tag 不存在就會再部署；若只動到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`），合併不會觸發 Platform CI，要在同一個 PR bump `infra/platform/VERSION`（例如改成 `1.0.1`），合併後由新的 Platform CI 觸發 Platform CD 部署修正後的 commit。
+   - Platform CD 的部署失敗：CloudFormation 會自動回滾，但失敗不保證 stack 已經回到原狀，重試或提交修正之前先確認 stack 狀態（`aws cloudformation describe-stacks --stack-name prod-api-gateway --region ap-northeast-1 --query 'Stacks[0].StackStatus'`）：失敗發生在更新開始之前（例如取得憑證或建立變更集時）stack 會維持 `UPDATE_COMPLETE`，更新開始後失敗則會回滾到 `UPDATE_ROLLBACK_COMPLETE`，這兩種都可以再更新；`UPDATE_ROLLBACK_IN_PROGRESS` 要等回滾結束；`UPDATE_ROLLBACK_FAILED` 要先以 `describe-stack-events` 找出回滾失敗的原因、排除後執行 `aws cloudformation continue-update-rollback`，回到 `UPDATE_ROLLBACK_COMPLETE` 並確認正式 API 可用之後，才依失敗原因重跑或提交修正。暫時性的失敗在原本的 run 選「Re-run failed jobs」（重跑使用原本的 commit 與 workflow 檔）。需要新 commit 的修正：修正若動到 Platform CI 的觸發路徑（例如模板或正式參數檔），合併後就會重新觸發，版號仍是 `1.0.0`、tag 不存在就會再部署；若只動到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`），合併不會觸發 Platform CI，要在同一個 PR bump `infra/platform/VERSION`（例如改成 `1.0.1`），合併後由新的 Platform CI 觸發 Platform CD 部署修正後的 commit。
    - 要退回由 Backend CD 部署 API Gateway：revert 這個 PR，並由使用者一併刪除 `platform-v1.0.0` 的 tag 與 Release（否則日後重新合併時 Platform CD 會因 tag 已存在而略過，第一次接手部署的驗收不會發生，tag 也指向被 revert 的 commit）；不刪的話，重新合併時把版號改成 `1.0.1`。revert 後模板回到 `infra/api-gateway.yaml`，內容、stack 名稱與參數檔都沒有變。
    - revert 只在還沒有後續平台發版時適用：之後再 revert，API Gateway 會交回 Backend CD，但 Python 的版號已經發布，Backend CD 只會略過，不會部署。那時改以平台線往前修正，或依 `infra/README.md` 的平台緊急回復處理。
 

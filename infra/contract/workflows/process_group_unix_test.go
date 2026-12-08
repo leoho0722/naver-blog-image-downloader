@@ -11,56 +11,105 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
 
 // 這個檔案放 unix (Linux 與 macOS 都是) 才有的行程群組處理，以及確認它真的有用的測試。
-// skip_steps_behavior_test.go 的 runCommand 用 isolateProcessGroup 讓 git 與 bash 自成一個行程群組，逾時或輸出超過上限時殺掉整個群組，
-// 並用 killProcessGroup 在指令啟動成功之後、回傳之前，不論指令怎麼結束 (結束碼 0、非 0、逾時、等管線逾時、輸出超過上限) 都清掉殘留的行程；
+// skip_steps_behavior_test.go 的 runCommand 先用 startProcessGroup 啟動一個不會自己結束的「監督行程」，再讓 git 與 bash 加入它所在的行程群組 (processGroup 的 join)，
+// 逾時或輸出超過上限時殺掉整個群組；指令結束之後、回傳之前，不論指令怎麼結束 (結束碼 0、非 0、逾時、等管線逾時、輸出超過上限)，
+// 都用 processGroup 的 stop 先終止整個群組、再回收監督行程，清掉殘留的行程，也不留下監督行程；
 // 這些要用 syscall 的 Setpgid 與 Kill，所以放在 build tag 為 unix 的檔案，非 unix 的版本見 process_group_other_test.go。
 // 輸出容量上限 (limitedBuffer) 本身與平台無關，它的單元測試在 output_limit_test.go；
-// 這個檔案的 TestScriptRunnerStopsOnOversizedOutput 與 TestScriptRunnerOutputLimitBoundary 則真的執行 bash、yes、head，確認 runCommand 整個流程 (停止指令、分類錯誤) 沒有問題。
+// 這個檔案的 TestScriptRunnerStopsOnOversizedOutput 與 TestScriptRunnerOutputLimitBoundary 則真的執行 bash、yes、head，確認 runCommand 整個流程 (停止指令、分類錯誤) 沒有問題；
+// TestScriptRunnerUsesSupervisorProcessGroup 確認指令真的在監督行程的群組裡，而且 runCommand 回傳之後監督行程已經不存在。
 //
 // 判斷背景行程「已經終止」也有平台差異 (見 processGone)：macOS 看 kill(pid, 0)；Linux 上被終止的孤兒行程在沒有 init 回收的環境
 // (例如沒有 init 的容器) 會一直停在殭屍狀態，kill(pid, 0) 仍然成功，所以另外讀 /proc/<pid>/stat，狀態是 Z (殭屍) 也算已終止。
 
-// isolateProcessGroup 讓 cmd 與它啟動的子行程自成一個新的行程群組，並讓逾時或輸出超過上限時終止整個群組 (不只 cmd 本身)。
-// 必須在 cmd.Start (或 cmd.Run) 之前呼叫，而且 cmd 要由 exec.CommandContext 建立 (逾時才會呼叫 cmd.Cancel)。
-func isolateProcessGroup(cmd *exec.Cmd) {
-	// Setpgid 讓 cmd 啟動時另外成立一個行程群組 (群組代號就是 cmd 自己的行程代號)，它啟動的子行程預設留在同一個群組裡。
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+const (
+	// supervisorSleepSeconds 是監督行程睡多久 (秒)：要遠超過任何一次指令的逾時上限 (git 與步驟腳本是 scriptTimeout，60 秒)，
+	// 監督行程才不會在指令還在跑的時候自己結束；又不能是無限久，萬一測試行程被強制中斷 (例如被 SIGKILL) 來不及收尾，它最多只會多活這麼久 (1 小時)。
+	supervisorSleepSeconds = "3600"
+)
+
+// processGroup 是 runCommand 替一個指令準備的行程群組：一個不會自己結束的「監督行程」當群組的 leader，指令加入它的群組。
+// 用法是 startProcessGroup 啟動監督行程，join 讓指令加入群組，指令結束之後 stop 終止整個群組並回收監督行程；每個 processGroup 只服務一次指令。
+//
+// 為什麼不讓指令自己當 leader (Setpgid 不指定 Pgid，群組代號就是指令自己的行程代號)？
+// 指令結束、被 Wait 回收之後，如果群組裡已經沒有其他行程，這個代號就可以被系統重新配給別的行程；
+// 這時再對「-代號」終止整個群組，新行程若剛好也自成一個群組的 leader，就會被誤殺。
+// 測試行程被暫停 (例如機器很忙、被除錯器停住) 時，從 Wait 回傳到送出訊號之間的時間可能拉得很長，這件事不能只當成「實務上不會發生」。
+// 改由我們自己控制、而且收尾之前一直不回收的監督行程當 leader：
+//   - 行程代號要等行程被回收 (wait) 之後才會釋出，POSIX (XBD 4.14 Process ID Reuse) 也規定只要還有一個行程群組的代號等於某個行程代號，
+//     在那個群組的最後一個成員離開之前，系統不得把這個代號重新配給別的行程。監督行程還沒被回收 (還活著，或只是被終止了、停在殭屍狀態)，
+//     它的行程代號，也就是這個群組的代號，就不會被重用，所以對「-代號」送訊號只會送到我們自己的群組；
+//   - 收尾的順序一定是先終止整個群組 (含監督行程)，再回收監督行程；回收之後代號就可能被重用，所以回收之後不再對這個代號送出任何訊號 (stop 只會執行一次)。
+type processGroup struct {
+	// leader 是監督行程 (一個睡 supervisorSleepSeconds 秒的 sleep)，它自己是群組的 leader，所以群組代號就是它的行程代號。
+	// 它的標準輸入、標準輸出與標準錯誤都是 /dev/null (exec.Cmd 沒有指定時的預設)，不會握住測試行程的管線，也就不會害 go test 等不到輸出管線關閉。
+	leader *exec.Cmd
+	// stopOnce 讓 stop 只做一次：已經回收的監督行程，它的行程代號可能已被系統重用，不能再對這個代號送訊號。
+	stopOnce sync.Once
+}
+
+// startProcessGroup 啟動監督行程，並讓它自成一個新的行程群組 (Setpgid，群組代號就是它自己的行程代號)；啟動失敗 (例如找不到 sleep) 時回傳錯誤。
+// 回傳時監督行程已經完成 Setpgid (os/exec 要等子行程 exec 成功才會讓 Start 回傳)，之後的指令可以安全地加入它的群組。
+func startProcessGroup() (*processGroup, error) {
+	leader := exec.Command("sleep", supervisorSleepSeconds)
+	// Setpgid 讓監督行程啟動時另外成立一個行程群組 (Pgid 是 0 的意思是群組代號等於它自己的行程代號)
+	leader.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := leader.Start(); err != nil {
+		return nil, err
+	}
+	return &processGroup{leader: leader}, nil
+}
+
+// id 回傳群組代號，也就是監督行程的行程代號；stop 回收監督行程之後仍可以讀，但那之後這個代號不能再用來送訊號。
+func (g *processGroup) id() int {
+	return g.leader.Process.Pid
+}
+
+// join 讓 cmd 加入監督行程的群組，並讓逾時或輸出超過上限時終止整個群組 (不只 cmd 本身，也包含監督行程，之後由 stop 回收)。
+// 必須在 cmd.Start 之前呼叫，而且 cmd 要由 exec.CommandContext 建立 (逾時才會呼叫 cmd.Cancel)。
+func (g *processGroup) join(cmd *exec.Cmd) {
+	// pgid 是要加入的群組代號。Cancel 與 cmd.Start 都在 stop 之前執行 (os/exec 的 Wait 回傳之後不會再呼叫 Cancel)，這時監督行程還沒被回收，代號不會被重用。
+	pgid := g.id()
+	// Setpgid 加上不是 0 的 Pgid：cmd 啟動時在 exec 之前呼叫 setpgid(0, Pgid)，加入既有的群組，不另外成立新群組
+	// (Go 的 syscall 在 Linux 與 macOS 都是這樣實作：Pgid 非 0 時 setpgid 的第二個參數就是 Pgid，只有 Pgid 是 0 才會自成一個群組)。
+	// 它啟動的子行程預設留在同一個群組裡。
+	// 加入群組有一個系統限制：兩個行程必須在同一個 session (macOS 與 Linux 都是)；監督行程與 cmd 都由測試行程直接啟動，session 相同，所以可以加入。
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: pgid}
 	// Cancel 在 context 結束 (逾時，或輸出超過上限時 runCommand 主動取消) 時由 os/exec 呼叫；預設只殺掉 cmd 本身，這裡改成殺掉整個行程群組。
 	// kill 的行程代號寫成負值，代表對整個行程群組送出訊號。
 	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		err := syscall.Kill(-pgid, syscall.SIGKILL)
 		if errors.Is(err, syscall.ESRCH) {
-			// 群組裡已經沒有任何行程 (剛好自己結束了)：回報「行程已經結束」，os/exec 就不會把這件事當成錯誤
+			// 群組裡已經沒有任何行程：回報「行程已經結束」，os/exec 就不會把這件事當成錯誤
 			return os.ErrProcessDone
 		}
 		return err
 	}
 }
 
-// killProcessGroup 終止 cmd 所在的整個行程群組：runCommand 在 cmd 啟動成功之後、回傳之前一定會呼叫它，
-// 不論 cmd 怎麼結束 (結束碼 0、非 0、逾時、等管線逾時、輸出超過上限)，避免它留在背景的子行程殘留；cmd 必須已經啟動過，已經被 Wait 回收也可以。
-// 錯誤一律忽略，目的只是確保不留下殘留的行程：
-//   - 群組裡已經沒有任何行程時 (cmd 正常結束又沒有留下子行程，這是最常見的情況) kill 會回報 ESRCH (找不到行程)，等於目的已經達成；
-//   - 其他錯誤 (例如群組裡有沒有權限終止的行程) 也不處理：這只是測試的善後，不能讓善後的失敗蓋掉指令本身的結果。
-//
-// 行程群組代號就是 cmd 的行程代號。cmd 被 Wait 回收之後，這個代號會不會已經被系統配給不相干的行程，害這裡誤殺別人？
-//   - POSIX (XBD 4.14 Process ID Reuse) 規定：只要還存在一個行程群組的代號等於某個行程代號，
-//     系統在那個群組的最後一個成員離開 (3.299 Process Group Lifetime) 之前，就不得把這個行程代號重新配給別的行程。
-//     所以真正需要被終止的情況 (cmd 的子行程還留在群組裡) 代號一定還屬於這個群組，不會被重用；
-//   - 群組已經空了 (沒有殘留行程) 時，代號才有可能被重用，這時 kill 只有在「新行程剛好拿到同一個代號，而且把自己設成同代號群組的領導者」時才會誤中。
-//     要發生得先繞完整個行程代號空間 (Linux 與 macOS 的行程代號都是依序往上配置)，又剛好落在 Wait 回傳到這次 kill 之間的幾微秒內，實務上不會發生，
-//     這個殘餘風險接受 (這個步驟本來就會在 ErrWaitDelay 時做同樣的事，不是這次新增的風險)。
-func killProcessGroup(cmd *exec.Cmd) {
-	if cmd.Process == nil {
-		return
-	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+// stop 收尾：先終止整個行程群組 (含監督行程，也就是 cmd 留在背景的子行程一併終止)，再回收監督行程。
+// runCommand 在 cmd 結束 (Wait 回傳，或根本沒能啟動) 之後、回傳之前一定會呼叫它，不論 cmd 怎麼結束 (結束碼 0、非 0、逾時、等管線逾時、輸出超過上限)，
+// 這樣 cmd 留在背景的子行程不會殘留，監督行程也不會殘留。只會執行一次，之後再呼叫什麼都不做 (見 processGroup 與 stopOnce)。
+// 錯誤一律忽略，目的只是確保不留下殘留的行程，不能讓善後的失敗蓋掉指令本身的結果：
+//   - 群組裡只剩已經被終止、等著回收的行程時 (例如逾時時 cmd.Cancel 已經終止過整個群組，監督行程也在其中)，kill 可能回報 ESRCH 或 EPERM (macOS 是 EPERM)，目的已經達成；
+//     (cmd 正常結束的最常見情況不是這樣：監督行程還活著，這次 kill 就是把它終止。)
+//   - 其他錯誤 (例如群組裡有沒有權限終止的行程) 也不處理。
+func (g *processGroup) stop() {
+	g.stopOnce.Do(func() {
+		// 終止整個群組 (含監督行程)。監督行程這時還沒被回收，群組代號不會被重用，所以不會誤殺別的行程 (見 processGroup)
+		_ = syscall.Kill(-g.id(), syscall.SIGKILL)
+		// 雙保險：就算上面終止整個群組因故失敗，也要確保監督行程自己會結束，否則下面的 Wait 會一直等到它睡醒 (supervisorSleepSeconds)
+		_ = g.leader.Process.Kill()
+		// 回收監督行程 (Wait)，不留下殭屍；回收之後它的行程代號就可能被系統重用，所以這是最後一步
+		_ = g.leader.Wait()
+	})
 }
 
 const (
@@ -153,7 +202,10 @@ func processGone(pid int) bool {
 	return errors.Is(syscall.Kill(pid, syscall.Signal(0)), syscall.ESRCH)
 }
 
-// requireProcessGone 確認行程 pid 已經終止 (見 processGone，最多等 processGoneTimeout)；還活著時先把它殺掉 (免得留下殘留的行程) 再讓測試失敗。
+// requireProcessGone 確認行程 pid 已經終止 (見 processGone，最多等 processGoneTimeout)；還活著時只讓測試失敗並回報，不補送終止訊號。
+// 不補送訊號的原因：pid 是先前記錄下來的行程代號，runCommand 回傳之後那個行程可能早已結束，代號也可能已經被系統配給別的行程，
+// 這時依代號送出 SIGKILL 會誤殺不相干的行程；殘留的行程應該由 runCommand 在回傳前終止整個行程群組 (見 processGroup 的 stop)，
+// 沒有做到就是這個測試要抓的問題，所以只回報錯誤。(測試腳本放在背景的 sleep 只睡 20 秒，失敗時也不會殘留太久。)
 func requireProcessGone(t *testing.T, pid int) {
 	t.Helper()
 	deadline := time.Now().Add(processGoneTimeout)
@@ -166,7 +218,6 @@ func requireProcessGone(t *testing.T, pid int) {
 		}
 		time.Sleep(processGonePoll)
 	}
-	_ = syscall.Kill(pid, syscall.SIGKILL)
 	t.Errorf("背景子行程 (行程代號 %d) 在 runCommand 回傳之後仍然存在：不論指令怎麼結束 (結束碼 0、非 0、逾時) 都必須終止整個行程群組，只殺掉直接啟動的 bash 不夠", pid)
 }
 
@@ -269,6 +320,99 @@ func TestScriptRunnerStopsLingeringChildProcess(t *testing.T) {
 				t.Errorf("runCommand 預期回傳結束碼 %d，實際是 %d", c.wantExitCode, output.ExitCode)
 			}
 			requireProcessGone(t, pid)
+		})
+	}
+}
+
+// groupProbeScript 是「回報自己所在行程群組」的腳本開頭：先印出一行「bash 自己的行程代號 bash 所在的行程群組代號」(用 ps 查，macOS 與 Linux 的 ps 都支援 -o pgid= -p)，
+// 再接上各情況自己的結尾 (結束碼 0、非 0，或睡著等逾時)。$$ 在 $(...) 裡仍然是 bash 自己的行程代號。
+const groupProbeScript = "echo \"$$ $(ps -o pgid= -p $$)\"\n"
+
+// requireSupervisorGone 確認監督行程 pid 已經不存在，包含已經被回收：用訊號 0 檢查，行程不存在時回傳 ESRCH，殭屍 (被終止卻沒被回收) 時訊號 0 仍然成功。
+// 不用 processGone：它把 Linux 的殭屍也算成已終止，抓不到「只終止、沒有回收」；監督行程是測試行程自己的子行程，runCommand 回傳之前就該回收，
+// 回收是 runCommand 回傳之前同步做完的，所以不用等待。
+// 這個檢查只用訊號 0 (不會真的送出訊號)，所以就算代號之後被別的行程重用 (要繞完整個行程代號空間才可能發生，測試的時間內實務上不會) 也不會傷到誰，頂多讓測試誤判失敗。
+// 只檢查監督行程本身，不檢查整個群組是否已空：Linux 上沒有 init 回收的環境，被終止的孤兒行程會一直停在殭屍狀態、仍算群組成員 (見 processGone)。
+func requireSupervisorGone(t *testing.T, pid int) {
+	t.Helper()
+	if err := syscall.Kill(pid, syscall.Signal(0)); !errors.Is(err, syscall.ESRCH) {
+		t.Errorf("監督行程 (行程代號 %d) 在 runCommand 回傳之後仍然存在 (訊號 0 的結果：%v)：必須先終止整個行程群組，再回收監督行程，回傳時不能留下它", pid, err)
+	}
+}
+
+// TestScriptRunnerUsesSupervisorProcessGroup 確認 runCommand 讓指令加入「監督行程」的行程群組，並在回傳之前把監督行程收乾淨：
+//   - 腳本印出自己的行程代號與所在行程群組代號，群組代號必須等於 commandOutput 的 ProcessGroup (監督行程的行程代號)，
+//     而且不等於腳本自己的行程代號 (指令自己不是群組的 leader，否則回收它之後群組代號就可能被重用，見 processGroup)，也不是測試行程自己的群組；
+//   - runCommand 回傳之後，監督行程已經不存在 (連殭屍也不能留，見 requireSupervisorGone)。
+//
+// 分成三種結束方式，確認每一種收尾路徑都一樣：結束碼 0、結束碼非 0，以及逾時被終止 (整個群組包含監督行程一起被殺，之後仍然要回收)。
+// 沒有讓指令加入監督行程的群組 (拿掉 Pgid) 時，群組代號會等於腳本自己的行程代號，第一個檢查失敗。
+func TestScriptRunnerUsesSupervisorProcessGroup(t *testing.T) {
+	tools := requireScriptTools(t)
+	requireCommands(t, "ps", "sleep")
+
+	// cases 是三種結束方式
+	cases := []struct {
+		// name 是子測試名稱。
+		name string
+		// script 是要執行的 bash 腳本，開頭都是 groupProbeScript，接著是各情況的結尾。
+		script string
+		// wantErr 是 runCommand 預期回報的錯誤種類 (用 errors.Is 比對)；nil 代表預期不回報錯誤，改檢查 wantExitCode。
+		wantErr error
+		// wantExitCode 是 wantErr 為 nil 時預期的結束碼；wantErr 不是 nil 時不看。
+		wantExitCode int
+	}{
+		{name: "exit-zero", script: groupProbeScript + "exit 0\n"},
+		{name: "exit-nonzero", script: groupProbeScript + "exit 3\n", wantExitCode: 3},
+		{name: "timeout", script: groupProbeScript + "sleep 30\n", wantErr: context.DeadlineExceeded},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			scriptPath := filepath.Join(dir, "probe.sh")
+			if err := os.WriteFile(scriptPath, []byte(c.script), 0o600); err != nil {
+				t.Fatalf("寫出測試腳本失敗：%v", err)
+			}
+			// 逾時用 lingerTimeout (比腳本印出一行所需的時間長很多)；輸出上限用預設值就好 (腳本只輸出一行)
+			limits := commandLimits{Timeout: lingerTimeout, PipeDelay: lingerPipeDelay, OutputLimit: defaultCommandLimits.OutputLimit}
+
+			output, err := runCommand(t.Context(), limits, dir, isolatedEnv(dir, dir), tools.bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+
+			switch {
+			case c.wantErr != nil:
+				if !errors.Is(err, c.wantErr) {
+					t.Errorf("runCommand 預期回報 %v，實際是：%v", c.wantErr, err)
+				}
+			case err != nil:
+				t.Fatalf("runCommand 預期不回報錯誤 (指令自己以結束碼 %d 結束)，實際是：%v", c.wantExitCode, err)
+			case output.ExitCode != c.wantExitCode:
+				t.Errorf("runCommand 預期回傳結束碼 %d，實際是 %d", c.wantExitCode, output.ExitCode)
+			}
+
+			// supervisor 是監督行程的行程代號，也是指令所在行程群組的代號
+			supervisor := output.ProcessGroup
+			if supervisor <= 1 || supervisor == os.Getpid() || supervisor == syscall.Getpgrp() {
+				t.Fatalf("commandOutput 的 ProcessGroup 必須是監督行程的行程代號 (不是 0 或 1，也不是測試行程自己或它的群組)，實際是 %d (測試行程 %d、群組 %d)", supervisor, os.Getpid(), syscall.Getpgrp())
+			}
+			// runCommand 回傳之後，監督行程必須已經被終止並回收 (放在解析輸出之前，輸出有問題時這項檢查一樣會做)
+			requireSupervisorGone(t, supervisor)
+
+			// fields 是腳本印出的「行程代號 群組代號」兩個數字
+			fields := strings.Fields(output.Stdout)
+			if len(fields) != 2 {
+				t.Fatalf("腳本預期印出「行程代號 群組代號」兩個數字，實際的標準輸出是 %q (標準錯誤 %q)", output.Stdout, output.Stderr)
+			}
+			scriptPid, pidErr := strconv.Atoi(fields[0])
+			scriptPgid, pgidErr := strconv.Atoi(fields[1])
+			if pidErr != nil || pgidErr != nil {
+				t.Fatalf("腳本印出的行程代號與群組代號必須是數字，實際的標準輸出是 %q", output.Stdout)
+			}
+			if scriptPgid != supervisor {
+				t.Errorf("指令 (行程代號 %d) 必須在監督行程的群組裡 (群組代號 %d)，實際在群組 %d：指令必須用 Pgid 加入監督行程的群組", scriptPid, supervisor, scriptPgid)
+			}
+			if scriptPid == supervisor || scriptPid == scriptPgid {
+				t.Errorf("指令 (行程代號 %d) 不能是群組 (代號 %d) 的 leader，leader 必須是監督行程 (%d)", scriptPid, scriptPgid, supervisor)
+			}
 		})
 	}
 }

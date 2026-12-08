@@ -408,6 +408,85 @@ func TestPublicEntryDetectorRejectsParametersWithoutValue(t *testing.T) {
 	}
 }
 
+// publicEntrySSMParameterHeader 是「SSM 型別參數」自我檢查用模板的開頭 (資源段落接在它後面，縮排兩格)：
+// SsmPrincipalParam 與 SsmRouteParam 的型別都是 AWS::SSM::Parameter::Value<String>，都沒有預設值；
+// 參數檔給它們的是 Parameter Store 的鍵 (見測試函式)，而不是實際的 Principal 或 RouteKey。這裡的鍵刻意不寫數字，理由同 publicEntryParameterHeader。
+const publicEntrySSMParameterHeader = `AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  SsmPrincipalParam:
+    Type: AWS::SSM::Parameter::Value<String>
+  SsmRouteParam:
+    Type: AWS::SSM::Parameter::Value<String>
+Resources:
+`
+
+// TestPublicEntryDetectorRejectsSSMParameterValues 確認型別是 AWS::SSM::Parameter::Value<…> 的參數，就算參數檔給了鍵，也視為沒有值並回報錯誤：
+// 參數檔給的是 Parameter Store 的鍵，部署時 CloudFormation 才會換成實際的值，從模板與參數檔無法確認 Principal 或 RouteKey 是不是公開入口，
+// 所以不能當成沒有公開入口而通過。寫成 Ref (Principal) 與 Fn::Sub (RouteKey) 都要回報；錯誤訊息要指出是哪個資源的哪個屬性、第幾行、參數名稱，
+// 並說明參數的型別是 SSM 與原因，不能只是一般的「參數檔沒有給值」訊息。
+func TestPublicEntryDetectorRejectsSSMParameterValues(t *testing.T) {
+	cases := []struct {
+		// name 是這個樣本的說明，也是子測試的名稱。
+		name string
+		// resources 是接在 publicEntrySSMParameterHeader 後面的資源段落。
+		resources string
+		// valueLine 是樣本文字裡用到 SSM 型別參數那一行的內容，用來算出預期的行號。
+		valueLine string
+		// wantLogicalID 是預期錯誤訊息要指出的資源邏輯名稱。
+		wantLogicalID string
+		// wantProperty 是預期錯誤訊息要指出的屬性名稱。
+		wantProperty string
+		// wantParameter 是預期錯誤訊息要指出的參數名稱。
+		wantParameter string
+	}{
+		{
+			name: "Principal 寫成 SSM 型別參數的 Ref (參數檔給了鍵)",
+			resources: `  SsmPrincipalPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !Ref SsmPrincipalParam
+`,
+			valueLine:     "Principal: !Ref SsmPrincipalParam",
+			wantLogicalID: "SsmPrincipalPermission",
+			wantProperty:  "Principal",
+			wantParameter: "SsmPrincipalParam",
+		},
+		{
+			name: "RouteKey 寫成含 SSM 型別參數的 Fn::Sub (參數檔給了鍵)",
+			resources: `  SsmRouteRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: !Sub 'ANY /${SsmRouteParam}'
+`,
+			valueLine:     "RouteKey: !Sub 'ANY /${SsmRouteParam}'",
+			wantLogicalID: "SsmRouteRoute",
+			wantProperty:  "RouteKey",
+			wantParameter: "SsmRouteParam",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text := publicEntrySSMParameterHeader + tc.resources
+			view := newPublicEntryView(t, text)
+			// 參數檔給的是 Parameter Store 的鍵 (不是實際的 Principal 或 RouteKey)，樣本直接設定這兩個鍵。
+			applyParameterValues(view, map[string]string{"SsmPrincipalParam": "/example/principal", "SsmRouteParam": "/example/route"})
+			findings, err := FindPublicEntryPoints(view, view.Template.Resources)
+			wantLine := lineNumberOf(t, text, tc.valueLine)
+			requireErrorContains(t, err, "資源 "+tc.wantLogicalID+" 的 "+tc.wantProperty, fmt.Sprintf("第 %d 行", wantLine), tc.wantParameter, "AWS::SSM::Parameter::Value<", "Parameter Store 的鍵", "無法確認是不是公開入口")
+			// SSM 型別要有自己的說明，不能只是一般的「參數檔沒有給值」訊息。
+			if err != nil && strings.Contains(err.Error(), "參數檔沒有給值") {
+				t.Errorf("SSM 型別參數的錯誤訊息不該是一般的「參數檔沒有給值」，實際是：%v", err)
+			}
+			if len(findings) != 0 {
+				t.Errorf("無法確認時不該同時回傳公開入口清單，實際是：%s", DescribeValue(findings))
+			}
+		})
+	}
+}
+
 // TestPublicEntryDetectorJudgesParametersWithValue 確認參數檔給了值時照常判斷，新規則不會誤報：
 // 參數檔給了 * 的參數用在 Principal 時找到公開入口；參數檔給了安全值、蓋過預設值 * 時，用參數檔的值判斷，不是公開入口；
 // Principal 含虛擬參數 ${AWS::AccountId} 時不回報錯誤，也不是公開入口。

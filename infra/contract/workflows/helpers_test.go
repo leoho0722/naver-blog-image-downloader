@@ -514,7 +514,7 @@ func flagValues(command []string, flag string) (values []string, found bool) {
 
 // goTestCommandProblem 檢查 CI 的 go test 指令 (token 切片，含開頭的 go 與 test) 是否逐字等於 go test -race -count=1 <套件…>；
 // packages 是預期的套件，一個一個依序列出 (例如根套件 "." 與 "./platform")，指令裡的套件必須和它們完全一樣、順序也相同。
-// 符合時回傳空字串，不符合時回傳白話的說明 (含實際的指令與預期的指令)。
+// 符合時回傳空字串，不符合時回傳白話的說明 (含實際的指令與預期的指令)；實際的指令先經過 redactDigits 遮蔽 6 位以上的連續數字，因為說明會印在公開的 CI log 上。
 // 一定要逐字比對，不能只確認有 -race：多加 -run、-short 之類的選項，或多列、少列套件，
 // 都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功，看起來有檢查、其實什麼都沒檢查。
 // -count=1 是必備的：Go 判斷能不能沿用上次的測試結果時，不會重新檢查模組以外的檔案，
@@ -526,7 +526,7 @@ func goTestCommandProblem(command []string, packages ...string) string {
 	if slices.Equal(command, want) {
 		return ""
 	}
-	return fmt.Sprintf("go test 指令必須逐字等於 %q，實際是 %q：少了 -count=1 會讓 Go 沿用上次的測試結果，多加 -run、-short 等選項，或多列、少列、換順序套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功", strings.Join(want, " "), strings.Join(command, " "))
+	return fmt.Sprintf("go test 指令必須逐字等於 %q，實際是 %q：少了 -count=1 會讓 Go 沿用上次的測試結果，多加 -run、-short 等選項，或多列、少列、換順序套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功", strings.Join(want, " "), redactDigits(strings.Join(command, " ")))
 }
 
 // expectedGoTestTokens 回傳 CI 的 go test 指令預期的 token：go test -race -count=1 後面依序接 packages (預期的套件，一個一個列出)。
@@ -535,15 +535,18 @@ func expectedGoTestTokens(packages ...string) []string {
 	return append([]string{"go", "test", "-race", "-count=1"}, packages...)
 }
 
-// normalizeRun 把步驟的 run 整理成方便逐字比對的樣子：
-// 行尾反斜線接續的行先接回一行 (反斜線與換行換成一個空格)，再逐行處理：每一行去掉前後空白、把行內連續的空白 (含 tab) 壓成一個空格，空白行丟掉，最後以換行把各行接起來。
+// normalizeRun 把步驟的 run 整理成方便逐字比對的樣子，接續的規則和 bash 相同：
+// 行尾反斜線接續的行先接回一行，反斜線與換行直接刪除、不補空格，所以續行要靠下一行的縮排或上一行尾端的空白，才會和前一個參數隔開。
+// 例如 go test -race -count=1 .\ 接上下一行的 ./platform，bash 收到的是 ../platform，不是 . 與 ./platform 兩個參數。
+// 接回後再逐行處理：每一行去掉前後空白，只把空格與 tab 當成分隔、壓成一個空格 (不把不換行空格等其他空白字元當成分隔)，空白行丟掉，最後以換行把各行接起來。
 // 所以單行的指令與用反斜線分成好幾行的同一個指令整理出來相同，而 run 裡真的有另一行 (另一個指令或註解) 時，整理出來還是多行，不會被壓成同一行。
 // 反斜線後面還有空白不算接續 (shell 也不把它當接續)，不會被接起來。
 func normalizeRun(run string) string {
 	// lines 是整理後留下的每一行
 	var lines []string
-	for _, line := range strings.Split(strings.ReplaceAll(run, "\\\n", " "), "\n") {
-		if fields := strings.Fields(line); len(fields) > 0 {
+	for _, line := range strings.Split(strings.ReplaceAll(run, "\\\n", ""), "\n") {
+		// fields 是這一行依空格與 tab 切開的各段，不把其他空白字元 (例如不換行空格) 當成分隔
+		if fields := strings.FieldsFunc(line, func(r rune) bool { return r == ' ' || r == '\t' }); len(fields) > 0 {
 			lines = append(lines, strings.Join(fields, " "))
 		}
 	}
@@ -1700,7 +1703,7 @@ type goTestCommandCase struct {
 // 只有 go test -race -count=1 <預期的套件，依序> 被接受，涵蓋單一套件、根套件加子套件 (. ./platform) 與整個模組 (./...)；
 // 少了 -count=1，寫成 -count=2 或把 -count 的值寫成分開的 token，多加 -run=^$ (一個測試都不執行)、-short、-v，把 -run 的值寫成分開的 token，
 // 少了 -race，少列根套件 (.)，多列套件，套件順序不同，套件與預期不同，沒有套件，選項順序不同，一律拒絕。
-// 拒絕時的說明必須含實際的指令與預期的指令，失敗訊息才看得出是哪一個。
+// 拒絕時的說明必須含實際的指令與預期的指令，失敗訊息才看得出是哪一個；實際的指令含 6 位以上的連續數字時，說明只能顯示遮蔽後的 <連續數字>，不印出原值 (這種情況在表格之後另外檢查)。
 func TestGoTestCommandProblem(t *testing.T) {
 	// withRoot 是根套件加上一個子套件的預期套件清單 (根套件是 infra/contract 的最上層，寫成 .)
 	withRoot := []string{".", "./platform"}
@@ -1761,6 +1764,23 @@ func TestGoTestCommandProblem(t *testing.T) {
 			}
 		}
 	}
+
+	// digits 是 12 位數字，和 AWS 帳號 ID 的長度相同；實際的指令帶了它，說明必須是拒絕的，而且不能印出原值 (CI 的 log 是公開的)
+	digits := "123456789012"
+	// withDigits 是參數含 digits 的 go test 指令，預期的套件是整個模組
+	withDigits := []string{"go", "test", "-race", "-count=1", "./" + digits}
+	// digitsProblem 是拒絕 withDigits 時的說明；被接受時是空字串
+	digitsProblem := goTestCommandProblem(withDigits, "./...")
+	if digitsProblem == "" {
+		t.Errorf("指令的參數含 12 位數字時必須被拒絕，實際卻被接受了")
+		return
+	}
+	if strings.Contains(digitsProblem, digits) {
+		t.Errorf("拒絕的說明不能印出 12 位數字的原值 (CI 的 log 是公開的)，實際的說明是 %q", digitsProblem)
+	}
+	if !strings.Contains(digitsProblem, "<連續數字>") {
+		t.Errorf("拒絕的說明應該以 <連續數字> 取代 12 位數字，實際的說明是 %q", digitsProblem)
+	}
 }
 
 // exactRunCase 是 TestExactRunProblem 的一組說明、步驟的 run、預期的指令與預期結果。
@@ -1778,9 +1798,10 @@ type exactRunCase struct {
 }
 
 // TestExactRunProblem 確認步驟 run 的逐字比對 (去掉前後空白、把反斜線續行接回一行之後必須等於預期的指令)：
-// 接受單行 (含前後空白、結尾換行、前後的空白行、行內多個空白與 tab) 與反斜線續行寫法，go test 與 cfn-lint 兩種指令都涵蓋；
+// 接受單行 (含前後空白、結尾換行、前後的空白行、行內多個空白與 tab) 與反斜線續行寫法 (續行有縮排，或前一行尾端有空白隔開參數，都接受)，go test 與 cfn-lint 兩種指令都涵蓋；
 // 拒絕指令前面加 exit 0 (分行或以 ; 接在同一行)、後面加 || true 或 ; true (含接在續行之後)、多一行其他指令 (前面或後面)、以 set +e 開頭、
-// 前面多一行註解、反斜線後面還有空白 (不算續行)、空的 run，以及指令本身和預期不同 (少了 -count=1、cfn-lint 多一個檔案)。
+// 前面多一行註解、反斜線後面還有空白 (不算續行)、反斜線緊接著前一個字且下一行沒有縮排 (接回後黏成另一個參數，例如 . 接上 ./platform 變成 ../platform)、
+// 以不換行空格 (U+00A0) 分隔的指令、空的 run，以及指令本身和預期不同 (少了 -count=1、cfn-lint 多一個檔案)。
 // 拒絕時的說明必須含預期的指令與整理後實際的內容，失敗訊息才看得出差在哪裡，而且不能印出 6 位以上的連續數字。
 func TestExactRunProblem(t *testing.T) {
 	// goTestRun 是 Platform CI 契約測試步驟預期的 run；cfnLintRun 是 Platform CI 模板檢查步驟預期的 run
@@ -1799,6 +1820,9 @@ func TestExactRunProblem(t *testing.T) {
 		{"反斜線續行，後面的行有縮排", "go test -race -count=1 \\\n  . ./platform\n", goTestRun, true, ""},
 		{"每個參數都以反斜線續行", "go test \\\n  -race \\\n  -count=1 \\\n  . \\\n  ./platform\n", goTestRun, true, ""},
 		{"cfn-lint 兩組樣式以反斜線續行", "cfn-lint \\\n  infra/*.yaml \\\n  infra/platform/*.yaml", "cfn-lint infra/*.yaml infra/platform/*.yaml", true, ""},
+		// 接受：反斜線續行的縮排用 tab，或前一行尾端有空白、續行沒有縮排，都是正常的寫法
+		{"反斜線續行，後面的行以 tab 縮排", "go test -race -count=1 \\\n\t. ./platform\n", goTestRun, true, ""},
+		{"反斜線續行沒有縮排，但反斜線前有空白", "go test -race -count=1 \\\n. ./platform", goTestRun, true, ""},
 		// 拒絕：前面加 exit 0 或 set +e
 		{"前面加 exit 0 (分成兩行)", "exit 0\n" + goTestRun, goTestRun, false, "exit 0\n" + goTestRun},
 		{"前面加 exit 0 (以 ; 接在同一行)", "exit 0; " + goTestRun, goTestRun, false, "exit 0; " + goTestRun},
@@ -1813,6 +1837,10 @@ func TestExactRunProblem(t *testing.T) {
 		{"前面多一行註解", "# 先跑測試\n" + goTestRun, goTestRun, false, "# 先跑測試\n" + goTestRun},
 		{"反斜線後面還有空白不算續行", "go test -race -count=1 \\ \n. ./platform", goTestRun, false, "go test -race -count=1 \\\n. ./platform"},
 		{"run 是空的", "", goTestRun, false, ""},
+		// 拒絕：續行接回後黏成另一個參數，或分隔的不是空格與 tab
+		{"反斜線緊接著 . 且下一行沒有縮排 (bash 會收到 ../platform)", "go test -race -count=1 .\\\n./platform", goTestRun, false, "go test -race -count=1 ../platform"},
+		// 每個空格都換成不換行空格 (U+00A0)，bash 不把它當成分隔，整段指令會是一個參數；這裡用 rune 轉換寫出，原始碼裡不放不可見的字元
+		{"以不換行空格 (U+00A0) 分隔的指令", strings.ReplaceAll(goTestRun, " ", string(rune(0xa0))), goTestRun, false, strings.ReplaceAll(goTestRun, " ", string(rune(0xa0)))},
 		// 拒絕：指令本身和預期不同
 		{"少了 -count=1", "go test -race . ./platform", goTestRun, false, "go test -race . ./platform"},
 		{"cfn-lint 後面加 || true", cfnLintRun + " || true", cfnLintRun, false, cfnLintRun + " || true"},
