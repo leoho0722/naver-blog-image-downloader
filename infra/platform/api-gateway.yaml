@@ -109,7 +109,7 @@ Conditions:
   # 兩者都沒有 (測試環境沒給網頁來源) 就整個不設，避免送出內容是空字串的來源。
   HasCorsOrigin: !Or [!Condition HasFixedCorsOrigin, !Condition HasWebOrigin]
 
-# 資源的刪除政策依性質分類 (infra/contract/shared 的一致性測試會檢查這張分類表)：
+# 資源的刪除政策依性質分類 (infra/contract/platform 的一致性測試會依根套件 infra/contract/deletion.go 的分類表檢查)：
 #   - 持有對外識別的資源 (HTTP API 與 stage，API 網址由 API ID 組成)：
 #     DeletionPolicy 用 RetainExceptOnCreate、UpdateReplacePolicy 用 Retain。
 #     已存在的資源在 stack 被刪除或資源被取代時都會保留；只有「建立這個資源的那一次操作失敗並回滾」時才會被刪除，

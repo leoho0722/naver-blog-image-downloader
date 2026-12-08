@@ -15,7 +15,7 @@ import (
 // 任何一邊改了、另一邊沒跟著改，這裡就會失敗。
 //
 // 這裡只放「Go 常數對模板字面值」的比對；模板本身的結構檢查 (刪除政策分類、export 名稱、Go 角色只對單一 secret 授權、
-// 權限邊界等) 在 infra/contract/aiparser (AI 解析器模板) 與 infra/contract/shared (兩份共用模板)，由各自的 CI 執行。
+// 權限邊界等) 在 infra/contract/aiparser (AI 解析器模板)、infra/contract/shared (photo-resources 模板) 與 infra/contract/platform (API Gateway 模板)，由各自的 CI 執行。
 // apps/backend-go 是 Lambda 的 package main，不依賴 infra/contract 這個獨立的 Go 模組，
 // 所以這裡沿用縮排逐行解析，只抽出要比對的值，不依賴模板的其他文字、排列順序或註解。
 // 這些測試只讀取檔案文字，不連線 AWS。

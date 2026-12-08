@@ -114,7 +114,7 @@ Backend CD 的 `stacks` 只剩 `prod-photo-resources`；`release_notes_paths` �
 
 ### API Gateway 的一致性檢查拆成 platform 子套件
 
-新增 `infra/contract/platform`，由 Platform CI 執行：API Gateway 的全部檢查從 `shared` 搬過來，包括 `shared` 裡「涵蓋兩份模板」的三個檢查中屬於 API Gateway 的那一半（沒有公開入口、沒有帳號識別值、沒有 AI 開關）。`shared` 只留 photo-resources 的檢查，照樣由 Backend CI 執行，套件名稱不變。`platform` 自己帶一份 `helpers_test.go`，只放搬過去的檢查用得到的輔助函式（含公開入口偵測與它的自我檢查）。
+新增 `infra/contract/platform`，由 Platform CI 執行：API Gateway 的全部檢查從 `shared` 搬過來，包括 `shared` 裡「涵蓋兩份模板」的三個檢查中屬於 API Gateway 的那一半（沒有公開入口、沒有帳號識別值、沒有 AI 開關）。`shared` 只留 photo-resources 的檢查，照樣由 Backend CI 執行，套件名稱不變。`platform` 自己帶一份 `helpers_test.go`，只放搬過去的檢查用得到的輔助函式（原本含公開入口偵測與它的自我檢查；兩者後來依下面「共用的輔助函式放在根套件」那一點搬到根套件 `infra/contract`，自我檢查在 `infra/contract/public_entry_test.go`）。
 
 - 理由：照計畫的定案「`infra/contract/shared` 拆成兩個子套件」，每條發版線的 CI 只執行自己部署內容的檢查，觸發路徑也才能分開。
 - 共用的輔助函式放在根套件：`shared` 與 `platform` 共用的、不依賴 `*testing.T` 的部分（模板在各環境的取值與化簡、取值輔助、公開入口偵測、帳號識別值偵測），以及 `shared`、`aiparser`、`platform` 三份相同的刪除政策分類表與分類檢查，移到根套件 `infra/contract` 的非測試檔，以回傳值、error 或問題清單提供（根套件的非測試檔不 import `testing`，沿用根套件既有的慣例）。各子套件的 `helpers_test.go` 只留接 `testing.T` 的薄包裝與自己專用的輔助函式；偵測與分類邏輯的自我測試（公開入口偵測的已知樣本、`TestDeletionClassificationTable`）在根套件只留一份。根套件的變動會觸發 Backend CI、Backend Go CI、Platform CI 與 Infra CI（觸發路徑都含 `infra/contract/*.go` 或 `infra/contract/**`），所以共用程式改壞時，每條線的 CI 都會跑到。
@@ -327,7 +327,7 @@ PR #78 第十二次推送（commit `9bf844d`）的四個 CI 與 PR AI Review 都
 - `.github/workflows/backend-ci.yml`：兩組觸發路徑都是 `apps/backend/**`、`infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json`、`infra/params/test-photo-resources.json`、`infra/contract/shared/**`、`infra/contract/*.go`、`infra/contract/go.mod`、`infra/contract/go.sum`、`.github/workflows/backend-ci.yml`；模板檢查 job 只 lint `infra/photo-resources.yaml`，照樣執行 `go test -race -count=1 . ./shared`（根套件與 `shared` 子套件）。
 - `.github/workflows/backend-go-ci.yml`、`.github/workflows/deploy-test.yml`、`.github/workflows/infra-ci.yml`：只改模板路徑與 cfn-lint 範圍（見決策）。
 - 一致性檢查：
-  - `infra/contract/platform`：`doc.go`（由 Platform CI 執行）、`paths.go`（`APIGatewayTemplate = "infra/platform/api-gateway.yaml"`，另記對照測試要讀的 `PhotoResourcesTemplate = "infra/photo-resources.yaml"`，以及對照測試扣掉 AI 解析器輸出的名稱時要讀的 `AIParserTemplate = "infra/ai-parser.yaml"`）、API Gateway 的檢查、只涵蓋 API Gateway 模板與兩個參數檔的公開入口、帳號識別值、AI 開關檢查（`TestPlatform` 開頭）、完整的刪除政策分類表與 `TestDeletionClassificationTable`，以及 `helpers_test.go`。既有的 `spectra-scenario` 標註隨測試一起搬。
+  - `infra/contract/platform`：`doc.go`（由 Platform CI 執行）、`paths.go`（`APIGatewayTemplate = "infra/platform/api-gateway.yaml"`，另記對照測試要讀的 `PhotoResourcesTemplate = "infra/photo-resources.yaml"`，以及對照測試扣掉 AI 解析器輸出的名稱時要讀的 `AIParserTemplate = "infra/ai-parser.yaml"`）、API Gateway 的檢查、只涵蓋 API Gateway 模板與兩個參數檔的公開入口、帳號識別值、AI 開關檢查（`TestPlatform` 開頭），以及 `helpers_test.go`；刪除政策分類表與 `TestDeletionClassificationTable` 不在 `platform`，依下面根套件那一點只在根套件 `infra/contract` 留一份（`deletion.go`、`deletion_test.go`）。既有的 `spectra-scenario` 標註隨測試一起搬。
   - `platform` 的對照測試：API Gateway 模板匯入的每個名稱，扣掉 AI 解析器模板輸出的名稱後，都必須是 photo-resources 模板輸出的 export 名稱（兩邊都寫成 `${Environment}-<名稱>`），而且 photo-resources 輸出的 `PythonFunctionArn` 確實被匯入。
   - `infra/contract/shared`：只留 photo-resources 的檢查，三個「涵蓋兩份模板」的檢查只剩 photo-resources 與它的兩個參數檔；`doc.go` 改寫。
   - 根套件 `infra/contract`：新增非測試檔，提供 `shared` 與 `platform` 共用的模板取值與化簡、公開入口與帳號識別值偵測，以及唯一一份刪除政策分類表與分類檢查（不 import `testing`）；`shared`、`platform`、`aiparser` 的 `helpers_test.go` 改用它們，偵測與分類的自我測試只在根套件留一份。三個子套件原有的檢查結果與 `spectra-scenario` 標註不變。

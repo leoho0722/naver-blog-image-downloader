@@ -19,7 +19,7 @@
 // 這些檢查邏輯都不依賴 testing：以回傳值、錯誤或問題清單提供，由各子套件的 helpers_test.go 接上 testing.T 讓測試失敗。
 // 所以修改根套件的檢查邏輯會同時影響多個子套件，Backend CI、Backend Go CI、Platform CI 與 Infra CI 的觸發路徑都包含根套件的檔案，任何一條線都會跑到。
 //
-// 根套件自己的測試 (模板載入、條件求值與化簡、刪除政策分類表、公開入口偵測的自我檢查) 由 infra-ci.yml 執行，所有子套件的檢查都建立在它上面。
+// 根套件自己的測試 (模板載入、條件求值與化簡、刪除政策分類表、公開入口偵測的自我檢查) 由四個 CI 執行：Infra CI 以 ./... 執行全部，Platform CI、Backend CI 與 Backend Go CI 的 go test 套件清單也含根套件 (.)，連同各自的子套件一起執行；所有子套件的檢查都建立在它上面。
 // 真正的檢查依模板分成五個子套件，各自由對應的 CI 執行：
 //   - shared：照片服務的 photo-resources 模板，由 Backend CI 的模板檢查 job 執行。
 //   - platform：平台的 API Gateway 模板，由 Platform CI 執行。
