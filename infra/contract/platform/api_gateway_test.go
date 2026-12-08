@@ -21,6 +21,10 @@ const (
 // fakeWebOrigin 是測試用的假網站來源，只用來確認「有給網頁來源時 API 才設 CORS」，不是真實的網址。
 const fakeWebOrigin = "https://web.example.test"
 
+// testStackWebOrigin 是測試環境 stack 實際使用的網頁來源 (本機預覽與開發固定用 4173 連接埠，見 infra/README.md 參數表的 WebOrigin)，
+// 用來確認這個最可能被誤傳進正式環境的值，也不會被正式 API 放行。
+const testStackWebOrigin = "http://localhost:4173"
+
 const (
 	// httpAPIID 是 HTTP API 資源的邏輯名稱。
 	httpAPIID = "HttpApi"
@@ -559,16 +563,16 @@ func TestAPIGatewayProductionCorsCoversPythonRoutes(t *testing.T) {
 //
 // TestAPIGatewayProductionCorsRefusesOtherOrigins 確認正式 API 的 CORS 設定只放行 GitHub Pages 這一個來源，沒有留下放行其他來源的空隙：
 // Mappings 的正式固定來源必須是純文字，而且是瀏覽器會送出的那種來源 (由 browserOriginProblem 檢查：
-// 不含 *、以小寫的 https:// 開頭、主機全小寫、沒有帳號密碼、路徑、結尾斜線、問號或井號；
+// 不含 *、以小寫的 https:// 開頭、主機全小寫、沒有帳號密碼、連接埠、路徑、結尾斜線、問號或井號；
 // 瀏覽器送出的來源只有協定加主機，多任何一個字元就永遠對不上)，而且剛好等於 prodCorsOrigin；
 // 正式 HttpApi 的 CorsConfiguration.AllowOrigins 剛好只有一個元素、等於 prodCorsOrigin，
-// 就算額外傳入網頁來源 (測試用的受保護參數，正式不使用) 也一樣，所以 localhost 與其他網站的來源都不在清單裡。
-// 實際上「其他來源 (例如 http://localhost:5173、http://localhost:4173、https://other.example) 的預檢拿不到 access-control-allow-origin」
-// 是 API Gateway 的行為，需要真實部署才能觀察，這裡只檢查模板的設定。
+// 而且 spec 範例列出的其他來源 (http://localhost:5173、http://localhost:4173、https://other.example) 逐一確認不在清單裡；
+// 沒有傳入網頁來源、額外傳入假的網頁來源、額外傳入測試環境實際的網頁來源 (網頁來源是測試用的受保護參數，正式不使用)，結果都一樣。
+// 實際上「這些來源的預檢拿不到 access-control-allow-origin」是 API Gateway 的行為，需要真實部署才能觀察，這裡只檢查模板的設定。
 func TestAPIGatewayProductionCorsRefusesOtherOrigins(t *testing.T) {
 	const (
 		// why 是來源檢查失敗時共用的原因說明，讓看到失敗訊息的人知道為什麼不能放寬。
-		why = "正式 API 只能允許 GitHub Pages 的來源，不能是 *、http:// 或帶路徑、結尾斜線、問號、井號的來源：任何網站都能借訪客的瀏覽器呼叫並讀取結果，寫錯格式則會擋掉自己的網站"
+		why = "正式 API 只能允許 GitHub Pages 的來源，不能是 *、http:// 或帶連接埠、路徑、結尾斜線、問號、井號的來源：任何網站都能借訪客的瀏覽器呼叫並讀取結果，寫錯格式則會擋掉自己的網站"
 		// mappingWhat 是 Mappings 的正式固定來源在失敗訊息裡的名稱。
 		mappingWhat = "Mappings 的正式 CorsAllowOrigin"
 	)
@@ -590,7 +594,18 @@ func TestAPIGatewayProductionCorsRefusesOtherOrigins(t *testing.T) {
 		t.Errorf("%s 應為 %q，實際是 %q：%s", mappingWhat, prodCorsOrigin, origin, why)
 	}
 
-	// 第二部分：套用參數後實際送給 API Gateway 的 AllowOrigins，沒傳網頁來源與額外傳入網頁來源都要是同一個來源。
+	// 第二部分：套用參數後實際送給 API Gateway 的 AllowOrigins，沒傳網頁來源與額外傳入網頁來源都要是同一個來源，
+	// 而且 spec 範例列出的來源都不在清單裡。
+
+	// refusedOrigins 是 spec 範例「Origins the production API refuses」列出的來源，正式 API 的 AllowOrigins 都不能包含它們。
+	refusedOrigins := []string{
+		// 本機執行 pnpm dev 時的預設連接埠。
+		"http://localhost:5173",
+		// 本機預覽與開發固定使用的連接埠；本機改連測試 API，正式 API 不放行。
+		"http://localhost:4173",
+		// 第三方網站。
+		"https://other.example",
+	}
 	cases := []struct {
 		// name 是案例的說明，也是子測試的名稱。
 		name string
@@ -599,6 +614,7 @@ func TestAPIGatewayProductionCorsRefusesOtherOrigins(t *testing.T) {
 	}{
 		{"沒有傳入網頁來源", nil},
 		{"額外傳入網頁來源 (正式不使用)", map[string]string{"WebOrigin": fakeWebOrigin}},
+		{"額外傳入測試環境的網頁來源 (正式不使用)", map[string]string{"WebOrigin": testStackWebOrigin}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -614,13 +630,18 @@ func TestAPIGatewayProductionCorsRefusesOtherOrigins(t *testing.T) {
 				t.Errorf("%s 的 AllowOrigins 應該剛好只有 1 個來源，實際有 %d 個：%q：%s", what, len(origins), origins, why)
 			}
 			requireStrings(t, what+" 的 AllowOrigins ("+why+")", cors["AllowOrigins"], prodCorsOrigin)
+			for _, refused := range refusedOrigins {
+				if slices.Contains(origins, refused) {
+					t.Errorf("%s 的 AllowOrigins 不能包含 %q (案例：%s)：%s", what, refused, tc.name, why)
+				}
+			}
 		})
 	}
 }
 
 // browserOriginProblem 檢查 origin 是不是瀏覽器會送出的那種來源，也就是剛好「https:// 加主機」，後面沒有別的字元。
-// 合格時回傳空字串；不合格時回傳一段白話的原因。瀏覽器送出的 Origin 標頭只有協定加主機 (有連接埠時再加連接埠)，
-// 所以模板裡多一個斜線、路徑、問號、井號、大寫字母或帳號密碼，正式網站的請求就永遠對不上而被擋下。
+// 合格時回傳空字串；不合格時回傳一段白話的原因。正式網站用的是 HTTPS 的預設連接埠，瀏覽器送出的 Origin 標頭只有協定加主機，
+// 不會寫出 :443，所以模板裡多一個連接埠、斜線、路徑、問號、井號、大寫字母或帳號密碼，正式網站的請求就永遠對不上而被擋下。
 // 這個檢查不依賴 prodCorsOrigin：模板與常數被一起改錯時，它仍然會失敗。
 func browserOriginProblem(origin string) string {
 	if strings.Contains(origin, "*") {
@@ -636,8 +657,14 @@ func browserOriginProblem(origin string) string {
 	if parsed.User != nil {
 		return "不能帶帳號密碼"
 	}
-	if parsed.Host == "" {
+	// 以 Hostname() 判斷：只寫了連接埠 (例如 https://:443) 時 Host 不是空的，但主機名稱是空的。
+	if parsed.Hostname() == "" {
 		return "缺少主機名稱"
+	}
+	// Host 是「主機加連接埠」，Hostname() 只有主機；兩者不同代表帶了連接埠 (包括冒號後面沒寫數字的空連接埠)。
+	// 以方括號寫的 IPv6 位址也會在這裡被擋下，正式來源是網域名稱，不會用到。
+	if parsed.Host != parsed.Hostname() {
+		return "不能帶連接埠：正式網站用 HTTPS 的預設連接埠，瀏覽器送出的來源不會寫出 :443，寫上連接埠就永遠對不上"
 	}
 	if parsed.Host != strings.ToLower(parsed.Host) {
 		return "主機名稱必須全小寫：瀏覽器送出的來源一律是小寫"
@@ -682,6 +709,9 @@ func TestBrowserOriginProblem(t *testing.T) {
 		{"主機有大寫", "https://LeoHo0722.github.io", false},
 		{"協定是大寫", "HTTPS://leoho0722.github.io", false},
 		{"帶帳號", "https://user@leoho0722.github.io", false},
+		{"帶預設連接埠", "https://leoho0722.github.io:443", false},
+		{"空連接埠", "https://leoho0722.github.io:", false},
+		{"只有連接埠沒有主機", "https://:443", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
