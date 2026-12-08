@@ -924,6 +924,29 @@ func TestSkipStepReportCountsCommitsPerPath(t *testing.T) {
 	requireSkipReport(t, result, reportTag, backendSkipNoticePaths, map[string]int{reportBackendDir: 2, reportTemplate: 1})
 }
 
+// spectra-scenario: delivery-pipelines / Skip an unchanged backend version
+// TestSkipStepReportCountsParameterFileChange 實際執行 Report skipped release 步驟，補上「正式參數檔真的有變更」的情況：
+// reportTag 之後只有一個 commit 改了正式參數檔 infra/params/prod-photo-resources.json (reportParameterFile)，
+// 要求報告裡這個路徑回報 1 個 commit，apps/backend 與 infra/photo-resources.yaml 回報沒有變更，結束碼 0 (見 requireSkipReport)。
+// 既有的 TestSkipStepReportCountsCommitsPerPath 裡參數檔的變更在被檢查的 commit 之後、預期 0，只能確認「不算進來」，
+// 確認不了「真的有變更時算得出來」，所以由這個測試補上。
+// 抓得到的改壞：(1) 報告步驟查詢的路徑改成固定的錯誤路徑，每個路徑都查同一個不存在的路徑；(2) 讓參數檔永遠回報沒有變更。
+// 這兩種情況下參數檔那一行只會寫「沒有變更」、讀不到 1 個 commit，測試失敗。
+func TestSkipStepReportCountsParameterFileChange(t *testing.T) {
+	tools := requireScriptTools(t)
+	step := loadSkipStep(t, backendReportStepName)
+
+	f := newReportFixture(t, tools, reportHistory{
+		commitsAfterTag: []map[string]string{
+			{reportParameterFile: "{\"changed\": \"after the tag\"}\n"},
+		},
+	})
+	result := f.run(step, map[string]string{"TAG": reportTag, "SKIP_NOTICE_PATHS": strings.Join(backendSkipNoticePaths, "\n") + "\n"})
+
+	result.requireSuccess(t)
+	requireSkipReport(t, result, reportTag, backendSkipNoticePaths, map[string]int{reportParameterFile: 1})
+}
+
 // TestSkipStepReportWithoutPaths 實際執行 Report skipped release 步驟，確認呼叫端沒有指定要留意的路徑 (SKIP_NOTICE_PATHS 是空白) 時：
 // 結束碼 0、標準輸出只有一行含 tag 的 ::notice::，不逐一列出路徑 (skip_notice_paths 是選填的輸入，沒傳時就是空白)。
 // 這是步驟的另一個分支，spec 沒有對應的 Scenario，所以沒有 spectra-scenario 標註。

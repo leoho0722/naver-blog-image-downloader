@@ -240,7 +240,8 @@ func TestBackendCITriggerPaths(t *testing.T) {
 // (不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 exactRunProblem)，而且實際在 repo 根目錄執行；
 // 並在 infra/contract 目錄執行 go test：整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，
 // 指令與步驟的 run 都逐字等於 go test -race -count=1 . ./shared
-// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；run 也不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，Go 版本取自 infra/contract/go.mod。
+// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；run 也不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，Go 版本取自 infra/contract/go.mod；
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
 // 兩個步驟的工作目錄都以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)。
 func TestBackendCITemplateChecksJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
@@ -328,6 +329,9 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	// 多加 -run、-short 等選項，也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
 	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend CD 照樣部署
 	requireExactGoTestStep(t, goTest, backendCISharedPackages...)
+	// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (寫進 $GITHUB_ENV 或 go env -w)：
+	// Go 會把 GOFLAGS 當成額外的參數，設成 -run=^$ 就是指令與 run 一個字都沒變、卻一個測試都不執行，CI 照樣成功，Backend CD 照樣部署 (共用的規則見 goFlagsProblems)
+	requireNoGoFlags(t, workflow, backendCITemplatesJob, job, steps)
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}

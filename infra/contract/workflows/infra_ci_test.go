@@ -426,7 +426,8 @@ func TestInfraCIActionlintJob(t *testing.T) {
 // 不能少掉 -count=1，也不能多加其他選項；run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，
 // 不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，
 // 它所在步驟實際的工作目錄是 infra/contract (以實際生效的值判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
-// Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前。
+// Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前；
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
 func TestInfraCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	testJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "go", "test")
@@ -460,6 +461,9 @@ func TestInfraCIContractTestsJob(t *testing.T) {
 	// 多加 -run、-short 等選項也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
 	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果
 	requireExactGoTestStep(t, goTest, infraCIContractPackages...)
+	// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (寫進 $GITHUB_ENV 或 go env -w)：
+	// Go 會把 GOFLAGS 當成額外的參數，設成 -run=^$ 就是指令與 run 一個字都沒變、卻一個測試都不執行，CI 照樣成功 (共用的規則見 goFlagsProblems)
+	requireNoGoFlags(t, workflow, job.Name, job.Node, job.Steps)
 }
 
 // TestInfraCIContractFormatAndVet 確認 Infra CI 執行 go test 的 job 也在 infra/contract 檢查格式與靜態寫法：

@@ -187,7 +187,8 @@ func TestBackendGoCIGoTestJobs(t *testing.T) {
 // (以實際生效的值判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
 // 而且指令與步驟的 run 都逐字等於 go test -race -count=1 . ./aiparser
 // (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；
-// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)。
+// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
 func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	_, steps := backendGoCIJobSteps(t, workflow)
@@ -239,6 +240,9 @@ func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	// 多加 -run、-short 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
 	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend Go CD 照樣部署
 	requireExactGoTestStep(t, goTest, backendGoCIAIParserPackages...)
+	// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (寫進 $GITHUB_ENV 或 go env -w)：
+	// Go 會把 GOFLAGS 當成額外的參數，設成 -run=^$ 就是指令與 run 一個字都沒變、卻一個測試都不執行，CI 照樣成功，Backend Go CD 照樣部署 (共用的規則見 goFlagsProblems)
+	requireNoGoFlags(t, workflow, jobName, job, own)
 }
 
 // TestBackendGoCITestJob 確認 test job 在 apps/backend-go 測 Go 後端：安裝 Go 在測試之前；
@@ -247,7 +251,8 @@ func TestBackendGoCIAIParserContractJob(t *testing.T) {
 // 而且指令與步驟的 run 都逐字等於 go test -race -count=1 ./...
 // (不能少掉 -count=1：apps/backend-go 的 infra_contract_test.go 會讀模組以外的模板，少了它 Go 可能沿用上次的測試結果；
 // 也不能多加 -run、-short 等選項，或改列別的套件；
-// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)。
+// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
 func TestBackendGoCITestJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	_, steps := backendGoCIJobSteps(t, workflow)
@@ -272,6 +277,9 @@ func TestBackendGoCITestJob(t *testing.T) {
 	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 ./...：少掉 -count=1，Go 可能沿用上次的測試結果，api-gateway.yaml 改了也沒有重新檢查；
 	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend Go CD 照樣部署
 	requireExactGoTestStep(t, goTest, backendGoCIModulePackages...)
+	// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (寫進 $GITHUB_ENV 或 go env -w)：
+	// Go 會把 GOFLAGS 當成額外的參數，設成 -run=^$ 就是指令與 run 一個字都沒變、卻一個測試都不執行，CI 照樣成功，Backend Go CD 照樣部署 (共用的規則見 goFlagsProblems)
+	requireNoGoFlags(t, workflow, backendGoCITestJob, mustJob(t, workflow, backendGoCITestJob), own)
 }
 
 // TestBackendGoCINoTemplateLint 確認 Backend Go CI 沒有對全部模板執行 cfn-lint，全部模板的檢查已移到 Infra CI。

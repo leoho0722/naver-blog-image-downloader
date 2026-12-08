@@ -648,6 +648,119 @@ func requireExactGoTestStep(t *testing.T, goTest goTestInvocation, packages ...s
 	}
 }
 
+// goFlagsName 是 Go 會當成額外參數讀取的環境變數名稱。
+// Go 只認大小寫完全相同的 GOFLAGS，檢查時為求保險不分大小寫 (見 isGoFlagsName 與 runMentionsGoFlags)，寧可多擋一個不會生效的寫法，也不要漏掉。
+const goFlagsName = "GOFLAGS"
+
+// goFlagsExplanation 是 GOFLAGS 相關問題訊息共用的白話說明：為什麼 go test 的指令與 run 全文都逐字比對過了，還要另外看守 GOFLAGS。
+const goFlagsExplanation = "Go 會把環境變數 GOFLAGS 當成額外的參數 (例如 -run=^$ 會讓一個測試都不執行)，go test 的指令與 run 一個字都沒變，CI 照樣顯示成功，看起來有檢查、其實什麼都沒檢查"
+
+// goFlagsRunFlattener 把 run 裡「接續行的反斜線與換行」、其餘的反斜線與單雙引號刪掉。
+// shell 會把行尾反斜線接續的行接回一行 (中間不補空格)，也會把 GO""FLAGS 這種被引號隔開的名稱當成 GOFLAGS；
+// 不先刪掉它們，echo GO\ 換行 FLAGS=... 與 echo "GO""FLAGS=..." 都能繞過「run 提到 GOFLAGS」的檢查。
+// 接續行 (反斜線加換行) 要排在單獨的反斜線之前，Replacer 依參數的順序比對。
+var goFlagsRunFlattener = strings.NewReplacer("\\\n", "", "\\", "", "\"", "", "'", "")
+
+// envView 是 workflow 或 job 層級的 env 解析後的樣子，只留下檢查 GOFLAGS 需要的資訊。
+type envView struct {
+	// Names 是 env 底下各個環境變數的名稱，順序和檔案裡寫的相同；沒有 env 或 env 是空的時是空清單。
+	Names []string
+	// Unreadable 為 true 表示 env 不是逐項列出的 mapping (例如整個 env 寫成 ${{ fromJSON(...) }} 這種運算式)，
+	// 檢查看不出裡面有沒有 GOFLAGS，所以一律當成問題。
+	Unreadable bool
+	// Raw 是 Unreadable 時 env 的原文 (純文字就是它的文字，其他寫法是一句說明)，只用在失敗訊息；Unreadable 為 false 時是空字串。
+	Raw string
+}
+
+// envViewOf 讀出 owner (workflow 最上層的 mapping 或 job 的 mapping) 底下 env 的樣子。
+// 沒有 env，或 env 後面沒有內容 (YAML 的 null) 時，等於沒有設任何環境變數；
+// env 是 mapping 時列出所有的名稱 (不看值，值是運算式也一樣)；
+// env 是其他寫法 (運算式、清單) 時回傳 Unreadable，由 goFlagsProblems 回報。
+// 步驟層級的 env 不經過這裡：jobSteps 載入步驟時就已經要求它是 mapping，不是的話測試立刻失敗。
+func envViewOf(owner *yaml.Node) envView {
+	node, ok := contract.Lookup(owner, "env")
+	if !ok {
+		return envView{}
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		return envView{Names: mappingKeys(node)}
+	case yaml.ScalarNode:
+		// env: 後面沒有內容或寫成 ~ (YAML 的 null) 時，沒有任何環境變數
+		if node.Tag == "!!null" || node.Value == "" {
+			return envView{}
+		}
+		return envView{Unreadable: true, Raw: node.Value}
+	default:
+		return envView{Unreadable: true, Raw: "(無法辨識的寫法)"}
+	}
+}
+
+// isGoFlagsName 判斷環境變數名稱是不是 GOFLAGS (不分大小寫)；GOFLAGS_NOTE 這種只是名稱開頭相同的不算。
+func isGoFlagsName(name string) bool {
+	return strings.EqualFold(name, goFlagsName)
+}
+
+// runMentionsGoFlags 判斷步驟的 run 有沒有提到 GOFLAGS (不分大小寫)：
+// 把 GOFLAGS=... 寫進 $GITHUB_ENV，或用 go env -w GOFLAGS=... 寫進 Go 的設定檔，都會改變後面 go test 實際收到的參數，兩種寫法都一定會寫出這個名稱。
+// 比對前先刪掉接續行與引號 (見 goFlagsRunFlattener)。
+// 這只是比對本專案自己寫的指令，不處理以變數拼接出名稱 (例如 GO${PART}FLAGS) 等刻意的混淆。
+func runMentionsGoFlags(run string) bool {
+	return strings.Contains(strings.ToUpper(goFlagsRunFlattener.Replace(run)), goFlagsName)
+}
+
+// goFlagsProblems 檢查一個 go test 所在的 job 有沒有可能被 GOFLAGS 悄悄改掉測試的參數，回傳所有問題 (沒有問題時是空清單)；
+// 不需要 *testing.T，方便用表格測試涵蓋通過與不通過的例子。
+// 為什麼要另外看守：go test 的指令與 run 全文 (goTestStepProblems) 都逐字比對了，但 Go 會讀環境變數 GOFLAGS 當成額外的參數：
+// 在 workflow、job 或步驟的 env 設 GOFLAGS: -run=^$，或在前一個步驟把它寫進 $GITHUB_ENV、用 go env -w GOFLAGS=... 寫進 Go 的設定檔，
+// 指令一個字都沒變，卻不會執行任何測試，CI 照樣成功。
+// 會回報 (順序固定)：
+//   - workflow 層級的 env 有 GOFLAGS，或寫法無法逐項確認 (例如整個 env 是運算式)；
+//   - job 層級的 env 有 GOFLAGS，或寫法無法逐項確認；
+//   - 依步驟的順序，每個步驟先看 env 有沒有 GOFLAGS，再看 run 有沒有提到 GOFLAGS。
+//
+// steps 是 go test 所在那個 job 的所有步驟 (不只 go test 那一步，前面任何步驟都可能寫進 $GITHUB_ENV)；
+// 其他 job 的環境不會影響這個 job，所以不用傳進來。jobName 只用在訊息，訊息裡的步驟名稱與無法讀取的 env 原文都先經過 redactDigits。
+func goFlagsProblems(jobName string, workflowEnv, jobEnv envView, steps []stepView) []string {
+	var problems []string
+	// checkEnv 檢查一個層級的 env；label 是這個層級在訊息裡的說法
+	checkEnv := func(label string, env envView) {
+		if env.Unreadable {
+			problems = append(problems, fmt.Sprintf("job %s 的 go test 會繼承 %s的 env，它不是逐項列出的環境變數 (%s)，看不出裡面有沒有 GOFLAGS，所以不接受：%s", jobName, label, redactDigits(env.Raw), goFlagsExplanation))
+			return
+		}
+		if slices.ContainsFunc(env.Names, isGoFlagsName) {
+			problems = append(problems, fmt.Sprintf("job %s 的 go test 會繼承 %s的 env，那裡設了 GOFLAGS：%s", jobName, label, goFlagsExplanation))
+		}
+	}
+	checkEnv("workflow 層級", workflowEnv)
+	checkEnv("job 層級", jobEnv)
+
+	for _, step := range steps {
+		// where 是這個步驟在訊息裡的說法：第幾個步驟與步驟名稱
+		where := fmt.Sprintf("job %s 的第 %d 個步驟 (%s)", jobName, step.Index+1, redactDigits(step.Name))
+		if slices.ContainsFunc(slices.Collect(maps.Keys(step.Env)), isGoFlagsName) {
+			problems = append(problems, fmt.Sprintf("%s 的 env 設了 GOFLAGS：%s", where, goFlagsExplanation))
+		}
+		if runMentionsGoFlags(step.Run) {
+			problems = append(problems, fmt.Sprintf("%s 的 run 提到 GOFLAGS：寫進 $GITHUB_ENV 或用 go env -w 設定，都會改變後面 go test 實際收到的參數，所以這個 job 的任何步驟都不能提到 GOFLAGS。%s", where, goFlagsExplanation))
+		}
+	}
+	return problems
+}
+
+// requireNoGoFlags 確認 go test 所在的 job 不會被 GOFLAGS 改掉測試的參數 (規則見 goFlagsProblems)；有問題時讓測試失敗，每個問題一則訊息。
+// workflow 是 job 所在的 workflow (讀 workflow 層級的 env)，job 是 job 的 mapping 節點 (讀 job 層級的 env)，
+// steps 是這個 job 所有解析後的步驟，jobName 只用在訊息。
+// Platform CI、Backend CI、Backend Go CI (契約套件與 apps/backend-go 兩個 job) 與 Infra CI 的 go test 看守都呼叫它，
+// 放在 requireExactGoTestStep 之後：兩者合起來，指令、run 全文與會改變參數的環境才都有人看守。
+func requireNoGoFlags(t *testing.T, workflow *contract.Workflow, jobName string, job *yaml.Node, steps []stepView) {
+	t.Helper()
+	for _, problem := range goFlagsProblems(jobName, envViewOf(workflow.Document), envViewOf(job), steps) {
+		t.Error(problem)
+	}
+}
+
 // jobGate 是 job 層級三個欄位解析後的樣子。這三個欄位都可能讓整個 job 被略過，或讓 job 失敗時 workflow 仍然成功。
 type jobGate struct {
 	// If 是 job 的 if 條件原文，沒有寫時是空字串 (job 一律執行，除非它依賴的 job 失敗)。
@@ -1921,6 +2034,231 @@ func TestGoTestStepProblems(t *testing.T) {
 		expectProblem(t, c.name, problems, c.wantProblem)
 		if len(problems) != c.wantCount {
 			t.Errorf("案例「%s」：預期有 %d 個問題，實際有 %d 個：%q", c.name, c.wantCount, len(problems), problems)
+		}
+	}
+}
+
+// envViewCase 是 TestEnvViewOf 的一組 workflow 或 job 的 YAML 與預期讀出的 env。
+type envViewCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// owner 是 workflow 最上層或 job 的 mapping 內容 (YAML 文字)。
+	owner string
+	// want 是預期讀出的 env。
+	want envView
+}
+
+// TestEnvViewOf 確認從 workflow 或 job 的節點讀出 env：
+// 沒有 env、env 是空的 mapping、env 後面沒有內容或寫成 ~ 時都沒有任何環境變數；
+// env 是 mapping 時依檔案裡的順序列出名稱 (值是運算式也照列)；
+// 整個 env 寫成運算式或清單時回傳 Unreadable 與原文，讓 goFlagsProblems 看得到它；
+// 只有步驟底下有 env 時，job 層級仍然沒有 env (步驟自己的 env 不算 job 層級)。
+func TestEnvViewOf(t *testing.T) {
+	cases := []envViewCase{
+		{"沒有 env", "runs-on: ubuntu-latest\n", envView{}},
+		{"env 是空的 mapping", "env: {}\nruns-on: ubuntu-latest\n", envView{}},
+		{"env 後面沒有內容", "env:\nruns-on: ubuntu-latest\n", envView{}},
+		{"env 寫成 ~", "env: ~\nruns-on: ubuntu-latest\n", envView{}},
+		{"env 逐項列出", "env:\n  CI: \"true\"\n  GOFLAGS: -run=^$\nruns-on: ubuntu-latest\n", envView{Names: []string{"CI", "GOFLAGS"}}},
+		{"環境變數的值是運算式，名稱仍列出", "env:\n  EXTRA: ${{ vars.EXTRA }}\nruns-on: ubuntu-latest\n", envView{Names: []string{"EXTRA"}}},
+		{"整個 env 是運算式", "env: ${{ fromJSON(vars.EXTRA_ENV) }}\nruns-on: ubuntu-latest\n", envView{Unreadable: true, Raw: "${{ fromJSON(vars.EXTRA_ENV) }}"}},
+		{"env 是清單 (無法辨識的寫法)", "env:\n  - GOFLAGS=-run=^$\nruns-on: ubuntu-latest\n", envView{Unreadable: true, Raw: "(無法辨識的寫法)"}},
+		{"只有步驟有 env，job 層級是空的", "runs-on: ubuntu-latest\nsteps:\n  - run: echo ok\n    env:\n      GOFLAGS: -run=^$\n", envView{}},
+	}
+	for _, c := range cases {
+		var document yaml.Node
+		if err := yaml.Unmarshal([]byte(c.owner), &document); err != nil {
+			t.Fatalf("案例「%s」解析 YAML 失敗：%v", c.name, err)
+		}
+		if document.Kind != yaml.DocumentNode || len(document.Content) != 1 {
+			t.Fatalf("案例「%s」的 YAML 必須是單一份文件", c.name)
+		}
+		got := envViewOf(document.Content[0])
+		if !slices.Equal(got.Names, c.want.Names) || got.Unreadable != c.want.Unreadable || got.Raw != c.want.Raw {
+			t.Errorf("案例「%s」：預期讀出 %+v，實際是 %+v", c.name, c.want, got)
+		}
+	}
+}
+
+// goFlagsCase 是 TestGoFlagsProblems 的一組各層級的 env、job 的步驟與預期結果。
+type goFlagsCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// workflowEnv 是 workflow 層級的 env。
+	workflowEnv envView
+	// jobEnv 是 job 層級的 env。
+	jobEnv envView
+	// steps 是 go test 所在那個 job 的所有步驟。
+	steps []stepView
+	// wantProblems 是預期依序回報的問題各自必須含有的文字，問題的數量也必須剛好相同；預期通過時是 nil。
+	// 回報的順序固定：workflow 層級的 env、job 層級的 env，然後依步驟的順序，每個步驟先 env 再 run。
+	wantProblems []string
+}
+
+// TestGoFlagsProblems 確認 go test 所在的 job 不會被 GOFLAGS 改掉測試的參數：
+// 三層 (workflow、job、步驟) 的 env 都沒有 GOFLAGS，而且所有步驟的 run 都沒提到它時通過
+// (只提到別的 Go 環境變數，或 env 名稱只是開頭像 GOFLAGS_NOTE 的，都不算)；
+// workflow、job、go test 步驟與另一個步驟各自的 env 設了 GOFLAGS: -run=^$ 都要回報，env 的鍵寫成小寫的 goflags 也要回報；
+// 前一個步驟以 echo "GOFLAGS=-run=^$" >> "$GITHUB_ENV" 或 go env -w GOFLAGS=-run=^$ 寫入也要回報，
+// run 裡 GOFLAGS 被引號隔開 (GO""FLAGS) 或被反斜線續行隔開、寫成小寫時同樣要回報；
+// workflow 或 job 層級的 env 整個是運算式 (看不出有沒有 GOFLAGS) 要回報；
+// 同時有多個問題時依 workflow、job、步驟的順序全部回報；訊息裡的步驟名稱與無法讀取的 env 原文要遮蔽 6 位以上的連續數字。
+func TestGoFlagsProblems(t *testing.T) {
+	// setup 與 goTest 是 job 的兩個步驟 (設定 Go、執行 go test)，都沒有碰 GOFLAGS，各案例只改它們和正確寫法不同的地方
+	setup := stepView{Index: 0, Name: "Set up Go", Uses: "actions/setup-go@v6"}
+	goTest := stepView{Index: 1, Name: "Run tests", Run: "go test -race -count=1 . ./platform"}
+	// withEnv 與 withRun 回傳只改步驟 env 或 run 的步驟複本；withEnv 把 name 這個環境變數設成 -run=^$
+	withEnv := func(step stepView, name string) stepView {
+		step.Env = map[string]string{name: "-run=^$"}
+		return step
+	}
+	withRun := func(step stepView, run string) stepView {
+		step.Run = run
+		return step
+	}
+	// plainEnv 是沒有 GOFLAGS 的 workflow 或 job 層級 env；goFlagsEnv 是有 GOFLAGS 的
+	plainEnv := envView{Names: []string{"CI", "TZ"}}
+	goFlagsEnv := envView{Names: []string{"CI", "GOFLAGS"}}
+	// expressionEnv 是整個寫成運算式、看不出裡面有什麼的 env
+	expressionEnv := envView{Unreadable: true, Raw: "${{ fromJSON(vars.EXTRA_ENV) }}"}
+	// digits 在執行時才組出 12 位數字，原始碼裡不寫任何看起來像帳號 ID 的數字
+	digits := strings.Repeat("7", 12)
+
+	cases := []goFlagsCase{
+		// 通過
+		{"三層都沒有 env", envView{}, envView{}, []stepView{setup, goTest}, nil},
+		{"三層都有 env，但都沒有 GOFLAGS", plainEnv, plainEnv, []stepView{withEnv(setup, "CGO_ENABLED"), withEnv(goTest, "GOCACHE")}, nil},
+		{"步驟 env 的名稱只是開頭像 GOFLAGS (GOFLAGS_NOTE) 不算", envView{}, envView{}, []stepView{withEnv(setup, "GOFLAGS_NOTE"), goTest}, nil},
+		{"run 只提到別的 Go 環境變數 (GOTOOLCHAIN) 不算", envView{}, envView{}, []stepView{withRun(setup, "go env -w GOTOOLCHAIN=local"), goTest}, nil},
+
+		// 各層級的 env 設了 GOFLAGS
+		{"workflow 層級的 env 設了 GOFLAGS", goFlagsEnv, envView{}, []stepView{setup, goTest}, []string{"繼承 workflow 層級的 env，那裡設了 GOFLAGS"}},
+		{"job 層級的 env 設了 GOFLAGS", envView{}, goFlagsEnv, []stepView{setup, goTest}, []string{"繼承 job 層級的 env，那裡設了 GOFLAGS"}},
+		{"go test 步驟的 env 設了 GOFLAGS", envView{}, envView{}, []stepView{setup, withEnv(goTest, "GOFLAGS")}, []string{"第 2 個步驟 (Run tests) 的 env 設了 GOFLAGS"}},
+		{"另一個步驟的 env 設了 GOFLAGS", envView{}, envView{}, []stepView{withEnv(setup, "GOFLAGS"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 env 設了 GOFLAGS"}},
+		{"步驟 env 的鍵寫成小寫 goflags", envView{}, envView{}, []stepView{withEnv(setup, "goflags"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 env 設了 GOFLAGS"}},
+		{"job 層級 env 的鍵寫成小寫 goflags", envView{}, envView{Names: []string{"goflags"}}, []stepView{setup, goTest}, []string{"繼承 job 層級的 env，那裡設了 GOFLAGS"}},
+
+		// 前一個步驟在 run 裡寫入 GOFLAGS
+		{"前一個步驟寫進 $GITHUB_ENV", envView{}, envView{}, []stepView{withRun(setup, "echo \"GOFLAGS=-run=^$\" >> \"$GITHUB_ENV\"\n"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"}},
+		{"前一個步驟用 go env -w 寫進 Go 的設定檔", envView{}, envView{}, []stepView{withRun(setup, "go env -w GOFLAGS=-run=^$"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"}},
+		{"GOFLAGS 被引號隔開 (GO\"\"FLAGS)", envView{}, envView{}, []stepView{withRun(setup, "echo \"GO\"\"FLAGS=-run=^$\" >> \"$GITHUB_ENV\"\n"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"}},
+		{"GOFLAGS 被反斜線續行隔開", envView{}, envView{}, []stepView{withRun(setup, "echo GO\\\nFLAGS=-run=^$ >> \"$GITHUB_ENV\"\n"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"}},
+		{"run 裡的名稱寫成小寫 goflags", envView{}, envView{}, []stepView{withRun(setup, "go env -w goflags=-run=^$"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"}},
+		{"go test 那一步自己的 run 以 GOFLAGS=... 開頭", envView{}, envView{}, []stepView{setup, withRun(goTest, "GOFLAGS=-run=^$ go test -race -count=1 . ./platform")}, []string{"第 2 個步驟 (Run tests) 的 run 提到 GOFLAGS"}},
+
+		// 看不出有沒有 GOFLAGS
+		{"workflow 層級的 env 整個是運算式", expressionEnv, envView{}, []stepView{setup, goTest}, []string{"繼承 workflow 層級的 env，它不是逐項列出的環境變數"}},
+		{"job 層級的 env 整個是運算式", envView{}, expressionEnv, []stepView{setup, goTest}, []string{"繼承 job 層級的 env，它不是逐項列出的環境變數"}},
+		{"說明含看不出有沒有 GOFLAGS", expressionEnv, envView{}, []stepView{setup, goTest}, []string{"看不出裡面有沒有 GOFLAGS"}},
+
+		// 同時有多個問題
+		{
+			"四個地方都有，依 workflow、job、步驟的順序全部回報",
+			goFlagsEnv, goFlagsEnv,
+			[]stepView{withEnv(setup, "GOFLAGS"), withRun(goTest, "GOFLAGS=-run=^$ go test -race -count=1 . ./platform")},
+			[]string{"繼承 workflow 層級的 env", "繼承 job 層級的 env", "第 1 個步驟 (Set up Go) 的 env 設了 GOFLAGS", "第 2 個步驟 (Run tests) 的 run 提到 GOFLAGS"},
+		},
+		{
+			"同一個步驟的 env 與 run 都有，先回報 env 再回報 run",
+			envView{}, envView{},
+			[]stepView{withRun(withEnv(setup, "GOFLAGS"), "go env -w GOFLAGS=-run=^$"), goTest},
+			[]string{"第 1 個步驟 (Set up Go) 的 env 設了 GOFLAGS", "第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"},
+		},
+
+		// 遮蔽 6 位以上的連續數字
+		{"步驟名稱含連續數字會被遮蔽", envView{}, envView{}, []stepView{withEnv(stepView{Index: 0, Name: "Account " + digits}, "GOFLAGS"), goTest}, []string{"Account <連續數字>"}},
+		{"無法讀取的 env 原文含連續數字會被遮蔽", envView{Unreadable: true, Raw: "${{ fromJSON('" + digits + "') }}"}, envView{}, []stepView{setup, goTest}, []string{"<連續數字>"}},
+	}
+	for _, c := range cases {
+		problems := goFlagsProblems("test", c.workflowEnv, c.jobEnv, c.steps)
+		if len(problems) != len(c.wantProblems) {
+			t.Errorf("案例「%s」：預期有 %d 個問題，實際有 %d 個：%q", c.name, len(c.wantProblems), len(problems), redactAll(problems))
+			continue
+		}
+		for index, want := range c.wantProblems {
+			if !strings.Contains(problems[index], want) {
+				t.Errorf("案例「%s」：第 %d 個問題預期含有「%s」，實際是 %q", c.name, index+1, want, redactDigits(problems[index]))
+			}
+		}
+		for _, problem := range problems {
+			if !strings.Contains(problem, "job test") {
+				t.Errorf("案例「%s」：問題必須指出是哪個 job，實際是 %q", c.name, redactDigits(problem))
+			}
+			if longDigitRun.MatchString(problem) {
+				t.Errorf("案例「%s」：問題不能印出 6 位以上的連續數字：%s", c.name, redactDigits(problem))
+			}
+		}
+	}
+}
+
+// goFlagsWorkflowCase 是 TestGoFlagsProblemsFromWorkflow 的一組各處的 YAML 寫法與預期結果。
+type goFlagsWorkflowCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// workflowEnv 是合成的 workflow 最上層的 env 區塊 (YAML 文字，縮排 0)；空字串表示不寫。
+	workflowEnv string
+	// jobEnv 是 test job 底下的 env 區塊 (YAML 文字，縮排 4)；空字串表示不寫。
+	jobEnv string
+	// extraStep 是插在「Set up Go」與「Run tests」之間的一個步驟 (YAML 文字，縮排 6)；空字串表示不插。
+	extraStep string
+	// wantProblems 是預期依序回報的問題各自必須含有的文字，問題的數量也必須剛好相同；預期通過時是 nil。
+	wantProblems []string
+}
+
+// TestGoFlagsProblemsFromWorkflow 確認從真正的 workflow YAML 讀出各層級的 env 與步驟 (envViewOf 加 jobSteps)，再交給 goFlagsProblems 的整個流程：
+// 合成的 workflow 有 test 與 other 兩個 job，other 的 job 層級 env 一直設了 GOFLAGS，但只有 go test 所在的 test job 會被檢查，所以不影響結果 (其他 job 的環境不會影響 test)；
+// test job 三層都沒寫時通過；workflow 層級、job 層級、另一個步驟的 env 設了 GOFLAGS，
+// 前一個步驟以 echo "GOFLAGS=-run=^$" >> "$GITHUB_ENV" 或 go env -w GOFLAGS=-run=^$ 寫入，以及 workflow 或 job 層級的 env 整個是運算式時，都要回報。
+func TestGoFlagsProblemsFromWorkflow(t *testing.T) {
+	cases := []goFlagsWorkflowCase{
+		{"三層都沒寫", "", "", "", nil},
+		{"workflow 層級的 env 設了 GOFLAGS", "env:\n  GOFLAGS: -run=^$\n", "", "", []string{"繼承 workflow 層級的 env，那裡設了 GOFLAGS"}},
+		{"job 層級的 env 設了 GOFLAGS", "", "    env:\n      GOFLAGS: -run=^$\n", "", []string{"繼承 job 層級的 env，那裡設了 GOFLAGS"}},
+		{"另一個步驟的 env 設了 GOFLAGS", "", "", "      - name: Prepare\n        run: echo ok\n        env:\n          GOFLAGS: -run=^$\n", []string{"第 2 個步驟 (Prepare) 的 env 設了 GOFLAGS"}},
+		{"前一個步驟寫進 $GITHUB_ENV", "", "", "      - name: Skip all tests\n        run: |\n          echo \"GOFLAGS=-run=^$\" >> \"$GITHUB_ENV\"\n", []string{"第 2 個步驟 (Skip all tests) 的 run 提到 GOFLAGS"}},
+		{"前一個步驟用 go env -w", "", "", "      - name: Skip all tests\n        run: go env -w GOFLAGS=-run=^$\n", []string{"第 2 個步驟 (Skip all tests) 的 run 提到 GOFLAGS"}},
+		{"workflow 層級的 env 整個是運算式", "env: ${{ fromJSON(vars.EXTRA_ENV) }}\n", "", "", []string{"繼承 workflow 層級的 env，它不是逐項列出的環境變數"}},
+		{"job 層級的 env 整個是運算式", "", "    env: ${{ fromJSON(vars.EXTRA_ENV) }}\n", "", []string{"繼承 job 層級的 env，它不是逐項列出的環境變數"}},
+		{
+			"三處都有，依順序全部回報",
+			"env:\n  GOFLAGS: -run=^$\n",
+			"    env:\n      GOFLAGS: -run=^$\n",
+			"      - name: Skip all tests\n        run: go env -w GOFLAGS=-run=^$\n",
+			[]string{"繼承 workflow 層級的 env", "繼承 job 層級的 env", "第 2 個步驟 (Skip all tests) 的 run 提到 GOFLAGS"},
+		},
+	}
+	for _, c := range cases {
+		content := "name: synthetic\n" +
+			"on: push\n" +
+			c.workflowEnv +
+			"jobs:\n" +
+			"  test:\n" +
+			"    runs-on: ubuntu-latest\n" +
+			c.jobEnv +
+			"    steps:\n" +
+			"      - name: Set up Go\n" +
+			"        uses: actions/setup-go@v6\n" +
+			c.extraStep +
+			"      - name: Run tests\n" +
+			"        run: go test -race -count=1 . ./platform\n" +
+			"  other:\n" +
+			"    runs-on: ubuntu-latest\n" +
+			"    env:\n" +
+			"      GOFLAGS: -run=^$\n" +
+			"    steps:\n" +
+			"      - run: echo ok\n"
+		workflow := loadSyntheticWorkflow(t, content)
+		job := mustJob(t, workflow, "test")
+		problems := goFlagsProblems("test", envViewOf(workflow.Document), envViewOf(job), jobSteps(t, job, "test"))
+		if len(problems) != len(c.wantProblems) {
+			t.Errorf("案例「%s」：預期有 %d 個問題，實際有 %d 個：%q", c.name, len(c.wantProblems), len(problems), redactAll(problems))
+			continue
+		}
+		for index, want := range c.wantProblems {
+			if !strings.Contains(problems[index], want) {
+				t.Errorf("案例「%s」：第 %d 個問題預期含有「%s」，實際是 %q", c.name, index+1, want, redactDigits(problems[index]))
+			}
 		}
 	}
 }

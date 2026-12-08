@@ -28,6 +28,7 @@ type PublicEntryFinding struct {
 //   - 化簡後不是文字也不是文字清單，例如寫成 Fn::ImportValue：實際的值由另一個 stack 決定，這份模板看不到，不能當成沒有公開入口。
 //   - 化簡後的文字還留著沒有值的參數的 ${名稱} (參數檔沒有給值，模板的預設值不算數；型別是 AWS::SSM::Parameter::Value<…> 的參數，這類參數的值是 Parameter Store 的鍵，也算沒有值)：部署更新既有 stack 時會沿用 stack 現有的值，預設值不能代表實際值，測試無從得知實際是什麼，不能當成沒有公開入口。
 //   - 化簡後的文字含有 CloudFormation 動態參照 {{resolve:…}}：部署時才會換成參數儲存區或 Secrets Manager 的值，這份模板看不到實際的值，不能當成沒有公開入口。
+//   - 化簡後的文字還留著資源的 ${名稱} (Ref 化簡成 ${資源}，Fn::GetAtt 化簡成 ${資源.屬性})：部署時才會換成資源的實際值，模板與參數檔都看不到，不能當成沒有公開入口；AWS:: 開頭的虛擬參數 (${AWS::AccountId} 等) 不算，見 findResourceValue。
 func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
 	if node == nil {
 		return nil, nil
@@ -80,6 +81,11 @@ func literalValues(view *EnvironmentView, node *yaml.Node) ([]string, error) {
 			}
 			return nil, fmt.Errorf("第 %d 行的值用到參數 %s，參數檔沒有給值，更新既有 stack 時會沿用現有的值，模板預設值不能代表實際值，請在參數檔明確給值，無法確認是不是公開入口", node.Line, name)
 		}
+		// 文字裡還留著資源的 ${名稱} (Ref 或 Fn::GetAtt 化簡後的樣子)：部署時才會換成資源的實際值，無法確認是不是公開入口，所以回報錯誤，並指出行號與名稱。
+		// 這個檢查放在沒有值的參數的檢查之後，所以沒有值的參數仍然維持原本的訊息。
+		if name, found := findResourceValue(view, value); found {
+			return nil, fmt.Errorf("第 %d 行的值用到 ${%s}，這是其他資源的值 (例如 Ref 或 Fn::GetAtt)，部署時才知道，無法確認是不是公開入口", node.Line, name)
+		}
 	}
 	return values, nil
 }
@@ -98,6 +104,32 @@ func findParameterWithoutValue(view *EnvironmentView, text string) (string, bool
 		if _, hasValue := view.Effective[name]; !hasValue {
 			return name, true
 		}
+	}
+	return "", false
+}
+
+// findResourceValue 找出文字裡第一個「資源的值」的 ${名稱}，回傳名稱與 true；找不到就回傳 ("", false)。
+// 資源的值是 Ref 或 Fn::GetAtt 化簡後留下的 ${資源名稱} 或 ${資源.屬性}：部署時才會換成資源的實際值，模板與參數檔看不到，無法確認是不是公開入口。
+// 下列的 ${…} 不算資源的值，略過不看：
+//   - AWS:: 開頭的虛擬參數 (${AWS::AccountId}、${AWS::Region} 等)：值固定，不會是 * 或萬用路由。
+//   - 模板宣告的參數：沒有值的參數由 findParameterWithoutValue 回報，有值的參數在化簡時就已經換成實際的值。
+//   - 以 ${! 開頭的跳脫寫法 (例如 ${!Literal})：CloudFormation 會把它變成字面的 ${Literal}，不是任何值的參照。
+//
+// 跳脫寫法要在這裡明確略過：subPlaceholder 的樣式是 \$\{[^}]+\}，會連 ${!Literal} 一起比對到。
+// 化簡時它會原樣保留，文字裡仍是 ${!Literal}，但 FindPublicEntryPoints 只比對 * 與 ANY 開頭，這個差異不影響判斷。
+func findResourceValue(view *EnvironmentView, text string) (string, bool) {
+	for _, placeholder := range subPlaceholder.FindAllString(text, -1) {
+		// 去掉開頭的 "${" 與結尾的 "}" 就是名稱。
+		name := placeholder[2 : len(placeholder)-1]
+		// AWS:: 開頭的是虛擬參數，! 開頭的是跳脫寫法，兩者都不是資源的值。
+		if strings.HasPrefix(name, "AWS::") || strings.HasPrefix(name, "!") {
+			continue
+		}
+		// 模板宣告的參數不是資源的值，沒有值的參數交給 findParameterWithoutValue 回報。
+		if _, isParameter := view.Template.Parameters[name]; isParameter {
+			continue
+		}
+		return name, true
 	}
 	return "", false
 }
@@ -133,10 +165,10 @@ func containsDynamicReference(text string) bool {
 }
 
 // propertyLiterals 收集資源的某個屬性 (例如 Principal、RouteKey) 可能出現的全部字面值，做法見 literalValues。
-// view 必須是只用參數檔值的檢視 (見 FindPublicEntryPoints)，這樣只有沒有值的參數 (模板只有預設值的參數，以及型別是 SSM 的參數) 才會保留 ${名稱} 並被回報。
+// view 必須是只用參數檔值的檢視 (見 FindPublicEntryPoints)，這樣沒有值的參數 (模板只有預設值的參數，以及型別是 SSM 的參數) 與資源的 ${名稱} 才會保留在文字裡並被回報。
 // 資源沒有 Properties 或沒有這個屬性時回傳空的結果 (確定沒有)；
 // Properties 不是一般的 mapping (例如整段包在內建函式裡)、屬性的值化簡後不是文字 (例如寫成 Fn::ImportValue)，
-// 或化簡後的文字還留著沒有值的參數的 ${名稱}、或含有 CloudFormation 動態參照 {{resolve:…}} 時，回傳錯誤，因為這樣就無法確認裡面有沒有公開入口；錯誤訊息會附上資源名稱與屬性名稱。
+// 或化簡後的文字還留著沒有值的參數的 ${名稱}、資源的 ${名稱}，或含有 CloudFormation 動態參照 {{resolve:…}} 時，回傳錯誤，因為這樣就無法確認裡面有沒有公開入口；錯誤訊息會附上資源名稱與屬性名稱。
 func propertyLiterals(view *EnvironmentView, logicalID string, resource Resource, property string) ([]string, error) {
 	if resource.Properties == nil {
 		return nil, nil
@@ -168,7 +200,9 @@ func propertyLiterals(view *EnvironmentView, logicalID string, resource Resource
 // Principal 或 RouteKey 化簡後不是文字 (例如寫成 Fn::ImportValue，實際的值由另一個 stack 決定) 時也回傳錯誤：
 // 這時候無法確認有沒有公開入口，不會當成沒有公開入口而通過。
 // Principal 或 RouteKey 化簡後的文字還留著沒有值的參數的 ${名稱} (參數檔沒有給值，模板的預設值不算數) 時，同樣回傳錯誤，錯誤訊息會指出行號與參數名稱：
-// 部署時會沿用 stack 現有的值，無法確認它是不是 * 或 ANY 開頭的路由。虛擬參數 (${AWS::AccountId} 等)、資源的 Ref 與 Fn::GetAtt 不受影響。
+// 部署時會沿用 stack 現有的值，無法確認它是不是 * 或 ANY 開頭的路由。
+// Principal 或 RouteKey 化簡後的文字還留著資源的 ${名稱} (資源的 Ref，例如 !Ref SomeRole 或 Fn::Sub 裡的 ${SomeRole}；Fn::GetAtt，例如 !GetAtt SomeRole.Arn 或 Fn::Sub 裡的 ${SomeRole.Arn}) 時，同樣回傳錯誤，錯誤訊息會指出行號與名稱：
+// 部署時才會換成資源的實際值，從模板本身無法確認它是不是 * 或 ANY 開頭的路由。虛擬參數 (${AWS::AccountId} 等) 與 Fn::Sub 的跳脫寫法 ${!Literal} 不受影響。
 // 型別是 AWS::SSM::Parameter::Value<…> 的參數也視為沒有值：這類參數的值是 Parameter Store 的鍵，不是實際的 Principal 或 RouteKey，部署時才會換成實際值，
 // 所以就算參數檔給了鍵，用到它時同樣回傳錯誤，錯誤訊息會說明參數的型別與原因。
 // Principal 或 RouteKey 化簡後的文字含有 CloudFormation 動態參照 {{resolve:…}} 時，同樣回傳錯誤，錯誤訊息會指出行號：

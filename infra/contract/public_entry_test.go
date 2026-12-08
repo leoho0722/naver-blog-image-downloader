@@ -645,3 +645,116 @@ func TestPublicEntryDetectorRejectsDynamicReferences(t *testing.T) {
 		t.Errorf("一般文字不是公開入口，不該有任何發現，實際是：%s", DescribeValue(findings))
 	}
 }
+
+// publicEntryResourceHeader 是「資源的值」自我檢查用模板的開頭 (資源段落接在它後面，縮排兩格)：
+// SomeRole 是 AWS::IAM::Role，SomeFunction 是 AWS::Lambda::Function，樣本的 Principal 或 RouteKey 會用 !GetAtt 或 Fn::Sub 裡的 ${…} 參照它們。
+// 它們的值部署時才會決定，從模板本身無法確認，所以化簡後留下的 ${…} 不能當成文字判斷。這個模板沒有任何參數，化簡後留下的 ${…} 只會是資源的值或虛擬參數。
+const publicEntryResourceHeader = `AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  SomeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: {}
+  SomeFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Handler: index.handler
+      Role: !GetAtt SomeRole.Arn
+`
+
+// TestPublicEntryDetectorRejectsResourceValues 確認 Principal 或 RouteKey 化簡後留下資源的 ${名稱} 時回報錯誤：
+// 資源的 Ref (例如 Fn::Sub 裡的 ${SomeFunction}) 與 Fn::GetAtt (例如 !GetAtt SomeRole.Arn、Fn::Sub 裡的 ${SomeFunction.Arn}) 的值部署時才會決定，
+// 從模板本身無法確認是不是公開入口，所以不能當成沒有公開入口而通過；錯誤訊息要指出是哪個資源的哪個屬性、第幾行、${…} 裡的名稱，並說明原因。
+// 最後確認虛擬參數 ${AWS::AccountId} 與 Fn::Sub 的跳脫寫法 ${!Literal} 照常判斷、不回報錯誤，也不是公開入口；
+// ${!Literal} 在 CloudFormation 裡是字面的 ${Literal}，不是任何資源的值。
+func TestPublicEntryDetectorRejectsResourceValues(t *testing.T) {
+	cases := []struct {
+		// name 是這個樣本的說明，也是子測試的名稱。
+		name string
+		// resources 是接在 publicEntryResourceHeader 後面的資源段落。
+		resources string
+		// valueLine 是樣本文字裡用到資源的值那一行的內容，用來算出預期的行號。
+		valueLine string
+		// wantLogicalID 是預期錯誤訊息要指出的資源邏輯名稱。
+		wantLogicalID string
+		// wantProperty 是預期錯誤訊息要指出的屬性名稱。
+		wantProperty string
+		// wantName 是預期錯誤訊息要指出的 ${…} 裡的名稱 (資源名稱，或是資源.屬性)。
+		wantName string
+	}{
+		{
+			name: "Principal 寫成 !GetAtt 資源.屬性",
+			resources: `  GetAttPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !GetAtt SomeRole.Arn
+`,
+			valueLine:     "Principal: !GetAtt SomeRole.Arn",
+			wantLogicalID: "GetAttPermission",
+			wantProperty:  "Principal",
+			wantName:      "SomeRole.Arn",
+		},
+		{
+			name: "RouteKey 寫成 Fn::Sub 裡的資源名稱 (資源的 Ref)",
+			resources: `  RefRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: !Sub 'POST /${SomeFunction}'
+`,
+			valueLine:     "RouteKey: !Sub 'POST /${SomeFunction}'",
+			wantLogicalID: "RefRoute",
+			wantProperty:  "RouteKey",
+			wantName:      "SomeFunction",
+		},
+		{
+			name: "RouteKey 寫成 Fn::Sub 裡的資源.屬性 (資源的 Fn::GetAtt)",
+			resources: `  GetAttRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: !Sub 'POST /${SomeFunction.Arn}'
+`,
+			valueLine:     "RouteKey: !Sub 'POST /${SomeFunction.Arn}'",
+			wantLogicalID: "GetAttRoute",
+			wantProperty:  "RouteKey",
+			wantName:      "SomeFunction.Arn",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			text := publicEntryResourceHeader + tc.resources
+			view := newPublicEntryView(t, text)
+			findings, err := FindPublicEntryPoints(view, view.Template.Resources)
+			wantLine := lineNumberOf(t, text, tc.valueLine)
+			requireErrorContains(t, err, "資源 "+tc.wantLogicalID+" 的 "+tc.wantProperty, fmt.Sprintf("第 %d 行", wantLine), "${"+tc.wantName+"}", "這是其他資源的值", "無法確認是不是公開入口")
+			if len(findings) != 0 {
+				t.Errorf("無法確認時不該同時回傳公開入口清單，實際是：%s", DescribeValue(findings))
+			}
+		})
+	}
+
+	// 虛擬參數與跳脫寫法照常判斷：不回報錯誤，也不是公開入口。
+	okText := publicEntryResourceHeader + `  AccountPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: some-function
+      Principal: !Sub '${AWS::AccountId}'
+  EscapedRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: some-api
+      RouteKey: !Sub 'POST /${!Literal}'
+`
+	okView := newPublicEntryView(t, okText)
+	okFindings, err := FindPublicEntryPoints(okView, okView.Template.Resources)
+	if err != nil {
+		t.Fatalf("虛擬參數與跳脫寫法不該回報錯誤：%v", err)
+	}
+	if len(okFindings) != 0 {
+		t.Errorf("虛擬參數與跳脫寫法都不是公開入口，不該有任何發現，實際是：%s", DescribeValue(okFindings))
+	}
+}

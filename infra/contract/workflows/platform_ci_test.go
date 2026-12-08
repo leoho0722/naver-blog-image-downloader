@@ -295,7 +295,8 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 // (以實際生效的值判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
 // 而且指令與步驟的 run 都逐字等於 go test -race -count=1 . ./platform
 // (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；
-// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)。
+// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
 func TestPlatformCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, platformCIFile)
 	names, steps := platformCIJobSteps(t, workflow)
@@ -331,6 +332,9 @@ func TestPlatformCIContractTestsJob(t *testing.T) {
 	// 多加 -run、-short 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
 	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Platform CD 照樣部署
 	requireExactGoTestStep(t, goTest, platformCIContractPackages...)
+	// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (寫進 $GITHUB_ENV 或 go env -w)：
+	// Go 會把 GOFLAGS 當成額外的參數，設成 -run=^$ 就是指令與 run 一個字都沒變、卻一個測試都不執行，CI 照樣成功，Platform CD 照樣部署 (共用的規則見 goFlagsProblems)
+	requireNoGoFlags(t, workflow, platformCIContractTestsJob, mustJob(t, workflow, platformCIContractTestsJob), own)
 }
 
 // TestPlatformCIConcurrency 確認 workflow 層級的 concurrency 比照 Backend Go CI：

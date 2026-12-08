@@ -2791,7 +2791,9 @@ func backendImageStepsOf(steps []stepView) []stepView {
 // spectra-scenario: delivery-pipelines / Release the first platform version
 // TestDeployComponentWorkflowImageStepsNeedImage 確認沒有映像時不建置、不傳遞、不推送任何映像，其餘步驟照常執行：
 //   - build job 的 Build Docker image、Save image to a file、Upload image artifact，if 同時要求「沒有略過」與「有映像」(ecr_repository 不是空字串)；
-//   - deploy job 的 Download image artifact、Load built image、Login to Amazon ECR、Push image to ECR，if 要求「有映像」，條件和 build job 的相同；
+//     這三個步驟的 if 逐字等於 backendSkipStepCondition，那個逐字比對在 TestBackendCDReservesSkipForExistingTag，這裡只確認兩個條件都含有、而且沒有 ||；
+//   - deploy job 的 Download image artifact、Load built image、Login to Amazon ECR、Push image to ECR，if 逐字等於 backendHasImageCondition
+//     (和 build job 的逐字比對一樣)，多加任何文字 (例如 && false、|| 或 always()) 都會被擋下，沒有映像時這四個步驟都不執行；
 //   - deploy job 其他的步驟 (含 Verify version is still declared on main、Check account ID secret、Configure AWS credentials、Update production stacks) 沒有 if，
 //     不論有沒有映像都執行：版號關卡、帳號 ID 檢查、OIDC 與更新 stack 不能因為沒有映像而被略過；
 //   - 三個 job 的 if 沒有映像條件 (沒有映像時 job 仍要執行)，job 的名稱不變 (Build image、Deploy to production、Release Notes & GitHub Release)。
@@ -2813,7 +2815,7 @@ func TestDeployComponentWorkflowImageStepsNeedImage(t *testing.T) {
 		}
 	}
 
-	// deploy job：和映像有關的四個步驟要求有映像，其他步驟沒有 if
+	// deploy job：和映像有關的四個步驟的 if 逐字等於 backendHasImageCondition，其他步驟沒有 if
 	imageSteps := backendImageStepsOf(steps["deploy"])
 	wantNames := []string{"Download image artifact", "Load built image", "Login to Amazon ECR", "Push image to ECR"}
 	gotNames := make([]string, 0, len(imageSteps))
@@ -2824,16 +2826,9 @@ func TestDeployComponentWorkflowImageStepsNeedImage(t *testing.T) {
 		t.Errorf("deploy job 和映像有關的步驟必須依序是 %q，實際是 %q", wantNames, gotNames)
 	}
 	for _, step := range imageSteps {
-		if !slices.Contains(conditionClauses(step.If), backendHasImageCondition) {
-			t.Errorf("deploy job 的步驟 %q 的 if 必須含有 %q (沒有映像時不下載、不載入、不登入 ECR、不推送)，實際是 %q", step.Name, backendHasImageCondition, step.If)
-		}
-		if strings.Contains(step.If, "||") {
-			t.Errorf("deploy job 的步驟 %q 的 if 不能有 ||，實際是 %q", step.Name, step.If)
-		}
-		for _, function := range statusFunctions {
-			if strings.Contains(step.If, function) {
-				t.Errorf("deploy job 的步驟 %q 的 if 不能使用 %s，實際是 %q", step.Name, function, step.If)
-			}
+		// 逐字比對已經排除 ||、狀態函式與其他條件，所以只需要這一個檢查
+		if step.If != backendHasImageCondition {
+			t.Errorf("deploy job 的步驟 %q 的 if 必須逐字是 %q (沒有映像時不下載、不載入、不登入 ECR、不推送)，實際是 %q", step.Name, backendHasImageCondition, step.If)
 		}
 	}
 	for _, step := range steps["deploy"] {

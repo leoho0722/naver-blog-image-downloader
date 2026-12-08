@@ -228,6 +228,21 @@ PR #78 第八次推送（commit `198b2ec`）的四個 CI 與 PR AI Review 都是
 - 範圍外：
   - 同版號發版的競爭與先前留在後續事項的兩項維持不變。
 
+### PR #78 第九次 AI 審查的修正
+
+PR #78 第九次推送（commit `3f275cd`）的四個 CI 都是 success；PR AI Review 是 failure：LKAIKit 的主要供應商（Anthropic API）回報額度不足，三段都改用備用的 codex 送審，第 3 段的回答被截斷、格式不合格，整體結論是「審查不完整」。完成的兩段確認上一輪 6 項已修正並收掉討論串，另提出 4 項建議修正；第 3 段的原始回答另有 2 項，並判定交接預覽已修正、但行內指令範例仍省略 profile 與區域。使用者決定修 1–4 與 7，5、6 不改。
+
+- 範圍內：
+  - 公開入口偵測不把資源的值當成文字：`Principal`、`RouteKey` 化簡後留下的 `${名稱}`，除了 `AWS::` 開頭的虛擬參數（帳號、區域、分割區等，值固定且不會是 `*` 或萬用路由），其餘（資源的 `Ref`、`Fn::GetAtt` 的 `${資源.屬性}`）都回報無法確認；沒有值的參數維持原本的專屬訊息。
+  - 部署映像的四個步驟（下載、載入、登入 ECR、推送）的 `if` 逐字等於「有映像」的條件，和 build 的步驟一樣，多加 `&& false` 之類的條件會被看守擋下。
+  - `go test` 看守一併檢查 `GOFLAGS`：四個 CI 的測試 job 所在的 workflow、job 與步驟的 `env` 都不能設定 `GOFLAGS`，job 裡的步驟也不能寫入它（例如寫進 `$GITHUB_ENV` 或 `go env -w`）；否則指令逐字正確，`-run=^$` 之類的設定仍會讓測試不執行。
+  - 略過發版的報告步驟補「正式參數檔在 tag 與被檢查的 commit 之間有變更」的行為測試，確認它回報 1 個 commit、另兩個路徑沒有變更。
+  - Migration Plan 第 2 步的行內指令範例都寫出 `--profile` 與 `--region ap-northeast-1`，查看與刪除變更集的指令也寫出 `--change-set-name`。
+- 範圍外（不改，理由回覆在討論串或記在這裡）：
+  - 匯入比對不分環境（第 5 項）：API Gateway 模板目前沒有帶條件的資源或匯入，這個情境不存在；而且它只會讓 CI 誤判失敗、不會讓問題通過，等真的需要只在測試環境匯入時再處理。
+  - 讀版號改用 sed 後會接受引號後有多餘文字的無效 TOML（第 6 項，第 3 段原始回答）：Backend CI 在 `apps/backend` 以 `uv sync --locked` 嚴格解析 `pyproject.toml`，無效的 TOML 會讓 Backend CI 失敗，Backend CD 只在 Backend CI 成功後執行，所以進不到部署。
+  - LKAIKit 的 Anthropic API 額度由使用者處理；額度不足時下一輪審查仍會改用備用供應商。
+
 ## Implementation Contract
 
 **行為（合併後）**
@@ -308,6 +323,12 @@ PR #78 第八次推送（commit `198b2ec`）的四個 CI 與 PR AI Review 都是
   - CI 看守：指令不符的訊息遮蔽數字；續行依 bash 行為接回；Infra CI 的 `cfn-lint` 比對 `run` 全文。
   - 行為測試：以監督行程維持群組，終止群組後才回收。
   - 文件：`UPDATE_COMPLETE` 與 `UPDATE_ROLLBACK_COMPLETE` 都可以再更新；指令指定區域，交接預覽先核對 `StackId`。
+- 第九次 AI 審查的補強（見決策「PR #78 第九次 AI 審查的修正」）：
+  - 公開入口偵測：`AWS::` 虛擬參數以外留下的 `${名稱}`（資源的 `Ref`、`Fn::GetAtt`）回報無法確認。
+  - 部署映像的四個步驟的 `if` 逐字等於有映像的條件。
+  - `go test` 看守：workflow、job、步驟的 `env` 不能設定 `GOFLAGS`，步驟也不能寫入它。
+  - 略過發版的報告：正式參數檔有變更時回報 1 個 commit 的行為測試。
+  - 文件：交接預覽的行內指令寫出 profile 與區域。
   - 三份後端 README 的發版流程與 `infra/README.md` 的平台部署說明限定正式參數檔；長期關閉 AI 的步驟補上同一個 PR 要更新的一致性檢查。
 
 **失敗模式**
@@ -351,7 +372,7 @@ PR #78 第八次推送（commit `198b2ec`）的四個 CI 與 PR AI Review 都是
 ## Migration Plan
 
 1. PR 通過後、合併前：確認 Actions 上沒有執行中或等待中的 Backend CD run。
-2. 合併前由使用者以有權限的正式 profile（例如暫時啟用的 `naver-prod-deployer`）預覽第一次交接的變更集（只建立、不執行），每個指令都明確指定同一個 profile 與 `--region ap-northeast-1`（與 Platform CD 相同）：先以 `aws cloudformation describe-stacks --stack-name prod-api-gateway --query 'Stacks[0].StackId'` 確認回傳的 stack ARN 裡的帳號與區域是正式帳號與 `ap-northeast-1`（不是別的帳號或區域裡同名的 stack）；再執行 `aws cloudformation deploy --stack-name prod-api-gateway --template-file infra/platform/api-gateway.yaml --parameter-overrides file://infra/params/prod-api-gateway.json --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset`，輸出必須是沒有變更（`No changes to deploy`）；若建立了非空的變更集，不要合併，先以 `aws cloudformation describe-change-set` 列出差異並刪除這個變更集（`aws cloudformation delete-change-set`），確認差異的來源再決定。比對 Git 裡的模板與參數檔不能證明線上 stack 目前用的是同一份，Platform CD 的 `--no-fail-on-empty-changeset` 也不會拒絕非空的變更集，所以第一次交接的零變更要在合併前確認（PR #78 第七次 AI 審查提出）。
+2. 合併前由使用者以有權限的正式 profile（例如暫時啟用的 `naver-prod-deployer`）預覽第一次交接的變更集（只建立、不執行），每個指令都明確指定同一個 profile 與 `--region ap-northeast-1`（與 Platform CD 相同；以下指令以 `naver-prod-deployer` 為例）：先以 `aws cloudformation describe-stacks --profile naver-prod-deployer --region ap-northeast-1 --stack-name prod-api-gateway --query 'Stacks[0].StackId'` 確認回傳的 stack ARN 裡的帳號與區域是正式帳號與 `ap-northeast-1`（不是別的帳號或區域裡同名的 stack）；再執行 `aws cloudformation deploy --profile naver-prod-deployer --region ap-northeast-1 --stack-name prod-api-gateway --template-file infra/platform/api-gateway.yaml --parameter-overrides file://infra/params/prod-api-gateway.json --capabilities CAPABILITY_NAMED_IAM --no-execute-changeset`，輸出必須是沒有變更（`No changes to deploy`）；若建立了非空的變更集，不要合併，先以 `aws cloudformation describe-change-set --profile naver-prod-deployer --region ap-northeast-1 --change-set-name <變更集 ARN>` 列出差異並刪除這個變更集（`aws cloudformation delete-change-set --profile naver-prod-deployer --region ap-northeast-1 --change-set-name <變更集 ARN>`），確認差異的來源再決定。比對 Git 裡的模板與參數檔不能證明線上 stack 目前用的是同一份，Platform CD 的 `--no-fail-on-empty-changeset` 也不會拒絕非空的變更集，所以第一次交接的零變更要在合併前確認（PR #78 第七次 AI 審查提出）。
 3. （可選，由使用者以有權限的 profile 執行）合併前對 `prod-api-gateway` 做一次漂移偵測（`aws cloudformation detect-stack-drift` 後以 `describe-stack-resource-drifts` 查看），當作交接的基準：空的變更集只證明模板沒變，不證明 stack 之外沒有人改過。
 4. 合併：Platform CI 通過後 Platform CD 第一次執行，部署 `prod-api-gateway`（預期沒有變更）並建立 `platform-v1.0.0`；Backend CD、Backend Go CD 略過。
 5. 回復方式：
