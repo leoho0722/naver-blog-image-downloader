@@ -3,7 +3,8 @@ Description: 測試與正式共用的 API Gateway 資源 (HTTP API、stage、這
 
 # 這份模板由測試 (test) 與正式 (prod) 兩個環境共用，兩個環境的差異只來自三個地方：
 #   1. 參數檔 infra/params/<環境>-api-gateway.json：環境識別、正式的 API 名稱與 stage 名稱。
-#   2. Mappings 的 EnvironmentSettings：以 Environment 為鍵的固定值 (描述、詳細指標、CORS 的方法與標頭、正式的 CORS 來源)。
+#   2. Mappings 的 EnvironmentSettings：以 Environment 為鍵的固定值 (描述、詳細指標、CORS 的方法與標頭、正式的 CORS 來源，
+#      正式只允許 GitHub Pages 網站的來源，測試的來源不在這裡，是受保護的參數)。
 #   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
 # 節流值、整合的逾時與路由路徑等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Platform CD 部署 (版號檔 infra/platform/VERSION)。
 # 節流的範圍依環境不同：測試對整個 stage 節流 (ThrottleWholeStage)，正式只對 AI 路由節流 (ThrottleAiRouteOnly)，
@@ -74,10 +75,17 @@ Mappings:
       ApiDescription: Created by AWS Lambda
       StageDescription: Created by AWS Lambda
       DetailedMetrics: "true"
-      # 正式 API 的 CORS：任何來源、方法含 OPTIONS；標頭除了原有的 content-type，再加上 AI 提交會帶的 idempotency-key
-      # (標頭一律小寫)。這是 API 層級的設定，Python 路由的預檢也會多允許 idempotency-key，對既有請求沒有影響。
+      # 正式 API 的 CORS：只允許 GitHub Pages 網站的來源 (https://leoho0722.github.io，只有協定加主機，
+      # 沒有路徑也沒有結尾斜線)，不再開放任何來源 (*)，避免任何網站都能借訪客的瀏覽器呼叫這支 API 並讀取結果。
+      # 這個來源是公開資訊 (任何人打開網站都看得到網址)，所以直接寫在模板；測試環境的來源才是受保護的參數 WebOrigin。
+      # 本機開發改連測試 API (測試 API 只放行 http://localhost:4173)，正式 API 不為 localhost 放行。
+      # GitHub Pages 日後改用自訂網域，或 GitHub 帳號改名，網站的來源就會跟著變：
+      # 要先改這個值並 bump infra/platform/VERSION，否則網站會被自己的 API 擋掉。
+      # 方法含 OPTIONS；標頭除了原有的 content-type，再加上 AI 提交會帶的 idempotency-key (標頭一律小寫)。
+      # 這是 API 層級的設定，Python 路由 (POST /api/photos) 與 AI 路由允許相同的來源、方法與標頭。
+      # API 設定了 CORS 時，API Gateway 會忽略後端回傳的 CORS 標頭，所以 Python 回應自帶的「任何來源」標頭不會生效，以這裡的設定為準。
       # 預檢由 API Gateway 直接回應，不呼叫 Go 函式，所以模板不需要 OPTIONS 路由。
-      CorsAllowOrigin: "*"
+      CorsAllowOrigin: "https://leoho0722.github.io"
       CorsAllowMethods:
         - POST
         - OPTIONS
@@ -94,7 +102,8 @@ Conditions:
   # 正式環境只對 AI 路由 (POST /api/photos/agent) 節流，限制公開網址被濫用時的模型費用；
   # 正式 stage 還承載既有的 Python 路由，所以不能整個 stage 節流。測試環境改用上面的整個 stage 節流。
   ThrottleAiRouteOnly: !Equals [!Ref Environment, prod]
-  # Mappings 的 CorsAllowOrigin 不是空字串時，CORS 來源用這個固定值 (正式)；是空字串時改用受保護的參數 WebOrigin (測試)。
+  # Mappings 的 CorsAllowOrigin 不是空字串時，CORS 來源用這個固定值 (正式：只有 GitHub Pages 網站的來源，不是任何來源)；
+  # 是空字串時改用受保護的參數 WebOrigin (測試)。
   HasFixedCorsOrigin: !Not [!Equals [!FindInMap [EnvironmentSettings, !Ref Environment, CorsAllowOrigin], ""]]
 
   # --- 由參數推得 ---
@@ -132,7 +141,9 @@ Resources:
       ProtocolType: HTTP
       Description: !FindInMap [EnvironmentSettings, !Ref Environment, ApiDescription]
       IpAddressType: ipv4
-      # 由 API Gateway 處理 CORS：正式的來源固定寫在 Mappings，測試的來源取自受保護的參數 WebOrigin。
+      # 由 API Gateway 處理 CORS：正式的來源固定寫在 Mappings (只有 GitHub Pages 網站的來源，不是任何來源，
+      # 也不為本機的 localhost 放行，本機開發改連測試 API)，測試的來源取自受保護的參數 WebOrigin。
+      # 設定了 CORS 之後，API Gateway 會忽略後端回傳的 CORS 標頭，所以後端回應自帶的標頭不會生效，以這裡的設定為準。
       # 方法與標頭是 Mappings 裡的字串清單，不再另外寫條件。
       # 固定來源與網頁來源都沒有時 (HasCorsOrigin 不成立)，整個 CorsConfiguration 不設，不會送出 [""] 這種空來源。
       CorsConfiguration: !If

@@ -1,0 +1,38 @@
+## MODIFIED Requirements
+
+### Requirement: The AI route answers cross-origin requests in production
+
+The production API SHALL answer cross-origin preflight requests through its API Gateway CORS configuration, allowing only the GitHub Pages origin `https://leoho0722.github.io`, the methods `OPTIONS` and `POST`, and the request headers `content-type` and `idempotency-key`, without invoking the Go function or the Python function. The CORS configuration covers the whole production API, so the Python route `POST /api/photos` SHALL allow the same origin, methods, and request headers as the AI route `POST /api/photos/agent`. The production API SHALL NOT allow the wildcard origin `*`, and a preflight request from any origin other than `https://leoho0722.github.io` SHALL NOT receive an `access-control-allow-origin` header.
+
+#### Scenario: Answer the AI preflight in production
+
+- **WHEN** a browser on the GitHub Pages origin `https://leoho0722.github.io` sends a preflight `OPTIONS` request for `POST /api/photos/agent` that asks to send `Content-Type` and `Idempotency-Key`
+- **THEN** the production API returns HTTP 204 with headers that allow that origin, the `POST` method, and both request headers, and the Go function is not invoked
+
+##### Example: Preflight response headers
+
+- **GIVEN** an `OPTIONS /api/photos/agent` request with `Origin: https://leoho0722.github.io`, `Access-Control-Request-Method: POST` and `Access-Control-Request-Headers: content-type,idempotency-key`
+- **WHEN** the production API responds
+- **THEN** the status is 204, `access-control-allow-origin` is `https://leoho0722.github.io`, `access-control-allow-methods` is `OPTIONS,POST`, and `access-control-allow-headers` is `content-type,idempotency-key`
+
+#### Scenario: Apply the GitHub Pages origin to the Python routes
+
+- **WHEN** a browser on `https://leoho0722.github.io` sends a preflight request for `POST /api/photos` to the production API that asks to send `Content-Type`
+- **THEN** the response is HTTP 204, allows the origin `https://leoho0722.github.io` and the methods `OPTIONS,POST`, and the Python function is not invoked
+
+#### Scenario: Refuse other origins in production
+
+- **WHEN** a browser on any origin other than `https://leoho0722.github.io` sends a preflight request for `POST /api/photos` or `POST /api/photos/agent` to the production API
+- **THEN** the response does not include an `access-control-allow-origin` header, so the browser does not send the `POST` request
+
+##### Example: Origins the production API refuses
+
+- **GIVEN** a preflight request with `Access-Control-Request-Method: POST` and `Access-Control-Request-Headers: content-type`
+- **WHEN** the request carries one of the origins below
+- **THEN** the production API response has no `access-control-allow-origin` header
+
+| Origin | Route | Notes |
+| ------ | ----- | ----- |
+| `http://localhost:5173` | `POST /api/photos` | local `pnpm dev` on its default port |
+| `http://localhost:4173` | `POST /api/photos/agent` | local preview; local development calls the test API instead |
+| `https://other.example` | `POST /api/photos/agent` | third-party website |
