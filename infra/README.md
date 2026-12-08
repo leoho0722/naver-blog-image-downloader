@@ -1099,6 +1099,7 @@ rm -rf "$WORK_DIR"
 
 1. 做漂移偵測與正式 API 的提交、狀態查詢確認功能恢復（見「驗證與漂移偵測」）。
 2. **仍要用 revert 加 bump `infra/platform/VERSION` 讓 `main` 跟上**（版號要比最新的 `platform-v*` tag 更新，做法見「標準回復」），否則下次 Platform CD 會再把有問題的版本部署回去（第一版 `platform-v1.0.0` 例外，見下面的限制）。
+   - **例外：回復正式 CORS 的來源時不要直接 revert**。例如 `platform-v1.1.0` 起正式只允許 GitHub Pages 的來源，部署後網站被擋下時，revert 會把模板恢復成 `*`，同時刪掉擋 `*` 的看守測試（`TestAPIGatewayProductionCorsRefusesOtherOrigins`、`TestBrowserOriginProblem`），看守就在沒人察覺的情況下消失。這時改成修正來源：從瀏覽器開發者工具的請求標頭找出網站實際送出的 `Origin`，把 `infra/platform/api-gateway.yaml` 的 `Mappings` 正式 `CorsAllowOrigin` 與 `infra/contract/platform/api_gateway_test.go` 的 `prodCorsOrigin` 改成它，保留兩個看守測試，再 bump `infra/platform/VERSION`。確實需要暫時恢復 `*` 時，要在 PR 寫明這個決定與理由，測試同步改成明確期望 `*`，不能只刪掉看守測試。
 3. 立刻停用 `naver-prod-deployer` 的 access key。
 
 限制：`platform-v1.0.0` 是第一個平台版本，它之前沒有更早的 `platform-v*` tag 可退回。這時要退回，只能取 `backend-v2.0.2`（API Gateway 改由平台發版線部署之前，由 Backend CD 部署的版本）的模板，它在搬移之前的路徑（見下面的指令），參數檔的路徑沒有變。把上面的兩個 `git show` 換成下面兩行，其餘步驟相同：
@@ -1185,7 +1186,7 @@ API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都�
 
 1. 修改 `infra/platform/api-gateway.yaml`：移除 AI 路由、整合與呼叫權限（`AiAgentRoute`、`AiAgentIntegration`、`AiAgentInvokePermission`），以及 stage 的 `DependsOn` 與 `RouteSettings` 裡對它的引用；必要時一併移除 Python 的 `AI_IMAGE_HOSTS`（`infra/photo-resources.yaml`）。
 2. **同一個 PR 也要更新要求 AI 路由存在的一致性檢查**：把預期改成「兩個環境都沒有這個入口」，不是刪掉或略過檢查；否則 Platform CI 會失敗，Platform CD 也不會部署。要改的測試（它們都會要求 AI 路由或它的資源存在）：
-   - `infra/contract/platform/api_gateway_test.go`：`TestAPIGatewayAiResourcesExistInBothEnvironments`、`TestAPIGatewayThrottlesOnlyTheAiRoute`、`TestAPIGatewayProductionCorsAnswersAiPreflight`、`TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes`。另外，預期路由列在 `apiGatewayCases` 與 `apiRoutes` 的測試（`TestAPIGatewayResourceSet`、`TestAPIGatewayRoutesIntegrationsAndPermissions`、`TestAPIGatewayImportsFollowNamingRule`、`TestAPIGatewayAttachesOnlyToOwnApi`、`TestAPIGatewayRouteRemovedWithItsDefinition`）也要把 AI 路由從這兩份清單拿掉。
+   - `infra/contract/platform/api_gateway_test.go`：`TestAPIGatewayAiResourcesExistInBothEnvironments`、`TestAPIGatewayThrottlesOnlyTheAiRoute`、`TestAPIGatewayProductionCorsAnswersAiPreflight`、`TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes`。`TestAPIGatewayProductionCorsCoversPythonRoutes` 會確認 Python 與 AI 兩條路由都建立在正式環境：只把 AI 路由從它檢查的路由清單拿掉，Python 路由與 CORS 設定的檢查要保留。另外，預期路由列在 `apiGatewayCases` 與 `apiRoutes` 的測試（`TestAPIGatewayResourceSet`、`TestAPIGatewayRoutesIntegrationsAndPermissions`、`TestAPIGatewayImportsFollowNamingRule`、`TestAPIGatewayAttachesOnlyToOwnApi`、`TestAPIGatewayRouteRemovedWithItsDefinition`）也要把 AI 路由從這兩份清單拿掉。
    - `apps/backend-go/infra_contract_test.go`：`TestInfraAIRouteMatchesGoHandler`、`TestInfraAIInvokePermissionMatchesAgentPhotoPath`、`TestInfraAIResourcesHaveNoSwitch`。
    - `infra/contract/aiparser/ai_parser_test.go`：`TestAIParserInterfaceMatchesOtherTemplates`（要求 API 模板的 `AiAgentIntegration` 與 `AiAgentInvokePermission` 存在，並匯入 Go 函式的 ARN）。
    - 若一併移除 Python 的 `AI_IMAGE_HOSTS`：`infra/contract/shared/photo_resources_test.go` 的 `TestPhotoResourcesFunctionEnvironmentVariables`（要求兩個環境都有這個變數），以及 `apps/backend-go/infra_contract_test.go` 的 `TestInfraImageHostsMatchGoApprovedList`（Python 那一項會失敗；Go 那一項不受影響）。

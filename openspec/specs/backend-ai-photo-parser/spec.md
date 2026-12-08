@@ -921,71 +921,64 @@ tests:
 ---
 ### Requirement: The AI route answers cross-origin requests in production
 
-The production API SHALL answer cross-origin preflight requests through its API Gateway CORS configuration, allowing the origin `*`, the methods `OPTIONS` and `POST`, and the request headers `content-type` and `idempotency-key`, without invoking the Go function. Adding the AI route SHALL NOT change the origin or methods that the production API allows for the existing Python routes; the only change to their CORS behavior SHALL be the additionally allowed `idempotency-key` header.
+The production API SHALL answer cross-origin preflight requests through its API Gateway CORS configuration, allowing only the GitHub Pages origin `https://leoho0722.github.io`, the methods `OPTIONS` and `POST`, and the request headers `content-type` and `idempotency-key`, without invoking the Go function or the Python function. The CORS configuration covers the whole production API, so the Python route `POST /api/photos` SHALL allow the same origin, methods, and request headers as the AI route `POST /api/photos/agent`. The production API SHALL NOT allow the wildcard origin `*`, and a preflight request from any origin other than `https://leoho0722.github.io` SHALL NOT receive an `access-control-allow-origin` header. A request that a browser sends without a preflight from any other origin SHALL NOT receive an `access-control-allow-origin` header either, even though the Python function returns its own CORS headers.
 
 #### Scenario: Answer the AI preflight in production
 
-- **WHEN** a browser on the production Web origin sends a preflight `OPTIONS` request for `POST /api/photos/agent` that asks to send `Content-Type` and `Idempotency-Key`
+- **WHEN** a browser on the GitHub Pages origin `https://leoho0722.github.io` sends a preflight `OPTIONS` request for `POST /api/photos/agent` that asks to send `Content-Type` and `Idempotency-Key`
 - **THEN** the production API returns HTTP 204 with headers that allow that origin, the `POST` method, and both request headers, and the Go function is not invoked
 
 ##### Example: Preflight response headers
 
-- **GIVEN** an `OPTIONS /api/photos/agent` request with `Access-Control-Request-Method: POST` and `Access-Control-Request-Headers: content-type,idempotency-key`
+- **GIVEN** an `OPTIONS /api/photos/agent` request with `Origin: https://leoho0722.github.io`, `Access-Control-Request-Method: POST` and `Access-Control-Request-Headers: content-type,idempotency-key`
 - **WHEN** the production API responds
-- **THEN** the status is 204, `access-control-allow-origin` is `*`, `access-control-allow-methods` is `OPTIONS,POST`, and `access-control-allow-headers` is `content-type,idempotency-key`
+- **THEN** the status is 204, `access-control-allow-origin` is `https://leoho0722.github.io`, `access-control-allow-methods` is `OPTIONS,POST`, and `access-control-allow-headers` is `content-type,idempotency-key`
 
-#### Scenario: Keep the Python routes' CORS origin and methods
+#### Scenario: Apply the GitHub Pages origin to the Python routes
 
-- **WHEN** a browser sends a preflight request for `POST /api/photos` to the production API that asks to send `Content-Type`
-- **THEN** the response is HTTP 204 and still allows the origin `*` and the methods `OPTIONS,POST`, as before the AI route was added
+- **WHEN** a browser on `https://leoho0722.github.io` sends a preflight request for `POST /api/photos` to the production API that asks to send `Content-Type`
+- **THEN** the response is HTTP 204, allows the origin `https://leoho0722.github.io` and the methods `OPTIONS,POST`, and the Python function is not invoked
+
+#### Scenario: Refuse other origins in production
+
+- **WHEN** a browser on any origin other than `https://leoho0722.github.io` sends a preflight request for `POST /api/photos` or `POST /api/photos/agent` to the production API
+- **THEN** the response does not include an `access-control-allow-origin` header, so the browser does not send the `POST` request
+
+##### Example: Origins the production API refuses
+
+- **GIVEN** a preflight request with `Access-Control-Request-Method: POST` and `Access-Control-Request-Headers: content-type`
+- **WHEN** the request carries one of the origins below
+- **THEN** the production API response has no `access-control-allow-origin` header
+
+| Origin | Route | Notes |
+| ------ | ----- | ----- |
+| `http://localhost:5173` | `POST /api/photos` | local `pnpm dev` on its default port |
+| `http://localhost:4173` | `POST /api/photos/agent` | local preview; local development calls the test API instead |
+| `https://other.example` | `POST /api/photos/agent` | third-party website |
+
+#### Scenario: Refuse other origins without a preflight
+
+- **WHEN** a page on any origin other than `https://leoho0722.github.io` sends a `POST /api/photos` request that the browser does not preflight, such as one with `Content-Type: text/plain`
+- **THEN** the production API response does not include an `access-control-allow-origin` header, even though the Python function returns `Access-Control-Allow-Origin: *`, so the page cannot read the response
+
+##### Example: Simple POST from a third-party website
+
+- **GIVEN** a `POST /api/photos` request with `Origin: https://other.example`, `Content-Type: text/plain` and the body `{}`
+- **WHEN** the production API responds
+- **THEN** the response has no `access-control-allow-origin` header
 
 
 <!-- @trace
-source: 02-launch-ai-parser-in-production
-updated: 2026-12-04
+source: restrict-prod-cors-to-github-pages
+updated: 2026-12-09
 code:
-  - .github/workflows/backend-cd.yml
-  - .github/workflows/backend-go-cd.yml
-  - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-backend-component.yml
-  - .github/workflows/deploy-pages.yml
-  - CLAUDE.md
   - README.md
-  - apps/backend-go/README.md
-  - apps/backend-go/VERSION
-  - apps/backend/README.md
-  - apps/backend/pyproject.toml
-  - apps/web/.env.example
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/src/vite-env.d.ts
+  - apps/web/CLAUDE.md
   - infra/README.md
-  - infra/account-bootstrap.yaml
-  - infra/ai-parser.yaml
-  - infra/api-gateway.yaml
-  - infra/params/naver-account-bootstrap.json
-  - infra/params/prod-ai-parser.json
-  - infra/params/prod-api-gateway.json
-  - infra/params/prod-photo-resources.json
-  - infra/params/test-api-gateway.json
-  - infra/params/test-photo-resources.json
-  - infra/photo-resources.yaml
+  - infra/platform/VERSION
+  - infra/platform/api-gateway.yaml
 tests:
-  - apps/backend-go/infra_contract_test.go
-  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
-  - apps/web/src/__tests__/lib/api/client.test.ts
-  - infra/contract/account/account_bootstrap_test.go
-  - infra/contract/account/policy_test.go
-  - infra/contract/aiparser/ai_parser_test.go
-  - infra/contract/shared/api_gateway_test.go
-  - infra/contract/shared/photo_resources_test.go
-  - infra/contract/workflows/backend_cd_test.go
-  - infra/contract/workflows/backend_go_cd_test.go
-  - infra/contract/workflows/backend_go_ci_test.go
-  - infra/contract/workflows/deploy_test_test.go
-  - infra/contract/workflows/helpers_test.go
+  - infra/contract/platform/api_gateway_test.go
 -->
 
 ---
