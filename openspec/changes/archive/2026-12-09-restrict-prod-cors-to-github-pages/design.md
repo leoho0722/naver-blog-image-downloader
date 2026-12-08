@@ -48,6 +48,7 @@
 2026-12-08 使用者決定：本機開發改呼叫測試環境的 API Gateway，正式 API 不為本機放行。
 
 - 測試 API 目前只放行 `http://localhost:4173`，所以本機要用 4173 連接埠：`pnpm preview --port 4173 --strictPort`（`vite preview` 的預設連接埠就是 4173），或 `pnpm dev --port 4173 --strictPort`（`vite dev` 預設是 5173，必須指定）。`--strictPort` 讓連接埠被占用時直接失敗，不會悄悄換到別的連接埠、再被 CORS 擋下。
+- `--strictPort` 只會發現同一個位址的 4173 被占用（2026-12-09 封存前實測，Vite 8.0.8，macOS）：`[::1]:4173` 被占用時，`pnpm dev --port 4173 --strictPort` 以「Port 4173 is already in use」結束；只有 `127.0.0.1:4173` 被占用時（本機預覽容器 `naver-web-test-preview` 經 OrbStack 轉送的情況），Vite 改綁 `[::1]:4173` 照樣啟動，兩邊同時回應 `localhost:4173`。來源仍是 `http://localhost:4173`，CORS 不受影響，但瀏覽器可能連到預覽容器。所以文件要寫明：在主機執行開發伺服器前也要先停止預覽容器；spec 情境「Development server refuses a taken port」限定在同一個位址被占用。
 - 本機的 `apps/web/.env` 改填測試 API：`VITE_API_BASE_URL` 是 `https://<測試 API ID>.execute-api.ap-northeast-1.amazonaws.com`，`VITE_API_STAGE` 是 `test`。測試 API ID 只從 `test-api-gateway` 的 Outputs 取得，不寫進 repo、PR 或公開的 log（沿用 `infra/README.md`「以 Web 預覽連到測試 API」的規則）。
 - 文件：`apps/web/CLAUDE.md` 的開發指令與環境變數說明寫明這個做法；`infra/README.md` 的「以 Web 預覽連到測試 API」補上「正式 API 只允許 GitHub Pages，本機一律連測試 API」；根目錄 `README.md` 的「快速開始」改成 4173 連接埠；`web-app-foundation` spec 的開發伺服器情境也改成 `http://localhost:4173`。
 - 容器內的 `--strictPort` 只管容器裡的連接埠：在 Dev Container 執行時，瀏覽器連的是主機端轉送的連接埠，主機的 4173 被占用時轉送可能改用別的連接埠，來源就對不上。所以 `apps/web/CLAUDE.md` 要寫明主機的 4173 也必須空著（例如先停止 `naver-web-test-preview`），以及用 `docker run -p` 自己起容器時要加 `--host 0.0.0.0`（與 `infra/README.md` 的預覽指令一致）。
@@ -118,7 +119,7 @@ API 設定了 CORS 時，API Gateway 會忽略後端整合回傳的 CORS 標頭�
 - [Pages 改用自訂網域，或 GitHub 帳號改名，來源就會改變，正式網站會被擋] → `infra/README.md` 的差異清單寫明：改網域或帳號名稱之前，先改 `Mappings` 的正式來源並 bump 平台版號，部署完成後再切換。只改 repo 名稱不影響來源（路徑不屬於來源）。
 - [本機開發依賴測試環境：測試環境拆除後，本機沒有瀏覽器可以呼叫的 API] → 拆除測試環境前要先決定本機的替代做法（重建測試環境或另開變更加 proxy）；這點寫進 `infra/README.md`。
 - [CORS 只擋讀取回應，不擋請求：第三方網站仍可用表單這類「簡單請求」送出 POST 觸發函式，只是讀不到結果] → 這是現有行為，這次不處理；費用保護仍靠 AI 路由的節流。
-- [本機只能用 4173 連接埠] → 文件寫明 `--strictPort`，連接埠被占用時直接失敗而不是悄悄換連接埠；在容器裡執行時，主機端的 4173 也要空著，因為 `--strictPort` 管不到主機端的連接埠轉送。
+- [本機只能用 4173 連接埠] → 文件寫明 `--strictPort`，同一個位址的連接埠被占用時直接失敗而不是悄悄換連接埠；但它只看自己要綁的位址，本機預覽容器只占 `127.0.0.1:4173` 時，開發伺服器會改綁 `[::1]:4173` 照樣啟動，所以文件要求先停止預覽容器。在容器裡執行時，主機端的 4173 也要空著，因為 `--strictPort` 管不到主機端的連接埠轉送。
 
 ## Migration Plan
 
@@ -127,3 +128,10 @@ API 設定了 CORS 時，API Gateway 會忽略後端整合回傳的 CORS 標頭�
 3. 合併後 Platform CI 觸發 Platform CD，更新 `prod-api-gateway`（只修改 `HttpApi` 的 `CorsConfiguration`），建立 `platform-v1.1.0` 的 tag 與 Release。
 4. 部署後驗收：curl 預檢（GitHub Pages 來源與其他來源各一次，兩條路由）、其他來源不觸發預檢的 POST，以及在 GitHub Pages 網站以 Python 模式實際查詢。
 5. 回復：GitHub Pages 網站被擋時，依 `infra/README.md`「平台的緊急回復」取 `platform-v1.0.0` 的模板與參數檔暫時更新 `prod-api-gateway`；之後**不要直接 revert**，依 Implementation Contract 的「回復版本的內容」開 PR，修正來源並保留看守測試（或明確記錄暫時恢復 `*` 的決定），把 `infra/platform/VERSION` 改成 `1.1.1`，由 Platform CD 部署。
+
+## 後續事項
+
+合併後的 `/spectra-review` 與 `/spectra-verify` 提出的看守加強與覆蓋補強，依「只修會影響部署或維運的問題」的門檻，2026-12-09 使用者決定不在封存 PR 處理，留給後續 change：
+
+- **來源格式檢查擋下連接埠**：`browserOriginProblem` 目前會放過 `https://leoho0722.github.io:443`、`https://leoho0722.github.io:`（空連接埠）與 `https://:443`（只有連接埠、沒有主機名稱）。瀏覽器送出的 `Origin` 不帶預設的 `:443`，模板與 `prodCorsOrigin` 被一起改成這種寫法時，CI 會通過而網站被擋。做法：改用 `parsed.Hostname() == ""` 判斷缺主機，`parsed.Host != parsed.Hostname()`（帶任何連接埠，包括空連接埠）時回傳原因，並在 `TestBrowserOriginProblem` 補上這三個不合格的案例。
+- **範例「Origins the production API refuses」的來源寫進測試**：`TestAPIGatewayProductionCorsRefusesOtherOrigins` 以「`AllowOrigins` 剛好只有 GitHub Pages」在邏輯上排除了 `http://localhost:5173`、`http://localhost:4173`、`https://other.example`，但這三個值只出現在註解；額外傳入的網頁來源用的是假的 `https://web.example.test`。做法：在第二部分逐一斷言這三個來源不在 `AllowOrigins`，並新增一個以 `WebOrigin: http://localhost:4173`（測試環境實際的值）傳入的案例。

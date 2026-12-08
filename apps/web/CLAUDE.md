@@ -90,6 +90,7 @@ pnpm format:check                      # 檢查格式是否正確（CI 用）
    - `VITE_API_BASE_URL` 填測試 API 的基底網址 `https://<測試 API ID>.execute-api.ap-northeast-1.amazonaws.com`（不含 stage），`VITE_API_STAGE` 填 `test`。
    - 測試 API ID 只從 `test-api-gateway` stack 的 Outputs 取得（指令見 [`infra/README.md`](../../infra/README.md) 的「以 Web 預覽連到測試 API」），不要寫進 repo、PR 或公開的 log。
    - 測試 API 只放行 `http://localhost:4173`，所以 `pnpm dev` 與 `pnpm preview` 都要加 `--port 4173 --strictPort`：`--strictPort` 讓連接埠被占用時直接失敗，不會悄悄換到別的連接埠、再被 CORS 擋下。
+   - `--strictPort` 只會發現「同一個位址」的 4173 被占用。本機的預覽容器 `naver-web-test-preview` 只占 `127.0.0.1:4173`，這時在主機執行 `pnpm dev` 會改綁 `[::1]:4173` 而照樣啟動，瀏覽器開 `http://localhost:4173` 可能連到預覽容器、看到的不是開發中的程式（來源相同，CORS 不會擋，所以不容易發現）。在主機執行 `pnpm dev` 或 `pnpm preview` 之前，也要先停止預覽容器。
    - `pnpm preview` 預覽的是 `pnpm build` 當下讀到的 `.env`，改了 `.env` 之後要重新 build；`pnpm dev` 則是啟動時讀取。
    - 在 Dev Container 裡執行時，瀏覽器連的是主機端轉送的連接埠：主機的 4173 也必須空著（例如先停止本機的預覽容器 `naver-web-test-preview`），否則轉送可能改用別的連接埠，來源對不上而被 CORS 擋下；請確認瀏覽器網址列是 `http://localhost:4173`。
    - 以 `docker run -p 127.0.0.1:4173:4173` 自己起容器時，改用 `pnpm dev --host 0.0.0.0 --port 4173 --strictPort`（預覽則是 `pnpm preview --host 0.0.0.0 --port 4173 --strictPort`），主機才連得到。

@@ -8,12 +8,17 @@ Web 前端基礎建設——Vite + React 19 + React Router v7 專案架構、API
 
 ### Requirement: Vite project initialization with React 19 and TypeScript
 
-The web app SHALL be a Vite project at `apps/web/` using React 19, TypeScript, and SWC for compilation. The project SHALL include `vite.config.ts`, `tsconfig.json`, `tsconfig.app.json`, and `index.html` as the entry point.
+The web app SHALL be a Vite project at `apps/web/` using React 19, TypeScript, and SWC for compilation. The project SHALL include `vite.config.ts`, `tsconfig.json`, `tsconfig.app.json`, and `index.html` as the entry point. Local development SHALL serve the application at `http://localhost:4173`, the only local origin that the test API allows, by running the dev server with `--port 4173 --strictPort`, so that the dev server fails instead of moving to another port when port 4173 is already taken at the address it binds. Because `--strictPort` only detects a conflict at that address, local development SHALL stop any other server that answers `localhost:4173` (such as the local preview container) before starting the dev server.
 
 #### Scenario: Development server starts successfully
 
-- **WHEN** `pnpm dev` is run in `apps/web/`
-- **THEN** Vite dev server starts and serves the application at `http://localhost:5173`
+- **WHEN** `pnpm dev --port 4173 --strictPort` is run in `apps/web/`
+- **THEN** Vite dev server starts and serves the application at `http://localhost:4173`
+
+#### Scenario: Development server refuses a taken port
+
+- **WHEN** `pnpm dev --port 4173 --strictPort` is run in `apps/web/` while another process already listens on port 4173 at the same address that the dev server binds for `localhost`
+- **THEN** Vite exits with an error instead of serving the application on a different port
 
 #### Scenario: Production build produces static files
 
@@ -22,79 +27,16 @@ The web app SHALL be a Vite project at `apps/web/` using React 19, TypeScript, a
 
 
 <!-- @trace
-source: web-app-with-backend-packaging
-updated: 2026-04-12
+source: restrict-prod-cors-to-github-pages
+updated: 2026-12-09
 code:
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/tsconfig.tsbuildinfo
-  - apps/web/src/lib/i18n/messages/ja.json
-  - CLAUDE.md
-  - apps/web/src/lib/services/url-validator.ts
-  - apps/web/src/lib/services/blog-id.ts
-  - apps/web/CLAUDE.md
-  - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/index.html
-  - apps/backend/src/data_models.py
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/backend/src/routes/photos.py
-  - apps/web/package.json
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
-  - apps/web/src/components/gallery/ImageViewer.tsx
-  - apps/web/src/components/gallery/SelectionToolbar.tsx
-  - apps/backend/pyproject.toml
-  - apps/backend/src/response_builder.py
-  - apps/web/src/components/blog-input/FetchProgress.tsx
-  - apps/web/src/lib/api/types.ts
-  - apps/web/vite.config.ts
-  - .github/workflows/web-ci.yml
-  - apps/web/src/lib/hooks/use-clipboard.ts
-  - apps/web/src/lib/api/client.ts
-  - apps/web/src/App.tsx
-  - apps/backend/README.md
-  - apps/web/src/components/settings/SettingsDrawer.tsx
-  - apps/backend/CLAUDE.md
-  - apps/web/src/index.css
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
-  - apps/web/src/routes.tsx
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/stores/use-settings-store.ts
-  - apps/web/tsconfig.json
-  - apps/backend/requirements.txt
-  - apps/web/.gitkeep
-  - apps/web/public/icons/icon_new.png
   - README.md
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/backend/src/job_store/package.py
-  - apps/web/.env.example
-  - apps/web/public/icons/icon_default.png
-  - apps/web/src/main.tsx
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/pages/HomePage.tsx
-  - apps/backend/.envExample
-  - apps/web/public/favicon.svg
-  - apps/web/src/lib/stores/use-gallery-store.ts
-  - apps/web/src/components/gallery/PhotoGrid.tsx
-  - apps/web/src/lib/i18n/config.ts
-  - apps/backend/src/app.py
-  - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/lib/hooks/use-polling.ts
-  - apps/backend/.env.example
-  - apps/backend/src/job_store/__init__.py
-  - apps/web/src/components/download/DownloadProgress.tsx
-  - apps/web/src/components/gallery/PhotoCard.tsx
+  - apps/web/CLAUDE.md
+  - infra/README.md
+  - infra/platform/VERSION
+  - infra/platform/api-gateway.yaml
 tests:
-  - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
-  - apps/web/src/__tests__/lib/services/blog-id.test.ts
-  - apps/backend/tests/api.http
-  - apps/web/src/__tests__/lib/hooks/use-polling.test.ts
-  - apps/web/src/__tests__/lib/services/url-validator.test.ts
-  - apps/web/src/__tests__/lib/stores/use-gallery-store.test.ts
-  - apps/web/src/__tests__/lib/api/client.test.ts
-  - apps/web/src/__tests__/setup.ts
+  - infra/contract/platform/api_gateway_test.go
 -->
 
 ---
