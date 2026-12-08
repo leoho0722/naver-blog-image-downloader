@@ -349,7 +349,7 @@ workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在呼叫�
 
 - CloudFormation 更新開始後失敗會自動回滾，CD 失敗且不建立 tag。
 - **更新失敗時，重試或提交修正之前，先確認 stack 狀態**：以暫時啟用的 `naver-prod-deployer` 執行 `AWS_PROFILE=naver-prod-deployer aws cloudformation describe-stacks --stack-name prod-photo-resources --region ap-northeast-1 --query 'Stacks[0].StackStatus' --output text`。失敗發生在更新開始之前（例如取得憑證或建立變更集時），stack 沒有被改動，會維持原本的穩定狀態：更新過的是 `UPDATE_COMPLETE`，建立或匯入後沒更新過的是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`；更新開始後失敗會回滾到 `UPDATE_ROLLBACK_COMPLETE`（已回到更新前的狀態）。`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗、不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS`（或其他 `_IN_PROGRESS`）要等它結束，再看一次；`UPDATE_ROLLBACK_FAILED` 代表回滾也失敗，要先以 `AWS_PROFILE=naver-prod-deployer aws cloudformation describe-stack-events --stack-name prod-photo-resources --region ap-northeast-1` 找出失敗事件（`UPDATE_FAILED` 或 `UPDATE_ROLLBACK_FAILED`）的原因並排除，再以 `AWS_PROFILE=naver-prod-deployer aws cloudformation continue-update-rollback --stack-name prod-photo-resources --region ap-northeast-1 --role-arn arn:aws:iam::<帳號 ID>:role/naver-cfn-exec-prod` 繼續回滾（`--role-arn` 要用 CD 相同的 `naver-cfn-exec-prod`，之後的操作都會沿用它；不要加 `--resources-to-skip`，跳過的資源會被標成 `UPDATE_COMPLETE`，與模板不一致）。確認狀態是上面列出可以再更新的狀態之一（處理過回滾失敗的話會是 `UPDATE_ROLLBACK_COMPLETE`）且正式 API 可用之後，才依失敗原因重跑或提交修正。
-- 確認狀態是上面列出可以再更新的狀態之一後，在 GitHub 的 run 頁面選「Re-run failed jobs」（或重跑整個 run）即可重試：映像標籤已存在而沿用 digest。更新成功但 `release` 失敗（正式函式已換成新映像、但沒有 tag）時，stack 已經是更新後的狀態，不需要上面的確認，在 GitHub 的 run 頁面選「Re-run failed jobs」即可補完：變更集為空，只會補上 tag 與 Release。
+- `deploy` 失敗時，確認狀態是上面列出可以再更新的狀態之一後，若距離這個 run 的 `build` 完成不到 1 天，在 GitHub 的 run 頁面選「Re-run failed jobs」即可重試：映像標籤已存在而沿用 digest。超過 1 天（映像 artifact 只保留 1 天，見 `deploy-component.yml` 的 `retention-days`），或重跑時在下載映像的步驟失敗，先確認這個候選版本仍是要部署的版本（`main` 宣告的版號沒有變），再選「Re-run all jobs」重新建置並產生 artifact。更新成功但 `release` 失敗（正式函式已換成新映像、但沒有 tag）時，stack 已經是更新後的狀態，不需要上面的確認，在 GitHub 的 run 頁面選「Re-run failed jobs」即可補完：變更集為空，只會補上 tag 與 Release。平台線（Platform CD）沒有映像，不受這個限制。
 - 同一個版號、不同 commit 的部署（例如第一次部署失敗、修正後沒有 bump 版號）會推送新標籤與新映像，不會沿用修正前的映像。
 - **photo-resources 模板或它的正式參數檔的變更和程式變更一樣，要 bump 後端版號才會部署**；`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 由 Backend Go CD 部署（要 bump `apps/backend-go/VERSION`），API Gateway 的模板與它的正式參數檔由 Platform CD 部署（要 bump `infra/platform/VERSION`；測試參數檔由 Deploy Test 與本機部署使用），它們的變更都不觸發 Backend CD，也不部署 Python 的正式 stack。沒有 bump 時 Backend CD 不會失敗，而是略過並輸出 notice，逐一註明三個路徑（`apps/backend`、`infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json`）自 `backend-v<version>` tag 以來有沒有變更；看到某個路徑「有 N 個 commit 的變更」，代表它的變更還沒部署，要 bump 版號才會套用。只改測試環境參數檔或 photo-resources 模板一致性檢查（`infra/contract/shared/**` 與根套件 `infra/contract/*.go`、`go.mod`、`go.sum`）的合併，也會觸發 Backend CI 與 Backend CD，CD 只是略過（`infra/contract` 的其他子套件，例如 `platform`、`workflows`、`account`、`aiparser`，不觸發 Backend CI）；測試環境參數檔不列在 notice 裡，因為 Backend CD 不部署它們（要經 Deploy Test 或本機部署才會套用到測試環境）。
 - **版號不是 `main` 目前宣告的版號時失敗**（這個比對只在 `backend-v<version>` tag 不存在、要部署時進行；tag 已存在就略過，不比對）：例如先後合併 `1.6.2` 與 `1.6.3` 兩個 commit，若 `1.6.3` 的 Backend CI 先跑完並完成部署，`1.6.2` 的 run 之後才輪到時會在版號檢查失敗，不會把正式環境換回 `1.6.2`。這時什麼都不用做；`1.6.2` 的變更已包含在 `1.6.3` 的 commit 裡，但不會有 `backend-v1.6.2` 的 tag 與 Release。
@@ -379,7 +379,7 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 
 - **版號已發布時略過，不是失敗**：Backend Go CI 的觸發路徑涵蓋 Go 程式、AI 解析器模板、正式參數檔，以及 `infra/photo-resources.yaml` 與 `infra/platform/api-gateway.yaml`（Go 的一致性測試會讀取它們），只改它們卻沒有 bump `apps/backend-go/VERSION` 的合併也會讓 Backend Go CD 跑起來。這時它不建置、不推送映像、不更新 stack，只在 log 輸出 notice，逐一註明自上一個 `backend-go-v*` tag 以來，Go 程式（`apps/backend-go`）、AI 解析器模板（`infra/ai-parser.yaml`）與正式參數檔（`infra/params/prod-ai-parser.json`）各自有沒有變更，每個路徑一行，讀 notice 就分得出是哪個路徑有變更。**看到某個路徑「有 N 個 commit 的變更」的 notice，代表那個路徑的程式、模板或正式參數檔改了但還沒部署，要 bump `apps/backend-go/VERSION` 才會套用**；三個路徑都沒有變更就是單純的略過。（Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 的版號，所以沒有 bump 版號的 commit 不會因為 `main` 剛好有人 bump 了版號而失敗，仍然輸出略過的 notice；tag 不存在才是要部署，這時版號必須等於 `main` 宣告的版號，不相等時失敗。）
 - **更新 `prod-ai-parser` 時沿用 Anthropic secret 的 ARN**：參數檔只有 `Environment`，`deploy` 只補上 `GoImageUri`（`<repository>@<digest>`），`AnthropicSecretArn` 不傳，沿用 stack 上的現值（依據見「受保護值」）。`prod-ai-parser` 不存在時 Backend Go CD 無法建立它（缺少 `AnthropicSecretArn`），要先依「首次建立 `prod-ai-parser`」在本機建立。
-- **更新失敗不發版**：CloudFormation 更新開始後失敗會自動回滾，Backend Go CD 失敗，不建立 `backend-go-v<version>` tag 與 Release。重試或提交修正之前，先依「Backend CD」的「失敗時」確認 stack 狀態（stack 名稱換成 `prod-ai-parser`，判讀與 `continue-update-rollback` 的做法都相同）。「Re-run failed jobs」可以重試：同一個 commit 的映像標籤已在 ECR，沿用它的 digest。
+- **更新失敗不發版**：CloudFormation 更新開始後失敗會自動回滾，Backend Go CD 失敗，不建立 `backend-go-v<version>` tag 與 Release。重試或提交修正之前，先依「Backend CD」的「失敗時」確認 stack 狀態（stack 名稱換成 `prod-ai-parser`，判讀與 `continue-update-rollback` 的做法都相同）。「Re-run failed jobs」可以重試：同一個 commit 的映像標籤已在 ECR，沿用它的 digest（距離 `build` 完成超過 1 天時映像 artifact 已過期，改用「Re-run all jobs」，見「Backend CD」的「失敗時」）。
 - **只更新 `prod-ai-parser`**：Go 映像更新不改函式 ARN，不牽動 `prod-photo-resources` 與 `prod-api-gateway`；反過來，Python 發版與平台發版也不會重新部署 Go。
 - **要部署（tag 不存在）時，版號必須是 `main` 目前宣告的版號**，處理方式與 Backend CD 相同（較舊版號的 run 失敗不是問題；較新版號的 run 被取消時要重跑它）；tag 已存在而略過時不比對。
 
@@ -428,7 +428,7 @@ Backend CD（Python）、Backend Go CD 與 Platform CD 各自獨立、可能同�
 - 三條線各自序列化、互不等待，所以函式的 stack 與 API Gateway 的 stack 可以同時更新：換映像不改變函式 ARN；export 名稱由兩邊各自的測試與 `platform` 的對照測試固定；新增 export 時順序錯了，CloudFormation 會直接失敗，不會改到現有資源。
 - S3 任務文件的格式改版時，先發讀取的一方（讓它同時看得懂新舊格式），再發寫入的一方。
 - 做法：把變更拆成兩個 PR，先合併提供方、確認它的 CD 成功（tag 與 Release 已建立），再合併匯入方；只有「順序錯了也不會出事」的變更，才可以在同一個 PR 同時 bump 兩邊的版號。
-- 已經因順序失敗時：更新已開始的 stack 會自動回滾；先依「Backend CD」的「失敗時」確認 stack 狀態可以再更新（見那裡的判讀；回滾也失敗時照那裡的步驟處理），等提供方部署完成後，再在失敗的 run 選「Re-run failed jobs」。
+- 已經因順序失敗時：更新已開始的 stack 會自動回滾；先依「Backend CD」的「失敗時」確認 stack 狀態可以再更新（見那裡的判讀；回滾也失敗時照那裡的步驟處理），等提供方部署完成後，再在失敗的 run 選「Re-run failed jobs」（失敗的是 Backend CD 或 Backend Go CD，而且距離 `build` 完成超過 1 天時，改用「Re-run all jobs」，見「Backend CD」的「失敗時」）。
 - 目前只以這條規則處理，沒有自動化；出現一次因順序造成的失敗（或正式路由因順序錯誤而出錯）之後，再考慮自動化。
 
 ### Deploy Test：手動觸發的測試環境部署
@@ -1096,7 +1096,7 @@ rm -rf "$WORK_DIR"
 之後：
 
 1. 做漂移偵測與正式 API 的提交、狀態查詢確認功能恢復（見「驗證與漂移偵測」）。
-2. **仍要用 revert 加 bump `infra/platform/VERSION` 讓 `main` 跟上**（版號要比最新的 `platform-v*` tag 更新，做法見「標準回復」），否則下次 Platform CD 會再把有問題的版本部署回去。
+2. **仍要用 revert 加 bump `infra/platform/VERSION` 讓 `main` 跟上**（版號要比最新的 `platform-v*` tag 更新，做法見「標準回復」），否則下次 Platform CD 會再把有問題的版本部署回去（第一版 `platform-v1.0.0` 例外，見下面的限制）。
 3. 立刻停用 `naver-prod-deployer` 的 access key。
 
 限制：`platform-v1.0.0` 是第一個平台版本，它之前沒有更早的 `platform-v*` tag 可退回。這時要退回，只能取 `backend-v2.0.2`（API Gateway 改由平台發版線部署之前，由 Backend CD 部署的版本）的模板，它在搬移之前的路徑（見下面的指令），參數檔的路徑沒有變。把上面的兩個 `git show` 換成下面兩行，其餘步驟相同：
@@ -1104,6 +1104,14 @@ rm -rf "$WORK_DIR"
 ```bash
 git show backend-v2.0.2:infra/api-gateway.yaml > "$WORK_DIR/api-gateway.yaml"
 git show backend-v2.0.2:infra/params/prod-api-gateway.json > "$WORK_DIR/prod-api-gateway.json"
+```
+
+第一版時讓 `main` 跟上的做法不同：**不要整筆 revert 首次發版的 commit**，那個 commit 同時新增了 `infra/platform/VERSION`、Platform CI 與 Platform CD，revert 會連它們一起移除，之後的修正就不會由 Platform CD 部署。改成開一個 PR：保留平台的 workflow 與新路徑，只把舊模板的內容放回新路徑，確認正式參數檔仍是要用的值，再把 `infra/platform/VERSION` 調升成還沒有 tag 的新版號（例如 `1.0.1`），合併後由 Platform CI 觸發 Platform CD 部署。以下指令在這個 PR 分支上執行，第一行會把 `infra/platform/api-gateway.yaml` 整個換成舊版模板：
+
+```bash
+git show backend-v2.0.2:infra/api-gateway.yaml > infra/platform/api-gateway.yaml
+git diff backend-v2.0.2 -- infra/params/prod-api-gateway.json   # 確認正式參數檔，沒有差異或差異是要保留的
+echo 1.0.1 > infra/platform/VERSION                             # 版號要比最新的 platform-v* tag 更新
 ```
 
 ### AI 費用的緊急關閉

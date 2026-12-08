@@ -266,6 +266,21 @@ PR #78 的 AI 審查跑了十輪，每輪 4–8 項建議修正，沒有收斂�
 - 看守再加強、測試覆蓋補強、訊息細節等，記進「後續事項」的看守補強清單，不在本 PR 逐輪修正；之後的 AI 審查提出這類項目時，同樣直接記進清單，在討論串回覆移到後續後 resolve。
 - 5.1 的完成條件不變（四個 CI 通過、PR AI Review 沒有擋合併的問題），「擋合併的問題」以這個門檻判斷：AI 審查只剩看守補強這類項目時，由使用者決定是否結束審查循環並勾選 5.1。
 
+### PR #78 第十一次 AI 審查的修正
+
+PR #78 第十一次推送（commit `c279dce`）的四個 CI 與 PR AI Review 都是 success，確認上一輪 2 項已修正，另提出 6 項建議修正；上一輪第 8 項（回復步驟的 profile）只改了狀態查詢，`continue-update-rollback` 的行內範例仍沒有 profile。依決策「PR #78 的合併門檻」分類，使用者決定修 A、B 並補完第 8 項，C–F 列進後續事項。
+
+- 範圍內（會影響維運）：
+  - A：映像 artifact 只保留 1 天（`deploy-component.yml` 的 `retention-days: 1`）。Python 或 Go 的 `deploy` 失敗後，若距離 build 超過 1 天才重試，「Re-run failed jobs」不會重跑已成功的 build，deploy 會在下載映像時失敗；`infra/README.md` 的重試說明改成：沒超過 1 天可用「Re-run failed jobs」，超過 1 天（或下載映像失敗）時確認這個候選版本仍要部署後選「Re-run all jobs」重新產生 artifact；只有 `release` 失敗時重跑失敗的 job 即可；平台線沒有映像，不受影響。
+  - B：第一個平台版本 `platform-v1.0.0` 出問題時，不能整筆 revert 首次發版的 commit（會連 `infra/platform/VERSION`、Platform CI 與 Platform CD 一起移除，之後的修正不會由 Platform CD 部署）；`infra/README.md`「平台的緊急回復」的第一版限制補上讓 `main` 跟上的做法：保留平台的 workflow 與新路徑，把 `backend-v2.0.2` 的 API Gateway 模板內容放回 `infra/platform/api-gateway.yaml`，確認正式參數檔後調升 `infra/platform/VERSION`，由 Platform CI／CD 部署。
+  - 第 8 項補完：Migration Plan 第 5 步的 `continue-update-rollback` 行內範例寫出 `--profile`、`--region`、`--stack-name` 與正式執行角色。
+- 範圍外（列進後續事項的 CI 看守補強清單，討論串回覆移到後續後 resolve）：
+  - C：必要步驟生效的 `shell`（與第十次第 4 項相同）。
+  - D：Platform CD 的 `workflow_run` 依名稱選取來源，只檢查兩份後端 CI 不叫 `Platform CI`，沒有掃描全部 workflow。
+  - E：平台拒絕映像輸入的看守訊息會印出誤填的 `ecr_repository` 值（可能含帳號 ID）。
+  - F：讀版號的 sed 在「真正的版號寫成單引號、`[project]` 裡的多行字串又有一行雙引號的 `version = "…"`」時會讀出錯誤的版號並通過格式檢查；第十次決策寫的「會明確失敗、不會讀錯版號」沒有涵蓋這種寫法，在此更正。`uv version --bump` 一律寫雙引號、`apps/backend/pyproject.toml` 沒有多行字串，要刻意這樣寫才會發生，列為已知限制。
+- 審查循環的停止條件（使用者決定）：這輪推送後四個 CI 通過，而且下一輪 AI 審查沒有部署或維運面的問題時，把其餘項目記進後續清單、回覆討論串後直接勾選 5.1，不再逐項詢問。
+
 ## Implementation Contract
 
 **行為（合併後）**
@@ -402,7 +417,7 @@ PR #78 的 AI 審查跑了十輪，每輪 4–8 項建議修正，沒有收斂�
 3. （可選，由使用者以有權限的 profile 執行）合併前對 `prod-api-gateway` 做一次漂移偵測（`aws cloudformation detect-stack-drift` 後以 `describe-stack-resource-drifts` 查看），當作交接的基準：空的變更集只證明模板沒變，不證明 stack 之外沒有人改過。
 4. 合併：Platform CI 通過後 Platform CD 第一次執行，部署 `prod-api-gateway`（預期沒有變更）並建立 `platform-v1.0.0`；Backend CD、Backend Go CD 略過。
 5. 回復方式：
-   - Platform CD 的部署失敗：CloudFormation 會自動回滾，但失敗不保證 stack 已經回到原狀，重試或提交修正之前先以第 2 步核對過的同一個正式 profile 與區域確認 stack 狀態（`aws cloudformation describe-stacks --profile naver-prod-deployer --region ap-northeast-1 --stack-name prod-api-gateway --query 'Stacks[0].StackStatus'`；下面的 `describe-stack-events` 與 `continue-update-rollback` 也都加上同樣的 `--profile` 與 `--region`）：失敗發生在更新開始之前（例如取得憑證或建立變更集時）stack 會維持原本的穩定狀態（建立或匯入後沒更新過的 stack 是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`，更新過的是 `UPDATE_COMPLETE`），更新開始後失敗則會回滾到 `UPDATE_ROLLBACK_COMPLETE`；`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗，不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS` 要等回滾結束；`UPDATE_ROLLBACK_FAILED` 要先以 `describe-stack-events` 找出回滾失敗的原因、排除後執行 `aws cloudformation continue-update-rollback`，回到 `UPDATE_ROLLBACK_COMPLETE` 並確認正式 API 可用之後，才依失敗原因重跑或提交修正。暫時性的失敗在原本的 run 選「Re-run failed jobs」（重跑使用原本的 commit 與 workflow 檔）。需要新 commit 的修正：修正若動到 Platform CI 的觸發路徑（例如模板或正式參數檔），合併後就會重新觸發，版號仍是 `1.0.0`、tag 不存在就會再部署；若只動到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`），合併不會觸發 Platform CI，要在同一個 PR bump `infra/platform/VERSION`（例如改成 `1.0.1`），合併後由新的 Platform CI 觸發 Platform CD 部署修正後的 commit。
+   - Platform CD 的部署失敗：CloudFormation 會自動回滾，但失敗不保證 stack 已經回到原狀，重試或提交修正之前先以第 2 步核對過的同一個正式 profile 與區域確認 stack 狀態（`aws cloudformation describe-stacks --profile naver-prod-deployer --region ap-northeast-1 --stack-name prod-api-gateway --query 'Stacks[0].StackStatus'`；下面的 `describe-stack-events` 與 `continue-update-rollback` 也都加上同樣的 `--profile` 與 `--region`）：失敗發生在更新開始之前（例如取得憑證或建立變更集時）stack 會維持原本的穩定狀態（建立或匯入後沒更新過的 stack 是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`，更新過的是 `UPDATE_COMPLETE`），更新開始後失敗則會回滾到 `UPDATE_ROLLBACK_COMPLETE`；`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗，不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS` 要等回滾結束；`UPDATE_ROLLBACK_FAILED` 要先以 `describe-stack-events` 找出回滾失敗的原因、排除後執行 `aws cloudformation continue-update-rollback --profile naver-prod-deployer --region ap-northeast-1 --stack-name prod-api-gateway --role-arn arn:aws:iam::<帳號 ID>:role/naver-cfn-exec-prod`，回到 `UPDATE_ROLLBACK_COMPLETE` 並確認正式 API 可用之後，才依失敗原因重跑或提交修正。暫時性的失敗在原本的 run 選「Re-run failed jobs」（重跑使用原本的 commit 與 workflow 檔）。需要新 commit 的修正：修正若動到 Platform CI 的觸發路徑（例如模板或正式參數檔），合併後就會重新觸發，版號仍是 `1.0.0`、tag 不存在就會再部署；若只動到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`），合併不會觸發 Platform CI，要在同一個 PR bump `infra/platform/VERSION`（例如改成 `1.0.1`），合併後由新的 Platform CI 觸發 Platform CD 部署修正後的 commit。
    - 要退回由 Backend CD 部署 API Gateway：revert 這個 PR，並由使用者一併刪除 `platform-v1.0.0` 的 tag 與 Release（否則日後重新合併時 Platform CD 會因 tag 已存在而略過，第一次接手部署的驗收不會發生，tag 也指向被 revert 的 commit）；不刪的話，重新合併時把版號改成 `1.0.1`。revert 後模板回到 `infra/api-gateway.yaml`，內容、stack 名稱與參數檔都沒有變。
    - revert 只在還沒有後續平台發版時適用：之後再 revert，API Gateway 會交回 Backend CD，但 Python 的版號已經發布，Backend CD 只會略過，不會部署。那時改以平台線往前修正，或依 `infra/README.md` 的平台緊急回復處理。
 
@@ -423,3 +438,7 @@ PR #78 的 AI 審查跑了十輪，每輪 4–8 項建議修正，沒有收斂�
   - CI 必要檢查 job 的 checkout 只測觸發的 commit：不能指定 `repository`，`ref` 只能不寫或寫成事件本身的 commit；不小心寫成 `ref: main` 時 CI 測到的可能是另一個 commit（第十次第 6 項）。
   - 必要步驟生效的 `shell`（第十次第 4 項，目前記為已知限制）：要刻意寫成 `bash -n {0}` 這類設定才會發生；若要處理，比照工作目錄依步驟、job、workflow 的順序檢查生效的 shell。
 - 公開入口的 spec 文字：主 spec `infrastructure-environments` 的公開入口情境只寫「沒有以 `ANY ` 開頭的路由」，任務 2.14 讓實作另外擋下 `$default` 路由（比 spec 嚴格，不違反 spec）；下次修改這個 spec 時把 `$default` 寫進去。
+- CI 看守補強清單（續，第十一次 AI 審查）：
+  - Platform CD 的觸發來源只靠 workflow 名稱：掃描 `.github/workflows` 全部 workflow，確認只有 `platform-ci.yml` 叫 `Platform CI`（第十一次 D）。
+  - 平台拒絕映像輸入的看守訊息只回報多出的輸入名稱，不印出值（第十一次 E）。
+  - 讀版號的已知限制（第十一次 F）：若要處理，在不持有部署憑證的 build 或 Backend CI 比對 `tomllib` 解析的 `project.version` 與 sed 讀到的值，不一致就失敗。
