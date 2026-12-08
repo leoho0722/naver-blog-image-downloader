@@ -58,6 +58,7 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 |------------|-------------------------------|-------------------------|----------------------|
 | backend    | `apps/backend/pyproject.toml` | `backend-v<version>`    | Skip（notice）         |
 | backend-go | `apps/backend-go/VERSION`     | `backend-go-v<version>` | Skip（notice）         |
+| platform   | `infra/platform/VERSION`      | `platform-v<version>`   | Skip（notice）         |
 | web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice）         |
 
 `<version>` 為 semver 三段。CD workflow 會依此產生對應 tag 與 GitHub Release。

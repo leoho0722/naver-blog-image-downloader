@@ -1,9 +1,19 @@
-name: Deploy Backend Component
+name: Deploy Component
 
-# 後端元件（Python、Go）共用的正式部署流程：建置映像、推送到正式 ECR、以 CloudFormation 依序更新正式 stack，
-# 全部成功後在已部署的 commit 上建立 tag 與 Release。
+# 三條發版線（Python 後端、Go 後端、平台）共用的正式部署流程：建置映像、推送到正式 ECR、以 CloudFormation 依序更新正式 stack，
+# 全部成功後在已部署的 commit 上建立 tag 與 Release。映像是選填的，沒有映像的發版線（例如平台）不建置也不推送映像。
+# stacks 輸入的模板只能放在 infra/ 根目錄或 infra/platform/（白名單，新增發版線的模板目錄時要明確改這個格式與它的看守測試），格式細節見 stacks 輸入的說明。
 #
-# 這個 workflow 只能被別的 workflow 以 workflow_call 呼叫（目前是 Backend CD 與 Backend Go CD），自己不會被任何事件觸發。
+# 有沒有映像由三個輸入決定：dockerfile_path、build_context、ecr_repository。
+# - 三個都填：有映像（Backend CD、Backend Go CD）。建置、存檔、上傳映像，部署時下載、載入、推送映像，再更新 stack。
+# - 三個都不填（空字串）：沒有映像（例如只更新 CloudFormation 模板的發版線）。不建置、不存檔、不上傳、不下載、不載入、不推送任何映像，
+#   也不登入 ECR；版號與 tag 的檢查、確認 commit 在 main、帳號 ID 檢查、OIDC、依序更新 stack 與發版都和有映像時一樣。
+# - 只填一部分：設定錯誤，build job 的輸入驗證在建置之前就失敗，不猜測呼叫端的意思。
+# 「有沒有映像」的判斷是 inputs.ecr_repository 是否為空字串，build 與 deploy 兩個 job 用同一個條件：
+# 驗證步驟已確認三個映像輸入「都填或都不填」，所以 ecr_repository 有填就代表有映像，不需要另外在 job 之間傳遞狀態，
+# 兩個 job 也不可能對「有沒有映像」做出不同的判斷。
+#
+# 這個 workflow 只能被別的 workflow 以 workflow_call 呼叫（目前是 Backend CD、Backend Go CD 與 Platform CD，其中 Platform CD 沒有映像），自己不會被任何事件觸發。
 # 以 `uses: ./.github/workflows/…` 呼叫時，被呼叫的 workflow 來自呼叫端的 commit；
 # 呼叫端以 workflow_run 觸發時，那個 commit 是 main 的最新 commit，所以這裡的部署步驟一律來自 main，
 # 不是被部署的那個 commit（這也是選擇 reusable workflow 而不是本地 composite action 的原因：
@@ -31,9 +41,9 @@ name: Deploy Backend Component
 #   所以區域不依賴 vars，由呼叫端明確傳入。
 #
 # 拆成三個 job，權限逐層縮小：
-# - build：只讀取 repo 內容、建置映像，沒有任何 AWS 權限。映像裡的套件安裝都在 Docker 建置容器內執行。
-# - deploy：唯一能申請 OIDC token 的 job（environment: production）。只載入 build 建好的映像、推送到正式 ECR、依序更新正式 stack，
-#   不安裝任何套件，也不執行該 commit 裡的腳本（checkout 只為了取得模板與參數檔）。
+# - build：只讀取 repo 內容、建置映像（沒有映像時不建置），沒有任何 AWS 權限。映像裡的套件安裝都在 Docker 建置容器內執行。
+# - deploy：唯一能申請 OIDC token 的 job（environment: production）。有映像時只載入 build 建好的映像、推送到正式 ECR，
+#   再依序更新正式 stack（沒有映像時直接更新 stack），不安裝任何套件，也不執行該 commit 裡的腳本（checkout 只為了取得模板與參數檔）。
 # - release：只有 contents: write，只負責在已部署的 commit 上建立 tag 與 Release。
 #
 # 三個 job 都要求：Backend CI 之類的觸發端成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main；
@@ -65,20 +75,26 @@ on:
         description: "tag 的前綴，tag 是前綴加版號，例如 backend-v"
         required: true
         type: string
+      # 以下三個是映像相關的輸入，選填，三個都填（有映像）或三個都不填（沒有映像，預設值是空字串），
+      # 只填一部分會在 build job 的輸入驗證失敗（見檔頭的說明）
       # Dockerfile 的路徑，以 repo 根目錄起算
       dockerfile_path:
-        description: "Dockerfile 的路徑，以 repo 根目錄起算"
-        required: true
+        description: "選填，三個映像輸入（dockerfile_path、build_context、ecr_repository）都填或都不填。Dockerfile 的路徑，以 repo 根目錄起算"
+        required: false
+        default: ""
         type: string
       # docker build 的建置目錄，以 repo 根目錄起算
       build_context:
-        description: "docker build 的建置目錄，以 repo 根目錄起算"
-        required: true
+        description: "選填，三個映像輸入都填或都不填。docker build 的建置目錄，以 repo 根目錄起算"
+        required: false
+        default: ""
         type: string
-      # 正式 ECR repository 的名稱（由 account-bootstrap stack 管理），也是本機映像的名稱
+      # 正式 ECR repository 的名稱（由 account-bootstrap stack 管理），也是本機映像的名稱；
+      # 它是否為空字串，同時決定 build 與 deploy 兩個 job 有沒有映像相關的步驟
       ecr_repository:
-        description: "正式 ECR repository 的名稱"
-        required: true
+        description: "選填，三個映像輸入都填或都不填。正式 ECR repository 的名稱"
+        required: false
+        default: ""
         type: string
       # AWS 區域，例如 ap-northeast-1；不是機密，由呼叫端明確傳入（原因見上方說明）
       aws_region:
@@ -87,13 +103,18 @@ on:
         type: string
       # 依序更新的正式 stack 清單，每行一個 stack，欄位以 | 分隔：
       #   <stack 名稱>|<模板>|<參數檔>|<映像參數名稱>
-      # - stack 名稱必須以 prod- 開頭，模板在 infra/ 底下，參數檔是 infra/params/prod- 開頭的 .json。
+      # - stack 名稱必須以 prod- 開頭。模板只能放在 infra/ 根目錄（例如 infra/photo-resources.yaml）或 infra/platform/（例如 infra/platform/api-gateway.yaml），
+      #   這是白名單：其他子目錄（例如 infra/params/、infra/contract/）、兩層以上的路徑、含 .. 的路徑都不接受。
+      #   新增發版線的模板目錄時，要明確改這個格式與 infra/contract/workflows 的看守測試。
+      #   參數檔是 infra/params/prod- 開頭的 .json。
       # - 映像參數名稱是模板接收映像位置的參數；映像以 digest 指定，補進該 stack 參數檔的複本後才傳給 CloudFormation。
       #   不接收映像的 stack 把這個欄位留空，行尾仍要保留最後一個 |。
-      # - 清單的順序就是更新順序（被匯入的 stack 要先更新）；空白行略過；至少要有一個 stack 接收映像。
+      # - 清單的順序就是更新順序（被匯入的 stack 要先更新）；空白行略過。
+      # - 有映像時至少要有一個 stack 接收映像，否則建好的映像不會被部署；
+      #   沒有映像時不能有任何 stack 接收映像，因為沒有映像位置可以傳給它。
       # 每一行的格式在 build job 以正規表示式嚴格驗證，格式不符就在建置之前失敗。
       stacks:
-        description: "依序更新的 stack 清單，每行一個，格式是 stack 名稱|模板|參數檔|映像參數名稱"
+        description: "依序更新的 stack 清單，每行一個，格式是 stack 名稱|模板|參數檔|映像參數名稱；模板只能在 infra/ 根目錄或 infra/platform/（白名單）"
         required: true
         type: string
       # Release Notes 涵蓋的路徑，每行一個，以 repo 根目錄起算；
@@ -104,7 +125,8 @@ on:
         type: string
       # 版號對應的 tag 已經存在時的處理：
       # - fail：失敗，不建置、不部署（要求先 bump 版號）
-      # - skip：略過建置、部署與發版，workflow 仍算成功，並輸出 notice
+      # - skip：略過建置、部署與發版，workflow 仍算成功，並輸出 notice；
+      #   main 宣告的版號還沒有 tag（或讀不到）時，另外輸出 warning（見 build job 的 Warn if main's version is unreleased 步驟）
       on_tag_exists:
         description: "版號對應的 tag 已存在時要失敗還是略過，只能是 fail 或 skip"
         required: true
@@ -147,11 +169,11 @@ on:
 permissions: {}
 
 env:
-  # 本機映像的名稱，同時是正式 ECR repository 的名稱
+  # 本機映像的名稱，同時是正式 ECR repository 的名稱；沒有映像時是空字串
   IMAGE_NAME: ${{ inputs.ecr_repository }}
   # Lambda 函式的架構：Python 與 Go 的函式都是 x86_64
   IMAGE_ARCH: linux/amd64
-  # Dockerfile 與建置目錄，兩者都由呼叫端傳入
+  # Dockerfile 與建置目錄，兩者都由呼叫端傳入；沒有映像時都是空字串
   DOCKERFILE_PATH: ${{ inputs.dockerfile_path }}
   BUILD_CONTEXT: ${{ inputs.build_context }}
 
@@ -203,7 +225,7 @@ jobs:
       # 三個 job 的輸入都來自同一次呼叫，在這裡驗證通過，後面的 job 就不必重複驗證（deploy 另外檢查 secret，那是這裡看不到的）。
       - name: Validate inputs
         env:
-          # 以下是呼叫端傳入的輸入；Dockerfile、建置目錄與 repository 名稱已在 workflow 層級的 env
+          # 以下是呼叫端傳入的輸入；Dockerfile、建置目錄與 repository 名稱（三個映像輸入，可能是空字串）已在 workflow 層級的 env
           COMPONENT_NAME: ${{ inputs.component_name }}
           VERSION_FILE: ${{ inputs.version_file }}
           VERSION_FORMAT: ${{ inputs.version_format }}
@@ -257,28 +279,51 @@ jobs:
           require_path version_file "$VERSION_FILE"
           require_match version_format "$VERSION_FORMAT" '^(pyproject|plain-text)$'
           require_match tag_prefix "$TAG_PREFIX" '^[a-z][a-z0-9-]*-v$'
-          require_path dockerfile_path "$DOCKERFILE_PATH"
-          require_path build_context "$BUILD_CONTEXT"
-          require_match ecr_repository "$IMAGE_NAME" '^[a-z0-9][a-z0-9_-]*$'
           require_match aws_region "$REGION" '^[a-z]{2}(-[a-z]+)+-[0-9]+$'
           require_match on_tag_exists "$ON_TAG_EXISTS" '^(fail|skip)$'
           require_path_lines release_notes_paths "$RELEASE_NOTES_PATHS" yes
           require_path_lines skip_notice_paths "$SKIP_NOTICE_PATHS" no
 
-          # 這幾個檔案要存在於這次部署的 commit：缺少時現在就失敗，不要等建好映像、甚至推送之後才發現
+          # 三個映像輸入（Dockerfile、建置目錄、ECR repository 名稱）要嘛都填（有映像），要嘛都不填（沒有映像）。
+          # 「沒填」只指完全空的字串；只有空白也算「有填」，會在下面的格式檢查被擋下。
+          # 只填一部分是設定錯誤：不猜測呼叫端要不要映像，直接在建置之前失敗。
+          IMAGE_INPUT_COUNT=0
+          for IMAGE_INPUT in "$DOCKERFILE_PATH" "$BUILD_CONTEXT" "$IMAGE_NAME"; do
+            if [ -n "$IMAGE_INPUT" ]; then
+              IMAGE_INPUT_COUNT=$((IMAGE_INPUT_COUNT + 1))
+            fi
+          done
+          if [ "$IMAGE_INPUT_COUNT" -ne 0 ] && [ "$IMAGE_INPUT_COUNT" -ne 3 ]; then
+            fail_input "輸入 dockerfile_path、build_context、ecr_repository 必須三個都填或三個都不填，目前只填了 ${IMAGE_INPUT_COUNT} 個"
+          fi
+
+          # 有映像：三個輸入的格式與檔案存在檢查，缺少時現在就失敗，不要等建好映像、甚至推送之後才發現。
+          # 沒有映像時不檢查這些（它們都是空字串，沒有東西可以檢查）。
+          if [ "$IMAGE_INPUT_COUNT" -eq 3 ]; then
+            require_path dockerfile_path "$DOCKERFILE_PATH"
+            require_path build_context "$BUILD_CONTEXT"
+            require_match ecr_repository "$IMAGE_NAME" '^[a-z0-9][a-z0-9_-]*$'
+            if [ ! -f "$DOCKERFILE_PATH" ]; then
+              fail_input "Dockerfile ${DOCKERFILE_PATH} 在這次部署的 commit 裡不存在"
+            fi
+            if [ ! -d "$BUILD_CONTEXT" ]; then
+              fail_input "建置目錄 ${BUILD_CONTEXT} 在這次部署的 commit 裡不存在"
+            fi
+          fi
+
+          # 版號檔要存在於這次部署的 commit：缺少時現在就失敗
           if [ ! -f "$VERSION_FILE" ]; then
             fail_input "版號檔 ${VERSION_FILE} 在這次部署的 commit 裡不存在"
           fi
-          if [ ! -f "$DOCKERFILE_PATH" ]; then
-            fail_input "Dockerfile ${DOCKERFILE_PATH} 在這次部署的 commit 裡不存在"
-          fi
-          if [ ! -d "$BUILD_CONTEXT" ]; then
-            fail_input "建置目錄 ${BUILD_CONTEXT} 在這次部署的 commit 裡不存在"
-          fi
 
           # stack 清單每一行的格式：<stack 名稱>|<模板>|<參數檔>|<映像參數名稱，沒有就留空>
-          # stack 必須是 prod- 開頭的正式 stack，參數檔必須是正式環境的參數檔（infra/params/prod-*.json）
-          STACK_PATTERN='^(prod-[a-z0-9-]+)[|](infra/[A-Za-z0-9._-]+\.yaml)[|](infra/params/prod-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$'
+          # stack 必須是 prod- 開頭的正式 stack，參數檔必須是正式環境的參數檔（infra/params/prod-*.json）；
+          # 模板只能放在 infra/ 根目錄（infra/<檔名>.yaml）或 infra/platform/（infra/platform/<檔名>.yaml），這是白名單：
+          # 其他子目錄（例如 infra/params/、infra/contract/）、兩層以上的路徑、含 .. 的路徑都不符合。
+          # 新增發版線的模板目錄時，要明確改這個格式與 infra/contract/workflows 的看守測試。
+          # bash 的正規表示式每個括號都是一組，BASH_REMATCH 的編號依左括號出現的順序：
+          # 1 是 stack 名稱，2 是模板（整段），3 是模板裡的 platform/（不是 platform/ 時是空的，用不到），4 是參數檔，5 是映像參數名稱。
+          STACK_PATTERN='^(prod-[a-z0-9-]+)[|](infra/(platform/)?[A-Za-z0-9._-]+\.yaml)[|](infra/params/prod-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$'
           STACK_COUNT=0
           IMAGE_STACK_COUNT=0
           SEEN_STACKS=" "
@@ -291,8 +336,8 @@ jobs:
             fi
             STACK_NAME="${BASH_REMATCH[1]}"
             TEMPLATE_FILE="${BASH_REMATCH[2]}"
-            PARAMETER_FILE="${BASH_REMATCH[3]}"
-            IMAGE_PARAMETER="${BASH_REMATCH[4]:-}"
+            PARAMETER_FILE="${BASH_REMATCH[4]}"
+            IMAGE_PARAMETER="${BASH_REMATCH[5]:-}"
             if [[ "$SEEN_STACKS" == *" ${STACK_NAME} "* ]]; then
               fail_input "輸入 stacks 的 stack ${STACK_NAME} 重複出現"
             fi
@@ -311,11 +356,19 @@ jobs:
           if [ "$STACK_COUNT" -eq 0 ]; then
             fail_input "輸入 stacks 至少要有一個 stack"
           fi
-          if [ "$IMAGE_STACK_COUNT" -eq 0 ]; then
-            fail_input "輸入 stacks 至少要有一個 stack 接收映像參數，否則建好的映像不會被部署"
+          # 有映像時至少要有一個 stack 接收映像，沒有映像時不能有任何 stack 接收映像：
+          # 兩者對不上都是設定錯誤，在建置之前就失敗，不推送、不部署
+          if [ "$IMAGE_INPUT_COUNT" -eq 3 ] && [ "$IMAGE_STACK_COUNT" -eq 0 ]; then
+            fail_input "有映像時，輸入 stacks 至少要有一個 stack 接收映像參數，否則建好的映像不會被部署"
+          fi
+          if [ "$IMAGE_INPUT_COUNT" -eq 0 ] && [ "$IMAGE_STACK_COUNT" -gt 0 ]; then
+            fail_input "沒有映像時，輸入 stacks 不能有 stack 接收映像參數，目前有 ${IMAGE_STACK_COUNT} 個；沒有映像就沒有映像位置可以傳給它"
           fi
 
           echo "輸入檢查通過：${STACK_COUNT} 個 stack"
+          if [ "$IMAGE_INPUT_COUNT" -eq 0 ]; then
+            echo "這條發版線沒有映像（dockerfile_path、build_context、ecr_repository 都沒有填）：不建置、不推送映像，只更新 stack"
+          fi
 
       - name: Extract version and check release tag
         id: version
@@ -329,13 +382,18 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 從標準輸入讀出版號：pyproject 以 Python 的 tomllib 解析 [project] 的 version（ubuntu-latest 內建 Python 3.11+），
-          # plain-text 是純文字檔，第一行就是版號。
+          # 從標準輸入讀出版號：pyproject 只讀 [project] 區段裡雙引號的 version，plain-text 是純文字檔，第一行就是版號。
+          # 讀版號的函式 read_version 共有三份：這個步驟、略過時輸出 warning 的步驟，以及 deploy job 的 Verify version is still declared on main。
+          # GitHub Actions 的步驟之間不能共用 shell 函式，所以各留一份，三份必須逐字相同，由 infra/contract/workflows 的看守測試確認。
+          # 三份都以 sed 讀取，不執行任何語言環境（deploy job 持有 AWS 憑證，不能執行語言環境）：
+          # 若這裡改用能讀單引號版號的 Python 解析，那種版號檔會在這個步驟通過、建好映像之後才在 deploy job 失敗；
+          # 統一以 sed 讀，讀不到版號的錯誤在建置映像之前就會出現。
           # 讀第一行用 sed 而不是 head：head 讀完第一行就結束，上游的 git show 若還在寫入會因為管線已關閉而失敗（pipefail 下整個步驟失敗）
           read_version() {
             case "$VERSION_FORMAT" in
               pyproject)
-                python3 -c "import sys, tomllib; print(tomllib.load(sys.stdin.buffer)['project']['version'])"
+                # 版號必須以雙引號書寫（version = "X.Y.Z"），單引號或寫在 [project] 以外的區段都讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n '/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}'
                 ;;
               plain-text)
                 sed -n 1p
@@ -435,8 +493,58 @@ jobs:
             fi
           done
 
+      # 版號已發布而略過時，順便確認 main 目前宣告的版號有沒有 tag；沒有的話輸出 warning，提醒那個版號可能還沒有部署。
+      # 情境：新版號的 CD run 在 group 裡等待，被後來排進來的舊 commit 的 run 取代（只留下 cancelled），
+      # 這個略過的 run 是綠色的，沒有這個提醒就沒有人會發現新版號沒有部署。
+      #
+      # 這是獨立的步驟，不放進上面的版號步驟：版號步驟是「不把舊 commit 部署到正式環境」的關卡，略過時刻意不讀 main，出錯就失敗；
+      # 這個步驟只負責提醒，結論一律是成功，兩種相反的失敗政策分開寫，各自的看守測試才不會互相牽制。
+      # 因此會失敗的指令（git show、read_version、git rev-parse）都只寫在 if 的條件裡，失敗時走到對應的分支；沒有 exit，也不設 continue-on-error。
+      # 已知會誤報：沒有 bump 的 commit 與 bump 版號的 commit 先後合併時，前者略過的那一刻，後者的 CI 可能還在執行、還沒有 CD run，
+      # 較新版號的部署 run 在 group 裡等待時也一樣，所以 warning 先請讀的人排除這兩種情況，再去找被取消或失敗的 run。
+      - name: Warn if main's version is unreleased
+        if: steps.version.outputs.skip == 'true'
+        env:
+          # 版號檔的路徑與讀取方式、tag 前綴，都是呼叫端傳入的輸入
+          VERSION_FILE: ${{ inputs.version_file }}
+          VERSION_FORMAT: ${{ inputs.version_format }}
+          TAG_PREFIX: ${{ inputs.tag_prefix }}
+        run: |
+          set -euo pipefail
+
+          # 從標準輸入讀出版號：pyproject 只讀 [project] 區段裡雙引號的 version，plain-text 是純文字檔，第一行就是版號。
+          # 這份 read_version 與版號步驟、deploy job 的比對步驟逐字相同（原因與看守測試見版號步驟的說明）。
+          # 讀第一行用 sed 而不是 head：head 讀完第一行就結束，上游的 git show 若還在寫入會因為管線已關閉而失敗（pipefail 下整個步驟失敗）
+          read_version() {
+            case "$VERSION_FORMAT" in
+              pyproject)
+                # 版號必須以雙引號書寫（version = "X.Y.Z"），單引號或寫在 [project] 以外的區段都讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n '/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}'
+                ;;
+              plain-text)
+                sed -n 1p
+                ;;
+            esac
+          }
+
+          # origin/main 與所有 tag 是前面的步驟（Verify commit is on main、版號步驟）已經取得的，這裡不再 fetch。
+          # 讀不到 origin/main 的版號檔、讀到的不是 X.Y.Z 三段版號，都只會走到 else 輸出 warning；
+          # 版號有 tag 時什麼都不輸出（一般的略過說明已由上一個步驟輸出）
+          if MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version) && [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # main 宣告的版號對應的 tag 名稱：前綴加版號，和版號步驟組 tag 名稱的方式相同，所以比對的是完整的 tag（同一個前綴）
+            MAIN_TAG="${TAG_PREFIX}${MAIN_VERSION}"
+            if ! git rev-parse --verify --quiet "refs/tags/${MAIN_TAG}" >/dev/null; then
+              echo "::warning::main 宣告的版號 ${MAIN_VERSION} 還沒有 tag ${MAIN_TAG}，這個版號可能還沒有部署。如果 main 最新 commit 的 CI 還在執行，或有正在執行、等待中的 CD run，等它們跑完再確認；都沒有的話，到 Actions 頁面找到版號 ${MAIN_VERSION} 被取消或失敗的 CD run 重跑"
+            fi
+          else
+            echo "::warning::無法確認 main 宣告的版號是否已經發布：origin/main 的 ${VERSION_FILE} 讀不到 X.Y.Z 三段版號。請到 Actions 頁面與 tag 清單，自行確認 main 最新版號有沒有對應的 CD run 與 tag"
+          fi
+
+      # 建置、存檔、上傳映像三個步驟的條件：沒有略過（要部署），而且有映像。
+      # 「有映像」以 inputs.ecr_repository 不是空字串判斷（理由見檔頭）：Validate inputs 已確認三個映像輸入都填或都不填。
+      # 沒有映像時這三個步驟都會被略過，build job 只做輸入驗證、版號與 tag 的檢查和略過說明。
       - name: Build Docker image
-        if: steps.version.outputs.skip != 'true'
+        if: steps.version.outputs.skip != 'true' && inputs.ecr_repository != ''
         env:
           IMAGE_TAG: ${{ steps.version.outputs.image_tag }}
         run: |
@@ -454,19 +562,19 @@ jobs:
             "$BUILD_CONTEXT"
 
       - name: Save image to a file
-        if: steps.version.outputs.skip != 'true'
+        if: steps.version.outputs.skip != 'true' && inputs.ecr_repository != ''
         env:
           IMAGE_TAG: ${{ steps.version.outputs.image_tag }}
         run: |
           set -euo pipefail
-          docker save "${IMAGE_NAME}:${IMAGE_TAG}" | gzip > "$RUNNER_TEMP/backend-image.tar.gz"
+          docker save "${IMAGE_NAME}:${IMAGE_TAG}" | gzip > "$RUNNER_TEMP/component-image.tar.gz"
 
       - name: Upload image artifact
-        if: steps.version.outputs.skip != 'true'
+        if: steps.version.outputs.skip != 'true' && inputs.ecr_repository != ''
         uses: actions/upload-artifact@v7
         with:
-          name: backend-image
-          path: ${{ runner.temp }}/backend-image.tar.gz
+          name: component-image
+          path: ${{ runner.temp }}/component-image.tar.gz
           # 映像只是在 build 與 deploy 之間傳遞，保存 1 天即可
           retention-days: 1
           # 映像檔已經用 gzip 壓縮過，不再壓縮第二次
@@ -490,7 +598,7 @@ jobs:
     # 只有宣告 production environment 的 job 會拿到 environment 的 AWS_ACCOUNT_ID（呼叫端仍須以同名運算式指名傳入，見上方 secrets 的說明），
     # 部署角色也只信任使用 production environment 的 workflow（environment 只允許 main 部署）
     environment: production
-    # 只有這個 job 能申請 OIDC token；它不安裝套件、不執行該 commit 的腳本，只載入 build 建好的映像
+    # 只有這個 job 能申請 OIDC token；它不安裝套件、不執行該 commit 的腳本，有映像時只載入 build 建好的映像
     permissions:
       id-token: write
       contents: read
@@ -518,27 +626,32 @@ jobs:
           fi
           echo "commit ${HEAD_SHA} 位於 main"
 
+      # 下載、載入、登入 ECR、推送映像四個步驟只有「有映像」才執行，條件和 build job 的映像步驟相同
+      # （inputs.ecr_repository 不是空字串，理由見檔頭）；沒有映像時直接取得 AWS 憑證並更新 stack
       - name: Download image artifact
+        if: inputs.ecr_repository != ''
         uses: actions/download-artifact@v8
         with:
-          name: backend-image
-          path: ${{ runner.temp }}/backend-image
+          name: component-image
+          path: ${{ runner.temp }}/component-image
 
       - name: Load built image
+        if: inputs.ecr_repository != ''
         env:
           IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
         run: |
-          docker load --input "$RUNNER_TEMP/backend-image/backend-image.tar.gz"
+          docker load --input "$RUNNER_TEMP/component-image/component-image.tar.gz"
           # 確認載入的就是 build 這次建好的那個標籤
           docker image inspect "${IMAGE_NAME}:${IMAGE_TAG}" > /dev/null
 
       # 取得 AWS 憑證與推送映像之前的版號確認：build 的檢查到現在可能已過了好幾分鐘（建置映像、等待部署），
       # main 這段時間可能又宣告了較新的版號。不是 main 目前宣告的版號就失敗，不推送映像，也不更新任何 stack。
-      # 這個 job 不執行任何語言環境（Python 等），所以不用 tomllib，改以 sed 只讀 [project] 區段的 version
+      # 這個 job 不執行任何語言環境（Python 等），以 sed 只讀 [project] 區段的 version
       # （純文字的版號檔則讀第一行）；讀不到合法的 X.Y.Z 時一樣失敗，不會放行。
-      # 注意：這個 sed 只認雙引號，所以 pyproject.toml 的版號必須以雙引號書寫（version = "X.Y.Z"），
-      # 否則 deploy 會讀不到版號而失敗（build 的 tomllib 連單引號都讀得懂，所以 build 通過不代表這裡也會通過）。
-      # infra/contract/workflows 的 TestBackendCDDeploySedReadsPyprojectVersion 會以這裡的 sed 樣式檢查 apps/backend/pyproject.toml。
+      # build job 的版號步驟與略過時輸出 warning 的步驟也用同一份 read_version（逐字相同），
+      # 所以讀不到版號的版號檔（例如 pyproject.toml 的版號寫成單引號）在 build job 建置映像之前就會失敗，不會等到這裡才發現。
+      # 注意：這個 sed 只認雙引號，所以 pyproject.toml 的版號必須以雙引號書寫（version = "X.Y.Z"）。
+      # infra/contract/workflows 的 TestBackendCDDeploySedReadsPyprojectVersion 會以這個 sed 樣式檢查 apps/backend/pyproject.toml。
       - name: Verify version is still declared on main
         env:
           # 這次要部署的版號，來自 build job（build 已確認它是三段版號）
@@ -549,12 +662,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 從標準輸入讀出版號：pyproject 只讀 [project] 區段的 version，plain-text 讀第一行
-          # （讀第一行用 sed 而不是 head，原因同 build job 的版號步驟）
+          # 從標準輸入讀出版號：pyproject 只讀 [project] 區段裡雙引號的 version，plain-text 是純文字檔，第一行就是版號。
+          # 這份 read_version 與 build job 的版號步驟、略過時輸出 warning 的步驟逐字相同（原因與看守測試見 build job 版號步驟的說明）。
+          # 讀第一行用 sed 而不是 head：head 讀完第一行就結束，上游的 git show 若還在寫入會因為管線已關閉而失敗（pipefail 下整個步驟失敗）
           read_version() {
             case "$VERSION_FORMAT" in
               pyproject)
-                # 版號必須以雙引號書寫，否則這個 sed 讀不到，deploy 會失敗（見上方步驟前的說明）
+                # 版號必須以雙引號書寫（version = "X.Y.Z"），單引號或寫在 [project] 以外的區段都讀不到；讀不到時怎麼處理由呼叫它的步驟決定
                 sed -n '/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}'
                 ;;
               plain-text)
@@ -598,9 +712,11 @@ jobs:
           mask-aws-account-id: true
 
       - name: Login to Amazon ECR
+        if: inputs.ecr_repository != ''
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Push image to ECR
+        if: inputs.ecr_repository != ''
         id: push_image
         env:
           IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
@@ -650,7 +766,8 @@ jobs:
         env:
           # 依序更新的 stack 清單，每行 <stack 名稱>|<模板>|<參數檔>|<映像參數名稱>（格式已在 build job 驗證過）
           STACKS: ${{ inputs.stacks }}
-          # 以 digest 指定映像：標籤可以被改指到別的映像，digest 不行
+          # 以 digest 指定映像：標籤可以被改指到別的映像，digest 不行。
+          # 沒有映像時（推送步驟被略過，digest 是空的）這個值不會被用到：Validate inputs 已確認沒有任何 stack 接收映像
           IMAGE_URI: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ inputs.aws_region }}.amazonaws.com/${{ env.IMAGE_NAME }}@${{ steps.push_image.outputs.digest }}
           EXECUTION_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-cfn-exec-prod
         run: |

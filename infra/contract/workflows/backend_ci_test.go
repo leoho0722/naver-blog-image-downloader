@@ -12,7 +12,7 @@ import (
 	"github.com/leoho0722/naver-blog-image-downloader/infra/contract"
 )
 
-// backendCITemplatesJob 是 Backend CI 檢查兩份共用模板的 job 名稱。
+// backendCITemplatesJob 是 Backend CI 檢查 photo-resources 模板的 job 名稱。
 const backendCITemplatesJob = "templates"
 
 // backendCILintJob 是 Backend CI 以 Ruff 檢查程式碼風格的 job 名稱，只檢查、不寫入。
@@ -33,6 +33,13 @@ const backendCIDockerfile = "apps/backend/Dockerfile"
 
 // backendCIBuildDirectory 是 image job 的建置目錄 (docker build 的最後一個參數)，以 repo 根目錄起算。
 const backendCIBuildDirectory = "apps/backend"
+
+// backendCISharedPackages 是 Backend CI 模板檢查 job 在 infra/contract 執行 go test 必須依序列出的套件，不多也不少：
+// 根套件 (.) 與共用模板的一致性檢查 (shared 子套件)。
+// 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測；Backend CD 只等 Backend CI，
+// 這些自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以 Backend CI 也要執行根套件 (觸發路徑本來就含根套件的檔案)。
+// 其他子套件由 Infra CI、Platform CI 與各自的 CI 負責。
+var backendCISharedPackages = []string{".", "./shared"}
 
 // backendCISetupUVActionPrefix 是安裝 uv 的 action (astral-sh/setup-uv) 在步驟 uses 的開頭，含 @ 才不會誤認名稱只是前綴相同的其他 action。
 const backendCISetupUVActionPrefix = "astral-sh/setup-uv@"
@@ -59,18 +66,15 @@ const backendCILintCheckStepID = "lint_check"
 const backendCIFormatCheckStepID = "format_check"
 
 // backendCITriggerPaths 是 Backend CI 的 push 與 pull_request 觸發路徑都必須恰好等於的清單 (元素與順序都相同)：
-// 後端程式、兩份共用模板、測試與正式環境的四個參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)，以及 workflow 本身。
+// 後端程式、photo-resources 模板與它的兩個參數檔 (正式與測試)、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)，以及 workflow 本身。
 // 兩個事件監聽同一組路徑：合併到 main 之後 Backend CI 成功會接著觸發 Backend CD，CD 依版號決定部署或略過
 // (版號已發布時略過，並以 notice 列出沒有部署的變更)，所以只改一致性檢查或測試環境參數檔的合併，Backend CI 照常執行、Backend CD 成功略過，不必 bump 版號。
-// 不含 AI 解析器的檔案，見 backendCIExcludedPaths。
+// 不含 AI 解析器與 API Gateway 的檔案，見 backendCIExcludedPaths。
 var backendCITriggerPaths = []string{
 	"apps/backend/**",
 	"infra/photo-resources.yaml",
-	"infra/api-gateway.yaml",
 	"infra/params/prod-photo-resources.json",
-	"infra/params/prod-api-gateway.json",
 	"infra/params/test-photo-resources.json",
-	"infra/params/test-api-gateway.json",
 	"infra/contract/shared/**",
 	"infra/contract/*.go",
 	"infra/contract/go.mod",
@@ -79,13 +83,12 @@ var backendCITriggerPaths = []string{
 }
 
 // backendCITriggerSamples 是實際的檔案路徑，push 與 pull_request 的觸發路徑都必須涵蓋它們 (這些檔案變更時 Backend CI 都要執行)：
-// 後端檔案 (由萬用字元 apps/backend/** 涵蓋)、測試環境的兩個參數檔、共用模板一致性檢查 (shared 子套件) 的兩個檔案，以及根套件的 go.mod 與 go.sum。
+// 後端檔案 (由萬用字元 apps/backend/** 涵蓋)、測試環境的 photo-resources 參數檔、共用模板一致性檢查 (shared 子套件) 的兩個檔案，以及根套件的 go.mod 與 go.sum。
 // 根套件的 *.go 檔不逐一列出，由測試讀取 infra/contract 資料夾，確認每個 *.go 檔都被涵蓋。
 var backendCITriggerSamples = []string{
 	"apps/backend/Dockerfile",
 	"apps/backend/src/app.py",
 	"infra/params/test-photo-resources.json",
-	"infra/params/test-api-gateway.json",
 	"infra/contract/shared/photo_resources_test.go",
 	"infra/contract/shared/paths.go",
 	"infra/contract/go.mod",
@@ -93,12 +96,18 @@ var backendCITriggerSamples = []string{
 }
 
 // backendCIExcludedPaths 是 Backend CI 的 push 與 pull_request 觸發路徑都不能涵蓋的檔案：
-// AI 解析器的模板、參數檔與它的一致性檢查只牽動 Go 的部署，不能觸發 Python 的正式部署。
+// AI 解析器的模板、參數檔與它的一致性檢查只牽動 Go 的部署；平台 (API Gateway) 的模板、版號檔、參數檔與一致性檢查則由 Platform CI 檢查、Platform CD 部署。
+// 兩者都不能觸發 Python 的正式部署。
 var backendCIExcludedPaths = []string{
 	"infra/ai-parser.yaml",
 	"infra/params/test-ai-parser.json",
 	"infra/params/prod-ai-parser.json",
 	"infra/contract/aiparser/ai_parser_test.go",
+	"infra/platform/api-gateway.yaml",
+	"infra/platform/VERSION",
+	"infra/params/prod-api-gateway.json",
+	"infra/params/test-api-gateway.json",
+	"infra/contract/platform/api_gateway_test.go",
 }
 
 // cfnLintPin 比對 pip 的版本鎖定寫法 cfn-lint==X.Y.Z。
@@ -145,13 +154,15 @@ func backendCIPathDifference(leftName string, left []string, rightName string, r
 
 // spectra-scenario: delivery-pipelines / Leave the Python production stacks untouched by AI parser template changes
 // spectra-scenario: delivery-pipelines / Merge a contract-only change without a version bump
+// spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
 // TestBackendCITriggerPaths 確認 Backend CI 的 push 與 pull_request 監聽同一組觸發路徑。
 // 兩個事件的路徑清單必須完全相同 (元素與順序都一樣，不同時訊息會列出兩邊的差異)，而且都恰好等於 backendCITriggerPaths：
-// 後端程式、兩份共用模板、測試與正式環境的參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)，以及 workflow 本身。
+// 後端程式、photo-resources 模板、測試與正式環境的 photo-resources 參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)，以及 workflow 本身。
 // 合併到 main 之後 Backend CI 成功會接著觸發 Backend CD，CD 依版號決定部署或略過 (版號已發布時略過，並以 notice 列出沒有部署的變更)，
 // 所以只改共用模板一致性檢查或測試環境參數檔的合併，Backend CI 照常執行、Backend CD 成功略過，不必 bump 版號。
 // 兩個事件都必須涵蓋後端檔案、測試環境參數檔、共用模板的一致性檢查，以及 infra/contract 根套件的每個 *.go 檔；
-// 而且都不能涵蓋 AI 解析器的模板、參數檔與一致性檢查 (只牽動 Go 的部署，不能觸發 Python 的正式部署)；路徑裡沒有萬用字元的檔案都要真的存在。
+// 而且都不能涵蓋 AI 解析器與 API Gateway 的模板、參數檔與一致性檢查 (AI 解析器只牽動 Go 的部署，API Gateway 由 Platform CI 檢查、Platform CD 部署，都不能觸發 Python 的正式部署)；
+// 路徑裡沒有萬用字元的檔案都要真的存在。
 func TestBackendCITriggerPaths(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	push := triggerPaths(t, workflow, "push")
@@ -225,8 +236,13 @@ func TestBackendCITriggerPaths(t *testing.T) {
 
 // TestBackendCITemplateChecksJob 確認 Backend CI 的模板檢查 job：
 // 只有 contents: read 權限、checkout 不保存憑證、沒有 environment 與 secret；
-// 以鎖定版本的 cfn-lint 檢查兩份共用模板 (而且只檢查它們)，
-// 並在 infra/contract 目錄執行 go test 的 ./shared 子套件，Go 版本取自 infra/contract/go.mod。
+// 以鎖定版本的 cfn-lint 檢查 photo-resources 模板 (而且只檢查它)：執行 cfn-lint 的步驟，run 去掉前後空白、把反斜線續行接回一行之後必須逐字等於 cfn-lint infra/photo-resources.yaml
+// (不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 exactRunProblem)，而且實際在 repo 根目錄執行；
+// 並在 infra/contract 目錄執行 go test：整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，
+// 指令與步驟的 run 都逐字等於 go test -race -count=1 . ./shared
+// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；run 也不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，Go 版本取自 infra/contract/go.mod；
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
+// 兩個步驟的工作目錄都以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)。
 func TestBackendCITemplateChecksJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	job := mustJob(t, workflow, backendCITemplatesJob)
@@ -274,13 +290,18 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	if !ok {
 		t.Fatalf("模板檢查 job 必須執行 cfn-lint")
 	}
+	// run 必須只有那一個 cfn-lint 指令，逐字等於 cfn-lint 後面依序接 photo-resources 模板：
+	// 只看抽出來的指令與參數，看不到前面的 exit 0、後面的 || true 這類 shell 控制流程
+	requireExactRun(t, lintStep, "cfn-lint "+strings.Join(backendSharedTemplates, " "))
+	// 以實際生效的工作目錄判斷 (空字串是 repo 根目錄)：infra/photo-resources.yaml 以根目錄起算，步驟沒寫時會繼承 job 或 workflow 層級的預設
+	requireStepWorkingDirectory(t, workflow, backendCITemplatesJob, lintStep, "cfn-lint (模板路徑以 repo 根目錄起算)", "")
 	lintCommands := findCommands(lintStep.Run, "cfn-lint")
 	if len(lintCommands) != 1 {
 		t.Fatalf("模板檢查 job 必須剛好有一個 cfn-lint 指令，實際有 %d 個", len(lintCommands))
 	}
 	linted := slices.Sorted(slices.Values(lintCommands[0][1:]))
 	if want := slices.Sorted(slices.Values(backendSharedTemplates)); !slices.Equal(linted, want) {
-		t.Errorf("cfn-lint 必須剛好檢查兩份共用模板 %q，實際檢查的是 %q", want, linted)
+		t.Errorf("cfn-lint 必須剛好檢查 photo-resources 模板 %q，實際檢查的是 %q", want, linted)
 	}
 	if installStep.Index >= lintStep.Index {
 		t.Errorf("必須先安裝 cfn-lint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, lintStep.Index+1)
@@ -295,29 +316,24 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	if setupGo.With["go-version-file"] != "infra/contract/go.mod" {
 		t.Errorf("Go 版本必須取自 infra/contract/go.mod，實際是 %q", setupGo.With["go-version-file"])
 	}
-	testStep, ok := findStep(steps, func(step stepView) bool {
-		return len(findCommands(step.Run, "go", "test")) > 0
-	})
-	if !ok {
-		t.Fatalf("模板檢查 job 必須執行 go test")
-	}
-	if testStep.WorkingDirectory != "infra/contract" {
-		t.Errorf("go test 必須在 infra/contract 目錄執行，實際是 %q", testStep.WorkingDirectory)
-	}
-	testCommands := findCommands(testStep.Run, "go", "test")
-	if len(testCommands) != 1 {
-		t.Fatalf("模板檢查 job 必須剛好有一個 go test 指令，實際有 %d 個", len(testCommands))
-	}
-	if !slices.Contains(testCommands[0], "./shared") {
-		t.Errorf("go test 必須測試 ./shared 子套件，實際的指令是 %q", testCommands[0])
-	}
-	for _, token := range testCommands[0] {
-		if token == "./..." || strings.HasPrefix(token, "./aiparser") || strings.HasPrefix(token, "./account") || strings.HasPrefix(token, "./workflows") {
-			t.Errorf("Backend CI 的 go test 只能測試 ./shared，不能含 %s (其他子套件由 Infra CI 與各自的 CI 檢查)", token)
-		}
-	}
-	if setupGo.Index >= testStep.Index {
-		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, testStep.Index+1)
+	// 收集整個 job 所有步驟的 go test，必須剛好一個：不能只看第一個含 go test 的步驟，後面另外多加的 go test 也要被看到
+	goTest := requireSingleGoTest(t, backendCITemplatesJob, steps)
+	// 模板檢查與契約測試是 Backend CD 部署前的關卡：job 與執行 cfn-lint、go test 的步驟都必須無條件執行，
+	// 不能被 if 略過 (例如只在 pull_request 執行、main 的 push 略過)、被 continue-on-error 放行，job 也不能有 needs
+	requireUnconditionalChecks(t, backendCITemplatesJob, job, lintStep, goTest.Step)
+	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
+	requireStepWorkingDirectory(t, workflow, backendCITemplatesJob, goTest.Step, "go test", "infra/contract")
+	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 . ./shared，所以也不會含其他子套件 (./...、./aiparser、./account、./workflows、./platform)：
+	// 那些子套件由 Infra CI、Platform CI 與各自的 CI 檢查；少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
+	// 少列根套件 (.)，根套件的自測就沒有任何會擋住 Backend CD 的 CI 執行；
+	// 多加 -run、-short 等選項，也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
+	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend CD 照樣部署
+	requireExactGoTestStep(t, goTest, backendCISharedPackages...)
+	// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (寫進 $GITHUB_ENV 或 go env -w)：
+	// Go 會把 GOFLAGS 當成額外的參數，設成 -run=^$ 就是指令與 run 一個字都沒變、卻一個測試都不執行，CI 照樣成功，Backend CD 照樣部署 (共用的規則見 goFlagsProblems)
+	requireNoGoFlags(t, workflow, backendCITemplatesJob, job, steps)
+	if setupGo.Index >= goTest.Step.Index {
+		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}
 }
 

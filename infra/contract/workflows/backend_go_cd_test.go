@@ -15,7 +15,7 @@ import (
 // Backend Go CD 和 Backend CD 一樣由兩個檔案組成，這個檔案的測試依下面的分工檢查：
 //   - backend-go-cd.yml 是呼叫端：只有觸發條件 (workflow_run，接在 Backend Go CI 之後)、workflow 層級的權限與 concurrency、
 //     一個帶來源條件的呼叫 job，以及傳入 Go 元件的輸入與 secret。
-//   - deploy-backend-component.yml 是被呼叫的 reusable workflow，步驟與 job 的保護由 backend_cd_test.go 檢查；
+//   - deploy-component.yml 是被呼叫的 reusable workflow，步驟與 job 的保護由 backend_cd_test.go 檢查；
 //     這個檔案只檢查 Go 這一邊傳進去的值、Go 才有的設定 (版號已發布時略過)，以及 Go 與 Python 兩條發版線互不牽動。
 //
 // 規格 backend-ai-photo-parser 的需求「Go releases deploy production through their own workflow」，
@@ -180,7 +180,7 @@ func TestBackendGoCDTriggerAndWorkflowSettings(t *testing.T) {
 	}
 }
 
-// TestBackendGoCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-backend-component.yml 呼叫 reusable workflow，
+// TestBackendGoCDCallsReusableWorkflow 確認呼叫端的 job 以 ./.github/workflows/deploy-component.yml 呼叫 reusable workflow，
 // 而且只是呼叫 (沒有 runs-on、steps 與 environment)；傳入的輸入都是 reusable workflow 宣告過的，必填的輸入都有傳；
 // secret 以指名的方式逐一傳入 (不是 inherit)，鍵剛好是 AWS_ACCOUNT_ID 加 release 用的四個 LKAI_* 金鑰，每個都是同名的 ${{ secrets.<名稱> }}
 // (帳號 ID 只存在 production environment，仍須由呼叫端傳入，沒傳時被呼叫的 workflow 讀到的是空字串；
@@ -240,21 +240,33 @@ func TestBackendGoCDCallerPassesGoInputs(t *testing.T) {
 	requirePathsExist(t, "Release Notes 的路徑", notes)
 }
 
-// TestBackendCDCallersPassSameRegion 確認 Backend CD 與 Backend Go CD 兩個呼叫端傳入的 aws_region 相同。
+// spectra-scenario: delivery-pipelines / Release the first platform version
+// TestBackendCDCallersPassSameRegion 確認 Backend CD、Backend Go CD 與 Platform CD 三個呼叫端傳入的 aws_region 非空而且相同。
 // 區域不是機密，但 AWS_REGION 只是 production environment 的變數，呼叫的 job 沒有 environment 讀不到它，
-// 所以兩個呼叫端 (backend-cd.yml、backend-go-cd.yml) 各自直接寫出區域，沒有單一來源。
-// 這個測試就是讓兩處不會悄悄分岔：只改了其中一個，另一條發版線就會把正式環境部署到不同的區域，這裡要失敗。
-// 兩邊都沒傳或是空字串也算失敗，避免「兩個都是空的」被誤判成相同。
+// 所以三個呼叫端 (backend-cd.yml、backend-go-cd.yml、platform-cd.yml) 各自直接寫出區域，沒有單一來源。
+// 這個測試就是讓三處不會悄悄分岔：只改了其中一個，另一條發版線就會把正式環境部署到不同的區域，這裡要失敗。
+// 任何一個沒傳或是空字串也算失敗，避免「全部都是空的」被誤判成相同。
 func TestBackendCDCallersPassSameRegion(t *testing.T) {
-	// pythonRegion 是 Backend CD 呼叫端傳入的 aws_region。
-	pythonRegion := backendCallerInputs(t)["aws_region"]
-	// goRegion 是 Backend Go CD 呼叫端傳入的 aws_region。
-	goRegion := backendGoCallerInputs(t)["aws_region"]
-	if pythonRegion == "" || goRegion == "" {
-		t.Fatalf("兩個呼叫端都必須傳入 aws_region，實際 Backend CD 是 %q、Backend Go CD 是 %q", pythonRegion, goRegion)
+	// regions 是三個呼叫端傳入的 aws_region，依序是 Backend CD、Backend Go CD、Platform CD。
+	regions := []struct {
+		// name 是呼叫端的名稱，只用在失敗訊息。
+		name string
+		// region 是那個呼叫端傳入的 aws_region。
+		region string
+	}{
+		{"Backend CD", backendCallerInputs(t)["aws_region"]},
+		{"Backend Go CD", backendGoCallerInputs(t)["aws_region"]},
+		{"Platform CD", platformCallerInputs(t)["aws_region"]},
 	}
-	if pythonRegion != goRegion {
-		t.Errorf("兩個呼叫端傳入的 aws_region 必須相同：Backend CD 是 %q，Backend Go CD 是 %q。區域改了要兩個 workflow 一起改", pythonRegion, goRegion)
+	for _, entry := range regions {
+		if entry.region == "" {
+			t.Fatalf("三個呼叫端都必須傳入 aws_region，實際 %s 沒有傳入或是空字串 (三個的值：%v)", entry.name, regions)
+		}
+	}
+	for _, entry := range regions[1:] {
+		if entry.region != regions[0].region {
+			t.Errorf("三個呼叫端傳入的 aws_region 必須相同：%s 是 %q，%s 是 %q (三個的值：%v)。區域改了要三個 workflow 一起改", regions[0].name, regions[0].region, entry.name, entry.region, regions)
+		}
 	}
 }
 
@@ -289,7 +301,7 @@ func TestBackendGoVersionFile(t *testing.T) {
 // tag 已存在而略過時不會部署任何東西，所以不比對版號 (先比對會讓沒有 bump 版號的 commit 在 main 剛好有人 bump 時白白失敗，
 // 而且看不到略過的 notice)；沒有略過 (要部署) 時比對仍然在任何建置、推送之前，版號不等於 main 宣告的版號時失敗。
 // (比對只在沒有略過時執行的結構，由 TestBackendGoCDSkipsPublishedVersion 檢查；fail 模式下 tag 已存在時失敗，
-// 由 TestBackendDeployWorkflowFailsWhenReleaseTagExistsInFailMode 檢查，兩項檢查的先後不影響 fail 模式的結果。)
+// 由 TestDeployComponentWorkflowFailsWhenReleaseTagExistsInFailMode 檢查，兩項檢查的先後不影響 fail 模式的結果。)
 func TestBackendGoCDComparesVersionWithMain(t *testing.T) {
 	inputs := backendGoCallerInputs(t)
 	if inputs["version_format"] != backendGoVersionFormat || inputs["version_file"] != backendGoVersionFile {
@@ -662,7 +674,7 @@ func TestBackendGoCDSkipsPublishedVersion(t *testing.T) {
 	requirePathsExist(t, "略過說明留意的路徑", noticePaths)
 
 	reusable, steps := loadBackendCD(t)
-	report := mustStepByName(t, steps["build"], "build", "Report skipped release")
+	report := mustStepByName(t, steps["build"], "build", backendReportStepName)
 	if report.If != backendSkipReportCondition {
 		t.Errorf("輸出略過說明的步驟的 if 必須是 %q，實際是 %q", backendSkipReportCondition, report.If)
 	}
@@ -700,7 +712,7 @@ func TestBackendGoCDSkipsPublishedVersion(t *testing.T) {
 //   - 沒有變更與有變更兩種輸出的 ::notice:: 都帶著 CHECKED_PATH，說明裡一定看得到是哪個路徑。
 func TestBackendGoCDReportsEachNoticePath(t *testing.T) {
 	_, steps := loadBackendCD(t)
-	report := mustStepByName(t, steps["build"], "build", "Report skipped release")
+	report := mustStepByName(t, steps["build"], "build", backendReportStepName)
 
 	loops := findCommands(report.Run, "for")
 	wantLoop := []string{"for", "CHECKED_PATH", "in", "${PATHS[@]}"}

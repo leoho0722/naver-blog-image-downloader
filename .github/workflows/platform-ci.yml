@@ -1,0 +1,107 @@
+name: Platform CI
+
+# 檢查平台發版線：目前是 API Gateway 模板 infra/platform/api-gateway.yaml，以及它的兩個參數檔（測試與正式）。
+# infra/platform 底下的檔案（含版號檔 infra/platform/VERSION）變動時都會觸發。
+# push 到 main 成功之後，會接著觸發 Platform CD（.github/workflows/platform-cd.yml），它依 infra/platform/VERSION 決定要部署還是略過，
+# 所以這裡的檢查要先通過，通過的 commit 才會被部署。
+# 兩個參數檔也要觸發：參數檔和模板一起部署，參數的變更要先經過 cfn-lint 與一致性檢查。
+# 根套件的 Go 檔案（infra/contract/*.go）與 go.mod、go.sum 也要觸發：平台的一致性檢查（infra/contract/platform）依賴根套件，根套件的變更也可能改變它的結果；contract-tests 也會執行根套件本身的測試。
+# push 與 pull_request 監聽同一組路徑，兩邊的清單必須完全相同（元素與順序都一樣），改其中一邊時另一邊要一起改；infra/contract/workflows 的 TestPlatformCITriggerPaths 會檢查。
+# 不加自動修正 job：infra/contract 的 gofmt 由 Infra CI 檢查，自動修正排在第二批。
+# 全部模板的 cfn-lint 與 workflow 檢查仍由 Infra CI 負責。這份 workflow 只讀取，不部署。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'infra/platform/**'
+      - 'infra/params/prod-api-gateway.json'
+      - 'infra/params/test-api-gateway.json'
+      - 'infra/contract/platform/**'
+      - 'infra/contract/*.go'
+      - 'infra/contract/go.mod'
+      - 'infra/contract/go.sum'
+      - '.github/workflows/platform-ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'infra/platform/**'
+      - 'infra/params/prod-api-gateway.json'
+      - 'infra/params/test-api-gateway.json'
+      - 'infra/contract/platform/**'
+      - 'infra/contract/*.go'
+      - 'infra/contract/go.mod'
+      - 'infra/contract/go.sum'
+      - '.github/workflows/platform-ci.yml'
+  workflow_dispatch:
+
+# 整個 workflow 只給讀取權限：不寫入 repo，也沒有任何 AWS 權限
+permissions:
+  contents: read
+
+# 同一個 PR 有新的推送時，取消還在執行的舊 run：PR 只需要最新 commit 的結果。
+# 只有 pull_request 以 PR 編號放進共用的 group；push 與手動執行以 run_id 各自放進獨立的 group，不會被取消或取代：
+# Platform CD 只接在成功的 Platform CI 之後，main 上的 run 被取消會讓那個 commit 不部署（寫法比照 backend-go-ci.yml）。
+concurrency:
+  group: >-
+    ${{ github.event_name == 'pull_request'
+    && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number)
+    || format('{0}-run-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: true
+
+jobs:
+  template-lint:
+    name: Platform Template Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # 只讀取 repo 內容，不需要寫入權限，也沒有任何 AWS 權限；明確寫出來，和其他 job 一致
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          # 不把 token 存進 .git/config，之後的步驟讀不到憑證
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # 固定 cfn-lint 的版本，與 Backend CI 的模板檢查、Infra CI 相同；要升級時三處一起改
+      - name: Install cfn-lint
+        run: pip install "cfn-lint==1.61.0"
+
+      # 在 repo 根目錄檢查平台模板（infra/platform 底下的 YAML）；全部模板的檢查由 Infra CI 負責
+      - name: Lint platform templates
+        run: cfn-lint infra/platform/*.yaml
+
+  contract-tests:
+    name: Platform Contract Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # 只跑測試，不需要寫入權限；明確寫出來，和其他 job 一致
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          # 不把 token 存進 .git/config，之後的步驟讀不到憑證
+          persist-credentials: false
+
+      # Go 版本以 infra/contract/go.mod 為準，與其他 job 使用同一個版本；快取依據是 go.sum
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: infra/contract/go.mod
+          cache-dependency-path: infra/contract/go.sum
+
+      # 跑根套件（.）與平台的子套件（./platform，API Gateway 的一致性檢查）；其他子套件由 Backend CI、Backend Go CI 與 Infra CI 執行。
+      # 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測：Platform CD 只等這份 CI，
+      # 根套件的自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以這裡也要跑。
+      # -count=1 讓 Go 不沿用上次的測試結果：Go 判斷能不能沿用時，不會重新檢查模組以外的檔案，
+      # 而契約測試讀的模板、參數檔與 workflow 都在 infra/contract 模組之外；CI 還原 Go 的快取後，只改模板可能直接顯示上次的成功結果（cached），新模板沒有真的被檢查
+      - name: Run platform contract tests
+        working-directory: infra/contract
+        run: go test -race -count=1 . ./platform

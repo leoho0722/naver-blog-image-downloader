@@ -1,7 +1,11 @@
-// Package shared 檢查「各環境共用」的兩份 CloudFormation 模板：
-// infra/photo-resources.yaml (照片服務的資源) 與 infra/api-gateway.yaml (API Gateway)。
+// Package shared 檢查「各環境共用」的 CloudFormation 模板 infra/photo-resources.yaml (照片服務的資源)。
 //
 // 這個套件由 Backend CI 的「模板檢查」job 執行 (在 cfn-lint 之後接著跑)，作為部署前的關卡。
 // 檢查的寫法是解析後的結構斷言 (刪除政策分類、條件與輸出、export 名稱、權限邊界、公開入口等)，
 // 不比對原始文字排版，也不連線 AWS。
+//
+// API Gateway 模板 (infra/platform/api-gateway.yaml) 的檢查在 infra/contract/platform，由 Platform CI 執行。
+// 載入模板與參數檔、化簡屬性、公開入口偵測、刪除政策分類表與帳號 ID 偵測等不依賴 testing 的檢查邏輯，
+// 和 infra/contract/platform 共用根套件 infra/contract 的同一份程式 (刪除政策分類表連 infra/contract/aiparser 也共用)，
+// 這個套件的 helpers_test.go 只留接 testing.T 的薄包裝與這份模板專用的輔助函式 (例如 IAM 政策 statement 的整理)。
 package shared

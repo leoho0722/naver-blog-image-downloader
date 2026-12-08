@@ -169,7 +169,7 @@ type deployTestStack struct {
 var deployTestStacks = []deployTestStack{
 	{"test-photo-resources", "infra/photo-resources.yaml", "infra/params/test-photo-resources.json", "PythonImageUri", "PYTHON_REPOSITORY", "push_python"},
 	{"test-ai-parser", "infra/ai-parser.yaml", "infra/params/test-ai-parser.json", "GoImageUri", "GO_REPOSITORY", "push_go"},
-	{"test-api-gateway", "infra/api-gateway.yaml", "infra/params/test-api-gateway.json", "", "", ""},
+	{"test-api-gateway", "infra/platform/api-gateway.yaml", "infra/params/test-api-gateway.json", "", "", ""},
 }
 
 // loadDeployTest 載入測試環境部署 workflow，並解析兩個 job 的步驟 (回傳的 map 以 job 名稱為鍵)。
@@ -553,10 +553,12 @@ func deployTestValidatedStackVariables(t *testing.T, workflow *contract.Workflow
 }
 
 // deployTestRequireProductionStacks 確認呼叫 reusable workflow 的 job 傳入的 stacks 輸入 (text) 只更新正式 stack：
-// 每一行都符合格式 (parseStackLines)，stack 名稱以 prod- 開頭，而且每個欄位 (stack 名稱、模板、參數檔、映像參數名稱) 都不指向測試環境。
-func deployTestRequireProductionStacks(t *testing.T, workflowName, jobName, text string) {
+// 每一行都符合格式 (parseStackLinesWithImage)，stack 名稱以 prod- 開頭，而且每個欄位 (stack 名稱、模板、參數檔、映像參數名稱) 都不指向測試環境。
+// hasImage 表示這個 job 有沒有映像 (有沒有傳 ecr_repository)：有映像時至少要有一個 stack 接收映像參數，沒有映像時不能有任何 stack 接收映像參數
+// (例如 Platform CD 的 stack 都不接收映像)。
+func deployTestRequireProductionStacks(t *testing.T, workflowName, jobName, text string, hasImage bool) {
 	t.Helper()
-	stacks, problems := parseStackLines(text)
+	stacks, problems := parseStackLinesWithImage(text, hasImage)
 	for _, problem := range problems {
 		t.Errorf("%s 的 job %s 傳入的 stacks 不符規定：%s", workflowName, jobName, problem)
 	}
@@ -643,12 +645,13 @@ func TestDeployTestTriggerAndWorkflowSettings(t *testing.T) {
 // TestDeployTestIsNotTriggeredByMerges 確認合併到 main 不會部署測試環境：掃描 .github/workflows 的每一個 workflow，
 // 測試環境部署自己只有 workflow_dispatch 一種觸發；其他 workflow 都不使用 test environment、不擔任測試部署角色或測試執行角色、
 // 不呼叫測試環境部署 workflow，也沒有任何 aws cloudformation 指令指向測試 stack
-// (包含 push 到 main 觸發的 workflow，以及由 CI 完成後觸發的 Backend CD 與 Web CD)。
+// (包含 push 到 main 觸發的 workflow，以及由 CI 完成後觸發的 Backend CD、Backend Go CD、Platform CD 與 Web CD)。
 // aws cloudformation 指令的 --stack-name 必須直接寫出名稱 (好確認它不是測試 stack)，只有一種例外：
 // 只以 workflow_call 觸發的 reusable workflow，而且它驗證輸入的步驟以格式逐行比對 stacks 輸入、不符就 exit 1，格式要求 stack 名稱以 prod- 開頭，
 // 那麼同一個步驟裡從 stacks 輸入讀出來的那個變數可以當 --stack-name (見 deployTestValidatedStackVariables)；
 // 其他 workflow 與其他變數一律照舊判定失敗。呼應這個例外，呼叫 reusable workflow 的 job 傳入的 stacks 輸入，
-// 每一行都必須是 prod- 開頭的正式 stack，而且沒有任何欄位指向測試環境 (見 deployTestRequireProductionStacks)。
+// 每一行都必須是 prod- 開頭的正式 stack，而且沒有任何欄位指向測試環境 (見 deployTestRequireProductionStacks)；
+// 有沒有映像依同一個 job 有沒有傳 ecr_repository 決定 (有映像的呼叫端至少有一個 stack 接收映像，沒有映像的 Platform CD 沒有任何 stack 接收映像)。
 func TestDeployTestIsNotTriggeredByMerges(t *testing.T) {
 	directory, err := contract.RepoPath(WorkflowsDir)
 	if err != nil {
@@ -701,7 +704,9 @@ func TestDeployTestIsNotTriggeredByMerges(t *testing.T) {
 					t.Errorf("%s 的 job %s 傳入的 stacks 必須是單純的文字", entry.Name(), name)
 					continue
 				}
-				deployTestRequireProductionStacks(t, entry.Name(), name, text)
+				// 有沒有映像由同一個 job 的 ecr_repository 輸入決定 (非空字串就是有映像)；沒有傳的呼叫端 (例如 Platform CD) 沒有映像
+				ecrRepository, _ := textAt(mustJob(t, workflow, name), "with", "ecr_repository")
+				deployTestRequireProductionStacks(t, entry.Name(), name, text, ecrRepository != "")
 			}
 			validatedStackVariables := deployTestValidatedStackVariables(t, workflow)
 			for _, text := range allTexts(workflow.Document) {
@@ -779,8 +784,8 @@ func TestDeployTestPatternRequiresProdStacks(t *testing.T) {
 }
 
 // TestDeployTestValidatedStackVariables 確認哪些 workflow 可以用變數指定 --stack-name：
-// 真正的 reusable workflow (deploy-backend-component.yml) 只有一個可用的變數 $STACK_NAME，而且只限更新 stack 的那個步驟；
-// 呼叫端 (backend-cd.yml) 與 Deploy Test 沒有例外；
+// 真正的 reusable workflow (deploy-component.yml) 只有一個可用的變數 $STACK_NAME，而且只限更新 stack 的那個步驟；
+// 三個呼叫端 (backend-cd.yml、backend-go-cd.yml、platform-cd.yml) 與 Deploy Test 沒有例外；
 // 合成的 workflow 只有「只以 workflow_call 觸發」、「驗證輸入的格式只接受正式 stack」、「那個步驟真的用格式逐行比對 stacks 輸入，不符就 exit 1」、
 // 「變數由 stacks 輸入讀出」四者都成立才有例外：格式放寬成可接受測試 stack、多了 workflow_dispatch 觸發、沒有驗證輸入的步驟，
 // 或是只指定格式卻沒有比對、比對不符時不 exit 1 (或比對沒有取反、比對的不是迴圈讀入的那一行、迴圈讀的不是 stacks 輸入、
@@ -798,7 +803,7 @@ func TestDeployTestValidatedStackVariables(t *testing.T) {
 			t.Errorf("可用變數指定 --stack-name 的步驟必須是更新 stack 的那個步驟 (剛好一個 aws cloudformation deploy)")
 		}
 	}
-	for _, file := range []string{backendCDFile, deployTestFile} {
+	for _, file := range []string{backendCDFile, backendGoCDFile, platformCDFile, deployTestFile} {
 		if got := deployTestValidatedStackVariables(t, loadWorkflowFile(t, file)); len(got) != 0 {
 			t.Errorf("%s 不是只以 workflow_call 觸發的 reusable workflow，不能有以變數指定 stack 的例外，實際是 %q", file, got)
 		}

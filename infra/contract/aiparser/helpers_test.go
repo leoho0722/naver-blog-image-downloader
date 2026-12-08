@@ -605,81 +605,12 @@ func collectImportedNames(node *yaml.Node, names *[]string) {
 // unrecognizedImport 是 collectImportedNames 遇到無法辨認的匯入寫法時，記下的標記文字。
 const unrecognizedImport = "(無法辨認的匯入寫法)"
 
-// deletionClass 是資源依「資源的刪除政策與防誤刪」分成的類別。
-type deletionClass int
-
-const (
-	// deletionKeepData 是持有資料或對外識別的資源：DeletionPolicy 用 RetainExceptOnCreate、UpdateReplacePolicy 用 Retain。
-	// 資源被刪除或取代時保留；只有建立它的那次操作失敗回滾時才刪除，所以建立失敗不留殘骸、下次部署可以重建。
-	deletionKeepData deletionClass = iota
-	// deletionDefault 是可由模板重建的附屬資源，以及即將移除的 AWS::Lambda::Url：不設刪除政策 (或設成預設的 Delete)，
-	// 從模板刪掉就會真的從 AWS 移除。
-	deletionDefault
-)
-
-// deletionRule 是刪除政策分類表的一列：某個資源類型屬於哪一類。
-type deletionRule struct {
-	// ResourceType 是 CloudFormation 資源類型，例如 AWS::Lambda::Function。
-	ResourceType string
-	// Class 是這個資源類型所屬的類別。
-	Class deletionClass
-}
-
-// deletionClassification 是刪除政策分類表 (與 infra/contract/shared 的分類表內容相同)，AI 解析器模板的所有資源都必須落在這張表裡。
-// 新增資源類型時要先決定它屬於哪一類，再把它加進來；沒有分類的資源類型會讓檢查失敗，避免漏掉防誤刪設定。
-var deletionClassification = []deletionRule{
-	{"AWS::S3::Bucket", deletionKeepData},
-	{"AWS::ApiGatewayV2::Api", deletionKeepData},
-	{"AWS::ApiGatewayV2::Stage", deletionKeepData},
-	{"AWS::Lambda::Function", deletionKeepData},
-	{"AWS::IAM::Role", deletionKeepData},
-	{"AWS::IAM::ManagedPolicy", deletionKeepData},
-	{"AWS::Logs::LogGroup", deletionKeepData},
-	{"AWS::ECR::Repository", deletionKeepData},
-	{"AWS::ApiGatewayV2::Route", deletionDefault},
-	{"AWS::ApiGatewayV2::Integration", deletionDefault},
-	{"AWS::Lambda::Permission", deletionDefault},
-	{"AWS::Lambda::Url", deletionDefault},
-}
-
-// deletionClassOf 查出資源類型在分類表裡的類別；表裡沒有這個類型時回傳 (0, false)。
-func deletionClassOf(resourceType string) (deletionClass, bool) {
-	for _, rule := range deletionClassification {
-		if rule.ResourceType == resourceType {
-			return rule.Class, true
-		}
-	}
-	return 0, false
-}
-
-// requireDeletionPolicyClassification 確認模板裡「每一個」資源 (不論條件是否成立) 的刪除政策都符合分類表：
-// 持有資料或對外識別的資源是 RetainExceptOnCreate 加上 UpdateReplacePolicy 的 Retain，
-// 附屬資源是預設的刪除行為，沒有列在分類表裡的資源類型也算失敗。
+// requireDeletionPolicyClassification 確認模板裡「每一個」資源 (不論條件是否成立) 的刪除政策都符合根套件的分類表
+// (分類表與檢查規則見 contract.CheckDeletionPolicies，photo-resources、API Gateway 與 AI 解析器三份模板共用)，有不符的每一處都回報錯誤。
 func requireDeletionPolicyClassification(t *testing.T, tpl *contract.Template) {
 	t.Helper()
-	for _, logicalID := range slices.Sorted(maps.Keys(tpl.Resources)) {
-		resource := tpl.Resources[logicalID]
-		class, classified := deletionClassOf(resource.Type)
-		if !classified {
-			t.Errorf("模板 %s 的資源 %s (類型 %s) 沒有列在刪除政策分類表裡，請先決定它屬於「持有資料的資源」還是「附屬資源」", tpl.Path, logicalID, resource.Type)
-			continue
-		}
-		switch class {
-		case deletionKeepData:
-			if resource.DeletionPolicy != "RetainExceptOnCreate" {
-				t.Errorf("資源 %s (類型 %s) 持有資料或對外識別，DeletionPolicy 應為 RetainExceptOnCreate，實際是 %q", logicalID, resource.Type, resource.DeletionPolicy)
-			}
-			if resource.UpdateReplacePolicy != "Retain" {
-				t.Errorf("資源 %s (類型 %s) 持有資料或對外識別，UpdateReplacePolicy 應為 Retain，實際是 %q", logicalID, resource.Type, resource.UpdateReplacePolicy)
-			}
-		case deletionDefault:
-			if resource.DeletionPolicy != "" && resource.DeletionPolicy != "Delete" {
-				t.Errorf("資源 %s (類型 %s) 是可由模板重建的附屬資源，DeletionPolicy 應使用預設的刪除行為，實際是 %q", logicalID, resource.Type, resource.DeletionPolicy)
-			}
-			if resource.UpdateReplacePolicy != "" && resource.UpdateReplacePolicy != "Delete" {
-				t.Errorf("資源 %s (類型 %s) 是可由模板重建的附屬資源，UpdateReplacePolicy 應使用預設的刪除行為，實際是 %q", logicalID, resource.Type, resource.UpdateReplacePolicy)
-			}
-		}
+	for _, problem := range contract.CheckDeletionPolicies(tpl) {
+		t.Error(problem)
 	}
 }
 

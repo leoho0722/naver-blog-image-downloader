@@ -1,4 +1,4 @@
-package shared
+package platform
 
 import (
 	"maps"
@@ -16,6 +16,9 @@ const (
 	// apiGatewayStackProd 是正式環境 api-gateway stack 的名稱，也是它的參數檔檔名 (不含副檔名)。
 	apiGatewayStackProd = "prod-api-gateway"
 )
+
+// fakeWebOrigin 是測試用的假網站來源，只用來確認「有給網頁來源時 API 才設 CORS」，不是真實的網址。
+const fakeWebOrigin = "https://web.example.test"
 
 const (
 	// httpAPIID 是 HTTP API 資源的邏輯名稱。
@@ -258,7 +261,7 @@ func TestAPIGatewayResourceSet(t *testing.T) {
 
 // TestAPIGatewayParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod 且沒有預設值 (每次部署都要明確傳入)、
 // 兩個名稱參數預設為空字串 (測試環境由 stack 名稱或環境名稱衍生)、受保護的網頁來源不回顯且預設為空字串；
-// 而且沒有 AI 解析器的開關參數 EnableAiParser (AI 路由兩個環境一律建立，見 TestSharedFilesHaveNoAiParserSwitch)。
+// 而且沒有 AI 解析器的開關參數 EnableAiParser (AI 路由兩個環境一律建立，見 TestPlatformFilesHaveNoAiParserSwitch)。
 func TestAPIGatewayParametersDeclared(t *testing.T) {
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 
@@ -374,10 +377,10 @@ func TestAPIGatewayReferenceOnlyFunctionalConditions(t *testing.T) {
 		if resource.Condition != "" {
 			referenced[resource.Condition] = true
 		}
-		collectIfConditionNames(resource.Node, referenced)
+		contract.CollectIfConditionNames(resource.Node, referenced)
 
 		functions := make(map[string]bool)
-		collectIntrinsicNames(resource.Node, functions)
+		contract.CollectIntrinsicNames(resource.Node, functions)
 		for _, comparison := range []string{"Fn::Equals", "Fn::And", "Fn::Or", "Fn::Not", "Condition"} {
 			if functions[comparison] {
 				t.Errorf("資源 %s 直接使用了 %s：條件的比對只能寫在 Conditions 區段，資源只引用條件名稱", logicalID, comparison)
@@ -388,7 +391,7 @@ func TestAPIGatewayReferenceOnlyFunctionalConditions(t *testing.T) {
 		if output.Condition != "" {
 			referenced[output.Condition] = true
 		}
-		collectIfConditionNames(output.Value, referenced)
+		contract.CollectIfConditionNames(output.Value, referenced)
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(referenced)) {
@@ -537,9 +540,9 @@ func TestAPIGatewayProductionCorsKeepsPythonRoutes(t *testing.T) {
 	requireStrings(t, what+" 的 AllowOrigins", cors["AllowOrigins"], prodCorsOrigin)
 	requireStrings(t, what+" 的 AllowMethods", cors["AllowMethods"], prodCorsPostMethod, prodCorsPreflightMethod)
 
-	headers, isList := asStringList(cors["AllowHeaders"])
+	headers, isList := contract.AsStringList(cors["AllowHeaders"])
 	if !isList {
-		t.Fatalf("%s 的 AllowHeaders 應為字串清單，實際是 %s", what, describeValue(cors["AllowHeaders"]))
+		t.Fatalf("%s 的 AllowHeaders 應為字串清單，實際是 %s", what, contract.DescribeValue(cors["AllowHeaders"]))
 	}
 	if !slices.Contains(headers, prodCorsContentType) {
 		t.Errorf("%s 的 AllowHeaders %q 應該仍然含有 %s (Python 路由原本就允許)", what, headers, prodCorsContentType)
@@ -833,7 +836,7 @@ func TestAPIGatewayAiResourcesExistInBothEnvironments(t *testing.T) {
 			}
 		}
 	}
-	for _, text := range collectStrings(tpl.Document) {
+	for _, text := range contract.CollectStrings(tpl.Document) {
 		lowered := strings.ToLower(text)
 		for _, word := range []string{"anthropic", "secretsmanager"} {
 			if strings.Contains(lowered, word) {
@@ -855,7 +858,7 @@ func TestAPIGatewayAiResourcesExistInBothEnvironments(t *testing.T) {
 		}
 	}
 	for logicalID, resource := range tpl.Resources {
-		references := slices.ContainsFunc(collectStrings(resource.Node), func(text string) bool {
+		references := slices.ContainsFunc(contract.CollectStrings(resource.Node), func(text string) bool {
 			return strings.Contains(text, goArnExport)
 		})
 		if references && resource.Condition != "" {
@@ -983,7 +986,7 @@ func TestAPIGatewayOutputsAreNotExported(t *testing.T) {
 				if output.ExportName != nil {
 					t.Errorf("%s：輸出 %s 不應該 export (沒有匯入方，也不讓測試 API ID 經過其他 stack)", stack, want.name)
 				}
-				value, err := view.render(output.Value)
+				value, err := view.Render(output.Value)
 				if err != nil {
 					t.Fatalf("%s：化簡輸出 %s 的值失敗：%v", stack, want.name, err)
 				}
@@ -995,8 +998,9 @@ func TestAPIGatewayOutputsAreNotExported(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Keep production data when a stack is deleted
 //
-// TestAPIGatewayDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合分類表 (見 helpers_test.go 的 deletionClassification)：
+// TestAPIGatewayDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合根套件的分類表 (見 contract.CheckDeletionPolicies)：
 // API 與 stage 是 RetainExceptOnCreate 加上 UpdateReplacePolicy 的 Retain，路由、整合與呼叫權限是預設的刪除行為。
+// 分類表本身的檢查 (TestDeletionClassificationTable) 三份模板共用，只在根套件做一次。
 func TestAPIGatewayDeletionPolicyClassification(t *testing.T) {
 	requireDeletionPolicyClassification(t, loadAPIGateway(t, apiGatewayStackTest, nil).Template)
 }
@@ -1070,13 +1074,70 @@ func TestAPIGatewayHasNoWhatsNewRoute(t *testing.T) {
 				}
 				routeCount++
 				routeKey, _ := view.properties(t, logicalID)["RouteKey"].(string)
-				if strings.Contains(strings.ToLower(routeKey), "/api/"+retiredWhatsNewWord) {
+				if strings.Contains(strings.ToLower(routeKey), "/api/"+contract.RetiredWhatsNewWord) {
 					t.Errorf("%s：路由 %s 的 RouteKey %q 含有已移除的 /api/whatsNew", stack, logicalID, routeKey)
 				}
 			}
 			if routeCount == 0 {
 				t.Errorf("%s：模板應該建立路由，實際一條都沒有", stack)
 			}
+		})
+	}
+}
+
+// spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
+//
+// TestPlatformFilesHaveNoAiParserSwitch 確認 API Gateway 模板與它的兩個參數檔 (測試與正式) 都沒有 AI 解析器的開關：
+// 模板沒有宣告參數 EnableAiParser 與條件 AiParserEnabled，模板的任何地方 (資源、輸出、條件) 都沒有引用它們，
+// 參數檔也沒有給 EnableAiParser。AI 路由、整合與呼叫權限在兩個環境一律存在
+// (各自的存在與屬性，由 TestAPIGatewayAiResourcesExistInBothEnvironments 檢查)。
+// 這個檢查是 infra/contract/shared 的 TestSharedFilesHaveNoAiParserSwitch 拆出來的一半，兩邊各自涵蓋自己的模板與參數檔。
+func TestPlatformFilesHaveNoAiParserSwitch(t *testing.T) {
+	const (
+		// switchParameter 是已移除的開關參數名稱。
+		switchParameter = "EnableAiParser"
+		// switchCondition 是已移除的開關條件名稱。
+		switchCondition = "AiParserEnabled"
+	)
+	views := []*environmentView{
+		loadAPIGateway(t, apiGatewayStackTest, nil),
+		loadAPIGateway(t, apiGatewayStackProd, nil),
+	}
+	for _, view := range views {
+		t.Run(view.Name, func(t *testing.T) {
+			if _, declared := view.Template.Parameters[switchParameter]; declared {
+				t.Errorf("%s：模板不應該宣告參數 %s", view.Name, switchParameter)
+			}
+			if _, declared := view.Template.Conditions[switchCondition]; declared {
+				t.Errorf("%s：模板不應該宣告條件 %s", view.Name, switchCondition)
+			}
+			if _, given := view.Given[switchParameter]; given {
+				t.Errorf("%s 的參數檔不應該含有 %s", view.Name, switchParameter)
+			}
+			for _, text := range contract.CollectStrings(view.Template.Document) {
+				if strings.Contains(text, switchParameter) || strings.Contains(text, switchCondition) {
+					t.Errorf("%s：模板仍然引用已移除的開關 (出現在 %q)", view.Name, text)
+				}
+			}
+		})
+	}
+}
+
+// spectra-scenario: infrastructure-environments / Keep account identifiers out of the templates
+//
+// TestPlatformFilesHaveNoAccountIdentifiers 確認 API Gateway 模板與它的兩個參數檔 (測試與正式) 沒有任何 12 位數字：
+// 不寫死帳號 ID，也不含帳號 ID 的 ARN，帳號一律用 ${AWS::AccountId} 取得。
+// 這個檢查是 infra/contract/shared 的 TestSharedFilesHaveNoAccountIdentifiers 拆出來的一半，兩邊各自涵蓋自己的模板與參數檔。
+func TestPlatformFilesHaveNoAccountIdentifiers(t *testing.T) {
+	// 模板與它的兩個參數檔都必須存在，也必須乾淨：
+	// 檔案不存在時 requireNoAccountIdentifiers 會讓測試失敗，不會略過。
+	for _, path := range []string{
+		APIGatewayTemplate,
+		contract.ParameterFilePath(apiGatewayStackTest),
+		contract.ParameterFilePath(apiGatewayStackProd),
+	} {
+		t.Run(path, func(t *testing.T) {
+			requireNoAccountIdentifiers(t, path)
 		})
 	}
 }

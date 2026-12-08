@@ -19,9 +19,8 @@ const (
 	backendGoCIContractDirectory = "infra/contract"
 	// backendGoCIContractGoMod 是 infra/contract 的 go.mod，setup-go 的 Go 版本以它為準。
 	backendGoCIContractGoMod = "infra/contract/go.mod"
-	// backendGoCIAIParserPackage 是這個 workflow 在 infra/contract 執行的子套件，其他子套件由 Infra CI 或 Backend CI 負責
-	// (Infra CI 以 ./... 執行整個模組，所以 ./aiparser 在 infra/** 變更時也會由它重跑)。
-	backendGoCIAIParserPackage = "./aiparser"
+	// backendGoCIModuleDirectory 是 Go 後端程式的模組所在的資料夾，test job 的 go test 要在這裡執行 (寫在 job 層級的 defaults.run.working-directory)。
+	backendGoCIModuleDirectory = "apps/backend-go"
 	// backendGoCIFormatJob 是 Backend Go CI 以 gofmt 檢查格式的 job 名稱，唯讀、不寫入；格式不符時由 format-autofix 修正。
 	backendGoCIFormatJob = "format"
 	// backendGoCIFormatFailureClause 是 format job 最後一個「不會自動修正時失敗」的步驟，if 必須有的「gofmt 檢查有問題」條件：
@@ -44,18 +43,30 @@ const (
 	backendGoCIImageJob = "image"
 )
 
+// backendGoCIAIParserPackages 是 aiparser-contract job 在 infra/contract 執行的 go test 必須依序列出的套件，不多也不少：
+// 根套件 (.) 與 AI 解析器模板的一致性檢查 (aiparser 子套件)；其他子套件由 Infra CI 或 Backend CI 負責
+// (Infra CI 以 ./... 執行整個模組，所以 ./aiparser 在 infra/** 變更時也會由它重跑)。
+// 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測；Backend Go CD 只等 Backend Go CI，
+// 這些自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以 Backend Go CI 也要執行根套件 (觸發路徑本來就含根套件的檔案)。
+var backendGoCIAIParserPackages = []string{".", "./aiparser"}
+
+// backendGoCIModulePackages 是 test job 在 apps/backend-go 執行的 go test 必須列出的套件：只有一個 "./..."，涵蓋 Go 後端整個模組，
+// 之後新增套件也會自動被執行；其中的 infra_contract_test.go 會讀模組以外的 infra/platform/api-gateway.yaml 與 infra/photo-resources.yaml，
+// 所以也要帶 -count=1，不然 Go 可能沿用上次的測試結果，模板改了也沒有重新檢查。
+var backendGoCIModulePackages = []string{"./..."}
+
 // backendGoCIExpectedPaths 是 Backend Go CI 的 push 與 pull_request 觸發路徑，必須恰好等於這份清單 (不含 infra/**)：
 // Go 程式 (含版號檔 apps/backend-go/VERSION) 與它的測試資料、AI 解析器的模板與兩個環境的參數檔 (測試與正式)、
 // Go 一致性測試會讀取的兩份共用模板，以及 infra/contract 與 workflow 本身。
 // 正式參數檔 infra/params/prod-ai-parser.json 也要觸發：Backend Go CD 接在這個 workflow 之後，它的變更要先經過 Go 的一致性檢查，
 // 也要讓 Backend Go CD 跑起來，才能在版號沒有 bump 時輸出「Go 程式、模板或正式參數檔有變更」的略過說明。
-// 兩份共用模板被納入的原因：photo-resources.yaml 含圖片主機清單，api-gateway.yaml 含 AI 路由 (POST /api/photos/agent) 與
+// 兩份共用模板被納入的原因：photo-resources.yaml 含圖片主機清單，infra/platform/api-gateway.yaml 含 AI 路由 (POST /api/photos/agent) 與
 // 呼叫 Go 函式的權限路徑，apps/backend-go/infra_contract_test.go 會逐字比對它們與 Go 常數，模板變動時要重跑，避免兩邊悄悄對不上。
 var backendGoCIExpectedPaths = []string{
 	"apps/backend-go/**",
 	"apps/backend/tests/fixtures/**",
 	"infra/ai-parser.yaml",
-	"infra/api-gateway.yaml",
+	"infra/platform/api-gateway.yaml",
 	"infra/photo-resources.yaml",
 	"infra/params/test-ai-parser.json",
 	"infra/params/prod-ai-parser.json",
@@ -148,27 +159,41 @@ func TestBackendGoCIWorkflowPermissions(t *testing.T) {
 	}
 }
 
-// TestBackendGoCIAIParserContractJob 確認剛好有一個 job 在 infra/contract 執行 go test -race ./aiparser，
-// 這個 job 的權限只有 contents: read、checkout 不保存憑證、Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前。
-func TestBackendGoCIAIParserContractJob(t *testing.T) {
+// TestBackendGoCIGoTestJobs 確認 Backend Go CI 剛好有兩個 job 執行 go test：test (在 apps/backend-go 測 Go 後端) 與 aiparser-contract (在 infra/contract 測 AI 解析器模板)；
+// 其他 job (例如 format、image) 不能另外執行 go test，不然多出來的指令沒有任何檢查看守。
+// 兩個 job 各自的 go test 指令由 TestBackendGoCITestJob 與 TestBackendGoCIAIParserContractJob 逐字檢查。
+func TestBackendGoCIGoTestJobs(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	names, steps := backendGoCIJobSteps(t, workflow)
 
-	var matching []string
+	var testJobs []string
 	for _, name := range names {
 		_, found := findStep(steps[name], func(step stepView) bool {
-			return slices.ContainsFunc(findCommands(step.Run, "go", "test"), func(command []string) bool {
-				return slices.Contains(command, backendGoCIAIParserPackage)
-			})
+			return len(findCommands(step.Run, "go", "test")) > 0
 		})
 		if found {
-			matching = append(matching, name)
+			testJobs = append(testJobs, name)
 		}
 	}
-	if len(matching) != 1 {
-		t.Fatalf("Backend Go CI 必須剛好有一個 job 執行 go test %s，實際有 %d 個 (%q)", backendGoCIAIParserPackage, len(matching), matching)
+	want := []string{backendGoCIAIParserContractJob, backendGoCITestJob}
+	if !slices.Equal(slices.Sorted(slices.Values(testJobs)), want) {
+		t.Errorf("Backend Go CI 必須剛好有 %q 這兩個 job 執行 go test，實際執行的 job 是 %q", want, testJobs)
 	}
-	jobName := matching[0]
+}
+
+// TestBackendGoCIAIParserContractJob 確認 aiparser-contract 這個 job 在 infra/contract 執行 go test，只測根套件 (.) 與 ./aiparser：
+// 這個 job 的權限只有 contents: read、checkout 不保存憑證、Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前；
+// 整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，它所在步驟實際的工作目錄是 infra/contract
+// (以實際生效的值判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
+// 而且指令與步驟的 run 都逐字等於 go test -race -count=1 . ./aiparser
+// (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；
+// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
+func TestBackendGoCIAIParserContractJob(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	_, steps := backendGoCIJobSteps(t, workflow)
+
+	jobName := backendGoCIAIParserContractJob
 	job := mustJob(t, workflow, jobName)
 	own := steps[jobName]
 
@@ -201,36 +226,60 @@ func TestBackendGoCIAIParserContractJob(t *testing.T) {
 		t.Errorf("Go 版本必須取自 %s，實際是 %q", backendGoCIContractGoMod, setupGo.With["go-version-file"])
 	}
 
-	testStep, ok := findStep(own, func(step stepView) bool {
-		return len(findCommands(step.Run, "go", "test")) > 0
+	// 收集整個 job 所有步驟的 go test，必須剛好一個：不能只看第一個含 go test 的步驟，後面另外多加的 go test 也要被看到
+	goTest := requireSingleGoTest(t, jobName, own)
+	// 契約測試是 Backend Go CD 部署前的關卡：job 與執行 go test 的步驟都必須無條件執行，不能被 if 略過 (例如只在 pull_request 執行、main 的 push 略過)、被 continue-on-error 放行，job 也不能有 needs
+	requireUnconditionalChecks(t, jobName, job, goTest.Step)
+	if setupGo.Index >= goTest.Step.Index {
+		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
+	}
+	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
+	requireStepWorkingDirectory(t, workflow, jobName, goTest.Step, "go test", backendGoCIContractDirectory)
+	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 . ./aiparser：少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
+	// 少列根套件 (.)，根套件的自測就沒有任何會擋住 Backend Go CD 的 CI 執行；
+	// 多加 -run、-short 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
+	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend Go CD 照樣部署
+	requireExactGoTestStep(t, goTest, backendGoCIAIParserPackages...)
+	// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (寫進 $GITHUB_ENV 或 go env -w)：
+	// Go 會把 GOFLAGS 當成額外的參數，設成 -run=^$ 就是指令與 run 一個字都沒變、卻一個測試都不執行，CI 照樣成功，Backend Go CD 照樣部署 (共用的規則見 goFlagsProblems)
+	requireNoGoFlags(t, workflow, jobName, job, own)
+}
+
+// TestBackendGoCITestJob 確認 test job 在 apps/backend-go 測 Go 後端：安裝 Go 在測試之前；
+// 整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，它實際的工作目錄是 apps/backend-go
+// (這個 job 把工作目錄寫在 job 層級的 defaults.run.working-directory，步驟自己沒寫時就用它；步驟若自己指定了別的資料夾，以步驟為準)，
+// 而且指令與步驟的 run 都逐字等於 go test -race -count=1 ./...
+// (不能少掉 -count=1：apps/backend-go 的 infra_contract_test.go 會讀模組以外的模板，少了它 Go 可能沿用上次的測試結果；
+// 也不能多加 -run、-short 等選項，或改列別的套件；
+// run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
+func TestBackendGoCITestJob(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	_, steps := backendGoCIJobSteps(t, workflow)
+	own := steps[backendGoCITestJob]
+
+	setupGo, ok := findStep(own, func(step stepView) bool {
+		return strings.HasPrefix(step.Uses, backendGoCISetupGoActionPrefix)
 	})
 	if !ok {
-		t.Fatalf("job %s 必須執行 go test", jobName)
-	}
-	if setupGo.Index >= testStep.Index {
-		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, testStep.Index+1)
-	}
-	if testStep.WorkingDirectory != backendGoCIContractDirectory {
-		t.Errorf("go test 必須在 %s 目錄執行，實際是 %q", backendGoCIContractDirectory, testStep.WorkingDirectory)
+		t.Fatalf("job %s 必須以 actions/setup-go 安裝 Go", backendGoCITestJob)
 	}
 
-	testCommands := findCommands(testStep.Run, "go", "test")
-	if len(testCommands) != 1 {
-		t.Fatalf("job %s 必須剛好有一個 go test 指令，實際有 %d 個", jobName, len(testCommands))
+	// 收集整個 job 所有步驟的 go test，必須剛好一個
+	goTest := requireSingleGoTest(t, backendGoCITestJob, own)
+	// Go 後端測試是 Backend Go CD 部署前的關卡：job 與執行 go test 的步驟都必須無條件執行，不能被 if 略過 (例如只在 pull_request 執行、main 的 push 略過)、被 continue-on-error 放行，job 也不能有 needs
+	requireUnconditionalChecks(t, backendGoCITestJob, mustJob(t, workflow, backendGoCITestJob), goTest.Step)
+	if setupGo.Index >= goTest.Step.Index {
+		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}
-	command := testCommands[0]
-	if !slices.Contains(command, "-race") {
-		t.Errorf("go test 必須加上 -race，實際的指令是 %q", command)
-	}
-	var packages []string
-	for _, token := range command {
-		if strings.HasPrefix(token, "./") {
-			packages = append(packages, token)
-		}
-	}
-	if !slices.Equal(packages, []string{backendGoCIAIParserPackage}) {
-		t.Errorf("go test 必須剛好測試 %s，實際是 %q", backendGoCIAIParserPackage, packages)
-	}
+	// 以實際生效的工作目錄判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory
+	requireStepWorkingDirectory(t, workflow, backendGoCITestJob, goTest.Step, "go test", backendGoCIModuleDirectory)
+	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 ./...：少掉 -count=1，Go 可能沿用上次的測試結果，api-gateway.yaml 改了也沒有重新檢查；
+	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend Go CD 照樣部署
+	requireExactGoTestStep(t, goTest, backendGoCIModulePackages...)
+	// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (寫進 $GITHUB_ENV 或 go env -w)：
+	// Go 會把 GOFLAGS 當成額外的參數，設成 -run=^$ 就是指令與 run 一個字都沒變、卻一個測試都不執行，CI 照樣成功，Backend Go CD 照樣部署 (共用的規則見 goFlagsProblems)
+	requireNoGoFlags(t, workflow, backendGoCITestJob, mustJob(t, workflow, backendGoCITestJob), own)
 }
 
 // TestBackendGoCINoTemplateLint 確認 Backend Go CI 沒有對全部模板執行 cfn-lint，全部模板的檢查已移到 Infra CI。

@@ -214,7 +214,7 @@ Dockerfile 使用 Go 1.27.4 建置 Linux Lambda 執行檔，並依 Docker BuildK
 ```bash
 gofmt -l .               # 必須沒有任何輸出
 go vet ./...
-go test -race ./...
+go test -race -count=1 ./...
 ```
 
 測試使用替身與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼、S3 任務狀態、背景派送、條件認領、逾期收斂、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。測試會讀取共用 fixture `../backend/tests/fixtures/ai-photo-jobs.json`，以及 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 只核對 Go 常數與模板字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
@@ -227,20 +227,21 @@ go test -race ./...
 | --- | --- | --- |
 | Go 常數與模板字面值的一致性：API 模板的 AI 路由與呼叫權限路徑等於 `agentPhotoPath`、模型名稱符合 Go 的規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN` 而沒有 `ANTHROPIC_API_KEY`、兩份模板（`infra/photo-resources.yaml`、`infra/ai-parser.yaml`）的圖片主機清單等於 Go 的核准清單 | `apps/backend-go/infra_contract_test.go` | Backend Go CI |
 | AI 解析器模板 `infra/ai-parser.yaml` 的結構不變量：Go 角色只對單一 secret 授權、刪除政策分類、export 名稱、權限邊界、環境變數與固定值 | `infra/contract/aiparser` | Backend Go CI |
-| 兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）的結構不變量：不含 Go 資源、AI 路由、整合與呼叫權限在測試與正式兩個環境一律建立（沒有開關）、刪除政策分類、自呼叫權限、export 名稱、正式環境沒有公開入口 | `infra/contract/shared` | Backend CI 的模板檢查 job |
+| photo-resources 模板（`infra/photo-resources.yaml`）的結構不變量：不含 Go 資源、刪除政策分類、自呼叫權限、export 名稱、正式環境沒有公開入口 | `infra/contract/shared` | Backend CI 的模板檢查 job |
+| 平台的 API Gateway 模板（`infra/platform/api-gateway.yaml`）的結構不變量：AI 路由、整合與呼叫權限在測試與正式兩個環境一律建立（沒有開關）、刪除政策分類、匯入的名稱都有對應的 export、正式環境沒有公開入口 | `infra/contract/platform` | Platform CI 的 `contract-tests` job |
 | 帳戶基礎模板 `infra/account-bootstrap.yaml` 的信任與權限範圍，以及模板與參數檔不含帳號 ID | `infra/contract/account` | Infra CI |
-| workflow 的結構：觸發條件、來源條件、權限分配、concurrency、映像標籤格式、每次部署都傳入參數檔，以及 Backend Go CD 的版號檔、略過、與 Python 發版線互不重疊 | `infra/contract/workflows` | Infra CI |
+| workflow 的結構：觸發條件、來源條件、權限分配、concurrency、映像標籤格式、每次部署都傳入參數檔，以及 Backend Go CD 的版號檔、略過、與 Python、平台兩條發版線互不重疊 | `infra/contract/workflows` | Infra CI |
 
 在 repo 根目錄可以這樣在本機執行 `infra/contract`：
 
 ```bash
 cd infra/contract
-go test -race ./...
+go test -race -count=1 ./...
 ```
 
 ## 部署與發版
 
-兩個環境共用同一份 AI 解析器模板（`infra/ai-parser.yaml`），以參數 `Environment` 區分；API 的 `POST /api/photos/agent` 路由、整合與呼叫權限在兩個環境都有（沒有開關，由 `infra/api-gateway.yaml` 一律建立）。
+兩個環境共用同一份 AI 解析器模板（`infra/ai-parser.yaml`），以參數 `Environment` 區分；API 的 `POST /api/photos/agent` 路由、整合與呼叫權限在兩個環境都有（沒有開關，由 `infra/platform/api-gateway.yaml` 一律建立）。
 
 ### 測試環境的部署
 
@@ -255,7 +256,7 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 - **版號**：`apps/backend-go/VERSION`，純文字，只有一行 X.Y.Z（第一個發布的版本是 `1.0.1`）。Go 程式、AI 解析器模板（`infra/ai-parser.yaml`）或它的正式參數檔（`infra/params/prod-ai-parser.json`）有變動，都要 bump 這個版號才會部署；新功能或行為變更 bump minor，bug 修正 bump patch（規則見根目錄的 `CLAUDE.md`）。
 - **流程**：合併到 `main` 後，Backend Go CI 成功會觸發 **Backend Go CD**（`.github/workflows/backend-go-cd.yml`）：在沒有 AWS 權限的 job 以 `apps/backend-go/Dockerfile` 建置 `linux/amd64` 映像，推送到正式 Go ECR repository（標籤 `<版號>-<commit 前 12 碼>`），以 GitHub OIDC 取得正式部署角色，經正式 CloudFormation 執行角色更新 `prod-ai-parser`（傳入 `infra/params/prod-ai-parser.json` 與以 digest 指定的 `GoImageUri`），更新成功後才在部署的 commit 上建立 `backend-go-v<版號>` tag 與 Release。更新失敗時 CloudFormation 回滾，Backend Go CD 失敗，不建立 tag 與 Release。
 - **版號已發布時略過，不是失敗**：只改 Go 程式、模板或正式參數檔、沒有 bump 版號的合併，Backend Go CD 不建置、不更新任何 stack，只輸出 notice，逐一註明自上一個 Go tag 以來 `apps/backend-go`、`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 各自有沒有變更（每個路徑一行）；有變更代表還沒部署，要 bump 版號才會套用。Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 宣告的版號；tag 不存在才要求版號等於 `main` 宣告的版號，不相等時失敗（避免較舊的 commit 在較新的版本之後才部署）。
-- **與 Python 互相獨立**：Backend Go CD 只更新 `prod-ai-parser`，不更新 `prod-photo-resources` 與 `prod-api-gateway`；Python 發版（Backend CD）也不會重新部署 Go。兩者共用同一個可重複使用的部署 workflow（`.github/workflows/deploy-backend-component.yml`），保護措施相同（只部署 `main` 上由 push 觸發的 commit、版號必須等於 `main` 宣告的版號、部署 job 不執行該 commit 的腳本等）。同一次合併同時改到兩條發版線互相依賴的檔案時，先發提供 export 或讀取資料的一方（規則見 [`infra/README.md`](../../infra/README.md) 的「兩條發版線的部署順序」）。
+- **與 Python、平台互相獨立**：Backend Go CD 只更新 `prod-ai-parser`，不更新 `prod-photo-resources`（由 Backend CD 負責）與 `prod-api-gateway`（由 Platform CD 負責）；Python 發版（Backend CD）與平台發版（Platform CD）也不會重新部署 Go。三條發版線（Python、Go、平台）共用同一個可重複使用的部署 workflow（`.github/workflows/deploy-component.yml`），保護措施相同（只部署 `main` 上由 push 觸發的 commit、版號必須等於 `main` 宣告的版號、部署 job 不執行該 commit 的腳本等）。同一次合併同時改到發版線之間互相依賴的檔案時，先發提供 export 或讀取資料的一方（規則見 [`infra/README.md`](../../infra/README.md) 的「三條發版線的部署順序」）。
 - **正式 secret**：Anthropic 金鑰放在使用者在 Secrets Manager 建立的正式 secret，名稱在 `prod/` 之下，內容是 JSON，頂層欄位是 `ANTHROPIC_API_KEY`（與測試 secret 相同）。secret 的 ARN 含帳號 ID，不寫進 repo 或 GitHub：只在本機第一次建立 `prod-ai-parser` 時給定，之後 Backend Go CD 的更新不傳它，沿用 stack 上的現值。
 - **首次建立 `prod-ai-parser`** 與其他正式操作（緊急回復、金鑰輪替）見 [`infra/README.md`](../../infra/README.md)。
 
@@ -291,4 +292,4 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 
    - **所需權限**：`lambda:PutFunctionConcurrency`、`lambda:DeleteFunctionConcurrency`、`apigateway:PATCH` 都來自上線 AI 解析時新增的 `NaverProdDeployerPolicy` 版本；兩個 Lambda 權限已在演練中確認足夠，備案的 `apigateway:PATCH` 尚未實測。
 
-2. **長期關閉**：AI 路由沒有開關，要修改 `infra/api-gateway.yaml` 移除 AI 路由、整合與呼叫權限（必要時一併移除 Python 的 `AI_IMAGE_HOSTS`），經 PR 並 bump 後端版號由 Backend CD 部署；同時發布 Web 版本，移除網站的「使用 AI 解析」開關。在那之前，立即止血的設定維持不動。
+2. **長期關閉**：AI 路由沒有開關，要修改 `infra/platform/api-gateway.yaml` 移除 AI 路由、整合與呼叫權限，經 PR 並 bump 平台版號（`infra/platform/VERSION`）由 Platform CD 部署；若一併移除 Python 的 `AI_IMAGE_HOSTS`（在 `infra/photo-resources.yaml`），另外 bump 後端版號由 Backend CD 部署；同時發布 Web 版本，移除網站的「使用 AI 解析」開關。在那之前，立即止血的設定維持不動。

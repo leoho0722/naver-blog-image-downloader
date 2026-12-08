@@ -54,7 +54,7 @@ S3_BUCKET_NAME=your_s3_bucket_name
 
 | 環境 | 怎麼部署 | 說明 |
 |------|----------|------|
-| 正式 | 合併到 `main`，由 **Backend CD** 自動部署 | 以 GitHub OIDC 取得正式部署角色，建好映像後經 CloudFormation 依序更新 `prod-photo-resources` 與 `prod-api-gateway`，兩個 stack 都成功才建立 tag 與 Release |
+| 正式 | 合併到 `main`，由 **Backend CD** 自動部署 | 以 GitHub OIDC 取得正式部署角色，建好映像後經 CloudFormation 只更新 `prod-photo-resources`，更新成功才建立 tag 與 Release。API Gateway（`prod-api-gateway`）由 **Platform CD** 部署，有自己的版號（`infra/platform/VERSION`） |
 | 測試 | 手動執行 **Deploy Test** workflow（`.github/workflows/deploy-test.yml`） | 輸入要部署的分支或 commit，映像取自該 commit，模板與參數檔一律取自 `main`；合併到 `main` 不會部署測試環境 |
 | 帳戶基礎（部署角色、執行角色、ECR repository） | 本機以暫時啟用的 `naver-prod-deployer` 部署 | 不由 CD 部署；步驟見 [`infra/README.md`](../../../infra/README.md) |
 
@@ -132,20 +132,20 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 ## CI/CD（GitHub Actions）
 
-- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、兩份共用模板（`infra/photo-resources.yaml`、`infra/api-gateway.yaml`）、四份對應的參數檔與 `infra/contract/shared/**` 有變動時觸發，包含五個 job；同一個 PR 有新的推送時會取消還在執行的舊 run，`push` 到 `main` 與手動執行的 run 各自獨立、不會被取消：
+- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、photo-resources 模板（`infra/photo-resources.yaml`）、它的兩份參數檔（正式與測試）與 `infra/contract/shared/**` 有變動時觸發，包含五個 job；同一個 PR 有新的推送時會取消還在執行的舊 run，`push` 到 `main` 與手動執行的 run 各自獨立、不會被取消：
   - `lint`：唯讀的 Ruff lint + format 檢查（以 uv 安裝 `uv.lock` 鎖定版本的 ruff，checkout 不保存憑證）。檢查的是 PR 分支最新的 commit；不會自動修正的情況（`push`、手動執行、來自 fork 的 PR）有問題就直接 fail。來自本 repo 的 PR 上有問題時這個 job 維持通過，改由 `lint-autofix` 修正並回報結果；這幾個 CI 有 paths 過濾，沒觸發的 workflow 會讓必要檢查一直停在等待，目前不建議把它們的 job 設成分支保護的必要檢查；之後要設時三個修正 job 也要計入。詳見 [`infra/README.md`](../../../infra/README.md) 的「workflow 一覽」。
   - `lint-autofix`：只在來自本 repo 的 PR 上、`lint` 發現問題時執行（fork 的 PR 拿不到 App 的私鑰，修正推不回 fork），以 GitHub App 的安裝 token checkout 並推回修正（`GITHUB_TOKEN` 只能讀取），推回的 commit 會觸發 CI，修正 commit 的作者是 App 的 bot（App 與 repo 設定見 [`infra/README.md`](../../../infra/README.md) 的「GitHub App 與 repo 設定」）；只套用 Ruff 的安全修正（`ruff check --fix`，不帶 `--unsafe-fixes`）與 `ruff format`，修正後先檢查，通過才把變更 commit 回 PR branch；仍有問題就不推回任何修正、讓 PR 失敗，由人在本機處理（先檢查再推回，修不掉的問題不會被推回 PR 分支）。和 Backend Go CI、Web CI 的 `format-autofix` 排隊執行（共用同一個 concurrency group），三邊同時有問題時不會互相讓推送被拒。
   - `test`：以 `uv sync --locked` 安裝 `uv.lock` 鎖定的依賴後執行 Python 單元測試；`uv.lock` 與 `pyproject.toml` 不一致時直接失敗。
-  - `templates`：對兩份共用模板執行 `cfn-lint`，並執行 `infra/contract` 的 `shared` 一致性測試，作為部署到正式環境前的關卡。
+  - `templates`：對 photo-resources 模板執行 `cfn-lint`，並執行 `infra/contract` 的 `shared` 一致性測試，作為部署到正式環境前的關卡。
   - `image`：以和 Backend CD 相同的旗標（關閉 provenance 與 SBOM、`linux/amd64`）建置 Python 映像，只建置、不推送，沒有任何 AWS 權限；Dockerfile 或依賴出錯在 PR 階段就會發現。
 - **Backend CD**（`.github/workflows/backend-cd.yml`）：Backend CI 成功後透過 `workflow_run` 觸發。三個 job 都只處理「本 repo 推送到 `main` 的 commit」：CI 必須成功、由 `push` 觸發、來源 repository 是本 repo（不是 fork）、分支是 `main`，而且 checkout 的 commit 必須是 `origin/main` 的祖先，否則 job 失敗。
-  1. **build**（只有 `contents: read`，沒有任何 AWS 權限）：從 `apps/backend/pyproject.toml` 讀取 `project.version`，組成 `backend-v<semver>` tag；該 tag 已存在即 fail（強制發版前先 bump version）；建構 Docker 映像並存成 artifact（保存 1 天）。
-  2. **deploy**（`environment: production`，唯一能申請 OIDC token 的 job）：載入 build 建好的映像，以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR；再以映像 digest、`infra/params/` 的參數檔與正式 CloudFormation 執行角色，依序更新 `prod-photo-resources` 與 `prod-api-gateway`。這個 job 不安裝任何套件，也不執行該 commit 的腳本。
+  1. **build**（只有 `contents: read`，沒有任何 AWS 權限）：從 `apps/backend/pyproject.toml` 讀取 `project.version`，組成 `backend-v<semver>` tag；該 tag 已存在時略過並輸出 notice（不建置、不部署，見下方「發版流程」）；建構 Docker 映像並存成 artifact（保存 1 天）。
+  2. **deploy**（`environment: production`，唯一能申請 OIDC token 的 job）：載入 build 建好的映像，以標籤 `<version>-<commit 前 12 碼>` 推送到正式 ECR；再以映像 digest、`infra/params/` 的參數檔與正式 CloudFormation 執行角色，只更新 `prod-photo-resources`（API Gateway 由 Platform CD 負責）。這個 job 不安裝任何套件，也不執行該 commit 的腳本。
   3. **release**（只有 `contents: write`）：取得自上次 tag 以來的 commit 記錄；在 macOS runner 以 LKAIKit 的 `lkai`（供應商與模型設定於 `.github/lkai.json`）生成正體中文 Release Notes；在已部署的 commit 上建立 git tag `backend-v<semver>` 並發布 GitHub Release。
 
 **GitHub 設定**：`production` environment（部署分支只允許 `main`）的 secret `AWS_ACCOUNT_ID` 與變數 `AWS_REGION`；repository secret `LKAI_ANTHROPIC_API_KEY`（Release Notes）。Backend CD 不再使用任何 AWS 金鑰。
 
-**發版流程**：在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），它會同時修改 `pyproject.toml` 的 `project.version` 與 `uv.lock` 裡記錄的專案版號（只改 `pyproject.toml` 的話，CI 的 `uv sync --locked` 會失敗；手動改了就接著執行 `uv lock`）→ 經 PR merge 到 main → Backend CI 綠 → Backend CD 自動部署並建立 `backend-v<version>` release。程式、共用模板或參數檔有變動都要 bump 版號，沒有 bump 時 Backend CD 在 build job 失敗、不部署。
+**發版流程**：在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），它會同時修改 `pyproject.toml` 的 `project.version` 與 `uv.lock` 裡記錄的專案版號（只改 `pyproject.toml` 的話，CI 的 `uv sync --locked` 會失敗；手動改了就接著執行 `uv lock`）→ 經 PR merge 到 main → Backend CI 綠 → Backend CD 自動部署並建立 `backend-v<version>` release。程式、photo-resources 模板或它的正式參數檔（`infra/params/prod-photo-resources.json`）有變動都要 bump 版號；沒有 bump 時 Backend CD 略過部署，只輸出 notice 列出尚未部署的變更。API Gateway 的模板或它的正式參數檔（`infra/params/prod-api-gateway.json`）有變動，則要 bump `infra/platform/VERSION`，由 Platform CD 部署。兩條 CD 只套用正式參數檔；只改測試參數檔（`infra/params/test-*.json`）時，合併到 `main` 後以 Deploy Test 套用到測試環境，不必 bump 版號。
 
 ## Lambda 函式設定
 

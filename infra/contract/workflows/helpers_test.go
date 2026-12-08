@@ -3,6 +3,8 @@ package workflows
 import (
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -510,6 +512,375 @@ func flagValues(command []string, flag string) (values []string, found bool) {
 	return values, true
 }
 
+// goTestCommandProblem 檢查 CI 的 go test 指令 (token 切片，含開頭的 go 與 test) 是否逐字等於 go test -race -count=1 <套件…>；
+// packages 是預期的套件，一個一個依序列出 (例如根套件 "." 與 "./platform")，指令裡的套件必須和它們完全一樣、順序也相同。
+// 符合時回傳空字串，不符合時回傳白話的說明 (含實際的指令與預期的指令)；實際的指令先經過 redactDigits 遮蔽 6 位以上的連續數字，因為說明會印在公開的 CI log 上。
+// 一定要逐字比對，不能只確認有 -race：多加 -run、-short 之類的選項，或多列、少列套件，
+// 都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功，看起來有檢查、其實什麼都沒檢查。
+// -count=1 是必備的：Go 判斷能不能沿用上次的測試結果時，不會重新檢查模組以外的檔案，
+// 而契約測試讀的模板、參數檔與 workflow 都在模組之外；CI 以 setup-go 還原快取時，只改模板可能直接顯示 (cached) 的成功結果，新模板沒有真的被檢查。
+// -count=2 或其他寫法也不接受 (只認 -count=1)；選項的順序不同也不接受，這樣各 CI 的寫法才會一致。
+func goTestCommandProblem(command []string, packages ...string) string {
+	// want 是預期的完整指令：go test -race -count=1 後面依序接預期的套件
+	want := expectedGoTestTokens(packages...)
+	if slices.Equal(command, want) {
+		return ""
+	}
+	return fmt.Sprintf("go test 指令必須逐字等於 %q，實際是 %q：少了 -count=1 會讓 Go 沿用上次的測試結果，多加 -run、-short 等選項，或多列、少列、換順序套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功", strings.Join(want, " "), redactDigits(strings.Join(command, " ")))
+}
+
+// expectedGoTestTokens 回傳 CI 的 go test 指令預期的 token：go test -race -count=1 後面依序接 packages (預期的套件，一個一個列出)。
+// 比對指令的 token (goTestCommandProblem) 與比對步驟的 run 全文 (goTestStepProblems) 都以它為準，兩邊的預期不會各寫一份而漸漸不一致。
+func expectedGoTestTokens(packages ...string) []string {
+	return append([]string{"go", "test", "-race", "-count=1"}, packages...)
+}
+
+// normalizeRun 把步驟的 run 整理成方便逐字比對的樣子，接續的規則和 bash 相同：
+// 行尾反斜線接續的行先接回一行，反斜線與換行直接刪除、不補空格，所以續行要靠下一行的縮排或上一行尾端的空白，才會和前一個參數隔開。
+// 例如 go test -race -count=1 .\ 接上下一行的 ./platform，bash 收到的是 ../platform，不是 . 與 ./platform 兩個參數。
+// 接回後再逐行處理：每一行去掉前後空白，只把空格與 tab 當成分隔、壓成一個空格 (不把不換行空格等其他空白字元當成分隔)，空白行丟掉，最後以換行把各行接起來。
+// 所以單行的指令與用反斜線分成好幾行的同一個指令整理出來相同，而 run 裡真的有另一行 (另一個指令或註解) 時，整理出來還是多行，不會被壓成同一行。
+// 反斜線後面還有空白不算接續 (shell 也不把它當接續)，不會被接起來。
+func normalizeRun(run string) string {
+	// lines 是整理後留下的每一行
+	var lines []string
+	for _, line := range strings.Split(strings.ReplaceAll(run, "\\\n", ""), "\n") {
+		// fields 是這一行依空格與 tab 切開的各段，不把其他空白字元 (例如不換行空格) 當成分隔
+		if fields := strings.FieldsFunc(line, func(r rune) bool { return r == ' ' || r == '\t' }); len(fields) > 0 {
+			lines = append(lines, strings.Join(fields, " "))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// exactRunProblem 檢查步驟的 run 是否逐字等於 expected (整理方式見 normalizeRun)；不需要 *testing.T，方便用表格測試涵蓋接受與拒絕的例子。
+// expected 必須是單行的指令，例如 go test -race -count=1 . ./platform 或 cfn-lint infra/platform/*.yaml；
+// 符合時回傳空字串，不符合時回傳白話的說明 (含預期與實際的內容，實際的內容會遮蔽 6 位以上的連續數字)。
+// 為什麼不能只比對從 run 抽出的指令：那樣看不到指令周圍的 shell 控制流程。
+// 在指令前加 exit 0 或 set +e、在後面加 || true 或 ; true、多一行其他指令，指令數量、參數、工作目錄與 if、continue-on-error 的檢查都照樣通過，
+// 但檢查沒有真的執行，或執行了卻沒有決定步驟的結果，CI 仍然顯示成功，CD 照樣部署。
+func exactRunProblem(run, expected string) string {
+	// actual 是整理後的 run
+	actual := normalizeRun(run)
+	if actual == expected {
+		return ""
+	}
+	return fmt.Sprintf("步驟的 run 必須只有一個指令，逐字等於 %q (行尾反斜線接續的行接回一行、去掉前後空白之後比對)，實際是 %q：指令前面加 exit 0 或 set +e、後面加 || true 或 ; true，或多一行其他指令，都會讓檢查沒有真的執行、或沒有決定步驟的結果，CI 仍然顯示成功，CD 照樣部署", expected, redactDigits(actual))
+}
+
+// stepRunProblem 檢查 step 的 run 是否逐字等於 expected (見 exactRunProblem)；符合時回傳空字串，不符合時回傳說明，開頭指出是第幾個步驟、步驟名稱是什麼。
+func stepRunProblem(step stepView, expected string) string {
+	problem := exactRunProblem(step.Run, expected)
+	if problem == "" {
+		return ""
+	}
+	return fmt.Sprintf("第 %d 個步驟 (%s)：%s", step.Index+1, redactDigits(step.Name), problem)
+}
+
+// requireExactRun 確認 step 的 run 逐字等於 expected (見 exactRunProblem)；不符合時讓測試失敗並顯示 stepRunProblem 的說明。
+// Platform CI 與 Backend CI 的 cfn-lint 步驟用它確認 run 裡只有那一個 cfn-lint 指令。
+func requireExactRun(t *testing.T, step stepView, expected string) {
+	t.Helper()
+	if problem := stepRunProblem(step, expected); problem != "" {
+		t.Error(problem)
+	}
+}
+
+// goTestInvocation 是 job 裡的一個 go test 指令，連同它所在的步驟。
+type goTestInvocation struct {
+	// Step 是指令所在的步驟，用來檢查它的工作目錄與它排在安裝 Go 之前還是之後。
+	Step stepView
+	// Command 是指令的 token，第一個是 go、第二個是 test。
+	Command []string
+}
+
+// collectGoTestCommands 收集一個 job 所有步驟裡的 go test 指令 (依步驟的順序，同一個步驟裡的指令也依出現的順序)，連同各自所在的步驟；一個都沒有時回傳空清單。
+// 不能只看第一個含 go test 的步驟：job 裡若另外多了一個 go test (例如排在後面、帶了 -run 篩選或測別的套件)，
+// 只看第一個步驟就看不到它，多出來的指令沒有被任何檢查看守。
+func collectGoTestCommands(steps []stepView) []goTestInvocation {
+	var invocations []goTestInvocation
+	for _, step := range steps {
+		for _, command := range findCommands(step.Run, "go", "test") {
+			invocations = append(invocations, goTestInvocation{Step: step, Command: command})
+		}
+	}
+	return invocations
+}
+
+// requireSingleGoTest 確認一個 job 所有步驟 (steps) 合起來剛好只有一個 go test 指令，回傳它連同所在的步驟；
+// 沒有或超過一個時讓測試立刻失敗，訊息列出每一個 go test 所在的步驟與指令。jobName 只用在失敗訊息。
+// 剛好一個才能讓逐字比對 (requireExactGoTestStep) 涵蓋這個 job 所有的測試。
+func requireSingleGoTest(t *testing.T, jobName string, steps []stepView) goTestInvocation {
+	t.Helper()
+	invocations := collectGoTestCommands(steps)
+	if len(invocations) != 1 {
+		found := make([]string, 0, len(invocations))
+		for _, invocation := range invocations {
+			found = append(found, fmt.Sprintf("第 %d 個步驟 (%s) 的 %s", invocation.Step.Index+1, invocation.Step.Name, strings.Join(invocation.Command, " ")))
+		}
+		t.Fatalf("job %s 的所有步驟合起來必須剛好有一個 go test 指令，實際有 %d 個：%s", jobName, len(invocations), redactDigits(strings.Join(found, "；")))
+	}
+	return invocations[0]
+}
+
+// goTestStepProblems 檢查 job 裡那個 go test 步驟 (requireSingleGoTest 的回傳值)，回傳所有問題 (沒有問題時是空清單)；不需要 *testing.T，方便用表格測試涵蓋通過與不通過的例子。
+// 先確認指令本身逐字等於 go test -race -count=1 <套件…> (goTestCommandProblem)，再確認所在步驟的 run 去掉前後空白、把反斜線續行接回一行之後也逐字等於它 (stepRunProblem)：
+// 指令本身對，不代表整個步驟就對，指令前加 exit 0、後面加 || true 或 ; true、多一行其他指令時，指令本身仍然是對的，只有檢查 run 全文才抓得到。
+// 指令本身就不符時只回報指令的問題：run 一定也不符，再回報一次只是重複同一件事。
+// packages 是預期的套件 (依序列出，見 goTestCommandProblem)。
+func goTestStepProblems(goTest goTestInvocation, packages ...string) []string {
+	if problem := goTestCommandProblem(goTest.Command, packages...); problem != "" {
+		return []string{problem}
+	}
+	if problem := stepRunProblem(goTest.Step, strings.Join(expectedGoTestTokens(packages...), " ")); problem != "" {
+		return []string{problem}
+	}
+	return nil
+}
+
+// requireExactGoTestStep 確認 job 裡那個 go test 步驟的指令與 run 全文都逐字等於 go test -race -count=1 <套件…> (見 goTestStepProblems)；
+// 不符合時讓測試失敗，每個問題一則訊息。goTest 是 requireSingleGoTest 的回傳值，packages 是預期的套件 (依序列出)。
+// Backend CI、Backend Go CI、Platform CI 與 Infra CI 共用這個檢查。
+func requireExactGoTestStep(t *testing.T, goTest goTestInvocation, packages ...string) {
+	t.Helper()
+	for _, problem := range goTestStepProblems(goTest, packages...) {
+		t.Error(problem)
+	}
+}
+
+// goFlagsName 是 Go 會當成額外參數讀取的環境變數名稱。
+// Go 只認大小寫完全相同的 GOFLAGS，檢查時為求保險不分大小寫 (見 isGoFlagsName 與 runMentionsGoFlags)，寧可多擋一個不會生效的寫法，也不要漏掉。
+const goFlagsName = "GOFLAGS"
+
+// goFlagsExplanation 是 GOFLAGS 相關問題訊息共用的白話說明：為什麼 go test 的指令與 run 全文都逐字比對過了，還要另外看守 GOFLAGS。
+const goFlagsExplanation = "Go 會把環境變數 GOFLAGS 當成額外的參數 (例如 -run=^$ 會讓一個測試都不執行)，go test 的指令與 run 一個字都沒變，CI 照樣顯示成功，看起來有檢查、其實什麼都沒檢查"
+
+// goFlagsRunFlattener 把 run 裡「接續行的反斜線與換行」、其餘的反斜線與單雙引號刪掉。
+// shell 會把行尾反斜線接續的行接回一行 (中間不補空格)，也會把 GO""FLAGS 這種被引號隔開的名稱當成 GOFLAGS；
+// 不先刪掉它們，echo GO\ 換行 FLAGS=... 與 echo "GO""FLAGS=..." 都能繞過「run 提到 GOFLAGS」的檢查。
+// 接續行 (反斜線加換行) 要排在單獨的反斜線之前，Replacer 依參數的順序比對。
+var goFlagsRunFlattener = strings.NewReplacer("\\\n", "", "\\", "", "\"", "", "'", "")
+
+// envView 是 workflow 或 job 層級的 env 解析後的樣子，只留下檢查 GOFLAGS 需要的資訊。
+type envView struct {
+	// Names 是 env 底下各個環境變數的名稱，順序和檔案裡寫的相同；沒有 env 或 env 是空的時是空清單。
+	Names []string
+	// Unreadable 為 true 表示 env 不是逐項列出的 mapping (例如整個 env 寫成 ${{ fromJSON(...) }} 這種運算式)，
+	// 檢查看不出裡面有沒有 GOFLAGS，所以一律當成問題。
+	Unreadable bool
+	// Raw 是 Unreadable 時 env 的原文 (純文字就是它的文字，其他寫法是一句說明)，只用在失敗訊息；Unreadable 為 false 時是空字串。
+	Raw string
+}
+
+// envViewOf 讀出 owner (workflow 最上層的 mapping 或 job 的 mapping) 底下 env 的樣子。
+// 沒有 env，或 env 後面沒有內容 (YAML 的 null) 時，等於沒有設任何環境變數；
+// env 是 mapping 時列出所有的名稱 (不看值，值是運算式也一樣)；
+// env 是其他寫法 (運算式、清單) 時回傳 Unreadable，由 goFlagsProblems 回報。
+// 步驟層級的 env 不經過這裡：jobSteps 載入步驟時就已經要求它是 mapping，不是的話測試立刻失敗。
+func envViewOf(owner *yaml.Node) envView {
+	node, ok := contract.Lookup(owner, "env")
+	if !ok {
+		return envView{}
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		return envView{Names: mappingKeys(node)}
+	case yaml.ScalarNode:
+		// env: 後面沒有內容或寫成 ~ (YAML 的 null) 時，沒有任何環境變數
+		if node.Tag == "!!null" || node.Value == "" {
+			return envView{}
+		}
+		return envView{Unreadable: true, Raw: node.Value}
+	default:
+		return envView{Unreadable: true, Raw: "(無法辨識的寫法)"}
+	}
+}
+
+// isGoFlagsName 判斷環境變數名稱是不是 GOFLAGS (不分大小寫)；GOFLAGS_NOTE 這種只是名稱開頭相同的不算。
+func isGoFlagsName(name string) bool {
+	return strings.EqualFold(name, goFlagsName)
+}
+
+// runMentionsGoFlags 判斷步驟的 run 有沒有提到 GOFLAGS (不分大小寫)：
+// 把 GOFLAGS=... 寫進 $GITHUB_ENV，或用 go env -w GOFLAGS=... 寫進 Go 的設定檔，都會改變後面 go test 實際收到的參數，兩種寫法都一定會寫出這個名稱。
+// 比對前先刪掉接續行與引號 (見 goFlagsRunFlattener)。
+// 這只是比對本專案自己寫的指令，不處理以變數拼接出名稱 (例如 GO${PART}FLAGS) 等刻意的混淆。
+func runMentionsGoFlags(run string) bool {
+	return strings.Contains(strings.ToUpper(goFlagsRunFlattener.Replace(run)), goFlagsName)
+}
+
+// goFlagsProblems 檢查一個 go test 所在的 job 有沒有可能被 GOFLAGS 悄悄改掉測試的參數，回傳所有問題 (沒有問題時是空清單)；
+// 不需要 *testing.T，方便用表格測試涵蓋通過與不通過的例子。
+// 為什麼要另外看守：go test 的指令與 run 全文 (goTestStepProblems) 都逐字比對了，但 Go 會讀環境變數 GOFLAGS 當成額外的參數：
+// 在 workflow、job 或步驟的 env 設 GOFLAGS: -run=^$，或在前一個步驟把它寫進 $GITHUB_ENV、用 go env -w GOFLAGS=... 寫進 Go 的設定檔，
+// 指令一個字都沒變，卻不會執行任何測試，CI 照樣成功。
+// 會回報 (順序固定)：
+//   - workflow 層級的 env 有 GOFLAGS，或寫法無法逐項確認 (例如整個 env 是運算式)；
+//   - job 層級的 env 有 GOFLAGS，或寫法無法逐項確認；
+//   - 依步驟的順序，每個步驟先看 env 有沒有 GOFLAGS，再看 run 有沒有提到 GOFLAGS。
+//
+// steps 是 go test 所在那個 job 的所有步驟 (不只 go test 那一步，前面任何步驟都可能寫進 $GITHUB_ENV)；
+// 其他 job 的環境不會影響這個 job，所以不用傳進來。jobName 只用在訊息，訊息裡的步驟名稱與無法讀取的 env 原文都先經過 redactDigits。
+func goFlagsProblems(jobName string, workflowEnv, jobEnv envView, steps []stepView) []string {
+	var problems []string
+	// checkEnv 檢查一個層級的 env；label 是這個層級在訊息裡的說法
+	checkEnv := func(label string, env envView) {
+		if env.Unreadable {
+			problems = append(problems, fmt.Sprintf("job %s 的 go test 會繼承 %s的 env，它不是逐項列出的環境變數 (%s)，看不出裡面有沒有 GOFLAGS，所以不接受：%s", jobName, label, redactDigits(env.Raw), goFlagsExplanation))
+			return
+		}
+		if slices.ContainsFunc(env.Names, isGoFlagsName) {
+			problems = append(problems, fmt.Sprintf("job %s 的 go test 會繼承 %s的 env，那裡設了 GOFLAGS：%s", jobName, label, goFlagsExplanation))
+		}
+	}
+	checkEnv("workflow 層級", workflowEnv)
+	checkEnv("job 層級", jobEnv)
+
+	for _, step := range steps {
+		// where 是這個步驟在訊息裡的說法：第幾個步驟與步驟名稱
+		where := fmt.Sprintf("job %s 的第 %d 個步驟 (%s)", jobName, step.Index+1, redactDigits(step.Name))
+		if slices.ContainsFunc(slices.Collect(maps.Keys(step.Env)), isGoFlagsName) {
+			problems = append(problems, fmt.Sprintf("%s 的 env 設了 GOFLAGS：%s", where, goFlagsExplanation))
+		}
+		if runMentionsGoFlags(step.Run) {
+			problems = append(problems, fmt.Sprintf("%s 的 run 提到 GOFLAGS：寫進 $GITHUB_ENV 或用 go env -w 設定，都會改變後面 go test 實際收到的參數，所以這個 job 的任何步驟都不能提到 GOFLAGS。%s", where, goFlagsExplanation))
+		}
+	}
+	return problems
+}
+
+// requireNoGoFlags 確認 go test 所在的 job 不會被 GOFLAGS 改掉測試的參數 (規則見 goFlagsProblems)；有問題時讓測試失敗，每個問題一則訊息。
+// workflow 是 job 所在的 workflow (讀 workflow 層級的 env)，job 是 job 的 mapping 節點 (讀 job 層級的 env)，
+// steps 是這個 job 所有解析後的步驟，jobName 只用在訊息。
+// Platform CI、Backend CI、Backend Go CI (契約套件與 apps/backend-go 兩個 job) 與 Infra CI 的 go test 看守都呼叫它，
+// 放在 requireExactGoTestStep 之後：兩者合起來，指令、run 全文與會改變參數的環境才都有人看守。
+func requireNoGoFlags(t *testing.T, workflow *contract.Workflow, jobName string, job *yaml.Node, steps []stepView) {
+	t.Helper()
+	for _, problem := range goFlagsProblems(jobName, envViewOf(workflow.Document), envViewOf(job), steps) {
+		t.Error(problem)
+	}
+}
+
+// jobGate 是 job 層級三個欄位解析後的樣子。這三個欄位都可能讓整個 job 被略過，或讓 job 失敗時 workflow 仍然成功。
+type jobGate struct {
+	// If 是 job 的 if 條件原文，沒有寫時是空字串 (job 一律執行，除非它依賴的 job 失敗)。
+	If string
+	// ContinueOnError 是 job 的 continue-on-error 原文，沒有寫時是空字串。
+	ContinueOnError string
+	// Needs 是 job 依賴的 job 名稱 (needs 可以寫成單一名稱或清單，這裡一律轉成清單)，沒有寫時是空清單。
+	Needs []string
+}
+
+// jobGateOf 讀出 job 節點的 if、continue-on-error 與 needs。
+// needs 若不是名稱也不是清單 (例如寫成 mapping，GitHub 本來就不接受這種寫法)，會放進一個說明用的項目，讓檢查一定看得到它，不會悄悄漏掉。
+func jobGateOf(job *yaml.Node) jobGate {
+	var gate jobGate
+	gate.If, _ = textAt(job, "if")
+	gate.ContinueOnError, _ = textAt(job, "continue-on-error")
+
+	needs, ok := contract.Lookup(job, "needs")
+	if !ok {
+		return gate
+	}
+	switch needs.Kind {
+	case yaml.ScalarNode:
+		// needs: 後面沒有內容 (YAML 的 null) 時值是空字串，等於沒有依賴
+		if needs.Value != "" {
+			gate.Needs = []string{needs.Value}
+		}
+	case yaml.SequenceNode:
+		for _, item := range needs.Content {
+			gate.Needs = append(gate.Needs, item.Value)
+		}
+	default:
+		gate.Needs = []string{"(無法辨識的寫法)"}
+	}
+	return gate
+}
+
+// unconditionalCheckProblems 檢查「必要檢查」的 job 與步驟是不是無條件執行，回傳所有問題 (沒有問題時是空清單)；不需要 *testing.T，方便用表格測試涵蓋通過與不通過的例子。
+// gate 是 job 層級的欄位 (jobGateOf)，steps 是要看守的步驟 (例如執行 go test 或 cfn-lint 的那一步)，jobName 只用在訊息。
+// 會回報：
+//   - job 層級的 if：條件不成立時整個 job 被略過；
+//   - job 層級的 continue-on-error (不是空字串也不是 false)：job 失敗會被放行；
+//   - job 層級的 needs：被依賴的 job 若被略過或失敗被放行，這個 job 也可能被略過，workflow 卻仍然成功，所以必要檢查的 job 不能依賴其他 job；
+//   - 指定步驟的 if：條件不成立時 (例如只在 pull_request 執行、main 的 push 略過) 步驟被略過；
+//   - 指定步驟的 continue-on-error (不是空字串也不是 false)：步驟失敗會被放行。
+//
+// 為什麼要這麼嚴：Platform CD、Backend CD 與 Backend Go CD 只看各自的 CI 整體結論是不是 success。
+// 必要檢查被略過或失敗被放行，CI 仍然是 success，CD 就會部署沒有通過檢查的模板。
+// Infra CI 沒有 CD，但看守共用同一套寫法，一併套用。
+func unconditionalCheckProblems(jobName string, gate jobGate, steps ...stepView) []string {
+	var problems []string
+	if gate.If != "" {
+		problems = append(problems, fmt.Sprintf("job %s 有 if 條件 (%s)：條件不成立時整個 job 會被略過，CI 仍會成功，CD 會部署沒有通過檢查的模板", jobName, redactDigits(gate.If)))
+	}
+	if gate.ContinueOnError != "" && gate.ContinueOnError != "false" {
+		problems = append(problems, fmt.Sprintf("job %s 設了 continue-on-error (%s)：job 失敗會被放行，CI 仍會成功，CD 會部署沒有通過檢查的模板", jobName, redactDigits(gate.ContinueOnError)))
+	}
+	if len(gate.Needs) > 0 {
+		problems = append(problems, fmt.Sprintf("job %s 有 needs (%s)：被依賴的 job 被略過或失敗被放行時，這個 job 也可能被略過而 workflow 仍然成功，所以必要檢查的 job 不能依賴其他 job", jobName, redactDigits(strings.Join(gate.Needs, "、"))))
+	}
+	for _, step := range steps {
+		if step.If != "" {
+			problems = append(problems, fmt.Sprintf("job %s 的第 %d 個步驟 (%s) 有 if 條件 (%s)：被略過時 CI 仍會成功，CD 會部署沒有通過檢查的模板", jobName, step.Index+1, step.Name, redactDigits(step.If)))
+		}
+		if step.ContinueOnError != "" && step.ContinueOnError != "false" {
+			problems = append(problems, fmt.Sprintf("job %s 的第 %d 個步驟 (%s) 設了 continue-on-error (%s)：步驟失敗會被放行，CI 仍會成功，CD 會部署沒有通過檢查的模板", jobName, step.Index+1, step.Name, redactDigits(step.ContinueOnError)))
+		}
+	}
+	return problems
+}
+
+// requireUnconditionalChecks 確認 job 與指定的步驟是無條件執行 (規則見 unconditionalCheckProblems)；有問題時讓測試失敗，每個問題一則訊息。
+// job 是 job 的 mapping 節點，steps 是要看守的步驟 (例如執行 go test 或 cfn-lint 的那一步)。
+func requireUnconditionalChecks(t *testing.T, jobName string, job *yaml.Node, steps ...stepView) {
+	t.Helper()
+	for _, problem := range unconditionalCheckProblems(jobName, jobGateOf(job), steps...) {
+		t.Error(problem)
+	}
+}
+
+// resolveStepWorkingDirectory 回傳 run 步驟實際的工作目錄：步驟自己有設 working-directory 就用它 (步驟優先，即使 job 的預設設了別的)，
+// 沒設時用 defaultDirectory (job 層級優先、再看 workflow 層級的預設，見 effectiveDefaultWorkingDirectory)；
+// 兩邊都沒設時是空字串，表示在 repo 根目錄執行。
+func resolveStepWorkingDirectory(step stepView, defaultDirectory string) string {
+	if step.WorkingDirectory != "" {
+		return step.WorkingDirectory
+	}
+	return defaultDirectory
+}
+
+// workflowStepWorkingDirectory 回傳 workflow 裡 jobName 這個 job 的 step 實際的工作目錄：
+// 讀出 job 層級與 workflow 層級的 defaults.run.working-directory (job 層級優先，見 effectiveDefaultWorkingDirectory)，再交給 resolveStepWorkingDirectory。
+// 找不到 job 時讓測試立刻失敗。
+func workflowStepWorkingDirectory(t *testing.T, workflow *contract.Workflow, jobName string, step stepView) string {
+	t.Helper()
+	job := mustJob(t, workflow, jobName)
+	workflowDefault, _ := textAt(workflow.Document, "defaults", "run", "working-directory")
+	jobDefault, _ := textAt(job, "defaults", "run", "working-directory")
+	return resolveStepWorkingDirectory(step, effectiveDefaultWorkingDirectory(workflowDefault, jobDefault))
+}
+
+// directoryText 把工作目錄轉成失敗訊息用的文字：空字串 (沒有設定) 表示在 repo 根目錄執行，寫成「repo 根目錄 (沒有設定 working-directory)」，其他的以 %q 的樣子印出。
+func directoryText(directory string) string {
+	if directory == "" {
+		return "repo 根目錄 (沒有設定 working-directory)"
+	}
+	return fmt.Sprintf("%q", redactDigits(directory))
+}
+
+// requireStepWorkingDirectory 確認 workflow 裡 jobName 這個 job 的 step 實際的工作目錄等於 want (空字串表示 repo 根目錄)；不符合時讓測試失敗。
+// 一律以實際生效的值判斷 (見 workflowStepWorkingDirectory)：步驟自己有寫 working-directory 就用它，沒寫時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory。
+// 只看步驟自己的欄位會誤判：步驟沒寫、預設設在 workflow 層級時，指令其實在別的資料夾執行，例如預期在 repo 根目錄展開 infra/platform/*.yaml 的 cfn-lint 變成在 infra 底下找不到檔案。
+// what 是這個步驟在做什麼 (例如 go test)，只用在失敗訊息。
+func requireStepWorkingDirectory(t *testing.T, workflow *contract.Workflow, jobName string, step stepView, what, want string) {
+	t.Helper()
+	if directory := workflowStepWorkingDirectory(t, workflow, jobName, step); directory != want {
+		t.Errorf("job %s 的 %s 必須在 %s 執行，實際生效的工作目錄是 %s (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory)", jobName, what, directoryText(want), directoryText(directory))
+	}
+}
+
 // allowedDockerCommands 是持有 OIDC 權限 (id-token: write) 的 deploy job 唯一允許的 docker 指令。
 // 每一項是 docker 後面必須接的詞 (從子指令開始)：載入 build job 建好的映像 (load)、確認映像存在 (image inspect，
 // 不含 image 的其他子指令)、改標籤 (tag)、推送到 ECR (push)，另外 docker login 若有出現也允許。
@@ -784,18 +1155,28 @@ func (stack productionStack) GetsImage() bool {
 
 // stackLinePattern 是 reusable workflow 的 stacks 輸入，每一行必須符合的格式，
 // 內容和 workflow 驗證輸入的步驟裡的 STACK_PATTERN 完全相同 (有測試逐字比對)：
-// <stack 名稱>|<模板>|<參數檔>|<映像參數名稱，沒有就留空>，括號依序是這四個欄位。
-// stack 必須以 prod- 開頭，模板在 infra/ 底下，參數檔是 infra/params/ 底下 prod- 開頭的 .json。
-const stackLinePattern = `^(prod-[a-z0-9-]+)[|](infra/[A-Za-z0-9._-]+\.yaml)[|](infra/params/prod-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$`
+// <stack 名稱>|<模板>|<參數檔>|<映像參數名稱，沒有就留空>，這四個欄位依序是第 1、2、4、5 組括號 (模板欄位裡的 platform/ 也是一組，是第 3 組，不是 platform/ 時是空的，用不到)。
+// stack 必須以 prod- 開頭，模板只能放在 infra/ 根目錄 (例如 infra/x.yaml) 或 infra/platform/ (例如 infra/platform/api-gateway.yaml)，這是白名單：
+// 其他子目錄 (例如 infra/params/、infra/contract/) 與兩層以上的路徑都不接受；新增發版線的模板目錄時，要明確改這個格式與它的看守測試。
+// 參數檔是 infra/params/ 底下 prod- 開頭的 .json。
+const stackLinePattern = `^(prod-[a-z0-9-]+)[|](infra/(platform/)?[A-Za-z0-9._-]+\.yaml)[|](infra/params/prod-[A-Za-z0-9._-]+\.json)[|]([A-Za-z][A-Za-z0-9]*)?$`
 
 // stackLine 是編譯過的 stackLinePattern。
 var stackLine = regexp.MustCompile(stackLinePattern)
 
-// parseStackLines 把 stacks 輸入的內容 (一行一個 stack，空白行略過) 解析成 stack 清單，順序和輸入相同，
-// 同時回傳所有不符規定的地方 (空清單代表全部符合)：格式不符的行、重複的 stack、
-// 沒有任何 stack，以及沒有任何 stack 接收映像參數 (建好的映像不會被部署)。
-// 規則和 reusable workflow 驗證輸入的步驟相同。
+// parseStackLines 解析「有映像」的發版線 (Backend CD、Backend Go CD) 的 stacks 輸入，
+// 規則見 parseStackLinesWithImage (hasImage 是 true)：至少要有一個 stack 接收映像參數。
 func parseStackLines(text string) (stacks []productionStack, problems []string) {
+	return parseStackLinesWithImage(text, true)
+}
+
+// parseStackLinesWithImage 把 stacks 輸入的內容 (一行一個 stack，空白行略過) 解析成 stack 清單，順序和輸入相同，
+// 同時回傳所有不符規定的地方 (空清單代表全部符合)：格式不符的行、重複的 stack、沒有任何 stack，
+// 以及接收映像參數的 stack 數量和「有沒有映像」對不上：
+// hasImage 是 true (呼叫端傳了三個映像輸入) 時至少要有一個 stack 接收映像參數 (否則建好的映像不會被部署)，
+// hasImage 是 false (沒有映像) 時不能有任何 stack 接收映像參數 (沒有映像位置可以傳給它)。
+// 規則和 reusable workflow 驗證輸入的步驟相同。
+func parseStackLinesWithImage(text string, hasImage bool) (stacks []productionStack, problems []string) {
 	seen := map[string]bool{}
 	imageStacks := 0
 	for _, line := range strings.Split(text, "\n") {
@@ -807,7 +1188,8 @@ func parseStackLines(text string) (stacks []productionStack, problems []string) 
 			problems = append(problems, fmt.Sprintf("這一行的格式不符，必須是 stack 名稱|模板|參數檔|映像參數名稱 (沒有映像參數就留空)：%q", redactDigits(line)))
 			continue
 		}
-		stack := productionStack{Name: match[1], Template: match[2], ParameterFile: match[3], ImageParameter: match[4]}
+		// 第 3 組括號是模板裡的 platform/，用不到，所以參數檔與映像參數名稱分別是第 4、5 組
+		stack := productionStack{Name: match[1], Template: match[2], ParameterFile: match[4], ImageParameter: match[5]}
 		if seen[stack.Name] {
 			problems = append(problems, fmt.Sprintf("stack %s 重複出現", stack.Name))
 		}
@@ -817,10 +1199,13 @@ func parseStackLines(text string) (stacks []productionStack, problems []string) 
 		}
 		stacks = append(stacks, stack)
 	}
-	if len(stacks) == 0 {
+	switch {
+	case len(stacks) == 0:
 		problems = append(problems, "至少要有一個 stack")
-	} else if imageStacks == 0 {
-		problems = append(problems, "至少要有一個 stack 接收映像參數，否則建好的映像不會被部署")
+	case hasImage && imageStacks == 0:
+		problems = append(problems, "有映像時至少要有一個 stack 接收映像參數，否則建好的映像不會被部署")
+	case !hasImage && imageStacks > 0:
+		problems = append(problems, fmt.Sprintf("沒有映像時不能有 stack 接收映像參數，實際有 %d 個", imageStacks))
 	}
 	return stacks, problems
 }
@@ -936,11 +1321,19 @@ type stackLinesCase struct {
 }
 
 // TestParseStackLines 確認 stacks 輸入的格式規則：每行 <stack 名稱>|<模板>|<參數檔>|<映像參數名稱>，
-// stack 必須以 prod- 開頭、模板在 infra/ 底下、參數檔是 infra/params/prod-*.json、映像參數名稱可以留空 (行尾仍要有 |)；
-// 空白行略過，行首有空白、少一個欄位、重複的 stack、沒有任何 stack、沒有任何 stack 接收映像都不符合規定。
+// stack 必須以 prod- 開頭、模板只能在 infra/ 根目錄或 infra/platform/ (白名單)、
+// 參數檔是 infra/params/prod-*.json、映像參數名稱可以留空 (行尾仍要有 |)；
+// 空白行略過，行首有空白、少一個欄位、重複的 stack、沒有任何 stack 都不符合規定；
+// 模板在 infra/params/、infra/contract/ 或其他子目錄底下、含 ..、含大寫或底線也不符合規定。
+// 接收映像的 stack 數量取決於有沒有映像：有映像 (parseStackLines) 時沒有任何 stack 接收映像不符合規定，
+// 沒有映像 (parseStackLinesWithImage 的 hasImage 是 false) 時有任何 stack 接收映像不符合規定。
 func TestParseStackLines(t *testing.T) {
 	const photo = "prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|PythonImageUri"
-	const gateway = "prod-api-gateway|infra/api-gateway.yaml|infra/params/prod-api-gateway.json|"
+	const gateway = "prod-api-gateway|infra/platform/api-gateway.yaml|infra/params/prod-api-gateway.json|"
+	// photoWithTemplate 組出一行 photo-resources 的 stack (正式參數檔、接收映像)，模板換成指定的路徑。
+	photoWithTemplate := func(template string) string {
+		return "prod-photo-resources|" + template + "|infra/params/prod-photo-resources.json|PythonImageUri"
+	}
 	cases := []stackLinesCase{
 		{"兩個 stack", photo + "\n" + gateway + "\n", 2, true},
 		{"沒有結尾換行、中間有空白行", photo + "\n\n" + gateway, 2, true},
@@ -955,6 +1348,20 @@ func TestParseStackLines(t *testing.T) {
 		{"映像參數名稱以數字開頭", "prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|1Image", 0, false},
 		{"行首有空白", " " + photo, 0, false},
 		{"重複的 stack", photo + "\n" + photo, 2, false},
+		{"模板在白名單子目錄 infra/platform/", photoWithTemplate("infra/platform/photo-resources.yaml"), 1, true},
+		{"模板在 infra/platform/ 底下的 x.yaml", photoWithTemplate("infra/platform/x.yaml"), 1, true},
+		{"子目錄 platform-2 不在白名單 (只認 platform)", photoWithTemplate("infra/platform-2/photo-resources.yaml"), 0, false},
+		{"模板在 infra/params/ 底下 (參數檔目錄)", photoWithTemplate("infra/params/x.yaml"), 0, false},
+		{"模板在 infra/contract/ 底下", photoWithTemplate("infra/contract/x.yaml"), 0, false},
+		{"模板在其他子目錄 infra/other/ 底下", photoWithTemplate("infra/other/x.yaml"), 0, false},
+		{"模板在兩層子目錄", photoWithTemplate("infra/a/b/photo-resources.yaml"), 0, false},
+		{"模板含 ..", photoWithTemplate("infra/../photo-resources.yaml"), 0, false},
+		{"子目錄是 ..", photoWithTemplate("infra/../platform/photo-resources.yaml"), 0, false},
+		{"子目錄是 .", photoWithTemplate("infra/./photo-resources.yaml"), 0, false},
+		{"子目錄含大寫", photoWithTemplate("infra/Platform/photo-resources.yaml"), 0, false},
+		{"子目錄含底線", photoWithTemplate("infra/my_platform/photo-resources.yaml"), 0, false},
+		{"子目錄是空的 (兩個斜線)", photoWithTemplate("infra//photo-resources.yaml"), 0, false},
+		{"子目錄不在 infra 底下", photoWithTemplate("apps/platform/photo-resources.yaml"), 0, false},
 	}
 	for _, c := range cases {
 		stacks, problems := parseStackLines(c.text)
@@ -966,13 +1373,49 @@ func TestParseStackLines(t *testing.T) {
 		}
 	}
 
+	// 沒有映像的發版線 (hasImage 是 false)：沒有任何 stack 接收映像才符合規定；gateway 的模板在白名單子目錄 infra/platform/
+	// platformExtra 是另一個不接收映像的 stack (名稱與 gateway 不同)，用來組出「兩個 stack 都不接收映像」的案例。
+	const platformExtra = "prod-platform-extra|infra/platform/extra.yaml|infra/params/prod-platform-extra.json|"
+	noImageCases := []stackLinesCase{
+		{"沒有映像，只有一個不接收映像的 stack (模板在 infra/platform/)", gateway, 1, true},
+		{"沒有映像，模板在 infra/platform/ 底下的 x.yaml", "prod-x|infra/platform/x.yaml|infra/params/prod-x.json|", 1, true},
+		{"沒有映像，兩個都不接收映像的 stack", gateway + "\n" + platformExtra, 2, true},
+		{"沒有映像，卻有 stack 接收映像", photo, 1, false},
+		{"沒有映像，一個接收映像、一個不接收", photo + "\n" + gateway, 2, false},
+		{"沒有映像，沒有任何 stack", "\n\n", 0, false},
+		{"沒有映像，模板在 infra 根目錄", "prod-x|infra/x.yaml|infra/params/prod-x.json|", 1, true},
+		{"沒有映像，兩層子目錄的模板", "prod-api-gateway|infra/a/b/api-gateway.yaml|infra/params/prod-api-gateway.json|", 0, false},
+	}
+	for _, c := range noImageCases {
+		stacks, problems := parseStackLinesWithImage(c.text, false)
+		if len(stacks) != c.wantStacks {
+			t.Errorf("案例「%s」：預期解析出 %d 個 stack，實際是 %d 個", c.name, c.wantStacks, len(stacks))
+		}
+		if valid := len(problems) == 0; valid != c.wantValid {
+			t.Errorf("案例「%s」：預期符合規定 = %v，實際的問題是 %q", c.name, c.wantValid, problems)
+		}
+	}
+	// 有映像時，同樣只有不接收映像的 stack 不符合規定 (平台那一行放進有映像的發版線會被擋下)
+	if _, problems := parseStackLines(gateway); len(problems) == 0 {
+		t.Errorf("有映像時，沒有任何 stack 接收映像必須不符合規定：%q", gateway)
+	}
+
 	stacks, _ := parseStackLines(photo + "\n" + gateway + "\n")
 	want := []productionStack{
 		{"prod-photo-resources", "infra/photo-resources.yaml", "infra/params/prod-photo-resources.json", "PythonImageUri"},
-		{"prod-api-gateway", "infra/api-gateway.yaml", "infra/params/prod-api-gateway.json", ""},
+		{"prod-api-gateway", "infra/platform/api-gateway.yaml", "infra/params/prod-api-gateway.json", ""},
 	}
 	if !slices.Equal(stacks, want) {
 		t.Errorf("解析出的 stack 不符：實際 %v，預期 %v", stacks, want)
+	}
+	// 模板在 infra/platform/ 底下時，模板欄位是完整的路徑 (含 platform/)，參數檔與映像參數名稱不會因為多了 platform/ 這一組括號而錯位
+	subdirectoryStacks, _ := parseStackLinesWithImage(photoWithTemplate("infra/platform/photo-resources.yaml")+"\n"+gateway, true)
+	wantSubdirectory := []productionStack{
+		{"prod-photo-resources", "infra/platform/photo-resources.yaml", "infra/params/prod-photo-resources.json", "PythonImageUri"},
+		{"prod-api-gateway", "infra/platform/api-gateway.yaml", "infra/params/prod-api-gateway.json", ""},
+	}
+	if !slices.Equal(subdirectoryStacks, wantSubdirectory) {
+		t.Errorf("模板在子目錄時解析出的 stack 不符：實際 %v，預期 %v", subdirectoryStacks, wantSubdirectory)
 	}
 	if lines := inputLines("a\n\nb\n"); !slices.Equal(lines, []string{"a", "b"}) {
 		t.Errorf("inputLines 必須略過空白行，實際是 %q", lines)
@@ -1354,5 +1797,849 @@ func TestGitHubGlobMatches(t *testing.T) {
 	}
 	if anyGlobMatches([]string{"a/*", "b/**"}, "c/d") {
 		t.Errorf("anyGlobMatches 在沒有任何樣式符合時應回傳 false")
+	}
+}
+
+// goTestCommandCase 是 TestGoTestCommandProblem 的一組說明、workflow 裡的 run 內容、預期的套件與預期結果。
+type goTestCommandCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// run 是 workflow 步驟的 run 內容，裡面必須剛好有一個 go test 指令；測試會用 findCommands 切出指令，和各 CI 的看守測試取得指令的方式相同。
+	run string
+	// packages 是預期的套件 (依序列出)，也就是傳給 goTestCommandProblem 的第二個起的參數。
+	packages []string
+	// wantAccepted 是預期指令是否被接受 (逐字等於 go test -race -count=1 <套件…>)。
+	wantAccepted bool
+}
+
+// TestGoTestCommandProblem 確認 go test 指令的逐字比對：
+// 只有 go test -race -count=1 <預期的套件，依序> 被接受，涵蓋單一套件、根套件加子套件 (. ./platform) 與整個模組 (./...)；
+// 少了 -count=1，寫成 -count=2 或把 -count 的值寫成分開的 token，多加 -run=^$ (一個測試都不執行)、-short、-v，把 -run 的值寫成分開的 token，
+// 少了 -race，少列根套件 (.)，多列套件，套件順序不同，套件與預期不同，沒有套件，選項順序不同，一律拒絕。
+// 拒絕時的說明必須含實際的指令與預期的指令，失敗訊息才看得出是哪一個；實際的指令含 6 位以上的連續數字時，說明只能顯示遮蔽後的 <連續數字>，不印出原值 (這種情況在表格之後另外檢查)。
+func TestGoTestCommandProblem(t *testing.T) {
+	// withRoot 是根套件加上一個子套件的預期套件清單 (根套件是 infra/contract 的最上層，寫成 .)
+	withRoot := []string{".", "./platform"}
+	cases := []goTestCommandCase{
+		// 接受的寫法：單一套件
+		{"平台的子套件", "go test -race -count=1 ./platform", []string{"./platform"}, true},
+		{"共用模板的子套件", "go test -race -count=1 ./shared", []string{"./shared"}, true},
+		{"AI 解析器的子套件", "go test -race -count=1 ./aiparser", []string{"./aiparser"}, true},
+		{"整個模組", "go test -race -count=1 ./...", []string{"./..."}, true},
+		{"行尾反斜線接續的寫法，切出來的指令相同", "go test -race -count=1 \\\n  ./platform", []string{"./platform"}, true},
+		// 接受的寫法：多個套件，依序列出
+		{"根套件加平台的子套件", "go test -race -count=1 . ./platform", withRoot, true},
+		{"根套件加共用模板的子套件", "go test -race -count=1 . ./shared", []string{".", "./shared"}, true},
+		{"根套件加 AI 解析器的子套件", "go test -race -count=1 . ./aiparser", []string{".", "./aiparser"}, true},
+		{"多個套件的行尾反斜線接續寫法", "go test -race -count=1 \\\n  . \\\n  ./platform", withRoot, true},
+		// -count 不對
+		{"少了 -count=1：Go 會沿用上次的測試結果", "go test -race ./platform", []string{"./platform"}, false},
+		{"根套件加子套件，少了 -count=1", "go test -race . ./platform", withRoot, false},
+		{"-count=2：不是 -count=1", "go test -race -count=2 . ./platform", withRoot, false},
+		{"-count=0：也是不接受的寫法", "go test -race -count=0 . ./platform", withRoot, false},
+		{"-count 的值寫成分開的 token", "go test -race -count 1 . ./platform", withRoot, false},
+		// 加上其他選項
+		{"加上 -run=^$：一個測試都不執行", "go test -race -count=1 -run=^$ . ./platform", withRoot, false},
+		{"-run 的值寫成分開的 token", "go test -race -count=1 -run '^$' . ./platform", withRoot, false},
+		{"加上 -short：略過耗時的測試", "go test -race -count=1 -short . ./platform", withRoot, false},
+		{"加上 -v", "go test -race -count=1 -v ./platform", []string{"./platform"}, false},
+		// 套件不對
+		{"少列 . (根套件)", "go test -race -count=1 ./platform", withRoot, false},
+		{"多列一個套件", "go test -race -count=1 . ./platform ./shared", withRoot, false},
+		{"單一套件的預期卻多列一個", "go test -race -count=1 ./platform ./shared", []string{"./platform"}, false},
+		{"套件順序不同", "go test -race -count=1 ./platform .", withRoot, false},
+		{"套件與預期不同", "go test -race -count=1 . ./shared", withRoot, false},
+		{"預期整個模組卻只測一個子套件", "go test -race -count=1 ./platform", []string{"./..."}, false},
+		{"預期整個模組卻只列根套件與一個子套件", "go test -race -count=1 . ./platform", []string{"./..."}, false},
+		{"預期子套件卻測整個模組", "go test -race -count=1 ./...", []string{"./platform"}, false},
+		{"沒有套件", "go test -race -count=1", withRoot, false},
+		// 少了 -race 或順序不同
+		{"少了 -race", "go test -count=1 . ./platform", withRoot, false},
+		{"-race 與 -count=1 的順序不同", "go test -count=1 -race . ./platform", withRoot, false},
+		{"選項與套件的順序不同", "go test -count=1 ./platform -race", []string{"./platform"}, false},
+	}
+	for _, c := range cases {
+		commands := findCommands(c.run, "go", "test")
+		if len(commands) != 1 {
+			t.Errorf("案例「%s」：run %q 必須剛好有一個 go test 指令，實際有 %d 個", c.name, c.run, len(commands))
+			continue
+		}
+		problem := goTestCommandProblem(commands[0], c.packages...)
+		if accepted := problem == ""; accepted != c.wantAccepted {
+			t.Errorf("案例「%s」：run %q 對套件 %q 預期被接受是 %v，實際的說明是 %q", c.name, c.run, c.packages, c.wantAccepted, problem)
+			continue
+		}
+		// 拒絕時的說明必須含實際的指令與預期的指令，看失敗訊息就知道差在哪裡
+		if !c.wantAccepted {
+			actual := strings.Join(commands[0], " ")
+			if want := "go test -race -count=1 " + strings.Join(c.packages, " "); !strings.Contains(problem, actual) || !strings.Contains(problem, want) {
+				t.Errorf("案例「%s」：拒絕的說明必須同時含實際的指令 %q 與預期的指令 %q，實際的說明是 %q", c.name, actual, want, problem)
+			}
+		}
+	}
+
+	// digits 是 12 位數字，和 AWS 帳號 ID 的長度相同；實際的指令帶了它，說明必須是拒絕的，而且不能印出原值 (CI 的 log 是公開的)
+	digits := "123456789012"
+	// withDigits 是參數含 digits 的 go test 指令，預期的套件是整個模組
+	withDigits := []string{"go", "test", "-race", "-count=1", "./" + digits}
+	// digitsProblem 是拒絕 withDigits 時的說明；被接受時是空字串
+	digitsProblem := goTestCommandProblem(withDigits, "./...")
+	if digitsProblem == "" {
+		t.Errorf("指令的參數含 12 位數字時必須被拒絕，實際卻被接受了")
+		return
+	}
+	if strings.Contains(digitsProblem, digits) {
+		t.Errorf("拒絕的說明不能印出 12 位數字的原值 (CI 的 log 是公開的)，實際的說明是 %q", digitsProblem)
+	}
+	if !strings.Contains(digitsProblem, "<連續數字>") {
+		t.Errorf("拒絕的說明應該以 <連續數字> 取代 12 位數字，實際的說明是 %q", digitsProblem)
+	}
+}
+
+// exactRunCase 是 TestExactRunProblem 的一組說明、步驟的 run、預期的指令與預期結果。
+type exactRunCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// run 是 workflow 步驟的 run 內容原文 (含換行與行尾的反斜線)。
+	run string
+	// expected 是預期的指令，也就是傳給 exactRunProblem 的第二個參數。
+	expected string
+	// wantAccepted 是預期 run 是否被接受 (去掉前後空白、把反斜線續行接回一行之後逐字等於 expected)。
+	wantAccepted bool
+	// wantActual 是預期被拒絕時，說明裡「實際是」後面整理過的 run 內容 (以 %q 印出的樣子比對)；被接受的案例是空字串，不檢查。
+	wantActual string
+}
+
+// TestExactRunProblem 確認步驟 run 的逐字比對 (去掉前後空白、把反斜線續行接回一行之後必須等於預期的指令)：
+// 接受單行 (含前後空白、結尾換行、前後的空白行、行內多個空白與 tab) 與反斜線續行寫法 (續行有縮排，或前一行尾端有空白隔開參數，都接受)，go test 與 cfn-lint 兩種指令都涵蓋；
+// 拒絕指令前面加 exit 0 (分行或以 ; 接在同一行)、後面加 || true 或 ; true (含接在續行之後)、多一行其他指令 (前面或後面)、以 set +e 開頭、
+// 前面多一行註解、反斜線後面還有空白 (不算續行)、反斜線緊接著前一個字且下一行沒有縮排 (接回後黏成另一個參數，例如 . 接上 ./platform 變成 ../platform)、
+// 以不換行空格 (U+00A0) 分隔的指令、空的 run，以及指令本身和預期不同 (少了 -count=1、cfn-lint 多一個檔案)。
+// 拒絕時的說明必須含預期的指令與整理後實際的內容，失敗訊息才看得出差在哪裡，而且不能印出 6 位以上的連續數字。
+func TestExactRunProblem(t *testing.T) {
+	// goTestRun 是 Platform CI 契約測試步驟預期的 run；cfnLintRun 是 Platform CI 模板檢查步驟預期的 run
+	const goTestRun = "go test -race -count=1 . ./platform"
+	const cfnLintRun = "cfn-lint infra/platform/*.yaml"
+
+	cases := []exactRunCase{
+		// 接受：單行
+		{"單行", goTestRun, goTestRun, true, ""},
+		{"YAML 區塊文字結尾多一個換行", goTestRun + "\n", goTestRun, true, ""},
+		{"前後有空白", "  " + goTestRun + "  \n", goTestRun, true, ""},
+		{"前後有空白行", "\n\n" + goTestRun + "\n\n", goTestRun, true, ""},
+		{"行內有多個空白與 tab", "go  test\t-race -count=1   . ./platform", goTestRun, true, ""},
+		{"cfn-lint 單行", cfnLintRun, cfnLintRun, true, ""},
+		// 接受：反斜線續行
+		{"反斜線續行，後面的行有縮排", "go test -race -count=1 \\\n  . ./platform\n", goTestRun, true, ""},
+		{"每個參數都以反斜線續行", "go test \\\n  -race \\\n  -count=1 \\\n  . \\\n  ./platform\n", goTestRun, true, ""},
+		{"cfn-lint 兩組樣式以反斜線續行", "cfn-lint \\\n  infra/*.yaml \\\n  infra/platform/*.yaml", "cfn-lint infra/*.yaml infra/platform/*.yaml", true, ""},
+		// 接受：反斜線續行的縮排用 tab，或前一行尾端有空白、續行沒有縮排，都是正常的寫法
+		{"反斜線續行，後面的行以 tab 縮排", "go test -race -count=1 \\\n\t. ./platform\n", goTestRun, true, ""},
+		{"反斜線續行沒有縮排，但反斜線前有空白", "go test -race -count=1 \\\n. ./platform", goTestRun, true, ""},
+		// 拒絕：前面加 exit 0 或 set +e
+		{"前面加 exit 0 (分成兩行)", "exit 0\n" + goTestRun, goTestRun, false, "exit 0\n" + goTestRun},
+		{"前面加 exit 0 (以 ; 接在同一行)", "exit 0; " + goTestRun, goTestRun, false, "exit 0; " + goTestRun},
+		{"以 set +e 開頭", "set +e\n" + goTestRun, goTestRun, false, "set +e\n" + goTestRun},
+		// 拒絕：後面加 || true 或 ; true
+		{"後面加 || true", goTestRun + " || true", goTestRun, false, goTestRun + " || true"},
+		{"後面加 ; true", goTestRun + "; true", goTestRun, false, goTestRun + "; true"},
+		{"以反斜線續行接上 || true", goTestRun + " \\\n  || true", goTestRun, false, goTestRun + " || true"},
+		// 拒絕：多一行其他指令或註解
+		{"後面多一行其他指令", goTestRun + "\necho done\n", goTestRun, false, goTestRun + "\necho done"},
+		{"前面多一行其他指令", "echo start\n" + goTestRun, goTestRun, false, "echo start\n" + goTestRun},
+		{"前面多一行註解", "# 先跑測試\n" + goTestRun, goTestRun, false, "# 先跑測試\n" + goTestRun},
+		{"反斜線後面還有空白不算續行", "go test -race -count=1 \\ \n. ./platform", goTestRun, false, "go test -race -count=1 \\\n. ./platform"},
+		{"run 是空的", "", goTestRun, false, ""},
+		// 拒絕：續行接回後黏成另一個參數，或分隔的不是空格與 tab
+		{"反斜線緊接著 . 且下一行沒有縮排 (bash 會收到 ../platform)", "go test -race -count=1 .\\\n./platform", goTestRun, false, "go test -race -count=1 ../platform"},
+		// 每個空格都換成不換行空格 (U+00A0)，bash 不把它當成分隔，整段指令會是一個參數；這裡用 rune 轉換寫出，原始碼裡不放不可見的字元
+		{"以不換行空格 (U+00A0) 分隔的指令", strings.ReplaceAll(goTestRun, " ", string(rune(0xa0))), goTestRun, false, strings.ReplaceAll(goTestRun, " ", string(rune(0xa0)))},
+		// 拒絕：指令本身和預期不同
+		{"少了 -count=1", "go test -race . ./platform", goTestRun, false, "go test -race . ./platform"},
+		{"cfn-lint 後面加 || true", cfnLintRun + " || true", cfnLintRun, false, cfnLintRun + " || true"},
+		{"cfn-lint 前面加 exit 0", "exit 0\n" + cfnLintRun, cfnLintRun, false, "exit 0\n" + cfnLintRun},
+		{"cfn-lint 多檢查一組樣式", cfnLintRun + " infra/*.yaml", cfnLintRun, false, cfnLintRun + " infra/*.yaml"},
+	}
+	for _, c := range cases {
+		problem := exactRunProblem(c.run, c.expected)
+		if accepted := problem == ""; accepted != c.wantAccepted {
+			t.Errorf("案例「%s」：run %q 對預期的指令 %q 預期被接受是 %v，實際的說明是 %q", c.name, c.run, c.expected, c.wantAccepted, problem)
+			continue
+		}
+		if c.wantAccepted {
+			continue
+		}
+		// 拒絕時的說明必須含預期的指令與整理後實際的內容
+		for _, want := range []string{fmt.Sprintf("%q", c.expected), fmt.Sprintf("%q", c.wantActual)} {
+			if !strings.Contains(problem, want) {
+				t.Errorf("案例「%s」：拒絕的說明必須含 %s，實際的說明是 %q", c.name, want, problem)
+			}
+		}
+	}
+
+	// 說明不能印出 6 位以上的連續數字 (run 來自 workflow，CI 的 log 是公開的)
+	digits := strings.Repeat("7", 12)
+	if problem := exactRunProblem("aws sts get-caller-identity --account "+digits, goTestRun); problem == "" || strings.Contains(problem, digits) {
+		t.Errorf("run 含 6 位以上的連續數字時必須被拒絕，而且說明不能印出它，實際的說明是 %q", problem)
+	}
+}
+
+// goTestStepCase 是 TestGoTestStepProblems 的一組說明、go test 步驟的 run、預期的套件與預期結果。
+type goTestStepCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// run 是 go test 所在步驟的 run 內容原文；裡面必須剛好有一個 go test 指令，測試會用 collectGoTestCommands 取得指令，和各 CI 的看守測試取得指令的方式相同。
+	run string
+	// packages 是預期的套件 (依序列出)，也就是傳給 goTestStepProblems 的第二個起的參數。
+	packages []string
+	// wantProblem 是預期的問題裡必須含有的文字；空字串表示預期通過。
+	wantProblem string
+	// wantCount 是預期回報的問題數量；預期通過時是 0。
+	wantCount int
+}
+
+// TestGoTestStepProblems 確認 go test 步驟的檢查同時看指令與 run 全文：
+// 指令與 run 都逐字等於 go test -race -count=1 <套件…> (單行、反斜線續行) 時通過；
+// 指令本身是對的，但 run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令時，只有 run 全文的檢查抓得到，說明要指出第幾個步驟與實際的 run；
+// 指令本身就不符時只回報指令的問題 (run 一定也不符，不重複回報)。
+func TestGoTestStepProblems(t *testing.T) {
+	// withRoot 是根套件加上一個子套件的預期套件清單；goTestRun 是對應的 run
+	withRoot := []string{".", "./platform"}
+	const goTestRun = "go test -race -count=1 . ./platform"
+	// wantRunProblem 是 run 全文不符時說明開頭的固定文字 (步驟位置與說明的開頭)
+	const wantRunProblem = "第 2 個步驟 (Run platform contract tests)：步驟的 run 必須只有一個指令"
+
+	cases := []goTestStepCase{
+		{"單行", goTestRun, withRoot, "", 0},
+		{"反斜線續行", "go test -race -count=1 \\\n  . \\\n  ./platform\n", withRoot, "", 0},
+		{"指令對，但前面加 exit 0", "exit 0\n" + goTestRun, withRoot, wantRunProblem, 1},
+		{"指令對，但說明含實際的 run", "exit 0\n" + goTestRun, withRoot, "exit 0\\ngo test", 1},
+		{"指令對，但以 set +e 開頭", "set +e\n" + goTestRun, withRoot, wantRunProblem, 1},
+		{"指令對，但後面加 || true", goTestRun + " || true", withRoot, wantRunProblem, 1},
+		{"指令對，但後面加 ; true", goTestRun + "; true", withRoot, wantRunProblem, 1},
+		{"指令對，但後面多一行其他指令", goTestRun + "\necho done", withRoot, wantRunProblem, 1},
+		{"指令少了 -count=1，只回報指令的問題", "go test -race . ./platform", withRoot, "go test 指令必須逐字等於", 1},
+		{"指令少了 -count=1 又加 exit 0，仍只回報指令的問題", "exit 0\ngo test -race . ./platform", withRoot, "go test 指令必須逐字等於", 1},
+		{"預期的套件不同", goTestRun, []string{"./..."}, "go test 指令必須逐字等於", 1},
+	}
+	for _, c := range cases {
+		// step 是 go test 所在的步驟，排在第 2 個 (Index 從 0 開始)
+		step := stepView{Index: 1, Name: "Run platform contract tests", Run: c.run}
+		invocations := collectGoTestCommands([]stepView{step})
+		if len(invocations) != 1 {
+			t.Errorf("案例「%s」：run %q 必須剛好有一個 go test 指令，實際有 %d 個", c.name, c.run, len(invocations))
+			continue
+		}
+		problems := goTestStepProblems(invocations[0], c.packages...)
+		expectProblem(t, c.name, problems, c.wantProblem)
+		if len(problems) != c.wantCount {
+			t.Errorf("案例「%s」：預期有 %d 個問題，實際有 %d 個：%q", c.name, c.wantCount, len(problems), problems)
+		}
+	}
+}
+
+// envViewCase 是 TestEnvViewOf 的一組 workflow 或 job 的 YAML 與預期讀出的 env。
+type envViewCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// owner 是 workflow 最上層或 job 的 mapping 內容 (YAML 文字)。
+	owner string
+	// want 是預期讀出的 env。
+	want envView
+}
+
+// TestEnvViewOf 確認從 workflow 或 job 的節點讀出 env：
+// 沒有 env、env 是空的 mapping、env 後面沒有內容或寫成 ~ 時都沒有任何環境變數；
+// env 是 mapping 時依檔案裡的順序列出名稱 (值是運算式也照列)；
+// 整個 env 寫成運算式或清單時回傳 Unreadable 與原文，讓 goFlagsProblems 看得到它；
+// 只有步驟底下有 env 時，job 層級仍然沒有 env (步驟自己的 env 不算 job 層級)。
+func TestEnvViewOf(t *testing.T) {
+	cases := []envViewCase{
+		{"沒有 env", "runs-on: ubuntu-latest\n", envView{}},
+		{"env 是空的 mapping", "env: {}\nruns-on: ubuntu-latest\n", envView{}},
+		{"env 後面沒有內容", "env:\nruns-on: ubuntu-latest\n", envView{}},
+		{"env 寫成 ~", "env: ~\nruns-on: ubuntu-latest\n", envView{}},
+		{"env 逐項列出", "env:\n  CI: \"true\"\n  GOFLAGS: -run=^$\nruns-on: ubuntu-latest\n", envView{Names: []string{"CI", "GOFLAGS"}}},
+		{"環境變數的值是運算式，名稱仍列出", "env:\n  EXTRA: ${{ vars.EXTRA }}\nruns-on: ubuntu-latest\n", envView{Names: []string{"EXTRA"}}},
+		{"整個 env 是運算式", "env: ${{ fromJSON(vars.EXTRA_ENV) }}\nruns-on: ubuntu-latest\n", envView{Unreadable: true, Raw: "${{ fromJSON(vars.EXTRA_ENV) }}"}},
+		{"env 是清單 (無法辨識的寫法)", "env:\n  - GOFLAGS=-run=^$\nruns-on: ubuntu-latest\n", envView{Unreadable: true, Raw: "(無法辨識的寫法)"}},
+		{"只有步驟有 env，job 層級是空的", "runs-on: ubuntu-latest\nsteps:\n  - run: echo ok\n    env:\n      GOFLAGS: -run=^$\n", envView{}},
+	}
+	for _, c := range cases {
+		var document yaml.Node
+		if err := yaml.Unmarshal([]byte(c.owner), &document); err != nil {
+			t.Fatalf("案例「%s」解析 YAML 失敗：%v", c.name, err)
+		}
+		if document.Kind != yaml.DocumentNode || len(document.Content) != 1 {
+			t.Fatalf("案例「%s」的 YAML 必須是單一份文件", c.name)
+		}
+		got := envViewOf(document.Content[0])
+		if !slices.Equal(got.Names, c.want.Names) || got.Unreadable != c.want.Unreadable || got.Raw != c.want.Raw {
+			t.Errorf("案例「%s」：預期讀出 %+v，實際是 %+v", c.name, c.want, got)
+		}
+	}
+}
+
+// goFlagsCase 是 TestGoFlagsProblems 的一組各層級的 env、job 的步驟與預期結果。
+type goFlagsCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// workflowEnv 是 workflow 層級的 env。
+	workflowEnv envView
+	// jobEnv 是 job 層級的 env。
+	jobEnv envView
+	// steps 是 go test 所在那個 job 的所有步驟。
+	steps []stepView
+	// wantProblems 是預期依序回報的問題各自必須含有的文字，問題的數量也必須剛好相同；預期通過時是 nil。
+	// 回報的順序固定：workflow 層級的 env、job 層級的 env，然後依步驟的順序，每個步驟先 env 再 run。
+	wantProblems []string
+}
+
+// TestGoFlagsProblems 確認 go test 所在的 job 不會被 GOFLAGS 改掉測試的參數：
+// 三層 (workflow、job、步驟) 的 env 都沒有 GOFLAGS，而且所有步驟的 run 都沒提到它時通過
+// (只提到別的 Go 環境變數，或 env 名稱只是開頭像 GOFLAGS_NOTE 的，都不算)；
+// workflow、job、go test 步驟與另一個步驟各自的 env 設了 GOFLAGS: -run=^$ 都要回報，env 的鍵寫成小寫的 goflags 也要回報；
+// 前一個步驟以 echo "GOFLAGS=-run=^$" >> "$GITHUB_ENV" 或 go env -w GOFLAGS=-run=^$ 寫入也要回報，
+// run 裡 GOFLAGS 被引號隔開 (GO""FLAGS) 或被反斜線續行隔開、寫成小寫時同樣要回報；
+// workflow 或 job 層級的 env 整個是運算式 (看不出有沒有 GOFLAGS) 要回報；
+// 同時有多個問題時依 workflow、job、步驟的順序全部回報；訊息裡的步驟名稱與無法讀取的 env 原文要遮蔽 6 位以上的連續數字。
+func TestGoFlagsProblems(t *testing.T) {
+	// setup 與 goTest 是 job 的兩個步驟 (設定 Go、執行 go test)，都沒有碰 GOFLAGS，各案例只改它們和正確寫法不同的地方
+	setup := stepView{Index: 0, Name: "Set up Go", Uses: "actions/setup-go@v6"}
+	goTest := stepView{Index: 1, Name: "Run tests", Run: "go test -race -count=1 . ./platform"}
+	// withEnv 與 withRun 回傳只改步驟 env 或 run 的步驟複本；withEnv 把 name 這個環境變數設成 -run=^$
+	withEnv := func(step stepView, name string) stepView {
+		step.Env = map[string]string{name: "-run=^$"}
+		return step
+	}
+	withRun := func(step stepView, run string) stepView {
+		step.Run = run
+		return step
+	}
+	// plainEnv 是沒有 GOFLAGS 的 workflow 或 job 層級 env；goFlagsEnv 是有 GOFLAGS 的
+	plainEnv := envView{Names: []string{"CI", "TZ"}}
+	goFlagsEnv := envView{Names: []string{"CI", "GOFLAGS"}}
+	// expressionEnv 是整個寫成運算式、看不出裡面有什麼的 env
+	expressionEnv := envView{Unreadable: true, Raw: "${{ fromJSON(vars.EXTRA_ENV) }}"}
+	// digits 在執行時才組出 12 位數字，原始碼裡不寫任何看起來像帳號 ID 的數字
+	digits := strings.Repeat("7", 12)
+
+	cases := []goFlagsCase{
+		// 通過
+		{"三層都沒有 env", envView{}, envView{}, []stepView{setup, goTest}, nil},
+		{"三層都有 env，但都沒有 GOFLAGS", plainEnv, plainEnv, []stepView{withEnv(setup, "CGO_ENABLED"), withEnv(goTest, "GOCACHE")}, nil},
+		{"步驟 env 的名稱只是開頭像 GOFLAGS (GOFLAGS_NOTE) 不算", envView{}, envView{}, []stepView{withEnv(setup, "GOFLAGS_NOTE"), goTest}, nil},
+		{"run 只提到別的 Go 環境變數 (GOTOOLCHAIN) 不算", envView{}, envView{}, []stepView{withRun(setup, "go env -w GOTOOLCHAIN=local"), goTest}, nil},
+
+		// 各層級的 env 設了 GOFLAGS
+		{"workflow 層級的 env 設了 GOFLAGS", goFlagsEnv, envView{}, []stepView{setup, goTest}, []string{"繼承 workflow 層級的 env，那裡設了 GOFLAGS"}},
+		{"job 層級的 env 設了 GOFLAGS", envView{}, goFlagsEnv, []stepView{setup, goTest}, []string{"繼承 job 層級的 env，那裡設了 GOFLAGS"}},
+		{"go test 步驟的 env 設了 GOFLAGS", envView{}, envView{}, []stepView{setup, withEnv(goTest, "GOFLAGS")}, []string{"第 2 個步驟 (Run tests) 的 env 設了 GOFLAGS"}},
+		{"另一個步驟的 env 設了 GOFLAGS", envView{}, envView{}, []stepView{withEnv(setup, "GOFLAGS"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 env 設了 GOFLAGS"}},
+		{"步驟 env 的鍵寫成小寫 goflags", envView{}, envView{}, []stepView{withEnv(setup, "goflags"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 env 設了 GOFLAGS"}},
+		{"job 層級 env 的鍵寫成小寫 goflags", envView{}, envView{Names: []string{"goflags"}}, []stepView{setup, goTest}, []string{"繼承 job 層級的 env，那裡設了 GOFLAGS"}},
+
+		// 前一個步驟在 run 裡寫入 GOFLAGS
+		{"前一個步驟寫進 $GITHUB_ENV", envView{}, envView{}, []stepView{withRun(setup, "echo \"GOFLAGS=-run=^$\" >> \"$GITHUB_ENV\"\n"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"}},
+		{"前一個步驟用 go env -w 寫進 Go 的設定檔", envView{}, envView{}, []stepView{withRun(setup, "go env -w GOFLAGS=-run=^$"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"}},
+		{"GOFLAGS 被引號隔開 (GO\"\"FLAGS)", envView{}, envView{}, []stepView{withRun(setup, "echo \"GO\"\"FLAGS=-run=^$\" >> \"$GITHUB_ENV\"\n"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"}},
+		{"GOFLAGS 被反斜線續行隔開", envView{}, envView{}, []stepView{withRun(setup, "echo GO\\\nFLAGS=-run=^$ >> \"$GITHUB_ENV\"\n"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"}},
+		{"run 裡的名稱寫成小寫 goflags", envView{}, envView{}, []stepView{withRun(setup, "go env -w goflags=-run=^$"), goTest}, []string{"第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"}},
+		{"go test 那一步自己的 run 以 GOFLAGS=... 開頭", envView{}, envView{}, []stepView{setup, withRun(goTest, "GOFLAGS=-run=^$ go test -race -count=1 . ./platform")}, []string{"第 2 個步驟 (Run tests) 的 run 提到 GOFLAGS"}},
+
+		// 看不出有沒有 GOFLAGS
+		{"workflow 層級的 env 整個是運算式", expressionEnv, envView{}, []stepView{setup, goTest}, []string{"繼承 workflow 層級的 env，它不是逐項列出的環境變數"}},
+		{"job 層級的 env 整個是運算式", envView{}, expressionEnv, []stepView{setup, goTest}, []string{"繼承 job 層級的 env，它不是逐項列出的環境變數"}},
+		{"說明含看不出有沒有 GOFLAGS", expressionEnv, envView{}, []stepView{setup, goTest}, []string{"看不出裡面有沒有 GOFLAGS"}},
+
+		// 同時有多個問題
+		{
+			"四個地方都有，依 workflow、job、步驟的順序全部回報",
+			goFlagsEnv, goFlagsEnv,
+			[]stepView{withEnv(setup, "GOFLAGS"), withRun(goTest, "GOFLAGS=-run=^$ go test -race -count=1 . ./platform")},
+			[]string{"繼承 workflow 層級的 env", "繼承 job 層級的 env", "第 1 個步驟 (Set up Go) 的 env 設了 GOFLAGS", "第 2 個步驟 (Run tests) 的 run 提到 GOFLAGS"},
+		},
+		{
+			"同一個步驟的 env 與 run 都有，先回報 env 再回報 run",
+			envView{}, envView{},
+			[]stepView{withRun(withEnv(setup, "GOFLAGS"), "go env -w GOFLAGS=-run=^$"), goTest},
+			[]string{"第 1 個步驟 (Set up Go) 的 env 設了 GOFLAGS", "第 1 個步驟 (Set up Go) 的 run 提到 GOFLAGS"},
+		},
+
+		// 遮蔽 6 位以上的連續數字
+		{"步驟名稱含連續數字會被遮蔽", envView{}, envView{}, []stepView{withEnv(stepView{Index: 0, Name: "Account " + digits}, "GOFLAGS"), goTest}, []string{"Account <連續數字>"}},
+		{"無法讀取的 env 原文含連續數字會被遮蔽", envView{Unreadable: true, Raw: "${{ fromJSON('" + digits + "') }}"}, envView{}, []stepView{setup, goTest}, []string{"<連續數字>"}},
+	}
+	for _, c := range cases {
+		problems := goFlagsProblems("test", c.workflowEnv, c.jobEnv, c.steps)
+		if len(problems) != len(c.wantProblems) {
+			t.Errorf("案例「%s」：預期有 %d 個問題，實際有 %d 個：%q", c.name, len(c.wantProblems), len(problems), redactAll(problems))
+			continue
+		}
+		for index, want := range c.wantProblems {
+			if !strings.Contains(problems[index], want) {
+				t.Errorf("案例「%s」：第 %d 個問題預期含有「%s」，實際是 %q", c.name, index+1, want, redactDigits(problems[index]))
+			}
+		}
+		for _, problem := range problems {
+			if !strings.Contains(problem, "job test") {
+				t.Errorf("案例「%s」：問題必須指出是哪個 job，實際是 %q", c.name, redactDigits(problem))
+			}
+			if longDigitRun.MatchString(problem) {
+				t.Errorf("案例「%s」：問題不能印出 6 位以上的連續數字：%s", c.name, redactDigits(problem))
+			}
+		}
+	}
+}
+
+// goFlagsWorkflowCase 是 TestGoFlagsProblemsFromWorkflow 的一組各處的 YAML 寫法與預期結果。
+type goFlagsWorkflowCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// workflowEnv 是合成的 workflow 最上層的 env 區塊 (YAML 文字，縮排 0)；空字串表示不寫。
+	workflowEnv string
+	// jobEnv 是 test job 底下的 env 區塊 (YAML 文字，縮排 4)；空字串表示不寫。
+	jobEnv string
+	// extraStep 是插在「Set up Go」與「Run tests」之間的一個步驟 (YAML 文字，縮排 6)；空字串表示不插。
+	extraStep string
+	// wantProblems 是預期依序回報的問題各自必須含有的文字，問題的數量也必須剛好相同；預期通過時是 nil。
+	wantProblems []string
+}
+
+// TestGoFlagsProblemsFromWorkflow 確認從真正的 workflow YAML 讀出各層級的 env 與步驟 (envViewOf 加 jobSteps)，再交給 goFlagsProblems 的整個流程：
+// 合成的 workflow 有 test 與 other 兩個 job，other 的 job 層級 env 一直設了 GOFLAGS，但只有 go test 所在的 test job 會被檢查，所以不影響結果 (其他 job 的環境不會影響 test)；
+// test job 三層都沒寫時通過；workflow 層級、job 層級、另一個步驟的 env 設了 GOFLAGS，
+// 前一個步驟以 echo "GOFLAGS=-run=^$" >> "$GITHUB_ENV" 或 go env -w GOFLAGS=-run=^$ 寫入，以及 workflow 或 job 層級的 env 整個是運算式時，都要回報。
+func TestGoFlagsProblemsFromWorkflow(t *testing.T) {
+	cases := []goFlagsWorkflowCase{
+		{"三層都沒寫", "", "", "", nil},
+		{"workflow 層級的 env 設了 GOFLAGS", "env:\n  GOFLAGS: -run=^$\n", "", "", []string{"繼承 workflow 層級的 env，那裡設了 GOFLAGS"}},
+		{"job 層級的 env 設了 GOFLAGS", "", "    env:\n      GOFLAGS: -run=^$\n", "", []string{"繼承 job 層級的 env，那裡設了 GOFLAGS"}},
+		{"另一個步驟的 env 設了 GOFLAGS", "", "", "      - name: Prepare\n        run: echo ok\n        env:\n          GOFLAGS: -run=^$\n", []string{"第 2 個步驟 (Prepare) 的 env 設了 GOFLAGS"}},
+		{"前一個步驟寫進 $GITHUB_ENV", "", "", "      - name: Skip all tests\n        run: |\n          echo \"GOFLAGS=-run=^$\" >> \"$GITHUB_ENV\"\n", []string{"第 2 個步驟 (Skip all tests) 的 run 提到 GOFLAGS"}},
+		{"前一個步驟用 go env -w", "", "", "      - name: Skip all tests\n        run: go env -w GOFLAGS=-run=^$\n", []string{"第 2 個步驟 (Skip all tests) 的 run 提到 GOFLAGS"}},
+		{"workflow 層級的 env 整個是運算式", "env: ${{ fromJSON(vars.EXTRA_ENV) }}\n", "", "", []string{"繼承 workflow 層級的 env，它不是逐項列出的環境變數"}},
+		{"job 層級的 env 整個是運算式", "", "    env: ${{ fromJSON(vars.EXTRA_ENV) }}\n", "", []string{"繼承 job 層級的 env，它不是逐項列出的環境變數"}},
+		{
+			"三處都有，依順序全部回報",
+			"env:\n  GOFLAGS: -run=^$\n",
+			"    env:\n      GOFLAGS: -run=^$\n",
+			"      - name: Skip all tests\n        run: go env -w GOFLAGS=-run=^$\n",
+			[]string{"繼承 workflow 層級的 env", "繼承 job 層級的 env", "第 2 個步驟 (Skip all tests) 的 run 提到 GOFLAGS"},
+		},
+	}
+	for _, c := range cases {
+		content := "name: synthetic\n" +
+			"on: push\n" +
+			c.workflowEnv +
+			"jobs:\n" +
+			"  test:\n" +
+			"    runs-on: ubuntu-latest\n" +
+			c.jobEnv +
+			"    steps:\n" +
+			"      - name: Set up Go\n" +
+			"        uses: actions/setup-go@v6\n" +
+			c.extraStep +
+			"      - name: Run tests\n" +
+			"        run: go test -race -count=1 . ./platform\n" +
+			"  other:\n" +
+			"    runs-on: ubuntu-latest\n" +
+			"    env:\n" +
+			"      GOFLAGS: -run=^$\n" +
+			"    steps:\n" +
+			"      - run: echo ok\n"
+		workflow := loadSyntheticWorkflow(t, content)
+		job := mustJob(t, workflow, "test")
+		problems := goFlagsProblems("test", envViewOf(workflow.Document), envViewOf(job), jobSteps(t, job, "test"))
+		if len(problems) != len(c.wantProblems) {
+			t.Errorf("案例「%s」：預期有 %d 個問題，實際有 %d 個：%q", c.name, len(c.wantProblems), len(problems), redactAll(problems))
+			continue
+		}
+		for index, want := range c.wantProblems {
+			if !strings.Contains(problems[index], want) {
+				t.Errorf("案例「%s」：第 %d 個問題預期含有「%s」，實際是 %q", c.name, index+1, want, redactDigits(problems[index]))
+			}
+		}
+	}
+}
+
+// goTestCollectCase 是 TestCollectGoTestCommands 的一組說明、job 的步驟與預期收集到的 go test 指令 (依序，每個指令連同所在步驟的名稱)。
+type goTestCollectCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// steps 是 job 的步驟，順序就是步驟的先後。
+	steps []stepView
+	// wantCommands 是預期依序收集到的 go test 指令，每個以空白接成一個字串；一個都沒有時是空清單。
+	wantCommands []string
+	// wantSteps 是預期依序收集到的指令各自所在步驟的名稱，長度和 wantCommands 相同。
+	wantSteps []string
+}
+
+// TestCollectGoTestCommands 確認收集整個 job 所有步驟的 go test 指令：
+// 每個步驟的每個 go test 都收集，連同所在的步驟與依出現的順序；
+// 只看第一個步驟的話會漏掉後面多加的 go test，所以兩個步驟各有一個、同一個步驟有兩個 (分行或以 && 接起來) 時都要收集到；
+// go vet、註解掉的 go test、字串裡的 go test 與 uses 步驟不算；cd 之後以 && 接著的 go test 算。
+func TestCollectGoTestCommands(t *testing.T) {
+	setup := stepView{Index: 0, Name: "Set up Go", Uses: "actions/setup-go@v6"}
+	cases := []goTestCollectCase{
+		{"沒有任何步驟", nil, nil, nil},
+		{"只有 uses 步驟", []stepView{setup}, nil, nil},
+		{"只有 go vet", []stepView{setup, {Index: 1, Name: "Go vet", Run: "go vet ./..."}}, nil, nil},
+		{
+			"一個步驟一個 go test",
+			[]stepView{setup, {Index: 1, Name: "Run tests", Run: "go test -race -count=1 ./..."}},
+			[]string{"go test -race -count=1 ./..."},
+			[]string{"Run tests"},
+		},
+		{
+			"兩個步驟各有一個 go test：只看第一個步驟會漏掉後面那個",
+			[]stepView{
+				setup,
+				{Index: 1, Name: "Run tests", Run: "go test -race -count=1 . ./platform"},
+				{Index: 2, Name: "Run extra tests", Run: "go test -race -count=1 ./shared"},
+			},
+			[]string{"go test -race -count=1 . ./platform", "go test -race -count=1 ./shared"},
+			[]string{"Run tests", "Run extra tests"},
+		},
+		{
+			"同一個步驟分行寫兩個 go test",
+			[]stepView{setup, {Index: 1, Name: "Run tests", Run: "go test -race -count=1 .\ngo test -race -count=1 ./platform"}},
+			[]string{"go test -race -count=1 .", "go test -race -count=1 ./platform"},
+			[]string{"Run tests", "Run tests"},
+		},
+		{
+			"同一行以 && 接兩個 go test",
+			[]stepView{setup, {Index: 1, Name: "Run tests", Run: "go test -race -count=1 . && go test -race -count=1 ./platform"}},
+			[]string{"go test -race -count=1 .", "go test -race -count=1 ./platform"},
+			[]string{"Run tests", "Run tests"},
+		},
+		{
+			"go vet 與 go test 在同一個步驟，只收集 go test",
+			[]stepView{setup, {Index: 1, Name: "Vet and test", Run: "go vet ./...\ngo test -race -count=1 ./..."}},
+			[]string{"go test -race -count=1 ./..."},
+			[]string{"Vet and test"},
+		},
+		{
+			"cd 之後以 && 接著的 go test 也算",
+			[]stepView{setup, {Index: 1, Name: "Run tests", Run: "cd infra/contract && go test -race -count=1 ./..."}},
+			[]string{"go test -race -count=1 ./..."},
+			[]string{"Run tests"},
+		},
+		{
+			"註解掉的 go test 與字串裡的 go test 不算",
+			[]stepView{setup, {Index: 1, Name: "Notes", Run: "# go test -race ./...\necho \"go test -race ./...\""}},
+			nil,
+			nil,
+		},
+	}
+	for _, c := range cases {
+		invocations := collectGoTestCommands(c.steps)
+		if len(invocations) != len(c.wantCommands) {
+			t.Errorf("案例「%s」：預期收集到 %d 個 go test，實際有 %d 個：%v", c.name, len(c.wantCommands), len(invocations), invocations)
+			continue
+		}
+		for index, invocation := range invocations {
+			if got := strings.Join(invocation.Command, " "); got != c.wantCommands[index] {
+				t.Errorf("案例「%s」：第 %d 個 go test 預期是 %q，實際是 %q", c.name, index+1, c.wantCommands[index], got)
+			}
+			if invocation.Step.Name != c.wantSteps[index] {
+				t.Errorf("案例「%s」：第 %d 個 go test 預期在步驟 %q，實際在 %q", c.name, index+1, c.wantSteps[index], invocation.Step.Name)
+			}
+		}
+	}
+}
+
+// stepDirectoryCase 是 TestResolveStepWorkingDirectory 的一組步驟自己的工作目錄、job 預設的工作目錄與預期結果。
+type stepDirectoryCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// stepDirectory 是步驟自己的 working-directory，沒設時是空字串。
+	stepDirectory string
+	// defaultDirectory 是 job 實際生效的預設工作目錄 (job 層級優先、再看 workflow 層級)，沒設時是空字串。
+	defaultDirectory string
+	// want 是預期步驟實際的工作目錄；兩邊都沒設時是空字串，表示在 repo 根目錄執行。
+	want string
+}
+
+// TestResolveStepWorkingDirectory 確認步驟實際工作目錄的決定方式：
+// 步驟自己有設就用它 (即使 job 的預設設了別的，含步驟設成 . 的情況)；步驟沒設才用 job 的預設；兩邊都沒設就是空字串 (repo 根目錄)。
+// 這是為了 Backend Go CI 對 apps/backend-go 的測試 job：它的工作目錄寫在 job 層級的 defaults.run.working-directory，步驟本身沒有寫。
+func TestResolveStepWorkingDirectory(t *testing.T) {
+	cases := []stepDirectoryCase{
+		{"兩邊都沒設", "", "", ""},
+		{"只有步驟設了", "infra/contract", "", "infra/contract"},
+		{"只有 job 預設設了", "", "apps/backend-go", "apps/backend-go"},
+		{"兩邊都設了，以步驟為準", "infra/contract", "apps/backend-go", "infra/contract"},
+		{"步驟設成 . 覆蓋 job 的預設", ".", "apps/backend-go", "."},
+	}
+	for _, c := range cases {
+		if got := resolveStepWorkingDirectory(stepView{WorkingDirectory: c.stepDirectory}, c.defaultDirectory); got != c.want {
+			t.Errorf("案例「%s」：步驟的工作目錄是 %q、job 預設是 %q 時預期 %q，實際是 %q", c.name, c.stepDirectory, c.defaultDirectory, c.want, got)
+		}
+	}
+}
+
+// loadSyntheticWorkflow 把 content (workflow 的 YAML 文字) 寫進暫存資料夾再以 contract.LoadWorkflow 載入，載入失敗時讓測試立刻失敗；
+// 用來在測試裡合成各種寫法的 workflow，不必依賴 .github/workflows 底下的實際檔案。
+func loadSyntheticWorkflow(t *testing.T, content string) *contract.Workflow {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "synthetic.yml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("寫入合成的 workflow 失敗：%v", err)
+	}
+	workflow, err := contract.LoadWorkflow(path)
+	if err != nil {
+		t.Fatalf("載入合成的 workflow 失敗：%v", err)
+	}
+	return workflow
+}
+
+// workflowDirectoryCase 是 TestWorkflowStepWorkingDirectory 的一組各層級的工作目錄寫法與預期結果。
+type workflowDirectoryCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// workflowDirectory 是合成的 workflow 最上層 defaults.run.working-directory，空字串表示不寫 defaults。
+	workflowDirectory string
+	// jobDirectory 是合成的 job 底下 defaults.run.working-directory，空字串表示不寫 defaults。
+	jobDirectory string
+	// stepDirectory 是合成的步驟自己的 working-directory，空字串表示步驟不寫。
+	stepDirectory string
+	// want 是預期這個步驟實際的工作目錄；三處都沒寫時是空字串，表示在 repo 根目錄執行。
+	want string
+}
+
+// TestWorkflowStepWorkingDirectory 確認 workflowStepWorkingDirectory 真的從 workflow 檔案的三個地方讀出實際的工作目錄：
+// 載入合成的 workflow (一個 job、一個 run 步驟)，三處都沒寫時是 repo 根目錄 (空字串)；
+// 步驟與 job 都沒寫、只有 workflow 層級設了預設目錄時，步驟實際的工作目錄就是那個預設目錄
+// (CI 看守若只看步驟自己的欄位，會誤判成在 repo 根目錄)；只有 job 層級設了時用 job 層級的；
+// workflow 與 job 層級都設了以 job 層級為準 (含 job 層級設成 . 覆蓋 workflow 層級的情況)；步驟自己設了一律以步驟為準。
+func TestWorkflowStepWorkingDirectory(t *testing.T) {
+	// defaultsBlock 回傳縮排為 indent 的 defaults.run.working-directory 區塊 (YAML 文字)；directory 是空字串時回傳空字串 (不寫 defaults)
+	defaultsBlock := func(indent, directory string) string {
+		if directory == "" {
+			return ""
+		}
+		return indent + "defaults:\n" + indent + "  run:\n" + indent + "    working-directory: " + directory + "\n"
+	}
+
+	cases := []workflowDirectoryCase{
+		{"三處都沒寫", "", "", "", ""},
+		{"步驟與 job 都沒寫，只有 workflow 層級設了預設目錄", "infra", "", "", "infra"},
+		{"步驟與 workflow 層級都沒寫，只有 job 層級設了預設目錄", "", "apps/backend-go", "", "apps/backend-go"},
+		{"workflow 與 job 層級都設了，以 job 層級為準", "infra", "apps/backend-go", "", "apps/backend-go"},
+		{"workflow 層級設了 infra，job 層級設成 . 覆蓋它", "infra", ".", "", "."},
+		{"只有 workflow 層級設了預設目錄，步驟自己設了別的，以步驟為準", "infra", "", "infra/contract", "infra/contract"},
+		{"三處都設了，以步驟為準", "infra", "apps/backend-go", "infra/contract", "infra/contract"},
+		{"只有步驟自己設了", "", "", "infra/contract", "infra/contract"},
+	}
+	for _, c := range cases {
+		// stepDirectoryLine 是步驟自己的 working-directory 那一行 (YAML 文字)；步驟不寫時是空字串
+		stepDirectoryLine := ""
+		if c.stepDirectory != "" {
+			stepDirectoryLine = "        working-directory: " + c.stepDirectory + "\n"
+		}
+		content := "name: synthetic\n" +
+			"on: push\n" +
+			defaultsBlock("", c.workflowDirectory) +
+			"jobs:\n" +
+			"  check:\n" +
+			"    runs-on: ubuntu-latest\n" +
+			defaultsBlock("    ", c.jobDirectory) +
+			"    steps:\n" +
+			"      - name: Run check\n" +
+			stepDirectoryLine +
+			"        run: echo ok\n"
+		workflow := loadSyntheticWorkflow(t, content)
+		steps := jobSteps(t, mustJob(t, workflow, "check"), "check")
+		if len(steps) != 1 {
+			t.Fatalf("案例「%s」：合成的 job 必須剛好有一個步驟，實際有 %d 個", c.name, len(steps))
+		}
+		if got := workflowStepWorkingDirectory(t, workflow, "check", steps[0]); got != c.want {
+			t.Errorf("案例「%s」：workflow 層級是 %q、job 層級是 %q、步驟自己是 %q 時預期 %q，實際是 %q", c.name, c.workflowDirectory, c.jobDirectory, c.stepDirectory, c.want, got)
+		}
+	}
+}
+
+// unconditionalCheckCase 是 TestUnconditionalCheckProblems 的一組 job 層級欄位、要看守的步驟與預期結果。
+type unconditionalCheckCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// gate 是 job 層級的 if、continue-on-error 與 needs。
+	gate jobGate
+	// steps 是要看守的步驟，只有它們會被檢查；沒有被指定的步驟不會傳進來。
+	steps []stepView
+	// wantProblems 是預期依序回報的問題各自必須含有的文字，問題的數量也必須剛好相同；預期通過時是 nil。
+	// 回報的順序固定：job 的 if、job 的 continue-on-error、job 的 needs，然後依步驟的順序，每個步驟先 if 再 continue-on-error。
+	wantProblems []string
+}
+
+// TestUnconditionalCheckProblems 確認「必要檢查要無條件執行」的共用規則：
+// job 與指定步驟都沒有 if、continue-on-error、needs 時通過 (continue-on-error: false 與空的 needs 清單視為沒有設定)；
+// 步驟 if: github.event_name == 'pull_request'、步驟 continue-on-error: true、job 層級的 if、job 層級的 continue-on-error、job 有 needs，
+// 以及 continue-on-error 寫成運算式與同時有多個問題時，都要回報，而且訊息指出 job 名稱、步驟名稱與問題。
+func TestUnconditionalCheckProblems(t *testing.T) {
+	// goTest 與 lint 是兩個要看守的步驟，各案例只改它們和正確寫法不同的地方
+	goTest := stepView{Index: 1, Name: "Run platform contract tests", Run: "go test -race -count=1 . ./platform"}
+	lint := stepView{Index: 3, Name: "Lint platform templates", Run: "cfn-lint infra/platform/*.yaml"}
+	// withIf 與 withContinueOnError 回傳只改 if 或 continue-on-error 的步驟複本
+	withIf := func(step stepView, value string) stepView {
+		step.If = value
+		return step
+	}
+	withContinueOnError := func(step stepView, value string) stepView {
+		step.ContinueOnError = value
+		return step
+	}
+	// digits 在執行時才組出 12 位數字，原始碼裡不寫任何看起來像帳號 ID 的數字
+	digits := strings.Repeat("7", 12)
+
+	cases := []unconditionalCheckCase{
+		// 通過
+		{"都沒有 if、continue-on-error、needs", jobGate{}, []stepView{goTest, lint}, nil},
+		{"沒有指定任何步驟，job 也沒有問題", jobGate{}, nil, nil},
+		{"步驟的 continue-on-error: false 視為沒有設定", jobGate{}, []stepView{withContinueOnError(goTest, "false")}, nil},
+		{"job 的 continue-on-error: false 視為沒有設定", jobGate{ContinueOnError: "false"}, []stepView{goTest}, nil},
+		{"needs 是空清單，等於沒有依賴", jobGate{Needs: []string{}}, []stepView{goTest}, nil},
+		// 五種反例
+		{
+			"步驟 if: github.event_name == 'pull_request'",
+			jobGate{},
+			[]stepView{withIf(goTest, "github.event_name == 'pull_request'")},
+			[]string{"job contract-tests 的第 2 個步驟 (Run platform contract tests) 有 if 條件 (github.event_name == 'pull_request')"},
+		},
+		{
+			"步驟 continue-on-error: true",
+			jobGate{},
+			[]stepView{withContinueOnError(goTest, "true")},
+			[]string{"job contract-tests 的第 2 個步驟 (Run platform contract tests) 設了 continue-on-error (true)"},
+		},
+		{
+			"job 層級的 if",
+			jobGate{If: "github.event_name == 'pull_request'"},
+			[]stepView{goTest},
+			[]string{"job contract-tests 有 if 條件 (github.event_name == 'pull_request')"},
+		},
+		{
+			"job 層級的 continue-on-error: true",
+			jobGate{ContinueOnError: "true"},
+			[]stepView{goTest},
+			[]string{"job contract-tests 設了 continue-on-error (true)"},
+		},
+		{
+			"job 有 needs：單一名稱",
+			jobGate{Needs: []string{"template-lint"}},
+			[]stepView{goTest},
+			[]string{"job contract-tests 有 needs (template-lint)"},
+		},
+		// 其他寫法與組合
+		{
+			"job 有 needs：清單",
+			jobGate{Needs: []string{"template-lint", "format"}},
+			[]stepView{goTest},
+			[]string{"job contract-tests 有 needs (template-lint、format)"},
+		},
+		{
+			"步驟的 continue-on-error 是運算式",
+			jobGate{},
+			[]stepView{withContinueOnError(goTest, "${{ github.event_name == 'push' }}")},
+			[]string{"設了 continue-on-error (${{ github.event_name == 'push' }})"},
+		},
+		{
+			"job 的 continue-on-error 是運算式",
+			jobGate{ContinueOnError: "${{ github.event_name == 'push' }}"},
+			[]stepView{goTest},
+			[]string{"job contract-tests 設了 continue-on-error (${{ github.event_name == 'push' }})"},
+		},
+		{
+			"if 寫成 false 也算有 if (一樣會讓步驟被略過)",
+			jobGate{},
+			[]stepView{withIf(goTest, "false")},
+			[]string{"有 if 條件 (false)"},
+		},
+		{
+			"兩個要看守的步驟只有第二個有問題，指出的是第二個步驟",
+			jobGate{},
+			[]stepView{goTest, withContinueOnError(lint, "true")},
+			[]string{"第 4 個步驟 (Lint platform templates) 設了 continue-on-error (true)"},
+		},
+		{
+			"同時有多個問題時全部回報，順序固定",
+			jobGate{If: "github.ref == 'refs/heads/main'", ContinueOnError: "true", Needs: []string{"format"}},
+			[]stepView{withContinueOnError(withIf(goTest, "always()"), "true"), withIf(lint, "github.event_name == 'pull_request'")},
+			[]string{
+				"job contract-tests 有 if 條件 (github.ref == 'refs/heads/main')",
+				"job contract-tests 設了 continue-on-error (true)",
+				"job contract-tests 有 needs (format)",
+				"第 2 個步驟 (Run platform contract tests) 有 if 條件 (always())",
+				"第 2 個步驟 (Run platform contract tests) 設了 continue-on-error (true)",
+				"第 4 個步驟 (Lint platform templates) 有 if 條件 (github.event_name == 'pull_request')",
+			},
+		},
+		{
+			"條件裡的 6 位以上連續數字會被遮蔽",
+			jobGate{},
+			[]stepView{withIf(goTest, "github.repository_id == "+digits)},
+			[]string{"有 if 條件 (github.repository_id == <連續數字>)"},
+		},
+	}
+	for _, c := range cases {
+		problems := unconditionalCheckProblems("contract-tests", c.gate, c.steps...)
+		if len(problems) != len(c.wantProblems) {
+			t.Errorf("案例「%s」：預期有 %d 個問題，實際有 %d 個：%q", c.name, len(c.wantProblems), len(problems), problems)
+			continue
+		}
+		for index, want := range c.wantProblems {
+			if !strings.Contains(problems[index], want) {
+				t.Errorf("案例「%s」：第 %d 個問題必須含有「%s」，實際是「%s」", c.name, index+1, want, problems[index])
+			}
+			if strings.Contains(problems[index], digits) {
+				t.Errorf("案例「%s」：問題訊息不能印出 6 位以上的連續數字，實際是「%s」", c.name, problems[index])
+			}
+		}
+	}
+}
+
+// jobGateCase 是 TestJobGateOf 的一組 job 的 YAML 內容與預期讀出的欄位。
+type jobGateCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// job 是 job 底下那個 mapping 的 YAML 文字 (不含 job 名稱那一層)。
+	job string
+	// want 是預期讀出的 if、continue-on-error 與 needs。
+	want jobGate
+}
+
+// TestJobGateOf 確認從 job 節點讀出 if、continue-on-error 與 needs：
+// 都沒寫時是空值；needs 可以是單一名稱或清單 (空清單與沒有內容都等於沒有依賴)；
+// continue-on-error 的布林與運算式都以原文讀出；多行的 if 保留原文；needs 寫成無法辨識的結構時仍會留下一個項目，讓檢查看得到。
+func TestJobGateOf(t *testing.T) {
+	cases := []jobGateCase{
+		{"都沒寫", "runs-on: ubuntu-latest\nsteps: []\n", jobGate{}},
+		{"if", "if: github.event_name == 'pull_request'\nruns-on: ubuntu-latest\n", jobGate{If: "github.event_name == 'pull_request'"}},
+		{"多行的 if (folded)", "if: >-\n  github.event_name == 'pull_request' &&\n  github.ref == 'refs/heads/main'\nruns-on: ubuntu-latest\n", jobGate{If: "github.event_name == 'pull_request' && github.ref == 'refs/heads/main'"}},
+		{"continue-on-error: true", "continue-on-error: true\nruns-on: ubuntu-latest\n", jobGate{ContinueOnError: "true"}},
+		{"continue-on-error: false", "continue-on-error: false\nruns-on: ubuntu-latest\n", jobGate{ContinueOnError: "false"}},
+		{"continue-on-error 是運算式", "continue-on-error: ${{ github.event_name == 'push' }}\nruns-on: ubuntu-latest\n", jobGate{ContinueOnError: "${{ github.event_name == 'push' }}"}},
+		{"needs 是單一名稱", "needs: lint\nruns-on: ubuntu-latest\n", jobGate{Needs: []string{"lint"}}},
+		{"needs 是清單", "needs: [lint, format]\nruns-on: ubuntu-latest\n", jobGate{Needs: []string{"lint", "format"}}},
+		{"needs 是逐行的清單", "needs:\n  - lint\n  - format\nruns-on: ubuntu-latest\n", jobGate{Needs: []string{"lint", "format"}}},
+		{"needs 是空清單", "needs: []\nruns-on: ubuntu-latest\n", jobGate{}},
+		{"needs 後面沒有內容", "needs:\nruns-on: ubuntu-latest\n", jobGate{}},
+		{"needs 是 mapping (無法辨識的寫法)", "needs:\n  lint: true\nruns-on: ubuntu-latest\n", jobGate{Needs: []string{"(無法辨識的寫法)"}}},
+		{"三個欄位都有", "if: always()\ncontinue-on-error: true\nneeds: lint\nruns-on: ubuntu-latest\n", jobGate{If: "always()", ContinueOnError: "true", Needs: []string{"lint"}}},
+		{"只有步驟有 if 與 continue-on-error 時，job 層級是空值", "runs-on: ubuntu-latest\nsteps:\n  - run: echo ok\n    if: always()\n    continue-on-error: true\n", jobGate{}},
+	}
+	for _, c := range cases {
+		var document yaml.Node
+		if err := yaml.Unmarshal([]byte(c.job), &document); err != nil {
+			t.Fatalf("案例「%s」解析 YAML 失敗：%v", c.name, err)
+		}
+		if document.Kind != yaml.DocumentNode || len(document.Content) != 1 {
+			t.Fatalf("案例「%s」的 YAML 必須是單一份文件", c.name)
+		}
+		got := jobGateOf(document.Content[0])
+		if got.If != c.want.If || got.ContinueOnError != c.want.ContinueOnError || !slices.Equal(got.Needs, c.want.Needs) {
+			t.Errorf("案例「%s」：預期讀出 %+v，實際是 %+v", c.name, c.want, got)
+		}
 	}
 }

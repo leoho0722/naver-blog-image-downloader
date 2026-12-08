@@ -5,21 +5,20 @@ name: Backend CI
 # 合併到 main 之後，Backend CI 成功會接著觸發 Backend CD，CD 依版號決定要部署還是略過：
 # 版號已經發布過（已有對應的 backend-v tag）時，CD 不會部署，並以 notice 列出沒有部署的變更。
 # 所以只改這份 CI 檔、共用模板的一致性檢查或測試環境參數檔的合併，不必 bump 版號，Backend CD 也不會因此失敗。
+# API Gateway 的模板與參數檔不在這份 CI 的觸發範圍：它們由 Platform CI 檢查、Platform CD 部署（見 platform-ci.yml）。
 on:
   push:
     branches: [main]
     paths:
       - 'apps/backend/**'
-      # 測試與正式共用的兩份模板與它們的參數檔，變更都要先通過這裡的檢查：
+      # photo-resources 模板與它的兩個參數檔（正式與測試），變更都要先通過這裡的檢查：
       # 模板與正式參數檔的變更會經由 Backend CD 部署到正式環境（版號已發布時略過），測試環境的參數檔只影響測試環境。
       # 刻意不含 infra/ai-parser.yaml：AI 解析器模板的變更不會觸發 Backend CI，也不會部署 Python 的正式 stack。
+      # 刻意不含 API Gateway 的模板與參數檔：它們由 Platform CI 檢查、Platform CD 部署，變更不會觸發這裡。
       - 'infra/photo-resources.yaml'
-      - 'infra/api-gateway.yaml'
       - 'infra/params/prod-photo-resources.json'
-      - 'infra/params/prod-api-gateway.json'
       - 'infra/params/test-photo-resources.json'
-      - 'infra/params/test-api-gateway.json'
-      # 共用模板的一致性檢查（infra/contract 的 shared 子套件），與它依賴的根套件
+      # photo-resources 模板的一致性檢查（infra/contract 的 shared 子套件），與它依賴的根套件
       - 'infra/contract/shared/**'
       - 'infra/contract/*.go'
       - 'infra/contract/go.mod'
@@ -29,16 +28,14 @@ on:
     branches: [main]
     paths:
       - 'apps/backend/**'
-      # 測試與正式共用的兩份模板與它們的參數檔，變更都要先通過這裡的檢查：
+      # photo-resources 模板與它的兩個參數檔（正式與測試），變更都要先通過這裡的檢查：
       # 模板與正式參數檔的變更會經由 Backend CD 部署到正式環境（版號已發布時略過），測試環境的參數檔只影響測試環境。
       # 刻意不含 infra/ai-parser.yaml：AI 解析器模板的變更不會觸發 Backend CI，也不會部署 Python 的正式 stack。
+      # 刻意不含 API Gateway 的模板與參數檔：它們由 Platform CI 檢查、Platform CD 部署，變更不會觸發這裡。
       - 'infra/photo-resources.yaml'
-      - 'infra/api-gateway.yaml'
       - 'infra/params/prod-photo-resources.json'
-      - 'infra/params/prod-api-gateway.json'
       - 'infra/params/test-photo-resources.json'
-      - 'infra/params/test-api-gateway.json'
-      # 共用模板的一致性檢查（infra/contract 的 shared 子套件），與它依賴的根套件
+      # photo-resources 模板的一致性檢查（infra/contract 的 shared 子套件），與它依賴的根套件
       - 'infra/contract/shared/**'
       - 'infra/contract/*.go'
       - 'infra/contract/go.mod'
@@ -274,7 +271,7 @@ jobs:
       - name: Run unit tests
         run: PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests
 
-  # 兩份共用模板會由 Backend CD 部署到正式環境，在這裡先做模板檢查，作為部署前的關卡
+  # photo-resources 模板會由 Backend CD 部署到正式環境，在這裡先做模板檢查，作為部署前的關卡。API Gateway 的模板由 Platform CI 檢查（見 platform-ci.yml）。
   templates:
     name: CloudFormation Template Checks
     runs-on: ubuntu-latest
@@ -297,8 +294,8 @@ jobs:
       - name: Install cfn-lint
         run: pip install "cfn-lint==1.61.0"
 
-      - name: Lint shared templates
-        run: cfn-lint infra/photo-resources.yaml infra/api-gateway.yaml
+      - name: Lint photo-resources template
+        run: cfn-lint infra/photo-resources.yaml
 
       # Go 版本以 infra/contract/go.mod 為準，本機與 CI 使用同一個版本
       - name: Set up Go
@@ -307,12 +304,17 @@ jobs:
           go-version-file: infra/contract/go.mod
           cache-dependency-path: infra/contract/go.sum
 
+      # 跑根套件（.）與共用模板的子套件（./shared）。
+      # 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測：Backend CD 只等這份 CI，
+      # 根套件的自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以這裡也要跑（這份 CI 的觸發路徑本來就含根套件的檔案）。
+      # -count=1 讓 Go 不沿用上次的測試結果：Go 判斷能不能沿用時，不會重新檢查模組以外的檔案，
+      # 而契約測試讀的模板、參數檔都在 infra/contract 模組之外；CI 還原 Go 的快取後，只改模板可能直接顯示上次的成功結果（cached），新模板沒有真的被檢查
       - name: Run shared template contract tests
         working-directory: infra/contract
-        run: go test -race ./shared
+        run: go test -race -count=1 . ./shared
 
   # 只建置 Python 映像、不推送：Dockerfile 或依賴（uv.lock）出錯時在 PR 階段就會發現，不必等到合併後 Backend CD 才知道。
-  # 關閉 provenance／SBOM 與指定 linux/amd64 的旗標和 Backend CD 的共用部署 workflow（deploy-backend-component.yml）相同
+  # 關閉 provenance／SBOM 與指定 linux/amd64 的旗標和 Backend CD 的共用部署 workflow（deploy-component.yml）相同
   # （CD 另外加的 --no-cache 在這裡不需要：CI 的 runner 每次都是全新的，本來就沒有建置快取）；
   # 這個 job 沒有任何 AWS 權限，不登入、不推送、也不把映像存成檔案。
   image:

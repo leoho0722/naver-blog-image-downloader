@@ -15,7 +15,7 @@ import (
 // 任何一邊改了、另一邊沒跟著改，這裡就會失敗。
 //
 // 這裡只放「Go 常數對模板字面值」的比對；模板本身的結構檢查 (刪除政策分類、export 名稱、Go 角色只對單一 secret 授權、
-// 權限邊界等) 在 infra/contract/aiparser (AI 解析器模板) 與 infra/contract/shared (兩份共用模板)，由各自的 CI 執行。
+// 權限邊界等) 在 infra/contract/aiparser (AI 解析器模板)、infra/contract/shared (photo-resources 模板) 與 infra/contract/platform (API Gateway 模板)，由各自的 CI 執行。
 // apps/backend-go 是 Lambda 的 package main，不依賴 infra/contract 這個獨立的 Go 模組，
 // 所以這裡沿用縮排逐行解析，只抽出要比對的值，不依賴模板的其他文字、排列順序或註解。
 // 這些測試只讀取檔案文字，不連線 AWS。
@@ -26,10 +26,10 @@ import (
 // infraDirectory 是模板所在的資料夾，相對於 Go 測試執行時的目錄 (apps/backend-go)。
 const infraDirectory = "../../infra"
 
-// 三份模板的檔名。
+// 三份模板相對於 infra 資料夾的路徑 (API Gateway 模板在子目錄 platform/ 底下，另外兩份在根目錄)。
 const (
-	// apiGatewayTemplateFile 是 API Gateway 模板的檔名，內含兩個環境共用的路由、整合、呼叫權限與 stage。
-	apiGatewayTemplateFile = "api-gateway.yaml"
+	// apiGatewayTemplateFile 是 API Gateway 模板相對於 infra 資料夾的路徑 (平台模板放在 platform/ 子目錄)，內含兩個環境共用的路由、整合、呼叫權限與 stage。
+	apiGatewayTemplateFile = "platform/api-gateway.yaml"
 	// aiParserTemplateFile 是 AI 解析器模板的檔名，內含 Go 函式、執行角色與日誌群組，模型與圖片主機清單直接寫在裡面。
 	aiParserTemplateFile = "ai-parser.yaml"
 	// photoResourcesTemplateFile 是照片服務資源模板的檔名，內含 S3 儲存桶與 Python 函式 (兩個環境的 Python 函式都帶有圖片主機清單)。
