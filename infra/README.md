@@ -72,7 +72,7 @@ gh workflow enable deploy-test.yml    # 該 PR 合併之後
 
 第 2 個 PR 要特別注意：它演練之後，`main` 上的舊模板仍然定義 bucket，這時有人執行 Deploy Test，`test-photo-resources` 會嘗試建立同名的 bucket 而失敗並回滾（推論，未實測）。第 2 個 PR 合併之後，Deploy Test 才會以新模板更新 `test-photo-resources`，`PhotoBucketName` 沿用 stack 上的值；Deploy Test 在第 3 個 PR 之前不部署 `test-photo-storage`。第 2 個 PR 要等正式匯入完成之後，才恢復 Deploy Test 與其他 PR 的合併（見下一段）。
 
-**匯入 photo-storage**：`test-photo-storage` 與 `prod-photo-storage` 兩個 stack 都由本機以**資源匯入**建立，不是部署時新建：bucket 已經存在，新建會因名稱重複而失敗。測試環境的 `test-photo-storage` 在第 2 個 PR 合併前的演練就建立（`naver-test-deployer`，用分支上的模板）；正式環境的 `prod-photo-storage` 在第 2 個 PR 的 Backend CD 完成後建立（暫時啟用的 `naver-prod-deployer`，用 `main` 上的模板，經 `naver-cfn-exec-prod`）。完整的步驟寫在 `openspec/changes/move-photo-bucket-to-storage-stack/design.md` 的「本機匯入 photo-storage 並補上 export」，做法以本文件「重新匯入正式資源」為基礎，操作時照 design 的步驟。重點：
+**匯入 photo-storage**：`test-photo-storage` 與 `prod-photo-storage` 兩個 stack 都由本機以**資源匯入**建立，不是部署時新建：要接管的是已經存在的 bucket，部署時新建只會失敗或另外產生一個空 bucket（見下方「搬移期間不要做的事」）。測試環境的 `test-photo-storage` 在第 2 個 PR 合併前的演練就建立（`naver-test-deployer`，用分支上的模板）；正式環境的 `prod-photo-storage` 在第 2 個 PR 的 Backend CD 完成後建立（暫時啟用的 `naver-prod-deployer`，用 `main` 上的模板，經 `naver-cfn-exec-prod`）。完整的步驟寫在 `openspec/changes/move-photo-bucket-to-storage-stack/design.md` 的「本機匯入 photo-storage 並補上 export」，做法以本文件「重新匯入正式資源」為基礎，操作時照 design 的步驟。重點：
 
 - 先匯入（只有「匯入 `PhotoBucket`」一項變更），再做漂移偵測：`PhotoBucket` 必須是 `IN_SYNC`；有差異就不補 export，先修正模板（另開 PR 合併到 `main`，平台版號不變）並以一般更新對齊，直到沒有差異。
 - 漂移偵測沒有差異之後，才以未修改的模板部署一次補上 export；這次的變更集只能有「加入輸出與 export」與「刪除政策改回 `RetainExceptOnCreate`」，不應該有替換或屬性修改。
@@ -120,7 +120,9 @@ gh workflow enable deploy-test.yml    # 該 PR 合併之後
 
 - **不要從零重建測試環境，也不要照現在的「本機部署測試環境」第一次建立的指令操作**：那段指令要到第 3 個 PR 才會改寫成「photo-storage → photo-resources → ai-parser → api-gateway」。現在照著建立 `test-photo-resources` 會因為缺少必填的 `PhotoBucketName` 而失敗，而且指令不會建立 bucket（`test-photo-storage` 只能以匯入建立）。
 - **不要刪除 `test-photo-resources` 或 `test-photo-storage`**：測試 bucket 的名稱與 `WebOrigin` 只存在 stack，刪除後就查不到了，重建時得重新給定（沒有另外記下來，就找不回原本的 bucket 名稱）。
-- **不要用 `aws cloudformation deploy` 直接建立 `test-photo-storage` 或 `prod-photo-storage`**：bucket 已經存在，建立會因名稱重複而失敗，stack 停在 `ROLLBACK_COMPLETE`（推論，未實測）；一律以資源匯入建立。
+- **不要用 `aws cloudformation deploy` 直接建立 `test-photo-storage` 或 `prod-photo-storage`**，一律以資源匯入建立。兩個環境的後果不同：
+  - **正式**：`infra/params/prod-photo-storage.json` 寫了 `naver-blog-download-jobs`，建立會因名稱重複而失敗，stack 停在 `ROLLBACK_COMPLETE`（推論，未實測），要以 `naver-prod-deployer` 刪除後改用匯入。
+  - **測試**：`infra/params/test-photo-storage.json` 沒有 bucket 名稱，參數預設是空字串，模板會讓 CloudFormation 產生名稱，所以建立會**成功**：另外產生一個新的空 bucket，並把它的名稱匯出成 `test-PhotoBucketName`。這不會報錯，卻會讓第 3 個 PR 之後的兩個測試函式改用這個空 bucket，原本的測試 bucket 也無法再匯入同名的 stack。發生時要先刪除這個 stack 與新產生的空 bucket，再照匯入的程序重做。
 - **不要在正式匯入完成之前合併第 3 個 PR**：它讓 Platform CD 嘗試部署 `prod-photo-storage`，兩個後端也會改成匯入還不存在的 export。
 - 需要上面任何一件事時，先聯絡維護者，或照 design 的步驟操作。
 
