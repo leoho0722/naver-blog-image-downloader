@@ -1,0 +1,123 @@
+"""把 flow_fakes.py 的替身接到後端：測試裡唯一知道後端程式結構的地方。
+
+流程測試只透過這裡取得 Lambda 入口與替身。之後搬移後端程式時，只改這個檔案的接線
+（要替換的模組與屬性、共用任務案例的路徑），flow_fakes.py 與測試案例都不改。
+"""
+
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import boto3
+import httpx
+from flow_fakes import (
+    EventLog,
+    FakeAwsClients,
+    FakeExtraction,
+    FakeImageServer,
+    FakeLambda,
+    FakeS3,
+    LambdaInvocation,
+    api_request,
+    lambda_context,
+)
+
+# 後端在匯入時就會建立 S3 client；匯入期間先換成假物件，避免去讀本機的 AWS 設定
+with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
+    import app
+    from routes import photos as _photos_route
+
+from data_models import DownloadResult
+
+# Python 與 Go 共用的任務案例檔
+SHARED_JOB_CASES_PATH = Path(__file__).parent / "fixtures" / "ai-photo-jobs.json"
+
+
+def load_shared_job_cases() -> dict[str, dict[str, Any]]:
+    """讀取共用任務案例，回傳「案例名稱 → 任務文件」"""
+    cases = json.loads(SHARED_JOB_CASES_PATH.read_text(encoding="utf-8"))
+    return {item["case"]: item["job"] for item in cases}
+
+
+@dataclass
+class Backend:
+    """接上替身的後端：送出 HTTP 請求、執行背景 worker，並取用各個替身檢查結果"""
+
+    # 記憶體 S3
+    s3: FakeS3
+    # 記錄非同步呼叫的 Lambda 替身
+    lambda_client: FakeLambda
+    # 取代 boto3.client 的工廠
+    aws: FakeAwsClients
+    # 取代 Playwright 擷取的替身
+    extraction: FakeExtraction
+    # 取代圖片下載的替身
+    images: FakeImageServer
+    # S3 與 Lambda 共用的依序事件紀錄
+    events: EventLog
+    # 已經交給 run_dispatched_workers 執行過的非同步呼叫數量
+    _executed_invocations: int = field(default=0)
+
+    def request(self, body: dict[str, Any], *, path: str = "/api/photos", method: str = "POST", context=None):
+        """以 API Gateway v2 事件送出一個 HTTP 請求，回傳後端的回應"""
+        return app.lambda_handler(api_request(body, path=path, method=method), context or lambda_context())
+
+    def handle_event(self, event: Any, context=None):
+        """把任意事件直接交給 Lambda 入口（例如手動組出的背景 worker 事件）"""
+        return app.lambda_handler(event, context or lambda_context())
+
+    def pending_invocations(self) -> list[LambdaInvocation]:
+        """列出已派送但還沒執行的非同步呼叫"""
+        return self.lambda_client.invocations[self._executed_invocations :]
+
+    def run_dispatched_workers(self) -> list[LambdaInvocation]:
+        """依派送順序執行所有還沒執行的非同步呼叫，回傳這次執行的呼叫"""
+        executed = []
+        while self._executed_invocations < len(self.lambda_client.invocations):
+            invocation = self.lambda_client.invocations[self._executed_invocations]
+            self._executed_invocations += 1
+            app.lambda_handler(invocation.payload, lambda_context())
+            executed.append(invocation)
+        return executed
+
+
+def _make_extraction_result(total_images, successful_downloads, failure_downloads, image_urls, errors, elapsed_time):
+    """以後端的擷取結果類別建立擷取替身要回傳的結果"""
+    return DownloadResult(total_images, successful_downloads, failure_downloads, image_urls, errors, elapsed_time)
+
+
+def _route_s3_owners() -> Iterable[Any]:
+    """列出後端目前持有 S3 client 的物件：路由模組的三個 store"""
+    return (_photos_route.job_store, _photos_route.log_store, _photos_route.package_store)
+
+
+def install_backend_fakes(test_case) -> Backend:
+    """一次換上全部替身，測試結束時自動還原，回傳接好替身的後端
+
+    接線位置：
+    - 路由模組三個 store 的 S3 client（_s3）換成記憶體 S3
+    - boto3.client 換成依服務回傳替身的工廠（派送 worker 時建立的 Lambda client 會拿到 Lambda 替身）
+    - 路由模組的 Playwright 擷取函式換成擷取替身
+    - httpx.AsyncClient 換成走替身傳輸層的用戶端
+    """
+    events = EventLog()
+    s3 = FakeS3(events)
+    lambda_client = FakeLambda(events)
+    aws = FakeAwsClients(s3, lambda_client)
+    extraction = FakeExtraction(_make_extraction_result)
+    # 擷取 worker 會吞掉替身的例外，所以在測試結束時再檢查一次（先註冊，會在 patcher 還原之後才執行）
+    test_case.addCleanup(extraction.assert_all_arranged)
+    images = FakeImageServer()
+
+    patchers = [mock.patch.object(owner, "_s3", s3) for owner in _route_s3_owners()]
+    patchers.append(mock.patch.object(boto3, "client", new=aws.client))
+    patchers.append(mock.patch.object(_photos_route, "download_images_from_naver_blog", new=extraction))
+    patchers.append(mock.patch.object(httpx, "AsyncClient", new=images.client_factory))
+    for patcher in patchers:
+        patcher.start()
+        test_case.addCleanup(patcher.stop)
+
+    return Backend(s3, lambda_client, aws, extraction, images, events)

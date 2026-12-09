@@ -1,122 +1,52 @@
 """AI 任務期限與終態的 Python 交接測試"""
 
-import io
-import json
 import unittest
-from pathlib import Path
-from unittest import mock
 
-import boto3
 from botocore.exceptions import ClientError
-
-with mock.patch.object(boto3, "client", return_value=object()):
-    from routes import photos
-
-from job_store.job import JobStore
-
-FIXTURE_PATH = Path(__file__).parent / "fixtures" / "ai-photo-jobs.json"
+from flow_fakes import freeze_time, response_body, s3_client_error
+from flow_wiring import install_backend_fakes, load_shared_job_cases
 
 
-class FakeS3:
-    """以記憶體保存 JSON 與 ETag，模擬 S3 條件寫入"""
-
-    def __init__(self):
-        self.objects = {}
-        self.etag_number = 0
-        self.put_requests = []
-        self.before_if_match = None
-
-    def get_object(self, *, Bucket, Key):
-        del Bucket
-        stored = self.objects.get(Key)
-        if stored is None:
-            raise self._client_error("NoSuchKey", 404)
-        return {"Body": io.BytesIO(stored["body"]), "ETag": stored["etag"]}
-
-    def put_object(self, **request):
-        self.put_requests.append(request)
-        key = request["Key"]
-        current = self.objects.get(key)
-        if request.get("IfMatch") is not None and self.before_if_match is not None:
-            self.before_if_match(self, key, request)
-        if request.get("IfMatch") is not None and (current is None or current["etag"] != request["IfMatch"]):
-            raise self._client_error("PreconditionFailed", 412)
-
-        body = request["Body"]
-        if isinstance(body, str):
-            body = body.encode("utf-8")
-        self._store_bytes(key, body)
-        return {"ETag": self.objects[key]["etag"]}
-
-    def seed(self, job):
-        self._store_bytes(self._job_key(job["job_id"]), json.dumps(job, ensure_ascii=False).encode("utf-8"))
-
-    def replace_job(self, key, job):
-        self._store_bytes(key, json.dumps(job, ensure_ascii=False).encode("utf-8"))
-
-    @staticmethod
-    def _job_key(job_id):
-        return f"jobs/{job_id}/{job_id}_results.json"
-
-    def _store_bytes(self, key, body):
-        self.etag_number += 1
-        self.objects[key] = {"body": body, "etag": f'"etag-{self.etag_number}"'}
-
-    @staticmethod
-    def _client_error(code, status):
-        return ClientError(
-            {
-                "Error": {"Code": code, "Message": code},
-                "ResponseMetadata": {"HTTPStatusCode": status},
-            },
-            "PutObject",
-        )
-
-
-def load_fixtures():
-    cases = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    return {item["case"]: item["job"] for item in cases}
+def job_key(job_id: str) -> str:
+    """回傳任務文件在 S3 的 key，格式為 jobs/{job_id}/{job_id}_results.json"""
+    return f"jobs/{job_id}/{job_id}_results.json"
 
 
 class AIJobStateTests(unittest.TestCase):
     def setUp(self):
-        self.fixtures = load_fixtures()
-        self.s3 = FakeS3()
-        self.store = JobStore.__new__(JobStore)
-        self.store._s3 = self.s3
-        self.store._bucket = "test-ai-jobs"
-        self.store._prefix = "jobs/"
-        self.job_store_patch = mock.patch.object(photos, "job_store", self.store)
-        self.job_store_patch.start()
-        self.addCleanup(self.job_store_patch.stop)
+        self.fixtures = load_shared_job_cases()
+        self.backend = install_backend_fakes(self)
+        self.clock = freeze_time(self, 0)
 
     def status(self, job_id, now):
-        response = photos._handle_status({"job_id": job_id}, now=now)
-        return response["statusCode"], json.loads(response["body"])
+        """把時鐘調到 now 後，經由 Lambda 入口查詢任務狀態，回傳狀態碼與解析後的 body"""
+        self.clock.set(now)
+        response = self.backend.request({"action": "status", "job_id": job_id})
+        return response["statusCode"], response_body(response)
 
     # spectra-scenario: backend-ai-photo-parser / Poll an AI job through Python
     def test_status_reports_processing_and_published_result(self):
         pending = self.fixtures["new_pending"]
-        self.s3.seed(pending)
+        self.backend.s3.seed_json(job_key(pending["job_id"]), pending)
 
         status_code, body = self.status(pending["job_id"], pending["expires_at"] - 1)
         self.assertEqual(status_code, 200)
         self.assertEqual(body["status"], "processing")
-        self.assertEqual(self.s3.put_requests, [])
+        self.assertEqual(self.backend.s3.written_keys(), [])
 
         completed = self.fixtures["completed"]
-        self.s3.seed(completed)
+        self.backend.s3.seed_json(job_key(completed["job_id"]), completed)
         status_code, body = self.status(completed["job_id"], completed["expires_at"] + 1)
         self.assertEqual(status_code, 200)
         self.assertEqual(body["status"], "completed")
         self.assertEqual(body["result"]["image_urls"], completed["result"]["image_urls"])
-        self.assertEqual(self.s3.put_requests, [])
+        self.assertEqual(self.backend.s3.written_keys(), [])
 
     # spectra-scenario: backend-ai-photo-parser / Reject a late completion after timeout
     def test_status_persists_expired_ai_job_as_failed(self):
         pending = self.fixtures["new_pending"]
-        self.s3.seed(pending)
-        original_etag = self.s3.objects[FakeS3._job_key(pending["job_id"])]["etag"]
+        self.backend.s3.seed_json(job_key(pending["job_id"]), pending)
+        original_etag = self.backend.s3.objects[job_key(pending["job_id"])].etag
 
         status_code, body = self.status(pending["job_id"], pending["expires_at"])
 
@@ -125,7 +55,7 @@ class AIJobStateTests(unittest.TestCase):
         self.assertEqual(body["result"]["errors"], ["AI 解析逾時，請重新提交文章。"])
         self.assertEqual(body["result"]["image_urls"], [])
         self.assertEqual(body["result"]["elapsed_time"], pending["expires_at"] - pending["created_at"])
-        self.assertEqual(self.s3.put_requests[0]["IfMatch"], original_etag)
+        self.assertEqual(self.backend.s3.calls_to("put_object")[0].params["IfMatch"], original_etag)
 
     # spectra-scenario: backend-ai-photo-parser / Resolve a race between polling and worker publication
     def test_last_conditional_conflict_rereads_and_returns_terminal_winner(self):
@@ -134,23 +64,25 @@ class AIJobStateTests(unittest.TestCase):
         def make_race_on_last_write(completed_job, conflict_code, conflict_status):
             attempts = [0]
 
-            def race_on_last_write(s3, key, _request):
+            def race_on_last_write(s3, operation, key, params, _call_number):
+                # 每次 S3 操作都會經過這裡，只處理帶 IfMatch 的條件寫入
+                if operation != "put_object" or params.get("IfMatch") is None:
+                    return
                 attempts[0] += 1
                 if attempts[0] == 3:
-                    s3.replace_job(key, completed_job)
-                raise s3._client_error(conflict_code, conflict_status)
+                    s3.seed_json(key, completed_job)
+                raise s3_client_error(conflict_code, conflict_status, "put_object")
 
             return race_on_last_write, attempts
 
         for error_code, status_code in (("PreconditionFailed", 412), ("ConditionalRequestConflict", 409)):
             with self.subTest(error_code=error_code):
-                self.s3 = FakeS3()
-                self.store._s3 = self.s3
-                self.s3.seed(pending)
+                self.backend = install_backend_fakes(self)
+                self.backend.s3.seed_json(job_key(pending["job_id"]), pending)
                 completed = dict(self.fixtures["completed"])
                 completed["job_id"] = pending["job_id"]
                 callback, attempts = make_race_on_last_write(completed, error_code, status_code)
-                self.s3.before_if_match = callback
+                self.backend.s3.before_operation = callback
                 final_status, body = self.status(pending["job_id"], pending["expires_at"])
 
                 self.assertEqual(attempts[0], 3)
@@ -161,41 +93,44 @@ class AIJobStateTests(unittest.TestCase):
     # spectra-scenario: backend-ai-photo-parser / Retain a published index mapping on worker retry
     def test_completed_result_order_is_stable_across_status_reads(self):
         completed = self.fixtures["completed"]
-        self.s3.seed(completed)
+        self.backend.s3.seed_json(job_key(completed["job_id"]), completed)
 
         for _ in range(2):
             status_code, body = self.status(completed["job_id"], completed["expires_at"] + 100)
             self.assertEqual(status_code, 200)
             self.assertEqual(body["result"]["image_urls"], completed["result"]["image_urls"])
 
-        self.assertEqual(self.s3.put_requests, [])
+        self.assertEqual(self.backend.s3.written_keys(), [])
 
     def test_legacy_job_keeps_existing_status_behavior(self):
         legacy = self.fixtures["legacy_completed_without_ai_fields"]
-        self.s3.seed(legacy)
+        self.backend.s3.seed_json(job_key(legacy["job_id"]), legacy)
 
         status_code, body = self.status(legacy["job_id"], legacy["created_at"] + 10_000)
 
         self.assertEqual(status_code, 200)
         self.assertEqual(body["status"], "completed")
         self.assertEqual(body["result"]["image_urls"], legacy["result"]["image_urls"])
-        self.assertEqual(self.s3.put_requests, [])
+        self.assertEqual(self.backend.s3.written_keys(), [])
 
     # spectra-scenario: backend-ai-photo-parser / Report a retryable error when the status cannot settle
     def test_status_returns_503_when_expiry_write_keeps_conflicting(self):
         pending = self.fixtures["new_pending"]
-        self.s3.seed(pending)
+        self.backend.s3.seed_json(job_key(pending["job_id"]), pending)
 
-        def always_lose_the_write(s3, _key, _request):
-            raise s3._client_error("PreconditionFailed", 412)
+        def always_lose_the_write(s3, operation, _key, params, _call_number):
+            # 只處理帶 IfMatch 的條件寫入，其他 S3 操作直接放行
+            if operation != "put_object" or params.get("IfMatch") is None:
+                return
+            raise s3_client_error("PreconditionFailed", 412, "put_object")
 
-        self.s3.before_if_match = always_lose_the_write
+        self.backend.s3.before_operation = always_lose_the_write
 
         status_code, body = self.status(pending["job_id"], pending["expires_at"])
 
         self.assertEqual(status_code, 503)
         self.assertEqual(body, {"error": "任務狀態更新發生競爭，請稍後重試。"})
-        stored = json.loads(self.s3.objects[FakeS3._job_key(pending["job_id"])]["body"])
+        stored = self.backend.s3.read_json(job_key(pending["job_id"]))
         self.assertEqual(stored["status"], "processing")
 
     # spectra-scenario: backend-ai-photo-parser / Report malformed AI job data
@@ -207,7 +142,7 @@ class AIJobStateTests(unittest.TestCase):
                     del malformed["expires_at"]
                 else:
                     malformed["expires_at"] = expires_at
-                self.s3.seed(malformed)
+                self.backend.s3.seed_json(job_key(malformed["job_id"]), malformed)
 
                 status_code, body = self.status(malformed["job_id"], 1_900_003_600)
 
@@ -215,16 +150,19 @@ class AIJobStateTests(unittest.TestCase):
                 self.assertEqual(list(body), ["error"])
                 self.assertIsInstance(body["error"], str)
                 self.assertTrue(body["error"])
-                self.assertEqual(self.s3.put_requests, [])
+                self.assertEqual(self.backend.s3.written_keys(), [])
 
     def test_non_conflict_s3_error_is_propagated(self):
         pending = self.fixtures["new_pending"]
-        self.s3.seed(pending)
+        self.backend.s3.seed_json(job_key(pending["job_id"]), pending)
 
-        def deny_conditional_write(s3, _key, _request):
-            raise s3._client_error("AccessDenied", 403)
+        def deny_conditional_write(s3, operation, _key, params, _call_number):
+            # 只處理帶 IfMatch 的條件寫入，其他 S3 操作直接放行
+            if operation != "put_object" or params.get("IfMatch") is None:
+                return
+            raise s3_client_error("AccessDenied", 403, "put_object")
 
-        self.s3.before_if_match = deny_conditional_write
+        self.backend.s3.before_operation = deny_conditional_write
 
         with self.assertRaises(ClientError):
             self.status(pending["job_id"], pending["expires_at"])

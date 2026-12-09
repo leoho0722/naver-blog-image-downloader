@@ -1,0 +1,516 @@
+"""流程測試共用的替身：記憶體 S3、Lambda、Naver 擷取、圖片下載，以及 API Gateway 事件的建構函式。
+
+這個檔案刻意不匯入 src/ 底下的任何模組，也不知道替身要接到後端的哪個位置；
+把替身接到後端的工作只在 flow_wiring.py 進行。之後搬移後端程式時，只改 flow_wiring.py，
+這個檔案與測試案例都不改，才能證明搬移前後的行為相同。
+"""
+
+import io
+import json
+import os
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+import httpx
+from boto3.exceptions import S3UploadFailedError
+from botocore.exceptions import ClientError
+
+# 帶 alias 的函式 ARN：後端以 context.invoked_function_arn 非同步呼叫自己，測試斷言派送時用的是這個值
+INVOKED_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:photos:test"
+# 沒有設定 S3_BUCKET_NAME 環境變數時，後端使用的 bucket 名稱
+DEFAULT_BUCKET_NAME = "naver-blog-download-jobs"
+# 替換 httpx.AsyncClient 之前先記住真正的類別，替身建立用戶端時才不會呼叫到被替換後的自己
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+# boto3 的 S3 方法名稱對應到 ClientError 的操作名稱，讓注入的錯誤看起來和真的 S3 錯誤一樣
+_S3_OPERATION_NAMES = {
+    "get_object": "GetObject",
+    "put_object": "PutObject",
+    "head_object": "HeadObject",
+    "upload_file": "PutObject",
+    "generate_presigned_url": "GetObject",
+}
+
+
+def expected_bucket_name() -> str:
+    """回傳後端應該使用的 bucket 名稱：環境變數 S3_BUCKET_NAME，沒設定時用預設名稱"""
+    return os.environ.get("S3_BUCKET_NAME", DEFAULT_BUCKET_NAME)
+
+
+def s3_client_error(code: str, http_status: int, operation: str = "get_object") -> ClientError:
+    """建立與真實 S3 相同格式的 ClientError
+
+    Args:
+        code: S3 錯誤代碼，例如 NoSuchKey、AccessDenied、PreconditionFailed
+        http_status: HTTP 狀態碼，例如 404、403、412
+        operation: 發生錯誤的 boto3 方法名稱
+    """
+    return ClientError(
+        {
+            "Error": {"Code": code, "Message": code},
+            "ResponseMetadata": {"HTTPStatusCode": http_status},
+        },
+        _S3_OPERATION_NAMES.get(operation, operation),
+    )
+
+
+@dataclass
+class RecordedEvent:
+    """依序事件紀錄裡的一筆：S3 或 Lambda 被呼叫了一次"""
+
+    # 在整份紀錄中的位置（從 0 起算），用來比較兩件事的先後
+    sequence: int
+    # 呼叫的服務：s3 或 lambda
+    service: str
+    # 呼叫的方法，例如 put_object、get_object、invoke
+    operation: str
+    # S3 呼叫的 key；Lambda 呼叫時是 payload 裡的 _worker_type
+    target: str | None
+
+
+class EventLog:
+    """S3 替身與 Lambda 替身共用的依序事件紀錄，用來斷言「先寫入再派送」這類先後順序"""
+
+    def __init__(self):
+        # 依發生順序排列的所有呼叫
+        self.events: list[RecordedEvent] = []
+
+    def record(self, service: str, operation: str, target: str | None) -> int:
+        """記下一次呼叫並回傳它的位置"""
+        sequence = len(self.events)
+        self.events.append(RecordedEvent(sequence, service, operation, target))
+        return sequence
+
+    def find(self, service: str, operation: str, target: str | None = None) -> list[RecordedEvent]:
+        """列出符合服務、方法與（可選）目標的所有呼叫，依發生順序排列"""
+        return [
+            event
+            for event in self.events
+            if event.service == service and event.operation == operation and (target is None or event.target == target)
+        ]
+
+
+@dataclass
+class S3Call:
+    """S3 替身收到的一次呼叫，保留完整的請求參數"""
+
+    # 在依序事件紀錄中的位置
+    sequence: int
+    # 呼叫的 boto3 方法名稱
+    operation: str
+    # 呼叫時帶的 key
+    key: str
+    # 呼叫時帶的全部參數（Bucket、Key、Body、IfMatch、ContentType、ExpiresIn 等）
+    params: dict[str, Any]
+
+    def json_body(self) -> Any:
+        """把 put_object 寫入的 Body 解析成 JSON"""
+        body = self.params["Body"]
+        if isinstance(body, bytes):
+            body = body.decode("utf-8")
+        return json.loads(body)
+
+
+@dataclass
+class StoredObject:
+    """記憶體 S3 裡的一個物件"""
+
+    # 物件內容
+    body: bytes
+    # 物件目前的 ETag，每次寫入都會換一個新的
+    etag: str
+    # 寫入時帶的 ContentType；以 seed 放入的物件為 None
+    content_type: str | None = None
+
+
+@dataclass
+class InjectedError:
+    """預先安排好、在指定操作與 key 被呼叫時拋出的 S3 錯誤"""
+
+    # 要攔截的 boto3 方法名稱
+    operation: str
+    # 要攔截的 key
+    key: str
+    # 要拋出的錯誤
+    error: ClientError
+    # 還要拋出幾次；None 代表每次都拋
+    remaining: int | None
+
+
+# 任一 S3 操作執行前的回呼：參數依序是 S3 替身、方法名稱、key、請求參數、這個方法的第幾次呼叫（從 1 起算）
+BeforeOperation = Callable[["FakeS3", str, str, dict[str, Any], int], None]
+
+
+class FakeS3:
+    """記憶體版的 S3 client，支援 ETag 條件寫入、錯誤注入與「任一操作之前」的回呼
+
+    每次呼叫都會先記到 calls 與依序事件紀錄，再執行回呼與注入的錯誤，最後才真的讀寫記憶體。
+    """
+
+    def __init__(self, event_log: EventLog | None = None):
+        # 與 Lambda 替身共用的依序事件紀錄
+        self.event_log = event_log or EventLog()
+        # key 對應到目前保存的物件
+        self.objects: dict[str, StoredObject] = {}
+        # 收到的每一次呼叫，依發生順序排列
+        self.calls: list[S3Call] = []
+        # 任一操作執行前會被呼叫的函式；測試可以在裡面改寫、刪除物件或拋出錯誤
+        self.before_operation: BeforeOperation | None = None
+        # 預先安排的錯誤
+        self._injected_errors: list[InjectedError] = []
+        # 產生 ETag 用的流水號
+        self._etag_counter = 0
+        # 每個方法已被呼叫幾次
+        self._operation_counts: dict[str, int] = {}
+
+    # ── 測試準備 ──
+
+    def seed_json(self, key: str, data: Any) -> str:
+        """直接放入一份 JSON 物件（不算一次 S3 呼叫），回傳它的 ETag"""
+        return self._store(key, json.dumps(data, ensure_ascii=False).encode("utf-8"), None)
+
+    def seed_bytes(self, key: str, body: bytes) -> str:
+        """直接放入一個二進位物件（不算一次 S3 呼叫），回傳它的 ETag"""
+        return self._store(key, body, None)
+
+    def delete(self, key: str):
+        """直接刪除一個物件（不算一次 S3 呼叫）；不存在時什麼都不做"""
+        self.objects.pop(key, None)
+
+    def fail(self, operation: str, key: str, code: str, http_status: int, *, times: int | None = None):
+        """安排某個方法存取某個 key 時拋出指定的 S3 錯誤
+
+        Args:
+            operation: 要攔截的 boto3 方法名稱，例如 get_object、head_object
+            key: 要攔截的 key
+            code: S3 錯誤代碼，例如 AccessDenied
+            http_status: HTTP 狀態碼，例如 403
+            times: 拋出幾次後恢復正常；None 代表每次都拋
+        """
+        error = s3_client_error(code, http_status, operation)
+        self._injected_errors.append(InjectedError(operation, key, error, times))
+
+    # ── 查詢 ──
+
+    def read_json(self, key: str) -> Any:
+        """讀出目前保存的 JSON 物件（不算一次 S3 呼叫）"""
+        return json.loads(self.objects[key].body.decode("utf-8"))
+
+    def read_bytes(self, key: str) -> bytes:
+        """讀出目前保存的物件內容（不算一次 S3 呼叫）"""
+        return self.objects[key].body
+
+    def keys(self, prefix: str = "") -> list[str]:
+        """列出以 prefix 開頭的所有 key，依字母排序"""
+        return sorted(key for key in self.objects if key.startswith(prefix))
+
+    def calls_to(self, operation: str, key: str | None = None) -> list[S3Call]:
+        """列出某個方法（可再限定 key）的所有呼叫，依發生順序排列"""
+        return [call for call in self.calls if call.operation == operation and (key is None or call.key == key)]
+
+    def written_keys(self) -> list[str]:
+        """依發生順序列出所有寫入（put_object 與 upload_file）的 key，可能重複"""
+        return [call.key for call in self.calls if call.operation in ("put_object", "upload_file")]
+
+    def buckets_used(self) -> set[str]:
+        """列出所有呼叫用過的 bucket 名稱"""
+        return {call.params["Bucket"] for call in self.calls}
+
+    # ── boto3 S3 client 介面 ──
+
+    def get_object(self, *, Bucket: str, Key: str, **extra):
+        """讀取物件；不存在時拋出 NoSuchKey（HTTP 404）"""
+        self._begin("get_object", Key, {"Bucket": Bucket, "Key": Key, **extra})
+        stored = self.objects.get(Key)
+        if stored is None:
+            raise s3_client_error("NoSuchKey", 404, "get_object")
+        return {"Body": io.BytesIO(stored.body), "ETag": stored.etag, "ContentType": stored.content_type}
+
+    def put_object(self, *, Bucket: str, Key: str, Body, **extra):
+        """寫入物件；帶 IfMatch 時才做條件寫入，條件不成立就拋出錯誤
+
+        - 物件不存在：拋出 NoSuchKey（HTTP 404），與真實 S3 相同
+        - 物件存在但 ETag 不符：拋出 PreconditionFailed（HTTP 412）
+        """
+        self._begin("put_object", Key, {"Bucket": Bucket, "Key": Key, "Body": Body, **extra})
+        if_match = extra.get("IfMatch")
+        current = self.objects.get(Key)
+        if if_match is not None:
+            # 真實 S3 的規則：物件不存在回 NoSuchKey，只有 ETag 不符才回 PreconditionFailed
+            if current is None:
+                raise s3_client_error("NoSuchKey", 404, "put_object")
+            if current.etag != if_match:
+                raise s3_client_error("PreconditionFailed", 412, "put_object")
+        body = Body.encode("utf-8") if isinstance(Body, str) else bytes(Body)
+        etag = self._store(Key, body, extra.get("ContentType"))
+        return {"ETag": etag}
+
+    def upload_file(self, Filename: str, Bucket: str, Key: str, ExtraArgs=None, Callback=None, Config=None):
+        """把本機檔案的內容存成物件
+
+        與真實 boto3 相同：底層的 ClientError 會被包成 S3UploadFailedError，
+        訊息格式為 "Failed to upload 檔名 to bucket/key: 原本的錯誤"。
+        """
+        params = {"Filename": Filename, "Bucket": Bucket, "Key": Key, "ExtraArgs": ExtraArgs}
+        try:
+            self._begin("upload_file", Key, params)
+        except ClientError as error:
+            raise S3UploadFailedError(f"Failed to upload {Filename} to {Bucket}/{Key}: {error}") from error
+        with open(Filename, "rb") as source:
+            self._store(Key, source.read(), None)
+
+    def head_object(self, *, Bucket: str, Key: str, **extra):
+        """確認物件存在；不存在時拋出代碼為 404 的錯誤（與真實 S3 的 HeadObject 相同）"""
+        self._begin("head_object", Key, {"Bucket": Bucket, "Key": Key, **extra})
+        stored = self.objects.get(Key)
+        if stored is None:
+            raise s3_client_error("404", 404, "head_object")
+        return {"ETag": stored.etag, "ContentLength": len(stored.body)}
+
+    def generate_presigned_url(self, ClientMethod: str, Params=None, ExpiresIn: int = 3600, HttpMethod=None):
+        """產生預先簽名網址；網址帶 key、有效秒數與呼叫序號，同一個 key 每次產生的網址都不同"""
+        params = dict(Params or {})
+        key = params.get("Key", "")
+        sequence = self._begin(
+            "generate_presigned_url",
+            key,
+            {"ClientMethod": ClientMethod, "ExpiresIn": ExpiresIn, "HttpMethod": HttpMethod, **params},
+        )
+        return f"https://presigned.example/{key}?method={ClientMethod}&expires={ExpiresIn}&call={sequence}"
+
+    # ── 內部 ──
+
+    def _begin(self, operation: str, key: str, params: dict[str, Any]) -> int:
+        """記錄一次呼叫，接著執行回呼與注入的錯誤；回傳這次呼叫在事件紀錄中的位置"""
+        sequence = self.event_log.record("s3", operation, key)
+        self.calls.append(S3Call(sequence, operation, key, dict(params)))
+        call_number = self._operation_counts.get(operation, 0) + 1
+        self._operation_counts[operation] = call_number
+        if self.before_operation is not None:
+            self.before_operation(self, operation, key, params, call_number)
+        for injected in self._injected_errors:
+            if injected.operation != operation or injected.key != key:
+                continue
+            if injected.remaining == 0:
+                continue
+            if injected.remaining is not None:
+                injected.remaining -= 1
+            raise injected.error
+        return sequence
+
+    def _store(self, key: str, body: bytes, content_type: str | None) -> str:
+        """保存物件並換上新的 ETag"""
+        self._etag_counter += 1
+        etag = f'"etag-{self._etag_counter}"'
+        self.objects[key] = StoredObject(body, etag, content_type)
+        return etag
+
+
+@dataclass
+class LambdaInvocation:
+    """Lambda 替身收到的一次非同步呼叫"""
+
+    # 在依序事件紀錄中的位置
+    sequence: int
+    # 呼叫的函式名稱或 ARN
+    function_name: str
+    # 呼叫方式，非同步呼叫為 Event
+    invocation_type: str
+    # 解析後的 payload
+    payload: dict[str, Any]
+    # 原始的 payload 字串
+    raw_payload: str
+    # 呼叫時帶的其他參數
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+class FakeLambda:
+    """記錄非同步呼叫的 Lambda client 替身，不會真的執行任何東西"""
+
+    def __init__(self, event_log: EventLog | None = None):
+        # 與 S3 替身共用的依序事件紀錄
+        self.event_log = event_log or EventLog()
+        # 收到的每一次呼叫，依發生順序排列
+        self.invocations: list[LambdaInvocation] = []
+
+    def invoke(self, *, FunctionName: str, InvocationType: str = "RequestResponse", Payload="", **extra):
+        """記錄一次呼叫；payload 會解析成 dict 保存"""
+        raw_payload = Payload.decode("utf-8") if isinstance(Payload, bytes) else Payload
+        payload = json.loads(raw_payload)
+        sequence = self.event_log.record("lambda", "invoke", payload.get("_worker_type"))
+        self.invocations.append(LambdaInvocation(sequence, FunctionName, InvocationType, payload, raw_payload, extra))
+        return {"StatusCode": 202}
+
+
+class FakeAwsClients:
+    """取代 boto3.client 的工廠：依服務名稱回傳 S3 或 Lambda 替身，其他服務一律視為測試錯誤"""
+
+    def __init__(self, s3: FakeS3, lambda_client: FakeLambda):
+        # 回傳給 boto3.client("s3") 的替身
+        self.s3 = s3
+        # 回傳給 boto3.client("lambda") 的替身
+        self.lambda_client = lambda_client
+        # 依序記下每次要求的服務名稱
+        self.requested_services: list[str] = []
+
+    def client(self, service_name: str, *args, **kwargs):
+        """模擬 boto3.client(service_name)"""
+        self.requested_services.append(service_name)
+        if service_name == "s3":
+            return self.s3
+        if service_name == "lambda":
+            return self.lambda_client
+        raise AssertionError(f"測試沒有準備 {service_name} 的替身")
+
+
+class FakeExtraction:
+    """取代 Playwright 擷取函式的替身：依部落格網址回傳預先安排的結果或拋出例外
+
+    擷取結果要用後端自己的資料類別建立（它負責把耗時四捨五入），
+    所以建立結果的函式由 flow_wiring.py 傳入，這個檔案不必匯入後端。
+    """
+
+    def __init__(self, make_result: Callable[..., Any]):
+        # 建立擷取結果的函式，參數依序是 total_images、successful_downloads、failure_downloads、image_urls、errors、elapsed_time
+        self._make_result = make_result
+        # 部落格網址對應到要回傳的結果或要拋出的例外
+        self._outcomes: dict[str, Any] = {}
+        # 依序記下每次被要求擷取的部落格網址
+        self.calls: list[str] = []
+        # 沒有安排結果卻被要求擷取的網址
+        self.unexpected_urls: list[str] = []
+
+    def returns(
+        self,
+        blog_url: str,
+        *,
+        image_urls: list[str] | tuple[str, ...] = (),
+        errors: list[str] | tuple[str, ...] = (),
+        total_images: int | None = None,
+        elapsed_time: float = 0.0,
+    ):
+        """安排擷取這個網址時回傳的結果；total_images 沒給時等於圖片網址數"""
+        urls = list(image_urls)
+        total = len(urls) if total_images is None else total_images
+        self._outcomes[blog_url] = self._make_result(
+            total, len(urls), max(total - len(urls), 0), urls, list(errors), elapsed_time
+        )
+
+    def raises(self, blog_url: str, error: Exception):
+        """安排擷取這個網址時拋出的例外"""
+        self._outcomes[blog_url] = error
+
+    def __call__(self, blog_url: str):
+        """模擬擷取函式：回傳安排好的結果，或拋出安排好的例外"""
+        self.calls.append(blog_url)
+        if blog_url not in self._outcomes:
+            self.unexpected_urls.append(blog_url)
+            raise AssertionError(f"測試沒有安排 {blog_url} 的擷取結果")
+        outcome = self._outcomes[blog_url]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def assert_all_arranged(self):
+        """檢查擷取過程中有沒有遇到沒安排結果的網址，有的話拋出 AssertionError
+
+        後端的擷取 worker 會用 except Exception 吞掉替身拋出的 AssertionError，測試本身看不到，
+        所以由 flow_wiring.py 在測試結束時再呼叫一次這個方法檢查。
+        """
+        if self.unexpected_urls:
+            raise AssertionError(f"擷取替身收到沒有安排結果的網址：{self.unexpected_urls}")
+
+
+class FakeImageServer:
+    """以 httpx.MockTransport 為底的圖片下載替身：依網址回傳內容或錯誤狀態碼，並記錄請求過的網址
+
+    沒有安排的網址回 404。需要自訂行為（例如轉址）時以 use_handler 換上自己的處理函式。
+    """
+
+    def __init__(self):
+        # 網址對應到要回傳的狀態碼與內容
+        self._responses: dict[str, tuple[int, bytes, dict[str, str]]] = {}
+        # 自訂的處理函式；設定後取代依網址回傳的行為
+        self._custom_handler: Callable[[httpx.Request], httpx.Response] | None = None
+        # 依序記下每次請求的完整網址；記錄的是 httpx 正規化後的網址（例如韓文會變成百分比編碼）
+        self.requested_urls: list[str] = []
+        # 依序記下每次建立用戶端時帶的參數（例如 follow_redirects、timeout）
+        self.client_options: list[dict[str, Any]] = []
+
+    def serve(self, url: str, content: bytes, *, status: int = 200, headers: dict[str, str] | None = None):
+        """安排這個網址回傳的內容與狀態碼
+
+        記錄與比對用的都是 httpx 正規化後的網址（例如韓文會變成百分比編碼），
+        所以這裡也用 str(httpx.URL(url)) 當作 key，才查得到 handle() 收到的請求。
+        """
+        self._responses[str(httpx.URL(url))] = (status, content, dict(headers or {}))
+
+    def use_handler(self, handler: Callable[[httpx.Request], httpx.Response]):
+        """換上自訂的處理函式，之後的請求都交給它回應"""
+        self._custom_handler = handler
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        """MockTransport 的處理函式：記錄網址後依安排回應"""
+        url = str(request.url)
+        self.requested_urls.append(url)
+        if self._custom_handler is not None:
+            return self._custom_handler(request)
+        status, content, headers = self._responses.get(url, (404, b"", {}))
+        return httpx.Response(status, content=content, headers=headers, request=request)
+
+    def client_factory(self, **kwargs) -> httpx.AsyncClient:
+        """取代 httpx.AsyncClient：建立走替身傳輸層的真正用戶端，其他參數原樣轉交"""
+        self.client_options.append(dict(kwargs))
+        return _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(self.handle), **kwargs)
+
+
+class FrozenClock:
+    """固定 time.time() 的時鐘，測試中可隨時調整"""
+
+    def __init__(self, now: float):
+        # time.time() 目前回傳的秒數
+        self.now = now
+
+    def set(self, now: float):
+        """把時間調到指定的秒數"""
+        self.now = now
+
+    def __call__(self) -> float:
+        """被當成 time.time 呼叫時回傳目前設定的秒數"""
+        return self.now
+
+
+def freeze_time(test_case, now: float) -> FrozenClock:
+    """在這個測試內把 time.time() 固定在 now，測試結束後還原
+
+    只影響單一測試；log 的時間戳記也會變成這個值，測試不應斷言 log 的時間戳記。
+    """
+    clock = FrozenClock(now)
+    patcher = mock.patch("time.time", new=clock)
+    patcher.start()
+    test_case.addCleanup(patcher.stop)
+    return clock
+
+
+def api_request(body: dict[str, Any], *, path: str = "/api/photos", method: str = "POST", stage: str = "$default"):
+    """建立 API Gateway v2（HTTP API）格式的請求事件，body 以 JSON 字串放入"""
+    return {
+        "version": "2.0",
+        "routeKey": f"{method} {path}",
+        "rawPath": path,
+        "requestContext": {"http": {"method": method, "path": path}, "stage": stage},
+        "body": json.dumps(body, ensure_ascii=False),
+        "isBase64Encoded": False,
+    }
+
+
+def lambda_context(arn: str = INVOKED_FUNCTION_ARN) -> SimpleNamespace:
+    """建立帶 invoked_function_arn 的 Lambda context 替身"""
+    return SimpleNamespace(function_name="photos", invoked_function_arn=arn)
+
+
+def response_body(response: dict[str, Any]) -> Any:
+    """把後端回應的 body 字串解析成 JSON"""
+    return json.loads(response["body"])

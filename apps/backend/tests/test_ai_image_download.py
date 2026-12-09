@@ -11,13 +11,29 @@ from urllib.parse import quote
 
 import boto3
 import httpx
+from flow_wiring import Backend, install_backend_fakes
 
 with mock.patch.object(boto3, "client", return_value=object()):
     from routes import photos
 
-from data_models import PackageStatus
+from data_models import JobStatus, PackageStatus
 
+# 核准的圖片主機清單：打包 worker 只會從這些主機下載 AI 任務的圖片
 APPROVED_HOSTS = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net"
+# 打包 worker 測試共用的 AI 任務 ID
+JOB_ID = "job-1"
+# 打包 worker 測試共用的打包 ID：事先在 S3 放好它的 processing 打包文件
+PACKAGE_ID = "package-1"
+# 事先放進 S3 的 processing 打包文件所保存的快取鍵，格式與後端產生的相同（16 個小寫十六進位字元）
+PACKAGE_CACHE_KEY = "0123456789abcdef"
+# 事先放進 S3 的 processing 打包文件的建立時間（UTC 秒）
+PACKAGE_CREATED_AT = 1_700_000_000
+# 任務文件在 S3 的 key
+JOB_KEY = f"jobs/{JOB_ID}/{JOB_ID}_results.json"
+# 打包文件在 S3 的 key
+PACKAGE_STATE_KEY = f"packages/{PACKAGE_ID}/{PACKAGE_ID}_results.json"
+# 打包 ZIP 在 S3 的 key
+PACKAGE_ZIP_KEY = f"packages/{PACKAGE_ID}/images.zip"
 
 
 def client_factory_for(handler):
@@ -29,44 +45,38 @@ def client_factory_for(handler):
     return factory
 
 
-class FakeJobStore:
-    def __init__(self, job):
-        self.job = job
-        self.etag_reads = []
-        self.expiry_checks = []
+def run_package_worker(backend: Backend, image_urls: list, indices: list[int] | None = None):
+    """先在 S3 放好已完成的 AI 任務與 processing 的打包文件，再把 package worker 事件直接交給 Lambda 入口
 
-    def get_job(self, job_id):
-        return self.job if job_id == self.job["job_id"] else None
-
-    def get_job_with_etag(self, job_id):
-        job = self.get_job(job_id)
-        self.etag_reads.append(job_id)
-        return job, '"test-etag"' if job else None
-
-    def expire_ai_job_if_needed(self, job_id, job, etag, now=None):
-        self.expiry_checks.append((job_id, etag, now))
-        return job
-
-
-class FakePackageStore:
-    def __init__(self):
-        self.status_updates = []
-        self.zip_bytes = None
-
-    def update_package(self, package_id, status, result):
-        self.status_updates.append((package_id, status, result))
-
-    def upload_zip(self, _package_id, file_path):
-        with open(file_path, "rb") as zip_file:
-            self.zip_bytes = zip_file.read()
-
-    def generate_download_url(self, package_id):
-        return f"https://downloads.example/{package_id}.zip"
+    真實的打包文件在文件不存在時不會被建立，所以一定要先放好 processing 的打包文件，worker 才有文件可以更新。
+    indices 是 None 時事件不帶這個欄位，代表打包全部照片。
+    """
+    job = {
+        "job_id": JOB_ID,
+        "parser": "ai",
+        "status": JobStatus.COMPLETED,
+        "result": {"image_urls": image_urls},
+    }
+    package_document = {
+        "package_id": PACKAGE_ID,
+        "status": PackageStatus.PROCESSING,
+        "job_id": JOB_ID,
+        "indices": indices,
+        "cache_key": PACKAGE_CACHE_KEY,
+        "result": None,
+        "created_at": PACKAGE_CREATED_AT,
+    }
+    backend.s3.seed_json(JOB_KEY, job)
+    backend.s3.seed_json(PACKAGE_STATE_KEY, package_document)
+    event = {"_async_worker": True, "_worker_type": "package", "package_id": PACKAGE_ID, "job_id": JOB_ID}
+    if indices is not None:
+        event["indices"] = indices
+    backend.handle_event(event)
 
 
-class FakeLogStore:
-    def save_logs(self, _package_id, _logs):
-        pass
+def open_package_zip(backend: Backend) -> zipfile.ZipFile:
+    """讀出 S3 上打包 ZIP 的內容並打開，供檢查檔名與內容"""
+    return zipfile.ZipFile(io.BytesIO(backend.s3.read_bytes(PACKAGE_ZIP_KEY)))
 
 
 class AIImageDownloadTests(unittest.TestCase):
@@ -154,10 +164,8 @@ class AIImageDownloadTests(unittest.TestCase):
         second_url = "https://mblogthumb-phinf.pstatic.net/gallery/same.jpg?type=w3840"
         first_content = b"first-photo-content:" + bytes(range(256)) * 12
         second_content = b"second-photo-content:" + bytes(reversed(range(256))) * 16
-        requests = []
 
         def handler(request):
-            requests.append(str(request.url))
             if str(request.url) == first_url:
                 return httpx.Response(
                     302,
@@ -170,35 +178,24 @@ class AIImageDownloadTests(unittest.TestCase):
                 return httpx.Response(200, content=second_content, request=request)
             raise AssertionError(f"收到未預期的請求：{request.url}")
 
-        job = {
-            "job_id": "job-1",
-            "parser": "ai",
-            "status": "completed",
-            "result": {"image_urls": [first_url, 42, second_url]},
-        }
-        fake_packages = FakePackageStore()
-        with (
-            mock.patch.object(photos, "job_store", FakeJobStore(job)),
-            mock.patch.object(photos, "package_store", fake_packages),
-            mock.patch.object(photos, "log_store", FakeLogStore()),
-            mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}),
-        ):
-            photos.handle_package_worker(
-                {"package_id": "package-1", "job_id": "job-1"},
-                client_factory=client_factory_for(handler),
-            )
+        backend = install_backend_fakes(self)
+        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}))
+        backend.images.use_handler(handler)
+
+        run_package_worker(backend, [first_url, 42, second_url])
 
         self.assertEqual(
-            requests,
+            backend.images.requested_urls,
             [
                 first_url,
                 "https://postfiles.pstatic.net/cdn/same.jpg?type=w3840",
                 second_url,
             ],
         )
-        self.assertEqual(fake_packages.status_updates[-1][1], PackageStatus.COMPLETED)
-        self.assertEqual(fake_packages.status_updates[-1][2]["file_count"], 2)
-        with zipfile.ZipFile(io.BytesIO(fake_packages.zip_bytes)) as archive:
+        package = backend.s3.read_json(PACKAGE_STATE_KEY)
+        self.assertEqual(package["status"], PackageStatus.COMPLETED)
+        self.assertEqual(package["result"]["file_count"], 2)
+        with open_package_zip(backend) as archive:
             self.assertEqual(archive.namelist(), ["same.jpg", "same_2.jpg"])
             self.assertEqual(archive.read("same.jpg"), first_content)
             self.assertEqual(archive.read("same_2.jpg"), second_content)
@@ -235,26 +232,14 @@ class AIImageDownloadTests(unittest.TestCase):
         def handler(request):
             return httpx.Response(200, content=content, request=request)
 
-        job = {
-            "job_id": "job-1",
-            "parser": "ai",
-            "status": "completed",
-            "result": {"image_urls": [image_url]},
-        }
-        fake_packages = FakePackageStore()
-        with (
-            mock.patch.object(photos, "job_store", FakeJobStore(job)),
-            mock.patch.object(photos, "package_store", fake_packages),
-            mock.patch.object(photos, "log_store", FakeLogStore()),
-            mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}),
-        ):
-            photos.handle_package_worker(
-                {"package_id": "package-1", "job_id": "job-1"},
-                client_factory=client_factory_for(handler),
-            )
+        backend = install_backend_fakes(self)
+        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}))
+        backend.images.use_handler(handler)
 
-        self.assertEqual(fake_packages.status_updates[-1][1], PackageStatus.COMPLETED)
-        return zipfile.ZipFile(io.BytesIO(fake_packages.zip_bytes))
+        run_package_worker(backend, [image_url])
+
+        self.assertEqual(backend.s3.read_json(PACKAGE_STATE_KEY)["status"], PackageStatus.COMPLETED)
+        return open_package_zip(backend)
 
     def package_ai_photos(self, image_urls, indices=None):
         """以替身下載跑完 AI 任務的打包 worker，可指定選取的索引，回傳已打開的 ZIP 檔供檢查
@@ -265,26 +250,14 @@ class AIImageDownloadTests(unittest.TestCase):
         def handler(request):
             return httpx.Response(200, content=b"content-of:" + request.url.raw_path, request=request)
 
-        job = {
-            "job_id": "job-1",
-            "parser": "ai",
-            "status": "completed",
-            "result": {"image_urls": image_urls},
-        }
-        event = {"package_id": "package-1", "job_id": "job-1"}
-        if indices is not None:
-            event["indices"] = indices
-        fake_packages = FakePackageStore()
-        with (
-            mock.patch.object(photos, "job_store", FakeJobStore(job)),
-            mock.patch.object(photos, "package_store", fake_packages),
-            mock.patch.object(photos, "log_store", FakeLogStore()),
-            mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}),
-        ):
-            photos.handle_package_worker(event, client_factory=client_factory_for(handler))
+        backend = install_backend_fakes(self)
+        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}))
+        backend.images.use_handler(handler)
 
-        self.assertEqual(fake_packages.status_updates[-1][1], PackageStatus.COMPLETED)
-        return zipfile.ZipFile(io.BytesIO(fake_packages.zip_bytes))
+        run_package_worker(backend, image_urls, indices)
+
+        self.assertEqual(backend.s3.read_json(PACKAGE_STATE_KEY)["status"], PackageStatus.COMPLETED)
+        return open_package_zip(backend)
 
     # spectra-scenario: backend-image-packaging / Keep a Korean source file name
     # spectra-scenario: backend-image-packaging / Keep a Korean source file name / Decode a Korean file name
@@ -436,28 +409,17 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
     def test_missing_ai_host_configuration_fails_before_request(self):
-        fake_packages = FakePackageStore()
-        factory = mock.Mock(side_effect=AssertionError("不應建立 HTTP 用戶端"))
-        job = {
-            "job_id": "job-1",
-            "parser": "ai",
-            "status": "completed",
-            "result": {"image_urls": ["https://postfiles.pstatic.net/photo.jpg"]},
-        }
-        with (
-            mock.patch.object(photos, "job_store", FakeJobStore(job)),
-            mock.patch.object(photos, "package_store", fake_packages),
-            mock.patch.object(photos, "log_store", FakeLogStore()),
-            mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": ""}),
-        ):
-            photos.handle_package_worker(
-                {"package_id": "package-1", "job_id": "job-1"},
-                client_factory=factory,
-            )
+        backend = install_backend_fakes(self)
+        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": ""}))
 
-        factory.assert_not_called()
-        self.assertEqual(fake_packages.status_updates[-1][1], PackageStatus.FAILED)
-        self.assertIn("AI_IMAGE_HOSTS", fake_packages.status_updates[-1][2]["error"])
+        run_package_worker(backend, ["https://postfiles.pstatic.net/photo.jpg"])
+
+        # 沒有建立任何下載用的 HTTP 用戶端，也沒有請求任何圖片網址
+        self.assertEqual(backend.images.client_options, [])
+        self.assertEqual(backend.images.requested_urls, [])
+        package = backend.s3.read_json(PACKAGE_STATE_KEY)
+        self.assertEqual(package["status"], PackageStatus.FAILED)
+        self.assertIn("AI_IMAGE_HOSTS", package["result"]["error"])
 
     def test_legacy_job_keeps_automatic_redirect_behavior(self):
         requests = []
