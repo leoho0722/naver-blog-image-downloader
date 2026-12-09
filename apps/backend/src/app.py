@@ -4,7 +4,8 @@ import json
 
 import extraction.naver  # noqa: F401 — 匯入擷取模組，觸發 @worker("photos") 的註冊
 import helper
-import routes  # noqa: F401 — 匯入路由模組，觸發 @route 裝飾器註冊，routes.photos 裡只剩打包 worker 的 @worker 註冊
+import packager.worker  # noqa: F401 — 匯入打包 worker 模組，觸發 @worker("package") 的註冊
+import routes  # noqa: F401 — 匯入路由模組，觸發 @route 裝飾器註冊
 import workers
 from response_builder import build_cors_preflight, build_response
 from router import dispatch, extract_route_info
