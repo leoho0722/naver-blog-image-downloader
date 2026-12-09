@@ -18,8 +18,6 @@ const (
 )
 
 const (
-	// photoBucketID 是 S3 儲存桶資源的邏輯名稱。
-	photoBucketID = "PhotoBucket"
 	// pythonFunctionID 是 Python Lambda 函式資源的邏輯名稱。
 	pythonFunctionID = "PythonFunction"
 	// pythonRoleID 是 Python 執行角色資源的邏輯名稱。
@@ -43,8 +41,18 @@ const (
 	prodPolicyName = "naver-blog-downloader-async-policy"
 	// prodBasicExecutionPolicyName 是正式日誌政策的名稱 (Lambda 主控台產生，依 prod-inventory.md)。
 	prodBasicExecutionPolicyName = "AWSLambdaBasicExecutionRole-e6407ae6-50c6-45de-9bdf-2ad32963a3e8"
-	// prodBucketName 是正式儲存桶的名稱 (依 prod-inventory.md)。
+	// prodBucketName 是正式儲存桶的名稱 (依 prod-inventory.md)，儲存桶本身在 photo-storage 模板，正式參數檔以 PhotoBucketName 把名稱傳給這份模板。
 	prodBucketName = "naver-blog-download-jobs"
+)
+
+const (
+	// bucketParameterID 是儲存桶名稱的參數名稱：儲存桶由 photo-storage 模板管理，這份模板只使用它的名稱。
+	bucketParameterID = "PhotoBucketName"
+	// bucketNamePlaceholder 是儲存桶名稱參數 (參數檔沒給值、也沒有預設值) 化簡後的樣子：測試環境屬於這種情況，
+	// 它的名稱由 CloudFormation 產生、只存在 stack，不寫進 repo。
+	bucketNamePlaceholder = "${PhotoBucketName}"
+	// bucketArnPrefix 是 S3 儲存桶 ARN 在儲存桶名稱之前的部分，分區用佔位符。
+	bucketArnPrefix = "arn:${AWS::Partition}:s3:::"
 )
 
 const (
@@ -57,8 +65,6 @@ const (
 	logGroupArnPrefix = "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:"
 	// approvedImageHosts 是核准的圖片主機清單，兩個環境的 Python 函式都以環境變數 AI_IMAGE_HOSTS 取得 (沒有開關)。
 	approvedImageHosts = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net"
-	// fakeWebOrigin 是測試用的假網站來源，只用來確認「有給網頁來源時儲存桶才設 CORS」，不是真實的網址。
-	fakeWebOrigin = "https://web.example.test"
 	// headObjectLintRule 是 cfn-lint 檢查 IAM 動作名稱的規則編號，s3:HeadObject 會觸發它。
 	headObjectLintRule = "W3037"
 )
@@ -75,8 +81,8 @@ type resourceTypeRule struct {
 }
 
 // photoResourceTypes 是 photo-resources 在每個環境都會建立的資源，不多也不少；它們都是持有資料或對外識別的資源。
+// 儲存桶已搬到 photo-storage 模板 (由 infra/contract/platform 檢查)，所以不在這張表裡。
 var photoResourceTypes = []resourceTypeRule{
-	{photoBucketID, "AWS::S3::Bucket"},
 	{pythonFunctionID, "AWS::Lambda::Function"},
 	{pythonRoleID, "AWS::IAM::Role"},
 	{pythonPolicyID, "AWS::IAM::ManagedPolicy"},
@@ -97,6 +103,16 @@ func expectedFunctionName(stackName string) string {
 		return prodFunctionName
 	}
 	return testDerivedFunctionName
+}
+
+// expectedBucketName 回傳某個環境的儲存桶名稱參數 PhotoBucketName 化簡後的樣子：
+// 正式環境的參數檔給了值，化簡後就是那個名稱；
+// 測試環境的參數檔沒給值、參數也沒有預設值 (名稱只存在 stack)，化簡後維持 ${PhotoBucketName} 佔位符。
+func expectedBucketName(stackName string) string {
+	if stackName == photoResourcesStackProd {
+		return prodBucketName
+	}
+	return bucketNamePlaceholder
 }
 
 // functionVariables 回傳 Python 函式的環境變數 (化簡後)。
@@ -125,47 +141,8 @@ func requireLambdaTrustOnly(t *testing.T, what string, document any) {
 	requireString(t, what+" 的信任政策 Principal", mustDig(t, what, statement, "Principal", "Service"), "lambda.amazonaws.com")
 }
 
-// requireBucketBaseline 確認儲存桶在兩個環境都相同的設定：加密 (含禁止 SSE-C)、擁有權、公開存取封鎖與生命週期的最小物件大小。
-func requireBucketBaseline(t *testing.T, what string, properties map[string]any) {
-	t.Helper()
-	encryptionRules := mustList(t, what+" 的加密規則", mustDig(t, what, properties, "BucketEncryption", "ServerSideEncryptionConfiguration"), 1)
-	encryption := mustObject(t, what+" 的加密規則", encryptionRules[0])
-	requireFieldNames(t, what+" 的加密規則", encryption, "BlockedEncryptionTypes", "BucketKeyEnabled", "ServerSideEncryptionByDefault")
-	requireString(t, what+" 的 BucketKeyEnabled", encryption["BucketKeyEnabled"], "false")
-	requireString(t, what+" 的 SSEAlgorithm", mustDig(t, what, encryption, "ServerSideEncryptionByDefault", "SSEAlgorithm"), "AES256")
-	requireStrings(t, what+" 的 BlockedEncryptionTypes", mustDig(t, what, encryption, "BlockedEncryptionTypes", "EncryptionType"), "SSE-C")
-
-	ownershipRules := mustList(t, what+" 的擁有權規則", mustDig(t, what, properties, "OwnershipControls", "Rules"), 1)
-	requireString(t, what+" 的 ObjectOwnership", mustDig(t, what, ownershipRules[0], "ObjectOwnership"), "BucketOwnerEnforced")
-
-	for _, name := range []string{"BlockPublicAcls", "BlockPublicPolicy", "IgnorePublicAcls", "RestrictPublicBuckets"} {
-		requireString(t, what+" 的 "+name, mustDig(t, what, properties, "PublicAccessBlockConfiguration", name), "true")
-	}
-
-	minimumSize := mustDig(t, what, properties, "LifecycleConfiguration", "TransitionDefaultMinimumObjectSize")
-	requireString(t, what+" 的 TransitionDefaultMinimumObjectSize", minimumSize, "all_storage_classes_128K")
-}
-
-// requireLifecycleRule 確認一條生命週期規則：一天後到期，前綴與識別名稱符合預期；
-// abortDays 不是空字串時，還要有「中斷的分段上傳在這麼多天後清除」的設定，是空字串時不能有這項設定。
-func requireLifecycleRule(t *testing.T, what string, rule any, wantID, wantPrefix, abortDays string) {
-	t.Helper()
-	fields := mustObject(t, what, rule)
-	wantFields := []string{"ExpirationInDays", "Id", "Prefix", "Status"}
-	if abortDays != "" {
-		wantFields = append(wantFields, "AbortIncompleteMultipartUpload")
-	}
-	requireFieldNames(t, what, fields, wantFields...)
-	requireString(t, what+" 的 Id", fields["Id"], wantID)
-	requireString(t, what+" 的 Prefix", fields["Prefix"], wantPrefix)
-	requireString(t, what+" 的 Status", fields["Status"], "Enabled")
-	requireString(t, what+" 的 ExpirationInDays", fields["ExpirationInDays"], "1")
-	if abortDays != "" {
-		requireString(t, what+" 的 DaysAfterInitiation", mustDig(t, what, fields, "AbortIncompleteMultipartUpload", "DaysAfterInitiation"), abortDays)
-	}
-}
-
-// TestPhotoResourcesResourceSet 確認兩個環境都建立同一組資源：儲存桶、函式、角色、兩個受管政策與日誌群組，不多也不少。
+// TestPhotoResourcesResourceSet 確認兩個環境都建立同一組資源：函式、角色、兩個受管政策與日誌群組，不多也不少；
+// 而且模板裡宣告的資源 (不論條件) 沒有任何 AWS::S3::Bucket：儲存桶已搬到 photo-storage 模板，由 infra/contract/platform 檢查。
 func TestPhotoResourcesResourceSet(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
@@ -183,13 +160,23 @@ func TestPhotoResourcesResourceSet(t *testing.T) {
 				}
 			}
 			requireEqual(t, stack+" 實際建立的資源", slices.Sorted(maps.Keys(view.Active)), slices.Sorted(slices.Values(wantIDs)))
+
+			// 不論條件是否成立，模板裡都不能有儲存桶：它由 photo-storage 的 stack 管理，同一個儲存桶不能同時屬於兩個 stack。
+			for _, logicalID := range slices.Sorted(maps.Keys(view.Template.Resources)) {
+				resource := view.Template.Resources[logicalID]
+				if resource.Type == "AWS::S3::Bucket" {
+					t.Errorf("%s：資源 %s 是 AWS::S3::Bucket：儲存桶已搬到 photo-storage 模板，這份模板不能再定義儲存桶", stack, logicalID)
+				}
+			}
 		})
 	}
 }
 
 // TestPhotoResourcesParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod、映像參數沒有預設值
-// (每次部署都要明確傳入)、受保護的網頁來源不回顯且預設為空字串；
-// 而且沒有 AI 解析器的開關參數 EnableAiParser (AI_IMAGE_HOSTS 兩個環境一律設定，見 TestSharedFilesHaveNoAiParserSwitch)。
+// (每次部署都要明確傳入)、儲存桶名稱 PhotoBucketName 沒有預設值也不接受空字串
+// (沒給值時要讓部署失敗，避免部署出 S3_BUCKET_NAME 為空的 Python 函式)；
+// 而且沒有 AI 解析器的開關參數 EnableAiParser (AI_IMAGE_HOSTS 兩個環境一律設定，見 TestSharedFilesHaveNoAiParserSwitch)，
+// 也沒有網頁來源參數 WebOrigin (儲存桶已搬到 photo-storage 模板，CORS 由那份模板設定)。
 func TestPhotoResourcesParametersDeclared(t *testing.T) {
 	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
 
@@ -214,20 +201,56 @@ func TestPhotoResourcesParametersDeclared(t *testing.T) {
 		t.Errorf("PythonImageUri 不應該有預設值 (映像由部署流程每次傳入)，實際是 %q", *image.Default)
 	}
 
-	origin, declared := tpl.Parameters["WebOrigin"]
+	if _, declared := tpl.Parameters["WebOrigin"]; declared {
+		t.Error("模板不應該宣告參數 WebOrigin：儲存桶已搬到 photo-storage 模板，網頁來源改由那份模板的參數 WebOrigin 設定")
+	}
+
+	bucket, declared := tpl.Parameters[bucketParameterID]
 	if !declared {
-		t.Fatal("模板應該宣告參數 WebOrigin")
+		t.Fatalf("模板應該宣告參數 %s", bucketParameterID)
 	}
-	if !origin.NoEcho {
-		t.Error("WebOrigin 是受保護的值，應該設 NoEcho: true")
+	if bucket.Default != nil {
+		t.Errorf("%s 不應該有預設值 (沒給值時要讓部署失敗，不能預設成空字串或某個儲存桶)，實際是 %q", bucketParameterID, *bucket.Default)
 	}
-	if origin.Default == nil || *origin.Default != "" {
-		t.Error("WebOrigin 的預設值應為空字串 (正式環境不給值，儲存桶就不設 CORS)")
+	bucketPattern := parameterPattern(t, tpl, bucketParameterID)
+	for _, valid := range []string{
+		// 正式的儲存桶名稱。
+		prodBucketName,
+		// 含句點與數字。
+		"my.bucket-name1",
+		// 長度的下限 (3 個字元) 與上限 (63 個字元)。
+		"abc",
+		strings.Repeat("a", 63),
+	} {
+		if !bucketPattern.MatchString(valid) {
+			t.Errorf("%s 的 AllowedPattern 應該接受 %q", bucketParameterID, valid)
+		}
+	}
+	for _, invalid := range []string{
+		// 空字串：沒給值時要讓部署失敗，不能部署出 S3_BUCKET_NAME 為空的函式。
+		"",
+		// 含大寫。
+		"Naver-Blog-Download-Jobs",
+		// 太短 (2 個字元)。
+		"ab",
+		// 太長 (64 個字元)。
+		strings.Repeat("a", 64),
+		// 以連字號開頭。
+		"-naver-blog-download-jobs",
+		// 以連字號結尾。
+		"naver-blog-download-jobs-",
+		// 含底線。
+		"naver_blog_download_jobs",
+	} {
+		if bucketPattern.MatchString(invalid) {
+			t.Errorf("%s 的 AllowedPattern 不應該接受 %q", bucketParameterID, invalid)
+		}
 	}
 }
 
-// TestPhotoResourcesParameterFiles 確認兩個參數檔：只含模板宣告的參數、不含映像與受保護的值，
-// Environment 與檔名相符，不含已移除的 EnableAiParser；正式參數檔寫出盤點到的既有名稱，測試參數檔不寫名稱 (由 stack 名稱衍生)。
+// TestPhotoResourcesParameterFiles 確認兩個參數檔：只含模板宣告的參數、不含映像，
+// Environment 與檔名相符，不含已移除的 EnableAiParser；正式參數檔寫出盤點到的既有名稱 (含儲存桶名稱 PhotoBucketName)，
+// 測試參數檔只有 Environment (名稱由 stack 名稱衍生，儲存桶名稱由 CloudFormation 產生、只存在 stack，不寫進 repo)。
 func TestPhotoResourcesParameterFiles(t *testing.T) {
 	prodValues := [][2]string{
 		{"Environment", "prod"},
@@ -255,10 +278,8 @@ func TestPhotoResourcesParameterFiles(t *testing.T) {
 					t.Errorf("%s 的參數檔含有模板沒宣告的參數 %s", stack, name)
 				}
 			}
-			for _, protected := range []string{"PythonImageUri", "WebOrigin"} {
-				if _, found := view.Given[protected]; found {
-					t.Errorf("%s 的參數檔不應該含有 %s：映像由部署流程每次傳入，網頁來源是只存在 stack 的受保護值", stack, protected)
-				}
+			if _, found := view.Given["PythonImageUri"]; found {
+				t.Errorf("%s 的參數檔不應該含有 PythonImageUri：映像由部署流程每次傳入", stack)
 			}
 			if _, found := view.Given["EnableAiParser"]; found {
 				t.Errorf("%s 的參數檔不應該含有 EnableAiParser：AI 解析器的開關已經移除", stack)
@@ -286,11 +307,11 @@ func TestPhotoResourcesParameterFiles(t *testing.T) {
 }
 
 // TestPhotoResourcesConditionsFollowEnvironment 確認每個條件在兩個環境下的結果：
-// 沒有列在「成立」清單的條件一律必須是不成立，所以新增條件時要同步更新這張表。
+// 沒有列在「成立」清單的條件一律必須是不成立，所以新增條件時要同步更新這張表；
+// 另外確認隨儲存桶搬到 photo-storage 的三個條件 (ExpireTemporaryPackages、HasWebOrigin、HasPhotoBucketName) 已經從這份模板移除。
 func TestPhotoResourcesConditionsFollowEnvironment(t *testing.T) {
 	testTrue := []string{
 		"UsePermissionsBoundary",
-		"ExpireTemporaryPackages",
 		"CleanUpIncompleteUploads",
 		"AllowBucketObjectCheck",
 	}
@@ -301,7 +322,6 @@ func TestPhotoResourcesConditionsFollowEnvironment(t *testing.T) {
 		"HasPythonRoleName",
 		"HasPythonPolicyName",
 		"HasPythonBasicExecutionPolicyName",
-		"HasPhotoBucketName",
 	}
 
 	requireConditions := func(t *testing.T, view *environmentView, trueNames []string) {
@@ -321,9 +341,13 @@ func TestPhotoResourcesConditionsFollowEnvironment(t *testing.T) {
 	requireConditions(t, loadPhotoResources(t, photoResourcesStackTest, nil), testTrue)
 	requireConditions(t, loadPhotoResources(t, photoResourcesStackProd, nil), prodTrue)
 
-	// 有給網頁來源時 (本機建立測試 stack 時額外傳入)，HasWebOrigin 才成立。
-	withOrigin := loadPhotoResources(t, photoResourcesStackTest, map[string]string{"WebOrigin": fakeWebOrigin})
-	requireConditions(t, withOrigin, append(slices.Clone(testTrue), "HasWebOrigin"))
+	// 儲存桶搬走之後沒有用到的條件，不能留在這份模板裡 (留著也只會永遠不成立，容易被誤以為還有作用)。
+	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
+	for _, removed := range []string{"ExpireTemporaryPackages", "HasWebOrigin", "HasPhotoBucketName"} {
+		if _, declared := tpl.Conditions[removed]; declared {
+			t.Errorf("模板不應該再宣告條件 %s：它屬於儲存桶，已經搬到 photo-storage 模板", removed)
+		}
+	}
 }
 
 // TestPhotoResourcesReferenceOnlyFunctionalConditions 確認資源與輸出只引用「以功能命名」的條件：
@@ -413,6 +437,8 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 //
 // TestPhotoResourcesFunctionEnvironmentVariables 確認 Python 函式的環境變數：
 // 兩個環境一律有 AI_IMAGE_HOSTS (與 Go 函式共用的核准圖片主機清單) 與 S3_BUCKET_NAME，正式環境另外有 DEBUG_MODE；
+// S3_BUCKET_NAME 由參數 PhotoBucketName 提供：模板裡必須寫成對這個參數的 Ref (不是字面值)，
+// 正式環境化簡後是參數檔給的名稱，測試環境的參數沒有值，化簡後是 ${PhotoBucketName} 佔位符；
 // DEBUG_MODE 測試環境不設定 (Python 以「有值就開啟」判斷，連 "false" 都會開啟)。
 // AI_IMAGE_HOSTS 沒有開關：模板裡直接寫成字面值，不是 Fn::If，也不引用任何條件或參數，
 // 所以不論哪個環境、不論給什麼參數值，Python 函式都拿得到它 (取代原本「關閉 AI 解析器時沒有 AI_IMAGE_HOSTS」的檢查)。
@@ -421,18 +447,14 @@ func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
 	testVariables := functionVariables(t, testView)
 	requireFieldNames(t, "測試環境的環境變數", testVariables, "AI_IMAGE_HOSTS", "S3_BUCKET_NAME")
 	requireString(t, "測試環境的 AI_IMAGE_HOSTS", testVariables["AI_IMAGE_HOSTS"], approvedImageHosts)
-	requireString(t, "測試環境的 S3_BUCKET_NAME", testVariables["S3_BUCKET_NAME"], "${PhotoBucket}")
+	requireString(t, "測試環境的 S3_BUCKET_NAME", testVariables["S3_BUCKET_NAME"], expectedBucketName(photoResourcesStackTest))
 
 	prodView := loadPhotoResources(t, photoResourcesStackProd, nil)
 	prodVariables := functionVariables(t, prodView)
 	requireFieldNames(t, "正式環境的環境變數", prodVariables, "AI_IMAGE_HOSTS", "DEBUG_MODE", "S3_BUCKET_NAME")
 	requireString(t, "正式環境的 AI_IMAGE_HOSTS", prodVariables["AI_IMAGE_HOSTS"], approvedImageHosts)
 	requireString(t, "正式環境的 DEBUG_MODE", prodVariables["DEBUG_MODE"], "true")
-	requireString(t, "正式環境的 S3_BUCKET_NAME", prodVariables["S3_BUCKET_NAME"], "${PhotoBucket}")
-
-	// 有給網頁來源時 (測試環境在本機建立 stack 時額外傳入) 也一樣：AI_IMAGE_HOSTS 不受任何參數影響。
-	withOrigin := functionVariables(t, loadPhotoResources(t, photoResourcesStackTest, map[string]string{"WebOrigin": fakeWebOrigin}))
-	requireString(t, "測試環境有網頁來源時的 AI_IMAGE_HOSTS", withOrigin["AI_IMAGE_HOSTS"], approvedImageHosts)
+	requireString(t, "正式環境的 S3_BUCKET_NAME", prodVariables["S3_BUCKET_NAME"], expectedBucketName(photoResourcesStackProd))
 
 	// 模板裡的寫法：兩個環境看到的是同一個純文字字面值，沒有 Fn::If 與條件。
 	for _, view := range []*environmentView{testView, prodView} {
@@ -443,6 +465,16 @@ func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
 		}
 		if _, isFunction := contract.AsIntrinsic(raw); isFunction || raw.Kind != yaml.ScalarNode {
 			t.Errorf("%s：Python 函式的 AI_IMAGE_HOSTS (第 %d 行) 必須直接寫成純文字字面值：它沒有開關，不能用 Fn::If 或任何內建函式", view.Name, raw.Line)
+		}
+
+		// 儲存桶名稱來自參數：寫成對 PhotoBucketName 的 Ref，不能寫成字面值，也不能是 Fn::ImportValue (搬移期間先以參數取得名稱)。
+		bucket, found := contract.Lookup(view.Template.Resources[pythonFunctionID].Properties, "Environment", "Variables", "S3_BUCKET_NAME")
+		if !found {
+			t.Errorf("%s：Python 函式的環境變數裡找不到 S3_BUCKET_NAME", view.Name)
+			continue
+		}
+		if in, isFunction := contract.AsIntrinsic(bucket); !isFunction || in.Name != "Ref" || in.Args.Kind != yaml.ScalarNode || in.Args.Value != bucketParameterID {
+			t.Errorf("%s：Python 函式的 S3_BUCKET_NAME (第 %d 行) 應該寫成 !Ref %s：儲存桶名稱由參數提供，不能寫成字面值或 Fn::ImportValue", view.Name, bucket.Line, bucketParameterID)
 		}
 	}
 }
@@ -484,19 +516,10 @@ func TestPhotoResourcesProductionRole(t *testing.T) {
 	requireLambdaTrustOnly(t, what, role["AssumeRolePolicyDocument"])
 }
 
-// TestPhotoResourcesProductionBucketAndLogGroup 確認正式儲存桶與日誌群組等於盤點結果：
-// 版本控制、生命週期只有 jobs/ 一條、加密含禁止 SSE-C、擁有權、公開存取封鎖、沒有 CORS，日誌保留 7 天。
-func TestPhotoResourcesProductionBucketAndLogGroup(t *testing.T) {
+// TestPhotoResourcesProductionLogGroup 確認正式日誌群組等於盤點結果：群組名稱是 /aws/lambda/<函式名稱>，日誌保留 7 天。
+// 正式儲存桶的檢查 (版本控制、生命週期、加密、擁有權、公開存取封鎖) 已隨儲存桶搬到 infra/contract/platform 的 TestPhotoStorageProductionBucket。
+func TestPhotoResourcesProductionLogGroup(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
-
-	bucket := view.properties(t, photoBucketID)
-	const bucketWhat = "正式儲存桶"
-	requireFieldNames(t, bucketWhat, bucket, "BucketEncryption", "BucketName", "LifecycleConfiguration", "OwnershipControls", "PublicAccessBlockConfiguration", "VersioningConfiguration")
-	requireString(t, bucketWhat+" 的 BucketName", bucket["BucketName"], prodBucketName)
-	requireString(t, bucketWhat+" 的版本控制", mustDig(t, bucketWhat, bucket, "VersioningConfiguration", "Status"), "Enabled")
-	requireBucketBaseline(t, bucketWhat, bucket)
-	rules := mustList(t, bucketWhat+" 的生命週期規則", mustDig(t, bucketWhat, bucket, "LifecycleConfiguration", "Rules"), 1)
-	requireLifecycleRule(t, bucketWhat+" 的生命週期規則", rules[0], "expire-jobs", "jobs/", "")
 
 	logGroup := view.properties(t, pythonLogGroupID)
 	const logWhat = "正式日誌群組"
@@ -506,10 +529,11 @@ func TestPhotoResourcesProductionBucketAndLogGroup(t *testing.T) {
 }
 
 // TestPhotoResourcesProductionPolicies 確認兩個正式受管政策等於盤點結果：名稱、路徑與完整的 statement 清單
-// (含整個區域的 logs:CreateLogGroup、s3:HeadObject 與自呼叫；存取政策只有 jobs/、packages/ 與自呼叫，沒有任何 s3:ListBucket)。
+// (含整個區域的 logs:CreateLogGroup、s3:HeadObject 與自呼叫；存取政策只有 jobs/、packages/ 與自呼叫，沒有任何 s3:ListBucket)；
+// S3 資源的 ARN 由參數 PhotoBucketName 組成，正式環境化簡後是 arn:${AWS::Partition}:s3:::naver-blog-download-jobs 開頭。
 func TestPhotoResourcesProductionPolicies(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
-	const bucketArn = "${PhotoBucket.Arn}"
+	bucketArn := bucketArnPrefix + expectedBucketName(photoResourcesStackProd)
 
 	basic := view.properties(t, pythonBasicPolicyID)
 	requireFieldNames(t, "正式日誌政策", basic, "ManagedPolicyName", "Path", "PolicyDocument")
@@ -533,7 +557,8 @@ func TestPhotoResourcesProductionPolicies(t *testing.T) {
 }
 
 // TestPhotoResourcesTestEnvironmentResources 確認測試環境的資源：名稱由 stack 名稱衍生 (不寫死)、套用權限邊界、
-// 描述、日誌保留 14 天、AI 相關設定，以及儲存桶 (不指定名稱、版本控制不保留、jobs/ 與 packages/ 都到期並清除中斷的上傳)。
+// 描述、日誌保留 14 天、AI 相關設定。
+// 測試儲存桶的檢查 (不指定名稱、版本控制不保留、jobs/ 與 packages/ 都到期並清除中斷的上傳、CORS) 已隨儲存桶搬到 infra/contract/platform 的 TestPhotoStorageTestEnvironmentBucket。
 func TestPhotoResourcesTestEnvironmentResources(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackTest, nil)
 
@@ -561,33 +586,14 @@ func TestPhotoResourcesTestEnvironmentResources(t *testing.T) {
 
 	logGroup := view.properties(t, pythonLogGroupID)
 	requireString(t, "測試日誌群組的 RetentionInDays", logGroup["RetentionInDays"], "14")
-
-	bucket := view.properties(t, photoBucketID)
-	const bucketWhat = "測試儲存桶"
-	requireFieldNames(t, bucketWhat, bucket, "BucketEncryption", "LifecycleConfiguration", "OwnershipControls", "PublicAccessBlockConfiguration", "VersioningConfiguration")
-	requireString(t, bucketWhat+" 的版本控制", mustDig(t, bucketWhat, bucket, "VersioningConfiguration", "Status"), "Suspended")
-	requireBucketBaseline(t, bucketWhat, bucket)
-	rules := mustList(t, bucketWhat+" 的生命週期規則", mustDig(t, bucketWhat, bucket, "LifecycleConfiguration", "Rules"), 2)
-	requireLifecycleRule(t, bucketWhat+" 的 jobs/ 規則", rules[0], "expire-jobs", "jobs/", "1")
-	requireLifecycleRule(t, bucketWhat+" 的 packages/ 規則", rules[1], "expire-packages", "packages/", "1")
-
-	// 有給網頁來源 (本機建立 stack 時額外傳入) 才設定 CORS。
-	withOrigin := loadPhotoResources(t, photoResourcesStackTest, map[string]string{"WebOrigin": fakeWebOrigin})
-	corsBucket := withOrigin.properties(t, photoBucketID)
-	requireFieldNames(t, bucketWhat+" (有網頁來源)", corsBucket, "BucketEncryption", "CorsConfiguration", "LifecycleConfiguration", "OwnershipControls", "PublicAccessBlockConfiguration", "VersioningConfiguration")
-	corsRules := mustList(t, bucketWhat+" 的 CORS 規則", mustDig(t, bucketWhat, corsBucket, "CorsConfiguration", "CorsRules"), 1)
-	corsRule := mustObject(t, bucketWhat+" 的 CORS 規則", corsRules[0])
-	requireFieldNames(t, bucketWhat+" 的 CORS 規則", corsRule, "AllowedMethods", "AllowedOrigins", "MaxAge")
-	requireStrings(t, bucketWhat+" 的 AllowedOrigins", corsRule["AllowedOrigins"], fakeWebOrigin)
-	requireStrings(t, bucketWhat+" 的 AllowedMethods", corsRule["AllowedMethods"], "GET", "HEAD")
-	requireString(t, bucketWhat+" 的 MaxAge", corsRule["MaxAge"], "300")
 }
 
 // TestPhotoResourcesTestEnvironmentPolicies 確認測試環境兩個受管政策的 statement：
-// 沒有整個區域的 logs:CreateLogGroup，另有清除中斷上傳與對整個儲存桶列舉的權限。
+// 沒有整個區域的 logs:CreateLogGroup，另有清除中斷上傳與對整個儲存桶列舉的權限；
+// S3 資源的 ARN 由參數 PhotoBucketName 組成，測試環境的參數沒有值，化簡後是 arn:${AWS::Partition}:s3:::${PhotoBucketName} 開頭。
 func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackTest, nil)
-	const bucketArn = "${PhotoBucket.Arn}"
+	bucketArn := bucketArnPrefix + expectedBucketName(photoResourcesStackTest)
 
 	requirePolicyVersion(t, view, pythonBasicPolicyID)
 	requireEqual(t, "測試日誌政策的 statement", view.policyStatements(t, pythonBasicPolicyID), []policyStatement{
@@ -602,6 +608,30 @@ func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 		newStatement("S3BucketObjectCheck", []string{"s3:ListBucket"}, []string{bucketArn}),
 		newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + testDerivedFunctionName, functionArnPrefix + testDerivedFunctionName + ":*"}),
 	})
+}
+
+// TestPhotoResourcesBucketNameComesFromParameter 確認模板裡指向儲存桶的文字都由參數 PhotoBucketName 組成：
+// 模板的任何文字都不含正式儲存桶的名稱 (naver-blog-download-jobs 只能出現在正式參數檔)，
+// 而且每個含 S3 ARN (s3:::) 的文字都帶有 ${PhotoBucketName}，並且至少有一個這樣的文字 (避免檢查沒有對象時默默通過)。
+// 函式環境變數與政策化簡後的值，由 TestPhotoResourcesFunctionEnvironmentVariables 與兩個政策的測試檢查。
+func TestPhotoResourcesBucketNameComesFromParameter(t *testing.T) {
+	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
+
+	bucketArnCount := 0
+	for _, text := range contract.CollectStrings(tpl.Document) {
+		if strings.Contains(text, prodBucketName) {
+			t.Errorf("模板含有正式儲存桶的名稱 %q (出現在 %q)：儲存桶名稱只能由參數 %s 取得，正式環境的值寫在正式參數檔", prodBucketName, text, bucketParameterID)
+		}
+		if strings.Contains(text, "s3:::") {
+			bucketArnCount++
+			if !strings.Contains(text, "${"+bucketParameterID+"}") {
+				t.Errorf("模板的 S3 ARN %q 沒有由參數 %s 組成", text, bucketParameterID)
+			}
+		}
+	}
+	if bucketArnCount == 0 {
+		t.Errorf("模板裡找不到任何 S3 ARN：存取政策的 S3 權限應該以 arn:${AWS::Partition}:s3:::${%s} 組成", bucketParameterID)
+	}
 }
 
 // spectra-scenario: backend-api-routes / Grant no What's New access in the templates
@@ -756,8 +786,9 @@ func TestPhotoResourcesPermissionsBoundary(t *testing.T) {
 	}
 }
 
-// TestPhotoResourcesExports 確認兩個環境的輸出與 export：只有 PhotoBucketName 與 PythonFunctionArn 兩個，
+// TestPhotoResourcesExports 確認兩個環境的輸出與 export：只剩 PythonFunctionArn 一個，
 // export 名稱以 ${Environment}- 開頭 (其他 stack 以 Fn::ImportValue 匯入，名稱被匯入後不能改)，沒有 Go 函式的 export，也沒有條件。
+// 原本的輸出 PhotoBucketName 已隨儲存桶搬到 photo-storage 模板，export 名稱不變 (見 infra/contract/platform 的 TestPhotoStorageExports)。
 func TestPhotoResourcesExports(t *testing.T) {
 	wantOutputs := []struct {
 		// name 是輸出名稱。
@@ -767,7 +798,6 @@ func TestPhotoResourcesExports(t *testing.T) {
 		// exportSuffix 是 export 名稱接在「<環境>-」之後的部分。
 		exportSuffix string
 	}{
-		{"PhotoBucketName", "${PhotoBucket}", "PhotoBucketName"},
 		{"PythonFunctionArn", "${PythonFunction.Arn}", "PythonFunctionArn"},
 	}
 
@@ -775,7 +805,7 @@ func TestPhotoResourcesExports(t *testing.T) {
 		t.Run(stack, func(t *testing.T) {
 			view := loadPhotoResources(t, stack, nil)
 			environment := view.Effective["Environment"]
-			requireEqual(t, stack+" 的輸出", slices.Sorted(maps.Keys(view.Template.Outputs)), []string{"PhotoBucketName", "PythonFunctionArn"})
+			requireEqual(t, stack+" 的輸出", slices.Sorted(maps.Keys(view.Template.Outputs)), []string{"PythonFunctionArn"})
 
 			for _, want := range wantOutputs {
 				output, found := view.Template.Outputs[want.name]
@@ -855,7 +885,7 @@ func TestPhotoResourcesCleanUpAfterFailedCreation(t *testing.T) {
 }
 
 // TestPhotoResourcesDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合根套件的分類表 (見 contract.CheckDeletionPolicies)，
-// 沒有列在分類表裡的資源類型也算失敗。分類表本身的檢查 (TestDeletionClassificationTable) 三份模板共用，只在根套件做一次。
+// 沒有列在分類表裡的資源類型也算失敗。分類表本身的檢查 (TestDeletionClassificationTable) 四份模板共用，只在根套件做一次。
 func TestPhotoResourcesDeletionPolicyClassification(t *testing.T) {
 	requireDeletionPolicyClassification(t, loadPhotoResources(t, photoResourcesStackTest, nil).Template)
 }

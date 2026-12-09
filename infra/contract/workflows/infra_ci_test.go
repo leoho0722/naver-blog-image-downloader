@@ -47,11 +47,12 @@ var infraCISamplePaths = []string{
 // infraCIAllowedEvents 是 Infra CI 可以使用的觸發事件：push 與 pull_request 必備，workflow_dispatch 可另外加上。
 var infraCIAllowedEvents = []string{"push", "pull_request", "workflow_dispatch"}
 
-// infraCIKnownTemplates 是 cfn-lint 必須涵蓋的模板，都在 infra/ 底下，其中包含 AI 解析器模板。
+// infraCIKnownTemplates 是 cfn-lint 必須涵蓋的模板，都在 infra/ 底下，其中包含 AI 解析器模板與平台的 photo-storage 模板。
 var infraCIKnownTemplates = []string{
 	"infra/account-bootstrap.yaml",
 	"infra/ai-parser.yaml",
 	"infra/platform/api-gateway.yaml",
+	"infra/platform/photo-storage.yaml",
 	"infra/photo-resources.yaml",
 }
 

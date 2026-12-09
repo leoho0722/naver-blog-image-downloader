@@ -179,34 +179,58 @@ func conflictingExportNames(first, second map[string]string) []exportNameConflic
 	return conflicts
 }
 
+// exportProvider 是一份提供 export 的模板：它的路徑，以及從它的輸出讀出的 export 資訊。
+type exportProvider struct {
+	// Path 是模板以 repo 根目錄起算的路徑，用來在問題說明裡指出是哪一份模板。
+	Path string
+	// Exports 是這份模板的匯出集合 (由 exportedNames 產生)：鍵是接在 ${Environment}- 後面的名稱，值是提供它的輸出名稱。
+	Exports map[string]string
+	// Conditional 是這份模板帶條件的 export (由 exportedNames 產生)：鍵與匯出集合的鍵相同，值記下提供它的輸出與條件。
+	Conditional map[string]conditionalExport
+}
+
 // TestAPIGatewayImportsMatchExportedNames 確認 API Gateway 匯入的函式 ARN，另一邊真的有人 export：
-// API Gateway 模板匯入的每個名稱，扣掉 AI 解析器模板輸出的名稱 (Go 函式 ARN，由 infra/contract/aiparser 檢查它與 AI 解析器模板的對應) 之後，
-// 都必須是 photo-resources 模板輸出的 export 名稱 (兩邊都寫成 !Sub "${Environment}-<名稱>")，
+// API Gateway 模板匯入的每個名稱，都必須是 photo-resources、photo-storage 或 AI 解析器三份模板其中一份輸出的 export 名稱
+// (三邊都寫成 !Sub "${Environment}-<名稱>")；AI 解析器模板輸出的名稱 (Go 函式 ARN) 由 infra/contract/aiparser 檢查它與 AI 解析器模板的對應，
 // 而且 photo-resources 輸出的 PythonFunctionArn 確實被 API Gateway 匯入 (Python 路由不會因為少了匯入而默默消失)。
-// AI 解析器模板輸出的名稱是從模板的 Outputs 讀出來的，不寫死名稱。
-// 另外也會檢查 photo-resources 與 AI 解析器兩個提供方的匯出名稱不重複：同一個名稱不能被兩邊同時 export。
+// 各模板輸出的名稱都是從模板的 Outputs 讀出來的，不寫死名稱。
+// 另外也會檢查三個提供方 (photo-resources、photo-storage 與 AI 解析器) 的匯出名稱兩兩不重複：同一個名稱不能被兩邊同時 export。
+// photo-storage 匯出的儲存桶名稱 (PhotoBucketName) 搬移期間沒有人匯入 (兩個後端先以參數取得名稱)，所以不被 API Gateway 匯入也不算問題；
+// 它在這裡的作用是參與名稱重複檢查，避免 photo-resources 或 AI 解析器又 export 同一個名稱。
 // 只有被 API Gateway 匯入的 export 不能帶有 Condition：API Gateway 在每個環境都會匯入它們，帶條件的輸出只在部分環境存在，其他環境會匯入不到 (由 conditionalImportProblems 回報)。
 // 沒有被匯入的帶條件 export 不回報，但仍參與上面的名稱重複檢查。
 //
-// 為什麼需要這個對照：photo-resources 屬於後端發版線，API Gateway 屬於平台發版線，
+// 為什麼需要這個對照：photo-resources 屬於後端發版線，API Gateway 與 photo-storage 屬於平台發版線，
 // 兩條線的 CI 各自只檢查自己的模板，只改其中一邊的 export 或匯入名稱時，兩邊的 CI 都會通過，
-// 要到部署時才被 CloudFormation 拒絕 (找不到被匯入的 export)。
-// 這個測試同時讀三份模板，而 Infra CI 在 infra/contract 以 ./... 執行全部測試，
+// 要到部署時才被 CloudFormation 拒絕 (找不到被匯入的 export，或 export 名稱已被別的 stack 使用)。
+// 這個測試同時讀四份模板，而 Infra CI 在 infra/contract 以 ./... 執行全部測試，
 // 所以只改 photo-resources 的 PR 也會跑到它，在 PR 上就失敗，不必等到部署。
 func TestAPIGatewayImportsMatchExportedNames(t *testing.T) {
 	apiGateway := loadTemplateAt(t, APIGatewayTemplate)
 	photoResources := loadTemplateAt(t, PhotoResourcesTemplate)
+	photoStorage := loadTemplateAt(t, PhotoStorageTemplate)
 	aiParser := loadTemplateAt(t, AIParserTemplate)
 
 	imported := importedNames(t, APIGatewayTemplate, apiGateway)
 	photoExports, photoConditional := exportedNames(t, PhotoResourcesTemplate, photoResources)
+	storageExports, storageConditional := exportedNames(t, PhotoStorageTemplate, photoStorage)
 	aiParserExports, aiParserConditional := exportedNames(t, AIParserTemplate, aiParser)
 
-	// 兩份模板不能 export 同一個名稱：同一個帳號與區域裡，同一個 export 名稱只能有一個，否則後部署的 stack 會失敗。
+	providers := []exportProvider{
+		{Path: PhotoResourcesTemplate, Exports: photoExports, Conditional: photoConditional},
+		{Path: PhotoStorageTemplate, Exports: storageExports, Conditional: storageConditional},
+		{Path: AIParserTemplate, Exports: aiParserExports, Conditional: aiParserConditional},
+	}
+
+	// 任何兩份模板都不能 export 同一個名稱：同一個帳號與區域裡，同一個 export 名稱只能有一個，否則後部署的 stack 會失敗。
 	// 帶條件的 export 也在匯出集合裡，所以同樣參與這個檢查。
-	for _, conflict := range conflictingExportNames(photoExports, aiParserExports) {
-		t.Errorf("%s 的輸出 %s 與 %s 的輸出 %s 都 export 了 %s%s：同一個帳號與區域的 export 名稱必須唯一，後部署的 stack 會失敗",
-			PhotoResourcesTemplate, conflict.FirstOutput, AIParserTemplate, conflict.SecondOutput, environmentExportPrefix, conflict.Name)
+	for first := range providers {
+		for second := first + 1; second < len(providers); second++ {
+			for _, conflict := range conflictingExportNames(providers[first].Exports, providers[second].Exports) {
+				t.Errorf("%s 的輸出 %s 與 %s 的輸出 %s 都 export 了 %s%s：同一個帳號與區域的 export 名稱必須唯一，後部署的 stack 會失敗",
+					providers[first].Path, conflict.FirstOutput, providers[second].Path, conflict.SecondOutput, environmentExportPrefix, conflict.Name)
+			}
+		}
 	}
 
 	// 沒有任何匯入代表檢查沒有對象，不能因此默默通過。
@@ -214,24 +238,26 @@ func TestAPIGatewayImportsMatchExportedNames(t *testing.T) {
 		t.Errorf("%s 沒有任何可辨認的 Fn::ImportValue：API Gateway 的整合與呼叫權限應該匯入函式的 ARN", APIGatewayTemplate)
 	}
 
-	// 每個匯入的名稱，不是 AI 解析器模板 export 的，就必須是 photo-resources 模板 export 的。
+	// 每個匯入的名稱，都必須是三個提供方其中一個 export 的。
 	for _, name := range slices.Sorted(maps.Keys(imported)) {
-		if _, fromAiParser := aiParserExports[name]; fromAiParser {
-			continue
+		exportedBySomeone := false
+		for _, provider := range providers {
+			if _, found := provider.Exports[name]; found {
+				exportedBySomeone = true
+			}
 		}
-		if _, fromPhotoResources := photoExports[name]; !fromPhotoResources {
-			t.Errorf("%s (第 %d 行) 匯入了 %s%s，但 %s 與 %s 的輸出都沒有 export 這個名稱：只改了其中一邊的名稱，部署時會被 CloudFormation 拒絕",
-				APIGatewayTemplate, imported[name], environmentExportPrefix, name, PhotoResourcesTemplate, AIParserTemplate)
+		if !exportedBySomeone {
+			t.Errorf("%s (第 %d 行) 匯入了 %s%s，但 %s、%s 與 %s 的輸出都沒有 export 這個名稱：只改了其中一邊的名稱，部署時會被 CloudFormation 拒絕",
+				APIGatewayTemplate, imported[name], environmentExportPrefix, name, PhotoResourcesTemplate, PhotoStorageTemplate, AIParserTemplate)
 		}
 	}
 
 	// 被 API Gateway 匯入的帶條件 export 要回報：API Gateway 在每個環境都會匯入它，條件不成立的環境部署時會匯入不到。
 	// 沒有被匯入的帶條件 export 不回報，它仍參與上面的名稱重複檢查。
-	for _, problem := range conditionalImportProblems(PhotoResourcesTemplate, imported, photoConditional) {
-		t.Error(problem)
-	}
-	for _, problem := range conditionalImportProblems(AIParserTemplate, imported, aiParserConditional) {
-		t.Error(problem)
+	for _, provider := range providers {
+		for _, problem := range conditionalImportProblems(provider.Path, imported, provider.Conditional) {
+			t.Error(problem)
+		}
 	}
 
 	// photo-resources 輸出的 PythonFunctionArn 必須被 API Gateway 匯入。

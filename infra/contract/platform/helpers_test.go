@@ -3,6 +3,7 @@ package platform
 import (
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -51,6 +52,19 @@ func mustDig(t *testing.T, what string, value any, path ...string) any {
 	return found
 }
 
+// mustList 確認值是剛好有 wantLen 個項目的清單並回傳項目；不符時讓測試立刻失敗，what 只用在失敗訊息。
+func mustList(t *testing.T, what string, value any, wantLen int) []any {
+	t.Helper()
+	items, isList := value.([]any)
+	if !isList {
+		t.Fatalf("%s 應為清單，實際是 %s", what, contract.DescribeValue(value))
+	}
+	if len(items) != wantLen {
+		t.Fatalf("%s 應有 %d 個項目，實際有 %d 個：%s", what, wantLen, len(items), contract.DescribeValue(value))
+	}
+	return items
+}
+
 // mustObject 確認值是 mapping 並回傳；不是時讓測試立刻失敗，what 只用在失敗訊息。
 func mustObject(t *testing.T, what string, value any) map[string]any {
 	t.Helper()
@@ -59,6 +73,22 @@ func mustObject(t *testing.T, what string, value any) map[string]any {
 		t.Fatalf("%s 應為 mapping，實際是 %s", what, contract.DescribeValue(value))
 	}
 	return fields
+}
+
+// parameterPattern 回傳模板參數的 AllowedPattern 編譯後的規則；沒有這項設定或規則寫錯時讓測試立刻失敗。
+// 規則會錨定成「整個值都要符合」(包成 ^(?:規則)$ 再編譯)：CloudFormation 比對 AllowedPattern 時整個值都必須符合，
+// 直接比對會讓沒寫 ^ 與 $ 的規則誤放行只有一部分符合的值。
+func parameterPattern(t *testing.T, tpl *contract.Template, name string) *regexp.Regexp {
+	t.Helper()
+	node, found := contract.Lookup(tpl.Document, "Parameters", name, "AllowedPattern")
+	if !found {
+		t.Fatalf("參數 %s 沒有 AllowedPattern", name)
+	}
+	pattern, err := regexp.Compile("^(?:" + node.Value + ")$")
+	if err != nil {
+		t.Fatalf("參數 %s 的 AllowedPattern 不是有效的規則：%v", name, err)
+	}
+	return pattern
 }
 
 // requireEqual 確認 got 與 want 完全相同 (深層比對)，不同時回報錯誤並印出雙方的內容；what 說明這是什麼，只用在失敗訊息。

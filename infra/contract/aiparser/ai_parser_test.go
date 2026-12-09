@@ -815,7 +815,7 @@ func TestAIParserCleanUpAfterFailedCreation(t *testing.T) {
 }
 
 // TestAIParserDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合根套件的分類表 (見 contract.CheckDeletionPolicies)，
-// 沒有列在分類表裡的資源類型也算失敗。分類表本身的檢查 (TestDeletionClassificationTable) 三份模板共用，只在根套件做一次。
+// 沒有列在分類表裡的資源類型也算失敗。分類表本身的檢查 (TestDeletionClassificationTable) 四份模板共用，只在根套件做一次。
 func TestAIParserDeletionPolicyClassification(t *testing.T) {
 	requireDeletionPolicyClassification(t, loadAIParser(t, "test").Template)
 }

@@ -4,7 +4,7 @@ import "testing"
 
 // TestDeletionClassificationTable 確認分類表本身：持有資料的資源類型與附屬資源類型各自歸對類別，
 // 其中 AWS::Lambda::Url (只出現在匯入的過渡版本) 要列為預設刪除行為，未知的類型查不到。
-// photo-resources、API Gateway 與 AI 解析器三份模板共用這一張分類表，所以只在根套件測一次。
+// photo-resources、photo-storage、API Gateway 與 AI 解析器四份模板共用這一張分類表，所以只在根套件測一次。
 func TestDeletionClassificationTable(t *testing.T) {
 	keepData := []string{
 		"AWS::S3::Bucket",

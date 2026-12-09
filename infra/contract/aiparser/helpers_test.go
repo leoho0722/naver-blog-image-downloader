@@ -606,7 +606,7 @@ func collectImportedNames(node *yaml.Node, names *[]string) {
 const unrecognizedImport = "(無法辨認的匯入寫法)"
 
 // requireDeletionPolicyClassification 確認模板裡「每一個」資源 (不論條件是否成立) 的刪除政策都符合根套件的分類表
-// (分類表與檢查規則見 contract.CheckDeletionPolicies，photo-resources、API Gateway 與 AI 解析器三份模板共用)，有不符的每一處都回報錯誤。
+// (分類表與檢查規則見 contract.CheckDeletionPolicies，photo-resources、photo-storage、API Gateway 與 AI 解析器四份模板共用)，有不符的每一處都回報錯誤。
 func requireDeletionPolicyClassification(t *testing.T, tpl *contract.Template) {
 	t.Helper()
 	for _, problem := range contract.CheckDeletionPolicies(tpl) {

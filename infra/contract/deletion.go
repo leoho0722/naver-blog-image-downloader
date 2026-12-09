@@ -26,8 +26,8 @@ type deletionRule struct {
 	Class deletionClass
 }
 
-// deletionClassification 是刪除政策分類表，photo-resources、API Gateway 與 AI 解析器三份模板的所有資源都必須落在這張表裡
-// (三份模板共用這一張表，只在這裡維護)。
+// deletionClassification 是刪除政策分類表，photo-resources、photo-storage、API Gateway 與 AI 解析器四份模板的所有資源都必須落在這張表裡
+// (四份模板共用這一張表，只在這裡維護)。
 // 新增資源類型時要先決定它屬於哪一類，再把它加進來；沒有分類的資源類型會讓檢查失敗，避免漏掉防誤刪設定。
 // AWS::Lambda::Url 列為預設刪除行為：它只會出現在匯入用與匯入後的過渡版本 (之後會被移除)，最終的模板不含這個資源。
 var deletionClassification = []deletionRule{

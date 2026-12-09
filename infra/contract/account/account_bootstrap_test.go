@@ -824,7 +824,7 @@ func deployCases(t *testing.T, b *bootstrap, env deployEnvironment) []accessCase
 	otherExecution := b.attribute(t, env.otherExecutionRoleID, "Arn")
 	var cases []accessCase
 
-	for _, suffix := range []string{"photo-resources", "ai-parser", "api-gateway"} {
+	for _, suffix := range []string{"photo-resources", "photo-storage", "ai-parser", "api-gateway"} {
 		stack := stackArn(env.stackPrefix + "-" + suffix)
 		cases = append(cases,
 			wantAllowed("建立 "+env.stackPrefix+"-"+suffix+" 的變更集 (帶自己環境的執行角色)", "cloudformation:CreateChangeSet", stack, "cloudformation:RoleArn", ownExecution),
@@ -924,7 +924,7 @@ func TestDeploymentRolesGrantOnlyDeploymentActions(t *testing.T) {
 // 因此部署角色刪不掉正式 stack，正式 stack 只能由先關閉 termination protection 的操作者刪除。
 func TestRolesCannotDeleteAnyStack(t *testing.T) {
 	b := loadBootstrap(t)
-	stacks := []string{"prod-photo-resources", "prod-ai-parser", "prod-api-gateway", "naver-account-bootstrap", "test-photo-resources", "test-ai-parser", "test-api-gateway"}
+	stacks := []string{"prod-photo-resources", "prod-photo-storage", "prod-ai-parser", "prod-api-gateway", "naver-account-bootstrap", "test-photo-resources", "test-photo-storage", "test-ai-parser", "test-api-gateway"}
 	for _, roleID := range []string{prodDeployRoleID, testDeployRoleID, prodExecutionRoleID, testExecutionRoleID} {
 		statements := b.inlineStatements(t, roleID)
 		for _, stack := range stacks {

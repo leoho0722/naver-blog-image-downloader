@@ -1,0 +1,10 @@
+[
+  {
+    "ParameterKey": "Environment",
+    "ParameterValue": "prod"
+  },
+  {
+    "ParameterKey": "PhotoBucketName",
+    "ParameterValue": "naver-blog-download-jobs"
+  }
+]
