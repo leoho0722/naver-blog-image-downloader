@@ -1,0 +1,100 @@
+## Purpose
+
+Python's regular photo extraction behind `POST /api/photos`: it accepts a Naver Blog URL, extracts the photo URLs in a background worker, and reports the stored job state. It also fixes where regular job documents and extraction logs are stored, which the packaging flow and operators rely on.
+
+## ADDED Requirements
+
+### Requirement: Python accepts regular extraction jobs asynchronously
+
+The `/api/photos` endpoint SHALL treat a request without `action`, or with `action: "download"`, as an extraction submission. When `blog_url` is present, Python SHALL store a new job at `jobs/{job_id}/{job_id}_results.json` with `job_id`, `status: "processing"`, the `blog_url`, `result: null`, and `created_at` in UTC Unix seconds, and SHALL store it before invoking the worker. Python SHALL then invoke its own function at the invoked function ARN with `InvocationType: "Event"` and the payload `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>, "blog_url": <blog_url>}`, and SHALL return HTTP 202 with `job_id` and `status: "processing"`. A submission without `blog_url` SHALL return HTTP 400 with `{"error": "缺少 blog_url 參數"}` and SHALL NOT write to S3 or invoke a worker. A request with an `action` outside `download`, `status`, `package`, and `package_status` SHALL return HTTP 400 with `{"error": "未知的 action: <action>"}`.
+
+#### Scenario: Submit a blog URL
+
+- **GIVEN** an empty photo bucket
+- **WHEN** a client posts `{"blog_url": "https://blog.naver.com/user/1"}` to `/api/photos`
+- **THEN** the response is HTTP 202 with a new `job_id` and `status: "processing"`, the job document at `jobs/{job_id}/{job_id}_results.json` has `status: "processing"` and `result: null`, the document is written before the invocation, and the function is invoked once with `InvocationType: "Event"` and the `photos` worker payload for that job
+
+#### Scenario: Reject a submission without a blog URL
+
+- **GIVEN** an empty photo bucket
+- **WHEN** a client posts `{"action": "download"}` to `/api/photos`
+- **THEN** the response is HTTP 400 with `{"error": "缺少 blog_url 參數"}`, nothing is written to S3, and no worker is invoked
+
+#### Scenario: Reject an unknown action
+
+- **GIVEN** any stored jobs
+- **WHEN** a client posts `{"action": "zip"}` to `/api/photos`
+- **THEN** the response is HTTP 400 with `{"error": "未知的 action: zip"}`
+
+### Requirement: Extraction worker publishes the job result
+
+When Lambda receives an event with `_async_worker` and `_worker_type: "photos"`, or with `_async_worker` and no `_worker_type`, Python SHALL extract the photos of the event's `blog_url` and update the stored job. The job SHALL become `completed` when at least one image URL was extracted, `failed` when no image URL was extracted and the extraction reported errors, and `completed` when no image URL was extracted and no error was reported; in these three cases the stored `result` SHALL be the extraction result (`total_images`, `successful_downloads`, `failure_downloads`, `image_urls`, `errors`, and `elapsed_time` rounded to two decimals). When the extraction raises an exception, the job SHALL become `failed` with `result: {"error": <exception message>}`. Each update SHALL set `updated_at` and SHALL keep the other stored fields. When the job document no longer exists, the worker SHALL NOT create it. In every case the worker SHALL store its collected log as `{"job_id": <job_id>, "logs": [...]}` at `jobs/{job_id}/{job_id}_logs.json`.
+
+#### Scenario: Publish the extraction outcome
+
+- **GIVEN** a stored `processing` job
+- **WHEN** the extraction worker runs for that job
+- **THEN** the stored status and result follow the extraction outcome
+
+##### Example: extraction outcomes
+
+| Extraction outcome | Stored status | Stored result |
+| ------------------ | ------------- | ------------- |
+| 2 image URLs, no errors | `completed` | the extraction result listing both URLs |
+| 0 image URLs, errors `["等待圖片元素超時"]` | `failed` | the extraction result with that error |
+| 0 image URLs, no errors | `completed` | the extraction result with an empty `image_urls` |
+| raises an exception with message `boom` | `failed` | `{"error": "boom"}` |
+
+#### Scenario: Run the extraction worker for an event without a worker type
+
+- **GIVEN** a stored `processing` job
+- **WHEN** Lambda receives `{"_async_worker": true, "job_id": <job_id>, "blog_url": <blog_url>}`
+- **THEN** the extraction worker runs and the job leaves `processing`
+
+#### Scenario: Store the extraction log for every outcome
+
+- **GIVEN** a stored `processing` job
+- **WHEN** the extraction worker finishes with a completed result or with an exception
+- **THEN** `jobs/{job_id}/{job_id}_logs.json` holds `{"job_id": <job_id>, "logs": [...]}` with at least one log entry
+
+#### Scenario: Skip the update for a job that no longer exists
+
+- **GIVEN** no job document for `gone-job`
+- **WHEN** the extraction worker runs for `gone-job` and extracts 1 image URL
+- **THEN** no object exists at `jobs/gone-job/gone-job_results.json`, and `jobs/gone-job/gone-job_logs.json` holds the worker log
+
+### Requirement: Status query reports the stored regular job
+
+`action: "status"` SHALL return the stored state of a job that has no `parser: "ai"` marker without writing to S3. A `processing` job SHALL return HTTP 200 with `job_id` and `status`, and without a `result` key while the stored result is `null`. A `completed` job SHALL return HTTP 200 with `job_id`, `status`, and the stored `result`. A `failed` job SHALL return HTTP 500 with `job_id`, `status`, and the stored `result`. A request without `job_id` SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}`, and a `job_id` whose document S3 reports as missing (`NoSuchKey`) SHALL return HTTP 404 with `{"error": "任務不存在"}`. Any other S3 error while reading the job, such as `AccessDenied`, SHALL NOT be reported as an unknown job; it SHALL escape the handler as an unhandled function error.
+
+#### Scenario: Query a stored regular job
+
+- **GIVEN** a stored regular job in the listed state
+- **WHEN** a client posts `{"action": "status", "job_id": <job_id>}`
+- **THEN** the response matches the listed status code and body, and nothing is written to S3
+
+##### Example: stored states
+
+| Stored status | Stored result | HTTP status | Response body |
+| ------------- | ------------- | ----------- | ------------- |
+| `processing` | `null` | 200 | `job_id`, `status: "processing"` |
+| `completed` | 1 image URL | 200 | `job_id`, `status: "completed"`, `result` |
+| `failed` | `{"error": "boom"}` | 500 | `job_id`, `status: "failed"`, `result` |
+
+#### Scenario: Reject a status query without a job ID
+
+- **GIVEN** any stored jobs
+- **WHEN** a client posts `{"action": "status"}`
+- **THEN** the response is HTTP 400 with `{"error": "缺少 job_id 參數"}`
+
+#### Scenario: Report an unknown job
+
+- **GIVEN** no job stored for `missing-job` and S3 answers `NoSuchKey` for its document
+- **WHEN** a client posts `{"action": "status", "job_id": "missing-job"}`
+- **THEN** the response is HTTP 404 with `{"error": "任務不存在"}`
+
+#### Scenario: Propagate an S3 error other than a missing job
+
+- **GIVEN** S3 answers `AccessDenied` when the job document of `locked-job` is read
+- **WHEN** a client posts `{"action": "status", "job_id": "locked-job"}`
+- **THEN** the handler raises that S3 error instead of returning a response, and nothing is written to S3
