@@ -6,6 +6,7 @@
 
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -40,8 +41,12 @@ os.environ["S3_BUCKET_NAME"] = TEST_BUCKET_NAME
 # 後端在匯入時就會建立 S3 client（storage.s3 唯一一個）；匯入期間先換成假物件，避免去讀本機的 AWS 設定
 with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
     import app
-    from extraction import naver as _extraction_naver
     from storage import s3 as _storage_s3
+
+# 擷取模組要從 app 已載入的模組裡取，不能在這裡自己匯入：自己匯入也會觸發 @worker("photos") 的註冊，
+# app.py 漏掉 import extraction.naver 時測試仍會通過，正式環境的擷取事件卻會被靜默略過。
+# 這樣寫的話，app.py 沒有匯入它時，這裡就會出現 KeyError，所有流程測試都跑不起來。
+_extraction_naver = sys.modules["extraction.naver"]
 
 # Python 與 Go 共用的任務案例檔，放在 repo 根目錄的 contracts/job/cases.json（不屬於任何一個後端）。
 # 這個檔案位於 apps/backend/tests 底下，往上數三層（依序經過 backend、apps）就是 repo 根目錄，所以用 parents[3]。
