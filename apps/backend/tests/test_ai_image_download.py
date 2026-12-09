@@ -14,7 +14,8 @@ import httpx
 from flow_wiring import Backend, install_backend_fakes
 
 with mock.patch.object(boto3, "client", return_value=object()):
-    from routes import photos
+    from packager import fetcher
+    from packager import filenames as zip_filenames
 
 from data_models import JobStatus, PackageStatus
 
@@ -83,7 +84,7 @@ class AIImageDownloadTests(unittest.TestCase):
     def download(self, urls, handler, *, hosts=APPROVED_HOSTS):
         with tempfile.TemporaryDirectory() as tmp_dir:
             return asyncio.run(
-                photos._download_images_async(
+                fetcher.download_images(
                     urls,
                     tmp_dir,
                     ai_image_hosts=hosts,
@@ -137,7 +138,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             downloaded = asyncio.run(
-                photos._download_images_async(
+                fetcher.download_images(
                     [source],
                     tmp_dir,
                     ai_image_hosts=APPROVED_HOSTS,
@@ -156,7 +157,7 @@ class AIImageDownloadTests(unittest.TestCase):
             return httpx.Response(302, headers={"Location": "/loop.jpg"}, request=request)
 
         self.assertEqual(self.download([source], looping_handler), [])
-        self.assertEqual(len(loop_requests), photos._AI_IMAGE_MAX_REDIRECTS + 1)
+        self.assertEqual(len(loop_requests), fetcher.AI_IMAGE_MAX_REDIRECTS + 1)
 
     # spectra-scenario: backend-image-packaging / Preserve distinct photos with the same source file name
     def test_ai_package_keeps_same_named_photos_and_skips_non_string_url_individually(self):
@@ -215,10 +216,10 @@ class AIImageDownloadTests(unittest.TestCase):
             17,
         ]
 
-        filenames = photos._unique_ai_zip_filenames(urls)
+        filenames = zip_filenames.unique_ai_zip_filenames(urls)
 
         self.assertEqual(len(filenames), len(urls))
-        self.assertTrue(all(len(name.encode("utf-8")) <= photos._AI_MAX_FILENAME_BYTES for name in filenames))
+        self.assertTrue(all(len(name.encode("utf-8")) <= zip_filenames.AI_MAX_FILENAME_BYTES for name in filenames))
         self.assertEqual(len({name.casefold() for name in filenames}), len(filenames))
         self.assertTrue(filenames[0].endswith(".jpeg"))
         self.assertTrue(filenames[1].endswith("_2.jpeg"))
@@ -297,7 +298,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
         for encoded_name, expected in cases.items():
             with self.subTest(encoded_name=encoded_name):
-                filenames = photos._unique_ai_zip_filenames([f"https://postfiles.pstatic.net/{encoded_name}"])
+                filenames = zip_filenames.unique_ai_zip_filenames([f"https://postfiles.pstatic.net/{encoded_name}"])
                 self.assertEqual(filenames, [expected])
 
     def test_ai_filenames_fall_back_to_photo_position_for_unsafe_or_undecodable_names(self):
@@ -313,7 +314,7 @@ class AIImageDownloadTests(unittest.TestCase):
             base,
         ]
 
-        filenames = photos._unique_ai_zip_filenames(urls)
+        filenames = zip_filenames.unique_ai_zip_filenames(urls)
 
         self.assertEqual(filenames, [f"photo_{position}.jpg" for position in range(1, 9)])
 
@@ -352,22 +353,22 @@ class AIImageDownloadTests(unittest.TestCase):
         base = "https://postfiles.pstatic.net/"
         urls = [f"{base}first.jpg", f"{base}%FFabc.jpg", f"{base}___.jpg"]
 
-        filenames = photos._unique_ai_zip_filenames(urls, album_positions=[1, 3, 7])
+        filenames = zip_filenames.unique_ai_zip_filenames(urls, album_positions=[1, 3, 7])
 
         # 第 2 個網址無法解碼、第 3 個網址清理後沒有檔名主體，兩者都改用各自的相簿位置
         self.assertEqual(filenames, ["first.jpg", "photo_3.jpg", "photo_7.jpg"])
         # 沒有給位置時，位置就是 1 到 N
-        self.assertEqual(photos._unique_ai_zip_filenames(urls), ["first.jpg", "photo_2.jpg", "photo_3.jpg"])
+        self.assertEqual(zip_filenames.unique_ai_zip_filenames(urls), ["first.jpg", "photo_2.jpg", "photo_3.jpg"])
         self.assertEqual(
-            photos._unique_ai_zip_filenames(urls),
-            photos._unique_ai_zip_filenames(urls, album_positions=[1, 2, 3]),
+            zip_filenames.unique_ai_zip_filenames(urls),
+            zip_filenames.unique_ai_zip_filenames(urls, album_positions=[1, 2, 3]),
         )
 
     def test_ai_filenames_reject_album_positions_with_different_length(self):
         urls = ["https://postfiles.pstatic.net/first.jpg", "https://postfiles.pstatic.net/second.jpg"]
 
         with self.assertRaises(ValueError):
-            photos._unique_ai_zip_filenames(urls, album_positions=[1])
+            zip_filenames.unique_ai_zip_filenames(urls, album_positions=[1])
 
     # spectra-scenario: backend-image-packaging / Truncate a long Unicode file name by bytes
     def test_ai_filenames_truncate_by_utf8_bytes_without_splitting_characters(self):
@@ -382,7 +383,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
         for stem, expected in cases:
             with self.subTest(stem=stem[:3]):
-                filenames = photos._unique_ai_zip_filenames([f"https://postfiles.pstatic.net/{quote(stem)}.jpg"])
+                filenames = zip_filenames.unique_ai_zip_filenames([f"https://postfiles.pstatic.net/{quote(stem)}.jpg"])
 
                 self.assertEqual(filenames, [expected])
                 encoded = filenames[0].encode("utf-8")
@@ -401,7 +402,7 @@ class AIImageDownloadTests(unittest.TestCase):
             f"{base}{quote('가' * 90 + 'a')}.jpg",
         ]
 
-        filenames = photos._unique_ai_zip_filenames(urls)
+        filenames = zip_filenames.unique_ai_zip_filenames(urls)
 
         # 後綴 "_2" 與 ".jpg" 共 6 位元組，剩 249 位元組，剛好 83 個字，整個檔名 255 位元組
         self.assertEqual(filenames, ["가" * 83 + ".jpg", "가" * 83 + "_2.jpg", "가" * 83 + "_3.jpg"])
@@ -434,7 +435,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             downloaded = asyncio.run(
-                photos._download_images_async(
+                fetcher.download_images(
                     [source],
                     tmp_dir,
                     client_factory=client_factory_for(handler),
