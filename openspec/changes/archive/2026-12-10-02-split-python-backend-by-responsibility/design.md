@@ -31,7 +31,7 @@ GitHub issue #61 的第二步，屬於 #77「第一層重構」的 Python 部分
 
 - 不改任何 spec：這次沒有對外看得到的行為變更。
 - 不實作任務服務的 `confirm_dispatch` 與 `claim`（見決策「任務服務雛形只含 Python 現在用到的操作」）。
-- 不修正打包 log 的存放位置（#72）；這次只讓它成為 `storage/keys.py` 裡的一個定義，#72 改這一處與 spec 即可。
+- 不修正打包 log 的存放位置（#72）；這次只讓它成為 `storage/keys.py` 裡的一個定義。#72 在 Python 這邊只改這一處與 spec，但下列地方也寫了 `jobs/`、`packages/` 前綴，要一起確認：`infra/photo-resources.yaml` 與 `infra/ai-parser.yaml` 的 IAM 權限、`infra/platform/photo-storage.yaml` 的生命週期規則、`apps/backend-go/job_store.go` 的任務文件位置，以及 `infra/contract` 底下檢查這些前綴的契約測試（`shared/photo_resources_test.go`、`aiparser/ai_parser_test.go`、`platform/photo_storage_test.go`）。另外，正式環境的生命週期只有 `jobs/` 一條規則，打包 log 搬到 `packages/` 之後，在正式環境就不會自動刪除，#72 要決定是否補一條規則。
 - 不把一般任務與打包狀態的更新改成 ETag 條件寫入：維持先讀再整份寫回，條件寫入屬於 #66 的 complete／fail 設計。
 - 不改 `S3_BUCKET_NAME` 沒設定時改用 `naver-blog-download-jobs` 的行為；它集中到 `storage/s3.py` 一處，要改成「缺少就失敗」屬於行為變更，留給之後的 change 決定。
 - 不改 #44：`storage/s3.py` 的一般讀取照舊只把 `NoSuchKey` 當成不存在。spec 寫的「不存在回 404」是 S3 回 `NoSuchKey` 時的行為；正式角色沒有 `s3:ListBucket`，實際收到 `AccessDenied` 而回 500，這個差異由 #44 處理。

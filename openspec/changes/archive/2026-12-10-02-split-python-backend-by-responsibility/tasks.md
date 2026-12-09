@@ -17,4 +17,4 @@
 ## 2. 驗收
 
 - [x] 2.1 [after: 1.11] 測試環境演練（需擁有者授權執行 Deploy Test 與讀取測試 bucket）：以 Deploy Test 部署 PR 2 的分支，跑一次一般擷取（提交 → 輪詢 → 打包全部 → `package_status` → 下載 ZIP）與一次 AI 任務的打包，列出 `jobs/{id}/` 與 `packages/{id}/` 底下的 key；驗證：回應碼與 body 符合 spec `backend-photo-extraction`、`backend-image-packaging`，key 的位置與部署前相同（含 `jobs/{package_id}/{package_id}_logs.json`），結果記錄在 PR 說明。
-- [ ] 2.2 [after: 2.1] 擁有者合併 PR 2，並完成 design「Implementation Contract」的正式環境確認；驗證：Backend CD 部署 `2.0.5` 並產生 `backend-v2.0.5` tag 與 Release、Backend Go CD 以略過結束；以正式 API 跑通一次一般擷取，並以一組沒打包過的選取範圍送出打包，回 202（不是 500）、之後 `package_status` 回 `completed` 且 ZIP 能下載。
+- [x] 2.2 [after: 2.1] 擁有者合併 PR 2，並完成 design「Implementation Contract」的正式環境確認；驗證：Backend CD 部署 `2.0.5` 並產生 `backend-v2.0.5` tag 與 Release、Backend Go CD 以略過結束；以正式 API 跑通一次一般擷取，並以一組沒打包過的選取範圍送出打包，回 202（不是 500）、之後 `package_status` 回 `completed` 且 ZIP 能下載。
