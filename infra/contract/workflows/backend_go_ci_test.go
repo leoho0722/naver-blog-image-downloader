@@ -56,7 +56,7 @@ var backendGoCIAIParserPackages = []string{".", "./aiparser"}
 var backendGoCIModulePackages = []string{"./..."}
 
 // backendGoCIExpectedPaths 是 Backend Go CI 的 push 與 pull_request 觸發路徑，必須恰好等於這份清單 (不含 infra/**)：
-// Go 程式 (含版號檔 apps/backend-go/VERSION) 與它的測試資料、AI 解析器的模板與兩個環境的參數檔 (測試與正式)、
+// Go 程式 (含版號檔 apps/backend-go/VERSION)、Python 與 Go 共用的任務案例 (contracts/job/)、AI 解析器的模板與兩個環境的參數檔 (測試與正式)、
 // Go 一致性測試會讀取的兩份共用模板，以及 infra/contract 與 workflow 本身。
 // 正式參數檔 infra/params/prod-ai-parser.json 也要觸發：Backend Go CD 接在這個 workflow 之後，它的變更要先經過 Go 的一致性檢查，
 // 也要讓 Backend Go CD 跑起來，才能在版號沒有 bump 時輸出「Go 程式、模板或正式參數檔有變更」的略過說明。
@@ -64,7 +64,7 @@ var backendGoCIModulePackages = []string{"./..."}
 // 呼叫 Go 函式的權限路徑，apps/backend-go/infra_contract_test.go 會逐字比對它們與 Go 常數，模板變動時要重跑，避免兩邊悄悄對不上。
 var backendGoCIExpectedPaths = []string{
 	"apps/backend-go/**",
-	"apps/backend/tests/fixtures/**",
+	"contracts/job/**",
 	"infra/ai-parser.yaml",
 	"infra/platform/api-gateway.yaml",
 	"infra/photo-resources.yaml",
@@ -73,6 +73,9 @@ var backendGoCIExpectedPaths = []string{
 	"infra/contract/**",
 	".github/workflows/backend-go-ci.yml",
 }
+
+// backendGoCITriggerSamples 是實際的檔案路徑，變更時 Backend Go CI 必須執行：Python 與 Go 共用的任務案例 (contracts/job/cases.json)，Go 的測試會讀取它。
+var backendGoCITriggerSamples = []string{"contracts/job/cases.json"}
 
 // backendGoCIExcludedSamples 是實際的檔案路徑，變更時不能觸發 Backend Go CI：Python 後端，以及其他 infra/ 的模板與參數檔。
 // 包括 photo-storage 的模板與正式參數檔（bucket 搬移後 Go 的介面檢查放在 aiparser 測試，Backend Go CI 不監聽 photo-storage）。
@@ -117,7 +120,7 @@ func backendGoCIJobSteps(t *testing.T, workflow *contract.Workflow) ([]string, m
 }
 
 // TestBackendGoCITriggerPaths 確認 Backend Go CI 的 push 與 pull_request 都只在 main 上觸發，
-// 觸發路徑恰好是 backendGoCIExpectedPaths，不包含 infra/** 或 Python 後端；路徑裡沒有萬用字元的檔案都真的存在。
+// 觸發路徑恰好是 backendGoCIExpectedPaths，不包含 infra/** 或 Python 後端，但必須涵蓋 backendGoCITriggerSamples (Python 與 Go 共用的任務案例)；路徑裡沒有萬用字元的檔案都真的存在。
 func TestBackendGoCITriggerPaths(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	want := slices.Sorted(slices.Values(backendGoCIExpectedPaths))
@@ -134,6 +137,11 @@ func TestBackendGoCITriggerPaths(t *testing.T) {
 		for _, sample := range backendGoCIExcludedSamples {
 			if anyGlobMatches(paths, sample) {
 				t.Errorf("%s 的觸發路徑不能涵蓋 %s：這個檔案的變更不需要執行 Go 檢查", event, sample)
+			}
+		}
+		for _, sample := range backendGoCITriggerSamples {
+			if !anyGlobMatches(paths, sample) {
+				t.Errorf("%s 的觸發路徑沒有涵蓋 %s：這個檔案變更時 Backend Go CI 必須執行，實際的路徑是 %q", event, sample, paths)
 			}
 		}
 	}

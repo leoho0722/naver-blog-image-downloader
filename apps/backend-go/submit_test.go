@@ -41,7 +41,7 @@ type fixtureCase struct {
 // 檔案讀不到、案例名稱空白或重複、缺少必要案例時都讓測試失敗，確保兩邊用的是同一份資料。
 func loadAIPhotoJobFixtures(t testing.TB) map[string]Job {
 	t.Helper()
-	path := filepath.Join("..", "backend", "tests", "fixtures", "ai-photo-jobs.json")
+	path := filepath.Join("..", "..", "contracts", "job", "cases.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("讀取共用任務 fixture 失敗：%v", err)

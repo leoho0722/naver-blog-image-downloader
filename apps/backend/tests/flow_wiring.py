@@ -43,8 +43,9 @@ with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入
     from extraction import naver as _extraction_naver
     from storage import s3 as _storage_s3
 
-# Python 與 Go 共用的任務案例檔
-SHARED_JOB_CASES_PATH = Path(__file__).parent / "fixtures" / "ai-photo-jobs.json"
+# Python 與 Go 共用的任務案例檔，放在 repo 根目錄的 contracts/job/cases.json（不屬於任何一個後端）。
+# 這個檔案位於 apps/backend/tests 底下，往上數三層（依序經過 backend、apps）就是 repo 根目錄，所以用 parents[3]。
+SHARED_JOB_CASES_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "cases.json"
 
 
 def load_shared_job_cases() -> dict[str, dict[str, Any]]:
