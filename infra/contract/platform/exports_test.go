@@ -195,7 +195,8 @@ type exportProvider struct {
 // 而且 photo-resources 輸出的 PythonFunctionArn 確實被 API Gateway 匯入 (Python 路由不會因為少了匯入而默默消失)。
 // 各模板輸出的名稱都是從模板的 Outputs 讀出來的，不寫死名稱。
 // 另外也會檢查三個提供方 (photo-resources、photo-storage 與 AI 解析器) 的匯出名稱兩兩不重複：同一個名稱不能被兩邊同時 export。
-// photo-storage 匯出的儲存桶名稱 (PhotoBucketName) 搬移期間沒有人匯入 (兩個後端先以參數取得名稱)，所以不被 API Gateway 匯入也不算問題；
+// photo-storage 匯出的儲存桶名稱 (PhotoBucketName) 是給 photo-resources 與 AI 解析器匯入的，不被 API Gateway 匯入也不算問題
+// (它與兩個後端匯入的名稱是否一致，由 TestPhotoStorageExportMatchesBackendImports 檢查)；
 // 它在這裡的作用是參與名稱重複檢查，避免 photo-resources 或 AI 解析器又 export 同一個名稱。
 // 只有被 API Gateway 匯入的 export 不能帶有 Condition：API Gateway 在每個環境都會匯入它們，帶條件的輸出只在部分環境存在，其他環境會匯入不到 (由 conditionalImportProblems 回報)。
 // 沒有被匯入的帶條件 export 不回報，但仍參與上面的名稱重複檢查。
@@ -278,6 +279,46 @@ func TestAPIGatewayImportsMatchExportedNames(t *testing.T) {
 		if _, isImported := imported[exportName]; !isImported {
 			t.Errorf("%s 輸出 %s 的 export 名稱是 %s%s，但 %s 沒有匯入它：API Gateway 的 Python 路由不會指向 Python 函式",
 				PhotoResourcesTemplate, pythonArnOutput, environmentExportPrefix, exportName, APIGatewayTemplate)
+		}
+	}
+}
+
+// spectra-scenario: delivery-pipelines / Leave both function release lines untouched by photo storage changes
+//
+// TestPhotoStorageExportMatchesBackendImports 確認 photo-storage 匯出的儲存桶名稱，就是 photo-resources 與 AI 解析器兩份模板匯入的名稱：
+// photo-storage 的輸出 PhotoBucketName 有 export (寫成 !Sub "${Environment}-<名稱>"，而且沒有條件，否則條件不成立的環境匯入不到)，
+// photo-resources 與 AI 解析器模板都匯入這個名稱，而且它們匯入的每個名稱 (寫成 !Sub "${Environment}-<名稱>") 都是 photo-storage 匯出的。
+// 任何一邊改了名稱、另一邊沒跟著改，部署時才會被 CloudFormation 拒絕 (找不到被匯入的 export)；
+// 兩個後端的 CI 不監聽 photo-storage 模板 (只改這份模板的 PR 不會觸發它們)，所以由 Platform CI 在這裡先擋下來。
+// 匯入方各自的檢查 (匯入的名稱、不定義儲存桶、沒有參數) 在 infra/contract/shared 與 infra/contract/aiparser。
+func TestPhotoStorageExportMatchesBackendImports(t *testing.T) {
+	photoStorage := loadTemplateAt(t, PhotoStorageTemplate)
+	exports, conditional := exportedNames(t, PhotoStorageTemplate, photoStorage)
+
+	// 儲存桶名稱的 export：找出輸出 PhotoBucketName 對應的 export 名稱 (接在 ${Environment}- 後面的部分)。
+	var bucketExport string
+	for name, outputName := range exports {
+		if outputName == photoBucketOutput {
+			bucketExport = name
+		}
+	}
+	if bucketExport == "" {
+		t.Fatalf("%s 的輸出 %s 沒有寫成 !Sub \"%s<名稱>\" 的 export：照片服務資源與 AI 解析器模板匯入的儲存桶名稱沒有提供方", PhotoStorageTemplate, photoBucketOutput, environmentExportPrefix)
+	}
+	if export, isConditional := conditional[bucketExport]; isConditional {
+		t.Errorf("%s 的輸出 %s 帶有條件 %s：條件不成立的環境匯入不到儲存桶名稱，照片服務資源與 AI 解析器模板在每個環境都會匯入它", PhotoStorageTemplate, export.Output, export.Condition)
+	}
+
+	for _, backendPath := range []string{PhotoResourcesTemplate, AIParserTemplate} {
+		imported := importedNames(t, backendPath, loadTemplateAt(t, backendPath))
+		_, importsBucket := imported[bucketExport]
+		if !importsBucket {
+			t.Errorf("%s 沒有匯入 %s%s：%s 匯出的儲存桶名稱沒有人使用，這份模板的儲存桶名稱不是來自它", backendPath, environmentExportPrefix, bucketExport, PhotoStorageTemplate)
+		}
+		for _, name := range slices.Sorted(maps.Keys(imported)) {
+			if _, exported := exports[name]; !exported {
+				t.Errorf("%s (第 %d 行) 匯入了 %s%s，但 %s 的輸出都沒有 export 這個名稱：只改了其中一邊的名稱，部署時會被 CloudFormation 拒絕", backendPath, imported[name], environmentExportPrefix, name, PhotoStorageTemplate)
+			}
 		}
 	}
 }

@@ -26,9 +26,5 @@
   {
     "ParameterKey": "PythonBasicExecutionPolicyPath",
     "ParameterValue": "/service-role/"
-  },
-  {
-    "ParameterKey": "PhotoBucketName",
-    "ParameterValue": "naver-blog-download-jobs"
   }
 ]

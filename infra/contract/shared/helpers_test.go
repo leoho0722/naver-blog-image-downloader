@@ -3,14 +3,22 @@ package shared
 import (
 	"fmt"
 	"maps"
+	"os"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/leoho0722/naver-blog-image-downloader/infra/contract"
+	"gopkg.in/yaml.v3"
 )
+
+// importPlaceholderOpen 是「匯入其他 stack 的值」(Fn::ImportValue) 放進 Fn::Sub 變數時，化簡後字串裡的寫法開頭：
+// 例如匯入 test-PhotoBucketName 會化簡成 ${ImportValue:test-PhotoBucketName}，結尾是右大括號 (與 infra/contract/aiparser 的寫法相同)。
+const importPlaceholderOpen = "${ImportValue:"
+
+// unrecognizedImport 是 collectImportedNames 遇到無法辨認的匯入寫法時，記下的標記文字。
+const unrecognizedImport = "(無法辨認的匯入寫法)"
 
 // environmentView 是「同一份模板套上某個環境的參數檔」之後的檢視：
 // 求值與化簡的邏輯都在根套件的 contract.EnvironmentView (欄位與 Render 直接沿用)，
@@ -34,13 +42,85 @@ func loadEnvironmentView(t *testing.T, templatePath, stackName string, extra map
 
 // properties 回傳一個實際會建立的資源，其 Properties 化簡後的樣子 (一個 map)；
 // 資源沒有實際建立、沒有 Properties 或化簡失敗時讓測試立刻失敗。
+// 化簡前先把 Fn::Sub 變數裡的 Fn::ImportValue 換成 ${ImportValue:名稱} 的純文字 (見 inlineImportedSubVariables)，
+// 因為根套件的化簡只接受化簡成字串的 Fn::Sub 變數；S3 權限的 ARN 以匯入的儲存桶名稱組成，才能像其他欄位一樣整段比對。
 func (v *environmentView) properties(t *testing.T, logicalID string) map[string]any {
 	t.Helper()
-	fields, err := v.Properties(logicalID)
+	patched := *v.EnvironmentView
+	if resource, active := v.Active[logicalID]; active {
+		inlined, err := v.inlineImportedSubVariables(resource.Properties)
+		if err != nil {
+			t.Fatalf("%s：整理資源 %s 的 Properties 失敗：%v", v.Name, logicalID, err)
+		}
+		resource.Properties = inlined
+		patched.Active = map[string]contract.Resource{logicalID: resource}
+	}
+	fields, err := patched.Properties(logicalID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return fields
+}
+
+// inlineImportedSubVariables 回傳節點的副本 (原本的節點不會被修改)，副本裡每個 Fn::Sub 變數對照中的 Fn::ImportValue，
+// 都換成 ${ImportValue:名稱} 的純文字：匯入的名稱先化簡成字串 (例如 !Sub "${Environment}-PhotoBucketName" 化簡成 test-PhotoBucketName)。
+// 換成純文字之後，Fn::Sub 就能照常把它代入樣板字串，化簡後的 ARN 例如 arn:${AWS::Partition}:s3:::${ImportValue:test-PhotoBucketName}/jobs/*。
+// 匯入的名稱化簡後不是字串時回傳錯誤。
+func (v *environmentView) inlineImportedSubVariables(node *yaml.Node) (*yaml.Node, error) {
+	if node == nil {
+		return nil, nil
+	}
+	copied := *node
+	copied.Content = make([]*yaml.Node, len(node.Content))
+	for i, child := range node.Content {
+		inlined, err := v.inlineImportedSubVariables(child)
+		if err != nil {
+			return nil, err
+		}
+		copied.Content[i] = inlined
+	}
+
+	sub, isFunction := contract.AsIntrinsic(&copied)
+	if !isFunction || sub.Name != "Fn::Sub" || sub.Args.Kind != yaml.SequenceNode || len(sub.Args.Content) != 2 || sub.Args.Content[1].Kind != yaml.MappingNode {
+		return &copied, nil
+	}
+	// 變數對照是「名稱、值」交錯的清單，值在奇數位置；上面已經是副本，直接換掉不會動到原本的節點。
+	variables := sub.Args.Content[1]
+	for i := 1; i < len(variables.Content); i += 2 {
+		imported, isImport := contract.AsIntrinsic(variables.Content[i])
+		if !isImport || imported.Name != "Fn::ImportValue" {
+			continue
+		}
+		name, err := v.Render(imported.Args)
+		if err != nil {
+			return nil, err
+		}
+		text, isText := name.(string)
+		if !isText {
+			return nil, fmt.Errorf("第 %d 行匯入的名稱化簡後不是字串：%s", imported.Args.Line, contract.DescribeValue(name))
+		}
+		variables.Content[i] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: importPlaceholderOpen + text + "}", Line: variables.Content[i].Line}
+	}
+	return &copied, nil
+}
+
+// collectImportedNames 走訪節點底下所有節點，把每個 Fn::ImportValue 匯入的 export 名稱 (寫在 Fn::Sub 裡的樣板字串，
+// 例如 ${Environment}-PhotoBucketName) 依出現順序加進 names；匯入的寫法不是「Fn::ImportValue 搭配純字串的 Fn::Sub」時，
+// 記下 unrecognizedImport，讓測試能指出這種不合規定的寫法。
+func collectImportedNames(node *yaml.Node, names *[]string) {
+	if node == nil {
+		return
+	}
+	if in, isFunction := contract.AsIntrinsic(node); isFunction && in.Name == "Fn::ImportValue" {
+		if sub, isSub := contract.AsIntrinsic(in.Args); isSub && sub.Name == "Fn::Sub" && sub.Args.Kind == yaml.ScalarNode {
+			*names = append(*names, sub.Args.Value)
+		} else {
+			*names = append(*names, unrecognizedImport)
+		}
+	}
+	for _, child := range node.Content {
+		collectImportedNames(child, names)
+	}
 }
 
 // policyStatements 回傳一個受管政策 (AWS::IAM::ManagedPolicy) 的 PolicyDocument 裡全部的 statement，依模板的順序排列。
@@ -181,20 +261,18 @@ func mustObject(t *testing.T, what string, value any) map[string]any {
 	return fields
 }
 
-// parameterPattern 回傳模板參數的 AllowedPattern 編譯後的規則；沒有這項設定或規則寫錯時讓測試立刻失敗。
-// 規則會錨定成「整個值都要符合」(包成 ^(?:規則)$ 再編譯)：CloudFormation 比對 AllowedPattern 時整個值都必須符合，
-// 直接比對會讓沒寫 ^ 與 $ 的規則誤放行只有一部分符合的值。
-func parameterPattern(t *testing.T, tpl *contract.Template, name string) *regexp.Regexp {
+// readRepoText 讀取 repo 裡的一個文字檔 (路徑以 repo 根目錄起算)，讀不到時讓測試立刻失敗。
+func readRepoText(t *testing.T, relativePath string) string {
 	t.Helper()
-	node, found := contract.Lookup(tpl.Document, "Parameters", name, "AllowedPattern")
-	if !found {
-		t.Fatalf("參數 %s 沒有 AllowedPattern", name)
-	}
-	pattern, err := regexp.Compile("^(?:" + node.Value + ")$")
+	path, err := contract.RepoPath(relativePath)
 	if err != nil {
-		t.Fatalf("參數 %s 的 AllowedPattern 不是有效的規則：%v", name, err)
+		t.Fatalf("找不到 %s 的位置：%v", relativePath, err)
 	}
-	return pattern
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("讀取 %s 失敗：%v", relativePath, err)
+	}
+	return string(data)
 }
 
 // requireEqual 確認 got 與 want 完全相同 (深層比對)，不同時回報錯誤並印出雙方的內容；what 說明這是什麼，只用在失敗訊息。

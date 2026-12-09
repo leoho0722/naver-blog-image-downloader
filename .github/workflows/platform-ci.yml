@@ -101,7 +101,7 @@ jobs:
           go-version-file: infra/contract/go.mod
           cache-dependency-path: infra/contract/go.sum
 
-      # 跑根套件（.）與平台的子套件（./platform，API Gateway 的一致性檢查）；其他子套件由 Backend CI、Backend Go CI 與 Infra CI 執行。
+      # 跑根套件（.）與平台的子套件（./platform，API Gateway 與 photo-storage 兩份模板的一致性檢查）；其他子套件由 Backend CI、Backend Go CI 與 Infra CI 執行。
       # 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測：Platform CD 只等這份 CI，
       # 根套件的自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以這裡也要跑。
       # -count=1 讓 Go 不沿用上次的測試結果：Go 判斷能不能沿用時，不會重新檢查模組以外的檔案，

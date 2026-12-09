@@ -57,15 +57,9 @@ const (
 // deployTestJobs 是測試環境部署 workflow 依序擁有的兩個 job，不多也不少。
 var deployTestJobs = []string{"build", "deploy"}
 
-// deployTestProtectedParameters 是受保護的參數，各自的理由如下：
-//   - AnthropicSecretArn：Anthropic secret 的 ARN，含帳號 ID。
-//   - WebOrigin：測試網頁的來源網址。
-//   - PhotoBucketName：搬移期間 test-ai-parser 使用的儲存桶名稱；測試儲存桶的名稱由 CloudFormation 產生、只存在 stack，不寫進 repo。
-//     test-photo-resources 的模板也有同名參數 (預設是空字串，測試環境由 CloudFormation 自動產生名稱)，同樣不能寫進參數檔。
-//     搬移完成 (第 3 個 PR) 後 ai-parser 與 photo-resources 兩份模板都改回匯入 export，到時要把它從這份清單移除。
-//
-// 它們都只在本機首次建立 stack 時給定，之後由 aws cloudformation deploy 沿用前值，所以 workflow 與參數檔都不能出現。
-var deployTestProtectedParameters = []string{"AnthropicSecretArn", "WebOrigin", "PhotoBucketName"}
+// deployTestProtectedParameters 是受保護的參數 (Anthropic secret ARN 與測試網頁來源)：
+// 只在本機首次建立 stack 時給定，之後由 aws cloudformation deploy 沿用前值，所以 workflow 與參數檔都不能出現。
+var deployTestProtectedParameters = []string{"AnthropicSecretArn", "WebOrigin"}
 
 // deployTestAPIIDFragments 是代表「讀取或洩漏測試 API 識別值或網址」的文字片段 (比對時一律轉成小寫)，
 // 整份 workflow 的任何純量文字都不能含有它們。
@@ -170,9 +164,11 @@ type deployTestStack struct {
 	PushStepID string
 }
 
-// deployTestStacks 是 workflow 更新的三個測試 stack，順序就是更新順序：
-// photo-resources 先，ai-parser 其次，API Gateway 最後 (後面的 stack 會匯入前面 stack 匯出的值)。
+// deployTestStacks 是 workflow 更新的四個測試 stack，順序就是更新順序：
+// photo-storage 最先 (兩個函式的 stack 會匯入它匯出的儲存桶名稱)，photo-resources 其次，ai-parser 再來，API Gateway 最後 (後面的 stack 會匯入前面 stack 匯出的值)。
+// photo-storage 與 API Gateway 都不接收映像，只傳參數檔。
 var deployTestStacks = []deployTestStack{
+	{"test-photo-storage", "infra/platform/photo-storage.yaml", "infra/params/test-photo-storage.json", "", "", ""},
 	{"test-photo-resources", "infra/photo-resources.yaml", "infra/params/test-photo-resources.json", "PythonImageUri", "PYTHON_REPOSITORY", "push_python"},
 	{"test-ai-parser", "infra/ai-parser.yaml", "infra/params/test-ai-parser.json", "GoImageUri", "GO_REPOSITORY", "push_go"},
 	{"test-api-gateway", "infra/platform/api-gateway.yaml", "infra/params/test-api-gateway.json", "", "", ""},
@@ -1534,10 +1530,12 @@ func TestDeployTestImageTagsAreUniquePerRun(t *testing.T) {
 }
 
 // spectra-scenario: infrastructure-environments / Deploy a feature branch to the test environment
-// TestDeployTestUpdatesTestStacksInOrder 確認 deploy job 依序以 aws cloudformation deploy 更新 test-photo-resources、
+// spectra-scenario: infrastructure-environments / Deploy a feature branch to the test environment / Order of the test stack updates
+// TestDeployTestUpdatesTestStacksInOrder 確認 deploy job 依序以 aws cloudformation deploy 更新 test-photo-storage、test-photo-resources、
 // test-ai-parser 與 test-api-gateway：每次都傳入該 stack 的參數檔 (環境是 test)、CAPABILITY_NAMED_IAM、測試執行角色與
 // --no-fail-on-empty-changeset；除參數檔外只傳映像參數 (photo-resources 傳 Python 映像、ai-parser 傳 Go 映像，都以 digest 指定，
-// API Gateway 不傳)，而且更新發生在映像推送之後。
+// photo-storage 與 API Gateway 不傳)，而且更新發生在映像推送之後；
+// photo-storage 在四個之中最先更新 (兩個函式的 stack 會匯入它匯出的儲存桶名稱)。
 func TestDeployTestUpdatesTestStacksInOrder(t *testing.T) {
 	_, steps := loadDeployTest(t)
 	deploys := cloudFormationDeploys(steps["deploy"])
@@ -1550,7 +1548,7 @@ func TestDeployTestUpdatesTestStacksInOrder(t *testing.T) {
 		deploy := deploys[i]
 		t.Run(want.Name, func(t *testing.T) {
 			if i > 0 && deploys[i-1].Step.Index >= deploy.Step.Index {
-				t.Errorf("三個 stack 必須分在三個步驟，並依序更新 (%s 必須在 %s 之後)", want.Name, deployTestStacks[i-1].Name)
+				t.Errorf("四個 stack 必須分在四個步驟，並依序更新 (%s 必須在 %s 之後)", want.Name, deployTestStacks[i-1].Name)
 			}
 			if got, _ := flagValues(deploy.Tokens, "--stack-name"); !slices.Equal(got, []string{want.Name}) {
 				t.Errorf("第 %d 個部署的 --stack-name 必須是 %s，實際是 %q", i+1, want.Name, got)
@@ -1615,7 +1613,7 @@ func TestDeployTestUpdatesTestStacksInOrder(t *testing.T) {
 	}
 }
 
-// TestDeployTestParameterFilesMatchTemplates 確認 workflow 傳入的三個參數檔和它們的模板對得上：
+// TestDeployTestParameterFilesMatchTemplates 確認 workflow 傳入的四個參數檔和它們的模板對得上：
 // 參數檔存在、是測試環境 (Environment 是 test)、每個參數都是模板宣告過的參數；
 // 映像參數在模板宣告而且不在參數檔裡 (部署時才知道映像)；受保護的參數不在參數檔裡；
 // 模板每個沒有預設值的參數，都由參數檔、映像參數或「沿用 stack 前值」的受保護參數提供，不會因缺值讓部署失敗。
@@ -1673,7 +1671,7 @@ func TestDeployTestParameterFilesMatchTemplates(t *testing.T) {
 	}
 }
 
-// TestDeployTestKeepsProtectedValuesOut 確認 workflow 的任何地方都不提到受保護的參數 (Anthropic secret ARN、測試網頁來源與搬移期間的測試儲存桶名稱)：
+// TestDeployTestKeepsProtectedValuesOut 確認 workflow 的任何地方都不提到受保護的參數 (Anthropic secret ARN 與測試網頁來源)：
 // 它們不放進 GitHub 或 repo，部署時不傳入，由 aws cloudformation deploy 沿用 stack 既有的值。
 func TestDeployTestKeepsProtectedValuesOut(t *testing.T) {
 	workflow := loadWorkflowFile(t, deployTestFile)
@@ -1687,11 +1685,12 @@ func TestDeployTestKeepsProtectedValuesOut(t *testing.T) {
 }
 
 // spectra-scenario: infrastructure-environments / Deploy a feature branch to the test environment
+// spectra-scenario: infrastructure-environments / Deploy a feature branch to the test environment / Order of the test stack updates
 // TestDeployTestDoesNotReadTestAPIID 確認測試 API 的識別值與網址不經過 workflow：
 // 整份 workflow 沒有任何和 API ID、API Gateway 或 stack 輸出有關的文字，aws 指令只有更新 stack、讀取 stack 狀態與讀取映像 digest，
 // 讀取 stack 狀態時只查 StackStatus，步驟輸出只由 deployTestOutputSteps 列出的步驟、以唯一允許的 echo 寫法寫入 commit SHA、映像標籤與映像 digest
 // (任何其他出現 GITHUB_OUTPUT 的寫法都判定失敗)，job 輸出只有 commit SHA，沒有寫入 GITHUB_ENV；
-// 執行摘要是最後一個步驟，只寫 commit SHA、兩個映像的 digest 與三個 stack 的狀態。
+// 執行摘要是最後一個步驟，只寫 commit SHA、兩個映像的 digest 與四個 stack 的狀態 (依更新的順序列出 test-photo-storage、test-photo-resources、test-ai-parser、test-api-gateway)。
 func TestDeployTestDoesNotReadTestAPIID(t *testing.T) {
 	workflow, steps := loadDeployTest(t)
 

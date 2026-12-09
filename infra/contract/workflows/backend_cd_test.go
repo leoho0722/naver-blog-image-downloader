@@ -204,7 +204,7 @@ var iamARNAccount = regexp.MustCompile(`arn:aws:iam::([^:]*):`)
 var inputReference = regexp.MustCompile(`\binputs\.([A-Za-z0-9_]+)`)
 
 // backendProductionStacks 是 Backend CD 更新的正式 stack，只有 photo-resources 一個，它接收映像參數 (PythonImageUri)。
-// API Gateway 的 stack 由 Platform CD 更新，不在這裡。
+// photo-storage 與 API Gateway 的 stack 由 Platform CD 更新，不在這裡。
 var backendProductionStacks = []productionStack{
 	{"prod-photo-resources", "infra/photo-resources.yaml", "infra/params/prod-photo-resources.json", backendImageParameter},
 }
@@ -391,7 +391,7 @@ func TestDeployComponentWorkflowInterface(t *testing.T) {
 	}
 }
 
-// spectra-scenario: delivery-pipelines / Release the first platform version
+// spectra-scenario: delivery-pipelines / Release a platform version
 // TestDeployComponentWorkflowImageInputsAreOptional 確認三個映像輸入 (dockerfile_path、build_context、ecr_repository) 都是選填的字串，
 // 預設值是空字串 (空字串就代表沒有填)：沒有映像的發版線 (例如只更新 CloudFormation 模板的平台發版線) 可以一個都不傳，
 // 它們在 workflow 層級的 env (DOCKERFILE_PATH、BUILD_CONTEXT、IMAGE_NAME) 仍然取自這三個輸入，沒有映像時是空字串。
@@ -2576,7 +2576,7 @@ func shellBlockFails(lines []string) bool {
 	return len(findCommands(run, "fail_input")) > 0 || commandIndex(run, "exit", "1") >= 0
 }
 
-// spectra-scenario: delivery-pipelines / Release the first platform version
+// spectra-scenario: delivery-pipelines / Release a platform version
 // TestDeployComponentWorkflowRequiresAllOrNoImageInputs 確認驗證輸入的步驟要求三個映像輸入「都填或都不填」，不放過只填一部分的模糊狀態：
 //   - 以 for 迴圈把 $DOCKERFILE_PATH、$BUILD_CONTEXT、$IMAGE_NAME 中不是空字串的 (-n) 算進 IMAGE_INPUT_COUNT (從 0 開始)；
 //   - 填寫的數量不是 0 也不是 3 時 (IMAGE_INPUT_COUNT -ne 0 且 -ne 3) 以 fail_input 失敗，而且這個判斷在映像輸入的格式檢查與 stacks 的檢查之前；
@@ -2654,7 +2654,7 @@ func TestDeployComponentWorkflowRequiresAllOrNoImageInputs(t *testing.T) {
 	}
 }
 
-// spectra-scenario: delivery-pipelines / Release the first platform version
+// spectra-scenario: delivery-pipelines / Release a platform version
 // TestDeployComponentWorkflowMatchesStacksWithImage 確認驗證輸入的步驟把 stacks 接收映像的情形，和「有沒有映像」對上，兩者對不上就在建置之前失敗：
 //   - 有映像 (IMAGE_INPUT_COUNT -eq 3) 卻沒有任何 stack 接收映像 (IMAGE_STACK_COUNT -eq 0) 時失敗：建好的映像不會被部署；
 //   - 沒有映像 (IMAGE_INPUT_COUNT -eq 0) 卻有 stack 接收映像 (IMAGE_STACK_COUNT -gt 0) 時失敗：沒有映像位置可以傳給它；
@@ -2691,7 +2691,7 @@ func TestDeployComponentWorkflowMatchesStacksWithImage(t *testing.T) {
 	}
 }
 
-// spectra-scenario: delivery-pipelines / Release the first platform version
+// spectra-scenario: delivery-pipelines / Release a platform version
 // TestDeployComponentWorkflowStackTemplatePath 確認 stacks 輸入的模板欄位是白名單：只能放在 infra/ 根目錄，或 infra/platform/ (平台發版線的 infra/platform/api-gateway.yaml)，
 // 從 workflow 驗證輸入的步驟取出 STACK_PATTERN，
 // 接受 infra/x.yaml、infra/platform/x.yaml 與 infra/platform/api-gateway.yaml，
@@ -2788,7 +2788,7 @@ func backendImageStepsOf(steps []stepView) []stepView {
 	return found
 }
 
-// spectra-scenario: delivery-pipelines / Release the first platform version
+// spectra-scenario: delivery-pipelines / Release a platform version
 // TestDeployComponentWorkflowImageStepsNeedImage 確認沒有映像時不建置、不傳遞、不推送任何映像，其餘步驟照常執行：
 //   - build job 的 Build Docker image、Save image to a file、Upload image artifact，if 同時要求「沒有略過」與「有映像」(ecr_repository 不是空字串)；
 //     這三個步驟的 if 逐字等於 backendSkipStepCondition，那個逐字比對在 TestBackendCDReservesSkipForExistingTag，這裡只確認兩個條件都含有、而且沒有 ||；
