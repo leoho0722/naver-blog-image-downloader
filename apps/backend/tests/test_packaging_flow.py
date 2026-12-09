@@ -310,9 +310,10 @@ def mark_completed_without_zip(backend: Backend, package_id: str, cache_key: str
 
 
 def mark_completed_with_denied_zip_check(backend: Backend, package_id: str, cache_key: str):
-    """範例表第 7 列：打包文件是 completed 而且 ZIP 存在，但檢查 ZIP 時得到 AccessDenied（403）"""
+    """範例表第 7 列：打包文件是 completed 而且 ZIP 存在，但檢查 ZIP 時權限被拒（HeadObject 回 403）"""
     complete_package(backend, package_id, COMPLETED_PACKAGE_RESULT)
-    backend.s3.fail("head_object", package_zip_key(package_id), "AccessDenied", 403)
+    # HeadObject 的錯誤回應沒有內容，botocore 只能以狀態碼 "403" 當錯誤碼，不會是 AccessDenied
+    backend.s3.fail("head_object", package_zip_key(package_id), "403", 403)
 
 
 @dataclass(frozen=True)
