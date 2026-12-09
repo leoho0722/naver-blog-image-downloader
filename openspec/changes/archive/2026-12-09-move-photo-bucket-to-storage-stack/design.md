@@ -65,7 +65,7 @@ PR 1 到 PR 3 之間，兩個後端模板都以參數 `PhotoBucketName` 取得 b
 - `infra/ai-parser.yaml`（PR 1）新增參數 `PhotoBucketName`：型別 String、沒有預設值、`AllowedPattern` 只接受 3 到 63 個字元的 bucket 名稱（不接受空字串），原本三處 `Fn::ImportValue` 改用這個參數。
 - `infra/photo-resources.yaml`（PR 2）的既有參數 `PhotoBucketName` 拿掉預設值並改成不接受空字串，函式的 `S3_BUCKET_NAME` 與 `PythonPolicy` 的 S3 資源改用 `arn:${AWS::Partition}:s3:::${PhotoBucketName}`（值與原本的 `${PhotoBucket.Arn}` 相同）。
 - 正式值寫進參數檔：`infra/params/prod-ai-parser.json` 新增 `PhotoBucketName: naver-blog-download-jobs`（`prod-photo-resources.json` 本來就有）。測試的 bucket 名稱由 CloudFormation 產生，依 `infra/README.md`「不放進 GitHub 的值」的規則不寫進參數檔：演練時本機部署給定一次，之後 Deploy Test 省略這個參數，`aws cloudformation deploy` 沿用 stack 上的值。
-- 因此 PR 1 把 `PhotoBucketName` 加進 `infra/contract/workflows` 的 `deployTestProtectedParameters`（測試參數檔與 Deploy Test 都不能出現它），PR 3 兩個模板都移除這個參數時一併從清單移除。
+- 因此 PR 1 把 `PhotoBucketName` 加進 `infra/contract/workflows` 的 `deployTestProtectedParameters`（測試參數檔與 Deploy Test 都不能出現它），PR 3 兩個模板都移除這個參數時原本計畫一併從清單移除；實作時因 Deploy Test 改為更新 `test-photo-storage`，它的測試 bucket 名稱仍是受保護值，依 PR #88 的審查保留在清單中。
 - 不接受空字串的理由：測試 stack 原本的值是空字串，萬一沒有先在本機給定就被 Deploy Test 部署，參數檢查會直接失敗，而不是部署出 `S3_BUCKET_NAME` 為空的函式。
 - PR 3 把這兩個參數連同 `prod-ai-parser.json`、`prod-photo-resources.json` 裡的 `PhotoBucketName` 一起移除。
 
