@@ -3,9 +3,9 @@
 import time
 import uuid
 
-from botocore.exceptions import ClientError
-
 from data_models import JobStatus
+from storage import keys
+from storage.s3 import ConditionalWriteConflict
 
 from .base import BaseStore
 
@@ -29,9 +29,16 @@ def is_ai_job_expired(job: dict, now: int | None = None) -> bool:
 class JobStore(BaseStore):
     """S3 任務狀態管理（建立/查詢/更新 job）"""
 
-    @property
-    def _file_suffix(self) -> str:
-        return "results"
+    def _build_key(self, key_id: str) -> str:
+        """建構任務結果文件的 S3 key
+
+        Args:
+            key_id (str): 任務 ID
+
+        Returns:
+            str: S3 object key
+        """
+        return keys.job_result_key(key_id)
 
     def create_job(self, blog_url: str) -> str:
         """建立新任務，將初始狀態寫入 S3
@@ -111,9 +118,7 @@ class JobStore(BaseStore):
             try:
                 self.update_job_if_match(job_id, expired_job, current_etag)
                 return expired_job
-            except ClientError as error:
-                if not self._is_conditional_write_conflict(error):
-                    raise
+            except ConditionalWriteConflict:
                 current_job, current_etag = self.get_job_with_etag(job_id)
                 if current_job is None:
                     return None
@@ -144,10 +149,3 @@ class JobStore(BaseStore):
             "elapsed_time": float(max(0, now - created_at)),
         }
         return expired_job
-
-    @staticmethod
-    def _is_conditional_write_conflict(error: ClientError) -> bool:
-        response = error.response
-        code = response.get("Error", {}).get("Code")
-        status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        return code in {"PreconditionFailed", "ConditionalRequestConflict", "412", "409"} or status in {409, 412}

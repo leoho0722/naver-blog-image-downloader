@@ -1,48 +1,24 @@
-"""S3 儲存基礎類別，定義共用常數與 CRUD 抽象介面"""
+"""S3 儲存基礎類別，定義共用 CRUD 抽象介面（實際的 S3 讀寫都交給 storage.s3）"""
 
-import json
-import os
 from abc import ABC, abstractmethod
 
-import boto3
-from botocore.exceptions import ClientError
-
-BUCKET_NAME = os.environ.get("S3_BUCKET_NAME", "naver-blog-download-jobs")
-PREFIX = "jobs/"
+from storage import s3
 
 
 class BaseStore(ABC):
     """S3 儲存基礎類別，提供共用的 S3 CRUD 操作"""
 
-    def __init__(self):
-        """初始化 S3 client 與儲存設定（bucket 名稱、key 前綴）"""
-        self._s3 = boto3.client("s3")
-        self._bucket = BUCKET_NAME
-        self._prefix = PREFIX
-
-    @property
     @abstractmethod
-    def _file_suffix(self) -> str:
-        """子類別定義 S3 key 的檔案後綴（如 results、logs）
-
-        Returns:
-            str: 檔案後綴名稱
-        """
-        ...
-
     def _build_key(self, key_id: str) -> str:
-        """建構 S3 object key
-
-        預設格式：{prefix}{key_id}/{key_id}_{file_suffix}.json
-        子類別可覆寫以自訂 key 格式。
+        """建構 S3 object key，由子類別透過 storage.keys 決定存放位置
 
         Args:
-            key_id (str): 識別碼（如任務 ID、版號等）
+            key_id (str): 識別碼（如任務 ID、打包任務 ID 等）
 
         Returns:
             str: S3 object key
         """
-        return f"{self._prefix}{key_id}/{key_id}_{self._file_suffix}.json"
+        ...
 
     def _put_json(self, key_id: str, data: dict):
         """寫入 JSON 資料到 S3
@@ -51,12 +27,7 @@ class BaseStore(ABC):
             key_id (str): 識別碼，用於建構 S3 key
             data (dict): 要寫入的 JSON 資料
         """
-        self._s3.put_object(
-            Bucket=self._bucket,
-            Key=self._build_key(key_id),
-            Body=json.dumps(data, ensure_ascii=False),
-            ContentType="application/json",
-        )
+        s3.write_json(self._build_key(key_id), data)
 
     def _get_json(self, key_id: str) -> dict | None:
         """從 S3 讀取 JSON 資料
@@ -67,31 +38,12 @@ class BaseStore(ABC):
         Returns:
             解析後的 JSON dict，若 key 不存在則回傳 None
         """
-        data, _ = self._get_json_with_etag(key_id)
-        return data
+        return s3.read_json(self._build_key(key_id))
 
     def _get_json_with_etag(self, key_id: str) -> tuple[dict | None, str | None]:
         """讀取 JSON 與目前 ETag，供條件更新使用"""
-        try:
-            resp = self._s3.get_object(
-                Bucket=self._bucket,
-                Key=self._build_key(key_id),
-            )
-            data = json.loads(resp["Body"].read().decode("utf-8"))
-            return data, resp.get("ETag")
-        except ClientError as e:
-            if e.response["Error"]["Code"] == "NoSuchKey":
-                return None, None
-            raise
+        return s3.read_json_with_etag(self._build_key(key_id))
 
     def _put_json_if_match(self, key_id: str, data: dict, etag: str):
-        """僅在物件 ETag 未變時更新 JSON"""
-        if not etag:
-            raise ValueError("S3 條件更新缺少 ETag")
-        self._s3.put_object(
-            Bucket=self._bucket,
-            Key=self._build_key(key_id),
-            Body=json.dumps(data, ensure_ascii=False),
-            ContentType="application/json",
-            IfMatch=etag,
-        )
+        """僅在物件 ETag 未變時更新 JSON，ETag 已被別人更新時拋出 storage.s3.ConditionalWriteConflict"""
+        s3.write_json_if_match(self._build_key(key_id), data, etag)

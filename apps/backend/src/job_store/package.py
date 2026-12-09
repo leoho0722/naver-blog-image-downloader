@@ -3,9 +3,8 @@
 import time
 import uuid
 
-from botocore.exceptions import ClientError
-
 from data_models import PackageStatus
+from storage import keys, s3
 
 from .base import BaseStore
 
@@ -13,17 +12,10 @@ from .base import BaseStore
 class PackageStore(BaseStore):
     """S3 打包任務管理（建立/查詢/更新 package + pre-signed URL 產生）"""
 
-    _PACKAGES_PREFIX = "packages/"
-
-    @property
-    def _file_suffix(self) -> str:
-        return "results"
-
     def _build_key(self, key_id: str) -> str:
         """建構打包任務 metadata 的 S3 key
 
         格式：packages/{package_id}/{package_id}_results.json
-        覆寫父類別預設格式，使用獨立的 packages/ 前綴。
 
         Args:
             key_id (str): 打包任務 ID
@@ -31,33 +23,7 @@ class PackageStore(BaseStore):
         Returns:
             str: S3 object key
         """
-        return f"{self._PACKAGES_PREFIX}{key_id}/{key_id}_{self._file_suffix}.json"
-
-    def _zip_key(self, package_id: str) -> str:
-        """建構 ZIP 檔案的 S3 key
-
-        格式：packages/{package_id}/images.zip
-
-        Args:
-            package_id (str): 打包任務 ID
-
-        Returns:
-            str: ZIP 檔案的 S3 object key
-        """
-        return f"{self._PACKAGES_PREFIX}{package_id}/images.zip"
-
-    def _cache_index_key(self, cache_key: str) -> str:
-        """建構快取索引的 S3 key
-
-        格式：packages/cache/{cache_key}.json
-
-        Args:
-            cache_key (str): 快取鍵
-
-        Returns:
-            str: S3 object key
-        """
-        return f"{self._PACKAGES_PREFIX}cache/{cache_key}.json"
+        return keys.package_result_key(key_id)
 
     def create_package(self, job_id: str, indices: list[int] | None, cache_key: str) -> str:
         """建立新打包任務，將初始狀態與快取索引寫入 S3
@@ -83,14 +49,7 @@ class PackageStore(BaseStore):
         self._put_json(package_id, package_data)
 
         # 寫入快取索引，供 find_by_cache_key 直接查詢
-        import json
-
-        self._s3.put_object(
-            Bucket=self._bucket,
-            Key=self._cache_index_key(cache_key),
-            Body=json.dumps({"package_id": package_id}),
-            ContentType="application/json",
-        )
+        s3.write_json(keys.cache_index_key(cache_key), {"package_id": package_id})
 
         return package_id
 
@@ -132,11 +91,7 @@ class PackageStore(BaseStore):
         Returns:
             str: S3 pre-signed URL
         """
-        return self._s3.generate_presigned_url(
-            "get_object",
-            Params={"Bucket": self._bucket, "Key": self._zip_key(package_id)},
-            ExpiresIn=expires_in,
-        )
+        return s3.generate_presigned_get_url(keys.package_zip_key(package_id), expires_in)
 
     def zip_exists(self, package_id: str) -> bool:
         """檢查 ZIP 檔案是否存在於 S3
@@ -149,11 +104,7 @@ class PackageStore(BaseStore):
         Returns:
             bool: ZIP 檔案存在回傳 True，否則 False
         """
-        try:
-            self._s3.head_object(Bucket=self._bucket, Key=self._zip_key(package_id))
-            return True
-        except ClientError:
-            return False
+        return s3.object_exists_lenient(keys.package_zip_key(package_id))
 
     def find_by_cache_key(self, cache_key: str) -> dict | None:
         """依 cache key 查詢已完成的打包任務
@@ -170,15 +121,8 @@ class PackageStore(BaseStore):
         Returns:
             匹配的打包任務 dict，若無匹配則回傳 None
         """
-        import json
-
-        try:
-            resp = self._s3.get_object(
-                Bucket=self._bucket,
-                Key=self._cache_index_key(cache_key),
-            )
-            index = json.loads(resp["Body"].read().decode("utf-8"))
-        except ClientError:
+        index = s3.read_json_lenient(keys.cache_index_key(cache_key))
+        if index is None:
             return None
 
         package_id = index.get("package_id")
@@ -204,4 +148,4 @@ class PackageStore(BaseStore):
             package_id (str): 打包任務 ID
             file_path (str): 本地 ZIP 檔案路徑
         """
-        self._s3.upload_file(file_path, self._bucket, self._zip_key(package_id))
+        s3.upload_file(file_path, keys.package_zip_key(package_id))

@@ -1,0 +1,183 @@
+"""S3 的唯一出口：整個後端只有這個檔案會建立 S3 client、匯入 botocore，其他模組都經由這裡讀寫 S3"""
+
+import json
+import os
+
+import boto3
+from botocore.exceptions import ClientError
+
+# 存放任務與打包檔案的 S3 bucket 名稱，沒設定環境變數時使用預設的正式 bucket 名稱（載入模組時讀取一次）
+BUCKET_NAME = os.environ.get("S3_BUCKET_NAME", "naver-blog-download-jobs")
+
+# 整個後端唯一的 S3 client（載入模組時建立一次）；每個函式在呼叫時才讀取它，測試可以直接替換成假的
+_client = boto3.client("s3")
+
+# 條件寫入被判定為「物件已被別人更新」的 S3 錯誤代碼
+_CONDITIONAL_WRITE_CONFLICT_CODES = frozenset({"PreconditionFailed", "ConditionalRequestConflict", "412", "409"})
+
+# 條件寫入被判定為「物件已被別人更新」的 HTTP 狀態碼
+_CONDITIONAL_WRITE_CONFLICT_STATUSES = frozenset({409, 412})
+
+
+class ConditionalWriteConflict(Exception):
+    """帶 IfMatch 的寫入失敗，原因是物件在讀取之後已被別人更新（ETag 不符）
+
+    原本的 S3 錯誤會保留在 __cause__，呼叫端只需要接這個例外，不必認得 botocore 的錯誤。
+    """
+
+
+def _is_conditional_write_conflict(error: ClientError) -> bool:
+    """判斷 S3 錯誤是否為條件寫入衝突
+
+    Args:
+        error (ClientError): 寫入時收到的 S3 錯誤
+
+    Returns:
+        bool: 錯誤代碼或 HTTP 狀態碼屬於條件寫入衝突時回傳 True
+    """
+    response = error.response
+    code = response.get("Error", {}).get("Code")
+    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+    return code in _CONDITIONAL_WRITE_CONFLICT_CODES or status in _CONDITIONAL_WRITE_CONFLICT_STATUSES
+
+
+def read_json(key: str) -> dict | None:
+    """從 S3 讀取 JSON 資料（一般讀取）
+
+    只有 NoSuchKey 當成「不存在」回傳 None，其他 S3 錯誤與 JSON 解析錯誤都照常往外拋。
+
+    Args:
+        key (str): S3 object key
+
+    Returns:
+        解析後的 JSON dict，若 key 不存在則回傳 None
+    """
+    data, _ = read_json_with_etag(key)
+    return data
+
+
+def read_json_with_etag(key: str) -> tuple[dict | None, str | None]:
+    """從 S3 讀取 JSON 資料與目前的 ETag（一般讀取），供條件更新使用
+
+    只有 NoSuchKey 當成「不存在」回傳 (None, None)，其他 S3 錯誤與 JSON 解析錯誤都照常往外拋。
+
+    Args:
+        key (str): S3 object key
+
+    Returns:
+        tuple[dict | None, str | None]: (解析後的 JSON dict, ETag)；key 不存在時為 (None, None)
+    """
+    try:
+        resp = _client.get_object(Bucket=BUCKET_NAME, Key=key)
+        data = json.loads(resp["Body"].read().decode("utf-8"))
+        return data, resp.get("ETag")
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "NoSuchKey":
+            return None, None
+        raise
+
+
+def read_json_lenient(key: str) -> dict | None:
+    """從 S3 讀取 JSON 資料（寬鬆讀取）：任何 S3 錯誤都當成沒有，回傳 None
+
+    給快取索引使用：正式環境的角色沒有 s3:ListBucket 權限，讀取不存在的 key 時
+    S3 回的是 AccessDenied 而不是 NoSuchKey，所以不能只認 NoSuchKey。
+    只有 S3 錯誤會被吞掉，JSON 解析錯誤仍會往外拋。
+
+    Args:
+        key (str): S3 object key
+
+    Returns:
+        解析後的 JSON dict，若讀取時發生任何 S3 錯誤則回傳 None
+    """
+    try:
+        resp = _client.get_object(Bucket=BUCKET_NAME, Key=key)
+        return json.loads(resp["Body"].read().decode("utf-8"))
+    except ClientError:
+        return None
+
+
+def write_json(key: str, data: dict):
+    """把 JSON 資料寫入 S3（整份覆蓋）
+
+    Args:
+        key (str): S3 object key
+        data (dict): 要寫入的 JSON 資料
+    """
+    _client.put_object(
+        Bucket=BUCKET_NAME,
+        Key=key,
+        Body=json.dumps(data, ensure_ascii=False),
+        ContentType="application/json",
+    )
+
+
+def write_json_if_match(key: str, data: dict, etag: str):
+    """僅在物件的 ETag 與讀取時相同（沒被別人更新過）時，才寫入 JSON 資料
+
+    Args:
+        key (str): S3 object key
+        data (dict): 要寫入的 JSON 資料
+        etag (str): 讀取時取得的 ETag
+
+    Raises:
+        ValueError: 沒有提供 ETag 時
+        ConditionalWriteConflict: 物件在讀取之後已被別人更新時
+    """
+    if not etag:
+        raise ValueError("S3 條件更新缺少 ETag")
+    try:
+        _client.put_object(
+            Bucket=BUCKET_NAME,
+            Key=key,
+            Body=json.dumps(data, ensure_ascii=False),
+            ContentType="application/json",
+            IfMatch=etag,
+        )
+    except ClientError as error:
+        if _is_conditional_write_conflict(error):
+            raise ConditionalWriteConflict(f"S3 條件寫入衝突：{key}") from error
+        raise
+
+
+def upload_file(file_path: str, key: str):
+    """把本機檔案上傳到 S3
+
+    Args:
+        file_path (str): 本機檔案路徑
+        key (str): 上傳後的 S3 object key
+    """
+    _client.upload_file(file_path, BUCKET_NAME, key)
+
+
+def object_exists_lenient(key: str) -> bool:
+    """檢查 S3 物件是否存在（寬鬆檢查）：任何 S3 錯誤都當成不存在
+
+    Args:
+        key (str): S3 object key
+
+    Returns:
+        bool: 物件存在回傳 True；不存在或檢查時發生任何 S3 錯誤回傳 False
+    """
+    try:
+        _client.head_object(Bucket=BUCKET_NAME, Key=key)
+        return True
+    except ClientError:
+        return False
+
+
+def generate_presigned_get_url(key: str, expires_in: int = 3600) -> str:
+    """產生 S3 物件的預先簽名下載連結（GET）
+
+    Args:
+        key (str): S3 object key
+        expires_in (int): 連結有效秒數，預設 3600（1 小時）
+
+    Returns:
+        str: 預先簽名的下載網址
+    """
+    return _client.generate_presigned_url(
+        "get_object",
+        Params={"Bucket": BUCKET_NAME, "Key": key},
+        ExpiresIn=expires_in,
+    )

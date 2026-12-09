@@ -6,7 +6,6 @@
 
 import json
 import os
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,10 +37,11 @@ TEST_BUCKET_NAME = "naver-flow-test-bucket"
 # 否則環境若已設成預設名稱，setdefault 不會覆蓋，bucket 檢查就會悄悄失效。
 os.environ["S3_BUCKET_NAME"] = TEST_BUCKET_NAME
 
-# 後端在匯入時就會建立 S3 client；匯入期間先換成假物件，避免去讀本機的 AWS 設定
+# 後端在匯入時就會建立 S3 client（storage.s3 唯一一個）；匯入期間先換成假物件，避免去讀本機的 AWS 設定
 with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
     import app
     from routes import photos as _photos_route
+    from storage import s3 as _storage_s3
 
 # Python 與 Go 共用的任務案例檔
 SHARED_JOB_CASES_PATH = Path(__file__).parent / "fixtures" / "ai-photo-jobs.json"
@@ -100,16 +100,11 @@ def _make_extraction_result(total_images, successful_downloads, failure_download
     return DownloadResult(total_images, successful_downloads, failure_downloads, image_urls, errors, elapsed_time)
 
 
-def _route_s3_owners() -> Iterable[Any]:
-    """列出後端目前持有 S3 client 的物件：路由模組的三個 store"""
-    return (_photos_route.job_store, _photos_route.log_store, _photos_route.package_store)
-
-
 def install_backend_fakes(test_case) -> Backend:
     """一次換上全部替身，測試結束時自動還原，回傳接好替身的後端
 
     接線位置：
-    - 路由模組三個 store 的 S3 client（_s3）換成記憶體 S3
+    - storage.s3 模組唯一的 S3 client（_client）換成記憶體 S3
     - boto3.client 換成依服務回傳替身的工廠（派送 worker 時建立的 Lambda client 會拿到 Lambda 替身）
     - 路由模組的 Playwright 擷取函式換成擷取替身
     - httpx.AsyncClient 換成走替身傳輸層的用戶端
@@ -123,7 +118,7 @@ def install_backend_fakes(test_case) -> Backend:
     test_case.addCleanup(extraction.assert_all_arranged)
     images = FakeImageServer()
 
-    patchers = [mock.patch.object(owner, "_s3", s3) for owner in _route_s3_owners()]
+    patchers = [mock.patch.object(_storage_s3, "_client", s3)]
     patchers.append(mock.patch.object(boto3, "client", new=aws.client))
     patchers.append(mock.patch.object(_photos_route, "download_images_from_naver_blog", new=extraction))
     patchers.append(mock.patch.object(httpx, "AsyncClient", new=images.client_factory))
