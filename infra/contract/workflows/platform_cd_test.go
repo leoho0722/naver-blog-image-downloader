@@ -83,13 +83,16 @@ var platformCDInputNames = []string{
 	"skip_notice_paths",
 }
 
-// platformFileSamples 是平台發版線的實際檔案路徑：模板、版號檔與兩個 API Gateway 參數檔。
-// 這些檔案變更時必須觸發 Platform CI，而且都不能觸發 Python 的 Backend CI。
+// platformFileSamples 是平台發版線的實際檔案路徑，包括 API Gateway 模板、版號檔、兩個 API Gateway 參數檔，
+// 以及 photo-storage 模板與它的兩個參數檔；這些檔案變更時必須觸發 Platform CI，而且都不能觸發 Python 的 Backend CI。
 var platformFileSamples = []string{
 	platformTemplate,
 	platformVersionFile,
 	platformParameterFile,
 	platformTestParameterFile,
+	"infra/platform/photo-storage.yaml",
+	"infra/params/prod-photo-storage.json",
+	"infra/params/test-photo-storage.json",
 }
 
 // platformVersionPattern 比對三段的 semver 版號 (X.Y.Z)，和 reusable workflow 檢查版號的格式相同。
@@ -571,7 +574,7 @@ func TestPlatformCDSkipsPublishedVersion(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Release the first platform version
 // spectra-scenario: delivery-pipelines / Skip an unchanged platform version
 // TestPlatformCIReachesEveryReleasePath 確認 Platform CI 的 push 與 pull_request 都涵蓋 Platform CD 關心的每一個路徑：
-// Release Notes 與略過說明的每個路徑 (資料夾以底下的檔案判斷)，加上版號檔、API Gateway 模板與兩個參數檔。
+// Release Notes 與略過說明的每個路徑 (資料夾以底下的檔案判斷)，加上 platformFileSamples 的全部檔案 (API Gateway 模板、版號檔、兩個 API Gateway 參數檔，以及 photo-storage 的模板與兩個參數檔)。
 // Platform CD 接在 Platform CI 之後，這些檔案的變更沒有觸發 CI，就不會有 CD：
 // 版號 bump 不會部署，模板或參數檔的變更也看不到略過說明。
 // (觸發路徑必須恰好等於哪一份清單，由 TestPlatformCITriggerPaths 檢查。)
@@ -595,7 +598,8 @@ func TestPlatformCIReachesEveryReleasePath(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
-// TestPlatformChangesDoNotReachPythonReleaseLine 確認只改平台檔案 (API Gateway 模板、版號檔、兩個參數檔) 不會牽動 Python 發版線：
+// spectra-scenario: delivery-pipelines / Leave both function release lines untouched by photo storage changes
+// TestPlatformChangesDoNotReachPythonReleaseLine 確認只改平台檔案 (API Gateway 模板、版號檔、兩個參數檔，以及 photo-storage 的模板與參數檔) 不會牽動 Python 發版線：
 // Backend CI 的 push 與 pull_request 觸發路徑都不涵蓋這些檔案 (所以 Backend CI 不執行)，
 // 而 Backend CD 只接在 Backend CI 之後 (它的 workflow_run 不含 Platform CI)，所以 Backend CD 也不會執行；
 // 反過來 Platform CD 也只接在 Platform CI 之後，不會被 Backend CI 或 Backend Go CI 觸發。

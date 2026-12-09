@@ -4,7 +4,9 @@
 // 檢查的寫法是解析後的結構斷言 (刪除政策分類、條件與輸出、export 名稱、權限邊界、公開入口等)，
 // 不比對原始文字排版，也不連線 AWS。
 //
-// API Gateway 模板 (infra/platform/api-gateway.yaml) 的檢查在 infra/contract/platform，由 Platform CI 執行。
+// 儲存桶原本也在這份模板，現在已搬到照片儲存模板 (infra/platform/photo-storage.yaml)；
+// 這個套件只確認這份模板沒有儲存桶，並確認函式與政策的儲存桶名稱來自參數 PhotoBucketName。
+// API Gateway 模板 (infra/platform/api-gateway.yaml) 與照片儲存模板的檢查在 infra/contract/platform，由 Platform CI 執行。
 // 載入模板與參數檔、化簡屬性、公開入口偵測、刪除政策分類表與帳號 ID 偵測等不依賴 testing 的檢查邏輯，
 // 和 infra/contract/platform 共用根套件 infra/contract 的同一份程式 (刪除政策分類表連 infra/contract/aiparser 也共用)，
 // 這個套件的 helpers_test.go 只留接 testing.T 的薄包裝與這份模板專用的輔助函式 (例如 IAM 政策 statement 的整理)。

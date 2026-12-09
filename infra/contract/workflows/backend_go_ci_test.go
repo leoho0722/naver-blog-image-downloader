@@ -75,11 +75,14 @@ var backendGoCIExpectedPaths = []string{
 }
 
 // backendGoCIExcludedSamples 是實際的檔案路徑，變更時不能觸發 Backend Go CI：Python 後端，以及其他 infra/ 的模板與參數檔。
+// 包括 photo-storage 的模板與正式參數檔（bucket 搬移後 Go 的介面檢查放在 aiparser 測試，Backend Go CI 不監聽 photo-storage）。
 var backendGoCIExcludedSamples = []string{
 	"apps/backend/src/app.py",
 	"infra/account-bootstrap.yaml",
 	"infra/params/test-photo-resources.json",
 	"infra/params/prod-api-gateway.json",
+	"infra/platform/photo-storage.yaml",
+	"infra/params/prod-photo-storage.json",
 }
 
 // backendGoCIReadOnly 是只有讀取權限的設定，workflow 層級與 aiparser job 的 permissions 都只能是這一組。

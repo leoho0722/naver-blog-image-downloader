@@ -1171,7 +1171,7 @@ func TestAPIGatewayOutputsAreNotExported(t *testing.T) {
 //
 // TestAPIGatewayDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合根套件的分類表 (見 contract.CheckDeletionPolicies)：
 // API 與 stage 是 RetainExceptOnCreate 加上 UpdateReplacePolicy 的 Retain，路由、整合與呼叫權限是預設的刪除行為。
-// 分類表本身的檢查 (TestDeletionClassificationTable) 三份模板共用，只在根套件做一次。
+// 分類表本身的檢查 (TestDeletionClassificationTable) 四份模板共用，只在根套件做一次。
 func TestAPIGatewayDeletionPolicyClassification(t *testing.T) {
 	requireDeletionPolicyClassification(t, loadAPIGateway(t, apiGatewayStackTest, nil).Template)
 }

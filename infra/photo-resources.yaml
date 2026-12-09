@@ -1,12 +1,13 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、執行角色、兩個受管政策、S3 儲存桶、日誌群組)，以參數 Environment 區分環境。
+Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、執行角色、兩個受管政策、日誌群組)，以參數 Environment 區分環境。
 
 # 這份模板由測試 (test) 與正式 (prod) 兩個環境共用，兩個環境的差異只來自三個地方：
 #   1. 參數檔 infra/params/<環境>-photo-resources.json：環境識別、正式資源名稱。
-#   2. Mappings 的 EnvironmentSettings：以 Environment 為鍵的固定值 (描述、日誌保留天數、版本控制、DEBUG_MODE)。
+#   2. Mappings 的 EnvironmentSettings：以 Environment 為鍵的固定值 (描述、日誌保留天數、DEBUG_MODE)。
 #   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
 # 記憶體、逾時與圖片主機清單等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Backend CD 部署。
-# Go AI 解析器的資源不放在這份模板 (見 infra/ai-parser.yaml)，這裡只放 Python 與共用的儲存資源。
+# Go AI 解析器的資源不放在這份模板 (見 infra/ai-parser.yaml)，這裡只放 Python 函式與它的角色、政策與日誌群組。
+# 共用的 S3 儲存桶已搬到 infra/platform/photo-storage.yaml (由平台發版線管理)，這份模板只使用它的名稱。
 
 Parameters:
   # 環境名稱，只接受 test 與 prod。沒有預設值，每次部署都必須明確傳入 (由參數檔提供)。
@@ -70,22 +71,17 @@ Parameters:
     AllowedPattern: '^/([A-Za-z0-9+=,.@_-]+/)*$'
     ConstraintDescription: 路徑必須以 "/" 開頭與結尾，例如 / 或 /service-role/。
 
+  # 共用照片儲存桶的名稱。儲存桶由 photo-storage stack (infra/platform/photo-storage.yaml) 管理，
+  # 搬移期間暫時由這裡以參數取得，之後會改回匯入 <環境>-PhotoBucketName。
+  # 正式環境的值寫在參數檔 infra/params/prod-photo-resources.json。
+  # 測試環境的值是 CloudFormation 自動產生的名稱，只存在 stack 上：只需在本機部署時給定一次，之後的部署省略，
+  # 由 aws cloudformation deploy 沿用 stack 上既有的值。
+  # 這個參數沒有預設值，也不接受空字串，避免沒給值時部署出 S3_BUCKET_NAME 為空的 Python 函式。
   PhotoBucketName:
     Type: String
-    Default: ""
-    Description: S3 儲存桶名稱；留空時由 CloudFormation 以 stack 名稱自動產生，重建 stack 時不會撞到保留下來的舊儲存桶。
-    AllowedPattern: '^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$'
-    ConstraintDescription: 儲存桶名稱必須是 3 到 63 個小寫英數字、句點或連字號，或留空。
-
-  # 測試環境的網頁來源：只在本機第一次建立 stack 時給定，之後的部署不傳入，由 aws cloudformation deploy 沿用 stack 既有的值。
-  # 不寫進參數檔也不放進 GitHub。正式環境不給值 (保持空字串)，儲存桶就不設 CORS。
-  WebOrigin:
-    Type: String
-    Default: ""
-    NoEcho: true
-    Description: 測試用網頁預覽的來源 (不含路徑與結尾斜線)；留空時儲存桶不設 CORS。
-    AllowedPattern: '^$|^(https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?|http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?)$'
-    ConstraintDescription: 請填入 HTTPS 網站來源，或 localhost、本機迴路位址 (loopback) 的 HTTP 網站來源，且不可包含路徑，或留空。
+    Description: 共用照片儲存桶的名稱 (由 photo-storage stack 管理)，Python 函式的 S3_BUCKET_NAME 與 S3 權限都使用它。
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    ConstraintDescription: 儲存桶名稱必須是 3 到 63 個小寫英數字、句點或連字號。
 
 # 以 Environment 為鍵的固定值：兩個環境不同時才放在這裡，改這些值就是改模板。
 Mappings:
@@ -98,15 +94,12 @@ Mappings:
       DebugMode: ""
       # 日誌群組保留天數。
       LogRetentionInDays: "14"
-      # 儲存桶的版本控制狀態。測試環境不需要保留舊版本；用 Suspended 表示「不保留」。
-      BucketVersioning: Suspended
     prod:
       # 正式函式的描述是空字串 (Lambda 主控台建立時沒有填)。
       FunctionDescription: ""
       # 正式函式的 DEBUG_MODE 開啟，只控制 debug 訊息是否印到 CloudWatch log。
       DebugMode: "true"
       LogRetentionInDays: "7"
-      BucketVersioning: Enabled
 
 # 條件一律以「功能」命名。條件只在這個區段由 Environment 或參數推得一次，資源與輸出只引用條件名稱，
 # 不直接比對環境名稱；日後新增環境或調整差異時，只需要改這個區段。
@@ -116,16 +109,13 @@ Conditions:
   UsePermissionsBoundary: !Equals [!Ref Environment, test]
   # 正式環境的日誌政策含整個區域的 logs:CreateLogGroup (Lambda 主控台產生的內容)；測試環境的日誌群組由模板建立，不需要。
   AllowLogGroupCreation: !Equals [!Ref Environment, prod]
-  # 測試環境的 packages/ 也在 1 天後到期；正式環境的生命週期只有 jobs/ 一條規則。
-  ExpireTemporaryPackages: !Equals [!Ref Environment, test]
-  # 測試環境清除中斷的分段上傳 (儲存桶生命週期與 s3:AbortMultipartUpload 權限)；正式環境沒有。
+  # 測試環境清除中斷的分段上傳 (s3:AbortMultipartUpload 權限)；正式環境沒有。
+  # 儲存桶的生命週期規則在 photo-storage 模板，那裡有一個同名條件，兩份模板各自推得一次。
   CleanUpIncompleteUploads: !Equals [!Ref Environment, test]
   # 測試環境允許對整個儲存桶做 s3:ListBucket (確認物件是否存在)；正式環境沒有任何 s3:ListBucket 權限。
   AllowBucketObjectCheck: !Equals [!Ref Environment, test]
 
   # --- 由參數推得 ---
-  # 有給網頁來源時，儲存桶才設定 CORS。
-  HasWebOrigin: !Not [!Equals [!Ref WebOrigin, ""]]
   # Mappings 的 DebugMode 不是空字串時，Python 函式才設定 DEBUG_MODE。
   HasDebugMode: !Not [!Equals [!FindInMap [EnvironmentSettings, !Ref Environment, DebugMode], ""]]
   # 參數檔有給名稱就用該名稱 (正式)；沒給就用 stack 名稱衍生 (測試)。
@@ -133,10 +123,9 @@ Conditions:
   HasPythonRoleName: !Not [!Equals [!Ref PythonRoleName, ""]]
   HasPythonPolicyName: !Not [!Equals [!Ref PythonPolicyName, ""]]
   HasPythonBasicExecutionPolicyName: !Not [!Equals [!Ref PythonBasicExecutionPolicyName, ""]]
-  HasPhotoBucketName: !Not [!Equals [!Ref PhotoBucketName, ""]]
 
 # 資源的刪除政策依性質分類 (infra/contract/shared 的一致性測試會檢查這張分類表)：
-#   - 持有資料或對外識別的資源 (S3 儲存桶、Lambda 函式、IAM 角色與受管政策、日誌群組)：
+#   - 持有資料或對外識別的資源 (Lambda 函式、IAM 角色與受管政策、日誌群組)：
 #     DeletionPolicy 用 RetainExceptOnCreate、UpdateReplacePolicy 用 Retain。
 #     已存在的資源在 stack 被刪除或資源被取代時都會保留；只有「建立這個資源的那一次操作失敗並回滾」時才會被刪除，
 #     所以建立失敗不會留下殘骸，下一次部署可以重新建立。
@@ -154,69 +143,6 @@ Resources:
         - !Sub "/aws/lambda/${PythonFunctionName}"
         - !Sub "/aws/lambda/${AWS::StackName}-python-photo-parser"
       RetentionInDays: !FindInMap [EnvironmentSettings, !Ref Environment, LogRetentionInDays]
-
-  # S3 儲存桶：存放 AI 與一般任務的暫存檔 (jobs/) 與打包的 ZIP (packages/)。
-  PhotoBucket:
-    Type: AWS::S3::Bucket
-    DeletionPolicy: RetainExceptOnCreate
-    UpdateReplacePolicy: Retain
-    Properties:
-      # 正式環境用參數檔的名稱；測試環境不指定，由 CloudFormation 以 stack 名稱自動產生。
-      BucketName: !If
-        - HasPhotoBucketName
-        - !Ref PhotoBucketName
-        - !Ref AWS::NoValue
-      BucketEncryption:
-        ServerSideEncryptionConfiguration:
-          - BucketKeyEnabled: false
-            ServerSideEncryptionByDefault:
-              SSEAlgorithm: AES256
-            # 禁止以客戶自備金鑰 (SSE-C) 加密的上傳，正式儲存桶現況如此。
-            BlockedEncryptionTypes:
-              EncryptionType:
-                - SSE-C
-      # 只有給了網頁來源 (測試環境) 才設定 CORS，讓瀏覽器能直接讀取儲存桶的物件。
-      CorsConfiguration: !If
-        - HasWebOrigin
-        - CorsRules:
-            - AllowedOrigins:
-                - !Ref WebOrigin
-              AllowedMethods:
-                - GET
-                - HEAD
-              MaxAge: 300
-        - !Ref AWS::NoValue
-      LifecycleConfiguration:
-        # 正式儲存桶現況為「所有儲存類別都不轉換小於 128 KB 的物件」，兩個環境照寫，避免 AWS 預設值日後改變。
-        TransitionDefaultMinimumObjectSize: all_storage_classes_128K
-        Rules:
-          - Id: expire-jobs
-            Status: Enabled
-            Prefix: jobs/
-            ExpirationInDays: 1
-            AbortIncompleteMultipartUpload: !If
-              - CleanUpIncompleteUploads
-              - DaysAfterInitiation: 1
-              - !Ref AWS::NoValue
-          - !If
-            - ExpireTemporaryPackages
-            - Id: expire-packages
-              Status: Enabled
-              Prefix: packages/
-              ExpirationInDays: 1
-              AbortIncompleteMultipartUpload:
-                DaysAfterInitiation: 1
-            - !Ref AWS::NoValue
-      OwnershipControls:
-        Rules:
-          - ObjectOwnership: BucketOwnerEnforced
-      PublicAccessBlockConfiguration:
-        BlockPublicAcls: true
-        BlockPublicPolicy: true
-        IgnorePublicAcls: true
-        RestrictPublicBuckets: true
-      VersioningConfiguration:
-        Status: !FindInMap [EnvironmentSettings, !Ref Environment, BucketVersioning]
 
   # 寫入日誌用的受管政策。正式環境是 Lambda 主控台產生的 AWSLambdaBasicExecutionRole-...，路徑 /service-role/。
   PythonBasicExecutionPolicy:
@@ -282,7 +208,7 @@ Resources:
             Action:
               - s3:PutObject
               - s3:GetObject
-            Resource: !Sub "${PhotoBucket.Arn}/jobs/*"
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${PhotoBucketName}/jobs/*"
           # 打包下載的 ZIP。
           - Sid: S3PackageStorage
             Effect: Allow
@@ -290,14 +216,14 @@ Resources:
               - s3:PutObject
               - s3:GetObject
               - s3:HeadObject
-            Resource: !Sub "${PhotoBucket.Arn}/packages/*"
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${PhotoBucketName}/packages/*"
           # 測試環境：中斷的分段上傳要能清除。
           - !If
             - CleanUpIncompleteUploads
             - Sid: S3PackageUploadAbort
               Effect: Allow
               Action: s3:AbortMultipartUpload
-              Resource: !Sub "${PhotoBucket.Arn}/packages/*"
+              Resource: !Sub "arn:${AWS::Partition}:s3:::${PhotoBucketName}/packages/*"
             - !Ref AWS::NoValue
           # 測試環境：確認物件是否存在需要對整個儲存桶的列舉權限。
           - !If
@@ -305,7 +231,7 @@ Resources:
             - Sid: S3BucketObjectCheck
               Effect: Allow
               Action: s3:ListBucket
-              Resource: !GetAtt PhotoBucket.Arn
+              Resource: !Sub "arn:${AWS::Partition}:s3:::${PhotoBucketName}"
             - !Ref AWS::NoValue
           # 自呼叫 (以非同步方式呼叫自己跑背景工作)：同時涵蓋不帶版本的函式 ARN 與任何帶版本或別名 (alias) 的 ARN (:*)，
           # 日後改用 alias 或版本 ARN 時自呼叫才不會被拒絕。
@@ -368,7 +294,7 @@ Resources:
       Description: !FindInMap [EnvironmentSettings, !Ref Environment, FunctionDescription]
       Environment:
         Variables:
-          S3_BUCKET_NAME: !Ref PhotoBucket
+          S3_BUCKET_NAME: !Ref PhotoBucketName
           DEBUG_MODE: !If
             - HasDebugMode
             - !FindInMap [EnvironmentSettings, !Ref Environment, DebugMode]
@@ -384,15 +310,9 @@ Resources:
       Role: !GetAtt PythonRole.Arn
       Timeout: 120
 
-# 其他 stack 一律以 Fn::ImportValue 取得這兩個值，不自己重新推導。export 一旦被匯入就不能改名或移除，
+# 其他 stack 一律以 Fn::ImportValue 取得這個值，不自己重新推導。export 一旦被匯入就不能改名或移除，
 # 名稱由 infra/contract/shared 的一致性測試固定。
 Outputs:
-  PhotoBucketName:
-    Description: 儲存桶名稱，給同一環境的 AI 解析器 stack 匯入。
-    Value: !Ref PhotoBucket
-    Export:
-      Name: !Sub "${Environment}-PhotoBucketName"
-
   PythonFunctionArn:
     Description: Python 函式的 ARN，給同一環境的 API Gateway stack 匯入。
     Value: !GetAtt PythonFunction.Arn
