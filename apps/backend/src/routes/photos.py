@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import json
 import os
 import re
 import tempfile
@@ -10,7 +9,6 @@ import zipfile
 from collections.abc import Collection
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
-import boto3
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
@@ -19,6 +17,7 @@ from data_models import DownloadResult, JobStatus, PackageStatus, PhotoAction
 from job_store import JobStore, LogStore, PackageStore
 from response_builder import build_response
 from router import route
+from workers import invoke_async, worker
 
 job_store = JobStore()
 log_store = LogStore()
@@ -273,18 +272,7 @@ def _handle_submit(body, context):
     helper.debug_print(f"已建立任務: {job_id}，準備非同步呼叫 worker")
 
     # 非同步呼叫自身處理
-    boto3.client("lambda").invoke(
-        FunctionName=context.invoked_function_arn,
-        InvocationType="Event",
-        Payload=json.dumps(
-            {
-                "_async_worker": True,
-                "_worker_type": "photos",
-                "job_id": job_id,
-                "blog_url": blog_url,
-            }
-        ),
-    )
+    invoke_async(context, "photos", {"job_id": job_id, "blog_url": blog_url})
 
     response = build_response(202, {"job_id": job_id, "status": JobStatus.PROCESSING})
     helper.debug_print(f"Response: {response}")
@@ -501,19 +489,7 @@ def _handle_package(body, context):
     package_id = package_store.create_package(job_id, indices, cache_key)
     helper.debug_print(f"已建立打包任務: {package_id}，準備非同步呼叫 worker")
 
-    boto3.client("lambda").invoke(
-        FunctionName=context.invoked_function_arn,
-        InvocationType="Event",
-        Payload=json.dumps(
-            {
-                "_async_worker": True,
-                "_worker_type": "package",
-                "package_id": package_id,
-                "job_id": job_id,
-                "indices": indices,
-            }
-        ),
-    )
+    invoke_async(context, "package", {"package_id": package_id, "job_id": job_id, "indices": indices})
 
     return build_response(202, {"package_id": package_id, "status": PackageStatus.PROCESSING})
 
@@ -802,6 +778,7 @@ async def _download_one(client, url: str, filepath: str, filename: str, ai_image
     return filename, filepath
 
 
+@worker("package")
 def handle_package_worker(event, *, ai_image_hosts=None, client_factory=None):
     """背景 worker：下載圖片、打包為 ZIP、上傳至 S3
 
@@ -915,6 +892,7 @@ def handle_package_worker(event, *, ai_image_hosts=None, client_factory=None):
         log_store.save_logs(package_id, helper.get_logs())
 
 
+@worker("photos")
 def handle_async_worker(event):
     """背景 worker：執行 Playwright 爬取圖片，結果與 log 寫入 S3
 
