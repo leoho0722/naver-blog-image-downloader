@@ -57,9 +57,15 @@ const (
 // deployTestJobs 是測試環境部署 workflow 依序擁有的兩個 job，不多也不少。
 var deployTestJobs = []string{"build", "deploy"}
 
-// deployTestProtectedParameters 是受保護的參數 (Anthropic secret ARN 與測試網頁來源)：
-// 只在本機首次建立 stack 時給定，之後由 aws cloudformation deploy 沿用前值，所以 workflow 與參數檔都不能出現。
-var deployTestProtectedParameters = []string{"AnthropicSecretArn", "WebOrigin"}
+// deployTestProtectedParameters 是受保護的參數，各自的理由如下：
+//   - AnthropicSecretArn：Anthropic secret 的 ARN，含帳號 ID。
+//   - WebOrigin：測試網頁的來源網址。
+//   - PhotoBucketName：搬移期間 test-ai-parser 使用的儲存桶名稱；測試儲存桶的名稱由 CloudFormation 產生、只存在 stack，不寫進 repo。
+//     test-photo-resources 的模板也有同名參數 (預設是空字串，測試環境由 CloudFormation 自動產生名稱)，同樣不能寫進參數檔。
+//     搬移完成 (第 3 個 PR) 後 ai-parser 與 photo-resources 兩份模板都改回匯入 export，到時要把它從這份清單移除。
+//
+// 它們都只在本機首次建立 stack 時給定，之後由 aws cloudformation deploy 沿用前值，所以 workflow 與參數檔都不能出現。
+var deployTestProtectedParameters = []string{"AnthropicSecretArn", "WebOrigin", "PhotoBucketName"}
 
 // deployTestAPIIDFragments 是代表「讀取或洩漏測試 API 識別值或網址」的文字片段 (比對時一律轉成小寫)，
 // 整份 workflow 的任何純量文字都不能含有它們。
@@ -1667,7 +1673,7 @@ func TestDeployTestParameterFilesMatchTemplates(t *testing.T) {
 	}
 }
 
-// TestDeployTestKeepsProtectedValuesOut 確認 workflow 的任何地方都不提到受保護的參數 (Anthropic secret ARN 與測試網頁來源)：
+// TestDeployTestKeepsProtectedValuesOut 確認 workflow 的任何地方都不提到受保護的參數 (Anthropic secret ARN、測試網頁來源與搬移期間的測試儲存桶名稱)：
 // 它們不放進 GitHub 或 repo，部署時不傳入，由 aws cloudformation deploy 沿用 stack 既有的值。
 func TestDeployTestKeepsProtectedValuesOut(t *testing.T) {
 	workflow := loadWorkflowFile(t, deployTestFile)
