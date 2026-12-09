@@ -5,6 +5,7 @@
 """
 
 import json
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,12 +26,22 @@ from flow_fakes import (
     lambda_context,
 )
 
+from data_models import DownloadResult
+
+# 流程測試用的 bucket 名稱，刻意不同於正式的預設名稱，這樣才分得出後端有沒有照環境變數去讀
+TEST_BUCKET_NAME = "naver-flow-test-bucket"
+
+# 後端在匯入時就會讀取 S3_BUCKET_NAME，所以這行必須放在匯入後端之前，之後才設定就來不及了。
+# 不能沿用預設名稱，因為預設名稱就是正式 bucket 的名稱。後端搬移時若讀錯變數名，
+# 或直接寫死預設值，用預設名稱測試仍會通過，bucket 檢查就抓不到這個錯誤。
+# 這裡直接指定，即使開發者的環境已設定變數也會換成測試名稱；不用 setdefault，
+# 否則環境若已設成預設名稱，setdefault 不會覆蓋，bucket 檢查就會悄悄失效。
+os.environ["S3_BUCKET_NAME"] = TEST_BUCKET_NAME
+
 # 後端在匯入時就會建立 S3 client；匯入期間先換成假物件，避免去讀本機的 AWS 設定
 with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
     import app
     from routes import photos as _photos_route
-
-from data_models import DownloadResult
 
 # Python 與 Go 共用的任務案例檔
 SHARED_JOB_CASES_PATH = Path(__file__).parent / "fixtures" / "ai-photo-jobs.json"
