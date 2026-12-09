@@ -2,8 +2,11 @@
 
 import json
 
+import extraction.naver  # noqa: F401 — 匯入擷取模組，觸發 @worker("photos") 的註冊
 import helper
+import packager.worker  # noqa: F401 — 匯入打包 worker 模組，觸發 @worker("package") 的註冊
 import routes  # noqa: F401 — 匯入路由模組，觸發 @route 裝飾器註冊
+import workers
 from response_builder import build_cors_preflight, build_response
 from router import dispatch, extract_route_info
 
@@ -43,7 +46,8 @@ def lambda_handler(event, context):
     """Lambda 入口點：根據 HTTP path 路由至對應 handler
 
     路由優先順序：
-    1. 非同步 worker 模式（_async_worker 標記）
+    1. 非同步 worker 模式（_async_worker 標記）：交給 workers.dispatch 依 _worker_type 分派，
+       沒帶時當成 photos，不認得的類型忽略
     2. Path-based routing（API Gateway v2 rawPath）
 
     Args:
@@ -52,17 +56,9 @@ def lambda_handler(event, context):
     """
     helper.debug_print(f"Event: {event}")
 
-    # 1. 非同步 worker 模式（被自己 async invoke）
+    # 1. 非同步 worker 模式（被自己 async invoke）：交給 workers.dispatch 依 _worker_type 分派
     if isinstance(event, dict) and "_async_worker" in event:
-        worker_type = event.get("_worker_type", "photos")
-        if worker_type == "photos":
-            from routes.photos import handle_async_worker
-
-            handle_async_worker(event)
-        elif worker_type == "package":
-            from routes.photos import handle_package_worker
-
-            handle_package_worker(event)
+        workers.dispatch(event)
         return
 
     # 2. Path-based routing（API Gateway v2）

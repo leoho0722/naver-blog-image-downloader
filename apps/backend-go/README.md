@@ -217,7 +217,7 @@ go vet ./...
 go test -race -count=1 ./...
 ```
 
-測試使用替身與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼、S3 任務狀態、背景派送、條件認領、逾期收斂、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。測試會讀取共用 fixture `../backend/tests/fixtures/ai-photo-jobs.json`，以及 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 只核對 Go 常數與模板字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
+測試使用替身與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼、S3 任務狀態、背景派送、條件認領、逾期收斂、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。測試會讀取 repo 根目錄 `contracts/job/` 的共用任務案例 `../../contracts/job/cases.json`（Python 後端也讀取它），以及 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 只核對 Go 常數與模板字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
 
 ### 測試範圍與 `infra/contract` 的分工
 

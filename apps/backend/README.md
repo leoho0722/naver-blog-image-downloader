@@ -12,26 +12,48 @@
 ```text
 .
 ├── src/                        # 原始碼
-│   ├── app.py                  #   Lambda 入口點，路由分派
+│   ├── app.py                  #   Lambda 入口點：背景事件交給 workers，其餘依 path 路由
 │   ├── router.py               #   輕量級路由器（@route 裝飾器）
-│   ├── routes/                 #   路由模組套件
-│   │   ├── __init__.py         #     匯入所有路由模組
-│   │   └── photos.py           #     /api/photos — 圖片擷取
+│   ├── workers.py              #   背景 worker：@worker 註冊、dispatch 分派、invoke_async 自呼叫
+│   ├── routes/                 #   路由層：只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
+│   │   ├── __init__.py         #     匯入所有路由模組，觸發 @route 註冊
+│   │   └── photos.py           #     /api/photos — 圖片擷取與打包的 action 分派
+│   ├── jobs/                   #   任務服務
+│   │   ├── __init__.py         #     套件說明
+│   │   ├── repository.py       #     任務文件與擷取 log 的讀寫（只負責放在哪裡、怎麼讀寫）
+│   │   └── service.py          #     任務規則：建立、AI 逾時收斂、可否打包、寫回結果與 log
+│   ├── extraction/             #   圖片擷取
+│   │   ├── __init__.py         #     套件說明
+│   │   └── naver.py            #     Naver Blog 擷取（Playwright、去重、排序）與 photos worker
+│   ├── packager/               #   打包服務
+│   │   ├── __init__.py         #     套件標記（空檔）
+│   │   ├── selection.py        #     indices 驗證、快取鍵、依索引選圖
+│   │   ├── filenames.py        #     ZIP 內檔名（一般任務與 AI 任務各一套）
+│   │   ├── fetcher.py          #     AI 圖片主機清單、網址與轉址驗證、併發下載
+│   │   ├── archive.py          #     寫出 ZIP 並回傳大小
+│   │   ├── repository.py       #     打包文件、快取索引、ZIP 上傳與下載連結、打包 log
+│   │   ├── service.py          #     快取重用、建立並派送打包、查詢打包狀態
+│   │   └── worker.py           #     package 打包 worker：串起下載、打包、上傳與狀態更新
+│   ├── storage/                #   S3 儲存層
+│   │   ├── __init__.py         #     套件說明
+│   │   ├── s3.py               #     唯一的 S3 出口（client、bucket、讀寫、預先簽名網址）
+│   │   └── keys.py             #     所有 S3 存放位置的唯一定義
 │   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enum、DownloadResult dataclass
-│   ├── job_store/              #   S3 儲存套件（OOP 架構）
-│   │   ├── base.py             #     BaseStore（ABC）
-│   │   ├── job.py              #     JobStore — 任務 CRUD
-│   │   ├── log.py              #     LogStore — debug log
-│   │   └── package.py          #     PackageStore — 打包任務 CRUD + ZIP 上傳 + 快取索引
-│   ├── helper.py               #   輔助函數（時間計算、除錯輸出）
-│   └── response_builder.py     #   HTTP Response Builder
+│   ├── helper.py               #   輔助函數（時間計算、除錯輸出、log 收集）
+│   └── response_builder.py     #   HTTP Response Builder（含 CORS headers）
 ├── tests/                      # 測試
+│   ├── build_config_support.py #   建置設定看守測試共用的輔助函式
+│   ├── flow_fakes.py           #   流程測試用的替身（記憶體 S3、Lambda、擷取與圖片下載）
+│   ├── flow_wiring.py          #   流程測試的接線（把替身接到後端模組）
+│   ├── test_*.py               #   unittest 測試（含 test_architecture_boundaries.py 模組邊界看守）
 │   └── api.http                #   REST Client API 測試檔
 ├── Dockerfile                  # 容器映像定義（基底 mcr.microsoft.com/playwright/python:v1.65.3-noble，Python 3.12）
 ├── .python-version             # Python 版本（3.12），本機、CI 與映像共用
 ├── pyproject.toml              # 後端版號、依賴（正式與 dev 群組）、uv 版本與 Ruff 設定
 └── uv.lock                     # 依賴的鎖定版本（以 uv lock 產生，不要手動編輯）
 ```
+
+> 共用的任務案例 `contracts/job/cases.json` 放在 repo 根目錄（Python 與 Go 後端共用），不在這個資料夾裡；說明見 [`contracts/job/README.md`](../../contracts/job/README.md)。
 
 > 後端沒有部署腳本或 Makefile 部署目標：Lambda、S3、IAM 與 API Gateway 都由 monorepo 的 [`infra/`](../../infra/README.md) CloudFormation 模板定義，部署流程見下方「部署」。
 
@@ -194,7 +216,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 ## CI/CD（GitHub Actions）
 
-- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、photo-resources 模板（`infra/photo-resources.yaml`）、它的兩份參數檔（正式與測試）與 `infra/contract/shared/**` 有變動時觸發，包含五個 job；同一個 PR 有新的推送時會取消還在執行的舊 run，`push` 到 `main` 與手動執行的 run 各自獨立、不會被取消：
+- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、`contracts/job/**`（Python 與 Go 後端共用的任務案例）、photo-resources 模板（`infra/photo-resources.yaml`）、它的兩份參數檔（正式與測試）、`infra/contract/shared/**`、`infra/contract` 根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）或 workflow 本身（`.github/workflows/backend-ci.yml`）有變動時觸發，包含五個 job；同一個 PR 有新的推送時會取消還在執行的舊 run，`push` 到 `main` 與手動執行的 run 各自獨立、不會被取消：
   - `lint`：唯讀的 Ruff lint + format 檢查（以 uv 安裝 `uv.lock` 鎖定版本的 ruff，checkout 不保存憑證）。檢查的是 PR 分支最新的 commit；不會自動修正的情況（`push`、手動執行、來自 fork 的 PR）有問題就直接 fail。來自本 repo 的 PR 上有問題時這個 job 維持通過，改由 `lint-autofix` 修正並回報結果；這幾個 CI 有 paths 過濾，沒觸發的 workflow 會讓必要檢查一直停在等待，目前不建議把它們的 job 設成分支保護的必要檢查；之後要設時三個修正 job 也要計入。詳見 [`infra/README.md`](../../infra/README.md) 的「workflow 一覽」。
   - `lint-autofix`：只在來自本 repo 的 PR 上、`lint` 發現問題時執行（fork 的 PR 拿不到 App 的私鑰，修正推不回 fork），以 GitHub App 的安裝 token checkout 並推回修正（`GITHUB_TOKEN` 只能讀取），推回的 commit 會觸發 CI，修正 commit 的作者是 App 的 bot（App 與 repo 設定見 [`infra/README.md`](../../infra/README.md) 的「GitHub App 與 repo 設定」）；只套用 Ruff 的安全修正（`ruff check --fix`，不帶 `--unsafe-fixes`）與 `ruff format`，修正後先檢查，通過才把變更 commit 回 PR branch；仍有問題就不推回任何修正、讓 PR 失敗，由人在本機處理（先檢查再推回，修不掉的問題不會被推回 PR 分支）。和 Backend Go CI、Web CI 的 `format-autofix` 排隊執行（共用同一個 concurrency group），三邊同時有問題時不會互相讓推送被拒。
   - `test`：以 `uv sync --locked` 安裝 `uv.lock` 鎖定的依賴後執行 Python 單元測試；`uv.lock` 與 `pyproject.toml` 不一致時直接失敗。

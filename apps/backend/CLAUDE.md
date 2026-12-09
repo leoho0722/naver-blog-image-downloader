@@ -14,23 +14,84 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 ### 路由層
 
-- `src/app.py` — Lambda 入口點 `lambda_handler`，路由分派（async worker → path-based routing）
+- `src/app.py` — Lambda 入口點 `lambda_handler`：含 `_async_worker` 的事件交給 `workers.dispatch`，其餘依 API Gateway v2 的 `rawPath` 與 method 交給路由器。明確匯入 `extraction.naver` 與 `packager.worker`，觸發它們的 worker 註冊；漏掉匯入時，背景事件會被靜默略過
 - `src/router.py` — 輕量級路由器（`@route` 裝飾器、`dispatch()`、`extract_route_info()`）
-- `src/routes/` — 路由模組套件
+- `src/routes/` — 路由模組套件，只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
   - `__init__.py` — 匯入所有路由模組，觸發 `@route` 裝飾器註冊
-  - `photos.py` — `/api/photos`（POST）：圖片擷取（Playwright 爬取 + 非同步任務模式）
+  - `photos.py` — `/api/photos`（POST）：依 action 分派，並驗證各 action 的必填欄位（`blog_url`、`job_id`、`package_id`）；任務規則交給 `jobs.service`，打包規則交給 `packager.service`
+
+### 背景 worker
+
+- `src/workers.py` — 背景 worker 的註冊、分派與非同步自呼叫
+  - `worker(worker_type)`：裝飾器，把函式註冊為指定類型的 worker；同一類型重複註冊會拋出 `ValueError`
+  - `dispatch(event)`：依 `_worker_type` 找到註冊的函式執行；沒帶時當成 `photos`，不認得的類型直接忽略
+  - `invoke_async(context, worker_type, payload)`：讓這支 Lambda 函式以非同步方式（`InvocationType: Event`）呼叫自己，把 worker 排進背景執行
+- 目前註冊的 worker：`photos`（`extraction/naver.py`）、`package`（`packager/worker.py`）
+
+### 任務服務 `jobs/`
+
+- `src/jobs/repository.py` — 任務文件與擷取 log 的讀寫，只負責「放在哪裡、怎麼讀寫」，不含任務規則
+- `src/jobs/service.py` — 任務規則：建立任務、AI 任務逾時收斂、判斷能不能打包、寫回結果與 log。規則結果以四個具名例外回報，由呼叫端對應成 HTTP 回應或打包失敗訊息
+  - `JobNotFoundError`：任務不存在（收斂過程中讀不到也算）
+  - `JobConflictError`（`RuntimeError`）：逾期收斂的條件寫入連續被搶先，只由 `get` 拋出
+  - `MalformedJobError`（`ValueError`）：任務的 AI 欄位格式錯誤，無法判斷是否逾期
+  - `JobNotReadyError`：AI 任務還不能打包（尚未完成或已失敗），只帶已保存的狀態，訊息由打包決定
+
+### 擷取 `extraction/`
+
+- `src/extraction/naver.py` — Naver Blog 一般擷取：Playwright 擷取、去重、依編號排序，以及註冊為 `photos` 的擷取 worker。結果經 `jobs.service.complete`／`fail` 寫回，log 經 `jobs.service.save_extraction_log` 寫入
+
+### 打包服務 `packager/`
+
+- `src/packager/selection.py` — `indices` 格式驗證、快取鍵（SHA-256 前 16 字元）、依索引選出網址與相簿位置
+- `src/packager/filenames.py` — ZIP 內檔名：一般任務一套（`regular_zip_filename`），AI 任務一套（`unique_ai_zip_filenames`）
+- `src/packager/fetcher.py` — AI 圖片主機清單、網址與逐跳轉址驗證、併發下載
+- `src/packager/archive.py` — 把下載好的圖片寫成 ZIP，回傳檔案大小
+- `src/packager/repository.py` — 打包文件、快取索引、ZIP 上傳與存在檢查、預先簽名下載連結、打包 log
+- `src/packager/service.py` — 快取能否重用、建立並派送打包、查詢打包狀態、不能打包時的拒絕訊息（`rejection_message`）
+- `src/packager/worker.py` — 註冊為 `package` 的打包 worker，只負責串起流程：取任務、選圖、下載、寫 ZIP、上傳、更新狀態
+
+跨套件取得任務一律經 `jobs.service`，不直接讀 `jobs.repository`，否則會繞過 AI 任務的逾時收斂。
+
+### 儲存 `storage/`
+
+- `src/storage/s3.py` — 唯一的 S3 出口：唯一的 S3 client 與 bucket 名稱（讀 `S3_BUCKET_NAME`，沒設定時用 `naver-blog-download-jobs`）
+  - 一般讀取：只把 `NoSuchKey` 當成不存在，其他錯誤照常往外拋
+  - 寬鬆讀取與存在檢查：任何 S3 錯誤都當成沒有，給快取索引與 ZIP 存在檢查用
+  - 條件寫入：帶 `IfMatch`，條件衝突時拋出 `ConditionalWriteConflict`
+- `src/storage/keys.py` — 所有 S3 存放位置的唯一定義（見下方「存放位置」）
 
 ### 共用基礎設施
 
 - `src/data_models.py` — `JobStatus`、`PackageStatus`、`PhotoAction` enum，`DownloadResult` dataclass
-- `src/job_store/` — S3 儲存套件（OOP 架構）
-  - `base.py` — `BaseStore`（ABC）：S3 CRUD 抽象介面（`_put_json`、`_get_json`、`_build_key`、`_file_suffix`）
-  - `job.py` — `JobStore(BaseStore)`：任務 CRUD（`create_job`、`update_job`、`get_job`）
-  - `log.py` — `LogStore(BaseStore)`：debug log 儲存（`save_logs`）
-  - `package.py` — `PackageStore(BaseStore)`：打包任務 CRUD + pre-signed URL 產生 + 快取索引查詢（`create_package`、`update_package`、`get_package`、`generate_download_url`、`find_by_cache_key`、`upload_zip`）
-  - S3 key 格式：`jobs/{job_id}/{job_id}_results.json`、`jobs/{job_id}/{job_id}_logs.json`、`packages/{package_id}/{package_id}_results.json`、`packages/{package_id}/images.zip`、`packages/cache/{cache_key}.json`
-- `src/helper.py` — 工具函式（debug 輸出、log 收集 `get_logs`/`clear_logs`、時間計算）
+- `src/helper.py` — 工具函式（debug 輸出、log 收集 `get_logs`／`clear_logs`、時間計算）
 - `src/response_builder.py` — HTTP 回應格式建構（含 CORS headers）
+
+### 模組依賴方向
+
+依賴只能由上往下：routes／worker → service → repository → storage。
+
+- 同一個套件內用自己的 repository；跨套件只經由對方的 service
+- 只有 `jobs/repository.py` 與 `packager/repository.py` 可以匯入 `storage`
+- 只有 `workers.py` 與 `storage/s3.py` 可以匯入 `boto3`；只有 `storage/s3.py` 可以匯入 `botocore` 並呼叫 `boto3.client("s3")`
+- 程式裡以 `jobs/`、`packages/` 開頭的字串常數（不含 docstring 與註解）只能出現在 `src/storage/keys.py`，存放位置只定義一次
+- `src` 底下的 job_store 資料夾已經移除，裡面不能再有任何 `.py` 檔
+- 這些規則由 `tests/test_architecture_boundaries.py` 看守（用 `ast` 解析原始碼，不需要 AWS 設定），違反時會列出違規的檔案與行號
+
+### 存放位置
+
+六個位置都只在 `src/storage/keys.py` 定義：
+
+| 用途 | S3 key |
+| --- | --- |
+| 任務結果 | `jobs/{job_id}/{job_id}_results.json` |
+| 擷取 log | `jobs/{job_id}/{job_id}_logs.json` |
+| 打包結果 | `packages/{package_id}/{package_id}_results.json` |
+| ZIP | `packages/{package_id}/images.zip` |
+| 快取索引 | `packages/cache/{cache_key}.json` |
+| 打包 log | `jobs/{package_id}/{package_id}_logs.json`（放錯的位置，由 #72 處理） |
+
+- S3 一般讀取只把 `NoSuchKey` 當成不存在。正式角色沒有 `s3:ListBucket`，讀快取索引（GetObject）時收到 `AccessDenied`，ZIP 的存在檢查（HeadObject，沒有回應內容）收到 403；兩者都寬鬆處理、當成沒有，不能只認 `NoSuchKey`
 
 ### 部署
 
@@ -46,12 +107,15 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 ### 測試
 
 - `tests/api.http` — REST Client API 測試檔（變數從 `.env` 讀取）
+- `tests/flow_fakes.py` — 流程測試的替身（記憶體 S3、Lambda、擷取與圖片下載），不匯入後端任何模組
+- `tests/flow_wiring.py` — 流程測試的接線處：把替身接到後端模組的 mock 都集中在這裡；共用任務案例的路徑 `SHARED_JOB_CASES_PATH` 指向 repo 根目錄的 `contracts/job/cases.json`。`test_routes.py` 與 `test_ai_image_download.py` 會直接匯入後端模組，搬移時要一併更新它們的 import
+- `tests/test_architecture_boundaries.py` — 模組邊界看守（S3 出口、存放位置、匯入方向）
 
 ## 路由架構
 
 ### 路由分派流程（`src/app.py:lambda_handler`）
 
-1. **非同步 worker**：event 含 `_async_worker` 標記 → 依 `_worker_type` 分派至對應模組的 worker
+1. **非同步 worker**：event 含 `_async_worker` 標記 → 交給 `workers.dispatch`，依 `_worker_type` 執行註冊的 worker（沒帶時當成 `photos`，不認得的類型忽略）
 2. **Path-based routing**：從 API Gateway v2 event 的 `rawPath`（自動移除 stage 前綴）+ `method` 查找 `@route` 註冊的 handler
 3. 無匹配路由 → 回傳 404
 
@@ -66,25 +130,27 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 1. 建立 `src/routes/new_feature.py`，以 `@route("/api/path", method="METHOD")` 裝飾 handler
 2. 在 `src/routes/__init__.py` 中匯入新模組
 
+新增背景 worker：以 `@worker("<類型>")` 註冊，並在 `src/app.py` 匯入該模組（沒匯入就不會註冊，背景事件會被靜默略過）。
+
 ### `/api/photos` 核心流程（非同步 + Polling）
 
-1. **提交**（`action: "download"`）：建立 S3 job → Lambda 非同步自呼叫（`_worker_type: "photos"`）→ 回傳 HTTP 202 + `job_id`
-2. **背景執行**：Playwright Chromium 擷取圖片 → 結果與 debug log 寫入 S3
+1. **提交**（`action: "download"`）：建立任務（`jobs.service.create`）→ Lambda 非同步自呼叫（`_worker_type: "photos"`）→ 回傳 HTTP 202 + `job_id`
+2. **背景執行**（`extraction/naver.py`）：Playwright Chromium 擷取圖片 → 結果與 debug log 寫入 S3
    - 訪問 blog URL → 手機版自動切換桌面版
    - 進入 `mainFrame` iframe → 定位 `img.se-image-resource.egjs-visible`
    - 直接從元素的 `data-lazy-src`（優先）或 `src` 屬性提取縮圖 URL
    - 替換 `?type=` 參數為 `w3840` 取得最高解析度原圖
    - 去重 → 按檔名編號遞增排序
    - debug log 儲存至 S3（`jobs/{job_id}/{job_id}_logs.json`）
-3. **輪詢**（`action: "status"`）：以 `job_id` 查詢 S3 → 回傳任務狀態與結果
+3. **輪詢**（`action: "status"`）：以 `job_id` 查詢任務（`jobs.service.get`）→ 回傳任務狀態與結果
 
 ### `/api/photos` 圖片打包流程（Web 端下載用）
 
 瀏覽器因 CORS 限制無法直接從 Naver CDN `fetch()` 圖片。後端提供打包服務，將圖片下載、打包為 ZIP 後上傳 S3，回傳 pre-signed URL 供瀏覽器下載。
 
-1. **提交**（`action: "package"`）：驗證 job_id → 計算 cache key（SHA-256(job_id + indices)）→ 檢查快取 → 命中回傳 HTTP 200 + 現有 download_url；未命中建立 PackageStore 任務 → Lambda 非同步自呼叫（`_worker_type: "package"`）→ HTTP 202 + `package_id`
-2. **背景執行**：以 `httpx.AsyncClient` 併發下載圖片至 `/tmp` → `zipfile` 打包 → 上傳至 S3 `packages/{package_id}/images.zip` → 更新打包狀態（file_count、file_size、download_url）
-3. **輪詢**（`action: "package_status"`）：以 `package_id` 查詢 S3 → 回傳打包狀態，completed 時附上新產生的 pre-signed URL（有效期 1 小時）
+1. **提交**（`action: "package"`）：`routes/photos.py` 先檢查 `job_id` 必填（缺少回 400），再交給 `packager.service.request_package`：驗證 indices（格式錯誤回 400）→ `jobs.service.get_packageable`（AI 任務需已完成）→ 計算 cache key（SHA-256(job_id + indices)）→ 命中時回 200 並帶新產生的 download_url；未命中時建立打包文件與快取索引並派送 worker（`_worker_type: "package"`）→ HTTP 202 + `package_id`
+2. **背景執行**（`packager/worker.py`）：`fetcher.download_images` 以 `httpx.AsyncClient` 併發下載圖片至暫存目錄 → `archive.write_zip` 打包 → `repository.upload_zip` 上傳至 S3 `packages/{package_id}/images.zip` → `repository.update_package` 更新打包狀態（file_count、file_size、download_url）
+3. **輪詢**（`action: "package_status"`）：以 `package_id` 查詢打包文件（`packager.service.get_status`）→ 回傳打包狀態，completed 時附上新產生的 pre-signed URL（有效期 1 小時）
 
 ## 開發慣例
 

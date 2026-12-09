@@ -70,7 +70,7 @@ const (
 	// resultTooLargeMessage 是解析出來的資料太多、無法保存時，保存在任務裡的說明。
 	resultTooLargeMessage = "解析出來的照片資料太多，無法保存，請改用照片較少的文章。"
 	// expiredJobMessage 是任務逾期而失敗時，保存在任務裡的說明；
-	// 內容須與 Python 後端 (job_store/job.py 的 _AI_EXPIRY_ERROR) 完全相同，不論哪一邊先發現逾期，使用者看到的終態都一致。
+	// 內容須與 Python 後端 (jobs/service.py 的 _AI_EXPIRY_ERROR) 完全相同，不論哪一邊先發現逾期，使用者看到的終態都一致。
 	expiredJobMessage = "AI 解析逾時，請重新提交文章。"
 	// failedJobFallbackMessage 是已失敗任務沒有任何可顯示錯誤時的通用說明。
 	failedJobFallbackMessage = "文章解析失敗，請稍後再重新提交。"

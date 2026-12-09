@@ -66,12 +66,13 @@ const backendCILintCheckStepID = "lint_check"
 const backendCIFormatCheckStepID = "format_check"
 
 // backendCITriggerPaths 是 Backend CI 的 push 與 pull_request 觸發路徑都必須恰好等於的清單 (元素與順序都相同)：
-// 後端程式、photo-resources 模板與它的兩個參數檔 (正式與測試)、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)，以及 workflow 本身。
+// 後端程式、Python 與 Go 共用的任務案例 (contracts/job/)、photo-resources 模板與它的兩個參數檔 (正式與測試)、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)，以及 workflow 本身。
 // 兩個事件監聽同一組路徑：合併到 main 之後 Backend CI 成功會接著觸發 Backend CD，CD 依版號決定部署或略過
 // (版號已發布時略過，並以 notice 列出沒有部署的變更)，所以只改一致性檢查或測試環境參數檔的合併，Backend CI 照常執行、Backend CD 成功略過，不必 bump 版號。
 // 不含 AI 解析器與 API Gateway 的檔案，見 backendCIExcludedPaths。
 var backendCITriggerPaths = []string{
 	"apps/backend/**",
+	"contracts/job/**",
 	"infra/photo-resources.yaml",
 	"infra/params/prod-photo-resources.json",
 	"infra/params/test-photo-resources.json",
@@ -83,11 +84,12 @@ var backendCITriggerPaths = []string{
 }
 
 // backendCITriggerSamples 是實際的檔案路徑，push 與 pull_request 的觸發路徑都必須涵蓋它們 (這些檔案變更時 Backend CI 都要執行)：
-// 後端檔案 (由萬用字元 apps/backend/** 涵蓋)、測試環境的 photo-resources 參數檔、共用模板一致性檢查 (shared 子套件) 的兩個檔案，以及根套件的 go.mod 與 go.sum。
+// 後端檔案 (由萬用字元 apps/backend/** 涵蓋)、Python 與 Go 共用的任務案例 contracts/job/cases.json (由萬用字元 contracts/job/** 涵蓋)、測試環境的 photo-resources 參數檔、共用模板一致性檢查 (shared 子套件) 的兩個檔案，以及根套件的 go.mod 與 go.sum。
 // 根套件的 *.go 檔不逐一列出，由測試讀取 infra/contract 資料夾，確認每個 *.go 檔都被涵蓋。
 var backendCITriggerSamples = []string{
 	"apps/backend/Dockerfile",
 	"apps/backend/src/app.py",
+	"contracts/job/cases.json",
 	"infra/params/test-photo-resources.json",
 	"infra/contract/shared/photo_resources_test.go",
 	"infra/contract/shared/paths.go",
@@ -157,10 +159,10 @@ func backendCIPathDifference(leftName string, left []string, rightName string, r
 // spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
 // TestBackendCITriggerPaths 確認 Backend CI 的 push 與 pull_request 監聽同一組觸發路徑。
 // 兩個事件的路徑清單必須完全相同 (元素與順序都一樣，不同時訊息會列出兩邊的差異)，而且都恰好等於 backendCITriggerPaths：
-// 後端程式、photo-resources 模板、測試與正式環境的 photo-resources 參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)，以及 workflow 本身。
+// 後端程式、Python 與 Go 共用的任務案例 (contracts/job/)、photo-resources 模板、測試與正式環境的 photo-resources 參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)，以及 workflow 本身。
 // 合併到 main 之後 Backend CI 成功會接著觸發 Backend CD，CD 依版號決定部署或略過 (版號已發布時略過，並以 notice 列出沒有部署的變更)，
 // 所以只改共用模板一致性檢查或測試環境參數檔的合併，Backend CI 照常執行、Backend CD 成功略過，不必 bump 版號。
-// 兩個事件都必須涵蓋後端檔案、測試環境參數檔、共用模板的一致性檢查，以及 infra/contract 根套件的每個 *.go 檔；
+// 兩個事件都必須涵蓋後端檔案、共用的任務案例 (contracts/job/cases.json)、測試環境參數檔、共用模板的一致性檢查，以及 infra/contract 根套件的每個 *.go 檔；
 // 而且都不能涵蓋 AI 解析器與 API Gateway 的模板、參數檔與一致性檢查 (AI 解析器只牽動 Go 的部署，API Gateway 由 Platform CI 檢查、Platform CD 部署，都不能觸發 Python 的正式部署)；
 // 路徑裡沒有萬用字元的檔案都要真的存在。
 func TestBackendCITriggerPaths(t *testing.T) {

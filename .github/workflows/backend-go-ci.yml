@@ -3,7 +3,7 @@ name: Backend Go CI
 # 檢查 Go 版 AI 照片解析器：格式、靜態檢查與測試；格式檢查是獨立的 format job。
 # 在來自本 repo 的 PR 上若 gofmt 格式不符，由 format-autofix job 自動修正，並以 GitHub App 的安裝 token 推回 PR 分支（推回的 commit 會像一般推送一樣觸發 CI）；
 # 其他情況（push 到 main、手動執行、來自 fork 的 PR）格式不符會直接讓 format job 失敗。
-# 只有 Go 程式（含版號檔 apps/backend-go/VERSION）、它的測試資料、AI 解析器相關的模板與參數檔（測試與正式）、
+# 只有 Go 程式（含版號檔 apps/backend-go/VERSION）、Python 與 Go 共用的任務案例（contracts/job/）、AI 解析器相關的模板與參數檔（測試與正式）、
 # infra/contract 的測試，以及 Go 測試會讀取的 infra/ 檔案變動時才會執行。
 # push 到 main 成功之後，會接著觸發 Backend Go CD（.github/workflows/backend-go-cd.yml）：
 # 它依 apps/backend-go/VERSION 決定要部署還是略過，所以正式參數檔 infra/params/prod-ai-parser.json 也要在這裡觸發，
@@ -17,7 +17,7 @@ on:
     branches: [main]
     paths:
       - 'apps/backend-go/**'
-      - 'apps/backend/tests/fixtures/**'
+      - 'contracts/job/**'
       - 'infra/ai-parser.yaml'
       - 'infra/platform/api-gateway.yaml'
       - 'infra/photo-resources.yaml'
@@ -29,7 +29,7 @@ on:
     branches: [main]
     paths:
       - 'apps/backend-go/**'
-      - 'apps/backend/tests/fixtures/**'
+      - 'contracts/job/**'
       - 'infra/ai-parser.yaml'
       - 'infra/platform/api-gateway.yaml'
       - 'infra/photo-resources.yaml'

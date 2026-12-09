@@ -1,0 +1,493 @@
+"""看守後端的模組邊界：S3 只有一個出口、存放位置只定義一處、匯入方向由上往下。
+
+這些規則寫在 Spectra change 02-split-python-backend-by-responsibility 的設計裡。
+這個測試把它們變成會自動失敗的檢查，避免之後的改動不小心把邊界悄悄打破：
+- S3 唯一出口：只有 storage/s3.py 建立 S3 client、匯入 botocore；
+  只有它與 workers.py（呼叫 Lambda）可以匯入 boto3。
+- 存放位置唯一定義：jobs/ 與 packages/ 開頭的 S3 路徑只在 storage/keys.py 出現，
+  之後調整存放位置（例如 GitHub issue #72）只需要改那一個檔案。
+- 匯入方向：routes／worker → service → repository → storage。
+  只有 jobs/ 底下的模組可以匯入 jobs.repository，只有 packager/ 底下的模組可以匯入 packager.repository，
+  只有這兩個 repository 可以匯入 storage；跨套件只能經由對方的 service。
+- 舊的 job_store 套件已經移除，src 底下的 job_store 資料夾不能再有任何 .py 檔。
+
+做法：不匯入任何後端模組，只用 ast 解析 src/ 底下每個 .py 檔，所以不需要 AWS 設定，也不會真的連到 S3。
+字串與匯入都以語法樹比對，註解與 docstring 裡提到路徑不會誤判。
+掃描範圍或路徑寫錯時，自我檢查的測試會失敗，避免所有看守都空轉通過。
+"""
+
+import ast
+import functools
+import pathlib
+import unittest
+from collections.abc import Callable
+from dataclasses import dataclass
+
+# SRC_DIR 是後端原始碼資料夾（apps/backend/src），所有看守都只掃描這個資料夾底下的 .py 檔
+SRC_DIR = pathlib.Path(__file__).resolve().parent.parent / "src"
+
+# JOB_STORE_DIR 是已移除的舊 S3 儲存套件的位置，裡面不能再有任何 .py 檔
+JOB_STORE_DIR = SRC_DIR / "job_store"
+
+# S3_CLIENT_FILE 是整個後端唯一可以建立 S3 client、匯入 botocore 的檔案（相對於 src 的路徑）
+S3_CLIENT_FILE = "storage/s3.py"
+
+# BOTO3_IMPORT_FILES 是可以匯入 boto3 的檔案：storage/s3.py 連 S3，workers.py 呼叫 Lambda
+BOTO3_IMPORT_FILES = frozenset({S3_CLIENT_FILE, "workers.py"})
+
+# KEYS_FILE 是所有 S3 存放位置的唯一定義處（相對於 src 的路徑）
+KEYS_FILE = "storage/keys.py"
+
+# KEY_PREFIXES 是 S3 存放位置的開頭，只有 KEYS_FILE 可以出現以它們開頭的字串
+KEY_PREFIXES = ("jobs/", "packages/")
+
+# REPOSITORY_FILES 是兩個 repository，也是唯一可以匯入 storage 的檔案（相對於 src 的路徑）
+REPOSITORY_FILES = frozenset({"jobs/repository.py", "packager/repository.py"})
+
+# _DOCSTRING_OWNERS 是可以有 docstring 的語法節點類型：模組、類別與函式（含 async 函式）
+_DOCSTRING_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+@dataclass(frozen=True)
+class SourceFile:
+    """一個被掃描的原始碼檔案"""
+
+    # path 是相對於 src 的路徑，一律用 / 分隔，例如 "storage/s3.py"；失敗訊息就用它指出違規的檔案
+    path: str
+    # module 是 Python 模組名稱，例如 "storage.s3"；套件的 __init__.py 就是套件名稱，例如 "packager"
+    module: str
+    # package 是檔案所在的套件名稱，用來解析相對匯入；最上層的檔案（例如 app.py）是空字串
+    package: str
+    # tree 是 ast.parse 解析出來的語法樹
+    tree: ast.Module
+
+
+@dataclass(frozen=True)
+class ImportStatement:
+    """一個 import 敘述，以及它可能匯入的所有模組名稱"""
+
+    # line 是這個敘述所在的行號
+    line: int
+    # candidates 是可能被匯入的模組名稱：from a import b 會同時列出 a 與 a.b，因為 b 可能是子模組
+    candidates: tuple[str, ...]
+
+
+def build_source(path: str, code: str) -> SourceFile:
+    """由相對於 src 的路徑與原始碼文字建立 SourceFile，並推出模組名稱與所在套件。
+
+    例如 jobs/repository.py 的模組是 jobs.repository，packager/__init__.py 的模組就是 packager。
+    """
+    relative = pathlib.PurePosixPath(path)
+    parts = list(relative.with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts.pop()
+    return SourceFile(
+        path=path,
+        module=".".join(parts),
+        package=".".join(relative.parent.parts),
+        tree=ast.parse(code, filename=path),
+    )
+
+
+@functools.cache
+def load_sources() -> tuple[SourceFile, ...]:
+    """讀取並解析 src 底下所有的 .py 檔（略過 __pycache__），依路徑排序；整個測試只做一次。"""
+    sources = []
+    for file in sorted(SRC_DIR.rglob("*.py")):
+        relative = file.relative_to(SRC_DIR)
+        if "__pycache__" in relative.parts:
+            continue
+        sources.append(build_source(relative.as_posix(), file.read_text(encoding="utf-8")))
+    return tuple(sources)
+
+
+def get_source(path: str) -> SourceFile:
+    """依相對路徑取得被掃描的檔案；找不到代表掃描範圍或路徑寫錯了，直接讓測試失敗，不默默略過。"""
+    for source in load_sources():
+        if source.path == path:
+            return source
+    raise AssertionError(f"src/ 底下找不到 {path}，看守的掃描範圍或路徑可能寫錯了")
+
+
+def format_location(path: str, line: int) -> str:
+    """把檔案與行號組成失敗訊息裡的位置，例如 storage/s3.py:13。"""
+    return f"{path}:{line}"
+
+
+def _join_module(base: str, name: str) -> str:
+    """把來源模組與名稱接成完整的模組名稱；來源是空字串時（最上層的 from . import x）就只有名稱本身。"""
+    return f"{base}.{name}" if base else name
+
+
+def _resolve_from_base(node: ast.ImportFrom, package: str) -> str:
+    """把 from ... import 的來源解析成絕對模組名稱。
+
+    相對匯入依檔案所在的套件往上推：from . 是自己所在的套件，from .. 再往上一層。
+    """
+    if node.level == 0:
+        return node.module or ""
+    parts = package.split(".") if package else []
+    levels_up = node.level - 1
+    if levels_up > len(parts):
+        raise ValueError(f"第 {node.lineno} 行的相對匯入超出了最上層套件：所在套件 {package!r}，層數 {node.level}")
+    keep = len(parts) - levels_up
+    base = parts[:keep]
+    if node.module:
+        base.append(node.module)
+    return ".".join(base)
+
+
+def find_imports(source: SourceFile) -> list[ImportStatement]:
+    """找出檔案裡所有 import 敘述（含寫在函式裡面的），並列出每個敘述可能匯入的模組名稱。
+
+    import a.b 只匯入 a.b；from a import b 可能匯入 a 與子模組 a.b，兩個都列為候選。
+    """
+    statements = []
+    for node in ast.walk(source.tree):
+        if isinstance(node, ast.Import):
+            candidates = tuple(alias.name for alias in node.names)
+            statements.append(ImportStatement(node.lineno, candidates))
+        elif isinstance(node, ast.ImportFrom):
+            base = _resolve_from_base(node, source.package)
+            names = tuple(_join_module(base, alias.name) for alias in node.names if alias.name != "*")
+            candidates = (base, *names) if base else names
+            statements.append(ImportStatement(node.lineno, candidates))
+    return statements
+
+
+def _matches_module(candidate: str, module: str) -> bool:
+    """候選名稱等於 module，或是 module 底下的子模組，就算匯入了 module（boto3.session 算匯入 boto3）。"""
+    return candidate == module or candidate.startswith(f"{module}.")
+
+
+def importers_of(module: str) -> list[tuple[str, int]]:
+    """找出所有匯入 module 的位置，回傳（檔案相對路徑, 行號）；同一個敘述只算一次。"""
+    found = []
+    for source in load_sources():
+        for statement in find_imports(source):
+            if any(_matches_module(candidate, module) for candidate in statement.candidates):
+                found.append((source.path, statement.line))
+    return found
+
+
+def disallowed_importers(module: str, is_allowed: Callable[[str], bool]) -> list[str]:
+    """找出匯入 module、但檔案路徑不被 is_allowed 允許的位置，回傳「檔案:行號」清單。"""
+    violations = []
+    for path, line in importers_of(module):
+        if not is_allowed(path):
+            violations.append(format_location(path, line))
+    return violations
+
+
+def _is_string(node: ast.AST) -> bool:
+    """判斷語法節點是不是字串常數（f-string 裡的固定片段也是字串常數）。"""
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _docstring_ids(tree: ast.Module) -> set[int]:
+    """找出模組、類別、函式（含 async）的 docstring 節點，以 id 辨識，讓字串掃描略過它們。
+
+    docstring 就是各自 body 的第一個敘述，而且它是一個只有字串常數的運算式。
+    """
+    ids = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, _DOCSTRING_OWNERS) or not node.body:
+            continue
+        first = node.body[0]
+        if isinstance(first, ast.Expr) and _is_string(first.value):
+            ids.add(id(first.value))
+    return ids
+
+
+def string_constants(tree: ast.Module) -> list[tuple[int, str]]:
+    """收集語法樹裡所有字串常數（含 f-string 的固定片段），排除 docstring，回傳（行號, 內容）。
+
+    註解本來就不在語法樹裡，所以不會被收集到。
+    """
+    docstrings = _docstring_ids(tree)
+    found = []
+    for node in ast.walk(tree):
+        if _is_string(node) and id(node) not in docstrings:
+            found.append((node.lineno, node.value))
+    return found
+
+
+def _is_boto3_client(func: ast.expr) -> bool:
+    """判斷被呼叫的對象是不是 boto3.client。"""
+    if not isinstance(func, ast.Attribute) or func.attr != "client":
+        return False
+    return isinstance(func.value, ast.Name) and func.value.id == "boto3"
+
+
+def _is_string_value(node: ast.expr, value: str) -> bool:
+    """判斷語法節點是不是內容剛好等於 value 的字串常數。"""
+    return isinstance(node, ast.Constant) and node.value == value
+
+
+def s3_client_call_lines(tree: ast.Module) -> list[int]:
+    """找出所有 boto3.client("s3") 呼叫的行號；服務名稱可以用位置參數或 service_name 關鍵字帶入。"""
+    lines = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not _is_boto3_client(node.func):
+            continue
+        by_position = bool(node.args) and _is_string_value(node.args[0], "s3")
+        by_keyword = any(kw.arg == "service_name" and _is_string_value(kw.value, "s3") for kw in node.keywords)
+        if by_position or by_keyword:
+            lines.append(node.lineno)
+    return lines
+
+
+class ArchitectureBoundaryTests(unittest.TestCase):
+    """檢查 src/ 底下的每個 .py 檔都守住模組邊界；失敗時會列出違規的檔案與行號。"""
+
+    def assert_no_violations(self, locations: list[str], rule: str, reason: str) -> None:
+        """違規位置必須是空的；不是空的就以正體中文列出被違反的規則、原因與每個違規位置。"""
+        if not locations:
+            return
+        header = f"違反模組邊界規則：{rule}"
+        listing = "\n".join(f"  {location}" for location in sorted(locations))
+        self.fail(f"{header}\n原因：{reason}\n違規位置：\n{listing}")
+
+    def test_only_storage_s3_creates_s3_client(self):
+        """S3 client 只能由 storage/s3.py 建立，其他模組不能自己呼叫 boto3.client("s3")。
+
+        讀寫 S3 都集中在這一個出口，bucket 名稱與錯誤處理才不會散落在各個模組。
+        """
+        violations = []
+        for source in load_sources():
+            if source.path == S3_CLIENT_FILE:
+                continue
+            for line in s3_client_call_lines(source.tree):
+                violations.append(format_location(source.path, line))
+        self.assert_no_violations(
+            violations,
+            rule="只有 storage/s3.py 可以呼叫 boto3.client('s3')",
+            reason="S3 要集中從 storage/s3.py 進出，其他模組自己建立 client 會讓設定與錯誤處理分散各處",
+        )
+
+    def test_only_storage_s3_and_workers_import_boto3(self):
+        """只有 storage/s3.py 與 workers.py 可以匯入 boto3（任何匯入寫法都算）。
+
+        storage/s3.py 負責 S3，workers.py 負責以 Lambda 派送背景工作，其他模組不該直接碰 AWS SDK。
+        """
+        violations = disallowed_importers("boto3", lambda path: path in BOTO3_IMPORT_FILES)
+        self.assert_no_violations(
+            violations,
+            rule="只有 storage/s3.py 與 workers.py 可以匯入 boto3",
+            reason="storage/s3.py 負責 S3，workers.py 負責呼叫 Lambda，其他模組不該直接碰 AWS SDK",
+        )
+
+    def test_only_storage_s3_imports_botocore(self):
+        """只有 storage/s3.py 可以匯入 botocore（任何匯入寫法都算）。
+
+        S3 的錯誤已在 storage/s3.py 轉成它自己的例外，其他模組不必也不該認得 botocore 的錯誤型別。
+        """
+        violations = disallowed_importers("botocore", lambda path: path == S3_CLIENT_FILE)
+        self.assert_no_violations(
+            violations,
+            rule="只有 storage/s3.py 可以匯入 botocore",
+            reason="S3 的錯誤在 storage/s3.py 就轉成自己的例外，其他模組不必也不該認得 botocore",
+        )
+
+    def test_key_prefixes_are_only_defined_in_storage_keys(self):
+        """以 jobs/ 或 packages/ 開頭的字串常數只能出現在 storage/keys.py。
+
+        所有 S3 存放位置只在 storage/keys.py 定義一次，之後調整位置（例如 GitHub issue #72）只需要改那一處。
+        以語法樹比對字串常數（含 f-string 的固定片段），模組、類別、函式的 docstring 與註解不算，
+        所以文件裡提到路徑不會誤判。
+        """
+        violations = []
+        for source in load_sources():
+            if source.path == KEYS_FILE:
+                continue
+            for line, value in string_constants(source.tree):
+                if value.startswith(KEY_PREFIXES):
+                    violations.append(format_location(source.path, line))
+        self.assert_no_violations(
+            violations,
+            rule="以 jobs/ 或 packages/ 開頭的字串只能出現在 storage/keys.py",
+            reason="存放位置只在 storage/keys.py 定義一次，調整位置（例如 #72）時才只需要改一處",
+        )
+
+    def test_only_jobs_package_imports_jobs_repository(self):
+        """只有 jobs/ 套件底下的模組可以匯入 jobs.repository。
+
+        其他套件要取得任務一律經由 jobs.service，才不會繞過任務規則（例如 AI 任務的逾時收斂）。
+        """
+        violations = disallowed_importers("jobs.repository", lambda path: path.startswith("jobs/"))
+        self.assert_no_violations(
+            violations,
+            rule="只有 jobs/ 套件底下的模組可以匯入 jobs.repository",
+            reason="其他套件取得任務一律經由 jobs.service，才不會繞過任務規則（例如 AI 逾時收斂）",
+        )
+
+    def test_only_packager_package_imports_packager_repository(self):
+        """只有 packager/ 套件底下的模組可以匯入 packager.repository。
+
+        跨套件只經由對方的 service，之後打包拆成獨立服務時，需要改成跨服務呼叫的地方才會集中。
+        """
+        violations = disallowed_importers("packager.repository", lambda path: path.startswith("packager/"))
+        self.assert_no_violations(
+            violations,
+            rule="只有 packager/ 套件底下的模組可以匯入 packager.repository",
+            reason="跨套件只經由對方的 service，之後拆成獨立服務時，要改的呼叫點才會集中",
+        )
+
+    def test_only_repositories_import_storage(self):
+        """只有 jobs/repository.py 與 packager/repository.py 可以匯入 storage（含 storage.s3、storage.keys）。
+
+        匯入方向固定為 routes／worker → service → repository → storage，service 與入口不直接碰 S3。
+        """
+        violations = disallowed_importers("storage", lambda path: path in REPOSITORY_FILES)
+        self.assert_no_violations(
+            violations,
+            rule="只有 jobs/repository.py 與 packager/repository.py 可以匯入 storage",
+            reason="匯入方向固定為 routes／worker → service → repository → storage，service 不直接碰 S3",
+        )
+
+    def test_job_store_package_has_no_python_files(self):
+        """src 底下的 job_store 資料夾不能再有任何 .py 檔。
+
+        job_store 已被 jobs、packager 與 storage 取代，留著舊檔會讓人誤用兩套存取方式。
+        只檢查 .py 檔，不檢查資料夾是否存在：本機可能留著沒有被 git 追蹤的 __pycache__。
+        """
+        leftovers = []
+        for file in sorted(JOB_STORE_DIR.rglob("*.py")):
+            leftovers.append(file.relative_to(SRC_DIR).as_posix())
+        self.assert_no_violations(
+            leftovers,
+            rule="src 底下的 job_store 資料夾不可以有任何 .py 檔",
+            reason="job_store 已被 jobs、packager 與 storage 取代，留著舊檔會讓人誤用兩套存取方式",
+        )
+
+
+class ScanSanityTests(unittest.TestCase):
+    """確認掃描本身有效：路徑寫錯或解析不到檔案時，上面的看守會因為沒東西可查而全部空轉通過，這裡要先擋下來。"""
+
+    def test_scan_covers_expected_modules(self):
+        """掃描結果必須包含看守規則直接點名的模組，且套件的 __init__.py 要以套件名稱收錄。"""
+        modules = {source.module for source in load_sources()}
+        expected = {"storage.s3", "storage.keys", "jobs.repository", "packager.repository", "workers", "packager"}
+        missing = sorted(expected - modules)
+        message = f"掃描結果缺少這些模組：{missing}；src 路徑或掃描方式可能寫錯，其他看守會因此空轉通過"
+        self.assertEqual(missing, [], message)
+
+    def test_s3_client_rule_finds_storage_s3(self):
+        """規則 1 必須在 storage/s3.py 剛好找到一次 boto3.client("s3")，確認判斷方式真的認得它。"""
+        lines = s3_client_call_lines(get_source(S3_CLIENT_FILE).tree)
+        message = "storage/s3.py 應該剛好有一次 boto3.client('s3')，沒找到代表判斷方式寫錯了"
+        self.assertEqual(len(lines), 1, message)
+
+    def test_key_prefix_rule_finds_storage_keys(self):
+        """規則 4 必須在 storage/keys.py 找到以 jobs/ 與 packages/ 開頭的字串常數，確認字串掃描真的認得它們。"""
+        values = [value for _, value in string_constants(get_source(KEYS_FILE).tree)]
+        for prefix in KEY_PREFIXES:
+            with self.subTest(prefix=prefix):
+                matched = [value for value in values if value.startswith(prefix)]
+                message = f"storage/keys.py 應該有以 {prefix} 開頭的字串常數，沒找到代表字串掃描寫錯了"
+                self.assertTrue(matched, message)
+
+    def test_import_rules_find_real_importers(self):
+        """各匯入規則要實際看得到目前程式裡的匯入，確認匯入解析沒有漏掉 from x import y 這種寫法。"""
+        expected = {
+            "boto3": {"storage/s3.py", "workers.py"},
+            "botocore": {"storage/s3.py"},
+            "jobs.repository": {"jobs/service.py"},
+            "packager.repository": {"packager/service.py"},
+            "storage": {"jobs/repository.py", "packager/repository.py"},
+        }
+        for module, paths in expected.items():
+            with self.subTest(module=module):
+                found = {path for path, _ in importers_of(module)}
+                message = f"{module} 應該至少被 {sorted(paths)} 匯入，掃描到的是 {sorted(found)}"
+                self.assertLessEqual(paths, found, message)
+
+
+class ScanHelperTests(unittest.TestCase):
+    """用小段的程式碼確認掃描用的輔助函式行為正確，不依賴真正的 src。"""
+
+    def test_module_names_follow_path(self):
+        """模組名稱由路徑推得：一般檔案是點分隔的路徑，套件的 __init__.py 是套件名稱，最上層檔案沒有所在套件。"""
+        cases = [
+            ("jobs/repository.py", "jobs.repository", "jobs"),
+            ("packager/__init__.py", "packager", "packager"),
+            ("workers.py", "workers", ""),
+        ]
+        for path, module, package in cases:
+            with self.subTest(path=path):
+                source = build_source(path, "")
+                self.assertEqual((source.module, source.package), (module, package))
+
+    def test_imports_list_candidate_modules(self):
+        """import a.b 只列 a.b；from a import b 同時列 a 與 a.b，因為 b 可能是子模組。"""
+        lines = [
+            "import boto3.session",
+            "from storage import keys, s3",
+            "from botocore.exceptions import ClientError",
+        ]
+        statements = find_imports(build_source("app.py", "\n".join(lines)))
+        found = {statement.line: statement.candidates for statement in statements}
+        self.assertEqual(found[1], ("boto3.session",))
+        self.assertEqual(found[2], ("storage", "storage.keys", "storage.s3"))
+        self.assertEqual(found[3], ("botocore.exceptions", "botocore.exceptions.ClientError"))
+
+    def test_relative_imports_resolve_to_absolute_names(self):
+        """相對匯入要依檔案所在的套件解析成絕對名稱：from . 是自己的套件，from .. 往上一層。"""
+        lines = [
+            "from . import repository",
+            "from .base import Base",
+            "from .. import helper",
+        ]
+        statements = find_imports(build_source("jobs/service.py", "\n".join(lines)))
+        found = {statement.line: statement.candidates for statement in statements}
+        self.assertEqual(found[1], ("jobs", "jobs.repository"))
+        self.assertEqual(found[2], ("jobs.base", "jobs.base.Base"))
+        self.assertEqual(found[3], ("helper",))
+
+    def test_module_matching_accepts_only_same_or_child_modules(self):
+        """等於該模組或是它底下的子模組才算匯入；名稱只是開頭相同的另一個模組不算。"""
+        cases = [
+            ("boto3", "boto3", True),
+            ("boto3.session", "boto3", True),
+            ("boto3x", "boto3", False),
+            ("jobs.repository.Store", "jobs.repository", True),
+            ("jobs.repository_extra", "jobs.repository", False),
+            ("jobs", "jobs.repository", False),
+        ]
+        for candidate, module, expected in cases:
+            with self.subTest(candidate=candidate, module=module):
+                self.assertEqual(_matches_module(candidate, module), expected)
+
+    def test_string_scan_skips_docstrings_but_keeps_fstring_parts(self):
+        """字串掃描要排除模組、類別、函式（含 async）的 docstring，但保留一般字串與 f-string 的固定片段。"""
+        lines = [
+            "'''jobs/module'''",
+            "class A:",
+            "    '''jobs/class'''",
+            "def f():",
+            "    '''packages/function'''",
+            "    return 'jobs/value'",
+            "async def g():",
+            "    '''packages/async'''",
+            "    return f'packages/{name}/x'",
+        ]
+        tree = build_source("sample.py", "\n".join(lines)).tree
+        values = {value for _, value in string_constants(tree)}
+        self.assertEqual(values, {"jobs/value", "packages/", "/x"})
+
+    def test_s3_client_scan_matches_only_boto3_s3_client(self):
+        """只有服務名稱是 s3 的 boto3.client 呼叫算數（位置參數或 service_name 都可以），其他呼叫不能誤判。"""
+        lines = [
+            "import boto3",
+            "a = boto3.client('s3')",
+            "b = boto3.client(service_name='s3')",
+            "c = boto3.client('lambda')",
+            "d = other.client('s3')",
+            "e = boto3.resource('s3')",
+        ]
+        tree = build_source("sample.py", "\n".join(lines)).tree
+        self.assertEqual(s3_client_call_lines(tree), [2, 3])
+
+
+if __name__ == "__main__":
+    unittest.main()

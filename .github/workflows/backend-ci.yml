@@ -5,12 +5,15 @@ name: Backend CI
 # 合併到 main 之後，Backend CI 成功會接著觸發 Backend CD，CD 依版號決定要部署還是略過：
 # 版號已經發布過（已有對應的 backend-v tag）時，CD 不會部署，並以 notice 列出沒有部署的變更。
 # 所以只改這份 CI 檔、共用模板的一致性檢查或測試環境參數檔的合併，不必 bump 版號，Backend CD 也不會因此失敗。
+# Python 與 Go 共用的任務案例（contracts/job/）也在這份 CI 的觸發範圍內，變動時 Backend CI 與 Backend Go CI 都會執行。
 # API Gateway 的模板與參數檔不在這份 CI 的觸發範圍：它們由 Platform CI 檢查、Platform CD 部署（見 platform-ci.yml）。
 on:
   push:
     branches: [main]
     paths:
       - 'apps/backend/**'
+      # Python 與 Go 共用的任務案例（contracts/job/）：變動時兩個後端的 CI 都要執行（Backend Go CI 也監聽這個資料夾）。
+      - 'contracts/job/**'
       # photo-resources 模板與它的兩個參數檔（正式與測試），變更都要先通過這裡的檢查：
       # 模板與正式參數檔的變更會經由 Backend CD 部署到正式環境（版號已發布時略過），測試環境的參數檔只影響測試環境。
       # 刻意不含 infra/ai-parser.yaml：AI 解析器模板的變更不會觸發 Backend CI，也不會部署 Python 的正式 stack。
@@ -28,6 +31,8 @@ on:
     branches: [main]
     paths:
       - 'apps/backend/**'
+      # Python 與 Go 共用的任務案例（contracts/job/）：變動時兩個後端的 CI 都要執行（Backend Go CI 也監聽這個資料夾）。
+      - 'contracts/job/**'
       # photo-resources 模板與它的兩個參數檔（正式與測試），變更都要先通過這裡的檢查：
       # 模板與正式參數檔的變更會經由 Backend CD 部署到正式環境（版號已發布時略過），測試環境的參數檔只影響測試環境。
       # 刻意不含 infra/ai-parser.yaml：AI 解析器模板的變更不會觸發 Backend CI，也不會部署 Python 的正式 stack。

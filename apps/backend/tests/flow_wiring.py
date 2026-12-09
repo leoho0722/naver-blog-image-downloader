@@ -5,7 +5,8 @@
 """
 
 import json
-from collections.abc import Iterable
+import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,15 +26,31 @@ from flow_fakes import (
     lambda_context,
 )
 
-# 後端在匯入時就會建立 S3 client；匯入期間先換成假物件，避免去讀本機的 AWS 設定
-with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
-    import app
-    from routes import photos as _photos_route
-
 from data_models import DownloadResult
 
-# Python 與 Go 共用的任務案例檔
-SHARED_JOB_CASES_PATH = Path(__file__).parent / "fixtures" / "ai-photo-jobs.json"
+# 流程測試用的 bucket 名稱，刻意不同於正式的預設名稱，這樣才分得出後端有沒有照環境變數去讀
+TEST_BUCKET_NAME = "naver-flow-test-bucket"
+
+# 後端在匯入時就會讀取 S3_BUCKET_NAME，所以這行必須放在匯入後端之前，之後才設定就來不及了。
+# 不能沿用預設名稱，因為預設名稱就是正式 bucket 的名稱。後端搬移時若讀錯變數名，
+# 或直接寫死預設值，用預設名稱測試仍會通過，bucket 檢查就抓不到這個錯誤。
+# 這裡直接指定，即使開發者的環境已設定變數也會換成測試名稱；不用 setdefault，
+# 否則環境若已設成預設名稱，setdefault 不會覆蓋，bucket 檢查就會悄悄失效。
+os.environ["S3_BUCKET_NAME"] = TEST_BUCKET_NAME
+
+# 後端在匯入時就會建立 S3 client（storage.s3 唯一一個）；匯入期間先換成假物件，避免去讀本機的 AWS 設定
+with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
+    import app
+    from storage import s3 as _storage_s3
+
+# 擷取模組要從 app 已載入的模組裡取，不能在這裡自己匯入：自己匯入也會觸發 @worker("photos") 的註冊，
+# app.py 漏掉 import extraction.naver 時測試仍會通過，正式環境的擷取事件卻會被靜默略過。
+# 這樣寫的話，app.py 沒有匯入它時，這裡就會出現 KeyError，所有流程測試都跑不起來。
+_extraction_naver = sys.modules["extraction.naver"]
+
+# Python 與 Go 共用的任務案例檔，放在 repo 根目錄的 contracts/job/cases.json（不屬於任何一個後端）。
+# 這個檔案位於 apps/backend/tests 底下，往上數三層（依序經過 backend、apps）就是 repo 根目錄，所以用 parents[3]。
+SHARED_JOB_CASES_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "cases.json"
 
 
 def load_shared_job_cases() -> dict[str, dict[str, Any]]:
@@ -89,18 +106,13 @@ def _make_extraction_result(total_images, successful_downloads, failure_download
     return DownloadResult(total_images, successful_downloads, failure_downloads, image_urls, errors, elapsed_time)
 
 
-def _route_s3_owners() -> Iterable[Any]:
-    """列出後端目前持有 S3 client 的物件：路由模組的三個 store"""
-    return (_photos_route.job_store, _photos_route.log_store, _photos_route.package_store)
-
-
 def install_backend_fakes(test_case) -> Backend:
     """一次換上全部替身，測試結束時自動還原，回傳接好替身的後端
 
     接線位置：
-    - 路由模組三個 store 的 S3 client（_s3）換成記憶體 S3
+    - storage.s3 模組唯一的 S3 client（_client）換成記憶體 S3
     - boto3.client 換成依服務回傳替身的工廠（派送 worker 時建立的 Lambda client 會拿到 Lambda 替身）
-    - 路由模組的 Playwright 擷取函式換成擷取替身
+    - 擷取模組（extraction.naver）的 Playwright 擷取函式換成擷取替身
     - httpx.AsyncClient 換成走替身傳輸層的用戶端
     """
     events = EventLog()
@@ -112,9 +124,9 @@ def install_backend_fakes(test_case) -> Backend:
     test_case.addCleanup(extraction.assert_all_arranged)
     images = FakeImageServer()
 
-    patchers = [mock.patch.object(owner, "_s3", s3) for owner in _route_s3_owners()]
+    patchers = [mock.patch.object(_storage_s3, "_client", s3)]
     patchers.append(mock.patch.object(boto3, "client", new=aws.client))
-    patchers.append(mock.patch.object(_photos_route, "download_images_from_naver_blog", new=extraction))
+    patchers.append(mock.patch.object(_extraction_naver, "download_images_from_naver_blog", new=extraction))
     patchers.append(mock.patch.object(httpx, "AsyncClient", new=images.client_factory))
     for patcher in patchers:
         patcher.start()
