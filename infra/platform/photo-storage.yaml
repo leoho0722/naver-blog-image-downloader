@@ -8,12 +8,11 @@ Description: 測試與正式共用的照片儲存資源 (照片服務與 AI 解�
 # 加密、生命週期的到期天數與公開存取封鎖等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後再部署。
 #
 # 這份模板只放 S3 資源，不放 Lambda 函式與 IAM 資源：函式與它的角色、政策在 infra/photo-resources.yaml (Python) 與 infra/ai-parser.yaml (Go)。
-# 由平台發版線負責部署 (版號檔 infra/platform/VERSION)。
-# 這份模板的 stack 以資源匯入建立 (把既有的儲存桶接管進來，做法見 infra/README.md 的「重新匯入正式資源」)，
-# 在平台發版線接手部署之前，Platform CD 還不會部署這份模板。
+# 由平台發版線負責部署 (版號檔 infra/platform/VERSION)：Platform CD 先更新 prod-photo-storage，成功後才更新 prod-api-gateway。
+# 兩個環境的 stack 都是以資源匯入建立的 (把既有的儲存桶接管進來)；stack 不見了要重新接管時，做法見 infra/README.md 的「重新匯入正式資源」。
 #
-# stack 之間的介面：匯出 <環境>-PhotoBucketName，給同一環境的 photo-resources 與 ai-parser 使用。
-# 搬移期間這兩個後端先以參數 PhotoBucketName 取得儲存桶名稱，之後再改回以 Fn::ImportValue 匯入這個 export。
+# stack 之間的介面：匯出 <環境>-PhotoBucketName，給同一環境的 photo-resources 與 ai-parser 以 Fn::ImportValue 匯入。
+# 建立順序是 photo-storage -> photo-resources -> ai-parser -> api-gateway。
 
 Parameters:
   # 環境名稱，只接受 test 與 prod。沒有預設值，每次部署都必須明確傳入 (由參數檔提供)。
@@ -140,7 +139,6 @@ Resources:
         Status: !FindInMap [EnvironmentSettings, !Ref Environment, BucketVersioning]
 
 # 其他 stack 一律以 Fn::ImportValue 取得這個值，不自己重新推導。export 一旦被匯入就不能改名或移除。
-# 搬移期間照片服務與 AI 解析器還沒有匯入它 (先以參數取得)，之後才改回匯入。
 Outputs:
   PhotoBucketName:
     Description: 儲存桶名稱，給同一環境的照片服務與 AI 解析器 stack 匯入。

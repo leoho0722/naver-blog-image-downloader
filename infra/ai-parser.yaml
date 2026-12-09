@@ -12,7 +12,7 @@ Description: 測試與正式共用的 Go AI 解析器資源 (Go Lambda 函式、
 # 兩個環境的差異只有 Conditions 區段的條件 (目前只有「是否套用權限邊界」)，每個條件都以「功能」命名。
 #
 # 模型、圖片主機清單、記憶體、逾時與日誌保留天數等設計上固定的值，直接寫在資源裡，不做成參數：
-# 要改就改模板，經 PR 審查後再部署。只有 Go 映像位址、Anthropic secret ARN，以及搬移期間的儲存桶名稱 PhotoBucketName 這幾個值由部署時傳入。
+# 要改就改模板，經 PR 審查後再部署。只有 Go 映像位址與 Anthropic secret ARN 這兩個值由部署時傳入。
 #
 # 不設定保留並行數 (ReservedConcurrentExecutions)：帳戶的 Lambda 並行上限只有 10，無法替任何函式保留並行數，
 # AI 費用改由 API stage 的節流限制 (見 infra/platform/api-gateway.yaml)：測試環境整個 stage 節流，
@@ -21,9 +21,9 @@ Description: 測試與正式共用的 Go AI 解析器資源 (Go Lambda 函式、
 # 做法見 infra/README.md 的「AI 費用的緊急關閉」。
 #
 # stack 之間的介面 (名稱一律以「<環境>-」開頭)：
-#   - 儲存桶名稱在搬移期間以參數 PhotoBucketName 傳入 (正式的值寫在參數檔)，這份模板目前不匯入任何 export。
+#   - 匯入 <環境>-PhotoBucketName：photo-storage stack (infra/platform/photo-storage.yaml) 匯出的儲存桶名稱，以 Fn::ImportValue 取得，不自己重新推導。
 #   - 匯出 <環境>-GoFunctionArn：給 api-gateway stack 的 /api/photos/agent 路由匯入。
-# 建立順序是 photo-resources -> ai-parser -> api-gateway。
+# 建立順序是 photo-storage -> photo-resources -> ai-parser -> api-gateway。
 
 Parameters:
   # 環境名稱，只接受 test 與 prod。沒有預設值，每次部署都必須明確傳入 (由參數檔提供)。
@@ -32,7 +32,7 @@ Parameters:
     AllowedValues:
       - test
       - prod
-    Description: 部署的環境名稱，決定條件的結果，也是匯出函式 ARN 時 export 名稱的前綴。
+    Description: 部署的環境名稱，決定條件的結果，也是匯入儲存桶名稱與匯出函式 ARN 時 export 名稱的前綴。
 
   # Go 映像的完整位址，以 SHA-256 摘要 (digest) 固定版本。由部署流程在每次部署時傳入，不寫進參數檔。
   GoImageUri:
@@ -50,17 +50,6 @@ Parameters:
     Description: 存放 Anthropic 金鑰的 Secrets Manager secret 的完整 ARN；函式在執行時才從這個 secret 讀取金鑰。
     AllowedPattern: '^arn:(aws|aws-us-gov|aws-cn):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$'
     ConstraintDescription: 請填入完整的 Secrets Manager secret ARN。
-
-  # 共用照片儲存桶的名稱。搬移期間暫時由這裡傳入，取代原本從 photo-resources 匯入的寫法 (匯入 <環境>-PhotoBucketName)。
-  # 正式環境的值寫在參數檔 infra/params/prod-ai-parser.json。
-  # 測試環境的值是 CloudFormation 自動產生的名稱，只存在 stack 上：只需在本機部署時給定一次，之後的部署省略，
-  # 由 aws cloudformation deploy 沿用 stack 上既有的值。
-  # 這個參數沒有預設值，也不接受空字串，避免沒給值時部署出 S3_BUCKET_NAME 為空的 Go 函式。
-  PhotoBucketName:
-    Type: String
-    Description: 共用照片儲存桶的名稱，Go 函式的 S3_BUCKET_NAME 與角色的 S3 權限都使用它。
-    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
-    ConstraintDescription: 儲存桶名稱必須是 3 到 63 個小寫英數字、句點或連字號。
 
 # 條件一律以「功能」命名。條件只在這個區段由 Environment 推得一次，資源只引用條件名稱，
 # 不直接比對環境名稱；日後新增環境或調整差異時，只需要改這個區段。
@@ -126,18 +115,24 @@ Resources:
                 Resource:
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-go-photo-parser"
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-go-photo-parser:*"
-              # 儲存桶名稱來自參數 PhotoBucketName (搬移期間的過渡寫法)。
+              # 儲存桶名稱來自 photo-storage stack 的 export；Fn::Sub 不能直接放 Fn::ImportValue，要放在變數對照裡。
               - Sid: ReadAndWriteJobObjects
                 Effect: Allow
                 Action:
                   - s3:GetObject
                   - s3:PutObject
-                Resource: !Sub "arn:${AWS::Partition}:s3:::${PhotoBucketName}/jobs/*"
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${BucketName}/jobs/*"
+                  - BucketName:
+                      Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
               - Sid: CheckJobObjectExistence
                 Effect: Allow
                 Action:
                   - s3:ListBucket
-                Resource: !Sub "arn:${AWS::Partition}:s3:::${PhotoBucketName}"
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${BucketName}"
+                  - BucketName:
+                      Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
               # 只授權讀取傳入的那一個 secret，不使用萬用字元，也不涵蓋其他 secret。
               - Sid: ReadAnthropicSecret
                 Effect: Allow
@@ -160,8 +155,9 @@ Resources:
       Description: Go AI photo parser that extracts Naver blog photos with an Anthropic model.
       Environment:
         Variables:
-          # 任務暫存檔所在的儲存桶，與 Python 函式使用同一個。
-          S3_BUCKET_NAME: !Ref PhotoBucketName
+          # 任務暫存檔所在的儲存桶，與 Python 函式使用同一個，名稱由 photo-storage stack 匯出。
+          S3_BUCKET_NAME:
+            Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
           # 核准的圖片主機清單 (逗號分隔)，與 Python 函式的 AI_IMAGE_HOSTS 是同一份；Go 程式只接受核准清單內的主機。
           AI_IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net
           # 呼叫的 Anthropic 模型名稱，直接寫在模板；要換模型就改這裡，經 PR 審查後部署。

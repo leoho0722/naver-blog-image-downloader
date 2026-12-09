@@ -240,7 +240,7 @@ func TestBackendGoCDCallerPassesGoInputs(t *testing.T) {
 	requirePathsExist(t, "Release Notes 的路徑", notes)
 }
 
-// spectra-scenario: delivery-pipelines / Release the first platform version
+// spectra-scenario: delivery-pipelines / Release a platform version
 // TestBackendCDCallersPassSameRegion 確認 Backend CD、Backend Go CD 與 Platform CD 三個呼叫端傳入的 aws_region 非空而且相同。
 // 區域不是機密，但 AWS_REGION 只是 production environment 的變數，呼叫的 job 沒有 environment 讀不到它，
 // 所以三個呼叫端 (backend-cd.yml、backend-go-cd.yml、platform-cd.yml) 各自直接寫出區域，沒有單一來源。

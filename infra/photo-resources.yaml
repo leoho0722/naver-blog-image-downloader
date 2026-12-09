@@ -7,7 +7,8 @@ Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、
 #   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
 # 記憶體、逾時與圖片主機清單等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Backend CD 部署。
 # Go AI 解析器的資源不放在這份模板 (見 infra/ai-parser.yaml)，這裡只放 Python 函式與它的角色、政策與日誌群組。
-# 共用的 S3 儲存桶已搬到 infra/platform/photo-storage.yaml (由平台發版線管理)，這份模板只使用它的名稱。
+# 共用的 S3 儲存桶在 infra/platform/photo-storage.yaml (由平台發版線管理)，這份模板只使用它的名稱：
+# 儲存桶名稱以 Fn::ImportValue 匯入 photo-storage stack 匯出的 <環境>-PhotoBucketName，不自己重新推導，所以同一環境的 photo-storage stack 必須先存在。
 
 Parameters:
   # 環境名稱，只接受 test 與 prod。沒有預設值，每次部署都必須明確傳入 (由參數檔提供)。
@@ -16,7 +17,7 @@ Parameters:
     AllowedValues:
       - test
       - prod
-    Description: 部署的環境名稱，決定 Mappings 與條件的結果。
+    Description: 部署的環境名稱，決定 Mappings 與條件的結果，也是匯入儲存桶名稱與匯出函式 ARN 時 export 名稱的前綴。
 
   # Python 映像的完整位址，以 SHA-256 摘要 (digest) 固定版本。由部署流程在每次部署時傳入，不寫進參數檔。
   PythonImageUri:
@@ -70,18 +71,6 @@ Parameters:
     Description: 寫入日誌用的受管政策的 IAM 路徑，必須以 "/" 開頭與結尾。
     AllowedPattern: '^/([A-Za-z0-9+=,.@_-]+/)*$'
     ConstraintDescription: 路徑必須以 "/" 開頭與結尾，例如 / 或 /service-role/。
-
-  # 共用照片儲存桶的名稱。儲存桶由 photo-storage stack (infra/platform/photo-storage.yaml) 管理，
-  # 搬移期間暫時由這裡以參數取得，之後會改回匯入 <環境>-PhotoBucketName。
-  # 正式環境的值寫在參數檔 infra/params/prod-photo-resources.json。
-  # 測試環境的值是 CloudFormation 自動產生的名稱，只存在 stack 上：只需在本機部署時給定一次，之後的部署省略，
-  # 由 aws cloudformation deploy 沿用 stack 上既有的值。
-  # 這個參數沒有預設值，也不接受空字串，避免沒給值時部署出 S3_BUCKET_NAME 為空的 Python 函式。
-  PhotoBucketName:
-    Type: String
-    Description: 共用照片儲存桶的名稱 (由 photo-storage stack 管理)，Python 函式的 S3_BUCKET_NAME 與 S3 權限都使用它。
-    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
-    ConstraintDescription: 儲存桶名稱必須是 3 到 63 個小寫英數字、句點或連字號。
 
 # 以 Environment 為鍵的固定值：兩個環境不同時才放在這裡，改這些值就是改模板。
 Mappings:
@@ -202,13 +191,18 @@ Resources:
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
+          # 以下四個 S3 權限的儲存桶名稱，都來自 photo-storage stack 的 export；
+          # Fn::Sub 不能直接放 Fn::ImportValue，要放在變數對照裡。
           # 一般與 AI 任務的暫存檔。
           - Sid: S3JobStorage
             Effect: Allow
             Action:
               - s3:PutObject
               - s3:GetObject
-            Resource: !Sub "arn:${AWS::Partition}:s3:::${PhotoBucketName}/jobs/*"
+            Resource: !Sub
+              - "arn:${AWS::Partition}:s3:::${BucketName}/jobs/*"
+              - BucketName:
+                  Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
           # 打包下載的 ZIP。
           - Sid: S3PackageStorage
             Effect: Allow
@@ -216,14 +210,20 @@ Resources:
               - s3:PutObject
               - s3:GetObject
               - s3:HeadObject
-            Resource: !Sub "arn:${AWS::Partition}:s3:::${PhotoBucketName}/packages/*"
+            Resource: !Sub
+              - "arn:${AWS::Partition}:s3:::${BucketName}/packages/*"
+              - BucketName:
+                  Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
           # 測試環境：中斷的分段上傳要能清除。
           - !If
             - CleanUpIncompleteUploads
             - Sid: S3PackageUploadAbort
               Effect: Allow
               Action: s3:AbortMultipartUpload
-              Resource: !Sub "arn:${AWS::Partition}:s3:::${PhotoBucketName}/packages/*"
+              Resource: !Sub
+                - "arn:${AWS::Partition}:s3:::${BucketName}/packages/*"
+                - BucketName:
+                    Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
             - !Ref AWS::NoValue
           # 測試環境：確認物件是否存在需要對整個儲存桶的列舉權限。
           - !If
@@ -231,7 +231,10 @@ Resources:
             - Sid: S3BucketObjectCheck
               Effect: Allow
               Action: s3:ListBucket
-              Resource: !Sub "arn:${AWS::Partition}:s3:::${PhotoBucketName}"
+              Resource: !Sub
+                - "arn:${AWS::Partition}:s3:::${BucketName}"
+                - BucketName:
+                    Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
             - !Ref AWS::NoValue
           # 自呼叫 (以非同步方式呼叫自己跑背景工作)：同時涵蓋不帶版本的函式 ARN 與任何帶版本或別名 (alias) 的 ARN (:*)，
           # 日後改用 alias 或版本 ARN 時自呼叫才不會被拒絕。
@@ -294,7 +297,9 @@ Resources:
       Description: !FindInMap [EnvironmentSettings, !Ref Environment, FunctionDescription]
       Environment:
         Variables:
-          S3_BUCKET_NAME: !Ref PhotoBucketName
+          # 任務暫存檔與打包 ZIP 所在的儲存桶，名稱由 photo-storage stack 匯出，與 Go 函式使用同一個。
+          S3_BUCKET_NAME:
+            Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
           DEBUG_MODE: !If
             - HasDebugMode
             - !FindInMap [EnvironmentSettings, !Ref Environment, DebugMode]

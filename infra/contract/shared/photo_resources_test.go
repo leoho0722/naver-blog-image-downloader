@@ -28,6 +28,8 @@ const (
 	pythonBasicPolicyID = "PythonBasicExecutionPolicy"
 	// pythonLogGroupID 是日誌群組資源的邏輯名稱。
 	pythonLogGroupID = "PythonLogGroup"
+	// photoBucketID 是 photo-storage 模板裡 S3 儲存桶資源的邏輯名稱：這份模板沒有儲存桶，只在對照儲存桶名稱時讀 photo-storage 模板的這個資源。
+	photoBucketID = "PhotoBucket"
 )
 
 const (
@@ -41,16 +43,21 @@ const (
 	prodPolicyName = "naver-blog-downloader-async-policy"
 	// prodBasicExecutionPolicyName 是正式日誌政策的名稱 (Lambda 主控台產生，依 prod-inventory.md)。
 	prodBasicExecutionPolicyName = "AWSLambdaBasicExecutionRole-e6407ae6-50c6-45de-9bdf-2ad32963a3e8"
-	// prodBucketName 是正式儲存桶的名稱 (依 prod-inventory.md)，儲存桶本身在 photo-storage 模板，正式參數檔以 PhotoBucketName 把名稱傳給這份模板。
+	// prodBucketName 是正式儲存桶的名稱 (依 prod-inventory.md)：儲存桶本身在 photo-storage 模板，
+	// 這份模板與它的參數檔都不能出現這個名稱，名稱一律從 photo-storage stack 的 export 匯入。
 	prodBucketName = "naver-blog-download-jobs"
+	// prodPhotoStorageStack 是正式環境 photo-storage stack 的名稱，也是它的參數檔檔名 (不含副檔名)。
+	prodPhotoStorageStack = "prod-photo-storage"
 )
 
 const (
-	// bucketParameterID 是儲存桶名稱的參數名稱：儲存桶由 photo-storage 模板管理，這份模板只使用它的名稱。
-	bucketParameterID = "PhotoBucketName"
-	// bucketNamePlaceholder 是儲存桶名稱參數 (參數檔沒給值、也沒有預設值) 化簡後的樣子：測試環境屬於這種情況，
-	// 它的名稱由 CloudFormation 產生、只存在 stack，不寫進 repo。
-	bucketNamePlaceholder = "${PhotoBucketName}"
+	// removedBucketParameter 是曾經用來傳入儲存桶名稱的參數名稱：現在儲存桶名稱一律匯入 <環境>-PhotoBucketName，
+	// 模板不能再宣告這個參數，兩個參數檔也不能再給它。
+	removedBucketParameter = "PhotoBucketName"
+	// bucketExportName 是匯入儲存桶名稱時，export 名稱在模板裡的寫法 (Fn::Sub 的樣板字串)。
+	bucketExportName = "${Environment}-PhotoBucketName"
+	// bucketOutputName 是 photo-storage 模板輸出儲存桶名稱的輸出名稱，export 名稱就是 bucketExportName。
+	bucketOutputName = "PhotoBucketName"
 	// bucketArnPrefix 是 S3 儲存桶 ARN 在儲存桶名稱之前的部分，分區用佔位符。
 	bucketArnPrefix = "arn:${AWS::Partition}:s3:::"
 )
@@ -105,14 +112,15 @@ func expectedFunctionName(stackName string) string {
 	return testDerivedFunctionName
 }
 
-// expectedBucketName 回傳某個環境的儲存桶名稱參數 PhotoBucketName 化簡後的樣子：
-// 正式環境的參數檔給了值，化簡後就是那個名稱；
-// 測試環境的參數檔沒給值、參數也沒有預設值 (名稱只存在 stack)，化簡後維持 ${PhotoBucketName} 佔位符。
-func expectedBucketName(stackName string) string {
-	if stackName == photoResourcesStackProd {
-		return prodBucketName
-	}
-	return bucketNamePlaceholder
+// importedBucketExport 回傳某個環境匯入的儲存桶名稱 export：<環境>-PhotoBucketName，環境名稱取自 stack 名稱。
+func importedBucketExport(stackName string) string {
+	return strings.TrimSuffix(stackName, "-photo-resources") + "-PhotoBucketName"
+}
+
+// importedBucketName 回傳某個環境的儲存桶名稱，放進 Fn::Sub 變數 (組成 S3 ARN) 時化簡後的樣子：
+// ${ImportValue:<環境>-PhotoBucketName} (見 importPlaceholderOpen)。
+func importedBucketName(stackName string) string {
+	return importPlaceholderOpen + importedBucketExport(stackName) + "}"
 }
 
 // functionVariables 回傳 Python 函式的環境變數 (化簡後)。
@@ -173,10 +181,10 @@ func TestPhotoResourcesResourceSet(t *testing.T) {
 }
 
 // TestPhotoResourcesParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod、映像參數沒有預設值
-// (每次部署都要明確傳入)、儲存桶名稱 PhotoBucketName 沒有預設值也不接受空字串
-// (沒給值時要讓部署失敗，避免部署出 S3_BUCKET_NAME 為空的 Python 函式)；
+// (每次部署都要明確傳入)；
 // 而且沒有 AI 解析器的開關參數 EnableAiParser (AI_IMAGE_HOSTS 兩個環境一律設定，見 TestSharedFilesHaveNoAiParserSwitch)，
-// 也沒有網頁來源參數 WebOrigin (儲存桶已搬到 photo-storage 模板，CORS 由那份模板設定)。
+// 也沒有網頁來源參數 WebOrigin (儲存桶已搬到 photo-storage 模板，CORS 由那份模板設定)，
+// 更沒有儲存桶名稱參數 PhotoBucketName (儲存桶名稱由模板匯入，見 TestPhotoResourcesBucketNameComesFromImport)。
 func TestPhotoResourcesParametersDeclared(t *testing.T) {
 	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
 
@@ -205,52 +213,14 @@ func TestPhotoResourcesParametersDeclared(t *testing.T) {
 		t.Error("模板不應該宣告參數 WebOrigin：儲存桶已搬到 photo-storage 模板，網頁來源改由那份模板的參數 WebOrigin 設定")
 	}
 
-	bucket, declared := tpl.Parameters[bucketParameterID]
-	if !declared {
-		t.Fatalf("模板應該宣告參數 %s", bucketParameterID)
-	}
-	if bucket.Default != nil {
-		t.Errorf("%s 不應該有預設值 (沒給值時要讓部署失敗，不能預設成空字串或某個儲存桶)，實際是 %q", bucketParameterID, *bucket.Default)
-	}
-	bucketPattern := parameterPattern(t, tpl, bucketParameterID)
-	for _, valid := range []string{
-		// 正式的儲存桶名稱。
-		prodBucketName,
-		// 含句點與數字。
-		"my.bucket-name1",
-		// 長度的下限 (3 個字元) 與上限 (63 個字元)。
-		"abc",
-		strings.Repeat("a", 63),
-	} {
-		if !bucketPattern.MatchString(valid) {
-			t.Errorf("%s 的 AllowedPattern 應該接受 %q", bucketParameterID, valid)
-		}
-	}
-	for _, invalid := range []string{
-		// 空字串：沒給值時要讓部署失敗，不能部署出 S3_BUCKET_NAME 為空的函式。
-		"",
-		// 含大寫。
-		"Naver-Blog-Download-Jobs",
-		// 太短 (2 個字元)。
-		"ab",
-		// 太長 (64 個字元)。
-		strings.Repeat("a", 64),
-		// 以連字號開頭。
-		"-naver-blog-download-jobs",
-		// 以連字號結尾。
-		"naver-blog-download-jobs-",
-		// 含底線。
-		"naver_blog_download_jobs",
-	} {
-		if bucketPattern.MatchString(invalid) {
-			t.Errorf("%s 的 AllowedPattern 不應該接受 %q", bucketParameterID, invalid)
-		}
+	if _, declared := tpl.Parameters[removedBucketParameter]; declared {
+		t.Errorf("模板不應該宣告參數 %s：儲存桶名稱改由模板匯入 %s，不從參數傳入", removedBucketParameter, bucketExportName)
 	}
 }
 
 // TestPhotoResourcesParameterFiles 確認兩個參數檔：只含模板宣告的參數、不含映像，
-// Environment 與檔名相符，不含已移除的 EnableAiParser；正式參數檔寫出盤點到的既有名稱 (含儲存桶名稱 PhotoBucketName)，
-// 測試參數檔只有 Environment (名稱由 stack 名稱衍生，儲存桶名稱由 CloudFormation 產生、只存在 stack，不寫進 repo)。
+// Environment 與檔名相符，不含已移除的 EnableAiParser，也不含儲存桶名稱 PhotoBucketName (儲存桶名稱由模板匯入)；
+// 正式參數檔寫出盤點到的既有名稱，測試參數檔只有 Environment (名稱由 stack 名稱衍生)。
 func TestPhotoResourcesParameterFiles(t *testing.T) {
 	prodValues := [][2]string{
 		{"Environment", "prod"},
@@ -260,7 +230,6 @@ func TestPhotoResourcesParameterFiles(t *testing.T) {
 		{"PythonPolicyName", prodPolicyName},
 		{"PythonBasicExecutionPolicyName", prodBasicExecutionPolicyName},
 		{"PythonBasicExecutionPolicyPath", prodRolePath},
-		{"PhotoBucketName", prodBucketName},
 	}
 	testValues := [][2]string{
 		{"Environment", "test"},
@@ -283,6 +252,9 @@ func TestPhotoResourcesParameterFiles(t *testing.T) {
 			}
 			if _, found := view.Given["EnableAiParser"]; found {
 				t.Errorf("%s 的參數檔不應該含有 EnableAiParser：AI 解析器的開關已經移除", stack)
+			}
+			if _, found := view.Given[removedBucketParameter]; found {
+				t.Errorf("%s 的參數檔不應該含有 %s：儲存桶名稱由模板匯入 %s，不從參數傳入", stack, removedBucketParameter, bucketExportName)
 			}
 
 			want := wantValues[stack]
@@ -437,8 +409,7 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 //
 // TestPhotoResourcesFunctionEnvironmentVariables 確認 Python 函式的環境變數：
 // 兩個環境一律有 AI_IMAGE_HOSTS (與 Go 函式共用的核准圖片主機清單) 與 S3_BUCKET_NAME，正式環境另外有 DEBUG_MODE；
-// S3_BUCKET_NAME 由參數 PhotoBucketName 提供：模板裡必須寫成對這個參數的 Ref (不是字面值)，
-// 正式環境化簡後是參數檔給的名稱，測試環境的參數沒有值，化簡後是 ${PhotoBucketName} 佔位符；
+// S3_BUCKET_NAME 匯入 <環境>-PhotoBucketName (photo-storage stack 匯出的儲存桶名稱)；
 // DEBUG_MODE 測試環境不設定 (Python 以「有值就開啟」判斷，連 "false" 都會開啟)。
 // AI_IMAGE_HOSTS 沒有開關：模板裡直接寫成字面值，不是 Fn::If，也不引用任何條件或參數，
 // 所以不論哪個環境、不論給什麼參數值，Python 函式都拿得到它 (取代原本「關閉 AI 解析器時沒有 AI_IMAGE_HOSTS」的檢查)。
@@ -447,14 +418,14 @@ func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
 	testVariables := functionVariables(t, testView)
 	requireFieldNames(t, "測試環境的環境變數", testVariables, "AI_IMAGE_HOSTS", "S3_BUCKET_NAME")
 	requireString(t, "測試環境的 AI_IMAGE_HOSTS", testVariables["AI_IMAGE_HOSTS"], approvedImageHosts)
-	requireString(t, "測試環境的 S3_BUCKET_NAME", testVariables["S3_BUCKET_NAME"], expectedBucketName(photoResourcesStackTest))
+	requireEqual(t, "測試環境的 S3_BUCKET_NAME", testVariables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": importedBucketExport(photoResourcesStackTest)})
 
 	prodView := loadPhotoResources(t, photoResourcesStackProd, nil)
 	prodVariables := functionVariables(t, prodView)
 	requireFieldNames(t, "正式環境的環境變數", prodVariables, "AI_IMAGE_HOSTS", "DEBUG_MODE", "S3_BUCKET_NAME")
 	requireString(t, "正式環境的 AI_IMAGE_HOSTS", prodVariables["AI_IMAGE_HOSTS"], approvedImageHosts)
 	requireString(t, "正式環境的 DEBUG_MODE", prodVariables["DEBUG_MODE"], "true")
-	requireString(t, "正式環境的 S3_BUCKET_NAME", prodVariables["S3_BUCKET_NAME"], expectedBucketName(photoResourcesStackProd))
+	requireEqual(t, "正式環境的 S3_BUCKET_NAME", prodVariables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": importedBucketExport(photoResourcesStackProd)})
 
 	// 模板裡的寫法：兩個環境看到的是同一個純文字字面值，沒有 Fn::If 與條件。
 	for _, view := range []*environmentView{testView, prodView} {
@@ -465,16 +436,6 @@ func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
 		}
 		if _, isFunction := contract.AsIntrinsic(raw); isFunction || raw.Kind != yaml.ScalarNode {
 			t.Errorf("%s：Python 函式的 AI_IMAGE_HOSTS (第 %d 行) 必須直接寫成純文字字面值：它沒有開關，不能用 Fn::If 或任何內建函式", view.Name, raw.Line)
-		}
-
-		// 儲存桶名稱來自參數：寫成對 PhotoBucketName 的 Ref，不能寫成字面值，也不能是 Fn::ImportValue (搬移期間先以參數取得名稱)。
-		bucket, found := contract.Lookup(view.Template.Resources[pythonFunctionID].Properties, "Environment", "Variables", "S3_BUCKET_NAME")
-		if !found {
-			t.Errorf("%s：Python 函式的環境變數裡找不到 S3_BUCKET_NAME", view.Name)
-			continue
-		}
-		if in, isFunction := contract.AsIntrinsic(bucket); !isFunction || in.Name != "Ref" || in.Args.Kind != yaml.ScalarNode || in.Args.Value != bucketParameterID {
-			t.Errorf("%s：Python 函式的 S3_BUCKET_NAME (第 %d 行) 應該寫成 !Ref %s：儲存桶名稱由參數提供，不能寫成字面值或 Fn::ImportValue", view.Name, bucket.Line, bucketParameterID)
 		}
 	}
 }
@@ -530,10 +491,10 @@ func TestPhotoResourcesProductionLogGroup(t *testing.T) {
 
 // TestPhotoResourcesProductionPolicies 確認兩個正式受管政策等於盤點結果：名稱、路徑與完整的 statement 清單
 // (含整個區域的 logs:CreateLogGroup、s3:HeadObject 與自呼叫；存取政策只有 jobs/、packages/ 與自呼叫，沒有任何 s3:ListBucket)；
-// S3 資源的 ARN 由參數 PhotoBucketName 組成，正式環境化簡後是 arn:${AWS::Partition}:s3:::naver-blog-download-jobs 開頭。
+// S3 資源的 ARN 由匯入的 prod-PhotoBucketName 組成，化簡後是 arn:${AWS::Partition}:s3:::${ImportValue:prod-PhotoBucketName} 開頭。
 func TestPhotoResourcesProductionPolicies(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
-	bucketArn := bucketArnPrefix + expectedBucketName(photoResourcesStackProd)
+	bucketArn := bucketArnPrefix + importedBucketName(photoResourcesStackProd)
 
 	basic := view.properties(t, pythonBasicPolicyID)
 	requireFieldNames(t, "正式日誌政策", basic, "ManagedPolicyName", "Path", "PolicyDocument")
@@ -590,10 +551,10 @@ func TestPhotoResourcesTestEnvironmentResources(t *testing.T) {
 
 // TestPhotoResourcesTestEnvironmentPolicies 確認測試環境兩個受管政策的 statement：
 // 沒有整個區域的 logs:CreateLogGroup，另有清除中斷上傳與對整個儲存桶列舉的權限；
-// S3 資源的 ARN 由參數 PhotoBucketName 組成，測試環境的參數沒有值，化簡後是 arn:${AWS::Partition}:s3:::${PhotoBucketName} 開頭。
+// S3 資源的 ARN 由匯入的 test-PhotoBucketName 組成，化簡後是 arn:${AWS::Partition}:s3:::${ImportValue:test-PhotoBucketName} 開頭。
 func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackTest, nil)
-	bucketArn := bucketArnPrefix + expectedBucketName(photoResourcesStackTest)
+	bucketArn := bucketArnPrefix + importedBucketName(photoResourcesStackTest)
 
 	requirePolicyVersion(t, view, pythonBasicPolicyID)
 	requireEqual(t, "測試日誌政策的 statement", view.policyStatements(t, pythonBasicPolicyID), []policyStatement{
@@ -610,28 +571,103 @@ func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 	})
 }
 
-// TestPhotoResourcesBucketNameComesFromParameter 確認模板裡指向儲存桶的文字都由參數 PhotoBucketName 組成：
-// 模板的任何文字都不含正式儲存桶的名稱 (naver-blog-download-jobs 只能出現在正式參數檔)，
-// 而且每個含 S3 ARN (s3:::) 的文字都帶有 ${PhotoBucketName}，並且至少有一個這樣的文字 (避免檢查沒有對象時默默通過)。
-// 函式環境變數與政策化簡後的值，由 TestPhotoResourcesFunctionEnvironmentVariables 與兩個政策的測試檢查。
-func TestPhotoResourcesBucketNameComesFromParameter(t *testing.T) {
+// spectra-scenario: infrastructure-environments / Keep the bucket in the photo storage template
+//
+// TestPhotoResourcesBucketNameComesFromImport 確認模板不定義儲存桶，用到的每個儲存桶名稱都來自匯入：
+// 模板裡沒有任何 AWS::S3::Bucket 資源；模板的任何文字只要含 PhotoBucketName，就必須剛好是匯入的名稱 ${Environment}-PhotoBucketName
+// (所以沒有 PhotoBucketName 參數，也沒有 Ref 它或 ${PhotoBucketName} 的寫法)，也不含正式儲存桶的名稱 naver-blog-download-jobs；
+// 每個含 S3 ARN (s3:::) 的文字都以匯入的 ${BucketName} 組成，並且至少有一個這樣的文字 (避免檢查沒有對象時默默通過)；
+// 整份模板匯入的名稱剛好五處 (S3_BUCKET_NAME 與四個 S3 權限)，每一處都是 ${Environment}-PhotoBucketName。
+// 兩個環境化簡後的值，由 TestPhotoResourcesFunctionEnvironmentVariables 與兩個政策的測試檢查。
+func TestPhotoResourcesBucketNameComesFromImport(t *testing.T) {
 	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
+
+	for _, logicalID := range slices.Sorted(maps.Keys(tpl.Resources)) {
+		if tpl.Resources[logicalID].Type == "AWS::S3::Bucket" {
+			t.Errorf("資源 %s 是 AWS::S3::Bucket：儲存桶在 photo-storage 模板，這份模板不能定義儲存桶", logicalID)
+		}
+	}
 
 	bucketArnCount := 0
 	for _, text := range contract.CollectStrings(tpl.Document) {
+		if strings.Contains(text, removedBucketParameter) && text != bucketExportName {
+			t.Errorf("模板的文字 %q 含有 %s：儲存桶名稱只能匯入 %s，不能是參數、Ref 或寫死的名稱", text, removedBucketParameter, bucketExportName)
+		}
 		if strings.Contains(text, prodBucketName) {
-			t.Errorf("模板含有正式儲存桶的名稱 %q (出現在 %q)：儲存桶名稱只能由參數 %s 取得，正式環境的值寫在正式參數檔", prodBucketName, text, bucketParameterID)
+			t.Errorf("模板含有正式儲存桶的名稱 %q (出現在 %q)：儲存桶名稱只能從 photo-storage stack 匯入", prodBucketName, text)
 		}
 		if strings.Contains(text, "s3:::") {
 			bucketArnCount++
-			if !strings.Contains(text, "${"+bucketParameterID+"}") {
-				t.Errorf("模板的 S3 ARN %q 沒有由參數 %s 組成", text, bucketParameterID)
+			if !strings.Contains(text, "${BucketName}") {
+				t.Errorf("模板的 S3 ARN %q 沒有以匯入的儲存桶名稱 (Fn::Sub 變數 BucketName) 組成", text)
 			}
 		}
 	}
 	if bucketArnCount == 0 {
-		t.Errorf("模板裡找不到任何 S3 ARN：存取政策的 S3 權限應該以 arn:${AWS::Partition}:s3:::${%s} 組成", bucketParameterID)
+		t.Error("模板裡找不到任何 S3 ARN：存取政策的 S3 權限應該以 arn:${AWS::Partition}:s3:::${BucketName} 組成，BucketName 由匯入取得")
 	}
+
+	var imported []string
+	collectImportedNames(tpl.Document, &imported)
+	requireEqual(t, "照片服務資源模板匯入的名稱", imported, slices.Repeat([]string{bucketExportName}, 5))
+}
+
+// spectra-scenario: infrastructure-environments / Keep the bucket in the photo storage template
+//
+// TestPhotoResourcesImportedBucketNameIsExportedByPhotoStorage 確認這份模板匯入的儲存桶名稱，有 photo-storage 模板以同一個名稱匯出：
+// photo-storage 模板的輸出 PhotoBucketName 寫成 export !Sub "${Environment}-PhotoBucketName"，與這份模板匯入的 ${Environment}-PhotoBucketName 完全相同。
+// 任何一邊改了名稱、另一邊沒跟著改，部署時才會失敗，所以在這裡先擋下來；
+// 反方向 (photo-storage 匯出的名稱就是兩個後端匯入的名稱) 由 infra/contract/platform 的 TestPhotoStorageExportMatchesBackendImports 檢查。
+func TestPhotoResourcesImportedBucketNameIsExportedByPhotoStorage(t *testing.T) {
+	var imported []string
+	collectImportedNames(loadPhotoResources(t, photoResourcesStackTest, nil).Template.Document, &imported)
+	if len(imported) == 0 {
+		t.Fatal("照片服務資源模板應該以 Fn::ImportValue 匯入儲存桶名稱，實際沒有任何匯入")
+	}
+	for _, name := range imported {
+		if name != bucketExportName {
+			t.Errorf("照片服務資源模板匯入了 %q，只應該匯入 %q (以 Fn::ImportValue 搭配 Fn::Sub 的寫法)", name, bucketExportName)
+		}
+	}
+
+	photoStorage := loadEnvironmentView(t, PhotoStorageTemplate, prodPhotoStorageStack, nil).Template
+	output, found := photoStorage.Outputs[bucketOutputName]
+	if !found {
+		t.Fatalf("%s 沒有輸出 %s：照片服務資源模板匯入的儲存桶名稱沒有提供方", PhotoStorageTemplate, bucketOutputName)
+	}
+	if output.ExportName == nil {
+		t.Fatalf("%s 的輸出 %s 沒有 export：照片服務資源模板匯入不到儲存桶名稱", PhotoStorageTemplate, bucketOutputName)
+	}
+	if in, isFunction := contract.AsIntrinsic(output.ExportName); !isFunction || in.Name != "Fn::Sub" || in.Args.Kind != yaml.ScalarNode || in.Args.Value != bucketExportName {
+		t.Errorf("%s 的輸出 %s 的 export 名稱 (第 %d 行) 應該寫成 !Sub %q", PhotoStorageTemplate, bucketOutputName, output.ExportName.Line, bucketExportName)
+	}
+}
+
+// spectra-scenario: infrastructure-environments / Keep the bucket in the photo storage template / Bucket name in the production function settings
+//
+// TestPhotoResourcesProductionBucketNameIsImported 確認正式 Python 函式的儲存桶名稱來自 prod-PhotoBucketName 的匯入：
+// 以正式參數檔 prod-photo-resources.json 求值，S3_BUCKET_NAME 是匯入 prod-PhotoBucketName，
+// 而且正式參數檔 (以及它的文字) 沒有 PhotoBucketName，也沒有正式儲存桶的名稱 naver-blog-download-jobs。
+// 匯出 prod-PhotoBucketName 的正式 photo-storage stack，用它的正式參數檔建出的儲存桶就是 naver-blog-download-jobs。
+// 這個情境的另一半 (正式 Go 函式與 prod-ai-parser.json) 由 infra/contract/aiparser 的 TestAIParserProductionBucketNameFromPhotoStorage 檢查。
+func TestPhotoResourcesProductionBucketNameIsImported(t *testing.T) {
+	view := loadPhotoResources(t, photoResourcesStackProd, nil)
+
+	requireEqual(t, "正式函式的 S3_BUCKET_NAME", functionVariables(t, view)["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": "prod-PhotoBucketName"})
+
+	if _, found := view.Given[removedBucketParameter]; found {
+		t.Errorf("%s 的參數檔不應該含有 %s：正式的儲存桶名稱由 prod-PhotoBucketName 匯入", view.Name, removedBucketParameter)
+	}
+	text := readRepoText(t, contract.ParameterFilePath(photoResourcesStackProd))
+	for _, forbidden := range []string{removedBucketParameter, prodBucketName} {
+		if strings.Contains(text, forbidden) {
+			t.Errorf("%s 的參數檔含有 %q：正式的儲存桶名稱只能從 prod-PhotoBucketName 匯入，不寫進參數檔", view.Name, forbidden)
+		}
+	}
+
+	// 匯出 prod-PhotoBucketName 的 photo-storage stack，正式儲存桶的名稱就是 Python 一直在用的那個。
+	bucket := loadEnvironmentView(t, PhotoStorageTemplate, prodPhotoStorageStack, nil).properties(t, photoBucketID)
+	requireString(t, "正式 photo-storage 儲存桶的 BucketName", bucket["BucketName"], prodBucketName)
 }
 
 // spectra-scenario: backend-api-routes / Grant no What's New access in the templates

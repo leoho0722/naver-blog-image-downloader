@@ -1,7 +1,8 @@
 name: Platform CD
 
-# 平台發版線的正式部署：Platform CI 在 main 通過後，以 CloudFormation 更新正式的 prod-api-gateway stack（共用的 API Gateway），
-# 更新成功才建立 tag 與 Release。平台有自己的版號檔（infra/platform/VERSION）與 tag（platform-v<版號>），
+# 平台發版線的正式部署：Platform CI 在 main 通過後，以 CloudFormation 依序更新正式的 prod-photo-storage（共用的照片儲存桶）
+# 與 prod-api-gateway（共用的 API Gateway）兩個 stack，兩個都更新成功才建立 tag 與 Release。
+# 平台有自己的版號檔（infra/platform/VERSION）與 tag（platform-v<版號>），
 # 和 Backend CD、Backend Go CD 各自獨立：只改平台不必 bump Python 或 Go 的版號，只改 Python 或 Go 也不會重新部署平台。
 #
 # 這個檔案只剩觸發條件、來源條件與呼叫：驗證、部署與發版的步驟都在可重複使用的 workflow
@@ -11,16 +12,22 @@ name: Platform CD
 #
 # 和 Backend Go CD 的差異：
 # - 沒有映像：不傳 dockerfile_path、build_context、ecr_repository 三個輸入，所以不建置、不載入、不推送任何映像，
-#   只用 API Gateway 的模板與正式參數檔更新 stack；deploy-component.yml 的映像步驟在沒有映像時都會略過。
-# - 只更新一個 stack：prod-api-gateway。Python 與 Go 兩個函式的 stack 不在這裡更新，各由自己的發版線負責。
-# - 版號已經發布時是「略過」而不是「失敗」：Platform CI 的觸發路徑涵蓋平台模板與版號檔（infra/platform）、兩個 API Gateway 參數檔，
+#   只用 photo-storage 與 API Gateway 的模板與各自的正式參數檔更新 stack；deploy-component.yml 的映像步驟在沒有映像時都會略過。
+# - 只更新兩個 stack，依序是 prod-photo-storage 與 prod-api-gateway。Python 與 Go 兩個函式的 stack 不在這裡更新，各由自己的發版線負責。
+#   photo-storage 排在前面：兩個函式的 stack 會匯入它匯出的儲存桶名稱。deploy-component.yml 依 stacks 清單的順序逐一更新，
+#   任何一個失敗整個步驟就失敗：photo-storage 更新失敗時不會更新 API Gateway，也不會建立 tag 與 Release。
+# - 版號已經發布時是「略過」而不是「失敗」：Platform CI 的觸發路徑涵蓋平台模板與版號檔（infra/platform）、
+#   photo-storage 與 API Gateway 的四個參數檔（正式與測試各兩個），
 #   只改它們卻沒有 bump 版號的合併會讓這個 workflow 跑起來，這時不部署，只輸出 notice，
-#   逐一說明自上一個 platform-v tag 以來，平台模板資料夾（infra/platform）與正式參數檔各自有沒有尚未部署的變更。
+#   逐一說明自上一個 platform-v tag 以來，平台模板資料夾（infra/platform）與兩個正式參數檔各自有沒有尚未部署的變更。
 #
-# 部署順序：函式的 stack 與這裡的 API Gateway stack 可以同時更新，先後不定，不再有自動保證的順序。
+# 部署順序：平台發版線同時在兩條函式發版線的上游與下游：上游是 photo-storage 提供儲存桶名稱，下游是 API Gateway 匯入兩個函式的 ARN。
+# stack 之間的依賴仍是單向：photo-storage -> 兩個函式的 stack -> API Gateway。
+# 函式的 stack 與這裡的 stack 屬於不同的發版線，可以同時更新，先後不定，不再有自動保證的順序。
 # 換映像不會改變函式的 ARN，匯入的 export 名稱由兩邊各自的測試固定；新增 export 時順序錯了，CloudFormation 會直接失敗，不會改到現有資源。
 # 但是對既有函式新增路由、改整合屬性或 CORS 標頭時，路由可能比程式先上線。
 # 規則：需要程式配合的路由或整合變更，先合併並發布提供方（bump 後端版號），確認部署成功後，再以另一個 PR bump 平台版號。
+# photo-storage 的 export 也一樣：新增 export 而函式線要開始匯入時，先發平台線；移除時反過來。
 # 詳見 infra/README.md 的「三條發版線的部署順序」。
 #
 # 呼叫的 job 要符合四個來源條件：Platform CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
@@ -60,7 +67,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # 呼叫可重複使用的部署 workflow：驗證輸入、更新正式的 prod-api-gateway stack、建立 tag 與 Release（沒有映像，不建置也不推送）
+  # 呼叫可重複使用的部署 workflow：驗證輸入、依序更新正式的 prod-photo-storage 與 prod-api-gateway 兩個 stack、建立 tag 與 Release（沒有映像，不建置也不推送）
   platform:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
@@ -89,22 +96,27 @@ jobs:
       # 區域沒有單一來源：backend-cd.yml 與 backend-go-cd.yml 也各寫了一份，三份必須相同，
       # 由 infra/contract/workflows 的 TestBackendCDCallersPassSameRegion 檢查，改區域時三個檔案一起改
       aws_region: ap-northeast-1
-      # 只更新一個正式 stack：prod-api-gateway，以 API Gateway 模板與它的正式參數檔部署。
-      # API Gateway 不接收映像，映像參數欄位留空，行尾保留最後一個 |。
+      # 依序更新兩個正式 stack：先 prod-photo-storage（照片儲存桶，兩個函式的 stack 會匯入它匯出的儲存桶名稱），
+      # 再 prod-api-gateway，各自以自己的模板與正式參數檔部署。清單的順序就是更新順序，photo-storage 更新失敗時不會更新 API Gateway。
+      # 兩個 stack 都不接收映像，映像參數欄位留空，行尾保留最後一個 |。
       # 參數檔沒有列出的參數，aws cloudformation deploy 會沿用 stack 上的現值
       stacks: |
+        prod-photo-storage|infra/platform/photo-storage.yaml|infra/params/prod-photo-storage.json|
         prod-api-gateway|infra/platform/api-gateway.yaml|infra/params/prod-api-gateway.json|
-      # 平台版本涵蓋的路徑：平台模板資料夾（含版號檔），以及 API Gateway 的正式與測試參數檔
+      # 平台版本涵蓋的路徑：平台模板資料夾（含版號檔），以及 photo-storage 與 API Gateway 的正式與測試參數檔
       release_notes_paths: |
         infra/platform
+        infra/params/prod-photo-storage.json
+        infra/params/test-photo-storage.json
         infra/params/prod-api-gateway.json
         infra/params/test-api-gateway.json
       # 版號對應的 tag 已存在時略過（不是失敗）：只改模板或正式參數檔、沒有 bump 版號的合併不會被擋下，也不會部署
       on_tag_exists: skip
-      # 略過時，notice 會逐一註明自該 tag 以來這兩個路徑各自有沒有變更（Platform CD 實際部署的內容：平台模板資料夾與正式參數檔），
+      # 略過時，notice 會逐一註明自該 tag 以來這三個路徑各自有沒有變更（Platform CD 實際部署的內容：平台模板資料夾與兩個正式參數檔），
       # 有變更代表要 bump 版號才會部署。刻意不列 release_notes_paths 裡的測試環境參數檔，因為它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它
       skip_notice_paths: |
         infra/platform
+        infra/params/prod-photo-storage.json
         infra/params/prod-api-gateway.json
     # secret 以指名的方式傳入五個，不使用 inherit：帳號 ID（AWS_ACCOUNT_ID）與 release 撰寫 Release Notes 用的四個金鑰
     # （LKAI_*：三個 API 金鑰與 Codex 的 access token），

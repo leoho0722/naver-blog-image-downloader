@@ -133,7 +133,8 @@ func TestPhotoStorageResourceSet(t *testing.T) {
 // TestPhotoStorageParametersDeclared 確認模板的三個參數：Environment 只接受 test 與 prod 而且沒有預設值 (每次部署都要明確傳入)；
 // 儲存桶名稱 PhotoBucketName 預設為空字串 (測試環境不給值，由 CloudFormation 自動產生名稱)，樣式接受空字串與 3 到 63 個字元的合法名稱；
 // 受保護的網頁來源 WebOrigin 不回顯、預設為空字串，樣式接受空字串、HTTPS 網站來源與本機迴路位址的 HTTP 網站來源，不接受路徑與結尾斜線。
-// 這些參數是從 photo-resources 模板原樣搬來的 (PhotoBucketName 在 photo-resources 已改成必填，見 infra/contract/shared)。
+// 這些參數是從 photo-resources 模板原樣搬來的；photo-resources 與 AI 解析器模板現在都沒有 PhotoBucketName 參數，
+// 它們改成匯入這份模板匯出的名稱 (見 infra/contract/shared 與 infra/contract/aiparser，以及 exports_test.go 的 TestPhotoStorageExportMatchesBackendImports)。
 func TestPhotoStorageParametersDeclared(t *testing.T) {
 	tpl := loadPhotoStorage(t, photoStorageStackTest, nil).Template
 	requireEqual(t, "模板宣告的參數", slices.Sorted(maps.Keys(tpl.Parameters)), []string{"Environment", bucketNameParameter, webOriginParameter})

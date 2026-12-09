@@ -10,7 +10,7 @@ name: Deploy Test
 # 拆成兩個 job，權限逐層縮小：
 # - build：只讀取 repo 內容、建置映像，沒有任何 AWS 權限。輸入的 commit 只被 checkout 到獨立資料夾，
 #   只用來 docker build（uv 與 go 的安裝都在 Docker 建置容器內執行），不執行它裡面的任何本地 action 或腳本。
-# - deploy：唯一能申請 OIDC token 的 job。只載入 build 建好的映像、推送到測試 ECR、更新三個測試 stack，
+# - deploy：唯一能申請 OIDC token 的 job。只載入 build 建好的映像、推送到測試 ECR、更新四個測試 stack，
 #   不安裝任何套件，也不執行輸入 commit 裡的腳本（checkout main 只為了取得模板與參數檔）。
 #
 # 測試部署角色只信任使用 test environment 的 job，而 test environment 只允許 main 部署：
@@ -262,10 +262,23 @@ jobs:
           fi
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
-      # 三個 stack 依序更新：photo-resources 先，ai-parser 其次，API Gateway 最後
-      # （後面的 stack 會匯入前面 stack 匯出的值）。
-      # 每次部署除了參數檔，只多傳映像參數；受保護的值（Anthropic secret 與測試網頁來源）不傳，
+      # 四個 stack 依序更新：photo-storage 最先（兩個函式的 stack 會匯入它匯出的儲存桶名稱），
+      # 接著 photo-resources，再來 ai-parser，API Gateway 最後（後面的 stack 會匯入前面 stack 匯出的值）。
+      # 每次部署除了參數檔，只多傳映像參數；受保護的值（Anthropic secret、測試網頁來源與測試儲存桶的名稱）不傳，
       # 由 aws cloudformation deploy 沿用 stack 既有的值。
+      - name: Update test photo storage stack
+        env:
+          EXECUTION_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-cfn-exec-test
+        run: |
+          # 照片儲存桶沒有映像，只傳參數檔；測試儲存桶的名稱由 CloudFormation 自動產生，不寫進參數檔，也不在這裡傳入
+          aws cloudformation deploy \
+            --stack-name test-photo-storage \
+            --template-file infra/platform/photo-storage.yaml \
+            --parameter-overrides file://infra/params/test-photo-storage.json \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --role-arn "$EXECUTION_ROLE_ARN" \
+            --no-fail-on-empty-changeset
+
       - name: Update test photo resources stack
         env:
           # 以 digest 指定映像：標籤可以被改指到別的映像，digest 不行
@@ -313,7 +326,7 @@ jobs:
             --role-arn "$EXECUTION_ROLE_ARN" \
             --no-fail-on-empty-changeset
 
-      # 執行摘要只寫三樣東西：部署的 commit、兩個映像的 digest、三個 stack 的狀態。
+      # 執行摘要只寫三樣東西：部署的 commit、兩個映像的 digest、四個 stack 的狀態。
       # 不讀取 stack 的輸出，所以摘要與 log 都不會出現測試 API 的識別值或網址。
       - name: Write run summary
         env:
@@ -330,7 +343,7 @@ jobs:
             echo ""
             echo "#### Stack 狀態"
           } >> "$GITHUB_STEP_SUMMARY"
-          for STACK in test-photo-resources test-ai-parser test-api-gateway; do
+          for STACK in test-photo-storage test-photo-resources test-ai-parser test-api-gateway; do
             STATUS=$(aws cloudformation describe-stacks \
               --stack-name "$STACK" \
               --query 'Stacks[0].StackStatus' \

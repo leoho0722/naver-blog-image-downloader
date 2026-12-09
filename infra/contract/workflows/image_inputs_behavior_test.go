@@ -178,7 +178,7 @@ func loadValidateInputsStep(t *testing.T) string {
 	return step.Run
 }
 
-// spectra-scenario: delivery-pipelines / Release the first platform version
+// spectra-scenario: delivery-pipelines / Release a platform version
 // TestDeployComponentValidateInputsRunsAllOrNoImageInputs 實際執行驗證輸入的步驟，確認三個映像輸入 (dockerfile_path、build_context、ecr_repository) 要嘛都填 (有映像)，要嘛都不填 (沒有映像)：
 // 三個輸入各自「填」或「不填」共八種組合，其餘輸入都給合法的值 (有映像時的 stacks 有一個 stack 接收映像參數，沒有映像時沒有任何 stack 接收映像參數)：
 //   - 都不填與都填：腳本以結束碼 0 結束，而且沒有任何 workflow 命令 (沒有 ::error:: 之類的標註)；
