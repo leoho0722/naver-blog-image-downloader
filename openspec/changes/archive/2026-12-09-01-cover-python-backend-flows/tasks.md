@@ -11,4 +11,4 @@
 
 ## 2. 擁有者驗收
 
-- [ ] 2.1 [after: 1.8] 擁有者合併 PR 1；驗證：PR 的 Backend CI 全部成功，合併後 `main` 的 Backend CI 成功、Backend CD 以略過結束並列出 `apps/backend` 的未部署變更，沒有建立新的 `backend-v` tag。
+- [x] 2.1 [after: 1.8] 擁有者合併 PR 1；驗證：PR 的 Backend CI 全部成功，合併後 `main` 的 Backend CI 成功、Backend CD 以略過結束並列出 `apps/backend` 的未部署變更，沒有建立新的 `backend-v` tag。

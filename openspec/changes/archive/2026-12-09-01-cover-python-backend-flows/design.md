@@ -111,7 +111,7 @@ GitHub issue #61（「Python 第一層重構，依職責拆分 photos.py 與儲�
 **流程測試涵蓋的行為：**
 
 - `test_extraction_flow.py`：spec `backend-photo-extraction` 的三個 requirement 的每個情境與範例表——提交（含寫入先於派送）、缺少 `blog_url`、不認得的 action、四種擷取結果、沒帶 `_worker_type` 的事件、每種結果都寫 log、任務文件不存在時不建立、三種狀態查詢、缺少 `job_id`、`NoSuchKey` 回 404、`AccessDenied` 往外拋、查詢一般任務不寫入 S3。
-- `test_packaging_flow.py`：一般任務的打包——新打包回 202 與派送 payload、打包文件與快取索引的內容與寫入順序、快取命中回 200 且帶新的預先簽名網址、快取未命中範例表的七種情況（含讀快取索引與檢查 ZIP 得 `AccessDenied`）、讀打包文件得 `AccessDenied` 時錯誤往外拋、`indices` 格式錯誤時 S3 完全沒有被讀取、缺少 `job_id` 的 400、不存在的任務回 404；打包 worker 的成功（ZIP 內容、`file_count`、`file_size`、上傳先於標為完成）、部分下載失敗、全部失敗（`所有圖片下載失敗`）、處理中的一般任務被受理後失敗、兩種失敗訊息範例表、一般任務的 ZIP 內檔名範例表、打包文件不存在時不建立；`package_status` 的五種回應；打包 log 的位置與 `jobs/{package_id}/` 底下沒有其他物件；不認得的 worker 類型被忽略。
+- `test_packaging_flow.py`：一般任務的打包——新打包回 202 與派送 payload、打包文件與快取索引的內容與寫入順序、快取命中回 200 且帶新的預先簽名網址、快取未命中範例表的七種情況（含讀快取索引得 `AccessDenied`、檢查 ZIP 得 403）、讀打包文件得 `AccessDenied` 時錯誤往外拋、`indices` 格式錯誤時 S3 完全沒有被讀取、缺少 `job_id` 的 400、不存在的任務回 404；打包 worker 的成功（ZIP 內容、`file_count`、`file_size`、上傳先於標為完成）、部分下載失敗、全部失敗（`所有圖片下載失敗`）、處理中的一般任務被受理後失敗、兩種失敗訊息範例表、一般任務的 ZIP 內檔名範例表、打包文件不存在時不建立；`package_status` 的五種回應；打包 log 的位置與 `jobs/{package_id}/` 底下沒有其他物件；不認得的 worker 類型被忽略。
 - 每個測試方法以 `# spectra-scenario: <capability> / <scenario>` 標記它驗證的情境。
 
 **失敗模式：** 測試發現與預期不同的既有行為時，以目前的行為為準更新預期值並在 PR 說明列出，不修改 `src/`；若目前的行為與 spec 寫的不同，修改這個 change 的 spec 使其描述目前的行為。
