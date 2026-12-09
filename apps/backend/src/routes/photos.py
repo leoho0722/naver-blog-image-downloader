@@ -14,12 +14,12 @@ from playwright.sync_api import sync_playwright
 
 import helper
 from data_models import DownloadResult, JobStatus, PackageStatus, PhotoAction
-from job_store import JobStore, LogStore, PackageStore
+from job_store import LogStore, PackageStore
+from jobs import service as job_service
 from response_builder import build_response
 from router import route
 from workers import invoke_async, worker
 
-job_store = JobStore()
 log_store = LogStore()
 package_store = PackageStore()
 
@@ -268,7 +268,7 @@ def _handle_submit(body, context):
         helper.debug_print(f"Response: {response}")
         return response
 
-    job_id = job_store.create_job(blog_url)
+    job_id = job_service.create(blog_url)
     helper.debug_print(f"已建立任務: {job_id}，準備非同步呼叫 worker")
 
     # 非同步呼叫自身處理
@@ -279,7 +279,7 @@ def _handle_submit(body, context):
     return response
 
 
-def _handle_status(body, now: int | None = None):
+def _handle_status(body):
     """查詢任務狀態與結果
 
     Args:
@@ -295,28 +295,22 @@ def _handle_status(body, now: int | None = None):
         helper.debug_print(f"Response: {response}")
         return response
 
-    job, etag = job_store.get_job_with_etag(job_id)
-    if not job:
+    try:
+        job = job_service.get(job_id)
+    except job_service.JobNotFoundError:
         response = build_response(404, {"error": "任務不存在"})
         helper.debug_print(f"Response: {response}")
         return response
-
-    try:
-        job = job_store.expire_ai_job_if_needed(job_id, job, etag, now=now)
-    except RuntimeError as error:
+    except job_service.JobConflictError as error:
         # 逾期任務的收斂寫入一直被其他寫入搶先，請用戶端稍後再查詢
         helper.debug_print(f"任務 {job_id} 逾期收斂持續競爭: {error}")
         response = build_response(503, {"error": _AI_STATUS_CONFLICT_MESSAGE})
         helper.debug_print(f"Response: {response}")
         return response
-    except ValueError as error:
+    except job_service.MalformedJobError as error:
         # 任務文件的 AI 欄位無法解析（例如 expires_at），不回傳任務狀態
         helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
         response = build_response(500, {"error": _AI_STATUS_MALFORMED_MESSAGE})
-        helper.debug_print(f"Response: {response}")
-        return response
-    if not job:
-        response = build_response(404, {"error": "任務不存在"})
         helper.debug_print(f"Response: {response}")
         return response
 
@@ -406,18 +400,17 @@ def _is_valid_package_indices(indices) -> bool:
     return isinstance(indices, list) and all(_is_package_index(i) for i in indices)
 
 
-def _ai_package_rejection_message(job: dict | None) -> str:
+def _ai_package_rejection_message(status: str | None) -> str:
     """依 AI 任務已保存的狀態決定不能打包的原因
 
     已失敗的任務請使用者重新提交；其他情況（處理中、讀不到或無法判斷）一律請使用者稍後再試。
 
     Args:
-        job (dict | None): 重新讀到的任務資料
+        status (str | None): AI 任務已保存的狀態，讀不到任務時為 None
 
     Returns:
         str: 正體中文的拒絕訊息
     """
-    status = job.get("status") if isinstance(job, dict) else None
     if status == JobStatus.FAILED:
         return _AI_PACKAGE_FAILED_MESSAGE
     return _AI_PACKAGE_PROCESSING_MESSAGE
@@ -446,24 +439,17 @@ def _handle_package(body, context):
     if indices is not None and not _is_valid_package_indices(indices):
         return build_response(400, {"error": _PACKAGE_INDICES_INVALID_MESSAGE})
 
-    job, etag = job_store.get_job_with_etag(job_id)
-    if not job:
+    try:
+        job_service.get_packageable(job_id)
+    except job_service.JobNotFoundError:
         return build_response(404, {"error": "任務不存在"})
-
-    if job.get("parser") == "ai":
-        try:
-            job = job_store.expire_ai_job_if_needed(job_id, job, etag)
-        except RuntimeError:
-            # 逾期收斂一直被其他寫入搶先：重讀已保存的狀態，再決定拒絕訊息
-            return build_response(409, {"error": _ai_package_rejection_message(job_store.get_job(job_id))})
-        except ValueError as error:
-            # 任務文件的 AI 欄位無法解析（例如 expires_at）：不查快取、不派送 worker，也不回傳打包狀態
-            helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
-            return build_response(500, {"error": _AI_PACKAGE_MALFORMED_MESSAGE})
-        if not job:
-            return build_response(404, {"error": "任務不存在"})
-        if job.get("status") != JobStatus.COMPLETED:
-            return build_response(409, {"error": _ai_package_rejection_message(job)})
+    except job_service.JobNotReadyError as error:
+        # AI 任務尚未完成或已失敗（含逾期收斂一直被搶先），依已保存的狀態決定拒絕訊息
+        return build_response(409, {"error": _ai_package_rejection_message(error.status)})
+    except job_service.MalformedJobError as error:
+        # 任務文件的 AI 欄位無法解析（例如 expires_at）：不查快取、不派送 worker，也不回傳打包狀態
+        helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
+        return build_response(500, {"error": _AI_PACKAGE_MALFORMED_MESSAGE})
 
     cache_key = _compute_cache_key(job_id, indices)
 
@@ -794,34 +780,24 @@ def handle_package_worker(event, *, ai_image_hosts=None, client_factory=None):
     helper.debug_print(f"打包 Worker 開始: {package_id}，job: {job_id}，indices: {indices}")
 
     try:
-        job, etag = job_store.get_job_with_etag(job_id)
-        if not job:
+        try:
+            job = job_service.get_packageable(job_id)
+        except job_service.JobNotFoundError:
             package_store.update_package(package_id, PackageStatus.FAILED, {"error": "原始任務不存在或無結果"})
             return
-
-        if job.get("parser") == "ai":
-            try:
-                job = job_store.expire_ai_job_if_needed(job_id, job, etag)
-            except RuntimeError:
-                # 逾期收斂一直被其他寫入搶先：重讀已保存的狀態，再決定失敗訊息
-                rejection = _ai_package_rejection_message(job_store.get_job(job_id))
-                package_store.update_package(package_id, PackageStatus.FAILED, {"error": rejection})
-                return
-            except ValueError as error:
-                # 任務文件的 AI 欄位無法解析（例如 expires_at）：把打包標為失敗，不下載圖片
-                helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
-                package_store.update_package(package_id, PackageStatus.FAILED, {"error": _AI_PACKAGE_MALFORMED_MESSAGE})
-                return
-            if not job:
-                package_store.update_package(package_id, PackageStatus.FAILED, {"error": "原始任務不存在或無結果"})
-                return
-            if job.get("status") != JobStatus.COMPLETED:
-                package_store.update_package(
-                    package_id,
-                    PackageStatus.FAILED,
-                    {"error": _ai_package_rejection_message(job)},
-                )
-                return
+        except job_service.JobNotReadyError as error:
+            # AI 任務尚未完成或已失敗（含逾期收斂一直被搶先），依已保存的狀態決定失敗訊息
+            package_store.update_package(
+                package_id,
+                PackageStatus.FAILED,
+                {"error": _ai_package_rejection_message(error.status)},
+            )
+            return
+        except job_service.MalformedJobError as error:
+            # 任務文件的 AI 欄位無法解析（例如 expires_at）：把打包標為失敗，不下載圖片
+            helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
+            package_store.update_package(package_id, PackageStatus.FAILED, {"error": _AI_PACKAGE_MALFORMED_MESSAGE})
+            return
 
         if not job.get("result"):
             package_store.update_package(package_id, PackageStatus.FAILED, {"error": "原始任務不存在或無結果"})
@@ -915,10 +891,13 @@ def handle_async_worker(event):
             status = JobStatus.FAILED
         else:
             status = JobStatus.COMPLETED  # 沒有圖片也沒有錯誤（例如文章本身無圖）
-        job_store.update_job(job_id, status, result.to_dict())
+        if status == JobStatus.COMPLETED:
+            job_service.complete(job_id, result.to_dict())
+        else:
+            job_service.fail(job_id, result.to_dict())
         helper.debug_print(f"任務 {job_id} 狀態: {status}，找到 {result.successful_downloads} 張圖片")
     except Exception as e:
         helper.debug_print(f"任務 {job_id} 處理失敗: {e}")
-        job_store.update_job(job_id, JobStatus.FAILED, {"error": str(e)})
+        job_service.fail(job_id, {"error": str(e)})
     finally:
-        log_store.save_logs(job_id, helper.get_logs())
+        job_service.save_extraction_log(job_id, helper.get_logs())
