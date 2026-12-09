@@ -40,7 +40,7 @@ os.environ["S3_BUCKET_NAME"] = TEST_BUCKET_NAME
 # 後端在匯入時就會建立 S3 client（storage.s3 唯一一個）；匯入期間先換成假物件，避免去讀本機的 AWS 設定
 with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
     import app
-    from routes import photos as _photos_route
+    from extraction import naver as _extraction_naver
     from storage import s3 as _storage_s3
 
 # Python 與 Go 共用的任務案例檔
@@ -106,7 +106,7 @@ def install_backend_fakes(test_case) -> Backend:
     接線位置：
     - storage.s3 模組唯一的 S3 client（_client）換成記憶體 S3
     - boto3.client 換成依服務回傳替身的工廠（派送 worker 時建立的 Lambda client 會拿到 Lambda 替身）
-    - 路由模組的 Playwright 擷取函式換成擷取替身
+    - 擷取模組（extraction.naver）的 Playwright 擷取函式換成擷取替身
     - httpx.AsyncClient 換成走替身傳輸層的用戶端
     """
     events = EventLog()
@@ -120,7 +120,7 @@ def install_backend_fakes(test_case) -> Backend:
 
     patchers = [mock.patch.object(_storage_s3, "_client", s3)]
     patchers.append(mock.patch.object(boto3, "client", new=aws.client))
-    patchers.append(mock.patch.object(_photos_route, "download_images_from_naver_blog", new=extraction))
+    patchers.append(mock.patch.object(_extraction_naver, "download_images_from_naver_blog", new=extraction))
     patchers.append(mock.patch.object(httpx, "AsyncClient", new=images.client_factory))
     for patcher in patchers:
         patcher.start()
