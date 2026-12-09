@@ -65,7 +65,7 @@ PR 1 到 PR 3 之間，兩個後端模板都以參數 `PhotoBucketName` 取得 b
 - `infra/ai-parser.yaml`（PR 1）新增參數 `PhotoBucketName`：型別 String、沒有預設值、`AllowedPattern` 只接受 3 到 63 個字元的 bucket 名稱（不接受空字串），原本三處 `Fn::ImportValue` 改用這個參數。
 - `infra/photo-resources.yaml`（PR 2）的既有參數 `PhotoBucketName` 拿掉預設值並改成不接受空字串，函式的 `S3_BUCKET_NAME` 與 `PythonPolicy` 的 S3 資源改用 `arn:${AWS::Partition}:s3:::${PhotoBucketName}`（值與原本的 `${PhotoBucket.Arn}` 相同）。
 - 正式值寫進參數檔：`infra/params/prod-ai-parser.json` 新增 `PhotoBucketName: naver-blog-download-jobs`（`prod-photo-resources.json` 本來就有）。測試的 bucket 名稱由 CloudFormation 產生，依 `infra/README.md`「不放進 GitHub 的值」的規則不寫進參數檔：演練時本機部署給定一次，之後 Deploy Test 省略這個參數，`aws cloudformation deploy` 沿用 stack 上的值。
-- 因此 PR 1 把 `PhotoBucketName` 加進 `infra/contract/workflows` 的 `deployTestProtectedParameters`（測試參數檔與 Deploy Test 都不能出現它），PR 3 兩個模板都移除這個參數時一併從清單移除。
+- 因此 PR 1 把 `PhotoBucketName` 加進 `infra/contract/workflows` 的 `deployTestProtectedParameters`（測試參數檔與 Deploy Test 都不能出現它），PR 3 兩個模板都移除這個參數時原本計畫一併從清單移除；實作時因 Deploy Test 改為更新 `test-photo-storage`，它的測試 bucket 名稱仍是受保護值，依 PR #88 的審查保留在清單中。
 - 不接受空字串的理由：測試 stack 原本的值是空字串，萬一沒有先在本機給定就被 Deploy Test 部署，參數檢查會直接失敗，而不是部署出 `S3_BUCKET_NAME` 為空的函式。
 - PR 3 把這兩個參數連同 `prod-ai-parser.json`、`prod-photo-resources.json` 裡的 `PhotoBucketName` 一起移除。
 
@@ -129,7 +129,7 @@ PR 3 讓平台線接手部署：
 從 PR 2 部署到正式環境開始：
 
 - **不能 revert PR 2**：revert 後的模板又定義 `PhotoBucket`，CloudFormation 會嘗試建立已存在的 `naver-blog-download-jobs`，更新失敗並回滾（推論，未實測）。有問題時以新的 PR 往前修正。
-- **緊急回復的下限**：取舊 tag 模板的緊急程序，Python 不能早於 `backend-v2.0.3`，Go 不能早於 `backend-go-v1.0.2`（`backend-go-v1.0.1` 匯入的 export 在 PR 2 部署到正式匯入之間不存在）；photo-storage 沒有比 `platform-v1.1.1` 更早的版本，API Gateway 不受影響。需要退回舊程式時，用目前的模板搭配舊映像的 digest。
+- **緊急回復的下限**：取舊 tag 模板的緊急程序，Python 不能早於 `backend-v2.0.3`，Go 不能早於 `backend-go-v1.0.2`（`backend-go-v1.0.1` 匯入的 export 在 PR 2 部署到正式匯入之間不存在；正式匯入完成後 export 恢復存在，`backend-go-v1.0.1` 的模板除了註解與 `backend-go-v1.0.3` 相同，所以 PR 3 部署後 Go 不再有下限，`infra/README.md` 的「回復的下限」以此為準）；photo-storage 沒有比 `platform-v1.1.1` 更早的版本，API Gateway 不受影響。需要退回舊程式時，用目前的模板搭配舊映像的 digest。
 - `infra/README.md` 受影響的章節：標準回復、緊急回復（Python、Go、平台）、災難復原表、重新匯入正式資源的順序與範例、首次建立 `prod-ai-parser` 的前提、本機部署測試環境的首次建立指令（`WebOrigin` 改傳給 photo-storage；傳給已沒有這個參數的模板會被忽略，bucket 就沒有 CORS）、刪除測試 stack 時取得 bucket 名稱的指令。PR 1 加入「遷移進行中」的說明，PR 2 在其中寫上回復下限，PR 3 改寫上述各章節並移除「遷移進行中」。
 
 ### 本機身分與使用者同意點
@@ -165,7 +165,7 @@ PR 3 讓平台線接手部署：
 
 - PR 1：`aiparser` 的測試確認三處都以參數 `PhotoBucketName` 取得 bucket 名稱、參數沒有預設值也不接受空字串、正式參數檔的值是 `naver-blog-download-jobs`、測試參數檔沒有這個參數；介面測試不再要求 AI 解析器匯入 bucket 名稱；`deployTestProtectedParameters` 含 `PhotoBucketName`，`TestDeployTestParameterFilesMatchTemplates` 通過。
 - PR 2：`shared` 的測試確認 photo-resources 沒有 `AWS::S3::Bucket`、輸出只剩 `PythonFunctionArn`、`S3_BUCKET_NAME` 與 S3 權限的 ARN 都由參數 `PhotoBucketName` 組成、參數沒有預設值也不接受空字串；`platform` 的 photo-storage 測試涵蓋從 `shared` 原樣搬來的 bucket 屬性斷言、只放 S3 資源、刪除政策分類、沒有帳號識別值、輸出與 export 名稱；export 名稱衝突檢查把 photo-storage 加入提供方；`workflows` 的測試涵蓋 Platform CI 的觸發路徑、Infra CI 的已知模板、`platformFileSamples` 與 `backendGoCIExcludedSamples`；`account` 的部署角色與禁止刪除 stack 的測試涵蓋兩個 photo-storage stack。
-- PR 3：`aiparser` 與 `shared` 的介面測試確認匯入的名稱由 photo-storage 匯出、兩份模板都沒有 `PhotoBucketName` 參數、正式參數檔沒有 `PhotoBucketName`；`platform` 確認 photo-storage 匯出的名稱就是兩個後端匯入的名稱；`workflows` 的測試涵蓋 Platform CD 的 stack 清單與順序、略過說明的路徑、Deploy Test 的四個 stack 與順序，`deployTestProtectedParameters` 不再含 `PhotoBucketName`。
+- PR 3：`aiparser` 與 `shared` 的介面測試確認匯入的名稱由 photo-storage 匯出、兩份模板都沒有 `PhotoBucketName` 參數、正式參數檔沒有 `PhotoBucketName`；`platform` 確認 photo-storage 匯出的名稱就是兩個後端匯入的名稱；`workflows` 的測試涵蓋 Platform CD 的 stack 清單與順序、略過說明的路徑、Deploy Test 的四個 stack 與順序，`deployTestProtectedParameters` 保留 `PhotoBucketName`（原本計畫移除；PR #88 的審查指出 Deploy Test 改為更新 `test-photo-storage` 後，它的測試 bucket 名稱仍是受保護值，所以保留）。
 
 **失敗時**：
 

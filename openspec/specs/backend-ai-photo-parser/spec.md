@@ -179,13 +179,13 @@ tests:
 ---
 ### Requirement: Test extraction infrastructure can be provisioned independently
 
-CloudFormation SHALL provision the Python test Lambda function, its execution role, and a shared private S3 bucket from the shared photo resources template with `Environment` set to `test`, and SHALL provision the Go test Lambda function and its distinct execution role from the AI parser template with `Environment` set to `test`. The test API Gateway SHALL be its own stack and SHALL route `/api/photos/agent` to the Go function exported by the test AI parser stack. The stacks SHALL take both test container images as inputs, configure both functions to use the test bucket, and output the two function ARNs and the bucket name. An operator SHALL be able to update the test stacks either locally or through the manually triggered test deployment workflow. The roles SHALL limit asynchronous invocation to their respective function and data access to the test bucket. The test web origin SHALL be able to retrieve a ZIP using its signed S3 URL. The Go function SHALL receive the Anthropic credential only as the ARN of a Secrets Manager secret in `ANTHROPIC_SECRET_ARN`, SHALL read the `ANTHROPIC_API_KEY` field of that secret during initialization and, after a transient read failure, SHALL retry the read on a later invocation no more than once per cooldown period. A read rejected because the secret does not exist, access is denied, or the request is invalid SHALL be a permanent configuration error that is not retried, and its role SHALL allow `secretsmanager:GetSecretValue` only on that secret. The function configuration SHALL NOT contain the API key. The model written in the AI parser template SHALL be an identifier that the Go parser accepts.
+CloudFormation SHALL provision a shared private S3 bucket from the photo storage template, the Python test Lambda function and its execution role from the shared photo resources template, and the Go test Lambda function and its distinct execution role from the AI parser template, all with `Environment` set to `test`. The test API Gateway SHALL be its own stack and SHALL route `/api/photos/agent` to the Go function exported by the test AI parser stack. The stacks SHALL take both test container images as inputs, configure both functions to use the test bucket by importing its name from the test photo storage stack, and output the two function ARNs and the bucket name. An operator SHALL be able to update the test stacks either locally or through the manually triggered test deployment workflow. The roles SHALL limit asynchronous invocation to their respective function and data access to the test bucket. The test web origin SHALL be able to retrieve a ZIP using its signed S3 URL. The Go function SHALL receive the Anthropic credential only as the ARN of a Secrets Manager secret in `ANTHROPIC_SECRET_ARN`, SHALL read the `ANTHROPIC_API_KEY` field of that secret during initialization and, after a transient read failure, SHALL retry the read on a later invocation no more than once per cooldown period. A read rejected because the secret does not exist, access is denied, or the request is invalid SHALL be a permanent configuration error that is not retried, and its role SHALL allow `secretsmanager:GetSecretValue` only on that secret. The function configuration SHALL NOT contain the API key. The model written in the AI parser template SHALL be an identifier that the Go parser accepts.
 
 #### Scenario: Provision test workers and storage from source control
 
 - **GIVEN** test images and test configuration are available
-- **WHEN** an operator deploys the shared photo resources template, the AI parser template with the test bucket, and the API Gateway template with the two test functions, all with `Environment` set to `test`
-- **THEN** the two routes invoke the dedicated test functions, and each function runs under its own test role and uses the same test bucket for task handoff
+- **WHEN** an operator deploys the photo storage template, the shared photo resources template, the AI parser template, and the API Gateway template with the two test functions, all with `Environment` set to `test`
+- **THEN** the two routes invoke the dedicated test functions, and each function runs under its own test role and uses the bucket of the test photo storage stack for task handoff
 
 #### Scenario: Keep the API key out of the function configuration
 
@@ -201,157 +201,53 @@ CloudFormation SHALL provision the Python test Lambda function, its execution ro
 
 
 <!-- @trace
-source: add-go-agent-photo-parser, 01-manage-all-environments-with-cloudformation
-updated: 2026-12-03
+source: move-photo-bucket-to-storage-stack
+updated: 2026-12-09
 code:
-  - .devcontainer/devcontainer.json
-  - .github/workflows/backend-cd.yml
-  - .github/workflows/backend-ci.yml
-  - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/deploy-test.yml
-  - .github/workflows/infra-ci.yml
-  - .github/workflows/web-cd.yml
-  - .github/workflows/web-ci.yml
-  - README.md
-  - apps/backend-go/Dockerfile
-  - apps/backend-go/README.md
-  - apps/backend-go/candidates.go
-  - apps/backend-go/go.mod
-  - apps/backend-go/go.sum
-  - apps/backend-go/job_store.go
-  - apps/backend-go/main.go
-  - apps/backend-go/observability.go
-  - apps/backend-go/parser.go
-  - apps/backend-go/secret.go
-  - apps/backend-go/submit.go
-  - apps/backend-go/testdata/naver_smarteditor_mobile.html
-  - apps/backend-go/worker.go
-  - apps/backend/.env.example
-  - apps/backend/CLAUDE.md
-  - apps/backend/Makefile
-  - apps/backend/README.md
-  - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
+  - .github/workflows/platform-cd.yml
+  - .github/workflows/platform-ci.yml
+  - apps/backend-go/VERSION
   - apps/backend/pyproject.toml
-  - apps/backend/scripts/deploy-image.sh
-  - apps/backend/scripts/setup-aws-resources.sh
-  - apps/backend/scripts/update-function.sh
-  - apps/backend/src/job_store/base.py
-  - apps/backend/src/job_store/job.py
-  - apps/backend/src/routes/photos.py
-  - apps/web/.env.example
-  - apps/web/.npmrc
-  - apps/web/CLAUDE.md
-  - apps/web/leokit-scope-plugin.ts
-  - apps/web/package.json
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
-  - apps/web/src/components/blog-input/leokit-blog-controls.css
-  - apps/web/src/components/download/DownloadProgress.tsx
-  - apps/web/src/lib/api/client.ts
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/src/vite-env.d.ts
-  - apps/web/vite.config.ts
+  - apps/backend/uv.lock
   - infra/README.md
-  - infra/account-bootstrap.yaml
   - infra/ai-parser.yaml
-  - infra/api-gateway.yaml
-  - infra/contract/account/doc.go
-  - infra/contract/account/paths.go
   - infra/contract/aiparser/doc.go
   - infra/contract/aiparser/paths.go
-  - infra/contract/conditions.go
+  - infra/contract/deletion.go
   - infra/contract/doc.go
-  - infra/contract/go.mod
-  - infra/contract/go.sum
-  - infra/contract/intrinsic.go
-  - infra/contract/params.go
-  - infra/contract/repo.go
-  - infra/contract/resolve.go
+  - infra/contract/platform/doc.go
+  - infra/contract/platform/paths.go
   - infra/contract/shared/doc.go
   - infra/contract/shared/paths.go
-  - infra/contract/template.go
-  - infra/contract/testdata/condition-cycle.yaml
-  - infra/contract/testdata/duplicate-key-nested.yaml
-  - infra/contract/testdata/duplicate-key-top-level.yaml
-  - infra/contract/testdata/intrinsics.yaml
-  - infra/contract/testdata/params-duplicate-key.json
-  - infra/contract/testdata/params-use-previous-value.json
-  - infra/contract/testdata/params-valid.json
-  - infra/contract/testdata/params-wrong-shape.json
-  - infra/contract/testdata/template-anchor-alias.yaml
-  - infra/contract/testdata/template-merge-key.yaml
-  - infra/contract/testdata/unknown-tag.yaml
-  - infra/contract/testdata/workflow-anchor-alias.yml
-  - infra/contract/testdata/workflow-duplicate-key.yml
-  - infra/contract/testdata/workflow-merge-key.yml
-  - infra/contract/testdata/workflow-sample.yml
-  - infra/contract/workflow.go
-  - infra/contract/workflows/doc.go
-  - infra/contract/workflows/paths.go
-  - infra/contract/yamlnode.go
-  - infra/params/naver-account-bootstrap.json
-  - infra/params/prod-api-gateway.json
+  - infra/params/prod-ai-parser.json
   - infra/params/prod-photo-resources.json
-  - infra/params/test-ai-parser.json
-  - infra/params/test-api-gateway.json
-  - infra/params/test-photo-resources.json
+  - infra/params/prod-photo-storage.json
+  - infra/params/test-photo-storage.json
   - infra/photo-resources.yaml
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
+  - infra/platform/VERSION
+  - infra/platform/photo-storage.yaml
 tests:
-  - apps/backend-go/candidates_test.go
-  - apps/backend-go/infra_contract_test.go
-  - apps/backend-go/job_state_test.go
-  - apps/backend-go/observability_test.go
-  - apps/backend-go/parser_test.go
-  - apps/backend-go/secret_test.go
-  - apps/backend-go/submit_test.go
-  - apps/backend-go/worker_claim_test.go
-  - apps/backend/tests/fixtures/ai-photo-jobs.json
-  - apps/backend/tests/test_ai_image_download.py
-  - apps/backend/tests/test_ai_job_state.py
-  - apps/backend/tests/test_ai_packaging.py
-  - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
-  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
-  - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
-  - apps/web/src/__tests__/lib/api/client.test.ts
-  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
   - infra/contract/account/account_bootstrap_test.go
-  - infra/contract/account/identifiers_test.go
-  - infra/contract/account/policy_test.go
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/aiparser/helpers_test.go
-  - infra/contract/conditions_test.go
-  - infra/contract/helpers_test.go
-  - infra/contract/intrinsic_test.go
-  - infra/contract/params_test.go
-  - infra/contract/repo_test.go
-  - infra/contract/resolve_test.go
-  - infra/contract/shared/api_gateway_test.go
+  - infra/contract/deletion_test.go
+  - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/exports_test.go
+  - infra/contract/platform/helpers_test.go
+  - infra/contract/platform/photo_storage_test.go
+  - infra/contract/platform/public_entry_test.go
   - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
-  - infra/contract/shared/public_entry_test.go
-  - infra/contract/template_test.go
-  - infra/contract/workflow_test.go
   - infra/contract/workflows/backend_cd_test.go
-  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
   - infra/contract/workflows/deploy_test_test.go
-  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
   - infra/contract/workflows/infra_ci_test.go
-  - infra/contract/workflows/web_cd_test.go
-  - infra/contract/workflows/workflows_test.go
+  - infra/contract/workflows/platform_cd_behavior_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
 -->
 
 ---
@@ -844,13 +740,19 @@ tests:
 ---
 ### Requirement: Production AI extraction runs on dedicated production resources
 
-CloudFormation SHALL provision the production Go Lambda function, its execution role, and its log group from the AI parser template with the production parameter file, in a stack separate from the production photo resources and API Gateway stacks, with resource names derived from that stack's name. The production AI parser stack SHALL read the production bucket name from the export of the production photo resources stack, so that the Go function uses the bucket that the production Python function uses. The production API Gateway stack SHALL add the `POST /api/photos/agent` route, its integration with the Go function exported by the production AI parser stack, and the invoke permission. Neither API Gateway stack SHALL define an `OPTIONS` route. The Go function SHALL receive the Anthropic credential only as the ARN of a production Secrets Manager secret in `ANTHROPIC_SECRET_ARN`, its role SHALL allow `secretsmanager:GetSecretValue` only on that secret, and the function configuration SHALL NOT contain the API key. The production stage SHALL throttle `POST /api/photos/agent` to 2 requests per second with a burst of 5 and SHALL keep the existing throttling of every other route. Setting the reserved concurrency of the production Go function to 0 SHALL stop AI extraction without affecting the Python routes.
+CloudFormation SHALL provision the production Go Lambda function, its execution role, and its log group from the AI parser template with the production parameter file, in a stack separate from the production photo storage, photo resources, and API Gateway stacks, with resource names derived from that stack's name. The production AI parser stack SHALL read the production bucket name from the export of the production photo storage stack, so that the Go function uses the bucket that the production Python function uses. The production API Gateway stack SHALL add the `POST /api/photos/agent` route, its integration with the Go function exported by the production AI parser stack, and the invoke permission. Neither API Gateway stack SHALL define an `OPTIONS` route. The Go function SHALL receive the Anthropic credential only as the ARN of a production Secrets Manager secret in `ANTHROPIC_SECRET_ARN`, its role SHALL allow `secretsmanager:GetSecretValue` only on that secret, and the function configuration SHALL NOT contain the API key. The production stage SHALL throttle `POST /api/photos/agent` to 2 requests per second with a burst of 5 and SHALL keep the existing throttling of every other route. Setting the reserved concurrency of the production Go function to 0 SHALL stop AI extraction without affecting the Python routes.
 
 #### Scenario: Package an AI job in production
 
 - **GIVEN** the production AI parser stack is deployed and a production AI job has completed
 - **WHEN** a user requests a ZIP of that job's photos
 - **THEN** the production Python function packages the photos from the production bucket and returns a signed URL for the ZIP
+
+#### Scenario: Read the production bucket name from the photo storage stack
+
+- **GIVEN** the production photo storage stack exports `prod-PhotoBucketName` with the value `naver-blog-download-jobs`
+- **WHEN** the production AI parser stack is deployed with `infra/params/prod-ai-parser.json`
+- **THEN** the Go function's `S3_BUCKET_NAME` is `naver-blog-download-jobs`, its role's object permissions cover only that bucket, and `infra/params/prod-ai-parser.json` contains no bucket name
 
 #### Scenario: Throttle only the AI route
 
@@ -871,51 +773,53 @@ CloudFormation SHALL provision the production Go Lambda function, its execution 
 
 
 <!-- @trace
-source: 02-launch-ai-parser-in-production
-updated: 2026-12-04
+source: move-photo-bucket-to-storage-stack
+updated: 2026-12-09
 code:
-  - .github/workflows/backend-cd.yml
-  - .github/workflows/backend-go-cd.yml
-  - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-backend-component.yml
-  - .github/workflows/deploy-pages.yml
-  - CLAUDE.md
-  - README.md
-  - apps/backend-go/README.md
+  - .github/workflows/deploy-test.yml
+  - .github/workflows/platform-cd.yml
+  - .github/workflows/platform-ci.yml
   - apps/backend-go/VERSION
-  - apps/backend/README.md
   - apps/backend/pyproject.toml
-  - apps/web/.env.example
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/src/vite-env.d.ts
+  - apps/backend/uv.lock
   - infra/README.md
-  - infra/account-bootstrap.yaml
   - infra/ai-parser.yaml
-  - infra/api-gateway.yaml
-  - infra/params/naver-account-bootstrap.json
+  - infra/contract/aiparser/doc.go
+  - infra/contract/aiparser/paths.go
+  - infra/contract/deletion.go
+  - infra/contract/doc.go
+  - infra/contract/platform/doc.go
+  - infra/contract/platform/paths.go
+  - infra/contract/shared/doc.go
+  - infra/contract/shared/paths.go
   - infra/params/prod-ai-parser.json
-  - infra/params/prod-api-gateway.json
   - infra/params/prod-photo-resources.json
-  - infra/params/test-api-gateway.json
-  - infra/params/test-photo-resources.json
+  - infra/params/prod-photo-storage.json
+  - infra/params/test-photo-storage.json
   - infra/photo-resources.yaml
+  - infra/platform/VERSION
+  - infra/platform/photo-storage.yaml
 tests:
-  - apps/backend-go/infra_contract_test.go
-  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
-  - apps/web/src/__tests__/lib/api/client.test.ts
   - infra/contract/account/account_bootstrap_test.go
-  - infra/contract/account/policy_test.go
   - infra/contract/aiparser/ai_parser_test.go
-  - infra/contract/shared/api_gateway_test.go
+  - infra/contract/aiparser/helpers_test.go
+  - infra/contract/deletion_test.go
+  - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/exports_test.go
+  - infra/contract/platform/helpers_test.go
+  - infra/contract/platform/photo_storage_test.go
+  - infra/contract/platform/public_entry_test.go
+  - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
   - infra/contract/workflows/backend_cd_test.go
   - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
   - infra/contract/workflows/deploy_test_test.go
-  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/platform_cd_behavior_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
 -->
 
 ---
