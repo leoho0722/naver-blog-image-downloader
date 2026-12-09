@@ -9,7 +9,7 @@
 - 匯入方向：routes／worker → service → repository → storage。
   只有 jobs/ 底下的模組可以匯入 jobs.repository，只有 packager/ 底下的模組可以匯入 packager.repository，
   只有這兩個 repository 可以匯入 storage；跨套件只能經由對方的 service。
-- 舊的 job_store 套件已經移除，src/job_store/ 底下不能再有任何 .py 檔。
+- 舊的 job_store 套件已經移除，src 底下的 job_store 資料夾不能再有任何 .py 檔。
 
 做法：不匯入任何後端模組，只用 ast 解析 src/ 底下每個 .py 檔，所以不需要 AWS 設定，也不會真的連到 S3。
 字串與匯入都以語法樹比對，註解與 docstring 裡提到路徑不會誤判。
@@ -346,7 +346,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         )
 
     def test_job_store_package_has_no_python_files(self):
-        """src/job_store/ 底下不能再有任何 .py 檔。
+        """src 底下的 job_store 資料夾不能再有任何 .py 檔。
 
         job_store 已被 jobs、packager 與 storage 取代，留著舊檔會讓人誤用兩套存取方式。
         只檢查 .py 檔，不檢查資料夾是否存在：本機可能留著沒有被 git 追蹤的 __pycache__。
@@ -356,7 +356,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             leftovers.append(file.relative_to(SRC_DIR).as_posix())
         self.assert_no_violations(
             leftovers,
-            rule="src/job_store/ 底下不可以有任何 .py 檔",
+            rule="src 底下的 job_store 資料夾不可以有任何 .py 檔",
             reason="job_store 已被 jobs、packager 與 storage 取代，留著舊檔會讓人誤用兩套存取方式",
         )
 

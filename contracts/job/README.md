@@ -43,7 +43,7 @@
 ## 變動時會發生什麼
 
 - **Backend CI**（Python 後端）與 **Backend Go CI**（Go 後端）都監聽這個資料夾，只要它有變動，兩個 CI 都會執行。
-- 合併到 `main` 後，Backend CD 與 Backend Go CD 會接著執行；版號已經發布過（對應的 tag 已存在）時，它們會略過，不會部署任何東西。
+- 合併到 `main` 後，Backend CD 與 Backend Go CD 會接著執行；兩個元件目前的版號都已發布（對應的 tag 已存在）時，兩個 CD 略過、不部署；如果之前已經 bump 但還沒發布的版號，CD 會照常部署那個版號。
 
 ## 和 infra/contract/ 的差別
 

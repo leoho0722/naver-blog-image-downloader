@@ -29,7 +29,7 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
-// fixtureCase 是共用 fixture 檔 (ai-photo-jobs.json) 裡的一個案例：案例名稱加上原始的任務 JSON。
+// fixtureCase 是共用 fixture 檔 (contracts/job/cases.json) 裡的一個案例：案例名稱加上原始的任務 JSON。
 type fixtureCase struct {
 	// Case 是案例名稱，例如 new_pending，測試依它取出對應的任務。
 	Case string `json:"case"`
