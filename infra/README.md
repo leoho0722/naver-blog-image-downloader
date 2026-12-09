@@ -59,7 +59,7 @@ gh workflow disable deploy-test.yml   # 演練開始前
 gh workflow enable deploy-test.yml    # 該 PR 合併之後
 ```
 
-**回復**：第 1 個 PR 部署之後、第 2 個 PR 部署之前，可以 revert 第 1 個 PR，並 bump `apps/backend-go/VERSION` 讓 Backend Go CD 部署，Go 就改回匯入 `<環境>-PhotoBucketName`（這時 export 仍在）。第 2 個 PR 部署之後這個做法不再適用，之後的回復限制會在第 2 個 PR 補在這一節。
+**回復**：第 1 個 PR 部署之後、第 2 個 PR 部署之前，可以 revert 第 1 個 PR，並 bump `apps/backend-go/VERSION` 讓 Backend Go CD 部署（版號要比最新的 `backend-go-v*` tag 更新，例如 `1.0.3`，做法見「標準回復」；revert 後版號回到 `1.0.1`，只加一會得到已發布的 `1.0.2`，CD 只會略過、不部署），Go 就改回匯入 `<環境>-PhotoBucketName`（這時 export 仍在）。第 2 個 PR 部署之後這個做法不再適用，之後的回復限制會在第 2 個 PR 補在這一節。
 
 ## 模板與 stack 一覽
 
