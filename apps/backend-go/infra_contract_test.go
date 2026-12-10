@@ -52,13 +52,26 @@ const (
 	secretARNParameterID = "AnthropicSecretArn"
 )
 
-// 以下兩個環境變數名稱，Go 程式 (parser.go) 以字面值讀取，沒有對應常數，所以在這裡各寫一份。
+// 以下兩個環境變數名稱沒有對應的 Go 常數，所以在這裡各寫一份：模型名稱由 Go 程式 (parser.go) 以字面值讀取；
+// 圖片主機清單的新名稱則還沒有被 Go 程式讀取 (見 imageHostsEnvName 的說明)。
 const (
 	// modelEnvName 是函式讀取 Anthropic 模型名稱的環境變數。
 	modelEnvName = "ANTHROPIC_MODEL"
-	// imageHostsEnvName 是函式讀取圖片主機清單 (逗號分隔) 的環境變數。
-	imageHostsEnvName = "AI_IMAGE_HOSTS"
+	// imageHostsEnvName 是圖片主機清單 (逗號分隔) 的新環境變數名稱：兩份模板的值都必須剛好等於 Go 程式的核准清單 approvedImageHosts (三個主機)。
+	// 這個 PR 的 Go 程式仍讀舊名稱 legacyImageHostsEnvName，所以新名稱目前只由模板與這個測試使用；下一個 PR 才改讀新名稱。
+	imageHostsEnvName = "IMAGE_HOSTS"
 )
+
+// 以下是圖片主機清單的舊環境變數名稱與它的預期值：這個 PR 的 Go 程式與 Python 程式仍讀舊名稱，所以舊名稱必須維持原本的兩個主機。
+// 舊名稱只保留到下一個 PR (程式改讀新名稱並從模板移除舊名稱)，下一個 PR 要把這一整段連同 TestInfraLegacyImageHostsKeepOriginalTwoHosts 一起刪掉。
+
+// legacyImageHostsEnvName 是圖片主機清單的舊環境變數名稱，這個 PR 的 Go 程式 (parser.go) 仍以字面值讀取它。
+const legacyImageHostsEnvName = "AI_IMAGE_HOSTS"
+
+// legacyImageHosts 是舊名稱 AI_IMAGE_HOSTS 在兩份模板裡的預期值 (已排序)：原本的兩個主機，不含 blogfiles.pstatic.net。
+// 它刻意寫死、不從 approvedImageHosts 推算：核准清單多了 blogfiles.pstatic.net，AI 解析實際使用的清單卻要維持不變，
+// 若有人在舊名稱偷偷加入新主機，AI 解析的行為就改變了。下一個 PR 與舊名稱一起刪掉。
+var legacyImageHosts = []string{"mblogthumb-phinf.pstatic.net", "postfiles.pstatic.net"}
 
 // yamlNode 代表模板中的一段 YAML 區塊 (不含標題那一行)。
 type yamlNode struct {
@@ -314,14 +327,14 @@ func invokePermissionPath(t *testing.T, template yamlNode, permissionID string) 
 	return "/" + strings.Join(segments[3:], "/")
 }
 
-// imageHostsValue 取出函式環境變數 AI_IMAGE_HOSTS 在模板裡寫的圖片主機清單 (逗號分隔的字面值)。
+// imageHostsValue 取出函式環境變數 envName (新名稱 imageHostsEnvName 或舊名稱 legacyImageHostsEnvName) 在模板裡寫的圖片主機清單 (逗號分隔的字面值)。
 // Go 函式與 Python 函式都沒有開關，兩個環境一律設定，所以值必須直接寫在同一行；
-// 寫成「!If」或其他內建函式 (代表又有條件才設定) 時讓測試失敗。
-func imageHostsValue(t *testing.T, variables yamlNode) string {
+// 寫成「!If」或其他內建函式 (代表又有條件才設定) 時讓測試失敗；找不到這個名稱 (被刪掉或只有名稱沒有值) 也讓測試失敗。
+func imageHostsValue(t *testing.T, variables yamlNode, envName string) string {
 	t.Helper()
-	value := variables.scalar(t, imageHostsEnvName)
+	value := variables.scalar(t, envName)
 	if strings.HasPrefix(value, "!") {
-		t.Fatalf("%s 的 %s 寫成 %q，必須直接寫成圖片主機清單的字面值：兩個函式都沒有開關，不能用 !If 或其他內建函式", variables.path, imageHostsEnvName, value)
+		t.Fatalf("%s 的 %s 寫成 %q，必須直接寫成圖片主機清單的字面值：兩個函式都沒有開關，不能用 !If 或其他內建函式", variables.path, envName, value)
 	}
 	return unquoteYAMLScalar(value)
 }
@@ -371,7 +384,7 @@ func TestInfraAIInvokePermissionMatchesAgentPhotoPath(t *testing.T) {
 //
 // TestInfraAIResourcesHaveNoSwitch 驗證 AI 路由沒有關閉的開關：API 模板的 AI 路由、整合與呼叫權限都沒有 Condition
 // (兩個環境一律建立)，兩份共用模板 (API 模板與照片服務資源模板) 的有效程式行 (不含整行註解與行尾註解) 也沒有任何地方引用
-// 已移除的參數 EnableAiParser 與條件 AiParserEnabled。Python 函式的 AI_IMAGE_HOSTS 必須是字面值，由 imageHostsValue 檢查。
+// 已移除的參數 EnableAiParser 與條件 AiParserEnabled。Python 函式的 IMAGE_HOSTS 與舊名稱 AI_IMAGE_HOSTS 都必須是字面值，由 imageHostsValue 檢查。
 // 求值後兩個環境實際建立的資源，由 infra/contract/shared 檢查。
 func TestInfraAIResourcesHaveNoSwitch(t *testing.T) {
 	apiGateway := loadInfraTemplate(t, apiGatewayTemplateFile)
@@ -468,29 +481,67 @@ func TestInfraGoFunctionPassesSecretARNAndNoAPIKey(t *testing.T) {
 	}
 }
 
-// TestInfraImageHostsMatchGoApprovedList 驗證兩份模板寫的圖片主機清單，都剛好等於 Go 程式的核准清單 approvedImageHosts：
-// AI 解析器模板的 Go 函式 (Go 程式只接受核准清單內的主機，多一個或少一個都會讓函式設定錯誤)，
-// 以及照片服務資源模板的 Python 函式 (兩個環境一律設定，打包 AI 任務會讀取同一份清單)。比對時不看順序。
+// imageHostsFunctions 是兩份模板裡讀取圖片主機清單的函式：AI 解析器模板的 Go 函式，與照片服務資源模板的 Python 函式。
+// 新名稱與舊名稱的檢查都逐一檢查這兩個函式。
+var imageHostsFunctions = []struct {
+	// templateFile 是要檢查的模板檔名。
+	templateFile string
+	// functionID 是該模板裡讀取圖片主機清單的函式。
+	functionID string
+}{
+	{aiParserTemplateFile, goFunctionID},
+	{photoResourcesTemplateFile, pythonFunctionID},
+}
+
+// TestInfraImageHostsMatchGoApprovedList 驗證兩份模板的 IMAGE_HOSTS (新名稱)，都剛好等於 Go 程式的核准清單 approvedImageHosts (三個主機)：
+// AI 解析器模板的 Go 函式 (核准清單是 Go 程式唯一允許的主機範圍，模板多一個或少一個都會讓下一個 PR 改讀新名稱後設定錯誤或漏掉主機)，
+// 以及照片服務資源模板的 Python 函式 (兩個環境一律設定，打包任務會讀取同一份清單)。比對時不看順序，而且值必須是字面值，不能是 !If 等內建函式。
+// 舊名稱 AI_IMAGE_HOSTS 的檢查另外放在 TestInfraLegacyImageHostsKeepOriginalTwoHosts。
 func TestInfraImageHostsMatchGoApprovedList(t *testing.T) {
 	want := slices.Sorted(maps.Keys(approvedImageHosts))
 
-	cases := []struct {
-		// templateFile 是要檢查的模板檔名。
-		templateFile string
-		// functionID 是該模板裡讀取圖片主機清單的函式。
-		functionID string
-	}{
-		{aiParserTemplateFile, goFunctionID},
-		{photoResourcesTemplateFile, pythonFunctionID},
-	}
-	for _, c := range cases {
+	for _, c := range imageHostsFunctions {
 		t.Run(c.templateFile, func(t *testing.T) {
 			template := loadInfraTemplate(t, c.templateFile)
 
-			hosts := imageHostsValue(t, functionEnvironment(t, template, c.functionID))
+			hosts := imageHostsValue(t, functionEnvironment(t, template, c.functionID), imageHostsEnvName)
 
 			if got := sortedHosts(hosts); !slices.Equal(got, want) {
 				t.Errorf("%s 的 %s 是 %q，但 Go 程式的核准清單 approvedImageHosts 是 %q，兩邊必須一致", c.templateFile, imageHostsEnvName, hosts, want)
+			}
+		})
+	}
+}
+
+// TestInfraLegacyImageHostsKeepOriginalTwoHosts 驗證兩份模板的舊名稱 AI_IMAGE_HOSTS 仍然剛好是原本的兩個主機 (legacyImageHosts)，
+// 而且都是 Go 程式核准清單 approvedImageHosts 的子集：
+// 這個 PR 的 Go 程式與 Python 程式仍讀舊名稱，核准清單雖然多了 blogfiles.pstatic.net，AI 解析實際使用的清單與行為必須維持不變。
+// 若有人在舊名稱加上 blogfiles.pstatic.net，或少了任何一個原本的主機，這個測試會失敗。值同樣必須是字面值。
+//
+// 舊名稱只保留到下一個 PR：下一個 PR 改讀 IMAGE_HOSTS 並從兩份模板移除 AI_IMAGE_HOSTS，
+// 那時把這個測試、legacyImageHostsEnvName 與 legacyImageHosts 一起刪掉即可。
+func TestInfraLegacyImageHostsKeepOriginalTwoHosts(t *testing.T) {
+	// 預期值本身必須先是核准清單的子集，否則下面的比對沒有意義。
+	for _, host := range legacyImageHosts {
+		if _, approved := approvedImageHosts[host]; !approved {
+			t.Fatalf("測試內寫死的舊名稱預期主機 %q 不在 Go 程式的核准清單 approvedImageHosts 內，請先確認核准清單是否被縮減", host)
+		}
+	}
+
+	for _, c := range imageHostsFunctions {
+		t.Run(c.templateFile, func(t *testing.T) {
+			template := loadInfraTemplate(t, c.templateFile)
+
+			hosts := imageHostsValue(t, functionEnvironment(t, template, c.functionID), legacyImageHostsEnvName)
+
+			got := sortedHosts(hosts)
+			if !slices.Equal(got, legacyImageHosts) {
+				t.Errorf("%s 的 %s (舊名稱) 是 %q，但這個 PR 的程式仍讀舊名稱，它必須維持原本的兩個主機 %q，不能多也不能少 (blogfiles.pstatic.net 只加在新名稱 %s)", c.templateFile, legacyImageHostsEnvName, hosts, legacyImageHosts, imageHostsEnvName)
+			}
+			for _, host := range got {
+				if _, approved := approvedImageHosts[host]; !approved {
+					t.Errorf("%s 的 %s (舊名稱) 含有主機 %q，不在 Go 程式的核准清單 approvedImageHosts 內", c.templateFile, legacyImageHostsEnvName, host)
+				}
 			}
 		})
 	}

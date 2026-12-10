@@ -126,8 +126,9 @@ var (
 	approvedArticleHosts = hostSet{"blog.naver.com": {}, "m.blog.naver.com": {}}
 
 	// approvedImageHosts 是唯一允許下載正文照片的 Naver 圖片主機。
-	// 環境變數 AI_IMAGE_HOSTS 只能從這份清單挑選，不能新增其他主機。
-	approvedImageHosts = hostSet{"postfiles.pstatic.net": {}, "mblogthumb-phinf.pstatic.net": {}}
+	// 環境設定（目前讀取 AI_IMAGE_HOSTS，下一版改讀 IMAGE_HOSTS）只能從這份清單挑選，不能新增其他主機。
+	// 解析器實際使用的是環境設定列出的主機，所以這份清單多了 blogfiles.pstatic.net，但在環境設定也列出它之前，解析的行為不會改變。
+	approvedImageHosts = hostSet{"postfiles.pstatic.net": {}, "mblogthumb-phinf.pstatic.net": {}, "blogfiles.pstatic.net": {}}
 )
 
 // hostSet 是主機名稱的集合，用來判斷某個主機是否在核准清單內。

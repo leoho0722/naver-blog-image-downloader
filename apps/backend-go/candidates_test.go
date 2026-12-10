@@ -290,6 +290,64 @@ func TestCollectImageCandidatesPrefersLazySourceAndHonoursImageHosts(t *testing.
 	}
 }
 
+// TestCollectImageCandidatesIgnoresBlogfilesWhenEnvironmentListsTwoHosts 驗證環境設定只列兩個主機 (postfiles.pstatic.net、mblogthumb-phinf.pstatic.net) 時，
+// 即使核准清單 approvedImageHosts 已經多了 blogfiles.pstatic.net，頁面上 blogfiles.pstatic.net 的圖片 (只有 src、class 是 se-image-resource) 也不成為候選，
+// 同一頁 postfiles.pstatic.net 的圖片仍是候選，也仍被 SmartEditor 圖片規則選中：這個 PR 的 AI 解析行為與加入前完全相同，
+// 要等環境設定也列出 blogfiles.pstatic.net (下一個 PR 改讀三個主機的 IMAGE_HOSTS) 之後，這個主機的照片才會被接受。
+// 最後以三個主機的環境設定做對照，證明這張測試頁面裡 blogfiles.pstatic.net 的圖片確實是會被收進來的，不是頁面本身讓檢查空轉。
+func TestCollectImageCandidatesIgnoresBlogfilesWhenEnvironmentListsTwoHosts(t *testing.T) {
+	const (
+		// photoOne 是頁面上第一張 postfiles.pstatic.net 的圖片。
+		photoOne = "https://postfiles.pstatic.net/MjAx/photo_1.jpg?type=w800"
+		// blogfilesGIF 是頁面上 blogfiles.pstatic.net 的 GIF，只有 src。
+		blogfilesGIF = "https://blogfiles.pstatic.net/MjAx/animation_1.gif"
+		// blogfilesPNG 是頁面上 blogfiles.pstatic.net 的 PNG，只有 src。
+		blogfilesPNG = "https://blogfiles.pstatic.net/MjAx/picture_1.png?type=w800"
+		// photoTwo 是頁面上第二張 postfiles.pstatic.net 的圖片，位於 blogfiles.pstatic.net 的圖片之後，用來確認編號仍連續。
+		photoTwo = "https://postfiles.pstatic.net/MjAx/photo_2.jpg?type=w800"
+	)
+	page := candidatePage(`<div class="se-main-container">
+<img class="se-image-resource" src="` + photoOne + `">
+<img class="se-image-resource" src="` + blogfilesGIF + `">
+<img class="se-image-resource" src="` + blogfilesPNG + `">
+<img class="se-image-resource" src="` + photoTwo + `">
+</div>`)
+
+	twoHosts, err := validatePhotoParserSettings("test-key", "claude-sonnet-5-5", "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net")
+	if err != nil {
+		t.Fatalf("兩個核准主機的環境設定應可通過驗證：err=%v", err)
+	}
+	if _, listed := twoHosts.imageHosts["blogfiles.pstatic.net"]; listed {
+		t.Fatalf("測試前提不成立：兩個主機的環境設定解析出的清單不應含 blogfiles.pstatic.net：%v", twoHosts.imageHosts)
+	}
+
+	candidates := collectCandidatesWithHosts(t, page, twoHosts.imageHosts)
+	gotSources := make([]string, len(candidates))
+	for index, candidate := range candidates {
+		gotSources[index] = candidate.sourceURL
+	}
+	if wantSources := []string{photoOne, photoTwo}; !slices.Equal(gotSources, wantSources) {
+		t.Fatalf("環境設定只列兩個主機時，候選應只有 postfiles.pstatic.net 的兩張圖片：want=%v got=%v", wantSources, gotSources)
+	}
+	requireCandidateIDs(t, candidates)
+	if selected := selectBySmartEditorRule(candidates); !slices.Equal(selected, []int{1, 2}) {
+		t.Errorf("SmartEditor 圖片規則應只選中兩張 postfiles.pstatic.net 的圖片 (編號 1、2)，實際為 %v", selected)
+	}
+
+	threeHosts, err := validatePhotoParserSettings("test-key", "claude-sonnet-5-5", "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net")
+	if err != nil {
+		t.Fatalf("三個核准主機的環境設定應可通過驗證：err=%v", err)
+	}
+	contrastCandidates := collectCandidatesWithHosts(t, page, threeHosts.imageHosts)
+	contrastSources := make([]string, len(contrastCandidates))
+	for index, candidate := range contrastCandidates {
+		contrastSources[index] = candidate.sourceURL
+	}
+	if wantSources := []string{photoOne, blogfilesGIF, blogfilesPNG, photoTwo}; !slices.Equal(contrastSources, wantSources) {
+		t.Errorf("對照：環境設定列出三個主機時，四張圖片都應成為候選：want=%v got=%v", wantSources, contrastSources)
+	}
+}
+
 // TestCollectImageCandidatesKeepsOnlyFirstOfRepeatedReferences 驗證同一個正規化網址重複引用時只保留第一個，
 // 後面的候選編號仍連續；主機大小寫與網址片段不同的寫法也視為同一個網址。
 func TestCollectImageCandidatesKeepsOnlyFirstOfRepeatedReferences(t *testing.T) {
