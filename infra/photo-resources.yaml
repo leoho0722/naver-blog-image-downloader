@@ -304,8 +304,12 @@ Resources:
             - HasDebugMode
             - !FindInMap [EnvironmentSettings, !Ref Environment, DebugMode]
             - !Ref AWS::NoValue
-          # 與 Go 函式共用同一份核准的圖片主機清單 (打包 AI 任務時會讀取)；兩個環境一律設定，沒有開關。
+          # 舊名稱的圖片主機清單 (逗號分隔)，只有兩個主機，目前打包 AI 任務時由 Python 程式讀取；兩個環境一律設定，沒有開關。
+          # 程式改讀 IMAGE_HOSTS 並移除舊名稱之前，兩個名稱並存。
           AI_IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net
+          # 新名稱的圖片主機清單 (逗號分隔)，比舊名稱 AI_IMAGE_HOSTS 多了 blogfiles.pstatic.net，與 Go 程式的核准清單相同；兩個環境一律設定，沒有開關。
+          # 目前 Python 程式還沒讀取這個名稱，要等程式改讀 IMAGE_HOSTS 之後才會生效。
+          IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net
       EphemeralStorage:
         Size: 512
       LoggingConfig:

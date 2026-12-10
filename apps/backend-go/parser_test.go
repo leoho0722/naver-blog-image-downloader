@@ -12,6 +12,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2064,6 +2065,48 @@ func TestParserSettingsRequireKeyModelAndApprovedImageHosts(t *testing.T) {
 	settings, err := validatePhotoParserSettings("test-key", "claude-sonnet-5-5", "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net")
 	if err != nil || len(settings.imageHosts) != 2 {
 		t.Fatalf("核准的圖片主機應可建立解析器：settings=%+v err=%v", settings, err)
+	}
+}
+
+// TestParserSettingsAcceptThreeApprovedImageHosts 驗證環境設定列出三個核准主機 (postfiles.pstatic.net、mblogthumb-phinf.pstatic.net、blogfiles.pstatic.net) 時可以建立解析器，
+// 解析出的圖片主機清單剛好是這三個主機，不多也不少；核准清單 approvedImageHosts 本身也剛好是這三個主機。
+// 另外確認新加入的 blogfiles.pstatic.net 沿用同樣的嚴格規則：重複列出與只是長得像的主機 (前面多字、後面多網域) 都被拒絕，不是用結尾比對放行。
+func TestParserSettingsAcceptThreeApprovedImageHosts(t *testing.T) {
+	wantHosts := []string{"blogfiles.pstatic.net", "mblogthumb-phinf.pstatic.net", "postfiles.pstatic.net"}
+
+	if got := slices.Sorted(maps.Keys(approvedImageHosts)); !slices.Equal(got, wantHosts) {
+		t.Fatalf("核准的圖片主機清單應剛好是這三個主機：got=%q want=%q", got, wantHosts)
+	}
+
+	settings, err := validatePhotoParserSettings("test-key", "claude-sonnet-5-5", "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net")
+	if err != nil {
+		t.Fatalf("三個核准的圖片主機應可建立解析器：err=%v", err)
+	}
+	if got := slices.Sorted(maps.Keys(settings.imageHosts)); !slices.Equal(got, wantHosts) {
+		t.Fatalf("解析出的圖片主機清單應剛好是這三個主機：got=%q want=%q", got, wantHosts)
+	}
+
+	rejected := []struct {
+		// name 是這個情境的說明，也是子測試的名稱。
+		name string
+		// hosts 是傳入的圖片主機清單（以逗號分隔的字串）。
+		hosts string
+	}{
+		{name: "新主機重複列出", hosts: "blogfiles.pstatic.net,blogfiles.pstatic.net"},
+		{name: "新主機前面多了字", hosts: "xblogfiles.pstatic.net"},
+		{name: "新主機後面多了網域", hosts: "blogfiles.pstatic.net.attacker.example"},
+		{name: "新主機帶連接埠", hosts: "blogfiles.pstatic.net:8443"},
+	}
+	for _, testCase := range rejected {
+		t.Run(testCase.name, func(t *testing.T) {
+			_, err := validatePhotoParserSettings("test-key", "claude-sonnet-5-5", testCase.hosts)
+			if err == nil {
+				t.Fatal("不合格的圖片主機清單應拒絕建立解析器")
+			}
+			if got := parserSetupCategory(err); got != "invalid_image_hosts" {
+				t.Fatalf("設定錯誤分類不符：got=%q want=%q err=%v", got, "invalid_image_hosts", err)
+			}
+		})
 	}
 }
 

@@ -460,15 +460,16 @@ func TestAIParserFunctionProperties(t *testing.T) {
 
 // spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
 //
-// TestAIParserFunctionEnvironment 確認 Go 函式的環境變數剛好是四個：
-// 儲存桶名稱 (匯入 <環境>-PhotoBucketName，與 Python 函式使用同一個儲存桶)、圖片主機清單、模型名稱與 secret ARN。
+// TestAIParserFunctionEnvironment 確認 Go 函式的環境變數剛好是五個：
+// 儲存桶名稱 (匯入 <環境>-PhotoBucketName，與 Python 函式使用同一個儲存桶)、圖片主機清單 (新名稱 IMAGE_HOSTS 與舊名稱 AI_IMAGE_HOSTS)、
+// 模型名稱與 secret ARN。舊名稱 AI_IMAGE_HOSTS 只保留到下一個 PR (程式改讀 IMAGE_HOSTS 並移除舊名稱)，下一個 PR 要把它從這份清單拿掉，回到四個。
 func TestAIParserFunctionEnvironment(t *testing.T) {
 	for _, environment := range aiParserEnvironments {
 		t.Run(environment, func(t *testing.T) {
 			view := loadAIParser(t, environment)
 			variables := environmentVariables(t, view)
 
-			requireFieldNames(t, view.Name+" 的環境變數", variables, "AI_IMAGE_HOSTS", "ANTHROPIC_MODEL", "ANTHROPIC_SECRET_ARN", "S3_BUCKET_NAME")
+			requireFieldNames(t, view.Name+" 的環境變數", variables, "AI_IMAGE_HOSTS", "ANTHROPIC_MODEL", "ANTHROPIC_SECRET_ARN", "IMAGE_HOSTS", "S3_BUCKET_NAME")
 			requireEqual(t, view.Name+" 的 S3_BUCKET_NAME", variables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": environment + "-PhotoBucketName"})
 			requireString(t, view.Name+" 的 ANTHROPIC_SECRET_ARN", variables["ANTHROPIC_SECRET_ARN"], secretArnPlaceholder)
 		})
@@ -573,14 +574,15 @@ func TestAIParserProductionBucketNameFromPhotoStorage(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Change a fixed value through the template
 //
-// TestAIParserFixedValuesAreWrittenInTemplate 確認模型名稱與圖片主機清單是直接寫在模板裡的字面值：
+// TestAIParserFixedValuesAreWrittenInTemplate 確認模型名稱與圖片主機清單 (IMAGE_HOSTS 與舊名稱 AI_IMAGE_HOSTS) 是直接寫在模板裡的字面值：
 // 不是參數、不是內建函式 (Ref、Fn::Sub 等)，也沒有名稱像是模型或主機的參數。
 // 因此改了模板裡的模型名稱、部署 stack，函式就用新的模型，不需要手動改任何參數。
-// 模型名稱符合 Go 的規則、圖片主機清單等於 Go 的核准清單，由 apps/backend-go 的測試比對。
+// 模型名稱符合 Go 的規則、IMAGE_HOSTS 等於 Go 的核准清單 (三個主機)、舊名稱 AI_IMAGE_HOSTS 等於原本的兩個主機，由 apps/backend-go 的測試比對。
+// 舊名稱只保留到下一個 PR，下一個 PR 要把 AI_IMAGE_HOSTS 從下面的名稱清單拿掉。
 func TestAIParserFixedValuesAreWrittenInTemplate(t *testing.T) {
 	view := loadAIParser(t, "test")
 
-	for _, name := range []string{"ANTHROPIC_MODEL", "AI_IMAGE_HOSTS"} {
+	for _, name := range []string{"ANTHROPIC_MODEL", "IMAGE_HOSTS", "AI_IMAGE_HOSTS"} {
 		node := rawEnvironmentVariable(t, view, name)
 		if _, isFunction := contract.AsIntrinsic(node); isFunction {
 			t.Errorf("Go 函式的 %s (第 %d 行) 用了內建函式；它是設計上固定的值，必須直接寫成字面值", name, node.Line)
