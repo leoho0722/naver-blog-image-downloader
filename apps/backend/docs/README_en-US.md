@@ -25,8 +25,8 @@ A utility API deployed on AWS Lambda with a modular routing architecture. Curren
 │   ├── packager/               #   Packaging service
 │   │   ├── __init__.py         #     Package marker (empty file)
 │   │   ├── selection.py        #     indices validation, cache key, image selection by index
-│   │   ├── filenames.py        #     ZIP filenames (one set for regular jobs, one for AI jobs)
-│   │   ├── fetcher.py          #     AI image host list, URL and redirect validation, concurrent download
+│   │   ├── filenames.py        #     ZIP filenames (one set of rules shared by all jobs)
+│   │   ├── fetcher.py          #     Approved image host list (IMAGE_HOSTS), URL and redirect validation (all jobs), JSON log of blocked hosts, concurrent download
 │   │   ├── archive.py          #     Writes the ZIP and returns its size
 │   │   ├── repository.py       #     Package documents, cache index, ZIP upload, download URLs, package log
 │   │   ├── service.py          #     Cache reuse, create and dispatch packages, package status
@@ -69,7 +69,7 @@ API_GATEWAY_ID=your_api_gateway_id
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
-**Do not put AWS keys in `.env`.** Deployment now goes entirely through CloudFormation and GitHub OIDC, so no deployment keys are needed on your machine. The environment variables the Lambda function uses at runtime (`S3_BUCKET_NAME`, `DEBUG_MODE`, `AI_IMAGE_HOSTS`, and so on) are set by `infra/photo-resources.yaml`, not by this file.
+**Do not put AWS keys in `.env`.** Deployment now goes entirely through CloudFormation and GitHub OIDC, so no deployment keys are needed on your machine. The environment variables the Lambda function uses at runtime (`S3_BUCKET_NAME`, `DEBUG_MODE`, `IMAGE_HOSTS`, and so on) are set by `infra/photo-resources.yaml`, not by this file.
 
 ## Deployment
 

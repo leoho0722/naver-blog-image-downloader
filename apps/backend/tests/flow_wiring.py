@@ -38,6 +38,14 @@ TEST_BUCKET_NAME = "naver-flow-test-bucket"
 # 否則環境若已設成預設名稱，setdefault 不會覆蓋，bucket 檢查就會悄悄失效。
 os.environ["S3_BUCKET_NAME"] = TEST_BUCKET_NAME
 
+# 正式模板 infra/photo-resources.yaml 為打包 worker 設定的 IMAGE_HOSTS：三個核准的圖片主機。
+# 流程測試與正式環境用同一份清單，這樣一般任務與 AI 任務的圖片網址只要用到清單以外的主機，測試就會抓到。
+# 後端在每次打包時才讀這個環境變數，但仍和 S3_BUCKET_NAME 放在匯入後端之前一起設定；
+# 同樣用直接指定而不是 setdefault，即使開發者的環境已設定這個變數（例如少列了一個主機），
+# 也會換成正式模板的值，否則測試結果會隨開發者的環境而不同。
+PRODUCTION_IMAGE_HOSTS = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net"
+os.environ["IMAGE_HOSTS"] = PRODUCTION_IMAGE_HOSTS
+
 # 後端在匯入時就會建立 S3 client（storage.s3 唯一一個）；匯入期間先換成假物件，避免去讀本機的 AWS 設定
 with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
     import app

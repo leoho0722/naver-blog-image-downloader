@@ -35,7 +35,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
   - `JobNotFoundError`：任務不存在（收斂過程中讀不到也算）
   - `JobConflictError`（`RuntimeError`）：逾期收斂的條件寫入連續被搶先，只由 `get` 拋出
   - `MalformedJobError`（`ValueError`）：任務的 AI 欄位格式錯誤，無法判斷是否逾期
-  - `JobNotReadyError`：AI 任務還不能打包（尚未完成或已失敗），只帶已保存的狀態，訊息由打包決定
+  - `JobNotReadyError`：任務還不能打包（尚未完成或已失敗），AI 任務與一般任務都會拋出；只帶已保存的狀態與是否為 AI 任務（`is_ai`），訊息由打包決定
 
 ### 擷取 `extraction/`
 
@@ -44,11 +44,11 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 ### 打包服務 `packager/`
 
 - `src/packager/selection.py` — `indices` 格式驗證、快取鍵（SHA-256 前 16 字元）、依索引選出網址與相簿位置
-- `src/packager/filenames.py` — ZIP 內檔名：一般任務一套（`regular_zip_filename`），AI 任務一套（`unique_ai_zip_filenames`）
-- `src/packager/fetcher.py` — AI 圖片主機清單、網址與逐跳轉址驗證、併發下載
+- `src/packager/filenames.py` — ZIP 內檔名：所有任務共用一套規則（`unique_zip_filenames`），無法使用原始檔名時以相簿位置命名為 `photo_<位置>.jpg`
+- `src/packager/fetcher.py` — 核准圖片主機清單（環境變數 `IMAGE_HOSTS`，上限為三個主機：`postfiles.pstatic.net`、`mblogthumb-phinf.pstatic.net`、`blogfiles.pstatic.net`）、網址與逐跳轉址驗證（所有任務）、被擋主機的 JSON 紀錄、併發下載
 - `src/packager/archive.py` — 把下載好的圖片寫成 ZIP，回傳檔案大小
 - `src/packager/repository.py` — 打包文件、快取索引、ZIP 上傳與存在檢查、預先簽名下載連結、打包 log
-- `src/packager/service.py` — 快取能否重用、建立並派送打包、查詢打包狀態、不能打包時的拒絕訊息（`rejection_message`）
+- `src/packager/service.py` — 快取能否重用、建立並派送打包、查詢打包狀態、不能打包時的拒絕訊息（`rejection_message`，依任務種類與狀態共四種）
 - `src/packager/worker.py` — 註冊為 `package` 的打包 worker，只負責串起流程：取任務、選圖、下載、寫 ZIP、上傳、更新狀態
 
 跨套件取得任務一律經 `jobs.service`，不直接讀 `jobs.repository`，否則會繞過 AI 任務的逾時收斂。
@@ -64,7 +64,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 ### 共用基礎設施
 
 - `src/data_models.py` — `JobStatus`、`PackageStatus`、`PhotoAction` enum，`DownloadResult` dataclass
-- `src/helper.py` — 工具函式（debug 輸出、log 收集 `get_logs`／`clear_logs`、時間計算）
+- `src/helper.py` — 工具函式（debug 輸出、log 收集 `get_logs`／`clear_logs`、時間計算、不受 `DEBUG_MODE` 控制的 JSON 事件紀錄 `log_event`）
 - `src/response_builder.py` — HTTP 回應格式建構（含 CORS headers）
 
 ### 模組依賴方向
@@ -108,7 +108,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 - `tests/api.http` — REST Client API 測試檔（變數從 `.env` 讀取）
 - `tests/flow_fakes.py` — 流程測試的替身（記憶體 S3、Lambda、擷取與圖片下載），不匯入後端任何模組
-- `tests/flow_wiring.py` — 流程測試的接線處：把替身接到後端模組的 mock 都集中在這裡；共用任務案例的路徑 `SHARED_JOB_CASES_PATH` 指向 repo 根目錄的 `contracts/job/cases.json`。`test_routes.py` 與 `test_ai_image_download.py` 會直接匯入後端模組，搬移時要一併更新它們的 import
+- `tests/flow_wiring.py` — 流程測試的接線處：匯入後端前先把 `IMAGE_HOSTS` 設為正式模板的三個主機；把替身接到後端模組的 mock 都集中在這裡；共用任務案例的路徑 `SHARED_JOB_CASES_PATH` 指向 repo 根目錄的 `contracts/job/cases.json`。`test_routes.py` 與 `test_ai_image_download.py` 會直接匯入後端模組，搬移時要一併更新它們的 import
 - `tests/test_architecture_boundaries.py` — 模組邊界看守（S3 出口、存放位置、匯入方向）
 
 ## 路由架構
@@ -148,8 +148,13 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 瀏覽器因 CORS 限制無法直接從 Naver CDN `fetch()` 圖片。後端提供打包服務，將圖片下載、打包為 ZIP 後上傳 S3，回傳 pre-signed URL 供瀏覽器下載。
 
-1. **提交**（`action: "package"`）：`routes/photos.py` 先檢查 `job_id` 必填（缺少回 400），再交給 `packager.service.request_package`：驗證 indices（格式錯誤回 400）→ `jobs.service.get_packageable`（AI 任務需已完成）→ 計算 cache key（SHA-256(job_id + indices)）→ 命中時回 200 並帶新產生的 download_url；未命中時建立打包文件與快取索引並派送 worker（`_worker_type: "package"`）→ HTTP 202 + `package_id`
+1. **提交**（`action: "package"`）：`routes/photos.py` 先檢查 `job_id` 必填（缺少回 400），再交給 `packager.service.request_package`：驗證 indices（格式錯誤回 400）→ `jobs.service.get_packageable`（所有任務都需已完成，否則拋 `JobNotReadyError`，入口回 409 並帶 `packager.service.rejection_message` 的訊息，不查快取、不建立打包、不派送 worker）→ 計算 cache key（SHA-256(job_id + indices)）→ 命中時回 200 並帶新產生的 download_url；未命中時建立打包文件與快取索引並派送 worker（`_worker_type: "package"`）→ HTTP 202 + `package_id`
 2. **背景執行**（`packager/worker.py`）：`fetcher.download_images` 以 `httpx.AsyncClient` 併發下載圖片至暫存目錄 → `archive.write_zip` 打包 → `repository.upload_zip` 上傳至 S3 `packages/{package_id}/images.zip` → `repository.update_package` 更新打包狀態（file_count、file_size、download_url）
+   - 任務未完成：worker 讀到未完成的任務時，以和入口相同的訊息（`rejection_message`）把打包標成 `failed`，不下載任何圖片
+   - 圖片主機檢查（所有任務，一般與 AI 任務一視同仁）：只向 `IMAGE_HOSTS` 核准主機的 HTTPS 網址發請求，不帶帳密、不帶連接埠；轉址逐跳檢查，最多 4 次（`IMAGE_MAX_REDIRECTS`）。被擋的照片算下載失敗，部分失敗照常完成
+   - `IMAGE_HOSTS` 缺少或不合法（空白、重複，或含三個核准主機以外的主機）：打包標成 `failed`，不發出任何下載請求
+   - 被擋時以 `helper.log_event` 印出一行 JSON：`{"event": "image_host_blocked", "package_id", "job_id", "parser": "ai"|"regular", "stage": "url"|"redirect", "scheme", "host"}`，不受 `DEBUG_MODE` 影響，同一筆也寫進打包 log（多一個 `timestamp`）；可用 CloudWatch Logs Insights 以 `event = "image_host_blocked"` 篩選
+   - 部落客嵌入的外部網站圖片（例如 `www.revu.net` 的業配聲明圖）依設計被擋，不會出現在 ZIP
 3. **輪詢**（`action: "package_status"`）：以 `package_id` 查詢打包文件（`packager.service.get_status`）→ 回傳打包狀態，completed 時附上新產生的 pre-signed URL（有效期 1 小時）
 
 ## 開發慣例

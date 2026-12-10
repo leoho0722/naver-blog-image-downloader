@@ -38,20 +38,23 @@ class MalformedJobError(ValueError):
 
 
 class JobNotReadyError(Exception):
-    """AI 任務還不能打包（尚未完成、已失敗或讀不到任務）
+    """任務還不能打包（尚未完成、已失敗或讀不到狀態），AI 任務與一般任務都會拋出
 
-    只帶已保存的任務狀態，不帶給使用者看的訊息；訊息由打包那一邊依狀態決定。
+    只帶已保存的任務狀態與任務種類，不帶給使用者看的訊息；訊息由打包那一邊依兩者決定。
     """
 
-    def __init__(self, status: str | None):
-        """建立例外並記下任務目前的狀態
+    def __init__(self, status: str | None, is_ai: bool):
+        """建立例外並記下任務目前的狀態與任務種類
 
         Args:
-            status (str | None): 已保存的任務狀態（例如 processing、failed），讀不到任務時為 None
+            status (str | None): 已保存的任務狀態（例如 processing、failed），讀不到任務或無法判斷時為 None
+            is_ai (bool): 是否為 AI 任務（任務文件的 parser 為 "ai"）；沒有預設值，呼叫端一定要明確指定
         """
-        super().__init__(status)
+        super().__init__(status, is_ai)
         # 已保存的任務狀態，讀不到任務或無法判斷時為 None
         self.status = status
+        # 是否為 AI 任務，打包那一邊依它決定給使用者看的訊息用詞
+        self.is_ai = is_ai
 
 
 def is_ai_job_expired(job: dict, now: int | None = None) -> bool:
@@ -220,8 +223,10 @@ def get(job_id: str) -> dict:
 def get_packageable(job_id: str) -> dict:
     """取得可以打包的任務文件，供打包入口與打包 worker 使用
 
-    一般任務不檢查狀態，直接回傳（有沒有結果由打包 worker 判斷）。
-    AI 任務會先做逾時收斂，而且必須已完成才能打包。
+    不論 AI 任務或一般任務，已保存的狀態都必須是已完成才能打包；
+    狀態不是已完成（處理中、已失敗、缺少或無法判斷）一律不能打包。
+    AI 任務會先做逾時收斂；一般任務沒有到期欄位，不做逾時收斂。
+    已完成但沒有結果的一般任務照舊回傳，有沒有結果由打包 worker 判斷。
 
     Args:
         job_id (str): 任務 ID
@@ -231,7 +236,7 @@ def get_packageable(job_id: str) -> dict:
 
     Raises:
         JobNotFoundError: 任務不存在，或收斂過程中讀不到任務時
-        JobNotReadyError: AI 任務尚未完成或已失敗，不能打包時；帶已保存的任務狀態
+        JobNotReadyError: 任務尚未完成或已失敗，不能打包時；帶已保存的任務狀態與是否為 AI 任務
         MalformedJobError: 任務的 AI 欄位格式錯誤時
     """
     job, etag = repository.read_job_with_etag(job_id)
@@ -239,6 +244,8 @@ def get_packageable(job_id: str) -> dict:
         raise JobNotFoundError(f"任務不存在: {job_id}")
 
     if job.get("parser") != "ai":
+        if job.get("status") != JobStatus.COMPLETED:
+            raise JobNotReadyError(job.get("status"), is_ai=False)
         return job
 
     try:
@@ -247,11 +254,11 @@ def get_packageable(job_id: str) -> dict:
         # 逾期收斂一直被其他寫入搶先：重讀已保存的任務，依它的狀態回報不能打包的原因
         saved_job = repository.read_job(job_id)
         saved_status = saved_job.get("status") if isinstance(saved_job, dict) else None
-        raise JobNotReadyError(saved_status) from None
+        raise JobNotReadyError(saved_status, is_ai=True) from None
     if not job:
         raise JobNotFoundError(f"任務不存在: {job_id}")
     if job.get("status") != JobStatus.COMPLETED:
-        raise JobNotReadyError(job.get("status"))
+        raise JobNotReadyError(job.get("status"), is_ai=True)
     return job
 
 

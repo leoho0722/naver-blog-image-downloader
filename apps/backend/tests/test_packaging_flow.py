@@ -3,23 +3,29 @@
 涵蓋五段流程：
 - 打包請求：新打包先寫入打包文件與快取索引，再派送 package worker，並回 HTTP 202
 - 快取查詢：已完成且 ZIP 還在的打包直接回 HTTP 200，其餘狀況都當成沒有快取，改建立新打包
-- 請求檢查：缺少 job_id、任務不存在、indices 格式錯誤的請求，不會建立任何打包
+- 請求檢查：缺少 job_id、任務不存在、任務尚未完成或已失敗、indices 格式錯誤的請求，不會建立任何打包
 - 狀態查詢：回報處理中、已完成、已失敗、不存在與缺少 package_id 五種情況
-- 打包 worker：下載圖片、組成 ZIP、先上傳 ZIP 再標成 completed，失敗時記下原因，並把執行 log 存在 jobs/ 底下
+- 打包 worker：只從核准的圖片主機下載圖片（逐跳檢查轉址）、組成 ZIP、先上傳 ZIP 再標成 completed，
+  失敗時記下原因，並把執行 log 存在 jobs/ 底下
 
 S3、Lambda 與圖片下載都是記憶體替身，不會連到真正的 AWS，也不會連到 Naver。
 """
 
+import contextlib
 import io
+import json
+import os
 import unittest
 import uuid
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from unittest import mock
+from urllib.parse import urlsplit
 
 from botocore.exceptions import ClientError
-from flow_fakes import INVOKED_FUNCTION_ARN, S3Call, expected_bucket_name, freeze_time, response_body
+from flow_fakes import INVOKED_FUNCTION_ARN, S3Call, event_json_lines, expected_bucket_name, freeze_time, response_body
 from flow_wiring import Backend, install_backend_fakes
 
 # 事先保存的一般任務 ID（spec 範例使用 abc）
@@ -99,6 +105,18 @@ JOB_UNAVAILABLE_ERROR = "原始任務不存在或無結果"
 NO_IMAGES_ERROR = "沒有可打包的圖片"
 # 所有圖片都下載失敗時，打包失敗保存的錯誤訊息
 ALL_DOWNLOADS_FAILED_ERROR = "所有圖片下載失敗"
+# 一般任務還在處理中時，打包請求回的拒絕訊息，也是打包 worker 保存的錯誤訊息
+REGULAR_PROCESSING_MESSAGE = "照片擷取尚未完成，請稍後再試。"
+# 一般任務已經失敗時，打包請求回的拒絕訊息，也是打包 worker 保存的錯誤訊息
+REGULAR_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重新提交文章。"
+# 圖片網址或轉址目的地被核准主機檢查擋下時，寫進標準輸出與打包 log 的事件名稱
+BLOCKED_EVENT = "image_host_blocked"
+# 環境變數 IMAGE_HOSTS 缺少時，打包失敗保存的錯誤訊息
+IMAGE_HOSTS_MISSING_ERROR = "IMAGE_HOSTS 未設定或沒有有效的圖片主機。"
+# 環境變數 IMAGE_HOSTS 列出核准清單以外的主機時，打包失敗保存的錯誤訊息
+IMAGE_HOSTS_INVALID_ERROR = "IMAGE_HOSTS 必須只列出核准的 HTTPS 圖片主機。"
+# 已失敗的一般任務保存的結果：擷取 worker 出錯時寫入的錯誤資訊
+FAILED_JOB_RESULT = {"error": "擷取失敗"}
 
 
 def job_results_key(job_id: str) -> str:
@@ -124,6 +142,12 @@ def cache_index_key(cache_key: str) -> str:
 def package_log_key(package_id: str) -> str:
     """回傳打包 worker 執行 log 在 S3 的位置（沿用任務的 jobs/ 前綴，而不是 packages/）"""
     return f"jobs/{package_id}/{package_id}_logs.json"
+
+
+def blocked_log_entries(backend: Backend, package_id: str) -> list[dict]:
+    """讀出打包 log 裡 image_host_blocked 事件的項目（含 timestamp）"""
+    logs = backend.s3.read_json(package_log_key(package_id))["logs"]
+    return [entry for entry in logs if entry.get("event") == BLOCKED_EVENT]
 
 
 def package_request_body(job_id: str, indices: Any = None) -> dict:
@@ -379,11 +403,13 @@ NO_MATCH_CASES = (
 
 @dataclass(frozen=True)
 class UnpackableJobCase:
-    """範例表「failure reasons」的一列：任務文件的狀態、打包請求的 indices，以及打包文件應該保存的錯誤訊息"""
+    """範例表「failure reasons」的一列：任務文件的狀態與結果、打包請求的 indices，以及打包文件應該保存的錯誤訊息"""
 
     # 子測試名稱
     name: str
-    # 任務文件保存的圖片網址；None 代表任務文件不存在
+    # 任務文件保存的狀態；None 代表任務文件不存在
+    job_status: str | None
+    # 任務文件保存的圖片網址；None 代表任務文件的 result 是 null（沒有擷取結果）
     image_urls: list[str] | None
     # 打包請求的 indices
     indices: list[int] | None
@@ -391,25 +417,50 @@ class UnpackableJobCase:
     error: str
 
 
-# 範例表「failure reasons」的全部三列
+# 範例表「failure reasons」的全部五列，加上最後一列：已失敗的一般任務，即使保存了圖片網址也不能打包，
+# 打包文件保存的是失敗用詞的拒絕訊息（規則文字：任務不是 completed 時，保存與打包入口相同的訊息）
 UNPACKABLE_JOB_CASES = (
     UnpackableJobCase(
         name="job_document_missing",
+        job_status=None,
+        image_urls=None,
+        indices=None,
+        error=JOB_UNAVAILABLE_ERROR,
+    ),
+    UnpackableJobCase(
+        name="regular_processing_without_result",
+        job_status="processing",
+        image_urls=None,
+        indices=None,
+        error=REGULAR_PROCESSING_MESSAGE,
+    ),
+    UnpackableJobCase(
+        name="regular_completed_without_result",
+        job_status="completed",
         image_urls=None,
         indices=None,
         error=JOB_UNAVAILABLE_ERROR,
     ),
     UnpackableJobCase(
         name="empty_indices",
+        job_status="completed",
         image_urls=PACKAGE_IMAGE_URLS[:2],
         indices=[],
         error=NO_IMAGES_ERROR,
     ),
     UnpackableJobCase(
         name="indices_out_of_range",
+        job_status="completed",
         image_urls=PACKAGE_IMAGE_URLS[:2],
         indices=[5, -1],
         error=NO_IMAGES_ERROR,
+    ),
+    UnpackableJobCase(
+        name="regular_failed_with_images",
+        job_status="failed",
+        image_urls=PACKAGE_IMAGE_URLS[:2],
+        indices=None,
+        error=REGULAR_FAILED_MESSAGE,
     ),
 )
 
@@ -426,22 +477,194 @@ class ZipNameCase:
     entry_name: str
 
 
-# 範例表「regular-job ZIP entry names」的全部三列：依序是百分比編碼的韓文檔名、沒有副檔名但網址帶 .png、完全沒有副檔名
+# 範例表「regular-job ZIP entry names」的全部四列，順序與 spec 相同：
+# 同名的兩張照片（第二張加 _2）、沒有副檔名的照片（補 .jpg）、路徑含 %2F 的照片（檔名不安全，改用相簿位置 photo_4.jpg）
 ZIP_NAME_CASES = (
     ZipNameCase(
-        image_url="https://blogfiles.pstatic.net/a/%ED%95%9C%EA%B8%80.jpg?type=w3840",
-        content=b"korean-photo",
-        entry_name="한글.jpg",
+        image_url="https://postfiles.pstatic.net/a/IMG%201234%20(1).jpg?type=w3840",
+        content=b"img-1234-from-a",
+        entry_name="IMG_1234__1.jpg",
     ),
     ZipNameCase(
-        image_url="https://blogfiles.pstatic.net/a/photo?type=w3840&ext=.png",
-        content=b"png-photo",
-        entry_name="2.png",
+        image_url="https://postfiles.pstatic.net/b/IMG%201234%20(1).jpg?type=w3840",
+        content=b"img-1234-from-b",
+        entry_name="IMG_1234__1_2.jpg",
     ),
     ZipNameCase(
-        image_url="https://blogfiles.pstatic.net/a/noext?type=w3840",
-        content=b"noext-photo",
-        entry_name="3.jpg",
+        image_url="https://postfiles.pstatic.net/a/photo?type=w3840&ext=.png",
+        content=b"photo-without-extension",
+        entry_name="photo.jpg",
+    ),
+    ZipNameCase(
+        image_url="https://postfiles.pstatic.net/a/..%2F..%2Fx.jpg?type=w3840",
+        content=b"photo-with-escaped-slashes",
+        entry_name="photo_4.jpg",
+    ),
+)
+
+
+@dataclass(frozen=True)
+class BlockedUrlCase:
+    """範例表「Blocked destinations」中一般任務的一列：任務保存的圖片網址就是被擋的網址，沒有轉址"""
+
+    # 子測試名稱
+    name: str
+    # 被擋的圖片網址
+    image_url: str
+    # 紀錄裡的 stage 欄位
+    stage: str
+    # 紀錄裡的 scheme 欄位
+    scheme: str
+    # 紀錄裡的 host 欄位
+    host: str
+
+
+# 範例表「Blocked destinations」的前兩列（一般任務）：清單以外的主機、核准主機但不是 HTTPS；
+# 第三列（AI 任務轉址到清單以外的主機）在 test_ai_image_download.py
+BLOCKED_URL_CASES = (
+    BlockedUrlCase(
+        name="host_outside_approved_list",
+        image_url="https://images.example/a.jpg",
+        stage="url",
+        scheme="https",
+        host="images.example",
+    ),
+    BlockedUrlCase(
+        name="plain_http_on_approved_host",
+        image_url="http://postfiles.pstatic.net/a.jpg",
+        stage="url",
+        scheme="http",
+        host="postfiles.pstatic.net",
+    ),
+)
+
+
+@dataclass(frozen=True)
+class SecretUrlCase:
+    """被擋的網址帶有帳密、路徑與查詢字串的一種情況：用來確認紀錄只有階段、協定與主機"""
+
+    # 子測試名稱
+    name: str
+    # 任務保存的圖片網址
+    image_url: str
+    # 這個網址回應的轉址目的地；None 代表它不轉址（被擋的就是這個網址本身）
+    location: str | None
+    # 紀錄裡的 stage 欄位
+    stage: str
+
+
+# 兩種被擋的來源：照片網址本身，以及核准主機轉址過去的目的地；兩者都帶帳密、路徑與查詢字串
+SECRET_URL_CASES = (
+    SecretUrlCase(
+        name="url_with_user_information_and_query",
+        image_url="https://user:pw@images.example/a.jpg?token=secret",
+        location=None,
+        stage="url",
+    ),
+    SecretUrlCase(
+        name="redirect_with_user_information_and_query",
+        image_url="https://postfiles.pstatic.net/start.jpg",
+        location="https://user:pw@images.example/b.jpg?token=secret",
+        stage="redirect",
+    ),
+)
+# 上面兩種情況的紀錄都不能出現的內容：帳號、密碼、查詢字串與三個網址的路徑
+SECRET_URL_FRAGMENTS = ("user", "pw", "token", "secret", "/a.jpg", "/b.jpg", "/start.jpg")
+
+
+@dataclass(frozen=True)
+class UnparseableUrlCase:
+    """任務保存的圖片網址本身格式錯誤（無法解析）的一種情況：只算下載失敗，不寫 image_host_blocked 紀錄"""
+
+    # 子測試名稱
+    name: str
+    # 格式錯誤的圖片網址
+    image_url: str
+
+
+# 三種格式錯誤的網址：含控制字元、前面多一個空白、連接埠不是數字
+UNPARSEABLE_URL_CASES = (
+    UnparseableUrlCase(name="control_character", image_url="https://postfiles.pstatic.net/a\x01.jpg"),
+    UnparseableUrlCase(name="surrounding_whitespace", image_url=" https://postfiles.pstatic.net/a.jpg"),
+    UnparseableUrlCase(name="non_numeric_port", image_url="https://postfiles.pstatic.net:abc/a.jpg"),
+)
+
+
+@dataclass(frozen=True)
+class ApprovedHostCase:
+    """範例表「Approved image hosts」的一列：一個核准主機的圖片網址，以及它回傳的內容與在 ZIP 內的檔名"""
+
+    # 圖片網址
+    image_url: str
+    # 這個網址回傳的圖片內容
+    content: bytes
+    # 這張照片在 ZIP 內應該有的檔名
+    entry_name: str
+
+
+# 範例表「Approved image hosts」的全部三列：三個核准主機各一張照片，沒有轉址
+APPROVED_HOST_CASES = (
+    ApprovedHostCase(
+        image_url="https://postfiles.pstatic.net/a/first.jpg?type=w3840",
+        content=b"photo-from-postfiles",
+        entry_name="first.jpg",
+    ),
+    ApprovedHostCase(
+        image_url="https://mblogthumb-phinf.pstatic.net/b/second.jpg?type=w3840",
+        content=b"photo-from-mblogthumb",
+        entry_name="second.jpg",
+    ),
+    ApprovedHostCase(
+        image_url="https://blogfiles.pstatic.net/c/third.gif?type=w3840",
+        content=b"photo-from-blogfiles",
+        entry_name="third.gif",
+    ),
+)
+
+
+@dataclass(frozen=True)
+class RedirectCountCase:
+    """範例表「Redirect count」的一列：照片轉址幾次才到圖片，以及那張照片是否下載成功"""
+
+    # 子測試名稱
+    name: str
+    # 圖片之前的轉址次數
+    redirects: int
+    # 照片是否下載成功
+    downloaded: bool
+
+
+# 範例表「Redirect count」的全部兩列：4 次轉址可以下載，5 次轉址超過上限而下載失敗
+REDIRECT_COUNT_CASES = (
+    RedirectCountCase(name="four_redirects", redirects=4, downloaded=True),
+    RedirectCountCase(name="five_redirects", redirects=5, downloaded=False),
+)
+# 轉址鏈上輪流使用的核准主機：每一跳都在核准主機之間，確認限制的是次數而不是主機
+REDIRECT_CHAIN_HOSTS = ("postfiles.pstatic.net", "mblogthumb-phinf.pstatic.net", "blogfiles.pstatic.net")
+# 轉址次數沒超過上限時，圖片最後回傳的內容
+REDIRECT_CHAIN_CONTENT = b"photo-after-redirects"
+
+
+@dataclass(frozen=True)
+class UnconfiguredHostsCase:
+    """情境「Fail the package when the approved hosts are not configured」的一種設定：環境變數的狀態與預期的錯誤訊息"""
+
+    # 子測試名稱
+    name: str
+    # 測試時 IMAGE_HOSTS 的值；None 代表這個環境變數不存在
+    image_hosts: str | None
+    # 打包文件應該保存的錯誤訊息
+    error: str
+
+
+# 情境「Fail the package when the approved hosts are not configured」的兩種設定：
+# 缺少環境變數；列出核准清單以外的主機（即使同時列出核准的主機，整份清單仍視為不合法）
+UNCONFIGURED_HOSTS_CASES = (
+    UnconfiguredHostsCase(name="missing", image_hosts=None, error=IMAGE_HOSTS_MISSING_ERROR),
+    UnconfiguredHostsCase(
+        name="host_outside_approved_list",
+        image_hosts="postfiles.pstatic.net,images.example",
+        error=IMAGE_HOSTS_INVALID_ERROR,
     ),
 )
 
@@ -788,6 +1011,43 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(backend.lambda_client.invocations, [])
         self.assert_single_bucket(backend)
 
+    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job
+    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job / Rejection message by job kind and status
+    def test_reject_package_request_for_incomplete_regular_job(self):
+        """一般任務處理中或已失敗的打包請求回 HTTP 409 與對應訊息
+
+        即使已有可重用的打包也不回傳，不建立打包，也不派送 worker。
+        範例表的另外兩列（AI 任務）由 test_ai_packaging.py 驗證。
+        """
+        cases = (
+            ("processing", "processing", None, REGULAR_PROCESSING_MESSAGE),
+            ("failed", "failed", FAILED_JOB_RESULT, REGULAR_FAILED_MESSAGE),
+        )
+        for case_name, status, result, expected_message in cases:
+            with self.subTest(case_name=case_name):
+                backend = install_backend_fakes(self)
+                # 先讓同一個任務與照片有一個可以重用的已完成打包，再把任務改成還不能打包的狀態；
+                # 後端若先查快取，就會回 HTTP 200 帶出這個舊打包，而不是 409
+                seed_completed_job(backend)
+                package_id, _ = self.submit_package(backend, [0, 2])
+                complete_package(backend, package_id, COMPLETED_PACKAGE_RESULT)
+                seed_job(backend, JOB_ID, status, result)
+                documents_before = stored_json_documents(backend)
+                writes_before = backend.s3.written_keys()
+                calls_before = len(backend.s3.calls)
+
+                response = backend.request(package_request_body(JOB_ID, [0, 2]))
+
+                self.assertEqual(response["statusCode"], 409)
+                self.assertEqual(response_body(response), {"error": expected_message})
+                # 這次請求只讀了任務文件：沒讀快取索引、沒檢查 ZIP，也沒簽發下載網址
+                requested_calls = [(call.operation, call.key) for call in backend.s3.calls[calls_before:]]
+                self.assertEqual(requested_calls, [("get_object", job_results_key(JOB_ID))])
+                # 沒有建立新的打包文件或快取索引，也沒有再派送 worker（只剩一開始建立舊打包時派送的那一次）
+                self.assert_no_s3_changes(backend, writes_before, documents_before)
+                self.assertEqual(len(backend.lambda_client.invocations), 1)
+                self.assert_single_bucket(backend)
+
     # spectra-scenario: backend-image-packaging / Query processing package
     def test_query_processing_package(self):
         """查詢還在處理中的打包：回 HTTP 200，只有 package_id 與 status，查詢本身不寫入 S3"""
@@ -931,6 +1191,38 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
         self.assertEqual([invocation.payload for invocation in executed], [worker_payload(package_id, indices)])
         return package_id, cache_key
 
+    def submit_and_run_worker_with_output(
+        self, backend: Backend, indices: list[int] | None = None
+    ) -> tuple[str, str, str]:
+        """同 submit_and_run_worker，另外回傳這段期間印到標準輸出的文字：package_id、cache key 與輸出"""
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            package_id, cache_key = self.submit_and_run_worker(backend, indices)
+        return package_id, cache_key, output.getvalue()
+
+    def assert_single_blocked_log(
+        self, backend: Backend, output: str, package_id: str, fields: dict[str, str], parser: str = "regular"
+    ):
+        """檢查被擋的網址剛好留下一筆紀錄
+
+        標準輸出有一行可以被 json.loads 解析的紀錄，欄位剛好是 event、package_id、job_id、parser 與 fields
+        （stage、scheme、host），沒有其他欄位；打包 log 裡有同一筆，只多一個 timestamp。
+        """
+        expected = {
+            "event": BLOCKED_EVENT,
+            "package_id": package_id,
+            "job_id": JOB_ID,
+            "parser": parser,
+            **fields,
+        }
+        lines = event_json_lines(output, BLOCKED_EVENT)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0]), expected)
+        entries = blocked_log_entries(backend, package_id)
+        self.assertEqual(len(entries), 1)
+        entry = dict(entries[0])
+        self.assertIsInstance(entry.pop("timestamp"), int | float)
+        self.assertEqual(entry, expected)
+
     def assert_package_completed(
         self,
         backend: Backend,
@@ -1064,38 +1356,225 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
         self.assertEqual(sorted(backend.images.requested_urls), sorted(PACKAGE_IMAGE_URLS))
         self.assert_package_failed(backend, package_id, JOB_ID, None, cache_key, ALL_DOWNLOADS_FAILED_ERROR)
 
-    # spectra-scenario: backend-image-packaging / Accept packaging of a regular job that is still processing
-    def test_accept_package_of_processing_regular_job(self):
-        """一般任務還在處理中也受理打包請求（HTTP 202），worker 執行後打包失敗，不下載任何圖片"""
+    # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
+    # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts / Blocked destinations
+    def test_regular_job_never_requests_urls_outside_the_approved_hosts(self):
+        """範例表前兩列（一般任務）：清單以外的主機與非 HTTPS 的網址都不發出請求，那張照片算下載失敗，並留下一筆紀錄
+
+        同一個任務另放一張可下載的核准照片，所以打包仍完成，檔案數只算成功的那一張。
+        紀錄只有 stage、scheme、host 加上打包與任務的欄位，整行不含網址的路徑與查詢字串。
+        第三列（AI 任務轉址到清單以外的主機）在 test_ai_image_download.py。
+        """
+        good_url = PACKAGE_IMAGE_URLS[1]
+        good_content = PACKAGE_IMAGE_CONTENTS[1]
+        for case in BLOCKED_URL_CASES:
+            with self.subTest(case_name=case.name):
+                backend = install_backend_fakes(self)
+                seed_job_with_images(backend, [case.image_url, good_url])
+                # 被擋的網址即使有安排內容，也不能被請求到
+                backend.images.serve(case.image_url, b"must-not-be-fetched")
+                backend.images.serve(good_url, good_content)
+
+                package_id, cache_key, output = self.submit_and_run_worker_with_output(backend)
+
+                self.assertEqual(backend.images.requested_urls, [good_url])
+                self.assert_package_completed(backend, package_id, JOB_ID, None, cache_key, [("b.jpg", good_content)])
+                self.assertEqual(backend.s3.read_json(package_state_key(package_id))["result"]["file_count"], 1)
+                self.assert_single_blocked_log(
+                    backend,
+                    output,
+                    package_id,
+                    {"stage": case.stage, "scheme": case.scheme, "host": case.host},
+                )
+                self.assertNotIn("/a.jpg", event_json_lines(output, BLOCKED_EVENT)[0])
+
+    # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
+    def test_blocked_log_leaves_out_user_information_path_and_query(self):
+        """被擋的網址帶帳密、路徑與查詢字串時，標準輸出與打包 log 的紀錄都只有 stage、scheme、host 這些欄位
+
+        兩種來源都要驗證：照片網址本身被擋（stage 為 url），以及核准主機轉址到被擋的目的地（stage 為 redirect）。
+        """
+        good_url = PACKAGE_IMAGE_URLS[1]
+        good_content = PACKAGE_IMAGE_CONTENTS[1]
+        for case in SECRET_URL_CASES:
+            with self.subTest(case_name=case.name):
+                backend = install_backend_fakes(self)
+                seed_job_with_images(backend, [case.image_url, good_url])
+                if case.location is not None:
+                    backend.images.serve(case.image_url, b"", status=302, headers={"Location": case.location})
+                backend.images.serve(good_url, good_content)
+
+                package_id, cache_key, output = self.submit_and_run_worker_with_output(backend)
+
+                self.assert_package_completed(backend, package_id, JOB_ID, None, cache_key, [("b.jpg", good_content)])
+                self.assert_single_blocked_log(
+                    backend,
+                    output,
+                    package_id,
+                    {"stage": case.stage, "scheme": "https", "host": "images.example"},
+                )
+                printed_line = event_json_lines(output, BLOCKED_EVENT)[0]
+                logged_entry = json.dumps(blocked_log_entries(backend, package_id), ensure_ascii=False)
+                for fragment in SECRET_URL_FRAGMENTS:
+                    self.assertNotIn(fragment, printed_line)
+                    self.assertNotIn(fragment, logged_entry)
+
+    # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
+    def test_blocked_log_is_written_regardless_of_debug_mode(self):
+        """沒有設定 DEBUG_MODE 時，被擋的網址照樣印出一行紀錄；設定時也只多出純文字的 debug 輸出，紀錄不變"""
+        good_url = PACKAGE_IMAGE_URLS[1]
+        blocked_case = BLOCKED_URL_CASES[0]
+        for case_name, debug_mode in (("debug_off", None), ("debug_on", "1")):
+            with self.subTest(case_name=case_name):
+                backend = install_backend_fakes(self)
+                seed_job_with_images(backend, [blocked_case.image_url, good_url])
+                backend.images.serve(good_url, PACKAGE_IMAGE_CONTENTS[1])
+
+                with mock.patch.dict(os.environ):
+                    if debug_mode is None:
+                        os.environ.pop("DEBUG_MODE", None)
+                    else:
+                        os.environ["DEBUG_MODE"] = debug_mode
+                    package_id, _, output = self.submit_and_run_worker_with_output(backend)
+
+                self.assert_single_blocked_log(
+                    backend,
+                    output,
+                    package_id,
+                    {"stage": blocked_case.stage, "scheme": blocked_case.scheme, "host": blocked_case.host},
+                )
+                if debug_mode is None:
+                    # 沒有開 debug：標準輸出只有這一行紀錄，沒有 [DEBUG] 前綴的純文字
+                    self.assertEqual(output.splitlines(), event_json_lines(output, BLOCKED_EVENT))
+                else:
+                    self.assertIn("[DEBUG]", output)
+
+    def test_unparseable_urls_fail_the_download_without_a_blocked_log(self):
+        """圖片網址本身格式錯誤（含控制字元、前後有空白、連接埠不是數字）只算下載失敗，不寫 image_host_blocked 紀錄"""
+        good_url = PACKAGE_IMAGE_URLS[1]
+        good_content = PACKAGE_IMAGE_CONTENTS[1]
+        for case in UNPARSEABLE_URL_CASES:
+            with self.subTest(case_name=case.name):
+                backend = install_backend_fakes(self)
+                seed_job_with_images(backend, [case.image_url, good_url])
+                backend.images.serve(good_url, good_content)
+
+                package_id, cache_key, output = self.submit_and_run_worker_with_output(backend)
+
+                self.assertEqual(backend.images.requested_urls, [good_url])
+                self.assert_package_completed(backend, package_id, JOB_ID, None, cache_key, [("b.jpg", good_content)])
+                self.assertEqual(event_json_lines(output, BLOCKED_EVENT), [])
+                self.assertEqual(blocked_log_entries(backend, package_id), [])
+
+    # spectra-scenario: backend-image-packaging / Download photos from every approved host
+    # spectra-scenario: backend-image-packaging / Download photos from every approved host / Approved image hosts
+    def test_download_photos_from_every_approved_host(self):
+        """三個核准主機的照片都有發出請求，打包完成且 file_count 為 3"""
         backend = install_backend_fakes(self)
-        seed_job(backend, JOB_ID, "processing", None)
+        image_urls = [case.image_url for case in APPROVED_HOST_CASES]
+        # 情境的前提：IMAGE_HOSTS 列出的正是範例表三個網址的主機
+        self.assertEqual(
+            set(os.environ["IMAGE_HOSTS"].split(",")),
+            {urlsplit(image_url).hostname for image_url in image_urls},
+        )
+        seed_job_with_images(backend, image_urls)
+        for case in APPROVED_HOST_CASES:
+            backend.images.serve(case.image_url, case.content)
 
-        response = backend.request(package_request_body(JOB_ID))
+        package_id, cache_key, output = self.submit_and_run_worker_with_output(backend)
 
-        self.assertEqual(response["statusCode"], 202)
-        body = response_body(response)
-        package_id = body["package_id"]
-        self.assertEqual(body, {"package_id": package_id, "status": "processing"})
-        cache_key = backend.s3.read_json(package_state_key(package_id))["cache_key"]
-        self.clock.set(WORKER_TIME)
+        expected_entries = [(case.entry_name, case.content) for case in APPROVED_HOST_CASES]
+        self.assertCountEqual(backend.images.requested_urls, image_urls)
+        self.assert_package_completed(backend, package_id, JOB_ID, None, cache_key, expected_entries)
+        self.assertEqual(backend.s3.read_json(package_state_key(package_id))["result"]["file_count"], 3)
+        # 三個主機都核准，沒有任何網址被擋，標準輸出與打包 log 都沒有 image_host_blocked 紀錄
+        self.assertEqual(event_json_lines(output, BLOCKED_EVENT), [])
+        self.assertEqual(blocked_log_entries(backend, package_id), [])
 
-        executed = backend.run_dispatched_workers()
+    # spectra-scenario: backend-image-packaging / Limit the number of redirects
+    # spectra-scenario: backend-image-packaging / Limit the number of redirects / Redirect count
+    def test_limit_the_number_of_redirects_for_a_regular_job(self):
+        """核准主機之間轉址 4 次可以下載；5 次下載失敗，而且跟隨第 4 次轉址之後不再發出請求"""
+        for case in REDIRECT_COUNT_CASES:
+            with self.subTest(case_name=case.name):
+                backend = install_backend_fakes(self)
+                # 轉址鏈：第 i 個網址轉址到第 i + 1 個，最後一個網址才回傳圖片；每一跳都在核准主機之間
+                chain = [
+                    f"https://{REDIRECT_CHAIN_HOSTS[hop % len(REDIRECT_CHAIN_HOSTS)]}/redirect/{hop}.jpg"
+                    for hop in range(case.redirects + 1)
+                ]
+                for hop, hop_url in enumerate(chain[:-1]):
+                    backend.images.serve(hop_url, b"", status=302, headers={"Location": chain[hop + 1]})
+                backend.images.serve(chain[-1], REDIRECT_CHAIN_CONTENT)
+                seed_job_with_images(backend, [chain[0]])
 
-        self.assertEqual([invocation.payload for invocation in executed], [worker_payload(package_id, None)])
-        self.assertEqual(backend.images.requested_urls, [])
-        self.assert_package_failed(backend, package_id, JOB_ID, None, cache_key, JOB_UNAVAILABLE_ERROR)
+                package_id, cache_key, output = self.submit_and_run_worker_with_output(backend)
 
-    # spectra-scenario: backend-image-packaging / Report why a regular job cannot be packaged
-    # spectra-scenario: backend-image-packaging / Report why a regular job cannot be packaged / failure reasons
-    def test_report_why_regular_job_cannot_be_packaged(self):
-        """任務不存在，或套用 indices 後沒有圖片可打包：打包文件是 failed 並帶著對應的錯誤訊息，沒有 ZIP，也不下載圖片"""
+                # 轉址次數超過上限只算下載失敗；每一跳都在核准主機之間，所以沒有 image_host_blocked 紀錄
+                self.assertEqual(event_json_lines(output, BLOCKED_EVENT), [])
+                self.assertEqual(blocked_log_entries(backend, package_id), [])
+                if case.downloaded:
+                    self.assertEqual(backend.images.requested_urls, chain)
+                    self.assert_package_completed(
+                        backend,
+                        package_id,
+                        JOB_ID,
+                        None,
+                        cache_key,
+                        [("0.jpg", REDIRECT_CHAIN_CONTENT)],
+                    )
+                else:
+                    # 原網址加上 4 次轉址的目的地共 5 個請求；第 5 次轉址的目的地從未被請求
+                    self.assertEqual(backend.images.requested_urls, chain[:5])
+                    self.assertNotIn(chain[5], backend.images.requested_urls)
+                    self.assert_package_failed(backend, package_id, JOB_ID, None, cache_key, ALL_DOWNLOADS_FAILED_ERROR)
+
+    # spectra-scenario: backend-image-packaging / Fail the package when the approved hosts are not configured
+    def test_fail_package_when_approved_hosts_are_not_configured(self):
+        """IMAGE_HOSTS 缺少，或列出核准清單以外的主機：打包失敗並帶著錯誤訊息，沒有建立下載用戶端，也沒有請求任何圖片"""
+        for case in UNCONFIGURED_HOSTS_CASES:
+            with self.subTest(case_name=case.name):
+                backend = install_backend_fakes(self)
+                seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
+                serve_images(backend, PACKAGE_IMAGE_URLS, PACKAGE_IMAGE_CONTENTS)
+
+                with mock.patch.dict(os.environ):
+                    if case.image_hosts is None:
+                        os.environ.pop("IMAGE_HOSTS", None)
+                    else:
+                        os.environ["IMAGE_HOSTS"] = case.image_hosts
+                    package_id, cache_key = self.submit_and_run_worker(backend)
+
+                self.assertEqual(backend.images.client_options, [])
+                self.assertEqual(backend.images.requested_urls, [])
+                self.assert_package_failed(backend, package_id, JOB_ID, None, cache_key, case.error)
+
+    def test_regular_job_download_client_does_not_follow_redirects(self):
+        """一般任務下載圖片時，用戶端以 follow_redirects=False 建立：轉址一律由後端逐跳檢查，不交給 httpx 自動跟隨"""
+        backend = install_backend_fakes(self)
+        seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
+        serve_images(backend, PACKAGE_IMAGE_URLS, PACKAGE_IMAGE_CONTENTS)
+
+        self.submit_and_run_worker(backend)
+
+        self.assertEqual(len(backend.images.client_options), 1)
+        self.assertIs(backend.images.client_options[0]["follow_redirects"], False)
+
+    # spectra-scenario: backend-image-packaging / Report why a job cannot be packaged
+    # spectra-scenario: backend-image-packaging / Report why a job cannot be packaged / failure reasons
+    def test_report_why_job_cannot_be_packaged(self):
+        """任務不存在、不是已完成、沒有結果，或套用 indices 後沒有圖片可打包：
+        打包文件是 failed 並帶著對應的錯誤訊息，沒有 ZIP，也不下載圖片
+        """
         for case in UNPACKABLE_JOB_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)
-                job_id = MISSING_JOB_ID if case.image_urls is None else JOB_ID
+                job_id = MISSING_JOB_ID if case.job_status is None else JOB_ID
+                if case.job_status is not None:
+                    result = None if case.image_urls is None else build_job_result(case.image_urls)
+                    seed_job(backend, JOB_ID, case.job_status, result)
                 if case.image_urls is not None:
                     # 圖片都安排好了；沒有被下載，代表 worker 在下載之前就已經判斷不能打包
-                    seed_job_with_images(backend, case.image_urls)
                     serve_images(backend, case.image_urls, PACKAGE_IMAGE_CONTENTS[: len(case.image_urls)])
                 stored_package = build_package_document(WORKER_PACKAGE_ID, job_id, case.indices, STORED_CACHE_KEY)
                 backend.s3.seed_json(package_state_key(WORKER_PACKAGE_ID), stored_package)
@@ -1116,7 +1595,8 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
     # spectra-scenario: backend-image-packaging / Name regular-job photos in the ZIP
     # spectra-scenario: backend-image-packaging / Name regular-job photos in the ZIP / regular-job ZIP entry names
     def test_name_regular_job_photos_in_zip(self):
-        """一般任務的 ZIP 檔名取自網址：解碼百分比編碼、沒有檔名就用「照片順序加副檔名」"""
+        """一般任務的 ZIP 檔名與 AI 任務共用同一套規則：取解碼後的網址檔名，同名的第二張加 _2，
+        沒有副檔名補 .jpg，不安全的檔名改用相簿位置 photo_<位置>.jpg"""
         backend = install_backend_fakes(self)
         seed_job_with_images(backend, [case.image_url for case in ZIP_NAME_CASES])
         for case in ZIP_NAME_CASES:
@@ -1125,8 +1605,11 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
         package_id, cache_key = self.submit_and_run_worker(backend)
 
         expected_entries = [(case.entry_name, case.content) for case in ZIP_NAME_CASES]
-        self.assertEqual([name for name, _ in expected_entries], ["한글.jpg", "2.png", "3.jpg"])
-        self.assertEqual(len(backend.images.requested_urls), 3)
+        self.assertEqual(
+            [name for name, _ in expected_entries],
+            ["IMG_1234__1.jpg", "IMG_1234__1_2.jpg", "photo.jpg", "photo_4.jpg"],
+        )
+        self.assertEqual(len(backend.images.requested_urls), 4)
         self.assert_package_completed(backend, package_id, JOB_ID, None, cache_key, expected_entries)
 
     # spectra-scenario: backend-image-packaging / Leave a missing package state uncreated

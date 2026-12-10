@@ -514,3 +514,19 @@ def lambda_context(arn: str = INVOKED_FUNCTION_ARN) -> SimpleNamespace:
 def response_body(response: dict[str, Any]) -> Any:
     """把後端回應的 body 字串解析成 JSON"""
     return json.loads(response["body"])
+
+
+def event_json_lines(output: str, event: str) -> list[str]:
+    """從標準輸出的文字裡挑出 event 欄位等於指定值的 JSON 行，其他行（例如 [DEBUG] 純文字）一律略過
+
+    回傳的是原始的整行文字，測試可以再用 json.loads 解析，也可以檢查整行有沒有出現不該洩漏的內容。
+    """
+    lines = []
+    for line in output.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("event") == event:
+            lines.append(line)
+    return lines
