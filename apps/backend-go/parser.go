@@ -126,8 +126,8 @@ var (
 	approvedArticleHosts = hostSet{"blog.naver.com": {}, "m.blog.naver.com": {}}
 
 	// approvedImageHosts 是唯一允許下載正文照片的 Naver 圖片主機。
-	// 環境設定（目前讀取 AI_IMAGE_HOSTS，下一版改讀 IMAGE_HOSTS）只能從這份清單挑選，不能新增其他主機。
-	// 解析器實際使用的是環境設定列出的主機，所以這份清單多了 blogfiles.pstatic.net，但在環境設定也列出它之前，解析的行為不會改變。
+	// 環境變數 IMAGE_HOSTS 只能從這份清單挑選，不能新增其他主機。
+	// 解析器實際只連到 IMAGE_HOSTS 列出的主機，這些主機一定都在這份清單內。
 	approvedImageHosts = hostSet{"postfiles.pstatic.net": {}, "mblogthumb-phinf.pstatic.net": {}, "blogfiles.pstatic.net": {}}
 )
 
@@ -242,7 +242,7 @@ func newProductionPhotoParser(ctx context.Context, getenv func(string) string, n
 	if err != nil {
 		return nil, err
 	}
-	return NewPhotoParser(apiKey, getenv("ANTHROPIC_MODEL"), getenv("AI_IMAGE_HOSTS"))
+	return NewPhotoParser(apiKey, getenv("ANTHROPIC_MODEL"), getenv("IMAGE_HOSTS"))
 }
 
 // 解析器設定錯誤的分類。分類只會寫進紀錄，用來快速判斷是哪一項設定有問題，
@@ -327,18 +327,18 @@ func validatePhotoParserSettings(apiKey, model, imageHostsCSV string) (parserSet
 	for _, rawHost := range hosts {
 		host := strings.ToLower(strings.TrimSpace(rawHost))
 		if host == "" || strings.ContainsAny(host, ":/@*\\") || strings.HasSuffix(host, ".") {
-			return parserSettings{}, newParserSetupError(setupCategoryInvalidImageHosts, "AI_IMAGE_HOSTS 必須是核准的 HTTPS 主機清單。")
+			return parserSettings{}, newParserSetupError(setupCategoryInvalidImageHosts, "IMAGE_HOSTS 必須是核准的 HTTPS 主機清單。")
 		}
 		if _, approved := approvedImageHosts[host]; !approved {
-			return parserSettings{}, newParserSetupError(setupCategoryInvalidImageHosts, "AI_IMAGE_HOSTS 包含未驗證的圖片主機。")
+			return parserSettings{}, newParserSetupError(setupCategoryInvalidImageHosts, "IMAGE_HOSTS 包含未驗證的圖片主機。")
 		}
 		if _, duplicate := imageHosts[host]; duplicate {
-			return parserSettings{}, newParserSetupError(setupCategoryInvalidImageHosts, "AI_IMAGE_HOSTS 不可重複列出圖片主機。")
+			return parserSettings{}, newParserSetupError(setupCategoryInvalidImageHosts, "IMAGE_HOSTS 不可重複列出圖片主機。")
 		}
 		imageHosts[host] = struct{}{}
 	}
 	if len(imageHosts) == 0 {
-		return parserSettings{}, newParserSetupError(setupCategoryInvalidImageHosts, "AI_IMAGE_HOSTS 不可為空。")
+		return parserSettings{}, newParserSetupError(setupCategoryInvalidImageHosts, "IMAGE_HOSTS 不可為空。")
 	}
 	return parserSettings{model: model, imageHosts: imageHosts}, nil
 }

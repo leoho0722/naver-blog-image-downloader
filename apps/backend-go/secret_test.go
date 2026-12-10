@@ -402,7 +402,7 @@ func TestNewProductionPhotoParserReadsKeyFromSecret(t *testing.T) {
 			env := envFrom(map[string]string{
 				"ANTHROPIC_SECRET_ARN": testSecretARN,
 				"ANTHROPIC_MODEL":      testCase.model,
-				"AI_IMAGE_HOSTS":       "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net",
+				"IMAGE_HOSTS":          "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net",
 			})
 
 			parser, err := newProductionPhotoParser(context.Background(), env, fixedSecretClient(testCase.getter))
@@ -429,7 +429,7 @@ func TestNewProductionPhotoParserFromEnvUsesLocalKeyWithoutSecretARN(t *testing.
 	t.Setenv("ANTHROPIC_SECRET_ARN", "")
 	t.Setenv("ANTHROPIC_API_KEY", testEnvAPIKey)
 	t.Setenv("ANTHROPIC_MODEL", "claude-sonnet-5-5")
-	t.Setenv("AI_IMAGE_HOSTS", "postfiles.pstatic.net")
+	t.Setenv("IMAGE_HOSTS", "postfiles.pstatic.net")
 
 	parser, err := NewProductionPhotoParserFromEnv()
 	if err != nil || parser == nil {
@@ -443,7 +443,7 @@ func TestSecretReadFailureMakesWorkerParserUnavailable(t *testing.T) {
 	env := envFrom(map[string]string{
 		"ANTHROPIC_SECRET_ARN": testSecretARN,
 		"ANTHROPIC_MODEL":      "claude-sonnet-5-5",
-		"AI_IMAGE_HOSTS":       "postfiles.pstatic.net",
+		"IMAGE_HOSTS":          "postfiles.pstatic.net",
 	})
 	getter := &fakeSecretGetter{err: errors.New(testUnrecognizedSecretErrorText)}
 
@@ -501,7 +501,7 @@ func reloadTestEnv() func(string) string {
 	return envFrom(map[string]string{
 		"ANTHROPIC_SECRET_ARN": testSecretARN,
 		"ANTHROPIC_MODEL":      "claude-sonnet-5-5",
-		"AI_IMAGE_HOSTS":       "postfiles.pstatic.net",
+		"IMAGE_HOSTS":          "postfiles.pstatic.net",
 	})
 }
 
@@ -606,24 +606,24 @@ func TestWorkerNeverRereadsPermanentSetupErrors(t *testing.T) {
 	}{
 		{
 			name:         "沒有金鑰",
-			env:          map[string]string{"ANTHROPIC_MODEL": "claude-sonnet-5-5", "AI_IMAGE_HOSTS": "postfiles.pstatic.net"},
+			env:          map[string]string{"ANTHROPIC_MODEL": "claude-sonnet-5-5", "IMAGE_HOSTS": "postfiles.pstatic.net"},
 			wantCategory: "missing_api_key",
 		},
 		{
 			name:         "模型名稱格式錯誤",
-			env:          map[string]string{"ANTHROPIC_SECRET_ARN": testSecretARN, "ANTHROPIC_MODEL": "invalid model", "AI_IMAGE_HOSTS": "postfiles.pstatic.net"},
+			env:          map[string]string{"ANTHROPIC_SECRET_ARN": testSecretARN, "ANTHROPIC_MODEL": "invalid model", "IMAGE_HOSTS": "postfiles.pstatic.net"},
 			secretOutput: secretStringOutput(testSecretJSON),
 			wantCategory: "invalid_model",
 		},
 		{
 			name:         "圖片主機未核准",
-			env:          map[string]string{"ANTHROPIC_SECRET_ARN": testSecretARN, "ANTHROPIC_MODEL": "claude-sonnet-5-5", "AI_IMAGE_HOSTS": "attacker.example"},
+			env:          map[string]string{"ANTHROPIC_SECRET_ARN": testSecretARN, "ANTHROPIC_MODEL": "claude-sonnet-5-5", "IMAGE_HOSTS": "attacker.example"},
 			secretOutput: secretStringOutput(testSecretJSON),
 			wantCategory: "invalid_image_hosts",
 		},
 		{
 			name:         "secret 內容格式錯誤",
-			env:          map[string]string{"ANTHROPIC_SECRET_ARN": testSecretARN, "ANTHROPIC_MODEL": "claude-sonnet-5-5", "AI_IMAGE_HOSTS": "postfiles.pstatic.net"},
+			env:          map[string]string{"ANTHROPIC_SECRET_ARN": testSecretARN, "ANTHROPIC_MODEL": "claude-sonnet-5-5", "IMAGE_HOSTS": "postfiles.pstatic.net"},
 			secretOutput: secretStringOutput(`{"OTHER_FIELD":"value"}`),
 			wantCategory: "secret_invalid",
 		},

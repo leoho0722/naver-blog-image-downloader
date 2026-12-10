@@ -109,7 +109,7 @@ worker 收到事件後（事件只帶 `_worker_type` 與 `job_id`，文章網址
 由 Go 讀文章、收集候選照片並驗證，Claude 只負責判斷哪些候選是正文照片，不能自行提供網址。每篇文章最多呼叫模型一次。
 
 1. **讀文章**：只連 `blog.naver.com` 與 `m.blog.naver.com`，最多跟隨 4 次重新導向，頁面上限 4 MiB，單次請求逾時 15 秒。先讀桌面版（含 `mainFrame`）；桌面版讀不到、`mainFrame` 有問題或找不到正文時，改讀手機版。最終網址必須仍是同一篇文章，桌面版最終網址屬於其他文章（例如不存在的文章被導到別頁）時直接失敗，不改讀手機版。文章讀不到就失敗，**不呼叫模型**，所以不會產生模型費用。
-2. **收集候選**：收集來自核准圖片主機（`AI_IMAGE_HOSTS`）的 HTTPS 圖片，依出現順序從 1 編號，同一個網址重複引用只留第一個。頁面有 SmartEditor 的正文區（`se-main-container`）時只收正文區內的圖片，不限 `se-image-resource`；沒有正文區時（例如舊版編輯器）改收整頁的圖片。圖片來源先取 `data-lazy-src`，沒有再取 `src`；沒有來源、不是 HTTPS 或主機未核准的圖片不會成為候選，也不會被請求。
+2. **收集候選**：收集來自核准圖片主機（`IMAGE_HOSTS`）的 HTTPS 圖片，依出現順序從 1 編號，同一個網址重複引用只留第一個。頁面有 SmartEditor 的正文區（`se-main-container`）時只收正文區內的圖片，不限 `se-image-resource`；沒有正文區時（例如舊版編輯器）改收整頁的圖片。圖片來源先取 `data-lazy-src`，沒有再取 `src`；沒有來源、不是 HTTPS 或主機未核准的圖片不會成為候選，也不會被請求。
 3. **沒有候選就直接完成**：文章讀到了、正文區也確實有可讀內容，卻沒有任何候選時，以空陣列完成任務，不呼叫模型。
 4. **模型挑選**：把候選清單交給模型，請它挑出正文照片。請求使用 structured outputs，要求回答 `{"photo_ids": [...]}`（候選編號，依文章順序），不使用工具，也不送圖片。每個候選只帶文字特徵：編號、是否在正文區、所屬模組類型、class、頁面標示的寬高、圖片主機與檔名、alt、照片說明、前後最近的文字（過長會截短）。清單裡的文字只是待判斷的資料，提示明講不可當成指示。
 5. **只驗證選中的候選**：選中的編號依文章順序排列後，才對這些候選驗證網址與尺寸；沒被選中的候選不發出任何請求。
@@ -189,7 +189,7 @@ fields @timestamp, event, call_number, http_attempts, outcome, input_tokens, out
 | `S3_BUCKET_NAME` | 必要。任務文件所在的 S3 儲存桶。缺少時初始化失敗，之後每個提交請求都回 503，不會嘗試使用預設儲存桶。 |
 | `ANTHROPIC_SECRET_ARN` | 部署時必要。存放 Anthropic 金鑰的 Secrets Manager secret 完整 ARN；secret 內容須是 JSON 物件，且 `ANTHROPIC_API_KEY` 欄位是非空白文字。讀取方式見[金鑰讀取](#金鑰讀取)。讀不到時**不會**退回使用環境變數裡的金鑰。金鑰本身不放進函式設定。 |
 | `ANTHROPIC_MODEL` | 必要。Anthropic 模型名稱，只接受英數字、`.`、`_`、`-`，且以英數字開頭，長度最多 128。 |
-| `AI_IMAGE_HOSTS` | 必要。核准的圖片主機，以逗號分隔，目前只接受 `postfiles.pstatic.net` 與 `mblogthumb-phinf.pstatic.net`；不可空白、重複，或含連接埠與萬用字元。 |
+| `IMAGE_HOSTS` | 必要。核准的圖片主機，以逗號分隔，目前只接受 `postfiles.pstatic.net`、`mblogthumb-phinf.pstatic.net` 與 `blogfiles.pstatic.net` 三個主機；不可空白、重複，或含連接埠與萬用字元。Python 的打包 worker 也讀同名的環境變數。 |
 | `ANTHROPIC_API_KEY` | **僅供本機替身測試使用**，直接放金鑰。只有沒設 `ANTHROPIC_SECRET_ARN` 時才會讀取；部署的函式設定不會有它。 |
 
 AWS 憑證使用 Lambda 執行角色提供的預設憑證鏈，程式不含靜態憑證。
@@ -292,4 +292,4 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 
    - **所需權限**：`lambda:PutFunctionConcurrency`、`lambda:DeleteFunctionConcurrency`、`apigateway:PATCH` 都來自上線 AI 解析時新增的 `NaverProdDeployerPolicy` 版本；兩個 Lambda 權限已在演練中確認足夠，備案的 `apigateway:PATCH` 尚未實測。
 
-2. **長期關閉**：AI 路由沒有開關，要修改 `infra/platform/api-gateway.yaml` 移除 AI 路由、整合與呼叫權限，經 PR 並 bump 平台版號（`infra/platform/VERSION`）由 Platform CD 部署；若一併移除 Python 的 `AI_IMAGE_HOSTS`（在 `infra/photo-resources.yaml`），另外 bump 後端版號由 Backend CD 部署；同時發布 Web 版本，移除網站的「使用 AI 解析」開關。在那之前，立即止血的設定維持不動。
+2. **長期關閉**：AI 路由沒有開關，要修改 `infra/platform/api-gateway.yaml` 移除 AI 路由、整合與呼叫權限，經 PR 並 bump 平台版號（`infra/platform/VERSION`）由 Platform CD 部署；不要移除 Python 函式的 `IMAGE_HOSTS`（在 `infra/photo-resources.yaml`），所有打包（含一般任務）都要用它，移除會讓每一次打包都失敗；同時發布 Web 版本，移除網站的「使用 AI 解析」開關。在那之前，立即止血的設定維持不動。

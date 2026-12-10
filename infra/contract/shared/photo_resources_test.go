@@ -73,10 +73,6 @@ const (
 	// approvedImageHosts 是核准的圖片主機清單 (三個主機，含 blogfiles.pstatic.net)，
 	// 兩個環境的 Python 函式都以環境變數 IMAGE_HOSTS 取得 (沒有開關)，與 Go 程式的核准清單一致。
 	approvedImageHosts = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net"
-	// legacyAiImageHosts 是舊名稱 AI_IMAGE_HOSTS 目前的圖片主機清單 (只有原本的兩個主機，不含 blogfiles.pstatic.net)：
-	// 這個 PR 的程式仍讀舊名稱，所以舊名稱的值不能變，AI 解析實際使用的清單與行為才不會改變。
-	// 舊名稱只保留到下一個 PR (改讀 IMAGE_HOSTS 並移除舊名稱)，下一個 PR 要連同它的檢查一起刪掉。
-	legacyAiImageHosts = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net"
 	// headObjectLintRule 是 cfn-lint 檢查 IAM 動作名稱的規則編號，s3:HeadObject 會觸發它。
 	headObjectLintRule = "W3037"
 )
@@ -187,7 +183,7 @@ func TestPhotoResourcesResourceSet(t *testing.T) {
 
 // TestPhotoResourcesParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod、映像參數沒有預設值
 // (每次部署都要明確傳入)；
-// 而且沒有 AI 解析器的開關參數 EnableAiParser (AI_IMAGE_HOSTS 兩個環境一律設定，見 TestSharedFilesHaveNoAiParserSwitch)，
+// 而且沒有 AI 解析器的開關參數 EnableAiParser (IMAGE_HOSTS 兩個環境一律設定，見 TestSharedFilesHaveNoAiParserSwitch)，
 // 也沒有網頁來源參數 WebOrigin (儲存桶已搬到 photo-storage 模板，CORS 由那份模板設定)，
 // 更沒有儲存桶名稱參數 PhotoBucketName (儲存桶名稱由模板匯入，見 TestPhotoResourcesBucketNameComesFromImport)。
 func TestPhotoResourcesParametersDeclared(t *testing.T) {
@@ -203,7 +199,7 @@ func TestPhotoResourcesParametersDeclared(t *testing.T) {
 	}
 
 	if _, declared := tpl.Parameters["EnableAiParser"]; declared {
-		t.Error("模板不應該宣告參數 EnableAiParser：AI 解析器沒有開關，Python 函式在兩個環境一律取得 AI_IMAGE_HOSTS")
+		t.Error("模板不應該宣告參數 EnableAiParser：AI 解析器沒有開關，Python 函式在兩個環境一律取得 IMAGE_HOSTS")
 	}
 
 	image, declared := tpl.Parameters["PythonImageUri"]
@@ -370,7 +366,7 @@ func TestPhotoResourcesReferenceOnlyFunctionalConditions(t *testing.T) {
 // spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
 func TestPhotoResourcesNoGoResources(t *testing.T) {
 	forbiddenWords := []string{"anthropic", "secretsmanager", "go-photo-parser", "gophotoparser", "goimageuri", "gofunction"}
-	allowedVariables := []string{"S3_BUCKET_NAME", "DEBUG_MODE", "IMAGE_HOSTS", "AI_IMAGE_HOSTS"}
+	allowedVariables := []string{"S3_BUCKET_NAME", "DEBUG_MODE", "IMAGE_HOSTS"}
 
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
@@ -413,39 +409,29 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Release a new backend version / Function settings come from the template
 //
 // TestPhotoResourcesFunctionEnvironmentVariables 確認 Python 函式的環境變數：
-// 兩個環境一律有 IMAGE_HOSTS (與 Go 函式共用的核准圖片主機清單，三個主機)、AI_IMAGE_HOSTS (舊名稱，只有原本的兩個主機) 與 S3_BUCKET_NAME，
+// 兩個環境一律有 IMAGE_HOSTS (與 Go 函式共用的核准圖片主機清單，三個主機) 與 S3_BUCKET_NAME，
 // 正式環境另外有 DEBUG_MODE；
 // S3_BUCKET_NAME 匯入 <環境>-PhotoBucketName (photo-storage stack 匯出的儲存桶名稱)；
 // DEBUG_MODE 測試環境不設定 (Python 以「有值就開啟」判斷，連 "false" 都會開啟)。
-// IMAGE_HOSTS 與 AI_IMAGE_HOSTS 都沒有開關：模板裡直接寫成字面值，不是 Fn::If，也不引用任何條件或參數，
-// 所以不論哪個環境、不論給什麼參數值，Python 函式都拿得到它們 (取代原本「關閉 AI 解析器時沒有 AI_IMAGE_HOSTS」的檢查)。
-//
-// 舊名稱 AI_IMAGE_HOSTS 只保留到下一個 PR (程式改讀 IMAGE_HOSTS 並移除舊名稱)：
-// 這個 PR 的程式仍讀舊名稱，所以舊名稱必須維持原本的兩個主機 (legacyAiImageHosts)，
-// 若有人偷偷在舊名稱加入 blogfiles.pstatic.net，AI 解析實際使用的清單就會改變，這個測試會失敗。
-// 下一個 PR 要刪掉標示「舊名稱」的檢查。
+// IMAGE_HOSTS 沒有開關：模板裡直接寫成字面值，不是 Fn::If，也不引用任何條件或參數，
+// 所以不論哪個環境、不論給什麼參數值，Python 函式都拿得到它。
 func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
 	testView := loadPhotoResources(t, photoResourcesStackTest, nil)
 	testVariables := functionVariables(t, testView)
-	requireFieldNames(t, "測試環境的環境變數", testVariables, "AI_IMAGE_HOSTS", "IMAGE_HOSTS", "S3_BUCKET_NAME")
+	requireFieldNames(t, "測試環境的環境變數", testVariables, "IMAGE_HOSTS", "S3_BUCKET_NAME")
 	requireString(t, "測試環境的 IMAGE_HOSTS", testVariables["IMAGE_HOSTS"], approvedImageHosts)
-	// 舊名稱：下一個 PR 刪掉這一行。
-	requireString(t, "測試環境的 AI_IMAGE_HOSTS (舊名稱，仍是原本的兩個主機)", testVariables["AI_IMAGE_HOSTS"], legacyAiImageHosts)
 	requireEqual(t, "測試環境的 S3_BUCKET_NAME", testVariables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": importedBucketExport(photoResourcesStackTest)})
 
 	prodView := loadPhotoResources(t, photoResourcesStackProd, nil)
 	prodVariables := functionVariables(t, prodView)
-	requireFieldNames(t, "正式環境的環境變數", prodVariables, "AI_IMAGE_HOSTS", "DEBUG_MODE", "IMAGE_HOSTS", "S3_BUCKET_NAME")
+	requireFieldNames(t, "正式環境的環境變數", prodVariables, "DEBUG_MODE", "IMAGE_HOSTS", "S3_BUCKET_NAME")
 	requireString(t, "正式環境的 IMAGE_HOSTS", prodVariables["IMAGE_HOSTS"], approvedImageHosts)
-	// 舊名稱：下一個 PR 刪掉這一行。
-	requireString(t, "正式環境的 AI_IMAGE_HOSTS (舊名稱，仍是原本的兩個主機)", prodVariables["AI_IMAGE_HOSTS"], legacyAiImageHosts)
 	requireString(t, "正式環境的 DEBUG_MODE", prodVariables["DEBUG_MODE"], "true")
 	requireEqual(t, "正式環境的 S3_BUCKET_NAME", prodVariables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": importedBucketExport(photoResourcesStackProd)})
 
 	// 模板裡的寫法：兩個環境看到的是同一個純文字字面值，沒有 Fn::If 與條件。
 	for _, view := range []*environmentView{testView, prodView} {
-		// 下一個 PR 要把舊名稱 AI_IMAGE_HOSTS 從這份清單拿掉，只留 IMAGE_HOSTS。
-		for _, name := range []string{"IMAGE_HOSTS", "AI_IMAGE_HOSTS"} {
+		for _, name := range []string{"IMAGE_HOSTS"} {
 			raw, found := contract.Lookup(view.Template.Resources[pythonFunctionID].Properties, "Environment", "Variables", name)
 			if !found {
 				t.Errorf("%s：Python 函式的環境變數裡找不到 %s", view.Name, name)
@@ -948,7 +934,7 @@ func TestPhotoResourcesDeletionPolicyClassification(t *testing.T) {
 //
 // TestSharedFilesHaveNoAiParserSwitch 確認 photo-resources 模板與它的兩個參數檔 (測試與正式) 都沒有 AI 解析器的開關：
 // 模板沒有宣告參數 EnableAiParser 與條件 AiParserEnabled，模板的任何地方 (資源、輸出、條件) 都沒有引用它們，
-// 參數檔也沒有給 EnableAiParser。AI_IMAGE_HOSTS 在兩個環境一律存在
+// 參數檔也沒有給 EnableAiParser。IMAGE_HOSTS 在兩個環境一律存在
 // (存在與屬性由 TestPhotoResourcesFunctionEnvironmentVariables 檢查；AI 路由、整合與呼叫權限由 infra/contract/platform 的 TestAPIGatewayAiResourcesExistInBothEnvironments 檢查)。
 // 這個檢查的另一半是 infra/contract/platform 的 TestPlatformFilesHaveNoAiParserSwitch，兩邊各自涵蓋自己的模板與參數檔。
 func TestSharedFilesHaveNoAiParserSwitch(t *testing.T) {
