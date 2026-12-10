@@ -63,18 +63,18 @@
     - 把任一模板的 `IMAGE_HOSTS` 拿掉 `blogfiles.pstatic.net`，或刪掉 `IMAGE_HOSTS`。
     - 在任一模板的 `AI_IMAGE_HOSTS` 加上 `blogfiles.pstatic.net`。
 
-- [ ] 2.2 [after: 2.1] 升版號並開 PR 1。
+- [x] 2.2 [after: 2.1] 升版號並開 PR 1。
   - 後端：在 `apps/backend` 以 `uv version --bump patch` 從 2.0.5 升到 2.0.6，同時更新 `uv.lock`。
   - Go：`apps/backend-go/VERSION` 從 1.0.3 改成 1.0.4。
   - PR 說明附上 1.1 的結果表。
   - 驗證：`PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests` 通過（含 `tests/test_build_config_versions.py`）；PR 1 的 Backend CI、Backend Go CI 與 Infra CI 都成功。
 
-- [ ] 2.3 [after: 2.2] 擁有者合併 PR 1。
+- [x] 2.3 [after: 2.2] 擁有者合併 PR 1。
   - 驗證：Backend CD 部署 2.0.6 並建立 `backend-v2.0.6` tag 與 Release，Backend Go CD 部署 1.0.4 並建立 `backend-go-v1.0.4` tag 與 Release。Python 程式沒有變更；Go 只擴充核准清單，程式仍讀兩個主機的 `AI_IMAGE_HOSTS`，行為不變，不需要另外跑正式 API。
 
 ## 3. PR 2：統一打包規則（Python）
 
-- [ ] 3.1 [after: 2.3] 依 design 決策「打包前要求任務已完成，拒絕訊息依任務種類決定」，讓「Package action accepts job_id and optional indices」與「Package worker reports why a job cannot be packaged」（由原本的「Regular jobs are packaged without a status check」改名）對一般任務也要求已完成。
+- [x] 3.1 [after: 2.3] 依 design 決策「打包前要求任務已完成，拒絕訊息依任務種類決定」，讓「Package action accepts job_id and optional indices」與「Package worker reports why a job cannot be packaged」（由原本的「Regular jobs are packaged without a status check」改名）對一般任務也要求已完成。
   - `jobs.service.get_packageable` 對一般任務檢查狀態，不是 `completed` 就拋出 `JobNotReadyError`。
   - `JobNotReadyError` 帶 `is_ai`；`packager.service.rejection_message(status, *, is_ai)` 回傳四種訊息；`routes/photos.py` 與 `packager/worker.py` 傳入 `error.is_ai`。
   - 測試：
@@ -83,7 +83,7 @@
     - `test_packaging_flow.py` 原本標註「Accept packaging of a regular job that is still processing」的測試改成斷言 409。
   - 驗證：在 devcontainer 執行 `PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests` 通過。
 
-- [ ] 3.2 [after: 3.1] 依 design 決策「一般任務改用 AI 任務的檔名規則」，讓所有任務的 ZIP 內檔名都由 `packager.filenames.unique_zip_filenames` 產生，備用名稱用相簿位置。
+- [x] 3.2 [after: 3.1] 依 design 決策「一般任務改用 AI 任務的檔名規則」，讓所有任務的 ZIP 內檔名都由 `packager.filenames.unique_zip_filenames` 產生，備用名稱用相簿位置。
   - `unique_ai_zip_filenames` 改名為 `unique_zip_filenames`，`AI_MAX_FILENAME_BYTES` 改名為 `MAX_FILENAME_BYTES`，刪除 `regular_zip_filename`；`fetcher.download_images` 不再依任務種類選擇規則。
   - 測試：
     - 情境「Name regular-job photos in the ZIP」範例表的 4 列（含 `IMG_1234__1.jpg`、`IMG_1234__1_2.jpg`、`photo.jpg`、`photo_4.jpg`）。
@@ -91,7 +91,7 @@
     - 既有 AI 檔名測試改呼叫新名稱。
   - 驗證：unittest 通過；`git grep -n "regular_zip_filename\|unique_ai_zip_filenames\|AI_MAX_FILENAME_BYTES" -- apps/backend` 沒有結果。
 
-- [ ] 3.3 [after: 3.2] 依 design 決策「所有任務都檢查圖片主機與逐跳轉址」與「核准清單加入 blogfiles.pstatic.net」，完成「Python validates downloads for every job」（由原本的「Python validates downloads from AI extraction jobs」改名）的主機與轉址部分。
+- [x] 3.3 [after: 3.2] 依 design 決策「所有任務都檢查圖片主機與逐跳轉址」與「核准清單加入 blogfiles.pstatic.net」，完成「Python validates downloads for every job」（由原本的「Python validates downloads from AI extraction jobs」改名）的主機與轉址部分。
   - Python 改讀 `IMAGE_HOSTS`（`get_image_hosts`）；`_AI_ALLOWED_IMAGE_HOSTS` 改名為 `_ALLOWED_IMAGE_HOSTS`，加入 `blogfiles.pstatic.net`。
   - `download_images` 一律以 `follow_redirects=False` 建立用戶端，每張照片都逐跳檢查，最多 4 次（`IMAGE_MAX_REDIRECTS`）。
   - 打包 worker 對所有任務取得主機清單；錯誤訊息拿掉「AI」字樣。
@@ -105,7 +105,7 @@
     - 既有 AI 下載測試改用 `IMAGE_HOSTS` 與新函式名稱。
   - 驗證：unittest 通過；`git grep -n "AI_IMAGE_HOSTS\|get_ai_image_hosts\|_AI_ALLOWED_IMAGE_HOSTS\|AI_IMAGE_MAX_REDIRECTS" -- apps/backend` 沒有結果。
 
-- [ ] 3.4 [after: 3.3] 依 design 決策「被擋的主機以 JSON 紀錄」，完成「Python validates downloads for every job」的紀錄部分。
+- [x] 3.4 [after: 3.3] 依 design 決策「被擋的主機以 JSON 紀錄」，完成「Python validates downloads for every job」的紀錄部分。
   - `helper.log_event` 一律印出一行 JSON，並收進打包 log。
   - `fetcher` 在網址解析得出、但檢查不通過時拋出 `BlockedImageHostError`（帶 `stage`、`scheme`、`host`）。
   - `download_images` 依 `log_fields` 寫出 `event: "image_host_blocked"` 的紀錄；打包 worker 傳入 `package_id`、`job_id` 與 `parser`（`ai` 或 `regular`）。
@@ -117,7 +117,7 @@
 
 ## 4. PR 2：Go、模板與一致性測試改用新名稱
 
-- [ ] 4.1 [after: 2.3] 依 design 決策「環境變數改名分兩個 PR」的切換步驟，讓 Go 讀 `IMAGE_HOSTS`（三個主機），兩份模板只剩 `IMAGE_HOSTS`。
+- [x] 4.1 [after: 2.3] 依 design 決策「環境變數改名分兩個 PR」的切換步驟，讓 Go 讀 `IMAGE_HOSTS`（三個主機），兩份模板只剩 `IMAGE_HOSTS`。
   - Go：
     - `apps/backend-go/parser.go` 改讀 `IMAGE_HOSTS`。設定錯誤的訊息與註解改用新名稱，錯誤分類 `setupCategoryInvalidImageHosts` 不變。
     - `apps/backend-go/worker.go` 的註解跟著改。
@@ -129,14 +129,14 @@
 
 ## 5. PR 2：文件、版號與整體驗證
 
-- [ ] 5.1 [after: 3.4, 4.1] 文件改成部署 PR 2 之後的實際行為，內容逐處審閱。
+- [x] 5.1 [after: 3.4, 4.1] 文件改成部署 PR 2 之後的實際行為，內容逐處審閱。
   - `apps/backend/CLAUDE.md`：`filenames`、`fetcher` 的說明（核准主機為三個），以及打包流程中「所有任務需已完成」。
   - `apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md`：環境變數名稱與核准主機。
   - `apps/backend-go/README.md`：`IMAGE_HOSTS` 與核准主機。
   - `infra/README.md`：所有提到 `AI_IMAGE_HOSTS` 的段落與「AI 費用的緊急關閉」的步驟。
   - 驗證：`git grep -n "AI_IMAGE_HOSTS" -- . ':!openspec'` 沒有結果；文件裡列出核准主機的地方都是三個主機。
 
-- [ ] 5.2 [after: 5.1] 升版號並完成整體驗證。
+- [x] 5.2 [after: 5.1] 升版號並完成整體驗證。
   - 版號：後端在 `apps/backend` 以 `uv version --bump minor` 從 2.0.6 升到 2.1.0（同時更新 `uv.lock`）；`apps/backend-go/VERSION` 從 1.0.4 改成 1.0.5。
   - 驗證（都在 devcontainer 執行）：
     - unittest 全部通過，含 `tests/test_architecture_boundaries.py` 與 `tests/test_build_config_versions.py`。
