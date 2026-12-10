@@ -145,19 +145,28 @@
     - design「Implementation Contract」的 `git grep` 驗收沒有結果。
     - 依 design 決策「舊快取的 ZIP 不重建」，`packager/selection.py` 的 `cache_key` 與快取相關測試沒有修改，照常通過。
 
-- [ ] 5.3 [after: 5.2] 開 PR 2。
+- [x] 5.3 [after: 5.2] 開 PR 2。
   - 說明列出使用者會看到的變化，與 PR 1 的關係。
   - 驗證：Backend CI、Backend Go CI 與 Infra CI 都成功。
 
 ## 6. 測試環境演練與正式環境確認
 
-- [ ] 6.1 [after: 5.3] 測試環境演練（需擁有者授權執行 Deploy Test、讀寫測試 bucket 與查詢測試環境的 CloudWatch Logs）：以 Deploy Test 部署 PR 2 的分支，模板取自已含 PR 1 的 `main`。
+- [x] 6.1 [after: 5.3] 測試環境演練（需擁有者授權執行 Deploy Test、讀寫測試 bucket 與查詢測試環境的 CloudWatch Logs）：以 Deploy Test 部署 PR 2 的分支，模板取自已含 PR 1 的 `main`。
   - 一般任務：以真實文章跑一次擷取並打包全部，ZIP 內檔名符合 spec 的規則、`file_count` 等於照片數。
   - `blogfiles.pstatic.net` 的照片：以 `https://blog.naver.com/danharutravel/224192039897`（或 1.1 中其他含這個主機的文章）擷取並打包全部，`file_count` 等於照片數，Logs Insights 查不到這次打包的 `image_host_blocked` 紀錄。
   - 一般任務還在處理中：送出擷取後立刻要求打包，回 409「照片擷取尚未完成，請稍後再試。」。
   - AI 任務：跑一次 AI 解析並打包，兩者都 `completed`，證明 Go 讀得到 `IMAGE_HOSTS`。
   - 被擋主機：在測試 bucket 寫入一份已完成的一般任務，`image_urls` 含一個核准主機的網址與 `https://images.example/a.jpg`。打包後 `completed`、`file_count` 為 1，以 Logs Insights 篩選 `event = "image_host_blocked"` 查到一筆，`host` 為 `images.example`、`stage` 為 `url`。
   - 驗證：以上結果記在 PR 2 說明。
+  - 演練紀錄（2026-12-11，Deploy Test run 48600361129 部署 commit `b2aad3f`，模板取自 `main`）：
+    - 一般任務 `agrippa0603/224502345639`：4 張，打包 `completed`、`file_count` 4，ZIP 檔名與 `unique_zip_filenames` 算出的相同。
+    - `blogfiles.pstatic.net`：`danharutravel/224192039897` 共 14 張（`postfiles` 11、`blogfiles` 3），打包 `completed`、`file_count` 14，檔名相符；這次打包沒有 `image_host_blocked` 紀錄。
+    - 處理中要求打包：同一篇文章送出擷取後立刻要求打包，回 409「照片擷取尚未完成，請稍後再試。」。
+    - AI 任務：解析同一篇文章 `completed`，選出 14 張（含 `blogfiles` 3 張），打包 `completed`、`file_count` 14。
+    - 被擋主機（做法改變）：兩個身分都沒有測試 bucket 的寫入權限（`naver-test-deployer` 只有 `head-bucket`，`naver-prod-deployer` 的 `s3:PutObject` 被拒），無法寫入假任務。改用 1.1 中含外部網站圖片的真實文章 `basketchild/224446782792`（26 張，其中 1 張是 `www.revu.net`）：打包 `completed`、`file_count` 25，檔名相符；函式日誌有一行 `{"event": "image_host_blocked", "package_id": …, "job_id": …, "parser": "regular", "stage": "url", "scheme": "https", "host": "www.revu.net"}`，不含網址路徑與查詢字串。
+    - 日誌查詢方式：`naver-prod-deployer` 沒有測試日誌群組的 `logs:StartQuery`（Logs Insights），改用 `aws logs filter-log-events --filter-pattern '"image_host_blocked"'` 查詢。過去 90 分鐘只有外部圖片文章的打包留下這筆紀錄。
+    - `naver-prod-deployer` 經擁有者授權，由 `naver-root` 暫時啟用：2026-12-11 01:21:35 啟用，01:22:44 停用（台北時間）。
+    - 演練中發現的既有問題（不在這個 change 的範圍）：同一個執行環境跑過 3 次擷取後，打包開始失敗，錯誤為 `[Errno 28] No space left on device`。擷取時 Chromium 以 `--disable-dev-shm-usage` 等設定把檔案寫在 `/tmp`，記憶體用量隨每次擷取遞增（1137 → 1192 → 1436 MB），推測殘留檔案佔滿 512 MB 的暫存空間。這個環境之後的打包都失敗，約 13 分鐘後換到新的執行環境才恢復。正式環境的設定相同，建議另開 issue 追蹤。
 
 - [ ] 6.2 [after: 6.1] 擁有者合併 PR 2 後，完成正式環境確認。
   - CD：Backend CD 部署 2.1.0 並建立 `backend-v2.1.0` tag 與 Release；Backend Go CD 部署 1.0.5 並建立 `backend-go-v1.0.5` tag 與 Release。
