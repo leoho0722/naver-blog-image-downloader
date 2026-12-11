@@ -1,0 +1,162 @@
+## 1. 拆分前確認
+
+- [ ] 1.1 讀取帳戶過去 14 天 `AWS/Lambda` 的 `ConcurrentExecutions` 最大值與 `Throttles` 總和，確認帳戶並行上限 10 在轉呼叫期間仍然夠用（設計：拆分前先看並行數）。使用哪個 AWS profile 要先經擁有者同意；要暫時啟用 `naver-prod-deployer` 時，照慣例經 `naver-root` 啟用，並回報啟用與停用時間。驗證：在本任務下記錄兩個數值與讀取時間。最大並行數不超過 6 而且節流總和為 0 才勾選；否則暫停，由擁有者決定是否申請調高上限。第二個 PR 合併前必須完成（見 3.6）。
+  - 讀取紀錄（2026-12-11T03:43:51Z，擁有者同意以 `naver-root` 唯讀查詢，沒有啟用其他金鑰）：期間 2026-11-27T03:43:44Z～2026-12-11T03:43:44Z，`ap-northeast-1`。
+    - 帳戶 `ConcurrentExecutions` 最大值 **10**（2026-12-03、2026-12-04），其他日子 1～6；`Throttles` 總和 **14**（12-03 共 9、12-04 共 5）。帳戶上限 10，未保留並行數 10。
+    - 尖峰來源（各函式每小時資料）：
+      - 12-03 20:00（台北時間）：`prod-ai-parser-go-photo-parser` 與 `naver-blog-image-downloader` 各達 10，節流 Go 3 次、Python 6 次。時間對上 `02-launch-ai-parser-in-production` 5.4 的正式驗收（一秒內送 10 次 AI 請求與緊急止血演練）。
+      - 12-04 23:00（台北時間）：`test-photo-resources-python-photo-parser` 達 10，同一小時正式的 `naver-blog-image-downloader` 被節流 5 次（測試環境把帳戶名額用完）。
+    - 同帳戶其他專案也共用這 10 個名額：`x-media-downloader-ApiFunction` 14 天最大 6。
+    - 結果：最大並行數 10 超過 6、節流總和 14 不為 0，未達勾選條件；暫停，交由擁有者決定是否申請調高上限。
+
+## 2. 第一個 PR：帳戶基礎 stack 與 photo-resources 模板（不升後端版號）
+
+- [x] 2.1 正式執行角色放行 `prod-photo-resources-*` 開頭的新資源（設計：正式資源以 prod-photo-resources- 前綴放行），沿用 `prod-ai-parser-*` 的寫法。
+  - `infra/account-bootstrap.yaml` 有四處加入這個前綴：函式管理（含 `:*`）、`iam:PassRole`（只能交給 `lambda.amazonaws.com`）、角色管理（含 `iam:PutRolePolicy`、`iam:DeleteRolePolicy`）、日誌群組管理（含 `:*`）。
+  - 既有的 Python 資源仍逐一列名，不放行新的受管政策。
+  - 精簡 YAML 註解，讓模板低於 51,200 位元組。
+  - `infra/contract/account`：
+    - `TestProductionExecutionRoleUsesPrefixWildcardsOnlyForGoParser` 等測試改成允許的前綴只有 `prod-ai-parser-` 與 `prod-photo-resources-`，並新增測試確認新前綴只出現在上述四處。
+    - Go 模擬請求中「更新其他正式 stack 的函式」（`prod-photo-resources-python-photo-parser`）原本預期拒絕，改成允許。
+    - 比照 Go 的案例，新增打包服務函式、角色與日誌群組的允許案例，以及 `prod-photo-resources`（沒有連字號）、`prod-photo-resourcesx-…` 的拒絕案例。
+  - `infra/README.md` 的「部署帳戶基礎 stack」說明這次的變更。
+  - `infra/README.md` 的「回復的下限」表與「緊急回復（Python）」以條件描述新的下限：正式 stack 一旦含有打包服務，Python 最早可用的 tag 是第一個含打包服務模板的 `backend-v*` tag（照計畫是 `backend-v2.1.1`），更早的模板沒有打包服務，用它回復會讓打包服務的資源脫離 stack（設計 Migration Plan 的回復方式）。
+  - 驗證：
+    - devcontainer 內 `infra/contract/account` 的 `go test ./...` 通過，包括 `TestTemplateFitsInlineTemplateLimit`。
+    - `cfn-lint infra/account-bootstrap.yaml` 沒有錯誤。
+    - 檢查 diff，確認只改了這四處與註解。
+- [x] 2.2 photo-resources 模板加入打包服務（需求：Environments are defined by shared templates、Packaging service owns package storage access、Python self-invocation accepts qualified function ARNs；設計：打包服務沿用同一個映像，以 ImageConfig 換入口、打包服務暫時讀寫 jobs/、模板加入打包服務但不升後端版號）。
+  - 打包服務函式 `${AWS::StackName}-python-packager`：
+    - 映像 `PythonImageUri`，`ImageConfig.Command: ["packager_app.lambda_handler"]`。
+    - 2048 MB、120 秒、`/tmp` 512 MB。
+    - 環境變數 `S3_BUCKET_NAME`、`DEBUG_MODE`、`IMAGE_HOSTS`。
+  - 日誌群組。
+  - 只有內嵌政策的角色：
+    - `jobs/*` 與 `packages/*` 的 `s3:GetObject`、`s3:PutObject`。
+    - 測試環境另有 `s3:AbortMultipartUpload` 與 `s3:ListBucket`。
+    - 可以呼叫自己（含 `:*`），只能寫自己的日誌群組。
+    - 測試環境套用 `naver-test-boundary`。
+  - 輸出 `${Environment}-PackagerFunctionArn`。
+  - 原函式：
+    - 加上環境變數 `PACKAGER_FUNCTION_NAME`，以及呼叫打包服務（含 `:*`）的權限。
+    - 其他設定不變，包括 `packages/*` 權限與 `IMAGE_HOSTS`。
+  - 不升 `apps/backend/pyproject.toml` 的版號。
+  - 驗證：
+    - `infra/contract/shared` 新增測試：以兩個環境的參數檔評估模板，比對兩支函式的設定與輸出，以及兩個角色的 S3 動作、可呼叫的函式與可寫的日誌群組。spec 中有兩處要到 4.1 才成立：S3 Example 表的原函式那兩列，以及「只有打包服務有 `IMAGE_HOSTS`」。
+    - devcontainer 內 `go test ./...` 與 `cfn-lint infra/photo-resources.yaml` 通過。
+- [ ] 2.3 [after: 2.2] 在測試環境演練第一個 PR（設計：每個 PR 合併前先在測試環境演練）。
+  - 經擁有者同意後：先執行 `gh workflow disable deploy-test.yml`，再以 `naver-test-deployer` 在本機用分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 更新 `test-photo-resources`，`PythonImageUri` 沿用 stack 上的值。
+  - 第一個 PR 合併後：執行 `gh workflow enable deploy-test.yml`，再以 Deploy Test 部署 `main`。
+  - 驗證：在本任務下記錄：
+    - stack 狀態 `UPDATE_COMPLETE`。
+    - 打包服務的函式、角色與日誌群組都已建立，函式的 `ImageConfig.Command` 與環境變數符合 2.2。
+    - 原函式多了 `PACKAGER_FUNCTION_NAME`。
+    - 對測試 API 打包一次一般任務，仍由原函式完成，ZIP 可下載。
+    - 合併後以 Deploy Test 部署 `main` 成功。
+- [ ] 2.4 [after: 2.1] 第一個 PR 合併前，部署帳戶基礎 stack（設計：模板加入打包服務但不升後端版號）。
+  - 步驟：經 `naver-root` 暫時啟用 `naver-prod-deployer`；在本機以分支上的 `infra/account-bootstrap.yaml` 建立變更集；審閱它只新增 `prod-photo-resources-*` 的允許範圍；執行變更集；停用 `naver-prod-deployer`。
+  - 需要擁有者同意後才執行。這一步完成後，第一個 PR 才合併。
+  - 驗證：在本任務下記錄變更集名稱、stack 狀態 `UPDATE_COMPLETE`，以及啟用與停用的時間。
+
+## 3. 第二個 PR：打包服務與轉呼叫（後端 2.1.0 → 2.1.1）
+
+- [ ] 3.1 背景 worker 的分派與同步呼叫（需求：Extraction worker publishes the job result；設計：每個入口只執行自己負責的 worker 類型）。
+  - `workers.dispatch(event, worker_types)` 只執行集合裡的類型；沒帶 `_worker_type` 時照舊當成 `photos`。原函式入口傳 `{"photos", "package"}`，擷取 worker 因此只在原函式執行。
+  - 新增 `workers.invoke_sync(function_name, payload)`（設計：原函式以同步呼叫轉給打包服務、打包服務被節流時回 503）：
+    - 以 `RequestResponse` 呼叫一次；Lambda client 以 `botocore.config.Config(retries={"total_max_attempts": 1}, connect_timeout=5, read_timeout=25)` 建立，關閉 SDK 自己的重試。
+    - 被節流（`client.exceptions.TooManyRequestsException`）時拋出 `workers.ServiceThrottledError`；回應帶 `FunctionError` 或內容不是 JSON 物件時，拋出 `workers.ServiceInvocationError`。
+  - `tests/test_architecture_boundaries.py` 的 botocore 規則改成：`storage/s3.py` 可以匯入 botocore，`workers.py` 只能匯入 `botocore.config`，其他模組都不行。`apps/backend/CLAUDE.md`「模組依賴方向」裡「只有 `storage/s3.py` 可以匯入 `botocore`」那一句同步改寫，並註明 `workers.py` 用它關閉 SDK 重試。
+  - 驗證：
+    - 新增 `tests/test_workers.py`，涵蓋：集合外的類型被忽略、沒帶類型時當成 `photos`、`invoke_sync` 的成功、節流與兩種失敗，以及建立 client 時帶的重試與逾時設定。
+    - 修改後的邊界規則在現況通過；`workers.py` 改匯入 `botocore.exceptions` 時會失敗（確認後還原）。
+    - devcontainer 內後端 unittest、`ruff check`、`ruff format --check` 通過。
+- [ ] 3.2 [after: 3.1] 打包服務入口與內部 API（需求：Packaging service answers internal requests、Async worker dispatch supports package type、Packaging service loads no extraction code；設計：打包服務的內部 API：request_package 與 get_package、打包服務入口不載入 Playwright，由邊界測試看守）。
+  - 新增 `packager/api.py`，處理 `request_package` 與 `get_package`。
+    - 把五種例外轉成錯誤代號與 design 表列的訊息：`InvalidIndicesError` → `invalid`、`JobNotFoundError` → `not_found`、`JobNotReadyError` → `not_ready`、`MalformedJobError` → `malformed`、`PackageNotFoundError` → `not_found`。
+    - 無法辨識的請求回 `bad_request`，不碰 S3；`invalid` 只用於照片選擇格式錯誤。
+  - 新增 `packager_app.lambda_handler`：worker 事件交給 `workers.dispatch(event, {"package"})`。
+  - `tests/test_architecture_boundaries.py` 新增規則：從 `src/packager_app.py` 出發的匯入鏈不得包含 `extraction` 或 `playwright`，違反時列出匯入鏈。
+  - 驗證：
+    - 新增 `tests/test_packager_service.py`，照 spec 的 Example 表逐列測試：兩個操作的成功結果、六種錯誤、六種無法辨識的請求，以及打包服務忽略的三種 worker 事件。
+    - 新的邊界規則在現況通過；暫時在打包模組加入 `import extraction.naver` 時會失敗（確認後還原）。
+    - devcontainer 內後端 unittest 與 ruff 通過。
+- [ ] 3.3 [after: 3.2] 原函式以同步呼叫轉給打包服務，並讓流程測試替身支援同步呼叫（需求：Photo function forwards package actions to the packaging service、Async worker dispatch supports package type；設計：原函式以同步呼叫轉給打包服務、測試替身依函式名稱分派 Lambda 呼叫）。
+  - 新增 `packager/client.py`：讀 `PACKAGER_FUNCTION_NAME`，沒設定時拋出 `RuntimeError`。
+  - `routes/photos.py` 的 `package` 與 `package_status`：
+    - 先檢查識別碼：缺少、空字串或不是字串回 400。
+    - 再經 client 呼叫打包服務，依錯誤代號回 400／404／409／500；`ServiceThrottledError` 回 503 與 `打包服務忙碌中，請稍後再試。`；`bad_request` 或不認得的代號拋出 `workers.ServiceInvocationError`。成功時的回應與拆分前相同。
+    - 不再匯入 `packager.service`。
+  - 流程測試替身：
+    - `FakeLambda` 依 `FunctionName` 執行 `flow_wiring` 登記的處理函式，並回傳 `Payload`。
+    - 照正式環境跨過 Lambda 邊界的樣子模擬：事件與回傳值都經過 JSON 序列化再解析；處理函式拋出例外時回 `FunctionError: "Unhandled"`，不讓例外穿出；可以安排下一次呼叫被節流（替身的 `exceptions.TooManyRequestsException`）或回傳不是 JSON 物件的內容。
+    - 同步呼叫記在另一份清單，`invocations` 照舊只記 `Event` 呼叫。
+    - `flow_wiring` 設定 `PACKAGER_FUNCTION_NAME`，準備打包服務的 context；`run_dispatched_workers` 依 ARN 把事件交給對應的入口。
+    - `Backend.handle_event` 照正式環境的流向分派：`package` worker 事件交給打包服務入口，其他事件交給原函式入口；另外提供指定入口的方法，給 3.2 與 4.2 的「入口忽略不負責的 worker 事件」測試使用。`test_ai_packaging.py`、`test_ai_image_download.py` 的 `run_package_worker` 與 `test_packaging_flow.py` 直接送 `package` 事件的測試因此不必改。
+    - `flow_fakes` 仍然不匯入後端模組。
+  - 驗證：
+    - `test_packaging_flow.py` 與 `test_ai_packaging.py` 的既有情境經 `app.lambda_handler` 通過。要改的既有斷言只有兩類：斷言打包 worker 派送對象的地方，改成打包服務的 ARN；`test_propagate_s3_error_reading_package_state` 改成斷言原函式拋出 `workers.ServiceInvocationError`，並確認打包服務那一側因 `AccessDenied` 以函式錯誤結束。
+    - 新增測試涵蓋：spec 的「Responses built from packaging service results」、「Identifiers rejected by the photo function」與「Failed packaging service calls」三張 Example 表，以及原函式沒有 `Event` 呼叫。
+    - 對照設計的「驗收」逐項確認，3.1 到 3.3 新增的測試都已涵蓋。
+    - devcontainer 內後端 unittest 與 ruff 通過。
+- [ ] 3.4 [after: 3.3] 文件與版號。
+  - `apps/backend/CLAUDE.md`、`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md` 與 `infra/README.md` 說明：
+    - 打包服務函式與它的內部 API。
+    - `PACKAGER_FUNCTION_NAME` 與 `workers.dispatch` 的類型集合。
+    - `image_host_blocked` 紀錄改在打包服務的日誌群組。
+    - 三個 PR 的部署順序，以及第三個 PR 要距第二個 PR 的正式部署至少 6 小時。
+  - 在 `apps/backend` 執行 `uv version --bump patch`（2.1.0 → 2.1.1）。
+  - 驗證：檢查文件內容；`tests/test_build_config_versions.py` 通過。
+- [ ] 3.5 [after: 2.3, 3.4] 在測試環境演練第二個 PR，對照設計的「使用者與維運者看到的行為」（第一個 PR 已合併，Deploy Test 才會用到含打包服務的模板）。
+  - 經擁有者同意後，以 Deploy Test 部署第二個 PR 的分支。
+  - 對測試 API 執行一般任務與 AI 任務的打包：新建、快取命中、`package_status` 到完成。
+  - 另外執行四種拒絕情況（spec「Error codes」表的 `invalid`、`not_found`、`not_ready`、`malformed`）。
+  - 驗證：在本任務下記錄：
+    - 每個請求的 HTTP 狀態與耗時，包括閒置後第一個 `package` 請求的耗時。這個耗時超過 15 秒時停下來，重新決定 `invoke_sync` 的 25 秒讀取逾時。
+    - 打包 worker 的紀錄出現在 `/aws/lambda/test-photo-resources-python-packager`，原函式的日誌群組沒有打包 worker 的紀錄。
+    - 下載的 ZIP 內容與選取的照片一致。
+- [ ] 3.6 [after: 1.1, 2.4, 3.5] 第二個 PR 的正式部署（設計：合併前預覽正式 stack 的變更清單）。
+  - 合併前，經擁有者同意暫時啟用 `naver-prod-deployer`，對 `prod-photo-resources` 建立不執行的變更清單，逐項說明後刪除。
+  - 合併後，Backend CD 建立 `prod-photo-resources-python-packager`，並更新原函式。
+  - 經擁有者同意後，對正式 API 各打包並下載一次一般任務與 AI 任務。
+  - 驗證：在本任務下記錄：
+    - 變更清單只有設計列出的新增與修改，沒有替換。
+    - Backend CD 的執行結果，以及 `prod-PackagerFunctionArn` export 存在。
+    - 兩次打包的 HTTP 狀態與 ZIP 內容。
+    - 打包 worker 的紀錄在打包服務的日誌群組。
+
+## 4. 第三個 PR：原函式交出打包權限（後端 2.1.1 → 2.1.2）
+
+- [ ] 4.1 [after: 3.6] 原函式的角色與設定交出打包權限（需求：Packaging service owns package storage access、Environments are defined by shared templates；設計：原函式在第三個 PR 才交出打包權限）。
+  - `PythonPolicy` 移除 `S3PackageStorage` 與測試環境的 `S3PackageUploadAbort`，保留 `S3BucketObjectCheck`。
+  - 原函式移除 `IMAGE_HOSTS`。
+  - 驗證：
+    - `infra/contract/shared` 的測試改成：原函式沒有任何 `packages/*` 動作，也沒有 `IMAGE_HOSTS`；spec 的 S3 Example 表四列全部成立。
+    - devcontainer 內 `go test ./...` 與 `cfn-lint infra/photo-resources.yaml` 通過。
+- [ ] 4.2 [after: 3.6] 原函式不再執行打包 worker（需求：Async worker dispatch supports package type、Packaging service loads no extraction code；設計：原函式在第三個 PR 才交出打包權限）。
+  - `app.py` 不再匯入 `packager.worker`，交給 `workers.dispatch` 的類型只剩 `photos`。
+  - 邊界測試新增規則：從 `src/app.py` 出發的匯入鏈不含 `packager.worker` 與 `packager.service`。
+  - 更新 3.4 的文件；`infra/README.md` 的緊急回復補上：「目前的模板搭配舊映像」最早只能用 2.1.1 的映像，更早的映像由原函式自己打包，但原函式已經沒有 `packages/*` 權限。
+  - 執行 `uv version --bump patch`（2.1.1 → 2.1.2）。
+  - 驗證：
+    - 流程測試新增：原函式收到 `package` worker 事件時忽略，不寫 S3、不呼叫函式。
+    - devcontainer 內後端 unittest 與 ruff 通過。
+- [ ] 4.3 [after: 4.1, 4.2] 在測試環境演練第三個 PR（設計：每個 PR 合併前先在測試環境演練）。
+  - 經擁有者同意後：
+    1. 以 Deploy Test 部署第三個 PR 的分支，建置並推送它的映像（這時模板仍取自 `main`）。
+    2. 執行 `gh workflow disable deploy-test.yml`。
+    3. 以 `naver-test-deployer` 在本機用分支上的 `infra/photo-resources.yaml` 更新 `test-photo-resources`，`PythonImageUri` 沿用剛部署的值。
+    4. 重跑 3.5 的打包情境。
+  - 驗證：在本任務下記錄：
+    - 打包結果與 3.5 相同。
+    - 測試環境原函式的角色政策沒有 `packages/` 的動作，函式沒有 `IMAGE_HOSTS`。
+- [ ] 4.4 [after: 4.3] 第三個 PR 的正式部署與收尾（設計：合併前預覽正式 stack 的變更清單）。
+  - 合併前提：距 3.6 的正式部署至少 6 小時，讓部署前已排給原函式的打包 worker 事件處理完。
+  - 合併前，經擁有者同意暫時啟用 `naver-prod-deployer`，對 `prod-photo-resources` 建立不執行的變更清單，逐項說明後刪除。
+  - 合併後：Backend CD 更新正式環境；執行 `gh workflow enable deploy-test.yml`，再以 Deploy Test 部署 `main`。
+  - 經擁有者同意後，對正式 API 各打包並下載一次一般任務與 AI 任務。
+  - 驗證：在本任務下記錄：
+    - 變更清單只修改原函式與 Python 受管政策，沒有替換。
+    - 3.6 正式部署與合併的時間，兩者相距至少 6 小時。
+    - Backend CD 與 Deploy Test 的執行結果。
+    - 正式環境兩次打包的 HTTP 狀態與 ZIP 內容。
+    - 正式原函式的角色政策沒有 `packages/` 的動作。
