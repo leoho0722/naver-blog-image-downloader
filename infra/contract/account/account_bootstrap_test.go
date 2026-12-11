@@ -82,6 +82,18 @@ const (
 	prodAiParserPrefix = "prod-ai-parser-"
 )
 
+// 模擬請求用的正式打包服務資源名稱：資源名稱由 stack 名稱組成，打包服務是 Python 資源 stack (prod-photo-resources) 新增的函式。
+const (
+	// prodPackagerFunctionName 是正式打包服務函式的名稱。
+	prodPackagerFunctionName = "prod-photo-resources-python-packager"
+	// prodPackagerRoleName 是正式打包服務函式執行角色的名稱。
+	prodPackagerRoleName = "prod-photo-resources-python-packager-role"
+	// prodPackagerLogGroupName 是正式打包服務函式的日誌群組名稱。
+	prodPackagerLogGroupName = "/aws/lambda/" + prodPackagerFunctionName
+	// prodPhotoResourcesPrefix 是正式執行角色管理 Python 資源 stack 新資源時用的名稱前綴 (不含結尾的萬用字元)。
+	prodPhotoResourcesPrefix = "prod-photo-resources-"
+)
+
 // administratorPolicyArn 是 AWS 受管政策 AdministratorAccess 的 ARN，用來模擬「附加過大的政策」。
 var administratorPolicyArn = makeArn("iam", "", "aws", "policy/AdministratorAccess")
 
@@ -479,6 +491,12 @@ func testExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantImplicitDeny("修改正式 Go 日誌群組", "logs:PutRetentionPolicy", logGroupArn(prodAiParserLogGroupName)),
 		wantImplicitDeny("拉取正式 Go 映像", "ecr:BatchGetImage", prodGoRepository),
 
+		// 正式打包服務 (prod-photo-resources-*)：測試角色的範圍只有 test- 開頭，同樣沒有明確拒絕，由預設拒絕擋下。
+		wantImplicitDeny("更新正式打包服務函式", "lambda:UpdateFunctionCode", lambdaArn(prodPackagerFunctionName)),
+		wantImplicitDeny("把正式打包服務角色交給 Lambda", "iam:PassRole", roleArn("/", prodPackagerRoleName), "iam:PassedToService", "lambda.amazonaws.com"),
+		wantImplicitDeny("改寫正式打包服務角色的內嵌政策 (帶邊界)", "iam:PutRolePolicy", roleArn("/", prodPackagerRoleName), "iam:PermissionsBoundary", boundary),
+		wantImplicitDeny("修改正式打包服務日誌群組", "logs:PutRetentionPolicy", logGroupArn(prodPackagerLogGroupName)),
+
 		// 明確拒絕修改部署角色、執行角色與權限邊界政策。
 		wantExplicitDeny("改寫正式部署角色", "iam:PutRolePolicy", deployProd),
 		wantExplicitDeny("改寫測試部署角色的信任政策", "iam:UpdateAssumeRolePolicy", deployTest),
@@ -616,7 +634,8 @@ func prodExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 // TestProductionExecutionRoleManagesOnlyParameterizedProductionResources 以政策模擬檢查正式執行角色：
 // 只能管理以參數傳入的正式函式、Lambda 角色、兩個受管政策、bucket 本身 (不含物件)、日誌群組與正式 API ID 底下的資源，
 // 附加的政策只能是那兩個受管政策，不涵蓋測試資源與帳戶內其他專案的資源，也沒有權限邊界相關的動作。
-// 正式 Go 解析器以名稱前綴限定的範圍由 TestProductionExecutionRoleManagesGoParserByPrefix 檢查。
+// 正式 Go 解析器與打包服務以名稱前綴限定的範圍，由 TestProductionExecutionRoleManagesGoParserByPrefix
+// 與 TestProductionExecutionRoleManagesPhotoResourcesByPrefix 檢查。
 func TestProductionExecutionRoleManagesOnlyParameterizedProductionResources(t *testing.T) {
 	b := loadBootstrap(t)
 	statements := b.inlineStatements(t, prodExecutionRoleID)
@@ -624,7 +643,9 @@ func TestProductionExecutionRoleManagesOnlyParameterizedProductionResources(t *t
 }
 
 // prodAiParserCases 列出正式執行角色對正式 Go 解析器 (stack prod-ai-parser) 的模擬請求：
-// 函式、執行角色與日誌群組只涵蓋名稱以 prod-ai-parser- 開頭的資源，其他前綴 (測試、其他正式 stack、其他專案) 一律預設拒絕。
+// 函式、執行角色與日誌群組只涵蓋名稱以 prod-ai-parser- 開頭的資源，
+// 其他前綴 (測試、前綴不是 prod-ai-parser- 與 prod-photo-resources- 的其他正式 stack、其他專案) 一律預設拒絕；
+// prod-photo-resources- 開頭的資源由 prodPhotoResourcesCases 檢查。
 func prodAiParserCases(t *testing.T, b *bootstrap) []accessCase {
 	t.Helper()
 	prod := b.prod(t)
@@ -653,7 +674,10 @@ func prodAiParserCases(t *testing.T, b *bootstrap) []accessCase {
 		wantImplicitDeny("更新名稱只到 prod-ai-parser 沒有後面連字號的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-ai-parser")),
 		wantImplicitDeny("更新名稱像前綴但多了字元的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-ai-parserx-go-photo-parser")),
 		wantImplicitDeny("更新其他前綴的正式函式", "lambda:UpdateFunctionCode", lambdaArn("production-ai-parser-go-photo-parser")),
-		wantImplicitDeny("更新其他正式 stack 的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-photo-resources-python-photo-parser")),
+		// Python 資源 stack (prod-photo-resources) 的函式現在也以前綴放行 (範圍由 prodPhotoResourcesCases 檢查)；前綴以外的其他正式 stack 仍然預設拒絕。
+		wantAllowed("更新 Python 資源 stack (prod-photo-resources-*) 的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-photo-resources-python-photo-parser")),
+		wantImplicitDeny("更新其他正式 stack (prod-photo-storage) 的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-photo-storage-python-photo-parser")),
+		wantImplicitDeny("更新其他正式 stack (prod-api-gateway) 的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-api-gateway-python-handler")),
 		wantImplicitDeny("更新其他專案的函式", "lambda:UpdateFunctionCode", lambdaArn(otherFunctionName)),
 
 		// Go 執行角色：建立、信任政策、內嵌政策與讀取，交給 Lambda 要帶 iam:PassedToService；沒有受管政策與權限邊界的動作。
@@ -710,23 +734,146 @@ func TestProductionExecutionRoleManagesGoParserByPrefix(t *testing.T) {
 	runAccessCases(t, statements, prodAiParserCases(t, b))
 }
 
-// TestProductionExecutionRoleUsesPrefixWildcardsOnlyForGoParser 以結構檢查固定正式執行角色的萬用字元範圍：
-// 含 prod-ai-parser 的資源樣式剛好是函式、函式帶版本、角色、日誌群組與日誌群組帶串流這五種以 prod-ai-parser- 為前綴的樣式 (不能放寬成更短的前綴)；
-// 既有的 Python 資源仍逐一列名，不用萬用字元，只有帶版本或別名與日誌串流的 :* 結尾，以及 ListLogGroupsAndPolicies 的 * 例外 (API Gateway 由 API ID 限定)；
-// 涵蓋 Go 資源的 Allow 不含 Function URL、附加或卸除政策、權限邊界與呼叫函式的動作。
-func TestProductionExecutionRoleUsesPrefixWildcardsOnlyForGoParser(t *testing.T) {
-	b := loadBootstrap(t)
-	forbiddenForGo := []string{"FunctionUrl", "AttachRolePolicy", "DetachRolePolicy", "PermissionsBoundary", "InvokeFunction"}
+// prodPhotoResourcesCases 列出正式執行角色對 Python 資源 stack (prod-photo-resources) 新資源的模擬請求，以正式打包服務為例：
+// 函式、執行角色與日誌群組只涵蓋名稱以 prod-photo-resources- 開頭的資源 (比照 Go 解析器的 prod-ai-parser-)，
+// 沒有連字號、前綴後面多了字元、前綴不同的名稱 (測試、其他正式 stack、其他專案) 一律預設拒絕。
+func prodPhotoResourcesCases(t *testing.T, b *bootstrap) []accessCase {
+	t.Helper()
+	prod := b.prod(t)
+	packagerFunction := lambdaArn(prodPackagerFunctionName)
+	packagerRole := roleArn("/", prodPackagerRoleName)
+	packagerLogGroup := logGroupArn(prodPackagerLogGroupName)
+	boundary := b.ref(t, permissionsBoundaryID)
+	lambdaOnly := "lambda.amazonaws.com"
 
-	var gotGo []string
+	return []accessCase{
+		// 打包服務函式：建立、更新、權限 (路由對它加上或移除呼叫權限)、讀取與建立失敗時的回滾刪除。
+		wantAllowed("建立正式打包服務函式", "lambda:CreateFunction", packagerFunction),
+		wantAllowed("更新正式打包服務函式的程式碼", "lambda:UpdateFunctionCode", packagerFunction),
+		wantAllowed("更新正式打包服務函式的設定", "lambda:UpdateFunctionConfiguration", packagerFunction),
+		wantAllowed("更新帶版本的正式打包服務函式", "lambda:UpdateFunctionConfiguration", lambdaArn(prodPackagerFunctionName+":1")),
+		wantAllowed("替正式打包服務函式加上呼叫權限", "lambda:AddPermission", packagerFunction),
+		wantAllowed("移除正式打包服務函式的呼叫權限", "lambda:RemovePermission", packagerFunction),
+		wantAllowed("設定正式打包服務函式的並行上限", "lambda:PutFunctionConcurrency", packagerFunction),
+		wantAllowed("讀取正式打包服務函式", "lambda:GetFunction", packagerFunction),
+		wantAllowed("讀取正式打包服務函式的資源政策", "lambda:GetPolicy", packagerFunction),
+		wantAllowed("列出正式打包服務函式的標籤", "lambda:ListTags", packagerFunction),
+		wantAllowed("替正式打包服務函式加標籤", "lambda:TagResource", packagerFunction),
+		wantAllowed("刪除正式打包服務函式", "lambda:DeleteFunction", packagerFunction),
+		wantImplicitDeny("呼叫正式打包服務函式", "lambda:InvokeFunction", packagerFunction),
+		wantImplicitDeny("替正式打包服務函式建立 Function URL", "lambda:CreateFunctionUrlConfig", packagerFunction),
+		wantImplicitDeny("更新測試函式", "lambda:UpdateFunctionCode", lambdaArn(testFunctionName)),
+		wantImplicitDeny("更新名稱只到 prod-photo-resources 沒有後面連字號的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-photo-resources")),
+		wantImplicitDeny("更新名稱像前綴但多了字元的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-photo-resourcesx-python-packager")),
+		wantImplicitDeny("更新其他前綴的正式函式", "lambda:UpdateFunctionCode", lambdaArn("production-photo-resources-python-packager")),
+		wantImplicitDeny("更新其他正式 stack 的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-photo-storage-python-packager")),
+		wantImplicitDeny("更新其他專案的函式", "lambda:UpdateFunctionCode", lambdaArn(otherFunctionName)),
+
+		// 打包服務執行角色：建立、信任政策、內嵌政策與讀取，交給 Lambda 要帶 iam:PassedToService；沒有受管政策與權限邊界的動作。
+		wantAllowed("建立正式打包服務執行角色", "iam:CreateRole", packagerRole),
+		wantAllowed("改寫正式打包服務執行角色的信任政策", "iam:UpdateAssumeRolePolicy", packagerRole),
+		wantAllowed("改寫正式打包服務執行角色的內嵌政策", "iam:PutRolePolicy", packagerRole),
+		wantAllowed("刪除正式打包服務執行角色的內嵌政策", "iam:DeleteRolePolicy", packagerRole),
+		wantAllowed("替正式打包服務執行角色加標籤", "iam:TagRole", packagerRole),
+		wantAllowed("讀取正式打包服務執行角色", "iam:GetRole", packagerRole),
+		wantAllowed("列出正式打包服務執行角色的內嵌政策", "iam:ListRolePolicies", packagerRole),
+		wantAllowed("讀取正式打包服務執行角色的內嵌政策", "iam:GetRolePolicy", packagerRole),
+		wantAllowed("刪除正式打包服務執行角色", "iam:DeleteRole", packagerRole),
+		wantAllowed("把正式打包服務執行角色交給 Lambda", "iam:PassRole", packagerRole, "iam:PassedToService", lambdaOnly),
+		wantImplicitDeny("把正式打包服務執行角色交給 EC2", "iam:PassRole", packagerRole, "iam:PassedToService", "ec2.amazonaws.com"),
+		wantImplicitDeny("交出正式打包服務執行角色但沒有指定服務", "iam:PassRole", packagerRole),
+		wantImplicitDeny("替正式打包服務執行角色附加 AdministratorAccess", "iam:AttachRolePolicy", packagerRole, "iam:PolicyARN", administratorPolicyArn),
+		wantImplicitDeny("卸除正式打包服務執行角色的受管政策", "iam:DetachRolePolicy", packagerRole, "iam:PolicyARN", administratorPolicyArn),
+		wantImplicitDeny("替正式打包服務執行角色設定權限邊界", "iam:PutRolePermissionsBoundary", packagerRole, "iam:PermissionsBoundary", boundary),
+		wantImplicitDeny("改寫測試角色的內嵌政策", "iam:PutRolePolicy", roleArn("/", testRoleName)),
+		wantImplicitDeny("把測試角色交給 Lambda", "iam:PassRole", roleArn("/", testRoleName), "iam:PassedToService", lambdaOnly),
+		wantImplicitDeny("改寫名稱只到 prod-photo-resources 沒有後面連字號的角色", "iam:PutRolePolicy", roleArn("/", "prod-photo-resources")),
+		wantImplicitDeny("把名稱只到 prod-photo-resources 沒有後面連字號的角色交給 Lambda", "iam:PassRole", roleArn("/", "prod-photo-resources"), "iam:PassedToService", lambdaOnly),
+		wantImplicitDeny("改寫名稱像前綴但多了字元的角色", "iam:PutRolePolicy", roleArn("/", "prod-photo-resourcesx-python-packager-role")),
+		wantImplicitDeny("把名稱像前綴但多了字元的角色交給 Lambda", "iam:PassRole", roleArn("/", "prod-photo-resourcesx-python-packager-role"), "iam:PassedToService", lambdaOnly),
+		wantImplicitDeny("改寫帶路徑的同名前綴角色", "iam:PutRolePolicy", roleArn("/service-role/", prodPackagerRoleName)),
+		wantImplicitDeny("改寫其他專案的角色", "iam:PutRolePolicy", roleArn("/", otherRoleName)),
+		wantImplicitDeny("把其他專案的角色交給 Lambda", "iam:PassRole", roleArn("/", otherRoleName), "iam:PassedToService", lambdaOnly),
+
+		// 受管政策：打包服務的角色只用內嵌政策，所以 prod-photo-resources- 開頭的受管政策沒有任何放行。
+		wantImplicitDeny("建立 prod-photo-resources- 開頭的受管政策", "iam:CreatePolicy", policyArn("/", "prod-photo-resources-python-packager-policy")),
+		wantImplicitDeny("建立 prod-photo-resources- 開頭的受管政策的新版本", "iam:CreatePolicyVersion", policyArn("/", "prod-photo-resources-python-packager-policy")),
+
+		// 打包服務日誌群組：建立、保留天數、標籤與資料保護政策，帶 :* 的日誌群組 ARN 也涵蓋；執行角色本身不寫日誌串流。
+		wantAllowed("建立正式打包服務日誌群組", "logs:CreateLogGroup", packagerLogGroup),
+		wantAllowed("建立正式打包服務日誌群組 (帶 :* 的 ARN)", "logs:CreateLogGroup", logGroupArn(prodPackagerLogGroupName+":*")),
+		wantAllowed("設定正式打包服務日誌群組的保留天數", "logs:PutRetentionPolicy", packagerLogGroup),
+		wantAllowed("刪除正式打包服務日誌群組", "logs:DeleteLogGroup", packagerLogGroup),
+		wantAllowed("替正式打包服務日誌群組加標籤", "logs:TagResource", packagerLogGroup),
+		wantAllowed("列出正式打包服務日誌群組的標籤", "logs:ListTagsForResource", packagerLogGroup),
+		wantAllowed("讀取正式打包服務日誌群組的資料保護政策", "logs:GetDataProtectionPolicy", packagerLogGroup),
+		wantImplicitDeny("寫入正式打包服務日誌串流", "logs:PutLogEvents", logGroupArn(prodPackagerLogGroupName+":log-stream:s1")),
+		wantImplicitDeny("修改測試日誌群組", "logs:PutRetentionPolicy", logGroupArn(testLogGroupName)),
+		wantImplicitDeny("修改名稱只到 prod-photo-resources 沒有後面連字號的日誌群組", "logs:PutRetentionPolicy", logGroupArn("/aws/lambda/prod-photo-resources")),
+		wantImplicitDeny("修改名稱像前綴但多了字元的日誌群組", "logs:PutRetentionPolicy", logGroupArn("/aws/lambda/prod-photo-resourcesx-python-packager")),
+		wantImplicitDeny("修改其他前綴的日誌群組", "logs:PutRetentionPolicy", logGroupArn("/aws/lambda/production-photo-resources-python-packager")),
+		wantImplicitDeny("修改其他專案的日誌群組", "logs:PutRetentionPolicy", logGroupArn(otherLogGroupName)),
+
+		// 既有的 Python 資源仍照原樣被允許 (沒有因為加入前綴範圍而改變)。
+		wantAllowed("更新正式 Python 函式的程式碼", "lambda:UpdateFunctionCode", prod.functionArn()),
+		wantAllowed("把正式 Python Lambda 角色交給 Lambda", "iam:PassRole", prod.roleArn(), "iam:PassedToService", lambdaOnly),
+		wantAllowed("設定正式 Python 日誌群組的保留天數", "logs:PutRetentionPolicy", prod.logGroupArn()),
+	}
+}
+
+// TestProductionExecutionRoleManagesPhotoResourcesByPrefix 以政策模擬檢查正式執行角色對 Python 資源 stack 新資源 (打包服務) 的範圍：
+// 可管理名稱以 prod-photo-resources- 開頭的 Lambda 函式 (含 AddPermission 與 RemovePermission)、執行角色 (含內嵌政策與交給 Lambda)
+// 與 /aws/lambda/prod-photo-resources-* 日誌群組；
+// 名稱沒有連字號、前綴後面多了字元、前綴不同的資源，以及測試與其他專案的資源都預設拒絕，
+// 沒有 Function URL、受管政策、權限邊界與呼叫函式的動作。
+func TestProductionExecutionRoleManagesPhotoResourcesByPrefix(t *testing.T) {
+	b := loadBootstrap(t)
+	statements := b.inlineStatements(t, prodExecutionRoleID)
+	runAccessCases(t, statements, prodPhotoResourcesCases(t, b))
+}
+
+// mentionsAnyPrefix 判斷資源樣式是否含有任何一個名稱前綴 (比對時去掉結尾的連字號，
+// 所以把前綴縮短成沒有連字號的樣式也會被認出來，交給後面的樣式比對擋下)。
+func mentionsAnyPrefix(resource string, prefixes []string) bool {
+	for _, prefix := range prefixes {
+		if strings.Contains(resource, strings.TrimSuffix(prefix, "-")) {
+			return true
+		}
+	}
+	return false
+}
+
+// prodPrefixedPatterns 回傳一個名稱前綴在正式執行角色裡應有的五種資源樣式：
+// 函式、函式帶版本、角色、日誌群組與日誌群組帶串流，都以這個前綴開頭，萬用字元只在前綴之後。
+func prodPrefixedPatterns(prefix string) []string {
+	return []string{
+		lambdaArn(prefix + "*"),
+		lambdaArn(prefix + "*:*"),
+		roleArn("/", prefix+"*"),
+		logGroupArn("/aws/lambda/" + prefix + "*"),
+		logGroupArn("/aws/lambda/" + prefix + "*:*"),
+	}
+}
+
+// TestProductionExecutionRoleUsesPrefixWildcardsOnlyForTwoPrefixes 以結構檢查固定正式執行角色的萬用字元範圍：
+// 允許的名稱前綴只有 prod-ai-parser- 與 prod-photo-resources-，含這兩個名稱的資源樣式剛好是各自的函式、函式帶版本、角色、日誌群組與日誌群組帶串流
+// 五種樣式 (不能放寬成更短的前綴，也不能多出別的前綴)；
+// 既有的 Python 資源仍逐一列名，不用萬用字元，只有帶版本或別名與日誌串流的 :* 結尾，以及 ListLogGroupsAndPolicies 的 * 例外 (API Gateway 由 API ID 限定)；
+// 涵蓋這兩個前綴的 Allow 不含 Function URL、附加或卸除政策、權限邊界與呼叫函式的動作。
+func TestProductionExecutionRoleUsesPrefixWildcardsOnlyForTwoPrefixes(t *testing.T) {
+	b := loadBootstrap(t)
+	allowedPrefixes := []string{prodAiParserPrefix, prodPhotoResourcesPrefix}
+	forbiddenForPrefixed := []string{"FunctionUrl", "AttachRolePolicy", "DetachRolePolicy", "PermissionsBoundary", "InvokeFunction"}
+
+	var gotPrefixed []string
 	for _, allow := range allowOnly(b.inlineStatements(t, prodExecutionRoleID)) {
-		touchesGo := false
+		touchesPrefixed := false
 		for _, resource := range allow.Resources {
 			switch {
-			case strings.Contains(resource, "prod-ai-parser"):
-				touchesGo = true
-				if !slices.Contains(gotGo, resource) {
-					gotGo = append(gotGo, resource)
+			case mentionsAnyPrefix(resource, allowedPrefixes):
+				touchesPrefixed = true
+				if !slices.Contains(gotPrefixed, resource) {
+					gotPrefixed = append(gotPrefixed, resource)
 				}
 			case resource == "*":
 				if allow.Sid != "ListLogGroupsAndPolicies" {
@@ -736,31 +883,93 @@ func TestProductionExecutionRoleUsesPrefixWildcardsOnlyForGoParser(t *testing.T)
 				// API Gateway 的範圍由參數傳入的 API ID 限定，樣式由其他案例檢查。
 			case strings.Contains(resource, "*"):
 				if !strings.HasSuffix(resource, ":*") || strings.Contains(strings.TrimSuffix(resource, ":*"), "*") {
-					t.Errorf("statement %s 的資源 %s 使用了萬用字元：既有的 Python 資源必須逐一列名，只有帶版本、別名與日誌串流的 :* 結尾可以例外", allow.Sid, resource)
+					t.Errorf("statement %s 的資源 %s 使用了萬用字元：只有 prod-ai-parser- 與 prod-photo-resources- 兩個前綴可以用，既有的 Python 資源必須逐一列名，只有帶版本、別名與日誌串流的 :* 結尾可以例外", allow.Sid, resource)
 				}
 			}
 		}
-		if !touchesGo {
+		if !touchesPrefixed {
 			continue
 		}
 		for _, action := range allow.Actions {
-			for _, forbidden := range forbiddenForGo {
+			for _, forbidden := range forbiddenForPrefixed {
 				if strings.Contains(action, forbidden) {
-					t.Errorf("statement %s 涵蓋 Go 資源，卻允許了 %s：Go 範圍不含 Function URL、附加或卸除政策、權限邊界與呼叫函式的動作", allow.Sid, action)
+					t.Errorf("statement %s 涵蓋前綴範圍的資源，卻允許了 %s：前綴範圍不含 Function URL、附加或卸除政策、權限邊界與呼叫函式的動作", allow.Sid, action)
 				}
 			}
 		}
 	}
 
-	wantGo := []string{
-		lambdaArn(prodAiParserPrefix + "*"),
-		lambdaArn(prodAiParserPrefix + "*:*"),
-		roleArn("/", prodAiParserPrefix+"*"),
-		logGroupArn("/aws/lambda/" + prodAiParserPrefix + "*"),
-		logGroupArn("/aws/lambda/" + prodAiParserPrefix + "*:*"),
+	wantPrefixed := slices.Concat(prodPrefixedPatterns(prodAiParserPrefix), prodPrefixedPatterns(prodPhotoResourcesPrefix))
+	if got, want := slices.Sorted(slices.Values(gotPrefixed)), slices.Sorted(slices.Values(wantPrefixed)); !slices.Equal(got, want) {
+		t.Errorf("正式執行角色以前綴涵蓋的資源樣式必須剛好是 %q，實際是 %q", want, got)
 	}
-	if got, want := slices.Sorted(slices.Values(gotGo)), slices.Sorted(slices.Values(wantGo)); !slices.Equal(got, want) {
-		t.Errorf("正式執行角色涵蓋 Go 資源的樣式必須剛好是 %q，實際是 %q", want, got)
+}
+
+// TestProductionExecutionRoleGrantsPhotoResourcesPrefixOnlyInFourPlaces 確認 prod-photo-resources- 前綴只出現在正式執行角色的四個地方：
+// 函式管理 (含帶版本的 :*)、iam:PassRole (只能交給 lambda.amazonaws.com)、角色管理 (含 iam:PutRolePolicy 與 iam:DeleteRolePolicy)、
+// 日誌群組管理 (含 :*)，各自涵蓋的資源樣式也剛好是預期的那幾種；
+// 部署角色、測試執行角色與權限邊界都不提到這個前綴。
+func TestProductionExecutionRoleGrantsPhotoResourcesPrefixOnlyInFourPlaces(t *testing.T) {
+	b := loadBootstrap(t)
+	marker := strings.TrimSuffix(prodPhotoResourcesPrefix, "-")
+	statements := b.inlineStatements(t, prodExecutionRoleID)
+
+	want := map[string][]string{
+		"ManageProdPrefixedFunctions": {lambdaArn(prodPhotoResourcesPrefix + "*"), lambdaArn(prodPhotoResourcesPrefix + "*:*")},
+		"PassProdRolesToLambda":       {roleArn("/", prodPhotoResourcesPrefix+"*")},
+		"ManageProdPrefixedRoles":     {roleArn("/", prodPhotoResourcesPrefix+"*")},
+		"ManageProdLogGroup":          {logGroupArn("/aws/lambda/" + prodPhotoResourcesPrefix + "*"), logGroupArn("/aws/lambda/" + prodPhotoResourcesPrefix + "*:*")},
+	}
+	got := map[string][]string{}
+	for _, allow := range allowOnly(statements) {
+		for _, resource := range allow.Resources {
+			if strings.Contains(resource, marker) {
+				got[allow.Sid] = append(got[allow.Sid], resource)
+			}
+		}
+	}
+	for _, resources := range got {
+		slices.Sort(resources)
+	}
+	for _, resources := range want {
+		slices.Sort(resources)
+	}
+	if !maps.EqualFunc(got, want, func(left, right []string) bool { return slices.Equal(left, right) }) {
+		t.Errorf("%s 前綴只能出現在這四條 statement，且各自的資源樣式必須剛好是 %v，實際是 %v", prodPhotoResourcesPrefix, want, got)
+	}
+
+	for _, allow := range allowOnly(statements) {
+		switch allow.Sid {
+		case "PassProdRolesToLambda":
+			if !slices.Equal(allow.Actions, []string{"iam:PassRole"}) {
+				t.Errorf("statement %s 的動作必須只有 iam:PassRole，實際是 %v", allow.Sid, allow.Actions)
+			}
+			if service := allow.Conditions["StringEquals"]["iam:PassedToService"]; len(allow.Conditions) != 1 || len(allow.Conditions["StringEquals"]) != 1 || !slices.Equal(service, []string{"lambda.amazonaws.com"}) {
+				t.Errorf("statement %s 只能把角色交給 lambda.amazonaws.com：條件必須剛好是 StringEquals 的 iam:PassedToService，實際是 %v", allow.Sid, allow.Conditions)
+			}
+		case "ManageProdPrefixedRoles":
+			for _, action := range []string{"iam:PutRolePolicy", "iam:DeleteRolePolicy"} {
+				if !slices.Contains(allow.Actions, action) {
+					t.Errorf("statement %s 必須允許 %s (打包服務的角色只用內嵌政策)", allow.Sid, action)
+				}
+			}
+		}
+	}
+
+	others := map[string][]statement{
+		prodDeployRoleID:      b.inlineStatements(t, prodDeployRoleID),
+		testDeployRoleID:      b.inlineStatements(t, testDeployRoleID),
+		testExecutionRoleID:   b.inlineStatements(t, testExecutionRoleID),
+		permissionsBoundaryID: b.boundaryStatements(t),
+	}
+	for _, name := range slices.Sorted(maps.Keys(others)) {
+		for _, candidate := range others[name] {
+			for _, resource := range candidate.Resources {
+				if strings.Contains(resource, marker) {
+					t.Errorf("%s 的 statement %s 提到了 %s：這個前綴只放行在正式執行角色，不改部署角色、測試執行角色與權限邊界", name, candidate.Sid, resource)
+				}
+			}
+		}
 	}
 }
 

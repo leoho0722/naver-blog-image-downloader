@@ -137,6 +137,44 @@ func (v *environmentView) policyStatements(t *testing.T, logicalID string) []pol
 	return statements
 }
 
+// roleStatements 回傳一個執行角色 (AWS::IAM::Role) 實際擁有的全部 statement：
+// 先是附加的受管政策 (ManagedPolicyArns，以 !Ref 附加，依附加的順序)，再是內嵌政策 (Policies，依模板的順序)；
+// 每份政策裡的 statement 也依模板的順序排列。角色沒有受管政策或沒有內嵌政策時，那一部分就是空的。
+func (v *environmentView) roleStatements(t *testing.T, logicalID string) []policyStatement {
+	t.Helper()
+	role := v.properties(t, logicalID)
+	var statements []policyStatement
+
+	if raw, hasManaged := role["ManagedPolicyArns"]; hasManaged {
+		attached, isList := contract.AsStringList(raw)
+		if !isList {
+			t.Fatalf("%s：角色 %s 的 ManagedPolicyArns 不是字串清單：%s", v.Name, logicalID, contract.DescribeValue(raw))
+		}
+		for _, reference := range attached {
+			// 受管政策以 !Ref 附加，化簡後是 ${邏輯名稱}。
+			policyID := strings.TrimSuffix(strings.TrimPrefix(reference, "${"), "}")
+			statements = append(statements, v.policyStatements(t, policyID)...)
+		}
+	}
+
+	if raw, hasInline := role["Policies"]; hasInline {
+		policies, isList := raw.([]any)
+		if !isList {
+			t.Fatalf("%s：角色 %s 的 Policies 不是清單：%s", v.Name, logicalID, contract.DescribeValue(raw))
+		}
+		for index, rawPolicy := range policies {
+			what := fmt.Sprintf("%s 的角色 %s 的第 %d 份內嵌政策", v.Name, logicalID, index+1)
+			policy := mustObject(t, what, rawPolicy)
+			decoded, err := decodeStatements(mustDig(t, what, policy, "PolicyDocument"))
+			if err != nil {
+				t.Fatalf("%s：解析政策文件失敗：%v", what, err)
+			}
+			statements = append(statements, decoded...)
+		}
+	}
+	return statements
+}
+
 // policyStatement 是 IAM 政策文件裡的一個 statement，Action、Resource 與 Condition 的值一律整理成清單，
 // 這樣模板寫成單一字串或清單都能和預期的內容比對。
 type policyStatement struct {
