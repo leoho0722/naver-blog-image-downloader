@@ -484,7 +484,8 @@ Backend CD（Python）、Backend Go CD 與 Platform CD 各自獨立、可能同�
    - 合併後：Backend CD 建立正式的打包服務並更新照片函式。確認 export `prod-PackagerFunctionArn` 存在，對正式 API 各打包並下載一次一般任務與 AI 任務，打包 worker 的紀錄在打包服務的日誌群組。**記下 Backend CD 的 `deploy` job 完成的時間**，第三個 PR 的 6 小時從這一刻起算（這次是 2026-12-11 15:06:20 台北時間）。
 3. **第三個 PR（已完成，後端 2.1.2，2026-12-11 16:09:22 台北時間正式部署）**：照片函式交出 `packages/*` 權限（Python 受管政策移除 `S3PackageStorage`，測試環境另外移除 `S3PackageUploadAbort`）與 `IMAGE_HOSTS`，`app.py` 不再匯入 `packager.worker`，`WORKER_TYPES` 只剩 `{"photos"}`；之後照片函式收到 `package` 的 worker 事件會直接忽略（不寫 S3、不呼叫函式、不拋錯），邊界測試也看守照片函式的匯入鏈不含 `packager.worker` 與 `packager.service`。
    - **原計畫要距第二個 PR 的正式部署至少 6 小時才合併**。原因：photo-resources 模板沒有設定 `EventInvokeConfig`，Lambda 預設把非同步事件保留最長 6 小時；第二個 PR 部署前已排給照片函式的打包 worker 事件，要在照片函式還有權限與打包 worker 的時候處理完。太早合併的話，這些事件會被忽略，對應的打包就一直停在 `processing`。
-   - 實際執行：擁有者決定提早合併，16:03:39 合併，距第二個 PR 的部署 57 分 19 秒。合併後檢查正式 bucket 當天的打包文件，全部是 `completed`，沒有打包停在 `processing`。每個打包 worker 事件都對應一份建立時就是 `processing` 的打包文件，沒有這種文件就代表佇列裡沒有還沒處理的事件。日後要提早合併類似的變更，可以用同樣的方法確認。
+   - 實際執行：擁有者決定提早合併，16:03:39 合併（距第二個 PR 的部署 57 分 19 秒），Backend CD 於 16:09:22 部署完成。部署當下還可能留在佇列裡的，只有第三個 PR 部署前 6 小時內（10:09:22 起）、第二個 PR 部署前（15:06:20 止）排給照片函式的打包 worker 事件。每個這種事件都對應一份建立時就是 `processing` 的打包文件，所以檢查這段時間建立的打包文件就夠了。合併後檢查的是 UTC 當天（台北時間 08:00 起）寫入的打包文件，涵蓋這段時間，全部是 `completed`，沒有打包停在 `processing`。
+   - 日後交出 worker 的變更若沒等滿 6 小時就合併，照同樣的方法確認：列出 `created_at`（打包文件的建立時間，UTC 的 Unix 秒數）介於「這次部署完成時間減 6 小時」與「上一次部署完成時間」之間的打包文件，確認沒有一份停在 `processing`。範圍要用時間算，不要用日期算：往前 6 小時可能跨過午夜。
    - 合併前（這個 PR 改了模板，Deploy Test 又固定取 `main` 的模板，所以要先暫停 Deploy Test，本機用分支模板演練）：
      1. 以 Deploy Test 部署這個 PR 的分支，建置並推送它的映像（這時模板仍取自 `main`）。
      2. `gh workflow disable deploy-test.yml` 暫停 Deploy Test。
