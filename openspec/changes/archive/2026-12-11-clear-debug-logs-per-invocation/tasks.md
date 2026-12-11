@@ -71,7 +71,7 @@
 
 ## 4. 部署後驗收
 
-- [ ] 4.1 [after: 3.1] 合併並由 Backend CD 把後端 2.1.5 部署到正式環境後，主對話確認部署結果，並以 `curl` 對正式 API 送出對照請求：
+- [x] 4.1 [after: 3.1] 合併並由 Backend CD 把後端 2.1.5 部署到正式環境後，主對話確認部署結果，並以 `curl` 對正式 API 送出對照請求：
   - **部署**：`gh run list --workflow "Backend CD"` 中這次合併的 run 是 `success`，部署正式環境的 job 也是 `success`；`backend-v2.1.5` release 存在，tag 指向合併 commit。
   - **網址**：`https://<API_GATEWAY_ID>.execute-api.<AWS_REGION>.amazonaws.com/default/api/photos`，兩個值只從 `apps/backend/.env` 讀取。輸出時不印出 API ID，也不讀取 `.env` 裡的 AWS 金鑰。
   - **對照請求**（都不會改動任何資料）：
@@ -82,3 +82,14 @@
     - 兩個對照請求的狀態碼與 `error` 文字符合；回應本文能以 UTF-8 嚴格解碼，也是合法 JSON。
     - #115 已經關閉。
   - log list 只在記憶體裡，正式環境無法從外部觀察；清空的行為以 1.1、1.2、3.1 的測試結果為準。
+  - **驗收紀錄**（2026-12-11，台北時間）：
+    - 部署：PR #119 於 22:39:11 合併（merge commit `b1c1704`）；Backend CD（run 48804833288）於 22:47:06 完成，`Build image`、`Deploy to production`（22:45:20）、`Release Notes & GitHub Release` 三個 job 都是 `success`；`backend-v2.1.5` 於 22:47:01 發布，tag 指向 `b1c1704`。
+    - 22:47 以 `curl --data-raw` 對正式 API 送出兩個對照請求（網址依上面的組法，輸出時未印出 API ID，也沒有讀取 AWS 金鑰），都符合預期：
+
+      | 請求內容 | 回應 |
+      | --- | --- |
+      | `{"action": "download"}` | HTTP 400 `{"error": "缺少 blog_url 參數"}` |
+      | `{"action": "zip"}` | HTTP 400 `{"error": "未知的 action: zip"}` |
+
+    - 兩個回應的本文都能以 UTF-8 嚴格解碼，也都是合法 JSON。
+    - #115 於 22:39:12 由 PR #119 合併時自動關閉。
