@@ -2,7 +2,7 @@
 
 - 登記：每種 worker（例如 photos、package）以 @worker 裝飾它的處理函式，記進註冊表
 - 分派：Lambda 收到非同步呼叫的事件後，dispatch 依 _worker_type 找到對應函式來執行，
-  而且只執行這個入口自己負責的類型，其他類型一律忽略
+  而且只執行這個入口自己負責的類型，其他類型一律忽略並印出 worker_event_ignored 紀錄
 - 自呼叫：invoke_async 讓 Lambda 以非同步方式呼叫自己，把 worker 排進背景執行
 - 同步呼叫：invoke_sync 以同步方式呼叫另一支 Lambda 函式，等它回傳 JSON 物件
 """
@@ -13,8 +13,14 @@ from collections.abc import Callable, Set
 import boto3
 from botocore.config import Config
 
+import helper
+
 # 註冊表：worker 類型（例如 "photos"）對應到處理它的函式，由 @worker 寫入、由 dispatch 讀取
 _registry: dict[str, Callable[[dict], None]] = {}
+
+# 忽略事件時，要從事件裡抄進 worker_event_ignored 紀錄的識別碼欄位；
+# 只抄這兩個，不記錄整個事件（事件可能帶 blog_url 等其他內容，紀錄只留識別碼）
+_IGNORED_EVENT_ID_FIELDS = ("job_id", "package_id")
 
 # 同步呼叫時，連上 Lambda 服務的逾時秒數；連不上就不必久等，直接讓呼叫失敗
 _SYNC_CONNECT_TIMEOUT_SECONDS = 5
@@ -75,12 +81,45 @@ def worker(worker_type: str) -> Callable[[Callable[[dict], None]], Callable[[dic
     return decorator
 
 
+def _log_ignored_event(event: dict, reason: str, worker_type: str | None, worker_types: Set[str]) -> None:
+    """忽略一個 worker 事件時，印出一行 worker_event_ignored 紀錄，方便事後在日誌裡查到事件為什麼沒有被執行
+
+    紀錄經 helper.log_event 印成一行純 JSON，不受 DEBUG_MODE 控制；欄位有：
+    event（固定是 worker_event_ignored）、reason、worker_type、accepted_types，
+    以及事件裡是字串的 job_id、package_id。紀錄裡的值只會是字串、字串陣列或 null，轉成 JSON 一定成功。
+
+    Args:
+        event (dict): 被忽略的事件；只從裡面抄識別碼，不記錄整個事件
+        reason (str): 忽略的原因：invalid_type、not_accepted 或 not_registered
+        worker_type (str | None): 事件的 worker 類型；事件的 _worker_type 不是字串時傳 None，紀錄裡就是 null
+        worker_types (Set[str]): 這個入口負責的 worker 類型集合，由小到大排序後放進 accepted_types
+    """
+    entry = {
+        "event": "worker_event_ignored",
+        "reason": reason,
+        "worker_type": worker_type,
+        # 先轉成字串再排序：集合裡就算混了非字串的內容，排序與轉成 JSON 也不會拋錯
+        "accepted_types": sorted(str(accepted_type) for accepted_type in worker_types),
+    }
+    for field in _IGNORED_EVENT_ID_FIELDS:
+        value = event.get(field)
+        # 識別碼只有字串才放進紀錄；其他型別（例如數字、清單）不記，欄位直接省略
+        if isinstance(value, str):
+            entry[field] = value
+    helper.log_event(entry)
+
+
 def dispatch(event: dict, worker_types: Set[str]) -> None:
     """依事件裡的 _worker_type 找到對應的 worker 函式並執行，但只執行這個入口負責的類型
 
     事件沒有帶 _worker_type 時，預設當成 photos（擷取 worker）處理；
     當成 photos 之後，一樣要 photos 在 worker_types 裡才會執行。
-    類型不在 worker_types 裡，或是不認得的類型，直接忽略：不寫入、不拋錯，什麼都不做就結束。
+    類型不在 worker_types 裡，或是不認得的類型，忽略並印出 worker_event_ignored 紀錄：
+    不寫入、不拋錯，回傳 None 就結束。紀錄是一行 JSON，不受 DEBUG_MODE 控制，reason 分三種：
+    - invalid_type：事件有帶 _worker_type，但它不是字串（紀錄裡的 worker_type 是 null）
+    - not_accepted：類型是字串，但不在 worker_types 裡
+    - not_registered：類型在 worker_types 裡，但沒有任何已載入的 worker 模組登記它
+    執行 worker 時不印這行紀錄；worker_types 誤傳成字串是呼叫端寫錯，拋出 TypeError，也不印。
 
     註冊表是同一個行程共用的，只靠「有沒有匯入某個 worker 模組」決定會不會執行，
     可能讓不該執行的入口跑到別人的 worker；所以由每個入口明列自己負責的類型。
@@ -97,11 +136,17 @@ def dispatch(event: dict, worker_types: Set[str]) -> None:
     if isinstance(worker_types, str):
         raise TypeError("worker_types 必須是 worker 類型的集合（例如 {'photos'}），不能是字串")
     worker_type = event.get("_worker_type", "photos")
-    # 類型不是字串（例如手動組出的事件帶了清單）時一定不認得，直接忽略，避免查表時拋出 TypeError
-    if not isinstance(worker_type, str) or worker_type not in worker_types:
+    # 類型不是字串（例如手動組出的事件帶了清單）時一定不認得，忽略並印出紀錄，避免查表時拋出 TypeError；
+    # 紀錄裡的 worker_type 記成 None（JSON 的 null），不把非字串的內容原樣寫進日誌
+    if not isinstance(worker_type, str):
+        _log_ignored_event(event, "invalid_type", None, worker_types)
+        return
+    if worker_type not in worker_types:
+        _log_ignored_event(event, "not_accepted", worker_type, worker_types)
         return
     handler = _registry.get(worker_type)
     if handler is None:
+        _log_ignored_event(event, "not_registered", worker_type, worker_types)
         return
     handler(event)
 

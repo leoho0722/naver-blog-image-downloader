@@ -16,8 +16,8 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 ### 路由層
 
-- `src/app.py` — 照片函式（原函式）的入口 `lambda_handler`：含 `_async_worker` 的事件以 `workers.dispatch(event, WORKER_TYPES)` 交給 worker，其餘依 API Gateway v2 的 `rawPath` 與 method 交給路由器。`WORKER_TYPES` 是這個入口負責的 worker 類型集合，目前是 `{"photos"}`。明確匯入 `extraction.naver`，觸發擷取 worker 的註冊；漏掉匯入，或類型不在 `WORKER_TYPES` 裡，背景事件都會被靜默略過。不匯入 `packager.worker`：打包 worker 只在打包服務函式執行，照片函式收到 `_worker_type` 是 `package` 的 worker 事件時直接忽略（不寫 S3、不呼叫函式、不拋錯），不論同一個行程裡有沒有別的 worker 模組註冊了它
-- `src/packager_app.py` — 打包服務函式的入口 `lambda_handler`：與照片函式同一個映像，由模板的 `ImageConfig.Command: ["packager_app.lambda_handler"]` 換入口（Dockerfile 的 `ENTRYPOINT` 與 `CMD` 不變）。含 `_async_worker` 的事件以 `workers.dispatch(event, {"package"})` 交給 worker，只執行 `package`，其他類型（包括沒帶 `_worker_type`、被當成 `photos` 的事件）一律忽略；其餘事件交給 `packager.api.handle_request`（內部 API，見下方「打包服務」）。只匯入打包需要的模組，不匯入 `extraction` 與 Playwright，由邊界測試看守（見「模組依賴方向」）
+- `src/app.py` — 照片函式（原函式）的入口 `lambda_handler`：含 `_async_worker` 的事件以 `workers.dispatch(event, WORKER_TYPES)` 交給 worker，其餘依 API Gateway v2 的 `rawPath` 與 method 交給路由器。`WORKER_TYPES` 是這個入口負責的 worker 類型集合，目前是 `{"photos"}`。明確匯入 `extraction.naver`，觸發擷取 worker 的註冊；漏掉匯入，或類型不在 `WORKER_TYPES` 裡，背景事件都會被忽略，並印出 `worker_event_ignored` 紀錄（`WORKER_TYPES` 裡有、卻沒匯入的，`reason` 是 `not_registered`；類型不在 `WORKER_TYPES` 裡的，`reason` 是 `not_accepted`）。不匯入 `packager.worker`：打包 worker 只在打包服務函式執行，照片函式收到 `_worker_type` 是 `package` 的 worker 事件時直接忽略（不寫 S3、不呼叫函式、不拋錯），同樣印出 `worker_event_ignored` 紀錄（`reason` 是 `not_accepted`），不論同一個行程裡有沒有別的 worker 模組註冊了它
+- `src/packager_app.py` — 打包服務函式的入口 `lambda_handler`：與照片函式同一個映像，由模板的 `ImageConfig.Command: ["packager_app.lambda_handler"]` 換入口（Dockerfile 的 `ENTRYPOINT` 與 `CMD` 不變）。含 `_async_worker` 的事件以 `workers.dispatch(event, {"package"})` 交給 worker，只執行 `package`，其他類型（包括沒帶 `_worker_type`、被當成 `photos` 的事件）一律忽略，並印出 `worker_event_ignored` 紀錄；其餘事件交給 `packager.api.handle_request`（內部 API，見下方「打包服務」）。只匯入打包需要的模組，不匯入 `extraction` 與 Playwright，由邊界測試看守（見「模組依賴方向」）
 - `src/router.py` — 輕量級路由器（`@route` 裝飾器、`dispatch()`、`extract_route_info()`）
 - `src/routes/` — 路由模組套件，只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
   - `__init__.py` — 匯入所有路由模組，觸發 `@route` 裝飾器註冊
@@ -27,7 +27,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 - `src/workers.py` — 背景 worker 的註冊、分派、非同步自呼叫與同步呼叫
   - `worker(worker_type)`：裝飾器，把函式註冊為指定類型的 worker；同一類型重複註冊會拋出 `ValueError`
-  - `dispatch(event, worker_types)`：依 `_worker_type` 找到註冊的函式執行，但只執行 `worker_types`（這個入口負責的類型集合）裡的類型；沒帶 `_worker_type` 時當成 `photos`（一樣要 `photos` 在集合裡才會執行），類型不在集合裡或不認得就直接忽略。`worker_types` 必填、沒有預設值，空集合代表什麼都不執行，傳字串會拋出 `TypeError`。註冊表是同一個行程共用的，只靠「有沒有匯入某個 worker 模組」決定會不會執行，可能讓入口跑到別人的 worker，所以由每個入口明列自己負責的類型
+  - `dispatch(event, worker_types)`：依 `_worker_type` 找到註冊的函式執行，但只執行 `worker_types`（這個入口負責的類型集合）裡的類型；沒帶 `_worker_type` 時當成 `photos`（一樣要 `photos` 在集合裡才會執行），類型不在集合裡或不認得就忽略，並印出一行 `worker_event_ignored` 紀錄（不寫入、不拋錯）。紀錄是一行純 JSON，欄位有：`event`（固定是 `worker_event_ignored`）、`reason`、`worker_type`（事件的 `_worker_type`，沒帶時記成 `photos`，不是字串時記成 `null`）、`accepted_types`（這個入口負責的類型，由小到大排序），以及事件的 `job_id`、`package_id` 是字串時才帶（不記錄整個事件）。`reason` 有三種：`invalid_type`（事件有帶 `_worker_type`，但它不是字串）、`not_accepted`（類型是字串，但不在 `worker_types` 裡）、`not_registered`（類型在 `worker_types` 裡，但沒有任何已載入的 worker 模組登記它）。這行紀錄不受 `DEBUG_MODE` 影響；執行 worker 時不印。照片函式與打包服務函式各寫在自己的日誌群組（打包服務是 `/aws/lambda/<stack 名稱>-python-packager`），可用 CloudWatch Logs Insights 以 `event = "worker_event_ignored"` 查詢。`worker_types` 必填、沒有預設值，空集合代表什麼都不執行，傳字串會拋出 `TypeError`。註冊表是同一個行程共用的，只靠「有沒有匯入某個 worker 模組」決定會不會執行，可能讓入口跑到別人的 worker，所以由每個入口明列自己負責的類型
   - `invoke_async(context, worker_type, payload)`：讓這支 Lambda 函式以非同步方式（`InvocationType: Event`）呼叫自己，把 worker 排進背景執行
   - `invoke_sync(function_name, payload)`：以 `InvocationType: RequestResponse` 同步呼叫另一支 Lambda 函式，回傳它的 JSON 物件（`dict`）。只呼叫一次、不重試（被呼叫的操作可能不能重複執行，例如每次都會建立新的打包文件）：Lambda client 以 `botocore.config.Config(retries={"total_max_attempts": 1}, connect_timeout=5, read_timeout=25)` 建立，關閉 SDK 自己的重試；讀取逾時刻意短於 API Gateway 的 30 秒整合逾時，呼叫端才不會在使用者已收到錯誤後還在等。每次呼叫才建立 client（與 `invoke_async` 相同）
   - `ServiceThrottledError`：被呼叫的函式被 Lambda 節流（`client.exceptions.TooManyRequestsException`），這次呼叫沒有執行
@@ -89,7 +89,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 ### 共用基礎設施
 
 - `src/data_models.py` — `JobStatus`、`PackageStatus`、`PhotoAction` enum，`DownloadResult` dataclass
-- `src/helper.py` — 工具函式（debug 輸出、log 收集 `get_logs`／`clear_logs`、時間計算、不受 `DEBUG_MODE` 控制的 JSON 事件紀錄 `log_event`）
+- `src/helper.py` — 工具函式（debug 輸出、log 收集 `get_logs`／`clear_logs`、時間計算、不受 `DEBUG_MODE` 控制的 JSON 事件紀錄 `log_event`）。`log_event` 印出時把 UTF-8 無法編碼的字元（例如落單的代理字元）寫成 `\uXXXX` 跳脫，整行仍是合法 JSON，印紀錄不會因內容拋錯。
 - `src/response_builder.py` — HTTP 回應格式建構（含 CORS headers）
 
 ### 模組依賴方向
@@ -149,16 +149,16 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
   - `Backend.run_dispatched_workers` 依 `Event` 呼叫的函式 ARN，把事件交給原函式或打包服務的入口
   - `Backend.handle_event` 照正式環境的流向分派：`_worker_type` 是 `package` 的 worker 事件交給打包服務入口，其他事件交給原函式入口；`Backend.handle_event_at(entry, event)` 指定入口，給「入口忽略不負責的 worker 事件」這類測試使用
 - `tests/test_architecture_boundaries.py` — 模組邊界看守（S3 出口、botocore 匯入、存放位置、匯入方向、打包服務入口的匯入鏈不含擷取與 Playwright、照片函式入口的匯入鏈不含 `packager.worker` 與 `packager.service`）
-- `tests/test_workers.py` — `workers.dispatch` 的類型集合與 `workers.invoke_sync` 的成功、節流、失敗與 client 設定
-- `tests/test_packager_service.py` — 打包服務入口與內部 API：兩個操作的成功結果、各錯誤代號、`bad_request` 不碰 S3、入口忽略不負責的 worker 事件
-- `tests/test_package_forwarding.py` — 照片函式轉呼叫打包服務：回應對應、識別碼檢查、節流回 503、呼叫失敗只呼叫一次就結束、照片函式沒有 `Event` 呼叫、照片函式收到 `package` 等不負責的 worker 事件時忽略（不寫 S3、不呼叫函式）
+- `tests/test_workers.py` — `workers.dispatch` 的類型集合、忽略時印出的 `worker_event_ignored` 紀錄（三種原因、執行 worker 時不印），以及 `workers.invoke_sync` 的成功、節流、失敗與 client 設定
+- `tests/test_packager_service.py` — 打包服務入口與內部 API：兩個操作的成功結果、各錯誤代號、`bad_request` 不碰 S3、入口忽略不負責的 worker 事件，並印出剛好一行 `worker_event_ignored`
+- `tests/test_package_forwarding.py` — 照片函式轉呼叫打包服務：回應對應、識別碼檢查、節流回 503、呼叫失敗只呼叫一次就結束、照片函式沒有 `Event` 呼叫、照片函式收到 `package` 等不負責的 worker 事件時忽略（不寫 S3、不呼叫函式），並印出剛好一行 `worker_event_ignored`
 - `tests/test_flow_fakes_lambda.py` — 流程測試替身本身的行為：Lambda 替身的同步呼叫、替身接到後端的真實流向、`flow_wiring` 的入口分派
 
 ## 路由架構
 
 ### 路由分派流程（`src/app.py:lambda_handler`）
 
-1. **非同步 worker**：event 含 `_async_worker` 標記 → 交給 `workers.dispatch(event, WORKER_TYPES)`，依 `_worker_type` 執行註冊的 worker，但只執行 `WORKER_TYPES` 裡的類型（目前只有 `photos`；沒帶時當成 `photos`，不在 `WORKER_TYPES` 裡或不認得的類型忽略，包括 `package`）。打包服務函式的入口 `packager_app.lambda_handler` 流程不同：worker 事件只執行 `package`，其餘事件交給 `packager.api.handle_request`，不走路由
+1. **非同步 worker**：event 含 `_async_worker` 標記 → 交給 `workers.dispatch(event, WORKER_TYPES)`，依 `_worker_type` 執行註冊的 worker，但只執行 `WORKER_TYPES` 裡的類型（目前只有 `photos`；沒帶時當成 `photos`，不在 `WORKER_TYPES` 裡或不認得的類型忽略並印出 `worker_event_ignored` 紀錄，包括 `package`）。打包服務函式的入口 `packager_app.lambda_handler` 流程不同：worker 事件只執行 `package`，其餘事件交給 `packager.api.handle_request`，不走路由
 2. **Path-based routing**：從 API Gateway v2 event 的 `rawPath`（自動移除 stage 前綴）+ `method` 查找 `@route` 註冊的 handler
 3. 無匹配路由 → 回傳 404
 
@@ -173,7 +173,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 1. 建立 `src/routes/new_feature.py`，以 `@route("/api/path", method="METHOD")` 裝飾 handler
 2. 在 `src/routes/__init__.py` 中匯入新模組
 
-新增背景 worker：以 `@worker("<類型>")` 註冊，並在要執行它的入口（`src/app.py` 或 `src/packager_app.py`）匯入該模組，再把類型加進那個入口的 `WORKER_TYPES`。兩件事都要做：沒匯入就不會註冊，類型不在入口的 `WORKER_TYPES` 裡就不會執行，兩種情況背景事件都會被靜默略過。
+新增背景 worker：以 `@worker("<類型>")` 註冊，並在要執行它的入口（`src/app.py` 或 `src/packager_app.py`）匯入該模組，再把類型加進那個入口的 `WORKER_TYPES`。兩件事都要做：沒匯入就不會註冊，類型不在入口的 `WORKER_TYPES` 裡就不會執行，兩種情況背景事件都不會執行，但會印出 `worker_event_ignored` 紀錄（`WORKER_TYPES` 裡有、卻沒匯入是 `not_registered`，類型不在 `WORKER_TYPES` 裡是 `not_accepted`），可以查日誌確認。
 
 ### `/api/photos` 核心流程（非同步 + Polling）
 

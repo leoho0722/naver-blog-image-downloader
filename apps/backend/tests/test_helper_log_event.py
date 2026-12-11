@@ -32,6 +32,23 @@ class LogEventTests(unittest.TestCase):
             helper.log_event(entry)
         return output.getvalue()
 
+    def log_event_on_strict_utf8_stdout(self, entry: dict) -> str:
+        """在嚴格 UTF-8 的標準輸出下呼叫 log_event，回傳印到標準輸出的文字
+
+        io.StringIO 不做編碼，遇到落單的代理字元也不會出錯，測不出 print 因為編碼而拋出的錯誤。
+        這裡改用 TextIOWrapper 以 UTF-8 編碼，和 Lambda 的標準輸出一樣逐字檢查，
+        無法編碼的字元會拋出 UnicodeEncodeError。
+        """
+        buffer = io.BytesIO()
+        # errors 預設是 strict，遇到無法編碼的字元會拋錯
+        stream = io.TextIOWrapper(buffer, encoding="utf-8")
+        with mock.patch.dict(os.environ), contextlib.redirect_stdout(stream):
+            os.environ.pop("DEBUG_MODE", None)
+            helper.log_event(entry)
+        stream.flush()
+        # 要在 stream 還在時才讀出 buffer：TextIOWrapper 被回收時會連帶關掉底層的 BytesIO
+        return buffer.getvalue().decode("utf-8")
+
     def test_prints_one_json_line_regardless_of_debug_mode(self):
         """不論有沒有開 DEBUG_MODE，都印出剛好一行、沒有前綴的 JSON"""
         for case_name, debug_mode in (("debug_off", None), ("debug_on", "1")):
@@ -59,6 +76,30 @@ class LogEventTests(unittest.TestCase):
 
         self.assertIn("한글.example", output)
         self.assertEqual(json.loads(output), {"event": "sample", "host": "한글.example"})
+
+    def test_lone_surrogate_prints_one_escaped_json_line_without_raising(self):
+        """值含落單的代理字元（UTF-8 無法編碼）時不拋錯，印出剛好一行，行內是 \\ud800 跳脫文字，
+        json.loads 解回的內容等於傳入的 entry；收進 log list 的仍是原本的值"""
+        entry = {"event": "sample", "job_id": "\ud800"}
+
+        output = self.log_event_on_strict_utf8_stdout(entry)
+
+        self.assertEqual(output.count("\n"), 1)
+        self.assertTrue(output.endswith("\n"))
+        self.assertIn("\\ud800", output)
+        self.assertEqual(json.loads(output), entry)
+        self.assertEqual(helper.get_logs()[-1]["job_id"], "\ud800")
+
+    def test_keeps_chinese_and_korean_unescaped_next_to_an_escaped_surrogate(self):
+        """同一行裡有中文、韓文時原樣保留，只有落單的代理字元被跳脫成 \\ud800"""
+        entry = {"event": "sample", "host": "한글.example", "note": "中文", "job_id": "\ud800"}
+
+        output = self.log_event_on_strict_utf8_stdout(entry)
+
+        self.assertIn("한글.example", output)
+        self.assertIn("中文", output)
+        self.assertIn("\\ud800", output)
+        self.assertEqual(json.loads(output), entry)
 
 
 if __name__ == "__main__":
