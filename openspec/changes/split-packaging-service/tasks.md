@@ -53,10 +53,35 @@
     - 原函式多了 `PACKAGER_FUNCTION_NAME`。
     - 對測試 API 打包一次一般任務，仍由原函式完成，ZIP 可下載。
     - 合併後以 Deploy Test 部署 `main` 成功。
-- [ ] 2.4 [after: 2.1] 第一個 PR 合併前，部署帳戶基礎 stack（設計：模板加入打包服務但不升後端版號）。
+  - 合併前的演練紀錄（2026-12-11，擁有者同意；設定核對與日誌讀取經擁有者同意以 `naver-root` 唯讀查詢）：
+    - 11:50:14（台北時間）以 `gh workflow disable deploy-test.yml` 暫停 Deploy Test，合併後才恢復。
+    - 以 `naver-test-deployer` 用分支上的模板（內容與 commit `50fe10b` 相同）建立變更集：
+      - 新增 `PackagerFunction`、`PackagerLogGroup`、`PackagerRole`；修改 `PythonFunction`、`PythonPolicy`；沒有替換。
+      - `PythonImageUri` 與 stack 上的值相同。
+      - 執行後 `test-photo-resources` 為 `UPDATE_COMPLETE`（2026-12-11T03:50:48Z），輸出有 `test-PackagerFunctionArn`。
+    - 函式設定：
+      - `test-photo-resources-python-packager`：`ImageConfig.Command` 為 `["packager_app.lambda_handler"]`，2048 MB、120 秒、`/tmp` 512 MB、`x86_64`。環境變數只有 `IMAGE_HOSTS`（三個主機）與 `S3_BUCKET_NAME`（測試環境沒有 `DEBUG_MODE`）。日誌寫到 `/aws/lambda/test-photo-resources-python-packager`（Text）。
+      - 角色 `test-photo-resources-python-packager-role`：路徑 `/`，帶 `naver-test-boundary`，沒有受管政策，只有內嵌政策 `test-photo-resources-python-packager-policy`。
+      - 原函式多了 `PACKAGER_FUNCTION_NAME=test-photo-resources-python-packager`，`IMAGE_HOSTS` 不變。
+    - 端對端（一般任務 `agrippa0603/224502345639`，4 張）：
+      - 擷取 `completed`。
+      - 前兩次打包都以「所有圖片下載失敗」結束。worker 紀錄是 `[Errno 28] No space left on device`，也就是 #97：同一個執行環境剛跑完一次擷取（Max Memory Used 1430 MB），`/tmp` 就被佔滿。這是既有問題，和這個 PR 的模板改動無關；第二個 PR 把打包移出這支函式後才會解決。
+      - 等 15 分鐘讓舊執行環境回收後重試（04:10:11Z）：`package` 回 202（1.41 秒），打包 `completed`、`file_count` 4、13,187,060 bytes，ZIP 內 4 個檔案與選取的照片一致。
+      - 打包 worker 的紀錄在任務資料夾；打包服務部署後被呼叫 0 次、日誌群組沒有任何串流，所以打包仍由原函式完成。
+    - 待合併後完成：`gh workflow enable deploy-test.yml`，再以 Deploy Test 部署 `main`。
+- [x] 2.4 [after: 2.1] 第一個 PR 合併前，部署帳戶基礎 stack（設計：模板加入打包服務但不升後端版號）。
   - 步驟：經 `naver-root` 暫時啟用 `naver-prod-deployer`；在本機以分支上的 `infra/account-bootstrap.yaml` 建立變更集；審閱它只新增 `prod-photo-resources-*` 的允許範圍；執行變更集；停用 `naver-prod-deployer`。
   - 需要擁有者同意後才執行。這一步完成後，第一個 PR 才合併。
   - 驗證：在本任務下記錄變更集名稱、stack 狀態 `UPDATE_COMPLETE`，以及啟用與停用的時間。
+  - 部署紀錄（2026-12-11，擁有者看過變更集後同意執行）：
+    - `naver-prod-deployer` 經 `naver-root` 於 12:00:40 啟用、12:03:50 停用（台北時間）。
+    - 變更集 `awscli-cloudformation-package-deploy-1796961654`，以 commit `50fe10b` 的 `infra/account-bootstrap.yaml` 建立：
+      - `ProdExecutionRole`：Modify（政策直接修改），沒有替換。
+      - `ProdDeployRole`：Modify，起因是 `ProdExecutionRole.Arn`，前後內容相同（README 記載的正常現象），沒有替換。
+    - 執行前的核對：
+      - 兩個角色的漂移偵測都是 `IN_SYNC`。
+      - 部署中的模板去掉註解後與 `main` 只差在中文說明文字（AWS 存成 `?`），其餘每一行相同；`main` 到分支去掉註解的差異只有四處 `prod-photo-resources-*` 與兩個 Sid 改名。因此實際的權限變更只有這四處。
+    - 結果：stack `UPDATE_COMPLETE`（2026-12-11T04:02:46Z），termination protection 仍開啟。
 
 ## 3. 第二個 PR：打包服務與轉呼叫（後端 2.1.0 → 2.1.1）
 
