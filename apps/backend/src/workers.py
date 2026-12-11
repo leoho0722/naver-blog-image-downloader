@@ -87,7 +87,7 @@ def dispatch(event: dict, worker_types: Set[str]) -> None:
 
     Args:
         event (dict): 非同步自呼叫收到的事件，含 _async_worker 與 _worker_type 等欄位
-        worker_types (Set[str]): 這個入口負責的 worker 類型集合，例如 {"photos", "package"}。
+        worker_types (Set[str]): 這個入口負責的 worker 類型集合，例如照片函式是 {"photos"}、打包服務函式是 {"package"}。
             必填、沒有預設值，每個入口都得明確列出；空集合代表什麼都不執行。
             不能傳字串（"photos" 會被當成逐字元比對），傳了會拋出 TypeError
 

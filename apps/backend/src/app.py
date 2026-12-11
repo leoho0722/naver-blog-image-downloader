@@ -4,15 +4,15 @@ import json
 
 import extraction.naver  # noqa: F401 — 匯入擷取模組，觸發 @worker("photos") 的註冊
 import helper
-import packager.worker  # noqa: F401 — 匯入打包 worker 模組，觸發 @worker("package") 的註冊
 import routes  # noqa: F401 — 匯入路由模組，觸發 @route 裝飾器註冊
 import workers
 from response_builder import build_cors_preflight, build_response
 from router import dispatch, extract_route_info
 
-# 這支函式的入口負責執行的背景 worker 類型：photos 是擷取 worker，package 是打包 worker；
-# 不在這個集合裡的 worker 事件會被忽略，避免註冊表裡別的 worker 被這個入口誤執行
-WORKER_TYPES = frozenset({"photos", "package"})
+# 這支函式的入口負責執行的背景 worker 類型：只有 photos（擷取 worker）；
+# 打包 worker 由打包服務函式執行，這個入口不載入它，收到 package 事件時和其他不認得的類型一樣直接忽略；
+# 不在這個集合裡的 worker 事件都會被忽略，避免註冊表裡別的 worker 被這個入口誤執行
+WORKER_TYPES = frozenset({"photos"})
 
 
 def _parse_request_body(event) -> dict:
@@ -51,7 +51,8 @@ def lambda_handler(event, context):
 
     路由優先順序：
     1. 非同步 worker 模式（_async_worker 標記）：交給 workers.dispatch 依 _worker_type 分派，
-       只執行 WORKER_TYPES 裡的類型，沒帶時當成 photos，不在 WORKER_TYPES 裡或不認得的類型忽略
+       只執行 WORKER_TYPES 裡的類型（目前只有 photos），沒帶時當成 photos；
+       不在 WORKER_TYPES 裡或不認得的類型（包括 package，它由打包服務函式執行）忽略
     2. Path-based routing（API Gateway v2 rawPath）
 
     Args:
@@ -60,7 +61,8 @@ def lambda_handler(event, context):
     """
     helper.debug_print(f"Event: {event}")
 
-    # 1. 非同步 worker 模式（被自己 async invoke）：交給 workers.dispatch，只執行這個入口負責的類型
+    # 1. 非同步 worker 模式（被自己 async invoke）：交給 workers.dispatch，只執行這個入口負責的類型（photos）；
+    #    其他類型的事件直接忽略，不寫 S3、不呼叫函式、不拋錯
     if isinstance(event, dict) and "_async_worker" in event:
         workers.dispatch(event, WORKER_TYPES)
         return

@@ -29,7 +29,7 @@
 │   │   ├── client.py           #     照片函式呼叫打包服務的客戶端（讀 PACKAGER_FUNCTION_NAME，經 workers.invoke_sync 同步呼叫）
 │   │   ├── selection.py        #     indices 驗證、快取鍵、依索引選圖
 │   │   ├── filenames.py        #     ZIP 內檔名（所有任務共用一套規則）
-│   │   ├── fetcher.py          #     核准圖片主機清單（IMAGE_HOSTS）、網址與轉址驗證（所有任務）、被擋主機的 JSON 紀錄、併發下載
+│   │   ├── fetcher.py          #     核准圖片主機清單（IMAGE_HOSTS，只設定在打包服務函式）、網址與轉址驗證（所有任務）、被擋主機的 JSON 紀錄、併發下載
 │   │   ├── archive.py          #     寫出 ZIP 並回傳大小
 │   │   ├── repository.py       #     打包文件、快取索引、ZIP 上傳與下載連結、打包 log
 │   │   ├── service.py          #     快取重用、建立並派送打包、查詢打包狀態
@@ -72,7 +72,7 @@ API_GATEWAY_ID=your_api_gateway_id
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
-**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`IMAGE_HOSTS`、`PACKAGER_FUNCTION_NAME` 等）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
+**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`PACKAGER_FUNCTION_NAME` 等，以及只設定在打包服務函式的 `IMAGE_HOSTS`）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
 
 ## 部署
 
@@ -92,7 +92,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 部署出問題時的回復、緊急程序與發版前檢查清單，請看 [`infra/README.md`](../../../infra/README.md) 的「回復與緊急程序」與「發版檢查清單」。
 
-> 打包服務函式分三個 PR 依序上線：先加入打包服務函式（不升版號）、再讓照片函式改成轉呼叫打包服務（後端 2.1.1）、最後讓照片函式交出打包權限（後端 2.1.2）。**第三個 PR 要距第二個 PR 的正式部署至少 6 小時才能合併**，讓部署前已排給照片函式的打包 worker 事件先處理完。步驟與回復順序見 [`infra/README.md`](../../../infra/README.md) 的「打包服務拆分的部署順序」。
+> 打包服務函式分三個 PR 依序上線：先加入打包服務函式（已完成，不升版號）、再讓照片函式改成轉呼叫打包服務（已完成，後端 2.1.1，2026-12-11 正式部署）、最後讓照片函式交出 `packages/*` 權限與 `IMAGE_HOSTS`、不再執行打包 worker（後端 2.1.2）。**第三個 PR 要距第二個 PR 的正式部署至少 6 小時才能合併**，讓部署前已排給照片函式的打包 worker 事件先處理完。步驟與回復順序見 [`infra/README.md`](../../../infra/README.md) 的「打包服務拆分的部署順序」。
 
 ## API 使用方式
 
@@ -183,8 +183,8 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 | 函式 | 入口 | 負責 | 日誌群組 |
 |------|------|------|----------|
-| 照片函式（原函式） | `app.lambda_handler`（映像預設的入口） | `POST /api/photos` 的所有 action、擷取 worker；`package` 與 `package_status` 以同步呼叫轉給打包服務函式 | 照舊 |
-| 打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`） | `packager_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 打包的入口邏輯與打包 worker；不直接對外，沒有 API 路由 | `/aws/lambda/<stack 名稱>-python-packager` |
+| 照片函式（原函式） | `app.lambda_handler`（映像預設的入口） | `POST /api/photos` 的所有 action、擷取 worker（只執行 `photos`，收到 `package` 的 worker 事件會忽略）；`package` 與 `package_status` 以同步呼叫轉給打包服務函式；沒有 `packages/*` 的 S3 權限，也沒有 `IMAGE_HOSTS` | 照舊 |
+| 打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`） | `packager_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 打包的入口邏輯與打包 worker；不直接對外，沒有 API 路由；有 `packages/*` 的 S3 權限與 `IMAGE_HOSTS` | `/aws/lambda/<stack 名稱>-python-packager` |
 
 兩支函式的設定相同：
 
@@ -196,6 +196,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 打包服務相關的注意事項：
 
 - **`PACKAGER_FUNCTION_NAME`**：照片函式的環境變數，值是打包服務函式的名稱，由模板提供；照片函式靠它找到打包服務。沒設定時，通過識別碼檢查的打包請求會以未處理的錯誤結束（API 回 500）。
+- **`IMAGE_HOSTS`**：只設定在打包服務函式（值是核准的三個圖片主機），照片函式沒有這個環境變數；圖片主機檢查在打包 worker 執行，所以只有打包服務函式需要。
 - **被擋圖片主機的紀錄**：打包 worker 發現圖片網址不在核准主機清單（`IMAGE_HOSTS`）時，會印出一行 JSON 紀錄 `{"event": "image_host_blocked", ...}`。這筆紀錄寫在**打包服務函式**的日誌群組 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組；用 CloudWatch Logs Insights 查詢時要選打包服務的日誌群組，並以 `event = "image_host_blocked"` 篩選。
 - **並行名額**：帳戶的 Lambda 並行上限由所有函式共用，轉呼叫期間照片函式在等打包服務回應時，兩支函式同時各佔一個名額（共 2 個）。打包服務沒有名額而被拒絕時，照片函式回 HTTP 503「打包服務忙碌中，請稍後再試。」。
 
