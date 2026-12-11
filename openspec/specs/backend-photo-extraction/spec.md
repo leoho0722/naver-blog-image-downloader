@@ -46,7 +46,7 @@ tests:
 ---
 ### Requirement: Extraction worker publishes the job result
 
-When Lambda receives an event with `_async_worker` and `_worker_type: "photos"`, or with `_async_worker` and no `_worker_type`, Python SHALL extract the photos of the event's `blog_url` and update the stored job. The job SHALL become `completed` when at least one image URL was extracted, `failed` when no image URL was extracted and the extraction reported errors, and `completed` when no image URL was extracted and no error was reported; in these three cases the stored `result` SHALL be the extraction result (`total_images`, `successful_downloads`, `failure_downloads`, `image_urls`, `errors`, and `elapsed_time` rounded to two decimals). When the extraction raises an exception, the job SHALL become `failed` with `result: {"error": <exception message>}`. Each update SHALL set `updated_at` and SHALL keep the other stored fields. When the job document no longer exists, the worker SHALL NOT create it. In every case the worker SHALL store its collected log as `{"job_id": <job_id>, "logs": [...]}` at `jobs/{job_id}/{job_id}_logs.json`.
+When the photo function, the Python function that serves `POST /api/photos`, receives an event with `_async_worker` and `_worker_type: "photos"`, or with `_async_worker` and no `_worker_type`, Python SHALL extract the photos of the event's `blog_url` and update the stored job. The job SHALL become `completed` when at least one image URL was extracted, `failed` when no image URL was extracted and the extraction reported errors, and `completed` when no image URL was extracted and no error was reported; in these three cases the stored `result` SHALL be the extraction result (`total_images`, `successful_downloads`, `failure_downloads`, `image_urls`, `errors`, and `elapsed_time` rounded to two decimals). When the extraction raises an exception, the job SHALL become `failed` with `result: {"error": <exception message>}`. Each update SHALL set `updated_at` and SHALL keep the other stored fields. When the job document no longer exists, the worker SHALL NOT create it. In every case the worker SHALL store its collected log as `{"job_id": <job_id>, "logs": [...]}` at `jobs/{job_id}/{job_id}_logs.json`.
 
 #### Scenario: Publish the extraction outcome
 
@@ -66,7 +66,7 @@ When Lambda receives an event with `_async_worker` and `_worker_type: "photos"`,
 #### Scenario: Run the extraction worker for an event without a worker type
 
 - **GIVEN** a stored `processing` job
-- **WHEN** Lambda receives `{"_async_worker": true, "job_id": <job_id>, "blog_url": <blog_url>}`
+- **WHEN** the photo function receives `{"_async_worker": true, "job_id": <job_id>, "blog_url": <blog_url>}`
 - **THEN** the extraction worker runs and the job leaves `processing`
 
 #### Scenario: Store the extraction log for every outcome
@@ -83,17 +83,40 @@ When Lambda receives an event with `_async_worker` and `_worker_type: "photos"`,
 
 
 <!-- @trace
-source: 01-cover-python-backend-flows
-updated: 2026-12-09
+source: split-packaging-service
+updated: 2026-12-11
+code:
+  - apps/backend-go/README.md
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/client.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/src/storage/s3.py
+  - apps/backend/src/workers.py
+  - apps/backend/uv.lock
+  - infra/README.md
+  - infra/account-bootstrap.yaml
+  - infra/photo-resources.yaml
 tests:
+  - apps/backend-go/infra_contract_test.go
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
-  - apps/backend/tests/test_ai_image_download.py
-  - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
-  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_package_forwarding.py
+  - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
+  - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/shared/helpers_test.go
+  - infra/contract/shared/photo_resources_test.go
 -->
 
 ---
