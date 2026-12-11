@@ -291,9 +291,9 @@ func TestCollectImageCandidatesPrefersLazySourceAndHonoursImageHosts(t *testing.
 }
 
 // TestCollectImageCandidatesIgnoresBlogfilesWhenEnvironmentListsTwoHosts 驗證環境設定只列兩個主機 (postfiles.pstatic.net、mblogthumb-phinf.pstatic.net) 時，
-// 即使核准清單 approvedImageHosts 已經多了 blogfiles.pstatic.net，頁面上 blogfiles.pstatic.net 的圖片 (只有 src、class 是 se-image-resource) 也不成為候選，
-// 同一頁 postfiles.pstatic.net 的圖片仍是候選，也仍被 SmartEditor 圖片規則選中：這個 PR 的 AI 解析行為與加入前完全相同，
-// 要等環境設定也列出 blogfiles.pstatic.net (下一個 PR 改讀三個主機的 IMAGE_HOSTS) 之後，這個主機的照片才會被接受。
+// 即使核准清單 approvedImageHosts 包含 blogfiles.pstatic.net，頁面上 blogfiles.pstatic.net 的圖片 (只有 src、class 是 se-image-resource) 也不成為候選，
+// 同一頁 postfiles.pstatic.net 的圖片仍是候選，也仍被 SmartEditor 圖片規則選中：候選照片只收環境設定 IMAGE_HOSTS 列出的主機，
+// 核准清單比環境設定多出的主機不會被收進來。
 // 最後以三個主機的環境設定做對照，證明這張測試頁面裡 blogfiles.pstatic.net 的圖片確實是會被收進來的，不是頁面本身讓檢查空轉。
 func TestCollectImageCandidatesIgnoresBlogfilesWhenEnvironmentListsTwoHosts(t *testing.T) {
 	const (
