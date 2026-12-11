@@ -165,7 +165,7 @@
       - 打包服務 `/aws/lambda/test-photo-resources-python-packager` 有 15 次呼叫：12 次同步呼叫（皆在 1.3 秒內），加上 3 次打包 worker（2.21 秒、0.55 秒、1.30 秒，對應三個新建的打包）。
       - 原函式 `/aws/lambda/test-photo-resources-python-photo-parser` 有 20 次呼叫：兩次擷取 worker（9.00 秒、5.11 秒），其餘都在 1.33 秒內（最長的是等待打包服務冷啟動的那次 `package`），沒有打包 worker 那種長度的呼叫。
       - 測試環境沒有 `DEBUG_MODE`，兩個日誌群組都只有 START／END／REPORT 行，所以是以呼叫的次數、時間與長度對應。
-- [ ] 3.6 [after: 1.1, 2.4, 3.5] 第二個 PR 的正式部署（設計：合併前預覽正式 stack 的變更清單）。
+- [x] 3.6 [after: 1.1, 2.4, 3.5] 第二個 PR 的正式部署（設計：合併前預覽正式 stack 的變更清單）。
   - 合併前，經擁有者同意暫時啟用 `naver-prod-deployer`，對 `prod-photo-resources` 建立不執行的變更清單，逐項說明後刪除。
   - 合併後，Backend CD 建立 `prod-photo-resources-python-packager`，並更新原函式。
   - 經擁有者同意後，對正式 API 各打包並下載一次一般任務與 AI 任務。
@@ -179,7 +179,21 @@
     - 用分支上的 `infra/photo-resources.yaml`（與 `main` 相同）、`infra/params/prod-photo-resources.json`、正式執行角色 `naver-cfn-exec-prod`，以及 stack 目前的 `PythonImageUri`（與正式函式目前的映像 digest 相同），建立不執行的變更清單 `awscli-cloudformation-package-deploy-1796971318`。
     - 內容：新增 `PackagerFunction`、`PackagerLogGroup`、`PackagerRole`；修改 `PythonFunction`（只新增環境變數 `PACKAGER_FUNCTION_NAME`）與 `PythonPolicy`（只新增 Sid `LambdaPackagerInvoke`，可呼叫 `prod-photo-resources-python-packager` 與它的 `:*`，其他 Sid 不變）。兩項修改的 `Replacement` 都是 `False`，沒有任何替換。
     - 14:42:29 刪除變更清單；之後 stack 沒有其他變更集，狀態仍是 `UPDATE_COMPLETE`，最後更新時間不變（2026-12-11T00:56:53Z）。
-    - 待合併後完成：Backend CD 的結果、`prod-PackagerFunctionArn` export、正式 API 的兩次打包、打包服務日誌群組的 worker 紀錄。
+  - 合併後的紀錄（2026-12-11，台北時間；設定與日誌經擁有者同意以 `naver-root` 唯讀查詢；正式 API 的打包經擁有者同意）：
+    - PR #101 於 14:58:53 合併（squash，`main` 為 `2589ee4`）。Backend CI 成功後觸發 Backend CD（run 48732703559）：
+      - `Build image`：15:00:04–15:01:41。
+      - `Deploy to production`：15:01:46–**15:06:20**，`success`。第三個 PR 最早在 **21:06:20** 之後才能合併（4.4 的 6 小時從這裡起算）。
+    - `prod-photo-resources` 為 `UPDATE_COMPLETE`（07:03:44Z），export `prod-PackagerFunctionArn` 存在，指向 `prod-photo-resources-python-packager`。
+    - 兩支正式函式用同一個新映像，`LastUpdateStatus` 都是 `Successful`：
+      - 打包服務：`ImageConfig.Command` 為 `["packager_app.lambda_handler"]`；2048 MB、120 秒、`/tmp` 512 MB、`x86_64`；角色 `prod-photo-resources-python-packager-role`；日誌寫到 `/aws/lambda/prod-photo-resources-python-packager`；環境變數 `IMAGE_HOSTS`、`DEBUG_MODE`、`S3_BUCKET_NAME`。
+      - 原函式：多了 `PACKAGER_FUNCTION_NAME=prod-photo-resources-python-packager`，`IMAGE_HOSTS` 照舊保留。
+    - 正式 API（文章 `agrippa0603/224502345639`，4 張；格式為「HTTP 狀態，耗時」）：
+      - 一般任務：提交 202，4.17 秒；擷取 `completed`。打包全部：新建 202，1.50 秒（打包服務冷啟動，`Init Duration` 787 ms）；`package_status` 200，0.24 秒，`completed`、4 個檔案、13,187,060 bytes。
+      - AI 任務：提交 202，0.67 秒；解析 `completed`、4 張。打包全部：新建 202，0.42 秒；`package_status` 200，0.24 秒，`completed`、4 個檔案、13,187,060 bytes。
+      - ZIP 內容：兩個 ZIP 都是 `_08`、`_09`、`_10`、`_11` 四張，順序各自與任務的 `image_urls` 相同。
+    - 日誌（15:06:30–15:20）：
+      - 打包服務的日誌群組有兩次打包 worker 的 `[DEBUG] 打包 Worker 開始` 與 `打包完成`，對應上面兩個 `package_id`。共 6 次呼叫：4 次同步呼叫，加上 2 次 worker（1.91 秒、1.30 秒）。
+      - 原函式 `/aws/lambda/naver-blog-image-downloader` 沒有任何打包 worker 的紀錄。最長的呼叫是擷取 worker（8.87 秒）；其次是等待打包服務冷啟動的 `package`（1.36 秒）。
 
 ## 4. 第三個 PR：原函式交出打包權限（後端 2.1.1 → 2.1.2）
 
