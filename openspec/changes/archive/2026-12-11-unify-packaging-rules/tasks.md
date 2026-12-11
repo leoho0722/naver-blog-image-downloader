@@ -168,7 +168,12 @@
     - `naver-prod-deployer` 經擁有者授權，由 `naver-root` 暫時啟用：2026-12-11 01:21:35 啟用，01:22:44 停用（台北時間）。
     - 演練中發現的既有問題（不在這個 change 的範圍）：同一個執行環境跑過 3 次擷取後，打包開始失敗，錯誤為 `[Errno 28] No space left on device`。擷取時 Chromium 以 `--disable-dev-shm-usage` 等設定把檔案寫在 `/tmp`，記憶體用量隨每次擷取遞增（1137 → 1192 → 1436 MB），推測殘留檔案佔滿 512 MB 的暫存空間。這個環境之後的打包都失敗，約 13 分鐘後換到新的執行環境才恢復。正式環境的設定相同，建議另開 issue 追蹤。
 
-- [ ] 6.2 [after: 6.1] 擁有者合併 PR 2 後，完成正式環境確認。
+- [x] 6.2 [after: 6.1] 擁有者合併 PR 2 後，完成正式環境確認。
   - CD：Backend CD 部署 2.1.0 並建立 `backend-v2.1.0` tag 與 Release；Backend Go CD 部署 1.0.5 並建立 `backend-go-v1.0.5` tag 與 Release。
   - 正式 API：一般任務擷取一篇文章並打包全部，`completed` 且 ZIP 內檔名符合 spec；AI 解析一篇文章成功 `completed`。
   - 驗證：結果記在 PR 2 的留言。
+  - 確認紀錄（2026-12-11，PR 2 #96 以 squash 合併為 `1d14514`，結果留言在 #96）：
+    - Backend CD（run 48685618508）部署 2.1.0，建立 `backend-v2.1.0` tag 與 Release；Backend Go CD（run 48685684353）部署 1.0.5，建立 `backend-go-v1.0.5` tag 與 Release。兩個 tag 都指向 `1d14514`。
+    - 正式 API，文章 `danharutravel/224192039897`（14 張，`postfiles` 11、`blogfiles` 3）：處理中要求打包回 409「照片擷取尚未完成，請稍後再試。」；一般任務擷取 `completed`，打包全部 `completed`、`file_count` 14，ZIP 檔名與 `unique_zip_filenames` 算出的相同。
+    - AI 解析同一篇文章 `completed`，選出 14 張（含 `blogfiles` 3 張），打包全部 `completed`、`file_count` 14。
+    - 演練中發現的既有問題另開 issue：#97（`/tmp` 用完導致打包失敗）、#98（一般任務停在 `processing`）。
