@@ -1,6 +1,6 @@
 ## 1. 拆分前確認
 
-- [ ] 1.1 讀取帳戶過去 14 天 `AWS/Lambda` 的 `ConcurrentExecutions` 最大值與 `Throttles` 總和，確認帳戶並行上限 10 在轉呼叫期間仍然夠用（設計：拆分前先看並行數）。使用哪個 AWS profile 要先經擁有者同意；要暫時啟用 `naver-prod-deployer` 時，照慣例經 `naver-root` 啟用，並回報啟用與停用時間。驗證：在本任務下記錄兩個數值與讀取時間。最大並行數不超過 6 而且節流總和為 0 才勾選；否則暫停，由擁有者決定是否申請調高上限。第二個 PR 合併前必須完成（見 3.6）。
+- [x] 1.1 讀取帳戶過去 14 天 `AWS/Lambda` 的 `ConcurrentExecutions` 最大值與 `Throttles` 總和，確認帳戶並行上限 10 在轉呼叫期間仍然夠用（設計：拆分前先看並行數）。使用哪個 AWS profile 要先經擁有者同意；要暫時啟用 `naver-prod-deployer` 時，照慣例經 `naver-root` 啟用，並回報啟用與停用時間。驗證：在本任務下記錄兩個數值與讀取時間。最大並行數不超過 6 而且節流總和為 0 才勾選；否則暫停，由擁有者決定是否申請調高上限。第二個 PR 合併前必須完成（見 3.6）。
   - 讀取紀錄（2026-12-11T03:43:51Z，擁有者同意以 `naver-root` 唯讀查詢，沒有啟用其他金鑰）：期間 2026-11-27T03:43:44Z～2026-12-11T03:43:44Z，`ap-northeast-1`。
     - 帳戶 `ConcurrentExecutions` 最大值 **10**（2026-12-03、2026-12-04），其他日子 1～6；`Throttles` 總和 **14**（12-03 共 9、12-04 共 5）。帳戶上限 10，未保留並行數 10。
     - 尖峰來源（各函式每小時資料）：
@@ -8,6 +8,7 @@
       - 12-04 23:00（台北時間）：`test-photo-resources-python-photo-parser` 達 10，同一小時正式的 `naver-blog-image-downloader` 被節流 5 次（測試環境把帳戶名額用完）。
     - 同帳戶其他專案也共用這 10 個名額：`x-media-downloader-ApiFunction` 14 天最大 6。
     - 結果：最大並行數 10 超過 6、節流總和 14 不為 0，未達勾選條件；暫停，交由擁有者決定是否申請調高上限。
+  - 擁有者決定（2026-12-11）：不申請調高，帳戶並行上限維持 10。接受的風險：轉呼叫期間 `package` 與 `package_status` 每次佔 2 個名額，名額用盡時打包服務的呼叫被節流，原函式回 503（`package_status` 由 Web 的唯讀重試吸收，`package` 由使用者重試）。3.5 演練中打包服務的同步呼叫都在 1.3 秒內結束。暫停條件由這個決定解除，所以勾選。
 
 ## 2. 第一個 PR：帳戶基礎 stack 與 photo-resources 模板（不升後端版號）
 
@@ -173,6 +174,12 @@
     - Backend CD 的執行結果，以及 `prod-PackagerFunctionArn` export 存在。
     - 兩次打包的 HTTP 狀態與 ZIP 內容。
     - 打包 worker 的紀錄在打包服務的日誌群組。
+  - 合併前的變更清單預覽（2026-12-11，擁有者同意；台北時間）：
+    - 14:41:28 以 `naver-root` 啟用 `naver-prod-deployer`，14:42:31 停用。
+    - 用分支上的 `infra/photo-resources.yaml`（與 `main` 相同）、`infra/params/prod-photo-resources.json`、正式執行角色 `naver-cfn-exec-prod`，以及 stack 目前的 `PythonImageUri`（與正式函式目前的映像 digest 相同），建立不執行的變更清單 `awscli-cloudformation-package-deploy-1796971318`。
+    - 內容：新增 `PackagerFunction`、`PackagerLogGroup`、`PackagerRole`；修改 `PythonFunction`（只新增環境變數 `PACKAGER_FUNCTION_NAME`）與 `PythonPolicy`（只新增 Sid `LambdaPackagerInvoke`，可呼叫 `prod-photo-resources-python-packager` 與它的 `:*`，其他 Sid 不變）。兩項修改的 `Replacement` 都是 `False`，沒有任何替換。
+    - 14:42:29 刪除變更清單；之後 stack 沒有其他變更集，狀態仍是 `UPDATE_COMPLETE`，最後更新時間不變（2026-12-11T00:56:53Z）。
+    - 待合併後完成：Backend CD 的結果、`prod-PackagerFunctionArn` export、正式 API 的兩次打包、打包服務日誌群組的 worker 紀錄。
 
 ## 4. 第三個 PR：原函式交出打包權限（後端 2.1.1 → 2.1.2）
 
