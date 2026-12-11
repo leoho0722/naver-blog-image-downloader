@@ -165,7 +165,7 @@
       - 打包服務 `/aws/lambda/test-photo-resources-python-packager` 有 15 次呼叫：12 次同步呼叫（皆在 1.3 秒內），加上 3 次打包 worker（2.21 秒、0.55 秒、1.30 秒，對應三個新建的打包）。
       - 原函式 `/aws/lambda/test-photo-resources-python-photo-parser` 有 20 次呼叫：兩次擷取 worker（9.00 秒、5.11 秒），其餘都在 1.33 秒內（最長的是等待打包服務冷啟動的那次 `package`），沒有打包 worker 那種長度的呼叫。
       - 測試環境沒有 `DEBUG_MODE`，兩個日誌群組都只有 START／END／REPORT 行，所以是以呼叫的次數、時間與長度對應。
-- [ ] 3.6 [after: 1.1, 2.4, 3.5] 第二個 PR 的正式部署（設計：合併前預覽正式 stack 的變更清單）。
+- [x] 3.6 [after: 1.1, 2.4, 3.5] 第二個 PR 的正式部署（設計：合併前預覽正式 stack 的變更清單）。
   - 合併前，經擁有者同意暫時啟用 `naver-prod-deployer`，對 `prod-photo-resources` 建立不執行的變更清單，逐項說明後刪除。
   - 合併後，Backend CD 建立 `prod-photo-resources-python-packager`，並更新原函式。
   - 經擁有者同意後，對正式 API 各打包並下載一次一般任務與 AI 任務。
@@ -179,17 +179,36 @@
     - 用分支上的 `infra/photo-resources.yaml`（與 `main` 相同）、`infra/params/prod-photo-resources.json`、正式執行角色 `naver-cfn-exec-prod`，以及 stack 目前的 `PythonImageUri`（與正式函式目前的映像 digest 相同），建立不執行的變更清單 `awscli-cloudformation-package-deploy-1796971318`。
     - 內容：新增 `PackagerFunction`、`PackagerLogGroup`、`PackagerRole`；修改 `PythonFunction`（只新增環境變數 `PACKAGER_FUNCTION_NAME`）與 `PythonPolicy`（只新增 Sid `LambdaPackagerInvoke`，可呼叫 `prod-photo-resources-python-packager` 與它的 `:*`，其他 Sid 不變）。兩項修改的 `Replacement` 都是 `False`，沒有任何替換。
     - 14:42:29 刪除變更清單；之後 stack 沒有其他變更集，狀態仍是 `UPDATE_COMPLETE`，最後更新時間不變（2026-12-11T00:56:53Z）。
-    - 待合併後完成：Backend CD 的結果、`prod-PackagerFunctionArn` export、正式 API 的兩次打包、打包服務日誌群組的 worker 紀錄。
+  - 合併後的紀錄（2026-12-11，台北時間；設定與日誌經擁有者同意以 `naver-root` 唯讀查詢；正式 API 的打包經擁有者同意）：
+    - PR #101 於 14:58:53 合併（squash，`main` 為 `2589ee4`）。Backend CI 成功後觸發 Backend CD（run 48732703559）：
+      - `Build image`：15:00:04–15:01:41。
+      - `Deploy to production`：15:01:46–**15:06:20**，`success`。第三個 PR 最早在 **21:06:20** 之後才能合併（4.4 的 6 小時從這裡起算）。
+    - `prod-photo-resources` 為 `UPDATE_COMPLETE`（07:03:44Z），export `prod-PackagerFunctionArn` 存在，指向 `prod-photo-resources-python-packager`。
+    - 兩支正式函式用同一個新映像，`LastUpdateStatus` 都是 `Successful`：
+      - 打包服務：`ImageConfig.Command` 為 `["packager_app.lambda_handler"]`；2048 MB、120 秒、`/tmp` 512 MB、`x86_64`；角色 `prod-photo-resources-python-packager-role`；日誌寫到 `/aws/lambda/prod-photo-resources-python-packager`；環境變數 `IMAGE_HOSTS`、`DEBUG_MODE`、`S3_BUCKET_NAME`。
+      - 原函式：多了 `PACKAGER_FUNCTION_NAME=prod-photo-resources-python-packager`，`IMAGE_HOSTS` 照舊保留。
+    - 正式 API（文章 `agrippa0603/224502345639`，4 張；格式為「HTTP 狀態，耗時」）：
+      - 一般任務：提交 202，4.17 秒；擷取 `completed`。打包全部：新建 202，1.50 秒（打包服務冷啟動，`Init Duration` 787 ms）；`package_status` 200，0.24 秒，`completed`、4 個檔案、13,187,060 bytes。
+      - AI 任務：提交 202，0.67 秒；解析 `completed`、4 張。打包全部：新建 202，0.42 秒；`package_status` 200，0.24 秒，`completed`、4 個檔案、13,187,060 bytes。
+      - ZIP 內容：兩個 ZIP 都是 `_08`、`_09`、`_10`、`_11` 四張，順序各自與任務的 `image_urls` 相同。
+    - 日誌（15:06:30–15:20）：
+      - 打包服務的日誌群組有兩次打包 worker 的 `[DEBUG] 打包 Worker 開始` 與 `打包完成`，對應上面兩個 `package_id`。共 6 次呼叫：4 次同步呼叫，加上 2 次 worker（1.91 秒、1.30 秒）。
+      - 原函式 `/aws/lambda/naver-blog-image-downloader` 沒有任何打包 worker 的紀錄。最長的呼叫是擷取 worker（8.87 秒）；其次是等待打包服務冷啟動的 `package`（1.36 秒）。
 
 ## 4. 第三個 PR：原函式交出打包權限（後端 2.1.1 → 2.1.2）
 
-- [ ] 4.1 [after: 3.6] 原函式的角色與設定交出打包權限（需求：Packaging service owns package storage access、Environments are defined by shared templates；設計：原函式在第三個 PR 才交出打包權限）。
+- [x] 4.1 [after: 3.6] 原函式的角色與設定交出打包權限（需求：Packaging service owns package storage access、Environments are defined by shared templates；設計：原函式在第三個 PR 才交出打包權限）。
   - `PythonPolicy` 移除 `S3PackageStorage` 與測試環境的 `S3PackageUploadAbort`，保留 `S3BucketObjectCheck`。
   - 原函式移除 `IMAGE_HOSTS`。
   - 驗證：
     - `infra/contract/shared` 的測試改成：原函式沒有任何 `packages/*` 動作，也沒有 `IMAGE_HOSTS`；spec 的 S3 Example 表四列全部成立。
     - devcontainer 內 `go test ./...` 與 `cfn-lint infra/photo-resources.yaml` 通過。
-- [ ] 4.2 [after: 3.6] 原函式不再執行打包 worker（需求：Async worker dispatch supports package type、Packaging service loads no extraction code；設計：原函式在第三個 PR 才交出打包權限）。
+  - 實作紀錄（2026-12-11）：
+    - 模板：`PythonPolicy` 只剩 `S3JobStorage`、測試環境的 `S3BucketObjectCheck`、`LambdaSelfInvoke`、`LambdaPackagerInvoke`。少了 `s3:HeadObject` 之後，`PythonPolicy` 不再需要忽略 cfn-lint 的 W3037，`Metadata` 一併移除。`PythonFunction` 移除 `IMAGE_HOSTS`。
+    - `infra/contract/shared`：照片函式的兩列改成 spec 表（沒有 `packages/*`），照片函式的環境變數沒有 `IMAGE_HOSTS`，兩個政策的 statement 清單同步。`TestPhotoResourcesHeadObjectLintIgnore` 改成 `TestPhotoResourcesHasNoLintIgnores`（沒有資源用到 `s3:HeadObject`，也沒有資源忽略 cfn-lint 規則）。匯入 bucket 名稱的處數由 10 改成 8。
+    - 任務沒列到、但移除 `IMAGE_HOSTS` 會讓它失敗的檢查：`apps/backend-go/infra_contract_test.go` 的 `TestInfraImageHostsMatchGoApprovedList` 原本讀 `PythonFunction` 的 `IMAGE_HOSTS`，改成讀 `PackagerFunction`；`apps/backend-go/README.md` 的緊急關閉說明同步。兩者都不影響 Go 的執行檔，所以不升 `backend-go` 版號。
+    - 驗證（devcontainer）：`gofmt -l` 沒有輸出；`infra/contract` 的 `go vet ./...` 與 `go test ./...` 通過；`apps/backend-go` 的 `go test ./...` 通過；`cfn-lint infra/photo-resources.yaml` 沒有任何警告。
+- [x] 4.2 [after: 3.6] 原函式不再執行打包 worker（需求：Async worker dispatch supports package type、Packaging service loads no extraction code；設計：原函式在第三個 PR 才交出打包權限）。
   - `app.py` 不再匯入 `packager.worker`，交給 `workers.dispatch` 的類型只剩 `photos`。
   - 邊界測試新增規則：從 `src/app.py` 出發的匯入鏈不含 `packager.worker` 與 `packager.service`。
   - 更新 3.4 的文件；`infra/README.md` 的緊急回復補上：「目前的模板搭配舊映像」最早只能用 2.1.1 的映像，更早的映像由原函式自己打包，但原函式已經沒有 `packages/*` 權限。
@@ -197,7 +216,15 @@
   - 驗證：
     - 流程測試新增：原函式收到 `package` worker 事件時忽略，不寫 S3、不呼叫函式。
     - devcontainer 內後端 unittest 與 ruff 通過。
-- [ ] 4.3 [after: 4.1, 4.2] 在測試環境演練第三個 PR（設計：每個 PR 合併前先在測試環境演練）。
+  - 實作紀錄（2026-12-11）：
+    - `app.py` 不再匯入 `packager.worker`，`WORKER_TYPES` 只剩 `{"photos"}`。
+    - 邊界測試新增 `test_photo_entry_does_not_import_package_worker_or_rules`，另有兩個輔助檢查：從 `app` 展開時確實走到 `routes.photos`、`packager.client`、`extraction.naver` 等模組（展開沒有空轉）；帶點的禁止名稱（`packager.worker`）四種匯入寫法都抓得到，而 `packager.client` 不會被誤判。
+    - 流程測試 `test_package_forwarding.py` 的 `IGNORED_PHOTO_EVENTS` 加上 spec 範例表照片函式的 `package` 那一列，並預先存一份 `p1` 的 `processing` 打包文件，斷言它沒被改動。這個行程已匯入 `packager_app`、`package` worker 有註冊，所以測的是照片函式靠自己的 `WORKER_TYPES` 忽略。
+    - 文件：`apps/backend/CLAUDE.md`、`README.md`、`docs/README_zh-TW.md`、`docs/README_en-US.md`、`infra/README.md` 改成第三個 PR 之後的狀態（`IMAGE_HOSTS` 與 `packages/*` 只在打包服務函式，第二個 PR 標成已完成）。回復下限那兩處原本就已寫好，只把「照計畫是 `backend-v2.1.1`」改成已發布的 `backend-v2.1.1`；也順手修正 `infra/README.md` 原本過時的「輸出只剩 `PythonFunctionArn`」與 `workers.dispatch` docstring 的範例。
+    - `uv version --bump patch --no-sync`：2.1.1 → 2.1.2（`pyproject.toml` 與 `uv.lock` 各一行）。
+    - 驗證（devcontainer）：unittest 301 個通過；`ruff check .` 與 `ruff format --check .` 通過。
+    - 反向檢查（暫時改 `app.py`，檢查完已還原）：把 `WORKER_TYPES` 放回 `package`，`package_type` 子測試失敗；在 `app.py` 加回 `import packager.worker`，邊界測試失敗並列出 `app → packager.worker（app.py:7）`。
+- [x] 4.3 [after: 4.1, 4.2] 在測試環境演練第三個 PR（設計：每個 PR 合併前先在測試環境演練）。
   - 經擁有者同意後：
     1. 以 Deploy Test 部署第三個 PR 的分支，建置並推送它的映像（這時模板仍取自 `main`）。
     2. 執行 `gh workflow disable deploy-test.yml`。
@@ -206,6 +233,24 @@
   - 驗證：在本任務下記錄：
     - 打包結果與 3.5 相同。
     - 測試環境原函式的角色政策沒有 `packages/` 的動作，函式沒有 `IMAGE_HOSTS`。
+  - 演練紀錄（2026-12-11，擁有者同意；台北時間；AWS 操作都用 `naver-test-deployer`，沒有用到 `naver-root`）：
+    1. 以 Deploy Test 部署 `feat/split-packaging-service-3`（commit `3c98f89`，run 48735865482）：建置 15:23:05–15:25:41、部署 15:25:45–15:30:05，結論 `success`。兩支測試函式換到同一個新映像（`test-python-photo-parser@sha256:f0b59c5e…`），`LastUpdateStatus` 都是 `Successful`。
+    2. 15:30:22 執行 `gh workflow disable deploy-test.yml`，狀態 `disabled_manually`。合併後才在 4.4 恢復；在那之前測試 stack 用的是分支上的模板。
+    3. 用分支上的 `infra/photo-resources.yaml`、`infra/params/test-photo-resources.json`、`naver-cfn-exec-test`，以及 stack 目前的 `PythonImageUri`（第 1 步部署的值），先建立不執行的變更清單：
+       - 內容：修改 `PythonFunction`（只移除 `IMAGE_HOSTS`）與 `PythonPolicy`（移除 `Metadata` 的 cfn-lint 標記，政策文件移除 Sid `S3PackageStorage` 與 `S3PackageUploadAbort`），兩項的 `Replacement` 都是 `False`。
+       - 15:30:56 執行，15:31:58 `UPDATE_COMPLETE`。
+    4. 更新後的設定：
+       - 照片函式的環境變數只剩 `PACKAGER_FUNCTION_NAME`、`S3_BUCKET_NAME`；打包服務仍有 `IMAGE_HOSTS`、`S3_BUCKET_NAME`。
+       - 照片函式角色只附加 `test-photo-resources-python-photo-policy` 與 `test-photo-resources-python-basic-execution-policy`，沒有內嵌政策。
+       - `naver-test-deployer` 沒有 `iam:GetPolicy` 權限，所以照片函式受管政策的內容改從剛執行的變更清單取「套用後」的政策文件：只剩 `S3JobStorage`（`jobs/*` 的 PutObject、GetObject）、`S3BucketObjectCheck`（bucket 的 ListBucket）、`LambdaSelfInvoke`、`LambdaPackagerInvoke`，沒有任何 `packages/` 的資源。
+    5. 重跑 3.5 的打包情境（文章 `agrippa0603/224502345639`，4 張；格式為「HTTP 狀態，耗時」），結果與 3.5 相同：
+       - 一般任務：提交 202，4.51 秒；擷取 `completed`。打包全部：新建 202，1.74 秒（打包服務冷啟動，`Init Duration` 931 ms）；`package_status` 200 `completed`、4 個檔案、13,187,060 bytes；快取命中 200，0.30 秒。打包 `[0, 2]`：新建 202，0.40 秒；`package_status` 200 `completed`、2 個檔案、5,811,180 bytes。
+       - AI 任務：提交 202，0.89 秒；解析 `completed`、4 張。打包全部：新建 202，0.47 秒；`package_status` 200 `completed`、4 個檔案、13,187,060 bytes；快取命中 200，0.28 秒。
+       - 拒絕：`invalid` 400，`not_found`（任務）404，`not_found`（打包）404，`not_ready` 409，`job_id: 42` 400，訊息都與 3.5 相同。`malformed` 這次沒有重跑：它需要以 `naver-root` 寫入假任務，而這個 PR 沒有改打包服務的程式。
+       - ZIP 內容：一般任務全部是 `_08`–`_11` 四張；`[0, 2]` 是 `_08` 與 `_10`；AI 任務是四張，順序與 AI 任務的 `image_urls` 相同。
+    6. 日誌（15:32–15:45）：
+       - 打包服務有 15 次呼叫：12 次同步呼叫，加上 3 次打包 worker（1.76 秒、0.50 秒、1.13 秒），對應三個新建的打包。
+       - 照片函式只有一次擷取 worker（8.29 秒）；其餘都在 1.6 秒內，沒有打包 worker 那種長度的呼叫。
 - [ ] 4.4 [after: 4.3] 第三個 PR 的正式部署與收尾（設計：合併前預覽正式 stack 的變更清單）。
   - 合併前提：距 3.6 的正式部署至少 6 小時，讓部署前已排給原函式的打包 worker 事件處理完。
   - 合併前，經擁有者同意暫時啟用 `naver-prod-deployer`，對 `prod-photo-resources` 建立不執行的變更清單，逐項說明後刪除。
@@ -217,3 +262,12 @@
     - Backend CD 與 Deploy Test 的執行結果。
     - 正式環境兩次打包的 HTTP 狀態與 ZIP 內容。
     - 正式原函式的角色政策沒有 `packages/` 的動作。
+  - 合併前的變更清單預覽（2026-12-11，擁有者同意；台北時間）：
+    - 15:57:24 以 `naver-root` 啟用 `naver-prod-deployer`，15:58:08 停用。
+    - 用分支上的 `infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json`、正式執行角色 `naver-cfn-exec-prod`，以及 stack 目前的 `PythonImageUri`（與正式函式目前的映像 digest 相同，也就是 2.1.1 的映像），建立不執行的變更清單 `awscli-cloudformation-package-deploy-1796975865`。
+    - 內容只有兩項修改，`Replacement` 都是 `False`，沒有新增、刪除或替換：
+      - `PythonFunction`：只移除環境變數 `IMAGE_HOSTS`。
+      - `PythonPolicy`：移除 `Metadata` 的 cfn-lint 標記；政策文件只移除 Sid `S3PackageStorage`（`packages/*` 的 PutObject、GetObject、HeadObject），`S3JobStorage`、`LambdaSelfInvoke`、`LambdaPackagerInvoke` 不變，套用後沒有任何 `packages/` 資源。
+    - 15:58:06 刪除變更清單；之後 stack 沒有其他變更集，狀態仍是 `UPDATE_COMPLETE`，最後更新時間不變（2026-12-11T07:03:44Z）。
+  - 擁有者決定（2026-12-11 台北時間 16 點左右）：不等滿 6 小時，可以立即合併，取代上面「距 3.6 的正式部署至少 6 小時」的合併前提，也取代驗證項的「兩者相距至少 6 小時」。接受的風險：第二個 PR 部署（15:06:20）前，排給照片函式的打包 worker 事件如果因為節流或錯誤還留在 Lambda 的非同步佇列，部署第三個 PR 之後送達時會被照片函式忽略，那筆打包會一直停在 `processing`，照片函式也不會留下日誌。合併前沒有另外查非同步事件的指標。
+    - 待合併後完成：合併時間（記錄與 15:06:20 相距多久）、Backend CD 與 Deploy Test 的結果、正式 API 的兩次打包、正式照片函式的角色政策。

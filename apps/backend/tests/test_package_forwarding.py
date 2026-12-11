@@ -6,7 +6,8 @@
 - 呼叫失敗：被節流回 HTTP 503；函式錯誤、回傳的內容不是 JSON 物件、bad_request 都以未處理的錯誤結束，而且只呼叫一次
 - 結果形狀不對：ok 不是布林、成功卻沒有 package 物件、error 不是物件等，都明確失敗，不默默回 200
 - 送給打包服務的事件：op、識別碼與 indices 原樣轉交；PACKAGER_FUNCTION_NAME 沒設定時不呼叫 Lambda
-- 派送與忽略：新打包的 worker 由打包服務派送，原函式沒有任何 Event 呼叫；原函式忽略不負責的 worker 事件
+- 派送與忽略：新打包的 worker 由打包服務派送，原函式沒有任何 Event 呼叫；
+  原函式忽略不負責的 worker 事件（包括 package：打包 worker 只在打包服務函式執行），不寫 S3、不呼叫函式
 
 請求都經由原函式的入口（app.lambda_handler）送出；打包服務的結果有時由打包服務入口真正執行，
 有時由 Lambda 替身上登記的固定處理函式提供，用來精準控制表裡的每一列。
@@ -52,6 +53,10 @@ BUSY_MESSAGE = "打包服務忙碌中，請稍後再試。"
 INVALID_INDICES_MESSAGE = "照片選擇格式錯誤，請重新選擇照片後再試一次。"
 # 內部請求無法辨識時打包服務給的錯誤訊息
 BAD_REQUEST_MESSAGE = "無法辨識的打包服務請求"
+# 事先保存的處理中打包文件的打包 ID，也是原函式要忽略的 package worker 事件裡的打包 ID（spec 範例使用 p1）
+IGNORED_PACKAGE_ID = "p1"
+# 事先保存的處理中打包文件的建立時間（Unix 秒數）；內容不重要，只要事件結束後沒有被改動
+PACKAGE_CREATED_AT = 1700000000
 
 
 def job_key(job_id: str) -> str:
@@ -59,9 +64,27 @@ def job_key(job_id: str) -> str:
     return f"jobs/{job_id}/{job_id}_results.json"
 
 
+def package_state_key(package_id: str) -> str:
+    """回傳打包文件在 S3 的位置"""
+    return f"packages/{package_id}/{package_id}_results.json"
+
+
 def completed_job_document(job_id: str = JOB_ID) -> dict:
     """組出已完成的一般任務文件，保存了兩個圖片網址"""
     return {"job_id": job_id, "status": "completed", "blog_url": BLOG_URL, "result": {"image_urls": IMAGE_URLS}}
+
+
+def processing_package_document() -> dict:
+    """組出事先保存的處理中打包文件：欄位與正式的打包文件相同，任務是 JOB_ID，沒有指定照片（indices 是 None）"""
+    return {
+        "package_id": IGNORED_PACKAGE_ID,
+        "status": "processing",
+        "job_id": JOB_ID,
+        "indices": None,
+        "cache_key": "cache-key-1",
+        "result": None,
+        "created_at": PACKAGE_CREATED_AT,
+    }
 
 
 def package_content(
@@ -794,10 +817,13 @@ class DispatchTest(ForwardingTestCase):
         self.assertGreater(invocations[0].sequence, sync_call.sequence)
 
 
-# 原函式不負責的 worker 事件：範例表「Ignored worker events」的原函式不認得類型那一列，
-# 加上兩個補充（類型不是字串、_async_worker 是 False）；每一列是子測試名稱與事件
+# 原函式不負責的 worker 事件：範例表「Ignored worker events」原函式的兩列（不認得的類型、package），
+# 加上兩個補充（類型不是字串、_async_worker 是 False）；每一列是子測試名稱與事件。
+# package 那一列的打包 worker 是打包服務函式的工作：同一個行程裡 packager_app 已經註冊了 package worker，
+# 原函式仍要忽略它，所以靠的是原函式自己負責的類型清單，不是「剛好沒人註冊」
 IGNORED_PHOTO_EVENTS = (
     ("unknown_type", {"_async_worker": True, "_worker_type": "thumbnail", "job_id": "abc"}),
+    ("package_type", worker_event(IGNORED_PACKAGE_ID, JOB_ID, None)),
     ("non_string_type", {"_async_worker": True, "_worker_type": ["photos"], "job_id": "abc"}),
     ("async_worker_false", {"_async_worker": False, "_worker_type": "thumbnail", "job_id": "abc"}),
 )
@@ -808,11 +834,16 @@ class IgnoredWorkerEventTest(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run / Ignored worker events
     def test_ignore_a_worker_event_that_the_photo_function_does_not_run(self):
-        """原函式回傳 None：沒有任何 S3 呼叫、沒有任何函式呼叫（同步與非同步都沒有），也沒有擷取或下載圖片"""
+        """原函式回傳 None：沒有任何 S3 呼叫、沒有任何函式呼叫（同步與非同步都沒有），也沒有擷取或下載圖片
+
+        事先保存了一份已完成的任務與一份處理中的打包文件，事件結束後兩份都沒有被改動。
+        """
         for case_name, event in IGNORED_PHOTO_EVENTS:
             with self.subTest(case_name=case_name):
                 backend = install_backend_fakes(self)
+                package_key = package_state_key(IGNORED_PACKAGE_ID)
                 backend.s3.seed_json(job_key(JOB_ID), completed_job_document())
+                backend.s3.seed_json(package_key, processing_package_document())
 
                 result = backend.handle_event_at(Entry.PHOTO, event)
 
@@ -823,6 +854,7 @@ class IgnoredWorkerEventTest(unittest.TestCase):
                 self.assertEqual(backend.extraction.calls, [])
                 self.assertEqual(backend.images.requested_urls, [])
                 self.assertEqual(backend.s3.read_json(job_key(JOB_ID)), completed_job_document())
+                self.assertEqual(backend.s3.read_json(package_key), processing_package_document())
 
 
 if __name__ == "__main__":

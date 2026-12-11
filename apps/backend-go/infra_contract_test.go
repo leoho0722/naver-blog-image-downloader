@@ -32,7 +32,7 @@ const (
 	apiGatewayTemplateFile = "platform/api-gateway.yaml"
 	// aiParserTemplateFile 是 AI 解析器模板的檔名，內含 Go 函式、執行角色與日誌群組，模型與圖片主機清單直接寫在裡面。
 	aiParserTemplateFile = "ai-parser.yaml"
-	// photoResourcesTemplateFile 是照片服務資源模板的檔名，內含 S3 儲存桶與 Python 函式 (兩個環境的 Python 函式都帶有圖片主機清單)。
+	// photoResourcesTemplateFile 是照片服務資源模板的檔名，內含照片函式與打包服務函式兩支 Python 函式 (只有打包服務函式帶有圖片主機清單)。
 	photoResourcesTemplateFile = "photo-resources.yaml"
 )
 
@@ -46,8 +46,8 @@ const (
 	aiPermissionID = "AiAgentInvokePermission"
 	// goFunctionID 是 AI 解析器模板裡的 Go Lambda 函式。
 	goFunctionID = "GoFunction"
-	// pythonFunctionID 是照片服務資源模板裡的 Python Lambda 函式。
-	pythonFunctionID = "PythonFunction"
+	// packagerFunctionID 是照片服務資源模板裡的打包服務 Lambda 函式 (與照片函式同一個映像、換入口)：只有它讀取圖片主機清單 IMAGE_HOSTS，照片函式沒有這個環境變數。
+	packagerFunctionID = "PackagerFunction"
 	// secretARNParameterID 是 AI 解析器模板裡，存放 Anthropic 金鑰的 Secrets Manager secret ARN 的參數。
 	secretARNParameterID = "AnthropicSecretArn"
 )
@@ -315,7 +315,7 @@ func invokePermissionPath(t *testing.T, template yamlNode, permissionID string) 
 }
 
 // imageHostsValue 取出函式環境變數 envName (圖片主機清單的環境變數名稱，也就是 imageHostsEnvName) 在模板裡寫的圖片主機清單 (逗號分隔的字面值)。
-// Go 函式與 Python 函式都沒有開關，兩個環境一律設定，所以值必須直接寫在同一行；
+// Go 函式與打包服務函式都沒有開關，兩個環境一律設定，所以值必須直接寫在同一行；
 // 寫成「!If」或其他內建函式 (代表又有條件才設定) 時讓測試失敗；找不到這個名稱 (被刪掉或只有名稱沒有值) 也讓測試失敗。
 func imageHostsValue(t *testing.T, variables yamlNode, envName string) string {
 	t.Helper()
@@ -371,7 +371,7 @@ func TestInfraAIInvokePermissionMatchesAgentPhotoPath(t *testing.T) {
 //
 // TestInfraAIResourcesHaveNoSwitch 驗證 AI 路由沒有關閉的開關：API 模板的 AI 路由、整合與呼叫權限都沒有 Condition
 // (兩個環境一律建立)，兩份共用模板 (API 模板與照片服務資源模板) 的有效程式行 (不含整行註解與行尾註解) 也沒有任何地方引用
-// 已移除的參數 EnableAiParser 與條件 AiParserEnabled。Python 函式的 IMAGE_HOSTS 必須是字面值，由 imageHostsValue 檢查。
+// 已移除的參數 EnableAiParser 與條件 AiParserEnabled。打包服務函式的 IMAGE_HOSTS 必須是字面值，由 imageHostsValue 檢查。
 // 求值後兩個環境實際建立的資源，由 infra/contract/shared 檢查。
 func TestInfraAIResourcesHaveNoSwitch(t *testing.T) {
 	apiGateway := loadInfraTemplate(t, apiGatewayTemplateFile)
@@ -468,7 +468,8 @@ func TestInfraGoFunctionPassesSecretARNAndNoAPIKey(t *testing.T) {
 	}
 }
 
-// imageHostsFunctions 是兩份模板裡讀取圖片主機清單的函式：AI 解析器模板的 Go 函式，與照片服務資源模板的 Python 函式。
+// imageHostsFunctions 是兩份模板裡讀取圖片主機清單的函式：AI 解析器模板的 Go 函式，與照片服務資源模板的打包服務函式。
+// 照片服務資源模板的照片函式 (PythonFunction) 沒有 IMAGE_HOSTS (打包都交給打包服務函式)，所以不在這張表裡。
 // 圖片主機清單的比對與舊名稱的檢查，都逐一檢查這兩個函式。
 var imageHostsFunctions = []struct {
 	// templateFile 是要檢查的模板檔名。
@@ -477,12 +478,12 @@ var imageHostsFunctions = []struct {
 	functionID string
 }{
 	{aiParserTemplateFile, goFunctionID},
-	{photoResourcesTemplateFile, pythonFunctionID},
+	{photoResourcesTemplateFile, packagerFunctionID},
 }
 
 // TestInfraImageHostsMatchGoApprovedList 驗證兩份模板的 IMAGE_HOSTS，都剛好等於 Go 程式的核准清單 approvedImageHosts (三個主機)：
 // AI 解析器模板的 Go 函式 (核准清單是 Go 程式唯一允許的主機範圍，模板多一個主機會讓 Go 程式的設定錯誤，少一個則會漏掉主機)，
-// 以及照片服務資源模板的 Python 函式 (兩個環境一律設定，打包任務會讀取同一份清單)。比對時不看順序，而且值必須是字面值，不能是 !If 等內建函式。
+// 以及照片服務資源模板的打包服務函式 (PackagerFunction，兩個環境一律設定，打包任務會讀取同一份清單；照片函式沒有這個變數)。比對時不看順序，而且值必須是字面值，不能是 !If 等內建函式。
 // 同時確認函式的環境變數裡沒有名稱以 IMAGE_HOSTS 結尾、卻不是 IMAGE_HOSTS 的舊名稱。
 func TestInfraImageHostsMatchGoApprovedList(t *testing.T) {
 	want := slices.Sorted(maps.Keys(approvedImageHosts))

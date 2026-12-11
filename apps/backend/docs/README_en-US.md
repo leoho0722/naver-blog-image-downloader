@@ -29,7 +29,7 @@ A utility API deployed on AWS Lambda with a modular routing architecture. Curren
 │   │   ├── client.py           #     Client the photo function uses to call the packaging service (reads PACKAGER_FUNCTION_NAME, calls through workers.invoke_sync)
 │   │   ├── selection.py        #     indices validation, cache key, image selection by index
 │   │   ├── filenames.py        #     ZIP filenames (one set of rules shared by all jobs)
-│   │   ├── fetcher.py          #     Approved image host list (IMAGE_HOSTS), URL and redirect validation (all jobs), JSON log of blocked hosts, concurrent download
+│   │   ├── fetcher.py          #     Approved image host list (IMAGE_HOSTS, set only on the packaging service function), URL and redirect validation (all jobs), JSON log of blocked hosts, concurrent download
 │   │   ├── archive.py          #     Writes the ZIP and returns its size
 │   │   ├── repository.py       #     Package documents, cache index, ZIP upload, download URLs, package log
 │   │   ├── service.py          #     Cache reuse, create and dispatch packages, package status
@@ -72,7 +72,7 @@ API_GATEWAY_ID=your_api_gateway_id
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
-**Do not put AWS keys in `.env`.** Deployment now goes entirely through CloudFormation and GitHub OIDC, so no deployment keys are needed on your machine. The environment variables the Lambda functions use at runtime (`S3_BUCKET_NAME`, `DEBUG_MODE`, `IMAGE_HOSTS`, `PACKAGER_FUNCTION_NAME`, and so on) are set by `infra/photo-resources.yaml`, not by this file.
+**Do not put AWS keys in `.env`.** Deployment now goes entirely through CloudFormation and GitHub OIDC, so no deployment keys are needed on your machine. The environment variables the Lambda functions use at runtime (`S3_BUCKET_NAME`, `DEBUG_MODE`, `PACKAGER_FUNCTION_NAME`, and so on, plus `IMAGE_HOSTS`, which is set only on the packaging service function) are set by `infra/photo-resources.yaml`, not by this file.
 
 ## Deployment
 
@@ -92,7 +92,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<branch or commit to deploy>
 
 For rollback, emergency procedures and the pre-release checklist, see the sections "Rollback and emergency procedures" (回復與緊急程序) and "Release checklist" (發版檢查清單) in [`infra/README.md`](../../../infra/README.md), which is written in Traditional Chinese.
 
-> The packaging service function goes live in three pull requests, in order: first add the packaging service function (no version bump), then make the photo function forward packaging to it (backend 2.1.1), and finally make the photo function give up its packaging permissions (backend 2.1.2). **The third pull request must be merged at least 6 hours after the second one's production deployment**, so that packaging worker events queued for the photo function before the deployment are processed first. For the steps and the rollback order, see the section "打包服務拆分的部署順序" (deployment order of the packaging service split) in [`infra/README.md`](../../../infra/README.md).
+> The packaging service function goes live in three pull requests, in order: first add the packaging service function (done, no version bump), then make the photo function forward packaging to it (done, backend 2.1.1, deployed to production on 2026-12-11), and finally make the photo function give up its `packages/*` permissions and `IMAGE_HOSTS` and stop running the package worker (backend 2.1.2). **The third pull request must be merged at least 6 hours after the second one's production deployment**, so that packaging worker events queued for the photo function before the deployment are processed first. For the steps and the rollback order, see the section "打包服務拆分的部署順序" (deployment order of the packaging service split) in [`infra/README.md`](../../../infra/README.md).
 
 ## API Usage
 
@@ -183,8 +183,8 @@ The same template creates two Lambda functions in each environment. They share o
 
 | Function | Entry point | Responsibility | Log group |
 |----------|-------------|----------------|-----------|
-| Photo function (the original function) | `app.lambda_handler` (the image's default entry point) | Every action of `POST /api/photos` and the extraction worker; forwards `package` and `package_status` to the packaging service function with a synchronous call | Unchanged |
-| Packaging service function `<stack name>-python-packager` (`prod-photo-resources-python-packager` in production) | `packager_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | The entry logic of packaging and the package worker; not exposed directly and has no API route | `/aws/lambda/<stack name>-python-packager` |
+| Photo function (the original function) | `app.lambda_handler` (the image's default entry point) | Every action of `POST /api/photos` and the extraction worker (it runs only `photos` and ignores a `package` worker event); forwards `package` and `package_status` to the packaging service function with a synchronous call; has no S3 permission on `packages/*` and no `IMAGE_HOSTS` | Unchanged |
+| Packaging service function `<stack name>-python-packager` (`prod-photo-resources-python-packager` in production) | `packager_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | The entry logic of packaging and the package worker; not exposed directly and has no API route; has the S3 permission on `packages/*` and `IMAGE_HOSTS` | `/aws/lambda/<stack name>-python-packager` |
 
 Both functions use the same settings:
 
@@ -196,6 +196,7 @@ Both functions use the same settings:
 Notes on the packaging service:
 
 - **`PACKAGER_FUNCTION_NAME`**: an environment variable of the photo function. Its value is the name of the packaging service function, supplied by the template; the photo function uses it to find the packaging service. When it is not set, a packaging request that passes the identifier check ends with an unhandled error (the API returns 500).
+- **`IMAGE_HOSTS`**: set only on the packaging service function (the three approved image hosts); the photo function does not have this environment variable. The image host check runs in the package worker, so only the packaging service function needs it.
 - **Records of blocked image hosts**: when the package worker finds an image URL whose host is not in the approved host list (`IMAGE_HOSTS`), it prints one JSON line `{"event": "image_host_blocked", ...}`. This record is written to the log group of the **packaging service function**, `/aws/lambda/<stack name>-python-packager`, not to the photo function's log group. When you query with CloudWatch Logs Insights, select the packaging service's log group and filter with `event = "image_host_blocked"`.
 - **Concurrency**: the account's Lambda concurrency limit is shared by all functions, and while the photo function waits for the packaging service's answer, both functions hold one slot each at the same time (2 in total). When the packaging service has no slot left and the call is refused, the photo function returns HTTP 503 with "打包服務忙碌中，請稍後再試。" (the packaging service is busy, try again later).
 

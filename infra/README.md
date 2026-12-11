@@ -38,7 +38,7 @@
 | 模板 | 內容 | stack 名稱 | 參數檔 | 誰部署 |
 | --- | --- | --- | --- | --- |
 | `infra/platform/photo-storage.yaml` | 照片服務與 AI 解析器共用的 S3 bucket（只放 S3 資源，不放函式與 IAM），匯出 `<環境>-PhotoBucketName` 給兩個函式的 stack 匯入；2026-12-09 起由這份模板管理，原本屬於 `photo-resources` | `test-photo-storage`、`prod-photo-storage` | `infra/params/test-photo-storage.json`（只有 `Environment`）、`infra/params/prod-photo-storage.json`（`Environment` 加正式 bucket 名稱 `PhotoBucketName`） | 正式：Platform CD（版號檔 `infra/platform/VERSION`）；測試：Deploy Test workflow。兩個 stack 一開始都是以資源匯入建立的（接管既有的 bucket）；Platform CD 與 Deploy Test 的 `deploy` 不檢查 stack 是否存在，stack 不存在時不要讓它們建立（見「重新匯入正式資源」） |
-| `infra/photo-resources.yaml` | Python Lambda 函式、執行角色、兩個客戶受管政策（S3、自呼叫與呼叫打包服務的權限，日誌權限）、日誌群組；另有打包服務函式（`<stack 名稱>-python-packager`，與照片函式同一個映像、以 `ImageConfig` 換入口）、它的執行角色（只有內嵌政策）與日誌群組，並匯出 `<環境>-PackagerFunctionArn`；**不含 S3 bucket**，bucket 名稱以 `Fn::ImportValue` 匯入 `<環境>-PhotoBucketName` | `test-photo-resources`、`prod-photo-resources` | `infra/params/test-photo-resources.json`、`infra/params/prod-photo-resources.json` | 正式：Backend CD；測試：Deploy Test workflow |
+| `infra/photo-resources.yaml` | Python Lambda 函式、執行角色、兩個客戶受管政策（S3 只有任務暫存檔 `jobs/*`、自呼叫與呼叫打包服務的權限，日誌權限）、日誌群組；另有打包服務函式（`<stack 名稱>-python-packager`，與照片函式同一個映像、以 `ImageConfig` 換入口）、它的執行角色（只有內嵌政策）與日誌群組，並匯出 `<環境>-PackagerFunctionArn`；**不含 S3 bucket**，bucket 名稱以 `Fn::ImportValue` 匯入 `<環境>-PhotoBucketName` | `test-photo-resources`、`prod-photo-resources` | `infra/params/test-photo-resources.json`、`infra/params/prod-photo-resources.json` | 正式：Backend CD；測試：Deploy Test workflow |
 | `infra/ai-parser.yaml` | Go AI 解析器的 Lambda 函式、執行角色、日誌群組與 Anthropic secret 的讀取權限；bucket 名稱同樣匯入 `<環境>-PhotoBucketName` | `test-ai-parser`、`prod-ai-parser` | `infra/params/test-ai-parser.json`、`infra/params/prod-ai-parser.json`（兩個檔都只有 `Environment`） | 測試：Deploy Test workflow；正式：Backend Go CD 更新（以正式參數檔經正式執行角色部署），第一次建立由本機完成；Backend CD 與 Platform CD 都不部署這份模板 |
 | `infra/platform/api-gateway.yaml` | HTTP API、stage、這個 API 的全部路由、整合、CORS、Lambda 呼叫權限 | `test-api-gateway`、`prod-api-gateway` | `infra/params/test-api-gateway.json`、`infra/params/prod-api-gateway.json` | 正式：Platform CD（版號檔 `infra/platform/VERSION`）；測試：Deploy Test workflow |
 | `infra/account-bootstrap.yaml` | 兩個環境的部署角色與 CloudFormation 執行角色、測試的權限邊界 `naver-test-boundary`、四個 ECR repository | `naver-account-bootstrap` | `infra/params/naver-account-bootstrap.json` | 本機以暫時啟用的 `naver-prod-deployer`；不由 CD 部署 |
@@ -51,9 +51,10 @@
 - 模板裡的 **條件一律以「功能」命名**（例如 `UsePermissionsBoundary`、`ThrottleWholeStage`、`ThrottleAiRouteOnly`），只在 `Conditions` 區段由 `Environment` 或參數推得一次，資源只引用條件名稱，不直接比對環境名稱。新增環境或調整差異時，只需要改 `Conditions` 區段。
 - **打包服務函式與照片函式在同一個 stack**（`photo-resources.yaml`）：打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`）與照片函式用同一個映像，模板以 `ImageConfig.Command` 把入口換成 `packager_app.lambda_handler`（照片函式用映像預設的 `app.lambda_handler`）；記憶體 2048 MB、逾時 120 秒、`/tmp` 512 MB，與照片函式相同，有自己的執行角色（`<stack 名稱>-python-packager-role`，只有內嵌政策）與日誌群組，並匯出 `<環境>-PackagerFunctionArn`。維運時要知道：
   - **`PACKAGER_FUNCTION_NAME`**：照片函式的環境變數，值是打包服務函式的名稱（模板以 `!Ref` 提供，不要手動改）。照片函式用它同步呼叫打包服務，它的政策也只允許呼叫這支函式。
+  - **`packages/*` 權限與 `IMAGE_HOSTS` 只在打包服務函式**：照片函式的受管政策只有任務暫存檔 `jobs/*`（測試環境另有整個 bucket 的 `s3:ListBucket`），沒有任何 `packages/*` 的權限，也沒有 `IMAGE_HOSTS`；打包 ZIP 的讀寫與核准圖片主機清單都在打包服務函式（角色的內嵌政策與環境變數）。照片函式收到 `package` 的 worker 事件會直接忽略。
   - **日誌在打包服務的日誌群組**：打包 worker 與內部 API 的紀錄寫在 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組。被擋圖片主機的 `image_host_blocked` 紀錄也在這裡：用 CloudWatch Logs Insights 查詢時要選這個日誌群組，以 `event = "image_host_blocked"` 篩選。
   - **並行名額**：帳戶的 Lambda 並行上限只有 10、由所有函式共用，轉呼叫期間照片函式在等打包服務回應時，兩支函式同時各佔一個名額。打包服務沒有名額而被拒絕時，照片函式回 HTTP 503「打包服務忙碌中，請稍後再試。」；Web 對 `package_status` 遇到 503 會自動重試，`package` 要使用者自行重試。打包服務函式和其他 Python 函式一樣沒有設保留並行數（見「不設定保留並行數」）。
-- **AI 路由沒有開關**：兩份共用模板（`photo-resources.yaml` 與 `platform/api-gateway.yaml`）與四個共用參數檔都沒有 `EnableAiParser` 參數與 `AiParserEnabled` 條件。`api-gateway.yaml` 在兩個環境一律建立 `POST /api/photos/agent` 的路由、整合與呼叫權限；`photo-resources.yaml` 的 Python 函式與 `ai-parser.yaml` 的 Go 函式也一律有 `IMAGE_HOSTS`，它是 Python 打包（所有任務）與 Go AI 解析器共用的核准圖片主機清單，兩個環境一律設定、沒有開關。原本的開關有一個缺陷：CloudFormation 不允許 `DependsOn` 指向有條件的資源，stage 就無法保證在 AI 路由建立之後才對它設定節流。長期關閉 AI 因此不再是改參數檔，而是修改模板移除 AI 路由並經 PR 發版（程序見「AI 費用的緊急關閉」）。
+- **AI 路由沒有開關**：兩份共用模板（`photo-resources.yaml` 與 `platform/api-gateway.yaml`）與四個共用參數檔都沒有 `EnableAiParser` 參數與 `AiParserEnabled` 條件。`api-gateway.yaml` 在兩個環境一律建立 `POST /api/photos/agent` 的路由、整合與呼叫權限；`photo-resources.yaml` 的打包服務函式（`PackagerFunction`）與 `ai-parser.yaml` 的 Go 函式也一律有 `IMAGE_HOSTS`，它是 Python 打包（所有任務，在打包服務函式執行）與 Go AI 解析器共用的核准圖片主機清單，兩個環境一律設定、沒有開關；照片函式（`PythonFunction`）沒有這個環境變數。原本的開關有一個缺陷：CloudFormation 不允許 `DependsOn` 指向有條件的資源，stage 就無法保證在 AI 路由建立之後才對它設定節流。長期關閉 AI 因此不再是改參數檔，而是修改模板移除 AI 路由並經 PR 發版（程序見「AI 費用的緊急關閉」）。
 
 ## 參數與設定值的來源
 
@@ -149,7 +150,7 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 | 資源名稱 | 固定名稱，寫在參數檔（與既有資源一致，不能改） | 由 stack 名稱衍生；bucket 由 CloudFormation 產生名稱 | 正式名稱已在使用 | 不收斂 |
 | IAM 角色路徑 | 角色 `/service-role/`、日誌政策 `/service-role/`、存取政策 `/` | 全部 `/` | 正式是 Lambda 主控台建立的現況 | 不收斂（改路徑要替換角色） |
 | 日誌政策的 `logs:CreateLogGroup`（整個區域） | 有（`AllowLogGroupCreation`） | 沒有 | 正式是 Lambda 主控台產生的內容，如實保留 | 日誌群組已由模板建立，這條權限實際用不到；可在獨立的變更中移除 |
-| 測試專用的 S3 權限 | 沒有 | `s3:AbortMultipartUpload`（`packages/`）與整個 bucket 的 `s3:ListBucket` | 測試需要清除中斷的分段上傳與確認物件是否存在 | 不收斂 |
+| 測試專用的 S3 權限 | 沒有 | `s3:AbortMultipartUpload`（`packages/`，只有打包服務函式的角色有，照片函式沒有任何 `packages/*` 權限）與整個 bucket 的 `s3:ListBucket`（照片函式與打包服務函式的角色都有） | 測試需要清除中斷的分段上傳與確認物件是否存在 | 不收斂 |
 | bucket 生命週期（photo-storage） | 只有 `jobs/` 一天到期 | `jobs/`、`packages/` 都一天到期，並清除中斷的分段上傳 | 正式現況；正式的 `packages/` ZIP 目前不會到期 | 在獨立的變更中補上正式的 `packages/` 到期規則（要考慮使用者可下載 ZIP 的保存期；改 `infra/platform/photo-storage.yaml` 並 bump 平台版號） |
 | bucket 版本控制（photo-storage） | 開啟 | 關閉 | 正式現況；但生命週期沒有舊版本到期規則，儲存量會一直累積 | 在獨立的變更中補上舊版本到期規則（同樣改 photo-storage 模板並 bump 平台版號），另行追蹤 |
 | bucket CORS（photo-storage） | 沒有 | 有（`test-photo-storage` 的受保護值 `WebOrigin`） | 正式現況 | 不收斂 |
@@ -168,7 +169,7 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 - 兩個環境都用兩個客戶受管政策，不再是「正式用受管政策、測試用內嵌政策」。
 - 自呼叫權限一律涵蓋不帶版本與帶版本的函式 ARN（見「其他設計決策」）。
 - 兩個環境都由 API Gateway 處理 CORS，允許的標頭相同（`content-type`、`idempotency-key`）。
-- `POST /api/photos/agent` 的路由、整合與呼叫權限，以及 Python 與 Go 兩個函式共用的 `IMAGE_HOSTS`，兩個環境一律存在，沒有開關（見上方「重點」）。
+- `POST /api/photos/agent` 的路由、整合與呼叫權限，以及打包服務函式（`PackagerFunction`）與 Go 函式共用的 `IMAGE_HOSTS`，兩個環境一律存在，沒有開關（見上方「重點」）。
 
 ### 最終模板已經移除的項目
 
@@ -475,13 +476,13 @@ Backend CD（Python）、Backend Go CD 與 Platform CD 各自獨立、可能同�
    - 帳戶基礎 stack 要在合併前由本機部署；沒有的話，之後任何升後端版號的部署，都會因為正式執行角色沒有 `prod-photo-resources-*` 的權限而失敗。
    - 測試環境：合併前先 `gh workflow disable deploy-test.yml` 暫停 Deploy Test，本機以分支上的模板演練；合併後 `gh workflow enable deploy-test.yml` 恢復，再以 Deploy Test 部署 `main`。
    - 代價：第一個 PR 合併後到第二個 PR 部署前，`main` 的模板比正式環境多一支打包服務。這段期間若有其他 PR 升了後端版號，Backend CD 會一併建立這支打包服務，但它的映像還沒有打包服務的入口，照片函式也還不會呼叫它，所以只是閒置。
-2. **第二個 PR（後端 2.1.1）**：照片函式的 `package` 與 `package_status` 改成同步呼叫打包服務，打包的入口邏輯與打包 worker 都在打包服務執行。照片函式仍保留 `packages/*` 權限、`IMAGE_HOSTS` 與打包 worker 的註冊（`WORKER_TYPES` 仍含 `package`），用來處理部署當下已排入佇列、送到照片函式的打包 worker 事件。
+2. **第二個 PR（已完成，後端 2.1.1，2026-12-11 15:06:20 台北時間正式部署）**：照片函式的 `package` 與 `package_status` 改成同步呼叫打包服務，打包的入口邏輯與打包 worker 都在打包服務執行。當時照片函式仍保留 `packages/*` 權限、`IMAGE_HOSTS` 與打包 worker 的註冊（`WORKER_TYPES` 仍含 `package`），用來處理部署當下已排入佇列、送到照片函式的打包 worker 事件。
    - 合併前：
      1. 讀取帳戶過去 14 天 `AWS/Lambda` 的 `ConcurrentExecutions`（最大值）與 `Throttles`（總和）。最大並行數不超過 6、而且沒有任何節流，才照原計畫維持上限 10；任一條件不成立就暫停，由擁有者決定是否申請調高上限。原因：轉呼叫期間，照片函式等待打包服務時同時佔 2 個名額，打包 worker 照舊佔 1 個。
      2. 以 Deploy Test 部署這個 PR 的分支演練（模板沒有改，不必暫停 Deploy Test）：對測試 API 打包一般任務與 AI 任務（新建、快取命中、`package_status` 到完成），並試四種拒絕情況（照片選擇格式錯誤、任務不存在、任務尚未完成、AI 任務資料格式錯誤）。確認打包 worker 的紀錄在 `/aws/lambda/test-photo-resources-python-packager`，照片函式的日誌群組沒有打包 worker 的紀錄。記下閒置後第一個 `package` 請求的耗時：超過 15 秒就停下來，重新決定照片函式同步呼叫的 25 秒讀取逾時（它必須短於 API Gateway 的 30 秒整合逾時）。
      3. 預覽正式 stack 的變更清單（做法見下方）。
-   - 合併後：Backend CD 建立正式的打包服務並更新照片函式。確認 export `prod-PackagerFunctionArn` 存在，對正式 API 各打包並下載一次一般任務與 AI 任務，打包 worker 的紀錄在打包服務的日誌群組。**記下 Backend CD 的 `deploy` job 完成的時間**，第三個 PR 的 6 小時從這一刻起算。
-3. **第三個 PR（後端 2.1.2）**：照片函式交出 `packages/*` 權限與 `IMAGE_HOSTS`，`app.py` 不再匯入 `packager.worker`，`WORKER_TYPES` 只剩 `{"photos"}`；之後照片函式收到 `package` 的 worker 事件會直接忽略。
+   - 合併後：Backend CD 建立正式的打包服務並更新照片函式。確認 export `prod-PackagerFunctionArn` 存在，對正式 API 各打包並下載一次一般任務與 AI 任務，打包 worker 的紀錄在打包服務的日誌群組。**記下 Backend CD 的 `deploy` job 完成的時間**，第三個 PR 的 6 小時從這一刻起算（這次是 2026-12-11 15:06:20 台北時間）。
+3. **第三個 PR（後端 2.1.2）**：照片函式交出 `packages/*` 權限（Python 受管政策移除 `S3PackageStorage`，測試環境另外移除 `S3PackageUploadAbort`）與 `IMAGE_HOSTS`，`app.py` 不再匯入 `packager.worker`，`WORKER_TYPES` 只剩 `{"photos"}`；之後照片函式收到 `package` 的 worker 事件會直接忽略（不寫 S3、不呼叫函式、不拋錯），邊界測試也看守照片函式的匯入鏈不含 `packager.worker` 與 `packager.service`。
    - **要距第二個 PR 的正式部署至少 6 小時才能合併**。原因：photo-resources 模板沒有設定 `EventInvokeConfig`，Lambda 預設把非同步事件保留最長 6 小時；第二個 PR 部署前已排給照片函式的打包 worker 事件，要在照片函式還有權限與打包 worker 的時候處理完。太早合併的話，這些事件會被忽略，對應的打包就一直停在 `processing`。
    - 合併前（這個 PR 改了模板，Deploy Test 又固定取 `main` 的模板，所以要先暫停 Deploy Test，本機用分支模板演練）：
      1. 以 Deploy Test 部署這個 PR 的分支，建置並推送它的映像（這時模板仍取自 `main`）。
@@ -523,7 +524,7 @@ aws cloudformation delete-change-set --change-set-name <變更集 ARN>
 ```
 
 - **第二個 PR 預期**：新增打包服務的函式、角色與日誌群組；修改照片函式（多了 `PACKAGER_FUNCTION_NAME`）與 Python 受管政策（多了呼叫打包服務的權限）；沒有任何資源被替換（`Replacement` 欄不是 `True`，也不是 `Conditional`）。第一個 PR 合併後若已有其他 PR 升了後端版號，打包服務那時就已經建立，這時不會再有新增項目。
-- **第三個 PR 預期**：只修改照片函式（移除 `IMAGE_HOSTS`）與 Python 受管政策（移除 `packages/*` 的權限）；沒有替換。
+- **第三個 PR 預期**：只修改照片函式（移除 `IMAGE_HOSTS`）與 Python 受管政策（移除 `S3PackageStorage`，測試環境另外移除 `S3PackageUploadAbort`，也就是 `packages/*` 的權限）；沒有替換。
 - 清單出現預期以外的項目、或有任何替換時，不要合併，先找出原因。
 
 **回復方式**：
@@ -561,12 +562,12 @@ gh run watch
 | 子套件 | 檢查內容 | 由誰執行 |
 | --- | --- | --- |
 | `infra/contract`（根套件） | 各子套件共用的載入與求值工具本身：模板與參數檔的載入（保留 `!Ref`、`!If` 等簡寫標籤，拒絕未知標籤、重複的鍵、錨點與合併鍵）、條件求值、依參數化簡 `!If` 與資源求值、內建函式簡寫的辨識、workflow 載入、repo 路徑；以及 `shared` 與 `platform` 共用的檢查邏輯（模板在各環境的取值與化簡 `EnvironmentView`，含 `Fn::Sub`；取值輔助；公開入口偵測；帳號 ID 偵測），和 `shared`、`platform`、`aiparser` 三者共用的刪除政策分類表與檢查，它們自己的測試只在這裡做一次（`TestDeletionClassificationTable`、`TestPublicEntryDetectorFindsKnownPatterns`）；這些工具出錯會讓所有子套件的檢查失真，所以也要執行測試 | Infra CI（`./...`）；Backend CI、Platform CI 與 Backend Go CI 因它變動而觸發（`push` 與 `pull_request` 都是），分別執行 `. ./shared`、`. ./platform` 與 `. ./aiparser`，三條發版線的 CI 都會執行根套件 |
-| `infra/contract/shared` | photo-resources 模板（照片服務）：不含 Go 資源、沒有 bucket（沒有 `AWS::S3::Bucket`，bucket 屬性的檢查在 `platform`）、輸出只剩 `PythonFunctionArn`、沒有參數 `PhotoBucketName` 與 `WebOrigin`，Python 函式的 `S3_BUCKET_NAME` 與 S3 權限的 ARN 都以 `Fn::ImportValue` 匯入 `<環境>-PhotoBucketName`，而且這個名稱由 `infra/platform/photo-storage.yaml` 匯出（為此只讀它的輸出與 bucket 名稱，不檢查它的其他內容）、沒有 `EnableAiParser`／`AiParserEnabled`、Python 一律有 `IMAGE_HOSTS`（值是三個核准主機，直接寫成純文字字面值，不能用 `Fn::If` 等內建函式）、刪除政策分類、自呼叫權限、export 名稱、權限邊界條件、正式環境沒有公開入口（Function URL、principal 為 `*` 的呼叫權限）、兩個參數檔不含帳號 ID 與 `PhotoBucketName` | Backend CI 的模板檢查 job（`./shared`）與 Infra CI（`./...`） |
+| `infra/contract/shared` | photo-resources 模板（照片服務）：不含 Go 資源、沒有 bucket（沒有 `AWS::S3::Bucket`，bucket 屬性的檢查在 `platform`）、輸出只有 `PythonFunctionArn` 與 `PackagerFunctionArn`、沒有參數 `PhotoBucketName` 與 `WebOrigin`，Python 函式的 `S3_BUCKET_NAME` 與 S3 權限的 ARN 都以 `Fn::ImportValue` 匯入 `<環境>-PhotoBucketName`，而且這個名稱由 `infra/platform/photo-storage.yaml` 匯出（為此只讀它的輸出與 bucket 名稱，不檢查它的其他內容）、沒有 `EnableAiParser`／`AiParserEnabled`、打包服務函式一律有 `IMAGE_HOSTS`（值是三個核准主機，直接寫成純文字字面值，不能用 `Fn::If` 等內建函式），照片函式沒有 `IMAGE_HOSTS`、受管政策沒有 `packages/*` 的 S3 權限（`packages/*` 的權限只在打包服務的角色）、沒有任何資源用到 `s3:HeadObject` 或忽略 cfn-lint 規則、刪除政策分類、自呼叫權限、export 名稱、權限邊界條件、正式環境沒有公開入口（Function URL、principal 為 `*` 的呼叫權限）、兩個參數檔不含帳號 ID 與 `PhotoBucketName` | Backend CI 的模板檢查 job（`./shared`）與 Infra CI（`./...`） |
 | `infra/contract/platform` | **照片儲存模板**（`infra/platform/photo-storage.yaml`，檔案是 `photo_storage_test.go`）：只放 S3 資源（不放函式與 IAM）、bucket 的屬性（加密含禁止 SSE-C、擁有權、公開存取封鎖、生命週期、CORS、版本控制）、刪除政策分類與正式環境保留資料、沒有帳號識別值、輸出與 export 名稱（`<環境>-PhotoBucketName`）、參數檔（正式檔含 `naver-blog-download-jobs`，測試檔只有 `Environment`）、沒有公開入口。**API Gateway 模板**（`infra/platform/api-gateway.yaml`）：沒有 `EnableAiParser`／`AiParserEnabled`、AI 路由資源在兩個環境一律建立且 stage 依賴它、正式 CORS 只允許 GitHub Pages 的來源（`https://leoho0722.github.io`，不得是 `*`、不得帶路徑或結尾斜線），允許的方法與標頭（含 `idempotency-key`）不變、沒有 `OPTIONS` 路由、AI 路由的 `RouteSettings` 只在正式存在且 stage 其他節流不變、路由與整合都掛在同一份模板的 API、匯入的 export 名稱符合命名規則、刪除政策分類、正式環境沒有公開入口（`ANY` 路由、`$default` 路由、principal 為 `*` 的呼叫權限）、參數檔不含帳號 ID；另有兩個對照測試。`TestAPIGatewayImportsMatchExportedNames`：API Gateway 匯入的名稱，都必須是 photo-resources、photo-storage 或 AI 解析器三份模板其中一份 export 的，三個提供方 export 的名稱兩兩不重複，而且 `PythonFunctionArn` 確實被匯入（photo-storage 的 `PhotoBucketName` 不被 API Gateway 匯入，只參與名稱重複檢查）。`TestPhotoStorageExportMatchesBackendImports`：photo-storage 匯出的 bucket 名稱沒有條件，photo-resources 與 AI 解析器兩份模板都匯入它，而且它們匯入的每個名稱也都是 photo-storage 匯出的。各發版線的 CI 各自只檢查自己的模板，這兩個測試讀多份模板，才擋得住只改其中一邊的名稱 | Platform CI（`./platform`）與 Infra CI（`./...`）；對照測試也會在只改 photo-resources 或 AI 解析器的 PR 上跑到，因為 Infra CI 以 `./...` 執行 |
 | `infra/contract/aiparser` | AI 解析器模板：Go 角色只對單一 secret 授權、刪除政策分類、export 名稱、權限邊界、環境變數與固定值；兩個參數檔都只有 `Environment`、不含 `PhotoBucketName`；環境變數 `S3_BUCKET_NAME` 與角色的 S3 權限都以 `Fn::ImportValue` 匯入 `<環境>-PhotoBucketName`（模板沒有參數 `PhotoBucketName`），這個名稱由 `infra/platform/photo-storage.yaml` 匯出（為此只讀它的輸出與 bucket 名稱）、模板匯入的名稱只有它、正式函式設定只放 secret ARN 不放金鑰、參數檔不含帳號 ID | Backend Go CI（`./aiparser`）與 Infra CI（`./...`） |
 | `infra/contract/account` | 帳戶模板：信任條件（含沒有 OIDC provider 資源、provider ARN 由 `AWS::AccountId` 組成、只接受不可變格式的 `sub`）、權限範圍（含 `prod-photo-storage`、`test-photo-storage` 兩個 stack）、沒有 `DeleteStack`（含這兩個 stack）、`infra/*.yaml`、`infra/platform/*.yaml` 與 `infra/params/*.json` 都不含 12 位數帳號 ID 或含帳號 ID 的 ARN | Infra CI（`./...`） |
 | `infra/contract/workflows` | workflow 的結構：觸發條件、來源條件、權限分配、`needs`、environment、concurrency（Backend CD、Backend Go CD 與 Platform CD 的 group 依來源條件決定，不合格的 run 各自一組，三個 group 互不相同）、映像標籤格式、可重複使用的 workflow 的 `build` 與 `deploy` 都比對 `origin/main` 的版號、每次部署都傳入參數檔、測試 API ID 不出現在 `env:` 與步驟輸出、持有 OIDC 權限的 `deploy` job 的 `docker` 指令只能是 `load`、`image inspect`、`tag`、`push`；三個呼叫端傳入的輸入與 secret（區域由呼叫端以輸入傳入，三份必須相同；`AWS_ACCOUNT_ID` 在可重複使用的 workflow 是 `required: true`，三個呼叫端的 secret 剛好是它加四個 `LKAI_*`、值都是同名運算式，只有宣告 `environment: production` 的 job 引用它）；可重複使用的 workflow 的映像輸入選填（三個都填或都不填）、略過時的 warning 步驟、三份讀版號的 `read_version` 逐字相同；Backend Go CD 與 Platform CD 的略過（含 notice 的路徑）、Platform CD 沒有映像輸入、依序更新 `prod-photo-storage` 與 `prod-api-gateway`（實際執行更新步驟，確認 photo-storage 失敗時不會更新 API Gateway）、Deploy Test 依序更新四個測試 stack 並在摘要列出四個（受保護的參數只有 `AnthropicSecretArn` 與 `WebOrigin`）、Platform CI 的觸發路徑（`push` 與 `pull_request` 相同，含兩個 photo-storage 參數檔）與每個 Release Notes 路徑都有觸發、photo-storage 的模板與兩個參數檔不會觸發 Backend CI（模板與正式參數檔也不會觸發 Backend Go CI）、Infra CI 的 `cfn-lint` 涵蓋 photo-storage 模板、`prod-ai-parser` 的正式參數檔沒有 `AnthropicSecretArn`、Backend Go CI 的觸發路徑含 `infra/params/prod-ai-parser.json`、Python、Go 與平台三條發版線的 tag 前綴、版號檔、stack、Release Notes 路徑互不重疊（Python 與 Go 之間另外檢查 ECR repository）、三個 CI 的 `cfn-lint` 版本相同、`Dockerfile` 與 `linux/amd64` 建置方式相容 | Infra CI（`./...`） |
-| `apps/backend-go/infra_contract_test.go` | 只核對 Go 常數與模板字面值：AI 路由路徑（讀 `infra/platform/api-gateway.yaml`）、AI 路由沒有開關、模型名稱規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN`、兩份模板（Go 函式與 Python 函式）的 `IMAGE_HOSTS` 都等於 Go 的核准清單（三個主機，不看順序，值必須是字面值），而且函式的環境變數裡不能有其他以 `IMAGE_HOSTS` 結尾的名稱 | Backend Go CI |
+| `apps/backend-go/infra_contract_test.go` | 只核對 Go 常數與模板字面值：AI 路由路徑（讀 `infra/platform/api-gateway.yaml`）、AI 路由沒有開關、模型名稱規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN`、兩份模板（Go 函式與打包服務函式 `PackagerFunction`）的 `IMAGE_HOSTS` 都等於 Go 的核准清單（三個主機，不看順序，值必須是字面值），而且函式的環境變數裡不能有其他以 `IMAGE_HOSTS` 結尾的名稱 | Backend Go CI |
 
 **`shared` 與 `platform` 共用根套件 `infra/contract` 的輔助函式**（載入模板與參數檔、化簡屬性、取值輔助、公開入口偵測、帳號 ID 偵測），刪除政策分類表與檢查連 `aiparser` 也共用同一份，只在根套件維護；各子套件的 `helpers_test.go` 只留接 `testing.T` 的薄包裝與自己專用的輔助函式。根套件的檔案變動會觸發 Backend CI、Backend Go CI、Platform CI 與 Infra CI，所以共用程式的改動會被各條線自己執行的根套件與子套件測試一起檢查，不會有一邊修了、另一邊沒跟上卻沒人發現的情形。`aiparser` 其餘的輔助函式（含多處理 `Fn::ImportValue` 的 `Fn::Sub` 化簡）仍是自己的一份。
 
@@ -1155,7 +1156,7 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 | 回復的對象 | 最早可用的 tag | 原因 |
 | --- | --- | --- |
 | Python（`prod-photo-resources`），正式 stack 還沒有打包服務時 | `backend-v2.0.3` | `backend-v2.0.2` 與更早的模板仍定義 bucket，用它更新會嘗試建立已存在的 bucket 而失敗（推論，未實測）。`backend-v2.0.3` 的模板以參數 `PhotoBucketName` 取得名稱，它的正式參數檔在那個 tag 裡有 `PhotoBucketName: naver-blog-download-jobs`，可以直接用；`backend-v2.0.4` 起改回匯入 `<環境>-PhotoBucketName` |
-| Python（`prod-photo-resources`），正式 stack 含有打包服務之後 | 第一個含打包服務模板的 `backend-v*` tag（照計畫是 `backend-v2.1.1`），不早於上一列的 `backend-v2.0.3` | 打包服務的函式、角色與日誌群組是 `prod-photo-resources` 的資源，刪除政策是 `RetainExceptOnCreate`。把打包服務放進模板的 PR 不升後端版號，所以 `backend-v2.1.0` 與更早的 tag 的模板沒有打包服務；用它更新 `prod-photo-resources`，這三個資源會被移出 stack、卻留在 AWS 上，之後任何含打包服務的部署都會因為同名資源已存在而失敗（推論，未實測）。判斷方式見「緊急回復（Python）」 |
+| Python（`prod-photo-resources`），正式 stack 含有打包服務之後 | 第一個含打包服務模板的 `backend-v*` tag（即 `backend-v2.1.1`，已發布），不早於上一列的 `backend-v2.0.3` | 打包服務的函式、角色與日誌群組是 `prod-photo-resources` 的資源，刪除政策是 `RetainExceptOnCreate`。把打包服務放進模板的 PR 不升後端版號，所以 `backend-v2.1.0` 與更早的 tag 的模板沒有打包服務；用它更新 `prod-photo-resources`，這三個資源會被移出 stack、卻留在 AWS 上，之後任何含打包服務的部署都會因為同名資源已存在而失敗（推論，未實測）。判斷方式見「緊急回復（Python）」 |
 | Python（`prod-photo-resources`）用目前的模板搭配舊映像，打包服務拆分的第三個 PR（照片函式交出 `packages/*` 權限）部署之後 | 映像最早只能用 `backend-v2.1.1` 的（這一列限制的是映像，不是 tag 的模板） | 更早的映像由照片函式自己打包，但照片函式已經沒有 `packages/*` 權限，打包會失敗。第三個 PR 之前沒有這個限制 |
 | Go（`prod-ai-parser`） | `backend-go-v1.0.1`（第一個 Go 版本，每個 tag 都可用） | `backend-go-v1.0.1` 與 `backend-go-v1.0.3` 起的模板匯入 `<環境>-PhotoBucketName`，這個 export 現在由 `prod-photo-storage` 提供（`backend-go-v1.0.1` 的模板除了註解與目前的模板相同）；`backend-go-v1.0.2` 的模板以參數 `PhotoBucketName` 取得名稱，它的正式參數檔在那個 tag 裡有 `PhotoBucketName: naver-blog-download-jobs`，可以直接用 |
 | 平台的 `prod-api-gateway` | `platform-v1.0.0` | 每個平台 tag 都有 API Gateway 的模板與正式參數檔 |
@@ -1182,7 +1183,7 @@ bump 的起點是「目前已發布的版號」，也就是該發版線最新的
 
 **最早可用的 tag 是 `backend-v2.0.3`**（見「回復的下限」）：`backend-v2.0.2` 與更早的 `photo-resources` 模板仍定義 bucket，用它更新 `prod-photo-resources` 會嘗試建立已存在的 `naver-blog-download-jobs` 而失敗並回滾（推論，未實測）。`backend-v2.0.3` 的模板以參數 `PhotoBucketName` 取得 bucket 名稱，它的正式參數檔在那個 tag 裡就有 `PhotoBucketName: naver-blog-download-jobs`，下面的指令用 `git archive` 取出整個 tag 的 `infra`，會一併取得，可以直接用；`backend-v2.0.4` 起改回匯入 `<環境>-PhotoBucketName`，參數檔沒有這個參數。需要退回更早的程式時，改用**目前的模板搭配舊映像的 digest**（見本節最後的「限制」）。
 
-**正式 stack 一旦含有打包服務，最早可用的 tag 改成第一個含打包服務模板的 `backend-v*` tag（照計畫是 `backend-v2.1.1`）**：把打包服務放進模板的 PR 不升後端版號，所以 `backend-v2.1.0` 與更早的 tag 的模板沒有打包服務。用它們更新 `prod-photo-resources`，打包服務的函式、角色與日誌群組會被移出 stack，但因為刪除政策是 `RetainExceptOnCreate` 而留在 AWS 上；之後任何含打包服務的部署都會因為同名資源已存在而失敗（推論，未實測）。判斷正式 stack 是否已含打包服務（有輸出就是已含，沒有輸出就仍適用上面的 `backend-v2.0.3`）：
+**正式 stack 一旦含有打包服務，最早可用的 tag 改成第一個含打包服務模板的 `backend-v*` tag（即 `backend-v2.1.1`，已發布）**：把打包服務放進模板的 PR 不升後端版號，所以 `backend-v2.1.0` 與更早的 tag 的模板沒有打包服務。用它們更新 `prod-photo-resources`，打包服務的函式、角色與日誌群組會被移出 stack，但因為刪除政策是 `RetainExceptOnCreate` 而留在 AWS 上；之後任何含打包服務的部署都會因為同名資源已存在而失敗（推論，未實測）。判斷正式 stack 是否已含打包服務（有輸出就是已含，沒有輸出就仍適用上面的 `backend-v2.0.3`）：
 
 ```bash
 aws cloudformation describe-stack-resources --stack-name prod-photo-resources \
@@ -1400,7 +1401,7 @@ API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都�
 
 立即止血只是暫時的。AI 路由沒有開關（見「模板與 stack 一覽」），要長期關閉 AI 解析就得改模板：
 
-1. 修改 `infra/platform/api-gateway.yaml`：移除 AI 路由、整合與呼叫權限（`AiAgentRoute`、`AiAgentIntegration`、`AiAgentInvokePermission`），以及 stage 的 `DependsOn` 與 `RouteSettings` 裡對它的引用。不要移除 Python 函式的 `IMAGE_HOSTS`（`infra/photo-resources.yaml`）：所有打包（含一般任務）都要用這份核准圖片主機清單，移除會讓每一次打包都失敗。
+1. 修改 `infra/platform/api-gateway.yaml`：移除 AI 路由、整合與呼叫權限（`AiAgentRoute`、`AiAgentIntegration`、`AiAgentInvokePermission`），以及 stage 的 `DependsOn` 與 `RouteSettings` 裡對它的引用。不要移除打包服務函式（`PackagerFunction`）的 `IMAGE_HOSTS`（`infra/photo-resources.yaml`）：所有打包（含一般任務）都要用這份核准圖片主機清單，移除會讓每一次打包都失敗。
 2. **同一個 PR 也要更新要求 AI 路由存在的一致性檢查**：把預期改成「兩個環境都沒有這個入口」，不是刪掉或略過檢查；否則 Platform CI 會失敗，Platform CD 也不會部署。要改的測試（它們都會要求 AI 路由或它的資源存在）：
    - `infra/contract/platform/api_gateway_test.go`：`TestAPIGatewayAiResourcesExistInBothEnvironments`、`TestAPIGatewayThrottlesOnlyTheAiRoute`、`TestAPIGatewayProductionCorsAnswersAiPreflight`、`TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes`。`TestAPIGatewayProductionCorsCoversPythonRoutes` 會確認 Python 與 AI 兩條路由都建立在正式環境：只把 AI 路由從它檢查的路由清單拿掉，Python 路由與 CORS 設定的檢查要保留。另外，預期路由列在 `apiGatewayCases` 與 `apiRoutes` 的測試（`TestAPIGatewayResourceSet`、`TestAPIGatewayRoutesIntegrationsAndPermissions`、`TestAPIGatewayImportsFollowNamingRule`、`TestAPIGatewayAttachesOnlyToOwnApi`、`TestAPIGatewayRouteRemovedWithItsDefinition`）也要把 AI 路由從這兩份清單拿掉。
    - `apps/backend-go/infra_contract_test.go`：`TestInfraAIRouteMatchesGoHandler`、`TestInfraAIInvokePermissionMatchesAgentPhotoPath`、`TestInfraAIResourcesHaveNoSwitch`。

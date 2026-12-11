@@ -16,7 +16,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 ### 路由層
 
-- `src/app.py` — 照片函式（原函式）的入口 `lambda_handler`：含 `_async_worker` 的事件以 `workers.dispatch(event, WORKER_TYPES)` 交給 worker，其餘依 API Gateway v2 的 `rawPath` 與 method 交給路由器。`WORKER_TYPES` 是這個入口負責的 worker 類型集合，目前是 `{"photos", "package"}`（`package` 只為了處理打包服務拆分前已排入佇列的事件，第三個 PR 會移除，見下方「部署」）。明確匯入 `extraction.naver` 與 `packager.worker`，觸發它們的 worker 註冊；漏掉匯入，或類型不在 `WORKER_TYPES` 裡，背景事件都會被靜默略過
+- `src/app.py` — 照片函式（原函式）的入口 `lambda_handler`：含 `_async_worker` 的事件以 `workers.dispatch(event, WORKER_TYPES)` 交給 worker，其餘依 API Gateway v2 的 `rawPath` 與 method 交給路由器。`WORKER_TYPES` 是這個入口負責的 worker 類型集合，目前是 `{"photos"}`。明確匯入 `extraction.naver`，觸發擷取 worker 的註冊；漏掉匯入，或類型不在 `WORKER_TYPES` 裡，背景事件都會被靜默略過。不匯入 `packager.worker`：打包 worker 只在打包服務函式執行，照片函式收到 `_worker_type` 是 `package` 的 worker 事件時直接忽略（不寫 S3、不呼叫函式、不拋錯），不論同一個行程裡有沒有別的 worker 模組註冊了它
 - `src/packager_app.py` — 打包服務函式的入口 `lambda_handler`：與照片函式同一個映像，由模板的 `ImageConfig.Command: ["packager_app.lambda_handler"]` 換入口（Dockerfile 的 `ENTRYPOINT` 與 `CMD` 不變）。含 `_async_worker` 的事件以 `workers.dispatch(event, {"package"})` 交給 worker，只執行 `package`，其他類型（包括沒帶 `_worker_type`、被當成 `photos` 的事件）一律忽略；其餘事件交給 `packager.api.handle_request`（內部 API，見下方「打包服務」）。只匯入打包需要的模組，不匯入 `extraction` 與 Playwright，由邊界測試看守（見「模組依賴方向」）
 - `src/router.py` — 輕量級路由器（`@route` 裝飾器、`dispatch()`、`extract_route_info()`）
 - `src/routes/` — 路由模組套件，只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
@@ -32,7 +32,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
   - `invoke_sync(function_name, payload)`：以 `InvocationType: RequestResponse` 同步呼叫另一支 Lambda 函式，回傳它的 JSON 物件（`dict`）。只呼叫一次、不重試（被呼叫的操作可能不能重複執行，例如每次都會建立新的打包文件）：Lambda client 以 `botocore.config.Config(retries={"total_max_attempts": 1}, connect_timeout=5, read_timeout=25)` 建立，關閉 SDK 自己的重試；讀取逾時刻意短於 API Gateway 的 30 秒整合逾時，呼叫端才不會在使用者已收到錯誤後還在等。每次呼叫才建立 client（與 `invoke_async` 相同）
   - `ServiceThrottledError`：被呼叫的函式被 Lambda 節流（`client.exceptions.TooManyRequestsException`），這次呼叫沒有執行
   - `ServiceInvocationError`：被呼叫的函式執行失敗（回應帶 `FunctionError`），或回傳的內容不是 JSON 物件。這兩個例外各自獨立、互不繼承，呼叫端可以只攔節流；節流以外的 boto3 錯誤（包括讀取逾時）不攔截
-- 目前註冊的 worker：`photos`（`extraction/naver.py`）、`package`（`packager/worker.py`）；各入口負責的類型：照片函式 `{"photos", "package"}`、打包服務函式 `{"package"}`
+- 目前註冊的 worker：`photos`（`extraction/naver.py`）、`package`（`packager/worker.py`）；各入口負責的類型：照片函式 `{"photos"}`（只匯入 `extraction.naver`）、打包服務函式 `{"package"}`（只匯入 `packager.worker`）
 
 ### 任務服務 `jobs/`
 
@@ -70,7 +70,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 - `src/packager/selection.py` — `indices` 格式驗證、快取鍵（SHA-256 前 16 字元）、依索引選出網址與相簿位置
 - `src/packager/filenames.py` — ZIP 內檔名：所有任務共用一套規則（`unique_zip_filenames`），無法使用原始檔名時以相簿位置命名為 `photo_<位置>.jpg`
-- `src/packager/fetcher.py` — 核准圖片主機清單（環境變數 `IMAGE_HOSTS`，上限為三個主機：`postfiles.pstatic.net`、`mblogthumb-phinf.pstatic.net`、`blogfiles.pstatic.net`）、網址與逐跳轉址驗證（所有任務）、被擋主機的 JSON 紀錄、併發下載
+- `src/packager/fetcher.py` — 核准圖片主機清單（環境變數 `IMAGE_HOSTS`，只設定在打包服務函式，照片函式沒有；上限為三個主機：`postfiles.pstatic.net`、`mblogthumb-phinf.pstatic.net`、`blogfiles.pstatic.net`）、網址與逐跳轉址驗證（所有任務）、被擋主機的 JSON 紀錄、併發下載
 - `src/packager/archive.py` — 把下載好的圖片寫成 ZIP，回傳檔案大小
 - `src/packager/repository.py` — 打包文件、快取索引、ZIP 上傳與存在檢查、預先簽名下載連結、打包 log
 - `src/packager/service.py` — 快取能否重用、建立並派送打包、查詢打包狀態、不能打包時的拒絕訊息（`rejection_message`，依任務種類與狀態共四種）
@@ -100,6 +100,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - 只有 `jobs/repository.py` 與 `packager/repository.py` 可以匯入 `storage`
 - 只有 `workers.py` 與 `storage/s3.py` 可以匯入 `boto3`；`botocore` 只有 `storage/s3.py` 可以匯入，`workers.py` 是唯一例外，且只能匯入 `botocore.config`（用 `Config` 關閉同步呼叫的 SDK 重試，不能匯入 `botocore.exceptions` 等其他模組）；只有 `storage/s3.py` 可以呼叫 `boto3.client("s3")`
 - 打包服務入口不載入擷取程式：從 `src/packager_app.py` 出發的匯入鏈（含寫在函式裡的匯入，以及匯入子模組時一併載入的上層套件）不能包含 `extraction` 或 `playwright`。換入口的好處建立在打包服務不載入 Playwright 上，違反時測試會列出完整的匯入鏈與每一步的檔案與行號
+- 照片函式入口不載入打包 worker 與打包規則：從 `src/app.py` 出發的匯入鏈（展開方式同上）不能包含 `packager.worker` 與 `packager.service`。打包只經 `packager.client` 同步呼叫打包服務，照片函式一載入它們，就會又註冊打包 worker、又能自己建立打包；違反時同樣列出完整的匯入鏈與每一步的檔案與行號
 - 程式裡以 `jobs/`、`packages/` 開頭的字串常數（不含 docstring 與註解）只能出現在 `src/storage/keys.py`，存放位置只定義一次
 - `src` 底下的 job_store 資料夾已經移除，裡面不能再有任何 `.py` 檔
 - 這些規則由 `tests/test_architecture_boundaries.py` 看守（用 `ast` 解析原始碼，不需要 AWS 設定），違反時會列出違規的檔案與行號
@@ -129,8 +130,8 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - 函式的記憶體、逾時、環境變數與 IAM 權限以 `infra/photo-resources.yaml` 為唯一來源；不要在主控台或用 AWS CLI 手動修改，下次部署會被蓋回。要改就改模板。
 - **打包服務函式與三個 PR 的部署順序**：同一份模板還定義打包服務函式 `<stack 名稱>-python-packager`（與照片函式同一個映像，以 `ImageConfig.Command` 換入口，2048 MB、120 秒、`/tmp` 512 MB，有自己的角色與日誌群組 `/aws/lambda/<stack 名稱>-python-packager`，並匯出 `<環境>-PackagerFunctionArn`）。照片函式靠環境變數 `PACKAGER_FUNCTION_NAME`（值是打包服務函式的名稱，由模板以 `!Ref` 提供）找到它，並有呼叫它的權限；沒設定時 `packager/client.py` 拋出 `RuntimeError`。拆分分成三個 PR 依序上線：
   1. 第一個（已完成，不升後端版號）：帳戶基礎模板放行 `prod-photo-resources-*`，photo-resources 模板加入打包服務函式、角色與日誌群組，照片函式多了 `PACKAGER_FUNCTION_NAME` 與呼叫權限。
-  2. 第二個（後端 2.1.1）：照片函式的 `package` 與 `package_status` 改成同步呼叫打包服務；照片函式仍保留 `packages/*` 權限、`IMAGE_HOSTS` 與打包 worker 的註冊（`WORKER_TYPES` 含 `package`），用來處理部署當下已排入佇列、送到照片函式的打包 worker 事件。
-  3. 第三個（後端 2.1.2）：照片函式交出 `packages/*` 權限與 `IMAGE_HOSTS`，`app.py` 不再匯入 `packager.worker`，`WORKER_TYPES` 只剩 `{"photos"}`。**要距第二個 PR 的正式部署至少 6 小時才能合併**：模板沒有設定 `EventInvokeConfig`，Lambda 預設把非同步事件保留最長 6 小時，部署前已排給照片函式的打包 worker 事件要先處理完，否則收權限後這些打包會一直停在 `processing`。
+  2. 第二個（已完成，後端 2.1.1，2026-12-11 正式部署）：照片函式的 `package` 與 `package_status` 改成同步呼叫打包服務；當時照片函式仍保留 `packages/*` 權限、`IMAGE_HOSTS` 與打包 worker 的註冊（`WORKER_TYPES` 含 `package`），用來處理部署當下已排入佇列、送到照片函式的打包 worker 事件。
+  3. 第三個（後端 2.1.2）：照片函式交出打包相關的東西。受管政策不再有 `packages/*` 的 S3 權限（測試環境也不再有放棄分段上傳的權限），照片函式也沒有 `IMAGE_HOSTS`（只剩打包服務函式有）；`app.py` 不再匯入 `packager.worker`，`WORKER_TYPES` 只剩 `{"photos"}`，收到 `package` 的 worker 事件直接忽略；邊界測試看守照片函式的匯入鏈不含 `packager.worker` 與 `packager.service`。**要距第二個 PR 的正式部署至少 6 小時才能合併**：模板沒有設定 `EventInvokeConfig`，Lambda 預設把非同步事件保留最長 6 小時，部署前已排給照片函式的打包 worker 事件要先處理完，否則收權限後這些打包會一直停在 `processing`。
 
   各步驟的測試、預覽變更清單與回復順序（要先 revert 第三個 PR，再 revert 第二個）見 `infra/README.md` 的「打包服務拆分的部署順序」。
 - 後端程式、photo-resources 模板（`infra/photo-resources.yaml`）或它的正式參數檔（`infra/params/prod-photo-resources.json`）有變動，都要 bump `pyproject.toml` 的 `project.version`，否則 Backend CD 只會略過並以 notice 列出尚未部署的變更，不會部署。API Gateway 的模板（`infra/platform/api-gateway.yaml`）或它的正式參數檔（`infra/params/prod-api-gateway.json`）有變動，要 bump `infra/platform/VERSION`，由 Platform CD 部署，不必 bump 後端版號。兩條 CD 只套用正式參數檔：只改測試參數檔（`infra/params/test-*.json`）時，合併到 `main` 後以 Deploy Test 套用到測試環境（Deploy Test 的模板與參數檔一律取自 `main`），不必 bump 正式版號。改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），它會一併更新 `uv.lock` 裡記錄的專案版號；手動改了 `pyproject.toml` 的版號就要接著執行 `uv lock`，否則 CI 的 `uv sync --locked` 會失敗（`tests/test_build_config_versions.py` 也會檢查兩邊的版號是否相同）。
@@ -142,22 +143,22 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - `tests/flow_fakes.py` — 流程測試的替身（記憶體 S3、Lambda、擷取與圖片下載），不匯入後端任何模組。Lambda 替身 `FakeLambda` 支援兩種呼叫：
   - 非同步呼叫（`Event`）只記進 `invocations`（也就是 worker 派送），不會執行任何東西
   - 同步呼叫（`RequestResponse`）依 `FunctionName` 執行 `register` 登記的處理函式，並記進另一份 `sync_invocations`，所以既有測試對 `invocations` 的斷言仍然只代表「派送了幾個 worker」。照正式環境跨過 Lambda 邊界的樣子模擬：事件與回傳值都經過 JSON 序列化再解析（處理函式回傳 dataclass 這類不能轉成 JSON 的值，測試會失敗）；處理函式拋出例外時不讓例外穿出 `invoke()`，改回 `FunctionError: "Unhandled"`；`throttle_next_call()` 安排下一次呼叫被節流（拋出替身自己的 `exceptions.TooManyRequestsException`），`respond_to_next_call_with(content)` 安排下一次呼叫回傳指定內容（例如不是 JSON 物件）
-- `tests/flow_wiring.py` — 流程測試的接線處：匯入後端前先把 `IMAGE_HOSTS` 設為正式模板的三個主機，並把環境變數 `PACKAGER_FUNCTION_NAME` 設成打包服務替身的函式名稱（常數 `PACKAGER_FUNCTION_NAME` 與 `PACKAGER_FUNCTION_ARN`）；把替身接到後端模組的 mock 都集中在這裡；共用任務案例的路徑 `SHARED_JOB_CASES_PATH` 指向 repo 根目錄的 `contracts/job/cases.json`。`test_routes.py` 與 `test_ai_image_download.py` 會直接匯入後端模組，搬移時要一併更新它們的 import。兩個入口的分派方式：
+- `tests/flow_wiring.py` — 流程測試的接線處：匯入後端前先把 `IMAGE_HOSTS` 設為正式模板給打包服務函式的三個主機，並把環境變數 `PACKAGER_FUNCTION_NAME` 設成打包服務替身的函式名稱（常數 `PACKAGER_FUNCTION_NAME` 與 `PACKAGER_FUNCTION_ARN`）；把替身接到後端模組的 mock 都集中在這裡；共用任務案例的路徑 `SHARED_JOB_CASES_PATH` 指向 repo 根目錄的 `contracts/job/cases.json`。`test_routes.py` 與 `test_ai_image_download.py` 會直接匯入後端模組，搬移時要一併更新它們的 import。兩個入口的分派方式：
   - `Entry` 列出兩個入口（`PHOTO` 是 `app.lambda_handler`，`PACKAGER` 是 `packager_app.lambda_handler`），`packager_context()` 是打包服務自己的 Lambda context（函式名稱與 `invoked_function_arn` 都和原函式不同）
   - Lambda 替身登記了打包服務的處理函式，所以原函式以 `PACKAGER_FUNCTION_NAME` 同步呼叫時，會真的執行打包服務的入口
   - `Backend.run_dispatched_workers` 依 `Event` 呼叫的函式 ARN，把事件交給原函式或打包服務的入口
   - `Backend.handle_event` 照正式環境的流向分派：`_worker_type` 是 `package` 的 worker 事件交給打包服務入口，其他事件交給原函式入口；`Backend.handle_event_at(entry, event)` 指定入口，給「入口忽略不負責的 worker 事件」這類測試使用
-- `tests/test_architecture_boundaries.py` — 模組邊界看守（S3 出口、botocore 匯入、存放位置、匯入方向、打包服務入口的匯入鏈不含擷取與 Playwright）
+- `tests/test_architecture_boundaries.py` — 模組邊界看守（S3 出口、botocore 匯入、存放位置、匯入方向、打包服務入口的匯入鏈不含擷取與 Playwright、照片函式入口的匯入鏈不含 `packager.worker` 與 `packager.service`）
 - `tests/test_workers.py` — `workers.dispatch` 的類型集合與 `workers.invoke_sync` 的成功、節流、失敗與 client 設定
 - `tests/test_packager_service.py` — 打包服務入口與內部 API：兩個操作的成功結果、各錯誤代號、`bad_request` 不碰 S3、入口忽略不負責的 worker 事件
-- `tests/test_package_forwarding.py` — 照片函式轉呼叫打包服務：回應對應、識別碼檢查、節流回 503、呼叫失敗只呼叫一次就結束、照片函式沒有 `Event` 呼叫
+- `tests/test_package_forwarding.py` — 照片函式轉呼叫打包服務：回應對應、識別碼檢查、節流回 503、呼叫失敗只呼叫一次就結束、照片函式沒有 `Event` 呼叫、照片函式收到 `package` 等不負責的 worker 事件時忽略（不寫 S3、不呼叫函式）
 - `tests/test_flow_fakes_lambda.py` — 流程測試替身本身的行為：Lambda 替身的同步呼叫、替身接到後端的真實流向、`flow_wiring` 的入口分派
 
 ## 路由架構
 
 ### 路由分派流程（`src/app.py:lambda_handler`）
 
-1. **非同步 worker**：event 含 `_async_worker` 標記 → 交給 `workers.dispatch(event, WORKER_TYPES)`，依 `_worker_type` 執行註冊的 worker，但只執行 `WORKER_TYPES` 裡的類型（沒帶時當成 `photos`，不在 `WORKER_TYPES` 裡或不認得的類型忽略）。打包服務函式的入口 `packager_app.lambda_handler` 流程不同：worker 事件只執行 `package`，其餘事件交給 `packager.api.handle_request`，不走路由
+1. **非同步 worker**：event 含 `_async_worker` 標記 → 交給 `workers.dispatch(event, WORKER_TYPES)`，依 `_worker_type` 執行註冊的 worker，但只執行 `WORKER_TYPES` 裡的類型（目前只有 `photos`；沒帶時當成 `photos`，不在 `WORKER_TYPES` 裡或不認得的類型忽略，包括 `package`）。打包服務函式的入口 `packager_app.lambda_handler` 流程不同：worker 事件只執行 `package`，其餘事件交給 `packager.api.handle_request`，不走路由
 2. **Path-based routing**：從 API Gateway v2 event 的 `rawPath`（自動移除 stage 前綴）+ `method` 查找 `@route` 註冊的 handler
 3. 無匹配路由 → 回傳 404
 
@@ -198,7 +199,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
    - 任務未完成：worker 讀到未完成的任務時，以和入口相同的訊息（`rejection_message`）把打包標成 `failed`，不下載任何圖片
    - 圖片主機檢查（所有任務，一般與 AI 任務一視同仁）：只向 `IMAGE_HOSTS` 核准主機的 HTTPS 網址發請求，不帶帳密、不帶連接埠；轉址逐跳檢查，最多 4 次（`IMAGE_MAX_REDIRECTS`）。被擋的照片算下載失敗，部分失敗照常完成
    - `IMAGE_HOSTS` 缺少或不合法（空白、重複，或含三個核准主機以外的主機）：打包標成 `failed`，不發出任何下載請求
-   - 被擋時以 `helper.log_event` 印出一行 JSON：`{"event": "image_host_blocked", "package_id", "job_id", "parser": "ai"|"regular", "stage": "url"|"redirect", "scheme", "host"}`，不受 `DEBUG_MODE` 影響，同一筆也寫進打包 log（多一個 `timestamp`）；可用 CloudWatch Logs Insights 以 `event = "image_host_blocked"` 篩選。**這筆紀錄寫在打包服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組**，查詢時要選打包服務的日誌群組（部署當下已排給照片函式的打包 worker 事件，在處理完之前仍會寫在照片函式的日誌群組）
+   - 被擋時以 `helper.log_event` 印出一行 JSON：`{"event": "image_host_blocked", "package_id", "job_id", "parser": "ai"|"regular", "stage": "url"|"redirect", "scheme", "host"}`，不受 `DEBUG_MODE` 影響，同一筆也寫進打包 log（多一個 `timestamp`）；可用 CloudWatch Logs Insights 以 `event = "image_host_blocked"` 篩選。**這筆紀錄寫在打包服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組**，查詢時要選打包服務的日誌群組
    - 部落客嵌入的外部網站圖片（例如 `www.revu.net` 的業配聲明圖）依設計被擋，不會出現在 ZIP
 3. **輪詢**（`action: "package_status"`）：照片函式先檢查 `package_id`（缺少、空字串或不是字串回 400），再經 `packager.client.get_package` 呼叫打包服務；打包服務以 `package_id` 查詢打包文件（`packager.service.get_status`）→ 照片函式回傳打包狀態，completed 時附上新產生的 pre-signed URL（有效期 1 小時）；打包不存在回 404，打包服務被節流回 503（Web 對唯讀請求遇到 503 會自動重試），failed 回 500 並附上 `error`
 

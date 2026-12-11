@@ -7,9 +7,11 @@ Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、
 #   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
 # 記憶體、逾時與圖片主機清單等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Backend CD 部署。
 # Go AI 解析器的資源不放在這份模板 (見 infra/ai-parser.yaml)，這裡只放兩支 Python 函式與它們的角色、政策與日誌群組：
-#   - 原本的照片函式 (PythonFunction)：處理 POST /api/photos，角色權限來自兩個受管政策。
+#   - 原本的照片函式 (PythonFunction)：處理 POST /api/photos，角色權限來自兩個受管政策；
+#     它只讀寫任務暫存檔 (jobs/*)，沒有任何 packages/* 的權限，也沒有圖片主機清單 IMAGE_HOSTS，打包一律交給打包服務函式。
 #   - 打包服務函式 (PackagerFunction)：負責打包下載的 ZIP，與照片函式使用同一個映像，只是以 ImageConfig 換成打包服務自己的入口；
-#     它有自己的角色 (只用內嵌政策)、日誌群組與 /tmp，名稱都由 stack 名稱衍生 (以 ${AWS::StackName}- 開頭，正式執行角色才放行建立)。
+#     它有自己的角色 (只用內嵌政策)、日誌群組與 /tmp，名稱都由 stack 名稱衍生 (以 ${AWS::StackName}- 開頭，正式執行角色才放行建立)；
+#     packages/* 的讀寫權限與圖片主機清單 IMAGE_HOSTS 只有它有。
 # 共用的 S3 儲存桶在 infra/platform/photo-storage.yaml (由平台發版線管理)，這份模板只使用它的名稱：
 # 儲存桶名稱以 Fn::ImportValue 匯入 photo-storage stack 匯出的 <環境>-PhotoBucketName，不自己重新推導，所以同一環境的 photo-storage stack 必須先存在。
 
@@ -101,10 +103,10 @@ Conditions:
   UsePermissionsBoundary: !Equals [!Ref Environment, test]
   # 正式環境的日誌政策含整個區域的 logs:CreateLogGroup (Lambda 主控台產生的內容)；測試環境的日誌群組由模板建立，不需要。
   AllowLogGroupCreation: !Equals [!Ref Environment, prod]
-  # 測試環境清除中斷的分段上傳 (s3:AbortMultipartUpload 權限)；正式環境沒有。
+  # 測試環境清除中斷的分段上傳 (s3:AbortMultipartUpload 權限，只有打包服務角色需要，照片函式沒有 packages/* 的權限)；正式環境沒有。
   # 儲存桶的生命週期規則在 photo-storage 模板，那裡有一個同名條件，兩份模板各自推得一次。
   CleanUpIncompleteUploads: !Equals [!Ref Environment, test]
-  # 測試環境允許對整個儲存桶做 s3:ListBucket (確認物件是否存在)；正式環境沒有任何 s3:ListBucket 權限。
+  # 測試環境允許對整個儲存桶做 s3:ListBucket (確認物件是否存在，照片函式與打包服務角色都有)；正式環境沒有任何 s3:ListBucket 權限。
   AllowBucketObjectCheck: !Equals [!Ref Environment, test]
 
   # --- 由參數推得 ---
@@ -171,18 +173,11 @@ Resources:
                 - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-python-photo-parser:*"
 
   # 存取 S3、自呼叫與呼叫打包服務的受管政策 (正式環境是 naver-blog-downloader-async-policy)。
+  # 照片函式的 S3 權限只有任務暫存檔 (jobs/*) 加上測試環境的儲存桶列舉；packages/* 的任何權限都由打包服務的角色負責，這份政策不給。
   PythonPolicy:
     Type: AWS::IAM::ManagedPolicy
     DeletionPolicy: RetainExceptOnCreate
     UpdateReplacePolicy: Retain
-    Metadata:
-      # cfn-lint 的 W3037 (檢查 IAM 動作名稱) 會把 s3:HeadObject 當成不存在的動作而警告；
-      # 這個動作是正式政策現況，如實重現。Metadata 只能放在資源層級，所以這個資源的 W3037 都會被略過，
-      # 動作清單另由 infra/contract/shared 的一致性測試逐項比對。
-      cfn-lint:
-        config:
-          ignore_checks:
-            - W3037
     Properties:
       ManagedPolicyName: !If
         - HasPythonPolicyName
@@ -194,7 +189,7 @@ Resources:
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
-          # 以下四個 S3 權限的儲存桶名稱，都來自 photo-storage stack 的 export；
+          # 以下兩個 S3 權限的儲存桶名稱，都來自 photo-storage stack 的 export；
           # Fn::Sub 不能直接放 Fn::ImportValue，要放在變數對照裡。
           # 一般與 AI 任務的暫存檔。
           - Sid: S3JobStorage
@@ -206,28 +201,6 @@ Resources:
               - "arn:${AWS::Partition}:s3:::${BucketName}/jobs/*"
               - BucketName:
                   Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-          # 打包下載的 ZIP。
-          - Sid: S3PackageStorage
-            Effect: Allow
-            Action:
-              - s3:PutObject
-              - s3:GetObject
-              - s3:HeadObject
-            Resource: !Sub
-              - "arn:${AWS::Partition}:s3:::${BucketName}/packages/*"
-              - BucketName:
-                  Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-          # 測試環境：中斷的分段上傳要能清除。
-          - !If
-            - CleanUpIncompleteUploads
-            - Sid: S3PackageUploadAbort
-              Effect: Allow
-              Action: s3:AbortMultipartUpload
-              Resource: !Sub
-                - "arn:${AWS::Partition}:s3:::${BucketName}/packages/*"
-                - BucketName:
-                    Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-            - !Ref AWS::NoValue
           # 測試環境：確認物件是否存在需要對整個儲存桶的列舉權限。
           - !If
             - AllowBucketObjectCheck
@@ -310,15 +283,14 @@ Resources:
       Description: !FindInMap [EnvironmentSettings, !Ref Environment, FunctionDescription]
       Environment:
         Variables:
-          # 任務暫存檔與打包 ZIP 所在的儲存桶，名稱由 photo-storage stack 匯出，與 Go 函式使用同一個。
+          # 任務暫存檔所在的儲存桶，名稱由 photo-storage stack 匯出，與 Go 函式使用同一個。
+          # 照片函式只讀寫這個儲存桶的任務暫存檔 (jobs/*)；打包 ZIP (packages/*) 由打包服務函式處理，照片函式沒有權限。
           S3_BUCKET_NAME:
             Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
           DEBUG_MODE: !If
             - HasDebugMode
             - !FindInMap [EnvironmentSettings, !Ref Environment, DebugMode]
             - !Ref AWS::NoValue
-          # 逗號分隔的核准圖片主機清單，共三個主機，與 Go 程式的核准清單 approvedImageHosts 相同；兩個環境一律設定，沒有開關。
-          IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net
           # 打包服務函式的名稱：照片函式以同步方式呼叫它 (RequestResponse)，把打包的請求交給它處理。
           # 用 Ref 取得名稱 (Lambda 函式的 Ref 就是函式名稱)；呼叫權限在上面的 PythonPolicy (Sid 是 LambdaPackagerInvoke)。
           PACKAGER_FUNCTION_NAME: !Ref PackagerFunction
@@ -399,7 +371,7 @@ Resources:
                   - "arn:${AWS::Partition}:s3:::${BucketName}/packages/*"
                   - BucketName:
                       Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-              # 測試環境：中斷的分段上傳要能清除 (條件與照片函式的政策相同)。
+              # 測試環境：中斷的分段上傳要能清除 (條件 CleanUpIncompleteUploads 只在測試環境成立，與儲存桶清除中斷上傳的設定對應)。
               - !If
                 - CleanUpIncompleteUploads
                 - Sid: S3PackageUploadAbort
@@ -459,7 +431,8 @@ Resources:
             - HasDebugMode
             - !FindInMap [EnvironmentSettings, !Ref Environment, DebugMode]
             - !Ref AWS::NoValue
-          # 逗號分隔的核准圖片主機清單，共三個主機，與照片函式和 Go 程式的核准清單相同；兩個環境一律設定，沒有開關。
+          # 逗號分隔的核准圖片主機清單，共三個主機，與 Go 程式的核准清單 approvedImageHosts 相同；兩個環境一律設定，沒有開關。
+          # 只有打包服務函式有這個變數 (下載圖片壓成 ZIP 的是它)，照片函式沒有。
           IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net
       EphemeralStorage:
         Size: 512

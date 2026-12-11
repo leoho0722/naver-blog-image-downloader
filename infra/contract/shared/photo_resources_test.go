@@ -77,10 +77,8 @@ const (
 	// logGroupArnPrefix 是日誌群組 ARN 在群組名稱之前的部分，帳號、區域與分區都用佔位符。
 	logGroupArnPrefix = "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:"
 	// approvedImageHosts 是核准的圖片主機清單 (三個主機，含 blogfiles.pstatic.net)，
-	// 兩個環境的 Python 函式都以環境變數 IMAGE_HOSTS 取得 (沒有開關)，與 Go 程式的核准清單一致。
+	// 只有打包服務函式以環境變數 IMAGE_HOSTS 取得 (兩個環境一律設定、沒有開關；照片函式沒有這個變數)，與 Go 程式的核准清單一致。
 	approvedImageHosts = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net"
-	// headObjectLintRule 是 cfn-lint 檢查 IAM 動作名稱的規則編號，s3:HeadObject 會觸發它。
-	headObjectLintRule = "W3037"
 )
 
 const (
@@ -223,7 +221,7 @@ func TestPhotoResourcesResourceSet(t *testing.T) {
 
 // TestPhotoResourcesParametersDeclared 確認模板的關鍵參數：Environment 只接受 test 與 prod、映像參數沒有預設值
 // (每次部署都要明確傳入)；
-// 而且沒有 AI 解析器的開關參數 EnableAiParser (IMAGE_HOSTS 兩個環境一律設定，見 TestSharedFilesHaveNoAiParserSwitch)，
+// 而且沒有 AI 解析器的開關參數 EnableAiParser (打包服務函式的 IMAGE_HOSTS 兩個環境一律設定，見 TestSharedFilesHaveNoAiParserSwitch)，
 // 也沒有網頁來源參數 WebOrigin (儲存桶已搬到 photo-storage 模板，CORS 由那份模板設定)，
 // 更沒有儲存桶名稱參數 PhotoBucketName (儲存桶名稱由模板匯入，見 TestPhotoResourcesBucketNameComesFromImport)。
 func TestPhotoResourcesParametersDeclared(t *testing.T) {
@@ -239,7 +237,7 @@ func TestPhotoResourcesParametersDeclared(t *testing.T) {
 	}
 
 	if _, declared := tpl.Parameters["EnableAiParser"]; declared {
-		t.Error("模板不應該宣告參數 EnableAiParser：AI 解析器沒有開關，Python 函式在兩個環境一律取得 IMAGE_HOSTS")
+		t.Error("模板不應該宣告參數 EnableAiParser：AI 解析器沒有開關，打包服務函式在兩個環境一律取得 IMAGE_HOSTS")
 	}
 
 	image, declared := tpl.Parameters["PythonImageUri"]
@@ -450,42 +448,24 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Release a new backend version / Function settings come from the template
 //
-// TestPhotoResourcesFunctionEnvironmentVariables 確認 Python 函式的環境變數：
-// 兩個環境一律有 IMAGE_HOSTS (與 Go 函式共用的核准圖片主機清單，三個主機)、S3_BUCKET_NAME 與 PACKAGER_FUNCTION_NAME
-// (值是打包服務函式的 Ref，也就是同一個 stack 的打包服務函式名稱)，正式環境另外有 DEBUG_MODE；
+// TestPhotoResourcesFunctionEnvironmentVariables 確認照片函式的環境變數，而且不多也不少：
+// 兩個環境一律有 S3_BUCKET_NAME 與 PACKAGER_FUNCTION_NAME (值是打包服務函式的 Ref，也就是同一個 stack 的打包服務函式名稱)，
+// 正式環境另外有 DEBUG_MODE；沒有 IMAGE_HOSTS：核准的圖片主機清單只有打包服務函式有 (見 TestPackagerServiceDefinedInBothEnvironments 與 TestPackagerFunctionSettings)；
 // S3_BUCKET_NAME 匯入 <環境>-PhotoBucketName (photo-storage stack 匯出的儲存桶名稱)；
 // DEBUG_MODE 測試環境不設定 (Python 以「有值就開啟」判斷，連 "false" 都會開啟)。
-// IMAGE_HOSTS 沒有開關：模板裡直接寫成字面值，不是 Fn::If，也不引用任何條件或參數，
-// 所以不論哪個環境、不論給什麼參數值，Python 函式都拿得到它。
 func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
 	testView := loadPhotoResources(t, photoResourcesStackTest, nil)
 	testVariables := functionVariables(t, testView)
-	requireFieldNames(t, "測試環境的環境變數", testVariables, "IMAGE_HOSTS", packagerFunctionNameVariable, "S3_BUCKET_NAME")
-	requireString(t, "測試環境的 IMAGE_HOSTS", testVariables["IMAGE_HOSTS"], approvedImageHosts)
+	requireFieldNames(t, "測試環境的環境變數", testVariables, packagerFunctionNameVariable, "S3_BUCKET_NAME")
 	requireString(t, "測試環境的 "+packagerFunctionNameVariable, testVariables[packagerFunctionNameVariable], "${"+packagerFunctionID+"}")
 	requireEqual(t, "測試環境的 S3_BUCKET_NAME", testVariables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": importedBucketExport(photoResourcesStackTest)})
 
 	prodView := loadPhotoResources(t, photoResourcesStackProd, nil)
 	prodVariables := functionVariables(t, prodView)
-	requireFieldNames(t, "正式環境的環境變數", prodVariables, "DEBUG_MODE", "IMAGE_HOSTS", packagerFunctionNameVariable, "S3_BUCKET_NAME")
-	requireString(t, "正式環境的 IMAGE_HOSTS", prodVariables["IMAGE_HOSTS"], approvedImageHosts)
+	requireFieldNames(t, "正式環境的環境變數", prodVariables, "DEBUG_MODE", packagerFunctionNameVariable, "S3_BUCKET_NAME")
 	requireString(t, "正式環境的 "+packagerFunctionNameVariable, prodVariables[packagerFunctionNameVariable], "${"+packagerFunctionID+"}")
 	requireString(t, "正式環境的 DEBUG_MODE", prodVariables["DEBUG_MODE"], "true")
 	requireEqual(t, "正式環境的 S3_BUCKET_NAME", prodVariables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": importedBucketExport(photoResourcesStackProd)})
-
-	// 模板裡的寫法：兩個環境看到的是同一個純文字字面值，沒有 Fn::If 與條件。
-	for _, view := range []*environmentView{testView, prodView} {
-		for _, name := range []string{"IMAGE_HOSTS"} {
-			raw, found := contract.Lookup(view.Template.Resources[pythonFunctionID].Properties, "Environment", "Variables", name)
-			if !found {
-				t.Errorf("%s：Python 函式的環境變數裡找不到 %s", view.Name, name)
-				continue
-			}
-			if _, isFunction := contract.AsIntrinsic(raw); isFunction || raw.Kind != yaml.ScalarNode {
-				t.Errorf("%s：Python 函式的 %s (第 %d 行) 必須直接寫成純文字字面值：它沒有開關，不能用 Fn::If 或任何內建函式", view.Name, name, raw.Line)
-			}
-		}
-	}
 }
 
 // spectra-scenario: delivery-pipelines / Release a new backend version / Function settings come from the template
@@ -538,7 +518,7 @@ func TestPhotoResourcesProductionLogGroup(t *testing.T) {
 }
 
 // TestPhotoResourcesProductionPolicies 確認兩個正式受管政策等於盤點結果：名稱、路徑與完整的 statement 清單
-// (含整個區域的 logs:CreateLogGroup、s3:HeadObject、自呼叫與呼叫打包服務；存取政策只有 jobs/、packages/、自呼叫與呼叫打包服務，沒有任何 s3:ListBucket)；
+// (日誌政策含整個區域的 logs:CreateLogGroup；存取政策只有 jobs/、自呼叫與呼叫打包服務，沒有任何 packages/ 的權限 (包含 s3:HeadObject)，也沒有任何 s3:ListBucket)；
 // S3 資源的 ARN 由匯入的 prod-PhotoBucketName 組成，化簡後是 arn:${AWS::Partition}:s3:::${ImportValue:prod-PhotoBucketName} 開頭。
 func TestPhotoResourcesProductionPolicies(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
@@ -560,7 +540,6 @@ func TestPhotoResourcesProductionPolicies(t *testing.T) {
 	requirePolicyVersion(t, view, pythonPolicyID)
 	requireEqual(t, "正式存取政策的 statement", view.policyStatements(t, pythonPolicyID), []policyStatement{
 		newStatement("S3JobStorage", []string{"s3:PutObject", "s3:GetObject"}, []string{bucketArn + "/jobs/*"}),
-		newStatement("S3PackageStorage", []string{"s3:PutObject", "s3:GetObject", "s3:HeadObject"}, []string{bucketArn + "/packages/*"}),
 		newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + prodFunctionName, functionArnPrefix + prodFunctionName + ":*"}),
 		newStatement("LambdaPackagerInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"}),
 	})
@@ -599,7 +578,7 @@ func TestPhotoResourcesTestEnvironmentResources(t *testing.T) {
 }
 
 // TestPhotoResourcesTestEnvironmentPolicies 確認測試環境兩個受管政策的 statement：
-// 沒有整個區域的 logs:CreateLogGroup，另有清除中斷上傳與對整個儲存桶列舉的權限；
+// 日誌政策沒有整個區域的 logs:CreateLogGroup；存取政策只有 jobs/ 與對整個儲存桶列舉的權限，沒有任何 packages/ 的權限 (包含清除中斷上傳的 s3:AbortMultipartUpload)；
 // S3 資源的 ARN 由匯入的 test-PhotoBucketName 組成，化簡後是 arn:${AWS::Partition}:s3:::${ImportValue:test-PhotoBucketName} 開頭。
 func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackTest, nil)
@@ -613,8 +592,6 @@ func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 	requirePolicyVersion(t, view, pythonPolicyID)
 	requireEqual(t, "測試存取政策的 statement", view.policyStatements(t, pythonPolicyID), []policyStatement{
 		newStatement("S3JobStorage", []string{"s3:PutObject", "s3:GetObject"}, []string{bucketArn + "/jobs/*"}),
-		newStatement("S3PackageStorage", []string{"s3:PutObject", "s3:GetObject", "s3:HeadObject"}, []string{bucketArn + "/packages/*"}),
-		newStatement("S3PackageUploadAbort", []string{"s3:AbortMultipartUpload"}, []string{bucketArn + "/packages/*"}),
 		newStatement("S3BucketObjectCheck", []string{"s3:ListBucket"}, []string{bucketArn}),
 		newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + testDerivedFunctionName, functionArnPrefix + testDerivedFunctionName + ":*"}),
 		newStatement("LambdaPackagerInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"}),
@@ -627,7 +604,7 @@ func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 // 模板裡沒有任何 AWS::S3::Bucket 資源；模板的任何文字只要含 PhotoBucketName，就必須剛好是匯入的名稱 ${Environment}-PhotoBucketName
 // (所以沒有 PhotoBucketName 參數，也沒有 Ref 它或 ${PhotoBucketName} 的寫法)，也不含正式儲存桶的名稱 naver-blog-download-jobs；
 // 每個含 S3 ARN (s3:::) 的文字都以匯入的 ${BucketName} 組成，並且至少有一個這樣的文字 (避免檢查沒有對象時默默通過)；
-// 整份模板匯入的名稱剛好十處 (照片函式與打包服務函式各一個 S3_BUCKET_NAME，照片函式的受管政策與打包服務角色的內嵌政策各四個 S3 權限)，每一處都是 ${Environment}-PhotoBucketName。
+// 整份模板匯入的名稱剛好八處 (照片函式與打包服務函式各一個 S3_BUCKET_NAME，照片函式的受管政策兩個 S3 權限 (jobs/* 與儲存桶列舉)，打包服務角色的內嵌政策四個 S3 權限 (jobs/*、packages/*、中斷上傳清除與儲存桶列舉))，每一處都是 ${Environment}-PhotoBucketName。
 // 兩個環境化簡後的值，由 TestPhotoResourcesFunctionEnvironmentVariables 與兩個政策的測試檢查。
 func TestPhotoResourcesBucketNameComesFromImport(t *testing.T) {
 	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
@@ -659,7 +636,7 @@ func TestPhotoResourcesBucketNameComesFromImport(t *testing.T) {
 
 	var imported []string
 	collectImportedNames(tpl.Document, &imported)
-	requireEqual(t, "照片服務資源模板匯入的名稱", imported, slices.Repeat([]string{bucketExportName}, 10))
+	requireEqual(t, "照片服務資源模板匯入的名稱", imported, slices.Repeat([]string{bucketExportName}, 8))
 }
 
 // spectra-scenario: infrastructure-environments / Keep the bucket in the photo storage template
@@ -787,30 +764,27 @@ func TestPhotoResourcesLogGroupMatchesFunction(t *testing.T) {
 	}
 }
 
-// TestPhotoResourcesHeadObjectLintIgnore 確認 s3:HeadObject 造成的 cfn-lint 動作名稱警告只在用到它的資源層級忽略：
-// 用到 s3:HeadObject 的資源必須以 Metadata 忽略 W3037，沒用到的資源不可以忽略任何規則，而且忽略的只有這一條規則。
-func TestPhotoResourcesHeadObjectLintIgnore(t *testing.T) {
+// TestPhotoResourcesHasNoLintIgnores 確認模板裡沒有任何資源用到 s3:HeadObject，也沒有任何資源以 Metadata 忽略 cfn-lint 規則：
+// 原本只有照片函式的存取政策因為 s3:HeadObject 觸發 cfn-lint 的 W3037 (IAM 動作名稱) 警告而忽略它；
+// 照片函式交出 packages/* 權限之後，整份模板沒有任何政策列 s3:HeadObject (打包服務角色不列它，檢查 ZIP 是否存在由 s3:GetObject 授權)，
+// 所以不再有任何資源需要忽略規則，日後有人又加回 s3:HeadObject 或悄悄忽略規則，都會在這裡被擋下來。
+func TestPhotoResourcesHasNoLintIgnores(t *testing.T) {
 	tpl := loadPhotoResources(t, photoResourcesStackProd, nil).Template
 
-	usesHeadObject := 0
+	visited := 0
 	for _, logicalID := range slices.Sorted(maps.Keys(tpl.Resources)) {
+		visited++
 		resource := tpl.Resources[logicalID]
-		uses := slices.Contains(contract.CollectStrings(resource.Node), "s3:HeadObject")
-		var ignored []string
-		if node, found := contract.Lookup(resource.Metadata, "cfn-lint", "config", "ignore_checks"); found {
-			ignored = contract.CollectStrings(node)
+		if slices.Contains(contract.CollectStrings(resource.Node), "s3:HeadObject") {
+			t.Errorf("資源 %s 用到了 s3:HeadObject：照片函式已經交出 packages/* 的權限，打包服務也不列這個動作 (檢查 ZIP 是否存在由 s3:GetObject 授權)", logicalID)
 		}
-
-		switch {
-		case uses:
-			usesHeadObject++
-			requireEqual(t, "資源 "+logicalID+" 忽略的 cfn-lint 規則", ignored, []string{headObjectLintRule})
-		case len(ignored) > 0:
-			t.Errorf("資源 %s 沒有用到 s3:HeadObject，卻忽略了 cfn-lint 規則 %q：只有用到它的資源可以忽略", logicalID, ignored)
+		if node, found := contract.Lookup(resource.Metadata, "cfn-lint", "config", "ignore_checks"); found {
+			t.Errorf("資源 %s 以 Metadata 忽略了 cfn-lint 規則 %q：模板沒有任何資源需要忽略規則", logicalID, contract.CollectStrings(node))
 		}
 	}
-	if usesHeadObject != 1 {
-		t.Errorf("模板裡應該剛好有 1 個資源用到 s3:HeadObject (存取政策)，實際有 %d 個", usesHeadObject)
+	// 沒有任何資源可以走訪時，上面的檢查會默默通過，所以至少要走訪到模板宣告的資源。
+	if visited == 0 {
+		t.Error("模板裡找不到任何資源：檢查沒有對象，不能默默通過")
 	}
 }
 
@@ -993,8 +967,9 @@ func TestPhotoResourcesDeletionPolicyClassification(t *testing.T) {
 //
 // TestSharedFilesHaveNoAiParserSwitch 確認 photo-resources 模板與它的兩個參數檔 (測試與正式) 都沒有 AI 解析器的開關：
 // 模板沒有宣告參數 EnableAiParser 與條件 AiParserEnabled，模板的任何地方 (資源、輸出、條件) 都沒有引用它們，
-// 參數檔也沒有給 EnableAiParser。IMAGE_HOSTS 在兩個環境一律存在
-// (存在與屬性由 TestPhotoResourcesFunctionEnvironmentVariables 檢查；AI 路由、整合與呼叫權限由 infra/contract/platform 的 TestAPIGatewayAiResourcesExistInBothEnvironments 檢查)。
+// 參數檔也沒有給 EnableAiParser。打包服務函式的 IMAGE_HOSTS 在兩個環境一律存在
+// (存在與屬性由 TestPackagerFunctionSettings 檢查；照片函式沒有 IMAGE_HOSTS，由 TestPackagerServiceDefinedInBothEnvironments 與 TestPhotoResourcesFunctionEnvironmentVariables 檢查；
+// AI 路由、整合與呼叫權限由 infra/contract/platform 的 TestAPIGatewayAiResourcesExistInBothEnvironments 檢查)。
 // 這個檢查的另一半是 infra/contract/platform 的 TestPlatformFilesHaveNoAiParserSwitch，兩邊各自涵蓋自己的模板與參數檔。
 func TestSharedFilesHaveNoAiParserSwitch(t *testing.T) {
 	const (
@@ -1048,12 +1023,12 @@ func TestSharedFilesHaveNoAccountIdentifiers(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Define the packaging service in the photo resources template
 // spectra-scenario: infrastructure-environments / Define the packaging service in the photo resources template / Packaging service names per environment
-// 註：「只有打包服務有 IMAGE_HOSTS」要到任務 4.1 才成立；原函式的 IMAGE_HOSTS 到任務 4.1 才移除，這裡先斷言第一個 PR 的現況 (兩支函式都有 IMAGE_HOSTS)。
 //
 // TestPackagerServiceDefinedInBothEnvironments 確認兩個環境的模板都剛好定義兩支 Lambda 函式 (照片函式與打包服務函式)：
 // 兩支都使用 PythonImageUri 這個映像，只有打包服務函式以 ImageConfig.Command 換成打包服務的入口，照片函式沒有 ImageConfig；
 // 打包服務函式的名稱由 stack 名稱衍生 (test-photo-resources-python-packager 與 prod-photo-resources-python-packager)，
-// 輸出 PackagerFunctionArn 以 <環境>-PackagerFunctionArn 匯出；打包服務函式有核准的圖片主機清單 IMAGE_HOSTS。
+// 輸出 PackagerFunctionArn 以 <環境>-PackagerFunctionArn 匯出；
+// 只有打包服務函式有核准的圖片主機清單 IMAGE_HOSTS (spec 的「only the packaging service function has IMAGE_HOSTS」)，照片函式的環境變數沒有這個鍵。
 func TestPackagerServiceDefinedInBothEnvironments(t *testing.T) {
 	wantNames := []struct {
 		// stack 是 photo-resources stack 的名稱，也是參數檔檔名。
@@ -1122,12 +1097,10 @@ func TestPackagerServiceDefinedInBothEnvironments(t *testing.T) {
 			}
 			requireString(t, want.stack+" 的輸出 "+packagerOutputName+" 的 export 名稱", exportName, want.exportName)
 
-			// 打包服務函式一律有核准的圖片主機清單 IMAGE_HOSTS。
-			// 照片函式的 IMAGE_HOSTS 到任務 4.1 才移除 (那時這裡改成斷言照片函式沒有 IMAGE_HOSTS)，目前兩支函式都有。
-			for _, logicalID := range []string{packagerFunctionID, pythonFunctionID} {
-				variables := functionVariablesFor(t, view, logicalID)
-				requireString(t, want.stack+" 的 "+logicalID+" 的 IMAGE_HOSTS", variables["IMAGE_HOSTS"], approvedImageHosts)
-			}
+			// 只有打包服務函式有核准的圖片主機清單 IMAGE_HOSTS：打包服務函式一律有，照片函式的環境變數沒有這個鍵。
+			packagerVariables := functionVariablesFor(t, view, packagerFunctionID)
+			requireString(t, want.stack+" 的 "+packagerFunctionID+" 的 IMAGE_HOSTS", packagerVariables["IMAGE_HOSTS"], approvedImageHosts)
+			requireKeyMissing(t, want.stack+" 的照片函式的環境變數", functionVariablesFor(t, view, pythonFunctionID), "IMAGE_HOSTS")
 		})
 	}
 }
@@ -1348,13 +1321,13 @@ func s3AccessByResource(t *testing.T, what, stack string, statements []policySta
 
 // spectra-scenario: infrastructure-environments / Compare the S3 access of the two roles
 // spectra-scenario: infrastructure-environments / Compare the S3 access of the two roles / S3 access per role
-// 註：原函式的 packages/* 與 IMAGE_HOSTS 到任務 4.1 才移除，這裡先斷言第一個 PR 的現況：
-// 照片函式的角色仍有 packages/* 的權限 (範例表的「none」到任務 4.1 才成立)，所以下表照片函式那兩列寫成現況。
 //
-// TestPackagerRoleS3Access 以兩個環境的參數檔評估模板，逐項比對兩個執行角色 (打包服務與照片函式) 允許的 S3 動作：
+// TestPackagerRoleS3Access 以兩個環境的參數檔評估模板，逐項比對兩個執行角色 (打包服務與照片函式) 允許的 S3 動作 (spec 的 S3 範例表四列)：
 // 依資源分成 jobs/*、packages/* 與整個儲存桶三組，沒有任何其他資源，也沒有 s3:*。
 // 打包服務：兩個環境的 jobs/* 與 packages/* 都是 GetObject 與 PutObject，沒有 HeadObject；
 // 測試環境另有 packages/* 的 AbortMultipartUpload 與整個儲存桶的 ListBucket，正式環境沒有任何儲存桶層級的權限。
+// 照片函式：兩個環境的 jobs/* 都是 GetObject 與 PutObject，完全沒有 packages/* 的權限 (結果裡沒有 packages/* 這一組)；
+// 測試環境另有整個儲存桶的 ListBucket，正式環境沒有任何儲存桶層級的權限。
 func TestPackagerRoleS3Access(t *testing.T) {
 	wantAccess := []struct {
 		// stack 是 photo-resources stack 的名稱。
@@ -1374,11 +1347,9 @@ func TestPackagerRoleS3Access(t *testing.T) {
 			},
 		},
 		{
-			// 照片函式的 packages/* 到任務 4.1 才移除；現況是 GetObject、HeadObject 與 PutObject。
 			photoResourcesStackProd, pythonRoleID, "正式的照片函式角色",
 			map[string][]string{
-				s3JobsKey:     {"s3:GetObject", "s3:PutObject"},
-				s3PackagesKey: {"s3:GetObject", "s3:HeadObject", "s3:PutObject"},
+				s3JobsKey: {"s3:GetObject", "s3:PutObject"},
 			},
 		},
 		{
@@ -1390,12 +1361,10 @@ func TestPackagerRoleS3Access(t *testing.T) {
 			},
 		},
 		{
-			// 照片函式的 packages/* 到任務 4.1 才移除；現況是 AbortMultipartUpload、GetObject、HeadObject 與 PutObject。
 			photoResourcesStackTest, pythonRoleID, "測試的照片函式角色",
 			map[string][]string{
-				s3JobsKey:     {"s3:GetObject", "s3:PutObject"},
-				s3PackagesKey: {"s3:AbortMultipartUpload", "s3:GetObject", "s3:HeadObject", "s3:PutObject"},
-				s3BucketKey:   {"s3:ListBucket"},
+				s3JobsKey:   {"s3:GetObject", "s3:PutObject"},
+				s3BucketKey: {"s3:ListBucket"},
 			},
 		},
 	}

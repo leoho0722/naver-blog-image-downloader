@@ -14,6 +14,9 @@
 - 舊的 job_store 套件已經移除，src 底下的 job_store 資料夾不能再有任何 .py 檔。
 - 打包服務入口不載入擷取程式：從 src/packager_app.py 出發的匯入鏈（含函式裡的匯入、匯入子模組時一併載入的上層套件）
   不能包含 extraction 或 playwright，違反時列出完整的匯入鏈與每一步的位置。
+- 照片函式入口不載入打包 worker 與打包規則：從 src/app.py 出發的匯入鏈（展開方式同上）
+  不能包含 packager.worker 或 packager.service；打包只經 packager.client 同步呼叫打包服務，
+  違反時同樣列出完整的匯入鏈與每一步的位置。
 
 做法：不匯入任何後端模組，只用 ast 解析 src/ 底下每個 .py 檔，所以不需要 AWS 設定，也不會真的連到 S3。
 字串與匯入都以語法樹比對，註解與 docstring 裡提到路徑不會誤判。
@@ -61,6 +64,14 @@ PACKAGER_ENTRY_MODULE = "packager_app"
 # PACKAGER_FORBIDDEN_MODULES 是打包服務的匯入鏈不能出現的模組：擷取套件與 Playwright。
 # 打包服務換入口的好處（不載入 Playwright）建立在它們不會被載入上
 PACKAGER_FORBIDDEN_MODULES = ("extraction", "playwright")
+
+# PHOTO_ENTRY_MODULE 是照片函式（原函式）的入口模組（src/app.py）：匯入鏈從這裡開始往下展開
+PHOTO_ENTRY_MODULE = "app"
+
+# PHOTO_FORBIDDEN_MODULES 是照片函式的匯入鏈不能出現的模組：打包 worker 與打包提交規則。
+# 打包規則只在打包服務函式執行，照片函式只經 packager.client 同步呼叫它；
+# 匯入它們，就會讓照片函式又註冊打包 worker、又能自己建立打包
+PHOTO_FORBIDDEN_MODULES = ("packager.worker", "packager.service")
 
 # _DOCSTRING_OWNERS 是可以有 docstring 的語法節點類型：模組、類別與函式（含 async 函式）
 _DOCSTRING_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
@@ -496,6 +507,22 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             reason="打包服務換入口的好處，建立在它不載入擷取程式與 Playwright 上；下面列出從入口到違規匯入的完整匯入鏈",
         )
 
+    # spectra-scenario: backend-image-packaging / Check the imports of both entries
+    def test_photo_entry_does_not_import_package_worker_or_rules(self):
+        """照片函式入口（app）的匯入鏈不能包含 packager.worker 或 packager.service。
+
+        打包 worker 與打包提交規則只在打包服務函式執行，照片函式只經 packager.client 同步呼叫打包服務；
+        照片函式一載入它們，就會又註冊打包 worker、又能自己建立打包，拆分就失去意義。
+        從 src/app.py 出發，沿著 src 內部模組的匯入（含函式裡的匯入與上層套件的 __init__.py）遞迴展開，
+        違反時失敗訊息會列出完整的匯入鏈與每一步的位置。
+        """
+        walk = walk_imports(PHOTO_ENTRY_MODULE, PHOTO_FORBIDDEN_MODULES, load_sources())
+        self.assert_no_violations(
+            walk.violations,
+            rule="從 app 出發的匯入鏈不能包含 packager.worker 或 packager.service",
+            reason="打包規則只在打包服務函式執行，照片函式只經 packager.client 呼叫它；下面列出完整的匯入鏈",
+        )
+
     def test_job_store_package_has_no_python_files(self):
         """src 底下的 job_store 資料夾不能再有任何 .py 檔。
 
@@ -526,6 +553,7 @@ class ScanSanityTests(unittest.TestCase):
             "workers",
             "packager",
             "packager_app",
+            "app",
         }
         missing = sorted(expected - modules)
         message = f"掃描結果缺少這些模組：{missing}；src 路徑或掃描方式可能寫錯，其他看守會因此空轉通過"
@@ -563,6 +591,33 @@ class ScanSanityTests(unittest.TestCase):
         }
         missing = sorted(expected - walk.reached.keys())
         message = f"從 {PACKAGER_ENTRY_MODULE} 展開的匯入鏈沒有走到這些模組：{missing}；展開方式可能寫錯了"
+        self.assertEqual(missing, [], message)
+
+    def test_photo_entry_walk_reaches_the_photo_function_modules(self):
+        """從 app 展開匯入鏈時，要實際走到照片函式用到的模組，確認展開沒有空轉而讓照片函式的看守永遠通過。
+
+        包含 packager.client（打包只經它同步呼叫打包服務）與 extraction.naver（擷取 worker 的註冊），
+        也包含兩層以上才走到的 jobs.repository 與 storage.s3，確認不是只展開了入口自己的匯入。
+        """
+        walk = walk_imports(PHOTO_ENTRY_MODULE, PHOTO_FORBIDDEN_MODULES, load_sources())
+        expected = {
+            "app",
+            "routes",
+            "routes.photos",
+            "router",
+            "response_builder",
+            "workers",
+            "packager",
+            "packager.client",
+            "extraction",
+            "extraction.naver",
+            "jobs",
+            "jobs.service",
+            "jobs.repository",
+            "storage.s3",
+        }
+        missing = sorted(expected - walk.reached.keys())
+        message = f"從 {PHOTO_ENTRY_MODULE} 展開的匯入鏈沒有走到這些模組：{missing}；展開方式可能寫錯了"
         self.assertEqual(missing, [], message)
 
     def test_import_rules_find_real_importers(self):
@@ -623,6 +678,25 @@ class ScanHelperTests(unittest.TestCase):
         )
         walk = walk_imports("entry", ("extraction", "playwright"), sources)
         self.assertEqual(walk.violations, ["entry → pkg → playwright（entry.py:1、pkg/__init__.py:1）"])
+
+    def test_import_walk_matches_dotted_forbidden_modules(self):
+        """禁止的模組名稱帶點（packager.worker）時，各種匯入寫法都抓得到；同一個套件底下的其他模組不受影響。"""
+        package_files = {"packager/__init__.py": "", "packager/client.py": ""}
+        forbidden = ("packager.worker", "packager.service")
+        cases = [
+            ("import packager.worker", ["entry → packager.worker（entry.py:1）"]),
+            ("from packager import worker", ["entry → packager.worker（entry.py:1）"]),
+            ("from packager.service import request_package", ["entry → packager.service（entry.py:1）"]),
+            ("from packager import service as package_service", ["entry → packager.service（entry.py:1）"]),
+            ("from packager import client", []),
+            ("import packager.client", []),
+            ("import packager.service_extra", []),
+        ]
+        for code, expected in cases:
+            with self.subTest(code=code):
+                sources = build_sources({"entry.py": code, **package_files})
+                walk = walk_imports("entry", forbidden, sources)
+                self.assertEqual(walk.violations, expected)
 
     def test_import_walk_finds_imports_inside_functions(self):
         """寫在函式裡面的匯入也算：它會在函式被呼叫時載入，一樣不能出現在打包服務的匯入鏈。"""

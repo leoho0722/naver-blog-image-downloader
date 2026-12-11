@@ -189,7 +189,7 @@ fields @timestamp, event, call_number, http_attempts, outcome, input_tokens, out
 | `S3_BUCKET_NAME` | 必要。任務文件所在的 S3 儲存桶。缺少時初始化失敗，之後每個提交請求都回 503，不會嘗試使用預設儲存桶。 |
 | `ANTHROPIC_SECRET_ARN` | 部署時必要。存放 Anthropic 金鑰的 Secrets Manager secret 完整 ARN；secret 內容須是 JSON 物件，且 `ANTHROPIC_API_KEY` 欄位是非空白文字。讀取方式見[金鑰讀取](#金鑰讀取)。讀不到時**不會**退回使用環境變數裡的金鑰。金鑰本身不放進函式設定。 |
 | `ANTHROPIC_MODEL` | 必要。Anthropic 模型名稱，只接受英數字、`.`、`_`、`-`，且以英數字開頭，長度最多 128。 |
-| `IMAGE_HOSTS` | 必要。核准的圖片主機，以逗號分隔，目前只接受 `postfiles.pstatic.net`、`mblogthumb-phinf.pstatic.net` 與 `blogfiles.pstatic.net` 三個主機；不可空白、重複，或含連接埠與萬用字元。Python 的打包 worker 也讀同名的環境變數。 |
+| `IMAGE_HOSTS` | 必要。核准的圖片主機，以逗號分隔，目前只接受 `postfiles.pstatic.net`、`mblogthumb-phinf.pstatic.net` 與 `blogfiles.pstatic.net` 三個主機；不可空白、重複，或含連接埠與萬用字元。Python 的打包 worker（在打包服務函式）也讀同名的環境變數。 |
 | `ANTHROPIC_API_KEY` | **僅供本機替身測試使用**，直接放金鑰。只有沒設 `ANTHROPIC_SECRET_ARN` 時才會讀取；部署的函式設定不會有它。 |
 
 AWS 憑證使用 Lambda 執行角色提供的預設憑證鏈，程式不含靜態憑證。
@@ -292,4 +292,4 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 
    - **所需權限**：`lambda:PutFunctionConcurrency`、`lambda:DeleteFunctionConcurrency`、`apigateway:PATCH` 都來自上線 AI 解析時新增的 `NaverProdDeployerPolicy` 版本；兩個 Lambda 權限已在演練中確認足夠，備案的 `apigateway:PATCH` 尚未實測。
 
-2. **長期關閉**：AI 路由沒有開關，要修改 `infra/platform/api-gateway.yaml` 移除 AI 路由、整合與呼叫權限，經 PR 並 bump 平台版號（`infra/platform/VERSION`）由 Platform CD 部署；不要移除 Python 函式的 `IMAGE_HOSTS`（在 `infra/photo-resources.yaml`），所有打包（含一般任務）都要用它，移除會讓每一次打包都失敗；同時發布 Web 版本，移除網站的「使用 AI 解析」開關。在那之前，立即止血的設定維持不動。
+2. **長期關閉**：AI 路由沒有開關，要修改 `infra/platform/api-gateway.yaml` 移除 AI 路由、整合與呼叫權限，經 PR 並 bump 平台版號（`infra/platform/VERSION`）由 Platform CD 部署；不要移除打包服務函式（`PackagerFunction`）的 `IMAGE_HOSTS`（在 `infra/photo-resources.yaml`），所有打包（含一般任務）都要用它，移除會讓每一次打包都失敗；同時發布 Web 版本，移除網站的「使用 AI 解析」開關。在那之前，立即止血的設定維持不動。
