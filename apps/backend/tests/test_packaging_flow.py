@@ -769,7 +769,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
 
         self.assert_new_package(backend, response, None)
 
-    # spectra-scenario: backend-image-packaging / Ignore an unknown worker type
+    # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     def test_ignore_unknown_worker_type(self):
         """不認得的 worker 類型整個被忽略：回傳 None、不拋錯、不碰 S3、不派送函式；_async_worker 的值是什麼都一樣"""
         for async_worker in (True, False):
