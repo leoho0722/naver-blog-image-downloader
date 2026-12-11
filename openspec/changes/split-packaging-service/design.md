@@ -265,7 +265,7 @@
 1. 擁有者授權後讀取並行數（「拆分前先看並行數」）。
 2. 第一個 PR（帳戶基礎模板與 photo-resources 模板，不升後端版號）：暫停 Deploy Test，以本機演練測試環境；擁有者暫時啟用 `naver-prod-deployer`，以變更集部署帳戶基礎 stack，確認後停用；合併；恢復 Deploy Test 並部署 `main`。
 3. 第二個 PR（後端 2.1.1）：以 Deploy Test 部署分支演練；預覽正式 stack 的變更清單；合併，Backend CD 建立正式的打包服務並部署原函式；確認正式環境。
-4. 第三個 PR（後端 2.1.2）：距第二個 PR 的正式部署至少 6 小時才合併（模板沒有設定 `EventInvokeConfig`，Lambda 預設把非同步事件保留最長 6 小時；部署前已排給原函式的打包 worker 事件要先處理完）。以 Deploy Test 部署分支，暫停 Deploy Test，以本機用分支模板演練；預覽正式 stack 的變更清單；合併，Backend CD 部署；恢復 Deploy Test 並部署 `main`；確認兩個環境。
+4. 第三個 PR（後端 2.1.2）：距第二個 PR 的正式部署至少 6 小時才合併（模板沒有設定 `EventInvokeConfig`，Lambda 預設把非同步事件保留最長 6 小時；部署前已排給原函式的打包 worker 事件要先處理完）。以 Deploy Test 部署分支，暫停 Deploy Test，以本機用分支模板演練；預覽正式 stack 的變更清單；合併，Backend CD 部署；恢復 Deploy Test 並部署 `main`；確認兩個環境。實際執行時，擁有者決定不等滿 6 小時：第二個 PR 於 2026-12-11 15:06:20（台北時間）正式部署，第三個 PR 於 16:03:39 合併（相距 57 分 19 秒）。合併後檢查正式 bucket 當天的打包文件全部是 `completed`，沒有打包停在 `processing`（見 tasks 4.4）。
 5. 完成後依慣例更新 issue 樹：
    - #65：記錄完成範圍與暫時開放的 `jobs/` 權限。
    - #76：步驟表標記完成；「共用精簡映像」改成延後評估。
