@@ -127,14 +127,14 @@
     - 部署：PR #117 於 21:14:21 合併（merge commit `ab0a0db`）；Backend CD（run 48790215580）於 21:21:58 完成，`Build image`、`Deploy to production`、`Release Notes & GitHub Release` 三個 job 都是 `success`；`backend-v2.1.4` 於 21:21:53 發布，tag 指向 `ab0a0db`。
     - 21:22 以 `curl --data-raw` 對正式 API 送出（網址依上面的組法，輸出時未印出 API ID，也沒有讀取 AWS 金鑰），六個請求都符合預期：
 
-| 請求內容 | 回應 |
-| --- | --- |
-| `{"action": "status", "job_id": "\ud800"}` | HTTP 400 `{"error": "請求內容格式錯誤，請檢查輸入後再試一次。"}` |
-| `{"action": "\ud800"}` | HTTP 400，同上 |
-| `{` | HTTP 400，同上 |
-| `{"action": "package", "job_id": "<隨機 UUID>", "indices": [NaN]}` | HTTP 400，同上 |
-| `{"action": "download"}`（對照） | HTTP 400 `{"error": "缺少 blog_url 參數"}`，和部署前相同 |
-| `{"action": "zip"}`（對照） | HTTP 400 `{"error": "未知的 action: zip"}`，和部署前相同 |
+      | 請求內容 | 回應 |
+      | --- | --- |
+      | `{"action": "status", "job_id": "\ud800"}` | HTTP 400 `{"error": "請求內容格式錯誤，請檢查輸入後再試一次。"}` |
+      | `{"action": "\ud800"}` | HTTP 400，同上 |
+      | `{` | HTTP 400，同上 |
+      | `{"action": "package", "job_id": "<隨機 UUID>", "indices": [NaN]}` | HTTP 400，同上 |
+      | `{"action": "download"}`（對照） | HTTP 400 `{"error": "缺少 blog_url 參數"}`，和部署前相同 |
+      | `{"action": "zip"}`（對照） | HTTP 400 `{"error": "未知的 action: zip"}`，和部署前相同 |
 
     - 六個回應的本文都能以 UTF-8 嚴格解碼，也都是合法 JSON；要擋下的四個請求部署前是三個 HTTP 500、一個帶回跳脫文字的 400。
     - #113 於 21:14:22、#106 於 21:14:23 由 PR #117 合併時自動關閉。
