@@ -3,6 +3,9 @@
 這個檔案刻意不匯入 src/ 底下的任何模組，也不知道替身要接到後端的哪個位置；
 把替身接到後端的工作只在 flow_wiring.py 進行。之後搬移後端程式時，只改 flow_wiring.py，
 這個檔案與測試案例都不改，才能證明搬移前後的行為相同。
+
+Lambda 替身分兩種呼叫：非同步呼叫（Event）只記錄、不執行；同步呼叫（RequestResponse）依函式名稱
+找到 flow_wiring.py 登記的處理函式並執行，而且照正式環境跨過 Lambda 邊界的樣子，事件與回傳值都經過 JSON 來回。
 """
 
 import io
@@ -22,6 +25,18 @@ from botocore.exceptions import ClientError
 INVOKED_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:photos:test"
 # 沒有設定 S3_BUCKET_NAME 環境變數時，後端使用的 bucket 名稱
 DEFAULT_BUCKET_NAME = "naver-blog-download-jobs"
+# 同步呼叫的處理函式拋出例外時，Lambda 回應裡 FunctionError 欄位的值（與真正的 Lambda 相同）
+FUNCTION_ERROR_UNHANDLED = "Unhandled"
+# 同步呼叫的紀錄狀態：處理函式還沒有結束（或在結束前測試就失敗了，例如沒有登記處理函式）
+SYNC_PENDING = "pending"
+# 同步呼叫的紀錄狀態：處理函式正常回傳，回傳值已經過 JSON 來回
+SYNC_RETURNED = "returned"
+# 同步呼叫的紀錄狀態：處理函式拋出例外，回應帶 FunctionError
+SYNC_FUNCTION_ERROR = "function_error"
+# 同步呼叫的紀錄狀態：被安排成節流，處理函式沒有執行
+SYNC_THROTTLED = "throttled"
+# 同步呼叫的紀錄狀態：被安排成回傳指定內容（例如不是 JSON 物件的內容），處理函式沒有執行
+SYNC_ARRANGED_CONTENT = "arranged_content"
 # 替換 httpx.AsyncClient 之前先記住真正的類別，替身建立用戶端時才不會呼叫到被替換後的自己
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 # boto3 的 S3 方法名稱對應到 ClientError 的操作名稱，讓注入的錯誤看起來和真的 S3 錯誤一樣
@@ -64,9 +79,9 @@ class RecordedEvent:
     sequence: int
     # 呼叫的服務：s3 或 lambda
     service: str
-    # 呼叫的方法，例如 put_object、get_object、invoke
+    # 呼叫的方法，例如 put_object、get_object；Lambda 的非同步呼叫是 invoke，同步呼叫是 invoke_sync（分開記，不會混在一起比對）
     operation: str
-    # S3 呼叫的 key；Lambda 呼叫時是 payload 裡的 _worker_type
+    # S3 呼叫的 key；Lambda 非同步呼叫時是 payload 裡的 _worker_type；Lambda 同步呼叫時是被呼叫的函式名稱
     target: str | None
 
 
@@ -326,22 +341,176 @@ class LambdaInvocation:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class SyncInvocation:
+    """Lambda 替身收到的一次同步呼叫（RequestResponse）：呼叫內容與處理結果"""
+
+    # 在依序事件紀錄中的位置（呼叫一開始就記下，所以處理函式裡的 S3 呼叫位置都在它後面）
+    sequence: int
+    # 呼叫的函式名稱或 ARN
+    function_name: str
+    # 解析後的事件內容；處理函式拿到的是另外解析的一份，改動它不會影響這裡
+    payload: Any
+    # 原始的 payload 字串
+    raw_payload: str
+    # 呼叫時帶的其他參數
+    extra: dict[str, Any] = field(default_factory=dict)
+    # 這次呼叫的處理狀態，是 SYNC_ 開頭的常數之一；剛記下時是 SYNC_PENDING
+    outcome: str = SYNC_PENDING
+    # 處理函式正常回傳時，回傳值經過 JSON 來回後的內容；其他狀態為 None
+    result: Any = None
+    # 處理函式拋出的例外物件；沒有拋出例外時為 None。測試可以用它確認函式錯誤背後的真正原因
+    error: BaseException | None = None
+    # 交給呼叫端的 Payload 內容（位元組）；被節流、沒有回應內容時為 None
+    response_content: bytes | None = None
+
+
+class FakeTooManyRequestsException(Exception):
+    """Lambda 替身自己的節流例外：代替真正 Lambda client 的 client.exceptions.TooManyRequestsException
+
+    這個檔案不匯入 botocore 的錯誤型別，後端也只透過 client.exceptions 辨識節流，所以替身自備一個類別即可。
+    """
+
+
 class FakeLambda:
-    """記錄非同步呼叫的 Lambda client 替身，不會真的執行任何東西"""
+    """Lambda client 替身：非同步呼叫只記錄；同步呼叫依函式名稱執行登記的處理函式
+
+    - 非同步呼叫（InvocationType 為 Event）：記進 invocations 與依序事件紀錄，不會執行任何東西，
+      由測試或 flow_wiring.py 決定要不要、怎麼執行。
+    - 同步呼叫（InvocationType 為 RequestResponse）：記進 sync_invocations，找到用 register 登記的處理函式並執行，
+      事件與回傳值都經過 JSON 序列化再解析，處理函式拋出例外時改回帶 FunctionError 的回應，不讓例外穿出 invoke。
+    - 其他呼叫方式：沒有替身的行為，直接讓測試失敗。
+    """
 
     def __init__(self, event_log: EventLog | None = None):
         # 與 S3 替身共用的依序事件紀錄
         self.event_log = event_log or EventLog()
-        # 收到的每一次呼叫，依發生順序排列
+        # 收到的每一次非同步呼叫（也就是 worker 派送），依發生順序排列；不含同步呼叫
         self.invocations: list[LambdaInvocation] = []
+        # 收到的每一次同步呼叫，依發生順序排列
+        self.sync_invocations: list[SyncInvocation] = []
+        # 模擬 boto3 Lambda client 的 exceptions 屬性：後端用 client.exceptions.TooManyRequestsException 辨識節流
+        self.exceptions = SimpleNamespace(TooManyRequestsException=FakeTooManyRequestsException)
+        # 函式名稱對應到處理函式；處理函式接收解析後的事件，回傳要序列化成 JSON 的值
+        self._handlers: dict[str, Callable[[Any], Any]] = {}
+        # 為「下一次」同步呼叫安排的結果；用掉一次就清空，沒安排時為 None
+        self._next_call: Callable[[SyncInvocation], dict[str, Any]] | None = None
+
+    # ── 測試準備 ──
+
+    def register(self, function_name: str, handler: Callable[[Any], Any]):
+        """登記某個函式名稱的處理函式，同步呼叫這個名稱時會執行它
+
+        同一個名稱再登記一次會換掉原本的處理函式，測試可以用這個方式把某支函式暫時換成回傳固定結果的處理函式。
+        只影響這個替身；install_backend_fakes 每個測試都新建替身，所以不會殘留到其他測試。
+
+        Args:
+            function_name: 函式名稱，要和後端呼叫時的 FunctionName 完全相同
+            handler: 處理函式，接收解析後的事件，回傳值必須能序列化成 JSON；拋出例外時，呼叫端會收到 FunctionError
+        """
+        self._handlers[function_name] = handler
+
+    def throttle_next_call(self):
+        """安排下一次同步呼叫被節流：拋出 exceptions.TooManyRequestsException，處理函式不執行；只用一次"""
+
+        def throttle(record: SyncInvocation) -> dict[str, Any]:
+            record.outcome = SYNC_THROTTLED
+            raise FakeTooManyRequestsException(f"函式「{record.function_name}」被節流（測試替身安排）")
+
+        self._arrange_next_call(throttle)
+
+    def respond_to_next_call_with(self, content: bytes):
+        """安排下一次同步呼叫直接回傳指定的內容（例如不是 JSON 物件的內容），處理函式不執行；只用一次
+
+        Args:
+            content: 要放進回應 Payload 的位元組，例如 b"[]" 或 b"not json"
+        """
+
+        def respond(record: SyncInvocation) -> dict[str, Any]:
+            record.outcome = SYNC_ARRANGED_CONTENT
+            record.response_content = content
+            return {"StatusCode": 200, "Payload": io.BytesIO(content)}
+
+        self._arrange_next_call(respond)
+
+    # ── boto3 Lambda client 介面 ──
 
     def invoke(self, *, FunctionName: str, InvocationType: str = "RequestResponse", Payload="", **extra):
-        """記錄一次呼叫；payload 會解析成 dict 保存"""
+        """依呼叫方式處理一次呼叫：Event 只記錄，RequestResponse 執行登記的處理函式
+
+        Args:
+            FunctionName: 函式名稱或 ARN
+            InvocationType: Event 或 RequestResponse；其他值沒有替身的行為，會讓測試失敗
+            Payload: 事件內容，JSON 字串或位元組
+            **extra: 呼叫時帶的其他參數
+
+        Returns:
+            Event：{"StatusCode": 202}；RequestResponse：{"StatusCode": 200, "Payload": 可讀取的串流}，
+            處理函式拋出例外時多一個 FunctionError
+        """
         raw_payload = Payload.decode("utf-8") if isinstance(Payload, bytes) else Payload
+        if InvocationType == "Event":
+            return self._invoke_async(FunctionName, raw_payload, extra)
+        if InvocationType == "RequestResponse":
+            return self._invoke_sync(FunctionName, raw_payload, extra)
+        raise AssertionError(f"Lambda 替身不支援呼叫方式 {InvocationType!r}，只認得 Event 與 RequestResponse")
+
+    # ── 內部 ──
+
+    def _arrange_next_call(self, arranged: Callable[[SyncInvocation], dict[str, Any]]):
+        """記下下一次同步呼叫要用的安排；前一個安排還沒用掉時直接讓測試失敗，避免兩個安排互相蓋掉"""
+        if self._next_call is not None:
+            raise AssertionError("已經有一個給下一次同步呼叫的安排還沒用掉")
+        self._next_call = arranged
+
+    def _invoke_async(self, function_name: str, raw_payload: str, extra: dict[str, Any]) -> dict[str, Any]:
+        """記錄一次非同步呼叫；payload 會解析成 dict 保存"""
         payload = json.loads(raw_payload)
         sequence = self.event_log.record("lambda", "invoke", payload.get("_worker_type"))
-        self.invocations.append(LambdaInvocation(sequence, FunctionName, InvocationType, payload, raw_payload, extra))
+        self.invocations.append(LambdaInvocation(sequence, function_name, "Event", payload, raw_payload, extra))
         return {"StatusCode": 202}
+
+    def _invoke_sync(self, function_name: str, raw_payload: str, extra: dict[str, Any]) -> dict[str, Any]:
+        """記錄一次同步呼叫，再依安排或登記的處理函式產生回應
+
+        先看有沒有為這一次安排好的結果（節流或指定內容）；沒有的話執行登記的處理函式：
+        事件先解析成純 JSON 再交給它，回傳值序列化成 JSON 才交給呼叫端，所以不能跨過 Lambda 邊界的值（例如 dataclass）
+        會讓測試失敗；處理函式拋出例外時，回帶 FunctionError 的回應，與真正的 Lambda 相同。
+        """
+        sequence = self.event_log.record("lambda", "invoke_sync", function_name)
+        record = SyncInvocation(sequence, function_name, json.loads(raw_payload), raw_payload, extra)
+        self.sync_invocations.append(record)
+
+        arranged, self._next_call = self._next_call, None
+        if arranged is not None:
+            return arranged(record)
+
+        handler = self._handlers.get(function_name)
+        if handler is None:
+            raise AssertionError(
+                f"Lambda 替身沒有登記函式「{function_name}」的處理函式，請先呼叫 register；已登記：{sorted(self._handlers)}"
+            )
+
+        try:
+            result = handler(json.loads(raw_payload))
+        except Exception as error:
+            # 真正的 Lambda 不會讓處理函式的例外穿出呼叫：回 200，並以 FunctionError 標記，錯誤說明放在回應內容
+            error_detail = {"errorMessage": str(error), "errorType": type(error).__name__}
+            error_content = json.dumps(error_detail, ensure_ascii=False).encode("utf-8")
+            record.outcome = SYNC_FUNCTION_ERROR
+            record.error = error
+            record.response_content = error_content
+            return {"StatusCode": 200, "FunctionError": FUNCTION_ERROR_UNHANDLED, "Payload": io.BytesIO(error_content)}
+
+        try:
+            content = json.dumps(result, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError) as error:
+            # 回傳值不能轉成 JSON 時，不當成函式錯誤處理：這是程式寫錯了，要讓測試直接失敗
+            raise AssertionError(f"函式「{function_name}」的回傳值不能序列化成 JSON：{error}") from error
+        record.outcome = SYNC_RETURNED
+        record.result = json.loads(content)
+        record.response_content = content
+        return {"StatusCode": 200, "Payload": io.BytesIO(content)}
 
 
 class FakeAwsClients:
@@ -506,9 +675,14 @@ def api_request(body: dict[str, Any], *, path: str = "/api/photos", method: str 
     }
 
 
-def lambda_context(arn: str = INVOKED_FUNCTION_ARN) -> SimpleNamespace:
-    """建立帶 invoked_function_arn 的 Lambda context 替身"""
-    return SimpleNamespace(function_name="photos", invoked_function_arn=arn)
+def lambda_context(arn: str = INVOKED_FUNCTION_ARN, function_name: str = "photos") -> SimpleNamespace:
+    """建立帶 function_name 與 invoked_function_arn 的 Lambda context 替身
+
+    Args:
+        arn: 後端派送背景 worker 時呼叫的函式 ARN，預設是原函式的 ARN
+        function_name: 這支函式的名稱，預設是原函式的名稱 photos
+    """
+    return SimpleNamespace(function_name=function_name, invoked_function_arn=arn)
 
 
 def response_body(response: dict[str, Any]) -> Any:

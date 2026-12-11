@@ -10,6 +10,10 @@ import workers
 from response_builder import build_cors_preflight, build_response
 from router import dispatch, extract_route_info
 
+# 這支函式的入口負責執行的背景 worker 類型：photos 是擷取 worker，package 是打包 worker；
+# 不在這個集合裡的 worker 事件會被忽略，避免註冊表裡別的 worker 被這個入口誤執行
+WORKER_TYPES = frozenset({"photos", "package"})
+
 
 def _parse_request_body(event) -> dict:
     """解析 API Gateway 或 Lambda 直接呼叫的 event，回傳 body dict
@@ -47,7 +51,7 @@ def lambda_handler(event, context):
 
     路由優先順序：
     1. 非同步 worker 模式（_async_worker 標記）：交給 workers.dispatch 依 _worker_type 分派，
-       沒帶時當成 photos，不認得的類型忽略
+       只執行 WORKER_TYPES 裡的類型，沒帶時當成 photos，不在 WORKER_TYPES 裡或不認得的類型忽略
     2. Path-based routing（API Gateway v2 rawPath）
 
     Args:
@@ -56,9 +60,9 @@ def lambda_handler(event, context):
     """
     helper.debug_print(f"Event: {event}")
 
-    # 1. 非同步 worker 模式（被自己 async invoke）：交給 workers.dispatch 依 _worker_type 分派
+    # 1. 非同步 worker 模式（被自己 async invoke）：交給 workers.dispatch，只執行這個入口負責的類型
     if isinstance(event, dict) and "_async_worker" in event:
-        workers.dispatch(event)
+        workers.dispatch(event, WORKER_TYPES)
         return
 
     # 2. Path-based routing（API Gateway v2）

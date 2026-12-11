@@ -8,6 +8,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -15,6 +16,7 @@ from unittest import mock
 import boto3
 import httpx
 from flow_fakes import (
+    INVOKED_FUNCTION_ARN,
     EventLog,
     FakeAwsClients,
     FakeExtraction,
@@ -46,9 +48,25 @@ os.environ["S3_BUCKET_NAME"] = TEST_BUCKET_NAME
 PRODUCTION_IMAGE_HOSTS = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net"
 os.environ["IMAGE_HOSTS"] = PRODUCTION_IMAGE_HOSTS
 
-# 後端在匯入時就會建立 S3 client（storage.s3 唯一一個）；匯入期間先換成假物件，避免去讀本機的 AWS 設定
+# 打包服務函式的名稱：和原函式的名稱 photos 不同，測試才分得出事件送到了哪一支函式
+PACKAGER_FUNCTION_NAME = "packager"
+
+# 打包服務函式的 ARN：和原函式的 ARN（flow_fakes.INVOKED_FUNCTION_ARN）不同。
+# 打包服務派送打包 worker 時，會以它自己 context 裡的這個 ARN 呼叫自己
+PACKAGER_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:packager"
+
+# 正式模板為原函式設定的 PACKAGER_FUNCTION_NAME：原函式以這個名稱同步呼叫打包服務。
+# 原函式每次呼叫打包服務時才讀這個環境變數，但仍和其他環境變數一起放在匯入後端之前設定；
+# 同樣用直接指定而不是 setdefault，即使開發者的環境已設定這個變數（例如設成別的值或空字串），
+# 也會換成測試用的名稱，否則轉呼叫會找不到登記在 Lambda 替身上的打包服務，測試結果也會隨開發者的環境而不同。
+os.environ["PACKAGER_FUNCTION_NAME"] = PACKAGER_FUNCTION_NAME
+
+# 後端在匯入時就會建立 S3 client（storage.s3 唯一一個）；匯入期間先換成假物件，避免去讀本機的 AWS 設定。
+# 打包服務的入口 packager_app 與原函式的入口 app 一樣要在這一段匯入：它們匯入的模組會觸發同一批註冊與 S3 client 的建立，
+# 若在這一段以外才匯入 packager_app，萬一它是第一個載入 storage.s3 的入口，就會用真正的 boto3.client 建立 S3 client。
 with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
     import app
+    import packager_app
     from storage import s3 as _storage_s3
 
 # 擷取模組要從 app 已載入的模組裡取，不能在這裡自己匯入：自己匯入也會觸發 @worker("photos") 的註冊，
@@ -59,6 +77,20 @@ _extraction_naver = sys.modules["extraction.naver"]
 # Python 與 Go 共用的任務案例檔，放在 repo 根目錄的 contracts/job/cases.json（不屬於任何一個後端）。
 # 這個檔案位於 apps/backend/tests 底下，往上數三層（依序經過 backend、apps）就是 repo 根目錄，所以用 parents[3]。
 SHARED_JOB_CASES_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "cases.json"
+
+
+class Entry(StrEnum):
+    """流程測試可以指定的 Lambda 入口：只有這兩個值，不認得的入口名稱一律拋出錯誤"""
+
+    # 原函式（照片函式）的入口：app.lambda_handler
+    PHOTO = "photo"
+    # 打包服務的入口：packager_app.lambda_handler
+    PACKAGER = "packager"
+
+
+def packager_context():
+    """建立打包服務的 Lambda context 替身：函式名稱與 invoked_function_arn 都和原函式不同"""
+    return lambda_context(PACKAGER_FUNCTION_ARN, function_name=PACKAGER_FUNCTION_NAME)
 
 
 def load_shared_job_cases() -> dict[str, dict[str, Any]]:
@@ -73,7 +105,7 @@ class Backend:
 
     # 記憶體 S3
     s3: FakeS3
-    # 記錄非同步呼叫的 Lambda 替身
+    # Lambda 替身：記錄非同步呼叫，並依函式名稱執行同步呼叫登記的處理函式（打包服務）
     lambda_client: FakeLambda
     # 取代 boto3.client 的工廠
     aws: FakeAwsClients
@@ -91,20 +123,69 @@ class Backend:
         return app.lambda_handler(api_request(body, path=path, method=method), context or lambda_context())
 
     def handle_event(self, event: Any, context=None):
-        """把任意事件直接交給 Lambda 入口（例如手動組出的背景 worker 事件）"""
-        return app.lambda_handler(event, context or lambda_context())
+        """把任意事件直接交給 Lambda 入口（例如手動組出的背景 worker 事件），入口依正式環境的流向選擇
+
+        - 背景 worker 事件（含 _async_worker 標記）而且 _worker_type 是 package：交給打包服務的入口，
+          因為正式環境裡這種事件是打包服務以自己的 ARN 派送給自己的
+        - 其他事件：交給原函式的入口
+
+        Args:
+            event: 要交給入口的事件
+            context: Lambda context；沒給時，打包服務的入口用打包服務的 context，原函式的入口用原函式的 context
+
+        Returns:
+            入口的回傳值
+        """
+        if isinstance(event, dict) and "_async_worker" in event and event.get("_worker_type") == "package":
+            return self.handle_event_at(Entry.PACKAGER, event, context)
+        return self.handle_event_at(Entry.PHOTO, event, context)
+
+    def handle_event_at(self, entry: Entry | str, event: Any, context=None):
+        """把任意事件直接交給指定的 Lambda 入口，用來測試某個入口對事件的反應（例如忽略不負責的 worker 事件）
+
+        Args:
+            entry: 要呼叫的入口，只能是 Entry 的兩個值（也可以直接傳 "photo" 或 "packager"），其他值會拋出 ValueError
+            event: 要交給入口的事件
+            context: Lambda context；沒給時，原函式的入口用原函式的 context，打包服務的入口用打包服務的 context
+
+        Returns:
+            入口的回傳值
+
+        Raises:
+            ValueError: entry 不是 Entry 的兩個值之一
+        """
+        try:
+            target = Entry(entry)
+        except ValueError:
+            valid_entries = [member.value for member in Entry]
+            raise ValueError(f"不認得的入口 {entry!r}，只能是 {valid_entries}") from None
+        if target is Entry.PHOTO:
+            return app.lambda_handler(event, context or lambda_context())
+        return packager_app.lambda_handler(event, context or packager_context())
 
     def pending_invocations(self) -> list[LambdaInvocation]:
         """列出已派送但還沒執行的非同步呼叫"""
         return self.lambda_client.invocations[self._executed_invocations :]
 
     def run_dispatched_workers(self) -> list[LambdaInvocation]:
-        """依派送順序執行所有還沒執行的非同步呼叫，回傳這次執行的呼叫"""
+        """依派送順序執行所有還沒執行的非同步呼叫，回傳這次執行的呼叫
+
+        每個呼叫依它的函式 ARN 交給對應的入口：原函式的 ARN 交給原函式的入口，
+        打包服務的 ARN 交給打包服務的入口，與正式環境「事件送到被呼叫的那支函式」相同。
+
+        Raises:
+            AssertionError: 呼叫的函式 ARN 不是原函式也不是打包服務，測試不知道該交給哪個入口
+        """
         executed = []
         while self._executed_invocations < len(self.lambda_client.invocations):
             invocation = self.lambda_client.invocations[self._executed_invocations]
             self._executed_invocations += 1
-            app.lambda_handler(invocation.payload, lambda_context())
+            if invocation.function_name == INVOKED_FUNCTION_ARN:
+                app.lambda_handler(invocation.payload, lambda_context())
+            elif invocation.function_name == PACKAGER_FUNCTION_ARN:
+                packager_app.lambda_handler(invocation.payload, packager_context())
+            else:
+                raise AssertionError(f"測試不知道要把送給 {invocation.function_name} 的非同步呼叫交給哪個入口")
             executed.append(invocation)
         return executed
 
@@ -114,18 +195,28 @@ def _make_extraction_result(total_images, successful_downloads, failure_download
     return DownloadResult(total_images, successful_downloads, failure_downloads, image_urls, errors, elapsed_time)
 
 
+def _invoke_packager(event: Any) -> Any:
+    """打包服務在 Lambda 替身上的處理函式：以打包服務自己的 context 呼叫打包服務的入口
+
+    原函式同步呼叫打包服務時，Lambda 替身會執行這個函式，與正式環境直接執行打包服務函式的流向相同。
+    """
+    return packager_app.lambda_handler(event, packager_context())
+
+
 def install_backend_fakes(test_case) -> Backend:
     """一次換上全部替身，測試結束時自動還原，回傳接好替身的後端
 
     接線位置：
     - storage.s3 模組唯一的 S3 client（_client）換成記憶體 S3
     - boto3.client 換成依服務回傳替身的工廠（派送 worker 時建立的 Lambda client 會拿到 Lambda 替身）
+    - Lambda 替身登記打包服務的處理函式：原函式以 PACKAGER_FUNCTION_NAME 同步呼叫時，會執行打包服務的入口
     - 擷取模組（extraction.naver）的 Playwright 擷取函式換成擷取替身
     - httpx.AsyncClient 換成走替身傳輸層的用戶端
     """
     events = EventLog()
     s3 = FakeS3(events)
     lambda_client = FakeLambda(events)
+    lambda_client.register(PACKAGER_FUNCTION_NAME, _invoke_packager)
     aws = FakeAwsClients(s3, lambda_client)
     extraction = FakeExtraction(_make_extraction_result)
     # 擷取 worker 會吞掉替身的例外，所以在測試結束時再檢查一次（先註冊，會在 patcher 還原之後才執行）
