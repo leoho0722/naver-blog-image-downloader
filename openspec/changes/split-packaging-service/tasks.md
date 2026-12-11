@@ -269,4 +269,5 @@
       - `PythonFunction`：只移除環境變數 `IMAGE_HOSTS`。
       - `PythonPolicy`：移除 `Metadata` 的 cfn-lint 標記；政策文件只移除 Sid `S3PackageStorage`（`packages/*` 的 PutObject、GetObject、HeadObject），`S3JobStorage`、`LambdaSelfInvoke`、`LambdaPackagerInvoke` 不變，套用後沒有任何 `packages/` 資源。
     - 15:58:06 刪除變更清單；之後 stack 沒有其他變更集，狀態仍是 `UPDATE_COMPLETE`，最後更新時間不變（2026-12-11T07:03:44Z）。
-    - 待合併後完成：合併時間（要在 21:06:20 之後）、Backend CD 與 Deploy Test 的結果、正式 API 的兩次打包、正式照片函式的角色政策。
+  - 擁有者決定（2026-12-11 台北時間 16 點左右）：不等滿 6 小時，可以立即合併，取代上面「距 3.6 的正式部署至少 6 小時」的合併前提，也取代驗證項的「兩者相距至少 6 小時」。接受的風險：第二個 PR 部署（15:06:20）前，排給照片函式的打包 worker 事件如果因為節流或錯誤還留在 Lambda 的非同步佇列，部署第三個 PR 之後送達時會被照片函式忽略，那筆打包會一直停在 `processing`，照片函式也不會留下日誌。合併前沒有另外查非同步事件的指標。
+    - 待合併後完成：合併時間（記錄與 15:06:20 相距多久）、Backend CD 與 Deploy Test 的結果、正式 API 的兩次打包、正式照片函式的角色政策。
