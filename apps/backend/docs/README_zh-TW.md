@@ -9,9 +9,10 @@
 ```text
 .
 ├── src/                        # 原始碼
-│   ├── app.py                  #   Lambda 入口點：背景事件交給 workers，其餘依 path 路由
+│   ├── app.py                  #   照片函式（原函式）的 Lambda 入口點：背景事件交給 workers（只執行這個入口負責的類型），其餘依 path 路由
+│   ├── packager_app.py         #   打包服務函式的 Lambda 入口點：背景事件交給 workers（只執行 package），其餘交給 packager/api.py 的內部 API
 │   ├── router.py               #   輕量級路由器（@route 裝飾器）
-│   ├── workers.py              #   背景 worker：@worker 註冊、dispatch 分派、invoke_async 自呼叫
+│   ├── workers.py              #   背景 worker：@worker 註冊、dispatch 依入口負責的類型分派、invoke_async 自呼叫、invoke_sync 同步呼叫另一支函式
 │   ├── routes/                 #   路由層：只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
 │   │   ├── __init__.py         #     匯入所有路由模組，觸發 @route 註冊
 │   │   └── photos.py           #     /api/photos — 圖片擷取與打包的 action 分派
@@ -24,6 +25,8 @@
 │   │   └── naver.py            #     Naver Blog 擷取（Playwright、去重、排序）與 photos worker
 │   ├── packager/               #   打包服務
 │   │   ├── __init__.py         #     套件標記（空檔）
+│   │   ├── api.py              #     打包服務的內部 API：request_package／get_package 的固定回傳格式與錯誤代號
+│   │   ├── client.py           #     照片函式呼叫打包服務的客戶端（讀 PACKAGER_FUNCTION_NAME，經 workers.invoke_sync 同步呼叫）
 │   │   ├── selection.py        #     indices 驗證、快取鍵、依索引選圖
 │   │   ├── filenames.py        #     ZIP 內檔名（所有任務共用一套規則）
 │   │   ├── fetcher.py          #     核准圖片主機清單（IMAGE_HOSTS）、網址與轉址驗證（所有任務）、被擋主機的 JSON 紀錄、併發下載
@@ -40,8 +43,8 @@
 │   └── response_builder.py     #   HTTP Response Builder（含 CORS headers）
 ├── tests/                      # 測試
 │   ├── build_config_support.py #   建置設定看守測試共用的輔助函式
-│   ├── flow_fakes.py           #   流程測試用的替身（記憶體 S3、Lambda、擷取與圖片下載）
-│   ├── flow_wiring.py          #   流程測試的接線（把替身接到後端模組）
+│   ├── flow_fakes.py           #   流程測試用的替身（記憶體 S3、Lambda（含同步呼叫）、擷取與圖片下載）
+│   ├── flow_wiring.py          #   流程測試的接線（把替身接到後端模組，並依函式分派到照片函式與打包服務兩個入口）
 │   ├── test_*.py               #   unittest 測試（含 test_architecture_boundaries.py 模組邊界看守）
 │   └── api.http                #   REST Client API 測試檔
 ├── Dockerfile                  # 容器映像定義（基底 mcr.microsoft.com/playwright/python:v1.65.3-noble，Python 3.12）
@@ -69,7 +72,7 @@ API_GATEWAY_ID=your_api_gateway_id
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
-**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`IMAGE_HOSTS` 等）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
+**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`IMAGE_HOSTS`、`PACKAGER_FUNCTION_NAME` 等）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
 
 ## 部署
 
@@ -88,6 +91,8 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 ```
 
 部署出問題時的回復、緊急程序與發版前檢查清單，請看 [`infra/README.md`](../../../infra/README.md) 的「回復與緊急程序」與「發版檢查清單」。
+
+> 打包服務函式分三個 PR 依序上線：先加入打包服務函式（不升版號）、再讓照片函式改成轉呼叫打包服務（後端 2.1.1）、最後讓照片函式交出打包權限（後端 2.1.2）。**第三個 PR 要距第二個 PR 的正式部署至少 6 小時才能合併**，讓部署前已排給照片函式的打包 worker 事件先處理完。步驟與回復順序見 [`infra/README.md`](../../../infra/README.md) 的「打包服務拆分的部署順序」。
 
 ## API 使用方式
 
@@ -174,10 +179,25 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 函式的記憶體、逾時、環境變數與執行角色權限都由 `infra/photo-resources.yaml` 管理，每次部署都會套用模板的值；不要在主控台或用 `aws lambda update-function-configuration` 手動改，下次部署會被蓋回。要調整就改模板，經 PR 審查後 bump 後端版號部署。
 
+同一份模板在每個環境建立兩支 Lambda 函式，共用同一個容器映像，各有自己的執行角色與日誌群組：
+
+| 函式 | 入口 | 負責 | 日誌群組 |
+|------|------|------|----------|
+| 照片函式（原函式） | `app.lambda_handler`（映像預設的入口） | `POST /api/photos` 的所有 action、擷取 worker；`package` 與 `package_status` 以同步呼叫轉給打包服務函式 | 照舊 |
+| 打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`） | `packager_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 打包的入口邏輯與打包 worker；不直接對外，沒有 API 路由 | `/aws/lambda/<stack 名稱>-python-packager` |
+
+兩支函式的設定相同：
+
 - **Memory**: 2048 MB
 - **Timeout**: 120 秒
 - **Ephemeral storage**: 512 MB
 - **Runtime**: Container Image
+
+打包服務相關的注意事項：
+
+- **`PACKAGER_FUNCTION_NAME`**：照片函式的環境變數，值是打包服務函式的名稱，由模板提供；照片函式靠它找到打包服務。沒設定時，通過識別碼檢查的打包請求會以未處理的錯誤結束（API 回 500）。
+- **被擋圖片主機的紀錄**：打包 worker 發現圖片網址不在核准主機清單（`IMAGE_HOSTS`）時，會印出一行 JSON 紀錄 `{"event": "image_host_blocked", ...}`。這筆紀錄寫在**打包服務函式**的日誌群組 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組；用 CloudWatch Logs Insights 查詢時要選打包服務的日誌群組，並以 `event = "image_host_blocked"` 篩選。
+- **並行名額**：帳戶的 Lambda 並行上限由所有函式共用，轉呼叫期間照片函式在等打包服務回應時，兩支函式同時各佔一個名額（共 2 個）。打包服務沒有名額而被拒絕時，照片函式回 HTTP 503「打包服務忙碌中，請稍後再試。」。
 
 ## 注意事項
 
