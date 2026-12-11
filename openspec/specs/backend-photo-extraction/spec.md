@@ -8,7 +8,7 @@ Python's regular photo extraction behind `POST /api/photos`: it accepts a Naver 
 
 ### Requirement: Python accepts regular extraction jobs asynchronously
 
-The `/api/photos` endpoint SHALL treat a request without `action`, or with `action: "download"`, as an extraction submission. When `blog_url` is present, Python SHALL store a new job at `jobs/{job_id}/{job_id}_results.json` with `job_id`, `status: "processing"`, the `blog_url`, `result: null`, and `created_at` in UTC Unix seconds, and SHALL store it before invoking the worker. Python SHALL then invoke its own function at the invoked function ARN with `InvocationType: "Event"` and the payload `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>, "blog_url": <blog_url>}`, and SHALL return HTTP 202 with `job_id` and `status: "processing"`. A submission without `blog_url` SHALL return HTTP 400 with `{"error": "缺少 blog_url 參數"}` and SHALL NOT write to S3 or invoke a worker. A request with an `action` outside `download`, `status`, `package`, and `package_status` SHALL return HTTP 400 with `{"error": "未知的 action: <action>"}`.
+The rules in this requirement SHALL apply only to a request whose body passes the request body check of the `backend-api-routes` requirement "The photo function rejects malformed request bodies"; a request whose body fails that check SHALL receive that requirement's HTTP 400 instead, including a request whose `action` would otherwise be unknown. The `/api/photos` endpoint SHALL treat a request without `action`, or with `action: "download"`, as an extraction submission. When `blog_url` is present, Python SHALL store a new job at `jobs/{job_id}/{job_id}_results.json` with `job_id`, `status: "processing"`, the `blog_url`, `result: null`, and `created_at` in UTC Unix seconds, and SHALL store it before invoking the worker. Python SHALL then invoke its own function at the invoked function ARN with `InvocationType: "Event"` and the payload `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>, "blog_url": <blog_url>}`, and SHALL return HTTP 202 with `job_id` and `status: "processing"`. A submission without `blog_url` SHALL return HTTP 400 with `{"error": "缺少 blog_url 參數"}` and SHALL NOT write to S3 or invoke a worker. A request with an `action` outside `download`, `status`, `package`, and `package_status` SHALL return HTTP 400 with `{"error": "未知的 action: <action>"}`.
 
 #### Scenario: Submit a blog URL
 
@@ -30,17 +30,19 @@ The `/api/photos` endpoint SHALL treat a request without `action`, or with `acti
 
 
 <!-- @trace
-source: 01-cover-python-backend-flows
-updated: 2026-12-09
+source: reject-malformed-request-body
+updated: 2026-12-11
+code:
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/router.py
+  - apps/backend/uv.lock
 tests:
-  - apps/backend/tests/flow_fakes.py
-  - apps/backend/tests/flow_wiring.py
-  - apps/backend/tests/test_ai_image_download.py
-  - apps/backend/tests/test_ai_job_state.py
-  - apps/backend/tests/test_ai_packaging.py
-  - apps/backend/tests/test_extraction_flow.py
-  - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_malformed_request_body.py
 -->
 
 ---

@@ -820,7 +820,7 @@ tests:
 ---
 ### Requirement: Photo function forwards package actions to the packaging service
 
-For `{"action": "package", ...}` and `{"action": "package_status", ...}` the photo function SHALL first check the required identifier: when `job_id` (for `package`) or `package_id` (for `package_status`) is missing, empty, or not a string, it SHALL return HTTP 400 with `缺少 job_id 參數` or `缺少 package_id 參數` without invoking the packaging service. For a request that passes this check, the photo function SHALL keep returning the same HTTP status codes and response bodies as before the split. It SHALL invoke the packaging service function named by the `PACKAGER_FUNCTION_NAME` environment variable exactly once with `InvocationType: "RequestResponse"`, with the AWS SDK's own retries turned off and with a read timeout shorter than the API's 30-second integration timeout, sending `request_package` with the request's `job_id` and its `indices` unchanged, or `get_package` with the request's `package_id`, and SHALL NOT retry. It SHALL map a returned error code to HTTP 400 for `invalid`, HTTP 404 for `not_found`, HTTP 409 for `not_ready`, and HTTP 500 for `malformed`, with the body `{"error": <message>}`. A successful `request_package` SHALL become HTTP 200 with `package_id`, `status`, `download_url`, `file_count`, and `file_size` when `cached` is true, and HTTP 202 with `package_id` and `status` otherwise. A successful `get_package` SHALL become HTTP 200 with `package_id`, `status`, `download_url`, `file_count`, and `file_size` for `completed`, HTTP 500 with `package_id`, `status`, and `error` for `failed`, and HTTP 200 with `package_id` and `status` for any other status. When the invocation is refused because the packaging service has no concurrency left, the photo function SHALL return HTTP 503 with `{"error": "打包服務忙碌中，請稍後再試。"}`. When `PACKAGER_FUNCTION_NAME` is missing, the invocation fails in any other way or reports a function error, the response is not a JSON object, or it carries an error code other than `invalid`, `not_found`, `not_ready`, and `malformed` (including `bad_request`), the photo function SHALL end with an unhandled error. The photo function SHALL NOT read or write any object under `packages/`.
+For `{"action": "package", ...}` and `{"action": "package_status", ...}` whose request body passes the request body check of the `backend-api-routes` requirement "The photo function rejects malformed request bodies", the photo function SHALL first check the required identifier; a request whose body fails that check SHALL receive that requirement's HTTP 400 without invoking the packaging service. The identifier check works as follows: when `job_id` (for `package`) or `package_id` (for `package_status`) is missing, empty, or not a string, it SHALL return HTTP 400 with `缺少 job_id 參數` or `缺少 package_id 參數` without invoking the packaging service. For a request that passes this check, the photo function SHALL keep returning the same HTTP status codes and response bodies as before the split. It SHALL invoke the packaging service function named by the `PACKAGER_FUNCTION_NAME` environment variable exactly once with `InvocationType: "RequestResponse"`, with the AWS SDK's own retries turned off and with a read timeout shorter than the API's 30-second integration timeout, sending `request_package` with the request's `job_id` and its `indices` unchanged, or `get_package` with the request's `package_id`, and SHALL NOT retry. It SHALL map a returned error code to HTTP 400 for `invalid`, HTTP 404 for `not_found`, HTTP 409 for `not_ready`, and HTTP 500 for `malformed`, with the body `{"error": <message>}`. A successful `request_package` SHALL become HTTP 200 with `package_id`, `status`, `download_url`, `file_count`, and `file_size` when `cached` is true, and HTTP 202 with `package_id` and `status` otherwise. A successful `get_package` SHALL become HTTP 200 with `package_id`, `status`, `download_url`, `file_count`, and `file_size` for `completed`, HTTP 500 with `package_id`, `status`, and `error` for `failed`, and HTTP 200 with `package_id` and `status` for any other status. When the invocation is refused because the packaging service has no concurrency left, the photo function SHALL return HTTP 503 with `{"error": "打包服務忙碌中，請稍後再試。"}`. When `PACKAGER_FUNCTION_NAME` is missing, the invocation fails in any other way or reports a function error, the response is not a JSON object, or it carries an error code other than `invalid`, `not_found`, `not_ready`, and `malformed` (including `bad_request`), the photo function SHALL end with an unhandled error. The photo function SHALL NOT read or write any object under `packages/`.
 
 #### Scenario: Keep the package responses after the split
 
@@ -877,40 +877,19 @@ For `{"action": "package", ...}` and `{"action": "package_status", ...}` the pho
 
 
 <!-- @trace
-source: split-packaging-service
+source: reject-malformed-request-body
 updated: 2026-12-11
 code:
-  - apps/backend-go/README.md
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
-  - apps/backend/src/packager/api.py
-  - apps/backend/src/packager/client.py
-  - apps/backend/src/packager_app.py
-  - apps/backend/src/routes/photos.py
-  - apps/backend/src/storage/s3.py
-  - apps/backend/src/workers.py
+  - apps/backend/src/router.py
   - apps/backend/uv.lock
-  - infra/README.md
-  - infra/account-bootstrap.yaml
-  - infra/photo-resources.yaml
 tests:
-  - apps/backend-go/infra_contract_test.go
-  - apps/backend/tests/flow_fakes.py
-  - apps/backend/tests/flow_wiring.py
-  - apps/backend/tests/test_ai_packaging.py
-  - apps/backend/tests/test_architecture_boundaries.py
-  - apps/backend/tests/test_flow_fakes_lambda.py
-  - apps/backend/tests/test_package_forwarding.py
-  - apps/backend/tests/test_packager_service.py
-  - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_workers.py
-  - infra/contract/account/account_bootstrap_test.go
-  - infra/contract/shared/helpers_test.go
-  - infra/contract/shared/photo_resources_test.go
+  - apps/backend/tests/test_malformed_request_body.py
 -->
 
 ---

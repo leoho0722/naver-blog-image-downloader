@@ -106,7 +106,7 @@
 
 ## 4. 上線後驗收
 
-- [ ] 4.1 [after: 3.1, 3.2] 合併並由 Backend CD 把後端 2.1.4 部署到正式環境後，主對話以 `curl` 對正式 API 驗收入口的新行為：
+- [x] 4.1 [after: 3.1, 3.2] 合併並由 Backend CD 把後端 2.1.4 部署到正式環境後，主對話以 `curl` 對正式 API 驗收入口的新行為：
   - **部署確認**：以 `gh run list --workflow "Backend CD"` 確認包含這個 change 的那次部署是 `success`，且 `backend-v2.1.4` 的 release 已建立。
   - **網址**：以 `apps/backend/.env` 的 `API_GATEWAY_ID` 與 `AWS_REGION` 組成 `https://<API_GATEWAY_ID>.execute-api.<AWS_REGION>.amazonaws.com/default/api/photos`。這和 `tests/api.http`、正式網站用的網址相同（2026-12-11 已比對）。輸出時不印出 API ID，也不讀取 `.env` 裡的 AWS 金鑰。
   - **要擋下的請求**（`\ud800` 是 6 個 ASCII 字元的跳脫寫法，以 `--data-raw` 原樣送出）：
@@ -123,3 +123,18 @@
     - 要擋下的四個請求都回 HTTP 400，本文能以 UTF-8 嚴格解碼、是合法 JSON，`error` 是 `請求內容格式錯誤，請檢查輸入後再試一次。`。
     - 對照請求分別回 HTTP 400「缺少 blog_url 參數」與 HTTP 400「未知的 action: zip」。
     - #113 與 #106 已經關閉。
+  - **驗收紀錄**（2026-12-11，台北時間）：
+    - 部署：PR #117 於 21:14:21 合併（merge commit `ab0a0db`）；Backend CD（run 48790215580）於 21:21:58 完成，`Build image`、`Deploy to production`、`Release Notes & GitHub Release` 三個 job 都是 `success`；`backend-v2.1.4` 於 21:21:53 發布，tag 指向 `ab0a0db`。
+    - 21:22 以 `curl --data-raw` 對正式 API 送出（網址依上面的組法，輸出時未印出 API ID，也沒有讀取 AWS 金鑰），六個請求都符合預期：
+
+      | 請求內容 | 回應 |
+      | --- | --- |
+      | `{"action": "status", "job_id": "\ud800"}` | HTTP 400 `{"error": "請求內容格式錯誤，請檢查輸入後再試一次。"}` |
+      | `{"action": "\ud800"}` | HTTP 400，同上 |
+      | `{` | HTTP 400，同上 |
+      | `{"action": "package", "job_id": "<隨機 UUID>", "indices": [NaN]}` | HTTP 400，同上 |
+      | `{"action": "download"}`（對照） | HTTP 400 `{"error": "缺少 blog_url 參數"}`，和部署前相同 |
+      | `{"action": "zip"}`（對照） | HTTP 400 `{"error": "未知的 action: zip"}`，和部署前相同 |
+
+    - 六個回應的本文都能以 UTF-8 嚴格解碼，也都是合法 JSON；要擋下的四個請求部署前是三個 HTTP 500、一個帶回跳脫文字的 400。
+    - #113 於 21:14:22、#106 於 21:14:23 由 PR #117 合併時自動關閉。
