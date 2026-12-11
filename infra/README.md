@@ -482,8 +482,9 @@ Backend CD（Python）、Backend Go CD 與 Platform CD 各自獨立、可能同�
      2. 以 Deploy Test 部署這個 PR 的分支演練（模板沒有改，不必暫停 Deploy Test）：對測試 API 打包一般任務與 AI 任務（新建、快取命中、`package_status` 到完成），並試四種拒絕情況（照片選擇格式錯誤、任務不存在、任務尚未完成、AI 任務資料格式錯誤）。確認打包 worker 的紀錄在 `/aws/lambda/test-photo-resources-python-packager`，照片函式的日誌群組沒有打包 worker 的紀錄。記下閒置後第一個 `package` 請求的耗時：超過 15 秒就停下來，重新決定照片函式同步呼叫的 25 秒讀取逾時（它必須短於 API Gateway 的 30 秒整合逾時）。
      3. 預覽正式 stack 的變更清單（做法見下方）。
    - 合併後：Backend CD 建立正式的打包服務並更新照片函式。確認 export `prod-PackagerFunctionArn` 存在，對正式 API 各打包並下載一次一般任務與 AI 任務，打包 worker 的紀錄在打包服務的日誌群組。**記下 Backend CD 的 `deploy` job 完成的時間**，第三個 PR 的 6 小時從這一刻起算（這次是 2026-12-11 15:06:20 台北時間）。
-3. **第三個 PR（後端 2.1.2）**：照片函式交出 `packages/*` 權限（Python 受管政策移除 `S3PackageStorage`，測試環境另外移除 `S3PackageUploadAbort`）與 `IMAGE_HOSTS`，`app.py` 不再匯入 `packager.worker`，`WORKER_TYPES` 只剩 `{"photos"}`；之後照片函式收到 `package` 的 worker 事件會直接忽略（不寫 S3、不呼叫函式、不拋錯），邊界測試也看守照片函式的匯入鏈不含 `packager.worker` 與 `packager.service`。
-   - **要距第二個 PR 的正式部署至少 6 小時才能合併**。原因：photo-resources 模板沒有設定 `EventInvokeConfig`，Lambda 預設把非同步事件保留最長 6 小時；第二個 PR 部署前已排給照片函式的打包 worker 事件，要在照片函式還有權限與打包 worker 的時候處理完。太早合併的話，這些事件會被忽略，對應的打包就一直停在 `processing`。
+3. **第三個 PR（已完成，後端 2.1.2，2026-12-11 16:09:22 台北時間正式部署）**：照片函式交出 `packages/*` 權限（Python 受管政策移除 `S3PackageStorage`，測試環境另外移除 `S3PackageUploadAbort`）與 `IMAGE_HOSTS`，`app.py` 不再匯入 `packager.worker`，`WORKER_TYPES` 只剩 `{"photos"}`；之後照片函式收到 `package` 的 worker 事件會直接忽略（不寫 S3、不呼叫函式、不拋錯），邊界測試也看守照片函式的匯入鏈不含 `packager.worker` 與 `packager.service`。
+   - **原計畫要距第二個 PR 的正式部署至少 6 小時才合併**。原因：photo-resources 模板沒有設定 `EventInvokeConfig`，Lambda 預設把非同步事件保留最長 6 小時；第二個 PR 部署前已排給照片函式的打包 worker 事件，要在照片函式還有權限與打包 worker 的時候處理完。太早合併的話，這些事件會被忽略，對應的打包就一直停在 `processing`。
+   - 實際執行：擁有者決定提早合併，16:03:39 合併，距第二個 PR 的部署 57 分 19 秒。合併後檢查正式 bucket 當天的打包文件，全部是 `completed`，沒有打包停在 `processing`。每個打包 worker 事件都對應一份建立時就是 `processing` 的打包文件，沒有這種文件就代表佇列裡沒有還沒處理的事件。日後要提早合併類似的變更，可以用同樣的方法確認。
    - 合併前（這個 PR 改了模板，Deploy Test 又固定取 `main` 的模板，所以要先暫停 Deploy Test，本機用分支模板演練）：
      1. 以 Deploy Test 部署這個 PR 的分支，建置並推送它的映像（這時模板仍取自 `main`）。
      2. `gh workflow disable deploy-test.yml` 暫停 Deploy Test。
@@ -1424,7 +1425,6 @@ API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都�
 - [ ] **Go 線**：Go 程式、`infra/ai-parser.yaml` 或 `infra/params/prod-ai-parser.json` 有變動，已 bump `apps/backend-go/VERSION`（沒 bump，Backend Go CD 只會略過並輸出 notice，變更不會部署）。
 - [ ] 需要程式配合的路由或整合變更（新增 Python 或 Go 的路由、改整合屬性或 CORS 標頭），已拆成兩個 PR：先 bump 提供方（後端或 Go）的版號、確認它的 CD 成功，再以另一個 PR bump 平台版號（見「三條發版線的部署順序」）。
 - [ ] 新增或移除 photo-storage 的 export，或函式線要開始（停止）匯入它時，已依「三條發版線的部署順序」拆成多個 PR，先後順序正確；export 的**值**要改（換 bucket、拆 bucket）時，改走過渡參數流程，不在同一個 PR 直接改。
-- [ ] **打包服務拆分的第三個 PR**（照片函式交出 `packages/*` 權限，後端 2.1.2）：距第二個 PR 的正式部署（Backend CD 的 `deploy` job 完成）至少 6 小時；合併前已預覽正式 stack 的變更清單（見「打包服務拆分的部署順序」）。
 - [ ] Backend CI（含模板檢查）、Backend Go CI、Platform CI、Infra CI 都通過（只有路徑有變動的 CI 會執行）。
 - [ ] **共用模板或參數檔的變更，已經在測試環境預演過**：在本機以 `naver-test-deployer` 把這個分支的模板部署到測試環境（見「本機部署測試環境」，用 Deploy Test 不行，它固定使用 `main` 的模板；預演到合併之間有人執行 Deploy Test，會以 `main` 的模板蓋掉預演的結果，需要時先以 `gh workflow disable deploy-test.yml` 暫停，合併後再以 `gh workflow enable deploy-test.yml` 恢復）；或者合併後、bump 版號之前，先在 `main` 手動執行一次 Deploy Test，確認成功再 bump（這次合併對應的 CD 會因版號未 bump 而略過，屬於預期）。後一種做法的前提是目前宣告的版號已有對應的發版 tag：CD 判斷的是 tag 是否存在，不是這次有沒有 bump，上一次部署失敗而還沒有 tag 時，合併後 CI 成功就會觸發正式部署，等不到預演；這時只能在合併前用分支的模板在本機預演。
 - [ ] 變更 IAM 權限、API 路由或刪除政策時，PR 說明有寫預期的變更集內容。

@@ -341,6 +341,7 @@ ACTION_REQUESTS = (
 class ResponseMappingTest(ForwardingTestCase):
     """打包服務的結果轉成 HTTP 回應（spec 的 Example：Responses built from packaging service results）"""
 
+    # spectra-scenario: backend-image-packaging / Keep the package responses after the split
     # spectra-scenario: backend-image-packaging / Keep the package responses after the split / Responses built from packaging service results
     def test_build_the_response_from_the_packaging_service_result(self):
         """範例表的每一列：狀態碼與回應欄位依表而定，欄位值來自打包服務的結果，只同步呼叫一次，原函式沒有碰 S3"""
@@ -361,6 +362,7 @@ class ResponseMappingTest(ForwardingTestCase):
                 if case.service_result is None:
                     self.assertEqual(backend.lambda_client.sync_invocations[0].outcome, SYNC_THROTTLED)
 
+    # spectra-scenario: backend-image-packaging / Keep the package responses after the split
     # spectra-scenario: backend-image-packaging / Keep the package responses after the split / Responses built from packaging service results
     def test_map_each_error_code_the_same_way_for_both_actions(self):
         """四個錯誤代號對應的狀態碼固定：不論是 package 還是 package_status，回應本文都只有打包服務給的 error"""
@@ -378,6 +380,7 @@ class ResponseMappingTest(ForwardingTestCase):
                     self.assertEqual(len(backend.lambda_client.sync_invocations), 1)
                     self.assert_photo_function_alone(backend)
 
+    # spectra-scenario: backend-image-packaging / Keep the package responses after the split
     # spectra-scenario: backend-image-packaging / Keep the package responses after the split / Responses built from packaging service results
     def test_ignore_package_fields_that_the_response_does_not_carry(self):
         """處理中的打包內容帶著六個欄位，但回應只放 package_id 與 status；failed 以外的狀態不會洩漏 error 欄位"""
@@ -429,6 +432,7 @@ class IdentifierCheckTest(ForwardingTestCase):
         self.assertEqual(response_body(response), {"error": message})
         self.assert_no_service_call(backend)
 
+    # spectra-scenario: backend-image-packaging / Reject a missing identifier before calling the packaging service
     # spectra-scenario: backend-image-packaging / Reject a missing identifier before calling the packaging service / Identifiers rejected by the photo function
     def test_reject_the_identifiers_in_the_spec_before_calling_the_packaging_service(self):
         """範例表的每一列：回 HTTP 400 與表列的訊息，同步呼叫的清單是空的，S3 也沒有任何呼叫"""
@@ -436,6 +440,7 @@ class IdentifierCheckTest(ForwardingTestCase):
             with self.subTest(case_name=case_name):
                 self.assert_rejected(request, message)
 
+    # spectra-scenario: backend-image-packaging / Reject a missing identifier before calling the packaging service
     # spectra-scenario: backend-image-packaging / Reject a missing identifier before calling the packaging service / Identifiers rejected by the photo function
     def test_reject_other_identifiers_that_are_not_non_empty_strings(self):
         """null、布林值、物件、清單、0 與空字串這類不是非空字串的識別碼，同樣在原函式回 HTTP 400"""
@@ -503,6 +508,7 @@ UNHANDLED_FAILURE_CASES = (
 class FailedServiceCallTest(ForwardingTestCase):
     """打包服務的呼叫失敗（spec 的 Example：Failed packaging service calls）：只呼叫一次，不重試"""
 
+    # spectra-scenario: backend-image-packaging / Fail without retry when the packaging service call fails
     # spectra-scenario: backend-image-packaging / Fail without retry when the packaging service call fails / Failed packaging service calls
     def test_answer_503_when_the_packaging_service_is_throttled(self):
         """打包服務沒有並行名額、呼叫被拒絕：回 HTTP 503 與忙碌訊息；只嘗試一次，沒有重試，也沒有碰 S3"""
@@ -519,6 +525,7 @@ class FailedServiceCallTest(ForwardingTestCase):
                 self.assertEqual(backend.lambda_client.sync_invocations[0].outcome, SYNC_THROTTLED)
                 self.assert_photo_function_alone(backend)
 
+    # spectra-scenario: backend-image-packaging / Fail without retry when the packaging service call fails
     # spectra-scenario: backend-image-packaging / Fail without retry when the packaging service call fails / Failed packaging service calls
     def test_end_with_an_unhandled_error_when_the_call_fails(self):
         """函式錯誤、內容不是 JSON 物件、bad_request：原函式拋出 ServiceInvocationError（API 回 500），只嘗試一次"""
@@ -534,6 +541,7 @@ class FailedServiceCallTest(ForwardingTestCase):
                     self.assertEqual(len(backend.lambda_client.sync_invocations), 1)
                     self.assert_photo_function_alone(backend)
 
+    # spectra-scenario: backend-image-packaging / Fail without retry when the packaging service call fails
     # spectra-scenario: backend-image-packaging / Fail without retry when the packaging service call fails / Failed packaging service calls
     def test_report_the_function_error_of_the_packaging_service(self):
         """打包服務的處理函式拋出例外時，Lambda 替身回 FunctionError，例外訊息帶著函式名稱與錯誤內容，方便查日誌"""
@@ -549,6 +557,7 @@ class FailedServiceCallTest(ForwardingTestCase):
         self.assertEqual(call.outcome, SYNC_FUNCTION_ERROR)
         self.assertIsInstance(call.error, RuntimeError)
 
+    # spectra-scenario: backend-image-packaging / Fail without retry when the packaging service call fails
     # spectra-scenario: backend-image-packaging / Fail without retry when the packaging service call fails / Failed packaging service calls
     def test_name_the_code_when_the_error_code_is_not_known(self):
         """打包服務回報的錯誤代號不在對應表裡（包括 bad_request）：例外訊息帶著代號，方便查日誌"""
@@ -832,6 +841,7 @@ IGNORED_PHOTO_EVENTS = (
 class IgnoredWorkerEventTest(unittest.TestCase):
     """原函式收到不負責的 worker 事件時直接忽略"""
 
+    # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run / Ignored worker events
     def test_ignore_a_worker_event_that_the_photo_function_does_not_run(self):
         """原函式回傳 None：沒有任何 S3 呼叫、沒有任何函式呼叫（同步與非同步都沒有），也沒有擷取或下載圖片

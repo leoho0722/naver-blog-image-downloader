@@ -519,6 +519,7 @@ INVALID_INDICES_VALUES = (
 class ErrorCodesTest(PackagerServiceTestCase):
     """規則失敗時回固定的錯誤代號與訊息（spec 的 Example：Error codes）"""
 
+    # spectra-scenario: backend-image-packaging / Report a rule failure as an error code
     # spectra-scenario: backend-image-packaging / Report a rule failure as an error code / Error codes
     def test_report_each_rule_failure_as_an_error_code(self):
         """每種規則失敗都回 ok 為 false、對應的代號與訊息、retryable 為 false；沒有建立打包，也沒有派送 worker"""
@@ -537,6 +538,7 @@ class ErrorCodesTest(PackagerServiceTestCase):
                 self.assertEqual(backend.s3.keys("packages/"), [])
                 self.assert_nothing_created(backend)
 
+    # spectra-scenario: backend-image-packaging / Report a rule failure as an error code
     # spectra-scenario: backend-image-packaging / Report a rule failure as an error code / Error codes
     def test_report_invalid_indices_without_touching_s3(self):
         """indices 格式錯誤時回 invalid：先驗證格式，所以連任務文件都沒有讀取，沒有任何 S3 呼叫"""
@@ -620,6 +622,7 @@ class UnrecognizedRequestsTest(PackagerServiceTestCase):
         self.assertEqual(backend.lambda_client.invocations, [])
         self.assertEqual(stored_documents(backend), documents_before)
 
+    # spectra-scenario: backend-image-packaging / Reject an unrecognized request
     # spectra-scenario: backend-image-packaging / Reject an unrecognized request / Unrecognized requests
     def test_reject_the_unrecognized_requests_in_the_spec(self):
         """spec 範例表的六種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫"""
@@ -627,6 +630,7 @@ class UnrecognizedRequestsTest(PackagerServiceTestCase):
             with self.subTest(case_name=case_name):
                 self.assert_bad_request(event)
 
+    # spectra-scenario: backend-image-packaging / Reject an unrecognized request
     # spectra-scenario: backend-image-packaging / Reject an unrecognized request / Unrecognized requests
     def test_reject_other_malformed_requests(self):
         """補充的格式錯誤請求（不是物件、op 或識別碼的型別與內容不對）一律回 bad_request，不拋出例外"""
@@ -662,6 +666,7 @@ class WorkerEventsTest(PackagerServiceTestCase):
         self.assertEqual(backend.images.requested_urls, [])
         self.assertEqual(stored_documents(backend), documents_before)
 
+    # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run / Ignored worker events
     def test_ignore_worker_events_that_the_packaging_service_does_not_run(self):
         """不是 package 的 worker 事件（不認得的類型、photos、沒帶類型）都被忽略；同一個行程已載入擷取 worker 也一樣"""
@@ -672,6 +677,7 @@ class WorkerEventsTest(PackagerServiceTestCase):
 
                 self.assert_event_ignored(backend, event)
 
+    # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run / Ignored worker events
     def test_any_async_worker_value_marks_a_worker_event(self):
         """事件只要含 _async_worker 這個鍵就是 worker 事件，不管值是什麼；類型不是字串時也只是被忽略，不拋錯
