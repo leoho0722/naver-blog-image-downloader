@@ -37,7 +37,7 @@
 
 ## 2. 測試環境演練與上線
 
-- [ ] 2.1 [after: 1.4] 測試環境演練：兩支測試函式忽略事件時，各自的日誌群組查得到 `worker_event_ignored` 紀錄。
+- [x] 2.1 [after: 1.4] 測試環境演練：兩支測試函式忽略事件時，各自的日誌群組查得到 `worker_event_ignored` 紀錄。
   - 以 Deploy Test 部署這個分支到測試環境。觸發 Deploy Test，與直接呼叫函式要用哪個 AWS profile，都先經擁有者同意。
   - 以 `RequestResponse` 直接呼叫兩支函式：
     - `test-photo-resources-python-photo-parser` 收 `{"_async_worker": true, "_worker_type": "package", "package_id": "rehearsal-p1", "job_id": "rehearsal-job"}`。
@@ -46,6 +46,18 @@
   - 驗證：前兩次呼叫都回 `null`、沒有 `FunctionError`。CloudWatch Logs Insights 以 `event = "worker_event_ignored"` 在兩個日誌群組各查到一行，欄位與 spec 規則相符：照片函式是 `not_accepted`、`package`、`["photos"]`，帶 `job_id` 與 `package_id`；打包服務是 `not_accepted`、`photos`、`["package"]`，帶 `job_id`。
   - 第三次呼叫：Lambda 接受這個內容時，同樣要回 `null`、沒有 `FunctionError`，照片函式的日誌群組查到一行 `not_accepted`、`thumbnail`、`["photos"]` 的紀錄，原始文字裡的 `job_id` 是 `\ud800` 跳脫。Lambda 拒收（例如 `InvalidRequestContentException`）時，記下錯誤代碼與訊息，代表這種事件送不進函式。
   - 在本任務下記錄呼叫時間、查到的紀錄與每行的長度（位元組）。長度用來確認 design 對日誌量的估計。
+  - 演練紀錄（2026-12-11，擁有者同意；台北時間；AWS 操作都用 `naver-test-deployer`）：
+    1. 以 Deploy Test 部署 `fix/log-ignored-worker-events`（commit `59f5d77`，run 48753588038）：17:23:14 觸發，建置 17:25:43 完成，部署 17:30:29 完成，結論 `success`。兩支測試函式換到同一個新映像（`test-python-photo-parser@sha256:43b89f5a…`），`LastUpdateStatus` 都是 `Successful`。
+    2. 以 `RequestResponse` 直接呼叫（時間是 CLI 送出請求的時間）：
+       - 17:31:34 照片函式收 `package` 事件：`StatusCode` 200，回 `null`，沒有 `FunctionError`。
+       - 17:31:38 打包服務收 `photos` 事件：`StatusCode` 200，回 `null`，沒有 `FunctionError`。
+       - 17:31:40 照片函式收 `job_id` 是 `\ud800` 的事件：Lambda 接受這個內容，`StatusCode` 200，回 `null`，沒有 `FunctionError`。
+    3. Logs Insights 以 `filter event = "worker_event_ignored"` 查兩個日誌群組（17:30 起），查到 3 行，一次呼叫剛好一行，欄位都與 spec 規則相符：
+       - 17:31:38.670 照片函式，172 位元組：`{"event": "worker_event_ignored", "reason": "not_accepted", "worker_type": "package", "accepted_types": ["photos"], "job_id": "rehearsal-job", "package_id": "rehearsal-p1"}`
+       - 17:31:40.384 打包服務，142 位元組：`{"event": "worker_event_ignored", "reason": "not_accepted", "worker_type": "photos", "accepted_types": ["package"], "job_id": "rehearsal-job"}`（事件的 `blog_url` 沒有寫進紀錄）
+       - 17:31:40.900 照片函式，137 位元組：`{"event": "worker_event_ignored", "reason": "not_accepted", "worker_type": "thumbnail", "accepted_types": ["photos"], "job_id": "\ud800"}`。原始文字裡是 `\ud800` 跳脫，解析後是原本的代理字元。
+    4. 每行長度（不含結尾換行）實測 137–172 位元組，比 design 估計的 150–250 位元組略短；一次忽略只多一行這個長度，日誌量不必另外處理。
+    5. `naver-test-deployer` 可以直接呼叫兩支測試函式，也可以用 Logs Insights（`logs:StartQuery`）查詢這兩個測試日誌群組。
 - [ ] 2.2 [after: 2.1] 擁有者合併後，確認正式環境已部署 2.1.3。
   - 驗證：Backend CD 的 `deploy` job 成功，`backend-v2.1.3` 的 tag 與 GitHub Release 存在。正式的照片函式與打包服務函式都更新成這次的映像：讀取函式設定要用哪個 AWS profile，先經擁有者同意。
   - 正式環境不另外送事件測試。在本任務下記錄部署完成時間。
