@@ -2,14 +2,18 @@
 
 這些規則寫在 Spectra change 02-split-python-backend-by-responsibility 的設計裡。
 這個測試把它們變成會自動失敗的檢查，避免之後的改動不小心把邊界悄悄打破：
-- S3 唯一出口：只有 storage/s3.py 建立 S3 client、匯入 botocore；
+- S3 唯一出口：只有 storage/s3.py 建立 S3 client；
   只有它與 workers.py（呼叫 Lambda）可以匯入 boto3。
+- botocore 的匯入：storage/s3.py 可以匯入 botocore（轉換 S3 的錯誤）；
+  workers.py 只能匯入 botocore.config（用 Config 關閉同步呼叫的 SDK 重試）；其他模組都不行。
 - 存放位置唯一定義：jobs/ 與 packages/ 開頭的 S3 路徑只在 storage/keys.py 出現，
   之後調整存放位置（例如 GitHub issue #72）只需要改那一個檔案。
 - 匯入方向：routes／worker → service → repository → storage。
   只有 jobs/ 底下的模組可以匯入 jobs.repository，只有 packager/ 底下的模組可以匯入 packager.repository，
   只有這兩個 repository 可以匯入 storage；跨套件只能經由對方的 service。
 - 舊的 job_store 套件已經移除，src 底下的 job_store 資料夾不能再有任何 .py 檔。
+- 打包服務入口不載入擷取程式：從 src/packager_app.py 出發的匯入鏈（含函式裡的匯入、匯入子模組時一併載入的上層套件）
+  不能包含 extraction 或 playwright，違反時列出完整的匯入鏈與每一步的位置。
 
 做法：不匯入任何後端模組，只用 ast 解析 src/ 底下每個 .py 檔，所以不需要 AWS 設定，也不會真的連到 S3。
 字串與匯入都以語法樹比對，註解與 docstring 裡提到路徑不會誤判。
@@ -20,7 +24,8 @@ import ast
 import functools
 import pathlib
 import unittest
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 # SRC_DIR 是後端原始碼資料夾（apps/backend/src），所有看守都只掃描這個資料夾底下的 .py 檔
@@ -29,11 +34,17 @@ SRC_DIR = pathlib.Path(__file__).resolve().parent.parent / "src"
 # JOB_STORE_DIR 是已移除的舊 S3 儲存套件的位置，裡面不能再有任何 .py 檔
 JOB_STORE_DIR = SRC_DIR / "job_store"
 
-# S3_CLIENT_FILE 是整個後端唯一可以建立 S3 client、匯入 botocore 的檔案（相對於 src 的路徑）
+# S3_CLIENT_FILE 是整個後端唯一可以建立 S3 client、可以匯入任何 botocore 模組的檔案（相對於 src 的路徑）
 S3_CLIENT_FILE = "storage/s3.py"
 
+# WORKERS_FILE 是呼叫 Lambda 的檔案（相對於 src 的路徑）：可以匯入 boto3，botocore 只能匯入 BOTOCORE_CONFIG_MODULE
+WORKERS_FILE = "workers.py"
+
 # BOTO3_IMPORT_FILES 是可以匯入 boto3 的檔案：storage/s3.py 連 S3，workers.py 呼叫 Lambda
-BOTO3_IMPORT_FILES = frozenset({S3_CLIENT_FILE, "workers.py"})
+BOTO3_IMPORT_FILES = frozenset({S3_CLIENT_FILE, WORKERS_FILE})
+
+# BOTOCORE_CONFIG_MODULE 是 WORKERS_FILE 唯一可以匯入的 botocore 模組，用來關閉 SDK 對同步呼叫的自動重試
+BOTOCORE_CONFIG_MODULE = "botocore.config"
 
 # KEYS_FILE 是所有 S3 存放位置的唯一定義處（相對於 src 的路徑）
 KEYS_FILE = "storage/keys.py"
@@ -43,6 +54,13 @@ KEY_PREFIXES = ("jobs/", "packages/")
 
 # REPOSITORY_FILES 是兩個 repository，也是唯一可以匯入 storage 的檔案（相對於 src 的路徑）
 REPOSITORY_FILES = frozenset({"jobs/repository.py", "packager/repository.py"})
+
+# PACKAGER_ENTRY_MODULE 是打包服務的入口模組（src/packager_app.py）：匯入鏈從這裡開始往下展開
+PACKAGER_ENTRY_MODULE = "packager_app"
+
+# PACKAGER_FORBIDDEN_MODULES 是打包服務的匯入鏈不能出現的模組：擷取套件與 Playwright。
+# 打包服務換入口的好處（不載入 Playwright）建立在它們不會被載入上
+PACKAGER_FORBIDDEN_MODULES = ("extraction", "playwright")
 
 # _DOCSTRING_OWNERS 是可以有 docstring 的語法節點類型：模組、類別與函式（含 async 函式）
 _DOCSTRING_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
@@ -72,6 +90,28 @@ class ImportStatement:
     candidates: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class ImportHop:
+    """匯入鏈上的一步：某個檔案的某一行，匯入了鏈上的下一個模組"""
+
+    # path 是這個 import 敘述所在的檔案，相對於 src 的路徑
+    path: str
+    # line 是這個 import 敘述所在的行號
+    line: int
+    # imported 是這個敘述匯入的模組名稱
+    imported: str
+
+
+@dataclass(frozen=True)
+class ImportWalk:
+    """從入口模組出發展開匯入鏈的結果"""
+
+    # reached 是從入口出發能到達的 src 內模組，對應到第一條（最短的）到達它的匯入鏈；入口自己的匯入鏈是空的
+    reached: dict[str, tuple[ImportHop, ...]]
+    # violations 是每個違規匯入各一行說明：完整的匯入鏈，加上每一步的檔案與行號
+    violations: list[str]
+
+
 def build_source(path: str, code: str) -> SourceFile:
     """由相對於 src 的路徑與原始碼文字建立 SourceFile，並推出模組名稱與所在套件。
 
@@ -87,6 +127,11 @@ def build_source(path: str, code: str) -> SourceFile:
         package=".".join(relative.parent.parts),
         tree=ast.parse(code, filename=path),
     )
+
+
+def build_sources(files: dict[str, str]) -> list[SourceFile]:
+    """由「相對於 src 的路徑 → 原始碼文字」建立一組 SourceFile，給展開匯入鏈的小段測試使用。"""
+    return [build_source(path, code) for path, code in files.items()]
 
 
 @functools.cache
@@ -179,6 +224,68 @@ def disallowed_importers(module: str, is_allowed: Callable[[str], bool]) -> list
     return violations
 
 
+def _module_and_parents(name: str) -> list[str]:
+    """列出模組本身與它所有的上層套件：a.b.c 會得到 a、a.b、a.b.c。
+
+    匯入子模組時，Python 也會先載入上層套件的 __init__.py，所以展開匯入鏈時要一併跟進。
+    """
+    parts = name.split(".")
+    return [".".join(parts[: count + 1]) for count in range(len(parts))]
+
+
+def format_import_chain(entry: str, hops: Sequence[ImportHop]) -> str:
+    """把匯入鏈整理成一行說明：先列模組名稱的鏈，再列每一步 import 敘述的檔案與行號。
+
+    例如 packager_app → packager.worker → extraction.naver（packager_app.py:8、packager/worker.py:12）。
+    """
+    names = " → ".join([entry, *(hop.imported for hop in hops)])
+    locations = "、".join(format_location(hop.path, hop.line) for hop in hops)
+    return f"{names}（{locations}）"
+
+
+def walk_imports(entry: str, forbidden_modules: Iterable[str], sources: Iterable[SourceFile]) -> ImportWalk:
+    """從入口模組出發，沿著 src 內部模組的匯入遞迴展開，找出匯入了禁止模組的地方。
+
+    - 含寫在函式裡面的匯入；from a import b 的兩個候選（a 與 a.b）只要是 src 內的模組都會跟進。
+    - 匯入子模組也代表載入它的上層套件，所以上層套件的 __init__.py 也會跟進。
+    - 候選名稱等於禁止模組、或是它底下的子模組就算違規；違規的模組不再往下展開，只記下匯入鏈。
+    - 同一個 import 敘述只回報一次；每個模組只展開一次，所以匯入循環不會讓展開停不下來。
+    - 不在 sources 裡的模組（標準函式庫、第三方套件）不展開，只檢查它們是不是禁止模組。
+
+    Args:
+        entry: 入口模組名稱，例如 packager_app；找不到時直接讓測試失敗，不默默回傳空結果
+        forbidden_modules: 匯入鏈不能出現的模組名稱，例如 extraction、playwright
+        sources: 要展開的原始碼檔案
+
+    Returns:
+        ImportWalk: 能到達的 src 模組，以及每個違規匯入的一行說明
+    """
+    by_module = {source.module: source for source in sources}
+    if entry not in by_module:
+        raise AssertionError(f"src/ 底下找不到入口模組 {entry}，看守的掃描範圍或入口名稱可能寫錯了")
+    forbidden = tuple(forbidden_modules)
+    reached: dict[str, tuple[ImportHop, ...]] = {entry: ()}
+    violations: list[str] = []
+    queue = deque([entry])
+    while queue:
+        module = queue.popleft()
+        source = by_module[module]
+        for statement in find_imports(source):
+            forbidden_hit = None
+            for candidate in statement.candidates:
+                if any(_matches_module(candidate, name) for name in forbidden):
+                    forbidden_hit = forbidden_hit or candidate
+                    continue
+                for name in _module_and_parents(candidate):
+                    if name in by_module and name not in reached:
+                        reached[name] = (*reached[module], ImportHop(source.path, statement.line, name))
+                        queue.append(name)
+            if forbidden_hit is not None:
+                hops = (*reached[module], ImportHop(source.path, statement.line, forbidden_hit))
+                violations.append(format_import_chain(entry, hops))
+    return ImportWalk(reached, violations)
+
+
 def _is_string(node: ast.AST) -> bool:
     """判斷語法節點是不是字串常數（f-string 裡的固定片段也是字串常數）。"""
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
@@ -210,6 +317,30 @@ def string_constants(tree: ast.Module) -> list[tuple[int, str]]:
         if _is_string(node) and id(node) not in docstrings:
             found.append((node.lineno, node.value))
     return found
+
+
+def botocore_violation_lines(source: SourceFile) -> list[int]:
+    """找出檔案裡不被允許的 botocore 匯入，回傳行號。
+
+    - storage/s3.py：任何 botocore 匯入都允許。
+    - workers.py：只允許 botocore.config（例如 from botocore.config import Config）。
+      一個敘述裡只要有任何一個名稱不是 botocore.config 或它底下的名稱就算違規，
+      所以 import botocore.config, botocore.exceptions 會違規；
+      from botocore import config 因為也會列出頂層的 botocore，同樣判為違規，請寫成 from botocore.config import。
+    - 其他檔案：任何 botocore 匯入都違規。
+    """
+    if source.path == S3_CLIENT_FILE:
+        return []
+    lines = []
+    for statement in find_imports(source):
+        botocore_names = [name for name in statement.candidates if _matches_module(name, "botocore")]
+        if not botocore_names:
+            continue
+        only_config = all(_matches_module(name, BOTOCORE_CONFIG_MODULE) for name in botocore_names)
+        if source.path == WORKERS_FILE and only_config:
+            continue
+        lines.append(statement.line)
+    return lines
 
 
 def _is_boto3_client(func: ast.expr) -> bool:
@@ -277,16 +408,21 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             reason="storage/s3.py 負責 S3，workers.py 負責呼叫 Lambda，其他模組不該直接碰 AWS SDK",
         )
 
-    def test_only_storage_s3_imports_botocore(self):
-        """只有 storage/s3.py 可以匯入 botocore（任何匯入寫法都算）。
+    def test_botocore_imports_follow_allowed_files(self):
+        """botocore 只有 storage/s3.py 可以隨意匯入，workers.py 只能匯入 botocore.config，其他模組都不行。
 
-        S3 的錯誤已在 storage/s3.py 轉成它自己的例外，其他模組不必也不該認得 botocore 的錯誤型別。
+        S3 的錯誤已在 storage/s3.py 轉成它自己的例外，其他模組不必也不該認得 botocore 的錯誤型別；
+        workers.py 只用 botocore.config 的 Config 關閉同步呼叫的 SDK 重試，辨識節流改用 client 自己的例外類別，
+        所以不能匯入 botocore.exceptions 等其他模組。
         """
-        violations = disallowed_importers("botocore", lambda path: path == S3_CLIENT_FILE)
+        violations = []
+        for source in load_sources():
+            for line in botocore_violation_lines(source):
+                violations.append(format_location(source.path, line))
         self.assert_no_violations(
             violations,
-            rule="只有 storage/s3.py 可以匯入 botocore",
-            reason="S3 的錯誤在 storage/s3.py 就轉成自己的例外，其他模組不必也不該認得 botocore",
+            rule="只有 storage/s3.py 可以匯入 botocore，workers.py 例外，但只能匯入 botocore.config",
+            reason="S3 錯誤在 storage/s3.py 轉成自己的例外；workers.py 只用 Config 關閉重試，其他模組不該認得 botocore",
         )
 
     def test_key_prefixes_are_only_defined_in_storage_keys(self):
@@ -345,6 +481,21 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             reason="匯入方向固定為 routes／worker → service → repository → storage，service 不直接碰 S3",
         )
 
+    # spectra-scenario: backend-image-packaging / Check the imports of both entries
+    def test_packager_entry_does_not_import_extraction_or_playwright(self):
+        """打包服務入口（packager_app）的匯入鏈不能包含 extraction 或 playwright。
+
+        打包服務與原函式共用同一個映像，只換入口；它不載入擷取程式與 Playwright，冷啟動與記憶體才不必承擔它們。
+        從 src/packager_app.py 出發，沿著 src 內部模組的匯入（含函式裡的匯入與上層套件的 __init__.py）遞迴展開，
+        違反時失敗訊息會列出完整的匯入鏈與每一步的位置。
+        """
+        walk = walk_imports(PACKAGER_ENTRY_MODULE, PACKAGER_FORBIDDEN_MODULES, load_sources())
+        self.assert_no_violations(
+            walk.violations,
+            rule="從 packager_app 出發的匯入鏈不能包含 extraction 或 playwright",
+            reason="打包服務換入口的好處，建立在它不載入擷取程式與 Playwright 上；下面列出從入口到違規匯入的完整匯入鏈",
+        )
+
     def test_job_store_package_has_no_python_files(self):
         """src 底下的 job_store 資料夾不能再有任何 .py 檔。
 
@@ -367,7 +518,15 @@ class ScanSanityTests(unittest.TestCase):
     def test_scan_covers_expected_modules(self):
         """掃描結果必須包含看守規則直接點名的模組，且套件的 __init__.py 要以套件名稱收錄。"""
         modules = {source.module for source in load_sources()}
-        expected = {"storage.s3", "storage.keys", "jobs.repository", "packager.repository", "workers", "packager"}
+        expected = {
+            "storage.s3",
+            "storage.keys",
+            "jobs.repository",
+            "packager.repository",
+            "workers",
+            "packager",
+            "packager_app",
+        }
         missing = sorted(expected - modules)
         message = f"掃描結果缺少這些模組：{missing}；src 路徑或掃描方式可能寫錯，其他看守會因此空轉通過"
         self.assertEqual(missing, [], message)
@@ -387,11 +546,30 @@ class ScanSanityTests(unittest.TestCase):
                 message = f"storage/keys.py 應該有以 {prefix} 開頭的字串常數，沒找到代表字串掃描寫錯了"
                 self.assertTrue(matched, message)
 
+    def test_packager_entry_walk_reaches_the_packaging_modules(self):
+        """從 packager_app 展開匯入鏈時，要實際走到打包服務用到的模組，確認展開沒有空轉而讓上面的看守永遠通過。"""
+        walk = walk_imports(PACKAGER_ENTRY_MODULE, PACKAGER_FORBIDDEN_MODULES, load_sources())
+        expected = {
+            "packager_app",
+            "packager.api",
+            "packager.service",
+            "packager.worker",
+            "packager.repository",
+            "jobs",
+            "jobs.service",
+            "jobs.repository",
+            "workers",
+            "storage.s3",
+        }
+        missing = sorted(expected - walk.reached.keys())
+        message = f"從 {PACKAGER_ENTRY_MODULE} 展開的匯入鏈沒有走到這些模組：{missing}；展開方式可能寫錯了"
+        self.assertEqual(missing, [], message)
+
     def test_import_rules_find_real_importers(self):
         """各匯入規則要實際看得到目前程式裡的匯入，確認匯入解析沒有漏掉 from x import y 這種寫法。"""
         expected = {
             "boto3": {"storage/s3.py", "workers.py"},
-            "botocore": {"storage/s3.py"},
+            "botocore": {"storage/s3.py", "workers.py"},
             "jobs.repository": {"jobs/service.py"},
             "packager.repository": {"packager/service.py"},
             "storage": {"jobs/repository.py", "packager/repository.py"},
@@ -405,6 +583,96 @@ class ScanSanityTests(unittest.TestCase):
 
 class ScanHelperTests(unittest.TestCase):
     """用小段的程式碼確認掃描用的輔助函式行為正確，不依賴真正的 src。"""
+
+    def test_import_walk_reports_the_full_chain_of_an_indirect_import(self):
+        """間接匯入也抓得到：違規訊息列出完整的匯入鏈，以及每一步 import 敘述的檔案與行號。"""
+        sources = build_sources(
+            {
+                "entry.py": "import middle",
+                "middle.py": "\nfrom deep import leaf",
+                "deep/__init__.py": "",
+                "deep/leaf.py": "import extraction.naver",
+                "extraction/__init__.py": "",
+                "extraction/naver.py": "",
+            }
+        )
+        walk = walk_imports("entry", ("extraction", "playwright"), sources)
+        expected = ["entry → middle → deep.leaf → extraction.naver（entry.py:1、middle.py:2、deep/leaf.py:1）"]
+        self.assertEqual(walk.violations, expected)
+
+    def test_import_walk_follows_from_imports_of_submodules(self):
+        """from 套件 import 子模組 也會跟進子模組，第三方的 playwright 匯入同樣算違規。"""
+        sources = build_sources(
+            {
+                "entry.py": "from pkg import sub",
+                "pkg/__init__.py": "",
+                "pkg/sub.py": "from playwright.sync_api import sync_playwright",
+            }
+        )
+        walk = walk_imports("entry", ("extraction", "playwright"), sources)
+        self.assertEqual(walk.violations, ["entry → pkg.sub → playwright.sync_api（entry.py:1、pkg/sub.py:1）"])
+
+    def test_import_walk_follows_the_parent_package_init(self):
+        """匯入子模組也代表載入上層套件的 __init__.py：違規藏在上層套件裡也抓得到。"""
+        sources = build_sources(
+            {
+                "entry.py": "import pkg.sub",
+                "pkg/__init__.py": "import playwright",
+                "pkg/sub.py": "",
+            }
+        )
+        walk = walk_imports("entry", ("extraction", "playwright"), sources)
+        self.assertEqual(walk.violations, ["entry → pkg → playwright（entry.py:1、pkg/__init__.py:1）"])
+
+    def test_import_walk_finds_imports_inside_functions(self):
+        """寫在函式裡面的匯入也算：它會在函式被呼叫時載入，一樣不能出現在打包服務的匯入鏈。"""
+        sources = build_sources({"entry.py": "def run():\n    import playwright\n"})
+        walk = walk_imports("entry", ("extraction", "playwright"), sources)
+        self.assertEqual(walk.violations, ["entry → playwright（entry.py:2）"])
+
+    def test_import_walk_resolves_relative_imports(self):
+        """相對匯入要先解析成絕對名稱再展開：from . import b 跟進同套件的 b，from .. import x 跟進上一層的 x。"""
+        sources = build_sources(
+            {
+                "entry.py": "from pkg import a",
+                "pkg/__init__.py": "",
+                "pkg/a.py": "from . import b",
+                "pkg/b.py": "from .. import extraction",
+                "extraction/__init__.py": "",
+            }
+        )
+        walk = walk_imports("entry", ("extraction", "playwright"), sources)
+        self.assertEqual(walk.violations, ["entry → pkg.a → pkg.b → extraction（entry.py:1、pkg/a.py:1、pkg/b.py:1）"])
+
+    def test_import_walk_returns_nothing_without_violations(self):
+        """沒有違規時回傳空清單；名稱只是開頭相同的模組不算違規，標準函式庫與不在 src 的模組不展開。"""
+        sources = build_sources(
+            {
+                "entry.py": "import json\nimport extractionx\nfrom playwrightx import page\nimport helper",
+                "helper.py": "import os",
+            }
+        )
+        walk = walk_imports("entry", ("extraction", "playwright"), sources)
+        self.assertEqual(walk.violations, [])
+        self.assertEqual(set(walk.reached), {"entry", "helper"})
+
+    def test_import_walk_terminates_on_import_cycles(self):
+        """模組互相匯入時，每個模組只展開一次，展開會結束，違規仍然抓得到。"""
+        sources = build_sources(
+            {
+                "entry.py": "import a",
+                "a.py": "import b",
+                "b.py": "import a\nimport playwright",
+            }
+        )
+        walk = walk_imports("entry", ("extraction", "playwright"), sources)
+        self.assertEqual(set(walk.reached), {"entry", "a", "b"})
+        self.assertEqual(walk.violations, ["entry → a → b → playwright（entry.py:1、a.py:1、b.py:2）"])
+
+    def test_import_walk_rejects_an_unknown_entry(self):
+        """找不到入口模組時直接讓測試失敗，不能因為沒東西可展開就默默通過。"""
+        with self.assertRaises(AssertionError):
+            walk_imports("missing_entry", ("playwright",), build_sources({"entry.py": ""}))
 
     def test_module_names_follow_path(self):
         """模組名稱由路徑推得：一般檔案是點分隔的路徑，套件的 __init__.py 是套件名稱，最上層檔案沒有所在套件。"""
@@ -474,6 +742,28 @@ class ScanHelperTests(unittest.TestCase):
         tree = build_source("sample.py", "\n".join(lines)).tree
         values = {value for _, value in string_constants(tree)}
         self.assertEqual(values, {"jobs/value", "packages/", "/x"})
+
+    def test_botocore_rule_allows_only_expected_imports(self):
+        """storage/s3.py 可匯入任何 botocore；workers.py 只能匯入 botocore.config；其他檔案都不行。"""
+        cases = [
+            ("storage/s3.py", "from botocore.exceptions import ClientError", []),
+            ("storage/s3.py", "import botocore", []),
+            ("workers.py", "from botocore.config import Config", []),
+            ("workers.py", "import botocore.config", []),
+            ("workers.py", "from botocore.exceptions import ClientError", [1]),
+            ("workers.py", "import botocore.exceptions", [1]),
+            ("workers.py", "import botocore", [1]),
+            ("workers.py", "from botocore import exceptions", [1]),
+            ("workers.py", "import botocore.config, botocore.exceptions", [1]),
+            ("workers.py", "import boto3\nfrom botocore.config import Config\nimport botocore.session", [3]),
+            ("jobs/service.py", "from botocore.config import Config", [1]),
+            ("packager/service.py", "from botocore.exceptions import ClientError", [1]),
+            ("app.py", "import botocore", [1]),
+            ("app.py", "import boto3\nimport botocorex", []),
+        ]
+        for path, code, expected in cases:
+            with self.subTest(path=path, code=code):
+                self.assertEqual(botocore_violation_lines(build_source(path, code)), expected)
 
     def test_s3_client_scan_matches_only_boto3_s3_client(self):
         """只有服務名稱是 s3 的 boto3.client 呼叫算數（位置參數或 service_name 都可以），其他呼叫不能誤判。"""

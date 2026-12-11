@@ -25,8 +25,10 @@ from unittest import mock
 from urllib.parse import urlsplit
 
 from botocore.exceptions import ClientError
-from flow_fakes import INVOKED_FUNCTION_ARN, S3Call, event_json_lines, expected_bucket_name, freeze_time, response_body
-from flow_wiring import Backend, install_backend_fakes
+from flow_fakes import SYNC_FUNCTION_ERROR, S3Call, event_json_lines, expected_bucket_name, freeze_time, response_body
+from flow_wiring import PACKAGER_FUNCTION_ARN, Backend, install_backend_fakes
+
+import workers
 
 # 事先保存的一般任務 ID（spec 範例使用 abc）
 JOB_ID = "abc"
@@ -736,7 +738,8 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         invocations = backend.lambda_client.invocations
         self.assertEqual(len(invocations), 1)
         invocation = invocations[0]
-        self.assertEqual(invocation.function_name, INVOKED_FUNCTION_ARN)
+        # 打包 worker 由打包服務以它自己的 ARN 派送，不是原函式的 ARN
+        self.assertEqual(invocation.function_name, PACKAGER_FUNCTION_ARN)
         self.assertEqual(invocation.invocation_type, "Event")
         self.assertEqual(invocation.payload, worker_payload(package_id, indices))
         # 兩份文件都要先寫入，worker 才被派送
@@ -933,7 +936,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 )
                 invocations = backend.lambda_client.invocations
                 self.assertEqual(len(invocations), 2)
-                self.assertEqual(invocations[1].function_name, INVOKED_FUNCTION_ARN)
+                self.assertEqual(invocations[1].function_name, PACKAGER_FUNCTION_ARN)
                 self.assertEqual(invocations[1].invocation_type, "Event")
                 self.assertEqual(invocations[1].payload, worker_payload(package_id, [0, 2]))
                 for write in writes:
@@ -943,7 +946,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
 
     # spectra-scenario: backend-image-packaging / Find package by cache key
     def test_propagate_s3_error_reading_package_state(self):
-        """快取索引指向的打包文件讀取時得到 AccessDenied：錯誤要往外拋，不當成沒有快取，也不再建立新打包"""
+        """快取索引指向的打包文件讀取時得到 AccessDenied：打包服務以函式錯誤結束，原函式往外拋錯，不當成沒有快取，也不再建立新打包"""
         backend = install_backend_fakes(self)
         seed_completed_job(backend)
         first_id, _ = self.submit_package(backend, [0, 2])
@@ -951,10 +954,14 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         backend.s3.fail("get_object", state_key, "AccessDenied", 403)
         writes_before = backend.s3.written_keys()
 
-        with self.assertRaises(ClientError) as raised:
+        with self.assertRaises(workers.ServiceInvocationError):
             backend.request(package_request_body(JOB_ID, [0, 2]))
 
-        self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
+        # 打包服務那一側的例外就是 S3 的 AccessDenied，而且它以函式錯誤結束（最後一次同步呼叫就是這次請求）
+        failed_call = backend.lambda_client.sync_invocations[-1]
+        self.assertEqual(failed_call.outcome, SYNC_FUNCTION_ERROR)
+        self.assertIsInstance(failed_call.error, ClientError)
+        self.assertEqual(failed_call.error.response["Error"]["Code"], "AccessDenied")
         self.assertEqual(len(backend.s3.calls_to("get_object", state_key)), 1)
         self.assertEqual(backend.s3.written_keys(), writes_before)
         self.assertEqual(len(backend.lambda_client.invocations), 1)

@@ -1,4 +1,4 @@
-"""S3 的唯一出口：整個後端只有這個檔案會建立 S3 client、匯入 botocore，其他模組都經由這裡讀寫 S3"""
+"""S3 的唯一出口：整個後端只有這個檔案會建立 S3 client、認得 botocore 的錯誤型別，其他模組都經由這裡讀寫 S3"""
 
 import json
 import os

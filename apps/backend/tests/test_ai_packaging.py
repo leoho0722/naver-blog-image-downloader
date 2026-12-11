@@ -11,7 +11,7 @@ import zipfile
 from unittest import mock
 
 from flow_fakes import INVOKED_FUNCTION_ARN, S3Call, freeze_time, response_body, s3_client_error
-from flow_wiring import PRODUCTION_IMAGE_HOSTS, Backend, install_backend_fakes
+from flow_wiring import PACKAGER_FUNCTION_ARN, PRODUCTION_IMAGE_HOSTS, Backend, install_backend_fakes
 
 from data_models import JobStatus, PackageStatus
 
@@ -566,7 +566,8 @@ class AIJobPackagingTests(unittest.TestCase):
         self.assert_nothing_packaged(backend)
 
     # spectra-scenario: backend-image-packaging / No cache match proceeds normally
-    def test_both_background_invocations_use_the_invoked_function_alias_arn(self):
+    def test_each_background_invocation_uses_its_own_invoked_function_alias_arn(self):
+        """擷取 worker 由原函式以原函式自己的 ARN 派送，打包 worker 由打包服務以打包服務自己的 ARN 派送"""
         legacy_job = {
             "job_id": "legacy-job",
             "status": JobStatus.COMPLETED,
@@ -582,8 +583,9 @@ class AIJobPackagingTests(unittest.TestCase):
         self.assertEqual(package_response["statusCode"], 202)
         invocations = backend.lambda_client.invocations
         self.assertEqual(len(invocations), 2)
-        for invocation in invocations:
-            self.assertEqual(invocation.function_name, INVOKED_FUNCTION_ARN)
+        extraction_invocation, package_invocation = invocations
+        self.assertEqual(extraction_invocation.function_name, INVOKED_FUNCTION_ARN)
+        self.assertEqual(package_invocation.function_name, PACKAGER_FUNCTION_ARN)
 
 
 if __name__ == "__main__":
