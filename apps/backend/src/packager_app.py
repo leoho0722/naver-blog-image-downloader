@@ -10,7 +10,8 @@ import workers
 from packager import api
 
 # 這支函式的入口負責執行的背景 worker 類型：只有 package（打包 worker）；
-# 不在這個集合裡的 worker 事件（包括沒帶類型、被當成 photos 的事件）會被忽略，
+# 不在這個集合裡的 worker 事件（包括沒帶類型、被當成 photos 的事件）
+# 會被忽略並印出 worker_event_ignored 紀錄，
 # 就算同一個行程註冊了別的 worker 也一樣，避免這個入口誤執行擷取 worker
 WORKER_TYPES = frozenset({"package"})
 
@@ -20,7 +21,7 @@ def lambda_handler(event, context):
 
     處理順序：
     1. 事件是 dict 而且含 _async_worker 標記（不管值是什麼）：交給 workers.dispatch，
-       只執行 WORKER_TYPES 裡的類型，其他類型一律忽略，回傳 None
+       只執行 WORKER_TYPES 裡的類型，其他類型一律忽略並印出 worker_event_ignored 紀錄，回傳 None
     2. 其他事件：交給 packager.api.handle_request，回傳 request_package 或 get_package 的結果，
        無法辨識的請求會回 bad_request
 

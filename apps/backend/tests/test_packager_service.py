@@ -4,13 +4,14 @@
 - 成功結果：request_package 與 get_package 回傳 ok 與六個欄位的打包內容，新建立的打包會派送 package worker
 - 規則失敗：六種情況各回固定的錯誤代號與訊息，而且沒有建立打包、沒有派送 worker
 - 無法辨識的請求：回 bad_request，完全沒有讀寫 S3
-- 背景 worker 事件：只執行 package worker，其他類型的 worker 事件一律忽略
+- 背景 worker 事件：只執行 package worker，其他類型的 worker 事件一律忽略並印出一行 worker_event_ignored 紀錄
 - 其他例外：不攔截，讓這次呼叫以函式錯誤結束
 
 事件全部直接交給打包服務的入口，不經過原函式；S3、Lambda 與圖片下載都是記憶體替身，不會連到真正的 AWS，
 也不會連到 Naver。
 """
 
+import contextlib
 import io
 import json
 import unittest
@@ -21,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from botocore.exceptions import ClientError
-from flow_fakes import expected_bucket_name, freeze_time
+from flow_fakes import event_json_lines, expected_bucket_name, freeze_time
 from flow_wiring import PACKAGER_FUNCTION_ARN, Backend, Entry, install_backend_fakes
 
 # 事先保存的一般任務 ID（spec 範例使用 abc）
@@ -639,25 +640,85 @@ class UnrecognizedRequestsTest(PackagerServiceTestCase):
                 self.assert_bad_request(event)
 
 
-# 範例表「Ignored worker events」中打包服務的三列，順序與 spec 相同
+# 忽略 worker 事件時印出的那一行紀錄，event 欄位的固定值
+IGNORED_LOG_EVENT = "worker_event_ignored"
+
+# 範例表「Ignored worker events」中打包服務的三列，順序與 spec 相同；
+# 每一列是子測試名稱、交給入口的事件，以及預期紀錄裡 event 以外的欄位，
+# 打包服務只執行 package，所以 accepted_types 都是 ["package"]
 IGNORED_WORKER_EVENTS = (
-    ("unknown_type", {"_async_worker": True, "_worker_type": "thumbnail", "job_id": "abc"}),
+    (
+        "unknown_type",
+        {"_async_worker": True, "_worker_type": "thumbnail", "job_id": "abc"},
+        {"reason": "not_accepted", "worker_type": "thumbnail", "accepted_types": ["package"], "job_id": "abc"},
+    ),
     (
         "photos_type",
         {"_async_worker": True, "_worker_type": "photos", "job_id": "abc", "blog_url": "https://blog.naver.com/a/1"},
+        {"reason": "not_accepted", "worker_type": "photos", "accepted_types": ["package"], "job_id": "abc"},
     ),
-    ("no_type", {"_async_worker": True, "job_id": "abc", "blog_url": "https://blog.naver.com/a/1"}),
+    (
+        "no_type",
+        {"_async_worker": True, "job_id": "abc", "blog_url": "https://blog.naver.com/a/1"},
+        {"reason": "not_accepted", "worker_type": "photos", "accepted_types": ["package"], "job_id": "abc"},
+    ),
+)
+
+# 補充的忽略事件：事件裡 _async_worker 的五種值（True、False、None、0、空字串）搭配沒有 job_id 的 thumbnail 類型，
+# 加上類型是清單（invalid_type）、_async_worker 是 False 又沒帶類型（當成 photos）的事件；
+# 每一列是子測試名稱、交給入口的事件與預期紀錄裡 event 以外的欄位，預期紀錄一律明確寫出，不從事件反推
+EXTRA_IGNORED_WORKER_EVENTS = (
+    *(
+        (
+            f"thumbnail_with_async_worker_{async_worker!r}",
+            {"_async_worker": async_worker, "_worker_type": "thumbnail"},
+            {"reason": "not_accepted", "worker_type": "thumbnail", "accepted_types": ["package"]},
+        )
+        for async_worker in (True, False, None, 0, "")
+    ),
+    (
+        "list_type_with_ids",
+        {"_async_worker": True, "_worker_type": ["package"], "package_id": "p1", "job_id": "abc"},
+        {
+            "reason": "invalid_type",
+            "worker_type": None,
+            "accepted_types": ["package"],
+            "job_id": "abc",
+            "package_id": "p1",
+        },
+    ),
+    (
+        "async_worker_false_with_op",
+        {"_async_worker": False, "op": "request_package", "job_id": JOB_ID},
+        {"reason": "not_accepted", "worker_type": "photos", "accepted_types": ["package"], "job_id": "abc"},
+    ),
 )
 
 
-class WorkerEventsTest(PackagerServiceTestCase):
-    """背景 worker 事件：打包服務只執行 package worker，其他一律忽略"""
+def ignored_worker_event_logs(output: str) -> list[dict[str, Any]]:
+    """從擷取到的標準輸出文字裡，挑出所有 worker_event_ignored 紀錄，解析成 dict 後依印出的順序回傳"""
+    return [json.loads(line) for line in event_json_lines(output, IGNORED_LOG_EVENT)]
 
-    def assert_event_ignored(self, backend: Backend, event: Any):
-        """檢查入口回傳 None：沒有 S3 呼叫、沒有函式呼叫、沒有擷取、沒有圖片請求，已保存的文件也沒有改動"""
+
+class WorkerEventsTest(PackagerServiceTestCase):
+    """背景 worker 事件：打包服務只執行 package worker，其他一律忽略並印出一行 worker_event_ignored 紀錄"""
+
+    def assert_event_ignored(self, backend: Backend, event: Any, logged_fields: dict[str, Any]):
+        """檢查入口回傳 None 並印出剛好一行紀錄
+
+        回傳 None 之外，沒有 S3 呼叫、沒有函式呼叫、沒有擷取、沒有圖片請求，已保存的文件也沒有改動。
+        標準輸出裡只有一行 worker_event_ignored 紀錄，整個內容等於 event 欄位加上 logged_fields，
+        所以紀錄多出任何欄位（例如把 blog_url 也記進去）、少一個欄位，或是印了零行、兩行，都會失敗。
+
+        Args:
+            backend (Backend): 已接上替身的後端
+            event (Any): 交給打包服務入口的事件
+            logged_fields (dict[str, Any]): 預期紀錄裡 event 以外的欄位，對應 spec 範例表的最後一欄
+        """
         documents_before = stored_documents(backend)
 
-        result = backend.handle_event_at(Entry.PACKAGER, event)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = backend.handle_event_at(Entry.PACKAGER, event)
 
         self.assertIsNone(result)
         self.assertEqual(backend.s3.calls, [])
@@ -665,34 +726,33 @@ class WorkerEventsTest(PackagerServiceTestCase):
         self.assertEqual(backend.extraction.calls, [])
         self.assertEqual(backend.images.requested_urls, [])
         self.assertEqual(stored_documents(backend), documents_before)
+        self.assertEqual(ignored_worker_event_logs(output.getvalue()), [{"event": IGNORED_LOG_EVENT, **logged_fields}])
 
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run / Ignored worker events
     def test_ignore_worker_events_that_the_packaging_service_does_not_run(self):
-        """不是 package 的 worker 事件（不認得的類型、photos、沒帶類型）都被忽略；同一個行程已載入擷取 worker 也一樣"""
-        for case_name, event in IGNORED_WORKER_EVENTS:
+        """不是 package 的 worker 事件（不認得的類型、photos、沒帶類型）都被忽略並各印一行紀錄，同一個行程已載入擷取 worker 也一樣"""
+        for case_name, event, logged_fields in IGNORED_WORKER_EVENTS:
             with self.subTest(case_name=case_name):
                 backend = install_backend_fakes(self)
                 seed_stored_state(backend)
 
-                self.assert_event_ignored(backend, event)
+                self.assert_event_ignored(backend, event, logged_fields)
 
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run / Ignored worker events
     def test_any_async_worker_value_marks_a_worker_event(self):
-        """事件只要含 _async_worker 這個鍵就是 worker 事件，不管值是什麼；類型不是字串時也只是被忽略，不拋錯
+        """事件只要含 _async_worker 這個鍵就是 worker 事件，不管值是什麼；類型不是字串時也只是被忽略並印出紀錄，不拋錯
 
-        這樣的事件即使同時帶了 op 與識別碼，也不會被當成內部請求。
+        這樣的事件即使同時帶了 op 與識別碼，也不會被當成內部請求。類型是清單的那一筆，紀錄的原因是 invalid_type，
+        worker_type 是 null；其餘都是 not_accepted。
         """
-        events = [{"_async_worker": value, "_worker_type": "thumbnail"} for value in (True, False, None, 0, "")]
-        events.append({"_async_worker": True, "_worker_type": ["package"], "package_id": "p1", "job_id": "abc"})
-        events.append({"_async_worker": False, "op": "request_package", "job_id": JOB_ID})
-        for index, event in enumerate(events):
-            with self.subTest(index=index):
+        for case_name, event, logged_fields in EXTRA_IGNORED_WORKER_EVENTS:
+            with self.subTest(case_name=case_name):
                 backend = install_backend_fakes(self)
                 seed_stored_state(backend)
 
-                self.assert_event_ignored(backend, event)
+                self.assert_event_ignored(backend, event, logged_fields)
 
     # spectra-scenario: backend-image-packaging / Package worker triggered by async invoke
     def test_run_the_package_worker_from_a_worker_event(self):
@@ -704,9 +764,12 @@ class WorkerEventsTest(PackagerServiceTestCase):
         serve_images(backend)
         self.clock.set(WORKER_TIME)
 
-        result = backend.handle_event_at(Entry.PACKAGER, worker_event(WORKER_PACKAGE_ID, JOB_ID, [0, 2]))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = backend.handle_event_at(Entry.PACKAGER, worker_event(WORKER_PACKAGE_ID, JOB_ID, [0, 2]))
 
         self.assertIsNone(result)
+        # 入口執行了 package worker，沒有忽略這個事件，所以標準輸出裡沒有 worker_event_ignored 紀錄
+        self.assertEqual(ignored_worker_event_logs(output.getvalue()), [])
         self.assertEqual(sorted(backend.images.requested_urls), sorted([IMAGE_URLS[0], IMAGE_URLS[2]]))
         document = backend.s3.read_json(package_state_key(WORKER_PACKAGE_ID))
         self.assertEqual(document["status"], "completed")

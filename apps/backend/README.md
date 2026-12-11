@@ -275,6 +275,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 - **`PACKAGER_FUNCTION_NAME`**：照片函式的環境變數，值是打包服務函式的名稱，由模板提供；照片函式靠它找到打包服務。沒設定時，通過識別碼檢查的打包請求會以未處理的錯誤結束（API 回 500）。
 - **`IMAGE_HOSTS`**：只設定在打包服務函式（值是核准的三個圖片主機），照片函式沒有這個環境變數；圖片主機檢查在打包 worker 執行，所以只有打包服務函式需要。
 - **被擋圖片主機的紀錄**：打包 worker 發現圖片網址不在核准主機清單（`IMAGE_HOSTS`）時，會印出一行 JSON 紀錄 `{"event": "image_host_blocked", ...}`。這筆紀錄寫在**打包服務函式**的日誌群組 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組；用 CloudWatch Logs Insights 查詢時要選打包服務的日誌群組，並以 `event = "image_host_blocked"` 篩選。
+- **被忽略的 worker 事件的紀錄**：背景事件的類型不在某支函式負責的範圍內（例如照片函式收到 `_worker_type` 是 `package` 的事件），或這個類型在範圍內卻沒有載入負責處理它的模組時，函式不會執行這個事件，會印出一行 JSON 紀錄 `{"event": "worker_event_ignored", "reason": ..., "worker_type": ..., "accepted_types": [...]}`；事件的 `job_id`、`package_id` 是文字時，紀錄裡才會帶上對應的欄位。`reason` 有三種：`invalid_type` 表示事件帶的 `_worker_type` 不是文字（紀錄裡的 `worker_type` 會是 `null`），認不得它是哪種工作；`not_accepted` 表示類型是文字，但這支函式不負責這種類型；`not_registered` 表示這支函式負責這種類型，但沒有載入處理它的模組（例如忘了在入口匯入 worker 模組）。`accepted_types` 是這支函式負責的類型（照片函式是 `["photos"]`，打包服務函式是 `["package"]`）。這筆紀錄不受 `DEBUG_MODE` 影響。**兩支函式各寫在自己的日誌群組**：照片函式的紀錄寫在照片函式的日誌群組，打包服務函式的紀錄寫在 `/aws/lambda/<stack 名稱>-python-packager`，看日誌群組就知道是哪支函式忽略的；用 CloudWatch Logs Insights 查詢時要選對應的日誌群組，並以 `event = "worker_event_ignored"` 篩選。
 - **並行名額**：帳戶的 Lambda 並行上限由所有函式共用，轉呼叫期間照片函式在等打包服務回應時，兩支函式同時各佔一個名額（共 2 個）。打包服務沒有名額而被拒絕時，照片函式回 HTTP 503「打包服務忙碌中，請稍後再試。」。
 
 ## 注意事項

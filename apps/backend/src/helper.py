@@ -48,10 +48,20 @@ def log_event(entry: dict) -> None:
     而且印出的是純 JSON（沒有 [DEBUG] 前綴），CloudWatch Logs Insights 才能依欄位篩選。
     收進 log list 的內容多一個 timestamp，打包結束時會跟著寫進打包 log。
 
+    印出前會把 UTF-8 無法編碼的字元（落單的代理字元，例如 \\ud800）換成 JSON 的 \\uXXXX 跳脫文字。
+    標準輸出是 UTF-8 編碼，遇到這種字元時 print 會拋出 UnicodeEncodeError；印紀錄不應該因為內容出錯，
+    否則呼叫它的程式（例如 workers.dispatch 忽略事件時）也會跟著失敗。跳脫後整行仍是合法 JSON，
+    json.loads 解回的內容與傳入的 entry 相同；中文、韓文等其他字元照舊原樣印出。
+    收進 log list 的仍是原本的值，不是跳脫後的文字。
+
     Args:
         entry (dict): 事件內容，值必須能轉成 JSON（例如 event、package_id、host）
     """
-    print(json.dumps(entry, ensure_ascii=False))
+    # 先組出一行 JSON；ensure_ascii=False 讓中文、韓文等字元原樣保留，方便直接閱讀
+    json_line = json.dumps(entry, ensure_ascii=False)
+    # 把 UTF-8 無法編碼的字元換成 \ud800 這類跳脫文字（backslashreplace），印出時才不會拋出 UnicodeEncodeError
+    printable_line = json_line.encode("utf-8", "backslashreplace").decode("utf-8")
+    print(printable_line)
     _logs.append({"timestamp": time.time(), **entry})
 
 

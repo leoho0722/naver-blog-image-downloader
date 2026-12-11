@@ -10,8 +10,9 @@ from response_builder import build_cors_preflight, build_response
 from router import dispatch, extract_route_info
 
 # 這支函式的入口負責執行的背景 worker 類型：只有 photos（擷取 worker）；
-# 打包 worker 由打包服務函式執行，這個入口不載入它，收到 package 事件時和其他不認得的類型一樣直接忽略；
-# 不在這個集合裡的 worker 事件都會被忽略，避免註冊表裡別的 worker 被這個入口誤執行
+# 打包 worker 由打包服務函式執行，這個入口不載入它，
+# 收到 package 事件時和其他不認得的類型一樣，忽略並印出 worker_event_ignored 紀錄；
+# 不在這個集合裡的 worker 事件都會被忽略並印出紀錄，避免註冊表裡別的 worker 被這個入口誤執行
 WORKER_TYPES = frozenset({"photos"})
 
 
@@ -52,7 +53,8 @@ def lambda_handler(event, context):
     路由優先順序：
     1. 非同步 worker 模式（_async_worker 標記）：交給 workers.dispatch 依 _worker_type 分派，
        只執行 WORKER_TYPES 裡的類型（目前只有 photos），沒帶時當成 photos；
-       不在 WORKER_TYPES 裡或不認得的類型（包括 package，它由打包服務函式執行）忽略
+       不在 WORKER_TYPES 裡或不認得的類型（包括 package，它由打包服務函式執行）
+       忽略並印出 worker_event_ignored 紀錄
     2. Path-based routing（API Gateway v2 rawPath）
 
     Args:
@@ -62,7 +64,7 @@ def lambda_handler(event, context):
     helper.debug_print(f"Event: {event}")
 
     # 1. 非同步 worker 模式（被自己 async invoke）：交給 workers.dispatch，只執行這個入口負責的類型（photos）；
-    #    其他類型的事件直接忽略，不寫 S3、不呼叫函式、不拋錯
+    #    其他類型的事件忽略並印出 worker_event_ignored 紀錄，不寫 S3、不呼叫函式、不拋錯
     if isinstance(event, dict) and "_async_worker" in event:
         workers.dispatch(event, WORKER_TYPES)
         return

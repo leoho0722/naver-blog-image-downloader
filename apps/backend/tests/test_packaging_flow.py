@@ -113,6 +113,8 @@ REGULAR_PROCESSING_MESSAGE = "照片擷取尚未完成，請稍後再試。"
 REGULAR_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重新提交文章。"
 # 圖片網址或轉址目的地被核准主機檢查擋下時，寫進標準輸出與打包 log 的事件名稱
 BLOCKED_EVENT = "image_host_blocked"
+# 入口忽略 worker 事件時，寫進標準輸出的那一行紀錄的事件名稱
+IGNORED_EVENT = "worker_event_ignored"
 # 環境變數 IMAGE_HOSTS 缺少時，打包失敗保存的錯誤訊息
 IMAGE_HOSTS_MISSING_ERROR = "IMAGE_HOSTS 未設定或沒有有效的圖片主機。"
 # 環境變數 IMAGE_HOSTS 列出核准清單以外的主機時，打包失敗保存的錯誤訊息
@@ -150,6 +152,11 @@ def blocked_log_entries(backend: Backend, package_id: str) -> list[dict]:
     """讀出打包 log 裡 image_host_blocked 事件的項目（含 timestamp）"""
     logs = backend.s3.read_json(package_log_key(package_id))["logs"]
     return [entry for entry in logs if entry.get("event") == BLOCKED_EVENT]
+
+
+def ignored_worker_event_logs(output: str) -> list[dict[str, Any]]:
+    """從擷取到的標準輸出文字裡，挑出所有 worker_event_ignored 紀錄，解析成 dict 後依印出的順序回傳"""
+    return [json.loads(line) for line in event_json_lines(output, IGNORED_EVENT)]
 
 
 def package_request_body(job_id: str, indices: Any = None) -> dict:
@@ -771,7 +778,11 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
 
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     def test_ignore_unknown_worker_type(self):
-        """不認得的 worker 類型整個被忽略：回傳 None、不拋錯、不碰 S3、不派送函式；_async_worker 的值是什麼都一樣"""
+        """不認得的 worker 類型整個被忽略：回傳 None、不拋錯、不碰 S3、不派送函式，並印出剛好一行紀錄
+
+        _async_worker 的值是什麼都一樣。這個事件交給原函式的入口，所以紀錄的 accepted_types 是 ["photos"]；
+        紀錄的整個內容必須等於預期的 dict，多出任何欄位、少一個欄位，或是印了零行、兩行，都會失敗。
+        """
         for async_worker in (True, False):
             with self.subTest(async_worker=async_worker):
                 backend = install_backend_fakes(self)
@@ -780,14 +791,23 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 stored_package = build_package_document(STORED_PACKAGE_ID, JOB_ID, [0], STORED_CACHE_KEY)
                 backend.s3.seed_json(package_key, stored_package)
                 event = {"_async_worker": async_worker, "_worker_type": "thumbnail", "job_id": JOB_ID}
+                expected_log = {
+                    "event": IGNORED_EVENT,
+                    "reason": "not_accepted",
+                    "worker_type": "thumbnail",
+                    "accepted_types": ["photos"],
+                    "job_id": JOB_ID,
+                }
 
-                result = backend.handle_event(event)
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    result = backend.handle_event(event)
 
                 self.assertIsNone(result)
                 self.assertEqual(backend.s3.calls, [])
                 self.assertEqual(backend.lambda_client.invocations, [])
                 self.assertEqual(backend.s3.read_json(package_key), stored_package)
                 self.assertEqual(backend.s3.read_json(job_results_key(JOB_ID)), build_job_document(JOB_ID))
+                self.assertEqual(ignored_worker_event_logs(output.getvalue()), [expected_log])
 
     # spectra-scenario: backend-image-packaging / Reuse existing completed package
     # spectra-scenario: backend-image-packaging / Find package by cache key

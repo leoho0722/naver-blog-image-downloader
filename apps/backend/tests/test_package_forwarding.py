@@ -7,20 +7,24 @@
 - 結果形狀不對：ok 不是布林、成功卻沒有 package 物件、error 不是物件等，都明確失敗，不默默回 200
 - 送給打包服務的事件：op、識別碼與 indices 原樣轉交；PACKAGER_FUNCTION_NAME 沒設定時不呼叫 Lambda
 - 派送與忽略：新打包的 worker 由打包服務派送，原函式沒有任何 Event 呼叫；
-  原函式忽略不負責的 worker 事件（包括 package：打包 worker 只在打包服務函式執行），不寫 S3、不呼叫函式
+  原函式忽略不負責的 worker 事件（包括 package：打包 worker 只在打包服務函式執行），不寫 S3、不呼叫函式，
+  並印出一行 worker_event_ignored 紀錄
 
 請求都經由原函式的入口（app.lambda_handler）送出；打包服務的結果有時由打包服務入口真正執行，
 有時由 Lambda 替身上登記的固定處理函式提供，用來精準控制表裡的每一列。
 S3、Lambda 與圖片下載都是記憶體替身，不會連到真正的 AWS，也不會連到 Naver。
 """
 
+import contextlib
+import io
+import json
 import os
 import unittest
 from dataclasses import dataclass
 from typing import Any
 from unittest import mock
 
-from flow_fakes import SYNC_FUNCTION_ERROR, SYNC_RETURNED, SYNC_THROTTLED, response_body
+from flow_fakes import SYNC_FUNCTION_ERROR, SYNC_RETURNED, SYNC_THROTTLED, event_json_lines, response_body
 from flow_wiring import PACKAGER_FUNCTION_ARN, PACKAGER_FUNCTION_NAME, Backend, Entry, install_backend_fakes
 
 import workers
@@ -826,36 +830,76 @@ class DispatchTest(ForwardingTestCase):
         self.assertGreater(invocations[0].sequence, sync_call.sequence)
 
 
+# 忽略 worker 事件時印出的那一行紀錄，event 欄位的固定值
+IGNORED_LOG_EVENT = "worker_event_ignored"
+
 # 原函式不負責的 worker 事件：範例表「Ignored worker events」原函式的兩列（不認得的類型、package），
-# 加上兩個補充（類型不是字串、_async_worker 是 False）；每一列是子測試名稱與事件。
+# 加上兩個補充（類型不是字串、_async_worker 是 False）；
+# 每一列是子測試名稱、交給入口的事件，以及預期紀錄裡 event 以外的欄位，
+# 原函式只執行 photos，所以 accepted_types 都是 ["photos"]。
 # package 那一列的打包 worker 是打包服務函式的工作：同一個行程裡 packager_app 已經註冊了 package worker，
-# 原函式仍要忽略它，所以靠的是原函式自己負責的類型清單，不是「剛好沒人註冊」
+# 原函式仍要忽略它，所以靠的是原函式自己負責的類型清單，不是「剛好沒人註冊」；
+# 這一列的紀錄同時帶 job_id 與 package_id，類型不是字串的那一列 worker_type 是 None（紀錄裡是 null）
 IGNORED_PHOTO_EVENTS = (
-    ("unknown_type", {"_async_worker": True, "_worker_type": "thumbnail", "job_id": "abc"}),
-    ("package_type", worker_event(IGNORED_PACKAGE_ID, JOB_ID, None)),
-    ("non_string_type", {"_async_worker": True, "_worker_type": ["photos"], "job_id": "abc"}),
-    ("async_worker_false", {"_async_worker": False, "_worker_type": "thumbnail", "job_id": "abc"}),
+    (
+        "unknown_type",
+        {"_async_worker": True, "_worker_type": "thumbnail", "job_id": "abc"},
+        {"reason": "not_accepted", "worker_type": "thumbnail", "accepted_types": ["photos"], "job_id": "abc"},
+    ),
+    (
+        "package_type",
+        worker_event(IGNORED_PACKAGE_ID, JOB_ID, None),
+        {
+            "reason": "not_accepted",
+            "worker_type": "package",
+            "accepted_types": ["photos"],
+            "job_id": JOB_ID,
+            "package_id": IGNORED_PACKAGE_ID,
+        },
+    ),
+    (
+        "non_string_type",
+        {"_async_worker": True, "_worker_type": ["photos"], "job_id": "abc"},
+        {"reason": "invalid_type", "worker_type": None, "accepted_types": ["photos"], "job_id": "abc"},
+    ),
+    (
+        "async_worker_false",
+        {"_async_worker": False, "_worker_type": "thumbnail", "job_id": "abc"},
+        {"reason": "not_accepted", "worker_type": "thumbnail", "accepted_types": ["photos"], "job_id": "abc"},
+    ),
 )
 
 
+def ignored_worker_event_logs(output: str) -> list[dict[str, Any]]:
+    """從擷取到的標準輸出文字裡，挑出所有 worker_event_ignored 紀錄，解析成 dict 後依印出的順序回傳
+
+    原函式開了 DEBUG_MODE 時會先印一行 [DEBUG] 純文字，這裡只挑能解析成 JSON 而且 event 相符的行，其他行一律略過。
+    """
+    return [json.loads(line) for line in event_json_lines(output, IGNORED_LOG_EVENT)]
+
+
 class IgnoredWorkerEventTest(unittest.TestCase):
-    """原函式收到不負責的 worker 事件時直接忽略"""
+    """原函式收到不負責的 worker 事件時直接忽略，並印出一行 worker_event_ignored 紀錄"""
 
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run / Ignored worker events
     def test_ignore_a_worker_event_that_the_photo_function_does_not_run(self):
-        """原函式回傳 None：沒有任何 S3 呼叫、沒有任何函式呼叫（同步與非同步都沒有），也沒有擷取或下載圖片
+        """原函式回傳 None 並印出剛好一行紀錄
 
+        沒有任何 S3 呼叫、沒有任何函式呼叫（同步與非同步都沒有），也沒有擷取或下載圖片。
         事先保存了一份已完成的任務與一份處理中的打包文件，事件結束後兩份都沒有被改動。
+        標準輸出裡只有一行 worker_event_ignored 紀錄，整個內容等於 event 欄位加上表裡預期的欄位，
+        所以紀錄多出任何欄位、少一個欄位，或是印了零行、兩行，都會失敗。
         """
-        for case_name, event in IGNORED_PHOTO_EVENTS:
+        for case_name, event, logged_fields in IGNORED_PHOTO_EVENTS:
             with self.subTest(case_name=case_name):
                 backend = install_backend_fakes(self)
                 package_key = package_state_key(IGNORED_PACKAGE_ID)
                 backend.s3.seed_json(job_key(JOB_ID), completed_job_document())
                 backend.s3.seed_json(package_key, processing_package_document())
 
-                result = backend.handle_event_at(Entry.PHOTO, event)
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    result = backend.handle_event_at(Entry.PHOTO, event)
 
                 self.assertIsNone(result)
                 self.assertEqual(backend.s3.calls, [])
@@ -865,6 +909,8 @@ class IgnoredWorkerEventTest(unittest.TestCase):
                 self.assertEqual(backend.images.requested_urls, [])
                 self.assertEqual(backend.s3.read_json(job_key(JOB_ID)), completed_job_document())
                 self.assertEqual(backend.s3.read_json(package_key), processing_package_document())
+                expected_log = {"event": IGNORED_LOG_EVENT, **logged_fields}
+                self.assertEqual(ignored_worker_event_logs(output.getvalue()), [expected_log])
 
 
 if __name__ == "__main__":

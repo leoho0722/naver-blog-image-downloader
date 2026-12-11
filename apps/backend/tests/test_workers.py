@@ -3,15 +3,22 @@
 不連 AWS：dispatch 的測試換上假的 worker 函式，invoke_sync 的測試把 boto3.client 換成假的 Lambda client。
 """
 
+import contextlib
 import io
 import json
+import os
 import types
 import unittest
+from collections.abc import Iterator
 from unittest import mock
 
 from botocore.config import Config
 
+import helper
 import workers
+
+# 忽略 worker 事件時印出的紀錄名稱（紀錄的 event 欄位），三種忽略原因都用同一個
+IGNORED_EVENT_NAME = "worker_event_ignored"
 
 # 同步呼叫測試用的函式名稱，例外訊息要帶著它方便查日誌
 FUNCTION_NAME = "test-photo-resources-python-packager"
@@ -36,82 +43,231 @@ def lambda_response(body: bytes, function_error: str | None = None) -> dict:
     return response
 
 
+def ignored_log(reason: str, worker_type: str | None, accepted_types: list[str], **identifiers: str) -> dict:
+    """組出忽略 worker 事件時預期印出的紀錄：四個固定欄位，加上事件裡是字串的識別碼（job_id、package_id）"""
+    return {
+        "event": IGNORED_EVENT_NAME,
+        "reason": reason,
+        "worker_type": worker_type,
+        "accepted_types": accepted_types,
+        **identifiers,
+    }
+
+
 class DispatchTests(unittest.TestCase):
-    """workers.dispatch：只執行這個入口負責的 worker 類型，其他一律忽略"""
+    """workers.dispatch：只執行這個入口負責的 worker 類型，其他一律忽略並印出 worker_event_ignored 紀錄"""
 
     def setUp(self):
-        """把註冊表換成只有兩個假 worker（photos、package），測試結束自動還原，不污染其他測試"""
+        """把註冊表換成只有兩個假 worker（photos、package），並清空 log list；測試結束自動還原，不污染其他測試"""
         self.photos_handler = mock.Mock(name="photos 處理函式")
         self.package_handler = mock.Mock(name="package 處理函式")
         registry = {"photos": self.photos_handler, "package": self.package_handler}
         self.enterContext(mock.patch.dict(workers._registry, registry, clear=True))
+        helper.clear_logs()
+        self.addCleanup(helper.clear_logs)
 
     def assert_no_handler_called(self):
         """兩個假 worker 都沒有被執行"""
         self.photos_handler.assert_not_called()
         self.package_handler.assert_not_called()
 
+    @contextlib.contextmanager
+    def captured_stdout(self, debug_mode: str | None = None) -> Iterator[io.StringIO]:
+        """擷取這段期間印到標準輸出的文字
+
+        debug_mode 是 None 時移除 DEBUG_MODE 環境變數，代表沒有開 debug；測試結束後環境變數會還原。
+        """
+        with mock.patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()) as output:
+            if debug_mode is None:
+                os.environ.pop("DEBUG_MODE", None)
+            else:
+                os.environ["DEBUG_MODE"] = debug_mode
+            yield output
+
+    def dispatch_with_strict_utf8_stdout(self, event: dict, worker_types) -> tuple[None, str]:
+        """執行 workers.dispatch，標準輸出換成嚴格 UTF-8 的串流，回傳 (dispatch 的回傳值, 印到標準輸出的文字)
+
+        io.StringIO 不做編碼，測不出 print 因為編碼而拋出的錯誤。這裡的 TextIOWrapper 以 UTF-8 編碼，
+        遇到落單的代理字元（例如 \\ud800）會拋出 UnicodeEncodeError，和 Lambda 的標準輸出一樣嚴格。
+        """
+        buffer = io.BytesIO()
+        # errors 預設是 strict，無法編碼的字元會拋錯
+        stream = io.TextIOWrapper(buffer, encoding="utf-8")
+        with mock.patch.dict(os.environ), contextlib.redirect_stdout(stream):
+            os.environ.pop("DEBUG_MODE", None)
+            result = workers.dispatch(event, worker_types)
+        stream.flush()
+        # 要在 stream 還在時才讀出 buffer：TextIOWrapper 被回收時會連帶關掉底層的 BytesIO
+        return result, buffer.getvalue().decode("utf-8")
+
+    def assert_ignored_with_log(
+        self, event: dict, worker_types, expected_log: dict, debug_mode: str | None = None
+    ) -> str:
+        """dispatch 忽略這個事件：回傳 None、不執行任何 worker，標準輸出剛好一行，內容完整等於 expected_log
+
+        整個解析後的 dict 一起比對，所以多出來的欄位（例如洩漏的 blog_url、非字串的 job_id）也會被抓到。
+        回傳印出的那一行原始文字，需要比對欄位順序與格式的測試可以再用。
+        """
+        with self.captured_stdout(debug_mode) as output:
+            result = workers.dispatch(event, worker_types)
+
+        self.assertIsNone(result)
+        self.assert_no_handler_called()
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 1, f"應該剛好印出一行紀錄，實際印出：{lines}")
+        self.assertEqual(json.loads(lines[0]), expected_log)
+        return lines[0]
+
     def test_runs_only_the_handler_of_the_event_type(self):
-        """事件類型在入口負責的集合裡時，只執行該類型的 worker，並把整個事件交給它"""
+        """事件類型在入口負責的集合裡時，只執行該類型的 worker，並把整個事件交給它；執行 worker 時不印忽略紀錄"""
         event = {"_async_worker": True, "_worker_type": "package", "job_id": "job-1"}
-        result = workers.dispatch(event, frozenset({"photos", "package"}))
+        with self.captured_stdout() as output:
+            result = workers.dispatch(event, frozenset({"photos", "package"}))
         self.assertIsNone(result)
         self.package_handler.assert_called_once_with(event)
         self.photos_handler.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
 
     def test_ignores_registered_type_outside_the_set(self):
-        """事件類型已登記、但不在入口負責的集合裡，直接忽略：不執行、不拋錯、回傳 None"""
+        """事件類型已登記、但不在入口負責的集合裡，忽略：不執行、不拋錯、回傳 None，並印出 not_accepted 紀錄"""
         cases = [
-            ("photos", {"package"}),
-            ("package", {"photos"}),
-            ("photos", set()),
+            ("photos", {"package"}, ["package"]),
+            ("package", {"photos"}, ["photos"]),
+            ("photos", set(), []),
         ]
-        for worker_type, worker_types in cases:
+        for worker_type, worker_types, accepted_types in cases:
             with self.subTest(worker_type=worker_type, worker_types=worker_types):
                 event = {"_async_worker": True, "_worker_type": worker_type, "job_id": "job-1"}
-                self.assertIsNone(workers.dispatch(event, worker_types))
-                self.assert_no_handler_called()
+                expected_log = ignored_log("not_accepted", worker_type, accepted_types, job_id="job-1")
+                self.assert_ignored_with_log(event, worker_types, expected_log)
 
     # spectra-scenario: backend-photo-extraction / Run the extraction worker for an event without a worker type
     def test_event_without_type_runs_photos_worker(self):
-        """事件沒帶 _worker_type 時照舊當成 photos：photos 在集合裡就執行擷取 worker，打包 worker 不執行"""
+        """事件沒帶 _worker_type 時照舊當成 photos：photos 在集合裡就執行擷取 worker，打包 worker 不執行，不印忽略紀錄"""
         event = {"_async_worker": True, "job_id": "job-1", "blog_url": "https://blog.naver.com/example"}
-        workers.dispatch(event, frozenset({"photos", "package"}))
+        with self.captured_stdout() as output:
+            workers.dispatch(event, frozenset({"photos", "package"}))
         self.photos_handler.assert_called_once_with(event)
         self.package_handler.assert_not_called()
+        self.assertEqual(output.getvalue(), "")
 
     def test_event_without_type_is_ignored_when_photos_is_not_in_the_set(self):
-        """事件沒帶 _worker_type 會被當成 photos，所以只負責 package 的入口要忽略它，不能誤執行擷取 worker"""
+        """事件沒帶 _worker_type 會被當成 photos，所以只負責 package 的入口要忽略它，不能誤執行擷取 worker
+
+        紀錄的 worker_type 記成 photos，而且只留識別碼：事件裡的 blog_url 不會出現在紀錄。
+        """
         event = {"_async_worker": True, "job_id": "job-1", "blog_url": "https://blog.naver.com/example"}
-        self.assertIsNone(workers.dispatch(event, frozenset({"package"})))
-        self.assert_no_handler_called()
+        expected_log = ignored_log("not_accepted", "photos", ["package"], job_id="job-1")
+        self.assert_ignored_with_log(event, frozenset({"package"}), expected_log)
 
     def test_ignores_unregistered_type_even_if_in_the_set(self):
-        """類型在集合裡、但沒有登記任何 worker 時，直接忽略，不拋錯"""
+        """類型在集合裡、但沒有登記任何 worker 時，忽略並印出 not_registered 紀錄，不拋錯"""
         event = {"_async_worker": True, "_worker_type": "unknown"}
-        self.assertIsNone(workers.dispatch(event, frozenset({"photos", "package", "unknown"})))
-        self.assert_no_handler_called()
+        expected_log = ignored_log("not_registered", "unknown", ["package", "photos", "unknown"])
+        self.assert_ignored_with_log(event, frozenset({"photos", "package", "unknown"}), expected_log)
+
+    # spectra-scenario: backend-image-packaging / Log a worker type that no loaded module registers
+    def test_unregistered_type_log_omits_a_job_id_that_is_not_a_string(self):
+        """類型在集合裡、沒有 worker 模組登記它，事件的 job_id 是數字：印出剛好一行 not_registered 紀錄，不帶 job_id"""
+        event = {"_async_worker": True, "_worker_type": "unknown", "job_id": 7}
+        expected_line = (
+            '{"event": "worker_event_ignored", "reason": "not_registered", "worker_type": "unknown", '
+            '"accepted_types": ["package", "photos", "unknown"]}'
+        )
+        line = self.assert_ignored_with_log(
+            event,
+            frozenset({"package", "photos", "unknown"}),
+            ignored_log("not_registered", "unknown", ["package", "photos", "unknown"]),
+        )
+        self.assertEqual(line, expected_line)
 
     def test_ignores_non_string_type(self):
-        """事件的 _worker_type 不是字串（例如手動組出的事件帶了清單）時直接忽略，不拋 TypeError"""
+        """事件的 _worker_type 不是字串（例如手動組出的事件帶了清單）時忽略，不拋 TypeError，印出 invalid_type 紀錄
+
+        紀錄的 worker_type 一律是 null，不會把清單或字典的內容原樣寫進日誌。
+        """
         for worker_type in (None, 123, ["photos"], {"photos": True}):
             with self.subTest(worker_type=worker_type):
                 event = {"_async_worker": True, "_worker_type": worker_type}
-                self.assertIsNone(workers.dispatch(event, frozenset({"photos", "package"})))
-                self.assert_no_handler_called()
+                expected_log = ignored_log("invalid_type", None, ["package", "photos"])
+                self.assert_ignored_with_log(event, frozenset({"photos", "package"}), expected_log)
+
+    def test_log_keeps_only_identifiers_that_are_strings(self):
+        """紀錄的 job_id、package_id 只在事件裡是字串時才帶；事件的其他欄位（blog_url、indices）一律不記"""
+        extra = {"blog_url": "https://blog.naver.com/example", "indices": [0, 2]}
+        cases = [
+            ("兩個都是字串", {"job_id": "job-1", "package_id": "pkg-1"}, {"job_id": "job-1", "package_id": "pkg-1"}),
+            ("只有 package_id 是字串", {"job_id": 7, "package_id": "pkg-1"}, {"package_id": "pkg-1"}),
+            ("只有 job_id 是字串", {"job_id": "job-1", "package_id": ["pkg-1"]}, {"job_id": "job-1"}),
+            ("兩個都不是字串", {"job_id": None, "package_id": {"id": "pkg-1"}}, {}),
+            ("兩個都沒帶", {}, {}),
+        ]
+        for case_name, identifiers, expected_identifiers in cases:
+            with self.subTest(case_name=case_name):
+                event = {"_async_worker": True, "_worker_type": "package", **identifiers, **extra}
+                expected_log = ignored_log("not_accepted", "package", ["photos"], **expected_identifiers)
+                self.assert_ignored_with_log(event, frozenset({"photos"}), expected_log)
+
+    def test_ignored_event_is_logged_when_debug_mode_is_on(self):
+        """DEBUG_MODE 開著時，三種忽略原因也各印出同樣的一行紀錄，沒有 [DEBUG] 前綴的其他輸出"""
+        # 這個入口負責 photos 與 unknown；unknown 沒有登記 worker，所以事件類型是 unknown 時會是 not_registered
+        worker_types = frozenset({"photos", "unknown"})
+        accepted_types = ["photos", "unknown"]
+        cases = [
+            ("invalid_type", ["photos"], ignored_log("invalid_type", None, accepted_types)),
+            ("not_accepted", "package", ignored_log("not_accepted", "package", accepted_types)),
+            ("not_registered", "unknown", ignored_log("not_registered", "unknown", accepted_types)),
+        ]
+        for case_name, worker_type, expected_log in cases:
+            with self.subTest(case_name=case_name):
+                event = {"_async_worker": True, "_worker_type": worker_type}
+                self.assert_ignored_with_log(event, worker_types, expected_log, debug_mode="1")
+
+    def test_accepted_types_is_a_sorted_list_of_strings_for_any_collection(self):
+        """accepted_types 一律是由小到大排序的字串陣列；集合換成清單、字典，或混了非字串的內容，dispatch 也不會拋錯"""
+        cases = [
+            ("frozenset", frozenset({"photos", "package"}), ["package", "photos"]),
+            ("list", ["photos", "package"], ["package", "photos"]),
+            ("tuple", ("photos", "package"), ["package", "photos"]),
+            ("dict", {"photos": True, "package": True}, ["package", "photos"]),
+            ("混了非字串的集合", {"photos", 1}, ["1", "photos"]),
+        ]
+        for case_name, worker_types, accepted_types in cases:
+            with self.subTest(case_name=case_name):
+                event = {"_async_worker": True, "_worker_type": "unknown"}
+                expected_log = ignored_log("not_accepted", "unknown", accepted_types)
+                self.assert_ignored_with_log(event, worker_types, expected_log)
 
     def test_rejects_a_string_as_worker_types(self):
-        """worker_types 誤傳成字串（"photos" 會被逐字元比對）時明確失敗，而不是悄悄比錯"""
+        """worker_types 誤傳成字串（"photos" 會被逐字元比對）時明確失敗，而不是悄悄比錯；這是呼叫端寫錯，不印忽略紀錄"""
         event = {"_async_worker": True, "_worker_type": "photos"}
-        with self.assertRaises(TypeError):
-            workers.dispatch(event, "photos")
+        with self.captured_stdout() as output:
+            with self.assertRaises(TypeError):
+                workers.dispatch(event, "photos")
         self.assert_no_handler_called()
+        self.assertEqual(output.getvalue(), "")
 
     def test_worker_types_is_required(self):
         """worker_types 沒有預設值：漏傳會立刻失敗，每個入口都得明確列出自己負責的類型"""
         with self.assertRaises(TypeError):
             workers.dispatch({"_async_worker": True})
         self.assert_no_handler_called()
+
+    # spectra-scenario: backend-image-packaging / Log an ignored event whose identifier UTF-8 cannot encode
+    def test_ignored_event_with_a_lone_surrogate_job_id_logs_one_escaped_line(self):
+        """job_id 是落單的代理字元（UTF-8 無法編碼）：不執行 worker、回傳 None、不拋錯，
+        印出剛好一行，行內的 job_id 是 \\ud800 跳脫文字，解析後等於預期的紀錄"""
+        event = {"_async_worker": True, "_worker_type": "thumbnail", "job_id": "\ud800"}
+        expected_log = ignored_log("not_accepted", "thumbnail", ["photos"], job_id="\ud800")
+
+        result, output = self.dispatch_with_strict_utf8_stdout(event, frozenset({"photos"}))
+
+        self.assertIsNone(result)
+        self.assert_no_handler_called()
+        lines = output.splitlines()
+        self.assertEqual(len(lines), 1, f"應該剛好印出一行紀錄，實際印出：{lines}")
+        self.assertIn("\\ud800", lines[0])
+        self.assertEqual(json.loads(lines[0]), expected_log)
 
 
 class InvokeSyncTests(unittest.TestCase):
