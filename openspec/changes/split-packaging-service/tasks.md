@@ -197,13 +197,18 @@
 
 ## 4. 第三個 PR：原函式交出打包權限（後端 2.1.1 → 2.1.2）
 
-- [ ] 4.1 [after: 3.6] 原函式的角色與設定交出打包權限（需求：Packaging service owns package storage access、Environments are defined by shared templates；設計：原函式在第三個 PR 才交出打包權限）。
+- [x] 4.1 [after: 3.6] 原函式的角色與設定交出打包權限（需求：Packaging service owns package storage access、Environments are defined by shared templates；設計：原函式在第三個 PR 才交出打包權限）。
   - `PythonPolicy` 移除 `S3PackageStorage` 與測試環境的 `S3PackageUploadAbort`，保留 `S3BucketObjectCheck`。
   - 原函式移除 `IMAGE_HOSTS`。
   - 驗證：
     - `infra/contract/shared` 的測試改成：原函式沒有任何 `packages/*` 動作，也沒有 `IMAGE_HOSTS`；spec 的 S3 Example 表四列全部成立。
     - devcontainer 內 `go test ./...` 與 `cfn-lint infra/photo-resources.yaml` 通過。
-- [ ] 4.2 [after: 3.6] 原函式不再執行打包 worker（需求：Async worker dispatch supports package type、Packaging service loads no extraction code；設計：原函式在第三個 PR 才交出打包權限）。
+  - 實作紀錄（2026-12-11）：
+    - 模板：`PythonPolicy` 只剩 `S3JobStorage`、測試環境的 `S3BucketObjectCheck`、`LambdaSelfInvoke`、`LambdaPackagerInvoke`。少了 `s3:HeadObject` 之後，`PythonPolicy` 不再需要忽略 cfn-lint 的 W3037，`Metadata` 一併移除。`PythonFunction` 移除 `IMAGE_HOSTS`。
+    - `infra/contract/shared`：照片函式的兩列改成 spec 表（沒有 `packages/*`），照片函式的環境變數沒有 `IMAGE_HOSTS`，兩個政策的 statement 清單同步。`TestPhotoResourcesHeadObjectLintIgnore` 改成 `TestPhotoResourcesHasNoLintIgnores`（沒有資源用到 `s3:HeadObject`，也沒有資源忽略 cfn-lint 規則）。匯入 bucket 名稱的處數由 10 改成 8。
+    - 任務沒列到、但移除 `IMAGE_HOSTS` 會讓它失敗的檢查：`apps/backend-go/infra_contract_test.go` 的 `TestInfraImageHostsMatchGoApprovedList` 原本讀 `PythonFunction` 的 `IMAGE_HOSTS`，改成讀 `PackagerFunction`；`apps/backend-go/README.md` 的緊急關閉說明同步。兩者都不影響 Go 的執行檔，所以不升 `backend-go` 版號。
+    - 驗證（devcontainer）：`gofmt -l` 沒有輸出；`infra/contract` 的 `go vet ./...` 與 `go test ./...` 通過；`apps/backend-go` 的 `go test ./...` 通過；`cfn-lint infra/photo-resources.yaml` 沒有任何警告。
+- [x] 4.2 [after: 3.6] 原函式不再執行打包 worker（需求：Async worker dispatch supports package type、Packaging service loads no extraction code；設計：原函式在第三個 PR 才交出打包權限）。
   - `app.py` 不再匯入 `packager.worker`，交給 `workers.dispatch` 的類型只剩 `photos`。
   - 邊界測試新增規則：從 `src/app.py` 出發的匯入鏈不含 `packager.worker` 與 `packager.service`。
   - 更新 3.4 的文件；`infra/README.md` 的緊急回復補上：「目前的模板搭配舊映像」最早只能用 2.1.1 的映像，更早的映像由原函式自己打包，但原函式已經沒有 `packages/*` 權限。
@@ -211,6 +216,14 @@
   - 驗證：
     - 流程測試新增：原函式收到 `package` worker 事件時忽略，不寫 S3、不呼叫函式。
     - devcontainer 內後端 unittest 與 ruff 通過。
+  - 實作紀錄（2026-12-11）：
+    - `app.py` 不再匯入 `packager.worker`，`WORKER_TYPES` 只剩 `{"photos"}`。
+    - 邊界測試新增 `test_photo_entry_does_not_import_package_worker_or_rules`，另有兩個輔助檢查：從 `app` 展開時確實走到 `routes.photos`、`packager.client`、`extraction.naver` 等模組（展開沒有空轉）；帶點的禁止名稱（`packager.worker`）四種匯入寫法都抓得到，而 `packager.client` 不會被誤判。
+    - 流程測試 `test_package_forwarding.py` 的 `IGNORED_PHOTO_EVENTS` 加上 spec 範例表照片函式的 `package` 那一列，並預先存一份 `p1` 的 `processing` 打包文件，斷言它沒被改動。這個行程已匯入 `packager_app`、`package` worker 有註冊，所以測的是照片函式靠自己的 `WORKER_TYPES` 忽略。
+    - 文件：`apps/backend/CLAUDE.md`、`README.md`、`docs/README_zh-TW.md`、`docs/README_en-US.md`、`infra/README.md` 改成第三個 PR 之後的狀態（`IMAGE_HOSTS` 與 `packages/*` 只在打包服務函式，第二個 PR 標成已完成）。回復下限那兩處原本就已寫好，只把「照計畫是 `backend-v2.1.1`」改成已發布的 `backend-v2.1.1`；也順手修正 `infra/README.md` 原本過時的「輸出只剩 `PythonFunctionArn`」與 `workers.dispatch` docstring 的範例。
+    - `uv version --bump patch --no-sync`：2.1.1 → 2.1.2（`pyproject.toml` 與 `uv.lock` 各一行）。
+    - 驗證（devcontainer）：unittest 301 個通過；`ruff check .` 與 `ruff format --check .` 通過。
+    - 反向檢查（暫時改 `app.py`，檢查完已還原）：把 `WORKER_TYPES` 放回 `package`，`package_type` 子測試失敗；在 `app.py` 加回 `import packager.worker`，邊界測試失敗並列出 `app → packager.worker（app.py:7）`。
 - [ ] 4.3 [after: 4.1, 4.2] 在測試環境演練第三個 PR（設計：每個 PR 合併前先在測試環境演練）。
   - 經擁有者同意後：
     1. 以 Deploy Test 部署第三個 PR 的分支，建置並推送它的映像（這時模板仍取自 `main`）。
