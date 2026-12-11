@@ -28,6 +28,12 @@ const (
 	pythonBasicPolicyID = "PythonBasicExecutionPolicy"
 	// pythonLogGroupID 是日誌群組資源的邏輯名稱。
 	pythonLogGroupID = "PythonLogGroup"
+	// packagerFunctionID 是打包服務 Lambda 函式資源的邏輯名稱。
+	packagerFunctionID = "PackagerFunction"
+	// packagerRoleID 是打包服務執行角色資源的邏輯名稱 (只有一份內嵌政策，沒有受管政策)。
+	packagerRoleID = "PackagerRole"
+	// packagerLogGroupID 是打包服務日誌群組資源的邏輯名稱。
+	packagerLogGroupID = "PackagerLogGroup"
 	// photoBucketID 是 photo-storage 模板裡 S3 儲存桶資源的邏輯名稱：這份模板沒有儲存桶，只在對照儲存桶名稱時讀 photo-storage 模板的這個資源。
 	photoBucketID = "PhotoBucket"
 )
@@ -77,6 +83,31 @@ const (
 	headObjectLintRule = "W3037"
 )
 
+const (
+	// derivedPackagerName 是打包服務函式的名稱，兩個環境都由 stack 名稱衍生，
+	// 化簡後 ${AWS::StackName} 仍是佔位符 (部署時才會換成 stack 名稱)。
+	derivedPackagerName = "${AWS::StackName}-python-packager"
+	// stackNamePlaceholder 是 stack 名稱在化簡後的佔位符，要和 stack 的實際名稱比對時，先換成 stack 名稱。
+	stackNamePlaceholder = "${AWS::StackName}"
+	// packagerImageCommand 是打包服務函式以 ImageConfig.Command 換入的入口 (映像本身的 ENTRYPOINT 與 CMD 不變)。
+	packagerImageCommand = "packager_app.lambda_handler"
+	// packagerFunctionNameVariable 是照片函式用來取得打包服務函式名稱的環境變數。
+	packagerFunctionNameVariable = "PACKAGER_FUNCTION_NAME"
+	// packagerOutputName 是模板輸出打包服務函式 ARN 的輸出名稱。
+	packagerOutputName = "PackagerFunctionArn"
+	// testBoundaryArn 是測試環境角色必須套用的權限邊界 (naver-test-boundary) 的 ARN，帳號與分區用佔位符。
+	testBoundaryArn = "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/naver-test-boundary"
+)
+
+const (
+	// s3JobsKey 是 s3AccessByResource 結果裡「jobs/* 底下的物件」這一組的鍵。
+	s3JobsKey = "jobs/*"
+	// s3PackagesKey 是 s3AccessByResource 結果裡「packages/* 底下的物件」這一組的鍵。
+	s3PackagesKey = "packages/*"
+	// s3BucketKey 是 s3AccessByResource 結果裡「整個儲存桶」(不含物件) 這一組的鍵。
+	s3BucketKey = "bucket"
+)
+
 // photoResourcesStacks 是 photo-resources 在兩個環境的 stack 名稱，多數檢查要對兩個環境各跑一次。
 var photoResourcesStacks = []string{photoResourcesStackTest, photoResourcesStackProd}
 
@@ -88,7 +119,7 @@ type resourceTypeRule struct {
 	ResourceType string
 }
 
-// photoResourceTypes 是 photo-resources 在每個環境都會建立的資源，不多也不少；它們都是持有資料或對外識別的資源。
+// photoResourceTypes 是 photo-resources 在每個環境都會建立的資源，不多也不少 (照片函式與打包服務各一組函式、角色與日誌群組，再加兩個受管政策)；它們都是持有資料或對外識別的資源。
 // 儲存桶已搬到 photo-storage 模板 (由 infra/contract/platform 檢查)，所以不在這張表裡。
 var photoResourceTypes = []resourceTypeRule{
 	{pythonFunctionID, "AWS::Lambda::Function"},
@@ -96,6 +127,9 @@ var photoResourceTypes = []resourceTypeRule{
 	{pythonPolicyID, "AWS::IAM::ManagedPolicy"},
 	{pythonBasicPolicyID, "AWS::IAM::ManagedPolicy"},
 	{pythonLogGroupID, "AWS::Logs::LogGroup"},
+	{packagerFunctionID, "AWS::Lambda::Function"},
+	{packagerRoleID, "AWS::IAM::Role"},
+	{packagerLogGroupID, "AWS::Logs::LogGroup"},
 }
 
 // loadPhotoResources 載入 photo-resources 模板並套上 stackName 的參數檔，extra 是額外疊上去的參數值 (沒有就傳 nil)。
@@ -124,11 +158,17 @@ func importedBucketName(stackName string) string {
 	return importPlaceholderOpen + importedBucketExport(stackName) + "}"
 }
 
-// functionVariables 回傳 Python 函式的環境變數 (化簡後)。
+// functionVariablesFor 回傳 logicalID 這支 Lambda 函式資源的環境變數 (化簡後)。
+func functionVariablesFor(t *testing.T, view *environmentView, logicalID string) map[string]any {
+	t.Helper()
+	variables := mustDig(t, view.Name+" 的函式 "+logicalID, view.properties(t, logicalID), "Environment", "Variables")
+	return mustObject(t, view.Name+" 的函式 "+logicalID+" 的環境變數", variables)
+}
+
+// functionVariables 回傳 Python 函式 (照片函式) 的環境變數 (化簡後)。
 func functionVariables(t *testing.T, view *environmentView) map[string]any {
 	t.Helper()
-	variables := mustDig(t, view.Name+" 的 Python 函式", view.properties(t, pythonFunctionID), "Environment", "Variables")
-	return mustObject(t, view.Name+" 的環境變數", variables)
+	return functionVariablesFor(t, view, pythonFunctionID)
 }
 
 // requirePolicyVersion 確認受管政策的 PolicyDocument 版本是 2012-10-17。
@@ -150,7 +190,7 @@ func requireLambdaTrustOnly(t *testing.T, what string, document any) {
 	requireString(t, what+" 的信任政策 Principal", mustDig(t, what, statement, "Principal", "Service"), "lambda.amazonaws.com")
 }
 
-// TestPhotoResourcesResourceSet 確認兩個環境都建立同一組資源：函式、角色、兩個受管政策與日誌群組，不多也不少；
+// TestPhotoResourcesResourceSet 確認兩個環境都建立同一組資源：照片函式與打包服務各一組函式、角色與日誌群組，加上兩個受管政策，不多也不少；
 // 而且模板裡宣告的資源 (不論條件) 沒有任何 AWS::S3::Bucket：儲存桶已搬到 photo-storage 模板，由 infra/contract/platform 檢查。
 func TestPhotoResourcesResourceSet(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
@@ -366,7 +406,7 @@ func TestPhotoResourcesReferenceOnlyFunctionalConditions(t *testing.T) {
 // spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
 func TestPhotoResourcesNoGoResources(t *testing.T) {
 	forbiddenWords := []string{"anthropic", "secretsmanager", "go-photo-parser", "gophotoparser", "goimageuri", "gofunction"}
-	allowedVariables := []string{"S3_BUCKET_NAME", "DEBUG_MODE", "IMAGE_HOSTS"}
+	allowedVariables := []string{"S3_BUCKET_NAME", "DEBUG_MODE", "IMAGE_HOSTS", packagerFunctionNameVariable}
 
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
@@ -393,13 +433,15 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 					functionCount++
 				}
 			}
-			if functionCount != 1 {
-				t.Errorf("%s：模板應該只有 1 個 Lambda 函式 (Python)，實際有 %d 個", stack, functionCount)
+			if functionCount != 2 {
+				t.Errorf("%s：模板應該剛好有 2 個 Lambda 函式 (照片函式與打包服務，都是 Python)，實際有 %d 個", stack, functionCount)
 			}
 
-			for name := range functionVariables(t, view) {
-				if !slices.Contains(allowedVariables, name) {
-					t.Errorf("%s：Python 函式的環境變數 %s 不在核准的清單 %q 內", stack, name, allowedVariables)
+			for _, logicalID := range []string{pythonFunctionID, packagerFunctionID} {
+				for name := range functionVariablesFor(t, view, logicalID) {
+					if !slices.Contains(allowedVariables, name) {
+						t.Errorf("%s：Python 函式 %s 的環境變數 %s 不在核准的清單 %q 內", stack, logicalID, name, allowedVariables)
+					}
 				}
 			}
 		})
@@ -409,8 +451,8 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Release a new backend version / Function settings come from the template
 //
 // TestPhotoResourcesFunctionEnvironmentVariables 確認 Python 函式的環境變數：
-// 兩個環境一律有 IMAGE_HOSTS (與 Go 函式共用的核准圖片主機清單，三個主機) 與 S3_BUCKET_NAME，
-// 正式環境另外有 DEBUG_MODE；
+// 兩個環境一律有 IMAGE_HOSTS (與 Go 函式共用的核准圖片主機清單，三個主機)、S3_BUCKET_NAME 與 PACKAGER_FUNCTION_NAME
+// (值是打包服務函式的 Ref，也就是同一個 stack 的打包服務函式名稱)，正式環境另外有 DEBUG_MODE；
 // S3_BUCKET_NAME 匯入 <環境>-PhotoBucketName (photo-storage stack 匯出的儲存桶名稱)；
 // DEBUG_MODE 測試環境不設定 (Python 以「有值就開啟」判斷，連 "false" 都會開啟)。
 // IMAGE_HOSTS 沒有開關：模板裡直接寫成字面值，不是 Fn::If，也不引用任何條件或參數，
@@ -418,14 +460,16 @@ func TestPhotoResourcesNoGoResources(t *testing.T) {
 func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
 	testView := loadPhotoResources(t, photoResourcesStackTest, nil)
 	testVariables := functionVariables(t, testView)
-	requireFieldNames(t, "測試環境的環境變數", testVariables, "IMAGE_HOSTS", "S3_BUCKET_NAME")
+	requireFieldNames(t, "測試環境的環境變數", testVariables, "IMAGE_HOSTS", packagerFunctionNameVariable, "S3_BUCKET_NAME")
 	requireString(t, "測試環境的 IMAGE_HOSTS", testVariables["IMAGE_HOSTS"], approvedImageHosts)
+	requireString(t, "測試環境的 "+packagerFunctionNameVariable, testVariables[packagerFunctionNameVariable], "${"+packagerFunctionID+"}")
 	requireEqual(t, "測試環境的 S3_BUCKET_NAME", testVariables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": importedBucketExport(photoResourcesStackTest)})
 
 	prodView := loadPhotoResources(t, photoResourcesStackProd, nil)
 	prodVariables := functionVariables(t, prodView)
-	requireFieldNames(t, "正式環境的環境變數", prodVariables, "DEBUG_MODE", "IMAGE_HOSTS", "S3_BUCKET_NAME")
+	requireFieldNames(t, "正式環境的環境變數", prodVariables, "DEBUG_MODE", "IMAGE_HOSTS", packagerFunctionNameVariable, "S3_BUCKET_NAME")
 	requireString(t, "正式環境的 IMAGE_HOSTS", prodVariables["IMAGE_HOSTS"], approvedImageHosts)
+	requireString(t, "正式環境的 "+packagerFunctionNameVariable, prodVariables[packagerFunctionNameVariable], "${"+packagerFunctionID+"}")
 	requireString(t, "正式環境的 DEBUG_MODE", prodVariables["DEBUG_MODE"], "true")
 	requireEqual(t, "正式環境的 S3_BUCKET_NAME", prodVariables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": importedBucketExport(photoResourcesStackProd)})
 
@@ -494,7 +538,7 @@ func TestPhotoResourcesProductionLogGroup(t *testing.T) {
 }
 
 // TestPhotoResourcesProductionPolicies 確認兩個正式受管政策等於盤點結果：名稱、路徑與完整的 statement 清單
-// (含整個區域的 logs:CreateLogGroup、s3:HeadObject 與自呼叫；存取政策只有 jobs/、packages/ 與自呼叫，沒有任何 s3:ListBucket)；
+// (含整個區域的 logs:CreateLogGroup、s3:HeadObject、自呼叫與呼叫打包服務；存取政策只有 jobs/、packages/、自呼叫與呼叫打包服務，沒有任何 s3:ListBucket)；
 // S3 資源的 ARN 由匯入的 prod-PhotoBucketName 組成，化簡後是 arn:${AWS::Partition}:s3:::${ImportValue:prod-PhotoBucketName} 開頭。
 func TestPhotoResourcesProductionPolicies(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
@@ -518,6 +562,7 @@ func TestPhotoResourcesProductionPolicies(t *testing.T) {
 		newStatement("S3JobStorage", []string{"s3:PutObject", "s3:GetObject"}, []string{bucketArn + "/jobs/*"}),
 		newStatement("S3PackageStorage", []string{"s3:PutObject", "s3:GetObject", "s3:HeadObject"}, []string{bucketArn + "/packages/*"}),
 		newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + prodFunctionName, functionArnPrefix + prodFunctionName + ":*"}),
+		newStatement("LambdaPackagerInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"}),
 	})
 }
 
@@ -572,6 +617,7 @@ func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 		newStatement("S3PackageUploadAbort", []string{"s3:AbortMultipartUpload"}, []string{bucketArn + "/packages/*"}),
 		newStatement("S3BucketObjectCheck", []string{"s3:ListBucket"}, []string{bucketArn}),
 		newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + testDerivedFunctionName, functionArnPrefix + testDerivedFunctionName + ":*"}),
+		newStatement("LambdaPackagerInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"}),
 	})
 }
 
@@ -581,7 +627,7 @@ func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 // 模板裡沒有任何 AWS::S3::Bucket 資源；模板的任何文字只要含 PhotoBucketName，就必須剛好是匯入的名稱 ${Environment}-PhotoBucketName
 // (所以沒有 PhotoBucketName 參數，也沒有 Ref 它或 ${PhotoBucketName} 的寫法)，也不含正式儲存桶的名稱 naver-blog-download-jobs；
 // 每個含 S3 ARN (s3:::) 的文字都以匯入的 ${BucketName} 組成，並且至少有一個這樣的文字 (避免檢查沒有對象時默默通過)；
-// 整份模板匯入的名稱剛好五處 (S3_BUCKET_NAME 與四個 S3 權限)，每一處都是 ${Environment}-PhotoBucketName。
+// 整份模板匯入的名稱剛好十處 (照片函式與打包服務函式各一個 S3_BUCKET_NAME，照片函式的受管政策與打包服務角色的內嵌政策各四個 S3 權限)，每一處都是 ${Environment}-PhotoBucketName。
 // 兩個環境化簡後的值，由 TestPhotoResourcesFunctionEnvironmentVariables 與兩個政策的測試檢查。
 func TestPhotoResourcesBucketNameComesFromImport(t *testing.T) {
 	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
@@ -613,7 +659,7 @@ func TestPhotoResourcesBucketNameComesFromImport(t *testing.T) {
 
 	var imported []string
 	collectImportedNames(tpl.Document, &imported)
-	requireEqual(t, "照片服務資源模板匯入的名稱", imported, slices.Repeat([]string{bucketExportName}, 5))
+	requireEqual(t, "照片服務資源模板匯入的名稱", imported, slices.Repeat([]string{bucketExportName}, 10))
 }
 
 // spectra-scenario: infrastructure-environments / Keep the bucket in the photo storage template
@@ -769,6 +815,11 @@ func TestPhotoResourcesHeadObjectLintIgnore(t *testing.T) {
 }
 
 // spectra-scenario: infrastructure-environments / Self-invoke through a qualified ARN
+//
+// TestPhotoResourcesSelfInvokeCoversQualifiedArns 確認照片函式的自呼叫 statement (Sid 是 LambdaSelfInvoke)：
+// 同時允許不帶版本的函式 ARN 與帶版本或別名的 :* ARN。
+// 照片函式的政策裡有兩個 lambda:InvokeFunction 的 statement：自呼叫，以及同步呼叫打包服務 (Sid 是 LambdaPackagerInvoke，由 TestPackagerInvokePermissions 檢查)；
+// 這裡確認剛好是這兩個，不會多出別的呼叫權限。打包服務角色的自呼叫也由 TestPackagerInvokePermissions 檢查。
 func TestPhotoResourcesSelfInvokeCoversQualifiedArns(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
@@ -782,12 +833,21 @@ func TestPhotoResourcesSelfInvokeCoversQualifiedArns(t *testing.T) {
 					}
 				}
 			}
-			if len(invokeStatements) != 1 {
-				t.Fatalf("%s：lambda:InvokeFunction 的 statement 應該剛好有 1 個，實際有 %d 個", stack, len(invokeStatements))
+			if len(invokeStatements) != 2 {
+				t.Fatalf("%s：lambda:InvokeFunction 的 statement 應該剛好有 2 個 (自呼叫與呼叫打包服務)，實際有 %d 個", stack, len(invokeStatements))
 			}
 
 			name := expectedFunctionName(stack)
-			statement := invokeStatements[0]
+			var selfStatements []policyStatement
+			for _, candidate := range invokeStatements {
+				if candidate.Sid == "LambdaSelfInvoke" {
+					selfStatements = append(selfStatements, candidate)
+				}
+			}
+			if len(selfStatements) != 1 {
+				t.Fatalf("%s：Sid 是 LambdaSelfInvoke 的 statement 應該剛好有 1 個，實際有 %d 個", stack, len(selfStatements))
+			}
+			statement := selfStatements[0]
 			if statement.Effect != "Allow" {
 				t.Errorf("%s：自呼叫的 statement 應為 Allow，實際是 %q", stack, statement.Effect)
 			}
@@ -801,13 +861,11 @@ func TestPhotoResourcesSelfInvokeCoversQualifiedArns(t *testing.T) {
 // TestPhotoResourcesPermissionsBoundary 確認權限邊界只在 UsePermissionsBoundary 成立 (測試環境) 時套用，
 // 內容是以 AWS::Partition 與 AWS::AccountId 組成的 naver-test-boundary 政策 ARN；正式環境的角色不設權限邊界。
 func TestPhotoResourcesPermissionsBoundary(t *testing.T) {
-	const boundaryArn = "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/naver-test-boundary"
-
 	testView := loadPhotoResources(t, photoResourcesStackTest, nil)
 	if !testView.Conditions["UsePermissionsBoundary"] {
 		t.Error("測試環境的條件 UsePermissionsBoundary 應該成立")
 	}
-	requireString(t, "測試角色的 PermissionsBoundary", testView.properties(t, pythonRoleID)["PermissionsBoundary"], boundaryArn)
+	requireString(t, "測試角色的 PermissionsBoundary", testView.properties(t, pythonRoleID)["PermissionsBoundary"], testBoundaryArn)
 
 	prodView := loadPhotoResources(t, photoResourcesStackProd, nil)
 	if prodView.Conditions["UsePermissionsBoundary"] {
@@ -826,7 +884,7 @@ func TestPhotoResourcesPermissionsBoundary(t *testing.T) {
 	}
 }
 
-// TestPhotoResourcesExports 確認兩個環境的輸出與 export：只剩 PythonFunctionArn 一個，
+// TestPhotoResourcesExports 確認兩個環境的輸出與 export：只有 PythonFunctionArn 與 PackagerFunctionArn 兩個，
 // export 名稱以 ${Environment}- 開頭 (其他 stack 以 Fn::ImportValue 匯入，名稱被匯入後不能改)，沒有 Go 函式的 export，也沒有條件。
 // 原本的輸出 PhotoBucketName 已隨儲存桶搬到 photo-storage 模板，export 名稱不變 (見 infra/contract/platform 的 TestPhotoStorageExports)。
 func TestPhotoResourcesExports(t *testing.T) {
@@ -839,13 +897,14 @@ func TestPhotoResourcesExports(t *testing.T) {
 		exportSuffix string
 	}{
 		{"PythonFunctionArn", "${PythonFunction.Arn}", "PythonFunctionArn"},
+		{packagerOutputName, "${" + packagerFunctionID + ".Arn}", "PackagerFunctionArn"},
 	}
 
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
 			view := loadPhotoResources(t, stack, nil)
 			environment := view.Effective["Environment"]
-			requireEqual(t, stack+" 的輸出", slices.Sorted(maps.Keys(view.Template.Outputs)), []string{"PythonFunctionArn"})
+			requireEqual(t, stack+" 的輸出", slices.Sorted(maps.Keys(view.Template.Outputs)), []string{packagerOutputName, "PythonFunctionArn"})
 
 			for _, want := range wantOutputs {
 				output, found := view.Template.Outputs[want.name]
@@ -983,6 +1042,484 @@ func TestSharedFilesHaveNoAccountIdentifiers(t *testing.T) {
 	} {
 		t.Run(path, func(t *testing.T) {
 			requireNoAccountIdentifiers(t, path)
+		})
+	}
+}
+
+// spectra-scenario: infrastructure-environments / Define the packaging service in the photo resources template
+// spectra-scenario: infrastructure-environments / Define the packaging service in the photo resources template / Packaging service names per environment
+// 註：「只有打包服務有 IMAGE_HOSTS」要到任務 4.1 才成立；原函式的 IMAGE_HOSTS 到任務 4.1 才移除，這裡先斷言第一個 PR 的現況 (兩支函式都有 IMAGE_HOSTS)。
+//
+// TestPackagerServiceDefinedInBothEnvironments 確認兩個環境的模板都剛好定義兩支 Lambda 函式 (照片函式與打包服務函式)：
+// 兩支都使用 PythonImageUri 這個映像，只有打包服務函式以 ImageConfig.Command 換成打包服務的入口，照片函式沒有 ImageConfig；
+// 打包服務函式的名稱由 stack 名稱衍生 (test-photo-resources-python-packager 與 prod-photo-resources-python-packager)，
+// 輸出 PackagerFunctionArn 以 <環境>-PackagerFunctionArn 匯出；打包服務函式有核准的圖片主機清單 IMAGE_HOSTS。
+func TestPackagerServiceDefinedInBothEnvironments(t *testing.T) {
+	wantNames := []struct {
+		// stack 是 photo-resources stack 的名稱，也是參數檔檔名。
+		stack string
+		// functionName 是打包服務函式的完整名稱 (把 ${AWS::StackName} 換成 stack 名稱之後)。
+		functionName string
+		// exportName 是模板輸出打包服務函式 ARN 的 export 名稱。
+		exportName string
+	}{
+		{photoResourcesStackTest, "test-photo-resources-python-packager", "test-PackagerFunctionArn"},
+		{photoResourcesStackProd, "prod-photo-resources-python-packager", "prod-PackagerFunctionArn"},
+	}
+
+	for _, want := range wantNames {
+		t.Run(want.stack, func(t *testing.T) {
+			view := loadPhotoResources(t, want.stack, nil)
+
+			// 模板宣告的 Lambda 函式 (不論條件) 與這個環境實際會建立的 Lambda 函式，都剛好是這兩支。
+			var declaredFunctions []string
+			for _, logicalID := range slices.Sorted(maps.Keys(view.Template.Resources)) {
+				if view.Template.Resources[logicalID].Type == "AWS::Lambda::Function" {
+					declaredFunctions = append(declaredFunctions, logicalID)
+				}
+			}
+			requireEqual(t, want.stack+" 宣告的 Lambda 函式", declaredFunctions, []string{packagerFunctionID, pythonFunctionID})
+			var activeFunctions []string
+			for _, logicalID := range slices.Sorted(maps.Keys(view.Active)) {
+				if view.Active[logicalID].Type == "AWS::Lambda::Function" {
+					activeFunctions = append(activeFunctions, logicalID)
+				}
+			}
+			requireEqual(t, want.stack+" 實際建立的 Lambda 函式", activeFunctions, []string{packagerFunctionID, pythonFunctionID})
+
+			// 兩支函式都用同一個映像參數 PythonImageUri。
+			for _, logicalID := range []string{pythonFunctionID, packagerFunctionID} {
+				imageUri := mustDig(t, want.stack+" 的 "+logicalID, view.properties(t, logicalID), "Code", "ImageUri")
+				requireString(t, want.stack+" 的 "+logicalID+" 的 Code.ImageUri", imageUri, "${PythonImageUri}")
+			}
+
+			// 只有打包服務函式換入口：映像本身的入口不變，打包服務以 ImageConfig.Command 指定自己的入口。
+			requireKeyMissing(t, want.stack+" 的照片函式", view.properties(t, pythonFunctionID), "ImageConfig")
+			packager := view.properties(t, packagerFunctionID)
+			command := mustDig(t, want.stack+" 的打包服務函式", packager, "ImageConfig", "Command")
+			requireStrings(t, want.stack+" 的打包服務函式的 ImageConfig.Command", command, packagerImageCommand)
+
+			// 名稱由 stack 名稱衍生，把 stack 名稱代入之後就是範例表裡的名稱。
+			requireString(t, want.stack+" 的打包服務函式的 FunctionName", packager["FunctionName"], derivedPackagerName)
+			requireString(t, want.stack+" 的打包服務函式代入 stack 名稱之後的名稱", strings.ReplaceAll(derivedPackagerName, stackNamePlaceholder, want.stack), want.functionName)
+
+			// 輸出打包服務函式的 ARN，以 <環境>-PackagerFunctionArn 匯出。
+			output, found := view.Template.Outputs[packagerOutputName]
+			if !found {
+				t.Fatalf("%s：缺少輸出 %s", want.stack, packagerOutputName)
+			}
+			if output.ExportName == nil {
+				t.Fatalf("%s：輸出 %s 沒有 export", want.stack, packagerOutputName)
+			}
+			value, err := view.Render(output.Value)
+			if err != nil {
+				t.Fatalf("%s：化簡輸出 %s 的值失敗：%v", want.stack, packagerOutputName, err)
+			}
+			requireString(t, want.stack+" 的輸出 "+packagerOutputName+" 的值", value, "${"+packagerFunctionID+".Arn}")
+			exportName, err := view.Render(output.ExportName)
+			if err != nil {
+				t.Fatalf("%s：化簡輸出 %s 的 export 名稱失敗：%v", want.stack, packagerOutputName, err)
+			}
+			requireString(t, want.stack+" 的輸出 "+packagerOutputName+" 的 export 名稱", exportName, want.exportName)
+
+			// 打包服務函式一律有核准的圖片主機清單 IMAGE_HOSTS。
+			// 照片函式的 IMAGE_HOSTS 到任務 4.1 才移除 (那時這裡改成斷言照片函式沒有 IMAGE_HOSTS)，目前兩支函式都有。
+			for _, logicalID := range []string{packagerFunctionID, pythonFunctionID} {
+				variables := functionVariablesFor(t, view, logicalID)
+				requireString(t, want.stack+" 的 "+logicalID+" 的 IMAGE_HOSTS", variables["IMAGE_HOSTS"], approvedImageHosts)
+			}
+		})
+	}
+}
+
+// TestPackagerFunctionSettings 確認打包服務函式的每個屬性，且屬性不多也不少：
+// 映像、x86_64、記憶體 2048 MB、逾時 120 秒、/tmp 512 MB、日誌格式 Text 並寫到自己的日誌群組、執行角色是自己的角色；
+// 這些設定與照片函式相同；環境變數的鍵與值：S3_BUCKET_NAME 匯入 <環境>-PhotoBucketName，
+// IMAGE_HOSTS 是直接寫在模板的字面值，DEBUG_MODE 的條件同照片函式 (正式有、測試沒有)。
+func TestPackagerFunctionSettings(t *testing.T) {
+	for _, stack := range photoResourcesStacks {
+		t.Run(stack, func(t *testing.T) {
+			view := loadPhotoResources(t, stack, nil)
+			properties := view.properties(t, packagerFunctionID)
+			photo := view.properties(t, pythonFunctionID)
+			what := stack + " 的打包服務函式"
+
+			requireFieldNames(t, what, properties, "Architectures", "Code", "Environment", "EphemeralStorage", "FunctionName", "ImageConfig", "LoggingConfig", "MemorySize", "PackageType", "Role", "Timeout")
+			requireString(t, what+" 的 PackageType", properties["PackageType"], "Image")
+			requireStrings(t, what+" 的 Architectures", properties["Architectures"], "x86_64")
+			requireString(t, what+" 的 Code.ImageUri", mustDig(t, what, properties, "Code", "ImageUri"), "${PythonImageUri}")
+			requireFieldNames(t, what+" 的 ImageConfig", mustObject(t, what+" 的 ImageConfig", properties["ImageConfig"]), "Command")
+			requireStrings(t, what+" 的 ImageConfig.Command", mustDig(t, what, properties, "ImageConfig", "Command"), packagerImageCommand)
+			requireString(t, what+" 的 MemorySize", properties["MemorySize"], "2048")
+			requireString(t, what+" 的 Timeout", properties["Timeout"], "120")
+			requireString(t, what+" 的 EphemeralStorage.Size", mustDig(t, what, properties, "EphemeralStorage", "Size"), "512")
+			requireString(t, what+" 的 LoggingConfig.LogFormat", mustDig(t, what, properties, "LoggingConfig", "LogFormat"), "Text")
+			requireString(t, what+" 的 LoggingConfig.LogGroup", mustDig(t, what, properties, "LoggingConfig", "LogGroup"), "${"+packagerLogGroupID+"}")
+			requireString(t, what+" 的 Role", properties["Role"], "${"+packagerRoleID+".Arn}")
+
+			// 映像、架構、記憶體、逾時與 /tmp 的設定與照片函式相同。
+			for _, key := range []string{"Architectures", "Code", "EphemeralStorage", "MemorySize", "PackageType", "Timeout"} {
+				requireEqual(t, what+" 的 "+key+" (應與照片函式相同)", properties[key], photo[key])
+			}
+
+			variables := functionVariablesFor(t, view, packagerFunctionID)
+			requireEqual(t, what+" 的 S3_BUCKET_NAME", variables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": importedBucketExport(stack)})
+			requireString(t, what+" 的 IMAGE_HOSTS", variables["IMAGE_HOSTS"], approvedImageHosts)
+			if stack == photoResourcesStackProd {
+				requireFieldNames(t, what+" 的環境變數", variables, "DEBUG_MODE", "IMAGE_HOSTS", "S3_BUCKET_NAME")
+				requireString(t, what+" 的 DEBUG_MODE", variables["DEBUG_MODE"], "true")
+			} else {
+				requireFieldNames(t, what+" 的環境變數", variables, "IMAGE_HOSTS", "S3_BUCKET_NAME")
+			}
+
+			// IMAGE_HOSTS 沒有開關：直接寫成純文字字面值，不是 Fn::If 或任何內建函式。
+			raw, found := contract.Lookup(view.Template.Resources[packagerFunctionID].Properties, "Environment", "Variables", "IMAGE_HOSTS")
+			if !found {
+				t.Fatalf("%s：環境變數裡找不到 IMAGE_HOSTS", what)
+			}
+			if _, isFunction := contract.AsIntrinsic(raw); isFunction || raw.Kind != yaml.ScalarNode {
+				t.Errorf("%s的 IMAGE_HOSTS (第 %d 行) 必須直接寫成純文字字面值：它沒有開關，不能用 Fn::If 或任何內建函式", what, raw.Line)
+			}
+
+			// DEBUG_MODE 的條件與照片函式相同：寫成 Fn::If 並引用 HasDebugMode。
+			debugMode, found := contract.Lookup(view.Template.Resources[packagerFunctionID].Properties, "Environment", "Variables", "DEBUG_MODE")
+			if !found {
+				t.Fatalf("%s：環境變數裡找不到 DEBUG_MODE 的寫法", what)
+			}
+			in, isFunction := contract.AsIntrinsic(debugMode)
+			if !isFunction || in.Name != "Fn::If" || in.Args.Kind != yaml.SequenceNode || len(in.Args.Content) != 3 || in.Args.Content[0].Value != "HasDebugMode" {
+				t.Errorf("%s的 DEBUG_MODE (第 %d 行) 應該寫成 Fn::If，並引用條件 HasDebugMode (與照片函式相同)", what, debugMode.Line)
+			}
+		})
+	}
+}
+
+// TestPackagerLogGroup 確認打包服務的日誌群組：群組名稱是 /aws/lambda/<打包服務函式名稱>，保留天數與照片函式的日誌群組相同
+// (正式 7 天，測試 14 天)，屬性不多也不少，而且函式的 LoggingConfig 指向它 (先建日誌群組，Lambda 才不會自己建一個沒有保留天數的)。
+func TestPackagerLogGroup(t *testing.T) {
+	wantRetention := map[string]string{
+		photoResourcesStackTest: "14",
+		photoResourcesStackProd: "7",
+	}
+	for _, stack := range photoResourcesStacks {
+		t.Run(stack, func(t *testing.T) {
+			view := loadPhotoResources(t, stack, nil)
+			logGroup := view.properties(t, packagerLogGroupID)
+			const what = "打包服務日誌群組"
+
+			requireFieldNames(t, what, logGroup, "LogGroupName", "RetentionInDays")
+			requireString(t, what+" 的 LogGroupName", logGroup["LogGroupName"], "/aws/lambda/"+derivedPackagerName)
+			requireString(t, what+" 的 RetentionInDays", logGroup["RetentionInDays"], wantRetention[stack])
+			requireEqual(t, what+" 的 RetentionInDays (應與照片函式的日誌群組相同)", logGroup["RetentionInDays"], view.properties(t, pythonLogGroupID)["RetentionInDays"])
+
+			// 日誌群組的名稱與打包服務函式的名稱一致。
+			requireString(t, what+" 對應的函式名稱", view.properties(t, packagerFunctionID)["FunctionName"], derivedPackagerName)
+		})
+	}
+}
+
+// TestPackagerRoleDefinition 確認打包服務的執行角色：名稱是 <stack 名稱>-python-packager-role、路徑 /、只信任 Lambda、
+// 只有一份內嵌政策而且沒有附加任何受管政策 (帳戶基礎 stack 不放行新的受管政策)；
+// 測試環境兩個角色 (照片函式與打包服務) 都帶權限邊界 naver-test-boundary，正式環境兩個都沒有；
+// 打包服務角色的權限邊界由 UsePermissionsBoundary 條件決定 (Fn::If，條件不成立時移除)。
+func TestPackagerRoleDefinition(t *testing.T) {
+	for _, stack := range photoResourcesStacks {
+		t.Run(stack, func(t *testing.T) {
+			view := loadPhotoResources(t, stack, nil)
+			role := view.properties(t, packagerRoleID)
+			const what = "打包服務角色"
+
+			if stack == photoResourcesStackTest {
+				requireFieldNames(t, what, role, "AssumeRolePolicyDocument", "Path", "PermissionsBoundary", "Policies", "RoleName")
+			} else {
+				requireFieldNames(t, what, role, "AssumeRolePolicyDocument", "Path", "Policies", "RoleName")
+			}
+			requireString(t, what+" 的 RoleName", role["RoleName"], derivedPackagerName+"-role")
+			requireString(t, what+" 的 Path", role["Path"], "/")
+			requireKeyMissing(t, what, role, "ManagedPolicyArns")
+			requireLambdaTrustOnly(t, what, role["AssumeRolePolicyDocument"])
+
+			// 只有一份內嵌政策。
+			policies := mustList(t, stack+" 的"+what+"內嵌政策", role["Policies"], 1)
+			policy := mustObject(t, stack+" 的"+what+"內嵌政策", policies[0])
+			requireFieldNames(t, what+"的內嵌政策", policy, "PolicyDocument", "PolicyName")
+			requireString(t, what+"的內嵌政策名稱", policy["PolicyName"], derivedPackagerName+"-policy")
+			requireString(t, what+"的內嵌政策版本", mustDig(t, what, policy, "PolicyDocument", "Version"), "2012-10-17")
+
+			// 權限邊界：測試環境兩個角色都套用 naver-test-boundary，正式環境兩個都不套用。
+			for _, roleID := range []string{pythonRoleID, packagerRoleID} {
+				properties := view.properties(t, roleID)
+				if stack == photoResourcesStackTest {
+					requireString(t, stack+" 的角色 "+roleID+" 的 PermissionsBoundary", properties["PermissionsBoundary"], testBoundaryArn)
+				} else {
+					requireKeyMissing(t, stack+" 的角色 "+roleID, properties, "PermissionsBoundary")
+				}
+			}
+			raw, found := contract.Lookup(view.Template.Resources[packagerRoleID].Properties, "PermissionsBoundary")
+			if !found {
+				t.Fatalf("%s：角色 %s 的 Properties 應該有 PermissionsBoundary (以條件決定要不要套用)", stack, packagerRoleID)
+			}
+			in, isFunction := contract.AsIntrinsic(raw)
+			if !isFunction || in.Name != "Fn::If" || in.Args.Kind != yaml.SequenceNode || len(in.Args.Content) != 3 || in.Args.Content[0].Value != "UsePermissionsBoundary" {
+				t.Errorf("%s：打包服務角色的 PermissionsBoundary (第 %d 行) 應該寫成 Fn::If，並引用條件 UsePermissionsBoundary", stack, raw.Line)
+			}
+		})
+	}
+}
+
+// TestPackagerRoleInlinePolicy 確認打包服務角色的內嵌政策，每個 statement 逐一比對 (動作與資源都不多不少)：
+// 只能寫入自己的日誌群組 (沒有 logs:CreateLogGroup)；jobs/* 與 packages/* 的 s3:GetObject 與 s3:PutObject
+// (不列 s3:HeadObject：檢查 ZIP 是否存在的 HeadObject 由 s3:GetObject 授權)；
+// 測試環境另有 packages/* 的 s3:AbortMultipartUpload 與整個儲存桶的 s3:ListBucket；只能呼叫自己 (含 :*)。
+// S3 資源的 ARN 由匯入的 <環境>-PhotoBucketName 組成，沒有 s3:*，也沒有整個儲存桶所有物件的權限。
+func TestPackagerRoleInlinePolicy(t *testing.T) {
+	for _, stack := range photoResourcesStacks {
+		t.Run(stack, func(t *testing.T) {
+			view := loadPhotoResources(t, stack, nil)
+			bucketArn := bucketArnPrefix + importedBucketName(stack)
+
+			want := []policyStatement{
+				newStatement("WriteOwnLogs", []string{"logs:CreateLogStream", "logs:PutLogEvents"}, []string{logGroupArnPrefix + "/aws/lambda/" + derivedPackagerName + ":*"}),
+				newStatement("S3JobStorage", []string{"s3:GetObject", "s3:PutObject"}, []string{bucketArn + "/jobs/*"}),
+				newStatement("S3PackageStorage", []string{"s3:GetObject", "s3:PutObject"}, []string{bucketArn + "/packages/*"}),
+			}
+			if stack == photoResourcesStackTest {
+				want = append(want,
+					newStatement("S3PackageUploadAbort", []string{"s3:AbortMultipartUpload"}, []string{bucketArn + "/packages/*"}),
+					newStatement("S3BucketObjectCheck", []string{"s3:ListBucket"}, []string{bucketArn}),
+				)
+			}
+			want = append(want,
+				newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"}),
+			)
+
+			requireEqual(t, stack+" 的打包服務角色的內嵌政策 statement", view.roleStatements(t, packagerRoleID), want)
+		})
+	}
+}
+
+// s3AccessByResource 把一組 statement 允許的 S3 動作，依動作作用的資源分成三組：
+// jobs/* 底下的物件 (鍵 s3JobsKey)、packages/* 底下的物件 (鍵 s3PackagesKey) 與整個儲存桶 (鍵 s3BucketKey)。
+// 每一組的動作排序並去除重複，沒有任何動作的組不會出現在結果裡；只看以 s3: 開頭的動作。
+// 下列情況都回報錯誤：S3 動作與其他服務的動作混在同一個 statement、Effect 不是 Allow，
+// 或資源不是上面三種 (例如整個儲存桶所有物件的 /*，或其他前綴)。
+// stack 用來組出這個環境的儲存桶 ARN，what 說明這是哪個角色，只用在失敗訊息。
+func s3AccessByResource(t *testing.T, what, stack string, statements []policyStatement) map[string][]string {
+	t.Helper()
+	bucketArn := bucketArnPrefix + importedBucketName(stack)
+	byResource := make(map[string][]string)
+	for _, statement := range statements {
+		var s3Actions []string
+		for _, action := range statement.Actions {
+			if strings.HasPrefix(action, "s3:") {
+				s3Actions = append(s3Actions, action)
+			}
+		}
+		if len(s3Actions) == 0 {
+			continue
+		}
+		if len(s3Actions) != len(statement.Actions) {
+			t.Errorf("%s 的 statement %q 把 S3 動作與其他服務的動作混在一起：%q", what, statement.Sid, statement.Actions)
+		}
+		if statement.Effect != "Allow" {
+			t.Errorf("%s 的 S3 statement %q 的 Effect 應為 Allow，實際是 %q", what, statement.Sid, statement.Effect)
+		}
+		for _, resource := range statement.Resources {
+			var key string
+			switch resource {
+			case bucketArn + "/jobs/*":
+				key = s3JobsKey
+			case bucketArn + "/packages/*":
+				key = s3PackagesKey
+			case bucketArn:
+				key = s3BucketKey
+			default:
+				t.Errorf("%s 的 S3 statement %q 指向不在允許範圍內的資源 %q：只能是 jobs/*、packages/* 或整個儲存桶 %q", what, statement.Sid, resource, bucketArn)
+				continue
+			}
+			byResource[key] = append(byResource[key], s3Actions...)
+		}
+	}
+	for key, actions := range byResource {
+		byResource[key] = slices.Compact(slices.Sorted(slices.Values(actions)))
+	}
+	return byResource
+}
+
+// spectra-scenario: infrastructure-environments / Compare the S3 access of the two roles
+// spectra-scenario: infrastructure-environments / Compare the S3 access of the two roles / S3 access per role
+// 註：原函式的 packages/* 與 IMAGE_HOSTS 到任務 4.1 才移除，這裡先斷言第一個 PR 的現況：
+// 照片函式的角色仍有 packages/* 的權限 (範例表的「none」到任務 4.1 才成立)，所以下表照片函式那兩列寫成現況。
+//
+// TestPackagerRoleS3Access 以兩個環境的參數檔評估模板，逐項比對兩個執行角色 (打包服務與照片函式) 允許的 S3 動作：
+// 依資源分成 jobs/*、packages/* 與整個儲存桶三組，沒有任何其他資源，也沒有 s3:*。
+// 打包服務：兩個環境的 jobs/* 與 packages/* 都是 GetObject 與 PutObject，沒有 HeadObject；
+// 測試環境另有 packages/* 的 AbortMultipartUpload 與整個儲存桶的 ListBucket，正式環境沒有任何儲存桶層級的權限。
+func TestPackagerRoleS3Access(t *testing.T) {
+	wantAccess := []struct {
+		// stack 是 photo-resources stack 的名稱。
+		stack string
+		// roleID 是要檢查的執行角色資源的邏輯名稱。
+		roleID string
+		// roleName 說明這是哪個環境的哪個角色，只用在失敗訊息。
+		roleName string
+		// want 是這個角色允許的 S3 動作，依資源分組 (排序，沒有任何動作的組不列)。
+		want map[string][]string
+	}{
+		{
+			photoResourcesStackProd, packagerRoleID, "正式的打包服務角色",
+			map[string][]string{
+				s3JobsKey:     {"s3:GetObject", "s3:PutObject"},
+				s3PackagesKey: {"s3:GetObject", "s3:PutObject"},
+			},
+		},
+		{
+			// 照片函式的 packages/* 到任務 4.1 才移除；現況是 GetObject、HeadObject 與 PutObject。
+			photoResourcesStackProd, pythonRoleID, "正式的照片函式角色",
+			map[string][]string{
+				s3JobsKey:     {"s3:GetObject", "s3:PutObject"},
+				s3PackagesKey: {"s3:GetObject", "s3:HeadObject", "s3:PutObject"},
+			},
+		},
+		{
+			photoResourcesStackTest, packagerRoleID, "測試的打包服務角色",
+			map[string][]string{
+				s3JobsKey:     {"s3:GetObject", "s3:PutObject"},
+				s3PackagesKey: {"s3:AbortMultipartUpload", "s3:GetObject", "s3:PutObject"},
+				s3BucketKey:   {"s3:ListBucket"},
+			},
+		},
+		{
+			// 照片函式的 packages/* 到任務 4.1 才移除；現況是 AbortMultipartUpload、GetObject、HeadObject 與 PutObject。
+			photoResourcesStackTest, pythonRoleID, "測試的照片函式角色",
+			map[string][]string{
+				s3JobsKey:     {"s3:GetObject", "s3:PutObject"},
+				s3PackagesKey: {"s3:AbortMultipartUpload", "s3:GetObject", "s3:HeadObject", "s3:PutObject"},
+				s3BucketKey:   {"s3:ListBucket"},
+			},
+		},
+	}
+
+	for _, want := range wantAccess {
+		t.Run(want.stack+"-"+want.roleID, func(t *testing.T) {
+			view := loadPhotoResources(t, want.stack, nil)
+			got := s3AccessByResource(t, want.roleName, want.stack, view.roleStatements(t, want.roleID))
+			requireEqual(t, want.roleName+" 允許的 S3 動作 (依資源分組)", got, want.want)
+		})
+	}
+}
+
+// invokeAccessBySid 把一組 statement 裡有 lambda: 開頭動作的 statement，整理成「Sid -> 允許呼叫的函式 ARN」：
+// 動作不是剛好 lambda:InvokeFunction、Effect 不是 Allow、沒有 Sid，或 Sid 重複時都回報錯誤。what 說明這是哪個角色，只用在失敗訊息。
+func invokeAccessBySid(t *testing.T, what string, statements []policyStatement) map[string][]string {
+	t.Helper()
+	bySid := make(map[string][]string)
+	for _, statement := range statements {
+		hasLambdaAction := false
+		for _, action := range statement.Actions {
+			if strings.HasPrefix(action, "lambda:") {
+				hasLambdaAction = true
+			}
+		}
+		if !hasLambdaAction {
+			continue
+		}
+		if !slices.Equal(statement.Actions, []string{"lambda:InvokeFunction"}) {
+			t.Errorf("%s 的 statement %q 的 Lambda 動作應該剛好是 lambda:InvokeFunction，實際是 %q", what, statement.Sid, statement.Actions)
+		}
+		if statement.Effect != "Allow" {
+			t.Errorf("%s 的 statement %q 的 Effect 應為 Allow，實際是 %q", what, statement.Sid, statement.Effect)
+		}
+		if _, seen := bySid[statement.Sid]; seen || statement.Sid == "" {
+			t.Errorf("%s 的呼叫權限 statement 的 Sid %q 是空的或重複了", what, statement.Sid)
+		}
+		bySid[statement.Sid] = statement.Resources
+	}
+	return bySid
+}
+
+// spectra-scenario: infrastructure-environments / Self-invoke through a qualified ARN
+// spectra-scenario: infrastructure-environments / Call the packaging service from the photo function
+//
+// TestPackagerInvokePermissions 逐項比對兩個執行角色可以呼叫的函式 (每一項都含不帶版本的 ARN 與帶版本或別名的 :* ARN)：
+// 打包服務角色只能呼叫自己 (自呼叫，打包 worker 用)；
+// 照片函式角色只能呼叫自己與同一個 stack 的打包服務函式 (Sid 是 LambdaPackagerInvoke)，不能呼叫其他函式 (例如 Go 函式)；
+// 另外確認照片函式的 PACKAGER_FUNCTION_NAME 是打包服務函式的 Ref，而打包服務函式的名稱就是政策允許呼叫的名稱。
+func TestPackagerInvokePermissions(t *testing.T) {
+	for _, stack := range photoResourcesStacks {
+		t.Run(stack, func(t *testing.T) {
+			view := loadPhotoResources(t, stack, nil)
+			photoName := expectedFunctionName(stack)
+
+			requireEqual(t, stack+" 的打包服務角色可以呼叫的函式",
+				invokeAccessBySid(t, stack+" 的打包服務角色", view.roleStatements(t, packagerRoleID)),
+				map[string][]string{
+					"LambdaSelfInvoke": {functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"},
+				})
+
+			// 照片函式角色的資源是剛好四個 ARN：自己與打包服務各兩個，所以呼叫其他函式 (例如 Go 函式) 都會被拒絕。
+			requireEqual(t, stack+" 的照片函式角色可以呼叫的函式",
+				invokeAccessBySid(t, stack+" 的照片函式角色", view.roleStatements(t, pythonRoleID)),
+				map[string][]string{
+					"LambdaSelfInvoke":     {functionArnPrefix + photoName, functionArnPrefix + photoName + ":*"},
+					"LambdaPackagerInvoke": {functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"},
+				})
+
+			// 照片函式用環境變數取得打包服務的名稱 (Ref 打包服務函式)，這個名稱就是上面政策允許呼叫的名稱。
+			requireString(t, stack+" 的照片函式的 "+packagerFunctionNameVariable, functionVariables(t, view)[packagerFunctionNameVariable], "${"+packagerFunctionID+"}")
+			requireString(t, stack+" 的打包服務函式的名稱", view.properties(t, packagerFunctionID)["FunctionName"], derivedPackagerName)
+		})
+	}
+}
+
+// TestPackagerRoleWritesOnlyOwnLogGroup 確認兩個執行角色寫日誌的範圍：
+// 每個角色寫入日誌 (logs:CreateLogStream 與 logs:PutLogEvents) 的 statement 剛好一個，而且只有自己的日誌群組：
+// 打包服務角色是 /aws/lambda/<打包服務函式名稱>，照片函式角色是 /aws/lambda/<照片函式名稱>；
+// 打包服務角色沒有其他任何日誌權限 (例如 logs:CreateLogGroup，日誌群組由模板建立)。
+func TestPackagerRoleWritesOnlyOwnLogGroup(t *testing.T) {
+	for _, stack := range photoResourcesStacks {
+		t.Run(stack, func(t *testing.T) {
+			view := loadPhotoResources(t, stack, nil)
+
+			roles := []struct {
+				// roleID 是要檢查的執行角色資源的邏輯名稱。
+				roleID string
+				// roleName 說明這是哪個角色，只用在失敗訊息。
+				roleName string
+				// functionName 是這個角色所屬函式的名稱 (化簡後)，日誌群組的名稱由它組成。
+				functionName string
+			}{
+				{packagerRoleID, stack + " 的打包服務角色", derivedPackagerName},
+				{pythonRoleID, stack + " 的照片函式角色", expectedFunctionName(stack)},
+			}
+			for _, role := range roles {
+				statements := view.roleStatements(t, role.roleID)
+
+				var writes []policyStatement
+				for _, statement := range statements {
+					if slices.Contains(statement.Actions, "logs:CreateLogStream") || slices.Contains(statement.Actions, "logs:PutLogEvents") {
+						writes = append(writes, statement)
+					}
+				}
+				if len(writes) != 1 {
+					t.Errorf("%s：寫入日誌的 statement 應該剛好有 1 個，實際有 %d 個", role.roleName, len(writes))
+					continue
+				}
+				if writes[0].Effect != "Allow" {
+					t.Errorf("%s：寫入日誌的 statement 應為 Allow，實際是 %q", role.roleName, writes[0].Effect)
+				}
+				requireEqual(t, role.roleName+" 寫入日誌的動作", writes[0].Actions, []string{"logs:CreateLogStream", "logs:PutLogEvents"})
+				requireEqual(t, role.roleName+" 可以寫入的日誌群組", writes[0].Resources, []string{logGroupArnPrefix + "/aws/lambda/" + role.functionName + ":*"})
+			}
+
+			// 打包服務角色沒有寫入日誌以外的日誌權限。
+			for _, statement := range view.roleStatements(t, packagerRoleID) {
+				for _, action := range statement.Actions {
+					if strings.HasPrefix(action, "logs:") && action != "logs:CreateLogStream" && action != "logs:PutLogEvents" {
+						t.Errorf("%s 的打包服務角色不應該有日誌動作 %s (statement %q)：日誌群組由模板建立，角色只需要寫入自己的日誌群組", stack, action, statement.Sid)
+					}
+				}
+			}
 		})
 	}
 }
