@@ -58,6 +58,11 @@
        - 17:31:40.900 照片函式，137 位元組：`{"event": "worker_event_ignored", "reason": "not_accepted", "worker_type": "thumbnail", "accepted_types": ["photos"], "job_id": "\ud800"}`。原始文字裡是 `\ud800` 跳脫，解析後是原本的代理字元。
     4. 每行長度（不含結尾換行）實測 137–172 位元組，比 design 估計的 150–250 位元組略短；一次忽略只多一行這個長度，日誌量不必另外處理。
     5. `naver-test-deployer` 可以直接呼叫兩支測試函式，也可以用 Logs Insights（`logs:StartQuery`）查詢這兩個測試日誌群組。
-- [ ] 2.2 [after: 2.1] 擁有者合併後，確認正式環境已部署 2.1.3。
+- [x] 2.2 [after: 2.1] 擁有者合併後，確認正式環境已部署 2.1.3。
   - 驗證：Backend CD 的 `deploy` job 成功，`backend-v2.1.3` 的 tag 與 GitHub Release 存在。正式的照片函式與打包服務函式都更新成這次的映像：讀取函式設定要用哪個 AWS profile，先經擁有者同意。
   - 正式環境不另外送事件測試。在本任務下記錄部署完成時間。
+  - 部署紀錄（2026-12-11，台北時間；讀取函式設定經擁有者同意以 `naver-root` 唯讀查詢）：
+    1. PR #108 於 17:46:14 合併（merge commit `46ca181`）。
+    2. Backend CD（run 48757370182）結論 `success`：建置 17:47:10–17:48:34，`deploy` job 17:48:39–17:53:13（**部署完成時間 17:53:13**），Release Notes 與 GitHub Release 17:53:17–17:54:13。
+    3. `backend-v2.1.3` 的 tag 指向 `46ca181`，GitHub Release「Backend v2.1.3」於 17:54:10 發布。
+    4. 這次的映像 `naver-blog-image-downloader-lambda@sha256:363e5d10…`（ECR 標籤 `2.1.3-46ca18183a0d`）於 17:50:54 推送。正式打包服務函式 `prod-photo-resources-python-packager`（17:51:15 更新）與正式照片函式 `naver-blog-image-downloader`（17:52:01 更新）都換成這個映像，`LastUpdateStatus` 都是 `Successful`、`State` 都是 `Active`。
