@@ -96,6 +96,25 @@ For rollback, emergency procedures and the pre-release checklist, see the sectio
 
 ## API Usage
 
+### Request Body Format (all actions)
+
+`POST /api/photos` requires the request body to be a standard JSON object. In each of the following cases, regardless of `action`, the API returns HTTP 400, does not create a job, and does not call the packaging service:
+
+- Not valid JSON (including nesting too deep for the parser to handle, and base64 text with `isBase64Encoded` set to true, which is not decoded and is therefore also treated as invalid)
+- Contains `NaN`, `Infinity`, or `-Infinity`, or a number too large that overflows to infinity (for example `1e400`)
+- Not a JSON object (for example an array, a string, a number, or `null`)
+- Contains a string that cannot be encoded as UTF-8, that is, a lone surrogate code point (for example the JSON escape `\ud800`). A valid surrogate pair (for example `\ud83d\ude00`, which together make 😀) is accepted as usual. Object keys, unused fields, and array elements are checked too
+
+Response (HTTP 400):
+
+```json
+{
+  "error": "請求內容格式錯誤，請檢查輸入後再試一次。"
+}
+```
+
+The error message is fixed and never includes any text from the request. A request with no content (no body at all, or an empty-string body) is treated as an empty object `{}` and handled by the rules of each action (for example, a download request returns `缺少 blog_url 參數`). A body of `null` is not a missing body; it is rejected with HTTP 400 under the third rule above.
+
 ### `POST /api/photos` — Image Extraction
 
 #### Submit a Download Request

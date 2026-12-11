@@ -16,9 +16,9 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 ### 路由層
 
-- `src/app.py` — 照片函式（原函式）的入口 `lambda_handler`：含 `_async_worker` 的事件以 `workers.dispatch(event, WORKER_TYPES)` 交給 worker，其餘依 API Gateway v2 的 `rawPath` 與 method 交給路由器。`WORKER_TYPES` 是這個入口負責的 worker 類型集合，目前是 `{"photos"}`。明確匯入 `extraction.naver`，觸發擷取 worker 的註冊；漏掉匯入，或類型不在 `WORKER_TYPES` 裡，背景事件都會被忽略，並印出 `worker_event_ignored` 紀錄（`WORKER_TYPES` 裡有、卻沒匯入的，`reason` 是 `not_registered`；類型不在 `WORKER_TYPES` 裡的，`reason` 是 `not_accepted`）。不匯入 `packager.worker`：打包 worker 只在打包服務函式執行，照片函式收到 `_worker_type` 是 `package` 的 worker 事件時直接忽略（不寫 S3、不呼叫函式、不拋錯），同樣印出 `worker_event_ignored` 紀錄（`reason` 是 `not_accepted`），不論同一個行程裡有沒有別的 worker 模組註冊了它
+- `src/app.py` — 照片函式（原函式）的入口 `lambda_handler`：含 `_async_worker` 的事件以 `workers.dispatch(event, WORKER_TYPES)` 交給 worker，其餘先以 `router.find_handler` 依 API Gateway v2 的 `rawPath` 與 method 查路由，找到才嚴格解析並檢查請求內容，再呼叫 handler（見下方「路由分派流程」）。`WORKER_TYPES` 是這個入口負責的 worker 類型集合，目前是 `{"photos"}`。明確匯入 `extraction.naver`，觸發擷取 worker 的註冊；漏掉匯入，或類型不在 `WORKER_TYPES` 裡，背景事件都會被忽略，並印出 `worker_event_ignored` 紀錄（`WORKER_TYPES` 裡有、卻沒匯入的，`reason` 是 `not_registered`；類型不在 `WORKER_TYPES` 裡的，`reason` 是 `not_accepted`）。不匯入 `packager.worker`：打包 worker 只在打包服務函式執行，照片函式收到 `_worker_type` 是 `package` 的 worker 事件時直接忽略（不寫 S3、不呼叫函式、不拋錯），同樣印出 `worker_event_ignored` 紀錄（`reason` 是 `not_accepted`），不論同一個行程裡有沒有別的 worker 模組註冊了它
 - `src/packager_app.py` — 打包服務函式的入口 `lambda_handler`：與照片函式同一個映像，由模板的 `ImageConfig.Command: ["packager_app.lambda_handler"]` 換入口（Dockerfile 的 `ENTRYPOINT` 與 `CMD` 不變）。含 `_async_worker` 的事件以 `workers.dispatch(event, {"package"})` 交給 worker，只執行 `package`，其他類型（包括沒帶 `_worker_type`、被當成 `photos` 的事件）一律忽略，並印出 `worker_event_ignored` 紀錄；其餘事件交給 `packager.api.handle_request`（內部 API，見下方「打包服務」）。只匯入打包需要的模組，不匯入 `extraction` 與 Playwright，由邊界測試看守（見「模組依賴方向」）
-- `src/router.py` — 輕量級路由器（`@route` 裝飾器、`dispatch()`、`extract_route_info()`）
+- `src/router.py` — 輕量級路由器（`@route` 裝飾器、`find_handler()`（只查找 handler、不執行，執行由 `app.py` 負責）、`extract_route_info()`）
 - `src/routes/` — 路由模組套件，只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
   - `__init__.py` — 匯入所有路由模組，觸發 `@route` 裝飾器註冊
   - `photos.py` — `/api/photos`（POST）：依 action 分派，並驗證各 action 的必填欄位（`blog_url`、`job_id`、`package_id`；打包的兩個識別碼缺少、空字串或不是字串都回 400）；任務規則交給 `jobs.service`。打包規則不在照片函式執行：`package` 與 `package_status` 經 `packager.client` 同步呼叫打包服務，再把結果轉成 HTTP 回應（錯誤代號對應的狀態碼集中在 `_PACKAGE_ERROR_STATUS_CODES`），不匯入 `packager.service`
@@ -158,9 +158,17 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 ### 路由分派流程（`src/app.py:lambda_handler`）
 
-1. **非同步 worker**：event 含 `_async_worker` 標記 → 交給 `workers.dispatch(event, WORKER_TYPES)`，依 `_worker_type` 執行註冊的 worker，但只執行 `WORKER_TYPES` 裡的類型（目前只有 `photos`；沒帶時當成 `photos`，不在 `WORKER_TYPES` 裡或不認得的類型忽略並印出 `worker_event_ignored` 紀錄，包括 `package`）。打包服務函式的入口 `packager_app.lambda_handler` 流程不同：worker 事件只執行 `package`，其餘事件交給 `packager.api.handle_request`，不走路由
-2. **Path-based routing**：從 API Gateway v2 event 的 `rawPath`（自動移除 stage 前綴）+ `method` 查找 `@route` 註冊的 handler
-3. 無匹配路由 → 回傳 404
+1. **非同步 worker**：event 含 `_async_worker` 標記 → 交給 `workers.dispatch(event, WORKER_TYPES)`，依 `_worker_type` 執行註冊的 worker，但只執行 `WORKER_TYPES` 裡的類型（目前只有 `photos`；沒帶時當成 `photos`，不在 `WORKER_TYPES` 裡或不認得的類型忽略並印出 `worker_event_ignored` 紀錄，包括 `package`）。這一步不檢查請求內容。打包服務函式的入口 `packager_app.lambda_handler` 流程不同：worker 事件只執行 `package`，其餘事件交給 `packager.api.handle_request`，不走路由
+2. **CORS preflight**（`OPTIONS`）：直接回傳 preflight 回應，不檢查請求內容。
+3. **查路由**：以 `router.find_handler(path, method)` 查找 `@route` 註冊的 handler，只查找、不執行（執行由 `app.py` 負責）。path 來自 API Gateway v2 event 的 `rawPath`（自動移除 stage 前綴），method 由 `extract_route_info` 取出。找不到回 HTTP 404 `{"error": "未知的路徑: <path>"}`，這時不解析請求內容。
+4. **解析並檢查請求內容**：只有找到路由才做，由 `_read_request_body` 負責。沒有 body（`body` 欄位缺少或為 `None`）或 body 是空字串時，視同空物件 `{}`，照各 action 原本的規則處理；文字 `null` 不算沒有 body，依下面第三點回 400。body 是字串時以 `_parse_json_object` 嚴格解析，解析後再由 `_contains_unencodable_text` 檢查字串編碼。以下任一情況回 HTTP 400，訊息固定為 `請求內容格式錯誤，請檢查輸入後再試一次。`（常數 `_MALFORMED_BODY_MESSAGE`），訊息不帶回請求裡的任何文字：
+   - 不是合法 JSON（包括 JSON 解析器自己拒絕的過深巢狀，即 `RecursionError`）；`isBase64Encoded` 為真的 base64 文字不會解碼，當成一般文字解析，因此也算不合法
+   - 含 `NaN`、`Infinity`、`-Infinity`，或溢位成無限大的數字（例如 `1e400`）
+   - 解析結果不是 JSON 物件（例如陣列、字串、數字、`null`）
+   - 有任何字串（物件的值、鍵、陣列元素，任何深度）無法以 UTF-8 嚴格編碼，也就是含落單的代理字元（例如 JSON 跳脫 `\ud800`）；成對的跳脫（例如 `\ud83d\ude00`，合起來是 😀）照常接受
+
+   這個 400 優先於各 action 自己的回應（例如 `未知的 action`、`缺少 blog_url 參數`）。回這個 400 時不讀寫 S3、不呼叫任何 Lambda（打包服務也不呼叫），這次請求也不建立 AWS client（`storage/s3.py` 的 S3 client 在模組載入時就建好，與請求無關）。
+5. **呼叫 handler**：以 `handler(body=..., event=..., context=...)` 呼叫路由的 handler；handler 之後的錯誤照舊往外拋，不在這裡攔截。
 
 ### API Routes
 

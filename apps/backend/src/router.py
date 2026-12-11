@@ -1,4 +1,4 @@
-"""輕量級路由器：依 HTTP path + method 分派至對應 handler"""
+"""輕量級路由器：登記並查找 HTTP path + method 對應的 handler（執行 handler 由呼叫端負責）"""
 
 from collections.abc import Callable
 
@@ -23,23 +23,19 @@ def route(path: str, method: str = "POST"):
     return decorator
 
 
-def dispatch(path: str, method: str, body: dict, event: dict, context) -> dict | None:
-    """查找並執行匹配的 handler
+def find_handler(path: str, method: str) -> Callable | None:
+    """查找匹配 (path, method) 的 handler，只查找、不執行
+
+    路徑會先去掉結尾的 /、方法會轉成大寫再比對，和 route 裝飾器登記時的規則一致。
 
     Args:
         path (str): HTTP 路徑
         method (str): HTTP 方法
-        body (dict): 解析後的請求 body
-        event (dict): 原始 Lambda event
-        context: Lambda context
 
     Returns:
-        handler 回傳的 API Gateway 回應 dict，找不到匹配路由則回傳 None
+        登記的 handler 函式，找不到匹配路由則回傳 None
     """
-    handler = _routes.get((path.rstrip("/"), method.upper()))
-    if handler is None:
-        return None
-    return handler(body=body, event=event, context=context)
+    return _routes.get((path.rstrip("/"), method.upper()))
 
 
 def extract_route_info(event: dict) -> tuple[str, str]:
