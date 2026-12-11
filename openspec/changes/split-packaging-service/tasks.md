@@ -44,7 +44,7 @@
   - 驗證：
     - `infra/contract/shared` 新增測試：以兩個環境的參數檔評估模板，比對兩支函式的設定與輸出，以及兩個角色的 S3 動作、可呼叫的函式與可寫的日誌群組。spec 中有兩處要到 4.1 才成立：S3 Example 表的原函式那兩列，以及「只有打包服務有 `IMAGE_HOSTS`」。
     - devcontainer 內 `go test ./...` 與 `cfn-lint infra/photo-resources.yaml` 通過。
-- [ ] 2.3 [after: 2.2] 在測試環境演練第一個 PR（設計：每個 PR 合併前先在測試環境演練）。
+- [x] 2.3 [after: 2.2] 在測試環境演練第一個 PR（設計：每個 PR 合併前先在測試環境演練）。
   - 經擁有者同意後：先執行 `gh workflow disable deploy-test.yml`，再以 `naver-test-deployer` 在本機用分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 更新 `test-photo-resources`，`PythonImageUri` 沿用 stack 上的值。
   - 第一個 PR 合併後：執行 `gh workflow enable deploy-test.yml`，再以 Deploy Test 部署 `main`。
   - 驗證：在本任務下記錄：
@@ -68,7 +68,11 @@
       - 前兩次打包都以「所有圖片下載失敗」結束。worker 紀錄是 `[Errno 28] No space left on device`，也就是 #97：同一個執行環境剛跑完一次擷取（Max Memory Used 1430 MB），`/tmp` 就被佔滿。這是既有問題，和這個 PR 的模板改動無關；第二個 PR 把打包移出這支函式後才會解決。
       - 等 15 分鐘讓舊執行環境回收後重試（04:10:11Z）：`package` 回 202（1.41 秒），打包 `completed`、`file_count` 4、13,187,060 bytes，ZIP 內 4 個檔案與選取的照片一致。
       - 打包 worker 的紀錄在任務資料夾；打包服務部署後被呼叫 0 次、日誌群組沒有任何串流，所以打包仍由原函式完成。
-    - 待合併後完成：`gh workflow enable deploy-test.yml`，再以 Deploy Test 部署 `main`。
+  - 合併後的紀錄（2026-12-11，台北時間；設定核對以 `naver-test-deployer` 唯讀查詢）：
+    - PR #100 於 13:07:57 合併（squash，`main` 為 `3b1159c`）。
+    - 13:08:23 以 `gh workflow enable deploy-test.yml` 恢復 Deploy Test，接著以 Deploy Test 部署 `main`（run 48718406032）：建置 13:08:31–13:11:10、部署 13:11:14–13:16:10，結論 `success`。
+    - `test-photo-resources` 為 `UPDATE_COMPLETE`。原函式與打包服務都換成同一個新映像（`test-python-photo-parser@sha256:c439607e…`），兩者 `LastUpdateStatus` 都是 `Successful`。
+    - 打包服務的 `ImageConfig.Command` 仍是 `["packager_app.lambda_handler"]`，環境變數仍只有 `IMAGE_HOSTS` 與 `S3_BUCKET_NAME`；原函式仍有 `PACKAGER_FUNCTION_NAME=test-photo-resources-python-packager`。
 - [x] 2.4 [after: 2.1] 第一個 PR 合併前，部署帳戶基礎 stack（設計：模板加入打包服務但不升後端版號）。
   - 步驟：經 `naver-root` 暫時啟用 `naver-prod-deployer`；在本機以分支上的 `infra/account-bootstrap.yaml` 建立變更集；審閱它只新增 `prod-photo-resources-*` 的允許範圍；執行變更集；停用 `naver-prod-deployer`。
   - 需要擁有者同意後才執行。這一步完成後，第一個 PR 才合併。
@@ -85,7 +89,7 @@
 
 ## 3. 第二個 PR：打包服務與轉呼叫（後端 2.1.0 → 2.1.1）
 
-- [ ] 3.1 背景 worker 的分派與同步呼叫（需求：Extraction worker publishes the job result；設計：每個入口只執行自己負責的 worker 類型）。
+- [x] 3.1 背景 worker 的分派與同步呼叫（需求：Extraction worker publishes the job result；設計：每個入口只執行自己負責的 worker 類型）。
   - `workers.dispatch(event, worker_types)` 只執行集合裡的類型；沒帶 `_worker_type` 時照舊當成 `photos`。原函式入口傳 `{"photos", "package"}`，擷取 worker 因此只在原函式執行。
   - 新增 `workers.invoke_sync(function_name, payload)`（設計：原函式以同步呼叫轉給打包服務、打包服務被節流時回 503）：
     - 以 `RequestResponse` 呼叫一次；Lambda client 以 `botocore.config.Config(retries={"total_max_attempts": 1}, connect_timeout=5, read_timeout=25)` 建立，關閉 SDK 自己的重試。
@@ -95,7 +99,7 @@
     - 新增 `tests/test_workers.py`，涵蓋：集合外的類型被忽略、沒帶類型時當成 `photos`、`invoke_sync` 的成功、節流與兩種失敗，以及建立 client 時帶的重試與逾時設定。
     - 修改後的邊界規則在現況通過；`workers.py` 改匯入 `botocore.exceptions` 時會失敗（確認後還原）。
     - devcontainer 內後端 unittest、`ruff check`、`ruff format --check` 通過。
-- [ ] 3.2 [after: 3.1] 打包服務入口與內部 API（需求：Packaging service answers internal requests、Async worker dispatch supports package type、Packaging service loads no extraction code；設計：打包服務的內部 API：request_package 與 get_package、打包服務入口不載入 Playwright，由邊界測試看守）。
+- [x] 3.2 [after: 3.1] 打包服務入口與內部 API（需求：Packaging service answers internal requests、Async worker dispatch supports package type、Packaging service loads no extraction code；設計：打包服務的內部 API：request_package 與 get_package、打包服務入口不載入 Playwright，由邊界測試看守）。
   - 新增 `packager/api.py`，處理 `request_package` 與 `get_package`。
     - 把五種例外轉成錯誤代號與 design 表列的訊息：`InvalidIndicesError` → `invalid`、`JobNotFoundError` → `not_found`、`JobNotReadyError` → `not_ready`、`MalformedJobError` → `malformed`、`PackageNotFoundError` → `not_found`。
     - 無法辨識的請求回 `bad_request`，不碰 S3；`invalid` 只用於照片選擇格式錯誤。
@@ -105,7 +109,7 @@
     - 新增 `tests/test_packager_service.py`，照 spec 的 Example 表逐列測試：兩個操作的成功結果、六種錯誤、六種無法辨識的請求，以及打包服務忽略的三種 worker 事件。
     - 新的邊界規則在現況通過；暫時在打包模組加入 `import extraction.naver` 時會失敗（確認後還原）。
     - devcontainer 內後端 unittest 與 ruff 通過。
-- [ ] 3.3 [after: 3.2] 原函式以同步呼叫轉給打包服務，並讓流程測試替身支援同步呼叫（需求：Photo function forwards package actions to the packaging service、Async worker dispatch supports package type；設計：原函式以同步呼叫轉給打包服務、測試替身依函式名稱分派 Lambda 呼叫）。
+- [x] 3.3 [after: 3.2] 原函式以同步呼叫轉給打包服務，並讓流程測試替身支援同步呼叫（需求：Photo function forwards package actions to the packaging service、Async worker dispatch supports package type；設計：原函式以同步呼叫轉給打包服務、測試替身依函式名稱分派 Lambda 呼叫）。
   - 新增 `packager/client.py`：讀 `PACKAGER_FUNCTION_NAME`，沒設定時拋出 `RuntimeError`。
   - `routes/photos.py` 的 `package` 與 `package_status`：
     - 先檢查識別碼：缺少、空字串或不是字串回 400。
@@ -123,7 +127,7 @@
     - 新增測試涵蓋：spec 的「Responses built from packaging service results」、「Identifiers rejected by the photo function」與「Failed packaging service calls」三張 Example 表，以及原函式沒有 `Event` 呼叫。
     - 對照設計的「驗收」逐項確認，3.1 到 3.3 新增的測試都已涵蓋。
     - devcontainer 內後端 unittest 與 ruff 通過。
-- [ ] 3.4 [after: 3.3] 文件與版號。
+- [x] 3.4 [after: 3.3] 文件與版號。
   - `apps/backend/CLAUDE.md`、`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md` 與 `infra/README.md` 說明：
     - 打包服務函式與它的內部 API。
     - `PACKAGER_FUNCTION_NAME` 與 `workers.dispatch` 的類型集合。
@@ -131,6 +135,10 @@
     - 三個 PR 的部署順序，以及第三個 PR 要距第二個 PR 的正式部署至少 6 小時。
   - 在 `apps/backend` 執行 `uv version --bump patch`（2.1.0 → 2.1.1）。
   - 驗證：檢查文件內容；`tests/test_build_config_versions.py` 通過。
+  - 紀錄（2026-12-11）：
+    - 版號以 `uv version --bump patch` 升為 2.1.1，`uv.lock` 同步；`tests/test_build_config_versions.py` 21 個測試通過。
+    - `infra/README.md` 新增「打包服務拆分的部署順序（三個 PR）」一節，內含預覽正式變更清單的指令與兩個 PR 的預期、回復方式。
+    - 「回復的下限」表與「緊急回復（Python）」已先以條件句寫入 4.2 要補的限制（第三個 PR 部署後，目前的模板搭配舊映像最早只能用 2.1.1 的映像）；4.2 只需確認仍正確，不必重複新增。
 - [ ] 3.5 [after: 2.3, 3.4] 在測試環境演練第二個 PR，對照設計的「使用者與維運者看到的行為」（第一個 PR 已合併，Deploy Test 才會用到含打包服務的模板）。
   - 經擁有者同意後，以 Deploy Test 部署第二個 PR 的分支。
   - 對測試 API 執行一般任務與 AI 任務的打包：新建、快取命中、`package_status` 到完成。
