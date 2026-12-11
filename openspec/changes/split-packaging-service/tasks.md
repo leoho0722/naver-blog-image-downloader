@@ -262,3 +262,11 @@
     - Backend CD 與 Deploy Test 的執行結果。
     - 正式環境兩次打包的 HTTP 狀態與 ZIP 內容。
     - 正式原函式的角色政策沒有 `packages/` 的動作。
+  - 合併前的變更清單預覽（2026-12-11，擁有者同意；台北時間）：
+    - 15:57:24 以 `naver-root` 啟用 `naver-prod-deployer`，15:58:08 停用。
+    - 用分支上的 `infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json`、正式執行角色 `naver-cfn-exec-prod`，以及 stack 目前的 `PythonImageUri`（與正式函式目前的映像 digest 相同，也就是 2.1.1 的映像），建立不執行的變更清單 `awscli-cloudformation-package-deploy-1796975865`。
+    - 內容只有兩項修改，`Replacement` 都是 `False`，沒有新增、刪除或替換：
+      - `PythonFunction`：只移除環境變數 `IMAGE_HOSTS`。
+      - `PythonPolicy`：移除 `Metadata` 的 cfn-lint 標記；政策文件只移除 Sid `S3PackageStorage`（`packages/*` 的 PutObject、GetObject、HeadObject），`S3JobStorage`、`LambdaSelfInvoke`、`LambdaPackagerInvoke` 不變，套用後沒有任何 `packages/` 資源。
+    - 15:58:06 刪除變更清單；之後 stack 沒有其他變更集，狀態仍是 `UPDATE_COMPLETE`，最後更新時間不變（2026-12-11T07:03:44Z）。
+    - 待合併後完成：合併時間（要在 21:06:20 之後）、Backend CD 與 Deploy Test 的結果、正式 API 的兩次打包、正式照片函式的角色政策。
