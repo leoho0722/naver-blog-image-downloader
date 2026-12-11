@@ -251,7 +251,7 @@
     6. 日誌（15:32–15:45）：
        - 打包服務有 15 次呼叫：12 次同步呼叫，加上 3 次打包 worker（1.76 秒、0.50 秒、1.13 秒），對應三個新建的打包。
        - 照片函式只有一次擷取 worker（8.29 秒）；其餘都在 1.6 秒內，沒有打包 worker 那種長度的呼叫。
-- [ ] 4.4 [after: 4.3] 第三個 PR 的正式部署與收尾（設計：合併前預覽正式 stack 的變更清單）。
+- [x] 4.4 [after: 4.3] 第三個 PR 的正式部署與收尾（設計：合併前預覽正式 stack 的變更清單）。
   - 合併前提：距 3.6 的正式部署至少 6 小時，讓部署前已排給原函式的打包 worker 事件處理完。
   - 合併前，經擁有者同意暫時啟用 `naver-prod-deployer`，對 `prod-photo-resources` 建立不執行的變更清單，逐項說明後刪除。
   - 合併後：Backend CD 更新正式環境；執行 `gh workflow enable deploy-test.yml`，再以 Deploy Test 部署 `main`。
@@ -270,4 +270,26 @@
       - `PythonPolicy`：移除 `Metadata` 的 cfn-lint 標記；政策文件只移除 Sid `S3PackageStorage`（`packages/*` 的 PutObject、GetObject、HeadObject），`S3JobStorage`、`LambdaSelfInvoke`、`LambdaPackagerInvoke` 不變，套用後沒有任何 `packages/` 資源。
     - 15:58:06 刪除變更清單；之後 stack 沒有其他變更集，狀態仍是 `UPDATE_COMPLETE`，最後更新時間不變（2026-12-11T07:03:44Z）。
   - 擁有者決定（2026-12-11 台北時間 16 點左右）：不等滿 6 小時，可以立即合併，取代上面「距 3.6 的正式部署至少 6 小時」的合併前提，也取代驗證項的「兩者相距至少 6 小時」。接受的風險：第二個 PR 部署（15:06:20）前，排給照片函式的打包 worker 事件如果因為節流或錯誤還留在 Lambda 的非同步佇列，部署第三個 PR 之後送達時會被照片函式忽略，那筆打包會一直停在 `processing`，照片函式也不會留下日誌。合併前沒有另外查非同步事件的指標。
-    - 待合併後完成：合併時間（記錄與 15:06:20 相距多久）、Backend CD 與 Deploy Test 的結果、正式 API 的兩次打包、正式照片函式的角色政策。
+  - 合併後的紀錄（2026-12-11，台北時間；正式環境的設定、日誌與 S3 經擁有者同意以 `naver-root` 唯讀查詢；正式 API 的打包經擁有者同意）：
+    - 時間：3.6 的正式部署完成於 15:06:20，PR #102 於 16:03:39 合併（squash，`main` 為 `338968e`），相距 4 小時 57 分，未滿 6 小時，依上面擁有者的決定合併。
+    - Backend CD（run 48741592557）結論 `success`：
+      - `Build image`：16:04:31–16:06:03。
+      - `Deploy to production`：16:06:07–16:09:22。
+      - `Release Notes & GitHub Release`：16:09:25–16:10:55，發布 `backend-v2.1.2`。
+    - 其他 CI：Backend Go CD（run 48741748978）因為 `backend-go` 沒有升版，略過部署。
+    - Deploy Test：
+      - 16:11:20 執行 `gh workflow enable deploy-test.yml`，狀態回到 `active`。
+      - 以 Deploy Test 部署 `main`（run 48742611632）：建置 16:11:27–16:14:05、部署 16:14:10–16:20:23，結論 `success`。
+      - `test-photo-resources` 回到 `main` 的模板，狀態 `UPDATE_COMPLETE`。兩支測試函式換到同一個新映像，照片函式的環境變數是 `PACKAGER_FUNCTION_NAME`、`S3_BUCKET_NAME`，打包服務是 `IMAGE_HOSTS`、`S3_BUCKET_NAME`。
+    - 正式設定：
+      - `prod-photo-resources` 為 `UPDATE_COMPLETE`（08:07:18Z）。兩支函式用同一個新映像（`naver-blog-image-downloader-lambda@sha256:ac4dfb93…`），`LastUpdateStatus` 都是 `Successful`。
+      - 照片函式 `naver-blog-image-downloader` 的環境變數只剩 `DEBUG_MODE`、`PACKAGER_FUNCTION_NAME`、`S3_BUCKET_NAME`；打包服務仍有 `IMAGE_HOSTS`，入口仍是 `packager_app.lambda_handler`。
+      - 照片函式角色只附加 `AWSLambdaBasicExecutionRole-…` 與 `naver-blog-downloader-async-policy`，沒有內嵌政策。受管政策的預設版本 `v17`（共 2 個版本）只有 `S3JobStorage`（`jobs/*` 的 PutObject、GetObject）、`LambdaSelfInvoke`、`LambdaPackagerInvoke`，**沒有任何 `packages/` 的動作**。
+    - 正式 API（文章 `agrippa0603/224502345639`，4 張；格式為「HTTP 狀態，耗時」）：
+      - 一般任務：提交 202，4.41 秒；擷取 `completed`。打包全部：新建 202，2.59 秒（打包服務冷啟動，`Init Duration` 1,694 ms）；`package_status` 200，0.24 秒，`completed`、4 個檔案、13,187,060 bytes。
+      - AI 任務：提交 202，0.86 秒；解析 `completed`、4 張。打包全部：新建 202，0.46 秒；`package_status` 200，0.23 秒，`completed`、4 個檔案、13,187,060 bytes。
+      - ZIP 內容：兩個 ZIP 都是 `_08`、`_09`、`_10`、`_11` 四張，順序各自與任務的 `image_urls` 相同。
+    - 日誌（16:09:30 之後）：
+      - 打包服務的日誌群組有兩次 `[DEBUG] 打包 Worker 開始` 與 `打包完成`，對應上面兩個 `package_id`。
+      - 照片函式的日誌群組沒有任何打包 worker 的紀錄，也沒有錯誤。
+    - 提早合併的風險檢查：正式 bucket 今天（UTC）寫入的打包文件共 6 份，全部是 `completed`，沒有卡在 `processing` 的打包。
