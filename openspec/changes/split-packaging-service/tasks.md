@@ -224,7 +224,7 @@
     - `uv version --bump patch --no-sync`：2.1.1 → 2.1.2（`pyproject.toml` 與 `uv.lock` 各一行）。
     - 驗證（devcontainer）：unittest 301 個通過；`ruff check .` 與 `ruff format --check .` 通過。
     - 反向檢查（暫時改 `app.py`，檢查完已還原）：把 `WORKER_TYPES` 放回 `package`，`package_type` 子測試失敗；在 `app.py` 加回 `import packager.worker`，邊界測試失敗並列出 `app → packager.worker（app.py:7）`。
-- [ ] 4.3 [after: 4.1, 4.2] 在測試環境演練第三個 PR（設計：每個 PR 合併前先在測試環境演練）。
+- [x] 4.3 [after: 4.1, 4.2] 在測試環境演練第三個 PR（設計：每個 PR 合併前先在測試環境演練）。
   - 經擁有者同意後：
     1. 以 Deploy Test 部署第三個 PR 的分支，建置並推送它的映像（這時模板仍取自 `main`）。
     2. 執行 `gh workflow disable deploy-test.yml`。
@@ -233,6 +233,24 @@
   - 驗證：在本任務下記錄：
     - 打包結果與 3.5 相同。
     - 測試環境原函式的角色政策沒有 `packages/` 的動作，函式沒有 `IMAGE_HOSTS`。
+  - 演練紀錄（2026-12-11，擁有者同意；台北時間；AWS 操作都用 `naver-test-deployer`，沒有用到 `naver-root`）：
+    1. 以 Deploy Test 部署 `feat/split-packaging-service-3`（commit `3c98f89`，run 48735865482）：建置 15:23:05–15:25:41、部署 15:25:45–15:30:05，結論 `success`。兩支測試函式換到同一個新映像（`test-python-photo-parser@sha256:f0b59c5e…`），`LastUpdateStatus` 都是 `Successful`。
+    2. 15:30:22 執行 `gh workflow disable deploy-test.yml`，狀態 `disabled_manually`。合併後才在 4.4 恢復；在那之前測試 stack 用的是分支上的模板。
+    3. 用分支上的 `infra/photo-resources.yaml`、`infra/params/test-photo-resources.json`、`naver-cfn-exec-test`，以及 stack 目前的 `PythonImageUri`（第 1 步部署的值），先建立不執行的變更清單：
+       - 內容：修改 `PythonFunction`（只移除 `IMAGE_HOSTS`）與 `PythonPolicy`（移除 `Metadata` 的 cfn-lint 標記，政策文件移除 Sid `S3PackageStorage` 與 `S3PackageUploadAbort`），兩項的 `Replacement` 都是 `False`。
+       - 15:30:56 執行，15:31:58 `UPDATE_COMPLETE`。
+    4. 更新後的設定：
+       - 照片函式的環境變數只剩 `PACKAGER_FUNCTION_NAME`、`S3_BUCKET_NAME`；打包服務仍有 `IMAGE_HOSTS`、`S3_BUCKET_NAME`。
+       - 照片函式角色只附加 `test-photo-resources-python-photo-policy` 與 `test-photo-resources-python-basic-execution-policy`，沒有內嵌政策。
+       - `naver-test-deployer` 沒有 `iam:GetPolicy` 權限，所以照片函式受管政策的內容改從剛執行的變更清單取「套用後」的政策文件：只剩 `S3JobStorage`（`jobs/*` 的 PutObject、GetObject）、`S3BucketObjectCheck`（bucket 的 ListBucket）、`LambdaSelfInvoke`、`LambdaPackagerInvoke`，沒有任何 `packages/` 的資源。
+    5. 重跑 3.5 的打包情境（文章 `agrippa0603/224502345639`，4 張；格式為「HTTP 狀態，耗時」），結果與 3.5 相同：
+       - 一般任務：提交 202，4.51 秒；擷取 `completed`。打包全部：新建 202，1.74 秒（打包服務冷啟動，`Init Duration` 931 ms）；`package_status` 200 `completed`、4 個檔案、13,187,060 bytes；快取命中 200，0.30 秒。打包 `[0, 2]`：新建 202，0.40 秒；`package_status` 200 `completed`、2 個檔案、5,811,180 bytes。
+       - AI 任務：提交 202，0.89 秒；解析 `completed`、4 張。打包全部：新建 202，0.47 秒；`package_status` 200 `completed`、4 個檔案、13,187,060 bytes；快取命中 200，0.28 秒。
+       - 拒絕：`invalid` 400，`not_found`（任務）404，`not_found`（打包）404，`not_ready` 409，`job_id: 42` 400，訊息都與 3.5 相同。`malformed` 這次沒有重跑：它需要以 `naver-root` 寫入假任務，而這個 PR 沒有改打包服務的程式。
+       - ZIP 內容：一般任務全部是 `_08`–`_11` 四張；`[0, 2]` 是 `_08` 與 `_10`；AI 任務是四張，順序與 AI 任務的 `image_urls` 相同。
+    6. 日誌（15:32–15:45）：
+       - 打包服務有 15 次呼叫：12 次同步呼叫，加上 3 次打包 worker（1.76 秒、0.50 秒、1.13 秒），對應三個新建的打包。
+       - 照片函式只有一次擷取 worker（8.29 秒）；其餘都在 1.6 秒內，沒有打包 worker 那種長度的呼叫。
 - [ ] 4.4 [after: 4.3] 第三個 PR 的正式部署與收尾（設計：合併前預覽正式 stack 的變更清單）。
   - 合併前提：距 3.6 的正式部署至少 6 小時，讓部署前已排給原函式的打包 worker 事件處理完。
   - 合併前，經擁有者同意暫時啟用 `naver-prod-deployer`，對 `prod-photo-resources` 建立不執行的變更清單，逐項說明後刪除。
