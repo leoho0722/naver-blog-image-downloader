@@ -139,7 +139,7 @@
     - 版號以 `uv version --bump patch` 升為 2.1.1，`uv.lock` 同步；`tests/test_build_config_versions.py` 21 個測試通過。
     - `infra/README.md` 新增「打包服務拆分的部署順序（三個 PR）」一節，內含預覽正式變更清單的指令與兩個 PR 的預期、回復方式。
     - 「回復的下限」表與「緊急回復（Python）」已先以條件句寫入 4.2 要補的限制（第三個 PR 部署後，目前的模板搭配舊映像最早只能用 2.1.1 的映像）；4.2 只需確認仍正確，不必重複新增。
-- [ ] 3.5 [after: 2.3, 3.4] 在測試環境演練第二個 PR，對照設計的「使用者與維運者看到的行為」（第一個 PR 已合併，Deploy Test 才會用到含打包服務的模板）。
+- [x] 3.5 [after: 2.3, 3.4] 在測試環境演練第二個 PR，對照設計的「使用者與維運者看到的行為」（第一個 PR 已合併，Deploy Test 才會用到含打包服務的模板）。
   - 經擁有者同意後，以 Deploy Test 部署第二個 PR 的分支。
   - 對測試 API 執行一般任務與 AI 任務的打包：新建、快取命中、`package_status` 到完成。
   - 另外執行四種拒絕情況（spec「Error codes」表的 `invalid`、`not_found`、`not_ready`、`malformed`）。
@@ -147,6 +147,23 @@
     - 每個請求的 HTTP 狀態與耗時，包括閒置後第一個 `package` 請求的耗時。這個耗時超過 15 秒時停下來，重新決定 `invoke_sync` 的 25 秒讀取逾時。
     - 打包 worker 的紀錄出現在 `/aws/lambda/test-photo-resources-python-packager`，原函式的日誌群組沒有打包 worker 的紀錄。
     - 下載的 ZIP 內容與選取的照片一致。
+  - 演練紀錄（2026-12-11，擁有者同意；台北時間；日誌以 `naver-test-deployer` 讀取）：
+    - 以 Deploy Test 部署 `feat/split-packaging-service-2`（commit `3316515`，run 48725452187）：建置 14:04:40–14:07:22、部署 14:07:27–14:11:43，結論 `success`。`test-photo-resources` 為 `UPDATE_COMPLETE`，兩支函式換到同一個新映像（`test-python-photo-parser@sha256:0d2fe7b9…`），打包服務的 `ImageConfig.Command` 仍是 `["packager_app.lambda_handler"]`。
+    - 請求（文章 `agrippa0603/224502345639`，4 張；格式為「HTTP 狀態，耗時」）：
+      - 一般任務：提交 202，4.78 秒（原函式冷啟動）；擷取 `completed`。
+      - 一般任務擷取完成後立刻打包全部，這是部署後打包服務的第一個請求（冷啟動，`Init Duration` 747 ms）：202，1.49 秒。`package_status` 200，0.24 秒，`completed`、4 個檔案、13,187,060 bytes。
+      - 一般任務再打包全部（快取命中）：200，0.29 秒，同一個 `package_id`。
+      - 一般任務打包 `[0, 2]`：新建 202，0.41 秒；`package_status` 200，0.25 秒，`completed`、2 個檔案。
+      - AI 任務：提交 202，0.87 秒；解析 `completed`、4 張。打包全部：新建 202，0.44 秒；`package_status` 200，0.22 秒，`completed`、4 個檔案；再打包全部（快取命中）200，0.30 秒。
+      - 拒絕：`invalid`（`indices: "0"`）400，0.21 秒，「照片選擇格式錯誤，請重新選擇照片後再試一次。」；`not_found`（任務不存在）404，0.21 秒，「任務不存在」；`not_found`（打包不存在）404，0.22 秒，「打包任務不存在」；`not_ready`（剛提交、擷取中的一般任務）409，0.24 秒，「照片擷取尚未完成，請稍後再試。」；`job_id: 42` 400，0.14 秒，「缺少 job_id 參數」。
+      - `malformed`：測試 bucket 的物件兩個部署身分都不能寫，經擁有者同意以 `naver-root` 處理。14:14:29 寫入一份假 AI 任務 `jobs/rehearsal-malformed-<uuid>/…_results.json`（`status: processing`、`expires_at: "not-a-timestamp"`）。送出 `package` 得到 500，0.29 秒，「AI 任務資料格式錯誤，無法打包。」。14:14:32 刪除這份物件，`HeadObject` 確認回 404；這段期間沒有新的 `packages/` 物件。
+      - 閒置後第一個 `package` 請求 1.49 秒，遠低於 15 秒，`invoke_sync` 的 25 秒讀取逾時維持不變。
+    - ZIP 內容：一般任務全部是 `_08`、`_09`、`_10`、`_11` 四張；`[0, 2]` 是 `_08` 與 `_10`，與一般任務依編號排序後的第 0、2 張相同；AI 任務全部是四張，順序與 AI 任務的 `image_urls` 相同。
+    - 擷取完成後在同一個原函式執行環境立刻打包也成功（2.3 時這個情境因 #97 失敗），打包已不受原函式 `/tmp` 影響。
+    - 日誌（14:12–14:30）：
+      - 打包服務 `/aws/lambda/test-photo-resources-python-packager` 有 15 次呼叫：12 次同步呼叫（皆在 1.3 秒內），加上 3 次打包 worker（2.21 秒、0.55 秒、1.30 秒，對應三個新建的打包）。
+      - 原函式 `/aws/lambda/test-photo-resources-python-photo-parser` 有 20 次呼叫：兩次擷取 worker（9.00 秒、5.11 秒），其餘都在 1.33 秒內（最長的是等待打包服務冷啟動的那次 `package`），沒有打包 worker 那種長度的呼叫。
+      - 測試環境沒有 `DEBUG_MODE`，兩個日誌群組都只有 START／END／REPORT 行，所以是以呼叫的次數、時間與長度對應。
 - [ ] 3.6 [after: 1.1, 2.4, 3.5] 第二個 PR 的正式部署（設計：合併前預覽正式 stack 的變更清單）。
   - 合併前，經擁有者同意暫時啟用 `naver-prod-deployer`，對 `prod-photo-resources` 建立不執行的變更清單，逐項說明後刪除。
   - 合併後，Backend CD 建立 `prod-photo-resources-python-packager`，並更新原函式。
