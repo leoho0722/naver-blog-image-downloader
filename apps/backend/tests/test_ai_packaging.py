@@ -11,12 +11,12 @@ import zipfile
 from unittest import mock
 
 from flow_fakes import INVOKED_FUNCTION_ARN, S3Call, freeze_time, response_body, s3_client_error
-from flow_wiring import Backend, install_backend_fakes
+from flow_wiring import PRODUCTION_IMAGE_HOSTS, Backend, install_backend_fakes
 
 from data_models import JobStatus, PackageStatus
 
-# 核准的圖片主機清單：打包 worker 只會從這些主機下載 AI 任務的圖片
-APPROVED_HOSTS = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net"
+# 核准的圖片主機清單：打包 worker 只會從這些主機下載圖片，和正式模板的 IMAGE_HOSTS 相同（三個主機）
+APPROVED_HOSTS = PRODUCTION_IMAGE_HOSTS
 # 每個測試固定的現在時間（UTC 秒）：expires_at 是 999 的任務已逾期，是 2_000 的任務還沒逾期
 NOW = 1_000
 # 測試用的 AI 任務 ID
@@ -258,7 +258,7 @@ class AIJobPackagingTests(unittest.TestCase):
             url: f"photo-content-{index}".encode() + bytes([index]) * 256 for index, url in enumerate(image_urls)
         }
         backend = install_backend_fakes(self)
-        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}))
+        self.enterContext(mock.patch.dict(os.environ, {"IMAGE_HOSTS": APPROVED_HOSTS}))
         backend.s3.seed_json(job_key(AI_JOB_ID), completed_ai_job(image_urls))
         for url, content in image_contents.items():
             backend.images.serve(url, content)
@@ -323,8 +323,8 @@ class AIJobPackagingTests(unittest.TestCase):
         self.assertEqual(created_package_ids(backend), sorted([package_id, selected_id, all_id]))
         self.assertEqual(len(backend.lambda_client.invocations), 3)
 
-    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete AI job
-    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete AI job / Rejection message by AI job status
+    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job
+    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job / Rejection message by job kind and status
     def test_incomplete_expired_and_failed_ai_jobs_are_rejected_before_cache_or_dispatch(self):
         # 最後一欄是逾期收斂寫入任務文件的次數：只有已逾期的處理中任務會被寫成 failed
         cases = (
@@ -354,8 +354,8 @@ class AIJobPackagingTests(unittest.TestCase):
                 self.assert_job_writes(backend, job_etag, expected_job_writes)
                 self.assert_nothing_packaged(backend)
 
-    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete AI job
-    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete AI job / Rejection message by AI job status
+    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job
+    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job / Rejection message by job kind and status
     def test_write_conflict_rejection_message_follows_the_reread_job_status(self):
         cases = (
             ("reread_processing", {"status": JobStatus.PROCESSING, "expires_at": 999}, PROCESSING_MESSAGE),
@@ -377,7 +377,7 @@ class AIJobPackagingTests(unittest.TestCase):
                 self.assert_nothing_packaged(backend)
 
     # spectra-scenario: backend-image-packaging / Package worker triggered by async invoke
-    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete AI job / Rejection message by AI job status
+    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job / Rejection message by job kind and status
     def test_package_worker_does_not_download_unfinished_or_failed_ai_jobs(self):
         # 最後一欄是逾期收斂寫入任務文件的次數：只有已逾期的處理中任務會被寫成 failed
         cases = (
@@ -407,7 +407,7 @@ class AIJobPackagingTests(unittest.TestCase):
                 self.assert_package_failed(backend, expected_message)
 
     # spectra-scenario: backend-image-packaging / Package worker triggered by async invoke
-    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete AI job / Rejection message by AI job status
+    # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job / Rejection message by job kind and status
     def test_package_worker_failure_message_follows_the_reread_job_status_after_write_conflict(self):
         cases = (
             ("reread_processing", {"status": JobStatus.PROCESSING, "expires_at": 999}, PROCESSING_MESSAGE),
@@ -498,7 +498,7 @@ class AIJobPackagingTests(unittest.TestCase):
             url: f"photo-content-{index}".encode() + bytes([index]) * 256 for index, url in enumerate(image_urls)
         }
         backend = install_backend_fakes(self)
-        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}))
+        self.enterContext(mock.patch.dict(os.environ, {"IMAGE_HOSTS": APPROVED_HOSTS}))
         backend.s3.seed_json(job_key(AI_JOB_ID), completed_ai_job(image_urls))
         for url, content in image_contents.items():
             backend.images.serve(url, content)
@@ -533,7 +533,7 @@ class AIJobPackagingTests(unittest.TestCase):
             url: f"photo-content-{index}".encode() + bytes([index]) * 256 for index, url in enumerate(image_urls)
         }
         backend = install_backend_fakes(self)
-        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}))
+        self.enterContext(mock.patch.dict(os.environ, {"IMAGE_HOSTS": APPROVED_HOSTS}))
         backend.s3.seed_json(job_key(AI_JOB_ID), completed_ai_job(image_urls))
         for url, content in image_contents.items():
             backend.images.serve(url, content)

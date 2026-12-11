@@ -28,8 +28,8 @@
 │   ├── packager/               #   打包服務
 │   │   ├── __init__.py         #     套件標記（空檔）
 │   │   ├── selection.py        #     indices 驗證、快取鍵、依索引選圖
-│   │   ├── filenames.py        #     ZIP 內檔名（一般任務與 AI 任務各一套）
-│   │   ├── fetcher.py          #     AI 圖片主機清單、網址與轉址驗證、併發下載
+│   │   ├── filenames.py        #     ZIP 內檔名（所有任務共用一套規則）
+│   │   ├── fetcher.py          #     核准圖片主機清單（IMAGE_HOSTS）、網址與轉址驗證（所有任務）、被擋主機的 JSON 紀錄、併發下載
 │   │   ├── archive.py          #     寫出 ZIP 並回傳大小
 │   │   ├── repository.py       #     打包文件、快取索引、ZIP 上傳與下載連結、打包 log
 │   │   ├── service.py          #     快取重用、建立並派送打包、查詢打包狀態
@@ -72,7 +72,7 @@ API_GATEWAY_ID=your_api_gateway_id
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
-**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`AI_IMAGE_HOSTS` 等）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
+**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`IMAGE_HOSTS` 等）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
 
 ## 部署
 

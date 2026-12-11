@@ -1,7 +1,9 @@
 """AI 解析任務圖片下載與 ZIP 檔名測試。"""
 
 import asyncio
+import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -11,7 +13,8 @@ from urllib.parse import quote
 
 import boto3
 import httpx
-from flow_wiring import Backend, install_backend_fakes
+from flow_fakes import event_json_lines
+from flow_wiring import PRODUCTION_IMAGE_HOSTS, Backend, install_backend_fakes
 
 with mock.patch.object(boto3, "client", return_value=object()):
     from packager import fetcher
@@ -19,8 +22,8 @@ with mock.patch.object(boto3, "client", return_value=object()):
 
 from data_models import JobStatus, PackageStatus
 
-# 核准的圖片主機清單：打包 worker 只會從這些主機下載 AI 任務的圖片
-APPROVED_HOSTS = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net"
+# 核准的圖片主機清單：打包 worker 只會從這些主機下載圖片，和正式模板的 IMAGE_HOSTS 相同（三個主機）
+APPROVED_HOSTS = PRODUCTION_IMAGE_HOSTS
 # 打包 worker 測試共用的 AI 任務 ID
 JOB_ID = "job-1"
 # 打包 worker 測試共用的打包 ID：事先在 S3 放好它的 processing 打包文件
@@ -35,6 +38,32 @@ JOB_KEY = f"jobs/{JOB_ID}/{JOB_ID}_results.json"
 PACKAGE_STATE_KEY = f"packages/{PACKAGE_ID}/{PACKAGE_ID}_results.json"
 # 打包 ZIP 在 S3 的 key
 PACKAGE_ZIP_KEY = f"packages/{PACKAGE_ID}/images.zip"
+# 打包 log 在 S3 的 key：沿用任務的 jobs/ 前綴
+PACKAGE_LOG_KEY = f"jobs/{PACKAGE_ID}/{PACKAGE_ID}_logs.json"
+# 圖片網址或轉址目的地被核准主機檢查擋下時，寫進標準輸出與打包 log 的事件名稱
+BLOCKED_EVENT = "image_host_blocked"
+# 直接呼叫 download_images 的測試帶入的紀錄欄位，和打包 worker 帶入的欄位相同
+LOG_FIELDS = {"package_id": PACKAGE_ID, "job_id": JOB_ID, "parser": "regular"}
+# 網址解析得出來、但沒有通過 HTTPS 與核准主機檢查的各種寫法，以及預期紀錄的協定與主機（階段都是 url）：
+# 非 HTTPS、帶帳密、帶連接埠、主機結尾有句點、清單以外的主機（大小寫混用，紀錄要轉小寫）、沒有主機、沒有協定也沒有主機
+BLOCKED_URL_LOG_CASES = (
+    ("plain_http", "http://postfiles.pstatic.net/photo.jpg", "http", "postfiles.pstatic.net"),
+    ("user_information", "https://user@postfiles.pstatic.net/photo.jpg", "https", "postfiles.pstatic.net"),
+    ("explicit_port", "https://postfiles.pstatic.net:443/photo.jpg", "https", "postfiles.pstatic.net"),
+    ("trailing_dot", "https://postfiles.pstatic.net./photo.jpg", "https", "postfiles.pstatic.net."),
+    ("host_outside_approved_list", "https://Unapproved.Example/photo.jpg", "https", "unapproved.example"),
+    ("missing_host", "https:///photo.jpg", "https", ""),
+    ("missing_scheme_and_host", "photo.jpg", "", ""),
+)
+# 網址本身格式錯誤、無法解析的各種寫法：不是字串、空字串、前後有空白、含控制字元、連接埠不是數字
+UNPARSEABLE_URLS = (
+    42,
+    "",
+    " https://postfiles.pstatic.net/photo.jpg",
+    "https://postfiles.pstatic.net/photo.jpg ",
+    "https://postfiles.pstatic.net/photo\x01.jpg",
+    "https://postfiles.pstatic.net:abc/photo.jpg",
+)
 
 
 def client_factory_for(handler):
@@ -81,16 +110,37 @@ def open_package_zip(backend: Backend) -> zipfile.ZipFile:
 
 
 class AIImageDownloadTests(unittest.TestCase):
+    def setUp(self):
+        """先擷取標準輸出，避免直接呼叫 download_images 擋下網址時，image_host_blocked 紀錄洗版整份測試輸出
+
+        要檢查紀錄內容的測試（download_with_log 與各自的 redirect_stdout）會在這個擷取之內再擷取一次，不受影響。
+        """
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
     def download(self, urls, handler, *, hosts=APPROVED_HOSTS):
         with tempfile.TemporaryDirectory() as tmp_dir:
             return asyncio.run(
                 fetcher.download_images(
                     urls,
                     tmp_dir,
-                    ai_image_hosts=hosts,
+                    image_hosts=hosts,
                     client_factory=client_factory_for(handler),
                 )
             )
+
+    def download_with_log(self, urls, handler):
+        """同 download，另外帶入 LOG_FIELDS 並擷取標準輸出，回傳（下載成功的照片, 標準輸出的 image_host_blocked 行）"""
+        with tempfile.TemporaryDirectory() as tmp_dir, contextlib.redirect_stdout(io.StringIO()) as output:
+            downloaded = asyncio.run(
+                fetcher.download_images(
+                    urls,
+                    tmp_dir,
+                    image_hosts=APPROVED_HOSTS,
+                    client_factory=client_factory_for(handler),
+                    log_fields=LOG_FIELDS,
+                )
+            )
+        return downloaded, event_json_lines(output.getvalue(), BLOCKED_EVENT)
 
     # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
     def test_direct_urls_outside_https_host_policy_are_rejected_without_requests(self):
@@ -141,7 +191,7 @@ class AIImageDownloadTests(unittest.TestCase):
                 fetcher.download_images(
                     [source],
                     tmp_dir,
-                    ai_image_hosts=APPROVED_HOSTS,
+                    image_hosts=APPROVED_HOSTS,
                     client_factory=client_factory_for(relative_redirect_handler),
                 )
             )
@@ -157,7 +207,7 @@ class AIImageDownloadTests(unittest.TestCase):
             return httpx.Response(302, headers={"Location": "/loop.jpg"}, request=request)
 
         self.assertEqual(self.download([source], looping_handler), [])
-        self.assertEqual(len(loop_requests), fetcher.AI_IMAGE_MAX_REDIRECTS + 1)
+        self.assertEqual(len(loop_requests), fetcher.IMAGE_MAX_REDIRECTS + 1)
 
     # spectra-scenario: backend-image-packaging / Preserve distinct photos with the same source file name
     def test_ai_package_keeps_same_named_photos_and_skips_non_string_url_individually(self):
@@ -180,7 +230,7 @@ class AIImageDownloadTests(unittest.TestCase):
             raise AssertionError(f"收到未預期的請求：{request.url}")
 
         backend = install_backend_fakes(self)
-        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}))
+        self.enterContext(mock.patch.dict(os.environ, {"IMAGE_HOSTS": APPROVED_HOSTS}))
         backend.images.use_handler(handler)
 
         run_package_worker(backend, [first_url, 42, second_url])
@@ -216,10 +266,10 @@ class AIImageDownloadTests(unittest.TestCase):
             17,
         ]
 
-        filenames = zip_filenames.unique_ai_zip_filenames(urls)
+        filenames = zip_filenames.unique_zip_filenames(urls)
 
         self.assertEqual(len(filenames), len(urls))
-        self.assertTrue(all(len(name.encode("utf-8")) <= zip_filenames.AI_MAX_FILENAME_BYTES for name in filenames))
+        self.assertTrue(all(len(name.encode("utf-8")) <= zip_filenames.MAX_FILENAME_BYTES for name in filenames))
         self.assertEqual(len({name.casefold() for name in filenames}), len(filenames))
         self.assertTrue(filenames[0].endswith(".jpeg"))
         self.assertTrue(filenames[1].endswith("_2.jpeg"))
@@ -234,7 +284,7 @@ class AIImageDownloadTests(unittest.TestCase):
             return httpx.Response(200, content=content, request=request)
 
         backend = install_backend_fakes(self)
-        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}))
+        self.enterContext(mock.patch.dict(os.environ, {"IMAGE_HOSTS": APPROVED_HOSTS}))
         backend.images.use_handler(handler)
 
         run_package_worker(backend, [image_url])
@@ -252,7 +302,7 @@ class AIImageDownloadTests(unittest.TestCase):
             return httpx.Response(200, content=b"content-of:" + request.url.raw_path, request=request)
 
         backend = install_backend_fakes(self)
-        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": APPROVED_HOSTS}))
+        self.enterContext(mock.patch.dict(os.environ, {"IMAGE_HOSTS": APPROVED_HOSTS}))
         backend.images.use_handler(handler)
 
         run_package_worker(backend, image_urls, indices)
@@ -298,9 +348,10 @@ class AIImageDownloadTests(unittest.TestCase):
 
         for encoded_name, expected in cases.items():
             with self.subTest(encoded_name=encoded_name):
-                filenames = zip_filenames.unique_ai_zip_filenames([f"https://postfiles.pstatic.net/{encoded_name}"])
+                filenames = zip_filenames.unique_zip_filenames([f"https://postfiles.pstatic.net/{encoded_name}"])
                 self.assertEqual(filenames, [expected])
 
+    # spectra-scenario: backend-image-packaging / Name an undecodable photo by its album position
     def test_ai_filenames_fall_back_to_photo_position_for_unsafe_or_undecodable_names(self):
         base = "https://postfiles.pstatic.net/"
         urls = [
@@ -314,7 +365,7 @@ class AIImageDownloadTests(unittest.TestCase):
             base,
         ]
 
-        filenames = zip_filenames.unique_ai_zip_filenames(urls)
+        filenames = zip_filenames.unique_zip_filenames(urls)
 
         self.assertEqual(filenames, [f"photo_{position}.jpg" for position in range(1, 9)])
 
@@ -353,22 +404,22 @@ class AIImageDownloadTests(unittest.TestCase):
         base = "https://postfiles.pstatic.net/"
         urls = [f"{base}first.jpg", f"{base}%FFabc.jpg", f"{base}___.jpg"]
 
-        filenames = zip_filenames.unique_ai_zip_filenames(urls, album_positions=[1, 3, 7])
+        filenames = zip_filenames.unique_zip_filenames(urls, album_positions=[1, 3, 7])
 
         # 第 2 個網址無法解碼、第 3 個網址清理後沒有檔名主體，兩者都改用各自的相簿位置
         self.assertEqual(filenames, ["first.jpg", "photo_3.jpg", "photo_7.jpg"])
         # 沒有給位置時，位置就是 1 到 N
-        self.assertEqual(zip_filenames.unique_ai_zip_filenames(urls), ["first.jpg", "photo_2.jpg", "photo_3.jpg"])
+        self.assertEqual(zip_filenames.unique_zip_filenames(urls), ["first.jpg", "photo_2.jpg", "photo_3.jpg"])
         self.assertEqual(
-            zip_filenames.unique_ai_zip_filenames(urls),
-            zip_filenames.unique_ai_zip_filenames(urls, album_positions=[1, 2, 3]),
+            zip_filenames.unique_zip_filenames(urls),
+            zip_filenames.unique_zip_filenames(urls, album_positions=[1, 2, 3]),
         )
 
     def test_ai_filenames_reject_album_positions_with_different_length(self):
         urls = ["https://postfiles.pstatic.net/first.jpg", "https://postfiles.pstatic.net/second.jpg"]
 
         with self.assertRaises(ValueError):
-            zip_filenames.unique_ai_zip_filenames(urls, album_positions=[1])
+            zip_filenames.unique_zip_filenames(urls, album_positions=[1])
 
     # spectra-scenario: backend-image-packaging / Truncate a long Unicode file name by bytes
     def test_ai_filenames_truncate_by_utf8_bytes_without_splitting_characters(self):
@@ -383,7 +434,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
         for stem, expected in cases:
             with self.subTest(stem=stem[:3]):
-                filenames = zip_filenames.unique_ai_zip_filenames([f"https://postfiles.pstatic.net/{quote(stem)}.jpg"])
+                filenames = zip_filenames.unique_zip_filenames([f"https://postfiles.pstatic.net/{quote(stem)}.jpg"])
 
                 self.assertEqual(filenames, [expected])
                 encoded = filenames[0].encode("utf-8")
@@ -402,16 +453,20 @@ class AIImageDownloadTests(unittest.TestCase):
             f"{base}{quote('가' * 90 + 'a')}.jpg",
         ]
 
-        filenames = zip_filenames.unique_ai_zip_filenames(urls)
+        filenames = zip_filenames.unique_zip_filenames(urls)
 
         # 後綴 "_2" 與 ".jpg" 共 6 位元組，剩 249 位元組，剛好 83 個字，整個檔名 255 位元組
         self.assertEqual(filenames, ["가" * 83 + ".jpg", "가" * 83 + "_2.jpg", "가" * 83 + "_3.jpg"])
         self.assertTrue(all(len(name.encode("utf-8")) <= 255 for name in filenames))
 
-    # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
+    # spectra-scenario: backend-image-packaging / Fail the package when the approved hosts are not configured
     def test_missing_ai_host_configuration_fails_before_request(self):
+        """AI 任務版本：IMAGE_HOSTS 是空字串時，打包失敗，沒有建立下載用戶端，也沒有請求任何圖片
+
+        一般任務的版本（環境變數缺少，以及列出核准清單以外的主機）在 test_packaging_flow.py。
+        """
         backend = install_backend_fakes(self)
-        self.enterContext(mock.patch.dict(os.environ, {"AI_IMAGE_HOSTS": ""}))
+        self.enterContext(mock.patch.dict(os.environ, {"IMAGE_HOSTS": ""}))
 
         run_package_worker(backend, ["https://postfiles.pstatic.net/photo.jpg"])
 
@@ -420,31 +475,237 @@ class AIImageDownloadTests(unittest.TestCase):
         self.assertEqual(backend.images.requested_urls, [])
         package = backend.s3.read_json(PACKAGE_STATE_KEY)
         self.assertEqual(package["status"], PackageStatus.FAILED)
-        self.assertIn("AI_IMAGE_HOSTS", package["result"]["error"])
+        self.assertIn("IMAGE_HOSTS", package["result"]["error"])
 
-    def test_legacy_job_keeps_automatic_redirect_behavior(self):
+    # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
+    def test_blocked_urls_write_one_log_line_with_stage_scheme_and_host(self):
+        """網址解析得出來但沒有通過檢查：每種寫法各留下一行紀錄，只有 stage、scheme、host 與帶入的欄位，沒有發出請求"""
+        for case_name, url, scheme, host in BLOCKED_URL_LOG_CASES:
+            with self.subTest(case_name=case_name):
+                requests = []
+
+                def handler(request, requests=requests):
+                    requests.append(str(request.url))
+                    return httpx.Response(200, content=b"unexpected", request=request)
+
+                downloaded, lines = self.download_with_log([url], handler)
+
+                self.assertEqual(downloaded, [])
+                self.assertEqual(requests, [])
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(
+                    json.loads(lines[0]),
+                    {"event": BLOCKED_EVENT, **LOG_FIELDS, "stage": "url", "scheme": scheme, "host": host},
+                )
+
+    # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
+    def test_blocked_redirect_destinations_write_log_line_with_redirect_stage(self):
+        """核准主機轉址到不能請求的目的地（清單以外的主機、非 HTTPS、省略協定的網址）：紀錄的 stage 是 redirect"""
+        source = "https://postfiles.pstatic.net/photos/photo.jpg"
+        cases = (
+            ("host_outside_approved_list", "https://images.example/b.jpg?token=secret", "https", "images.example"),
+            ("plain_http_on_approved_host", "http://postfiles.pstatic.net/b.jpg", "http", "postfiles.pstatic.net"),
+            ("scheme_relative_outside_approved_list", "//images.example/b.jpg", "https", "images.example"),
+        )
+        for case_name, location, scheme, host in cases:
+            with self.subTest(case_name=case_name):
+                requests = []
+
+                def handler(request, requests=requests, location=location):
+                    requests.append(str(request.url))
+                    return httpx.Response(302, headers={"Location": location}, request=request)
+
+                downloaded, lines = self.download_with_log([source], handler)
+
+                self.assertEqual(downloaded, [])
+                # 只請求了原本的網址，轉址目的地沒有被請求
+                self.assertEqual(requests, [source])
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(
+                    json.loads(lines[0]),
+                    {"event": BLOCKED_EVENT, **LOG_FIELDS, "stage": "redirect", "scheme": scheme, "host": host},
+                )
+                # 整行不含轉址目的地的路徑與查詢字串
+                for fragment in ("/b.jpg", "token", "secret"):
+                    self.assertNotIn(fragment, lines[0])
+
+    def test_unparseable_urls_and_redirects_write_no_blocked_log(self):
+        """網址本身格式錯誤（不是字串、空字串、前後有空白、含控制字元、連接埠不是數字）、轉址的 Location 是空字串，
+        以及轉址次數超過上限，都只算下載失敗，不寫 image_host_blocked 紀錄"""
         requests = []
-        source = "http://legacy.example/old/photo.jpg"
-        destination = "https://cdn.example/new/photo.jpg"
+
+        def unexpected_handler(request):
+            requests.append(str(request.url))
+            return httpx.Response(200, content=b"unexpected", request=request)
+
+        for url in UNPARSEABLE_URLS:
+            with self.subTest(url=url):
+                downloaded, lines = self.download_with_log([url], unexpected_handler)
+
+                self.assertEqual(downloaded, [])
+                self.assertEqual(lines, [])
+        self.assertEqual(requests, [])
+
+        source = "https://postfiles.pstatic.net/photos/photo.jpg"
+        with self.subTest(case_name="empty_location"):
+            requests.clear()
+
+            def empty_location_handler(request):
+                requests.append(str(request.url))
+                return httpx.Response(302, headers={"Location": ""}, request=request)
+
+            downloaded, lines = self.download_with_log([source], empty_location_handler)
+
+            self.assertEqual(downloaded, [])
+            self.assertEqual(lines, [])
+            self.assertEqual(requests, [source])
+
+        with self.subTest(case_name="too_many_redirects"):
+            requests.clear()
+
+            def looping_handler(request):
+                requests.append(str(request.url))
+                return httpx.Response(302, headers={"Location": "/loop.jpg"}, request=request)
+
+            downloaded, lines = self.download_with_log([source], looping_handler)
+
+            self.assertEqual(downloaded, [])
+            self.assertEqual(lines, [])
+            self.assertEqual(len(requests), fetcher.IMAGE_MAX_REDIRECTS + 1)
+
+    def test_blocked_log_has_only_event_stage_scheme_and_host_without_log_fields(self):
+        """沒有帶入 log_fields 時，紀錄只有 event、stage、scheme、host"""
+        with tempfile.TemporaryDirectory() as tmp_dir, contextlib.redirect_stdout(io.StringIO()) as output:
+            downloaded = asyncio.run(
+                fetcher.download_images(
+                    ["https://images.example/a.jpg"],
+                    tmp_dir,
+                    image_hosts=APPROVED_HOSTS,
+                    client_factory=client_factory_for(lambda request: httpx.Response(200, request=request)),
+                )
+            )
+
+        self.assertEqual(downloaded, [])
+        lines = event_json_lines(output.getvalue(), BLOCKED_EVENT)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(
+            json.loads(lines[0]),
+            {"event": BLOCKED_EVENT, "stage": "url", "scheme": "https", "host": "images.example"},
+        )
+
+    def test_download_without_hosts_argument_reads_environment(self):
+        """沒有傳入主機清單時改讀環境變數 IMAGE_HOSTS，不是「不檢查」；用戶端也不會自動跟隨轉址"""
+        approved_url = "https://postfiles.pstatic.net/photos/approved.jpg"
+        unlisted_url = "https://mblogthumb-phinf.pstatic.net/photos/unlisted.jpg"
+        requests = []
+        client_options = []
 
         def handler(request):
             requests.append(str(request.url))
-            if str(request.url) == source:
-                return httpx.Response(302, headers={"Location": destination}, request=request)
-            return httpx.Response(200, content=b"legacy-photo", request=request)
+            return httpx.Response(200, content=b"photo-bytes", request=request)
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            downloaded = asyncio.run(
-                fetcher.download_images(
-                    [source],
-                    tmp_dir,
-                    client_factory=client_factory_for(handler),
+        def recording_factory(**kwargs):
+            client_options.append(dict(kwargs))
+            return client_factory_for(handler)(**kwargs)
+
+        # 環境變數只列出 postfiles.pstatic.net：另一個核准主機不在這次的設定裡，也不能下載
+        with mock.patch.dict(os.environ, {"IMAGE_HOSTS": "postfiles.pstatic.net"}):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                downloaded = asyncio.run(
+                    fetcher.download_images(
+                        [approved_url, unlisted_url],
+                        tmp_dir,
+                        client_factory=recording_factory,
+                    )
                 )
-            )
-            self.assertEqual(requests, [source, destination])
-            self.assertEqual(len(downloaded), 1)
-            with open(downloaded[0][1], "rb") as image_file:
-                self.assertEqual(image_file.read(), b"legacy-photo")
+
+        self.assertEqual([name for name, _ in downloaded], ["approved.jpg"])
+        self.assertEqual(requests, [approved_url])
+        self.assertEqual(len(client_options), 1)
+        self.assertIs(client_options[0]["follow_redirects"], False)
+
+    def test_download_without_hosts_argument_fails_when_environment_is_missing(self):
+        """沒有傳入主機清單、環境變數又缺少時，在建立用戶端與發出任何請求之前就拋出錯誤，不會退回成不檢查"""
+        requests = []
+        client_options = []
+
+        def handler(request):
+            requests.append(str(request.url))
+            return httpx.Response(200, content=b"unexpected", request=request)
+
+        def recording_factory(**kwargs):
+            client_options.append(dict(kwargs))
+            return client_factory_for(handler)(**kwargs)
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop("IMAGE_HOSTS", None)
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                with self.assertRaises(ValueError) as raised:
+                    asyncio.run(
+                        fetcher.download_images(
+                            ["https://postfiles.pstatic.net/photos/photo.jpg"],
+                            tmp_dir,
+                            client_factory=recording_factory,
+                        )
+                    )
+
+        self.assertEqual(str(raised.exception), "IMAGE_HOSTS 未設定或沒有有效的圖片主機。")
+        self.assertEqual(client_options, [])
+        self.assertEqual(requests, [])
+
+    # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
+    # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts / Blocked destinations
+    def test_ai_package_never_requests_redirect_destination_outside_approved_hosts(self):
+        """範例表第 3 列（AI 任務）：核准主機轉址到 images.example，不請求轉址目的地，那張照片算下載失敗，並留下一筆紀錄
+
+        同一個任務另放一張可下載的核准照片，所以打包仍完成，檔案數只算成功的那一張。
+        紀錄的 stage 是 redirect、parser 是 ai，整行不含網址的路徑。
+        一般任務的前兩列在 test_packaging_flow.py。
+        """
+        blocked_source = "https://postfiles.pstatic.net/a.jpg"
+        blocked_destination = "https://images.example/b.jpg"
+        good_url = "https://mblogthumb-phinf.pstatic.net/posts/good.jpg"
+        backend = install_backend_fakes(self)
+        self.enterContext(mock.patch.dict(os.environ, {"IMAGE_HOSTS": APPROVED_HOSTS}))
+        backend.images.serve(blocked_source, b"redirect", status=302, headers={"Location": blocked_destination})
+        # 被擋目的地即使有安排內容，也不能被請求到
+        backend.images.serve(blocked_destination, b"must-not-be-fetched")
+        backend.images.serve(good_url, b"good-photo")
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            run_package_worker(backend, [blocked_source, good_url])
+
+        self.assertCountEqual(backend.images.requested_urls, [blocked_source, good_url])
+        self.assertNotIn(blocked_destination, backend.images.requested_urls)
+        package = backend.s3.read_json(PACKAGE_STATE_KEY)
+        self.assertEqual(package["status"], PackageStatus.COMPLETED)
+        self.assertEqual(package["result"]["file_count"], 1)
+        with open_package_zip(backend) as archive:
+            self.assertEqual(archive.namelist(), ["good.jpg"])
+            self.assertEqual(archive.read("good.jpg"), b"good-photo")
+
+        expected = {
+            "event": BLOCKED_EVENT,
+            "package_id": PACKAGE_ID,
+            "job_id": JOB_ID,
+            "parser": "ai",
+            "stage": "redirect",
+            "scheme": "https",
+            "host": "images.example",
+        }
+        lines = event_json_lines(output.getvalue(), BLOCKED_EVENT)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0]), expected)
+        for fragment in ("/a.jpg", "/b.jpg"):
+            self.assertNotIn(fragment, lines[0])
+        # 打包 log 有同一筆紀錄，只多一個 timestamp
+        logged_entries = [
+            entry for entry in backend.s3.read_json(PACKAGE_LOG_KEY)["logs"] if entry.get("event") == BLOCKED_EVENT
+        ]
+        self.assertEqual(len(logged_entries), 1)
+        logged_entry = dict(logged_entries[0])
+        self.assertIsInstance(logged_entry.pop("timestamp"), int | float)
+        self.assertEqual(logged_entry, expected)
 
 
 if __name__ == "__main__":

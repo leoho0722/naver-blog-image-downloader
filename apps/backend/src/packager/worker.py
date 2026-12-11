@@ -37,11 +37,12 @@ def handle_package_worker(event):
             repository.update_package(package_id, PackageStatus.FAILED, {"error": "原始任務不存在或無結果"})
             return
         except job_service.JobNotReadyError as error:
-            # AI 任務尚未完成或已失敗（含逾期收斂一直被搶先），依已保存的狀態決定失敗訊息
+            # 任務尚未完成或已失敗（AI 任務含逾期收斂一直被搶先），依任務種類與已保存的狀態決定失敗訊息，
+            # 和打包入口拒絕時的訊息相同；這時不下載任何圖片，也不會有 ZIP
             repository.update_package(
                 package_id,
                 PackageStatus.FAILED,
-                {"error": service.rejection_message(error.status)},
+                {"error": service.rejection_message(error.status, is_ai=error.is_ai)},
             )
             return
         except job_service.MalformedJobError as error:
@@ -58,7 +59,9 @@ def handle_package_worker(event):
             repository.update_package(package_id, PackageStatus.FAILED, {"error": "原始任務不存在或無結果"})
             return
 
-        allowed_ai_hosts = fetcher.get_ai_image_hosts() if job.get("parser") == "ai" else None
+        # 所有任務都只能從核准的圖片主機下載；設定缺少或不合法時這裡直接拋出錯誤，
+        # 由下方的錯誤處理把打包標成失敗，此時還沒建立下載用戶端，也沒有發出任何圖片請求
+        allowed_image_hosts = fetcher.get_image_hosts()
 
         image_urls = job["result"].get("image_urls", [])
         selected = selection.select_images(image_urls, indices)
@@ -76,8 +79,14 @@ def handle_package_worker(event):
                 fetcher.download_images(
                     selected.image_urls,
                     tmp_dir,
-                    ai_image_hosts=allowed_ai_hosts,
+                    image_hosts=allowed_image_hosts,
                     album_positions=selected.album_positions,
+                    # 被擋的圖片網址會以這些欄位寫成 image_host_blocked 紀錄，方便依打包、任務與任務種類篩選
+                    log_fields={
+                        "package_id": package_id,
+                        "job_id": job_id,
+                        "parser": "ai" if job.get("parser") == "ai" else "regular",
+                    },
                 )
             )
 

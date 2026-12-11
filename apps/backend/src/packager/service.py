@@ -18,6 +18,12 @@ _AI_PACKAGE_PROCESSING_MESSAGE = "AI 解析尚未完成，請稍後再試。"
 # AI 任務已經失敗而不能打包時，給使用者看的訊息
 _AI_PACKAGE_FAILED_MESSAGE = "AI 解析已失敗，無法打包，請重新提交文章。"
 
+# 一般任務還沒完成（處理中、讀不到或無法判斷）而不能打包時，給使用者看的訊息
+_REGULAR_PACKAGE_PROCESSING_MESSAGE = "照片擷取尚未完成，請稍後再試。"
+
+# 一般任務已經失敗而不能打包時，給使用者看的訊息
+_REGULAR_PACKAGE_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重新提交文章。"
+
 # 打包入口與打包 worker 發現 AI 任務資料格式錯誤（例如到期時間讀不懂）時，共用的錯誤訊息
 AI_PACKAGE_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法打包。"
 
@@ -61,20 +67,22 @@ class PackageRequestResult:
     package: PackageView
 
 
-def rejection_message(status: str | None) -> str:
-    """依 AI 任務已保存的狀態決定不能打包的原因
+def rejection_message(status: str | None, *, is_ai: bool) -> str:
+    """依任務種類與已保存的狀態決定不能打包的原因
 
     已失敗的任務請使用者重新提交；其他情況（處理中、讀不到或無法判斷）一律請使用者稍後再試。
+    AI 任務與一般任務各有一組用詞，所以一共有四種訊息。
 
     Args:
-        status (str | None): AI 任務已保存的狀態，讀不到任務時為 None
+        status (str | None): 任務已保存的狀態，讀不到任務時為 None
+        is_ai (bool): 是否為 AI 任務；只能用關鍵字傳入，也沒有預設值，呼叫端不會漏傳而默默用錯用詞
 
     Returns:
         str: 正體中文的拒絕訊息
     """
     if status == JobStatus.FAILED:
-        return _AI_PACKAGE_FAILED_MESSAGE
-    return _AI_PACKAGE_PROCESSING_MESSAGE
+        return _AI_PACKAGE_FAILED_MESSAGE if is_ai else _REGULAR_PACKAGE_FAILED_MESSAGE
+    return _AI_PACKAGE_PROCESSING_MESSAGE if is_ai else _REGULAR_PACKAGE_PROCESSING_MESSAGE
 
 
 def _package_view(package_id: str, package: dict, *, download_url: str | None = None) -> PackageView:
@@ -172,7 +180,8 @@ def request_package(job_id: str, indices: list[int] | None, context) -> PackageR
     Raises:
         InvalidIndicesError: indices 有帶但不是整數陣列時（此時還沒有讀取任何 S3）
         job_service.JobNotFoundError: 原始任務不存在時，原樣往外拋
-        job_service.JobNotReadyError: AI 任務尚未完成或已失敗時，原樣往外拋
+        job_service.JobNotReadyError: 任務（AI 任務或一般任務）尚未完成或已失敗時，原樣往外拋；
+            這時還沒查快取，也沒建立打包、沒派送 worker
         job_service.MalformedJobError: AI 任務資料格式錯誤時，原樣往外拋
     """
     # 沒有帶 indices 代表打包全部照片；有帶就必須是整數陣列（布林值不算整數）。

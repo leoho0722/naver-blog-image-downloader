@@ -124,7 +124,7 @@ func NewWorker(store JobRepository, parser PhotoParser, clock Clock, options ...
 	return worker
 }
 
-// NewProductionWorker 建立正式環境的 worker。解析器依環境變數 (ANTHROPIC_SECRET_ARN、ANTHROPIC_MODEL、AI_IMAGE_HOSTS) 在初始化時建立一次。
+// NewProductionWorker 建立正式環境的 worker。解析器依環境變數 (ANTHROPIC_SECRET_ARN、ANTHROPIC_MODEL、IMAGE_HOSTS) 在初始化時建立一次。
 // 設定有誤時不會讓 Lambda 啟動失敗，而是記下錯誤：之後提交入口回 503，已受理的任務依錯誤種類處理 (見 Handle)。
 // 初始化時讀取 secret 暫時失敗的話，冷卻時間 (secretReadRetryCooldown) 過後的下一次請求會重新讀取，成功才建立解析器並快取；
 // 永久性的設定錯誤不會重讀。

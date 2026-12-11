@@ -144,8 +144,8 @@ def _handle_package(body, context):
     except job_service.JobNotFoundError:
         return build_response(404, {"error": "任務不存在"})
     except job_service.JobNotReadyError as error:
-        # AI 任務尚未完成或已失敗（含逾期收斂一直被搶先），依已保存的狀態決定拒絕訊息
-        return build_response(409, {"error": package_service.rejection_message(error.status)})
+        # 任務尚未完成或已失敗（AI 任務含逾期收斂一直被搶先），依任務種類與已保存的狀態決定拒絕訊息
+        return build_response(409, {"error": package_service.rejection_message(error.status, is_ai=error.is_ai)})
     except job_service.MalformedJobError as error:
         # 任務文件的 AI 欄位無法解析（例如 expires_at）：不查快取、不派送 worker，也不回傳打包狀態
         helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")

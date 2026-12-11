@@ -158,10 +158,7 @@ Resources:
           # 任務暫存檔所在的儲存桶，與 Python 函式使用同一個，名稱由 photo-storage stack 匯出。
           S3_BUCKET_NAME:
             Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-          # 舊名稱的圖片主機清單 (逗號分隔)，只有兩個主機，目前 Go 程式還讀取這個名稱；程式改讀 IMAGE_HOSTS 並移除舊名稱之前，兩個名稱並存。
-          AI_IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net
-          # 新名稱的圖片主機清單 (逗號分隔)，比舊名稱多了 blogfiles.pstatic.net；Go 程式只接受核准清單 approvedImageHosts 內的主機。
-          # 目前 Go 程式還沒讀取這個名稱，要等程式改讀 IMAGE_HOSTS 之後才會生效。
+          # 逗號分隔的核准圖片主機清單，共三個主機，與 Go 程式的核准清單 approvedImageHosts 相同；兩個環境一律設定，沒有開關。Go 程式只接受核准清單 approvedImageHosts 內的主機。
           IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net
           # 呼叫的 Anthropic 模型名稱，直接寫在模板；要換模型就改這裡，經 PR 審查後部署。
           ANTHROPIC_MODEL: claude-sonnet-5-5

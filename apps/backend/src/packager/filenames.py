@@ -1,4 +1,4 @@
-"""打包 ZIP 內的檔名規則：一般任務一套、AI 任務一套，是 ZIP 內檔名的唯一出處
+"""打包 ZIP 內的檔名規則：所有任務共用同一套，是 ZIP 內檔名的唯一出處
 
 這個模組只做單純的字串計算，不讀寫任何資料。
 """
@@ -7,8 +7,8 @@ import os
 import re
 from urllib.parse import unquote, urlsplit
 
-# AI 任務的 ZIP 內檔名長度上限（UTF-8 位元組數），對應檔案系統單一檔名的長度限制
-AI_MAX_FILENAME_BYTES = 255
+# ZIP 內檔名的長度上限（UTF-8 位元組數），對應檔案系統單一檔名的長度限制；所有任務共用
+MAX_FILENAME_BYTES = 255
 
 
 def _replace_unsafe_filename_chars(name: str) -> str:
@@ -16,8 +16,8 @@ def _replace_unsafe_filename_chars(name: str) -> str:
     return "".join(char if char.isalpha() or char.isdecimal() or char in "_.-" else "_" for char in name)
 
 
-def unique_ai_zip_filenames(image_urls: list[str], album_positions: list[int] | None = None) -> list[str]:
-    """為 AI 圖片產生安全、大小寫不重複且避開暫存 ZIP 的檔名
+def unique_zip_filenames(image_urls: list[str], album_positions: list[int] | None = None) -> list[str]:
+    """為所有任務的照片產生安全、大小寫不重複且避開暫存 ZIP 的檔名
 
     檔名保留網址中的 Unicode 字母與數字（例如韓文），長度以 UTF-8 位元組計算。
     無法使用原始檔名的照片會改叫 photo_<相簿位置>.jpg，編號是照片在相簿中的位置，
@@ -71,11 +71,11 @@ def unique_ai_zip_filenames(image_urls: list[str], album_positions: list[int] | 
             extension = ".jpg"
 
         suffix_text = ""
-        filename = _compose_ai_filename(stem, suffix_text, extension)
+        filename = _compose_filename(stem, suffix_text, extension)
         suffix = 2
         while filename.casefold() in used_names:
             suffix_text = f"_{suffix}"
-            filename = _compose_ai_filename(stem, suffix_text, extension)
+            filename = _compose_filename(stem, suffix_text, extension)
             suffix += 1
         used_names.add(filename.casefold())
         filenames.append(filename)
@@ -83,38 +83,16 @@ def unique_ai_zip_filenames(image_urls: list[str], album_positions: list[int] | 
     return filenames
 
 
-def _compose_ai_filename(stem: str, suffix: str, extension: str) -> str:
+def _compose_filename(stem: str, suffix: str, extension: str) -> str:
     """依 UTF-8 位元組截短安全檔名，並為副檔名與重名後綴保留容量
 
     整個檔名（含後綴與副檔名）不超過 255 位元組；截短時不會切開多位元組字元。
     """
-    available_stem_bytes = AI_MAX_FILENAME_BYTES - len(suffix.encode("utf-8")) - len(extension.encode("utf-8"))
+    available_stem_bytes = MAX_FILENAME_BYTES - len(suffix.encode("utf-8")) - len(extension.encode("utf-8"))
     if available_stem_bytes < 1:
-        raise ValueError("AI 圖片檔名無法符合檔案系統限制。")
+        raise ValueError("照片檔名無法符合檔案系統限制。")
     # 先照位元組切，再丟掉尾端被切開、不完整的字元
     truncated_stem = stem.encode("utf-8")[:available_stem_bytes].decode("utf-8", errors="ignore")
     if not truncated_stem:
-        raise ValueError("AI 圖片檔名無法符合檔案系統限制。")
+        raise ValueError("照片檔名無法符合檔案系統限制。")
     return f"{truncated_stem}{suffix}{extension}"
-
-
-def regular_zip_filename(url: str, position: int) -> str:
-    """一般任務的 ZIP 內檔名規則
-
-    取網址路徑最後一段當檔名；找不到可用的檔名時，改用「位置 + 副檔名」命名。
-    重名時不另外加後綴（照現況）。
-
-    Args:
-        url (str): 圖片網址
-        position (int): 這張圖片在這次選取範圍內、從 1 起算的位置
-
-    Returns:
-        str: ZIP 內的檔名
-    """
-    # 從 URL path 提取原始檔名（去掉 query string，解碼 percent-encoding）
-    url_path = url.split("?")[0]
-    original_name = unquote(url_path.rsplit("/", 1)[-1])
-    if not original_name or "." not in original_name:
-        ext = re.search(r"\.(jpg|jpeg|png|gif)", url, re.IGNORECASE)
-        original_name = f"{position}{ext.group(0) if ext else '.jpg'}"
-    return original_name

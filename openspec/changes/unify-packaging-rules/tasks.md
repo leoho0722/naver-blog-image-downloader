@@ -63,18 +63,18 @@
     - 把任一模板的 `IMAGE_HOSTS` 拿掉 `blogfiles.pstatic.net`，或刪掉 `IMAGE_HOSTS`。
     - 在任一模板的 `AI_IMAGE_HOSTS` 加上 `blogfiles.pstatic.net`。
 
-- [ ] 2.2 [after: 2.1] 升版號並開 PR 1。
+- [x] 2.2 [after: 2.1] 升版號並開 PR 1。
   - 後端：在 `apps/backend` 以 `uv version --bump patch` 從 2.0.5 升到 2.0.6，同時更新 `uv.lock`。
   - Go：`apps/backend-go/VERSION` 從 1.0.3 改成 1.0.4。
   - PR 說明附上 1.1 的結果表。
   - 驗證：`PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests` 通過（含 `tests/test_build_config_versions.py`）；PR 1 的 Backend CI、Backend Go CI 與 Infra CI 都成功。
 
-- [ ] 2.3 [after: 2.2] 擁有者合併 PR 1。
+- [x] 2.3 [after: 2.2] 擁有者合併 PR 1。
   - 驗證：Backend CD 部署 2.0.6 並建立 `backend-v2.0.6` tag 與 Release，Backend Go CD 部署 1.0.4 並建立 `backend-go-v1.0.4` tag 與 Release。Python 程式沒有變更；Go 只擴充核准清單，程式仍讀兩個主機的 `AI_IMAGE_HOSTS`，行為不變，不需要另外跑正式 API。
 
 ## 3. PR 2：統一打包規則（Python）
 
-- [ ] 3.1 [after: 2.3] 依 design 決策「打包前要求任務已完成，拒絕訊息依任務種類決定」，讓「Package action accepts job_id and optional indices」與「Package worker reports why a job cannot be packaged」（由原本的「Regular jobs are packaged without a status check」改名）對一般任務也要求已完成。
+- [x] 3.1 [after: 2.3] 依 design 決策「打包前要求任務已完成，拒絕訊息依任務種類決定」，讓「Package action accepts job_id and optional indices」與「Package worker reports why a job cannot be packaged」（由原本的「Regular jobs are packaged without a status check」改名）對一般任務也要求已完成。
   - `jobs.service.get_packageable` 對一般任務檢查狀態，不是 `completed` 就拋出 `JobNotReadyError`。
   - `JobNotReadyError` 帶 `is_ai`；`packager.service.rejection_message(status, *, is_ai)` 回傳四種訊息；`routes/photos.py` 與 `packager/worker.py` 傳入 `error.is_ai`。
   - 測試：
@@ -83,7 +83,7 @@
     - `test_packaging_flow.py` 原本標註「Accept packaging of a regular job that is still processing」的測試改成斷言 409。
   - 驗證：在 devcontainer 執行 `PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests` 通過。
 
-- [ ] 3.2 [after: 3.1] 依 design 決策「一般任務改用 AI 任務的檔名規則」，讓所有任務的 ZIP 內檔名都由 `packager.filenames.unique_zip_filenames` 產生，備用名稱用相簿位置。
+- [x] 3.2 [after: 3.1] 依 design 決策「一般任務改用 AI 任務的檔名規則」，讓所有任務的 ZIP 內檔名都由 `packager.filenames.unique_zip_filenames` 產生，備用名稱用相簿位置。
   - `unique_ai_zip_filenames` 改名為 `unique_zip_filenames`，`AI_MAX_FILENAME_BYTES` 改名為 `MAX_FILENAME_BYTES`，刪除 `regular_zip_filename`；`fetcher.download_images` 不再依任務種類選擇規則。
   - 測試：
     - 情境「Name regular-job photos in the ZIP」範例表的 4 列（含 `IMG_1234__1.jpg`、`IMG_1234__1_2.jpg`、`photo.jpg`、`photo_4.jpg`）。
@@ -91,7 +91,7 @@
     - 既有 AI 檔名測試改呼叫新名稱。
   - 驗證：unittest 通過；`git grep -n "regular_zip_filename\|unique_ai_zip_filenames\|AI_MAX_FILENAME_BYTES" -- apps/backend` 沒有結果。
 
-- [ ] 3.3 [after: 3.2] 依 design 決策「所有任務都檢查圖片主機與逐跳轉址」與「核准清單加入 blogfiles.pstatic.net」，完成「Python validates downloads for every job」（由原本的「Python validates downloads from AI extraction jobs」改名）的主機與轉址部分。
+- [x] 3.3 [after: 3.2] 依 design 決策「所有任務都檢查圖片主機與逐跳轉址」與「核准清單加入 blogfiles.pstatic.net」，完成「Python validates downloads for every job」（由原本的「Python validates downloads from AI extraction jobs」改名）的主機與轉址部分。
   - Python 改讀 `IMAGE_HOSTS`（`get_image_hosts`）；`_AI_ALLOWED_IMAGE_HOSTS` 改名為 `_ALLOWED_IMAGE_HOSTS`，加入 `blogfiles.pstatic.net`。
   - `download_images` 一律以 `follow_redirects=False` 建立用戶端，每張照片都逐跳檢查，最多 4 次（`IMAGE_MAX_REDIRECTS`）。
   - 打包 worker 對所有任務取得主機清單；錯誤訊息拿掉「AI」字樣。
@@ -105,7 +105,7 @@
     - 既有 AI 下載測試改用 `IMAGE_HOSTS` 與新函式名稱。
   - 驗證：unittest 通過；`git grep -n "AI_IMAGE_HOSTS\|get_ai_image_hosts\|_AI_ALLOWED_IMAGE_HOSTS\|AI_IMAGE_MAX_REDIRECTS" -- apps/backend` 沒有結果。
 
-- [ ] 3.4 [after: 3.3] 依 design 決策「被擋的主機以 JSON 紀錄」，完成「Python validates downloads for every job」的紀錄部分。
+- [x] 3.4 [after: 3.3] 依 design 決策「被擋的主機以 JSON 紀錄」，完成「Python validates downloads for every job」的紀錄部分。
   - `helper.log_event` 一律印出一行 JSON，並收進打包 log。
   - `fetcher` 在網址解析得出、但檢查不通過時拋出 `BlockedImageHostError`（帶 `stage`、`scheme`、`host`）。
   - `download_images` 依 `log_fields` 寫出 `event: "image_host_blocked"` 的紀錄；打包 worker 傳入 `package_id`、`job_id` 與 `parser`（`ai` 或 `regular`）。
@@ -117,7 +117,7 @@
 
 ## 4. PR 2：Go、模板與一致性測試改用新名稱
 
-- [ ] 4.1 [after: 2.3] 依 design 決策「環境變數改名分兩個 PR」的切換步驟，讓 Go 讀 `IMAGE_HOSTS`（三個主機），兩份模板只剩 `IMAGE_HOSTS`。
+- [x] 4.1 [after: 2.3] 依 design 決策「環境變數改名分兩個 PR」的切換步驟，讓 Go 讀 `IMAGE_HOSTS`（三個主機），兩份模板只剩 `IMAGE_HOSTS`。
   - Go：
     - `apps/backend-go/parser.go` 改讀 `IMAGE_HOSTS`。設定錯誤的訊息與註解改用新名稱，錯誤分類 `setupCategoryInvalidImageHosts` 不變。
     - `apps/backend-go/worker.go` 的註解跟著改。
@@ -129,14 +129,14 @@
 
 ## 5. PR 2：文件、版號與整體驗證
 
-- [ ] 5.1 [after: 3.4, 4.1] 文件改成部署 PR 2 之後的實際行為，內容逐處審閱。
+- [x] 5.1 [after: 3.4, 4.1] 文件改成部署 PR 2 之後的實際行為，內容逐處審閱。
   - `apps/backend/CLAUDE.md`：`filenames`、`fetcher` 的說明（核准主機為三個），以及打包流程中「所有任務需已完成」。
   - `apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md`：環境變數名稱與核准主機。
   - `apps/backend-go/README.md`：`IMAGE_HOSTS` 與核准主機。
   - `infra/README.md`：所有提到 `AI_IMAGE_HOSTS` 的段落與「AI 費用的緊急關閉」的步驟。
   - 驗證：`git grep -n "AI_IMAGE_HOSTS" -- . ':!openspec'` 沒有結果；文件裡列出核准主機的地方都是三個主機。
 
-- [ ] 5.2 [after: 5.1] 升版號並完成整體驗證。
+- [x] 5.2 [after: 5.1] 升版號並完成整體驗證。
   - 版號：後端在 `apps/backend` 以 `uv version --bump minor` 從 2.0.6 升到 2.1.0（同時更新 `uv.lock`）；`apps/backend-go/VERSION` 從 1.0.4 改成 1.0.5。
   - 驗證（都在 devcontainer 執行）：
     - unittest 全部通過，含 `tests/test_architecture_boundaries.py` 與 `tests/test_build_config_versions.py`。
@@ -145,19 +145,28 @@
     - design「Implementation Contract」的 `git grep` 驗收沒有結果。
     - 依 design 決策「舊快取的 ZIP 不重建」，`packager/selection.py` 的 `cache_key` 與快取相關測試沒有修改，照常通過。
 
-- [ ] 5.3 [after: 5.2] 開 PR 2。
+- [x] 5.3 [after: 5.2] 開 PR 2。
   - 說明列出使用者會看到的變化，與 PR 1 的關係。
   - 驗證：Backend CI、Backend Go CI 與 Infra CI 都成功。
 
 ## 6. 測試環境演練與正式環境確認
 
-- [ ] 6.1 [after: 5.3] 測試環境演練（需擁有者授權執行 Deploy Test、讀寫測試 bucket 與查詢測試環境的 CloudWatch Logs）：以 Deploy Test 部署 PR 2 的分支，模板取自已含 PR 1 的 `main`。
+- [x] 6.1 [after: 5.3] 測試環境演練（需擁有者授權執行 Deploy Test、讀寫測試 bucket 與查詢測試環境的 CloudWatch Logs）：以 Deploy Test 部署 PR 2 的分支，模板取自已含 PR 1 的 `main`。
   - 一般任務：以真實文章跑一次擷取並打包全部，ZIP 內檔名符合 spec 的規則、`file_count` 等於照片數。
   - `blogfiles.pstatic.net` 的照片：以 `https://blog.naver.com/danharutravel/224192039897`（或 1.1 中其他含這個主機的文章）擷取並打包全部，`file_count` 等於照片數，Logs Insights 查不到這次打包的 `image_host_blocked` 紀錄。
   - 一般任務還在處理中：送出擷取後立刻要求打包，回 409「照片擷取尚未完成，請稍後再試。」。
   - AI 任務：跑一次 AI 解析並打包，兩者都 `completed`，證明 Go 讀得到 `IMAGE_HOSTS`。
   - 被擋主機：在測試 bucket 寫入一份已完成的一般任務，`image_urls` 含一個核准主機的網址與 `https://images.example/a.jpg`。打包後 `completed`、`file_count` 為 1，以 Logs Insights 篩選 `event = "image_host_blocked"` 查到一筆，`host` 為 `images.example`、`stage` 為 `url`。
   - 驗證：以上結果記在 PR 2 說明。
+  - 演練紀錄（2026-12-11，Deploy Test run 48600361129 部署 commit `b2aad3f`，模板取自 `main`）：
+    - 一般任務 `agrippa0603/224502345639`：4 張，打包 `completed`、`file_count` 4，ZIP 檔名與 `unique_zip_filenames` 算出的相同。
+    - `blogfiles.pstatic.net`：`danharutravel/224192039897` 共 14 張（`postfiles` 11、`blogfiles` 3），打包 `completed`、`file_count` 14，檔名相符；這次打包沒有 `image_host_blocked` 紀錄。
+    - 處理中要求打包：同一篇文章送出擷取後立刻要求打包，回 409「照片擷取尚未完成，請稍後再試。」。
+    - AI 任務：解析同一篇文章 `completed`，選出 14 張（含 `blogfiles` 3 張），打包 `completed`、`file_count` 14。
+    - 被擋主機（做法改變）：兩個身分都沒有測試 bucket 的寫入權限（`naver-test-deployer` 只有 `head-bucket`，`naver-prod-deployer` 的 `s3:PutObject` 被拒），無法寫入假任務。改用 1.1 中含外部網站圖片的真實文章 `basketchild/224446782792`（26 張，其中 1 張是 `www.revu.net`）：打包 `completed`、`file_count` 25，檔名相符；函式日誌有一行 `{"event": "image_host_blocked", "package_id": …, "job_id": …, "parser": "regular", "stage": "url", "scheme": "https", "host": "www.revu.net"}`，不含網址路徑與查詢字串。
+    - 日誌查詢方式：`naver-prod-deployer` 沒有測試日誌群組的 `logs:StartQuery`（Logs Insights），改用 `aws logs filter-log-events --filter-pattern '"image_host_blocked"'` 查詢。過去 90 分鐘只有外部圖片文章的打包留下這筆紀錄。
+    - `naver-prod-deployer` 經擁有者授權，由 `naver-root` 暫時啟用：2026-12-11 01:21:35 啟用，01:22:44 停用（台北時間）。
+    - 演練中發現的既有問題（不在這個 change 的範圍）：同一個執行環境跑過 3 次擷取後，打包開始失敗，錯誤為 `[Errno 28] No space left on device`。擷取時 Chromium 以 `--disable-dev-shm-usage` 等設定把檔案寫在 `/tmp`，記憶體用量隨每次擷取遞增（1137 → 1192 → 1436 MB），推測殘留檔案佔滿 512 MB 的暫存空間。這個環境之後的打包都失敗，約 13 分鐘後換到新的執行環境才恢復。正式環境的設定相同，建議另開 issue 追蹤。
 
 - [ ] 6.2 [after: 6.1] 擁有者合併 PR 2 後，完成正式環境確認。
   - CD：Backend CD 部署 2.1.0 並建立 `backend-v2.1.0` tag 與 Release；Backend Go CD 部署 1.0.5 並建立 `backend-go-v1.0.5` tag 與 Release。
