@@ -4,6 +4,10 @@ import json
 import os
 import time
 
+# 收集紀錄的清單（log list）：debug_print、log_entry、log_event 都會把紀錄加進這裡。
+# 每次 Lambda 呼叫開始時，由入口（app.lambda_handler、packager_app.lambda_handler）清空；
+# 背景 worker 開始時也會清空，所以清單只會有目前這一次呼叫的紀錄。
+# 新增 Lambda 入口時，也要在入口的開頭呼叫 clear_logs() 清空。
 _logs: list[dict] = []
 
 
@@ -75,7 +79,10 @@ def get_logs() -> list[dict]:
 
 
 def clear_logs():
-    """清空收集的 log list，通常在新任務開始前呼叫"""
+    """清空收集的 log list
+
+    每次 Lambda 呼叫開始時由入口呼叫，背景 worker 開始時也會呼叫
+    """
     _logs.clear()
 
 

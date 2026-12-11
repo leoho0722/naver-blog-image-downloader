@@ -212,7 +212,7 @@ wheels = [
 
 [[package]]
 name = "naver-blog-image-downloader-lambda"
-version = "2.1.4"
+version = "2.1.5"
 source = { virtual = "." }
 dependencies = [
     { name = "awslambdaric" },
