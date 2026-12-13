@@ -12,19 +12,21 @@ import (
 	"github.com/leoho0722/naver-blog-image-downloader/infra/contract"
 )
 
-// Backend CD 由兩個檔案組成，這個檔案的測試依下面的分工檢查：
+// Backend CD 由三個檔案組成，這個檔案的測試依下面的分工檢查呼叫端 backend-cd.yml，以及三個 CD 共用的載入與比對輔助函式：
 //   - backend-cd.yml 是呼叫端：只有觸發條件 (workflow_run)、workflow 層級的權限與 concurrency、一個帶來源條件的呼叫 job，
 //     以及傳入 Python 元件的輸入與 secret。
-//   - deploy-component.yml 是被呼叫的 reusable workflow：build、deploy、release 三個 job 與它們的全部步驟都在這裡，
-//     Backend Go CD 與 Platform CD (沒有映像) 也呼叫它，所以和元件有關的值 (版號檔、tag 前綴、stack 清單等) 一律由輸入傳入。
+//   - deploy-component.yml 是被呼叫的 reusable workflow：build、deploy 兩個 job 與它們的全部步驟、輸入、secret 與權限都在這裡，
+//     release job 只剩呼叫 release-component.yml。Backend Go CD 與 Platform CD (沒有映像) 也呼叫它，
+//     所以和元件有關的值 (版號檔、tag 前綴、stack 清單等) 一律由輸入傳入。它的測試在 deploy_component_test.go。
+//   - release-component.yml 是 deploy-component.yml 巢狀呼叫的發版流程 (release job 的步驟都在這裡)，它的測試在 release_component_test.go。
 //
-// 抽出之前 backend-cd.yml 的每一項保護，現在分別由這兩個檔案的測試守住：
+// 抽出之前 backend-cd.yml 的每一項保護，現在分別由這幾個檔案的測試守住：
 // 步驟與 job 的測試檢查 reusable workflow，觸發、來源條件、concurrency、權限與傳入的值的測試檢查呼叫端。
 
 const (
 	// backendCDFile 是 Backend CD 呼叫端 workflow 的檔名。
 	backendCDFile = "backend-cd.yml"
-	// backendDeployWorkflowFile 是被呼叫的 reusable workflow 的檔名，build、deploy、release 三個 job 都在這裡。
+	// backendDeployWorkflowFile 是被呼叫的 reusable workflow 的檔名，build、deploy、release 三個 job 都在這裡 (release 只是呼叫 release-component.yml)。
 	backendDeployWorkflowFile = "deploy-component.yml"
 	// backendCDCallJob 是呼叫端 workflow 唯一的 job 名稱，這個 job 以 uses 呼叫 reusable workflow。
 	backendCDCallJob = "backend"
@@ -68,8 +70,6 @@ const (
 	backendReportStepName = "Report skipped release"
 	// backendWarnStepName 是 build job 裡「略過時，main 宣告的版號還沒有 tag 就輸出 warning」的步驟名稱。
 	backendWarnStepName = "Warn if main's version is unreleased"
-	// backendReleaseTitle 是 release job 建立 Release 的標題：元件名稱加上版號，元件名稱由呼叫端傳入。
-	backendReleaseTitle = "${{ inputs.component_name }} v${{ needs.deploy.outputs.version }}"
 	// backendVerifyContentStepName 是 build job 裡「要部署時，部署內容必須等於 origin/main」的步驟名稱，緊接在版號步驟 (Extract version and check release tag) 之後。
 	backendVerifyContentStepName = "Verify deployed content matches main"
 	// backendVerifyContentAgainStepName 是 deploy job 裡取得 AWS 憑證之前再比對一次部署內容的步驟名稱，緊接在 Verify version is still declared on main 之後。
@@ -184,13 +184,19 @@ var backendDeployContentPaths = slices.Concat([]string{
 	"infra/params/prod-photo-resources.json",
 }, backendImageSourcePaths)
 
-// loadBackendCD 載入 reusable workflow (build、deploy、release 三個 job 都在這裡)，並解析三個 job 的步驟 (回傳的 map 以 job 名稱為鍵)。
+// loadBackendCD 載入 reusable workflow (build、deploy、release 三個 job 都在這裡)，並解析有自己步驟的 job 的步驟 (回傳的 map 以 job 名稱為鍵)。
+// 以 uses 呼叫別的 reusable workflow 的 job (release 呼叫 release-component.yml) 沒有 steps，不解析：回傳的 map 沒有它的鍵，
+// 取它的步驟會得到空的清單；release 的步驟在 release-component.yml，由 loadReleaseComponent 載入 (見 release_component_test.go)。
 func loadBackendCD(t *testing.T) (*contract.Workflow, map[string][]stepView) {
 	t.Helper()
 	workflow := loadWorkflowFile(t, backendDeployWorkflowFile)
 	steps := make(map[string][]stepView, len(backendCDJobs))
 	for _, name := range backendCDJobs {
-		steps[name] = jobSteps(t, mustJob(t, workflow, name), name)
+		job := mustJob(t, workflow, name)
+		if _, callsReusable := contract.Lookup(job, "uses"); callsReusable {
+			continue
+		}
+		steps[name] = jobSteps(t, job, name)
 	}
 	return workflow, steps
 }
@@ -637,6 +643,9 @@ func TestBackendCDGroupProblems(t *testing.T) {
 // TestBackendCDOnlyRunsForMainPushes 確認呼叫端的 job 與 reusable workflow 的每個 job 都帶四個來源條件
 // (CI 成功、push 觸發、來自本 repo、分支是 main)，並且 reusable workflow 的每個 job 在 checkout 觸發的 commit 後，先確認它位於 origin/main。
 // release 以外的 job 還必須不保存 checkout 的憑證 (release 要用憑證把 tag 推回 GitHub)。
+// release 在 deploy-component.yml 只是呼叫 release-component.yml 的 job (只檢查來源條件)，
+// checkout 與確認 main 的步驟在 release-component.yml 的 release job，由最後一個子測試檢查
+// (它的第一個步驟是 Validate release inputs，所以從第二個步驟開始比對)。
 func TestBackendCDOnlyRunsForMainPushes(t *testing.T) {
 	caller := loadBackendCaller(t)
 	t.Run("呼叫端", func(t *testing.T) {
@@ -647,9 +656,20 @@ func TestBackendCDOnlyRunsForMainPushes(t *testing.T) {
 	for _, jobName := range backendCDJobs {
 		t.Run(jobName, func(t *testing.T) {
 			requireMainPushConditions(t, workflow, jobName)
-			requireMainCommitVerified(t, jobName, steps[jobName], jobName != "release")
+			if jobName == "release" {
+				return
+			}
+			requireMainCommitVerified(t, jobName, steps[jobName], true)
 		})
 	}
+	t.Run(releaseComponentFile, func(t *testing.T) {
+		releaseWorkflow, releaseSteps := loadReleaseComponent(t)
+		requireMainPushConditions(t, releaseWorkflow, releaseComponentJob)
+		if len(releaseSteps) < 1 {
+			t.Fatalf("%s 的 job %s 沒有任何步驟", releaseComponentFile, releaseComponentJob)
+		}
+		requireMainCommitVerified(t, releaseComponentJob, releaseSteps[1:], false)
+	})
 }
 
 // spectra-scenario: infrastructure-environments / Build images without deployment credentials

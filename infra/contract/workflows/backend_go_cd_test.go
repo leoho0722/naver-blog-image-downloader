@@ -15,7 +15,8 @@ import (
 // Backend Go CD 和 Backend CD 一樣由兩個檔案組成，這個檔案的測試依下面的分工檢查：
 //   - backend-go-cd.yml 是呼叫端：只有觸發條件 (workflow_run，接在 Backend Go CI 之後)、workflow 層級的權限與 concurrency、
 //     一個帶來源條件的呼叫 job，以及傳入 Go 元件的輸入與 secret。
-//   - deploy-component.yml 是被呼叫的 reusable workflow，步驟與 job 的保護由 backend_cd_test.go 檢查；
+//   - deploy-component.yml 是被呼叫的 reusable workflow，build 與 deploy 的步驟、輸入、secret 與權限的保護由 deploy_component_test.go 檢查；
+//     它的 release job 只剩呼叫 release-component.yml，發版的步驟與接線由 release_component_test.go 檢查；
 //     這個檔案只檢查 Go 這一邊傳進去的值、Go 才有的設定 (版號已發布時略過)，以及 Go 與 Python 兩條發版線互不牽動。
 //
 // 規格 backend-ai-photo-parser 的需求「Go releases deploy production through their own workflow」，
@@ -907,7 +908,7 @@ func TestBackendGoCDOnlyUpdatesAiParserStack(t *testing.T) {
 // TestBackendGoCDReleasesOnlyAfterStackUpdate 確認 prod-ai-parser 更新失敗時 (CloudFormation 回滾)，Backend Go CD 失敗而且不建立 tag 與 Release：
 // 呼叫端只有呼叫 reusable workflow 的一個 job (沒有另一個 job 可以建立 tag 或 Release)，job 沒有 continue-on-error；
 // reusable workflow 的 release job 只依賴 deploy，更新 stack 的步驟以 set -euo pipefail 開頭、帶 --role-arn (正式執行角色)，
-// 沒有 continue-on-error 或 || true，建立 tag 與 Release 是 release job 的最後一個步驟
+// 沒有 continue-on-error 或 || true，建立 tag 與 Release 是 release-component.yml 的 release job 的最後一個步驟
 // (各步驟的細節由 TestBackendCDReleasesOnlyAfterDeploy 與 TestBackendCDUpdatesProductionStacksInOrder 檢查)。
 // on_tag_exists 是 skip 只影響「tag 已存在」的情況，不會讓 deploy 失敗被略過。
 func TestBackendGoCDReleasesOnlyAfterStackUpdate(t *testing.T) {
@@ -942,15 +943,15 @@ func TestBackendGoCDReleasesOnlyAfterStackUpdate(t *testing.T) {
 		t.Errorf("aws cloudformation deploy 必須以 --role-arn \"$EXECUTION_ROLE_ARN\" 經正式執行角色更新，實際是 %q", redactAll(roles))
 	}
 
-	releaseSteps := steps["release"]
+	_, releaseSteps := loadReleaseComponent(t)
 	create, ok := findStep(releaseSteps, func(step stepView) bool {
 		return step.Uses == "./.github/actions/create-release"
 	})
 	if !ok || create.Index != len(releaseSteps)-1 {
-		t.Errorf("建立 tag 與 Release 必須是 release job 的最後一個步驟")
+		t.Errorf("建立 tag 與 Release 必須是 release job (%s) 的最後一個步驟", releaseComponentFile)
 	}
-	if create.With["title"] != backendReleaseTitle {
-		t.Errorf("Release 標題必須是 %s (元件名稱取自呼叫端傳入的 %q)，實際是 %q", backendReleaseTitle, backendGoComponentName, create.With["title"])
+	if create.With["title"] != releaseComponentTitleExpression {
+		t.Errorf("Release 標題必須是 %s (元件名稱取自呼叫端傳入的 %q)，實際是 %q", releaseComponentTitleExpression, backendGoComponentName, create.With["title"])
 	}
 	if got := backendGoCallerInputs(t)["component_name"]; got != backendGoComponentName {
 		t.Errorf("呼叫端傳入的 component_name 必須是 %q (Release 標題是 Backend Go v<版號>)，實際是 %q", backendGoComponentName, got)

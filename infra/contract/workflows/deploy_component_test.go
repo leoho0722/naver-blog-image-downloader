@@ -12,7 +12,9 @@ import (
 )
 
 // 這個檔案的測試檢查 .github/workflows/deploy-component.yml 的內容，也就是共用的部署 workflow。
-// build、deploy、release 三個 job 與它們的步驟、輸入、secret 與權限都在這裡，Backend CD、Backend Go CD 與 Platform CD 都會呼叫它。
+// build、deploy、release 三個 job 與它們的輸入、secret 與權限都在這裡，Backend CD、Backend Go CD 與 Platform CD 都會呼叫它。
+// release job 只剩呼叫 release-component.yml (巢狀的 reusable workflow)，發版的步驟都在那個檔案：
+// 呼叫的接線、release 的步驟與比對腳本的測試放在 release_component_test.go，這裡的測試只檢查 build 與 deploy 的步驟。
 // 呼叫端 backend-cd.yml 的測試仍留在 backend_cd_test.go。
 
 const (
@@ -30,9 +32,9 @@ const (
 	backendDigestOutput = "${{ steps.push_image.outputs.digest }}"
 	// backendVersionOutput 是 deploy job 取得這次要部署的版號的運算式，版號由 build job 輸出。
 	backendVersionOutput = "${{ needs.build.outputs.version }}"
-	// backendGenerateNotesStepName 是 release job 裡產生 Release Notes 的步驟名稱，新的比對步驟排在它之後 (它可能要數分鐘，放在它之後才能把殘留的時間窗縮到最短)。
+	// backendGenerateNotesStepName 是 release-component.yml 的 release job 裡產生 Release Notes 的步驟名稱，新的比對步驟排在它之後 (它可能要數分鐘，放在它之後才能把殘留的時間窗縮到最短)。
 	backendGenerateNotesStepName = "Generate release notes"
-	// backendCreateReleaseStepName 是 release job 裡建立 tag 與 Release 的步驟名稱，新的比對步驟緊接在它的前一步。
+	// backendCreateReleaseStepName 是 release-component.yml 的 release job 裡建立 tag 與 Release 的步驟名稱，新的比對步驟緊接在它的前一步。
 	backendCreateReleaseStepName = "Create release"
 	// backendContentCheckCondition 是 build job 裡比對部署內容的步驟的 if：版號步驟輸出 skip 是 false (要部署) 時才執行。
 	backendContentCheckCondition = "steps.version.outputs.skip == 'false'"
@@ -44,19 +46,19 @@ const (
 	backendBuildContentPathsExpression = "${{ steps.inputs.outputs.deploy_content_paths }}"
 	// backendDeployContentPathsExpression 是 deploy job 的步驟取得部署內容的運算式：取自 build job 的輸出。
 	backendDeployContentPathsExpression = "${{ needs.build.outputs.deploy_content_paths }}"
-	// backendReleaseContentPathsExpression 是 release job 的步驟取得部署內容的運算式：取自 deploy job 的輸出 (deploy job 再轉交 build job 的輸出，release 仍只依賴 deploy)。
+	// backendReleaseContentPathsExpression 是 deploy-component.yml 的 release job 傳給 release-component.yml 的輸入 deploy_content_paths 的運算式：取自 deploy job 的輸出 (deploy job 再轉交 build job 的輸出，release 仍只依賴 deploy)。
 	backendReleaseContentPathsExpression = "${{ needs.deploy.outputs.deploy_content_paths }}"
-	// backendReleaseVersionExpression 是 release job 的比對步驟取得這次部署的版號的運算式：取自 deploy job 的輸出 version。
+	// backendReleaseVersionExpression 是 deploy-component.yml 的 release job 傳給 release-component.yml 的輸入 version (這次部署的版號) 的運算式：取自 deploy job 的輸出 version。
 	backendReleaseVersionExpression = "${{ needs.deploy.outputs.version }}"
-	// backendVersionFileExpression 是步驟取得版號檔路徑的運算式：取自呼叫端傳入的輸入 version_file。
+	// backendVersionFileExpression 是步驟取得版號檔路徑的運算式：取自輸入 version_file。deploy-component.yml 的 release job 傳給 release-component.yml 時，release-component.yml 的步驟讀取時，都是同名的運算式。
 	backendVersionFileExpression = "${{ inputs.version_file }}"
-	// backendVersionFormatExpression 是步驟取得版號檔讀取方式的運算式：取自呼叫端傳入的輸入 version_format。
+	// backendVersionFormatExpression 是步驟取得版號檔讀取方式的運算式：取自輸入 version_format。deploy-component.yml 的 release job 傳給 release-component.yml 時，release-component.yml 的步驟讀取時，都是同名的運算式。
 	backendVersionFormatExpression = "${{ inputs.version_format }}"
 	// backendRunAttemptOutput 是 deploy job 的輸出名稱：deploy job 部署時是第幾次執行，release 的比對步驟拿它和自己的執行次數比，才分得出同一次執行或只重跑 release。
 	backendRunAttemptOutput = "run_attempt"
 	// backendRunAttemptExpression 是執行次數的運算式：deploy job 的輸出 run_attempt 取自它，release 的比對步驟自己的 RUN_ATTEMPT 也取自它。
 	backendRunAttemptExpression = "${{ github.run_attempt }}"
-	// backendDeployRunAttemptExpression 是 release 的比對步驟取得 deploy job 執行次數的運算式：取自 deploy job 的輸出 run_attempt。
+	// backendDeployRunAttemptExpression 是 deploy-component.yml 的 release job 傳給 release-component.yml 的輸入 deploy_run_attempt (deploy job 部署時的執行次數) 的運算式：取自 deploy job 的輸出 run_attempt。
 	backendDeployRunAttemptExpression = "${{ needs.deploy.outputs.run_attempt }}"
 	// backendTagExpression 是略過時的提醒步驟取得已發布 tag 的運算式：取自版號步驟的輸出。
 	backendTagExpression = "${{ steps.version.outputs.tag }}"
@@ -839,7 +841,7 @@ func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
 	})
 }
 
-// TestBackendCDDeploySedReadsPyprojectVersion 確認四份 read_version (build 的版號步驟、略過時輸出 warning 的步驟、deploy 的比對步驟、release 的比對步驟) 共用的 sed，
+// TestBackendCDDeploySedReadsPyprojectVersion 確認四份 read_version (build 的版號步驟、略過時輸出 warning 的步驟、deploy 的比對步驟，以及 release-component.yml 的 release 比對步驟) 共用的 sed，
 // 讀得到 apps/backend/pyproject.toml 的版號。
 // 四份都以 sed 只比對 [project] 區段裡 version = "X.Y.Z" (雙引號) 的那一行，不執行任何語言環境 (deploy job 持有 AWS 憑證，不能執行語言環境)；
 // 版號如果改成單引號，或在 [project] 裡寫成別的格式，四份都讀不到版號：build job 在建置映像之前就會失敗，不會等到 deploy 才失敗，這個測試先在 CI 擋下來。
@@ -848,7 +850,7 @@ func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
 // 再把樣式從 sed 的基本正規表示式轉成 Go 的正規表示式 (deploySedToRegexp)，對呼叫端傳入的版號檔逐行模擬 sed 的範圍與替換 (deploySedVersions)。
 // 要求 [project] 範圍內剛好有一行符合 (沒有或多於一行，都讀不到合法的版號)，而且取出的版號是 X.Y.Z 三段版號。
 func TestBackendCDDeploySedReadsPyprojectVersion(t *testing.T) {
-	_, steps := loadBackendCD(t)
+	_, steps := loadDeployComponentSteps(t)
 
 	// script 是四份 read_version 共用的 sed 指令稿 (含 ^\[project\] 的那個 token)；四個步驟的指令稿必須相同，以第一份來模擬
 	script := ""
@@ -897,17 +899,19 @@ type versionReaderStep struct {
 	step stepView
 }
 
-// versionReaderSteps 回傳 reusable workflow 裡各自定義一份 read_version 的四個步驟，順序固定：
-// build job 的版號步驟 (Extract version and check release tag)、build job 略過時輸出 warning 的步驟 (Warn if main's version is unreleased)、
-// deploy job 的比對步驟 (Verify version is still declared on main)、release job 建立 tag 前的比對步驟 (Verify deployed content still matches main before release)。
-// GitHub Actions 的步驟之間不能共用 shell 函式，所以四個步驟各留一份，四份必須逐字相同 (見 TestDeployComponentWorkflowReadVersionIsIdentical)。
+// versionReaderSteps 回傳各自定義一份 read_version 的四個步驟，順序固定：
+// deploy-component.yml 的 build job 的版號步驟 (Extract version and check release tag)、build job 略過時輸出 warning 的步驟 (Warn if main's version is unreleased)、
+// deploy job 的比對步驟 (Verify version is still declared on main)，以及 release-component.yml 的 release job 建立 tag 前的比對步驟 (Verify deployed content still matches main before release)。
+// 前三個取自傳入的 steps (deploy-component.yml 的 build 與 deploy 兩個 job 的步驟)，第四個另外從 release-component.yml 載入，所以四份分在兩個檔案。
+// GitHub Actions 的步驟之間不能共用 shell 函式 (跨檔案的 reusable workflow 更不行)，所以四個步驟各留一份，四份必須逐字相同 (見 TestDeployComponentWorkflowReadVersionIsIdentical)。
 func versionReaderSteps(t *testing.T, steps map[string][]stepView) []versionReaderStep {
 	t.Helper()
+	_, releaseSteps := loadReleaseComponent(t)
 	return []versionReaderStep{
 		{"build job 的版號步驟", mustStepByID(t, steps["build"], "build", "version")},
 		{"build job 的 " + backendWarnStepName + " 步驟", mustStepByName(t, steps["build"], "build", backendWarnStepName)},
 		{"deploy job 的比對步驟", mainVersionGuard(t, "deploy", steps["deploy"])},
-		{"release job 的 " + backendVerifyContentBeforeReleaseStepName + " 步驟", mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)},
+		{releaseComponentFile + " 的 " + backendVerifyContentBeforeReleaseStepName + " 步驟", mustStepByName(t, releaseSteps, releaseComponentJob, backendVerifyContentBeforeReleaseStepName)},
 	}
 }
 
@@ -923,9 +927,9 @@ func pyprojectSedScript(run string) string {
 	return ""
 }
 
-// TestDeployComponentWorkflowReadVersionIsIdentical 確認四份 read_version 逐字相同：
-// build 的版號步驟 (Extract version and check release tag)、略過時輸出 warning 的步驟、deploy 的比對步驟 (Verify version is still declared on main)、
-// release 建立 tag 前的比對步驟 (Verify deployed content still matches main before release) 各定義一份。
+// TestDeployComponentWorkflowReadVersionIsIdentical 確認四份 read_version 逐字相同 (跨檔案比對)：
+// deploy-component.yml 的 build 的版號步驟 (Extract version and check release tag)、略過時輸出 warning 的步驟、deploy 的比對步驟 (Verify version is still declared on main)，
+// 以及 release-component.yml 的 release 建立 tag 前的比對步驟 (Verify deployed content still matches main before release) 各定義一份。
 // GitHub Actions 的步驟之間不能共用 shell 函式 (抽成腳本檔或本機 action 會從被部署的 commit 讀程式；放進環境變數再 eval，
 // actionlint、shellcheck 與這裡的測試都看不到函式內容)，所以保留四份，由這個測試綁住：
 // 從 read_version() { 到結尾的 }，連裡面的註解都逐字相同；
@@ -933,7 +937,7 @@ func pyprojectSedScript(run string) string {
 // 四個步驟的 VERSION_FORMAT 都取自呼叫端的輸入 (函式依它決定怎麼讀)。
 // sed 的樣式讀不讀得到實際的 pyproject 版號，由 TestBackendCDDeploySedReadsPyprojectVersion 檢查。
 func TestDeployComponentWorkflowReadVersionIsIdentical(t *testing.T) {
-	_, steps := loadBackendCD(t)
+	_, steps := loadDeployComponentSteps(t)
 
 	// want 是第一份找到的定義全文，後面的定義都和它比對；haveWant 表示已經有了可以比對的定義
 	want, haveWant := "", false
@@ -1199,143 +1203,6 @@ func TestBackendCDUpdatesProductionStacksInOrder(t *testing.T) {
 	}
 	if !slices.Equal(stacks, backendProductionStacks) {
 		t.Errorf("呼叫端只能更新 %v，實際傳入的是 %v", backendProductionStacks, stacks)
-	}
-}
-
-// spectra-scenario: delivery-pipelines / Release a new backend version
-// spectra-scenario: delivery-pipelines / Do not release after a failed stack update
-// TestBackendCDReleasesOnlyAfterDeploy 確認 release job 只在 deploy 成功後才執行，
-// 而且 tag 與 Release 只由 release job 在已部署的 commit 上建立 (沿用本地 action 並傳對輸入，標題是「<呼叫端傳入的元件名稱> v<版號>」)：
-// deploy 的任何步驟失敗都會讓 workflow 失敗 (沒有 continue-on-error 或 || true)，所以不會建立 tag 與 Release。
-func TestBackendCDReleasesOnlyAfterDeploy(t *testing.T) {
-	workflow, steps := loadBackendCD(t)
-
-	if needs := jobNeeds(t, mustJob(t, workflow, "release"), "release"); !slices.Equal(needs, []string{"deploy"}) {
-		t.Errorf("release job 必須只依賴 deploy，實際是 %q", needs)
-	}
-	for _, jobName := range backendCDJobs {
-		if value, has := textAt(mustJob(t, workflow, jobName), "continue-on-error"); has {
-			t.Errorf("job %s 設了 continue-on-error (%s)：失敗必須讓 workflow 失敗", jobName, value)
-		}
-		for _, step := range steps[jobName] {
-			if step.ContinueOnError != "" {
-				t.Errorf("job %s 的步驟 %q 設了 continue-on-error (%s)：失敗必須讓 workflow 失敗", jobName, step.Name, step.ContinueOnError)
-			}
-		}
-	}
-	for _, step := range steps["deploy"] {
-		if commandIndex(step.Run, "true") >= 0 || commandIndex(step.Run, ":") >= 0 {
-			t.Errorf("deploy job 的步驟 %q 以 || true 之類的寫法吞掉失敗：部署失敗時不能繼續發版", step.Name)
-		}
-	}
-	for _, jobName := range []string{"build", "deploy"} {
-		for _, step := range steps[jobName] {
-			if strings.HasPrefix(step.Uses, "./.github/actions/create-release") {
-				t.Errorf("job %s 呼叫了 create-release：tag 與 Release 只能由 release job 建立", jobName)
-			}
-			if len(findCommands(step.Run, "git", "tag")) > 0 || len(findCommands(step.Run, "git", "push")) > 0 || len(findCommands(step.Run, "gh")) > 0 {
-				t.Errorf("job %s 的步驟 %q 建立 tag 或 Release：只能由 release job 在部署成功後建立", jobName, step.Name)
-			}
-		}
-	}
-
-	if outputVersion, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", "version"); outputVersion != "${{ needs.build.outputs.version }}" {
-		t.Errorf("deploy job 必須把 build 的版號輸出轉給 release，實際是 %q", outputVersion)
-	}
-	if outputTag, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", "tag"); outputTag != "${{ needs.build.outputs.tag }}" {
-		t.Errorf("deploy job 必須把 build 的 tag 名稱輸出轉給 release，實際是 %q", outputTag)
-	}
-
-	releaseSteps := steps["release"]
-	notes, ok := findStep(releaseSteps, func(step stepView) bool {
-		return step.Uses == "./.github/actions/generate-release-notes"
-	})
-	if !ok {
-		t.Fatalf("release job 必須沿用本地 action generate-release-notes 產生 Release Notes")
-	}
-	create, ok := findStep(releaseSteps, func(step stepView) bool {
-		return step.Uses == "./.github/actions/create-release"
-	})
-	if !ok {
-		t.Fatalf("release job 必須沿用本地 action create-release 建立 tag 與 Release")
-	}
-	if notes.Index >= create.Index || create.Index != len(releaseSteps)-1 {
-		t.Errorf("release job 必須先產生 Release Notes，建立 tag 與 Release 是最後一個步驟")
-	}
-	for _, step := range []stepView{notes, create} {
-		requireActionInputs(t, step)
-		if step.With["tag"] != "${{ needs.deploy.outputs.tag }}" {
-			t.Errorf("步驟 %q 的 tag 必須取自 deploy job 的輸出，實際是 %q", step.Name, step.With["tag"])
-		}
-	}
-	if create.With["title"] != backendReleaseTitle {
-		t.Errorf("Release 標題必須是 %s (元件名稱取自呼叫端的輸入，版號取自 deploy job 的輸出)，實際是 %q", backendReleaseTitle, create.With["title"])
-	}
-	if got := backendCallerInputs(t)["component_name"]; got != "Backend" {
-		t.Errorf("呼叫端傳入的 component_name 必須是 Backend (Release 標題是 Backend v<版號>)，實際是 %q", got)
-	}
-}
-
-// spectra-scenario: delivery-pipelines / Release a new backend version
-// TestBackendCDReleaseNotesCoverDeployedPaths 確認 Release Notes 的 commit 範圍涵蓋這次部署會帶動的所有路徑：
-// reusable workflow 以 git log 把呼叫端傳入的路徑 (release_notes_paths，逐行放進陣列) 當範圍，上一個 tag 只在呼叫端傳入的 tag 前綴之中找；
-// 呼叫端傳入後端程式、photo-resources 模板與它的兩個參數檔 (正式與測試)，這些路徑都真的存在，而且不含 AI 解析器模板；API Gateway 的檢查見 TestBackendCDLeavesAPIGatewayToPlatformCD。
-func TestBackendCDReleaseNotesCoverDeployedPaths(t *testing.T) {
-	_, steps := loadBackendCD(t)
-	step, ok := findStep(steps["release"], func(candidate stepView) bool {
-		return len(findCommands(candidate.Run, "git", "log")) > 0
-	})
-	if !ok {
-		t.Fatalf("release job 必須以 git log 收集上一個 tag 之後的 commit")
-	}
-	logs := findCommands(step.Run, "git", "log")
-	if len(logs) != 1 {
-		t.Fatalf("收集 commit 的步驟必須剛好有一個 git log，實際有 %d 個", len(logs))
-	}
-	separator := slices.Index(logs[0], "--")
-	if separator < 0 {
-		t.Fatalf("git log 必須以 -- 限定路徑，實際的指令是 %q", logs[0])
-	}
-	logPaths := logs[0][separator+1:]
-	if redirect := slices.Index(logPaths, ">"); redirect >= 0 {
-		logPaths = logPaths[:redirect]
-	}
-	if !slices.Equal(logPaths, []string{"${PATHS[@]}"}) {
-		t.Errorf("git log 的路徑必須是 \"${PATHS[@]}\" (呼叫端傳入的路徑)，實際是 %q", logPaths)
-	}
-	if step.Env["RELEASE_NOTES_PATHS"] != "${{ inputs.release_notes_paths }}" {
-		t.Errorf("收集 commit 的步驟必須以 env 傳入 RELEASE_NOTES_PATHS=${{ inputs.release_notes_paths }}，實際是 %q", step.Env["RELEASE_NOTES_PATHS"])
-	}
-	if step.Env["TAG_PREFIX"] != "${{ inputs.tag_prefix }}" {
-		t.Errorf("收集 commit 的步驟必須以 env 傳入 TAG_PREFIX=${{ inputs.tag_prefix }}，實際是 %q", step.Env["TAG_PREFIX"])
-	}
-	if len(findCommands(step.Run, "git", "tag", "--list", "${TAG_PREFIX}*")) != 1 {
-		t.Errorf("找上一個 tag 必須以 git tag --list \"${TAG_PREFIX}*\" 只在同一個元件的 tag 之中找")
-	}
-	// release 在 macOS runner 執行，內建的 bash 是 3.2 版：不能使用 mapfile 與關聯陣列
-	if commandIndex(step.Run, "mapfile") >= 0 || commandIndex(step.Run, "readarray") >= 0 || strings.Contains(step.Run, "declare -A") {
-		t.Errorf("release job 在 macOS runner 執行，內建的 bash 是 3.2 版，收集 commit 的步驟不能使用 mapfile、readarray 與關聯陣列")
-	}
-
-	paths := inputLines(backendCallerInputs(t)["release_notes_paths"])
-	want := append([]string{"apps/backend"}, backendSharedTemplates...)
-	want = append(want, backendSharedParameterFiles...)
-	for _, path := range want {
-		if !slices.Contains(paths, path) {
-			t.Errorf("Release Notes 的路徑缺少 %s，實際傳入的路徑是 %q", path, paths)
-		}
-	}
-	for _, path := range paths {
-		if strings.Contains(path, "ai-parser") {
-			t.Errorf("Release Notes 的路徑不能含 AI 解析器的檔案 (%s)：它不屬於後端 Python 版本", path)
-		}
-		fullPath, err := contract.RepoPath(path)
-		if err != nil {
-			t.Fatalf("找不到 repo 根目錄：%v", err)
-		}
-		if _, err := os.Stat(fullPath); err != nil {
-			t.Errorf("Release Notes 的路徑 %s 不存在：%v", path, err)
-		}
 	}
 }
 
@@ -1791,7 +1658,13 @@ func TestDeployComponentWorkflowImageStepsNeedImage(t *testing.T) {
 		if expression, _ := textAt(job, "if"); strings.Contains(expression, "ecr_repository") {
 			t.Errorf("job %s 的 if 不能依映像判斷 (%q)：沒有映像時它仍要執行", jobName, expression)
 		}
-		if name, _ := textAt(job, "name"); name != backendJobNames[jobName] {
+		name, hasName := textAt(job, "name")
+		// release job 只剩呼叫 release-component.yml：呼叫的 job 可以不寫 name (Actions 畫面顯示 job 的 id)；
+		// 有寫就必須維持原本的名稱。被呼叫的 workflow 裡的 job 名稱由 TestReleaseComponentWorkflowJobSettings 檢查。
+		if jobName == releaseComponentJob && !hasName {
+			continue
+		}
+		if name != backendJobNames[jobName] {
 			t.Errorf("job %s 的名稱必須是 %q (名稱不隨有沒有映像而改變)，實際是 %q", jobName, backendJobNames[jobName], name)
 		}
 	}
@@ -1984,94 +1857,5 @@ func TestDeployComponentWorkflowContentWarningNeverFails(t *testing.T) {
 	diffs := findCommands(warn.Run, "git", "diff", "--quiet")
 	if len(diffs) != 1 || len(diffs[0]) <= len(wantDiff) || !slices.Equal(diffs[0][:len(wantDiff)], wantDiff) {
 		t.Errorf("%s 必須剛好有一個 %s <部署內容> 的比對 (被檢查的 commit 與 tag 比對，不是 origin/main)，實際的 git diff --quiet 指令是 %q", backendWarnContentStepName, strings.Join(wantDiff, " "), diffs)
-	}
-}
-
-// spectra-scenario: delivery-pipelines / Do not create the release when main changed during the deployment
-// TestDeployComponentWorkflowReleaseContentCheckPlacement 確認 release job 的比對步驟 Verify deployed content still matches main before release 的位置、環境變數與資料來源：
-//   - 緊接在 Generate release notes 之後、Create release 之前 (產生 Release Notes 可能要數分鐘，放在它之後才能把建立 tag 前的時間窗縮到最短；
-//     Create release 仍是 release job 的最後一個步驟，由 TestBackendCDReleasesOnlyAfterDeploy 檢查)；
-//   - 是 run 步驟，沒有 if (deploy 略過時整個 release job 就不執行)，沒有 continue-on-error，env 剛好六個：
-//     DEPLOY_CONTENT_PATHS 取自 deploy job 的輸出 (needs.deploy.outputs.deploy_content_paths)，
-//     VERSION 是這次部署的版號 (needs.deploy.outputs.version)，VERSION_FILE 與 VERSION_FORMAT 是呼叫端傳入的版號檔路徑與讀取方式 (inputs.version_file、inputs.version_format)，
-//     步驟靠後三個讀出 origin/main 宣告的版號，和這次部署的版號比對；
-//     RUN_ATTEMPT 是 release job 這次的執行次數 (github.run_attempt)，DEPLOY_RUN_ATTEMPT 是 deploy job 部署時的執行次數 (needs.deploy.outputs.run_attempt)，
-//     兩個不同代表只重跑了 release，main 的版號不同時不能直接放行 (見 TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice 與行為測試)；
-//   - deploy job 的輸出 deploy_content_paths 是 needs.build.outputs.deploy_content_paths (轉交 build job 的輸出)，輸出 run_attempt 是 github.run_attempt，release 的 needs 仍只有 deploy。
-//
-// env 的鍵與運算式固定下來，行為測試 (content_check_behavior_test.go) 給步驟的環境變數才和 workflow 宣告的剛好相同。
-func TestDeployComponentWorkflowReleaseContentCheckPlacement(t *testing.T) {
-	workflow, steps := loadBackendCD(t)
-	release := steps["release"]
-
-	notes := mustStepByName(t, release, "release", backendGenerateNotesStepName)
-	check := mustStepByName(t, release, "release", backendVerifyContentBeforeReleaseStepName)
-	create := mustStepByName(t, release, "release", backendCreateReleaseStepName)
-	if check.Index != notes.Index+1 {
-		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後", backendVerifyContentBeforeReleaseStepName, check.Index+1, backendGenerateNotesStepName, notes.Index+1)
-	}
-	if create.Index != check.Index+1 {
-		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後：比對之後不能再有別的步驟拉長時間窗", backendCreateReleaseStepName, create.Index+1, backendVerifyContentBeforeReleaseStepName, check.Index+1)
-	}
-	requireContentCheckStep(t, "release", check, "", map[string]string{
-		contentPathsEnvName:            backendReleaseContentPathsExpression,
-		contentVersionEnvName:          backendReleaseVersionExpression,
-		contentVersionFileEnvName:      backendVersionFileExpression,
-		contentVersionFormatEnvName:    backendVersionFormatExpression,
-		contentRunAttemptEnvName:       backendRunAttemptExpression,
-		contentDeployRunAttemptEnvName: backendDeployRunAttemptExpression,
-	})
-
-	if got, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", backendContentPathsOutput); got != backendDeployContentPathsExpression {
-		t.Errorf("deploy job 的輸出 %s 必須是 %s (轉交 build job 的輸出，release job 才讀得到)，實際是 %q", backendContentPathsOutput, backendDeployContentPathsExpression, got)
-	}
-	if got, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", backendRunAttemptOutput); got != backendRunAttemptExpression {
-		t.Errorf("deploy job 的輸出 %s 必須是 %s (部署時是第幾次執行，release 才分得出同一次執行或只重跑 release)，實際是 %q", backendRunAttemptOutput, backendRunAttemptExpression, got)
-	}
-	if needs := jobNeeds(t, mustJob(t, workflow, "release"), "release"); !slices.Equal(needs, []string{"deploy"}) {
-		t.Errorf("release job 必須只依賴 deploy (部署內容經 deploy job 的輸出轉交)，實際是 %q", needs)
-	}
-}
-
-// TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax 確認 release job 的比對步驟只用 bash 3.2 也有的語法：
-// release job 在 macOS runner 執行，系統內建的 bash 是 3.2 版，沒有 mapfile、readarray、關聯陣列 (declare -A) 與 nameref (local -n)；
-// 合約測試在 Linux 的 bash 5 執行，行為測試看不出這種差異，所以由這個測試禁止這四種寫法 (腳本裡的註解不算)。
-func TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax(t *testing.T) {
-	_, steps := loadBackendCD(t)
-	check := mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)
-
-	// forbidden 是 bash 3.2 沒有的寫法：每一項是指令開頭的字，與顯示在失敗訊息的寫法
-	forbidden := []struct {
-		// words 是指令開頭的字。
-		words []string
-		// shown 是顯示在失敗訊息的寫法。
-		shown string
-	}{
-		{[]string{"mapfile"}, "mapfile"},
-		{[]string{"readarray"}, "readarray"},
-		{[]string{"declare", "-A"}, "declare -A"},
-		{[]string{"local", "-n"}, "local -n"},
-	}
-	for _, syntax := range forbidden {
-		if commandIndex(check.Run, syntax.words...) >= 0 {
-			t.Errorf("%s 在 macOS runner 執行，內建的 bash 是 3.2 版，不能使用 %s", backendVerifyContentBeforeReleaseStepName, syntax.shown)
-		}
-	}
-}
-
-// spectra-scenario: delivery-pipelines / Release the deployed version when main moved to a newer version
-// spectra-scenario: delivery-pipelines / Do not release a superseded commit when only the release is re-run
-// TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice 確認 release job 的比對步驟 Verify deployed content still matches main before release 以 read_version 讀版號，而且剛好呼叫兩次，兩處的用途不同：
-//   - 第一處讀 origin/main 宣告的版號 (和 deploy job 的比對步驟相同)，拿它和這次部署的版號比對；
-//   - 第二處在只重跑 release 而且 main 的版號不同時，逐一讀 HEAD 之後每個 commit 宣告的版號，找出仍宣告這次版號的最後一個 commit (在迴圈裡，原始碼只有一處)。
-//
-// 這次部署的版號直接取自 env 的 VERSION (deploy job 的輸出)，不需要再讀自己的版號檔，所以和 build job 的版號步驟 (讀這次 commit 與 main，也是兩次，用途不同) 不是同一回事；
-// 呼叫的 read_version 是步驟自己定義的那一份，四份定義逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，sed 的樣式讀不讀得到實際的版號由 TestBackendCDDeploySedReadsPyprojectVersion 檢查。
-func TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice(t *testing.T) {
-	_, steps := loadBackendCD(t)
-	check := mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)
-
-	if reads := findCommands(check.Run, "read_version"); len(reads) != 2 {
-		t.Errorf("%s 必須剛好呼叫兩次 read_version (讀 main 的版號一次，只重跑 release 時逐一讀之後的 commit 的版號一次)，實際有 %d 次", backendVerifyContentBeforeReleaseStepName, len(reads))
 	}
 }

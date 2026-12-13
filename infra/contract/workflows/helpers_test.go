@@ -951,8 +951,10 @@ func requireDockerAllowlist(t *testing.T, jobName string, steps []stepView) {
 var contentsReadOnly = map[string]string{"contents": "read"}
 
 // contentsWriteOnly 是 permissions 只有 contents: write 的設定。
-// 現在沒有任何 job 使用它：自動修正 job 改用 GitHub App 的安裝 token 推送，permissions 只留 contents: read；
-// 它只在表格測試裡當作「write 權限」的範例：確認 workflow 層級或 job 層級出現 contents: write 時，
+// 實際使用它的是發版流程：release-component.yml 的 release job，以及 deploy-component.yml 裡呼叫它的 release job，
+// permissions 都必須剛好是這一組 (建立 tag 與 Release 要寫入，沒有 id-token，見 release_component_test.go)。
+// CI workflow 沒有 job 使用它：自動修正 job 改用 GitHub App 的安裝 token 推送，permissions 只留 contents: read；
+// 在表格測試裡它則當作「write 權限」的範例：確認 workflow 層級或 job 層級出現 contents: write 時，
 // 該 job 會被當成可寫入的 job (第三方 action 必須以 commit SHA 固定)，GITHUB_TOKEN 不得有寫入權限的規則也會回報。
 var contentsWriteOnly = map[string]string{"contents": "write"}
 

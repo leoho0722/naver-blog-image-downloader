@@ -1,7 +1,7 @@
 ## 1. 搬移測試與抽出共用的發版流程
 
 - [x] 1.1 把 `deploy-component.yml` 的一致性測試從 `infra/contract/workflows/backend_cd_test.go` 原樣搬到新的 `infra/contract/workflows/deploy_component_test.go`。搬的範圍是名稱以 `TestDeployComponentWorkflow` 開頭的測試、以 `loadBackendCD` 讀共用 workflow 內部步驟的 `TestBackendCD*` 測試，以及只有它們用到的常數與輔助函式。`backend_cd_test.go` 只留下檢查呼叫端 `backend-cd.yml` 的測試。測試名稱與斷言一律不改。驗證：在 `infra/contract` 執行 `go test ./workflows -list '.*'`，排序後的名稱清單和搬移前完全相同；devcontainer 內 `gofmt -l .` 沒有輸出、`go vet ./...` 與 `go test -race -count=1 ./workflows` 通過。
-- [ ] 1.2 [after: 1.1] 先寫看守測試並確認它失敗（因為 `release-component.yml` 還不存在）。新增 `infra/contract/workflows/release_component_test.go`，檢查以下內容，並把讀 release job 的既有測試改為讀新檔案：
+- [x] 1.2 [after: 1.1] 先寫看守測試並確認它失敗（因為 `release-component.yml` 還不存在）。新增 `infra/contract/workflows/release_component_test.go`，檢查以下內容，並把讀 release job 的既有測試改為讀新檔案：
   - `release-component.yml` 只接受 `workflow_call`，輸入、secret 與權限都照 design「release-component.yml 的介面」。
   - job 的 `if` 是四個來源條件，`runs-on` 是 `xcode-27`。
   - 步驟依序是 Validate release inputs、Checkout code、Verify commit is on main、Get commits since last release tag、Generate release notes、Verify deployed content still matches main before release、Create release。
