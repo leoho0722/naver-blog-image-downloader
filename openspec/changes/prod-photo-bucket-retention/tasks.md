@@ -51,6 +51,7 @@
   - **結果不符時**：清單出現其他資源，或需要取代 bucket，就不合併，並回報給擁有者。
   - 執行紀錄（2026-12-13，與 3.1 同一次啟用）：以這個分支的模板與 `infra/params/prod-photo-storage.json` 建立變更集 `preview-prod-photo-bucket-retention`（`--change-set-type UPDATE`，未執行），狀態 `CREATE_COMPLETE`。變更清單只有一項：`PhotoBucket`（`AWS::S3::Bucket`）`Modify`、`Replacement` 為 `False`、範圍 `Properties`；細項是 `VersioningConfiguration` 與 `LifecycleConfiguration`，兩者 `RequiresRecreation` 都是 `Never`。之後已刪除變更集，金鑰讀回 `Inactive`。
 - [ ] 3.3 [after: 3.1, 3.2] 擁有者看過 3.1 的量測與 3.2 的變更清單後，決定是否合併。
+  - **合併前提**：`return-404-for-missing-job`（#44）已由 Backend CD 部署到正式環境，`backend-v2.1.7` release 存在（見 design Risks「正式角色沒有 `s3:ListBucket` 時，刪除會讓查詢從 404 變成 500」）。
   - **驗證**：擁有者的決定與日期記在這個任務底下；擁有者同意之前不合併 PR。
 
 ## 4. 部署後驗收
