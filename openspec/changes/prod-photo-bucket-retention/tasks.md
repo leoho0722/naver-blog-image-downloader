@@ -36,7 +36,7 @@
   - 執行紀錄（2026-12-13）：`infra/platform/VERSION` 是 `1.2.0`。README 的環境差異表移除「bucket 生命週期」「bucket 版本控制」兩列，改列唯一仍不同的 `jobs/` 清除中斷分段上傳；「已經收斂的項目」新增 bucket 保留規則；`infra/contract/platform` 的測試說明更新。README 的「已知限制」仍寫 #81「預定在 #73 之前處理」（來自 `move-photo-bucket-to-storage-stack` 的 Risks），未改，交給 3.3 由擁有者決定順序。
 - [x] 2.3 [after: 2.2] 完整檢查：在 devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./...`，執行 `cfn-lint infra/platform/*.yaml` 與 `spectra coverage prod-photo-bucket-retention`。
   - **驗證**：每個指令結束碼都是 0，`spectra coverage` 沒有缺漏；結果記在這個任務底下。
-  - 執行紀錄（2026-12-13）：`go test -race -count=1 ./...`（6 個套件）與 `cfn-lint infra/platform/*.yaml` 結束碼都是 0。`spectra coverage` 只掃主目錄的程式碼，看不到 worktree 的註記，所以回報 2 筆 missing；改在 worktree 以 `grep -rn "spectra-scenario: infrastructure-environments / Compare the bucket retention" infra/contract` 確認情境與範例各標在 `TestPhotoStorageProductionBucket` 與 `TestPhotoStorageTestEnvironmentBucket` 上，沒有缺漏。
+  - 執行紀錄（2026-12-13）：`go test -race -count=1 ./...`（6 個套件）與 `cfn-lint infra/platform/*.yaml` 結束碼都是 0。在主目錄執行 `spectra coverage` 時看不到 worktree 的測試，回報 2 筆 missing；改在 worktree 根目錄執行 `spectra coverage prod-photo-bucket-retention --json`，結果 `annotated: 2, missing: 0`：情境與範例都對應到 `photo_storage_test.go` 的 `TestPhotoStorageProductionBucket` 與 `TestPhotoStorageTestEnvironmentBucket`。
 
 ## 3. 合併前的正式環境確認
 
