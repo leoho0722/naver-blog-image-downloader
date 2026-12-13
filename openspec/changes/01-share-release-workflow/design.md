@@ -138,7 +138,7 @@
 - 在 devcontainer `boring_dijkstra` 內，`infra/contract` 的 `gofmt -l .` 沒有輸出、`go vet ./...` 通過、`go test -race -count=1 ./...` 通過。
 - `actionlint` 對 `.github/workflows/` 沒有錯誤。actionlint 會檢查本地 reusable workflow 呼叫的輸入與 secret 名稱。
 
-**範圍：** 只改 `.github/workflows/deploy-component.yml`、新增 `.github/workflows/release-component.yml`、`infra/contract/workflows/` 的測試檔，以及 `infra/README.md`、`CLAUDE.md` 的相關段落。`backend-cd.yml`、`backend-go-cd.yml`、`platform-cd.yml`、`web-cd.yml` 都不改。
+**範圍：** 只改 `.github/workflows/deploy-component.yml`、新增 `.github/workflows/release-component.yml`、`infra/contract/workflows/` 的測試檔，以及 `infra/README.md`、`CLAUDE.md` 的相關段落。`backend-cd.yml`、`backend-go-cd.yml`、`platform-cd.yml` 只改註解：`aws_region` 旁那行指向已刪除測試 `TestBackendCDCallersPassSameRegion` 的說明改成指向 `release_lines_test.go` 的發版線表，檔頭「步驟與保護措施都在 deploy-component.yml」改成同時提到 `release-component.yml`，行為不變；`web-cd.yml` 不改。根目錄 `README.md` 與 `apps/backend/README.md` 描述 release 位置的句子一併更新。
 
 ## Risks / Trade-offs
 

@@ -5,9 +5,9 @@ name: Backend CD
 # 改 API Gateway 不需要 bump Python 的版號，也不會觸發這份 workflow。
 #
 # 這個檔案只剩觸發條件、來源條件與呼叫：建置、部署與發版的步驟都在可重複使用的 workflow
-# deploy-component.yml（Backend Go CD 也呼叫它），這裡只傳入 Python 元件的設定。
+# deploy-component.yml（Backend Go CD 也呼叫它；發版的步驟由它再呼叫 release-component.yml），這裡只傳入 Python 元件的設定。
 # 保護措施（版號必須等於 main 宣告的版號、deploy job 不執行該 commit 的程式與只允許少數 docker 指令、
-# 每個 job 確認 commit 位於 origin/main 等）都在 deploy-component.yml，說明也在那裡。
+# 每個 job 確認 commit 位於 origin/main 等）都在 deploy-component.yml 與 release-component.yml，說明也在那裡。
 #
 # 呼叫的 job 要符合四個來源條件：Backend CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
 on:
@@ -86,7 +86,7 @@ jobs:
       # 區域不是機密。AWS_REGION 目前只是 production environment 的變數，呼叫的 job 沒有 environment、讀不到它，
       # 所以直接寫出，值與那個變數相同。
       # 區域沒有單一來源：backend-go-cd.yml 與 platform-cd.yml 也各寫了一份，三份必須相同，
-      # 由 infra/contract/workflows 的 TestBackendCDCallersPassSameRegion 檢查，改區域時三個檔案一起改
+      # 由 infra/contract/workflows/release_lines_test.go 的發版線表檢查（有區域的線區域都相同），改區域時三個檔案一起改
       aws_region: ap-northeast-1
       # 只更新正式的 photo-resources stack，它接收映像（參數 PythonImageUri）。
       # API Gateway 不在這裡更新，由 Platform CD（platform-cd.yml）部署，見檔頭。

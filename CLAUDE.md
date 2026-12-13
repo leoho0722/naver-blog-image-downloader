@@ -63,7 +63,7 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 `<version>` 為 semver 三段。CD workflow 會依此產生對應 tag 與 GitHub Release。
 
-同一個版號的修正（只適用 backend、backend-go、platform 三條發版線，它們共用 `.github/workflows/deploy-component.yml` 的部署內容比對；web 的 CD 沒有這些比對）：版號已有 tag 時，部署內容（模板、正式參數檔與映像的原始碼）的修正要再 bump 才會部署，略過的 CD run 會以 warning 列出還沒部署的檔案；版號還沒有 tag 時沿用同一個版號，會由改了部署內容的較新 commit 的 CD run 部署，較舊 commit 的 run 最晚在建立 tag 之前因部署內容和 `main` 不同而失敗；只有在較舊 commit 的 run 建立 tag 前的最後一次比對之後才合併的修正，會被略過並以 warning 列出，這時要再 bump（細節見 `infra/README.md` 的「Backend CD」）。
+同一個版號的修正（只適用 backend、backend-go、platform 三條發版線，它們共用 `.github/workflows/deploy-component.yml` 的部署內容比對，建立 tag 之前的比對在 `.github/workflows/release-component.yml`；web 的 CD 沒有這些比對）：版號已有 tag 時，部署內容（模板、正式參數檔與映像的原始碼）的修正要再 bump 才會部署，略過的 CD run 會以 warning 列出還沒部署的檔案；版號還沒有 tag 時沿用同一個版號，會由改了部署內容的較新 commit 的 CD run 部署，較舊 commit 的 run 最晚在建立 tag 之前因部署內容和 `main` 不同而失敗；只有在較舊 commit 的 run 建立 tag 前的最後一次比對之後才合併的修正，會被略過並以 warning 列出，這時要再 bump（細節見 `infra/README.md` 的「Backend CD」）。
 
 backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`）：`uv.lock` 也記錄了專案本身的版號，只改 `pyproject.toml` 會讓 CI 的 `uv sync --locked` 失敗；手動改了就接著執行 `uv lock`。
 

@@ -5,9 +5,9 @@ name: Backend Go CD
 # 和 Python 的 Backend CD 各自獨立：只改 Go 不必 bump Python 的版號，只改 Python 也不會重新部署 Go。
 #
 # 這個檔案只剩觸發條件、來源條件與呼叫：建置、部署與發版的步驟都在可重複使用的 workflow
-# deploy-component.yml（Backend CD 也呼叫它），這裡只傳入 Go 元件的設定。
+# deploy-component.yml（Backend CD 也呼叫它；發版的步驟由它再呼叫 release-component.yml），這裡只傳入 Go 元件的設定。
 # 保護措施（版號必須等於 main 宣告的版號、deploy job 不執行該 commit 的程式與只允許少數 docker 指令、
-# 每個 job 確認 commit 位於 origin/main 等）都在 deploy-component.yml，說明也在那裡。
+# 每個 job 確認 commit 位於 origin/main 等）都在 deploy-component.yml 與 release-component.yml，說明也在那裡。
 #
 # 和 Backend CD 的差異：
 # - 版號已經發布時是「略過」而不是「失敗」：Backend Go CI 的觸發路徑涵蓋 Go 程式、AI 解析器模板與正式參數檔，
@@ -92,7 +92,7 @@ jobs:
       # 區域不是機密。AWS_REGION 目前只是 production environment 的變數，呼叫的 job 沒有 environment、讀不到它，
       # 所以直接寫出，值與那個變數相同。
       # 區域沒有單一來源：backend-cd.yml 與 platform-cd.yml 也各寫了一份，三份必須相同，
-      # 由 infra/contract/workflows 的 TestBackendCDCallersPassSameRegion 檢查，改區域時三個檔案一起改
+      # 由 infra/contract/workflows/release_lines_test.go 的發版線表檢查（有區域的線區域都相同），改區域時三個檔案一起改
       aws_region: ap-northeast-1
       # 只更新一個正式 stack：prod-ai-parser，以 AI 解析器模板與它的正式參數檔部署，映像參數是 GoImageUri。
       # 正式參數檔只有 Environment；Anthropic secret 的 ARN（AnthropicSecretArn）是受保護值，不放進參數檔也不由這裡傳入：

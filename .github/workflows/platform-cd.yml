@@ -6,9 +6,9 @@ name: Platform CD
 # 和 Backend CD、Backend Go CD 各自獨立：只改平台不必 bump Python 或 Go 的版號，只改 Python 或 Go 也不會重新部署平台。
 #
 # 這個檔案只剩觸發條件、來源條件與呼叫：驗證、部署與發版的步驟都在可重複使用的 workflow
-# deploy-component.yml（Backend CD、Backend Go CD 也呼叫它），這裡只傳入平台的設定。
+# deploy-component.yml（Backend CD、Backend Go CD 也呼叫它；發版的步驟由它再呼叫 release-component.yml），這裡只傳入平台的設定。
 # 保護措施（版號必須等於 main 宣告的版號、deploy job 不執行該 commit 的程式、
-# 每個 job 確認 commit 位於 origin/main 等）都在 deploy-component.yml，說明也在那裡。
+# 每個 job 確認 commit 位於 origin/main 等）都在 deploy-component.yml 與 release-component.yml，說明也在那裡。
 #
 # 和 Backend Go CD 的差異：
 # - 沒有映像：不傳 dockerfile_path、build_context、ecr_repository 三個輸入，所以不建置、不載入、不推送任何映像，
@@ -95,7 +95,7 @@ jobs:
       # 區域不是機密。AWS_REGION 目前只是 production environment 的變數，呼叫的 job 沒有 environment、讀不到它，
       # 所以直接寫出，值與那個變數相同。
       # 區域沒有單一來源：backend-cd.yml 與 backend-go-cd.yml 也各寫了一份，三份必須相同，
-      # 由 infra/contract/workflows 的 TestBackendCDCallersPassSameRegion 檢查，改區域時三個檔案一起改
+      # 由 infra/contract/workflows/release_lines_test.go 的發版線表檢查（有區域的線區域都相同），改區域時三個檔案一起改
       aws_region: ap-northeast-1
       # 依序更新兩個正式 stack：先 prod-photo-storage（照片儲存桶，兩個函式的 stack 會匯入它匯出的儲存桶名稱），
       # 再 prod-api-gateway，各自以自己的模板與正式參數檔部署。清單的順序就是更新順序，photo-storage 更新失敗時不會更新 API Gateway。

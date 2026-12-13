@@ -43,9 +43,11 @@
 
 ## 3. 文件與完整檢查
 
-- [ ] 3.1 [after: 2.1] 更新文件：
+- [x] 3.1 [after: 2.1] 更新文件：
   - `infra/README.md`：在 workflow 一覽加上 `release-component.yml`，說明 release 現在是 `deploy-component.yml` 巢狀呼叫的 workflow。說明 Actions 畫面上的 job 名稱多了一層，例如「backend / release / Release Notes & GitHub Release」，手動補發與 `Re-run failed jobs` 的做法不變。
   - `CLAUDE.md`：把「共用 `.github/workflows/deploy-component.yml` 的部署內容比對」改成同時提到 `release-component.yml`。
+  - `backend-cd.yml`、`backend-go-cd.yml`、`platform-cd.yml`：`aws_region` 旁的註解原本說由 `TestBackendCDCallersPassSameRegion` 檢查，這個測試已在 2.1 刪除，改成指向 `infra/contract/workflows/release_lines_test.go` 的發版線表（「有區域的線區域都相同」）；檔頭「步驟與保護措施都在 deploy-component.yml」改成同時提到 `release-component.yml`。只改註解。
+  - 根目錄 `README.md` 的 workflow 表與 `apps/backend/README.md` 的 Backend CD 說明：release 的步驟改在 `release-component.yml`。
 
   驗證：內容審閱。以 `git grep -n "release job"` 與 `git grep -n "deploy-component.yml"` 確認現行文件（`openspec/changes/archive` 與主 spec 的 `@trace` 除外）沒有描述已經不存在的位置。
 - [ ] 3.2 [after: 3.1] 完整檢查：在 devcontainer `boring_dijkstra` 內對 `infra/contract` 執行 `gofmt -l .`（沒有輸出）、`go vet ./...` 與 `go test -race -count=1 ./...`（全部通過），在主機執行 `actionlint`（沒有錯誤）。再確認三條線的版號檔（`apps/backend/pyproject.toml`、`apps/backend-go/VERSION`、`infra/platform/VERSION`）和 main 相同，也就是沒有 bump。驗證：記錄四個指令的結果與版號檔的 `git diff --stat`（應該是空的）。

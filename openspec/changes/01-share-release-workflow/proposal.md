@@ -47,12 +47,17 @@
     - infra/contract/workflows/release_lines_test.go
   - Modified:
     - .github/workflows/deploy-component.yml
+    - .github/workflows/backend-cd.yml
+    - .github/workflows/backend-go-cd.yml
+    - .github/workflows/platform-cd.yml
     - infra/contract/workflows/backend_cd_test.go
     - infra/contract/workflows/backend_go_cd_test.go
     - infra/contract/workflows/platform_cd_test.go
     - infra/contract/workflows/content_check_behavior_test.go
-    - infra/contract/workflows/web_cd_test.go
+    - infra/contract/workflows/helpers_test.go
     - infra/README.md
     - CLAUDE.md
+    - README.md
+    - apps/backend/README.md
   - Removed: (none)
 - Compatibility: no capability-level observable behavior changes。三條線的部署、tag 與 Release 結果不變。巢狀呼叫之後，GitHub Actions 畫面上的 job 名稱會多一層，例如「backend / release / Release Notes & GitHub Release」。CD 的 job 不是合併 PR 的必要檢查，所以不影響 branch protection。
