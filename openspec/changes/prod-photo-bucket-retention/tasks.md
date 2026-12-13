@@ -53,6 +53,7 @@
 - [ ] 3.3 [after: 3.1, 3.2] 擁有者看過 3.1 的量測與 3.2 的變更清單後，決定是否合併。
   - **合併前提**：`return-404-for-missing-job`（#44）已由 Backend CD 部署到正式環境，`backend-v2.1.7` release 存在（見 design Risks「正式角色沒有 `s3:ListBucket` 時，刪除會讓查詢從 404 變成 500」）。
   - **驗證**：擁有者的決定與日期記在這個任務底下；擁有者同意之前不合併 PR。
+  - 合併前提的確認紀錄（2026-12-13，UTC）：#44 的 PR #127 於 09:54:37 合併成 `da2b4d3`；Backend CD（run 49095342207）結論 `success`，`Deploy to production` 於 10:01:16 完成；`backend-v2.1.7` release 於 10:03:13 發布，tag 指向 `da2b4d3`。10:03:41 對正式 API 實測：不存在的任務查 `status` 與送出 `package` 都回 404「任務不存在」，不存在的打包任務查 `package_status` 回 404「打包任務不存在」。這個前提已滿足；擁有者的決定仍待記錄。
 
 ## 4. 部署後驗收
 
