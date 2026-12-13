@@ -81,8 +81,9 @@
 
 ## 4. 部署後驗收
 
-- [ ] 4.1 [after: 3.3] 合併後確認部署結果：
+- [x] 4.1 [after: 3.3] 合併後確認部署結果：
   - **發版**：Backend Go CD 這次的 run 結論是 `success`，`backend-go-v1.0.6` release 存在，tag 指向合併 commit。
   - **煙霧測試**：照 design 的 Migration Plan，對正式 API 的 `POST /api/photos/agent` 送一次缺少 `Idempotency-Key` 的請求。
     - API 位址取自 `apps/backend/.env` 的 `API_GATEWAY_ID` 與 `AWS_REGION`，不印出。
   - **驗證**：回應是 HTTP 400，JSON 的 `error` 欄位是「這次送出的內容無法處理，請重新整理頁面後再試一次。」（Go 的錯誤回應用 `error` 欄位，見 `http.go` 的 `apiResponse`；依 PR #129 的 LKAIKit 審查更正），結果記在這個任務底下。
+  - 執行紀錄（2026-12-13）：PR #129 以 squash 合併為 `1f7af85`（10:09:25Z）。Backend Go CD run 49096755433 結論 `success`（Build 10:12:03Z、Deploy 10:13:10Z、Release 10:15:02Z），`backend-go-v1.0.6` release 於 10:14:56Z 建立，tag 指向 `1f7af85`；同一個 commit 的 Backend CD run 49096696626 照預期略過（`success`）。10:15:37Z 對正式 API 的 `POST /api/photos/agent` 送出不帶 `Idempotency-Key` 的請求，回應 HTTP 400，`error` 是「這次送出的內容無法處理，請重新整理頁面後再試一次。」，沒有 `job_id`，和拆檔前的行為相同。
