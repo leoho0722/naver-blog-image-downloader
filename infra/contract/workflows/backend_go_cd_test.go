@@ -17,7 +17,8 @@ import (
 //     一個帶來源條件的呼叫 job，以及傳入 Go 元件的輸入與 secret。
 //   - deploy-component.yml 是被呼叫的 reusable workflow，build 與 deploy 的步驟、輸入、secret 與權限的保護由 deploy_component_test.go 檢查；
 //     它的 release job 只剩呼叫 release-component.yml，發版的步驟與接線由 release_component_test.go 檢查；
-//     這個檔案只檢查 Go 這一邊傳進去的值、Go 才有的設定 (版號已發布時略過)，以及 Go 與 Python 兩條發版線互不牽動。
+//     這個檔案只檢查 Go 這一邊傳進去的值、Go 才有的設定 (版號已發布時略過)；
+//     Go 與其他發版線的設定互不重疊、互不牽動，由 release_lines_test.go 的發版線表逐對檢查。
 //
 // 規格 backend-ai-photo-parser 的需求「Go releases deploy production through their own workflow」，
 // 四個情境的 workflow 部分分別由下面各測試上方的 spectra-scenario 標註對應。
@@ -268,36 +269,6 @@ func TestBackendGoCDCallerPassesImageSourcePaths(t *testing.T) {
 	requireImageSourcePaths(t, "Backend Go CD", backendGoCallerInputs(t), backendGoImageSourcePaths)
 }
 
-// spectra-scenario: delivery-pipelines / Release a platform version
-// TestBackendCDCallersPassSameRegion 確認 Backend CD、Backend Go CD 與 Platform CD 三個呼叫端傳入的 aws_region 非空而且相同。
-// 區域不是機密，但 AWS_REGION 只是 production environment 的變數，呼叫的 job 沒有 environment 讀不到它，
-// 所以三個呼叫端 (backend-cd.yml、backend-go-cd.yml、platform-cd.yml) 各自直接寫出區域，沒有單一來源。
-// 這個測試就是讓三處不會悄悄分岔：只改了其中一個，另一條發版線就會把正式環境部署到不同的區域，這裡要失敗。
-// 任何一個沒傳或是空字串也算失敗，避免「全部都是空的」被誤判成相同。
-func TestBackendCDCallersPassSameRegion(t *testing.T) {
-	// regions 是三個呼叫端傳入的 aws_region，依序是 Backend CD、Backend Go CD、Platform CD。
-	regions := []struct {
-		// name 是呼叫端的名稱，只用在失敗訊息。
-		name string
-		// region 是那個呼叫端傳入的 aws_region。
-		region string
-	}{
-		{"Backend CD", backendCallerInputs(t)["aws_region"]},
-		{"Backend Go CD", backendGoCallerInputs(t)["aws_region"]},
-		{"Platform CD", platformCallerInputs(t)["aws_region"]},
-	}
-	for _, entry := range regions {
-		if entry.region == "" {
-			t.Fatalf("三個呼叫端都必須傳入 aws_region，實際 %s 沒有傳入或是空字串 (三個的值：%v)", entry.name, regions)
-		}
-	}
-	for _, entry := range regions[1:] {
-		if entry.region != regions[0].region {
-			t.Errorf("三個呼叫端傳入的 aws_region 必須相同：%s 是 %q，%s 是 %q (三個的值：%v)。區域改了要三個 workflow 一起改", regions[0].name, regions[0].region, entry.name, entry.region, regions)
-		}
-	}
-}
-
 // TestBackendGoVersionFile 確認 Go 的版號檔 apps/backend-go/VERSION 是純文字：只有一行，是 X.Y.Z 三段版號，結尾有換行。
 // reusable workflow 以 plain-text 的方式讀它的第一行，格式不符時 CD 在建置之前就失敗。
 func TestBackendGoVersionFile(t *testing.T) {
@@ -444,8 +415,8 @@ func requireMainComparisonOnlyWhenNotSkipping(t *testing.T, version stepView) {
 // TestBackendGoCDConcurrencyGroupIsIndependent 確認呼叫端 workflow 層級的 concurrency.group 把不合格的 run 放進各自獨立的 group
 // (原因與 Backend CD 相同，見 TestBackendCDConcurrencyGroupSeparatesSkippedRuns)：
 // 合格的 run 用字面值 backend-go-cd，不合格的 run 用帶 github.run_id 的 format(...) 各自一組；
-// group 裡的來源條件必須和呼叫端 job 的 if，以及 reusable workflow 三個 job 的 if 是同一組 (順序可以不同，deploy 多出的略過條件不算)；
-// 而且 group 和 Backend CD 的 backend-cd 不同，兩條發版線各自序列化，不互相等待。
+// group 裡的來源條件必須和呼叫端 job 的 if，以及 reusable workflow 三個 job 的 if 是同一組 (順序可以不同，deploy 多出的略過條件不算)。
+// group 和別條發版線的 group 不同 (兩條發版線各自序列化，不互相等待)，由 release_lines_test.go 的發版線表檢查 (規則 3)。
 func TestBackendGoCDConcurrencyGroupIsIndependent(t *testing.T) {
 	caller := loadBackendGoCaller(t)
 	reusable, _ := loadBackendCD(t)
@@ -456,14 +427,6 @@ func TestBackendGoCDConcurrencyGroupIsIndependent(t *testing.T) {
 
 	for _, problem := range cdGroupProblems(group, backendGoCDQualifiedGroup, mainPushSourceClauses) {
 		t.Errorf("%s", problem)
-	}
-
-	pythonGroup, _ := textAt(loadBackendCaller(t).Document, "concurrency", "group")
-	if strings.Contains(group, backendCDQualifiedGroup) {
-		t.Errorf("Backend Go CD 的 concurrency.group 不能使用 Backend CD 的 group %s，實際是 %q", backendCDQualifiedGroup, group)
-	}
-	if strings.Contains(pythonGroup, backendGoCDQualifiedGroup) {
-		t.Errorf("Backend CD 的 concurrency.group 不能使用 Backend Go CD 的 group %s，實際是 %q", backendGoCDQualifiedGroup, pythonGroup)
 	}
 
 	// 和每個 job 的 if 比對：group 的條件改了、job 的 if 沒跟著改 (或相反)，合格與不合格的判斷就會不一致
@@ -797,72 +760,6 @@ func TestBackendGoCIReachesEveryReleasePath(t *testing.T) {
 			if !anyGlobMatches(paths, sample) {
 				t.Errorf("Backend Go CI 的 %s 觸發路徑 %q 必須涵蓋 %s：它的變更要經過 Go 的檢查，也要讓 Backend Go CD 執行", event, paths, sample)
 			}
-		}
-	}
-}
-
-// spectra-scenario: backend-ai-photo-parser / Keep Python and Go releases independent
-// TestBackendGoCDIsIndependentFromBackendCD 確認 Go 與 Python 兩條發版線的設定互不重疊：
-// 元件名稱、版號檔、tag 前綴、Dockerfile 與建置目錄、ECR repository 都不同，tag 前綴與建置目錄也不是另一邊的開頭 (找上一個 tag 與收集 commit 時不會混到對方)；
-// 更新的 stack、模板與參數檔沒有交集；Release Notes 的路徑也沒有交集；
-// 兩邊的 workflow 各自接在自己的 CI 之後，concurrency 的 group 不同 (見 TestBackendGoCDConcurrencyGroupIsIndependent)。
-func TestBackendGoCDIsIndependentFromBackendCD(t *testing.T) {
-	goInputs := backendGoCallerInputs(t)
-	pythonInputs := backendCallerInputs(t)
-
-	for _, name := range []string{"component_name", "version_file", "tag_prefix", "dockerfile_path", "build_context", "ecr_repository"} {
-		if goInputs[name] == pythonInputs[name] {
-			t.Errorf("Go 與 Python 的輸入 %s 不能相同，實際都是 %q", name, goInputs[name])
-		}
-	}
-	if strings.HasPrefix(goInputs["tag_prefix"], pythonInputs["tag_prefix"]) || strings.HasPrefix(pythonInputs["tag_prefix"], goInputs["tag_prefix"]) {
-		t.Errorf("Go 與 Python 的 tag 前綴 (%q、%q) 不能互為開頭：找上一個 tag 時會混到對方的 tag", goInputs["tag_prefix"], pythonInputs["tag_prefix"])
-	}
-	if pathContains(goInputs["build_context"], pythonInputs["build_context"]) || pathContains(pythonInputs["build_context"], goInputs["build_context"]) {
-		t.Errorf("Go 與 Python 的建置目錄 (%q、%q) 不能互相包含", goInputs["build_context"], pythonInputs["build_context"])
-	}
-
-	goStacks, _ := parseStackLines(goInputs["stacks"])
-	pythonStacks, _ := parseStackLines(pythonInputs["stacks"])
-	for _, goStack := range goStacks {
-		for _, pythonStack := range pythonStacks {
-			if goStack.Name == pythonStack.Name {
-				t.Errorf("Go 與 Python 不能更新同一個 stack：%s", goStack.Name)
-			}
-			if goStack.Template == pythonStack.Template {
-				t.Errorf("Go 與 Python 不能部署同一份模板：%s", goStack.Template)
-			}
-			if goStack.ParameterFile == pythonStack.ParameterFile {
-				t.Errorf("Go 與 Python 不能使用同一個參數檔：%s", goStack.ParameterFile)
-			}
-			if goStack.GetsImage() && goStack.ImageParameter == pythonStack.ImageParameter {
-				t.Errorf("Go 與 Python 的映像參數名稱不能相同：%s", goStack.ImageParameter)
-			}
-		}
-	}
-
-	pythonNotes := inputLines(pythonInputs["release_notes_paths"])
-	for _, goPath := range inputLines(goInputs["release_notes_paths"]) {
-		for _, pythonPath := range pythonNotes {
-			if pathContains(goPath, pythonPath) || pathContains(pythonPath, goPath) {
-				t.Errorf("Go 與 Python 的 Release Notes 路徑不能互相包含：%s 與 %s", goPath, pythonPath)
-			}
-		}
-	}
-
-	// 版號與發版範圍互不牽動：Python 的版號與後端程式變更不觸發 Backend Go CI，Go 的版號、程式與 AI 解析器檔案變更不觸發 Backend CI
-	goCI := loadWorkflowFile(t, backendGoCIFile)
-	pythonCI := loadWorkflowFile(t, backendCIFile)
-	goPush := triggerPaths(t, goCI, "push")
-	pythonPush := triggerPaths(t, pythonCI, "push")
-	for _, sample := range []string{"apps/backend/pyproject.toml", "apps/backend/src/app.py", "infra/params/prod-photo-resources.json", "infra/params/prod-api-gateway.json"} {
-		if anyGlobMatches(goPush, sample) {
-			t.Errorf("只改 Python 的檔案 %s 不能觸發 Backend Go CI (push)：Python 發版不能重新部署 Go", sample)
-		}
-	}
-	for _, sample := range []string{backendGoVersionFile, backendGoDockerfile, "apps/backend-go/parser.go", backendGoTemplate, backendGoParameterFile} {
-		if anyGlobMatches(pythonPush, sample) {
-			t.Errorf("只改 Go 的檔案 %s 不能觸發 Backend CI (push)：Go 發版不能牽動 Python 的正式部署", sample)
 		}
 	}
 }

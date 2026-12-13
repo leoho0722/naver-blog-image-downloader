@@ -20,7 +20,7 @@
 
 ## 2. 跨發版線的看守改成發版線表
 
-- [ ] 2.1 [after: 1.3] 新增 `infra/contract/workflows/release_lines_test.go`，用發版線表 `releaseLines()` 逐對檢查 design 列出的八條跨線規則：
+- [x] 2.1 [after: 1.3] 新增 `infra/contract/workflows/release_lines_test.go`，用發版線表 `releaseLines()` 逐對檢查 design 列出的八條跨線規則：
   - 表裡有 Backend、Backend Go、Platform 三條線，值從各自的呼叫端輸入讀出；Web 這一列只有 `webTagPrefix`。
   - 每條規則都要有一個反例測試：故意把兩條線的值設成重複或互相包含，確認那條規則會回報問題。
 
@@ -28,6 +28,18 @@
   - 在任務備註逐條列出每個被移除的斷言對應到哪條規則，沒有一條落空。
   - 反例測試全部回報預期的問題。
   - `go test -race -count=1 ./workflows` 通過。
+
+  > 2.1 被移除的斷言與規則對照（規則編號同 design「跨線規則改成對發版線表逐對檢查」）：
+  > - `TestBackendCDCallersPassSameRegion`（刪除）：每個呼叫端都傳非空的 `aws_region` → `TestReleaseLinesTableIsComplete`（前三列必要欄位非空）；三個區域相同 → 規則 4。
+  > - `TestBackendGoCDIsIndependentFromBackendCD`（刪除）：
+  >   - `component_name`、`version_file`、`tag_prefix` 不同 → 規則 1；tag 前綴互不為開頭 → 規則 2。
+  >   - `dockerfile_path`、`ecr_repository` 不同，`build_context` 不同且互不包含 → 規則 6。
+  >   - stack 名稱、模板、參數檔、映像參數不重複 → 規則 5；Release Notes 路徑互不包含 → 規則 7。
+  >   - Python 樣本不觸發 Backend Go CI、Go 樣本不觸發 Backend CI（push）→ 規則 8。舊樣本 `infra/params/prod-api-gateway.json` 改由 Platform 列的樣本對 Backend Go CI 檢查。
+  > - `TestPlatformCDIsIndependentFromOtherReleaseLines`（刪除）：元件名稱、版號檔、tag 前綴不同 → 規則 1；stack 名稱、模板、參數檔不同 → 規則 5；Release Notes 路徑互不包含 → 規則 7；四個 tag 前綴（含 Web）互不為開頭 → 規則 2。
+  > - `TestBackendGoCDConcurrencyGroupIsIndependent`、`TestPlatformCDConcurrencyGroupIsIndependent`（縮減，保留各自 group 寫法與 job `if` 的檢查）：合格 group 不等於別條線、運算式不含別條線的 group → 規則 3。
+  > - 原本標在兩個舊測試上的 scenario 註記（`backend-ai-photo-parser / Keep Python and Go releases independent`、`delivery-pipelines / Release a platform version`）移到 `TestReleaseLinesHaveNoCrossLineProblems`。
+  > - 驗證（devcontainer `boring_dijkstra`）：`gofmt -l .` 沒有輸出，`go vet ./...` 通過，`go test -race -count=1 ./...` 全部 ok；24 個反例子測試都回報預期的規則與兩條線名稱。`go test ./workflows -list` 和任務 1.1 前的清單相比，只少了上面三個刪除的測試。
 
 ## 3. 文件與完整檢查
 

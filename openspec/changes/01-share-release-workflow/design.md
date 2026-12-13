@@ -91,26 +91,27 @@
   - 名稱
   - 呼叫端 workflow 檔名
   - `component_name`、`version_file`、`tag_prefix`
-  - concurrency group（符合來源條件時的值）
+  - concurrency group（符合來源條件時的值），以及 group 的完整運算式（檢查不合格 run 那段也沒有借用別條線的 group）
   - 區域（沒有 AWS 的線留空）
   - stacks（模板、參數檔、映像參數）
-  - 建置目錄與 ECR repository（沒有映像的線留空）
+  - 建置目錄、Dockerfile 與 ECR repository（沒有映像的線留空）
   - Release Notes 路徑
-  - CI workflow 檔名，以及「只屬於這條線」的樣本路徑
+  - CI workflow 檔名、從它讀出的 push 觸發路徑，以及「只屬於這條線」的樣本路徑
+- **欄位比最初規劃多三個**：group 的完整運算式、Dockerfile、CI 的 push 觸發路徑。前兩個是為了保住舊測試的斷言（運算式不借用別條線的 group、Python 與 Go 的 Dockerfile 不同）；第三個讓第 8 條規則只讀表格，反例才能餵任意的表。
 - **各列的資料來源**：Backend、Backend Go、Platform 三列從各自的呼叫端輸入讀出，不另外寫死。Web 這一列在這個 change 只有 `tag_prefix`（沿用 `webTagPrefix`），其他欄位留空；02 再補齊。
 - **逐對檢查的規則**（欄位為空就略過那條規則）：
   1. `component_name`、`version_file`、`tag_prefix` 互不相同
   2. tag 前綴互不為開頭
-  3. concurrency group 互不相同
+  3. concurrency group 互不相同，任一條線的 group 運算式都不含另一條線的 group
   4. 有區域的線區域都相同
   5. stack 名稱、模板、參數檔互不重複，映像參數名稱不重複
-  6. 建置目錄互不包含，ECR repository 互不相同
+  6. 建置目錄互不包含，Dockerfile 與 ECR repository 互不相同
   7. Release Notes 路徑互不包含
   8. 只屬於一條線的樣本路徑不觸發另一條線的 CI（push）
 - **移除的舊斷言**：
   - `TestPlatformCDIsIndependentFromOtherReleaseLines`、`TestBackendGoCDIsIndependentFromBackendCD`、`TestBackendCDCallersPassSameRegion` 刪除。
   - 兩個 `...ConcurrencyGroupIsIndependent` 只刪除「和別條線不同」的比對，保留各自檢查 group 寫法的部分。
-- **防止漏規則**：tasks 1.4 要逐條列出每個被移除的斷言對應到表格的哪條規則。表格測試另外以「故意放入重複值」的反例確認每條規則都會失敗。
+- **防止漏規則**：tasks 2.1 要逐條列出每個被移除的斷言對應到表格的哪條規則。表格測試另外以「故意放入重複值」的反例確認每條規則都會失敗。
 - **理由**：歸檔的 change `04-add-platform-release-line` 的「後續事項」已排定這件事，理由是加入 Web 時不必再寫一份。
 
 ### 不 bump 版號
