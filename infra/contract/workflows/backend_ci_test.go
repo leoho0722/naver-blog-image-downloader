@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -111,9 +110,6 @@ var backendCIExcludedPaths = []string{
 	"infra/params/test-api-gateway.json",
 	"infra/contract/platform/api_gateway_test.go",
 }
-
-// cfnLintPin 比對 pip 的版本鎖定寫法 cfn-lint==X.Y.Z。
-var cfnLintPin = regexp.MustCompile(`^cfn-lint==[0-9]+\.[0-9]+\.[0-9]+$`)
 
 // triggerPaths 回傳 workflow 在某個事件 (例如 push、pull_request) 上設定的 paths 篩選清單，沒有設定時讓測試立刻失敗。
 func triggerPaths(t *testing.T, workflow *contract.Workflow, event string) []string {
@@ -238,8 +234,9 @@ func TestBackendCITriggerPaths(t *testing.T) {
 
 // TestBackendCITemplateChecksJob 確認 Backend CI 的模板檢查 job：
 // 只有 contents: read 權限、checkout 不保存憑證、沒有 environment 與 secret；
-// 以鎖定版本的 cfn-lint 檢查 photo-resources 模板 (而且只檢查它)：執行 cfn-lint 的步驟，run 去掉前後空白、把反斜線續行接回一行之後必須逐字等於 cfn-lint infra/photo-resources.yaml
+// 以 cfn-lint 檢查 photo-resources 模板 (而且只檢查它)：執行 cfn-lint 的步驟，run 去掉前後空白、把反斜線續行接回一行之後必須逐字等於 cfn-lint infra/photo-resources.yaml
 // (不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 exactRunProblem)，而且實際在 repo 根目錄執行；
+// cfn-lint 的安裝方式與版本不在這裡看守，由 TestSetupCfnLintActionPinsOneVersion、TestTemplateLintJobsUseSetupCfnLintAction 與 TestWorkflowsDoNotInstallCfnLintDirectly 負責；
 // 並在 infra/contract 目錄執行 go test：整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，
 // 指令與步驟的 run 都逐字等於 go test -race -count=1 . ./shared
 // (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；run 也不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，Go 版本取自 infra/contract/go.mod；
@@ -273,19 +270,6 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 		t.Errorf("模板檢查 job 的 checkout 必須設 persist-credentials: false，實際是 %q", checkout.With["persist-credentials"])
 	}
 
-	installStep, ok := findStep(steps, func(step stepView) bool {
-		return len(findCommands(step.Run, "pip", "install")) > 0
-	})
-	if !ok {
-		t.Fatalf("模板檢查 job 必須以 pip install 安裝 cfn-lint")
-	}
-	pinned := slices.ContainsFunc(findCommands(installStep.Run, "pip", "install")[0], func(token string) bool {
-		return cfnLintPin.MatchString(token)
-	})
-	if !pinned {
-		t.Errorf("cfn-lint 必須鎖定版本 (cfn-lint==X.Y.Z)，實際的安裝指令是 %q", findCommands(installStep.Run, "pip", "install"))
-	}
-
 	lintStep, ok := findStep(steps, func(step stepView) bool {
 		return len(findCommands(step.Run, "cfn-lint")) > 0
 	})
@@ -304,9 +288,6 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	linted := slices.Sorted(slices.Values(lintCommands[0][1:]))
 	if want := slices.Sorted(slices.Values(backendSharedTemplates)); !slices.Equal(linted, want) {
 		t.Errorf("cfn-lint 必須剛好檢查 photo-resources 模板 %q，實際檢查的是 %q", want, linted)
-	}
-	if installStep.Index >= lintStep.Index {
-		t.Errorf("必須先安裝 cfn-lint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, lintStep.Index+1)
 	}
 
 	setupGo, ok := findStep(steps, func(step stepView) bool {

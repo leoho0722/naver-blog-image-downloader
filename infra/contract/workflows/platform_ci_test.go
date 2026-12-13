@@ -227,8 +227,9 @@ func TestPlatformCICheckoutsDropCredentials(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
-// TestPlatformCITemplateLintJob 確認剛好一個 job (template-lint) 以鎖定版本的 cfn-lint 檢查平台模板：
-// 先安裝 Python，再 pip install cfn-lint==X.Y.Z (版本符合 cfnLintPin)，然後在 repo 根目錄執行 cfn-lint infra/platform/*.yaml，參數剛好是這一組；
+// TestPlatformCITemplateLintJob 確認剛好一個 job (template-lint) 以 cfn-lint 檢查平台模板：
+// 在 repo 根目錄執行 cfn-lint infra/platform/*.yaml，參數剛好是這一組；
+// cfn-lint 的安裝方式與版本不在這裡看守，由 TestSetupCfnLintActionPinsOneVersion、TestTemplateLintJobsUseSetupCfnLintAction 與 TestWorkflowsDoNotInstallCfnLintDirectly 負責；
 // 執行 cfn-lint 的步驟，run 去掉前後空白、把反斜線續行接回一行之後必須逐字等於 cfn-lint infra/platform/*.yaml
 // (不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，否則檢查沒有真的執行、或沒有決定步驟的結果，CI 仍然顯示成功，Platform CD 照樣部署；共用的比對規則見 exactRunProblem)；
 // 步驟實際的工作目錄必須是 repo 根目錄：以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
@@ -245,29 +246,6 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 		t.Errorf("job %s 不能設定 defaults：cfn-lint 必須在 repo 根目錄執行，預設的工作目錄會改變它的起點", platformCITemplateLintJob)
 	}
 
-	setupPython, ok := findStep(own, func(step stepView) bool {
-		return strings.HasPrefix(step.Uses, "actions/setup-python@")
-	})
-	if !ok {
-		t.Fatalf("job %s 必須以 actions/setup-python 安裝 Python，pip 才有固定的來源", platformCITemplateLintJob)
-	}
-
-	installStep, ok := findStep(own, func(step stepView) bool {
-		return len(findCommands(step.Run, "pip", "install")) > 0
-	})
-	if !ok {
-		t.Fatalf("job %s 必須以 pip install 安裝 cfn-lint", platformCITemplateLintJob)
-	}
-	pinned := slices.ContainsFunc(findCommands(installStep.Run, "pip", "install"), func(command []string) bool {
-		return slices.ContainsFunc(command, cfnLintPin.MatchString)
-	})
-	if !pinned {
-		t.Errorf("cfn-lint 必須鎖定版本 (cfn-lint==X.Y.Z)，實際的安裝指令是 %q", findCommands(installStep.Run, "pip", "install"))
-	}
-	if setupPython.Index >= installStep.Index {
-		t.Errorf("必須先安裝 Python (第 %d 個步驟) 再以 pip 安裝 cfn-lint (第 %d 個步驟)", setupPython.Index+1, installStep.Index+1)
-	}
-
 	lintStep, ok := findStep(own, func(step stepView) bool {
 		return len(findCommands(step.Run, "cfn-lint")) > 0
 	})
@@ -278,9 +256,6 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 	requireUnconditionalChecks(t, platformCITemplateLintJob, job, lintStep)
 	// run 必須只有那一個 cfn-lint 指令：只看抽出來的指令與參數，看不到前面的 exit 0、後面的 || true 這類 shell 控制流程
 	requireExactRun(t, lintStep, "cfn-lint "+platformCICfnLintPattern)
-	if installStep.Index >= lintStep.Index {
-		t.Errorf("必須先安裝 cfn-lint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, lintStep.Index+1)
-	}
 	// 以實際生效的工作目錄判斷 (空字串是 repo 根目錄)：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
 	requireStepWorkingDirectory(t, workflow, platformCITemplateLintJob, lintStep, "cfn-lint (infra/platform/*.yaml 以 repo 根目錄起算)", "")
 

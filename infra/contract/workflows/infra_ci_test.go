@@ -59,9 +59,6 @@ var infraCIKnownTemplates = []string{
 // infraCIReadOnly 是只有讀取權限的設定，workflow 層級與 job 層級的 permissions 都只能是這一組。
 var infraCIReadOnly = map[string]string{"contents": "read"}
 
-// infraCICfnLintPin 比對 pip 的版本鎖定寫法 cfn-lint==X.Y.Z，與 Backend CI 的寫法相同。
-var infraCICfnLintPin = regexp.MustCompile(`^cfn-lint==[0-9]+\.[0-9]+\.[0-9]+$`)
-
 // infraCIActionlintPin 比對 go install 的版本鎖定寫法 (套件路徑加上 @vX.Y.Z)，確保 actionlint 不會隨著上游新版而改變。
 var infraCIActionlintPin = regexp.MustCompile(`^github\.com/rhysd/actionlint/cmd/actionlint@v[0-9]+\.[0-9]+\.[0-9]+$`)
 
@@ -225,8 +222,9 @@ func TestInfraCICheckoutsDoNotPersistCredentials(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Leave the Python production stacks untouched by AI parser template changes
-// TestInfraCICfnLintCoversAllTemplates 確認 Infra CI 用鎖定版本的 cfn-lint，在 repo 根目錄檢查 infra/*.yaml 與 infra/platform/*.yaml，
+// TestInfraCICfnLintCoversAllTemplates 確認 Infra CI 用 cfn-lint，在 repo 根目錄檢查 infra/*.yaml 與 infra/platform/*.yaml，
 // 所以 AI 解析器模板的變更也會被檢查；這個檢查只讀檔案、不會部署任何東西，Python 正式 stack 不受影響。
+// cfn-lint 的安裝方式與版本不在這裡看守，由 TestSetupCfnLintActionPinsOneVersion、TestTemplateLintJobsUseSetupCfnLintAction 與 TestWorkflowsDoNotInstallCfnLintDirectly 負責。
 // 執行 cfn-lint 的步驟的 run 全文必須逐字等於 cfn-lint 加上 infraCICfnLintPattern (見 requireExactRun)。
 // 執行 cfn-lint 的步驟實際的工作目錄必須是 repo 根目錄：以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)。
 func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
@@ -236,17 +234,6 @@ func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 		t.Fatalf("Infra CI 必須剛好有一個 job 執行 cfn-lint，實際有 %d 個", len(lintJobs))
 	}
 	job := lintJobs[0]
-
-	installStep, ok := findStep(job.Steps, func(step stepView) bool {
-		return len(findCommands(step.Run, "pip", "install")) > 0
-	})
-	if !ok {
-		t.Fatalf("job %s 必須以 pip install 安裝 cfn-lint", job.Name)
-	}
-	installed := findCommands(installStep.Run, "pip", "install")[0]
-	if !slices.ContainsFunc(installed, infraCICfnLintPin.MatchString) {
-		t.Errorf("cfn-lint 必須鎖定版本 (cfn-lint==X.Y.Z)，實際的安裝指令是 %q", installed)
-	}
 
 	lintStep, ok := findStep(job.Steps, func(step stepView) bool {
 		return len(findCommands(step.Run, "cfn-lint")) > 0
@@ -258,9 +245,6 @@ func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 	requireUnconditionalChecks(t, job.Name, job.Node, lintStep)
 	// 步驟的 run 全文也必須逐字等於這一行：前面加 exit 0、後面加 || true 或多一行其他指令時，cfn-lint 指令本身仍然對，只有比對 run 全文才抓得到 (見 requireExactRun)
 	requireExactRun(t, lintStep, "cfn-lint "+infraCICfnLintPattern)
-	if installStep.Index >= lintStep.Index {
-		t.Errorf("必須先安裝 cfn-lint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, lintStep.Index+1)
-	}
 	// 以實際生效的工作目錄判斷 (空字串是 repo 根目錄)：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
 	requireStepWorkingDirectory(t, workflow, job.Name, lintStep, "cfn-lint (infra/*.yaml 以 repo 根目錄起算)", "")
 
@@ -290,80 +274,6 @@ func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 		if !covered {
 			t.Errorf("cfn-lint 的範圍 %s 沒有涵蓋模板 %s", infraCICfnLintPattern, template)
 		}
-	}
-}
-
-// cfnLintSource 是 TestCfnLintVersionMatchesAcrossCIs 要比對的一份 CI workflow。
-type cfnLintSource struct {
-	// name 是 CI 的顯示名稱，只用在失敗訊息。
-	name string
-	// file 是 workflow 的檔名，位於 .github/workflows 底下。
-	file string
-}
-
-// cfnLintPinsIn 回傳 workflow 每個 job 的 pip install 指令裡，符合 cfn-lint==X.Y.Z 的參數，依出現順序；找不到時回傳 nil。
-func cfnLintPinsIn(t *testing.T, workflow *contract.Workflow) []string {
-	t.Helper()
-	names, err := workflow.JobNames()
-	if err != nil {
-		t.Fatalf("%s 取得 job 清單失敗：%v", workflow.Path, err)
-	}
-	var pins []string
-	for _, name := range names {
-		for _, step := range jobSteps(t, mustJob(t, workflow, name), name) {
-			for _, command := range findCommands(step.Run, "pip", "install") {
-				for _, token := range command {
-					if infraCICfnLintPin.MatchString(token) {
-						pins = append(pins, token)
-					}
-				}
-			}
-		}
-	}
-	return pins
-}
-
-// TestCfnLintVersionMatchesAcrossCIs 確認 Backend CI、Infra CI 與 Platform CI 的 cfn-lint 版本完全相同：
-// 每份 workflow 的 pip install 裡剛好有一個 cfn-lint==X.Y.Z，三者的版本字串要一致。
-// 要升級時三處一起改；只改其中一處時，失敗訊息會列出三者的版本，讓人看出差在哪裡。
-func TestCfnLintVersionMatchesAcrossCIs(t *testing.T) {
-	sources := []cfnLintSource{
-		{name: "Backend CI", file: backendCIFile},
-		{name: "Infra CI", file: infraCIFile},
-		{name: "Platform CI", file: platformCIFile},
-	}
-	// versions 與 sources 同順序，是每份 workflow 寫的 cfn-lint 版本；沒有剛好一個版本時留空字串
-	versions := make([]string, len(sources))
-	listing := make([]string, 0, len(sources))
-	for i, source := range sources {
-		pins := cfnLintPinsIn(t, loadWorkflowFile(t, source.file))
-		if len(pins) == 1 {
-			versions[i] = pins[0]
-		} else {
-			t.Errorf("%s (%s) 必須剛好有一個 pip install cfn-lint==X.Y.Z，實際有 %d 個 (%q)", source.name, source.file, len(pins), pins)
-		}
-		version := versions[i]
-		if version == "" {
-			version = "沒有唯一的版本"
-		}
-		listing = append(listing, source.name+"："+version)
-	}
-
-	// 只比較找得到版本的 workflow；找不到的那份已經在上面回報過了
-	first := ""
-	mismatch := false
-	for _, version := range versions {
-		if version == "" {
-			continue
-		}
-		if first == "" {
-			first = version
-		} else if version != first {
-			mismatch = true
-		}
-	}
-	if mismatch {
-		t.Errorf("Backend CI、Infra CI 與 Platform CI 的 cfn-lint 版本必須完全相同，實際是 %s。要升級時三處一起改", strings.Join(listing, "、"))
 	}
 }
 

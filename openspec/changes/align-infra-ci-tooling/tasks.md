@@ -1,6 +1,6 @@
 ## 1. cfn-lint 改由本地 composite action 安裝
 
-- [ ] 1.1 依 design「cfn-lint 的看守改成檢查 action 與使用處」先改寫看守測試並確認失敗：
+- [x] 1.1 依 design「cfn-lint 的看守改成檢查 action 與使用處」先改寫看守測試並確認失敗：
   - 新增檢查：`.github/actions/setup-cfn-lint/action.yml` 剛好鎖定一個 `cfn-lint==X.Y.Z`；Backend CI、Infra CI、Platform CI 的模板檢查 job 在 checkout 之後、執行 cfn-lint 之前使用 `./.github/actions/setup-cfn-lint`；`.github/workflows/` 沒有任何步驟以 pip 安裝 cfn-lint。
   - 移除 `TestCfnLintVersionMatchesAcrossCIs`，以及 `backend_ci_test.go`、`infra_ci_test.go`、`platform_ci_test.go` 裡「`pip install` 鎖定版本」的斷言。
   - 失敗訊息只列 workflow、job 與步驟名稱。
