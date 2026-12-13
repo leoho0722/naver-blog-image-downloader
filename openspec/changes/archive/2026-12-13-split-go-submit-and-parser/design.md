@@ -94,6 +94,11 @@
 
 `submit_test.go` 拆完後刪除。
 
+封存前補充（2026-12-13，依 verify 與 review 的建議）：實作時有兩種情況，上面的規則沒有寫到，記下當時的做法：
+
+- **受測宣告不在這次拆檔範圍內的測試，跟著原本的測試內容走**：`TestS3JobStoreRequiresExplicitBucketName`、`TestS3JobStoreUsesNativeCreateAndUpdateConditions`（受測的是 `job_store.go`）放在 `submission_test.go`，`TestLambdaHandlerDirectErrorsUsePlainLanguage`（受測的是 `main.go`）放在 `http_test.go`。它們原本都在 `submit_test.go`，這次沒有另建 `job_store_test.go` 或 `main_test.go`。搬到名稱對應的測試檔追蹤在 #135。
+- **只被範圍外既有測試檔使用的替身與常數，也放 `helpers_test.go`**：例如 `wantParserUnavailableMessage` 只有 `worker_claim_test.go` 用，`wantResultTooLargeMessage` 只有 `job_state_test.go` 用。那兩個測試檔不在這次範圍內，所以不搬進去。
+
 考慮過的做法：只拆原始碼，測試檔不動。不採用：`submit_test.go` 會以一個已不存在的檔案命名，讀者找不到對應的程式，正是這次要解決的問題。
 
 ### README 用和 Python 相同的層次名稱
