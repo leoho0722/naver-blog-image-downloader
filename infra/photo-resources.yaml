@@ -106,8 +106,6 @@ Conditions:
   # 測試環境清除中斷的分段上傳 (s3:AbortMultipartUpload 權限，只有打包服務角色需要，照片函式沒有 packages/* 的權限)；正式環境沒有。
   # 儲存桶的生命週期規則在 photo-storage 模板，那裡有一個同名條件，兩份模板各自推得一次。
   CleanUpIncompleteUploads: !Equals [!Ref Environment, test]
-  # 測試環境允許對整個儲存桶做 s3:ListBucket (確認物件是否存在，照片函式與打包服務角色都有)；正式環境沒有任何 s3:ListBucket 權限。
-  AllowBucketObjectCheck: !Equals [!Ref Environment, test]
 
   # --- 由參數推得 ---
   # Mappings 的 DebugMode 不是空字串時，Python 函式才設定 DEBUG_MODE。
@@ -173,7 +171,7 @@ Resources:
                 - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-python-photo-parser:*"
 
   # 存取 S3、自呼叫與呼叫打包服務的受管政策 (正式環境是 naver-blog-downloader-async-policy)。
-  # 照片函式的 S3 權限只有任務暫存檔 (jobs/*) 加上測試環境的儲存桶列舉；packages/* 的任何權限都由打包服務的角色負責，這份政策不給。
+  # 照片函式的 S3 權限只有任務暫存檔 (jobs/*) 加上整個儲存桶的列舉 (s3:ListBucket，兩個環境都有)；packages/* 的任何權限都由打包服務的角色負責，這份政策不給。
   PythonPolicy:
     Type: AWS::IAM::ManagedPolicy
     DeletionPolicy: RetainExceptOnCreate
@@ -201,17 +199,15 @@ Resources:
               - "arn:${AWS::Partition}:s3:::${BucketName}/jobs/*"
               - BucketName:
                   Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-          # 測試環境：確認物件是否存在需要對整個儲存桶的列舉權限。
-          - !If
-            - AllowBucketObjectCheck
-            - Sid: S3BucketObjectCheck
-              Effect: Allow
-              Action: s3:ListBucket
-              Resource: !Sub
-                - "arn:${AWS::Partition}:s3:::${BucketName}"
-                - BucketName:
-                    Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-            - !Ref AWS::NoValue
+          # 讓函式讀不到物件時 S3 回 NoSuchKey（程式據此回「任務不存在」）；沒有這個權限時，S3 會回 AccessDenied，
+          # API 就會回 500。兩個環境都需要，所以一律加入，不依環境區分。
+          - Sid: S3BucketObjectCheck
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !Sub
+              - "arn:${AWS::Partition}:s3:::${BucketName}"
+              - BucketName:
+                  Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
           # 自呼叫 (以非同步方式呼叫自己跑背景工作)：同時涵蓋不帶版本的函式 ARN 與任何帶版本或別名 (alias) 的 ARN (:*)，
           # 日後改用 alias 或版本 ARN 時自呼叫才不會被拒絕。
           - Sid: LambdaSelfInvoke
@@ -382,17 +378,15 @@ Resources:
                     - BucketName:
                         Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
                 - !Ref AWS::NoValue
-              # 測試環境：確認物件是否存在需要對整個儲存桶的列舉權限 (條件與照片函式的政策相同)。
-              - !If
-                - AllowBucketObjectCheck
-                - Sid: S3BucketObjectCheck
-                  Effect: Allow
-                  Action: s3:ListBucket
-                  Resource: !Sub
-                    - "arn:${AWS::Partition}:s3:::${BucketName}"
-                    - BucketName:
-                        Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-                - !Ref AWS::NoValue
+              # 讓打包服務讀不到打包文件時 S3 回 NoSuchKey（程式據此回「打包任務不存在」）；沒有這個權限時，S3 會回 AccessDenied，
+              # 讓請求變成 500。兩個環境都需要，所以一律加入，與照片函式的政策相同。
+              - Sid: S3BucketObjectCheck
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${BucketName}"
+                  - BucketName:
+                      Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
               # 自呼叫 (打包服務以非同步方式呼叫自己跑背景打包工作)：只能呼叫自己，
               # 同時涵蓋不帶版本的函式 ARN 與任何帶版本或別名 (alias) 的 ARN (:*)。
               # ARN 由衍生名稱組成，不用 GetAtt 指向自己的函式：函式依賴這個角色，用名稱組成才不會互相依賴。
