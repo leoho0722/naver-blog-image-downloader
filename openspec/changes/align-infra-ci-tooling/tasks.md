@@ -7,7 +7,7 @@
 
   驗證：在 devcontainer `boring_dijkstra` 的 `infra/contract` 執行 `go test -race -count=1 ./workflows -run 'CfnLint|TemplateLint'`，新測試失敗，原因是 action 還不存在，不是編譯錯誤。
 - [x] 1.2 [after: 1.1] 依 design「cfn-lint 改由本地 composite action 安裝」實作：新增 `.github/actions/setup-cfn-lint/action.yml`（Python `3.12`、`cfn-lint==1.61.0`），三個 CI 的模板檢查 job 改用它，並刪除各自的 Set up Python 與 Install cfn-lint 兩步。cfn-lint 的版本與檢查的模板都不變。驗證：1.1 的測試通過；`actionlint` 沒有錯誤；以 `git grep -n "cfn-lint==" .github` 確認只剩 action 一處。
-- [ ] 1.3 [after: 1.2, 2.1] 依 design「cfn-lint 改由本地 composite action 安裝」的觸發範圍，讓只改 action 的 PR 也會觸發三個 CI：Backend CI、Infra CI、Platform CI 的 push 與 pull_request 觸發路徑都加上 `.github/actions/setup-cfn-lint/**`（Backend CI、Platform CI 加在各自 workflow 檔那一行之後，Infra CI 加在 `.github/workflows/**` 之後），並同步更新 `backend_ci_test.go` 的 `backendCITriggerPaths`、`TestPlatformCITriggerPaths` 與 `TestInfraCITriggers` 的預期清單。驗證：三個觸發測試的預期清單都包含這個路徑且在 devcontainer 通過；`actionlint` 沒有錯誤。
+- [x] 1.3 [after: 1.2, 2.1] 依 design「cfn-lint 改由本地 composite action 安裝」的觸發範圍，讓只改 action 的 PR 也會觸發三個 CI：Backend CI、Infra CI、Platform CI 的 push 與 pull_request 觸發路徑都加上 `.github/actions/setup-cfn-lint/**`（Backend CI、Platform CI 加在各自 workflow 檔那一行之後，Infra CI 加在 `.github/workflows/**` 之後），並同步更新 `backend_ci_test.go` 的 `backendCITriggerPaths`、`TestPlatformCITriggerPaths` 與 `TestInfraCITriggers` 的預期清單。驗證：三個觸發測試的預期清單都包含這個路徑且在 devcontainer 通過；`actionlint` 沒有錯誤。
 
 ## 2. Infra CI 的格式自動修正
 

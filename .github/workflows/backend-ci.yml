@@ -27,6 +27,8 @@ on:
       - 'infra/contract/go.mod'
       - 'infra/contract/go.sum'
       - '.github/workflows/backend-ci.yml'
+      # cfn-lint 的版號寫在 .github/actions/setup-cfn-lint/action.yml，只升級 cfn-lint 的 PR 也要觸發檢查。
+      - '.github/actions/setup-cfn-lint/**'
   pull_request:
     branches: [main]
     paths:
@@ -46,6 +48,8 @@ on:
       - 'infra/contract/go.mod'
       - 'infra/contract/go.sum'
       - '.github/workflows/backend-ci.yml'
+      # cfn-lint 的版號寫在 .github/actions/setup-cfn-lint/action.yml，只升級 cfn-lint 的 PR 也要觸發檢查。
+      - '.github/actions/setup-cfn-lint/**'
   workflow_dispatch:
 
 # GITHUB_TOKEN 在整份 workflow 都只給讀取權限，沒有任何 job 能用它寫入；

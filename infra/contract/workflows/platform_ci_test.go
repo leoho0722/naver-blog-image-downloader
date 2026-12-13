@@ -40,7 +40,7 @@ var platformCIContractPackages = []string{".", "./platform"}
 
 // platformCIExpectedPaths 是 Platform CI 的 push 與 pull_request 觸發路徑，必須恰好等於這份清單 (元素與順序都相同)：
 // 平台模板與版號檔 (infra/platform 底下的全部，含 VERSION)、API Gateway 的兩個參數檔 (測試與正式)、photo-storage 的兩個參數檔 (測試與正式)、
-// 平台的一致性檢查 (infra/contract/platform)、根套件的 Go 檔案與 Go 模組檔，以及 Platform CI 這份 workflow 本身。
+// 平台的一致性檢查 (infra/contract/platform)、根套件的 Go 檔案與 Go 模組檔、cfn-lint 的安裝 action (.github/actions/setup-cfn-lint/**)，以及 Platform CI 這份 workflow 本身。
 var platformCIExpectedPaths = []string{
 	"infra/platform/**",
 	"infra/params/prod-api-gateway.json",
@@ -52,6 +52,7 @@ var platformCIExpectedPaths = []string{
 	"infra/contract/go.mod",
 	"infra/contract/go.sum",
 	".github/workflows/platform-ci.yml",
+	".github/actions/setup-cfn-lint/**",
 }
 
 // platformCIIncludedSamples 是實際的檔案路徑，變更時一定要觸發 Platform CI：

@@ -1,6 +1,7 @@
 name: Infra CI
 
 # 檢查基礎設施的檔案：infra/ 底下的 CloudFormation 模板、infra/contract 的格式與靜態檢查、整個 infra/contract 模組的測試，以及 .github/workflows/ 底下的 workflow 檔。
+# cfn-lint 的版號寫在 .github/actions/setup-cfn-lint/action.yml，只升級 cfn-lint 的 PR 也要觸發檢查。
 # 這個 workflow 只檢查、不部署；任何部署流程 (CD) 都不會以 workflow_run 監聽它，所以它的結果不會觸發部署。
 on:
   push:
@@ -8,11 +9,13 @@ on:
     paths:
       - 'infra/**'
       - '.github/workflows/**'
+      - '.github/actions/setup-cfn-lint/**'
   pull_request:
     branches: [main]
     paths:
       - 'infra/**'
       - '.github/workflows/**'
+      - '.github/actions/setup-cfn-lint/**'
   workflow_dispatch:
 
 # 整個 workflow 只給讀取權限：不寫入 repo，也沒有任何 AWS 權限

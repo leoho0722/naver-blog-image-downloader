@@ -56,8 +56,8 @@ const (
 // 之後新增子套件也會自動被執行，不會因為漏列而沒有任何 CI 檢查它。
 var infraCIContractPackages = []string{"./..."}
 
-// infraCIRequiredPaths 是 Infra CI 的 push 與 pull_request 觸發路徑都必須包含的樣式：infra/ 與 workflow 檔的任何變更都要檢查。
-var infraCIRequiredPaths = []string{"infra/**", ".github/workflows/**"}
+// infraCIRequiredPaths 是 Infra CI 的 push 與 pull_request 觸發路徑都必須包含的樣式：infra/、workflow 檔與 cfn-lint 的安裝 action 的任何變更都要檢查。
+var infraCIRequiredPaths = []string{"infra/**", ".github/workflows/**", ".github/actions/setup-cfn-lint/**"}
 
 // infraCISamplePaths 是實際的檔案路徑，變更時 Infra CI 都必須被觸發：AI 解析器模板、共用的 Go 模組與另一份 workflow 檔。
 var infraCISamplePaths = []string{
@@ -257,7 +257,7 @@ func requireInfraCIGofmtCheckStep(t *testing.T, workflow *contract.Workflow, job
 	}
 }
 
-// TestInfraCITriggers 確認 Infra CI 只在 push 與 pull_request 到 main、而且 infra/ 或 workflow 檔有變更時執行，
+// TestInfraCITriggers 確認 Infra CI 只在 push 與 pull_request 到 main、而且 infra/、workflow 檔或 cfn-lint 的安裝 action 有變更時執行，
 // 除此之外只允許再加上 workflow_dispatch。
 func TestInfraCITriggers(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
