@@ -14,7 +14,8 @@
 
 - [x] 4.1 依決策「Python 版號 minor」，在 `apps/backend` 執行 `uv version --bump minor`，`pyproject.toml` 與 `uv.lock` 的專案版號一起從 apply 當時的版號升一個 minor（目前是 `2.1.7` → `2.2.0`）；驗證：在 devcontainer 執行 `tests.test_build_config_versions` 通過，且 `uv sync --locked` 成功。
 - [x] 4.2 [after: 2.1, 3.1] 更新 `apps/backend/README.md` 的 API 說明（`blog_url` 的規則、缺少與不合格的兩種 400 訊息、存入時去掉前後空白）與 `apps/backend/CLAUDE.md`（`routes/photos.py`、擷取 worker 的開始前檢查加上網址檢查與 `extraction_rejected`、新模組 `blog_url.py` 的說明）；驗證：內容審查，文件寫的訊息文字、事件名稱與原因和程式的常數逐字相同。
-- [ ] 4.3 [after: 4.1, 4.2] 完整檢查：在 devcontainer 的 `apps/backend` 執行 `PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests`、`uv run --no-sync ruff check .`、`uv run --no-sync ruff format --check .`，並在主目錄執行 `spectra validate validate-extraction-blog-url`；驗證：四個指令都成功，記下 unittest 的測試數。
+- [x] 4.3 [after: 4.1, 4.2] 完整檢查：在 devcontainer 的 `apps/backend` 執行 `PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests`、`uv run --no-sync ruff check .`、`uv run --no-sync ruff format --check .`，並在主目錄執行 `spectra validate validate-extraction-blog-url`；驗證：四個指令都成功，記下 unittest 的測試數。
+  - 4.3 紀錄（2026-12-13，devcontainer `boring_dijkstra`）：unittest 353 個測試全部通過；`ruff check` 沒有問題；`ruff format --check` 58 個檔案都已格式化；`spectra validate validate-extraction-blog-url` 通過。
 
 ## 5. 部署後確認
 
