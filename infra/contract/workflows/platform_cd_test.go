@@ -85,6 +85,19 @@ var platformCDReleaseNotesPaths = []string{
 // 刻意不含測試環境的參數檔，它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它。
 var platformCDSkipNoticePaths = []string{platformTemplateDirectory, platformPhotoStorageParameterFile, platformAPIGatewayParameterFile}
 
+// platformDeployContentPaths 是 Platform CD 的部署內容 (design 的表格)，也就是驗證輸入的步驟輸出的 deploy_content_paths：
+// 沒有映像，所以只有 stacks 每一行的模板與正式參數檔，依 stacks 的順序 (photo-storage 在前，API Gateway 在後)。
+var platformDeployContentPaths = []string{
+	// photo-storage 的模板
+	platformPhotoStorageTemplate,
+	// photo-storage 的正式參數檔
+	platformPhotoStorageParameterFile,
+	// API Gateway 的模板
+	platformAPIGatewayTemplate,
+	// API Gateway 的正式參數檔
+	platformAPIGatewayParameterFile,
+}
+
 // platformCDInputNames 是 Platform CD 呼叫端傳給 reusable workflow 的輸入名稱，不多也不少：
 // 沒有 dockerfile_path、build_context、ecr_repository 三個映像輸入。
 var platformCDInputNames = []string{
@@ -322,6 +335,28 @@ func TestPlatformCDPassesNoImageInputs(t *testing.T) {
 		if !slices.Contains(conditionClauses(step.If), backendHasImageCondition) {
 			t.Errorf("步驟 %q 的 if 必須含有 %q：沒有映像 (Platform CD) 時不能執行它，實際是 %q", step.Name, backendHasImageCondition, step.If)
 		}
+	}
+}
+
+// TestPlatformCDPassesNoImageSourcePaths 確認 Platform CD 沒有映像，所以不傳 image_source_paths (沒有映像時它必須留空)：
+// 呼叫端的輸入沒有 image_source_paths，部署內容就只有 stacks 每一行的模板與正式參數檔 (platformDeployContentPaths，由驗證輸入的步驟輸出，
+// 實際輸出由 image_inputs_behavior_test.go 執行腳本檢查)；而且 stacks 的模板與正式參數檔剛好就是 platformDeployContentPaths 的內容 (依序)。
+func TestPlatformCDPassesNoImageSourcePaths(t *testing.T) {
+	inputs := platformCallerInputs(t)
+	if value, given := inputs["image_source_paths"]; given {
+		t.Errorf("Platform CD 沒有映像，不能傳入 image_source_paths (實際傳了 %q)：沒有映像時它必須留空", value)
+	}
+
+	stacks, problems := parseStackLinesWithImage(inputs["stacks"], false)
+	for _, problem := range problems {
+		t.Errorf("呼叫端傳入的 stacks 不符規定：%s", problem)
+	}
+	var files []string
+	for _, stack := range stacks {
+		files = append(files, stack.Template, stack.ParameterFile)
+	}
+	if !slices.Equal(files, platformDeployContentPaths) {
+		t.Errorf("Platform CD 的部署內容必須依序剛好是 stacks 每一行的模板與正式參數檔 %q (design 的表格)，stacks 實際給出 %q", platformDeployContentPaths, files)
 	}
 }
 

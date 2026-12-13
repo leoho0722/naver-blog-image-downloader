@@ -90,7 +90,8 @@ jobs:
       version_format: plain-text
       # tag 是 platform-v<版號>。這個前綴和 backend-v、backend-go-v、web-v 互不為開頭，找「上一個 tag」時不會混到其他發版線的 tag
       tag_prefix: platform-v
-      # 沒有映像：dockerfile_path、build_context、ecr_repository 三個輸入一個都不傳（三個都填或都不填，平台一個都不填）
+      # 沒有映像：dockerfile_path、build_context、ecr_repository 三個輸入一個都不傳（三個都填或都不填，平台一個都不填），
+      # 映像來源 image_source_paths 也不傳（沒有映像時必須留空）：部署內容只有下面 stacks 每一行的模板與參數檔
       # 區域不是機密。AWS_REGION 目前只是 production environment 的變數，呼叫的 job 沒有 environment、讀不到它，
       # 所以直接寫出，值與那個變數相同。
       # 區域沒有單一來源：backend-cd.yml 與 backend-go-cd.yml 也各寫了一份，三份必須相同，

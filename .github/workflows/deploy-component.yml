@@ -13,6 +13,13 @@ name: Deploy Component
 # 驗證步驟已確認三個映像輸入「都填或都不填」，所以 ecr_repository 有填就代表有映像，不需要另外在 job 之間傳遞狀態，
 # 兩個 job 也不可能對「有沒有映像」做出不同的判斷。
 #
+# 「部署內容」：同一個版號底下，正式環境部署的一定是 main 上最新的部署內容。部署內容是一組 git pathspec，由兩部分組成：
+# - stacks 每一行的模板與參數檔（依 stacks 的順序），由驗證輸入的步驟（Validate inputs）從已驗證的 stacks 取得，呼叫端不必重複填寫；
+# - 輸入 image_source_paths：建置映像用到的來源，有映像時必填、沒有映像時必須留空，要和 Dockerfile 與 .dockerignore 一致。
+# 驗證輸入的步驟把它們依序以多行輸出 deploy_content_paths，build job 再輸出給 deploy job。
+# 要部署時（版號的 tag 還不存在），build job 與 deploy job 都比對部署內容和 origin/main 是否相同，不同就失敗（步驟 Verify deployed content ...）；
+# 略過時（tag 已存在），build job 比對部署內容和 tag 所在的 commit，不同就輸出 warning（步驟 Warn if deployed content changed ...），不讓 run 失敗。
+#
 # 這個 workflow 只能被別的 workflow 以 workflow_call 呼叫（目前是 Backend CD、Backend Go CD 與 Platform CD，其中 Platform CD 沒有映像），自己不會被任何事件觸發。
 # 以 `uses: ./.github/workflows/…` 呼叫時，被呼叫的 workflow 來自呼叫端的 commit；
 # 呼叫端以 workflow_run 觸發時，那個 commit 是 main 的最新 commit，所以這裡的部署步驟一律來自 main，
@@ -93,6 +100,17 @@ on:
       # 它是否為空字串，同時決定 build 與 deploy 兩個 job 有沒有映像相關的步驟
       ecr_repository:
         description: "選填，三個映像輸入都填或都不填。正式 ECR repository 的名稱"
+        required: false
+        default: ""
+        type: string
+      # 建置映像用到的來源，每行一個 git pathspec，用來判斷「部署內容」有沒有變更（見檔頭的說明）：
+      # - 有映像（三個映像輸入都填）時必填，沒有映像時必須留空。
+      # - 每一行是 build_context 本身或它底下的路徑，可以加 :(exclude) 前綴表示排除（例如測試檔與文件不會進到映像，就排除它們）；
+      #   路徑只能含英數字、.、_、-、/ 與 *，不能含 ..；至少要有一行不是 :(exclude)。
+      # - 要和 Dockerfile 實際複製的檔案、.dockerignore 放行的檔案一致：漏列的檔案改了不會被當成部署內容的變更，
+      #   多列的檔案（例如測試檔）改了會被誤當成還沒部署的變更。改 Dockerfile 或 .dockerignore 時要一起改這個輸入。
+      image_source_paths:
+        description: "選填，有映像時必填、沒有映像時必須留空。建置映像用到的來源，每行一個 git pathspec，必須是 build_context 本身或它底下的路徑，可加 :(exclude) 前綴排除；要和 Dockerfile 與 .dockerignore 一致"
         required: false
         default: ""
         type: string
@@ -199,6 +217,9 @@ jobs:
       image_tag: ${{ steps.version.outputs.image_tag }}
       # tag 已存在而且 on_tag_exists 是 skip 時為 true：deploy 與 release 都會被略過
       skip: ${{ steps.version.outputs.skip }}
+      # 部署內容：stacks 每一行的模板與參數檔，再接 image_source_paths 的每一行，多行，每行一個 git pathspec；
+      # 由驗證輸入的步驟寫出，deploy job 用它再比對一次部署內容
+      deploy_content_paths: ${{ steps.inputs.outputs.deploy_content_paths }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -223,7 +244,11 @@ jobs:
 
       # 呼叫端傳入的輸入先嚴格驗證：設定錯誤要在建置映像之前就被發現，而不是推送映像或更新 stack 之後才發現。
       # 三個 job 的輸入都來自同一次呼叫，在這裡驗證通過，後面的 job 就不必重複驗證（deploy 另外檢查 secret，那是這裡看不到的）。
+      #
+      # 這個步驟也算出「部署內容」（見檔頭的說明）並以 deploy_content_paths 輸出：stacks 每一行的模板與參數檔，再接映像來源。
+      # 它有 id，build job 後面的步驟與 job 輸出才取得到它。
       - name: Validate inputs
+        id: inputs
         env:
           # 以下是呼叫端傳入的輸入；Dockerfile、建置目錄與 repository 名稱（三個映像輸入，可能是空字串）已在 workflow 層級的 env
           COMPONENT_NAME: ${{ inputs.component_name }}
@@ -235,6 +260,7 @@ jobs:
           RELEASE_NOTES_PATHS: ${{ inputs.release_notes_paths }}
           ON_TAG_EXISTS: ${{ inputs.on_tag_exists }}
           SKIP_NOTICE_PATHS: ${{ inputs.skip_notice_paths }}
+          IMAGE_SOURCE_PATHS: ${{ inputs.image_source_paths }}
         run: |
           set -euo pipefail
 
@@ -272,6 +298,30 @@ jobs:
             done <<< "$value"
             if [ "$needs_one" = "yes" ] && [ "$count" -eq 0 ]; then
               fail_input "輸入 ${name} 至少要有一個路徑"
+            fi
+          }
+
+          # 映像來源（輸入 image_source_paths）的一行：git pathspec 的排除寫法是加上 :(exclude) 前綴。
+          # 去掉排除前綴之後的路徑必須符合三項規定，不符就失敗（只在有映像時呼叫，這時建置目錄 BUILD_CONTEXT 已經驗證過格式）：
+          # - 只能含英數字、.、_、-、/ 與 *（* 是 git pathspec 的萬用字元），所以不會有空白、分號、$ 等 shell 的特殊字元；
+          # - 不能含 ..，不能用 .. 跳到別的目錄；
+          # - 必須是建置目錄本身，或以「建置目錄/」開頭的路徑；
+          #   比對時連斜線一起比，所以 apps/example-other 不算在建置目錄 apps/example 底下。
+          EXCLUDE_PREFIX=':(exclude)'
+          IMAGE_SOURCE_PATTERN='^[A-Za-z0-9._/*-]+$'
+          require_image_source() {
+            local line="$1" path="$1"
+            if [[ "$line" == "$EXCLUDE_PREFIX"* ]]; then
+              path="${line#"$EXCLUDE_PREFIX"}"
+            fi
+            if ! [[ "$path" =~ $IMAGE_SOURCE_PATTERN ]]; then
+              fail_input "輸入 image_source_paths 的這一行只能含英數字、.、_、-、/ 與 *（排除行可以加 ${EXCLUDE_PREFIX} 前綴），目前是「${line}」"
+            fi
+            if [[ "$path" == *..* ]]; then
+              fail_input "輸入 image_source_paths 不能含有 ..，目前是「${line}」"
+            fi
+            if [ "$path" != "$BUILD_CONTEXT" ] && [[ "$path" != "$BUILD_CONTEXT"/* ]]; then
+              fail_input "輸入 image_source_paths 的每一行都必須是建置目錄 ${BUILD_CONTEXT} 本身或它底下的路徑，目前是「${line}」"
             fi
           }
 
@@ -327,6 +377,8 @@ jobs:
           STACK_COUNT=0
           IMAGE_STACK_COUNT=0
           SEEN_STACKS=" "
+          # 部署內容：先放每個 stack 的模板與參數檔（依 stacks 的順序），映像來源在迴圈之後接上去
+          DEPLOY_CONTENT=()
           while IFS= read -r LINE; do
             if [ -z "$LINE" ]; then
               continue
@@ -348,6 +400,7 @@ jobs:
             if [ ! -f "$PARAMETER_FILE" ]; then
               fail_input "stack ${STACK_NAME} 的參數檔 ${PARAMETER_FILE} 在這次部署的 commit 裡不存在"
             fi
+            DEPLOY_CONTENT+=("$TEMPLATE_FILE" "$PARAMETER_FILE")
             STACK_COUNT=$((STACK_COUNT + 1))
             if [ -n "$IMAGE_PARAMETER" ]; then
               IMAGE_STACK_COUNT=$((IMAGE_STACK_COUNT + 1))
@@ -365,7 +418,37 @@ jobs:
             fail_input "沒有映像時，輸入 stacks 不能有 stack 接收映像參數，目前有 ${IMAGE_STACK_COUNT} 個；沒有映像就沒有映像位置可以傳給它"
           fi
 
-          echo "輸入檢查通過：${STACK_COUNT} 個 stack"
+          # 映像來源（輸入 image_source_paths）：有映像時必填，沒有映像時必須留空，設定錯誤在建置之前就失敗。
+          # 空白行略過（YAML 的多行文字結尾一定有換行）；每一行都要符合 require_image_source 的規定，依序接在部署內容後面。
+          # 排除行（:(exclude) 前綴）只負責去掉不算部署內容的檔案，所以至少要有一行不是排除行，否則部署內容裡沒有任何映像來源。
+          IMAGE_SOURCE_INCLUDED=0
+          while IFS= read -r LINE; do
+            if [ -z "$LINE" ]; then
+              continue
+            fi
+            if [ "$IMAGE_INPUT_COUNT" -eq 0 ]; then
+              fail_input "沒有映像時，輸入 image_source_paths 必須留空，目前有「${LINE}」；沒有映像就沒有映像來源可以比對"
+            fi
+            require_image_source "$LINE"
+            if [[ "$LINE" != "$EXCLUDE_PREFIX"* ]]; then
+              IMAGE_SOURCE_INCLUDED=$((IMAGE_SOURCE_INCLUDED + 1))
+            fi
+            DEPLOY_CONTENT+=("$LINE")
+          done <<< "$IMAGE_SOURCE_PATHS"
+          if [ "$IMAGE_INPUT_COUNT" -eq 3 ] && [ "$IMAGE_SOURCE_INCLUDED" -eq 0 ]; then
+            fail_input "有映像時，輸入 image_source_paths 至少要有一行不是 ${EXCLUDE_PREFIX} 排除行，否則部署內容裡沒有任何映像來源"
+          fi
+
+          # 把部署內容寫成步驟輸出 deploy_content_paths（多行，每行一個 git pathspec），build job 的步驟、job 輸出與 deploy job 都取用它。
+          # 多行的輸出要用 名稱<<分隔字串 的寫法，到單獨一行的分隔字串為止；分隔字串加上隨機數字，內容裡不會剛好出現一行和它相同的文字。
+          DEPLOY_CONTENT_DELIMITER="deploy_content_paths_end_${RANDOM}${RANDOM}${RANDOM}"
+          {
+            echo "deploy_content_paths<<${DEPLOY_CONTENT_DELIMITER}"
+            printf '%s\n' "${DEPLOY_CONTENT[@]}"
+            echo "${DEPLOY_CONTENT_DELIMITER}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "輸入檢查通過：${STACK_COUNT} 個 stack，部署內容共 ${#DEPLOY_CONTENT[@]} 個路徑"
           if [ "$IMAGE_INPUT_COUNT" -eq 0 ]; then
             echo "這條發版線沒有映像（dockerfile_path、build_context、ecr_repository 都沒有填）：不建置、不推送映像，只更新 stack"
           fi
@@ -456,6 +539,61 @@ jobs:
             echo "skip=${SKIP}"
           } >> "$GITHUB_OUTPUT"
 
+      # 要部署時（沒有略過，版號的 tag 還不存在，而且版號等於 main 宣告的版號），部署內容必須等於 origin/main，不同就失敗，不建置、不推送映像。
+      # 版號步驟只比對版號：上一個步驟（Verify commit is on main）已確認這次的 commit 是 origin/main 的祖先，
+      # 所以內容不同，只可能是 main 上之後的 commit 以同一個版號改了部署內容（部署內容的組成見檔頭的說明）。
+      # deploy job 取得 AWS 憑證之前還有一個逐字相同的步驟（Verify deployed content still matches main），縮小 build 到部署之間 main 又前進的時間窗。
+      - name: Verify deployed content matches main
+        if: steps.version.outputs.skip == 'false'
+        env:
+          # 部署內容：stacks 每一行的模板與參數檔，再接映像來源，每行一個 git pathspec，由驗證輸入的步驟輸出
+          DEPLOY_CONTENT_PATHS: ${{ steps.inputs.outputs.deploy_content_paths }}
+        run: |
+          set -euo pipefail
+
+          # 比對部署內容和 main 最新的內容。build job 與 deploy job 各有一份這個步驟，GitHub Actions 的步驟之間不能共用 shell 腳本，
+          # 所以各留一份，兩份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
+          #
+          # 內容不同時讓步驟失敗，不是略過：這次的 commit 部署的是 main 上已經被取代的內容，
+          # 如果照常部署並建立這個版號的 tag，正式環境就會是舊內容；之後 main 最新 commit 的 run 只看到版號已經有 tag 就略過，
+          # 新的內容永遠不會部署。失敗就不會建立 tag，main 最新 commit 的 run 才會接著部署這個版號。
+          # 這個失敗的紅色結果是這個 run 唯一的提醒，所以錯誤訊息直接寫出之後要怎麼確認。
+
+          # 重新取得 main，才看得到這個 run 開始之後才合併的 commit；
+          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch，取不到時步驟失敗，不會放行
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+
+          # 部署內容：每行一個 git pathspec，空白行略過
+          PATHSPECS=()
+          while IFS= read -r LINE; do
+            if [ -n "$LINE" ]; then
+              PATHSPECS+=("$LINE")
+            fi
+          done <<< "$DEPLOY_CONTENT_PATHS"
+          if [ "${#PATHSPECS[@]}" -eq 0 ]; then
+            echo "::error::沒有收到部署內容的路徑，無法比對部署內容。這次不會推送映像，也不會更新任何 stack"
+            exit 1
+          fi
+
+          # git diff --quiet 的結束碼：0 是沒有差異，1 是有差異，其他是比對指令本身失敗（例如路徑寫法 git 不認得）。
+          # 結束碼先存下來再判斷，結束碼 1 時 set -e 才不會直接中止步驟，三種結果各自輸出自己的說明
+          DIFF_STATUS=0
+          git diff --quiet origin/main HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
+          case "$DIFF_STATUS" in
+            0)
+              echo "部署內容和 main 目前的內容相同"
+              ;;
+            1)
+              echo "::error::部署內容和 main 目前的內容不同：main 上同一個版號已經有較新的部署內容。這次不會推送映像、不會更新任何 stack，也不會建立 tag 或 Release。main 最新 commit 的 CD run 會部署這個版號；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不同的檔案列在下面"
+              git diff --name-only origin/main HEAD -- "${PATHSPECS[@]}"
+              exit 1
+              ;;
+            *)
+              echo "::error::無法比對部署內容和 main 目前的內容（git diff 的結束碼是 ${DIFF_STATUS}）。這次不會推送映像，也不會更新任何 stack"
+              exit 1
+              ;;
+          esac
+
       # 版號已發布而略過時，說明這次沒有部署任何東西；若呼叫端指定了要留意的路徑，也逐一註明自該 tag 以來每個路徑有沒有變更，
       # 讓讀的人分辨是哪個路徑有變更（例如 Go 程式、模板或參數檔改了卻沒有 bump 版號），
       # 避免這些變更因為沒有 bump 版號而靜默地等到下一次發版才套用
@@ -539,6 +677,57 @@ jobs:
           else
             echo "::warning::無法確認 main 宣告的版號是否已經發布：origin/main 的 ${VERSION_FILE} 讀不到 X.Y.Z 三段版號。請到 Actions 頁面與 tag 清單，自行確認 main 最新版號有沒有對應的 CD run 與 tag"
           fi
+
+      # 版號已發布而略過時，順便確認這次 commit 的部署內容和已發布的 tag 所在的 commit 一樣；不一樣的檔案是還沒部署的變更，輸出 warning，提醒要再 bump 版號才會部署。
+      # 情境：版號已經發布之後，又有 commit 改了部署內容（模板、參數檔或映像來源）卻沒有 bump 版號，略過的 run 是綠色的，沒有這個提醒就沒有人會發現那些變更沒有部署。
+      # 只改部署內容之外的檔案（測試、文件、一致性檢查等）不會警告。部署內容的組成見檔頭的說明。
+      #
+      # 這是獨立的步驟，結論一律是成功：略過本來就成功，這個步驟只負責提醒，不能讓 run 變成紅色結果。
+      # 寫法比照 Warn if main's version is unreleased：會失敗的指令（git diff）都只寫在 if 的條件裡，失敗時走到對應的分支；
+      # 沒有 exit 1，也不設 continue-on-error。比對指令本身失敗（例如路徑寫法 git 不認得、找不到 tag）時，也只輸出 warning。
+      # 這個 warning 也會出現在「刻意先合併模板、之後再 bump 版號」的情況：那時的內容也確實還沒部署，說明正確，只是提醒。
+      - name: Warn if deployed content changed since the release tag
+        if: steps.version.outputs.skip == 'true'
+        env:
+          # 已經發布的 tag，由版號步驟輸出
+          TAG: ${{ steps.version.outputs.tag }}
+          # 部署內容：stacks 每一行的模板與參數檔，再接映像來源，每行一個 git pathspec，由驗證輸入的步驟輸出
+          DEPLOY_CONTENT_PATHS: ${{ steps.inputs.outputs.deploy_content_paths }}
+        run: |
+          set -euo pipefail
+
+          # tag 已經由版號步驟的 git fetch --tags --force 取得，這裡不再 fetch。
+          # 比對的是被檢查的 commit（HEAD）和 tag，不是 origin/main：main 上之後的 commit 不屬於這次 run，它們各自的 run 會提醒。
+
+          # 部署內容：每行一個 git pathspec，空白行略過
+          PATHSPECS=()
+          while IFS= read -r LINE; do
+            if [ -n "$LINE" ]; then
+              PATHSPECS+=("$LINE")
+            fi
+          done <<< "$DEPLOY_CONTENT_PATHS"
+
+          # git diff --quiet 沒有差異時結束碼是 0，有差異是 1，比對指令本身失敗是其他結束碼，三種都只走到下面對應的分支，不會中止步驟：
+          # - 沒有差異：只輸出一行一般文字；
+          # - 有差異：git diff --name-only 成功而且列出檔案，輸出一行 warning（tag 名稱、檔案數、要再 bump 版號），再逐行列出檔案；
+          # - 其他（沒有部署內容的路徑，或比對指令失敗，這時 git diff --name-only 也會失敗）：輸出一行 warning，說明無法比對。
+          if [ "${#PATHSPECS[@]}" -eq 0 ]; then
+            echo "::warning::沒有收到部署內容的路徑，無法確認 ${TAG} 之後的變更有沒有部署，請檢查呼叫端傳入的設定"
+          elif git diff --quiet "refs/tags/${TAG}" HEAD -- "${PATHSPECS[@]}"; then
+            echo "部署內容和 ${TAG} 相同，沒有還沒部署的變更"
+          elif CHANGED_FILES=$(git diff --name-only "refs/tags/${TAG}" HEAD -- "${PATHSPECS[@]}") && [ -n "$CHANGED_FILES" ]; then
+            CHANGED_COUNT=0
+            while IFS= read -r _; do
+              CHANGED_COUNT=$((CHANGED_COUNT + 1))
+            done <<< "$CHANGED_FILES"
+            echo "::warning::部署內容自 ${TAG} 以來有 ${CHANGED_COUNT} 個檔案不同，這些變更還沒有部署，要再 bump 版號才會部署。不同的檔案列在下面"
+            printf '%s\n' "$CHANGED_FILES"
+          else
+            echo "::warning::無法比對部署內容和 ${TAG}，不確定有沒有還沒部署的變更。請自行確認 ${TAG} 之後部署內容的檔案有沒有變更"
+          fi
+
+          # 一律以 0 結束：只輸出提醒，不讓略過的 run 失敗
+          exit 0
 
       # 建置、存檔、上傳映像三個步驟的條件：沒有略過（要部署），而且有映像。
       # 「有映像」以 inputs.ecr_repository 不是空字串判斷（理由見檔頭）：Validate inputs 已確認三個映像輸入都填或都不填。
@@ -689,6 +878,60 @@ jobs:
             exit 1
           fi
           echo "版號 ${VERSION} 就是 main 目前宣告的版號"
+
+      # 取得 AWS 憑證與推送映像之前，再比對一次部署內容：build 的比對到現在可能已過了好幾分鐘（建置映像、等待部署），
+      # main 這段時間可能又合併了以同一個版號改了部署內容的 commit。內容和 main 不同就失敗，不推送映像，也不更新任何 stack。
+      # 這份 run 和 build job 的 Verify deployed content matches main 逐字相同（原因與說明在腳本裡），
+      # 部署內容取自 build job 的輸出，這個 job 不執行任何語言環境，只用 git 比對。
+      - name: Verify deployed content still matches main
+        env:
+          # 部署內容：stacks 每一行的模板與參數檔，再接映像來源，每行一個 git pathspec，來自 build job（build 已驗證過）
+          DEPLOY_CONTENT_PATHS: ${{ needs.build.outputs.deploy_content_paths }}
+        run: |
+          set -euo pipefail
+
+          # 比對部署內容和 main 最新的內容。build job 與 deploy job 各有一份這個步驟，GitHub Actions 的步驟之間不能共用 shell 腳本，
+          # 所以各留一份，兩份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
+          #
+          # 內容不同時讓步驟失敗，不是略過：這次的 commit 部署的是 main 上已經被取代的內容，
+          # 如果照常部署並建立這個版號的 tag，正式環境就會是舊內容；之後 main 最新 commit 的 run 只看到版號已經有 tag 就略過，
+          # 新的內容永遠不會部署。失敗就不會建立 tag，main 最新 commit 的 run 才會接著部署這個版號。
+          # 這個失敗的紅色結果是這個 run 唯一的提醒，所以錯誤訊息直接寫出之後要怎麼確認。
+
+          # 重新取得 main，才看得到這個 run 開始之後才合併的 commit；
+          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch，取不到時步驟失敗，不會放行
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+
+          # 部署內容：每行一個 git pathspec，空白行略過
+          PATHSPECS=()
+          while IFS= read -r LINE; do
+            if [ -n "$LINE" ]; then
+              PATHSPECS+=("$LINE")
+            fi
+          done <<< "$DEPLOY_CONTENT_PATHS"
+          if [ "${#PATHSPECS[@]}" -eq 0 ]; then
+            echo "::error::沒有收到部署內容的路徑，無法比對部署內容。這次不會推送映像，也不會更新任何 stack"
+            exit 1
+          fi
+
+          # git diff --quiet 的結束碼：0 是沒有差異，1 是有差異，其他是比對指令本身失敗（例如路徑寫法 git 不認得）。
+          # 結束碼先存下來再判斷，結束碼 1 時 set -e 才不會直接中止步驟，三種結果各自輸出自己的說明
+          DIFF_STATUS=0
+          git diff --quiet origin/main HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
+          case "$DIFF_STATUS" in
+            0)
+              echo "部署內容和 main 目前的內容相同"
+              ;;
+            1)
+              echo "::error::部署內容和 main 目前的內容不同：main 上同一個版號已經有較新的部署內容。這次不會推送映像、不會更新任何 stack，也不會建立 tag 或 Release。main 最新 commit 的 CD run 會部署這個版號；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不同的檔案列在下面"
+              git diff --name-only origin/main HEAD -- "${PATHSPECS[@]}"
+              exit 1
+              ;;
+            *)
+              echo "::error::無法比對部署內容和 main 目前的內容（git diff 的結束碼是 ${DIFF_STATUS}）。這次不會推送映像，也不會更新任何 stack"
+              exit 1
+              ;;
+          esac
 
       # 這個 job 宣告了 environment: production，呼叫端以同名運算式指名傳入 AWS_ACCOUNT_ID，這個 job 拿到的是 environment 的值。
       # 呼叫端沒有傳入，或 production environment 沒有設定它時，secret 會是空字串而不是錯誤
