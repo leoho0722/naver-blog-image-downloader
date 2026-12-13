@@ -571,7 +571,7 @@ func callerValidateFiles(t *testing.T, inputs map[string]string) map[string]stri
 
 // TestDeployComponentValidateInputsPassesReleaseLineSettings 實際執行驗證輸入的步驟，確認三條發版線實際傳入的設定 (取自三個呼叫端 workflow 的 with) 都能通過，
 // 而且輸出的 deploy_content_paths 依序剛好是 design 表格列出的部署內容：
-//   - Backend CD：photo-resources 的模板與正式參數檔，再接 apps/backend 的 Dockerfile、pyproject.toml、uv.lock 與 src；
+//   - Backend CD：photo-resources 的模板與正式參數檔，再接 apps/backend 的 Dockerfile、.dockerignore、pyproject.toml、uv.lock 與 src；
 //   - Backend Go CD：AI 解析器的模板與正式參數檔，再接 apps/backend-go 與三個排除行 (*_test.go、testdata、*.md)；
 //   - Platform CD：沒有映像，只有 photo-storage 與 API Gateway 的模板與正式參數檔 (依 stacks 的順序，photo-storage 在前)。
 //

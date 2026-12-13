@@ -63,9 +63,11 @@
 
 | 發版線 | `image_source_paths` | 部署內容合計 |
 | --- | --- | --- |
-| Backend CD | `apps/backend/Dockerfile`、`apps/backend/pyproject.toml`、`apps/backend/uv.lock`、`apps/backend/src` | 加上 `infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json` |
+| Backend CD | `apps/backend/Dockerfile`、`apps/backend/.dockerignore`、`apps/backend/pyproject.toml`、`apps/backend/uv.lock`、`apps/backend/src` | 加上 `infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json` |
 | Backend Go CD | `apps/backend-go`、`:(exclude)apps/backend-go/*_test.go`、`:(exclude)apps/backend-go/testdata`、`:(exclude)apps/backend-go/*.md` | 加上 `infra/ai-parser.yaml`、`infra/params/prod-ai-parser.json` |
 | Platform CD | 不傳（沒有映像） | `infra/platform/photo-storage.yaml`、`infra/params/prod-photo-storage.json`、`infra/platform/api-gateway.yaml`、`infra/params/prod-api-gateway.json` |
+
+Python 的 `.dockerignore` 決定 `src` 底下哪些檔案進入 build context，只改它也會改變映像內容，所以它本身也是部署內容（PR #131 的 LKAIKit 審查補上）。Go 沒有 `.dockerignore`，Dockerfile 以 `COPY . .` 複製整個資料夾；日後新增 `apps/backend-go/.dockerignore` 時，它落在 `apps/backend-go` 底下，不在排除清單內，會自動算進部署內容。
 
 版號檔也落在部署內容裡（Python 的 `pyproject.toml`、`uv.lock`，Go 的 `VERSION`），但兩個 commit 版號相同才會進行比對，所以不影響結果。
 
@@ -109,6 +111,46 @@ build job 在 `Warn if main's version is unreleased` 之後，新增步驟 `Warn
 
 這個 warning 也會出現在「刻意先合併模板、之後再 bump」的情況（`split-packaging-service`）。那時的內容也確實還沒部署，warning 的說明正確，只是提醒，不會讓 run 失敗。
 
+### 略過時先確認 tag 所在 commit 比較舊，才輸出 warning
+
+PR #131 的審查指出，上一個決策只比對內容、沒有比對先後，會誤報：A 把版號 bump 成 `2.1.8`，沿用 `2.1.8` 的修正 B 的 CI 比較快跑完，B 的 run 先部署並把 `backend-v2.1.8` 建在 B。A 的 run 之後看到 tag 就略過，拿 A 和 B 比對，列出 B 已經部署的檔案，說它們「還沒部署、要再 bump」。維運者照做就會多 bump 一次。
+
+`Warn if deployed content changed since the release tag` 依序判斷（每個會失敗的指令都只寫在 `if` 的條件裡，步驟一定以 0 結束）：
+
+1. 沒有部署內容的路徑：輸出「無法確認」的 `::warning::`（不變）。
+2. `git diff --quiet "refs/tags/<tag>" HEAD -- <部署內容>` 沒有差異：輸出一行一般文字說明相同（不變）。
+3. `git merge-base --is-ancestor HEAD "refs/tags/<tag>"` 成立（tag 建在比這次 commit 新的 commit 上）：輸出一行一般文字，說明 tag 已經包含這次 commit 的內容、沒有還沒部署的變更，不輸出 warning。
+4. `git merge-base --is-ancestor "refs/tags/<tag>" HEAD` 成立，而且 `git diff --name-only` 列出檔案（tag 比較舊）：輸出原本的 `::warning::` 與檔案清單。
+5. 其他（兩個 commit 分岔、找不到 tag、比對指令失敗）：輸出「無法比對」的 `::warning::`。
+
+build job 的 checkout 是完整歷史（`fetch-depth: 0`），tag 已由版號步驟取得，`git merge-base` 不需要再 fetch。第 2 步排在第 3 步之前：tag 就在這次的 commit 上時，兩個方向的祖先判斷都成立，但內容一定相同，在第 2 步就結束。
+
+考慮過的做法：
+
+- 改成比對 `origin/main` 而不是 tag。不採用：要回答的是「這個 commit 的內容有沒有部署」，tag 才是已部署內容的紀錄；`main` 之後的 commit 由各自的 run 提醒。
+
+### release job 建立 tag 前再比對一次
+
+審查也指出，deploy job 的比對在取得 AWS 憑證之前，之後還有推送映像、更新 stack（可能要數分鐘）與 release job（`lkai` 撰寫 Release Notes，也要數分鐘），中間都沒有再檢查。A 通過比對後、建立 tag 之前合併了沿用同一個版號、改了部署內容的 B，A 的 release job 照樣把 tag 建在 A；B 的 run 在 concurrency group 裡等到 A 整個 run 結束才開始，看到 tag 就略過，正式環境停在 A 的舊內容。這正是這個 change 要防止的情況。
+
+release job 在 `Generate release notes` 之後、`Create release` 之前新增步驟 `Verify deployed content still matches main before release`：
+
+1. 重新取得 `origin/main`（寫法同 build 與 deploy 的比對步驟）。
+2. 以 `git diff --quiet origin/main HEAD -- <部署內容>` 比對，部署內容取自 deploy job 的新輸出 `deploy_content_paths`（deploy job 轉交 build job 的輸出，`release` 仍只 `needs: deploy`）。
+3. 結果：
+   - 相同：輸出一行一般文字，以 0 結束，接著建立 tag 與 Release。
+   - 不同：輸出一行 `::error::`，說明正式環境已經是這次 commit 的內容，但 `main` 上同一個版號已有較新的部署內容，所以不建立 tag 與 Release；`main` 最新 commit 的 CD run 會部署這個版號並建立 tag，若那個 run 被取消或失敗，到 Actions 頁面重跑它；不要重跑這個 run。接著逐行列出不同的檔案，以 1 結束。
+   - 沒有部署內容的路徑，或比對指令失敗：輸出 `::error::` 說明無法比對、不建立 tag 與 Release，以 1 結束。
+
+放在 `Create release` 的前一步：`Generate release notes` 可能要數分鐘，放在它之後才能把殘留的時間窗縮到最短。release job 在 macOS runner 執行，系統的 bash 是 3.2 版，腳本只用 3.2 也有的語法（陣列與 `+=`、here-string，不用 `mapfile` 與關聯陣列），比照同一個 job 的 `Get commits since last release tag`。錯誤訊息和 build、deploy 的比對步驟不同（stack 已經更新），所以這份腳本不要求和它們逐字相同。
+
+A 的 run 失敗時，正式環境短暫是 A 的內容，B 的 run 接著部署 B 的內容並建立 tag。這和沒有 tag 的 A 部署失敗後由 B 補上的情況相同，不需要回復。
+
+考慮過的做法：
+
+- 在推送映像或更新 stack 之後再比對一次。不採用：真正讓 B 被略過的是 tag，只要 tag 不建在舊的 commit 上，B 的 run 就會部署；在 `Create release` 之前比對涵蓋了 stack 更新與 Release Notes 兩段時間。
+- 讓 B 的 run 在 tag 已存在時改成部署。不採用：那要改版號步驟「tag 存在就略過」的既有規則，也會讓重跑舊的 run 重新部署，超出這個 change 的範圍。
+
 ### 文件補上同版號的規則
 
 在 `infra/README.md` 的 Backend CD 失敗說明清單與根目錄 `CLAUDE.md` 的「版號管理與發布流程」補上兩件事：
@@ -125,18 +167,22 @@ build job 在 `Warn if main's version is unreleased` 之後，新增步驟 `Warn
 | 版號沒有 tag、等於 `main` 的版號，部署內容等於 `origin/main` | 照舊建置、部署、建立 tag |
 | 版號沒有 tag、等於 `main` 的版號，部署內容和 `origin/main` 不同 | build job 的新步驟失敗，不建置映像、不推送、不更新 stack、不建立 tag；`::error::` 加上不同的檔案清單 |
 | build 通過後 `main` 又前進，部署內容變得不同 | deploy job 的新步驟在取得 AWS 憑證前失敗，不推送、不更新 stack、不建立 tag |
-| 版號已有 tag，部署內容和 tag 所在 commit 不同 | 略過（成功），既有 notice 照舊，另外輸出一行 `::warning::` 加上檔案清單 |
+| 版號已有 tag，tag 所在 commit 比這次的 commit 舊，部署內容不同 | 略過（成功），既有 notice 照舊，另外輸出一行 `::warning::` 加上檔案清單 |
 | 版號已有 tag，部署內容和 tag 所在 commit 相同（例如只改測試、文件或合約測試） | 略過（成功），沒有新的 warning |
+| stack 更新後、建立 tag 前 `main` 又前進，部署內容變得不同 | release job 的新步驟失敗，不建立 tag 與 Release；`::error::` 說明正式環境已是這次的內容、由 `main` 最新 commit 的 run 部署，並列出檔案 |
+| 版號已有 tag，tag 建在比這次 commit 新的 commit 上（被檢查的 commit 是它的祖先），部署內容不同 | 略過（成功），沒有新的 warning，只輸出一行一般文字說明 tag 已包含這次的內容 |
+| 版號已有 tag，兩個 commit 分岔或找不到 tag | 略過（成功），輸出「無法比對」的 warning |
 | 版號沒有 tag 且不等於 `main` 的版號 | 照舊在版號步驟失敗，新步驟不執行 |
 
 **Interface**：
 
 - `deploy-component.yml` 新增輸入 `image_source_paths`（`type: string`、`required: false`、`default: ""`）。
-- `Validate inputs` 加上 `id: inputs`，輸出 `deploy_content_paths`。build job 新增輸出 `deploy_content_paths`，deploy job 以 `needs.build.outputs.deploy_content_paths` 讀取。
+- `Validate inputs` 加上 `id: inputs`，輸出 `deploy_content_paths`。build job 新增輸出 `deploy_content_paths`，deploy job 以 `needs.build.outputs.deploy_content_paths` 讀取，並以同名的 job 輸出轉交給 release job（`needs.deploy.outputs.deploy_content_paths`）。
 - 新步驟的名稱：
   - `Verify deployed content matches main`（build job）
   - `Verify deployed content still matches main`（deploy job）
   - `Warn if deployed content changed since the release tag`（build job）
+  - `Verify deployed content still matches main before release`（release job，緊接在 `Create release` 之前）
 - `backend-cd.yml`、`backend-go-cd.yml` 傳入上表的 `image_source_paths`；`platform-cd.yml` 不變。
 
 **Acceptance criteria**：
@@ -146,6 +192,8 @@ build job 在 `Warn if main's version is unreleased` 之後，新增步驟 `Warn
   - 三個新步驟的條件與位置。
   - build 與 deploy 的比對腳本逐字相同。
   - 略過時的新步驟沒有 `exit 1` 與 `continue-on-error`。
+  - release job 的新步驟緊接在 `Generate release notes` 之後、`Create release` 之前，部署內容取自 `needs.deploy.outputs.deploy_content_paths`；deploy job 的輸出 `deploy_content_paths` 等於 `needs.build.outputs.deploy_content_paths`；`release` 的 `needs` 仍只有 `deploy`。
+  - release job 的新步驟不使用 `mapfile`、`readarray`、`declare -A` 與 `local -n`（bash 3.2 沒有）。
   - `Validate inputs` 對 `image_source_paths` 的驗證：有映像時缺少、沒有映像時有值、路徑不在 `build_context` 底下、含 `..`、只有排除行，都要失敗。這項以實際執行腳本的方式驗證，比照 `image_inputs_behavior_test.go`。
   - 三條線傳入的 `image_source_paths` 等於上表。
 - **既有測試**：鎖住 `deploy-component.yml` 輸入清單或步驟順序的既有測試，例如 `backend_cd_test.go`、`platform_cd_test.go`，依新的輸入與步驟更新，不放寬其他斷言。
@@ -154,7 +202,7 @@ build job 在 `Warn if main's version is unreleased` 之後，新增步驟 `Warn
 **Scope**：
 
 - 範圍內：
-  - `deploy-component.yml`、`backend-cd.yml`、`backend-go-cd.yml`
+  - `deploy-component.yml`（包含 release job 的新步驟與 deploy job 的新輸出）、`backend-cd.yml`、`backend-go-cd.yml`
   - `infra/contract/workflows` 的測試
   - `infra/README.md`、`CLAUDE.md`
 - 範圍外：
@@ -165,6 +213,9 @@ build job 在 `Warn if main's version is unreleased` 之後，新增步驟 `Warn
 
 ## Risks / Trade-offs
 
+- [release job 比對之後、tag 推上去之前合併的 B] → 這段時間只剩 `Create release` 建立 tag 與 Release 的時間（預估數秒，沒有量測；合併後的 CD run 可從步驟時間確認），B 的 run 之後會略過。這時 tag 在比 B 舊的 A 上，B 的 run 會輸出「部署內容自 tag 以來不同、要再 bump」的 warning 並列出檔案，維運者看得到，再 bump 一次即可部署，不要重跑 B（重跑仍會因 tag 已存在而略過）。完全消除這個時間窗要協調同版號修正的合併與發版（例如合併前確認前一個 CD run 已結束），超出這個 change 的範圍；PR #131 的 LKAIKit 審查同意以「建立 tag 前的最後一次比對」為截止點，前提是 spec、`CLAUDE.md` 與 `infra/README.md` 寫明這個情況的處理方式。
+- [A 的 release job 失敗時，正式環境短暫是 A 的舊內容] → B 的 run 在 A 之後執行並部署 B 的內容；`::error::` 寫明確認 B 的 run 有部署、不要重跑 A。
+- [release job 的腳本只在 macOS 的 bash 3.2 執行，合約測試在 Linux 的 bash 5 執行] → 看守測試禁止 bash 4 才有的語法；另在本機 macOS 以 `/bin/bash`（3.2）實際執行這個步驟的腳本一次，結果記在 tasks。
 - [A 失敗的紅色 run 在 B 部署後成為雜訊] → `::error::` 的說明直接寫出「確認 `main` 最新 commit 的 CD run 有部署這個版號」，文件也寫出處理方式；這種競爭很少發生。
 - [`image_source_paths` 和 Dockerfile 實際複製的來源不一致] → 看守測試固定三條線的值；Python 的值和 `.dockerignore` 放行的相同。日後改 Dockerfile 或 `.dockerignore` 時要一起改，在 `deploy-component.yml` 的輸入說明與 `infra/README.md` 寫明。
 - [比對漏掉真正影響部署的檔案] → 漏掉時只會退回目前的行為（版號比對），不會比現在更糟。
@@ -177,4 +228,5 @@ build job 在 `Warn if main's version is unreleased` 之後，新增步驟 `Warn
 2. 合併後，下一次三條線的 CD run 會執行新步驟：
    - 有 bump 的 run：新步驟輸出「部署內容和 main 相同」，照常部署。
    - 沒有 bump 的 run：新步驟輸出「部署內容和 tag 相同」，或輸出 warning 列出還沒部署的檔案。
+   - 有 bump 的 run 的 release job：新步驟輸出「部署內容和 main 相同」，照常建立 tag 與 Release。
 3. 回復：還原這個 change 的合併 commit。workflow 回到只比對版號，不影響已部署的資源。

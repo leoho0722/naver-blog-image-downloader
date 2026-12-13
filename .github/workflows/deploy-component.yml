@@ -16,9 +16,11 @@ name: Deploy Component
 # 「部署內容」：同一個版號底下，正式環境部署的一定是 main 上最新的部署內容。部署內容是一組 git pathspec，由兩部分組成：
 # - stacks 每一行的模板與參數檔（依 stacks 的順序），由驗證輸入的步驟（Validate inputs）從已驗證的 stacks 取得，呼叫端不必重複填寫；
 # - 輸入 image_source_paths：建置映像用到的來源，有映像時必填、沒有映像時必須留空，要和 Dockerfile 與 .dockerignore 一致。
-# 驗證輸入的步驟把它們依序以多行輸出 deploy_content_paths，build job 再輸出給 deploy job。
-# 要部署時（版號的 tag 還不存在），build job 與 deploy job 都比對部署內容和 origin/main 是否相同，不同就失敗（步驟 Verify deployed content ...）；
-# 略過時（tag 已存在），build job 比對部署內容和 tag 所在的 commit，不同就輸出 warning（步驟 Warn if deployed content changed ...），不讓 run 失敗。
+# 驗證輸入的步驟把它們依序以多行輸出 deploy_content_paths，build job 再輸出給 deploy job，deploy job 轉交給 release job。
+# 要部署時（版號的 tag 還不存在），build job、deploy job 與 release job（建立 tag 之前）都比對部署內容和 origin/main 是否相同，
+# 不同就失敗（步驟 Verify deployed content ...）；
+# 略過時（tag 已存在），build job 比對部署內容和 tag 所在的 commit：tag 所在 commit 比較舊而內容不同時輸出 warning，
+# tag 建在較新的 commit 上時只說明已包含（步驟 Warn if deployed content changed ...），都不讓 run 失敗。
 #
 # 這個 workflow 只能被別的 workflow 以 workflow_call 呼叫（目前是 Backend CD、Backend Go CD 與 Platform CD，其中 Platform CD 沒有映像），自己不會被任何事件觸發。
 # 以 `uses: ./.github/workflows/…` 呼叫時，被呼叫的 workflow 來自呼叫端的 commit；
@@ -696,8 +698,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          # tag 已經由版號步驟的 git fetch --tags --force 取得，這裡不再 fetch。
+          # tag 已經由版號步驟的 git fetch --tags --force 取得，checkout 也是完整歷史（fetch-depth: 0），這裡不再 fetch。
           # 比對的是被檢查的 commit（HEAD）和 tag，不是 origin/main：main 上之後的 commit 不屬於這次 run，它們各自的 run 會提醒。
+          #
+          # 只比對內容還不夠，還要看先後：同一個版號的較新 commit 可能已經先部署，把 tag 建在它身上
+          # （例如較新 commit 的 CI 先跑完，或之後重跑了較舊 commit 的 run）。這時 tag 已經包含這次 commit 的內容，
+          # 兩邊的差異是「這次的 commit 比較舊」，不是「有變更還沒部署」，不能要求維運者再 bump 版號。
 
           # 部署內容：每行一個 git pathspec，空白行略過
           PATHSPECS=()
@@ -707,15 +713,20 @@ jobs:
             fi
           done <<< "$DEPLOY_CONTENT_PATHS"
 
-          # git diff --quiet 沒有差異時結束碼是 0，有差異是 1，比對指令本身失敗是其他結束碼，三種都只走到下面對應的分支，不會中止步驟：
-          # - 沒有差異：只輸出一行一般文字；
-          # - 有差異：git diff --name-only 成功而且列出檔案，輸出一行 warning（tag 名稱、檔案數、要再 bump 版號），再逐行列出檔案；
-          # - 其他（沒有部署內容的路徑，或比對指令失敗，這時 git diff --name-only 也會失敗）：輸出一行 warning，說明無法比對。
+          # 依序判斷，每個會失敗的指令（git diff、git merge-base）都只寫在 if 的條件裡，失敗只會走到下一個分支，不會中止步驟：
+          # - 沒有部署內容的路徑：輸出一行 warning，說明無法確認；
+          # - 內容相同（git diff --quiet 的結束碼是 0）：只輸出一行一般文字。tag 就在這次的 commit 上時也在這裡結束；
+          # - tag 建在比這次 commit 新的 commit 上（git merge-base --is-ancestor HEAD tag 成立）：tag 已包含這次的內容，只輸出一行一般文字；
+          # - tag 所在 commit 比這次的 commit 舊（git merge-base --is-ancestor tag HEAD 成立），而且 git diff --name-only 列出檔案：
+          #   輸出一行 warning（tag 名稱、檔案數、要再 bump 版號），再逐行列出檔案；
+          # - 其他（兩個 commit 分岔、找不到 tag、比對指令失敗）：輸出一行 warning，說明無法比對。
           if [ "${#PATHSPECS[@]}" -eq 0 ]; then
             echo "::warning::沒有收到部署內容的路徑，無法確認 ${TAG} 之後的變更有沒有部署，請檢查呼叫端傳入的設定"
           elif git diff --quiet "refs/tags/${TAG}" HEAD -- "${PATHSPECS[@]}"; then
             echo "部署內容和 ${TAG} 相同，沒有還沒部署的變更"
-          elif CHANGED_FILES=$(git diff --name-only "refs/tags/${TAG}" HEAD -- "${PATHSPECS[@]}") && [ -n "$CHANGED_FILES" ]; then
+          elif git merge-base --is-ancestor HEAD "refs/tags/${TAG}"; then
+            echo "${TAG} 建在比這次 commit 新的 commit 上，已包含這次 commit 的部署內容（同一個版號的較新 commit 已經先部署），沒有還沒部署的變更"
+          elif git merge-base --is-ancestor "refs/tags/${TAG}" HEAD && CHANGED_FILES=$(git diff --name-only "refs/tags/${TAG}" HEAD -- "${PATHSPECS[@]}") && [ -n "$CHANGED_FILES" ]; then
             CHANGED_COUNT=0
             while IFS= read -r _; do
               CHANGED_COUNT=$((CHANGED_COUNT + 1))
@@ -723,7 +734,7 @@ jobs:
             echo "::warning::部署內容自 ${TAG} 以來有 ${CHANGED_COUNT} 個檔案不同，這些變更還沒有部署，要再 bump 版號才會部署。不同的檔案列在下面"
             printf '%s\n' "$CHANGED_FILES"
           else
-            echo "::warning::無法比對部署內容和 ${TAG}，不確定有沒有還沒部署的變更。請自行確認 ${TAG} 之後部署內容的檔案有沒有變更"
+            echo "::warning::無法比對部署內容和 ${TAG}（${TAG} 不在這次 commit 的歷史上，或比對指令失敗），不確定有沒有還沒部署的變更。請自行確認 ${TAG} 之後部署內容的檔案有沒有變更"
           fi
 
           # 一律以 0 結束：只輸出提醒，不讓略過的 run 失敗
@@ -794,6 +805,9 @@ jobs:
     outputs:
       version: ${{ needs.build.outputs.version }}
       tag: ${{ needs.build.outputs.tag }}
+      # 部署內容（每行一個 git pathspec），原樣轉交 build job 的輸出，給 release job 建立 tag 前再比對一次；
+      # release 只 needs deploy，讀不到 build job 的輸出，所以由這裡轉交
+      deploy_content_paths: ${{ needs.build.outputs.deploy_content_paths }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -1114,6 +1128,56 @@ jobs:
           openai_api_key: ${{ secrets.LKAI_OPENAI_API_KEY }}
           gemini_api_key: ${{ secrets.LKAI_GEMINI_API_KEY }}
           codex_access_token: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}
+
+      # 建立 tag 之前，最後一次比對部署內容和 main 最新的內容。
+      # deploy job 的比對在取得 AWS 憑證之前，之後還有推送映像、更新 stack 與撰寫 Release Notes，可能要好幾分鐘。
+      # 這段時間 main 合併了同一個版號、改了部署內容的 commit 時，若照樣把 tag 建在這次的 commit，
+      # main 最新 commit 的 run（在 concurrency group 裡等這個 run 結束）之後看到 tag 就略過，正式環境會停在這次的舊內容。
+      # 內容不同就讓步驟失敗、不建立 tag 與 Release：正式環境暫時是這次的內容，main 最新 commit 的 run 接著會部署並建立 tag。
+      # 放在 Create release 的前一步：Generate release notes 可能要好幾分鐘，放在它之後，剩下的時間窗只有建立 tag 與 Release 的時間
+      # （這段時間合併的 commit，它的 run 會略過並以 warning 列出檔案，要再 bump 版號，見 infra/README.md）。
+      # 錯誤訊息和 build、deploy 的比對步驟不同（這時 stack 已經更新），所以不要求和它們逐字相同。
+      # 這個 job 在 macOS runner 執行，系統的 bash 是 3.2 版，只用 3.2 也有的語法（陣列與 +=、here-string；不使用 mapfile 與關聯陣列）
+      - name: Verify deployed content still matches main before release
+        env:
+          # 部署內容：每行一個 git pathspec，由 build job 的驗證輸入步驟算出，deploy job 轉交
+          DEPLOY_CONTENT_PATHS: ${{ needs.deploy.outputs.deploy_content_paths }}
+        run: |
+          set -euo pipefail
+
+          # 重新取得 main，才看得到部署期間才合併的 commit；這個 job 的 checkout 保留了憑證，取不到時步驟失敗，不會放行
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+
+          # 部署內容：每行一個 git pathspec，空白行略過
+          PATHSPECS=()
+          while IFS= read -r LINE; do
+            if [ -n "$LINE" ]; then
+              PATHSPECS+=("$LINE")
+            fi
+          done <<< "$DEPLOY_CONTENT_PATHS"
+          if [ "${#PATHSPECS[@]}" -eq 0 ]; then
+            echo "::error::沒有收到部署內容的路徑，無法比對部署內容，所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容，請檢查呼叫端傳入的設定"
+            exit 1
+          fi
+
+          # git diff --quiet 的結束碼：0 是沒有差異，1 是有差異，其他是比對指令本身失敗。
+          # 結束碼先存下來再判斷，結束碼 1 時 set -e 才不會直接中止步驟，三種結果各自輸出自己的說明
+          DIFF_STATUS=0
+          git diff --quiet origin/main HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
+          case "$DIFF_STATUS" in
+            0)
+              echo "部署內容和 main 目前的內容相同，接著建立 tag 與 Release"
+              ;;
+            1)
+              echo "::error::部署內容和 main 目前的內容不同：正式環境已經是這次 commit 的內容，但 main 上同一個版號已經有較新的部署內容，所以不建立 tag 與 Release。main 最新 commit 的 CD run 會部署這個版號並建立 tag；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不要重跑這個 run，重跑同樣會失敗。不同的檔案列在下面"
+              git diff --name-only origin/main HEAD -- "${PATHSPECS[@]}"
+              exit 1
+              ;;
+            *)
+              echo "::error::無法比對部署內容和 main 目前的內容（git diff 的結束碼是 ${DIFF_STATUS}），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容"
+              exit 1
+              ;;
+          esac
 
       # 同上，也是從 head_sha 檢出的目錄載入的例外（見檔頭）；這個 job 沒有任何 AWS 權限，只有 contents: write，所以風險有限
       - name: Create release

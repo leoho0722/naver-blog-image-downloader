@@ -90,6 +90,12 @@ const (
 	backendVerifyContentAgainStepName = "Verify deployed content still matches main"
 	// backendWarnContentStepName 是 build job 裡「略過時，部署內容和已發布的 tag 不同就輸出 warning」的步驟名稱，緊接在 Warn if main's version is unreleased 之後。
 	backendWarnContentStepName = "Warn if deployed content changed since the release tag"
+	// backendVerifyContentBeforeReleaseStepName 是 release job 裡「建立 tag 之前，部署內容必須還是等於 origin/main」的步驟名稱，緊接在 Generate release notes 之後、Create release 之前。
+	backendVerifyContentBeforeReleaseStepName = "Verify deployed content still matches main before release"
+	// backendGenerateNotesStepName 是 release job 裡產生 Release Notes 的步驟名稱，新的比對步驟排在它之後 (它可能要數分鐘，放在它之後才能把殘留的時間窗縮到最短)。
+	backendGenerateNotesStepName = "Generate release notes"
+	// backendCreateReleaseStepName 是 release job 裡建立 tag 與 Release 的步驟名稱，新的比對步驟緊接在它的前一步。
+	backendCreateReleaseStepName = "Create release"
 	// backendContentCheckCondition 是 build job 裡比對部署內容的步驟的 if：版號步驟輸出 skip 是 false (要部署) 時才執行。
 	backendContentCheckCondition = "steps.version.outputs.skip == 'false'"
 	// backendInputsStepID 是 build job 裡驗證輸入的步驟 (Validate inputs) 的 id：它輸出 deploy_content_paths 給後面的步驟與 job 輸出使用。
@@ -100,6 +106,8 @@ const (
 	backendBuildContentPathsExpression = "${{ steps.inputs.outputs.deploy_content_paths }}"
 	// backendDeployContentPathsExpression 是 deploy job 的步驟取得部署內容的運算式：取自 build job 的輸出。
 	backendDeployContentPathsExpression = "${{ needs.build.outputs.deploy_content_paths }}"
+	// backendReleaseContentPathsExpression 是 release job 的步驟取得部署內容的運算式：取自 deploy job 的輸出 (deploy job 再轉交 build job 的輸出，release 仍只依賴 deploy)。
+	backendReleaseContentPathsExpression = "${{ needs.deploy.outputs.deploy_content_paths }}"
 	// backendTagExpression 是略過時的提醒步驟取得已發布 tag 的運算式：取自版號步驟的輸出。
 	backendTagExpression = "${{ steps.version.outputs.tag }}"
 	// imageSourceExcludePrefix 是 image_source_paths 裡排除一個路徑的前綴 (git pathspec 的排除寫法)。
@@ -232,10 +240,12 @@ var backendProductionStacks = []productionStack{
 }
 
 // backendImageSourcePaths 是 Backend CD 呼叫端傳入的 image_source_paths (design 的表格)，順序固定：映像建置真正用到的來源，
-// 必須和 apps/backend/.dockerignore 放行的檔案一致 (Dockerfile、pyproject.toml、uv.lock 與 src/)，日後改 Dockerfile 或 .dockerignore 時要一起改。
+// 必須和 apps/backend/.dockerignore 放行的檔案一致 (Dockerfile、pyproject.toml、uv.lock 與 src/)，再加上 .dockerignore 本身，日後改 Dockerfile 或 .dockerignore 時要一起改。
 var backendImageSourcePaths = []string{
 	// Dockerfile 本身
 	"apps/backend/Dockerfile",
+	// .dockerignore 本身：它決定 src 底下哪些檔案進入建置目錄，只改它也會改變映像內容，所以它也算部署內容
+	"apps/backend/.dockerignore",
 	// 依賴宣告 (Dockerfile 的 uv sync 依它安裝)
 	"apps/backend/pyproject.toml",
 	// 依賴的鎖定版本
@@ -2937,7 +2947,8 @@ func requireImageSourcePaths(t *testing.T, line string, inputs map[string]string
 }
 
 // TestBackendCDCallerPassesImageSourcePaths 確認 Backend CD 呼叫端傳入的 image_source_paths 依序剛好是 backendImageSourcePaths (design 的表格)：
-// apps/backend/Dockerfile、apps/backend/pyproject.toml、apps/backend/uv.lock 與 apps/backend/src，和 apps/backend/.dockerignore 放行的內容一致；
+// apps/backend/Dockerfile、apps/backend/.dockerignore、apps/backend/pyproject.toml、apps/backend/uv.lock 與 apps/backend/src，
+// 後三項和 apps/backend/.dockerignore 放行的內容一致，.dockerignore 本身也算 (只改它也會改變映像內容)；
 // 這些路徑都在建置目錄 apps/backend 底下而且真的存在 (規則見 requireImageSourcePaths)。
 // 日後改 Dockerfile 或 .dockerignore 時，這份清單要一起改，否則部署內容的比對會漏掉新增的來源。
 func TestBackendCDCallerPassesImageSourcePaths(t *testing.T) {
@@ -3131,5 +3142,62 @@ func TestDeployComponentWorkflowContentWarningNeverFails(t *testing.T) {
 	diffs := findCommands(warn.Run, "git", "diff", "--quiet")
 	if len(diffs) != 1 || len(diffs[0]) <= len(wantDiff) || !slices.Equal(diffs[0][:len(wantDiff)], wantDiff) {
 		t.Errorf("%s 必須剛好有一個 %s <部署內容> 的比對 (被檢查的 commit 與 tag 比對，不是 origin/main)，實際的 git diff --quiet 指令是 %q", backendWarnContentStepName, strings.Join(wantDiff, " "), diffs)
+	}
+}
+
+// spectra-scenario: delivery-pipelines / Do not create the release when main changed during the deployment
+// TestDeployComponentWorkflowReleaseContentCheckPlacement 確認 release job 的比對步驟 Verify deployed content still matches main before release 的位置、環境變數與資料來源：
+//   - 緊接在 Generate release notes 之後、Create release 之前 (產生 Release Notes 可能要數分鐘，放在它之後才能把建立 tag 前的時間窗縮到最短；
+//     Create release 仍是 release job 的最後一個步驟，由 TestBackendCDReleasesOnlyAfterDeploy 檢查)；
+//   - 是 run 步驟，沒有 if (deploy 略過時整個 release job 就不執行)，沒有 continue-on-error，env 只有 DEPLOY_CONTENT_PATHS，取自 deploy job 的輸出 (needs.deploy.outputs.deploy_content_paths)；
+//   - deploy job 的輸出 deploy_content_paths 是 needs.build.outputs.deploy_content_paths (轉交 build job 的輸出)，release 的 needs 仍只有 deploy。
+//
+// env 的鍵與運算式固定下來，行為測試 (content_check_behavior_test.go) 給步驟的環境變數才和 workflow 宣告的剛好相同。
+func TestDeployComponentWorkflowReleaseContentCheckPlacement(t *testing.T) {
+	workflow, steps := loadBackendCD(t)
+	release := steps["release"]
+
+	notes := mustStepByName(t, release, "release", backendGenerateNotesStepName)
+	check := mustStepByName(t, release, "release", backendVerifyContentBeforeReleaseStepName)
+	create := mustStepByName(t, release, "release", backendCreateReleaseStepName)
+	if check.Index != notes.Index+1 {
+		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後", backendVerifyContentBeforeReleaseStepName, check.Index+1, backendGenerateNotesStepName, notes.Index+1)
+	}
+	if create.Index != check.Index+1 {
+		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後：比對之後不能再有別的步驟拉長時間窗", backendCreateReleaseStepName, create.Index+1, backendVerifyContentBeforeReleaseStepName, check.Index+1)
+	}
+	requireContentCheckStep(t, "release", check, "", map[string]string{contentPathsEnvName: backendReleaseContentPathsExpression})
+
+	if got, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", backendContentPathsOutput); got != backendDeployContentPathsExpression {
+		t.Errorf("deploy job 的輸出 %s 必須是 %s (轉交 build job 的輸出，release job 才讀得到)，實際是 %q", backendContentPathsOutput, backendDeployContentPathsExpression, got)
+	}
+	if needs := jobNeeds(t, mustJob(t, workflow, "release"), "release"); !slices.Equal(needs, []string{"deploy"}) {
+		t.Errorf("release job 必須只依賴 deploy (部署內容經 deploy job 的輸出轉交)，實際是 %q", needs)
+	}
+}
+
+// TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax 確認 release job 的比對步驟只用 bash 3.2 也有的語法：
+// release job 在 macOS runner 執行，系統內建的 bash 是 3.2 版，沒有 mapfile、readarray、關聯陣列 (declare -A) 與 nameref (local -n)；
+// 合約測試在 Linux 的 bash 5 執行，行為測試看不出這種差異，所以由這個測試禁止這四種寫法 (腳本裡的註解不算)。
+func TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	check := mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)
+
+	// forbidden 是 bash 3.2 沒有的寫法：每一項是指令開頭的字，與顯示在失敗訊息的寫法
+	forbidden := []struct {
+		// words 是指令開頭的字。
+		words []string
+		// shown 是顯示在失敗訊息的寫法。
+		shown string
+	}{
+		{[]string{"mapfile"}, "mapfile"},
+		{[]string{"readarray"}, "readarray"},
+		{[]string{"declare", "-A"}, "declare -A"},
+		{[]string{"local", "-n"}, "local -n"},
+	}
+	for _, syntax := range forbidden {
+		if commandIndex(check.Run, syntax.words...) >= 0 {
+			t.Errorf("%s 在 macOS runner 執行，內建的 bash 是 3.2 版，不能使用 %s", backendVerifyContentBeforeReleaseStepName, syntax.shown)
+		}
 	}
 }

@@ -61,7 +61,7 @@
   - 一定以 0 結束：會失敗的指令只寫在 `if` 的條件裡，沒有 `exit 1`，也不設 `continue-on-error`。
   - **驗證**：1.1 的略過情境測試與 1.2 的看守通過；`go test -race -count=1 ./...`（`infra/contract`）全部通過。
   - 執行紀錄（2026-12-13）：build job 新增 `Warn if deployed content changed since the release tag`（緊接在 `Warn if main's version is unreleased` 之後，`skip == 'true'`），`git diff` 只寫在 `if` 條件裡，結尾 `exit 0`，沒有 `continue-on-error`。devcontainer 的 `infra/contract`：`gofmt -l .` 沒有輸出，`go vet ./...` 通過，`go test -race -count=1 ./...` 6 個套件全部 ok（修改前失敗的 27 個測試全部轉為通過）。本機 actionlint 1.7.12（搭配 shellcheck 0.12.0）對這四個 workflow 沒有回報；唯一的回報是 `deploy-pages.yml` 既有的 SC2336，`main` 上同樣存在，與這個 change 無關。
-- [ ] 2.4 [after: 2.3] 照 design 的「文件補上同版號的規則」，更新兩份文件：
+- [x] 2.4 [after: 2.3] 照 design 的「文件補上同版號的規則」，更新兩份文件：
   - **`infra/README.md`**：Backend CD 的失敗說明清單新增兩項：
     - 部署內容和 `main` 不同而失敗時的處理。
     - 略過時「部署內容和已發布的不同」warning 的意思，要再 bump 才會部署。
@@ -69,20 +69,63 @@
   - **根目錄 `CLAUDE.md`**：「版號管理與發布流程」補上一句：版號已有 tag 時，部署內容的修正要再 bump；還沒有 tag 時，沿用同一個版號會由 `main` 最新 commit 的 CD run 部署。
   - **驗證**：內容檢查。以 `grep -n "部署內容" infra/README.md CLAUDE.md` 列出新增的段落，逐一確認和 design 的 Behavior 表一致。
   - 執行紀錄（2026-12-13）：`infra/README.md` 的 Backend CD「失敗時」新增三項：部署內容和 `main` 不同時失敗的處理（接在「版號不是 `main` 目前宣告的版號時失敗」之後）、略過時「部署內容和已發布的不同」的 warning、`image_source_paths` 要和 Dockerfile 與 `.dockerignore` 一起維護（這兩項接在既有的「略過的 run 可能帶 warning」之後）；Backend Go CD 與 Platform CD 各新增一項，沿用同一套說明並寫出各自的部署內容。根目錄 `CLAUDE.md` 在版號表格後補上同一個版號修正的規則。`grep -n "部署內容" infra/README.md CLAUDE.md` 列出 6 處，逐一對照 design 的 Behavior 表：要部署時內容不同就失敗、不建立 tag，略過時內容不同只輸出 warning 而 run 仍成功，只改測試或文件時沒有 warning，都一致。
-- [ ] 2.5 [after: 2.4] 完整檢查，結果記在這個任務底下：
+- [x] 2.5 [after: 2.4] 完整檢查，結果記在這個任務底下：
   - 在 devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./...`。
   - 以 Infra CI 使用的同一個 actionlint 版本檢查 `.github/workflows/`。
   - `spectra coverage block-stale-same-version-release` 沒有缺漏。
   - **驗證**：每個指令結束碼都是 0。
 
   - spectra-exclude: delivery-pipelines / Release a platform version / Take over the imported photo storage stack without changes | 這個範例沒有被這個 change 修改，只是跟著 MODIFIED 需求「Platform CD deploys the shared infrastructure through CloudFormation」整段帶進 delta spec；它描述的是 CloudFormation 接手已匯入的 `prod-photo-storage` 時沒有任何變更，合約測試無法觀察，要真實部署才看得到（`platform_cd_test.go` 開頭的註解已寫明沒有測試），當時已在 `move-photo-bucket-to-storage-stack` 的正式部署確認。
-  - 執行紀錄（2026-12-13）：devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./...`，6 個套件全部 ok；以 Infra CI 同版本的 actionlint 1.7.12 檢查 `.github/workflows/`，devcontainer 內結束碼 0（沒有 shellcheck）。本機的 actionlint 1.7.12 搭配 shellcheck 0.12.0 只回報 `deploy-pages.yml` 既有的 SC2336，`main` 上同樣存在，與這個 change 無關。在 worktree 根目錄執行 `spectra coverage block-stale-same-version-release --json`，結果見下一行。
+  - 執行紀錄（2026-12-13）：devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./...`，6 個套件全部 ok；以 Infra CI 同版本的 actionlint 1.7.12 檢查 `.github/workflows/`，devcontainer 內結束碼 0（沒有 shellcheck）。本機的 actionlint 1.7.12 搭配 shellcheck 0.12.0 只回報 `deploy-pages.yml` 既有的 SC2336，`main` 上同樣存在，與這個 change 無關。在 worktree 根目錄執行 `spectra coverage block-stale-same-version-release --json`，結果 `annotated: 34, excluded: 1, missing: 0`，排除的範例與理由見上面的 `spectra-exclude`。
 
 ## 3. 合併前後的確認
 
-- [ ] 3.1 [after: 2.5] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
+- [ ] 3.1 [after: 4.5] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
   - **驗證**：三組版號與 tag 記在這個任務底下。有任何一條線還沒有 tag 時，先等那條線部署完成再合併。
 - [ ] 3.2 [after: 3.1] 合併後，記錄三條線各自下一次 CD run 新步驟的輸出。
   - **有 bump 的 run**：新步驟說明部署內容和 `main` 相同，部署照常完成。
   - **沒有 bump 的 run**：新步驟說明部署內容和 tag 相同，或輸出 warning 並列出還沒部署的檔案。
   - **驗證**：run 的連結與新步驟的輸出記在這個任務底下；部署或略過的結論和合併前的規則相同。
+
+## 4. PR #131 審查修正
+
+PR #131 的 `/code-review high` 指出兩個會讓部署判斷出錯的問題，依 design 的「略過時先確認 tag 所在 commit 比較舊，才輸出 warning」與「release job 建立 tag 前再比對一次」修正。同一個 PR 的 LKAIKit 審查另外指出 Python 的部署內容漏了 `apps/backend/.dockerignore`（design 的「部署內容由 stacks 與新輸入 image_source_paths 組成」），以及 release 比對之後仍有的時間窗要寫進文件（design 的 Risks），一起在這組處理。3.1 移到這組之後。
+
+- [x] 4.1 [after: 2.5] 先寫失敗的測試，描述兩個新情境與修改過的需求文字：
+  - **行為測試**（`content_check_behavior_test.go`，沿用既有的臨時 repo 與步驟執行工具）：
+    - `Warn if deployed content changed since the release tag`：A、B 同版號、B 改了 `apps/backend/src/app.py`，tag 建在 B、HEAD 是 A 時，以 0 結束、沒有 `::warning::`，並有一行一般文字寫出 tag 名稱、說明已包含這次的內容（情境「Stay quiet when the release tag is on a newer commit」與範例「An older commit skipped after backend-v2.1.8 was created on a newer commit」）。tag 建在和 HEAD 分岔的 commit 上時，以 0 結束並輸出一行「無法比對」的 `::warning::`。既有「tag 較舊而內容不同就輸出 warning」的測試照舊通過。
+    - `Verify deployed content matches main`：Python 線 A bump `apps/backend/pyproject.toml` 到 `2.1.8`、B 沿用 `2.1.8` 只改 `apps/backend/.dockerignore` 時以 1 結束，並列出 `apps/backend/.dockerignore`（情境「Do not deploy content that main has replaced under the same version」的範例「A .dockerignore fix merged before the backend release」）。
+    - 新步驟 `Verify deployed content still matches main before release`：內容和 `origin/main` 相同時以 0 結束；A bump `apps/backend-go/VERSION` 到 `1.0.7`、B 沿用 `1.0.7` 改 `apps/backend-go/article.go` 時以 1 結束，只有一行 `::error::`，並列出 `apps/backend-go/article.go`（情境「Do not create the release when main changed during the deployment」與範例「A Go fix merged during the stack update」）；B 只改 `apps/backend-go/article_test.go` 時以 0 結束；取不到 `origin/main`、沒有部署內容的路徑時以 1 結束。
+  - **靜態看守**（放在鎖住 `deploy-component.yml` 結構的既有測試檔）：
+    - release job 的新步驟緊接在 `Generate release notes` 之後、`Create release` 之前，env `DEPLOY_CONTENT_PATHS` 是 `${{ needs.deploy.outputs.deploy_content_paths }}`。
+    - deploy job 的輸出 `deploy_content_paths` 是 `${{ needs.build.outputs.deploy_content_paths }}`，`release` 的 `needs` 仍只有 `deploy`。
+    - release job 的新步驟不含 `mapfile`、`readarray`、`declare -A`、`local -n`。
+    - 鎖住 deploy job 輸出清單或 release job 步驟順序的既有測試，依新的輸出與步驟更新，不放寬其他斷言。
+    - Backend CD 傳入的 `image_source_paths` 等於 design 表格新的值（多了 `apps/backend/.dockerignore`）；行為測試裡 Python 線的部署內容也一起更新。
+  - 每個測試上方加上 `// spectra-scenario: <capability> / <情境>`（範例再加 ` / <範例>`）。
+  - **驗證**：workflow 修改前，在 devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./workflows`，新測試因為步驟、輸出或判斷還不存在而失敗，這是預期的；失敗的測試名稱與數量記在這個任務底下，其他測試通過。
+  - 執行紀錄（2026-12-13，workflow 修改前，devcontainer 的 `infra/contract`）：`gofmt -l .` 沒有輸出，`go vet ./workflows` 通過；`go test -race -count=1 ./workflows` 有 11 個測試失敗，原因都符合預期，其他測試通過：
+    - `TestContentWarnStaysQuietWhenTagIsOnNewerCommit`、`TestContentWarnReportsUndeterminableWhenTagDiverges`：現行的略過步驟在 tag 較新或分岔時仍輸出「要再 bump」的 warning 與檔案清單。
+    - `TestContentReleaseVerifyPassesWhenContentMatchesMain`、`TestContentReleaseVerifyFailsWhenMainChangedDuringDeployment`、`TestContentReleaseVerifyFetchesMainItself`、`TestContentReleaseVerifyIgnoresFilesOutsideDeployedContent`、`TestContentReleaseVerifyFailsWhenComparisonFails`、`TestDeployComponentWorkflowReleaseContentCheckPlacement`、`TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax`：release job 找不到 `Verify deployed content still matches main before release`。
+    - `TestBackendCDCallerPassesImageSourcePaths`、`TestDeployComponentValidateInputsPassesReleaseLineSettings/backend`：`backend-cd.yml` 還沒有傳入 `apps/backend/.dockerignore`。
+    - 新增的 `TestContentVerifyFailsWhenDockerignoreChanged` 在修改前就通過：行為測試的 Python 部署內容是測試自己定義的清單，呼叫端有沒有傳 `.dockerignore` 由上面兩個測試把關。
+- [x] 4.2 [after: 4.1] 修改 build job 的 `Warn if deployed content changed since the release tag`，照 design 的判斷順序：沒有路徑、內容相同、tag 較新（`git merge-base --is-ancestor HEAD "refs/tags/${TAG}"`）、tag 較舊而且列得出檔案、其他。每個會失敗的指令都只寫在 `if` 的條件裡，步驟一律以 0 結束，正體中文註解說明為什麼 tag 較新時不提醒。
+  - **驗證**：4.1 中這個步驟的行為測試、既有的略過步驟測試與「沒有 `exit 1`、`continue-on-error`」的看守通過。
+  - 執行紀錄（2026-12-13）：判斷順序改為沒有路徑、內容相同、tag 較新（`git merge-base --is-ancestor HEAD "refs/tags/${TAG}"`，只輸出一般文字）、tag 較舊而列得出檔案（原本的 warning）、其他（「無法比對」的 warning，訊息補上「tag 不在這次 commit 的歷史上，或比對指令失敗」）。devcontainer 的 `infra/contract` 執行 `go test -race -count=1 -run "TestContentWarn|TestSkip|Warn" ./workflows` 通過，包含 4.1 新增的 `TestContentWarnStaysQuietWhenTagIsOnNewerCommit`、`TestContentWarnReportsUndeterminableWhenTagDiverges` 與「沒有 `exit 1`、`continue-on-error`」的看守。
+- [x] 4.3 [after: 4.2] 在 release job 的 `Generate release notes` 與 `Create release` 之間新增 `Verify deployed content still matches main before release`，deploy job 新增輸出 `deploy_content_paths`：
+  - 腳本重新取得 `origin/main` 後比對；不同時輸出一行 `::error::`（正式環境已是這次 commit 的內容、`main` 最新 commit 的 CD run 會部署這個版號並建立 tag、若那個 run 被取消或失敗就重跑它、不要重跑這個 run），再逐行列出檔案，以 1 結束；沒有路徑或比對失敗也以 1 結束。
+  - 只用 bash 3.2 也有的語法，正體中文註解說明為什麼放在 `Create release` 的前一步。
+  - `backend-cd.yml` 的 `image_source_paths` 加入 `apps/backend/.dockerignore`，旁邊的註解說明它本身也決定映像內容。
+  - **驗證**：4.1 的測試全部通過；在本機 macOS 以 `/bin/bash`（3.2）於臨時 git repo 實際執行這個步驟的腳本，內容相同與不同兩種情況的結束碼與輸出記在這個任務底下。
+  - 執行紀錄（2026-12-13）：release job 在 `Generate release notes` 與 `Create release` 之間新增 `Verify deployed content still matches main before release`，deploy job 新增輸出 `deploy_content_paths`（轉交 `needs.build.outputs.deploy_content_paths`），`release` 的 `needs` 仍只有 `deploy`；檔頭的部署內容說明補上 release job 的比對與 tag 較新時不提醒。`backend-cd.yml` 的 `image_source_paths` 加入 `apps/backend/.dockerignore`。devcontainer 的 `infra/contract` 執行 `gofmt -l .` 沒有輸出、`go vet ./...` 通過、`go test -race -count=1 ./...` 6 個套件全部 ok（4.1 的 11 個失敗測試都通過），actionlint 1.7.12 結束碼 0。
+    - 本機 macOS 以 `/bin/bash`（GNU bash 3.2.57）於臨時 git repo 執行從 workflow 取出的這個步驟的 `run` 腳本（部署內容是 Go 線的 `apps/backend-go` 加三個排除）：HEAD 和 `origin/main` 相同時結束碼 0，輸出「部署內容和 main 目前的內容相同，接著建立 tag 與 Release」；`main` 多了只改 `apps/backend-go/article_test.go` 的 commit 時結束碼 0；`main` 多了改 `apps/backend-go/article.go` 的 commit 時結束碼 1，輸出一行 `::error::`，接著列出 `apps/backend-go/article.go`；`DEPLOY_CONTENT_PATHS` 為空時結束碼 1。
+- [x] 4.4 [after: 4.3] 更新文件：
+  - `infra/README.md` 的 Backend CD「失敗時」：新增 release job 比對失敗的處理（正式環境已是這次的內容、確認 `main` 最新 commit 的 run 有部署並建立 tag、不要重跑）；既有「更新成功但 `release` 失敗時選 Re-run failed jobs 補完」那項註明這個比對失敗不適用；略過時 warning 那項補上「tag 建在比這次 commit 新的 commit 上時只輸出一般文字」。
+  - Backend CD 的 `image_source_paths` 說明加上 `apps/backend/.dockerignore`。
+  - 寫明殘留的時間窗：B 在 A 建立 tag 前的最後一次比對之後才合併時，B 的 run 會略過並以 warning 列出檔案，這時要再 bump 版號，不要重跑 B。
+  - 根目錄 `CLAUDE.md` 同一個版號的規則補上「最晚在建立 tag 之前」比對，以及上面這個時間窗要再 bump。
+  - **驗證**：`grep -n "部署內容" infra/README.md CLAUDE.md` 列出的段落逐一對照 design 的 Behavior 表，結果記在這個任務底下。
+  - 執行紀錄（2026-12-13）：`infra/README.md` 的 Backend CD「失敗時」：「部署內容和 `main` 不同時失敗」改為列出三個失敗的地方（build、deploy 取得憑證前、release 建立 tag 前），release 失敗時說明正式環境已是 A 的內容、不要重跑，並寫明殘留的時間窗（B 的 run 略過並以 warning 列出檔案，要再 bump，不要重跑 B）；「更新成功但 `release` 失敗時選 Re-run failed jobs」補上這個比對失敗不適用；略過時 warning 那項補上 tag 較新時只輸出一般文字、分岔或找不到 tag 時輸出「無法比對」；`image_source_paths` 那項加上 `apps/backend/.dockerignore` 與理由。根目錄 `CLAUDE.md` 補上「最晚在建立 tag 之前」與時間窗要再 bump。`grep -n "部署內容" infra/README.md CLAUDE.md` 列出 8 處，逐一對照 design 的 Behavior 表（含新增的 release 失敗、tag 較新、分岔三列）都一致；Backend Go CD 與 Platform CD 兩項指向「Backend CD」的「失敗時」，不用另外修改。
+- [x] 4.5 [after: 4.4] 完整檢查：devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./...`、`gofmt -l .`、`go vet ./...`；actionlint 1.7.12 檢查 `.github/workflows/`；在 worktree 根目錄執行 `spectra coverage block-stale-same-version-release --json`，新的兩個情境與兩個範例都有測試。
+  - **驗證**：三項結果記在這個任務底下；全部通過才進行 3.1。
+  - 執行紀錄（2026-12-13）：devcontainer 的 `infra/contract` 執行 `gofmt -l .` 沒有輸出、`go vet ./...` 通過、`go test -race -count=1 ./...` 6 個套件全部 ok；actionlint 1.7.12 檢查 `.github/workflows/` 結束碼 0。在 worktree 根目錄執行 `spectra coverage block-stale-same-version-release --json`，結果 `annotated: 39, excluded: 1, missing: 0`：新的情境「Do not create the release when main changed during the deployment」「Stay quiet when the release tag is on a newer commit」與範例「A Go fix merged during the stack update」「An older commit skipped after backend-v2.1.8 was created on a newer commit」「A .dockerignore fix merged before the backend release」都有測試；排除的仍是 2.5 記錄的那個平台範例。

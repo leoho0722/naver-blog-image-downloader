@@ -24,16 +24,18 @@ PR #78 的 AI 審查提出這個問題，當時決定另開 change（`04-add-pla
 - **部署內容的定義**：
   - `stacks` 輸入中每個 stack 的模板與正式參數檔，由 workflow 從 `stacks` 取得。
   - 有映像的線另外傳入新輸入 `image_source_paths`，列出建置映像用到的來源，寫法是 git pathspec，可以用 `:(exclude)` 排除測試與文件：
-    - Python：`apps/backend/Dockerfile`、`pyproject.toml`、`uv.lock`、`src`（和 `.dockerignore` 放行的相同）。
+    - Python：`apps/backend/Dockerfile`、`.dockerignore`、`pyproject.toml`、`uv.lock`、`src`（`.dockerignore` 放行的檔案，加上 `.dockerignore` 本身）。
     - Go：`apps/backend-go`，排除 `*_test.go`、`testdata` 與 `*.md`。
 - **要部署時，內容必須等於 `main`**：
   - build job 在版號比對通過後，以新步驟比對這次 commit 與 `origin/main` 的部署內容。
   - 不同就失敗：不建置、不推送映像、不更新 stack、不建立 tag，並列出不同的檔案。
   - deploy job 在取得 AWS 憑證前再比對一次，比照既有的版號複查。
   - A 因此不會部署，B 的 run 會部署並把 tag 建在 B 上。這和既有「較舊版號的 commit 失敗」的做法一致。
+  - release job 在建立 tag 之前再比對一次：A 更新 stack 或撰寫 Release Notes 時合併的 B，會讓 A 的 release 失敗、不建立 tag，由 B 的 run 部署並建立 tag（PR #131 審查補上）。
 - **略過時，部署內容和已發布的不同就輸出 warning**：
   - 版號已有 tag 而略過時，新步驟比對這次 commit 與 tag 所在 commit 的部署內容。
-  - 不同就輸出一行 `::warning::`，說明這些變更要再 bump 版號才會部署，並列出不同的檔案。
+  - tag 所在 commit 比這次的 commit 舊而內容不同，就輸出一行 `::warning::`，說明這些變更要再 bump 版號才會部署，並列出不同的檔案。
+  - tag 建在比這次 commit 新的 commit 上（同版號的較新 commit 先部署）時，tag 已包含這次的內容，只輸出一般文字，不輸出 warning（PR #131 審查補上）。
   - run 仍然成功：沿用 `03-unify-version-rule`「略過不讓 main 變紅」與 `04-add-platform-release-line`「略過時的提醒不讓它失敗」的決策。
 - 既有的版號關卡步驟不改，新的比對放在獨立的步驟，保留既有看守測試鎖住的寫法。
 
@@ -52,6 +54,8 @@ PR #78 的 AI 審查提出這個問題，當時決定另開 change（`04-add-pla
   - **B 只改了測試或文件**：A 的比對通過。
   - **tag 已在 A、HEAD 是改了部署內容的 B**：略過步驟以 0 結束並輸出 warning。
   - **B 只改了不屬於部署內容的檔案**：略過步驟不輸出 warning。
+  - **tag 在較新的 B、HEAD 是較舊的 A**：略過步驟不輸出 warning。
+  - **A 的 stack 更新後 `main` 有了改部署內容的 B**：release job 的比對失敗並列出檔案。
 - 靜態看守測試確認：
   - 三條線的 `image_source_paths`（平台沒有映像，不傳）。
   - build 與 deploy 兩份比對腳本逐字相同。
