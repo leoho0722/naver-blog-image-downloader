@@ -85,13 +85,19 @@
 - [x] 2.7 [after: 2.6] 依 design「部署 Pages 前確認版號關卡來自同一次執行」的「artifact 名稱帶執行次數」，讓 Re-run all jobs 不會找到兩份同名的 Pages artifact：先在 `deploy_pages_test.go` 新增測試，確認上傳步驟的 `name` 與部署步驟的 `artifact_name` 都是 `github-pages-${{ github.run_attempt }}`（確認在現行 workflow 上失敗），再修改 `deploy-pages.yml`。驗證：`go test -race -count=1 ./workflows -run DeployPages` 通過、`actionlint` 沒有錯誤。
 - [x] 2.8 [after: 2.7] 依 design「不在比對範圍內的建置輸入」下的「建置前確認兩個 API 設定都有值」，在 `deploy-pages.yml` 的 build job 加上 `Require API settings` 步驟（排在 `Verify commit is on main` 之後、安裝套件之前，env 只有兩個 secret）：先在 `deploy_pages_test.go` 新增 `TestDeployPagesRequiresAPISettingsBeforeInstall`（位置與 env）與 `TestDeployPagesRequireAPISettingsChecksValues`（以 bash 執行：兩者都有值才通過；缺哪個只列哪個的名稱；只有空白字元也算沒有值；輸出不含設定的值），確認在現行 workflow 上失敗，再修改 workflow 並更新 `infra/README.md` 的 secret 說明。驗證：`go test -race -count=1 ./...` 通過、`actionlint` 沒有錯誤。
 - [x] 3.4 [after: 2.7, 3.3] 依 design 的 Risks「合併前由 push 觸發的 Deploy Pages run 仍可重跑」與「tag 已推送但 Release 沒有建立」更新 `infra/README.md` 的 Web CD 一節：切換後不要重跑舊的 Deploy Pages run（誤重跑要 bump 新的修補版）；重跑說明分開寫「沒有 tag」（Re-run all jobs）與「已有 tag、缺 Release」（確認遠端 tag 指向已部署的 commit，以 `gh release create <tag> --verify-tag` 補建）。驗證：內容審閱。
-- [ ] 3.5 [after: 3.4] 依 design 的 Migration Plan 第 3 步，合併前以 `gh run list --workflow deploy-pages.yml --json status,conclusion,headSha,createdAt` 確認沒有 `queued`、`waiting`、`pending`、`in_progress` 的 Deploy Pages run（舊的 concurrency group `pages` 不和 `web-cd` 互斥）；有的話等它結束再合併。驗證：結果記在本任務備註。
-- [ ] 3.2 [after: 2.8, 3.1, 3.3, 3.4] 完整檢查：
+- [x] 3.5 [after: 3.4] 依 design 的 Migration Plan 第 3 步，合併前以 `gh run list --workflow deploy-pages.yml --json status,conclusion,headSha,createdAt` 確認沒有 `queued`、`waiting`、`pending`、`in_progress` 的 Deploy Pages run（舊的 concurrency group `pages` 不和 `web-cd` 互斥）；有的話等它結束再合併。驗證：結果記在本任務備註。
+  - 備註（2026-12-13，合併前，PR #147 head `e56efcd`）：`gh run list --workflow deploy-pages.yml --status <狀態>` 對 `queued`、`waiting`、`pending`、`in_progress`、`requested` 都是 0 筆；最新一個 Deploy Pages run 是 2026-12-08 的 `completed success`。沒有進行中的舊 run。
+- [x] 3.2 [after: 2.8, 3.1, 3.3, 3.4] 完整檢查：
   - 在 devcontainer `boring_dijkstra` 內，對 `infra/contract` 執行 `gofmt -l .`（沒有輸出）、`go vet ./...`、`go test -race -count=1 ./...`。
   - 在 devcontainer 內，對 `apps/web` 執行 `pnpm install --frozen-lockfile`、`pnpm test`、`pnpm build`。
   - 在主機執行 `actionlint`。
 
   驗證：記錄每個指令的結果，全部通過。
+
+  - 結果（2026-12-13，PR #147 head `e56efcd`）：
+    - devcontainer `boring_dijkstra`：`gofmt -l .` 沒有輸出；`go vet ./...` 通過；`go test -race -count=1 ./...` 六個套件全部 `ok`（`workflows` 19.992s）。
+    - 主機：`actionlint` 沒有錯誤。
+    - `apps/web`：本機無法完整安裝。主機與 devcontainer 都沒有讀 GitHub Packages（`@leoho0722` scope）的 token，而且主機的 `node_modules` 由主機的 pnpm 12 安裝、以 bind mount 共用，不能在容器裡重裝。替代檢查是在 devcontainer 執行 `CI=true pnpm install --frozen-lockfile --lockfile-only`：結束碼 0，使用 pnpm v10.34.10（`packageManager`），`pnpm-lock.yaml` 沒有變動。完整的 `pnpm install --frozen-lockfile`、`pnpm exec tsc -b`、`pnpm test`、`pnpm build`、`pnpm format:check` 由 PR 上的 Web CI（run 49130800032，job「Build, Test & Format」）在 `e56efcd` 執行並通過。
 
 ## 4. 合併後確認
 
