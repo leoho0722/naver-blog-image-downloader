@@ -133,6 +133,7 @@
   - `vite.config.ts`、`package.json`、`pnpm-lock.yaml`、`.npmrc`、`.node-version`、`tsconfig.json`、`leokit-scope-plugin.ts`、`index.html`、`public/`、`src/` 都會影響建置結果，所以都算部署內容。
   - 只改 `vite.config.ts` 裡的測試設定也會被當成部署內容的變更。這是保守的取捨：漏算會讓修正永遠不上線，多算只會多一次提醒。
 - **不在比對範圍內的建置輸入**：`VITE_API_BASE_URL`、`VITE_API_STAGE` 是 secret，不在 repo 裡，比對不到；改了 secret 要靠重新發版才會生效，`infra/README.md` 寫明。
+- **建置前確認兩個 API 設定都有值**：`workflow_call` 的 `required: true` 只確認呼叫端有傳入名稱，repo 的 secret 沒有設定或改名時傳入空字串。改成版號關卡之後，這樣建好的網站會部署並建立 tag，補設 secret 後重跑又因 tag 已存在而略過，只能再 bump。所以 `deploy-pages.yml` 的 build job 在安裝套件之前以 `Require API settings` 步驟確認兩者都有值（只有空白字元也算沒有），缺少就失敗、只列缺少的名稱，不輸出值；看守測試以 bash 實際執行確認（PR #147 的 LKAIKit 審查連續三輪提出，2026-12-13 加入）。
 - **Release Notes 與略過說明的路徑**：Release Notes 仍涵蓋整個 `apps/web`（和現在相同），略過說明的路徑也是 `apps/web`。
 
 ### 讀版號新增 package-json 方式，並以 Node.js 交叉比對
@@ -246,7 +247,7 @@
 
 1. `01-share-release-workflow` 已由 #146 合併（`af253ef`）。這個 change 的分支 `ci/align-web-delivery-pipeline` 從 #144 合併後的 main（`abdfb10`）建立。
 2. 依 tasks 先寫看守測試（確認失敗），再改 workflow、工具版本與版號，最後更新文件。
-3. 合併後觀察合併 commit 的 Web CI → Web CD，確認 `pages` 部署成功、`web-v1.8.2` 與 Release 建在合併 commit 上，而且沒有獨立的 Deploy Pages run（tasks 4.1）。合併之後不要重跑合併前由 push 觸發的 Deploy Pages run（見 Risks）。
+3. 合併後觀察合併 commit 的 Web CI → Web CD，確認 `pages` 部署成功、`web-v1.8.2` 與 Release 建在合併 commit 上，而且沒有獨立的 Deploy Pages run（tasks 4.1）。合併之前先確認沒有排隊、等待或執行中的 Deploy Pages run（舊的 concurrency group 是 `pages`，不和 `web-cd` 互斥，還在進行的舊 run 可能在新流程之後才部署舊內容）；合併之後不要重跑合併前由 push 觸發的 Deploy Pages run（見 Risks）。
 
 **回復方式**：revert 這個 PR 之後，`deploy-pages.yml` 恢復 push 觸發，下一次 `apps/web` 的 push 會照舊部署。`web-v1.8.2` tag 保留，它就是當時線上的版本。
 

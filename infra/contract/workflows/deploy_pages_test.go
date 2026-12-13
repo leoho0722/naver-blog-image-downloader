@@ -268,6 +268,99 @@ func TestDeployPagesBuildReadsDeclaredSecrets(t *testing.T) {
 	}
 }
 
+// deployPagesRequireSettingsStepName 是建置前確認兩個 API 設定都有值的步驟名稱。
+const deployPagesRequireSettingsStepName = "Require API settings"
+
+// deployPagesRequireSettingsCase 是 Require API settings 步驟行為測試的一組設定值與預期結果。
+type deployPagesRequireSettingsCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// baseURL 是環境變數 VITE_API_BASE_URL 的值。
+	baseURL string
+	// stage 是環境變數 VITE_API_STAGE 的值。
+	stage string
+	// wantMissing 是預期列在錯誤訊息裡的缺少名稱；空的表示預期通過。
+	wantMissing []string
+}
+
+// deployPagesRequireSettingsCases 是 Require API settings 步驟的行為案例：兩個都有值才通過，缺哪個就只列哪個的名稱，只有空白字元也算沒有值。
+var deployPagesRequireSettingsCases = []deployPagesRequireSettingsCase{
+	{"兩個都有值", "https://api.example.invalid", "prodstage", nil},
+	{"缺 API 位址", "", "prodstage", []string{"VITE_API_BASE_URL"}},
+	{"缺 stage", "https://api.example.invalid", "", []string{"VITE_API_STAGE"}},
+	{"兩個都缺", "", "", []string{"VITE_API_BASE_URL", "VITE_API_STAGE"}},
+	{"API 位址只有空白字元", " \t", "prodstage", []string{"VITE_API_BASE_URL"}},
+}
+
+// TestDeployPagesRequiresAPISettingsBeforeInstall 確認 build job 在安裝套件之前，以 Require API settings 步驟確認兩個 API 設定都有值。
+// workflow_call 的 required: true 只確認呼叫端有傳入這個名稱，repo 的 secret 沒有設定或改名時，傳進來的是空字串；
+// 少了這一步，網站會在連不到後端的情況下部署並建立 tag，補設 secret 後重跑又會因 tag 已存在而略過。
+// 這一步的環境變數只能是這兩個 secret，而且要排在 Verify commit is on main 之後、安裝套件之前 (在執行任何第三方程式之前就停下)。
+func TestDeployPagesRequiresAPISettingsBeforeInstall(t *testing.T) {
+	_, steps := deployPagesLoadSteps(t)
+	build := steps[deployPagesBuildJob]
+
+	require := mustStepByName(t, build, deployPagesBuildJob, deployPagesRequireSettingsStepName)
+	verify := mustStepByName(t, build, deployPagesBuildJob, deployPagesVerifyStepName)
+	install, found := deployPagesStepRunning(build, deployPagesInstallWords...)
+	if !found {
+		t.Fatalf("job %s 沒有執行 pnpm install 的步驟", deployPagesBuildJob)
+	}
+	if require.Index <= verify.Index || require.Index >= install.Index {
+		t.Errorf("job %s 的 %s (第 %d 個步驟) 必須排在 %s (第 %d 個步驟) 之後、安裝套件 (第 %d 個步驟) 之前", deployPagesBuildJob, deployPagesRequireSettingsStepName, require.Index+1, deployPagesVerifyStepName, verify.Index+1, install.Index+1)
+	}
+	want := map[string]string{}
+	for _, name := range deployPagesSecretNames {
+		want[name] = "${{ secrets." + name + " }}"
+	}
+	if !maps.Equal(require.Env, want) {
+		t.Errorf("%s 的環境變數必須剛好是 %v，實際是 %v", deployPagesRequireSettingsStepName, want, require.Env)
+	}
+}
+
+// TestDeployPagesRequireAPISettingsChecksValues 以 bash 實際執行 Require API settings 步驟的腳本：
+// 兩個都有值才以結束碼 0 通過；缺任何一個就以一行 ::error:: 失敗，訊息只列缺少的名稱，而且任何輸出都不能出現設定的值。
+func TestDeployPagesRequireAPISettingsChecksValues(t *testing.T) {
+	tools := requireScriptTools(t)
+	_, steps := deployPagesLoadSteps(t)
+	require := mustStepByName(t, steps[deployPagesBuildJob], deployPagesBuildJob, deployPagesRequireSettingsStepName)
+	if require.Run == "" {
+		t.Fatalf("%s 不是 run 步驟，無法執行它的腳本", deployPagesRequireSettingsStepName)
+	}
+	for _, c := range deployPagesRequireSettingsCases {
+		t.Run(c.name, func(t *testing.T) {
+			// 借用 runValidateInputs：它只是在暫存目錄裡以 bash 執行腳本、收集結束碼與輸出，和驗證輸入無關
+			result := runValidateInputs(t, tools.bash, require.Run, map[string]string{
+				"VITE_API_BASE_URL": c.baseURL,
+				"VITE_API_STAGE":    c.stage,
+			})
+			for _, line := range slices.Concat(result.Stdout, splitLines(result.Stderr)) {
+				for _, value := range []string{c.baseURL, c.stage} {
+					if strings.TrimSpace(value) != "" && strings.Contains(line, value) {
+						t.Errorf("輸出不能出現設定的值 %q，實際的一行是 %q", value, line)
+					}
+				}
+			}
+			if len(c.wantMissing) == 0 {
+				if result.ExitCode != 0 {
+					t.Fatalf("兩個設定都有值，必須以結束碼 0 通過，實際：%s", result)
+				}
+				return
+			}
+			if result.ExitCode == 0 {
+				t.Fatalf("缺少 %v，必須失敗，實際以結束碼 0 通過：%s", c.wantMissing, result)
+			}
+			requireOutputLines(t, result, "error")
+			for _, name := range deployPagesSecretNames {
+				listed := strings.Contains(result.Stdout[0], name)
+				if wanted := slices.Contains(c.wantMissing, name); listed != wanted {
+					t.Errorf("錯誤訊息列不列出 %s 必須是 %v (只列缺少的名稱)，實際的訊息是 %q", name, wanted, result.Stdout[0])
+				}
+			}
+		})
+	}
+}
+
 // deployPagesDeployAction 是部署 GitHub Pages 的 action 名稱，比對時再接上 @ (不含版本號)。
 const deployPagesDeployAction = "actions/deploy-pages"
 

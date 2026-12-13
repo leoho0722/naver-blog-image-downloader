@@ -111,6 +111,32 @@ jobs:
           fi
           echo "commit ${HEAD_SHA} 位於 main"
 
+      # 確認建置網站用的兩個 API 設定都有值，缺任何一個就在安裝套件與建置之前失敗。
+      # workflow_call 的 required: true 只確認呼叫端有傳入這個名稱：repo 的 secret 沒有設定或改了名字時，傳進來的是空字串，
+      # 網站會在連不到後端的情況下部署並建立 tag，補設 secret 後重跑又會因 tag 已存在而略過（只能再 bump 版號）。
+      # 只檢查有沒有值，錯誤訊息只列缺少的名稱，不輸出值（deploy_pages_test.go 以 bash 實際執行確認）
+      - name: Require API settings
+        env:
+          # 建置網站用的 API 位址，取自呼叫端傳入的 secret
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          # 建置網站用的 API stage 名稱，取自呼叫端傳入的 secret
+          VITE_API_STAGE: ${{ secrets.VITE_API_STAGE }}
+        run: |
+          # 缺少的設定名稱，以空白分隔
+          missing=""
+          # 只有空白字元也算沒有值
+          if [ -z "${VITE_API_BASE_URL//[[:space:]]/}" ]; then
+            missing="${missing} VITE_API_BASE_URL"
+          fi
+          if [ -z "${VITE_API_STAGE//[[:space:]]/}" ]; then
+            missing="${missing} VITE_API_STAGE"
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::建置網站用的 secret 沒有值：${missing# }。請到 repo 的 Settings → Secrets and variables → Actions 設定後，到這次 Web CD 的 run 頁面選「Re-run all jobs」；這次不建置也不部署"
+            exit 1
+          fi
+          echo "建置網站用的兩個 API 設定都有值"
+
       # pnpm 的版本不寫在這裡，由 apps/web/package.json 的 packageManager 欄位決定（要升級 pnpm 只改那一處）
       - name: Setup pnpm
         uses: pnpm/action-setup@v5
