@@ -29,7 +29,7 @@
   - 在 devcontainer 執行後端 `unittest`（`PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests`）、`ruff check .`、`ruff format --check .`；`infra/contract` 的 `go test -race -count=1 . ./shared`；`cfn-lint infra/photo-resources.yaml`；`spectra coverage return-404-for-missing-job`。
   - **驗證**：每個指令結束碼都是 0；`spectra coverage` 沒有缺漏；測試數量記在這個任務底下。
 
-  - 執行紀錄（2026-12-13，devcontainer）：後端 `unittest` 結束碼 0（Ran 337 tests，OK）；`ruff check .` 為 All checks passed；`ruff format --check .` 為 56 files already formatted；`infra/contract` 的 `go test -race -count=1 ./...`（含 `.` 與 `./shared`）6 個套件全部 ok；`cfn-lint infra/photo-resources.yaml` 沒有錯誤。`spectra coverage` 只掃主目錄、看不到 worktree 的註記，改在 worktree 以 grep 確認 delta spec 的 2 個情境與 1 個範例都標在測試上：「Compare the S3 access of the two roles」與範例「S3 access per role」在 `TestPackagerRoleS3Access`，「Grant bucket listing in production without a condition」在 `TestPhotoResourcesProductionPolicies` 與 `TestPackagerRoleInlinePolicy`。
+  - 執行紀錄（2026-12-13，devcontainer）：後端 `unittest` 結束碼 0（Ran 337 tests，OK）；`ruff check .` 為 All checks passed；`ruff format --check .` 為 56 files already formatted；`infra/contract` 的 `go test -race -count=1 ./...`（含 `.` 與 `./shared`）6 個套件全部 ok；`cfn-lint infra/photo-resources.yaml` 沒有錯誤。在 worktree 根目錄執行 `spectra coverage return-404-for-missing-job --json`，結果 `annotated: 3, missing: 0`：「Compare the S3 access of the two roles」與範例「S3 access per role」在 `TestPackagerRoleS3Access`，「Grant bucket listing in production without a condition」在 `TestPhotoResourcesProductionPolicies` 與 `TestPackagerRoleInlinePolicy`。
 
 ## 3. 部署後驗收
 
