@@ -1,4 +1,4 @@
-"""擷取用的瀏覽器清理：刪除專用暫存目錄、停止前一次留下的瀏覽器行程、量測暫存空間並印出資源紀錄
+"""擷取用的瀏覽器清理：刪除專用暫存目錄與 core dump、停止前一次留下的瀏覽器行程、量測暫存空間並印出資源紀錄
 
 為什麼要清：
 擷取一旦被 Lambda 中止（例如逾時），瀏覽器不會有機會收尾，它的暫存檔與行程都還留著。
@@ -10,16 +10,29 @@ Lambda 會把同一個執行環境留給下一次呼叫使用，這些東西會�
 Lambda 的同一個執行環境一次只跑一個呼叫，所以擷取開始時找到的瀏覽器行程，一定是之前的呼叫留下的，可以放心停止。
 在開發機或 CI 上不一樣，同時可能有開發者自己開著的瀏覽器，誤停會造成困擾，所以那裡一律不停止任何行程。
 
+core dump：
+瀏覽器當掉時，Linux 核心會在系統暫存目錄寫出名稱像 core.<程式名稱>.<行程編號> 的檔案（core dump），
+測試環境實測過，一個就佔了約 260 MB。這是核心寫的檔案，不是 Playwright 或 Chromium 的暫存檔，
+不受 TMPDIR 影響，所以專用目錄的清理刪不到。處理分兩層：
+1. 不寫：核心寫 core dump 時以行程的 core 檔案大小上限（RLIMIT_CORE 的 soft limit）為準，上限是 0 就不寫。
+   driver 啟動的那段時間把 soft limit 設成 0（見 core_dumps_disabled），driver 與它啟動的瀏覽器都繼承 0。
+2. 刪掉已經留下的：在 Lambda 裡，每次清理也刪掉系統暫存目錄第一層、名稱以 core. 開頭的一般檔案（見 remove_core_dumps）。
+   這處理部署之前就已經留在執行環境裡的檔案，也處理第 1 層沒有生效的情況。
+   只在 Lambda 裡刪，因為 Lambda 的 /tmp 只有這支函式在用，不會誤刪別人的東西；
+   開發機與 CI 的系統暫存目錄可能有別的程式留下的同名檔案，所以那裡不刪。
+
 每次清理完都會以 helper.log_event 印出一行 extraction_resources 紀錄（不受 DEBUG_MODE 控制，也會收進擷取 log），
 部署後可以用它確認暫存空間有沒有累積。刪除、停止行程或量測失敗，都只記進 log，不影響擷取結果。
 """
 
+import contextlib
 import os
+import resource
 import shutil
 import signal
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import playwright
@@ -28,6 +41,9 @@ import helper
 
 # 專用暫存目錄的名稱：位於系統暫存目錄底下，擷取時瀏覽器與 Playwright driver 的暫存檔都集中放在這裡
 DEDICATED_DIR_NAME = "naver-extraction"
+
+# core dump 檔案的名稱開頭：Linux 核心寫的檔名是 core.<程式名稱>.<行程編號>
+CORE_DUMP_PREFIX = "core."
 
 # Linux 的行程資訊目錄，每個行程在底下有一個以行程編號命名的子目錄；放在模組層級，是為了讓測試能換成假的目錄
 PROC_ROOT = "/proc"
@@ -43,6 +59,50 @@ PHASE_END = "end"
 
 # 資源紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
 RESOURCE_EVENT = "extraction_resources"
+
+
+def _is_inside_lambda() -> bool:
+    """判斷是不是在 Lambda 裡：環境變數 AWS_LAMBDA_FUNCTION_NAME 不是空字串就是
+
+    Returns:
+        bool: 在 Lambda 裡為 True；開發機與 CI 為 False
+    """
+    return bool(os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+
+
+@contextlib.contextmanager
+def core_dumps_disabled() -> Iterator[None]:
+    """在區塊內把 core 檔案大小的 soft limit（RLIMIT_CORE）設成 0，離開區塊時（含例外）還原成原本的 soft limit
+
+    Linux 核心在行程當掉時，依該行程的 core 檔案大小上限決定要不要寫 core dump，上限是 0 就不寫。
+    行程建立時會繼承父行程的上限：Playwright 的 driver 在區塊內啟動，繼承到 0，
+    driver 啟動的 Chromium 也是 0，所以瀏覽器當掉時不會寫 core dump。
+    離開區塊時還原的只是 Python 行程自己的上限，已經啟動的 driver 仍然帶著 0 在執行。
+    降低 soft limit 不需要任何權限；hard limit 全程不變。
+
+    讀取或設定失敗（OSError、ValueError）時，只以 helper.debug_print 記下，當作沒設定，
+    照常執行區塊（和沒有這個保護時一樣，會寫 core dump，不會更糟），離開時也不還原。
+    還原失敗同樣只記 log，不往外拋。
+
+    Yields:
+        None: 區塊內 core 檔案大小的 soft limit 是 0（設定成功時）
+    """
+    # 設定成功時，離開區塊要還原成的（soft limit, hard limit）；None 代表沒有成功設定，不需要還原
+    original_limits = None
+    try:
+        soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_CORE)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, hard_limit))
+        original_limits = (soft_limit, hard_limit)
+    except (OSError, ValueError) as e:
+        helper.debug_print(f"把 core 檔案大小的上限設成 0 失敗，照常啟動 driver: {e}")
+    try:
+        yield
+    finally:
+        if original_limits is not None:
+            try:
+                resource.setrlimit(resource.RLIMIT_CORE, original_limits)
+            except (OSError, ValueError) as e:
+                helper.debug_print(f"還原 core 檔案大小的上限失敗: {e}")
 
 
 def stop_process(pid: int) -> None:
@@ -143,6 +203,52 @@ def remove_dedicated_dir() -> int:
     return removed_bytes
 
 
+def remove_core_dumps() -> int:
+    """刪除系統暫存目錄第一層、名稱以 core. 開頭的一般檔案（core dump），只在 Lambda 裡做
+
+    只有環境變數 AWS_LAMBDA_FUNCTION_NAME 不是空字串（代表在 Lambda 裡）才動作；
+    否則直接回傳 0，連系統暫存目錄都不列出。Lambda 的 /tmp 只有這支函式在用，不會誤刪別人的檔案；
+    開發機與 CI 的系統暫存目錄可能有別的程式留下的同名檔案，所以那裡不刪。
+
+    以 lstat 判斷項目種類，只刪一般檔案：資料夾不刪，符號連結也不刪（不跟隨它）。
+    單一項目讀不到資訊、剛好已經不存在就略過；刪除失敗記進 log、略過，繼續處理下一個。
+
+    回報的大小是檔案標示的大小（lstat 的 st_size），和專用目錄的算法一致。
+    core dump 是稀疏檔案，標示的大小可能遠大於實際佔用的空間（測試環境實測：標示約 1.25 GB，實際佔用約 260 MB），
+    所以回報的大小可能大於 tmp_used_bytes 的減少量；實際佔用的空間看 tmp_used_bytes。
+
+    Returns:
+        int: 實際刪掉的檔案大小加總（位元組）；不在 Lambda 裡或沒有可刪的檔案時為 0
+
+    Raises:
+        OSError: 列出系統暫存目錄失敗；由 clean_up_and_report 接住並記進 log
+    """
+    if not _is_inside_lambda():
+        return 0
+
+    tmp_root = tempfile.gettempdir()
+    removed_bytes = 0
+    for entry_name in os.listdir(tmp_root):
+        if not entry_name.startswith(CORE_DUMP_PREFIX):
+            continue
+        entry_path = os.path.join(tmp_root, entry_name)
+        try:
+            entry_status = os.lstat(entry_path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(entry_status.st_mode):
+            continue
+        try:
+            os.remove(entry_path)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            helper.debug_print(f"刪除 core dump 檔案 {entry_name} 失敗: {e}")
+            continue
+        removed_bytes += entry_status.st_size
+    return removed_bytes
+
+
 def _browser_directories() -> list[str]:
     """列出「命令列提到它就代表是擷取留下的瀏覽器行程」的目錄
 
@@ -206,7 +312,7 @@ def stop_leftover_browsers() -> int:
     Raises:
         OSError: 列出 /proc 失敗；由 clean_up_and_report 接住並記進 log
     """
-    if not os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+    if not _is_inside_lambda():
         return 0
 
     directories = _browser_directories()
@@ -293,10 +399,11 @@ def _attempt(step_name: str, phase: str, action: Callable[[], Any]) -> Any:
 def clean_up_and_report(job_id: str, phase: str) -> dict[str, Any]:
     """清理一次，並以 helper.log_event 印出一行 extraction_resources 紀錄
 
-    依序做四件事：刪除專用暫存目錄、停止留下的瀏覽器行程（只在 Lambda 裡）、
-    量測系統暫存目錄的已用與剩餘空間、找出最大的暫存項目。
-    後兩項在前兩項之後量，所以反映的是清理之後的狀態。
+    依序做五件事：刪除專用暫存目錄、刪除系統暫存目錄的 core dump 檔案（只在 Lambda 裡）、
+    停止留下的瀏覽器行程（只在 Lambda 裡）、量測系統暫存目錄的已用與剩餘空間、找出最大的暫存項目。
+    後兩項在前面幾項之後量，所以反映的是清理之後的狀態。
     每一步各自攔截例外：失敗就記進 log、該欄位填 None（印出來是 null），再繼續下一步，不會往外拋。
+    removed_bytes 是前兩步刪掉的大小加總；其中一步失敗時，另一步的大小仍照常計入，兩步都失敗才是 None。
 
     Args:
         job_id (str): 任務 ID，寫進紀錄
@@ -306,7 +413,11 @@ def clean_up_and_report(job_id: str, phase: str) -> dict[str, Any]:
         dict[str, Any]: 印出的紀錄內容，剛好 8 個欄位：event、phase、job_id、removed_bytes、
             stopped_processes、tmp_used_bytes、tmp_free_bytes、largest_tmp_entries
     """
-    removed_bytes = _attempt("刪除專用暫存目錄", phase, remove_dedicated_dir)
+    removed_dir_bytes = _attempt("刪除專用暫存目錄", phase, remove_dedicated_dir)
+    removed_core_bytes = _attempt("刪除 core dump 檔案", phase, remove_core_dumps)
+    # 兩步各自刪掉的大小；失敗（None）的那一步不計入，兩步都失敗才讓 removed_bytes 是 None
+    measured_removed_sizes = [size for size in (removed_dir_bytes, removed_core_bytes) if size is not None]
+    removed_bytes = sum(measured_removed_sizes) if measured_removed_sizes else None
     stopped_processes = _attempt("停止留下的瀏覽器行程", phase, stop_leftover_browsers)
     disk_usage = _attempt("量測暫存空間", phase, measure_disk_usage)
     used_bytes, free_bytes = disk_usage if disk_usage is not None else (None, None)

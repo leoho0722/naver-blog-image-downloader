@@ -163,6 +163,32 @@
   - **驗證**：
     - 4.1 與 3.2 的測試全部通過，`test_extraction_flow.py` 也通過。
     - `test_architecture_boundaries.py` 通過：打包服務的匯入鏈仍不含 `extraction`、`playwright`。
+- [x] 4.3 [after: 4.2] 先寫測試，再改程式。在 `apps/backend/tests/test_browser_cleanup.py` 新增兩個測試，驗證需求「Extraction worker leaves no browser files or processes behind」的兩個新情境（任務 7.1 第一次部署發現的 core dump）：
+  - **「Start the browser without core dumps」**：
+    - 沿用 4.1 的假 `sync_playwright`，在 driver 啟動（`__enter__`）當下記下 `resource.getrlimit(resource.RLIMIT_CORE)`。
+    - 測試先把 soft limit 設成 1048576（hard limit 不變），結束時以 `addCleanup` 還原；hard limit 小於 1048576 時 `skipTest`，因為不能調高。
+    - 斷言：driver 啟動當下 soft limit 是 0、hard limit 和測試開始時相同；擷取結束後 soft limit 回到 1048576。
+  - **「Remove core dumps only inside Lambda」**：
+    - 經由 `app.lambda_handler`，擷取替身照舊取代真的擷取。範例表每列一個 `subTest`。
+    - 系統暫存目錄換成測試自己的目錄，放 8192 位元組的 `core.chrome-headless.17`、資料夾 `core.cache`（裡面一個 100 位元組的檔案）與 700 位元組的 `notes.log`；專用目錄不存在。
+    - 斷言：擷取開始時（用 `FakeExtraction.before_call`）系統暫存目錄第一層除了專用目錄之外只剩表上的項目，`start` 紀錄的 `removed_bytes` 是表上的值。
+  - **寫法**：每個測試方法上方加 `# spectra-scenario: backend-photo-extraction / <scenario>`，有範例表的再加 `/ core dump cleanup by environment`。
+  - **驗證**：在 devcontainer 以 `-p test_browser_cleanup.py` 執行。修改程式之前，任務底下要記錄：「driver 啟動當下 soft limit 不是 0」與「Lambda 裡 core 檔沒有被刪」的失敗；「Lambda 以外不刪」那一列通過。
+  - 修改程式前的執行紀錄（2026-12-13，devcontainer，`-p test_browser_cleanup.py`）：6 個測試方法，`FAILED (failures=2)`。
+    - `test_start_browser_without_core_dumps`：`[(1048576, -1)] != [(0, -1)]`，driver 啟動當下 soft limit 仍是測試設定的 1048576（devcontainer 的 hard limit 是 unlimited，所以沒有略過）。
+    - `test_remove_core_dumps_only_inside_lambda` 的 `inside_lambda` 列：擷取開始時第一層仍有 `core.chrome-headless.17`。
+    - `outside_lambda` 列與 4.1 的 4 個測試都通過；`ruff check`、`ruff format --check` 通過。
+- [x] 4.4 [after: 4.3] 依 design「瀏覽器不寫 core dump，留下的 core 檔只在 Lambda 裡刪除」實作：
+  - **`extraction/browser_cleanup.py`**：
+    - 新增一個 context manager：進入時把 `RLIMIT_CORE` 的 soft limit 設成 0（hard limit 不變），離開時還原成原本的 soft limit；設定或還原失敗只以 `helper.debug_print` 記下，不拋例外。
+    - 新增刪除 `core.` 檔案的函式：只在 `AWS_LAMBDA_FUNCTION_NAME` 不是空字串時動作；只刪系統暫存目錄第一層、名稱以 `core.` 開頭的一般檔案（以 `lstat` 判斷，不跟隨符號連結、不刪資料夾）；回傳刪掉的 `st_size` 加總；單一檔案刪除失敗記 log、略過。
+    - `clean_up_and_report` 在刪除專用目錄之後呼叫它，兩者的大小加總成 `removed_bytes`；其中一步失敗時，另一步的大小仍照常計入，兩步都失敗才是 `null`。
+    - 模組 docstring 補上 core dump 的說明。
+  - **`extraction/naver.py`**：`_started_playwright` 在 driver 啟動的同一段時間進入上面的 context manager（和 `TMPDIR` 相同的範圍），driver 啟動後就還原。
+  - **驗證**：
+    - 4.3 的測試通過，4.1、3.2 的測試與 `test_extraction_flow.py` 仍然通過。
+    - `test_architecture_boundaries.py` 通過。
+    - `ruff check`、`ruff format --check` 通過。
 
 ## 5. 文件與版號
 
@@ -171,9 +197,14 @@
   - 狀態查詢與打包會把逾期的一般任務標成失敗。
   - 擷取 worker 的開始前檢查、背景計時、瀏覽器清理與 `extraction_resources` 紀錄。
   - `workers.dispatch` 會傳入 context。
-  - **驗證**：內容檢查。`grep -n "expires_at\|extraction_resources\|dispatch" apps/backend/CLAUDE.md` 找得到上述幾處，說法和程式一致；字面的 `😀` 與 😀 出現次數和修改前相同。
+  - **驗證**：內容檢查。`grep -n "expires_at\|extraction_resources\|dispatch" apps/backend/CLAUDE.md` 找得到上述幾處，說法和程式一致；字面的 `\ud83d\ude00` 與 😀 出現次數和修改前相同。
 - [x] 5.2 後端版號升為 2.1.6（patch）：在 `apps/backend` 執行 `uv version --bump patch`，`pyproject.toml` 與 `uv.lock` 都變成 `2.1.6`。
   - **驗證**：`grep -n '^version' apps/backend/pyproject.toml` 顯示 `2.1.6`；devcontainer 內 `-p test_build_config_versions.py` 通過。
+- [x] 5.3 [after: 4.4] 更新 `apps/backend/CLAUDE.md` 的 `extraction/naver.py` 與 `extraction/browser_cleanup.py` 說明，以及 `tests/test_browser_cleanup.py` 那一條：
+  - driver 啟動時 `RLIMIT_CORE` 的 soft limit 是 0，啟動後還原。
+  - 在 Lambda 裡，清理也刪掉系統暫存目錄第一層的 `core.` 檔案，大小併入 `removed_bytes`。
+  - 版號維持 2.1.6：2.1.6 還沒發布，這次的修改併入同一版。
+  - **驗證**：內容檢查。`grep -n "RLIMIT_CORE\|core\." apps/backend/CLAUDE.md` 找得到上述幾處，說法和程式一致；字面的 `\ud83d\ude00` 與 😀 出現次數和修改前相同。
 
 ## 6. 完整驗證
 
@@ -193,19 +224,46 @@
     - `ruff check .`：`All checks passed!`；`ruff format --check .`：`56 files already formatted`；結束碼都是 0。
     - `spectra coverage`：`annotated: 30, excluded: 0, missing: 0`，結束碼 0。
     - `git diff --stat main -- infra`：沒有輸出，`git status --short -- infra` 也沒有未提交的修改。
+- [x] 6.2 [after: 4.4, 5.3] 加入 core dump 的處理之後，以 6.1 的同一組指令再跑一次完整檢查：
+  - **驗證**：
+    - 三個指令都以結束碼 0 結束。
+    - `spectra coverage` 0 個缺漏，兩個新情境都有測試註記。
+    - `git diff --stat main -- infra` 沒有列出任何檔案。
+    - 測試數量與結果記在這個任務底下。
+  - **結果**（2026-12-13，devcontainer）：
+    - unittest：`Ran 336 tests`、`OK`，結束碼 0（比 6.1 多 2 個：4.3 的兩個測試）。stdout 一樣是 20 行 `extraction_resources`。
+    - `ruff check .`：`All checks passed!`；`ruff format --check .`：`56 files already formatted`；結束碼都是 0。
+    - `spectra coverage`：`annotated: 33, excluded: 0, missing: 0`，結束碼 0；「Start the browser without core dumps」與「Remove core dumps only inside Lambda」（含範例表）都有註記。
+    - `git diff --stat main -- infra`：沒有輸出，`git status --short -- infra` 也沒有未提交的修改。
 
 ## 7. 部署後驗收
 
-- [ ] 7.1 [after: 6.1] 合併前，以 Deploy Test workflow 把這個分支部署到測試環境，確認舊任務會結束、新任務照常完成：
-  - **前置**：觸發 workflow 前先取得使用者同意。
+- [ ] 7.1 [after: 6.2] 合併前，以 Deploy Test workflow 把這個分支部署到測試環境，確認舊任務會結束、新任務照常完成，而且擷取不再留下 core dump：
+  - **前置**：觸發 workflow 與暫時啟用 `naver-prod-deployer` 前先取得使用者同意。
   - **做法**：
     - 以 `naver-test-deployer` 從 `test-api-gateway` stack 的 Outputs 取得測試 API 位址，不印出 API ID。
-    - 對 #98 的 4 個任務送 `status`。
-    - 再送出一篇 #64 文章調查中曾成功的文章並輪詢到結束。
+    - #98 的 4 個任務已被測試 bucket 的 1 天生命週期刪除，改為送出 #98 的其中一篇 `https://blog.naver.com/14bogang/224508317507`（第一次部署時會用完記憶體），每 15 秒查一次狀態，直到離開 `processing`；之後對同一個任務要求打包。
+    - 再送出一篇 #64 文章調查中曾成功的文章（`https://blog.naver.com/b_melda/224502579003`）並輪詢到結束。
+    - 以 `naver-prod-deployer` 的 `aws logs filter-log-events` 篩選測試環境照片函式日誌裡這兩個任務的 `extraction_resources` 與 `REPORT` 行。
   - **驗證**：
-    - 4 個任務都回 HTTP 500、`status: "failed"`，`result.errors` 是「照片擷取逾時，請重新提交文章。」。
+    - 會用完記憶體的那篇：建立後 300 秒以上、離開 `processing` 時回 HTTP 500、`status: "failed"`，`result.errors` 是「照片擷取逾時，請重新提交文章。」；要求打包回 HTTP 409「照片擷取已失敗，無法打包，請重新提交文章。」。這篇如果在新版擷取成功，記下結果，這一項改以「任務離開 `processing`」為準。
     - 新文章的任務在 2 分鐘內變成 `completed`。
+    - 新文章那次擷取的 `end` 紀錄，`largest_tmp_entries` 沒有 `core.` 開頭的項目，`tmp_used_bytes` 不比 `start` 多出 100 MB 以上。
+    - 部署後第一次擷取的 `start` 紀錄，如果那個執行環境之前留有 `core.` 檔案，`removed_bytes` 包含它的大小（執行環境是新的就記下「沒有舊檔案」）。
     - 結果記在這個任務底下。
+  - **第一次部署的結果**（2026-12-13，使用者已在這個 session 同意觸發 workflow 與暫時啟用 `naver-prod-deployer`；當時的驗證是「#98 的 4 個任務回 failed」與「新文章 2 分鐘內 completed」）：
+    - Deploy Test run 49073287754（從 `main` 觸發，輸入 `fix/expire-and-clean-regular-extraction`，commit f6b4d6d）：`Build images` 與 `Deploy to test environment` 都是 `success`，部署完成於 05:53:52Z。
+    - #98 的 4 個任務：都回 HTTP 404「任務不存在」。測試 bucket 的生命週期規則 `expire-jobs`（`infra/platform/photo-storage.yaml`）在 1 天後刪除 `jobs/` 底下的物件，這 4 個任務 2026-12-10 建立，已經被刪除，所以無法用它們驗證。改用下面的替代驗證：
+      - 送出 #98 的其中一篇 `https://blog.naver.com/14bogang/224508317507`（任務 `c937f043-617d-4233-8b8c-5b79e5a4e5f0`，05:55:23Z 提交），每 15 秒查一次狀態：第 309 秒回 HTTP 500、`status: "failed"`，`result.errors` 是「照片擷取逾時，請重新提交文章。」，`elapsed_time` 309.0。
+      - 同一個任務要求打包：HTTP 409「照片擷取已失敗，無法打包，請重新提交文章。」。
+      - 測試環境日誌：這個任務的擷取跑了 3 次（05:55:34、05:56:46、05:59:08，同一個 RequestId，間隔與非同步呼叫的 2 次重試相符），每次約 11 秒就以 `Runtime.OutOfMemory`（2048 MB）結束，背景計時器跟著行程一起停止，任務由第 309 秒的狀態查詢收斂成失敗，符合 design 的預期。
+    - 新文章 `https://blog.naver.com/b_melda/224502579003`（任務 `8279910f-d804-46d0-8928-b16d3163ac8d`）：第 17 秒回 HTTP 200、`completed`，111 張，`elapsed_time` 12.58；這次擷取最大記憶體 1036 MB、12.8 秒。
+    - `extraction_resources` 紀錄（測試環境日誌，05:54–06:02Z）：
+      - `8279910f` start：`removed_bytes` 0、`stopped_processes` 0、`tmp_used_bytes` 8192、`largest_tmp_entries` 空。
+      - `8279910f` end：`tmp_used_bytes` 271519744，`largest_tmp_entries` 只有 `core.chrome-headless.17`（1250586624 位元組）。
+      - `c937f043` 三次 start：`removed_bytes` 依序 0、66004、66004（前一次被中止時留下的專用目錄有刪掉），`stopped_processes` 都是 0（記憶體用完後執行環境已重啟，行程已不在），`tmp_used_bytes` 271519744 → 271519744 → 320647168，`core.chrome-headless.17` 一直在，第三次變成 1286062080 位元組。沒有 `end` 紀錄（三次都被記憶體用完中止）。
+    - 發現：系統暫存目錄底下有 Chrome 的 core dump（`core.chrome-headless.17`），不在專用目錄裡，這次的清理刪不到；一個就實際佔用約 260 MB（512 MB 的 `/tmp` 用掉一半）。這符合 #97「同一個執行環境跑過 3 次擷取後 `No space left on device`」的觀察。依 7.3 的規則，這屬於「`largest_tmp_entries` 有專用目錄以外的瀏覽器檔案」。
+    - 處理：使用者決定併入這個 change（`/spectra-ingest`），新增任務 4.3、4.4、5.3、6.2，重新部署後依上面的驗證再做一次 7.1。
 - [ ] 7.2 [after: 7.1] 合併並由 Backend CD 把後端 2.1.6 部署到正式環境後，主對話確認部署結果，並以 `curl` 對正式 API 送出對照請求：
   - **部署**：`gh run list --workflow "Backend CD"` 中這次合併的 run 與部署正式環境的 job 都是 `success`；`backend-v2.1.6` release 存在，tag 指向合併 commit。
   - **網址**：只從 `apps/backend/.env` 讀 `API_GATEWAY_ID` 與 `AWS_REGION` 組出網址，輸出時不印出 API ID，也不讀取 `.env` 裡的 AWS 金鑰。
@@ -217,5 +275,5 @@
 - [ ] 7.3 [after: 7.2] 使用者同意並暫時啟用 `naver-prod-deployer` 後，以 `aws logs filter-log-events` 篩選正式環境照片函式日誌裡的 `extraction_resources`，確認 7.2 那次擷取有 `start` 與 `end` 兩行：
   - **驗證**：
     - 記下兩行的 `removed_bytes`、`stopped_processes`、`tmp_used_bytes` 與 `largest_tmp_entries`。
-    - 如果 `end` 那一行的 `tmp_used_bytes` 明顯高於 `start`，或 `largest_tmp_entries` 有專用目錄以外的瀏覽器檔案，另開 issue 記錄。
+    - 如果 `end` 那一行的 `tmp_used_bytes` 明顯高於 `start`，或 `largest_tmp_entries` 有專用目錄以外的瀏覽器檔案（包括 `core.` 開頭的檔案），另開 issue 記錄。
     - 使用者不同意時，記下「未查」，這個任務仍算完成。

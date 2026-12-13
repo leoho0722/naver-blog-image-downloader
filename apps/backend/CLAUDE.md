@@ -49,11 +49,11 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 ### 擷取 `extraction/`
 
 - `src/extraction/naver.py` — Naver Blog 一般擷取：Playwright 擷取、去重、依編號排序，以及註冊為 `photos` 的擷取 worker。結果經 `jobs.service.complete`／`fail` 寫回，log 經 `jobs.service.save_extraction_log` 寫入
-  - `download_images_from_naver_blog`：driver 啟動前建立 `<系統暫存目錄>/naver-extraction` 並把 `TMPDIR` 指向它，driver 啟動後立刻還原；瀏覽器啟動後，不論正常結束、提早 return 或拋出例外，都以 `finally` 關閉剛好一次；離開後刪除這個專用目錄
+  - `download_images_from_naver_blog`：driver 啟動前建立 `<系統暫存目錄>/naver-extraction` 並把 `TMPDIR` 指向它，同一段時間也以 `browser_cleanup.core_dumps_disabled()` 把 `RLIMIT_CORE` 的 soft limit 設成 0（driver 與它啟動的 Chromium 繼承後，當掉時不寫 core dump），driver 啟動後兩者立刻還原；瀏覽器啟動後，不論正常結束、提早 return 或拋出例外，都以 `finally` 關閉剛好一次；離開後刪除這個專用目錄
   - 擷取 worker（`handle_extraction_worker`）依程式順序執行：開始前檢查（`get_processing` 回 `None`，或已過完成期限，就不擷取、不寫任務文件，只保存 log；Lambda 預設的非同步重試因此不會蓋掉已結束的任務）→ `start` 清理 → 啟動 `threading.Timer` → 擷取 → 依寫回權寫入結果 → 取消計時器 → `end` 清理 → 保存 log。完成期限 = min(呼叫結束時間, 任務期限) − 20 秒（`_FINISH_RESERVE_SECONDS`，和 Go 的 `parserPublishReserve` 相同；任務沒有可用的期限欄位時只看呼叫結束時間），呼叫結束時間 = 開始時間 + `context.get_remaining_time_in_millis()`（毫秒換算成秒）
   - 寫回權：主執行緒與計時器靠同一把鎖決定，先取得寫回權的一方才寫任務文件，另一方不寫。計時器到時把任務標成 `failed`（逾時結果）並保存 log，在 Lambda 裡也停止瀏覽器行程；之後擷取才回傳的結果或例外不寫任務文件。取得寫回權後寫入 S3 失敗會往外拋，交給 Lambda 的非同步重試
   - 記憶體用完時整個行程會被直接停掉，計時器也救不了；這種任務要等之後的查詢靠期限收斂（建立後 5 分鐘）才會變成 `failed`
-- `src/extraction/browser_cleanup.py` — 擷取用的瀏覽器清理：專用暫存目錄 `naver-extraction` 的建立與刪除、停止前一次留下的瀏覽器行程（只在 Lambda 裡，即 `AWS_LAMBDA_FUNCTION_NAME` 有設定且不是空字串時才動作；比對 `PLAYWRIGHT_BROWSERS_PATH`（只採用絕對路徑而且不是 `/`）與 Playwright 套件內附的 driver 目錄，逐個參數比對命令列，不停止自己）、量測暫存空間。每次清理以 `helper.log_event` 印出一行 `extraction_resources` 紀錄，欄位有 `event`、`phase`（`start`／`end`）、`job_id`、`removed_bytes`、`stopped_processes`、`tmp_used_bytes`、`tmp_free_bytes`、`largest_tmp_entries`（最多 5 筆 `{"name", "bytes"}`，由大到小），不受 `DEBUG_MODE` 控制；任何一步失敗只記進 log、該欄位為 `null`，不影響任務結果。紀錄寫在照片函式的日誌群組，可用 `event = "extraction_resources"` 篩選。測試以 `tempfile.tempdir`、`browser_cleanup.PROC_ROOT`、`browser_cleanup.stop_process` 替換，不碰真的行程與暫存目錄
+- `src/extraction/browser_cleanup.py` — 擷取用的瀏覽器清理：專用暫存目錄 `naver-extraction` 的建立與刪除、停止前一次留下的瀏覽器行程（只在 Lambda 裡，即 `AWS_LAMBDA_FUNCTION_NAME` 有設定且不是空字串時才動作；比對 `PLAYWRIGHT_BROWSERS_PATH`（只採用絕對路徑而且不是 `/`）與 Playwright 套件內附的 driver 目錄，逐個參數比對命令列，不停止自己）、在 Lambda 裡刪除系統暫存目錄第一層名稱以 `core.` 開頭的一般檔案（`remove_core_dumps`；Chromium 當掉時核心寫的 core dump，例如 `core.chrome-headless.17`，一個就佔掉 512 MB `/tmp` 約一半；不刪資料夾、不跟隨符號連結）、量測暫存空間。另提供 `core_dumps_disabled()`，給 driver 啟動時暫時把 `RLIMIT_CORE` 的 soft limit 設成 0。每次清理以 `helper.log_event` 印出一行 `extraction_resources` 紀錄，欄位有 `event`、`phase`（`start`／`end`）、`job_id`、`removed_bytes`（刪掉的專用目錄檔案與 `core.` 檔案的 `st_size` 加總；core dump 是稀疏檔案，標示大小可能遠大於實際佔用，實際用量看 `tmp_used_bytes`）、`stopped_processes`、`tmp_used_bytes`、`tmp_free_bytes`、`largest_tmp_entries`（最多 5 筆 `{"name", "bytes"}`，由大到小），不受 `DEBUG_MODE` 控制；任何一步失敗只記進 log、該欄位為 `null`，不影響任務結果。紀錄寫在照片函式的日誌群組，可用 `event = "extraction_resources"` 篩選。測試以 `tempfile.tempdir`、`browser_cleanup.PROC_ROOT`、`browser_cleanup.stop_process` 替換，不碰真的行程與暫存目錄
 
 ### 打包服務 `packager/`
 
@@ -162,7 +162,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - `tests/test_package_forwarding.py` — 照片函式轉呼叫打包服務：回應對應、識別碼檢查、節流回 503、呼叫失敗只呼叫一次就結束、照片函式沒有 `Event` 呼叫、照片函式收到 `package` 等不負責的 worker 事件時忽略（不寫 S3、不呼叫函式），並印出剛好一行 `worker_event_ignored`
 - `tests/test_regular_job_expiry.py` — 一般任務的期限收斂：狀態查詢（逾期收斂成 `failed`、期限由 `expires_at` 或舊任務的 `created_at` 推算、收斂時保留別人寫入的結果、連續被搶先回 503）、打包（逾期的一般任務直接拒絕、提交後才逾期的打包改成失敗、未逾期的處理中任務照舊拒絕）
 - `tests/test_extraction_deadline.py` — 擷取 worker 的開始前檢查（已結束或已過完成期限的任務不擷取、不改任務文件，只保存 log）與背景計時（擷取卡住時到完成期限就把任務標成 `failed`，之後擷取才回傳的結果不改任務；計時長度以替身檢查，另用真的計時器跑一次）
-- `tests/test_browser_cleanup.py` — 瀏覽器每條路徑都只關閉一次、專用目錄與 `TMPDIR` 的切換與還原、清理留下的檔案與行程、Lambda 以外不停止行程、`extraction_resources` 紀錄（start 在前、end 在後，欄位齊全）
+- `tests/test_browser_cleanup.py` — 瀏覽器每條路徑都只關閉一次、專用目錄與 `TMPDIR` 的切換與還原、driver 啟動當下 `RLIMIT_CORE` 的 soft limit 是 0 且結束後還原、清理留下的檔案與行程、`core.` 檔案只在 Lambda 裡刪除、Lambda 以外不停止行程、`extraction_resources` 紀錄（start 在前、end 在後，欄位齊全）
 - `tests/test_flow_fakes_lambda.py` — 流程測試替身本身的行為：Lambda 替身的同步呼叫、替身接到後端的真實流向、`flow_wiring` 的入口分派
 
 ## 路由架構

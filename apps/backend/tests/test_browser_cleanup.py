@@ -3,9 +3,11 @@
 
 分兩組：
 - 瀏覽器在每條路徑都會關閉：用假的 sync_playwright 直接呼叫 download_images_from_naver_blog，
-  檢查瀏覽器只關閉一次、專用暫存目錄已刪除、driver 啟動當下的 TMPDIR 是專用目錄，結束後 TMPDIR 已還原
+  檢查瀏覽器只關閉一次、專用暫存目錄已刪除、driver 啟動當下的 TMPDIR 是專用目錄，結束後 TMPDIR 已還原；
+  另外檢查 driver 啟動當下 core 檔案大小的 soft limit 是 0（瀏覽器當掉也不寫 core dump），結束後已還原
 - 清理與資源紀錄：經由 app.lambda_handler 送進擷取 worker 事件（擷取函式照舊換成替身），
-  檢查開始前就刪掉上次留下的檔案與行程、不在 Lambda 裡就不停止任何行程，以及開始與結束各印一行資源紀錄
+  檢查開始前就刪掉上次留下的檔案與行程、不在 Lambda 裡就不停止任何行程、
+  只在 Lambda 裡刪除系統暫存目錄的 core 檔，以及開始與結束各印一行資源紀錄
 
 不碰真的行程與真的 /tmp：/proc 換成暫存目錄做的假目錄，停止行程的函式換成替身，系統暫存目錄換成測試自己的暫存目錄。
 """
@@ -15,6 +17,8 @@ import importlib
 import io
 import json
 import os
+import resource
+import shutil
 import tempfile
 import unittest
 from dataclasses import dataclass
@@ -76,6 +80,22 @@ RESOURCE_FIELDS = frozenset(
 INTEGER_FIELDS = ("removed_bytes", "stopped_processes", "tmp_used_bytes", "tmp_free_bytes")
 # largest_tmp_entries 最多列出幾筆
 LARGEST_ENTRY_LIMIT = 5
+# 「Start the browser without core dumps」測試先設定的 core 檔案大小 soft limit（位元組）：1 MiB
+CORE_LIMIT_BYTES = 1_048_576
+# 系統暫存目錄裡模擬 Linux 核心寫出的 core dump 檔名：core.<程式名稱>.<行程編號>
+CORE_DUMP_NAME = "core.chrome-headless.17"
+# 上面那個 core dump 檔案的大小（位元組）
+CORE_DUMP_BYTES = 8192
+# 系統暫存目錄裡一個名稱以 core. 開頭的資料夾：不是一般檔案，任何環境都不能刪
+CORE_DIR_NAME = "core.cache"
+# 上面那個資料夾裡唯一檔案的名稱
+CORE_DIR_FILE_NAME = "cache.bin"
+# 上面那個資料夾裡唯一檔案的大小（位元組）
+CORE_DIR_FILE_BYTES = 100
+# 系統暫存目錄裡一個名稱不以 core. 開頭的一般檔案：任何環境都不能刪
+NOTES_NAME = "notes.log"
+# 上面那個一般檔案的大小（位元組）
+NOTES_BYTES = 700
 
 
 @dataclass(frozen=True)
@@ -201,7 +221,8 @@ class FakePlaywright:
 class FakeSyncPlaywright:
     """假的 sync_playwright：取代擷取模組裡的同名函式，記錄 driver 啟動當下的環境與每個瀏覽器的關閉次數
 
-    真正的 driver 在進入 with 區塊時才啟動並繼承環境變數，所以這裡也在 __enter__ 記錄當下的 TMPDIR。
+    真正的 driver 在進入 with 區塊時才啟動並繼承環境變數與資源上限，
+    所以這裡也在 __enter__ 記錄當下的 TMPDIR 與 core 檔案大小的上限（RLIMIT_CORE）。
     """
 
     def __init__(self, behavior: PageBehavior):
@@ -211,6 +232,8 @@ class FakeSyncPlaywright:
         self.tmpdir_at_start: list[str | None] = []
         # 依序記下每次進入當下，TMPDIR 指的路徑是不是已經存在的目錄
         self.tmpdir_was_directory_at_start: list[bool] = []
+        # 依序記下每次進入當下，core 檔案大小上限（RLIMIT_CORE）的（soft limit, hard limit）
+        self.core_limit_at_start: list[tuple[int, int]] = []
         # 擷取過程中啟動的所有假瀏覽器
         self.browsers: list[FakeBrowser] = []
 
@@ -219,7 +242,8 @@ class FakeSyncPlaywright:
         return self
 
     def __enter__(self) -> FakePlaywright:
-        """進入 with 區塊：記下當下的 TMPDIR 與它是不是已存在的目錄，回傳假的 playwright"""
+        """進入 with 區塊：記下當下的 TMPDIR、它是不是已存在的目錄，以及 core 檔案大小的上限，回傳假的 playwright"""
+        self.core_limit_at_start.append(resource.getrlimit(resource.RLIMIT_CORE))
         tmpdir = os.environ.get("TMPDIR")
         self.tmpdir_at_start.append(tmpdir)
         self.tmpdir_was_directory_at_start.append(tmpdir is not None and os.path.isdir(tmpdir))
@@ -287,6 +311,39 @@ EXTRACTION_PATH_CASES = (
         behavior=PageBehavior(goto_error=Exception("net::ERR_FAILED")),
         expected_image_count=0,
         expected_errors=["net::ERR_FAILED"],
+    ),
+)
+
+
+@dataclass(frozen=True)
+class CoreDumpCleanupCase:
+    """範例表「core dump cleanup by environment」的一列：執行環境，以及擷取開始時應該剩下的項目與 removed_bytes"""
+
+    # 子測試名稱
+    name: str
+    # 是否模擬在 Lambda 裡（設定 AWS_LAMBDA_FUNCTION_NAME）
+    inside_lambda: bool
+    # 擷取開始時，系統暫存目錄第一層（不含專用目錄）應該剩下的項目名稱
+    entries_left: tuple[str, ...]
+    # start 資源紀錄應該報出的 removed_bytes
+    removed_bytes: int
+
+
+# 範例表「core dump cleanup by environment」的全部兩列
+CORE_DUMP_CLEANUP_CASES = (
+    # 在 Lambda 裡：core dump 檔案被刪掉（8192 位元組），資料夾與一般檔案留著
+    CoreDumpCleanupCase(
+        name="inside_lambda",
+        inside_lambda=True,
+        entries_left=(CORE_DIR_NAME, NOTES_NAME),
+        removed_bytes=CORE_DUMP_BYTES,
+    ),
+    # 不在 Lambda 裡：什麼都不刪，三個項目都留著
+    CoreDumpCleanupCase(
+        name="outside_lambda",
+        inside_lambda=False,
+        entries_left=(CORE_DUMP_NAME, CORE_DIR_NAME, NOTES_NAME),
+        removed_bytes=0,
     ),
 )
 
@@ -365,6 +422,43 @@ class CloseBrowserOnEveryPathTest(unittest.TestCase):
         with self.subTest(case_name="tmpdir_was_unset_before_extraction"):
             self.assert_extraction_path(EXTRACTION_PATH_CASES[0], None)
 
+    # spectra-scenario: backend-photo-extraction / Start the browser without core dumps
+    def test_start_browser_without_core_dumps(self):
+        """driver 啟動當下 core 檔案大小的 soft limit 是 0、hard limit 不變，擷取結束後 soft limit 回到原本的值
+
+        測試先把 soft limit 設成 1048576，改程式之前才看得出 driver 啟動當下它不是 0
+        （devcontainer 原本就是 soft 0、hard unlimited，不先調高就分不出有沒有被設成 0）。
+        hard limit 小於 1048576 時沒辦法把 soft limit 調高，這個測試略過。
+        """
+        original_soft, original_hard = resource.getrlimit(resource.RLIMIT_CORE)
+        if original_hard != resource.RLIM_INFINITY and original_hard < CORE_LIMIT_BYTES:
+            self.skipTest(f"hard limit 是 {original_hard}，小於 {CORE_LIMIT_BYTES}，沒辦法把 soft limit 調高")
+        resource.setrlimit(resource.RLIMIT_CORE, (CORE_LIMIT_BYTES, original_hard))
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_CORE, (original_soft, original_hard))
+
+        # 暫存目錄要在替換 tempfile.tempdir 與環境變數之前先建好，否則它會建在被替換的位置
+        with tempfile.TemporaryDirectory() as tmp_root:
+            fake = FakeSyncPlaywright(EXTRACTION_PATH_CASES[0].behavior)
+            with (
+                mock.patch.object(tempfile, "tempdir", tmp_root),
+                mock.patch.dict(os.environ),
+                mock.patch.object(naver_module, "sync_playwright", fake),
+            ):
+                result = naver_module.download_images_from_naver_blog(BLOG_URL)
+        limit_after = resource.getrlimit(resource.RLIMIT_CORE)
+
+        self.assertEqual(len(result.image_urls), 2, f"應該擷取到 2 個圖片網址，結果：{result}")
+        self.assertEqual(
+            fake.core_limit_at_start,
+            [(0, original_hard)],
+            "driver 啟動當下 core 檔案大小的 soft limit 應該是 0，hard limit 不變",
+        )
+        self.assertEqual(
+            limit_after,
+            (CORE_LIMIT_BYTES, original_hard),
+            "擷取結束後 soft limit 應該回到測試設定的值，hard limit 不變",
+        )
+
 
 class CleanupFlowTest(unittest.TestCase):
     """經由 Lambda 入口送進擷取 worker 事件，驗證開始前與結束後的清理與資源紀錄"""
@@ -393,7 +487,14 @@ class CleanupFlowTest(unittest.TestCase):
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = BROWSERS_PATH
         # 專用目錄在被替換的系統暫存目錄底下
         self.dedicated_dir = os.path.join(self.tmp_root, DEDICATED_DIR_NAME)
-        # 處理中的一般任務：created_at 是現在、期限在 300 秒後，worker 開始前的檢查會放行
+        self.seed_processing_job()
+        self.backend.extraction.returns(BLOG_URL, image_urls=[IMAGE_URL])
+
+    def seed_processing_job(self):
+        """把處理中的一般任務放進 S3（已經存在就整份覆蓋）
+
+        created_at 是現在、期限在 300 秒後，worker 開始前的檢查會放行。
+        """
         self.backend.s3.seed_json(
             f"jobs/{JOB_ID}/{JOB_ID}_results.json",
             {
@@ -405,7 +506,6 @@ class CleanupFlowTest(unittest.TestCase):
                 "expires_at": NOW + JOB_LIFETIME_SECONDS,
             },
         )
-        self.backend.extraction.returns(BLOG_URL, image_urls=[IMAGE_URL])
 
     def enter_lambda(self):
         """模擬在 Lambda 裡：設定 AWS_LAMBDA_FUNCTION_NAME（測試結束時由 setUp 的環境變數還原機制拿掉）"""
@@ -538,6 +638,71 @@ class CleanupFlowTest(unittest.TestCase):
         # 專用目錄的 20000 位元組在 start 時被刪掉；end 時已經沒有東西可刪
         self.assertEqual(records[0]["removed_bytes"], 20_000)
         self.assertEqual(records[1]["removed_bytes"], 0)
+
+    def reset_tmp_root(self):
+        """清空系統暫存目錄（測試自己的那個）底下的所有項目，讓每個子測試都從乾淨的內容開始"""
+        for entry_name in os.listdir(self.tmp_root):
+            entry_path = os.path.join(self.tmp_root, entry_name)
+            if os.path.isdir(entry_path) and not os.path.islink(entry_path):
+                shutil.rmtree(entry_path)
+            else:
+                os.remove(entry_path)
+
+    def create_core_dump_entries(self):
+        """在系統暫存目錄放三個項目
+
+        分別是 8192 位元組的 core dump 檔案、含一個 100 位元組檔案的 core.cache 資料夾，以及 700 位元組的一般檔案。
+        """
+        root = Path(self.tmp_root)
+        (root / CORE_DUMP_NAME).write_bytes(b"c" * CORE_DUMP_BYTES)
+        (root / CORE_DIR_NAME).mkdir()
+        (root / CORE_DIR_NAME / CORE_DIR_FILE_NAME).write_bytes(b"d" * CORE_DIR_FILE_BYTES)
+        (root / NOTES_NAME).write_bytes(b"n" * NOTES_BYTES)
+
+    # spectra-scenario: backend-photo-extraction / Remove core dumps only inside Lambda
+    # spectra-scenario: backend-photo-extraction / Remove core dumps only inside Lambda / core dump cleanup by environment
+    def test_remove_core_dumps_only_inside_lambda(self):
+        """只在 Lambda 裡刪除系統暫存目錄第一層的 core. 一般檔案，資料夾與其他檔案不動；Lambda 以外什麼都不刪
+
+        範例表每列一個子測試，每列都從乾淨的系統暫存目錄與處理中的任務開始。
+        擷取開始時（before_call）觀察系統暫存目錄第一層（專用目錄除外）剩下哪些項目，並檢查 start 紀錄的 removed_bytes。
+        """
+        # 擷取開始的當下記下外部狀態；worker 會吞掉擷取替身的例外，所以這裡只記錄，不斷言。每個子測試開始時清空
+        observed: dict[str, Any] = {}
+
+        def observe_extraction_start(blog_url: str):
+            """擷取開始的當下：記下系統暫存目錄第一層（專用目錄除外）的項目名稱，由小到大排序"""
+            observed["entry_names"] = sorted(name for name in os.listdir(self.tmp_root) if name != DEDICATED_DIR_NAME)
+
+        self.backend.extraction.before_call = observe_extraction_start
+
+        for case in CORE_DUMP_CLEANUP_CASES:
+            with self.subTest(case_name=case.name):
+                observed.clear()
+                self.reset_tmp_root()
+                self.create_core_dump_entries()
+                self.seed_processing_job()
+                if case.inside_lambda:
+                    self.enter_lambda()
+                else:
+                    os.environ.pop("AWS_LAMBDA_FUNCTION_NAME", None)
+
+                output = self.run_worker()
+
+                self.assertEqual(
+                    observed,
+                    {"entry_names": sorted(case.entries_left)},
+                    "擷取開始當下，系統暫存目錄第一層（專用目錄除外）應該只剩範例表上的項目",
+                )
+                records = self.resource_records(output)
+                self.assertEqual([record["phase"] for record in records], ["start", "end"])
+                start_record, end_record = records
+                self.assertEqual(start_record["removed_bytes"], case.removed_bytes)
+                # 開始前的清理已經處理完，擷取替身又沒有放新的 core 檔，所以結束時沒有東西可刪
+                self.assertEqual(end_record["removed_bytes"], 0)
+                # 資料夾與一般檔案兩個環境都不能動，連資料夾裡的檔案也還在
+                self.assertTrue(os.path.isfile(os.path.join(self.tmp_root, CORE_DIR_NAME, CORE_DIR_FILE_NAME)))
+                self.assertTrue(os.path.isfile(os.path.join(self.tmp_root, NOTES_NAME)))
 
     def create_tmp_entries(self) -> list[tuple[str, int]]:
         """在系統暫存目錄放 6 個大小各不相同的項目（3 個檔案、2 個含檔案的子目錄、1 個小檔案），回傳其中最大的 5 個

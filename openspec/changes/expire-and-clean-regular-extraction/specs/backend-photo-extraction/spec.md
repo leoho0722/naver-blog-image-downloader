@@ -29,14 +29,14 @@ A regular job is a job document without the `parser: "ai"` marker. The deadline 
 
 ### Requirement: Extraction worker leaves no browser files or processes behind
 
-The extraction worker SHALL start the browser with a dedicated temporary directory named `naver-extraction` under the system temporary directory, by setting `TMPDIR` to that directory while the Playwright driver starts and restoring the previous value afterwards. The worker SHALL delete that directory before it starts the browser and again after the browser has closed. The worker SHALL close the browser on every path out of the extraction, including an extraction that finds no image element in time, finds no image, or raises an exception. When the worker runs inside Lambda, which it SHALL detect by the presence of the `AWS_LAMBDA_FUNCTION_NAME` environment variable, it SHALL also stop, before starting the browser and after the browser has closed, every process whose command line refers to the Playwright browser directory named by `PLAYWRIGHT_BROWSERS_PATH` or to the Playwright driver; outside Lambda it SHALL NOT stop any process. Lambda runs one invocation at a time in an execution environment, so every such process found at the start of an extraction was left by an earlier invocation.
+The extraction worker SHALL start the browser with a dedicated temporary directory named `naver-extraction` under the system temporary directory, by setting `TMPDIR` to that directory while the Playwright driver starts and restoring the previous value afterwards. While the Playwright driver starts, the worker SHALL also set the soft limit of the core file size (`RLIMIT_CORE`) to 0, keeping the hard limit, and SHALL restore the previous soft limit afterwards, so the driver and the browser processes it starts write no core dump file when they crash; a failure to set or restore that limit SHALL be written to the collected log and SHALL NOT stop the extraction. The worker SHALL delete that directory before it starts the browser and again after the browser has closed. The worker SHALL close the browser on every path out of the extraction, including an extraction that finds no image element in time, finds no image, or raises an exception. When the worker runs inside Lambda, which it SHALL detect by the presence of the `AWS_LAMBDA_FUNCTION_NAME` environment variable, it SHALL also stop, before starting the browser and after the browser has closed, every process whose command line refers to the Playwright browser directory named by `PLAYWRIGHT_BROWSERS_PATH` or to the Playwright driver; outside Lambda it SHALL NOT stop any process. Lambda runs one invocation at a time in an execution environment, so every such process found at the start of an extraction was left by an earlier invocation. Inside Lambda each cleanup SHALL also delete every regular file directly under the system temporary directory whose name starts with `core.`, without following symbolic links and without deleting directories; outside Lambda it SHALL NOT delete those files.
 
 After each cleanup the worker SHALL print exactly one log line with `helper.log_event`, whatever the value of `DEBUG_MODE`. The line SHALL be a single JSON object with these fields:
 
 - `event`: the string `extraction_resources`.
 - `phase`: `start` for the cleanup before the browser starts, `end` for the cleanup after the browser has closed.
 - `job_id`: the job ID of the worker event.
-- `removed_bytes`: the total size in bytes of the dedicated directory that the cleanup deleted, `0` when it did not exist.
+- `removed_bytes`: the total size in bytes of the files that the cleanup deleted, counting the files under the dedicated directory and, inside Lambda, the `core.` files; `0` when it deleted nothing.
 - `stopped_processes`: the number of processes that the cleanup stopped, `0` outside Lambda.
 - `tmp_used_bytes` and `tmp_free_bytes`: the used and free bytes of the file system that holds the system temporary directory, measured after the cleanup.
 - `largest_tmp_entries`: up to 5 entries directly under the system temporary directory, measured after the cleanup, each as `{"name": <entry name>, "bytes": <total size>}`, largest first.
@@ -58,6 +58,25 @@ A failure while deleting, stopping, or measuring SHALL be written to the collect
 | the image wait raises an error whose message contains `closed` | error starting with `瀏覽器/頁面被關閉` |
 | image wait succeeds but no image element is found | error `未找到任何圖片` |
 | `page.goto` raises an error with message `net::ERR_FAILED` | error `net::ERR_FAILED` |
+
+#### Scenario: Start the browser without core dumps
+
+- **GIVEN** a Playwright stand-in whose page has two image elements with URLs, and the soft limit of the core file size is 1048576 bytes
+- **WHEN** the extraction runs
+- **THEN** the soft limit is 0 when the driver starts, the hard limit is unchanged, and the soft limit is 1048576 again after the extraction
+
+#### Scenario: Remove core dumps only inside Lambda
+
+- **GIVEN** the dedicated directory does not exist, and the system temporary directory holds an 8192-byte file `core.chrome-headless.17`, a directory `core.cache` holding a 100-byte file, and a 700-byte file `notes.log`
+- **WHEN** the extraction worker starts an extraction in the listed environment
+- **THEN** only the listed entries remain directly under the system temporary directory, apart from the dedicated directory, and the `start` line reports the listed `removed_bytes`
+
+##### Example: core dump cleanup by environment
+
+| Environment | Entries left | `removed_bytes` |
+| ----------- | ------------ | --------------- |
+| inside Lambda | `core.cache`, `notes.log` | 8192 |
+| outside Lambda | `core.chrome-headless.17`, `core.cache`, `notes.log` | 0 |
 
 #### Scenario: Remove files and processes left by an earlier extraction
 

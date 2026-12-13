@@ -14,13 +14,20 @@
 
 當時打包和擷取在同一支函式，所以連打包也失敗。#101（2026-12-11 合併）把打包移到打包服務函式，打包這一側已不受影響；照片函式這一側的暫存檔與記憶體仍會一路累積，讓後續擷取變慢或失敗。
 
-重現方式：#98 列出的 4 個測試環境任務目前仍是 `processing`。在本機，只要讓擷取替身停住不回傳，再查詢狀態，任務就一直是 `processing`，沒有任何程式會把它改成失敗。
+這個 change 第一次部署到測試環境後（2026-12-13，任務 7.1 的紀錄），資源紀錄指出 `/tmp` 留下的是什麼（實測）：
+
+- 一次正常完成的擷取（111 張）之後，系統暫存目錄多了一個 Chrome 的 core dump `core.chrome-headless.17`，檔案標示大小 1250586624 位元組。
+- 擷取前 `/tmp` 只用 8192 位元組，擷取後是 271519744 位元組，這個檔案實際佔用約 260 MB，是 512 MB 的一半。
+- 它不在專用目錄裡，第一版的清理刪不到它；之後同一個執行環境的擷取又寫出新的 core dump。
+
+重現方式：在本機，只要讓擷取替身停住不回傳，再查詢狀態，任務就一直是 `processing`，沒有任何程式會把它改成失敗。#98 列出的 4 個測試環境任務已被 bucket 的 1 天生命週期刪除，部署後的驗證改用會用完記憶體的同一篇文章重新送出。
 
 ## Root Cause
 
 1. **擷取被中止時沒有人寫回失敗**。`apps/backend/src/extraction/naver.py` 的 `handle_extraction_worker` 只有在 Python 拋出例外時，才經 `jobs.service.fail` 把任務標成 `failed`。函式超過 120 秒（`infra/photo-resources.yaml` 的 `Timeout: 120`）或記憶體用完而被 Lambda 中止時，`except` 與 `finally` 都不會執行，任務停在 `processing`，擷取 log 也不會寫進 S3。
 2. **一般任務沒有期限**。`jobs.service.create` 建立的一般任務沒有 `expires_at`，逾時收斂（`_converge_expired_ai_job`）只處理 `parser: "ai"` 的任務，`get_packageable` 也明寫「一般任務沒有到期欄位，不做逾時收斂」。所以只要 worker 沒寫回，就沒有任何程式會結束這個任務。
 3. **瀏覽器只有在成功時才關閉**。`download_images_from_naver_blog` 只在最後呼叫 `browser.close()`。「等待圖片元素超時」、「未找到任何圖片」等提早 return 的路徑，只靠離開 `sync_playwright()` 時收尾。被 Lambda 中止時則完全不收尾，上一次留下的 Chromium 行程與暫存檔，會留給同一個執行環境的下一次擷取。
+4. **Chromium 當掉時，Linux 核心把 core dump 寫進 `/tmp`**。照片函式的 core dump 大小上限沒有限制成 0，所以 Chromium 的行程當掉時，核心會在系統暫存目錄寫出 `core.<程式名稱>.<行程編號>`。這個檔案不是 Playwright 或 Chromium 的暫存檔，不受 `TMPDIR` 影響，也沒有任何程式會刪它。一個就佔掉 `/tmp` 約一半，符合 #97「同一個執行環境擷取 3 次之後 `/tmp` 用完」的觀察。Chromium 為什麼當掉不在這個 change 的範圍內：那次擷取照常完成，影響的是留下的檔案。
 
 擷取為什麼會超過 120 秒，目前還沒確認。當時用的身分不能讀測試環境的日誌，沒有看到 `Task timed out` 或記憶體用完的紀錄。#97 觀察到的暫存檔與記憶體累積是最可能的原因（推測，未確認），這個 change 的第一個任務會查 CloudWatch Logs 確認。這個 change 的修正不依賴查到的結果：不論中止的原因是什麼，任務都會在期限內結束。
 
@@ -38,6 +45,9 @@
    - 瀏覽器不論成功、失敗或提早 return 都會關閉。
    - 擷取開始前與結束後，都刪掉這個目錄，並停止上一次留下的瀏覽器行程。
    - 擷取開始與結束時，各印一行資源紀錄（`/tmp` 用量、最大的幾個項目、還在執行的瀏覽器行程數），之後可以用正式環境的日誌確認累積是否消失。
+4. **瀏覽器不寫 core dump，已經留下的在 Lambda 裡刪掉**（移除根本原因 4）：
+   - driver 啟動時，把 core dump 的大小上限暫時設成 0，driver 與它啟動的 Chromium 都繼承這個上限，當掉時不會寫出 core 檔；driver 啟動後還原。
+   - 在 Lambda 裡，每次清理也刪掉系統暫存目錄第一層名稱以 `core.` 開頭的檔案，處理部署前就已經留下的檔案。
 
 函式的逾時、記憶體、`/tmp` 大小與非同步重試設定都不改。不改的理由寫在 design.md。
 
@@ -54,9 +64,12 @@
   - 擷取替身停住不回傳時，worker 在期限前把任務寫回 `failed`，並寫入擷取 log。
   - worker 收到已經不是 `processing` 或已逾期的任務時不擷取，任務文件不變。
   - 擷取提早 return 或拋出例外時，瀏覽器都會關閉，專用暫存目錄被刪除。
-- 修改程式之前，上面「逾期任務查詢時回失敗」與「擷取替身停住時寫回失敗」的測試會失敗，證明測試抓得到問題。
+  - driver 啟動當下的 core dump 大小上限是 0，結束後還原成原本的值。
+  - 在 Lambda 裡，清理會刪掉系統暫存目錄第一層的 `core.` 檔案並計入 `removed_bytes`；在 Lambda 以外不刪。
+- 修改程式之前，上面「逾期任務查詢時回失敗」、「擷取替身停住時寫回失敗」與「core dump」的測試會失敗，證明測試抓得到問題。
 - 在 devcontainer 跑後端完整 `unittest`，以及 `ruff check`、`ruff format --check`，全部通過。
 - 第一個任務在測試環境的 CloudWatch Logs 查 #98 的 4 個任務，記錄是逾時、記憶體用完還是其他原因。
+- 重新部署到測試環境後，正常完成的擷取，`end` 資源紀錄的 `largest_tmp_entries` 沒有 `core.` 開頭的項目，`tmp_used_bytes` 不再比 `start` 多出約 260 MB。
 - 部署後 Backend CD 成功、`backend-v2.1.6` release 存在。正式環境送出一篇文章能正常完成，日誌裡有開始與結束兩行資源紀錄。
 
 ## Impact

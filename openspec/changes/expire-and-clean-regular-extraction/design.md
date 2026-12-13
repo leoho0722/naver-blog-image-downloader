@@ -29,6 +29,7 @@
 - 不改打包函式的暫存空間。打包已在 #101 移到打包服務函式，不再和擷取共用 `/tmp`。
 - 不改 Web：Web 收到 `failed` 時已經顯示 `result.errors` 的訊息（`apps/web/src/lib/stores/use-blog-input-store.ts` 的 `toFailedJobError`）。
 - 不處理兩個 worker 同時收到同一個事件的重複投遞（Lambda 非同步呼叫至少投遞一次）。行為和現在相同，最後寫入的結果為準。
+- 不追查 Chromium 為什麼當掉。測試環境那次當掉沒有影響擷取結果（111 張照常完成），這個 change 只處理當掉留下的 core dump。
 
 ## Decisions
 
@@ -112,6 +113,31 @@ worker 的完成期限 = min(呼叫結束時間, 任務期限) − 20 秒：
   - 實測不符時，以 `/spectra-ingest` 改成刪除 `/tmp` 底下的已知名稱（例如 `playwright_chromiumdev_profile-*`、`playwright-artifacts-*`），而且只在 Lambda 裡刪。
   - 資源紀錄的 `largest_tmp_entries` 會顯示專用目錄以外留下了什麼。
 - 替代方案：用 `launch_persistent_context(user_data_dir=...)` 指定設定檔目錄。不採用：只管得到設定檔目錄，管不到 driver 與 Chromium 的其他暫存檔，也要改動擷取流程的建立方式。
+- 任務 1.2 實測：Playwright 與 Chromium 的暫存檔都在專用目錄裡。第一次部署到測試環境後，資源紀錄另外看到核心寫出的 core dump，見下一個決策。
+
+### 瀏覽器不寫 core dump，留下的 core 檔只在 Lambda 裡刪除
+
+第一次部署到測試環境後的資源紀錄（任務 7.1，實測）：一次正常完成的擷取之後，系統暫存目錄第一層多了 `core.chrome-headless.17`，檔案標示大小 1250586624 位元組；`tmp_used_bytes` 從擷取前的 8192 變成 271519744。之後同一個執行環境的擷取又寫出新的 core dump。
+
+- 檔名是 `core.<程式名稱>.<行程編號>`：`chrome-headless` 是 `chrome-headless-shell` 被核心截成 15 個字元的程式名稱，17 是行程編號。這是 Linux 核心在行程當掉時寫的檔案，不是 Playwright 或 Chromium 的暫存檔，所以不受 `TMPDIR` 影響，專用目錄的清理刪不到。
+- 核心寫檔案形式的 core dump 時，以當掉行程的 core dump 大小上限（`RLIMIT_CORE` 的 soft limit）為準，上限是 0 就不寫。
+
+做法分兩層：
+
+1. **不寫**：`download_images_from_naver_blog` 在 driver 啟動的同一段時間（和 `TMPDIR` 相同），把 `RLIMIT_CORE` 的 soft limit 設成 0，hard limit 不變；driver 啟動後還原成原本的 soft limit。
+   - 行程建立時會繼承上限，driver 繼承 0，Chromium 由 driver 啟動，也是 0。
+   - 還原只影響 Python 行程自己，driver 已經帶著 0 在執行。
+   - 降低 soft limit 不需要權限，設定或還原失敗時只記進擷取 log，照常啟動 driver（和現在一樣會寫 core dump，不會更糟）。
+2. **刪掉已經留下的**：在 Lambda 裡（判斷方式和停止行程相同），每次清理也刪掉系統暫存目錄第一層、名稱以 `core.` 開頭的一般檔案（不跟隨符號連結、不刪資料夾），刪掉的大小加進 `removed_bytes`。
+   - 這處理部署前就已經寫在執行環境裡的檔案，也處理第 1 層沒有生效的情況。
+   - Lambda 的 `/tmp` 只有這支函式在用，所以刪 `core.` 檔案不會誤刪別人的東西；開發機與 CI 的系統暫存目錄可能有別的程式留下的同名檔案，所以那裡不刪。
+
+- 大小的算法：`removed_bytes` 沿用「檔案大小的加總」（`lstat` 的 `st_size`），和專用目錄一致。core dump 是稀疏檔案，標示大小（約 1.25 GB）遠大於實際佔用（約 260 MB），所以 `removed_bytes` 可能大於 `tmp_used_bytes` 的減少量；實際佔用看 `tmp_used_bytes`。
+- 待確認：測試環境的 core dump 形式。如果核心設定成把 core dump 交給另一個程式（core_pattern 以 `|` 開頭），soft limit 0 擋不住。檔名的形式顯示是寫檔案，重新部署後由任務 7.1 確認：正常完成的擷取，`end` 紀錄的 `largest_tmp_entries` 沒有 `core.` 項目。即使第 1 層沒有生效，第 2 層仍會在下一次擷取開始前刪掉。
+- 替代方案：
+  - 加 Chromium 參數關掉當機回報（例如 `--disable-breakpad`）。不採用：core dump 是核心寫的，不是 Chromium 的當機回報程式，參數管不到；Non-Goals 也不改 Chromium 參數。
+  - 只在清理時刪 core 檔，不設上限。不採用：一次擷取中途寫出的 core dump 就佔掉 `/tmp` 一半，在同一次擷取裡就可能用完空間；不寫才是移除原因。
+  - 調高 `EphemeralStorage`。不採用：只是緩解，見「不設定 EventInvokeConfig，不調高暫存空間」。
 
 ### 停止留下的瀏覽器行程，只在 Lambda 裡做
 
@@ -176,11 +202,13 @@ worker 的完成期限 = min(呼叫結束時間, 任務期限) − 20 秒：
 - `workers.dispatch(event, worker_types, context)`：worker 函式的參數改成 `(event, context)`。
 - `extraction/browser_cleanup.py`（新）提供：
   - 刪除專用目錄並回報刪除的大小
+  - 在 Lambda 裡刪除系統暫存目錄第一層的 `core.` 檔案，大小併入 `removed_bytes`
+  - driver 啟動期間把 `RLIMIT_CORE` 的 soft limit 設成 0、之後還原的 context manager（給 `extraction/naver.py` 使用）
   - 停止留下的瀏覽器行程並回報數量（只在 Lambda 裡做）
   - 量測暫存空間並以 `helper.log_event` 印出資源紀錄
   - 專用目錄的路徑、`/proc` 根目錄與停止行程的函式都可以在測試中替換。
 - `extraction/naver.py`：
-  - `download_images_from_naver_blog(blog_url)` 的簽名與回傳形狀不變，瀏覽器在每條路徑都會關閉，driver 啟動時 `TMPDIR` 指向專用目錄。
+  - `download_images_from_naver_blog(blog_url)` 的簽名與回傳形狀不變，瀏覽器在每條路徑都會關閉，driver 啟動時 `TMPDIR` 指向專用目錄、`RLIMIT_CORE` 的 soft limit 是 0，啟動後兩者都還原。
   - `handle_extraction_worker(event, context)` 依序做五件事：
     1. 開始前檢查任務
     2. 清理，印出 `start` 資源紀錄
@@ -191,6 +219,7 @@ worker 的完成期限 = min(呼叫結束時間, 任務期限) − 20 秒：
 **失敗模式**
 
 - 刪除、停止行程或量測失敗：記進擷取 log，欄位填 `null`，擷取照常進行。
+- 設定或還原 `RLIMIT_CORE` 失敗：記進擷取 log，照常啟動 driver。
 - 逾時處理寫入 S3 失敗：記進 log。主執行緒之後也不會再寫任務文件，任務等讀取時再由期限收斂。
 - 收斂的條件寫入連續被搶先：狀態查詢回 503，打包依已保存的狀態回 409。
 
@@ -199,13 +228,14 @@ worker 的完成期限 = min(呼叫結束時間, 任務期限) − 20 秒：
 - 新測試全部經由 `app.lambda_handler` 或 `packager_app.lambda_handler`，或直接呼叫擷取函式（瀏覽器關閉的替身測試），涵蓋 spec 的每個情境。
 - 修改前，逾期查詢與擷取卡住的測試會失敗。
 - 後端完整 `unittest`、`ruff check`、`ruff format --check` 在 devcontainer 通過。
-- 部署後的驗收見任務 6。
+- 部署後的驗收見任務 7。
 
 **範圍**
 
 - 在範圍內：
   - `jobs.service` 的期限與收斂
   - 擷取 worker 的開始前檢查、背景計時、瀏覽器清理與資源紀錄
+  - driver 啟動時的 core dump 上限，以及 Lambda 裡 `core.` 檔案的刪除
   - `dispatch` 傳入 context
   - 測試替身補上剩餘時間
   - `apps/backend/CLAUDE.md` 的說明
@@ -215,6 +245,8 @@ worker 的完成期限 = min(呼叫結束時間, 任務期限) − 20 秒：
 ## Risks / Trade-offs
 
 - [`TMPDIR` 沒有把瀏覽器的暫存檔全部帶到專用目錄] → 任務 1.2 先在本機用正式映像實測。不符時以 `/spectra-ingest` 改成刪除已知名稱，資源紀錄的 `largest_tmp_entries` 會顯示漏掉的項目。
+- [Lambda 的核心把 core dump 交給另一個程式，soft limit 0 擋不住] → 檔名形式顯示是寫檔案；重新部署後由任務 7.1 確認 `end` 紀錄沒有 `core.` 項目。即使擋不住，Lambda 裡的清理仍會在下一次擷取開始前刪掉。
+- [刪掉別的程式留下的 `core.` 檔案] → 只在 Lambda 裡刪，只刪系統暫存目錄第一層的一般檔案。
 - [停止行程時誤停正在用的行程] → 只在 Lambda 裡做。Lambda 同一個執行環境一次只跑一個呼叫，擷取開始時不會有正在用的瀏覽器；結束時瀏覽器已經關閉。
 - [逾時處理停止瀏覽器後，主執行緒仍然卡住] → 任務已經寫回並保存 log，Lambda 在 120 秒時中止呼叫。之後的重試在開始前的檢查看到 `failed`，直接結束。
 - [Lambda 在呼叫結束後凍結執行環境，計時器沒取消] → `finally` 一定取消計時器。主執行緒卡住時，Lambda 逾時會重設執行環境，計時器也跟著消失。

@@ -127,8 +127,9 @@ def _tmpdir_for_driver(dedicated_dir: str) -> Iterator[None]:
 def _started_playwright(dedicated_dir: str) -> Iterator[Playwright]:
     """啟動 Playwright driver 並在區塊內提供它，離開區塊時（含例外與提早 return）停止 driver
 
-    只有 driver 啟動的那一刻，TMPDIR 指向專用暫存目錄；driver 啟動後（不論成功或失敗）立刻還原，
-    之後區塊內的程式碼看到的是原本的 TMPDIR。
+    只有 driver 啟動的那一刻，TMPDIR 指向專用暫存目錄，而且 core 檔案大小的 soft limit 是 0
+    （driver 與它啟動的瀏覽器繼承 0，當掉時不寫 core dump）；兩者的範圍完全相同。
+    driver 啟動後（不論成功或失敗）立刻都還原，之後區塊內的程式碼看到的是原本的 TMPDIR 與 soft limit。
 
     Args:
         dedicated_dir (str): 專用暫存目錄的路徑，目錄要事先存在
@@ -137,7 +138,7 @@ def _started_playwright(dedicated_dir: str) -> Iterator[Playwright]:
         Playwright: 已經啟動的 Playwright 物件
     """
     with contextlib.ExitStack() as stack:
-        with _tmpdir_for_driver(dedicated_dir):
+        with _tmpdir_for_driver(dedicated_dir), browser_cleanup.core_dumps_disabled():
             playwright_instance = stack.enter_context(sync_playwright())
         yield playwright_instance
 
@@ -150,8 +151,8 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
     w3840 取得最高解析度原圖。去重後按檔名編號排序。
 
     瀏覽器的暫存檔集中放在系統暫存目錄底下的專用目錄（browser_cleanup.DEDICATED_DIR_NAME）：
-    driver 啟動的當下 TMPDIR 指向它，啟動後還原。瀏覽器啟動後，不論從哪條路徑離開
-    （正常結束、提早 return、拋出例外）都會關閉，而且只關一次；
+    driver 啟動的當下 TMPDIR 指向它（同一段時間 core 檔案大小的 soft limit 也是 0，瀏覽器當掉不寫 core dump），
+    啟動後都還原。瀏覽器啟動後，不論從哪條路徑離開（正常結束、提早 return、拋出例外）都會關閉，而且只關一次；
     離開 Playwright 之後，專用暫存目錄一定會被刪除。關閉與刪除失敗都只記 log，不影響擷取結果。
 
     Args:
