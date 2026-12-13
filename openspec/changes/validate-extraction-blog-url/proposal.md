@@ -47,6 +47,8 @@
     - apps/backend/uv.lock
     - apps/backend/README.md
     - apps/backend/CLAUDE.md
+    - apps/backend/docs/README_zh-TW.md
+    - apps/backend/docs/README_en-US.md
   - New:
     - apps/backend/src/blog_url.py
     - apps/backend/tests/test_blog_url.py
