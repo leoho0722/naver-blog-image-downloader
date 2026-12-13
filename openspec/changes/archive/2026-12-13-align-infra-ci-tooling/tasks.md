@@ -42,6 +42,7 @@
   > - devcontainer `boring_dijkstra` 內 `infra/contract`：`gofmt -l .` 沒有輸出；`go vet ./...` 通過；`go test -race -count=1 ./...` 六個套件全部 ok。
   > - 主機 `actionlint`：`.github/workflows/` 中除了 `deploy-pages.yml` 之外都沒有錯誤。`deploy-pages.yml` 的 SC2336 在 `origin/main` 就有，這個 change 沒有改動那個檔案（`git diff origin/main -- .github/workflows/deploy-pages.yml` 為空），留給 `02-align-web-delivery-pipeline` 改寫 Deploy Pages 時處理。
   > - `git diff origin/main --stat -- apps/backend/pyproject.toml apps/backend-go/VERSION infra/platform/VERSION apps/web/package.json` 為空，四個版號檔都沒有 bump。
+  > - 重跑（2026-12-13）：PR #146（`01-share-release-workflow`）合併為 `af253ef` 之後，把這個分支 rebase 到它上面（只有 `README.md` 與 `infra/README.md` 的表格衝突：發版 workflow 的列取 #146，Infra CI 的列取這個 change），在結果 `b61bc3a` 上重跑上面三項，結果相同（新的 `release-component.yml` 也通過這個 change 的 cfn-lint、權限與 action 固定版本等看守）。
 
 ## 4. 在 PR 上實測
 
