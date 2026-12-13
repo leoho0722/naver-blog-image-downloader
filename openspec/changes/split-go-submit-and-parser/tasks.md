@@ -85,4 +85,4 @@
   - **發版**：Backend Go CD 這次的 run 結論是 `success`，`backend-go-v1.0.6` release 存在，tag 指向合併 commit。
   - **煙霧測試**：照 design 的 Migration Plan，對正式 API 的 `POST /api/photos/agent` 送一次缺少 `Idempotency-Key` 的請求。
     - API 位址取自 `apps/backend/.env` 的 `API_GATEWAY_ID` 與 `AWS_REGION`，不印出。
-  - **驗證**：回應是 HTTP 400，`message` 是「這次送出的內容無法處理，請重新整理頁面後再試一次。」，結果記在這個任務底下。
+  - **驗證**：回應是 HTTP 400，JSON 的 `error` 欄位是「這次送出的內容無法處理，請重新整理頁面後再試一次。」（Go 的錯誤回應用 `error` 欄位，見 `http.go` 的 `apiResponse`；依 PR #129 的 LKAIKit 審查更正），結果記在這個任務底下。
