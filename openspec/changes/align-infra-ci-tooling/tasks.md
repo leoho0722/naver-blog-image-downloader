@@ -36,7 +36,12 @@
   - `README.md`：CI 表的 Infra CI 列。
 
   驗證：內容審閱。以 `git grep -n "cfn-lint==1"` 與 `git grep -n "三處一起改"` 確認現行文件（`openspec/changes/archive` 與主 spec 的 `@trace` 除外）沒有過時的說法。
-- [ ] 3.2 [after: 3.1] 完整檢查：在 devcontainer `boring_dijkstra` 內對 `infra/contract` 執行 `gofmt -l .`（沒有輸出）、`go vet ./...`、`go test -race -count=1 ./...`，在主機執行 `actionlint`，並確認 `apps/backend/pyproject.toml`、`apps/backend-go/VERSION`、`infra/platform/VERSION`、`apps/web/package.json` 都沒有 bump。驗證：記錄每個指令的結果，全部通過，版號檔的 `git diff --stat` 是空的。
+- [x] 3.2 [after: 3.1] 完整檢查：在 devcontainer `boring_dijkstra` 內對 `infra/contract` 執行 `gofmt -l .`（沒有輸出）、`go vet ./...`、`go test -race -count=1 ./...`，在主機執行 `actionlint`，並確認 `apps/backend/pyproject.toml`、`apps/backend-go/VERSION`、`infra/platform/VERSION`、`apps/web/package.json` 都沒有 bump。驗證：記錄每個指令的結果，全部通過，版號檔的 `git diff --stat` 是空的。
+
+  > 3.2 檢查紀錄（2026-12-13，commit `829cfaa`）：
+  > - devcontainer `boring_dijkstra` 內 `infra/contract`：`gofmt -l .` 沒有輸出；`go vet ./...` 通過；`go test -race -count=1 ./...` 六個套件全部 ok。
+  > - 主機 `actionlint`：`.github/workflows/` 中除了 `deploy-pages.yml` 之外都沒有錯誤。`deploy-pages.yml` 的 SC2336 在 `origin/main` 就有，這個 change 沒有改動那個檔案（`git diff origin/main -- .github/workflows/deploy-pages.yml` 為空），留給 `02-align-web-delivery-pipeline` 改寫 Deploy Pages 時處理。
+  > - `git diff origin/main --stat -- apps/backend/pyproject.toml apps/backend-go/VERSION infra/platform/VERSION apps/web/package.json` 為空，四個版號檔都沒有 bump。
 
 ## 4. 在 PR 上實測
 
