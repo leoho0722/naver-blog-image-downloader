@@ -22,7 +22,7 @@
   - 私鑰只在修正 job、GITHUB_TOKEN 沒有寫入權限
 
   另外確認 `Infra Contract Tests` 不再跑 gofmt，並調整 `TestInfraCIContractFormatAndVet` 讓 vet 留在原 job。驗證：`go test -race -count=1 ./workflows -run InfraCI` 中新測試失敗，原因是 `infra-ci.yml` 還沒有這兩個 job。
-- [ ] 2.2 [after: 1.2, 1.3, 2.1] 實作 Infra CI 的格式自動修正：
+- [x] 2.2 [after: 1.2, 1.3, 2.1] 實作 Infra CI 的格式自動修正：
   - 在 `.github/workflows/infra-ci.yml` 新增 `format` 與 `format-autofix` job，並從 `Infra Contract Tests` 移除 Check gofmt。
   - 修正 commit 的訊息是 `style(infra): 自動修正程式碼格式 (gofmt)`。
   - Backend CI、Backend Go CI、Web CI 的排隊群組註解改成四個 workflow，Platform CI 檔頭關於自動修正的註解同步更新。

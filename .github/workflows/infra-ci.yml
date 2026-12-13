@@ -1,8 +1,11 @@
 name: Infra CI
 
-# 檢查基礎設施的檔案：infra/ 底下的 CloudFormation 模板、infra/contract 的格式與靜態檢查、整個 infra/contract 模組的測試，以及 .github/workflows/ 底下的 workflow 檔。
+# 檢查基礎設施的檔案：infra/ 底下的 CloudFormation 模板、infra/contract 的格式與靜態檢查、整個 infra/contract 模組的測試，以及 .github/workflows/ 底下的 workflow 檔；格式檢查是獨立的 format job。
+# 在來自本 repo 的 PR 上若 infra/contract 的 gofmt 格式不符，由 format-autofix job 自動修正，並以 GitHub App 的安裝 token 推回 PR 分支（推回的 commit 會像一般推送一樣觸發 CI）；
+# 自動修正只會改 infra/contract 底下的 Go 檔，不會動模板、參數檔或 workflow 檔。
+# 其他情況（push 到 main、手動執行、來自 fork 的 PR）格式不符會直接讓 format job 失敗。
 # cfn-lint 的版號寫在 .github/actions/setup-cfn-lint/action.yml，只升級 cfn-lint 的 PR 也要觸發檢查。
-# 這個 workflow 只檢查、不部署；任何部署流程 (CD) 都不會以 workflow_run 監聽它，所以它的結果不會觸發部署。
+# 這個 workflow 只檢查、不部署（自動修正只是把格式修正推回 PR 分支，不碰 AWS）；任何部署流程 (CD) 都不會以 workflow_run 監聽它，所以它的結果不會觸發部署。
 on:
   push:
     branches: [main]
@@ -18,7 +21,8 @@ on:
       - '.github/actions/setup-cfn-lint/**'
   workflow_dispatch:
 
-# 整個 workflow 只給讀取權限：不寫入 repo，也沒有任何 AWS 權限
+# GITHUB_TOKEN 在整個 workflow 都只給讀取權限，沒有任何 job 能用它寫入 repo，也沒有任何 AWS 權限；
+# 需要推送自動修正 commit 的 format-autofix job，改用 GitHub App 的安裝 token 推送（見該 job 的說明）
 permissions:
   contents: read
 
@@ -75,6 +79,60 @@ jobs:
       - name: Run actionlint
         run: actionlint
 
+  format:
+    name: Format Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 只檢查，不需要寫入權限；推回修正是 format-autofix job 的事，它以 GitHub App 的 token 寫入
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: infra/contract
+    # 把 gofmt 檢查是否失敗交給 format-autofix job 決定要不要自動修正
+    outputs:
+      format_failed: ${{ steps.gofmt_check.outcome == 'failure' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          # 檢查 PR 分支最新的 commit，也就是 format-autofix 會修改的版本；push 與手動執行時是觸發的 commit。
+          # fork 的 PR 也適用：本 repo 會保留每個 PR 的 head commit（refs/pull/<編號>/head），不必從 fork 取得；
+          # 不用 head_ref，因為它會在本 repo 找同名分支，而 fork 的分支不在本 repo
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # 不把 token 存進 .git/config，檢查過程讀不到任何憑證
+          persist-credentials: false
+
+      # Go 版本以 infra/contract/go.mod 為準，與其他 job 使用同一個版本；gofmt 不需要下載模組，所以關掉快取
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: infra/contract/go.mod
+          cache: false
+
+      # 檢查範圍涵蓋整個 infra/contract 模組（根套件與所有子套件）。
+      # 格式不符時先不讓 job 失敗；是否失敗改由 job output 與最後一步決定
+      - name: Check gofmt
+        id: gofmt_check
+        continue-on-error: true
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "$unformatted"
+            echo "::error::以上 Go 檔案的格式不符合 gofmt。PR 上會由 format-autofix 自動修正；其他情況請在 infra/contract 執行 gofmt -w . 後重新提交"
+            exit 1
+          fi
+
+      # 不會自動修正的情況格式不符就失敗：PR 以外（push 與手動執行的 workflow_dispatch 都沒有自動修正，
+      # 若只看 push，手動執行時的問題會被悄悄放過），以及來自 fork 的 PR（修正推不回 fork）。Backend CI 與 Backend Go CI 也是同樣寫法
+      - name: Fail if unformatted and cannot be auto-fixed
+        if: >-
+          steps.gofmt_check.outcome == 'failure' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
+        run: |
+          echo "::error::這次不會自動修正（不是 PR 觸發，或 PR 來自 fork），但有 Go 檔案未通過 gofmt 格式檢查，請在 infra/contract 執行 gofmt -w . 後重新提交"
+          exit 1
+
   contract-tests:
     name: Infra Contract Tests
     runs-on: ubuntu-latest
@@ -92,17 +150,8 @@ jobs:
           go-version-file: infra/contract/go.mod
           cache-dependency-path: infra/contract/go.sum
 
-      # 格式與靜態檢查涵蓋整個 infra/contract 模組（根套件與所有子套件），不分哪個 CI 負責執行測試
-      - name: Check gofmt
-        working-directory: infra/contract
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "$unformatted"
-            echo "::error::以上 Go 檔案的格式不符合 gofmt，請在 infra/contract 執行 gofmt -w . 後重新提交"
-            exit 1
-          fi
-
+      # 靜態檢查涵蓋整個 infra/contract 模組（根套件與所有子套件），不分哪個 CI 負責執行測試；
+      # 格式檢查改由獨立的 format job 負責，不放在這個 job：格式問題交給修正 job 處理，不讓跑測試的這個 job 因格式不符而失敗，也避免和 format job 重複檢查
       - name: Go vet
         working-directory: infra/contract
         run: go vet ./...
@@ -116,3 +165,120 @@ jobs:
       - name: Run all infra contract tests
         working-directory: infra/contract
         run: go test -race -count=1 ./...
+
+  format-autofix:
+    name: Auto-fix gofmt (PR only)
+    needs: format
+    # 只有來自本 repo 的 PR、且 gofmt 檢查失敗時才執行；fork 的 PR 拿不到 App 的私鑰（GitHub 不把 secret 交給 fork 的 PR），修正推不回 fork，改由 format job 直接失敗。
+    # 沒有格式問題時這個 job 會被略過
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.format.outputs.format_failed == 'true'
+    # 和 Backend CI 的 lint-autofix、Backend Go CI 與 Web CI 的 format-autofix 共用同一個 group（名稱不含 workflow，四個 workflow 必須完全相同），四個修正 job 排隊執行：
+    # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
+    # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免四個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）。
+    # GitHub 同一個 group 預設只保留一個等待中的 job，第三個、第四個排進來時，前一個等待中的會被取消。
+    # 被取消的那個能不能補上，要看執行中的那個修正 job 有沒有把 commit 推回：推回的 commit 會觸發新的 run，由新的 run 重新判斷還有沒有東西要修，這時才補得上；
+    # 執行中的那個若沒有推回（例如後端的 Ruff 或 gofmt、infra/contract 的 gofmt 修不掉、推回前確認失敗，Web 的 Prettier 遇到語法錯誤，或設定檢查、產生 App token 失敗），就不會有新的 run，被取消的那個沒有人補：
+    # 它所屬 workflow 的檢查 job 在同 repo 的 PR 上維持通過，只留下一個顯示為已取消（cancelled）的修正 job，格式問題要等下一次推送（觸發新的 run 重新判斷）或手動重新執行那個 run 才會處理，做法見 infra/README.md
+    # （actionlint 1.7.12 不認得 queue: max，所以不用）
+    concurrency:
+      group: autofix-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    # 這個 job 手上有能產生寫入 token 的私鑰，設定時間上限，避免卡住時一直佔用
+    timeout-minutes: 10
+    # 寫入改由下面產生的 GitHub App token 負責（用它把修正推回 PR 分支），GITHUB_TOKEN 在這裡只能讀取
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: infra/contract
+    steps:
+      # 先確認 GitHub App 的設定都在：缺少時直接說明要設定什麼並讓 job 失敗，
+      # 不悄悄退回用 GITHUB_TOKEN 推送（那樣推回的 commit 不會觸發 CI，PR 又會停在等待檢查，而且不容易察覺）。
+      # 環境變數只放「是否已設定」的 true 或 false，不把私鑰本身放進環境變數。
+      # 這個步驟排在 checkout 之前，infra/contract 目錄還不存在，所以不能用上面預設的工作目錄，改在 repo 根目錄執行
+      - name: Check GitHub App settings
+        working-directory: .
+        env:
+          # 變數 AUTOFIX_APP_CLIENT_ID（GitHub App 的 Client ID）是否已設定
+          HAS_CLIENT_ID: ${{ vars.AUTOFIX_APP_CLIENT_ID != '' }}
+          # secret AUTOFIX_APP_PRIVATE_KEY（GitHub App 的私鑰）是否已設定
+          HAS_PRIVATE_KEY: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY != '' }}
+        run: |
+          missing=false
+          if [ "$HAS_CLIENT_ID" != "true" ]; then
+            echo "::error::沒有設定 AUTOFIX_APP_CLIENT_ID（GitHub App 的 Client ID）：請到 repo 的 Settings → Secrets and variables → Actions → Variables 新增這個變數，詳見 infra/README.md"
+            missing=true
+          fi
+          if [ "$HAS_PRIVATE_KEY" != "true" ]; then
+            echo "::error::沒有設定 AUTOFIX_APP_PRIVATE_KEY（GitHub App 的私鑰）：請到 repo 的 Settings → Secrets and variables → Actions → Secrets 新增這個 secret，詳見 infra/README.md"
+            missing=true
+          fi
+          if [ "$missing" = "true" ]; then
+            exit 1
+          fi
+
+      # 用 GitHub App 產生推送用的 token：推回的 commit 才會像一般推送一樣觸發 CI（GITHUB_TOKEN 推送的 commit 不會觸發）。
+      # token 只要求 contents 寫入、只涵蓋目前這個 repo；job 結束時這個 action 會自動撤銷 token。
+      # 以 commit SHA 固定（版本 v3.4.0）：這個步驟拿得到 App 的私鑰，tag 可以被移動或覆寫，commit SHA 不會被移動。
+      # 這個步驟不能設 env：action 會讀 INPUT_ 開頭的環境變數，用 env 能繞過 with 的設定
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.AUTOFIX_APP_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}
+          permission-contents: write
+          repositories: ${{ github.event.repository.name }}
+
+      # checkout 改用 App token：留在 .git/config 的憑證就是 App token，之後的 git push 用它把修正 commit 推回 PR 分支。
+      # 這裡不設 persist-credentials: false，因為要保留這個 App token 才推得回去
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.head_ref }}
+          token: ${{ steps.app-token.outputs.token }}
+
+      # Go 版本以 infra/contract/go.mod 為準；gofmt 不需要下載模組，而且會把修正推回 repo 的 job 不還原快取，所以關掉快取
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: infra/contract/go.mod
+          cache: false
+
+      # gofmt -w 直接改寫格式不符的檔案；檔案有語法錯誤時以非零結束，後面的步驟都不會執行。
+      # 只用 gofmt 修正格式：不執行 go generate、go mod tidy 這類會改到程式內容的指令，修正 commit 推回之前沒有人審查
+      - name: Auto-fix gofmt
+        run: gofmt -w .
+
+      # 推回之前先確認：先確認再推回，沒修好的結果不會被推回 PR 分支，順序和 Backend CI 的 lint-autofix 相同。
+      # 仍有不符時讓 job 失敗，下一步不會執行，不會推回任何 commit
+      - name: Verify no remaining gofmt issues
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "$unformatted"
+            echo "::error::自動修正後仍有 Go 檔案的格式不符合 gofmt，這次不推回任何修正；請在本機的 infra/contract 執行 gofmt -w . 後再推送"
+            exit 1
+          fi
+
+      # 確認通過才推回；git add 只加入 infra/contract 底下的變更，沒有變更就不 commit（修正只會動這個資料夾的 Go 檔，不含 workflow 檔，App 沒有 Workflows 權限也推得動）。
+      # commit 以 App 的 bot 身分署名，和實際推送的身分一致（做法來自 actions/create-github-app-token 的 README）：
+      # App 的 slug 取自上面步驟的輸出，bot 的 user id 用 App token 向 GitHub 查詢，兩者都不寫死，App 更名或重建時不必改 workflow。
+      # 值一律經由 env 傳入，不直接把運算式展開在 run 裡；查不到 user id 時步驟會失敗，不會用錯的身分 commit
+      - name: Commit and push fixes
+        env:
+          # App 的 slug（名稱），用來組出 bot 的帳號名稱 <slug>[bot]
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          # App token，給 gh 查詢 bot 的 user id 用
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          bot_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git add -A -- .
+          git diff --cached --quiet || git commit -m "style(infra): 自動修正程式碼格式 (gofmt)"
+          git push
