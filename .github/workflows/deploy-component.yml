@@ -1136,17 +1136,54 @@ jobs:
       # 內容不同就讓步驟失敗、不建立 tag 與 Release：正式環境暫時是這次的內容，main 最新 commit 的 run 接著會部署並建立 tag。
       # 放在 Create release 的前一步：Generate release notes 可能要好幾分鐘，放在它之後，剩下的時間窗只有建立 tag 與 Release 的時間
       # （這段時間合併的 commit，它的 run 會略過並以 warning 列出檔案，要再 bump 版號，見 infra/README.md）。
-      # 錯誤訊息和 build、deploy 的比對步驟不同（這時 stack 已經更新），所以不要求和它們逐字相同。
-      # 這個 job 在 macOS runner 執行，系統的 bash 是 3.2 版，只用 3.2 也有的語法（陣列與 +=、here-string；不使用 mapfile 與關聯陣列）
+      # 先比對版號再比對內容：main 改用了不同的版號時（例如部署期間合併了下一版的 bump），這次部署的內容已經在正式環境，
+      # 照常建立這個版號的 tag 與 Release；這時若讓步驟失敗，這個版號就永遠沒有 tag，較新的版號由它自己的 run 部署。
+      # 錯誤訊息和 build、deploy 的比對步驟不同（這時 stack 已經更新），所以不要求和它們逐字相同；
+      # 只有「同一個版號、內容已被取代」的失敗不要重跑，其他失敗（取不到 main、讀不到版號、比對失敗）排除原因後可以重跑。
+      # 這個 job 在 macOS runner 執行，系統的 bash 是 3.2 版，只用 3.2 也有的語法（陣列與 +=、here-string、[[ =~ ]]；不使用 mapfile 與關聯陣列）
       - name: Verify deployed content still matches main before release
         env:
           # 部署內容：每行一個 git pathspec，由 build job 的驗證輸入步驟算出，deploy job 轉交
           DEPLOY_CONTENT_PATHS: ${{ needs.deploy.outputs.deploy_content_paths }}
+          # 這次部署的版號，來自 deploy job（原樣轉交 build job 的輸出）
+          VERSION: ${{ needs.deploy.outputs.version }}
+          # 版號檔的路徑與讀取方式，來自呼叫端傳入的輸入（build 已驗證過格式）
+          VERSION_FILE: ${{ inputs.version_file }}
+          VERSION_FORMAT: ${{ inputs.version_format }}
         run: |
           set -euo pipefail
 
-          # 重新取得 main，才看得到部署期間才合併的 commit；這個 job 的 checkout 保留了憑證，取不到時步驟失敗，不會放行
-          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          # 從標準輸入讀出版號。這份 read_version 與 build job 的版號步驟、略過時輸出 warning 的步驟、
+          # deploy job 的 Verify version is still declared on main 逐字相同（看守測試確認四份一致），用 sed 讀，macOS 內建的 sed 也支援這個寫法
+          read_version() {
+            case "$VERSION_FORMAT" in
+              pyproject)
+                # 版號必須以雙引號書寫（version = "X.Y.Z"），單引號或寫在 [project] 以外的區段都讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n '/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}'
+                ;;
+              plain-text)
+                sed -n 1p
+                ;;
+            esac
+          }
+
+          # 重新取得 main，才看得到部署期間才合併的 commit；這個 job 的 checkout 保留了憑證。
+          # 取不到時步驟失敗、不建立 tag，不會放行；這種失敗可以重跑，重跑時會重新取得 main 再判斷
+          if ! git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'; then
+            echo "::error::無法取得 main 的最新內容，所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
+            exit 1
+          fi
+
+          # 讀出 main 目前宣告的版號；讀取指令失敗（例如版號檔不在 main 上）或讀到的不是三段版號，都當成無法比對
+          MAIN_VERSION=""
+          if ! MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version) || ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::讀不到 origin/main 的 ${VERSION_FILE} 宣告的版號（讀到「${MAIN_VERSION}」），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
+            exit 1
+          fi
+          if [ "$MAIN_VERSION" != "$VERSION" ]; then
+            echo "main 目前宣告的版號是 ${MAIN_VERSION}，不是這次部署的 ${VERSION}：main 已改用新的版號，這次部署的 ${VERSION} 照常建立 tag 與 Release，${MAIN_VERSION} 由它自己的 CD run 部署"
+            exit 0
+          fi
 
           # 部署內容：每行一個 git pathspec，空白行略過
           PATHSPECS=()
@@ -1174,7 +1211,7 @@ jobs:
               exit 1
               ;;
             *)
-              echo "::error::無法比對部署內容和 main 目前的內容（git diff 的結束碼是 ${DIFF_STATUS}），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容"
+              echo "::error::無法比對部署內容和 main 目前的內容（git diff 的結束碼是 ${DIFF_STATUS}），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
               exit 1
               ;;
           esac

@@ -14,8 +14,10 @@ import (
 //     所以這裡每一種行為都對兩個步驟各跑一次；
 //   - build job 的 Warn if deployed content changed since the release tag：版號已發布而略過時，tag 建在比這次 commit 舊的 commit 上而且部署內容不同，才輸出 warning；
 //     tag 已經建在比這次 commit 新的 commit 上時只輸出一般文字，兩個 commit 分岔時輸出「無法比對」的 warning，一律以 0 結束；
-//   - release job 的 Verify deployed content still matches main before release：stack 更新之後、建立 tag 之前，再比對一次部署內容與 origin/main，
-//     不同就失敗 (不建立 tag 與 Release)，沒有部署內容的路徑或比對失敗也失敗；這份腳本的錯誤訊息和上面兩個比對步驟不同 (stack 已經更新)，所以不要求逐字相同。
+//   - release job 的 Verify deployed content still matches main before release：stack 更新之後、建立 tag 之前，重新取得 origin/main 再判斷：
+//     取不到 origin/main 或讀不到它宣告的版號就失敗 (可重跑)；main 宣告的版號和這次部署的版號不同，代表 main 已改用新的版號，照常放行 (一行一般文字，以 0 結束，不比對內容)；
+//     版號相同才比對部署內容，不同就失敗 (不建立 tag 與 Release，不要重跑)，沒有部署內容的路徑或比對失敗也失敗；
+//     這份腳本的錯誤訊息和上面兩個比對步驟不同 (stack 已經更新)，所以不要求逐字相同。
 //
 // 為什麼要執行：同資料夾的看守測試讀的是腳本的「文字」，看不出比對的結果實際怎麼走。
 // 比對結果被忽略 (例如 || true)、沒有自己重新取得 origin/main、比對了錯的 commit、pathspec 的排除沒有生效，文字檢查都看不出來，
@@ -23,8 +25,8 @@ import (
 //
 // 做法 (沿用 skip_steps_behavior_test.go 的工具：newRepoFixture、commit、tag、cloneAt、run、requireOutputLines，不重複造輪子)：
 //   - 依步驟名稱從 reusable workflow 取出三個步驟，在臨時 repo 的 clone (只有 origin/* 遠端分支與 tag，沒有本機分支，HEAD 是 detached) 裡執行；
-//   - 步驟 env 的鍵必須和 workflow 步驟宣告的剛好相同 (見 repoFixture.run)：三個比對步驟 (build、deploy、release) 只有 DEPLOY_CONTENT_PATHS (部署內容，多行，每行一個 git pathspec)，
-//     略過時的提醒步驟多一個 TAG (已經發布的 tag)；
+//   - 步驟 env 的鍵必須和 workflow 步驟宣告的剛好相同 (見 repoFixture.run)：build 與 deploy 的比對步驟只有 DEPLOY_CONTENT_PATHS (部署內容，多行，每行一個 git pathspec)，
+//     略過時的提醒步驟多一個 TAG (已經發布的 tag)，release 的比對步驟多三個版號相關的 VERSION (這次部署的版號)、VERSION_FILE 與 VERSION_FORMAT (版號檔的路徑與讀取方式)；
 //   - 部署內容取自 design 的表格 (三條線各自的 *DeployContentPaths)，臨時 repo 的檔案也依各條發版線真實的路徑建立，
 //     所以 :(exclude) 排除、* 萬用字元與資料夾的 pathspec 都是照真實設定比對。
 //
@@ -39,6 +41,12 @@ const (
 	contentPathsEnvName = "DEPLOY_CONTENT_PATHS"
 	// contentTagEnvName 是略過時的提醒步驟的環境變數：已經發布的 tag 名稱 (版號步驟的輸出)。
 	contentTagEnvName = "TAG"
+	// contentVersionEnvName 是 release 比對步驟的環境變數：這次部署的版號 (deploy job 的輸出 version)。
+	contentVersionEnvName = "VERSION"
+	// contentVersionFileEnvName 是 release 比對步驟的環境變數：版號檔的路徑 (呼叫端傳入的輸入 version_file)。
+	contentVersionFileEnvName = "VERSION_FILE"
+	// contentVersionFormatEnvName 是 release 比對步驟的環境變數：版號檔的讀取方式 (呼叫端傳入的輸入 version_format)。
+	contentVersionFormatEnvName = "VERSION_FORMAT"
 	// contentErrorCommand 是 error 命令的名稱：內容不同時比對步驟輸出的 ::error::，GitHub 會顯示成錯誤。
 	contentErrorCommand = "error"
 	// contentChangedContent 是「改過」的檔案內容：臨時 repo 的檔案原本都是 version 1，這個內容和它不同。
@@ -61,6 +69,8 @@ type contentLine struct {
 	deployContent []string
 	// versionFile 是版號檔的路徑，newRepo 與 bump 會依版號寫出它。
 	versionFile string
+	// versionFormat 是版號檔的讀取方式 (呼叫端傳入的 version_format)，release 比對步驟以它決定怎麼讀 origin/main 的版號檔。
+	versionFormat string
 	// renderVersion 把版號寫成版號檔的完整內容。
 	renderVersion func(version string) string
 	// files 是 newRepo 建立的檔案 (路徑 -> 內容)：部署內容裡的檔案，加上幾個部署內容之外、容易被誤算進去的檔案 (測試、文件、測試環境的參數檔)。
@@ -92,6 +102,7 @@ var (
 		name:          "backend",
 		deployContent: backendDeployContentPaths,
 		versionFile:   "apps/backend/pyproject.toml",
+		versionFormat: "pyproject",
 		renderVersion: renderPyprojectVersion,
 		files: contentFiles(
 			"infra/photo-resources.yaml",
@@ -111,6 +122,7 @@ var (
 		name:          "backend_go",
 		deployContent: backendGoDeployContentPaths,
 		versionFile:   "apps/backend-go/VERSION",
+		versionFormat: backendGoVersionFormat,
 		renderVersion: renderPlainVersion,
 		files: contentFiles(
 			"infra/ai-parser.yaml",
@@ -131,6 +143,7 @@ var (
 		name:          "platform",
 		deployContent: platformDeployContentPaths,
 		versionFile:   platformVersionFile,
+		versionFormat: platformVersionFormat,
 		renderVersion: renderPlainVersion,
 		files: contentFiles(
 			platformPhotoStorageTemplate,
@@ -166,6 +179,16 @@ func contentPathsEnv(paths []string) map[string]string {
 func contentWarnEnv(tag string, paths []string) map[string]string {
 	env := contentPathsEnv(paths)
 	env[contentTagEnvName] = tag
+	return env
+}
+
+// contentReleaseEnv 回傳 release 比對步驟的 env：DEPLOY_CONTENT_PATHS，加上這次部署的版號 (VERSION，也就是被檢查的 commit 宣告的版號)，
+// 與這條發版線的版號檔路徑 (VERSION_FILE) 和讀取方式 (VERSION_FORMAT)，鍵和 workflow 步驟宣告的剛好相同。
+func contentReleaseEnv(line contentLine, version string, paths []string) map[string]string {
+	env := contentPathsEnv(paths)
+	env[contentVersionEnvName] = version
+	env[contentVersionFileEnvName] = line.versionFile
+	env[contentVersionFormatEnvName] = line.versionFormat
 	return env
 }
 
@@ -842,6 +865,26 @@ func TestContentWarnReportsUndeterminableWhenTagDiverges(t *testing.T) {
 	requireContains(t, result.Stdout[0], "warning 的內容", "無法比對")
 }
 
+// spectra-scenario: delivery-pipelines / Warn when a released version's deployed content changed
+// spectra-scenario: delivery-pipelines / Warn when a released version's deployed content changed / A fix merged after the last check before the release tag
+// TestContentWarnListsFixMergedAfterLastCheckBeforeReleaseTag 實際執行 Warn if deployed content changed since the release tag 步驟，涵蓋 Example A fix merged after the last check before the release tag：
+// A 把 Go 版號改成 1.0.7，A 的 release 在最後一次取得 main 時還沒有 B，所以 backend-go-v1.0.7 建在 A；B 之後才合併，維持 1.0.7 並改了 apps/backend-go/article.go。
+// B 的 run 看到 tag 就略過 (clone 的 HEAD 是 B，tag 所在的 A 是 B 的祖先，tag 比較舊)：結束碼 0、剛好一行 ::warning:: 寫出 backend-go-v1.0.7，再列出 apps/backend-go/article.go，
+// 維運者看得到這個還沒部署的修正，再 bump 一次版號即可部署。
+func TestContentWarnListsFixMergedAfterLastCheckBeforeReleaseTag(t *testing.T) {
+	tools := requireScriptTools(t)
+	step := loadContentWarnStep(t)
+
+	const tag = "backend-go-v1.0.7"
+	f, _ := contentBackendGo.newRepo(t, tools, "1.0.6")
+	a := contentBackendGo.bump(f, "1.0.7")
+	f.tag(tag, a)
+	b := f.commit("B: change the Go source under the same version, merged after the last check before the tag", map[string]string{contentGoArticleFile: contentChangedContent})
+	f.cloneAt(b)
+
+	requireWarnsAbout(t, f.run(step, contentWarnEnv(tag, contentBackendGo.deployContent)), tag, []string{contentGoArticleFile})
+}
+
 // contentReleaseLine 是 release 比對步驟的一條發版線案例的共同欄位：發版線與 A 之前已發布的版號、A 宣告的版號。
 type contentReleaseLine struct {
 	// name 是子測試名稱。
@@ -850,7 +893,7 @@ type contentReleaseLine struct {
 	line contentLine
 	// previous 是 A 之前已發布的版號。
 	previous string
-	// bumped 是 A 宣告的版號，B 維持同一個版號。
+	// bumped 是 A 宣告的版號，也是 release 比對步驟的 VERSION (這次部署的版號)；沒有特別說明時，B 維持同一個版號。
 	bumped string
 }
 
@@ -862,8 +905,9 @@ var contentReleaseLines = []contentReleaseLine{
 }
 
 // TestContentReleaseVerifyPassesWhenContentMatchesMain 實際執行 release job 的 Verify deployed content still matches main before release 步驟：
-// A 是 main 最新的 commit (部署內容和 origin/main 相同)，三條發版線都以結束碼 0 結束，標準輸出剛好一行一般文字，沒有任何 workflow 命令；接著 release job 才建立 tag 與 Release。
-// 這一項沒有單獨的 spec 情境，是 design 的 Behavior (相同：輸出一行一般文字，以 0 結束)。
+// A 是 main 最新的 commit (版號和部署內容都和 origin/main 相同)，三條發版線都以結束碼 0 結束，標準輸出剛好一行一般文字，沒有任何 workflow 命令；接著 release job 才建立 tag 與 Release。
+// 步驟的 env 帶這次部署的版號 (VERSION，也就是 A 宣告的版號) 與這條發版線的版號檔路徑與讀取方式 (見 contentReleaseEnv)。
+// 這一項沒有單獨的 spec 情境，是 design 的 Behavior (版號相同而且內容相同：輸出一行一般文字，以 0 結束)。
 func TestContentReleaseVerifyPassesWhenContentMatchesMain(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentReleaseVerifyStep(t)
@@ -874,7 +918,7 @@ func TestContentReleaseVerifyPassesWhenContentMatchesMain(t *testing.T) {
 			a := c.line.bump(f, c.bumped)
 			f.cloneAt(a)
 
-			result := f.run(step, contentPathsEnv(c.line.deployContent))
+			result := f.run(step, contentReleaseEnv(c.line, c.bumped, c.line.deployContent))
 			requireExitCode(t, result, 0)
 			requireOnePlainLine(t, result)
 		})
@@ -930,22 +974,73 @@ func TestContentReleaseVerifyFailsWhenMainChangedDuringDeployment(t *testing.T) 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			line := c.release.line
+			env := contentReleaseEnv(line, c.release.bumped, line.deployContent)
 			f, _ := line.newRepo(t, tools, c.release.previous)
 			a := line.bump(f, c.release.bumped)
 			b := f.commit("B: change the deployed content under the same version", c.changed)
 			f.cloneAt(a)
 
-			// A 的 release job：main 上已經有 B，部署內容不同，步驟失敗，不能繼續建立 tag
-			requireContentMismatch(t, f.run(step, contentPathsEnv(line.deployContent)), c.want)
+			// A 的 release job：main 上已經有 B (版號相同)，部署內容不同，步驟失敗，不能繼續建立 tag
+			requireContentMismatch(t, f.run(step, env), c.want)
 			if tags := f.git(f.clone, "tag", "--list"); tags != "" {
 				t.Errorf("比對步驟不能建立任何 tag，實際有 %q", tags)
 			}
 
 			// B 的 release job：B 就是 main 最新的 commit，部署內容相同，步驟通過
 			f.git(f.clone, "checkout", "--quiet", "--detach", b)
-			result := f.run(step, contentPathsEnv(line.deployContent))
+			result := f.run(step, env)
 			requireExitCode(t, result, 0)
 			requireOnePlainLine(t, result)
+		})
+	}
+}
+
+// spectra-scenario: delivery-pipelines / Release the deployed version when main moved to a newer version
+// spectra-scenario: delivery-pipelines / Release the deployed version when main moved to a newer version / A Go version bump merged during the stack update
+// TestContentReleaseVerifyPassesWhenMainMovedToNewerVersion 實際執行 release job 的 Verify deployed content still matches main before release 步驟，涵蓋 Example A Go version bump merged during the stack update：
+// A 把 Go 版號改成 1.0.7 並完成部署，之後、release job 取得 main 之前，main 上才合併了 B：B 把版號改成 1.0.8，同時改了 apps/backend-go/article.go；
+// clone 是在 B 合併之前建立的 (HEAD 是 A，clone 裡的 origin/main 還是 A)，所以步驟必須自己重新取得 origin/main 才看得到 B。
+// main 宣告的版號 (1.0.8) 和這次部署的版號 (VERSION=1.0.7) 不同：這次部署的內容已經在正式環境，較新的版號由 B 自己的 run 部署，
+// 所以步驟照常放行：結束碼 0、沒有任何 workflow 命令 (不是 ::error::)、標準輸出剛好一行一般文字，寫出 main 宣告的版號 1.0.8，而且不比對部署內容 (B 改了部署內容，仍然放行)，
+// 接著 release job 才在 A 上建立 backend-go-v1.0.7 的 tag 與 Release；步驟自己不建立任何 tag。另外兩個案例確認 Python 與平台兩條發版線也照樣放行。
+func TestContentReleaseVerifyPassesWhenMainMovedToNewerVersion(t *testing.T) {
+	tools := requireScriptTools(t)
+	step := loadContentReleaseVerifyStep(t)
+
+	// cases 是 main 改用較新版號的幾種情況
+	cases := []struct {
+		// name 是子測試名稱。
+		name string
+		// release 是這個案例使用的發版線與版號 (bumped 是 A 的版號，也就是這次部署的版號)。
+		release contentReleaseLine
+		// next 是 B 宣告的較新版號，步驟必須把它寫出來。
+		next string
+		// changed 是 B 同時改的部署內容裡的一個檔案 (部署內容不同也不影響結果)。
+		changed string
+	}{
+		{"go_version_bump_during_stack_update", contentReleaseLines[1], "1.0.8", contentGoArticleFile},
+		{"backend_version_bump", contentReleaseLines[0], "2.1.9", contentBackendSourceFile},
+		{"platform_version_bump", contentReleaseLines[2], "1.0.2", platformAPIGatewayParameterFile},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			line := c.release.line
+			f, _ := line.newRepo(t, tools, c.release.previous)
+			a := line.bump(f, c.release.bumped)
+			f.cloneAt(a)
+			// B 在 clone 建立之後才合併進 main：同時改版號與部署內容
+			f.commit("B: bump the version and change the deployed content", map[string]string{
+				line.versionFile: line.renderVersion(c.next),
+				c.changed:        contentChangedContent,
+			})
+
+			result := f.run(step, contentReleaseEnv(line, c.release.bumped, line.deployContent))
+			requireExitCode(t, result, 0)
+			requireOnePlainLine(t, result)
+			requireContains(t, result.Stdout[0], "說明 main 已改用較新版號的那一行", c.next)
+			if tags := f.git(f.clone, "tag", "--list"); tags != "" {
+				t.Errorf("比對步驟不能建立任何 tag (tag 由後面的 Create release 建立)，實際有 %q", tags)
+			}
 		})
 	}
 }
@@ -953,24 +1048,25 @@ func TestContentReleaseVerifyFailsWhenMainChangedDuringDeployment(t *testing.T) 
 // spectra-scenario: delivery-pipelines / Do not create the release when main changed during the deployment
 // TestContentReleaseVerifyFetchesMainItself 確認 release job 的比對步驟自己重新取得 origin/main，不依賴前面的步驟取得的結果：
 // release job 的 Verify commit is on main 步驟早就取得過 origin/main，之後 Generate release notes 要數分鐘，這段時間 main 可能已經前進。
-// 臨時 repo 的 clone 是在 B 合併進 main 之前建立的 (比對通過，部署內容相同)，之後 B (同一個版號、不同的部署內容) 才合併進 main，clone 裡的 origin/main 還是舊的；
+// 臨時 repo 的 clone 是在 B 合併進 main 之前建立的 (比對通過，版號與部署內容都相同)，之後 B (同一個版號、不同的部署內容) 才合併進 main，clone 裡的 origin/main 還是舊的；
 // 同一個步驟再跑一次必須失敗：結束碼 1、剛好一行 ::error::，列出 B 改的檔案。沒有重新 fetch 的腳本會拿舊的 origin/main 比對，結果仍然是通過，這個測試會失敗。
 func TestContentReleaseVerifyFetchesMainItself(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentReleaseVerifyStep(t)
 
+	env := contentReleaseEnv(contentBackendGo, "1.0.7", contentBackendGo.deployContent)
 	f, _ := contentBackendGo.newRepo(t, tools, "1.0.6")
 	a := contentBackendGo.bump(f, "1.0.7")
 	f.cloneAt(a)
 
-	// 比對通過的時間點：main 就是 A，部署內容相同
-	before := f.run(step, contentPathsEnv(contentBackendGo.deployContent))
+	// 比對通過的時間點：main 就是 A，版號與部署內容都相同
+	before := f.run(step, env)
 	requireExitCode(t, before, 0)
 	requireOnePlainLine(t, before)
 
 	// 之後 B 合併進 main：clone 還沒有取得它
 	f.commit("B: fix the Go source under the same version", map[string]string{contentGoArticleFile: contentChangedContent})
-	after := f.run(step, contentPathsEnv(contentBackendGo.deployContent))
+	after := f.run(step, env)
 	requireContentMismatch(t, after, []string{contentGoArticleFile})
 }
 
@@ -978,7 +1074,7 @@ func TestContentReleaseVerifyFetchesMainItself(t *testing.T) {
 // 才會繼續建立 tag 與 Release：只改測試、文件或測試環境參數檔，正式環境的內容沒有落後。
 // 第一個案例是 A bump apps/backend-go/VERSION 到 1.0.7，B 維持 1.0.7，只改 apps/backend-go/article_test.go；
 // 另外兩個案例確認 Python (測試與說明文件) 與平台 (測試環境的參數檔) 的部署內容之外的檔案也不算。
-// 這一項沒有單獨的 spec 情境，是 design 的 Behavior (只改部署內容之外的檔案時比對相同)。
+// 這一項沒有單獨的 spec 情境，是 design 的 Behavior (版號相同，只改部署內容之外的檔案時比對相同)。
 func TestContentReleaseVerifyIgnoresFilesOutsideDeployedContent(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentReleaseVerifyStep(t)
@@ -1022,28 +1118,84 @@ func TestContentReleaseVerifyIgnoresFilesOutsideDeployedContent(t *testing.T) {
 			f.commit("B: change only files outside the deployed content", c.changed)
 			f.cloneAt(a)
 
-			result := f.run(step, contentPathsEnv(line.deployContent))
+			result := f.run(step, contentReleaseEnv(line, c.release.bumped, line.deployContent))
 			requireExitCode(t, result, 0)
 			requireOnePlainLine(t, result)
 		})
 	}
 }
 
+// TestContentReleaseVerifyFailsWhenMainVersionIsUnreadable 確認 origin/main 的版號檔讀不到三段版號時，release job 的比對步驟失敗 (這一項沒有對應的 spec 情境，是 design 的 Behavior)：
+// 讀不到版號就不知道 main 是不是改用了新的版號，不能放行也不能比對內容；結束碼 1，標準輸出剛好一行 ::error::，不列檔案 (這個失敗可以排除原因後重跑)。
+// 臨時 repo 的 clone 是在 B 合併之前建立的，步驟必須自己重新取得 origin/main 才看得到 B 把版號檔改壞；VERSION 是 A 宣告的版號。四個案例：
+//   - Go 的 VERSION 第一行改成 not-a-version；
+//   - Python 的 pyproject.toml 把 version 改成單引號 (版號必須以雙引號書寫，單引號讀不到)；
+//   - 平台的 VERSION 寫成 v1.0.2 (多了 v，不是 X.Y.Z 三段)；
+//   - Go 的 VERSION 被 main 刪掉 (git 讀不到這個檔案)。
+func TestContentReleaseVerifyFailsWhenMainVersionIsUnreadable(t *testing.T) {
+	tools := requireScriptTools(t)
+	step := loadContentReleaseVerifyStep(t)
+
+	// cases 是 main 上版號檔讀不到版號的幾種情況
+	cases := []struct {
+		// name 是子測試名稱。
+		name string
+		// release 是這個案例使用的發版線與版號 (bumped 是 A 的版號，也就是這次部署的版號)。
+		release contentReleaseLine
+		// content 是 B 把版號檔改成的內容；deleted 是 true 時不使用。
+		content string
+		// deleted 表示 B 把版號檔刪掉，而不是改內容。
+		deleted bool
+	}{
+		{name: "go_not_a_version", release: contentReleaseLines[1], content: "not-a-version\n"},
+		{name: "backend_single_quoted_version", release: contentReleaseLines[0], content: "[project]\nname = \"backend\"\nversion = '2.1.9'\n"},
+		{name: "platform_v_prefix", release: contentReleaseLines[2], content: "v1.0.2\n"},
+		{name: "go_version_file_deleted", release: contentReleaseLines[1], deleted: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			line := c.release.line
+			f, _ := line.newRepo(t, tools, c.release.previous)
+			a := line.bump(f, c.release.bumped)
+			f.cloneAt(a)
+			// B 在 clone 建立之後才合併進 main：把版號檔改壞或刪掉
+			if c.deleted {
+				f.commit("B: delete the version file", nil, line.versionFile)
+			} else {
+				f.commit("B: break the version file", map[string]string{line.versionFile: c.content})
+			}
+
+			result := f.run(step, contentReleaseEnv(line, c.release.bumped, line.deployContent))
+			requireExitCode(t, result, 1)
+			requireOutputLines(t, result, contentErrorCommand)
+		})
+	}
+}
+
 // TestContentReleaseVerifyFailsWhenComparisonFails 確認 release job 的比對步驟在無法比對時也失敗，不會放行去建立 tag (這一項沒有對應的 spec 情境，是 design 的 Behavior)：
+//   - 取得 origin/main 失敗：clone 的 origin 指向不存在的位置，步驟必須以結束碼 1 結束，標準輸出剛好一行 ::error::，不能拿 clone 裡舊的 origin/main 比對之後放行；
 //   - 比對指令失敗 (結束碼不是 0 或 1)：部署內容裡有 git 不認得的 pathspec 寫法 (:(bogus)…，git 結束碼 128)，步驟必須以結束碼 1 結束，標準輸出剛好一行 ::error::，不列檔案；
-//   - 沒有部署內容的路徑 (DEPLOY_CONTENT_PATHS 是空字串)：不能拿「沒有路徑」去比對 (沒有 pathspec 的比對會變成整棵樹，結果沒有意義)，同樣以結束碼 1 結束，剛好一行 ::error::；
-//   - 取得 origin/main 失敗：clone 的 origin 指向不存在的位置，步驟必須以非 0 結束碼結束，不能拿 clone 裡舊的 origin/main 比對之後放行。
+//   - 沒有部署內容的路徑 (DEPLOY_CONTENT_PATHS 是空字串)：不能拿「沒有路徑」去比對 (沒有 pathspec 的比對會變成整棵樹，結果沒有意義)，同樣以結束碼 1 結束，剛好一行 ::error::。
 //
 // 每一種情況都確認標準錯誤沒有任何以 :: 開頭的行 (GitHub 對標準錯誤的每一行也會解析 workflow 命令，例如 set -x 印出的指令)。
 func TestContentReleaseVerifyFailsWhenComparisonFails(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentReleaseVerifyStep(t)
 
+	t.Run("fetch_fails", func(t *testing.T) {
+		f, a := contentBackendGo.newRepo(t, tools, "1.0.7")
+		f.cloneAt(a)
+		f.git(f.clone, "remote", "set-url", "origin", filepath.Join(f.root, "no-such-origin"))
+
+		result := f.run(step, contentReleaseEnv(contentBackendGo, "1.0.7", contentBackendGo.deployContent))
+		requireExitCode(t, result, 1)
+		requireOutputLines(t, result, contentErrorCommand)
+	})
 	t.Run("invalid_pathspec", func(t *testing.T) {
 		f, a := contentBackendGo.newRepo(t, tools, "1.0.7")
 		f.cloneAt(a)
 
-		result := f.run(step, contentPathsEnv([]string{":(bogus)apps/backend-go"}))
+		result := f.run(step, contentReleaseEnv(contentBackendGo, "1.0.7", []string{":(bogus)apps/backend-go"}))
 		requireExitCode(t, result, 1)
 		requireOutputLines(t, result, contentErrorCommand)
 	})
@@ -1051,19 +1203,8 @@ func TestContentReleaseVerifyFailsWhenComparisonFails(t *testing.T) {
 		f, a := contentBackendGo.newRepo(t, tools, "1.0.7")
 		f.cloneAt(a)
 
-		result := f.run(step, contentPathsEnv(nil))
+		result := f.run(step, contentReleaseEnv(contentBackendGo, "1.0.7", nil))
 		requireExitCode(t, result, 1)
 		requireOutputLines(t, result, contentErrorCommand)
-	})
-	t.Run("fetch_fails", func(t *testing.T) {
-		f, a := contentBackendGo.newRepo(t, tools, "1.0.7")
-		f.cloneAt(a)
-		f.git(f.clone, "remote", "set-url", "origin", filepath.Join(f.root, "no-such-origin"))
-
-		result := f.run(step, contentPathsEnv(contentBackendGo.deployContent))
-		if result.ExitCode == 0 {
-			t.Fatalf("取得 origin/main 失敗時步驟必須失敗 (結束碼不是 0)，實際卻以結束碼 0 結束：%v", result)
-		}
-		requireNoCommandLinesOnStderr(t, result)
 	})
 }

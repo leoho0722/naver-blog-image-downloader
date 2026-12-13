@@ -2,7 +2,7 @@
 
 ### Requirement: Release workflows deploy only the latest content of a version
 
-The deployment workflow shared by Backend CD, Backend Go CD, and Platform CD SHALL compare the deployed content of the verified commit, not only its version. The deployed content of a release line SHALL consist of the template and the production parameter file of every stack the line updates and, for a release line that builds an image, the image sources the line declares: for Backend CD `apps/backend/Dockerfile`, `apps/backend/.dockerignore`, `apps/backend/pyproject.toml`, `apps/backend/uv.lock`, and `apps/backend/src`; for Backend Go CD everything under `apps/backend-go` except files ending in `_test.go`, the `testdata` directory, and files ending in `.md`. When the version of the verified commit has no release tag and equals the version declared on the latest `main`, the build SHALL fail before building or pushing an image when the deployed content of the verified commit differs from that of the latest `main`, and the deployment SHALL check again before obtaining AWS credentials and SHALL fail without pushing an image or updating a stack when it differs; a failed run SHALL create no tag or Release, and its error SHALL list the differing files and tell the operator that the CD run of the latest `main` commit deploys that version. After the stacks are updated and before the release tag is created, the release SHALL compare the deployed content with that of the latest `main` once more and, when it differs or cannot be compared, SHALL fail without creating the release tag or Release; when it differs, its error SHALL state that production already runs the content of the verified commit and that the CD run of the latest `main` commit deploys that version and creates the release tag, and SHALL list the differing files. When the version of the verified commit already has a release tag, the run SHALL still skip and succeed. It SHALL report one warning that names the release tag, states that the listed files differ from the released content and need another version bump to be deployed, and lists those files, when the commit the release tag points to is an ancestor of the verified commit and the deployed content of the two commits differs. It SHALL NOT report that warning when the deployed content is the same, or when the verified commit is an ancestor of the commit the release tag points to; in the latter case it SHALL state that the release tag already contains the content of the verified commit. A release line that declares image sources outside its build context, declares image sources without building an image, or builds an image without declaring image sources SHALL fail before building.
+The deployment workflow shared by Backend CD, Backend Go CD, and Platform CD SHALL compare the deployed content of the verified commit, not only its version. The deployed content of a release line SHALL consist of the template and the production parameter file of every stack the line updates and, for a release line that builds an image, the image sources the line declares: for Backend CD `apps/backend/Dockerfile`, `apps/backend/.dockerignore`, `apps/backend/pyproject.toml`, `apps/backend/uv.lock`, and `apps/backend/src`; for Backend Go CD everything under `apps/backend-go` except files ending in `_test.go`, the `testdata` directory, and files ending in `.md`. When the version of the verified commit has no release tag and equals the version declared on the latest `main`, the build SHALL fail before building or pushing an image when the deployed content of the verified commit differs from that of the latest `main`, and the deployment SHALL check again before obtaining AWS credentials and SHALL fail without pushing an image or updating a stack when it differs; a failed run SHALL create no tag or Release, and its error SHALL list the differing files and tell the operator that the CD run of the latest `main` commit deploys that version. After the stacks are updated and before the release tag is created, the release SHALL fetch the latest `main` once more. When that `main` declares a different version, the release SHALL create the release tag and Release of the deployed version. When it declares the same version, the release SHALL compare the deployed content with that of that `main` and, when it differs, SHALL fail without creating the release tag or Release; its error SHALL state that production already runs the content of the verified commit and that the CD run of the latest `main` commit deploys that version and creates the release tag, and SHALL list the differing files. When `main` cannot be fetched, its version cannot be read, or the content cannot be compared, the release SHALL fail without creating the release tag or Release, and its error SHALL tell the operator to re-run the release after fixing the cause. A commit with the same version and different deployed content that reaches `main` after that last fetch is not part of the comparison; its CD run skips and reports the warning described below. When the version of the verified commit already has a release tag, the run SHALL still skip and succeed. It SHALL report one warning that names the release tag, states that the listed files differ from the released content and need another version bump to be deployed, and lists those files, when the commit the release tag points to is an ancestor of the verified commit and the deployed content of the two commits differs. It SHALL NOT report that warning when the deployed content is the same, or when the verified commit is an ancestor of the commit the release tag points to; in the latter case it SHALL state that the release tag already contains the content of the verified commit. A release line that declares image sources outside its build context, declares image sources without building an image, or builds an image without declaring image sources SHALL fail before building.
 
 #### Scenario: Do not deploy content that main has replaced under the same version
 
@@ -31,7 +31,7 @@ The deployment workflow shared by Backend CD, Backend Go CD, and Platform CD SHA
 #### Scenario: Do not create the release when main changed during the deployment
 
 - **GIVEN** the deployment of commit A passed both content checks and updated the stacks, and its version has no release tag
-- **WHEN** commit B with the same version and different deployed content reaches `main` before the release of A creates the release tag
+- **WHEN** the `main` that the release of A fetches before creating the release tag contains commit B with the same version and different deployed content
 - **THEN** the release of A fails without creating the release tag or Release, its error lists the files B changed, and the run for B deploys and creates the release tag on B
 
 ##### Example: A Go fix merged during the stack update
@@ -39,6 +39,18 @@ The deployment workflow shared by Backend CD, Backend Go CD, and Platform CD SHA
 - **GIVEN** commit A bumps `apps/backend-go/VERSION` to `1.0.7`, the deployment of A updated `prod-ai-parser`, and commit B keeps `1.0.7` and changes `apps/backend-go/article.go`
 - **WHEN** the release of A runs after commit B is on `main`
 - **THEN** it fails, creates no `backend-go-v1.0.7` tag or Release, and its error lists `apps/backend-go/article.go`
+
+#### Scenario: Release the deployed version when main moved to a newer version
+
+- **GIVEN** the deployment of commit A updated the stacks for a version without a release tag
+- **WHEN** the `main` that the release of A fetches contains commit B that declares a different version
+- **THEN** the release of A creates the release tag and Release of its version on A
+
+##### Example: A Go version bump merged during the stack update
+
+- **GIVEN** commit A bumps `apps/backend-go/VERSION` to `1.0.7`, the deployment of A updated `prod-ai-parser`, and commit B bumps `apps/backend-go/VERSION` to `1.0.8` and changes `apps/backend-go/article.go`
+- **WHEN** the release of A runs after commit B is on `main`
+- **THEN** it creates `backend-go-v1.0.7` on commit A, and the run for B deploys `1.0.8`
 
 #### Scenario: Deploy when only content outside the deployed content changed
 
@@ -63,6 +75,12 @@ The deployment workflow shared by Backend CD, Backend Go CD, and Platform CD SHA
 - **GIVEN** the tag `backend-v2.1.7` points to commit A and commit B keeps `2.1.7` and changes `infra/photo-resources.yaml` and `apps/backend/src/app.py`
 - **WHEN** Backend CD runs for commit B
 - **THEN** the run succeeds, builds no image, and reports a warning that names `backend-v2.1.7` and lists `infra/photo-resources.yaml` and `apps/backend/src/app.py`
+
+##### Example: A fix merged after the last check before the release tag
+
+- **GIVEN** the release of commit A for `1.0.7` fetched `main` before commit B was merged, commit B keeps `1.0.7` and changes `apps/backend-go/article.go`, and `backend-go-v1.0.7` was created on A
+- **WHEN** Backend Go CD runs for commit B
+- **THEN** the run succeeds, builds no image, and reports a warning that names `backend-go-v1.0.7` and lists `apps/backend-go/article.go`
 
 #### Scenario: Stay quiet when only content outside the deployed content changed after a release
 

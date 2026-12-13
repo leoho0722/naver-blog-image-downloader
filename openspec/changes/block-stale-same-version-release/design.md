@@ -135,12 +135,15 @@ build job 的 checkout 是完整歷史（`fetch-depth: 0`），tag 已由版號�
 
 release job 在 `Generate release notes` 之後、`Create release` 之前新增步驟 `Verify deployed content still matches main before release`：
 
-1. 重新取得 `origin/main`（寫法同 build 與 deploy 的比對步驟）。
-2. 以 `git diff --quiet origin/main HEAD -- <部署內容>` 比對，部署內容取自 deploy job 的新輸出 `deploy_content_paths`（deploy job 轉交 build job 的輸出，`release` 仍只 `needs: deploy`）。
-3. 結果：
+1. 重新取得 `origin/main`（寫法同 build 與 deploy 的比對步驟）。取不到時輸出 `::error::`，說明排除原因後在這個 run 頁面選「Re-run failed jobs」重新比對，以 1 結束。
+2. 以 `read_version` 讀出 `origin/main` 宣告的版號（和 build、deploy 的三份逐字相同，看守測試確認四份一致）。讀不到或不是三段版號時，輸出同樣可重跑的 `::error::`，以 1 結束。
+3. `main` 宣告的版號和這次部署的版號（`needs.deploy.outputs.version`）不同：輸出一行一般文字，說明 `main` 已改用較新的版號、這次部署的版號照常建立 tag 與 Release，以 0 結束。這次部署的內容已經在正式環境，較新的版號由它自己的 run 部署；這時若讓 release 失敗，這個版號就永遠沒有 tag（PR #131 第二輪 LKAIKit 審查指出）。
+4. 版號相同：以 `git diff --quiet origin/main HEAD -- <部署內容>` 比對，部署內容取自 deploy job 的新輸出 `deploy_content_paths`（deploy job 轉交 build job 的輸出，`release` 仍只 `needs: deploy`）。
    - 相同：輸出一行一般文字，以 0 結束，接著建立 tag 與 Release。
-   - 不同：輸出一行 `::error::`，說明正式環境已經是這次 commit 的內容，但 `main` 上同一個版號已有較新的部署內容，所以不建立 tag 與 Release；`main` 最新 commit 的 CD run 會部署這個版號並建立 tag，若那個 run 被取消或失敗，到 Actions 頁面重跑它；不要重跑這個 run。接著逐行列出不同的檔案，以 1 結束。
-   - 沒有部署內容的路徑，或比對指令失敗：輸出 `::error::` 說明無法比對、不建立 tag 與 Release，以 1 結束。
+   - 不同：輸出一行 `::error::`，說明正式環境已經是這次 commit 的內容，但 `main` 上同一個版號已有較新的部署內容，所以不建立 tag 與 Release；`main` 最新 commit 的 CD run 會部署這個版號並建立 tag，若那個 run 被取消或失敗，到 Actions 頁面重跑它；不要重跑這個 run（重跑同樣會失敗）。接著逐行列出不同的檔案，以 1 結束。
+   - 沒有部署內容的路徑，或比對指令失敗：輸出 `::error::` 說明無法比對、不建立 tag 與 Release、排除原因後可選「Re-run failed jobs」重新比對，以 1 結束。
+
+只有「同一個版號、內容已被取代」的失敗不要重跑；其他失敗（取不到 `main`、讀不到版號、比對指令失敗）重跑時會重新取得 `main` 再判斷，`main` 仍是這次的內容時就會建立 tag。
 
 放在 `Create release` 的前一步：`Generate release notes` 可能要數分鐘，放在它之後才能把殘留的時間窗縮到最短。release job 在 macOS runner 執行，系統的 bash 是 3.2 版，腳本只用 3.2 也有的語法（陣列與 `+=`、here-string，不用 `mapfile` 與關聯陣列），比照同一個 job 的 `Get commits since last release tag`。錯誤訊息和 build、deploy 的比對步驟不同（stack 已經更新），所以這份腳本不要求和它們逐字相同。
 
@@ -169,7 +172,9 @@ A 的 run 失敗時，正式環境短暫是 A 的內容，B 的 run 接著部署
 | build 通過後 `main` 又前進，部署內容變得不同 | deploy job 的新步驟在取得 AWS 憑證前失敗，不推送、不更新 stack、不建立 tag |
 | 版號已有 tag，tag 所在 commit 比這次的 commit 舊，部署內容不同 | 略過（成功），既有 notice 照舊，另外輸出一行 `::warning::` 加上檔案清單 |
 | 版號已有 tag，部署內容和 tag 所在 commit 相同（例如只改測試、文件或合約測試） | 略過（成功），沒有新的 warning |
-| stack 更新後、建立 tag 前 `main` 又前進，部署內容變得不同 | release job 的新步驟失敗，不建立 tag 與 Release；`::error::` 說明正式環境已是這次的內容、由 `main` 最新 commit 的 run 部署，並列出檔案 |
+| stack 更新後、release 最後一次取得的 `main` 有同版號而部署內容不同的 commit | release job 的新步驟失敗，不建立 tag 與 Release；`::error::` 說明正式環境已是這次的內容、由 `main` 最新 commit 的 run 部署、不要重跑，並列出檔案 |
+| stack 更新後、release 最後一次取得的 `main` 宣告了不同的版號 | release job 的新步驟成功，照常建立這次版號的 tag 與 Release |
+| release job 取不到 `main`、讀不到版號或比對失敗 | 新步驟失敗，不建立 tag 與 Release；`::error::` 說明排除原因後可重跑 |
 | 版號已有 tag，tag 建在比這次 commit 新的 commit 上（被檢查的 commit 是它的祖先），部署內容不同 | 略過（成功），沒有新的 warning，只輸出一行一般文字說明 tag 已包含這次的內容 |
 | 版號已有 tag，兩個 commit 分岔或找不到 tag | 略過（成功），輸出「無法比對」的 warning |
 | 版號沒有 tag 且不等於 `main` 的版號 | 照舊在版號步驟失敗，新步驟不執行 |
@@ -194,6 +199,7 @@ A 的 run 失敗時，正式環境短暫是 A 的內容，B 的 run 接著部署
   - 略過時的新步驟沒有 `exit 1` 與 `continue-on-error`。
   - release job 的新步驟緊接在 `Generate release notes` 之後、`Create release` 之前，部署內容取自 `needs.deploy.outputs.deploy_content_paths`；deploy job 的輸出 `deploy_content_paths` 等於 `needs.build.outputs.deploy_content_paths`；`release` 的 `needs` 仍只有 `deploy`。
   - release job 的新步驟不使用 `mapfile`、`readarray`、`declare -A` 與 `local -n`（bash 3.2 沒有）。
+  - release job 的新步驟的 env 是 `DEPLOY_CONTENT_PATHS`、`VERSION`（`needs.deploy.outputs.version`）、`VERSION_FILE` 與 `VERSION_FORMAT`（取自輸入），它的 `read_version` 和另外三份逐字相同。
   - `Validate inputs` 對 `image_source_paths` 的驗證：有映像時缺少、沒有映像時有值、路徑不在 `build_context` 底下、含 `..`、只有排除行，都要失敗。這項以實際執行腳本的方式驗證，比照 `image_inputs_behavior_test.go`。
   - 三條線傳入的 `image_source_paths` 等於上表。
 - **既有測試**：鎖住 `deploy-component.yml` 輸入清單或步驟順序的既有測試，例如 `backend_cd_test.go`、`platform_cd_test.go`，依新的輸入與步驟更新，不放寬其他斷言。

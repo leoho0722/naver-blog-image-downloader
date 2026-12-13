@@ -80,7 +80,7 @@
 
 ## 3. 合併前後的確認
 
-- [ ] 3.1 [after: 4.5] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
+- [ ] 3.1 [after: 5.4] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
   - **驗證**：三組版號與 tag 記在這個任務底下。有任何一條線還沒有 tag 時，先等那條線部署完成再合併。
 - [ ] 3.2 [after: 3.1] 合併後，記錄三條線各自下一次 CD run 新步驟的輸出。
   - **有 bump 的 run**：新步驟說明部署內容和 `main` 相同，部署照常完成。
@@ -129,3 +129,30 @@ PR #131 的 `/code-review high` 指出兩個會讓部署判斷出錯的問題，
 - [x] 4.5 [after: 4.4] 完整檢查：devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./...`、`gofmt -l .`、`go vet ./...`；actionlint 1.7.12 檢查 `.github/workflows/`；在 worktree 根目錄執行 `spectra coverage block-stale-same-version-release --json`，新的兩個情境與兩個範例都有測試。
   - **驗證**：三項結果記在這個任務底下；全部通過才進行 3.1。
   - 執行紀錄（2026-12-13）：devcontainer 的 `infra/contract` 執行 `gofmt -l .` 沒有輸出、`go vet ./...` 通過、`go test -race -count=1 ./...` 6 個套件全部 ok；actionlint 1.7.12 檢查 `.github/workflows/` 結束碼 0。在 worktree 根目錄執行 `spectra coverage block-stale-same-version-release --json`，結果 `annotated: 39, excluded: 1, missing: 0`：新的情境「Do not create the release when main changed during the deployment」「Stay quiet when the release tag is on a newer commit」與範例「A Go fix merged during the stack update」「An older commit skipped after backend-v2.1.8 was created on a newer commit」「A .dockerignore fix merged before the backend release」都有測試；排除的仍是 2.5 記錄的那個平台範例。
+
+## 5. PR #131 第二輪 LKAIKit 審查修正
+
+第二輪 LKAIKit 審查指出：release job 的比對沒有先確認版號，部署後 `main` 改用新版號時，已部署的版號會永遠沒有 tag（🔴）；文件把 release 比對的所有失敗都寫成不要重跑（🟡）；spec 情境的截止點應是「release 最後一次取得的 `main`」（🟡）。依 design 修改後的「release job 建立 tag 前再比對一次」修正。3.1 移到這組之後。
+
+- [x] 5.1 [after: 4.5] 先寫失敗的測試：
+  - **行為測試**（`content_check_behavior_test.go`）：
+    - release 步驟：A bump `apps/backend-go/VERSION` 到 `1.0.7`，B bump 到 `1.0.8` 並改 `apps/backend-go/article.go`，HEAD 是 A、`origin/main` 是 B 時以 0 結束，沒有 `::error::`，有一行一般文字寫出 `1.0.8`（情境「Release the deployed version when main moved to a newer version」與範例「A Go version bump merged during the stack update」）。
+    - release 步驟既有的測試改為也傳入 `VERSION`、`VERSION_FILE`、`VERSION_FORMAT`；版號相同時的結果不變。
+    - release 步驟：`origin/main` 的版號檔讀不到版號時以 1 結束，只有一行 `::error::`。
+    - 略過步驟：tag `backend-go-v1.0.7` 建在 A，B 沿用 `1.0.7` 改 `apps/backend-go/article.go`，HEAD 是 B 時輸出 warning，寫出 `backend-go-v1.0.7` 並列出 `apps/backend-go/article.go`（範例「A fix merged after the last check before the release tag」）。
+  - **靜態看守**：release 步驟的 env 是 `DEPLOY_CONTENT_PATHS`、`VERSION`（`${{ needs.deploy.outputs.version }}`）、`VERSION_FILE`、`VERSION_FORMAT`（`${{ inputs.version_file }}`、`${{ inputs.version_format }}`）；`read_version` 的逐字相同看守納入 release 步驟（變成四份）。
+  - **驗證**：workflow 修改前，devcontainer 的 `go test -race -count=1 ./workflows` 中新測試失敗，這是預期的，失敗的測試記在這個任務底下。
+  - 執行紀錄（2026-12-13，workflow 修改前，devcontainer 的 `infra/contract`）：`gofmt -l .` 沒有輸出，`go vet ./workflows` 通過；`go test -race -count=1 ./workflows` 有 11 個測試失敗，原因都符合預期，其他測試通過：
+    - release 步驟的 7 個行為測試（`TestContentReleaseVerifyPassesWhenContentMatchesMain`、`...FailsWhenMainChangedDuringDeployment`、`...PassesWhenMainMovedToNewerVersion`、`...FetchesMainItself`、`...IgnoresFilesOutsideDeployedContent`、`...FailsWhenMainVersionIsUnreadable`、`...FailsWhenComparisonFails`）：測試傳入的 4 個 env 鍵和 workflow 宣告的（只有 `DEPLOY_CONTENT_PATHS`）不一致。
+    - `TestDeployComponentWorkflowReleaseContentCheckPlacement`（env 不是 4 個鍵）、`TestDeployComponentWorkflowReleaseContentCheckReadsMainVersionOnce`（沒有呼叫 `read_version`）、`TestDeployComponentWorkflowReadVersionIsIdentical` 與 `TestBackendCDDeploySedReadsPyprojectVersion`（release 步驟還沒有第四份 `read_version`）。
+    - 新範例的 `TestContentWarnListsFixMergedAfterLastCheckBeforeReleaseTag` 在修改前就通過：略過步驟在 tag 較舊時本來就輸出 warning，這個測試補上範例的對應。
+- [x] 5.2 [after: 5.1] 修改 release job 的 `Verify deployed content still matches main before release`：取得 `origin/main` 失敗時輸出可重跑的 `::error::`；以 `read_version` 讀 `main` 的版號，不同就輸出一般文字並以 0 結束，相同才比對內容；比對失敗與讀不到版號的 `::error::` 說明排除原因後可選「Re-run failed jobs」。只用 bash 3.2 的語法。
+  - **驗證**：5.1 的測試與既有測試全部通過；本機 macOS 以 `/bin/bash` 執行從 workflow 取出的腳本，版號不同（`1.0.7` 對 `1.0.8`）時結束碼 0，結果記在這個任務底下。
+  - 執行紀錄（2026-12-13）：release 步驟新增 env `VERSION`、`VERSION_FILE`、`VERSION_FORMAT`，放入和 deploy 的 `Verify version is still declared on main` 逐字相同的 `read_version`；`git fetch` 失敗、讀不到版號、比對失敗的 `::error::` 都說明排除原因後可選「Re-run failed jobs」；`main` 的版號不同時輸出一般文字並以 0 結束。devcontainer 的 `infra/contract`：`gofmt -l .` 沒有輸出、`go vet ./...` 通過、`go test -race -count=1 ./...` 6 個套件全部 ok（5.1 的 11 個失敗測試都通過），actionlint 1.7.12 結束碼 0。
+    - 本機 macOS 以 `/bin/bash`（3.2.57）於臨時 git repo 執行從 workflow 取出的腳本（Go 線，`VERSION=1.0.7`）：`main` 相同時結束碼 0；`main` 多了沿用 `1.0.7`、改 `apps/backend-go/article.go` 的 commit 時結束碼 1，`::error::` 後列出 `apps/backend-go/article.go`；`main` 再升到 `1.0.8` 時結束碼 0，輸出「main 目前宣告的版號是 1.0.8，不是這次部署的 1.0.7…照常建立 tag 與 Release」。
+- [x] 5.3 [after: 5.2] 更新 `infra/README.md` 的 Backend CD「失敗時」：release 比對失敗依原因區分（同版號內容被取代：不要重跑，確認 B 的 run；取不到 `main`、讀不到版號或比對失敗：排除原因後選「Re-run failed jobs」）；`main` 改用新版號時 release 照常建立 tag；「更新成功但 `release` 失敗」那項的例外只限內容被取代的失敗。
+  - **驗證**：`grep -n "Verify deployed content still matches main before release" infra/README.md` 列出的段落和 design 的 Behavior 表一致，記在這個任務底下。
+  - 執行紀錄（2026-12-13）：`grep` 列出 2 處。「`deploy` 失敗時」那項改為依錯誤訊息區分：內容不同不要重跑；無法取得 `main`、讀不到版號或無法比對時排除原因後選「Re-run failed jobs」。「部署內容和 `main` 不同時失敗」的 release 那項補上「先比對版號，`main` 宣告了不同的版號時照常建立 tag 與 Release」。兩處和 design 的 Behavior 表（同版號內容不同、`main` 改用不同版號、取不到或讀不到）一致。
+- [x] 5.4 [after: 5.3] 完整檢查：devcontainer 的 `infra/contract` 執行 `gofmt -l .`、`go vet ./...`、`go test -race -count=1 ./...`；actionlint 1.7.12；在 worktree 根目錄執行 `spectra coverage block-stale-same-version-release --json`，新情境與兩個新範例都有測試。
+  - **驗證**：結果記在這個任務底下；全部通過才進行 3.1。
+  - 執行紀錄（2026-12-13）：devcontainer 的 `infra/contract` 執行 `gofmt -l .` 沒有輸出、`go vet ./...` 通過、`go test -race -count=1 ./...` 6 個套件全部 ok；actionlint 1.7.12 結束碼 0。在 worktree 根目錄執行 `spectra coverage block-stale-same-version-release --json`，結果 `annotated: 42, excluded: 1, missing: 0`：新情境「Release the deployed version when main moved to a newer version」與範例「A Go version bump merged during the stack update」「A fix merged after the last check before the release tag」都有測試；排除的仍是 2.5 記錄的平台範例。

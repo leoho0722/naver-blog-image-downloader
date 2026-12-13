@@ -108,6 +108,12 @@ const (
 	backendDeployContentPathsExpression = "${{ needs.build.outputs.deploy_content_paths }}"
 	// backendReleaseContentPathsExpression 是 release job 的步驟取得部署內容的運算式：取自 deploy job 的輸出 (deploy job 再轉交 build job 的輸出，release 仍只依賴 deploy)。
 	backendReleaseContentPathsExpression = "${{ needs.deploy.outputs.deploy_content_paths }}"
+	// backendReleaseVersionExpression 是 release job 的比對步驟取得這次部署的版號的運算式：取自 deploy job 的輸出 version。
+	backendReleaseVersionExpression = "${{ needs.deploy.outputs.version }}"
+	// backendVersionFileExpression 是步驟取得版號檔路徑的運算式：取自呼叫端傳入的輸入 version_file。
+	backendVersionFileExpression = "${{ inputs.version_file }}"
+	// backendVersionFormatExpression 是步驟取得版號檔讀取方式的運算式：取自呼叫端傳入的輸入 version_format。
+	backendVersionFormatExpression = "${{ inputs.version_format }}"
 	// backendTagExpression 是略過時的提醒步驟取得已發布 tag 的運算式：取自版號步驟的輸出。
 	backendTagExpression = "${{ steps.version.outputs.tag }}"
 	// imageSourceExcludePrefix 是 image_source_paths 裡排除一個路徑的前綴 (git pathspec 的排除寫法)。
@@ -1527,7 +1533,7 @@ func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
 		if reads := findCommands(guard.Run, "read_version"); len(reads) != 2 {
 			t.Errorf("build job 的版號步驟必須呼叫 read_version 兩次 (這次 commit 與 main 各一次)，實際有 %d 次", len(reads))
 		}
-		// 不執行語言環境：pyproject 只以 sed 讀 [project] 區段的 version，樣式和 deploy job 的相同 (三份 read_version 統一用 sed)，
+		// 不執行語言環境：pyproject 只以 sed 讀 [project] 區段的 version，樣式和 deploy job 的相同 (四份 read_version 統一用 sed)，
 		// 這樣版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗，不會等到 deploy 才發現
 		if pythons := findCommands(guard.Run, "python3"); len(pythons) != 0 {
 			t.Errorf("build job 的版號步驟不能執行語言環境 (python3)：版號改以 sed 讀取，和 deploy job 相同，實際有 %q", pythons)
@@ -1593,7 +1599,7 @@ func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
 	})
 }
 
-// deploySedScriptPattern 把三份 read_version 讀 pyproject 版號的 sed 指令稿拆成三段：範圍的起點樣式、範圍的終點樣式，以及範圍內的替換樣式。
+// deploySedScriptPattern 把四份 read_version 讀 pyproject 版號的 sed 指令稿拆成三段：範圍的起點樣式、範圍的終點樣式，以及範圍內的替換樣式。
 // 指令稿的格式是 /起點/,/終點/{s/樣式/\1/p;}，三段樣式都不含 /，所以以 [^/]+ 取出。
 var deploySedScriptPattern = regexp.MustCompile(`^/([^/]+)/,/([^/]+)/\{s/([^/]+)/\\1/p;\}$`)
 
@@ -1611,7 +1617,7 @@ func deploySedToRegexp(basic string) (*regexp.Regexp, error) {
 	return regexp.Compile(strings.NewReplacer(`\(`, `(`, `\)`, `)`).Replace(basic))
 }
 
-// deploySedVersions 模擬三份 read_version 讀 pyproject 版號的 sed 指令稿 (最早是 deploy job 的寫法，現在三份相同)，回傳它會印出的每一行 (也就是每個符合的行取出的版號)。
+// deploySedVersions 模擬四份 read_version 讀 pyproject 版號的 sed 指令稿 (最早是 deploy job 的寫法，現在四份相同)，回傳它會印出的每一行 (也就是每個符合的行取出的版號)。
 // sed 的做法是：從符合起點樣式的行 (這裡是 [project]) 開始，到下一個符合終點樣式的行 (任何以 [ 開頭的行) 為止，
 // 只對範圍內的行做替換；整行符合替換樣式時，印出括號裡的內容 (\1)。終點樣式從起點的下一行才開始比對，終點那一行仍在範圍內。
 // 指令稿的格式不符，或樣式無法轉成 Go 的正規表示式時回傳錯誤。
@@ -1655,18 +1661,18 @@ func deploySedVersions(script, pyproject string) ([]string, error) {
 	return versions, nil
 }
 
-// TestBackendCDDeploySedReadsPyprojectVersion 確認三份 read_version (build 的版號步驟、略過時輸出 warning 的步驟、deploy 的比對步驟) 共用的 sed，
+// TestBackendCDDeploySedReadsPyprojectVersion 確認四份 read_version (build 的版號步驟、略過時輸出 warning 的步驟、deploy 的比對步驟、release 的比對步驟) 共用的 sed，
 // 讀得到 apps/backend/pyproject.toml 的版號。
-// 三份都以 sed 只比對 [project] 區段裡 version = "X.Y.Z" (雙引號) 的那一行，不執行任何語言環境 (deploy job 持有 AWS 憑證，不能執行語言環境)；
-// 版號如果改成單引號，或在 [project] 裡寫成別的格式，三份都讀不到版號：build job 在建置映像之前就會失敗，不會等到 deploy 才失敗，這個測試先在 CI 擋下來。
-// sed 指令稿不是另外抄一份：測試從三個步驟 (versionReaderSteps) 各取出實際的指令稿 (pyprojectSedScript，找 sed 指令中含有 ^\[project\] 的 token)，
-// 要求三份相同 (三份 read_version 逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，這裡再從指令稿確認)，
+// 四份都以 sed 只比對 [project] 區段裡 version = "X.Y.Z" (雙引號) 的那一行，不執行任何語言環境 (deploy job 持有 AWS 憑證，不能執行語言環境)；
+// 版號如果改成單引號，或在 [project] 裡寫成別的格式，四份都讀不到版號：build job 在建置映像之前就會失敗，不會等到 deploy 才失敗，這個測試先在 CI 擋下來。
+// sed 指令稿不是另外抄一份：測試從四個步驟 (versionReaderSteps) 各取出實際的指令稿 (pyprojectSedScript，找 sed 指令中含有 ^\[project\] 的 token)，
+// 要求四份相同 (四份 read_version 逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，這裡再從指令稿確認)，
 // 再把樣式從 sed 的基本正規表示式轉成 Go 的正規表示式 (deploySedToRegexp)，對呼叫端傳入的版號檔逐行模擬 sed 的範圍與替換 (deploySedVersions)。
 // 要求 [project] 範圍內剛好有一行符合 (沒有或多於一行，都讀不到合法的版號)，而且取出的版號是 X.Y.Z 三段版號。
 func TestBackendCDDeploySedReadsPyprojectVersion(t *testing.T) {
 	_, steps := loadBackendCD(t)
 
-	// script 是三份 read_version 共用的 sed 指令稿 (含 ^\[project\] 的那個 token)；三個步驟的指令稿必須相同，以第一份來模擬
+	// script 是四份 read_version 共用的 sed 指令稿 (含 ^\[project\] 的那個 token)；四個步驟的指令稿必須相同，以第一份來模擬
 	script := ""
 	for _, reader := range versionReaderSteps(t, steps) {
 		got := pyprojectSedScript(reader.step.Run)
@@ -1676,7 +1682,7 @@ func TestBackendCDDeploySedReadsPyprojectVersion(t *testing.T) {
 		if script == "" {
 			script = got
 		} else if got != script {
-			t.Errorf("%s的 sed 指令稿 %q 和其他步驟的 %q 不同：三份 read_version 必須以同一個 sed 樣式讀版號", reader.where, got, script)
+			t.Errorf("%s的 sed 指令稿 %q 和其他步驟的 %q 不同：四份 read_version 必須以同一個 sed 樣式讀版號", reader.where, got, script)
 		}
 	}
 
@@ -1698,18 +1704,18 @@ func TestBackendCDDeploySedReadsPyprojectVersion(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	if len(versions) != 1 {
-		t.Fatalf("三份 read_version 共用的 sed 在 %s 的 [project] 區段必須剛好讀到一行版號，實際讀到 %d 行 (%q)：版號必須以雙引號書寫，寫成 version = \"X.Y.Z\"，否則 build 的版號步驟與 deploy 的比對步驟都會讀不到版號而失敗", inputs["version_file"], len(versions), versions)
+		t.Fatalf("四份 read_version 共用的 sed 在 %s 的 [project] 區段必須剛好讀到一行版號，實際讀到 %d 行 (%q)：版號必須以雙引號書寫，寫成 version = \"X.Y.Z\"，否則 build 的版號步驟、deploy 與 release 的比對步驟都會讀不到版號而失敗", inputs["version_file"], len(versions), versions)
 	}
 	if !backendGoVersionPattern.MatchString(versions[0]) {
-		t.Errorf("三份 read_version 共用的 sed 從 %s 讀到的版號必須是 X.Y.Z 三段版號，實際是 %q", inputs["version_file"], versions[0])
+		t.Errorf("四份 read_version 共用的 sed 從 %s 讀到的版號必須是 X.Y.Z 三段版號，實際是 %q", inputs["version_file"], versions[0])
 	}
 }
 
-// TestDeploySedVersions 確認模擬三份 read_version 的 sed (deploySedVersions) 本身的行為，
+// TestDeploySedVersions 確認模擬四份 read_version 的 sed (deploySedVersions) 本身的行為，
 // 讓上面檢查實際 pyproject 的測試有依據：雙引號的版號讀得到 (等號兩邊的空白不拘)，單引號、沒有版號、
 // 只出現在 [project] 以外區段的版號都讀不到；指令稿格式不符與樣式含有沒有跳脫的括號時回傳錯誤。
 func TestDeploySedVersions(t *testing.T) {
-	// script 是和三份 read_version 相同的 sed 指令稿
+	// script 是和四份 read_version 相同的 sed 指令稿
 	script := `/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}`
 	cases := []struct {
 		// name 是案例名稱
@@ -1757,22 +1763,23 @@ type versionReaderStep struct {
 	step stepView
 }
 
-// versionReaderSteps 回傳 reusable workflow 裡各自定義一份 read_version 的三個步驟，順序固定：
+// versionReaderSteps 回傳 reusable workflow 裡各自定義一份 read_version 的四個步驟，順序固定：
 // build job 的版號步驟 (Extract version and check release tag)、build job 略過時輸出 warning 的步驟 (Warn if main's version is unreleased)、
-// deploy job 的比對步驟 (Verify version is still declared on main)。
-// GitHub Actions 的步驟之間不能共用 shell 函式，所以三個步驟各留一份，三份必須逐字相同 (見 TestDeployComponentWorkflowReadVersionIsIdentical)。
+// deploy job 的比對步驟 (Verify version is still declared on main)、release job 建立 tag 前的比對步驟 (Verify deployed content still matches main before release)。
+// GitHub Actions 的步驟之間不能共用 shell 函式，所以四個步驟各留一份，四份必須逐字相同 (見 TestDeployComponentWorkflowReadVersionIsIdentical)。
 func versionReaderSteps(t *testing.T, steps map[string][]stepView) []versionReaderStep {
 	t.Helper()
 	return []versionReaderStep{
 		{"build job 的版號步驟", mustStepByID(t, steps["build"], "build", "version")},
 		{"build job 的 " + backendWarnStepName + " 步驟", mustStepByName(t, steps["build"], "build", backendWarnStepName)},
 		{"deploy job 的比對步驟", mainVersionGuard(t, "deploy", steps["deploy"])},
+		{"release job 的 " + backendVerifyContentBeforeReleaseStepName + " 步驟", mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)},
 	}
 }
 
 // readVersionDefinition 取出 run 裡 read_version 函式定義的全文：從 read_version() { 那一行到下一個單獨一行的 } (含這兩行，行與行之間以換行接起來)。
 // run 是 YAML 區塊文字，縮排已被去掉，函式定義寫在最外層，所以標頭與結尾都在最左邊；標頭與結尾行尾的空白不影響判斷，
-// 函式裡面的內容則原樣回傳 (包含裡面的註解)，讓三份定義可以逐字比較。
+// 函式裡面的內容則原樣回傳 (包含裡面的註解)，讓四份定義可以逐字比較。
 // 找不到定義，或定義沒有結尾時第二個回傳值是 false。
 func readVersionDefinition(run string) (string, bool) {
 	lines := strings.Split(run, "\n")
@@ -1837,7 +1844,7 @@ func failingCommandsOutsideIf(run string) []string {
 }
 
 // TestReadVersionDefinition 確認取出 read_version 函式定義的 readVersionDefinition 本身的行為，
-// 讓逐字比對三份定義的測試有依據：取出從標頭到結尾的全文 (含裡面的內容與註解)，找不到標頭或結尾時回報找不到。
+// 讓逐字比對四份定義的測試有依據：取出從標頭到結尾的全文 (含裡面的內容與註解)，找不到標頭或結尾時回報找不到。
 func TestReadVersionDefinition(t *testing.T) {
 	if got, ok := readVersionDefinition("a\nread_version() {\n  # 註解\n  sed -n 1p\n}\nb"); !ok || got != "read_version() {\n  # 註解\n  sed -n 1p\n}" {
 		t.Errorf("必須取出從 read_version() { 到結尾 } 的全文，實際是 %q (找到：%v)", got, ok)
@@ -1882,13 +1889,14 @@ func TestFailingCommandsOutsideIf(t *testing.T) {
 	}
 }
 
-// TestDeployComponentWorkflowReadVersionIsIdentical 確認三份 read_version 逐字相同：
-// build 的版號步驟 (Extract version and check release tag)、略過時輸出 warning 的步驟、deploy 的比對步驟 (Verify version is still declared on main) 各定義一份。
+// TestDeployComponentWorkflowReadVersionIsIdentical 確認四份 read_version 逐字相同：
+// build 的版號步驟 (Extract version and check release tag)、略過時輸出 warning 的步驟、deploy 的比對步驟 (Verify version is still declared on main)、
+// release 建立 tag 前的比對步驟 (Verify deployed content still matches main before release) 各定義一份。
 // GitHub Actions 的步驟之間不能共用 shell 函式 (抽成腳本檔或本機 action 會從被部署的 commit 讀程式；放進環境變數再 eval，
-// actionlint、shellcheck 與這裡的測試都看不到函式內容)，所以保留三份，由這個測試綁住：
+// actionlint、shellcheck 與這裡的測試都看不到函式內容)，所以保留四份，由這個測試綁住：
 // 從 read_version() { 到結尾的 }，連裡面的註解都逐字相同；
-// 三份都不執行語言環境 (沒有 python3 或 tomllib)，只以 sed 讀版號，所以版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗；
-// 三個步驟的 VERSION_FORMAT 都取自呼叫端的輸入 (函式依它決定怎麼讀)。
+// 四份都不執行語言環境 (沒有 python3 或 tomllib)，只以 sed 讀版號，所以版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗；
+// 四個步驟的 VERSION_FORMAT 都取自呼叫端的輸入 (函式依它決定怎麼讀)。
 // sed 的樣式讀不讀得到實際的 pyproject 版號，由 TestBackendCDDeploySedReadsPyprojectVersion 檢查。
 func TestDeployComponentWorkflowReadVersionIsIdentical(t *testing.T) {
 	_, steps := loadBackendCD(t)
@@ -1905,12 +1913,12 @@ func TestDeployComponentWorkflowReadVersionIsIdentical(t *testing.T) {
 			continue
 		}
 		if strings.Contains(definition, "python3") || strings.Contains(definition, "tomllib") {
-			t.Errorf("%s的 read_version 不能執行語言環境 (python3、tomllib)：三份都只以 sed 讀版號，實際的定義是 %q", reader.where, definition)
+			t.Errorf("%s的 read_version 不能執行語言環境 (python3、tomllib)：四份都只以 sed 讀版號，實際的定義是 %q", reader.where, definition)
 		}
 		if !haveWant {
 			want, haveWant = definition, true
 		} else if definition != want {
-			t.Errorf("%s的 read_version 和其他步驟的不同：三份必須逐字相同 (連註解也一樣)\n實際：\n%s\n其他步驟：\n%s", reader.where, definition, want)
+			t.Errorf("%s的 read_version 和其他步驟的不同：四份必須逐字相同 (連註解也一樣)\n實際：\n%s\n其他步驟：\n%s", reader.where, definition, want)
 		}
 	}
 }
@@ -3052,7 +3060,7 @@ func TestDeployComponentWorkflowContentChecksPlacement(t *testing.T) {
 
 // TestDeployComponentWorkflowContentChecksAreIdentical 確認 build job 的 Verify deployed content matches main 與 deploy job 的 Verify deployed content still matches main 兩份 run 腳本逐字相同
 // (連註解也一樣)：GitHub Actions 的步驟之間不能共用 shell 函式，所以各留一份，由這個測試綁住，兩份不會悄悄分岔
-// (和三份 read_version 的做法相同，見 TestDeployComponentWorkflowReadVersionIsIdentical)。
+// (和四份 read_version 的做法相同，見 TestDeployComponentWorkflowReadVersionIsIdentical)。
 func TestDeployComponentWorkflowContentChecksAreIdentical(t *testing.T) {
 	_, steps := loadBackendCD(t)
 	build := mustStepByName(t, steps["build"], "build", backendVerifyContentStepName)
@@ -3149,7 +3157,10 @@ func TestDeployComponentWorkflowContentWarningNeverFails(t *testing.T) {
 // TestDeployComponentWorkflowReleaseContentCheckPlacement 確認 release job 的比對步驟 Verify deployed content still matches main before release 的位置、環境變數與資料來源：
 //   - 緊接在 Generate release notes 之後、Create release 之前 (產生 Release Notes 可能要數分鐘，放在它之後才能把建立 tag 前的時間窗縮到最短；
 //     Create release 仍是 release job 的最後一個步驟，由 TestBackendCDReleasesOnlyAfterDeploy 檢查)；
-//   - 是 run 步驟，沒有 if (deploy 略過時整個 release job 就不執行)，沒有 continue-on-error，env 只有 DEPLOY_CONTENT_PATHS，取自 deploy job 的輸出 (needs.deploy.outputs.deploy_content_paths)；
+//   - 是 run 步驟，沒有 if (deploy 略過時整個 release job 就不執行)，沒有 continue-on-error，env 剛好四個：
+//     DEPLOY_CONTENT_PATHS 取自 deploy job 的輸出 (needs.deploy.outputs.deploy_content_paths)，
+//     VERSION 是這次部署的版號 (needs.deploy.outputs.version)，VERSION_FILE 與 VERSION_FORMAT 是呼叫端傳入的版號檔路徑與讀取方式 (inputs.version_file、inputs.version_format)，
+//     步驟靠後三個讀出 origin/main 宣告的版號，和這次部署的版號比對；
 //   - deploy job 的輸出 deploy_content_paths 是 needs.build.outputs.deploy_content_paths (轉交 build job 的輸出)，release 的 needs 仍只有 deploy。
 //
 // env 的鍵與運算式固定下來，行為測試 (content_check_behavior_test.go) 給步驟的環境變數才和 workflow 宣告的剛好相同。
@@ -3166,7 +3177,12 @@ func TestDeployComponentWorkflowReleaseContentCheckPlacement(t *testing.T) {
 	if create.Index != check.Index+1 {
 		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後：比對之後不能再有別的步驟拉長時間窗", backendCreateReleaseStepName, create.Index+1, backendVerifyContentBeforeReleaseStepName, check.Index+1)
 	}
-	requireContentCheckStep(t, "release", check, "", map[string]string{contentPathsEnvName: backendReleaseContentPathsExpression})
+	requireContentCheckStep(t, "release", check, "", map[string]string{
+		contentPathsEnvName:         backendReleaseContentPathsExpression,
+		contentVersionEnvName:       backendReleaseVersionExpression,
+		contentVersionFileEnvName:   backendVersionFileExpression,
+		contentVersionFormatEnvName: backendVersionFormatExpression,
+	})
 
 	if got, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", backendContentPathsOutput); got != backendDeployContentPathsExpression {
 		t.Errorf("deploy job 的輸出 %s 必須是 %s (轉交 build job 的輸出，release job 才讀得到)，實際是 %q", backendContentPathsOutput, backendDeployContentPathsExpression, got)
@@ -3199,5 +3215,18 @@ func TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax(t *testing.T
 		if commandIndex(check.Run, syntax.words...) >= 0 {
 			t.Errorf("%s 在 macOS runner 執行，內建的 bash 是 3.2 版，不能使用 %s", backendVerifyContentBeforeReleaseStepName, syntax.shown)
 		}
+	}
+}
+
+// spectra-scenario: delivery-pipelines / Release the deployed version when main moved to a newer version
+// TestDeployComponentWorkflowReleaseContentCheckReadsMainVersionOnce 確認 release job 的比對步驟 Verify deployed content still matches main before release 以 read_version 讀 origin/main 宣告的版號，而且剛好呼叫一次 (比照 deploy job 的比對步驟)：
+// 這次部署的版號直接取自 env 的 VERSION (deploy job 的輸出)，不需要再讀自己的版號檔，所以和 build job 的版號步驟 (呼叫兩次) 不同；
+// 呼叫的 read_version 是步驟自己定義的那一份，四份定義逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，sed 的樣式讀不讀得到實際的版號由 TestBackendCDDeploySedReadsPyprojectVersion 檢查。
+func TestDeployComponentWorkflowReleaseContentCheckReadsMainVersionOnce(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	check := mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)
+
+	if reads := findCommands(check.Run, "read_version"); len(reads) != 1 {
+		t.Errorf("%s 必須剛好呼叫一次 read_version 讀出 main 的版號，實際有 %d 次", backendVerifyContentBeforeReleaseStepName, len(reads))
 	}
 }
