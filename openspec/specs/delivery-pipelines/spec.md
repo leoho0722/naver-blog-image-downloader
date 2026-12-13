@@ -44,7 +44,7 @@ tests:
 ---
 ### Requirement: Backend CD deploys production through CloudFormation
 
-When Backend CI succeeds for a push to `main` and the backend version has no release tag, the Backend CD workflow SHALL check out the commit that Backend CI verified, build the Python image, push it to the production ECR repository with a tag that contains the version and the commit, and update the production photo resources stack with the pushed image digest, passing the stack's parameter file from that commit. The Backend CD workflow SHALL NOT update the production photo storage stack or the production API Gateway stack. When the backend version already has a release tag, the workflow SHALL succeed without building or pushing an image, updating a stack, or creating a tag or Release, and SHALL report in notices that the version is already released and, for each of the backend code directory, the photo resources template, and its production parameter file, whether that path changed since the release tag. When the backend version of the verified commit has no release tag and differs from the version declared on the latest `main`, both the build and the deployment SHALL fail without pushing an image or updating a stack. An existing image tag SHALL be reused only when it was built from the same commit. Runs of the Backend CD workflow SHALL be serialized as whole runs. The function memory, timeout, and environment variables and the execution role's policies SHALL come from the templates and SHALL NOT be changed by workflow commands. The workflow SHALL create the release tag on the deployed commit only after the stack update succeeds. Backend CI SHALL be triggered by the same path filters for pushes to `main` as for pull requests. Changes to the photo resources template or its parameter files SHALL trigger Backend CI, which SHALL lint that template and run its contract checks before deployment; any change under `infra/` or `.github/workflows/` SHALL trigger an infrastructure check that lints every template and workflow and is not connected to any deployment; changes to the AI parser template, the API Gateway template, the photo storage template, or the parameter files of the API Gateway and photo storage stacks SHALL NOT trigger Backend CI.
+When Backend CI succeeds for a push to `main` and the backend version has no release tag, the Backend CD workflow SHALL check out the commit that Backend CI verified, build the Python image, push it to the production ECR repository with a tag that contains the version and the commit, and update the production photo resources stack with the pushed image digest, passing the stack's parameter file from that commit. The Backend CD workflow SHALL NOT update the production photo storage stack or the production API Gateway stack. When the backend version already has a release tag, the workflow SHALL succeed without building or pushing an image, updating a stack, or creating a tag or Release, and SHALL report in notices that the version is already released and, for each of the backend code directory, the photo resources template, and its production parameter file, whether that path changed since the release tag, and SHALL report a warning when the deployed content of the verified commit differs from that of the commit the release tag points to, as defined by the requirement "Release workflows deploy only the latest content of a version". When the backend version of the verified commit has no release tag and differs from the version declared on the latest `main`, both the build and the deployment SHALL fail without pushing an image or updating a stack. When that version has no release tag and equals the version declared on the latest `main` but the deployed content of the verified commit differs from that of the latest `main`, the build or the deployment SHALL fail as defined by the requirement "Release workflows deploy only the latest content of a version". An existing image tag SHALL be reused only when it was built from the same commit. Runs of the Backend CD workflow SHALL be serialized as whole runs. The function memory, timeout, and environment variables and the execution role's policies SHALL come from the templates and SHALL NOT be changed by workflow commands. The workflow SHALL create the release tag on the deployed commit only after the stack update succeeds. Backend CI SHALL be triggered by the same path filters for pushes to `main` as for pull requests. Changes to the photo resources template or its parameter files SHALL trigger Backend CI, which SHALL lint that template and run its contract checks before deployment; any change under `infra/` or `.github/workflows/` SHALL trigger an infrastructure check that lints every template and workflow and is not connected to any deployment; changes to the AI parser template, the API Gateway template, the photo storage template, or the parameter files of the API Gateway and photo storage stacks SHALL NOT trigger Backend CI.
 
 #### Scenario: Release a new backend version
 
@@ -84,28 +84,32 @@ When Backend CI succeeds for a push to `main` and the backend version has no rel
 
 - **GIVEN** the backend version already has a `backend-v` tag
 - **WHEN** a commit that changes the photo resources template without bumping the backend version is pushed to `main` and passes Backend CI
-- **THEN** Backend CD succeeds, pushes no image, updates no stack, creates no tag or Release, and its notices say which of the three deployed paths changed since the release tag
+- **THEN** Backend CD succeeds, pushes no image, updates no stack, creates no tag or Release, and its notices say which of the three deployed paths changed since the release tag, and it reports a warning that the deployed content changed since the release tag
 
 ##### Example: Template changed after backend-v2.0.2
 
 - **GIVEN** `apps/backend/pyproject.toml` declares `2.0.2`, the tag `backend-v2.0.2` exists, and one commit after that tag changed `infra/photo-resources.yaml`
 - **WHEN** that commit passes Backend CI on `main`
-- **THEN** Backend CD succeeds without building an image, a notice says `backend-v2.0.2` is already released, and the per-path notices mark `infra/photo-resources.yaml` as changed in 1 commit and `apps/backend` and `infra/params/prod-photo-resources.json` as unchanged
+- **THEN** Backend CD succeeds without building an image, a notice says `backend-v2.0.2` is already released, and the per-path notices mark `infra/photo-resources.yaml` as changed in 1 commit and `apps/backend` and `infra/params/prod-photo-resources.json` as unchanged, and a warning names `backend-v2.0.2` and lists `infra/photo-resources.yaml`
 
 #### Scenario: Merge a contract-only change without a version bump
 
 - **GIVEN** the backend version already has a `backend-v` tag
 - **WHEN** a commit that changes only the shared template contract checks under `infra/contract/shared/` is pushed to `main`
-- **THEN** Backend CI runs on that push, and Backend CD succeeds without pushing an image, updating a stack, or creating a tag
+- **THEN** Backend CI runs on that push, and Backend CD succeeds without pushing an image, updating a stack, or creating a tag, and reports no warning that the deployed content changed
 
 
 <!-- @trace
-source: move-photo-bucket-to-storage-stack
-updated: 2026-12-09
+source: block-stale-same-version-release
+updated: 2026-12-13
 code:
+  - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-go-cd.yml
+  - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
   - .github/workflows/platform-cd.yml
   - .github/workflows/platform-ci.yml
+  - CLAUDE.md
   - apps/backend-go/VERSION
   - apps/backend/pyproject.toml
   - apps/backend/uv.lock
@@ -141,6 +145,7 @@ tests:
   - infra/contract/workflows/backend_cd_test.go
   - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
   - infra/contract/workflows/deploy_test_test.go
   - infra/contract/workflows/image_inputs_behavior_test.go
   - infra/contract/workflows/infra_ci_test.go
@@ -152,7 +157,7 @@ tests:
 ---
 ### Requirement: Platform CD deploys the shared infrastructure through CloudFormation
 
-The platform release line SHALL keep its semantic version in `infra/platform/VERSION` and its CloudFormation templates under `infra/platform/`, namely the photo storage template at `infra/platform/photo-storage.yaml` and the API Gateway template at `infra/platform/api-gateway.yaml`, while its parameter files SHALL stay under `infra/params/`. When Platform CI succeeds for a push to `main` and the platform version has no `platform-v<version>` tag, the Platform CD workflow SHALL check out the commit that Platform CI verified and update the production photo storage stack and then the production API Gateway stack through the production deployment role and the production execution role, passing each template and its production parameter file from that commit, without building, loading, or pushing any image, and SHALL NOT update the production photo resources stack or the production AI parser stack. When the production photo storage stack update fails, the workflow SHALL NOT update the production API Gateway stack. The workflow SHALL create the `platform-v<version>` tag and Release on the deployed commit only after both stack updates succeed. When the platform version already has a tag, the workflow SHALL succeed without updating a stack or creating a tag or Release, and SHALL report in notices that the version is already released and, for each of the platform template directory and the production parameter files of the photo storage and API Gateway stacks, whether that path changed since the release tag. When the platform version of the verified commit has no tag and differs from the version declared on the latest `main`, the workflow SHALL fail without updating a stack. Runs of the Platform CD workflow SHALL be serialized as whole runs in a group of their own, so that they neither wait for nor replace Backend CD or Backend Go CD runs. Platform CI SHALL be triggered by the same path filters for pushes to `main` as for pull requests, covering the platform templates and version file, the parameter files of the photo storage and API Gateway stacks in both environments, the platform contract checks, and the contract root package, and SHALL lint the platform templates and run their contract checks before deployment; those checks SHALL confirm that the bucket-name export of the photo storage template is the name that the photo resources and AI parser templates import. Changes to the photo storage template or its parameter files SHALL NOT trigger Backend CI or Backend Go CI. Platform CI SHALL only read the repository and SHALL NOT deploy anything.
+The platform release line SHALL keep its semantic version in `infra/platform/VERSION` and its CloudFormation templates under `infra/platform/`, namely the photo storage template at `infra/platform/photo-storage.yaml` and the API Gateway template at `infra/platform/api-gateway.yaml`, while its parameter files SHALL stay under `infra/params/`. When Platform CI succeeds for a push to `main` and the platform version has no `platform-v<version>` tag, the Platform CD workflow SHALL check out the commit that Platform CI verified and update the production photo storage stack and then the production API Gateway stack through the production deployment role and the production execution role, passing each template and its production parameter file from that commit, without building, loading, or pushing any image, and SHALL NOT update the production photo resources stack or the production AI parser stack. When the production photo storage stack update fails, the workflow SHALL NOT update the production API Gateway stack. The workflow SHALL create the `platform-v<version>` tag and Release on the deployed commit only after both stack updates succeed. When the platform version already has a tag, the workflow SHALL succeed without updating a stack or creating a tag or Release, and SHALL report in notices that the version is already released and, for each of the platform template directory and the production parameter files of the photo storage and API Gateway stacks, whether that path changed since the release tag, and SHALL report a warning when the deployed content of the verified commit differs from that of the commit the release tag points to, as defined by the requirement "Release workflows deploy only the latest content of a version". When the platform version of the verified commit has no tag and differs from the version declared on the latest `main`, the workflow SHALL fail without updating a stack. When that version has no tag and equals the version declared on the latest `main` but the deployed content of the verified commit differs from that of the latest `main`, the workflow SHALL fail without updating a stack as defined by the requirement "Release workflows deploy only the latest content of a version". Runs of the Platform CD workflow SHALL be serialized as whole runs in a group of their own, so that they neither wait for nor replace Backend CD or Backend Go CD runs. Platform CI SHALL be triggered by the same path filters for pushes to `main` as for pull requests, covering the platform templates and version file, the parameter files of the photo storage and API Gateway stacks in both environments, the platform contract checks, and the contract root package, and SHALL lint the platform templates and run their contract checks before deployment; those checks SHALL confirm that the bucket-name export of the photo storage template is the name that the photo resources and AI parser templates import. Changes to the photo storage template or its parameter files SHALL NOT trigger Backend CI or Backend Go CI. Platform CI SHALL only read the repository and SHALL NOT deploy anything.
 
 #### Scenario: Release a platform version
 
@@ -170,7 +175,7 @@ The platform release line SHALL keep its semantic version in `infra/platform/VER
 
 - **GIVEN** the platform version already has a `platform-v` tag and no commit since that tag changed `infra/platform/`
 - **WHEN** a commit that changes only `infra/params/prod-api-gateway.json` is pushed to `main` and passes Platform CI
-- **THEN** Platform CD succeeds, updates no stack, creates no tag or Release, and its notices mark `infra/params/prod-api-gateway.json` as changed and `infra/platform` and `infra/params/prod-photo-storage.json` as unchanged since the release tag
+- **THEN** Platform CD succeeds, updates no stack, creates no tag or Release, and its notices mark `infra/params/prod-api-gateway.json` as changed and `infra/platform` and `infra/params/prod-photo-storage.json` as unchanged since the release tag, and a warning names the release tag and lists `infra/params/prod-api-gateway.json`
 
 #### Scenario: Leave the Python release line untouched by API Gateway changes
 
@@ -195,12 +200,16 @@ The platform release line SHALL keep its semantic version in `infra/platform/VER
 
 
 <!-- @trace
-source: move-photo-bucket-to-storage-stack
-updated: 2026-12-09
+source: block-stale-same-version-release
+updated: 2026-12-13
 code:
+  - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-go-cd.yml
+  - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
   - .github/workflows/platform-cd.yml
   - .github/workflows/platform-ci.yml
+  - CLAUDE.md
   - apps/backend-go/VERSION
   - apps/backend/pyproject.toml
   - apps/backend/uv.lock
@@ -236,6 +245,7 @@ tests:
   - infra/contract/workflows/backend_cd_test.go
   - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
   - infra/contract/workflows/deploy_test_test.go
   - infra/contract/workflows/image_inputs_behavior_test.go
   - infra/contract/workflows/infra_ci_test.go
@@ -263,7 +273,7 @@ When Backend CD, Backend Go CD, or Platform CD skips a run because the version o
 
 #### Scenario: Stay quiet when the version on main is released
 
-- **GIVEN** the version declared on the latest `main` already has its release tag
+- **GIVEN** the version declared on the latest `main` already has its release tag, and the deployed content of the skipped commit equals that of the commit its own release tag points to
 - **WHEN** a run skips because its own version is already released
 - **THEN** the run reports the skip notices and no warning about an undeployed version
 
@@ -273,15 +283,15 @@ When Backend CD, Backend Go CD, or Platform CD skips a run because the version o
 - **WHEN** a run skips because its own version is already released
 - **THEN** the run succeeds and reports a warning that names the version file and states that the release state of the version on `main` cannot be confirmed
 
+
 <!-- @trace
-source: 04-add-platform-release-line
-updated: 2026-12-08
+source: block-stale-same-version-release
+updated: 2026-12-13
 code:
   - .github/workflows/backend-cd.yml
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-backend-component.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
   - .github/workflows/infra-ci.yml
@@ -322,7 +332,6 @@ tests:
   - infra/contract/platform/helpers_test.go
   - infra/contract/platform/public_entry_test.go
   - infra/contract/public_entry_test.go
-  - infra/contract/shared/api_gateway_test.go
   - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
   - infra/contract/shared/public_entry_test.go
@@ -330,6 +339,7 @@ tests:
   - infra/contract/workflows/backend_ci_test.go
   - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
   - infra/contract/workflows/deploy_test_test.go
   - infra/contract/workflows/helpers_test.go
   - infra/contract/workflows/image_build_rules_test.go
@@ -342,4 +352,146 @@ tests:
   - infra/contract/workflows/process_group_other_test.go
   - infra/contract/workflows/process_group_unix_test.go
   - infra/contract/workflows/skip_steps_behavior_test.go
+-->
+
+---
+### Requirement: Release workflows deploy only the latest content of a version
+
+The deployment workflow shared by Backend CD, Backend Go CD, and Platform CD SHALL compare the deployed content of the verified commit, not only its version. The deployed content of a release line SHALL consist of the template and the production parameter file of every stack the line updates and, for a release line that builds an image, the image sources the line declares: for Backend CD `apps/backend/Dockerfile`, `apps/backend/.dockerignore`, `apps/backend/pyproject.toml`, `apps/backend/uv.lock`, and `apps/backend/src`; for Backend Go CD everything under `apps/backend-go` except files ending in `_test.go`, the `testdata` directory, and files ending in `.md`. When the version of the verified commit has no release tag and equals the version declared on the latest `main`, the build SHALL fail before building or pushing an image when the deployed content of the verified commit differs from that of the latest `main`, and the deployment SHALL check again before obtaining AWS credentials and SHALL fail without pushing an image or updating a stack when it differs; a failed run SHALL create no tag or Release, and its error SHALL list the differing files and tell the operator that the CD run of the latest `main` commit deploys that version. After the stacks are updated and before the release tag is created, the release SHALL fetch the latest `main` once more. When that `main` declares a different version and the release runs in the same attempt as the deployment, the release SHALL create the release tag and Release of the deployed version. When only the release is re-run and that `main` declares a different version, the release SHALL compare the deployed content with that of the last later commit on `main` that still declares the deployed version, create the release tag and Release when it is the same, and fail without creating them when it differs, with an error that lists the differing files and tells the operator to confirm which run last updated the stacks for that version. When it declares the same version, the release SHALL compare the deployed content with that of that `main` and, when it differs, SHALL fail without creating the release tag or Release; its error SHALL state that production already runs the content of the verified commit and that the CD run of a later commit on `main` deploys that version and creates the release tag, and SHALL list the differing files. When `main` cannot be fetched, its version cannot be read, or the content cannot be compared, the release SHALL fail without creating the release tag or Release, and its error SHALL tell the operator to re-run the release after fixing the cause. A commit with the same version and different deployed content that reaches `main` after that last fetch is not part of the comparison; its CD run skips and reports the warning described below. When the version of the verified commit already has a release tag, the run SHALL still skip and succeed. It SHALL report one warning that names the release tag, states that the listed files differ from the released content and need another version bump to be deployed, and lists those files, when the commit the release tag points to is an ancestor of the verified commit and the deployed content of the two commits differs. It SHALL NOT report that warning when the deployed content is the same, or when the verified commit is an ancestor of the commit the release tag points to; in the latter case it SHALL state that the release tag already contains the content of the verified commit. A release line that declares image sources outside its build context, declares image sources without building an image, or builds an image without declaring image sources SHALL fail before building.
+
+#### Scenario: Do not deploy content that main has replaced under the same version
+
+- **GIVEN** commit A declares a version without a release tag and commit B, merged to `main` after A, declares the same version and changes the deployed content
+- **WHEN** the CD run for commit A starts after commit B is on `main`
+- **THEN** the run for A fails without building or pushing an image, updating a stack, or creating a tag, its error lists the files B changed, and the run for B deploys and creates the release tag on B
+
+##### Example: A parameter fix merged before the platform release
+
+- **GIVEN** commit A bumps `infra/platform/VERSION` to `1.0.1`, commit B changes `infra/params/prod-api-gateway.json` and keeps `1.0.1`, both are on `main`, and no `platform-v1.0.1` tag exists
+- **WHEN** Platform CD runs for commit A
+- **THEN** it fails, updates no stack, creates no `platform-v1.0.1` tag, and its error lists `infra/params/prod-api-gateway.json`
+
+##### Example: A .dockerignore fix merged before the backend release
+
+- **GIVEN** commit A bumps `apps/backend/pyproject.toml` to `2.1.8`, commit B keeps `2.1.8` and changes only `apps/backend/.dockerignore`, both are on `main`, and no `backend-v2.1.8` tag exists
+- **WHEN** Backend CD runs for commit A
+- **THEN** it fails before building an image, creates no `backend-v2.1.8` tag, and its error lists `apps/backend/.dockerignore`
+
+#### Scenario: Check the content again before deploying
+
+- **GIVEN** the build of commit A found the same deployed content as the latest `main`
+- **WHEN** commit B with the same version and different deployed content reaches `main` before the deployment of A obtains AWS credentials
+- **THEN** the deployment of A fails without pushing an image, updating a stack, or creating a tag
+
+#### Scenario: Do not create the release when main changed during the deployment
+
+- **GIVEN** the deployment of commit A passed both content checks and updated the stacks, and its version has no release tag
+- **WHEN** the `main` that the release of A fetches before creating the release tag contains commit B with the same version and different deployed content
+- **THEN** the release of A fails without creating the release tag or Release, its error lists the files B changed, and the run for B deploys and creates the release tag on B
+
+##### Example: A Go fix merged during the stack update
+
+- **GIVEN** commit A bumps `apps/backend-go/VERSION` to `1.0.7`, the deployment of A updated `prod-ai-parser`, and commit B keeps `1.0.7` and changes `apps/backend-go/article.go`
+- **WHEN** the release of A runs after commit B is on `main`
+- **THEN** it fails, creates no `backend-go-v1.0.7` tag or Release, and its error lists `apps/backend-go/article.go`
+
+#### Scenario: Release the deployed version when main moved to a newer version
+
+- **GIVEN** the deployment of commit A updated the stacks for a version without a release tag
+- **WHEN** the `main` that the release of A, running in the same attempt as the deployment, fetches contains commit B that declares a different version
+- **THEN** the release of A creates the release tag and Release of its version on A
+
+##### Example: A Go version bump merged during the stack update
+
+- **GIVEN** commit A bumps `apps/backend-go/VERSION` to `1.0.7`, the deployment of A updated `prod-ai-parser`, and commit B bumps `apps/backend-go/VERSION` to `1.0.8` and changes `apps/backend-go/article.go`
+- **WHEN** the release of A runs after commit B is on `main`
+- **THEN** it creates `backend-go-v1.0.7` on commit A, and the run for B deploys `1.0.8`
+
+#### Scenario: Do not release a superseded commit when only the release is re-run
+
+- **GIVEN** the deployments of commit A and of the later commit B both updated the stacks for the same version, B changed the deployed content, neither release created the release tag, and commit C then declared a different version on `main`
+- **WHEN** only the release of A is re-run
+- **THEN** the release of A fails without creating the release tag or Release and its error lists the files B changed, while a re-run of only the release of B creates the release tag on B
+
+##### Example: Re-run an older Go release after the version moved on
+
+- **GIVEN** commits A and B declare `apps/backend-go/VERSION` `1.0.7`, B changes `apps/backend-go/article.go`, the deployments of A and B both updated `prod-ai-parser`, no `backend-go-v1.0.7` tag exists, and commit C bumps `apps/backend-go/VERSION` to `1.0.8`
+- **WHEN** only the release of A is re-run
+- **THEN** it fails, creates no `backend-go-v1.0.7` tag, and its error lists `apps/backend-go/article.go`
+
+#### Scenario: Deploy when only content outside the deployed content changed
+
+- **GIVEN** commit A declares a version without a release tag and commit B, merged after A with the same version, changes only files outside the deployed content
+- **WHEN** the CD run for commit A starts after commit B is on `main`
+- **THEN** the run for A deploys and creates the release tag on A
+
+##### Example: A Go test change after the Go version bump
+
+- **GIVEN** commit A bumps `apps/backend-go/VERSION` to `1.0.6` and commit B keeps `1.0.6` and changes only `apps/backend-go/parser_test.go` and `apps/backend-go/README.md`
+- **WHEN** Backend Go CD runs for commit A after commit B is on `main`
+- **THEN** it deploys commit A and creates `backend-go-v1.0.6` on commit A
+
+#### Scenario: Warn when a released version's deployed content changed
+
+- **GIVEN** the release tag of the version points to commit A and commit B, merged after A, keeps that version and changes the deployed content
+- **WHEN** the CD run for commit B skips because the release tag exists
+- **THEN** the run succeeds without building an image, updating a stack, or creating a tag, and reports one warning that names the release tag and lists the files B changed
+
+##### Example: A template fix after backend-v2.1.7
+
+- **GIVEN** the tag `backend-v2.1.7` points to commit A and commit B keeps `2.1.7` and changes `infra/photo-resources.yaml` and `apps/backend/src/app.py`
+- **WHEN** Backend CD runs for commit B
+- **THEN** the run succeeds, builds no image, and reports a warning that names `backend-v2.1.7` and lists `infra/photo-resources.yaml` and `apps/backend/src/app.py`
+
+##### Example: A fix merged after the last check before the release tag
+
+- **GIVEN** the release of commit A for `1.0.7` fetched `main` before commit B was merged, commit B keeps `1.0.7` and changes `apps/backend-go/article.go`, and `backend-go-v1.0.7` was created on A
+- **WHEN** Backend Go CD runs for commit B
+- **THEN** the run succeeds, builds no image, and reports a warning that names `backend-go-v1.0.7` and lists `apps/backend-go/article.go`
+
+#### Scenario: Stay quiet when only content outside the deployed content changed after a release
+
+- **GIVEN** the release tag of the version points to commit A and commit B keeps that version and changes only files outside the deployed content
+- **WHEN** the CD run for commit B skips because the release tag exists
+- **THEN** the run succeeds and reports no warning that the deployed content changed
+
+##### Example: A Python test change after backend-v2.1.7
+
+- **GIVEN** the tag `backend-v2.1.7` points to commit A and commit B keeps `2.1.7` and changes only `apps/backend/tests/test_workers.py`
+- **WHEN** Backend CD runs for commit B
+- **THEN** the run succeeds, builds no image, and reports no warning that the deployed content changed
+
+#### Scenario: Stay quiet when the release tag is on a newer commit
+
+- **GIVEN** commit A and commit B, merged after A, declare the same version, B changes the deployed content, and the release tag of that version points to B
+- **WHEN** the CD run for commit A skips because the release tag exists
+- **THEN** the run succeeds without building an image, updating a stack, or creating a tag, reports no warning that the deployed content changed, and states that the release tag already contains the content of A
+
+##### Example: An older commit skipped after backend-v2.1.8 was created on a newer commit
+
+- **GIVEN** commit A bumps `apps/backend/pyproject.toml` to `2.1.8`, commit B keeps `2.1.8` and changes `apps/backend/src/app.py`, and the tag `backend-v2.1.8` points to commit B
+- **WHEN** Backend CD runs for commit A
+- **THEN** the run succeeds, builds no image, and reports no warning that the deployed content changed
+
+#### Scenario: Reject image sources outside the build context
+
+- **WHEN** a release line that builds an image from `apps/backend` declares `apps/web/src` as an image source
+- **THEN** the build fails before building an image
+
+<!-- @trace
+source: block-stale-same-version-release
+updated: 2026-12-13
+code:
+  - .github/workflows/backend-cd.yml
+  - .github/workflows/backend-go-cd.yml
+  - .github/workflows/deploy-component.yml
+  - .github/workflows/platform-cd.yml
+  - CLAUDE.md
+  - infra/README.md
+tests:
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/platform_cd_test.go
 -->
