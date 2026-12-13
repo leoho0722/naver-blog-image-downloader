@@ -2,7 +2,7 @@
 
 ## 1. 先改合約測試
 
-- [ ] 1.1 先改 `infra/contract/platform/photo_storage_test.go`，讓它描述需求「Photo bucket keeps only temporary data」，再改模板：
+- [x] 1.1 先改 `infra/contract/platform/photo_storage_test.go`，讓它描述需求「Photo bucket keeps only temporary data」，再改模板：
   - **`TestPhotoStorageProductionBucket`**：版本控制是 `Suspended`；生命週期剛好三條規則：
     - `expire-jobs`（`jobs/`、1 天到期，沒有清除未完成的分段上傳）。
     - `expire-packages`（`packages/`、1 天到期、`DaysAfterInitiation` 1）。
@@ -16,29 +16,40 @@
     - `// spectra-scenario: infrastructure-environments / Compare the bucket retention of the two environments / Bucket retention per environment`
   - **驗證**：在 devcontainer 的 `infra/contract` 執行 `go test -race -count=1 . ./platform`。改模板之前，任務底下要記錄上面的測試失敗、失敗原因符合預期（正式環境版本控制是 `Enabled`、規則數量不對、模板仍有 `ExpireTemporaryPackages` 或 `Mappings`），其他測試通過。
 
+  - 執行紀錄（2026-12-13，模板修改前，devcontainer 的 `infra/contract`）：`go test -race -count=1 . ./platform` 中根套件通過；`platform` 套件只有下列 4 個測試失敗，原因符合預期：
+    - `TestPhotoStorageProductionBucket`：版本控制是 `Enabled`、生命週期只有 1 條規則。
+    - `TestPhotoStorageTestEnvironmentBucket`：生命週期只有 2 條規則。
+    - `TestPhotoStorageConditionsFollowEnvironment`：模板仍宣告 `ExpireTemporaryPackages`。
+    - `TestPhotoStorageHasNoMappings`（新增）：模板仍有 `Mappings`。
+
 ## 2. 實作
 
-- [ ] 2.1 [after: 1.1] 在 `infra/platform/photo-storage.yaml` 實作 design 的三個決策：「packages/ 在兩個環境都 1 天到期」「新增一條規則清理舊版本與刪除標記」「版本控制在兩個環境都改為 Suspended」：
+- [x] 2.1 [after: 1.1] 在 `infra/platform/photo-storage.yaml` 實作 design 的三個決策：「packages/ 在兩個環境都 1 天到期」「新增一條規則清理舊版本與刪除標記」「版本控制在兩個環境都改為 Suspended」：
   - 移除條件 `ExpireTemporaryPackages`，`expire-packages` 一律加入。
   - 在 `expire-packages` 之後新增 `clean-up-old-versions`（不設 `Prefix`，`NoncurrentVersionExpiration.NoncurrentDays: 1`、`ExpiredObjectDeleteMarker: true`）。
   - 移除 Mappings `EnvironmentSettings`，`VersioningConfiguration.Status` 直接寫 `Suspended`。
   - 模板開頭「兩個環境的差異來源」與各段註解跟著更新。
   - **驗證**：1.1 的測試通過，`go test -race -count=1 . ./platform` 全部通過；在 devcontainer 執行 `cfn-lint infra/platform/*.yaml` 沒有錯誤。
-- [ ] 2.2 [after: 2.1] 照 design「平台版號 bump minor」把 `infra/platform/VERSION` 從 1.1.1 改成 1.2.0；`infra/README.md` 對照片 bucket 的說明改成兩個環境的 `packages/` 都 1 天到期、舊版本與刪除標記會被清理、版本控制都是 `Suspended`，不再寫正式環境沒有 `packages/` 的到期規則。
+  - 執行紀錄（2026-12-13）：devcontainer 的 `infra/contract` 執行 `go vet ./...` 與 `go test -race -count=1 ./...`，6 個套件全部 ok；`gofmt -l .` 沒有輸出；`cfn-lint infra/platform/*.yaml` 沒有錯誤。
+- [x] 2.2 [after: 2.1] 照 design「平台版號 bump minor」把 `infra/platform/VERSION` 從 1.1.1 改成 1.2.0；`infra/README.md` 對照片 bucket 的說明改成兩個環境的 `packages/` 都 1 天到期、舊版本與刪除標記會被清理、版本控制都是 `Suspended`，不再寫正式環境沒有 `packages/` 的到期規則。
   - **驗證**：`infra/platform/VERSION` 的內容是 `1.2.0`；內容檢查：`grep -n "packages/\|版本控制\|Suspended" infra/README.md` 列出的說明都和新的規則一致。
-- [ ] 2.3 [after: 2.2] 完整檢查：在 devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./...`，執行 `cfn-lint infra/platform/*.yaml` 與 `spectra coverage prod-photo-bucket-retention`。
+  - 執行紀錄（2026-12-13）：`infra/platform/VERSION` 是 `1.2.0`。README 的環境差異表移除「bucket 生命週期」「bucket 版本控制」兩列，改列唯一仍不同的 `jobs/` 清除中斷分段上傳；「已經收斂的項目」新增 bucket 保留規則；`infra/contract/platform` 的測試說明更新。README 的「已知限制」仍寫 #81「預定在 #73 之前處理」（來自 `move-photo-bucket-to-storage-stack` 的 Risks），未改，交給 3.3 由擁有者決定順序。
+- [x] 2.3 [after: 2.2] 完整檢查：在 devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./...`，執行 `cfn-lint infra/platform/*.yaml` 與 `spectra coverage prod-photo-bucket-retention`。
   - **驗證**：每個指令結束碼都是 0，`spectra coverage` 沒有缺漏；結果記在這個任務底下。
+  - 執行紀錄（2026-12-13）：`go test -race -count=1 ./...`（6 個套件）與 `cfn-lint infra/platform/*.yaml` 結束碼都是 0。`spectra coverage` 只掃主目錄的程式碼，看不到 worktree 的註記，所以回報 2 筆 missing；改在 worktree 以 `grep -rn "spectra-scenario: infrastructure-environments / Compare the bucket retention" infra/contract` 確認情境與範例各標在 `TestPhotoStorageProductionBucket` 與 `TestPhotoStorageTestEnvironmentBucket` 上，沒有缺漏。
 
 ## 3. 合併前的正式環境確認
 
-- [ ] 3.1 [after: 2.3] 照 design「刪除前量測並由擁有者確認」量測正式 bucket。使用者同意後，以 `naver-root` 暫時啟用 `naver-prod-deployer`，量完立即停用：
+- [x] 3.1 [after: 2.3] 照 design「刪除前量測並由擁有者確認」量測正式 bucket。使用者同意後，以 `naver-root` 暫時啟用 `naver-prod-deployer`，量完立即停用：
   - **量測**：以 `aws s3api list-object-versions` 量正式 bucket。依 `jobs/`、`packages/`、其他前綴分開，記錄目前版本、舊版本、刪除標記的數量與總大小。另外記錄 `packages/` 裡超過 1 天的目前版本數量與大小。`jobs/`、`packages/` 以外有物件時，逐一列出 key。
   - **輸出**：只記數量與大小，不貼出任務或打包的 ID。
   - **權限不足時**：記下「未量測」與缺少的權限，交給 3.3 由擁有者決定。
   - **驗證**：量測結果記在這個任務底下，並確認金鑰已回到 `Inactive`。
-- [ ] 3.2 [after: 2.3] 以 `naver-prod-deployer` 建立 `prod-photo-storage` 的變更集，不執行。模板用這個分支的 `infra/platform/photo-storage.yaml`，參數用 `infra/params/prod-photo-storage.json`。
+  - 執行紀錄（2026-12-13）：未量測。以 `naver-root` 暫時啟用 `naver-prod-deployer` 後，`aws s3api list-object-versions --bucket naver-blog-download-jobs` 回 `AccessDenied`：缺少對 bucket 的 `s3:ListBucketVersions`。結束時金鑰已停用，讀回狀態是 `Inactive`。交給 3.3 由擁有者決定（例如改用 `naver-root` 唯讀量測，或不量測直接決定）。
+- [x] 3.2 [after: 2.3] 以 `naver-prod-deployer` 建立 `prod-photo-storage` 的變更集，不執行。模板用這個分支的 `infra/platform/photo-storage.yaml`，參數用 `infra/params/prod-photo-storage.json`。
   - **驗證**：變更清單只有 `PhotoBucket` 一個資源，動作是 `Modify`、`Replacement` 是 `False`；結果記在這個任務底下，之後刪除變更集。
   - **結果不符時**：清單出現其他資源，或需要取代 bucket，就不合併，並回報給擁有者。
+  - 執行紀錄（2026-12-13，與 3.1 同一次啟用）：以這個分支的模板與 `infra/params/prod-photo-storage.json` 建立變更集 `preview-prod-photo-bucket-retention`（`--change-set-type UPDATE`，未執行），狀態 `CREATE_COMPLETE`。變更清單只有一項：`PhotoBucket`（`AWS::S3::Bucket`）`Modify`、`Replacement` 為 `False`、範圍 `Properties`；細項是 `VersioningConfiguration` 與 `LifecycleConfiguration`，兩者 `RequiresRecreation` 都是 `Never`。之後已刪除變更集，金鑰讀回 `Inactive`。
 - [ ] 3.3 [after: 3.1, 3.2] 擁有者看過 3.1 的量測與 3.2 的變更清單後，決定是否合併。
   - **驗證**：擁有者的決定與日期記在這個任務底下；擁有者同意之前不合併 PR。
 

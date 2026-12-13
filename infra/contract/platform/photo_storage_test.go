@@ -32,6 +32,8 @@ const (
 	webOriginParameter = "WebOrigin"
 	// prodBucketName 是正式儲存桶的名稱 (依 prod-inventory.md)。
 	prodBucketName = "naver-blog-download-jobs"
+	// removedPackagesCondition 是已移除的條件名稱：它原本讓 packages/ 的到期規則只在測試環境成立，現在兩個環境都有這條規則。
+	removedPackagesCondition = "ExpireTemporaryPackages"
 )
 
 // photoStorageStacks 是 photo-storage 在兩個環境的 stack 名稱，多數檢查要對兩個環境各跑一次。
@@ -94,6 +96,22 @@ func requireLifecycleRule(t *testing.T, what string, rule any, wantID, wantPrefi
 	if abortDays != "" {
 		requireString(t, what+" 的 DaysAfterInitiation", mustDig(t, what, fields, "AbortIncompleteMultipartUpload", "DaysAfterInitiation"), abortDays)
 	}
+}
+
+// requireCleanUpOldVersionsRule 確認第三條生命週期規則 clean-up-old-versions (清理舊版本與刪除標記)：
+// 欄位剛好是 Id、Status、NoncurrentVersionExpiration 與 ExpiredObjectDeleteMarker，
+// 物件變成舊版本 1 天後永久刪除 (NoncurrentDays 為 1)，只剩刪除標記的物件把刪除標記也清掉 (ExpiredObjectDeleteMarker 為 true)。
+// 沒有 Prefix (規則涵蓋整個儲存桶)，也沒有 ExpirationInDays (不讓目前的版本到期)；欄位剛好等於上面四項，所以這兩項只要出現就會失敗。
+func requireCleanUpOldVersionsRule(t *testing.T, what string, rule any) {
+	t.Helper()
+	fields := mustObject(t, what, rule)
+	requireFieldNames(t, what, fields, "ExpiredObjectDeleteMarker", "Id", "NoncurrentVersionExpiration", "Status")
+	requireString(t, what+" 的 Id", fields["Id"], "clean-up-old-versions")
+	requireString(t, what+" 的 Status", fields["Status"], "Enabled")
+	noncurrent := mustObject(t, what+" 的 NoncurrentVersionExpiration", fields["NoncurrentVersionExpiration"])
+	requireFieldNames(t, what+" 的 NoncurrentVersionExpiration", noncurrent, "NoncurrentDays")
+	requireString(t, what+" 的 NoncurrentDays", noncurrent["NoncurrentDays"], "1")
+	requireString(t, what+" 的 ExpiredObjectDeleteMarker", fields["ExpiredObjectDeleteMarker"], "true")
 }
 
 // spectra-scenario: infrastructure-environments / Keep the bucket in the photo storage template
@@ -280,7 +298,6 @@ func TestPhotoStorageParameterFiles(t *testing.T) {
 // 沒有列在「成立」清單的條件一律必須是不成立，所以新增條件時要同步更新這張表。
 func TestPhotoStorageConditionsFollowEnvironment(t *testing.T) {
 	testTrue := []string{
-		"ExpireTemporaryPackages",
 		"CleanUpIncompleteUploads",
 	}
 	prodTrue := []string{
@@ -307,6 +324,29 @@ func TestPhotoStorageConditionsFollowEnvironment(t *testing.T) {
 	// 有給網頁來源時 (本機建立測試 stack 時額外傳入)，HasWebOrigin 才成立。
 	withOrigin := loadPhotoStorage(t, photoStorageStackTest, map[string]string{webOriginParameter: fakeWebOrigin})
 	requireConditions(t, withOrigin, append(slices.Clone(testTrue), "HasWebOrigin"))
+
+	// packages/ 的到期規則在兩個環境都有，不再由條件決定，所以已移除的條件不能留在模板裡
+	// (留著只會讓人誤以為兩個環境的 packages/ 規則還有差異)。
+	for _, stack := range photoStorageStacks {
+		tpl := loadPhotoStorage(t, stack, nil).Template
+		if _, declared := tpl.Conditions[removedPackagesCondition]; declared {
+			t.Errorf("%s：模板不應該再宣告條件 %s：packages/ 的到期規則在兩個環境都有，不再由條件決定", stack, removedPackagesCondition)
+		}
+	}
+}
+
+// TestPhotoStorageHasNoMappings 確認兩個環境的模板都沒有 Mappings 區段：
+// 兩個環境的版本控制都是 Suspended 並直接寫在儲存桶裡，不再需要以環境為鍵的固定值，
+// 所以用來區分兩個環境版本控制的 EnvironmentSettings 已經移除，也不能再放別的對照表。
+func TestPhotoStorageHasNoMappings(t *testing.T) {
+	for _, stack := range photoStorageStacks {
+		t.Run(stack, func(t *testing.T) {
+			tpl := loadPhotoStorage(t, stack, nil).Template
+			if tpl.Mappings != nil {
+				t.Errorf("%s：模板不應該有 Mappings 區段 (第 %d 行)：兩個環境的版本控制相同，不需要以環境為鍵的對照表", stack, tpl.Mappings.Line)
+			}
+		})
+	}
 }
 
 // TestPhotoStorageReferenceOnlyFunctionalConditions 確認資源與輸出只引用「以功能命名」的條件：
@@ -349,8 +389,14 @@ func TestPhotoStorageReferenceOnlyFunctionalConditions(t *testing.T) {
 	}
 }
 
-// TestPhotoStorageProductionBucket 確認正式儲存桶等於盤點結果：
-// 版本控制、生命週期只有 jobs/ 一條、加密含禁止 SSE-C、擁有權、公開存取封鎖、沒有 CORS。
+// spectra-scenario: infrastructure-environments / Compare the bucket retention of the two environments
+// spectra-scenario: infrastructure-environments / Compare the bucket retention of the two environments / Bucket retention per environment
+//
+// TestPhotoStorageProductionBucket 確認正式儲存桶只保留暫存資料：
+// 版本控制是 Suspended (不保留舊版本)；生命週期剛好三條規則，依序是
+// expire-jobs (jobs/ 1 天到期，沒有清除中斷的分段上傳)、expire-packages (packages/ 1 天到期，中斷的分段上傳 1 天後清除)、
+// clean-up-old-versions (整個儲存桶：舊版本 1 天後刪除、清掉只剩刪除標記的物件)；
+// 另外確認加密含禁止 SSE-C、擁有權、公開存取封鎖、沒有 CORS。
 func TestPhotoStorageProductionBucket(t *testing.T) {
 	view := loadPhotoStorage(t, photoStorageStackProd, nil)
 
@@ -358,14 +404,20 @@ func TestPhotoStorageProductionBucket(t *testing.T) {
 	const bucketWhat = "正式儲存桶"
 	requireFieldNames(t, bucketWhat, bucket, "BucketEncryption", "BucketName", "LifecycleConfiguration", "OwnershipControls", "PublicAccessBlockConfiguration", "VersioningConfiguration")
 	requireString(t, bucketWhat+" 的 BucketName", bucket["BucketName"], prodBucketName)
-	requireString(t, bucketWhat+" 的版本控制", mustDig(t, bucketWhat, bucket, "VersioningConfiguration", "Status"), "Enabled")
+	requireString(t, bucketWhat+" 的版本控制", mustDig(t, bucketWhat, bucket, "VersioningConfiguration", "Status"), "Suspended")
 	requireBucketBaseline(t, bucketWhat, bucket)
-	rules := mustList(t, bucketWhat+" 的生命週期規則", mustDig(t, bucketWhat, bucket, "LifecycleConfiguration", "Rules"), 1)
-	requireLifecycleRule(t, bucketWhat+" 的生命週期規則", rules[0], "expire-jobs", "jobs/", "")
+	rules := mustList(t, bucketWhat+" 的生命週期規則", mustDig(t, bucketWhat, bucket, "LifecycleConfiguration", "Rules"), 3)
+	requireLifecycleRule(t, bucketWhat+" 的 jobs/ 規則", rules[0], "expire-jobs", "jobs/", "")
+	requireLifecycleRule(t, bucketWhat+" 的 packages/ 規則", rules[1], "expire-packages", "packages/", "1")
+	requireCleanUpOldVersionsRule(t, bucketWhat+" 的舊版本清理規則", rules[2])
 }
 
+// spectra-scenario: infrastructure-environments / Compare the bucket retention of the two environments
+// spectra-scenario: infrastructure-environments / Compare the bucket retention of the two environments / Bucket retention per environment
+//
 // TestPhotoStorageTestEnvironmentBucket 確認測試環境的儲存桶：
-// 不指定名稱 (由 CloudFormation 以 stack 名稱自動產生)、版本控制不保留、jobs/ 與 packages/ 都到期並清除中斷的上傳，
+// 不指定名稱 (由 CloudFormation 以 stack 名稱自動產生)、版本控制是 Suspended (與正式環境相同)，
+// 生命週期剛好三條規則：jobs/ 與 packages/ 都 1 天到期並清除中斷的上傳 (1 天後)，第三條是清理舊版本與刪除標記的 clean-up-old-versions；
 // 沒有給網頁來源時不設 CORS，給了網頁來源才設 CORS。
 func TestPhotoStorageTestEnvironmentBucket(t *testing.T) {
 	view := loadPhotoStorage(t, photoStorageStackTest, nil)
@@ -375,9 +427,10 @@ func TestPhotoStorageTestEnvironmentBucket(t *testing.T) {
 	requireFieldNames(t, bucketWhat, bucket, "BucketEncryption", "LifecycleConfiguration", "OwnershipControls", "PublicAccessBlockConfiguration", "VersioningConfiguration")
 	requireString(t, bucketWhat+" 的版本控制", mustDig(t, bucketWhat, bucket, "VersioningConfiguration", "Status"), "Suspended")
 	requireBucketBaseline(t, bucketWhat, bucket)
-	rules := mustList(t, bucketWhat+" 的生命週期規則", mustDig(t, bucketWhat, bucket, "LifecycleConfiguration", "Rules"), 2)
+	rules := mustList(t, bucketWhat+" 的生命週期規則", mustDig(t, bucketWhat, bucket, "LifecycleConfiguration", "Rules"), 3)
 	requireLifecycleRule(t, bucketWhat+" 的 jobs/ 規則", rules[0], "expire-jobs", "jobs/", "1")
 	requireLifecycleRule(t, bucketWhat+" 的 packages/ 規則", rules[1], "expire-packages", "packages/", "1")
+	requireCleanUpOldVersionsRule(t, bucketWhat+" 的舊版本清理規則", rules[2])
 
 	// 有給網頁來源 (本機建立 stack 時額外傳入) 才設定 CORS。
 	withOrigin := loadPhotoStorage(t, photoStorageStackTest, map[string]string{webOriginParameter: fakeWebOrigin})
