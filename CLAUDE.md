@@ -54,16 +54,16 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 例如 Spectra 工具腳本、lint/format 規則調整皆屬 patch；新畫面、新 API、行為調整則屬 minor。
 
-| 元件       | version 檔案                  | Tag 格式                | 未 bump 時的 CD 行為 |
-|------------|-------------------------------|-------------------------|----------------------|
-| backend    | `apps/backend/pyproject.toml` | `backend-v<version>`    | Skip（notice）         |
-| backend-go | `apps/backend-go/VERSION`     | `backend-go-v<version>` | Skip（notice）         |
-| platform   | `infra/platform/VERSION`      | `platform-v<version>`   | Skip（notice）         |
-| web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice）         |
+| 元件       | version 檔案                  | Tag 格式                | 未 bump 時的 CD 行為       |
+|------------|-------------------------------|-------------------------|----------------------------|
+| backend    | `apps/backend/pyproject.toml` | `backend-v<version>`    | Skip（notice）             |
+| backend-go | `apps/backend-go/VERSION`     | `backend-go-v<version>` | Skip（notice）             |
+| platform   | `infra/platform/VERSION`      | `platform-v<version>`   | Skip（notice）             |
+| web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice），不部署網站 |
 
-`<version>` 為 semver 三段。CD workflow 會依此產生對應 tag 與 GitHub Release。
+`<version>` 為 semver 三段。CD workflow 會依此產生對應 tag 與 GitHub Release。web 的 CD 先部署網站（GitHub Pages）才建立 tag，所以任何 Web 修改（`apps/web` 的部署內容，不含測試、`CLAUDE.md` 與 `.env.example`）都要 bump 才會上線，沒 bump 時網站不會更新。
 
-同一個版號的修正（只適用 backend、backend-go、platform 三條發版線，它們共用 `.github/workflows/deploy-component.yml` 的部署內容比對，建立 tag 之前的比對在 `.github/workflows/release-component.yml`；web 的 CD 沒有這些比對）：版號已有 tag 時，部署內容（模板、正式參數檔與映像的原始碼）的修正要再 bump 才會部署，略過的 CD run 會以 warning 列出還沒部署的檔案；版號還沒有 tag 時沿用同一個版號，會由改了部署內容的較新 commit 的 CD run 部署，較舊 commit 的 run 最晚在建立 tag 之前因部署內容和 `main` 不同而失敗；只有在較舊 commit 的 run 建立 tag 前的最後一次比對之後才合併的修正，會被略過並以 warning 列出，這時要再 bump（細節見 `infra/README.md` 的「Backend CD」）。
+同一個版號的修正（四條發版線都適用：backend、backend-go、platform 的建置前比對在 `.github/workflows/deploy-component.yml`；web 的建置前比對在 `.github/workflows/web-cd.yml` 的 `version` job，步驟和 `deploy-component.yml` 的 `build` job 逐字相同；四條線建立 tag 之前的比對都在 `.github/workflows/release-component.yml`。web 沒有 stack，所以下文的「部署內容」對 web 是網站的檔案，「部署」是部署網站）：版號已有 tag 時，部署內容（模板、正式參數檔與映像的原始碼；web 是 `apps/web` 底下會進到建置結果的檔案）的修正要再 bump 才會部署，略過的 CD run 會以 warning 列出還沒部署的檔案；版號還沒有 tag 時沿用同一個版號，會由改了部署內容的較新 commit 的 CD run 部署，較舊 commit 的 run 最晚在建立 tag 之前因部署內容和 `main` 不同而失敗；只有在較舊 commit 的 run 建立 tag 前的最後一次比對之後才合併的修正，會被略過並以 warning 列出，這時要再 bump（細節見 `infra/README.md` 的「Backend CD」與「Web CD」）。
 
 backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`）：`uv.lock` 也記錄了專案本身的版號，只改 `pyproject.toml` 會讓 CI 的 `uv sync --locked` 失敗；手動改了就接著執行 `uv lock`。
 

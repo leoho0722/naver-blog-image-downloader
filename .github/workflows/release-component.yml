@@ -5,9 +5,9 @@ name: Release Component
 #
 # 被誰呼叫：
 # - 這個 workflow 只能被別的 workflow 以 workflow_call 呼叫，自己不會被任何事件觸發。
-# - 目前只有 deploy-component.yml 的 release job 呼叫它。Backend CD、Backend Go CD、Platform CD 都先呼叫 deploy-component.yml，
-#   所以實際是三層巢狀：三條 CD（backend-cd.yml、backend-go-cd.yml、platform-cd.yml）→ deploy-component.yml → release-component.yml。
-#   Web CD 預計之後也改成直接呼叫這個 workflow，所以這裡的輸入不假設呼叫端一定是 deploy-component.yml。
+# - 現在有兩個呼叫端：deploy-component.yml 的 release job，以及 web-cd.yml 的 release job。
+#   Backend CD、Backend Go CD、Platform CD 都先呼叫 deploy-component.yml，所以那條路是三層巢狀：三條 CD（backend-cd.yml、backend-go-cd.yml、platform-cd.yml）→ deploy-component.yml → release-component.yml。
+#   web-cd.yml 直接呼叫這個 workflow，只有兩層，所以這裡的輸入不假設呼叫端一定是 deploy-component.yml。
 # - 以 `uses: ./.github/workflows/…` 呼叫時，被呼叫的 workflow 和呼叫它的 workflow 來自同一個 commit；
 #   最外層的 CD 以 workflow_run 觸發時，那個 commit 是 main 的最新 commit，巢狀呼叫也一樣，
 #   所以這裡建立 tag 之前的比對步驟一律來自 main，不是被部署的那個 commit
@@ -27,11 +27,11 @@ name: Release Component
 # - 以輸入傳入九個值：原本在 deploy-component.yml 裡可以直接讀 deploy job 輸出的 tag、版號、部署內容與執行次數，
 #   跨過 reusable workflow 的邊界之後只能由呼叫端明確傳入。
 #
-# 為什麼要驗證輸入：輸入現在跨越 reusable workflow 的邊界，而且之後會有兩個呼叫端；
-# 目前的格式只由 deploy-component.yml 的 build job 驗證過，Web CD 不經過那裡。
+# 為什麼要驗證輸入：輸入跨越 reusable workflow 的邊界，現在有兩個呼叫端，它們對格式的保證方式不同：
+# deploy-component.yml 傳入的值由它的 build job 驗證過；web-cd.yml 傳入的 version_file、release_notes_paths 是寫死的字面值，由看守測試（web_cd_test.go）逐值確認。
 # 第一個步驟 Validate release inputs 在 checkout 之前檢查七個會進到 tag、Release 或比對腳本的輸入
 # （component_name、tag、tag_prefix、version、version_format、deploy_content_paths、deploy_run_attempt），
-# 不合格就在動到任何 tag 之前失敗；version_file、release_notes_paths 的格式仍由呼叫端負責。
+# 不合格就在動到任何 tag 之前失敗；version_file、release_notes_paths 的格式不在這裡檢查，仍由呼叫端負責（見上面的說明）。
 # 錯誤訊息只寫是哪個輸入不合格，不印出輸入的原始值：輸入來自呼叫端，log 是公開的，不能保證裡面沒有不該出現的內容。
 #
 # 這個 job 在 macOS runner 執行，系統內建的 bash 是 3.2 版，所以所有 run 腳本都只用 3.2 也有的語法
@@ -61,9 +61,9 @@ on:
         description: "版號檔的路徑，以 repo 根目錄起算"
         required: true
         type: string
-      # 版號檔的讀取方式，只能是 pyproject（讀 [project] 區段的 version）或 plain-text（第一行就是版號）
+      # 版號檔的讀取方式，只能是 pyproject（讀 [project] 區段的 version）、plain-text（第一行就是版號）或 package-json（讀頂層的 "version"，也就是 package.json）
       version_format:
-        description: "版號檔的讀取方式，只能是 pyproject 或 plain-text"
+        description: "版號檔的讀取方式，只能是 pyproject、plain-text 或 package-json"
         required: true
         type: string
       # 這次要建立的 tag，必須等於 tag_prefix 加 version（原本是 deploy job 的輸出 tag）
@@ -141,7 +141,7 @@ jobs:
           VERSION_FORMAT: ${{ inputs.version_format }}
           # 部署內容，每行一個 git pathspec
           DEPLOY_CONTENT_PATHS: ${{ inputs.deploy_content_paths }}
-          # 更新 stack 的 deploy job 的執行次數
+          # 部署那次的執行次數（deploy-component.yml 的 deploy job，或 web-cd.yml 的 pages job）
           DEPLOY_RUN_ATTEMPT: ${{ inputs.deploy_run_attempt }}
         run: |
           set -euo pipefail
@@ -179,12 +179,12 @@ jobs:
             FAILED=1
           fi
 
-          # 版號檔的讀取方式只有兩種，比對腳本的 read_version 只認得它們
+          # 版號檔的讀取方式只有三種，比對腳本的 read_version 只認得它們
           case "$VERSION_FORMAT" in
-            pyproject|plain-text)
+            pyproject|plain-text|package-json)
               ;;
             *)
-              echo "::error::輸入 version_format 只能是 pyproject 或 plain-text（為了不印出輸入的內容，這裡不列出實際的值）"
+              echo "::error::輸入 version_format 只能是 pyproject、plain-text 或 package-json（為了不印出輸入的內容，這裡不列出實際的值）"
               FAILED=1
               ;;
           esac
@@ -237,7 +237,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           # tag 的前綴，只在同一個元件的 tag 之中找上一個
           TAG_PREFIX: ${{ inputs.tag_prefix }}
-          # Release Notes 涵蓋的路徑，每行一個（格式由呼叫端負責：deploy-component.yml 由它的 build job 驗證）
+          # Release Notes 涵蓋的路徑，每行一個（格式由呼叫端負責：deploy-component.yml 由它的 build job 驗證，web-cd.yml 是寫死的字面值、由看守測試確認）
           RELEASE_NOTES_PATHS: ${{ inputs.release_notes_paths }}
         run: |
           git fetch --tags --force
@@ -283,16 +283,16 @@ jobs:
       # 這個 job 在 macOS runner 執行，系統的 bash 是 3.2 版，只用 3.2 也有的語法（陣列與 +=、here-string、[[ =~ ]]；不使用 mapfile 與關聯陣列）
       - name: Verify deployed content still matches main before release
         env:
-          # 部署內容：每行一個 git pathspec，由 build job 的驗證輸入步驟算出，經 deploy job 轉交，再由呼叫端以輸入傳入
+          # 部署內容：每行一個 git pathspec，由呼叫端算出並以輸入傳入（deploy-component.yml 由 build job 的驗證輸入步驟算出，經 deploy job 轉交；web-cd.yml 由它的 version job 算出）
           DEPLOY_CONTENT_PATHS: ${{ inputs.deploy_content_paths }}
-          # 這次部署的版號，由呼叫端以輸入傳入（原樣轉交 build job 的輸出）
+          # 這次部署的版號，由呼叫端以輸入傳入（deploy-component.yml 原樣轉交 build job 的輸出；web-cd.yml 取自它的 version job）
           VERSION: ${{ inputs.version }}
-          # 版號檔的路徑與讀取方式，來自呼叫端傳入的輸入（版號檔路徑的格式由呼叫端負責：deploy-component.yml 由它的 build job 驗證；讀取方式由 Validate release inputs 檢查）
+          # 版號檔的路徑與讀取方式，來自呼叫端傳入的輸入（版號檔路徑的格式由呼叫端負責：deploy-component.yml 由它的 build job 驗證，web-cd.yml 是寫死的字面值、由看守測試確認；讀取方式由 Validate release inputs 檢查）
           VERSION_FILE: ${{ inputs.version_file }}
           VERSION_FORMAT: ${{ inputs.version_format }}
           # 這次 release 是第幾次執行（Re-run failed jobs 會加一），和下一個一起判斷 release 是不是和部署在同一次執行
           RUN_ATTEMPT: ${{ github.run_attempt }}
-          # 更新 stack 的 deploy job 是第幾次執行，由呼叫端以輸入傳入（原本是 deploy job 的輸出 run_attempt）；只重跑 release 時它會比 RUN_ATTEMPT 小
+          # 部署那次的執行次數，由呼叫端以輸入傳入（deploy-component.yml 取自 deploy job 的輸出 run_attempt；web-cd.yml 取自 pages job 的輸出）；只重跑 release 時它會比 RUN_ATTEMPT 小
           DEPLOY_RUN_ATTEMPT: ${{ inputs.deploy_run_attempt }}
         run: |
           set -euo pipefail
@@ -307,6 +307,10 @@ jobs:
                 ;;
               plain-text)
                 sed -n 1p
+                ;;
+              package-json)
+                # 只讀頂層、縮排兩個空白、以雙引號書寫的 "version": "X.Y.Z"（結尾可以有逗號）；巢狀物件裡的 version 縮排更深，讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n 's/^  "version": "\([^"]*\)",\{0,1\}$/\1/p'
                 ;;
             esac
           }

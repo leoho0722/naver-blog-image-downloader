@@ -39,15 +39,17 @@ jobs:
           persist-credentials: false
 
       # 以 commit SHA 固定第三方 action：tag 可以被移動，SHA 不會；升級時兩個 job 一起改，行尾註解寫對應的版本
+      # pnpm 的版本不寫在這裡，由 apps/web/package.json 的 packageManager 欄位決定（要升級 pnpm 只改那一處）
       - name: Setup pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
-          version: 10
+          package_json_file: apps/web/package.json
 
+      # Node 的版本不寫在這裡，由 apps/web/.node-version 決定（要升級 Node 只改那一處）
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: 26
+          node-version-file: apps/web/.node-version
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
           # 由 setup-node 產生 GitHub Packages 的驗證設定，token 來自下一步的 NODE_AUTH_TOKEN
@@ -167,20 +169,23 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
 
       # 以 commit SHA 固定第三方 action：這個 job 讀得到 App 的私鑰，checkout 也保留了推送用的 App token，tag 可以被移動，SHA 不會；升級時兩個 job 一起改，行尾註解寫對應的版本。
+      # pnpm 的版本不寫在這裡，由 apps/web/package.json 的 packageManager 欄位決定（要升級 pnpm 只改那一處）
       # cache 預設就是 false，這裡明寫出來：會把修正推回 repo 的 job 不還原快取
       - name: Setup pnpm
         uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
-          version: 10
+          package_json_file: apps/web/package.json
           cache: false
 
+      # Node 的版本不寫在這裡，由 apps/web/.node-version 決定（要升級 Node 只改那一處）
       # 會把修正推回 repo 的 job 不還原快取（快取內容可能被別的 run 寫入，會影響推回 repo 的修正），所以拿掉 cache: pnpm。
-      # apps/web/package.json 沒有 packageManager 欄位，setup-node 的自動快取目前不會啟動；
-      # 明寫 package-manager-cache: false，避免日後加了這個欄位後悄悄開啟
+      # setup-node 的自動快取只看 repo 根目錄 package.json 的 packageManager 欄位，而且只有值是 npm 時才開啟；
+      # apps/web/package.json 現在雖然有 packageManager 欄位（值是 pnpm），但它不在根目錄，所以目前不會開啟。
+      # 仍明寫 package-manager-cache: false，避免 setup-node 日後擴大自動快取的範圍時悄悄開啟
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
-          node-version: 26
+          node-version-file: apps/web/.node-version
           package-manager-cache: false
           registry-url: https://npm.pkg.github.com
           scope: '@leoho0722'
@@ -188,6 +193,7 @@ jobs:
       # 不執行任何相依套件的安裝腳本：這個 job 的 checkout 保留了推送用的 App token（在 .git/config），Prettier 不需要安裝腳本。
       # 注意 --ignore-scripts 只是減少不必要執行的程式，不是把 PR 的程式隔離在外：Prettier 的版本來自 PR 分支的 pnpm-lock.yaml，
       # 執行 pnpm format 時也會載入 PR 分支上的 Prettier 設定檔（例如 prettier.config.js）與 plugin，這些都可能是可執行的程式。
+      # pnpm 本身的版本也一樣：Setup pnpm 依 PR 分支的 apps/web/package.json 的 packageManager 安裝 pnpm。
       # 這樣的風險可以接受：這個 job 只在來自本 repo 的 PR 上執行（PR 作者本來就有寫入權限，fork 的 PR 不會進來），
       # 而且 App 沒有 Workflows 權限、推不動 workflow 檔，所以風險和原本用可寫入的 GITHUB_TOKEN 推回時相同。
       # NODE_AUTH_TOKEN 用 GITHUB_TOKEN，它只有讀取 GitHub Packages 的權限，讀取 @leoho0722 的套件就夠了

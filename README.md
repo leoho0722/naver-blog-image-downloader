@@ -125,14 +125,14 @@ pnpm dev --port 4173 --strictPort   # 開發伺服器 http://localhost:4173（�
 
 各元件獨立管理 semver，CD workflow 依 version 檔案產生對應 tag 與 GitHub Release：
 
-| 元件       | Version 檔案                  | Tag 格式                | 未 bump 時的 CD 行為 |
-| ---------- | ----------------------------- | ----------------------- | -------------------- |
-| backend    | `apps/backend/pyproject.toml` | `backend-v<version>`    | Skip（notice）       |
-| backend-go | `apps/backend-go/VERSION`     | `backend-go-v<version>` | Skip（notice）       |
-| platform   | `infra/platform/VERSION`      | `platform-v<version>`   | Skip（notice）       |
-| web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice）       |
+| 元件       | Version 檔案                  | Tag 格式                | 未 bump 時的 CD 行為       |
+| ---------- | ----------------------------- | ----------------------- | -------------------------- |
+| backend    | `apps/backend/pyproject.toml` | `backend-v<version>`    | Skip（notice）             |
+| backend-go | `apps/backend-go/VERSION`     | `backend-go-v<version>` | Skip（notice）             |
+| platform   | `infra/platform/VERSION`      | `platform-v<version>`   | Skip（notice）             |
+| web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice），不部署網站 |
 
-`<version>` 為 semver 三段。每次發版前須先 bump 對應元件的 version 檔案；沒有 bump 時，CD 不會建立 tag 與 Release，只輸出 notice；backend 與 backend-go 也不會建置與部署，platform 也不會部署，notice 還會逐一列出尚未部署的變更。backend 請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），`uv.lock` 裡記錄的專案版號會一併更新；只改 `pyproject.toml` 會讓 CI 的 `uv sync --locked` 失敗。
+`<version>` 為 semver 三段。每次發版前須先 bump 對應元件的 version 檔案；沒有 bump 時，CD 不會建立 tag 與 Release，只輸出 notice；backend 與 backend-go 也不會建置與部署，platform 與 web 也不會部署（web 的任何修改都要 bump 才會上線），notice 還會逐一列出尚未部署的變更。backend 請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），`uv.lock` 裡記錄的專案版號會一併更新；只改 `pyproject.toml` 會讓 CI 的 `uv sync --locked` 失敗。
 
 ## CI/CD（GitHub Actions）
 
@@ -147,13 +147,13 @@ pnpm dev --port 4173 --strictPort   # 開發伺服器 http://localhost:4173（�
 | Platform CI | `infra/platform/**`、兩份 API Gateway 參數檔（測試與正式）、`infra/contract` 的平台一致性檢查（`platform` 子套件與根套件）變動；`push` 與 PR 的觸發路徑相同 | 平台模板的 `cfn-lint` 與一致性測試；只讀取、不部署 |
 | Platform CD | Platform CI 成功（限本 repo 推送到 `main` 的 commit） | 呼叫可重複使用的部署 workflow：不建置映像 → 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 更新 `prod-api-gateway` → git tag（`platform-v<version>`）+ Release；版號已發布時略過並輸出 notice，逐一註明平台模板（`infra/platform`）與正式參數檔有沒有尚未部署的變更 |
 | 可重複使用的部署 workflow（`deploy-component.yml`） | 只能被 Backend CD、Backend Go CD 與 Platform CD 呼叫，不會被事件直接觸發 | `build` 與 `deploy` 兩個 job 的全部步驟，`release` job 再呼叫 `release-component.yml`；元件的設定（版號檔、tag 前綴、Dockerfile、stack 清單等）由呼叫端傳入；映像相關輸入選填（Platform CD 不建置映像） |
-| 可重複使用的發版 workflow（`release-component.yml`） | 只能被 `deploy-component.yml` 的 `release` job 呼叫 | 先檢查發版輸入的格式（不合格就在動到 tag 之前失敗），再整理 commit、撰寫 Release Notes、建立 tag 之前比對部署內容與 `main`，最後建立 git tag 與 GitHub Release |
+| 可重複使用的發版 workflow（`release-component.yml`） | 只能被 `deploy-component.yml` 的 `release` job 與 Web CD 的 `release` job 呼叫 | 先檢查發版輸入的格式（不合格就在動到 tag 之前失敗），再整理 commit、撰寫 Release Notes、建立 tag 之前比對部署內容與 `main`，最後建立 git tag 與 GitHub Release |
 | Infra CI | `infra/**`、`.github/workflows/**` 或 `.github/actions/setup-cfn-lint/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、`infra/contract` 的 gofmt 格式檢查（來自本 repo 的 PR 上不符時自動修正並推回）與 `go vet`、整個 `infra/contract` 模組的測試（只檢查，不部署） |
 | Deploy Test | 手動執行（`workflow_dispatch`） | 輸入要部署的分支或 commit，建置 Go 與 Python 映像並更新三個測試 stack；模板與參數檔一律取自 `main`，合併到 `main` 不會部署測試環境 |
 | Web CI | `apps/web/**` 變動 | TypeScript 檢查 + Vitest 測試 + Vite build + Prettier 格式檢查 |
-| Web CD | Web CI 成功（限本 repo 推送到 `main` 的 commit） | 建立 git tag + GitHub Release（僅版號管理，不部署） |
+| Web CD | Web CI 成功（限本 repo 推送到 `main` 的 commit） | 版號檢查 → 呼叫 Deploy Pages 建置並部署 GitHub Pages → git tag（`web-v<version>`）+ Release；Pages 部署失敗時不建立 tag；版號已發布時略過、不部署網站，並輸出 notice，註明 `apps/web` 有沒有尚未部署的變更，所以任何 Web 修改都要 bump `apps/web/package.json` 的版號才會上線 |
 | PR AI Review | PR 開啟／更新 | 以 LKAIKit 審查 PR diff，以一次 PR review 發布正體中文審查意見：總評放在本文，問題以 inline comment 標在程式碼行上（詳見下方說明） |
-| Deploy Pages | `apps/web/**` 變動 | Build web app（含 landing 頁與 SPA） → 產出 `apps/web/dist/` → 複製為 Pages artifact（附 404.html SPA fallback）→ 部署至 GitHub Pages |
+| Deploy Pages | 只由 Web CD 呼叫（版號沒有 tag 時）；push 與手動執行都不會直接部署 | Build web app（含 landing 頁與 SPA） → 產出 `apps/web/dist/` → 複製為 Pages artifact（附 404.html SPA fallback）→ 部署至 GitHub Pages |
 
 ### PR AI Review 的運作方式
 
