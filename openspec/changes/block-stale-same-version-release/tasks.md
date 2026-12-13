@@ -80,12 +80,18 @@
 
 ## 3. 合併前後的確認
 
-- [ ] 3.1 [after: 7.4] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
+- [x] 3.1 [after: 7.4] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
   - **驗證**：三組版號與 tag 記在這個任務底下。有任何一條線還沒有 tag 時，先等那條線部署完成再合併。
+  - 執行紀錄（2026-12-13，合併 PR #131 前）：`main` 宣告 backend `2.1.7`、backend-go `1.0.6`、platform `1.1.1`；`git tag -l` 與 `gh release view` 都找到 `backend-v2.1.7`（Release 發布於 10:03:13Z）、`backend-go-v1.0.6`（10:14:56Z）與 `platform-v1.1.1`（2026-12-09 09:44:48Z）。`main` 上沒有排隊或執行中的 run。
 - [ ] 3.2 [after: 3.1] 合併後，記錄三條線各自下一次 CD run 新步驟的輸出。
   - **有 bump 的 run**：新步驟說明部署內容和 `main` 相同，部署照常完成。
   - **沒有 bump 的 run**：新步驟說明部署內容和 tag 相同，或輸出 warning 並列出還沒部署的檔案。
   - **驗證**：run 的連結與新步驟的輸出記在這個任務底下；部署或略過的結論和合併前的規則相同。
+  - 執行紀錄（2026-12-13，PR #131 合併成 `eb7082d` 之後）：
+    - Backend Go：Backend Go CD run 49102651235（https://github.com/leoho0722/naver-blog-image-downloader/actions/runs/49102651235）沒有 bump，結論 `success`。`Verify deployed content matches main` 照預期略過，`Warn if deployed content changed since the release tag` 輸出一般文字「部署內容和 backend-go-v1.0.6 相同，沒有還沒部署的變更」，沒有 warning；Build、Release 與 Deploy 都略過，和合併前的規則相同。
+    - Backend、Platform：這次合併只觸發 Infra CI 與 Backend Go CI，沒有觸發 Backend CD 與 Platform CD；等它們下一次執行時再補記（#73 合併後的 Platform CD 會是 platform 那條線的第一筆）。
+    - Platform：#73 的 PR #126 合併成 `e22f717`（bump 到 `1.2.0`）後，Platform CD run 49107522282（https://github.com/leoho0722/naver-blog-image-downloader/actions/runs/49107522282）結論 `success`。build 的 `Verify deployed content matches main` 與 deploy 的 `Verify deployed content still matches main` 都輸出「部署內容和 main 目前的內容相同」，接著更新兩個 stack；release 的 `Verify deployed content still matches main before release` 輸出「部署內容和 main 目前的內容相同，接著建立 tag 與 Release」，`platform-v1.2.0` 於 12:09:45Z 發布。部署照常完成，和合併前的規則相同。
+    - Backend：仍待 Backend CD 下一次執行。
 
 ## 4. PR #131 審查修正
 

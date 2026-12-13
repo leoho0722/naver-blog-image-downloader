@@ -71,9 +71,11 @@
 
 ## 4. 部署後驗收
 
-- [ ] 4.1 [after: 3.3] 合併後確認 Platform CD 的這次 run 是 `success`，`platform-v1.2.0` release 存在，tag 指向合併 commit。
+- [x] 4.1 [after: 3.3] 合併後確認 Platform CD 的這次 run 是 `success`，`platform-v1.2.0` release 存在，tag 指向合併 commit。
   - **讀回設定**：以 `naver-prod-deployer` 執行 `aws s3api get-bucket-versioning` 與 `aws s3api get-bucket-lifecycle-configuration`。
   - **驗證**：版本控制是 `Suspended`；生命週期三條規則的內容與順序符合 design 的 Implementation Contract；結果記在這個任務底下。
+  - 執行紀錄（2026-12-13，UTC）：PR #126 於 12:06:31 以 squash 合併成 `e22f717`。Platform CD run 49107522282 結論 `success`（Build 12:07:12、Deploy 12:08:13、Release 12:09:50），`platform-v1.2.0` 於 12:09:45 發布，tag 指向 `e22f717`；`prod-photo-storage` 為 `UPDATE_COMPLETE`（12:07:38）。以 `naver-root` 暫時啟用 `naver-prod-deployer` 讀回：`get-bucket-versioning` 回 `Status: Suspended`；`get-bucket-lifecycle-configuration` 依序是 `expire-jobs`（`jobs/`、`Expiration.Days: 1`，沒有清除分段上傳）、`expire-packages`（`packages/`、`Expiration.Days: 1`、`AbortIncompleteMultipartUpload.DaysAfterInitiation: 1`）、`clean-up-old-versions`（`Prefix` 空字串、`NoncurrentVersionExpiration.NoncurrentDays: 1`、`Expiration.ExpiredObjectDeleteMarker: true`），三條都是 `Enabled`，`TransitionDefaultMinimumObjectSize` 仍是 `all_storage_classes_128K`。符合 design 的 Implementation Contract。結束後金鑰讀回 `Inactive`。4.2 的第一次觀測在部署滿 2 天後（2026-12-15 12:08 UTC 之後）。
 - [ ] 4.2 [after: 4.1] 部署至少 2 天後，以 3.1 的同一組指令再量一次。
   - **驗證**：以下面「比對方式」的同一批版本為準：同一批版本依序從目前版本變成舊版本、最後被清除；三類數量記在這個任務底下。全桶的舊版本、刪除標記與 `packages/` 總數只作為趨勢參考，不作為成敗的判準（持續寫入與取整到 UTC 午夜會讓總數不會降到 0）。同一批版本連續兩次觀測都沒有進展時，查 `get-bucket-lifecycle-configuration` 與規則的狀態並回報。
   - 比對方式（2026-12-13 補充）：S3 以天數計算的到期會向上取整到 UTC 午夜，並在到期後非同步清理，部署後持續產生的 ZIP 也會讓總數看起來沒有下降。所以除了總數，再以 3.1 補量時存下的版本清單（scratchpad 的 `versions-73.json`）比對同一批版本：以 3.1 列為「已當舊版本超過 1 天」的 1717 個版本與 `packages/` 的 737 個目前版本為同一批，分三類記錄數量：仍是目前版本、已變成舊版本、已清除；在那之後才建立的版本不列入判斷。部署滿 2 天只是第一次觀測：737 個目前版本要先由 `expire-packages` 建立刪除標記，原版本才開始計算 `NoncurrentDays: 1`，加上取整到 UTC 午夜與非同步清理，第一次觀測時仍有部分沒清除是正常的，不以單次殘留判定失敗；之後每天再量一次，直到同一批都已清除，或連續兩次觀測的數量都沒有變化時才查規則並回報。清單已被清掉時，記為「無法逐筆驗證」，總數只記錄趨勢，不用來判定成敗。
+  - 基準與量測身分（2026-12-13，合併前補充，依 PR #126 的 LKAIKit 審查）：同一批版本另存為 `.spectra/measurements/prod-photo-bucket-73-baseline.json`（repo 根目錄底下、git 不追蹤，權限 600），只存 `sha256(Key + Tab + VersionId)` 與種類，不含任何 key 或版本 ID：舊版本 1717 筆（`jobs/` 1454、打包結果 249、快取索引 12、ZIP 2）、`packages/` 目前版本 737 筆（打包結果 259、快取索引 249、ZIP 229）。4.2 以同樣方式計算新盤點的雜湊逐筆比對，保留到 4.2 完成。量測身分依 3.1，經擁有者同意後以 `naver-root` 唯讀執行；最小權限的唯讀身分追蹤在 #137，建好後改用它。
