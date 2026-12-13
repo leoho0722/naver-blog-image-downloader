@@ -80,7 +80,7 @@
 
 ## 3. 合併前後的確認
 
-- [ ] 3.1 [after: 6.4] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
+- [ ] 3.1 [after: 7.1] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
   - **驗證**：三組版號與 tag 記在這個任務底下。有任何一條線還沒有 tag 時，先等那條線部署完成再合併。
 - [ ] 3.2 [after: 3.1] 合併後，記錄三條線各自下一次 CD run 新步驟的輸出。
   - **有 bump 的 run**：新步驟說明部署內容和 `main` 相同，部署照常完成。
@@ -188,3 +188,14 @@ PR #131 的 `/code-review high` 指出兩個會讓部署判斷出錯的問題，
   - **驗證**：結果與 issue 編號記在這個任務底下；全部通過才進行 3.1。
   - 執行紀錄（2026-12-13）：devcontainer 的 `infra/contract` 執行 `gofmt -l .` 沒有輸出、`go vet ./...` 通過、`go test -race -count=1 ./...` 6 個套件全部 ok；actionlint 1.7.12 結束碼 0。後續 issue：#132（部署前的版號與內容比對改用同一個 main 快照）。在 worktree 根目錄執行 `spectra coverage block-stale-same-version-release --json`，結果 `annotated: 44, excluded: 1, missing: 0`：新情境「Do not release a superseded commit when only the release is re-run」與範例「Re-run an older Go release after the version moved on」都有測試；排除的仍是 2.5 記錄的平台範例。
   - 第四輪 LKAIKit 審查（2026-12-13）的兩則依合併門檻移到 #133：🔴「只重跑 release 時，最後一個同版號 commit 的內容不代表最後部署的內容」（同版號多次部署、release 都失敗、還原 commit 的 CD 被取消時才會發生，#80 之前只重跑 release 一律建立 tag，問題更大，徹底解決需要部署紀錄機制）；🟡「歷史掃描應沿第一父系」（`main` 的分支保護要求線性歷史，合併提交進不來）。design 的 Risks 與 `infra/README.md` 已補上這個已知限制。
+
+## 7. PR #131 第五輪 LKAIKit 審查處理
+
+審查跑到第五輪時，問題都集中在「只重跑 release 補救」這條路徑。2026-12-13 擁有者決定到此為止：這一輪只修文件，其餘移到 #133；之後的審查只修這次變更造成的部署問題。
+
+- [x] 7.1 [after: 6.4] 更新文件：
+  - 根目錄 `CLAUDE.md` 的同版號規則註明只適用 backend、backend-go、platform 三條發版線。
+  - `infra/README.md` 補上人工補發 tag 與 Release 的流程，涵蓋兩種情況：步驟拒絕建立 tag，但確認這次的 commit 是這個版號最後成功更新 stack 的 run；tag 已推送、Release 沒有建立。
+  - 第五輪的 🔴「tag 已推送但 Release 失敗時補不回」與 🟡「歷史掃描可能保守地拒絕」移到 #133，在 #133 留言記錄。
+  - **驗證**：`grep -n "人工補發" infra/README.md` 與 `grep -n "只適用 backend" CLAUDE.md` 各列出一處，#133 的留言連結記在這個任務底下。
+  - 執行紀錄（2026-12-13）：`infra/README.md` 的「`deploy` 失敗時」那項補上「人工補發 tag 與 Release」（步驟拒絕時在 Actions 確認後以 `git tag`、`git push` 與 `gh release create <tag> --title "<元件> v<版號>" --generate-notes` 補發；tag 已存在只補 Release，不移動 tag）；`CLAUDE.md` 的同版號規則註明只適用三條發版線、web 的 CD 沒有這些比對。`grep -n "人工補發" infra/README.md` 與 `grep -n "只適用 backend" CLAUDE.md` 各列出一處。兩則審查意見移到 #133：https://github.com/leoho0722/naver-blog-image-downloader/issues/133#issuecomment-7670974646。
