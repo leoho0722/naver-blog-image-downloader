@@ -56,6 +56,13 @@ const (
 // worker 看到它就以逾時失敗收斂任務，保存的是既有的「AI 解析逾時」說明，這個錯誤的文字不會顯示給使用者。
 var errExtractionDeadline = errors.New("解析期限已到")
 
+// AI 解析器相關的錯誤。
+var (
+	// ErrParserUnavailable 代表 AI 解析器尚未設定或初始化失敗。
+	// 遇到它時，worker 不會解析文章，也不會寫入假的成功結果。
+	ErrParserUnavailable = errors.New("AI 解析器尚未設定")
+)
+
 // PhotoParser 解析一篇文章，結果交給 worker 保存。
 type PhotoParser interface {
 	// Parse 解析一篇文章 (第二個參數是正規化後的文章網址)，回傳照片結果、診斷資料 (每次模型呼叫的用量與結果分類、
