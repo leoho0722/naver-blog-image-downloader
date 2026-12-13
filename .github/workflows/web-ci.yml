@@ -193,6 +193,7 @@ jobs:
       # 不執行任何相依套件的安裝腳本：這個 job 的 checkout 保留了推送用的 App token（在 .git/config），Prettier 不需要安裝腳本。
       # 注意 --ignore-scripts 只是減少不必要執行的程式，不是把 PR 的程式隔離在外：Prettier 的版本來自 PR 分支的 pnpm-lock.yaml，
       # 執行 pnpm format 時也會載入 PR 分支上的 Prettier 設定檔（例如 prettier.config.js）與 plugin，這些都可能是可執行的程式。
+      # pnpm 本身的版本也一樣：Setup pnpm 依 PR 分支的 apps/web/package.json 的 packageManager 安裝 pnpm。
       # 這樣的風險可以接受：這個 job 只在來自本 repo 的 PR 上執行（PR 作者本來就有寫入權限，fork 的 PR 不會進來），
       # 而且 App 沒有 Workflows 權限、推不動 workflow 檔，所以風險和原本用可寫入的 GITHUB_TOKEN 推回時相同。
       # NODE_AUTH_TOKEN 用 GITHUB_TOKEN，它只有讀取 GitHub Packages 的權限，讀取 @leoho0722 的套件就夠了

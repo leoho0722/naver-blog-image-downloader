@@ -50,16 +50,29 @@
 - **deploy job（Deploy to GitHub Pages）**：維持不 checkout、不執行任何 repo 內的程式、只有 `pages: write` 與 `id-token: write`、`environment: github-pages`。另外以 job 輸出 `run_attempt: ${{ github.run_attempt }}`，並以 `on.workflow_call.outputs.run_attempt` 交給 Web CD，作用和 `deploy-component.yml` 的 deploy job 輸出相同：讓發版流程判斷是不是只重跑了 release。
 - **來源條件**：兩個 job 的 `if` 都是四個來源條件，和其他 CD 的 job 逐字相同。
 - **為什麼保留 `deploy-pages.yml` 這個檔名**：主 spec `web-legacy-redirects` 的「SPA fallback for direct URL entry on GitHub Pages」直接寫了 `deploy-pages.yml` 會複製 `404.html`，保留檔名就不必改那條需求；部署 Pages 的權限也和 Web CD 其他 job 分在不同檔案，比較容易審閱。
-- **拿掉手動觸發（擁有者同意依此預設實作）**：手動執行會繞過版號關卡，讓沒有對應 tag 的內容上線。要重新部署時，改在 Web CD 那次 run 的頁面選「Re-run failed jobs」或「Re-run all jobs」；`infra/README.md` 寫明這個做法。
+- **拿掉手動觸發（擁有者同意依此預設實作）**：手動執行會繞過版號關卡，讓沒有對應 tag 的內容上線。要重新部署時，改在 Web CD 那次 run 的頁面選「Re-run all jobs」（只重跑失敗的 job 會被拒絕，見下一個決策）；`infra/README.md` 寫明這個做法。
   - 重跑沿用原本那次執行的 workflow 檔：暫時性的失敗（網路、GitHub Pages 暫時不可用）可以直接重跑；接線錯誤（例如漏傳 secret）修好之後，重跑舊的 run 不會載入修正，要讓含修正的 commit 觸發新的 Web CD run。
 - **替代方案**：
   - 把建置與部署直接寫成 `web-cd.yml` 的 job：不採用，理由是要改 `web-legacy-redirects` 的需求，而且部署權限會和發版權限混在同一個檔案。
   - 保留 `workflow_dispatch` 但限制只能部署已有 tag 的版本：不採用，多一條要看守的路徑，而重跑 Web CD 已經能涵蓋重新部署的需要。
 
+### 部署 Pages 前確認版號關卡來自同一次執行
+
+- **狀態**：PR #147 的審查（LKAIKit 與 code review）發現後於 2026-12-13 加入。
+- **問題**：「Re-run failed jobs」不會重跑已成功的 job，那些 job 沿用上一次執行的輸出（GitHub 文件：「Jobs that aren't included keep their outputs from the previous attempt」）。run A 的 `version` 成功、`pages` 失敗，之後 run B 部署並發布了較新的網站；這時對 A 選「Re-run failed jobs」，`pages` 會沿用 A 第一次執行時 `skip == 'false'` 的判斷，把 A 的內容部署上去，覆蓋 B 的網站。`deploy-pages.yml` 建置前只確認 commit 位於 `main`，A 仍是 `main` 的祖先，擋不住。release 在同一次執行裡看到 `RUN_ATTEMPT` 等於 `DEPLOY_RUN_ATTEMPT`，可能還會替 A 的版號建立 tag。
+- **做法**：
+  - `version` job 多輸出 `run_attempt: ${{ github.run_attempt }}`（版號關卡是第幾次執行）。
+  - `pages` job 以 `with` 把它傳給 `deploy-pages.yml` 的必填輸入 `version_run_attempt`。
+  - `deploy-pages.yml` 的 build 與 deploy 兩個 job 的第一個步驟都是 Refuse a version check from an earlier attempt：`version_run_attempt` 不等於這次的 `github.run_attempt` 就以 `::error::` 失敗，要求改選「Re-run all jobs」，不建置、不部署。兩份腳本逐字相同；這一步不 checkout、只比較兩個數字，deploy job 仍不執行 repo 內的程式。
+  - 兩個 job 都檢查，是因為只有 deploy 失敗時，「Re-run failed jobs」可能只重跑 deploy、沿用舊的 artifact。
+- **結果**：要部署網站，版號關卡（tag 是否存在、版號是否為 `main` 宣告的版號、部署內容是否等於 `main`）一定是同一次執行的判斷。「Re-run all jobs」會重跑 `version`，A 的版號或內容已被 `main` 取代時在建置前失敗或略過。
+- **只重跑 release**：`pages` 成功、只有 `release` 失敗時，「Re-run failed jobs」只重跑 release；`deploy_run_attempt` 取自 `pages` 這個呼叫 reusable workflow 的 job 的輸出，GitHub 文件沒有寫明重跑時一定拿得到。拿不到時 release-component.yml 的輸入檢查會失敗，不會建立 tag；文件因此對 Web CD 一律建議「Re-run all jobs」（會再部署一次相同的內容）。
+- **替代方案**：比照 `deploy-component.yml` 的 deploy job，在部署前重新比對版號與部署內容：不採用。deploy job 要 checkout 並執行比對腳本、`deploy-pages.yml` 要多收版號與部署內容等輸入，而同一次執行的版號關卡已經做了這些比對，只要拒絕沿用舊的結果就夠了。
+
 ### Web CD 的 job 結構：version → pages → release
 
-- **`version` job**（沿用現在的 job 名稱，`ubuntu-latest`）：`permissions: contents: read`。輸出 `skip`、`tag`、`version`、`deploy_content_paths`。
-- **`pages` job**：`needs: version`，`if` 是四個來源條件加 `needs.version.outputs.skip == 'false'`。以 `uses: ./.github/workflows/deploy-pages.yml` 呼叫。job 授予巢狀 job 需要的最大權限：`contents: read`、`packages: read`、`pages: write`、`id-token: write`。以指名方式傳入建置要用的兩個 secret（`VITE_API_BASE_URL`、`VITE_API_STAGE`），不用 `secrets: inherit`。
+- **`version` job**（沿用現在的 job 名稱，`ubuntu-latest`）：`permissions: contents: read`。輸出 `skip`、`tag`、`version`、`deploy_content_paths`、`run_attempt`（見「部署 Pages 前確認版號關卡來自同一次執行」）。
+- **`pages` job**：`needs: version`，`if` 是四個來源條件加 `needs.version.outputs.skip == 'false'`。以 `uses: ./.github/workflows/deploy-pages.yml` 呼叫，`with` 只有 `version_run_attempt: ${{ needs.version.outputs.run_attempt }}`。job 授予巢狀 job 需要的最大權限：`contents: read`、`packages: read`、`pages: write`、`id-token: write`。以指名方式傳入建置要用的兩個 secret（`VITE_API_BASE_URL`、`VITE_API_STAGE`），不用 `secrets: inherit`。
 - **`release` job**：`needs: [version, pages]`，`if` 同 `pages`。以 `uses: ./.github/workflows/release-component.yml` 呼叫，`permissions: contents: write`。傳入的值：
 
   | 輸入 | 值 |
@@ -182,11 +195,12 @@
   - 部署期間才合併的，較舊 commit 的 run 在建立 tag 前失敗。
   - 兩種情況都不建立 tag，由較新 commit 的 run 部署並建立 tag。訊息與其他三條線相同。
 - `apps/web/package.json` 的頂層 `version` 讀不到、不是三段，或 sed 與 Node.js 讀到的值不同時，`version` job 在建置前失敗。
+- 只重跑失敗的 job、沿用較早一次執行的版號關卡時，`deploy-pages.yml` 在建置與部署前失敗，要求改選「Re-run all jobs」，網站與 tag 都不變。
 - 失敗與 warning 的訊息不印出 secret 的值。
 
 **介面：**
 
-- `deploy-pages.yml`：`on: workflow_call`。沒有 inputs；secrets 是 `VITE_API_BASE_URL`、`VITE_API_STAGE`；outputs 是 `run_attempt`。
+- `deploy-pages.yml`：`on: workflow_call`。inputs 只有必填的 `version_run_attempt`（版號關卡是第幾次執行）；secrets 是 `VITE_API_BASE_URL`、`VITE_API_STAGE`；outputs 是 `run_attempt`。
 - `release-component.yml`：`version_format` 允許 `package-json`。
 
 **驗收：**
@@ -217,8 +231,8 @@
 - [共用發版流程的錯誤訊息寫的是「更新 stack」] → 「只重跑 release」失敗時的訊息要求確認「哪個 run 最後更新了 stack」，對 Web 來說是「最後部署了網站」。這次不改共用訊息（會改變三條後端線的訊息），在 `infra/README.md` 的 Web CD 段落說明對應關係。
 - [合併後的第一個 Web CD run 失敗] → 網站在 `pages` 成功之前維持原本的內容，失敗不會讓網站下線：
   - 暫時性的原因：
-    - `pages` 之前失敗：排除原因後以「Re-run failed jobs」重跑。
-    - `release` 失敗：網站已是 `1.8.2`，只少 tag，排除原因後重跑 release，做法和其他三條線相同。
+    - `pages` 之前失敗：排除原因後以「Re-run all jobs」重跑（「Re-run failed jobs」會被 `deploy-pages.yml` 拒絕）。
+    - `release` 失敗：網站已是 `1.8.2`，只少 tag，排除原因後以「Re-run all jobs」重跑（會再部署一次相同的內容，再建立 tag）。
   - 接線錯誤（這個 change 寫錯的 workflow）：重跑會沿用原本那次執行的 workflow 檔、不會載入修正。Web CI 只在 `apps/web/**` 或 `web-ci.yml` 變動時執行，只改 workflow 的修正合併後不會觸發 Web CD；所以修正的 PR 要一併放進會觸發 Web CI 的變動（例如改到 `apps/web` 底下的檔案），或等下一個這樣的 commit 合併。那個 commit 的 Web CD run 會載入修正；`1.8.2` 還沒有 tag，所以它照常通過版號關卡、部署並建立 tag，不必再 bump。（任務 3.1 撰寫文件時發現原本少了「要觸發 Web CI」這個條件，於 2026-12-13 補上。）`release` 失敗時網站已是 `1.8.2`，新 run 會以修正 commit 再部署一次相同的網站內容，tag 建在修正 commit 上。
 - [`packageManager` 讓本機的 pnpm 自動切換版本] → pnpm 10 看到 `packageManager` 時會切換到指定版本，需要網路。`apps/web/CLAUDE.md` 寫明；devcontainer 內實測 `pnpm install --frozen-lockfile` 通過才算完成。
 - [和 #139 修改同一條需求] → #139 要修正「Release workflows deploy only the latest content of a version」的措辭，這個 change 的 delta spec 也以 MODIFIED 改寫同一條需求（以 2026-12-13 main 的文字為底）。#139 若先合併，這個 change 封存前要以 `/spectra-ingest` 把 MODIFIED 區塊換成 #139 之後的文字再加上 Web 的內容（tasks 5.1）。

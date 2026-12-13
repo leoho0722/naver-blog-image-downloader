@@ -84,7 +84,7 @@ pnpm format:check                      # 檢查格式是否正確（CI 用）
 
 **GitHub Secrets**（需手動設定於 monorepo）：`VITE_API_BASE_URL`、`VITE_API_STAGE`（建置網站用，不在 repo 裡，不算部署內容：改了要重新發版才會生效）、四個 `LKAI_*`（`LKAI_ANTHROPIC_API_KEY`、`LKAI_OPENAI_API_KEY`、`LKAI_GEMINI_API_KEY`、`LKAI_CODEX_ACCESS_TOKEN`，撰寫 Release Notes 用，都是選填）、`AUTOFIX_APP_PRIVATE_KEY`（Web CI 修正 job 用的 GitHub App 私鑰）。另需設定 repo 變數 `AUTOFIX_APP_CLIENT_ID`（GitHub App 的 Client ID），兩者詳見 [`infra/README.md`](../../infra/README.md) 的「GitHub App 與 repo 設定」。
 
-**發版流程**：bump `apps/web/package.json` 的 `version` → 經 PR merge 到 main → Web CI 綠 → Web CD 部署 GitHub Pages，再建立 tag 與 Release。**沒有 bump 的修改不會上線**：Web CD 會略過、網站不更新，只在 run 的註記輸出 notice 與 warning，所以任何會進到建置結果的修改（部署內容，見上方 Web CD）都要 bump 版號。重新部署要到 Web CD 那次 run 的頁面選「Re-run failed jobs」或「Re-run all jobs」（只適用版號還沒有 tag 的 run；已發布的版號要再修正就再 bump）；改了 `VITE_API_*` secret 也要重新發版才會生效。詳見 [`infra/README.md`](../../infra/README.md) 的「Web CD」。
+**發版流程**：bump `apps/web/package.json` 的 `version` → 經 PR merge 到 main → Web CI 綠 → Web CD 部署 GitHub Pages，再建立 tag 與 Release。**沒有 bump 的修改不會上線**：Web CD 會略過、網站不更新，只在 run 的註記輸出 notice 與 warning，所以任何會進到建置結果的修改（部署內容，見上方 Web CD）都要 bump 版號。重新部署要到 Web CD 那次 run 的頁面選「Re-run all jobs」（「Re-run failed jobs」會沿用第一次執行的版號判斷，Deploy Pages 會拒絕；重跑只適用版號還沒有 tag 的 run，已發布的版號要再修正就再 bump）；改了 `VITE_API_*` secret 也要重新發版才會生效。詳見 [`infra/README.md`](../../infra/README.md) 的「Web CD」。
 
 ## 開發規範
 

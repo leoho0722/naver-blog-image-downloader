@@ -124,12 +124,21 @@ var webCDDeployContentPaths = []string{
 	":(exclude)apps/web/.env.example",
 }
 
-// webCDVersionOutputs 是 version job 的四個輸出 (名稱 -> 運算式)，不多也不少：skip、tag、version 取自版號步驟，部署內容取自 Declare deployed content 步驟。
+// webCDVersionOutputs 是 version job 的五個輸出 (名稱 -> 運算式)，不多也不少：skip、tag、version 取自版號步驟，部署內容取自 Declare deployed content 步驟，
+// run_attempt 是版號關卡這次是第幾次執行 (github.run_attempt)：pages job 把它傳給 deploy-pages.yml，讓它拒絕沿用較早一次執行的版號關卡 (見 webCDPagesCallWith)。
 var webCDVersionOutputs = map[string]string{
 	"skip":                 "${{ steps.version.outputs.skip }}",
 	"tag":                  "${{ steps.version.outputs.tag }}",
 	"version":              "${{ steps.version.outputs.version }}",
 	"deploy_content_paths": "${{ steps.inputs.outputs.deploy_content_paths }}",
+	"run_attempt":          "${{ github.run_attempt }}",
+}
+
+// webCDPagesCallWith 是 pages job 以 with 傳給 deploy-pages.yml 的輸入，剛好一個 (鍵是輸入名稱，值是傳入的值)：
+// version_run_attempt 取自 version job 的輸出 run_attempt。deploy-pages.yml 的兩個 job 都拿它和自己這次的 github.run_attempt 比對，
+// 不同就在建置與部署之前失敗，所以「只重跑失敗的 job」沿用較早一次執行的版號關卡時，不會把網站換成較舊的內容。
+var webCDPagesCallWith = map[string]string{
+	"version_run_attempt": "${{ needs.version.outputs.run_attempt }}",
 }
 
 // webCDPagesPermissions 是 pages job 授予被呼叫的 deploy-pages.yml 的權限，剛好這四個 (權限只能沿呼叫鏈維持或縮小，少了會讓被呼叫的 job 無法啟動，多了就是多授權)：
@@ -504,8 +513,9 @@ func TestWebCDOnlyRunsForMainPushes(t *testing.T) {
 	requireMainCommitVerified(t, webCDVersionJob, steps[webCDVersionJob], true)
 }
 
+// spectra-scenario: delivery-pipelines / Refuse to deploy GitHub Pages with a version check from an earlier attempt
 // TestWebCDVersionJobSettings 確認 version job 的設定：在 ubuntu-latest 執行 (不必開 macOS runner)，permissions 只有 contents: read，不使用 environment，
-// 輸出剛好是 webCDVersionOutputs 的四個 (skip、tag、version 取自版號步驟，deploy_content_paths 取自 Declare deployed content 步驟)；
+// 輸出剛好是 webCDVersionOutputs 的五個 (skip、tag、version 取自版號步驟，deploy_content_paths 取自 Declare deployed content 步驟，run_attempt 取自 github.run_attempt)；
 // 這個 job 只讀 repo：不引用任何 secret，不安裝套件 (不呼叫 checkout 以外的 action，也不執行套件管理工具)，不執行 repo 裡的程式。
 func TestWebCDVersionJobSettings(t *testing.T) {
 	workflow, steps := loadWebCD(t)
@@ -792,9 +802,11 @@ func TestWebCDSkipsPagesAndReleaseWhenVersionIsReleased(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Release a new web version
 // spectra-scenario: delivery-pipelines / Refuse a web version that cannot be read consistently
+// spectra-scenario: delivery-pipelines / Refuse to deploy GitHub Pages with a version check from an earlier attempt
 // TestWebCDPagesJobCallsDeployPages 確認 pages job 以 ./.github/workflows/deploy-pages.yml 呼叫部署 GitHub Pages 的 reusable workflow，而且只是呼叫：
 //   - 只依賴 version job (版號讀不出來、Node.js 比對不同或 tag 已存在時，version 失敗或 skip 是 true，pages 不會建置網站)；
-//   - 沒有 runs-on、steps、environment、timeout-minutes 與 continue-on-error；傳入的輸入都是 deploy-pages.yml 宣告過的 (它沒有輸入，所以 with 是空的)；
+//   - 沒有 runs-on、steps、environment、timeout-minutes 與 continue-on-error；with 剛好是 webCDPagesCallWith 的一個輸入 version_run_attempt (取自 version job 的輸出 run_attempt，
+//     deploy-pages.yml 用它拒絕沿用較早一次執行的版號關卡)，而且是 deploy-pages.yml 宣告過的必填輸入；
 //   - permissions 剛好是 webCDPagesPermissions 的四個 (contents: read、packages: read、pages: write、id-token: write)，
 //     這是被呼叫的 build 與 deploy 兩個 job 需要的最大權限，權限只能沿呼叫鏈維持或縮小；
 //   - secret 以指名方式逐一傳入，剛好是 VITE_API_BASE_URL 與 VITE_API_STAGE，每個都是同名的 ${{ secrets.<名稱> }}，不使用 secrets: inherit，
@@ -807,8 +819,8 @@ func TestWebCDPagesJobCallsDeployPages(t *testing.T) {
 	job := mustJob(t, workflow, webCDPagesJob)
 
 	given := requireReusableCall(t, workflow, webCDPagesJob, deployPagesFile, pages)
-	if len(given) != 0 {
-		t.Errorf("pages job 不傳任何輸入 (%s 沒有輸入)，實際傳入了 %v", deployPagesFile, given)
+	if !maps.Equal(given, webCDPagesCallWith) {
+		t.Errorf("pages job 的 with 必須剛好是 %v (版號關卡這次是第幾次執行，取自 version job 的輸出；deploy-pages.yml 拿它和自己這次的執行次數比對，不同就不建置也不部署)，實際是 %v", webCDPagesCallWith, given)
 	}
 	webCDRequireCallOnly(t, job, webCDPagesJob)
 

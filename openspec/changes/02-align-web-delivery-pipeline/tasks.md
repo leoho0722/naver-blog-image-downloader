@@ -77,7 +77,12 @@
   - `apps/web/CLAUDE.md`：發版流程改成「bump 版號 → PR → Web CI → Web CD 部署並建立 tag」，並註明 `packageManager` 會讓本機 pnpm 自動切換版本。
 
   驗證：內容審閱。以 `git grep -n "Deploy Pages"` 確認現行文件（`openspec/changes/archive` 與主 spec 的 `@trace` 除外）沒有「push 就部署」的說法。
-- [ ] 3.2 [after: 3.1] 完整檢查：
+- [x] 2.6 [after: 2.3] 依 design「部署 Pages 前確認版號關卡來自同一次執行」，拒絕沿用較早一次執行的版號關卡：
+  - 測試先行：`deploy_pages_test.go` 改成 `on.workflow_call.inputs` 只有必填的 `version_run_attempt`；build 與 deploy 的第一個步驟都是 Refuse a version check from an earlier attempt，兩份 `run` 逐字相同、env 分別取 `inputs.version_run_attempt` 與 `github.run_attempt`；deploy job 除了這一步沒有其他 `run`、仍不 checkout；以 bash 實際執行這段腳本，相同時結束碼 0，不同或空白時以 `::error::` 失敗（spec 範例「Re-running only the failed Pages job after web-v1.8.3 was released」）。`web_cd_test.go` 改成 `version` job 輸出五個（多 `run_attempt: ${{ github.run_attempt }}`），`pages` 的 `with` 只有 `version_run_attempt: ${{ needs.version.outputs.run_attempt }}`。
+  - 實作：`deploy-pages.yml` 與 `web-cd.yml` 照上面的測試修改，兩個檔頭的重跑說明改成一律「Re-run all jobs」。
+  - 驗證：先確認新測試在現行 workflow 上失敗，改完後 `infra/contract` 的 `go test -race -count=1 ./...` 通過、`actionlint` 沒有錯誤。
+- [x] 3.3 [after: 2.6, 3.1] 依 design「部署 Pages 前確認版號關卡來自同一次執行」更新文件：`infra/README.md` 的 Web CD 一節與 `apps/web/CLAUDE.md` 的重新部署說明改成 Web CD 一律選「Re-run all jobs」，並說明只重跑失敗的 job 會被拒絕的原因；`infra/README.md` 的 workflow 一覽與 `infra/contract/workflows` 那列補上這個看守。驗證：內容審閱；`git grep -n "Re-run failed jobs"` 確認 Web 相關的段落沒有建議只重跑失敗的 job。
+- [ ] 3.2 [after: 3.1, 3.3] 完整檢查：
   - 在 devcontainer `boring_dijkstra` 內，對 `infra/contract` 執行 `gofmt -l .`（沒有輸出）、`go vet ./...`、`go test -race -count=1 ./...`。
   - 在 devcontainer 內，對 `apps/web` 執行 `pnpm install --frozen-lockfile`、`pnpm test`、`pnpm build`。
   - 在主機執行 `actionlint`。

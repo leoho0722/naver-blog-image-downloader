@@ -2,7 +2,7 @@
 
 ### Requirement: Web CD deploys GitHub Pages only for a new web version
 
-GitHub Pages SHALL be deployed only by Web CD, and only after Web CI succeeded for a `push` to `main` as required for every release workflow. A push to `main` SHALL NOT deploy GitHub Pages by itself, and no manually started workflow SHALL deploy GitHub Pages. Web CD SHALL read the top-level `version` of `apps/web/package.json` in the verified commit. It SHALL build the GitHub Pages artifact from the verified commit and deploy it only when that version has no `web-v<version>` tag. It SHALL create the `web-v<version>` tag and the Release titled `Web v<version>` on the verified commit only after the deployment succeeded. When the version already has a tag, Web CD SHALL succeed without building or deploying the site and without creating a tag or Release, and the site SHALL keep serving the content that was last deployed. When the deployment fails, Web CD SHALL create no tag or Release. Web CD SHALL fail before building the site when `apps/web/package.json` does not declare exactly one top-level `version` that is a three-part version, or when a second reading of the same file with Node.js returns a different value.
+GitHub Pages SHALL be deployed only by Web CD, and only after Web CI succeeded for a `push` to `main` as required for every release workflow. A push to `main` SHALL NOT deploy GitHub Pages by itself, and no manually started workflow SHALL deploy GitHub Pages. Web CD SHALL read the top-level `version` of `apps/web/package.json` in the verified commit. It SHALL build the GitHub Pages artifact from the verified commit and deploy it only when that version has no `web-v<version>` tag. It SHALL create the `web-v<version>` tag and the Release titled `Web v<version>` on the verified commit only after the deployment succeeded. When the version already has a tag, Web CD SHALL succeed without building or deploying the site and without creating a tag or Release, and the site SHALL keep serving the content that was last deployed. When the deployment fails, Web CD SHALL create no tag or Release. Web CD SHALL fail before building the site when the top-level `version` of `apps/web/package.json` cannot be read as a single three-part version, or when a second reading of the same file with Node.js returns a different value. Every attempt that builds or deploys GitHub Pages SHALL use the version check made in that same attempt: when a re-run reuses the version check of an earlier attempt, Web CD SHALL fail before building or deploying the site, and the site and the `web-v` tags SHALL stay unchanged.
 
 #### Scenario: Release a new web version
 
@@ -41,8 +41,20 @@ GitHub Pages SHALL be deployed only by Web CD, and only after Web CI succeeded f
 
 #### Scenario: Refuse a web version that cannot be read consistently
 
-- **WHEN** `apps/web/package.json` of the verified commit does not declare exactly one top-level three-part `version`, or Node.js reads a different value from the same file
+- **WHEN** the top-level `version` of `apps/web/package.json` in the verified commit cannot be read as a single three-part version, or Node.js reads a different value from the same file
 - **THEN** Web CD fails before building the site and creates no tag or Release
+
+#### Scenario: Refuse to deploy GitHub Pages with a version check from an earlier attempt
+
+- **GIVEN** a Web CD run whose version check succeeded and whose GitHub Pages deployment failed
+- **WHEN** only the failed jobs of that run are re-run, reusing the version check of the earlier attempt
+- **THEN** Web CD fails before building or deploying the site, asks for all jobs to be re-run, and the site and the `web-v` tags stay unchanged
+
+##### Example: Re-running only the failed Pages job after web-v1.8.3 was released
+
+- **GIVEN** run A for web `1.8.2` failed in the GitHub Pages deployment, and run B later deployed web `1.8.3` and created `web-v1.8.3`
+- **WHEN** someone re-runs only the failed jobs of run A
+- **THEN** run A fails before building the site, GitHub Pages still serves `1.8.3`, and no `web-v1.8.2` tag is created
 
 ##### Example: Reading the web version
 

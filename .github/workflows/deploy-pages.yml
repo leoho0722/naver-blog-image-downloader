@@ -6,7 +6,11 @@ name: Deploy Pages
 # 這個檔案沒有手動執行的入口，自己也不會被任何事件直接觸發（on 只有 workflow_call）。
 #
 # 為什麼沒有手動觸發：手動執行會繞過版號關卡，讓沒有對應 tag 的內容上線。
-# 要重新部署時，到 Web CD 那次 run 的頁面選「Re-run failed jobs」或「Re-run all jobs」。
+# 要重新部署時，到 Web CD 那次 run 的頁面一律選「Re-run all jobs」，不要選「Re-run failed jobs」：
+# 只重跑失敗的 job 時，已成功的 job（例如 Web CD 的 version job）不會重跑，沿用上一次執行的輸出。
+# 例如 run A 的 version 成功、pages 失敗，之後 run B 部署並發布了較新的網站；這時只重跑 A 失敗的 pages，會沿用 A 當時「要部署」的判斷，把 A 較舊的內容部署上去，蓋掉 B 的網站。
+# 所以兩個 job 的第一個步驟（Refuse a version check from an earlier attempt）都會比對：版號關卡是第幾次執行（輸入 version_run_attempt）要等於這次的 github.run_attempt，
+# 不同就在建置與部署之前失敗，並要求改選「Re-run all jobs」；Re-run all jobs 會重跑 version，版號或部署內容已被 main 取代時，在建置之前就失敗或略過。
 # 重跑沿用原本那次執行的 workflow 檔：暫時性的失敗（網路、GitHub Pages 暫時不可用）重跑就能過；
 # 接線錯誤（例如漏傳 secret）修好之後，重跑舊的 run 不會載入修正，要讓含修正的 commit 觸發新的 Web CD run。
 #
@@ -15,13 +19,21 @@ name: Deploy Pages
 # （理由和 deploy-component.yml 檔頭「這裡刻意不設任何 concurrency」相同）。
 #
 # 建置的是 Web CI 驗證過的那個 commit（workflow_run.head_sha），建置前先確認它位於 main；不在 main 上就失敗，不建置、不部署。
+# 兩個 job 的第一個步驟都是 Refuse a version check from an earlier attempt，在 checkout、建置與部署之前先確認版號關卡是這次執行做的判斷。
 # 兩個 job 的 if 是四個來源條件（觸發端 CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main），和 deploy-component.yml 的 build job 相同。
 #
 # 檔名保留 deploy-pages.yml：主 spec web-legacy-redirects 直接寫了這個檔名會複製 404.html，保留檔名就不必改那條需求。
 on:
   # 只有 workflow_call，沒有 push 與 workflow_dispatch
   workflow_call:
-    # 沒有 inputs：呼叫端不能傳入任何參數，網站內容只來自觸發的 commit
+    # 只有一個輸入 version_run_attempt，沒有其他參數可以傳入：網站內容仍然只來自觸發的 commit
+    inputs:
+      # Web CD 的 version job（版號關卡）是第幾次執行，呼叫端取自 version job 的輸出 run_attempt。
+      # 兩個 job 的第一個步驟拿它和這次的 github.run_attempt 比對，不同就拒絕建置與部署（原因見檔頭）
+      version_run_attempt:
+        description: "Web CD 的 version job（版號關卡）是第幾次執行，必須等於這次的執行次數"
+        required: true
+        type: string
     secrets:
       # 建置網站用的 API 位址，由 Web CD 以同名的 secrets 運算式指名傳入（不整包繼承）。
       # required: true 讓沒有傳入的呼叫端一開始就失敗；它只檢查有沒有傳入、不檢查值，
@@ -58,6 +70,24 @@ jobs:
       contents: read
       packages: read
     steps:
+      # 確認版號關卡（Web CD 的 version job）的判斷是這次執行做的，不是沿用較早一次執行的結果，否則在建置之前就失敗。
+      # 和 deploy job 的同名步驟逐字相同（deploy_pages_test.go 會比對），改一邊要兩邊一起改。
+      # 這個步驟排在 checkout 之前：不需要 repo 的任何檔案，只比較 env 傳進來的兩個數字，不執行 repo 裡的程式。
+      # build 與 deploy 兩個 job 各檢查一次：只有 deploy 失敗時，「Re-run failed jobs」可能只重跑 deploy、沿用舊的 artifact，
+      # 所以 deploy 不能只靠 build 的檢查；也不能只檢查 deploy，否則舊的內容會先被建置出來。
+      - name: Refuse a version check from an earlier attempt
+        env:
+          # 版號關卡（Web CD 的 version job）是第幾次執行，取自呼叫端傳入的輸入
+          VERSION_RUN_ATTEMPT: ${{ inputs.version_run_attempt }}
+          # 這個 job 這次是第幾次執行
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ "$VERSION_RUN_ATTEMPT" != "$RUN_ATTEMPT" ]; then
+            echo "::error::這次是第 ${RUN_ATTEMPT} 次執行，但版號關卡（Web CD 的 version job）的判斷來自第 ${VERSION_RUN_ATTEMPT:-（空白）} 次執行。只重跑失敗的 job 會沿用舊的判斷，main 之後若已部署較新的網站，會被這次覆蓋，所以這次不建置也不部署。請到這次 Web CD 的 run 頁面選「Re-run all jobs」，讓版號關卡重新判斷"
+            exit 1
+          fi
+          echo "版號關卡是這次（第 ${RUN_ATTEMPT} 次）執行的判斷"
+
       - name: Checkout
         uses: actions/checkout@v6
         with:
@@ -137,7 +167,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
-    # 只有這個 job 能部署 Pages；它不 checkout、不安裝任何套件，不執行第三方套件的程式碼
+    # 只有這個 job 能部署 Pages；它不 checkout、不安裝任何套件，不執行第三方套件的程式碼，唯一的 run 步驟是第一個步驟（只比較兩個數字，見該步驟的說明）
     permissions:
       pages: write
       id-token: write
@@ -148,6 +178,23 @@ jobs:
       # 這個 deploy job 是第幾次執行：Web CD 經由 workflow_call 的 outputs 取得它，和 release 自己的執行次數比，判斷是不是只重跑了 release
       run_attempt: ${{ github.run_attempt }}
     steps:
+      # 確認版號關卡（Web CD 的 version job）的判斷是這次執行做的，不是沿用較早一次執行的結果，否則在部署之前就失敗。
+      # 和 build job 的同名步驟逐字相同（deploy_pages_test.go 會比對），改一邊要兩邊一起改。
+      # 這個 job 持有部署與 OIDC 權限，所以這一步不 checkout、不執行 repo 裡的任何程式，只比較 env 傳進來的兩個數字。
+      # 為什麼這裡還要再檢查一次：只有 deploy 失敗時，「Re-run failed jobs」可能只重跑 deploy、沿用 build 較早一次執行上傳的 artifact，那份 artifact 可能已經過時。
+      - name: Refuse a version check from an earlier attempt
+        env:
+          # 版號關卡（Web CD 的 version job）是第幾次執行，取自呼叫端傳入的輸入
+          VERSION_RUN_ATTEMPT: ${{ inputs.version_run_attempt }}
+          # 這個 job 這次是第幾次執行
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ "$VERSION_RUN_ATTEMPT" != "$RUN_ATTEMPT" ]; then
+            echo "::error::這次是第 ${RUN_ATTEMPT} 次執行，但版號關卡（Web CD 的 version job）的判斷來自第 ${VERSION_RUN_ATTEMPT:-（空白）} 次執行。只重跑失敗的 job 會沿用舊的判斷，main 之後若已部署較新的網站，會被這次覆蓋，所以這次不建置也不部署。請到這次 Web CD 的 run 頁面選「Re-run all jobs」，讓版號關卡重新判斷"
+            exit 1
+          fi
+          echo "版號關卡是這次（第 ${RUN_ATTEMPT} 次）執行的判斷"
+
       - name: Setup Pages
         uses: actions/configure-pages@v6
 
