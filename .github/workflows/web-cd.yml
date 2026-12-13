@@ -1,69 +1,474 @@
 name: Web CD
 
+# Web 的正式部署與發版：Web CI 在 main 通過後，先判斷這次要不要上線，再部署 GitHub Pages，最後建立 tag 與 Release。
+# 三個 job 依序是：
+# 1. version：讀 apps/web/package.json 的版號，判斷這個版號的 tag（web-v<版號>）是不是已經存在，並確認部署內容沒有被 main 上較新的 commit 取代。
+# 2. pages：呼叫 deploy-pages.yml，建置網站並部署到 GitHub Pages。
+# 3. release：呼叫 release-component.yml，建立 web-v<版號> 的 tag 與 GitHub Release「Web v<版號>」，
+#    Release Notes 涵蓋自上一個 web-v tag 以來 apps/web 的 commit。
+# pages 失敗時 release 不會執行，所以不會建立 tag 與 Release，網站維持原本的內容。
+#
+# 任何 Web 修改都要 bump apps/web/package.json 的版號才會上線：
+# 這裡的「Web 修改」指部署內容的變更：apps/web 底下的檔案，扣掉測試、CLAUDE.md 與 .env.example（見 version job 的 Declare deployed content 步驟）。
+# 版號對應的 tag 已經存在（也就是沒有 bump 版號）時，pages 與 release 都會略過，Web CD 仍是成功結束，網站內容不變，並以 notice 與 warning 提醒：
+# - notice：說明這次略過，並註明自該 tag 以來 apps/web 有沒有變更；
+# - warning：部署內容自該 tag 以來有變更時，列出還沒部署的檔案，要再 bump 版號才會部署；main 宣告的版號還沒有 tag 時也會有 warning。
+# 只改測試、CLAUDE.md 或 .env.example（不算部署內容）時，不會有關於部署內容的 warning。
+#
+# version job 的版號關卡逐字沿用 deploy-component.yml 的 build job 的步驟，和 Backend CD、Backend Go CD、Platform CD 用同一套判斷，
+# 例如 main 上同一個版號已經有較新的部署內容時，較舊 commit 的 run 在建置前就失敗，不會把網站換回舊內容，也不會建立 tag；由較新 commit 的 run 部署並建立 tag。
+# GitHub Actions 的步驟之間不能共用腳本，兩個檔案各留一份，由 infra/contract/workflows/web_cd_test.go 的看守測試確認逐字相同（run 腳本連註解也一樣），改一邊要兩邊一起改。
+# 另外多了兩個步驟：Declare deployed content（寫出 Web 的部署內容）與 Cross-check web version with Node.js（用 Node.js 再讀一次版號交叉比對）。
+#
+# 這個檔案只剩觸發條件、來源條件、版號關卡與呼叫：建置與部署的步驟在 deploy-pages.yml，tag 與 Release 的步驟在 release-component.yml。
+# push 到 main 不會直接部署：deploy-pages.yml 只能被這裡的 pages job 呼叫，沒有手動執行的入口（手動執行會繞過版號關卡，讓沒有對應 tag 的內容上線）。
+#
+# 重新部署：到這次 Web CD 的 run 頁面選「Re-run failed jobs」或「Re-run all jobs」。
+# 重跑沿用原本那次執行的 workflow 檔：暫時性的失敗（網路、GitHub Pages 暫時不可用）重跑就能過；
+# 接線錯誤（例如漏傳 secret）修好之後，重跑舊的 run 不會載入修正，要讓含修正的 commit 觸發新的 Web CD run。
+# 建置網站用的 VITE_API_BASE_URL 與 VITE_API_STAGE 是 secret，不在 repo 裡，不在部署內容的比對範圍：改了 secret 要靠重新發版才會生效。
+#
+# 呼叫的 job 要符合四個來源條件：Web CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
 on:
   workflow_run:
     workflows: [Web CI]
     branches: [main]
     types: [completed]
 
-permissions:
-  contents: write
+# workflow 層級不授予任何權限，由各 job 只宣告需要的權限
+permissions: {}
+
+# 以整個 run 為單位序列化，不取消進行中的部署（取消到一半的 GitHub Pages 部署與發版，風險比等待更高）。
+# 只有「合格的 run」才放進共用的 group web-cd。合格條件和下面三個 job 的 if（以及 deploy-pages.yml 兩個 job 的 if、release-component.yml 的 release job 的 if）的四個來源條件完全相同：
+# Web CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
+# 不合格的 run（例如 fork 從自己的 main 分支發的 PR、手動觸發的 Web CI、main 上失敗的 Web CI）也會觸發這個 workflow，
+# 但三個 job 都會被略過、什麼都不做；而 concurrency 在 job 的 if 判斷之前就生效，
+# 如果它們也進入 web-cd，就會取代正在等待的合法部署，外部人士只要開 fork PR 就能反覆取消正式部署。
+# 所以不合格的 run 改以 run_id 各自放進獨立的 group（web-cd-skipped-<run_id>），不會和任何 run 互相取代。
+# 修改合格條件時，這裡、三個 job 的 if、deploy-pages.yml 兩個 job 的 if 與 release-component.yml 的 release job 的 if 必須一起改。
+# group 的名稱和 Backend CD 的 backend-cd、Backend Go CD 的 backend-go-cd、Platform CD 的 platform-cd 都不同：四條發版線各自序列化，互不等待。
+# 同一個 group 同時只有一個執行中與一個等待中的 run：較新的等待 run 會取代較舊的等待 run。
+# run 的排隊順序取決於 Web CI 跑完的先後，不是 commit 的先後，所以被取代或排在後面的 run，部署的不一定是較新的 commit。
+# 因此要部署時（版號的 tag 還不存在），version job 的版號步驟會比對「這次要部署的版號」和「main 目前宣告的版號」：
+# 不是 main 目前宣告的版號就失敗，不會把網站換回較舊的內容。tag 已存在時直接略過，不部署，所以不比對。
+# 副作用：如果 main 目前宣告的版號對應的 run 剛好被取代而取消，沒有任何 run 會部署它，要到 Actions 頁面重跑那個 run。
+# concurrency 只能放在這裡：deploy-pages.yml 與 release-component.yml 都不設 concurrency，避免兩邊的 group 互相卡死。
+concurrency:
+  group: >-
+    ${{
+    (github.event.workflow_run.conclusion == 'success' &&
+    github.event.workflow_run.event == 'push' &&
+    github.event.workflow_run.head_repository.full_name == github.repository &&
+    github.event.workflow_run.head_branch == 'main')
+    && 'web-cd'
+    || format('web-cd-skipped-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
-  # 先在 ubuntu 判斷要不要發版：版號沒有更新時就此結束，不必開 macOS runner
+  # 先在 ubuntu 判斷要不要部署與發版：版號已經有 tag 時就此結束，不必建置網站，也不必開 macOS runner。
+  # 這個 job 只讀 repo：不引用任何 secret，不安裝任何套件，不執行 repo 裡的程式（Node.js 的交叉比對只執行一小段寫在這裡的程式文字）。
   version:
     name: Check Version
+    # 四個來源條件（見檔頭），和 deploy-component.yml 的 build job 的 if 逐字相同
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
+    # 只讀取 repo 內容，沒有任何寫入權限
+    permissions:
+      contents: read
     outputs:
+      # tag 已存在時為 true：pages 與 release 都會被略過
       skip: ${{ steps.version.outputs.skip }}
+      # 這次要建立的 tag，web-v<版號>
       tag: ${{ steps.version.outputs.tag }}
+      # 這次要部署的版號
       version: ${{ steps.version.outputs.version }}
+      # 部署內容：多行，每行一個 git pathspec；由 Declare deployed content 步驟寫出，release 在建立 tag 之前用它再比對一次
+      deploy_content_paths: ${{ steps.inputs.outputs.deploy_content_paths }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          # 取觸發端 CI 驗證過的那個 commit，不是 main 當下最新的 commit
           ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          # 不把 token 存進 .git/config，這個 job 讀不到任何憑證
+          persist-credentials: false
 
+      # 確認這次的 commit 位於 main，不在 main 上就失敗，不部署也不發版。
+      # 這個步驟和 deploy-component.yml 的 build job 的同名步驟逐字相同（看守測試確認）
       - name: Verify commit is on main
         env:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          # 取不到 origin/main 時 fetch 會失敗，這個步驟跟著失敗，不會放行
+          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch；取不到 origin/main 時這個步驟會失敗，不會放行
           git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
           if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
-            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕判斷要不要發版"
+            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕建置、部署與發版"
             exit 1
           fi
           echo "commit ${HEAD_SHA} 位於 main"
 
-      - name: Extract version from package.json
-        id: version
+      # 宣告 Web 的「部署內容」：這些檔案有變更，就代表網站的內容有變更，要 bump 版號才會上線。
+      # 以多行輸出 deploy_content_paths 寫出（每行一個 git pathspec），後面的 Verify deployed content matches main、
+      # 略過時的 Warn if deployed content changed since the release tag，以及 release job 建立 tag 之前的比對，都取用同一份。
+      # 四行的意思：
+      # - apps/web：整個 Web 的原始碼目錄。vite.config.ts、package.json、pnpm-lock.yaml、.npmrc、.node-version、tsconfig.json、index.html、public、src 等都會影響建置結果，所以都算部署內容；
+      # - 排除 apps/web/src/__tests__：測試檔都放在這裡（vite.config.ts 的測試設定只收這裡的測試檔），不會進到建置結果；
+      # - 排除 apps/web/CLAUDE.md：給 AI 工具讀的說明文件，不會進到建置結果；
+      # - 排除 apps/web/.env.example：環境變數的範例檔，不會進到建置結果。
+      # 只改 vite.config.ts 裡的測試設定也會被當成部署內容的變更，這是保守的取捨：漏算會讓修正永遠不上線，多算只會多一次提醒。
+      # 建置用的 VITE_API_BASE_URL 與 VITE_API_STAGE 是 secret，不在 repo 裡，比對不到。
+      # id 刻意叫 inputs：後面步驟的 env 與 job 的輸出用 steps.inputs.outputs.deploy_content_paths 取得它，
+      # 這樣寫法才會和 deploy-component.yml 的 build job 逐字相同。
+      - name: Declare deployed content
+        id: inputs
         run: |
-          VERSION=$(node -p "require('./apps/web/package.json').version")
-          if [ -z "$VERSION" ]; then
-            echo "::error::無法從 apps/web/package.json 讀取 version 欄位"
+          set -euo pipefail
+
+          # 多行的輸出要用 名稱<<分隔字串 的寫法，到單獨一行的分隔字串為止；分隔字串加上隨機數字，內容裡不會剛好出現一行和它相同的文字。
+          DEPLOY_CONTENT_DELIMITER="deploy_content_paths_end_${RANDOM}${RANDOM}${RANDOM}"
+          {
+            echo "deploy_content_paths<<${DEPLOY_CONTENT_DELIMITER}"
+            echo "apps/web"
+            echo ":(exclude)apps/web/src/__tests__"
+            echo ":(exclude)apps/web/CLAUDE.md"
+            echo ":(exclude)apps/web/.env.example"
+            echo "${DEPLOY_CONTENT_DELIMITER}"
+          } >> "$GITHUB_OUTPUT"
+
+      # 讀版號並判斷這個版號的 tag 是否已經存在，輸出 skip、tag、version 三個值。
+      # 這個步驟和 deploy-component.yml 的 build job 的同名步驟逐字相同（run 腳本連註解也一樣，看守測試確認）；
+      # 差別只在 env：build job 的值取自呼叫端傳入的輸入，這裡沒有輸入可以取，所以寫成字面值。
+      # tag 已存在（版號沒有 bump）時，skip 是 true，不是失敗：pages 與 release 都會略過，Web CD 成功結束。
+      # tag 不存在時，這次的版號必須等於 main 目前宣告的版號，否則失敗，不會把網站換回較舊的內容。
+      - name: Extract version and check release tag
+        id: version
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          # 版號檔的路徑與讀取方式、tag 前綴、tag 已存在時的處理
+          VERSION_FILE: apps/web/package.json
+          VERSION_FORMAT: package-json
+          TAG_PREFIX: web-v
+          ON_TAG_EXISTS: skip
+        run: |
+          set -euo pipefail
+
+          # 從標準輸入讀出版號：pyproject 只讀 [project] 區段裡雙引號的 version，plain-text 是純文字檔，第一行就是版號。
+          # 讀版號的函式 read_version 共有四份：這個步驟、略過時輸出 warning 的步驟、deploy job 的 Verify version is still declared on main，以及 release-component.yml 的 Verify deployed content still matches main before release。
+          # GitHub Actions 的步驟之間不能共用 shell 函式，所以各留一份，四份必須逐字相同，由 infra/contract/workflows 的看守測試確認。
+          # 四份都以 sed 讀取，不執行任何語言環境（deploy job 持有 AWS 憑證，不能執行語言環境）：
+          # 若這裡改用能讀單引號版號的 Python 解析，那種版號檔會在這個步驟通過、建好映像之後才在 deploy job 失敗；
+          # 統一以 sed 讀，讀不到版號的錯誤在建置映像之前就會出現。
+          # 讀第一行用 sed 而不是 head：head 讀完第一行就結束，上游的 git show 若還在寫入會因為管線已關閉而失敗（pipefail 下整個步驟失敗）
+          read_version() {
+            case "$VERSION_FORMAT" in
+              pyproject)
+                # 版號必須以雙引號書寫（version = "X.Y.Z"），單引號或寫在 [project] 以外的區段都讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n '/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}'
+                ;;
+              plain-text)
+                sed -n 1p
+                ;;
+              package-json)
+                # 只讀頂層、縮排兩個空白、以雙引號書寫的 "version": "X.Y.Z"（結尾可以有逗號）；巢狀物件裡的 version 縮排更深，讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n 's/^  "version": "\([^"]*\)",\{0,1\}$/\1/p'
+                ;;
+            esac
+          }
+
+          VERSION=$(read_version < "$VERSION_FILE")
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::${VERSION_FILE} 的版號必須是 X.Y.Z 三段版號，目前是「${VERSION}」"
             exit 1
           fi
-          TAG="web-v${VERSION}"
-          git fetch --tags --force
-          if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
-            echo "::notice::Tag ${TAG} 已存在，跳過發版（版號未更新）"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-  # Release Notes 由 LKAIKit 的 lkai 撰寫，而 lkai 只能在 macOS runner 執行
-  release:
-    name: Tag & Release
+          # 這個版號對應的 tag 名稱：前綴加版號
+          TAG="${TAG_PREFIX}${VERSION}"
+          # 映像標籤：版號加上 commit 前 12 碼。同一版號的不同 commit 會得到不同標籤，不會互相覆蓋
+          IMAGE_TAG="${VERSION}-${HEAD_SHA:0:12}"
+
+          # 先看這個版號有沒有發布過（tag 是否已存在），再決定要不要比對 main 的版號。順序的原因：
+          # - tag 已存在而且 on_tag_exists 是 skip：這次什麼都不會建置、部署，所以不需要比對版號。
+          #   若先比對，沒有 bump 版號的 commit 會在 main 剛好有人 bump 版號時失敗：這種失敗沒有保護作用
+          #   （它的 tag 已存在，略過也不會部署任何東西），卻會讓 main 出現紅色結果、錯誤訊息誤導操作者，也看不到略過的 notice。
+          # - tag 已存在而且 on_tag_exists 是 fail：不論先比對還是先檢查 tag，這次都會失敗，只差在錯誤訊息；
+          #   這裡在發現 tag 已存在時直接失敗，不再比對版號，讓 tag 的判斷自成一個區塊、讀起來最單純。
+          # - tag 不存在：才是真的要部署，必須通過下面的版號比對。
+          #
+          # 同步 remote tag，確保能偵測到已存在的 tag
+          git fetch --tags --force
+          # 這次是否略過建置、部署與發版：預設不略過，只有 tag 已存在而且 on_tag_exists 是 skip 時才改成 true
+          SKIP=false
+          if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
+            # 這個版號已經發布過：fail 要求先 bump 版號；skip 則略過這次的建置、部署與發版
+            if [ "$ON_TAG_EXISTS" != "skip" ]; then
+              echo "::error::Tag ${TAG} 已存在；請先 bump ${VERSION_FILE} 的版號後再部署。這次不會推送映像，也不會更新任何 stack"
+              exit 1
+            fi
+            SKIP=true
+          fi
+
+          # 沒有略過（要部署）時，這次的版號必須就是 main 目前宣告的版號，否則較舊的 commit 可能在較新的版本部署完成之後才輪到，
+          # 把正式環境換回舊版。origin/main 是上一個步驟剛取得的；解析方式和上面取得 VERSION 的方式相同。
+          # 這個檢查在推送映像之前（推送映像是 deploy job 的事，build 失敗時 deploy 不會執行）。
+          # 略過時不比對：略過不會部署任何東西，也就不會把正式環境換回舊版。
+          if [ "$SKIP" = "false" ]; then
+            MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version)
+            if ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::origin/main 的 ${VERSION_FILE} 的版號必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
+              exit 1
+            fi
+            if [ "$VERSION" != "$MAIN_VERSION" ]; then
+              echo "::error::這次 commit 的版號 ${VERSION} 不是 main 目前宣告的版號 ${MAIN_VERSION}：main 上已宣告較新的版號，不能把較舊的 commit 部署到正式環境。這次不會推送映像，也不會更新任何 stack。若版號 ${MAIN_VERSION} 的 CD run 因為被取代而取消，請到 Actions 頁面重跑那個 run"
+              exit 1
+            fi
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "image_tag=${IMAGE_TAG}"
+            echo "skip=${SKIP}"
+          } >> "$GITHUB_OUTPUT"
+
+      # 以 Node.js 再讀一次版號，和上一個步驟用 sed 讀到的版號交叉比對，兩個值不同就失敗，不建置也不部署網站。
+      # 為什麼要比對：共用的版號讀法（read_version）用 sed，因為 release 在 macOS runner 執行，沒有保證可用的 Node.js；
+      # 但 sed 讀 JSON 仍有誤讀的可能（例如 package.json 的排版改變），所以在有 Node.js 的地方（這個 ubuntu job）再用 JSON 解析器讀一次。
+      # 這個步驟不安裝任何套件，也不執行 repo 裡的程式：node -p 只執行下面這一小段程式文字，讀 apps/web/package.json 頂層的 version。
+      # 版號步驟不論略過與否都會輸出 version，所以這個步驟沒有 if，每次都執行。
+      - name: Cross-check web version with Node.js
+        env:
+          # 上一個步驟用 sed 讀到的版號（已確認是 X.Y.Z 三段版號）
+          SED_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # Node.js 讀到的版號：以 JSON 解析 apps/web/package.json，取頂層的 version 欄位。
+          # 檔案不是合法的 JSON 或讀取失敗時，node 會以非零的結束碼結束，這裡改輸出說明並讓步驟失敗
+          if ! NODE_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('apps/web/package.json', 'utf8')).version"); then
+            echo "::error::Node.js 無法讀取 apps/web/package.json 的版號（檔案不是合法的 JSON，或讀取失敗）。這次不會建置網站、不會部署，也不會建立 tag 與 Release"
+            exit 1
+          fi
+
+          if [ "$SED_VERSION" != "$NODE_VERSION" ]; then
+            echo "::error::apps/web/package.json 的版號有兩種讀法，結果不同：sed 讀到「${SED_VERSION}」，Node.js 讀到「${NODE_VERSION}」。請確認頂層的 version 欄位。這次不會建置網站、不會部署，也不會建立 tag 與 Release"
+            exit 1
+          fi
+          echo "版號交叉比對通過：sed 與 Node.js 讀到的都是 ${SED_VERSION}"
+
+      # 要部署時（沒有略過，版號的 tag 還不存在，而且版號等於 main 宣告的版號），部署內容必須等於 origin/main，不同就失敗，不建置、不部署。
+      # 版號步驟只比對版號：前面的 Verify commit is on main 已確認這次的 commit 是 origin/main 的祖先，
+      # 所以內容不同，只可能是 main 上之後的 commit 以同一個版號改了部署內容（部署內容見 Declare deployed content 步驟）。
+      # 這個步驟和 deploy-component.yml 的 build job 的同名步驟逐字相同（看守測試確認）。
+      # deploy-pages.yml 在建置前只確認 commit 位於 main，不再比對部署內容；release-component.yml 在建立 tag 之前會再比對一次，縮小建置與部署期間 main 又前進的時間窗。
+      - name: Verify deployed content matches main
+        if: steps.version.outputs.skip == 'false'
+        env:
+          # 部署內容：每行一個 git pathspec，由 Declare deployed content 步驟輸出
+          DEPLOY_CONTENT_PATHS: ${{ steps.inputs.outputs.deploy_content_paths }}
+        run: |
+          set -euo pipefail
+
+          # 比對部署內容和 main 最新的內容。build job 與 deploy job 各有一份這個步驟，GitHub Actions 的步驟之間不能共用 shell 腳本，
+          # 所以各留一份，兩份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
+          #
+          # 內容不同時讓步驟失敗，不是略過：這次的 commit 部署的是 main 上已經被取代的內容，
+          # 如果照常部署並建立這個版號的 tag，正式環境就會是舊內容；之後 main 上較新的 commit 的 run 只看到版號已經有 tag 就略過，
+          # 新的內容永遠不會部署。失敗就不會建立 tag，main 上較新的 commit 的 run 才會接著部署這個版號。
+          # 這個失敗的紅色結果是這個 run 唯一的提醒，所以錯誤訊息直接寫出之後要怎麼確認。
+
+          # 重新取得 main，才看得到這個 run 開始之後才合併的 commit；
+          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch，取不到時步驟失敗，不會放行
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+
+          # 部署內容：每行一個 git pathspec，空白行略過
+          PATHSPECS=()
+          while IFS= read -r LINE; do
+            if [ -n "$LINE" ]; then
+              PATHSPECS+=("$LINE")
+            fi
+          done <<< "$DEPLOY_CONTENT_PATHS"
+          if [ "${#PATHSPECS[@]}" -eq 0 ]; then
+            echo "::error::沒有收到部署內容的路徑，無法比對部署內容。這次不會推送映像，也不會更新任何 stack"
+            exit 1
+          fi
+
+          # git diff --quiet 的結束碼：0 是沒有差異，1 是有差異，其他是比對指令本身失敗（例如路徑寫法 git 不認得）。
+          # 結束碼先存下來再判斷，結束碼 1 時 set -e 才不會直接中止步驟，三種結果各自輸出自己的說明
+          DIFF_STATUS=0
+          git diff --quiet origin/main HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
+          case "$DIFF_STATUS" in
+            0)
+              echo "部署內容和 main 目前的內容相同"
+              ;;
+            1)
+              echo "::error::部署內容和 main 目前的內容不同：main 上同一個版號已經有較新的部署內容。這次不會推送映像、不會更新任何 stack，也不會建立 tag 或 Release。main 上較新的 commit 的 CD run 會部署這個版號；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不同的檔案列在下面"
+              git diff --name-only origin/main HEAD -- "${PATHSPECS[@]}"
+              exit 1
+              ;;
+            *)
+              echo "::error::無法比對部署內容和 main 目前的內容（git diff 的結束碼是 ${DIFF_STATUS}）。這次不會推送映像，也不會更新任何 stack"
+              exit 1
+              ;;
+          esac
+
+      # 版號已發布而略過時，說明這次沒有建置、部署與發版，並註明自該 tag 以來 apps/web 有沒有變更，
+      # 讓讀的人看出有沒有因為沒有 bump 版號而還沒上線的修改，避免這些變更靜默地等到下一次發版才套用。
+      # 這個步驟和 deploy-component.yml 的 build job 的同名步驟逐字相同（看守測試確認）。
+      - name: Report skipped release
+        if: steps.version.outputs.skip == 'true'
+        env:
+          # 已經發布的 tag
+          TAG: ${{ steps.version.outputs.tag }}
+          # 要留意的路徑，每行一個：整個 apps/web
+          SKIP_NOTICE_PATHS: apps/web
+        run: |
+          set -euo pipefail
+          PATHS=()
+          while IFS= read -r LINE; do
+            if [ -n "$LINE" ]; then
+              PATHS+=("$LINE")
+            fi
+          done <<< "$SKIP_NOTICE_PATHS"
+
+          if [ "${#PATHS[@]}" -eq 0 ]; then
+            echo "::notice::${TAG} 已經發布，版號沒有 bump，這次略過建置、部署與發版"
+            exit 0
+          fi
+
+          echo "::notice::${TAG} 已經發布，版號沒有 bump，這次略過建置、部署與發版；以下逐一列出自 ${TAG} 以來各路徑有沒有變更"
+          # 每個路徑各自檢查、各輸出一行 notice，不把所有路徑合併成一次查詢：
+          # 合併之後只知道「有變更」，分不出是程式、模板還是參數檔
+          for CHECKED_PATH in "${PATHS[@]}"; do
+            # 自該 tag 以來，動到這個路徑的 commit 數
+            CHANGED_COUNT=$(git rev-list --count "${TAG}..HEAD" -- "${CHECKED_PATH}")
+            if [ "$CHANGED_COUNT" -eq 0 ]; then
+              echo "::notice::自 ${TAG} 以來，${CHECKED_PATH} 沒有變更"
+            else
+              echo "::notice::自 ${TAG} 以來，${CHECKED_PATH} 有 ${CHANGED_COUNT} 個 commit 的變更，這些變更要 bump 版號後才會部署"
+            fi
+          done
+
+      # 版號已發布而略過時，順便確認 main 目前宣告的版號有沒有 tag；沒有的話輸出 warning，提醒那個版號可能還沒有部署。
+      # 情境：新版號的 Web CD run 在 group 裡等待，被後來排進來的舊 commit 的 run 取代（只留下 cancelled），
+      # 這個略過的 run 是綠色的，沒有這個提醒就沒有人會發現新版號沒有部署。
+      # 這是獨立的步驟，結論一律是成功，只負責提醒。這個步驟和 deploy-component.yml 的 build job 的同名步驟逐字相同（看守測試確認）。
+      - name: Warn if main's version is unreleased
+        if: steps.version.outputs.skip == 'true'
+        env:
+          # 版號檔的路徑與讀取方式、tag 前綴
+          VERSION_FILE: apps/web/package.json
+          VERSION_FORMAT: package-json
+          TAG_PREFIX: web-v
+        run: |
+          set -euo pipefail
+
+          # 從標準輸入讀出版號：pyproject 只讀 [project] 區段裡雙引號的 version，plain-text 是純文字檔，第一行就是版號。
+          # 這份 read_version 與版號步驟、deploy job 的比對步驟，以及 release-component.yml 的比對步驟逐字相同（原因與看守測試見版號步驟的說明）。
+          # 讀第一行用 sed 而不是 head：head 讀完第一行就結束，上游的 git show 若還在寫入會因為管線已關閉而失敗（pipefail 下整個步驟失敗）
+          read_version() {
+            case "$VERSION_FORMAT" in
+              pyproject)
+                # 版號必須以雙引號書寫（version = "X.Y.Z"），單引號或寫在 [project] 以外的區段都讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n '/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}'
+                ;;
+              plain-text)
+                sed -n 1p
+                ;;
+              package-json)
+                # 只讀頂層、縮排兩個空白、以雙引號書寫的 "version": "X.Y.Z"（結尾可以有逗號）；巢狀物件裡的 version 縮排更深，讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n 's/^  "version": "\([^"]*\)",\{0,1\}$/\1/p'
+                ;;
+            esac
+          }
+
+          # origin/main 與所有 tag 是前面的步驟（Verify commit is on main、版號步驟）已經取得的，這裡不再 fetch。
+          # 讀不到 origin/main 的版號檔、讀到的不是 X.Y.Z 三段版號，都只會走到 else 輸出 warning；
+          # 版號有 tag 時什麼都不輸出（一般的略過說明已由上一個步驟輸出）
+          if MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version) && [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # main 宣告的版號對應的 tag 名稱：前綴加版號，和版號步驟組 tag 名稱的方式相同，所以比對的是完整的 tag（同一個前綴）
+            MAIN_TAG="${TAG_PREFIX}${MAIN_VERSION}"
+            if ! git rev-parse --verify --quiet "refs/tags/${MAIN_TAG}" >/dev/null; then
+              echo "::warning::main 宣告的版號 ${MAIN_VERSION} 還沒有 tag ${MAIN_TAG}，這個版號可能還沒有部署。如果 main 最新 commit 的 CI 還在執行，或有正在執行、等待中的 CD run，等它們跑完再確認；都沒有的話，到 Actions 頁面找到版號 ${MAIN_VERSION} 被取消或失敗的 CD run 重跑"
+            fi
+          else
+            echo "::warning::無法確認 main 宣告的版號是否已經發布：origin/main 的 ${VERSION_FILE} 讀不到 X.Y.Z 三段版號。請到 Actions 頁面與 tag 清單，自行確認 main 最新版號有沒有對應的 CD run 與 tag"
+          fi
+
+      # 版號已發布而略過時，順便確認這次 commit 的部署內容和已發布的 tag 所在的 commit 一樣；
+      # 不一樣的檔案是還沒部署的變更，輸出 warning，提醒要再 bump 版號才會部署。
+      # 情境：版號已經發布之後，又有 commit 改了部署內容卻沒有 bump 版號，略過的 run 是綠色的，沒有這個提醒就沒有人會發現那些變更沒有上線。
+      # 只改部署內容之外的檔案（測試、CLAUDE.md、.env.example）不會警告。
+      # 這是獨立的步驟，結論一律是成功，只負責提醒。這個步驟和 deploy-component.yml 的 build job 的同名步驟逐字相同（看守測試確認）。
+      - name: Warn if deployed content changed since the release tag
+        if: steps.version.outputs.skip == 'true'
+        env:
+          # 已經發布的 tag，由版號步驟輸出
+          TAG: ${{ steps.version.outputs.tag }}
+          # 部署內容：每行一個 git pathspec，由 Declare deployed content 步驟輸出
+          DEPLOY_CONTENT_PATHS: ${{ steps.inputs.outputs.deploy_content_paths }}
+        run: |
+          set -euo pipefail
+
+          # tag 已經由版號步驟的 git fetch --tags --force 取得，checkout 也是完整歷史（fetch-depth: 0），這裡不再 fetch。
+          # 比對的是被檢查的 commit（HEAD）和 tag，不是 origin/main：main 上之後的 commit 不屬於這次 run，它們各自的 run 會提醒。
+          #
+          # 只比對內容還不夠，還要看先後：同一個版號的較新 commit 可能已經先部署，把 tag 建在它身上
+          # （例如較新 commit 的 CI 先跑完，或之後重跑了較舊 commit 的 run）。這時 tag 已經包含這次 commit 的內容，
+          # 兩邊的差異是「這次的 commit 比較舊」，不是「有變更還沒部署」，不能要求維運者再 bump 版號。
+
+          # 部署內容：每行一個 git pathspec，空白行略過
+          PATHSPECS=()
+          while IFS= read -r LINE; do
+            if [ -n "$LINE" ]; then
+              PATHSPECS+=("$LINE")
+            fi
+          done <<< "$DEPLOY_CONTENT_PATHS"
+
+          # 依序判斷，每個會失敗的指令（git diff、git merge-base）都只寫在 if 的條件裡，失敗只會走到下一個分支，不會中止步驟：
+          # - 沒有部署內容的路徑：輸出一行 warning，說明無法確認；
+          # - 內容相同（git diff --quiet 的結束碼是 0）：只輸出一行一般文字。tag 就在這次的 commit 上時也在這裡結束；
+          # - tag 建在比這次 commit 新的 commit 上（git merge-base --is-ancestor HEAD tag 成立）：tag 已包含這次的內容，只輸出一行一般文字；
+          # - tag 所在 commit 比這次的 commit 舊（git merge-base --is-ancestor tag HEAD 成立），而且 git diff --name-only 列出檔案：
+          #   輸出一行 warning（tag 名稱、檔案數、要再 bump 版號），再逐行列出檔案；
+          # - 其他（兩個 commit 分岔、找不到 tag、比對指令失敗）：輸出一行 warning，說明無法比對。
+          # git diff --quiet 的結束碼先存下來（|| 讓 set -e 不中止步驟）：只有 1（有差異）才判斷先後；
+          # 其他非零值是比對指令本身失敗，直接走到最後的「無法比對」，不能因為先後判斷成立就說 tag「已包含」
+          DIFF_STATUS=0
+          if [ "${#PATHSPECS[@]}" -gt 0 ]; then
+            git diff --quiet "refs/tags/${TAG}" HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
+          fi
+          if [ "${#PATHSPECS[@]}" -eq 0 ]; then
+            echo "::warning::沒有收到部署內容的路徑，無法確認 ${TAG} 之後的變更有沒有部署，請檢查呼叫端傳入的設定"
+          elif [ "$DIFF_STATUS" -eq 0 ]; then
+            echo "部署內容和 ${TAG} 相同，沒有還沒部署的變更"
+          elif [ "$DIFF_STATUS" -ne 1 ]; then
+            echo "::warning::無法比對部署內容和 ${TAG}（git diff 的結束碼是 ${DIFF_STATUS}），不確定有沒有還沒部署的變更。請自行確認 ${TAG} 之後部署內容的檔案有沒有變更"
+          elif git merge-base --is-ancestor HEAD "refs/tags/${TAG}"; then
+            echo "${TAG} 建在比這次 commit 新的 commit 上，已包含這次 commit 的部署內容（同一個版號的較新 commit 已經先部署），沒有還沒部署的變更"
+          elif git merge-base --is-ancestor "refs/tags/${TAG}" HEAD && CHANGED_FILES=$(git diff --name-only "refs/tags/${TAG}" HEAD -- "${PATHSPECS[@]}") && [ -n "$CHANGED_FILES" ]; then
+            CHANGED_COUNT=0
+            while IFS= read -r _; do
+              CHANGED_COUNT=$((CHANGED_COUNT + 1))
+            done <<< "$CHANGED_FILES"
+            echo "::warning::部署內容自 ${TAG} 以來有 ${CHANGED_COUNT} 個檔案不同，這些變更還沒有部署，要再 bump 版號才會部署。不同的檔案列在下面"
+            printf '%s\n' "$CHANGED_FILES"
+          else
+            echo "::warning::無法比對部署內容和 ${TAG}（${TAG} 不在這次 commit 的歷史上，或比對指令失敗），不確定有沒有還沒部署的變更。請自行確認 ${TAG} 之後部署內容的檔案有沒有變更"
+          fi
+
+          # 一律以 0 結束：只輸出提醒，不讓略過的 run 失敗
+          exit 0
+
+  # 部署 GitHub Pages：呼叫可重複使用的 deploy-pages.yml，建置網站並部署（建置與部署的步驟都在 deploy-pages.yml）。
+  # 只依賴 version job：版號讀不出來、Node.js 的交叉比對不同、部署內容已被 main 取代（version job 失敗），
+  # 或版號已經有 tag（skip 是 true）時，這個 job 不會執行，不建置也不部署。
+  # if 是四個來源條件（和 version job 的 if 逐字相同）再加上 skip 是 false；deploy-pages.yml 的兩個 job 也有同樣的四個來源條件，修改來源條件時要一起改。
+  pages:
     needs: version
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
@@ -71,53 +476,66 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main' &&
       needs.version.outputs.skip == 'false'
-    runs-on: xcode-27
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.workflow_run.head_sha }}
+    # 授予被呼叫的 workflow 各 job 需要的最大權限：權限只能沿呼叫鏈維持或縮小，少了這裡的權限，被呼叫的 job 就無法啟動。
+    # contents: read 與 packages: read 給建置的 job（讀 repo、從 GitHub Packages 安裝 LeoKit），pages: write 與 id-token: write 給部署的 job。
+    # deploy-pages.yml 的各 job 只會拿到自己需要的部分：建置的 job 沒有部署的權限，部署的 job 沒有讀 repo 的權限。
+    permissions:
+      contents: read
+      packages: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/deploy-pages.yml
+    # 以指名的方式傳入建置網站用的兩個 secret，不使用 inherit：發版用的 LKAI_* 金鑰與帳號 ID 等其他 secret 不會交給建置網站的程式（安裝套件時會執行相依套件的安裝腳本）。
+    # deploy-pages.yml 把兩個都宣告成必填（只檢查有沒有傳入、不檢查值）；repo 的 secret 沒有設定時，傳入的會是空字串，所以要在 repo 的 secret 設定確認它們有值。
+    # 沒有 with：deploy-pages.yml 沒有輸入，網站內容只來自觸發的 commit。
+    secrets:
+      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+      VITE_API_STAGE: ${{ secrets.VITE_API_STAGE }}
 
-      - name: Verify commit is on main
-        env:
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          # 取不到 origin/main 時 fetch 會失敗，這個步驟跟著失敗，不會放行
-          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
-          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
-            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕建立 tag 與 Release"
-            exit 1
-          fi
-          echo "commit ${HEAD_SHA} 位於 main"
-
-      - name: Get commits since last web tag
-        env:
-          TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          git fetch --tags --force
-          PREVIOUS_TAG=$(git tag --list "web-v*" --sort=-version:refname | grep -v "^${TAG}$" | head -n 1 || echo "")
-          if [ -z "$PREVIOUS_TAG" ]; then
-            COMMITS=$(git log --pretty=format:"- %s (%h)" -- apps/web)
-          else
-            COMMITS=$(git log --pretty=format:"- %s (%h)" "${PREVIOUS_TAG}..HEAD" -- apps/web)
-          fi
-          echo "$COMMITS" > "$RUNNER_TEMP/commits.txt"
-
-      - name: Generate release notes
-        uses: ./.github/actions/generate-release-notes
-        with:
-          tag: ${{ needs.version.outputs.tag }}
-          commits_file: ${{ runner.temp }}/commits.txt
-          output_file: ${{ runner.temp }}/release_notes.md
-          anthropic_api_key: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
-          openai_api_key: ${{ secrets.LKAI_OPENAI_API_KEY }}
-          gemini_api_key: ${{ secrets.LKAI_GEMINI_API_KEY }}
-          codex_access_token: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}
-
-      - name: Create release
-        uses: ./.github/actions/create-release
-        with:
-          tag: ${{ needs.version.outputs.tag }}
-          title: "Web v${{ needs.version.outputs.version }}"
-          notes_file: ${{ runner.temp }}/release_notes.md
+  # 發版交給共用的 release-component.yml：Release Notes 由 LKAIKit 的 lkai 撰寫，而 lkai 只能在 macOS runner 執行，
+  # 所以這個 job 只負責呼叫，沒有 runs-on 與 steps；macOS runner、逾時與全部步驟都在 release-component.yml。
+  # 這個 job 只在 pages 成功之後才會執行（needs 有 pages；pages 失敗或被略過時，release 也不會執行），
+  # 所以 GitHub Pages 部署失敗時不會建立 tag 與 Release；if 沒有 always()、failure() 這類會繞過「前一個 job 失敗就不執行」的條件。
+  # if 和 pages job 相同：四個來源條件再加上 skip 是 false。release-component.yml 的 release job 也有同樣的四個來源條件，修改來源條件時要一起改。
+  release:
+    needs: [version, pages]
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main' &&
+      needs.version.outputs.skip == 'false'
+    # 授予被呼叫的 workflow 需要的最大權限：只有建立 tag 與 Release 需要的寫入權限，沒有 id-token；
+    # 權限只能沿呼叫鏈維持或縮小，少了這裡的 contents: write，被呼叫的 job 就無法啟動
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-component.yml
+    with:
+      # 元件名稱，Release 標題是「Web v<版號>」
+      component_name: Web
+      # 這次要建立的 tag，取自 version job 的輸出（web-v<版號>）
+      tag: ${{ needs.version.outputs.tag }}
+      # 這次部署的版號，取自 version job 的輸出
+      version: ${{ needs.version.outputs.version }}
+      # tag 的前綴，tag 是 web-v<版號>。這個前綴和 backend-v、backend-go-v、platform-v 互不為開頭，找「上一個 tag」時不會混到其他發版線的 tag
+      tag_prefix: web-v
+      # Release Notes 涵蓋的路徑：整個 apps/web，和 version job 略過說明的路徑相同
+      release_notes_paths: apps/web
+      # 版號檔的路徑。release-component.yml 不檢查它的格式，這裡是寫死的字面值，由看守測試確認
+      version_file: apps/web/package.json
+      # 版號檔的讀取方式：讀 package.json 頂層的 version。release-component.yml 只確認它是允許的讀法之一，是不是 package-json 由看守測試確認
+      version_format: package-json
+      # 部署內容，取自 version job 的輸出；release-component.yml 在建立 tag 之前用它再比對一次 main
+      deploy_content_paths: ${{ needs.version.outputs.deploy_content_paths }}
+      # 部署那次的執行次數，取自 pages job 的輸出 run_attempt；release-component.yml 拿它和 release 自己的執行次數比，判斷是不是只重跑了 release
+      deploy_run_attempt: ${{ needs.pages.outputs.run_attempt }}
+    # 以指名方式傳入 release 撰寫 Release Notes 用的四個金鑰（LKAI_*），不使用 secrets: inherit，不把建置網站用的 secret 交給發版流程
+    secrets:
+      # lkai 使用的 Anthropic API 金鑰
+      LKAI_ANTHROPIC_API_KEY: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
+      # lkai 使用的 OpenAI API 金鑰
+      LKAI_OPENAI_API_KEY: ${{ secrets.LKAI_OPENAI_API_KEY }}
+      # lkai 使用的 Gemini API 金鑰
+      LKAI_GEMINI_API_KEY: ${{ secrets.LKAI_GEMINI_API_KEY }}
+      # lkai 使用的 Codex access token
+      LKAI_CODEX_ACCESS_TOKEN: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}

@@ -2,7 +2,7 @@
 
 ## 1. 先寫看守測試，並確認它們失敗
 
-- [ ] 1.1 新增 `infra/contract/workflows/deploy_pages_test.go`，依 design「Deploy Pages 改成只由 Web CD 呼叫的 reusable workflow」檢查：
+- [x] 1.1 新增 `infra/contract/workflows/deploy_pages_test.go`，依 design「Deploy Pages 改成只由 Web CD 呼叫的 reusable workflow」檢查：
   - `deploy-pages.yml` 的 `on` 只有 `workflow_call`，沒有 `push`、`workflow_dispatch`，也沒有 workflow 層級的 concurrency。
   - 宣告 `VITE_API_BASE_URL`、`VITE_API_STAGE` 兩個 secret 與 `run_attempt` 輸出。
   - build job 只有 `contents: read`、`packages: read`；checkout `github.event.workflow_run.head_sha`，`persist-credentials: false`。
@@ -12,7 +12,7 @@
   - 兩個 job 的 `if` 都是四個來源條件。
 
   驗證：`go test -race -count=1 ./workflows -run DeployPages` 失敗，原因是現在的 `deploy-pages.yml` 仍有 `push` 觸發等不符之處，不是編譯錯誤。
-- [ ] 1.2 改寫 `infra/contract/workflows/web_cd_test.go`，看守 delta spec 的「Web CD deploys GitHub Pages only for a new web version」、「Skipped releases warn when the version declared on main has no tag」與「Release workflows deploy only the latest content of a version」在 Web CD 上的部分。依 design「Web CD 的 job 結構：version → pages → release」與「Web 的版號關卡逐字沿用 build job 的步驟」檢查：
+- [x] 1.2 改寫 `infra/contract/workflows/web_cd_test.go`，看守 delta spec 的「Web CD deploys GitHub Pages only for a new web version」、「Skipped releases warn when the version declared on main has no tag」與「Release workflows deploy only the latest content of a version」在 Web CD 上的部分。依 design「Web CD 的 job 結構：version → pages → release」與「Web 的版號關卡逐字沿用 build job 的步驟」檢查：
   - job 依序是 `version`、`pages`、`release`；workflow 層級 `permissions: {}`；concurrency 的 group 寫法和 Platform CD 相同（`web-cd`／`web-cd-skipped-<run_id>`），`cancel-in-progress: false`。
   - 三個 job 的來源條件，以及 `pages`、`release` 的略過條件。
   - `pages` 的權限與指名傳入的兩個 secret。
@@ -23,8 +23,8 @@
   - Cross-check web version with Node.js 在 Extract version 之後、建置之前，不同時以 `::error::` 結束。
 
   拿掉已不適用的舊斷言（例如 `node -p` 讀版號、release job 直接用 `./.github/actions/create-release`）。在對應 delta spec 情境的測試上方加 `spectra-scenario:` 註解。驗證：`go test -race -count=1 ./workflows -run WebCD` 失敗，原因是 `web-cd.yml` 還是舊結構。
-- [ ] 1.3 依 design「讀版號新增 package-json 方式，並以 Node.js 交叉比對」，在 `infra/contract/workflows/deploy_component_test.go` 讀版號的測試旁新增 `read_version` 的 `package-json` 行為測試：實際執行腳本裡的函式，輸入 spec 範例表「Reading the web version」的四種 `package.json`，確認只有頂層 `"version": "1.8.2",` 讀得到 `1.8.2`，其餘讀不到或不是三段。在 `release_component_test.go` 的 Validate release inputs 合格案例表（`releaseComponentValidCases`）新增 Web 的一組輸入：`component_name` 是 `Web`、`tag_prefix` 是 `web-v`、`tag` 是 `web-v1.8.2`、`version` 是 `1.8.2`、`version_format` 是 `package-json`、`version_file` 是 `apps/web/package.json`、`release_notes_paths` 是 `apps/web`；不合格案例表維持拒絕清單外的 `version_format`。驗證：`go test -race -count=1 ./workflows -run 'ReadVersion|ReleaseInputs'` 中這些新測試失敗，原因是 `read_version` 沒有 `package-json` 分支。
-- [ ] 1.4 依 design「Node 與 pnpm 的版本只寫一處」與「跨線看守：Web 這一列補齊，Pages 只屬於 Web」，在 `infra/contract/workflows/web_ci_test.go` 新增：
+- [x] 1.3 依 design「讀版號新增 package-json 方式，並以 Node.js 交叉比對」，在 `infra/contract/workflows/deploy_component_test.go` 讀版號的測試旁新增 `read_version` 的 `package-json` 行為測試：實際執行腳本裡的函式，輸入 spec 範例表「Reading the web version」的四種 `package.json`，確認只有頂層 `"version": "1.8.2",` 讀得到 `1.8.2`，其餘讀不到或不是三段。在 `release_component_test.go` 的 Validate release inputs 合格案例表（`releaseComponentValidCases`）新增 Web 的一組輸入：`component_name` 是 `Web`、`tag_prefix` 是 `web-v`、`tag` 是 `web-v1.8.2`、`version` 是 `1.8.2`、`version_format` 是 `package-json`、`version_file` 是 `apps/web/package.json`、`release_notes_paths` 是 `apps/web`；不合格案例表維持拒絕清單外的 `version_format`。驗證：`go test -race -count=1 ./workflows -run 'ReadVersion|ReleaseInputs'` 中這些新測試失敗，原因是 `read_version` 沒有 `package-json` 分支。
+- [x] 1.4 依 design「Node 與 pnpm 的版本只寫一處」與「跨線看守：Web 這一列補齊，Pages 只屬於 Web」，在 `infra/contract/workflows/web_ci_test.go` 新增：
   - Web CI 的 `push` 路徑涵蓋 Web 部署內容的每一行（比照 `TestPlatformCIReachesEveryReleasePath`）。
   - 除了 `github-scripts-test.yml` 以外，所有 workflow 的 `actions/setup-node` 都用 `node-version-file: apps/web/.node-version`、不寫 `node-version`。
   - 所有 `pnpm/action-setup` 都不寫 `version`、改以 `package_json_file: apps/web/package.json` 讀版號。
@@ -32,24 +32,25 @@
   - `apps/web/package.json` 的 `packageManager` 是 `pnpm@X.Y.Z`。
 
   驗證：`go test -race -count=1 ./workflows -run WebCI` 中這些新測試失敗，原因是工具版本仍寫在 workflow。
-- [ ] 1.5 依 design「跨線看守：Web 這一列補齊，Pages 只屬於 Web」，在 `infra/contract/workflows/release_lines_test.go` 補齊 Web 這一列：改用和其他三列相同的 `callerReleaseLine`，從 `web-cd.yml` 的 `release` job 的 `with` 與 workflow 層級的 concurrency 讀出 `component_name`、版號檔、tag 前綴、concurrency group、Release Notes 路徑，CI 檔名是 `web-ci.yml`，另外列入只屬於 Web 的樣本路徑（例如 `apps/web/src/App.tsx`）。同時改寫 `TestReleaseLinesTableIsComplete` 對 Web 列的期望：呼叫端檔名、元件名稱、版號檔、tag 前綴、concurrency group、Release Notes 路徑、CI 路徑與樣本路徑都有值，區域、stacks、建置目錄、Dockerfile、ECR repository 都是空的，並更新函式上方的註解。另外新增三條 Pages 專屬規則，每條規則都要有反例測試：
+- [x] 1.5 依 design「跨線看守：Web 這一列補齊，Pages 只屬於 Web」，在 `infra/contract/workflows/release_lines_test.go` 補齊 Web 這一列：改用和其他三列相同的 `callerReleaseLine`，從 `web-cd.yml` 的 `release` job 的 `with` 與 workflow 層級的 concurrency 讀出 `component_name`、版號檔、tag 前綴、concurrency group、Release Notes 路徑，CI 檔名是 `web-ci.yml`，另外列入只屬於 Web 的樣本路徑（例如 `apps/web/src/App.tsx`）。同時改寫 `TestReleaseLinesTableIsComplete` 對 Web 列的期望：呼叫端檔名、元件名稱、版號檔、tag 前綴、concurrency group、Release Notes 路徑、CI 路徑與樣本路徑都有值，區域、stacks、建置目錄、Dockerfile、ECR repository 都是空的，並更新函式上方的註解。另外新增三條 Pages 專屬規則，每條規則都要有反例測試：
   - 整個 `.github/workflows/` 只有 `deploy-pages.yml` 使用 `actions/deploy-pages`。
-  - 只有它的 job 宣告 `pages: write`。
+  - `pages: write` 只出現在它的 job，以及 `web-cd.yml` 裡以 `uses` 呼叫它的 job（workflow 層級的授予與 `write-all` 都不接受）。
   - 只有 `web-cd.yml` 呼叫 `deploy-pages.yml`。
 
   驗證：`go test -race -count=1 ./workflows -run ReleaseLines` 失敗，原因是 `web-cd.yml` 還沒有 concurrency 與新的 job，不是編譯錯誤。
 
 ## 2. 改 workflow、工具版本與版號
 
-- [ ] 2.1 [after: 1.3] 實作讀版號的 `package-json` 方式，依 design「讀版號新增 package-json 方式，並以 Node.js 交叉比對」：
+- [x] 2.1 [after: 1.3] 實作讀版號的 `package-json` 方式，依 design「讀版號新增 package-json 方式，並以 Node.js 交叉比對」：
   - 在 `deploy-component.yml` 與 `release-component.yml` 每一份 `read_version` 加上相同的 `package-json` 分支，並更新它們的註解。
   - `release-component.yml` 的 Validate release inputs 允許 `package-json`。
   - `deploy-component.yml` 的 Validate inputs 維持只允許兩種，並在註解說明原因。
   - `release-component.yml` 檔頭的「為什麼要驗證輸入」段落，以及 Get commits since last release tag、Verify deployed content still matches main before release 兩步 env 上「格式由呼叫端負責」的註解，改成同時說明 `deploy-component.yml`（由它的 build job 驗證）與 `web-cd.yml`（寫死的字面值、由看守測試確認）。
 
   驗證：1.3 的測試與既有的 `read_version` 逐字相同看守都通過；在 devcontainer 內以 macOS 相容的寫法審閱 sed 指令（只用 BRE 與 `\{0,1\}`）。
-- [ ] 2.2 [after: 1.1] 把 `.github/workflows/deploy-pages.yml` 改成只接受 `workflow_call` 的 reusable workflow，照 1.1 檢查的內容調整觸發、secret、輸出、checkout、Verify commit is on main 與兩個 job 的來源條件。改寫檔頭註解，說明它只由 Web CD 呼叫，以及為什麼沒有 concurrency 與手動觸發。驗證：1.1 的測試通過；`actionlint` 對這個檔案沒有錯誤。
-- [ ] 2.3 [after: 1.2, 1.5, 2.1, 2.2] 依 design「Web CD 的 job 結構：version → pages → release」與「Web 的版號關卡逐字沿用 build job 的步驟」改寫 `.github/workflows/web-cd.yml`：
+- [x] 2.2 [after: 1.1] 把 `.github/workflows/deploy-pages.yml` 改成只接受 `workflow_call` 的 reusable workflow，照 1.1 檢查的內容調整觸發、secret、輸出、checkout、Verify commit is on main 與兩個 job 的來源條件。改寫檔頭註解，說明它只由 Web CD 呼叫，以及為什麼沒有 concurrency 與手動觸發。驗證：1.1 的測試通過；`actionlint` 對這個檔案沒有錯誤。
+  備註（2026-12-13）：本機 actionlint 1.7.12 搭配較新的 shellcheck，對 Assemble Pages artifact 的 `cp -r` 回報 SC2336（CI 的 shellcheck 較舊，不會回報）；順帶改成 POSIX 定義的 `cp -R`，行為不變。`VITE_API_*` 兩個 secret 宣告為 `required: true`（比照 `deploy-component.yml` 的 `AWS_ACCOUNT_ID`）。
+- [x] 2.3 [after: 1.2, 1.5, 2.1, 2.2] 依 design「Web CD 的 job 結構：version → pages → release」與「Web 的版號關卡逐字沿用 build job 的步驟」改寫 `.github/workflows/web-cd.yml`：
   - workflow 層級改為 `permissions: {}` 並加上 concurrency。
   - `version` job 改成逐字沿用的版號關卡，加上 Declare deployed content 與 Cross-check web version with Node.js。
   - 新增呼叫 `deploy-pages.yml` 的 `pages` job。
@@ -57,14 +58,15 @@
   - 檔頭註解說明新的流程與「任何 Web 修改都要 bump 才上線」。
 
   驗證：1.2、1.5 的測試通過；`actionlint` 沒有錯誤；以 `git diff` 確認逐字沿用的腳本和 `deploy-component.yml` 相同。
-- [ ] 2.4 [after: 1.4, 2.2] 依 design「Node 與 pnpm 的版本只寫一處」讓 Node 與 pnpm 的版本只寫一處：
+- [x] 2.4 [after: 1.4, 2.2] 依 design「Node 與 pnpm 的版本只寫一處」讓 Node 與 pnpm 的版本只寫一處：
   - 新增 `apps/web/.node-version`（`26`）。
   - 在 `apps/web/package.json` 加上 `packageManager`（pnpm 10 當下最新的修補版，版號記在本任務備註）。
   - `web-ci.yml` 的兩個 job 與 `deploy-pages.yml` 的 build job 改用 `node-version-file` 與 `package_json_file`，並更新 format-autofix 關於 `packageManager` 與快取的註解。
   - 實作前先以 pnpm/action-setup 的 README 確認 v5 支援 `package_json_file`。不支援時改由一個步驟讀出版號再傳給 `version`，並調整 1.4 的斷言，在本任務備註寫明。
 
   驗證：1.4 的測試通過；在 devcontainer `boring_dijkstra` 的 `apps/web` 執行 `pnpm install --frozen-lockfile` 成功，`pnpm-lock.yaml` 沒有變更。
-- [ ] 2.5 [after: 2.4] 依 design「bump Web 的 patch 版號」，把 `apps/web/package.json` 的 `version` 從 `1.8.1` 升到 `1.8.2`。驗證：`node -p "require('./apps/web/package.json').version"` 輸出 `1.8.2`；1.3 的 `read_version` 測試以實際的 `apps/web/package.json` 也讀到 `1.8.2`；`git diff --stat apps/web/pnpm-lock.yaml` 是空的。
+  備註（2026-12-13）：`packageManager` 寫 `pnpm@10.34.10`（pnpm 10 當時最新的修補版）。已以 pnpm/action-setup v5 的 README 確認支援 `package_json_file`，不需要備援做法。devcontainer 與主機都沒有可讀取 GitHub Packages 的 token（`NODE_AUTH_TOKEN`），無法在本機完整安裝；改在 devcontainer 的暫時 worktree 執行 `CI=true pnpm install --frozen-lockfile --lockfile-only`：pnpm 依 `packageManager` 自動切換到 v10.34.10，結束碼 0，`pnpm-lock.yaml` 沒有變更。完整安裝由 PR 的 Web CI（以唯讀的 github.token 安裝）確認。主機的 `apps/web/node_modules` 是主機 pnpm 12 安裝的，容器與主機共用這個資料夾，所以不在主目錄的 `apps/web` 重新安裝。
+- [x] 2.5 [after: 2.4] 依 design「bump Web 的 patch 版號」，把 `apps/web/package.json` 的 `version` 從 `1.8.1` 升到 `1.8.2`。驗證：`node -p "require('./apps/web/package.json').version"` 輸出 `1.8.2`；1.3 的 `read_version` 測試以實際的 `apps/web/package.json` 也讀到 `1.8.2`；`git diff --stat apps/web/pnpm-lock.yaml` 是空的。
 
 ## 3. 文件與完整檢查
 

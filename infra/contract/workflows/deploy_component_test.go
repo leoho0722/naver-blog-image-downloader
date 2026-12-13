@@ -961,6 +961,150 @@ func TestDeployComponentWorkflowReadVersionIsIdentical(t *testing.T) {
 	}
 }
 
+// readVersionPackageJSONDelimiter 是把 package.json 內容以 here-document 餵給 read_version 時的結束標記，內容裡不會有單獨一行的這個字串。
+const readVersionPackageJSONDelimiter = "READ_VERSION_PACKAGE_JSON_END"
+
+// readVersionPackageJSONCase 是 read_version 以 package-json 讀取時的一組 package.json 內容。
+type readVersionPackageJSONCase struct {
+	// name 是子測試名稱，說明這份 package.json 的 version 是哪一種寫法。
+	name string
+	// content 是要餵給 read_version 的 package.json 內容，從標準輸入進去。
+	content string
+	// wantVersion 是讀出的值必須剛好是的版號，只有頂層的三段版號那一種有值；空字串代表這種寫法讀不到合法的版號，只檢查讀出的值不是 X.Y.Z 三段。
+	wantVersion string
+}
+
+// readVersionPackageJSONCases 是 spec 範例表「Reading the web version」的四種 package.json，內容接近真實的 apps/web/package.json。
+// 只有頂層的 "version": "1.8.2", 讀得到 1.8.2；其餘三種 (兩段版號、只在巢狀物件裡、沒有 version) 讀不到，或讀出的值不是三段版號。
+var readVersionPackageJSONCases = []readVersionPackageJSONCase{
+	{
+		name:        "頂層的 version 是三段版號 (讀得到 1.8.2)",
+		content:     readVersionPackageJSONFixture("  \"version\": \"1.8.2\",\n", ""),
+		wantVersion: "1.8.2",
+	},
+	{
+		name:    "頂層的 version 只有兩段 (1.8)",
+		content: readVersionPackageJSONFixture("  \"version\": \"1.8\",\n", ""),
+	},
+	{
+		name:    "version 只出現在巢狀物件裡 (沒有頂層的 version)",
+		content: readVersionPackageJSONFixture("", ",\n  \"config\": {\n    \"port\": \"5173\",\n    \"version\": \"1.8.2\"\n  }"),
+	},
+	{
+		name:    "沒有 version 欄位",
+		content: readVersionPackageJSONFixture("", ""),
+	},
+}
+
+// readVersionPackageJSONFixture 組出接近真實 apps/web/package.json 的內容：兩個空白縮排，有 name、scripts，還有巢狀的 dependencies 與 devDependencies。
+// topLevel 是頂層的 version 那一行 (含結尾的逗號與換行)，空字串代表沒有頂層的 version；trailing 接在 devDependencies 後面 (開頭要有逗號)，
+// 用來放縮排更深的巢狀物件，空字串代表沒有。兩者都放在合法的 JSON 位置，所以組出來的內容仍是合法的 JSON，各案例只有 version 的寫法不同。
+func readVersionPackageJSONFixture(topLevel, trailing string) string {
+	return `{
+  "name": "web",
+  "private": true,
+` + topLevel + `  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3",
+    "vite": "^7.1.0"
+  }` + trailing + `
+}
+`
+}
+
+// readVersionPackageJSONDefinition 取出步驟裡 read_version 的定義 (從 read_version() { 到單獨一行的 })，找不到時讓測試立刻失敗，不能略過。
+func readVersionPackageJSONDefinition(t *testing.T, reader versionReaderStep) string {
+	t.Helper()
+	definition, found := readVersionDefinition(reader.step.Run)
+	if !found {
+		t.Fatalf("%s找不到 read_version 函式的定義 (從 read_version() { 到單獨一行的 })，無法用它讀 package.json 的版號", reader.where)
+	}
+	return definition
+}
+
+// readVersionPackageJSONRun 在 bash 裡執行 read_version 的定義：VERSION_FORMAT 設成 package-json，content 以單引號的 here-document 從標準輸入餵給 read_version
+// (單引號讓內容不做任何展開)，回傳結束碼與標準輸出。內容結尾沒有換行時會補上，免得結束標記接在最後一行後面。
+// 這裡借用 runValidateInputs 只是因為它會在暫存目錄裡以 bash 執行腳本、收集結束碼與輸出，和驗證輸入無關。
+func readVersionPackageJSONRun(t *testing.T, bash, definition, content string) scriptResult {
+	t.Helper()
+	if !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	script := definition + "\nread_version <<'" + readVersionPackageJSONDelimiter + "'\n" + content + readVersionPackageJSONDelimiter + "\n"
+	return runValidateInputs(t, bash, script, map[string]string{"VERSION_FORMAT": "package-json"})
+}
+
+// spectra-scenario: delivery-pipelines / Refuse a web version that cannot be read consistently / Reading the web version
+// TestReadVersionPackageJSONReadsOnlyTopLevelVersion 實際執行四份 read_version (VERSION_FORMAT 是 package-json，package.json 從標準輸入餵入)，
+// 確認只有頂層、縮排兩個空白的 "version" 讀得到版號：頂層的 "version": "1.8.2" 必須讀出剛好一行 1.8.2；
+// 其餘三種 (兩段版號、只在巢狀物件裡、沒有 version) 讀出的值都不能是 X.Y.Z 三段，呼叫端的三段版號檢查就會在建置之前失敗。
+// 腳本不寫死在測試裡：從每個步驟取出 read_version 的定義逐一執行，所以 sed 的樣式改了，這裡也會跟著檢查。每份 read_version 各一個子測試。
+// 讀不到版號時結束碼仍必須是 0：讀不到是交給呼叫端報錯的，不能讓 read_version 本身中斷步驟，錯誤訊息才會是三段版號檢查那一句。
+func TestReadVersionPackageJSONReadsOnlyTopLevelVersion(t *testing.T) {
+	tools := requireScriptTools(t)
+	_, steps := loadDeployComponentSteps(t)
+	for _, reader := range versionReaderSteps(t, steps) {
+		t.Run(reader.where, func(t *testing.T) {
+			definition := readVersionPackageJSONDefinition(t, reader)
+			for _, c := range readVersionPackageJSONCases {
+				t.Run(c.name, func(t *testing.T) {
+					result := readVersionPackageJSONRun(t, tools.bash, definition, c.content)
+					if result.ExitCode != 0 {
+						t.Fatalf("%s：read_version 必須以結束碼 0 結束，實際結束碼是 %d", c.name, result.ExitCode)
+					}
+					got := strings.Join(result.Stdout, "\n")
+					if c.wantVersion != "" {
+						if len(result.Stdout) != 1 || result.Stdout[0] != c.wantVersion {
+							t.Errorf("%s：讀到的版號必須剛好是一行 %s，實際讀到 %q", c.name, c.wantVersion, got)
+						}
+						return
+					}
+					if backendGoVersionPattern.MatchString(got) {
+						t.Errorf("%s：這種寫法讀不到合法的版號，讀出的值不能是 X.Y.Z 三段版號，實際讀到 %q", c.name, got)
+					}
+				})
+			}
+		})
+	}
+}
+
+// spectra-scenario: delivery-pipelines / Refuse a web version that cannot be read consistently / Reading the web version
+// TestReadVersionPackageJSONReadsRepoWebVersion 用 repo 實際的 apps/web/package.json 執行四份 read_version，確認每一份都讀得到剛好一行 X.Y.Z 三段版號。
+// 版號之後會變，所以不寫死數字，只檢查格式；上面的範例表檢查寫法的邊界，這裡確認真正的版號檔確實讀得出來。
+func TestReadVersionPackageJSONReadsRepoWebVersion(t *testing.T) {
+	tools := requireScriptTools(t)
+	_, steps := loadDeployComponentSteps(t)
+	path, err := contract.RepoPath(webCDVersionFile)
+	if err != nil {
+		t.Fatalf("找不到 repo 根目錄：%v", err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("讀不到網頁的版號檔 %s：%v", webCDVersionFile, err)
+	}
+	for _, reader := range versionReaderSteps(t, steps) {
+		t.Run(reader.where, func(t *testing.T) {
+			definition := readVersionPackageJSONDefinition(t, reader)
+			result := readVersionPackageJSONRun(t, tools.bash, definition, string(content))
+			if result.ExitCode != 0 {
+				t.Fatalf("%s：read_version 必須以結束碼 0 結束，實際結束碼是 %d", reader.where, result.ExitCode)
+			}
+			if len(result.Stdout) != 1 || !backendGoVersionPattern.MatchString(result.Stdout[0]) {
+				t.Errorf("%s：讀 %s 必須剛好得到一行 X.Y.Z 三段版號，實際讀到 %q", reader.where, webCDVersionFile, strings.Join(result.Stdout, "\n"))
+			}
+		})
+	}
+}
+
 // spectra-scenario: delivery-pipelines / Warn after a skipped run replaces a waiting deployment
 // spectra-scenario: delivery-pipelines / Stay quiet when the version on main is released
 // TestDeployComponentWorkflowWarnsWhenMainVersionUnreleased 確認 build job 在略過時會檢查 main 宣告的版號有沒有 tag，沒有就輸出 warning：

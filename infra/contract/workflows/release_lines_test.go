@@ -2,11 +2,15 @@ package workflows
 
 import (
 	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/leoho0722/naver-blog-image-downloader/infra/contract"
+	"gopkg.in/yaml.v3"
 )
 
 // 這個檔案放「跨發版線」的看守規則：
@@ -15,9 +19,17 @@ import (
 // 新增一條發版線時，只要在 releaseLines 加一列，不必再為每一對線各寫一份「互不重疊」的測試。
 //
 // 表裡某個欄位是空的 (例如沒有 AWS 的線沒有區域、沒有映像的線沒有建置目錄)，就略過用到那個欄位的規則。
-// 所以有呼叫端 workflow 的三條線，必須由 TestReleaseLinesTableIsComplete 確認每個欄位真的讀到值，
-// 否則讀取失敗的欄位會被當成「這條線沒有」，規則就悄悄失效。
+// 所以四條線的呼叫端欄位 (元件名稱、版號檔、tag 前綴、concurrency group、Release Notes 路徑、CI 路徑、樣本路徑)，
+// 以及有 AWS 的三條線的區域與 stack，必須由 TestReleaseLinesTableIsComplete 確認每個欄位真的讀到值，
+// 否則讀取失敗的欄位會被當成「這條線沒有」，規則就悄悄失效；
+// Web 不碰 AWS，區域、stack 與映像的欄位反過來必須是空的，有值代表讀到了不該讀的輸入。
 // 每一條規則都由 TestReleaseLineRulesReportDuplicates 以反例確認它真的會回報問題。
+//
+// 檔案後半放另一組規則：「Pages 只屬於 Web」的三條 Pages 規則 (規則的名稱見 pagesRule 開頭的常數)。
+// 它們不看發版線表，而是掃描整個 .github/workflows/ 底下的每一份 workflow (包含之後新增的檔案)，確認：
+// 只有 deploy-pages.yml 使用 actions/deploy-pages、只有它的 job 與 web-cd.yml 呼叫它的 job 宣告 pages: write、只有 web-cd.yml 呼叫 deploy-pages.yml。
+// 每一條規則都由 TestReleaseLinesPagesRulesReportViolations 以反例確認它真的會回報問題；
+// 規則遇到沒有資料時不會報錯，所以 TestReleaseLinesPagesRuleScanIsComplete 確認掃描真的看到了這三件事的「擁有者」，規則才不會因為沒東西可看而悄悄失效。
 
 const (
 	// releaseLineRuleIdentity 是規則 1 的名稱：元件名稱、版號檔、tag 前綴互不相同。
@@ -39,6 +51,11 @@ const (
 	// ownSourceSampleName 是為「有建置目錄的線」組樣本路徑時，放在建置目錄底下的檔名：
 	// 代表「只改這條線的程式碼」，檔案本身不必真的存在，只用來比對 CI 的 paths 篩選。
 	ownSourceSampleName = "sample_source_file.txt"
+	// releaseLineWebCDCallJob 是 Web CD 呼叫共用發版流程 (release-component.yml) 的 job 名稱：Web 這一列從它的 with 讀出各項輸入。
+	releaseLineWebCDCallJob = "release"
+	// releaseLineWebSourceSample 是只屬於 Web 的樣本路徑：Web 原始碼底下的一個檔案，代表「只改 Web 的程式碼」，
+	// 不應該觸發 Backend、Backend Go 與 Platform 的 CI，卻必須觸發 Web 自己的 CI。
+	releaseLineWebSourceSample = "apps/web/src/App.tsx"
 )
 
 // releaseLine 是發版線表的一列，描述一條發版線 (Backend、Backend Go、Platform、Web) 的設定。
@@ -80,8 +97,8 @@ type releaseLine struct {
 }
 
 // releaseLines 回傳發版線表，每列一條發版線。
-// Backend、Backend Go、Platform 三列的值從各自的呼叫端 workflow 讀出，不另外寫死；
-// Web 這一列目前只有 tag 前綴 (沿用 webTagPrefix)，其他欄位留空。
+// Backend、Backend Go、Platform、Web 四列的值都從各自的呼叫端 workflow 讀出，不另外寫死；
+// Web 不碰 AWS，呼叫端沒有傳 aws_region、stacks、build_context、dockerfile_path、ecr_repository，所以這幾個欄位自然是空的。
 func releaseLines(t *testing.T) []releaseLine {
 	t.Helper()
 	return []releaseLine{
@@ -93,18 +110,25 @@ func releaseLines(t *testing.T) []releaseLine {
 		// Platform 另外列入 photo-storage 模板與兩個測試環境參數檔：只有 Platform CI 監聽它們。
 		// API Gateway 模板 (infra/platform/api-gateway.yaml) 不列入：Backend Go 的 CI 也監聽它 (一致性測試會讀它)。
 		callerReleaseLine(t, "Platform", platformCDFile, platformCDCallJob, platformCIFile, []string{platformPhotoStorageTemplate, platformPhotoStorageTestParameterFile, platformAPIGatewayTestParameterFile}),
-		{Name: "Web", TagPrefix: webTagPrefix},
+		// Web 另外列入 Web 原始碼底下的一個檔案：版號檔 apps/web/package.json 已經自動列入，這個樣本再涵蓋原始碼。
+		// Backend、Backend Go 與 Platform 的 CI 都不監聽 apps/web，Web CI 的 push 路徑則涵蓋它 (完整性測試會確認)。
+		callerReleaseLine(t, "Web", webCDFile, releaseLineWebCDCallJob, webCIFile, []string{releaseLineWebSourceSample}),
 	}
 }
 
 // callerReleaseLine 從一條發版線的呼叫端 workflow (callerFile 裡 job callJob 的 with 與 workflow 層級的 concurrency)
 // 與它的 CI workflow (ciFile 的 push 觸發路徑)，讀出表的一列。
 // extraSamples 是除了從輸入推得的樣本之外，額外確認「只屬於這條線」的樣本路徑。
+// 呼叫的 job 沒有 with 時讓測試立刻失敗，訊息指出是哪一條線讀不到：
+// 沒有 with 就讀不到任何輸入，如果放任欄位全部變成空字串，規則會把這條線整列當成「什麼都沒有」而悄悄略過。
 func callerReleaseLine(t *testing.T, name, callerFile, callJob, ciFile string, extraSamples []string) releaseLine {
 	t.Helper()
 	caller := loadWorkflowFile(t, callerFile)
 	job := mustJob(t, caller, callJob)
-	withNode, _ := contract.Lookup(job, "with")
+	withNode, hasWith := contract.Lookup(job, "with")
+	if !hasWith {
+		t.Fatalf("發版線表讀不到發版線 %s 的設定：%s 的 job %s 沒有 with，它必須以 uses 呼叫共用的發版流程，並用 with 傳入 component_name、version_file、tag_prefix 等輸入", nameLabel(name), callerFile, callJob)
+	}
 	inputs := stringMap(t, withNode, "job "+callJob+" 的 with")
 
 	line := releaseLine{Name: name, CallerFile: callerFile, CIFile: ciFile}
@@ -437,10 +461,13 @@ func TestReleaseLinesHaveNoCrossLineProblems(t *testing.T) {
 
 // TestReleaseLinesTableIsComplete 確認發版線表真的從呼叫端讀到值：
 // 規則遇到空欄位會略過，如果讀取失敗 (例如輸入改名了) 讓欄位變成空的，規則就會悄悄失效，所以這裡要求：
-// 表依序是 Backend、Backend Go、Platform、Web 四列，Web 至少有 tag 前綴；
-// 前三列 (有呼叫端 workflow 的線) 的元件名稱、版號檔、tag 前綴、concurrency group、區域、stack、Release Notes 路徑、CI 路徑與樣本路徑都有值
+// 表依序是 Backend、Backend Go、Platform、Web 四列；
+// 四列 (都有呼叫端 workflow 與 CI) 的呼叫端檔名、元件名稱、版號檔、tag 前綴、concurrency group、Release Notes 路徑、CI 檔名、CI 路徑與樣本路徑都有值；
+// 前三列 (有 AWS 的線) 另外要有區域與 stack
 // (其中區域非空，取代了原本「三個呼叫端都必須傳入 aws_region」的檢查)；
-// 映像的三個欄位 (建置目錄、Dockerfile、ECR repository) 在有 stack 接收映像參數的線一定都有值，沒有的線一定都是空的。
+// 映像的三個欄位 (建置目錄、Dockerfile、ECR repository) 在有 stack 接收映像參數的線一定都有值，沒有的線一定都是空的；
+// Web 不碰 AWS，區域、stack、建置目錄、Dockerfile、ECR repository 一定都是空的，版號檔與 tag 前綴是 Web CD 約定的值，
+// 專屬的樣本路徑都符合 Web 自己 CI 的 push 觸發路徑 (否則「只改這個檔案」其實不會觸發任何 CI，樣本沒有意義)。
 func TestReleaseLinesTableIsComplete(t *testing.T) {
 	lines := releaseLines(t)
 	wantNames := []string{"Backend", "Backend Go", "Platform", "Web"}
@@ -452,32 +479,34 @@ func TestReleaseLinesTableIsComplete(t *testing.T) {
 		t.Fatalf("發版線表必須依序是 %q，實際是 %q", wantNames, names)
 	}
 
-	web := lineNamed(t, lines, "Web")
-	if web.TagPrefix != webTagPrefix {
-		t.Errorf("Web 的 tag 前綴必須是 %q，實際是 %q", webTagPrefix, web.TagPrefix)
-	}
-
-	for _, line := range lines[:3] {
-		required := []struct {
-			// label 是欄位的白話名稱，只用在失敗訊息。
-			label string
-			// filled 表示這個欄位是否有值。
-			filled bool
-		}{
+	// 四條線都有呼叫端 workflow 與 CI，下面這些欄位一定要讀到值
+	for _, line := range lines {
+		required := []releaseLineFieldCheck{
 			{"呼叫端 workflow 檔名", line.CallerFile != ""},
 			{"元件名稱 (component_name)", line.ComponentName != ""},
 			{"版號檔 (version_file)", line.VersionFile != ""},
 			{"tag 前綴 (tag_prefix)", line.TagPrefix != ""},
 			{"concurrency group (合格的 run 使用的字面值)", line.ConcurrencyGroup != ""},
 			{"concurrency.group 的運算式", line.ConcurrencyExpression != ""},
-			{"區域 (aws_region)", line.Region != ""},
-			{"stack 清單 (stacks)", len(line.Stacks) > 0},
 			{"Release Notes 路徑 (release_notes_paths)", len(line.ReleaseNotesPaths) > 0},
 			{"CI workflow 檔名", line.CIFile != ""},
 			{"CI 的 push 觸發路徑", len(line.CIPushPaths) > 0},
 			{"專屬的樣本路徑", len(line.OwnPathSamples) > 0},
 		}
 		for _, field := range required {
+			if !field.filled {
+				t.Errorf("發版線 %s 的%s是空的：規則會把空欄位當成「這條線沒有」而略過，表一定要讀到值", nameLabel(line.Name), field.label)
+			}
+		}
+	}
+
+	// 有 AWS 的三條線 (Backend、Backend Go、Platform) 另外要有區域與 stack，映像的欄位依有沒有映像而定
+	for _, line := range lines[:3] {
+		awsRequired := []releaseLineFieldCheck{
+			{"區域 (aws_region)", line.Region != ""},
+			{"stack 清單 (stacks)", len(line.Stacks) > 0},
+		}
+		for _, field := range awsRequired {
 			if !field.filled {
 				t.Errorf("發版線 %s 的%s是空的：規則會把空欄位當成「這條線沒有」而略過，表一定要讀到值", nameLabel(line.Name), field.label)
 			}
@@ -504,6 +533,40 @@ func TestReleaseLinesTableIsComplete(t *testing.T) {
 			}
 		}
 	}
+
+	// Web 不碰 AWS：下面這些欄位一定是空的，有值代表讀到了不該讀的輸入
+	web := lineNamed(t, lines, "Web")
+	webMustBeEmpty := []releaseLineFieldCheck{
+		{"區域 (aws_region)", web.Region != ""},
+		{"stack 清單 (stacks)", len(web.Stacks) > 0},
+		{"建置目錄 (build_context)", web.BuildContext != ""},
+		{"Dockerfile (dockerfile_path)", web.Dockerfile != ""},
+		{"ECR repository (ecr_repository)", web.ECRRepository != ""},
+	}
+	for _, field := range webMustBeEmpty {
+		if field.filled {
+			t.Errorf("發版線 %s 不碰 AWS，%s卻有值：Web 的欄位必須是空的，有值代表讀到了不該讀的輸入，規則 4、5、6 會因此誤判", nameLabel(web.Name), field.label)
+		}
+	}
+	if web.TagPrefix != webTagPrefix {
+		t.Errorf("Web 的 tag 前綴必須是 %q，實際是 %q", webTagPrefix, web.TagPrefix)
+	}
+	if web.VersionFile != webCDVersionFile {
+		t.Errorf("Web 的版號檔必須是 %q，實際是 %q", webCDVersionFile, web.VersionFile)
+	}
+	for _, sample := range web.OwnPathSamples {
+		if !anyGlobMatches(web.CIPushPaths, sample) {
+			t.Errorf("發版線 %s 專屬的樣本路徑 %s 不符合自己的 CI (%s 的 push) 觸發路徑 %q：只改這個檔案不會觸發任何 CI，樣本沒有意義", nameLabel(web.Name), sample, web.CIFile, web.CIPushPaths)
+		}
+	}
+}
+
+// releaseLineFieldCheck 是 TestReleaseLinesTableIsComplete 對發版線表某個欄位的一項檢查。
+type releaseLineFieldCheck struct {
+	// label 是欄位的白話名稱，只用在失敗訊息。
+	label string
+	// filled 表示這個欄位是否有值。
+	filled bool
 }
 
 // releaseLineCase 是 TestReleaseLineRulesReportDuplicates 的一個反例：在真實表的複本上故意放入重複或互相包含的值，確認指定的規則回報問題。
@@ -540,6 +603,12 @@ func TestReleaseLineRulesReportDuplicates(t *testing.T) {
 		{"規則 1：Web 的 tag 前綴和別條線相同", releaseLineRuleIdentity, checkIdentityDiffers, func(t *testing.T, lines []releaseLine) {
 			lineNamed(t, lines, "Web").TagPrefix = lineNamed(t, lines, "Platform").TagPrefix
 		}, "Platform", "Web"},
+		{"規則 1：Web 的元件名稱和別條線相同", releaseLineRuleIdentity, checkIdentityDiffers, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Web").ComponentName = lineNamed(t, lines, "Backend Go").ComponentName
+		}, "Backend Go", "Web"},
+		{"規則 1：Web 的版號檔和別條線相同", releaseLineRuleIdentity, checkIdentityDiffers, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Web").VersionFile = lineNamed(t, lines, "Platform").VersionFile
+		}, "Platform", "Web"},
 
 		{"規則 2：Backend 的前綴是 Backend Go 前綴的開頭", releaseLineRuleTagPrefix, checkTagPrefixesNotNested, func(t *testing.T, lines []releaseLine) {
 			lineNamed(t, lines, "Backend").TagPrefix = "backend-"
@@ -557,6 +626,14 @@ func TestReleaseLineRulesReportDuplicates(t *testing.T) {
 			goLine := lineNamed(t, lines, "Backend Go")
 			goLine.ConcurrencyExpression = goLine.ConcurrencyExpression + " " + borrowed
 		}, "Backend", "Backend Go"},
+		{"規則 3：Web 的合格 group 和別條線相同", releaseLineRuleConcurrency, checkConcurrencyGroupsDiffer, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Web").ConcurrencyGroup = lineNamed(t, lines, "Platform").ConcurrencyGroup
+		}, "Platform", "Web"},
+		{"規則 3：Web 的運算式借用別條線的 group", releaseLineRuleConcurrency, checkConcurrencyGroupsDiffer, func(t *testing.T, lines []releaseLine) {
+			borrowed := "'" + lineNamed(t, lines, "Platform").ConcurrencyGroup + "'"
+			web := lineNamed(t, lines, "Web")
+			web.ConcurrencyExpression = web.ConcurrencyExpression + " " + borrowed
+		}, "Platform", "Web"},
 
 		{"規則 4：區域不同", releaseLineRuleRegion, checkRegionsEqual, func(t *testing.T, lines []releaseLine) {
 			lineNamed(t, lines, "Platform").Region = "us-east-1"
@@ -602,6 +679,14 @@ func TestReleaseLineRulesReportDuplicates(t *testing.T) {
 			goLine := lineNamed(t, lines, "Backend Go")
 			goLine.ReleaseNotesPaths = append(goLine.ReleaseNotesPaths, "apps")
 		}, "Backend", "Backend Go"},
+		{"規則 7：Web 的 Release Notes 路徑和另一條線的路徑相同", releaseLineRuleReleaseNotes, checkReleaseNotesDiffer, func(t *testing.T, lines []releaseLine) {
+			web := lineNamed(t, lines, "Web")
+			web.ReleaseNotesPaths = append(web.ReleaseNotesPaths, lineNamed(t, lines, "Platform").ReleaseNotesPaths[0])
+		}, "Platform", "Web"},
+		{"規則 7：Web 的 Release Notes 路徑被另一條線的路徑包含", releaseLineRuleReleaseNotes, checkReleaseNotesDiffer, func(t *testing.T, lines []releaseLine) {
+			backend := lineNamed(t, lines, "Backend")
+			backend.ReleaseNotesPaths = append(backend.ReleaseNotesPaths, "apps")
+		}, "Backend", "Web"},
 
 		{"規則 8：Backend 的樣本路徑觸發 Backend Go 的 CI", releaseLineRuleCISamples, checkOwnSamplesStayOutOfOtherCI, func(t *testing.T, lines []releaseLine) {
 			backend := lineNamed(t, lines, "Backend")
@@ -619,6 +704,22 @@ func TestReleaseLineRulesReportDuplicates(t *testing.T) {
 			goLine := lineNamed(t, lines, "Backend Go")
 			goLine.OwnPathSamples = append(goLine.OwnPathSamples, "infra/platform/VERSION")
 		}, "Backend Go", "Platform"},
+		{"規則 8：Backend 的樣本路徑觸發 Web 的 CI", releaseLineRuleCISamples, checkOwnSamplesStayOutOfOtherCI, func(t *testing.T, lines []releaseLine) {
+			backend := lineNamed(t, lines, "Backend")
+			backend.OwnPathSamples = append(backend.OwnPathSamples, "apps/web/src/main.tsx")
+		}, "Backend", "Web"},
+		{"規則 8：Web 的樣本路徑觸發 Backend Go 的 CI", releaseLineRuleCISamples, checkOwnSamplesStayOutOfOtherCI, func(t *testing.T, lines []releaseLine) {
+			web := lineNamed(t, lines, "Web")
+			web.OwnPathSamples = append(web.OwnPathSamples, "infra/contract/workflows/web_cd_test.go")
+		}, "Backend Go", "Web"},
+		{"規則 8：Web 的樣本路徑觸發 Platform 的 CI", releaseLineRuleCISamples, checkOwnSamplesStayOutOfOtherCI, func(t *testing.T, lines []releaseLine) {
+			web := lineNamed(t, lines, "Web")
+			web.OwnPathSamples = append(web.OwnPathSamples, "infra/platform/VERSION")
+		}, "Platform", "Web"},
+		{"規則 8：Web 的樣本路徑觸發 Backend 的 CI", releaseLineRuleCISamples, checkOwnSamplesStayOutOfOtherCI, func(t *testing.T, lines []releaseLine) {
+			web := lineNamed(t, lines, "Web")
+			web.OwnPathSamples = append(web.OwnPathSamples, "contracts/job/sample.json")
+		}, "Backend", "Web"},
 	}
 
 	for _, c := range cases {
@@ -677,5 +778,527 @@ func TestQualifiedGroupLiteral(t *testing.T) {
 		if got := qualifiedGroupLiteral(c.expression); got != c.want {
 			t.Errorf("案例「%s」：預期取出 %q，實際是 %q", c.name, c.want, got)
 		}
+	}
+}
+
+const (
+	// pagesRuleDeployActionName 是部署 GitHub Pages 的官方 action 名稱 (不含 @ 與版本)，比對方式見 usesActionNamed。
+	pagesRuleDeployActionName = "actions/deploy-pages"
+	// pagesRulePermissionName 是 permissions 裡部署 GitHub Pages 需要的權限名稱。
+	pagesRulePermissionName = "pages"
+	// pagesRuleWriteValue 是 permissions 裡的寫入權限，pages: write 讓 job 可以部署 GitHub Pages。
+	pagesRuleWriteValue = "write"
+	// pagesRuleWriteAll 是 permissions 的簡寫：所有權限都是 write，當然也包含 pages。
+	pagesRuleWriteAll = "write-all"
+	// pagesRuleDeployAction 是 Pages 規則 1 的名稱：只有 deploy-pages.yml 使用 actions/deploy-pages。
+	pagesRuleDeployAction = "Pages 規則 1 (只有 " + deployPagesFile + " 使用 " + pagesRuleDeployActionName + ")"
+	// pagesRuleWritePermission 是 Pages 規則 2 的名稱：只有 deploy-pages.yml 的 job，以及 web-cd.yml 裡呼叫它的 job 宣告 pages: write。
+	pagesRuleWritePermission = "Pages 規則 2 (只有 " + deployPagesFile + " 的 job 與 " + webCDFile + " 呼叫它的 job 宣告 pages: write)"
+	// pagesRuleCaller 是 Pages 規則 3 的名稱：只有 web-cd.yml 呼叫 deploy-pages.yml。
+	pagesRuleCaller = "Pages 規則 3 (只有 " + webCDFile + " 呼叫 " + deployPagesFile + ")"
+)
+
+// pagesRuleFile 是 Pages 規則要檢查的一份 workflow。
+type pagesRuleFile struct {
+	// Name 是 workflow 的檔名 (例如 web-cd.yml)，不含資料夾。
+	Name string
+	// Workflow 是載入後的 workflow。
+	Workflow *contract.Workflow
+}
+
+// pagesRuleJob 是一份 workflow 裡的一個 job。
+type pagesRuleJob struct {
+	// Name 是 job 的名稱 (jobs 底下的鍵)。
+	Name string
+	// Node 是 job 的節點。
+	Node *yaml.Node
+}
+
+// pagesRuleGrant 是一個 permissions 設定授予 pages 寫入權限的方式。
+type pagesRuleGrant struct {
+	// Description 是授予方式的白話說明，用在失敗訊息。
+	Description string
+	// Explicit 為 true 表示是逐項寫出的 pages: write；write-all 這類簡寫與看不出內容的寫法是 false，不管在哪裡都不接受。
+	Explicit bool
+}
+
+// pagesRuleValues 回傳 mapping 節點裡鍵名等於 key 的每個值節點 (鍵名不分大小寫，所以大小寫不同的寫法也找得到)；節點是 nil 或不是 mapping 時回傳 nil。
+// 只看這一層，不往下找。
+func pagesRuleValues(node *yaml.Node, key string) []*yaml.Node {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	var values []*yaml.Node
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if strings.EqualFold(node.Content[i].Value, key) {
+			values = append(values, node.Content[i+1])
+		}
+	}
+	return values
+}
+
+// pagesRuleUsesValues 回傳節點底下所有 uses 的文字 (job 層級呼叫 reusable workflow 與步驟層級使用 action 都算，任何一層都找)，順序和檔案裡寫的相同。
+// 載入 workflow 時已經拒絕 anchor、alias 與合併鍵，所以逐層往下走就看得到全部的內容。
+func pagesRuleUsesValues(node *yaml.Node) []string {
+	if node == nil {
+		return nil
+	}
+	var uses []string
+	for _, value := range pagesRuleValues(node, "uses") {
+		if text, isText := scalarText(value); isText {
+			uses = append(uses, strings.TrimSpace(text))
+		}
+	}
+	for _, child := range node.Content {
+		uses = append(uses, pagesRuleUsesValues(child)...)
+	}
+	return uses
+}
+
+// pagesRuleCallsDeployPages 判斷 uses 是不是在呼叫 deploy-pages.yml 這個 reusable workflow：
+// 去掉 @ 後面的版本之後，路徑以 .github/workflows/deploy-pages.yml 結尾 (./.github/workflows/… 與含 repo 名稱的寫法都算)，不分大小寫。
+// 檔名只是前綴相同的其他 workflow (例如 deploy-pages-preview.yml) 不算。
+func pagesRuleCallsDeployPages(uses string) bool {
+	path, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(uses)), "@")
+	return strings.HasSuffix(path, strings.ToLower(WorkflowsDir+"/"+deployPagesFile))
+}
+
+// pagesRuleJobs 回傳一份 workflow 的所有 job，順序和檔案裡寫的相同；沒有 jobs 時回傳 nil。
+func pagesRuleJobs(workflow *contract.Workflow) []pagesRuleJob {
+	var jobs []pagesRuleJob
+	for _, jobsNode := range pagesRuleValues(workflow.Document, "jobs") {
+		if jobsNode.Kind != yaml.MappingNode {
+			continue
+		}
+		for i := 0; i+1 < len(jobsNode.Content); i += 2 {
+			jobs = append(jobs, pagesRuleJob{Name: jobsNode.Content[i].Value, Node: jobsNode.Content[i+1]})
+		}
+	}
+	return jobs
+}
+
+// pagesRuleJobCallsDeployPages 判斷一個 job 是不是以 uses 呼叫 deploy-pages.yml (只看 job 自己的 uses，不看步驟)。
+func pagesRuleJobCallsDeployPages(job *yaml.Node) bool {
+	for _, value := range pagesRuleValues(job, "uses") {
+		if text, isText := scalarText(value); isText && pagesRuleCallsDeployPages(text) {
+			return true
+		}
+	}
+	return false
+}
+
+// pagesRuleGrants 回傳 owner (workflow 最上層或一個 job 的節點) 的 permissions 授予 pages 寫入權限的方式，沒有授予時回傳 nil。
+// 會算進去的寫法：
+//   - 逐項寫出 pages: write (鍵名與值都不分大小寫)；
+//   - permissions: write-all：所有權限都是 write，也包含 pages，這就是「偷偷拿到 pages: write」最容易被忽略的寫法；
+//   - 看不出內容的寫法 (permissions 不是 mapping 也不是文字，或 pages 的值不是單純的文字)：一律當成有授予，和 GOFLAGS 的看守一樣寧可多擋；
+//
+// read-all、{}、pages: read、沒有寫 permissions 都不算 (沒有寫 permissions 時的預設權限由 repo 設定決定，不在 workflow 檔裡，這條規則看不到)。
+func pagesRuleGrants(owner *yaml.Node) []pagesRuleGrant {
+	var grants []pagesRuleGrant
+	for _, node := range pagesRuleValues(owner, "permissions") {
+		switch node.Kind {
+		case yaml.ScalarNode:
+			if strings.EqualFold(strings.TrimSpace(node.Value), pagesRuleWriteAll) {
+				grants = append(grants, pagesRuleGrant{Description: "permissions: " + pagesRuleWriteAll + " (所有權限都是 write，包含 pages)"})
+			}
+		case yaml.MappingNode:
+			for _, value := range pagesRuleValues(node, pagesRulePermissionName) {
+				text, isText := scalarText(value)
+				switch {
+				case !isText:
+					grants = append(grants, pagesRuleGrant{Description: "pages 的值不是單純的文字 (看不出是不是 write)"})
+				case strings.EqualFold(strings.TrimSpace(text), pagesRuleWriteValue):
+					grants = append(grants, pagesRuleGrant{Description: "pages: write", Explicit: true})
+				}
+			}
+		default:
+			grants = append(grants, pagesRuleGrant{Description: "permissions 的寫法無法逐項確認 (不是 mapping 也不是單純的文字)"})
+		}
+	}
+	return grants
+}
+
+// pagesRuleMayHoldPagesWrite 判斷檔名是 fileName 的 workflow 裡的 job，可不可以逐項寫出 pages: write：
+// deploy-pages.yml 自己的 job 可以 (真正部署的 job 在這裡)；
+// web-cd.yml 裡「以 uses 呼叫 deploy-pages.yml」的 job 也可以，因為呼叫的 job 授予的權限是被呼叫的 workflow 各 job 能拿到的上限，
+// 不授予 pages: write，deploy-pages.yml 的部署 job 就拿不到；其他檔案與 web-cd.yml 的其他 job (version、release 等) 都不行。
+func pagesRuleMayHoldPagesWrite(fileName string, job pagesRuleJob) bool {
+	return fileName == deployPagesFile || (fileName == webCDFile && pagesRuleJobCallsDeployPages(job.Node))
+}
+
+// pagesRuleCheckDeployAction 檢查 Pages 規則 1：整個 .github/workflows/ 只有 deploy-pages.yml 使用 actions/deploy-pages。
+// 其他 workflow 用它部署，就能不經過 Web CD 的版號關卡把網站換成任意內容。回傳所有問題，空清單代表沒有問題。
+func pagesRuleCheckDeployAction(files []pagesRuleFile) []string {
+	var problems []string
+	for _, file := range files {
+		if file.Name == deployPagesFile {
+			continue
+		}
+		for _, uses := range pagesRuleUsesValues(file.Workflow.Document) {
+			if usesActionNamed(uses, pagesRuleDeployActionName) {
+				problems = append(problems, fmt.Sprintf("%s：%s 使用了 %s (uses: %s)：只有 %s 能部署 GitHub Pages，其他 workflow 使用它，就能不經過 Web CD 的版號關卡把網站換成任意內容", pagesRuleDeployAction, file.Name, pagesRuleDeployActionName, redactDigits(uses), deployPagesFile))
+			}
+		}
+	}
+	return problems
+}
+
+// pagesRuleCheckWritePermission 檢查 Pages 規則 2：只有 deploy-pages.yml 的 job，以及 web-cd.yml 裡呼叫它的 job 宣告 pages: write (見 pagesRuleMayHoldPagesWrite)。
+// 每份 workflow 都要看兩個層級：
+//   - workflow 層級的 permissions 授予 pages: write，所有 job 都會拿到，包含會執行第三方套件安裝腳本的 job，任何檔案 (包含 deploy-pages.yml) 都不行；
+//   - job 層級的 permissions 授予 pages: write，只有可以的 job 逐項寫出才接受；permissions: write-all 這類簡寫 (也包含 pages) 在哪裡都不接受。
+//
+// 回傳所有問題，空清單代表沒有問題。
+func pagesRuleCheckWritePermission(files []pagesRuleFile) []string {
+	var problems []string
+	for _, file := range files {
+		for _, grant := range pagesRuleGrants(file.Workflow.Document) {
+			problems = append(problems, fmt.Sprintf("%s：%s 在 workflow 層級授予了 %s：這會讓整份 workflow 的每個 job 都拿到部署 GitHub Pages 的權限，必須改成只在需要的 job 逐項宣告", pagesRuleWritePermission, file.Name, grant.Description))
+		}
+		for _, job := range pagesRuleJobs(file.Workflow) {
+			for _, grant := range pagesRuleGrants(job.Node) {
+				if grant.Explicit && pagesRuleMayHoldPagesWrite(file.Name, job) {
+					continue
+				}
+				problems = append(problems, fmt.Sprintf("%s：%s 的 job %s 授予了 %s：只有 %s 的 job，以及 %s 裡呼叫 %s 的 job 可以逐項寫出 pages: write，其他 job 不行，write-all 這類簡寫也不接受", pagesRuleWritePermission, file.Name, job.Name, grant.Description, deployPagesFile, webCDFile, deployPagesFile))
+			}
+		}
+	}
+	return problems
+}
+
+// pagesRuleCheckCaller 檢查 Pages 規則 3：整個 .github/workflows/ 只有 web-cd.yml 呼叫 deploy-pages.yml (判斷方式見 pagesRuleCallsDeployPages)。
+// 其他 workflow 呼叫它，就能不經過 Web CD 的版號關卡部署網站。回傳所有問題，空清單代表沒有問題。
+func pagesRuleCheckCaller(files []pagesRuleFile) []string {
+	var problems []string
+	for _, file := range files {
+		if file.Name == webCDFile {
+			continue
+		}
+		for _, uses := range pagesRuleUsesValues(file.Workflow.Document) {
+			if pagesRuleCallsDeployPages(uses) {
+				problems = append(problems, fmt.Sprintf("%s：%s 呼叫了 %s (uses: %s)：只有 %s 能呼叫它，其他 workflow 呼叫它，就能不經過 Web CD 的版號關卡部署網站", pagesRuleCaller, file.Name, deployPagesFile, redactDigits(uses), webCDFile))
+			}
+		}
+	}
+	return problems
+}
+
+// pagesRuleChecks 是三條 Pages 規則的檢查函式，依規則 1 到 3 的順序；新增規則時加在這裡，並補上反例。
+var pagesRuleChecks = []func(files []pagesRuleFile) []string{
+	pagesRuleCheckDeployAction,
+	pagesRuleCheckWritePermission,
+	pagesRuleCheckCaller,
+}
+
+// pagesRuleCheckAll 對一組 workflow 執行三條 Pages 規則，回傳所有問題 (每個問題都以違反的規則名稱開頭)，空清單代表沒有問題。
+func pagesRuleCheckAll(files []pagesRuleFile) []string {
+	var problems []string
+	for _, check := range pagesRuleChecks {
+		problems = append(problems, check(files)...)
+	}
+	return problems
+}
+
+// pagesRuleLoadRepository 載入 .github/workflows/ 底下每一個 .yml／.yaml 檔 (依檔名排序)，包含之後新增的檔案；
+// 資料夾讀不到、載入失敗或一個檔案都沒有時讓測試立刻失敗 (沒有檔案可看，規則就沒有意義)。
+func pagesRuleLoadRepository(t *testing.T) []pagesRuleFile {
+	t.Helper()
+	directory, err := contract.RepoPath(WorkflowsDir)
+	if err != nil {
+		t.Fatalf("找不到 workflow 資料夾 %s：%v", WorkflowsDir, err)
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatalf("讀取資料夾 %s 失敗：%v", directory, err)
+	}
+	var files []pagesRuleFile
+	for _, entry := range entries {
+		extension := strings.ToLower(filepath.Ext(entry.Name()))
+		if entry.IsDir() || (extension != ".yml" && extension != ".yaml") {
+			continue
+		}
+		files = append(files, pagesRuleFile{Name: entry.Name(), Workflow: loadWorkflowFile(t, entry.Name())})
+	}
+	if len(files) == 0 {
+		t.Fatalf("資料夾 %s 底下沒有任何 .yml 或 .yaml 檔，Pages 規則沒有東西可以檢查", directory)
+	}
+	return files
+}
+
+// spectra-scenario: delivery-pipelines / Do not deploy GitHub Pages directly from a push
+// TestReleaseLinesPagesRulesHoldInRepository 確認真實的 .github/workflows/ 通過三條 Pages 規則：
+// 只有 deploy-pages.yml 使用 actions/deploy-pages、只有它的 job 與 web-cd.yml 呼叫它的 job 宣告 pages: write、只有 web-cd.yml 呼叫 deploy-pages.yml。
+func TestReleaseLinesPagesRulesHoldInRepository(t *testing.T) {
+	for _, problem := range pagesRuleCheckAll(pagesRuleLoadRepository(t)) {
+		t.Errorf("%s", problem)
+	}
+}
+
+// TestReleaseLinesPagesRuleScanIsComplete 確認三條 Pages 規則真的看得到它們要看守的對象：
+// 規則遇到沒有資料時不會報錯，如果掃描沒看到 (例如 deploy-pages.yml 改了部署的方式、檔名或呼叫端不見了)，規則就會因為沒東西可看而永遠通過。所以這裡要求：
+// 掃描看得到 deploy-pages.yml 與 web-cd.yml；deploy-pages.yml 真的使用 actions/deploy-pages、
+// 它至少有一個 job 逐項寫出 pages: write；web-cd.yml 真的有 job 以 uses 呼叫 deploy-pages.yml。
+func TestReleaseLinesPagesRuleScanIsComplete(t *testing.T) {
+	files := pagesRuleLoadRepository(t)
+	fileNamed := func(name string) pagesRuleFile {
+		t.Helper()
+		for _, file := range files {
+			if file.Name == name {
+				return file
+			}
+		}
+		t.Fatalf("掃描 %s 沒有看到 %s：Pages 規則看守的對象不見了，規則會因為沒東西可看而悄悄失效", WorkflowsDir, name)
+		return pagesRuleFile{}
+	}
+	deployPages := fileNamed(deployPagesFile)
+	webCD := fileNamed(webCDFile)
+
+	usesDeployAction := slices.ContainsFunc(pagesRuleUsesValues(deployPages.Workflow.Document), func(uses string) bool {
+		return usesActionNamed(uses, pagesRuleDeployActionName)
+	})
+	if !usesDeployAction {
+		t.Errorf("%s 沒有任何步驟使用 %s：規則 1 看不到它要看守的對象，會悄悄失效 (部署的方式改了，規則也要跟著改)", deployPagesFile, pagesRuleDeployActionName)
+	}
+
+	hasExplicitWrite := slices.ContainsFunc(pagesRuleJobs(deployPages.Workflow), func(job pagesRuleJob) bool {
+		return slices.ContainsFunc(pagesRuleGrants(job.Node), func(grant pagesRuleGrant) bool { return grant.Explicit })
+	})
+	if !hasExplicitWrite {
+		t.Errorf("%s 沒有任何 job 逐項寫出 pages: write：規則 2 看不到它要看守的對象，會悄悄失效 (真正部署的 job 一定要有這個權限)", deployPagesFile)
+	}
+
+	if !slices.ContainsFunc(pagesRuleUsesValues(webCD.Workflow.Document), pagesRuleCallsDeployPages) {
+		t.Errorf("%s 沒有任何 job 以 uses 呼叫 %s：規則 3 看不到它要看守的對象，會悄悄失效 (Web CD 的 pages job 要呼叫它)", webCDFile, deployPagesFile)
+	}
+}
+
+// pagesRuleYAML 把每一行接成一份 workflow 文字 (以換行相連，結尾補一個換行)。縮排要自己寫在每一行裡。
+func pagesRuleYAML(lines ...string) string {
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// pagesRuleSneakyWorkflow 組出只有一個 job (名稱 sneaky) 的 workflow 文字，用來合成反例：
+// workflowLines 放在 workflow 層級 (on 之後、jobs 之前，沒有就傳 nil)，jobLines 是 job 底下的內容 (每行要自己寫四個空白的縮排)。
+func pagesRuleSneakyWorkflow(workflowLines []string, jobLines ...string) string {
+	lines := []string{"on: push"}
+	lines = append(lines, workflowLines...)
+	lines = append(lines, "jobs:", "  sneaky:")
+	lines = append(lines, jobLines...)
+	return pagesRuleYAML(lines...)
+}
+
+// pagesRuleBaseTexts 回傳「合乎規則的樣子」的合成 workflow (檔名 -> 文字)：
+// deploy-pages.yml 的部署 job 使用 actions/deploy-pages、逐項寫出 pages: write；
+// web-cd.yml 的 pages job 呼叫 deploy-pages.yml 並授予 pages: write，version 與 release job 沒有；
+// backend-cd.yml 沒有任何 Pages 的東西。反例以這組為底，只換掉一份檔案。
+func pagesRuleBaseTexts() map[string]string {
+	return map[string]string{
+		deployPagesFile: pagesRuleYAML(
+			"on:",
+			"  workflow_call:",
+			"permissions: {}",
+			"jobs:",
+			"  build:",
+			"    runs-on: ubuntu-latest",
+			"    permissions:",
+			"      contents: read",
+			"    steps:",
+			"      - uses: actions/checkout@v6",
+			"  deploy:",
+			"    needs: build",
+			"    runs-on: ubuntu-latest",
+			"    permissions:",
+			"      pages: write",
+			"      id-token: write",
+			"    steps:",
+			"      - uses: actions/deploy-pages@v5",
+		),
+		webCDFile: pagesRuleYAML(
+			"on:",
+			"  workflow_run:",
+			"    workflows: [Web CI]",
+			"permissions: {}",
+			"jobs:",
+			"  version:",
+			"    runs-on: ubuntu-latest",
+			"    permissions:",
+			"      contents: read",
+			"    steps:",
+			"      - uses: actions/checkout@v6",
+			"  pages:",
+			"    needs: version",
+			"    permissions:",
+			"      contents: read",
+			"      pages: write",
+			"      id-token: write",
+			"    uses: ./.github/workflows/deploy-pages.yml",
+			"  release:",
+			"    needs: [version, pages]",
+			"    permissions:",
+			"      contents: write",
+			"    uses: ./.github/workflows/release-component.yml",
+		),
+		"backend-cd.yml": pagesRuleYAML(
+			"on:",
+			"  workflow_run:",
+			"    workflows: [Backend CI]",
+			"permissions: {}",
+			"jobs:",
+			"  backend:",
+			"    permissions:",
+			"      contents: write",
+			"      id-token: write",
+			"    uses: ./.github/workflows/deploy-component.yml",
+		),
+	}
+}
+
+// pagesRuleSyntheticFiles 以 pagesRuleBaseTexts 為底，套用 overrides (檔名 -> 文字，同名的取代、沒有的新增)，
+// 載入成可以檢查的 workflow 清單 (依檔名排序)；載入失敗時讓測試立刻失敗。
+func pagesRuleSyntheticFiles(t *testing.T, overrides map[string]string) []pagesRuleFile {
+	t.Helper()
+	texts := pagesRuleBaseTexts()
+	maps.Copy(texts, overrides)
+	files := make([]pagesRuleFile, 0, len(texts))
+	for _, name := range slices.Sorted(maps.Keys(texts)) {
+		files = append(files, pagesRuleFile{Name: name, Workflow: loadSyntheticWorkflow(t, texts[name])})
+	}
+	return files
+}
+
+// pagesRuleProblemStart 組出問題訊息的開頭：規則名稱、全形冒號、檔名與一個空白，測試用它確認「問題指出的是這條規則、這份檔案」。
+// 規則 1 到 3 的訊息都是這個格式，說明文字裡另外提到的檔名 (例如 web-cd.yml) 不會被誤認成出問題的檔案。
+func pagesRuleProblemStart(rule, file string) string {
+	return rule + "：" + file + " "
+}
+
+// pagesRuleCase 是 TestReleaseLinesPagesRulesReportViolations 的一個反例：把一份 workflow 換成違反規則的內容，確認指定的規則回報問題。
+type pagesRuleCase struct {
+	// name 是案例名稱，只用在測試輸出。
+	name string
+	// rule 是這個案例預期回報問題的規則名稱 (pagesRule 開頭的常數)。
+	rule string
+	// check 是那條規則的檢查函式。
+	check func(files []pagesRuleFile) []string
+	// file 是被換成反例內容的 workflow 檔名，也是預期問題訊息指出的檔案。
+	file string
+	// content 是 file 換成的 workflow 文字。
+	content string
+}
+
+// TestReleaseLinesPagesRulesReportViolations 對三條 Pages 規則各用反例確認它真的會回報問題：
+// 在合乎規則的合成 workflow 上，把一份檔案換成違反規則的內容 (別的 workflow 偷偷部署 Pages、拿到 pages: write 或呼叫 deploy-pages.yml)，
+// 確認那條規則 (與整體入口 pagesRuleCheckAll) 都回報問題，訊息指出規則名稱與出問題的檔案。這是防止規則寫壞 (永遠通過) 的看守。
+// pages: write 的反例涵蓋 workflow 層級與 job 層級的 permissions、permissions: write-all、大小寫不同的寫法與看不出內容的寫法。
+func TestReleaseLinesPagesRulesReportViolations(t *testing.T) {
+	if problems := pagesRuleCheckAll(pagesRuleSyntheticFiles(t, nil)); len(problems) != 0 {
+		t.Fatalf("反例的底 (合乎規則的合成 workflow) 本身不該有問題，實際的問題是 %q", problems)
+	}
+
+	// 沒有 pages 權限、不呼叫任何 Pages 相關東西的普通 job 內容，反例裡不是重點的 job 用它
+	plainJob := []string{"    runs-on: ubuntu-latest", "    steps:", "      - run: echo hello"}
+	// 呼叫 deploy-pages.yml 的 job 內容
+	callPagesJob := []string{"    uses: ./.github/workflows/deploy-pages.yml"}
+	// 呼叫 release-component.yml 的 job 內容
+	callReleaseJob := []string{"    uses: ./.github/workflows/release-component.yml"}
+	// withJob 回傳在 job 內容前面加上 permissions 設定的內容
+	withJob := func(permissions []string, job []string) []string {
+		return append(slices.Clone(permissions), job...)
+	}
+	// pagesWrite 是 job 層級逐項寫出 pages: write 的 permissions 內容
+	pagesWrite := []string{"    permissions:", "      pages: write"}
+
+	cases := []pagesRuleCase{
+		{"規則 1：別的 workflow 的步驟使用 actions/deploy-pages", pagesRuleDeployAction, pagesRuleCheckDeployAction, "backend-cd.yml",
+			pagesRuleSneakyWorkflow(nil, "    runs-on: ubuntu-latest", "    steps:", "      - uses: actions/deploy-pages@v5")},
+		{"規則 1：以 commit SHA 固定的 actions/deploy-pages 也算", pagesRuleDeployAction, pagesRuleCheckDeployAction, "backend-go-cd.yml",
+			pagesRuleSneakyWorkflow(nil, "    runs-on: ubuntu-latest", "    steps:", "      - uses: actions/deploy-pages@a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0")},
+		{"規則 1：大小寫不同的 Actions/Deploy-Pages 也算", pagesRuleDeployAction, pagesRuleCheckDeployAction, "platform-cd.yml",
+			pagesRuleSneakyWorkflow(nil, "    runs-on: ubuntu-latest", "    steps:", "      - uses: Actions/Deploy-Pages@v5")},
+		{"規則 1：web-cd.yml 只能呼叫 deploy-pages.yml，不能自己使用 actions/deploy-pages", pagesRuleDeployAction, pagesRuleCheckDeployAction, webCDFile,
+			pagesRuleSneakyWorkflow(nil, "    runs-on: ubuntu-latest", "    steps:", "      - uses: actions/deploy-pages@v5")},
+
+		{"規則 2：別的 workflow 的 job 宣告 pages: write", pagesRuleWritePermission, pagesRuleCheckWritePermission, "backend-cd.yml",
+			pagesRuleSneakyWorkflow(nil, withJob(pagesWrite, plainJob)...)},
+		{"規則 2：別的 workflow 在 workflow 層級宣告 pages: write", pagesRuleWritePermission, pagesRuleCheckWritePermission, "backend-cd.yml",
+			pagesRuleSneakyWorkflow([]string{"permissions:", "  pages: write"}, plainJob...)},
+		{"規則 2：別的 workflow 呼叫 deploy-pages.yml 的 job 宣告 pages: write 也不行", pagesRuleWritePermission, pagesRuleCheckWritePermission, "backend-cd.yml",
+			pagesRuleSneakyWorkflow(nil, withJob(pagesWrite, callPagesJob)...)},
+		{"規則 2：web-cd.yml 在 workflow 層級宣告 pages: write (即使有 job 呼叫 deploy-pages.yml)", pagesRuleWritePermission, pagesRuleCheckWritePermission, webCDFile,
+			pagesRuleSneakyWorkflow([]string{"permissions:", "  pages: write"}, callPagesJob...)},
+		{"規則 2：web-cd.yml 不是呼叫 deploy-pages.yml 的 job 宣告 pages: write", pagesRuleWritePermission, pagesRuleCheckWritePermission, webCDFile,
+			pagesRuleSneakyWorkflow(nil, withJob(pagesWrite, callReleaseJob)...)},
+		{"規則 2：deploy-pages.yml 在 workflow 層級宣告 pages: write (所有 job 都會拿到)", pagesRuleWritePermission, pagesRuleCheckWritePermission, deployPagesFile,
+			pagesRuleSneakyWorkflow([]string{"permissions:", "  pages: write"}, plainJob...)},
+		{"規則 2：別的 workflow 的 job 用 permissions: write-all", pagesRuleWritePermission, pagesRuleCheckWritePermission, "backend-cd.yml",
+			pagesRuleSneakyWorkflow(nil, withJob([]string{"    permissions: write-all"}, plainJob)...)},
+		{"規則 2：別的 workflow 在 workflow 層級用 permissions: write-all", pagesRuleWritePermission, pagesRuleCheckWritePermission, "backend-cd.yml",
+			pagesRuleSneakyWorkflow([]string{"permissions: write-all"}, plainJob...)},
+		{"規則 2：web-cd.yml 呼叫 deploy-pages.yml 的 job 用 write-all 也不接受", pagesRuleWritePermission, pagesRuleCheckWritePermission, webCDFile,
+			pagesRuleSneakyWorkflow(nil, withJob([]string{"    permissions: write-all"}, callPagesJob)...)},
+		{"規則 2：deploy-pages.yml 的 job 用 write-all 也不接受", pagesRuleWritePermission, pagesRuleCheckWritePermission, deployPagesFile,
+			pagesRuleSneakyWorkflow(nil, withJob([]string{"    permissions: write-all"}, plainJob)...)},
+		{"規則 2：大小寫不同的 Pages: Write 也算", pagesRuleWritePermission, pagesRuleCheckWritePermission, "platform-cd.yml",
+			pagesRuleSneakyWorkflow(nil, withJob([]string{"    permissions:", "      Pages: Write"}, plainJob)...)},
+		{"規則 2：permissions 寫成清單，看不出內容", pagesRuleWritePermission, pagesRuleCheckWritePermission, "backend-go-cd.yml",
+			pagesRuleSneakyWorkflow(nil, withJob([]string{"    permissions: [pages]"}, plainJob)...)},
+
+		{"規則 3：別的 workflow 呼叫 deploy-pages.yml", pagesRuleCaller, pagesRuleCheckCaller, "backend-cd.yml",
+			pagesRuleSneakyWorkflow(nil, callPagesJob...)},
+		{"規則 3：含 repo 名稱與版本的寫法也算", pagesRuleCaller, pagesRuleCheckCaller, "platform-cd.yml",
+			pagesRuleSneakyWorkflow(nil, "    uses: leoho0722/naver-blog-image-downloader/.github/workflows/deploy-pages.yml@main")},
+		{"規則 3：大小寫不同的路徑也算", pagesRuleCaller, pagesRuleCheckCaller, "backend-go-cd.yml",
+			pagesRuleSneakyWorkflow(nil, "    uses: ./.GitHub/Workflows/Deploy-Pages.yml")},
+		{"規則 3：deploy-pages.yml 自己呼叫自己也不行", pagesRuleCaller, pagesRuleCheckCaller, deployPagesFile,
+			pagesRuleSneakyWorkflow(nil, callPagesJob...)},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			files := pagesRuleSyntheticFiles(t, map[string]string{c.file: c.content})
+			want := pagesRuleProblemStart(c.rule, c.file)
+
+			problems := c.check(files)
+			if !hasProblem(problems, want) {
+				t.Errorf("反例「%s」應該讓 %s 回報問題，訊息要以 %q 開頭，實際的問題是 %q", c.name, c.rule, want, problems)
+			}
+			if all := pagesRuleCheckAll(files); !hasProblem(all, want) {
+				t.Errorf("反例「%s」也應該讓整體入口 pagesRuleCheckAll 回報同樣的問題，實際的問題是 %q", c.name, all)
+			}
+		})
+	}
+}
+
+// pagesRuleAcceptCase 是 TestReleaseLinesPagesRulesAcceptIntendedShape 的一個案例：換掉一份 workflow 之後，三條規則都不該回報問題。
+type pagesRuleAcceptCase struct {
+	// name 是案例名稱，只用在測試輸出。
+	name string
+	// overrides 是要換掉或新增的 workflow (檔名 -> 文字)；nil 表示不換，直接用合乎規則的樣子。
+	overrides map[string]string
+}
+
+// TestReleaseLinesPagesRulesAcceptIntendedShape 確認三條 Pages 規則不會誤報：
+// 合乎規則的樣子 (deploy-pages.yml 的部署 job 與 web-cd.yml 呼叫它的 job 各自逐項寫出 pages: write) 沒有問題；
+// 其他 workflow 只讀 pages、用 read-all、permissions 是空的，或使用名稱與路徑只是前綴相同的其他 action 與 workflow，也沒有問題；
+// 完全沒有 permissions 與 jobs 的 workflow 略過，不會報錯 (與發版線的規則遇到空欄位時略過一致)。
+func TestReleaseLinesPagesRulesAcceptIntendedShape(t *testing.T) {
+	cases := []pagesRuleAcceptCase{
+		{"合乎規則的樣子", nil},
+		{"其他 workflow 的 job 只讀 pages", map[string]string{"backend-cd.yml": pagesRuleSneakyWorkflow(nil, "    permissions:", "      pages: read", "    uses: ./.github/workflows/deploy-component.yml")}},
+		{"其他 workflow 的 job 用 read-all", map[string]string{"backend-cd.yml": pagesRuleSneakyWorkflow(nil, "    permissions: read-all", "    uses: ./.github/workflows/deploy-component.yml")}},
+		{"其他 workflow 的 permissions 是空的", map[string]string{"backend-cd.yml": pagesRuleSneakyWorkflow([]string{"permissions: {}"}, "    uses: ./.github/workflows/deploy-component.yml")}},
+		{"名稱只是前綴相同的其他 action", map[string]string{"backend-cd.yml": pagesRuleSneakyWorkflow(nil, "    runs-on: ubuntu-latest", "    steps:", "      - uses: actions/deploy-pages-extra@v1")}},
+		{"檔名只是前綴相同的其他 reusable workflow", map[string]string{"backend-cd.yml": pagesRuleSneakyWorkflow(nil, "    uses: ./.github/workflows/deploy-pages-preview.yml")}},
+		{"沒有 permissions 也沒有 jobs 的 workflow", map[string]string{"backend-cd.yml": pagesRuleYAML("on: push")}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			files := pagesRuleSyntheticFiles(t, c.overrides)
+			if problems := pagesRuleCheckAll(files); len(problems) != 0 {
+				t.Errorf("案例「%s」不該有問題，實際的問題是 %q", c.name, problems)
+			}
+		})
 	}
 }

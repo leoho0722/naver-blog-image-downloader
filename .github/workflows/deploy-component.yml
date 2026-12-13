@@ -335,6 +335,8 @@ jobs:
 
           require_match component_name "$COMPONENT_NAME" '^[A-Za-z][A-Za-z0-9 ]*$'
           require_path version_file "$VERSION_FILE"
+          # version_format 只允許 pyproject 與 plain-text：Web 不呼叫這個 workflow（Web CD 直接呼叫 release-component.yml，那裡才允許 package-json），所以這裡只允許兩種。
+          # 各步驟的 read_version 裡的 package-json 分支在這裡不會被走到，保留是為了讓四份 read_version 逐字相同（看守測試見 infra/contract/workflows）。
           require_match version_format "$VERSION_FORMAT" '^(pyproject|plain-text)$'
           require_match tag_prefix "$TAG_PREFIX" '^[a-z][a-z0-9-]*-v$'
           require_match aws_region "$REGION" '^[a-z]{2}(-[a-z]+)+-[0-9]+$'
@@ -474,9 +476,9 @@ jobs:
           set -euo pipefail
 
           # 從標準輸入讀出版號：pyproject 只讀 [project] 區段裡雙引號的 version，plain-text 是純文字檔，第一行就是版號。
-          # 讀版號的函式 read_version 共有三份：這個步驟、略過時輸出 warning 的步驟，以及 deploy job 的 Verify version is still declared on main。
-          # GitHub Actions 的步驟之間不能共用 shell 函式，所以各留一份，三份必須逐字相同，由 infra/contract/workflows 的看守測試確認。
-          # 三份都以 sed 讀取，不執行任何語言環境（deploy job 持有 AWS 憑證，不能執行語言環境）：
+          # 讀版號的函式 read_version 共有四份：這個步驟、略過時輸出 warning 的步驟、deploy job 的 Verify version is still declared on main，以及 release-component.yml 的 Verify deployed content still matches main before release。
+          # GitHub Actions 的步驟之間不能共用 shell 函式，所以各留一份，四份必須逐字相同，由 infra/contract/workflows 的看守測試確認。
+          # 四份都以 sed 讀取，不執行任何語言環境（deploy job 持有 AWS 憑證，不能執行語言環境）：
           # 若這裡改用能讀單引號版號的 Python 解析，那種版號檔會在這個步驟通過、建好映像之後才在 deploy job 失敗；
           # 統一以 sed 讀，讀不到版號的錯誤在建置映像之前就會出現。
           # 讀第一行用 sed 而不是 head：head 讀完第一行就結束，上游的 git show 若還在寫入會因為管線已關閉而失敗（pipefail 下整個步驟失敗）
@@ -488,6 +490,10 @@ jobs:
                 ;;
               plain-text)
                 sed -n 1p
+                ;;
+              package-json)
+                # 只讀頂層、縮排兩個空白、以雙引號書寫的 "version": "X.Y.Z"（結尾可以有逗號）；巢狀物件裡的 version 縮排更深，讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n 's/^  "version": "\([^"]*\)",\{0,1\}$/\1/p'
                 ;;
             esac
           }
@@ -659,7 +665,7 @@ jobs:
           set -euo pipefail
 
           # 從標準輸入讀出版號：pyproject 只讀 [project] 區段裡雙引號的 version，plain-text 是純文字檔，第一行就是版號。
-          # 這份 read_version 與版號步驟、deploy job 的比對步驟逐字相同（原因與看守測試見版號步驟的說明）。
+          # 這份 read_version 與版號步驟、deploy job 的比對步驟，以及 release-component.yml 的比對步驟逐字相同（原因與看守測試見版號步驟的說明）。
           # 讀第一行用 sed 而不是 head：head 讀完第一行就結束，上游的 git show 若還在寫入會因為管線已關閉而失敗（pipefail 下整個步驟失敗）
           read_version() {
             case "$VERSION_FORMAT" in
@@ -669,6 +675,10 @@ jobs:
                 ;;
               plain-text)
                 sed -n 1p
+                ;;
+              package-json)
+                # 只讀頂層、縮排兩個空白、以雙引號書寫的 "version": "X.Y.Z"（結尾可以有逗號）；巢狀物件裡的 version 縮排更深，讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n 's/^  "version": "\([^"]*\)",\{0,1\}$/\1/p'
                 ;;
             esac
           }
@@ -882,7 +892,7 @@ jobs:
           set -euo pipefail
 
           # 從標準輸入讀出版號：pyproject 只讀 [project] 區段裡雙引號的 version，plain-text 是純文字檔，第一行就是版號。
-          # 這份 read_version 與 build job 的版號步驟、略過時輸出 warning 的步驟逐字相同（原因與看守測試見 build job 版號步驟的說明）。
+          # 這份 read_version 與 build job 的版號步驟、略過時輸出 warning 的步驟，以及 release-component.yml 的比對步驟逐字相同（原因與看守測試見 build job 版號步驟的說明）。
           # 讀第一行用 sed 而不是 head：head 讀完第一行就結束，上游的 git show 若還在寫入會因為管線已關閉而失敗（pipefail 下整個步驟失敗）
           read_version() {
             case "$VERSION_FORMAT" in
@@ -892,6 +902,10 @@ jobs:
                 ;;
               plain-text)
                 sed -n 1p
+                ;;
+              package-json)
+                # 只讀頂層、縮排兩個空白、以雙引號書寫的 "version": "X.Y.Z"（結尾可以有逗號）；巢狀物件裡的 version 縮排更深，讀不到；讀不到時怎麼處理由呼叫它的步驟決定
+                sed -n 's/^  "version": "\([^"]*\)",\{0,1\}$/\1/p'
                 ;;
             esac
           }

@@ -151,11 +151,12 @@ type releaseValidInputCase struct {
 	inputs map[string]string
 }
 
-// releaseComponentValidCases 是 Validate release inputs 必須放行的輸入：三條發版線的 tag 前綴與兩種版號檔格式，部署內容含排除路徑與空白行。
+// releaseComponentValidCases 是 Validate release inputs 必須放行的輸入：四條發版線的 tag 前綴與三種版號檔格式 (pyproject、plain-text、package-json)，部署內容含排除路徑與空白行。
 var releaseComponentValidCases = []releaseValidInputCase{
 	{"Backend 的預設值", nil},
 	{"Backend Go 與純文字版號檔", releaseOverrides("component_name", "Backend Go", "tag_prefix", "backend-go-v", "tag", "backend-go-v10.20.30", "version", "10.20.30", "version_format", "plain-text", "deploy_run_attempt", "3")},
 	{"Platform 的部署內容含排除路徑與空白行", releaseOverrides("component_name", "Platform", "tag_prefix", "platform-v", "tag", "platform-v2.0.0", "version", "2.0.0", "version_format", "plain-text", "deploy_content_paths", "infra/photo-storage.yaml\n\n:(exclude)infra/skip.yaml\ninfra/params/prod-photo-storage.json\n")},
+	{"Web 的 package-json 版號檔", releaseOverrides("component_name", "Web", "tag_prefix", "web-v", "tag", "web-v1.8.2", "version", "1.8.2", "version_format", "package-json", "version_file", "apps/web/package.json", "release_notes_paths", "apps/web")},
 }
 
 // releaseInvalidInputCase 是 Validate release inputs 的一組不合格輸入：只有一個輸入不合格，其餘輸入都是合法值。
@@ -663,8 +664,8 @@ func TestReleaseComponentValidateInputsErrorsHideValues(t *testing.T) {
 }
 
 // TestReleaseComponentValidateInputsAcceptsValidInputs 實際執行 Validate release inputs 的腳本，確認合格的輸入通過：
-// 結束碼 0，而且沒有任何 workflow 命令 (沒有 ::error:: 或 ::warning::)。案例涵蓋 Backend、Backend Go、Platform 三條線的 tag 前綴，
-// pyproject 與 plain-text 兩種版號檔格式，兩位數的版號，多次執行的次數，以及含排除路徑與空白行的部署內容。
+// 結束碼 0，而且沒有任何 workflow 命令 (沒有 ::error:: 或 ::warning::)。案例涵蓋 Backend、Backend Go、Platform、Web 四條線的 tag 前綴，
+// pyproject、plain-text 與 package-json 三種版號檔格式，兩位數的版號，多次執行的次數，以及含排除路徑與空白行的部署內容。
 // 需要 bash，找不到時以 t.Skip 寫出原因。
 func TestReleaseComponentValidateInputsAcceptsValidInputs(t *testing.T) {
 	step := loadReleaseValidateStep(t)

@@ -154,7 +154,7 @@
 
 - **補齊的欄位**：`release_lines_test.go` 的 Web 這一列改用和其他三列相同的 `callerReleaseLine`，從 `web-cd.yml` 的 `release` job 的 `with` 與 workflow 層級的 concurrency 讀出：`component_name`（`Web`）、`version_file`、`tag_prefix`、concurrency group（`web-cd`）、Release Notes 路徑（`apps/web`），CI 檔名是 `web-ci.yml`，另外列入只屬於 Web 的樣本路徑（例如 `apps/web/src/App.tsx`）。區域、stacks、建置目錄、Dockerfile、ECR 這些欄位留空，因為 Web 不碰 AWS。
 - **完整性測試跟著改**：`TestReleaseLinesTableIsComplete` 目前只要求 Web 有 tag 前綴。改成要求 Web 的呼叫端檔名、元件名稱、版號檔、tag 前綴、concurrency group、Release Notes 路徑、CI 路徑與樣本路徑都有值，區域、stacks、建置目錄、Dockerfile、ECR repository 都是空的；這樣讀取失敗讓欄位變空時，規則不會悄悄略過 Web。
-- **新增的規則**：整個 `.github/workflows/` 只有 `deploy-pages.yml` 使用 `actions/deploy-pages`、只有它的 job 宣告 `pages: write`，而且只有 `web-cd.yml` 呼叫 `deploy-pages.yml`。
+- **新增的規則**：整個 `.github/workflows/` 只有 `deploy-pages.yml` 使用 `actions/deploy-pages`；`pages: write` 只能出現在 `deploy-pages.yml` 的 job，以及 `web-cd.yml` 裡以 `uses` 呼叫它的 job（呼叫端 job 必須授予巢狀 job 需要的權限，見「Web CD 的 job 結構」），任何 workflow 層級的授予與 `write-all` 都不接受；而且只有 `web-cd.yml` 呼叫 `deploy-pages.yml`。（任務 1.5 實作時發現原本「只有它的 job 宣告」和 pages job 的權限矛盾，於 2026-12-13 補上呼叫端 job。）
 - **Web CI 的觸發路徑**：確認 Web CI 的 `push` 路徑涵蓋 Web 的每一行部署內容（比照 `TestPlatformCIReachesEveryReleasePath`），否則改了部署內容卻不會觸發 Web CD。
 
 ### bump Web 的 patch 版號
