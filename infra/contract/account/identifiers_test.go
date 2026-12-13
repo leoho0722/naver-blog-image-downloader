@@ -1,7 +1,7 @@
 package account
 
 import (
-        "os"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
