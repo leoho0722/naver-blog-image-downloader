@@ -126,10 +126,12 @@ README 其他段落目前沒有以檔名提到 `submit.go`、`parser.go` 或兩�
 **搬移前後的對照（驗收時執行）**：
 
 - **宣告原文一致**：以 Go 標準函式庫的 `go/parser` 寫一個一次性的比對腳本（放在 scratchpad，不進 repo），列出每個頂層宣告的原文（含它自己的註解）：
-  - 搬移前取 main 上的 `submit.go`、`parser.go`、`submit_test.go`、`parser_test.go`。
+  - 搬移前取 main 上的 `submit.go`、`parser.go`、`worker.go`、`submit_test.go`、`parser_test.go`。
   - 搬移後取所有新檔與 `parser.go`、`parser_test.go`、`worker.go`。
+  - 兩邊都納入整份 `worker.go`，原本就在 `worker.go` 的宣告才不會被當成新增。
   - 頂層宣告包括函式、方法、型別，以及 `const`、`var` 區塊中的每一項。
-  - 兩邊排序後比對，必須完全相同。唯一允許的差異：`ErrParserUnavailable` 從 `submit.go` 搬到 `worker.go`，兩邊仍各出現一次。
+  - 兩邊排序後比對，必須完全相同。`ErrParserUnavailable` 從 `submit.go` 搬到 `worker.go` 只改變檔案位置，兩邊各出現一次，排序後的集合沒有差異。
+  - （依 PR #129 的 LKAIKit 審查更正：原本搬移前的清單漏列 `worker.go`；實際執行的比對見 tasks 1.1 與 3.2，兩邊都已納入。）
   - import 區塊與分組註解不在比對範圍。
 - **測試名稱一致**：在 `apps/backend-go` 執行 `go test -list '.*' .`，搬移前後的輸出排序後完全相同。
 - **CI 檢查**：`gofmt -l .` 沒有輸出，`go vet ./...` 與 `go test -race -count=1 ./...` 通過。
