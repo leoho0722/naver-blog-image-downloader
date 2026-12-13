@@ -46,14 +46,27 @@
   - **權限不足時**：記下「未量測」與缺少的權限，交給 3.3 由擁有者決定。
   - **驗證**：量測結果記在這個任務底下，並確認金鑰已回到 `Inactive`。
   - 執行紀錄（2026-12-13）：未量測。以 `naver-root` 暫時啟用 `naver-prod-deployer` 後，`aws s3api list-object-versions --bucket naver-blog-download-jobs` 回 `AccessDenied`：缺少對 bucket 的 `s3:ListBucketVersions`。結束時金鑰已停用，讀回狀態是 `Inactive`。交給 3.3 由擁有者決定（例如改用 `naver-root` 唯讀量測，或不量測直接決定）。
+  - 補量紀錄（2026-12-13 11:38 UTC，擁有者指示後以 `naver-root` 唯讀執行 `aws s3api list-object-versions`，沒有啟用任何金鑰、沒有修改 bucket；回應沒有被截斷）：
+
+    | 前綴 | 目前版本 | 舊版本 | 刪除標記（目前） | 刪除標記（舊） |
+    | --- | --- | --- | --- | --- |
+    | `jobs/` | 7 個，0.2 MB | 1492 個，9.4 MB | 1061 個 | 2 個 |
+    | `packages/` | 737 個，11465.8 MB | 277 個，157.3 MB | 4 個 | 2 個 |
+    | 其他 | 0 | 0 | 0 | 0 |
+
+    - `jobs/`、`packages/` 以外沒有任何 key。
+    - 已當舊版本超過 1 天、部署後第一批會被 `NoncurrentVersionExpiration` 清掉的：`jobs/` 1454 個（9.3 MB）、`packages/` 263 個（157.3 MB）。
+    - `packages/` 超過 1 天的目前版本：737 個（全部，約 11.2 GB）。部署後 `expire-packages` 讓它們到期，變成舊版本後再過 1 天被永久刪除；之後下載這些打包任務時，打包服務會重新打包。
+    - 完整的版本清單存在 scratchpad 的 `versions-73.json`，作為 4.2 比對同一批版本的基準（scratchpad 可能被清掉，4.2 以上表的數字為準）。
 - [x] 3.2 [after: 2.3] 以 `naver-prod-deployer` 建立 `prod-photo-storage` 的變更集，不執行。模板用這個分支的 `infra/platform/photo-storage.yaml`，參數用 `infra/params/prod-photo-storage.json`。
   - **驗證**：變更清單只有 `PhotoBucket` 一個資源，動作是 `Modify`、`Replacement` 是 `False`；結果記在這個任務底下，之後刪除變更集。
   - **結果不符時**：清單出現其他資源，或需要取代 bucket，就不合併，並回報給擁有者。
   - 執行紀錄（2026-12-13，與 3.1 同一次啟用）：以這個分支的模板與 `infra/params/prod-photo-storage.json` 建立變更集 `preview-prod-photo-bucket-retention`（`--change-set-type UPDATE`，未執行），狀態 `CREATE_COMPLETE`。變更清單只有一項：`PhotoBucket`（`AWS::S3::Bucket`）`Modify`、`Replacement` 為 `False`、範圍 `Properties`；細項是 `VersioningConfiguration` 與 `LifecycleConfiguration`，兩者 `RequiresRecreation` 都是 `Never`。之後已刪除變更集，金鑰讀回 `Inactive`。
-- [ ] 3.3 [after: 3.1, 3.2] 擁有者看過 3.1 的量測與 3.2 的變更清單後，決定是否合併。
+- [x] 3.3 [after: 3.1, 3.2] 擁有者看過 3.1 的量測與 3.2 的變更清單後，決定是否合併。
   - **合併前提**：`return-404-for-missing-job`（#44）已由 Backend CD 部署到正式環境，`backend-v2.1.7` release 存在（見 design Risks「正式角色沒有 `s3:ListBucket` 時，刪除會讓查詢從 404 變成 500」）。
   - **驗證**：擁有者的決定與日期記在這個任務底下；擁有者同意之前不合併 PR。
   - 合併前提的確認紀錄（2026-12-13，UTC）：#44 的 PR #127 於 09:54:37 合併成 `da2b4d3`；Backend CD（run 49095342207）結論 `success`，`Deploy to production` 於 10:01:16 完成；`backend-v2.1.7` release 於 10:03:13 發布，tag 指向 `da2b4d3`。10:03:41 對正式 API 實測：不存在的任務查 `status` 與送出 `package` 都回 404「任務不存在」，不存在的打包任務查 `package_status` 回 404「打包任務不存在」。這個前提已滿足；擁有者的決定仍待記錄。
+  - 擁有者的決定（2026-12-13）：看過 3.1 的補量結果（合併後約 2 天內會永久刪除 `packages/` 全部 737 個 ZIP，約 11.2 GB，以及 `jobs/` 1454 個、`packages/` 263 個已超過 1 天的舊版本；其他前綴沒有物件）與 3.2 的變更清單後，同意合併。
 
 ## 4. 部署後驗收
 
