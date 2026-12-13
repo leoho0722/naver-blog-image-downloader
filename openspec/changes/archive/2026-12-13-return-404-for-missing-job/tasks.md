@@ -33,7 +33,7 @@
 
 ## 3. 部署後驗收
 
-- [ ] 3.1 [after: 2.4] 合併並由 Backend CD 部署後端 2.1.7 到正式環境後，主對話確認部署並以 `curl` 驗收（design「合併前以合約測試驗收，合併後才在正式環境實測」的合併後部分）：
+- [x] 3.1 [after: 2.4] 合併並由 Backend CD 部署後端 2.1.7 到正式環境後，主對話確認部署並以 `curl` 驗收（design「合併前以合約測試驗收，合併後才在正式環境實測」的合併後部分）：
   - **部署**：這次合併的 Backend CD run 與部署正式環境的 job 都是 `success`；`backend-v2.1.7` release 存在，tag 指向合併 commit。
   - **網址**：只從 `apps/backend/.env` 讀 `API_GATEWAY_ID` 與 `AWS_REGION`，組成 `https://<API_GATEWAY_ID>.execute-api.<AWS_REGION>.amazonaws.com/default/api/photos`。輸出時不印出 API ID，也不讀取 `.env` 裡的 AWS 金鑰。
   - **請求**（不存在的 ID 用 `00000000-0000-4000-8000-000000000000`）：
@@ -42,3 +42,11 @@
     - `{"action": "package_status", "package_id": <不存在的 ID>}` 回 HTTP 404 `{"error": "打包任務不存在"}`。
     - 送出 `https://blog.naver.com/b_melda/224502579003` 並輪詢，任務變成 `completed`。
   - **驗證**：上述結果與時間記在這個任務底下；任何一項不符時，不勾選並記下實際回應。
+  - 執行紀錄（2026-12-13，UTC）：PR #127 於 09:54:37 合併成 `da2b4d3`。Backend CD（run 49095342207）結論 `success`：`Build image` 09:57:24、`Deploy to production` 10:01:16、`Release Notes & GitHub Release` 10:03:20；`backend-v2.1.7` 於 10:03:13 發布，tag 指向 `da2b4d3`。10:03:41 對正式 API 驗收（網址取自 `.env` 的 `API_GATEWAY_ID` 與 `AWS_REGION`，沒有印出，也沒有讀取 AWS 金鑰）：
+
+    | 請求 | 回應 |
+    | --- | --- |
+    | 不存在的任務查 `status` | HTTP 404 `{"error": "任務不存在"}` |
+    | 不存在的任務送出 `package`（indices `[0]`） | HTTP 404 `{"error": "任務不存在"}` |
+    | 不存在的打包任務查 `package_status` | HTTP 404 `{"error": "打包任務不存在"}` |
+    | 送出 `b_melda/224502579003` 並輪詢 | 第 17 秒 `completed`，111 張 |
