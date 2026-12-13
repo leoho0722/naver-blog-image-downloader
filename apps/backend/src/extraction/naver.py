@@ -11,6 +11,7 @@ from playwright.sync_api import Playwright, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 import helper
+from blog_url import BLOG_URL_REJECTED_MESSAGE, check_blog_url
 from data_models import DownloadResult, JobStatus
 from extraction import browser_cleanup
 from jobs import service as job_service
@@ -32,6 +33,12 @@ _SKIP_REASON_JOB_NOT_PROCESSING = "job_not_processing"
 
 # 略過原因之二：完成期限已經過了
 _SKIP_REASON_FINISHING_DEADLINE_PASSED = "finishing_deadline_passed"
+
+# 拒絕任務時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
+_REJECTED_EVENT = "extraction_rejected"
+
+# 拒絕原因：事件的 blog_url 不是可以開啟的 Naver 部落格網址（紀錄只放原因，不放使用者送來的網址）
+_REJECT_REASON_BLOG_URL_NOT_ALLOWED = "blog_url_not_allowed"
 
 
 def _dedup_urls(img_urls: list[str]) -> list[str]:
@@ -461,6 +468,25 @@ def _mark_job_timed_out(job_id: str, job: dict, write_claim: _WriteClaim):
         write_claim.finish_timeout_handling()
 
 
+def _reject_job_for_blog_url(job_id: str):
+    """事件的網址不是 Naver 部落格網址時，把任務標成失敗並保存 log；不啟動瀏覽器、不擷取
+
+    依序做三件事：印一行 extraction_rejected 紀錄（只有事件名稱、任務 ID 與原因，不放使用者送來的網址）、
+    把任務標成失敗（結果只有固定訊息 BLOG_URL_REJECTED_MESSAGE，形狀和擷取拋出例外時相同）、保存擷取 log。
+    標成失敗而不是略過：略過的話任務要等期限（建立後 5 分鐘）才會被收斂成「照片擷取逾時」，訊息會誤導使用者。
+    寫入任務文件失敗時照常往外拋（交給 Lambda 的非同步重試），但 log 仍然會保存。
+
+    Args:
+        job_id (str): 任務 ID
+    """
+    helper.debug_print(f"任務 {job_id} 的 blog_url 不是 Naver 部落格網址，不擷取，任務標成失敗")
+    helper.log_event({"event": _REJECTED_EVENT, "job_id": job_id, "reason": _REJECT_REASON_BLOG_URL_NOT_ALLOWED})
+    try:
+        job_service.fail(job_id, {"error": BLOG_URL_REJECTED_MESSAGE})
+    finally:
+        job_service.save_extraction_log(job_id, helper.get_logs())
+
+
 @worker("photos")
 def handle_extraction_worker(event, context):
     """背景 worker：執行 Playwright 爬取圖片，結果與 log 寫入 S3
@@ -471,6 +497,11 @@ def handle_extraction_worker(event, context):
     （任務文件與擷取 log 都不寫），只在標準輸出印一行 extraction_skipped（含 job_id 與 reason）。
     這樣 Lambda 重試送來的事件，不會把已經結束的任務蓋掉，也不會把前一次執行留下的完整 log
     （例如逾時處理保存的）換成只有「略過」一行。
+
+    任務仍在處理中、也還沒過完成期限時，再檢查事件的 blog_url 是不是 Naver 部落格網址（check_blog_url）。
+    不合格就不清理、不啟動瀏覽器、不擷取：印一行 extraction_rejected、把任務標成失敗（結果是固定訊息）並保存 log
+    （見 _reject_job_for_blog_url）。這一關放在兩個略過檢查之後，已結束或已過期的任務不論網址是什麼，
+    都照舊只印 extraction_skipped。合格時，交給擷取的是去掉前後空白的網址。
 
     完成期限 = 「呼叫結束時間」與「任務期限」兩者較早的那個，再提早 _FINISH_RESERVE_SECONDS 秒。
     呼叫結束時間是 worker 開始的時間加上 Lambda context 回報的剩餘時間。
@@ -517,6 +548,13 @@ def handle_extraction_worker(event, context):
         helper.log_event({"event": _SKIPPED_EVENT, "job_id": job_id, "reason": _SKIP_REASON_FINISHING_DEADLINE_PASSED})
         return
 
+    # 檢查事件的網址：合格時是去掉前後空白的網址，之後交給擷取的就是這個值；不合格是 None。
+    # 放在清理與啟動瀏覽器之前，不合格的網址不會被瀏覽器開啟
+    checked_blog_url = check_blog_url(blog_url)
+    if checked_blog_url is None:
+        _reject_job_for_blog_url(job_id)
+        return
+
     try:
         # 寫回權：主執行緒（擷取結果）與計時器（逾時處理）只有先取得的一方能寫任務文件
         write_claim = _WriteClaim()
@@ -534,7 +572,7 @@ def handle_extraction_worker(event, context):
             timer.daemon = True
             timer.start()
 
-            status, result_data = _run_extraction(job_id, blog_url)
+            status, result_data = _run_extraction(job_id, checked_blog_url)
             if not write_claim.claim():
                 helper.debug_print(f"任務 {job_id} 已逾時寫回，這次的結果不寫入任務")
             elif status == JobStatus.COMPLETED:

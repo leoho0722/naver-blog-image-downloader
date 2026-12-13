@@ -8,7 +8,7 @@
 
 ## 3. 擷取 worker
 
-- [ ] 3.1 [after: 1.1] `apps/backend/src/extraction/naver.py` 的 `handle_extraction_worker` 依「Python opens only Naver blog URLs」與決策「worker 開啟瀏覽器前再檢查一次」：在任務與完成期限兩個既有檢查之後、清理與啟動瀏覽器之前檢查事件的 `blog_url`；不合格時不擷取，任務改成 `failed`、結果是 `{"error": <固定訊息>}`，以 `helper.log_event` 印一行 `extraction_rejected`（原因 `blog_url_not_allowed`，事件名稱與原因各自定義成模組常數），並保存擷取 log。在 `apps/backend/tests/test_extraction_deadline.py` 新增 spec 情境「Refuse a worker event whose blog URL is not a Naver blog URL」與「Skip a settled job before checking its blog URL」的測試，斷言擷取替身沒有被呼叫、任務狀態與結果、log 物件是否存在，以及 `extraction_rejected`／`extraction_skipped` 的行數；驗證：在 devcontainer 執行 `tests.test_extraction_deadline`、`tests.test_extraction_flow`、`tests.test_browser_cleanup` 通過。
+- [x] 3.1 [after: 1.1] `apps/backend/src/extraction/naver.py` 的 `handle_extraction_worker` 依「Python opens only Naver blog URLs」與決策「worker 開啟瀏覽器前再檢查一次」：在任務與完成期限兩個既有檢查之後、清理與啟動瀏覽器之前檢查事件的 `blog_url`；不合格時不擷取，任務改成 `failed`、結果是 `{"error": <固定訊息>}`，以 `helper.log_event` 印一行 `extraction_rejected`（原因 `blog_url_not_allowed`，事件名稱與原因各自定義成模組常數），並保存擷取 log。在 `apps/backend/tests/test_extraction_deadline.py` 新增 spec 情境「Refuse a worker event whose blog URL is not a Naver blog URL」與「Skip a settled job before checking its blog URL」的測試，斷言擷取替身沒有被呼叫、任務狀態與結果、log 物件是否存在，以及 `extraction_rejected`／`extraction_skipped` 的行數；驗證：在 devcontainer 執行 `tests.test_extraction_deadline`、`tests.test_extraction_flow`、`tests.test_browser_cleanup` 通過。
 
 ## 4. 版號、文件與完整檢查
 
