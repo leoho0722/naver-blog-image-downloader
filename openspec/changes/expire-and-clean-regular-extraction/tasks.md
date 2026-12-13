@@ -238,7 +238,7 @@
 
 ## 7. 部署後驗收
 
-- [ ] 7.1 [after: 6.2] 合併前，以 Deploy Test workflow 把這個分支部署到測試環境，確認舊任務會結束、新任務照常完成，而且擷取不再留下 core dump：
+- [x] 7.1 [after: 6.2] 合併前，以 Deploy Test workflow 把這個分支部署到測試環境，確認舊任務會結束、新任務照常完成，而且擷取不再留下 core dump：
   - **前置**：觸發 workflow 與暫時啟用 `naver-prod-deployer` 前先取得使用者同意。
   - **做法**：
     - 以 `naver-test-deployer` 從 `test-api-gateway` stack 的 Outputs 取得測試 API 位址，不印出 API ID。
@@ -264,6 +264,17 @@
       - `c937f043` 三次 start：`removed_bytes` 依序 0、66004、66004（前一次被中止時留下的專用目錄有刪掉），`stopped_processes` 都是 0（記憶體用完後執行環境已重啟，行程已不在），`tmp_used_bytes` 271519744 → 271519744 → 320647168，`core.chrome-headless.17` 一直在，第三次變成 1286062080 位元組。沒有 `end` 紀錄（三次都被記憶體用完中止）。
     - 發現：系統暫存目錄底下有 Chrome 的 core dump（`core.chrome-headless.17`），不在專用目錄裡，這次的清理刪不到；一個就實際佔用約 260 MB（512 MB 的 `/tmp` 用掉一半）。這符合 #97「同一個執行環境跑過 3 次擷取後 `No space left on device`」的觀察。依 7.3 的規則，這屬於「`largest_tmp_entries` 有專用目錄以外的瀏覽器檔案」。
     - 處理：使用者決定併入這個 change（`/spectra-ingest`），新增任務 4.3、4.4、5.3、6.2，重新部署後依上面的驗證再做一次 7.1。
+  - **第二次部署的結果**（2026-12-13，依上面的驗證）：
+    - Deploy Test run 49075478842（從 `main` 觸發，輸入 `fix/expire-and-clean-regular-extraction`，commit 94075b0）：`Build images` 與 `Deploy to test environment` 都是 `success`，部署完成於 06:20:48Z。
+    - 會用完記憶體的那篇 `14bogang/224508317507`（任務 `c9f7f630-a6ea-426e-a545-821a2cf38ef2`，06:21:53Z 提交）：第 308 秒回 HTTP 500、`status: "failed"`，`result.errors` 是「照片擷取逾時，請重新提交文章。」，`elapsed_time` 308.0；要求打包回 HTTP 409「照片擷取已失敗，無法打包，請重新提交文章。」。日誌：擷取跑了 3 次（06:22:04、06:23:14、06:25:26），每次約 11.4 秒以 `Runtime.OutOfMemory`（2048 MB）結束，和第一次部署相同，文章本身仍超過 2 GB。
+    - 新文章 `b_melda/224502579003`（任務 `2c8eadc2-d840-4621-a56b-1f24ef7db8bc`，06:21:30Z 提交）：第 20 秒回 HTTP 200、`completed`，111 張，`elapsed_time` 11.49；這次擷取最大記憶體 774 MB、11.7 秒（第一次部署是 1036 MB）。
+    - `extraction_resources` 紀錄（測試環境日誌，06:21–06:30Z，部署後的新執行環境）：
+      - `2c8eadc2` start：`removed_bytes` 0、`stopped_processes` 0、`tmp_used_bytes` 8192、`largest_tmp_entries` 空。
+      - `2c8eadc2` end：`removed_bytes` 0、`stopped_processes` 0、`tmp_used_bytes` 8192、`largest_tmp_entries` 空。沒有 `core.` 項目，`tmp_used_bytes` 和 `start` 相同（第一次部署是多出 271511552 位元組）。
+      - `c9f7f630` 三次 start：`removed_bytes` 依序 0、66004、66004，`stopped_processes` 都是 0，`tmp_used_bytes` 都是 8192，`largest_tmp_entries` 都是空的。三次都被記憶體用完中止，沒有 `end` 紀錄，也沒有再留下 core dump。
+      - 部署後的執行環境是新的，沒有舊的 `core.` 檔案，所以 `removed_bytes` 沒有包含 core 檔（記下「沒有舊檔案」）；刪除舊 core 檔的行為由 4.3 的測試涵蓋。
+    - 結論：驗證項目都符合。核心不再寫出 core dump（soft limit 0 在 Lambda 有效），一般任務在期限後收斂成失敗。
+    - 金鑰：以 `naver-root` 暫時啟用 `naver-prod-deployer` 查詢，查完立即停用，已確認回到 `Inactive`。
 - [ ] 7.2 [after: 7.1] 合併並由 Backend CD 把後端 2.1.6 部署到正式環境後，主對話確認部署結果，並以 `curl` 對正式 API 送出對照請求：
   - **部署**：`gh run list --workflow "Backend CD"` 中這次合併的 run 與部署正式環境的 job 都是 `success`；`backend-v2.1.6` release 存在，tag 指向合併 commit。
   - **網址**：只從 `apps/backend/.env` 讀 `API_GATEWAY_ID` 與 `AWS_REGION` 組出網址，輸出時不印出 API ID，也不讀取 `.env` 裡的 AWS 金鑰。
