@@ -7,6 +7,30 @@
 
 任務文件存放在 S3 的 `jobs/{job_id}/{job_id}_results.json`，格式與 Python 後端共用，`job_id` 直接使用經驗證的 `Idempotency-Key`（UUID）。Web 前端建立任務後，會透過 Python 後端的狀態查詢讀取同一份文件。
 
+## 程式的分層
+
+所有程式都在同一個 `main` 套件裡，依職責分成幾個檔案。層次名稱和 Python 後端（`apps/backend`）相同：
+
+| 層次 | 檔案 | 說明 |
+| --- | --- | --- |
+| 入口 | `main.go` | Lambda 入口：依事件種類交給提交入口或背景 worker，並讀取環境變數組出正式的處理器 |
+| 入口 | `http.go` | 提交入口的 HTTP 部分：解析與檢查請求、正規化文章網址、組出回應與白話的錯誤說明 |
+| 任務 | `submission.go` | 建立任務的規則：同鍵重送、冪等、派送前後的任務寫入，派送失敗時保存為失敗 |
+| 任務 | `dispatch.go` | 把任務派送給背景 worker（非同步呼叫 Lambda），並把派送結果分成已確認、確定拒絕、結果不明三類（見[派送結果的三種分類](#派送結果的三種分類)） |
+| 擷取 | `worker.go` | 背景 worker：認領任務、在期限內呼叫解析器、把結果寫回任務 |
+| 擷取 | `parser.go` | 解析器的設定與整體流程，以及讀文章與驗證照片共用的對外連線工具 |
+| 擷取 | `article.go` | 讀取 Naver 文章頁（桌面版找不到時改讀手機版），確認是同一篇文章並取出候選照片 |
+| 擷取 | `selection.go` | 請 Claude 從候選照片挑出正文照片，模型無法使用時改用編輯器規則 |
+| 擷取 | `verify.go` | 逐張驗證選中的照片的格式與尺寸，可以時改用 w3840 的高畫質版本；單張失敗只略過那一張 |
+| 擷取 | `candidates.go` | 從文章 HTML 收集候選照片，整理成交給模型判斷的文字特徵 |
+| 擷取 | `secret.go` | 從 Secrets Manager 讀取 Anthropic 金鑰，並分類讀取失敗的原因 |
+| 儲存 | `job_store.go` | S3 上的任務文件：讀取，以及帶條件的建立與更新 |
+| 共用：紀錄 | `observability.go` | 結構化紀錄與模型用量 |
+
+和 Python 後端的對應：路由層對應「入口」，`jobs/` 對應「任務」，`extraction/` 對應「擷取」，`storage/` 對應「儲存」，`helper.py` 的紀錄函式對應「共用：紀錄」。
+
+`worker.go` 也包含背景 worker 寫回結果時的任務狀態轉換（任務已逾期、解析器無法使用時改存為失敗），目前沒有搬到「任務」層。
+
 ## 提交流程
 
 請求：`POST /api/photos/agent`，標頭帶 `Idempotency-Key`（UUID），本文為 `{"blog_url": "<文章網址>"}`，本文上限 16 KiB，且只能有 `blog_url` 一個欄位。

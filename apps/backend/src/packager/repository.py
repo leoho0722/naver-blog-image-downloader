@@ -77,7 +77,7 @@ def update_package(package_id: str, status: PackageStatus, result: dict | None =
 def read_cache_index(cache_key: str) -> dict | None:
     """讀取打包快取索引（寬鬆讀取）
 
-    正式環境的角色沒有 s3:ListBucket 權限，讀不存在的索引時 S3 回的是 AccessDenied，
+    快取讀取失敗時重新打包，不讓整個請求失敗，
     所以任何 S3 錯誤都當成沒有索引，回傳 None。
 
     Args:

@@ -73,6 +73,16 @@ jobs:
       build_context: apps/backend
       # 正式 ECR repository 的名稱（由 account-bootstrap stack 管理）
       ecr_repository: naver-blog-image-downloader-lambda
+      # 映像的來源：部署前用來判斷「部署內容」有沒有變更，要和 apps/backend/Dockerfile 實際複製的檔案、apps/backend/.dockerignore 放行的檔案一致
+      # （Dockerfile、pyproject.toml、uv.lock 與 src/），再加上 .dockerignore 本身：它決定 src/ 底下哪些檔案進入映像，只改它也會改變映像內容。
+      # 改 Dockerfile 或 .dockerignore 時要一起改這裡，
+      # 由 infra/contract/workflows 的 TestBackendCDCallerPassesImageSourcePaths 檢查內容
+      image_source_paths: |
+        apps/backend/Dockerfile
+        apps/backend/.dockerignore
+        apps/backend/pyproject.toml
+        apps/backend/uv.lock
+        apps/backend/src
       # 區域不是機密。AWS_REGION 目前只是 production environment 的變數，呼叫的 job 沒有 environment、讀不到它，
       # 所以直接寫出，值與那個變數相同。
       # 區域沒有單一來源：backend-go-cd.yml 與 platform-cd.yml 也各寫了一份，三份必須相同，
