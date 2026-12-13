@@ -53,4 +53,4 @@
     - infra/README.md
     - README.md
   - Removed: (none)
-- Compatibility: no capability-level observable behavior changes。正式環境、部署與發版都不受影響。開發者在 PR 上會看到 `infra/contract` 的格式問題被自動修正，不再直接失敗。三個元件的版號都不 bump，因為只改 CI 與測試。
+- Compatibility: no capability-level observable behavior changes。不修改任何 CD 的邏輯，但擴大了會觸發 CD 的變更範圍：Backend CI 與 Platform CI 的 push 路徑多了 `.github/actions/setup-cfn-lint/**`，所以只改這個 action 的 commit 合併到 `main` 後，也會跑這兩個 CI，成功後照常觸發 Backend CD 與 Platform CD。版號已發布時 CD 會略過並輸出 notice；`main` 上宣告的版號還沒發布時，CD 會照常部署那個版號（和其他會觸發 CI 的變更相同）。開發者在 PR 上會看到 `infra/contract` 的格式問題被自動修正，不再直接失敗。三個元件的版號都不 bump，因為只改 CI 與測試。
