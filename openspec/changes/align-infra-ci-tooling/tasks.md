@@ -45,7 +45,13 @@
 
 ## 4. 在 PR 上實測
 
-- [ ] 4.1 [after: 3.2] 開 PR 之後實測一次自動修正，結果記在本任務備註：
+- [x] 4.1 [after: 3.2] 開 PR 之後實測一次自動修正，結果記在本任務備註：
   - 推一個只在 `infra/contract` 某個 Go 檔多加不符 gofmt 縮排的 commit。
   - 觀察 Infra CI：`format` job 成功、`format-autofix` 推回 `style(infra): 自動修正程式碼格式 (gofmt)`、推回的 commit 觸發的 Infra CI 全部通過。
   - 確認自動修正把檔案改回原樣：`git diff <實測前的 commit> <PR 最新的 commit>` 沒有輸出。
+
+  > 4.1 實測紀錄（2026-12-13，PR #144）：
+  > - 實測前的 commit：`fb1a5dc`。推送 `9755a0e`，把 `infra/contract/account/identifiers_test.go` 一行 import 的 tab 縮排改成空白。
+  > - `9755a0e` 的 Infra CI（run 49117280827）：`Format Check` 成功；`Auto-fix gofmt (PR only)` 成功，由 `naverblog-image-downloader-autofix[bot]` 推回 `09ce48e style(infra): 自動修正程式碼格式 (gofmt)`。其餘 job 都成功。
+  > - `09ce48e` 觸發的 Infra CI（run 49117332507）：`Format Check`、`Infra Contract Tests`、`CloudFormation Lint`、`Workflow Lint` 都成功，`Auto-fix gofmt (PR only)` 因為沒有格式問題而略過。
+  > - `git diff fb1a5dc 09ce48e` 沒有輸出，自動修正把檔案改回原樣。
