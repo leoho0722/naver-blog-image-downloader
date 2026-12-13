@@ -16,7 +16,7 @@
   - `content_check_behavior_test.go` 的 `loadContentReleaseVerifyStep`
 
   驗證：`go test -race -count=1 ./workflows` 中這些測試失敗，失敗原因是找不到 `release-component.yml` 或 `release` job 沒有 `uses`，不是語法錯誤。
-- [ ] 1.3 [after: 1.2] 新增 `.github/workflows/release-component.yml`，並把 `deploy-component.yml` 的 `release` job 改成呼叫它。release 的步驟原樣搬過去，只把讀 `needs.deploy.outputs.*` 的地方改成讀對應的輸入，再加上 Validate release inputs。`deploy-component.yml` 的檔頭說明改成描述巢狀呼叫，並說明本地 composite action 的例外仍然適用。不變的行為以 design 的 Implementation Contract 為準：tag 名稱、Release 標題、比對腳本與訊息逐字不變。驗證：1.2 的測試與 `content_check_behavior_test.go` 的行為測試全部通過；`actionlint` 對 `.github/workflows/` 沒有錯誤；以 `git diff` 確認比對腳本的本體逐字沒變，只改了 env 的來源。
+- [x] 1.3 [after: 1.2] 新增 `.github/workflows/release-component.yml`，並把 `deploy-component.yml` 的 `release` job 改成呼叫它。release 的步驟原樣搬過去，只把讀 `needs.deploy.outputs.*` 的地方改成讀對應的輸入，再加上 Validate release inputs。`deploy-component.yml` 的檔頭說明改成描述巢狀呼叫，並說明本地 composite action 的例外仍然適用。不變的行為以 design 的 Implementation Contract 為準：tag 名稱、Release 標題、比對腳本與訊息逐字不變。驗證：1.2 的測試與 `content_check_behavior_test.go` 的行為測試全部通過；`actionlint` 對 `.github/workflows/` 沒有錯誤；以 `git diff` 確認比對腳本的本體逐字沒變，只改了 env 的來源。
 
 ## 2. 跨發版線的看守改成發版線表
 
