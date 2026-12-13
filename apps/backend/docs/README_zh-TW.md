@@ -38,6 +38,7 @@
 │   │   ├── __init__.py         #     套件說明
 │   │   ├── s3.py               #     唯一的 S3 出口（client、bucket、讀寫、預先簽名網址）
 │   │   └── keys.py             #     所有 S3 存放位置的唯一定義
+│   ├── blog_url.py             #   Naver 部落格網址檢查（提交入口與擷取 worker 共用）
 │   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enum、DownloadResult dataclass
 │   ├── helper.py               #   輔助函數（時間計算、除錯輸出、log 收集）
 │   └── response_builder.py     #   HTTP Response Builder（含 CORS headers）
@@ -126,6 +127,18 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 }
 ```
 
+`blog_url` 會先去掉前後空白，再依下面的規則檢查，全部符合才會建立任務：
+
+- 必須是字串
+- 以 UTF-8 編碼後最多 2048 位元組
+- 不含控制字元（例如換行、Tab；範圍是 U+0000–U+001F 與 U+007F）與反斜線 `\`
+- 通訊協定是 `https`（大小寫不拘）
+- 不含帳號或密碼（連空的帳號，例如 `https://@blog.naver.com/`，也不行），也不含連接埠號碼（例如 `:443`）
+- 主機（大小寫不拘）剛好是 `blog.naver.com` 或 `m.blog.naver.com`
+- 不檢查路徑、查詢參數與片段，所以部落格首頁（例如 `https://blog.naver.com/username`）也合格
+
+合格時，任務與擷取 worker 用的都是去掉前後空白的網址；網址的大小寫與手機版網域原樣保留。
+
 回應（HTTP 202）：
 
 ```json
@@ -134,6 +147,15 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
   "status": "processing"
 }
 ```
+
+回應（HTTP 400）：本文是 `{"error": "<訊息>"}`。下面兩種情況都不建立任務、不寫入 S3、不派送 worker：
+
+| 情況 | 訊息 |
+|------|------|
+| 沒帶 `blog_url`，或值是 `null`、空字串 | `缺少 blog_url 參數` |
+| 值不是字串（例如數字、陣列）、只有空白，或不符合上面的規則 | `blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。` |
+
+擷取 worker 在任務仍在處理中、也還沒過期時，會用同一套規則再檢查一次（正常提交的網址會通過這次檢查；它擋下的是部署前已排入的舊事件或直接派送的事件）。若檢查不合格，任務會變成 `failed`，查詢狀態時回 HTTP 500，`result` 只有 `error`，內容是上表第二列的訊息。
 
 #### 查詢任務狀態
 

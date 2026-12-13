@@ -6,6 +6,7 @@
 """
 
 import helper
+from blog_url import BLOG_URL_REJECTED_MESSAGE, check_blog_url
 from data_models import JobStatus, PackageStatus, PhotoAction
 from jobs import service as job_service
 from packager import client as package_client
@@ -43,7 +44,15 @@ _PACKAGE_FAILED_FIELDS = ("package_id", "status", "error")
 
 
 def _handle_submit(body, context):
-    """處理下載請求：建立 S3 任務 → 非同步呼叫 worker → 回傳 job_id
+    """處理下載請求：檢查 blog_url → 建立 S3 任務 → 非同步呼叫 worker → 回傳 job_id
+
+    blog_url 有兩種不同的 400：
+    - 缺少（沒帶、是 null 或空字串）：回「缺少 blog_url 參數」
+    - 不合格（不是字串、只有空白、不是 Naver 部落格的 HTTPS 網址等）：回固定訊息 BLOG_URL_REJECTED_MESSAGE，
+      訊息不帶回使用者送來的任何文字
+    兩種 400 都不建立任務、不寫任何 S3 物件、不派送 worker。
+
+    合格時，任務文件與 worker 事件存的都是去掉前後空白的網址，其他部分原樣保留。
 
     Args:
         body (dict): 請求內容，需包含 blog_url
@@ -52,9 +61,17 @@ def _handle_submit(body, context):
     Returns:
         API Gateway 回應 dict（HTTP 202 含 job_id，或 400 錯誤）
     """
-    blog_url = body.get("blog_url")
-    if not blog_url:
+    # 使用者送來的原始值，可能是任何 JSON 型別，還沒檢查過，不能直接存入或派送
+    submitted_blog_url = body.get("blog_url")
+    if submitted_blog_url is None or submitted_blog_url == "":
         response = build_response(400, {"error": "缺少 blog_url 參數"})
+        helper.debug_print(f"Response: {response}")
+        return response
+
+    # 通過檢查、去掉前後空白的網址；不合格時是 None
+    blog_url = check_blog_url(submitted_blog_url)
+    if blog_url is None:
+        response = build_response(400, {"error": BLOG_URL_REJECTED_MESSAGE})
         helper.debug_print(f"Response: {response}")
         return response
 

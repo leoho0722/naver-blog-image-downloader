@@ -1,8 +1,13 @@
 """擷取 worker 的開始前檢查與完成期限流程測試：只經由 Lambda 入口驗證 spec backend-photo-extraction。
 
-涵蓋四件事：
+涵蓋五件事：
 - 開始前檢查：重試送來的 worker 事件遇到已結束、或已過完成期限的任務時，不擷取、不寫任何 S3 物件
   （任務文件與前一次執行留下的 log 都不動），只在標準輸出印一行 extraction_skipped
+- 網址檢查：任務仍在處理中、也沒過完成期限，但事件的 blog_url 不是 Naver 部落格網址時，不清理、不啟動瀏覽器、不擷取，
+  任務標成失敗（結果是固定訊息）、保存 log，標準輸出印一行 extraction_rejected；網址檢查排在上面兩個略過檢查之後，
+  已結束或已過期的任務不論網址是什麼，都照舊只印 extraction_skipped；合格的網址去掉前後空白後才交給擷取；
+  拒絕時先保存 log、最後才標成失敗，保存 log 或標失敗遇到 S3 暫時性錯誤，重送同一個事件就能補完；
+  不合格的原始網址不會出現在任何 log（保存到 S3 的 log、DEBUG_MODE 的標準輸出）
 - 背景計時：擷取卡住時，到了完成期限（呼叫結束時間與任務期限較早的那個，再提早 20 秒），
   計時器把任務標成失敗並保存 log，之後擷取才回傳的結果不會改動任務
 - 計時的長度：以替身攔截 threading.Timer 收到的秒數，不真的等待；另外用剩餘 20.2 秒的 context 跑一次真的計時
@@ -17,6 +22,7 @@ import contextlib
 import importlib
 import io
 import json
+import os
 import threading
 import unittest
 from collections.abc import Callable
@@ -24,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any
 from unittest import mock
 
+from botocore.exceptions import ClientError
 from flow_fakes import event_json_lines, freeze_time, lambda_context
 from flow_wiring import Backend, install_backend_fakes
 
@@ -60,6 +67,22 @@ SKIPPED_EVENT = "extraction_skipped"
 SKIPPED_REASON_JOB_NOT_PROCESSING = "job_not_processing"
 # 略過紀錄的 reason：完成期限已經過了
 SKIPPED_REASON_FINISHING_DEADLINE_PASSED = "finishing_deadline_passed"
+# worker 拒絕任務時，在標準輸出印出的那一行紀錄的事件名稱
+REJECTED_EVENT = "extraction_rejected"
+# 拒絕紀錄的 reason：事件的 blog_url 不是 Naver 部落格網址
+REJECTED_REASON_BLOG_URL_NOT_ALLOWED = "blog_url_not_allowed"
+# worker 開始清理（也就是準備啟動瀏覽器）時，在標準輸出印出的資源紀錄的事件名稱；被拒絕的任務不會印
+RESOURCES_EVENT = "extraction_resources"
+# 網址不合格時，任務失敗結果裡的固定訊息，逐字照 spec，不從後端程式匯入，後端改了訊息測試才會失敗
+BLOG_URL_REJECTED_ERROR = "blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。"
+# 不是 Naver 部落格的網址，spec 情境用的就是這個值
+NOT_NAVER_BLOG_URL = "https://example.com/"
+# 合格網址前後各帶空白與換行：交給擷取之前要去掉前後空白
+PADDED_BLOG_URL = f"  {BLOG_URL}\n"
+# 放進不合格網址裡的特殊標記：它出現在任何 log 裡，就代表原始網址被記進 log
+LEAK_MARKER = "leak-marker-7f3a9c"
+# 不合格而且帶換行與特殊標記的網址：換行可以偽造出多行紀錄，標記用來確認原始網址有沒有被記進 log
+INJECTED_BLOG_URL = f"https://example.com/\n[DEBUG] forged line {LEAK_MARKER}"
 # 前一次執行（例如逾時處理）事先保存的擷取 log：略過任務時不能被蓋掉
 EARLIER_LOG = {"job_id": JOB_ID, "logs": ["earlier run"]}
 # 卡住的擷取之後才回傳的兩個圖片網址：任務已經失敗，這兩個網址不能出現在任務文件裡
@@ -83,6 +106,8 @@ WORKER_EVENT = {
     "job_id": JOB_ID,
     "blog_url": BLOG_URL,
 }
+# 和 WORKER_EVENT 相同，只有 blog_url 換成不是 Naver 部落格的網址
+NOT_NAVER_WORKER_EVENT = {**WORKER_EVENT, "blog_url": NOT_NAVER_BLOG_URL}
 
 
 def results_key(job_id: str) -> str:
@@ -494,6 +519,265 @@ class ExtractionDeadlineTest(unittest.TestCase):
                     skipped_entries,
                     [{"event": SKIPPED_EVENT, "job_id": JOB_ID, "reason": case.reason}],
                 )
+
+    def run_worker(self, backend: Backend, event: dict) -> str:
+        """以一般的呼叫剩餘時間把事件交給 Lambda 入口，回傳這次執行印到標準輸出的文字
+
+        Args:
+            backend: 已經接好替身的後端
+            event: 要交給入口的擷取 worker 事件
+        """
+        context = lambda_context(remaining_time_ms=INVOCATION_REMAINING_MS)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            backend.handle_event(event, context=context)
+        return output.getvalue()
+
+    def assert_rejected_for_blog_url(self, backend: Backend, job: dict, timers: TimerRecorder, output: str):
+        """檢查 worker 因為事件的 blog_url 不合格而拒絕了任務，而且沒有走到清理與啟動瀏覽器那一步
+
+        Args:
+            backend: 已經接好替身的後端
+            job: 事先放進 S3 的任務文件（處理中）
+            timers: 記錄計時器替身的工廠，用來確認沒有建立背景計時器
+            output: worker 這次執行印到標準輸出的文字
+        """
+        # 沒有擷取、沒有背景計時器，也沒有清理的資源紀錄：沒有走到啟動瀏覽器那一步
+        self.assertEqual(backend.extraction.calls, [])
+        self.assertEqual(timers.timers, [])
+        self.assertEqual(event_json_lines(output, RESOURCES_EVENT), [])
+        # 任務標成失敗，結果只有固定訊息，其他欄位保留
+        failed_result = {"error": BLOG_URL_REJECTED_ERROR}
+        failed_job = {**job, "status": "failed", "updated_at": CREATED_AT, "result": failed_result}
+        self.assertEqual(backend.s3.read_json(results_key(JOB_ID)), failed_job)
+        # 先寫擷取 log、最後才寫任務文件（任務一旦是 failed，重試就會被略過，log 必須先保存好），這兩個物件各寫一次
+        self.assertEqual(backend.s3.written_keys(), [logs_key(JOB_ID), results_key(JOB_ID)])
+        self.assert_log_stored(backend)
+        # 標準輸出剛好一行 extraction_rejected，內容只有事件名稱、任務 ID 與原因，沒有 extraction_skipped
+        rejected_lines = event_json_lines(output, REJECTED_EVENT)
+        self.assertEqual(len(rejected_lines), 1)
+        self.assertEqual(
+            json.loads(rejected_lines[0]),
+            {"event": REJECTED_EVENT, "job_id": JOB_ID, "reason": REJECTED_REASON_BLOG_URL_NOT_ALLOWED},
+        )
+        self.assertEqual(event_json_lines(output, SKIPPED_EVENT), [])
+        # 保存的 log 也收進同一筆 extraction_rejected 紀錄，剛好一筆
+        stored_events = [entry.get("event") for entry in backend.s3.read_json(logs_key(JOB_ID))["logs"]]
+        self.assertEqual(stored_events.count(REJECTED_EVENT), 1)
+
+    def assert_skipped_without_writing(self, backend: Backend, output: str, reason: str):
+        """檢查 worker 略過了任務：不擷取、不寫任何 S3 物件，標準輸出剛好一行 extraction_skipped，沒有 rejected
+
+        Args:
+            backend: 已經接好替身的後端
+            output: worker 這次執行印到標準輸出的文字
+            reason: extraction_skipped 紀錄應該帶的 reason
+        """
+        self.assertEqual(backend.extraction.calls, [])
+        self.assertEqual(backend.s3.written_keys(), [])
+        skipped_entries = [json.loads(line) for line in event_json_lines(output, SKIPPED_EVENT)]
+        self.assertEqual(skipped_entries, [{"event": SKIPPED_EVENT, "job_id": JOB_ID, "reason": reason}])
+        self.assertEqual(event_json_lines(output, REJECTED_EVENT), [])
+
+    # spectra-scenario: backend-photo-extraction / Refuse a worker event whose blog URL is not a Naver blog URL
+    def test_refuse_worker_event_whose_blog_url_is_not_a_naver_blog_url(self):
+        """處理中、沒過期的任務，事件的 blog_url 是 https://example.com/：不擷取，任務標成失敗並保存 log
+
+        標準輸出剛好印一行 extraction_rejected，而且沒有清理、沒有背景計時器。
+        """
+        job = build_regular_job()
+        backend = install_backend_fakes(self)
+        timers = install_fake_timer(self)
+        backend.s3.seed_json(results_key(JOB_ID), job)
+        # 萬一 worker 開始擷取，替身有結果可以回傳，測試才看得出是「擷取被呼叫」，而不是替身沒安排結果
+        backend.extraction.returns(NOT_NAVER_BLOG_URL, image_urls=IMAGE_URLS)
+
+        output = self.run_worker(backend, NOT_NAVER_WORKER_EVENT)
+
+        self.assert_rejected_for_blog_url(backend, job, timers, output)
+        # 紀錄只放事件名稱、任務 ID 與原因，不帶使用者送來的網址
+        self.assertNotIn("example.com", event_json_lines(output, REJECTED_EVENT)[0])
+
+    def test_refuse_worker_event_whose_blog_url_is_not_a_string(self):
+        """事件的 blog_url 不是字串（沒有值或型別不對）：和不是 Naver 部落格網址一樣被拒絕，不會因為檢查而拋出例外
+
+        這是 spec「Python opens only Naver blog URLs」需求內文的補充（檢查對任何輸入都不拋錯），
+        不屬於任何一個 scenario，所以不標 spectra-scenario。
+        """
+        for value in (None, 123, [BLOG_URL], "   "):
+            with self.subTest(blog_url=value):
+                job = build_regular_job()
+                backend = install_backend_fakes(self)
+                timers = install_fake_timer(self)
+                backend.s3.seed_json(results_key(JOB_ID), job)
+
+                output = self.run_worker(backend, {**WORKER_EVENT, "blog_url": value})
+
+                self.assert_rejected_for_blog_url(backend, job, timers, output)
+
+    # spectra-scenario: backend-photo-extraction / Skip a settled job before checking its blog URL
+    def test_skip_settled_job_before_checking_its_blog_url(self):
+        """已完成的任務，事件的 blog_url 是 https://example.com/：照舊只印 extraction_skipped
+
+        任務文件與前一次執行留下的 log 都不動，也沒有 extraction_rejected。
+        """
+        job = build_regular_job(status="completed", result=COMPLETED_RESULT)
+        backend = install_backend_fakes(self)
+        backend.s3.seed_json(results_key(JOB_ID), job)
+        # 前一次執行留下的 log；seed_json 不算一次 S3 呼叫，所以不會出現在 written_keys 裡
+        backend.s3.seed_json(logs_key(JOB_ID), EARLIER_LOG)
+
+        output = self.run_worker(backend, NOT_NAVER_WORKER_EVENT)
+
+        self.assert_skipped_without_writing(backend, output, SKIPPED_REASON_JOB_NOT_PROCESSING)
+        self.assertEqual(backend.s3.read_json(results_key(JOB_ID)), job)
+        self.assertEqual(backend.s3.read_json(logs_key(JOB_ID)), EARLIER_LOG)
+
+    def test_skip_missing_or_expired_job_before_checking_its_blog_url(self):
+        """任務文件不存在，或處理中但已過完成期限，事件的 blog_url 是 https://example.com/：照舊只印 extraction_skipped
+
+        這是 spec「Python opens only Naver blog URLs」需求內文的補充（不存在與已過期的任務不論網址都略過），
+        scenario「Skip a settled job before checking its blog URL」只涵蓋已完成的任務，所以這裡不標 spectra-scenario。
+        """
+        expired_job = build_regular_job()
+        cases = (
+            # 任務文件不存在：不寫任何物件，也不憑空建立任務
+            ("missing_job", None, CREATED_AT, SKIPPED_REASON_JOB_NOT_PROCESSING),
+            # 處理中、期限 1300、現在 1281：完成期限 = min(1281 + 120, 1300) - 20 = 1280，已經過了
+            ("finishing_deadline_passed", expired_job, 1_281, SKIPPED_REASON_FINISHING_DEADLINE_PASSED),
+        )
+        for name, job, now, reason in cases:
+            with self.subTest(case_name=name):
+                self.clock.set(now)
+                backend = install_backend_fakes(self)
+                if job is not None:
+                    backend.s3.seed_json(results_key(JOB_ID), job)
+                    backend.s3.seed_json(logs_key(JOB_ID), EARLIER_LOG)
+
+                output = self.run_worker(backend, NOT_NAVER_WORKER_EVENT)
+
+                self.assert_skipped_without_writing(backend, output, reason)
+                if job is None:
+                    self.assertEqual(backend.s3.keys(), [])
+                else:
+                    self.assertEqual(backend.s3.read_json(results_key(JOB_ID)), job)
+                    self.assertEqual(backend.s3.read_json(logs_key(JOB_ID)), EARLIER_LOG)
+
+    def test_extract_with_blog_url_trimmed_of_surrounding_whitespace(self):
+        """事件的 blog_url 前後有空白、換行：檢查合格，交給擷取的是去掉前後空白的網址，任務照常完成
+
+        這是 spec「Python opens only Naver blog URLs」需求內文的補充（合格時用去掉前後空白的網址），
+        不屬於任何一個 scenario，所以不標 spectra-scenario。
+        """
+        backend = install_backend_fakes(self)
+        install_fake_timer(self)
+        backend.s3.seed_json(results_key(JOB_ID), build_regular_job())
+        # 只安排去掉空白之後的網址：擷取若收到帶空白的原文，替身會記成沒有安排結果而讓測試失敗
+        backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS)
+
+        output = self.run_worker(backend, {**WORKER_EVENT, "blog_url": PADDED_BLOG_URL})
+
+        self.assertEqual(backend.extraction.calls, [BLOG_URL])
+        stored_job = backend.s3.read_json(results_key(JOB_ID))
+        self.assertEqual(stored_job["status"], "completed")
+        self.assertEqual(stored_job["result"]["image_urls"], IMAGE_URLS)
+        self.assertEqual(event_json_lines(output, REJECTED_EVENT), [])
+        self.assertEqual(event_json_lines(output, SKIPPED_EVENT), [])
+        # 網址通過檢查之後只記一行「檢查通過」，不記網址；事件裡帶空白的原文也不會出現在任何一行
+        log_messages = [entry.get("message", "") for entry in backend.s3.read_json(logs_key(JOB_ID))["logs"]]
+        self.assertIn("網址檢查通過，開始擷取", log_messages)
+        self.assertEqual([message for message in log_messages if PADDED_BLOG_URL in message], [])
+
+    def test_rejected_blog_url_is_not_saved_to_the_stored_log(self):
+        """不合格的網址帶換行與特殊標記：保存到 S3 的擷取 log 全文不含原始網址，只有 extraction_rejected 與固定的說明
+
+        經由 Lambda 入口執行。入口自己的 DEBUG_MODE 輸出（Event: ...）不在這個測試範圍，下一個測試直接呼叫 worker。
+        這是 spec「Python opens only Naver blog URLs」需求內文的補充（紀錄不帶使用者送來的網址），
+        不屬於任何一個 scenario，所以不標 spectra-scenario。
+        """
+        job = build_regular_job()
+        backend = install_backend_fakes(self)
+        timers = install_fake_timer(self)
+        backend.s3.seed_json(results_key(JOB_ID), job)
+
+        output = self.run_worker(backend, {**WORKER_EVENT, "blog_url": INJECTED_BLOG_URL})
+
+        self.assert_rejected_for_blog_url(backend, job, timers, output)
+        # 取保存的 log 原始文字（JSON 內容）比對：標記、偽造的那行與網址主機都不能出現
+        stored_log_text = backend.s3.read_bytes(logs_key(JOB_ID)).decode("utf-8")
+        self.assertNotIn(LEAK_MARKER, stored_log_text)
+        self.assertNotIn("forged line", stored_log_text)
+        self.assertNotIn("example.com", stored_log_text)
+
+    def test_rejected_blog_url_is_not_printed_when_debug_mode_is_on(self):
+        """開著 DEBUG_MODE，不合格的網址帶換行與特殊標記：worker 印到標準輸出的內容不含原始網址
+
+        直接呼叫擷取 worker，不經 Lambda 入口：入口開著 DEBUG_MODE 時會把整個事件印成 `[DEBUG] Event: ...`
+        （app.py，不在這次範圍，所有事件都一樣），經由入口會讓這裡的斷言被入口的輸出蓋掉。
+        這是 spec「Python opens only Naver blog URLs」需求內文的補充（紀錄不帶使用者送來的網址），
+        不屬於任何一個 scenario，所以不標 spectra-scenario。
+        """
+        naver_module = importlib.import_module("extraction.naver")
+        backend = install_backend_fakes(self)
+        install_fake_timer(self)
+        backend.s3.seed_json(results_key(JOB_ID), build_regular_job())
+        context = lambda_context(remaining_time_ms=INVOCATION_REMAINING_MS)
+
+        with mock.patch.dict(os.environ, {"DEBUG_MODE": "1"}):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                naver_module.handle_extraction_worker({**WORKER_EVENT, "blog_url": INJECTED_BLOG_URL}, context)
+
+        printed = output.getvalue()
+        # DEBUG_MODE 真的有開：標準輸出有 [DEBUG] 開頭的行，下面「不含標記」的斷言才不會因為什麼都沒印而空過
+        self.assertIn("[DEBUG] Worker 開始處理任務: " + JOB_ID, printed)
+        self.assertNotIn(LEAK_MARKER, printed)
+        self.assertNotIn("forged line", printed)
+        self.assertEqual(backend.extraction.calls, [])
+        self.assertEqual(len(event_json_lines(printed, REJECTED_EVENT)), 1)
+
+    def test_retry_after_s3_error_while_rejecting_completes_the_rejection(self):
+        """拒絕任務時 S3 暫時出錯：例外往外拋、任務仍在處理中，重送同一個事件之後任務是 failed、擷取 log 也存在
+
+        拒絕的順序是先保存 log、最後才標失敗（任務一旦是 failed，重試在開始前檢查就被略過，拒絕紀錄補不回來）。
+        兩個位置各出錯一次：保存 log 失敗（任務還沒標失敗），以及標失敗失敗（log 已經保存）。
+        這是 spec「Python opens only Naver blog URLs」需求內文的補充（拒絕時要保存 log），不標 spectra-scenario。
+        """
+        cases = (
+            # 第一次保存擷取 log 就失敗：任務沒動、也沒有 log
+            ("log_save_fails", logs_key(JOB_ID), False),
+            # 保存 log 成功，標成失敗時失敗：任務沒動，但 log 已經存在
+            ("mark_failed_fails", results_key(JOB_ID), True),
+        )
+        for name, failing_key, log_saved_by_first_run in cases:
+            with self.subTest(case_name=name):
+                job = build_regular_job()
+                backend = install_backend_fakes(self)
+                timers = install_fake_timer(self)
+                backend.s3.seed_json(results_key(JOB_ID), job)
+                # 這個位置的第一次寫入失敗，之後恢復正常
+                backend.s3.fail("put_object", failing_key, "InternalError", 500, times=1)
+                context = lambda_context(remaining_time_ms=INVOCATION_REMAINING_MS)
+
+                # 第一次：例外往外拋（Lambda 才會重試），任務仍在處理中、內容沒變
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ClientError):
+                        backend.handle_event(NOT_NAVER_WORKER_EVENT, context=context)
+                self.assertEqual(backend.s3.read_json(results_key(JOB_ID)), job)
+                self.assertEqual(logs_key(JOB_ID) in backend.s3.objects, log_saved_by_first_run)
+                self.assertEqual(backend.extraction.calls, [])
+
+                # 重送同一個事件：任務仍在處理中，所以會再拒絕一次，這次沒有錯誤
+                output = self.run_worker(backend, NOT_NAVER_WORKER_EVENT)
+
+                failed_result = {"error": BLOG_URL_REJECTED_ERROR}
+                failed_job = {**job, "status": "failed", "updated_at": CREATED_AT, "result": failed_result}
+                self.assertEqual(backend.s3.read_json(results_key(JOB_ID)), failed_job)
+                self.assert_log_stored(backend)
+                # 重試印了一行 extraction_rejected，保存的 log 只有這次的一筆（覆寫、不累積）
+                self.assertEqual(len(event_json_lines(output, REJECTED_EVENT)), 1)
+                stored_events = [entry.get("event") for entry in backend.s3.read_json(logs_key(JOB_ID))["logs"]]
+                self.assertEqual(stored_events.count(REJECTED_EVENT), 1)
+                self.assertEqual(backend.extraction.calls, [])
+                self.assertEqual(timers.timers, [])
 
     # spectra-scenario: backend-photo-extraction / Mark the job failed before Lambda stops the extraction
     def test_mark_job_failed_before_lambda_stops_extraction(self):

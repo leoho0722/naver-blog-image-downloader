@@ -1,7 +1,7 @@
 """Python 一般圖片擷取流程測試：只經由 Lambda 入口驗證 spec backend-photo-extraction。
 
 涵蓋三段流程：
-- 提交網址：先把任務文件寫進 S3，再派送背景 worker，並回傳 HTTP 202
+- 提交網址：先檢查網址，不合格回 HTTP 400；合格就把任務文件寫進 S3，再派送背景 worker，並回傳 HTTP 202
 - 背景 worker：依擷取結果更新任務，並把執行 log 存進 S3
 - 狀態查詢：回報已保存的任務，讀取 S3 時的其他錯誤不會被誤報成「任務不存在」
 
@@ -45,6 +45,16 @@ GONE_JOB_ID = "gone-job"
 SKIPPED_EVENT = "extraction_skipped"
 # 任務文件不存在時，略過紀錄的 reason
 SKIPPED_REASON_JOB_NOT_PROCESSING = "job_not_processing"
+# 網址不合格時，提交入口回的固定錯誤訊息（照規格逐字寫出，不從程式匯入，改了程式的訊息測試才會失敗）
+BLOG_URL_REJECTED_ERROR = "blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。"
+# 網址缺少（沒帶、null、空字串）時，提交入口回的錯誤訊息
+BLOG_URL_MISSING_ERROR = "缺少 blog_url 參數"
+# 長度邊界測試資料的開頭：23 個字元，每個字元都是 1 個 UTF-8 位元組
+BLOG_URL_PREFIX = "https://blog.naver.com/"
+# 2049 位元組的網址（開頭 23 位元組加 2026 個 a），比 2048 位元組的上限多 1 位元組
+TOO_LONG_BLOG_URL = BLOG_URL_PREFIX + "a" * 2026
+# 剛好 2048 位元組的網址（開頭 23 位元組加 2025 個 a），是允許的最長長度
+LONGEST_ACCEPTED_BLOG_URL = BLOG_URL_PREFIX + "a" * 2025
 # 狀態查詢時 S3 沒有文件的任務 job_id
 MISSING_JOB_ID = "missing-job"
 # 狀態查詢時 S3 讀取文件會回報 AccessDenied 的任務 job_id
@@ -94,6 +104,28 @@ class StoredStateCase:
     http_status: int
     # 預期的完整回應 body
     body: dict
+
+
+@dataclass(frozen=True)
+class RejectedBlogUrlCase:
+    """範例表「rejected blog URL values」的一列：提交的 blog_url，以及它不合格的原因"""
+
+    # 子測試名稱，也就是不合格的原因
+    name: str
+    # 提交的 blog_url；可以是任何 JSON 值（例如數字），所以不限定型別
+    blog_url: object
+
+
+@dataclass(frozen=True)
+class AcceptedBlogUrlCase:
+    """範例表「accepted blog URL values」的一列：提交的 blog_url，以及任務文件與 worker 事件應該存的網址"""
+
+    # 子測試名稱
+    name: str
+    # 提交的 blog_url
+    blog_url: str
+    # 任務文件與 worker 事件的 blog_url 應該等於的值：提交的值去掉前後空白，其他部分原樣保留
+    stored_blog_url: str
 
 
 # 擷取到 2 個網址、沒有錯誤：任務完成，結果列出兩個網址
@@ -153,6 +185,34 @@ EXCEPTION_CASE = ExtractionCase(
     status="failed",
     result={"error": EXCEPTION_MESSAGE},
 )
+# 提交時網址不合格的範例表（rejected blog URL values）的全部十三列
+REJECTED_BLOG_URL_CASES = (
+    RejectedBlogUrlCase("主機不是 Naver 部落格", "https://example.com/"),
+    RejectedBlogUrlCase("scheme 不是 https", "http://blog.naver.com/user/1"),
+    RejectedBlogUrlCase("主機只是開頭像 Naver 部落格", "https://blog.naver.com.evil.example/user/1"),
+    RejectedBlogUrlCase("Naver 網址只在查詢參數裡", "https://evil.example/?u=https://blog.naver.com/user/1"),
+    RejectedBlogUrlCase("有帳號", "https://user@blog.naver.com/user/1"),
+    # Python 字串裡的兩條反斜線是一條實際的反斜線；Chromium 會把它當成路徑分隔，實際開啟 evil.example
+    RejectedBlogUrlCase("有帳號與反斜線", "https://evil.example\\@blog.naver.com/user/1"),
+    RejectedBlogUrlCase("有連接埠號碼", "https://blog.naver.com:443/user/1"),
+    RejectedBlogUrlCase("主機結尾有點", "https://blog.naver.com./user/1"),
+    # 主機裡夾一個 tab：Python 的網址解析器會默默刪掉它，所以要在解析前擋下
+    RejectedBlogUrlCase("主機裡有 tab", "https://bl\tog.naver.com/user/1"),
+    RejectedBlogUrlCase("沒有網路位置", "https:blog.naver.com/user/1"),
+    RejectedBlogUrlCase("2049 位元組", TOO_LONG_BLOG_URL),
+    RejectedBlogUrlCase("只有空白", "   "),
+    RejectedBlogUrlCase("不是字串", 123),
+)
+# 提交時網址合格的範例表（accepted blog URL values）的全部五列
+ACCEPTED_BLOG_URL_CASES = (
+    AcceptedBlogUrlCase("手機版網址", "https://m.blog.naver.com/user/1", "https://m.blog.naver.com/user/1"),
+    AcceptedBlogUrlCase("大寫的 scheme 與主機", "HTTPS://BLOG.NAVER.COM/user/1", "HTTPS://BLOG.NAVER.COM/user/1"),
+    AcceptedBlogUrlCase("前後有空白與換行", "  https://blog.naver.com/user/1\n", "https://blog.naver.com/user/1"),
+    AcceptedBlogUrlCase("部落格首頁，不檢查路徑", "https://blog.naver.com/user", "https://blog.naver.com/user"),
+    AcceptedBlogUrlCase("剛好 2048 位元組", LONGEST_ACCEPTED_BLOG_URL, LONGEST_ACCEPTED_BLOG_URL),
+)
+# 規格範例表以外、依需求內文也要當成不合格的非字串值：以前會被「有沒有值」的檢查當成缺少或放行，現在一律回不合格的訊息
+NON_STRING_BLOG_URL_VALUES = (0, False, True, 1.5, [], ["https://blog.naver.com/user/1"], {}, {"url": BLOG_URL})
 # 擷取結果範例表的全部四列
 EXTRACTION_CASES = (TWO_URLS_CASE, NO_URLS_WITH_ERRORS_CASE, NO_URLS_NO_ERRORS_CASE, EXCEPTION_CASE)
 # 狀態查詢範例表的全部三列
@@ -291,10 +351,13 @@ class ExtractionFlowTest(unittest.TestCase):
 
     # spectra-scenario: backend-photo-extraction / Reject a submission without a blog URL
     def test_reject_submission_without_blog_url(self):
-        """沒帶 blog_url 的提交回 HTTP 400，不寫入 S3，也不派送 worker"""
+        """沒帶、null 或空字串的 blog_url 都回 HTTP 400「缺少 blog_url 參數」，不寫入 S3，也不派送 worker"""
         requests = (
             ("with_download_action", {"action": "download"}),
             ("without_action", {}),
+            # 需求內文：blog_url 是 null 或空字串也算缺少，回同一句訊息
+            ("with_null_blog_url", {"action": "download", "blog_url": None}),
+            ("with_empty_blog_url", {"action": "download", "blog_url": ""}),
         )
         for case_name, request_body in requests:
             with self.subTest(case_name=case_name):
@@ -304,10 +367,77 @@ class ExtractionFlowTest(unittest.TestCase):
                 response = backend.request(request_body)
 
                 self.assertEqual(response["statusCode"], 400)
-                self.assertEqual(response_body(response), {"error": "缺少 blog_url 參數"})
+                self.assertEqual(response_body(response), {"error": BLOG_URL_MISSING_ERROR})
                 self.assertEqual(backend.s3.written_keys(), [])
                 self.assertEqual(backend.s3.keys(), [])
                 self.assertEqual(backend.lambda_client.invocations, [])
+
+    # spectra-scenario: backend-photo-extraction / Reject a submission whose blog URL is not a Naver blog URL
+    # spectra-scenario: backend-photo-extraction / Reject a submission whose blog URL is not a Naver blog URL / rejected blog URL values
+    def test_reject_submission_whose_blog_url_is_not_a_naver_blog_url(self):
+        """不是 Naver 部落格網址的 blog_url 回 HTTP 400 與固定訊息，不寫入任何 S3 物件，也不派送 worker"""
+        for case in REJECTED_BLOG_URL_CASES:
+            with self.subTest(case_name=case.name):
+                backend = install_backend_fakes(self)
+                self.assertEqual(backend.s3.keys(), [])
+
+                response = backend.request({"action": "download", "blog_url": case.blog_url})
+
+                self.assertEqual(response["statusCode"], 400)
+                # 回應本文只有固定訊息，所以也不會帶回使用者送來的任何文字
+                self.assertEqual(response_body(response), {"error": BLOG_URL_REJECTED_ERROR})
+                self.assertEqual(backend.s3.written_keys(), [])
+                self.assertEqual(backend.s3.keys(), [])
+                self.assertEqual(backend.lambda_client.invocations, [])
+
+    # 規格範例表以外的補充：依需求內文，不是字串的值回「不合格」的固定訊息，不是「缺少」的訊息，所以不標 spectra-scenario
+    def test_reject_submission_whose_blog_url_is_not_a_string(self):
+        """0、false、空清單這類不是字串的 blog_url，回不合格的固定訊息（以前會被當成缺少），一樣不寫入、不派送"""
+        for blog_url in NON_STRING_BLOG_URL_VALUES:
+            with self.subTest(blog_url=blog_url):
+                backend = install_backend_fakes(self)
+                self.assertEqual(backend.s3.keys(), [])
+
+                response = backend.request({"action": "download", "blog_url": blog_url})
+
+                self.assertEqual(response["statusCode"], 400)
+                self.assertEqual(response_body(response), {"error": BLOG_URL_REJECTED_ERROR})
+                self.assertEqual(backend.s3.written_keys(), [])
+                self.assertEqual(backend.s3.keys(), [])
+                self.assertEqual(backend.lambda_client.invocations, [])
+
+    # spectra-scenario: backend-photo-extraction / Accept the spellings of a Naver blog URL
+    # spectra-scenario: backend-photo-extraction / Accept the spellings of a Naver blog URL / accepted blog URL values
+    def test_accept_the_spellings_of_a_naver_blog_url(self):
+        """合格的網址寫法回 HTTP 202；任務文件與 worker 事件存的都是去掉前後空白的網址，其他部分原樣保留"""
+        for case in ACCEPTED_BLOG_URL_CASES:
+            with self.subTest(case_name=case.name):
+                backend = install_backend_fakes(self)
+                self.assertEqual(backend.s3.keys(), [])
+
+                response = backend.request({"action": "download", "blog_url": case.blog_url})
+
+                self.assertEqual(response["statusCode"], 202)
+                job_id = response_body(response)["job_id"]
+                document_key = results_key(job_id)
+                self.assertEqual(response_body(response), {"job_id": job_id, "status": "processing"})
+                self.assertEqual(backend.s3.written_keys(), [document_key])
+                self.assertEqual(backend.s3.read_json(document_key)["blog_url"], case.stored_blog_url)
+
+                invocations = backend.lambda_client.invocations
+                self.assertEqual(len(invocations), 1)
+                self.assertEqual(invocations[0].function_name, INVOKED_FUNCTION_ARN)
+                self.assertEqual(invocations[0].invocation_type, "Event")
+                self.assertEqual(
+                    invocations[0].payload,
+                    {
+                        "_async_worker": True,
+                        "_worker_type": "photos",
+                        "job_id": job_id,
+                        "blog_url": case.stored_blog_url,
+                    },
+                )
+                self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-photo-extraction / Reject an unknown action
     def test_reject_unknown_action(self):
