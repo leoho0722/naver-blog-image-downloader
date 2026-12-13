@@ -1,0 +1,51 @@
+這個 change 平常放在 worktree `.spectra/worktrees/prod-photo-bucket-retention`（分支 `feat/prod-photo-bucket-retention`）。執行 `spectra` 指令時，才把 `openspec/changes/prod-photo-bucket-retention` 暫時移到主目錄，跑完立刻移回 worktree 再 commit。
+
+## 1. 先改合約測試
+
+- [ ] 1.1 先改 `infra/contract/platform/photo_storage_test.go`，讓它描述需求「Photo bucket keeps only temporary data」，再改模板：
+  - **`TestPhotoStorageProductionBucket`**：版本控制是 `Suspended`；生命週期剛好三條規則：
+    - `expire-jobs`（`jobs/`、1 天到期，沒有清除未完成的分段上傳）。
+    - `expire-packages`（`packages/`、1 天到期、`DaysAfterInitiation` 1）。
+    - `clean-up-old-versions`。
+  - **`TestPhotoStorageTestEnvironmentBucket`**：生命週期剛好三條規則，`expire-jobs` 與 `expire-packages` 都有 `DaysAfterInitiation` 1，第三條是 `clean-up-old-versions`；版本控制與 CORS 的檢查不變。
+  - **新的輔助函式**：檢查 `clean-up-old-versions`，欄位剛好是 `Id`、`Status`（`Enabled`）、`NoncurrentVersionExpiration`（`NoncurrentDays` 為 1）、`ExpiredObjectDeleteMarker`（`true`），沒有 `Prefix` 與 `ExpirationInDays`。既有的 `requireLifecycleRule` 照舊用在前兩條。
+  - **`TestPhotoStorageConditionsFollowEnvironment`**：`testTrue` 拿掉 `ExpireTemporaryPackages`，並確認模板不再宣告它（比照同一個測試裡已移除條件的檢查方式）。
+  - **新增一項檢查**：模板沒有 `Mappings`。
+  - **情境註記**：在兩個儲存桶測試上方各加兩行：
+    - `// spectra-scenario: infrastructure-environments / Compare the bucket retention of the two environments`
+    - `// spectra-scenario: infrastructure-environments / Compare the bucket retention of the two environments / Bucket retention per environment`
+  - **驗證**：在 devcontainer 的 `infra/contract` 執行 `go test -race -count=1 . ./platform`。改模板之前，任務底下要記錄上面的測試失敗、失敗原因符合預期（正式環境版本控制是 `Enabled`、規則數量不對、模板仍有 `ExpireTemporaryPackages` 或 `Mappings`），其他測試通過。
+
+## 2. 實作
+
+- [ ] 2.1 [after: 1.1] 在 `infra/platform/photo-storage.yaml` 實作 design 的三個決策：「packages/ 在兩個環境都 1 天到期」「新增一條規則清理舊版本與刪除標記」「版本控制在兩個環境都改為 Suspended」：
+  - 移除條件 `ExpireTemporaryPackages`，`expire-packages` 一律加入。
+  - 在 `expire-packages` 之後新增 `clean-up-old-versions`（不設 `Prefix`，`NoncurrentVersionExpiration.NoncurrentDays: 1`、`ExpiredObjectDeleteMarker: true`）。
+  - 移除 Mappings `EnvironmentSettings`，`VersioningConfiguration.Status` 直接寫 `Suspended`。
+  - 模板開頭「兩個環境的差異來源」與各段註解跟著更新。
+  - **驗證**：1.1 的測試通過，`go test -race -count=1 . ./platform` 全部通過；在 devcontainer 執行 `cfn-lint infra/platform/*.yaml` 沒有錯誤。
+- [ ] 2.2 [after: 2.1] 照 design「平台版號 bump minor」把 `infra/platform/VERSION` 從 1.1.1 改成 1.2.0；`infra/README.md` 對照片 bucket 的說明改成兩個環境的 `packages/` 都 1 天到期、舊版本與刪除標記會被清理、版本控制都是 `Suspended`，不再寫正式環境沒有 `packages/` 的到期規則。
+  - **驗證**：`infra/platform/VERSION` 的內容是 `1.2.0`；內容檢查：`grep -n "packages/\|版本控制\|Suspended" infra/README.md` 列出的說明都和新的規則一致。
+- [ ] 2.3 [after: 2.2] 完整檢查：在 devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./...`，執行 `cfn-lint infra/platform/*.yaml` 與 `spectra coverage prod-photo-bucket-retention`。
+  - **驗證**：每個指令結束碼都是 0，`spectra coverage` 沒有缺漏；結果記在這個任務底下。
+
+## 3. 合併前的正式環境確認
+
+- [ ] 3.1 [after: 2.3] 照 design「刪除前量測並由擁有者確認」量測正式 bucket。使用者同意後，以 `naver-root` 暫時啟用 `naver-prod-deployer`，量完立即停用：
+  - **量測**：以 `aws s3api list-object-versions` 量正式 bucket。依 `jobs/`、`packages/`、其他前綴分開，記錄目前版本、舊版本、刪除標記的數量與總大小。另外記錄 `packages/` 裡超過 1 天的目前版本數量與大小。`jobs/`、`packages/` 以外有物件時，逐一列出 key。
+  - **輸出**：只記數量與大小，不貼出任務或打包的 ID。
+  - **權限不足時**：記下「未量測」與缺少的權限，交給 3.3 由擁有者決定。
+  - **驗證**：量測結果記在這個任務底下，並確認金鑰已回到 `Inactive`。
+- [ ] 3.2 [after: 2.3] 以 `naver-prod-deployer` 建立 `prod-photo-storage` 的變更集，不執行。模板用這個分支的 `infra/platform/photo-storage.yaml`，參數用 `infra/params/prod-photo-storage.json`。
+  - **驗證**：變更清單只有 `PhotoBucket` 一個資源，動作是 `Modify`、`Replacement` 是 `False`；結果記在這個任務底下，之後刪除變更集。
+  - **結果不符時**：清單出現其他資源，或需要取代 bucket，就不合併，並回報給擁有者。
+- [ ] 3.3 [after: 3.1, 3.2] 擁有者看過 3.1 的量測與 3.2 的變更清單後，決定是否合併。
+  - **驗證**：擁有者的決定與日期記在這個任務底下；擁有者同意之前不合併 PR。
+
+## 4. 部署後驗收
+
+- [ ] 4.1 [after: 3.3] 合併後確認 Platform CD 的這次 run 是 `success`，`platform-v1.2.0` release 存在，tag 指向合併 commit。
+  - **讀回設定**：以 `naver-prod-deployer` 執行 `aws s3api get-bucket-versioning` 與 `aws s3api get-bucket-lifecycle-configuration`。
+  - **驗證**：版本控制是 `Suspended`；生命週期三條規則的內容與順序符合 design 的 Implementation Contract；結果記在這個任務底下。
+- [ ] 4.2 [after: 4.1] 部署至少 2 天後，以 3.1 的同一組指令再量一次。
+  - **驗證**：舊版本、刪除標記與超過 1 天的 `packages/` 數量，都降到接近 0（只剩最近 1 天內產生的）；數字記在這個任務底下。沒有下降時，查 `get-bucket-lifecycle-configuration` 與規則的狀態並回報。
