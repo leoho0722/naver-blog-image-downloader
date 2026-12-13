@@ -492,7 +492,7 @@ tests:
 ---
 ### Requirement: Packaging service owns package storage access
 
-In every environment, the execution role of the packaging service function SHALL allow `s3:GetObject` and `s3:PutObject` on `packages/*` of the environment's photo bucket, and SHALL allow `s3:GetObject` and `s3:PutObject` on `jobs/*` of that bucket until a task service provides job documents to it. In the test environment, that role SHALL also allow `s3:AbortMultipartUpload` on `packages/*`. In every environment, the execution role of the packaging service function and the execution role of the photo function SHALL each allow `s3:ListBucket` on the photo bucket without any condition, so that S3 answers `NoSuchKey` instead of `AccessDenied` when either function reads an object that does not exist. That role SHALL be able to write only to its own log group and SHALL be able to invoke only its own function. The photo function's execution role SHALL NOT allow any S3 action on `packages/*`, and SHALL be able to invoke only its own function and the packaging service function of the same stack. In the test environment, both roles SHALL carry the test permissions boundary.
+In every environment, the execution role of the packaging service function SHALL allow `s3:GetObject` and `s3:PutObject` on `packages/*` of the environment's photo bucket, and SHALL allow `s3:GetObject` and `s3:PutObject` on `jobs/*` of that bucket until a task service provides job documents to it. In the test environment, that role SHALL also allow `s3:AbortMultipartUpload` on `packages/*`. In every environment, the execution role of the packaging service function and the execution role of the photo function SHALL each allow `s3:ListBucket` on the photo bucket without any condition, so that S3 answers `NoSuchKey` instead of `AccessDenied` when either function reads an object that does not exist. The packaging service function's execution role SHALL be able to write only to its own log group and SHALL be able to invoke only its own function. The photo function's execution role SHALL NOT allow any S3 action on `packages/*`, and SHALL be able to invoke only its own function and the packaging service function of the same stack. In the test environment, both roles SHALL carry the test permissions boundary.
 
 #### Scenario: Compare the S3 access of the two roles
 
@@ -517,11 +517,36 @@ In every environment, the execution role of the packaging service function SHALL
 source: return-404-for-missing-job
 updated: 2026-12-13
 code:
+  - apps/backend-go/README.md
   - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/client.py
   - apps/backend/src/packager/repository.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/routes/photos.py
   - apps/backend/src/storage/s3.py
+  - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
+  - infra/account-bootstrap.yaml
   - infra/photo-resources.yaml
+tests:
+  - apps/backend-go/infra_contract_test.go
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_package_forwarding.py
+  - apps/backend/tests/test_packager_service.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_workers.py
+  - infra/contract/account/account_bootstrap_test.go
+  - infra/contract/shared/helpers_test.go
+  - infra/contract/shared/photo_resources_test.go
 -->
