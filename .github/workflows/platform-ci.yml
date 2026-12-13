@@ -67,14 +67,9 @@ jobs:
           # 不把 token 存進 .git/config，之後的步驟讀不到憑證
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      # 固定 cfn-lint 的版本，與 Backend CI 的模板檢查、Infra CI 相同；要升級時三處一起改
-      - name: Install cfn-lint
-        run: pip install "cfn-lint==1.61.0"
+      # 安裝 cfn-lint 的版號與 Python 版本都寫在 .github/actions/setup-cfn-lint/action.yml（三個 CI 共用），要升級時只改那一個檔案
+      - name: Set up cfn-lint
+        uses: ./.github/actions/setup-cfn-lint
 
       # 在 repo 根目錄檢查平台模板（infra/platform 底下的 YAML）；全部模板的檢查由 Infra CI 負責
       - name: Lint platform templates

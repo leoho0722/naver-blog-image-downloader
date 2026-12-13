@@ -1,0 +1,22 @@
+# 安裝 cfn-lint 的本地 composite action，供 Backend CI、Infra CI 與 Platform CI 的模板檢查 job 共用。
+#
+# cfn-lint 的版號只寫在這個檔案的 pip install 那一行，這是整個 repo 唯一寫版號的地方；
+# 要升級 cfn-lint 時只改這裡，三個 CI 會一起跟著升級。
+# 呼叫端用 uses: ./.github/actions/setup-cfn-lint 使用它。本地 action 不帶版號，內容跟著呼叫端 checkout 出來的 commit 走，
+# 所以呼叫端必須先 checkout，才找得到這個檔案。
+name: Setup cfn-lint
+description: 安裝固定版本的 cfn-lint（Python 3.12），供模板檢查使用；cfn-lint 的版號只寫在這個 action。
+
+runs:
+  using: composite
+  steps:
+    # Python 版本與三個 CI 原本使用的相同；actions/setup-python 沿用原本的 @v6 釘法
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+
+    # 固定 cfn-lint 的版號，讓同一份模板在不同時間檢查的結果一致；要升級時只改這一行
+    - name: Install cfn-lint
+      shell: bash
+      run: pip install "cfn-lint==1.61.0"

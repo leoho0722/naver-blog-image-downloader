@@ -39,6 +39,7 @@
   - CI 檢查的本來就是 checkout 出來的那個 commit，本地 action 從同一個 commit 載入，不會有「執行到別的版本」的問題（和 CD 刻意避開 composite action 的情況不同）。
   - 升級版號只改 action 一個檔案，Python 版本也一起集中。
   - action 只安裝工具，不需要任何權限或 secret。
+- **觸發範圍**：版號只寫在 action 之後，只改 action 的 PR（例如升級 cfn-lint）必須仍會觸發執行 cfn-lint 的三個 CI，否則版號變更不經過任何檢查。三個 CI 的 push 與 pull_request 觸發路徑都加上 `.github/actions/setup-cfn-lint/**`（Infra CI 原本只監聽 `infra/**` 與 `.github/workflows/**`）。這是實作任務 1.2 時發現的缺口，2026-12-13 補成任務 1.3。
 - **替代方案**：
   - 寫成 `infra/` 底下的版號檔或 requirements 檔，再由三處讀取：不採用。三個 workflow 仍各有一段安裝指令要保持一致；而且使用者的慣例是 Python 工具不用 requirements 檔。
   - 保持三處寫死、繼續由測試確認一致：不採用，issue #63 要求只寫一處。

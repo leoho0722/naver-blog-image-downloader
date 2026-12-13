@@ -290,14 +290,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      # 固定 cfn-lint 的版本，讓同一份模板在不同時間檢查的結果一致；要升級時改這裡的版號
-      - name: Install cfn-lint
-        run: pip install "cfn-lint==1.61.0"
+      # 安裝 cfn-lint 的版號與 Python 版本都寫在 .github/actions/setup-cfn-lint/action.yml（三個 CI 共用），要升級時只改那一個檔案
+      - name: Set up cfn-lint
+        uses: ./.github/actions/setup-cfn-lint
 
       - name: Lint photo-resources template
         run: cfn-lint infra/photo-resources.yaml
