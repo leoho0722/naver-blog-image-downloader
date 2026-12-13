@@ -70,7 +70,7 @@
 
 ## 3. 文件與完整檢查
 
-- [ ] 3.1 [after: 2.3, 2.5] 更新文件：
+- [x] 3.1 [after: 2.3, 2.5] 更新文件：
   - `infra/README.md`：workflow 一覽改寫 Web CD 與 Deploy Pages 兩列；在「Web CD」一節說明新流程、重新部署要重跑 Web CD、改 `VITE_API_*` secret 要重新發版才生效，並說明「最後更新了 stack」對 Web 的意思是「最後部署了網站」。
   - `CLAUDE.md`：版號表的 web 列改為略過時不部署網站；同版號修正的段落改成四條發版線都適用（Web 沒有 stack）。
   - `README.md`：CI/CD 表的 Deploy Pages 列。

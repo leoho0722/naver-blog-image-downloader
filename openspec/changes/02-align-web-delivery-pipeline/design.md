@@ -219,7 +219,7 @@
   - 暫時性的原因：
     - `pages` 之前失敗：排除原因後以「Re-run failed jobs」重跑。
     - `release` 失敗：網站已是 `1.8.2`，只少 tag，排除原因後重跑 release，做法和其他三條線相同。
-  - 接線錯誤（這個 change 寫錯的 workflow）：重跑會沿用原本那次執行的 workflow 檔、不會載入修正。修正合併之後，修正 commit 的 Web CI 成功會觸發新的 Web CD run；`1.8.2` 還沒有 tag，所以它照常通過版號關卡、部署並建立 tag，不必再 bump。`release` 失敗時網站已是 `1.8.2`，新 run 會以修正 commit 再部署一次相同的網站內容，tag 建在修正 commit 上。
+  - 接線錯誤（這個 change 寫錯的 workflow）：重跑會沿用原本那次執行的 workflow 檔、不會載入修正。Web CI 只在 `apps/web/**` 或 `web-ci.yml` 變動時執行，只改 workflow 的修正合併後不會觸發 Web CD；所以修正的 PR 要一併放進會觸發 Web CI 的變動（例如改到 `apps/web` 底下的檔案），或等下一個這樣的 commit 合併。那個 commit 的 Web CD run 會載入修正；`1.8.2` 還沒有 tag，所以它照常通過版號關卡、部署並建立 tag，不必再 bump。（任務 3.1 撰寫文件時發現原本少了「要觸發 Web CI」這個條件，於 2026-12-13 補上。）`release` 失敗時網站已是 `1.8.2`，新 run 會以修正 commit 再部署一次相同的網站內容，tag 建在修正 commit 上。
 - [`packageManager` 讓本機的 pnpm 自動切換版本] → pnpm 10 看到 `packageManager` 時會切換到指定版本，需要網路。`apps/web/CLAUDE.md` 寫明；devcontainer 內實測 `pnpm install --frozen-lockfile` 通過才算完成。
 - [和 #139 修改同一條需求] → #139 要修正「Release workflows deploy only the latest content of a version」的措辭，這個 change 的 delta spec 也以 MODIFIED 改寫同一條需求（以 2026-12-13 main 的文字為底）。#139 若先合併，這個 change 封存前要以 `/spectra-ingest` 把 MODIFIED 區塊換成 #139 之後的文字再加上 Web 的內容（tasks 5.1）。
 - [主 spec 的追溯清單過時] → 封存時處理（tasks 5.2）：這個 change 沒修改的「Backend CD deploys production through CloudFormation」、「Platform CD deploys the shared infrastructure through CloudFormation」直接補上 01 的測試檔與 `release-component.yml`；以 MODIFIED 改寫的兩條在封存覆蓋 `@trace` 之後，和封存前的清單取聯集再補。對應關係依各測試檔的 `spectra-scenario` 註解。

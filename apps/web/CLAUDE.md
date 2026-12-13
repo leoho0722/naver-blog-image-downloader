@@ -64,25 +64,27 @@ pnpm format                            # Prettier 格式化所有原始碼
 pnpm format:check                      # 檢查格式是否正確（CI 用）
 ```
 
+**工具版本只寫一處**：Node 的主版號寫在 `apps/web/.node-version`，pnpm 的版本寫在 `package.json` 的 `packageManager` 欄位；Web CI 與 Deploy Pages 都從這兩處讀，workflow 裡不寫版本。要升級 Node 或 pnpm，只改這兩處。pnpm 10 以上的本機 pnpm 看到 `packageManager` 時，會自動切換到它指定的版本（第一次需要網路下載），不必自己安裝指定版本。這兩個檔案都在 `apps/web` 底下，改了算部署內容，要 bump 版號才會上線（見下方「發版流程」）。
+
 ## CI/CD（GitHub Actions）
 
 - **Web CI**（`.github/workflows/web-ci.yml`）：當 `apps/web/**` 或 `.github/workflows/web-ci.yml` 有變動時觸發（push 到 `main` 與目標為 `main` 的 PR），也可以手動執行。執行 TypeScript 型別檢查、單元測試、Vite build、Prettier 格式檢查。格式不符時，來自本 repo 的 PR 會由修正 job（`format-autofix`）以 GitHub App 的安裝 token 執行 `prettier --write`（`pnpm format`），並以 App 的 bot 身分 commit 推回 PR branch，推回的 commit 會觸發 CI；`push`、手動執行與來自 fork 的 PR 格式不符時直接 fail（fork 的 PR 拿不到 App 的私鑰，修正推不回 fork）。App 與 repo 設定（變數 `AUTOFIX_APP_CLIENT_ID`、secret `AUTOFIX_APP_PRIVATE_KEY`）見 [`infra/README.md`](../../infra/README.md) 的「GitHub App 與 repo 設定」。
-- **Web CD**（`.github/workflows/web-cd.yml`）：Web CI 成功後透過 `workflow_run` 觸發，僅負責版號管理與發版。**只處理本 repo 推送到 `main` 的 commit**：`version` 與 `release` 兩個 job 都要求 Web CI 成功、由 `push` 觸發、`head_repository` 是本 repo（不是 fork）、`head_branch` 是 `main`，並在 checkout `head_sha` 後以 `git merge-base --is-ancestor` 確認該 commit 是 `origin/main` 的祖先，否則 job 失敗。所以 fork 的 PR 就算從名為 `main` 的分支發出、CI 也成功，都不會發版。
-  1. 確認 commit 位於 `main`（上述來源檢查）
-  2. 從 `apps/web/package.json` 讀取 `version`，組成 `web-v<semver>` tag
-  3. 若該 tag 已存在即跳過（版號未更新）
-  4. 取得自上次 tag 以來的 commit 記錄
-  5. 在 macOS runner 以 LKAIKit 的 `lkai`（供應商與模型設定於 `.github/lkai.json`）生成正體中文 Release Notes（fallback: 原始 commit log）
-  6. 建立 git tag `web-v<semver>` 並 push
-  7. 發布 GitHub Release（title = `Web v<semver>`）
-- **Deploy Pages**（`.github/workflows/deploy-pages.yml`）：當 `apps/web/**` 有變動時觸發，負責 build + 部署：
-  1. `pnpm install` → `pnpm build`（`VITE_BASE_PATH=/naver-blog-image-downloader/`）
+- **Web CD**（`.github/workflows/web-cd.yml`）：Web CI 成功後透過 `workflow_run` 觸發，負責版號關卡、部署 GitHub Pages 與發版。**只處理本 repo 推送到 `main` 的 commit**：`version`、`pages`、`release` 三個 job 都要求 Web CI 成功、由 `push` 觸發、`head_repository` 是本 repo（不是 fork）、`head_branch` 是 `main`，並在 checkout `head_sha` 後以 `git merge-base --is-ancestor` 確認該 commit 是 `origin/main` 的祖先（確認步驟在 `version` job、Deploy Pages 的 `build` job 與發版流程的 `release` job），否則 job 失敗。所以 fork 的 PR 就算從名為 `main` 的分支發出、CI 也成功，都不會部署或發版。三個 job 依序是：
+  1. `version`：確認 commit 位於 `main`；從 `apps/web/package.json` 讀取頂層的 `version`（另以 Node.js 讀一次交叉比對，兩種讀法不同就失敗），組成 `web-v<semver>` tag，判斷它是否已存在
+     - tag 已存在（版號未更新）：`pages` 與 `release` 都略過，網站不更新，Web CD 仍是成功；run 的註記會輸出 notice，註明自該 tag 以來 `apps/web` 有沒有變更，部署內容有變更時另有 warning 列出還沒部署的檔案（要再 bump 版號才會上線）
+     - tag 不存在（要部署）：版號必須是 `main` 目前宣告的版號，部署內容也必須和 `origin/main` 相同，不符就失敗（較新 commit 的 run 會部署這個版號）
+  2. `pages`：呼叫 Deploy Pages，建置並部署 GitHub Pages
+  3. `release`（`pages` 成功才執行）：呼叫 `.github/workflows/release-component.yml`，在 macOS runner 以 LKAIKit 的 `lkai`（供應商與模型設定於 `.github/lkai.json`）生成正體中文 Release Notes（fallback: 原始 commit log），涵蓋自上一個 `web-v` tag 以來 `apps/web` 的 commit；建立 tag 之前再比對一次部署內容和 `main`，最後建立 git tag `web-v<semver>` 並發布 GitHub Release（title = `Web v<semver>`）
+
+  `pages` 失敗時不會建立 tag 與 Release，網站維持原本的內容。**部署內容**是 `apps/web` 扣掉 `apps/web/src/__tests__`、`apps/web/CLAUDE.md` 與 `apps/web/.env.example`：只改這三處不算部署內容，不需要 bump，也不會有「還沒部署」的 warning。
+- **Deploy Pages**（`.github/workflows/deploy-pages.yml`）：**只由 Web CD 的 `pages` job 呼叫**（`workflow_call`），push 到 `main` 不會直接部署它，也沒有手動執行的入口（手動執行會繞過版號關卡，讓沒有對應 tag 的內容上線）。負責 build + 部署，建置的是 Web CI 驗證過的那個 commit（先確認它位於 `main`）：
+  1. `pnpm install` → `pnpm build`（`VITE_BASE_PATH=/naver-blog-image-downloader/`；`VITE_API_BASE_URL`、`VITE_API_STAGE` 由 Web CD 以同名的 secret 傳入）
   2. `apps/web/dist/` 整個複製為 `pages-artifact/`，並把 `index.html` 複製為 `404.html` 作為 SPA routing fallback（舊 URL 的 redirect 也靠這條路徑生效）
   3. 上傳 `pages-artifact/` 並部署至 GitHub Pages（build artifacts 不進 git）
 
-**GitHub Secrets**（需手動設定於 monorepo）：`VITE_API_BASE_URL`、`VITE_API_STAGE`、`LKAI_ANTHROPIC_API_KEY`、`AUTOFIX_APP_PRIVATE_KEY`（Web CI 修正 job 用的 GitHub App 私鑰）。另需設定 repo 變數 `AUTOFIX_APP_CLIENT_ID`（GitHub App 的 Client ID），兩者詳見 [`infra/README.md`](../../infra/README.md) 的「GitHub App 與 repo 設定」。
+**GitHub Secrets**（需手動設定於 monorepo）：`VITE_API_BASE_URL`、`VITE_API_STAGE`（建置網站用，不在 repo 裡，不算部署內容：改了要重新發版才會生效）、四個 `LKAI_*`（`LKAI_ANTHROPIC_API_KEY`、`LKAI_OPENAI_API_KEY`、`LKAI_GEMINI_API_KEY`、`LKAI_CODEX_ACCESS_TOKEN`，撰寫 Release Notes 用，都是選填）、`AUTOFIX_APP_PRIVATE_KEY`（Web CI 修正 job 用的 GitHub App 私鑰）。另需設定 repo 變數 `AUTOFIX_APP_CLIENT_ID`（GitHub App 的 Client ID），兩者詳見 [`infra/README.md`](../../infra/README.md) 的「GitHub App 與 repo 設定」。
 
-**發版流程**：修改 `apps/web/package.json` 的 `version` → 經 PR merge 到 main → Web CI 綠 → Web CD 建立 tag + release；同時 Deploy Pages 自動 build + 部署。
+**發版流程**：bump `apps/web/package.json` 的 `version` → 經 PR merge 到 main → Web CI 綠 → Web CD 部署 GitHub Pages，再建立 tag 與 Release。**沒有 bump 的修改不會上線**：Web CD 會略過、網站不更新，只在 run 的註記輸出 notice 與 warning，所以任何會進到建置結果的修改（部署內容，見上方 Web CD）都要 bump 版號。重新部署要到 Web CD 那次 run 的頁面選「Re-run failed jobs」或「Re-run all jobs」（只適用版號還沒有 tag 的 run；已發布的版號要再修正就再 bump）；改了 `VITE_API_*` secret 也要重新發版才會生效。詳見 [`infra/README.md`](../../infra/README.md) 的「Web CD」。
 
 ## 開發規範
 
