@@ -510,7 +510,7 @@ def handle_extraction_worker(event, context):
     都照舊只印 extraction_skipped。合格時，交給擷取的是去掉前後空白的網址。
 
     網址通過檢查之前，worker 自己記的 log（收集的 log list、保存到 S3 的擷取 log、debug_print 的標準輸出）都不放事件裡的原始網址，
-    因為它可能帶換行或其他控制字元，寫進 log 會偽造出多行紀錄；通過檢查後才以檢查後的網址記一行。
+    因為它可能帶換行或其他控制字元，寫進 log 會偽造出多行紀錄；通過檢查後只記一行「檢查通過」，不記網址。
     Lambda 入口（app.py）在 DEBUG_MODE 開啟時仍會印出整個事件（dict 的 repr，換行會被跳脫），由 #143 處理。
 
     完成期限 = 「呼叫結束時間」與「任務期限」兩者較早的那個，再提早 _FINISH_RESERVE_SECONDS 秒。
@@ -565,8 +565,8 @@ def handle_extraction_worker(event, context):
     if checked_blog_url is None:
         _reject_job_for_blog_url(job_id)
         return
-    # 網址通過檢查，沒有控制字元與反斜線，可以安心記進 log；記的是檢查後（去掉前後空白）的網址
-    helper.debug_print(f"網址檢查通過，開始擷取: {checked_blog_url}")
+    # 這行只說明檢查通過，不記網址：網址已存在任務文件裡，查詢參數與片段沒有檢查，不必再多寫一份進 log
+    helper.debug_print("網址檢查通過，開始擷取")
 
     try:
         # 寫回權：主執行緒（擷取結果）與計時器（逾時處理）只有先取得的一方能寫任務文件

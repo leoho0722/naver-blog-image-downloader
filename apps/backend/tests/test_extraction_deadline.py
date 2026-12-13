@@ -682,9 +682,9 @@ class ExtractionDeadlineTest(unittest.TestCase):
         self.assertEqual(stored_job["result"]["image_urls"], IMAGE_URLS)
         self.assertEqual(event_json_lines(output, REJECTED_EVENT), [])
         self.assertEqual(event_json_lines(output, SKIPPED_EVENT), [])
-        # 網址通過檢查之後才記網址，記的是去掉前後空白的網址，不是事件裡的原文
+        # 網址通過檢查之後只記一行「檢查通過」，不記網址；事件裡帶空白的原文也不會出現在任何一行
         log_messages = [entry.get("message", "") for entry in backend.s3.read_json(logs_key(JOB_ID))["logs"]]
-        self.assertIn(f"網址檢查通過，開始擷取: {BLOG_URL}", log_messages)
+        self.assertIn("網址檢查通過，開始擷取", log_messages)
         self.assertEqual([message for message in log_messages if PADDED_BLOG_URL in message], [])
 
     def test_rejected_blog_url_is_not_saved_to_the_stored_log(self):
