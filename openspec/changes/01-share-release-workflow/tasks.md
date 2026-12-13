@@ -52,7 +52,7 @@
   驗證：內容審閱。以 `git grep -n "release job"` 與 `git grep -n "deploy-component.yml"` 確認現行文件（`openspec/changes/archive` 與主 spec 的 `@trace` 除外）沒有描述已經不存在的位置。
 - [x] 3.2 [after: 3.1] 完整檢查：在 devcontainer `boring_dijkstra` 內對 `infra/contract` 執行 `gofmt -l .`（沒有輸出）、`go vet ./...` 與 `go test -race -count=1 ./...`（全部通過），在主機執行 `actionlint`（沒有錯誤）。再確認三條線的版號檔（`apps/backend/pyproject.toml`、`apps/backend-go/VERSION`、`infra/platform/VERSION`）和 main 相同，也就是沒有 bump。驗證：記錄四個指令的結果與版號檔的 `git diff --stat`（應該是空的）。
 
-  > 3.2 檢查紀錄（2026-12-13，commit `462e59f`）：
+  > 3.2 檢查紀錄（2026-12-13，rebase 到 `13b489a` 並補上發版輸入的格式檢查之後，commit `21b0cd9`；rebase 前在 `462e59f` 也跑過一次，結果相同）：
   > - devcontainer `boring_dijkstra` 內 `infra/contract`：`gofmt -l .` 沒有輸出；`go vet ./...` 通過；`go test -race -count=1 ./...` 六個套件全部 ok。
   > - 主機 `actionlint`：`.github/workflows/` 中除了 `deploy-pages.yml` 之外都沒有錯誤。`deploy-pages.yml` 的 SC2336 在 `origin/main` 就有，這個 change 沒有改動那個檔案，留給 `02-align-web-delivery-pipeline`。
   > - `git diff origin/main...HEAD --stat` 對 `apps/backend/pyproject.toml`、`apps/backend-go/VERSION`、`infra/platform/VERSION` 為空，三條線都沒有 bump。
