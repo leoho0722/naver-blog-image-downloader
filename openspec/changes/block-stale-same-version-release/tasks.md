@@ -80,7 +80,7 @@
 
 ## 3. 合併前後的確認
 
-- [ ] 3.1 [after: 7.1] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
+- [ ] 3.1 [after: 7.2] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
   - **驗證**：三組版號與 tag 記在這個任務底下。有任何一條線還沒有 tag 時，先等那條線部署完成再合併。
 - [ ] 3.2 [after: 3.1] 合併後，記錄三條線各自下一次 CD run 新步驟的輸出。
   - **有 bump 的 run**：新步驟說明部署內容和 `main` 相同，部署照常完成。
@@ -199,3 +199,9 @@ PR #131 的 `/code-review high` 指出兩個會讓部署判斷出錯的問題，
   - 第五輪的 🔴「tag 已推送但 Release 失敗時補不回」與 🟡「歷史掃描可能保守地拒絕」移到 #133，在 #133 留言記錄。
   - **驗證**：`grep -n "人工補發" infra/README.md` 與 `grep -n "只適用 backend" CLAUDE.md` 各列出一處，#133 的留言連結記在這個任務底下。
   - 執行紀錄（2026-12-13）：`infra/README.md` 的「`deploy` 失敗時」那項補上「人工補發 tag 與 Release」（步驟拒絕時在 Actions 確認後以 `git tag`、`git push` 與 `gh release create <tag> --title "<元件> v<版號>" --generate-notes` 補發；tag 已存在只補 Release，不移動 tag）；`CLAUDE.md` 的同版號規則註明只適用三條發版線、web 的 CD 沒有這些比對。`grep -n "人工補發" infra/README.md` 與 `grep -n "只適用 backend" CLAUDE.md` 各列出一處。兩則審查意見移到 #133：https://github.com/leoho0722/naver-blog-image-downloader/issues/133#issuecomment-7670974646。
+- [x] 7.2 [after: 7.1] 處理第六輪審查：
+  - 修正 `infra/README.md` 這次寫錯的地方：人工補發的條件改為「之後版號相同的 run 都沒有改動任何正式 stack」（Platform CD 依序更新兩個 stack，第二個失敗回滾不會還原第一個）；「平台線沒有映像」那句移回映像 artifact 保存期限的說明。
+  - 🔴「只重跑 release 時，`main` 的內容相同不代表正式環境是這次部署的內容」：#80 之前就存在（只重跑 release 一律建立 tag），補在 #133。
+  - 🟡「Python 映像的部署內容漏了 `Dockerfile.dockerignore`」：新比對的缺口，不是這次造成的退步，移到 #134。
+  - **驗證**：`grep -n "沒有改動任何正式 stack" infra/README.md` 與 `grep -n "不受映像 artifact 保存期限的限制" infra/README.md` 各列出一處；#133 的留言與 #134 記在這個任務底下。
+  - 執行紀錄（2026-12-13）：兩個 grep 各列出一處（都在「Backend CD」的「`deploy` 失敗時」那項）。#133 的留言：https://github.com/leoho0722/naver-blog-image-downloader/issues/133#issuecomment-7671024312；後續 issue：#134（Python 映像的部署內容補上 Dockerfile.dockerignore）。
