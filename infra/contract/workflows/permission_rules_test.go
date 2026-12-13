@@ -15,8 +15,8 @@ import (
 // 這個檔案放「誰能寫入、什麼情況下才執行」這一類的 CI workflow 檢查規則：
 // 自動修正 job 改用 GitHub App 的安裝 token 推送，所以 GITHUB_TOKEN 一律只能讀取 (沒有任何 job 以它寫入)，
 // App 的私鑰只有指定的自動修正 job 可以引用，而且修正 job 只在同一個 repo 的 pull_request 執行；
-// 以及 concurrency 的設定 (新的推送取消同一個 PR 舊的 run，三個自動修正 job 排同一個佇列)。
-// Backend CI、Backend Go CI 與 Web CI 共用，每條規則都有對應的表格測試。
+// 以及 concurrency 的設定 (新的推送取消同一個 PR 舊的 run，四個自動修正 job 排同一個佇列)。
+// Backend CI、Backend Go CI、Web CI 與 Infra CI 共用，每條規則都有對應的表格測試。
 
 // pullRequestClause 是「只在 pull_request 觸發時執行」的 if 條件；
 // 可寫入的 job 的 if 以 && 切開後，必須有這一段。
@@ -32,9 +32,9 @@ const sameRepositoryClause = "github.event.pull_request.head.repo.full_name == g
 // push 與手動執行以 run_id 各自放進獨立的 group，不會被取消或取代 (CD 只接在成功的 CI 之後，main 上的 run 被取消會讓那個 commit 不部署)。
 const pullRequestConcurrencyGroup = "${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-run-{1}', github.workflow, github.run_id) }}"
 
-// autofixQueueGroup 是三個自動修正 job (Backend CI 的 lint-autofix、Backend Go CI 與 Web CI 的 format-autofix) 的 concurrency.group 必須有的內容 (多餘的空白與換行壓成一個空格之後比對)：
-// 三個 job 分屬三個 workflow、卻推到同一個 PR 分支；concurrency 的 group 在整個 repo 內共用 (不分 workflow)，
-// 所以三邊必須用完全相同的名稱 (以 PR 編號區分不同的 PR)，才會排隊：後執行的那個等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕。
+// autofixQueueGroup 是四個自動修正 job (Backend CI 的 lint-autofix、Backend Go CI、Web CI 與 Infra CI 的 format-autofix) 的 concurrency.group 必須有的內容 (多餘的空白與換行壓成一個空格之後比對)：
+// 四個 job 分屬四個 workflow、卻推到同一個 PR 分支；concurrency 的 group 在整個 repo 內共用 (不分 workflow)，
+// 所以四邊必須用完全相同的名稱 (以 PR 編號區分不同的 PR)，才會排隊：後執行的那個等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕。
 // 名稱裡不能放 github.workflow，否則各個 workflow 的名稱不同，就不會排隊。
 const autofixQueueGroup = "autofix-pr-${{ github.event.pull_request.number }}"
 
@@ -389,25 +389,25 @@ func requirePullRequestConcurrency(t *testing.T, workflow *contract.Workflow) {
 }
 
 // autofixQueueProblems 檢查自動修正 job 層級的 concurrency，回傳所有不符之處 (全部符合時是空清單)：
-// present 表示有沒有 concurrency；group 是 concurrency.group 的原文，壓空白之後必須等於 autofixQueueGroup (不能含 github.workflow，三個 workflow 必須完全相同)；
+// present 表示有沒有 concurrency；group 是 concurrency.group 的原文，壓空白之後必須等於 autofixQueueGroup (不能含 github.workflow，四個 workflow 必須完全相同)；
 // cancelInProgress 是 concurrency.cancel-in-progress 的原文，必須是 false (沒寫的空字串也算不符，要明確寫出來)。
 // 沒有 concurrency 時只回報這一項，不再檢查另外兩項。
 func autofixQueueProblems(group, cancelInProgress string, present bool) []string {
 	if !present {
-		return []string{fmt.Sprintf("沒有 concurrency：三個自動修正 job 分屬三個 workflow、卻推到同一個 PR 分支，沒有排隊時會同時執行，後推的那個會因遠端已有新 commit 而被拒絕；必須在 job 層級設定 concurrency，group 是 %s (三個 workflow 完全相同)，並明確寫 cancel-in-progress: false", autofixQueueGroup)}
+		return []string{fmt.Sprintf("沒有 concurrency：四個自動修正 job 分屬四個 workflow、卻推到同一個 PR 分支，沒有排隊時會同時執行，後推的那個會因遠端已有新 commit 而被拒絕；必須在 job 層級設定 concurrency，group 是 %s (四個 workflow 完全相同)，並明確寫 cancel-in-progress: false", autofixQueueGroup)}
 	}
 	var problems []string
 	if normalized := strings.Join(strings.Fields(group), " "); normalized != autofixQueueGroup {
-		problems = append(problems, fmt.Sprintf("concurrency.group 必須是 %s：三個自動修正 job 分屬三個 workflow，group 名稱必須完全相同才會排隊 (後執行的等前一個結束才 checkout，已包含前一個的修正)；名稱不能含 github.workflow，否則各個 workflow 的名稱不同、不會排隊，後推的修正 commit 會因遠端已有新 commit 而被拒絕，實際是 %q", autofixQueueGroup, redactDigits(normalized)))
+		problems = append(problems, fmt.Sprintf("concurrency.group 必須是 %s：四個自動修正 job 分屬四個 workflow，group 名稱必須完全相同才會排隊 (後執行的等前一個結束才 checkout，已包含前一個的修正)；名稱不能含 github.workflow，否則各個 workflow 的名稱不同、不會排隊，後推的修正 commit 會因遠端已有新 commit 而被拒絕，實際是 %q", autofixQueueGroup, redactDigits(normalized)))
 	}
 	if cancelInProgress != "false" {
-		problems = append(problems, fmt.Sprintf("concurrency.cancel-in-progress 必須明確寫 false (排隊時不取消執行中的自動修正 job，避免三個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回)，實際是 %q", redactDigits(cancelInProgress)))
+		problems = append(problems, fmt.Sprintf("concurrency.cancel-in-progress 必須明確寫 false (排隊時不取消執行中的自動修正 job，避免四個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回)，實際是 %q", redactDigits(cancelInProgress)))
 	}
 	return problems
 }
 
 // requireAutofixQueue 確認 workflow 裡 jobName 這個自動修正 job 的 job 層級 concurrency 是 mapping、有 group 與 cancel-in-progress，而且符合 autofixQueueProblems 的規定
-// (Backend CI 的 lint-autofix、Backend Go CI 與 Web CI 的 format-autofix 三個修正 job 都套用)。
+// (Backend CI 的 lint-autofix、Backend Go CI、Web CI 與 Infra CI 的 format-autofix 四個修正 job 都套用)。
 // 寫成單一字串的簡寫 (concurrency: 群組名稱) 也算不符，因為簡寫沒有 cancel-in-progress，要求明確寫出 cancel-in-progress: false；
 // 這個情況沒辦法用只收三個文字的 autofixQueueProblems 表達，所以由這個函式直接檢查節點的種類。
 func requireAutofixQueue(t *testing.T, workflow *contract.Workflow, jobName string) {
@@ -539,8 +539,8 @@ func TestConcurrencyProblems(t *testing.T) {
 	}
 }
 
-// TestAutofixQueueProblems 確認三個自動修正 job 排隊用的 concurrency 規則：group 壓空白之後必須剛好等於 autofixQueueGroup
-// (不能含 github.workflow，三個 workflow 必須完全相同)，而且 cancel-in-progress 必須明確寫 false 才通過；
+// TestAutofixQueueProblems 確認四個自動修正 job 排隊用的 concurrency 規則：group 壓空白之後必須剛好等於 autofixQueueGroup
+// (不能含 github.workflow，四個 workflow 必須完全相同)，而且 cancel-in-progress 必須明確寫 false 才通過；
 // 多餘的空白與換行不影響；沒有 concurrency、group 含 github.workflow (各邊名稱不同、不會排隊)、group 少了 PR 編號 (所有 PR 的修正都排在一起)、
 // group 用了 workflow 層級那個 (含 github.workflow 與 run_id) 的運算式、沒有 group、cancel-in-progress 是 true 或沒寫 (空字串) 都不通過。
 // 寫成單一字串的簡寫無法用這張表格表達，由 requireAutofixQueue 檢查節點的種類。

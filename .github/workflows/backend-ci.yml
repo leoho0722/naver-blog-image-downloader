@@ -27,6 +27,8 @@ on:
       - 'infra/contract/go.mod'
       - 'infra/contract/go.sum'
       - '.github/workflows/backend-ci.yml'
+      # cfn-lint 的版號寫在 .github/actions/setup-cfn-lint/action.yml，只升級 cfn-lint 的 PR 也要觸發檢查。
+      - '.github/actions/setup-cfn-lint/**'
   pull_request:
     branches: [main]
     paths:
@@ -46,6 +48,8 @@ on:
       - 'infra/contract/go.mod'
       - 'infra/contract/go.sum'
       - '.github/workflows/backend-ci.yml'
+      # cfn-lint 的版號寫在 .github/actions/setup-cfn-lint/action.yml，只升級 cfn-lint 的 PR 也要觸發檢查。
+      - '.github/actions/setup-cfn-lint/**'
   workflow_dispatch:
 
 # GITHUB_TOKEN 在整份 workflow 都只給讀取權限，沒有任何 job 能用它寫入；
@@ -130,10 +134,10 @@ jobs:
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       needs.lint.outputs.issues_found == 'true'
-    # 和 Backend Go CI、Web CI 的 format-autofix 共用同一個 group（名稱不含 workflow，三個 workflow 必須完全相同），
-    # 三個修正 job（Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix、Web CI 的 format-autofix）排隊執行：
+    # 和 Backend Go CI、Web CI 與 Infra CI 的 format-autofix 共用同一個 group（名稱不含 workflow，四個 workflow 必須完全相同），
+    # 四個修正 job（Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix、Web CI 的 format-autofix、Infra CI 的 format-autofix）排隊執行：
     # 它們推到同一個 PR 分支，同時執行時後推的那個會因遠端已有新 commit 而被拒；排隊後，後執行的那個 checkout 時已包含前一個的修正。
-    # GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時，原本等待的那個會被取消。
+    # GitHub 同一個 group 預設只保留一個等待中的 job，第三個、第四個排進來時，前一個等待中的會被取消。
     # 被取消的那個能不能補上，要看執行中的那個修正 job 有沒有把 commit 推回：推回的 commit 會觸發新的 run，由新的 run 重新判斷還有沒有東西要修，這時才補得上；
     # 執行中的那個若沒有推回（例如後端的 Ruff 或 gofmt 修不掉、推回前確認失敗，Web 的 Prettier 遇到語法錯誤，或設定檢查、產生 App token 失敗），就不會有新的 run，被取消的那個沒有人補：
     # 它所屬 workflow 的檢查 job 在同 repo 的 PR 上維持通過，只留下一個顯示為已取消（cancelled）的修正 job，格式問題要等下一次推送（觸發新的 run 重新判斷）或手動重新執行那個 run 才會處理，做法見 infra/README.md
@@ -290,14 +294,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      # 固定 cfn-lint 的版本，讓同一份模板在不同時間檢查的結果一致；要升級時改這裡的版號
-      - name: Install cfn-lint
-        run: pip install "cfn-lint==1.61.0"
+      # 安裝 cfn-lint 的版號與 Python 版本都寫在 .github/actions/setup-cfn-lint/action.yml（三個 CI 共用），要升級時只改那一個檔案
+      - name: Set up cfn-lint
+        uses: ./.github/actions/setup-cfn-lint
 
       - name: Lint photo-resources template
         run: cfn-lint infra/photo-resources.yaml

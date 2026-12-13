@@ -148,7 +148,7 @@ pnpm dev --port 4173 --strictPort   # 開發伺服器 http://localhost:4173（�
 | Platform CD | Platform CI 成功（限本 repo 推送到 `main` 的 commit） | 呼叫可重複使用的部署 workflow：不建置映像 → 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 更新 `prod-api-gateway` → git tag（`platform-v<version>`）+ Release；版號已發布時略過並輸出 notice，逐一註明平台模板（`infra/platform`）與正式參數檔有沒有尚未部署的變更 |
 | 可重複使用的部署 workflow（`deploy-component.yml`） | 只能被 Backend CD、Backend Go CD 與 Platform CD 呼叫，不會被事件直接觸發 | `build` 與 `deploy` 兩個 job 的全部步驟，`release` job 再呼叫 `release-component.yml`；元件的設定（版號檔、tag 前綴、Dockerfile、stack 清單等）由呼叫端傳入；映像相關輸入選填（Platform CD 不建置映像） |
 | 可重複使用的發版 workflow（`release-component.yml`） | 只能被 `deploy-component.yml` 的 `release` job 呼叫 | 先檢查發版輸入的格式（不合格就在動到 tag 之前失敗），再整理 commit、撰寫 Release Notes、建立 tag 之前比對部署內容與 `main`，最後建立 git tag 與 GitHub Release |
-| Infra CI | `infra/**` 或 `.github/workflows/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、帳戶模板與 workflow 結構的一致性測試（只檢查，不部署） |
+| Infra CI | `infra/**`、`.github/workflows/**` 或 `.github/actions/setup-cfn-lint/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、`infra/contract` 的 gofmt 格式檢查（來自本 repo 的 PR 上不符時自動修正並推回）與 `go vet`、整個 `infra/contract` 模組的測試（只檢查，不部署） |
 | Deploy Test | 手動執行（`workflow_dispatch`） | 輸入要部署的分支或 commit，建置 Go 與 Python 映像並更新三個測試 stack；模板與參數檔一律取自 `main`，合併到 `main` 不會部署測試環境 |
 | Web CI | `apps/web/**` 變動 | TypeScript 檢查 + Vitest 測試 + Vite build + Prettier 格式檢查 |
 | Web CD | Web CI 成功（限本 repo 推送到 `main` 的 commit） | 建立 git tag + GitHub Release（僅版號管理，不部署） |

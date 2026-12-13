@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -66,7 +65,7 @@ const backendCILintCheckStepID = "lint_check"
 const backendCIFormatCheckStepID = "format_check"
 
 // backendCITriggerPaths 是 Backend CI 的 push 與 pull_request 觸發路徑都必須恰好等於的清單 (元素與順序都相同)：
-// 後端程式、Python 與 Go 共用的任務案例 (contracts/job/)、photo-resources 模板與它的兩個參數檔 (正式與測試)、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)，以及 workflow 本身。
+// 後端程式、Python 與 Go 共用的任務案例 (contracts/job/)、photo-resources 模板與它的兩個參數檔 (正式與測試)、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)、cfn-lint 的安裝 action (.github/actions/setup-cfn-lint/**)，以及 workflow 本身。
 // 兩個事件監聽同一組路徑：合併到 main 之後 Backend CI 成功會接著觸發 Backend CD，CD 依版號決定部署或略過
 // (版號已發布時略過，並以 notice 列出沒有部署的變更)，所以只改一致性檢查或測試環境參數檔的合併，Backend CI 照常執行、Backend CD 成功略過，不必 bump 版號。
 // 不含 AI 解析器與 API Gateway 的檔案，見 backendCIExcludedPaths。
@@ -81,6 +80,7 @@ var backendCITriggerPaths = []string{
 	"infra/contract/go.mod",
 	"infra/contract/go.sum",
 	".github/workflows/backend-ci.yml",
+	".github/actions/setup-cfn-lint/**",
 }
 
 // backendCITriggerSamples 是實際的檔案路徑，push 與 pull_request 的觸發路徑都必須涵蓋它們 (這些檔案變更時 Backend CI 都要執行)：
@@ -111,9 +111,6 @@ var backendCIExcludedPaths = []string{
 	"infra/params/test-api-gateway.json",
 	"infra/contract/platform/api_gateway_test.go",
 }
-
-// cfnLintPin 比對 pip 的版本鎖定寫法 cfn-lint==X.Y.Z。
-var cfnLintPin = regexp.MustCompile(`^cfn-lint==[0-9]+\.[0-9]+\.[0-9]+$`)
 
 // triggerPaths 回傳 workflow 在某個事件 (例如 push、pull_request) 上設定的 paths 篩選清單，沒有設定時讓測試立刻失敗。
 func triggerPaths(t *testing.T, workflow *contract.Workflow, event string) []string {
@@ -159,7 +156,7 @@ func backendCIPathDifference(leftName string, left []string, rightName string, r
 // spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
 // TestBackendCITriggerPaths 確認 Backend CI 的 push 與 pull_request 監聽同一組觸發路徑。
 // 兩個事件的路徑清單必須完全相同 (元素與順序都一樣，不同時訊息會列出兩邊的差異)，而且都恰好等於 backendCITriggerPaths：
-// 後端程式、Python 與 Go 共用的任務案例 (contracts/job/)、photo-resources 模板、測試與正式環境的 photo-resources 參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)，以及 workflow 本身。
+// 後端程式、Python 與 Go 共用的任務案例 (contracts/job/)、photo-resources 模板、測試與正式環境的 photo-resources 參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)、cfn-lint 的安裝 action (.github/actions/setup-cfn-lint/**)，以及 workflow 本身。
 // 合併到 main 之後 Backend CI 成功會接著觸發 Backend CD，CD 依版號決定部署或略過 (版號已發布時略過，並以 notice 列出沒有部署的變更)，
 // 所以只改共用模板一致性檢查或測試環境參數檔的合併，Backend CI 照常執行、Backend CD 成功略過，不必 bump 版號。
 // 兩個事件都必須涵蓋後端檔案、共用的任務案例 (contracts/job/cases.json)、測試環境參數檔、共用模板的一致性檢查，以及 infra/contract 根套件的每個 *.go 檔；
@@ -238,8 +235,9 @@ func TestBackendCITriggerPaths(t *testing.T) {
 
 // TestBackendCITemplateChecksJob 確認 Backend CI 的模板檢查 job：
 // 只有 contents: read 權限、checkout 不保存憑證、沒有 environment 與 secret；
-// 以鎖定版本的 cfn-lint 檢查 photo-resources 模板 (而且只檢查它)：執行 cfn-lint 的步驟，run 去掉前後空白、把反斜線續行接回一行之後必須逐字等於 cfn-lint infra/photo-resources.yaml
+// 以 cfn-lint 檢查 photo-resources 模板 (而且只檢查它)：執行 cfn-lint 的步驟，run 去掉前後空白、把反斜線續行接回一行之後必須逐字等於 cfn-lint infra/photo-resources.yaml
 // (不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 exactRunProblem)，而且實際在 repo 根目錄執行；
+// cfn-lint 的安裝方式與版本不在這裡看守，由 TestSetupCfnLintActionPinsOneVersion、TestTemplateLintJobsUseSetupCfnLintAction 與 TestWorkflowsDoNotInstallCfnLintDirectly 負責；
 // 並在 infra/contract 目錄執行 go test：整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，
 // 指令與步驟的 run 都逐字等於 go test -race -count=1 . ./shared
 // (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；run 也不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，Go 版本取自 infra/contract/go.mod；
@@ -273,19 +271,6 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 		t.Errorf("模板檢查 job 的 checkout 必須設 persist-credentials: false，實際是 %q", checkout.With["persist-credentials"])
 	}
 
-	installStep, ok := findStep(steps, func(step stepView) bool {
-		return len(findCommands(step.Run, "pip", "install")) > 0
-	})
-	if !ok {
-		t.Fatalf("模板檢查 job 必須以 pip install 安裝 cfn-lint")
-	}
-	pinned := slices.ContainsFunc(findCommands(installStep.Run, "pip", "install")[0], func(token string) bool {
-		return cfnLintPin.MatchString(token)
-	})
-	if !pinned {
-		t.Errorf("cfn-lint 必須鎖定版本 (cfn-lint==X.Y.Z)，實際的安裝指令是 %q", findCommands(installStep.Run, "pip", "install"))
-	}
-
 	lintStep, ok := findStep(steps, func(step stepView) bool {
 		return len(findCommands(step.Run, "cfn-lint")) > 0
 	})
@@ -304,9 +289,6 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	linted := slices.Sorted(slices.Values(lintCommands[0][1:]))
 	if want := slices.Sorted(slices.Values(backendSharedTemplates)); !slices.Equal(linted, want) {
 		t.Errorf("cfn-lint 必須剛好檢查 photo-resources 模板 %q，實際檢查的是 %q", want, linted)
-	}
-	if installStep.Index >= lintStep.Index {
-		t.Errorf("必須先安裝 cfn-lint (第 %d 個步驟) 再執行它 (第 %d 個步驟)", installStep.Index+1, lintStep.Index+1)
 	}
 
 	setupGo, ok := findStep(steps, func(step stepView) bool {
@@ -392,10 +374,10 @@ func TestBackendCIConcurrency(t *testing.T) {
 
 // TestBackendCIAutofixQueue 確認 lint-autofix 的 job 層級 concurrency：group 是 autofix-pr-${{ github.event.pull_request.number }}，
 // 和 Backend Go CI、Web CI 的 format-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
-// 三個修正 job (Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix、Web CI 的 format-autofix) 分屬三個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：
+// 四個修正 job (Backend CI 的 lint-autofix、Backend Go CI、Web CI 與 Infra CI 的 format-autofix) 分屬四個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：
 // 後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
 // 排隊時不取消執行中的修正 job，避免不同 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回 (git push 在遠端是原子更新，被取消也不會停在一半)。
-// GitHub 同一個 group 預設只保留一個等待中的 job，第三個排進來時原本等待的會被取消；
+// GitHub 同一個 group 預設只保留一個等待中的 job，第三個、第四個排進來時，前一個等待中的會被取消；
 // 被取消的那個能不能補上，要看執行中的那個修正 job 有沒有把 commit 推回：推回的 commit 會觸發新的 run，由新的 run 重新判斷還有沒有東西要修，這時才補得上；
 // 執行中的那個若沒有推回 (例如推回前確認失敗而修不掉、設定檢查失敗或產生 App token 失敗)，就不會有新的 run，被取消的那個沒有人補，
 // 它所屬 workflow 的檢查 job 在同 repo 的 PR 上維持通過，只留下一個顯示為已取消的修正 job，要等下一次推送或手動重新執行那個 run 才會處理 (這部分是 GitHub 的行為，測試只確認 group 與 cancel-in-progress)。

@@ -13,7 +13,7 @@ import (
 // 這個檔案放「第三方 action 固定」這一類的 CI workflow 檢查規則：
 // 可寫入的 job (permissions 有 write，或讀得到 App 私鑰的 job) 裡，第三方 action 必須以 commit SHA 固定，
 // 而且同一個 action 在各處用的版本必須一致。
-// Backend CI、Backend Go CI 與 Web CI 共用，每條規則都有對應的表格測試。
+// Backend CI、Backend Go CI、Web CI 與 Infra CI 共用，每條規則都有對應的表格測試。
 
 // 以下是「可寫入的 job 裡，第三方 action 必須以 commit SHA 固定」與「同一個 action 在各處的版本必須一致」的規則。
 // 可寫入的 job (例如自動修正 job) 手上握有能推送的憑證：用 GITHUB_TOKEN 寫入時是刻意保留的 token (存在 .git/config)，
