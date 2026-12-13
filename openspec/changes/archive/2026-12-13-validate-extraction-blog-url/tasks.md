@@ -19,4 +19,11 @@
 
 ## 5. 部署後確認
 
-- [ ] 5.1 [after: 4.3] 合併後確認 Backend CD 部署並發布 `backend-v2.2.0`，再對正式 API 的 `POST /api/photos` 送 `{"action": "download", "blog_url": "https://example.com/"}` 與一個合格的文章網址；驗證：前者回 HTTP 400 與固定訊息、後者回 HTTP 202，CD run 編號與兩個回應的狀態碼記在這個任務底下（不寫出 API ID）。
+- [x] 5.1 [after: 4.3] 合併後確認 Backend CD 部署並發布 `backend-v2.2.0`，再對正式 API 的 `POST /api/photos` 送 `{"action": "download", "blog_url": "https://example.com/"}` 與一個合格的文章網址；驗證：前者回 HTTP 400 與固定訊息、後者回 HTTP 202，CD run 編號與兩個回應的狀態碼記在這個任務底下（不寫出 API ID）。
+
+  > 5.1 正式環境確認（2026-12-13）：
+  > - PR #141 以 squash 合併為 `622b9dc`。Backend CD run 49117257678 成功，發布 `backend-v2.2.0`（Release「Backend v2.2.0」，2026-12-13T13:52:16Z）。
+  > - 正式 API（stage `default`）的 `POST /api/photos`：
+  >   - `{"action": "download", "blog_url": "https://example.com/"}` 回 HTTP 400，內容是 `{"error": "blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。"}`。
+  >   - 合格文章 `https://blog.naver.com/b_melda/224502579003` 回 HTTP 202 與 `status: "processing"`，約 13 秒後查詢狀態為 `completed`，111 張圖片。
+  > - 另一篇合格文章 `https://blog.naver.com/14bogang/224508317507` 也回 HTTP 202，但約 300 秒後任務變成 `failed`。這篇就是 #125 在測試環境量測時三次記憶體不足的文章，屬於既有問題，和這次的網址檢查無關。
