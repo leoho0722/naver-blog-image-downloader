@@ -21,7 +21,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - `src/router.py` — 輕量級路由器（`@route` 裝飾器、`find_handler()`（只查找 handler、不執行，執行由 `app.py` 負責）、`extract_route_info()`）
 - `src/routes/` — 路由模組套件，只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
   - `__init__.py` — 匯入所有路由模組，觸發 `@route` 裝飾器註冊
-  - `photos.py` — `/api/photos`（POST）：依 action 分派，並驗證各 action 的必填欄位（`blog_url`、`job_id`、`package_id`；打包的兩個識別碼缺少、空字串或不是字串都回 400）；任務規則交給 `jobs.service`。打包規則不在照片函式執行：`package` 與 `package_status` 經 `packager.client` 同步呼叫打包服務，再把結果轉成 HTTP 回應（錯誤代號對應的狀態碼集中在 `_PACKAGE_ERROR_STATUS_CODES`），不匯入 `packager.service`
+  - `photos.py` — `/api/photos`（POST）：依 action 分派，並驗證各 action 的必填欄位（`job_id`、`package_id`：打包的兩個識別碼缺少、空字串或不是字串都回 400）；`download` 的 `blog_url` 由 `_handle_submit` 先經 `blog_url.check_blog_url` 檢查：沒帶、`null` 或空字串回 400「缺少 blog_url 參數」；不合格（不是字串、只有空白，或不符合規則）回 400 固定訊息（`BLOG_URL_REJECTED_MESSAGE`）。兩種都在建立任務之前就回傳，不寫 S3、不派送 worker；合格時任務與 worker 事件存的都是去掉前後空白的網址。任務規則交給 `jobs.service`。打包規則不在照片函式執行：`package` 與 `package_status` 經 `packager.client` 同步呼叫打包服務，再把結果轉成 HTTP 回應（錯誤代號對應的狀態碼集中在 `_PACKAGE_ERROR_STATUS_CODES`），不匯入 `packager.service`
 
 ### 背景 worker
 
@@ -50,7 +50,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 - `src/extraction/naver.py` — Naver Blog 一般擷取：Playwright 擷取、去重、依編號排序，以及註冊為 `photos` 的擷取 worker。結果經 `jobs.service.complete`／`fail` 寫回，log 經 `jobs.service.save_extraction_log` 寫入
   - `download_images_from_naver_blog`：driver 啟動前建立 `<系統暫存目錄>/naver-extraction` 並把 `TMPDIR` 指向它，同一段時間也以 `browser_cleanup.core_dumps_disabled()` 把 `RLIMIT_CORE` 的 soft limit 設成 0（driver 與它啟動的 Chromium 繼承後，當掉時不寫 core dump），driver 啟動後兩者立刻還原；瀏覽器啟動後，不論正常結束、提早 return 或拋出例外，都以 `finally` 關閉剛好一次；離開後刪除這個專用目錄
-  - 擷取 worker（`handle_extraction_worker`）依程式順序執行：開始前檢查（`get_processing` 回 `None`，或已過完成期限，就不擷取，也不寫任何 S3 物件，連擷取 log 都不保存，以免蓋掉前一次執行留下的 log；改以 `helper.log_event` 印一行 `{"event": "extraction_skipped", "job_id", "reason"}`，`reason` 是 `job_not_processing` 或 `finishing_deadline_passed`。Lambda 預設的非同步重試因此不會蓋掉已結束的任務）→ `start` 清理 → 啟動 `threading.Timer` → 擷取 → 依寫回權寫入結果 → 取消計時器 → 等已經開始的逾時處理做完（最多 10 秒，`_TIMEOUT_HANDLER_WAIT_SECONDS`；逾時處理結束時以 `threading.Event` 通知，不用 `timer.join`）→ `end` 清理 → 保存 log。完成期限 = min(呼叫結束時間, 任務期限) − 20 秒（`_FINISH_RESERVE_SECONDS`，和 Go 的 `parserPublishReserve` 相同；任務沒有可用的期限欄位時只看呼叫結束時間），呼叫結束時間 = 開始時間 + `context.get_remaining_time_in_millis()`（毫秒換算成秒）
+  - 擷取 worker（`handle_extraction_worker`）依程式順序執行：開始前檢查（`get_processing` 回 `None`，或已過完成期限，就不擷取，也不寫任何 S3 物件，連擷取 log 都不保存，以免蓋掉前一次執行留下的 log；改以 `helper.log_event` 印一行 `{"event": "extraction_skipped", "job_id", "reason"}`，`reason` 是 `job_not_processing` 或 `finishing_deadline_passed`。Lambda 預設的非同步重試因此不會蓋掉已結束的任務）→ 網址檢查（`blog_url.check_blog_url`，排在兩個略過檢查之後、清理與啟動瀏覽器之前：不合格就不清理、不啟動瀏覽器、不擷取，改由 `_reject_job_for_blog_url` 處理：印一行 `{"event": "extraction_rejected", "job_id", "reason": "blog_url_not_allowed"}`（紀錄不含網址），任務改成 `failed`、結果是 `{"error": <不合格訊息>}`，並保存擷取 log。這點和略過不同，略過時不保存 log；標成失敗而不是略過，是因為略過的任務要等期限才會變成「照片擷取逾時」，訊息會誤導使用者。合格時交給擷取的是去掉前後空白的網址）→ `start` 清理 → 啟動 `threading.Timer` → 擷取 → 依寫回權寫入結果 → 取消計時器 → 等已經開始的逾時處理做完（最多 10 秒，`_TIMEOUT_HANDLER_WAIT_SECONDS`；逾時處理結束時以 `threading.Event` 通知，不用 `timer.join`）→ `end` 清理 → 保存 log。完成期限 = min(呼叫結束時間, 任務期限) − 20 秒（`_FINISH_RESERVE_SECONDS`，和 Go 的 `parserPublishReserve` 相同；任務沒有可用的期限欄位時只看呼叫結束時間），呼叫結束時間 = 開始時間 + `context.get_remaining_time_in_millis()`（毫秒換算成秒）
   - 寫回權：主執行緒與計時器靠同一把鎖決定，先取得寫回權的一方才寫任務文件，另一方不寫。計時器到時把任務標成 `failed`（逾時結果）並保存 log，在 Lambda 裡也停止瀏覽器行程；之後擷取才回傳的結果或例外不寫任務文件。主執行緒在 `finally` 等候前會先把還沒人取得的寫回權收起來，逾時處理就不可能在 worker 返回之後才開始；不等的話，handler 返回後 Lambda 凍結執行環境，逾時處理剩下的工作會在下一次呼叫繼續，可能停掉下一個任務的瀏覽器。取得寫回權後寫入 S3 失敗會往外拋，交給 Lambda 的非同步重試
   - 記憶體用完時整個行程會被直接停掉，計時器也救不了；這種任務要等之後的查詢靠期限收斂（建立後 5 分鐘）才會變成 `failed`
 - `src/extraction/browser_cleanup.py` — 擷取用的瀏覽器清理：專用暫存目錄 `naver-extraction` 的建立與刪除、停止前一次留下的瀏覽器行程（只在 Lambda 裡，即 `AWS_LAMBDA_FUNCTION_NAME` 有設定且不是空字串時才動作；比對 `PLAYWRIGHT_BROWSERS_PATH`（只採用絕對路徑而且不是 `/`）與 Playwright 套件內附的 driver 目錄，逐個參數比對命令列，不停止自己）、在 Lambda 裡刪除系統暫存目錄第一層名稱以 `core.` 開頭的一般檔案（`remove_core_dumps`；Chromium 當掉時核心寫的 core dump，例如 `core.chrome-headless.17`，一個就佔掉 512 MB `/tmp` 約一半；不刪資料夾、不跟隨符號連結）、量測暫存空間。另提供 `core_dumps_disabled()`，給 driver 啟動時暫時把 `RLIMIT_CORE` 的 soft limit 設成 0。每次清理以 `helper.log_event` 印出一行 `extraction_resources` 紀錄，欄位有 `event`、`phase`（`start`／`end`）、`job_id`、`removed_bytes`（刪掉的專用目錄檔案與 `core.` 檔案的 `st_size` 加總；core dump 是稀疏檔案，標示大小可能遠大於實際佔用，實際用量看 `tmp_used_bytes`）、`stopped_processes`、`tmp_used_bytes`、`tmp_free_bytes`、`largest_tmp_entries`（最多 5 筆 `{"name", "bytes"}`，由大到小），不受 `DEBUG_MODE` 控制；任何一步失敗只記進 log、該欄位為 `null`，不影響任務結果。紀錄寫在照片函式的日誌群組，可用 `event = "extraction_resources"` 篩選。測試以 `tempfile.tempdir`、`browser_cleanup.PROC_ROOT`、`browser_cleanup.stop_process` 替換，不碰真的行程與暫存目錄
@@ -96,6 +96,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 ### 共用基礎設施
 
+- `src/blog_url.py` — Naver 部落格網址檢查：提交入口（`routes/photos.py` 的 `_handle_submit`）與擷取 worker（`extraction/naver.py` 的 `handle_extraction_worker`）共用同一套規則。`check_blog_url(value)` 合格時回傳去掉前後空白的網址，不合格回傳 `None`，任何型別的輸入都不拋例外；`BLOG_URL_REJECTED_MESSAGE` 是不合格時的固定訊息，不帶使用者送來的文字。只匯入標準函式庫（`re`、`urllib.parse`），是純函式、不連網，不碰 boto3 與 Playwright。規則的完整清單寫在模組與 `check_blog_url` 的 docstring；改規則時，README 與 `docs/` 下的兩份說明也要同步更新。
 - `src/data_models.py` — `JobStatus`、`PackageStatus`、`PhotoAction` enum，`DownloadResult` dataclass
 - `src/helper.py` — 工具函式（debug 輸出、log 收集 `get_logs`／`clear_logs`、時間計算、不受 `DEBUG_MODE` 控制的 JSON 事件紀錄 `log_event`）。`log_event` 印出時把 UTF-8 無法編碼的字元（例如落單的代理字元）寫成 `\uXXXX` 跳脫，整行仍是合法 JSON，印紀錄不會因內容拋錯。log list 是模組層級的清單，`debug_print`、`log_entry`、`log_event` 都會收進去；每次 Lambda 呼叫開始時由兩個入口清空，worker 開始時也會清空，所以寫進 S3 的 log 檔只有這次 worker 執行的紀錄。新增 Lambda 入口時，也要在入口開頭呼叫 `helper.clear_logs()`。
 - `src/response_builder.py` — HTTP 回應格式建構（含 CORS headers）
@@ -161,7 +162,9 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - `tests/test_packager_service.py` — 打包服務入口與內部 API：兩個操作的成功結果、各錯誤代號、`bad_request` 不碰 S3、入口忽略不負責的 worker 事件，並印出剛好一行 `worker_event_ignored`
 - `tests/test_package_forwarding.py` — 照片函式轉呼叫打包服務：回應對應、識別碼檢查、節流回 503、呼叫失敗只呼叫一次就結束、照片函式沒有 `Event` 呼叫、照片函式收到 `package` 等不負責的 worker 事件時忽略（不寫 S3、不呼叫函式），並印出剛好一行 `worker_event_ignored`
 - `tests/test_regular_job_expiry.py` — 一般任務的期限收斂：狀態查詢（逾期收斂成 `failed`、期限由 `expires_at` 或舊任務的 `created_at` 推算、收斂時保留別人寫入的結果、連續被搶先回 503）、打包（逾期的一般任務直接拒絕、提交後才逾期的打包改成失敗、未逾期的處理中任務照舊拒絕）
-- `tests/test_extraction_deadline.py` — 擷取 worker 的開始前檢查（已結束或已過完成期限的任務不擷取、不寫任何 S3 物件，前一次執行的 log 不變，印一行 `extraction_skipped`）與背景計時（擷取卡住時到完成期限就把任務標成 `failed`，之後擷取才回傳的結果不改任務；計時長度以替身檢查，另用真的計時器跑一次；逾時處理還在停止瀏覽器時，worker 等它做完才返回）
+- `tests/test_blog_url.py` — `blog_url.check_blog_url` 的單元測試：直接呼叫檢查函式，依規格的範例表與補充的寫法逐項驗證網址規則（任何輸入都不拋例外、固定訊息的文字、模組只匯入標準函式庫）
+- `tests/test_extraction_flow.py` — 一般擷取流程（只經 Lambda 入口）：提交網址的檢查（沒帶、`null`、空字串或不合格的網址回 400，不寫 S3、不派送 worker；合格的各種寫法照常接受，任務與事件存去掉前後空白的網址）、背景 worker 寫回結果與 log、狀態查詢與未知任務
+- `tests/test_extraction_deadline.py` — 擷取 worker 的開始前檢查（已結束或已過完成期限的任務不擷取、不寫任何 S3 物件，前一次執行的 log 不變，印一行 `extraction_skipped`）、網址檢查（網址不合格時不清理、不啟動瀏覽器、不擷取，任務標成 `failed`、保存 log，印一行 `extraction_rejected`；排在開始前檢查之後，已結束或已過期的任務照舊只印 `extraction_skipped`）與背景計時（擷取卡住時到完成期限就把任務標成 `failed`，之後擷取才回傳的結果不改任務；計時長度以替身檢查，另用真的計時器跑一次；逾時處理還在停止瀏覽器時，worker 等它做完才返回）
 - `tests/test_browser_cleanup.py` — 瀏覽器每條路徑都只關閉一次、專用目錄與 `TMPDIR` 的切換與還原、driver 啟動當下 `RLIMIT_CORE` 的 soft limit 是 0 且結束後還原、清理留下的檔案與行程、`core.` 檔案只在 Lambda 裡刪除、Lambda 以外不停止行程、`extraction_resources` 紀錄（start 在前、end 在後，欄位齊全）
 - `tests/test_flow_fakes_lambda.py` — 流程測試替身本身的行為：Lambda 替身的同步呼叫、替身接到後端的真實流向、`flow_wiring` 的入口分派
 
@@ -197,8 +200,8 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 ### `/api/photos` 核心流程（非同步 + Polling）
 
-1. **提交**（`action: "download"`）：建立任務（`jobs.service.create`，任務文件含 `expires_at`：建立時間加 300 秒）→ Lambda 非同步自呼叫（`_worker_type: "photos"`）→ 回傳 HTTP 202 + `job_id`
-2. **背景執行**（`extraction/naver.py`）：開始前檢查（略過時只印 `extraction_skipped`，不寫 S3）→ `start` 清理 → 啟動背景計時 → Playwright Chromium 擷取圖片 → 結果寫回 S3 → 等已開始的逾時處理 → `end` 清理 → debug log 寫入 S3（細節見上方「擷取」段落，這裡不重複）
+1. **提交**（`action: "download"`）：先檢查 `blog_url`（缺少或不合格回 400，這時不建立任務，規則見「路由層」的 `routes/photos.py`）→ 建立任務（`jobs.service.create`，任務文件含 `expires_at`：建立時間加 300 秒）→ Lambda 非同步自呼叫（`_worker_type: "photos"`）→ 回傳 HTTP 202 + `job_id`
+2. **背景執行**（`extraction/naver.py`）：開始前檢查（略過時只印 `extraction_skipped`，不寫 S3）→ 網址檢查（不合格時任務標成 `failed`、印 `extraction_rejected`，不啟動瀏覽器）→ `start` 清理 → 啟動背景計時 → Playwright Chromium 擷取圖片 → 結果寫回 S3 → 等已開始的逾時處理 → `end` 清理 → debug log 寫入 S3（細節見上方「擷取」段落，這裡不重複）
    - 訪問 blog URL → 手機版自動切換桌面版
    - 進入 `mainFrame` iframe → 定位 `img.se-image-resource.egjs-visible`
    - 直接從元素的 `data-lazy-src`（優先）或 `src` 屬性提取縮圖 URL

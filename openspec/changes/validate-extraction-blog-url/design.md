@@ -80,7 +80,7 @@
 
 通過檢查時，任務文件與 worker 事件的 `blog_url` 都是去掉前後空白後的值；其他部分原樣保留，不做大小寫或手機版的正規化（worker 原本就會把手機版換成桌面版）。
 
-- **理由**：和 Go 的 `TrimSpace`、Web 送出前的 `trim()` 一致；既有 spec（`backend-api-routes` 中保留 Unicode 查詢參數的情境）要求其他字元原樣保存，這裡不改。
+- **理由**：和 Go 的 `TrimSpace`、Web 送出前的 `trim()` 方向一致（三者去掉的字元範圍不完全相同：Python 的 `str.strip()` 另外會去掉 U+001C–U+001F，Go 會把它們留下再因控制字元拒絕；JS 的 `trim()` 會去掉 U+FEFF。存入與開啟的都是去掉後的值，主機層級不受影響，所以接受這個差異）；既有 spec（`backend-api-routes` 中保留 Unicode 查詢參數的情境）要求其他字元原樣保存，這裡不改。
 
 ### worker 開啟瀏覽器前再檢查一次
 

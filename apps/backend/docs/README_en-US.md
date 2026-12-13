@@ -38,6 +38,7 @@ A utility API deployed on AWS Lambda with a modular routing architecture. Curren
 │   │   ├── __init__.py         #     Package description
 │   │   ├── s3.py               #     The only S3 gateway (client, bucket, read/write, presigned URLs)
 │   │   └── keys.py             #     The single definition of all S3 storage locations
+│   ├── blog_url.py             #   Naver blog URL check (shared by the submit entry and the extraction worker)
 │   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enums, DownloadResult dataclass
 │   ├── helper.py               #   Helper functions (time, debug output, log collection)
 │   └── response_builder.py     #   HTTP response builder (with CORS headers)
@@ -126,6 +127,18 @@ The error message is fixed and never includes any text from the request. A reque
 }
 ```
 
+`blog_url` is first trimmed of leading and trailing whitespace, then checked against the rules below. A job is created only when every rule passes:
+
+- It must be a string.
+- It must be at most 2048 bytes when encoded as UTF-8.
+- It must not contain control characters (for example line breaks or tabs; the range is U+0000–U+001F and U+007F) or a backslash `\`.
+- The scheme must be `https` (case-insensitive).
+- It must not contain a username or password (an empty username is also rejected, for example `https://@blog.naver.com/`), and it must not contain a port number (for example `:443`).
+- The host (case-insensitive) must be exactly `blog.naver.com` or `m.blog.naver.com`.
+- The path, query string, and fragment are not checked, so a blog home page (for example `https://blog.naver.com/username`) also passes.
+
+When the URL passes, both the stored job and the extraction worker use the trimmed URL. Case and the mobile domain are kept as they are.
+
 Response (HTTP 202):
 
 ```json
@@ -134,6 +147,15 @@ Response (HTTP 202):
   "status": "processing"
 }
 ```
+
+Response (HTTP 400): the body is `{"error": "<message>"}`. In both cases below, no job is created, nothing is written to S3, and no worker is dispatched:
+
+| Case | Message |
+|------|---------|
+| `blog_url` is missing, or its value is `null` or an empty string | `缺少 blog_url 參數` |
+| The value is not a string (for example a number or an array), contains only whitespace, or does not meet the rules above | `blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。` |
+
+The extraction worker checks the same rules once more while the job is still processing and has not yet expired (the submit path has already checked them, so the normal flow never reaches this step). If the check fails, the job becomes `failed`. A status query then returns HTTP 500, and `result` contains only `error`, whose value is the message in the second row of the table above.
 
 #### Query Job Status
 
