@@ -45,7 +45,7 @@
 - **替代方案**：
   - 把 release 的步驟寫成 composite action：不採用，比對邏輯會改從被部署的 commit 載入。
   - 讓 Web CD 直接呼叫 `deploy-component.yml`：不採用，它的 deploy job 一定要 AWS 憑證、`stacks` 與帳號 ID。
-- **巢狀層數**：最深是「呼叫端 → `deploy-component.yml` → `release-component.yml`」三層。GitHub 文件對巢狀 reusable workflow 的層數上限是 4 層以上（這是估計，實作時以 GitHub 文件 "Reusing workflows" 的 nesting 說明確認），不受影響。
+- **巢狀層數**：最深是「呼叫端 → `deploy-component.yml` → `release-component.yml`」三層。GitHub 文件（Reusing workflow configurations）寫明巢狀 reusable workflow 最多 10 層（PR #146 的 `/spectra-review` 查證），不受影響。
 
 ### release-component.yml 的介面
 
@@ -56,6 +56,7 @@
 - **權限**：workflow 層級 `permissions: {}`，job 層級 `contents: write`。`deploy-component.yml` 呼叫它的 job 也授予 `contents: write`，權限沿呼叫鏈只能維持或縮小。
 - **來源條件**：job 的 `if` 保留四個來源條件，和 build、deploy 的 `if` 逐字相同。檔頭「修改來源條件時三個 job 的 if 必須一起改」的說明改成涵蓋這個檔案。
 - **Validate release inputs（新步驟）**：放在 checkout 之前，只用 bash 3.2 的語法。任一條不符就以 `::error::` 說明是哪個輸入、在動到任何 tag 之前失敗：
+  - `component_name` 是英文字母開頭、只有英數字與空白，`tag_prefix` 是小寫英文字母開頭、只有小寫英數字與連字號、以 `-v` 結尾（兩條規則和 `deploy-component.yml` 的 build job 相同：兩者會進到找上一個 tag 的萬用比對與建立 tag、Release 的指令裡，空字串的前綴會比對到所有元件的 tag；PR #146 的 `/code-review high` 指出後補上）
   - `version` 是 `X.Y.Z` 三段數字
   - `tag` 等於 `tag_prefix` 加 `version`
   - `version_format` 是 `pyproject` 或 `plain-text`（02 會再加 `package-json`）

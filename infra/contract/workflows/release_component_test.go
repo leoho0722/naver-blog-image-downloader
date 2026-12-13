@@ -95,10 +95,12 @@ var releaseComponentCallWith = map[string]string{
 	"deploy_run_attempt":   backendDeployRunAttemptExpression,
 }
 
-// releaseComponentValidatedInputs 是 Validate release inputs 步驟必須檢查的輸入 (步驟的 env 必須取自這六個輸入)：
-// version 是 X.Y.Z 三段數字，tag 等於 tag_prefix 加 version，version_format 是已知的讀取方式，
-// deploy_content_paths 至少有一行非空白，deploy_run_attempt 是正整數。
+// releaseComponentValidatedInputs 是 Validate release inputs 步驟必須檢查的輸入 (步驟的 env 必須取自這七個輸入)：
+// component_name 是英文字母開頭、只有英數字與空白，tag_prefix 是小寫英數字與連字號、以 -v 結尾 (兩者和 deploy-component.yml 的 build job 同一套規則，
+// 它們會進到建立 tag 與 Release 的指令裡，而之後的 Web CD 不經過 build job)，version 是 X.Y.Z 三段數字，tag 等於 tag_prefix 加 version，
+// version_format 是已知的讀取方式，deploy_content_paths 至少有一行非空白，deploy_run_attempt 是正整數。
 var releaseComponentValidatedInputs = []string{
+	"component_name",
 	"tag",
 	"tag_prefix",
 	"version",
@@ -152,8 +154,8 @@ type releaseValidInputCase struct {
 // releaseComponentValidCases 是 Validate release inputs 必須放行的輸入：三條發版線的 tag 前綴與兩種版號檔格式，部署內容含排除路徑與空白行。
 var releaseComponentValidCases = []releaseValidInputCase{
 	{"Backend 的預設值", nil},
-	{"Backend Go 與純文字版號檔", releaseOverrides("tag_prefix", "backend-go-v", "tag", "backend-go-v10.20.30", "version", "10.20.30", "version_format", "plain-text", "deploy_run_attempt", "3")},
-	{"Platform 的部署內容含排除路徑與空白行", releaseOverrides("tag_prefix", "platform-v", "tag", "platform-v2.0.0", "version", "2.0.0", "version_format", "plain-text", "deploy_content_paths", "infra/photo-storage.yaml\n\n:(exclude)infra/skip.yaml\ninfra/params/prod-photo-storage.json\n")},
+	{"Backend Go 與純文字版號檔", releaseOverrides("component_name", "Backend Go", "tag_prefix", "backend-go-v", "tag", "backend-go-v10.20.30", "version", "10.20.30", "version_format", "plain-text", "deploy_run_attempt", "3")},
+	{"Platform 的部署內容含排除路徑與空白行", releaseOverrides("component_name", "Platform", "tag_prefix", "platform-v", "tag", "platform-v2.0.0", "version", "2.0.0", "version_format", "plain-text", "deploy_content_paths", "infra/photo-storage.yaml\n\n:(exclude)infra/skip.yaml\ninfra/params/prod-photo-storage.json\n")},
 }
 
 // releaseInvalidInputCase 是 Validate release inputs 的一組不合格輸入：只有一個輸入不合格，其餘輸入都是合法值。
@@ -180,6 +182,10 @@ var releaseComponentInvalidCases = []releaseInvalidInputCase{
 	{"tag 的版號不對", "tag", "backend-v1.7.1", "tag"},
 	{"tag 是空的", "tag", "", "tag"},
 	{"tag_prefix 和 tag 對不上", "tag_prefix", "wrong-v-" + releaseComponentLeakMarker, "tag"},
+	{"component_name 是空的", "component_name", "", "component_name"},
+	{"component_name 含引號與命令替換", "component_name", "Backend\" $(echo " + releaseComponentLeakMarker + ")", "component_name"},
+	{"component_name 以數字開頭", "component_name", "1Backend", "component_name"},
+	{"component_name 的第二行夾帶內容", "component_name", "Backend\n" + releaseComponentLeakMarker, "component_name"},
 	{"version_format 不是已知的讀取方式", "version_format", "yaml-" + releaseComponentLeakMarker, "version_format"},
 	{"version_format 是空的", "version_format", "", "version_format"},
 	{"deploy_content_paths 是空的", "deploy_content_paths", "", "deploy_content_paths"},
@@ -707,6 +713,49 @@ func TestReleaseComponentValidateInputsRejectsInvalidInputs(t *testing.T) {
 			}
 			if strings.Contains(c.value, releaseComponentLeakMarker) && strings.Contains(releaseOutputText(result), releaseComponentLeakMarker) {
 				t.Errorf("輸入 %s 不合格時，輸出不能印出輸入的原始值 (出現了標記 %s)，實際是 %s", c.input, releaseComponentLeakMarker, redactDigits(result.String()))
+			}
+		})
+	}
+}
+
+// releaseComponentUnsafeTagPrefixes 是 Validate release inputs 必須擋下的 tag 前綴。測試時 tag 一律設成「前綴加版號」，
+// 讓「tag 等於 tag_prefix 加 version」這條規則成立，確認是前綴本身的格式檢查擋下它們。
+var releaseComponentUnsafeTagPrefixes = []struct {
+	// name 是子測試名稱，說明這個前綴哪裡不安全。
+	name string
+	// prefix 是不合格的 tag 前綴；含有 releaseComponentLeakMarker 時，輸出不能出現這個標記。
+	prefix string
+}{
+	{"前綴是空的 (tag 剛好等於版號，會比對到所有元件的 tag)", ""},
+	{"前綴含命令替換", "$(echo " + releaseComponentLeakMarker + ")-v"},
+	{"前綴不是以 -v 結尾", "backend-"},
+	{"前綴含萬用字元", "back*-v"},
+	{"前綴的第二行夾帶內容", "backend-v\n" + releaseComponentLeakMarker + "-v"},
+}
+
+// TestReleaseComponentValidateInputsRejectsUnsafeTagPrefix 實際執行 Validate release inputs 的腳本，確認 tag 前綴本身的格式也被檢查：
+// tag 前綴會用在找上一個 tag 的萬用比對 (git tag --list "<前綴>*") 與建立 tag 的指令裡，空字串或含特殊字元時，
+// 即使 tag 等於前綴加版號，也必須在動到 tag 之前失敗，以 ::error:: 提到 tag_prefix，而且不印出原始值。
+//
+// 需要 bash，找不到時以 t.Skip 寫出原因。
+func TestReleaseComponentValidateInputsRejectsUnsafeTagPrefix(t *testing.T) {
+	step := loadReleaseValidateStep(t)
+	tools := requireScriptTools(t)
+	version := releaseComponentValidInputs["version"]
+
+	for _, c := range releaseComponentUnsafeTagPrefixes {
+		t.Run(c.name, func(t *testing.T) {
+			env := releaseValidateEnv(t, step, releaseOverrides("tag_prefix", c.prefix, "tag", c.prefix+version))
+			result := runValidateInputs(t, tools.bash, step.Run, env)
+			if result.ExitCode == 0 {
+				t.Fatalf("tag 前綴不合格 (%s)，步驟必須失敗 (結束碼不是 0)，實際：%s", c.name, redactDigits(result.String()))
+			}
+			errorLines := releaseErrorLines(result)
+			if !strings.Contains(strings.ToLower(strings.Join(errorLines, "\n")), "tag_prefix") {
+				t.Errorf("tag 前綴不合格時，::error:: 訊息必須提到 tag_prefix，實際是 %q", redactAll(errorLines))
+			}
+			if strings.Contains(c.prefix, releaseComponentLeakMarker) && strings.Contains(releaseOutputText(result), releaseComponentLeakMarker) {
+				t.Errorf("tag 前綴不合格時，輸出不能印出原始值 (出現了標記 %s)，實際是 %s", releaseComponentLeakMarker, redactDigits(result.String()))
 			}
 		})
 	}

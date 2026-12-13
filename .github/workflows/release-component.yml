@@ -29,8 +29,9 @@ name: Release Component
 #
 # 為什麼要驗證輸入：輸入現在跨越 reusable workflow 的邊界，而且之後會有兩個呼叫端；
 # 目前的格式只由 deploy-component.yml 的 build job 驗證過，Web CD 不經過那裡。
-# 第一個步驟 Validate release inputs 在 checkout 之前檢查六個和 tag 有關的輸入（tag、tag_prefix、version、version_format、deploy_content_paths、deploy_run_attempt），
-# 不合格就在動到任何 tag 之前失敗；component_name、version_file、release_notes_paths 的格式仍由呼叫端負責。
+# 第一個步驟 Validate release inputs 在 checkout 之前檢查七個會進到 tag、Release 或比對腳本的輸入
+# （component_name、tag、tag_prefix、version、version_format、deploy_content_paths、deploy_run_attempt），
+# 不合格就在動到任何 tag 之前失敗；version_file、release_notes_paths 的格式仍由呼叫端負責。
 # 錯誤訊息只寫是哪個輸入不合格，不印出輸入的原始值：輸入來自呼叫端，log 是公開的，不能保證裡面沒有不該出現的內容。
 #
 # 這個 job 在 macOS runner 執行，系統內建的 bash 是 3.2 版，所以所有 run 腳本都只用 3.2 也有的語法
@@ -128,6 +129,8 @@ jobs:
       # 錯誤訊息只寫輸入的名稱，不引用任何環境變數，所以不會印出輸入的原始值
       - name: Validate release inputs
         env:
+          # 元件的顯示名稱，會成為 Release 標題的一部分
+          COMPONENT_NAME: ${{ inputs.component_name }}
           # 這次要建立的 tag
           TAG: ${{ inputs.tag }}
           # tag 的前綴
@@ -145,6 +148,23 @@ jobs:
 
           # 每一項檢查都獨立進行，不合格的先記下來，最後一次失敗，這樣呼叫端一次就能看到全部有問題的輸入
           FAILED=0
+
+          # 元件名稱會放進建立 Release 的指令（標題），規則和 deploy-component.yml 的 build job 相同：
+          # 英文字母開頭，只有英數字與空白；^ 與 $ 代表整個值的開頭與結尾，所以值有第二行也不符合
+          # 樣式先放進變數再比對（和 build job 的 require_match 相同），樣式裡的空白才不需要另外跳脫
+          COMPONENT_NAME_PATTERN='^[A-Za-z][A-Za-z0-9 ]*$'
+          if ! [[ "$COMPONENT_NAME" =~ $COMPONENT_NAME_PATTERN ]]; then
+            echo "::error::輸入 component_name 的格式不符：必須是英文字母開頭，只有英數字與空白，而且整個值只有一行（為了不印出輸入的內容，這裡不列出實際的值）"
+            FAILED=1
+          fi
+
+          # tag 前綴會用在找上一個 tag 的萬用比對（git tag --list "<前綴>*"）與建立 tag 的指令裡，規則和 build job 相同：
+          # 小寫英文字母開頭，只有小寫英數字與連字號，以 -v 結尾。空字串會比對到所有元件的 tag，所以也不允許
+          TAG_PREFIX_PATTERN='^[a-z][a-z0-9-]*-v$'
+          if ! [[ "$TAG_PREFIX" =~ $TAG_PREFIX_PATTERN ]]; then
+            echo "::error::輸入 tag_prefix 的格式不符：必須是小寫英文字母開頭，只有小寫英數字與連字號，以 -v 結尾，而且整個值只有一行（為了不印出輸入的內容，這裡不列出實際的值）"
+            FAILED=1
+          fi
 
           # 版號必須是 X.Y.Z 三段數字。正規表示式的 ^ 與 $ 代表整個值的開頭與結尾，
           # 所以值有第二行、或結尾夾帶任何內容，都不符合
@@ -217,7 +237,7 @@ jobs:
           TAG: ${{ inputs.tag }}
           # tag 的前綴，只在同一個元件的 tag 之中找上一個
           TAG_PREFIX: ${{ inputs.tag_prefix }}
-          # Release Notes 涵蓋的路徑，每行一個（build job 已驗證過格式）
+          # Release Notes 涵蓋的路徑，每行一個（格式由呼叫端負責：deploy-component.yml 由它的 build job 驗證）
           RELEASE_NOTES_PATHS: ${{ inputs.release_notes_paths }}
         run: |
           git fetch --tags --force
@@ -267,7 +287,7 @@ jobs:
           DEPLOY_CONTENT_PATHS: ${{ inputs.deploy_content_paths }}
           # 這次部署的版號，由呼叫端以輸入傳入（原樣轉交 build job 的輸出）
           VERSION: ${{ inputs.version }}
-          # 版號檔的路徑與讀取方式，來自呼叫端傳入的輸入（build 已驗證過格式）
+          # 版號檔的路徑與讀取方式，來自呼叫端傳入的輸入（版號檔路徑的格式由呼叫端負責：deploy-component.yml 由它的 build job 驗證；讀取方式由 Validate release inputs 檢查）
           VERSION_FILE: ${{ inputs.version_file }}
           VERSION_FORMAT: ${{ inputs.version_format }}
           # 這次 release 是第幾次執行（Re-run failed jobs 會加一），和下一個一起判斷 release 是不是和部署在同一次執行
