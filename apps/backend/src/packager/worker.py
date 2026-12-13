@@ -16,13 +16,14 @@ from workers import worker
 
 
 @worker("package")
-def handle_package_worker(event):
+def handle_package_worker(event, context):
     """背景 worker：下載圖片、打包為 ZIP、上傳至 S3
 
     由 packager.service.request_package 透過 Lambda 非同步呼叫觸發。
 
     Args:
         event (dict): 包含 package_id、job_id、indices 的 worker 事件
+        context: Lambda context，由 workers.dispatch 傳入；打包 worker 用不到，只是收下
     """
     package_id = event["package_id"]
     job_id = event["job_id"]

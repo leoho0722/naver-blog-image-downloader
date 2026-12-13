@@ -7,6 +7,7 @@
 import json
 import os
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -212,6 +213,8 @@ def install_backend_fakes(test_case) -> Backend:
     - Lambda 替身登記打包服務的處理函式：原函式以 PACKAGER_FUNCTION_NAME 同步呼叫時，會執行打包服務的入口
     - 擷取模組（extraction.naver）的 Playwright 擷取函式換成擷取替身
     - httpx.AsyncClient 換成走替身傳輸層的用戶端
+    - 系統暫存目錄（tempfile.tempdir）換成這個測試自己的暫存目錄：擷取 worker 每次執行都會清理並量測它，
+      流程測試不能碰到開發機真正的暫存目錄
     """
     events = EventLog()
     s3 = FakeS3(events)
@@ -222,11 +225,16 @@ def install_backend_fakes(test_case) -> Backend:
     # 擷取 worker 會吞掉替身的例外，所以在測試結束時再檢查一次（先註冊，會在 patcher 還原之後才執行）
     test_case.addCleanup(extraction.assert_all_arranged)
     images = FakeImageServer()
+    # 這個測試自己的暫存目錄：要在替換 tempfile.tempdir 之前先建好，否則它會建在被替換的位置；
+    # 清理先登記，會在 patcher 還原之後才執行
+    tmp_dir = tempfile.TemporaryDirectory()
+    test_case.addCleanup(tmp_dir.cleanup)
 
     patchers = [mock.patch.object(_storage_s3, "_client", s3)]
     patchers.append(mock.patch.object(boto3, "client", new=aws.client))
     patchers.append(mock.patch.object(_extraction_naver, "download_images_from_naver_blog", new=extraction))
     patchers.append(mock.patch.object(httpx, "AsyncClient", new=images.client_factory))
+    patchers.append(mock.patch.object(tempfile, "tempdir", new=tmp_dir.name))
     for patcher in patchers:
         patcher.start()
         test_case.addCleanup(patcher.stop)

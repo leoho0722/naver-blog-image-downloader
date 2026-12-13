@@ -8,11 +8,14 @@
 S3、Lambda 與擷取都是記憶體替身，不會連到真正的 AWS，也不會啟動瀏覽器。
 """
 
+import contextlib
+import io
+import json
 import unittest
 from dataclasses import dataclass
 
 from botocore.exceptions import ClientError
-from flow_fakes import INVOKED_FUNCTION_ARN, expected_bucket_name, freeze_time, response_body
+from flow_fakes import INVOKED_FUNCTION_ARN, event_json_lines, expected_bucket_name, freeze_time, response_body
 from flow_wiring import Backend, install_backend_fakes
 
 # 測試用的部落格文章網址
@@ -38,6 +41,10 @@ EXCEPTION_MESSAGE = "boom"
 STORED_JOB_ID = "stored-job"
 # 背景 worker 執行時已經不存在的任務 job_id
 GONE_JOB_ID = "gone-job"
+# worker 略過任務時，在標準輸出印出的那一行紀錄的事件名稱
+SKIPPED_EVENT = "extraction_skipped"
+# 任務文件不存在時，略過紀錄的 reason
+SKIPPED_REASON_JOB_NOT_PROCESSING = "job_not_processing"
 # 狀態查詢時 S3 沒有文件的任務 job_id
 MISSING_JOB_ID = "missing-job"
 # 狀態查詢時 S3 讀取文件會回報 AccessDenied 的任務 job_id
@@ -253,9 +260,13 @@ class ExtractionFlowTest(unittest.TestCase):
                     "blog_url": BLOG_URL,
                     "result": None,
                     "created_at": SUBMIT_TIME,
+                    # 一般任務的期限是提交時間再加 300 秒
+                    "expires_at": SUBMIT_TIME + 300,
                 }
                 self.assertEqual(backend.s3.keys(), [document_key])
                 self.assertEqual(backend.s3.read_json(document_key), expected_document)
+                stored_document = backend.s3.read_json(document_key)
+                self.assertEqual(stored_document["expires_at"], stored_document["created_at"] + 300)
                 self.assertEqual(backend.s3.written_keys(), [document_key])
                 document_writes = backend.s3.calls_to("put_object", document_key)
                 self.assertEqual(len(document_writes), 1)
@@ -338,6 +349,8 @@ class ExtractionFlowTest(unittest.TestCase):
                     "blog_url": BLOG_URL,
                     "result": case.result,
                     "created_at": SUBMIT_TIME,
+                    # 提交時會寫入 expires_at（建立時間加 300 秒），worker 更新結果時要保留它
+                    "expires_at": SUBMIT_TIME + 300,
                     "updated_at": WORKER_TIME,
                 }
                 self.assertEqual(backend.s3.read_json(document_key), expected_document)
@@ -381,11 +394,10 @@ class ExtractionFlowTest(unittest.TestCase):
                 self.assertEqual(log_writes[0].params["ContentType"], "application/json")
                 self.assert_single_bucket(backend)
 
-    # spectra-scenario: backend-photo-extraction / Skip the update for a job that no longer exists
-    def test_skip_update_for_job_that_no_longer_exists(self):
-        """任務文件已經不存在時，worker 不會重新建立它，但仍然保存自己的執行 log"""
+    # spectra-scenario: backend-photo-extraction / Skip a job that no longer exists
+    def test_skip_job_that_no_longer_exists(self):
+        """任務文件已經不存在時，worker 不擷取、不寫任何 S3 物件（任務文件與 log 都不寫），只在標準輸出印一行略過紀錄"""
         backend = install_backend_fakes(self)
-        backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS[:1], elapsed_time=RAW_ELAPSED_TIME)
         self.assertEqual(backend.s3.keys(), [])
         event = {
             "_async_worker": True,
@@ -394,15 +406,22 @@ class ExtractionFlowTest(unittest.TestCase):
             "blog_url": BLOG_URL,
         }
 
-        backend.handle_event(event)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            backend.handle_event(event)
 
-        self.assertEqual(backend.extraction.calls, [BLOG_URL])
+        # 任務不存在時 worker 不擷取，省掉一次瀏覽器啟動
+        self.assertEqual(backend.extraction.calls, [])
+        # 沒有寫入任何物件：不重新建立任務文件，也不保存 log（保存會蓋掉前一次執行留下的 log）
+        self.assertEqual(backend.s3.written_keys(), [])
+        self.assertEqual(backend.s3.keys(), [])
         self.assertNotIn(results_key(GONE_JOB_ID), backend.s3.keys())
-        self.assertIn(logs_key(GONE_JOB_ID), backend.s3.keys())
-        self.assertEqual(backend.s3.written_keys(), [logs_key(GONE_JOB_ID)])
-        stored_log = backend.s3.read_json(logs_key(GONE_JOB_ID))
-        self.assertEqual(stored_log["job_id"], GONE_JOB_ID)
-        self.assertGreaterEqual(len(stored_log["logs"]), 1)
+        self.assertNotIn(logs_key(GONE_JOB_ID), backend.s3.keys())
+        # 標準輸出剛好一行 extraction_skipped，內容只有事件名稱、任務 ID 與原因
+        skipped_entries = [json.loads(line) for line in event_json_lines(output.getvalue(), SKIPPED_EVENT)]
+        self.assertEqual(
+            skipped_entries,
+            [{"event": SKIPPED_EVENT, "job_id": GONE_JOB_ID, "reason": SKIPPED_REASON_JOB_NOT_PROCESSING}],
+        )
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-photo-extraction / Query a stored regular job
