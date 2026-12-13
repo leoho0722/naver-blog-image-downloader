@@ -118,7 +118,7 @@ PR #131 的審查指出，上一個決策只比對內容、沒有比對先後，
 `Warn if deployed content changed since the release tag` 依序判斷（每個會失敗的指令都只寫在 `if` 的條件裡，步驟一定以 0 結束）：
 
 1. 沒有部署內容的路徑：輸出「無法確認」的 `::warning::`（不變）。
-2. `git diff --quiet "refs/tags/<tag>" HEAD -- <部署內容>` 沒有差異：輸出一行一般文字說明相同（不變）。
+2. `git diff --quiet "refs/tags/<tag>" HEAD -- <部署內容>` 的結束碼先存下來：0 是相同，輸出一行一般文字（不變）；不是 0 或 1（比對指令本身失敗）直接走到第 5 步，不判斷先後（PR #131 第三輪 LKAIKit 審查指出，否則比對失敗也可能被當成「已包含」）；1 才進入第 3、4 步。
 3. `git merge-base --is-ancestor HEAD "refs/tags/<tag>"` 成立（tag 建在比這次 commit 新的 commit 上）：輸出一行一般文字，說明 tag 已經包含這次 commit 的內容、沒有還沒部署的變更，不輸出 warning。
 4. `git merge-base --is-ancestor "refs/tags/<tag>" HEAD` 成立，而且 `git diff --name-only` 列出檔案（tag 比較舊）：輸出原本的 `::warning::` 與檔案清單。
 5. 其他（兩個 commit 分岔、找不到 tag、比對指令失敗）：輸出「無法比對」的 `::warning::`。
@@ -137,7 +137,9 @@ release job 在 `Generate release notes` 之後、`Create release` 之前新增�
 
 1. 重新取得 `origin/main`（寫法同 build 與 deploy 的比對步驟）。取不到時輸出 `::error::`，說明排除原因後在這個 run 頁面選「Re-run failed jobs」重新比對，以 1 結束。
 2. 以 `read_version` 讀出 `origin/main` 宣告的版號（和 build、deploy 的三份逐字相同，看守測試確認四份一致）。讀不到或不是三段版號時，輸出同樣可重跑的 `::error::`，以 1 結束。
-3. `main` 宣告的版號和這次部署的版號（`needs.deploy.outputs.version`）不同：輸出一行一般文字，說明 `main` 已改用較新的版號、這次部署的版號照常建立 tag 與 Release，以 0 結束。這次部署的內容已經在正式環境，較新的版號由它自己的 run 部署；這時若讓 release 失敗，這個版號就永遠沒有 tag（PR #131 第二輪 LKAIKit 審查指出）。
+3. `main` 宣告的版號和這次部署的版號（`needs.deploy.outputs.version`）不同：
+   - release 和 deploy 在同一次執行（deploy job 的新輸出 `run_attempt` 等於 release 的 `github.run_attempt`）：輸出一行一般文字，說明 `main` 已改用較新的版號、這次部署的版號照常建立 tag 與 Release，以 0 結束。同一條線的 run 在 concurrency group 裡依序執行，這次的部署到 release 之間不會有別的 run 更新 stack，這次就是這個版號最後一次部署；這時若讓 release 失敗，這個版號就永遠沒有 tag（PR #131 第二輪 LKAIKit 審查指出）。
+   - 只重跑了 release（兩個 attempt 不同）：上一次部署之後，同一個版號可能已由較新的 commit 部署過（PR #131 第三輪 LKAIKit 審查指出）。依序讀 `HEAD..origin/main` 每個 commit 的版號，找出仍宣告這次版號的最後一個 commit（沒有就是 HEAD），比對它和 HEAD 的部署內容：相同就照常建立 tag；不同就輸出 `::error::`，說明 `main` 上之後同一個版號的 commit 改了部署內容、這個版號最後部署的可能不是這次的 commit，請到 Actions 頁面確認最後成功更新 stack 的 run 並重跑那個 run 的 release，接著列出檔案，以 1 結束；讀不到 commit 清單或比對失敗時輸出可重跑的 `::error::`。無法確認時不自動建立 tag。
 4. 版號相同：以 `git diff --quiet origin/main HEAD -- <部署內容>` 比對，部署內容取自 deploy job 的新輸出 `deploy_content_paths`（deploy job 轉交 build job 的輸出，`release` 仍只 `needs: deploy`）。
    - 相同：輸出一行一般文字，以 0 結束，接著建立 tag 與 Release。
    - 不同：輸出一行 `::error::`，說明正式環境已經是這次 commit 的內容，但 `main` 上同一個版號已有較新的部署內容，所以不建立 tag 與 Release；`main` 最新 commit 的 CD run 會部署這個版號並建立 tag，若那個 run 被取消或失敗，到 Actions 頁面重跑它；不要重跑這個 run（重跑同樣會失敗）。接著逐行列出不同的檔案，以 1 結束。
@@ -173,7 +175,10 @@ A 的 run 失敗時，正式環境短暫是 A 的內容，B 的 run 接著部署
 | 版號已有 tag，tag 所在 commit 比這次的 commit 舊，部署內容不同 | 略過（成功），既有 notice 照舊，另外輸出一行 `::warning::` 加上檔案清單 |
 | 版號已有 tag，部署內容和 tag 所在 commit 相同（例如只改測試、文件或合約測試） | 略過（成功），沒有新的 warning |
 | stack 更新後、release 最後一次取得的 `main` 有同版號而部署內容不同的 commit | release job 的新步驟失敗，不建立 tag 與 Release；`::error::` 說明正式環境已是這次的內容、由 `main` 最新 commit 的 run 部署、不要重跑，並列出檔案 |
-| stack 更新後、release 最後一次取得的 `main` 宣告了不同的版號 | release job 的新步驟成功，照常建立這次版號的 tag 與 Release |
+| stack 更新後、release 最後一次取得的 `main` 宣告了不同的版號（同一次執行） | release job 的新步驟成功，照常建立這次版號的 tag 與 Release |
+| 只重跑 release，`main` 宣告了不同的版號，之後仍宣告這次版號的 commit 沒有改部署內容 | 新步驟成功，照常建立 tag 與 Release |
+| 只重跑 release，`main` 宣告了不同的版號，之後仍宣告這次版號的 commit 改了部署內容 | 新步驟失敗，不建立 tag 與 Release；`::error::` 說明確認最後更新 stack 的 run，並列出檔案 |
+| 略過時比對指令本身失敗（結束碼不是 0 或 1） | 略過（成功），輸出「無法比對」的 warning，不判斷先後 |
 | release job 取不到 `main`、讀不到版號或比對失敗 | 新步驟失敗，不建立 tag 與 Release；`::error::` 說明排除原因後可重跑 |
 | 版號已有 tag，tag 建在比這次 commit 新的 commit 上（被檢查的 commit 是它的祖先），部署內容不同 | 略過（成功），沒有新的 warning，只輸出一行一般文字說明 tag 已包含這次的內容 |
 | 版號已有 tag，兩個 commit 分岔或找不到 tag | 略過（成功），輸出「無法比對」的 warning |
@@ -199,7 +204,7 @@ A 的 run 失敗時，正式環境短暫是 A 的內容，B 的 run 接著部署
   - 略過時的新步驟沒有 `exit 1` 與 `continue-on-error`。
   - release job 的新步驟緊接在 `Generate release notes` 之後、`Create release` 之前，部署內容取自 `needs.deploy.outputs.deploy_content_paths`；deploy job 的輸出 `deploy_content_paths` 等於 `needs.build.outputs.deploy_content_paths`；`release` 的 `needs` 仍只有 `deploy`。
   - release job 的新步驟不使用 `mapfile`、`readarray`、`declare -A` 與 `local -n`（bash 3.2 沒有）。
-  - release job 的新步驟的 env 是 `DEPLOY_CONTENT_PATHS`、`VERSION`（`needs.deploy.outputs.version`）、`VERSION_FILE` 與 `VERSION_FORMAT`（取自輸入），它的 `read_version` 和另外三份逐字相同。
+  - release job 的新步驟的 env 是 `DEPLOY_CONTENT_PATHS`、`VERSION`（`needs.deploy.outputs.version`）、`VERSION_FILE` 與 `VERSION_FORMAT`（取自輸入）、`RUN_ATTEMPT`（`github.run_attempt`）與 `DEPLOY_RUN_ATTEMPT`（`needs.deploy.outputs.run_attempt`），它的 `read_version` 和另外三份逐字相同；deploy job 的輸出 `run_attempt` 是 `${{ github.run_attempt }}`。
   - `Validate inputs` 對 `image_source_paths` 的驗證：有映像時缺少、沒有映像時有值、路徑不在 `build_context` 底下、含 `..`、只有排除行，都要失敗。這項以實際執行腳本的方式驗證，比照 `image_inputs_behavior_test.go`。
   - 三條線傳入的 `image_source_paths` 等於上表。
 - **既有測試**：鎖住 `deploy-component.yml` 輸入清單或步驟順序的既有測試，例如 `backend_cd_test.go`、`platform_cd_test.go`，依新的輸入與步驟更新，不放寬其他斷言。
@@ -222,6 +227,7 @@ A 的 run 失敗時，正式環境短暫是 A 的內容，B 的 run 接著部署
 - [release job 比對之後、tag 推上去之前合併的 B] → 這段時間只剩 `Create release` 建立 tag 與 Release 的時間（預估數秒，沒有量測；合併後的 CD run 可從步驟時間確認），B 的 run 之後會略過。這時 tag 在比 B 舊的 A 上，B 的 run 會輸出「部署內容自 tag 以來不同、要再 bump」的 warning 並列出檔案，維運者看得到，再 bump 一次即可部署，不要重跑 B（重跑仍會因 tag 已存在而略過）。完全消除這個時間窗要協調同版號修正的合併與發版（例如合併前確認前一個 CD run 已結束），超出這個 change 的範圍；PR #131 的 LKAIKit 審查同意以「建立 tag 前的最後一次比對」為截止點，前提是 spec、`CLAUDE.md` 與 `infra/README.md` 寫明這個情況的處理方式。
 - [A 的 release job 失敗時，正式環境短暫是 A 的舊內容] → B 的 run 在 A 之後執行並部署 B 的內容；`::error::` 寫明確認 B 的 run 有部署、不要重跑 A。
 - [release job 的腳本只在 macOS 的 bash 3.2 執行，合約測試在 Linux 的 bash 5 執行] → 看守測試禁止 bash 4 才有的語法；另在本機 macOS 以 `/bin/bash`（3.2）實際執行這個步驟的腳本一次，結果記在 tasks。
+- [build、deploy 的版號步驟與內容比對步驟各自 fetch，兩者看到的 `main` 可能不同] → 兩步之間只有幾秒；看到的 `main` 若在中間改用新版號，結果是舊版號照常部署後立刻由排隊的新版號 run 覆蓋，或以不精確的訊息失敗而由新版號 run 部署，都不會讓正式環境停在舊內容。改成每個關卡只 fetch 一次、版號與內容都對同一個 SHA 驗證，要調整既有版號步驟的看守，移到後續 issue（PR #131 第三輪 LKAIKit 審查提出）。
 - [A 失敗的紅色 run 在 B 部署後成為雜訊] → `::error::` 的說明直接寫出「確認 `main` 最新 commit 的 CD run 有部署這個版號」，文件也寫出處理方式；這種競爭很少發生。
 - [`image_source_paths` 和 Dockerfile 實際複製的來源不一致] → 看守測試固定三條線的值；Python 的值和 `.dockerignore` 放行的相同。日後改 Dockerfile 或 `.dockerignore` 時要一起改，在 `deploy-component.yml` 的輸入說明與 `infra/README.md` 寫明。
 - [比對漏掉真正影響部署的檔案] → 漏掉時只會退回目前的行為（版號比對），不會比現在更糟。

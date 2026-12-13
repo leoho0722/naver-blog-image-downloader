@@ -114,6 +114,12 @@ const (
 	backendVersionFileExpression = "${{ inputs.version_file }}"
 	// backendVersionFormatExpression 是步驟取得版號檔讀取方式的運算式：取自呼叫端傳入的輸入 version_format。
 	backendVersionFormatExpression = "${{ inputs.version_format }}"
+	// backendRunAttemptOutput 是 deploy job 的輸出名稱：deploy job 部署時是第幾次執行，release 的比對步驟拿它和自己的執行次數比，才分得出同一次執行或只重跑 release。
+	backendRunAttemptOutput = "run_attempt"
+	// backendRunAttemptExpression 是執行次數的運算式：deploy job 的輸出 run_attempt 取自它，release 的比對步驟自己的 RUN_ATTEMPT 也取自它。
+	backendRunAttemptExpression = "${{ github.run_attempt }}"
+	// backendDeployRunAttemptExpression 是 release 的比對步驟取得 deploy job 執行次數的運算式：取自 deploy job 的輸出 run_attempt。
+	backendDeployRunAttemptExpression = "${{ needs.deploy.outputs.run_attempt }}"
 	// backendTagExpression 是略過時的提醒步驟取得已發布 tag 的運算式：取自版號步驟的輸出。
 	backendTagExpression = "${{ steps.version.outputs.tag }}"
 	// imageSourceExcludePrefix 是 image_source_paths 裡排除一個路徑的前綴 (git pathspec 的排除寫法)。
@@ -3157,11 +3163,13 @@ func TestDeployComponentWorkflowContentWarningNeverFails(t *testing.T) {
 // TestDeployComponentWorkflowReleaseContentCheckPlacement 確認 release job 的比對步驟 Verify deployed content still matches main before release 的位置、環境變數與資料來源：
 //   - 緊接在 Generate release notes 之後、Create release 之前 (產生 Release Notes 可能要數分鐘，放在它之後才能把建立 tag 前的時間窗縮到最短；
 //     Create release 仍是 release job 的最後一個步驟，由 TestBackendCDReleasesOnlyAfterDeploy 檢查)；
-//   - 是 run 步驟，沒有 if (deploy 略過時整個 release job 就不執行)，沒有 continue-on-error，env 剛好四個：
+//   - 是 run 步驟，沒有 if (deploy 略過時整個 release job 就不執行)，沒有 continue-on-error，env 剛好六個：
 //     DEPLOY_CONTENT_PATHS 取自 deploy job 的輸出 (needs.deploy.outputs.deploy_content_paths)，
 //     VERSION 是這次部署的版號 (needs.deploy.outputs.version)，VERSION_FILE 與 VERSION_FORMAT 是呼叫端傳入的版號檔路徑與讀取方式 (inputs.version_file、inputs.version_format)，
 //     步驟靠後三個讀出 origin/main 宣告的版號，和這次部署的版號比對；
-//   - deploy job 的輸出 deploy_content_paths 是 needs.build.outputs.deploy_content_paths (轉交 build job 的輸出)，release 的 needs 仍只有 deploy。
+//     RUN_ATTEMPT 是 release job 這次的執行次數 (github.run_attempt)，DEPLOY_RUN_ATTEMPT 是 deploy job 部署時的執行次數 (needs.deploy.outputs.run_attempt)，
+//     兩個不同代表只重跑了 release，main 的版號不同時不能直接放行 (見 TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice 與行為測試)；
+//   - deploy job 的輸出 deploy_content_paths 是 needs.build.outputs.deploy_content_paths (轉交 build job 的輸出)，輸出 run_attempt 是 github.run_attempt，release 的 needs 仍只有 deploy。
 //
 // env 的鍵與運算式固定下來，行為測試 (content_check_behavior_test.go) 給步驟的環境變數才和 workflow 宣告的剛好相同。
 func TestDeployComponentWorkflowReleaseContentCheckPlacement(t *testing.T) {
@@ -3178,14 +3186,19 @@ func TestDeployComponentWorkflowReleaseContentCheckPlacement(t *testing.T) {
 		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後：比對之後不能再有別的步驟拉長時間窗", backendCreateReleaseStepName, create.Index+1, backendVerifyContentBeforeReleaseStepName, check.Index+1)
 	}
 	requireContentCheckStep(t, "release", check, "", map[string]string{
-		contentPathsEnvName:         backendReleaseContentPathsExpression,
-		contentVersionEnvName:       backendReleaseVersionExpression,
-		contentVersionFileEnvName:   backendVersionFileExpression,
-		contentVersionFormatEnvName: backendVersionFormatExpression,
+		contentPathsEnvName:            backendReleaseContentPathsExpression,
+		contentVersionEnvName:          backendReleaseVersionExpression,
+		contentVersionFileEnvName:      backendVersionFileExpression,
+		contentVersionFormatEnvName:    backendVersionFormatExpression,
+		contentRunAttemptEnvName:       backendRunAttemptExpression,
+		contentDeployRunAttemptEnvName: backendDeployRunAttemptExpression,
 	})
 
 	if got, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", backendContentPathsOutput); got != backendDeployContentPathsExpression {
 		t.Errorf("deploy job 的輸出 %s 必須是 %s (轉交 build job 的輸出，release job 才讀得到)，實際是 %q", backendContentPathsOutput, backendDeployContentPathsExpression, got)
+	}
+	if got, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", backendRunAttemptOutput); got != backendRunAttemptExpression {
+		t.Errorf("deploy job 的輸出 %s 必須是 %s (部署時是第幾次執行，release 才分得出同一次執行或只重跑 release)，實際是 %q", backendRunAttemptOutput, backendRunAttemptExpression, got)
 	}
 	if needs := jobNeeds(t, mustJob(t, workflow, "release"), "release"); !slices.Equal(needs, []string{"deploy"}) {
 		t.Errorf("release job 必須只依賴 deploy (部署內容經 deploy job 的輸出轉交)，實際是 %q", needs)
@@ -3219,14 +3232,18 @@ func TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax(t *testing.T
 }
 
 // spectra-scenario: delivery-pipelines / Release the deployed version when main moved to a newer version
-// TestDeployComponentWorkflowReleaseContentCheckReadsMainVersionOnce 確認 release job 的比對步驟 Verify deployed content still matches main before release 以 read_version 讀 origin/main 宣告的版號，而且剛好呼叫一次 (比照 deploy job 的比對步驟)：
-// 這次部署的版號直接取自 env 的 VERSION (deploy job 的輸出)，不需要再讀自己的版號檔，所以和 build job 的版號步驟 (呼叫兩次) 不同；
+// spectra-scenario: delivery-pipelines / Do not release a superseded commit when only the release is re-run
+// TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice 確認 release job 的比對步驟 Verify deployed content still matches main before release 以 read_version 讀版號，而且剛好呼叫兩次，兩處的用途不同：
+//   - 第一處讀 origin/main 宣告的版號 (和 deploy job 的比對步驟相同)，拿它和這次部署的版號比對；
+//   - 第二處在只重跑 release 而且 main 的版號不同時，逐一讀 HEAD 之後每個 commit 宣告的版號，找出仍宣告這次版號的最後一個 commit (在迴圈裡，原始碼只有一處)。
+//
+// 這次部署的版號直接取自 env 的 VERSION (deploy job 的輸出)，不需要再讀自己的版號檔，所以和 build job 的版號步驟 (讀這次 commit 與 main，也是兩次，用途不同) 不是同一回事；
 // 呼叫的 read_version 是步驟自己定義的那一份，四份定義逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，sed 的樣式讀不讀得到實際的版號由 TestBackendCDDeploySedReadsPyprojectVersion 檢查。
-func TestDeployComponentWorkflowReleaseContentCheckReadsMainVersionOnce(t *testing.T) {
+func TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice(t *testing.T) {
 	_, steps := loadBackendCD(t)
 	check := mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)
 
-	if reads := findCommands(check.Run, "read_version"); len(reads) != 1 {
-		t.Errorf("%s 必須剛好呼叫一次 read_version 讀出 main 的版號，實際有 %d 次", backendVerifyContentBeforeReleaseStepName, len(reads))
+	if reads := findCommands(check.Run, "read_version"); len(reads) != 2 {
+		t.Errorf("%s 必須剛好呼叫兩次 read_version (讀 main 的版號一次，只重跑 release 時逐一讀之後的 commit 的版號一次)，實際有 %d 次", backendVerifyContentBeforeReleaseStepName, len(reads))
 	}
 }

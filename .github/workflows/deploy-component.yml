@@ -557,8 +557,8 @@ jobs:
           # 所以各留一份，兩份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
           #
           # 內容不同時讓步驟失敗，不是略過：這次的 commit 部署的是 main 上已經被取代的內容，
-          # 如果照常部署並建立這個版號的 tag，正式環境就會是舊內容；之後 main 最新 commit 的 run 只看到版號已經有 tag 就略過，
-          # 新的內容永遠不會部署。失敗就不會建立 tag，main 最新 commit 的 run 才會接著部署這個版號。
+          # 如果照常部署並建立這個版號的 tag，正式環境就會是舊內容；之後 main 上較新的 commit 的 run 只看到版號已經有 tag 就略過，
+          # 新的內容永遠不會部署。失敗就不會建立 tag，main 上較新的 commit 的 run 才會接著部署這個版號。
           # 這個失敗的紅色結果是這個 run 唯一的提醒，所以錯誤訊息直接寫出之後要怎麼確認。
 
           # 重新取得 main，才看得到這個 run 開始之後才合併的 commit；
@@ -586,7 +586,7 @@ jobs:
               echo "部署內容和 main 目前的內容相同"
               ;;
             1)
-              echo "::error::部署內容和 main 目前的內容不同：main 上同一個版號已經有較新的部署內容。這次不會推送映像、不會更新任何 stack，也不會建立 tag 或 Release。main 最新 commit 的 CD run 會部署這個版號；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不同的檔案列在下面"
+              echo "::error::部署內容和 main 目前的內容不同：main 上同一個版號已經有較新的部署內容。這次不會推送映像、不會更新任何 stack，也不會建立 tag 或 Release。main 上較新的 commit 的 CD run 會部署這個版號；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不同的檔案列在下面"
               git diff --name-only origin/main HEAD -- "${PATHSPECS[@]}"
               exit 1
               ;;
@@ -720,10 +720,18 @@ jobs:
           # - tag 所在 commit 比這次的 commit 舊（git merge-base --is-ancestor tag HEAD 成立），而且 git diff --name-only 列出檔案：
           #   輸出一行 warning（tag 名稱、檔案數、要再 bump 版號），再逐行列出檔案；
           # - 其他（兩個 commit 分岔、找不到 tag、比對指令失敗）：輸出一行 warning，說明無法比對。
+          # git diff --quiet 的結束碼先存下來（|| 讓 set -e 不中止步驟）：只有 1（有差異）才判斷先後；
+          # 其他非零值是比對指令本身失敗，直接走到最後的「無法比對」，不能因為先後判斷成立就說 tag「已包含」
+          DIFF_STATUS=0
+          if [ "${#PATHSPECS[@]}" -gt 0 ]; then
+            git diff --quiet "refs/tags/${TAG}" HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
+          fi
           if [ "${#PATHSPECS[@]}" -eq 0 ]; then
             echo "::warning::沒有收到部署內容的路徑，無法確認 ${TAG} 之後的變更有沒有部署，請檢查呼叫端傳入的設定"
-          elif git diff --quiet "refs/tags/${TAG}" HEAD -- "${PATHSPECS[@]}"; then
+          elif [ "$DIFF_STATUS" -eq 0 ]; then
             echo "部署內容和 ${TAG} 相同，沒有還沒部署的變更"
+          elif [ "$DIFF_STATUS" -ne 1 ]; then
+            echo "::warning::無法比對部署內容和 ${TAG}（git diff 的結束碼是 ${DIFF_STATUS}），不確定有沒有還沒部署的變更。請自行確認 ${TAG} 之後部署內容的檔案有沒有變更"
           elif git merge-base --is-ancestor HEAD "refs/tags/${TAG}"; then
             echo "${TAG} 建在比這次 commit 新的 commit 上，已包含這次 commit 的部署內容（同一個版號的較新 commit 已經先部署），沒有還沒部署的變更"
           elif git merge-base --is-ancestor "refs/tags/${TAG}" HEAD && CHANGED_FILES=$(git diff --name-only "refs/tags/${TAG}" HEAD -- "${PATHSPECS[@]}") && [ -n "$CHANGED_FILES" ]; then
@@ -808,6 +816,8 @@ jobs:
       # 部署內容（每行一個 git pathspec），原樣轉交 build job 的輸出，給 release job 建立 tag 前再比對一次；
       # release 只 needs deploy，讀不到 build job 的輸出，所以由這裡轉交
       deploy_content_paths: ${{ needs.build.outputs.deploy_content_paths }}
+      # 這個 deploy job 是第幾次執行：release job 拿它和自己的 github.run_attempt 比，判斷是不是只重跑了 release
+      run_attempt: ${{ github.run_attempt }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -908,8 +918,8 @@ jobs:
           # 所以各留一份，兩份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
           #
           # 內容不同時讓步驟失敗，不是略過：這次的 commit 部署的是 main 上已經被取代的內容，
-          # 如果照常部署並建立這個版號的 tag，正式環境就會是舊內容；之後 main 最新 commit 的 run 只看到版號已經有 tag 就略過，
-          # 新的內容永遠不會部署。失敗就不會建立 tag，main 最新 commit 的 run 才會接著部署這個版號。
+          # 如果照常部署並建立這個版號的 tag，正式環境就會是舊內容；之後 main 上較新的 commit 的 run 只看到版號已經有 tag 就略過，
+          # 新的內容永遠不會部署。失敗就不會建立 tag，main 上較新的 commit 的 run 才會接著部署這個版號。
           # 這個失敗的紅色結果是這個 run 唯一的提醒，所以錯誤訊息直接寫出之後要怎麼確認。
 
           # 重新取得 main，才看得到這個 run 開始之後才合併的 commit；
@@ -937,7 +947,7 @@ jobs:
               echo "部署內容和 main 目前的內容相同"
               ;;
             1)
-              echo "::error::部署內容和 main 目前的內容不同：main 上同一個版號已經有較新的部署內容。這次不會推送映像、不會更新任何 stack，也不會建立 tag 或 Release。main 最新 commit 的 CD run 會部署這個版號；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不同的檔案列在下面"
+              echo "::error::部署內容和 main 目前的內容不同：main 上同一個版號已經有較新的部署內容。這次不會推送映像、不會更新任何 stack，也不會建立 tag 或 Release。main 上較新的 commit 的 CD run 會部署這個版號；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不同的檔案列在下面"
               git diff --name-only origin/main HEAD -- "${PATHSPECS[@]}"
               exit 1
               ;;
@@ -1132,8 +1142,8 @@ jobs:
       # 建立 tag 之前，最後一次比對部署內容和 main 最新的內容。
       # deploy job 的比對在取得 AWS 憑證之前，之後還有推送映像、更新 stack 與撰寫 Release Notes，可能要好幾分鐘。
       # 這段時間 main 合併了同一個版號、改了部署內容的 commit 時，若照樣把 tag 建在這次的 commit，
-      # main 最新 commit 的 run（在 concurrency group 裡等這個 run 結束）之後看到 tag 就略過，正式環境會停在這次的舊內容。
-      # 內容不同就讓步驟失敗、不建立 tag 與 Release：正式環境暫時是這次的內容，main 最新 commit 的 run 接著會部署並建立 tag。
+      # main 上較新的 commit 的 run（在 concurrency group 裡等這個 run 結束）之後看到 tag 就略過，正式環境會停在這次的舊內容。
+      # 內容不同就讓步驟失敗、不建立 tag 與 Release：正式環境暫時是這次的內容，較新的 commit 的 run 接著會部署並建立 tag。
       # 放在 Create release 的前一步：Generate release notes 可能要好幾分鐘，放在它之後，剩下的時間窗只有建立 tag 與 Release 的時間
       # （這段時間合併的 commit，它的 run 會略過並以 warning 列出檔案，要再 bump 版號，見 infra/README.md）。
       # 先比對版號再比對內容：main 改用了不同的版號時（例如部署期間合併了下一版的 bump），這次部署的內容已經在正式環境，
@@ -1150,6 +1160,10 @@ jobs:
           # 版號檔的路徑與讀取方式，來自呼叫端傳入的輸入（build 已驗證過格式）
           VERSION_FILE: ${{ inputs.version_file }}
           VERSION_FORMAT: ${{ inputs.version_format }}
+          # 這次 release 是第幾次執行（Re-run failed jobs 會加一），和下一個一起判斷 release 是不是和部署在同一次執行
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          # 更新 stack 的 deploy job 是第幾次執行，由 deploy job 輸出；只重跑 release 時它會比 RUN_ATTEMPT 小
+          DEPLOY_RUN_ATTEMPT: ${{ needs.deploy.outputs.run_attempt }}
         run: |
           set -euo pipefail
 
@@ -1167,6 +1181,18 @@ jobs:
             esac
           }
 
+          # 部署內容：每行一個 git pathspec，空白行略過；後面兩種比對都用它，所以先解析
+          PATHSPECS=()
+          while IFS= read -r LINE; do
+            if [ -n "$LINE" ]; then
+              PATHSPECS+=("$LINE")
+            fi
+          done <<< "$DEPLOY_CONTENT_PATHS"
+          if [ "${#PATHSPECS[@]}" -eq 0 ]; then
+            echo "::error::沒有收到部署內容的路徑，無法比對部署內容，所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容，請檢查呼叫端傳入的設定"
+            exit 1
+          fi
+
           # 重新取得 main，才看得到部署期間才合併的 commit；這個 job 的 checkout 保留了憑證。
           # 取不到時步驟失敗、不建立 tag，不會放行；這種失敗可以重跑，重跑時會重新取得 main 再判斷
           if ! git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'; then
@@ -1180,24 +1206,56 @@ jobs:
             echo "::error::讀不到 origin/main 的 ${VERSION_FILE} 宣告的版號（讀到「${MAIN_VERSION}」），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
             exit 1
           fi
+
+          # main 已改用不同的版號：
+          # - release 和 deploy 在同一次執行：同一條線的 run 在 concurrency group 裡依序執行，這次部署到現在不會有別的 run 更新 stack，
+          #   這次就是版號 VERSION 最後一次部署，照常建立 tag 與 Release；
+          # - 只重跑了 release：上一次部署之後，同一個版號可能已經由較新的 commit 部署過。依序讀 main 上這次 commit 之後每個 commit 的版號，
+          #   找出仍宣告 VERSION 的最後一個 commit，它的部署內容和這次相同才建立 tag；不同代表無法確認，不自動建立 tag。
           if [ "$MAIN_VERSION" != "$VERSION" ]; then
-            echo "main 目前宣告的版號是 ${MAIN_VERSION}，不是這次部署的 ${VERSION}：main 已改用新的版號，這次部署的 ${VERSION} 照常建立 tag 與 Release，${MAIN_VERSION} 由它自己的 CD run 部署"
-            exit 0
-          fi
-
-          # 部署內容：每行一個 git pathspec，空白行略過
-          PATHSPECS=()
-          while IFS= read -r LINE; do
-            if [ -n "$LINE" ]; then
-              PATHSPECS+=("$LINE")
+            if [ "$RUN_ATTEMPT" = "$DEPLOY_RUN_ATTEMPT" ]; then
+              echo "main 目前宣告的版號是 ${MAIN_VERSION}，不是這次部署的 ${VERSION}：main 已改用新的版號，這次部署的 ${VERSION} 照常建立 tag 與 Release，${MAIN_VERSION} 由它自己的 CD run 部署"
+              exit 0
             fi
-          done <<< "$DEPLOY_CONTENT_PATHS"
-          if [ "${#PATHSPECS[@]}" -eq 0 ]; then
-            echo "::error::沒有收到部署內容的路徑，無法比對部署內容，所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容，請檢查呼叫端傳入的設定"
-            exit 1
+
+            if ! LATER_COMMITS=$(git rev-list --reverse "HEAD..origin/main"); then
+              echo "::error::無法列出 main 上這次 commit 之後的 commit，所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
+              exit 1
+            fi
+            # LAST_SAME_VERSION 是仍宣告 VERSION 的最後一個 commit，從這次的 commit 開始往後找
+            LAST_SAME_VERSION="HEAD"
+            while IFS= read -r COMMIT; do
+              if [ -z "$COMMIT" ]; then
+                continue
+              fi
+              # 讀不到版號的 commit 也當成「不是這個版號」，停在它之前
+              COMMIT_VERSION=$(git show "${COMMIT}:${VERSION_FILE}" | read_version) || COMMIT_VERSION=""
+              if [ "$COMMIT_VERSION" != "$VERSION" ]; then
+                break
+              fi
+              LAST_SAME_VERSION="$COMMIT"
+            done <<< "$LATER_COMMITS"
+
+            DIFF_STATUS=0
+            git diff --quiet "$LAST_SAME_VERSION" HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
+            case "$DIFF_STATUS" in
+              0)
+                echo "這次只重跑了 release，main 目前宣告的版號是 ${MAIN_VERSION}；main 上這次 commit 之後仍宣告 ${VERSION} 的 commit 沒有改部署內容，這次的 commit 就是 ${VERSION} 最後部署的內容，照常建立 tag 與 Release"
+                exit 0
+                ;;
+              1)
+                echo "::error::這次只重跑了 release，而 main 上這次 commit 之後、仍宣告 ${VERSION} 的 commit 改了部署內容：${VERSION} 最後部署的可能不是這次的 commit，所以不建立 tag 與 Release。請到 Actions 頁面找版號 ${VERSION} 最後成功更新 stack 的 run，改重跑那個 run 的 release。不同的檔案列在下面"
+                git diff --name-only "$LAST_SAME_VERSION" HEAD -- "${PATHSPECS[@]}"
+                exit 1
+                ;;
+              *)
+                echo "::error::無法比對這次 commit 和之後宣告 ${VERSION} 的 commit 的部署內容（git diff 的結束碼是 ${DIFF_STATUS}），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
+                exit 1
+                ;;
+            esac
           fi
 
-          # git diff --quiet 的結束碼：0 是沒有差異，1 是有差異，其他是比對指令本身失敗。
+          # 版號相同：比對部署內容。git diff --quiet 的結束碼：0 是沒有差異，1 是有差異，其他是比對指令本身失敗。
           # 結束碼先存下來再判斷，結束碼 1 時 set -e 才不會直接中止步驟，三種結果各自輸出自己的說明
           DIFF_STATUS=0
           git diff --quiet origin/main HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
@@ -1206,7 +1264,7 @@ jobs:
               echo "部署內容和 main 目前的內容相同，接著建立 tag 與 Release"
               ;;
             1)
-              echo "::error::部署內容和 main 目前的內容不同：正式環境已經是這次 commit 的內容，但 main 上同一個版號已經有較新的部署內容，所以不建立 tag 與 Release。main 最新 commit 的 CD run 會部署這個版號並建立 tag；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不要重跑這個 run，重跑同樣會失敗。不同的檔案列在下面"
+              echo "::error::部署內容和 main 目前的內容不同：正式環境已經是這次 commit 的內容，但 main 上同一個版號已經有較新的部署內容，所以不建立 tag 與 Release。main 上較新的 commit 的 CD run 會部署這個版號並建立 tag；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不要重跑這個 run，重跑同樣會失敗。不同的檔案列在下面"
               git diff --name-only origin/main HEAD -- "${PATHSPECS[@]}"
               exit 1
               ;;
