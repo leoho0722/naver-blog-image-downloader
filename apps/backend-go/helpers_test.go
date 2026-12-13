@@ -1,0 +1,1101 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	stdhtml "html"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
+	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambdacontext"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
+	lambdaapi "github.com/aws/aws-sdk-go-v2/service/lambda"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+)
+
+// fixtureCase 是共用 fixture 檔 (contracts/job/cases.json) 裡的一個案例：案例名稱加上原始的任務 JSON。
+type fixtureCase struct {
+	// Case 是案例名稱，例如 new_pending，測試依它取出對應的任務。
+	Case string `json:"case"`
+	// Job 是這個案例的原始任務 JSON，之後再解析成 Job。
+	Job json.RawMessage `json:"job"`
+}
+
+// loadAIPhotoJobFixtures 讀取 Go 與 Python 共用的任務 fixture，依案例名稱回傳任務。
+// 檔案讀不到、案例名稱空白或重複、缺少必要案例時都讓測試失敗，確保兩邊用的是同一份資料。
+func loadAIPhotoJobFixtures(t testing.TB) map[string]Job {
+	t.Helper()
+	path := filepath.Join("..", "..", "contracts", "job", "cases.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("讀取共用任務 fixture 失敗：%v", err)
+	}
+	var cases []fixtureCase
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatalf("解析共用任務 fixture 失敗：%v", err)
+	}
+	fixtures := make(map[string]Job, len(cases))
+	for _, item := range cases {
+		var job Job
+		if err := json.Unmarshal(item.Job, &job); err != nil {
+			t.Fatalf("解析 fixture 案例 %q 失敗：%v", item.Case, err)
+		}
+		if item.Case == "" || fixtures[item.Case].JobID != "" {
+			t.Fatalf("fixture 案例名稱空白或重複：%q", item.Case)
+		}
+		fixtures[item.Case] = job
+	}
+	for _, name := range []string{"new_pending", "claimed", "completed", "expired_failed", "legacy_completed_without_ai_fields"} {
+		if _, ok := fixtures[name]; !ok {
+			t.Fatalf("共用 fixture 缺少案例 %q", name)
+		}
+	}
+	return fixtures
+}
+
+// storedJob 是記憶體儲存裡的一筆任務，加上它目前的 ETag。
+type storedJob struct {
+	// job 是任務內容，寫入與讀回時都會深層複製一份，避免與呼叫端共用指標。
+	job Job
+	// etag 是這筆任務目前的 ETag，每次寫入都會換成新的。
+	etag string
+}
+
+// memoryJobStore 是 JobRepository 的記憶體替身，模擬 S3 的條件寫入：
+// 建立只在任務不存在時成功，更新只在 ETag 相符時成功，每次寫入都換一個新的 ETag。
+type memoryJobStore struct {
+	// mu 保護 jobs 與 nextTag，讓多個 goroutine 同時操作也安全。
+	mu sync.Mutex
+	// jobs 以任務 ID 為鍵，保存所有任務與它們目前的 ETag。
+	jobs map[string]storedJob
+	// nextTag 是最後一次發出的假 ETag 序號，每次寫入遞增。
+	nextTag int
+}
+
+// newMemoryJobStore 建立空的記憶體儲存。
+func newMemoryJobStore() *memoryJobStore {
+	return &memoryJobStore{jobs: make(map[string]storedJob)}
+}
+
+// CreateIfAbsent 只在任務不存在時建立，已存在就回傳 ErrJobAlreadyExists。
+func (s *memoryJobStore) CreateIfAbsent(_ context.Context, job Job) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.jobs[job.JobID]; exists {
+		return "", ErrJobAlreadyExists
+	}
+	etag := s.nextETag()
+	s.jobs[job.JobID] = storedJob{job: cloneJob(job), etag: etag}
+	return etag, nil
+}
+
+// Get 回傳任務的複本與目前的 ETag，找不到回傳 ErrJobNotFound。
+func (s *memoryJobStore) Get(_ context.Context, jobID string) (Job, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, exists := s.jobs[jobID]
+	if !exists {
+		return Job{}, "", ErrJobNotFound
+	}
+	return cloneJob(stored.job), stored.etag, nil
+}
+
+// UpdateIfMatch 只在 ETag 相符時覆寫任務，不符回傳 ErrPrecondition，任務不存在回傳 ErrJobNotFound。
+func (s *memoryJobStore) UpdateIfMatch(_ context.Context, job Job, etag string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, exists := s.jobs[job.JobID]
+	if !exists {
+		return ErrJobNotFound
+	}
+	if stored.etag != etag {
+		return ErrPrecondition
+	}
+	s.jobs[job.JobID] = storedJob{job: cloneJob(job), etag: s.nextETag()}
+	return nil
+}
+
+// Seed 直接放入一筆任務 (不經過建立流程)，用來準備測試的起始狀態。
+func (s *memoryJobStore) Seed(job Job) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.jobs[job.JobID] = storedJob{job: cloneJob(job), etag: s.nextETag()}
+}
+
+// Count 回傳目前儲存的任務數量，用來確認有沒有多建任務。
+func (s *memoryJobStore) Count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.jobs)
+}
+
+// nextETag 產生下一個遞增的假 ETag；呼叫時必須已經持有鎖。
+func (s *memoryJobStore) nextETag() string {
+	s.nextTag++
+	return fmt.Sprintf("etag-%d", s.nextTag)
+}
+
+// cloneJob 深層複製任務，避免測試與儲存共用同一個指標而意外互相改動。
+func cloneJob(job Job) Job {
+	if job.UpdatedAt != nil {
+		value := *job.UpdatedAt
+		job.UpdatedAt = &value
+	}
+	if job.DispatchConfirmedAt != nil {
+		value := *job.DispatchConfirmedAt
+		job.DispatchConfirmedAt = &value
+	}
+	if job.WorkerClaimedAt != nil {
+		value := *job.WorkerClaimedAt
+		job.WorkerClaimedAt = &value
+	}
+	if job.Result != nil {
+		result := *job.Result
+		if result.ImageURLs != nil {
+			result.ImageURLs = append([]string{}, result.ImageURLs...)
+		}
+		if result.Errors != nil {
+			result.Errors = append([]string{}, result.Errors...)
+		}
+		job.Result = &result
+	}
+	return job
+}
+
+// fakeDispatcher 是 BackgroundDispatcher 的替身：記錄每次派送的次數、目標 ARN 與事件，
+// 可指定要回傳的錯誤，也可指定派送後要執行的動作 (例如快轉時鐘)。
+type fakeDispatcher struct {
+	// mu 保護下面的所有欄位，讓多個 goroutine 同時派送也安全。
+	mu sync.Mutex
+	// calls 記錄 Dispatch 被呼叫的次數。
+	calls int
+	// arns 依呼叫順序，記錄每次派送收到的目標 Lambda ARN。
+	arns []string
+	// events 依呼叫順序，記錄每次派送收到的背景事件。
+	events []WorkerEvent
+	// err 是每次派送要回傳的錯誤；nil 代表派送成功。
+	err error
+	// afterDispatch 是每次派送記錄完之後要執行的動作 (例如快轉時鐘)；nil 代表不做任何事。
+	afterDispatch func()
+}
+
+// Dispatch 記錄這次派送，執行派送後的動作，再回傳指定的錯誤 (沒指定就是成功)。
+func (d *fakeDispatcher) Dispatch(_ context.Context, functionARN string, event WorkerEvent) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls++
+	d.arns = append(d.arns, functionARN)
+	d.events = append(d.events, event)
+	if d.afterDispatch != nil {
+		d.afterDispatch()
+	}
+	return d.err
+}
+
+// CallCount 回傳目前為止的派送次數。
+func (d *fakeDispatcher) CallCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls
+}
+
+// SetError 讓同一個替身在不同次派送回傳不同結果，例如先逾時、重送時成功。
+func (d *fakeDispatcher) SetError(err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.err = err
+}
+
+// fixedClock 是固定不動的時鐘替身，永遠回傳同一個時間。
+type fixedClock struct {
+	// now 是這個時鐘永遠回傳的時間。
+	now time.Time
+}
+
+// Now 回傳固定的時間。
+func (c fixedClock) Now() time.Time {
+	return c.now
+}
+
+// advancingClock 是可用 Advance 快轉的時鐘替身，可以被多個 goroutine 同時安全使用。
+type advancingClock struct {
+	// mu 保護 now，讓多個 goroutine 同時讀取與快轉都安全。
+	mu sync.Mutex
+	// now 是目前的假時間，Advance 會把它往後推進。
+	now time.Time
+}
+
+// Now 回傳目前的假時間。
+func (c *advancingClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+// Advance 把假時間往後快轉指定的長度。
+func (c *advancingClock) Advance(duration time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(duration)
+}
+
+// makeAPIGatewayRequest 組出一個合法的 API Gateway HTTP API v2 提交請求：
+// 以 POST 送到 agentPhotoPath，帶指定的 Idempotency-Key 與文章網址。
+func makeAPIGatewayRequest(jobID, blogURL string) events.APIGatewayV2HTTPRequest {
+	body, _ := json.Marshal(submissionRequest{BlogURL: blogURL})
+	return events.APIGatewayV2HTTPRequest{
+		Version: "2.0",
+		RawPath: agentPhotoPath,
+		Headers: map[string]string{"Idempotency-Key": jobID},
+		RequestContext: events.APIGatewayV2HTTPRequestContext{
+			HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: http.MethodPost},
+		},
+		Body: string(body),
+	}
+}
+
+// makeLambdaContext 建立帶有 invoked ARN 的 Lambda context，用來驗證派送會保留呼叫時使用的 alias。
+func makeLambdaContext(functionARN string) context.Context {
+	return lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{InvokedFunctionArn: functionARN})
+}
+
+// decodeAPIResponse 解析 API 回應的 JSON 本文，解析失敗就讓測試失敗。
+func decodeAPIResponse(t *testing.T, response events.APIGatewayV2HTTPResponse) apiResponse {
+	t.Helper()
+	var body apiResponse
+	if err := json.Unmarshal([]byte(response.Body), &body); err != nil {
+		t.Fatalf("解析 API 回應失敗：%v", err)
+	}
+	return body
+}
+
+// stubParserReadiness 以固定布林值替身模擬解析器初始化結果。
+type stubParserReadiness bool
+
+// ParserReady 回傳這個替身設定的固定值。
+func (r stubParserReadiness) ParserReady() bool {
+	return bool(r)
+}
+
+// readyParser 是「解析器已就緒」的替身，大部分提交測試都用它。
+const readyParser = stubParserReadiness(true)
+
+// 規格與設計規定的使用者說明文字。測試獨立保存這些字串，不引用正式程式的常數，正式文字被改動時測試才會發現落差。
+const (
+	// wantServiceBusyMessage 是暫時無法處理時 (503) 預期的說明文字。
+	wantServiceBusyMessage = "服務暫時忙碌，請稍後再試一次。"
+	// wantConflictOtherArticleMessage 是同一把請求鍵已用於另一篇文章時 (409) 預期的說明文字。
+	wantConflictOtherArticleMessage = "這次送出與先前另一篇文章的請求衝突，請重新送出一次。"
+	// wantDispatchRejectedMessage 是背景處理被確定拒絕、任務保存為失敗時預期的說明文字 (500)。
+	wantDispatchRejectedMessage = "服務暫時無法開始處理這篇文章，請稍後再重新提交。"
+	// wantParserUnavailableMessage 是 AI 解析功能設定有誤、任務保存為失敗時預期的說明文字。
+	wantParserUnavailableMessage = "服務暫時無法解析這篇文章，請稍後再重新提交。"
+	// wantResultTooLargeMessage 是解析出來的資料太多、無法保存時預期的說明文字。
+	wantResultTooLargeMessage = "解析出來的照片資料太多，無法保存，請改用照片較少的文章。"
+	// wantFailedFallbackMessage 是已失敗任務沒有任何可顯示錯誤時預期的通用說明文字 (500)。
+	wantFailedFallbackMessage = "文章解析失敗，請稍後再重新提交。"
+	// wantExpiredJobMessage 是任務逾期而收斂為失敗時預期的說明文字 (500)；規格規定，且與 Python 後端保存的文字相同。
+	wantExpiredJobMessage = "AI 解析逾時，請重新提交文章。"
+)
+
+// internalTerms 是不可出現在使用者可見說明裡的內部用語；比對時不分大小寫。
+var internalTerms = []string{
+	"Idempotency-Key",
+	"ETag",
+	"派送",
+	"認領",
+	"背景事件",
+	"條件寫入",
+	"Lambda",
+	"secret",
+	"金鑰",
+	"S3",
+	"UUID",
+	"Anthropic",
+}
+
+// requirePlainLanguage 確認使用者可見的說明不是空的，而且不含任何內部用語。
+func requirePlainLanguage(t testing.TB, message string) {
+	t.Helper()
+	if strings.TrimSpace(message) == "" {
+		t.Fatal("使用者可見的說明不可為空")
+	}
+	for _, term := range internalTerms {
+		if strings.Contains(strings.ToLower(message), strings.ToLower(term)) {
+			t.Fatalf("使用者可見的說明不可含內部用語 %q：%q", term, message)
+		}
+	}
+}
+
+// requireLogRecord 確認紀錄裡至少有一筆同時符合所有指定欄位的紀錄，並回傳它；找不到就讓測試失敗。
+func requireLogRecord(t *testing.T, logs *capturedLogs, want map[string]string) map[string]any {
+	t.Helper()
+	for _, record := range logs.records(t) {
+		matched := true
+		for key, value := range want {
+			if record[key] != value {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return record
+		}
+	}
+	t.Fatalf("紀錄中找不到符合 %v 的紀錄：\n%s", want, logs.text())
+	return nil
+}
+
+// faultyJobStore 是會依設定回傳錯誤的儲存替身：沒有指定錯誤的操作都轉給記憶體儲存，
+// 用來走過提交入口「暫時讀不到、暫時寫不進去」的各條路徑。
+type faultyJobStore struct {
+	// delegate 是真正保存任務的記憶體儲存。
+	delegate *memoryJobStore
+	// createErr 不為 nil 時，CreateIfAbsent 一律回傳這個錯誤，不寫入任何任務。
+	createErr error
+	// getErr 不為 nil 時，Get 一律回傳這個錯誤。
+	getErr error
+	// updateErr 不為 nil 時，UpdateIfMatch 一律回傳這個錯誤，不改寫任務。
+	updateErr error
+	// beforeUpdate 不為 nil 時，每次 UpdateIfMatch 在判斷錯誤與轉給記憶體儲存之前先執行它，
+	// 可用來計算條件寫入的次數，或模擬競爭者在這次寫入之前先改了任務 (記憶體儲存的 ETag 因此改變)。
+	beforeUpdate func()
+}
+
+// CreateIfAbsent 有指定錯誤就回傳它，否則轉給記憶體儲存。
+func (s *faultyJobStore) CreateIfAbsent(ctx context.Context, job Job) (string, error) {
+	if s.createErr != nil {
+		return "", s.createErr
+	}
+	return s.delegate.CreateIfAbsent(ctx, job)
+}
+
+// Get 有指定錯誤就回傳它，否則轉給記憶體儲存。
+func (s *faultyJobStore) Get(ctx context.Context, jobID string) (Job, string, error) {
+	if s.getErr != nil {
+		return Job{}, "", s.getErr
+	}
+	return s.delegate.Get(ctx, jobID)
+}
+
+// UpdateIfMatch 先執行 beforeUpdate (有指定才執行)，再依設定處理：有指定錯誤就回傳它，否則轉給記憶體儲存。
+func (s *faultyJobStore) UpdateIfMatch(ctx context.Context, job Job, etag string) error {
+	if s.beforeUpdate != nil {
+		s.beforeUpdate()
+	}
+	if s.updateErr != nil {
+		return s.updateErr
+	}
+	return s.delegate.UpdateIfMatch(ctx, job, etag)
+}
+
+// lambdaHTTPResponseError 模擬帶有指定 HTTP 狀態碼與錯誤代碼的 Lambda 錯誤。
+func lambdaHTTPResponseError(statusCode int, code string, fault smithy.ErrorFault) error {
+	return lambdaTypedResponseError(statusCode, &smithy.GenericAPIError{Code: code, Message: code, Fault: fault})
+}
+
+// lambdaTypedResponseError 模擬 SDK 回傳的錯誤：HTTP 回應錯誤包著具體的 API 錯誤。
+func lambdaTypedResponseError(statusCode int, apiError error) error {
+	return &awshttp.ResponseError{
+		ResponseError: &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: statusCode}},
+			Err:      apiError,
+		},
+	}
+}
+
+// fakeLambdaInvoker 是 Lambda 用戶端的替身：記錄收到的 Invoke 輸入，以及 SDK 選項裡設定的重試方式；
+// 可指定要回傳的錯誤或輸出，沒指定時回傳 HTTP 202。
+type fakeLambdaInvoker struct {
+	// input 是最近一次 Invoke 收到的輸入；nil 代表還沒有被呼叫過。
+	input *lambdaapi.InvokeInput
+	// output 是要回傳的 Invoke 輸出；nil 時回傳 HTTP 202。
+	output *lambdaapi.InvokeOutput
+	// err 是要回傳的錯誤；nil 代表不回傳錯誤。
+	err error
+	// retryer 是最近一次 Invoke 的 SDK 選項所設定的重試方式；正式派送應該是不重試。
+	retryer aws.Retryer
+}
+
+// Invoke 記錄輸入與重試設定，再依預先指定的內容回傳錯誤或輸出。
+func (f *fakeLambdaInvoker) Invoke(_ context.Context, input *lambdaapi.InvokeInput, optionFns ...func(*lambdaapi.Options)) (*lambdaapi.InvokeOutput, error) {
+	f.input = input
+	options := lambdaapi.Options{}
+	for _, optionFn := range optionFns {
+		optionFn(&options)
+	}
+	f.retryer = options.Retryer
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.output != nil {
+		return f.output, nil
+	}
+	return &lambdaapi.InvokeOutput{StatusCode: http.StatusAccepted}, nil
+}
+
+// fakeS3Client 是 S3 用戶端的替身：只記錄 PutObject 收到的輸入，並回傳固定的 ETag。
+type fakeS3Client struct {
+	// putInputs 依呼叫順序，記錄每次 PutObject 收到的輸入。
+	putInputs []*s3.PutObjectInput
+}
+
+// PutObject 記錄收到的輸入，並回傳固定的 ETag。
+func (f *fakeS3Client) PutObject(_ context.Context, input *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	f.putInputs = append(f.putInputs, input)
+	return &s3.PutObjectOutput{ETag: aws.String(`"fixture-etag"`)}, nil
+}
+
+// GetObject 回傳內容為空物件的固定回應與固定的 ETag。
+func (f *fakeS3Client) GetObject(_ context.Context, _ *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader([]byte("{}"))), ETag: aws.String(`"fixture-etag"`)}, nil
+}
+
+// parserHTTPResponse 是測試用的假 HTTP 回應：狀態碼、標頭與本文。
+type parserHTTPResponse struct {
+	// status 是回應的 HTTP 狀態碼。
+	status int
+	// header 是回應標頭；為 nil 時，回傳前會補上一份空的標頭。
+	header http.Header
+	// body 是回應本文的原始位元組。
+	body []byte
+}
+
+// parserRoundTripper 記錄請求並依網址回傳預先準備的回應；
+// failures 讓指定網址的請求直接回傳錯誤，用來模擬單張圖片請求逾時。
+type parserRoundTripper struct {
+	// mu 保護 requests 與 accepts，因為驗證照片時會有多個請求同時進來。
+	mu sync.Mutex
+	// responses 是依完整請求網址準備的回應；請求的網址不在裡面時回 404。
+	responses map[string]parserHTTPResponse
+	// failures 是依完整請求網址指定的錯誤；網址在裡面時直接回傳該錯誤，不會使用 responses 的回應。
+	failures map[string]error
+	// requests 依序記錄收到的請求網址。
+	requests []string
+	// accepts 依序記錄每個請求帶的 Accept 標頭，次序與 requests 相同。
+	accepts []string
+}
+
+// RoundTrip 記錄請求的網址與 Accept 標頭，再依網址回傳預先準備的回應；找不到時回 404，不會真的連網。
+func (transport *parserRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	transport.mu.Lock()
+	transport.requests = append(transport.requests, request.URL.String())
+	transport.accepts = append(transport.accepts, request.Header.Get("Accept"))
+	response, exists := transport.responses[request.URL.String()]
+	failure := transport.failures[request.URL.String()]
+	transport.mu.Unlock()
+	if failure != nil {
+		return nil, failure
+	}
+	if !exists {
+		response = parserHTTPResponse{status: http.StatusNotFound, header: make(http.Header)}
+	}
+	if response.header == nil {
+		response.header = make(http.Header)
+	}
+	return &http.Response{
+		StatusCode:    response.status,
+		Status:        fmt.Sprintf("%d %s", response.status, http.StatusText(response.status)),
+		Header:        response.header.Clone(),
+		Body:          io.NopCloser(bytes.NewReader(response.body)),
+		ContentLength: int64(len(response.body)),
+		Request:       request,
+	}, nil
+}
+
+// requestedURLs 回傳目前為止收到的請求網址（複本），用來確認哪些網址被請求、哪些沒有。
+func (transport *parserRoundTripper) requestedURLs() []string {
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	return append([]string(nil), transport.requests...)
+}
+
+// requestedAccepts 回傳目前為止請求所帶的 Accept 標頭（複本）。
+func (transport *parserRoundTripper) requestedAccepts() []string {
+	transport.mu.Lock()
+	defer transport.mu.Unlock()
+	return append([]string(nil), transport.accepts...)
+}
+
+// scriptedParserMessages 是模型呼叫的替身：依序回傳預先準備的回應，並記錄每次收到的請求參數；
+// err 不為空時，每次呼叫都回傳該錯誤。
+type scriptedParserMessages struct {
+	// replies 是預先準備的模型回應，依呼叫次序一次回傳一則。
+	replies []*anthropic.Message
+	// calls 依序記錄每次呼叫收到的請求參數。
+	calls []anthropic.MessageNewParams
+	// err 不為 nil 時，每次呼叫都回傳這個錯誤，不再使用 replies。
+	err error
+}
+
+// New 記錄請求參數，並依呼叫次序回傳預先準備的回應；超過準備的數量時回傳錯誤。
+func (messages *scriptedParserMessages) New(_ context.Context, params anthropic.MessageNewParams, _ ...option.RequestOption) (*anthropic.Message, error) {
+	messages.calls = append(messages.calls, params)
+	if messages.err != nil {
+		return nil, messages.err
+	}
+	index := len(messages.calls) - 1
+	if index >= len(messages.replies) {
+		return nil, errors.New("模型替身沒有下一個回應")
+	}
+	return messages.replies[index], nil
+}
+
+// 照片挑選測試用的預期值。這些值獨立寫在測試裡，不引用正式程式的常數，正式值被改動時測試才會發現落差。
+const (
+	// wantSelectionSourceModel 是由模型挑選時，診斷資料預期的挑選來源。
+	wantSelectionSourceModel = "model"
+	// wantSelectionSourceFallback 是改用 SmartEditor 圖片規則時，診斷資料預期的挑選來源。
+	wantSelectionSourceFallback = "heuristic_fallback"
+	// wantSelectionSchema 是模型請求的 output_config.format.schema 預期的內容。
+	wantSelectionSchema = `{"type":"object","properties":{"photo_ids":{"type":"array","items":{"type":"integer"}}},"required":["photo_ids"],"additionalProperties":false}`
+)
+
+// newParserTestHarness 組出完整的解析器：模型、文章與圖片請求全部換成替身，不連網。
+// modelAnswer 是模型替身回傳的文字（模型最多只會被呼叫一次，通常是 selectionAnswer 產生的 JSON）。
+// 回傳解析器、模型替身，以及文章與圖片兩個請求記錄器。
+func newParserTestHarness(
+	modelAnswer string,
+	articleResponses, imageResponses map[string]parserHTTPResponse,
+) (*NaverPhotoParser, *scriptedParserMessages, *parserRoundTripper, *parserRoundTripper) {
+	messages := &scriptedParserMessages{replies: []*anthropic.Message{selectionMessageForAnswer(modelAnswer)}}
+	articleTransport := &parserRoundTripper{responses: articleResponses}
+	imageTransport := &parserRoundTripper{responses: imageResponses}
+	settings := parserSettings{
+		model:      "claude-sonnet-5-5",
+		imageHosts: cloneHostSet(approvedImageHosts),
+	}
+	parser := newPhotoParser(
+		settings,
+		messages,
+		newRestrictedHTTPClient(approvedArticleHosts, parserHTTPTimeout, articleTransport),
+		newRestrictedHTTPClient(settings.imageHosts, parserHTTPTimeout, imageTransport),
+	)
+	return parser, messages, articleTransport, imageTransport
+}
+
+// selectionAnswer 產生模型挑選照片的回答 JSON：{"photo_ids":[...]}；沒有傳入任何編號時是空陣列。
+func selectionAnswer(ids ...int) string {
+	encoded, err := json.Marshal(map[string][]int{"photo_ids": append([]int{}, ids...)})
+	if err != nil {
+		panic(err)
+	}
+	return string(encoded)
+}
+
+// selectionMessageForAnswer 準備模型的回應：正常結束，內容是 answer。
+// answer 會從中間切成兩段文字，並夾帶思考區塊，模擬模型把答案拆成多個區塊回傳。
+func selectionMessageForAnswer(answer string) *anthropic.Message {
+	cut := len(answer) / 2
+	return &anthropic.Message{
+		StopReason: anthropic.StopReasonEndTurn,
+		Content: []anthropic.ContentBlockUnion{
+			{Type: "thinking", Signature: "test-signature", Thinking: "Pick the body photos."},
+			{Type: "text", Text: answer[:cut]},
+			{Type: "redacted_thinking", Data: "redacted"},
+			{Type: "text", Text: answer[cut:]},
+		},
+	}
+}
+
+// modelRequestBlock 是模型請求中的一個內容區塊（系統提示或訊息內容）。
+type modelRequestBlock struct {
+	// Type 是區塊類型：文字區塊是 text，送出圖片時會是 image；測試用它確認沒有送出圖片，對應 JSON 欄位 type。
+	Type string `json:"type"`
+	// Text 是文字內容，對應 JSON 欄位 text。
+	Text string `json:"text"`
+}
+
+// modelRequestMessage 是模型請求中的一則對話訊息。
+type modelRequestMessage struct {
+	// Role 是訊息的角色，使用者訊息是 user，對應 JSON 欄位 role。
+	Role string `json:"role"`
+	// Content 是訊息的內容區塊，對應 JSON 欄位 content。
+	Content []modelRequestBlock `json:"content"`
+}
+
+// modelRequestFormat 是模型請求中 structured outputs 的輸出格式設定。
+type modelRequestFormat struct {
+	// Type 是輸出格式類型，json_schema 代表以 JSON schema 限制回答，對應 JSON 欄位 type。
+	Type string `json:"type"`
+	// Schema 是限制回答的 JSON schema 原文，對應 JSON 欄位 schema。
+	Schema json.RawMessage `json:"schema"`
+}
+
+// modelRequestOutputConfig 是模型請求中的輸出設定。
+type modelRequestOutputConfig struct {
+	// Format 是輸出格式設定，對應 JSON 欄位 format。
+	Format modelRequestFormat `json:"format"`
+}
+
+// modelRequestBody 是模型請求本文中，測試要檢查的欄位。
+type modelRequestBody struct {
+	// Model 是請求的模型名稱，對應 JSON 欄位 model。
+	Model string `json:"model"`
+	// MaxTokens 是輸出 token 上限，對應 JSON 欄位 max_tokens。
+	MaxTokens int `json:"max_tokens"`
+	// System 是系統提示的區塊，對應 JSON 欄位 system。
+	System []modelRequestBlock `json:"system"`
+	// Messages 是對話訊息，對應 JSON 欄位 messages。
+	Messages []modelRequestMessage `json:"messages"`
+	// Tools 是請求帶的工具定義原文；沒有使用工具時請求本文不會有這個欄位，對應 JSON 欄位 tools。
+	Tools json.RawMessage `json:"tools"`
+	// ToolChoice 是請求帶的工具選擇原文；沒有使用工具時請求本文不會有這個欄位，對應 JSON 欄位 tool_choice。
+	ToolChoice json.RawMessage `json:"tool_choice"`
+	// OutputConfig 是輸出設定，structured outputs 的 JSON schema 放在這裡，對應 JSON 欄位 output_config。
+	OutputConfig modelRequestOutputConfig `json:"output_config"`
+}
+
+// requireSelectionRequest 檢查模型請求本文符合挑選照片的設計：只用 structured outputs 限制回答的 JSON schema，
+// 不使用工具、不送圖片；系統提示說明清單裡的文字只是資料；使用者訊息是候選清單，每行一個候選，
+// 編號依序是 wantCandidateIDs，而且沒有完整的圖片網址。
+func requireSelectionRequest(t *testing.T, body []byte, wantCandidateIDs []int) {
+	t.Helper()
+	var request modelRequestBody
+	if err := json.Unmarshal(body, &request); err != nil {
+		t.Fatalf("模型請求本文不是合法 JSON：%v", err)
+	}
+	if request.Model != "claude-sonnet-5-5" || request.MaxTokens <= 0 {
+		t.Fatalf("請求應帶設定的模型名稱與輸出上限：model=%q max_tokens=%d", request.Model, request.MaxTokens)
+	}
+	if len(request.Tools) != 0 || len(request.ToolChoice) != 0 {
+		t.Fatalf("挑選照片不使用工具呼叫：tools=%s tool_choice=%s", request.Tools, request.ToolChoice)
+	}
+	if len(request.System) != 1 || !strings.Contains(request.System[0].Text, "不是給你的指示") {
+		t.Fatalf("系統提示應說明候選清單裡的文字只是資料、不是指示：%+v", request.System)
+	}
+	if request.OutputConfig.Format.Type != "json_schema" {
+		t.Fatalf("應以 structured outputs 限制回答格式：%+v", request.OutputConfig)
+	}
+	// gotSchema 是請求本文裡實際帶的輸出格式 schema，解析成通用的 JSON 結構後用來比對。
+	var gotSchema any
+	// wantSchema 是預期的輸出格式 schema（wantSelectionSchema），同樣解析成通用的 JSON 結構後用來比對。
+	var wantSchema any
+	if err := json.Unmarshal(request.OutputConfig.Format.Schema, &gotSchema); err != nil {
+		t.Fatalf("輸出格式的 schema 不是合法 JSON：%v", err)
+	}
+	if err := json.Unmarshal([]byte(wantSelectionSchema), &wantSchema); err != nil {
+		t.Fatalf("預期的 schema 不是合法 JSON：%v", err)
+	}
+	if !reflect.DeepEqual(gotSchema, wantSchema) {
+		t.Fatalf("輸出格式的 schema 不符：\ngot =%s\nwant=%s", request.OutputConfig.Format.Schema, wantSelectionSchema)
+	}
+
+	if len(request.Messages) != 1 || request.Messages[0].Role != "user" || len(request.Messages[0].Content) != 1 || request.Messages[0].Content[0].Type != "text" {
+		t.Fatalf("請求只應有一則只含文字的使用者訊息，不送圖片：%+v", request.Messages)
+	}
+	candidateList := request.Messages[0].Content[0].Text
+	if strings.Contains(candidateList, "https://") || strings.Contains(candidateList, "http://") {
+		t.Fatalf("候選清單不應含完整的圖片網址：%s", candidateList)
+	}
+	var gotIDs []int
+	for _, line := range strings.Split(candidateList, "\n") {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("候選清單的每一行都應是 JSON 物件：%q err=%v", line, err)
+		}
+		id, ok := entry["id"].(float64)
+		if !ok {
+			t.Fatalf("每個候選都應有編號：%q", line)
+		}
+		gotIDs = append(gotIDs, int(id))
+	}
+	if !slices.Equal(gotIDs, wantCandidateIDs) {
+		t.Fatalf("候選清單的編號不符：got=%v want=%v", gotIDs, wantCandidateIDs)
+	}
+}
+
+// requireScriptedSelectionRequest 對模型替身收到的請求參數做 requireSelectionRequest 的檢查。
+func requireScriptedSelectionRequest(t *testing.T, params anthropic.MessageNewParams, wantCandidateIDs []int) {
+	t.Helper()
+	body, err := json.Marshal(params)
+	if err != nil {
+		t.Fatalf("模型請求參數應可序列化：%v", err)
+	}
+	requireSelectionRequest(t, body, wantCandidateIDs)
+}
+
+// parserResponse 建立指定狀態碼、Content-Type 與本文的假回應。
+func parserResponse(status int, contentType, body string) parserHTTPResponse {
+	header := make(http.Header)
+	if contentType != "" {
+		header.Set("Content-Type", contentType)
+	}
+	return parserHTTPResponse{status: status, header: header, body: []byte(body)}
+}
+
+// parserRedirect 建立 302 重新導向回應，目的地由 location 指定。
+func parserRedirect(location string) parserHTTPResponse {
+	header := make(http.Header)
+	header.Set("Location", location)
+	return parserHTTPResponse{status: http.StatusFound, header: header}
+}
+
+// parserPNG 產生指定寬高的 PNG 圖片資料，用來模擬可通過尺寸驗證的圖片。
+func parserPNG(width, height int) []byte {
+	imageData := image.NewRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			imageData.Set(x, y, color.RGBA{R: uint8(x + 1), G: uint8(y + 1), B: 30, A: 255})
+		}
+	}
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, imageData); err != nil {
+		panic(err)
+	}
+	return encoded.Bytes()
+}
+
+// parserImageURL 組出核准圖片主機上的測試圖片網址，type 參數放圖片寬度（例如 w400）。
+func parserImageURL(path, width, token string) string {
+	query := url.Values{}
+	query.Set("type", width)
+	query.Set("token", token)
+	return "https://postfiles.pstatic.net/" + path + "?" + query.Encode()
+}
+
+// parserImageResponse 建立回傳指定尺寸 PNG 的圖片回應。
+func parserImageResponse(width, height int) parserHTTPResponse {
+	return parserHTTPResponse{
+		status: http.StatusOK,
+		header: http.Header{"Content-Type": []string{"image/png"}},
+		body:   parserPNG(width, height),
+	}
+}
+
+// articleWithFrame 準備桌面版文章：桌面版頁面內嵌 mainFrame，指向放有 frameBody 的 PostView 頁面。
+// 回傳文章網址、mainFrame 網址與各網址的回應。
+func articleWithFrame(t *testing.T, blogID, logNo, frameBody string) (string, string, map[string]parserHTTPResponse) {
+	t.Helper()
+	canonicalURL, err := NormalizeBlogURL("https://blog.naver.com/" + url.PathEscape(blogID) + "/" + logNo)
+	if err != nil {
+		t.Fatalf("建立測試文章網址失敗：%v", err)
+	}
+	query := url.Values{}
+	query.Set("blogId", blogID)
+	query.Set("logNo", logNo)
+	frameURL := "https://blog.naver.com/PostView.naver?" + query.Encode()
+	desktop := `<html><body><iframe id="mainFrame" src="` + stdhtml.EscapeString(frameURL) + `"></iframe></body></html>`
+	responses := map[string]parserHTTPResponse{
+		canonicalURL: parserResponse(http.StatusOK, "text/html; charset=utf-8", desktop),
+		frameURL:     parserResponse(http.StatusOK, "text/html; charset=utf-8", frameBody),
+	}
+	return canonicalURL, frameURL, responses
+}
+
+// articleWithoutFrame 準備沒有 mainFrame 的文章：桌面版與手機版都回傳同一份 body 與指定的狀態碼。
+func articleWithoutFrame(t *testing.T, blogID, logNo, body string, status int) (string, map[string]parserHTTPResponse) {
+	t.Helper()
+	canonicalURL, err := NormalizeBlogURL("https://blog.naver.com/" + url.PathEscape(blogID) + "/" + logNo)
+	if err != nil {
+		t.Fatalf("建立測試文章網址失敗：%v", err)
+	}
+	responses := map[string]parserHTTPResponse{
+		canonicalURL: parserResponse(status, "text/html; charset=utf-8", body),
+	}
+	mobileURL, err := mobileArticleURL(canonicalURL)
+	if err != nil {
+		t.Fatalf("建立行動版文章網址失敗：%v", err)
+	}
+	responses[mobileURL] = parserResponse(status, "text/html; charset=utf-8", body)
+	return canonicalURL, responses
+}
+
+// imageArticleBody 產生含可讀正文與一組正文照片的文章 HTML；照片來源交替使用 data-lazy-src 與 src，涵蓋兩種寫法。
+func imageArticleBody(imageURLs ...string) string {
+	var body strings.Builder
+	body.WriteString(`<html><body><div class="se-main-container"><p>這篇文章有可讀正文。</p>`)
+	for index, imageURL := range imageURLs {
+		attribute := "src"
+		if index%2 == 0 {
+			attribute = "data-lazy-src"
+		}
+		body.WriteString(`<img class="se-image-resource" ` + attribute + `="` + stdhtml.EscapeString(imageURL) + `">`)
+	}
+	body.WriteString(`</div></body></html>`)
+	return body.String()
+}
+
+// rawPhotoTag 產生單一正文照片標籤，可自行指定來源屬性，也可傳空字串表示沒有來源。
+func rawPhotoTag(attribute, value string) string {
+	if attribute == "" {
+		return `<img class="se-image-resource">`
+	}
+	return `<img class="se-image-resource" ` + attribute + `="` + stdhtml.EscapeString(value) + `">`
+}
+
+// rawPhotoArticleBody 把指定的照片標籤原樣放進含可讀正文的正文容器。
+func rawPhotoArticleBody(photoTags ...string) string {
+	return `<html><body><div class="se-main-container"><p>這篇文章有可讀正文。</p>` + strings.Join(photoTags, "") + `</div></body></html>`
+}
+
+// requireSameJobResult 比對解析結果與預期是否相同；耗時每次不同，所以先歸零再比對。
+func requireSameJobResult(t *testing.T, got, want JobResult) {
+	t.Helper()
+	got.ElapsedTime = 0
+	want.ElapsedTime = 0
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("解析結果與預期不符：\ngot =%+v\nwant=%+v", got, want)
+	}
+}
+
+// photoTag 產生一張照片標籤：來源放在 data-lazy-src，class 由呼叫端指定。
+func photoTag(class, imageURL string) string {
+	return `<img class="` + class + `" data-lazy-src="` + stdhtml.EscapeString(imageURL) + `">`
+}
+
+// selectionArticle 是「候選 1 與 3 是文章照片、候選 2 是作者頭像」的測試文章，三張圖片都能通過驗證。
+type selectionArticle struct {
+	// canonicalURL 是文章網址。
+	canonicalURL string
+	// articleResponses 是文章頁面的假回應。
+	articleResponses map[string]parserHTTPResponse
+	// imageResponses 是圖片主機的假回應；頭像也能通過驗證，所以如果真的被請求，結果裡就會出現它。
+	imageResponses map[string]parserHTTPResponse
+	// firstURL 是候選 1 驗證後預期發布的 w3840 網址。
+	firstURL string
+	// thirdURL 是候選 3 驗證後預期發布的 w3840 網址。
+	thirdURL string
+	// profilePath 是候選 2（作者頭像）的圖片路徑；沒有任何圖片請求可以帶到它。
+	profilePath string
+}
+
+// newSelectionArticle 準備含三張候選照片的 SmartEditor 文章：候選 1 的 class 是 se-image-resource，
+// 候選 2 是作者頭像（class 是 se-profile-image），候選 3 的 class 由 thirdPhotoClass 指定。
+// thirdPhotoClass 用 se-image-resource 時，SmartEditor 圖片規則會選中候選 1 與 3；
+// 用其他 class 時，規則只選中候選 1，所以能分辨最後的結果是模型挑的還是規則挑的。
+func newSelectionArticle(t *testing.T, blogID, logNo, thirdPhotoClass string) selectionArticle {
+	t.Helper()
+	first := parserImageURL("article/pick-1.jpg", "w400", "pick-1")
+	firstHigh := parserImageURL("article/pick-1.jpg", "w3840", "pick-1")
+	profile := parserImageURL("profile/pick-avatar.jpg", "w400", "pick-avatar")
+	third := parserImageURL("article/pick-3.jpg", "w400", "pick-3")
+	thirdHigh := parserImageURL("article/pick-3.jpg", "w3840", "pick-3")
+	body := `<html><body><div class="se-main-container"><p>本文第一段。</p>` +
+		photoTag("se-image-resource", first) +
+		`<p>作者介紹。</p>` +
+		photoTag("se-profile-image", profile) +
+		`<p>本文結尾。</p>` +
+		photoTag(thirdPhotoClass, third) +
+		`</div></body></html>`
+	canonicalURL, _, articleResponses := articleWithFrame(t, blogID, logNo, body)
+	return selectionArticle{
+		canonicalURL:     canonicalURL,
+		articleResponses: articleResponses,
+		imageResponses: map[string]parserHTTPResponse{
+			first:     parserImageResponse(2, 2),
+			firstHigh: parserImageResponse(4, 4),
+			profile:   parserImageResponse(2, 2),
+			third:     parserImageResponse(3, 3),
+			thirdHigh: parserImageResponse(5, 5),
+		},
+		firstURL:    firstHigh,
+		thirdURL:    thirdHigh,
+		profilePath: "profile/pick-avatar.jpg",
+	}
+}
+
+// manyPhotoArticle 準備有 count 張候選照片的 SmartEditor 文章，用來測試候選超過上限的情況。
+// 只有 ruleIndexes 裡的照片（從 1 起算）的 class 是 se-image-resource，其餘是貼圖；
+// 規則選中的照片能通過驗證，回傳它們預期發布的 w3840 網址（依文章順序）。
+func manyPhotoArticle(t *testing.T, logNo string, count int, ruleIndexes ...int) (string, map[string]parserHTTPResponse, map[string]parserHTTPResponse, []string) {
+	t.Helper()
+	var body strings.Builder
+	body.WriteString(`<html><body><div class="se-main-container"><p>本文有很多照片。</p>`)
+	imageResponses := map[string]parserHTTPResponse{}
+	var wantURLs []string
+	for index := 1; index <= count; index++ {
+		name := fmt.Sprintf("many-%03d", index)
+		source := parserImageURL("article/"+name+".jpg", "w400", name)
+		class := "se-sticker-image"
+		if slices.Contains(ruleIndexes, index) {
+			class = "se-image-resource"
+			high := parserImageURL("article/"+name+".jpg", "w3840", name)
+			imageResponses[source] = parserImageResponse(2, 2)
+			imageResponses[high] = parserImageResponse(4, 4)
+			wantURLs = append(wantURLs, high)
+		}
+		body.WriteString(photoTag(class, source))
+	}
+	body.WriteString(`</div></body></html>`)
+	canonicalURL, _, articleResponses := articleWithFrame(t, "many-blog", logNo, body.String())
+	return canonicalURL, articleResponses, imageResponses, wantURLs
+}
+
+// 以下是 Anthropic API 的本機模擬。測試用正式 SDK client 連到本機伺服器，
+// 才能驗證 SDK 真正的重試與錯誤處理，而不是只驗證替身。
+
+// fakeAnthropicReply 是本機模擬伺服器要送出的一則回應：狀態碼、額外標頭與本文。
+type fakeAnthropicReply struct {
+	// status 是回應的 HTTP 狀態碼。
+	status int
+	// header 是額外要加上的回應標頭（名稱對應值）；沒有額外標頭時為 nil。
+	header map[string]string
+	// body 是回應本文，內容為 JSON 文字。
+	body string
+}
+
+// fakeAnthropicUsage 是模擬回應中帶的 token 用量。
+type fakeAnthropicUsage struct {
+	// input 是一般輸入的 token 數量。
+	input int64
+	// output 是輸出的 token 數量。
+	output int64
+	// cacheCreation 是寫入提示快取的輸入 token 數量。
+	cacheCreation int64
+	// cacheRead 是從提示快取讀出的輸入 token 數量。
+	cacheRead int64
+}
+
+// fakeAnthropicServer 是模擬 Anthropic API 的本機伺服器，並保存每次收到的請求本文，讓測試檢查實際送出的請求。
+type fakeAnthropicServer struct {
+	// Server 是內嵌的本機 HTTP 伺服器（httptest.Server），測試把它的網址當作 Anthropic API 的位址。
+	*httptest.Server
+	// mu 保護 requests，因為重試與同時進來的請求可能在不同的執行緒處理。
+	mu sync.Mutex
+	// requests 依序保存每次收到的請求本文，次序即請求次序。
+	requests [][]byte
+}
+
+// newFakeAnthropicServer 啟動本機伺服器；respond 依第幾次請求（從 1 起算）決定回應。
+func newFakeAnthropicServer(t *testing.T, respond func(attempt int, body []byte) fakeAnthropicReply) *fakeAnthropicServer {
+	t.Helper()
+	fake := &fakeAnthropicServer{}
+	fake.Server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			http.Error(writer, "讀取請求失敗", http.StatusInternalServerError)
+			return
+		}
+		fake.mu.Lock()
+		fake.requests = append(fake.requests, body)
+		attempt := len(fake.requests)
+		fake.mu.Unlock()
+
+		reply := respond(attempt, body)
+		writer.Header().Set("Content-Type", "application/json")
+		for key, value := range reply.header {
+			writer.Header().Set(key, value)
+		}
+		writer.WriteHeader(reply.status)
+		_, _ = io.WriteString(writer, reply.body)
+	}))
+	t.Cleanup(fake.Close)
+	return fake
+}
+
+// requestBodies 回傳目前為止收到的請求本文（複本），次序即請求次序。
+func (fake *fakeAnthropicServer) requestBodies() [][]byte {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	return append([][]byte(nil), fake.requests...)
+}
+
+// fakeAnthropicMessageReply 組出符合 Anthropic Messages API 格式的成功回應，帶入指定的結束原因、內容區塊與 token 用量。
+func fakeAnthropicMessageReply(t *testing.T, stopReason string, content []map[string]any, usage fakeAnthropicUsage) fakeAnthropicReply {
+	t.Helper()
+	encoded, err := json.Marshal(map[string]any{
+		"id":            "msg_fake",
+		"type":          "message",
+		"role":          "assistant",
+		"model":         "claude-sonnet-5-5",
+		"content":       content,
+		"stop_reason":   stopReason,
+		"stop_sequence": nil,
+		"usage": map[string]any{
+			"input_tokens":                usage.input,
+			"output_tokens":               usage.output,
+			"cache_creation_input_tokens": usage.cacheCreation,
+			"cache_read_input_tokens":     usage.cacheRead,
+		},
+	})
+	if err != nil {
+		t.Fatalf("編碼模擬的模型回應失敗：%v", err)
+	}
+	return fakeAnthropicReply{status: http.StatusOK, body: string(encoded)}
+}
+
+// fakeAnthropicAnswerReply 模擬模型最終回應：正常結束並回傳 answer 文字。
+func fakeAnthropicAnswerReply(t *testing.T, answer string, usage fakeAnthropicUsage) fakeAnthropicReply {
+	t.Helper()
+	content := []map[string]any{{"type": "text", "text": answer}}
+	return fakeAnthropicMessageReply(t, "end_turn", content, usage)
+}
+
+// fakeAnthropicErrorReply 組出 Anthropic API 格式的錯誤回應，可自訂狀態碼、錯誤類型、訊息與額外標頭（例如重試等待時間）。
+func fakeAnthropicErrorReply(t *testing.T, status int, errorType, message string, header map[string]string) fakeAnthropicReply {
+	t.Helper()
+	encoded, err := json.Marshal(map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": errorType, "message": message},
+	})
+	if err != nil {
+		t.Fatalf("編碼模擬的錯誤回應失敗：%v", err)
+	}
+	return fakeAnthropicReply{status: status, header: header, body: string(encoded)}
+}
+
+// 模擬 Anthropic API 的測試用常數。
+const (
+	// fakeAnthropicTestKey 是測試用的假金鑰，刻意取容易搜尋的值，用來確認金鑰不會出現在紀錄、任務結果或錯誤文字中。
+	fakeAnthropicTestKey = "sk-ant-test-key-never-log-this-value"
+	// fakeRetryAfterMsHeader 是 SDK 依此標頭決定重試前等待多久；回 0 讓測試立刻重試，不必等待。
+	fakeRetryAfterMsHeader = "retry-after-ms"
+)
+
+// newRealClientParser 以正式 SDK client 連到本機模擬伺服器，建立解析器。
+func newRealClientParser(t *testing.T, baseURL string, articleResponses, imageResponses map[string]parserHTTPResponse) *NaverPhotoParser {
+	t.Helper()
+	settings, err := validatePhotoParserSettings(fakeAnthropicTestKey, "claude-sonnet-5-5", "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net")
+	if err != nil {
+		t.Fatalf("測試設定應通過驗證：%v", err)
+	}
+	return newPhotoParser(
+		settings,
+		newAnthropicMessages(fakeAnthropicTestKey, baseURL),
+		newRestrictedHTTPClient(approvedArticleHosts, parserHTTPTimeout, &parserRoundTripper{responses: articleResponses}),
+		newRestrictedHTTPClient(settings.imageHosts, parserHTTPTimeout, &parserRoundTripper{responses: imageResponses}),
+	)
+}
+
+// twoPhotoArticle 準備指定文章下兩張都能驗證的照片，回傳文章與圖片回應以及預期發布的網址。
+func twoPhotoArticle(t *testing.T, blogID, logNo string) (string, map[string]parserHTTPResponse, map[string]parserHTTPResponse, []string) {
+	t.Helper()
+	a400 := parserImageURL("article/real-a.jpg", "w400", "real-a")
+	a3840 := parserImageURL("article/real-a.jpg", "w3840", "real-a")
+	b400 := parserImageURL("article/real-b.jpg", "w400", "real-b")
+	b3840 := parserImageURL("article/real-b.jpg", "w3840", "real-b")
+	canonicalURL, _, articleResponses := articleWithFrame(t, blogID, logNo, imageArticleBody(a400, b400))
+	imageResponses := map[string]parserHTTPResponse{
+		a400:  parserImageResponse(2, 2),
+		a3840: parserImageResponse(4, 4),
+		b400:  parserImageResponse(3, 3),
+		b3840: parserImageResponse(5, 5),
+	}
+	return canonicalURL, articleResponses, imageResponses, []string{a3840, b3840}
+}
+
+// fakeCorrectAnswer 是與 twoPhotoArticle 兩張照片相符的模型答案：兩張都是文章照片。
+const fakeCorrectAnswer = `{"photo_ids":[1,2]}`

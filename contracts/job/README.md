@@ -38,7 +38,7 @@
 ## 讀取它的測試
 
 - **Python**：`apps/backend/tests/flow_wiring.py` 的 `load_shared_job_cases()` 會讀這個檔案，回傳「案例名稱 → 任務文件」，供 `test_ai_job_state.py` 等 AI 任務狀態測試使用。檔案位置由 `flow_wiring.py` 的 `SHARED_JOB_CASES_PATH` 指向這裡。
-- **Go**：`apps/backend-go/submit_test.go` 的 `loadAIPhotoJobFixtures` 會讀這個檔案，並要求五個案例名稱都存在，少一個就讓測試失敗。認領、背景 worker 與觀測紀錄的測試也透過它取得案例。
+- **Go**：`apps/backend-go/helpers_test.go` 的 `loadAIPhotoJobFixtures` 會讀這個檔案，並要求五個案例名稱都存在，少一個就讓測試失敗。認領、背景 worker 與觀測紀錄的測試也透過它取得案例。
 
 ## 變動時會發生什麼
 
