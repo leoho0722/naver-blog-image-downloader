@@ -1,11 +1,13 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: 測試與正式共用的照片儲存資源 (照片服務與 AI 解析器共用的 S3 儲存桶)，以參數 Environment 區分環境。
 
-# 這份模板由測試 (test) 與正式 (prod) 兩個環境共用，兩個環境的差異只來自三個地方：
+# 這份模板由測試 (test) 與正式 (prod) 兩個環境共用，兩個環境的差異只來自兩個地方：
 #   1. 參數檔 infra/params/<環境>-photo-storage.json：環境識別、正式的儲存桶名稱。
-#   2. Mappings 的 EnvironmentSettings：以 Environment 為鍵的固定值 (版本控制)。
-#   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
-# 加密、生命週期的到期天數與公開存取封鎖等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後再部署。
+#   2. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
+# 加密、版本控制、生命週期的規則與到期天數、公開存取封鎖等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後再部署。
+# 儲存桶裡只放可以重新產生的暫存資料 (jobs/ 的任務文件、packages/ 的打包 ZIP)，所以兩個環境用同一套保留規則：
+# 版本控制都是 Suspended、三條生命週期規則都相同 (只有 jobs/ 清除中斷的分段上傳這一項，測試環境才有，見條件 CleanUpIncompleteUploads)；
+# 這樣測試環境的行為才能代表正式環境，也不會有「正式環境的暫存檔與舊版本一直累積」的情況。
 #
 # 這份模板只放 S3 資源，不放 Lambda 函式與 IAM 資源：函式與它的角色、政策在 infra/photo-resources.yaml (Python) 與 infra/ai-parser.yaml (Go)。
 # 由平台發版線負責部署 (版號檔 infra/platform/VERSION)：Platform CD 先更新 prod-photo-storage，成功後才更新 prod-api-gateway。
@@ -22,7 +24,7 @@ Parameters:
     AllowedValues:
       - test
       - prod
-    Description: 部署的環境名稱，決定 Mappings 與條件的結果。
+    Description: 部署的環境名稱，決定條件的結果。
 
   # 儲存桶名稱：正式環境在參數檔寫出既有儲存桶的名稱 (匯入接管時名稱必須一致)；
   # 測試環境不寫進參數檔：名稱由 CloudFormation 以 stack 名稱自動產生，只存在 stack 上，匯入時在本機給定。
@@ -43,22 +45,14 @@ Parameters:
     AllowedPattern: '^$|^(https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?|http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?)$'
     ConstraintDescription: 請填入 HTTPS 網站來源，或 localhost、本機迴路位址 (loopback) 的 HTTP 網站來源，且不可包含路徑，或留空。
 
-# 以 Environment 為鍵的固定值：兩個環境不同時才放在這裡，改這些值就是改模板。
-Mappings:
-  EnvironmentSettings:
-    test:
-      # 儲存桶的版本控制狀態。測試環境不需要保留舊版本；用 Suspended 表示「不保留」。
-      BucketVersioning: Suspended
-    prod:
-      BucketVersioning: Enabled
+# 這份模板沒有 Mappings：兩個環境的版本控制相同，直接寫在儲存桶裡，不需要以 Environment 為鍵的固定值。
 
 # 條件一律以「功能」命名。條件只在這個區段由 Environment 或參數推得一次，資源與輸出只引用條件名稱，
 # 不直接比對環境名稱；日後新增環境或調整差異時，只需要改這個區段。
 Conditions:
   # --- 由 Environment 推得 ---
-  # 測試環境的 packages/ 也在 1 天後到期；正式環境的生命週期只有 jobs/ 一條規則。
-  ExpireTemporaryPackages: !Equals [!Ref Environment, test]
-  # 測試環境清除中斷的分段上傳 (儲存桶生命週期的 AbortIncompleteMultipartUpload)；正式環境沒有。
+  # jobs/ 清除中斷的分段上傳 (儲存桶生命週期 expire-jobs 的 AbortIncompleteMultipartUpload)：測試環境才有，正式環境沒有。
+  # 這是兩個環境在儲存桶生命週期上唯一的差異；packages/ 的清除則兩個環境都有，不經過這個條件。
   # photo-resources 模板也有一個同名條件，供 Python 函式的 s3:AbortMultipartUpload 權限使用，兩份模板各自推得一次。
   CleanUpIncompleteUploads: !Equals [!Ref Environment, test]
 
@@ -106,27 +100,53 @@ Resources:
                 - HEAD
               MaxAge: 300
         - !Ref AWS::NoValue
+      # 生命週期：儲存桶裡只有可以重新產生的暫存資料，所以三條規則都是「很快清掉」，兩個環境的規則相同
+      # (只有 expire-jobs 的 AbortIncompleteMultipartUpload 依條件 CleanUpIncompleteUploads 決定)。
+      # 規則由 S3 在背景非同步執行，實際刪除的時間會比到期時間晚一些，不是到期的那一刻立刻刪除。
+      # 三條規則的順序固定：expire-jobs、expire-packages、clean-up-old-versions (測試會逐條檢查)。
       LifecycleConfiguration:
         # 正式儲存桶現況為「所有儲存類別都不轉換小於 128 KB 的物件」，兩個環境照寫，避免 AWS 預設值日後改變。
         TransitionDefaultMinimumObjectSize: all_storage_classes_128K
         Rules:
+          # 規則一 expire-jobs：任務暫存檔 (jobs/ 底下) 建立 1 天後刪除。
           - Id: expire-jobs
+            # Enabled 表示規則生效。
             Status: Enabled
+            # 只套用在 jobs/ 開頭的物件。
             Prefix: jobs/
+            # 物件建立 1 天後到期 (任務暫存檔只是暫時存放，1 天後就不再需要)。
             ExpirationInDays: 1
+            # 中斷的分段上傳 (上傳到一半就沒有下文的暫存片段) 在開始 1 天後清掉；只有測試環境有，正式環境沒有這項設定。
             AbortIncompleteMultipartUpload: !If
               - CleanUpIncompleteUploads
               - DaysAfterInitiation: 1
               - !Ref AWS::NoValue
-          - !If
-            - ExpireTemporaryPackages
-            - Id: expire-packages
-              Status: Enabled
-              Prefix: packages/
-              ExpirationInDays: 1
-              AbortIncompleteMultipartUpload:
-                DaysAfterInitiation: 1
-            - !Ref AWS::NoValue
+          # 規則二 expire-packages：打包好的 ZIP (packages/ 底下) 建立 1 天後刪除，兩個環境都一樣。
+          # ZIP 隨時可以重新打包；使用者再次要求下載時，打包服務發現 ZIP 不在了就會重新打包。
+          - Id: expire-packages
+            # Enabled 表示規則生效。
+            Status: Enabled
+            # 只套用在 packages/ 開頭的物件。
+            Prefix: packages/
+            # 物件建立 1 天後到期，不讓 ZIP 在儲存桶裡一直累積 (下載連結本來就是限時的)。
+            ExpirationInDays: 1
+            # ZIP 較大時會用分段上傳；中斷的分段上傳在開始 1 天後清掉，兩個環境都有。
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          # 規則三 clean-up-old-versions：清理「舊版本」與「刪除標記」，涵蓋整個儲存桶 (所以沒有 Prefix)，兩個環境都一樣。
+          # 舊版本：曾經開過版本控制 (Enabled) 的物件，被覆寫或刪除時會把原本的內容留成舊版本，而且不會自己消失。
+          # 刪除標記：版本控制下刪除物件時，S3 只放一個「已刪除」的記號而不是真的刪掉內容；這個記號也不會自己消失。
+          # 版本控制改成 Suspended 之後，新的寫入不再留下舊版本；但開著版本控制時寫入、目前還沒被覆寫的物件，
+          # 之後被覆寫或刪除時，原本的內容仍會變成舊版本。這條規則會清掉這些舊版本、切換前就留下來的舊版本與刪除標記，
+          # 也讓日後萬一又誤開版本控制時，舊版本仍然會被清掉。
+          - Id: clean-up-old-versions
+            # Enabled 表示規則生效。
+            Status: Enabled
+            # 舊版本在「變成舊版本」1 天後永久刪除。儲存桶裡的資料本來就只留 1 天，沒有需要復原的內容。
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+            # 物件已經沒有任何版本、只剩一個刪除標記時，把這個多餘的刪除標記也清掉。
+            ExpiredObjectDeleteMarker: true
       OwnershipControls:
         Rules:
           - ObjectOwnership: BucketOwnerEnforced
@@ -135,8 +155,10 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+      # 版本控制：兩個環境都是 Suspended (暫停，不再替覆寫與刪除的物件保留舊版本)。
+      # 儲存桶裡只有暫存資料，不需要舊版本；S3 不能從「開過版本控制」回到「從沒開過」，Suspended 是唯一能停止保留舊版本的狀態。
       VersioningConfiguration:
-        Status: !FindInMap [EnvironmentSettings, !Ref Environment, BucketVersioning]
+        Status: Suspended
 
 # 其他 stack 一律以 Fn::ImportValue 取得這個值，不自己重新推導。export 一旦被匯入就不能改名或移除。
 Outputs:
