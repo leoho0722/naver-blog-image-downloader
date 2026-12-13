@@ -67,6 +67,7 @@
   - 兩個 job 都檢查，是因為只有 deploy 失敗時，「Re-run failed jobs」可能只重跑 deploy、沿用舊的 artifact。
 - **結果**：要部署網站，版號關卡（tag 是否存在、版號是否為 `main` 宣告的版號、部署內容是否等於 `main`）一定是同一次執行的判斷。「Re-run all jobs」會重跑 `version`，A 的版號或內容已被 `main` 取代時在建置前失敗或略過。
 - **只重跑 release**：`pages` 成功、只有 `release` 失敗時，「Re-run failed jobs」只重跑 release；`deploy_run_attempt` 取自 `pages` 這個呼叫 reusable workflow 的 job 的輸出，GitHub 文件沒有寫明重跑時一定拿得到。拿不到時 release-component.yml 的輸入檢查會失敗，不會建立 tag；文件因此對 Web CD 一律建議「Re-run all jobs」（會再部署一次相同的內容）。
+- **artifact 名稱帶執行次數**：「Re-run all jobs」沿用同一個 run，build 會再上傳一次 Pages artifact；名稱都是預設的 `github-pages` 時，`actions/deploy-pages` 找到兩個同名 artifact 會失敗（「Multiple artifacts named "github-pages" were unexpectedly found for this workflow run」）。所以上傳的 `name` 與部署的 `artifact_name` 都是 `github-pages-${{ github.run_attempt }}`，每次執行只用自己上傳的那一份；看守測試確認兩邊相同、帶執行次數（PR #147 的 LKAIKit 審查發現，2026-12-13 加入）。
 - **替代方案**：比照 `deploy-component.yml` 的 deploy job，在部署前重新比對版號與部署內容：不採用。deploy job 要 checkout 並執行比對腳本、`deploy-pages.yml` 要多收版號與部署內容等輸入，而同一次執行的版號關卡已經做了這些比對，只要拒絕沿用舊的結果就夠了。
 
 ### Web CD 的 job 結構：version → pages → release
@@ -237,13 +238,15 @@
 - [`packageManager` 讓本機的 pnpm 自動切換版本] → pnpm 10 看到 `packageManager` 時會切換到指定版本，需要網路。`apps/web/CLAUDE.md` 寫明；devcontainer 內實測 `pnpm install --frozen-lockfile` 通過才算完成。
 - [和 #139 修改同一條需求] → #139 要修正「Release workflows deploy only the latest content of a version」的措辭，這個 change 的 delta spec 也以 MODIFIED 改寫同一條需求（以 2026-12-13 main 的文字為底）。#139 若先合併，這個 change 封存前要以 `/spectra-ingest` 把 MODIFIED 區塊換成 #139 之後的文字再加上 Web 的內容（tasks 5.1）。
 - [主 spec 的追溯清單過時] → 封存時處理（tasks 5.2）：這個 change 沒修改的「Backend CD deploys production through CloudFormation」、「Platform CD deploys the shared infrastructure through CloudFormation」直接補上 01 的測試檔與 `release-component.yml`；以 MODIFIED 改寫的兩條在封存覆蓋 `@trace` 之後，和封存前的清單取聯集再補。對應關係依各測試檔的 `spectra-scenario` 註解。
+- [合併前由 push 觸發的 Deploy Pages run 仍可重跑] → 合併前的獨立 Deploy Pages run 沿用舊的 workflow 檔，重跑時不經過版號關卡、用舊的 concurrency group `pages`，會把舊內容部署上去，而重跑新的 Web CD 又會因 tag 已存在而略過。切換後不要重跑合併前的 Deploy Pages run；誤重跑時網站會倒退，要 bump 新的修補版重新部署。`infra/README.md` 的 Web CD 一節寫明。
+- [tag 已推送但 Release 沒有建立] → 共用的 `create-release` 先推送 tag 再建立 Release，兩步之間失敗時，重跑會因 tag 已存在而略過，不會補上 Release。這不是 Web 才有的情況，但 Web CD 的重跑做法是「Re-run all jobs」，`infra/README.md` 的 Web CD 一節分開寫「沒有 tag」與「已有 tag、缺 Release」的處理：後者先確認遠端 tag 指向已部署的 commit，再以 `gh release create <tag> --verify-tag` 補建 Release，不重新部署、不移動 tag。
 - [第一次部署前網站上可能有尚未發版的修改] → 現在網站由每次 push 部署，可能包含 `web-v1.8.1` 之後沒有 bump 的修改。這些修改已經在線上，`1.8.2` 會把它們一起納入 tag，不會讓網站倒退。
 
 ## Migration Plan
 
 1. `01-share-release-workflow` 已由 #146 合併（`af253ef`）。這個 change 的分支 `ci/align-web-delivery-pipeline` 從 #144 合併後的 main（`abdfb10`）建立。
 2. 依 tasks 先寫看守測試（確認失敗），再改 workflow、工具版本與版號，最後更新文件。
-3. 合併後觀察合併 commit 的 Web CI → Web CD，確認 `pages` 部署成功、`web-v1.8.2` 與 Release 建在合併 commit 上，而且沒有獨立的 Deploy Pages run（tasks 4.1）。
+3. 合併後觀察合併 commit 的 Web CI → Web CD，確認 `pages` 部署成功、`web-v1.8.2` 與 Release 建在合併 commit 上，而且沒有獨立的 Deploy Pages run（tasks 4.1）。合併之後不要重跑合併前由 push 觸發的 Deploy Pages run（見 Risks）。
 
 **回復方式**：revert 這個 PR 之後，`deploy-pages.yml` 恢復 push 觸發，下一次 `apps/web` 的 push 會照舊部署。`web-v1.8.2` tag 保留，它就是當時線上的版本。
 

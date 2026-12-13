@@ -606,6 +606,10 @@ workflow 層級權限是 `{}`，各 job 只宣告自己需要的權限，三個 
 
 - 暫時性的失敗（網路、GitHub Pages 暫時不可用、LKAIKit 暫時不可用）：到那次 Web CD 的 run 頁面選「**Re-run all jobs**」。`version` 會重新判斷版號關卡（tag 是否已存在、版號是否仍是 `main` 宣告的版號、部署內容是否仍等於 `main`），通過才建置、部署，再建立 tag 與 Release。`pages` 成功、只有 `release` 失敗時（網站已更新、沒有 tag）也一樣，會再部署一次相同的網站內容，再補上 tag 與 Release。
 - 不要選「Re-run failed jobs」：它不會重跑已成功的 `version`，會沿用第一次執行的判斷。例如 run A 的部署失敗之後，run B 已部署並發布了較新的版本，這時只重跑 A 失敗的 job，會把 A 的內容蓋回網站。所以 `deploy-pages.yml` 的 build 與 deploy 的第一步都會確認版號關卡是這次執行做的判斷（`version` job 傳入的 `version_run_attempt` 等於這次的 `github.run_attempt`），不是就失敗並要求改選「Re-run all jobs」，網站與 tag 都不變。只有 `release` 失敗時選「Re-run failed jobs」只會重跑 release，但 `release` 需要的 `deploy_run_attempt` 取自 `pages` 這個呼叫 job 的輸出，GitHub 不保證重跑時拿得到；拿不到時 `release-component.yml` 的輸入檢查會失敗、不建立 tag，這時改選「Re-run all jobs」。
+- `release` 失敗時，先看這個版號的 tag 有沒有建立（`git ls-remote --tags origin web-v<版號>`）：
+  - 沒有 tag：照上面選「Re-run all jobs」。
+  - 已有 tag、缺 Release：共用的 `create-release` 先推送 tag 再建立 Release，兩步之間失敗時會這樣。這時重跑會因 tag 已存在而略過，不會補上 Release。先確認遠端 tag 指向那次 Web CD 部署的 commit（run 頁面顯示的 commit），再以 `gh release create web-v<版號> --verify-tag --title "Web v<版號>" --notes-file <Release Notes 檔案>` 補建 Release（`--verify-tag` 讓 tag 不存在時直接失敗，不會另外建立 tag）；不重新部署、不移動 tag。另外三條發版線遇到同樣的情況也是這樣處理。
+- **不要重跑切換前的 Deploy Pages run**：改成這個流程之前，由 push 觸發的 Deploy Pages run 仍留在 Actions 頁面，可以重跑。它們沿用舊的 workflow 檔，不經過版號關卡，用的是舊的 concurrency group `pages`（不和 `web-cd` 互斥），重跑會把當時的舊內容部署上去；之後重跑新的 Web CD 也會因 tag 已存在而略過。誤重跑而網站倒退時，bump 新的修補版，經 PR 合併，由 Web CD 部署。
 - 重跑只適用版號還沒有 tag 的 run：tag 已存在時（例如 `release` 已成功），重跑會因 tag 已存在而略過，不會部署任何東西，所以**不能當成回復方式**。已經上線的網站要再修正（包含回復成舊內容）時，修正後 bump 版號，經 PR 合併，由 Web CD 部署。
 - 接線錯誤（例如漏傳 secret、輸入名稱打錯）：重跑沿用原本那次執行的 workflow 檔（巢狀呼叫的 `./.github/workflows/...` 也取自同一個 commit），把修正合併到 `main` 之後重跑舊的 run 仍會用錯誤的接線，要讓含修正的 commit 觸發新的 Web CD run。Web CD 由 Web CI 觸發，而 Web CI 只在 `apps/web/**` 或 `web-ci.yml` 變動時執行，所以只改 `web-cd.yml`、`deploy-pages.yml` 或 `release-component.yml` 的修正，合併後不會自動觸發 Web CD：要在同一個 PR 一併放進會觸發 Web CI 的變動（例如 bump 版號），或等下一個改到 `apps/web/**` 的 commit 合併，它的 Web CD run 才會載入修正。版號還沒有 tag 時不必再 bump，新的 run 照常通過版號關卡、部署並建立 tag；`release` 失敗而網站已更新的情況，新的 run 會以修正 commit 再部署一次相同的網站內容，tag 建在修正 commit 上。
 

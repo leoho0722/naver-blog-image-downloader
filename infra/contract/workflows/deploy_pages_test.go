@@ -268,6 +268,36 @@ func TestDeployPagesBuildReadsDeclaredSecrets(t *testing.T) {
 	}
 }
 
+// deployPagesDeployAction 是部署 GitHub Pages 的 action 名稱，比對時再接上 @ (不含版本號)。
+const deployPagesDeployAction = "actions/deploy-pages"
+
+// deployPagesArtifactName 是 Pages artifact 的名稱：帶上這次是第幾次執行，「Re-run all jobs」再上傳一次時不會和上一次的同名。
+const deployPagesArtifactName = "github-pages-${{ github.run_attempt }}"
+
+// TestDeployPagesArtifactNameIsPerAttempt 確認上傳與部署的 Pages artifact 名稱相同，而且帶執行次數。
+// 「Re-run all jobs」沿用同一個 run，build 會再上傳一次 artifact；名稱都是預設的 github-pages 時，
+// actions/deploy-pages 會找到兩個同名 artifact 而失敗 (Multiple artifacts named "github-pages" were unexpectedly found)，
+// 文件要求的重跑做法就無法部署。名稱帶上 github.run_attempt，每次執行只部署自己上傳的那一份。
+// spectra-scenario: delivery-pipelines / Refuse to deploy GitHub Pages with a version check from an earlier attempt
+func TestDeployPagesArtifactNameIsPerAttempt(t *testing.T) {
+	_, steps := deployPagesLoadSteps(t)
+
+	upload, found := findStep(steps[deployPagesBuildJob], func(step stepView) bool { return strings.HasPrefix(step.Uses, deployPagesUploadAction+"@") })
+	if !found {
+		t.Fatalf("job %s 沒有上傳 Pages artifact 的步驟 (%s)", deployPagesBuildJob, deployPagesUploadAction)
+	}
+	deploy, found := findStep(steps[deployPagesDeployJob], func(step stepView) bool { return strings.HasPrefix(step.Uses, deployPagesDeployAction+"@") })
+	if !found {
+		t.Fatalf("job %s 沒有部署 GitHub Pages 的步驟 (%s)", deployPagesDeployJob, deployPagesDeployAction)
+	}
+	if got := upload.With["name"]; got != deployPagesArtifactName {
+		t.Errorf("上傳 Pages artifact 的 name 必須是 %s (每次執行各用一個名稱)，實際是 %q：沒寫時是預設的 github-pages，Re-run all jobs 會上傳第二份同名的 artifact，部署因找到兩份而失敗", deployPagesArtifactName, got)
+	}
+	if got := deploy.With["artifact_name"]; got != deployPagesArtifactName {
+		t.Errorf("部署 GitHub Pages 的 artifact_name 必須是 %s，和上傳的 name 相同，實際是 %q", deployPagesArtifactName, got)
+	}
+}
+
 // TestDeployPagesBuildAssemblesSPAFallback 確認組 artifact 的步驟仍把 index.html 複製成 404.html。
 // GitHub Pages 對未匹配的路徑回 404.html，複製之後 React Router 才接得到直接輸入或重新整理的網址。
 // 複製必須排在建置 (pnpm build) 之後、上傳之前，而且上傳的資料夾就是 pages-artifact，404.html 才會一起上傳。

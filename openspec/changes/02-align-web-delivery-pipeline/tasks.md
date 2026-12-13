@@ -82,7 +82,9 @@
   - 實作：`deploy-pages.yml` 與 `web-cd.yml` 照上面的測試修改，兩個檔頭的重跑說明改成一律「Re-run all jobs」。
   - 驗證：先確認新測試在現行 workflow 上失敗，改完後 `infra/contract` 的 `go test -race -count=1 ./...` 通過、`actionlint` 沒有錯誤。
 - [x] 3.3 [after: 2.6, 3.1] 依 design「部署 Pages 前確認版號關卡來自同一次執行」更新文件：`infra/README.md` 的 Web CD 一節與 `apps/web/CLAUDE.md` 的重新部署說明改成 Web CD 一律選「Re-run all jobs」，並說明只重跑失敗的 job 會被拒絕的原因；`infra/README.md` 的 workflow 一覽與 `infra/contract/workflows` 那列補上這個看守。驗證：內容審閱；`git grep -n "Re-run failed jobs"` 確認 Web 相關的段落沒有建議只重跑失敗的 job。
-- [ ] 3.2 [after: 3.1, 3.3] 完整檢查：
+- [x] 2.7 [after: 2.6] 依 design「部署 Pages 前確認版號關卡來自同一次執行」的「artifact 名稱帶執行次數」，讓 Re-run all jobs 不會找到兩份同名的 Pages artifact：先在 `deploy_pages_test.go` 新增測試，確認上傳步驟的 `name` 與部署步驟的 `artifact_name` 都是 `github-pages-${{ github.run_attempt }}`（確認在現行 workflow 上失敗），再修改 `deploy-pages.yml`。驗證：`go test -race -count=1 ./workflows -run DeployPages` 通過、`actionlint` 沒有錯誤。
+- [x] 3.4 [after: 2.7, 3.3] 依 design 的 Risks「合併前由 push 觸發的 Deploy Pages run 仍可重跑」與「tag 已推送但 Release 沒有建立」更新 `infra/README.md` 的 Web CD 一節：切換後不要重跑舊的 Deploy Pages run（誤重跑要 bump 新的修補版）；重跑說明分開寫「沒有 tag」（Re-run all jobs）與「已有 tag、缺 Release」（確認遠端 tag 指向已部署的 commit，以 `gh release create <tag> --verify-tag` 補建）。驗證：內容審閱。
+- [ ] 3.2 [after: 3.1, 3.3, 3.4] 完整檢查：
   - 在 devcontainer `boring_dijkstra` 內，對 `infra/contract` 執行 `gofmt -l .`（沒有輸出）、`go vet ./...`、`go test -race -count=1 ./...`。
   - 在 devcontainer 內，對 `apps/web` 執行 `pnpm install --frozen-lockfile`、`pnpm test`、`pnpm build`。
   - 在主機執行 `actionlint`。
