@@ -550,3 +550,70 @@ tests:
   - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
 -->
+
+---
+### Requirement: Photo bucket keeps only temporary data
+
+In every environment, the photo bucket defined by the photo storage template SHALL keep versioning `Suspended`, and its lifecycle configuration SHALL contain exactly three rules in this order: `expire-jobs`, which expires objects under `jobs/` 1 day after creation; `expire-packages`, which expires objects under `packages/` 1 day after creation and aborts incomplete multipart uploads under `packages/` 1 day after initiation; and `clean-up-old-versions`, which applies to the whole bucket, permanently deletes noncurrent object versions 1 day after they become noncurrent, and removes expired object delete markers. The `expire-jobs` rule SHALL abort incomplete multipart uploads under `jobs/` 1 day after initiation in the test environment only. The template SHALL NOT define a mapping or condition that gives the two environments different versioning or different `packages/` and old-version rules.
+
+#### Scenario: Compare the bucket retention of the two environments
+
+- **WHEN** the photo storage template is evaluated with each environment's parameter file
+- **THEN** the bucket has the listed versioning status and lifecycle rules
+
+##### Example: Bucket retention per environment
+
+| Environment | Versioning | `expire-jobs` | `expire-packages` | `clean-up-old-versions` |
+| --- | --- | --- | --- | --- |
+| prod | `Suspended` | `jobs/`, expire after 1 day | `packages/`, expire after 1 day, abort incomplete uploads after 1 day | whole bucket, noncurrent versions deleted after 1 day, expired delete markers removed |
+| test | `Suspended` | `jobs/`, expire after 1 day, abort incomplete uploads after 1 day | `packages/`, expire after 1 day, abort incomplete uploads after 1 day | whole bucket, noncurrent versions deleted after 1 day, expired delete markers removed |
+
+<!-- @trace
+source: prod-photo-bucket-retention
+updated: 2026-12-13
+code:
+  - apps/backend-go/selection.go
+  - apps/backend/CLAUDE.md
+  - infra/photo-resources.yaml
+  - apps/backend/src/storage/s3.py
+  - .github/workflows/deploy-component.yml
+  - infra/platform/VERSION
+  - apps/backend-go/dispatch.go
+  - contracts/job/README.md
+  - .devcontainer/devcontainer-lock.json
+  - infra/platform/photo-storage.yaml
+  - apps/backend-go/VERSION
+  - apps/backend-go/README.md
+  - apps/backend-go/parser.go
+  - apps/backend-go/submission.go
+  - .github/workflows/backend-cd.yml
+  - apps/backend/uv.lock
+  - apps/backend-go/verify.go
+  - apps/backend-go/worker.go
+  - apps/backend/src/packager/repository.py
+  - infra/README.md
+  - apps/backend-go/article.go
+  - .github/workflows/backend-go-cd.yml
+  - apps/backend/pyproject.toml
+  - .github/workflows/platform-cd.yml
+  - apps/backend-go/http.go
+  - CLAUDE.md
+  - apps/backend-go/submit.go
+tests:
+  - infra/contract/workflows/content_check_behavior_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - apps/backend-go/article_test.go
+  - apps/backend-go/helpers_test.go
+  - infra/contract/shared/photo_resources_test.go
+  - apps/backend-go/parser_test.go
+  - infra/contract/platform/photo_storage_test.go
+  - apps/backend-go/verify_test.go
+  - apps/backend-go/submission_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - apps/backend-go/http_test.go
+  - apps/backend-go/submit_test.go
+  - apps/backend-go/selection_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
+  - apps/backend-go/dispatch_test.go
+-->

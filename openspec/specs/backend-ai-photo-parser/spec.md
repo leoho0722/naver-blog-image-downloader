@@ -888,7 +888,7 @@ tests:
 ---
 ### Requirement: Go releases deploy production through their own workflow
 
-The Go backend SHALL keep its semantic version in `apps/backend-go/VERSION`. When Backend Go CI succeeds for a push to `main` and that version has no `backend-go-v<version>` tag, the Backend Go CD workflow SHALL build the Go image in a job without deployment credentials, push it to the production Go ECR repository with a tag that contains the version and the commit, update the production AI parser stack through the production execution role by passing its parameter file and the new Go image, and create the `backend-go-v<version>` tag and Release on the deployed commit only after the stack update succeeds. When the tag already exists, the workflow SHALL skip deployment and report a notice that states whether the Go source under `apps/backend-go`, the AI parser template, or its production parameter file changed since the last Go release. Runs of the Backend Go CD workflow SHALL be serialized as whole runs. A Python release SHALL NOT redeploy the Go function, and a Go release SHALL NOT update the production photo resources or API Gateway stacks.
+The Go backend SHALL keep its semantic version in `apps/backend-go/VERSION`. When Backend Go CI succeeds for a push to `main` and that version has no `backend-go-v<version>` tag, the Backend Go CD workflow SHALL build the Go image in a job without deployment credentials, push it to the production Go ECR repository with a tag that contains the version and the commit, update the production AI parser stack through the production execution role by passing its parameter file and the new Go image, and create the `backend-go-v<version>` tag and Release on the deployed commit only after the stack update succeeds. When the tag already exists, the workflow SHALL skip deployment and report a notice that states whether the Go source under `apps/backend-go`, the AI parser template, or its production parameter file changed since the last Go release, and SHALL report a warning when the deployed content of the verified commit differs from that of the commit the release tag points to, as defined in the `delivery-pipelines` capability by the requirement "Release workflows deploy only the latest content of a version". When that version has no tag but the deployed content of the verified commit differs from that of the latest `main` while both declare the same version, the workflow SHALL fail without pushing an image or updating a stack, as defined by the same requirement. Runs of the Backend Go CD workflow SHALL be serialized as whole runs. A Python release SHALL NOT redeploy the Go function, and a Go release SHALL NOT update the production photo resources or API Gateway stacks.
 
 #### Scenario: Release a new Go version
 
@@ -899,7 +899,7 @@ The Go backend SHALL keep its semantic version in `apps/backend-go/VERSION`. Whe
 
 - **GIVEN** the Go version already has a `backend-go-v` tag
 - **WHEN** a commit that changes the AI parser template without bumping `apps/backend-go/VERSION` is pushed to `main` and passes Backend Go CI
-- **THEN** Backend Go CD reports a notice that the AI parser template changed since the last Go release, pushes no image, and updates no stack
+- **THEN** Backend Go CD reports a notice that the AI parser template changed since the last Go release and a warning that lists `infra/ai-parser.yaml` as deployed content changed since the release tag, pushes no image, and updates no stack
 
 #### Scenario: Report unreleased Go source changes
 
@@ -918,14 +918,13 @@ The Go backend SHALL keep its semantic version in `apps/backend-go/VERSION`. Whe
 - **THEN** Backend Go CD fails and no `backend-go-v` tag or Release is created
 
 <!-- @trace
-source: 04-add-platform-release-line
-updated: 2026-12-08
+source: block-stale-same-version-release
+updated: 2026-12-13
 code:
   - .github/workflows/backend-cd.yml
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-backend-component.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
   - .github/workflows/infra-ci.yml
@@ -966,7 +965,6 @@ tests:
   - infra/contract/platform/helpers_test.go
   - infra/contract/platform/public_entry_test.go
   - infra/contract/public_entry_test.go
-  - infra/contract/shared/api_gateway_test.go
   - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
   - infra/contract/shared/public_entry_test.go
@@ -974,6 +972,7 @@ tests:
   - infra/contract/workflows/backend_ci_test.go
   - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
   - infra/contract/workflows/deploy_test_test.go
   - infra/contract/workflows/helpers_test.go
   - infra/contract/workflows/image_build_rules_test.go
