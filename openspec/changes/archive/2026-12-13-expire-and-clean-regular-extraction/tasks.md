@@ -275,7 +275,7 @@
       - 部署後的執行環境是新的，沒有舊的 `core.` 檔案，所以 `removed_bytes` 沒有包含 core 檔（記下「沒有舊檔案」）；刪除舊 core 檔的行為由 4.3 的測試涵蓋。
     - 結論：驗證項目都符合。核心不再寫出 core dump（soft limit 0 在 Lambda 有效），一般任務在期限後收斂成失敗。
     - 金鑰：以 `naver-root` 暫時啟用 `naver-prod-deployer` 查詢，查完立即停用，已確認回到 `Inactive`。
-- [ ] 7.2 [after: 7.1, 8.5] 合併並由 Backend CD 把後端 2.1.6 部署到正式環境後，主對話確認部署結果，並以 `curl` 對正式 API 送出對照請求：
+- [x] 7.2 [after: 7.1, 8.5] 合併並由 Backend CD 把後端 2.1.6 部署到正式環境後，主對話確認部署結果，並以 `curl` 對正式 API 送出對照請求：
   - **部署**：`gh run list --workflow "Backend CD"` 中這次合併的 run 與部署正式環境的 job 都是 `success`；`backend-v2.1.6` release 存在，tag 指向合併 commit。
   - **網址**：只從 `apps/backend/.env` 讀 `API_GATEWAY_ID` 與 `AWS_REGION` 組出網址，輸出時不印出 API ID，也不讀取 `.env` 裡的 AWS 金鑰。
   - **對照請求**：
@@ -283,11 +283,22 @@
     - `{"action": "zip"}` 回 HTTP 400「未知的 action: zip」。
     - 送出 7.1 用過的文章並輪詢，任務變成 `completed`。
   - **驗證**：上述結果與時間記在這個任務底下。
-- [ ] 7.3 [after: 7.2] 使用者同意並暫時啟用 `naver-prod-deployer` 後，以 `aws logs filter-log-events` 篩選正式環境照片函式日誌裡的 `extraction_resources`，確認 7.2 那次擷取有 `start` 與 `end` 兩行：
+  - **結果**（2026-12-13）：
+    - PR #122 於 06:57:39Z 以 squash 合併成 b39880e。Backend CI 通過後，Backend CD run 49079375648 是 `success`：`Build image` 07:00:17Z、`Deploy to production` 07:03:57Z、`Release Notes & GitHub Release` 07:05:37Z。
+    - `backend-v2.1.6` release 於 07:05:33Z 發布，tag 指向 b39880e（`git ls-remote` 確認）。
+    - 正式 API（07:06Z）：`{"action": "download"}` 回 HTTP 400 `{"error": "缺少 blog_url 參數"}`；`{"action": "zip"}` 回 HTTP 400 `{"error": "未知的 action: zip"}`。
+    - `b_melda/224502579003`（任務 `a9250330-fedc-40be-902c-69cc63dafe66`，07:06:05Z 提交）：第 17 秒回 HTTP 200、`completed`，111 張，`elapsed_time` 13.79。
+- [x] 7.3 [after: 7.2] 使用者同意並暫時啟用 `naver-prod-deployer` 後，以 `aws logs filter-log-events` 篩選正式環境照片函式日誌裡的 `extraction_resources`，確認 7.2 那次擷取有 `start` 與 `end` 兩行：
   - **驗證**：
     - 記下兩行的 `removed_bytes`、`stopped_processes`、`tmp_used_bytes` 與 `largest_tmp_entries`。
     - 如果 `end` 那一行的 `tmp_used_bytes` 明顯高於 `start`，或 `largest_tmp_entries` 有專用目錄以外的瀏覽器檔案（包括 `core.` 開頭的檔案），另開 issue 記錄。
     - 使用者不同意時，記下「未查」，這個任務仍算完成。
+  - **結果**（2026-12-13，使用者已在這個 session 同意暫時啟用 `naver-prod-deployer`）：
+    - 篩選 `/aws/lambda/naver-blog-image-downloader` 07:04–07:09Z 的日誌，任務 `a9250330-fedc-40be-902c-69cc63dafe66` 有 `start` 與 `end` 兩行 `extraction_resources`。
+    - `start`：`removed_bytes` 0、`stopped_processes` 0、`tmp_used_bytes` 8192、`largest_tmp_entries` 空。
+    - `end`：`removed_bytes` 0、`stopped_processes` 0、`tmp_used_bytes` 8192、`largest_tmp_entries` 空。`end` 沒有高於 `start`，也沒有 `core.` 開頭的檔案，不需要另開 issue。
+    - 這次擷取 14.0 秒，最大記憶體 772 MB；同一時段沒有 `extraction_skipped`。
+    - 金鑰：查完立即停用，已確認回到 `Inactive`。
 
 ## 8. PR #122 審查修正
 
