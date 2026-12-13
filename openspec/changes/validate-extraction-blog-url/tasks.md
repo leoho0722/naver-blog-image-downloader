@@ -1,6 +1,6 @@
 ## 1. 網址檢查模組
 
-- [ ] 1.1 新增 `apps/backend/src/blog_url.py`，實作「Python opens only Naver blog URLs」的共用檢查：一個收任何值、合格時回傳去掉前後空白的字串、不合格時回傳 `None`、任何輸入都不拋錯的函式，以及不合格時的固定訊息常數（決策「網址檢查放在獨立的純函式模組 blog_url.py」）。依決策「以 urlsplit 解析前先擋控制字元與反斜線」與「只檢查主機層級，不檢查單篇文章格式」，照 design「Implementation Contract」列出的順序檢查，不看路徑、查詢參數與片段。新增 `apps/backend/tests/test_blog_url.py`，以表格測試 spec 範例「check results」的每一列，並直接呼叫函式跑 spec 範例「rejected blog URL values」與「accepted blog URL values」的每個值；驗證：在 devcontainer 的 `apps/backend` 執行 `PYTHONPATH=src uv run --no-sync python -m unittest tests.test_blog_url tests.test_architecture_boundaries` 通過（新模組只匯入標準函式庫）。
+- [x] 1.1 新增 `apps/backend/src/blog_url.py`，實作「Python opens only Naver blog URLs」的共用檢查：一個收任何值、合格時回傳去掉前後空白的字串、不合格時回傳 `None`、任何輸入都不拋錯的函式，以及不合格時的固定訊息常數（決策「網址檢查放在獨立的純函式模組 blog_url.py」）。依決策「以 urlsplit 解析前先擋控制字元與反斜線」與「只檢查主機層級，不檢查單篇文章格式」，照 design「Implementation Contract」列出的順序檢查，不看路徑、查詢參數與片段。新增 `apps/backend/tests/test_blog_url.py`，以表格測試 spec 範例「check results」的每一列，並直接呼叫函式跑 spec 範例「rejected blog URL values」與「accepted blog URL values」的每個值；驗證：在 devcontainer 的 `apps/backend` 執行 `PYTHONPATH=src uv run --no-sync python -m unittest tests.test_blog_url tests.test_architecture_boundaries` 通過（新模組只匯入標準函式庫）。
 
 ## 2. 提交入口
 
