@@ -101,7 +101,7 @@
 
 ## 4. 合併後確認
 
-- [ ] 4.1 [after: 3.2, 3.5] 合併後，以 `gh run list` 與 `gh run view` 觀察合併 commit。驗證：
+- [x] 4.1 [after: 3.2, 3.5] 合併後，以 `gh run list` 與 `gh run view` 觀察合併 commit。驗證：
   - 該 commit 的 Web CI 成功，接著 Web CD 的 `version`、`pages`、`release` 都成功。
   - `web-v1.8.2` tag 與 Release「Web v1.8.2」指向合併 commit。
   - 這次 push 沒有產生名為 Deploy Pages 的獨立 workflow run。
@@ -109,10 +109,17 @@
 
   結果記在本任務備註。
 
+  - 結果（2026-12-14 觀察，合併 commit `8fbf415`，PR #147）：
+    - Web CI run 49131402957 成功；Web CD run 49131465034（`workflow_run`）成功，job 依序為 Check Version、pages / Build Pages artifact、pages / Deploy to GitHub Pages、release / Release Notes & GitHub Release，全部 success。build 的 log 印出「版號關卡是這次（第 1 次）執行的判斷」、「commit 8fbf415… 位於 main」與「建置網站用的兩個 API 設定都有值」。
+    - `web-v1.8.2` tag 指向 `8fbf415`；Release「Web v1.8.2」已發布（非草稿、非預先發布）。
+    - `gh run list --workflow deploy-pages.yml --commit 8fbf415` 是 0 筆，沒有獨立的 Deploy Pages run（最新一個獨立 run 仍是 2026-12-08 的 push）。
+    - GitHub Pages 環境最新的部署是 `8fbf415`。以 Claude in Chrome 開 https://leoho0722.github.io/naver-blog-image-downloader/：首頁正常載入（標題與 h1 都是「Naver Blog 圖片下載器」），console 沒有錯誤；不存在的路徑回 404 且內容是 SPA 的 index（含 `id="root"`），SPA fallback 正常。
+
 ## 5. 封存前
 
-- [ ] 5.1 [after: 4.1] 封存前比對這個 change 的 delta spec 中兩個 MODIFIED 區塊和當時 main 的 `openspec/specs/delivery-pipelines/spec.md`。主 spec 的同名需求在這個 change 建立之後被其他 change（例如 #139 的措辭對齊）改過時，以 `/spectra-ingest` 把 MODIFIED 區塊換成最新的文字，再加回 Web 的內容。驗證：`spectra validate 02-align-web-delivery-pipeline` 通過，`spectra archive 02-align-web-delivery-pipeline --preview --json` 沒有 conflict。
-- [ ] 5.2 [after: 5.1] 封存時更新主 spec `openspec/specs/delivery-pipelines/spec.md` 的 `@trace`，讓它跟上 #146 的測試搬移（對應關係依各測試檔的 `spectra-scenario` 註解）：
+- [x] 5.1 [after: 4.1] 封存前比對這個 change 的 delta spec 中兩個 MODIFIED 區塊和當時 main 的 `openspec/specs/delivery-pipelines/spec.md`。主 spec 的同名需求在這個 change 建立之後被其他 change（例如 #139 的措辭對齊）改過時，以 `/spectra-ingest` 把 MODIFIED 區塊換成最新的文字，再加回 Web 的內容。驗證：`spectra validate 02-align-web-delivery-pipeline` 通過，`spectra archive 02-align-web-delivery-pipeline --preview --json` 沒有 conflict。
+  - 結果（2026-12-14）：主 spec 最後一次修改是 #138（`7d7694c`，封存 block-stale-same-version-release），之後沒有其他 change 改過它（#139 沒有動到主 spec）。兩個 MODIFIED 區塊和 main 的同名需求比對後，差異只有 Web 的新增內容（敘述加上 Web CD、新增 Web 的範例、THEN 補上 GitHub Pages），基準文字就是 #138 之後的版本，不需要 ingest。`spectra validate` 通過；`spectra archive --preview --json` 的 blockers 是空的、沒有 conflict。
+- [x] 5.2 [after: 5.1] 封存時更新主 spec `openspec/specs/delivery-pipelines/spec.md` 的 `@trace`，讓它跟上 #146 的測試搬移（對應關係依各測試檔的 `spectra-scenario` 註解）：
   - 這個 change 沒修改的兩條需求，封存不會動它們的 `@trace`，直接補上：
     - 「Backend CD deploys production through CloudFormation」：`tests` 加 `infra/contract/workflows/deploy_component_test.go`、`infra/contract/workflows/release_component_test.go`，`code` 加 `.github/workflows/release-component.yml`。
     - 「Platform CD deploys the shared infrastructure through CloudFormation」：`tests` 加 `infra/contract/workflows/deploy_component_test.go`、`infra/contract/workflows/release_lines_test.go`，`code` 加 `.github/workflows/release-component.yml`。
@@ -121,3 +128,5 @@
     - 「Release workflows deploy only the latest content of a version」：`tests` 加 `infra/contract/workflows/release_component_test.go`，`code` 加 `.github/workflows/release-component.yml`。
 
   驗證：以 `grep` 確認四條需求的 `@trace` 都列出上面的新檔，而且封存前 main 的每一個項目都還在；`spectra validate --specs` 通過。
+
+  - 結果（2026-12-14）：封存後依上面的對應關係更新主 spec 的 `@trace`。未修改的兩條直接補上；MODIFIED 的兩條先和封存前 main 的清單取聯集，再補上新檔。比對結果：四條需求都列出上面的新檔，封存前 main 的每一項都還在（遺失 0 項）。`source` 與 `updated`：MODIFIED 的兩條是這次封存產生的 `02-align-web-delivery-pipeline`／2026-12-14，未修改的兩條維持 `block-stale-same-version-release`／2026-12-13。`spectra validate --specs` 全部通過。
