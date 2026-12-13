@@ -699,7 +699,12 @@ func TestReleaseComponentValidateInputsRejectsInvalidInputs(t *testing.T) {
 
 	for _, c := range releaseComponentInvalidCases {
 		t.Run(c.name, func(t *testing.T) {
-			env := releaseValidateEnv(t, step, map[string]string{c.input: c.value})
+			overrides := map[string]string{c.input: c.value}
+			if c.input == "version" {
+				// 版號的案例讓 tag 跟著等於「前綴加這個版號」，tag 一致性的檢查就會成立，確認擋下它的是版號格式的檢查本身
+				overrides["tag"] = releaseComponentValidInputs["tag_prefix"] + c.value
+			}
+			env := releaseValidateEnv(t, step, overrides)
 			result := runValidateInputs(t, tools.bash, step.Run, env)
 			if result.ExitCode == 0 {
 				t.Fatalf("輸入 %s 不合格 (%s)，步驟必須失敗 (結束碼不是 0)，實際：%s", c.input, c.name, redactDigits(result.String()))

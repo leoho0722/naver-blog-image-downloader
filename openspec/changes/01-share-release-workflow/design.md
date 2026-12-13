@@ -147,7 +147,7 @@
   - actionlint 檢查本地 reusable workflow 呼叫的輸入與 secret 名稱。
   - 合約測試逐一比對 `with` 與 `secrets`。
   - Validate release inputs 在動到 tag 前失敗。
-  若真的失敗，正式環境已是新版、只少 tag，排除原因後以 `Re-run failed jobs` 重跑 release 即可（和現在 release 失敗的復原方式相同）。`02-align-web-delivery-pipeline` 會 bump Web 版號，屆時 Web CD 會直接呼叫 `release-component.yml`，是第一次實際執行。
+  若真的失敗，正式環境已是新版、只少 tag。暫時性的原因排除後以 `Re-run failed jobs` 重跑 release 即可（和現在 release 失敗的復原方式相同）；若是接線錯誤，重跑會沿用原本那次執行的 workflow 檔、不會載入修正，要讓含修正的 commit 觸發新的 run，或依 `infra/README.md` 的手動補發步驟補建 tag 與 Release（PR #146 的 LKAIKit 審查指出）。`02-align-web-delivery-pipeline` 會 bump Web 版號，屆時 Web CD 會直接呼叫 `release-component.yml`，是第一次實際執行。
 - [GitHub Actions 畫面上的 job 名稱多一層] → 只影響閱讀，`infra/README.md` 說明新的名稱。CD 不是合併 PR 的必要檢查。
 - [搬移大量測試時漏搬或重複] → 以 `go test -list` 的名稱清單比對，搬移與改寫拆在不同任務。
 - [和 #81、#132–#134 改到同一批檔案] → proposal 已建議它們排在這個 change 之後。
