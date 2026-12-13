@@ -44,7 +44,7 @@
 - `NoncurrentVersionExpiration.NoncurrentDays: 1`：物件變成舊版本 1 天後永久刪除。
 - `ExpiredObjectDeleteMarker: true`：物件只剩刪除標記（沒有任何版本）時，把刪除標記也清掉。
 
-規則放在 `expire-jobs`、`expire-packages` 之後。改成 `Suspended` 之後不再產生新的舊版本，這條規則主要用來清掉 `Enabled` 期間留下的舊版本與刪除標記；保留它也讓日後若誤開版本控制時仍會清理。
+規則放在 `expire-jobs`、`expire-packages` 之後。改成 `Suspended` 之後，新的寫入都使用 `null` 版本 ID，但 `Enabled` 期間寫入、目前仍是目前版本的物件會保留原本的非 `null` 版本 ID：之後覆寫或刪除這些 key 時，原本的版本才會變成舊版本，從那時起 1 天後刪除。所以這條規則清理的範圍是：切換前已經是舊版本的資料、切換後才變成舊版本的這類資料，以及刪除標記；保留它也讓日後若誤開版本控制時仍會清理。（依 PR #126 的 LKAIKit 審查更正）
 
 考慮過的做法：舊版本保留 7 或 30 天當作誤刪的復原窗口。不採用：bucket 裡只有 1 天就到期的暫存資料，目前的舊版本都來自任務文件的覆寫，沒有需要復原的內容。
 
