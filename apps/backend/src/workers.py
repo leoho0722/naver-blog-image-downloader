@@ -1,22 +1,25 @@
 """背景 worker 的登記、分派、非同步自呼叫與同步呼叫
 
 - 登記：每種 worker（例如 photos、package）以 @worker 裝飾它的處理函式，記進註冊表
-- 分派：Lambda 收到非同步呼叫的事件後，dispatch 依 _worker_type 找到對應函式來執行，
-  而且只執行這個入口自己負責的類型，其他類型一律忽略並印出 worker_event_ignored 紀錄
+- 分派：Lambda 收到非同步呼叫的事件後，dispatch 依 _worker_type 找到對應函式，
+  並把事件與 Lambda context 一起交給它執行，而且只執行這個入口自己負責的類型，
+  其他類型一律忽略並印出 worker_event_ignored 紀錄
 - 自呼叫：invoke_async 讓 Lambda 以非同步方式呼叫自己，把 worker 排進背景執行
 - 同步呼叫：invoke_sync 以同步方式呼叫另一支 Lambda 函式，等它回傳 JSON 物件
 """
 
 import json
 from collections.abc import Callable, Set
+from typing import Any
 
 import boto3
 from botocore.config import Config
 
 import helper
 
-# 註冊表：worker 類型（例如 "photos"）對應到處理它的函式，由 @worker 寫入、由 dispatch 讀取
-_registry: dict[str, Callable[[dict], None]] = {}
+# 註冊表：worker 類型（例如 "photos"）對應到處理它的函式，由 @worker 寫入、由 dispatch 讀取；
+# 處理函式接收兩個參數：事件 dict 與 Lambda context
+_registry: dict[str, Callable[[dict, Any], None]] = {}
 
 # 忽略事件時，要從事件裡抄進 worker_event_ignored 紀錄的識別碼欄位；
 # 只抄這兩個，不記錄整個事件（事件可能帶 blog_url 等其他內容，紀錄只留識別碼）
@@ -48,10 +51,11 @@ class ServiceInvocationError(Exception):
     """
 
 
-def worker(worker_type: str) -> Callable[[Callable[[dict], None]], Callable[[dict], None]]:
+def worker(worker_type: str) -> Callable[[Callable[[dict, Any], None]], Callable[[dict, Any], None]]:
     """裝飾器工廠：把函式登記為指定類型的背景 worker
 
     被裝飾的函式不會被包裝，登記後原樣回傳，所以仍然可以直接呼叫。
+    被 dispatch 執行時，函式會收到兩個參數：事件 dict 與 Lambda context。
     同一個類型只能登記一次，重複登記會拋出 ValueError，避免兩個 worker 悄悄互相覆蓋。
 
     Args:
@@ -61,11 +65,11 @@ def worker(worker_type: str) -> Callable[[Callable[[dict], None]], Callable[[dic
         裝飾器：接收 worker 函式，登記後回傳原函式
     """
 
-    def decorator(handler: Callable[[dict], None]) -> Callable[[dict], None]:
+    def decorator(handler: Callable[[dict, Any], None]) -> Callable[[dict, Any], None]:
         """把 handler 登記到註冊表，回傳原函式
 
         Args:
-            handler (Callable[[dict], None]): 處理該類型事件的函式，接收事件 dict
+            handler (Callable[[dict, Any], None]): 處理該類型事件的函式，接收事件 dict 與 Lambda context
 
         Returns:
             原樣回傳的 handler
@@ -109,7 +113,7 @@ def _log_ignored_event(event: dict, reason: str, worker_type: str | None, worker
     helper.log_event(entry)
 
 
-def dispatch(event: dict, worker_types: Set[str]) -> None:
+def dispatch(event: dict, worker_types: Set[str], context: Any) -> None:
     """依事件裡的 _worker_type 找到對應的 worker 函式並執行，但只執行這個入口負責的類型
 
     事件沒有帶 _worker_type 時，預設當成 photos（擷取 worker）處理；
@@ -119,7 +123,8 @@ def dispatch(event: dict, worker_types: Set[str]) -> None:
     - invalid_type：事件有帶 _worker_type，但它不是字串（紀錄裡的 worker_type 是 null）
     - not_accepted：類型是字串，但不在 worker_types 裡
     - not_registered：類型在 worker_types 裡，但沒有任何已載入的 worker 模組登記它
-    執行 worker 時不印這行紀錄；worker_types 誤傳成字串是呼叫端寫錯，拋出 TypeError，也不印。
+    執行 worker 時不印這行紀錄，改以 handler(event, context) 呼叫，把 Lambda context 原樣交給 worker；
+    worker_types 誤傳成字串是呼叫端寫錯，拋出 TypeError，也不印。
 
     註冊表是同一個行程共用的，只靠「有沒有匯入某個 worker 模組」決定會不會執行，
     可能讓不該執行的入口跑到別人的 worker；所以由每個入口明列自己負責的類型。
@@ -129,6 +134,8 @@ def dispatch(event: dict, worker_types: Set[str]) -> None:
         worker_types (Set[str]): 這個入口負責的 worker 類型集合，例如照片函式是 {"photos"}、打包服務函式是 {"package"}。
             必填、沒有預設值，每個入口都得明確列出；空集合代表什麼都不執行。
             不能傳字串（"photos" 會被當成逐字元比對），傳了會拋出 TypeError
+        context: Lambda context，原樣交給 worker 函式，
+            擷取 worker 用它的 get_remaining_time_in_millis() 算出完成期限
 
     Raises:
         TypeError: worker_types 是字串而不是類型集合
@@ -148,7 +155,7 @@ def dispatch(event: dict, worker_types: Set[str]) -> None:
     if handler is None:
         _log_ignored_event(event, "not_registered", worker_type, worker_types)
         return
-    handler(event)
+    handler(event, context)
 
 
 def invoke_async(context, worker_type: str, payload: dict) -> None:

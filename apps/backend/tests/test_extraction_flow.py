@@ -253,9 +253,13 @@ class ExtractionFlowTest(unittest.TestCase):
                     "blog_url": BLOG_URL,
                     "result": None,
                     "created_at": SUBMIT_TIME,
+                    # 一般任務的期限是提交時間再加 300 秒
+                    "expires_at": SUBMIT_TIME + 300,
                 }
                 self.assertEqual(backend.s3.keys(), [document_key])
                 self.assertEqual(backend.s3.read_json(document_key), expected_document)
+                stored_document = backend.s3.read_json(document_key)
+                self.assertEqual(stored_document["expires_at"], stored_document["created_at"] + 300)
                 self.assertEqual(backend.s3.written_keys(), [document_key])
                 document_writes = backend.s3.calls_to("put_object", document_key)
                 self.assertEqual(len(document_writes), 1)
@@ -338,6 +342,8 @@ class ExtractionFlowTest(unittest.TestCase):
                     "blog_url": BLOG_URL,
                     "result": case.result,
                     "created_at": SUBMIT_TIME,
+                    # 提交時會寫入 expires_at（建立時間加 300 秒），worker 更新結果時要保留它
+                    "expires_at": SUBMIT_TIME + 300,
                     "updated_at": WORKER_TIME,
                 }
                 self.assertEqual(backend.s3.read_json(document_key), expected_document)
@@ -381,11 +387,10 @@ class ExtractionFlowTest(unittest.TestCase):
                 self.assertEqual(log_writes[0].params["ContentType"], "application/json")
                 self.assert_single_bucket(backend)
 
-    # spectra-scenario: backend-photo-extraction / Skip the update for a job that no longer exists
-    def test_skip_update_for_job_that_no_longer_exists(self):
-        """任務文件已經不存在時，worker 不會重新建立它，但仍然保存自己的執行 log"""
+    # spectra-scenario: backend-photo-extraction / Skip a job that no longer exists
+    def test_skip_job_that_no_longer_exists(self):
+        """任務文件已經不存在時，worker 不擷取、不重新建立它，但仍然保存自己的執行 log"""
         backend = install_backend_fakes(self)
-        backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS[:1], elapsed_time=RAW_ELAPSED_TIME)
         self.assertEqual(backend.s3.keys(), [])
         event = {
             "_async_worker": True,
@@ -396,7 +401,8 @@ class ExtractionFlowTest(unittest.TestCase):
 
         backend.handle_event(event)
 
-        self.assertEqual(backend.extraction.calls, [BLOG_URL])
+        # 任務不存在時 worker 不擷取，省掉一次瀏覽器啟動
+        self.assertEqual(backend.extraction.calls, [])
         self.assertNotIn(results_key(GONE_JOB_ID), backend.s3.keys())
         self.assertIn(logs_key(GONE_JOB_ID), backend.s3.keys())
         self.assertEqual(backend.s3.written_keys(), [logs_key(GONE_JOB_ID)])

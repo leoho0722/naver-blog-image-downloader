@@ -61,6 +61,8 @@ class DispatchTests(unittest.TestCase):
         """把註冊表換成只有兩個假 worker（photos、package），並清空 log list；測試結束自動還原，不污染其他測試"""
         self.photos_handler = mock.Mock(name="photos 處理函式")
         self.package_handler = mock.Mock(name="package 處理函式")
+        # 假的 Lambda context：dispatch 應該把它原樣交給 worker，測試用 assert_called_once_with 確認交到的是同一個物件
+        self.context = mock.Mock(name="Lambda context")
         registry = {"photos": self.photos_handler, "package": self.package_handler}
         self.enterContext(mock.patch.dict(workers._registry, registry, clear=True))
         helper.clear_logs()
@@ -95,7 +97,7 @@ class DispatchTests(unittest.TestCase):
         stream = io.TextIOWrapper(buffer, encoding="utf-8")
         with mock.patch.dict(os.environ), contextlib.redirect_stdout(stream):
             os.environ.pop("DEBUG_MODE", None)
-            result = workers.dispatch(event, worker_types)
+            result = workers.dispatch(event, worker_types, self.context)
         stream.flush()
         # 要在 stream 還在時才讀出 buffer：TextIOWrapper 被回收時會連帶關掉底層的 BytesIO
         return result, buffer.getvalue().decode("utf-8")
@@ -109,7 +111,7 @@ class DispatchTests(unittest.TestCase):
         回傳印出的那一行原始文字，需要比對欄位順序與格式的測試可以再用。
         """
         with self.captured_stdout(debug_mode) as output:
-            result = workers.dispatch(event, worker_types)
+            result = workers.dispatch(event, worker_types, self.context)
 
         self.assertIsNone(result)
         self.assert_no_handler_called()
@@ -122,9 +124,9 @@ class DispatchTests(unittest.TestCase):
         """事件類型在入口負責的集合裡時，只執行該類型的 worker，並把整個事件交給它；執行 worker 時不印忽略紀錄"""
         event = {"_async_worker": True, "_worker_type": "package", "job_id": "job-1"}
         with self.captured_stdout() as output:
-            result = workers.dispatch(event, frozenset({"photos", "package"}))
+            result = workers.dispatch(event, frozenset({"photos", "package"}), self.context)
         self.assertIsNone(result)
-        self.package_handler.assert_called_once_with(event)
+        self.package_handler.assert_called_once_with(event, self.context)
         self.photos_handler.assert_not_called()
         self.assertEqual(output.getvalue(), "")
 
@@ -146,8 +148,8 @@ class DispatchTests(unittest.TestCase):
         """事件沒帶 _worker_type 時照舊當成 photos：photos 在集合裡就執行擷取 worker，打包 worker 不執行，不印忽略紀錄"""
         event = {"_async_worker": True, "job_id": "job-1", "blog_url": "https://blog.naver.com/example"}
         with self.captured_stdout() as output:
-            workers.dispatch(event, frozenset({"photos", "package"}))
-        self.photos_handler.assert_called_once_with(event)
+            workers.dispatch(event, frozenset({"photos", "package"}), self.context)
+        self.photos_handler.assert_called_once_with(event, self.context)
         self.package_handler.assert_not_called()
         self.assertEqual(output.getvalue(), "")
 
@@ -243,14 +245,20 @@ class DispatchTests(unittest.TestCase):
         event = {"_async_worker": True, "_worker_type": "photos"}
         with self.captured_stdout() as output:
             with self.assertRaises(TypeError):
-                workers.dispatch(event, "photos")
+                workers.dispatch(event, "photos", self.context)
         self.assert_no_handler_called()
         self.assertEqual(output.getvalue(), "")
 
     def test_worker_types_is_required(self):
         """worker_types 沒有預設值：漏傳會立刻失敗，每個入口都得明確列出自己負責的類型"""
         with self.assertRaises(TypeError):
-            workers.dispatch({"_async_worker": True})
+            workers.dispatch({"_async_worker": True}, self.context)
+        self.assert_no_handler_called()
+
+    def test_context_is_required(self):
+        """context 沒有預設值：漏傳會立刻失敗，入口一定要把自己收到的 Lambda context 交給 dispatch"""
+        with self.assertRaises(TypeError):
+            workers.dispatch({"_async_worker": True}, frozenset({"photos"}))
         self.assert_no_handler_called()
 
     # spectra-scenario: backend-image-packaging / Log an ignored event whose identifier UTF-8 cannot encode

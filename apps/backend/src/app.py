@@ -174,7 +174,7 @@ def lambda_handler(event, context):
     1. 清空 log list：每次呼叫一開始先 `helper.clear_logs()`，所有事件都會經過，
        包括 worker 事件、CORS preflight、找不到路由、請求內容格式錯誤
     2. 非同步 worker 模式（_async_worker 標記）：交給 workers.dispatch 依 _worker_type 分派，
-       只執行 WORKER_TYPES 裡的類型（目前只有 photos），沒帶時當成 photos；
+       並傳入這次呼叫的 context；只執行 WORKER_TYPES 裡的類型（目前只有 photos），沒帶時當成 photos；
        不在 WORKER_TYPES 裡或不認得的類型（包括 package，它由打包服務函式執行）
        忽略並印出 worker_event_ignored 紀錄
     3. CORS preflight（OPTIONS）：直接回傳 preflight 回應
@@ -196,7 +196,7 @@ def lambda_handler(event, context):
     # 2. 非同步 worker 模式（被自己 async invoke）：交給 workers.dispatch，只執行這個入口負責的類型（photos）；
     #    其他類型的事件忽略並印出 worker_event_ignored 紀錄，不寫 S3、不呼叫函式、不拋錯
     if isinstance(event, dict) and "_async_worker" in event:
-        workers.dispatch(event, WORKER_TYPES)
+        workers.dispatch(event, WORKER_TYPES, context)
         return
 
     # 3. Path-based routing（API Gateway v2）

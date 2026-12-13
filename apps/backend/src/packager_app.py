@@ -23,13 +23,14 @@ def lambda_handler(event, context):
     處理順序：
     1. 清空 log list：每次呼叫一開始先 `helper.clear_logs()`，所有事件都會經過
     2. 事件是 dict 而且含 _async_worker 標記（不管值是什麼）：交給 workers.dispatch，
-       只執行 WORKER_TYPES 裡的類型，其他類型一律忽略並印出 worker_event_ignored 紀錄，回傳 None
+       並傳入這次呼叫的 context；只執行 WORKER_TYPES 裡的類型，
+       其他類型一律忽略並印出 worker_event_ignored 紀錄，回傳 None
     3. 其他事件：交給 packager.api.handle_request，回傳 request_package 或 get_package 的結果，
        無法辨識的請求會回 bad_request
 
     Args:
         event: Lambda event，可能是背景 worker 事件，或原函式以同步呼叫送來的內部請求
-        context: Lambda context，request_package 用它的 invoked_function_arn 派送打包 worker
+        context: Lambda context，request_package 用它的 invoked_function_arn 派送打包 worker，也原樣交給 worker
 
     Returns:
         背景 worker 事件回傳 None；內部請求回傳能序列化成 JSON 的 dict
@@ -41,7 +42,7 @@ def lambda_handler(event, context):
     helper.clear_logs()
 
     if isinstance(event, dict) and "_async_worker" in event:
-        workers.dispatch(event, WORKER_TYPES)
+        workers.dispatch(event, WORKER_TYPES, context)
         return None
 
     return api.handle_request(event, context)

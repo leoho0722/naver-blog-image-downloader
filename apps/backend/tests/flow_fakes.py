@@ -539,6 +539,7 @@ class FakeExtraction:
 
     擷取結果要用後端自己的資料類別建立（它負責把耗時四捨五入），
     所以建立結果的函式由 flow_wiring.py 傳入，這個檔案不必匯入後端。
+    測試也可以設定 before_call，在擷取開始的當下觀察外部狀態（例如瀏覽器暫存檔是否已經清掉）。
     """
 
     def __init__(self, make_result: Callable[..., Any]):
@@ -550,6 +551,10 @@ class FakeExtraction:
         self.calls: list[str] = []
         # 沒有安排結果卻被要求擷取的網址
         self.unexpected_urls: list[str] = []
+        # 每次被要求擷取、記下網址之後立刻呼叫的函式，參數是部落格網址；沒有設定時為 None。
+        # 測試用它記下「擷取開始當下」看到的外部狀態；後端的擷取 worker 會吞掉例外，
+        # 所以函式裡不要拋出斷言錯誤，只記錄觀察到的值，等 worker 結束後再斷言
+        self.before_call: Callable[[str], None] | None = None
 
     def returns(
         self,
@@ -572,8 +577,10 @@ class FakeExtraction:
         self._outcomes[blog_url] = error
 
     def __call__(self, blog_url: str):
-        """模擬擷取函式：回傳安排好的結果，或拋出安排好的例外"""
+        """模擬擷取函式：回傳安排好的結果，或拋出安排好的例外；設定了 before_call 時，記下網址後先呼叫它"""
         self.calls.append(blog_url)
+        if self.before_call is not None:
+            self.before_call(blog_url)
         if blog_url not in self._outcomes:
             self.unexpected_urls.append(blog_url)
             raise AssertionError(f"測試沒有安排 {blog_url} 的擷取結果")
@@ -675,14 +682,23 @@ def api_request(body: dict[str, Any], *, path: str = "/api/photos", method: str 
     }
 
 
-def lambda_context(arn: str = INVOKED_FUNCTION_ARN, function_name: str = "photos") -> SimpleNamespace:
-    """建立帶 function_name 與 invoked_function_arn 的 Lambda context 替身
+def lambda_context(
+    arn: str = INVOKED_FUNCTION_ARN, function_name: str = "photos", remaining_time_ms: int = 120_000
+) -> SimpleNamespace:
+    """建立 Lambda context 替身，帶 function_name、invoked_function_arn 與 get_remaining_time_in_millis()
+
+    get_remaining_time_in_millis() 不帶參數，回傳 remaining_time_ms，與真正 Lambda context 的用法相同。
 
     Args:
         arn: 後端派送背景 worker 時呼叫的函式 ARN，預設是原函式的 ARN
         function_name: 這支函式的名稱，預設是原函式的名稱 photos
+        remaining_time_ms: get_remaining_time_in_millis() 回傳的剩餘毫秒數，預設 120 秒，與照片函式的逾時相同
     """
-    return SimpleNamespace(function_name=function_name, invoked_function_arn=arn)
+    return SimpleNamespace(
+        function_name=function_name,
+        invoked_function_arn=arn,
+        get_remaining_time_in_millis=lambda: remaining_time_ms,
+    )
 
 
 def response_body(response: dict[str, Any]) -> Any:
