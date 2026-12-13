@@ -4,7 +4,7 @@
 
 ## 2. 提交入口
 
-- [ ] 2.1 [after: 1.1] `apps/backend/src/routes/photos.py` 的 `_handle_submit` 改成符合修改後的「Python accepts regular extraction jobs asynchronously」：`blog_url` 缺少、`null` 或 `""` 照舊回「缺少 blog_url 參數」；其他不合格的值回 HTTP 400 與固定訊息，不建立任務、不派送 worker（決策「缺少與不合格分成兩種訊息」）；合格時以去掉前後空白的值建立任務並派送（決策「存入與派送去掉前後空白的網址」）。在 `apps/backend/tests/test_extraction_flow.py` 經由 `app.lambda_handler`（`backend.request`）新增 spec 情境「Reject a submission whose blog URL is not a Naver blog URL」與「Accept the spellings of a Naver blog URL」的表格測試，斷言狀態碼、回應本文、`backend.s3.written_keys()`、`backend.lambda_client.invocations`，以及合格時任務文件與 worker 事件的 `blog_url`；驗證：在 devcontainer 執行 `tests.test_extraction_flow`、`tests.test_malformed_request_body`、`tests.test_routes` 通過。
+- [x] 2.1 [after: 1.1] `apps/backend/src/routes/photos.py` 的 `_handle_submit` 改成符合修改後的「Python accepts regular extraction jobs asynchronously」：`blog_url` 缺少、`null` 或 `""` 照舊回「缺少 blog_url 參數」；其他不合格的值回 HTTP 400 與固定訊息，不建立任務、不派送 worker（決策「缺少與不合格分成兩種訊息」）；合格時以去掉前後空白的值建立任務並派送（決策「存入與派送去掉前後空白的網址」）。在 `apps/backend/tests/test_extraction_flow.py` 經由 `app.lambda_handler`（`backend.request`）新增 spec 情境「Reject a submission whose blog URL is not a Naver blog URL」與「Accept the spellings of a Naver blog URL」的表格測試，斷言狀態碼、回應本文、`backend.s3.written_keys()`、`backend.lambda_client.invocations`，以及合格時任務文件與 worker 事件的 `blog_url`；驗證：在 devcontainer 執行 `tests.test_extraction_flow`、`tests.test_malformed_request_body`、`tests.test_routes` 通過。
 
 ## 3. 擷取 worker
 
