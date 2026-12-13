@@ -13,7 +13,7 @@
   - 三個 CI 的模板檢查 job 都使用這個 action。
   - 整個 `.github/workflows/` 沒有任何步驟直接以 pip 安裝 cfn-lint。
 - Infra CI 比照 Backend Go CI 改成兩段式：
-  - 新增唯讀的 `format` job（Format Check）。它檢查 `infra/contract` 的 `gofmt`；問題留給修正 job 處理，只有「這次不會自動修正」時（不是 PR，或 PR 來自 fork）才失敗。
+  - 新增唯讀的 `format` job（Infra Format Check）。它檢查 `infra/contract` 的 `gofmt`；問題留給修正 job 處理，只有「這次不會自動修正」時（不是 PR，或 PR 來自 fork）才失敗。
   - 新增 `format-autofix` job，只在同 repo 的 PR、而且格式不符時執行。它以 GitHub App 的安裝 token 執行 `gofmt -w`，再確認沒有剩下的問題，才 commit 並推回 PR 分支。
   - `Infra Contract Tests` job 拿掉 gofmt 檢查，保留 `go vet` 與測試。
 - 修正 job 共用的 concurrency group（`autofix-pr-<PR 編號>`）變成四個 workflow 共用。Backend CI、Backend Go CI、Web CI 的註解從「三個」改成「四個」，Platform CI「自動修正排在第二批」的註解也一起更新。
@@ -35,6 +35,7 @@
 - Affected code:
   - New:
     - .github/actions/setup-cfn-lint/action.yml
+    - infra/contract/workflows/cfn_lint_rules_test.go
   - Modified:
     - .github/workflows/backend-ci.yml
     - .github/workflows/infra-ci.yml
@@ -44,6 +45,11 @@
     - infra/contract/workflows/infra_ci_test.go
     - infra/contract/workflows/backend_ci_test.go
     - infra/contract/workflows/platform_ci_test.go
+    - infra/contract/workflows/action_pinning_rules_test.go
+    - infra/contract/workflows/app_token_rules_test.go
+    - infra/contract/workflows/autofix_rules_test.go
+    - infra/contract/workflows/permission_rules_test.go
+    - infra/contract/workflows/working_directory_rules_test.go
     - infra/README.md
     - README.md
   - Removed: (none)

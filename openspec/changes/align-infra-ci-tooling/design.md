@@ -55,7 +55,7 @@
 
 ### Infra CI 改成檢查 job 與 PR 專用的修正 job
 
-- **新增 `format` job（Format Check）**：
+- **新增 `format` job（Infra Format Check）**：
   - `permissions: contents: read`、`timeout-minutes: 10`。
   - checkout `github.event.pull_request.head.sha || github.sha`，`persist-credentials: false`。
   - `actions/setup-go@v6` 以 `infra/contract/go.mod` 決定版本，`cache: false`。

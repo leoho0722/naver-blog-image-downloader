@@ -119,8 +119,8 @@ func TestWebCIFormatAutofixUsesBuildAndTestOutput(t *testing.T) {
 
 // TestWebCIAutofixQueue 確認 format-autofix 的 job 層級 concurrency：group 是 autofix-pr-${{ github.event.pull_request.number }}，
 // 和 Backend CI 的 lint-autofix、Backend Go CI 的 format-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
-// 三個修正 job 分屬三個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
-// 排隊時不取消執行中的修正 job，避免三個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回。
+// 四個修正 job 分屬四個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
+// 排隊時不取消執行中的修正 job，避免四個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回。
 func TestWebCIAutofixQueue(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCIFile)
 	requireAutofixQueue(t, workflow, webCIFormatAutofixJob)

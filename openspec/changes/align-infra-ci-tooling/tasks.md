@@ -55,3 +55,4 @@
   > - `9755a0e` 的 Infra CI（run 49117280827）：`Format Check` 成功；`Auto-fix gofmt (PR only)` 成功，由 `naverblog-image-downloader-autofix[bot]` 推回 `09ce48e style(infra): 自動修正程式碼格式 (gofmt)`。其餘 job 都成功。
   > - `09ce48e` 觸發的 Infra CI（run 49117332507）：`Format Check`、`Infra Contract Tests`、`CloudFormation Lint`、`Workflow Lint` 都成功，`Auto-fix gofmt (PR only)` 因為沒有格式問題而略過。
   > - `git diff fb1a5dc 09ce48e` 沒有輸出，自動修正把檔案改回原樣。
+  > - 實測之後，依 `/spectra-review` 的建議把 Infra CI 的兩個 job 顯示名稱改成 `Infra Format Check` 與 `Auto-fix infra gofmt (PR only)`（原本和 Backend Go CI 同名，設必要檢查時會分不出來）；上面的紀錄保留實測當時的名稱。

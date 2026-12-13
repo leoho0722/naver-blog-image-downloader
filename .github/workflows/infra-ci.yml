@@ -80,7 +80,7 @@ jobs:
         run: actionlint
 
   format:
-    name: Format Check
+    name: Infra Format Check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # 只檢查，不需要寫入權限；推回修正是 format-autofix job 的事，它以 GitHub App 的 token 寫入
@@ -167,7 +167,7 @@ jobs:
         run: go test -race -count=1 ./...
 
   format-autofix:
-    name: Auto-fix gofmt (PR only)
+    name: Auto-fix infra gofmt (PR only)
     needs: format
     # 只有來自本 repo 的 PR、且 gofmt 檢查失敗時才執行；fork 的 PR 拿不到 App 的私鑰（GitHub 不把 secret 交給 fork 的 PR），修正推不回 fork，改由 format job 直接失敗。
     # 沒有格式問題時這個 job 會被略過

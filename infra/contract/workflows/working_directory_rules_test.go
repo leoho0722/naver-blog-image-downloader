@@ -96,7 +96,7 @@ type workingDirectoryCase struct {
 // checkout 之前有 run 步驟沒設、完全沒有 checkout 步驟又有 run 步驟沒設都不通過，每個沒設的步驟各回報一個問題。
 // 規則只確認有指定工作目錄，指定成別的資料夾也通過。
 func TestPreCheckoutWorkingDirectoryProblems(t *testing.T) {
-	// 以下的步驟寫法和三份 CI workflow 的修正 job 相同：先檢查 GitHub App 設定 (run)，再 checkout，最後安裝並修正
+	// 以下的步驟寫法和四份 CI workflow 的修正 job 相同：先檢查 GitHub App 設定 (run)，再 checkout，最後安裝並修正
 	checkout := stepView{Name: "Checkout code", Uses: "actions/checkout@v6"}
 	setup := stepView{Name: "Create GitHub App token", Uses: "actions/create-github-app-token@v3"}
 	check := stepView{Name: "Check GitHub App settings", Run: "echo ok"}
