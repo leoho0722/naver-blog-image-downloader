@@ -31,7 +31,7 @@
 
 ## 3. 文件與完整檢查
 
-- [ ] 3.1 [after: 2.2] 更新文件：
+- [x] 3.1 [after: 2.2] 更新文件：
   - `infra/README.md`：CI 一覽的 Infra CI 列、修正 job 的說明（四個 job 排隊、Infra CI 的修正範圍是 `infra/contract`）、Platform CI 段落中「沒有自動修正 job」的說法，以及 cfn-lint 版號的位置（改成 `.github/actions/setup-cfn-lint/action.yml`，拿掉「三處一起改」）。
   - `README.md`：CI 表的 Infra CI 列。
 
