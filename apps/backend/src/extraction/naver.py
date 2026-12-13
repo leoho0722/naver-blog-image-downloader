@@ -481,7 +481,8 @@ def _reject_job_for_blog_url(job_id: str):
     - 保存 log 失敗：例外往外拋，任務還沒標失敗、仍在處理中，重試會再拒絕一次並覆寫 log（worker 開始時已清空 log list，
       不會越積越多），然後標成失敗
     - 標失敗失敗：log 已經保存，例外往外拋，任務仍在處理中，重試會再拒絕一次，重存 log 並標成失敗
-    兩種情況重試之後，最終都有「任務失敗狀態」與「擷取 log」兩個物件。
+    重試在完成期限之前執行時，兩種情況最終都有「任務失敗狀態」與「擷取 log」兩個物件。
+    重試時若已過完成期限，會照開始前檢查略過，任務留在處理中，之後由查詢狀態時的逾時收斂成失敗（訊息是逾時，不是網址不合格）。
 
     Args:
         job_id (str): 任務 ID
@@ -508,8 +509,9 @@ def handle_extraction_worker(event, context):
     順序的理由見 _reject_job_for_blog_url）。這一關放在兩個略過檢查之後，已結束或已過期的任務不論網址是什麼，
     都照舊只印 extraction_skipped。合格時，交給擷取的是去掉前後空白的網址。
 
-    網址通過檢查之前，任何 log（收集的 log list、保存到 S3 的擷取 log、DEBUG_MODE 的標準輸出）都不放事件裡的原始網址，
+    網址通過檢查之前，worker 自己記的 log（收集的 log list、保存到 S3 的擷取 log、debug_print 的標準輸出）都不放事件裡的原始網址，
     因為它可能帶換行或其他控制字元，寫進 log 會偽造出多行紀錄；通過檢查後才以檢查後的網址記一行。
+    Lambda 入口（app.py）在 DEBUG_MODE 開啟時仍會印出整個事件（dict 的 repr，換行會被跳脫），由 #143 處理。
 
     完成期限 = 「呼叫結束時間」與「任務期限」兩者較早的那個，再提早 _FINISH_RESERVE_SECONDS 秒。
     呼叫結束時間是 worker 開始的時間加上 Lambda context 回報的剩餘時間。
