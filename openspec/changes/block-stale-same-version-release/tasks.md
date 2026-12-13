@@ -80,7 +80,7 @@
 
 ## 3. 合併前後的確認
 
-- [ ] 3.1 [after: 7.3] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
+- [ ] 3.1 [after: 7.4] 合併前確認三條線 `main` 宣告的版號都已有 tag：`apps/backend/pyproject.toml` 對 `backend-v`、`apps/backend-go/VERSION` 對 `backend-go-v`、`infra/platform/VERSION` 對 `platform-v`，以 `git tag -l` 與 `gh release view` 查詢。
   - **驗證**：三組版號與 tag 記在這個任務底下。有任何一條線還沒有 tag 時，先等那條線部署完成再合併。
 - [ ] 3.2 [after: 3.1] 合併後，記錄三條線各自下一次 CD run 新步驟的輸出。
   - **有 bump 的 run**：新步驟說明部署內容和 `main` 相同，部署照常完成。
@@ -211,3 +211,8 @@ PR #131 的 `/code-review high` 指出兩個會讓部署判斷出錯的問題，
   - 🟡「歷史版號讀取失敗會被當成已換版」：#80 之前只重跑 release 一律建立 tag，不是這次造成的退步；#133 已列出「歷史中讀不到版號時回報無法確認」。
   - **驗證**：`grep -c "git tag <tag> <commit>" infra/README.md` 是 0，`grep -n "步驟拒絕建立 tag 時" infra/README.md` 列出一處。
   - 執行紀錄（2026-12-13）：`grep -c "git tag <tag> <commit>" infra/README.md` 是 0；`grep -n "步驟拒絕建立 tag 時" infra/README.md` 列出一處（「Backend CD」的「`deploy` 失敗時」那項）；`CLAUDE.md`、workflow、design 與 delta spec 都沒有提到人工補發 tag。
+- [x] 7.4 [after: 7.3] 處理第八輪審查（整體結論 🟡，沒有阻擋合併的問題）：
+  - `infra/README.md` 補建 Release 的指令加上 `--verify-tag`：遠端沒有這個 tag 時直接失敗，不會從預設分支建立新的 tag。
+  - `infra/contract/workflows/image_inputs_behavior_test.go` 的 `writeValidateInputsFiles` 寫檔前以 `filepath.IsLocal` 確認路徑留在暫存目錄底下，不通過就讓測試失敗。
+  - **驗證**：`grep -c "\-\-verify-tag" infra/README.md` 是 1；devcontainer 的 `infra/contract` 執行 `gofmt -l .` 沒有輸出、`go vet ./...` 通過、`go test -race -count=1 ./...` 全部 ok。
+  - 執行紀錄（2026-12-13）：`grep -c "\-\-verify-tag" infra/README.md` 是 1；`gofmt -l .` 沒有輸出、`go vet ./...` 通過、`go test -race -count=1 ./...` 6 個套件全部 ok。

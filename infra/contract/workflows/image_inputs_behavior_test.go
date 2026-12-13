@@ -138,6 +138,11 @@ func writeValidateInputsFiles(t *testing.T, dir string, extra map[string]string)
 	files := maps.Clone(validateInputsFiles)
 	maps.Copy(files, extra)
 	for _, path := range slices.Sorted(maps.Keys(files)) {
+		// 路徑有些取自呼叫端 workflow 的輸入 (例如 version_file、dockerfile_path)，寫檔前先確認它留在暫存目錄 dir 底下：
+		// 往上層移動 (..)、絕對路徑或空字串都直接讓測試失敗，不建立也不覆寫 dir 以外的任何檔案
+		if !filepath.IsLocal(filepath.FromSlash(path)) {
+			t.Fatalf("測試要建立的檔案 %q 不在暫存目錄底下 (不能是空字串、絕對路徑或往上層移動)，不建立這個檔案", path)
+		}
 		full := filepath.Join(dir, filepath.FromSlash(path))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatalf("建立 %s 的目錄失敗：%v", path, err)
