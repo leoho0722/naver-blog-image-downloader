@@ -321,5 +321,10 @@
     - `ruff check .`：`All checks passed!`；`ruff format --check .`：`56 files already formatted`；結束碼都是 0。
     - `spectra coverage`：`annotated: 34, excluded: 0, missing: 0`，結束碼 0；兩個修改的略過情境與新情境都有註記。
     - `git diff --stat main -- infra`：沒有輸出，`git status --short -- infra` 也沒有未提交的修改。
-- [ ] 8.5 [after: 8.4] 使用者同意後，以 Deploy Test 把這個分支重新部署到測試環境，送出 7.1 的正常文章並輪詢到結束，確認 worker 流程改動後照常運作。
+- [x] 8.5 [after: 8.4] 使用者同意後，以 Deploy Test 把這個分支重新部署到測試環境，送出 7.1 的正常文章並輪詢到結束，確認 worker 流程改動後照常運作。
   - **驗證**：任務在 2 分鐘內變成 `completed`；以 `naver-prod-deployer` 篩選測試環境日誌，這次擷取有 `start` 與 `end` 兩行 `extraction_resources`，沒有 `extraction_skipped`。結果記在這個任務底下。
+  - **結果**（2026-12-13，使用者已在這個 session 同意觸發 workflow 與暫時啟用 `naver-prod-deployer`）：
+    - Deploy Test run 49077993796（從 `main` 觸發，輸入 `fix/expire-and-clean-regular-extraction`，commit 2ac7f38）：`Build images` 與 `Deploy to test environment` 都是 `success`，部署完成於 06:49:42Z。
+    - `b_melda/224502579003`（任務 `834bb2f2-61b4-4eb9-8436-da7823b6a957`，06:50:09Z 提交）：第 21 秒回 HTTP 200、`completed`，111 張，`elapsed_time` 13.37；這次擷取最大記憶體 776 MB、13.6 秒。
+    - 測試環境日誌（06:49–06:53Z）：這個任務有 `start` 與 `end` 兩行 `extraction_resources`，兩行的 `removed_bytes` 0、`stopped_processes` 0、`tmp_used_bytes` 8192、`largest_tmp_entries` 空；`extraction_skipped` 0 行。
+    - 金鑰：查完立即停用，已確認回到 `Inactive`。
