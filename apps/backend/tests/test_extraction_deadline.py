@@ -5,7 +5,9 @@
   （任務文件與前一次執行留下的 log 都不動），只在標準輸出印一行 extraction_skipped
 - 網址檢查：任務仍在處理中、也沒過完成期限，但事件的 blog_url 不是 Naver 部落格網址時，不清理、不啟動瀏覽器、不擷取，
   任務標成失敗（結果是固定訊息）、保存 log，標準輸出印一行 extraction_rejected；網址檢查排在上面兩個略過檢查之後，
-  已結束或已過期的任務不論網址是什麼，都照舊只印 extraction_skipped；合格的網址去掉前後空白後才交給擷取
+  已結束或已過期的任務不論網址是什麼，都照舊只印 extraction_skipped；合格的網址去掉前後空白後才交給擷取；
+  拒絕時先保存 log、最後才標成失敗，保存 log 或標失敗遇到 S3 暫時性錯誤，重送同一個事件就能補完；
+  不合格的原始網址不會出現在任何 log（保存到 S3 的 log、DEBUG_MODE 的標準輸出）
 - 背景計時：擷取卡住時，到了完成期限（呼叫結束時間與任務期限較早的那個，再提早 20 秒），
   計時器把任務標成失敗並保存 log，之後擷取才回傳的結果不會改動任務
 - 計時的長度：以替身攔截 threading.Timer 收到的秒數，不真的等待；另外用剩餘 20.2 秒的 context 跑一次真的計時
@@ -20,6 +22,7 @@ import contextlib
 import importlib
 import io
 import json
+import os
 import threading
 import unittest
 from collections.abc import Callable
@@ -27,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any
 from unittest import mock
 
+from botocore.exceptions import ClientError
 from flow_fakes import event_json_lines, freeze_time, lambda_context
 from flow_wiring import Backend, install_backend_fakes
 
@@ -75,6 +79,10 @@ BLOG_URL_REJECTED_ERROR = "blog_url 必須是 Naver 部落格的 HTTPS 網址（
 NOT_NAVER_BLOG_URL = "https://example.com/"
 # 合格網址前後各帶空白與換行：交給擷取之前要去掉前後空白
 PADDED_BLOG_URL = f"  {BLOG_URL}\n"
+# 放進不合格網址裡的特殊標記：它出現在任何 log 裡，就代表原始網址被記進 log
+LEAK_MARKER = "leak-marker-7f3a9c"
+# 不合格而且帶換行與特殊標記的網址：換行可以偽造出多行紀錄，標記用來確認原始網址有沒有被記進 log
+INJECTED_BLOG_URL = f"https://example.com/\n[DEBUG] forged line {LEAK_MARKER}"
 # 前一次執行（例如逾時處理）事先保存的擷取 log：略過任務時不能被蓋掉
 EARLIER_LOG = {"job_id": JOB_ID, "logs": ["earlier run"]}
 # 卡住的擷取之後才回傳的兩個圖片網址：任務已經失敗，這兩個網址不能出現在任務文件裡
@@ -541,8 +549,8 @@ class ExtractionDeadlineTest(unittest.TestCase):
         failed_result = {"error": BLOG_URL_REJECTED_ERROR}
         failed_job = {**job, "status": "failed", "updated_at": CREATED_AT, "result": failed_result}
         self.assertEqual(backend.s3.read_json(results_key(JOB_ID)), failed_job)
-        # 先寫任務文件、再寫擷取 log，這兩個物件各寫一次
-        self.assertEqual(backend.s3.written_keys(), [results_key(JOB_ID), logs_key(JOB_ID)])
+        # 先寫擷取 log、最後才寫任務文件（任務一旦是 failed，重試就會被略過，log 必須先保存好），這兩個物件各寫一次
+        self.assertEqual(backend.s3.written_keys(), [logs_key(JOB_ID), results_key(JOB_ID)])
         self.assert_log_stored(backend)
         # 標準輸出剛好一行 extraction_rejected，內容只有事件名稱、任務 ID 與原因，沒有 extraction_skipped
         rejected_lines = event_json_lines(output, REJECTED_EVENT)
@@ -674,6 +682,102 @@ class ExtractionDeadlineTest(unittest.TestCase):
         self.assertEqual(stored_job["result"]["image_urls"], IMAGE_URLS)
         self.assertEqual(event_json_lines(output, REJECTED_EVENT), [])
         self.assertEqual(event_json_lines(output, SKIPPED_EVENT), [])
+        # 網址通過檢查之後才記網址，記的是去掉前後空白的網址，不是事件裡的原文
+        log_messages = [entry.get("message", "") for entry in backend.s3.read_json(logs_key(JOB_ID))["logs"]]
+        self.assertIn(f"網址檢查通過，開始擷取: {BLOG_URL}", log_messages)
+        self.assertEqual([message for message in log_messages if PADDED_BLOG_URL in message], [])
+
+    def test_rejected_blog_url_is_not_saved_to_the_stored_log(self):
+        """不合格的網址帶換行與特殊標記：保存到 S3 的擷取 log 全文不含原始網址，只有 extraction_rejected 與固定的說明
+
+        經由 Lambda 入口執行。入口自己的 DEBUG_MODE 輸出（Event: ...）不在這個測試範圍，下一個測試直接呼叫 worker。
+        這是 spec「Python opens only Naver blog URLs」需求內文的補充（紀錄不帶使用者送來的網址），
+        不屬於任何一個 scenario，所以不標 spectra-scenario。
+        """
+        job = build_regular_job()
+        backend = install_backend_fakes(self)
+        timers = install_fake_timer(self)
+        backend.s3.seed_json(results_key(JOB_ID), job)
+
+        output = self.run_worker(backend, {**WORKER_EVENT, "blog_url": INJECTED_BLOG_URL})
+
+        self.assert_rejected_for_blog_url(backend, job, timers, output)
+        # 取保存的 log 原始文字（JSON 內容）比對：標記、偽造的那行與網址主機都不能出現
+        stored_log_text = backend.s3.read_bytes(logs_key(JOB_ID)).decode("utf-8")
+        self.assertNotIn(LEAK_MARKER, stored_log_text)
+        self.assertNotIn("forged line", stored_log_text)
+        self.assertNotIn("example.com", stored_log_text)
+
+    def test_rejected_blog_url_is_not_printed_when_debug_mode_is_on(self):
+        """開著 DEBUG_MODE，不合格的網址帶換行與特殊標記：worker 印到標準輸出的內容不含原始網址
+
+        直接呼叫擷取 worker，不經 Lambda 入口：入口開著 DEBUG_MODE 時會把整個事件印成 `[DEBUG] Event: ...`
+        （app.py，不在這次範圍，所有事件都一樣），經由入口會讓這裡的斷言被入口的輸出蓋掉。
+        這是 spec「Python opens only Naver blog URLs」需求內文的補充（紀錄不帶使用者送來的網址），
+        不屬於任何一個 scenario，所以不標 spectra-scenario。
+        """
+        naver_module = importlib.import_module("extraction.naver")
+        backend = install_backend_fakes(self)
+        install_fake_timer(self)
+        backend.s3.seed_json(results_key(JOB_ID), build_regular_job())
+        context = lambda_context(remaining_time_ms=INVOCATION_REMAINING_MS)
+
+        with mock.patch.dict(os.environ, {"DEBUG_MODE": "1"}):
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                naver_module.handle_extraction_worker({**WORKER_EVENT, "blog_url": INJECTED_BLOG_URL}, context)
+
+        printed = output.getvalue()
+        # DEBUG_MODE 真的有開：標準輸出有 [DEBUG] 開頭的行，下面「不含標記」的斷言才不會因為什麼都沒印而空過
+        self.assertIn("[DEBUG] Worker 開始處理任務: " + JOB_ID, printed)
+        self.assertNotIn(LEAK_MARKER, printed)
+        self.assertNotIn("forged line", printed)
+        self.assertEqual(backend.extraction.calls, [])
+        self.assertEqual(len(event_json_lines(printed, REJECTED_EVENT)), 1)
+
+    def test_retry_after_s3_error_while_rejecting_completes_the_rejection(self):
+        """拒絕任務時 S3 暫時出錯：例外往外拋、任務仍在處理中，重送同一個事件之後任務是 failed、擷取 log 也存在
+
+        拒絕的順序是先保存 log、最後才標失敗（任務一旦是 failed，重試在開始前檢查就被略過，拒絕紀錄補不回來）。
+        兩個位置各出錯一次：保存 log 失敗（任務還沒標失敗），以及標失敗失敗（log 已經保存）。
+        這是 spec「Python opens only Naver blog URLs」需求內文的補充（拒絕時要保存 log），不標 spectra-scenario。
+        """
+        cases = (
+            # 第一次保存擷取 log 就失敗：任務沒動、也沒有 log
+            ("log_save_fails", logs_key(JOB_ID), False),
+            # 保存 log 成功，標成失敗時失敗：任務沒動，但 log 已經存在
+            ("mark_failed_fails", results_key(JOB_ID), True),
+        )
+        for name, failing_key, log_saved_by_first_run in cases:
+            with self.subTest(case_name=name):
+                job = build_regular_job()
+                backend = install_backend_fakes(self)
+                timers = install_fake_timer(self)
+                backend.s3.seed_json(results_key(JOB_ID), job)
+                # 這個位置的第一次寫入失敗，之後恢復正常
+                backend.s3.fail("put_object", failing_key, "InternalError", 500, times=1)
+                context = lambda_context(remaining_time_ms=INVOCATION_REMAINING_MS)
+
+                # 第一次：例外往外拋（Lambda 才會重試），任務仍在處理中、內容沒變
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ClientError):
+                        backend.handle_event(NOT_NAVER_WORKER_EVENT, context=context)
+                self.assertEqual(backend.s3.read_json(results_key(JOB_ID)), job)
+                self.assertEqual(logs_key(JOB_ID) in backend.s3.objects, log_saved_by_first_run)
+                self.assertEqual(backend.extraction.calls, [])
+
+                # 重送同一個事件：任務仍在處理中，所以會再拒絕一次，這次沒有錯誤
+                output = self.run_worker(backend, NOT_NAVER_WORKER_EVENT)
+
+                failed_result = {"error": BLOG_URL_REJECTED_ERROR}
+                failed_job = {**job, "status": "failed", "updated_at": CREATED_AT, "result": failed_result}
+                self.assertEqual(backend.s3.read_json(results_key(JOB_ID)), failed_job)
+                self.assert_log_stored(backend)
+                # 重試印了一行 extraction_rejected，保存的 log 只有這次的一筆（覆寫、不累積）
+                self.assertEqual(len(event_json_lines(output, REJECTED_EVENT)), 1)
+                stored_events = [entry.get("event") for entry in backend.s3.read_json(logs_key(JOB_ID))["logs"]]
+                self.assertEqual(stored_events.count(REJECTED_EVENT), 1)
+                self.assertEqual(backend.extraction.calls, [])
+                self.assertEqual(timers.timers, [])
 
     # spectra-scenario: backend-photo-extraction / Mark the job failed before Lambda stops the extraction
     def test_mark_job_failed_before_lambda_stops_extraction(self):

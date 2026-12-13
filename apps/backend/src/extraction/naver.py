@@ -472,19 +472,24 @@ def _reject_job_for_blog_url(job_id: str):
     """事件的網址不是 Naver 部落格網址時，把任務標成失敗並保存 log；不啟動瀏覽器、不擷取
 
     依序做三件事：印一行 extraction_rejected 紀錄（只有事件名稱、任務 ID 與原因，不放使用者送來的網址）、
-    把任務標成失敗（結果只有固定訊息 BLOG_URL_REJECTED_MESSAGE，形狀和擷取拋出例外時相同）、保存擷取 log。
+    保存擷取 log、最後才把任務標成失敗（結果只有固定訊息 BLOG_URL_REJECTED_MESSAGE，形狀和擷取拋出例外時相同）。
     標成失敗而不是略過：略過的話任務要等期限（建立後 5 分鐘）才會被收斂成「照片擷取逾時」，訊息會誤導使用者。
-    寫入任務文件失敗時照常往外拋（交給 Lambda 的非同步重試），但 log 仍然會保存。
+
+    先保存 log、最後才標失敗，是因為「任務已經是 failed」會讓 Lambda 的非同步重試在開始前檢查就被略過
+    （任務不在處理中，只印 extraction_skipped，不寫任何東西），拒絕紀錄就永遠補不回來。
+    這個順序讓兩種暫時性的 S3 錯誤都能靠重試補完：
+    - 保存 log 失敗：例外往外拋，任務還沒標失敗、仍在處理中，重試會再拒絕一次並覆寫 log（worker 開始時已清空 log list，
+      不會越積越多），然後標成失敗
+    - 標失敗失敗：log 已經保存，例外往外拋，任務仍在處理中，重試會再拒絕一次，重存 log 並標成失敗
+    兩種情況重試之後，最終都有「任務失敗狀態」與「擷取 log」兩個物件。
 
     Args:
         job_id (str): 任務 ID
     """
     helper.debug_print(f"任務 {job_id} 的 blog_url 不是 Naver 部落格網址，不擷取，任務標成失敗")
     helper.log_event({"event": _REJECTED_EVENT, "job_id": job_id, "reason": _REJECT_REASON_BLOG_URL_NOT_ALLOWED})
-    try:
-        job_service.fail(job_id, {"error": BLOG_URL_REJECTED_MESSAGE})
-    finally:
-        job_service.save_extraction_log(job_id, helper.get_logs())
+    job_service.save_extraction_log(job_id, helper.get_logs())
+    job_service.fail(job_id, {"error": BLOG_URL_REJECTED_MESSAGE})
 
 
 @worker("photos")
@@ -499,9 +504,12 @@ def handle_extraction_worker(event, context):
     （例如逾時處理保存的）換成只有「略過」一行。
 
     任務仍在處理中、也還沒過完成期限時，再檢查事件的 blog_url 是不是 Naver 部落格網址（check_blog_url）。
-    不合格就不清理、不啟動瀏覽器、不擷取：印一行 extraction_rejected、把任務標成失敗（結果是固定訊息）並保存 log
-    （見 _reject_job_for_blog_url）。這一關放在兩個略過檢查之後，已結束或已過期的任務不論網址是什麼，
+    不合格就不清理、不啟動瀏覽器、不擷取：印一行 extraction_rejected、保存 log、最後把任務標成失敗（結果是固定訊息，
+    順序的理由見 _reject_job_for_blog_url）。這一關放在兩個略過檢查之後，已結束或已過期的任務不論網址是什麼，
     都照舊只印 extraction_skipped。合格時，交給擷取的是去掉前後空白的網址。
+
+    網址通過檢查之前，任何 log（收集的 log list、保存到 S3 的擷取 log、DEBUG_MODE 的標準輸出）都不放事件裡的原始網址，
+    因為它可能帶換行或其他控制字元，寫進 log 會偽造出多行紀錄；通過檢查後才以檢查後的網址記一行。
 
     完成期限 = 「呼叫結束時間」與「任務期限」兩者較早的那個，再提早 _FINISH_RESERVE_SECONDS 秒。
     呼叫結束時間是 worker 開始的時間加上 Lambda context 回報的剩餘時間。
@@ -528,7 +536,8 @@ def handle_extraction_worker(event, context):
     helper.clear_logs()
     # worker 開始的時間（UTC 秒），也是計算呼叫結束時間與完成期限的基準
     started_at = time.time()
-    helper.debug_print(f"Worker 開始處理任務: {job_id}，URL: {blog_url}")
+    # 這裡只記任務 ID，不記事件裡的原始網址：網址還沒通過檢查，可能帶換行等控制字元，記進 log 會偽造出多行紀錄
+    helper.debug_print(f"Worker 開始處理任務: {job_id}")
 
     # 這次 Lambda 呼叫預計結束的時間（UTC 秒）：開始時間加上 context 回報的剩餘時間
     invocation_end = started_at + context.get_remaining_time_in_millis() / 1000
@@ -554,6 +563,8 @@ def handle_extraction_worker(event, context):
     if checked_blog_url is None:
         _reject_job_for_blog_url(job_id)
         return
+    # 網址通過檢查，沒有控制字元與反斜線，可以安心記進 log；記的是檢查後（去掉前後空白）的網址
+    helper.debug_print(f"網址檢查通過，開始擷取: {checked_blog_url}")
 
     try:
         # 寫回權：主執行緒（擷取結果）與計時器（逾時處理）只有先取得的一方能寫任務文件

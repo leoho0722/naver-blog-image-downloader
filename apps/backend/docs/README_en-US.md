@@ -155,7 +155,7 @@ Response (HTTP 400): the body is `{"error": "<message>"}`. In both cases below, 
 | `blog_url` is missing, or its value is `null` or an empty string | `缺少 blog_url 參數` |
 | The value is not a string (for example a number or an array), contains only whitespace, or does not meet the rules above | `blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。` |
 
-The extraction worker checks the same rules once more while the job is still processing and has not yet expired (the submit path has already checked them, so the normal flow never reaches this step). If the check fails, the job becomes `failed`. A status query then returns HTTP 500, and `result` contains only `error`, whose value is the message in the second row of the table above.
+The extraction worker checks the same rules once more while the job is still processing and has not yet expired (a normally submitted URL passes this check; it stops older queued events and events dispatched directly). If the check fails, the job becomes `failed`. A status query then returns HTTP 500, and `result` contains only `error`, whose value is the message in the second row of the table above.
 
 #### Query Job Status
 

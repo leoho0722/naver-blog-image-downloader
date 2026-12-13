@@ -158,7 +158,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 | 沒帶 `blog_url`，或值是 `null`、空字串 | `缺少 blog_url 參數` |
 | 值不是字串（例如數字、陣列）、只有空白，或不符合上面的規則 | `blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。` |
 
-擷取 worker 在任務仍在處理中、也還沒過期時，會用同一套規則再檢查一次（提交時已經檢查過，正常流程不會走到這裡）。若檢查不合格，任務會變成 `failed`，查詢狀態時回 HTTP 500，`result` 只有 `error`，內容是上表第二列的訊息。
+擷取 worker 在任務仍在處理中、也還沒過期時，會用同一套規則再檢查一次（正常提交的網址會通過這次檢查；它擋下的是部署前已排入的舊事件或直接派送的事件）。若檢查不合格，任務會變成 `failed`，查詢狀態時回 HTTP 500，`result` 只有 `error`，內容是上表第二列的訊息。
 
 #### 查詢任務狀態
 
