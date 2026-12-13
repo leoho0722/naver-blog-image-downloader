@@ -319,12 +319,11 @@ func TestPhotoResourcesParameterFiles(t *testing.T) {
 
 // TestPhotoResourcesConditionsFollowEnvironment 確認每個條件在兩個環境下的結果：
 // 沒有列在「成立」清單的條件一律必須是不成立，所以新增條件時要同步更新這張表；
-// 另外確認隨儲存桶搬到 photo-storage 的三個條件 (ExpireTemporaryPackages、HasWebOrigin、HasPhotoBucketName) 已經從這份模板移除。
+// 另外確認已經不再需要的四個條件 (ExpireTemporaryPackages、HasWebOrigin、HasPhotoBucketName 隨儲存桶搬到 photo-storage；AllowBucketObjectCheck 因為 s3:ListBucket 改成兩個環境都一律加入而不再需要) 已經從這份模板移除。
 func TestPhotoResourcesConditionsFollowEnvironment(t *testing.T) {
 	testTrue := []string{
 		"UsePermissionsBoundary",
 		"CleanUpIncompleteUploads",
-		"AllowBucketObjectCheck",
 	}
 	prodTrue := []string{
 		"AllowLogGroupCreation",
@@ -352,11 +351,11 @@ func TestPhotoResourcesConditionsFollowEnvironment(t *testing.T) {
 	requireConditions(t, loadPhotoResources(t, photoResourcesStackTest, nil), testTrue)
 	requireConditions(t, loadPhotoResources(t, photoResourcesStackProd, nil), prodTrue)
 
-	// 儲存桶搬走之後沒有用到的條件，不能留在這份模板裡 (留著也只會永遠不成立，容易被誤以為還有作用)。
+	// 已經沒有資源用到的條件，不能留在這份模板裡 (留著容易被誤以為還有作用)。
 	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
-	for _, removed := range []string{"ExpireTemporaryPackages", "HasWebOrigin", "HasPhotoBucketName"} {
+	for _, removed := range []string{"ExpireTemporaryPackages", "HasWebOrigin", "HasPhotoBucketName", "AllowBucketObjectCheck"} {
 		if _, declared := tpl.Conditions[removed]; declared {
-			t.Errorf("模板不應該再宣告條件 %s：它屬於儲存桶，已經搬到 photo-storage 模板", removed)
+			t.Errorf("模板不應該再宣告條件 %s：它已經不再使用，應該從這份模板移除", removed)
 		}
 	}
 }
@@ -517,8 +516,10 @@ func TestPhotoResourcesProductionLogGroup(t *testing.T) {
 	requireString(t, logWhat+" 的 RetentionInDays", logGroup["RetentionInDays"], "7")
 }
 
+// spectra-scenario: infrastructure-environments / Grant bucket listing in production without a condition
+//
 // TestPhotoResourcesProductionPolicies 確認兩個正式受管政策等於盤點結果：名稱、路徑與完整的 statement 清單
-// (日誌政策含整個區域的 logs:CreateLogGroup；存取政策只有 jobs/、自呼叫與呼叫打包服務，沒有任何 packages/ 的權限 (包含 s3:HeadObject)，也沒有任何 s3:ListBucket)；
+// (日誌政策含整個區域的 logs:CreateLogGroup；存取政策只有 jobs/、整個儲存桶的 s3:ListBucket (不加任何條件)、自呼叫與呼叫打包服務，沒有任何 packages/ 的權限 (包含 s3:HeadObject))；
 // S3 資源的 ARN 由匯入的 prod-PhotoBucketName 組成，化簡後是 arn:${AWS::Partition}:s3:::${ImportValue:prod-PhotoBucketName} 開頭。
 func TestPhotoResourcesProductionPolicies(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
@@ -540,6 +541,7 @@ func TestPhotoResourcesProductionPolicies(t *testing.T) {
 	requirePolicyVersion(t, view, pythonPolicyID)
 	requireEqual(t, "正式存取政策的 statement", view.policyStatements(t, pythonPolicyID), []policyStatement{
 		newStatement("S3JobStorage", []string{"s3:PutObject", "s3:GetObject"}, []string{bucketArn + "/jobs/*"}),
+		newStatement("S3BucketObjectCheck", []string{"s3:ListBucket"}, []string{bucketArn}),
 		newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + prodFunctionName, functionArnPrefix + prodFunctionName + ":*"}),
 		newStatement("LambdaPackagerInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"}),
 	})
@@ -1240,10 +1242,12 @@ func TestPackagerRoleDefinition(t *testing.T) {
 	}
 }
 
+// spectra-scenario: infrastructure-environments / Grant bucket listing in production without a condition
+//
 // TestPackagerRoleInlinePolicy 確認打包服務角色的內嵌政策，每個 statement 逐一比對 (動作與資源都不多不少)：
 // 只能寫入自己的日誌群組 (沒有 logs:CreateLogGroup)；jobs/* 與 packages/* 的 s3:GetObject 與 s3:PutObject
 // (不列 s3:HeadObject：檢查 ZIP 是否存在的 HeadObject 由 s3:GetObject 授權)；
-// 測試環境另有 packages/* 的 s3:AbortMultipartUpload 與整個儲存桶的 s3:ListBucket；只能呼叫自己 (含 :*)。
+// 兩個環境都有整個儲存桶的 s3:ListBucket (statement S3BucketObjectCheck)，測試環境另有 packages/* 的 s3:AbortMultipartUpload；只能呼叫自己 (含 :*)。
 // S3 資源的 ARN 由匯入的 <環境>-PhotoBucketName 組成，沒有 s3:*，也沒有整個儲存桶所有物件的權限。
 func TestPackagerRoleInlinePolicy(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
@@ -1259,10 +1263,10 @@ func TestPackagerRoleInlinePolicy(t *testing.T) {
 			if stack == photoResourcesStackTest {
 				want = append(want,
 					newStatement("S3PackageUploadAbort", []string{"s3:AbortMultipartUpload"}, []string{bucketArn + "/packages/*"}),
-					newStatement("S3BucketObjectCheck", []string{"s3:ListBucket"}, []string{bucketArn}),
 				)
 			}
 			want = append(want,
+				newStatement("S3BucketObjectCheck", []string{"s3:ListBucket"}, []string{bucketArn}),
 				newStatement("LambdaSelfInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"}),
 			)
 
@@ -1325,9 +1329,9 @@ func s3AccessByResource(t *testing.T, what, stack string, statements []policySta
 // TestPackagerRoleS3Access 以兩個環境的參數檔評估模板，逐項比對兩個執行角色 (打包服務與照片函式) 允許的 S3 動作 (spec 的 S3 範例表四列)：
 // 依資源分成 jobs/*、packages/* 與整個儲存桶三組，沒有任何其他資源，也沒有 s3:*。
 // 打包服務：兩個環境的 jobs/* 與 packages/* 都是 GetObject 與 PutObject，沒有 HeadObject；
-// 測試環境另有 packages/* 的 AbortMultipartUpload 與整個儲存桶的 ListBucket，正式環境沒有任何儲存桶層級的權限。
+// 兩個環境都有整個儲存桶的 ListBucket (讓讀不到物件時 S3 回 NoSuchKey，而不是 AccessDenied)，測試環境另有 packages/* 的 AbortMultipartUpload。
 // 照片函式：兩個環境的 jobs/* 都是 GetObject 與 PutObject，完全沒有 packages/* 的權限 (結果裡沒有 packages/* 這一組)；
-// 測試環境另有整個儲存桶的 ListBucket，正式環境沒有任何儲存桶層級的權限。
+// 兩個環境都有整個儲存桶的 ListBucket。
 func TestPackagerRoleS3Access(t *testing.T) {
 	wantAccess := []struct {
 		// stack 是 photo-resources stack 的名稱。
@@ -1344,12 +1348,14 @@ func TestPackagerRoleS3Access(t *testing.T) {
 			map[string][]string{
 				s3JobsKey:     {"s3:GetObject", "s3:PutObject"},
 				s3PackagesKey: {"s3:GetObject", "s3:PutObject"},
+				s3BucketKey:   {"s3:ListBucket"},
 			},
 		},
 		{
 			photoResourcesStackProd, pythonRoleID, "正式的照片函式角色",
 			map[string][]string{
-				s3JobsKey: {"s3:GetObject", "s3:PutObject"},
+				s3JobsKey:   {"s3:GetObject", "s3:PutObject"},
+				s3BucketKey: {"s3:ListBucket"},
 			},
 		},
 		{

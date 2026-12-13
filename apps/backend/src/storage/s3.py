@@ -80,8 +80,8 @@ def read_json_with_etag(key: str) -> tuple[dict | None, str | None]:
 def read_json_lenient(key: str) -> dict | None:
     """從 S3 讀取 JSON 資料（寬鬆讀取）：任何 S3 錯誤都當成沒有，回傳 None
 
-    給快取索引使用：正式環境的角色沒有 s3:ListBucket 權限，讀取不存在的 key 時
-    S3 回的是 AccessDenied 而不是 NoSuchKey，所以不能只認 NoSuchKey。
+    給快取索引使用：快取讀取失敗時重新打包，不讓整個請求失敗，
+    所以任何 S3 錯誤都當成沒有快取，不只認 NoSuchKey。
     只有 S3 錯誤會被吞掉，JSON 解析錯誤仍會往外拋。
 
     Args:
