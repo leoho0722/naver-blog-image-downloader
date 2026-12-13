@@ -228,6 +228,7 @@ A 的 run 失敗時，正式環境短暫是 A 的內容，B 的 run 接著部署
 - [A 的 release job 失敗時，正式環境短暫是 A 的舊內容] → B 的 run 在 A 之後執行並部署 B 的內容；`::error::` 寫明確認 B 的 run 有部署、不要重跑 A。
 - [release job 的腳本只在 macOS 的 bash 3.2 執行，合約測試在 Linux 的 bash 5 執行] → 看守測試禁止 bash 4 才有的語法；另在本機 macOS 以 `/bin/bash`（3.2）實際執行這個步驟的腳本一次，結果記在 tasks。
 - [build、deploy 的版號步驟與內容比對步驟各自 fetch，兩者看到的 `main` 可能不同] → 兩步之間只有幾秒；看到的 `main` 若在中間改用新版號，結果是舊版號照常部署後立刻由排隊的新版號 run 覆蓋，或以不精確的訊息失敗而由新版號 run 部署，都不會讓正式環境停在舊內容。改成每個關卡只 fetch 一次、版號與內容都對同一個 SHA 驗證，要調整既有版號步驟的看守，移到後續 issue（PR #131 第三輪 LKAIKit 審查提出）。
+- [只重跑 release 時，git 歷史不代表最後實際部署的 commit] → 同一個版號有多次部署而 release 都失敗，又有還原部署內容的 commit 而它的 CD 被取消時，比對「之後仍宣告同一個版號的最後一個 commit」或 `origin/main` 可能放行較舊的 commit（PR #131 第四輪 LKAIKit 審查提出）。這需要一連串故障同時發生；#80 之前只重跑 release 一律建立 tag，問題更大。徹底解決要在 stack 更新成功後留下可依發版線與版號查證的部署紀錄，release job 以它確認，追蹤在 #133（含沿 `main` 的第一父系掃描與讀不到版號時回報無法確認；目前 `main` 要求線性歷史，合併提交進不來）。`infra/README.md` 寫明這種情況要先確認正式環境的內容再處理。
 - [A 失敗的紅色 run 在 B 部署後成為雜訊] → `::error::` 的說明直接寫出「確認 `main` 最新 commit 的 CD run 有部署這個版號」，文件也寫出處理方式；這種競爭很少發生。
 - [`image_source_paths` 和 Dockerfile 實際複製的來源不一致] → 看守測試固定三條線的值；Python 的值和 `.dockerignore` 放行的相同。日後改 Dockerfile 或 `.dockerignore` 時要一起改，在 `deploy-component.yml` 的輸入說明與 `infra/README.md` 寫明。
 - [比對漏掉真正影響部署的檔案] → 漏掉時只會退回目前的行為（版號比對），不會比現在更糟。
