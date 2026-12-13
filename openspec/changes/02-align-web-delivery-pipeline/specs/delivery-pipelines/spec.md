@@ -44,6 +44,15 @@ GitHub Pages SHALL be deployed only by Web CD, and only after Web CI succeeded f
 - **WHEN** the top-level `version` of `apps/web/package.json` in the verified commit cannot be read as a single three-part version, or Node.js reads a different value from the same file
 - **THEN** Web CD fails before building the site and creates no tag or Release
 
+##### Example: Reading the web version
+
+| `apps/web/package.json` | Result | Notes |
+| ----------------------- | ------ | ----- |
+| top-level `"version": "1.8.2",` | reads `1.8.2` | normal case |
+| top-level `"version": "1.8",` | fails before building | not a three-part version |
+| `version` only inside a nested object | fails before building | no top-level version |
+| no `version` key | fails before building | missing version |
+
 #### Scenario: Refuse to deploy GitHub Pages with a version check from an earlier attempt
 
 - **GIVEN** a Web CD run whose version check succeeded and whose GitHub Pages deployment failed
@@ -55,15 +64,6 @@ GitHub Pages SHALL be deployed only by Web CD, and only after Web CI succeeded f
 - **GIVEN** run A for web `1.8.2` failed in the GitHub Pages deployment, and run B later deployed web `1.8.3` and created `web-v1.8.3`
 - **WHEN** someone re-runs only the failed jobs of run A
 - **THEN** run A fails before building the site, GitHub Pages still serves `1.8.3`, and no `web-v1.8.2` tag is created
-
-##### Example: Reading the web version
-
-| `apps/web/package.json` | Result | Notes |
-| ----------------------- | ------ | ----- |
-| top-level `"version": "1.8.2",` | reads `1.8.2` | normal case |
-| top-level `"version": "1.8",` | fails before building | not a three-part version |
-| `version` only inside a nested object | fails before building | no top-level version |
-| no `version` key | fails before building | missing version |
 
 ## MODIFIED Requirements
 

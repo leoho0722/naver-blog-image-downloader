@@ -961,8 +961,8 @@ func TestDeployComponentWorkflowReadVersionIsIdentical(t *testing.T) {
 	}
 }
 
-// readVersionPackageJSONDelimiter 是把 package.json 內容以 here-document 餵給 read_version 時的結束標記，內容裡不會有單獨一行的這個字串。
-const readVersionPackageJSONDelimiter = "READ_VERSION_PACKAGE_JSON_END"
+// readVersionPackageJSONInputPath 是 package.json 內容在暫存工作目錄裡的檔案路徑 (從工作目錄起算)，read_version 以輸入重新導向讀它。
+const readVersionPackageJSONInputPath = "read-version-input/package.json"
 
 // readVersionPackageJSONCase 是 read_version 以 package-json 讀取時的一組 package.json 內容。
 type readVersionPackageJSONCase struct {
@@ -1031,16 +1031,15 @@ func readVersionPackageJSONDefinition(t *testing.T, reader versionReaderStep) st
 	return definition
 }
 
-// readVersionPackageJSONRun 在 bash 裡執行 read_version 的定義：VERSION_FORMAT 設成 package-json，content 以單引號的 here-document 從標準輸入餵給 read_version
-// (單引號讓內容不做任何展開)，回傳結束碼與標準輸出。內容結尾沒有換行時會補上，免得結束標記接在最後一行後面。
-// 這裡借用 runValidateInputs 只是因為它會在暫存目錄裡以 bash 執行腳本、收集結束碼與輸出，和驗證輸入無關。
+// readVersionPackageJSONRun 在 bash 裡執行 read_version 的定義：VERSION_FORMAT 設成 package-json，content 先寫進暫存工作目錄的檔案，
+// 再以輸入重新導向 (read_version < 檔案) 餵給 read_version，回傳結束碼與標準輸出。
+// content 只會是檔案內容、不會拼進腳本，所以不論 package.json 裡寫了什麼 (例如 repo 實際的 apps/web/package.json)，都不會被 bash 當成指令。
+// 這裡借用 runValidateInputsWithOutput 只是因為它會在暫存目錄裡建立檔案、以 bash 執行腳本、收集結束碼與輸出，和驗證輸入無關。
 func readVersionPackageJSONRun(t *testing.T, bash, definition, content string) scriptResult {
 	t.Helper()
-	if !strings.HasSuffix(content, "\n") {
-		content += "\n"
-	}
-	script := definition + "\nread_version <<'" + readVersionPackageJSONDelimiter + "'\n" + content + readVersionPackageJSONDelimiter + "\n"
-	return runValidateInputs(t, bash, script, map[string]string{"VERSION_FORMAT": "package-json"})
+	script := definition + "\nread_version < " + readVersionPackageJSONInputPath + "\n"
+	result, _ := runValidateInputsWithOutput(t, bash, script, map[string]string{"VERSION_FORMAT": "package-json"}, map[string]string{readVersionPackageJSONInputPath: content})
+	return result
 }
 
 // spectra-scenario: delivery-pipelines / Refuse a web version that cannot be read consistently / Reading the web version

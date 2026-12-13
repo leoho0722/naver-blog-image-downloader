@@ -19,7 +19,7 @@ Web 的上線流程比另外三條發版線鬆很多，正式網站可能跑著�
 
 讓 Web 和另外三條線走同一個形狀：先過 CI，再過版號關卡，然後部署，最後建立 tag 與 Release。
 
-- **部署只經過 Web CD**：`deploy-pages.yml` 改成只接受 `workflow_call`，拿掉 `push` 與 `workflow_dispatch`，由 Web CD 在版號關卡之後呼叫。它建置的是 Web CI 驗證過的那個 commit（`workflow_run.head_sha`），建置的 job 先確認 commit 位於 main。Pages 部署成功之後，才以 `01-share-release-workflow`（#146，已合併）抽出的 `.github/workflows/release-component.yml` 建立 `web-v<版號>` tag 與 Release。tag 因此就等於線上版本，代價是任何 Web 修改都要 bump 才會上線。
+- **部署只經過 Web CD**：`deploy-pages.yml` 改成只接受 `workflow_call`，拿掉 `push` 與 `workflow_dispatch`，由 Web CD 在版號關卡之後呼叫。它建置的是 Web CI 驗證過的那個 commit（`workflow_run.head_sha`），建置的 job 先確認 commit 位於 main。Pages 部署成功之後，才以 `01-share-release-workflow`（#146，已合併）抽出的 `.github/workflows/release-component.yml` 建立 `web-v<版號>` tag 與 Release。每個 tag 因此都對應一次成功的部署（發版失敗時線上可能比最新的 tag 新），代價是任何 Web 修改都要 bump 才會上線。
 - **Web CD 套用同一套比對規則**：版號關卡的步驟和 `deploy-component.yml` 的 build job 逐字相同，由看守測試確認，包含：
   - 讀版號、檢查 tag
   - 建置前比對部署內容和 main

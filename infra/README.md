@@ -586,7 +586,7 @@ workflow 層級權限是 `{}`，各 job 只宣告自己需要的權限，三個 
 2. **pages**（呼叫 `deploy-pages.yml`）：`version` 沒有略過才執行。它的 `build` job（`contents: read`、`packages: read`）建置 Web CI 驗證過的那個 commit（不是 `main` 當下最新的 commit），組成 Pages artifact；`deploy` job（只有 `pages: write` 與 `id-token: write`，宣告 `environment: github-pages`，不 checkout、不執行 repo 的程式）部署到 GitHub Pages。
 3. **release**（呼叫 `release-component.yml`，只有 `contents: write`）：`pages` 成功才執行；在已部署的 commit 上建立 `web-v<version>` tag 與 Release「Web v<version>」，Release Notes 涵蓋 `apps/web` 自上一個 `web-v` tag 以來的 commit，建立 tag 之前再比對一次部署內容和 `main`。
 
-`pages` 失敗時 `release` 不會執行，所以不會建立 tag 與 Release，網站維持原本的內容；`web-v<version>` tag 因此就等於線上版本。
+`pages` 失敗時 `release` 不會執行，所以不會建立 tag 與 Release，網站維持原本的內容。保證是單向的：**每個 `web-v` tag 都對應一次成功的部署**，但最新的 `web-v` tag 不一定是線上版本。`pages` 成功、`release` 失敗時（例如建立 tag 前的比對失敗），新網站已經上線，最新的 tag 仍指向上一版。要確認線上是哪個 commit，看最後一次 `pages` 成功的 Web CD run：它的「pages / Build Pages artifact」裡 `Verify commit is on main` 印出的完整 SHA 就是線上網站的 commit；不要只看 tag。
 
 **任何 Web 修改都要 bump `apps/web/package.json` 的版號才會上線**：沒有 bump 的修改合併後，Web CD 會略過，網站不更新。這裡的「Web 修改」指部署內容：`apps/web` 整個目錄，扣掉 `apps/web/src/__tests__`（測試檔）、`apps/web/CLAUDE.md` 與 `apps/web/.env.example`，這三處不會進到建置結果，只改它們不需要 bump。`vite.config.ts`、`package.json`、`pnpm-lock.yaml`、`.npmrc`、`.node-version`、`tsconfig.json`、`index.html`、`public/` 與 `src/`（測試除外）都算部署內容；只改 `vite.config.ts` 裡的測試設定也會被當成部署內容的變更，這是保守的取捨：漏算會讓修正永遠不上線，多算只會多一次提醒。
 

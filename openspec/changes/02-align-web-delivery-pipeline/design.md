@@ -25,7 +25,7 @@
 
 **Goals:**
 
-- GitHub Pages 只由 Web CD 部署，順序是 Web CI 成功 → 版號關卡 → 建置與部署 → 建立 tag 與 Release；`web-v<版號>` 等於線上版本。
+- GitHub Pages 只由 Web CD 部署，順序是 Web CI 成功 → 版號關卡 → 建置與部署 → 建立 tag 與 Release；每個 `web-v<版號>` 都對應一次成功的部署（單向：`release` 失敗時新網站已上線、最新的 tag 仍是上一版，線上的 commit 以最後一次 `pages` 成功的 run 為準）。
 - Web CD 套用另外三條線同一套部署內容比對與略過時的提醒，步驟逐字相同，由看守測試確認。
 - Web CD 的權限、concurrency 與來源條件和另外三條線同一個形狀。
 - Node 與 pnpm 的版本只寫一處。
