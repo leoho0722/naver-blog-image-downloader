@@ -84,6 +84,46 @@ const (
 	backendWarnStepName = "Warn if main's version is unreleased"
 	// backendReleaseTitle 是 release job 建立 Release 的標題：元件名稱加上版號，元件名稱由呼叫端傳入。
 	backendReleaseTitle = "${{ inputs.component_name }} v${{ needs.deploy.outputs.version }}"
+	// backendVerifyContentStepName 是 build job 裡「要部署時，部署內容必須等於 origin/main」的步驟名稱，緊接在版號步驟 (Extract version and check release tag) 之後。
+	backendVerifyContentStepName = "Verify deployed content matches main"
+	// backendVerifyContentAgainStepName 是 deploy job 裡取得 AWS 憑證之前再比對一次部署內容的步驟名稱，緊接在 Verify version is still declared on main 之後。
+	backendVerifyContentAgainStepName = "Verify deployed content still matches main"
+	// backendWarnContentStepName 是 build job 裡「略過時，部署內容和已發布的 tag 不同就輸出 warning」的步驟名稱，緊接在 Warn if main's version is unreleased 之後。
+	backendWarnContentStepName = "Warn if deployed content changed since the release tag"
+	// backendVerifyContentBeforeReleaseStepName 是 release job 裡「建立 tag 之前，部署內容必須還是等於 origin/main」的步驟名稱，緊接在 Generate release notes 之後、Create release 之前。
+	backendVerifyContentBeforeReleaseStepName = "Verify deployed content still matches main before release"
+	// backendGenerateNotesStepName 是 release job 裡產生 Release Notes 的步驟名稱，新的比對步驟排在它之後 (它可能要數分鐘，放在它之後才能把殘留的時間窗縮到最短)。
+	backendGenerateNotesStepName = "Generate release notes"
+	// backendCreateReleaseStepName 是 release job 裡建立 tag 與 Release 的步驟名稱，新的比對步驟緊接在它的前一步。
+	backendCreateReleaseStepName = "Create release"
+	// backendContentCheckCondition 是 build job 裡比對部署內容的步驟的 if：版號步驟輸出 skip 是 false (要部署) 時才執行。
+	backendContentCheckCondition = "steps.version.outputs.skip == 'false'"
+	// backendInputsStepID 是 build job 裡驗證輸入的步驟 (Validate inputs) 的 id：它輸出 deploy_content_paths 給後面的步驟與 job 輸出使用。
+	backendInputsStepID = "inputs"
+	// backendContentPathsOutput 是驗證輸入的步驟與 build job 的輸出名稱：部署內容，多行，每行一個 git pathspec。
+	backendContentPathsOutput = "deploy_content_paths"
+	// backendBuildContentPathsExpression 是 build job 的步驟取得部署內容的運算式：取自驗證輸入的步驟的輸出。
+	backendBuildContentPathsExpression = "${{ steps.inputs.outputs.deploy_content_paths }}"
+	// backendDeployContentPathsExpression 是 deploy job 的步驟取得部署內容的運算式：取自 build job 的輸出。
+	backendDeployContentPathsExpression = "${{ needs.build.outputs.deploy_content_paths }}"
+	// backendReleaseContentPathsExpression 是 release job 的步驟取得部署內容的運算式：取自 deploy job 的輸出 (deploy job 再轉交 build job 的輸出，release 仍只依賴 deploy)。
+	backendReleaseContentPathsExpression = "${{ needs.deploy.outputs.deploy_content_paths }}"
+	// backendReleaseVersionExpression 是 release job 的比對步驟取得這次部署的版號的運算式：取自 deploy job 的輸出 version。
+	backendReleaseVersionExpression = "${{ needs.deploy.outputs.version }}"
+	// backendVersionFileExpression 是步驟取得版號檔路徑的運算式：取自呼叫端傳入的輸入 version_file。
+	backendVersionFileExpression = "${{ inputs.version_file }}"
+	// backendVersionFormatExpression 是步驟取得版號檔讀取方式的運算式：取自呼叫端傳入的輸入 version_format。
+	backendVersionFormatExpression = "${{ inputs.version_format }}"
+	// backendRunAttemptOutput 是 deploy job 的輸出名稱：deploy job 部署時是第幾次執行，release 的比對步驟拿它和自己的執行次數比，才分得出同一次執行或只重跑 release。
+	backendRunAttemptOutput = "run_attempt"
+	// backendRunAttemptExpression 是執行次數的運算式：deploy job 的輸出 run_attempt 取自它，release 的比對步驟自己的 RUN_ATTEMPT 也取自它。
+	backendRunAttemptExpression = "${{ github.run_attempt }}"
+	// backendDeployRunAttemptExpression 是 release 的比對步驟取得 deploy job 執行次數的運算式：取自 deploy job 的輸出 run_attempt。
+	backendDeployRunAttemptExpression = "${{ needs.deploy.outputs.run_attempt }}"
+	// backendTagExpression 是略過時的提醒步驟取得已發布 tag 的運算式：取自版號步驟的輸出。
+	backendTagExpression = "${{ steps.version.outputs.tag }}"
+	// imageSourceExcludePrefix 是 image_source_paths 裡排除一個路徑的前綴 (git pathspec 的排除寫法)。
+	imageSourceExcludePrefix = ":(exclude)"
 )
 
 // backendCDJobs 是 reusable workflow 依序擁有的三個 job，不多也不少。
@@ -95,7 +135,8 @@ var backendImageInputs = []string{"dockerfile_path", "build_context", "ecr_repos
 
 // backendDeployInputs 是 reusable workflow 的輸入介面：鍵是輸入名稱，值表示是否必填。
 // 涵蓋元件名稱、版號檔路徑與讀取方式、tag 前綴、區域、依序更新的 stack 清單、
-// Release Notes 路徑、版號已發布時的處理，以及選填的輸入：Dockerfile 與建置目錄、ECR repository (三個映像輸入，都填或都不填)
+// Release Notes 路徑、版號已發布時的處理，以及選填的輸入：Dockerfile 與建置目錄、ECR repository (三個映像輸入，都填或都不填)、
+// 映像來源 (image_source_paths，有映像時必填、沒有映像時必須留空，由驗證輸入的步驟檢查)
 // 與略過時要留意的路徑。Backend Go CD 與其他呼叫端只靠這些輸入呼叫它。
 var backendDeployInputs = map[string]bool{
 	"component_name":      true,
@@ -105,6 +146,7 @@ var backendDeployInputs = map[string]bool{
 	"dockerfile_path":     false,
 	"build_context":       false,
 	"ecr_repository":      false,
+	"image_source_paths":  false,
 	"aws_region":          true,
 	"stacks":              true,
 	"release_notes_paths": true,
@@ -208,6 +250,30 @@ var inputReference = regexp.MustCompile(`\binputs\.([A-Za-z0-9_]+)`)
 var backendProductionStacks = []productionStack{
 	{"prod-photo-resources", "infra/photo-resources.yaml", "infra/params/prod-photo-resources.json", backendImageParameter},
 }
+
+// backendImageSourcePaths 是 Backend CD 呼叫端傳入的 image_source_paths (design 的表格)，順序固定：映像建置真正用到的來源，
+// 必須和 apps/backend/.dockerignore 放行的檔案一致 (Dockerfile、pyproject.toml、uv.lock 與 src/)，再加上 .dockerignore 本身，日後改 Dockerfile 或 .dockerignore 時要一起改。
+var backendImageSourcePaths = []string{
+	// Dockerfile 本身
+	"apps/backend/Dockerfile",
+	// .dockerignore 本身：它決定 src 底下哪些檔案進入建置目錄，只改它也會改變映像內容，所以它也算部署內容
+	"apps/backend/.dockerignore",
+	// 依賴宣告 (Dockerfile 的 uv sync 依它安裝)
+	"apps/backend/pyproject.toml",
+	// 依賴的鎖定版本
+	"apps/backend/uv.lock",
+	// Python 程式碼
+	"apps/backend/src",
+}
+
+// backendDeployContentPaths 是 Backend CD 的部署內容 (design 的表格)，也就是驗證輸入的步驟輸出的 deploy_content_paths：
+// 先是 photo-resources stack 的模板與正式參數檔，再接 backendImageSourcePaths。
+var backendDeployContentPaths = slices.Concat([]string{
+	// photo-resources 的模板
+	"infra/photo-resources.yaml",
+	// photo-resources 的正式參數檔
+	"infra/params/prod-photo-resources.json",
+}, backendImageSourcePaths)
 
 // loadBackendCD 載入 reusable workflow (build、deploy、release 三個 job 都在這裡)，並解析三個 job 的步驟 (回傳的 map 以 job 名稱為鍵)。
 func loadBackendCD(t *testing.T) (*contract.Workflow, map[string][]stepView) {
@@ -1309,6 +1375,8 @@ func TestDeployComponentWorkflowFailsWhenReleaseTagExistsInFailMode(t *testing.T
 // 建置、儲存與上傳映像的步驟只在 skip 不是 true 而且有映像時執行 (有沒有映像見 TestDeployComponentWorkflowImageStepsNeedImage)，輸出略過說明的步驟只在 skip 是 true 時執行 (說明以 ::notice:: 輸出，
 // 並以 git rev-list --count 註明自該 tag 以來指定的路徑有沒有變更)；
 // deploy 的 if 在四個來源條件之外多一個「skip 不是 true」的條件，release 依賴 deploy，所以也跟著略過；build 與 release 的 if 沒有這個條件。
+// build job 裡只有一個步驟的 if 不是上面兩種：比對部署內容的 Verify deployed content matches main，if 是 steps.version.outputs.skip == 'false' (只在要部署時執行)，
+// 它的位置與其他細節由 TestDeployComponentWorkflowContentChecksPlacement 檢查。
 func TestBackendCDReservesSkipForExistingTag(t *testing.T) {
 	workflow, steps := loadBackendCD(t)
 	version := mustStepByID(t, steps["build"], "build", "version")
@@ -1335,8 +1403,10 @@ func TestBackendCDReservesSkipForExistingTag(t *testing.T) {
 		if isImageStep && step.If != backendSkipStepCondition {
 			t.Errorf("步驟 %q 的 if 必須是 %q (版號已發布而略過時、或沒有映像時不建置、不上傳)，實際是 %q", step.Name, backendSkipStepCondition, step.If)
 		}
-		if !isImageStep && step.If != "" && step.If != backendSkipReportCondition {
-			t.Errorf("步驟 %q 有預期之外的 if (%q)：輸入檢查、版號步驟等不能因為略過而不執行 (版號步驟裡 main 版號的比對只在沒有略過時執行，那是步驟內部的判斷，不是步驟的 if)", step.Name, step.If)
+		// 唯一的例外是比對部署內容的步驟 (Verify deployed content matches main)：它只在沒有略過 (skip 是 false，要部署) 時執行，if 必須逐字是 backendContentCheckCondition
+		isContentCheck := step.Name == backendVerifyContentStepName && step.If == backendContentCheckCondition
+		if !isImageStep && step.If != "" && step.If != backendSkipReportCondition && !isContentCheck {
+			t.Errorf("步驟 %q 有預期之外的 if (%q)：輸入檢查、版號步驟等不能因為略過而不執行 (版號步驟裡 main 版號的比對只在沒有略過時執行，那是步驟內部的判斷，不是步驟的 if；只有比對部署內容的步驟 %q 的 if 是 %q)", step.Name, step.If, backendVerifyContentStepName, backendContentCheckCondition)
 		}
 	}
 	report := mustStepByName(t, steps["build"], "build", backendReportStepName)
@@ -1469,7 +1539,7 @@ func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
 		if reads := findCommands(guard.Run, "read_version"); len(reads) != 2 {
 			t.Errorf("build job 的版號步驟必須呼叫 read_version 兩次 (這次 commit 與 main 各一次)，實際有 %d 次", len(reads))
 		}
-		// 不執行語言環境：pyproject 只以 sed 讀 [project] 區段的 version，樣式和 deploy job 的相同 (三份 read_version 統一用 sed)，
+		// 不執行語言環境：pyproject 只以 sed 讀 [project] 區段的 version，樣式和 deploy job 的相同 (四份 read_version 統一用 sed)，
 		// 這樣版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗，不會等到 deploy 才發現
 		if pythons := findCommands(guard.Run, "python3"); len(pythons) != 0 {
 			t.Errorf("build job 的版號步驟不能執行語言環境 (python3)：版號改以 sed 讀取，和 deploy job 相同，實際有 %q", pythons)
@@ -1535,7 +1605,7 @@ func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
 	})
 }
 
-// deploySedScriptPattern 把三份 read_version 讀 pyproject 版號的 sed 指令稿拆成三段：範圍的起點樣式、範圍的終點樣式，以及範圍內的替換樣式。
+// deploySedScriptPattern 把四份 read_version 讀 pyproject 版號的 sed 指令稿拆成三段：範圍的起點樣式、範圍的終點樣式，以及範圍內的替換樣式。
 // 指令稿的格式是 /起點/,/終點/{s/樣式/\1/p;}，三段樣式都不含 /，所以以 [^/]+ 取出。
 var deploySedScriptPattern = regexp.MustCompile(`^/([^/]+)/,/([^/]+)/\{s/([^/]+)/\\1/p;\}$`)
 
@@ -1553,7 +1623,7 @@ func deploySedToRegexp(basic string) (*regexp.Regexp, error) {
 	return regexp.Compile(strings.NewReplacer(`\(`, `(`, `\)`, `)`).Replace(basic))
 }
 
-// deploySedVersions 模擬三份 read_version 讀 pyproject 版號的 sed 指令稿 (最早是 deploy job 的寫法，現在三份相同)，回傳它會印出的每一行 (也就是每個符合的行取出的版號)。
+// deploySedVersions 模擬四份 read_version 讀 pyproject 版號的 sed 指令稿 (最早是 deploy job 的寫法，現在四份相同)，回傳它會印出的每一行 (也就是每個符合的行取出的版號)。
 // sed 的做法是：從符合起點樣式的行 (這裡是 [project]) 開始，到下一個符合終點樣式的行 (任何以 [ 開頭的行) 為止，
 // 只對範圍內的行做替換；整行符合替換樣式時，印出括號裡的內容 (\1)。終點樣式從起點的下一行才開始比對，終點那一行仍在範圍內。
 // 指令稿的格式不符，或樣式無法轉成 Go 的正規表示式時回傳錯誤。
@@ -1597,18 +1667,18 @@ func deploySedVersions(script, pyproject string) ([]string, error) {
 	return versions, nil
 }
 
-// TestBackendCDDeploySedReadsPyprojectVersion 確認三份 read_version (build 的版號步驟、略過時輸出 warning 的步驟、deploy 的比對步驟) 共用的 sed，
+// TestBackendCDDeploySedReadsPyprojectVersion 確認四份 read_version (build 的版號步驟、略過時輸出 warning 的步驟、deploy 的比對步驟、release 的比對步驟) 共用的 sed，
 // 讀得到 apps/backend/pyproject.toml 的版號。
-// 三份都以 sed 只比對 [project] 區段裡 version = "X.Y.Z" (雙引號) 的那一行，不執行任何語言環境 (deploy job 持有 AWS 憑證，不能執行語言環境)；
-// 版號如果改成單引號，或在 [project] 裡寫成別的格式，三份都讀不到版號：build job 在建置映像之前就會失敗，不會等到 deploy 才失敗，這個測試先在 CI 擋下來。
-// sed 指令稿不是另外抄一份：測試從三個步驟 (versionReaderSteps) 各取出實際的指令稿 (pyprojectSedScript，找 sed 指令中含有 ^\[project\] 的 token)，
-// 要求三份相同 (三份 read_version 逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，這裡再從指令稿確認)，
+// 四份都以 sed 只比對 [project] 區段裡 version = "X.Y.Z" (雙引號) 的那一行，不執行任何語言環境 (deploy job 持有 AWS 憑證，不能執行語言環境)；
+// 版號如果改成單引號，或在 [project] 裡寫成別的格式，四份都讀不到版號：build job 在建置映像之前就會失敗，不會等到 deploy 才失敗，這個測試先在 CI 擋下來。
+// sed 指令稿不是另外抄一份：測試從四個步驟 (versionReaderSteps) 各取出實際的指令稿 (pyprojectSedScript，找 sed 指令中含有 ^\[project\] 的 token)，
+// 要求四份相同 (四份 read_version 逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，這裡再從指令稿確認)，
 // 再把樣式從 sed 的基本正規表示式轉成 Go 的正規表示式 (deploySedToRegexp)，對呼叫端傳入的版號檔逐行模擬 sed 的範圍與替換 (deploySedVersions)。
 // 要求 [project] 範圍內剛好有一行符合 (沒有或多於一行，都讀不到合法的版號)，而且取出的版號是 X.Y.Z 三段版號。
 func TestBackendCDDeploySedReadsPyprojectVersion(t *testing.T) {
 	_, steps := loadBackendCD(t)
 
-	// script 是三份 read_version 共用的 sed 指令稿 (含 ^\[project\] 的那個 token)；三個步驟的指令稿必須相同，以第一份來模擬
+	// script 是四份 read_version 共用的 sed 指令稿 (含 ^\[project\] 的那個 token)；四個步驟的指令稿必須相同，以第一份來模擬
 	script := ""
 	for _, reader := range versionReaderSteps(t, steps) {
 		got := pyprojectSedScript(reader.step.Run)
@@ -1618,7 +1688,7 @@ func TestBackendCDDeploySedReadsPyprojectVersion(t *testing.T) {
 		if script == "" {
 			script = got
 		} else if got != script {
-			t.Errorf("%s的 sed 指令稿 %q 和其他步驟的 %q 不同：三份 read_version 必須以同一個 sed 樣式讀版號", reader.where, got, script)
+			t.Errorf("%s的 sed 指令稿 %q 和其他步驟的 %q 不同：四份 read_version 必須以同一個 sed 樣式讀版號", reader.where, got, script)
 		}
 	}
 
@@ -1640,18 +1710,18 @@ func TestBackendCDDeploySedReadsPyprojectVersion(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	if len(versions) != 1 {
-		t.Fatalf("三份 read_version 共用的 sed 在 %s 的 [project] 區段必須剛好讀到一行版號，實際讀到 %d 行 (%q)：版號必須以雙引號書寫，寫成 version = \"X.Y.Z\"，否則 build 的版號步驟與 deploy 的比對步驟都會讀不到版號而失敗", inputs["version_file"], len(versions), versions)
+		t.Fatalf("四份 read_version 共用的 sed 在 %s 的 [project] 區段必須剛好讀到一行版號，實際讀到 %d 行 (%q)：版號必須以雙引號書寫，寫成 version = \"X.Y.Z\"，否則 build 的版號步驟、deploy 與 release 的比對步驟都會讀不到版號而失敗", inputs["version_file"], len(versions), versions)
 	}
 	if !backendGoVersionPattern.MatchString(versions[0]) {
-		t.Errorf("三份 read_version 共用的 sed 從 %s 讀到的版號必須是 X.Y.Z 三段版號，實際是 %q", inputs["version_file"], versions[0])
+		t.Errorf("四份 read_version 共用的 sed 從 %s 讀到的版號必須是 X.Y.Z 三段版號，實際是 %q", inputs["version_file"], versions[0])
 	}
 }
 
-// TestDeploySedVersions 確認模擬三份 read_version 的 sed (deploySedVersions) 本身的行為，
+// TestDeploySedVersions 確認模擬四份 read_version 的 sed (deploySedVersions) 本身的行為，
 // 讓上面檢查實際 pyproject 的測試有依據：雙引號的版號讀得到 (等號兩邊的空白不拘)，單引號、沒有版號、
 // 只出現在 [project] 以外區段的版號都讀不到；指令稿格式不符與樣式含有沒有跳脫的括號時回傳錯誤。
 func TestDeploySedVersions(t *testing.T) {
-	// script 是和三份 read_version 相同的 sed 指令稿
+	// script 是和四份 read_version 相同的 sed 指令稿
 	script := `/^\[project\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}`
 	cases := []struct {
 		// name 是案例名稱
@@ -1699,22 +1769,23 @@ type versionReaderStep struct {
 	step stepView
 }
 
-// versionReaderSteps 回傳 reusable workflow 裡各自定義一份 read_version 的三個步驟，順序固定：
+// versionReaderSteps 回傳 reusable workflow 裡各自定義一份 read_version 的四個步驟，順序固定：
 // build job 的版號步驟 (Extract version and check release tag)、build job 略過時輸出 warning 的步驟 (Warn if main's version is unreleased)、
-// deploy job 的比對步驟 (Verify version is still declared on main)。
-// GitHub Actions 的步驟之間不能共用 shell 函式，所以三個步驟各留一份，三份必須逐字相同 (見 TestDeployComponentWorkflowReadVersionIsIdentical)。
+// deploy job 的比對步驟 (Verify version is still declared on main)、release job 建立 tag 前的比對步驟 (Verify deployed content still matches main before release)。
+// GitHub Actions 的步驟之間不能共用 shell 函式，所以四個步驟各留一份，四份必須逐字相同 (見 TestDeployComponentWorkflowReadVersionIsIdentical)。
 func versionReaderSteps(t *testing.T, steps map[string][]stepView) []versionReaderStep {
 	t.Helper()
 	return []versionReaderStep{
 		{"build job 的版號步驟", mustStepByID(t, steps["build"], "build", "version")},
 		{"build job 的 " + backendWarnStepName + " 步驟", mustStepByName(t, steps["build"], "build", backendWarnStepName)},
 		{"deploy job 的比對步驟", mainVersionGuard(t, "deploy", steps["deploy"])},
+		{"release job 的 " + backendVerifyContentBeforeReleaseStepName + " 步驟", mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)},
 	}
 }
 
 // readVersionDefinition 取出 run 裡 read_version 函式定義的全文：從 read_version() { 那一行到下一個單獨一行的 } (含這兩行，行與行之間以換行接起來)。
 // run 是 YAML 區塊文字，縮排已被去掉，函式定義寫在最外層，所以標頭與結尾都在最左邊；標頭與結尾行尾的空白不影響判斷，
-// 函式裡面的內容則原樣回傳 (包含裡面的註解)，讓三份定義可以逐字比較。
+// 函式裡面的內容則原樣回傳 (包含裡面的註解)，讓四份定義可以逐字比較。
 // 找不到定義，或定義沒有結尾時第二個回傳值是 false。
 func readVersionDefinition(run string) (string, bool) {
 	lines := strings.Split(run, "\n")
@@ -1779,7 +1850,7 @@ func failingCommandsOutsideIf(run string) []string {
 }
 
 // TestReadVersionDefinition 確認取出 read_version 函式定義的 readVersionDefinition 本身的行為，
-// 讓逐字比對三份定義的測試有依據：取出從標頭到結尾的全文 (含裡面的內容與註解)，找不到標頭或結尾時回報找不到。
+// 讓逐字比對四份定義的測試有依據：取出從標頭到結尾的全文 (含裡面的內容與註解)，找不到標頭或結尾時回報找不到。
 func TestReadVersionDefinition(t *testing.T) {
 	if got, ok := readVersionDefinition("a\nread_version() {\n  # 註解\n  sed -n 1p\n}\nb"); !ok || got != "read_version() {\n  # 註解\n  sed -n 1p\n}" {
 		t.Errorf("必須取出從 read_version() { 到結尾 } 的全文，實際是 %q (找到：%v)", got, ok)
@@ -1824,13 +1895,14 @@ func TestFailingCommandsOutsideIf(t *testing.T) {
 	}
 }
 
-// TestDeployComponentWorkflowReadVersionIsIdentical 確認三份 read_version 逐字相同：
-// build 的版號步驟 (Extract version and check release tag)、略過時輸出 warning 的步驟、deploy 的比對步驟 (Verify version is still declared on main) 各定義一份。
+// TestDeployComponentWorkflowReadVersionIsIdentical 確認四份 read_version 逐字相同：
+// build 的版號步驟 (Extract version and check release tag)、略過時輸出 warning 的步驟、deploy 的比對步驟 (Verify version is still declared on main)、
+// release 建立 tag 前的比對步驟 (Verify deployed content still matches main before release) 各定義一份。
 // GitHub Actions 的步驟之間不能共用 shell 函式 (抽成腳本檔或本機 action 會從被部署的 commit 讀程式；放進環境變數再 eval，
-// actionlint、shellcheck 與這裡的測試都看不到函式內容)，所以保留三份，由這個測試綁住：
+// actionlint、shellcheck 與這裡的測試都看不到函式內容)，所以保留四份，由這個測試綁住：
 // 從 read_version() { 到結尾的 }，連裡面的註解都逐字相同；
-// 三份都不執行語言環境 (沒有 python3 或 tomllib)，只以 sed 讀版號，所以版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗；
-// 三個步驟的 VERSION_FORMAT 都取自呼叫端的輸入 (函式依它決定怎麼讀)。
+// 四份都不執行語言環境 (沒有 python3 或 tomllib)，只以 sed 讀版號，所以版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗；
+// 四個步驟的 VERSION_FORMAT 都取自呼叫端的輸入 (函式依它決定怎麼讀)。
 // sed 的樣式讀不讀得到實際的 pyproject 版號，由 TestBackendCDDeploySedReadsPyprojectVersion 檢查。
 func TestDeployComponentWorkflowReadVersionIsIdentical(t *testing.T) {
 	_, steps := loadBackendCD(t)
@@ -1847,12 +1919,12 @@ func TestDeployComponentWorkflowReadVersionIsIdentical(t *testing.T) {
 			continue
 		}
 		if strings.Contains(definition, "python3") || strings.Contains(definition, "tomllib") {
-			t.Errorf("%s的 read_version 不能執行語言環境 (python3、tomllib)：三份都只以 sed 讀版號，實際的定義是 %q", reader.where, definition)
+			t.Errorf("%s的 read_version 不能執行語言環境 (python3、tomllib)：四份都只以 sed 讀版號，實際的定義是 %q", reader.where, definition)
 		}
 		if !haveWant {
 			want, haveWant = definition, true
 		} else if definition != want {
-			t.Errorf("%s的 read_version 和其他步驟的不同：三份必須逐字相同 (連註解也一樣)\n實際：\n%s\n其他步驟：\n%s", reader.where, definition, want)
+			t.Errorf("%s的 read_version 和其他步驟的不同：四份必須逐字相同 (連註解也一樣)\n實際：\n%s\n其他步驟：\n%s", reader.where, definition, want)
 		}
 	}
 }
@@ -2794,7 +2866,7 @@ func backendImageStepsOf(steps []stepView) []stepView {
 //     這三個步驟的 if 逐字等於 backendSkipStepCondition，那個逐字比對在 TestBackendCDReservesSkipForExistingTag，這裡只確認兩個條件都含有、而且沒有 ||；
 //   - deploy job 的 Download image artifact、Load built image、Login to Amazon ECR、Push image to ECR，if 逐字等於 backendHasImageCondition
 //     (和 build job 的逐字比對一樣)，多加任何文字 (例如 && false、|| 或 always()) 都會被擋下，沒有映像時這四個步驟都不執行；
-//   - deploy job 其他的步驟 (含 Verify version is still declared on main、Check account ID secret、Configure AWS credentials、Update production stacks) 沒有 if，
+//   - deploy job 其他的步驟 (含 Verify version is still declared on main、Verify deployed content still matches main、Check account ID secret、Configure AWS credentials、Update production stacks) 沒有 if，
 //     不論有沒有映像都執行：版號關卡、帳號 ID 檢查、OIDC 與更新 stack 不能因為沒有映像而被略過；
 //   - 三個 job 的 if 沒有映像條件 (沒有映像時 job 仍要執行)，job 的名稱不變 (Build image、Deploy to production、Release Notes & GitHub Release)。
 func TestDeployComponentWorkflowImageStepsNeedImage(t *testing.T) {
@@ -2840,7 +2912,7 @@ func TestDeployComponentWorkflowImageStepsNeedImage(t *testing.T) {
 		}
 	}
 	// 明確點名不論有沒有映像都要執行的步驟，確認它們還在 (改名或刪除時要同步更新這個測試)
-	for _, name := range []string{"Verify commit is on main", "Verify version is still declared on main", "Check account ID secret", "Configure AWS credentials", "Update production stacks"} {
+	for _, name := range []string{"Verify commit is on main", "Verify version is still declared on main", backendVerifyContentAgainStepName, "Check account ID secret", "Configure AWS credentials", "Update production stacks"} {
 		mustStepByName(t, steps["deploy"], "deploy", name)
 	}
 
@@ -2853,5 +2925,325 @@ func TestDeployComponentWorkflowImageStepsNeedImage(t *testing.T) {
 		if name, _ := textAt(job, "name"); name != backendJobNames[jobName] {
 			t.Errorf("job %s 的名稱必須是 %q (名稱不隨有沒有映像而改變)，實際是 %q", jobName, backendJobNames[jobName], name)
 		}
+	}
+}
+
+// requireImageSourcePaths 確認一條有映像的發版線，呼叫端傳入的 image_source_paths 依序剛好是 want (design 的表格)，而且每一行都符合規定：
+//   - 至少有一行不是排除行 (沒有 :(exclude) 前綴)；
+//   - 每一行 (去掉排除前綴之後) 是建置目錄本身，或它底下的路徑；
+//   - 沒有萬用字元的行指到的路徑真的存在 (打錯字時，比對會悄悄漏掉那個路徑，卻沒有任何失敗)。
+//
+// 這些規則在 reusable workflow 的驗證輸入步驟也會檢查 (見 image_inputs_behavior_test.go)，這裡確認的是呼叫端實際傳入的值；line 是發版線的名稱，只用在失敗訊息。
+func requireImageSourcePaths(t *testing.T, line string, inputs map[string]string, want []string) {
+	t.Helper()
+	got := inputLines(inputs["image_source_paths"])
+	if !slices.Equal(got, want) {
+		t.Errorf("%s 呼叫端傳入的 image_source_paths 必須依序剛好是 %q (design 的表格)，實際是 %q", line, want, got)
+	}
+
+	// included 是不是排除行的行數
+	included := 0
+	for _, path := range got {
+		body, excluded := strings.CutPrefix(path, imageSourceExcludePrefix)
+		if !excluded {
+			included++
+		}
+		if !pathContains(inputs["build_context"], body) {
+			t.Errorf("%s 的映像來源 %q 必須是建置目錄 %s 本身或它底下的路徑", line, path, inputs["build_context"])
+		}
+		if !strings.Contains(body, "*") {
+			requirePathsExist(t, line+" 的映像來源", []string{body})
+		}
+	}
+	if included == 0 {
+		t.Errorf("%s 的 image_source_paths 至少要有一行不是排除行，實際是 %q", line, got)
+	}
+}
+
+// TestBackendCDCallerPassesImageSourcePaths 確認 Backend CD 呼叫端傳入的 image_source_paths 依序剛好是 backendImageSourcePaths (design 的表格)：
+// apps/backend/Dockerfile、apps/backend/.dockerignore、apps/backend/pyproject.toml、apps/backend/uv.lock 與 apps/backend/src，
+// 後三項和 apps/backend/.dockerignore 放行的內容一致，.dockerignore 本身也算 (只改它也會改變映像內容)；
+// 這些路徑都在建置目錄 apps/backend 底下而且真的存在 (規則見 requireImageSourcePaths)。
+// 日後改 Dockerfile 或 .dockerignore 時，這份清單要一起改，否則部署內容的比對會漏掉新增的來源。
+func TestBackendCDCallerPassesImageSourcePaths(t *testing.T) {
+	requireImageSourcePaths(t, "Backend CD", backendCallerInputs(t), backendImageSourcePaths)
+}
+
+// TestDeployComponentWorkflowDeclaresImageSourcePaths 確認 reusable workflow 的新輸入 image_source_paths 與它的接線：
+//   - 輸入是選填的字串，預設值是空字串 (沒有映像的發版線不傳，必填與預設值的一般檢查見 TestDeployComponentWorkflowInterface)；
+//   - 驗證輸入的步驟 (Validate inputs) 有 id inputs，它的 env 的 IMAGE_SOURCE_PATHS 取自這個輸入；
+//   - build job 的輸出 deploy_content_paths 取自驗證輸入步驟的同名輸出，deploy job 才拿得到 (步驟實際寫出什麼，由 image_inputs_behavior_test.go 執行腳本檢查)。
+func TestDeployComponentWorkflowDeclaresImageSourcePaths(t *testing.T) {
+	workflow, steps := loadBackendCD(t)
+
+	declaration, ok := workflowCallDeclarations(workflow, "inputs")["image_source_paths"]
+	if !ok {
+		t.Fatalf("reusable workflow 必須宣告輸入 image_source_paths")
+	}
+	if declaration.Required {
+		t.Errorf("輸入 image_source_paths 必須是選填 (required: false)：沒有映像的發版線不會傳它")
+	}
+	if declaration.Type != "string" {
+		t.Errorf("輸入 image_source_paths 的 type 必須是 string，實際是 %q", declaration.Type)
+	}
+	if got, has := textAt(workflow.Document, "on", "workflow_call", "inputs", "image_source_paths", "default"); !has || got != "" {
+		t.Errorf("輸入 image_source_paths 的預設值必須是空字串 (default: \"\")，空字串代表沒有填，實際是 %q (有預設值：%v)", got, has)
+	}
+
+	validate := mustStepByName(t, steps["build"], "build", "Validate inputs")
+	if validate.ID != backendInputsStepID {
+		t.Errorf("驗證輸入的步驟必須有 id: %s (build job 的輸出 %s 取自它)，實際的 id 是 %q", backendInputsStepID, backendContentPathsOutput, validate.ID)
+	}
+	if got := validate.Env["IMAGE_SOURCE_PATHS"]; got != "${{ inputs.image_source_paths }}" {
+		t.Errorf("驗證輸入的步驟的 IMAGE_SOURCE_PATHS 必須取自輸入 image_source_paths，實際是 %q", got)
+	}
+	if got, _ := textAt(mustJob(t, workflow, "build"), "outputs", backendContentPathsOutput); got != backendBuildContentPathsExpression {
+		t.Errorf("build job 的輸出 %s 必須是 %s (取自驗證輸入的步驟)，實際是 %q", backendContentPathsOutput, backendBuildContentPathsExpression, got)
+	}
+}
+
+// requireContentCheckStep 確認一個部署內容步驟 (job 是 jobName) 是 run 步驟、沒有 continue-on-error、if 逐字等於 wantIf (空字串代表沒有 if)，
+// 而且 env 的鍵與值剛好是 wantEnv (不多也不少)。
+func requireContentCheckStep(t *testing.T, jobName string, step stepView, wantIf string, wantEnv map[string]string) {
+	t.Helper()
+	if step.Uses != "" || step.Run == "" {
+		t.Fatalf("job %s 的步驟 %q 必須是 run 步驟，不能呼叫 action (uses：%q)", jobName, step.Name, step.Uses)
+	}
+	if step.If != wantIf {
+		t.Errorf("job %s 的步驟 %q 的 if 必須是 %q，實際是 %q", jobName, step.Name, wantIf, step.If)
+	}
+	if !maps.Equal(step.Env, wantEnv) {
+		t.Errorf("job %s 的步驟 %q 的 env 必須剛好是 %v，實際是 %v", jobName, step.Name, wantEnv, step.Env)
+	}
+	if step.ContinueOnError != "" {
+		t.Errorf("job %s 的步驟 %q 不能設 continue-on-error (%s)", jobName, step.Name, step.ContinueOnError)
+	}
+}
+
+// TestDeployComponentWorkflowContentChecksPlacement 確認三個部署內容步驟的位置、條件與環境變數：
+//   - build job 的 Verify deployed content matches main 緊接在版號步驟 (Extract version and check release tag) 之後，if 是 steps.version.outputs.skip == 'false'
+//     (只在要部署時執行)，env 只有 DEPLOY_CONTENT_PATHS，取自驗證輸入的步驟 (steps.inputs.outputs.deploy_content_paths)；
+//   - build job 的 Warn if deployed content changed since the release tag 緊接在 Warn if main's version is unreleased 之後，if 和略過說明相同 (steps.version.outputs.skip == 'true')，
+//     env 只有 TAG (版號步驟輸出的 tag) 與 DEPLOY_CONTENT_PATHS；
+//   - deploy job 的 Verify deployed content still matches main 緊接在 Verify version is still declared on main 之後 (取得 AWS 憑證之前)，沒有 if，
+//     env 只有 DEPLOY_CONTENT_PATHS，取自 build job 的輸出 (needs.build.outputs.deploy_content_paths)。
+//
+// env 的鍵與運算式固定下來，行為測試 (content_check_behavior_test.go) 給步驟的環境變數才和 workflow 宣告的剛好相同。
+func TestDeployComponentWorkflowContentChecksPlacement(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	build, deploy := steps["build"], steps["deploy"]
+
+	version := mustStepByID(t, build, "build", "version")
+	verify := mustStepByName(t, build, "build", backendVerifyContentStepName)
+	if verify.Index != version.Index+1 {
+		t.Errorf("%s (第 %d 個步驟) 必須緊接在版號步驟 (第 %d 個步驟) 之後", backendVerifyContentStepName, verify.Index+1, version.Index+1)
+	}
+	requireContentCheckStep(t, "build", verify, backendContentCheckCondition, map[string]string{contentPathsEnvName: backendBuildContentPathsExpression})
+
+	warnMain := mustStepByName(t, build, "build", backendWarnStepName)
+	warn := mustStepByName(t, build, "build", backendWarnContentStepName)
+	if warn.Index != warnMain.Index+1 {
+		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後", backendWarnContentStepName, warn.Index+1, backendWarnStepName, warnMain.Index+1)
+	}
+	requireContentCheckStep(t, "build", warn, backendSkipReportCondition, map[string]string{
+		contentTagEnvName:   backendTagExpression,
+		contentPathsEnvName: backendBuildContentPathsExpression,
+	})
+
+	guard := mainVersionGuard(t, "deploy", deploy)
+	again := mustStepByName(t, deploy, "deploy", backendVerifyContentAgainStepName)
+	if again.Index != guard.Index+1 {
+		t.Errorf("%s (第 %d 個步驟) 必須緊接在 Verify version is still declared on main (第 %d 個步驟) 之後", backendVerifyContentAgainStepName, again.Index+1, guard.Index+1)
+	}
+	requireContentCheckStep(t, "deploy", again, "", map[string]string{contentPathsEnvName: backendDeployContentPathsExpression})
+	credentials, ok := findStep(deploy, func(step stepView) bool {
+		return strings.HasPrefix(step.Uses, "aws-actions/configure-aws-credentials@")
+	})
+	if !ok || again.Index >= credentials.Index {
+		t.Errorf("%s (第 %d 個步驟) 必須在取得 AWS 憑證之前：內容不同時不推送映像、不更新 stack", backendVerifyContentAgainStepName, again.Index+1)
+	}
+}
+
+// TestDeployComponentWorkflowContentChecksAreIdentical 確認 build job 的 Verify deployed content matches main 與 deploy job 的 Verify deployed content still matches main 兩份 run 腳本逐字相同
+// (連註解也一樣)：GitHub Actions 的步驟之間不能共用 shell 函式，所以各留一份，由這個測試綁住，兩份不會悄悄分岔
+// (和四份 read_version 的做法相同，見 TestDeployComponentWorkflowReadVersionIsIdentical)。
+func TestDeployComponentWorkflowContentChecksAreIdentical(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	build := mustStepByName(t, steps["build"], "build", backendVerifyContentStepName)
+	deploy := mustStepByName(t, steps["deploy"], "deploy", backendVerifyContentAgainStepName)
+
+	if build.Run == "" {
+		t.Fatalf("%s 必須是 run 步驟", backendVerifyContentStepName)
+	}
+	if build.Run != deploy.Run {
+		t.Errorf("%s (build job) 與 %s (deploy job) 的 run 腳本必須逐字相同 (連註解也一樣)\nbuild job：\n%s\ndeploy job：\n%s", backendVerifyContentStepName, backendVerifyContentAgainStepName, build.Run, deploy.Run)
+	}
+}
+
+// TestDeployComponentWorkflowContentVerificationFails 確認兩個比對步驟 (build 與 deploy) 的寫法會在內容不同時真的讓步驟失敗，沒有放行的寫法：
+//   - 自己以 git fetch 取得 origin 的 main (只有一個 git fetch，在比對之前)，不依賴前面步驟取得的結果；
+//   - 以 git diff --quiet origin/main HEAD -- <部署內容> 比對，只有一個；
+//   - 有 exit 1，沒有 || true 之類的寫法，也沒有 continue-on-error。
+//
+// 內容不同時的輸出、比對指令失敗時的處理等實際行為，由 content_check_behavior_test.go 執行腳本檢查。
+func TestDeployComponentWorkflowContentVerificationFails(t *testing.T) {
+	_, steps := loadBackendCD(t)
+
+	// checked 是兩個比對步驟：所在的 job 與步驟名稱
+	checked := []struct {
+		// job 是步驟所在的 job，也是子測試名稱。
+		job string
+		// name 是步驟名稱。
+		name string
+	}{
+		{"build", backendVerifyContentStepName},
+		{"deploy", backendVerifyContentAgainStepName},
+	}
+	for _, c := range checked {
+		t.Run(c.job, func(t *testing.T) {
+			step := mustStepByName(t, steps[c.job], c.job, c.name)
+			if step.ContinueOnError != "" {
+				t.Errorf("%s 不能設 continue-on-error (%s)：內容不同時 job 必須失敗", c.name, step.ContinueOnError)
+			}
+			if commandIndex(step.Run, "exit", "1") < 0 {
+				t.Errorf("%s 在內容不同時必須 exit 1", c.name)
+			}
+			if commandIndex(step.Run, "true") >= 0 || commandIndex(step.Run, ":") >= 0 {
+				t.Errorf("%s 不能以 || true 之類的寫法放行", c.name)
+			}
+
+			fetches := findCommands(step.Run, "git", "fetch")
+			if len(fetches) != 1 || !slices.Contains(fetches[0], "origin") || !slices.ContainsFunc(fetches[0], func(token string) bool {
+				return strings.Contains(token, "refs/heads/main")
+			}) {
+				t.Errorf("%s 必須自己以 git fetch 取得 origin 的 main (剛好一個)，實際的 git fetch 指令是 %q", c.name, fetches)
+			}
+			wantDiff := []string{"git", "diff", "--quiet", "origin/main", "HEAD", "--"}
+			diffs := findCommands(step.Run, "git", "diff", "--quiet")
+			if len(diffs) != 1 || len(diffs[0]) <= len(wantDiff) || !slices.Equal(diffs[0][:len(wantDiff)], wantDiff) {
+				t.Errorf("%s 必須剛好有一個 %s <部署內容> 的比對，實際的 git diff --quiet 指令是 %q", c.name, strings.Join(wantDiff, " "), diffs)
+			}
+			if fetchIndex, diffIndex := commandIndex(step.Run, "git", "fetch"), commandIndex(step.Run, "git", "diff"); fetchIndex < 0 || fetchIndex > diffIndex {
+				t.Errorf("%s 必須先 git fetch (位置 %d) 再比對 (git diff 位置 %d)", c.name, fetchIndex, diffIndex)
+			}
+		})
+	}
+}
+
+// TestDeployComponentWorkflowContentWarningNeverFails 確認略過時的提醒步驟 Warn if deployed content changed since the release tag 的結論一律是成功：
+// 略過照常成功，部署內容有沒有變更、比對成不成功，這個步驟都只輸出 warning，不會讓 build job 失敗而變成紅色結果。
+//   - 不設 continue-on-error (結論一律成功是靠指令只寫在 if 的條件裡，不是靠它)，沒有 exit 1 (或任何非 0 的 exit)；
+//   - 以 git diff --quiet "refs/tags/${TAG}" HEAD -- <部署內容> 比對 (剛好一個)：比對的是被檢查的 commit (HEAD) 與 tag，不是 origin/main。
+//
+// 比對失敗時的實際結論 (結束碼 0、輸出一行 warning) 由 content_check_behavior_test.go 的 TestContentWarnNeverFails 執行腳本檢查。
+func TestDeployComponentWorkflowContentWarningNeverFails(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	warn := mustStepByName(t, steps["build"], "build", backendWarnContentStepName)
+
+	if warn.ContinueOnError != "" {
+		t.Errorf("%s 不能設 continue-on-error (%s)：結論一律成功是靠指令只寫在 if 的條件裡，不是靠它", backendWarnContentStepName, warn.ContinueOnError)
+	}
+	if commandIndex(warn.Run, "exit", "1") >= 0 {
+		t.Errorf("%s 不能有 exit 1 (結論一律成功)", backendWarnContentStepName)
+	}
+	for _, command := range findCommands(warn.Run, "exit") {
+		if !slices.Equal(command, []string{"exit", "0"}) {
+			t.Errorf("%s 的 exit 只能是 exit 0 (結論一律成功)，實際有 %q", backendWarnContentStepName, command)
+		}
+	}
+
+	wantDiff := []string{"git", "diff", "--quiet", "refs/tags/${TAG}", "HEAD", "--"}
+	diffs := findCommands(warn.Run, "git", "diff", "--quiet")
+	if len(diffs) != 1 || len(diffs[0]) <= len(wantDiff) || !slices.Equal(diffs[0][:len(wantDiff)], wantDiff) {
+		t.Errorf("%s 必須剛好有一個 %s <部署內容> 的比對 (被檢查的 commit 與 tag 比對，不是 origin/main)，實際的 git diff --quiet 指令是 %q", backendWarnContentStepName, strings.Join(wantDiff, " "), diffs)
+	}
+}
+
+// spectra-scenario: delivery-pipelines / Do not create the release when main changed during the deployment
+// TestDeployComponentWorkflowReleaseContentCheckPlacement 確認 release job 的比對步驟 Verify deployed content still matches main before release 的位置、環境變數與資料來源：
+//   - 緊接在 Generate release notes 之後、Create release 之前 (產生 Release Notes 可能要數分鐘，放在它之後才能把建立 tag 前的時間窗縮到最短；
+//     Create release 仍是 release job 的最後一個步驟，由 TestBackendCDReleasesOnlyAfterDeploy 檢查)；
+//   - 是 run 步驟，沒有 if (deploy 略過時整個 release job 就不執行)，沒有 continue-on-error，env 剛好六個：
+//     DEPLOY_CONTENT_PATHS 取自 deploy job 的輸出 (needs.deploy.outputs.deploy_content_paths)，
+//     VERSION 是這次部署的版號 (needs.deploy.outputs.version)，VERSION_FILE 與 VERSION_FORMAT 是呼叫端傳入的版號檔路徑與讀取方式 (inputs.version_file、inputs.version_format)，
+//     步驟靠後三個讀出 origin/main 宣告的版號，和這次部署的版號比對；
+//     RUN_ATTEMPT 是 release job 這次的執行次數 (github.run_attempt)，DEPLOY_RUN_ATTEMPT 是 deploy job 部署時的執行次數 (needs.deploy.outputs.run_attempt)，
+//     兩個不同代表只重跑了 release，main 的版號不同時不能直接放行 (見 TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice 與行為測試)；
+//   - deploy job 的輸出 deploy_content_paths 是 needs.build.outputs.deploy_content_paths (轉交 build job 的輸出)，輸出 run_attempt 是 github.run_attempt，release 的 needs 仍只有 deploy。
+//
+// env 的鍵與運算式固定下來，行為測試 (content_check_behavior_test.go) 給步驟的環境變數才和 workflow 宣告的剛好相同。
+func TestDeployComponentWorkflowReleaseContentCheckPlacement(t *testing.T) {
+	workflow, steps := loadBackendCD(t)
+	release := steps["release"]
+
+	notes := mustStepByName(t, release, "release", backendGenerateNotesStepName)
+	check := mustStepByName(t, release, "release", backendVerifyContentBeforeReleaseStepName)
+	create := mustStepByName(t, release, "release", backendCreateReleaseStepName)
+	if check.Index != notes.Index+1 {
+		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後", backendVerifyContentBeforeReleaseStepName, check.Index+1, backendGenerateNotesStepName, notes.Index+1)
+	}
+	if create.Index != check.Index+1 {
+		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後：比對之後不能再有別的步驟拉長時間窗", backendCreateReleaseStepName, create.Index+1, backendVerifyContentBeforeReleaseStepName, check.Index+1)
+	}
+	requireContentCheckStep(t, "release", check, "", map[string]string{
+		contentPathsEnvName:            backendReleaseContentPathsExpression,
+		contentVersionEnvName:          backendReleaseVersionExpression,
+		contentVersionFileEnvName:      backendVersionFileExpression,
+		contentVersionFormatEnvName:    backendVersionFormatExpression,
+		contentRunAttemptEnvName:       backendRunAttemptExpression,
+		contentDeployRunAttemptEnvName: backendDeployRunAttemptExpression,
+	})
+
+	if got, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", backendContentPathsOutput); got != backendDeployContentPathsExpression {
+		t.Errorf("deploy job 的輸出 %s 必須是 %s (轉交 build job 的輸出，release job 才讀得到)，實際是 %q", backendContentPathsOutput, backendDeployContentPathsExpression, got)
+	}
+	if got, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", backendRunAttemptOutput); got != backendRunAttemptExpression {
+		t.Errorf("deploy job 的輸出 %s 必須是 %s (部署時是第幾次執行，release 才分得出同一次執行或只重跑 release)，實際是 %q", backendRunAttemptOutput, backendRunAttemptExpression, got)
+	}
+	if needs := jobNeeds(t, mustJob(t, workflow, "release"), "release"); !slices.Equal(needs, []string{"deploy"}) {
+		t.Errorf("release job 必須只依賴 deploy (部署內容經 deploy job 的輸出轉交)，實際是 %q", needs)
+	}
+}
+
+// TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax 確認 release job 的比對步驟只用 bash 3.2 也有的語法：
+// release job 在 macOS runner 執行，系統內建的 bash 是 3.2 版，沒有 mapfile、readarray、關聯陣列 (declare -A) 與 nameref (local -n)；
+// 合約測試在 Linux 的 bash 5 執行，行為測試看不出這種差異，所以由這個測試禁止這四種寫法 (腳本裡的註解不算)。
+func TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	check := mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)
+
+	// forbidden 是 bash 3.2 沒有的寫法：每一項是指令開頭的字，與顯示在失敗訊息的寫法
+	forbidden := []struct {
+		// words 是指令開頭的字。
+		words []string
+		// shown 是顯示在失敗訊息的寫法。
+		shown string
+	}{
+		{[]string{"mapfile"}, "mapfile"},
+		{[]string{"readarray"}, "readarray"},
+		{[]string{"declare", "-A"}, "declare -A"},
+		{[]string{"local", "-n"}, "local -n"},
+	}
+	for _, syntax := range forbidden {
+		if commandIndex(check.Run, syntax.words...) >= 0 {
+			t.Errorf("%s 在 macOS runner 執行，內建的 bash 是 3.2 版，不能使用 %s", backendVerifyContentBeforeReleaseStepName, syntax.shown)
+		}
+	}
+}
+
+// spectra-scenario: delivery-pipelines / Release the deployed version when main moved to a newer version
+// spectra-scenario: delivery-pipelines / Do not release a superseded commit when only the release is re-run
+// TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice 確認 release job 的比對步驟 Verify deployed content still matches main before release 以 read_version 讀版號，而且剛好呼叫兩次，兩處的用途不同：
+//   - 第一處讀 origin/main 宣告的版號 (和 deploy job 的比對步驟相同)，拿它和這次部署的版號比對；
+//   - 第二處在只重跑 release 而且 main 的版號不同時，逐一讀 HEAD 之後每個 commit 宣告的版號，找出仍宣告這次版號的最後一個 commit (在迴圈裡，原始碼只有一處)。
+//
+// 這次部署的版號直接取自 env 的 VERSION (deploy job 的輸出)，不需要再讀自己的版號檔，所以和 build job 的版號步驟 (讀這次 commit 與 main，也是兩次，用途不同) 不是同一回事；
+// 呼叫的 read_version 是步驟自己定義的那一份，四份定義逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，sed 的樣式讀不讀得到實際的版號由 TestBackendCDDeploySedReadsPyprojectVersion 檢查。
+func TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	check := mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)
+
+	if reads := findCommands(check.Run, "read_version"); len(reads) != 2 {
+		t.Errorf("%s 必須剛好呼叫兩次 read_version (讀 main 的版號一次，只重跑 release 時逐一讀之後的 commit 的版號一次)，實際有 %d 次", backendVerifyContentBeforeReleaseStepName, len(reads))
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/leoho0722/naver-blog-image-downloader/infra/contract"
@@ -30,6 +31,14 @@ import (
 //   - 環境變數不整份繼承 (見 isolatedEnv)，這個腳本只用 bash 內建的指令，不需要其他外部程式，也不需要 git 與網路，找不到 bash 時以 t.Skip 寫出原因。
 //
 // 斷言只看結束碼與兩句關鍵的話 (「三個都填或三個都不填」與「目前只填了 N 個」)，不比對整句措辭。
+//
+// 同一個步驟還有映像來源 (輸入 image_source_paths) 與部署內容 (輸出 deploy_content_paths) 的規則，也在這裡執行腳本檢查：
+//   - 步驟要寫入 GITHUB_OUTPUT：測試給腳本一個暫存檔當 GITHUB_OUTPUT (GitHub 的 runner 也是這樣做)，執行完再讀出來，依 GitHub 的格式解析 (見 parseGitHubOutput)，
+//     多行的值是 名稱<<分隔字串、每行一個值、單獨一行的分隔字串；
+//   - 映像來源不符規定的各種寫法 (有映像時缺少、沒有映像時有值、路徑不在建置目錄底下、含 ..、只有排除行等) 都要失敗，
+//     斷言只看結束碼、剛好一行 ::error::，與那一行寫出輸入名稱 image_source_paths；
+//   - 三條發版線 (Backend CD、Backend Go CD、Platform CD) 實際傳入的設定要通過，輸出的 deploy_content_paths 依序剛好是 design 表格列出的路徑：
+//     先是 stacks 每一行的模板與參數檔，再接 image_source_paths 的每一行。
 
 const (
 	// validateInputsStepName 是 deploy-component.yml 的 build job 裡驗證輸入的步驟名稱。
@@ -49,12 +58,23 @@ const (
 	// imageNameEnvName 是映像名稱 (輸入 ecr_repository) 在腳本裡的環境變數名稱，宣告在 workflow 層級的 env。
 	imageNameEnvName = "IMAGE_NAME"
 
+	// imageSourcePathsEnvName 是映像來源 (輸入 image_source_paths) 在腳本裡的環境變數名稱，宣告在驗證輸入步驟自己的 env (沒有映像時是空字串)。
+	imageSourcePathsEnvName = "IMAGE_SOURCE_PATHS"
+	// imageSourcePathsName 是輸入 image_source_paths 的名稱：映像來源不符規定時，失敗訊息一定要寫出它，讀的人才知道是哪個輸入有問題。
+	imageSourcePathsName = "image_source_paths"
+	// githubOutputEnvName 是 GitHub 的 runner 給每個步驟的環境變數：它的值是一個檔案的路徑，步驟把輸出寫進這個檔案。
+	githubOutputEnvName = "GITHUB_OUTPUT"
+	// deployContentPathsOutput 是驗證輸入的步驟寫進 GITHUB_OUTPUT 的輸出名稱：部署內容，多行，每行一個 git pathspec。
+	deployContentPathsOutput = "deploy_content_paths"
+
 	// validDockerfile 是合法的 Dockerfile 路徑：符合路徑格式，而且 validateInputsFiles 會在暫存目錄建立這個檔案。
 	validDockerfile = "apps/example/Dockerfile"
 	// validBuildContext 是合法的建置目錄：符合路徑格式，而且是 validateInputsFiles 裡檔案所在的目錄，所以暫存目錄裡真的有這個目錄。
 	validBuildContext = "apps/example"
 	// validImageName 是合法的映像名稱 (ECR repository 名稱)：小寫英數字開頭，只含小寫英數字、底線與連字號。
 	validImageName = "example-image"
+	// validImageSourcePaths 是合法的映像來源：建置目錄底下的 Dockerfile 與 src 目錄，兩行 (有映像時必填)。
+	validImageSourcePaths = validBuildContext + "/Dockerfile\n" + validBuildContext + "/src"
 )
 
 // validateInputsFiles 是暫存目錄裡要建立的檔案 (路徑以 / 分隔、從工作目錄起算 -> 內容)：
@@ -107,27 +127,47 @@ func validateInputsStepEnv(stacks string) map[string]string {
 		"ON_TAG_EXISTS": "fail",
 		// 略過時要檢查的路徑：選填，可以是空字串
 		"SKIP_NOTICE_PATHS": "",
+		// 映像來源：沒有映像時必須是空字串，有映像時必填；預設是空字串 (沒有映像)，有映像的案例由測試另外給定
+		"IMAGE_SOURCE_PATHS": "",
 	}
 }
 
-// writeValidateInputsFiles 在 dir 底下建立 validateInputsFiles 列出的檔案 (需要的子目錄一併建立)。
-func writeValidateInputsFiles(t *testing.T, dir string) {
+// writeValidateInputsFiles 在 dir 底下建立 validateInputsFiles 列出的檔案，再加上 extra 的檔案 (路徑相同時以 extra 為準；extra 可以是 nil)，需要的子目錄一併建立。
+func writeValidateInputsFiles(t *testing.T, dir string, extra map[string]string) {
 	t.Helper()
-	for _, path := range slices.Sorted(maps.Keys(validateInputsFiles)) {
+	files := maps.Clone(validateInputsFiles)
+	maps.Copy(files, extra)
+	for _, path := range slices.Sorted(maps.Keys(files)) {
+		// 路徑有些取自呼叫端 workflow 的輸入 (例如 version_file、dockerfile_path)，寫檔前先確認它留在暫存目錄 dir 底下：
+		// 往上層移動 (..)、絕對路徑或空字串都直接讓測試失敗，不建立也不覆寫 dir 以外的任何檔案
+		if !filepath.IsLocal(filepath.FromSlash(path)) {
+			t.Fatalf("測試要建立的檔案 %q 不在暫存目錄底下 (不能是空字串、絕對路徑或往上層移動)，不建立這個檔案", path)
+		}
 		full := filepath.Join(dir, filepath.FromSlash(path))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatalf("建立 %s 的目錄失敗：%v", path, err)
 		}
-		if err := os.WriteFile(full, []byte(validateInputsFiles[path]), 0o644); err != nil {
+		if err := os.WriteFile(full, []byte(files[path]), 0o644); err != nil {
 			t.Fatalf("寫出 %s 失敗：%v", path, err)
 		}
 	}
 }
 
 // runValidateInputs 在全新的暫存目錄裡執行驗證輸入步驟的 run 腳本，env 是這次執行的步驟與 workflow 層級環境變數 (名稱 -> 值)，回傳結束碼與輸出。
-// 暫存目錄裡有 root/work (腳本的工作目錄，有 validateInputsFiles 的檔案)、root/home (HOME) 與 root/step.sh (腳本檔，放在工作目錄之外)。
-// bash 無法啟動、腳本逾時、結束後留下的子行程一直佔住輸出管線，或輸出超過上限 (輸出被截斷，不能斷言) (見 runCommand) 時，讓測試立刻失敗。
+// 只看結束碼與輸出的測試用它；要看步驟寫進 GITHUB_OUTPUT 的輸出，或需要額外的檔案時，改用 runValidateInputsWithOutput。
 func runValidateInputs(t *testing.T, bash, script string, env map[string]string) scriptResult {
+	t.Helper()
+	result, _ := runValidateInputsWithOutput(t, bash, script, env, nil)
+	return result
+}
+
+// runValidateInputsWithOutput 在全新的暫存目錄裡執行驗證輸入步驟的 run 腳本，env 是這次執行的步驟與 workflow 層級環境變數 (名稱 -> 值)，
+// extraFiles 是暫存目錄的工作目錄裡除了 validateInputsFiles 之外要多建立的檔案 (路徑以 / 分隔、從工作目錄起算 -> 內容，可以是 nil)；
+// 回傳結束碼與輸出，以及步驟寫進 GITHUB_OUTPUT 的原始內容 (沒有寫入時是空字串；要讀出各個輸出的值用 parseGitHubOutput)。
+// 暫存目錄裡有 root/work (腳本的工作目錄，有 validateInputsFiles 與 extraFiles 的檔案)、root/home (HOME)、root/github_output (GITHUB_OUTPUT 指到的檔案，一開始是空的)
+// 與 root/step.sh (腳本檔，放在工作目錄之外)。
+// bash 無法啟動、腳本逾時、結束後留下的子行程一直佔住輸出管線，或輸出超過上限 (輸出被截斷，不能斷言) (見 runCommand) 時，讓測試立刻失敗。
+func runValidateInputsWithOutput(t *testing.T, bash, script string, env map[string]string, extraFiles map[string]string) (scriptResult, string) {
 	t.Helper()
 	root := t.TempDir()
 	work, home := filepath.Join(root, "work"), filepath.Join(root, "home")
@@ -136,14 +176,19 @@ func runValidateInputs(t *testing.T, bash, script string, env map[string]string)
 			t.Fatalf("建立 %s 失敗：%v", dir, err)
 		}
 	}
-	writeValidateInputsFiles(t, work)
+	writeValidateInputsFiles(t, work, extraFiles)
 
 	scriptPath := filepath.Join(root, "step.sh")
 	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
 		t.Fatalf("寫出步驟腳本失敗：%v", err)
 	}
-	// scriptEnv 是這次執行腳本的完整環境變數：隔離的基本環境加上步驟與 workflow 層級的變數
-	scriptEnv := isolatedEnv(root, home)
+	// outputPath 是 GITHUB_OUTPUT 指到的檔案：和 GitHub 的 runner 一樣，在步驟開始之前就先建立一個空檔案
+	outputPath := filepath.Join(root, "github_output")
+	if err := os.WriteFile(outputPath, nil, 0o600); err != nil {
+		t.Fatalf("建立 GITHUB_OUTPUT 的檔案失敗：%v", err)
+	}
+	// scriptEnv 是這次執行腳本的完整環境變數：隔離的基本環境、GITHUB_OUTPUT，加上步驟與 workflow 層級的變數
+	scriptEnv := append(isolatedEnv(root, home), githubOutputEnvName+"="+outputPath)
 	for _, name := range slices.Sorted(maps.Keys(env)) {
 		scriptEnv = append(scriptEnv, name+"="+env[name])
 	}
@@ -151,7 +196,42 @@ func runValidateInputs(t *testing.T, bash, script string, env map[string]string)
 	if err != nil {
 		t.Fatalf("執行 %s 來跑步驟 %q 失敗：%v\n標準輸出：%s\n標準錯誤：%s", bash, validateInputsStepName, err, output.Stdout, output.Stderr)
 	}
-	return scriptResult{ExitCode: output.ExitCode, Stdout: splitLines(output.Stdout), Stderr: output.Stderr}
+	written, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("讀取 GITHUB_OUTPUT 的檔案失敗：%v", err)
+	}
+	return scriptResult{ExitCode: output.ExitCode, Stdout: splitLines(output.Stdout), Stderr: output.Stderr}, string(written)
+}
+
+// parseGitHubOutput 把步驟寫進 GITHUB_OUTPUT 的內容解析成「輸出名稱 -> 值」，格式和 GitHub 的 runner 讀取的相同：
+//   - 一行 名稱=值：單行的值；
+//   - 名稱<<分隔字串，接著每行一個值，直到單獨一行的分隔字串：多行的值，值是這些行以換行接起來 (沒有結尾的換行)。
+//
+// 一行裡先出現 << 還是 = 決定它是哪一種 (單行的值裡可以有 <<)。格式不符 (沒有 = 也沒有 <<，或多行的值沒有結尾的分隔字串) 時讓測試立刻失敗。
+// 同一個名稱寫了多次時，以最後一次為準 (和 GitHub 相同)。
+func parseGitHubOutput(t *testing.T, content string) map[string]string {
+	t.Helper()
+	outputs := map[string]string{}
+	lines := splitLines(content)
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		heredoc, equals := strings.Index(line, "<<"), strings.Index(line, "=")
+		if heredoc >= 0 && (equals < 0 || heredoc < equals) {
+			name, delimiter := line[:heredoc], line[heredoc+2:]
+			end := slices.Index(lines[i+1:], delimiter)
+			if end < 0 {
+				t.Fatalf("GITHUB_OUTPUT 的第 %d 行 (%q) 開始多行的值，卻找不到單獨一行的分隔字串 %q：%q", i+1, line, delimiter, content)
+			}
+			outputs[name] = strings.Join(lines[i+1:i+1+end], "\n")
+			i += end + 1
+			continue
+		}
+		if equals < 0 {
+			t.Fatalf("GITHUB_OUTPUT 的第 %d 行 (%q) 不是 名稱=值，也不是 名稱<<分隔字串：%q", i+1, line, content)
+		}
+		outputs[line[:equals]] = line[equals+1:]
+	}
+	return outputs
 }
 
 // loadValidateInputsStep 載入 deploy-component.yml 驗證輸入的步驟，並確認這個測試給的環境變數和 workflow 宣告的一致，回傳步驟的 run 腳本：
@@ -238,6 +318,10 @@ func TestDeployComponentValidateInputsRunsAllOrNoImageInputs(t *testing.T) {
 				t.Run(variant.name, func(t *testing.T) {
 					env := validateInputsStepEnv(variant.stacks)
 					maps.Copy(env, image)
+					if c.filled == 3 {
+						// 三個映像輸入都填 (有映像) 時，映像來源也必須填 (規則見 TestDeployComponentValidateInputsRejectsBadImageSourcePaths)；只填一部分時留空，不影響要檢查的數量判斷
+						env[imageSourcePathsEnvName] = validImageSourcePaths
+					}
 					result := runValidateInputs(t, bash, script, env)
 
 					if c.wantSuccess {
@@ -274,4 +358,254 @@ func requireImageInputsRejected(t *testing.T, result scriptResult, filled int) {
 	}
 	requireOutputLines(t, result, validateErrorCommand)
 	requireContains(t, result.Stdout[0], "失敗訊息", imageInputsRule, fmt.Sprintf("目前只填了 %d 個", filled))
+}
+
+// imageSourceCase 是 image_source_paths 的一組輸入。
+type imageSourceCase struct {
+	// name 是子測試名稱。
+	name string
+	// withImage 表示有映像 (三個映像輸入都填、stacks 有一個 stack 接收映像)；false 是沒有映像 (三個都不填、沒有 stack 接收映像)。
+	withImage bool
+	// paths 是步驟 env 的 IMAGE_SOURCE_PATHS，多行，每行一個 git pathspec。
+	paths string
+}
+
+// imageSourceEnv 回傳映像來源測試的步驟與 workflow 層級環境變數：其餘輸入都是合法的值，
+// withImage 是 true 時三個映像輸入都是合法的值、stacks 有一個 stack 接收映像，是 false 時三個映像輸入都是空字串、沒有 stack 接收映像；IMAGE_SOURCE_PATHS 是 paths。
+func imageSourceEnv(withImage bool, paths string) map[string]string {
+	stacks := stacksWithoutImage
+	image := map[string]string{dockerfileEnvName: "", buildContextEnvName: "", imageNameEnvName: ""}
+	if withImage {
+		stacks = stacksWithImage
+		image = map[string]string{dockerfileEnvName: validDockerfile, buildContextEnvName: validBuildContext, imageNameEnvName: validImageName}
+	}
+	env := validateInputsStepEnv(stacks.stacks)
+	maps.Copy(env, image)
+	env[imageSourcePathsEnvName] = paths
+	return env
+}
+
+// requireImageSourcePathsRejected 確認驗證輸入的步驟因為映像來源 (image_source_paths) 不符規定而失敗：
+// 結束碼不是 0、標準輸出剛好一行 ::error:: (沒有別的輸出，其餘輸入都是合法的值，所以失敗只可能來自映像來源)，而且那一行寫出輸入名稱 image_source_paths。
+func requireImageSourcePathsRejected(t *testing.T, result scriptResult) {
+	t.Helper()
+	if result.ExitCode == 0 {
+		t.Fatalf("映像來源不符規定時，驗證輸入的步驟必須失敗，實際卻以結束碼 0 結束：%v", result)
+	}
+	requireOutputLines(t, result, validateErrorCommand)
+	requireContains(t, result.Stdout[0], "失敗訊息", imageSourcePathsName)
+}
+
+// spectra-scenario: delivery-pipelines / Reject image sources outside the build context
+// TestDeployComponentValidateInputsRejectsBadImageSourcePaths 實際執行驗證輸入的步驟，確認映像來源 (image_source_paths) 不符規定的各種寫法都在建置之前失敗
+// (其餘輸入都給合法的值，建置目錄是 apps/example)：結束碼不是 0、剛好一行 ::error::、那一行寫出輸入名稱 image_source_paths。
+// 規則：有映像 (三個映像輸入都填) 時必填，沒有映像時必須留空；每一行是建置目錄本身或它底下的路徑，可以加 :(exclude) 前綴；
+// 路徑只能含英數字、.、_、-、/ 與 *，不能含 ..；至少一行沒有 :(exclude)。案例涵蓋：
+//   - 有映像時缺少 (空字串，或只有空白行)；
+//   - 沒有映像時有值；
+//   - 路徑不在建置目錄底下：完全不同的目錄 (spec 的範例 apps/web/src)、名稱以建置目錄開頭的另一個目錄 (apps/example-other)、
+//     合法的行裡夾一行不合法的 (每一行都要檢查，不是只看第一行)、排除行指到建置目錄之外；
+//   - 含 ..：一開頭就是建置目錄、卻用 .. 跳到別的目錄，以及放在排除行裡；
+//   - 只有 :(exclude) 行 (一行或多行)；
+//   - 不允許的字元 (空白、分號、命令替換) 與 :(exclude) 以外的 pathspec 寫法 (:(top))。
+func TestDeployComponentValidateInputsRejectsBadImageSourcePaths(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("找不到 bash，無法執行 workflow 步驟的腳本，略過這個行為測試：%v", err)
+	}
+	script := loadValidateInputsStep(t)
+
+	const (
+		// root 是建置目錄。
+		root = validBuildContext
+		// exclude 是排除行的前綴。
+		exclude = imageSourceExcludePrefix
+	)
+	cases := []imageSourceCase{
+		{"missing_with_image", true, ""},
+		{"blank_lines_only_with_image", true, "\n\n"},
+		{"present_without_image", false, root + "/src"},
+		{"outside_build_context", true, "apps/web/src"},
+		{"sibling_directory_with_same_prefix", true, root + "-other/src"},
+		{"outside_line_among_valid_lines", true, root + "/src\napps/web/src"},
+		{"exclude_line_outside_build_context", true, root + "/src\n" + exclude + "apps/web/src"},
+		{"parent_directory", true, root + "/../web/src"},
+		{"parent_directory_among_valid_lines", true, root + "/src\n" + root + "/../web/src"},
+		{"parent_directory_in_exclude_line", true, root + "/src\n" + exclude + root + "/../web/src"},
+		{"only_exclude_line", true, exclude + root + "/tests"},
+		{"only_exclude_lines", true, exclude + root + "/tests\n" + exclude + root + "/docs"},
+		{"space_in_path", true, root + "/a b"},
+		{"semicolon_in_path", true, root + "/a;b"},
+		{"command_substitution_in_path", true, root + "/$(id)"},
+		{"other_pathspec_magic", true, ":(top)" + root + "/src"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			requireImageSourcePathsRejected(t, runValidateInputs(t, bash, script, imageSourceEnv(c.withImage, c.paths)))
+		})
+	}
+}
+
+// requireDeployContentPaths 確認步驟寫進 GITHUB_OUTPUT 的輸出裡有 deploy_content_paths，而且每一行依序剛好是 want (沒有空白行，不多也不少)。
+func requireDeployContentPaths(t *testing.T, outputs map[string]string, want []string) {
+	t.Helper()
+	value, written := outputs[deployContentPathsOutput]
+	if !written {
+		t.Fatalf("驗證輸入的步驟必須把部署內容寫進 GITHUB_OUTPUT 的輸出 %s，實際寫出的輸出名稱是 %q", deployContentPathsOutput, slices.Sorted(maps.Keys(outputs)))
+	}
+	if got := splitLines(value); !slices.Equal(got, want) {
+		t.Errorf("輸出 %s 的每一行必須依序剛好是 %q，實際是 %q", deployContentPathsOutput, want, got)
+	}
+}
+
+// TestDeployComponentValidateInputsOutputsDeployContentPaths 實際執行驗證輸入的步驟，確認合法的映像來源通過 (結束碼 0，沒有任何 workflow 命令)，
+// 而且步驟把部署內容寫進 GITHUB_OUTPUT 的輸出 deploy_content_paths：先是 stacks 每一行的模板與參數檔，再接 image_source_paths 的每一行 (空白行略過)，順序不變，
+// 不多也不少。案例涵蓋：沒有映像 (只有 stacks 的兩個檔案)、建置目錄本身加上帶 * 的排除行、排除行排在前面、有空白行 (YAML 的區塊文字結尾一定有換行)。
+func TestDeployComponentValidateInputsOutputsDeployContentPaths(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("找不到 bash，無法執行 workflow 步驟的腳本，略過這個行為測試：%v", err)
+	}
+	script := loadValidateInputsStep(t)
+
+	const (
+		// root 是建置目錄。
+		root = validBuildContext
+		// exclude 是排除行的前綴。
+		exclude = imageSourceExcludePrefix
+	)
+	// stackFiles 是 stacks (validateInputsStacks) 那一行的模板與參數檔，部署內容一定從它們開始
+	stackFiles := []string{"infra/example.yaml", "infra/params/prod-example.json"}
+	cases := []struct {
+		// name 是子測試名稱。
+		name string
+		// withImage 表示有映像；false 是沒有映像。
+		withImage bool
+		// paths 是步驟 env 的 IMAGE_SOURCE_PATHS。
+		paths string
+		// want 是輸出 deploy_content_paths 預期的每一行。
+		want []string
+	}{
+		{"no_image_has_only_stack_files", false, "", stackFiles},
+		{
+			"build_context_itself_with_excludes", true,
+			root + "\n" + exclude + root + "/*_test.go\n" + exclude + root + "/testdata\n",
+			slices.Concat(stackFiles, []string{root, exclude + root + "/*_test.go", exclude + root + "/testdata"}),
+		},
+		{
+			"exclude_line_first", true,
+			exclude + root + "/tests\n" + root + "/src",
+			slices.Concat(stackFiles, []string{exclude + root + "/tests", root + "/src"}),
+		},
+		{
+			"blank_lines_are_skipped", true,
+			"\n" + root + "/Dockerfile\n\n" + root + "/src\n\n",
+			slices.Concat(stackFiles, []string{root + "/Dockerfile", root + "/src"}),
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			result, written := runValidateInputsWithOutput(t, bash, script, imageSourceEnv(c.withImage, c.paths), nil)
+			requireValidateInputsPasses(t, result)
+			requireDeployContentPaths(t, parseGitHubOutput(t, written), c.want)
+		})
+	}
+}
+
+// callerInputEnvNames 是 reusable workflow 的輸入名稱對應到驗證輸入的步驟讀取的環境變數名稱：
+// 九個輸入在步驟自己的 env，三個映像輸入在 workflow 層級的 env，映像來源也在步驟自己的 env。
+var callerInputEnvNames = map[string]string{
+	// 元件名稱
+	"component_name": "COMPONENT_NAME",
+	// 版號檔的路徑
+	"version_file": "VERSION_FILE",
+	// 版號檔的讀取方式
+	"version_format": "VERSION_FORMAT",
+	// tag 前綴
+	"tag_prefix": "TAG_PREFIX",
+	// AWS 區域
+	"aws_region": "REGION",
+	// stack 清單
+	"stacks": "STACKS",
+	// Release Notes 涵蓋的路徑
+	"release_notes_paths": "RELEASE_NOTES_PATHS",
+	// tag 已存在時的處理
+	"on_tag_exists": "ON_TAG_EXISTS",
+	// 略過時要檢查的路徑
+	"skip_notice_paths": "SKIP_NOTICE_PATHS",
+	// Dockerfile 路徑 (workflow 層級的 env)
+	"dockerfile_path": dockerfileEnvName,
+	// 建置目錄 (workflow 層級的 env)
+	"build_context": buildContextEnvName,
+	// ECR repository 名稱 (workflow 層級的 env)
+	"ecr_repository": imageNameEnvName,
+	// 映像來源
+	"image_source_paths": imageSourcePathsEnvName,
+}
+
+// callerValidateEnv 把呼叫端實際傳入的輸入 (名稱 -> 值，沒傳的輸入不在裡面) 轉成驗證輸入的步驟的環境變數：
+// 沒傳的輸入是空字串，和 GitHub 把沒傳的選填字串輸入展開成預設值 (空字串) 一樣。
+func callerValidateEnv(inputs map[string]string) map[string]string {
+	env := make(map[string]string, len(callerInputEnvNames))
+	for input, envName := range callerInputEnvNames {
+		env[envName] = inputs[input]
+	}
+	return env
+}
+
+// callerValidateFiles 回傳呼叫端實際傳入的設定要通過驗證輸入的步驟所需的檔案 (路徑 -> 內容)：版號檔、Dockerfile 與建置目錄 (有映像時)、
+// 以及 stacks 每一行的模板與參數檔，內容都只是佔位用的文字，步驟只檢查它們存在。
+func callerValidateFiles(t *testing.T, inputs map[string]string) map[string]string {
+	t.Helper()
+	files := map[string]string{inputs["version_file"]: "1.0.0\n"}
+	if inputs["dockerfile_path"] != "" {
+		files[inputs["dockerfile_path"]] = "FROM scratch\n"
+		// 建置目錄必須是目錄：Dockerfile 不一定在它底下，所以另外放一個佔位檔
+		files[inputs["build_context"]+"/.keep"] = "\n"
+	}
+	stacks, problems := parseStackLinesWithImage(inputs["stacks"], inputs["ecr_repository"] != "")
+	for _, problem := range problems {
+		t.Fatalf("呼叫端傳入的 stacks 不符規定：%s", problem)
+	}
+	for _, stack := range stacks {
+		files[stack.Template] = "Resources: {}\n"
+		files[stack.ParameterFile] = "{}\n"
+	}
+	return files
+}
+
+// TestDeployComponentValidateInputsPassesReleaseLineSettings 實際執行驗證輸入的步驟，確認三條發版線實際傳入的設定 (取自三個呼叫端 workflow 的 with) 都能通過，
+// 而且輸出的 deploy_content_paths 依序剛好是 design 表格列出的部署內容：
+//   - Backend CD：photo-resources 的模板與正式參數檔，再接 apps/backend 的 Dockerfile、.dockerignore、pyproject.toml、uv.lock 與 src；
+//   - Backend Go CD：AI 解析器的模板與正式參數檔，再接 apps/backend-go 與三個排除行 (*_test.go、testdata、*.md)；
+//   - Platform CD：沒有映像，只有 photo-storage 與 API Gateway 的模板與正式參數檔 (依 stacks 的順序，photo-storage 在前)。
+//
+// 這個測試同時確認驗證輸入的規則接受呼叫端真正傳入的寫法 (含 :(exclude) 前綴與 * 萬用字元)，不會讓部署在 CD 才因為驗證失敗而中止。
+func TestDeployComponentValidateInputsPassesReleaseLineSettings(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("找不到 bash，無法執行 workflow 步驟的腳本，略過這個行為測試：%v", err)
+	}
+	script := loadValidateInputsStep(t)
+
+	// lines 是三條發版線：呼叫端實際傳入的輸入，與 design 表格的部署內容
+	lines := []struct {
+		// name 是子測試名稱。
+		name string
+		// inputs 是呼叫端傳給 reusable workflow 的輸入 (名稱 -> 值)。
+		inputs map[string]string
+		// want 是輸出 deploy_content_paths 預期的每一行。
+		want []string
+	}{
+		{"backend", backendCallerInputs(t), backendDeployContentPaths},
+		{"backend_go", backendGoCallerInputs(t), backendGoDeployContentPaths},
+		{"platform", platformCallerInputs(t), platformDeployContentPaths},
+	}
+	for _, line := range lines {
+		t.Run(line.name, func(t *testing.T) {
+			result, written := runValidateInputsWithOutput(t, bash, script, callerValidateEnv(line.inputs), callerValidateFiles(t, line.inputs))
+			requireValidateInputsPasses(t, result)
+			requireDeployContentPaths(t, parseGitHubOutput(t, written), line.want)
+		})
+	}
 }

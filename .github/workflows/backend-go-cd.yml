@@ -81,6 +81,14 @@ jobs:
       # 正式 Go 映像的 ECR repository 名稱（由 account-bootstrap stack 管理，名稱寫在它的參數檔 ProdGoEcrRepositoryName），
       # 和 Python 映像的 repository 分開
       ecr_repository: prod-go-agent-photo-parser
+      # 映像的來源：部署前用來判斷「部署內容」有沒有變更。Dockerfile 以 COPY . . 複製整個 apps/backend-go 再 go build，
+      # 所以整個資料夾都算；但測試檔（*_test.go）、testdata 資料夾與文件（*.md）不會進到執行檔，以 :(exclude) 排除，只改它們不算改到部署內容。
+      # 改 Dockerfile 的複製方式時要一起改這裡，由 infra/contract/workflows 的 TestBackendGoCDCallerPassesImageSourcePaths 檢查內容
+      image_source_paths: |
+        apps/backend-go
+        :(exclude)apps/backend-go/*_test.go
+        :(exclude)apps/backend-go/testdata
+        :(exclude)apps/backend-go/*.md
       # 區域不是機密。AWS_REGION 目前只是 production environment 的變數，呼叫的 job 沒有 environment、讀不到它，
       # 所以直接寫出，值與那個變數相同。
       # 區域沒有單一來源：backend-cd.yml 與 platform-cd.yml 也各寫了一份，三份必須相同，

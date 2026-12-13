@@ -75,6 +75,25 @@ var backendGoReleaseNotesPaths = []string{"apps/backend-go", backendGoTemplate, 
 // 這三個路徑的變更如果沒有 bump 版號，不會自動部署，所以要在略過的說明裡提醒。
 var backendGoSkipNoticePaths = []string{backendGoBuildContext, backendGoTemplate, backendGoParameterFile}
 
+// backendGoImageSourcePaths 是 Backend Go CD 呼叫端傳入的 image_source_paths (design 的表格)，順序固定：
+// Dockerfile 以 COPY . . 複製整個 apps/backend-go 後 go build，所以整個資料夾都算映像來源，
+// 但測試檔 (*_test.go)、testdata 資料夾與文件 (*.md) 不會進到執行檔，以排除行 (:(exclude) 前綴) 去掉，只改它們不算改到部署內容。
+// 日後改 Dockerfile 的複製方式時，這份清單要一起改。
+var backendGoImageSourcePaths = []string{
+	// 整個 Go 程式的資料夾 (含 Dockerfile、go.mod、go.sum 與 VERSION)
+	"apps/backend-go",
+	// Go 的測試檔：只在測試時使用，不會進到執行檔
+	":(exclude)apps/backend-go/*_test.go",
+	// 測試用的資料
+	":(exclude)apps/backend-go/testdata",
+	// 文件
+	":(exclude)apps/backend-go/*.md",
+}
+
+// backendGoDeployContentPaths 是 Backend Go CD 的部署內容 (design 的表格)，也就是驗證輸入的步驟輸出的 deploy_content_paths：
+// 先是 prod-ai-parser stack 的模板與正式參數檔，再接 backendGoImageSourcePaths。
+var backendGoDeployContentPaths = slices.Concat([]string{backendGoTemplate, backendGoParameterFile}, backendGoImageSourcePaths)
+
 // backendGoVersionPattern 比對三段的 semver 版號 (X.Y.Z)，和 reusable workflow 檢查版號的格式相同。
 var backendGoVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
 
@@ -238,6 +257,14 @@ func TestBackendGoCDCallerPassesGoInputs(t *testing.T) {
 
 	requirePathsExist(t, "呼叫端傳入的路徑", []string{want["version_file"], want["dockerfile_path"], want["build_context"]})
 	requirePathsExist(t, "Release Notes 的路徑", notes)
+}
+
+// TestBackendGoCDCallerPassesImageSourcePaths 確認 Backend Go CD 呼叫端傳入的 image_source_paths 依序剛好是 backendGoImageSourcePaths (design 的表格)：
+// 整個 apps/backend-go，再以三個排除行去掉測試檔 (*_test.go)、testdata 資料夾與文件 (*.md)，也就是不會進到執行檔的檔案；
+// 每一行都在建置目錄 apps/backend-go 底下，沒有萬用字元的路徑真的存在 (規則見 requireImageSourcePaths)。
+// 日後改 Dockerfile 的複製方式 (目前是 COPY . .) 時，這份清單要一起改，否則部署內容的比對會誤報或漏報。
+func TestBackendGoCDCallerPassesImageSourcePaths(t *testing.T) {
+	requireImageSourcePaths(t, "Backend Go CD", backendGoCallerInputs(t), backendGoImageSourcePaths)
 }
 
 // spectra-scenario: delivery-pipelines / Release a platform version
