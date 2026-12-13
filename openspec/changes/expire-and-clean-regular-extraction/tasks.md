@@ -275,7 +275,7 @@
       - 部署後的執行環境是新的，沒有舊的 `core.` 檔案，所以 `removed_bytes` 沒有包含 core 檔（記下「沒有舊檔案」）；刪除舊 core 檔的行為由 4.3 的測試涵蓋。
     - 結論：驗證項目都符合。核心不再寫出 core dump（soft limit 0 在 Lambda 有效），一般任務在期限後收斂成失敗。
     - 金鑰：以 `naver-root` 暫時啟用 `naver-prod-deployer` 查詢，查完立即停用，已確認回到 `Inactive`。
-- [ ] 7.2 [after: 7.1] 合併並由 Backend CD 把後端 2.1.6 部署到正式環境後，主對話確認部署結果，並以 `curl` 對正式 API 送出對照請求：
+- [ ] 7.2 [after: 7.1, 8.5] 合併並由 Backend CD 把後端 2.1.6 部署到正式環境後，主對話確認部署結果，並以 `curl` 對正式 API 送出對照請求：
   - **部署**：`gh run list --workflow "Backend CD"` 中這次合併的 run 與部署正式環境的 job 都是 `success`；`backend-v2.1.6` release 存在，tag 指向合併 commit。
   - **網址**：只從 `apps/backend/.env` 讀 `API_GATEWAY_ID` 與 `AWS_REGION` 組出網址，輸出時不印出 API ID，也不讀取 `.env` 裡的 AWS 金鑰。
   - **對照請求**：
@@ -288,3 +288,38 @@
     - 記下兩行的 `removed_bytes`、`stopped_processes`、`tmp_used_bytes` 與 `largest_tmp_entries`。
     - 如果 `end` 那一行的 `tmp_used_bytes` 明顯高於 `start`，或 `largest_tmp_entries` 有專用目錄以外的瀏覽器檔案（包括 `core.` 開頭的檔案），另開 issue 記錄。
     - 使用者不同意時，記下「未查」，這個任務仍算完成。
+
+## 8. PR #122 審查修正
+
+`/code-review high` 找到兩個會影響維運的問題（design「worker 開始前先檢查任務，重試不會蓋掉已結束的任務」的「取代」，以及「以背景計時在完成期限前寫回失敗」的 `finally` 說明）。已完成的 3.2、3.3 實作了略過時保存 log 的舊寫法，由 8.1、8.2 補正。
+
+- [x] 8.1 [after: 7.1] 先寫測試，再改程式。驗證需求「Extraction worker publishes the job result」修改後的兩個略過情境與新情境「Wait for the timeout handling before returning」：
+  - **`apps/backend/tests/test_extraction_flow.py` 的 `test_skip_job_that_no_longer_exists`**：目前斷言 `written_keys()` 只有 `gone-job` 的 log；改成斷言沒有寫入任何物件（`written_keys()` 是空的），標準輸出剛好一行 `extraction_skipped`，`job_id` 是 `gone-job`、`reason` 是 `job_not_processing`。
+  - **`apps/backend/tests/test_extraction_deadline.py` 的 `test_skip_job_that_retry_finds_settled_or_expired`**：目前每列斷言 `written_keys()` 只有 log 並呼叫 `assert_log_stored`；改成每列先放一份前一次執行的 log `{"job_id": <job_id>, "logs": ["earlier run"]}`，斷言沒有寫入任何物件、那份 log 不變，標準輸出剛好一行 `extraction_skipped`，`reason` 依範例表的 Reason 欄。
+  - **新增「Wait for the timeout handling before returning」**（放在 `test_extraction_deadline.py`）：
+    - 用剩餘 20.2 秒的 context 跑真的計時器（和 3.2 的真計時器測試相同做法）。
+    - 擷取替身等到任務變成 `failed` 才回傳 2 個圖片網址。
+    - 逾時處理停止瀏覽器的那一步（`browser_cleanup.stop_leftover_browsers`）換成替身，替身等在一個 `threading.Event` 上，模擬還在逐一停止行程。
+    - 斷言：擷取回傳後 0.3 秒內，worker 仍沒有返回；放行之後 worker 返回，任務仍是 `failed`，最後保存的 log 含有逾時處理那一行（「擷取超過完成期限」）。每個等待最多 5 秒，避免卡住。
+  - **寫法**：每個新測試或改動的測試上方的 `# spectra-scenario:` 註記照 spec 的情境名稱；範例表名稱 `jobs the worker skips` 不變。
+  - **驗證**：在 devcontainer 以 `-p test_extraction_flow.py`、`-p test_extraction_deadline.py` 執行。修改程式之前，任務底下要記錄：兩個略過測試失敗在「寫入了 log」，新測試失敗在「worker 在逾時處理還在執行時就返回」。
+  - 修改程式前的執行紀錄（2026-12-13，devcontainer）：
+    - `-p test_extraction_flow.py`：11 個測試，`FAILED (failures=1)`；`test_skip_job_that_no_longer_exists` 失敗在 `['jobs/gone-job/gone-job_logs.json'] != []`（略過時仍寫入 log）。
+    - `-p test_extraction_deadline.py`：5 個測試方法，`FAILED (failures=5)`；略過測試的 4 列都失敗在 `['jobs/deadline-job/deadline-job_logs.json'] != []`；新測試失敗在「逾時處理還在執行時，worker 就已經返回了」。
+    - 其他測試通過；`ruff check`、`ruff format --check` 通過。
+    - 新測試的阻擋替身以 `threading.current_thread()` 是否為 worker 執行緒分辨：只阻擋計時器執行緒裡的 `stop_leftover_browsers`，start／end 清理直接回 0。
+- [x] 8.2 [after: 8.1] 在 `apps/backend/src/extraction/naver.py` 的 `handle_extraction_worker` 實作：
+  - **略過**：開始前檢查略過任務時，以 `helper.log_event` 印出 `{"event": "extraction_skipped", "job_id": ..., "reason": ...}`，不保存擷取 log，也不寫其他 S3 物件；`reason` 依 design 的兩種值。原本在 `finally` 一律保存 log 的流程，改成只有開始擷取之後才保存。
+  - **等候逾時處理**：`finally` 先 `timer.cancel()`，再以最多 10 秒（常數）等逾時處理的執行緒結束，之後才做 `end` 清理與保存 log；等不到時以 `helper.debug_print` 記下，照常繼續。
+  - **驗證**：8.1 的測試通過；`test_extraction_flow.py`、`test_extraction_deadline.py`、`test_browser_cleanup.py`、`test_invocation_log_scope.py`、`test_workers.py` 全部通過。
+- [x] 8.3 [after: 8.2] 更新 `apps/backend/CLAUDE.md` 擷取 worker 的說明與 `/api/photos` 核心流程：略過時印 `extraction_skipped`、不寫 S3；`finally` 會等已開始的逾時處理最多 10 秒。
+  - **驗證**：內容檢查。`grep -n "extraction_skipped" apps/backend/CLAUDE.md` 找得到上述幾處，說法和程式一致；字面的 `\ud83d\ude00` 與 😀 出現次數和修改前相同。
+- [x] 8.4 [after: 8.2, 8.3] 以 6.1 的同一組指令再跑一次完整檢查（unittest、`ruff check`、`ruff format --check`、`spectra coverage`、`git diff --stat main -- infra`）。
+  - **驗證**：三個指令結束碼 0；`spectra coverage` 0 個缺漏，新情境有測試註記；`infra` 沒有差異；測試數量記在這個任務底下。
+  - **結果**（2026-12-13，devcontainer）：
+    - unittest：`Ran 337 tests`、`OK`，結束碼 0（比 6.2 多 1 個：「Wait for the timeout handling before returning」）。8.2 驗證時另連跑三次完整 unittest，三次都 337 個 OK。stdout 22 行，都是 `extraction_resources`（新測試多跑一次擷取，多 2 行；`extraction_skipped` 由測試自己擷取，不會出現在 stdout）。
+    - `ruff check .`：`All checks passed!`；`ruff format --check .`：`56 files already formatted`；結束碼都是 0。
+    - `spectra coverage`：`annotated: 34, excluded: 0, missing: 0`，結束碼 0；兩個修改的略過情境與新情境都有註記。
+    - `git diff --stat main -- infra`：沒有輸出，`git status --short -- infra` 也沒有未提交的修改。
+- [ ] 8.5 [after: 8.4] 使用者同意後，以 Deploy Test 把這個分支重新部署到測試環境，送出 7.1 的正常文章並輪詢到結束，確認 worker 流程改動後照常運作。
+  - **驗證**：任務在 2 分鐘內變成 `completed`；以 `naver-prod-deployer` 篩選測試環境日誌，這次擷取有 `start` 與 `end` 兩行 `extraction_resources`，沒有 `extraction_skipped`。結果記在這個任務底下。

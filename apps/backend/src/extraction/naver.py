@@ -20,6 +20,19 @@ from workers import worker
 # 和 Go 的 parserPublishReserve 相同，留這段時間把任務結果與 log 寫回 S3。
 _FINISH_RESERVE_SECONDS = 20
 
+# 主執行緒離開前，最多等已經開始的逾時處理幾秒（單位：秒）。
+# 完成期限比呼叫結束早 20 秒（_FINISH_RESERVE_SECONDS），等 10 秒之後還留 10 秒做結束後的清理與保存 log。
+_TIMEOUT_HANDLER_WAIT_SECONDS = 10
+
+# 略過任務時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
+_SKIPPED_EVENT = "extraction_skipped"
+
+# 略過原因之一：任務文件不存在，或狀態不是處理中（已經完成或已經失敗）
+_SKIP_REASON_JOB_NOT_PROCESSING = "job_not_processing"
+
+# 略過原因之二：完成期限已經過了
+_SKIP_REASON_FINISHING_DEADLINE_PASSED = "finishing_deadline_passed"
+
 
 def _dedup_urls(img_urls: list[str]) -> list[str]:
     """去重：移除重複的 URL，保留首次出現的順序
@@ -307,17 +320,25 @@ class _WriteClaim:
 
     鎖只用來保護「檢查並設定旗標」這一小段；取得之後的 S3 寫入都不在鎖裡進行，
     所以主執行緒卡在擷取裡的時候，計時器仍然拿得到寫回權。
+    另外記下取得的是不是逾時處理，並讓主執行緒在離開前能等逾時處理做完。
     """
 
     def __init__(self):
         """建立還沒有任何一方取得寫回權的狀態"""
-        # 保護 _claimed 的鎖；只在檢查與設定 _claimed 的瞬間持有，擷取與寫入 S3 時都不會持有
+        # 保護 _claimed 與 _claimed_by_timeout 的鎖；只在檢查與設定它們的瞬間持有，擷取與寫入 S3 時都不會持有
         self._lock = threading.Lock()
         # 「已寫回」旗標：True 代表已經有一方取得寫回權（任務文件由它負責寫），另一方不能再寫
         self._claimed = False
+        # 取得寫回權的是不是逾時處理：True 代表逾時處理已經開始（或已經做完）；沒有人取得，或取得的是主執行緒時為 False
+        self._claimed_by_timeout = False
+        # 逾時處理做完時 set（成功或失敗都會）；主執行緒離開前用它等逾時處理做完
+        self._timeout_handling_done = threading.Event()
 
-    def claim(self) -> bool:
+    def claim(self, for_timeout: bool = False) -> bool:
         """嘗試取得寫回權，只有第一個呼叫的人拿得到
+
+        Args:
+            for_timeout (bool): 呼叫端是不是逾時處理；逾時處理取得時會記下來，讓主執行緒知道要等它做完
 
         Returns:
             bool: 第一次呼叫時為 True，呼叫端負責寫任務文件；之後的呼叫一律為 False，代表別人已經取得
@@ -326,7 +347,32 @@ class _WriteClaim:
             if self._claimed:
                 return False
             self._claimed = True
+            self._claimed_by_timeout = for_timeout
             return True
+
+    def finish_timeout_handling(self):
+        """逾時處理做完時呼叫（不論成功或失敗），通知正在等它的主執行緒"""
+        self._timeout_handling_done.set()
+
+    def wait_for_timeout_handling(self, seconds: float) -> bool:
+        """主執行緒離開前呼叫：確保逾時處理之後不會再開始，並等已經開始的逾時處理做完
+
+        先把還沒有人取得的寫回權收起來（由主執行緒取得），逾時處理就不可能在主執行緒返回之後才開始；
+        如果逾時處理已經取得寫回權，最多等 seconds 秒讓它做完，否則它剩下的工作會延續到下一次呼叫。
+        不是由逾時處理取得寫回權時，什麼都不用等。
+
+        Args:
+            seconds (float): 最多等幾秒
+
+        Returns:
+            bool: 沒有逾時處理要等，或它已經做完時為 True；等了 seconds 秒它還沒做完為 False
+        """
+        with self._lock:
+            self._claimed = True
+            timeout_handling_started = self._claimed_by_timeout
+        if not timeout_handling_started:
+            return True
+        return self._timeout_handling_done.wait(seconds)
 
 
 def _finishing_deadline(job: dict, invocation_end: float) -> float:
@@ -384,31 +430,35 @@ def _mark_job_timed_out(job_id: str, job: dict, write_claim: _WriteClaim):
     最後一步（只在 Lambda 裡動作）讓主執行緒卡住的 Playwright 呼叫，因為跟瀏覽器的連線中斷而結束。
     三步各自攔截例外、只記進 log，因為計時器執行緒裡拋出的例外沒有人接得到；
     寫入任務失敗時，主執行緒之後也不會再寫任務文件，任務等讀取時再由期限收斂成失敗。
+    做完（或三步都失敗）之後一定會通知寫回權，主執行緒離開前會等這個通知，最多等 _TIMEOUT_HANDLER_WAIT_SECONDS 秒。
 
     Args:
         job_id (str): 任務 ID
         job (dict): worker 開始前讀到的任務文件，用來算逾時結果（created_at 等欄位）
         write_claim (_WriteClaim): 與主執行緒共用的寫回權
     """
-    if not write_claim.claim():
+    if not write_claim.claim(for_timeout=True):
         return
 
-    helper.debug_print(f"任務 {job_id} 擷取超過完成期限，任務標成失敗")
     try:
-        job_service.fail(job_id, job_service.timeout_result(job, time.time()))
-    except Exception as e:
-        helper.debug_print(f"任務 {job_id} 逾時後寫入失敗狀態時發生錯誤: {e}")
+        helper.debug_print(f"任務 {job_id} 擷取超過完成期限，任務標成失敗")
+        try:
+            job_service.fail(job_id, job_service.timeout_result(job, time.time()))
+        except Exception as e:
+            helper.debug_print(f"任務 {job_id} 逾時後寫入失敗狀態時發生錯誤: {e}")
 
-    try:
-        job_service.save_extraction_log(job_id, helper.get_logs())
-    except Exception as e:
-        helper.debug_print(f"任務 {job_id} 逾時後保存 log 時發生錯誤: {e}")
+        try:
+            job_service.save_extraction_log(job_id, helper.get_logs())
+        except Exception as e:
+            helper.debug_print(f"任務 {job_id} 逾時後保存 log 時發生錯誤: {e}")
 
-    try:
-        stopped_count = browser_cleanup.stop_leftover_browsers()
-        helper.debug_print(f"任務 {job_id} 逾時，已停止 {stopped_count} 個瀏覽器行程")
-    except Exception as e:
-        helper.debug_print(f"任務 {job_id} 逾時後停止瀏覽器行程時發生錯誤: {e}")
+        try:
+            stopped_count = browser_cleanup.stop_leftover_browsers()
+            helper.debug_print(f"任務 {job_id} 逾時，已停止 {stopped_count} 個瀏覽器行程")
+        except Exception as e:
+            helper.debug_print(f"任務 {job_id} 逾時後停止瀏覽器行程時發生錯誤: {e}")
+    finally:
+        write_claim.finish_timeout_handling()
 
 
 @worker("photos")
@@ -417,8 +467,10 @@ def handle_extraction_worker(event, context):
 
     由 routes.photos 的 _handle_submit 透過 Lambda 非同步呼叫觸發。
 
-    開始前先檢查任務：任務不存在、狀態不是處理中，或完成期限已過時，不擷取也不寫任務文件，
-    只保存這次 worker 的 log。這樣 Lambda 重試送來的事件，不會把已經結束的任務蓋掉。
+    開始前先檢查任務：任務不存在、狀態不是處理中，或完成期限已過時，不擷取，也不寫任何 S3 物件
+    （任務文件與擷取 log 都不寫），只在標準輸出印一行 extraction_skipped（含 job_id 與 reason）。
+    這樣 Lambda 重試送來的事件，不會把已經結束的任務蓋掉，也不會把前一次執行留下的完整 log
+    （例如逾時處理保存的）換成只有「略過」一行。
 
     完成期限 = 「呼叫結束時間」與「任務期限」兩者較早的那個，再提早 _FINISH_RESERVE_SECONDS 秒。
     呼叫結束時間是 worker 開始的時間加上 Lambda context 回報的剩餘時間。
@@ -429,10 +481,12 @@ def handle_extraction_worker(event, context):
        並停止瀏覽器行程，讓卡住的擷取結束。主執行緒與計時器靠同一份寫回權決定誰寫任務文件：
        先取得的一方寫，另一方只記 log、不寫；所以逾時寫回之後，擷取才回傳的結果或例外不會改動任務
     3. 擷取，並依結果寫回任務
-    4. 取消計時器，再清理一次並印出 end 資源紀錄；只要做過第 1 步，這一步就一定會做
+    4. 取消計時器；逾時處理如果已經開始，最多等 _TIMEOUT_HANDLER_WAIT_SECONDS 秒讓它做完，
+       免得它剩下的工作延續到同一個執行環境的下一次呼叫；再清理一次並印出 end 資源紀錄。
+       只要做過第 1 步，這一步就一定會做
 
     略過任務的路徑不清理、不印資源紀錄。清理與量測失敗只記 log，不影響任務結果。
-    無論成功或失敗，最終都會將 debug log（含兩行資源紀錄）儲存至 S3。
+    開始擷取之後，無論成功或失敗，最終都會將 debug log（含兩行資源紀錄與逾時處理的紀錄）儲存至 S3。
 
     Args:
         event (dict): 包含 job_id 與 blog_url 的 worker 事件
@@ -445,22 +499,25 @@ def handle_extraction_worker(event, context):
     started_at = time.time()
     helper.debug_print(f"Worker 開始處理任務: {job_id}，URL: {blog_url}")
 
+    # 這次 Lambda 呼叫預計結束的時間（UTC 秒）：開始時間加上 context 回報的剩餘時間
+    invocation_end = started_at + context.get_remaining_time_in_millis() / 1000
+
+    # 開始前的檢查放在 try/finally 之外：略過任務時不保存擷取 log（它會蓋掉前一次執行留下的 log），也不寫任何 S3 物件
+    job = job_service.get_processing(job_id)
+    if job is None:
+        helper.debug_print(f"任務 {job_id} 不存在或已不是處理中，不擷取、不寫入任務")
+        helper.log_event({"event": _SKIPPED_EVENT, "job_id": job_id, "reason": _SKIP_REASON_JOB_NOT_PROCESSING})
+        return
+
+    finish_by = _finishing_deadline(job, invocation_end)
+    if started_at >= finish_by:
+        helper.debug_print(
+            f"任務 {job_id} 已超過完成期限（完成期限 {finish_by}，現在 {started_at}），不擷取、不寫入任務"
+        )
+        helper.log_event({"event": _SKIPPED_EVENT, "job_id": job_id, "reason": _SKIP_REASON_FINISHING_DEADLINE_PASSED})
+        return
+
     try:
-        # 這次 Lambda 呼叫預計結束的時間（UTC 秒）：開始時間加上 context 回報的剩餘時間
-        invocation_end = started_at + context.get_remaining_time_in_millis() / 1000
-
-        job = job_service.get_processing(job_id)
-        if job is None:
-            helper.debug_print(f"任務 {job_id} 不存在或已不是處理中，不擷取、不寫入任務")
-            return
-
-        finish_by = _finishing_deadline(job, invocation_end)
-        if started_at >= finish_by:
-            helper.debug_print(
-                f"任務 {job_id} 已超過完成期限（完成期限 {finish_by}，現在 {started_at}），不擷取、不寫入任務"
-            )
-            return
-
         # 寫回權：主執行緒（擷取結果）與計時器（逾時處理）只有先取得的一方能寫任務文件
         write_claim = _WriteClaim()
 
@@ -485,10 +542,15 @@ def handle_extraction_worker(event, context):
             else:
                 job_service.fail(job_id, result_data)
         finally:
-            # 先取消計時器，再清理一次並印出 end 資源紀錄（這時瀏覽器已經關閉）；
+            # 先取消計時器（還沒觸發的就不會再觸發），再等已經開始的逾時處理做完，
+            # 然後清理一次並印出 end 資源紀錄（這時瀏覽器已經關閉）；
             # 放在 finally 裡，只要做過 start 清理，任何路徑都會做這一次
             if timer is not None:
                 timer.cancel()
+            if not write_claim.wait_for_timeout_handling(_TIMEOUT_HANDLER_WAIT_SECONDS):
+                helper.debug_print(
+                    f"任務 {job_id} 的逾時處理超過 {_TIMEOUT_HANDLER_WAIT_SECONDS} 秒仍未結束，照常清理並保存 log"
+                )
             browser_cleanup.clean_up_and_report(job_id, browser_cleanup.PHASE_END)
     finally:
         job_service.save_extraction_log(job_id, helper.get_logs())

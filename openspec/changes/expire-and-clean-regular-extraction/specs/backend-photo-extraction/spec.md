@@ -122,7 +122,7 @@ The rules in this requirement SHALL apply only to a request whose body passes th
 
 ### Requirement: Extraction worker publishes the job result
 
-When the photo function, the Python function that serves `POST /api/photos`, receives an event with `_async_worker` and `_worker_type: "photos"`, or with `_async_worker` and no `_worker_type`, Python SHALL first read the stored job. The worker's finishing deadline SHALL be 20 seconds before the earlier of the end of the invocation, as given by the remaining time of the Lambda context, and the job's deadline as defined in the requirement "Regular jobs end at their deadline". When the job document does not exist, its status is not `processing`, or its finishing deadline has already passed, the worker SHALL NOT start an extraction and SHALL NOT write the job document. Otherwise Python SHALL extract the photos of the event's `blog_url` and update the stored job. The job SHALL become `completed` when at least one image URL was extracted, `failed` when no image URL was extracted and the extraction reported errors, and `completed` when no image URL was extracted and no error was reported; in these three cases the stored `result` SHALL be the extraction result (`total_images`, `successful_downloads`, `failure_downloads`, `image_urls`, `errors`, and `elapsed_time` rounded to two decimals). When the extraction raises an exception, the job SHALL become `failed` with `result: {"error": <exception message>}`. When the extraction has not returned by the finishing deadline, the worker SHALL mark the job `failed` with the timeout result of the requirement "Regular jobs end at their deadline", SHALL store its collected log, and SHALL stop the browser processes as the requirement "Extraction worker leaves no browser files or processes behind" describes for Lambda; an extraction result or exception that arrives after that SHALL NOT write the job document. Each update SHALL set `updated_at` and SHALL keep the other stored fields. When the job document no longer exists at the time of an update, the worker SHALL NOT create it. In every case the worker SHALL store its collected log as `{"job_id": <job_id>, "logs": [...]}` at `jobs/{job_id}/{job_id}_logs.json`.
+When the photo function, the Python function that serves `POST /api/photos`, receives an event with `_async_worker` and `_worker_type: "photos"`, or with `_async_worker` and no `_worker_type`, Python SHALL first read the stored job. The worker's finishing deadline SHALL be 20 seconds before the earlier of the end of the invocation, as given by the remaining time of the Lambda context, and the job's deadline as defined in the requirement "Regular jobs end at their deadline". When the job document does not exist, its status is not `processing`, or its finishing deadline has already passed, the worker SHALL NOT start an extraction and SHALL NOT write any object to S3, neither the job document nor the extraction log, so the log stored by an earlier run of the job is kept; it SHALL instead print exactly one log line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "extraction_skipped", "job_id": <job_id>, "reason": <reason>}`, where `reason` is `job_not_processing` when the job document does not exist or its status is not `processing`, and `finishing_deadline_passed` when its finishing deadline has passed. Otherwise Python SHALL extract the photos of the event's `blog_url` and update the stored job. The job SHALL become `completed` when at least one image URL was extracted, `failed` when no image URL was extracted and the extraction reported errors, and `completed` when no image URL was extracted and no error was reported; in these three cases the stored `result` SHALL be the extraction result (`total_images`, `successful_downloads`, `failure_downloads`, `image_urls`, `errors`, and `elapsed_time` rounded to two decimals). When the extraction raises an exception, the job SHALL become `failed` with `result: {"error": <exception message>}`. When the extraction has not returned by the finishing deadline, the worker SHALL mark the job `failed` with the timeout result of the requirement "Regular jobs end at their deadline", SHALL store its collected log, and SHALL stop the browser processes as the requirement "Extraction worker leaves no browser files or processes behind" describes for Lambda; an extraction result or exception that arrives after that SHALL NOT write the job document. When that timeout handling has started, the worker SHALL wait up to 10 seconds for it to finish before the cleanup after the browser has closed and before storing its log, so no work of the timeout handling continues after the worker returns into a later invocation of the same execution environment. Each update SHALL set `updated_at` and SHALL keep the other stored fields. When the job document no longer exists at the time of an update, the worker SHALL NOT create it. Whenever the worker has started an extraction, it SHALL store its collected log as `{"job_id": <job_id>, "logs": [...]}` at `jobs/{job_id}/{job_id}_logs.json`, after any timeout handling that it waited for, so the log stored last holds the entries of that handling.
 
 #### Scenario: Publish the extraction outcome
 
@@ -155,22 +155,22 @@ When the photo function, the Python function that serves `POST /api/photos`, rec
 
 - **GIVEN** no job document for `gone-job`
 - **WHEN** the extraction worker runs for `gone-job`
-- **THEN** no extraction starts, no object exists at `jobs/gone-job/gone-job_results.json`, and `jobs/gone-job/gone-job_logs.json` holds the worker log
+- **THEN** no extraction starts, no object is written under `jobs/gone-job/`, and standard output holds exactly one `extraction_skipped` line with `job_id: "gone-job"` and `reason: "job_not_processing"`
 
 #### Scenario: Skip a job that a retry finds already settled or expired
 
-- **GIVEN** a stored regular job in the listed state, and the invocation has 120 seconds left
+- **GIVEN** a stored regular job in the listed state, a job log `{"job_id": <job_id>, "logs": ["earlier run"]}` stored by an earlier run, and the invocation has 120 seconds left
 - **WHEN** the extraction worker runs for that job
-- **THEN** no extraction starts, the job document is unchanged, and the job log holds the worker log
+- **THEN** no extraction starts, the job document and the job log are unchanged, and standard output holds exactly one `extraction_skipped` line for the job with the listed reason
 
 ##### Example: jobs the worker skips
 
-| Stored job | Current time |
-| ---------- | ------------ |
-| `completed` with 1 image URL | any |
-| `failed` with the timeout result | any |
-| `processing`, `expires_at: 1300` | 1281 |
-| `processing`, `expires_at: 1300` | 1400 |
+| Stored job | Current time | Reason |
+| ---------- | ------------ | ------ |
+| `completed` with 1 image URL | any | `job_not_processing` |
+| `failed` with the timeout result | any | `job_not_processing` |
+| `processing`, `expires_at: 1300` | 1281 | `finishing_deadline_passed` |
+| `processing`, `expires_at: 1300` | 1400 | `finishing_deadline_passed` |
 
 #### Scenario: Mark the job failed before Lambda stops the extraction
 
@@ -183,6 +183,12 @@ When the photo function, the Python function that serves `POST /api/photos`, rec
 - **GIVEN** a stored `processing` job whose `expires_at` is 60 seconds away, an invocation with 120 seconds left, and an extraction that does not return
 - **WHEN** the extraction worker runs for that job
 - **THEN** 40 seconds after the worker starts, the job is `failed` with the timeout result
+
+#### Scenario: Wait for the timeout handling before returning
+
+- **GIVEN** a stored `processing` job, an invocation with 20.2 seconds left, an extraction that returns 2 image URLs right after the timeout handling marks the job `failed`, and a timeout handling that is still stopping browser processes when the extraction returns
+- **WHEN** the extraction worker runs for that job
+- **THEN** the worker does not return while the timeout handling is still running; once the handling finishes, the worker returns, the job stays `failed`, and the job log stored last holds the timeout handling's entry for that job
 
 ### Requirement: Status query reports the stored regular job
 

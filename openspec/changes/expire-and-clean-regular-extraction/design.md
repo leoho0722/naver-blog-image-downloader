@@ -61,16 +61,16 @@
 
 ### worker 開始前先檢查任務，重試不會蓋掉已結束的任務
 
-`handle_extraction_worker` 開始時，先經 `jobs.service` 讀出任務。下列情況不擷取、不寫任務文件，只保存擷取 log：
+`handle_extraction_worker` 開始時，先經 `jobs.service` 讀出任務。下列情況不擷取，也不寫任何 S3 物件（任務文件與擷取 log 都不寫），只以 `helper.log_event` 印一行 `{"event": "extraction_skipped", "job_id": ..., "reason": ...}`：
 
-- 任務不存在
-- 狀態不是 `processing`
-- 完成期限已過
+- 任務不存在、狀態不是 `processing`：`reason` 是 `job_not_processing`（`get_processing` 對這兩種都回 `None`，分不出來）
+- 完成期限已過：`reason` 是 `finishing_deadline_passed`
 
 完成期限的算法見下一個決策。
 
 - 理由：Lambda 預設的重試，會在任務已經被背景計時或收斂標成 `failed` 之後送來。不先檢查的話，重試可能把 `failed` 改回 `completed`，使用者看到的結果就會前後不一致。這和 AI 任務「重試或遲到的結果不能取代已保存的終態」一致。
 - 任務不存在時，以前會照樣擷取、只是不寫回；現在連擷取都不做，省掉一次瀏覽器啟動。spec 的情境「Skip a job that no longer exists」據此修改。
+- 取代（PR #122 的 `/code-review high`）：原本的寫法是略過時「只保存擷取 log」。擷取 log 的 S3 key 每個任務只有一個，略過時保存會把前一次執行留下的完整 log 換成只有「略過」一行，而那份往往是逾時時唯一的診斷資料：卡住的執行由背景計時保存 log 後，Lambda 逾時再重試；或同一個事件被重複投遞。改成略過時完全不寫 S3，略過本身以 `extraction_skipped` 印在 CloudWatch（測試環境沒開 `DEBUG_MODE`，`debug_print` 不會出現）。完成的 3.2、3.3 實作了舊寫法，由任務 8.1、8.2 補正。
 
 ### 以背景計時在完成期限前寫回失敗
 
@@ -85,7 +85,10 @@ worker 的完成期限 = min(呼叫結束時間, 任務期限) − 20 秒：
   - 保存目前收集到的擷取 log
   - 在 Lambda 裡停止瀏覽器行程，讓主執行緒卡住的 Playwright 呼叫因連線中斷而結束
 - 主執行緒擷取結束（回傳結果或拋出例外）時，也先取得寫回權。逾時處理已經寫回的話，就只記一筆 log、不寫任務文件。
-- `finally` 取消計時器，並照舊保存擷取 log。
+- `finally` 取消計時器；逾時處理已經開始的話，最多等 10 秒讓它做完，再做 `end` 清理、保存擷取 log。
+  - 理由（PR #122 的 `/code-review high`）：`cancel()` 只能取消還沒觸發的計時器。逾時處理停止瀏覽器，正是為了讓卡住的主執行緒結束，所以主執行緒常在逾時處理還在逐一停止行程時就回到 `finally`。不等的話 handler 先返回，Lambda 凍結執行環境，逾時處理剩下的工作會在下一次呼叫解凍時繼續，可能停掉下一個任務的瀏覽器，`debug_print` 也會混進下一個任務的 log。
+  - 10 秒：完成期限比呼叫結束早 20 秒，等 10 秒後還留 10 秒做 `end` 清理與保存 log。逾時處理只有兩次 S3 寫入與一次 `/proc` 掃描，推測遠少於 10 秒（未量測；測試環境日誌可用逾時處理的 log 時間確認）。等不到時記一筆 log 照常繼續，行為和沒有等一樣。
+  - 等完再保存 log，最後一份 log 就包含逾時處理的紀錄（兩者共用同一份 log list）。
 
 - 理由：卡住的地方可能在 Playwright 的任何一步。`launch` 預設最多等 180 秒，比函式逾時還長；`browser.close` 沒有逾時參數。只調各步驟的逾時擋不住全部情況。背景計時不需要打斷主執行緒，在主執行緒完全卡住時也能寫回。
 - 寫入不會和收斂衝突：完成期限比任務期限早至少 20 秒，而收斂只在任務期限之後才寫，兩者不會同時寫同一份文件。
@@ -190,7 +193,7 @@ worker 的完成期限 = min(呼叫結束時間, 任務期限) − 20 秒：
   - 狀態查詢回 HTTP 500、`status: "failed"`、`result.errors: ["照片擷取逾時，請重新提交文章。"]`，Web 照常顯示這句訊息。
   - 要求打包回 HTTP 409「照片擷取已失敗，無法打包，請重新提交文章。」。
 - 擷取卡住時，任務在 worker 開始後約 100 秒（呼叫剩 120 秒時）變成 `failed`，擷取 log 照常寫到 `jobs/{job_id}/{job_id}_logs.json`。
-- 照片函式的日誌每次擷取多兩行 `extraction_resources`（`phase` 為 `start` 與 `end`）。
+- 照片函式的日誌每次擷取多兩行 `extraction_resources`（`phase` 為 `start` 與 `end`）；worker 略過任務時改印一行 `extraction_skipped`，不寫 S3。
 
 **介面與資料形狀**
 
@@ -210,16 +213,17 @@ worker 的完成期限 = min(呼叫結束時間, 任務期限) − 20 秒：
 - `extraction/naver.py`：
   - `download_images_from_naver_blog(blog_url)` 的簽名與回傳形狀不變，瀏覽器在每條路徑都會關閉，driver 啟動時 `TMPDIR` 指向專用目錄、`RLIMIT_CORE` 的 soft limit 是 0，啟動後兩者都還原。
   - `handle_extraction_worker(event, context)` 依序做五件事：
-    1. 開始前檢查任務
+    1. 開始前檢查任務；略過時只印 `extraction_skipped`，不寫任何 S3 物件，直接結束
     2. 清理，印出 `start` 資源紀錄
     3. 啟動背景計時並擷取
     4. 決定寫回權並寫入結果
-    5. 清理，印出 `end` 資源紀錄，取消計時器並保存 log
+    5. 取消計時器、等候已開始的逾時處理（最多 10 秒），清理並印出 `end` 資源紀錄，保存 log
 
 **失敗模式**
 
 - 刪除、停止行程或量測失敗：記進擷取 log，欄位填 `null`，擷取照常進行。
 - 設定或還原 `RLIMIT_CORE` 失敗：記進擷取 log，照常啟動 driver。
+- 等候逾時處理超過 10 秒：記進擷取 log，照常做 `end` 清理與保存 log。
 - 逾時處理寫入 S3 失敗：記進 log。主執行緒之後也不會再寫任務文件，任務等讀取時再由期限收斂。
 - 收斂的條件寫入連續被搶先：狀態查詢回 503，打包依已保存的狀態回 409。
 
@@ -250,6 +254,7 @@ worker 的完成期限 = min(呼叫結束時間, 任務期限) − 20 秒：
 - [停止行程時誤停正在用的行程] → 只在 Lambda 裡做。Lambda 同一個執行環境一次只跑一個呼叫，擷取開始時不會有正在用的瀏覽器；結束時瀏覽器已經關閉。
 - [逾時處理停止瀏覽器後，主執行緒仍然卡住] → 任務已經寫回並保存 log，Lambda 在 120 秒時中止呼叫。之後的重試在開始前的檢查看到 `failed`，直接結束。
 - [Lambda 在呼叫結束後凍結執行環境，計時器沒取消] → `finally` 一定取消計時器。主執行緒卡住時，Lambda 逾時會重設執行環境，計時器也跟著消失。
+- [逾時處理已經開始，handler 先返回，剩下的工作延續到下一次呼叫] → `finally` 最多等 10 秒讓它做完；等不到時記 log。
 - [既有測試裡建立時間很舊的 `processing` 一般任務，用真實時鐘時會被判定逾期] → 實作時把這些測試改成固定時鐘或較新的 `created_at`。這是預期的行為改變，不是退化。
 - [一般任務缺少 ETag 時拋 `MalformedJobError`，狀態查詢回的訊息提到「AI」] → S3 的 GetObject 一定回傳 ETag，實際上不會發生，這裡不另外處理。
 - [同一個事件被投遞兩次，兩個 worker 都通過開始前的檢查] → 和現在相同，最後寫入的結果為準，列在 Non-Goals。
