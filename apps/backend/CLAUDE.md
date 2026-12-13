@@ -126,7 +126,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 | 快取索引 | `packages/cache/{cache_key}.json` |
 | 打包 log | `jobs/{package_id}/{package_id}_logs.json`（放錯的位置，由 #72 處理） |
 
-- S3 一般讀取只把 `NoSuchKey` 當成不存在。正式角色沒有 `s3:ListBucket`，讀快取索引（GetObject）時收到 `AccessDenied`，ZIP 的存在檢查（HeadObject，沒有回應內容）收到 403；兩者都寬鬆處理、當成沒有，不能只認 `NoSuchKey`
+- S3 一般讀取只把 `NoSuchKey` 當成不存在。照片函式與打包服務的執行角色在每個環境都有整個 bucket 的 `s3:ListBucket`，所以讀不到物件時 S3 回 `NoSuchKey`。寬鬆讀取（快取索引與 ZIP 存在檢查）照舊把任何 S3 錯誤當成沒有快取，理由是快取讀取失敗時重新打包，不讓整個請求失敗
 
 ### 部署
 
