@@ -1,0 +1,681 @@
+package workflows
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/leoho0722/naver-blog-image-downloader/infra/contract"
+)
+
+// 這個檔案放「跨發版線」的看守規則：
+// 把 Backend、Backend Go、Platform、Web 四條發版線各自的設定整理成一張表 (releaseLines)，
+// 再對表裡每兩條線逐對檢查八條規則 (規則的名稱見下面的 releaseLineRule 開頭的常數)。
+// 新增一條發版線時，只要在 releaseLines 加一列，不必再為每一對線各寫一份「互不重疊」的測試。
+//
+// 表裡某個欄位是空的 (例如沒有 AWS 的線沒有區域、沒有映像的線沒有建置目錄)，就略過用到那個欄位的規則。
+// 所以有呼叫端 workflow 的三條線，必須由 TestReleaseLinesTableIsComplete 確認每個欄位真的讀到值，
+// 否則讀取失敗的欄位會被當成「這條線沒有」，規則就悄悄失效。
+// 每一條規則都由 TestReleaseLineRulesReportDuplicates 以反例確認它真的會回報問題。
+
+const (
+	// releaseLineRuleIdentity 是規則 1 的名稱：元件名稱、版號檔、tag 前綴互不相同。
+	releaseLineRuleIdentity = "規則 1 (元件名稱、版號檔、tag 前綴互不相同)"
+	// releaseLineRuleTagPrefix 是規則 2 的名稱：tag 前綴互不為開頭。
+	releaseLineRuleTagPrefix = "規則 2 (tag 前綴互不為開頭)"
+	// releaseLineRuleConcurrency 是規則 3 的名稱：concurrency group 互不相同。
+	releaseLineRuleConcurrency = "規則 3 (concurrency group 互不相同)"
+	// releaseLineRuleRegion 是規則 4 的名稱：有區域的線區域都相同。
+	releaseLineRuleRegion = "規則 4 (有區域的線區域都相同)"
+	// releaseLineRuleStacks 是規則 5 的名稱：stack 名稱、模板、參數檔互不重複，映像參數名稱不重複。
+	releaseLineRuleStacks = "規則 5 (stack 名稱、模板、參數檔互不重複，映像參數名稱不重複)"
+	// releaseLineRuleBuild 是規則 6 的名稱：建置目錄互不包含，Dockerfile 與 ECR repository 互不相同。
+	releaseLineRuleBuild = "規則 6 (建置目錄互不包含，Dockerfile 與 ECR repository 互不相同)"
+	// releaseLineRuleReleaseNotes 是規則 7 的名稱：Release Notes 路徑互不包含。
+	releaseLineRuleReleaseNotes = "規則 7 (Release Notes 路徑互不包含)"
+	// releaseLineRuleCISamples 是規則 8 的名稱：只屬於一條線的樣本路徑不觸發另一條線的 CI (push)。
+	releaseLineRuleCISamples = "規則 8 (只屬於一條線的樣本路徑不觸發另一條線的 CI)"
+	// ownSourceSampleName 是為「有建置目錄的線」組樣本路徑時，放在建置目錄底下的檔名：
+	// 代表「只改這條線的程式碼」，檔案本身不必真的存在，只用來比對 CI 的 paths 篩選。
+	ownSourceSampleName = "sample_source_file.txt"
+)
+
+// releaseLine 是發版線表的一列，描述一條發版線 (Backend、Backend Go、Platform、Web) 的設定。
+// 欄位是空字串或空清單，代表這條線沒有這項設定，用到那個欄位的規則就略過這條線。
+type releaseLine struct {
+	// Name 是發版線的名稱，只用在失敗訊息與表格的查詢。
+	Name string
+	// CallerFile 是呼叫端 workflow 的檔名 (例如 backend-cd.yml)，沒有呼叫端的線是空字串。
+	CallerFile string
+	// ComponentName 是呼叫端傳入的 component_name，Release 標題是「<元件名稱> v<版號>」。
+	ComponentName string
+	// VersionFile 是呼叫端傳入的 version_file，版號檔的路徑。
+	VersionFile string
+	// TagPrefix 是呼叫端傳入的 tag_prefix，tag 是「<前綴><版號>」。
+	TagPrefix string
+	// ConcurrencyGroup 是呼叫端 workflow 層級的 concurrency.group 在「符合來源條件」時使用的 group 字面值 (不含單引號)。
+	ConcurrencyGroup string
+	// ConcurrencyExpression 是呼叫端 concurrency.group 的完整運算式：
+	// 用來確認「不符合來源條件」時的 group 也沒有借用別條線的 group 字面值。
+	ConcurrencyExpression string
+	// Region 是呼叫端傳入的 aws_region，沒有 AWS 的線是空字串。
+	Region string
+	// Stacks 是呼叫端傳入的 stacks 解析後的清單 (stack 名稱、模板、參數檔、映像參數名稱)。
+	Stacks []productionStack
+	// BuildContext 是呼叫端傳入的 build_context，映像的建置目錄；沒有映像的線是空字串。
+	BuildContext string
+	// Dockerfile 是呼叫端傳入的 dockerfile_path，映像的 Dockerfile 路徑；沒有映像的線是空字串。
+	Dockerfile string
+	// ECRRepository 是呼叫端傳入的 ecr_repository，映像推送的 ECR repository 名稱；沒有映像的線是空字串。
+	ECRRepository string
+	// ReleaseNotesPaths 是呼叫端傳入的 release_notes_paths，Release Notes 涵蓋的路徑。
+	ReleaseNotesPaths []string
+	// CIFile 是這條線的 CI workflow 檔名，沒有 CI 資料的線是空字串。
+	CIFile string
+	// CIPushPaths 是 CI workflow 在 push 事件上設定的 paths 篩選清單，由 CIFile 讀出。
+	CIPushPaths []string
+	// OwnPathSamples 是「只屬於這條線」的樣本路徑：只改這些檔案，不應該觸發別條線的 CI。
+	OwnPathSamples []string
+}
+
+// releaseLines 回傳發版線表，每列一條發版線。
+// Backend、Backend Go、Platform 三列的值從各自的呼叫端 workflow 讀出，不另外寫死；
+// Web 這一列目前只有 tag 前綴 (沿用 webTagPrefix)，其他欄位留空。
+func releaseLines(t *testing.T) []releaseLine {
+	t.Helper()
+	return []releaseLine{
+		// Backend 沒有額外的樣本：版號檔、Dockerfile、建置目錄底下的檔案與參數檔已經涵蓋它專屬的路徑。
+		// 它的 photo-resources 模板 (infra/photo-resources.yaml) 不列入：Backend Go 的 CI 也監聽它 (一致性測試會讀它)。
+		callerReleaseLine(t, "Backend", backendCDFile, backendCDCallJob, backendCIFile, nil),
+		// Backend Go 另外列入 AI 解析器模板：Backend 與 Platform 的 CI 都不監聽它。
+		callerReleaseLine(t, "Backend Go", backendGoCDFile, backendGoCDCallJob, backendGoCIFile, []string{backendGoTemplate}),
+		// Platform 另外列入 photo-storage 模板與兩個測試環境參數檔：只有 Platform CI 監聽它們。
+		// API Gateway 模板 (infra/platform/api-gateway.yaml) 不列入：Backend Go 的 CI 也監聽它 (一致性測試會讀它)。
+		callerReleaseLine(t, "Platform", platformCDFile, platformCDCallJob, platformCIFile, []string{platformPhotoStorageTemplate, platformPhotoStorageTestParameterFile, platformAPIGatewayTestParameterFile}),
+		{Name: "Web", TagPrefix: webTagPrefix},
+	}
+}
+
+// callerReleaseLine 從一條發版線的呼叫端 workflow (callerFile 裡 job callJob 的 with 與 workflow 層級的 concurrency)
+// 與它的 CI workflow (ciFile 的 push 觸發路徑)，讀出表的一列。
+// extraSamples 是除了從輸入推得的樣本之外，額外確認「只屬於這條線」的樣本路徑。
+func callerReleaseLine(t *testing.T, name, callerFile, callJob, ciFile string, extraSamples []string) releaseLine {
+	t.Helper()
+	caller := loadWorkflowFile(t, callerFile)
+	job := mustJob(t, caller, callJob)
+	withNode, _ := contract.Lookup(job, "with")
+	inputs := stringMap(t, withNode, "job "+callJob+" 的 with")
+
+	line := releaseLine{Name: name, CallerFile: callerFile, CIFile: ciFile}
+	line.ComponentName = inputs["component_name"]
+	line.VersionFile = inputs["version_file"]
+	line.TagPrefix = inputs["tag_prefix"]
+	if group, ok := textAt(caller.Document, "concurrency", "group"); ok {
+		line.ConcurrencyExpression = group
+		line.ConcurrencyGroup = qualifiedGroupLiteral(group)
+	}
+	line.Region = inputs["aws_region"]
+	// 有沒有映像由 ecr_repository 判斷：沒有映像的線 (Platform) 的 stacks 不能有映像參數名稱，
+	// 格式不符的問題由各條線自己的測試檢查，這裡只取解析出的清單。
+	line.Stacks, _ = parseStackLinesWithImage(inputs["stacks"], inputs["ecr_repository"] != "")
+	line.BuildContext = inputs["build_context"]
+	line.Dockerfile = inputs["dockerfile_path"]
+	line.ECRRepository = inputs["ecr_repository"]
+	line.ReleaseNotesPaths = inputLines(inputs["release_notes_paths"])
+	line.CIPushPaths = triggerPaths(t, loadWorkflowFile(t, ciFile), "push")
+	line.OwnPathSamples = ownPathSamples(line, extraSamples)
+	return line
+}
+
+// ownPathSamples 回傳「只屬於這條線」的樣本路徑：版號檔、Dockerfile、建置目錄底下的一個檔案、每個 stack 的參數檔，再加上 extra。
+// stack 的模板不自動列入：有些模板同時被別條線的 CI 監聽 (例如 Backend Go 的一致性測試會讀 photo-resources 與 API Gateway 的模板)，
+// 它們不是「只屬於一條線」的路徑，要列入的模板由呼叫端的 extra 明確指定。
+func ownPathSamples(line releaseLine, extra []string) []string {
+	var samples []string
+	for _, path := range []string{line.VersionFile, line.Dockerfile} {
+		if path != "" {
+			samples = append(samples, path)
+		}
+	}
+	if line.BuildContext != "" {
+		sourceSample := line.BuildContext + "/" + ownSourceSampleName
+		samples = append(samples, sourceSample)
+	}
+	for _, stack := range line.Stacks {
+		samples = append(samples, stack.ParameterFile)
+	}
+	return append(samples, extra...)
+}
+
+// qualifiedGroupLiteral 從呼叫端 concurrency.group 的運算式取出「符合來源條件」時使用的 group 字面值 (不含單引號)。
+// 預期的形式是 ${{ (來源條件) && 'backend-cd' || format('backend-cd-skipped-{0}', github.run_id) }}：
+// 以 || 分成兩段，第一段最後一個 && 之後的帶單引號字面值就是要找的 group。
+// 運算式的形式不符而取不出來時回傳空字串 (寫法本身的問題由各條線的 ConcurrencyGroup 測試檢查，
+// 空字串會讓 TestReleaseLinesTableIsComplete 失敗，不會悄悄略過規則 3)。
+func qualifiedGroupLiteral(expression string) string {
+	body := strings.TrimSpace(expression)
+	body, wrapped := strings.CutPrefix(body, "${{")
+	body, wrappedEnd := strings.CutSuffix(body, "}}")
+	if !wrapped || !wrappedEnd {
+		return ""
+	}
+	body = strings.Join(strings.Fields(body), " ")
+	parts := strings.Split(body, " || ")
+	if len(parts) != 2 {
+		return ""
+	}
+	split := strings.LastIndex(parts[0], " && ")
+	if split < 0 {
+		return ""
+	}
+	literal := parts[0][split+len(" && "):]
+	group, quoted := strings.CutPrefix(literal, "'")
+	group, quotedEnd := strings.CutSuffix(group, "'")
+	if !quoted || !quotedEnd {
+		return ""
+	}
+	return group
+}
+
+// nameLabel 把發版線的名稱加上「」，用在失敗訊息：
+// 加上括號才能分辨 Backend 與 Backend Go 這種名稱互相包含的線，測試也用它判斷訊息提到的是哪兩條線。
+func nameLabel(name string) string {
+	return "「" + name + "」"
+}
+
+// duplicateProblem 組出「兩條線的某個欄位值相同」的問題說明，rule 是違反的規則名稱，what 是欄位的白話名稱。
+func duplicateProblem(rule string, left, right releaseLine, what, value string) string {
+	return fmt.Sprintf("%s：%s 與 %s 的%s都是 %q，不能相同", rule, nameLabel(left.Name), nameLabel(right.Name), what, value)
+}
+
+// overlapProblem 組出「兩條線的路徑互相包含」的問題說明，rule 是違反的規則名稱，what 是路徑的白話名稱。
+func overlapProblem(rule string, left, right releaseLine, what, leftPath, rightPath string) string {
+	return fmt.Sprintf("%s：%s 的%s %q 與 %s 的%s %q 不能互相包含 (相同也算包含)", rule, nameLabel(left.Name), what, leftPath, nameLabel(right.Name), what, rightPath)
+}
+
+// pairsOf 對 lines 裡每兩條不同的線呼叫一次 visit，每一對只走一次 (不分先後)。
+func pairsOf(lines []releaseLine, visit func(left, right releaseLine)) {
+	for i := 0; i < len(lines); i++ {
+		for _, right := range lines[i+1:] {
+			visit(lines[i], right)
+		}
+	}
+}
+
+// checkIdentityDiffers 檢查規則 1：每兩條線的元件名稱、版號檔、tag 前綴互不相同，任一邊是空字串的欄位略過。
+// 回傳所有問題，空清單代表沒有問題。
+func checkIdentityDiffers(lines []releaseLine) []string {
+	var problems []string
+	pairsOf(lines, func(left, right releaseLine) {
+		fields := []struct {
+			// label 是欄位的白話名稱，只用在失敗訊息。
+			label string
+			// leftValue 是 left 這條線的值。
+			leftValue string
+			// rightValue 是 right 這條線的值。
+			rightValue string
+		}{
+			{"元件名稱 (component_name)", left.ComponentName, right.ComponentName},
+			{"版號檔 (version_file)", left.VersionFile, right.VersionFile},
+			{"tag 前綴 (tag_prefix)", left.TagPrefix, right.TagPrefix},
+		}
+		for _, field := range fields {
+			if field.leftValue != "" && field.leftValue == field.rightValue {
+				problems = append(problems, duplicateProblem(releaseLineRuleIdentity, left, right, field.label, field.leftValue))
+			}
+		}
+	})
+	return problems
+}
+
+// checkTagPrefixesNotNested 檢查規則 2：每兩條線的 tag 前綴互不為開頭 (找上一個 tag 時不會混到對方的 tag)，任一邊是空字串就略過。
+// 空字串要先略過：每個字串都以空字串開頭。回傳所有問題，空清單代表沒有問題。
+func checkTagPrefixesNotNested(lines []releaseLine) []string {
+	var problems []string
+	pairsOf(lines, func(left, right releaseLine) {
+		if left.TagPrefix == "" || right.TagPrefix == "" {
+			return
+		}
+		if strings.HasPrefix(left.TagPrefix, right.TagPrefix) || strings.HasPrefix(right.TagPrefix, left.TagPrefix) {
+			problems = append(problems, fmt.Sprintf("%s：%s 的 tag 前綴 %q 與 %s 的 tag 前綴 %q 不能互為開頭：找上一個 tag 時會混到對方的 tag", releaseLineRuleTagPrefix, nameLabel(left.Name), left.TagPrefix, nameLabel(right.Name), right.TagPrefix))
+		}
+	})
+	return problems
+}
+
+// checkConcurrencyGroupsDiffer 檢查規則 3：每兩條線合格的 run 使用的 concurrency group 互不相同，
+// 而且任何一條線的 concurrency.group 運算式 (含不合格的 run 使用的那一段) 都沒有用到另一條線的 group 字面值，
+// 否則兩條線會共用同一個 group，互相等待或取代部署。任一邊的 group 是空字串就略過。
+// 回傳所有問題，空清單代表沒有問題。
+func checkConcurrencyGroupsDiffer(lines []releaseLine) []string {
+	var problems []string
+	pairsOf(lines, func(left, right releaseLine) {
+		if left.ConcurrencyGroup == "" || right.ConcurrencyGroup == "" {
+			return
+		}
+		if left.ConcurrencyGroup == right.ConcurrencyGroup {
+			problems = append(problems, duplicateProblem(releaseLineRuleConcurrency, left, right, "concurrency group", left.ConcurrencyGroup))
+		}
+		for _, pair := range [][2]releaseLine{{left, right}, {right, left}} {
+			owner, other := pair[0], pair[1]
+			literal := "'" + other.ConcurrencyGroup + "'"
+			if strings.Contains(owner.ConcurrencyExpression, literal) {
+				problems = append(problems, fmt.Sprintf("%s：%s 的 concurrency.group 不能使用 %s 的 group %s，實際是 %q", releaseLineRuleConcurrency, nameLabel(owner.Name), nameLabel(other.Name), literal, owner.ConcurrencyExpression))
+			}
+		}
+	})
+	return problems
+}
+
+// checkRegionsEqual 檢查規則 4：有區域的線，區域都相同，任一邊沒有區域就略過。
+// 區域不是機密，但 AWS_REGION 只是 production environment 的變數，呼叫的 job 讀不到，所以每個呼叫端各自直接寫出區域，沒有單一來源：
+// 只改了其中一個，另一條線就會把正式環境部署到不同的區域。回傳所有問題，空清單代表沒有問題。
+func checkRegionsEqual(lines []releaseLine) []string {
+	var problems []string
+	pairsOf(lines, func(left, right releaseLine) {
+		if left.Region == "" || right.Region == "" {
+			return
+		}
+		if left.Region != right.Region {
+			problems = append(problems, fmt.Sprintf("%s：%s 的區域是 %q，%s 的區域是 %q，有區域的發版線區域必須相同：區域改了，所有呼叫端 workflow 要一起改", releaseLineRuleRegion, nameLabel(left.Name), left.Region, nameLabel(right.Name), right.Region))
+		}
+	})
+	return problems
+}
+
+// checkStacksDiffer 檢查規則 5：兩條線不能更新同一個 stack、部署同一份模板、使用同一個參數檔，也不能使用同名的映像參數 (兩邊都有映像參數時才比對)。
+// 回傳所有問題，空清單代表沒有問題。
+func checkStacksDiffer(lines []releaseLine) []string {
+	var problems []string
+	pairsOf(lines, func(left, right releaseLine) {
+		for _, leftStack := range left.Stacks {
+			for _, rightStack := range right.Stacks {
+				if leftStack.Name == rightStack.Name {
+					problems = append(problems, duplicateProblem(releaseLineRuleStacks, left, right, "stack 名稱", leftStack.Name))
+				}
+				if leftStack.Template == rightStack.Template {
+					problems = append(problems, duplicateProblem(releaseLineRuleStacks, left, right, "模板", leftStack.Template))
+				}
+				if leftStack.ParameterFile == rightStack.ParameterFile {
+					problems = append(problems, duplicateProblem(releaseLineRuleStacks, left, right, "參數檔", leftStack.ParameterFile))
+				}
+				if leftStack.GetsImage() && leftStack.ImageParameter == rightStack.ImageParameter {
+					problems = append(problems, duplicateProblem(releaseLineRuleStacks, left, right, "映像參數名稱", leftStack.ImageParameter))
+				}
+			}
+		}
+	})
+	return problems
+}
+
+// checkBuildsDiffer 檢查規則 6：兩條線的建置目錄不能互相包含 (相同也算；路徑以層級比對，apps/backend 不包含 apps/backend-go)，
+// Dockerfile 與 ECR repository 也不能相同。沒有映像的線 (這些欄位是空字串) 略過。
+// 回傳所有問題，空清單代表沒有問題。
+func checkBuildsDiffer(lines []releaseLine) []string {
+	var problems []string
+	pairsOf(lines, func(left, right releaseLine) {
+		if left.BuildContext != "" && right.BuildContext != "" && (pathContains(left.BuildContext, right.BuildContext) || pathContains(right.BuildContext, left.BuildContext)) {
+			problems = append(problems, overlapProblem(releaseLineRuleBuild, left, right, "建置目錄", left.BuildContext, right.BuildContext))
+		}
+		if left.Dockerfile != "" && left.Dockerfile == right.Dockerfile {
+			problems = append(problems, duplicateProblem(releaseLineRuleBuild, left, right, "Dockerfile", left.Dockerfile))
+		}
+		if left.ECRRepository != "" && left.ECRRepository == right.ECRRepository {
+			problems = append(problems, duplicateProblem(releaseLineRuleBuild, left, right, "ECR repository", left.ECRRepository))
+		}
+	})
+	return problems
+}
+
+// checkReleaseNotesDiffer 檢查規則 7：兩條線的 Release Notes 路徑不能互相包含 (相同也算；路徑以層級比對，apps/backend 不包含 apps/backend-go)。
+// 沒有 Release Notes 路徑的線略過。回傳所有問題，空清單代表沒有問題。
+func checkReleaseNotesDiffer(lines []releaseLine) []string {
+	var problems []string
+	pairsOf(lines, func(left, right releaseLine) {
+		for _, leftPath := range left.ReleaseNotesPaths {
+			for _, rightPath := range right.ReleaseNotesPaths {
+				if pathContains(leftPath, rightPath) || pathContains(rightPath, leftPath) {
+					problems = append(problems, overlapProblem(releaseLineRuleReleaseNotes, left, right, "Release Notes 路徑", leftPath, rightPath))
+				}
+			}
+		}
+	})
+	return problems
+}
+
+// checkOwnSamplesStayOutOfOtherCI 檢查規則 8：每條線「只屬於自己」的樣本路徑，不能符合任何一條別條線的 CI 的 push 觸發路徑，
+// 否則只改這條線的檔案 (例如只 bump Python 版號)，會讓另一條線的 CI 與 CD 跟著執行。
+// 沒有 CI 觸發路徑的線略過。判斷路徑是否符合用 anyGlobMatches (GitHub 的 paths 篩選樣式)。
+// 回傳所有問題，空清單代表沒有問題。
+func checkOwnSamplesStayOutOfOtherCI(lines []releaseLine) []string {
+	var problems []string
+	for i, owner := range lines {
+		for j, other := range lines {
+			if i == j || len(other.CIPushPaths) == 0 {
+				continue
+			}
+			for _, sample := range owner.OwnPathSamples {
+				if anyGlobMatches(other.CIPushPaths, sample) {
+					problems = append(problems, fmt.Sprintf("%s：%s 專屬的路徑 %s 不能觸發 %s 的 CI (%s 的 push)：只改這條線的檔案，不能牽動另一條發版線", releaseLineRuleCISamples, nameLabel(owner.Name), sample, nameLabel(other.Name), other.CIFile))
+				}
+			}
+		}
+	}
+	return problems
+}
+
+// releaseLineChecks 是八條跨線規則的檢查函式，依規則 1 到 8 的順序；新增規則時加在這裡，並補上反例。
+var releaseLineChecks = []func(lines []releaseLine) []string{
+	checkIdentityDiffers,
+	checkTagPrefixesNotNested,
+	checkConcurrencyGroupsDiffer,
+	checkRegionsEqual,
+	checkStacksDiffer,
+	checkBuildsDiffer,
+	checkReleaseNotesDiffer,
+	checkOwnSamplesStayOutOfOtherCI,
+}
+
+// checkReleaseLines 對整張發版線表執行八條規則，回傳所有問題 (每個問題都以違反的規則名稱開頭)，空清單代表沒有問題。
+func checkReleaseLines(lines []releaseLine) []string {
+	var problems []string
+	for _, check := range releaseLineChecks {
+		problems = append(problems, check(lines)...)
+	}
+	return problems
+}
+
+// cloneReleaseLines 複製一張發版線表，連每一列裡的清單也複製，讓反例測試可以放心修改複本，不影響原本的表。
+func cloneReleaseLines(lines []releaseLine) []releaseLine {
+	cloned := make([]releaseLine, 0, len(lines))
+	for _, line := range lines {
+		line.Stacks = slices.Clone(line.Stacks)
+		line.ReleaseNotesPaths = slices.Clone(line.ReleaseNotesPaths)
+		line.CIPushPaths = slices.Clone(line.CIPushPaths)
+		line.OwnPathSamples = slices.Clone(line.OwnPathSamples)
+		cloned = append(cloned, line)
+	}
+	return cloned
+}
+
+// lineNamed 回傳表裡指定名稱的那一列 (可以直接修改)，找不到時讓測試立刻失敗。
+func lineNamed(t *testing.T, lines []releaseLine, name string) *releaseLine {
+	t.Helper()
+	for i := range lines {
+		if lines[i].Name == name {
+			return &lines[i]
+		}
+	}
+	t.Fatalf("發版線表裡沒有名為 %s 的線", name)
+	return nil
+}
+
+// hasProblem 判斷問題清單裡是否至少有一個問題，同時包含 wants 的每一段文字。
+func hasProblem(problems []string, wants ...string) bool {
+	return slices.ContainsFunc(problems, func(problem string) bool {
+		for _, want := range wants {
+			if !strings.Contains(problem, want) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// spectra-scenario: backend-ai-photo-parser / Keep Python and Go releases independent
+// spectra-scenario: delivery-pipelines / Release a platform version
+// TestReleaseLinesHaveNoCrossLineProblems 確認真實的發版線表通過八條跨線規則：
+// 四條發版線的元件名稱、版號檔、tag 前綴互不相同，tag 前綴互不為開頭，concurrency group 互不相同，有區域的線區域都相同，
+// 更新的 stack、模板與參數檔沒有重複，建置目錄、Dockerfile 與 ECR repository 不重疊，Release Notes 路徑不重疊，
+// 只屬於一條線的路徑不會觸發另一條線的 CI。
+func TestReleaseLinesHaveNoCrossLineProblems(t *testing.T) {
+	for _, problem := range checkReleaseLines(releaseLines(t)) {
+		t.Errorf("%s", problem)
+	}
+}
+
+// TestReleaseLinesTableIsComplete 確認發版線表真的從呼叫端讀到值：
+// 規則遇到空欄位會略過，如果讀取失敗 (例如輸入改名了) 讓欄位變成空的，規則就會悄悄失效，所以這裡要求：
+// 表依序是 Backend、Backend Go、Platform、Web 四列，Web 至少有 tag 前綴；
+// 前三列 (有呼叫端 workflow 的線) 的元件名稱、版號檔、tag 前綴、concurrency group、區域、stack、Release Notes 路徑、CI 路徑與樣本路徑都有值
+// (其中區域非空，取代了原本「三個呼叫端都必須傳入 aws_region」的檢查)；
+// 映像的三個欄位 (建置目錄、Dockerfile、ECR repository) 在有 stack 接收映像參數的線一定都有值，沒有的線一定都是空的。
+func TestReleaseLinesTableIsComplete(t *testing.T) {
+	lines := releaseLines(t)
+	wantNames := []string{"Backend", "Backend Go", "Platform", "Web"}
+	names := make([]string, 0, len(lines))
+	for _, line := range lines {
+		names = append(names, line.Name)
+	}
+	if !slices.Equal(names, wantNames) {
+		t.Fatalf("發版線表必須依序是 %q，實際是 %q", wantNames, names)
+	}
+
+	web := lineNamed(t, lines, "Web")
+	if web.TagPrefix != webTagPrefix {
+		t.Errorf("Web 的 tag 前綴必須是 %q，實際是 %q", webTagPrefix, web.TagPrefix)
+	}
+
+	for _, line := range lines[:3] {
+		required := []struct {
+			// label 是欄位的白話名稱，只用在失敗訊息。
+			label string
+			// filled 表示這個欄位是否有值。
+			filled bool
+		}{
+			{"呼叫端 workflow 檔名", line.CallerFile != ""},
+			{"元件名稱 (component_name)", line.ComponentName != ""},
+			{"版號檔 (version_file)", line.VersionFile != ""},
+			{"tag 前綴 (tag_prefix)", line.TagPrefix != ""},
+			{"concurrency group (合格的 run 使用的字面值)", line.ConcurrencyGroup != ""},
+			{"concurrency.group 的運算式", line.ConcurrencyExpression != ""},
+			{"區域 (aws_region)", line.Region != ""},
+			{"stack 清單 (stacks)", len(line.Stacks) > 0},
+			{"Release Notes 路徑 (release_notes_paths)", len(line.ReleaseNotesPaths) > 0},
+			{"CI workflow 檔名", line.CIFile != ""},
+			{"CI 的 push 觸發路徑", len(line.CIPushPaths) > 0},
+			{"專屬的樣本路徑", len(line.OwnPathSamples) > 0},
+		}
+		for _, field := range required {
+			if !field.filled {
+				t.Errorf("發版線 %s 的%s是空的：規則會把空欄位當成「這條線沒有」而略過，表一定要讀到值", nameLabel(line.Name), field.label)
+			}
+		}
+
+		// hasImageStack 表示這條線有沒有 stack 接收映像參數：有的話映像的三個欄位一定要有值，沒有的話三個欄位一定是空的
+		hasImageStack := slices.ContainsFunc(line.Stacks, func(stack productionStack) bool { return stack.GetsImage() })
+		imageFields := []struct {
+			// label 是映像欄位的白話名稱，只用在失敗訊息。
+			label string
+			// value 是欄位的值。
+			value string
+		}{
+			{"建置目錄 (build_context)", line.BuildContext},
+			{"Dockerfile (dockerfile_path)", line.Dockerfile},
+			{"ECR repository (ecr_repository)", line.ECRRepository},
+		}
+		for _, imageField := range imageFields {
+			if hasImageStack && imageField.value == "" {
+				t.Errorf("發版線 %s 有 stack 接收映像參數，%s卻是空的：映像的欄位要讀到值，規則 6 才會檢查它", nameLabel(line.Name), imageField.label)
+			}
+			if !hasImageStack && imageField.value != "" {
+				t.Errorf("發版線 %s 沒有 stack 接收映像參數，%s卻有值 %q：沒有映像的線不能有映像的欄位", nameLabel(line.Name), imageField.label, imageField.value)
+			}
+		}
+	}
+}
+
+// releaseLineCase 是 TestReleaseLineRulesReportDuplicates 的一個反例：在真實表的複本上故意放入重複或互相包含的值，確認指定的規則回報問題。
+type releaseLineCase struct {
+	// name 是案例名稱，只用在測試輸出。
+	name string
+	// rule 是這個案例預期回報問題的規則名稱 (releaseLineRule 開頭的常數)。
+	rule string
+	// check 是那條規則的檢查函式。
+	check func(lines []releaseLine) []string
+	// mutate 在真實表的複本上，故意把兩條線的值設成重複或互相包含。
+	mutate func(t *testing.T, lines []releaseLine)
+	// first 是預期出問題的其中一條線的名稱。
+	first string
+	// second 是預期出問題的另一條線的名稱。
+	second string
+}
+
+// TestReleaseLineRulesReportDuplicates 對八條規則各用反例確認它真的會回報問題：
+// 在真實表的複本上，故意把兩條線的值設成重複或互相包含，確認那條規則 (與整體入口 checkReleaseLines) 都回報問題，
+// 而且問題訊息提到那條規則的名稱與兩條線的名稱。這是防止規則寫壞 (永遠通過) 的看守。
+func TestReleaseLineRulesReportDuplicates(t *testing.T) {
+	baseline := releaseLines(t)
+	cases := []releaseLineCase{
+		{"規則 1：元件名稱相同", releaseLineRuleIdentity, checkIdentityDiffers, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Platform").ComponentName = lineNamed(t, lines, "Backend").ComponentName
+		}, "Backend", "Platform"},
+		{"規則 1：版號檔相同", releaseLineRuleIdentity, checkIdentityDiffers, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Backend Go").VersionFile = lineNamed(t, lines, "Backend").VersionFile
+		}, "Backend", "Backend Go"},
+		{"規則 1：tag 前綴相同", releaseLineRuleIdentity, checkIdentityDiffers, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Platform").TagPrefix = lineNamed(t, lines, "Backend Go").TagPrefix
+		}, "Backend Go", "Platform"},
+		{"規則 1：Web 的 tag 前綴和別條線相同", releaseLineRuleIdentity, checkIdentityDiffers, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Web").TagPrefix = lineNamed(t, lines, "Platform").TagPrefix
+		}, "Platform", "Web"},
+
+		{"規則 2：Backend 的前綴是 Backend Go 前綴的開頭", releaseLineRuleTagPrefix, checkTagPrefixesNotNested, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Backend").TagPrefix = "backend-"
+		}, "Backend", "Backend Go"},
+		{"規則 2：Web 的前綴以 Platform 的前綴開頭", releaseLineRuleTagPrefix, checkTagPrefixesNotNested, func(t *testing.T, lines []releaseLine) {
+			web := lineNamed(t, lines, "Web")
+			web.TagPrefix = lineNamed(t, lines, "Platform").TagPrefix + "web"
+		}, "Platform", "Web"},
+
+		{"規則 3：合格的 group 相同", releaseLineRuleConcurrency, checkConcurrencyGroupsDiffer, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Platform").ConcurrencyGroup = lineNamed(t, lines, "Backend").ConcurrencyGroup
+		}, "Backend", "Platform"},
+		{"規則 3：運算式借用別條線的 group", releaseLineRuleConcurrency, checkConcurrencyGroupsDiffer, func(t *testing.T, lines []releaseLine) {
+			borrowed := "'" + lineNamed(t, lines, "Backend").ConcurrencyGroup + "'"
+			goLine := lineNamed(t, lines, "Backend Go")
+			goLine.ConcurrencyExpression = goLine.ConcurrencyExpression + " " + borrowed
+		}, "Backend", "Backend Go"},
+
+		{"規則 4：區域不同", releaseLineRuleRegion, checkRegionsEqual, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Platform").Region = "us-east-1"
+		}, "Backend", "Platform"},
+
+		{"規則 5：stack 名稱重複", releaseLineRuleStacks, checkStacksDiffer, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Backend Go").Stacks[0].Name = lineNamed(t, lines, "Backend").Stacks[0].Name
+		}, "Backend", "Backend Go"},
+		{"規則 5：模板重複", releaseLineRuleStacks, checkStacksDiffer, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Platform").Stacks[0].Template = lineNamed(t, lines, "Backend Go").Stacks[0].Template
+		}, "Backend Go", "Platform"},
+		{"規則 5：參數檔重複", releaseLineRuleStacks, checkStacksDiffer, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Platform").Stacks[0].ParameterFile = lineNamed(t, lines, "Backend").Stacks[0].ParameterFile
+		}, "Backend", "Platform"},
+		{"規則 5：映像參數名稱重複", releaseLineRuleStacks, checkStacksDiffer, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Backend Go").Stacks[0].ImageParameter = lineNamed(t, lines, "Backend").Stacks[0].ImageParameter
+		}, "Backend", "Backend Go"},
+
+		{"規則 6：建置目錄相同", releaseLineRuleBuild, checkBuildsDiffer, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Backend Go").BuildContext = lineNamed(t, lines, "Backend").BuildContext
+		}, "Backend", "Backend Go"},
+		{"規則 6：建置目錄包含另一條線的建置目錄", releaseLineRuleBuild, checkBuildsDiffer, func(t *testing.T, lines []releaseLine) {
+			nested := lineNamed(t, lines, "Backend").BuildContext + "/nested"
+			lineNamed(t, lines, "Backend Go").BuildContext = nested
+		}, "Backend", "Backend Go"},
+		{"規則 6：Dockerfile 相同", releaseLineRuleBuild, checkBuildsDiffer, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Backend Go").Dockerfile = lineNamed(t, lines, "Backend").Dockerfile
+		}, "Backend", "Backend Go"},
+		{"規則 6：ECR repository 相同", releaseLineRuleBuild, checkBuildsDiffer, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Backend Go").ECRRepository = lineNamed(t, lines, "Backend").ECRRepository
+		}, "Backend", "Backend Go"},
+
+		{"規則 7：Release Notes 路徑相同", releaseLineRuleReleaseNotes, checkReleaseNotesDiffer, func(t *testing.T, lines []releaseLine) {
+			platform := lineNamed(t, lines, "Platform")
+			platform.ReleaseNotesPaths = append(platform.ReleaseNotesPaths, lineNamed(t, lines, "Backend").ReleaseNotesPaths[0])
+		}, "Backend", "Platform"},
+		{"規則 7：Release Notes 路徑包含另一條線的路徑", releaseLineRuleReleaseNotes, checkReleaseNotesDiffer, func(t *testing.T, lines []releaseLine) {
+			nested := lineNamed(t, lines, "Backend").ReleaseNotesPaths[0] + "/nested"
+			platform := lineNamed(t, lines, "Platform")
+			platform.ReleaseNotesPaths = append(platform.ReleaseNotesPaths, nested)
+		}, "Backend", "Platform"},
+		{"規則 7：Release Notes 路徑被另一條線的路徑包含", releaseLineRuleReleaseNotes, checkReleaseNotesDiffer, func(t *testing.T, lines []releaseLine) {
+			goLine := lineNamed(t, lines, "Backend Go")
+			goLine.ReleaseNotesPaths = append(goLine.ReleaseNotesPaths, "apps")
+		}, "Backend", "Backend Go"},
+
+		{"規則 8：Backend 的樣本路徑觸發 Backend Go 的 CI", releaseLineRuleCISamples, checkOwnSamplesStayOutOfOtherCI, func(t *testing.T, lines []releaseLine) {
+			backend := lineNamed(t, lines, "Backend")
+			backend.OwnPathSamples = append(backend.OwnPathSamples, "apps/backend-go/main.go")
+		}, "Backend", "Backend Go"},
+		{"規則 8：Backend Go 的樣本路徑觸發 Backend 的 CI", releaseLineRuleCISamples, checkOwnSamplesStayOutOfOtherCI, func(t *testing.T, lines []releaseLine) {
+			goLine := lineNamed(t, lines, "Backend Go")
+			goLine.OwnPathSamples = append(goLine.OwnPathSamples, "apps/backend/src/app.py")
+		}, "Backend", "Backend Go"},
+		{"規則 8：Platform 的樣本路徑觸發 Backend Go 的 CI", releaseLineRuleCISamples, checkOwnSamplesStayOutOfOtherCI, func(t *testing.T, lines []releaseLine) {
+			platform := lineNamed(t, lines, "Platform")
+			platform.OwnPathSamples = append(platform.OwnPathSamples, "infra/platform/api-gateway.yaml")
+		}, "Backend Go", "Platform"},
+		{"規則 8：Backend Go 的樣本路徑觸發 Platform 的 CI", releaseLineRuleCISamples, checkOwnSamplesStayOutOfOtherCI, func(t *testing.T, lines []releaseLine) {
+			goLine := lineNamed(t, lines, "Backend Go")
+			goLine.OwnPathSamples = append(goLine.OwnPathSamples, "infra/platform/VERSION")
+		}, "Backend Go", "Platform"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			lines := cloneReleaseLines(baseline)
+			c.mutate(t, lines)
+
+			problems := c.check(lines)
+			if !hasProblem(problems, c.rule, nameLabel(c.first), nameLabel(c.second)) {
+				t.Errorf("反例「%s」應該讓 %s 回報問題，訊息要提到 %s 與 %s，實際的問題是 %q", c.name, c.rule, nameLabel(c.first), nameLabel(c.second), problems)
+			}
+			if all := checkReleaseLines(lines); !hasProblem(all, c.rule, nameLabel(c.first), nameLabel(c.second)) {
+				t.Errorf("反例「%s」也應該讓整體入口 checkReleaseLines 回報同樣的問題，實際的問題是 %q", c.name, all)
+			}
+		})
+	}
+}
+
+// TestReleaseLineRulesSkipEmptyFields 確認欄位是空的 (這條線沒有這項設定) 時，規則會略過，不會誤報：
+// 兩條什麼都沒有的線沒有問題；其中一條有 tag 前綴、區域、group 而另一條沒有時也沒有問題
+// (尤其 tag 前綴不能把空字串當成每個前綴的開頭)。
+func TestReleaseLineRulesSkipEmptyFields(t *testing.T) {
+	empty := []releaseLine{{Name: "甲"}, {Name: "乙"}}
+	if problems := checkReleaseLines(empty); len(problems) != 0 {
+		t.Errorf("兩條什麼都沒有的線不該有問題，實際的問題是 %q", problems)
+	}
+
+	oneSided := []releaseLine{
+		{Name: "甲", TagPrefix: "a-v", ConcurrencyGroup: "a-cd", ConcurrencyExpression: "'a-cd'", Region: "ap-northeast-1", BuildContext: "apps/a", Dockerfile: "apps/a/Dockerfile", ECRRepository: "repo-a"},
+		{Name: "乙"},
+	}
+	if problems := checkReleaseLines(oneSided); len(problems) != 0 {
+		t.Errorf("只有一條線有設定時不該有問題，實際的問題是 %q", problems)
+	}
+}
+
+// TestQualifiedGroupLiteral 確認從 concurrency.group 運算式取出合格 group 字面值的規則：
+// 標準寫法 (單行、多行、有沒有括號) 取出不含單引號的字面值；固定字串、沒有 || 、沒有帶單引號的字面值時取不出來 (回傳空字串)。
+func TestQualifiedGroupLiteral(t *testing.T) {
+	conditions := strings.Join(mainPushSourceClauses, " && ")
+	cases := []struct {
+		// name 是案例名稱，只用在失敗訊息。
+		name string
+		// expression 是要解析的 concurrency.group 運算式。
+		expression string
+		// want 是預期取出的 group 字面值，取不出來時是空字串。
+		want string
+	}{
+		{"單行、有括號", "${{ (" + conditions + ") && 'backend-cd' || format('backend-cd-skipped-{0}', github.run_id) }}", "backend-cd"},
+		{"多行與多餘的空白", "  ${{\n  (" + strings.Join(mainPushSourceClauses, " &&\n    ") + ")\n  && 'platform-cd'\n  || format('platform-cd-skipped-{0}', github.run_id) }}\n", "platform-cd"},
+		{"固定字串", "backend-cd", ""},
+		{"沒有不合格時的 group", "${{ (" + conditions + ") && 'backend-cd' }}", ""},
+		{"合格的 group 沒有單引號", "${{ (" + conditions + ") && backend-cd || format('x-{0}', github.run_id) }}", ""},
+	}
+	for _, c := range cases {
+		if got := qualifiedGroupLiteral(c.expression); got != c.want {
+			t.Errorf("案例「%s」：預期取出 %q，實際是 %q", c.name, c.want, got)
+		}
+	}
+}

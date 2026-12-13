@@ -8,13 +8,13 @@ import (
 	"testing"
 )
 
-// 這個檔案的測試會真的執行 deploy-component.yml 裡四個「部署內容」步驟的 run 腳本：
+// 這個檔案的測試會真的執行 deploy-component.yml 與 release-component.yml 裡四個「部署內容」步驟的 run 腳本：
 //   - build job 的 Verify deployed content matches main：要部署時，部署內容必須等於 origin/main，不同就失敗 (不建置、不推送映像)；
 //   - deploy job 的 Verify deployed content still matches main：取得 AWS 憑證之前再比對一次，兩份 run 腳本逐字相同 (由 TestDeployComponentWorkflowContentChecksAreIdentical 檢查)，
 //     所以這裡每一種行為都對兩個步驟各跑一次；
 //   - build job 的 Warn if deployed content changed since the release tag：版號已發布而略過時，tag 建在比這次 commit 舊的 commit 上而且部署內容不同，才輸出 warning；
 //     tag 已經建在比這次 commit 新的 commit 上時只輸出一般文字，兩個 commit 分岔或比對指令本身失敗時輸出「無法比對」的 warning (比對失敗不能被當成「已包含」)，一律以 0 結束；
-//   - release job 的 Verify deployed content still matches main before release：stack 更新之後、建立 tag 之前，重新取得 origin/main 再判斷：
+//   - release-component.yml (共用的發版流程，由 deploy-component.yml 的 release job 呼叫) 的 Verify deployed content still matches main before release：stack 更新之後、建立 tag 之前，重新取得 origin/main 再判斷：
 //     沒有部署內容的路徑、取不到 origin/main 或讀不到它宣告的版號就失敗 (可重跑)；main 宣告的版號和這次部署的版號不同時，看 release 和 deploy 是不是同一次執行：
 //     同一次執行 (RUN_ATTEMPT 等於 DEPLOY_RUN_ATTEMPT)，代表 main 已改用新的版號，照常放行 (一行一般文字，以 0 結束，不比對內容)；
 //     只重跑了 release (兩個次數不同)，上一次部署之後同一個版號可能已由較新的 commit 部署過，改比對「main 上仍宣告這個版號的最後一個 commit」和這次 commit 的部署內容，不同就失敗；
@@ -26,7 +26,7 @@ import (
 // 這些步驟要輸出什麼完全由比對結果決定，所以改成在臨時 git repo 裡真的跑一次，檢查結束碼、::error::／::warning:: 的行數與列出的檔案。
 //
 // 做法 (沿用 skip_steps_behavior_test.go 的工具：newRepoFixture、commit、tag、cloneAt、run、requireOutputLines，不重複造輪子)：
-//   - 依步驟名稱從 reusable workflow 取出三個步驟，在臨時 repo 的 clone (只有 origin/* 遠端分支與 tag，沒有本機分支，HEAD 是 detached) 裡執行；
+//   - 依步驟名稱從 reusable workflow (build 與 deploy 的步驟在 deploy-component.yml，release 的步驟在 release-component.yml) 取出三個步驟，在臨時 repo 的 clone (只有 origin/* 遠端分支與 tag，沒有本機分支，HEAD 是 detached) 裡執行；
 //   - 步驟 env 的鍵必須和 workflow 步驟宣告的剛好相同 (見 repoFixture.run)：build 與 deploy 的比對步驟只有 DEPLOY_CONTENT_PATHS (部署內容，多行，每行一個 git pathspec)，
 //     略過時的提醒步驟多一個 TAG (已經發布的 tag)，release 的比對步驟多五個：VERSION (這次部署的版號)、VERSION_FILE 與 VERSION_FORMAT (版號檔的路徑與讀取方式)、RUN_ATTEMPT 與 DEPLOY_RUN_ATTEMPT (release 與 deploy 各自的執行次數)；
 //   - 部署內容取自 design 的表格 (三條線各自的 *DeployContentPaths)，臨時 repo 的檔案也依各條發版線真實的路徑建立，
@@ -238,11 +238,12 @@ func loadContentWarnStep(t *testing.T) stepView {
 	return mustStepByName(t, steps["build"], "build", backendWarnContentStepName)
 }
 
-// loadContentReleaseVerifyStep 從 reusable workflow 的 release job 取出建立 tag 之前的比對步驟 Verify deployed content still matches main before release；找不到時讓測試立刻失敗。
+// loadContentReleaseVerifyStep 從共用的發版流程 release-component.yml 的 release job 取出建立 tag 之前的比對步驟 Verify deployed content still matches main before release；
+// 找不到檔案或步驟時讓測試立刻失敗。這個步驟的 env 取自 release-component.yml 的輸入 (inputs.*)，鍵與搬移前相同，所以測試給定的環境變數不變。
 func loadContentReleaseVerifyStep(t *testing.T) stepView {
 	t.Helper()
-	_, steps := loadBackendCD(t)
-	return mustStepByName(t, steps["release"], "release", backendVerifyContentBeforeReleaseStepName)
+	_, steps := loadReleaseComponent(t)
+	return mustStepByName(t, steps, releaseComponentJob, backendVerifyContentBeforeReleaseStepName)
 }
 
 // requireExitCode 確認腳本以指定的結束碼結束；不是時讓測試立刻失敗 (結束碼不對時，後面對輸出的檢查沒有意義)。

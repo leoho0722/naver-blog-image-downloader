@@ -15,9 +15,10 @@ import (
 //   - platform-cd.yml 是呼叫端：只有觸發條件 (workflow_run，接在 Platform CI 之後)、workflow 層級的權限與 concurrency、
 //     一個帶來源條件的呼叫 job，以及傳入平台元件的輸入與 secret。它不傳三個映像輸入 (dockerfile_path、build_context、ecr_repository)，
 //     所以不建置、不載入、不推送任何映像，只依序更新 prod-photo-storage 與 prod-api-gateway 兩個 stack。
-//   - deploy-component.yml 是被呼叫的 reusable workflow，步驟與 job 的保護由 backend_cd_test.go 檢查；
-//     這個檔案只檢查平台這一邊傳進去的值、平台才有的設定 (沒有映像、版號已發布時略過、版號檔放在 infra/platform)，
-//     以及平台與 Python、Go 兩條發版線互不牽動。
+//   - deploy-component.yml 是被呼叫的 reusable workflow，build 與 deploy 的步驟、輸入、secret 與權限的保護由 deploy_component_test.go 檢查；
+//     它的 release job 只剩呼叫 release-component.yml，發版的步驟與接線由 release_component_test.go 檢查；
+//     這個檔案只檢查平台這一邊傳進去的值、平台才有的設定 (沒有映像、版號已發布時略過、版號檔放在 infra/platform)；
+//     平台與其他發版線的設定互不重疊、互不牽動，由 release_lines_test.go 的發版線表逐對檢查。
 //
 // 規格 delivery-pipelines 的需求「Platform CD deploys the shared infrastructure through CloudFormation」，
 // 各情境的 workflow 部分分別由下面各測試上方的 spectra-scenario 標註對應
@@ -42,7 +43,7 @@ const (
 	// platformTagPrefix 是平台的 tag 前綴，tag 是 platform-v<版號>。
 	platformTagPrefix = "platform-v"
 	// webTagPrefix 是 Web 的 tag 前綴，tag 是 web-v<版號>，由 Web CD 建立 (見 web_cd_test.go 的 webCDTagAssignment)。
-	// 這裡只用來確認四條發版線的 tag 前綴互不為開頭。
+	// 這裡只用在發版線表 (release_lines_test.go 的 releaseLines)，確認四條發版線的 tag 前綴互不為開頭。
 	webTagPrefix = "web-v"
 	// platformPhotoStorageStackName 是 Platform CD 更新的第一個正式 stack：照片儲存桶，兩個函式的 stack 會匯入它匯出的儲存桶名稱。
 	platformPhotoStorageStackName = "prod-photo-storage"
@@ -453,9 +454,8 @@ func TestPlatformCDParameterFileMatchesTemplate(t *testing.T) {
 // TestPlatformCDConcurrencyGroupIsIndependent 確認呼叫端 workflow 層級的 concurrency.group 把不合格的 run 放進各自獨立的 group
 // (原因與 Backend CD 相同，見 TestBackendCDConcurrencyGroupSeparatesSkippedRuns)：
 // 合格的 run 用字面值 platform-cd，不合格的 run 用帶 github.run_id 的 format(...) 各自一組；
-// group 裡的來源條件必須和呼叫端 job 的 if，以及 reusable workflow 三個 job 的 if 是同一組 (順序可以不同，deploy 多出的略過條件不算)；
-// 而且 group 和 Backend CD 的 backend-cd、Backend Go CD 的 backend-go-cd 都不同 (任何一邊也都不使用 platform-cd)，
-// 三條發版線各自序列化，不互相等待也不互相取代。
+// group 裡的來源條件必須和呼叫端 job 的 if，以及 reusable workflow 三個 job 的 if 是同一組 (順序可以不同，deploy 多出的略過條件不算)。
+// group 和別條發版線的 group 不同 (各條線各自序列化，不互相等待也不互相取代)，由 release_lines_test.go 的發版線表檢查 (規則 3)。
 func TestPlatformCDConcurrencyGroupIsIndependent(t *testing.T) {
 	caller := loadPlatformCaller(t)
 	reusable, _ := loadBackendCD(t)
@@ -466,34 +466,6 @@ func TestPlatformCDConcurrencyGroupIsIndependent(t *testing.T) {
 
 	for _, problem := range cdGroupProblems(group, platformCDQualifiedGroup, mainPushSourceClauses) {
 		t.Errorf("%s", problem)
-	}
-
-	// pythonGroup 是 Backend CD 呼叫端的 concurrency.group 運算式，找不到時是空字串 (就是沒有用到任何 group)
-	pythonGroup, _ := textAt(loadBackendCaller(t).Document, "concurrency", "group")
-	// goGroup 是 Backend Go CD 呼叫端的 concurrency.group 運算式，找不到時是空字串
-	goGroup, _ := textAt(loadBackendGoCaller(t).Document, "concurrency", "group")
-	// others 是另外兩條函式發版線的呼叫端，各自的 concurrency.group 運算式與合格 group 的字面值
-	others := []struct {
-		// name 是發版線的名稱，只用在失敗訊息。
-		name string
-		// group 是那條發版線呼叫端的 concurrency.group 運算式。
-		group string
-		// qualifiedGroup 是那條發版線合格的 run 使用的 group 字面值。
-		qualifiedGroup string
-	}{
-		{"Backend CD", pythonGroup, backendCDQualifiedGroup},
-		{"Backend Go CD", goGroup, backendGoCDQualifiedGroup},
-	}
-	for _, other := range others {
-		if platformCDQualifiedGroup == other.qualifiedGroup {
-			t.Errorf("Platform CD 的合格 group %s 不能和 %s 的相同", platformCDQualifiedGroup, other.name)
-		}
-		if strings.Contains(group, other.qualifiedGroup) {
-			t.Errorf("Platform CD 的 concurrency.group 不能使用 %s 的 group %s，實際是 %q", other.name, other.qualifiedGroup, group)
-		}
-		if strings.Contains(other.group, platformCDQualifiedGroup) {
-			t.Errorf("%s 的 concurrency.group 不能使用 Platform CD 的 group %s，實際是 %q", other.name, platformCDQualifiedGroup, other.group)
-		}
 	}
 
 	// 和每個 job 的 if 比對：group 的條件改了、job 的 if 沒跟著改 (或相反)，合格與不合格的判斷就會不一致
@@ -760,7 +732,7 @@ func TestPlatformCDUpdatesPhotoStorageBeforeAPIGateway(t *testing.T) {
 // 呼叫端只有呼叫 reusable workflow 的一個 job (沒有另一個 job 可以建立 tag 或 Release)，job 沒有 continue-on-error；
 // reusable workflow 的 release job 只依賴 deploy，更新 stack 的步驟以 set -euo pipefail 開頭、帶 --role-arn (正式執行角色 naver-cfn-exec-prod)，
 // 沒有 continue-on-error 或 || true，取得 AWS 憑證的角色是正式部署角色 naver-deploy-prod，
-// 建立 tag 與 Release 是 release job 的最後一個步驟，標題是「Platform v<版號>」
+// 建立 tag 與 Release 是 release-component.yml 的 release job 的最後一個步驟，標題是「Platform v<版號>」
 // (各步驟的細節由 TestBackendCDReleasesOnlyAfterDeploy 與 TestBackendCDUpdatesProductionStacksInOrder 檢查，這裡確認 Platform CD 走的是同一條路並沿用這些保護；
 // photo-storage 失敗時不會更新 API Gateway，由 TestPlatformCDUpdatesPhotoStorageBeforeAPIGateway 與 TestPlatformCDStopsAfterFailedPhotoStorageUpdate 檢查)。
 // on_tag_exists 是 skip 只影響「tag 已存在」的情況，不會讓 deploy 失敗被略過。
@@ -805,15 +777,15 @@ func TestPlatformCDReleasesOnlyAfterStackUpdate(t *testing.T) {
 		t.Errorf("deploy job 必須以 aws-actions/configure-aws-credentials 擔任正式部署角色 %s", backendDeployRoleName)
 	}
 
-	releaseSteps := steps["release"]
+	_, releaseSteps := loadReleaseComponent(t)
 	create, ok := findStep(releaseSteps, func(step stepView) bool {
 		return step.Uses == "./.github/actions/create-release"
 	})
 	if !ok || create.Index != len(releaseSteps)-1 {
-		t.Errorf("建立 tag 與 Release 必須是 release job 的最後一個步驟")
+		t.Errorf("建立 tag 與 Release 必須是 release job (%s) 的最後一個步驟", releaseComponentFile)
 	}
-	if create.With["title"] != backendReleaseTitle {
-		t.Errorf("Release 標題必須是 %s (元件名稱取自呼叫端傳入的 %q)，實際是 %q", backendReleaseTitle, platformComponentName, create.With["title"])
+	if create.With["title"] != releaseComponentTitleExpression {
+		t.Errorf("Release 標題必須是 %s (元件名稱取自呼叫端傳入的 %q)，實際是 %q", releaseComponentTitleExpression, platformComponentName, create.With["title"])
 	}
 	if got := platformCallerInputs(t)["component_name"]; got != platformComponentName {
 		t.Errorf("呼叫端傳入的 component_name 必須是 %q (Release 標題是 Platform v<版號>)，實際是 %q", platformComponentName, got)
@@ -893,69 +865,6 @@ func TestPlatformVersionFile(t *testing.T) {
 	}
 	if !platformVersionPattern.MatchString(version) {
 		t.Errorf("版號檔 %s 的版號必須是 X.Y.Z 三段版號，實際是 %q", platformVersionFile, version)
-	}
-}
-
-// TestPlatformCDIsIndependentFromOtherReleaseLines 確認平台與 Python、Go 兩條發版線的設定互不重疊：
-// 元件名稱、版號檔、tag 前綴都不同；四條發版線 (平台、Python、Go、Web) 的 tag 前綴互不為開頭 (找上一個 tag 時不會混到對方的 tag)；
-// 更新的 stack、模板與參數檔沒有交集，Release Notes 的路徑也沒有交集 (路徑包含關係以 pathContains 判斷，apps/backend 不包含 apps/backend-go)；
-// 三條線各自接在自己的 CI 之後，concurrency 的 group 不同 (見 TestPlatformCDConcurrencyGroupIsIndependent)。
-func TestPlatformCDIsIndependentFromOtherReleaseLines(t *testing.T) {
-	platformInputs := platformCallerInputs(t)
-	pythonInputs := backendCallerInputs(t)
-	goInputs := backendGoCallerInputs(t)
-
-	// lines 是另外兩條函式發版線的呼叫端輸入
-	lines := []struct {
-		// name 是發版線的名稱，只用在失敗訊息。
-		name string
-		// inputs 是那條發版線的呼叫端傳給 reusable workflow 的輸入。
-		inputs map[string]string
-	}{
-		{"Backend CD", pythonInputs},
-		{"Backend Go CD", goInputs},
-	}
-	platformStacks, _ := parseStackLinesWithImage(platformInputs["stacks"], false)
-	for _, line := range lines {
-		for _, name := range []string{"component_name", "version_file", "tag_prefix"} {
-			if platformInputs[name] == line.inputs[name] {
-				t.Errorf("平台與 %s 的輸入 %s 不能相同，實際都是 %q", line.name, name, platformInputs[name])
-			}
-		}
-
-		otherStacks, _ := parseStackLines(line.inputs["stacks"])
-		for _, platformStack := range platformStacks {
-			for _, otherStack := range otherStacks {
-				if platformStack.Name == otherStack.Name {
-					t.Errorf("平台與 %s 不能更新同一個 stack：%s", line.name, platformStack.Name)
-				}
-				if platformStack.Template == otherStack.Template {
-					t.Errorf("平台與 %s 不能部署同一份模板：%s", line.name, platformStack.Template)
-				}
-				if platformStack.ParameterFile == otherStack.ParameterFile {
-					t.Errorf("平台與 %s 不能使用同一個參數檔：%s", line.name, platformStack.ParameterFile)
-				}
-			}
-		}
-
-		otherNotes := inputLines(line.inputs["release_notes_paths"])
-		for _, platformPath := range inputLines(platformInputs["release_notes_paths"]) {
-			for _, otherPath := range otherNotes {
-				if pathContains(platformPath, otherPath) || pathContains(otherPath, platformPath) {
-					t.Errorf("平台與 %s 的 Release Notes 路徑不能互相包含：%s 與 %s", line.name, platformPath, otherPath)
-				}
-			}
-		}
-	}
-
-	// 四條發版線的 tag 前綴互不為開頭
-	prefixes := []string{platformInputs["tag_prefix"], pythonInputs["tag_prefix"], goInputs["tag_prefix"], webTagPrefix}
-	for i, left := range prefixes {
-		for _, right := range prefixes[i+1:] {
-			if strings.HasPrefix(left, right) || strings.HasPrefix(right, left) {
-				t.Errorf("tag 前綴 %q 與 %q 不能互為開頭：找上一個 tag 時會混到對方的 tag (四條發版線的前綴是 %q)", left, right, prefixes)
-			}
-		}
 	}
 }
 
