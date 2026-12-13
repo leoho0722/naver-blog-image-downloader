@@ -11,7 +11,7 @@
 
 ## 2. Infra CI 的格式自動修正
 
-- [ ] 2.1 依 design「Infra CI 改成檢查 job 與 PR 專用的修正 job」與「共用的修正 job 排隊群組擴大到四個 workflow」先寫看守測試並確認失敗。在 `infra_ci_test.go` 新增 `format` 與 `format-autofix` 的測試，呼叫共用的看守函式，涵蓋：
+- [x] 2.1 依 design「Infra CI 改成檢查 job 與 PR 專用的修正 job」與「共用的修正 job 排隊群組擴大到四個 workflow」先寫看守測試並確認失敗。在 `infra_ci_test.go` 新增 `format` 與 `format-autofix` 的測試，呼叫共用的看守函式，涵蓋：
   - 不會自動修正時失敗（`requireAutofixFallback`）
   - `if` 對上 `format_failed` 輸出（`requireNeedsOutputCondition`）
   - App token 與以它 checkout（`requireAppTokenStep`、`requireCheckoutUsesAppToken`）

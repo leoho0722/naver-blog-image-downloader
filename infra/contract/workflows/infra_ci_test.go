@@ -27,6 +27,28 @@ const (
 	infraCIContractDirectory = "infra/contract"
 	// infraCIContractGoMod 是 infra/contract 的 go.mod，setup-go 的 Go 版本以它為準。
 	infraCIContractGoMod = "infra/contract/go.mod"
+	// infraCIFormatJob 是 Infra CI 以 gofmt 檢查 infra/contract 格式的 job 名稱，唯讀、不寫入；格式不符時由 format-autofix 修正。
+	infraCIFormatJob = "format"
+	// infraCIFormatAutofixJob 是 Infra CI 在 PR 上以 gofmt -w 自動修正並推回 PR 分支的 job 名稱，
+	// 也是整份 workflow 唯一產生 GitHub App token、唯一引用 App 私鑰的 job (GITHUB_TOKEN 在整份 workflow 都只能讀取)。
+	infraCIFormatAutofixJob = "format-autofix"
+	// infraCIFormatCheckStepID 是 format job 執行 gofmt -l . 的步驟 id，設了 continue-on-error，
+	// job 的輸出與最後的失敗步驟靠它的 outcome 判斷。
+	infraCIFormatCheckStepID = "gofmt_check"
+	// infraCIFormatFailureClause 是 format job 最後一個「不會自動修正時失敗」的步驟，if 必須有的「gofmt 檢查有問題」條件：
+	// gofmt 檢查的步驟 (id 是 gofmt_check，設了 continue-on-error) 失敗時只留下 outcome。
+	infraCIFormatFailureClause = "steps." + infraCIFormatCheckStepID + ".outcome == 'failure'"
+	// infraCIFormatOutputName 是 format job 宣告、交給 format-autofix 判斷要不要自動修正的輸出名稱：gofmt 檢查有沒有失敗。
+	// format-autofix 的 if 以 needs.format.outputs.format_failed 讀它；輸出若改名而 if 沒跟著改，format-autofix 會永遠被略過。
+	infraCIFormatOutputName = "format_failed"
+	// infraCISetupGoActionPrefix 是安裝 Go 的 action (actions/setup-go) 在步驟 uses 的開頭，含 @ 才不會誤認名稱只是前綴相同的其他 action。
+	infraCISetupGoActionPrefix = "actions/setup-go@"
+	// infraCISetupGoCacheKey 是 setup-go 控制快取的 with 輸入名稱；format 與 format-autofix 都必須明確把它設成 false。
+	infraCISetupGoCacheKey = "cache"
+	// infraCIAutofixCommitMessage 是 format-autofix 把修正推回 PR 分支時 commit 的訊息，範圍 infra 表示只動 infra/contract。
+	infraCIAutofixCommitMessage = "style(infra): 自動修正程式碼格式 (gofmt)"
+	// infraCIAutofixCheckoutRef 是 format-autofix 的 checkout 必須設的 ref：取 PR 的分支本身 (不是 PR 合併後的暫時 commit)，修正才推得回 PR 分支。
+	infraCIAutofixCheckoutRef = "${{ github.head_ref }}"
 )
 
 // infraCIContractPackages 是 Infra CI 的 go test 必須列出的套件，不多也不少：
@@ -146,6 +168,95 @@ func infraCIWorkflowRunFilter(t *testing.T, workflow *contract.Workflow) (listen
 	return true, stringList(t, filter, workflow.Path+" 的 on.workflow_run.workflows")
 }
 
+// infraCIRunsGofmtList 判斷步驟的 run 有沒有只列出格式不符檔案的 gofmt -l (不帶 -w)；
+// gofmt -l . 與引號內的 unformatted="$(gofmt -l .)" 寫法都認得 (見 isGofmtListCheck)。
+func infraCIRunsGofmtList(step stepView) bool {
+	return slices.ContainsFunc(shellCommands(step.Run), isGofmtListCheck)
+}
+
+// infraCIAddPathspecs 回傳 git add 指令的路徑參數：略過以 - 開頭的選項 (例如 -A)，-- 之後的一律當成路徑。
+// command 必須以 git add 開頭 (由 findCommands 取得)。
+func infraCIAddPathspecs(command []string) []string {
+	var pathspecs []string
+	afterDashes := false
+	for _, token := range command[2:] {
+		switch {
+		case afterDashes:
+			pathspecs = append(pathspecs, token)
+		case token == "--":
+			afterDashes = true
+		case strings.HasPrefix(token, "-"):
+			// 選項不是路徑，略過
+		default:
+			pathspecs = append(pathspecs, token)
+		}
+	}
+	return pathspecs
+}
+
+// requireInfraCIFormatSetupGo 確認 workflow 裡 jobName 這個 job (format 或 format-autofix) 有 actions/setup-go 步驟：
+// 每一個的 go-version-file 都是 infra/contract/go.mod (Go 版本和其他 job 一致)，
+// 而且排在第一個 checkout 之後 (go.mod 要先拿下來才讀得到)、第一個提到 gofmt 的步驟之前 (gofmt 要先安裝 Go 才有)。
+func requireInfraCIFormatSetupGo(t *testing.T, workflow *contract.Workflow, jobName string) {
+	t.Helper()
+	steps := jobSteps(t, mustJob(t, workflow, jobName), jobName)
+	checkout, hasCheckout := findStep(steps, isCheckoutStep)
+	gofmtStep, hasGofmt := findStep(steps, func(step stepView) bool { return strings.Contains(step.Run, "gofmt") })
+	action := strings.TrimSuffix(infraCISetupGoActionPrefix, "@")
+
+	found := 0
+	for _, step := range steps {
+		if !usesActionNamed(step.Uses, action) {
+			continue
+		}
+		found++
+		if got := step.With["go-version-file"]; got != infraCIContractGoMod {
+			t.Errorf("job %s 的 %s (第 %d 個步驟) 的 Go 版本必須取自 %s，實際是 %q", jobName, action, step.Index+1, infraCIContractGoMod, redactDigits(got))
+		}
+		if hasCheckout && step.Index < checkout.Index {
+			t.Errorf("job %s 的 %s (第 %d 個步驟) 必須排在 checkout (第 %d 個步驟) 之後：go.mod 要先拿下來才讀得到 Go 版本", jobName, action, step.Index+1, checkout.Index+1)
+		}
+		if hasGofmt && step.Index > gofmtStep.Index {
+			t.Errorf("job %s 的 %s (第 %d 個步驟) 必須排在第一個執行 gofmt 的步驟 (第 %d 個步驟) 之前", jobName, action, step.Index+1, gofmtStep.Index+1)
+		}
+	}
+	if found == 0 {
+		t.Errorf("job %s 必須以 %s 安裝 Go，沒有 Go 就沒有 gofmt 可以執行", jobName, action)
+	}
+}
+
+// requireInfraCIGofmtCheckStep 確認 format job 的 gofmt 檢查步驟 (id 是 gofmt_check)：
+// 設 continue-on-error: true (格式不符時先不讓 job 失敗，是否失敗由 outputs 與最後一步決定)，在 infra/contract 執行 gofmt -l .；
+// 而且格式不符時真的會失敗：gofmt -l 列出檔案時結束碼仍是 0，所以必須以 [ -n "$unformatted" ] 判斷有沒有輸出，有輸出就 exit 1，
+// 不能以 || true 或 : 之類的寫法放行，也要以 ::error:: 說明原因。
+// 步驟若不會失敗，outcome 永遠不是 failure，format-autofix 與最後的失敗步驟都不會被觸發，格式問題會被悄悄放過。
+func requireInfraCIGofmtCheckStep(t *testing.T, workflow *contract.Workflow, jobName string, check stepView) {
+	t.Helper()
+	if check.ContinueOnError != "true" {
+		t.Errorf("job %s 的 %s 步驟必須設 continue-on-error: true (格式不符時先不讓 job 失敗，是否失敗由 outputs 與最後一步決定)，實際是 %q", jobName, infraCIFormatCheckStepID, redactDigits(check.ContinueOnError))
+	}
+	if !infraCIRunsGofmtList(check) {
+		t.Errorf("job %s 的 %s 步驟必須執行 gofmt -l . 列出格式不符的檔案 (不帶 -w)", jobName, infraCIFormatCheckStepID)
+	}
+	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設
+	requireStepWorkingDirectory(t, workflow, jobName, check, "gofmt -l .", infraCIContractDirectory)
+
+	if emptyChecks := findCommands(check.Run, "[", "-n", "$unformatted", "]"); len(emptyChecks) != 1 {
+		t.Errorf("job %s 的 %s 步驟必須剛好以 [ -n \"$unformatted\" ] 判斷有沒有未格式化的檔案，實際有 %d 個這樣的判斷", jobName, infraCIFormatCheckStepID, len(emptyChecks))
+	}
+	if checkIndex, exitIndex := commandIndex(check.Run, "[", "-n", "$unformatted", "]"), commandIndex(check.Run, "exit", "1"); checkIndex < 0 || exitIndex < checkIndex {
+		t.Errorf("job %s 的 %s 步驟在 gofmt 有輸出時必須 exit 1 (判斷位置 %d，exit 位置 %d)", jobName, infraCIFormatCheckStepID, checkIndex, exitIndex)
+	}
+	if commandIndex(check.Run, "true") >= 0 || commandIndex(check.Run, ":") >= 0 {
+		t.Errorf("job %s 的 %s 步驟不能以 || true 之類的寫法放行", jobName, infraCIFormatCheckStepID)
+	}
+	if !slices.ContainsFunc(findCommands(check.Run, "echo"), func(command []string) bool {
+		return slices.ContainsFunc(command, func(token string) bool { return strings.HasPrefix(token, "::error::") })
+	}) {
+		t.Errorf("job %s 的 %s 步驟在格式不符時必須以 ::error:: 說明原因", jobName, infraCIFormatCheckStepID)
+	}
+}
+
 // TestInfraCITriggers 確認 Infra CI 只在 push 與 pull_request 到 main、而且 infra/ 或 workflow 檔有變更時執行，
 // 除此之外只允許再加上 workflow_dispatch。
 func TestInfraCITriggers(t *testing.T) {
@@ -200,11 +311,16 @@ func TestInfraCIPermissions(t *testing.T) {
 	}
 }
 
-// TestInfraCICheckoutsDoNotPersistCredentials 確認每個 job 都有 checkout，而且每個 checkout 都設 persist-credentials: false，
+// TestInfraCICheckoutsDoNotPersistCredentials 確認除了 format-autofix 以外的每個 job 都有 checkout，而且每個 checkout 都設 persist-credentials: false，
 // 避免 token 留在 .git/config 裡，之後的步驟 (包括安裝的工具) 都讀不到它。
+// format-autofix 要靠 checkout 留在 .git/config 的 App token 把修正推回 PR 分支，所以不在這裡檢查：
+// 它的 checkout 由 TestInfraCIFormatAutofixUsesAppToken 檢查，必須使用 App token 而且不能關掉保存憑證。
 func TestInfraCICheckoutsDoNotPersistCredentials(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	for _, job := range infraCIJobs(t, workflow) {
+		if job.Name == infraCIFormatAutofixJob {
+			continue
+		}
 		checkouts := 0
 		for _, step := range job.Steps {
 			if !strings.HasPrefix(step.Uses, "actions/checkout@") {
@@ -377,10 +493,11 @@ func TestInfraCIContractTestsJob(t *testing.T) {
 	requireNoGoFlags(t, workflow, job.Name, job.Node, job.Steps)
 }
 
-// TestInfraCIContractFormatAndVet 確認 Infra CI 執行 go test 的 job 也在 infra/contract 檢查格式與靜態寫法：
-// gofmt -l . 有輸出就失敗 (列出檔案後 exit 1)，go vet ./... 檢查整個模組，兩者都在安裝 Go 之後執行，實際的工作目錄都是 infra/contract (以實際生效的值判斷，見 workflowStepWorkingDirectory)。
-// 沒有這兩項，根套件與各子套件的格式問題與可疑寫法不會被任何 CI 發現。
-func TestInfraCIContractFormatAndVet(t *testing.T) {
+// TestInfraCIContractVet 確認 Infra CI 執行 go test 的 job 也在 infra/contract 檢查靜態寫法：
+// go vet ./... 檢查整個模組，在安裝 Go 之後執行，實際的工作目錄是 infra/contract (以實際生效的值判斷，見 workflowStepWorkingDirectory)，而且不能設 continue-on-error。
+// 沒有這項，根套件與各子套件的可疑寫法不會被任何 CI 發現。
+// 格式 (gofmt) 不在這個 job 檢查，改由獨立的 format job 負責，見 TestInfraCIFormatJob 與 TestInfraCIContractTestsJobSkipsGofmt。
+func TestInfraCIContractVet(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	testJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "go", "test")
 	if len(testJobs) != 1 {
@@ -393,34 +510,6 @@ func TestInfraCIContractFormatAndVet(t *testing.T) {
 	})
 	if !ok {
 		t.Fatalf("job %s 必須以 actions/setup-go 安裝 Go", job.Name)
-	}
-
-	// gofmt 的輸出以 "$(gofmt -l .)" 收集，引號內的指令不會被切開，所以直接比對這段文字
-	gofmtStep, ok := findStep(job.Steps, func(step stepView) bool {
-		return strings.Contains(step.Run, "gofmt -l .")
-	})
-	if !ok {
-		t.Fatalf("job %s 必須以 gofmt -l . 檢查格式", job.Name)
-	}
-	if setupGo.Index >= gofmtStep.Index {
-		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 gofmt (第 %d 個步驟)", setupGo.Index+1, gofmtStep.Index+1)
-	}
-	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設
-	requireStepWorkingDirectory(t, workflow, job.Name, gofmtStep, "gofmt", infraCIContractDirectory)
-	emptyChecks := findCommands(gofmtStep.Run, "[", "-n", "$unformatted", "]")
-	if len(emptyChecks) != 1 {
-		t.Errorf("gofmt 步驟必須剛好以 [ -n \"$unformatted\" ] 判斷有沒有未格式化的檔案，實際有 %d 個這樣的判斷", len(emptyChecks))
-	}
-	if checkIndex, exitIndex := commandIndex(gofmtStep.Run, "[", "-n", "$unformatted", "]"), commandIndex(gofmtStep.Run, "exit", "1"); checkIndex < 0 || exitIndex < checkIndex {
-		t.Errorf("gofmt 有輸出時步驟必須 exit 1 (判斷位置 %d，exit 位置 %d)", checkIndex, exitIndex)
-	}
-	if commandIndex(gofmtStep.Run, "true") >= 0 || commandIndex(gofmtStep.Run, ":") >= 0 {
-		t.Errorf("gofmt 步驟不能以 || true 之類的寫法放行")
-	}
-	if !slices.ContainsFunc(findCommands(gofmtStep.Run, "echo"), func(command []string) bool {
-		return slices.ContainsFunc(command, func(token string) bool { return strings.HasPrefix(token, "::error::") })
-	}) {
-		t.Errorf("gofmt 失敗時必須以 ::error:: 說明原因與修正方式")
 	}
 
 	vetStep, ok := findStep(job.Steps, func(step stepView) bool {
@@ -438,8 +527,8 @@ func TestInfraCIContractFormatAndVet(t *testing.T) {
 	if len(vetCommands) != 1 || !slices.Equal(vetCommands[0], []string{"go", "vet", "./..."}) {
 		t.Errorf("go vet 必須剛好執行一次 go vet ./... (涵蓋整個模組)，實際是 %q", vetCommands)
 	}
-	if vetStep.ContinueOnError != "" || gofmtStep.ContinueOnError != "" {
-		t.Errorf("gofmt 與 go vet 步驟不能設 continue-on-error：檢查失敗時 job 必須失敗")
+	if vetStep.ContinueOnError != "" {
+		t.Errorf("go vet 步驟不能設 continue-on-error：檢查失敗時 job 必須失敗")
 	}
 }
 
@@ -489,5 +578,264 @@ func TestInfraCINoWorkflowListensToInfraCI(t *testing.T) {
 	}
 	if !slices.Contains(scanned, infraCIFile) {
 		t.Errorf("掃描 %s 時沒有看到 %s 本身，掃描範圍不對，這項檢查等於沒有做", dir, infraCIFile)
+	}
+}
+
+// 以下是 format 與 format-autofix 兩個 job 的檢查。
+// Infra CI 比照 Backend Go CI 分成唯讀的 format (gofmt 檢查) 與 PR 專用的 format-autofix (gofmt -w 後推回 PR 分支)，
+// 所以這裡呼叫和另外三個 CI 相同的共用規則 (autofix_rules_test.go、push_verification_rules_test.go、app_token_rules_test.go、
+// permission_rules_test.go、action_pinning_rules_test.go、working_directory_rules_test.go)，
+// 再加上 infra/contract 專屬的檢查：工作目錄、Go 版本檔、修正 commit 的訊息與範圍。
+
+// TestInfraCIFormatJob 確認 format job 是唯讀的 gofmt 檢查：
+// permissions 剛好是 contents: read、checkout 不保存憑證、取 PR 分支最新的 commit (不設 repository)，
+// Go 版本取自 infra/contract/go.mod 而且安裝在 gofmt 之前；
+// id 是 gofmt_check 的步驟在 infra/contract 執行 gofmt -l . 並設 continue-on-error: true (格式不符時先不讓 job 失敗)，格式不符時仍會以 exit 1 結束 (見 requireInfraCIGofmtCheckStep)；
+// job 的 outputs.format_failed 是這個步驟有沒有失敗，交給 format-autofix 決定要不要修正。
+// 「不會自動修正時失敗」的最後一步由 TestInfraCIFormatFallback 檢查。
+func TestInfraCIFormatJob(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	job := mustJob(t, workflow, infraCIFormatJob)
+
+	grants, present := permissionsOf(t, job, "job "+infraCIFormatJob)
+	if !present || !maps.Equal(grants, infraCIReadOnly) {
+		t.Errorf("job %s 的 permissions 必須剛好是 contents: read (只檢查格式，不寫入)，實際是 %v (有宣告：%v)", infraCIFormatJob, grants, present)
+	}
+	requireCheckoutsDropCredentials(t, workflow, infraCIFormatJob)
+	requireCheckoutsPullRequestHead(t, workflow, infraCIFormatJob)
+	requireInfraCIFormatSetupGo(t, workflow, infraCIFormatJob)
+
+	steps := jobSteps(t, job, infraCIFormatJob)
+	check, ok := findStep(steps, func(step stepView) bool { return step.ID == infraCIFormatCheckStepID })
+	if !ok {
+		t.Errorf("job %s 必須有 id 是 %s 的步驟，format-autofix 與最後的失敗步驟都靠它的結果判斷", infraCIFormatJob, infraCIFormatCheckStepID)
+	} else {
+		requireInfraCIGofmtCheckStep(t, workflow, infraCIFormatJob, check)
+	}
+
+	outputs, _ := textAt(job, "outputs", infraCIFormatOutputName)
+	if want := "${{ " + infraCIFormatFailureClause + " }}"; strings.Join(strings.Fields(outputs), " ") != want {
+		t.Errorf("job %s 的 outputs.%s 必須是 %s，實際是 %q", infraCIFormatJob, infraCIFormatOutputName, want, redactDigits(outputs))
+	}
+}
+
+// TestInfraCIFormatFallback 確認 format job 最後一個步驟是「不會自動修正時失敗」的步驟：
+// if 剛好兩段，一段是 gofmt 檢查有問題 (steps.gofmt_check.outcome == 'failure')，另一段是「不是 pull_request 觸發，或 PR 來自 fork」，
+// run 最後單獨一行 exit 1，而且沒有 continue-on-error。
+// 這兩種情況都不會自動修正：push 與手動執行的 workflow_dispatch 沒有修正 job (若只看 push，手動執行時的問題會被悄悄放過)，
+// 來自 fork 的 PR 拿不到 App 的私鑰、修正推不回 fork。
+func TestInfraCIFormatFallback(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requireAutofixFallback(t, workflow, infraCIFormatJob, infraCIFormatFailureClause)
+}
+
+// TestInfraCIFormatAutofixUsesFormatOutput 確認 format-autofix 的 if 接得上 format job 的輸出：
+// if 以 && 切開後有剛好一段 needs.format.outputs.format_failed == 'true'，而且 format_failed 是 format job 的 outputs 實際宣告的名稱。
+// 輸出若改名而 if 沒跟著改，needs.format.outputs.<不存在的名稱> 會是空字串，format-autofix 永遠被略過，其他測試卻都通過。
+func TestInfraCIFormatAutofixUsesFormatOutput(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requireNeedsOutputCondition(t, workflow, infraCIFormatAutofixJob, infraCIFormatJob, infraCIFormatOutputName)
+}
+
+// TestInfraCIFormatAutofixNeedsFormat 確認 format-autofix 剛好只依賴 format：
+// 不依賴 cfn-lint、actionlint 與 contract-tests，所以模板檢查或測試失敗時，gofmt 的問題仍會被自動修正，不必等到別的檢查修好才處理格式。
+func TestInfraCIFormatAutofixNeedsFormat(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	job := mustJob(t, workflow, infraCIFormatAutofixJob)
+	if needs := jobNeeds(t, job, infraCIFormatAutofixJob); !slices.Equal(needs, []string{infraCIFormatJob}) {
+		t.Errorf("job %s 的 needs 必須剛好是 [%s] (不依賴其他檢查，其他檢查失敗時仍要修正格式)，實際是 %q", infraCIFormatAutofixJob, infraCIFormatJob, needs)
+	}
+}
+
+// TestInfraCIAutofixRunsOnlyForSameRepositoryPullRequests 確認 format-autofix 的 if 限定 pull_request 與「PR 來自本 repo」
+// (沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit；
+// fork 的 PR 拿不到 App 的私鑰，GitHub 不把 secret 交給 fork 的 PR，修正推不回 fork，所以也不會執行、誤報「沒有設定 secret」)。
+func TestInfraCIAutofixRunsOnlyForSameRepositoryPullRequests(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requireAutofixJobCondition(t, workflow, infraCIFormatAutofixJob)
+}
+
+// TestInfraCIFormatAutofixUsesAppToken 確認 format-autofix 以 GitHub App 的安裝 token 推送：
+// 剛好一個以 commit SHA 固定的 actions/create-github-app-token 步驟 (client-id 取自變數 AUTOFIX_APP_CLIENT_ID、private-key 取自 secret AUTOFIX_APP_PRIVATE_KEY、
+// 只要求 permission-contents: write、repositories 只涵蓋目前這個 repo、沒有 env)，
+// 而且每個 checkout 都排在它之後、以它的輸出當 token 且不關掉 persist-credentials，留在 .git/config 的憑證才是 App token，
+// 之後的 git push 才會以它推送，推回的 commit 才會像一般推送一樣觸發 CI。
+func TestInfraCIFormatAutofixUsesAppToken(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requireAppTokenStep(t, workflow, infraCIFormatAutofixJob)
+	requireCheckoutUsesAppToken(t, workflow, infraCIFormatAutofixJob)
+}
+
+// TestInfraCIFormatAutofixPreCheckoutWorkingDirectory 確認 format-autofix 排在 checkout 之前的 run 步驟 (檢查 GitHub App 設定) 自己指定了工作目錄：
+// 這個 job 若在 defaults.run.working-directory 指定 infra/contract，checkout 之前這個資料夾還不存在，
+// run 步驟沒有自己指定工作目錄 (例如 working-directory: .) 的話，會因為找不到工作目錄而失敗；
+// actionlint 不會抓這種錯，只有修正 job 真的被觸發時才會發現。
+func TestInfraCIFormatAutofixPreCheckoutWorkingDirectory(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requirePreCheckoutWorkingDirectory(t, workflow, infraCIFormatAutofixJob)
+}
+
+// TestInfraCIFormatAutofixPushesAfterVerification 確認 format-autofix 先確認、通過才推送：
+// 含 git push 的步驟排在執行 gofmt -l (只列出格式不符的檔案，不帶 -w，見 gofmtPushVerifications) 的步驟之後，
+// 這個確認步驟沒有 continue-on-error 與 if，推送步驟沒有 if 與 continue-on-error，而且確認步驟有 exit 加上固定的非 0 整數。
+// 先確認再推回，沒修好的結果就不會被推回 PR 分支；gofmt -l 列出不符的檔案時結束碼也是 0，只靠 exit 1 才會讓確認失敗的步驟失敗、擋下後面的推送。
+func TestInfraCIFormatAutofixPushesAfterVerification(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requirePushAfterVerification(t, workflow, infraCIFormatAutofixJob, gofmtPushVerifications)
+}
+
+// TestInfraCIFormatAutofixRunsGofmtInContract 確認 format-autofix 只用 gofmt 修正 infra/contract 的格式：
+// 剛好有一個 gofmt -w . 的修正指令，以及一個排在它之後、另外的步驟執行 gofmt -l 確認 (兩者實際的工作目錄都是 infra/contract，
+// 在別的資料夾執行會修正或確認到不相干的檔案，或什麼都沒做卻通過)，Go 版本取自 infra/contract/go.mod；
+// 整個 job 不執行 go 與 goimports：go generate、go fix、go mod tidy 這類指令會改到程式的內容，而修正 commit 推回之前沒有人審查。
+func TestInfraCIFormatAutofixRunsGofmtInContract(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	job := mustJob(t, workflow, infraCIFormatAutofixJob)
+	steps := jobSteps(t, job, infraCIFormatAutofixJob)
+	requireInfraCIFormatSetupGo(t, workflow, infraCIFormatAutofixJob)
+
+	fixStep, hasFix := findStep(steps, func(step stepView) bool { return len(findCommands(step.Run, "gofmt", "-w")) > 0 })
+	verifyStep, hasVerify := findStep(steps, infraCIRunsGofmtList)
+	if !hasFix {
+		t.Errorf("job %s 必須有執行 gofmt -w . 的步驟，沒有的話格式不符的檔案不會被修正", infraCIFormatAutofixJob)
+	} else {
+		fixCommands := findCommands(fixStep.Run, "gofmt", "-w")
+		if len(fixCommands) != 1 || !slices.Equal(fixCommands[0], []string{"gofmt", "-w", "."}) {
+			t.Errorf("job %s 的修正步驟 %q 必須剛好執行一次 gofmt -w . (只修正格式，不加 -s、-r 這類會改到程式內容的選項)，實際是 %s", infraCIFormatAutofixJob, redactDigits(fixStep.Name), redactCommands(fixCommands))
+		}
+		requireStepWorkingDirectory(t, workflow, infraCIFormatAutofixJob, fixStep, "gofmt -w", infraCIContractDirectory)
+	}
+	if !hasVerify {
+		t.Errorf("job %s 必須有執行 gofmt -l 的確認步驟，推送之前要先確認沒有剩下的格式問題", infraCIFormatAutofixJob)
+	} else {
+		requireStepWorkingDirectory(t, workflow, infraCIFormatAutofixJob, verifyStep, "gofmt -l (推送前的確認)", infraCIContractDirectory)
+	}
+	if hasFix && hasVerify && fixStep.Index >= verifyStep.Index {
+		t.Errorf("job %s 的 gofmt -w (第 %d 個步驟) 必須排在另一個步驟的 gofmt -l 確認 (第 %d 個步驟) 之前：確認要確認修正之後的結果", infraCIFormatAutofixJob, fixStep.Index+1, verifyStep.Index+1)
+	}
+
+	for _, step := range steps {
+		for _, command := range shellCommands(step.Run) {
+			if program := programName(command[0]); program == "go" || program == "goimports" {
+				t.Errorf("job %s 的步驟 %q 執行了 %s：format-autofix 只能以 gofmt -w . 修正格式，go generate、go fix、go mod tidy、goimports 這類指令會改到程式的內容", infraCIFormatAutofixJob, redactDigits(step.Name), program)
+			}
+		}
+	}
+}
+
+// TestInfraCIFormatAutofixCommit 確認 format-autofix 推回 PR 分支的修正 commit：
+// 每個 checkout 都以 ${{ github.head_ref }} 取 PR 的分支本身 (預設會取到 PR 合併後的暫時 commit，沒有分支可以推)；
+// 整個 job 剛好一個 git commit，訊息是 style(infra): 自動修正程式碼格式 (gofmt)；
+// 每個 git add 的範圍都只有 infra/contract (步驟的工作目錄加上路徑參數之後剛好是 infra/contract，不會把別處的變更一起 commit)，而且至少有一個 git add。
+// 修正 commit 只改 infra/contract 底下的 Go 檔、不含 workflow 檔，GitHub App 沒有 Workflows 權限也推得動。
+func TestInfraCIFormatAutofixCommit(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	job := mustJob(t, workflow, infraCIFormatAutofixJob)
+	steps := jobSteps(t, job, infraCIFormatAutofixJob)
+
+	for _, step := range steps {
+		if !isCheckoutStep(step) {
+			continue
+		}
+		if ref := collapseSpaces(step.With["ref"]); ref != infraCIAutofixCheckoutRef {
+			t.Errorf("job %s 的 checkout (第 %d 個步驟) 的 ref 必須是 %s (取 PR 的分支本身，修正才推得回去)，實際是 %q", infraCIFormatAutofixJob, step.Index+1, infraCIAutofixCheckoutRef, redactDigits(ref))
+		}
+	}
+
+	var commits [][]string
+	adds := 0
+	for _, step := range steps {
+		commits = append(commits, findCommands(step.Run, "git", "commit")...)
+		for _, add := range findCommands(step.Run, "git", "add") {
+			adds++
+			directory := workflowStepWorkingDirectory(t, workflow, infraCIFormatAutofixJob, step)
+			pathspecs := infraCIAddPathspecs(add)
+			if len(pathspecs) != 1 || path.Clean(path.Join(directory, pathspecs[0])) != infraCIContractDirectory {
+				t.Errorf("job %s 的步驟 %q 的 git add 範圍必須剛好是 %s (工作目錄 %s 加上路徑參數 %q)，才不會把別處的變更一起 commit", infraCIFormatAutofixJob, redactDigits(step.Name), infraCIContractDirectory, directoryText(directory), redactAll(pathspecs))
+			}
+		}
+	}
+	if adds == 0 {
+		t.Errorf("job %s 必須有 git add 把 %s 底下的修正加入 commit，沒有的話修正不會被 commit", infraCIFormatAutofixJob, infraCIContractDirectory)
+	}
+	if len(commits) != 1 {
+		t.Errorf("job %s 必須剛好有一個 git commit，實際有 %d 個", infraCIFormatAutofixJob, len(commits))
+		return
+	}
+	if messages, _ := flagValues(commits[0], "-m"); !slices.Equal(messages, []string{infraCIAutofixCommitMessage}) {
+		t.Errorf("job %s 的 git commit 訊息必須是 %q，實際是 %q", infraCIFormatAutofixJob, infraCIAutofixCommitMessage, redactAll(messages))
+	}
+}
+
+// TestInfraCIFormatCacheDisabled 確認 format 與 format-autofix 的 actions/setup-go 步驟都明確寫 cache: false：
+// gofmt 不需要下載任何 Go 模組，用不到快取；format-autofix 是會把修正推回 repo 的 job，快取的內容可能被別的 run 寫入，所以不還原快取。
+// 沒寫就是用預設值，預設可能開啟快取，所以沒寫也算不符。
+func TestInfraCIFormatCacheDisabled(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	for _, jobName := range []string{infraCIFormatJob, infraCIFormatAutofixJob} {
+		requireSetupCacheDisabled(t, workflow, jobName, infraCISetupGoActionPrefix, infraCISetupGoCacheKey)
+	}
+}
+
+// TestInfraCIAutofixQueue 確認 format-autofix 的 job 層級 concurrency：group 是 autofix-pr-${{ github.event.pull_request.number }}，
+// 和 Backend CI 的 lint-autofix、Backend Go CI 與 Web CI 的 format-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
+// 四個修正 job 分屬四個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
+// 排隊時不取消執行中的修正 job，避免四個 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回 (git push 在遠端是原子更新，被取消也不會停在一半)。
+func TestInfraCIAutofixQueue(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requireAutofixQueue(t, workflow, infraCIFormatAutofixJob)
+}
+
+// TestInfraCIPrivateKeyOnlyInAutofix 確認整份 Infra CI 只有 format-autofix 引用 GitHub App 的私鑰 secret (AUTOFIX_APP_PRIVATE_KEY)：
+// workflow 層級與其他 job 都不能引用它，任何 job 也不能整包或動態取用 secrets、不能寫 secrets: inherit；
+// 其他 job 若拿到私鑰，就能自己產生可以推送到本 repo 任何分支的 App token。
+func TestInfraCIPrivateKeyOnlyInAutofix(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requirePrivateKeyOnlyIn(t, workflow, infraCIFormatAutofixJob)
+}
+
+// TestInfraCINoGitHubTokenWrite 確認整份 Infra CI 沒有任何 job (含 workflow 層級) 以 GITHUB_TOKEN 寫入：
+// workflow 層級與每個 job 的 permissions 都沒有 write，每個 job 也都明確宣告 permissions (或由 workflow 層級宣告)，不套用 repo 設定的預設權限 (預設可能含寫入)；
+// 寫入改由 format-autofix 產生的 GitHub App 安裝 token 負責，GITHUB_TOKEN 只能讀取。
+// 另外 format 與 format-autofix 都必須自己宣告 permissions: contents: read：新增的修正 job 不能因為沒寫而悄悄套用預設權限。
+func TestInfraCINoGitHubTokenWrite(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requireNoGitHubTokenWrite(t, workflow)
+	for _, jobName := range []string{infraCIFormatJob, infraCIFormatAutofixJob} {
+		grants, present := permissionsOf(t, mustJob(t, workflow, jobName), "job "+jobName)
+		if !present || !maps.Equal(grants, infraCIReadOnly) {
+			t.Errorf("job %s 的 permissions 必須剛好是 contents: read (GITHUB_TOKEN 只能讀取，寫入由 App token 負責)，實際是 %v (有宣告：%v)", jobName, grants, present)
+		}
+	}
+}
+
+// TestInfraCIWriteJobsPinThirdPartyActions 確認 Infra CI 每個可寫入的 job (permissions 有 write，或讀得到 App 私鑰；目前只有 format-autofix) 裡的第三方 action 都以 40 碼小寫十六進位的 commit SHA 固定：
+// GitHub 官方的 actions/* (checkout、setup-go) 維持版本 tag，repo 內 ./ 開頭的本地 action 不需要版本。
+// format-autofix 的 checkout 刻意保留推送用的 App token，job 也讀得到 App 的私鑰，之後若加進第三方 action，tag 被移動或覆寫時，那個步驟就讀得到它們；commit SHA 不會被移動。
+// (actions/create-github-app-token 雖然屬於官方前綴，仍以 commit SHA 固定，由 TestInfraCIFormatAutofixUsesAppToken 檢查。)
+// 整份 workflow 找不到任何可寫入的 job 時也算失敗，所以 format-autofix 不存在時這項測試也會失敗。
+func TestInfraCIWriteJobsPinThirdPartyActions(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requireWriteJobsPinThirdPartyActions(t, workflow)
+}
+
+// TestInfraCIContractTestsJobSkipsGofmt 確認執行 go test 的 job (Infra Contract Tests) 只執行 go vet 與測試，不再檢查 gofmt (改由 format job 檢查)：
+// 沒有任何步驟的 run 提到 gofmt，也沒有 outputs (outputs 是為了把 gofmt 的結果交給修正 job，現在在 format job)。
+// 格式檢查若同時留在這個 job，格式不符時這個 job 會直接失敗，修正 job 修好之後推回的 commit 要等下一輪才會通過，而且和 format job 重複。
+func TestInfraCIContractTestsJobSkipsGofmt(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	testJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "go", "test")
+	if len(testJobs) != 1 {
+		t.Fatalf("Infra CI 必須剛好有一個 job 執行 go test，實際有 %d 個", len(testJobs))
+	}
+	job := testJobs[0]
+	for _, step := range job.Steps {
+		// 直接找文字，不用 findCommands：gofmt 常寫在引號內的 $(...) 裡，findCommands 看不到
+		if strings.Contains(step.Run, "gofmt") {
+			t.Errorf("job %s 的步驟 %q 執行了 gofmt：這個 job 只執行 go vet 與測試，格式檢查由 %s job 負責", job.Name, redactDigits(step.Name), infraCIFormatJob)
+		}
+	}
+	if _, has := contract.Lookup(job.Node, "outputs"); has {
+		t.Errorf("job %s 不能有 outputs：gofmt 的結果由 %s job 的 outputs 交給 %s", job.Name, infraCIFormatJob, infraCIFormatAutofixJob)
 	}
 }

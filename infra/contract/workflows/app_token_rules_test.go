@@ -11,14 +11,14 @@ import (
 )
 
 // 這個檔案放「App token 步驟」這一類的 CI workflow 檢查規則：
-// 會把修正推回 PR 分支的自動修正 job (Backend CI 的 lint-autofix、Backend Go CI 與 Web CI 的 format-autofix)，
+// 會把修正推回 PR 分支的自動修正 job (Backend CI 的 lint-autofix、Backend Go CI、Web CI 與 Infra CI 的 format-autofix)，
 // 改用 GitHub App 的安裝 token 推送 (以 actions/create-github-app-token 產生)，推回的 commit 才會像一般推送一樣觸發 CI。
 // 這個 token 能做的事必須盡量小：只有目前這個 repo (repositories 限定為這個 repo，也不能設 owner 把 token 導到別的帳號底下的同名 repo) 的 contents 寫入權限、產生它的 action 以 commit SHA 固定、
 // job 結束時自動撤銷，而且 App 的識別與私鑰只能取自指定的 repo 變數與 secret。
 // 另外，修正 job 的 checkout 必須用這個 token (checkout 的 token 輸入取自 App token 步驟的輸出)，留在 .git/config 的憑證才是 App token，
 // 之後的 git push 才會以它推送，推回的 commit 才會觸發 CI。
 // 規則只看一個 job 的步驟清單，job 層級與 workflow 層級的 env 不在範圍內。
-// 由 Backend CI、Backend Go CI 與 Web CI 的測試，對各自的自動修正 job 呼叫 requireAppTokenStep 與 requireCheckoutUsesAppToken；每條規則都有對應的表格測試。
+// 由 Backend CI、Backend Go CI、Web CI 與 Infra CI 的測試，對各自的自動修正 job 呼叫 requireAppTokenStep 與 requireCheckoutUsesAppToken；每條規則都有對應的表格測試。
 
 // appTokenActionPrefix 是產生 GitHub App 安裝 token 的 action 在步驟 uses 的開頭 (含 @，才不會誤認名稱只是前綴相同的其他 action)。
 const appTokenActionPrefix = "actions/create-github-app-token@"

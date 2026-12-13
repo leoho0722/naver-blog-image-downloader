@@ -11,14 +11,14 @@ import (
 )
 
 // 這個檔案放「checkout 之前的 run 步驟必須自己指定工作目錄」這一類的 CI workflow 檢查規則：
-// 三個自動修正 job (Backend CI 的 lint-autofix、Backend Go CI 與 Web CI 的 format-autofix) 都在 defaults.run.working-directory 指定了子資料夾 (例如 apps/web)，
+// 四個自動修正 job (Backend CI 的 lint-autofix、Backend Go CI、Web CI 與 Infra CI 的 format-autofix) 都在 defaults.run.working-directory 指定了子資料夾 (例如 apps/web)，
 // 但「檢查 GitHub App 設定」這個 run 步驟排在 checkout 之前，那時這個資料夾還不存在，
 // 沒有自己指定工作目錄的話，步驟會因為找不到工作目錄而失敗。
 // actionlint 不會抓這種錯，只有修正 job 真的被觸發時才會發現，所以用這條規則在測試階段就擋下來。
 // 預設的工作目錄可以寫在 job 層級，也可以寫在 workflow 層級 (套用到所有 job 的 run 步驟)；job 層級有寫時以 job 層級為準，沒寫才用 workflow 層級的，
 // 兩邊都要讀，只讀 job 層級的話，把預設工作目錄搬到 workflow 層級之後這條規則就會失效。
 // 規則只確認步驟有自己指定工作目錄 (例如 working-directory: .)，不判斷指定的資料夾存不存在。
-// Backend CI、Backend Go CI 與 Web CI 共用，規則有對應的表格測試。
+// Backend CI、Backend Go CI、Web CI 與 Infra CI 共用，規則有對應的表格測試。
 
 // effectiveDefaultWorkingDirectory 決定 job 實際生效的預設工作目錄：
 // jobDefault 是 job 層級的 defaults.run.working-directory，workflowDefault 是 workflow 層級的，沒設時都傳空字串。
