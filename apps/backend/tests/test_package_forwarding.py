@@ -1,7 +1,8 @@
 """原函式把打包請求轉給打包服務的測試：驗證 spec backend-image-packaging 的原函式轉呼叫。
 
 涵蓋六段行為：
-- 回應對應：打包服務回傳的結果（成功、各個錯誤代號、被節流）依表轉成 HTTP 狀態碼與回應欄位，值都來自打包服務的結果
+- 回應對應：打包服務回傳的結果（成功、各個錯誤代號含 unavailable、被節流）依表轉成 HTTP 狀態碼與回應欄位，
+  值都來自打包服務的結果
 - 識別碼檢查：缺少、空字串或不是字串的 job_id／package_id 回 HTTP 400，打包服務沒有被呼叫
 - 呼叫失敗：被節流回 HTTP 503；函式錯誤、回傳的內容不是 JSON 物件、bad_request 都以未處理的錯誤結束，而且只呼叫一次
 - 結果形狀不對：ok 不是布林、成功卻沒有 package 物件、error 不是物件等，都明確失敗，不默默回 200
@@ -24,8 +25,22 @@ from dataclasses import dataclass
 from typing import Any
 from unittest import mock
 
-from flow_fakes import SYNC_FUNCTION_ERROR, SYNC_RETURNED, SYNC_THROTTLED, event_json_lines, response_body
-from flow_wiring import PACKAGER_FUNCTION_ARN, PACKAGER_FUNCTION_NAME, Backend, Entry, install_backend_fakes
+from flow_fakes import (
+    SYNC_FUNCTION_ERROR,
+    SYNC_RETURNED,
+    SYNC_THROTTLED,
+    SyncInvocation,
+    event_json_lines,
+    response_body,
+)
+from flow_wiring import (
+    JOB_SERVICE_FUNCTION_NAME,
+    PACKAGER_FUNCTION_ARN,
+    PACKAGER_FUNCTION_NAME,
+    Backend,
+    Entry,
+    install_backend_fakes,
+)
 
 import workers
 
@@ -128,9 +143,9 @@ def get_package_result(package: dict) -> dict:
     return {"ok": True, "package": package}
 
 
-def error_result(code: str, message: str) -> dict:
-    """組出打包服務回報規則失敗的結果：retryable 一律是 False"""
-    return {"ok": False, "error": {"code": code, "message": message, "retryable": False}}
+def error_result(code: str, message: str, *, retryable: bool = False) -> dict:
+    """組出打包服務回報規則失敗的結果：retryable 預設是 False，只有 unavailable 會指定成 True"""
+    return {"ok": False, "error": {"code": code, "message": message, "retryable": retryable}}
 
 
 def without(mapping: dict, key: str) -> dict:
@@ -179,15 +194,34 @@ def register_fixed_result(backend: Backend, result: Any):
     backend.lambda_client.register(PACKAGER_FUNCTION_NAME, lambda event: result)
 
 
+def sync_calls_to(backend: Backend, function_name: str) -> list[SyncInvocation]:
+    """列出 Lambda 替身收到的同步呼叫裡，呼叫指定函式的那幾次，依發生順序排列
+
+    打包服務處理 request_package 時，會再同步呼叫任務服務：同步呼叫的清單裡同時有「原函式 → 打包服務」
+    與「打包服務 → 任務服務」兩段，所以要看某一段的呼叫次數，一定要先依函式名稱篩選。
+    """
+    return [call for call in backend.lambda_client.sync_invocations if call.function_name == function_name]
+
+
 class ForwardingTestCase(unittest.TestCase):
     """轉呼叫測試共用的檢查：同步呼叫只有一次、原函式沒有碰 S3 也沒有派送 worker"""
 
-    def assert_single_call(self, backend: Backend, event: dict):
-        """檢查原函式只以同步呼叫送出一次事件，對象是打包服務，內容就是 event"""
-        calls = backend.lambda_client.sync_invocations
+    def assert_single_call(self, backend: Backend, event: dict, *, job_service_calls: int = 0):
+        """檢查原函式只以同步呼叫送出一次事件，對象是打包服務，內容就是 event
+
+        只數呼叫打包服務的那一段；真正的打包服務再去呼叫任務服務是另一段，次數另外用 job_service_calls 指定。
+        預設是 0：打包服務被換成固定結果的處理函式，或在讀任務之前就回應（例如 indices 不合法）時，
+        任務服務一次都不該被呼叫，所以預設值仍然保留「整條呼叫鏈只有這一次呼叫」的嚴格程度。
+
+        Args:
+            backend (Backend): 已接上替身的後端
+            event (dict): 原函式應該送給打包服務的事件
+            job_service_calls (int): 打包服務應該呼叫任務服務幾次，只能用關鍵字傳入，預設是 0
+        """
+        calls = sync_calls_to(backend, PACKAGER_FUNCTION_NAME)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].function_name, PACKAGER_FUNCTION_NAME)
         self.assertEqual(calls[0].payload, event)
+        self.assertEqual(len(sync_calls_to(backend, JOB_SERVICE_FUNCTION_NAME)), job_service_calls)
 
     def assert_photo_function_alone(self, backend: Backend):
         """檢查沒有任何 S3 呼叫，也沒有任何 Event 呼叫
@@ -222,8 +256,9 @@ class ResponseCase:
     body: dict
 
 
-# 範例表「Responses built from packaging service results」的全部十二列，順序與 spec 相同；
-# 錯誤訊息刻意各不相同，確認回應裡的 error 是打包服務給的訊息，不是原函式自己寫死的
+# 範例表「Responses built from packaging service results」的全部十三列，順序與 spec 相同；
+# 錯誤訊息刻意各不相同，確認回應裡的 error 是打包服務給的訊息，不是原函式自己寫死的；
+# unavailable 那一列的訊息和被節流那一列相同，因為這兩種情況的 spec 都是同一句，使用者看到的是同一種忙碌回應
 RESPONSE_CASES = (
     ResponseCase(
         name="package_new_processing",
@@ -278,6 +313,14 @@ RESPONSE_CASES = (
         service_result=error_result("malformed", "訊息：任務資料壞了"),
         http_status=500,
         body={"error": "訊息：任務資料壞了"},
+    ),
+    ResponseCase(
+        name="package_unavailable",
+        request=package_body(),
+        event=request_event(REQUEST_JOB_ID),
+        service_result=error_result("unavailable", BUSY_MESSAGE, retryable=True),
+        http_status=503,
+        body={"error": BUSY_MESSAGE},
     ),
     ResponseCase(
         name="package_throttled",
@@ -369,13 +412,23 @@ class ResponseMappingTest(ForwardingTestCase):
     # spectra-scenario: backend-image-packaging / Keep the package responses after the split
     # spectra-scenario: backend-image-packaging / Keep the package responses after the split / Responses built from packaging service results
     def test_map_each_error_code_the_same_way_for_both_actions(self):
-        """四個錯誤代號對應的狀態碼固定：不論是 package 還是 package_status，回應本文都只有打包服務給的 error"""
-        expected_status_codes = {"invalid": 400, "not_found": 404, "not_ready": 409, "malformed": 500}
+        """五個錯誤代號對應的狀態碼固定：不論是 package 還是 package_status，回應本文都只有打包服務給的 error
+
+        unavailable 目前只有 request_package 會回，但對應表是兩個 action 共用的，所以兩個 action 都驗證；
+        只有 unavailable 的 retryable 是 True，原函式不看這個欄位，狀態碼只由錯誤代號決定。
+        """
+        expected_status_codes = {
+            "invalid": 400,
+            "not_found": 404,
+            "not_ready": 409,
+            "malformed": 500,
+            "unavailable": 503,
+        }
         for action_name, request in ACTION_REQUESTS:
             for code, http_status in expected_status_codes.items():
                 with self.subTest(action=action_name, code=code):
                     backend = install_backend_fakes(self)
-                    register_fixed_result(backend, error_result(code, f"訊息：{code}"))
+                    register_fixed_result(backend, error_result(code, f"訊息：{code}", retryable=code == "unavailable"))
 
                     response = backend.request(request)
 
@@ -564,8 +617,11 @@ class FailedServiceCallTest(ForwardingTestCase):
     # spectra-scenario: backend-image-packaging / Fail without retry when the packaging service call fails
     # spectra-scenario: backend-image-packaging / Fail without retry when the packaging service call fails / Failed packaging service calls
     def test_name_the_code_when_the_error_code_is_not_known(self):
-        """打包服務回報的錯誤代號不在對應表裡（包括 bad_request）：例外訊息帶著代號，方便查日誌"""
-        for code in ("bad_request", "internal", "unavailable"):
+        """打包服務回報的錯誤代號不在對應表裡（包括 bad_request）：例外訊息帶著代號，方便查日誌
+
+        unavailable 已經在對應表裡（HTTP 503），不再算不認得的代號。
+        """
+        for code in ("bad_request", "internal"):
             with self.subTest(code=code):
                 backend = install_backend_fakes(self)
                 register_fixed_result(backend, error_result(code, BAD_REQUEST_MESSAGE))
@@ -749,7 +805,10 @@ class ForwardedEventTest(ForwardingTestCase):
         self.assert_single_call(backend, {"op": "get_package", "package_id": "package-xyz"})
 
     def test_let_the_packaging_service_reject_invalid_indices(self):
-        """不合法的 indices 原樣轉交，由真正的打包服務回 invalid：原函式回 HTTP 400，打包服務沒有讀任何 S3 物件"""
+        """不合法的 indices 原樣轉交，由真正的打包服務回 invalid：原函式回 HTTP 400，打包服務沒有讀任何 S3 物件
+
+        打包服務先驗證 indices 才讀任務，所以任務服務一次都沒有被呼叫（assert_single_call 預設檢查這一點）。
+        """
         for case_name, indices in INVALID_INDICES_CASES:
             with self.subTest(case_name=case_name):
                 backend = install_backend_fakes(self)
@@ -760,7 +819,7 @@ class ForwardedEventTest(ForwardingTestCase):
                 self.assertEqual(response["statusCode"], 400)
                 self.assertEqual(response_body(response), {"error": INVALID_INDICES_MESSAGE})
                 self.assert_single_call(backend, request_event(JOB_ID, indices))
-                self.assertEqual(backend.lambda_client.sync_invocations[0].outcome, SYNC_RETURNED)
+                self.assertEqual(sync_calls_to(backend, PACKAGER_FUNCTION_NAME)[0].outcome, SYNC_RETURNED)
                 self.assertEqual(backend.s3.calls, [])
                 self.assertEqual(backend.lambda_client.invocations, [])
 
@@ -807,7 +866,10 @@ class DispatchTest(ForwardingTestCase):
 
     # spectra-scenario: backend-image-packaging / Dispatch the package worker from a new package request
     def test_dispatch_the_package_worker_from_a_new_package_request(self):
-        """已存完成任務、沒有快取：原函式同步呼叫打包服務一次，打包服務以自己的 ARN 非同步呼叫一次，原函式沒有 Event"""
+        """已存完成任務、沒有快取：原函式同步呼叫打包服務一次，打包服務以自己的 ARN 非同步呼叫一次，原函式沒有 Event
+
+        打包服務判斷任務能不能打包時，會再同步呼叫任務服務一次；那一段不算在原函式的呼叫裡，所以只數呼叫打包服務的次數。
+        """
         backend = install_backend_fakes(self)
         backend.s3.seed_json(job_key(JOB_ID), completed_job_document())
 
@@ -816,9 +878,9 @@ class DispatchTest(ForwardingTestCase):
         self.assertEqual(response["statusCode"], 202)
         package_id = response_body(response)["package_id"]
         self.assertEqual(response_body(response), {"package_id": package_id, "status": "processing"})
-        # 原函式以 RequestResponse 呼叫打包服務一次
-        self.assert_single_call(backend, request_event(JOB_ID, [0]))
-        sync_call = backend.lambda_client.sync_invocations[0]
+        # 原函式以 RequestResponse 呼叫打包服務一次；打包服務處理 request_package 時，再呼叫任務服務一次確認任務可以打包
+        self.assert_single_call(backend, request_event(JOB_ID, [0]), job_service_calls=1)
+        sync_call = sync_calls_to(backend, PACKAGER_FUNCTION_NAME)[0]
         self.assertEqual(sync_call.outcome, SYNC_RETURNED)
         # 唯一的 Event 呼叫是打包服務以它自己的 ARN 派送的 package worker；原函式的 ARN 沒有任何 Event 呼叫
         invocations = backend.lambda_client.invocations

@@ -2,10 +2,11 @@
 
 涵蓋五段行為：
 - 成功結果：request_package 與 get_package 回傳 ok 與六個欄位的打包內容，新建立的打包會派送 package worker
-- 規則失敗：六種情況各回固定的錯誤代號與訊息，而且沒有建立打包、沒有派送 worker
+- 規則失敗：六種情況各回固定的錯誤代號與訊息，而且沒有建立打包、沒有派送 worker；
+  任務服務被節流時回可以重試的 unavailable，同樣沒有建立打包、沒有查快取、沒有派送 worker
 - 無法辨識的請求：回 bad_request，完全沒有讀寫 S3
 - 背景 worker 事件：只執行 package worker，其他類型的 worker 事件一律忽略並印出一行 worker_event_ignored 紀錄
-- 其他例外：不攔截，讓這次呼叫以函式錯誤結束
+- 其他例外（含任務服務執行失敗）：不攔截，讓這次呼叫以函式錯誤結束
 
 事件全部直接交給打包服務的入口，不經過原函式；S3、Lambda 與圖片下載都是記憶體替身，不會連到真正的 AWS，
 也不會連到 Naver。
@@ -22,8 +23,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from botocore.exceptions import ClientError
-from flow_fakes import event_json_lines, expected_bucket_name, freeze_time
-from flow_wiring import PACKAGER_FUNCTION_ARN, Backend, Entry, install_backend_fakes
+from flow_fakes import SYNC_FUNCTION_ERROR, SYNC_THROTTLED, event_json_lines, expected_bucket_name, freeze_time
+from flow_wiring import JOB_SERVICE_FUNCTION_NAME, PACKAGER_FUNCTION_ARN, Backend, Entry, install_backend_fakes
+
+import workers
 
 # 事先保存的一般任務 ID（spec 範例使用 abc）
 JOB_ID = "abc"
@@ -93,6 +96,8 @@ AI_FAILED_MESSAGE = "AI 解析已失敗，無法打包，請重新提交文章�
 AI_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法打包。"
 # 請求無法辨識時的錯誤訊息
 BAD_REQUEST_MESSAGE = "無法辨識的打包服務請求"
+# 任務服務被節流時的錯誤訊息（spec 的 Scenario：Report a busy job service as a retryable error）
+BUSY_MESSAGE = "打包服務忙碌中，請稍後再試。"
 
 
 def job_key(job_id: str) -> str:
@@ -202,9 +207,9 @@ def package_fields(
     }
 
 
-def error_result(code: str, message: str) -> dict:
-    """組出規則失敗的回傳值：retryable 一律是 False"""
-    return {"ok": False, "error": {"code": code, "message": message, "retryable": False}}
+def error_result(code: str, message: str, *, retryable: bool = False) -> dict:
+    """組出規則失敗的回傳值：retryable 預設是 False，只有 unavailable 會指定成 True"""
+    return {"ok": False, "error": {"code": code, "message": message, "retryable": retryable}}
 
 
 def stored_documents(backend: Backend) -> dict[str, Any]:
@@ -543,7 +548,7 @@ class ErrorCodesTest(PackagerServiceTestCase):
     # spectra-scenario: backend-image-packaging / Report a rule failure as an error code
     # spectra-scenario: backend-image-packaging / Report a rule failure as an error code / Error codes
     def test_report_invalid_indices_without_touching_s3(self):
-        """indices 格式錯誤時回 invalid：先驗證格式，所以連任務文件都沒有讀取，沒有任何 S3 呼叫"""
+        """indices 格式錯誤時回 invalid：先驗證格式，所以連任務服務都沒有呼叫，沒有任何 S3 呼叫"""
         for case_name, indices in INVALID_INDICES_VALUES:
             with self.subTest(case_name=case_name):
                 backend = install_backend_fakes(self)
@@ -552,27 +557,69 @@ class ErrorCodesTest(PackagerServiceTestCase):
                 result = self.call_packager(backend, request_event(JOB_ID, indices=indices))
 
                 self.assertEqual(result, error_result("invalid", INVALID_INDICES_MESSAGE))
+                self.assertEqual(backend.lambda_client.sync_invocations, [])
                 self.assertEqual(backend.s3.calls, [])
                 self.assert_nothing_created(backend)
 
     def test_do_not_catch_unexpected_errors(self):
-        """規則以外的錯誤（例如 S3 的 AccessDenied）不攔截，原樣往外拋，讓這次呼叫以函式錯誤結束"""
-        cases = (
-            ("request_package_reads_job", request_event(JOB_ID), job_key(JOB_ID)),
-            ("get_package_reads_package", get_event(WORKER_PACKAGE_ID), package_state_key(WORKER_PACKAGE_ID)),
-        )
-        for case_name, event, denied_key in cases:
-            with self.subTest(case_name=case_name):
-                backend = install_backend_fakes(self)
-                seed_stored_state(backend)
-                backend.s3.fail("get_object", denied_key, "AccessDenied", 403)
+        """get_package 讀打包文件時遇到 S3 的 AccessDenied：不攔截，原樣往外拋，讓這次呼叫以函式錯誤結束"""
+        backend = install_backend_fakes(self)
+        seed_stored_state(backend)
+        backend.s3.fail("get_object", package_state_key(WORKER_PACKAGE_ID), "AccessDenied", 403)
 
-                with self.assertRaises(ClientError) as raised:
-                    backend.handle_event_at(Entry.PACKAGER, event)
+        with self.assertRaises(ClientError) as raised:
+            backend.handle_event_at(Entry.PACKAGER, get_event(WORKER_PACKAGE_ID))
 
-                self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
-                self.assertEqual(backend.s3.written_keys(), [])
-                self.assertEqual(backend.lambda_client.invocations, [])
+        self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
+        self.assertEqual(backend.s3.written_keys(), [])
+        self.assertEqual(backend.lambda_client.invocations, [])
+
+    def test_do_not_catch_a_function_error_of_the_job_service(self):
+        """request_package 讀任務改經任務服務：任務服務讀任務時遇到 AccessDenied，打包服務不攔截，也不轉成任何錯誤代號
+
+        任務服務自己以函式錯誤結束，打包服務看到的是 workers.ServiceInvocationError（不再是 S3 的 ClientError），
+        同樣原樣往外拋，讓這次呼叫以函式錯誤結束；真正的原因仍留在任務服務那一段的呼叫紀錄裡。
+        任務服務只被呼叫一次，沒有重試，沒有查快取、建立打包，也沒有派送 worker。
+        """
+        backend = install_backend_fakes(self)
+        seed_stored_state(backend)
+        backend.s3.fail("get_object", job_key(JOB_ID), "AccessDenied", 403)
+
+        with self.assertRaises(workers.ServiceInvocationError):
+            backend.handle_event_at(Entry.PACKAGER, request_event(JOB_ID))
+
+        sync_calls = backend.lambda_client.sync_invocations
+        self.assertEqual([call.function_name for call in sync_calls], [JOB_SERVICE_FUNCTION_NAME])
+        self.assertEqual(sync_calls[0].outcome, SYNC_FUNCTION_ERROR)
+        self.assertIsInstance(sync_calls[0].error, ClientError)
+        self.assertEqual(sync_calls[0].error.response["Error"]["Code"], "AccessDenied")
+        self.assertEqual(backend.s3.written_keys(), [])
+        self.assertEqual(backend.lambda_client.invocations, [])
+
+    # spectra-scenario: backend-image-packaging / Report a busy job service as a retryable error
+    def test_report_a_busy_job_service_as_a_retryable_error(self):
+        """任務服務被節流：回 unavailable 與可以重試的 retryable；沒有查快取、沒有建立打包、沒有派送 worker
+
+        回傳值剛好是 {"ok": False, "error": {"code": "unavailable", "message": 忙碌訊息, "retryable": True}}。
+        任務服務只被嘗試呼叫一次，被節流所以沒有執行：S3 完全沒有被呼叫（沒讀任務、也沒讀快取索引），
+        packages/ 底下沒有任何物件（沒有打包文件、快取索引或 ZIP），也沒有任何 Event 呼叫。
+        其他錯誤代號的 retryable 仍是 False：test_report_each_rule_failure_as_an_error_code 與 bad_request 的測試
+        都以 error_result 的預設值（retryable 為 False）逐字比對整個回傳值，所以不必在這裡重複。
+        """
+        backend = install_backend_fakes(self)
+        seed_completed_job(backend)
+        backend.lambda_client.throttle_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
+
+        result = self.call_packager(backend, request_event(JOB_ID, indices=[0]))
+
+        self.assertEqual(result, error_result("unavailable", BUSY_MESSAGE, retryable=True))
+        sync_calls = backend.lambda_client.sync_invocations
+        self.assertEqual([call.function_name for call in sync_calls], [JOB_SERVICE_FUNCTION_NAME])
+        self.assertEqual(sync_calls[0].outcome, SYNC_THROTTLED)
+        self.assertEqual(sync_calls[0].payload, {"op": "get_packageable", "job_id": JOB_ID})
+        self.assertEqual(backend.s3.calls, [])
+        self.assertEqual(backend.s3.keys("packages/"), [])
+        self.assert_nothing_created(backend)
 
 
 # 範例表「Unrecognized requests」的全部六列，順序與 spec 相同
@@ -811,10 +858,10 @@ class WorkerEventsTest(PackagerServiceTestCase):
 
 
 class EntrySelectionTest(unittest.TestCase):
-    """流程測試的指定入口方法：只認得兩個明確的入口，其他值一律拋錯"""
+    """流程測試的指定入口方法：只認得三個明確的入口（photo、packager、job_service），其他值一律拋錯"""
 
     def test_reject_an_unknown_entry(self):
-        """不認得的入口名稱拋出 ValueError，不會默默選一個入口；訊息列出可用的兩個值"""
+        """不認得的入口名稱拋出 ValueError，不會默默選一個入口；訊息列出可用的三個值"""
         backend = install_backend_fakes(self)
 
         for entry in ("packaging", "PHOTO", "", None, 1):
@@ -824,6 +871,7 @@ class EntrySelectionTest(unittest.TestCase):
 
                 self.assertIn("photo", str(raised.exception))
                 self.assertIn("packager", str(raised.exception))
+                self.assertIn("job_service", str(raised.exception))
         self.assertEqual(backend.s3.calls, [])
 
 

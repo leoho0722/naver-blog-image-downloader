@@ -380,6 +380,15 @@ class FakeLambda:
     - 同步呼叫（InvocationType 為 RequestResponse）：記進 sync_invocations，找到用 register 登記的處理函式並執行，
       事件與回傳值都經過 JSON 序列化再解析，處理函式拋出例外時改回帶 FunctionError 的回應，不讓例外穿出 invoke。
     - 其他呼叫方式：沒有替身的行為，直接讓測試失敗。
+
+    throttle_next_call 與 respond_to_next_call_with 可以為「下一次同步呼叫」安排結果，各自帶一個可省略的 function_name：
+    - 沒帶（None）：下一次同步呼叫就套用，不論呼叫的是哪個函式
+    - 帶了：只有下一次呼叫「那個函式」的同步呼叫才套用，呼叫其他函式的同步呼叫照常執行處理函式，也不會用掉這個安排。
+      同步呼叫巢狀發生時（例如照片函式呼叫打包服務，打包服務再呼叫任務服務），測試才能只讓其中一段被節流
+
+    同一次呼叫同時符合「指定函式」與「不限函式」兩種安排時，優先套用指定函式的安排，不限函式的安排留給之後的呼叫。
+    每個目標（某個函式名稱，或不限函式）同時只能有一個還沒用掉的安排，重複安排同一個目標會讓測試失敗；
+    不同目標的安排可以同時存在。
     """
 
     def __init__(self, event_log: EventLog | None = None):
@@ -393,8 +402,9 @@ class FakeLambda:
         self.exceptions = SimpleNamespace(TooManyRequestsException=FakeTooManyRequestsException)
         # 函式名稱對應到處理函式；處理函式接收解析後的事件，回傳要序列化成 JSON 的值
         self._handlers: dict[str, Callable[[Any], Any]] = {}
-        # 為「下一次」同步呼叫安排的結果；用掉一次就清空，沒安排時為 None
-        self._next_call: Callable[[SyncInvocation], dict[str, Any]] | None = None
+        # 還沒用掉的同步呼叫安排：鍵是要套用的函式名稱，None 代表不限函式；值是產生這次回應的函式。
+        # 每個鍵用掉一次就移除，沒有安排時是空的
+        self._next_calls: dict[str | None, Callable[[SyncInvocation], dict[str, Any]]] = {}
 
     # ── 測試準備 ──
 
@@ -410,20 +420,33 @@ class FakeLambda:
         """
         self._handlers[function_name] = handler
 
-    def throttle_next_call(self):
-        """安排下一次同步呼叫被節流：拋出 exceptions.TooManyRequestsException，處理函式不執行；只用一次"""
+    def throttle_next_call(self, function_name: str | None = None):
+        """安排下一次同步呼叫被節流：拋出 exceptions.TooManyRequestsException，處理函式不執行；只用一次
+
+        Args:
+            function_name: 只有呼叫這個函式的同步呼叫才被節流，其他函式的同步呼叫照常執行；
+                要和後端呼叫時的 FunctionName 完全相同（與 register 相同）。沒帶時，下一次同步呼叫就被節流，不論哪個函式
+
+        Raises:
+            AssertionError: 同一個目標（這個函式名稱，或沒帶時的「不限函式」）已經有還沒用掉的安排
+        """
 
         def throttle(record: SyncInvocation) -> dict[str, Any]:
             record.outcome = SYNC_THROTTLED
             raise FakeTooManyRequestsException(f"函式「{record.function_name}」被節流（測試替身安排）")
 
-        self._arrange_next_call(throttle)
+        self._arrange_next_call(function_name, throttle)
 
-    def respond_to_next_call_with(self, content: bytes):
+    def respond_to_next_call_with(self, content: bytes, function_name: str | None = None):
         """安排下一次同步呼叫直接回傳指定的內容（例如不是 JSON 物件的內容），處理函式不執行；只用一次
 
         Args:
             content: 要放進回應 Payload 的位元組，例如 b"[]" 或 b"not json"
+            function_name: 只有呼叫這個函式的同步呼叫才回傳指定的內容，其他函式的同步呼叫照常執行；
+                要和後端呼叫時的 FunctionName 完全相同（與 register 相同）。沒帶時，下一次同步呼叫就回傳，不論哪個函式
+
+        Raises:
+            AssertionError: 同一個目標（這個函式名稱，或沒帶時的「不限函式」）已經有還沒用掉的安排
         """
 
         def respond(record: SyncInvocation) -> dict[str, Any]:
@@ -431,7 +454,7 @@ class FakeLambda:
             record.response_content = content
             return {"StatusCode": 200, "Payload": io.BytesIO(content)}
 
-        self._arrange_next_call(respond)
+        self._arrange_next_call(function_name, respond)
 
     # ── boto3 Lambda client 介面 ──
 
@@ -457,11 +480,17 @@ class FakeLambda:
 
     # ── 內部 ──
 
-    def _arrange_next_call(self, arranged: Callable[[SyncInvocation], dict[str, Any]]):
-        """記下下一次同步呼叫要用的安排；前一個安排還沒用掉時直接讓測試失敗，避免兩個安排互相蓋掉"""
-        if self._next_call is not None:
-            raise AssertionError("已經有一個給下一次同步呼叫的安排還沒用掉")
-        self._next_call = arranged
+    def _arrange_next_call(self, function_name: str | None, arranged: Callable[[SyncInvocation], dict[str, Any]]):
+        """記下某個目標的下一次同步呼叫要用的安排；同一個目標前一個安排還沒用掉時直接讓測試失敗，避免兩個安排互相蓋掉
+
+        Args:
+            function_name: 安排要套用的函式名稱；None 代表不限函式
+            arranged: 套用安排時產生這次回應的函式，接收這次同步呼叫的紀錄
+        """
+        if function_name in self._next_calls:
+            target = "不限函式" if function_name is None else f"函式「{function_name}」"
+            raise AssertionError(f"已經有一個給{target}下一次同步呼叫的安排還沒用掉")
+        self._next_calls[function_name] = arranged
 
     def _invoke_async(self, function_name: str, raw_payload: str, extra: dict[str, Any]) -> dict[str, Any]:
         """記錄一次非同步呼叫；payload 會解析成 dict 保存"""
@@ -473,7 +502,8 @@ class FakeLambda:
     def _invoke_sync(self, function_name: str, raw_payload: str, extra: dict[str, Any]) -> dict[str, Any]:
         """記錄一次同步呼叫，再依安排或登記的處理函式產生回應
 
-        先看有沒有為這一次安排好的結果（節流或指定內容）；沒有的話執行登記的處理函式：
+        先看有沒有為這一次安排好的結果（節流或指定內容）：指定這個函式的安排優先，沒有才看不限函式的安排，
+        一次呼叫只用掉一個安排，另一個留給之後的呼叫；都沒有的話執行登記的處理函式：
         事件先解析成純 JSON 再交給它，回傳值序列化成 JSON 才交給呼叫端，所以不能跨過 Lambda 邊界的值（例如 dataclass）
         會讓測試失敗；處理函式拋出例外時，回帶 FunctionError 的回應，與真正的 Lambda 相同。
         """
@@ -481,7 +511,9 @@ class FakeLambda:
         record = SyncInvocation(sequence, function_name, json.loads(raw_payload), raw_payload, extra)
         self.sync_invocations.append(record)
 
-        arranged, self._next_call = self._next_call, None
+        arranged = self._next_calls.pop(function_name, None)
+        if arranged is None:
+            arranged = self._next_calls.pop(None, None)
         if arranged is not None:
             return arranged(record)
 

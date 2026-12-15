@@ -2,8 +2,10 @@
 
 其他流程測試都信任這些替身，所以替身本身的行為要先被驗證：
 - Lambda 替身的同步呼叫：事件與回傳值都經過 JSON 來回、處理函式的例外變成 FunctionError、
-  可以安排下一次呼叫被節流或回傳不是 JSON 物件的內容、同步呼叫不進 invocations、沒登記的函式名稱會讓測試失敗
-- 接到後端的真實流向：workers.invoke_sync 經 Lambda 替身呼叫打包服務的入口，各種失敗對應成 workers 的例外
+  可以安排下一次呼叫被節流或回傳不是 JSON 物件的內容（可以只指定某個函式）、同步呼叫不進 invocations、
+  沒登記的函式名稱會讓測試失敗
+- 接到後端的真實流向：workers.invoke_sync 經 Lambda 替身呼叫打包服務與任務服務的入口，各種失敗對應成 workers 的例外
+- 任務服務的處理函式用自己的 log 清單：呼叫端在同一個行程裡收集的紀錄，不會被任務服務入口的清空動作清掉
 - flow_wiring 的入口分派：run_dispatched_workers 依函式 ARN 選入口，handle_event 依 worker 事件類型選入口
 """
 
@@ -28,12 +30,39 @@ from flow_fakes import (
     api_request,
     lambda_context,
 )
-from flow_wiring import PACKAGER_FUNCTION_ARN, PACKAGER_FUNCTION_NAME, install_backend_fakes
+from flow_wiring import (
+    JOB_SERVICE_FUNCTION_ARN,
+    JOB_SERVICE_FUNCTION_NAME,
+    PACKAGER_FUNCTION_ARN,
+    PACKAGER_FUNCTION_NAME,
+    Entry,
+    install_backend_fakes,
+    job_service_context,
+)
 
+import helper
 import workers
+from jobs import client as job_client
+from jobs.errors import MalformedJobError
 
 # 測試用的函式名稱：登記在 FakeLambda 上的處理函式用它來呼叫
 FUNCTION_NAME = "fake-function"
+# 測試用的另外兩個函式名稱：「只影響指定函式」的測試用它們分辨哪一個函式被安排了結果
+FUNCTION_A_NAME = "function-a"
+FUNCTION_B_NAME = "function-b"
+# 任務服務的處理函式測試用的任務 ID
+JOB_ID = "job-1"
+# 任務服務的處理函式測試用的任務文件在 S3 的位置
+JOB_KEY = f"jobs/{JOB_ID}/{JOB_ID}_results.json"
+# 處理中而且 AI 欄位讀不懂的 AI 任務：期限（expires_at）是字串，任務服務判斷是否逾期時讀不懂，
+# 會回 malformed，並先用 debug_print 記下自己的一筆紀錄
+MALFORMED_AI_JOB = {"job_id": JOB_ID, "status": "processing", "parser": "ai", "expires_at": "soon"}
+# 呼叫端在呼叫任務服務之前記下的那筆紀錄的訊息：呼叫之後，呼叫端的 log 清單裡還要看得到它
+CALLER_ENTRY_MESSAGE = "caller-entry"
+# 呼叫端在呼叫任務服務之後記下的那筆紀錄的訊息：證明呼叫之後呼叫端的 log 清單仍然可以繼續收集紀錄
+CALLER_LATER_ENTRY_MESSAGE = "caller-later-entry"
+# 任務服務記下 AI 欄位格式錯誤時，那筆紀錄訊息裡的關鍵字：用來認出任務服務自己的紀錄
+JOB_SERVICE_ENTRY_KEYWORD = "AI 欄位格式錯誤"
 
 
 @dataclass
@@ -47,6 +76,20 @@ class NotJsonSerializable:
 def sync_invoke(fake: FakeLambda, payload: Any, function_name: str = FUNCTION_NAME) -> dict:
     """以 RequestResponse 呼叫 Lambda 替身，事件內容先序列化成 JSON 字串，與 workers.invoke_sync 送出的方式相同"""
     return fake.invoke(FunctionName=function_name, InvocationType="RequestResponse", Payload=json.dumps(payload))
+
+
+def arrange_for_function(fake: FakeLambda, kind: str, function_name: str | None):
+    """為下一次呼叫指定函式的同步呼叫安排結果：kind 是 throttle 時安排節流，是 respond 時安排回傳 b"[]"
+
+    Args:
+        fake: Lambda 替身
+        kind: throttle（節流）或 respond（回傳指定的內容）
+        function_name: 安排要套用的函式名稱；None 代表不限函式
+    """
+    if kind == "throttle":
+        fake.throttle_next_call(function_name=function_name)
+    else:
+        fake.respond_to_next_call_with(b"[]", function_name=function_name)
 
 
 def async_invoke(fake: FakeLambda, payload: Any, function_name: str = FUNCTION_NAME) -> dict:
@@ -169,6 +212,153 @@ class FakeLambdaSyncCallTest(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     arrangements[second]()
 
+    def test_throttle_only_the_named_function(self):
+        """帶 function_name 時，只有呼叫那個函式的同步呼叫被節流：其他函式照常執行，也不會用掉這個安排"""
+        fake = FakeLambda()
+        calls = []
+        fake.register(FUNCTION_A_NAME, lambda event: calls.append(("a", event)) or {"from": "a"})
+        fake.register(FUNCTION_B_NAME, lambda event: calls.append(("b", event)) or {"from": "b"})
+        fake.throttle_next_call(function_name=FUNCTION_B_NAME)
+
+        first = sync_invoke(fake, {"n": 1}, function_name=FUNCTION_A_NAME)
+        with self.assertRaises(fake.exceptions.TooManyRequestsException):
+            sync_invoke(fake, {"n": 2}, function_name=FUNCTION_B_NAME)
+        third = sync_invoke(fake, {"n": 3}, function_name=FUNCTION_B_NAME)
+
+        self.assertEqual(json.loads(first["Payload"].read()), {"from": "a"})
+        self.assertEqual(json.loads(third["Payload"].read()), {"from": "b"})
+        self.assertEqual(calls, [("a", {"n": 1}), ("b", {"n": 3})])
+        outcomes = [record.outcome for record in fake.sync_invocations]
+        self.assertEqual(outcomes, [SYNC_RETURNED, SYNC_THROTTLED, SYNC_RETURNED])
+
+    def test_respond_only_for_the_named_function(self):
+        """帶 function_name 時，只有呼叫那個函式的同步呼叫回傳指定的內容：其他函式照常執行，也不會用掉這個安排"""
+        fake = FakeLambda()
+        calls = []
+        fake.register(FUNCTION_A_NAME, lambda event: calls.append(("a", event)) or {"from": "a"})
+        fake.register(FUNCTION_B_NAME, lambda event: calls.append(("b", event)) or {"from": "b"})
+        fake.respond_to_next_call_with(b"[]", function_name=FUNCTION_B_NAME)
+
+        first = sync_invoke(fake, {"n": 1}, function_name=FUNCTION_A_NAME)
+        second = sync_invoke(fake, {"n": 2}, function_name=FUNCTION_B_NAME)
+        third = sync_invoke(fake, {"n": 3}, function_name=FUNCTION_B_NAME)
+
+        self.assertEqual(json.loads(first["Payload"].read()), {"from": "a"})
+        self.assertEqual(second["Payload"].read(), b"[]")
+        self.assertEqual(json.loads(third["Payload"].read()), {"from": "b"})
+        self.assertEqual(calls, [("a", {"n": 1}), ("b", {"n": 3})])
+        outcomes = [record.outcome for record in fake.sync_invocations]
+        self.assertEqual(outcomes, [SYNC_RETURNED, SYNC_ARRANGED_CONTENT, SYNC_RETURNED])
+
+    def test_apply_an_arrangement_without_a_function_name_to_whichever_function_is_called_next(self):
+        """沒帶 function_name 時照舊：下一次同步呼叫就套用，不論呼叫的是哪個函式，用掉之後恢復正常"""
+        fake = FakeLambda()
+        fake.register(FUNCTION_A_NAME, lambda event: {"from": "a"})
+        fake.register(FUNCTION_B_NAME, lambda event: {"from": "b"})
+        fake.throttle_next_call()
+
+        with self.assertRaises(fake.exceptions.TooManyRequestsException):
+            sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+        after = sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+
+        self.assertEqual(json.loads(after["Payload"].read()), {"from": "b"})
+        outcomes = [record.outcome for record in fake.sync_invocations]
+        self.assertEqual(outcomes, [SYNC_THROTTLED, SYNC_RETURNED])
+
+    def test_apply_the_named_arrangement_before_the_one_without_a_function_name(self):
+        """同一次呼叫同時符合指定函式與不限函式的安排：用指定函式的，不限函式的留給之後的呼叫
+
+        兩種安排的先後順序都試一次，結果必須相同：函式 B 的第一次呼叫回傳指定的內容，
+        第二次呼叫才輪到不限函式的節流，第三次恢復正常。
+        """
+        for order in ("without_a_function_name_first", "named_first"):
+            with self.subTest(order=order):
+                fake = FakeLambda()
+                fake.register(FUNCTION_B_NAME, lambda event: {"from": "b"})
+                if order == "without_a_function_name_first":
+                    fake.throttle_next_call()
+                    fake.respond_to_next_call_with(b"[]", function_name=FUNCTION_B_NAME)
+                else:
+                    fake.respond_to_next_call_with(b"[]", function_name=FUNCTION_B_NAME)
+                    fake.throttle_next_call()
+
+                first = sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+                with self.assertRaises(fake.exceptions.TooManyRequestsException):
+                    sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+                third = sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+
+                self.assertEqual(first["Payload"].read(), b"[]")
+                self.assertEqual(json.loads(third["Payload"].read()), {"from": "b"})
+                outcomes = [record.outcome for record in fake.sync_invocations]
+                self.assertEqual(outcomes, [SYNC_ARRANGED_CONTENT, SYNC_THROTTLED, SYNC_RETURNED])
+
+    def test_apply_the_arrangement_without_a_function_name_to_another_function_than_the_named_one(self):
+        """指定函式 B 的安排與不限函式的安排同時存在：呼叫函式 A 用掉不限函式的，函式 B 的安排原封不動留著"""
+        fake = FakeLambda()
+        fake.register(FUNCTION_A_NAME, lambda event: {"from": "a"})
+        fake.register(FUNCTION_B_NAME, lambda event: {"from": "b"})
+        fake.respond_to_next_call_with(b"[]", function_name=FUNCTION_B_NAME)
+        fake.throttle_next_call()
+
+        with self.assertRaises(fake.exceptions.TooManyRequestsException):
+            sync_invoke(fake, {}, function_name=FUNCTION_A_NAME)
+        second = sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+        third = sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+
+        self.assertEqual(second["Payload"].read(), b"[]")
+        self.assertEqual(json.loads(third["Payload"].read()), {"from": "b"})
+        outcomes = [record.outcome for record in fake.sync_invocations]
+        self.assertEqual(outcomes, [SYNC_THROTTLED, SYNC_ARRANGED_CONTENT, SYNC_RETURNED])
+
+    def test_keep_the_arrangements_of_different_functions_apart(self):
+        """不同函式各自可以有一個還沒用掉的安排，互不影響：各自在自己函式的下一次呼叫套用"""
+        fake = FakeLambda()
+        fake.register(FUNCTION_A_NAME, lambda event: {"from": "a"})
+        fake.register(FUNCTION_B_NAME, lambda event: {"from": "b"})
+        fake.throttle_next_call(function_name=FUNCTION_A_NAME)
+        fake.respond_to_next_call_with(b"[]", function_name=FUNCTION_B_NAME)
+
+        response_b = sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+        with self.assertRaises(fake.exceptions.TooManyRequestsException):
+            sync_invoke(fake, {}, function_name=FUNCTION_A_NAME)
+        response_a = sync_invoke(fake, {}, function_name=FUNCTION_A_NAME)
+
+        self.assertEqual(response_b["Payload"].read(), b"[]")
+        self.assertEqual(json.loads(response_a["Payload"].read()), {"from": "a"})
+        outcomes = [(record.function_name, record.outcome) for record in fake.sync_invocations]
+        expected = [
+            (FUNCTION_B_NAME, SYNC_ARRANGED_CONTENT),
+            (FUNCTION_A_NAME, SYNC_THROTTLED),
+            (FUNCTION_A_NAME, SYNC_RETURNED),
+        ]
+        self.assertEqual(outcomes, expected)
+
+    def test_reject_a_second_arrangement_for_the_same_function_before_the_first_is_used(self):
+        """同一個函式的前一個安排還沒用掉就再安排：讓測試失敗，訊息指出函式名稱，避免兩個安排悄悄互相蓋掉"""
+        for first, second in (("throttle", "throttle"), ("throttle", "respond"), ("respond", "throttle")):
+            with self.subTest(first=first, second=second):
+                fake = FakeLambda()
+                arrange_for_function(fake, first, FUNCTION_B_NAME)
+
+                with self.assertRaises(AssertionError) as raised:
+                    arrange_for_function(fake, second, FUNCTION_B_NAME)
+
+                self.assertIn(FUNCTION_B_NAME, str(raised.exception))
+
+    def test_allow_arranging_the_same_function_again_once_the_arrangement_is_used(self):
+        """函式 B 的安排用掉之後，可以再為函式 B 安排一次；每次安排都只用一次"""
+        fake = FakeLambda()
+        fake.register(FUNCTION_B_NAME, lambda event: {"from": "b"})
+
+        for _ in range(2):
+            fake.throttle_next_call(function_name=FUNCTION_B_NAME)
+            with self.assertRaises(fake.exceptions.TooManyRequestsException):
+                sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+            sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+
+        outcomes = [record.outcome for record in fake.sync_invocations]
+        self.assertEqual(outcomes, [SYNC_THROTTLED, SYNC_RETURNED] * 2)
+
     def test_keep_sync_calls_apart_from_async_calls(self):
         """Event 只進 invocations 與事件紀錄的 invoke，不執行處理函式；同步呼叫只進 sync_invocations 與 invoke_sync"""
         fake = FakeLambda()
@@ -249,12 +439,86 @@ class FakeLambdaSyncCallTest(unittest.TestCase):
 
 
 class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
-    """真正的 workers.invoke_sync 經 Lambda 替身呼叫打包服務的入口：接線與各種失敗的對應"""
+    """真正的 workers.invoke_sync 經 Lambda 替身呼叫打包服務與任務服務的入口：接線與各種失敗的對應"""
 
     def test_register_the_packaging_service_under_the_function_name_in_the_environment(self):
         """原函式環境裡的 PACKAGER_FUNCTION_NAME 就是 Lambda 替身上登記的打包服務名稱，而且和原函式的 ARN 不同"""
         self.assertEqual(os.environ["PACKAGER_FUNCTION_NAME"], PACKAGER_FUNCTION_NAME)
         self.assertNotEqual(PACKAGER_FUNCTION_ARN, INVOKED_FUNCTION_ARN)
+
+    def test_register_the_job_service_under_the_function_name_in_the_environment(self):
+        """環境裡的 JOB_SERVICE_FUNCTION_NAME 就是 Lambda 替身上登記的任務服務名稱；名稱、ARN 與另外兩支函式都不同"""
+        self.assertEqual(os.environ["JOB_SERVICE_FUNCTION_NAME"], JOB_SERVICE_FUNCTION_NAME)
+        self.assertNotIn(JOB_SERVICE_FUNCTION_NAME, ("photos", PACKAGER_FUNCTION_NAME))
+        self.assertNotIn(JOB_SERVICE_FUNCTION_ARN, (INVOKED_FUNCTION_ARN, PACKAGER_FUNCTION_ARN))
+        context = job_service_context()
+        self.assertEqual(context.function_name, JOB_SERVICE_FUNCTION_NAME)
+        self.assertEqual(context.invoked_function_arn, JOB_SERVICE_FUNCTION_ARN)
+
+    def test_call_the_job_service_entry(self):
+        """invoke_sync 以環境裡的名稱呼叫任務服務的入口：得到內部 API 的結果；無法辨識的請求不碰 S3"""
+        backend = install_backend_fakes(self)
+
+        unknown_job = workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "get", "job_id": "gone"})
+        unrecognized = workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "delete", "job_id": "gone"})
+
+        self.assertIs(unknown_job["ok"], False)
+        self.assertEqual(unknown_job["error"]["code"], "not_found")
+        self.assertEqual(unrecognized["error"]["code"], "bad_request")
+        self.assertEqual([call.key for call in backend.s3.calls], ["jobs/gone/gone_results.json"])
+        records = backend.lambda_client.sync_invocations
+        self.assertEqual([record.function_name for record in records], [JOB_SERVICE_FUNCTION_NAME] * 2)
+        self.assertEqual([record.outcome for record in records], [SYNC_RETURNED] * 2)
+
+    def test_map_the_arranged_failures_of_the_job_service_to_the_workers_errors(self):
+        """任務服務的安排：節流變成 ServiceThrottledError；函式錯誤與非 JSON 物件的內容變成 ServiceInvocationError"""
+        backend = install_backend_fakes(self)
+        event = {"op": "get", "job_id": "gone"}
+
+        backend.lambda_client.throttle_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
+        with self.assertRaises(workers.ServiceThrottledError):
+            workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, event)
+
+        for content in (b"[]", b"not json", b"null"):
+            backend.lambda_client.respond_to_next_call_with(content, function_name=JOB_SERVICE_FUNCTION_NAME)
+            with self.assertRaises(workers.ServiceInvocationError):
+                workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, event)
+
+        backend.lambda_client.register(JOB_SERVICE_FUNCTION_NAME, mock.Mock(side_effect=RuntimeError("任務服務壞了")))
+        with self.assertRaises(workers.ServiceInvocationError):
+            workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, event)
+        self.assertEqual(backend.s3.calls, [])
+        self.assertEqual(backend.lambda_client.invocations, [])
+        self.assertEqual(len(backend.lambda_client.sync_invocations), 5)
+
+    def test_throttle_only_the_job_service_call_nested_in_the_packaging_call(self):
+        """巢狀呼叫（呼叫端 → 打包服務 → 任務服務）時，指定任務服務的節流只落在最內層那一段，打包服務那一段照常執行"""
+        backend = install_backend_fakes(self)
+
+        def packaging_service_that_calls_the_job_service(event):
+            """打包服務的替身處理函式：在裡面同步呼叫任務服務，回報任務服務那一段有沒有被節流"""
+            try:
+                workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "get", "job_id": "gone"})
+            except workers.ServiceThrottledError:
+                return {"job_service": "throttled"}
+            return {"job_service": "answered"}
+
+        backend.lambda_client.register(PACKAGER_FUNCTION_NAME, packaging_service_that_calls_the_job_service)
+        backend.lambda_client.throttle_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
+
+        throttled = workers.invoke_sync(PACKAGER_FUNCTION_NAME, {})
+        answered = workers.invoke_sync(PACKAGER_FUNCTION_NAME, {})
+
+        self.assertEqual(throttled, {"job_service": "throttled"})
+        self.assertEqual(answered, {"job_service": "answered"})
+        calls = [(record.function_name, record.outcome) for record in backend.lambda_client.sync_invocations]
+        expected = [
+            (PACKAGER_FUNCTION_NAME, SYNC_RETURNED),
+            (JOB_SERVICE_FUNCTION_NAME, SYNC_THROTTLED),
+            (PACKAGER_FUNCTION_NAME, SYNC_RETURNED),
+            (JOB_SERVICE_FUNCTION_NAME, SYNC_RETURNED),
+        ]
+        self.assertEqual(calls, expected)
 
     def test_call_the_packaging_service_entry(self):
         """invoke_sync 以環境裡的名稱呼叫打包服務的入口：得到內部 API 的結果；無法辨識的請求不碰 S3"""
@@ -289,6 +553,89 @@ class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
         self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.lambda_client.invocations, [])
         self.assertEqual(len(backend.lambda_client.sync_invocations), 5)
+
+
+class JobServiceLogScopeThroughFakeTest(unittest.TestCase):
+    """任務服務的處理函式用自己的 log 清單：呼叫端在同一個行程裡收集的紀錄，不會被任務服務入口的清空動作清掉
+
+    正式環境的任務服務在另一個行程，入口的 helper.clear_logs() 只清它自己的紀錄。
+    流程測試在同一個行程裡巢狀執行，flow_wiring 在任務服務的處理函式執行期間換上一份新的 log 清單，結束後還原，
+    呼叫端（例如打包 worker）收集的紀錄才會和正式環境一樣留著。
+    """
+
+    def setUp(self):
+        """測試前後都清空 log 清單，避免這個測試記下的紀錄留到其他測試，或被其他測試的紀錄干擾"""
+        helper.clear_logs()
+        self.addCleanup(helper.clear_logs)
+
+    def capture_job_service_logs(self) -> list[dict]:
+        """包住任務服務的入口，回傳一份清單：每次入口結束時，把它當時用的 log 清單內容追加進去
+
+        處理函式是在換上任務服務自己的 log 清單之後才呼叫入口，所以包住入口就能在換回呼叫端的清單之前，
+        看到任務服務自己記下的紀錄。測試結束時自動還原。
+
+        Returns:
+            任務服務自己記下的紀錄，依發生順序排列；一開始是空的
+        """
+        captured: list[dict] = []
+        real_handler = flow_wiring.job_service_app.lambda_handler
+
+        def capturing_handler(event, context):
+            """呼叫真正的入口，不論返回或拋出例外，結束時都把任務服務自己的 log 清單內容記下來"""
+            try:
+                return real_handler(event, context)
+            finally:
+                captured.extend(helper.get_logs())
+
+        self.enterContext(mock.patch.object(flow_wiring.job_service_app, "lambda_handler", new=capturing_handler))
+        return captured
+
+    def test_keep_the_entries_of_the_caller_when_the_job_service_clears_its_own(self):
+        """呼叫端先記下一筆紀錄，再經客戶端呼叫任務服務：呼叫端的紀錄還在，任務服務自己的紀錄沒有混進來
+
+        任務服務處理 malformed 的 AI 任務時會記下一筆自己的紀錄：它在任務服務自己的清單裡，不在呼叫端的清單裡。
+        """
+        backend = install_backend_fakes(self)
+        backend.s3.seed_json(JOB_KEY, MALFORMED_AI_JOB)
+        job_service_logs = self.capture_job_service_logs()
+        helper.debug_print(CALLER_ENTRY_MESSAGE)
+
+        with self.assertRaises(MalformedJobError):
+            job_client.get_packageable(JOB_ID)
+
+        caller_messages = [entry.get("message") for entry in helper.get_logs()]
+        self.assertEqual(caller_messages, [CALLER_ENTRY_MESSAGE], "呼叫端的紀錄要留著，任務服務的紀錄不能混進來")
+        job_service_messages = [entry.get("message") for entry in job_service_logs]
+        self.assertEqual(len(job_service_messages), 1, "任務服務應該只記下自己的那一筆紀錄")
+        self.assertIn(JOB_SERVICE_ENTRY_KEYWORD, job_service_messages[0])
+        self.assertEqual([record.outcome for record in backend.lambda_client.sync_invocations], [SYNC_RETURNED])
+
+    def test_keep_collecting_the_entries_of_the_caller_after_the_call(self):
+        """呼叫任務服務之後，呼叫端的 log 清單恢復使用：之後記下的紀錄接在原本的紀錄後面，順序不變"""
+        backend = install_backend_fakes(self)
+        backend.s3.seed_json(JOB_KEY, MALFORMED_AI_JOB)
+        helper.debug_print(CALLER_ENTRY_MESSAGE)
+
+        with self.assertRaises(MalformedJobError):
+            job_client.get_packageable(JOB_ID)
+        helper.debug_print(CALLER_LATER_ENTRY_MESSAGE)
+
+        caller_messages = [entry.get("message") for entry in helper.get_logs()]
+        self.assertEqual(caller_messages, [CALLER_ENTRY_MESSAGE, CALLER_LATER_ENTRY_MESSAGE])
+
+    def test_restore_the_log_list_of_the_caller_when_the_job_service_fails(self):
+        """任務服務以函式錯誤結束（讀任務時 S3 回 AccessDenied）：呼叫端的紀錄一樣留著，之後也繼續收集"""
+        backend = install_backend_fakes(self)
+        backend.s3.fail("get_object", JOB_KEY, "AccessDenied", 403)
+        helper.debug_print(CALLER_ENTRY_MESSAGE)
+
+        with self.assertRaises(workers.ServiceInvocationError):
+            workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "get_packageable", "job_id": JOB_ID})
+        helper.debug_print(CALLER_LATER_ENTRY_MESSAGE)
+
+        self.assertEqual([record.outcome for record in backend.lambda_client.sync_invocations], [SYNC_FUNCTION_ERROR])
+        caller_messages = [entry.get("message") for entry in helper.get_logs()]
+        self.assertEqual(caller_messages, [CALLER_ENTRY_MESSAGE, CALLER_LATER_ENTRY_MESSAGE])
 
 
 class RunDispatchedWorkersTest(unittest.TestCase):
@@ -349,7 +696,8 @@ class RunDispatchedWorkersTest(unittest.TestCase):
 
 
 # handle_event 依事件選擇入口的案例：每一列是子測試名稱、事件，以及預期收到事件的入口（photo 或 packager）；
-# 只有含 _async_worker 標記而且 _worker_type 是 package 的事件交給打包服務，其他事件一律交給原函式
+# 只有含 _async_worker 標記而且 _worker_type 是 package 的事件交給打包服務，其他事件一律交給原函式，
+# 包括任務服務的請求：任務服務沒有背景 worker，不會被 handle_event 自動選中，要測它的入口用 handle_event_at 指定
 HANDLE_EVENT_CASES = (
     ("package_worker", {"_async_worker": True, "_worker_type": "package", "package_id": "p1"}, "packager"),
     ("package_worker_with_false_marker", {"_async_worker": False, "_worker_type": "package"}, "packager"),
@@ -360,6 +708,7 @@ HANDLE_EVENT_CASES = (
     ("package_type_without_marker", {"_worker_type": "package", "package_id": "p1"}, "photo"),
     ("http_request", api_request({"action": "package_status", "package_id": "p1"}), "photo"),
     ("internal_request", {"op": "get_package", "package_id": "p1"}, "photo"),
+    ("job_service_request", {"op": "get_packageable", "job_id": "j1"}, "photo"),
     ("string_event", "package", "photo"),
     ("null_event", None, "photo"),
 )
@@ -416,6 +765,29 @@ class HandleEventRoutingTest(unittest.TestCase):
         self.assertEqual(photo_contexts[0].function_name, "photos")
         self.assertEqual(photo_contexts[0].invoked_function_arn, INVOKED_FUNCTION_ARN)
         self.assertIs(photo_contexts[1], given_context)
+
+    def test_hand_an_event_to_the_job_service_entry_only_when_it_is_named(self):
+        """handle_event_at 指定任務服務的入口：沒給 context 時用它自己的，給了就原樣交給它；另外兩個入口不受影響"""
+        photo_entry, packager_entry = self.arrange_entries()
+        job_service_patch = mock.patch.object(flow_wiring.job_service_app, "lambda_handler", return_value="job-result")
+        job_service_entry = self.enterContext(job_service_patch)
+        backend = install_backend_fakes(self)
+        event = {"op": "get_packageable", "job_id": "j1"}
+        given_context = lambda_context("arn:aws:lambda:us-east-1:123456789012:function:given", function_name="given")
+
+        results = [
+            backend.handle_event_at(Entry.JOB_SERVICE, event),
+            backend.handle_event_at("job_service", event, given_context),
+        ]
+
+        self.assertEqual(results, ["job-result", "job-result"])
+        contexts = [call.args[1] for call in job_service_entry.call_args_list]
+        self.assertEqual([call.args[0] for call in job_service_entry.call_args_list], [event, event])
+        self.assertEqual(contexts[0].function_name, JOB_SERVICE_FUNCTION_NAME)
+        self.assertEqual(contexts[0].invoked_function_arn, JOB_SERVICE_FUNCTION_ARN)
+        self.assertIs(contexts[1], given_context)
+        photo_entry.assert_not_called()
+        packager_entry.assert_not_called()
 
 
 if __name__ == "__main__":

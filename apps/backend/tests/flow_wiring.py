@@ -62,11 +62,29 @@ PACKAGER_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:packager
 # 也會換成測試用的名稱，否則轉呼叫會找不到登記在 Lambda 替身上的打包服務，測試結果也會隨開發者的環境而不同。
 os.environ["PACKAGER_FUNCTION_NAME"] = PACKAGER_FUNCTION_NAME
 
+# 任務服務函式的名稱：和原函式的名稱 photos、打包服務的名稱 packager 都不同，測試才分得出事件送到了哪一支函式
+JOB_SERVICE_FUNCTION_NAME = "job-service"
+
+# 任務服務函式的 ARN：和原函式、打包服務的 ARN 都不同。任務服務不使用 context，也沒有非同步呼叫，
+# 這個值只是讓它的 context 完整，與另外兩支函式的 context 形狀一致
+JOB_SERVICE_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:job-service"
+
+# 正式模板為打包服務函式設定的 JOB_SERVICE_FUNCTION_NAME：打包服務以這個名稱同步呼叫任務服務。
+# 客戶端（jobs.client）每次呼叫才讀這個環境變數，但仍和其他環境變數一起放在匯入後端之前設定；
+# 同樣用直接指定而不是 setdefault，即使開發者的環境已設定這個變數（例如設成別的值或空字串），
+# 也會換成測試用的名稱，否則客戶端會找不到登記在 Lambda 替身上的任務服務，測試結果也會隨開發者的環境而不同。
+os.environ["JOB_SERVICE_FUNCTION_NAME"] = JOB_SERVICE_FUNCTION_NAME
+
 # 後端在匯入時就會建立 S3 client（storage.s3 唯一一個）；匯入期間先換成假物件，避免去讀本機的 AWS 設定。
-# 打包服務的入口 packager_app 與原函式的入口 app 一樣要在這一段匯入：它們匯入的模組會觸發同一批註冊與 S3 client 的建立，
-# 若在這一段以外才匯入 packager_app，萬一它是第一個載入 storage.s3 的入口，就會用真正的 boto3.client 建立 S3 client。
+# 打包服務的入口 packager_app、任務服務的入口 job_service_app 與原函式的入口 app 一樣要在這一段匯入：
+# 它們匯入的模組會觸發同一批註冊與 S3 client 的建立，
+# 若在這一段以外才匯入其中一個，萬一它是第一個載入 storage.s3 的入口，就會用真正的 boto3.client 建立 S3 client。
+# helper 也放在這一段：它不建立任何 AWS client，放這裡只是為了讓「所有後端模組都在這一段匯入」的規則保持單純，
+# 之後新增入口時不必另外判斷該放哪裡；任務服務的處理函式要換掉它的 log 清單（見 _invoke_job_service）。
 with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
     import app
+    import helper
+    import job_service_app
     import packager_app
     from storage import s3 as _storage_s3
 
@@ -81,17 +99,24 @@ SHARED_JOB_CASES_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job
 
 
 class Entry(StrEnum):
-    """流程測試可以指定的 Lambda 入口：只有這兩個值，不認得的入口名稱一律拋出錯誤"""
+    """流程測試可以指定的 Lambda 入口：只有這三個值，不認得的入口名稱一律拋出錯誤"""
 
     # 原函式（照片函式）的入口：app.lambda_handler
     PHOTO = "photo"
     # 打包服務的入口：packager_app.lambda_handler
     PACKAGER = "packager"
+    # 任務服務的入口：job_service_app.lambda_handler
+    JOB_SERVICE = "job_service"
 
 
 def packager_context():
     """建立打包服務的 Lambda context 替身：函式名稱與 invoked_function_arn 都和原函式不同"""
     return lambda_context(PACKAGER_FUNCTION_ARN, function_name=PACKAGER_FUNCTION_NAME)
+
+
+def job_service_context():
+    """建立任務服務的 Lambda context 替身：函式名稱與 invoked_function_arn 都和原函式、打包服務不同"""
+    return lambda_context(JOB_SERVICE_FUNCTION_ARN, function_name=JOB_SERVICE_FUNCTION_NAME)
 
 
 def load_shared_job_cases() -> dict[str, dict[str, Any]]:
@@ -106,7 +131,7 @@ class Backend:
 
     # 記憶體 S3
     s3: FakeS3
-    # Lambda 替身：記錄非同步呼叫，並依函式名稱執行同步呼叫登記的處理函式（打包服務）
+    # Lambda 替身：記錄非同步呼叫，並依函式名稱執行同步呼叫登記的處理函式（打包服務與任務服務）
     lambda_client: FakeLambda
     # 取代 boto3.client 的工廠
     aws: FakeAwsClients
@@ -130,6 +155,8 @@ class Backend:
           因為正式環境裡這種事件是打包服務以自己的 ARN 派送給自己的
         - 其他事件：交給原函式的入口
 
+        任務服務沒有背景 worker，所以不會有事件被自動交給它的入口；要測任務服務的入口，用 handle_event_at 指定。
+
         Args:
             event: 要交給入口的事件
             context: Lambda context；沒給時，打包服務的入口用打包服務的 context，原函式的入口用原函式的 context
@@ -145,15 +172,16 @@ class Backend:
         """把任意事件直接交給指定的 Lambda 入口，用來測試某個入口對事件的反應（例如忽略不負責的 worker 事件）
 
         Args:
-            entry: 要呼叫的入口，只能是 Entry 的兩個值（也可以直接傳 "photo" 或 "packager"），其他值會拋出 ValueError
+            entry: 要呼叫的入口，只能是 Entry 的三個值（也可以直接傳 "photo"、"packager" 或 "job_service"），
+                其他值會拋出 ValueError
             event: 要交給入口的事件
-            context: Lambda context；沒給時，原函式的入口用原函式的 context，打包服務的入口用打包服務的 context
+            context: Lambda context；沒給時，各入口用自己的 context（原函式、打包服務、任務服務各不相同）
 
         Returns:
             入口的回傳值
 
         Raises:
-            ValueError: entry 不是 Entry 的兩個值之一
+            ValueError: entry 不是 Entry 的三個值之一
         """
         try:
             target = Entry(entry)
@@ -162,7 +190,9 @@ class Backend:
             raise ValueError(f"不認得的入口 {entry!r}，只能是 {valid_entries}") from None
         if target is Entry.PHOTO:
             return app.lambda_handler(event, context or lambda_context())
-        return packager_app.lambda_handler(event, context or packager_context())
+        if target is Entry.PACKAGER:
+            return packager_app.lambda_handler(event, context or packager_context())
+        return job_service_app.lambda_handler(event, context or job_service_context())
 
     def pending_invocations(self) -> list[LambdaInvocation]:
         """列出已派送但還沒執行的非同步呼叫"""
@@ -173,6 +203,7 @@ class Backend:
 
         每個呼叫依它的函式 ARN 交給對應的入口：原函式的 ARN 交給原函式的入口，
         打包服務的 ARN 交給打包服務的入口，與正式環境「事件送到被呼叫的那支函式」相同。
+        任務服務沒有非同步呼叫（它只收同步呼叫，沒有背景 worker），所以這裡不處理它的 ARN。
 
         Raises:
             AssertionError: 呼叫的函式 ARN 不是原函式也不是打包服務，測試不知道該交給哪個入口
@@ -204,6 +235,26 @@ def _invoke_packager(event: Any) -> Any:
     return packager_app.lambda_handler(event, packager_context())
 
 
+def _invoke_job_service(event: Any) -> Any:
+    """任務服務在 Lambda 替身上的處理函式：以任務服務自己的 context 與自己的 log 清單執行任務服務的入口
+
+    打包服務同步呼叫任務服務時，Lambda 替身會執行這個函式，與正式環境直接執行任務服務函式的流向相同。
+
+    執行期間以 mock.patch.object(helper, "_logs", []) 換上一份新的 log 清單，結束（含拋出例外）後還原。
+    原因：正式環境的任務服務在另一個行程，它入口的 helper.clear_logs() 不會清掉呼叫端（例如打包 worker）收集的紀錄。
+    流程測試在同一個行程裡巢狀執行，不隔開的話，入口的清空會把呼叫端在呼叫任務服務之前收集的紀錄一起清掉，
+    打包 worker 存下的打包 log 就會少掉那些紀錄，測試結果與正式環境不同。
+
+    Args:
+        event: 任務服務收到的事件，已經過 JSON 來回
+
+    Returns:
+        任務服務入口的回傳值，由 Lambda 替身再經 JSON 來回後交給呼叫端
+    """
+    with mock.patch.object(helper, "_logs", []):
+        return job_service_app.lambda_handler(event, job_service_context())
+
+
 def install_backend_fakes(test_case) -> Backend:
     """一次換上全部替身，測試結束時自動還原，回傳接好替身的後端
 
@@ -211,6 +262,8 @@ def install_backend_fakes(test_case) -> Backend:
     - storage.s3 模組唯一的 S3 client（_client）換成記憶體 S3
     - boto3.client 換成依服務回傳替身的工廠（派送 worker 時建立的 Lambda client 會拿到 Lambda 替身）
     - Lambda 替身登記打包服務的處理函式：原函式以 PACKAGER_FUNCTION_NAME 同步呼叫時，會執行打包服務的入口
+    - Lambda 替身也登記任務服務的處理函式：以 JOB_SERVICE_FUNCTION_NAME 同步呼叫時，會執行任務服務的入口，
+      而且執行期間用任務服務自己的 log 清單，不清掉呼叫端的紀錄（見 _invoke_job_service）
     - 擷取模組（extraction.naver）的 Playwright 擷取函式換成擷取替身
     - httpx.AsyncClient 換成走替身傳輸層的用戶端
     - 系統暫存目錄（tempfile.tempdir）換成這個測試自己的暫存目錄：擷取 worker 每次執行都會清理並量測它，
@@ -220,6 +273,7 @@ def install_backend_fakes(test_case) -> Backend:
     s3 = FakeS3(events)
     lambda_client = FakeLambda(events)
     lambda_client.register(PACKAGER_FUNCTION_NAME, _invoke_packager)
+    lambda_client.register(JOB_SERVICE_FUNCTION_NAME, _invoke_job_service)
     aws = FakeAwsClients(s3, lambda_client)
     extraction = FakeExtraction(_make_extraction_result)
     # 擷取 worker 會吞掉替身的例外，所以在測試結束時再檢查一次（先註冊，會在 patcher 還原之後才執行）

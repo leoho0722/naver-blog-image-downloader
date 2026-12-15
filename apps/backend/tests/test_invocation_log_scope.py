@@ -1,7 +1,7 @@
-"""每次呼叫只留下自己的 log：驗證 spec backend-api-routes 與 backend-image-packaging 的「log 不跨呼叫累積」需求。
+"""每次呼叫只留下自己的 log：驗證 spec backend-api-routes、backend-image-packaging 與 backend-job-service 的「log 不跨呼叫累積」需求。
 
 後端把 debug_print、log_entry、log_event 的紀錄收進同一份模組層級的清單（helper.get_logs 取得的那份）。
-Lambda 的執行環境會被重複使用，所以兩支函式的入口都要在每次呼叫一開始就清空這份清單，
+Lambda 的執行環境會被重複使用，所以三支函式（照片函式、打包服務、任務服務）的入口都要在每次呼叫一開始就清空這份清單，
 否則前一次呼叫（甚至是上一個使用者的請求）留下的紀錄，會一直累積並混進下一次呼叫的紀錄裡。
 
 測試在同一個測試行程裡，對同一個入口連續送出多個呼叫，用來代表「同一個執行環境被重複使用」。
@@ -9,9 +9,13 @@ Lambda 的執行環境會被重複使用，所以兩支函式的入口都要在�
 - 沒有任何一筆紀錄提到前面呼叫用到的識別碼
 - 筆數和「只送最後那個呼叫」時相同（照片函式才需要；打包服務的最後一個呼叫本來就不留紀錄）
 
-涵蓋四個情境：
+任務服務的情境更單純：前面的紀錄是測試在呼叫入口之前自己記下的，所以只確認呼叫之後那筆紀錄已經不在 log list 裡，
+不管入口收到的是什麼事件，也不管它返回或拋出例外。
+
+涵蓋五個情境：
 - backend-api-routes：照片函式的紀錄不跨呼叫累積（範例表四種前面的呼叫），以及擷取 worker 的 log 只有 worker 自己的紀錄
 - backend-image-packaging：打包服務的紀錄不跨呼叫累積（範例表兩種前面的呼叫），以及打包 worker 的 log 只有 worker 自己的紀錄
+- backend-job-service：任務服務的入口一開始就清掉呼叫之前已經記下的紀錄（任務服務沒有背景 worker，所以沒有 worker log 的情境）
 
 限制：測試裡照片函式與打包服務在同一個行程，照片函式轉送 package、package_status 時會呼叫打包服務的入口，
 打包服務的入口會把照片函式這次請求先前的紀錄清掉，所以照片函式的測試不使用這兩種請求。
@@ -25,10 +29,12 @@ import json
 import unittest
 from typing import Any
 
+from botocore.exceptions import ClientError
 from flow_fakes import api_request, response_body
-from flow_wiring import Backend, Entry, install_backend_fakes, packager_context
+from flow_wiring import Backend, Entry, install_backend_fakes, job_service_context, packager_context
 
 import helper
+import job_service_app
 import packager_app
 
 # 任務 A 的 job_id：前面的呼叫都用它，最後留下的紀錄裡不該再出現；刻意取成不會出現在其他欄位裡的名稱，避免誤判
@@ -55,6 +61,10 @@ IMAGE_CONTENTS = [b"image-a", b"image-b", b"image-c"]
 IGNORED_EVENT = "worker_event_ignored"
 # 情境裡「三個 status 請求」的請求數量
 STATUS_REQUEST_COUNT = 3
+# 不存在的任務 ID：任務服務的測試要它的 get 回「任務不存在」，S3 裡沒有這個任務
+MISSING_JOB_ID = "missing"
+# 任務服務的測試在呼叫入口之前先記下的那筆紀錄的訊息：呼叫之後，log list 裡不該再有它
+EARLIER_ENTRY_MESSAGE = "earlier-entry"
 
 
 def job_results_key(job_id: str) -> str:
@@ -109,6 +119,11 @@ def call_packager(event: Any) -> Any:
     return packager_app.lambda_handler(event, packager_context())
 
 
+def call_job_service(event: Any) -> Any:
+    """把事件直接交給任務服務的入口，用任務服務自己的 Lambda context，回傳入口的回傳值"""
+    return job_service_app.lambda_handler(event, job_service_context())
+
+
 def quiet_stdout():
     """回傳一個把標準輸出吞掉的環境：忽略 worker 事件時一定會印出一行 JSON，吞掉才不會洗版測試輸出"""
     return contextlib.redirect_stdout(io.StringIO())
@@ -126,7 +141,7 @@ def entries_with_event(logs: list[dict], event_name: str) -> list[dict]:
 
 
 class LogScopeTestCase(unittest.TestCase):
-    """兩支函式的 log 範圍測試共用的準備與檢查"""
+    """三支函式的 log 範圍測試共用的準備與檢查"""
 
     def setUp(self):
         """每個測試開始時清空收集的 log，結束時再清一次，避免 log 殘留到其他測試"""
@@ -352,6 +367,76 @@ class PackagingServiceLogScopeTest(LogScopeTestCase):
         self.assertNotEqual(entries_mentioning(logs, package_id), [], "打包 log 應該有打包 P 自己的紀錄")
         self.assert_no_entry_mentions(logs, OTHER_JOB_ID, "被忽略事件的 job_id")
         self.assertEqual(entries_with_event(logs, IGNORED_EVENT), [], f"打包 log 裡不該有 {IGNORED_EVENT}")
+
+
+class JobServiceLogScopeTest(LogScopeTestCase):
+    """任務服務（job_service_app.lambda_handler）：呼叫之前記下的紀錄，不會留到呼叫之後"""
+
+    def record_earlier_entry(self):
+        """在呼叫入口之前，先記下一筆訊息是 earlier-entry 的紀錄，並確認它真的在 log list 裡
+
+        紀錄的訊息放在 message 欄位（debug_print 記下的是 timestamp 與 message）。
+        先確認它在，呼叫之後「它不在了」才有意義，不會因為一開始就沒記進去而空過。
+        """
+        helper.debug_print(EARLIER_ENTRY_MESSAGE)
+        messages = [entry.get("message") for entry in helper.get_logs()]
+        self.assertIn(EARLIER_ENTRY_MESSAGE, messages, "呼叫入口之前，那筆紀錄應該已經在 log list 裡")
+
+    def assert_earlier_entry_dropped(self):
+        """檢查 log list 裡沒有訊息是 earlier-entry 的紀錄，而且任何欄位都沒有提到它"""
+        logs = helper.get_logs()
+        messages = [entry.get("message") for entry in logs]
+        self.assertNotIn(EARLIER_ENTRY_MESSAGE, messages, "呼叫之前記下的紀錄應該已被清掉")
+        self.assert_no_entry_mentions(logs, EARLIER_ENTRY_MESSAGE, "呼叫之前記下的紀錄訊息")
+
+    # spectra-scenario: backend-job-service / Drop entries recorded before the invocation
+    def test_drop_entries_recorded_before_the_invocation(self):
+        """先記下 earlier-entry，再處理 get 不存在的任務 missing：返回之後，log list 裡沒有 earlier-entry"""
+        install_backend_fakes(self)
+        self.record_earlier_entry()
+
+        with quiet_stdout():
+            result = call_job_service({"op": "get", "job_id": MISSING_JOB_ID})
+
+        # 確認入口真的處理了這個請求（回任務不存在），而不是在更早的地方就結束
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"]["code"], "not_found")
+        self.assert_earlier_entry_dropped()
+
+    # spectra-scenario: backend-job-service / Drop entries recorded before the invocation
+    def test_drop_entries_whatever_the_event_is(self):
+        """不管事件是什麼（任務請求、空物件、不是物件、背景 worker 事件），入口一開始都先清掉先前記下的紀錄
+
+        每個事件各跑一個子測試，都重新安裝替身、重新清空 log；這些事件都不會讓入口拋出例外。
+        """
+        events = (
+            ("task_request", {"op": "get", "job_id": MISSING_JOB_ID}),
+            ("empty_object", {}),
+            ("string_instead_of_object", "get"),
+            ("worker_event", {"_async_worker": True, "_worker_type": "photos", "job_id": OTHER_JOB_ID}),
+        )
+        for case_name, event in events:
+            with self.subTest(case_name=case_name):
+                install_backend_fakes(self)
+                helper.clear_logs()
+                self.record_earlier_entry()
+
+                with quiet_stdout():
+                    call_job_service(event)
+
+                self.assert_earlier_entry_dropped()
+
+    # spectra-scenario: backend-job-service / Drop entries recorded before the invocation
+    def test_drop_entries_when_the_invocation_raises(self):
+        """入口以例外結束（讀任務時 S3 回 AccessDenied）：先前記下的 earlier-entry 也已經被清掉"""
+        backend = install_backend_fakes(self)
+        backend.s3.fail("get_object", job_results_key(MISSING_JOB_ID), "AccessDenied", 403)
+        self.record_earlier_entry()
+
+        with quiet_stdout(), self.assertRaises(ClientError):
+            call_job_service({"op": "get", "job_id": MISSING_JOB_ID})
+
+        self.assert_earlier_entry_dropped()
 
 
 if __name__ == "__main__":

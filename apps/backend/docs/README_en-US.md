@@ -11,6 +11,7 @@ A utility API deployed on AWS Lambda with a modular routing architecture. Curren
 ├── src/                        # Source code
 │   ├── app.py                  #   Photo function (original function) entry point: background events go to workers (only the types this entry owns), others are routed by path
 │   ├── packager_app.py         #   Packaging service function entry point: background events go to workers (only package), others go to the internal API in packager/api.py
+│   ├── job_service_app.py      #   Job service function entry point: hands events to the internal API in jobs/api.py (get / get_packageable), no background worker
 │   ├── router.py               #   Lightweight router (@route decorator)
 │   ├── workers.py              #   Background workers: @worker registration, dispatch by the types an entry owns, invoke_async self-invocation, invoke_sync call to another function
 │   ├── routes/                 #   Route layer: request parsing, required-field checks, action dispatch, HTTP responses
@@ -18,6 +19,9 @@ A utility API deployed on AWS Lambda with a modular routing architecture. Curren
 │   │   └── photos.py           #     /api/photos — action dispatch for extraction and packaging
 │   ├── jobs/                   #   Job service
 │   │   ├── __init__.py         #     Package description
+│   │   ├── api.py              #     Internal API of the job service: fixed result shapes and error codes of get / get_packageable
+│   │   ├── client.py           #     Client the packaging service uses to call the job service (reads JOB_SERVICE_FUNCTION_NAME, calls through workers.invoke_sync)
+│   │   ├── errors.py           #     The four job-rule exceptions (imports only the standard library; shared by the job service and the client)
 │   │   ├── repository.py       #     Reads and writes job documents and extraction logs (where and how, no rules)
 │   │   └── service.py          #     Job rules: create, AI expiry convergence, packageability, write back results and logs
 │   ├── extraction/             #   Image extraction
@@ -39,13 +43,13 @@ A utility API deployed on AWS Lambda with a modular routing architecture. Curren
 │   │   ├── s3.py               #     The only S3 gateway (client, bucket, read/write, presigned URLs)
 │   │   └── keys.py             #     The single definition of all S3 storage locations
 │   ├── blog_url.py             #   Naver blog URL check (shared by the submit entry and the extraction worker)
-│   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enums, DownloadResult dataclass
+│   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enums, JobServiceOp / JobServiceErrorCode enums of the job service internal API, DownloadResult dataclass
 │   ├── helper.py               #   Helper functions (time, debug output, log collection)
 │   └── response_builder.py     #   HTTP response builder (with CORS headers)
 ├── tests/                      # Tests
 │   ├── build_config_support.py #   Shared helpers for the build-config guard tests
 │   ├── flow_fakes.py           #   Fakes for flow tests (in-memory S3, Lambda with synchronous calls, extraction, image download)
-│   ├── flow_wiring.py          #   Wiring for flow tests (connects the fakes to backend modules and routes calls to the photo function and packaging service entries)
+│   ├── flow_wiring.py          #   Wiring for flow tests (connects the fakes to backend modules and routes calls to the photo function, packaging service and job service entries)
 │   ├── test_*.py               #   unittest tests (including test_architecture_boundaries.py, the boundary guard)
 │   └── api.http                #   REST Client API test file
 ├── Dockerfile                  # Container image definition (base mcr.microsoft.com/playwright/python:v1.65.3-noble, Python 3.12)
@@ -73,7 +77,7 @@ API_GATEWAY_ID=your_api_gateway_id
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
-**Do not put AWS keys in `.env`.** Deployment now goes entirely through CloudFormation and GitHub OIDC, so no deployment keys are needed on your machine. The environment variables the Lambda functions use at runtime (`S3_BUCKET_NAME`, `DEBUG_MODE`, `PACKAGER_FUNCTION_NAME`, and so on, plus `IMAGE_HOSTS`, which is set only on the packaging service function) are set by `infra/photo-resources.yaml`, not by this file.
+**Do not put AWS keys in `.env`.** Deployment now goes entirely through CloudFormation and GitHub OIDC, so no deployment keys are needed on your machine. The environment variables the Lambda functions use at runtime (`S3_BUCKET_NAME`, `DEBUG_MODE`, `PACKAGER_FUNCTION_NAME`, and so on, plus `IMAGE_HOSTS` and `JOB_SERVICE_FUNCTION_NAME`, which are set only on the packaging service function) are set by `infra/photo-resources.yaml`, not by this file.
 
 ## Deployment
 
@@ -94,6 +98,8 @@ gh workflow run deploy-test.yml --ref main -f ref=<branch or commit to deploy>
 For rollback, emergency procedures and the pre-release checklist, see the sections "Rollback and emergency procedures" (回復與緊急程序) and "Release checklist" (發版檢查清單) in [`infra/README.md`](../../../infra/README.md), which is written in Traditional Chinese.
 
 > The packaging service function goes live in three pull requests, in order: first add the packaging service function (done, no version bump), then make the photo function forward packaging to it (done, backend 2.1.1, deployed to production on 2026-12-11), and finally make the photo function give up its `packages/*` permissions and `IMAGE_HOSTS` and stop running the package worker (done, backend 2.1.2, deployed to production on 2026-12-11). The plan was to merge the third pull request at least 6 hours after the second one's production deployment, so that packaging worker events queued for the photo function before the deployment would be processed first; the owner decided to merge it earlier, and after the merge we confirmed that no package in production was stuck in `processing`. For the steps and the rollback order, see the section "打包服務拆分的部署順序" (deployment order of the packaging service split) in [`infra/README.md`](../../../infra/README.md).
+
+> The job service function goes live in two pull requests, in order. The first (backend 2.2.2) adds the job service function and makes the packaging service read jobs through it; the packaging service role temporarily keeps its read and write permissions on `jobs/*`. The second (backend 2.2.3) is merged only after the first has been deployed to production and confirmed, and takes the `jobs/*` permissions away from the packaging service role. For the steps, the change-set preview and the rollback order, see the section "任務服務拆分的部署順序（兩個 PR）" (deployment order of the job service split, two pull requests) in [`infra/README.md`](../../../infra/README.md).
 
 ## API Usage
 
@@ -220,27 +226,37 @@ Response (completed, HTTP 200):
 
 The functions' memory, timeout, environment variables and execution role permissions are all managed by `infra/photo-resources.yaml`, and every deployment applies the template's values. Do not change them in the console or with `aws lambda update-function-configuration`; the next deployment will overwrite the change. To adjust a setting, edit the template, review it in a PR, and deploy it with a backend version bump.
 
-The same template creates two Lambda functions in each environment. They share one container image and each has its own execution role and log group:
+The same template creates three Lambda functions in each environment. They share one container image and each has its own execution role and log group:
 
 | Function | Entry point | Responsibility | Log group |
 |----------|-------------|----------------|-----------|
 | Photo function (the original function) | `app.lambda_handler` (the image's default entry point) | Every action of `POST /api/photos` and the extraction worker (it runs only `photos` and ignores a `package` worker event); forwards `package` and `package_status` to the packaging service function with a synchronous call; has no S3 permission on `packages/*` and no `IMAGE_HOSTS` | Unchanged |
-| Packaging service function `<stack name>-python-packager` (`prod-photo-resources-python-packager` in production) | `packager_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | The entry logic of packaging and the package worker; not exposed directly and has no API route; has the S3 permission on `packages/*` and `IMAGE_HOSTS` | `/aws/lambda/<stack name>-python-packager` |
+| Packaging service function `<stack name>-python-packager` (`prod-photo-resources-python-packager` in production) | `packager_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | The entry logic of packaging and the package worker; reads jobs through the job service function; not exposed directly and has no API route; has the S3 permission on `packages/*`, `IMAGE_HOSTS` and `JOB_SERVICE_FUNCTION_NAME` | `/aws/lambda/<stack name>-python-packager` |
+| Job service function `<stack name>-python-jobs` (`prod-photo-resources-python-jobs` in production) | `job_service_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | Reads jobs and settles expired jobs, answering `get` and `get_packageable` over synchronous invocations; not exposed directly, has no API route and no background worker, and cannot invoke any function; has only the S3 read and write permission on `jobs/*`, no permission on `packages/*`, and no `IMAGE_HOSTS` | `/aws/lambda/<stack name>-python-jobs` |
 
-Both functions use the same settings:
+The photo function and the packaging service function use the same settings:
 
 - **Memory**: 2048 MB
 - **Timeout**: 120 seconds
 - **Ephemeral storage**: 512 MB
 - **Runtime**: Container Image
 
-Notes on the packaging service:
+The job service function's settings:
+
+- **Memory**: 1024 MB
+- **Timeout**: 10 seconds
+- **Ephemeral storage**: 512 MB
+- **Runtime**: Container Image
+
+Notes on the packaging service and the job service:
 
 - **`PACKAGER_FUNCTION_NAME`**: an environment variable of the photo function. Its value is the name of the packaging service function, supplied by the template; the photo function uses it to find the packaging service. When it is not set, a packaging request that passes the identifier check ends with an unhandled error (the API returns 500).
+- **`JOB_SERVICE_FUNCTION_NAME`**: an environment variable of the packaging service function. Its value is the name of the job service function, supplied by the template (only the packaging service function has it); the packaging service uses it to find the job service, and is allowed to invoke it. When it is not set or is an empty string, a packaging request ends with an unhandled error (the API returns 500), and the package worker marks the package as failed.
+- **Job service logs**: the job service function writes to its own log group, `/aws/lambda/<stack name>-python-jobs`, not to the log group of the photo function or the packaging service function. On the packaging path, the write that settles an expired job is performed by the job service, so the packaging service's log does not show it.
 - **`IMAGE_HOSTS`**: set only on the packaging service function (the three approved image hosts); the photo function does not have this environment variable. The image host check runs in the package worker, so only the packaging service function needs it.
 - **Records of blocked image hosts**: when the package worker finds an image URL whose host is not in the approved host list (`IMAGE_HOSTS`), it prints one JSON line `{"event": "image_host_blocked", ...}`. This record is written to the log group of the **packaging service function**, `/aws/lambda/<stack name>-python-packager`, not to the photo function's log group. When you query with CloudWatch Logs Insights, select the packaging service's log group and filter with `event = "image_host_blocked"`.
 - **Records of ignored worker events**: when a background event's type is outside the types that a function handles (for example, the photo function receiving an event whose `_worker_type` is `package`), or the type is one it handles but the module that handles it is not loaded, the function does not run the event. Instead it prints one JSON line `{"event": "worker_event_ignored", "reason": ..., "worker_type": ..., "accepted_types": [...]}`. The event's `job_id` or `package_id` is included only when it is a string. `reason` has three values: `invalid_type` means the event's `_worker_type` is not a string (the record's `worker_type` is `null`), so the function cannot tell what kind of work it is; `not_accepted` means the type is a string, but this function does not handle that type; `not_registered` means this function handles the type, but the module that handles it is not loaded (for example, an import was forgotten at the entry point). `accepted_types` lists the types this function handles (`["photos"]` for the photo function, `["package"]` for the packaging service function). This record is not affected by `DEBUG_MODE`. **Each function writes to its own log group**: the photo function's records go to the photo function's log group, and the packaging service function's records go to `/aws/lambda/<stack name>-python-packager`, so the log group tells you which function ignored the event. When you query with CloudWatch Logs Insights, select the matching log group and filter with `event = "worker_event_ignored"`.
-- **Concurrency**: the account's Lambda concurrency limit is shared by all functions, and while the photo function waits for the packaging service's answer, both functions hold one slot each at the same time (2 in total). When the packaging service has no slot left and the call is refused, the photo function returns HTTP 503 with "打包服務忙碌中，請稍後再試。" (the packaging service is busy, try again later).
+- **Concurrency**: the account's Lambda concurrency limit is shared by all functions. While one `package` request is being forwarded, the photo function waits for the packaging service and the packaging service waits for the job service, so the three functions hold one slot each at the same time (3 in total); the package worker also calls the job service once when it starts. When the packaging service has no slot left and the call is refused, the photo function returns HTTP 503 with "打包服務忙碌中，請稍後再試。" (the packaging service is busy, try again later). When the job service has no slot left and the call is refused, the packaging service reports a retryable `unavailable`, and the photo function returns HTTP 503 with the same message; the package worker marks the package as failed (with the same message) without downloading any image, and the user simply packages again.
 
 ## Notes
 

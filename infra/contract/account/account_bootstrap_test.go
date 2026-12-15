@@ -82,7 +82,7 @@ const (
 	prodAiParserPrefix = "prod-ai-parser-"
 )
 
-// 模擬請求用的正式打包服務資源名稱：資源名稱由 stack 名稱組成，打包服務是 Python 資源 stack (prod-photo-resources) 新增的函式。
+// 模擬請求用的正式打包服務與任務服務資源名稱：資源名稱由 stack 名稱組成，打包服務與任務服務都是 Python 資源 stack (prod-photo-resources) 新增的函式。
 const (
 	// prodPackagerFunctionName 是正式打包服務函式的名稱。
 	prodPackagerFunctionName = "prod-photo-resources-python-packager"
@@ -90,6 +90,12 @@ const (
 	prodPackagerRoleName = "prod-photo-resources-python-packager-role"
 	// prodPackagerLogGroupName 是正式打包服務函式的日誌群組名稱。
 	prodPackagerLogGroupName = "/aws/lambda/" + prodPackagerFunctionName
+	// prodJobServiceFunctionName 是正式任務服務函式的名稱。
+	prodJobServiceFunctionName = "prod-photo-resources-python-jobs"
+	// prodJobServiceRoleName 是正式任務服務函式執行角色的名稱。
+	prodJobServiceRoleName = "prod-photo-resources-python-jobs-role"
+	// prodJobServiceLogGroupName 是正式任務服務函式的日誌群組名稱。
+	prodJobServiceLogGroupName = "/aws/lambda/" + prodJobServiceFunctionName
 	// prodPhotoResourcesPrefix 是正式執行角色管理 Python 資源 stack 新資源時用的名稱前綴 (不含結尾的萬用字元)。
 	prodPhotoResourcesPrefix = "prod-photo-resources-"
 )
@@ -497,6 +503,12 @@ func testExecutionCases(t *testing.T, b *bootstrap) []accessCase {
 		wantImplicitDeny("改寫正式打包服務角色的內嵌政策 (帶邊界)", "iam:PutRolePolicy", roleArn("/", prodPackagerRoleName), "iam:PermissionsBoundary", boundary),
 		wantImplicitDeny("修改正式打包服務日誌群組", "logs:PutRetentionPolicy", logGroupArn(prodPackagerLogGroupName)),
 
+		// 正式任務服務 (prod-photo-resources-*)：同樣不在測試角色的 test- 範圍內，由預設拒絕擋下。
+		wantImplicitDeny("更新正式任務服務函式", "lambda:UpdateFunctionCode", lambdaArn(prodJobServiceFunctionName)),
+		wantImplicitDeny("把正式任務服務角色交給 Lambda", "iam:PassRole", roleArn("/", prodJobServiceRoleName), "iam:PassedToService", "lambda.amazonaws.com"),
+		wantImplicitDeny("改寫正式任務服務角色的內嵌政策 (帶邊界)", "iam:PutRolePolicy", roleArn("/", prodJobServiceRoleName), "iam:PermissionsBoundary", boundary),
+		wantImplicitDeny("修改正式任務服務日誌群組", "logs:PutRetentionPolicy", logGroupArn(prodJobServiceLogGroupName)),
+
 		// 明確拒絕修改部署角色、執行角色與權限邊界政策。
 		wantExplicitDeny("改寫正式部署角色", "iam:PutRolePolicy", deployProd),
 		wantExplicitDeny("改寫測試部署角色的信任政策", "iam:UpdateAssumeRolePolicy", deployTest),
@@ -734,15 +746,19 @@ func TestProductionExecutionRoleManagesGoParserByPrefix(t *testing.T) {
 	runAccessCases(t, statements, prodAiParserCases(t, b))
 }
 
-// prodPhotoResourcesCases 列出正式執行角色對 Python 資源 stack (prod-photo-resources) 新資源的模擬請求，以正式打包服務為例：
+// prodPhotoResourcesCases 列出正式執行角色對 Python 資源 stack (prod-photo-resources) 新資源的模擬請求，以正式打包服務與正式任務服務為例：
 // 函式、執行角色與日誌群組只涵蓋名稱以 prod-photo-resources- 開頭的資源 (比照 Go 解析器的 prod-ai-parser-)，
 // 沒有連字號、前綴後面多了字元、前綴不同的名稱 (測試、其他正式 stack、其他專案) 一律預設拒絕。
+// 任務服務 (prod-photo-resources-python-jobs) 與打包服務一樣只靠這個前綴放行，帳戶基礎模板不需要為它新增任何範圍。
 func prodPhotoResourcesCases(t *testing.T, b *bootstrap) []accessCase {
 	t.Helper()
 	prod := b.prod(t)
 	packagerFunction := lambdaArn(prodPackagerFunctionName)
 	packagerRole := roleArn("/", prodPackagerRoleName)
 	packagerLogGroup := logGroupArn(prodPackagerLogGroupName)
+	jobServiceFunction := lambdaArn(prodJobServiceFunctionName)
+	jobServiceRole := roleArn("/", prodJobServiceRoleName)
+	jobServiceLogGroup := logGroupArn(prodJobServiceLogGroupName)
 	boundary := b.ref(t, permissionsBoundaryID)
 	lambdaOnly := "lambda.amazonaws.com"
 
@@ -814,6 +830,47 @@ func prodPhotoResourcesCases(t *testing.T, b *bootstrap) []accessCase {
 		wantImplicitDeny("修改其他前綴的日誌群組", "logs:PutRetentionPolicy", logGroupArn("/aws/lambda/production-photo-resources-python-packager")),
 		wantImplicitDeny("修改其他專案的日誌群組", "logs:PutRetentionPolicy", logGroupArn(otherLogGroupName)),
 
+		// 任務服務函式 (prod-photo-resources-python-jobs)：只靠前綴放行，與打包服務同一組動作；建立、更新、讀取與建立失敗時的回滾刪除都可以，
+		// 任務服務不接 API Gateway 路由，但前綴範圍涵蓋 AddPermission，所以不特別排除。
+		wantAllowed("建立正式任務服務函式", "lambda:CreateFunction", jobServiceFunction),
+		wantAllowed("更新正式任務服務函式的程式碼", "lambda:UpdateFunctionCode", jobServiceFunction),
+		wantAllowed("更新正式任務服務函式的設定", "lambda:UpdateFunctionConfiguration", jobServiceFunction),
+		wantAllowed("更新帶版本的正式任務服務函式", "lambda:UpdateFunctionConfiguration", lambdaArn(prodJobServiceFunctionName+":1")),
+		wantAllowed("讀取正式任務服務函式", "lambda:GetFunction", jobServiceFunction),
+		wantAllowed("替正式任務服務函式加標籤", "lambda:TagResource", jobServiceFunction),
+		wantAllowed("刪除正式任務服務函式", "lambda:DeleteFunction", jobServiceFunction),
+		wantImplicitDeny("呼叫正式任務服務函式", "lambda:InvokeFunction", jobServiceFunction),
+		wantImplicitDeny("替正式任務服務函式建立 Function URL", "lambda:CreateFunctionUrlConfig", jobServiceFunction),
+		wantImplicitDeny("更新名稱像任務服務前綴但多了字元的函式", "lambda:UpdateFunctionCode", lambdaArn("prod-photo-resourcesx-python-jobs")),
+		wantImplicitDeny("更新其他正式 stack 的任務服務函式", "lambda:UpdateFunctionCode", lambdaArn("prod-photo-storage-python-jobs")),
+
+		// 任務服務執行角色：建立、信任政策、內嵌政策與讀取，交給 Lambda 要帶 iam:PassedToService；沒有受管政策與權限邊界的動作。
+		wantAllowed("建立正式任務服務執行角色", "iam:CreateRole", jobServiceRole),
+		wantAllowed("改寫正式任務服務執行角色的信任政策", "iam:UpdateAssumeRolePolicy", jobServiceRole),
+		wantAllowed("改寫正式任務服務執行角色的內嵌政策", "iam:PutRolePolicy", jobServiceRole),
+		wantAllowed("刪除正式任務服務執行角色的內嵌政策", "iam:DeleteRolePolicy", jobServiceRole),
+		wantAllowed("替正式任務服務執行角色加標籤", "iam:TagRole", jobServiceRole),
+		wantAllowed("讀取正式任務服務執行角色", "iam:GetRole", jobServiceRole),
+		wantAllowed("讀取正式任務服務執行角色的內嵌政策", "iam:GetRolePolicy", jobServiceRole),
+		wantAllowed("刪除正式任務服務執行角色", "iam:DeleteRole", jobServiceRole),
+		wantAllowed("把正式任務服務執行角色交給 Lambda", "iam:PassRole", jobServiceRole, "iam:PassedToService", lambdaOnly),
+		wantImplicitDeny("把正式任務服務執行角色交給 EC2", "iam:PassRole", jobServiceRole, "iam:PassedToService", "ec2.amazonaws.com"),
+		wantImplicitDeny("交出正式任務服務執行角色但沒有指定服務", "iam:PassRole", jobServiceRole),
+		wantImplicitDeny("替正式任務服務執行角色附加 AdministratorAccess", "iam:AttachRolePolicy", jobServiceRole, "iam:PolicyARN", administratorPolicyArn),
+		wantImplicitDeny("替正式任務服務執行角色設定權限邊界", "iam:PutRolePermissionsBoundary", jobServiceRole, "iam:PermissionsBoundary", boundary),
+		wantImplicitDeny("改寫名稱像前綴但多了字元的任務服務角色", "iam:PutRolePolicy", roleArn("/", "prod-photo-resourcesx-python-jobs-role")),
+		wantImplicitDeny("改寫帶路徑的同名前綴任務服務角色", "iam:PutRolePolicy", roleArn("/service-role/", prodJobServiceRoleName)),
+		wantImplicitDeny("建立 prod-photo-resources- 開頭的任務服務受管政策", "iam:CreatePolicy", policyArn("/", "prod-photo-resources-python-jobs-policy")),
+
+		// 任務服務日誌群組：建立、保留天數、標籤與資料保護政策，帶 :* 的日誌群組 ARN 也涵蓋；執行角色本身不寫日誌串流。
+		wantAllowed("建立正式任務服務日誌群組", "logs:CreateLogGroup", jobServiceLogGroup),
+		wantAllowed("建立正式任務服務日誌群組 (帶 :* 的 ARN)", "logs:CreateLogGroup", logGroupArn(prodJobServiceLogGroupName+":*")),
+		wantAllowed("設定正式任務服務日誌群組的保留天數", "logs:PutRetentionPolicy", jobServiceLogGroup),
+		wantAllowed("刪除正式任務服務日誌群組", "logs:DeleteLogGroup", jobServiceLogGroup),
+		wantAllowed("替正式任務服務日誌群組加標籤", "logs:TagResource", jobServiceLogGroup),
+		wantImplicitDeny("寫入正式任務服務日誌串流", "logs:PutLogEvents", logGroupArn(prodJobServiceLogGroupName+":log-stream:s1")),
+		wantImplicitDeny("修改名稱像前綴但多了字元的任務服務日誌群組", "logs:PutRetentionPolicy", logGroupArn("/aws/lambda/prod-photo-resourcesx-python-jobs")),
+
 		// 既有的 Python 資源仍照原樣被允許 (沒有因為加入前綴範圍而改變)。
 		wantAllowed("更新正式 Python 函式的程式碼", "lambda:UpdateFunctionCode", prod.functionArn()),
 		wantAllowed("把正式 Python Lambda 角色交給 Lambda", "iam:PassRole", prod.roleArn(), "iam:PassedToService", lambdaOnly),
@@ -821,9 +878,9 @@ func prodPhotoResourcesCases(t *testing.T, b *bootstrap) []accessCase {
 	}
 }
 
-// TestProductionExecutionRoleManagesPhotoResourcesByPrefix 以政策模擬檢查正式執行角色對 Python 資源 stack 新資源 (打包服務) 的範圍：
+// TestProductionExecutionRoleManagesPhotoResourcesByPrefix 以政策模擬檢查正式執行角色對 Python 資源 stack 新資源 (打包服務與任務服務) 的範圍：
 // 可管理名稱以 prod-photo-resources- 開頭的 Lambda 函式 (含 AddPermission 與 RemovePermission)、執行角色 (含內嵌政策與交給 Lambda)
-// 與 /aws/lambda/prod-photo-resources-* 日誌群組；
+// 與 /aws/lambda/prod-photo-resources-* 日誌群組，所以正式任務服務 (prod-photo-resources-python-jobs) 的函式、角色與日誌群組不必另外放行；
 // 名稱沒有連字號、前綴後面多了字元、前綴不同的資源，以及測試與其他專案的資源都預設拒絕，
 // 沒有 Function URL、受管政策、權限邊界與呼叫函式的動作。
 func TestProductionExecutionRoleManagesPhotoResourcesByPrefix(t *testing.T) {

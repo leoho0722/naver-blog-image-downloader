@@ -7,9 +7,14 @@
 - 請求 {"op": "get_package", "package_id": ...}：成功回 {"ok": True, "package": ...}
 - 規則失敗（indices 格式錯誤、任務不存在、任務不能打包、AI 任務資料格式錯誤、打包不存在）：
   回 {"ok": False, "error": {"code": ..., "message": ..., "retryable": False}}
+- 任務服務被節流（沒有並行名額）：request_package 回 unavailable，
+  {"ok": False, "error": {"code": "unavailable", "message": ..., "retryable": True}}；
+  這時沒有查快取、沒有建立打包、沒有派送 worker。unavailable 是唯一 retryable 為 True 的代號，
+  因為稍後重送同一個請求有機會成功；其他代號的 retryable 都是 False
 - 無法辨識的請求（不是物件、沒有 op、不認得的 op、缺少識別碼）：回 bad_request，不讀寫 S3
 
-其他例外（例如 S3 的 AccessDenied）不攔截，讓這次呼叫以函式錯誤結束，呼叫端與錯誤監控才看得到。
+其他例外（例如 S3 的 AccessDenied，或任務服務執行失敗、回傳的內容不是預期的形狀）不攔截，
+讓這次呼叫以函式錯誤結束，呼叫端與錯誤監控才看得到。
 這個模組不能匯入 routes 或 response_builder：HTTP 狀態碼只由原函式的入口決定。
 """
 
@@ -17,8 +22,9 @@ from dataclasses import asdict
 from typing import Any
 
 import helper
-from jobs import service as job_service
+from jobs.errors import JobNotFoundError, JobNotReadyError, MalformedJobError
 from packager import service
+from workers import ServiceThrottledError
 
 # 操作名稱：請求打包（有快取就重用，沒有就建立並派送打包 worker）
 _OP_REQUEST_PACKAGE = "request_package"
@@ -37,6 +43,9 @@ _CODE_NOT_READY = "not_ready"
 
 # 錯誤代號：AI 任務的資料格式錯誤（例如到期時間讀不懂），無法判斷能不能打包
 _CODE_MALFORMED = "malformed"
+
+# 錯誤代號：任務服務沒有並行名額、呼叫被拒絕，稍後重送同一個請求有機會成功；唯一 retryable 為 True 的代號
+_CODE_UNAVAILABLE = "unavailable"
 
 # 錯誤代號：內部請求本身無法辨識，和使用者送錯照片選擇的 invalid 分開
 _CODE_BAD_REQUEST = "bad_request"
@@ -66,19 +75,21 @@ def _is_non_empty_string(value: Any) -> bool:
     return isinstance(value, str) and value != ""
 
 
-def _error(code: str, message: str) -> dict:
+def _error(code: str, message: str, *, retryable: bool = False) -> dict:
     """組出規則失敗的回傳值
 
-    retryable 固定是 False：這些失敗都是請求內容或已保存的狀態造成的，原樣重送不會成功。
+    retryable 預設是 False：多數失敗是請求內容或已保存的狀態造成的，原樣重送不會成功；
+    只有 unavailable 會明確指定成 True。
 
     Args:
         code (str): 錯誤代號
         message (str): 錯誤訊息
+        retryable (bool): 呼叫端稍後重送同一個請求有沒有機會成功；只能用關鍵字傳入
 
     Returns:
-        dict: {"ok": False, "error": {"code": ..., "message": ..., "retryable": False}}
+        dict: {"ok": False, "error": {"code": ..., "message": ..., "retryable": ...}}
     """
-    return {"ok": False, "error": {"code": code, "message": message, "retryable": False}}
+    return {"ok": False, "error": {"code": code, "message": message, "retryable": retryable}}
 
 
 def _package_payload(view: service.PackageView) -> dict:
@@ -100,6 +111,8 @@ def _request_package(job_id: str, indices: Any, context) -> dict:
     """處理 request_package：交給打包規則，並把規則失敗對應成錯誤代號
 
     indices 原樣交給打包規則，格式驗證由打包規則做；沒帶時是 None，代表打包全部照片。
+    只攔截任務服務被節流這一種服務層的失敗；任務服務執行失敗、回傳的內容不對、環境變數沒設定等其他例外
+    都不攔截，讓這次呼叫以函式錯誤結束。
 
     Args:
         job_id (str): 原始任務 ID，已確認是非空字串
@@ -113,15 +126,20 @@ def _request_package(job_id: str, indices: Any, context) -> dict:
         result = service.request_package(job_id, indices, context)
     except service.InvalidIndicesError:
         return _error(_CODE_INVALID, _INVALID_INDICES_MESSAGE)
-    except job_service.JobNotFoundError:
+    except JobNotFoundError:
         return _error(_CODE_NOT_FOUND, _JOB_NOT_FOUND_MESSAGE)
-    except job_service.JobNotReadyError as error:
+    except JobNotReadyError as error:
         # 任務尚未完成或已失敗（AI 任務含逾期收斂一直被搶先），依任務種類與已保存的狀態決定訊息
         return _error(_CODE_NOT_READY, service.rejection_message(error.status, is_ai=error.is_ai))
-    except job_service.MalformedJobError as error:
+    except MalformedJobError as error:
         # 任務文件的 AI 欄位無法解析（例如 expires_at）：不查快取、不派送 worker，也不回傳打包狀態
         helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
         return _error(_CODE_MALFORMED, service.AI_PACKAGE_MALFORMED_MESSAGE)
+    except ServiceThrottledError as error:
+        # 任務服務沒有並行名額，這次呼叫沒有執行：不查快取、不建立打包、不派送 worker。
+        # 稍後重送同一個請求有機會成功，所以這是唯一標成可重試的失敗；其他服務錯誤不在這裡處理
+        helper.debug_print(f"任務服務被節流: {error}")
+        return _error(_CODE_UNAVAILABLE, service.PACKAGE_BUSY_MESSAGE, retryable=True)
 
     return {"ok": True, "cached": result.cached, "package": _package_payload(result.package)}
 

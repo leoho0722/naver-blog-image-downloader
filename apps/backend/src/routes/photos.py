@@ -21,7 +21,7 @@ _AI_STATUS_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法查詢狀態
 # 打包服務沒有並行名額、呼叫被 Lambda 拒絕時，回給使用者的錯誤訊息
 _PACKAGE_SERVICE_BUSY_MESSAGE = "打包服務忙碌中，請稍後再試。"
 
-# 打包服務回報的錯誤代號對應到 HTTP 狀態碼：只有這四個代號會轉成 HTTP 回應，回應本文是 {"error": 打包服務給的訊息}。
+# 打包服務回報的錯誤代號對應到 HTTP 狀態碼：只有這五個代號會轉成 HTTP 回應，回應本文是 {"error": 打包服務給的訊息}。
 # 這張表以外的代號（包括內部請求格式錯誤的 bad_request）都是服務錯誤，不會轉成 HTTP 回應，
 # 而是拋出 ServiceInvocationError 讓這支函式以未處理的錯誤結束，錯誤監控才看得到
 _PACKAGE_ERROR_STATUS_CODES = {
@@ -33,6 +33,9 @@ _PACKAGE_ERROR_STATUS_CODES = {
     "not_ready": 409,
     # AI 任務資料格式錯誤，無法判斷能不能打包
     "malformed": 500,
+    # 打包服務去呼叫任務服務時，任務服務沒有並行名額；訊息與狀態碼和打包服務本身被節流時相同
+    # （都是 503 與 _PACKAGE_SERVICE_BUSY_MESSAGE 那一句），使用者看到的是同一種忙碌回應
+    "unavailable": 503,
 }
 
 # 只回報打包狀態時，回應本文帶的打包欄位（新建立或處理中）
@@ -274,7 +277,7 @@ def _handle_package(body):
 
     Returns:
         API Gateway 回應 dict（HTTP 200 快取命中 / HTTP 202 新任務 / 400/404/409/500 打包服務回報的規則失敗，
-        只帶 error；打包服務被節流回 503）
+        只帶 error；打包服務被節流，或打包服務回報任務服務忙碌（unavailable），都回 503）
 
     Raises:
         RuntimeError: PACKAGER_FUNCTION_NAME 沒設定
