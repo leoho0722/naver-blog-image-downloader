@@ -14,7 +14,8 @@ Lambda 的執行環境會被重複使用，所以三支函式（照片函式、�
 
 涵蓋五個情境：
 - backend-api-routes：照片函式的紀錄不跨呼叫累積（範例表四種前面的呼叫），以及擷取 worker 的 log 只有 worker 自己的紀錄
-- backend-image-packaging：打包服務的紀錄不跨呼叫累積（範例表兩種前面的呼叫），以及打包 worker 的 log 只有 worker 自己的紀錄
+- backend-image-packaging：打包服務的紀錄不跨呼叫累積（範例表三種前面的呼叫，含 POST /api/packages），
+  以及打包 worker 的 log 只有 worker 自己的紀錄
 - backend-job-service：任務服務的入口一開始就清掉呼叫之前已經記下的紀錄（任務服務沒有背景 worker，所以沒有 worker log 的情境）
 
 限制：測試裡照片函式與打包服務在同一個行程，照片函式轉送 package、package_status 時會呼叫打包服務的入口，
@@ -310,17 +311,35 @@ class PackagingServiceLogScopeTest(LogScopeTestCase):
         self.assertIsNone(call_packager(event))
         return []
 
+    def post_package_route_for_job_a(self, backend: Backend) -> list[str]:
+        """範例表第 3 列：POST /api/packages，body 是任務 A 的 job_id 與 indices 為 [0]，建立打包 P（worker 只派送、不執行）
+
+        API Gateway 的 HTTP 事件交給打包服務的入口，由打包路由處理；入口一開始就清空 log list，
+        所以呼叫返回後，log list 裡都是這次呼叫留下的紀錄。先確認這次呼叫確實記錄了提到打包 P 的訊息，
+        之後「後面的呼叫已經把它清掉」的檢查才有意義，不會因為一開始就沒有記進去而空過。
+
+        Returns:
+            這個呼叫建立的打包 ID 列表，只有打包 P 一個
+        """
+        event = api_request({"job_id": JOB_A_ID, "indices": [0]}, path="/api/packages", method="POST")
+        response = backend.handle_event_at(Entry.PACKAGER, event)
+        self.assertEqual(response["statusCode"], 202)
+        package_id = response_body(response)["package_id"]
+        self.assertNotEqual(entries_mentioning(helper.get_logs(), package_id), [], "這次呼叫應該記下提到打包 P 的訊息")
+        return [package_id]
+
     # spectra-scenario: backend-image-packaging / Do not carry entries across invocations
     # spectra-scenario: backend-image-packaging / Do not carry entries across invocations / earlier invocations
     def test_do_not_carry_entries_across_invocations(self):
         """前面的呼叫之後再查詢不存在的打包：紀錄沒有提到任務 A 的 job_id 與先前建立的 package_id，也沒有忽略事件的紀錄
 
-        範例表兩種前面的呼叫各跑一個子測試，每個子測試都重新安裝替身、重新放入任務 A、重新清空 log。
+        範例表三種前面的呼叫各跑一個子測試，每個子測試都重新安裝替身、重新放入任務 A、重新清空 log。
         最後的呼叫是 get_package 查詢 unknown-package；它本身不留下紀錄，所以不比較筆數。
         """
         earlier_invocations = (
             ("request_package", self.request_package_for_job_a),
             ("ignored_photos_worker_event", self.send_ignored_photos_worker_event),
+            ("post_package_route", self.post_package_route_for_job_a),
         )
         for earlier_name, send_earlier_invocation in earlier_invocations:
             with self.subTest(earlier=earlier_name):

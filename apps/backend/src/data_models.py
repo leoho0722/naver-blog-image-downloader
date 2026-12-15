@@ -96,7 +96,7 @@ class PackagerOperation(StrEnum):
 
 
 class PackagerErrorCode(StrEnum):
-    """打包服務內部 API 回報失敗時的錯誤代號：打包服務、照片函式的呼叫端與 routes/photos.py 的狀態碼對照表共用，代號只定義在這裡
+    """打包服務內部 API 回報失敗時的錯誤代號：打包服務、照片函式的呼叫端與 routes/package_responses.py 的狀態碼對照表共用，代號只定義在這裡
 
     Attributes:
         INVALID: 照片選擇（indices）有帶但不是整數陣列（只有 request_package 會回，也只用於這一種情況）

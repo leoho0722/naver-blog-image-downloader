@@ -50,3 +50,32 @@ Content-Type: application/json
   "action": "package_status",
   "package_id": "替換為實際的 package_id"
 }
+
+### ===== 資源路由（平台 1.3.0 上線後才可用）=====
+# 下面三條路由是上面 POST /api/photos 三個 action 的對應新路由，狀態碼與回應內容相同。
+# 後端 2.3.0 的程式已經能回應它們，但 API Gateway 的路由要等平台 1.3.0 上線才設定，上線前打不到。
+# 兩條 GET 路由的回應帶 Cache-Control: no-store；POST /api/packages 不帶。
+# 網址裡的 <job_id>、<package_id> 要換成實際的識別碼（連同角括號一起換掉）。
+
+### 查詢任務狀態（對應 POST /api/photos 的 status，由任務服務函式回應）
+GET {{baseUrl}}/api/jobs/<job_id>
+
+### 打包全部圖片（對應 package，由打包服務函式回應）
+POST {{baseUrl}}/api/packages
+Content-Type: application/json
+
+{
+  "job_id": "替換為實際的 job_id"
+}
+
+### 打包指定圖片（依索引，對應 package；indices 可省略，省略時打包全部）
+POST {{baseUrl}}/api/packages
+Content-Type: application/json
+
+{
+  "job_id": "替換為實際的 job_id",
+  "indices": [0, 1, 2]
+}
+
+### 查詢打包狀態（對應 package_status，由打包服務函式回應）
+GET {{baseUrl}}/api/packages/<package_id>

@@ -2,21 +2,26 @@
 
 [繁體中文](README_zh-TW.md)
 
-A utility API deployed on AWS Lambda with a modular routing architecture. Currently it extracts high-quality image URLs from Naver Blog articles. Uses **API Gateway v2 (HTTP API)** + **async polling** architecture.
+A utility API deployed on AWS Lambda with a modular routing architecture. Currently it extracts high-quality image URLs from Naver Blog articles. Uses **API Gateway v2 (HTTP API)** + **async polling** architecture. Besides `POST /api/photos`, the backend also has three resource routes: `GET /api/jobs/{job_id}`, `POST /api/packages` and `GET /api/packages/{package_id}` (the API Gateway routes are only set up when platform 1.3.0 goes live; see "API Usage" and "Deployment" below).
 
 ## Project Structure
 
 ```text
 .
 ├── src/                        # Source code
-│   ├── app.py                  #   Photo function (original function) entry point: background events go to workers (only the types this entry owns), others are routed by path
-│   ├── packager_app.py         #   Packaging service function entry point: background events go to workers (only package), others go to the internal API in packager/api.py
-│   ├── job_service_app.py      #   Job service function entry point: hands events to the internal API in jobs/api.py (get / get_packageable), no background worker
-│   ├── router.py               #   Lightweight router (@route decorator)
+│   ├── app.py                  #   Photo function (original function) entry point: background events go to workers (only the types this entry owns), others are routed by path (imports routes.photos to register @route)
+│   ├── packager_app.py         #   Packaging service function entry point: background events go to workers (only package), HTTP events go to routes/packages.py, others go to the internal API in packager/api.py
+│   ├── job_service_app.py      #   Job service function entry point: HTTP events go to routes/jobs.py, others go to the internal API in jobs/api.py (get / get_packageable), no background worker
+│   ├── router.py               #   Lightweight router (@route decorator; is_http_api_event recognizes API Gateway HTTP events, path_parameter reads path parameters)
 │   ├── workers.py              #   Background workers: @worker registration, dispatch by the types an entry owns, invoke_async self-invocation, invoke_sync call to another function
+│   ├── request_body.py         #   Strict request-body check (read_request_body, MALFORMED_BODY_MESSAGE), shared by the photo function and POST /api/packages
 │   ├── routes/                 #   Route layer: request parsing, required-field checks, action dispatch, HTTP responses
-│   │   ├── __init__.py         #     Imports all route modules, which registers @route
-│   │   └── photos.py           #     /api/photos — action dispatch for extraction and packaging
+│   │   ├── __init__.py         #     Package description; imports no submodule, each entry point imports the route modules it needs
+│   │   ├── photos.py           #     /api/photos — action dispatch for extraction and packaging (loaded by the photo function)
+│   │   ├── jobs.py             #     GET /api/jobs/{job_id}, handled through a routeKey table (loaded by the job service)
+│   │   ├── job_responses.py    #     Response mapping for job progress (shared by the photo function and the job service)
+│   │   ├── packages.py         #     POST /api/packages and GET /api/packages/{package_id}, handled through a routeKey table (loaded by the packaging service)
+│   │   └── package_responses.py #    Response mapping and status-code table for packaging internal API results (shared by the photo function and the packaging service)
 │   ├── jobs/                   #   Job service
 │   │   ├── __init__.py         #     Package description
 │   │   ├── api.py              #     Internal API of the job service: fixed result shapes and error codes of get / get_packageable
@@ -45,13 +50,13 @@ A utility API deployed on AWS Lambda with a modular routing architecture. Curren
 │   ├── blog_url.py             #   Naver blog URL check (shared by the submit entry and the extraction worker)
 │   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enums, JobServiceOperation / JobServiceErrorCode enums of the job service internal API, PackagerOperation / PackagerErrorCode enums of the packaging service internal API, DownloadResult dataclass
 │   ├── helper.py               #   Helper functions (time, debug output, log collection)
-│   └── response_builder.py     #   HTTP response builder (with CORS headers)
+│   └── response_builder.py     #   HTTP response builder (with CORS headers; the extra_headers argument of build_response lets a route add headers for that one response only, such as Cache-Control)
 ├── tests/                      # Tests
 │   ├── build_config_support.py #   Shared helpers for the build-config guard tests
 │   ├── flow_fakes.py           #   Fakes for flow tests (in-memory S3, Lambda with synchronous calls, extraction, image download)
 │   ├── flow_wiring.py          #   Wiring for flow tests (connects the fakes to backend modules and routes calls to the photo function, packaging service and job service entries)
 │   ├── test_*.py               #   unittest tests (including test_architecture_boundaries.py, the boundary guard)
-│   └── api.http                #   REST Client API test file
+│   └── api.http                #   REST Client API test file (examples for POST /api/photos and the three resource routes)
 ├── Dockerfile                  # Container image definition (base mcr.microsoft.com/playwright/python:v1.65.3-noble, Python 3.12)
 ├── .python-version             # Python version (3.12) shared by local development, CI and the image
 ├── pyproject.toml              # Backend version, dependencies (runtime and dev group), uv version and Ruff settings
@@ -101,6 +106,8 @@ For rollback, emergency procedures and the pre-release checklist, see the sectio
 
 > The job service function goes live in two pull requests, in order. The first adds the job service function and makes the packaging service read jobs through it (done, backend 2.2.2, deployed to production on 2026-12-15; the packaging service role still kept its read and write permissions on `jobs/*` at that point). The second is merged only after the first has been deployed to production and confirmed, and takes the `jobs/*` permissions away from the packaging service role (done, backend 2.2.3, deployed to production on 2026-12-15). The packaging service now reads jobs only through the job service, and its role has no permission on `jobs/*`. For the steps, the change-set preview and the rollback order, see the section "任務服務拆分的部署順序（兩個 PR）" (deployment order of the job service split, two pull requests) in [`infra/README.md`](../../../infra/README.md).
 
+> The three resource routes (`GET /api/jobs/{job_id}`, `POST /api/packages` and `GET /api/packages/{package_id}`) also go live in two pull requests, in order, and **the order is backend first, platform second; it must not be reversed**. The first pull request is backend 2.3.0: all three functions switch to the new image, and the new code can answer the new routes, but API Gateway does not have these routes yet. Only after Backend CD has deployed successfully is the second pull request (platform 1.3.0) merged; it adds the three routes and their invoke permissions to API Gateway and adds `GET` to the CORS allowed methods. If the order is reversed, the new routes hit the old code: the old job service and packaging service treat the HTTP event as an unrecognized internal request and return a `bad_request` object without a `statusCode`, which API Gateway sends out as the content of an HTTP 200 (not a 404). Once platform 1.3.0 is live, the image of `prod-photo-resources` can be rolled back no further than `backend-v2.3.0`; to go back further, roll back the platform first.
+
 ## API Usage
 
 ### Request Body Format (all actions)
@@ -120,7 +127,7 @@ Response (HTTP 400):
 }
 ```
 
-The error message is fixed and never includes any text from the request. A request with no content (no body at all, or an empty-string body) is treated as an empty object `{}` and handled by the rules of each action (for example, a download request returns `缺少 blog_url 參數`). A body of `null` is not a missing body; it is rejected with HTTP 400 under the third rule above.
+The error message is fixed and never includes any text from the request. A request with no content (no body at all, or an empty-string body) is treated as an empty object `{}` and handled by the rules of each action (for example, a download request returns `缺少 blog_url 參數`). A body of `null` is not a missing body; it is rejected with HTTP 400 under the third rule above. The request body of `POST /api/packages` goes through the same check and is rejected with the same HTTP 400 and message (see "Resource Routes" below).
 
 ### `POST /api/photos` — Image Extraction
 
@@ -192,6 +199,65 @@ Response (completed, HTTP 200):
 }
 ```
 
+### Resource Routes (`GET /api/jobs/{job_id}`, `POST /api/packages`, `GET /api/packages/{package_id}`)
+
+These three routes are the new counterparts of the `status`, `package` and `package_status` actions of `POST /api/photos`. The status codes and response contents are the same as the old actions; each operation just has its own path and HTTP method, and is answered directly by the function that does the work, no longer going through the photo function. The old `package` and `package_status` actions are described in the Traditional Chinese [`apps/backend/README.md`](../README.md).
+
+> The backend 2.3.0 code can already answer these three routes, but the API Gateway routes are only set up when platform 1.3.0 (the second pull request) goes live, so they cannot be reached in production before that. `POST /api/photos` and its old actions keep working. Switching the Web app to the new routes is #68, and retiring the old actions is #69.
+
+| Route | Answered by | Old action it corresponds to |
+|-------|-------------|------------------------------|
+| `GET /api/jobs/{job_id}` | Job service function (`<stack name>-python-jobs`, entry point `job_service_app.lambda_handler`) | `status` |
+| `POST /api/packages` | Packaging service function (`<stack name>-python-packager`, entry point `packager_app.lambda_handler`) | `package` |
+| `GET /api/packages/{package_id}` | Packaging service function | `package_status` |
+
+#### Query Job Status: `GET /api/jobs/{job_id}`
+
+No request body. The response is the same as for `action: "status"` (see "Query Job Status" above): HTTP 200 with the job status and, when completed, `result`; HTTP 500 for a failed job; 404 when the job does not exist; 503 when settling an expired job keeps losing the race. A missing `job_id` returns HTTP 400 (`缺少 job_id 參數`), and no S3 object is read in that case.
+
+#### Create a Package: `POST /api/packages`
+
+```json
+{
+  "job_id": "uuid-string",
+  "indices": [0, 2, 4]
+}
+```
+
+`job_id` must be a non-empty string; a missing, empty or non-string value returns HTTP 400 (`缺少 job_id 參數`). `indices` is optional and, when omitted, all images are packaged; a malformed `indices` returns 400. The request body goes through the same strict check as `POST /api/photos` and is rejected with HTTP 400 (`請求內容格式錯誤，請檢查輸入後再試一次。`) when it is not valid. Neither kind of 400 reads or writes S3 or calls any Lambda function.
+
+Response (new package, HTTP 202):
+
+```json
+{
+  "package_id": "uuid-string",
+  "status": "processing"
+}
+```
+
+Response (cache hit, HTTP 200):
+
+```json
+{
+  "package_id": "uuid-string",
+  "status": "completed",
+  "download_url": "https://s3...presigned-url",
+  "file_count": 10,
+  "file_size": 52428800
+}
+```
+
+#### Query Package Status: `GET /api/packages/{package_id}`
+
+No request body. A missing `package_id` returns HTTP 400 (`缺少 package_id 參數`). Response (HTTP 200): while processing, only `package_id` and `status`; when completed, also `download_url`, `file_count` and `file_size` (same shape as the cache-hit response above); a failed package returns HTTP 500 with `package_id`, `status` and `error`; a package that does not exist returns 404.
+
+#### Package Error Responses and Common Rules
+
+- **Error responses**: the body is `{"error": "<message>"}`. 400: `job_id` or `package_id` is missing, empty or not a string, `indices` is malformed, or the request body is not valid; 404: the job or package does not exist; 409: the job is not finished or has failed, so it cannot be packaged; 500: the AI job data is malformed and cannot be packaged, or the package failed (`GET /api/packages/{package_id}`); 503: the job service has no concurrency slot left, and the packaging service reports a retryable error with the message "打包服務忙碌中，請稍後再試。" (the packaging service is busy, try again later).
+- **`Cache-Control`**: every response of the two `GET` routes (including 400 and error responses, except the 404 for an unknown route) carries `Cache-Control: no-store`, so progress and download links are not reused by browsers or intermediate caches. `POST /api/packages` and `POST /api/photos` do not carry it.
+- **Unknown routes**: when a function receives a route that the template sets up but the code does not recognize (the route names of the two sides do not match), it returns HTTP 404 (`未知的路徑: <path>`) and prints one JSON line `{"event": "http_route_unknown", "route_key": ...}`. API Gateway only sends the routes the template sets up, so this record means the route names in the template and in the code disagree. A 404 does not reach error monitoring, so this record is the only clue; query it with CloudWatch Logs Insights in the log group of the job service or the packaging service, filtering with `event = "http_route_unknown"`.
+- **Concurrency**: while `POST /api/packages` calls the job service, it holds 2 concurrency slots (the packaging service and the job service), one fewer than the old `package` action's 3, because the photo function is not involved. When a function itself has no concurrency slot left (the call is refused by Lambda), the error is returned by API Gateway, not by this code; the actual status code has not been verified yet.
+
 ### Response Fields (photos)
 
 | Field                         | Description                                      |
@@ -231,8 +297,8 @@ The same template creates three Lambda functions in each environment. They share
 | Function | Entry point | Responsibility | Log group |
 |----------|-------------|----------------|-----------|
 | Photo function (the original function) | `app.lambda_handler` (the image's default entry point) | Every action of `POST /api/photos` and the extraction worker (it runs only `photos` and ignores a `package` worker event); forwards `package` and `package_status` to the packaging service function with a synchronous call; has no S3 permission on `packages/*` and no `IMAGE_HOSTS` | Unchanged |
-| Packaging service function `<stack name>-python-packager` (`prod-photo-resources-python-packager` in production) | `packager_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | The entry logic of packaging and the package worker; reads jobs through the job service function; not exposed directly and has no API route; has the S3 permission on `packages/*`, `IMAGE_HOSTS` and `JOB_SERVICE_FUNCTION_NAME` | `/aws/lambda/<stack name>-python-packager` |
-| Job service function `<stack name>-python-jobs` (`prod-photo-resources-python-jobs` in production) | `job_service_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | Reads jobs and settles expired jobs, answering `get` and `get_packageable` over synchronous invocations; not exposed directly, has no API route and no background worker, and cannot invoke any function; has only the S3 read and write permission on `jobs/*`, no permission on `packages/*`, and no `IMAGE_HOSTS` | `/aws/lambda/<stack name>-python-jobs` |
+| Packaging service function `<stack name>-python-packager` (`prod-photo-resources-python-packager` in production) | `packager_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | The entry logic of packaging and the package worker; reads jobs through the job service function; answers the photo function's `request_package` and `get_package` over synchronous invocations, and also API Gateway's `POST /api/packages` and `GET /api/packages/{package_id}` (the API Gateway routes are only set up when platform 1.3.0 goes live, so it is not exposed directly before that); has the S3 permission on `packages/*`, `IMAGE_HOSTS` and `JOB_SERVICE_FUNCTION_NAME` | `/aws/lambda/<stack name>-python-packager` |
+| Job service function `<stack name>-python-jobs` (`prod-photo-resources-python-jobs` in production) | `job_service_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | Reads jobs and settles expired jobs, answering `get` and `get_packageable` over synchronous invocations, and also API Gateway's `GET /api/jobs/{job_id}` (the API Gateway route is only set up when platform 1.3.0 goes live, so it is not exposed directly before that); has no background worker and cannot invoke any function; has only the S3 read and write permission on `jobs/*`, no permission on `packages/*`, and no `IMAGE_HOSTS` | `/aws/lambda/<stack name>-python-jobs` |
 
 The photo function and the packaging service function use the same settings:
 
@@ -256,7 +322,8 @@ Notes on the packaging service and the job service:
 - **`IMAGE_HOSTS`**: set only on the packaging service function (the three approved image hosts); the photo function does not have this environment variable. The image host check runs in the package worker, so only the packaging service function needs it.
 - **Records of blocked image hosts**: when the package worker finds an image URL whose host is not in the approved host list (`IMAGE_HOSTS`), it prints one JSON line `{"event": "image_host_blocked", ...}`. This record is written to the log group of the **packaging service function**, `/aws/lambda/<stack name>-python-packager`, not to the photo function's log group. When you query with CloudWatch Logs Insights, select the packaging service's log group and filter with `event = "image_host_blocked"`.
 - **Records of ignored worker events**: when a background event's type is outside the types that a function handles (for example, the photo function receiving an event whose `_worker_type` is `package`), or the type is one it handles but the module that handles it is not loaded, the function does not run the event. Instead it prints one JSON line `{"event": "worker_event_ignored", "reason": ..., "worker_type": ..., "accepted_types": [...]}`. The event's `job_id` or `package_id` is included only when it is a string. `reason` has three values: `invalid_type` means the event's `_worker_type` is not a string (the record's `worker_type` is `null`), so the function cannot tell what kind of work it is; `not_accepted` means the type is a string, but this function does not handle that type; `not_registered` means this function handles the type, but the module that handles it is not loaded (for example, an import was forgotten at the entry point). `accepted_types` lists the types this function handles (`["photos"]` for the photo function, `["package"]` for the packaging service function). This record is not affected by `DEBUG_MODE`. **Each function writes to its own log group**: the photo function's records go to the photo function's log group, and the packaging service function's records go to `/aws/lambda/<stack name>-python-packager`, so the log group tells you which function ignored the event. When you query with CloudWatch Logs Insights, select the matching log group and filter with `event = "worker_event_ignored"`.
-- **Concurrency**: the account's Lambda concurrency limit is shared by all functions. While one `package` request is being forwarded, the photo function waits for the packaging service and the packaging service waits for the job service, so the three functions hold one slot each at the same time (3 in total); the package worker also calls the job service once when it starts. When the packaging service has no slot left and the call is refused, the photo function returns HTTP 503 with "打包服務忙碌中，請稍後再試。" (the packaging service is busy, try again later). When the job service has no slot left and the call is refused, the packaging service reports a retryable `unavailable`, and the photo function returns HTTP 503 with the same message; the package worker marks the package as failed (with the same message) without downloading any image, and the user simply packages again.
+- **Records of unknown routes**: when the job service function or the packaging service function receives an API Gateway request whose `routeKey` is not in the code's route table, it returns HTTP 404 and prints one JSON line `{"event": "http_route_unknown", "route_key": ...}`. API Gateway only sends the routes the template sets up, so this record means the route names in the template and in the code do not match; a 404 does not reach error monitoring, so this record is the only clue. The record goes to the log group of the function that answered the request (`/aws/lambda/<stack name>-python-jobs` for the job service, `/aws/lambda/<stack name>-python-packager` for the packaging service); when you query with CloudWatch Logs Insights, filter with `event = "http_route_unknown"`. This record is not affected by `DEBUG_MODE`.
+- **Concurrency**: the account's Lambda concurrency limit is shared by all functions. While one `package` request is being forwarded, the photo function waits for the packaging service and the packaging service waits for the job service, so the three functions hold one slot each at the same time (3 in total); the package worker also calls the job service once when it starts. When the packaging service has no slot left and the call is refused, the photo function returns HTTP 503 with "打包服務忙碌中，請稍後再試。" (the packaging service is busy, try again later). When the job service has no slot left and the call is refused, the packaging service reports a retryable `unavailable`, and the photo function returns HTTP 503 with the same message; the package worker marks the package as failed (with the same message) without downloading any image, and the user simply packages again. The new route `POST /api/packages` goes from API Gateway straight to the packaging service without passing through the photo function, so while it calls the job service it holds only 2 slots (the packaging service and the job service).
 
 ## Notes
 
