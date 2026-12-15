@@ -55,5 +55,5 @@
 > 4.1 的執行紀錄（2026-12-15）：
 > - PR #149 合併為 `0e13bb9`。Backend CI 49432541089 與 Backend CD 49432695109 都成功；CD 只更新 `prod-photo-resources`（Build image、Deploy to production、Release 三個 job 都成功）。`backend-v2.2.1` 與 Release「Backend v2.2.1」都指向 `0e13bb9`。
 > - 以正式 API 提交一篇文章並打包全部照片：任務 `63d83ff1-…` 擷取完成（23 張），打包 `c07f8212-c4fe-42bc-8b23-5d7d6720c540` 完成，`file_count` 為 23。
-> - 以 `naver-root` 唯讀查詢：`packages/c07f8212-…/` 底下有 `c07f8212-…_logs.json`、`c07f8212-…_results.json` 與 `images.zip`；log 文件只有 `package_id` 與 `logs` 兩個欄位，`package_id` 正確，共 2 筆紀錄。`jobs/c07f8212-…/` 底下沒有任何物件；任務自己的資料夾只有任務文件與擷取 log。
+> - 以 `naver-root` 查詢（這是帳戶根金鑰，不是唯讀角色；只執行列出物件、讀取 log 文件與 Logs Insights 查詢這些不會修改資源的指令）：`packages/c07f8212-…/` 底下有 `c07f8212-…_logs.json`、`c07f8212-…_results.json` 與 `images.zip`；log 文件只有 `package_id` 與 `logs` 兩個欄位，`package_id` 正確，共 2 筆紀錄。`jobs/c07f8212-…/` 底下沒有任何物件；任務自己的資料夾只有任務文件與擷取 log。
 > - 打包服務的日誌群組 `/aws/lambda/prod-photo-resources-python-packager` 近兩小時共 15 筆紀錄（3 筆屬於這次打包），以全文比對統計 `package_log_not_saved` 為 0 筆。
