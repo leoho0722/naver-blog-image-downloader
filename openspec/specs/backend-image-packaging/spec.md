@@ -635,20 +635,45 @@ tests:
 -->
 
 ---
-### Requirement: Package worker logs keep their current location
+### Requirement: Package worker logs are stored under the package prefix
 
-After every run, whether packaging completes or fails, the package worker SHALL store its collected log as `{"job_id": <package_id>, "logs": [...]}` at `jobs/{package_id}/{package_id}_logs.json`. Apart from this log, Python SHALL write objects for the package only at `packages/{package_id}/{package_id}_results.json`, `packages/{package_id}/images.zip`, and the package's cache index.
+After every run, whether packaging completes or fails, the package worker SHALL store its collected log as `{"package_id": <package_id>, "logs": [...]}` at `packages/{package_id}/{package_id}_logs.json`. Python SHALL write objects for a package only under `packages/`: at `packages/{package_id}/{package_id}_results.json`, `packages/{package_id}/images.zip`, `packages/{package_id}/{package_id}_logs.json`, and the package's cache index. The package worker SHALL NOT write any object under `jobs/{package_id}/`.
 
-#### Scenario: Store the package log under the job prefix
+When storing the package log raises an error, the package worker SHALL print exactly one JSON line `{"event": "package_log_not_saved", "package_id": <package_id>, "error_type": <exception class name>}` regardless of `DEBUG_MODE`, SHALL return normally without raising, and SHALL leave the package state it already stored unchanged, so that Lambda does not retry the package worker event.
+
+#### Scenario: Store the package log under the package prefix
 
 - **GIVEN** a stored `processing` package
 - **WHEN** the package worker finishes with `completed` or with `failed`
-- **THEN** `jobs/{package_id}/{package_id}_logs.json` holds `{"job_id": <package_id>, "logs": [...]}`, and no other new object exists under `jobs/{package_id}/`
+- **THEN** `packages/{package_id}/{package_id}_logs.json` holds `{"package_id": <package_id>, "logs": [...]}` with at least one entry
+- **AND** no object exists under `jobs/{package_id}/`
+
+##### Example: completed and failed runs
+
+| Package worker outcome | Log location | Log document fields | Objects under `jobs/{package_id}/` |
+| ---------------------- | ------------ | ------------------- | ---------------------------------- |
+| `completed` with 1 image | `packages/{package_id}/{package_id}_logs.json` | `package_id`, `logs` | none |
+| `failed` with `所有圖片下載失敗` because every image download fails | `packages/{package_id}/{package_id}_logs.json` | `package_id`, `logs` | none |
+
+#### Scenario: Finish the package worker when the log cannot be stored
+
+- **GIVEN** a stored `processing` package for a completed job with at least one image, and S3 raises an error when the package log is written
+- **WHEN** the package worker runs
+- **THEN** the package is `completed` with its ZIP stored, the worker returns without raising, and standard output holds exactly one line whose JSON has `event` equal to `package_log_not_saved`, the `package_id`, and `error_type`
+- **AND** the `package_log_not_saved` line carries no field other than `event`, `package_id`, and `error_type`
 
 
 <!-- @trace
-source: 01-cover-python-backend-flows
-updated: 2026-12-09
+source: move-package-logs-to-packages
+updated: 2026-12-15
+code:
+  - apps/backend/CLAUDE.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/packager/repository.py
+  - apps/backend/src/packager/worker.py
+  - apps/backend/src/storage/keys.py
+  - apps/backend/uv.lock
+  - infra/photo-resources.yaml
 tests:
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
@@ -656,6 +681,31 @@ tests:
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_routes.py
+-->
+
+
+<!-- @trace
+source: move-package-logs-to-packages
+updated: 2026-12-15
+code:
+  - apps/backend/CLAUDE.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/packager/repository.py
+  - apps/backend/src/packager/worker.py
+  - apps/backend/src/storage/keys.py
+  - apps/backend/uv.lock
+  - infra/photo-resources.yaml
+tests:
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_routes.py
 -->
@@ -685,11 +735,12 @@ The package worker SHALL decide from the stored job. It SHALL mark the package `
 
 - **GIVEN** a stored completed regular job and no package state for `gone-package`
 - **WHEN** Lambda receives the package worker event for `gone-package`
-- **THEN** no object exists at `packages/gone-package/gone-package_results.json`, and `jobs/gone-package/gone-package_logs.json` holds the worker log
+- **THEN** no object exists at `packages/gone-package/gone-package_results.json`, `packages/gone-package/gone-package_logs.json` holds the worker log, and no object exists under `jobs/gone-package/`
+
 
 <!-- @trace
-source: unify-packaging-rules
-updated: 2026-12-11
+source: move-package-logs-to-packages
+updated: 2026-12-15
 code:
   - apps/backend-go/README.md
   - apps/backend-go/VERSION
@@ -704,9 +755,11 @@ code:
   - apps/backend/src/jobs/service.py
   - apps/backend/src/packager/fetcher.py
   - apps/backend/src/packager/filenames.py
+  - apps/backend/src/packager/repository.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/routes/photos.py
+  - apps/backend/src/storage/keys.py
   - apps/backend/uv.lock
   - infra/README.md
   - infra/ai-parser.yaml
@@ -721,6 +774,7 @@ tests:
   - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_helper_log_event.py
+  - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_packaging_flow.py
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/shared/photo_resources_test.go
@@ -942,7 +996,7 @@ tests:
 ---
 ### Requirement: The packaging service keeps collected log entries only for the current invocation
 
-The packaging service function (`packager_app.lambda_handler`) SHALL empty the collected log, the module-level list that `helper.get_logs()` returns, at the start of every invocation, before it handles the event, whatever the event is: an internal request (`request_package`, `get_package`, or a request it answers with `bad_request`) or an `_async_worker` event. When an invocation returns or raises, the collected log SHALL hold only entries recorded during that invocation. `helper.debug_print`, `helper.log_entry`, and `helper.log_event` SHALL keep adding and printing entries exactly as before. The package worker SHALL still empty the collected log when it starts, so the package log stored at `jobs/{package_id}/{package_id}_logs.json` SHALL hold only entries recorded after the worker started and no entry recorded during an earlier invocation.
+The packaging service function (`packager_app.lambda_handler`) SHALL empty the collected log, the module-level list that `helper.get_logs()` returns, at the start of every invocation, before it handles the event, whatever the event is: an internal request (`request_package`, `get_package`, or a request it answers with `bad_request`) or an `_async_worker` event. When an invocation returns or raises, the collected log SHALL hold only entries recorded during that invocation. `helper.debug_print`, `helper.log_entry`, and `helper.log_event` SHALL keep adding and printing entries exactly as before. The package worker SHALL still empty the collected log when it starts, so the package log stored at `packages/{package_id}/{package_id}_logs.json` SHALL hold only entries recorded after the worker started and no entry recorded during an earlier invocation.
 
 #### Scenario: Do not carry entries across invocations
 
@@ -962,21 +1016,28 @@ The packaging service function (`packager_app.lambda_handler`) SHALL empty the c
 
 - **GIVEN** a stored completed job A with at least one image
 - **WHEN** the packaging service handles `request_package` for job A with indices `[0]`, creating package P, then the ignored event `{"_async_worker": true, "_worker_type": "photos", "job_id": "other-job"}`, and then runs the package worker for P
-- **THEN** `jobs/{P}/{P}_logs.json` holds `{"job_id": <P>, "logs": [...]}` with at least one entry
+- **THEN** `packages/{P}/{P}_logs.json` holds `{"package_id": <P>, "logs": [...]}` with at least one entry
 - **AND** no entry in that log mentions `other-job`, and none has `event` equal to `worker_event_ignored`
 
+
 <!-- @trace
-source: clear-debug-logs-per-invocation
-updated: 2026-12-11
+source: move-package-logs-to-packages
+updated: 2026-12-15
 code:
   - apps/backend/CLAUDE.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/helper.py
+  - apps/backend/src/packager/repository.py
+  - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
+  - apps/backend/src/storage/keys.py
   - apps/backend/uv.lock
+  - infra/photo-resources.yaml
 tests:
+  - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_packaging_flow.py
 -->
 
 ---
