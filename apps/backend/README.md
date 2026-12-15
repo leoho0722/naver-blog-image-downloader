@@ -2,7 +2,7 @@
 
 [繁體中文](docs/README_zh-TW.md) | [English](docs/README_en-US.md)
 
-部署於 AWS Lambda（容器映像模式）的工具 API，透過模組化路由架構提供 `/api/photos` 端點（Naver Blog 圖片擷取 + 圖片打包下載，採非同步 Polling），以及三條資源路由 `GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}`（對應 `/api/photos` 的 `status`、`package`、`package_status`，API Gateway 的路由要等平台 1.3.0 上線才設定，見下方「API 使用方式」與「部署」）。
+部署於 AWS Lambda（容器映像模式）的工具 API，透過模組化路由架構提供 `/api/photos` 端點（Naver Blog 圖片擷取 + 圖片打包下載，採非同步 Polling），以及三條資源路由 `GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}`（對應 `/api/photos` 的 `status`、`package`、`package_status`，平台 1.3.0 起由 API Gateway 對外提供，見下方「API 使用方式」與「部署」）。
 
 > 產品定位、系統架構、非同步 Polling 設計脈絡請參閱 monorepo root [README.md](../../README.md)。
 > 共用規範（正體中文註解、Conventional Commits、版號管理）請參閱 monorepo root [CLAUDE.md](../../CLAUDE.md)。
@@ -109,7 +109,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 > 任務服務函式分兩個 PR 依序上線：第一個 PR 新增任務服務函式，並讓打包服務改成經它讀任務（已完成，後端 2.2.2，2026-12-15 正式部署；打包服務角色當時仍保留 `jobs/*` 的讀寫權限）；第二個 PR 在第一個 PR 正式部署並確認後才合併，收回打包服務角色的 `jobs/*` 權限（已完成，後端 2.2.3，2026-12-15 正式部署）。現在打包服務只經任務服務讀任務，角色沒有任何 `jobs/*` 權限。步驟、預覽變更清單與回復順序見 [`infra/README.md`](../../infra/README.md) 的「任務服務拆分的部署順序（兩個 PR）」。
 
-> 三條資源路由（`GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}`）也分兩個 PR 依序上線，**順序是先後端、後平台，不能顛倒**：第一個 PR 是後端 2.3.0，三支函式都換成新映像，新程式能回應新路由，但 API Gateway 還沒設定這些路由；確認 Backend CD 部署成功後，才合併第二個 PR（平台 1.3.0），在 API Gateway 加上三條路由與呼叫權限，CORS 允許方法加上 `GET`。順序反過來時，新路由會打到舊程式：舊的任務服務與打包服務會把 HTTP 事件當成無法辨識的內部請求，回不含 `statusCode` 的 `bad_request` 物件，API Gateway 會把它當成 HTTP 200 的內容送出（不是 404）。平台 1.3.0 上線後，`prod-photo-resources` 的映像最早只能回復到 `backend-v2.3.0`；要退得更早，須先回復平台。
+> 三條資源路由（`GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}`）也分兩個 PR 依序上線（2026-12-16 都已上線：`backend-v2.3.0`、`platform-v1.3.0`），**順序是先後端、後平台，不能顛倒**：第一個 PR 是後端 2.3.0，三支函式都換成新映像，新程式能回應新路由，但 API Gateway 還沒設定這些路由；確認 Backend CD 部署成功後，才合併第二個 PR（平台 1.3.0），在 API Gateway 加上三條路由與呼叫權限，CORS 允許方法加上 `GET`。順序反過來時，新路由會打到舊程式：舊的任務服務與打包服務會把 HTTP 事件當成無法辨識的內部請求，回不含 `statusCode` 的 `bad_request` 物件，API Gateway 會把它當成 HTTP 200 的內容送出（不是 404）。平台 1.3.0 上線後，`prod-photo-resources` 的映像最早只能回復到 `backend-v2.3.0`；要退得更早，須先回復平台。
 
 ## API 使用方式
 
@@ -278,7 +278,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 這三條路由是 `POST /api/photos` 的 `status`、`package`、`package_status` 三個 action 的對應新路由：狀態碼與回應內容和舊 action 相同，只是每個動作各有自己的路徑與 HTTP 方法，由負責那項工作的函式直接回應，不再經過照片函式。
 
-> 後端 2.3.0 的程式已經能回應這三條路由，但 API Gateway 的路由要等平台 1.3.0（第二個 PR）才設定，上線前正式環境打不到；`POST /api/photos` 與它的舊 action 照常可用。Web 改用新路由是 #68，舊 action 下架是 #69。
+> 這三條路由隨後端 2.3.0 與平台 1.3.0 於 2026-12-16 上線；`POST /api/photos` 與它的舊 action 照常可用。Web 改用新路由是 #68，舊 action 下架是 #69。
 
 | 路由 | 回應的函式 | 對應的舊 action |
 |------|------------|-----------------|
@@ -353,8 +353,8 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 | 函式 | 入口 | 負責 | 日誌群組 |
 |------|------|------|----------|
 | 照片函式（原函式） | `app.lambda_handler`（映像預設的入口） | `POST /api/photos` 的所有 action、擷取 worker（只執行 `photos`，收到 `package` 的 worker 事件會忽略）；`package` 與 `package_status` 以同步呼叫轉給打包服務函式；沒有 `packages/*` 的 S3 權限，也沒有 `IMAGE_HOSTS` | 照舊 |
-| 打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`） | `packager_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 打包的入口邏輯與打包 worker；經任務服務函式讀任務；以同步呼叫回應照片函式的 `request_package` 與 `get_package`，也回應 API Gateway 的 `POST /api/packages` 與 `GET /api/packages/{package_id}`（API Gateway 的路由要等平台 1.3.0 上線才設定，之前不直接對外）；有 `packages/*` 的 S3 權限、`IMAGE_HOSTS` 與 `JOB_SERVICE_FUNCTION_NAME` | `/aws/lambda/<stack 名稱>-python-packager` |
-| 任務服務函式 `<stack 名稱>-python-jobs`（正式是 `prod-photo-resources-python-jobs`） | `job_service_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 讀取任務並收斂逾期任務，以同步呼叫回應 `get` 與 `get_packageable`，也回應 API Gateway 的 `GET /api/jobs/{job_id}`（API Gateway 的路由要等平台 1.3.0 上線才設定，之前不直接對外）；沒有背景 worker，不能呼叫任何函式；只有 `jobs/*` 的 S3 讀寫權限，沒有 `packages/*` 的權限，也沒有 `IMAGE_HOSTS` | `/aws/lambda/<stack 名稱>-python-jobs` |
+| 打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`） | `packager_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 打包的入口邏輯與打包 worker；經任務服務函式讀任務；以同步呼叫回應照片函式的 `request_package` 與 `get_package`，也回應 API Gateway 的 `POST /api/packages` 與 `GET /api/packages/{package_id}`（平台 1.3.0 起）；有 `packages/*` 的 S3 權限、`IMAGE_HOSTS` 與 `JOB_SERVICE_FUNCTION_NAME` | `/aws/lambda/<stack 名稱>-python-packager` |
+| 任務服務函式 `<stack 名稱>-python-jobs`（正式是 `prod-photo-resources-python-jobs`） | `job_service_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 讀取任務並收斂逾期任務，以同步呼叫回應 `get` 與 `get_packageable`，也回應 API Gateway 的 `GET /api/jobs/{job_id}`（平台 1.3.0 起）；沒有背景 worker，不能呼叫任何函式；只有 `jobs/*` 的 S3 讀寫權限，沒有 `packages/*` 的權限，也沒有 `IMAGE_HOSTS` | `/aws/lambda/<stack 名稱>-python-jobs` |
 
 照片函式與打包服務函式的設定相同：
 

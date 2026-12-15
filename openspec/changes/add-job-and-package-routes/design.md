@@ -70,8 +70,8 @@
 
 ### 新舊路由共用同一份回應對照
 
-- `routes.job_responses.job_status_response(job_id: str) -> dict`：內容就是現在 `_handle_status` 在檢查完 `job_id` 之後的部分（呼叫 `jobs.service.get`，把 `JobNotFoundError`、`JobConflictError`、`MalformedJobError` 對應成 404、503、500，其餘回 `{job_id, status, result?}`，`failed` 回 500、其他 200）。`_handle_status` 保留原本的 `if not job_id` 檢查，之後改呼叫這個函式。
-- `routes.package_responses`：搬出 `_PACKAGE_ERROR_STATUS_CODES`（改名為公開的 `PACKAGE_ERROR_STATUS_CODES`）、三組欄位清單，以及把內部 API 結果轉成 HTTP 回應的兩個函式 `request_package_response(result: dict) -> dict`、`package_status_response(result: dict) -> dict`。結果帶 `bad_request`、不認得的代號或形狀不對時，照舊拋出 `workers.ServiceInvocationError`。這個模組只匯入 `response_builder`、`data_models`、`workers` 與 `helper`，不匯入 `packager.api` 或 `packager.service`（照片函式的匯入鏈不能有 `packager.service`）。
+- `routes.job_responses.job_status_response(job_id: str, *, extra_headers=None) -> dict`：內容就是現在 `_handle_status` 在檢查完 `job_id` 之後的部分（呼叫 `jobs.service.get`，把 `JobNotFoundError`、`JobConflictError`、`MalformedJobError` 對應成 404、503、500，其餘回 `{job_id, status, result?}`，`failed` 回 500、其他 200）。`_handle_status` 保留原本的 `if not job_id` 檢查，之後改呼叫這個函式。
+- `routes.package_responses`：搬出 `_PACKAGE_ERROR_STATUS_CODES`（改名為公開的 `PACKAGE_ERROR_STATUS_CODES`）、三組欄位清單，以及把內部 API 結果轉成 HTTP 回應的兩個函式 `request_package_response(result: dict) -> dict`、`package_status_response(result: dict, *, extra_headers=None) -> dict`。結果帶 `bad_request`、不認得的代號或形狀不對時，照舊拋出 `workers.ServiceInvocationError`。這個模組只匯入 `response_builder`、`data_models`、`workers` 與 `helper`，不匯入 `packager.api` 或 `packager.service`（照片函式的匯入鏈不能有 `packager.service`）。
 - `routes.packages` 在打包服務的行程裡直接呼叫 `packager.api.handle_request(<內部請求>, context)`，內部請求和 `packager.client` 送出的完全相同：`{"op": PackagerOperation.REQUEST_PACKAGE, "job_id": <job_id>, "indices": <請求內容的 indices，沒有時是 None>}` 與 `{"op": PackagerOperation.GET_PACKAGE, "package_id": <package_id>}`，再把結果交給上面兩個函式。
 - 理由：`split-packaging-service` 的決策「打包服務的內部 API：request_package 與 get_package」寫明錯誤訊息由打包服務決定、入口只負責把代號對應成狀態碼，#67 讓 API Gateway 直接接到打包服務時同一份訊息可以沿用。經內部 API 處理，驗證順序、錯誤代號與 `unavailable`（任務服務被節流）都和照片函式看到的一樣，兩條路徑的回應不會分岔。
 - 替代方案：`routes.packages` 直接呼叫 `packager.service`。不採用：要重寫一次內部 API 的驗證與例外對應。
@@ -150,12 +150,13 @@
 **介面**
 
 - `router.is_http_api_event(event) -> bool`。
+- `router.path_parameter(event, name) -> str | None`：`pathParameters[name]` 是非空字串時才回傳，其餘（缺少、型別不對、空字串）回 `None`。
 - `response_builder.build_response(status_code, body, extra_headers=None) -> dict`：每次回傳新的 headers dict；`build_cors_preflight()` 也是。
 - `request_body.read_request_body(event) -> dict | None`、`request_body.MALFORMED_BODY_MESSAGE`。
 - `routes.jobs.handle_http_event(event, context) -> dict`。
 - `routes.packages.handle_http_event(event, context) -> dict`（`context` 原樣交給 `packager.api.handle_request`，派送打包 worker 時要用它的 ARN）。
-- `routes.job_responses.job_status_response(job_id: str) -> dict`。
-- `routes.package_responses.PACKAGE_ERROR_STATUS_CODES`、`request_package_response(result: dict) -> dict`、`package_status_response(result: dict) -> dict`。
+- `routes.job_responses.job_status_response(job_id: str, *, extra_headers=None) -> dict`：`extra_headers` 併進這次回應的標頭，GET 路由以它帶 `Cache-Control: no-store`，舊 action 不傳。
+- `routes.package_responses.PACKAGE_ERROR_STATUS_CODES`、`request_package_response(result: dict) -> dict`、`package_status_response(result: dict, *, extra_headers=None) -> dict`（`extra_headers` 同上，失敗回應也帶）。
 - `job_service_app.lambda_handler`：清空紀錄 → HTTP 事件交給 `routes.jobs.handle_http_event` → 其他事件照舊交給 `jobs.api.handle_request`。
 - `packager_app.lambda_handler`：清空紀錄 → 帶 `_async_worker` 的事件照舊交給 `workers.dispatch` → HTTP 事件交給 `routes.packages.handle_http_event` → 其他事件照舊交給 `packager.api.handle_request`。
 

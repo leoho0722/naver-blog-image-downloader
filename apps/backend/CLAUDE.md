@@ -6,7 +6,7 @@
 
 ## 專案概述
 
-Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模組化路由架構提供 API 端點：`POST /api/photos`（照片函式，擷取與打包的 action）與三條資源路由 `GET /api/jobs/{job_id}`（任務服務）、`POST /api/packages`、`GET /api/packages/{package_id}`（打包服務）。三條資源路由是 `POST /api/photos` 的 `status`、`package`、`package_status` 的對應新路由，後端程式（2.3.0）已能回應，API Gateway 的路由要等第二個 PR（平台 1.3.0）才設定，見「部署」。
+Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模組化路由架構提供 API 端點：`POST /api/photos`（照片函式，擷取與打包的 action）與三條資源路由 `GET /api/jobs/{job_id}`（任務服務）、`POST /api/packages`、`GET /api/packages/{package_id}`（打包服務）。三條資源路由是 `POST /api/photos` 的 `status`、`package`、`package_status` 的對應新路由，後端 2.3.0 與平台 1.3.0 已於 2026-12-16 依序上線，見「部署」。
 
 ## 程式結構
 
@@ -210,16 +210,16 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
   各步驟的測試、預覽變更清單與回復順序（要先 revert 第二個 PR，再 revert 第一個；revert 第一個 PR 後，因為刪除政策是 `RetainExceptOnCreate`，任務服務的函式、角色與日誌群組會留在帳戶裡）見 `infra/README.md` 的「任務服務拆分的部署順序（兩個 PR）」。第二個 PR 收回權限之後，目前的模板不能搭配早於 `backend-v2.2.2` 的映像（舊程式會直接讀 `jobs/`，被 S3 以 `AccessDenied` 擋下，所有打包都會失敗），回復的下限見同一份文件的「回復的下限」。
 - 後端程式、photo-resources 模板（`infra/photo-resources.yaml`）或它的正式參數檔（`infra/params/prod-photo-resources.json`）有變動，都要 bump `pyproject.toml` 的 `project.version`，否則 Backend CD 只會略過並以 notice 列出尚未部署的變更，不會部署。API Gateway 的模板（`infra/platform/api-gateway.yaml`）或它的正式參數檔（`infra/params/prod-api-gateway.json`）有變動，要 bump `infra/platform/VERSION`，由 Platform CD 部署，不必 bump 後端版號。兩條 CD 只套用正式參數檔：只改測試參數檔（`infra/params/test-*.json`）時，合併到 `main` 後以 Deploy Test 套用到測試環境（Deploy Test 的模板與參數檔一律取自 `main`），不必 bump 正式版號。改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），它會一併更新 `uv.lock` 裡記錄的專案版號；手動改了 `pyproject.toml` 的版號就要接著執行 `uv lock`，否則 CI 的 `uv sync --locked` 會失敗（`tests/test_build_config_versions.py` 也會檢查兩邊的版號是否相同）。
-- **三條資源路由與兩個 PR 的部署順序**（change `add-job-and-package-routes`）：`GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}` 分成兩個 PR 依序上線：
+- **三條資源路由與兩個 PR 的部署順序**（change `add-job-and-package-routes`）：`GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}` 分成兩個 PR 依序上線（2026-12-16 都已上線：`backend-v2.3.0`、`platform-v1.3.0`）：
   1. 第一個（後端 2.3.0）：三支函式都換成新映像，新程式能回應三條新路由（任務服務回 `GET /api/jobs/{job_id}`，打包服務回另外兩條），但 API Gateway 還沒設定這些路由，所以收不到這類請求；`POST /api/photos` 與它的舊 action 不變。
   2. 第二個（平台 1.3.0）：`infra/platform/api-gateway.yaml` 加上三條路由、整合與呼叫權限（經 `<環境>-JobServiceFunctionArn`、`<環境>-PackagerFunctionArn` 接到任務服務與打包服務），兩個環境的 CORS 允許方法加上 `GET`。
 
-  順序是先後端、後平台，不能顛倒：要等 Backend CD 部署成功、三支函式都換成新映像，才合併平台 PR。順序反過來時，新路由會打到舊程式：舊的任務服務與打包服務把 HTTP 事件當成無法辨識的內部請求，回不含 `statusCode` 的 `bad_request` 物件，API Gateway 會把它當成 HTTP 200 的內容送出（不是 404）。平台 1.3.0 上線後，`prod-photo-resources` 的映像最早只能回復到 `backend-v2.3.0`；要退得更早，須先回復平台。回復的下限與部署順序的細節，由第二個 PR 更新到 `infra/README.md` 的「回復的下限」與「三條發版線的部署順序」。
+  順序是先後端、後平台，不能顛倒：要等 Backend CD 部署成功、三支函式都換成新映像，才合併平台 PR。順序反過來時，新路由會打到舊程式：舊的任務服務與打包服務把 HTTP 事件當成無法辨識的內部請求，回不含 `statusCode` 的 `bad_request` 物件，API Gateway 會把它當成 HTTP 200 的內容送出（不是 404）。平台 1.3.0 上線後，`prod-photo-resources` 的映像最早只能回復到 `backend-v2.3.0`；要退得更早，須先回復平台。回復的下限與部署順序的細節見 `infra/README.md` 的「回復的下限」與「三條發版線的部署順序」。
 - 新增或調整路由時，Lambda 的路由在 `src/routes/`（寫法見「新增路由方式」），API Gateway 的路由與呼叫權限在 `infra/platform/api-gateway.yaml`，兩個檔案都要改，兩個版號也都要 bump（後端 `pyproject.toml` 與 `infra/platform/VERSION`）。要照順序分成兩個 PR：先合併並發布後端（handler 上線），確認 Backend CD 部署成功後，再以另一個 PR bump 平台版號加路由（規則見 `infra/README.md` 的「三條發版線的部署順序」；同一個 PR 同時 bump 兩個版號時，兩條 CD 同時執行、不保證順序）。
 
 ### 測試
 
-- `tests/api.http` — REST Client API 測試檔（變數從 `.env` 讀取），有 `POST /api/photos` 各 action 的範例，以及三條資源路由的範例（`GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}`，平台 1.3.0 上線後才打得到）
+- `tests/api.http` — REST Client API 測試檔（變數從 `.env` 讀取），有 `POST /api/photos` 各 action 的範例，以及三條資源路由的範例（`GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}`，平台 1.3.0 起可用）
 - `tests/flow_fakes.py` — 流程測試的替身（記憶體 S3、Lambda、擷取與圖片下載），不匯入後端任何模組。`api_request(body, *, path, method, stage, route_key, path_parameters)` 組出 API Gateway v2 格式的請求事件：`route_key` 沒給時是 `"<method> <path>"`，服務路由的測試要給 `"GET /api/jobs/{job_id}"` 這種帶 `{}` 的路由鍵，`path_parameters`（例如 `{"job_id": "j1"}`）有給才放進事件，`body` 傳 `None` 時事件的 `body` 也是 `None`（模擬沒有請求內容的 GET）。`lambda_context` 提供 `get_remaining_time_in_millis()`（預設 120 秒，可用 `remaining_time_ms` 指定）；`FakeExtraction.before_call` 是擷取開始時呼叫的掛勾。Lambda 替身 `FakeLambda` 支援兩種呼叫：
   - 非同步呼叫（`Event`）只記進 `invocations`（也就是 worker 派送），不會執行任何東西
   - 同步呼叫（`RequestResponse`）依 `FunctionName` 執行 `register` 登記的處理函式，並記進另一份 `sync_invocations`，所以既有測試對 `invocations` 的斷言仍然只代表「派送了幾個 worker」。照正式環境跨過 Lambda 邊界的樣子模擬：事件與回傳值都經過 JSON 序列化再解析（處理函式回傳 dataclass 這類不能轉成 JSON 的值，測試會失敗）；處理函式拋出例外時不讓例外穿出 `invoke()`，改回 `FunctionError: "Unhandled"`；`throttle_next_call()` 安排下一次呼叫被節流（拋出替身自己的 `exceptions.TooManyRequestsException`），`respond_to_next_call_with(content)` 安排下一次呼叫回傳指定內容（例如不是 JSON 物件）；兩者都有可省略的 `function_name` 參數，帶了就只影響下一次呼叫那個函式的同步呼叫，其他函式的呼叫照常執行、也不會用掉這個安排。同步呼叫巢狀發生時（照片函式 → 打包服務 → 任務服務），測試才能只讓任務服務那一段被節流；斷言同步呼叫次數時要依函式名稱篩選，因為 `sync_invocations` 同時有「照片函式 → 打包服務」與「打包服務 → 任務服務」兩段
@@ -283,7 +283,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 | `/api/packages` | POST | 打包服務 | 建立打包，對應 `package`；請求內容 `{"job_id": ..., "indices": [...]}`，`indices` 可省略 | 非同步 + Polling |
 | `/api/packages/{package_id}` | GET | 打包服務 | 查詢打包進度，對應 `package_status`；回應帶 `Cache-Control: no-store` | Polling |
 
-後三條路由的 API Gateway 設定要等第二個 PR（平台 1.3.0）才上線，上線前正式環境收不到這些請求；舊的 action 照常可用，Web 改用新路由是 #68，舊 action 下架是 #69。
+後三條路由的 API Gateway 設定隨平台 1.3.0 於 2026-12-16 上線；舊的 action 照常可用，Web 改用新路由是 #68，舊 action 下架是 #69。
 
 ### 新增路由方式
 
@@ -311,13 +311,13 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
    - 替換 `?type=` 參數為 `w3840` 取得最高解析度原圖
    - 去重 → 按檔名編號遞增排序
    - debug log 儲存至 S3（`jobs/{job_id}/{job_id}_logs.json`）
-3. **輪詢**（`action: "status"`）：以 `job_id` 查詢任務（`jobs.service.get`）→ 逾期的處理中任務先收斂成 `failed`（HTTP 500，`result.errors` 是「照片擷取逾時，請重新提交文章。」）→ 回傳任務狀態與結果。新路由 `GET /api/jobs/{job_id}`（任務服務函式回應，平台 1.3.0 上線後才有）經 `routes/job_responses.py` 走同一段規則，狀態碼與回應內容相同，只多一個 `Cache-Control: no-store`
+3. **輪詢**（`action: "status"`）：以 `job_id` 查詢任務（`jobs.service.get`）→ 逾期的處理中任務先收斂成 `failed`（HTTP 500，`result.errors` 是「照片擷取逾時，請重新提交文章。」）→ 回傳任務狀態與結果。新路由 `GET /api/jobs/{job_id}`（任務服務函式回應，平台 1.3.0 起）經 `routes/job_responses.py` 走同一段規則，狀態碼與回應內容相同，只多一個 `Cache-Control: no-store`
 
 ### `/api/photos` 圖片打包流程（Web 端下載用）
 
 瀏覽器因 CORS 限制無法直接從 Naver CDN `fetch()` 圖片。後端提供打包服務，將圖片下載、打包為 ZIP 後上傳 S3，回傳 pre-signed URL 供瀏覽器下載。對外目前仍是 `/api/photos` 的兩個 action，但打包的入口邏輯與打包 worker 都在打包服務函式（`<stack 名稱>-python-packager`）執行，照片函式只負責檢查識別碼、同步呼叫打包服務，並把結果轉成 HTTP 回應；打包服務讀任務時，再同步呼叫任務服務函式（`<stack 名稱>-python-jobs`），不直接碰 `jobs/`。一次 `package` 請求在呼叫任務服務的期間，同時佔 3 個 Lambda 並行名額（照片函式、打包服務、任務服務）。
 
-新路由 `POST /api/packages` 與 `GET /api/packages/{package_id}`（平台 1.3.0 上線後才有）由 API Gateway 直接接到打包服務函式，不經照片函式：`routes/packages.py` 在打包服務自己的行程直接呼叫 `packager.api.handle_request`，所以下面的提交、背景執行、輪詢三步與舊 action 一模一樣（狀態碼、回應內容、建立或重用打包與派送 worker 的次數都相同），只是少了照片函式這一跳：`POST /api/packages` 在呼叫任務服務的期間佔 2 個並行名額（打包服務、任務服務）。照片函式那一段（檢查識別碼、`packager.client` 同步呼叫）只屬於舊 action。
+新路由 `POST /api/packages` 與 `GET /api/packages/{package_id}`（平台 1.3.0 起）由 API Gateway 直接接到打包服務函式，不經照片函式：`routes/packages.py` 在打包服務自己的行程直接呼叫 `packager.api.handle_request`，所以下面的提交、背景執行、輪詢三步與舊 action 一模一樣（狀態碼、回應內容、建立或重用打包與派送 worker 的次數都相同），只是少了照片函式這一跳：`POST /api/packages` 在呼叫任務服務的期間佔 2 個並行名額（打包服務、任務服務）。照片函式那一段（檢查識別碼、`packager.client` 同步呼叫）只屬於舊 action。
 
 1. **提交**（`action: "package"`）：
    - 照片函式：`routes/photos.py` 先檢查 `job_id`（缺少、空字串或不是字串回 400，不呼叫打包服務），再經 `packager.client.request_package` 以 `workers.invoke_sync` 同步呼叫打包服務（只試一次、不重試）
