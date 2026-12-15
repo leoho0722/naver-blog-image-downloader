@@ -243,7 +243,7 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 
 ## 本機操作身分
 
-本機有兩個 IAM user，各自限定範圍。兩者都是長期金鑰，只在需要時使用；金鑰只存在自己電腦的 AWS profile 裡，不進 repo。
+本機有兩個 IAM user，各自限定範圍。兩者都是長期金鑰，只在需要時使用；金鑰只存在自己電腦的 AWS profile 裡，不進 repo。另有一個只能讀取的確認用身分 `naver-readonly`（2026-12-15 起），經 IAM Identity Center 登入、沒有長期金鑰，部署後確認與日常查詢都用它（見下方「確認用的唯讀身分」）。
 
 `naver-prod-deployer` 的 access key 平時是停用狀態（2026-12-03 起），要操作正式環境或帳戶基礎 stack 時，再由帳戶擁有者暫時啟用。**過渡狀態：帳戶擁有者目前仍以本機具名 profile `naver-root` 的 root access key 執行 root 才能做的操作**（例如更新兩個 deployer 的政策、啟用或停用金鑰）。root 金鑰無法用 IAM 政策或權限邊界限縮，一旦外洩影響整個帳戶，所以這不是長期做法。後續變更（與「改用專案專屬標籤鍵」同一個基礎設施變更）會：
 
@@ -260,8 +260,8 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 
 | 身分 | 用途 | 範圍 | 使用規則 |
 | --- | --- | --- | --- |
-| `naver-test-deployer`（政策 `NaverTestDeployerPolicy`） | 本機部署與操作測試環境 | 操作 `test-photo-storage`、`test-photo-resources`、`test-ai-parser`、`test-api-gateway` 四個 stack（`test-photo-storage` 含建立、資源匯入與更新；另有 `ListImports`、漂移偵測、stack 事件與資源的讀取，以及測試 bucket 的 `head-bucket`）、推送測試 ECR 映像、把 `naver-cfn-exec-test` 交給 CloudFormation（`iam:PassRole`） | 部署時一律以 `--role-arn` 指定測試執行角色。**沒有 Lambda 列表、日誌讀取等權限**，這類讀取檢查改用暫時啟用的 `naver-prod-deployer` |
-| `naver-prod-deployer`（政策 `NaverProdDeployerPolicy`） | 匯入正式資源、部署帳戶基礎 stack、首次建立或重建 `prod-ai-parser`、AI 費用的緊急止血，以及其他緊急修復；也用於讀取檢查 | 操作 `prod-*` 與 `naver-account-bootstrap` stack（含開關 termination protection）、執行匯入、建立部署角色與執行角色、把 `naver-cfn-exec-prod` 交給 CloudFormation、讀取本專案涉及的服務設定與 CloudWatch 指標、修改本專案四個 ECR repository 的設定；**上線 AI 解析時新增的政策版本另外涵蓋**（原政策對 ECR、Lambda、API Gateway 與 Secrets Manager 除了 ECR 設定之外都只有讀取）：正式 Go repository 的建立、刪除與推送（含 `ecr:GetAuthorizationToken`）、`prod/` 之下 secret 的 `secretsmanager:DescribeSecret`（不能讀取內容）、`prod-ai-parser-*` 函式的 `lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`、正式 API stage 的 `apigateway:PATCH`（細節見下方）；**不能管理 OIDC provider，也不能修改帳戶內其他專案的資源** | **它能建立部署角色，權限屬於帳戶管理等級，不是受限身分**。平時停用 access key，只在上述情況暫時啟用，用完立刻停用；建議以 MFA 保護（目前政策沒有強制 MFA）；每次啟用前都要取得使用者同意 |
+| `naver-test-deployer`（政策 `NaverTestDeployerPolicy`） | 本機部署與操作測試環境 | 操作 `test-photo-storage`、`test-photo-resources`、`test-ai-parser`、`test-api-gateway` 四個 stack（`test-photo-storage` 含建立、資源匯入與更新；另有 `ListImports`、漂移偵測、stack 事件與資源的讀取，以及測試 bucket 的 `head-bucket`）、推送測試 ECR 映像、把 `naver-cfn-exec-test` 交給 CloudFormation（`iam:PassRole`） | 部署時一律以 `--role-arn` 指定測試執行角色。**沒有 Lambda 與日誌的讀取權限**：讀函式設定、查日誌這類檢查改用 `naver-readonly`（它只能讀本專案的單一函式，也不能列出全部函式） |
+| `naver-prod-deployer`（政策 `NaverProdDeployerPolicy`） | 匯入正式資源、部署帳戶基礎 stack、首次建立或重建 `prod-ai-parser`、AI 費用的緊急止血，以及其他緊急修復。讀取檢查改用 `naver-readonly`，不必為此啟用 | 操作 `prod-*` 與 `naver-account-bootstrap` stack（含開關 termination protection）、執行匯入、建立部署角色與執行角色、把 `naver-cfn-exec-prod` 交給 CloudFormation、讀取本專案涉及的服務設定與 CloudWatch 指標、修改本專案四個 ECR repository 的設定；**上線 AI 解析時新增的政策版本另外涵蓋**（原政策對 ECR、Lambda、API Gateway 與 Secrets Manager 除了 ECR 設定之外都只有讀取）：正式 Go repository 的建立、刪除與推送（含 `ecr:GetAuthorizationToken`）、`prod/` 之下 secret 的 `secretsmanager:DescribeSecret`（不能讀取內容）、`prod-ai-parser-*` 函式的 `lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`、正式 API stage 的 `apigateway:PATCH`（細節見下方）；**不能管理 OIDC provider，也不能修改帳戶內其他專案的資源** | **它能建立部署角色，權限屬於帳戶管理等級，不是受限身分**。平時停用 access key，只在上述情況暫時啟用，用完立刻停用；建議以 MFA 保護（目前政策沒有強制 MFA）；每次啟用前都要取得使用者同意 |
 
 兩個政策的內容以 IAM 裡的實際版本為準（政策由帳戶擁有者以 root 建立，不在 repo）。政策有 5 個版本的上限，更新時要先刪除不再使用的舊版本。
 
@@ -294,6 +294,54 @@ aws iam update-access-key --user-name naver-prod-deployer \
 export AWS_PROFILE=naver-prod-deployer
 aws sts get-caller-identity
 ```
+
+### 確認用的唯讀身分
+
+部署後確認（例如 change 的「合併後確認」任務）、查日誌與看設定，一律用本機 profile `naver-readonly`，不用 `naver-root`，也不為此啟用 `naver-prod-deployer`（例外見本節最後）。它是 IAM Identity Center 的權限集 `NaverReadOnlyVerifier`，只指派給帳戶擁有者在這個帳戶的 Identity Center 使用者；登入時由 Identity Center 驗證（含 MFA 設定），拿到的是會自動到期的暫時憑證（工作階段 4 小時，Identity Center 的登入還有效時 CLI 會自動換新），電腦上沒有長期金鑰。
+
+權限只有讀取，而且限定本專案的資源：
+
+| 服務 | 能做的事 | 範圍 |
+| --- | --- | --- |
+| S3 | 列出 bucket、讀 bucket 設定（生命週期、加密、公開存取封鎖等）、讀物件 | 正式與測試 bucket；物件只限 `jobs/*` 與 `packages/*` |
+| CloudWatch Logs | 讀日誌、Logs Insights 查詢 | 本專案的日誌群組（`naver-blog-image-downloader`、`prod-photo-resources-*`、`prod-ai-parser-*`，以及對應的 `test-*`） |
+| CloudWatch | 讀指標與告警 | 全部（這些動作不能限定資源） |
+| CloudFormation | 讀 stack、事件、資源、模板與漂移結果 | 本專案的九個 stack；列出 stack 與匯出值不限 |
+| Lambda | 讀函式設定、並行上限、版本、別名與資源政策 | 本專案的函式；**不能 `ListFunctions`**（它會連其他專案函式的環境變數一起回傳） |
+| IAM | 讀角色與政策、`SimulatePrincipalPolicy` | 本專案的函式角色、部署角色與執行角色；帳戶自訂的政策 |
+
+沒有任何寫入、刪除、呼叫函式或讀取 secret 內容的權限。下面兩類檢查它做不到，仍要經擁有者同意後暫時啟用 `naver-prod-deployer`：
+
+- **API Gateway 的讀取**（例如「驗證與漂移偵測」的 `get-routes`、`get-stage`，以及測試 API 的 `get-api`）：權限集沒有 API Gateway，因為測試 API 的 ID 會隨 stack 重建改變，無法只限定本專案的 API。之後要加時，以正式與測試 API 的 ID 限定範圍。
+- **漂移偵測**（`detect-stack-drift`）：它會啟動一次偵測作業，不算純讀取，權限集只有讀取偵測結果（`describe-stack-resource-drifts`）。政策內容以 Identity Center 裡的版本為準（不在 repo），建立前以 IAM 政策模擬器確認過：該允許的讀取都允許，寫入、刪除與範圍外的讀取都拒絕。
+
+本機設定（`~/.aws/config`，只有登入網址、帳號與角色名稱，沒有金鑰）：
+
+```ini
+[sso-session naver]
+sso_start_url = https://<Identity Store ID>.awsapps.com/start
+sso_region = ap-northeast-1
+sso_registration_scopes = sso:account:access
+
+[profile naver-readonly]
+sso_session = naver
+sso_account_id = <帳號>
+sso_role_name = NaverReadOnlyVerifier
+region = ap-northeast-1
+output = json
+```
+
+使用方式：
+
+```bash
+# 登入（會開瀏覽器）；登入過期時再執行一次
+aws sso login --profile naver-readonly
+
+# 之後的查詢都指定這個 profile
+aws sts get-caller-identity --profile naver-readonly
+```
+
+修改權限：帳戶擁有者以 Identity Center 的管理身分（過渡期間是 `naver-root`）執行 `aws sso-admin put-inline-policy-to-permission-set` 換掉政策，再執行 `aws sso-admin provision-permission-set` 把新政策套用到帳戶；改之前同樣先用政策模擬器確認，並把差異給使用者看。撤銷：刪除帳戶指派（`delete-account-assignment`）與權限集（`delete-permission-set`），帳戶裡的 `AWSReservedSSO_NaverReadOnlyVerifier_*` 角色會一併移除。
 
 ## CI／CD 與一致性檢查
 
@@ -381,7 +429,7 @@ workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在呼叫�
 失敗時：
 
 - CloudFormation 更新開始後失敗會自動回滾，CD 失敗且不建立 tag。
-- **更新失敗時，重試或提交修正之前，先確認 stack 狀態**：以暫時啟用的 `naver-prod-deployer` 執行 `AWS_PROFILE=naver-prod-deployer aws cloudformation describe-stacks --stack-name prod-photo-resources --region ap-northeast-1 --query 'Stacks[0].StackStatus' --output text`。失敗發生在更新開始之前（例如取得憑證或建立變更集時），stack 沒有被改動，會維持原本的穩定狀態：更新過的是 `UPDATE_COMPLETE`，建立或匯入後沒更新過的是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`；更新開始後失敗會回滾到 `UPDATE_ROLLBACK_COMPLETE`（已回到更新前的狀態）。`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗、不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS`（或其他 `_IN_PROGRESS`）要等它結束，再看一次；`UPDATE_ROLLBACK_FAILED` 代表回滾也失敗，要先以 `AWS_PROFILE=naver-prod-deployer aws cloudformation describe-stack-events --stack-name prod-photo-resources --region ap-northeast-1` 找出失敗事件（`UPDATE_FAILED` 或 `UPDATE_ROLLBACK_FAILED`）的原因並排除，再以 `AWS_PROFILE=naver-prod-deployer aws cloudformation continue-update-rollback --stack-name prod-photo-resources --region ap-northeast-1 --role-arn arn:aws:iam::<帳號 ID>:role/naver-cfn-exec-prod` 繼續回滾（`--role-arn` 要用 CD 相同的 `naver-cfn-exec-prod`，之後的操作都會沿用它；不要加 `--resources-to-skip`，跳過的資源會被標成 `UPDATE_COMPLETE`，與模板不一致）。確認狀態是上面列出可以再更新的狀態之一（處理過回滾失敗的話會是 `UPDATE_ROLLBACK_COMPLETE`）且正式 API 可用之後，才依失敗原因重跑或提交修正。
+- **更新失敗時，重試或提交修正之前，先確認 stack 狀態**：以 `naver-readonly` 執行 `AWS_PROFILE=naver-readonly aws cloudformation describe-stacks --stack-name prod-photo-resources --region ap-northeast-1 --query 'Stacks[0].StackStatus' --output text`。失敗發生在更新開始之前（例如取得憑證或建立變更集時），stack 沒有被改動，會維持原本的穩定狀態：更新過的是 `UPDATE_COMPLETE`，建立或匯入後沒更新過的是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`；更新開始後失敗會回滾到 `UPDATE_ROLLBACK_COMPLETE`（已回到更新前的狀態）。`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗、不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS`（或其他 `_IN_PROGRESS`）要等它結束，再看一次；`UPDATE_ROLLBACK_FAILED` 代表回滾也失敗，要先以 `AWS_PROFILE=naver-readonly aws cloudformation describe-stack-events --stack-name prod-photo-resources --region ap-northeast-1` 找出失敗事件（`UPDATE_FAILED` 或 `UPDATE_ROLLBACK_FAILED`）的原因並排除，再以暫時啟用的 `naver-prod-deployer` 執行 `AWS_PROFILE=naver-prod-deployer aws cloudformation continue-update-rollback --stack-name prod-photo-resources --region ap-northeast-1 --role-arn arn:aws:iam::<帳號 ID>:role/naver-cfn-exec-prod` 繼續回滾（`--role-arn` 要用 CD 相同的 `naver-cfn-exec-prod`，之後的操作都會沿用它；不要加 `--resources-to-skip`，跳過的資源會被標成 `UPDATE_COMPLETE`，與模板不一致）。確認狀態是上面列出可以再更新的狀態之一（處理過回滾失敗的話會是 `UPDATE_ROLLBACK_COMPLETE`）且正式 API 可用之後，才依失敗原因重跑或提交修正。
 - `deploy` 失敗時，確認狀態是上面列出可以再更新的狀態之一後，若距離這個 run 的 `build` 完成不到 1 天，在 GitHub 的 run 頁面選「Re-run failed jobs」即可重試：映像標籤已存在而沿用 digest。超過 1 天（映像 artifact 只保留 1 天，見 `deploy-component.yml` 的 `retention-days`），或重跑時在下載映像的步驟失敗，先確認這個候選版本仍是要部署的版本（`main` 宣告的版號沒有變），再選「Re-run all jobs」重新建置並產生 artifact；平台線（Platform CD）沒有映像，不受映像 artifact 保存期限的限制。更新成功但 `release` 失敗（正式函式已換成新映像、但沒有 tag）時，stack 已經是更新後的狀態，不需要上面的確認，在 GitHub 的 run 頁面選「Re-run failed jobs」即可補完：變更集為空，只會補上 tag 與 Release。失敗的步驟是 `Verify deployed content still matches main before release` 時先看它的錯誤訊息：說明部署內容和 `main` 目前的內容不同時不要重跑，照下面「部署內容和 `main` 不同時失敗」處理；說明無法取得 `main`、讀不到 `main` 的版號或無法比對時，排除原因後同樣選「Re-run failed jobs」，它會重新取得 `main` 再判斷，`main` 仍是這次的內容時就會建立 tag 與 Release。只重跑 release 時 `main` 已改用新版號的話，步驟會檢查之後仍宣告同一個版號的 commit 有沒有改部署內容：沒有就照常建立 tag；有的話失敗並列出檔案，代表這個版號最後部署的可能是較新的 commit，到 Actions 頁面找最後成功更新 stack 的那個 run，改重跑它的 release。這個判斷只看 git 歷史，不知道正式環境實際是哪個 commit：同一個版號有多次部署而 release 都失敗，又有還原部署內容的 commit 而它的 CD 被取消時，可能放行較舊的 commit（已知限制，追蹤在 #133）。遇到這種一連串的失敗時，先到 Actions 頁面確認這個版號最後成功更新 stack 的 run，只重跑那個 run 的 release。
 
   **步驟拒絕建立 tag 時**：不要自行補 tag。先到 Actions 頁面看這條發版線還有沒有排隊中或執行中的 CD run，以及 `main` 上還沒跑完的 CI：有的話等它們結束，較新的修正會由它們部署並建立這個版號的 tag。都結束了仍沒有這個版號的 tag 時，bump 版號再合併：新版號的 run 會部署 `main` 目前的內容並建立新版號的 tag（Platform CD 會依序更新每個 stack，讓它們回到同一個 commit 的內容），舊版號不會有 tag 與 Release，和「版號不是 `main` 目前宣告的版號時失敗」那項的結果相同。**tag 已經推上去、只是 Release 沒有建立時**（例如 `Create GitHub Release` 失敗）：重跑 release 會因為 tag 已存在而在建立 tag 時失敗，改在本機執行 `gh release create <tag> --verify-tag --title "<元件> v<版號>" --generate-notes` 補建 Release（`--verify-tag` 讓遠端沒有這個 tag 時直接失敗，避免打錯版號時從預設分支建立新的 tag；元件是 `Backend`、`Backend Go` 或 `Platform`，和自動建立的 Release 標題相同；`--generate-notes` 由 GitHub 產生內容，不是 LKAIKit 撰寫的 Release Notes），不要移動或重建 tag。以部署紀錄自動確認、自動補建 Release 的做法追蹤在 #133。
@@ -457,7 +505,7 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 - **版號已發布時略過，不是失敗**：Platform CI 的觸發路徑涵蓋平台模板資料夾、兩個 API Gateway 參數檔與兩個 photo-storage 參數檔，只改它們卻沒有 bump `infra/platform/VERSION` 的合併也會讓 Platform CD 跑起來。這時它不更新 stack，只輸出 notice，逐一註明自上一個 `platform-v*` tag 以來，`infra/platform`、`infra/params/prod-photo-storage.json` 與 `infra/params/prod-api-gateway.json` 各自有沒有變更，每個路徑一行。**看到某個路徑「有 N 個 commit 的變更」的 notice，代表那些變更還沒部署，要 bump `infra/platform/VERSION` 才會套用**；測試環境參數檔不列在 notice 裡，因為它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它。
 - **略過說明以整個 `infra/platform` 資料夾為單位（已知限制，追蹤在 #81）**：notice 分不出是哪份模板有未發布的變更，所以只為 API Gateway bump 版號，也會把 `photo-storage.yaml` 裡還沒發布的 bucket 變更一起部署出去（背景見「其他設計決策」的「照片 bucket 放在平台線」）。bump 平台版號之前，先用 `git log <最新的 platform-v* tag>..main -- infra/platform/photo-storage.yaml infra/params/prod-photo-storage.json` 確認 bucket 有沒有未發布的變更，有的話確認那是要一起發布的。
 - **只更新 `prod-photo-storage` 與 `prod-api-gateway`，而且 photo-storage 在前**：兩個函式的 stack 匯入 photo-storage 匯出的 `<環境>-PhotoBucketName`，`prod-api-gateway` 匯入 `prod-PythonFunctionArn` 與 `prod-GoFunctionArn`，匯入不到時更新失敗並回滾（見「stack 之間的介面與建立順序」）。Python 或 Go 換映像不改變函式 ARN，不需要重新部署 API Gateway。**這兩個 stack 必須已經存在**：Platform CD 不檢查 stack 是否存在，不存在時 `deploy` 會嘗試建立；`prod-photo-storage` 不存在時建立會因 bucket 名稱重複而失敗（見「重新匯入正式資源」的「photo-storage 的匯入」）。
-- **更新失敗不發版**：CloudFormation 更新開始後失敗會自動回滾，回滾完成（`UPDATE_ROLLBACK_COMPLETE`）時失敗的那個 stack 會回到更新前的狀態，Platform CD 失敗，不建立 tag 與 Release。兩個 stack 依序更新：`prod-photo-storage` 失敗時，`prod-api-gateway` 完全沒有被更新；`prod-photo-storage` 成功、`prod-api-gateway` 失敗時，bucket 的變更已經生效但沒有 tag（重跑時 photo-storage 的變更集為空）。下面的指令以 `prod-api-gateway` 為例，失敗的是 `prod-photo-storage` 時，把指令裡的 stack 名稱換成它，判讀與 `continue-update-rollback` 的做法都相同。**重試或提交修正之前，先確認 stack 狀態**：以暫時啟用的 `naver-prod-deployer` 執行 `AWS_PROFILE=naver-prod-deployer aws cloudformation describe-stacks --stack-name prod-api-gateway --region ap-northeast-1 --query 'Stacks[0].StackStatus' --output text`。失敗發生在更新開始之前（例如取得憑證或建立變更集時），stack 沒有被改動，會維持原本的穩定狀態：更新過的是 `UPDATE_COMPLETE`，建立或匯入後沒更新過的是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`；更新開始後失敗會回滾到 `UPDATE_ROLLBACK_COMPLETE`（已回到更新前的狀態）。`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗、不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS`（或其他 `_IN_PROGRESS`）要等它結束，再看一次；`UPDATE_ROLLBACK_FAILED` 代表回滾也失敗，要先以 `AWS_PROFILE=naver-prod-deployer aws cloudformation describe-stack-events --stack-name prod-api-gateway --region ap-northeast-1` 找出失敗事件（`UPDATE_FAILED` 或 `UPDATE_ROLLBACK_FAILED`）的原因並排除，再以 `AWS_PROFILE=naver-prod-deployer aws cloudformation continue-update-rollback --stack-name prod-api-gateway --region ap-northeast-1 --role-arn arn:aws:iam::<帳號 ID>:role/naver-cfn-exec-prod` 繼續回滾（`--role-arn` 要用 CD 相同的 `naver-cfn-exec-prod`，之後的操作都會沿用它；不要加 `--resources-to-skip`，跳過的資源會被標成 `UPDATE_COMPLETE`，與模板不一致）。確認狀態是上面列出可以再更新的狀態之一（處理過回滾失敗的話會是 `UPDATE_ROLLBACK_COMPLETE`）且正式 API 可用之後，才依下面的處理方式重跑或提交修正。處理方式分兩種：
+- **更新失敗不發版**：CloudFormation 更新開始後失敗會自動回滾，回滾完成（`UPDATE_ROLLBACK_COMPLETE`）時失敗的那個 stack 會回到更新前的狀態，Platform CD 失敗，不建立 tag 與 Release。兩個 stack 依序更新：`prod-photo-storage` 失敗時，`prod-api-gateway` 完全沒有被更新；`prod-photo-storage` 成功、`prod-api-gateway` 失敗時，bucket 的變更已經生效但沒有 tag（重跑時 photo-storage 的變更集為空）。下面的指令以 `prod-api-gateway` 為例，失敗的是 `prod-photo-storage` 時，把指令裡的 stack 名稱換成它，判讀與 `continue-update-rollback` 的做法都相同。**重試或提交修正之前，先確認 stack 狀態**：以 `naver-readonly` 執行 `AWS_PROFILE=naver-readonly aws cloudformation describe-stacks --stack-name prod-api-gateway --region ap-northeast-1 --query 'Stacks[0].StackStatus' --output text`。失敗發生在更新開始之前（例如取得憑證或建立變更集時），stack 沒有被改動，會維持原本的穩定狀態：更新過的是 `UPDATE_COMPLETE`，建立或匯入後沒更新過的是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`；更新開始後失敗會回滾到 `UPDATE_ROLLBACK_COMPLETE`（已回到更新前的狀態）。`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗、不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS`（或其他 `_IN_PROGRESS`）要等它結束，再看一次；`UPDATE_ROLLBACK_FAILED` 代表回滾也失敗，要先以 `AWS_PROFILE=naver-readonly aws cloudformation describe-stack-events --stack-name prod-api-gateway --region ap-northeast-1` 找出失敗事件（`UPDATE_FAILED` 或 `UPDATE_ROLLBACK_FAILED`）的原因並排除，再以暫時啟用的 `naver-prod-deployer` 執行 `AWS_PROFILE=naver-prod-deployer aws cloudformation continue-update-rollback --stack-name prod-api-gateway --region ap-northeast-1 --role-arn arn:aws:iam::<帳號 ID>:role/naver-cfn-exec-prod` 繼續回滾（`--role-arn` 要用 CD 相同的 `naver-cfn-exec-prod`，之後的操作都會沿用它；不要加 `--resources-to-skip`，跳過的資源會被標成 `UPDATE_COMPLETE`，與模板不一致）。確認狀態是上面列出可以再更新的狀態之一（處理過回滾失敗的話會是 `UPDATE_ROLLBACK_COMPLETE`）且正式 API 可用之後，才依下面的處理方式重跑或提交修正。處理方式分兩種：
   - **暫時性的失敗**（例如 AWS 或 GitHub 暫時出錯，程式與設定都沒有問題）：先確認狀態是上面列出可以再更新的狀態之一，再在原本的 run 頁面選「Re-run failed jobs」重跑。它使用原本的 commit 與 workflow 檔，不含之後的修正。
   - **需要新 commit 的修正**：合併後會不會觸發 Platform CI，要看改到的檔案。改到觸發路徑內的檔案（`infra/platform/` 底下的檔案、`infra/params/prod-api-gateway.json`、`infra/params/test-api-gateway.json`、`infra/params/prod-photo-storage.json`、`infra/params/test-photo-storage.json`、`infra/contract/platform/` 底下的檔案、`infra/contract/` 根目錄的 Go 檔與 `go.mod`、`go.sum`、`.github/workflows/platform-ci.yml`）時，合併後會觸發 Platform CI，它成功後接著觸發 Platform CD，版號沒有發布過就會再部署。只改到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`）時，合併不會觸發 Platform CI，也就不會有 Platform CD。這時要在同一個 PR bump `infra/platform/VERSION`，也就是改成一個還沒有 tag 的新版號（做法見「標準回復」），合併後由新的 Platform CI 觸發 Platform CD，部署修正後的 commit。
 - **要部署（tag 不存在）時，版號必須是 `main` 目前宣告的版號**，處理方式與 Backend CD 相同（較舊版號的 run 失敗不是問題；較新版號的 run 被取消時要重跑它）；合併 bump 平台版號的 PR 之後，確認 `main` 宣告的版號有對應的 `platform-v` tag 與 Release。
@@ -811,12 +859,12 @@ rm -rf "$WORK_DIR"
 
 ### 核對與測試
 
-`naver-test-deployer` 沒有 Lambda 讀取權限。要核對函式設定時，暫時啟用 `naver-prod-deployer`（見「本機操作身分」）：
+`naver-test-deployer` 沒有 Lambda 讀取權限。要核對函式設定時，改用 `naver-readonly`（見「確認用的唯讀身分」）：
 
 ```bash
 # Go 函式的環境變數「名稱」：應有 ANTHROPIC_SECRET_ARN、ANTHROPIC_MODEL、IMAGE_HOSTS、S3_BUCKET_NAME，
 # 而且沒有 ANTHROPIC_API_KEY（只列名稱、不列值）
-AWS_PROFILE=naver-prod-deployer aws lambda get-function-configuration \
+AWS_PROFILE=naver-readonly aws lambda get-function-configuration \
   --function-name test-ai-parser-go-photo-parser \
   --query 'keys(Environment.Variables)' --output json
 
@@ -867,7 +915,7 @@ Go 函式只在初始化時讀取一次金鑰，所以新建立的執行環境�
 
 ## 本機操作正式環境與帳戶基礎 stack
 
-正式 stack 平常只由 CD 更新：`prod-photo-storage` 與 `prod-api-gateway` 由 Platform CD，`prod-photo-resources` 由 Backend CD，`prod-ai-parser` 由 Backend Go CD。本機操作正式環境只用於：部署帳戶基礎 stack、首次建立 `prod-ai-parser`、重新匯入（含 `prod-photo-storage`）、緊急回復與緊急關閉，以及讀取檢查，一律使用暫時啟用的 `naver-prod-deployer`，並經正式執行角色。
+正式 stack 平常只由 CD 更新：`prod-photo-storage` 與 `prod-api-gateway` 由 Platform CD，`prod-photo-resources` 由 Backend CD，`prod-ai-parser` 由 Backend Go CD。本機操作正式環境只用於：部署帳戶基礎 stack、首次建立 `prod-ai-parser`、重新匯入（含 `prod-photo-storage`）、緊急回復與緊急關閉，一律使用暫時啟用的 `naver-prod-deployer`，並經正式執行角色。讀取檢查用 `naver-readonly`（見「確認用的唯讀身分」）；API Gateway 的讀取與漂移偵測例外，仍用 `naver-prod-deployer`（原因見同一節）。
 
 ### 首次建立 `prod-ai-parser`
 
@@ -1021,7 +1069,7 @@ aws lambda get-policy --function-name "$PROD_FUNCTION" --query Policy --output t
 
 **匯入的順序**依 stack 之間的依賴（見「stack 之間的介面與建立順序」）：先 `prod-photo-storage`（bucket 與它的 export），再 `prod-photo-resources`、`prod-ai-parser`（兩個函式的 stack，匯入 bucket 名稱），最後 `prod-api-gateway`（匯入兩個函式的 ARN）。bucket 屬於 photo-storage 模板（`infra/platform/photo-storage.yaml`），所以匯入 bucket 的對象是 `prod-photo-storage`（測試是 `test-photo-storage`），不是 `prod-photo-resources`；`prod-photo-resources` 只有函式、角色、政策與日誌群組。photo-storage 有幾個和其他 stack 不同的地方，見下方「photo-storage 的匯入」。
 
-1. **盤點現況**（以 `naver-prod-deployer` 唯讀）：HTTP API（路由、整合的 payload 版本與逾時與位址、CORS、stage、標籤）、Lambda（映像 digest、`ImageConfig`、記憶體、逾時、`EphemeralStorage`、`Architectures`、`LoggingConfig`、環境變數名稱、`EventInvokeConfig`、保留並行數、執行角色與資源政策）、執行角色與附加的所有政策、S3（生命週期、CORS、公開存取封鎖、加密、版本控制、bucket 政策）、日誌群組保留天數。**模板必須寫出所有與預設值不同的屬性**，否則漂移偵測看不到。
+1. **盤點現況**（以 `naver-prod-deployer` 唯讀；HTTP API 的設定 `naver-readonly` 讀不到，其他項目也可以改用 `naver-readonly`）：HTTP API（路由、整合的 payload 版本與逾時與位址、CORS、stage、標籤）、Lambda（映像 digest、`ImageConfig`、記憶體、逾時、`EphemeralStorage`、`Architectures`、`LoggingConfig`、環境變數名稱、`EventInvokeConfig`、保留並行數、執行角色與資源政策）、執行角色與附加的所有政策、S3（生命週期、CORS、公開存取封鎖、加密、版本控制、bucket 政策）、日誌群組保留天數。**模板必須寫出所有與預設值不同的屬性**，否則漂移偵測看不到。
 2. **準備匯入用的模板**：以 repo 上目前的模板為基礎，在 **repo 外**複製一份並做機械式修改：
    - 刪除 `Outputs` 區段（匯入那一次不能新增或修改 Outputs）；
    - 每個資源都要有 `DeletionPolicy`（任何值皆可，用 `Retain` 最安全）；
