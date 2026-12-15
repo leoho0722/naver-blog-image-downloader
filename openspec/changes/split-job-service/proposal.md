@@ -39,6 +39,7 @@
     - apps/backend/src/jobs/__init__.py
     - apps/backend/src/jobs/service.py
     - apps/backend/src/data_models.py
+    - apps/backend/src/workers.py
     - apps/backend/src/packager/service.py
     - apps/backend/src/packager/api.py
     - apps/backend/src/packager/worker.py
@@ -51,6 +52,7 @@
     - apps/backend/tests/test_packager_service.py
     - apps/backend/tests/test_package_forwarding.py
     - apps/backend/tests/test_packaging_flow.py
+    - apps/backend/tests/test_workers.py
     - apps/backend/pyproject.toml
     - apps/backend/uv.lock
     - apps/backend/CLAUDE.md

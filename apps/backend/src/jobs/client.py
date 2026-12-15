@@ -2,7 +2,7 @@
 
 和 packager/client.py 不同，這個模組會解讀任務服務的結果：呼叫端只想知道「拿到任務文件」或「任務規則失敗」，
 不該每個呼叫端都自己拆 {"ok": ...} 這種跨函式的格式。
-呼叫經 workers.invoke_sync 進行（同步、只試一次、不重試），結果分成幾種：
+呼叫經 workers.invoke_sync 進行（同步、只試一次、不重試，讀取逾時 15 秒，比照片函式等打包服務的 25 秒短），結果分成幾種：
 
 - 成功：回傳任務服務收斂之後保存的任務文件（dict）
 - 任務規則失敗：還原成 jobs.errors 的例外，和直接呼叫 jobs.service 時一樣
@@ -28,6 +28,11 @@ from workers import ServiceInvocationError, invoke_sync
 
 # 環境變數名稱：任務服務函式的名稱，值由 CloudFormation 模板以任務服務函式的 Ref 提供
 _FUNCTION_NAME_ENV = "JOB_SERVICE_FUNCTION_NAME"
+
+# 等待任務服務回應的秒數：任務服務的執行上限是 10 秒（模板的 Timeout），再留 5 秒給冷啟動。
+# 一定要比照片函式等打包服務的 25 秒（workers 的預設讀取逾時）短：打包服務自己也要冷啟動、做完後續工作，
+# 內層先逾時，打包服務會在建立打包之前就以函式錯誤結束，照片函式回 500 時不會留下使用者看不到的打包
+_READ_TIMEOUT_SECONDS = 15
 
 
 def _function_name() -> str:
@@ -129,7 +134,11 @@ def get_packageable(job_id: str) -> dict:
         workers.ServiceThrottledError: 任務服務被節流，這次呼叫沒有執行
         workers.ServiceInvocationError: 任務服務執行失敗、回傳的內容不是 JSON 物件、結果的形狀不對，或錯誤代號不認得
     """
-    result = invoke_sync(_function_name(), {"op": JobServiceOp.GET_PACKAGEABLE, "job_id": job_id})
+    result = invoke_sync(
+        _function_name(),
+        {"op": JobServiceOp.GET_PACKAGEABLE, "job_id": job_id},
+        read_timeout_seconds=_READ_TIMEOUT_SECONDS,
+    )
 
     # ok 只認布林：用 is 比對，字串 "true"、數字 1 與 0、null、欄位缺少都不算
     ok = result.get("ok")

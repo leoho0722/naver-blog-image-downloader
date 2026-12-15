@@ -323,6 +323,15 @@ class InvokeSyncTests(unittest.TestCase):
         self.assertEqual(config.connect_timeout, 5)
         self.assertEqual(config.read_timeout, 25)
 
+    def test_client_uses_the_given_read_timeout(self):
+        """呼叫端指定讀取逾時時，client 的讀取逾時改用它；連線逾時與不重試的設定不變"""
+        workers.invoke_sync(FUNCTION_NAME, PAYLOAD, read_timeout_seconds=15)
+
+        config = self.boto3_client.call_args.kwargs["config"]
+        self.assertEqual(config.read_timeout, 15)
+        self.assertEqual(config.connect_timeout, 5)
+        self.assertEqual(config.retries, {"total_max_attempts": 1})
+
     def test_builds_a_new_client_for_every_call(self):
         """每次呼叫才建立 Lambda client（不在模組載入時建立），測試替身才接得上"""
 

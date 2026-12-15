@@ -67,7 +67,7 @@
 
 ### 打包服務經 jobs/client.py 同步呼叫任務服務
 
-`jobs/client.py` 的 `get_packageable(job_id)` 讀環境變數 `JOB_SERVICE_FUNCTION_NAME`（模板以任務服務函式的 `Ref` 提供，每次呼叫才讀；沒設定或是空字串時拋出 `RuntimeError`，不呼叫 Lambda），經 `workers.invoke_sync` 同步呼叫一次、不重試。只匯入 `workers`、`jobs.errors`、`data_models` 與標準函式庫：操作名稱與錯誤代號是 `data_models` 的 `JobServiceOp`、`JobServiceErrorCode`（`StrEnum`，比照 `PhotoAction`），任務服務的 `jobs/api.py` 與客戶端共用同一份，兩邊的代號不會各寫一份字串；`data_models` 只匯入標準函式庫，客戶端匯入它不會載入任務儲存。`packager.service.request_package` 與 `packager.worker.handle_package_worker` 改呼叫它。
+`jobs/client.py` 的 `get_packageable(job_id)` 讀環境變數 `JOB_SERVICE_FUNCTION_NAME`（模板以任務服務函式的 `Ref` 提供，每次呼叫才讀；沒設定或是空字串時拋出 `RuntimeError`，不呼叫 Lambda），經 `workers.invoke_sync` 同步呼叫一次、不重試，讀取逾時 15 秒（`invoke_sync` 新增只能用關鍵字傳入的 `read_timeout_seconds`，預設仍是 25 秒）：任務服務的執行上限 10 秒再留 5 秒給冷啟動，而且比照片函式等打包服務的 25 秒短。兩層的讀取逾時一樣長時，打包服務與任務服務都冷啟動、任務服務又跑到上限，照片函式會先放棄等待並回 500，打包服務卻繼續建立打包、派送 worker；內層較短，打包服務會在建立打包之前就以函式錯誤結束。只匯入 `workers`、`jobs.errors`、`data_models` 與標準函式庫：操作名稱與錯誤代號是 `data_models` 的 `JobServiceOp`、`JobServiceErrorCode`（`StrEnum`，比照 `PhotoAction`），任務服務的 `jobs/api.py` 與客戶端共用同一份，兩邊的代號不會各寫一份字串；`data_models` 只匯入標準函式庫，客戶端匯入它不會載入任務儲存。`packager.service.request_package` 與 `packager.worker.handle_package_worker` 改呼叫它。
 
 - 結果的形狀不對時不猜測：`ok` 不是布林、成功卻沒有 `job` 物件、失敗卻沒有 `error` 物件或 `code`／`message` 不是字串、`not_ready` 的 `status` 不是字串或 `null`、`is_ai` 不是布林，或代號不是 `not_found`、`not_ready`、`malformed`，都拋出 `workers.ServiceInvocationError`。
 - 理由：沿用 `split-packaging-service` 的決策「原函式以同步呼叫轉給打包服務」：只試一次，因為呼叫端無法分辨失敗前有沒有執行；`get_packageable` 的逾期收斂是條件寫入，重試本身安全，但同步呼叫鏈在 API Gateway 的 30 秒內，重試只會拉長使用者等待。

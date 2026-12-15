@@ -176,18 +176,21 @@ def invoke_async(context, worker_type: str, payload: dict) -> None:
     )
 
 
-def invoke_sync(function_name: str, payload: dict) -> dict:
+def invoke_sync(function_name: str, payload: dict, *, read_timeout_seconds: int = _SYNC_READ_TIMEOUT_SECONDS) -> dict:
     """以同步方式呼叫另一支 Lambda 函式，等它回傳 JSON 物件
 
     只呼叫一次，不重試：被呼叫的操作可能不能重複執行（例如每次都會建立新的打包文件）。
     所以 Lambda client 以明確的設定建立：
     - 總嘗試次數 1：關閉 SDK 自己對節流、5xx 與連線錯誤的重試
-    - 連線逾時與讀取逾時用上面的常數，不採 SDK 預設的 60 秒讀取逾時
+    - 連線逾時用上面的常數；讀取逾時預設用上面的常數，不採 SDK 預設的 60 秒讀取逾時
     每次呼叫都重新建立 Lambda client，不在模組載入時建立（與 invoke_async 相同）。
 
     Args:
         function_name (str): 要呼叫的函式名稱或 ARN
         payload (dict): 交給被呼叫函式的事件內容，會序列化成 JSON
+        read_timeout_seconds (int): 等待被呼叫函式回應的秒數，只能用關鍵字傳入；預設 25 秒。
+            被呼叫端自己又會同步呼叫別的函式時（打包服務呼叫任務服務），內層要傳比外層短的值，
+            內層才會在外層放棄等待之前先結束
 
     Returns:
         被呼叫函式回傳的 JSON 物件（dict）
@@ -201,7 +204,7 @@ def invoke_sync(function_name: str, payload: dict) -> dict:
         config=Config(
             retries={"total_max_attempts": 1},
             connect_timeout=_SYNC_CONNECT_TIMEOUT_SECONDS,
-            read_timeout=_SYNC_READ_TIMEOUT_SECONDS,
+            read_timeout=read_timeout_seconds,
         ),
     )
     try:

@@ -1014,6 +1014,22 @@ class JobServiceClientTest(JobServiceTestCase):
                 self.assertEqual(backend.aws.requested_services, [])
                 self.assertEqual(backend.s3.calls, [])
 
+    def test_wait_for_the_job_service_shorter_than_the_photo_function_waits_for_the_packaging_service(self):
+        """客戶端等任務服務 15 秒，比照片函式等打包服務的 25 秒（invoke_sync 的預設讀取逾時）短
+
+        內層先逾時，打包服務才會在建立打包之前就以函式錯誤結束，不會在照片函式回 500 之後還建立打包。
+        """
+        backend = install_backend_fakes(self)
+        backend.s3.seed_json(job_key(JOB_ID), COMPLETED_REGULAR_JOB)
+
+        with mock.patch.object(job_client, "invoke_sync", wraps=workers.invoke_sync) as invoke_sync:
+            job_client.get_packageable(JOB_ID)
+
+        invoke_sync.assert_called_once()
+        read_timeout = invoke_sync.call_args.kwargs["read_timeout_seconds"]
+        self.assertEqual(read_timeout, 15)
+        self.assertLess(read_timeout, workers.invoke_sync.__kwdefaults__["read_timeout_seconds"])
+
     def test_read_the_function_name_on_every_call(self):
         """函式名稱每次呼叫才讀：換掉環境變數後，下一次呼叫就送到新的函式；還原之後又回到原本的任務服務"""
         other_function_name = "other-job-service"
