@@ -825,7 +825,7 @@ tests:
 ---
 ### Requirement: The AI route answers cross-origin requests in production
 
-The production API SHALL answer cross-origin preflight requests through its API Gateway CORS configuration, allowing only the GitHub Pages origin `https://leoho0722.github.io`, the methods `OPTIONS` and `POST`, and the request headers `content-type` and `idempotency-key`, without invoking the Go function or the Python function. The CORS configuration covers the whole production API, so the Python route `POST /api/photos` SHALL allow the same origin, methods, and request headers as the AI route `POST /api/photos/agent`. The production API SHALL NOT allow the wildcard origin `*`, and a preflight request from any origin other than `https://leoho0722.github.io` SHALL NOT receive an `access-control-allow-origin` header. A request that a browser sends without a preflight from any other origin SHALL NOT receive an `access-control-allow-origin` header either, even though the Python function returns its own CORS headers.
+The production API SHALL answer cross-origin preflight requests through its API Gateway CORS configuration, allowing only the GitHub Pages origin `https://leoho0722.github.io`, the methods `GET`, `OPTIONS`, and `POST`, and the request headers `content-type` and `idempotency-key`, without invoking the Go function or the Python function. The CORS configuration covers the whole production API, so the Python route `POST /api/photos`, the job status route `GET /api/jobs/{job_id}`, and the package routes `POST /api/packages` and `GET /api/packages/{package_id}` SHALL allow the same origin, methods, and request headers as the AI route `POST /api/photos/agent`. The production API SHALL NOT allow the wildcard origin `*`, and a preflight request from any origin other than `https://leoho0722.github.io` SHALL NOT receive an `access-control-allow-origin` header. A request that a browser sends without a preflight from any other origin SHALL NOT receive an `access-control-allow-origin` header either, even though the Python function returns its own CORS headers.
 
 #### Scenario: Answer the AI preflight in production
 
@@ -836,12 +836,12 @@ The production API SHALL answer cross-origin preflight requests through its API 
 
 - **GIVEN** an `OPTIONS /api/photos/agent` request with `Origin: https://leoho0722.github.io`, `Access-Control-Request-Method: POST` and `Access-Control-Request-Headers: content-type,idempotency-key`
 - **WHEN** the production API responds
-- **THEN** the status is 204, `access-control-allow-origin` is `https://leoho0722.github.io`, `access-control-allow-methods` is `OPTIONS,POST`, and `access-control-allow-headers` is `content-type,idempotency-key`
+- **THEN** the status is 204, `access-control-allow-origin` is `https://leoho0722.github.io`, `access-control-allow-methods` lists exactly `GET`, `OPTIONS`, and `POST`, and `access-control-allow-headers` is `content-type,idempotency-key`
 
 #### Scenario: Apply the GitHub Pages origin to the Python routes
 
 - **WHEN** a browser on `https://leoho0722.github.io` sends a preflight request for `POST /api/photos` to the production API that asks to send `Content-Type`
-- **THEN** the response is HTTP 204, allows the origin `https://leoho0722.github.io` and the methods `OPTIONS,POST`, and the Python function is not invoked
+- **THEN** the response is HTTP 204, allows the origin `https://leoho0722.github.io` and the methods `GET`, `OPTIONS`, and `POST`, and the Python function is not invoked
 
 #### Scenario: Refuse other origins in production
 
@@ -871,17 +871,57 @@ The production API SHALL answer cross-origin preflight requests through its API 
 - **WHEN** the production API responds
 - **THEN** the response has no `access-control-allow-origin` header
 
+#### Scenario: Allow GitHub Pages to read the resource routes
+
+- **WHEN** a page on the listed origin sends `GET /api/jobs/{job_id}` or `GET /api/packages/{package_id}` to the production API without custom request headers, so the browser sends no preflight
+- **THEN** the response carries the listed `access-control-allow-origin` value
+
+##### Example: Origins of a simple GET
+
+| Origin | `access-control-allow-origin` |
+| --- | --- |
+| `https://leoho0722.github.io` | `https://leoho0722.github.io` |
+| `https://other.example` | absent |
+| `http://localhost:5173` | absent |
+
 
 <!-- @trace
-source: restrict-prod-cors-to-github-pages
-updated: 2026-12-09
+source: add-job-and-package-routes
+updated: 2026-12-16
 code:
   - README.md
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/response_builder.py
+  - apps/backend/src/router.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
   - apps/web/CLAUDE.md
   - infra/README.md
   - infra/platform/VERSION
   - infra/platform/api-gateway.yaml
 tests:
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_http_helpers.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_package_forwarding.py
+  - apps/backend/tests/test_resource_routes.py
   - infra/contract/platform/api_gateway_test.go
 -->
 
