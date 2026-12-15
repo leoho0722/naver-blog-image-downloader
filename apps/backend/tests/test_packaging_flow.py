@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 from botocore.exceptions import ClientError
 from flow_fakes import SYNC_FUNCTION_ERROR, S3Call, event_json_lines, expected_bucket_name, freeze_time, response_body
-from flow_wiring import PACKAGER_FUNCTION_ARN, Backend, install_backend_fakes
+from flow_wiring import PACKAGER_FUNCTION_ARN, PACKAGER_FUNCTION_NAME, Backend, install_backend_fakes
 
 import workers
 
@@ -980,8 +980,13 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         with self.assertRaises(workers.ServiceInvocationError):
             backend.request(package_request_body(JOB_ID, [0, 2]))
 
-        # 打包服務那一側的例外就是 S3 的 AccessDenied，而且它以函式錯誤結束（最後一次同步呼叫就是這次請求）
-        failed_call = backend.lambda_client.sync_invocations[-1]
+        # 打包服務那一側的例外就是 S3 的 AccessDenied，而且它以函式錯誤結束（最後一次呼叫打包服務就是這次請求）。
+        # 只看呼叫打包服務的那幾次：打包服務在讀快取之前會先同步呼叫任務服務，那一次發生在打包服務的呼叫之內，
+        # 同步呼叫清單的最後一筆是任務服務的呼叫，不是這次請求要檢查的對象
+        packager_calls = [
+            call for call in backend.lambda_client.sync_invocations if call.function_name == PACKAGER_FUNCTION_NAME
+        ]
+        failed_call = packager_calls[-1]
         self.assertEqual(failed_call.outcome, SYNC_FUNCTION_ERROR)
         self.assertIsInstance(failed_call.error, ClientError)
         self.assertEqual(failed_call.error.response["Error"]["Code"], "AccessDenied")

@@ -1,4 +1,4 @@
-"""資料模型定義：任務狀態列舉與下載結果資料類別
+"""資料模型定義：任務與打包的狀態列舉、操作類型列舉（照片 API 與任務服務內部 API）、任務服務的錯誤代號，以及下載結果資料類別
 
 狀態與操作類型都繼承 StrEnum：放進 JSON、f-string 或 log 時輸出的是值本身（例如 completed），
 而不是 JobStatus.COMPLETED，和字串比較的結果也和一般字串相同。
@@ -51,6 +51,36 @@ class PackageStatus(StrEnum):
     PROCESSING = "processing"
     COMPLETED = "completed"
     FAILED = "failed"
+
+
+class JobServiceOp(StrEnum):
+    """任務服務內部 API 的操作名稱：任務服務（jobs.api）辨識請求、呼叫端（jobs.client）組出請求，都用這一份
+
+    Attributes:
+        GET: 取得任務文件，套用狀態查詢的規則（逾期的處理中任務先收斂成失敗）
+        GET_PACKAGEABLE: 取得可以打包的任務文件，任務收斂後不是已完成就回報不能打包
+    """
+
+    GET = "get"
+    GET_PACKAGEABLE = "get_packageable"
+
+
+class JobServiceErrorCode(StrEnum):
+    """任務服務內部 API 回報失敗時的錯誤代號：任務服務與呼叫端共用，代號只定義在這裡
+
+    Attributes:
+        NOT_FOUND: 任務不存在
+        NOT_READY: 任務尚未完成或已失敗，不能打包（只有 get_packageable）
+        MALFORMED: 任務的 AI 欄位格式錯誤，無法判斷是否逾期
+        UNAVAILABLE: 逾期收斂的寫入一直被別人搶先，稍後重試有機會成功（只有 get，也是唯一可以重試的代號）
+        BAD_REQUEST: 內部請求本身無法辨識
+    """
+
+    NOT_FOUND = "not_found"
+    NOT_READY = "not_ready"
+    MALFORMED = "malformed"
+    UNAVAILABLE = "unavailable"
+    BAD_REQUEST = "bad_request"
 
 
 @dataclass

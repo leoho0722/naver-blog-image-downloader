@@ -1,17 +1,21 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、打包服務函式、執行角色、兩個受管政策、日誌群組)，以參數 Environment 區分環境。
+Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、打包服務函式、任務服務函式、執行角色、兩個受管政策、日誌群組)，以參數 Environment 區分環境。
 
 # 這份模板由測試 (test) 與正式 (prod) 兩個環境共用，兩個環境的差異只來自三個地方：
 #   1. 參數檔 infra/params/<環境>-photo-resources.json：環境識別、正式資源名稱。
 #   2. Mappings 的 EnvironmentSettings：以 Environment 為鍵的固定值 (描述、日誌保留天數、DEBUG_MODE)。
 #   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
 # 記憶體、逾時與圖片主機清單等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Backend CD 部署。
-# Go AI 解析器的資源不放在這份模板 (見 infra/ai-parser.yaml)，這裡只放兩支 Python 函式與它們的角色、政策與日誌群組：
+# Go AI 解析器的資源不放在這份模板 (見 infra/ai-parser.yaml)，這裡只放三支 Python 函式與它們的角色、政策與日誌群組：
 #   - 原本的照片函式 (PythonFunction)：處理 POST /api/photos，角色權限來自兩個受管政策；
 #     它只讀寫任務暫存檔 (jobs/*)，沒有任何 packages/* 的權限，也沒有圖片主機清單 IMAGE_HOSTS，打包一律交給打包服務函式。
 #   - 打包服務函式 (PackagerFunction)：負責打包下載的 ZIP，與照片函式使用同一個映像，只是以 ImageConfig 換成打包服務自己的入口；
 #     它有自己的角色 (只用內嵌政策)、日誌群組與 /tmp，名稱都由 stack 名稱衍生 (以 ${AWS::StackName}- 開頭，正式執行角色才放行建立)；
 #     packages/* 的讀寫權限與圖片主機清單 IMAGE_HOSTS 只有它有。
+#   - 任務服務函式 (JobServiceFunction)：負責讀取任務暫存檔 (jobs/*)，打包服務經它取得任務文件；
+#     同樣使用同一個映像，以 ImageConfig 換成任務服務自己的入口，有自己的角色 (只用內嵌政策)、日誌群組與 /tmp，名稱也由 stack 名稱衍生；
+#     它不能呼叫任何 Lambda 函式，沒有 packages/* 的權限，也沒有圖片主機清單 IMAGE_HOSTS；
+#     打包服務函式以環境變數 JOB_SERVICE_FUNCTION_NAME 取得它的名稱，只有打包服務函式有這個變數。
 # 共用的 S3 儲存桶在 infra/platform/photo-storage.yaml (由平台發版線管理)，這份模板只使用它的名稱：
 # 儲存桶名稱以 Fn::ImportValue 匯入 photo-storage stack 匯出的 <環境>-PhotoBucketName，不自己重新推導，所以同一環境的 photo-storage stack 必須先存在。
 
@@ -312,7 +316,10 @@ Resources:
 
   # 打包服務函式的執行角色。權限只來自一份內嵌政策，不附加任何受管政策
   # (帳戶基礎 stack 不放行新的受管政策，打包服務也就不需要)。
-  # 打包服務暫時還要讀寫 jobs/ (讀任務文件，以及讀到逾期的處理中任務時改成失敗)，等任務服務拆出來之後才會收回這項權限。
+  # 任務服務 (JobServiceFunction) 拆出來之後，打包服務改經它取得任務文件，不再直接讀寫 jobs/；
+  # 但這個角色的 jobs/* 讀寫 (S3JobStorage) 只是暫時保留，等第二個 PR (change split-job-service 的任務 2.1) 才收回。
+  # 暫時保留的原因：部署當下正在執行的打包服務還是舊程式，會直接讀 jobs/，同一次 stack 更新裡函式的程式與角色的權限不保證同時生效。
+  # 所以規格 (Packaging service owns package storage access) S3 表中「打包服務 jobs/* 為 none」的兩列，要等第二個 PR 移除 S3JobStorage 之後才成立。
   PackagerRole:
     Type: AWS::IAM::Role
     DeletionPolicy: RetainExceptOnCreate
@@ -347,7 +354,8 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-python-packager:*"
               # 以下四個 S3 權限的儲存桶名稱，都來自 photo-storage stack 的 export；
               # Fn::Sub 不能直接放 Fn::ImportValue，要放在變數對照裡。
-              # 一般與 AI 任務的暫存檔 (暫時保留，等任務服務拆出來之後收回)。
+              # 一般與 AI 任務的暫存檔 (暫時保留：打包服務已改經任務服務讀取任務，
+              # 這項權限等第二個 PR (任務 2.1) 才移除，因為部署當下正在執行的舊程式還會直接讀 jobs/)。
               - Sid: S3JobStorage
                 Effect: Allow
                 Action:
@@ -396,6 +404,16 @@ Resources:
                 Resource:
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-packager"
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-packager:*"
+              # 同步呼叫任務服務 (InvocationType 為 RequestResponse，等它回覆任務文件)：只允許同一個 stack 的任務服務函式，不能呼叫其他函式 (例如照片函式或 Go 函式)。
+              # 同時涵蓋不帶版本的函式 ARN 與帶版本或別名的 ARN (:*)，與照片函式呼叫打包服務的做法相同。
+              # ARN 由任務服務的衍生名稱 (stack 名稱加 -python-jobs) 組成，不用 GetAtt 指向任務服務函式：
+              # 打包服務函式又以 Ref 取得任務服務的名稱，用名稱組成 ARN 才不會讓這個角色與函式互相依賴。
+              - Sid: LambdaJobServiceInvoke
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-jobs"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-jobs:*"
 
   # 打包服務 Lambda 函式 (容器映像)：與照片函式使用同一個映像 (PythonImageUri)，Dockerfile 的 ENTRYPOINT 與 CMD 都不變，
   # 只以 ImageConfig.Command 換成打包服務自己的入口 packager_app.lambda_handler (這個入口不載入瀏覽器相關的程式)。
@@ -428,6 +446,10 @@ Resources:
           # 逗號分隔的核准圖片主機清單，共三個主機，與 Go 程式的核准清單 approvedImageHosts 相同；兩個環境一律設定，沒有開關。
           # 只有打包服務函式有這個變數 (下載圖片壓成 ZIP 的是它)，照片函式沒有。
           IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net
+          # 任務服務函式的名稱：打包服務以同步方式呼叫它 (RequestResponse)，經它取得任務文件。
+          # 用 Ref 取得名稱 (Lambda 函式的 Ref 就是函式名稱)；呼叫權限在上面的 PackagerRole (Sid 是 LambdaJobServiceInvoke)。
+          # 只有打包服務函式有這個變數，照片函式與任務服務函式都沒有。
+          JOB_SERVICE_FUNCTION_NAME: !Ref JobServiceFunction
       EphemeralStorage:
         Size: 512
       LoggingConfig:
@@ -436,6 +458,113 @@ Resources:
       MemorySize: 2048
       Role: !GetAtt PackagerRole.Arn
       Timeout: 120
+
+  # 任務服務的日誌群組：由模板建立，讓保留天數受版控 (與照片函式相同，來自 Mappings)；
+  # 任務服務函式的 LoggingConfig 明確指向它，確保它先於函式建立。
+  # 任務服務的日誌與另外兩支函式的日誌分開寫，所以查任務文件讀取的紀錄要看這個日誌群組。
+  JobServiceLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-python-jobs"
+      RetentionInDays: !FindInMap [EnvironmentSettings, !Ref Environment, LogRetentionInDays]
+
+  # 任務服務函式的執行角色。權限只來自一份內嵌政策，不附加任何受管政策
+  # (帳戶基礎 stack 不放行新的受管政策，任務服務也就不需要)。
+  # 這個角色不能呼叫任何 Lambda 函式 (沒有 lambda:InvokeFunction)，S3 只有任務暫存檔 (jobs/*) 的讀寫與整個儲存桶的列舉，
+  # 沒有任何 packages/* 的權限，也不能自己建立日誌群組 (日誌群組由模板建立)。
+  JobServiceRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-python-jobs-role"
+      Path: /
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      # 測試環境必須附上權限邊界，限制測試角色最多能有哪些權限；正式環境不套用。
+      PermissionsBoundary: !If
+        - UsePermissionsBoundary
+        - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/naver-test-boundary"
+        - !Ref AWS::NoValue
+      Policies:
+        - PolicyName: !Sub "${AWS::StackName}-python-jobs-policy"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # 只能寫入自己的日誌群組，也不能自己建立日誌群組 (日誌群組由模板建立)。
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-python-jobs:*"
+              # 以下兩個 S3 權限的儲存桶名稱，都來自 photo-storage stack 的 export；
+              # Fn::Sub 不能直接放 Fn::ImportValue，要放在變數對照裡。
+              # 一般與 AI 任務的暫存檔：讀取任務文件，以及把逾期的處理中任務改寫成失敗。只有 jobs/*，沒有 packages/*。
+              - Sid: S3JobStorage
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${BucketName}/jobs/*"
+                  - BucketName:
+                      Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
+              # 讓任務服務讀不到任務文件時 S3 回 NoSuchKey（程式據此回「任務不存在」）；沒有這個權限時，S3 會回 AccessDenied，
+              # 讓請求變成 500。兩個環境都需要，所以一律加入，與照片函式、打包服務的政策相同。
+              - Sid: S3BucketObjectCheck
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${BucketName}"
+                  - BucketName:
+                      Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
+
+  # 任務服務 Lambda 函式 (容器映像)：與照片函式使用同一個映像 (PythonImageUri)，Dockerfile 的 ENTRYPOINT 與 CMD 都不變，
+  # 只以 ImageConfig.Command 換成任務服務自己的入口 job_service_app.lambda_handler (這個入口只載入任務相關的程式，不載入瀏覽器與打包的程式)。
+  # 名稱由 stack 名稱衍生 (兩個環境都一樣，不由參數檔給名稱)，以 ${AWS::StackName}- 開頭，正式執行角色才放行建立。
+  # 記憶體 1024 MB (任務服務不處理圖片，比打包服務的 2048 MB 小)、逾時 10 秒 (比呼叫端同步呼叫的 25 秒讀取逾時短，
+  # 任務服務卡住時會先以函式錯誤結束，不會讓呼叫端等到讀取逾時)；/tmp 大小、架構與日誌格式與另外兩支函式相同。
+  JobServiceFunction:
+    Type: AWS::Lambda::Function
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-python-jobs"
+      PackageType: Image
+      Architectures:
+        - x86_64
+      Code:
+        ImageUri: !Ref PythonImageUri
+      ImageConfig:
+        Command:
+          - job_service_app.lambda_handler
+      Environment:
+        Variables:
+          # 任務暫存檔所在的儲存桶，名稱由 photo-storage stack 匯出，與另外兩支函式使用同一個。
+          S3_BUCKET_NAME:
+            Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
+          # 條件同照片函式：正式環境開啟，測試環境不設定 (Python 以「有值就開啟」判斷)。
+          DEBUG_MODE: !If
+            - HasDebugMode
+            - !FindInMap [EnvironmentSettings, !Ref Environment, DebugMode]
+            - !Ref AWS::NoValue
+      EphemeralStorage:
+        Size: 512
+      LoggingConfig:
+        LogFormat: Text
+        LogGroup: !Ref JobServiceLogGroup
+      MemorySize: 1024
+      Role: !GetAtt JobServiceRole.Arn
+      Timeout: 10
 
 # 其他 stack 一律以 Fn::ImportValue 取得這個值，不自己重新推導。export 一旦被匯入就不能改名或移除，
 # 名稱由 infra/contract/shared 的一致性測試固定。
@@ -451,3 +580,9 @@ Outputs:
     Value: !GetAtt PackagerFunction.Arn
     Export:
       Name: !Sub "${Environment}-PackagerFunctionArn"
+
+  JobServiceFunctionArn:
+    Description: 任務服務函式的 ARN，目前沒有匯入方，預留給之後需要呼叫任務服務的 stack 匯入。
+    Value: !GetAtt JobServiceFunction.Arn
+    Export:
+      Name: !Sub "${Environment}-JobServiceFunctionArn"

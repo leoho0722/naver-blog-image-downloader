@@ -2,13 +2,14 @@
 
 這個模組只管「打包該怎麼處理」，不決定 HTTP 狀態碼；規則的結果以回傳值或具名例外回報，
 由入口（routes）對應成 HTTP 回應。打包文件、快取索引與 ZIP 怎麼存、存在哪裡，都交給 packager.repository。
+任務不在這裡讀：要確認任務能不能打包，一律經 jobs.client 向任務服務詢問，不匯入任務規則與任務儲存的模組。
 """
 
 from dataclasses import dataclass
 
 import helper
 from data_models import JobStatus, PackageStatus
-from jobs import service as job_service
+from jobs import client as job_client
 from packager import repository, selection
 from workers import invoke_async
 
@@ -26,6 +27,10 @@ _REGULAR_PACKAGE_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重
 
 # 打包入口與打包 worker 發現 AI 任務資料格式錯誤（例如到期時間讀不懂）時，共用的錯誤訊息
 AI_PACKAGE_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法打包。"
+
+# 任務服務沒有並行名額、呼叫被 Lambda 拒絕時，打包入口與打包 worker 共用的錯誤訊息。
+# 文字與照片函式在打包服務本身被節流時回的訊息相同，使用者看到的是同一句話
+PACKAGE_BUSY_MESSAGE = "打包服務忙碌中，請稍後再試。"
 
 # 打包失敗但打包文件沒有記下錯誤原因時，回報給使用者的預設訊息
 _DEFAULT_FAILED_MESSAGE = "打包失敗"
@@ -178,19 +183,25 @@ def request_package(job_id: str, indices: list[int] | None, context) -> PackageR
             新建立打包任務時 cached 為 False，package 為處理中的狀態
 
     Raises:
-        InvalidIndicesError: indices 有帶但不是整數陣列時（此時還沒有讀取任何 S3）
-        job_service.JobNotFoundError: 原始任務不存在時，原樣往外拋
-        job_service.JobNotReadyError: 任務（AI 任務或一般任務）尚未完成或已失敗時，原樣往外拋；
+        InvalidIndicesError: indices 有帶但不是整數陣列時（此時還沒有呼叫任務服務，也沒有讀取任何 S3）
+        jobs.errors.JobNotFoundError: 原始任務不存在時，原樣往外拋
+        jobs.errors.JobNotReadyError: 任務（AI 任務或一般任務）尚未完成或已失敗時，原樣往外拋；
             這時還沒查快取，也沒建立打包、沒派送 worker
-        job_service.MalformedJobError: AI 任務資料格式錯誤時，原樣往外拋
+        jobs.errors.MalformedJobError: AI 任務資料格式錯誤時，原樣往外拋
+        workers.ServiceThrottledError: 任務服務沒有並行名額、呼叫被拒絕時，原樣往外拋，由打包服務入口轉成
+            retryable 的 unavailable；這時一樣還沒查快取，也沒建立打包、沒派送 worker
+        workers.ServiceInvocationError: 任務服務執行失敗、回傳的內容不是預期的形狀或錯誤代號不認得時，
+            原樣往外拋，讓打包服務以函式錯誤結束
+        RuntimeError: JOB_SERVICE_FUNCTION_NAME 沒設定時，原樣往外拋，這時不會呼叫 Lambda
     """
     # 沒有帶 indices 代表打包全部照片；有帶就必須是整數陣列（布林值不算整數）。
     # 先擋下格式錯誤的請求，這樣不會白讀一次任務，也不會查快取或建立打包
     if not selection.is_valid_indices(indices):
         raise InvalidIndicesError("indices 必須是整數陣列")
 
-    # 只確認任務可以打包，任務內容不需要使用；不能打包時由這個函式拋出對應的例外
-    job_service.get_packageable(job_id)
+    # 只確認任務可以打包，任務內容不需要使用；不能打包時由這個函式拋出對應的例外。
+    # 任務由任務服務讀取，逾期的處理中任務也由它收斂成失敗，這裡不直接碰任務的 S3 文件
+    job_client.get_packageable(job_id)
 
     cache_key = selection.cache_key(job_id, indices)
 

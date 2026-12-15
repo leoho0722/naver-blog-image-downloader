@@ -17,6 +17,11 @@
 - 照片函式入口不載入打包 worker 與打包規則：從 src/app.py 出發的匯入鏈（展開方式同上）
   不能包含 packager.worker 或 packager.service；打包只經 packager.client 同步呼叫打包服務，
   違反時同樣列出完整的匯入鏈與每一步的位置。
+- 任務服務入口只載入任務程式：從 src/job_service_app.py 出發的匯入鏈（含函式裡的匯入，以及匯入子模組時一併載入的上層套件）
+  不能包含 extraction、packager、routes 或 playwright，違反時列出完整的匯入鏈與每一步的位置。
+- 打包服務入口不載入任務規則與任務儲存：從 src/packager_app.py 出發的匯入鏈（展開方式同上）
+  不能包含 jobs.service 或 jobs.repository；打包服務只經 jobs.client 向任務服務取得任務，
+  違反時同樣列出完整的匯入鏈與每一步的位置。
 
 做法：不匯入任何後端模組，只用 ast 解析 src/ 底下每個 .py 檔，所以不需要 AWS 設定，也不會真的連到 S3。
 字串與匯入都以語法樹比對，註解與 docstring 裡提到路徑不會誤判。
@@ -72,6 +77,18 @@ PHOTO_ENTRY_MODULE = "app"
 # 打包規則只在打包服務函式執行，照片函式只經 packager.client 同步呼叫它；
 # 匯入它們，就會讓照片函式又註冊打包 worker、又能自己建立打包
 PHOTO_FORBIDDEN_MODULES = ("packager.worker", "packager.service")
+
+# JOB_SERVICE_ENTRY_MODULE 是任務服務的入口模組（src/job_service_app.py）：匯入鏈從這裡開始往下展開
+JOB_SERVICE_ENTRY_MODULE = "job_service_app"
+
+# JOB_SERVICE_FORBIDDEN_MODULES 是任務服務的匯入鏈不能出現的模組：擷取程式、打包程式、路由與 Playwright。
+# 任務服務只載入任務相關的程式，不載入這些模組；比對時子模組也算，例如 packager.client 會被 packager 擋下
+JOB_SERVICE_FORBIDDEN_MODULES = ("extraction", "packager", "routes", "playwright")
+
+# PACKAGER_JOB_STORAGE_FORBIDDEN_MODULES 是打包服務的匯入鏈不能出現的模組：任務規則（jobs.service）與任務儲存（jobs.repository）。
+# 打包服務只經 jobs.client 向任務服務取得任務，不載入任務規則與任務儲存；
+# 第二個 PR 會收回打包服務角色的 jobs/* 權限，載入它們就可能在正式環境直接讀 jobs/
+PACKAGER_JOB_STORAGE_FORBIDDEN_MODULES = ("jobs.service", "jobs.repository")
 
 # _DOCSTRING_OWNERS 是可以有 docstring 的語法節點類型：模組、類別與函式（含 async 函式）
 _DOCSTRING_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
@@ -523,6 +540,38 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             reason="打包規則只在打包服務函式執行，照片函式只經 packager.client 呼叫它；下面列出完整的匯入鏈",
         )
 
+    # spectra-scenario: backend-job-service / Check the imports of the job service entry
+    def test_job_service_entry_loads_only_job_code(self):
+        """任務服務入口（job_service_app）只載入任務相關的程式：匯入鏈不能包含 extraction、packager、routes 或 playwright。
+
+        任務服務負責任務的規則與儲存，擷取、打包、路由與 Playwright 都不屬於它；把它們載入進來，
+        任務服務就會帶著不相干的程式與 Playwright 一起冷啟動，各服務之間的邊界也會重新混在一起。
+        從 src/job_service_app.py 出發，沿著 src 內部模組的匯入（含函式裡的匯入與上層套件的 __init__.py）遞迴展開，
+        違反時失敗訊息會列出完整的匯入鏈與每一步的位置。
+        """
+        walk = walk_imports(JOB_SERVICE_ENTRY_MODULE, JOB_SERVICE_FORBIDDEN_MODULES, load_sources())
+        self.assert_no_violations(
+            walk.violations,
+            rule="從 job_service_app 出發的匯入鏈不能包含 extraction、packager、routes 或 playwright",
+            reason="任務服務只載入任務程式，擷取、打包、路由與 Playwright 都不屬於它；下面列出完整的匯入鏈",
+        )
+
+    # spectra-scenario: backend-image-packaging / Check the imports of the packaging service entry for job storage
+    def test_packager_entry_does_not_import_job_storage(self):
+        """打包服務入口（packager_app）的匯入鏈不能包含 jobs.service 或 jobs.repository。
+
+        打包服務只經 jobs.client 向任務服務取得任務。若它直接載入任務規則（jobs.service）與任務儲存（jobs.repository），
+        就能繞過任務服務讀寫 jobs/，任務規則（例如逾期收斂）也可能被略過。
+        從 src/packager_app.py 出發，沿著 src 內部模組的匯入（含函式裡的匯入與上層套件的 __init__.py）遞迴展開，
+        違反時失敗訊息會列出完整的匯入鏈與每一步的位置。
+        """
+        walk = walk_imports(PACKAGER_ENTRY_MODULE, PACKAGER_JOB_STORAGE_FORBIDDEN_MODULES, load_sources())
+        self.assert_no_violations(
+            walk.violations,
+            rule="從 packager_app 出發的匯入鏈不能包含 jobs.service 或 jobs.repository",
+            reason="打包服務只經 jobs.client 向任務服務取得任務，不能直接載入任務規則與任務儲存；下面列出完整的匯入鏈",
+        )
+
     def test_job_store_package_has_no_python_files(self):
         """src 底下的 job_store 資料夾不能再有任何 .py 檔。
 
@@ -575,7 +624,12 @@ class ScanSanityTests(unittest.TestCase):
                 self.assertTrue(matched, message)
 
     def test_packager_entry_walk_reaches_the_packaging_modules(self):
-        """從 packager_app 展開匯入鏈時，要實際走到打包服務用到的模組，確認展開沒有空轉而讓上面的看守永遠通過。"""
+        """從 packager_app 展開匯入鏈時，要實際走到打包服務用到的模組，確認展開沒有空轉而讓上面的看守永遠通過。
+
+        打包服務讀任務改經任務服務：匯入鏈要走到 jobs.client 與它匯入的 jobs.errors（再往上是 jobs 套件），
+        不再走到 jobs.service 與 jobs.repository，所以這兩個模組不在清單裡。
+        storage.s3 仍然走得到：打包自己的資料經 packager.repository 存取 S3。
+        """
         walk = walk_imports(PACKAGER_ENTRY_MODULE, PACKAGER_FORBIDDEN_MODULES, load_sources())
         expected = {
             "packager_app",
@@ -584,8 +638,8 @@ class ScanSanityTests(unittest.TestCase):
             "packager.worker",
             "packager.repository",
             "jobs",
-            "jobs.service",
-            "jobs.repository",
+            "jobs.client",
+            "jobs.errors",
             "workers",
             "storage.s3",
         }
@@ -618,6 +672,26 @@ class ScanSanityTests(unittest.TestCase):
         }
         missing = sorted(expected - walk.reached.keys())
         message = f"從 {PHOTO_ENTRY_MODULE} 展開的匯入鏈沒有走到這些模組：{missing}；展開方式可能寫錯了"
+        self.assertEqual(missing, [], message)
+
+    def test_job_service_entry_walk_reaches_the_job_modules(self):
+        """從 job_service_app 展開匯入鏈時，要實際走到任務服務用到的模組，確認展開沒有空轉而讓任務服務的看守永遠通過。
+
+        任務服務的入口經 jobs.api 走到 jobs.service 與 jobs.repository，再由 jobs.repository 走到 storage.s3；
+        這幾層都要出現在結果裡，確認不是只展開了入口自己的匯入。
+        """
+        walk = walk_imports(JOB_SERVICE_ENTRY_MODULE, JOB_SERVICE_FORBIDDEN_MODULES, load_sources())
+        expected = {
+            "job_service_app",
+            "helper",
+            "jobs",
+            "jobs.api",
+            "jobs.service",
+            "jobs.repository",
+            "storage.s3",
+        }
+        missing = sorted(expected - walk.reached.keys())
+        message = f"從 {JOB_SERVICE_ENTRY_MODULE} 展開的匯入鏈沒有走到這些模組：{missing}；展開方式可能寫錯了"
         self.assertEqual(missing, [], message)
 
     def test_import_rules_find_real_importers(self):

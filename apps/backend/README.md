@@ -14,6 +14,7 @@
 ├── src/                        # 原始碼
 │   ├── app.py                  #   照片函式（原函式）的 Lambda 入口點：背景事件交給 workers（只執行這個入口負責的類型），其餘依 path 路由
 │   ├── packager_app.py         #   打包服務函式的 Lambda 入口點：背景事件交給 workers（只執行 package），其餘交給 packager/api.py 的內部 API
+│   ├── job_service_app.py      #   任務服務函式的 Lambda 入口點：交給 jobs/api.py 的內部 API（get／get_packageable），沒有背景 worker
 │   ├── router.py               #   輕量級路由器（@route 裝飾器）
 │   ├── workers.py              #   背景 worker：@worker 註冊、dispatch 依入口負責的類型分派、invoke_async 自呼叫、invoke_sync 同步呼叫另一支函式
 │   ├── routes/                 #   路由層：只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
@@ -21,6 +22,9 @@
 │   │   └── photos.py           #     /api/photos — 圖片擷取與打包的 action 分派
 │   ├── jobs/                   #   任務服務
 │   │   ├── __init__.py         #     套件說明
+│   │   ├── api.py              #     任務服務的內部 API：get／get_packageable 的固定回傳格式與錯誤代號
+│   │   ├── client.py           #     打包服務呼叫任務服務的客戶端（讀 JOB_SERVICE_FUNCTION_NAME，經 workers.invoke_sync 同步呼叫）
+│   │   ├── errors.py           #     任務規則的四個例外（只匯入標準函式庫，任務服務與客戶端共用）
 │   │   ├── repository.py       #     任務文件與擷取 log 的讀寫（只負責放在哪裡、怎麼讀寫）
 │   │   └── service.py          #     任務規則：建立、AI 逾時收斂、可否打包、寫回結果與 log
 │   ├── extraction/             #   圖片擷取
@@ -42,13 +46,13 @@
 │   │   ├── s3.py               #     唯一的 S3 出口（client、bucket、讀寫、預先簽名網址）
 │   │   └── keys.py             #     所有 S3 存放位置的唯一定義
 │   ├── blog_url.py             #   Naver 部落格網址檢查（提交入口與擷取 worker 共用）
-│   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enum、DownloadResult dataclass
+│   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enum、任務服務內部 API 的 JobServiceOp / JobServiceErrorCode enum、DownloadResult dataclass
 │   ├── helper.py               #   輔助函數（時間計算、除錯輸出、log 收集）
 │   └── response_builder.py     #   HTTP Response Builder（含 CORS headers）
 ├── tests/                      # 測試
 │   ├── build_config_support.py #   建置設定看守測試共用的輔助函式
 │   ├── flow_fakes.py           #   流程測試用的替身（記憶體 S3、Lambda（含同步呼叫）、擷取與圖片下載）
-│   ├── flow_wiring.py          #   流程測試的接線（把替身接到後端模組，並依函式分派到照片函式與打包服務兩個入口）
+│   ├── flow_wiring.py          #   流程測試的接線（把替身接到後端模組，並依函式分派到照片函式、打包服務與任務服務三個入口）
 │   ├── test_*.py               #   unittest 測試（含 test_architecture_boundaries.py 模組邊界看守）
 │   └── api.http                #   REST Client API 測試檔
 ├── Dockerfile                  # 容器映像定義（基底 mcr.microsoft.com/playwright/python:v1.65.3-noble，Python 3.12）
@@ -76,7 +80,7 @@ API_GATEWAY_ID=your_api_gateway_id
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
-**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`PACKAGER_FUNCTION_NAME` 等，以及只設定在打包服務函式的 `IMAGE_HOSTS`）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
+**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`PACKAGER_FUNCTION_NAME` 等，以及只設定在打包服務函式的 `IMAGE_HOSTS` 與 `JOB_SERVICE_FUNCTION_NAME`）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
 
 ## 部署
 
@@ -97,6 +101,8 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 部署出問題時的回復、緊急程序與發版前檢查清單，請看 [`infra/README.md`](../../infra/README.md) 的「回復與緊急程序」與「發版檢查清單」。
 
 > 打包服務函式分三個 PR 依序上線：先加入打包服務函式（已完成，不升版號）、再讓照片函式改成轉呼叫打包服務（已完成，後端 2.1.1，2026-12-11 正式部署）、最後讓照片函式交出 `packages/*` 權限與 `IMAGE_HOSTS`、不再執行打包 worker（已完成，後端 2.1.2，2026-12-11 正式部署）。原計畫第三個 PR 要距第二個 PR 的正式部署至少 6 小時才合併，讓部署前已排給照片函式的打包 worker 事件先處理完；實際由擁有者決定提早合併，合併後確認正式環境沒有打包停在 `processing`。步驟與回復順序見 [`infra/README.md`](../../infra/README.md) 的「打包服務拆分的部署順序」。
+
+> 任務服務函式分兩個 PR 依序上線：第一個 PR（後端 2.2.2）新增任務服務函式，並讓打包服務改成經它讀任務，打包服務角色暫時保留 `jobs/*` 的讀寫權限；第二個 PR（後端 2.2.3）在第一個 PR 正式部署並確認後才合併，收回打包服務角色的 `jobs/*` 權限。步驟、預覽變更清單與回復順序見 [`infra/README.md`](../../infra/README.md) 的「任務服務拆分的部署順序（兩個 PR）」。
 
 ## API 使用方式
 
@@ -251,7 +257,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 #### 打包的錯誤回應
 
-打包的入口邏輯與打包 worker 在打包服務函式執行（見下方「Lambda 函式設定」），照片函式把它的結果轉成 HTTP 回應，錯誤回應的本文是 `{"error": "<訊息>"}`：
+打包的入口邏輯與打包 worker 在打包服務函式執行（見下方「Lambda 函式設定」），打包服務再向任務服務函式讀任務；照片函式把打包服務的結果轉成 HTTP 回應，錯誤回應的本文是 `{"error": "<訊息>"}`：
 
 | 狀態碼 | 情況 |
 |--------|------|
@@ -259,7 +265,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 | 404 | 任務或打包不存在 |
 | 409 | 任務尚未完成或已失敗，不能打包 |
 | 500 | AI 任務資料格式錯誤，無法打包；`package_status` 查到打包失敗（回應另帶 `error`）；打包服務發生內部錯誤 |
-| 503 | 打包服務忙碌中（Lambda 沒有可用的並行名額），請稍後再試；Web 對 `package_status` 會自動重試，`package` 要使用者自行重試 |
+| 503 | 打包服務忙碌中（Lambda 沒有可用的並行名額，打包服務本身或它呼叫的任務服務都算），請稍後再試；Web 對 `package_status` 會自動重試，`package` 要使用者自行重試 |
 
 ### 回應欄位說明（photos）
 
@@ -297,27 +303,37 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 函式的記憶體、逾時、環境變數與執行角色權限都由 `infra/photo-resources.yaml` 管理，每次部署都會套用模板的值；不要在主控台或用 `aws lambda update-function-configuration` 手動改，下次部署會被蓋回。要調整就改模板，經 PR 審查後 bump 後端版號部署。
 
-同一份模板在每個環境建立兩支 Lambda 函式，共用同一個容器映像，各有自己的執行角色與日誌群組：
+同一份模板在每個環境建立三支 Lambda 函式，共用同一個容器映像，各有自己的執行角色與日誌群組：
 
 | 函式 | 入口 | 負責 | 日誌群組 |
 |------|------|------|----------|
 | 照片函式（原函式） | `app.lambda_handler`（映像預設的入口） | `POST /api/photos` 的所有 action、擷取 worker（只執行 `photos`，收到 `package` 的 worker 事件會忽略）；`package` 與 `package_status` 以同步呼叫轉給打包服務函式；沒有 `packages/*` 的 S3 權限，也沒有 `IMAGE_HOSTS` | 照舊 |
-| 打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`） | `packager_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 打包的入口邏輯與打包 worker；不直接對外，沒有 API 路由；有 `packages/*` 的 S3 權限與 `IMAGE_HOSTS` | `/aws/lambda/<stack 名稱>-python-packager` |
+| 打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`） | `packager_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 打包的入口邏輯與打包 worker；經任務服務函式讀任務；不直接對外，沒有 API 路由；有 `packages/*` 的 S3 權限、`IMAGE_HOSTS` 與 `JOB_SERVICE_FUNCTION_NAME` | `/aws/lambda/<stack 名稱>-python-packager` |
+| 任務服務函式 `<stack 名稱>-python-jobs`（正式是 `prod-photo-resources-python-jobs`） | `job_service_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 讀取任務並收斂逾期任務，以同步呼叫回應 `get` 與 `get_packageable`；不直接對外，沒有 API 路由，沒有背景 worker，不能呼叫任何函式；只有 `jobs/*` 的 S3 讀寫權限，沒有 `packages/*` 的權限，也沒有 `IMAGE_HOSTS` | `/aws/lambda/<stack 名稱>-python-jobs` |
 
-兩支函式的設定相同：
+照片函式與打包服務函式的設定相同：
 
 - **Memory**: 2048 MB
 - **Timeout**: 120 秒
 - **Ephemeral storage**: 512 MB
 - **Runtime**: Container Image
 
-打包服務相關的注意事項：
+任務服務函式的設定：
+
+- **Memory**: 1024 MB
+- **Timeout**: 10 秒
+- **Ephemeral storage**: 512 MB
+- **Runtime**: Container Image
+
+打包服務與任務服務相關的注意事項：
 
 - **`PACKAGER_FUNCTION_NAME`**：照片函式的環境變數，值是打包服務函式的名稱，由模板提供；照片函式靠它找到打包服務。沒設定時，通過識別碼檢查的打包請求會以未處理的錯誤結束（API 回 500）。
+- **`JOB_SERVICE_FUNCTION_NAME`**：打包服務函式的環境變數，值是任務服務函式的名稱，由模板提供（只有打包服務函式有）；打包服務靠它找到任務服務，並有呼叫它的權限。沒設定或是空字串時，打包請求會以未處理的錯誤結束（API 回 500），打包 worker 會把打包標成失敗。
+- **任務服務的日誌**：任務服務函式的紀錄寫在自己的日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`，不在照片函式或打包服務函式的日誌群組；逾期任務的收斂寫入在打包路徑上由任務服務執行，打包服務的日誌看不到這筆寫入。
 - **`IMAGE_HOSTS`**：只設定在打包服務函式（值是核准的三個圖片主機），照片函式沒有這個環境變數；圖片主機檢查在打包 worker 執行，所以只有打包服務函式需要。
 - **被擋圖片主機的紀錄**：打包 worker 發現圖片網址不在核准主機清單（`IMAGE_HOSTS`）時，會印出一行 JSON 紀錄 `{"event": "image_host_blocked", ...}`。這筆紀錄寫在**打包服務函式**的日誌群組 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組；用 CloudWatch Logs Insights 查詢時要選打包服務的日誌群組，並以 `event = "image_host_blocked"` 篩選。
 - **被忽略的 worker 事件的紀錄**：背景事件的類型不在某支函式負責的範圍內（例如照片函式收到 `_worker_type` 是 `package` 的事件），或這個類型在範圍內卻沒有載入負責處理它的模組時，函式不會執行這個事件，會印出一行 JSON 紀錄 `{"event": "worker_event_ignored", "reason": ..., "worker_type": ..., "accepted_types": [...]}`；事件的 `job_id`、`package_id` 是文字時，紀錄裡才會帶上對應的欄位。`reason` 有三種：`invalid_type` 表示事件帶的 `_worker_type` 不是文字（紀錄裡的 `worker_type` 會是 `null`），認不得它是哪種工作；`not_accepted` 表示類型是文字，但這支函式不負責這種類型；`not_registered` 表示這支函式負責這種類型，但沒有載入處理它的模組（例如忘了在入口匯入 worker 模組）。`accepted_types` 是這支函式負責的類型（照片函式是 `["photos"]`，打包服務函式是 `["package"]`）。這筆紀錄不受 `DEBUG_MODE` 影響。**兩支函式各寫在自己的日誌群組**：照片函式的紀錄寫在照片函式的日誌群組，打包服務函式的紀錄寫在 `/aws/lambda/<stack 名稱>-python-packager`，看日誌群組就知道是哪支函式忽略的；用 CloudWatch Logs Insights 查詢時要選對應的日誌群組，並以 `event = "worker_event_ignored"` 篩選。
-- **並行名額**：帳戶的 Lambda 並行上限由所有函式共用，轉呼叫期間照片函式在等打包服務回應時，兩支函式同時各佔一個名額（共 2 個）。打包服務沒有名額而被拒絕時，照片函式回 HTTP 503「打包服務忙碌中，請稍後再試。」。
+- **並行名額**：帳戶的 Lambda 並行上限由所有函式共用。一次 `package` 請求在轉呼叫期間，照片函式在等打包服務回應、打包服務在等任務服務回應，三支函式同時各佔一個名額（共 3 個）；打包 worker 開始時也會再呼叫一次任務服務。打包服務沒有名額而被拒絕時，照片函式回 HTTP 503「打包服務忙碌中，請稍後再試。」。任務服務沒有名額而被拒絕時，打包服務回報可以重試的 `unavailable`，照片函式一樣回 HTTP 503 與同一句訊息；打包 worker 遇到時，把打包標成失敗（錯誤是同一句訊息），不下載圖片，使用者重新打包即可。
 
 ## 注意事項
 
