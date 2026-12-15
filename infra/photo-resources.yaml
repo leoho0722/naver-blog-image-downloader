@@ -11,7 +11,7 @@ Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、
 #     它只讀寫任務暫存檔 (jobs/*)，沒有任何 packages/* 的權限，也沒有圖片主機清單 IMAGE_HOSTS，打包一律交給打包服務函式。
 #   - 打包服務函式 (PackagerFunction)：負責打包下載的 ZIP，與照片函式使用同一個映像，只是以 ImageConfig 換成打包服務自己的入口；
 #     它有自己的角色 (只用內嵌政策)、日誌群組與 /tmp，名稱都由 stack 名稱衍生 (以 ${AWS::StackName}- 開頭，正式執行角色才放行建立)；
-#     packages/* 的讀寫權限與圖片主機清單 IMAGE_HOSTS 只有它有。
+#     packages/* 的讀寫權限與圖片主機清單 IMAGE_HOSTS 只有它有；它沒有任何任務暫存檔的權限，任務文件一律經任務服務函式取得。
 #   - 任務服務函式 (JobServiceFunction)：負責讀取任務暫存檔 (jobs/*)，打包服務經它取得任務文件；
 #     同樣使用同一個映像，以 ImageConfig 換成任務服務自己的入口，有自己的角色 (只用內嵌政策)、日誌群組與 /tmp，名稱也由 stack 名稱衍生；
 #     它不能呼叫任何 Lambda 函式，沒有 packages/* 的權限，也沒有圖片主機清單 IMAGE_HOSTS；
@@ -316,10 +316,8 @@ Resources:
 
   # 打包服務函式的執行角色。權限只來自一份內嵌政策，不附加任何受管政策
   # (帳戶基礎 stack 不放行新的受管政策，打包服務也就不需要)。
-  # 任務服務 (JobServiceFunction) 拆出來之後，打包服務改經它取得任務文件，不再直接讀寫 jobs/；
-  # 但這個角色的 jobs/* 讀寫 (S3JobStorage) 只是暫時保留，等第二個 PR (change split-job-service 的任務 2.1) 才收回。
-  # 暫時保留的原因：部署當下正在執行的打包服務還是舊程式，會直接讀 jobs/，同一次 stack 更新裡函式的程式與角色的權限不保證同時生效。
-  # 所以規格 (Packaging service owns package storage access) S3 表中「打包服務 jobs/* 為 none」的兩列，要等第二個 PR 移除 S3JobStorage 之後才成立。
+  # 這個角色沒有任何任務暫存檔 (S3 的 jobs 路徑) 的權限：打包服務只經任務服務 (JobServiceFunction) 取得任務文件，不直接讀寫任務暫存檔。
+  # S3 只有打包 ZIP (packages/*) 的讀寫 (測試環境另加中斷上傳的清除) 與整個儲存桶的列舉。
   PackagerRole:
     Type: AWS::IAM::Role
     DeletionPolicy: RetainExceptOnCreate
@@ -352,19 +350,9 @@ Resources:
                   - logs:PutLogEvents
                 Resource:
                   - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-python-packager:*"
-              # 以下四個 S3 權限的儲存桶名稱，都來自 photo-storage stack 的 export；
+              # 以下三個 S3 權限 (其中中斷上傳的清除只在測試環境) 的儲存桶名稱，都來自 photo-storage stack 的 export；
               # Fn::Sub 不能直接放 Fn::ImportValue，要放在變數對照裡。
-              # 一般與 AI 任務的暫存檔 (暫時保留：打包服務已改經任務服務讀取任務，
-              # 這項權限等第二個 PR (任務 2.1) 才移除，因為部署當下正在執行的舊程式還會直接讀 jobs/)。
-              - Sid: S3JobStorage
-                Effect: Allow
-                Action:
-                  - s3:GetObject
-                  - s3:PutObject
-                Resource: !Sub
-                  - "arn:${AWS::Partition}:s3:::${BucketName}/jobs/*"
-                  - BucketName:
-                      Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
+              # 沒有任務暫存檔 (S3 的 jobs 路徑) 的權限：任務文件一律經任務服務讀取，打包服務不直接讀寫。
               # 打包下載的 ZIP。不列 s3:HeadObject：檢查 ZIP 是否存在的 HeadObject 由 s3:GetObject 授權。
               - Sid: S3PackageStorage
                 Effect: Allow

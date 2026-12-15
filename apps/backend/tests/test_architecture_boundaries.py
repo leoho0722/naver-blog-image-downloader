@@ -87,7 +87,7 @@ JOB_SERVICE_FORBIDDEN_MODULES = ("extraction", "packager", "routes", "playwright
 
 # PACKAGER_JOB_STORAGE_FORBIDDEN_MODULES 是打包服務的匯入鏈不能出現的模組：任務規則（jobs.service）與任務儲存（jobs.repository）。
 # 打包服務只經 jobs.client 向任務服務取得任務，不載入任務規則與任務儲存；
-# 第二個 PR 會收回打包服務角色的 jobs/* 權限，載入它們就可能在正式環境直接讀 jobs/
+# 打包服務角色已經沒有任何 jobs/* 權限，載入它們就可能在正式環境直接讀 jobs/，被 S3 以 AccessDenied 擋下
 PACKAGER_JOB_STORAGE_FORBIDDEN_MODULES = ("jobs.service", "jobs.repository")
 
 # _DOCSTRING_OWNERS 是可以有 docstring 的語法節點類型：模組、類別與函式（含 async 函式）

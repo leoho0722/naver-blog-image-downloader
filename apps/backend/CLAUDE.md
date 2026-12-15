@@ -109,7 +109,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - `src/packager/service.py` — 快取能否重用、建立並派送打包、查詢打包狀態、不能打包時的拒絕訊息（`rejection_message`，依任務種類與狀態共四種）。確認任務能不能打包一律經 `jobs.client.get_packageable`，不匯入 `jobs.service`；任務服務忙碌時入口與 worker 共用的訊息是 `PACKAGE_BUSY_MESSAGE`
 - `src/packager/worker.py` — 註冊為 `package` 的打包 worker，只負責串起流程：取任務（經 `jobs.client` 向任務服務詢問）、選圖、下載、寫 ZIP、上傳、更新狀態、保存打包 log
 
-同一個行程裡取得任務一律經 `jobs.service`，不直接讀 `jobs.repository`，否則會繞過逾時收斂（AI 與一般任務都有）。打包服務函式不載入它們：任務由任務服務函式讀取與收斂，打包服務只經 `jobs.client` 同步呼叫它，所以打包程式不再直接讀寫 `jobs/`。打包服務的角色在第一個 PR 後仍暫時保留 `jobs/*` 的讀寫權限（部署當下還在執行的舊程式會直接讀 `jobs/`），第二個 PR 才收回，見「部署」。打包自己的資料（打包文件、ZIP、快取索引、打包 log）都放在 `packages/` 底下。
+同一個行程裡取得任務一律經 `jobs.service`，不直接讀 `jobs.repository`，否則會繞過逾時收斂（AI 與一般任務都有）。打包服務函式不載入它們：任務由任務服務函式讀取與收斂，打包服務只經 `jobs.client` 同步呼叫它，所以打包程式不再直接讀寫 `jobs/`。打包服務的角色沒有任何 `jobs/*` 權限（第二個 PR 已收回），任務只能經任務服務取得，見「部署」。打包自己的資料（打包文件、ZIP、快取索引、打包 log）都放在 `packages/` 底下。
 
 ### 儲存 `storage/`
 
@@ -136,7 +136,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - 打包服務入口不載入擷取程式：從 `src/packager_app.py` 出發的匯入鏈（含寫在函式裡的匯入，以及匯入子模組時一併載入的上層套件）不能包含 `extraction` 或 `playwright`。換入口的好處建立在打包服務不載入 Playwright 上，違反時測試會列出完整的匯入鏈與每一步的檔案與行號
 - 照片函式入口不載入打包 worker 與打包規則：從 `src/app.py` 出發的匯入鏈（展開方式同上）不能包含 `packager.worker` 與 `packager.service`。打包只經 `packager.client` 同步呼叫打包服務，照片函式一載入它們，就會又註冊打包 worker、又能自己建立打包；違反時同樣列出完整的匯入鏈與每一步的檔案與行號
 - 任務服務入口只載入任務程式：從 `src/job_service_app.py` 出發的匯入鏈（展開方式同上）不能包含 `extraction`、`packager`、`routes` 底下的模組與 `playwright`。任務服務只做任務的讀取與收斂，載入這些模組只會讓它帶著不相干的程式冷啟動，各函式的邊界也會重新混在一起；違反時同樣列出完整的匯入鏈與每一步的檔案與行號
-- 打包服務入口不載入任務規則與任務儲存：從 `src/packager_app.py` 出發的匯入鏈（展開方式同上）不能包含 `jobs.service` 與 `jobs.repository`。打包服務只經 `jobs.client` 向任務服務取得任務，一載入它們，就可能繞過任務服務直接讀寫 `jobs/`（第二個 PR 會收回打包服務角色的 `jobs/*` 權限）；違反時同樣列出完整的匯入鏈與每一步的檔案與行號
+- 打包服務入口不載入任務規則與任務儲存：從 `src/packager_app.py` 出發的匯入鏈（展開方式同上）不能包含 `jobs.service` 與 `jobs.repository`。打包服務只經 `jobs.client` 向任務服務取得任務，一載入它們，就可能繞過任務服務直接讀寫 `jobs/`；打包服務角色已沒有任何 `jobs/*` 權限，這樣的讀寫在正式環境會被 S3 以 `AccessDenied` 擋下，這條邊界測試讓問題在合併前就失敗，不必等到部署後才發現；違反時同樣列出完整的匯入鏈與每一步的檔案與行號
 - 程式裡以 `jobs/`、`packages/` 開頭的字串常數（不含 docstring 與註解）只能出現在 `src/storage/keys.py`，存放位置只定義一次
 - `src` 底下的 job_store 資料夾已經移除，裡面不能再有任何 `.py` 檔
 - 這些規則由 `tests/test_architecture_boundaries.py` 看守（用 `ast` 解析原始碼，不需要 AWS 設定），違反時會列出違規的檔案與行號
@@ -171,14 +171,14 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
   各步驟的測試、預覽變更清單與回復順序（要先 revert 第三個 PR，再 revert 第二個）見 `infra/README.md` 的「打包服務拆分的部署順序」。
 - **任務服務函式與兩個 PR 的部署順序**：同一份模板還定義任務服務函式 `<stack 名稱>-python-jobs`（與另外兩支函式同一個映像，以 `ImageConfig.Command` 換成 `job_service_app.lambda_handler`，1024 MB、10 秒、`/tmp` 512 MB，環境變數只有 `S3_BUCKET_NAME` 與 `DEBUG_MODE`，有自己的角色 `<stack 名稱>-python-jobs-role` 與日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`，並匯出 `<環境>-JobServiceFunctionArn`，目前沒有匯入方，預留給之後的 API 路由）。角色只有寫自己的日誌、`jobs/*` 的 `s3:GetObject` 與 `s3:PutObject`、整個 bucket 的 `s3:ListBucket`，不能呼叫任何函式，也沒有 `packages/*` 的權限。打包服務靠環境變數 `JOB_SERVICE_FUNCTION_NAME`（值是任務服務函式的名稱，由模板以 `!Ref` 提供，只有打包服務函式有）找到它，並有呼叫它的權限（Sid `LambdaJobServiceInvoke`）；沒設定或是空字串時 `jobs/client.py` 拋出 `RuntimeError`。拆分分成兩個 PR 依序上線：
-  1. 第一個（後端 2.2.2）：新增任務服務函式、角色、日誌群組與匯出；打包服務多了 `JOB_SERVICE_FUNCTION_NAME` 與呼叫權限，程式改經任務服務。打包服務角色**暫時保留** `jobs/*` 的讀寫（`S3JobStorage`）。
-  2. 第二個（後端 2.2.3，第一個 PR 正式部署並確認後才合併）：移除打包服務角色的 `S3JobStorage`，從此打包服務沒有任何 `jobs/*` 權限。
+  1. 第一個（已完成，後端 2.2.2，2026-12-15 正式部署）：新增任務服務函式、角色、日誌群組與匯出；打包服務多了 `JOB_SERVICE_FUNCTION_NAME` 與呼叫權限，程式改經任務服務。當時打包服務角色仍保留 `jobs/*` 的讀寫（`S3JobStorage`），讓部署當下還在執行的舊程式照常讀 `jobs/`。
+  2. 第二個（已完成，後端 2.2.3；第一個 PR 正式部署並確認後才合併）：移除打包服務角色的 `S3JobStorage` 與相關的暫時註解，從此打包服務沒有任何 `jobs/*` 權限，photo-resources 模板裡 `jobs/*` 只剩照片函式的受管政策與任務服務的角色有。合約測試斷言打包服務角色沒有任何 `jobs/*` 動作。
 
   分兩個 PR 的原因：同一次 stack 更新裡，函式的程式與角色的權限不保證同時生效，部署當下正在執行的打包服務呼叫還是舊程式，會直接讀 `jobs/`。分開後，舊程式在收回權限前就已經停止。不必像打包服務拆分的第三個 PR 等 6 小時：Lambda 處理排隊中的非同步事件時，執行的是函式當下的程式，所以第一個 PR 部署後，排隊中的打包 worker 事件都由新程式（經任務服務）處理。
 
   對外行為不變，只多一種失敗：任務服務沒有並行名額時，`package` 回 503「打包服務忙碌中，請稍後再試。」，已排入的打包 worker 把打包標成 `failed`（錯誤是同一句訊息，不下載圖片）。一次 `package` 請求在呼叫任務服務的期間同時佔 3 個並行名額（照片函式、打包服務、任務服務），打包 worker 開始時還會再呼叫一次任務服務。
 
-  各步驟的測試、預覽變更清單與回復順序（要先 revert 第二個 PR，再 revert 第一個；revert 第一個 PR 後，因為刪除政策是 `RetainExceptOnCreate`，任務服務的函式、角色與日誌群組會留在帳戶裡）見 `infra/README.md` 的「任務服務拆分的部署順序（兩個 PR）」。
+  各步驟的測試、預覽變更清單與回復順序（要先 revert 第二個 PR，再 revert 第一個；revert 第一個 PR 後，因為刪除政策是 `RetainExceptOnCreate`，任務服務的函式、角色與日誌群組會留在帳戶裡）見 `infra/README.md` 的「任務服務拆分的部署順序（兩個 PR）」。第二個 PR 收回權限之後，目前的模板不能搭配早於 `backend-v2.2.2` 的映像（舊程式會直接讀 `jobs/`，被 S3 以 `AccessDenied` 擋下，所有打包都會失敗），回復的下限見同一份文件的「回復的下限」。
 - 後端程式、photo-resources 模板（`infra/photo-resources.yaml`）或它的正式參數檔（`infra/params/prod-photo-resources.json`）有變動，都要 bump `pyproject.toml` 的 `project.version`，否則 Backend CD 只會略過並以 notice 列出尚未部署的變更，不會部署。API Gateway 的模板（`infra/platform/api-gateway.yaml`）或它的正式參數檔（`infra/params/prod-api-gateway.json`）有變動，要 bump `infra/platform/VERSION`，由 Platform CD 部署，不必 bump 後端版號。兩條 CD 只套用正式參數檔：只改測試參數檔（`infra/params/test-*.json`）時，合併到 `main` 後以 Deploy Test 套用到測試環境（Deploy Test 的模板與參數檔一律取自 `main`），不必 bump 正式版號。改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），它會一併更新 `uv.lock` 裡記錄的專案版號；手動改了 `pyproject.toml` 的版號就要接著執行 `uv lock`，否則 CI 的 `uv sync --locked` 會失敗（`tests/test_build_config_versions.py` 也會檢查兩邊的版號是否相同）。
 - 新增或調整路由時，Lambda 的路由在 `src/routes/`，API Gateway 的路由與呼叫權限在 `infra/platform/api-gateway.yaml`，兩個檔案都要改，兩個版號也都要 bump（後端 `pyproject.toml` 與 `infra/platform/VERSION`）。要照順序分成兩個 PR：先合併並發布後端（handler 上線），確認 Backend CD 部署成功後，再以另一個 PR bump 平台版號加路由（規則見 `infra/README.md` 的「三條發版線的部署順序」；同一個 PR 同時 bump 兩個版號時，兩條 CD 同時執行、不保證順序）。
 

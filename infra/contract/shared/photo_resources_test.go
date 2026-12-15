@@ -625,7 +625,7 @@ func TestPhotoResourcesTestEnvironmentPolicies(t *testing.T) {
 // 模板裡沒有任何 AWS::S3::Bucket 資源；模板的任何文字只要含 PhotoBucketName，就必須剛好是匯入的名稱 ${Environment}-PhotoBucketName
 // (所以沒有 PhotoBucketName 參數，也沒有 Ref 它或 ${PhotoBucketName} 的寫法)，也不含正式儲存桶的名稱 naver-blog-download-jobs；
 // 每個含 S3 ARN (s3:::) 的文字都以匯入的 ${BucketName} 組成，並且至少有一個這樣的文字 (避免檢查沒有對象時默默通過)；
-// 整份模板匯入的名稱剛好十一處 (照片函式、打包服務函式與任務服務函式各一個 S3_BUCKET_NAME，照片函式的受管政策兩個 S3 權限 (jobs/* 與儲存桶列舉)，打包服務角色的內嵌政策四個 S3 權限 (jobs/*、packages/*、中斷上傳清除與儲存桶列舉)，任務服務角色的內嵌政策兩個 S3 權限 (jobs/* 與儲存桶列舉))，每一處都是 ${Environment}-PhotoBucketName。
+// 整份模板匯入的名稱剛好十處 (照片函式、打包服務函式與任務服務函式各一個 S3_BUCKET_NAME，照片函式的受管政策兩個 S3 權限 (jobs/* 與儲存桶列舉)，打包服務角色的內嵌政策三個 S3 權限 (packages/*、中斷上傳清除與儲存桶列舉，沒有 jobs/*)，任務服務角色的內嵌政策兩個 S3 權限 (jobs/* 與儲存桶列舉))，每一處都是 ${Environment}-PhotoBucketName。
 // 兩個環境化簡後的值，由 TestPhotoResourcesFunctionEnvironmentVariables 與兩個政策的測試檢查。
 func TestPhotoResourcesBucketNameComesFromImport(t *testing.T) {
 	tpl := loadPhotoResources(t, photoResourcesStackTest, nil).Template
@@ -657,7 +657,7 @@ func TestPhotoResourcesBucketNameComesFromImport(t *testing.T) {
 
 	var imported []string
 	collectImportedNames(tpl.Document, &imported)
-	requireEqual(t, "照片服務資源模板匯入的名稱", imported, slices.Repeat([]string{bucketExportName}, 11))
+	requireEqual(t, "照片服務資源模板匯入的名稱", imported, slices.Repeat([]string{bucketExportName}, 10))
 }
 
 // spectra-scenario: infrastructure-environments / Keep the bucket in the photo storage template
@@ -1305,13 +1305,12 @@ func TestPackagerRoleDefinition(t *testing.T) {
 // spectra-scenario: infrastructure-environments / Grant bucket listing in production without a condition
 //
 // TestPackagerRoleInlinePolicy 確認打包服務角色的內嵌政策，每個 statement 逐一比對 (動作與資源都不多不少)：
-// 只能寫入自己的日誌群組 (沒有 logs:CreateLogGroup)；jobs/* 與 packages/* 的 s3:GetObject 與 s3:PutObject
+// 只能寫入自己的日誌群組 (沒有 logs:CreateLogGroup)；packages/* 的 s3:GetObject 與 s3:PutObject
 // (不列 s3:HeadObject：檢查 ZIP 是否存在的 HeadObject 由 s3:GetObject 授權)；
 // 兩個環境都有整個儲存桶的 s3:ListBucket (statement S3BucketObjectCheck)，測試環境另有 packages/* 的 s3:AbortMultipartUpload；
 // 只能呼叫自己 (statement LambdaSelfInvoke) 與同一個 stack 的任務服務函式 (statement LambdaJobServiceInvoke)，兩者都含 :*。
 // S3 資源的 ARN 由匯入的 <環境>-PhotoBucketName 組成，沒有 s3:*，也沒有整個儲存桶所有物件的權限。
-// 注意：S3JobStorage (jobs/*) 是第一個 PR 暫時保留的權限，spec 要求打包服務沒有任何 jobs/* 權限 (見 TestPackagerRoleS3Access 的說明)，
-// 第二個 PR (任務 2.1) 移除 S3JobStorage 時，這裡的預期清單也要同步拿掉 S3JobStorage。
+// 預期清單沒有 S3JobStorage：spec 要求打包服務沒有任何 jobs/* 權限，任務只經任務服務讀取 (逐動作的斷言見 TestPackagerRoleS3Access)。
 func TestPackagerRoleInlinePolicy(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
@@ -1320,8 +1319,6 @@ func TestPackagerRoleInlinePolicy(t *testing.T) {
 
 			want := []policyStatement{
 				newStatement("WriteOwnLogs", []string{"logs:CreateLogStream", "logs:PutLogEvents"}, []string{logGroupArnPrefix + "/aws/lambda/" + derivedPackagerName + ":*"}),
-				// 暫時保留 (第一個 PR)：第二個 PR (任務 2.1) 移除模板的 S3JobStorage 後，這一列也要刪掉。
-				newStatement("S3JobStorage", []string{"s3:GetObject", "s3:PutObject"}, []string{bucketArn + "/jobs/*"}),
 				newStatement("S3PackageStorage", []string{"s3:GetObject", "s3:PutObject"}, []string{bucketArn + "/packages/*"}),
 			}
 			if stack == photoResourcesStackTest {
@@ -1401,9 +1398,10 @@ func s3AccessByResource(t *testing.T, what, stack string, statements []policySta
 // 兩個環境都有整個儲存桶的 ListBucket。
 // 任務服務：兩個環境的 jobs/* 都是 GetObject 與 PutObject，完全沒有 packages/* 的權限，整個儲存桶只有 ListBucket。
 //
-// 目前和 spec 不同的地方 (第一個 PR 暫時保留)：spec 的 S3 表要求打包服務 jobs/* 是 none (正式與測試兩列)，
-// 但第一個 PR 保留了打包服務角色的 S3JobStorage，所以下表的打包服務兩列仍然是 jobs/* 可讀寫。
-// 第二個 PR (任務 2.1) 移除 S3JobStorage 之後，要把這兩列的 jobs/* 整組拿掉，改成斷言打包服務沒有任何 jobs/* 動作，spec 的表才完整成立。
+// 打包服務的 jobs/* 在 spec 的 S3 表是 none (正式與測試兩列)：預期的分組裡沒有 jobs/* 這一組，
+// 而且對打包服務角色 (roleID 是 packagerRoleID 的兩列) 另外明確斷言「結果裡沒有 jobs/* 這一組」，失敗訊息會直接指出打包服務不該碰 jobs/*。
+// 只要打包服務角色的任何 S3 statement 有 jobs/* 的動作，這兩處斷言都會失敗；
+// 資源是整個儲存桶所有物件 (/*) 或其他前綴時，s3AccessByResource 本身就會回報錯誤，所以不會用別的寫法繞過。
 func TestPackagerRoleS3Access(t *testing.T) {
 	wantAccess := []struct {
 		// stack 是 photo-resources stack 的名稱。
@@ -1415,11 +1413,10 @@ func TestPackagerRoleS3Access(t *testing.T) {
 		// want 是這個角色允許的 S3 動作，依資源分組 (排序，沒有任何動作的組不列)。
 		want map[string][]string
 	}{
-		// 打包服務的 jobs/* 是第一個 PR 暫時保留的權限：spec 要求 none，第二個 PR (任務 2.1) 才拿掉這一組。
+		// 打包服務沒有任何 jobs/* 動作 (spec 的 S3 表：none)。
 		{
 			photoResourcesStackProd, packagerRoleID, "正式的打包服務角色",
 			map[string][]string{
-				s3JobsKey:     {"s3:GetObject", "s3:PutObject"},
 				s3PackagesKey: {"s3:GetObject", "s3:PutObject"},
 				s3BucketKey:   {"s3:ListBucket"},
 			},
@@ -1431,11 +1428,10 @@ func TestPackagerRoleS3Access(t *testing.T) {
 				s3BucketKey: {"s3:ListBucket"},
 			},
 		},
-		// 打包服務的 jobs/* 是第一個 PR 暫時保留的權限：spec 要求 none，第二個 PR (任務 2.1) 才拿掉這一組。
+		// 打包服務沒有任何 jobs/* 動作 (spec 的 S3 表：none)。
 		{
 			photoResourcesStackTest, packagerRoleID, "測試的打包服務角色",
 			map[string][]string{
-				s3JobsKey:     {"s3:GetObject", "s3:PutObject"},
 				s3PackagesKey: {"s3:AbortMultipartUpload", "s3:GetObject", "s3:PutObject"},
 				s3BucketKey:   {"s3:ListBucket"},
 			},
@@ -1468,6 +1464,12 @@ func TestPackagerRoleS3Access(t *testing.T) {
 			view := loadPhotoResources(t, want.stack, nil)
 			got := s3AccessByResource(t, want.roleName, want.stack, view.roleStatements(t, want.roleID))
 			requireEqual(t, want.roleName+" 允許的 S3 動作 (依資源分組)", got, want.want)
+			// 打包服務角色：不能有任何 jobs/* 的動作 (任務只經任務服務讀取)，結果裡不能有 jobs/* 這一組。
+			if want.roleID == packagerRoleID {
+				if actions, hasJobs := got[s3JobsKey]; hasJobs {
+					t.Errorf("%s 不應該有任何 jobs/* 的 S3 動作 (打包服務只經任務服務讀取任務)，實際有 %q", want.roleName, actions)
+				}
+			}
 		})
 	}
 }
