@@ -243,7 +243,7 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 
 ## 本機操作身分
 
-本機有兩個 IAM user，各自限定範圍。兩者都是長期金鑰，只在需要時使用；金鑰只存在自己電腦的 AWS profile 裡，不進 repo。
+本機有兩個 IAM user，各自限定範圍。兩者都是長期金鑰，只在需要時使用；金鑰只存在自己電腦的 AWS profile 裡，不進 repo。另有一個只能讀取的確認用身分 `naver-readonly`（2026-12-15 起），經 IAM Identity Center 登入、沒有長期金鑰，部署後確認與日常查詢都用它（見下方「確認用的唯讀身分」）。
 
 `naver-prod-deployer` 的 access key 平時是停用狀態（2026-12-03 起），要操作正式環境或帳戶基礎 stack 時，再由帳戶擁有者暫時啟用。**過渡狀態：帳戶擁有者目前仍以本機具名 profile `naver-root` 的 root access key 執行 root 才能做的操作**（例如更新兩個 deployer 的政策、啟用或停用金鑰）。root 金鑰無法用 IAM 政策或權限邊界限縮，一旦外洩影響整個帳戶，所以這不是長期做法。後續變更（與「改用專案專屬標籤鍵」同一個基礎設施變更）會：
 
@@ -260,8 +260,8 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 
 | 身分 | 用途 | 範圍 | 使用規則 |
 | --- | --- | --- | --- |
-| `naver-test-deployer`（政策 `NaverTestDeployerPolicy`） | 本機部署與操作測試環境 | 操作 `test-photo-storage`、`test-photo-resources`、`test-ai-parser`、`test-api-gateway` 四個 stack（`test-photo-storage` 含建立、資源匯入與更新；另有 `ListImports`、漂移偵測、stack 事件與資源的讀取，以及測試 bucket 的 `head-bucket`）、推送測試 ECR 映像、把 `naver-cfn-exec-test` 交給 CloudFormation（`iam:PassRole`） | 部署時一律以 `--role-arn` 指定測試執行角色。**沒有 Lambda 列表、日誌讀取等權限**，這類讀取檢查改用暫時啟用的 `naver-prod-deployer` |
-| `naver-prod-deployer`（政策 `NaverProdDeployerPolicy`） | 匯入正式資源、部署帳戶基礎 stack、首次建立或重建 `prod-ai-parser`、AI 費用的緊急止血，以及其他緊急修復；也用於讀取檢查 | 操作 `prod-*` 與 `naver-account-bootstrap` stack（含開關 termination protection）、執行匯入、建立部署角色與執行角色、把 `naver-cfn-exec-prod` 交給 CloudFormation、讀取本專案涉及的服務設定與 CloudWatch 指標、修改本專案四個 ECR repository 的設定；**上線 AI 解析時新增的政策版本另外涵蓋**（原政策對 ECR、Lambda、API Gateway 與 Secrets Manager 除了 ECR 設定之外都只有讀取）：正式 Go repository 的建立、刪除與推送（含 `ecr:GetAuthorizationToken`）、`prod/` 之下 secret 的 `secretsmanager:DescribeSecret`（不能讀取內容）、`prod-ai-parser-*` 函式的 `lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`、正式 API stage 的 `apigateway:PATCH`（細節見下方）；**不能管理 OIDC provider，也不能修改帳戶內其他專案的資源** | **它能建立部署角色，權限屬於帳戶管理等級，不是受限身分**。平時停用 access key，只在上述情況暫時啟用，用完立刻停用；建議以 MFA 保護（目前政策沒有強制 MFA）；每次啟用前都要取得使用者同意 |
+| `naver-test-deployer`（政策 `NaverTestDeployerPolicy`） | 本機部署與操作測試環境 | 操作 `test-photo-storage`、`test-photo-resources`、`test-ai-parser`、`test-api-gateway` 四個 stack（`test-photo-storage` 含建立、資源匯入與更新；另有 `ListImports`、漂移偵測、stack 事件與資源的讀取，以及測試 bucket 的 `head-bucket`）、推送測試 ECR 映像、把 `naver-cfn-exec-test` 交給 CloudFormation（`iam:PassRole`） | 部署時一律以 `--role-arn` 指定測試執行角色。**沒有 Lambda 列表、日誌讀取等權限**，這類讀取檢查改用 `naver-readonly` |
+| `naver-prod-deployer`（政策 `NaverProdDeployerPolicy`） | 匯入正式資源、部署帳戶基礎 stack、首次建立或重建 `prod-ai-parser`、AI 費用的緊急止血，以及其他緊急修復。讀取檢查改用 `naver-readonly`，不必為此啟用 | 操作 `prod-*` 與 `naver-account-bootstrap` stack（含開關 termination protection）、執行匯入、建立部署角色與執行角色、把 `naver-cfn-exec-prod` 交給 CloudFormation、讀取本專案涉及的服務設定與 CloudWatch 指標、修改本專案四個 ECR repository 的設定；**上線 AI 解析時新增的政策版本另外涵蓋**（原政策對 ECR、Lambda、API Gateway 與 Secrets Manager 除了 ECR 設定之外都只有讀取）：正式 Go repository 的建立、刪除與推送（含 `ecr:GetAuthorizationToken`）、`prod/` 之下 secret 的 `secretsmanager:DescribeSecret`（不能讀取內容）、`prod-ai-parser-*` 函式的 `lambda:PutFunctionConcurrency` 與 `lambda:DeleteFunctionConcurrency`、正式 API stage 的 `apigateway:PATCH`（細節見下方）；**不能管理 OIDC provider，也不能修改帳戶內其他專案的資源** | **它能建立部署角色，權限屬於帳戶管理等級，不是受限身分**。平時停用 access key，只在上述情況暫時啟用，用完立刻停用；建議以 MFA 保護（目前政策沒有強制 MFA）；每次啟用前都要取得使用者同意 |
 
 兩個政策的內容以 IAM 裡的實際版本為準（政策由帳戶擁有者以 root 建立，不在 repo）。政策有 5 個版本的上限，更新時要先刪除不再使用的舊版本。
 
@@ -294,6 +294,51 @@ aws iam update-access-key --user-name naver-prod-deployer \
 export AWS_PROFILE=naver-prod-deployer
 aws sts get-caller-identity
 ```
+
+### 確認用的唯讀身分
+
+部署後確認（例如 change 的「合併後確認」任務）、查日誌與看設定，一律用本機 profile `naver-readonly`，不用 `naver-root`，也不為此啟用 `naver-prod-deployer`。它是 IAM Identity Center 的權限集 `NaverReadOnlyVerifier`，只指派給帳戶擁有者在這個帳戶的 Identity Center 使用者；登入時由 Identity Center 驗證（含 MFA 設定），拿到的是會自動到期的暫時憑證（工作階段 4 小時，Identity Center 的登入還有效時 CLI 會自動換新），電腦上沒有長期金鑰。
+
+權限只有讀取，而且限定本專案的資源：
+
+| 服務 | 能做的事 | 範圍 |
+| --- | --- | --- |
+| S3 | 列出 bucket、讀 bucket 設定（生命週期、加密、公開存取封鎖等）、讀物件 | 正式與測試 bucket；物件只限 `jobs/*` 與 `packages/*` |
+| CloudWatch Logs | 讀日誌、Logs Insights 查詢 | 本專案的日誌群組（`naver-blog-image-downloader`、`prod-photo-resources-*`、`prod-ai-parser-*`，以及對應的 `test-*`） |
+| CloudWatch | 讀指標與告警 | 全部（這些動作不能限定資源） |
+| CloudFormation | 讀 stack、事件、資源、模板與漂移結果 | 本專案的九個 stack；列出 stack 與匯出值不限 |
+| Lambda | 讀函式設定、並行上限、版本、別名與資源政策 | 本專案的函式；**不能 `ListFunctions`**（它會連其他專案函式的環境變數一起回傳） |
+| IAM | 讀角色與政策、`SimulatePrincipalPolicy` | 本專案的函式角色、部署角色與執行角色；帳戶自訂的政策 |
+
+沒有任何寫入、刪除、呼叫函式或讀取 secret 內容的權限，也沒有 API Gateway 的讀取（無法只限定本專案的 API；需要時再加）。政策內容以 Identity Center 裡的版本為準（不在 repo），建立前以 IAM 政策模擬器確認過：該允許的讀取都允許，寫入、刪除與範圍外的讀取都拒絕。
+
+本機設定（`~/.aws/config`，只有登入網址、帳號與角色名稱，沒有金鑰）：
+
+```ini
+[sso-session naver]
+sso_start_url = https://<Identity Store ID>.awsapps.com/start
+sso_region = ap-northeast-1
+sso_registration_scopes = sso:account:access
+
+[profile naver-readonly]
+sso_session = naver
+sso_account_id = <帳號>
+sso_role_name = NaverReadOnlyVerifier
+region = ap-northeast-1
+output = json
+```
+
+使用方式：
+
+```bash
+# 登入（會開瀏覽器）；登入過期時再執行一次
+aws sso login --profile naver-readonly
+
+# 之後的查詢都指定這個 profile
+aws sts get-caller-identity --profile naver-readonly
+```
+
+修改權限：帳戶擁有者以 Identity Center 的管理身分（過渡期間是 `naver-root`）執行 `aws sso-admin put-inline-policy-to-permission-set` 換掉政策，再執行 `aws sso-admin provision-permission-set` 把新政策套用到帳戶；改之前同樣先用政策模擬器確認，並把差異給使用者看。撤銷：刪除帳戶指派（`delete-account-assignment`）與權限集（`delete-permission-set`），帳戶裡的 `AWSReservedSSO_NaverReadOnlyVerifier_*` 角色會一併移除。
 
 ## CI／CD 與一致性檢查
 
@@ -867,7 +912,7 @@ Go 函式只在初始化時讀取一次金鑰，所以新建立的執行環境�
 
 ## 本機操作正式環境與帳戶基礎 stack
 
-正式 stack 平常只由 CD 更新：`prod-photo-storage` 與 `prod-api-gateway` 由 Platform CD，`prod-photo-resources` 由 Backend CD，`prod-ai-parser` 由 Backend Go CD。本機操作正式環境只用於：部署帳戶基礎 stack、首次建立 `prod-ai-parser`、重新匯入（含 `prod-photo-storage`）、緊急回復與緊急關閉，以及讀取檢查，一律使用暫時啟用的 `naver-prod-deployer`，並經正式執行角色。
+正式 stack 平常只由 CD 更新：`prod-photo-storage` 與 `prod-api-gateway` 由 Platform CD，`prod-photo-resources` 由 Backend CD，`prod-ai-parser` 由 Backend Go CD。本機操作正式環境只用於：部署帳戶基礎 stack、首次建立 `prod-ai-parser`、重新匯入（含 `prod-photo-storage`）、緊急回復與緊急關閉，一律使用暫時啟用的 `naver-prod-deployer`，並經正式執行角色。讀取檢查用 `naver-readonly`（見「確認用的唯讀身分」）。
 
 ### 首次建立 `prod-ai-parser`
 
