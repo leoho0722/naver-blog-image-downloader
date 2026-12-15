@@ -702,16 +702,41 @@ def freeze_time(test_case, now: float) -> FrozenClock:
     return clock
 
 
-def api_request(body: dict[str, Any], *, path: str = "/api/photos", method: str = "POST", stage: str = "$default"):
-    """建立 API Gateway v2（HTTP API）格式的請求事件，body 以 JSON 字串放入"""
-    return {
+def api_request(
+    body: dict[str, Any] | None,
+    *,
+    path: str = "/api/photos",
+    method: str = "POST",
+    stage: str = "$default",
+    route_key: str | None = None,
+    path_parameters: dict[str, str] | None = None,
+):
+    """建立 API Gateway v2（HTTP API）格式的請求事件
+
+    body 是 dict 時以 JSON 字串放進事件；是 None 時事件的 body 也是 None，用來模擬沒有請求內容的請求（例如 GET）。
+
+    Args:
+        body: 請求內容，dict 會轉成 JSON 字串；None 代表沒有請求內容
+        path: 請求路徑，放進 rawPath 與 requestContext.http.path；沒給 route_key 時，routeKey 也由它組成
+        method: HTTP 方法，放進 requestContext.http.method；沒給 route_key 時，routeKey 也由它組成
+        stage: API Gateway 的 stage 名稱，放進 requestContext.stage
+        route_key: 路由鍵，例如 "GET /api/jobs/{job_id}"；沒給時用 "<method> <path>"
+        path_parameters: 路徑參數，例如 {"job_id": "j1"}；有給才放進事件的 pathParameters，沒給時事件不含這個欄位
+
+    Returns:
+        符合 API Gateway v2 格式的事件 dict
+    """
+    event = {
         "version": "2.0",
-        "routeKey": f"{method} {path}",
+        "routeKey": f"{method} {path}" if route_key is None else route_key,
         "rawPath": path,
         "requestContext": {"http": {"method": method, "path": path}, "stage": stage},
-        "body": json.dumps(body, ensure_ascii=False),
+        "body": None if body is None else json.dumps(body, ensure_ascii=False),
         "isBase64Encoded": False,
     }
+    if path_parameters is not None:
+        event["pathParameters"] = path_parameters
+    return event
 
 
 def lambda_context(
