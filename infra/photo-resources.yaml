@@ -312,7 +312,7 @@ Resources:
 
   # 打包服務函式的執行角色。權限只來自一份內嵌政策，不附加任何受管政策
   # (帳戶基礎 stack 不放行新的受管政策，打包服務也就不需要)。
-  # 打包服務暫時還要讀寫 jobs/ (任務文件與打包紀錄)，等任務服務拆出來之後才會收回這項權限。
+  # 打包服務暫時還要讀寫 jobs/ (讀任務文件，以及讀到逾期的處理中任務時改成失敗)，等任務服務拆出來之後才會收回這項權限。
   PackagerRole:
     Type: AWS::IAM::Role
     DeletionPolicy: RetainExceptOnCreate

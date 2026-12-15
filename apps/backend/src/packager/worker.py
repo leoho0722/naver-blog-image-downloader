@@ -14,6 +14,9 @@ from jobs import service as job_service
 from packager import archive, fetcher, repository, selection, service
 from workers import worker
 
+# 打包 log 存不進 S3 時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
+_LOG_NOT_SAVED_EVENT = "package_log_not_saved"
+
 
 @worker("package")
 def handle_package_worker(event, context):
@@ -115,4 +118,12 @@ def handle_package_worker(event, context):
         helper.debug_print(f"打包失敗: {package_id}，錯誤: {e}")
         repository.update_package(package_id, PackageStatus.FAILED, {"error": str(e)})
     finally:
-        repository.save_package_log(package_id, helper.get_logs())
+        try:
+            repository.save_package_log(package_id, helper.get_logs())
+        except Exception as error:
+            # 打包 log 只是除錯資料，打包結果早就寫進打包文件了。如果讓例外往外拋，
+            # Lambda 會重試，把整個打包（下載、打包、上傳）重做一遍，所以只印一行紀錄、照常結束。
+            # 紀錄只放例外的類別名稱，不放錯誤訊息，避免把 bucket、key 這類內容帶進日誌
+            helper.log_event(
+                {"event": _LOG_NOT_SAVED_EVENT, "package_id": package_id, "error_type": type(error).__name__}
+            )

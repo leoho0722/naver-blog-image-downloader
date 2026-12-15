@@ -82,9 +82,9 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - `src/packager/archive.py` — 把下載好的圖片寫成 ZIP，回傳檔案大小
 - `src/packager/repository.py` — 打包文件、快取索引、ZIP 上傳與存在檢查、預先簽名下載連結、打包 log
 - `src/packager/service.py` — 快取能否重用、建立並派送打包、查詢打包狀態、不能打包時的拒絕訊息（`rejection_message`，依任務種類與狀態共四種）
-- `src/packager/worker.py` — 註冊為 `package` 的打包 worker，只負責串起流程：取任務、選圖、下載、寫 ZIP、上傳、更新狀態
+- `src/packager/worker.py` — 註冊為 `package` 的打包 worker，只負責串起流程：取任務、選圖、下載、寫 ZIP、上傳、更新狀態、保存打包 log
 
-跨套件取得任務一律經 `jobs.service`，不直接讀 `jobs.repository`，否則會繞過逾時收斂（AI 與一般任務都有）。打包服務暫時直接讀寫 `jobs/`（任務服務拆出後才收回），所以它的角色在 `jobs/*` 也有讀寫權限。
+跨套件取得任務一律經 `jobs.service`，不直接讀 `jobs.repository`，否則會繞過逾時收斂（AI 與一般任務都有）。打包服務暫時直接讀寫 `jobs/`（讀任務，以及讀到逾期的處理中任務時改成失敗；任務服務拆出後才收回），所以它的角色在 `jobs/*` 也有讀寫權限。打包自己的資料（打包文件、ZIP、快取索引、打包 log）都放在 `packages/` 底下。
 
 ### 儲存 `storage/`
 
@@ -125,7 +125,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 | 打包結果 | `packages/{package_id}/{package_id}_results.json` |
 | ZIP | `packages/{package_id}/images.zip` |
 | 快取索引 | `packages/cache/{cache_key}.json` |
-| 打包 log | `jobs/{package_id}/{package_id}_logs.json`（放錯的位置，由 #72 處理） |
+| 打包 log | `packages/{package_id}/{package_id}_logs.json` |
 
 - S3 一般讀取只把 `NoSuchKey` 當成不存在。照片函式與打包服務的執行角色在每個環境都有整個 bucket 的 `s3:ListBucket`，所以讀不到物件時 S3 回 `NoSuchKey`。寬鬆讀取（快取索引與 ZIP 存在檢查）照舊把任何 S3 錯誤當成沒有快取，理由是快取讀取失敗時重新打包，不讓整個請求失敗
 
@@ -224,6 +224,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
    - `IMAGE_HOSTS` 缺少或不合法（空白、重複，或含三個核准主機以外的主機）：打包標成 `failed`，不發出任何下載請求
    - 被擋時以 `helper.log_event` 印出一行 JSON：`{"event": "image_host_blocked", "package_id", "job_id", "parser": "ai"|"regular", "stage": "url"|"redirect", "scheme", "host"}`，不受 `DEBUG_MODE` 影響，同一筆也寫進打包 log（多一個 `timestamp`）；可用 CloudWatch Logs Insights 以 `event = "image_host_blocked"` 篩選。**這筆紀錄寫在打包服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組**，查詢時要選打包服務的日誌群組
    - 部落客嵌入的外部網站圖片（例如 `www.revu.net` 的業配聲明圖）依設計被擋，不會出現在 ZIP
+   - 打包 log：不論完成或失敗，worker 結束時都把這次的紀錄存到 `packages/{package_id}/{package_id}_logs.json`（內容是 `{"package_id", "logs"}`）。存不進 S3 時不讓 worker 失敗（否則 Lambda 會重試，把整個打包重做一遍），改以 `helper.log_event` 印出一行 `{"event": "package_log_not_saved", "package_id", "error_type"}`（`error_type` 是例外的類別名稱，不含錯誤訊息），不受 `DEBUG_MODE` 影響；這筆紀錄同樣寫在打包服務函式的日誌群組，可用 CloudWatch Logs Insights 以 `event = "package_log_not_saved"` 查詢
 3. **輪詢**（`action: "package_status"`）：照片函式先檢查 `package_id`（缺少、空字串或不是字串回 400），再經 `packager.client.get_package` 呼叫打包服務；打包服務以 `package_id` 查詢打包文件（`packager.service.get_status`）→ 照片函式回傳打包狀態，completed 時附上新產生的 pre-signed URL（有效期 1 小時）；打包不存在回 404，打包服務被節流回 503（Web 對唯讀請求遇到 503 會自動重試），failed 回 500 並附上 `error`
 
 ## 開發慣例

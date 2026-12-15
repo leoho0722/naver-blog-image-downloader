@@ -128,12 +128,11 @@ def download_url(package_id: str) -> str:
 def save_package_log(package_id: str, logs: list[dict]):
     """把打包 worker 的 debug log 寫入 S3
 
-    注意：照現況保留兩件事，之後由 GitHub issue #72 一併處理——
-    存放位置在 jobs 目錄底下（見 storage.keys.package_log_key），以及文件的欄位名稱仍叫 job_id
-    （值其實是打包任務 ID），所以這裡不能改成 package_id。
+    存放位置見 storage.keys.package_log_key（packages/{package_id}/{package_id}_logs.json），
+    文件內容是 {"package_id": 打包任務 ID, "logs": debug log 列表}。
 
     Args:
         package_id (str): 打包任務 ID
         logs (list[dict]): debug log 列表，每筆包含 timestamp 與 message
     """
-    s3.write_json(keys.package_log_key(package_id), {"job_id": package_id, "logs": logs})
+    s3.write_json(keys.package_log_key(package_id), {"package_id": package_id, "logs": logs})

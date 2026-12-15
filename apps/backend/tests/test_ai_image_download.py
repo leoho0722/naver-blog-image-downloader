@@ -38,8 +38,8 @@ JOB_KEY = f"jobs/{JOB_ID}/{JOB_ID}_results.json"
 PACKAGE_STATE_KEY = f"packages/{PACKAGE_ID}/{PACKAGE_ID}_results.json"
 # 打包 ZIP 在 S3 的 key
 PACKAGE_ZIP_KEY = f"packages/{PACKAGE_ID}/images.zip"
-# 打包 log 在 S3 的 key：沿用任務的 jobs/ 前綴
-PACKAGE_LOG_KEY = f"jobs/{PACKAGE_ID}/{PACKAGE_ID}_logs.json"
+# 打包 log 在 S3 的 key：和打包文件放在同一個 packages/ 資料夾
+PACKAGE_LOG_KEY = f"packages/{PACKAGE_ID}/{PACKAGE_ID}_logs.json"
 # 圖片網址或轉址目的地被核准主機檢查擋下時，寫進標準輸出與打包 log 的事件名稱
 BLOCKED_EVENT = "image_host_blocked"
 # 直接呼叫 download_images 的測試帶入的紀錄欄位，和打包 worker 帶入的欄位相同

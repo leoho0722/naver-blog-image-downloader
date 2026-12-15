@@ -68,8 +68,8 @@ def extraction_log_key(job_id: str) -> str:
 
 
 def package_log_key(package_id: str) -> str:
-    """回傳打包 worker 執行 log 在 S3 的位置（沿用任務的 jobs/ 前綴，而不是 packages/）"""
-    return f"jobs/{package_id}/{package_id}_logs.json"
+    """回傳打包 worker 執行 log 在 S3 的位置（和打包文件放在同一個 packages/ 資料夾）"""
+    return f"packages/{package_id}/{package_id}_logs.json"
 
 
 def status_request_body(job_id: str) -> dict:
@@ -143,23 +143,25 @@ class LogScopeTestCase(unittest.TestCase):
         """
         self.assertEqual(entries_mentioning(logs, identifier), [], f"紀錄裡不該出現{meaning}「{identifier}」")
 
-    def assert_stored_log(self, backend: Backend, key: str, owner_id: str) -> list[dict]:
+    def assert_stored_log(self, backend: Backend, key: str, id_field: str, owner_id: str) -> list[dict]:
         """檢查 S3 上的 worker log 文件格式正確，回傳裡面的紀錄列表
 
-        文件只有 job_id 與 logs 兩個欄位：job_id 是 owner_id（擷取 log 放任務 ID，打包 log 放打包 ID），
-        logs 是列表而且至少一筆。文件不存在時 read_json 會直接拋出 KeyError，測試就失敗。
+        文件只有兩個欄位：識別碼欄位與 logs。擷取 log 的識別碼欄位是 job_id（放任務 ID），
+        打包 log 的識別碼欄位是 package_id（放打包 ID）。logs 是列表而且至少一筆。
+        文件不存在時 read_json 會直接拋出 KeyError，測試就失敗。
 
         Args:
             backend: 接上替身的後端
             key: log 文件在 S3 的位置
-            owner_id: log 文件應該記載的 job_id
+            id_field: log 文件裡識別碼欄位的名稱（擷取 log 是 job_id，打包 log 是 package_id）
+            owner_id: 識別碼欄位應該記載的值
 
         Returns:
             log 文件裡的紀錄列表
         """
         stored_log = backend.s3.read_json(key)
-        self.assertEqual(set(stored_log), {"job_id", "logs"})
-        self.assertEqual(stored_log["job_id"], owner_id)
+        self.assertEqual(set(stored_log), {id_field, "logs"})
+        self.assertEqual(stored_log[id_field], owner_id)
         self.assertIsInstance(stored_log["logs"], list)
         self.assertGreaterEqual(len(stored_log["logs"]), 1)
         return stored_log["logs"]
@@ -263,7 +265,7 @@ class PhotoFunctionLogScopeTest(LogScopeTestCase):
         self.assertEqual(len(executed), 1)
         self.assertEqual(executed[0].payload["job_id"], job_a_id)
         self.assertEqual(backend.extraction.calls, [BLOG_URL])
-        logs = self.assert_stored_log(backend, extraction_log_key(job_a_id), job_a_id)
+        logs = self.assert_stored_log(backend, extraction_log_key(job_a_id), id_field="job_id", owner_id=job_a_id)
         # log 裡要有任務 A 自己的紀錄（worker 開始處理任務時寫的），下面「沒有任務 B」的檢查才不會因為 log 是空的而空過
         self.assertNotEqual(entries_mentioning(logs, job_a_id), [], "擷取 log 應該有任務 A 自己的紀錄")
         self.assert_no_entry_mentions(logs, JOB_B_ID, "任務 B 的 job_id")
@@ -345,7 +347,7 @@ class PackagingServiceLogScopeTest(LogScopeTestCase):
         self.assertIsNone(ignored)
         self.assertEqual(len(executed), 1)
         self.assertEqual(executed[0].payload["package_id"], package_id)
-        logs = self.assert_stored_log(backend, package_log_key(package_id), package_id)
+        logs = self.assert_stored_log(backend, package_log_key(package_id), id_field="package_id", owner_id=package_id)
         # log 裡要有打包 P 自己的紀錄（worker 開始打包時寫的），下面「沒有 other-job」的檢查才不會因為 log 是空的而空過
         self.assertNotEqual(entries_mentioning(logs, package_id), [], "打包 log 應該有打包 P 自己的紀錄")
         self.assert_no_entry_mentions(logs, OTHER_JOB_ID, "被忽略事件的 job_id")
