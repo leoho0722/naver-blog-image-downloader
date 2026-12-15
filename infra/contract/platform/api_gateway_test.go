@@ -3,6 +3,7 @@ package platform
 import (
 	"maps"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -73,6 +74,10 @@ const (
 	pythonArnExport = "PythonFunctionArn"
 	// goArnExport 是 Go 函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
 	goArnExport = "GoFunctionArn"
+	// jobServiceArnExport 是任務查詢函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
+	jobServiceArnExport = "JobServiceFunctionArn"
+	// packagerArnExport 是打包函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
+	packagerArnExport = "PackagerFunctionArn"
 	// throttleWholeStageCondition 是只在測試環境成立的條件名稱：整個 stage 節流。
 	throttleWholeStageCondition = "ThrottleWholeStage"
 	// throttleAiRouteCondition 是只在正式環境成立的條件名稱：只對 AI 路由節流，其他路由維持 stage 的預設設定。
@@ -94,6 +99,8 @@ const (
 	prodCorsOrigin = "https://leoho0722.github.io"
 	// prodCorsPreflightMethod 是正式 API 的預檢請求使用的 HTTP 方法，必須出現在允許的方法裡。
 	prodCorsPreflightMethod = "OPTIONS"
+	// prodCorsGetMethod 是正式 API 的任務查詢與打包狀態查詢路由使用的 HTTP 方法，必須出現在允許的方法裡。
+	prodCorsGetMethod = "GET"
 	// prodCorsPostMethod 是正式 API 的路由使用的 HTTP 方法，必須出現在允許的方法裡。
 	prodCorsPostMethod = "POST"
 	// prodCorsContentType 是正式 API 在加入 AI 路由之前就允許的請求標頭 (標頭一律小寫)。
@@ -104,6 +111,23 @@ const (
 
 // apiGatewayStacks 是 api-gateway 在兩個環境的 stack 名稱，多數檢查要對兩個環境各跑一次。
 var apiGatewayStacks = []string{apiGatewayStackTest, apiGatewayStackProd}
+
+var (
+	// prodCorsMethods 是正式 API 允許的方法，順序與模板的 Mappings 相同：GET、POST、OPTIONS。
+	prodCorsMethods = []string{prodCorsGetMethod, prodCorsPostMethod, prodCorsPreflightMethod}
+	// testCorsMethods 是測試 API 允許的方法，順序與模板的 Mappings 相同：GET、POST。
+	testCorsMethods = []string{prodCorsGetMethod, prodCorsPostMethod}
+)
+
+// pathParameterPattern 比對路由路徑裡的路徑參數，例如 {job_id}。
+var pathParameterPattern = regexp.MustCompile(`\{[^{}]*\}`)
+
+// sourceArnPath 把路由路徑裡的每個路徑參數換成 *，得到呼叫權限的 SourceArn 應該結尾的路徑：
+// 例如 /api/jobs/{job_id} 換成 /api/jobs/*。execute-api 的 ARN 用的是實際請求的路徑 (任務識別碼已經填進去)，
+// SourceArn 若寫成字面的 {job_id}，API Gateway 就沒有權限呼叫函式。
+func sourceArnPath(path string) string {
+	return pathParameterPattern.ReplaceAllString(path, "*")
+}
 
 // apiRouteRule 是 API 的一條路由，以及它專屬的整合與呼叫權限：每條路由各有自己的整合與權限，不共用。
 // 路由、整合與呼叫權限都不帶 Condition：兩個環境一律建立 (由 TestAPIGatewayResourceSet 檢查)。
@@ -116,7 +140,7 @@ type apiRouteRule struct {
 	PermissionID string
 	// RouteKey 是路由的 RouteKey，格式是「方法 路徑」。
 	RouteKey string
-	// Path 是路由的路徑，以斜線開頭，呼叫權限的 SourceArn 以它結尾。
+	// Path 是路由的路徑，以斜線開頭，可以含路徑參數 (例如 {job_id})；呼叫權限的 SourceArn 以它結尾，但路徑參數要換成 * (見 sourceArnPath)。
 	Path string
 	// FunctionExport 是整合與權限要匯入的函式 ARN 的 export 名稱，接在「<環境>-」之後。
 	FunctionExport string
@@ -127,10 +151,16 @@ var (
 	apiPhotosRoute = apiRouteRule{"PhotosRoute", "PhotosIntegration", "PhotosInvokePermission", "POST /api/photos", "/api/photos", pythonArnExport}
 	// apiAgentRoute 是 POST /api/photos/agent：Go 函式 (AI 解析器)，兩個環境都有，沒有條件 (沒有關閉 AI 路由的開關)。
 	apiAgentRoute = apiRouteRule{"AiAgentRoute", "AiAgentIntegration", "AiAgentInvokePermission", aiRouteKey, "/api/photos/agent", goArnExport}
+	// apiJobStatusRoute 是 GET /api/jobs/{job_id}：任務查詢函式，兩個環境都有，沒有條件。
+	apiJobStatusRoute = apiRouteRule{"JobStatusRoute", "JobStatusIntegration", "JobStatusInvokePermission", "GET /api/jobs/{job_id}", "/api/jobs/{job_id}", jobServiceArnExport}
+	// apiPackageCreateRoute 是 POST /api/packages：打包函式，兩個環境都有，沒有條件。
+	apiPackageCreateRoute = apiRouteRule{"PackageCreateRoute", "PackageCreateIntegration", "PackageCreateInvokePermission", "POST /api/packages", "/api/packages", packagerArnExport}
+	// apiPackageStatusRoute 是 GET /api/packages/{package_id}：打包函式 (與 POST /api/packages 同一支)，兩個環境都有，沒有條件。
+	apiPackageStatusRoute = apiRouteRule{"PackageStatusRoute", "PackageStatusIntegration", "PackageStatusInvokePermission", "GET /api/packages/{package_id}", "/api/packages/{package_id}", packagerArnExport}
 )
 
 // apiRoutes 是模板擁有的全部路由，不多也不少。
-var apiRoutes = []apiRouteRule{apiPhotosRoute, apiAgentRoute}
+var apiRoutes = []apiRouteRule{apiPhotosRoute, apiAgentRoute, apiJobStatusRoute, apiPackageCreateRoute, apiPackageStatusRoute}
 
 // apiGatewayCase 是「同一份模板套上某個環境的參數檔 (再疊上額外的值)」之後，預期建立哪些路由的一個案例。
 type apiGatewayCase struct {
@@ -144,13 +174,13 @@ type apiGatewayCase struct {
 	Routes []apiRouteRule
 }
 
-// apiGatewayCases 是各環境下預期建立的路由：兩個環境各自的參數檔都有 AI 路由 (沒有開關，取代原本「把開關反過來」的組合)，
+// apiGatewayCases 是各環境下預期建立的路由：兩個環境各自的參數檔都有模板擁有的全部路由 (沒有任何開關，取代原本「把開關反過來」的組合)，
 // 再加上兩個額外給了網頁來源 (受保護的參數) 的組合，確認路由的建立只由環境決定，不受任何其他參數影響。
 var apiGatewayCases = []apiGatewayCase{
-	{"測試環境", apiGatewayStackTest, nil, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
-	{"正式環境", apiGatewayStackProd, nil, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
-	{"測試環境有網頁來源", apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin}, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
-	{"正式環境有網頁來源 (正式不使用)", apiGatewayStackProd, map[string]string{"WebOrigin": fakeWebOrigin}, []apiRouteRule{apiPhotosRoute, apiAgentRoute}},
+	{"測試環境", apiGatewayStackTest, nil, apiRoutes},
+	{"正式環境", apiGatewayStackProd, nil, apiRoutes},
+	{"測試環境有網頁來源", apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin}, apiRoutes},
+	{"正式環境有網頁來源 (正式不使用)", apiGatewayStackProd, map[string]string{"WebOrigin": fakeWebOrigin}, apiRoutes},
 }
 
 // resourceIDs 回傳這個案例預期建立的全部資源邏輯名稱 (API、stage 與每條路由的三個資源)，已排序。
@@ -414,7 +444,7 @@ func TestAPIGatewayReferenceOnlyFunctionalConditions(t *testing.T) {
 }
 
 // TestAPIGatewayProductionApi 確認正式 HTTP API 等於盤點結果 (prod-inventory.md)：
-// 名稱、描述、IpAddressType、Environment 標籤與 CORS (來源只有 GitHub Pages 網站的來源、方法 POST 與 OPTIONS、標頭 content-type 與 idempotency-key)，屬性不多也不少；
+// 名稱、描述、IpAddressType、Environment 標籤與 CORS (來源只有 GitHub Pages 網站的來源、方法 GET、POST 與 OPTIONS、標頭 content-type 與 idempotency-key)，屬性不多也不少；
 // 正式的 CORS 來源固定寫在 Mappings，不受網頁來源參數影響：就算額外傳入網頁來源，來源仍然只有 GitHub Pages 網站的來源。
 // 標頭的 idempotency-key 是加入 AI 路由時才多允許的 (見 TestAPIGatewayProductionCorsAnswersAiPreflight)，
 // 來源是限縮正式 CORS 時才從任何來源改成 GitHub Pages 網站的來源 (見 TestAPIGatewayProductionCorsRefusesOtherOrigins)，其餘都是盤點結果。
@@ -429,15 +459,15 @@ func TestAPIGatewayProductionApi(t *testing.T) {
 	requireString(t, what+" 的 Description", api["Description"], prodAPIDescription)
 	requireString(t, what+" 的 IpAddressType", api["IpAddressType"], "ipv4")
 	requireEqual(t, what+" 的 Tags", api["Tags"], map[string]any{"Environment": "prod"})
-	requireCors(t, view, []string{prodCorsOrigin}, []string{prodCorsPostMethod, prodCorsPreflightMethod}, []string{prodCorsContentType, prodCorsIdempotencyKey})
+	requireCors(t, view, []string{prodCorsOrigin}, prodCorsMethods, []string{prodCorsContentType, prodCorsIdempotencyKey})
 
 	// 正式環境不使用網頁來源參數：就算額外傳入，CORS 來源仍是固定的 GitHub Pages 網站的來源。
 	withOrigin := loadAPIGateway(t, apiGatewayStackProd, map[string]string{"WebOrigin": fakeWebOrigin})
-	requireCors(t, withOrigin, []string{prodCorsOrigin}, []string{prodCorsPostMethod, prodCorsPreflightMethod}, []string{prodCorsContentType, prodCorsIdempotencyKey})
+	requireCors(t, withOrigin, []string{prodCorsOrigin}, prodCorsMethods, []string{prodCorsContentType, prodCorsIdempotencyKey})
 }
 
 // TestAPIGatewayTestEnvironmentApi 確認測試 HTTP API：名稱由 stack 名稱衍生 (不寫死)、描述、Environment 標籤，
-// CORS 的來源取自受保護的網頁來源參數 (不寫在模板)、方法只有 POST、標頭含 idempotency-key。
+// CORS 的來源取自受保護的網頁來源參數 (不寫在模板)、方法是 GET 與 POST (GET 給任務查詢與打包狀態查詢)、標頭含 idempotency-key。
 func TestAPIGatewayTestEnvironmentApi(t *testing.T) {
 	const what = "測試 API"
 	view := loadAPIGateway(t, apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin})
@@ -449,7 +479,7 @@ func TestAPIGatewayTestEnvironmentApi(t *testing.T) {
 	requireString(t, what+" 的 Description", api["Description"], testAPIDescription)
 	requireString(t, what+" 的 IpAddressType", api["IpAddressType"], "ipv4")
 	requireEqual(t, what+" 的 Tags", api["Tags"], map[string]any{"Environment": "test"})
-	requireCors(t, view, []string{fakeWebOrigin}, []string{"POST"}, []string{"content-type", "idempotency-key"})
+	requireCors(t, view, []string{fakeWebOrigin}, testCorsMethods, []string{"content-type", "idempotency-key"})
 
 	// 模板本身不能寫出任何網站來源：測試的來源只能來自參數，Mappings 裡測試列的固定來源是空字串。
 	testOrigin, err := view.Template.FindInMap("EnvironmentSettings", "test", "CorsAllowOrigin")
@@ -489,12 +519,12 @@ func TestAPIGatewayOmitsCorsWithoutWebOrigin(t *testing.T) {
 
 	t.Run("有網頁來源", func(t *testing.T) {
 		view := loadAPIGateway(t, apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin})
-		requireCors(t, view, []string{fakeWebOrigin}, []string{"POST"}, []string{"content-type", "idempotency-key"})
+		requireCors(t, view, []string{fakeWebOrigin}, testCorsMethods, []string{"content-type", "idempotency-key"})
 	})
 
 	t.Run("正式環境沒有網頁來源", func(t *testing.T) {
 		view := loadAPIGateway(t, apiGatewayStackProd, nil)
-		requireCors(t, view, []string{prodCorsOrigin}, []string{prodCorsPostMethod, prodCorsPreflightMethod}, []string{prodCorsContentType, prodCorsIdempotencyKey})
+		requireCors(t, view, []string{prodCorsOrigin}, prodCorsMethods, []string{prodCorsContentType, prodCorsIdempotencyKey})
 	})
 }
 
@@ -502,14 +532,14 @@ func TestAPIGatewayOmitsCorsWithoutWebOrigin(t *testing.T) {
 // spectra-scenario: backend-ai-photo-parser / Answer the AI preflight in production / Preflight response headers
 //
 // TestAPIGatewayProductionCorsAnswersAiPreflight 確認正式 API 由 API Gateway 的 CORS 設定回應 AI 路由的預檢：
-// 允許的來源只有 GitHub Pages 網站的來源 (https://leoho0722.github.io)、方法 OPTIONS 與 POST、
+// 允許的來源只有 GitHub Pages 網站的來源 (https://leoho0722.github.io)、方法 GET、OPTIONS 與 POST、
 // 請求標頭 content-type 與 idempotency-key (瀏覽器預檢要求 Content-Type 與 Idempotency-Key 時才會得到允許)；
-// 模板沒有任何 OPTIONS 或 ANY 路由 (不論條件是否成立都檢查每一條路由)，所以預檢由 API Gateway 直接回應、不會交給 Go 函式，
+// 模板沒有任何 OPTIONS 或 ANY 路由 (不論條件是否成立都檢查每一條路由，包含任務查詢與打包的路由)，所以預檢由 API Gateway 直接回應、不會交給 Go 函式，
 // Go 也不需要輸出 CORS 標頭。預檢實際回傳 HTTP 204 與標頭是 API Gateway 的行為，需要真實部署才能觀察，
 // 這裡只檢查模板設定的來源、方法與標頭。
 func TestAPIGatewayProductionCorsAnswersAiPreflight(t *testing.T) {
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
-	requireCors(t, view, []string{prodCorsOrigin}, []string{prodCorsPostMethod, prodCorsPreflightMethod}, []string{prodCorsContentType, prodCorsIdempotencyKey})
+	requireCors(t, view, []string{prodCorsOrigin}, prodCorsMethods, []string{prodCorsContentType, prodCorsIdempotencyKey})
 
 	// 預檢針對的 AI 路由實際存在：預檢的路徑對得到一條路由 (只是預檢本身不會進到它)。
 	if _, created := view.Active[apiAgentRoute.RouteID]; !created {
@@ -535,11 +565,15 @@ func TestAPIGatewayProductionCorsAnswersAiPreflight(t *testing.T) {
 }
 
 // spectra-scenario: backend-ai-photo-parser / Apply the GitHub Pages origin to the Python routes
+// spectra-scenario: backend-ai-photo-parser / Allow GitHub Pages to read the resource routes
 //
-// TestAPIGatewayProductionCorsCoversPythonRoutes 確認 Python 路由與 AI 路由允許相同的 CORS：CORS 是整個 API 的設定、不分路由，
-// 所以 Python 路由 (POST /api/photos) 與 AI 路由 (POST /api/photos/agent) 允許的來源 (只有 GitHub Pages 網站的來源)、方法與標頭都相同；
-// 兩條路由在正式環境都有建立；CorsConfiguration 的欄位剛好只有來源、方法、標頭三項 (沒有 MaxAge、ExposeHeaders、AllowCredentials 等)，
-// 來源剛好等於 prodCorsOrigin、方法剛好是 POST 與 OPTIONS、標頭剛好是 content-type 與 idempotency-key。
+// TestAPIGatewayProductionCorsCoversPythonRoutes 確認 Python 路由、AI 路由、任務查詢路由與打包路由允許相同的 CORS：CORS 是整個 API 的設定、不分路由，
+// 所以 Python 路由 (POST /api/photos)、AI 路由 (POST /api/photos/agent)、任務查詢路由 (GET /api/jobs/{job_id}) 與兩條打包路由
+// (POST /api/packages、GET /api/packages/{package_id}) 允許的來源 (只有 GitHub Pages 網站的來源)、方法與標頭都相同；
+// 這些路由在正式環境都有建立；CorsConfiguration 的欄位剛好只有來源、方法、標頭三項 (沒有 MaxAge、ExposeHeaders、AllowCredentials 等)，
+// 來源剛好等於 prodCorsOrigin、方法剛好是 GET、POST 與 OPTIONS、標頭剛好是 content-type 與 idempotency-key。
+// 瀏覽器不預檢的簡單 GET 請求 (沒有自訂標頭) 是否拿到 access-control-allow-origin 是 API Gateway 的行為，需要真實部署才能觀察，
+// 這裡只檢查模板設定的來源。
 func TestAPIGatewayProductionCorsCoversPythonRoutes(t *testing.T) {
 	const what = "正式 API 的 CorsConfiguration"
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
@@ -547,11 +581,11 @@ func TestAPIGatewayProductionCorsCoversPythonRoutes(t *testing.T) {
 
 	requireFieldNames(t, what, cors, "AllowHeaders", "AllowMethods", "AllowOrigins")
 	requireStrings(t, what+" 的 AllowOrigins (只能是 GitHub Pages 網站的來源)", cors["AllowOrigins"], prodCorsOrigin)
-	requireStrings(t, what+" 的 AllowMethods", cors["AllowMethods"], prodCorsPostMethod, prodCorsPreflightMethod)
+	requireStrings(t, what+" 的 AllowMethods", cors["AllowMethods"], prodCorsMethods...)
 	requireStrings(t, what+" 的 AllowHeaders", cors["AllowHeaders"], prodCorsContentType, prodCorsIdempotencyKey)
 
-	// CORS 設在整個 API 上，所以兩條路由都套用同一份設定：這裡確認兩條路由在正式環境都實際建立。
-	for _, rule := range []apiRouteRule{apiPhotosRoute, apiAgentRoute} {
+	// CORS 設在整個 API 上，所以每一條路由都套用同一份設定：這裡確認模板擁有的全部路由在正式環境都實際建立。
+	for _, rule := range apiRoutes {
 		if _, created := view.Active[rule.RouteID]; !created {
 			t.Errorf("正式環境應該建立路由 %s (%s)，它才會套用整個 API 的 CORS 設定", rule.RouteKey, rule.RouteID)
 		}
@@ -728,7 +762,8 @@ func TestBrowserOriginProblem(t *testing.T) {
 
 // TestAPIGatewayRoutesIntegrationsAndPermissions 確認每條路由、它專屬的整合與呼叫權限，屬性剛好等於預期，不多也不少：
 // 整合是 AWS_PROXY、POST、payload 格式 2.0、逾時 30000 毫秒、整合位址是匯入的函式 ARN 本身；
-// 呼叫權限的 SourceArn 是「<API>/*/*/<路徑>」而且沒有 SourceAccount (正式現況)；路由的 Target 指向自己的整合，並等呼叫權限建好才建立。
+// 呼叫權限的 SourceArn 是「<API>/*/*/<路徑>」而且沒有 SourceAccount (正式現況)，路徑裡的路徑參數 (例如 {job_id}) 要寫成 *；
+// 路由的 Target 指向自己的整合，並等呼叫權限建好才建立。
 func TestAPIGatewayRoutesIntegrationsAndPermissions(t *testing.T) {
 	for _, tc := range apiGatewayCases {
 		t.Run(tc.Name, func(t *testing.T) {
@@ -760,7 +795,7 @@ func TestAPIGatewayRoutesIntegrationsAndPermissions(t *testing.T) {
 				requireFieldNames(t, permissionWhat, permission, "Action", "FunctionName", "Principal", "SourceArn")
 				requireString(t, permissionWhat+" 的 Action", permission["Action"], lambdaInvokeAction)
 				requireString(t, permissionWhat+" 的 Principal", permission["Principal"], apiGatewayPrincipal)
-				requireString(t, permissionWhat+" 的 SourceArn", permission["SourceArn"], executeAPIArnPrefix+"${"+httpAPIID+"}/*/*"+rule.Path)
+				requireString(t, permissionWhat+" 的 SourceArn", permission["SourceArn"], executeAPIArnPrefix+"${"+httpAPIID+"}/*/*"+sourceArnPath(rule.Path))
 				requireEqual(t, permissionWhat+" 的 FunctionName", permission["FunctionName"], map[string]any{"Fn::ImportValue": environment + "-" + rule.FunctionExport})
 				requireImportedFunctionArn(t, permissionWhat, view.Active[rule.PermissionID], "FunctionName", rule.FunctionExport)
 			}
@@ -768,9 +803,63 @@ func TestAPIGatewayRoutesIntegrationsAndPermissions(t *testing.T) {
 	}
 }
 
+// spectra-scenario: infrastructure-environments / Route the resource routes to their services
+// spectra-scenario: infrastructure-environments / Route the resource routes to their services / Resource routes per environment
+//
+// TestAPIGatewayResourceRoutesPerEnvironment 照 spec 範例表逐列確認任務查詢路由與兩條打包路由在兩個環境的接法：
+// 每一列的路由都有自己的整合與呼叫權限 (名稱依操作命名，不依資源命名)，整合與呼叫權限匯入的 export 名稱帶著環境前綴 (例如 test-JobServiceFunctionArn)，
+// 呼叫權限的 SourceArn 以 spec 列出的路徑結尾，路徑參數寫成 * (例如 /*/*/api/jobs/*)，不是字面的 {job_id}；
+// 路由也依賴自己的呼叫權限，而且 stage 依賴這條路由。
+// 表裡的值全部寫死 (不是從 apiRoutes 推出來)，所以模板與 apiRoutes 被一起改錯時，這個測試仍然會失敗。
+func TestAPIGatewayResourceRoutesPerEnvironment(t *testing.T) {
+	cases := []struct {
+		// stack 是參數檔所屬的 stack 名稱。
+		stack string
+		// routeKey 是路由的 RouteKey。
+		routeKey string
+		// routeID 是路由資源的邏輯名稱。
+		routeID string
+		// integrationID 是這條路由專屬的整合資源的邏輯名稱。
+		integrationID string
+		// permissionID 是這條路由專屬的呼叫權限資源的邏輯名稱。
+		permissionID string
+		// functionExport 是整合與呼叫權限匯入的完整 export 名稱 (含環境前綴)。
+		functionExport string
+		// sourceArnPath 是呼叫權限的 SourceArn 在 API ID 之後的部分。
+		sourceArnPath string
+	}{
+		{apiGatewayStackTest, "GET /api/jobs/{job_id}", "JobStatusRoute", "JobStatusIntegration", "JobStatusInvokePermission", "test-JobServiceFunctionArn", "/*/*/api/jobs/*"},
+		{apiGatewayStackTest, "POST /api/packages", "PackageCreateRoute", "PackageCreateIntegration", "PackageCreateInvokePermission", "test-PackagerFunctionArn", "/*/*/api/packages"},
+		{apiGatewayStackTest, "GET /api/packages/{package_id}", "PackageStatusRoute", "PackageStatusIntegration", "PackageStatusInvokePermission", "test-PackagerFunctionArn", "/*/*/api/packages/*"},
+		{apiGatewayStackProd, "GET /api/jobs/{job_id}", "JobStatusRoute", "JobStatusIntegration", "JobStatusInvokePermission", "prod-JobServiceFunctionArn", "/*/*/api/jobs/*"},
+		{apiGatewayStackProd, "POST /api/packages", "PackageCreateRoute", "PackageCreateIntegration", "PackageCreateInvokePermission", "prod-PackagerFunctionArn", "/*/*/api/packages"},
+		{apiGatewayStackProd, "GET /api/packages/{package_id}", "PackageStatusRoute", "PackageStatusIntegration", "PackageStatusInvokePermission", "prod-PackagerFunctionArn", "/*/*/api/packages/*"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.stack+" "+tc.routeKey, func(t *testing.T) {
+			view := loadAPIGateway(t, tc.stack, nil)
+
+			route := view.properties(t, tc.routeID)
+			requireString(t, tc.routeID+" 的 RouteKey", route["RouteKey"], tc.routeKey)
+			requireString(t, tc.routeID+" 的 Target", route["Target"], "integrations/${"+tc.integrationID+"}")
+			requireEqual(t, tc.routeID+" 的 DependsOn", view.Active[tc.routeID].DependsOn, []string{tc.permissionID})
+			if !slices.Contains(view.Active[apiStageID].DependsOn, tc.routeID) {
+				t.Errorf("stage 的 DependsOn %q 應該含有路由 %s", view.Active[apiStageID].DependsOn, tc.routeID)
+			}
+
+			integration := view.properties(t, tc.integrationID)
+			requireEqual(t, tc.integrationID+" 的 IntegrationUri", integration["IntegrationUri"], map[string]any{"Fn::ImportValue": tc.functionExport})
+
+			permission := view.properties(t, tc.permissionID)
+			requireEqual(t, tc.permissionID+" 的 FunctionName", permission["FunctionName"], map[string]any{"Fn::ImportValue": tc.functionExport})
+			requireString(t, tc.permissionID+" 的 SourceArn", permission["SourceArn"], executeAPIArnPrefix+"${"+httpAPIID+"}"+tc.sourceArnPath)
+		})
+	}
+}
+
 // TestAPIGatewayRoutesAreSelfConsistent 不看預期的清單，直接從模板的內容確認路由、整合與呼叫權限彼此一致：
-// 每條路由只有 POST 方法 (沒有 ANY 這類萬用路由)、Target 指向一個整合、剛好依賴一個呼叫權限；
-// 呼叫權限的 SourceArn 以路由的路徑結尾 (stage 與方法用萬用字元)、被授權的函式就是整合指向的函式；
+// 每條路由的方法只能是 GET 或 POST (沒有 ANY 或 $default 這類萬用路由)、Target 指向一個整合、剛好依賴一個呼叫權限；
+// 呼叫權限的 SourceArn 以路由的路徑結尾 (stage 與方法用萬用字元，路徑裡的 {...} 路徑參數要換成 *，字面寫 {job_id} 會讓 API Gateway 沒有權限呼叫函式)、被授權的函式就是整合指向的函式；
 // 每個整合與呼叫權限都只屬於一條路由，不共用，也沒有沒人使用的整合或權限。
 func TestAPIGatewayRoutesAreSelfConsistent(t *testing.T) {
 	for _, tc := range apiGatewayCases {
@@ -788,8 +877,8 @@ func TestAPIGatewayRoutesAreSelfConsistent(t *testing.T) {
 
 				routeKey, _ := properties["RouteKey"].(string)
 				method, path, hasPath := strings.Cut(routeKey, " ")
-				if method != "POST" || !hasPath || !strings.HasPrefix(path, "/") {
-					t.Errorf("%s：路由 %s 的 RouteKey %q 應該是「POST /路徑」，只有 POST 方法，不能是 ANY 這類萬用路由", tc.Name, routeID, routeKey)
+				if (method != "GET" && method != "POST") || !hasPath || !strings.HasPrefix(path, "/") {
+					t.Errorf("%s：路由 %s 的 RouteKey %q 應該是「GET /路徑」或「POST /路徑」，方法只能是 GET 或 POST，不能是 ANY 或 $default 這類萬用路由", tc.Name, routeID, routeKey)
 					continue
 				}
 
@@ -815,7 +904,7 @@ func TestAPIGatewayRoutesAreSelfConsistent(t *testing.T) {
 				integrationUri := view.properties(t, integrationID)["IntegrationUri"]
 				permission := view.properties(t, permissionID)
 				requireEqual(t, tc.Name+" 的路由 "+routeID+" 的呼叫權限所授權的函式應該就是整合指向的函式", permission["FunctionName"], integrationUri)
-				requireString(t, tc.Name+" 的路由 "+routeID+" 的呼叫權限 SourceArn", permission["SourceArn"], executeAPIArnPrefix+"${"+httpAPIID+"}/*/*"+path)
+				requireString(t, tc.Name+" 的路由 "+routeID+" 的呼叫權限 SourceArn", permission["SourceArn"], executeAPIArnPrefix+"${"+httpAPIID+"}/*/*"+sourceArnPath(path))
 
 				if owner, used := integrationOwners[integrationID]; used {
 					t.Errorf("%s：整合 %s 同時被路由 %s 與 %s 使用，每條路由應該有自己的整合", tc.Name, integrationID, owner, routeID)
@@ -953,10 +1042,10 @@ func TestAPIGatewayThrottlesOnlyTheAiRoute(t *testing.T) {
 }
 
 // TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes 確認 stage 的 DependsOn 只含沒有條件的路由、而且至少有一條，
-// 並且剛好是模板裡全部沒有條件的路由，其中一定有 PhotosRoute 與 AI 路由：帶條件的路由 (條件不成立時不存在) 不能被無條件的 stage 依賴，
+// 並且剛好是模板裡全部沒有條件的路由，其中一定有 apiRoutes 列出的每一條路由 (Python 路由、AI 路由、任務查詢路由與兩條打包路由)：帶條件的路由 (條件不成立時不存在) 不能被無條件的 stage 依賴，
 // 否則 CloudFormation 會以「Unresolved resource dependencies」拒絕模板；至少依賴一條一定存在的路由，stage 建好時才已有路由；
 // 依賴 AI 路由，是因為正式 stage 要對它設定節流 (RouteSettings)，路由必須先建立。
-// AI 路由沒有條件 (沒有關閉它的開關)，所以 stage 可以直接依賴它。
+// AI 路由、任務查詢路由與兩條打包路由都沒有條件 (沒有關閉它們的開關)，所以 stage 可以直接依賴它們。
 func TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes(t *testing.T) {
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 	stage := tpl.Resources[apiStageID]
@@ -964,9 +1053,9 @@ func TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes(t *testing.T) {
 	if len(stage.DependsOn) == 0 {
 		t.Error("stage 的 DependsOn 至少要有一條一定會建立的路由，確保 stage 建好時已有路由")
 	}
-	for _, required := range []string{apiPhotosRoute.RouteID, apiAgentRoute.RouteID} {
-		if !slices.Contains(stage.DependsOn, required) {
-			t.Errorf("stage 的 DependsOn %q 應該含有路由 %s", stage.DependsOn, required)
+	for _, rule := range apiRoutes {
+		if !slices.Contains(stage.DependsOn, rule.RouteID) {
+			t.Errorf("stage 的 DependsOn %q 應該含有路由 %s", stage.DependsOn, rule.RouteID)
 		}
 	}
 	for _, dependency := range stage.DependsOn {
@@ -1064,7 +1153,7 @@ func collectImportValues(node *yaml.Node, found *[]contract.Intrinsic) {
 }
 
 // TestAPIGatewayImportsFollowNamingRule 確認模板匯入的名稱：每個 Fn::ImportValue 都寫成 !Sub "${Environment}-<函式 ARN 的 export 名稱>"，
-// 只匯入 Python 與 Go 兩個函式的 ARN，次數剛好是每條路由的整合與呼叫權限各一次，不自己重新推導函式 ARN。
+// 只匯入 Python 照片函式、Go 函式、任務查詢函式與打包函式四個函式的 ARN，次數剛好是每條路由的整合與呼叫權限各一次，不自己重新推導函式 ARN。
 func TestAPIGatewayImportsFollowNamingRule(t *testing.T) {
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 

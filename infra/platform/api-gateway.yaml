@@ -11,10 +11,12 @@ Description: 測試與正式共用的 API Gateway 資源 (HTTP API、stage、這
 # 因為正式 stage 還承載既有的 Python 路由，不能整個 stage 節流。
 #
 # 這份模板擁有這個 API 的全部路由：每條路由各有自己的整合與呼叫權限，從模板刪掉一條路由，它的整合與權限也會一起從 AWS 移除。
-# 函式本身不在這份模板裡：Python 函式的 ARN 由 photo-resources stack 匯出，Go 函式的 ARN 由 ai-parser stack 匯出，
-# 這份模板一律以 Fn::ImportValue 取得 (名稱是「<環境>-PythonFunctionArn」與「<環境>-GoFunctionArn」)，不自己重新推導。
+# 函式本身不在這份模板裡：Python 照片函式、任務查詢函式與打包函式的 ARN 由 photo-resources stack 匯出，Go 函式的 ARN 由 ai-parser stack 匯出，
+# 這份模板一律以 Fn::ImportValue 取得 (名稱是「<環境>-PythonFunctionArn」、「<環境>-JobServiceFunctionArn」、
+# 「<環境>-PackagerFunctionArn」與「<環境>-GoFunctionArn」)，不自己重新推導。
 # 建立順序是 photo-resources -> ai-parser -> api-gateway：AI 路由在兩個環境都沒有開關，一律匯入 Go 函式的 ARN，
-# 所以每個環境都必須先有自己的 ai-parser stack，才能建立或更新這份模板的 stack。
+# 任務查詢與打包的三條路由也沒有開關，一律匯入 photo-resources 匯出的函式 ARN，
+# 所以每個環境都必須先有自己的 photo-resources 與 ai-parser stack，才能建立或更新這份模板的 stack。
 
 Parameters:
   # 環境名稱，只接受 test 與 prod。沒有預設值，每次部署都必須明確傳入 (由參數檔提供)。
@@ -65,7 +67,9 @@ Mappings:
       # CORS 允許的來源。空字串代表「沒有固定來源」：測試環境的來源是受保護的值，改用參數 WebOrigin，不寫在模板裡。
       CorsAllowOrigin: ""
       # CORS 允許的方法與標頭 (標頭一律小寫，API Gateway 的設定也是小寫)；測試的前端會帶 Idempotency-Key 標頭。
+      # 方法含 GET：任務查詢 (GET /api/jobs/{job_id}) 與打包狀態查詢 (GET /api/packages/{package_id}) 用 GET，其餘路由用 POST。
       CorsAllowMethods:
+        - GET
         - POST
       CorsAllowHeaders:
         - content-type
@@ -81,12 +85,13 @@ Mappings:
       # 本機開發改連測試 API (測試 API 只放行 http://localhost:4173)，正式 API 不為 localhost 放行。
       # GitHub Pages 日後改用自訂網域，或 GitHub 帳號改名，網站的來源就會跟著變：
       # 要先改這個值並 bump infra/platform/VERSION，否則網站會被自己的 API 擋掉。
-      # 方法含 OPTIONS；標頭除了原有的 content-type，再加上 AI 提交會帶的 idempotency-key (標頭一律小寫)。
-      # 這是 API 層級的設定，Python 路由 (POST /api/photos) 與 AI 路由允許相同的來源、方法與標頭。
+      # 方法含 GET (任務查詢與打包狀態查詢用) 與 OPTIONS；標頭除了原有的 content-type，再加上 AI 提交會帶的 idempotency-key (標頭一律小寫)。
+      # 這是 API 層級的設定，Python 路由 (POST /api/photos)、AI 路由、任務查詢路由與兩條打包路由允許相同的來源、方法與標頭。
       # API 設定了 CORS 時，API Gateway 會忽略後端回傳的 CORS 標頭，所以 Python 回應自帶的「任何來源」標頭不會生效，以這裡的設定為準。
       # 預檢由 API Gateway 直接回應，不呼叫 Go 函式，所以模板不需要 OPTIONS 路由。
       CorsAllowOrigin: "https://leoho0722.github.io"
       CorsAllowMethods:
+        - GET
         - POST
         - OPTIONS
       CorsAllowHeaders:
@@ -225,10 +230,109 @@ Resources:
       RouteKey: POST /api/photos/agent
       Target: !Sub "integrations/${AiAgentIntegration}"
 
+  # --- GET /api/jobs/{job_id}：任務查詢函式 (Python 容器映像的任務查詢進入點)，兩個環境都有 ---
+  # 這三個資源沒有條件；函式的 ARN 由 photo-resources stack 匯出 (<環境>-JobServiceFunctionArn)，這份模板不自己推導。
+  # 呼叫權限的 SourceArn 路徑參數一律寫成 *：execute-api 的 ARN 用的是實際請求的路徑 (例如 .../GET/api/jobs/<任務識別碼>)，
+  # 寫成字面的 {job_id} 時，API Gateway 會因為沒有權限而無法呼叫函式。
+  JobStatusIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri:
+        Fn::ImportValue: !Sub "${Environment}-JobServiceFunctionArn"
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 30000
+
+  JobStatusInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName:
+        Fn::ImportValue: !Sub "${Environment}-JobServiceFunctionArn"
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*/api/jobs/*"
+
+  JobStatusRoute:
+    Type: AWS::ApiGatewayV2::Route
+    DependsOn:
+      - JobStatusInvokePermission
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/jobs/{job_id}
+      Target: !Sub "integrations/${JobStatusIntegration}"
+
+  # --- POST /api/packages：打包函式 (Python 容器映像的打包進入點)，兩個環境都有 ---
+  # 這三個資源沒有條件；函式的 ARN 由 photo-resources stack 匯出 (<環境>-PackagerFunctionArn)。
+  # 這條路由的路徑沒有路徑參數，SourceArn 的路徑照寫 /api/packages。
+  PackageCreateIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri:
+        Fn::ImportValue: !Sub "${Environment}-PackagerFunctionArn"
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 30000
+
+  PackageCreateInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName:
+        Fn::ImportValue: !Sub "${Environment}-PackagerFunctionArn"
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*/api/packages"
+
+  PackageCreateRoute:
+    Type: AWS::ApiGatewayV2::Route
+    DependsOn:
+      - PackageCreateInvokePermission
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /api/packages
+      Target: !Sub "integrations/${PackageCreateIntegration}"
+
+  # --- GET /api/packages/{package_id}：打包函式 (與 POST /api/packages 同一支函式)，兩個環境都有 ---
+  # 這三個資源沒有條件，和建立打包的路由各有各自的整合與呼叫權限，不共用 (之後要分開節流或移除其中一條時才互不影響)。
+  # 呼叫權限的 SourceArn 把路徑參數 {package_id} 寫成 *，原因同上面的任務查詢路由。
+  PackageStatusIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri:
+        Fn::ImportValue: !Sub "${Environment}-PackagerFunctionArn"
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 30000
+
+  PackageStatusInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName:
+        Fn::ImportValue: !Sub "${Environment}-PackagerFunctionArn"
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*/api/packages/*"
+
+  PackageStatusRoute:
+    Type: AWS::ApiGatewayV2::Route
+    DependsOn:
+      - PackageStatusInvokePermission
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /api/packages/{package_id}
+      Target: !Sub "integrations/${PackageStatusIntegration}"
+
   # stage：自動部署 (AutoDeploy)，路由有變動時 API Gateway 會自動重新部署。
   # DependsOn 只能列兩個環境一定會建立的路由 (沒有條件的資源)：
   #   - PhotosRoute：確保 stage 建好時至少已有一條路由。
   #   - AiAgentRoute：正式環境 RouteSettings 的路由鍵 (POST /api/photos/agent) 必須先存在，stage 才能對它設定節流。
+  #   - JobStatusRoute、PackageCreateRoute、PackageStatusRoute：這三條路由也沒有條件，一律列入，讓 stage 建好時全部路由都已存在；
+  #     合約測試要求這份清單剛好等於模板裡所有沒有條件的路由。
   # 日後若新增帶條件的路由，不能列在這裡：條件不成立時那條路由不存在，
   # CloudFormation 會以「Unresolved resource dependencies」拒絕模板，cfn-lint 也會報 E3005；
   # 帶條件的路由由 AutoDeploy 在它建好後自動重新部署，不需要在這裡等待。
@@ -239,6 +343,9 @@ Resources:
     DependsOn:
       - PhotosRoute
       - AiAgentRoute
+      - JobStatusRoute
+      - PackageCreateRoute
+      - PackageStatusRoute
     Properties:
       ApiId: !Ref HttpApi
       # 正式環境用參數檔的名稱 (default)；測試環境使用環境名稱 (test)。
