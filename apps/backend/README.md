@@ -46,7 +46,7 @@
 │   │   ├── s3.py               #     唯一的 S3 出口（client、bucket、讀寫、預先簽名網址）
 │   │   └── keys.py             #     所有 S3 存放位置的唯一定義
 │   ├── blog_url.py             #   Naver 部落格網址檢查（提交入口與擷取 worker 共用）
-│   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enum、任務服務內部 API 的 JobServiceOp / JobServiceErrorCode enum、DownloadResult dataclass
+│   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enum、任務服務內部 API 的 JobServiceOperation / JobServiceErrorCode enum、打包服務內部 API 的 PackagerOperation / PackagerErrorCode enum、DownloadResult dataclass
 │   ├── helper.py               #   輔助函數（時間計算、除錯輸出、log 收集）
 │   └── response_builder.py     #   HTTP Response Builder（含 CORS headers）
 ├── tests/                      # 測試

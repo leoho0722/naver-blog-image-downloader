@@ -7,7 +7,7 @@
 
 import helper
 from blog_url import BLOG_URL_REJECTED_MESSAGE, check_blog_url
-from data_models import JobStatus, PackageStatus, PhotoAction
+from data_models import JobStatus, PackagerErrorCode, PackageStatus, PhotoAction
 from jobs import service as job_service
 from packager import client as package_client
 from response_builder import build_response
@@ -24,18 +24,20 @@ _PACKAGE_SERVICE_BUSY_MESSAGE = "打包服務忙碌中，請稍後再試。"
 # 打包服務回報的錯誤代號對應到 HTTP 狀態碼：只有這五個代號會轉成 HTTP 回應，回應本文是 {"error": 打包服務給的訊息}。
 # 這張表以外的代號（包括內部請求格式錯誤的 bad_request）都是服務錯誤，不會轉成 HTTP 回應，
 # 而是拋出 ServiceInvocationError 讓這支函式以未處理的錯誤結束，錯誤監控才看得到
+# 鍵用的是 PackagerErrorCode 成員（StrEnum）：它和同值的字串相等、雜湊也相同，
+# 所以 _package_failure_response 拿打包服務回傳的字串代號查表，照樣查得到
 _PACKAGE_ERROR_STATUS_CODES = {
     # indices（照片選擇）格式錯誤
-    "invalid": 400,
+    PackagerErrorCode.INVALID: 400,
     # 任務或打包不存在
-    "not_found": 404,
+    PackagerErrorCode.NOT_FOUND: 404,
     # 任務尚未完成或已失敗，不能打包
-    "not_ready": 409,
+    PackagerErrorCode.NOT_READY: 409,
     # AI 任務資料格式錯誤，無法判斷能不能打包
-    "malformed": 500,
+    PackagerErrorCode.MALFORMED: 500,
     # 打包服務去呼叫任務服務時，任務服務沒有並行名額；訊息與狀態碼和打包服務本身被節流時相同
     # （都是 503 與 _PACKAGE_SERVICE_BUSY_MESSAGE 那一句），使用者看到的是同一種忙碌回應
-    "unavailable": 503,
+    PackagerErrorCode.UNAVAILABLE: 503,
 }
 
 # 只回報打包狀態時，回應本文帶的打包欄位（新建立或處理中）

@@ -43,7 +43,7 @@ A utility API deployed on AWS Lambda with a modular routing architecture. Curren
 │   │   ├── s3.py               #     The only S3 gateway (client, bucket, read/write, presigned URLs)
 │   │   └── keys.py             #     The single definition of all S3 storage locations
 │   ├── blog_url.py             #   Naver blog URL check (shared by the submit entry and the extraction worker)
-│   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enums, JobServiceOp / JobServiceErrorCode enums of the job service internal API, DownloadResult dataclass
+│   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enums, JobServiceOperation / JobServiceErrorCode enums of the job service internal API, PackagerOperation / PackagerErrorCode enums of the packaging service internal API, DownloadResult dataclass
 │   ├── helper.py               #   Helper functions (time, debug output, log collection)
 │   └── response_builder.py     #   HTTP response builder (with CORS headers)
 ├── tests/                      # Tests
