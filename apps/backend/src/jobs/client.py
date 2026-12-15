@@ -22,7 +22,7 @@
 import os
 from typing import NoReturn
 
-from data_models import JobServiceErrorCode, JobServiceOp
+from data_models import JobServiceErrorCode, JobServiceOperation
 from jobs.errors import JobNotFoundError, JobNotReadyError, MalformedJobError
 from workers import ServiceInvocationError, invoke_sync
 
@@ -136,7 +136,7 @@ def get_packageable(job_id: str) -> dict:
     """
     result = invoke_sync(
         _function_name(),
-        {"op": JobServiceOp.GET_PACKAGEABLE, "job_id": job_id},
+        {"op": JobServiceOperation.GET_PACKAGEABLE, "job_id": job_id},
         read_timeout_seconds=_READ_TIMEOUT_SECONDS,
     )
 

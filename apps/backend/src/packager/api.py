@@ -22,33 +22,10 @@ from dataclasses import asdict
 from typing import Any
 
 import helper
+from data_models import PackagerErrorCode, PackagerOperation
 from jobs.errors import JobNotFoundError, JobNotReadyError, MalformedJobError
 from packager import service
 from workers import ServiceThrottledError
-
-# 操作名稱：請求打包（有快取就重用，沒有就建立並派送打包 worker）
-_OP_REQUEST_PACKAGE = "request_package"
-
-# 操作名稱：查詢打包狀態
-_OP_GET_PACKAGE = "get_package"
-
-# 錯誤代號：indices（照片選擇）有帶但不是整數陣列；只用在這一種情況
-_CODE_INVALID = "invalid"
-
-# 錯誤代號：任務或打包不存在
-_CODE_NOT_FOUND = "not_found"
-
-# 錯誤代號：任務尚未完成或已失敗，不能打包
-_CODE_NOT_READY = "not_ready"
-
-# 錯誤代號：AI 任務的資料格式錯誤（例如到期時間讀不懂），無法判斷能不能打包
-_CODE_MALFORMED = "malformed"
-
-# 錯誤代號：任務服務沒有並行名額、呼叫被拒絕，稍後重送同一個請求有機會成功；唯一 retryable 為 True 的代號
-_CODE_UNAVAILABLE = "unavailable"
-
-# 錯誤代號：內部請求本身無法辨識，和使用者送錯照片選擇的 invalid 分開
-_CODE_BAD_REQUEST = "bad_request"
 
 # 錯誤訊息：indices 不是整數陣列時回給使用者看的訊息
 _INVALID_INDICES_MESSAGE = "照片選擇格式錯誤，請重新選擇照片後再試一次。"
@@ -75,14 +52,14 @@ def _is_non_empty_string(value: Any) -> bool:
     return isinstance(value, str) and value != ""
 
 
-def _error(code: str, message: str, *, retryable: bool = False) -> dict:
+def _error(code: PackagerErrorCode, message: str, *, retryable: bool = False) -> dict:
     """組出規則失敗的回傳值
 
     retryable 預設是 False：多數失敗是請求內容或已保存的狀態造成的，原樣重送不會成功；
     只有 unavailable 會明確指定成 True。
 
     Args:
-        code (str): 錯誤代號
+        code (PackagerErrorCode): 錯誤代號；它是 StrEnum，序列化成 JSON 時就是代號字串本身
         message (str): 錯誤訊息
         retryable (bool): 呼叫端稍後重送同一個請求有沒有機會成功；只能用關鍵字傳入
 
@@ -125,21 +102,21 @@ def _request_package(job_id: str, indices: Any, context) -> dict:
     try:
         result = service.request_package(job_id, indices, context)
     except service.InvalidIndicesError:
-        return _error(_CODE_INVALID, _INVALID_INDICES_MESSAGE)
+        return _error(PackagerErrorCode.INVALID, _INVALID_INDICES_MESSAGE)
     except JobNotFoundError:
-        return _error(_CODE_NOT_FOUND, _JOB_NOT_FOUND_MESSAGE)
+        return _error(PackagerErrorCode.NOT_FOUND, _JOB_NOT_FOUND_MESSAGE)
     except JobNotReadyError as error:
         # 任務尚未完成或已失敗（AI 任務含逾期收斂一直被搶先），依任務種類與已保存的狀態決定訊息
-        return _error(_CODE_NOT_READY, service.rejection_message(error.status, is_ai=error.is_ai))
+        return _error(PackagerErrorCode.NOT_READY, service.rejection_message(error.status, is_ai=error.is_ai))
     except MalformedJobError as error:
         # 任務文件的 AI 欄位無法解析（例如 expires_at）：不查快取、不派送 worker，也不回傳打包狀態
         helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
-        return _error(_CODE_MALFORMED, service.AI_PACKAGE_MALFORMED_MESSAGE)
+        return _error(PackagerErrorCode.MALFORMED, service.AI_PACKAGE_MALFORMED_MESSAGE)
     except ServiceThrottledError as error:
         # 任務服務沒有並行名額，這次呼叫沒有執行：不查快取、不建立打包、不派送 worker。
         # 稍後重送同一個請求有機會成功，所以這是唯一標成可重試的失敗；其他服務錯誤不在這裡處理
         helper.debug_print(f"任務服務被節流: {error}")
-        return _error(_CODE_UNAVAILABLE, service.PACKAGE_BUSY_MESSAGE, retryable=True)
+        return _error(PackagerErrorCode.UNAVAILABLE, service.PACKAGE_BUSY_MESSAGE, retryable=True)
 
     return {"ok": True, "cached": result.cached, "package": _package_payload(result.package)}
 
@@ -156,7 +133,7 @@ def _get_package(package_id: str) -> dict:
     try:
         view = service.get_status(package_id)
     except service.PackageNotFoundError:
-        return _error(_CODE_NOT_FOUND, _PACKAGE_NOT_FOUND_MESSAGE)
+        return _error(PackagerErrorCode.NOT_FOUND, _PACKAGE_NOT_FOUND_MESSAGE)
 
     return {"ok": True, "package": _package_payload(view)}
 
@@ -176,17 +153,23 @@ def handle_request(event: Any, context) -> dict:
         dict: 成功結果、規則失敗的錯誤回傳值，或 bad_request 的錯誤回傳值
     """
     if not isinstance(event, dict):
-        return _error(_CODE_BAD_REQUEST, _BAD_REQUEST_MESSAGE)
+        return _error(PackagerErrorCode.BAD_REQUEST, _BAD_REQUEST_MESSAGE)
 
-    # op 可能是任何 JSON 值（含清單、字典這類不能當字典鍵的值），所以只用 == 比對，不拿它查表
-    op = event.get("op")
-    if op == _OP_REQUEST_PACKAGE:
-        job_id = event.get("job_id")
-        if _is_non_empty_string(job_id):
-            return _request_package(job_id, event.get("indices"), context)
-    elif op == _OP_GET_PACKAGE:
-        package_id = event.get("package_id")
-        if _is_non_empty_string(package_id):
-            return _get_package(package_id)
+    # op 可能是任何 JSON 值（沒帶、None、數字、布林、清單、字典，或大小寫不同的字串），
+    # 轉成 PackagerOperation 時都會拋出 ValueError，一律回 bad_request，不會落到任何打包規則
+    try:
+        op = PackagerOperation(event.get("op"))
+    except ValueError:
+        return _error(PackagerErrorCode.BAD_REQUEST, _BAD_REQUEST_MESSAGE)
 
-    return _error(_CODE_BAD_REQUEST, _BAD_REQUEST_MESSAGE)
+    match op:
+        case PackagerOperation.REQUEST_PACKAGE:
+            job_id = event.get("job_id")
+            if _is_non_empty_string(job_id):
+                return _request_package(job_id, event.get("indices"), context)
+        case PackagerOperation.GET_PACKAGE:
+            package_id = event.get("package_id")
+            if _is_non_empty_string(package_id):
+                return _get_package(package_id)
+
+    return _error(PackagerErrorCode.BAD_REQUEST, _BAD_REQUEST_MESSAGE)

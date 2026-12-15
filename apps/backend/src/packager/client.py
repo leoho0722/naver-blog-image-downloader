@@ -7,22 +7,18 @@
 - 打包服務執行失敗，或回傳的內容不是 JSON 物件：workers.invoke_sync 拋出 workers.ServiceInvocationError
 - 函式名稱沒設定：這裡拋出 RuntimeError，而且不呼叫 Lambda
 
-這個模組只能匯入 workers 與標準函式庫，不可以匯入 packager.service、packager.api 或其他打包內部模組：
+這個模組只能匯入 workers、data_models 與標準函式庫，不可以匯入 packager.service、packager.api 或其他打包內部模組：
 原函式不載入打包規則，也不碰 S3。
+data_models 只有共用的列舉，只匯入標準函式庫。
 """
 
 import os
 
+from data_models import PackagerOperation
 from workers import invoke_sync
 
 # 環境變數名稱：打包服務函式的名稱，值由 CloudFormation 模板以打包服務函式的 Ref 提供
 _FUNCTION_NAME_ENV = "PACKAGER_FUNCTION_NAME"
-
-# 操作名稱：請求打包（有快取就重用，沒有就建立並派送打包 worker）；與打包服務的內部 API 一致
-_OP_REQUEST_PACKAGE = "request_package"
-
-# 操作名稱：查詢打包狀態；與打包服務的內部 API 一致
-_OP_GET_PACKAGE = "get_package"
 
 
 def _function_name() -> str:
@@ -62,7 +58,7 @@ def request_package(job_id: str, indices) -> dict:
     """
     return invoke_sync(
         _function_name(),
-        {"op": _OP_REQUEST_PACKAGE, "job_id": job_id, "indices": indices},
+        {"op": PackagerOperation.REQUEST_PACKAGE, "job_id": job_id, "indices": indices},
     )
 
 
@@ -80,4 +76,4 @@ def get_package(package_id: str) -> dict:
         workers.ServiceThrottledError: 打包服務被節流，這次呼叫沒有執行
         workers.ServiceInvocationError: 打包服務執行失敗，或回傳的內容不是 JSON 物件
     """
-    return invoke_sync(_function_name(), {"op": _OP_GET_PACKAGE, "package_id": package_id})
+    return invoke_sync(_function_name(), {"op": PackagerOperation.GET_PACKAGE, "package_id": package_id})

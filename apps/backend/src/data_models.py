@@ -1,4 +1,4 @@
-"""資料模型定義：任務與打包的狀態列舉、操作類型列舉（照片 API 與任務服務內部 API）、任務服務的錯誤代號，以及下載結果資料類別
+"""資料模型定義：任務與打包的狀態列舉、操作類型列舉（照片 API、任務服務與打包服務的內部 API）、兩個內部 API 的錯誤代號，以及下載結果資料類別
 
 狀態與操作類型都繼承 StrEnum：放進 JSON、f-string 或 log 時輸出的是值本身（例如 completed），
 而不是 JobStatus.COMPLETED，和字串比較的結果也和一般字串相同。
@@ -53,7 +53,7 @@ class PackageStatus(StrEnum):
     FAILED = "failed"
 
 
-class JobServiceOp(StrEnum):
+class JobServiceOperation(StrEnum):
     """任務服務內部 API 的操作名稱：任務服務（jobs.api）辨識請求、呼叫端（jobs.client）組出請求，都用這一份
 
     Attributes:
@@ -76,6 +76,38 @@ class JobServiceErrorCode(StrEnum):
         BAD_REQUEST: 內部請求本身無法辨識
     """
 
+    NOT_FOUND = "not_found"
+    NOT_READY = "not_ready"
+    MALFORMED = "malformed"
+    UNAVAILABLE = "unavailable"
+    BAD_REQUEST = "bad_request"
+
+
+class PackagerOperation(StrEnum):
+    """打包服務內部 API 的操作名稱：打包服務（packager.api）辨識請求、照片函式的呼叫端（packager.client）組出請求，都用這一份
+
+    Attributes:
+        REQUEST_PACKAGE: 建立打包：先驗證照片選擇，再經任務服務確認任務能不能打包，命中快取就重用已完成的打包，否則建立新的打包並派送打包 worker
+        GET_PACKAGE: 查詢打包狀態
+    """
+
+    REQUEST_PACKAGE = "request_package"
+    GET_PACKAGE = "get_package"
+
+
+class PackagerErrorCode(StrEnum):
+    """打包服務內部 API 回報失敗時的錯誤代號：打包服務、照片函式的呼叫端與 routes/photos.py 的狀態碼對照表共用，代號只定義在這裡
+
+    Attributes:
+        INVALID: 照片選擇（indices）有帶但不是整數陣列（只有 request_package 會回，也只用於這一種情況）
+        NOT_FOUND: 任務不存在（request_package），或打包不存在（get_package）
+        NOT_READY: 任務尚未完成或已失敗，不能打包（只有 request_package 會回）
+        MALFORMED: AI 任務的資料格式錯誤，無法打包（只有 request_package 會回）
+        UNAVAILABLE: 任務服務沒有並行名額，呼叫被 Lambda 拒絕（只有 request_package 會回，也是唯一可以重試的代號）
+        BAD_REQUEST: 內部請求本身無法辨識，例如事件不是物件、op 不認得，或缺少識別碼
+    """
+
+    INVALID = "invalid"
     NOT_FOUND = "not_found"
     NOT_READY = "not_ready"
     MALFORMED = "malformed"

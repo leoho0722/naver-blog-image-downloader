@@ -43,6 +43,8 @@ from flow_wiring import (
 )
 
 import workers
+from data_models import PackagerErrorCode
+from routes.photos import _PACKAGE_ERROR_STATUS_CODES
 
 # 事先保存的一般任務 ID（spec 範例使用 abc）
 JOB_ID = "abc"
@@ -436,6 +438,17 @@ class ResponseMappingTest(ForwardingTestCase):
                     self.assertEqual(response_body(response), {"error": f"訊息：{code}"})
                     self.assertEqual(len(backend.lambda_client.sync_invocations), 1)
                     self.assert_photo_function_alone(backend)
+
+    def test_every_error_code_except_bad_request_has_a_status_code(self):
+        """防止新增錯誤代號卻忘了對應狀態碼：除了 bad_request，每個 PackagerErrorCode 都要在對照表裡
+
+        bad_request 是服務錯誤，不轉成 HTTP 回應，所以不在表裡；新增代號時，這條測試會提醒要補上狀態碼。
+        """
+        self.assertEqual(
+            set(_PACKAGE_ERROR_STATUS_CODES),
+            set(PackagerErrorCode) - {PackagerErrorCode.BAD_REQUEST},
+            "新增錯誤代號時，要在 _PACKAGE_ERROR_STATUS_CODES 補上對應的狀態碼（bad_request 除外）",
+        )
 
     # spectra-scenario: backend-image-packaging / Keep the package responses after the split
     # spectra-scenario: backend-image-packaging / Keep the package responses after the split / Responses built from packaging service results

@@ -632,7 +632,7 @@ UNRECOGNIZED_EVENTS = (
     ("get_package_with_numeric_package_id", {"op": "get_package", "package_id": 42}),
 )
 
-# 補充的無法辨識請求：事件不是物件、op 缺少或不是字串或大小寫不同、識別碼缺少或是 null、數字、清單、空字串，
+# 補充的無法辨識請求：事件不是物件、op 缺少、是布林或數字、不是字串，或大小寫不同、識別碼缺少或是 null、數字、清單、空字串，
 # 以及帶了另一個操作才需要的識別碼；op 是清單或物件這類不能當字典鍵的值，也要回 bad_request 而不是拋出 TypeError
 EXTRA_UNRECOGNIZED_EVENTS = (
     ("null_event", None),
@@ -643,6 +643,8 @@ EXTRA_UNRECOGNIZED_EVENTS = (
     ("op_in_other_case", {"op": "REQUEST_PACKAGE", "job_id": "abc"}),
     ("list_op", {"op": ["request_package"], "job_id": "abc"}),
     ("object_op", {"op": {"name": "get_package"}, "package_id": "p1"}),
+    ("bool_op", {"op": True, "job_id": "abc"}),
+    ("number_op", {"op": 1, "job_id": "abc"}),
     ("numeric_job_id", {"op": "request_package", "job_id": 42}),
     ("null_job_id", {"op": "request_package", "job_id": None}),
     ("list_job_id", {"op": "request_package", "job_id": ["abc"]}),

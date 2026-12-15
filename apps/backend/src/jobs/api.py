@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import helper
-from data_models import JobServiceErrorCode, JobServiceOp
+from data_models import JobServiceErrorCode, JobServiceOperation
 from jobs import service
 from jobs.errors import JobConflictError, JobNotFoundError, JobNotReadyError, MalformedJobError
 
@@ -131,7 +131,7 @@ def _get_packageable(job_id: str) -> dict:
 def handle_request(event: Any, context) -> dict:
     """處理任務服務收到的內部請求，回傳固定格式的結果
 
-    先確認請求本身可以辨識：事件必須是物件、job_id 必須是非空字串，而且 op 必須是 JobServiceOp 的其中一個值。
+    先確認請求本身可以辨識：事件必須是物件、job_id 必須是非空字串，而且 op 必須是 JobServiceOperation 的其中一個值。
     任何一項不成立都回 bad_request，這時還沒呼叫任務規則，所以不會讀寫 S3。
 
     Args:
@@ -149,14 +149,14 @@ def handle_request(event: Any, context) -> dict:
         return _error(JobServiceErrorCode.BAD_REQUEST)
 
     # op 可能是任何 JSON 值：沒帶、None、數字、布林、清單、字典，或不認得的字串（大小寫不同也算），
-    # 轉成 JobServiceOp 時都會拋出 ValueError，一律回 bad_request，不會落到任何任務規則
+    # 轉成 JobServiceOperation 時都會拋出 ValueError，一律回 bad_request，不會落到任何任務規則
     try:
-        op = JobServiceOp(event.get("op"))
+        op = JobServiceOperation(event.get("op"))
     except ValueError:
         return _error(JobServiceErrorCode.BAD_REQUEST)
 
     match op:
-        case JobServiceOp.GET:
+        case JobServiceOperation.GET:
             return _get(job_id)
-        case JobServiceOp.GET_PACKAGEABLE:
+        case JobServiceOperation.GET_PACKAGEABLE:
             return _get_packageable(job_id)

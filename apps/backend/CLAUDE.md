@@ -22,7 +22,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - `src/router.py` — 輕量級路由器（`@route` 裝飾器、`find_handler()`（只查找 handler、不執行，執行由 `app.py` 負責）、`extract_route_info()`）
 - `src/routes/` — 路由模組套件，只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
   - `__init__.py` — 匯入所有路由模組，觸發 `@route` 裝飾器註冊
-  - `photos.py` — `/api/photos`（POST）：依 action 分派，並驗證各 action 的必填欄位（`job_id`、`package_id`：打包的兩個識別碼缺少、空字串或不是字串都回 400）；`download` 的 `blog_url` 由 `_handle_submit` 先經 `blog_url.check_blog_url` 檢查：沒帶、`null` 或空字串回 400「缺少 blog_url 參數」；不合格（不是字串、只有空白，或不符合規則）回 400 固定訊息（`BLOG_URL_REJECTED_MESSAGE`）。兩種都在建立任務之前就回傳，不寫 S3、不派送 worker；合格時任務與 worker 事件存的都是去掉前後空白的網址。任務規則交給 `jobs.service`。打包規則不在照片函式執行：`package` 與 `package_status` 經 `packager.client` 同步呼叫打包服務，再把結果轉成 HTTP 回應（錯誤代號對應的狀態碼集中在 `_PACKAGE_ERROR_STATUS_CODES`，其中 `unavailable` 對應 503，訊息與打包服務本身被節流時相同），不匯入 `packager.service`
+  - `photos.py` — `/api/photos`（POST）：依 action 分派，並驗證各 action 的必填欄位（`job_id`、`package_id`：打包的兩個識別碼缺少、空字串或不是字串都回 400）；`download` 的 `blog_url` 由 `_handle_submit` 先經 `blog_url.check_blog_url` 檢查：沒帶、`null` 或空字串回 400「缺少 blog_url 參數」；不合格（不是字串、只有空白，或不符合規則）回 400 固定訊息（`BLOG_URL_REJECTED_MESSAGE`）。兩種都在建立任務之前就回傳，不寫 S3、不派送 worker；合格時任務與 worker 事件存的都是去掉前後空白的網址。任務規則交給 `jobs.service`。打包規則不在照片函式執行：`package` 與 `package_status` 經 `packager.client` 同步呼叫打包服務，再把結果轉成 HTTP 回應（錯誤代號對應的狀態碼集中在 `_PACKAGE_ERROR_STATUS_CODES`（鍵是 `PackagerErrorCode` 的成員），其中 `unavailable` 對應 503，訊息與打包服務本身被節流時相同），不匯入 `packager.service`
 
 ### 背景 worker
 
@@ -39,7 +39,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 `jobs/` 放任務規則，也是任務服務函式（`<stack 名稱>-python-jobs`）執行的程式。照片函式仍在自己的行程裡直接使用 `jobs.service`（建立任務、擷取 worker 寫回結果、狀態查詢）；打包服務函式不載入 `jobs.service` 與 `jobs.repository`，只經 `jobs.client` 同步呼叫任務服務函式。任務服務目前只有 `get` 與 `get_packageable` 兩個讀取類的操作，寫入類操作（建立、寫回結果等）等使用它們的程式出現時再做。
 
-- `src/jobs/api.py` — 任務服務的內部 API，只在任務服務函式執行。`handle_request(event, context)` 接受 Lambda 直接呼叫（`RequestResponse`）的事件，把請求交給 `jobs.service`，回傳能直接序列化成 JSON 的 `dict`；不含任務規則，也不直接碰 S3（不匯入 `jobs.repository` 與 `storage`）。`context` 用不到，只為了和其他入口的內部 API 介面一致。操作名稱與錯誤代號是 `data_models` 的 `JobServiceOp`、`JobServiceErrorCode`（`StrEnum`），和 `jobs/client.py` 共用同一份
+- `src/jobs/api.py` — 任務服務的內部 API，只在任務服務函式執行。`handle_request(event, context)` 接受 Lambda 直接呼叫（`RequestResponse`）的事件，把請求交給 `jobs.service`，回傳能直接序列化成 JSON 的 `dict`；不含任務規則，也不直接碰 S3（不匯入 `jobs.repository` 與 `storage`）。`context` 用不到，只為了和其他入口的內部 API 介面一致。操作名稱與錯誤代號是 `data_models` 的 `JobServiceOperation`、`JobServiceErrorCode`（`StrEnum`），和 `jobs/client.py` 共用同一份
   - `{"op": "get", "job_id": <非空字串>}`：套用狀態查詢的規則（逾期的處理中任務先收斂成 `failed`），成功回 `{"ok": true, "job": {...}}`。目前還沒有呼叫者（照片函式的狀態查詢仍直接用 `jobs.service.get`），先固定錯誤代號，之後直接使用
   - `{"op": "get_packageable", "job_id": <非空字串>}`：同樣先收斂，任務收斂後已完成才回 `{"ok": true, "job": {...}}`
   - `job` 是收斂之後保存的任務文件，原樣回傳，不挑欄位（形狀由 `contracts/job` 固定）
@@ -82,8 +82,8 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 打包規則（下面的 `selection`、`filenames`、`fetcher`、`archive`、`repository`、`service`、`worker`）在打包服務函式執行；照片函式的路由不直接使用它們，只經 `client.py` 以同步呼叫轉給打包服務。
 
-- `src/packager/client.py` — 照片函式呼叫打包服務的客戶端：`request_package(job_id, indices)` 與 `get_package(package_id)` 經 `workers.invoke_sync` 同步呼叫（只試一次），回傳打包服務的結果物件，不解讀內容（結果對應成 HTTP 回應由 `routes/photos.py` 負責）。函式名稱讀環境變數 `PACKAGER_FUNCTION_NAME`（模板以打包服務函式的 `Ref` 提供），每次呼叫才讀；沒設定或是空字串時拋出 `RuntimeError`（「PACKAGER_FUNCTION_NAME 未設定」），不呼叫 Lambda。只匯入 `workers` 與標準函式庫，不匯入 `packager.service`、`packager.api` 等打包內部模組
-- `src/packager/api.py` — 打包服務的內部 API，只在打包服務函式執行。`handle_request(event, context)` 接受 Lambda 直接呼叫（`RequestResponse`）的事件，把請求交給 `packager.service`，回傳能直接序列化成 JSON 的 `dict`；不含打包規則，也不匯入 `routes` 或 `response_builder`（HTTP 狀態碼只由照片函式的入口決定）
+- `src/packager/client.py` — 照片函式呼叫打包服務的客戶端：`request_package(job_id, indices)` 與 `get_package(package_id)` 經 `workers.invoke_sync` 同步呼叫（只試一次），回傳打包服務的結果物件，不解讀內容（結果對應成 HTTP 回應由 `routes/photos.py` 負責）。函式名稱讀環境變數 `PACKAGER_FUNCTION_NAME`（模板以打包服務函式的 `Ref` 提供），每次呼叫才讀；沒設定或是空字串時拋出 `RuntimeError`（「PACKAGER_FUNCTION_NAME 未設定」），不呼叫 Lambda。只匯入 `workers`、`data_models` 與標準函式庫，不匯入 `packager.service`、`packager.api` 等打包內部模組
+- `src/packager/api.py` — 打包服務的內部 API，只在打包服務函式執行。`handle_request(event, context)` 接受 Lambda 直接呼叫（`RequestResponse`）的事件，把請求交給 `packager.service`，回傳能直接序列化成 JSON 的 `dict`；不含打包規則，也不匯入 `routes` 或 `response_builder`（HTTP 狀態碼只由照片函式的入口決定）。操作名稱與錯誤代號是 `data_models` 的 `PackagerOperation`、`PackagerErrorCode`（`StrEnum`），和 `packager/client.py`、`routes/photos.py` 共用同一份
   - `{"op": "request_package", "job_id": <非空字串>, "indices": <任何 JSON 值，可省略>}`：套用打包的提交規則（驗證 `indices` 格式 → 經任務服務確認任務能不能打包 → 查快取 → 建立打包並派送 worker），成功回 `{"ok": true, "cached": <bool>, "package": {...}}`；`indices` 原樣交給打包規則驗證，沒帶時打包全部照片
   - `{"op": "get_package", "package_id": <非空字串>}`：套用查詢狀態的規則，成功回 `{"ok": true, "package": {...}}`
   - `package` 是 `PackageView` 的六個欄位：`package_id`、`status`、`download_url`、`file_count`、`file_size`、`error`；不適用時 `download_url` 與 `error` 是 `null`，`file_count` 與 `file_size` 是 `0`
@@ -122,7 +122,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 ### 共用基礎設施
 
 - `src/blog_url.py` — Naver 部落格網址檢查：提交入口（`routes/photos.py` 的 `_handle_submit`）與擷取 worker（`extraction/naver.py` 的 `handle_extraction_worker`）共用同一套規則。`check_blog_url(value)` 合格時回傳去掉前後空白的網址，不合格回傳 `None`，任何型別的輸入都不拋例外；`BLOG_URL_REJECTED_MESSAGE` 是不合格時的固定訊息，不帶使用者送來的文字。只匯入標準函式庫（`re`、`urllib.parse`），是純函式、不連網，不碰 boto3 與 Playwright。規則的完整清單寫在模組與 `check_blog_url` 的 docstring；改規則時，README 與 `docs/` 下的兩份說明也要同步更新。
-- `src/data_models.py` — `JobStatus`、`PackageStatus`、`PhotoAction` enum，任務服務內部 API 的 `JobServiceOp`（操作名稱：`get`、`get_packageable`）與 `JobServiceErrorCode`（錯誤代號：`not_found`、`not_ready`、`malformed`、`unavailable`、`bad_request`）兩個 `StrEnum`（任務服務與 `jobs/client.py` 共用同一份，兩邊的代號不會各寫一份字串），`DownloadResult` dataclass
+- `src/data_models.py` — `JobStatus`、`PackageStatus`、`PhotoAction` enum，任務服務內部 API 的 `JobServiceOperation`（操作名稱：`get`、`get_packageable`）與 `JobServiceErrorCode`（錯誤代號：`not_found`、`not_ready`、`malformed`、`unavailable`、`bad_request`）兩個 `StrEnum`（任務服務與 `jobs/client.py` 共用同一份，兩邊的代號不會各寫一份字串），打包服務內部 API 的 `PackagerOperation`（操作名稱：`request_package`、`get_package`）與 `PackagerErrorCode`（錯誤代號：`invalid`、`not_found`、`not_ready`、`malformed`、`unavailable`、`bad_request`）兩個 `StrEnum`（打包服務、`packager/client.py` 與 `routes/photos.py` 的狀態碼對照表共用同一份，代號不會各寫一份字串），`DownloadResult` dataclass
 - `src/helper.py` — 工具函式（debug 輸出、log 收集 `get_logs`／`clear_logs`、時間計算、不受 `DEBUG_MODE` 控制的 JSON 事件紀錄 `log_event`）。`log_event` 印出時把 UTF-8 無法編碼的字元（例如落單的代理字元）寫成 `\uXXXX` 跳脫，整行仍是合法 JSON，印紀錄不會因內容拋錯。log list 是模組層級的清單，`debug_print`、`log_entry`、`log_event` 都會收進去；每次 Lambda 呼叫開始時由三個入口（照片函式、打包服務、任務服務）清空，worker 開始時也會清空，所以寫進 S3 的 log 檔只有這次 worker 執行的紀錄。新增 Lambda 入口時，也要在入口開頭呼叫 `helper.clear_logs()`。
 - `src/response_builder.py` — HTTP 回應格式建構（含 CORS headers）
 
