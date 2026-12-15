@@ -36,10 +36,20 @@
 
 ## 2. 合併與部署確認
 
-- [ ] 2.1 [after: 1.6] 開 PR 並以 `/code-review high` 審查，修正後合併；Backend CD 成功並建立 `backend-v2.2.4`。驗證：在本任務下記錄 PR 編號、合併 commit、Backend CD run 的結論與 tag。
-- [ ] 2.2 [after: 2.1] 確認正式環境的打包行為不變：
+- [x] 2.1 [after: 1.6] 開 PR 並以 `/code-review high` 審查，修正後合併；Backend CD 成功並建立 `backend-v2.2.4`。驗證：在本任務下記錄 PR 編號、合併 commit、Backend CD run 的結論與 tag。
+  - 確認紀錄（2026-12-15，台北時間）：
+    - PR #156（`bdf5b93`）：`/code-review high` 沒有發現問題；CI 除了 LKAIKit（額度不足，依擁有者指示以 code-review 為準）都通過。22:43:42 squash 合併（`d38f49c`）。
+    - Backend CD run 49566746217：建置 22:44:55–22:46:29、部署正式環境 22:46:34–22:50:30、發版 22:50:36–22:52:15，結論 `success`，建立 `backend-v2.2.4`（指向 `d38f49c`，Release 22:52:11 發布）。
+    - 以 `naver-readonly` 確認三支正式函式都在部署時段內換成同一個映像，`LastUpdateStatus` 都是 `Successful`：照片函式 22:49:35、打包服務 22:48:48、任務服務 22:48:02。
+- [x] 2.2 [after: 2.1] 確認正式環境的打包行為不變：
   - 對正式 API 提交一篇一般任務並打包全部，結果是 202 → `completed`，ZIP 可以下載；
   - 再送一次 `indices` 格式錯誤的 `package`，回 400 與「照片選擇格式錯誤，請重新選擇照片後再試一次。」；
   - 以 `naver-readonly` 用 Logs Insights 查打包服務與任務服務的日誌群組，從部署開始到確認時，沒有 error、Traceback 或 `Task timed out`。
 
   驗證：在本任務下記錄各請求的狀態碼與回應，以及日誌查詢的結果。
+
+  - 確認紀錄（2026-12-15，台北時間；文章 `agrippa0603/224502345639`；日誌以 `naver-readonly` 讀取）：
+    - 一般任務提交 202（4.36 秒），22:53:29 查詢為 `completed`（4 張照片）；打包全部 202（3.77 秒），`package_status` 200 `completed`、4 個檔案、13,187,060 bytes；ZIP 可以下載，內容是 `_08`、`_09`、`_10`、`_11`，大小和 2.2.3 上線時的確認相同。
+    - `indices` 是字串 `"0"` 的 `package`：400，`{"error": "照片選擇格式錯誤，請重新選擇照片後再試一次。"}`。另外確認 `not_found` 的兩種訊息：不存在的任務 404「任務不存在」，不存在的打包（`package_status`）404「打包任務不存在」。
+    - Logs Insights（兩個日誌群組，22:46:34 到 22:58）：打包服務 7 次呼叫（最長 1,800 ms），任務服務 3 次（最長 98 ms）；以 `/(?i)(error|traceback|timed out)/` 篩選，掃描 33 筆、符合 0 筆。同一時段以 `/REPORT/` 篩選符合 10 筆，作為對照，確認這種查詢有效。前兩次錯誤查詢的掃描筆數顯示 0，不採用。`filter-log-events` 以 `ERROR`、`Error`、`error`、`Traceback`、`"Task timed out"`、`AccessDenied`、`worker_event_ignored` 逐一計數也都是 0。
+    - 任務服務的 3 次呼叫是兩次 `get_packageable`（打包請求與打包 worker）加上任務不存在的那一次；`indices` 格式錯誤在呼叫任務服務之前就回傳。
