@@ -51,9 +51,9 @@ Content-Type: application/json
   "package_id": "替換為實際的 package_id"
 }
 
-### ===== 資源路由（平台 1.3.0 上線後才可用）=====
+### ===== 資源路由（平台 1.3.0 起可用）=====
 # 下面三條路由是上面 POST /api/photos 三個 action 的對應新路由，狀態碼與回應內容相同。
-# 後端 2.3.0 的程式已經能回應它們，但 API Gateway 的路由要等平台 1.3.0 上線才設定，上線前打不到。
+# 後端 2.3.0 與平台 1.3.0 已於 2026-12-16 上線，正式與測試環境都可以呼叫。
 # 兩條 GET 路由的回應帶 Cache-Control: no-store；POST /api/packages 不帶。
 # 網址裡的 <job_id>、<package_id> 要換成實際的識別碼（連同角括號一起換掉）。
 

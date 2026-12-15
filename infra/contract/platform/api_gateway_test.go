@@ -805,6 +805,7 @@ func TestAPIGatewayRoutesIntegrationsAndPermissions(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Route the resource routes to their services
 // spectra-scenario: infrastructure-environments / Route the resource routes to their services / Resource routes per environment
+// spectra-scenario: infrastructure-environments / Deploy the test environment from the templates
 //
 // TestAPIGatewayResourceRoutesPerEnvironment 照 spec 範例表逐列確認任務查詢路由與兩條打包路由在兩個環境的接法：
 // 每一列的路由都有自己的整合與呼叫權限 (名稱依操作命名，不依資源命名)，整合與呼叫權限匯入的 export 名稱帶著環境前綴 (例如 test-JobServiceFunctionArn)，
