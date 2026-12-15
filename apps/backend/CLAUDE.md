@@ -130,7 +130,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 依賴只能由上往下：routes／worker → service → repository → storage。
 
-- 同一個套件內用自己的 repository；跨套件只經由對方的 service。跨函式是例外：打包規則在另一支函式，照片函式的路由只經 `packager.client`（再經 `workers.invoke_sync`）呼叫打包服務函式，不匯入 `packager.service`；任務的讀取與逾期收斂在任務服務函式，打包服務只經 `jobs.client`（再經 `workers.invoke_sync`）呼叫它，不匯入 `jobs.service` 與 `jobs.repository`。`jobs/client.py` 只能匯入 `workers`、`jobs.errors`、`data_models` 與標準函式庫，所以客戶端不會帶進任務儲存
+- 同一個套件內用自己的 repository；跨套件只經由對方的 service。跨函式是例外：打包規則在另一支函式，照片函式的路由只經 `packager.client`（再經 `workers.invoke_sync`）呼叫打包服務函式，不匯入 `packager.service`；任務的讀取與逾期收斂在任務服務函式，打包服務只經 `jobs.client`（再經 `workers.invoke_sync`）呼叫它，不匯入 `jobs.service` 與 `jobs.repository`。`jobs/client.py` 只匯入 `workers`、`jobs.errors`、`data_models` 與標準函式庫，所以客戶端不會帶進任務儲存。測試看守的是結果（打包服務入口的匯入鏈不含 `jobs.service` 與 `jobs.repository`，見下方），不是這份匯入清單本身：客戶端多匯入別的模組，只要沒有連帶載入這兩個模組，測試仍會通過
 - 只有 `jobs/repository.py` 與 `packager/repository.py` 可以匯入 `storage`
 - 只有 `workers.py` 與 `storage/s3.py` 可以匯入 `boto3`；`botocore` 只有 `storage/s3.py` 可以匯入，`workers.py` 是唯一例外，且只能匯入 `botocore.config`（用 `Config` 關閉同步呼叫的 SDK 重試，不能匯入 `botocore.exceptions` 等其他模組）；只有 `storage/s3.py` 可以呼叫 `boto3.client("s3")`
 - 打包服務入口不載入擷取程式：從 `src/packager_app.py` 出發的匯入鏈（含寫在函式裡的匯入，以及匯入子模組時一併載入的上層套件）不能包含 `extraction` 或 `playwright`。換入口的好處建立在打包服務不載入 Playwright 上，違反時測試會列出完整的匯入鏈與每一步的檔案與行號
@@ -172,7 +172,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
   各步驟的測試、預覽變更清單與回復順序（要先 revert 第三個 PR，再 revert 第二個）見 `infra/README.md` 的「打包服務拆分的部署順序」。
 - **任務服務函式與兩個 PR 的部署順序**：同一份模板還定義任務服務函式 `<stack 名稱>-python-jobs`（與另外兩支函式同一個映像，以 `ImageConfig.Command` 換成 `job_service_app.lambda_handler`，1024 MB、10 秒、`/tmp` 512 MB，環境變數只有 `S3_BUCKET_NAME` 與 `DEBUG_MODE`，有自己的角色 `<stack 名稱>-python-jobs-role` 與日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`，並匯出 `<環境>-JobServiceFunctionArn`，目前沒有匯入方，預留給之後的 API 路由）。角色只有寫自己的日誌、`jobs/*` 的 `s3:GetObject` 與 `s3:PutObject`、整個 bucket 的 `s3:ListBucket`，不能呼叫任何函式，也沒有 `packages/*` 的權限。打包服務靠環境變數 `JOB_SERVICE_FUNCTION_NAME`（值是任務服務函式的名稱，由模板以 `!Ref` 提供，只有打包服務函式有）找到它，並有呼叫它的權限（Sid `LambdaJobServiceInvoke`）；沒設定或是空字串時 `jobs/client.py` 拋出 `RuntimeError`。拆分分成兩個 PR 依序上線：
   1. 第一個（已完成，後端 2.2.2，2026-12-15 正式部署）：新增任務服務函式、角色、日誌群組與匯出；打包服務多了 `JOB_SERVICE_FUNCTION_NAME` 與呼叫權限，程式改經任務服務。當時打包服務角色仍保留 `jobs/*` 的讀寫（`S3JobStorage`），讓部署當下還在執行的舊程式照常讀 `jobs/`。
-  2. 第二個（已完成，後端 2.2.3；第一個 PR 正式部署並確認後才合併）：移除打包服務角色的 `S3JobStorage` 與相關的暫時註解，從此打包服務沒有任何 `jobs/*` 權限，photo-resources 模板裡 `jobs/*` 只剩照片函式的受管政策與任務服務的角色有。合約測試斷言打包服務角色沒有任何 `jobs/*` 動作。
+  2. 第二個（已完成，後端 2.2.3，2026-12-15 正式部署；第一個 PR 正式部署並確認後才合併）：移除打包服務角色的 `S3JobStorage` 與相關的暫時註解，從此打包服務沒有任何 `jobs/*` 權限，photo-resources 模板裡 `jobs/*` 只剩照片函式的受管政策與任務服務的角色有。合約測試斷言打包服務角色沒有任何 `jobs/*` 動作。
 
   分兩個 PR 的原因：同一次 stack 更新裡，函式的程式與角色的權限不保證同時生效，部署當下正在執行的打包服務呼叫還是舊程式，會直接讀 `jobs/`。分開後，舊程式在收回權限前就已經停止。不必像打包服務拆分的第三個 PR 等 6 小時：Lambda 處理排隊中的非同步事件時，執行的是函式當下的程式，所以第一個 PR 部署後，排隊中的打包 worker 事件都由新程式（經任務服務）處理。
 

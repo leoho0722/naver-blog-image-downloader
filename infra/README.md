@@ -631,7 +631,7 @@ aws cloudformation delete-change-set --change-set-name <變更集 ARN>
      5. 閒置 15 分鐘後再打包一次：閒置後第一個 `package` 請求可能要等打包服務與任務服務兩次冷啟動，超過 15 秒就停下來重新評估。
      6. 預覽正式 stack 的變更清單（做法見下方）。
    - 合併後：Backend CD 部署正式環境並建立 `backend-v2.2.2`；`gh workflow enable deploy-test.yml` 恢復 Deploy Test，再以 Deploy Test 部署 `main`。用 `naver-readonly` 確認正式任務服務函式（`prod-photo-resources-python-jobs`）的設定與打包服務的 `JOB_SERVICE_FUNCTION_NAME`；對正式 API 打包一篇已完成的一般任務（202 → `completed`，ZIP 可下載）；並以 Logs Insights 確認部署後到確認時為止，任務服務日誌群組看得到對應的呼叫，打包服務日誌群組沒有錯誤或 `Task timed out`。**第一個 PR 正式部署並確認之後，才能合併第二個 PR。**
-2. **第二個 PR（已完成，後端 2.2.3）**：移除 `PackagerRole` 的 `S3JobStorage` 與相關的暫時註解，從此打包服務角色沒有任何 `jobs/*` 的動作（photo-resources 模板裡，`jobs/*` 只剩照片函式的受管政策與任務服務的角色有）；合約測試 `TestPackagerRoleS3Access` 斷言打包服務角色沒有任何 `jobs/*` 動作。
+2. **第二個 PR（已完成，後端 2.2.3，2026-12-15 正式部署）**：移除 `PackagerRole` 的 `S3JobStorage` 與相關的暫時註解，從此打包服務角色沒有任何 `jobs/*` 的動作（photo-resources 模板裡，`jobs/*` 只剩照片函式的受管政策與任務服務的角色有）；合約測試 `TestPackagerRoleS3Access` 斷言打包服務角色沒有任何 `jobs/*` 動作。
    - 合併前：做法同第一個 PR（Deploy Test 部署分支、暫停 Deploy Test、以 `naver-test-deployer` 用分支模板更新 `test-photo-resources`），再重跑第一個 PR 的打包情境。變更清單只應修改 `PackagerRole`；更新後打包服務角色的內嵌政策沒有 `jobs/` 的資源；打包情境的結果與第一個 PR 相同、打包 log 照常寫進 `packages/`，打包服務日誌群組沒有 `AccessDenied`。接著預覽正式 stack 的變更清單（做法見下方）。
    - 合併後：Backend CD 部署正式環境並建立 `backend-v2.2.3`；恢復 Deploy Test 並部署 `main`。用 `naver-readonly` 確認打包服務角色的政策沒有 `jobs/` 的資源；對正式 API 打包一次成功；並以 Logs Insights 確認部署後到確認時為止，打包服務日誌群組查不到 `AccessDenied`、`package_log_not_saved` 與 `worker_event_ignored`。
 
