@@ -6,7 +6,7 @@
 - 請求檢查：缺少 job_id、任務不存在、任務尚未完成或已失敗、indices 格式錯誤的請求，不會建立任何打包
 - 狀態查詢：回報處理中、已完成、已失敗、不存在與缺少 package_id 五種情況
 - 打包 worker：只從核准的圖片主機下載圖片（逐跳檢查轉址）、組成 ZIP、先上傳 ZIP 再標成 completed，
-  失敗時記下原因，並把執行 log 存在 jobs/ 底下
+  失敗時記下原因，並把執行 log 存在 packages/ 底下
 
 S3、Lambda 與圖片下載都是記憶體替身，不會連到真正的 AWS，也不會連到 Naver。
 """
@@ -116,6 +116,8 @@ REGULAR_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重新提交
 BLOCKED_EVENT = "image_host_blocked"
 # 入口忽略 worker 事件時，寫進標準輸出的那一行紀錄的事件名稱
 IGNORED_EVENT = "worker_event_ignored"
+# 打包 log 存不進 S3 時，worker 印到標準輸出的事件名稱
+LOG_NOT_SAVED_EVENT = "package_log_not_saved"
 # 環境變數 IMAGE_HOSTS 缺少時，打包失敗保存的錯誤訊息
 IMAGE_HOSTS_MISSING_ERROR = "IMAGE_HOSTS 未設定或沒有有效的圖片主機。"
 # 環境變數 IMAGE_HOSTS 列出核准清單以外的主機時，打包失敗保存的錯誤訊息
@@ -145,8 +147,8 @@ def cache_index_key(cache_key: str) -> str:
 
 
 def package_log_key(package_id: str) -> str:
-    """回傳打包 worker 執行 log 在 S3 的位置（沿用任務的 jobs/ 前綴，而不是 packages/）"""
-    return f"jobs/{package_id}/{package_id}_logs.json"
+    """回傳打包 worker 執行 log 在 S3 的位置（和打包文件放在同一個 packages/ 資料夾）"""
+    return f"packages/{package_id}/{package_id}_logs.json"
 
 
 def blocked_log_entries(backend: Backend, package_id: str) -> list[dict]:
@@ -1642,7 +1644,7 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
 
     # spectra-scenario: backend-image-packaging / Leave a missing package state uncreated
     def test_leave_missing_package_state_uncreated(self):
-        """打包文件已經不存在時，worker 不會重新建立它，但仍然保存自己的執行 log"""
+        """打包文件已經不存在時，worker 不會重新建立它，但仍然把自己的執行 log 存在 packages/ 底下"""
         outcomes = (
             ("images_downloaded", True),
             ("all_downloads_failed", False),
@@ -1663,37 +1665,47 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
                 log_key = package_log_key(GONE_PACKAGE_ID)
                 self.assertIn(log_key, backend.s3.keys())
                 stored_log = backend.s3.read_json(log_key)
-                self.assertEqual(set(stored_log), {"job_id", "logs"})
-                self.assertEqual(stored_log["job_id"], GONE_PACKAGE_ID)
+                self.assertEqual(set(stored_log), {"package_id", "logs"})
+                self.assertEqual(stored_log["package_id"], GONE_PACKAGE_ID)
                 self.assertGreaterEqual(len(stored_log["logs"]), 1)
+                # 打包的東西都放在 packages/，任務的 jobs/ 資料夾底下不會出現這個打包 ID 的任何物件
+                self.assertEqual(backend.s3.keys(f"jobs/{GONE_PACKAGE_ID}/"), [])
                 self.assert_json_writes(backend)
                 self.assert_single_bucket(backend)
 
-    # spectra-scenario: backend-image-packaging / Store the package log under the job prefix
-    def test_store_package_log_under_job_prefix(self):
-        """不論打包成功或失敗，worker 都把 log 存在 jobs/ 底下，該目錄沒有其他物件，其餘寫入都在 packages/"""
+    # spectra-scenario: backend-image-packaging / Store the package log under the package prefix
+    # spectra-scenario: backend-image-packaging / Store the package log under the package prefix / completed and failed runs
+    def test_store_package_log_under_package_prefix(self):
+        """不論打包成功或失敗，worker 都把 log 存在 packages/ 底下，jobs/{package_id}/ 底下沒有任何物件，所有寫入都在 packages/"""
+        # 範例表的兩種結果：打包狀態、是否提供圖片下載、要打包哪幾張照片（completed 只打包第一張，也就是 1 張圖）
         outcomes = (
-            ("completed", True),
-            ("failed", False),
+            ("completed", True, [0]),
+            ("failed", False, None),
         )
-        for case_name, images_available in outcomes:
+        for case_name, images_available, indices in outcomes:
             with self.subTest(case_name=case_name):
                 backend = install_backend_fakes(self)
                 seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
                 if images_available:
                     serve_images(backend, PACKAGE_IMAGE_URLS, PACKAGE_IMAGE_CONTENTS)
 
-                package_id, cache_key = self.submit_and_run_worker(backend)
+                package_id, cache_key = self.submit_and_run_worker(backend, indices)
 
                 state_key = package_state_key(package_id)
                 log_key = package_log_key(package_id)
-                self.assertEqual(backend.s3.read_json(state_key)["status"], case_name)
+                stored_state = backend.s3.read_json(state_key)
+                self.assertEqual(stored_state["status"], case_name)
+                if images_available:
+                    self.assertEqual(stored_state["result"]["file_count"], 1)
+                else:
+                    self.assertEqual(stored_state["result"]["error"], ALL_DOWNLOADS_FAILED_ERROR)
                 stored_log = backend.s3.read_json(log_key)
-                self.assertEqual(set(stored_log), {"job_id", "logs"})
-                self.assertEqual(stored_log["job_id"], package_id)
+                self.assertEqual(set(stored_log), {"package_id", "logs"})
+                self.assertEqual(stored_log["package_id"], package_id)
                 self.assertIsInstance(stored_log["logs"], list)
                 self.assertGreaterEqual(len(stored_log["logs"]), 1)
-                self.assertEqual(backend.s3.keys(f"jobs/{package_id}/"), [log_key])
+                # 打包的東西都放在 packages/，任務的 jobs/ 資料夾底下不會出現這個打包 ID 的任何物件
+                self.assertEqual(backend.s3.keys(f"jobs/{package_id}/"), [])
                 self.assertEqual(len(backend.s3.calls_to("put_object", log_key)), 1)
                 # 這次打包寫入的物件，只有打包文件、快取索引、這份 log，成功時再加上 ZIP
                 expected_writes = {state_key, cache_index_key(cache_key), log_key}
@@ -1704,6 +1716,36 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
                 self.assertEqual(set(backend.s3.written_keys()), expected_writes)
                 self.assert_json_writes(backend)
                 self.assert_single_bucket(backend)
+
+    # spectra-scenario: backend-image-packaging / Finish the package worker when the log cannot be stored
+    def test_finish_package_worker_when_log_cannot_be_stored(self):
+        """打包 log 存不進 S3 時，打包照常完成、worker 不拋出例外，標準輸出留下一行 package_log_not_saved 紀錄"""
+        backend = install_backend_fakes(self)
+        seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
+        serve_images(backend, PACKAGE_IMAGE_URLS, PACKAGE_IMAGE_CONTENTS)
+
+        self.clock.set(SUBMIT_TIME)
+        package_id, _cache_key = self.submit_package(backend)
+        # 要先知道 package_id 才算得出 log 的位置，所以送出之後才安排「每次寫這個 log 都被 S3 拒絕」
+        log_key = package_log_key(package_id)
+        backend.s3.fail("put_object", log_key, "AccessDenied", 403)
+        self.clock.set(WORKER_TIME)
+        # 執行 worker 這段期間印到標準輸出的文字；worker 若拋出例外，這裡會直接讓測試失敗
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            executed = backend.run_dispatched_workers()
+
+        self.assertEqual([invocation.payload for invocation in executed], [worker_payload(package_id, None)])
+        # 打包本身照常完成：打包文件是 completed，ZIP 已上傳；log 寫入被拒絕，所以沒有存進 S3
+        self.assertEqual(backend.s3.read_json(package_state_key(package_id))["status"], "completed")
+        self.assertIn(package_zip_key(package_id), backend.s3.keys())
+        self.assertNotIn(log_key, backend.s3.keys())
+        # 標準輸出剛好一行 package_log_not_saved，欄位只有 event、package_id 與 error_type
+        lines = event_json_lines(output.getvalue(), LOG_NOT_SAVED_EVENT)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(
+            json.loads(lines[0]),
+            {"event": LOG_NOT_SAVED_EVENT, "package_id": package_id, "error_type": "ClientError"},
+        )
 
 
 if __name__ == "__main__":
