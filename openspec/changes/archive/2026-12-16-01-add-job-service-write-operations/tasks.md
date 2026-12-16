@@ -39,4 +39,16 @@
   - `apps/backend/CLAUDE.md`：`job_result_ignored` 的欄位加上 `status`，新增 `job_result_failed` 的說明，「觀察被丟掉的付費結果」改成設計 Risks 第三項的三個訊號（兩個 Logs Insights 查詢與 `Throttles`、`Errors`、`AsyncEventsDropped` 指標）。
   - 後端版號由主對話在 `apps/backend` 執行 `uv version --bump patch`（2.3.1 → 2.3.2）。
   - 驗證：devcontainer 的整套 unittest、`ruff check .`、`ruff format --check .` 通過；`apps/backend-go` 的 `go test ./...` 通過；`grep -n "job_result_failed\|AsyncEventsDropped" apps/backend/CLAUDE.md openspec/changes/01-add-job-service-write-operations/design.md` 兩個檔案都有結果。
-- [ ] 1.10 [after: 1.9] 開 PR、依 `/code-review high` 結果修正後合併，確認 Backend CD 成功並建立 `backend-v2.3.2`，再以 Deploy Test 部署 `main`。驗證：在本任務下記錄 PR、CD run、以 `naver-readonly` 讀到三支 Python 函式（照片函式 `naver-blog-image-downloader`、`prod-photo-resources-python-jobs`、`prod-photo-resources-python-packager`）的映像已更新，以及部署後到確認時為止，Logs Insights 在任務服務日誌群組查不到錯誤、`job_result_ignored` 與 `job_result_failed`。
+- [x] 1.10 [after: 1.9] 開 PR、依 `/code-review high` 結果修正後合併，確認 Backend CD 成功並建立 `backend-v2.3.2`，再以 Deploy Test 部署 `main`。驗證：在本任務下記錄 PR、CD run、以 `naver-readonly` 讀到三支 Python 函式（照片函式 `naver-blog-image-downloader`、`prod-photo-resources-python-jobs`、`prod-photo-resources-python-packager`）的映像已更新，以及部署後到確認時為止，Logs Insights 在任務服務日誌群組查不到錯誤、`job_result_ignored` 與 `job_result_failed`。
+  - 正式部署紀錄（2026-12-16，擁有者已在這個 session 同意；台北時間；AWS 以 `naver-readonly` 讀取）：
+    - PR #167 以 squash 合併成 `47f65f7`；合併前 `/code-review high` 沒有發現問題，LKAIKit 結論是沒有擋合併的問題，三項可選建議（取 `status` 改用 `.get`、印紀錄出錯時不蓋掉原例外、測試不直接呼叫私有函式）記到 #81。
+    - Backend CD（run 49810749945）成功：建置 21:43:18–21:44:46、部署到正式環境 21:44:50–21:48:34，並建立 `backend-v2.3.2`（21:50:04）。
+    - `prod-photo-resources` 在 21:45:58 `UPDATE_COMPLETE`，`PythonImageUri` 的 digest 是 `sha256:706d16d2c25c…`（和 CD 紀錄中的映像相同）。三支函式都換成這個映像，狀態 `Active`、更新 `Successful`：
+      - 照片函式 `naver-blog-image-downloader`：21:47:38
+      - 任務服務 `prod-photo-resources-python-jobs`：21:46:05
+      - 打包服務 `prod-photo-resources-python-packager`：21:46:52
+    - Deploy Test 部署 `main`（run 49812165420，commit `47f65f7`）：建置 21:50:32–21:53:13、部署 21:53:17–21:58:01，結論 `success`。
+    - 正式 API（21:51:00）：`GET /api/jobs/{job_id}` 查既有任務 `4d97d9f1-…`，200 `completed`、23 張，3.47 秒（冷啟動）。
+    - Logs Insights 查任務服務日誌群組（21:44:50 到確認時）：
+      - 錯誤（`ERROR`、`Task timed out`、`Traceback`、`AccessDenied`、`Exception`）、`job_result_ignored` 與 `job_result_failed` 都是 0 筆。
+      - 只有上面 1 次呼叫：冷啟動 `Init Duration` 2,838 ms，`Duration` 150 ms，`Max Memory Used` 81 MB。
