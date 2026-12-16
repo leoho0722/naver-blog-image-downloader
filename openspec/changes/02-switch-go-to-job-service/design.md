@@ -61,7 +61,7 @@ Web 每次主動送出 AI 解析時產生新的 UUID，以 `Idempotency-Key` 帶
 - `claim` 結果不明時（被節流以外的呼叫失敗：逾時、連線錯誤、函式錯誤、回應不是 JSON 物件或形狀不對），worker 以同一個認領代號再呼叫一次：任務服務可能已寫入認領之後才逾時或失敗，同一個代號重送得到相同結果，避免任務已被認領卻沒有人解析。被節流時這次呼叫沒有執行，直接回錯誤讓 Lambda 重送事件。
 - 非同步的 `complete`、`fail` 使用 SDK 預設的重試：同一個事件排進兩次時，任務服務以認領代號忽略第二次。
 - 錯誤分成兩種：任務服務回的規則錯誤（帶 `op`、`code`、`retryable` 與另帶的 `field`、`status`），以及呼叫本身失敗（節流、函式錯誤、逾時、連線錯誤、回應不是 JSON 物件或形狀不對），後者只記錄分類，不把回應內容或 ARN 寫進紀錄。
-- 名稱和 Python 一致、不縮寫：操作名稱、錯誤代號與下一步的型別沿用 `apps/backend/src/data_models.py` 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext`，常數以完整型別名稱為前綴（例如 `JobServiceOperationCreate`、`JobServiceErrorCodeNotFound`、`JobSubmissionNextDispatch`），兩邊對照閱讀與搜尋時找得到同一個名稱；Python 沒有對應的名稱（例如呼叫失敗的分類）也用完整單字。這條規則寫進 `apps/backend-go/README.md` 的「工具鏈與本機驗證」（任務 1.6）與 `apps/backend-go/CLAUDE.md` 的開發慣例（任務 1.7），兩處寫法一致。
+- 名稱和 Python 一致、不縮寫：操作名稱、錯誤代號與下一步的型別沿用 `apps/backend/src/data_models.py` 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext`，常數以完整型別名稱為前綴（例如 `JobServiceOperationCreate`、`JobServiceErrorCodeNotFound`、`JobSubmissionNextDispatch`），兩邊對照閱讀與搜尋時找得到同一個名稱；Python 沒有對應的名稱（例如呼叫失敗的分類）也用完整單字。這條規則寫進 `apps/backend-go/README.md` 的「工具鏈與本機驗證」與 `apps/backend/CLAUDE.md` 的「開發慣例」（任務 1.6），以及 `apps/backend-go/CLAUDE.md` 的開發慣例（任務 1.7），三處寫法一致；Python 這邊只規範新寫或修改的程式，不為了改名去動既有程式（範圍外）。
 - 每次呼叫印一行 `{"event": "job_service_call", "op", "job_id", "outcome", "duration_ms"}`，`outcome` 是 `ok`（同步呼叫成功）、`queued`（非同步呼叫已排進佇列；任務服務有沒有寫入，要看任務服務日誌的 `job_result_ignored` 與 `job_result_failed`）、錯誤代號或呼叫失敗的分類；測試環境演練與正式確認都用它看延遲與結果。
 
 ### Worker 先檢查解析器，再認領，最後以非同步呼叫寫回
