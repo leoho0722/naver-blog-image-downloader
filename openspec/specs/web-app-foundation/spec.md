@@ -773,12 +773,13 @@ The `url-validator.ts` service SHALL return `true` from `isValid(url)` only when
 - its query, when present, contains no `;`;
 - its path is percent-decoded without changing `+`, and at most one trailing `/` is removed before the path is split into segments at `/`;
 - its query is split at `&`, empty parts are ignored, each part is split at its first `=` into a name and a value, and both are decoded as `application/x-www-form-urlencoded` (a `+` becomes a space, then percent escapes are decoded) before they are compared; parameter names are case-sensitive;
+- every part of its query decodes to valid UTF-8, so a part such as `x=%FF` rejects the URL even when its form does not read that parameter;
 - after this decoding, it has one of these forms, where other query parameters and the fragment are ignored:
   - the path is `/{blogId}/{logNo}`, optionally followed by `/`
   - the path is exactly `/PostView.naver` or `/PostView.nhn`, and the query has exactly one `blogId` and exactly one `logNo` parameter in any order
   - the path is `/{blogId}`, optionally followed by `/`, and the query has exactly one `logNo` parameter
 
-`{blogId}` SHALL start with a Unicode letter or number, contain only Unicode letters, Unicode numbers, `_`, and `-`, and have at most 64 characters. `{logNo}` SHALL consist of 1 to 20 ASCII digits and SHALL NOT be all zeros. `normalize(url)` SHALL convert mobile URLs (`m.blog.naver.com`) to desktop URLs (`blog.naver.com`) and leave the rest of the URL unchanged.
+`{blogId}` SHALL start with a Unicode letter or number, contain only Unicode letters, Unicode numbers, `_`, and `-`, and have at most 64 Unicode code points. `{logNo}` SHALL consist of 1 to 20 ASCII digits and SHALL NOT be all zeros. `normalize(url)` SHALL convert mobile URLs to desktop URLs by replacing the first `://m.blog.naver.com/`, written in lower case, with `://blog.naver.com/`, and leave the rest of the URL unchanged; a mobile host written with any upper-case letter is not converted.
 
 #### Scenario: Valid desktop URL
 
