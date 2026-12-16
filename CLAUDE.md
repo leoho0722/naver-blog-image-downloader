@@ -31,9 +31,10 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 # Naver Blog Image Downloader — Monorepo Guidelines
 
-此 monorepo 包含兩個元件：
+此 monorepo 包含三個元件：
 
 - `apps/backend/` — Python AWS Lambda（詳見 [apps/backend/CLAUDE.md](apps/backend/CLAUDE.md)）
+- `apps/backend-go/` — Go AWS Lambda（AI 解析器，詳見 [apps/backend-go/CLAUDE.md](apps/backend-go/CLAUDE.md)）
 - `apps/web/` — Vite + React 19 + TypeScript Web app（詳見 [apps/web/CLAUDE.md](apps/web/CLAUDE.md)）
 
 行動版 App（Flutter iOS/Android）已停止維護並自 repo 移除，最後一版保存在 `mobile-v1.6.1` tag。
