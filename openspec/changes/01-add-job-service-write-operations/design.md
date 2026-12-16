@@ -79,8 +79,9 @@
 - `complete` 帶 `result`（JSON 物件）；`fail` 帶 `result`，或改帶 `"timed_out": true` 表示 worker 的解析期限已到，由任務服務寫入 `timeout_result`（Go 不必再保留一份逾時訊息，#69 的擷取 worker 計時到期也用同一個）。兩者只能擇一。
 - 判斷順序：不存在 → `not_found`；不是 `processing` → `not_processing`；`worker_claim_token` 不是這個代號 → `claim_mismatch`；已到期 → 條件寫入逾時結果後回 `expired`；否則條件寫入 `status`、`result`、`updated_at`。
 - 期限用任務服務處理這個事件時的時間判斷，維持「期限之後不會出現 `completed`」：期限後的狀態查詢與期限後才處理的 `complete` 都收斂成同一個逾時失敗。Go 仍在期限前 20 秒（`parserPublishReserve`）停止解析，留時間給事件排隊。
-- 呼叫端收不到非同步呼叫的回傳值，所以除了成功以外的每種結果，任務服務都以 `helper.log_event` 印一行 `{"event": "job_result_ignored", "op", "job_id", "reason": <錯誤代號>}`，可用 CloudWatch Logs Insights 在任務服務的日誌群組查詢。`op` 是 `complete`／`fail` 卻被判成 `bad_request`（欄位缺少或格式不對，例如兩邊的請求形狀不一致）時也印這一行，`reason` 是 `bad_request`，`job_id` 是字串才帶：非同步呼叫的呼叫端看不到回應，函式又正常結束、Lambda 不會重送，沒有這行就查不到結果為什麼沒寫進去。
-- 理由：沿用計畫「被節流時 Lambda 自動重送」，worker 不必等待也不必自己重試；結果最多 200 個網址（`apps/backend-go/candidates.go` 的 `maxImageCandidates`），估計數十 KB，低於非同步呼叫的請求上限（AWS 文件 2026 年列為 1 MB），Go 在 02 送出前檢查大小。
+- 呼叫端收不到非同步呼叫的回傳值，所以除了成功以外的每種結果，任務服務都以 `helper.log_event` 印一行 `{"event": "job_result_ignored", "op", "job_id", "reason": <錯誤代號>}`，可用 CloudWatch Logs Insights 在任務服務的日誌群組查詢。`op` 是 `complete`／`fail` 卻被判成 `bad_request`（欄位缺少或格式不對，例如兩邊的請求形狀不一致）時也印這一行，`reason` 是 `bad_request`，`job_id` 是字串才帶：非同步呼叫的呼叫端看不到回應，函式又正常結束、Lambda 不會重送，沒有這行就查不到結果為什麼沒寫進去。`reason` 是 `not_processing` 時另帶 `status`（已保存的狀態，不是字串時為 `null`），其他 `reason` 不帶，理由見決策「被丟掉的付費結果要查得到」。
+- `complete`／`fail` 以函式錯誤結束時（連續 3 次被搶先的 `JobConflictError`，或 S3 的 `SlowDown`、`AccessDenied` 這類規則以外的例外），先印一行 `{"event": "job_result_failed", "op", "job_id", "error_type": <例外類別名稱>}`（`job_id` 是字串才帶），再讓同一個例外原樣往外拋；這時不印 `job_result_ignored`，其他操作的例外也不印。
+- 理由：沿用計畫「被節流時 Lambda 自動重送」，worker 不必等待也不必自己重試；結果最多 200 個網址（`apps/backend-go/candidates.go` 的 `maxImageCandidates`），估計數十 KB，低於非同步呼叫的請求上限（AWS 文件 2026 年列為 1 MB），Go 在 02 送出前檢查大小；Go 的檢查門檻是 256 KiB，刻意低於 AWS 上限，見 02 的 design。
 - 替代方案：同步呼叫加上 Go 自己重試。不採用：worker 要多處理節流與逾時，任務服務被節流時還會佔著 Go 的執行時間。
 
 ### 錯誤代號：新增 conflict、not_processing、already_claimed、claim_mismatch、expired
@@ -133,6 +134,16 @@
 
 - 這延續 `split-job-service` 的 Non-Goal：內部 API 文件在 Go 開始呼叫時寫進 `contracts/job`；由提供方先寫，02 直接使用。
 
+### 被丟掉的付費結果要查得到：not_processing 帶 status，函式錯誤印 job_result_failed
+
+封存前的 spectra-review 發現原本的觀察方式會漏算，所以在 2.3.1 上線後補一個 patch（2.3.2），02 上線前部署。
+
+- `complete` 拖過期限才送到時，任務多半已經不是處理中：Web 每 3 秒輪詢 `GET /api/jobs/{job_id}`（最多 10 分鐘，比 8 分鐘的期限長），輪詢走 `jobs.service.get`，期限一到就把處理中的 AI 任務收斂成 `failed`。這時 `complete` 回 `not_processing`，不是 `expired`。原本的紀錄沒有 `status`，分不出這是同一個認領代號重複送達（任務是 `completed`）還是結果被丟掉（任務是 `failed`），而原本的查詢只算 `expired`，正好漏掉最擔心的節流與重試。所以 `reason` 是 `not_processing` 時另帶 `status`。
+- 模板沒有設定 `EventInvokeConfig`，Lambda 對非同步事件預設再重試 2 次，用完後事件直接丟棄，也沒有失敗時的轉送目的地。`complete`／`fail` 以函式錯誤結束時，原本日誌只剩不含任務 ID 的 traceback（`JobConflictError` 的訊息不帶 ID），所以在例外往外拋之前印一行帶 `job_id` 與例外類別名稱的 `job_result_failed`。
+- 只有 `not_processing` 帶 `status`：其他代號的已保存狀態都是固定的（`expired` 已收斂成 `failed`、`claim_mismatch` 仍是處理中），或沒有任務（`not_found`）、沒有讀任務（`bad_request`）。
+- 替代方案：設定 `EventInvokeConfig` 與失敗時的轉送目的地（例如 SQS）。不採用：要改模板與角色權限，超出這個只換映像的 change；先以紀錄與指標觀察，訊號出現時再評估。
+- 版號 patch：只多紀錄欄位與一種紀錄，回應與規則都不變，使用者看不到差異。
+
 ### 只換映像、patch 版號，測試環境演練只做回歸檢查
 
 模板不變，Backend CD 只換三支 Python 函式的映像，版號 patch（對外行為不變）。新操作在 02 之前沒有呼叫者，雲端上的實際呼叫在 02 的測試環境演練一起做；這次的演練確認既有流程（一般擷取、狀態查詢、打包、Go 的 AI 解析）不受影響，以及任務服務冷啟動時間沒有變長。沒有模板變更，所以不預覽正式 stack 的變更清單（和一般的後端發版相同）。
@@ -152,7 +163,7 @@
 - 失敗回應沿用 `{"ok": false, "error": {"code", "message", "retryable"}}`，代號、訊息與另帶的欄位見決策的代號表。
 - 各操作的判斷順序見決策「create 依重送規則回傳下一步 next」「confirm_dispatch 與 reject_dispatch 也回 next」「認領代號由 worker 每次產生，Lambda request id 另外記錄」「complete 與 fail 以非同步呼叫，期限以任務服務處理時的時間判斷」。逾期一律指「現在時間 ≥ `expires_at`」，`expires_at` 不是整數（不含布林值）時回 `malformed`；逾時結果一律是 `timeout_result(job, now)`。
 - 寫入的欄位：建立見決策「建立任務用只在不存在時寫入」；確認派送寫 `dispatch_confirmed_at`、`updated_at`；確定拒絕、逾時、`complete`、`fail` 寫 `status`、`result`、`updated_at`；認領寫 `worker_claimed_at`、`updated_at`、`worker_claim_token`、`worker_request_id`。其他欄位原樣保留。
-- `complete`、`fail` 沒有成功時印 `job_result_ignored`；連續 3 次被搶先時以 `JobConflictError` 讓呼叫以函式錯誤結束。同步操作連續 3 次被搶先回 `unavailable`。
+- `complete`、`fail` 沒有成功時印 `job_result_ignored`（`reason` 是 `not_processing` 時另帶 `status`）；連續 3 次被搶先時以 `JobConflictError` 讓呼叫以函式錯誤結束。這兩個操作以函式錯誤結束時（含其他例外），先印一行 `job_result_failed`（`op`、字串的 `job_id`、`error_type`）再讓例外往外拋。同步操作連續 3 次被搶先回 `unavailable`。
 - 其他例外（例如 S3 的 `AccessDenied`）照舊不攔截。
 
 **介面**
@@ -177,7 +188,12 @@
 
 - [02 延後上線，新操作一直沒有呼叫者] → 兩個 change 一起起草、依序實作；02 的第一個 PR 在這個 change 部署並確認後就開始。
 - [過渡期 Go 與任務服務各有一份規則] → 02 上線前，任務服務的新操作沒有呼叫者，正式資料只由 Go 寫入；兩邊寫出的文件形狀由 `contracts/job` 的案例固定。
-- [任務服務被節流或執行失敗時，`complete` 的非同步重試可能拖過期限，已付費的結果被丟掉，任務改成逾時失敗] → Go 在期限前 20 秒停止解析；任務服務每次執行很短。被節流時 Lambda 會在之後重送；函式錯誤時的重送要等更久（AWS 文件寫第一次重試約在 1 分鐘後，這個 change 沒有實測），期限前最後一分多鐘送出的結果只要失敗一次就會逾期。這是「期限之後不會出現 completed」的取捨，接受。觀察方式：以 CloudWatch Logs Insights 在任務服務的日誌群組查 `event = "job_result_ignored" and op = "complete" and reason = "expired"` 的筆數（也就是被丟掉的付費結果；同一個代號重複送達的 `complete` 會記成 `not_processing`，計算時不算），加上任務服務的 Lambda 指標 `Throttles`。02 上線後的確認與之後的日常檢查都用這兩個訊號，文件任務 1.6 把查詢寫進 `apps/backend/CLAUDE.md`。
+- [任務服務被節流或執行失敗時，`complete` 的非同步重試可能拖過期限，已付費的結果被丟掉，任務改成逾時失敗] → Go 在期限前 20 秒停止解析；任務服務每次執行很短。被節流時 Lambda 會在之後重送；函式錯誤時的重送要等更久（AWS 文件寫第一次重試約在 1 分鐘後，這個 change 沒有實測），期限前最後一分多鐘送出的結果只要失敗一次就會逾期。這是「期限之後不會出現 completed」的取捨，接受。觀察方式（任務 1.9 修正後）：
+  1. 以 CloudWatch Logs Insights 在任務服務的日誌群組查 `event = "job_result_ignored" and op = "complete" and (reason = "expired" or (reason = "not_processing" and status = "failed"))` 的筆數，也就是被丟掉的付費結果。`status = "completed"` 的 `not_processing` 是同一個代號重複送達，不算。
+  2. 同一個日誌群組查 `event = "job_result_failed" and op = "complete"` 的筆數，也就是以函式錯誤結束、交給 Lambda 重試的結果；重試成功就不會再出現在第 1 項。
+  3. 任務服務的 Lambda 指標 `Throttles`、`Errors`、`AsyncEventsDropped`（重試用完被丟棄的事件）。
+
+  02 上線後的確認與之後的日常檢查都用這些訊號，`apps/backend/CLAUDE.md` 的「觀察被丟掉的付費結果」寫同一份查詢。
 - [任務服務同時承接不受節流的 `GET /api/jobs/{job_id}` 輪詢與內部寫入，帳戶並行上限 10、無法保留並行數] → 輪詢量大時會擠掉 `create`／`claim`（回 503，可恢復）與 `complete`（結果被丟掉）。帳戶名額本來就共用，這條路徑是新增的。先記下；上一項的訊號出現時再選對這條路由加節流（平台 patch），或用同一個映像拆出只收內部呼叫的函式。
 - [02 上線後，後端回復到這個版本之前，Go 會呼叫不存在的操作而得到 `bad_request`] → 02 的文件任務在 `infra/README.md` 的「回復的下限」加上這一列。
 

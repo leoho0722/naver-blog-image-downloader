@@ -14,6 +14,7 @@
 - S3 出口新增「只在不存在時建立」的條件寫入（`IfNoneMatch: *`）。
 - 新增 `contracts/job/operations.json`：每個操作的請求與回應範例，任務服務以它測試自己的回應，Go 在 `02-switch-go-to-job-service` 以同一份檔案測試客戶端。
 - 後端版號 patch（部署時 `main` 上的版號加一個 patch；2026-12-16 是 2.3.0 → 2.3.1）。對外的 HTTP 路由與行為不變；在 `02-switch-go-to-job-service` 上線前，新操作沒有呼叫者。
+- 封存前補一個 patch（2.3.1 → 2.3.2），讓 02 上線後查得到被丟掉的付費結果：`complete`／`fail` 沒有成功時印的 `job_result_ignored`，在 `not_processing` 時多帶已保存的 `status`；這兩個操作以函式錯誤結束時，先印一行帶任務 ID 的 `job_result_failed`；觀察方式改成同時看這兩種紀錄與任務服務的 `Throttles`、`Errors`、`AsyncEventsDropped` 指標。
 
 ## Capabilities
 
@@ -37,7 +38,7 @@
     - apps/backend/src/jobs/service.py
     - apps/backend/src/storage/s3.py
     - apps/backend/tests/flow_fakes.py
-    - apps/backend/tests/test_job_service.py
+    - apps/backend/tests/flow_wiring.py
     - apps/backend/pyproject.toml
     - apps/backend/uv.lock
     - apps/backend/CLAUDE.md
