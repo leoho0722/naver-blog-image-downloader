@@ -20,7 +20,7 @@
   "blogInputFetchButton": "写真を取得",
   "blogInputFetching": "取得中...",
   "errorEmptyUrl": "URLを入力してください",
-  "errorInvalidUrl": "有効なNaver BlogのURLを入力してください",
+  "errorInvalidUrl": "Naver Blogの記事1件のURLを貼り付けてください",
   "errorTimeout": "タイムアウトしました。しばらくしてからもう一度お試しください。",
   "errorServerUnavailable": "サーバーが一時的に利用できません。しばらくしてからもう一度お試しください。",
   "errorServerError": "サーバー処理に失敗しました。しばらくしてからもう一度お試しください。",

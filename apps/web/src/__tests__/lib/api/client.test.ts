@@ -7,8 +7,9 @@ import {
   submitAiPhotoJob,
   submitJob,
 } from "../../../lib/api/photos";
-import { apiPost, ApiError } from "../../../lib/api/client";
+import { apiGet, apiPost, ApiError } from "../../../lib/api/client";
 import type { PackageResponse } from "../../../lib/api/types";
+import { API_BASE_URL } from "../../../lib/config/api";
 import en from "../../../lib/i18n/messages/en.json";
 import ja from "../../../lib/i18n/messages/ja.json";
 import ko from "../../../lib/i18n/messages/ko.json";
@@ -18,6 +19,7 @@ import {
   type FetchError,
   type FetchPhase,
 } from "../../../lib/stores/use-blog-input-store";
+import { useDownloadStore } from "../../../lib/stores/use-download-store";
 
 /** 測試用的文章網址（與規格範例相同）。 */
 const ARTICLE_URL = "https://blog.naver.com/user/12345";
@@ -68,6 +70,9 @@ const FIRST_BACKOFF_MS = 1000;
 /** 第二次失敗後、重試前要等待的時間（毫秒），規格是 2 秒，獨立於 client 內部的設定。 */
 const SECOND_BACKOFF_MS = 2000;
 
+/** 重送規則的範例中，帶鍵 POST 請求所帶的 Idempotency-Key。 */
+const RETRY_TEST_KEY = "00000000-0000-4000-8000-000000000020";
+
 /** 打包情境中，後端回傳的打包編號。 */
 const PACKAGE_ID = "pkg-001";
 
@@ -97,6 +102,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   useBlogInputStore.getState().reset();
+  useDownloadStore.getState().reset();
 });
 
 /** 模擬 fetch 一直沒有回應，直到請求被中止（30 秒逾時）才以 AbortError 失敗。 */
@@ -117,6 +123,75 @@ function idempotencyKeysOf(
   );
 }
 
+/** 一次 fetch 呼叫的摘要，用來斷言每個請求的方法、路由、內容與標頭。 */
+interface RequestSummary {
+  /** HTTP 方法。 */
+  method: string | undefined;
+  /** 請求路徑，已去掉基底網址與 stage，例如 /api/photos 或 /api/jobs/job-001。 */
+  route: string;
+  /** JSON 請求內容；沒有內容（GET）時為 null。 */
+  body: Record<string, unknown> | null;
+  /** Idempotency-Key 標頭的值；沒帶這個標頭時為 null。 */
+  idempotencyKey: string | null;
+  /** 請求帶的所有標頭名稱（小寫、排序後）；完全沒有標頭時是空陣列。 */
+  headerNames: string[];
+}
+
+/** 把每次 fetch 呼叫整理成 RequestSummary。 */
+function summarizeRequests(
+  calls: Parameters<typeof fetch>[],
+): RequestSummary[] {
+  return calls.map(([input, init]) => {
+    const headers = new Headers(init?.headers);
+    const headerNames: string[] = [];
+    headers.forEach((_value, name) => headerNames.push(name));
+    return {
+      method: init?.method,
+      route: String(input).slice(API_BASE_URL.length),
+      body: init?.body ? JSON.parse(String(init.body)) : null,
+      idempotencyKey: headers.get("Idempotency-Key"),
+      headerNames: headerNames.sort(),
+    };
+  });
+}
+
+/** 預期的一次提交請求：POST，內容只有文章網址，標頭只有 Content-Type 與指定的 Idempotency-Key。 */
+function expectedSubmission(
+  route: string,
+  blogUrl: string,
+  key: string,
+): RequestSummary {
+  return {
+    method: "POST",
+    route,
+    body: { blog_url: blogUrl },
+    idempotencyKey: key,
+    headerNames: ["content-type", "idempotency-key"],
+  };
+}
+
+/** 預期的一次打包請求：POST /api/packages，不帶 Idempotency-Key，標頭只有 Content-Type。 */
+function expectedPackageRequest(body: Record<string, unknown>): RequestSummary {
+  return {
+    method: "POST",
+    route: "/api/packages",
+    body,
+    idempotencyKey: null,
+    headerNames: ["content-type"],
+  };
+}
+
+/** 預期的一次輪詢請求：GET，沒有請求內容，也沒有任何請求標頭。 */
+function expectedPoll(route: string): RequestSummary {
+  return {
+    method: "GET",
+    route,
+    body: null,
+    idempotencyKey: null,
+    headerNames: [],
+  };
+}
+
 /**
  * 模擬「fetch 已經取得回應，但讀取內容時失敗」：
  * 回應的狀態是 200，但 json() 與 text() 都會以指定的錯誤失敗（例如內容串流中途出錯）。
@@ -129,6 +204,35 @@ function responseWithBrokenBody(error: Error): Response {
     text: () => Promise.reject(error),
   } as unknown as Response;
 }
+
+/** 結果不確定時可以安全重送的請求種類：GET，以及帶 Idempotency-Key 的 POST。 */
+interface RetryableRequestCase {
+  /** 情況名稱，同時是測試案例名稱的開頭。 */
+  label: string;
+  /** 送出這種請求；路徑是測試用的假路徑。 */
+  send: () => Promise<unknown>;
+  /** 這種請求每次嘗試應該帶的 Idempotency-Key；GET 不帶，所以是 null。 */
+  expectedKey: string | null;
+}
+
+/** 重送規則適用的兩種請求，用來確認規則對它們一視同仁，而且重送沿用同一份標頭。 */
+const RETRYABLE_REQUESTS: RetryableRequestCase[] = [
+  {
+    label: "GET 請求",
+    send: () => apiGet("/api/test"),
+    expectedKey: null,
+  },
+  {
+    label: "帶 Idempotency-Key 的 POST 請求",
+    send: () =>
+      apiPost(
+        "/api/test",
+        {},
+        { headers: { "Idempotency-Key": RETRY_TEST_KEY } },
+      ),
+    expectedKey: RETRY_TEST_KEY,
+  },
+];
 
 describe("apiPost", () => {
   // spectra-scenario: web-app-foundation / Successful API call with dual-layer JSON
@@ -358,99 +462,29 @@ describe("apiPost", () => {
     expect((emptyBody as ApiError).statusCode).toBe(404);
   });
 
-  it("唯讀請求遇到帶 error 訊息的 503 仍會重試，用完次數後保留該訊息", async () => {
-    vi.useFakeTimers();
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() =>
-      Promise.resolve(
-        new Response('{"error":"服務暫時無法使用，請稍後再試。"}', {
-          status: 503,
-        }),
-      ),
-    );
-
-    // 503 只對帶鍵或唯讀的請求重送，所以以唯讀請求驗證重試
-    const failurePromise = apiPost("/api/test", {}, { readOnly: true }).catch(
-      (e: unknown) => e,
-    );
-    await vi.advanceTimersByTimeAsync(3000);
-    const failure = await failurePromise;
-
-    expect(fetchSpy).toHaveBeenCalledTimes(3);
-    expect(failure).toBeInstanceOf(ApiError);
-    expect((failure as ApiError).serverMessage).toBe(
-      "服務暫時無法使用，請稍後再試。",
-    );
-    expect((failure as ApiError).failureType).toBe("serverUnavailable");
-    expect((failure as ApiError).statusCode).toBe(503);
-  });
-
-  // spectra-scenario: web-app-foundation / Retry on 503 with exponential backoff
-  // spectra-scenario: web-unit-tests / API client retry test
-  it("唯讀請求遇到 503 連續失敗兩次後，分別等 1 秒與 2 秒再重試，第三次成功就回傳結果", async () => {
-    vi.useFakeTimers();
-    const startedAt = Date.now();
-    // 每次 fetch 被呼叫時，距離起點經過的毫秒數
-    const callTimes: number[] = [];
-    // 三次請求依序收到的回應：兩次 503，第三次成功
-    const responses = [
-      new Response("", { status: 503 }),
-      new Response("", { status: 503 }),
-      new Response(JSON.stringify({ ok: true }), { status: 200 }),
-    ];
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    fetchSpy.mockImplementation(() => {
-      callTimes.push(Date.now() - startedAt);
-      return Promise.resolve(responses[callTimes.length - 1]);
-    });
-
-    // 503 只對帶鍵或唯讀的請求重送，所以以唯讀請求驗證退避時間
-    const resultPromise = apiPost<{ ok: boolean }>(
-      "/api/test",
-      {},
-      { readOnly: true },
-    );
-    await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS + SECOND_BACKOFF_MS);
-
-    await expect(resultPromise).resolves.toEqual({ ok: true });
-    expect(fetchSpy).toHaveBeenCalledTimes(3);
-    // 第 2 次請求在第 1 秒，第 3 次請求再等 2 秒，也就是第 3 秒
-    expect(callTimes).toEqual([
-      0,
-      FIRST_BACKOFF_MS,
-      FIRST_BACKOFF_MS + SECOND_BACKOFF_MS,
-    ]);
-  });
-
-  // spectra-scenario: web-app-foundation / Exhaust retries on persistent 502
-  it("唯讀請求遇到 502 連續失敗三次後丟出 ApiError，不會再送第四次請求", async () => {
-    vi.useFakeTimers();
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    fetchSpy.mockImplementation(() =>
-      Promise.resolve(new Response("", { status: 502 })),
-    );
-
-    // 502 只對帶鍵或唯讀的請求重送，所以以唯讀請求驗證重試次數
-    const failurePromise = apiPost("/api/test", {}, { readOnly: true }).catch(
-      (e: unknown) => e,
-    );
-    // 退避 1 秒 + 2 秒，共 3 次請求
-    await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS + SECOND_BACKOFF_MS);
-    // 再多推進一段時間，確認第三次失敗後沒有第四次請求
-    await vi.advanceTimersByTimeAsync(10_000);
-    const failure = await failurePromise;
-
-    expect(failure).toBeInstanceOf(ApiError);
-    expect((failure as ApiError).statusCode).toBe(502);
-    expect((failure as ApiError).failureType).toBe("serverUnavailable");
-    expect(fetchSpy).toHaveBeenCalledTimes(3);
-  });
-
   // spectra-scenario: web-app-foundation / Send an unkeyed submission once on 504
   it.each([
     {
-      label: "Python 提交遇到 504",
+      label: "沒有 Idempotency-Key 的 POST 遇到 504",
       status: 504,
-      send: (): Promise<unknown> => submitJob(ARTICLE_URL),
+      send: (): Promise<unknown> => apiPost("/api/test", {}),
+    },
+    {
+      label: "沒有 Idempotency-Key 的 POST 遇到 503",
+      status: 503,
+      send: (): Promise<unknown> => apiPost("/api/test", {}),
+    },
+    {
+      label: "沒有 Idempotency-Key 的 POST 遇到 502",
+      status: 502,
+      send: (): Promise<unknown> => apiPost("/api/test", {}),
+    },
+    {
+      // 帶了標頭但不是 Idempotency-Key：不能因此被當成可重送
+      label: "只帶其他標頭的 POST 遇到 504",
+      status: 504,
+      send: (): Promise<unknown> =>
+        apiPost("/api/test", {}, { headers: { "X-Custom": "1" } }),
     },
     {
       label: "打包請求遇到 504",
@@ -458,22 +492,12 @@ describe("apiPost", () => {
       send: (): Promise<unknown> => requestPackage("job-1", [0, 2]),
     },
     {
-      label: "Python 提交遇到 502",
-      status: 502,
-      send: (): Promise<unknown> => submitJob(ARTICLE_URL),
-    },
-    {
-      label: "Python 提交遇到 503",
-      status: 503,
-      send: (): Promise<unknown> => submitJob(ARTICLE_URL),
-    },
-    {
       label: "打包請求遇到 503",
       status: 503,
       send: (): Promise<unknown> => requestPackage("job-1", [0, 2]),
     },
   ])(
-    "$label：沒有鍵也不是唯讀，只送出一次就丟出帶狀態碼的 ApiError",
+    "$label：只送出一次請求就丟出帶狀態碼的 ApiError",
     async ({ status, send }) => {
       vi.useFakeTimers();
       // 後端回應中的說明，用來確認丟出的錯誤保留了它
@@ -501,7 +525,7 @@ describe("apiPost", () => {
   );
 
   // spectra-scenario: web-app-foundation / Request timeout after 30 seconds
-  it("沒有回應滿 30 秒就中止請求並丟出 timeout 的 ApiError，沒有鍵且非唯讀的請求不重試", async () => {
+  it("沒有回應滿 30 秒就中止請求並丟出 timeout 的 ApiError，沒有 Idempotency-Key 的 POST 請求不重試", async () => {
     vi.useFakeTimers();
     // 記下每次 fetch 收到的中止訊號，用來確認請求真的被中止
     const signals: (AbortSignal | null | undefined)[] = [];
@@ -522,7 +546,7 @@ describe("apiPost", () => {
     expect(signals[0]?.aborted).toBe(true);
     expect(failure).toBeInstanceOf(ApiError);
     expect((failure as ApiError).failureType).toBe("timeout");
-    // 沒有 Idempotency-Key、也沒標示唯讀，所以只送出一次請求
+    // 沒有 Idempotency-Key，所以只送出一次請求
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -583,9 +607,11 @@ describe("apiPost", () => {
   // spectra-scenario: web-blog-input / Change the extraction route for the next submission
   it("uses each selected extraction route and polls with that response's job ID", async () => {
     vi.useFakeTimers();
-    vi.spyOn(crypto, "randomUUID").mockReturnValue(
-      "00000000-0000-4000-8000-000000000003",
-    );
+    const pythonKey = "00000000-0000-4000-8000-000000000003";
+    const aiKey = "00000000-0000-4000-8000-000000000013";
+    vi.spyOn(crypto, "randomUUID")
+      .mockReturnValueOnce(pythonKey)
+      .mockReturnValueOnce(aiKey);
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(
@@ -613,7 +639,7 @@ describe("apiPost", () => {
       );
 
     const store = useBlogInputStore.getState();
-    store.setUrl("https://blog.naver.com/user/12345");
+    store.setUrl(ARTICLE_URL);
     const pythonSubmission = store.fetchPhotos(false);
     await vi.advanceTimersByTimeAsync(3000);
     await pythonSubmission;
@@ -622,30 +648,13 @@ describe("apiPost", () => {
     await vi.advanceTimersByTimeAsync(3000);
     await aiSubmission;
 
-    const requests = fetchSpy.mock.calls.map(([input, init]) => ({
-      path: new URL(String(input)).pathname,
-      body: JSON.parse(String(init?.body)) as Record<string, unknown>,
-      idempotencyKey: new Headers(init?.headers).get("Idempotency-Key"),
-    }));
-    expect(requests).toHaveLength(4);
-    expect(requests[0].path.endsWith("/api/photos")).toBe(true);
-    expect(requests[0].body).toEqual({
-      action: "download",
-      blog_url: "https://blog.naver.com/user/12345",
-    });
-    expect(requests[1].body).toEqual({
-      action: "status",
-      job_id: "python-job",
-    });
-    expect(requests[2].path.endsWith("/api/photos/agent")).toBe(true);
-    expect(requests[2].body).toEqual({
-      blog_url: "https://blog.naver.com/user/12345",
-    });
-    expect(requests[2].idempotencyKey).toBe(
-      "00000000-0000-4000-8000-000000000003",
-    );
-    expect(requests[3].path.endsWith("/api/photos")).toBe(true);
-    expect(requests[3].body).toEqual({ action: "status", job_id: "ai-job" });
+    // 第一次走 Python 路徑、第二次走 AI 路徑，各自以自己回傳的任務編號輪詢
+    expect(summarizeRequests(fetchSpy.mock.calls)).toEqual([
+      expectedSubmission("/api/photos", ARTICLE_URL, pythonKey),
+      expectedPoll("/api/jobs/python-job"),
+      expectedSubmission("/api/photos/agent", ARTICLE_URL, aiKey),
+      expectedPoll("/api/jobs/ai-job"),
+    ]);
     expect(useBlogInputStore.getState().error).toEqual({ type: "unknown" });
   });
 
@@ -654,7 +663,8 @@ describe("apiPost", () => {
   it("sends the Python request shape in production when the AI switch is left off", async () => {
     vi.useFakeTimers();
     // 正式網站和其他建置一樣沒有任何 AI 建置設定；使用者沒開開關，表單就以 fetchPhotos(false) 送出
-    const randomUuidSpy = vi.spyOn(crypto, "randomUUID");
+    const key = "00000000-0000-4000-8000-000000000014";
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(key);
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(
@@ -674,24 +684,16 @@ describe("apiPost", () => {
     await vi.advanceTimersByTimeAsync(3000);
     await submission;
 
-    const [input, init] = fetchSpy.mock.calls[0];
-    expect(new URL(String(input)).pathname.endsWith("/api/photos")).toBe(true);
-    expect(JSON.parse(String(init?.body))).toEqual({
-      action: "download",
-      blog_url: ARTICLE_URL,
-    });
-    // 走 Python 路徑的提交不帶 Idempotency-Key，也不會產生新的鍵
-    expect(new Headers(init?.headers).has("Idempotency-Key")).toBe(false);
-    expect(randomUuidSpy).not.toHaveBeenCalled();
-    // 之後用回傳的任務編號，經同一條 Python 路徑查詢狀態
-    expect(JSON.parse(String(fetchSpy.mock.calls[1][1]?.body))).toEqual({
-      action: "status",
-      job_id: "production-job",
-    });
+    // 提交是 POST /api/photos，內容只有文章網址、沒有 action，並帶這次提交新產生的鍵；
+    // 之後用回傳的任務編號，以 GET /api/jobs/{job_id} 查詢狀態，沒有內容也沒有標頭
+    expect(summarizeRequests(fetchSpy.mock.calls)).toEqual([
+      expectedSubmission("/api/photos", ARTICLE_URL, key),
+      expectedPoll("/api/jobs/production-job"),
+    ]);
   });
 
   // spectra-scenario: web-blog-input / Use AI extraction in production
-  it("sends the production AI route with a new key and polls the returned job ID through the Python status route", async () => {
+  it("sends the production AI route with a new key and polls the returned job ID through GET /api/jobs/{job_id}", async () => {
     vi.useFakeTimers();
     const key = "00000000-0000-4000-8000-000000000012";
     vi.spyOn(crypto, "randomUUID").mockReturnValue(key);
@@ -715,23 +717,12 @@ describe("apiPost", () => {
     await vi.advanceTimersByTimeAsync(3000);
     await submission;
 
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
-    const requests = fetchSpy.mock.calls.map(([input, init]) => ({
-      path: new URL(String(input)).pathname,
-      body: JSON.parse(String(init?.body)) as Record<string, unknown>,
-      idempotencyKey: new Headers(init?.headers).get("Idempotency-Key"),
-    }));
-    // 第一個請求送到 AI 路徑，帶這次提交新產生的鍵，內容只有文章網址
-    expect(requests[0].path.endsWith("/api/photos/agent")).toBe(true);
-    expect(requests[0].body).toEqual({ blog_url: ARTICLE_URL });
-    expect(requests[0].idempotencyKey).toBe(key);
-    // 第二個請求用回傳的任務編號，經既有的 Python 狀態路徑查詢，不帶 Idempotency-Key
-    expect(requests[1].path.endsWith("/api/photos")).toBe(true);
-    expect(requests[1].body).toEqual({
-      action: "status",
-      job_id: "production-ai-job",
-    });
-    expect(requests[1].idempotencyKey).toBeNull();
+    // 第一個請求送到 AI 路徑，帶這次提交新產生的鍵，內容只有文章網址；
+    // 第二個請求用回傳的任務編號，以 GET /api/jobs/{job_id} 查詢，沒有內容也沒有標頭（含 Idempotency-Key）
+    expect(summarizeRequests(fetchSpy.mock.calls)).toEqual([
+      expectedSubmission("/api/photos/agent", ARTICLE_URL, key),
+      expectedPoll("/api/jobs/production-ai-job"),
+    ]);
     expect(useBlogInputStore.getState().jobId).toBe("production-ai-job");
   });
 
@@ -740,6 +731,8 @@ describe("apiPost", () => {
   // spectra-scenario: web-blog-input / Use production photo extraction
   it("uses the Python request shape when fetchPhotos is called without a route choice", async () => {
     vi.useFakeTimers();
+    const key = "00000000-0000-4000-8000-000000000015";
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(key);
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(
@@ -754,18 +747,15 @@ describe("apiPost", () => {
         ),
       );
 
-    useBlogInputStore.getState().setUrl("https://blog.naver.com/user/12345");
+    useBlogInputStore.getState().setUrl(ARTICLE_URL);
     const submission = useBlogInputStore.getState().fetchPhotos();
     await vi.advanceTimersByTimeAsync(3000);
     await submission;
 
-    const [input, init] = fetchSpy.mock.calls[0];
-    expect(new URL(String(input)).pathname.endsWith("/api/photos")).toBe(true);
-    expect(JSON.parse(String(init?.body))).toEqual({
-      action: "download",
-      blog_url: "https://blog.naver.com/user/12345",
-    });
-    expect(new Headers(init?.headers).has("Idempotency-Key")).toBe(false);
+    expect(summarizeRequests(fetchSpy.mock.calls)).toEqual([
+      expectedSubmission("/api/photos", ARTICLE_URL, key),
+      expectedPoll("/api/jobs/production-job"),
+    ]);
   });
 
   // spectra-scenario: web-blog-input / Show an error for a server crash
@@ -904,7 +894,7 @@ describe("apiPost", () => {
     expect(idempotencyKeysOf(fetchSpy.mock.calls)).toEqual([key, key, key]);
   });
 
-  it("does not retry a network error or a timeout when the request has neither an Idempotency-Key nor the read-only mark", async () => {
+  it("does not retry a network error or a timeout when a POST request has no Idempotency-Key", async () => {
     vi.useFakeTimers();
     const networkError = new TypeError("Failed to fetch");
     const fetchSpy = vi
@@ -929,45 +919,390 @@ describe("apiPost", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
+  it("POST 請求帶 JSON 內容與 Content-Type，沒有 Idempotency-Key 時不自己加上鍵", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+
+    await apiPost("/api/test", { blog_url: ARTICLE_URL });
+
+    const [input, init] = fetchSpy.mock.calls[0];
+    expect(new URL(String(input)).pathname.endsWith("/api/test")).toBe(true);
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(String(init?.body))).toEqual({ blog_url: ARTICLE_URL });
+    const headers = new Headers(init?.headers);
+    expect(headers.get("Content-Type")).toBe("application/json");
+    expect(headers.has("Idempotency-Key")).toBe(false);
+  });
+
+  it("只帶其他標頭、沒有 Idempotency-Key 的 POST 請求遇到網路錯誤或逾時時不重試，標頭照常送出", async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockImplementationOnce((_input, init) => failWhenAborted(init));
+    // 呼叫端帶的其他標頭；它不是 Idempotency-Key，不能讓請求被當成可重送
+    const options = { headers: { "X-Custom": "1" } };
+
+    const networkFailure = await apiPost("/api/test", {}, options).catch(
+      (e: unknown) => e,
+    );
+    expect(networkFailure).toBeInstanceOf(ApiError);
+    expect((networkFailure as ApiError).failureType).toBe("network");
+
+    const timeoutPromise = apiPost("/api/test", {}, options).catch(
+      (e: unknown) => e,
+    );
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    const timeoutFailure = await timeoutPromise;
+
+    expect(timeoutFailure).toBeInstanceOf(ApiError);
+    expect((timeoutFailure as ApiError).failureType).toBe("timeout");
+    // 兩次呼叫各只送出一次請求，而且都帶著呼叫端給的標頭
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchSpy.mock.calls) {
+      expect(new Headers(init?.headers).get("X-Custom")).toBe("1");
+    }
+  });
+
   // spectra-scenario: web-photo-gallery / Show a failed read on the blog input / Display the failed task error
   // spectra-scenario: web-blog-input / Fetch failure from server
-  it("displays the failed task error carried by an HTTP 500 status response", async () => {
-    vi.useFakeTimers();
-    vi.spyOn(crypto, "randomUUID").mockReturnValue(
-      "00000000-0000-4000-8000-000000000010",
+  // spectra-scenario: web-blog-input / Show the errors of a failed job returned with HTTP 500
+  it.each([
+    { label: "Python", useAi: false },
+    { label: "AI", useAi: true },
+  ])(
+    "displays the failed task error carried by an HTTP 500 status response of a $label job",
+    async ({ useAi }) => {
+      vi.useFakeTimers();
+      vi.spyOn(crypto, "randomUUID").mockReturnValue(
+        "00000000-0000-4000-8000-000000000010",
+      );
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ job_id: "j1" }), { status: 200 }),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              job_id: "j1",
+              status: "failed",
+              result: { errors: ["照片擷取逾時，請重新提交文章。"] },
+            }),
+            { status: 500 },
+          ),
+        );
+
+      useBlogInputStore.getState().setUrl(ARTICLE_URL);
+      const submission = useBlogInputStore.getState().fetchPhotos(useAi);
+      await vi.advanceTimersByTimeAsync(3000);
+      await submission;
+
+      const state = useBlogInputStore.getState();
+      expect(state.fetchPhase).toBe("error");
+      expect(state.error).toEqual({
+        type: "serverError",
+        message: "照片擷取逾時，請重新提交文章。",
+      });
+      // 輪詢是 GET /api/jobs/j1，只送出一次：回 HTTP 500 帶 failed 狀態時輪詢就停止
+      const requests = summarizeRequests(fetchSpy.mock.calls);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toEqual(expectedPoll("/api/jobs/j1"));
+    },
+  );
+});
+
+describe("apiGet", () => {
+  // spectra-scenario: web-app-foundation / Send a status query as a simple GET request
+  it("送出 GET 請求：沒有請求內容，也不帶 Content-Type、Idempotency-Key 等任何請求標頭，也不設定 cache", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ job_id: "abc" }), { status: 200 }),
     );
+
+    await apiGet("/api/jobs/abc");
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [input, init] = fetchSpy.mock.calls[0];
+    const path = new URL(String(input)).pathname;
+    expect(path.endsWith("/api/jobs/abc")).toBe(true);
+    expect(init?.method).toBe("GET");
+    expect(init?.body).toBeUndefined();
+    const headers = new Headers(init?.headers);
+    expect(headers.has("Content-Type")).toBe(false);
+    expect(headers.has("Idempotency-Key")).toBe(false);
+    // 完全沒有請求標頭，瀏覽器才會把它當成不需要預檢的簡單請求
+    const sentHeaderNames: string[] = [];
+    headers.forEach((_value, name) => sentHeaderNames.push(name));
+    expect(sentHeaderNames).toEqual([]);
+    // 傳給 fetch 的設定只有方法與中止訊號，沒有 headers、body、cache 這些欄位
+    expect(Object.keys(init ?? {}).sort()).toEqual(["method", "signal"]);
+  });
+
+  // spectra-scenario: web-app-foundation / Successful API call with dual-layer JSON
+  it("GET 請求會解開 Lambda proxy 的雙層 JSON，也接受沒有外層的 JSON", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            statusCode: 200,
+            body: JSON.stringify({ job_id: "abc" }),
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ job_id: "flat" }), { status: 200 }),
+      );
+
+    await expect(apiGet("/api/jobs/abc")).resolves.toEqual({ job_id: "abc" });
+    await expect(apiGet("/api/jobs/flat")).resolves.toEqual({ job_id: "flat" });
+  });
+
+  // spectra-scenario: web-app-foundation / Return a failed status carried by HTTP 500 from a GET request
+  it("GET 請求收到 HTTP 500 且內容帶 status 時，回傳該內容而不是丟錯，也不重送", async () => {
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ job_id: "j" }), { status: 200 }),
+        new Response(
+          JSON.stringify({
+            package_id: "p1",
+            status: "failed",
+            error: "打包失敗",
+          }),
+          { status: 500 },
+        ),
       )
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            job_id: "j",
-            status: "failed",
-            result: { errors: ["無法讀取文章"] },
+            statusCode: 500,
+            body: JSON.stringify({
+              job_id: "j1",
+              status: "failed",
+              result: { errors: ["解析失敗"] },
+            }),
           }),
           { status: 500 },
         ),
       );
 
-    useBlogInputStore.getState().setUrl("https://blog.naver.com/user/12345");
-    const submission = useBlogInputStore.getState().fetchPhotos(true);
-    await vi.advanceTimersByTimeAsync(3000);
-    await submission;
-
-    const state = useBlogInputStore.getState();
-    expect(state.fetchPhase).toBe("error");
-    expect(state.error).toEqual({
-      type: "serverError",
-      message: "無法讀取文章",
+    await expect(apiGet("/api/packages/p1")).resolves.toEqual({
+      package_id: "p1",
+      status: "failed",
+      error: "打包失敗",
     });
-    expect(JSON.parse(String(fetchSpy.mock.calls[1][1]?.body))).toEqual({
-      action: "status",
-      job_id: "j",
+    await expect(apiGet("/api/jobs/j1")).resolves.toEqual({
+      job_id: "j1",
+      status: "failed",
+      result: { errors: ["解析失敗"] },
     });
+    // 500 不屬於自動重送的狀態，每次呼叫只送出一次請求
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
+
+  it.each([
+    {
+      name: "內容沒有 status",
+      body: '{"message":"Internal Server Error"}',
+      serverMessage: undefined,
+    },
+    {
+      name: "內容只有 error 字串",
+      body: '{"error":"後端發生錯誤"}',
+      serverMessage: "後端發生錯誤",
+    },
+    {
+      name: "status 不是字串",
+      body: '{"status":500}',
+      serverMessage: undefined,
+    },
+    {
+      name: "內容不是 JSON",
+      body: "Internal Server Error",
+      serverMessage: undefined,
+    },
+  ])(
+    "GET 請求收到 HTTP 500 且$name時，丟出失敗類型為 serverError 的 ApiError，只送出一次請求",
+    async ({ body, serverMessage }) => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockResolvedValueOnce(new Response(body, { status: 500 }));
+
+      const failure = await apiGet("/api/jobs/abc").catch((e: unknown) => e);
+
+      expect(failure).toBeInstanceOf(ApiError);
+      expect((failure as ApiError).failureType).toBe("serverError");
+      expect((failure as ApiError).statusCode).toBe(500);
+      expect((failure as ApiError).serverMessage).toBe(serverMessage);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  // spectra-scenario: web-app-foundation / Record the failure type of a thrown error
+  it.each([
+    {
+      name: "帶 error 字串",
+      body: JSON.stringify({ error: "找不到這個任務" }),
+      serverMessage: "找不到這個任務",
+    },
+    {
+      name: "內容不是 JSON",
+      body: "<html><body>Not Found</body></html>",
+      serverMessage: undefined,
+    },
+  ])(
+    "GET 請求收到 404 且$name時，丟出失敗類型為 other 的 ApiError，帶狀態碼 404，只送出一次請求",
+    async ({ body, serverMessage }) => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockResolvedValueOnce(new Response(body, { status: 404 }));
+
+      const failure = await apiGet("/api/jobs/abc").catch((e: unknown) => e);
+
+      expect(failure).toBeInstanceOf(ApiError);
+      expect((failure as ApiError).failureType).toBe("other");
+      expect((failure as ApiError).statusCode).toBe(404);
+      expect((failure as ApiError).serverMessage).toBe(serverMessage);
+      // 404 不是會自動重送的狀態
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
+describe("可安全重送的請求（GET 與帶 Idempotency-Key 的 POST）", () => {
+  // spectra-scenario: web-app-foundation / Retry on 503 with exponential backoff
+  // spectra-scenario: web-unit-tests / API client retry test
+  it.each(RETRYABLE_REQUESTS)(
+    "$label遇到 503 連續失敗兩次後，分別等 1 秒與 2 秒再重試，第三次成功就回傳結果",
+    async ({ send, expectedKey }) => {
+      vi.useFakeTimers();
+      const startedAt = Date.now();
+      // 每次 fetch 被呼叫時，距離起點經過的毫秒數
+      const callTimes: number[] = [];
+      // 三次請求依序收到的回應：兩次 503，第三次成功
+      const responses = [
+        new Response("", { status: 503 }),
+        new Response("", { status: 503 }),
+        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      ];
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockImplementation(() => {
+        callTimes.push(Date.now() - startedAt);
+        return Promise.resolve(responses[callTimes.length - 1]);
+      });
+
+      const resultPromise = send();
+      await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS + SECOND_BACKOFF_MS);
+
+      await expect(resultPromise).resolves.toEqual({ ok: true });
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      // 第 2 次請求在第 1 秒，第 3 次請求再等 2 秒，也就是第 3 秒
+      expect(callTimes).toEqual([
+        0,
+        FIRST_BACKOFF_MS,
+        FIRST_BACKOFF_MS + SECOND_BACKOFF_MS,
+      ]);
+      // 每次重試都沿用同一份標頭：GET 一直沒有鍵，POST 一直是同一把鍵
+      const keys = idempotencyKeysOf(fetchSpy.mock.calls);
+      expect(keys).toEqual([expectedKey, expectedKey, expectedKey]);
+    },
+  );
+
+  it.each(RETRYABLE_REQUESTS)(
+    "$label遇到帶 error 訊息的 503 仍會重試，用完次數後保留該訊息",
+    async ({ send }) => {
+      vi.useFakeTimers();
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(
+          new Response('{"error":"服務暫時無法使用，請稍後再試。"}', {
+            status: 503,
+          }),
+        ),
+      );
+
+      const failurePromise = send().catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(3000);
+      const failure = await failurePromise;
+
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      expect(failure).toBeInstanceOf(ApiError);
+      expect((failure as ApiError).serverMessage).toBe(
+        "服務暫時無法使用，請稍後再試。",
+      );
+      expect((failure as ApiError).failureType).toBe("serverUnavailable");
+      expect((failure as ApiError).statusCode).toBe(503);
+    },
+  );
+
+  // spectra-scenario: web-app-foundation / Exhaust retries on persistent 502
+  it.each(RETRYABLE_REQUESTS)(
+    "$label遇到 502 連續失敗三次後丟出 ApiError，不會再送第四次請求",
+    async ({ send, expectedKey }) => {
+      vi.useFakeTimers();
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(new Response("", { status: 502 })),
+      );
+
+      const failurePromise = send().catch((e: unknown) => e);
+      // 退避 1 秒 + 2 秒，共 3 次請求
+      await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS + SECOND_BACKOFF_MS);
+      // 再多推進一段時間，確認第三次失敗後沒有第四次請求
+      await vi.advanceTimersByTimeAsync(10_000);
+      const failure = await failurePromise;
+
+      expect(failure).toBeInstanceOf(ApiError);
+      expect((failure as ApiError).statusCode).toBe(502);
+      expect((failure as ApiError).failureType).toBe("serverUnavailable");
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+      const keys = idempotencyKeysOf(fetchSpy.mock.calls);
+      expect(keys).toEqual([expectedKey, expectedKey, expectedKey]);
+    },
+  );
+
+  it.each(RETRYABLE_REQUESTS)(
+    "$label每次都遇到網路錯誤時，用完 3 次嘗試後丟出失敗類型為 network 的 ApiError（cause 是原始錯誤）",
+    async ({ send }) => {
+      vi.useFakeTimers();
+      const networkError = new TypeError(BROWSER_NETWORK_ERROR_TEXT);
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockRejectedValue(networkError);
+
+      const failurePromise = send().catch((e: unknown) => e);
+      // 退避 1 秒 + 2 秒，共 3 次請求
+      await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS + SECOND_BACKOFF_MS);
+      // 再多推進一段時間，確認第三次失敗後沒有第四次請求
+      await vi.advanceTimersByTimeAsync(10_000);
+      const failure = await failurePromise;
+
+      expect(failure).toBeInstanceOf(ApiError);
+      expect((failure as ApiError).failureType).toBe("network");
+      expect((failure as ApiError).cause).toBe(networkError);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it.each(RETRYABLE_REQUESTS)(
+    "$label每次都逾時時，用完 3 次嘗試後丟出失敗類型為 timeout 的 ApiError",
+    async ({ send }) => {
+      vi.useFakeTimers();
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockImplementation((_input, init) => failWhenAborted(init));
+
+      const failurePromise = send().catch((e: unknown) => e);
+      // 3 次各 30 秒逾時，加上退避 1 秒 + 2 秒
+      await vi.advanceTimersByTimeAsync(
+        3 * REQUEST_TIMEOUT_MS + FIRST_BACKOFF_MS + SECOND_BACKOFF_MS,
+      );
+      const failure = await failurePromise;
+
+      expect(failure).toBeInstanceOf(ApiError);
+      expect((failure as ApiError).failureType).toBe("timeout");
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
+    },
+  );
 });
 
 /** 「失敗類型對應畫面訊息」範例表中的一種情況。 */
@@ -978,6 +1313,8 @@ interface FailureCase {
   respond: (init?: RequestInit) => Promise<Response>;
   /** 要推進的假時間（毫秒），要涵蓋逾時等待與重試前的退避。 */
   advanceMs: number;
+  /** 預期這次提交共送出幾次請求：提交帶 Idempotency-Key，結果不確定時最多送 3 次，其他失敗只送 1 次。 */
+  requestCount: number;
   /** 預期 store 保存的錯誤。 */
   expectedError: FetchError;
   /** 沒有後端字串時，畫面使用的翻譯鍵；有後端字串時不需要。 */
@@ -989,23 +1326,27 @@ const FAILURE_CASES: FailureCase[] = [
   {
     name: "網路錯誤：顯示 errorNetworkError，不帶瀏覽器原文",
     respond: () => Promise.reject(new TypeError(BROWSER_NETWORK_ERROR_TEXT)),
-    advanceMs: 0,
+    // 提交帶 Idempotency-Key，網路錯誤時以同一把鍵重送：退避 1 秒 + 2 秒，共 3 次請求
+    advanceMs: 3000,
+    requestCount: 3,
     expectedError: { type: "networkError" },
     translationKey: "errorNetworkError",
   },
   {
     name: "請求逾時：顯示 errorTimeout",
     respond: (init) => failWhenAborted(init),
-    // 30 秒逾時；沒有 Idempotency-Key，不會重試
-    advanceMs: 30_000,
+    // 提交帶 Idempotency-Key，逾時後以同一把鍵重送：3 次各 30 秒逾時，加上退避 1 秒 + 2 秒
+    advanceMs: 93_000,
+    requestCount: 3,
     expectedError: { type: "timeout" },
     translationKey: "errorTimeout",
   },
   {
     name: "HTTP 503 且沒有 error 字串：顯示 errorServerUnavailable",
     respond: () => Promise.resolve(new Response("", { status: 503 })),
-    // 提交沒有 Idempotency-Key，遇到 503 只送一次，不需要等待退避
-    advanceMs: 0,
+    // 提交帶 Idempotency-Key，遇到 503 以同一把鍵重送：退避 1 秒 + 2 秒，共 3 次請求
+    advanceMs: 3000,
+    requestCount: 3,
     expectedError: { type: "serverUnavailable" },
     translationKey: "errorServerUnavailable",
   },
@@ -1015,7 +1356,9 @@ const FAILURE_CASES: FailureCase[] = [
       Promise.resolve(
         new Response('{"message":"Internal Server Error"}', { status: 500 }),
       ),
+    // HTTP 500 不屬於自動重送的狀態，只送一次，不需要等待退避
     advanceMs: 0,
+    requestCount: 1,
     expectedError: { type: "serverError" },
     translationKey: "errorServerError",
   },
@@ -1023,6 +1366,7 @@ const FAILURE_CASES: FailureCase[] = [
     name: "HTTP 404 且內容不是 JSON：顯示 errorGeneric，不顯示回應原文",
     respond: () => Promise.resolve(new Response("Not Found", { status: 404 })),
     advanceMs: 0,
+    requestCount: 1,
     expectedError: { type: "unknown" },
     translationKey: "errorGeneric",
   },
@@ -1035,6 +1379,7 @@ const FAILURE_CASES: FailureCase[] = [
         }),
       ),
     advanceMs: 0,
+    requestCount: 1,
     expectedError: { type: "unknown", message: REJECTED_URL_MESSAGE },
   },
 ];
@@ -1042,12 +1387,16 @@ const FAILURE_CASES: FailureCase[] = [
 describe("失敗訊息套用多語系", () => {
   // spectra-scenario: web-blog-input / Show a localized network error
   it("網路錯誤時 store 只留 networkError、不帶瀏覽器原文，畫面才能顯示目前語系的 errorNetworkError", async () => {
+    vi.useFakeTimers();
     vi.spyOn(globalThis, "fetch").mockRejectedValue(
       new TypeError(BROWSER_NETWORK_ERROR_TEXT),
     );
 
     useBlogInputStore.getState().setUrl(ARTICLE_URL);
-    await useBlogInputStore.getState().fetchPhotos(false);
+    const submission = useBlogInputStore.getState().fetchPhotos(false);
+    // 提交帶 Idempotency-Key，網路錯誤時會重送：退避 1 秒 + 2 秒後才丟出錯誤
+    await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS + SECOND_BACKOFF_MS);
+    await submission;
 
     const state = useBlogInputStore.getState();
     expect(state.fetchPhase).toBe("error");
@@ -1065,11 +1414,16 @@ describe("失敗訊息套用多語系", () => {
   // spectra-scenario: web-blog-input / Display the server's error message / Show a rejected article URL message
   it.each(FAILURE_CASES)(
     "$name",
-    async ({ respond, advanceMs, expectedError, translationKey }) => {
+    async ({
+      respond,
+      advanceMs,
+      requestCount,
+      expectedError,
+      translationKey,
+    }) => {
       vi.useFakeTimers();
-      vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) =>
-        respond(init),
-      );
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockImplementation((_input, init) => respond(init));
 
       useBlogInputStore.getState().setUrl(ARTICLE_URL);
       const submission = useBlogInputStore.getState().fetchPhotos(false);
@@ -1079,6 +1433,8 @@ describe("失敗訊息套用多語系", () => {
       const state = useBlogInputStore.getState();
       expect(state.fetchPhase).toBe("error");
       expect(state.error).toStrictEqual(expectedError);
+      // 提交帶鍵，所以網路錯誤、逾時與 503 會重送到用完 3 次；其他失敗只送一次
+      expect(fetchSpy).toHaveBeenCalledTimes(requestCount);
       // 沒有後端字串時畫面用翻譯鍵顯示：四個語系都必須有這個鍵的訊息
       if (translationKey) {
         for (const messages of Object.values(LOCALE_MESSAGES)) {
@@ -1246,17 +1602,14 @@ describe("唯讀請求的連線重試", () => {
     expect(state.fetchResult?.photos).toHaveLength(PHOTO_COUNT);
     // 1 次送出任務 + 3 次狀態查詢 + 1 次網路錯誤後的重試
     expect(fetchSpy).toHaveBeenCalledTimes(5);
-    // 失敗的那次狀態查詢與它的重試，請求內容完全相同
-    const failedBody = fetchSpy.mock.calls[2][1]?.body;
-    const retriedBody = fetchSpy.mock.calls[3][1]?.body;
-    expect(JSON.parse(String(failedBody))).toEqual({
-      action: "status",
-      job_id: JOB_ID,
-    });
-    expect(retriedBody).toBe(failedBody);
+    // 失敗的那次狀態查詢與它的重試，都是同一個 GET /api/jobs/{job_id}，沒有請求內容也沒有標頭；
+    // 送出任務之後的四次請求（3 次狀態查詢加 1 次重試）全是這個請求
+    const requests = summarizeRequests(fetchSpy.mock.calls);
+    const poll = expectedPoll(`/api/jobs/${JOB_ID}`);
+    expect(requests.slice(1)).toEqual([poll, poll, poll, poll]);
   });
 
-  it("標示為唯讀的請求遇到網路錯誤時，沒有 Idempotency-Key 也會重試，重試成功就回傳結果", async () => {
+  it("GET 請求遇到網路錯誤時會重試，沒有 Idempotency-Key 也一樣，重試成功就回傳結果", async () => {
     vi.useFakeTimers();
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy
@@ -1265,20 +1618,16 @@ describe("唯讀請求的連線重試", () => {
         new Response(JSON.stringify({ ok: true }), { status: 200 }),
       );
 
-    const resultPromise = apiPost<{ ok: boolean }>(
-      "/api/test",
-      {},
-      { readOnly: true },
-    );
+    const resultPromise = apiGet<{ ok: boolean }>("/api/test");
     await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS);
 
     await expect(resultPromise).resolves.toEqual({ ok: true });
     expect(fetchSpy).toHaveBeenCalledTimes(2);
-    // 唯讀請求不靠鍵去重，所以兩次請求都沒有帶 Idempotency-Key
+    // GET 請求不靠鍵去重，所以兩次請求都沒有帶 Idempotency-Key
     expect(idempotencyKeysOf(fetchSpy.mock.calls)).toEqual([null, null]);
   });
 
-  it("標示為唯讀的請求逾時時也會重試，重試成功就回傳結果", async () => {
+  it("GET 請求逾時時也會重試，重試成功就回傳結果", async () => {
     vi.useFakeTimers();
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy
@@ -1287,11 +1636,7 @@ describe("唯讀請求的連線重試", () => {
         new Response(JSON.stringify({ ok: true }), { status: 200 }),
       );
 
-    const resultPromise = apiPost<{ ok: boolean }>(
-      "/api/test",
-      {},
-      { readOnly: true },
-    );
+    const resultPromise = apiGet<{ ok: boolean }>("/api/test");
     // 30 秒逾時，再加第一次重試前的 1 秒退避
     await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + FIRST_BACKOFF_MS);
 
@@ -1332,16 +1677,13 @@ describe("唯讀請求的連線重試", () => {
 
     await expect(statusPromise).resolves.toEqual(PACKAGE_COMPLETED);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
-    // 重試沿用同一份請求內容
-    const firstBody = fetchSpy.mock.calls[0][1]?.body;
-    expect(JSON.parse(String(firstBody))).toEqual({
-      action: "package_status",
-      package_id: PACKAGE_ID,
-    });
-    expect(fetchSpy.mock.calls[1][1]?.body).toBe(firstBody);
+    // 兩次都是同一個 GET /api/packages/{package_id}，沒有請求內容也沒有標頭
+    const poll = expectedPoll(`/api/packages/${PACKAGE_ID}`);
+    expect(summarizeRequests(fetchSpy.mock.calls)).toEqual([poll, poll]);
   });
 
-  it("建立打包的請求遇到網路錯誤時不重試，只送出一次請求", async () => {
+  // spectra-scenario: web-download-flow / Send a package request once after a network error
+  it("建立打包的請求遇到網路錯誤時不重試，只送出一次 POST /api/packages，也不帶 Idempotency-Key", async () => {
     vi.useFakeTimers();
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     fetchSpy.mockRejectedValue(new TypeError(BROWSER_NETWORK_ERROR_TEXT));
@@ -1353,28 +1695,226 @@ describe("唯讀請求的連線重試", () => {
 
     expect(failure).toBeInstanceOf(ApiError);
     expect((failure as ApiError).failureType).toBe("network");
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(summarizeRequests(fetchSpy.mock.calls)).toEqual([
+      expectedPackageRequest({ job_id: JOB_ID }),
+    ]);
   });
 
-  it("Python 路徑的任務提交遇到網路錯誤時不重試，只送出一次請求", async () => {
+  // spectra-scenario: web-blog-input / Retry a Python submission with its key
+  it("Python 路徑的任務提交遇到網路錯誤時，以同一把鍵重送，下一次主動送出換新鍵", async () => {
     vi.useFakeTimers();
+    const firstKey = "00000000-0000-4000-8000-000000000030";
+    const nextKey = "00000000-0000-4000-8000-000000000031";
+    vi.spyOn(crypto, "randomUUID")
+      .mockReturnValueOnce(firstKey)
+      .mockReturnValueOnce(nextKey);
     const fetchSpy = vi.spyOn(globalThis, "fetch");
-    fetchSpy.mockRejectedValue(new TypeError(BROWSER_NETWORK_ERROR_TEXT));
+    // 三次請求依序收到的回應：第一次提交的第一次請求網路錯誤、它的重送成功、下一次提交成功
+    fetchSpy
+      .mockRejectedValueOnce(new TypeError(BROWSER_NETWORK_ERROR_TEXT))
+      .mockResolvedValueOnce(submitResponse("python-job-1"))
+      .mockResolvedValueOnce(submitResponse("python-job-2"));
+
+    const firstSubmission = submitJob(ARTICLE_URL);
+    await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS);
+    await expect(firstSubmission).resolves.toBe("python-job-1");
+    await expect(submitJob(ARTICLE_URL)).resolves.toBe("python-job-2");
+
+    // 重送沿用第一把鍵，下一次主動送出是新的鍵；三次都是內容只有文章網址的 POST /api/photos
+    expect(summarizeRequests(fetchSpy.mock.calls)).toEqual([
+      expectedSubmission("/api/photos", ARTICLE_URL, firstKey),
+      expectedSubmission("/api/photos", ARTICLE_URL, firstKey),
+      expectedSubmission("/api/photos", ARTICLE_URL, nextKey),
+    ]);
+  });
+
+  it("Python 路徑的任務提交每次都遇到網路錯誤時，以同一把鍵送出 3 次後丟出失敗類型為 network 的 ApiError", async () => {
+    vi.useFakeTimers();
+    const key = "00000000-0000-4000-8000-000000000032";
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(key);
+    const networkError = new TypeError(BROWSER_NETWORK_ERROR_TEXT);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy.mockRejectedValue(networkError);
 
     const failurePromise = submitJob(ARTICLE_URL).catch((e: unknown) => e);
-    // 推進超過全部退避時間，確認不會有第二次請求
+    // 退避 1 秒 + 2 秒，共 3 次請求；再多推進一段時間，確認沒有第四次
+    await vi.advanceTimersByTimeAsync(FIRST_BACKOFF_MS + SECOND_BACKOFF_MS);
     await vi.advanceTimersByTimeAsync(10_000);
     const failure = await failurePromise;
 
     expect(failure).toBeInstanceOf(ApiError);
     expect((failure as ApiError).failureType).toBe("network");
+    expect((failure as ApiError).cause).toBe(networkError);
+    expect(idempotencyKeysOf(fetchSpy.mock.calls)).toEqual([key, key, key]);
+  });
+});
+
+/** 打包請求與輪詢經過的路由；測試以 store 的 startPackaging 驅動，和畫面按下載按鈕的流程相同。 */
+describe("打包請求與輪詢的路由", () => {
+  // spectra-scenario: web-download-flow / Trigger download all
+  // spectra-scenario: web-download-flow / Trigger download selected
+  it.each([
+    { label: "全部下載", indices: undefined, body: { job_id: JOB_ID } },
+    {
+      label: "選取序號 0、3、7 的下載",
+      indices: [0, 3, 7],
+      body: { job_id: JOB_ID, indices: [0, 3, 7] },
+    },
+    {
+      label: "單張下載（序號 5）",
+      indices: [5],
+      body: { job_id: JOB_ID, indices: [5] },
+    },
+  ])(
+    "$label送出 POST /api/packages，內容符合預期，不帶 Idempotency-Key",
+    async ({ indices, body }) => {
+      // 打包請求一收到 HTTP 400 就結束，測試只關心送出去的請求
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      fetchSpy.mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "測試用打包拒絕" }), {
+          status: 400,
+        }),
+      );
+
+      await useDownloadStore.getState().startPackaging(JOB_ID, indices);
+
+      expect(summarizeRequests(fetchSpy.mock.calls)).toEqual([
+        expectedPackageRequest(body),
+      ]);
+    },
+  );
+
+  // spectra-scenario: web-download-flow / Send a package request once after a network error
+  it("打包請求遇到網路錯誤時只送出一次，store 只留 errorNetworkError 的翻譯鍵，不帶瀏覽器原文", async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy.mockRejectedValue(new TypeError(BROWSER_NETWORK_ERROR_TEXT));
+
+    const packaging = useDownloadStore.getState().startPackaging(JOB_ID);
+    // 推進超過全部退避時間，確認不會有第二次打包請求
+    await vi.advanceTimersByTimeAsync(10_000);
+    await packaging;
+
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(useDownloadStore.getState().error).toStrictEqual({
+      key: "errorNetworkError",
+    });
+  });
+
+  // spectra-scenario: web-download-flow / Poll the package with a GET request
+  it("打包請求回 HTTP 202 帶 package_id 後，下一次狀態查詢是沒有請求內容的 GET /api/packages/p1", async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    // 兩次請求依序收到的回應：打包請求（HTTP 202、處理中）、第一次狀態查詢（失敗，讓輪詢結束）
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ package_id: "p1", status: "processing" }),
+          { status: 202 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ package_id: "p1", status: "failed" }), {
+          status: 200,
+        }),
+      );
+
+    const packaging = useDownloadStore.getState().startPackaging(JOB_ID);
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    await packaging;
+
+    expect(summarizeRequests(fetchSpy.mock.calls)).toEqual([
+      expectedPackageRequest({ job_id: JOB_ID }),
+      expectedPoll("/api/packages/p1"),
+    ]);
+  });
+
+  // spectra-scenario: web-download-flow / Packaging fails / Failed package returned with HTTP 500
+  it("GET /api/packages/p1 回 HTTP 500 帶 status 為 failed 與 error 時，輪詢停止並顯示該 error", async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ package_id: "p1", status: "processing" }),
+          { status: 202 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            package_id: "p1",
+            status: "failed",
+            error: "打包服務忙碌中，請稍後再試。",
+          }),
+          { status: 500 },
+        ),
+      )
+      .mockImplementation(() =>
+        Promise.reject(new Error("輪詢應該已經停止，不該再有請求")),
+      );
+
+    const packaging = useDownloadStore.getState().startPackaging(JOB_ID);
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    await packaging;
+    // 失敗後再推進很久，確認輪詢已經停止、沒有新的請求
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 10);
+
+    const state = useDownloadStore.getState();
+    expect(state.downloadPhase).toBe("error");
+    expect(state.error).toStrictEqual({
+      message: "打包服務忙碌中，請稍後再試。",
+    });
+    // 1 次打包請求 + 1 次狀態查詢
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("GET /api/packages/p1 回 HTTP 500 但內容沒有 status 時，輪詢停止並顯示 errorServerError 的翻譯鍵", async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ package_id: "p1", status: "processing" }),
+          { status: 202 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response('{"message":"Internal Server Error"}', { status: 500 }),
+      );
+
+    const packaging = useDownloadStore.getState().startPackaging(JOB_ID);
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+    await packaging;
+    await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 10);
+
+    const state = useDownloadStore.getState();
+    expect(state.downloadPhase).toBe("error");
+    expect(state.error).toStrictEqual({ key: "errorServerError" });
+    // 1 次打包請求 + 1 次狀態查詢，之後沒有再輪詢
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("任務編號與打包編號放進路徑前會先編碼，特殊字元不會改變路徑結構", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    fetchSpy.mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      ),
+    );
+
+    await checkJobStatus("a/b c?d#e");
+    await checkPackageStatus("../x");
+
+    expect(
+      summarizeRequests(fetchSpy.mock.calls).map((request) => request.route),
+    ).toEqual(["/api/jobs/a%2Fb%20c%3Fd%23e", "/api/packages/..%2Fx"]);
   });
 });
 
 describe("回應處理失敗不歸為連線錯誤", () => {
   // spectra-scenario: web-app-foundation / Keep response processing errors out of the network category
-  it("唯讀請求取得回應後處理內容丟出 TypeError 時，原樣丟出該錯誤、只送出一次請求，不歸為 network", async () => {
+  it("GET 請求取得回應後處理內容丟出 TypeError 時，原樣丟出該錯誤、只送出一次請求，不歸為 network", async () => {
     vi.useFakeTimers();
     const processingError = new TypeError(RESPONSE_PROCESSING_ERROR_TEXT);
     const fetchSpy = vi
@@ -1383,7 +1923,7 @@ describe("回應處理失敗不歸為連線錯誤", () => {
         Promise.resolve(responseWithBrokenBody(processingError)),
       );
 
-    const failurePromise = checkJobStatus(JOB_ID).catch((e: unknown) => e);
+    const failurePromise = apiGet("/api/test").catch((e: unknown) => e);
     // 推進超過全部退避時間，確認不會有第二次請求
     await vi.advanceTimersByTimeAsync(10_000);
     const failure = await failurePromise;
@@ -1396,31 +1936,35 @@ describe("回應處理失敗不歸為連線錯誤", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("帶 Idempotency-Key 的提交取得回應後處理內容丟出 TypeError 時，不會重送，避免重複建立任務", async () => {
-    vi.useFakeTimers();
-    const key = "00000000-0000-4000-8000-000000000011";
-    vi.spyOn(crypto, "randomUUID").mockReturnValue(key);
-    const processingError = new TypeError(RESPONSE_PROCESSING_ERROR_TEXT);
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(() =>
-        Promise.resolve(responseWithBrokenBody(processingError)),
-      );
+  it.each([
+    { label: "AI", submit: submitAiPhotoJob },
+    { label: "Python", submit: submitJob },
+  ])(
+    "帶 Idempotency-Key 的 $label 提交取得回應後處理內容丟出 TypeError 時，不會重送，避免重複建立任務",
+    async ({ submit }) => {
+      vi.useFakeTimers();
+      const key = "00000000-0000-4000-8000-000000000011";
+      vi.spyOn(crypto, "randomUUID").mockReturnValue(key);
+      const processingError = new TypeError(RESPONSE_PROCESSING_ERROR_TEXT);
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(() =>
+          Promise.resolve(responseWithBrokenBody(processingError)),
+        );
 
-    const failurePromise = submitAiPhotoJob(ARTICLE_URL).catch(
-      (e: unknown) => e,
-    );
-    // 推進超過全部退避時間，確認不會有第二次請求
-    await vi.advanceTimersByTimeAsync(10_000);
-    const failure = await failurePromise;
+      const failurePromise = submit(ARTICLE_URL).catch((e: unknown) => e);
+      // 推進超過全部退避時間，確認不會有第二次請求
+      await vi.advanceTimersByTimeAsync(10_000);
+      const failure = await failurePromise;
 
-    expect(failure).toBe(processingError);
-    expect(failure).not.toBeInstanceOf(ApiError);
-    // 只送出一次，而且帶的是這次提交的鍵
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
-    expect(idempotencyKeysOf(fetchSpy.mock.calls)).toEqual([key]);
-    expect(vi.getTimerCount()).toBe(0);
-  });
+      expect(failure).toBe(processingError);
+      expect(failure).not.toBeInstanceOf(ApiError);
+      // 只送出一次，而且帶的是這次提交的鍵
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(idempotencyKeysOf(fetchSpy.mock.calls)).toEqual([key]);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
 
   it("輪詢任務狀態時回應處理丟出 TypeError，畫面只顯示一般錯誤，不顯示網路錯誤，也不重送狀態查詢", async () => {
     vi.useFakeTimers();
