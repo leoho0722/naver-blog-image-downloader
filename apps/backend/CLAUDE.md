@@ -316,7 +316,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 ### `/api/photos` 圖片打包流程（Web 端下載用）
 
-瀏覽器因 CORS 限制無法直接從 Naver CDN `fetch()` 圖片。後端提供打包服務，將圖片下載、打包為 ZIP 後上傳 S3，回傳 pre-signed URL 供瀏覽器下載。對外目前仍是 `/api/photos` 的兩個 action，但打包的入口邏輯與打包 worker 都在打包服務函式（`<stack 名稱>-python-packager`）執行，照片函式只負責檢查識別碼、同步呼叫打包服務，並把結果轉成 HTTP 回應；打包服務讀任務時，再同步呼叫任務服務函式（`<stack 名稱>-python-jobs`），不直接碰 `jobs/`。一次 `package` 請求在呼叫任務服務的期間，同時佔 3 個 Lambda 並行名額（照片函式、打包服務、任務服務）。
+瀏覽器因 CORS 限制無法直接從 Naver CDN `fetch()` 圖片。後端提供打包服務，將圖片下載、打包為 ZIP 後上傳 S3，回傳 pre-signed URL 供瀏覽器下載。Web 1.9.0 起改用下面的新路由，舊路徑 `/api/photos` 的 `package`、`package_status` 兩個 action 仍可用，只剩 1.8.2 以前的舊頁面使用，到 #69 下架。不論走哪條路徑，打包的入口邏輯與打包 worker 都在打包服務函式（`<stack 名稱>-python-packager`）執行；走舊路徑時，照片函式只負責檢查識別碼、同步呼叫打包服務，並把結果轉成 HTTP 回應；打包服務讀任務時，再同步呼叫任務服務函式（`<stack 名稱>-python-jobs`），不直接碰 `jobs/`。一次 `package` 請求在呼叫任務服務的期間，同時佔 3 個 Lambda 並行名額（照片函式、打包服務、任務服務）。
 
 新路由 `POST /api/packages` 與 `GET /api/packages/{package_id}`（平台 1.3.0 起）由 API Gateway 直接接到打包服務函式，不經照片函式：`routes/packages.py` 在打包服務自己的行程直接呼叫 `packager.api.handle_request`，所以下面的提交、背景執行、輪詢三步與舊 action 一模一樣（狀態碼、回應內容、建立或重用打包與派送 worker 的次數都相同），只是少了照片函式這一跳：`POST /api/packages` 在呼叫任務服務的期間佔 2 個並行名額（打包服務、任務服務）。回應路由的函式本身（`GET /api/jobs/{job_id}` 是任務服務，另外兩條是打包服務）沒有並行名額時，錯誤由 API Gateway 回應，程式不會執行；2026-12-16 在測試環境把任務服務與打包服務的保留並行數暫時設成 0 實測：三條路由都回 HTTP 503 `{"message":"Service Unavailable"}`，並帶 `access-control-allow-origin`，瀏覽器讀得到狀態碼；Web 1.9.0 的 GET 查詢最多送 3 次（兩條 GET 共用同一段重送，實測任務輪詢送了 3 次）、`POST /api/packages` 只送一次，之後都顯示「伺服器暫時無法使用，請稍後再試」（`errorServerUnavailable`），不是舊路徑的「打包服務忙碌中，請稍後再試。」。照片函式那一段（檢查識別碼、`packager.client` 同步呼叫）只屬於舊 action。
 
