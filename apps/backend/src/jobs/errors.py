@@ -1,8 +1,13 @@
-"""任務規則的四個具名例外：任務不存在、逾期任務的更新一直被搶先、任務資料格式錯誤、任務還不能打包
+"""任務規則的具名例外，共九個：前四個給讀取規則用，後五個給寫入操作用
+
+前四個（JobNotFoundError、JobConflictError、MalformedJobError、JobNotReadyError）分別表示：
+任務不存在、逾期任務的更新一直被搶先、任務資料格式錯誤、任務還不能打包。
+後五個（JobRequestMismatchError、JobNotProcessingError、JobAlreadyClaimedError、ClaimMismatchError、JobExpiredError）
+是寫入操作（建立、確認派送、認領、寫回結果）才會遇到的情況。目前還沒有任何操作會拋出它們，等寫入操作出現時才接上。
 
 這個檔只能匯入標準函式庫，目前什麼都不用匯入。任務服務的客戶端只要匯入這裡，
 就不會連帶載入任務儲存（jobs.repository、storage）。
-jobs.service 從這裡匯入這四個例外，所以 jobs.service.JobNotFoundError 這類寫法照常可用。
+jobs.service 目前從這裡匯入前四個例外，所以 jobs.service.JobNotFoundError 這類寫法照常可用。
 """
 
 
@@ -45,3 +50,50 @@ class JobNotReadyError(Exception):
         self.status = status
         # 是否為 AI 任務，打包那一邊依它決定給使用者看的訊息用詞
         self.is_ai = is_ai
+
+
+class JobRequestMismatchError(Exception):
+    """請求與已保存的任務不符：同一個任務 ID 已經存在，但這次提交的 parser 或網址和保存的不一樣
+
+    不符的是哪一個欄位，記在 field 裡，呼叫端據此回報。
+    """
+
+    def __init__(self, field: str):
+        """建立例外並記下不符的欄位
+
+        Args:
+            field (str): 不符的欄位，只會是 "parser" 或 "blog_url"
+        """
+        super().__init__(field)
+        # 不符的欄位，值是 parser 或 blog_url
+        self.field = field
+
+
+class JobNotProcessingError(Exception):
+    """任務已經不是處理中（已完成或已失敗），所以不能再認領或寫入結果
+
+    已保存的狀態原樣記在 status 裡。任務文件被寫壞時，狀態可能不是字串，
+    轉成 null 這件事由內部 API 負責，這裡不先轉。
+    """
+
+    def __init__(self, status: object):
+        """建立例外並記下任務保存的狀態
+
+        Args:
+            status (object): 已保存的任務狀態，原樣保存，不一定是字串
+        """
+        super().__init__(status)
+        # 已保存的任務狀態，原樣保存；不是字串時由內部 API 轉成 null
+        self.status = status
+
+
+class JobAlreadyClaimedError(Exception):
+    """任務已被別的認領代號認領，同一個任務只能由一個 worker 認領"""
+
+
+class ClaimMismatchError(Exception):
+    """任務不是由這個認領代號認領，所以不能寫回結果"""
+
+
+class JobExpiredError(Exception):
+    """任務已到期限，已收斂成逾時失敗"""

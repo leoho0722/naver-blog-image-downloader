@@ -47,6 +47,16 @@ _ERROR_DETAILS: dict[JobServiceErrorCode, _ErrorDetail] = {
     JobServiceErrorCode.UNAVAILABLE: _ErrorDetail("任務狀態更新發生競爭，請稍後重試。", retryable=True),
     # 內部請求無法辨識；這是內部錯誤，不是給使用者看的訊息
     JobServiceErrorCode.BAD_REQUEST: _ErrorDetail("無法辨識的任務服務請求", retryable=False),
+    # 提交的內容（parser 或網址）和已保存的任務不一樣，不能覆蓋或重送
+    JobServiceErrorCode.CONFLICT: _ErrorDetail("請求與已保存的任務不符", retryable=False),
+    # 任務已經結束（已完成或已失敗），不能再認領或寫入結果
+    JobServiceErrorCode.NOT_PROCESSING: _ErrorDetail("任務已經結束", retryable=False),
+    # 任務已被其他 worker 認領，同一個任務只能認領一次
+    JobServiceErrorCode.ALREADY_CLAIMED: _ErrorDetail("任務已被其他 worker 認領", retryable=False),
+    # 寫回結果的 worker 不是認領這個任務的那一個，所以不能寫回
+    JobServiceErrorCode.CLAIM_MISMATCH: _ErrorDetail("任務不是由這個認領代號認領", retryable=False),
+    # 任務已超過期限，已收斂成逾時失敗
+    JobServiceErrorCode.EXPIRED: _ErrorDetail("任務已逾期", retryable=False),
 }
 
 
@@ -133,6 +143,7 @@ def handle_request(event: Any, context) -> dict:
 
     先確認請求本身可以辨識：事件必須是物件、job_id 必須是非空字串，而且 op 必須是 JobServiceOperation 的其中一個值。
     任何一項不成立都回 bad_request，這時還沒呼叫任務規則，所以不會讀寫 S3。
+    op 是列舉裡已經定義、但還沒接上的操作（目前是新加的寫入操作）時，也回 bad_request，同樣不讀寫 S3。
 
     Args:
         event (Any): Lambda 直接呼叫帶來的事件，可能是任何 JSON 值
@@ -160,3 +171,7 @@ def handle_request(event: Any, context) -> dict:
             return _get(job_id)
         case JobServiceOperation.GET_PACKAGEABLE:
             return _get_packageable(job_id)
+        case _:
+            # 新加的寫入操作還沒接上前，一律當成無法辨識的請求，不讀寫 S3。
+            # 列舉多了成員後，JobServiceOperation("create") 會成功轉換；沒有這個預設分支時，函式會直接回傳 None
+            return _error(JobServiceErrorCode.BAD_REQUEST)
