@@ -4,13 +4,13 @@
 任務不存在、條件寫入一直被搶先、任務資料格式錯誤、任務還不能打包。
 後五個（JobRequestMismatchError、JobNotProcessingError、JobAlreadyClaimedError、ClaimMismatchError、JobExpiredError）
 是寫入操作（建立、確認派送、認領、寫回結果）才會遇到的情況。
-目前建立（create_submission）會拋出 JobRequestMismatchError；
-認領（claim）會拋出 JobRequestMismatchError、JobNotProcessingError、JobAlreadyClaimedError、JobExpiredError；
-只有 ClaimMismatchError 要等寫回結果的操作出現時才接上，目前還沒有任何操作會拋出它。
+建立（create_submission）與認領（claim）會拋出 JobRequestMismatchError；
+認領還會拋出 JobAlreadyClaimedError；寫回結果（complete_claimed、fail_claimed）會拋出 ClaimMismatchError；
+認領與寫回結果都會拋出 JobNotProcessingError 與 JobExpiredError。
 
 這個檔只能匯入標準函式庫，目前什麼都不用匯入。任務服務的客戶端只要匯入這裡，
 就不會連帶載入任務儲存（jobs.repository、storage）。
-jobs.service 從這裡匯入它用到的例外（除了 ClaimMismatchError 以外的八個），
+jobs.service 從這裡匯入它用到的例外（九個全部都有用到），
 所以 jobs.service.JobNotFoundError 這類寫法照常可用。
 """
 
@@ -24,8 +24,9 @@ class JobConflictError(RuntimeError):
 
     有兩種情況會拋出：
     - get 收斂逾期任務（AI 任務或一般任務）時，3 次寫入都被搶先，最後一次重讀時仍然逾期，請呼叫端稍後再查詢
-    - 寫入操作（目前是 create_submission、confirm_dispatch、reject_dispatch、claim）讀任務、判斷、條件寫入，
-      每次寫入都被搶先，嘗試 3 次就用完了
+    - 寫入操作（create_submission、confirm_dispatch、reject_dispatch、claim、complete_claimed、fail_claimed）
+      讀任務、判斷、條件寫入，每次寫入都被搶先，嘗試 3 次就用完了。內部 API 對前四個同步操作回 unavailable；
+      complete_claimed 與 fail_claimed 不轉成錯誤代號，讓這次呼叫以函式錯誤結束，Lambda 才會重試非同步事件
     """
 
 
@@ -36,7 +37,7 @@ class MalformedJobError(ValueError):
     一般任務的期限欄位格式不對時，改用 created_at 推算，不會拋出這個例外；
     一般任務只有逾期卻缺少 ETag 這種實際上不會發生的情況才會拋出。
     提交與確認派送、拒絕派送這幾個寫入操作讀到不認得的任務狀態（不是處理中、已完成、已失敗），
-    以及認領讀到處理中任務的 expires_at 不是整數時，也用它回報。
+    以及認領與寫回結果讀到處理中任務的 expires_at 不是整數時，也用它回報。
     訊息文字與原本的錯誤相同，供呼叫端寫進 debug log。
     """
 
@@ -101,11 +102,15 @@ class JobAlreadyClaimedError(Exception):
 
 
 class ClaimMismatchError(Exception):
-    """任務不是由這個認領代號認領，所以不能寫回結果"""
+    """任務不是由這個認領代號認領，所以不能寫回結果
+
+    寫回結果（complete_claimed、fail_claimed）才會拋出。任務還沒有人認領、舊的認領沒有記認領代號，也算不符。
+    """
 
 
 class JobExpiredError(Exception):
     """任務已到期限，已收斂成逾時失敗
 
-    認領（claim）把逾時結果條件寫入成功之後才會拋出；寫入被別人搶先時，會先重讀任務重新判斷，不會直接拋出。
+    認領（claim）與寫回結果（complete_claimed、fail_claimed）把逾時結果條件寫入成功之後才會拋出；
+    寫入被別人搶先時，會先重讀任務重新判斷，不會直接拋出。
     """

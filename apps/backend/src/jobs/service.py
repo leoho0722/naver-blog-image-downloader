@@ -7,8 +7,9 @@
 
 建立任務與寫回結果有兩組函式，規則不同，並存只是過渡（一般任務改用新的一組之後，會移除舊的一組）：
 - 舊的一組給照片函式用：create、complete、fail，直接覆蓋任務文件，不做條件寫入
-- 新的一組給任務服務的寫入操作用：create_submission、confirm_dispatch、reject_dispatch、claim（之後還有寫回結果），
-  一律先讀任務（含 ETag）、判斷，再以 ETag 條件寫入；被別人搶先就重讀重判，最多 3 次
+- 新的一組給任務服務的寫入操作用：create_submission、confirm_dispatch、reject_dispatch、claim、
+  complete_claimed、fail_claimed，一律先讀任務（含 ETag）、判斷，再以 ETag 條件寫入；
+  被別人搶先就重讀重判，最多 3 次
 """
 
 import time
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from data_models import JobStatus, JobSubmissionNext
 from jobs import repository
 from jobs.errors import (
+    ClaimMismatchError,
     JobAlreadyClaimedError,
     JobConflictError,
     JobExpiredError,
@@ -39,8 +41,8 @@ SUBMISSION_LIFETIME_SECONDS = 480
 # 逾期任務（AI 任務與一般任務）收斂時，條件寫入最多嘗試的次數（每次被別人搶先就重讀再試）
 _EXPIRY_WRITE_RETRIES = 3
 
-# 寫入操作（create_submission、confirm_dispatch、reject_dispatch、claim）最多嘗試的次數：
-# 每次條件寫入被別人搶先，就重讀任務再判斷一次；用完仍被搶先，就拋出 JobConflictError
+# 寫入操作（create_submission、confirm_dispatch、reject_dispatch、claim、complete_claimed、fail_claimed）
+# 最多嘗試的次數：每次條件寫入被別人搶先，就重讀任務再判斷一次；用完仍被搶先，就拋出 JobConflictError
 _WRITE_ATTEMPTS = 3
 
 # AI 任務逾時被標成失敗時，寫進任務結果的錯誤訊息
@@ -420,7 +422,7 @@ def _retry_on_conflict[T](attempt: Callable[[], T]) -> T:
 
     每次嘗試都由 attempt 自己重新讀任務、重新判斷，這個函式只管次數：
     attempt 拋出 ConditionalWriteConflict（任務在讀取之後被別人更新、或建立時別人已先建立）才會重來，
-    其他例外（包含任務規則的例外）原樣往外拋，不重來。建立、確認派送、拒絕派送、認領，之後的寫回結果都共用它。
+    其他例外（包含任務規則的例外）原樣往外拋，不重來。建立、確認派送、拒絕派送、認領與寫回結果都共用它。
 
     Args:
         attempt (Callable[[], T]): 一次完整的嘗試，成功時回傳結果
@@ -443,7 +445,7 @@ def _retry_on_conflict[T](attempt: Callable[[], T]) -> T:
 def _read_decide_write[T](job_id: str, decide: Callable[[dict, int], tuple[dict | None, T]]) -> tuple[dict, T]:
     """讀出已存在的任務，交給 decide 判斷，需要寫入就以 ETag 條件寫入；被搶先就重讀重判，最多 _WRITE_ATTEMPTS 次
 
-    給「任務一定要已經存在」的寫入操作共用（確認派送、拒絕派送、認領，之後的寫回結果）。
+    給「任務一定要已經存在」的寫入操作共用（確認派送、拒絕派送、認領與寫回結果）。
     任務規則不符時，由 decide 在寫入之前直接拋出規則例外；這時什麼都沒寫。
 
     Args:
@@ -779,6 +781,114 @@ def claim(job_id: str, claim_token: str, request_id: str, parser: str) -> dict:
     if expired_error is not None:
         raise expired_error
     return stored_job
+
+
+def _store_claimed_result(
+    job_id: str, claim_token: str, status: JobStatus, *, result: dict | None, timed_out: bool
+) -> dict:
+    """complete_claimed 與 fail_claimed 共用的寫回流程：確認任務還在處理中、是這個認領代號認領的、還沒逾期，才寫入結果
+
+    判斷順序固定：任務不存在；狀態不是處理中（已完成與已失敗的任務一律不覆蓋）；認領代號不符
+    （沒有人認領、舊的認領沒有記認領代號，都算不符）；expires_at 不是整數；
+    已到（含）期限，就以 ETag 條件寫入逾時失敗，寫入成功之後才回報已逾期；
+    其餘以 ETag 條件寫入新的狀態、結果與 updated_at。這個流程不看 parser。
+    寫入被別人搶先就重讀重判，最多 _WRITE_ATTEMPTS 次，用完拋出 JobConflictError。
+
+    Args:
+        job_id (str): 任務 ID
+        claim_token (str): 這次請求帶的認領代號
+        status (JobStatus): 寫入成功時任務的新狀態，已完成或已失敗
+        result (dict | None): 要寫入的結果；timed_out 為 True 時不使用，改寫逾時結果
+        timed_out (bool): 是否為 worker 回報解析到期，是的話結果改用 timeout_result(job, now)
+
+    Returns:
+        dict: 寫入之後保存的任務文件
+
+    Raises:
+        JobNotFoundError: 任務不存在
+        JobNotProcessingError: 任務已經不是處理中，帶已保存的狀態
+        ClaimMismatchError: 任務不是由這個認領代號認領
+        MalformedJobError: expires_at 不是整數
+        JobExpiredError: 任務已到期限，已收斂成逾時失敗（寫入成功之後才拋出）
+        JobConflictError: 寫入連續被搶先
+    """
+
+    def decide(job: dict, now: int) -> tuple[dict | None, JobExpiredError | None]:
+        """依讀到的任務決定要寫入什麼；逾期時回傳逾時失敗的文件，並附上寫入成功之後要拋出的例外"""
+        saved_status = job.get("status")
+        if saved_status != JobStatus.PROCESSING:
+            raise JobNotProcessingError(saved_status)
+        if job.get("worker_claim_token") != claim_token:
+            raise ClaimMismatchError(f"任務 {job_id} 不是由這個認領代號認領")
+        if _ai_job_deadline(job) <= now:
+            return _expired_job(job, now), JobExpiredError(f"任務 {job_id} 已逾期")
+        stored_job = dict(job)
+        stored_job["status"] = status
+        stored_job["result"] = timeout_result(job, now) if timed_out else result
+        stored_job["updated_at"] = now
+        return stored_job, None
+
+    saved_job, expired_error = _read_decide_write(job_id, decide)
+    if expired_error is not None:
+        raise expired_error
+    return saved_job
+
+
+def complete_claimed(job_id: str, claim_token: str, result: dict) -> dict:
+    """worker 寫回解析完成的結果：把已認領、還沒逾期的處理中任務標成已完成，並寫入結果
+
+    和舊的 complete 不同：舊的 complete 直接覆蓋任務，給照片函式用；
+    這個函式先確認任務由這個認領代號認領、還沒逾期，才以 ETag 條件寫入，已完成或已失敗的任務不會被覆蓋。
+    期限用處理這次呼叫時的時間判斷，所以期限之後送到的結果不會出現已完成，而是收斂成逾時失敗。
+    判斷順序與錯誤見 _store_claimed_result。欄位格式（claim_token 是小寫 UUID、result 是 JSON 物件）由呼叫端先檢查。
+
+    Args:
+        job_id (str): 任務 ID
+        claim_token (str): 認領任務時的認領代號
+        result (dict): 要寫入的任務結果
+
+    Returns:
+        dict: 寫入之後保存的任務文件
+
+    Raises:
+        JobNotFoundError: 任務不存在
+        JobNotProcessingError: 任務已經不是處理中
+        ClaimMismatchError: 任務不是由這個認領代號認領
+        MalformedJobError: expires_at 不是整數
+        JobExpiredError: 任務已到期限，已收斂成逾時失敗
+        JobConflictError: 寫入連續被搶先
+    """
+    return _store_claimed_result(job_id, claim_token, JobStatus.COMPLETED, result=result, timed_out=False)
+
+
+def fail_claimed(job_id: str, claim_token: str, *, result: dict | None = None, timed_out: bool = False) -> dict:
+    """worker 寫回失敗：把已認領、還沒逾期的處理中任務標成失敗，結果是 worker 給的結果，或是解析到期的逾時結果
+
+    和 complete_claimed 的流程相同，只是新狀態是已失敗。result 與 timed_out 必須剛好給一個：
+    給 result，就寫入它；timed_out 為 True（worker 回報解析期限已到），就寫入 timeout_result(job, now)。
+    欄位格式由呼叫端先檢查，兩個都給或都沒給是程式寫錯，不是任務規則，所以拋出 ValueError，不轉成錯誤代號。
+
+    Args:
+        job_id (str): 任務 ID
+        claim_token (str): 認領任務時的認領代號
+        result (dict | None): 要寫入的任務結果；沒有給時為 None
+        timed_out (bool): worker 回報解析期限已到時為 True
+
+    Returns:
+        dict: 寫入之後保存的任務文件
+
+    Raises:
+        ValueError: result 與 timed_out 兩個都給或都沒給時
+        JobNotFoundError: 任務不存在
+        JobNotProcessingError: 任務已經不是處理中
+        ClaimMismatchError: 任務不是由這個認領代號認領
+        MalformedJobError: expires_at 不是整數
+        JobExpiredError: 任務已到期限，已收斂成逾時失敗
+        JobConflictError: 寫入連續被搶先
+    """
+    if (result is not None) == timed_out:
+        raise ValueError("fail_claimed 必須剛好給 result 或 timed_out 其中一個")
+    return _store_claimed_result(job_id, claim_token, JobStatus.FAILED, result=result, timed_out=timed_out)
 
 
 def save_extraction_log(job_id: str, logs: list[dict]):
