@@ -20,7 +20,7 @@
   "blogInputFetchButton": "사진 가져오기",
   "blogInputFetching": "가져오는 중...",
   "errorEmptyUrl": "URL을 입력해주세요",
-  "errorInvalidUrl": "유효한 Naver Blog URL을 입력해주세요",
+  "errorInvalidUrl": "Naver Blog 글 하나의 URL을 붙여넣어주세요",
   "errorTimeout": "시간이 초과되었습니다. 잠시 후 다시 시도해주세요.",
   "errorServerUnavailable": "서버를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해주세요.",
   "errorServerError": "서버 처리에 실패했습니다. 잠시 후 다시 시도해주세요.",

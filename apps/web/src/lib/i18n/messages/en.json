@@ -20,7 +20,7 @@
   "blogInputFetchButton": "Fetch Photos",
   "blogInputFetching": "Fetching...",
   "errorEmptyUrl": "Please enter a URL",
-  "errorInvalidUrl": "Please enter a valid Naver Blog URL",
+  "errorInvalidUrl": "Please paste the URL of a single Naver Blog post",
   "errorTimeout": "Request timed out. Please try again later.",
   "errorServerUnavailable": "Server temporarily unavailable. Please try again later.",
   "errorServerError": "Server processing failed. Please try again later.",

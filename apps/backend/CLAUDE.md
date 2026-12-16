@@ -24,7 +24,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 - 缺少識別碼回 400「缺少 job_id 參數」或「缺少 package_id 參數」；`POST /api/packages` 的請求內容用與照片函式相同的嚴格檢查（`request_body.read_request_body`），不合格回 400「請求內容格式錯誤，請檢查輸入後再試一次。」，不讀寫 S3、不呼叫任何 Lambda。
 - 兩條 GET 路由的每個回應（含 400 與錯誤回應）都帶 `Cache-Control: no-store`，進度與下載連結不會被瀏覽器或中間的快取重用（`routeKey` 對不上、不屬於任何一條路由的 404 除外）；`POST /api/packages` 與 `POST /api/photos` 不帶。
-- `POST /api/photos` 不變，舊 action 照常可用；Web 改用新路由是 #68，舊 action 下架是 #69。
+- `POST /api/photos` 不變，舊 action 照常可用；Web 1.9.0 起使用這三條新路由，舊 action 只剩 1.8.2 以前的舊頁面使用，到 #69 下架。
 
 ### 路由層
 
@@ -284,7 +284,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 | `/api/packages` | POST | 打包服務 | 建立打包，對應 `package`；請求內容 `{"job_id": ..., "indices": [...]}`，`indices` 可省略 | 非同步 + Polling |
 | `/api/packages/{package_id}` | GET | 打包服務 | 查詢打包進度，對應 `package_status`；回應帶 `Cache-Control: no-store` | Polling |
 
-後三條路由的 API Gateway 設定隨平台 1.3.0 於 2026-12-16 上線；舊的 action 照常可用，Web 改用新路由是 #68，舊 action 下架是 #69。
+後三條路由的 API Gateway 設定隨平台 1.3.0 於 2026-12-16 上線；舊的 action 照常可用，Web 1.9.0 起使用這三條新路由，舊 action 只剩 1.8.2 以前的舊頁面使用，到 #69 下架。
 
 ### 新增路由方式
 
@@ -316,9 +316,9 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 
 ### `/api/photos` 圖片打包流程（Web 端下載用）
 
-瀏覽器因 CORS 限制無法直接從 Naver CDN `fetch()` 圖片。後端提供打包服務，將圖片下載、打包為 ZIP 後上傳 S3，回傳 pre-signed URL 供瀏覽器下載。對外目前仍是 `/api/photos` 的兩個 action，但打包的入口邏輯與打包 worker 都在打包服務函式（`<stack 名稱>-python-packager`）執行，照片函式只負責檢查識別碼、同步呼叫打包服務，並把結果轉成 HTTP 回應；打包服務讀任務時，再同步呼叫任務服務函式（`<stack 名稱>-python-jobs`），不直接碰 `jobs/`。一次 `package` 請求在呼叫任務服務的期間，同時佔 3 個 Lambda 並行名額（照片函式、打包服務、任務服務）。
+瀏覽器因 CORS 限制無法直接從 Naver CDN `fetch()` 圖片。後端提供打包服務，將圖片下載、打包為 ZIP 後上傳 S3，回傳 pre-signed URL 供瀏覽器下載。Web 1.9.0 起改用下面的新路由，舊路徑 `/api/photos` 的 `package`、`package_status` 兩個 action 仍可用，只剩 1.8.2 以前的舊頁面使用，到 #69 下架。不論走哪條路徑，打包的入口邏輯與打包 worker 都在打包服務函式（`<stack 名稱>-python-packager`）執行；走舊路徑時，照片函式只負責檢查識別碼、同步呼叫打包服務，並把結果轉成 HTTP 回應；打包服務讀任務時，再同步呼叫任務服務函式（`<stack 名稱>-python-jobs`），不直接碰 `jobs/`。一次 `package` 請求在呼叫任務服務的期間，同時佔 3 個 Lambda 並行名額（照片函式、打包服務、任務服務）。
 
-新路由 `POST /api/packages` 與 `GET /api/packages/{package_id}`（平台 1.3.0 起）由 API Gateway 直接接到打包服務函式，不經照片函式：`routes/packages.py` 在打包服務自己的行程直接呼叫 `packager.api.handle_request`，所以下面的提交、背景執行、輪詢三步與舊 action 一模一樣（狀態碼、回應內容、建立或重用打包與派送 worker 的次數都相同），只是少了照片函式這一跳：`POST /api/packages` 在呼叫任務服務的期間佔 2 個並行名額（打包服務、任務服務）。照片函式那一段（檢查識別碼、`packager.client` 同步呼叫）只屬於舊 action。
+新路由 `POST /api/packages` 與 `GET /api/packages/{package_id}`（平台 1.3.0 起）由 API Gateway 直接接到打包服務函式，不經照片函式：`routes/packages.py` 在打包服務自己的行程直接呼叫 `packager.api.handle_request`，所以下面的提交、背景執行、輪詢三步與舊 action 一模一樣（狀態碼、回應內容、建立或重用打包與派送 worker 的次數都相同），只是少了照片函式這一跳：`POST /api/packages` 在呼叫任務服務的期間佔 2 個並行名額（打包服務、任務服務）。回應路由的函式本身（`GET /api/jobs/{job_id}` 是任務服務，另外兩條是打包服務）沒有並行名額時，錯誤由 API Gateway 回應，程式不會執行；2026-12-16 在測試環境把任務服務與打包服務的保留並行數暫時設成 0 實測：三條路由都回 HTTP 503 `{"message":"Service Unavailable"}`，並帶 `access-control-allow-origin`，瀏覽器讀得到狀態碼；Web 1.9.0 的 GET 查詢最多送 3 次（兩條 GET 共用同一段重送，實測任務輪詢送了 3 次）、`POST /api/packages` 只送一次，之後都顯示「伺服器暫時無法使用，請稍後再試」（`errorServerUnavailable`），不是舊路徑的「打包服務忙碌中，請稍後再試。」。照片函式那一段（檢查識別碼、`packager.client` 同步呼叫）只屬於舊 action。
 
 1. **提交**（`action: "package"`）：
    - 照片函式：`routes/photos.py` 先檢查 `job_id`（缺少、空字串或不是字串回 400，不呼叫打包服務），再經 `packager.client.request_package` 以 `workers.invoke_sync` 同步呼叫打包服務（只試一次、不重試）
@@ -333,7 +333,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
    - 被擋時以 `helper.log_event` 印出一行 JSON：`{"event": "image_host_blocked", "package_id", "job_id", "parser": "ai"|"regular", "stage": "url"|"redirect", "scheme", "host"}`，不受 `DEBUG_MODE` 影響，同一筆也寫進打包 log（多一個 `timestamp`）；可用 CloudWatch Logs Insights 以 `event = "image_host_blocked"` 篩選。**這筆紀錄寫在打包服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組**，查詢時要選打包服務的日誌群組
    - 部落客嵌入的外部網站圖片（例如 `www.revu.net` 的業配聲明圖）依設計被擋，不會出現在 ZIP
    - 打包 log：不論完成或失敗，worker 結束時都把這次的紀錄存到 `packages/{package_id}/{package_id}_logs.json`（內容是 `{"package_id", "logs"}`）。存不進 S3 時不讓 worker 失敗（否則 Lambda 會重試，把整個打包重做一遍），改以 `helper.log_event` 印出一行 `{"event": "package_log_not_saved", "package_id", "error_type"}`（`error_type` 是例外的類別名稱，不含錯誤訊息），不受 `DEBUG_MODE` 影響；這筆紀錄同樣寫在打包服務函式的日誌群組，可用 CloudWatch Logs Insights 以 `event = "package_log_not_saved"` 查詢
-3. **輪詢**（`action: "package_status"`）：照片函式先檢查 `package_id`（缺少、空字串或不是字串回 400），再經 `packager.client.get_package` 呼叫打包服務；打包服務以 `package_id` 查詢打包文件（`packager.service.get_status`）→ 照片函式回傳打包狀態，completed 時附上新產生的 pre-signed URL（有效期 1 小時）；打包不存在回 404，打包服務被節流回 503（Web 對唯讀請求遇到 503 會自動重試），failed 回 500 並附上 `error`
+3. **輪詢**（`action: "package_status"`）：照片函式先檢查 `package_id`（缺少、空字串或不是字串回 400），再經 `packager.client.get_package` 呼叫打包服務；打包服務以 `package_id` 查詢打包文件（`packager.service.get_status`）→ 照片函式回傳打包狀態，completed 時附上新產生的 pre-signed URL（有效期 1 小時）；打包不存在回 404，打包服務被節流回 503（Web 1.9.0 起以 `GET /api/packages/{package_id}` 輪詢，遇到 503 會自動重試；舊頁面對唯讀的 action 也會），failed 回 500 並附上 `error`
 
 ## 開發慣例
 

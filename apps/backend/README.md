@@ -272,13 +272,13 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 | 404 | 任務或打包不存在 |
 | 409 | 任務尚未完成或已失敗，不能打包 |
 | 500 | AI 任務資料格式錯誤，無法打包；`package_status` 查到打包失敗（回應另帶 `error`）；打包服務發生內部錯誤 |
-| 503 | 打包服務忙碌中（Lambda 沒有可用的並行名額，打包服務本身或它呼叫的任務服務都算），請稍後再試；Web 對 `package_status` 會自動重試，`package` 要使用者自行重試 |
+| 503 | 打包服務忙碌中（Lambda 沒有可用的並行名額，打包服務本身或它呼叫的任務服務都算），請稍後再試；Web 的 `GET /api/packages/{package_id}` 會自動重試，`POST /api/packages` 只送一次、要使用者自行重試（舊頁面的 `package_status` 與 `package` 也是同樣的處理） |
 
 ### 資源路由（`GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}`）
 
 這三條路由是 `POST /api/photos` 的 `status`、`package`、`package_status` 三個 action 的對應新路由：狀態碼與回應內容和舊 action 相同，只是每個動作各有自己的路徑與 HTTP 方法，由負責那項工作的函式直接回應，不再經過照片函式。
 
-> 這三條路由隨後端 2.3.0 與平台 1.3.0 於 2026-12-16 上線；`POST /api/photos` 與它的舊 action 照常可用。Web 改用新路由是 #68，舊 action 下架是 #69。
+> 這三條路由隨後端 2.3.0 與平台 1.3.0 於 2026-12-16 上線；`POST /api/photos` 與它的舊 action 照常可用。Web 1.9.0 起使用這三條新路由，舊 action 只剩 1.8.2 以前的舊頁面使用，到 #69 下架。
 
 | 路由 | 回應的函式 | 對應的舊 action |
 |------|------------|-----------------|
@@ -310,7 +310,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 - **錯誤回應**：狀態碼與訊息和舊 action 完全相同（見上方「打包的錯誤回應」）。
 - **`Cache-Control`**：兩條 `GET` 路由的每個回應（含 400 與錯誤回應，未知路由的 404 除外）都帶 `Cache-Control: no-store`，進度與下載連結不會被瀏覽器或中間的快取重用；`POST /api/packages` 與 `POST /api/photos` 不帶。
 - **未知路由**：函式收到模板設定了、程式卻不認得的路由時（兩邊的路由名稱對不上），回 HTTP 404（`未知的路徑: <path>`），並印出一行 JSON 紀錄 `{"event": "http_route_unknown", "route_key": ...}`。API Gateway 只會送出模板設定的路由，所以出現這筆紀錄代表模板與程式的路由名稱不一致；404 不進錯誤監控，這筆紀錄是唯一的線索，要用 CloudWatch Logs Insights 在任務服務或打包服務的日誌群組以 `event = "http_route_unknown"` 查詢。
-- **並行名額**：`POST /api/packages` 在呼叫任務服務的期間佔 2 個並行名額（打包服務、任務服務），比舊 `package` action 的 3 個少了照片函式那一個；任務服務沒有名額時一樣回 HTTP 503「打包服務忙碌中，請稍後再試。」。函式本身沒有並行名額（被 Lambda 拒絕）時，是 API Gateway 自己回錯誤，不是這支程式回的，實際的狀態碼還沒實測。
+- **並行名額**：`POST /api/packages` 在呼叫任務服務的期間佔 2 個並行名額（打包服務、任務服務），比舊 `package` action 的 3 個少了照片函式那一個；任務服務沒有名額時一樣回 HTTP 503「打包服務忙碌中，請稍後再試。」。函式本身沒有並行名額（被 Lambda 拒絕）時，是 API Gateway 自己回錯誤，不是這支程式回的。2026-12-16 在測試環境把任務服務與打包服務的保留並行數暫時設成 0 實測：三條路由都回 HTTP 503 `{"message":"Service Unavailable"}`，並帶 `access-control-allow-origin`，瀏覽器讀得到狀態碼；Web 1.9.0 的 GET 查詢最多送 3 次（兩條 GET 共用同一段重送，實測任務輪詢送了 3 次）、`POST /api/packages` 只送一次，之後都顯示「伺服器暫時無法使用，請稍後再試」（`errorServerUnavailable`），不是舊路徑的「打包服務忙碌中，請稍後再試。」。
 
 ### 回應欄位說明（photos）
 

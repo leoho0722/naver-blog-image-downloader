@@ -20,7 +20,7 @@
   "blogInputFetchButton": "擷取圖片",
   "blogInputFetching": "擷取中...",
   "errorEmptyUrl": "請輸入網址",
-  "errorInvalidUrl": "請輸入有效的 Naver Blog 網址",
+  "errorInvalidUrl": "請貼上單篇 Naver Blog 文章的網址",
   "errorTimeout": "擷取逾時，請稍後再試",
   "errorServerUnavailable": "伺服器暫時無法使用，請稍後再試",
   "errorServerError": "伺服器處理失敗，請稍後再試",
