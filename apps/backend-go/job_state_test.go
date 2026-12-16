@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 )
@@ -97,23 +96,5 @@ func TestWorkerSendsParserErrorAsFailedResult(t *testing.T) {
 	fail := harness.jobService.CallsOf(JobServiceOperationFail)[0]
 	if fail.timedOut || fail.result == nil || len(fail.result.Errors) != 1 || len(fail.result.ImageURLs) != 0 {
 		t.Fatalf("解析錯誤應送出只含一則說明、沒有照片的 fail：%+v", fail)
-	}
-}
-
-// TestS3JobStoreRejectsOversizedJobBeforeSending 驗證解析結果超過 S3 任務文件大小上限時，S3 儲存層在送出前就拒絕，不呼叫 S3。
-// S3 任務儲存已經沒有 worker 使用，這個測試隨 S3 任務儲存一起移除 (另一個任務處理)；
-// worker 對太大的解析結果的處理，改由 TestWorkerSendsFailWhenCompleteRequestIsLargerThan256KiB 驗證。
-func TestS3JobStoreRejectsOversizedJobBeforeSending(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	largeJob := pending
-	largeJob.Result = &JobResult{ImageURLs: []string{strings.Repeat("x", maxStoredJobBytes)}, Errors: []string{}}
-	s3Client := &fakeS3Client{}
-	s3Store, err := NewS3JobStore(s3Client, "test-ai-jobs")
-	if err != nil {
-		t.Fatalf("建立 S3 store 失敗：%v", err)
-	}
-	if err := s3Store.UpdateIfMatch(context.Background(), largeJob, `"fixture-etag"`); !errors.Is(err, ErrStoredJobTooLarge) || len(s3Client.putInputs) != 0 {
-		t.Fatalf("S3 store 應在送出超限寫入前回錯：err=%v puts=%d", err, len(s3Client.putInputs))
 	}
 }

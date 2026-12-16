@@ -83,6 +83,20 @@ type PhotoParser interface {
 // 會在冷卻時間過後呼叫它重讀；成功時回傳解析器，失敗時回傳 nil 與帶分類的設定錯誤。
 type parserLoadFunc func(context.Context) (PhotoParser, error)
 
+// Clock 提供目前時間。抽成介面，讓測試可以固定或快轉時間，驗證 8 分鐘期限等和時間有關的行為。
+type Clock interface {
+	// Now 回傳目前時間。正式環境是系統的 UTC 時間，測試可以回傳固定或快轉後的時間。
+	Now() time.Time
+}
+
+// systemClock 是正式環境使用的時鐘，回傳系統目前的 UTC 時間。
+type systemClock struct{}
+
+// Now 回傳系統目前的 UTC 時間。
+func (systemClock) Now() time.Time {
+	return time.Now().UTC()
+}
+
 // Worker 是背景 worker：收到事件後經任務服務認領任務、呼叫解析器、把結果寫回任務服務。
 // 每個任務只會被認領一次 (任務服務以認領代號去重)，重複的事件不會重複啟動付費的 AI 解析。
 type Worker struct {

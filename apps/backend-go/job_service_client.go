@@ -37,6 +37,68 @@ const (
 	maxAsyncRequestBytes = 256 << 10
 )
 
+// 任務文件的解析器標記與三種狀態字串，沿用 Python 的既有寫法。
+const (
+	// jobParserAI 是 AI 任務在 parser 欄位的標記，Python 靠它分辨任務來源。
+	jobParserAI = "ai"
+	// jobStatusProcessing 是任務的「處理中」狀態，代表任務已受理，但還沒有最後結果。
+	jobStatusProcessing = "processing"
+	// jobStatusCompleted 是任務的「已完成」狀態，代表解析成功，照片清單已保存在結果裡。
+	jobStatusCompleted = "completed"
+	// jobStatusFailed 是任務的「已失敗」狀態，代表解析失敗、派送被確定拒絕，或任務逾期，原因寫在結果的錯誤說明裡。
+	jobStatusFailed = "failed"
+)
+
+// JobResult 使用 Python DownloadResult 的既有 JSON 欄位，是任務結束時保存的解析結果。
+type JobResult struct {
+	// TotalImages 是文章正文裡的照片總數。
+	TotalImages int `json:"total_images"`
+	// SuccessfulDownloads 是成功擷取的照片數量。
+	SuccessfulDownloads int `json:"successful_downloads"`
+	// FailureDownloads 是失敗的照片數量，例如無法驗證而被略過的照片。
+	FailureDownloads int `json:"failure_downloads"`
+	// ImageURLs 是成功擷取的照片網址，依正文中出現的順序排列；沒有照片時固定是空清單，不會是 nil。
+	ImageURLs []string `json:"image_urls"`
+	// Errors 是給使用者看的白話錯誤說明 (例如被略過的照片、解析失敗、逾時)；沒有錯誤時固定是空清單，不會是 nil。
+	Errors []string `json:"errors"`
+	// ElapsedTime 是這次解析花費的時間，單位是秒。
+	ElapsedTime float64 `json:"elapsed_time"`
+}
+
+// Job 是 Go 與 Python 共用的 S3 任務文件。
+type Job struct {
+	// JobID 是任務 ID，直接使用提交時的 Idempotency-Key (小寫 UUID)。
+	JobID string `json:"job_id"`
+	// Status 是任務狀態，只會是 processing (處理中)、completed (已完成) 或 failed (已失敗)。
+	Status string `json:"status"`
+	// BlogURL 是正規化後的文章網址，格式是 https://blog.naver.com/{blogId}/{logNo}。
+	BlogURL string `json:"blog_url"`
+	// Result 是解析結果；nil (寫成 JSON 是 null) 代表還沒有結果，也就是任務仍在處理中。
+	Result *JobResult `json:"result"`
+	// CreatedAt 是任務建立時間，單位是 UTC Unix 秒。
+	CreatedAt int64 `json:"created_at"`
+	// UpdatedAt 是任務最後一次更新的時間，單位是 UTC Unix 秒；nil 代表任務建立後還沒有更新過，此時 JSON 會省略這個欄位。
+	UpdatedAt *int64 `json:"updated_at,omitempty"`
+	// Parser 是解析器標記，AI 任務固定是 jobParserAI ("ai")，Python 靠它分辨任務來源。
+	Parser string `json:"parser"`
+	// ExpiresAt 是任務期限，單位是 UTC Unix 秒；超過這個時間仍在處理中的任務會被改為 failed。
+	ExpiresAt int64 `json:"expires_at"`
+	// DispatchConfirmedAt 是背景派送被確認的時間，單位是 UTC Unix 秒；nil 代表尚未確認派送。
+	DispatchConfirmedAt *int64 `json:"dispatch_confirmed_at"`
+	// WorkerClaimedAt 是 worker 認領任務的時間，單位是 UTC Unix 秒；nil 代表還沒有 worker 認領，尚未開始解析。
+	WorkerClaimedAt *int64 `json:"worker_claimed_at"`
+}
+
+// validJobStatus 判斷狀態字串是否為已知的三種狀態之一。
+func validJobStatus(status string) bool {
+	switch status {
+	case jobStatusProcessing, jobStatusCompleted, jobStatusFailed:
+		return true
+	default:
+		return false
+	}
+}
+
 // JobServiceOperation 是任務服務的操作名稱，這裡只列出 Go 會呼叫的六個；沒有宣告的操作不會被送出，也不會被接受。
 type JobServiceOperation string
 

@@ -31,7 +31,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	lambdaapi "github.com/aws/aws-sdk-go-v2/service/lambda"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
@@ -74,88 +73,6 @@ func loadAIPhotoJobFixtures(t testing.TB) map[string]Job {
 		}
 	}
 	return fixtures
-}
-
-// storedJob 是記憶體儲存裡的一筆任務，加上它目前的 ETag。
-type storedJob struct {
-	// job 是任務內容，寫入與讀回時都會深層複製一份，避免與呼叫端共用指標。
-	job Job
-	// etag 是這筆任務目前的 ETag，每次寫入都會換成新的。
-	etag string
-}
-
-// memoryJobStore 是 JobRepository 的記憶體替身，模擬 S3 的條件寫入：
-// 建立只在任務不存在時成功，更新只在 ETag 相符時成功，每次寫入都換一個新的 ETag。
-type memoryJobStore struct {
-	// mu 保護 jobs 與 nextTag，讓多個 goroutine 同時操作也安全。
-	mu sync.Mutex
-	// jobs 以任務 ID 為鍵，保存所有任務與它們目前的 ETag。
-	jobs map[string]storedJob
-	// nextTag 是最後一次發出的假 ETag 序號，每次寫入遞增。
-	nextTag int
-}
-
-// newMemoryJobStore 建立空的記憶體儲存。
-func newMemoryJobStore() *memoryJobStore {
-	return &memoryJobStore{jobs: make(map[string]storedJob)}
-}
-
-// CreateIfAbsent 只在任務不存在時建立，已存在就回傳 ErrJobAlreadyExists。
-func (s *memoryJobStore) CreateIfAbsent(_ context.Context, job Job) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.jobs[job.JobID]; exists {
-		return "", ErrJobAlreadyExists
-	}
-	etag := s.nextETag()
-	s.jobs[job.JobID] = storedJob{job: cloneJob(job), etag: etag}
-	return etag, nil
-}
-
-// Get 回傳任務的複本與目前的 ETag，找不到回傳 ErrJobNotFound。
-func (s *memoryJobStore) Get(_ context.Context, jobID string) (Job, string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	stored, exists := s.jobs[jobID]
-	if !exists {
-		return Job{}, "", ErrJobNotFound
-	}
-	return cloneJob(stored.job), stored.etag, nil
-}
-
-// UpdateIfMatch 只在 ETag 相符時覆寫任務，不符回傳 ErrPrecondition，任務不存在回傳 ErrJobNotFound。
-func (s *memoryJobStore) UpdateIfMatch(_ context.Context, job Job, etag string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	stored, exists := s.jobs[job.JobID]
-	if !exists {
-		return ErrJobNotFound
-	}
-	if stored.etag != etag {
-		return ErrPrecondition
-	}
-	s.jobs[job.JobID] = storedJob{job: cloneJob(job), etag: s.nextETag()}
-	return nil
-}
-
-// Seed 直接放入一筆任務 (不經過建立流程)，用來準備測試的起始狀態。
-func (s *memoryJobStore) Seed(job Job) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.jobs[job.JobID] = storedJob{job: cloneJob(job), etag: s.nextETag()}
-}
-
-// Count 回傳目前儲存的任務數量，用來確認有沒有多建任務。
-func (s *memoryJobStore) Count() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.jobs)
-}
-
-// nextETag 產生下一個遞增的假 ETag；呼叫時必須已經持有鎖。
-func (s *memoryJobStore) nextETag() string {
-	s.nextTag++
-	return fmt.Sprintf("etag-%d", s.nextTag)
 }
 
 // cloneJob 深層複製任務，避免測試與儲存共用同一個指標而意外互相改動。
@@ -731,23 +648,6 @@ func (f *fakeLambdaInvoker) Invoke(_ context.Context, input *lambdaapi.InvokeInp
 		return f.output, nil
 	}
 	return &lambdaapi.InvokeOutput{StatusCode: http.StatusAccepted}, nil
-}
-
-// fakeS3Client 是 S3 用戶端的替身：只記錄 PutObject 收到的輸入，並回傳固定的 ETag。
-type fakeS3Client struct {
-	// putInputs 依呼叫順序，記錄每次 PutObject 收到的輸入。
-	putInputs []*s3.PutObjectInput
-}
-
-// PutObject 記錄收到的輸入，並回傳固定的 ETag。
-func (f *fakeS3Client) PutObject(_ context.Context, input *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
-	f.putInputs = append(f.putInputs, input)
-	return &s3.PutObjectOutput{ETag: aws.String(`"fixture-etag"`)}, nil
-}
-
-// GetObject 回傳內容為空物件的固定回應與固定的 ETag。
-func (f *fakeS3Client) GetObject(_ context.Context, _ *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
-	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader([]byte("{}"))), ETag: aws.String(`"fixture-etag"`)}, nil
 }
 
 // parserHTTPResponse 是測試用的假 HTTP 回應：狀態碼、標頭與本文。

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/smithy-go"
 )
 
@@ -673,46 +671,4 @@ func TestSubmitReturnsRetryable503WhenTheOverallLimitRunsOut(t *testing.T) {
 		t.Fatalf("時間用完時不可派送：%d", harness.dispatcher.CallCount())
 	}
 	requireLogRecord(t, harness.logs, map[string]string{"event": "submit_rejected", "reason": "job_service_call_failed", "job_id": pending.JobID, "job_service_operation": "create", "job_service_outcome": "timeout"})
-}
-
-// TestS3JobStoreRequiresExplicitBucketName 驗證沒有設定儲存桶名稱 (只有空白) 時，建立任務儲存會回傳 ErrS3BucketRequired，
-// 而不是退回使用預設儲存桶。
-func TestS3JobStoreRequiresExplicitBucketName(t *testing.T) {
-	_, err := NewS3JobStore(&fakeS3Client{}, "  ")
-	if !errors.Is(err, ErrS3BucketRequired) {
-		t.Fatalf("缺少 S3_BUCKET_NAME 應安全回錯，實際錯誤為 %v", err)
-	}
-}
-
-// TestS3JobStoreUsesNativeCreateAndUpdateConditions 驗證任務儲存建立時使用 S3 原生的 If-None-Match 條件、
-// 更新時使用 If-Match ETag，且物件 key 是 jobs/{job_id}/{job_id}_results.json。
-func TestS3JobStoreUsesNativeCreateAndUpdateConditions(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	client := &fakeS3Client{}
-	store, err := NewS3JobStore(client, "test-ai-jobs")
-	if err != nil {
-		t.Fatalf("建立 S3 store 失敗：%v", err)
-	}
-	job := fixtures["new_pending"]
-	etag, err := store.CreateIfAbsent(context.Background(), job)
-	if err != nil {
-		t.Fatalf("建立 fixture 任務失敗：%v", err)
-	}
-	if len(client.putInputs) != 1 || aws.ToString(client.putInputs[0].IfNoneMatch) != "*" {
-		t.Fatalf("建立任務應使用 S3 If-None-Match 條件：%+v", client.putInputs)
-	}
-	expectedKey := fmt.Sprintf("jobs/%s/%s_results.json", job.JobID, job.JobID)
-	if aws.ToString(client.putInputs[0].Key) != expectedKey {
-		t.Fatalf("S3 任務 key 錯誤：%q", aws.ToString(client.putInputs[0].Key))
-	}
-	confirmedAt := job.CreatedAt + 10
-	job.DispatchConfirmedAt = &confirmedAt
-	job.UpdatedAt = &confirmedAt
-	if err := store.UpdateIfMatch(context.Background(), job, etag); err != nil {
-		t.Fatalf("條件更新 fixture 任務失敗：%v", err)
-	}
-	update := client.putInputs[1]
-	if aws.ToString(update.IfMatch) != `"fixture-etag"` || update.IfNoneMatch != nil {
-		t.Fatalf("更新任務應使用原生 If-Match ETag：%+v", update)
-	}
 }

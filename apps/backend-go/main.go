@@ -12,7 +12,6 @@ import (
 	lambdaruntime "github.com/aws/aws-lambda-go/lambda"
 	"github.com/aws/aws-sdk-go-v2/config"
 	lambdaapi "github.com/aws/aws-sdk-go-v2/service/lambda"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 // lambdaHandler 是 Lambda 的單一入口：同一個函式同時處理 API Gateway 的提交請求，
@@ -48,9 +47,8 @@ func (h *lambdaHandler) Handle(ctx context.Context, raw json.RawMessage) (any, e
 	return h.submitter.Handle(ctx, request), nil
 }
 
-// newRuntimeHandler 讀取環境變數並建立正式環境的處理器：必須設定 JOB_SERVICE_FUNCTION_NAME (提交入口與背景 worker 都經任務服務存取任務)
-// 與 S3_BUCKET_NAME (S3 任務儲存已經沒有使用者，設定與儲存的移除另外處理，這裡暫時仍要求並檢查它)，
-// 任何一個沒有設定都回傳錯誤，由 main 改以空的處理器啟動；
+// newRuntimeHandler 讀取環境變數並建立正式環境的處理器：必須設定 JOB_SERVICE_FUNCTION_NAME (提交入口與背景 worker 都經任務服務存取任務)，
+// 沒有設定時回傳錯誤，由 main 改以空的處理器啟動；
 // AWS 憑證使用 Lambda 執行角色的預設憑證鏈；接著建立任務服務客戶端、Lambda 派送器與 worker (含 AI 解析器，
 // 讀取 secret 暫時失敗時由 worker 在冷卻時間過後自行重讀，不必重新啟動 Lambda)。
 func newRuntimeHandler(ctx context.Context) (*lambdaHandler, error) {
@@ -58,15 +56,8 @@ func newRuntimeHandler(ctx context.Context) (*lambdaHandler, error) {
 	if jobServiceFunctionName == "" {
 		return nil, ErrJobServiceFunctionRequired
 	}
-	bucket := strings.TrimSpace(os.Getenv("S3_BUCKET_NAME"))
-	if bucket == "" {
-		return nil, ErrS3BucketRequired
-	}
 	awsConfig, err := config.LoadDefaultConfig(ctx)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := NewS3JobStore(s3.NewFromConfig(awsConfig), bucket); err != nil {
 		return nil, err
 	}
 	lambdaClient := lambdaapi.NewFromConfig(awsConfig)
