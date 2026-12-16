@@ -96,6 +96,8 @@ _extraction_naver = sys.modules["extraction.naver"]
 # Python 與 Go 共用的任務案例檔，放在 repo 根目錄的 contracts/job/cases.json（不屬於任何一個後端）。
 # 這個檔案位於 apps/backend/tests 底下，往上數三層（依序經過 backend、apps）就是 repo 根目錄，所以用 parents[3]。
 SHARED_JOB_CASES_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "cases.json"
+# 任務服務寫入操作的請求與回應範例，放在 repo 根目錄的 contracts/job/operations.json，Python 的範例測試與之後 Go 的客戶端測試共用這一份。
+SHARED_JOB_OPERATIONS_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "operations.json"
 
 
 class Entry(StrEnum):

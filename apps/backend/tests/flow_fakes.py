@@ -244,19 +244,27 @@ class FakeS3:
         return {"Body": io.BytesIO(stored.body), "ETag": stored.etag, "ContentType": stored.content_type}
 
     def put_object(self, *, Bucket: str, Key: str, Body, **extra):
-        """寫入物件；帶 IfMatch 時才做條件寫入，條件不成立就拋出錯誤
+        """寫入物件；帶 IfMatch 或 IfNoneMatch 時才做條件寫入，條件不成立就拋出錯誤
 
-        - 物件不存在：拋出 NoSuchKey（HTTP 404），與真實 S3 相同
-        - 物件存在但 ETag 不符：拋出 PreconditionFailed（HTTP 412）
+        - 帶 IfMatch：物件不存在拋出 NoSuchKey（HTTP 404）；物件存在但 ETag 不符拋出 PreconditionFailed（HTTP 412）
+        - 帶 IfNoneMatch="*"：物件已存在拋出 PreconditionFailed（HTTP 412），不覆蓋；不存在才照常寫入（與真實 S3 相同）
+        - IfNoneMatch 是 "*" 以外的值：拋出 ValueError，替身只支援 "*"，讓誤用直接失敗
         """
         self._begin("put_object", Key, {"Bucket": Bucket, "Key": Key, "Body": Body, **extra})
         if_match = extra.get("IfMatch")
+        if_none_match = extra.get("IfNoneMatch")
         current = self.objects.get(Key)
         if if_match is not None:
             # 真實 S3 的規則：物件不存在回 NoSuchKey，只有 ETag 不符才回 PreconditionFailed
             if current is None:
                 raise s3_client_error("NoSuchKey", 404, "put_object")
             if current.etag != if_match:
+                raise s3_client_error("PreconditionFailed", 412, "put_object")
+        if if_none_match is not None:
+            if if_none_match != "*":
+                raise ValueError(f'測試用的 S3 替身只支援 IfNoneMatch="*"，不支援 {if_none_match!r}，請改成 "*"')
+            # 真實 S3 的規則：物件已經存在時回 PreconditionFailed，不覆蓋既有內容
+            if current is not None:
                 raise s3_client_error("PreconditionFailed", 412, "put_object")
         body = Body.encode("utf-8") if isinstance(Body, str) else bytes(Body)
         etag = self._store(Key, body, extra.get("ContentType"))

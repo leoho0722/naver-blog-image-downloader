@@ -59,10 +59,22 @@ class JobServiceOperation(StrEnum):
     Attributes:
         GET: 取得任務文件，套用狀態查詢的規則（逾期的處理中任務先收斂成失敗）
         GET_PACKAGEABLE: 取得可以打包的任務文件，任務收斂後不是已完成就回報不能打包
+        CREATE: 建立或重送提交：任務不存在就建立，已存在就依重送規則回傳下一步
+        CONFIRM_DISPATCH: 記錄背景 worker 已受理（派送已確認）
+        REJECT_DISPATCH: 派送被確定拒絕時，把任務改成失敗
+        CLAIM: worker 認領任務
+        COMPLETE: 寫回已完成的結果
+        FAIL: 寫回失敗，或回報解析到期（逾時）
     """
 
     GET = "get"
     GET_PACKAGEABLE = "get_packageable"
+    CREATE = "create"
+    CONFIRM_DISPATCH = "confirm_dispatch"
+    REJECT_DISPATCH = "reject_dispatch"
+    CLAIM = "claim"
+    COMPLETE = "complete"
+    FAIL = "fail"
 
 
 class JobServiceErrorCode(StrEnum):
@@ -72,8 +84,13 @@ class JobServiceErrorCode(StrEnum):
         NOT_FOUND: 任務不存在
         NOT_READY: 任務尚未完成或已失敗，不能打包（只有 get_packageable）
         MALFORMED: 任務的 AI 欄位格式錯誤，無法判斷是否逾期
-        UNAVAILABLE: 逾期收斂的寫入一直被別人搶先，稍後重試有機會成功（只有 get，也是唯一可以重試的代號）
+        UNAVAILABLE: 條件寫入連續被別人搶先，稍後重試有機會成功（唯一可以重試的代號）
         BAD_REQUEST: 內部請求本身無法辨識
+        CONFLICT: 請求與已保存的任務不符（提交的 parser 或網址和保存的不一樣）
+        NOT_PROCESSING: 任務已經結束（已完成或已失敗），不能再認領或寫入結果
+        ALREADY_CLAIMED: 任務已被其他 worker 認領
+        CLAIM_MISMATCH: 任務不是由這個認領代號認領，不能寫回結果
+        EXPIRED: 任務已逾期，已收斂成逾時失敗
     """
 
     NOT_FOUND = "not_found"
@@ -81,6 +98,25 @@ class JobServiceErrorCode(StrEnum):
     MALFORMED = "malformed"
     UNAVAILABLE = "unavailable"
     BAD_REQUEST = "bad_request"
+    CONFLICT = "conflict"
+    NOT_PROCESSING = "not_processing"
+    ALREADY_CLAIMED = "already_claimed"
+    CLAIM_MISMATCH = "claim_mismatch"
+    EXPIRED = "expired"
+
+
+class JobSubmissionNext(StrEnum):
+    """提交相關的操作（create、confirm_dispatch、reject_dispatch）成功時，告訴呼叫端下一步要做什麼
+
+    Attributes:
+        DISPATCH: 派送背景 worker
+        ACCEPTED: 已受理，回 202，不派送
+        FAILED: 回已保存的失敗
+    """
+
+    DISPATCH = "dispatch"
+    ACCEPTED = "accepted"
+    FAILED = "failed"
 
 
 class PackagerOperation(StrEnum):

@@ -20,7 +20,10 @@ _CONDITIONAL_WRITE_CONFLICT_STATUSES = frozenset({409, 412})
 
 
 class ConditionalWriteConflict(Exception):
-    """帶 IfMatch 的寫入失敗，原因是物件在讀取之後已被別人更新（ETag 不符）
+    """條件寫入被 S3 拒絕，原因是物件已被別人更動過，有兩種情況都會拋出這個例外：
+
+    - 帶 IfMatch 的寫入：讀取之後物件已被別人更新（ETag 不符）
+    - 帶 IfNoneMatch="*" 的寫入：物件已經存在，只在不存在時才寫入的建立操作不能覆蓋它
 
     原本的 S3 錯誤會保留在 __cause__，呼叫端只需要接這個例外，不必認得 botocore 的錯誤。
     """
@@ -133,6 +136,32 @@ def write_json_if_match(key: str, data: dict, etag: str):
             Body=json.dumps(data, ensure_ascii=False),
             ContentType="application/json",
             IfMatch=etag,
+        )
+    except ClientError as error:
+        if _is_conditional_write_conflict(error):
+            raise ConditionalWriteConflict(f"S3 條件寫入衝突：{key}") from error
+        raise
+
+
+def write_json_if_absent(key: str, data: dict):
+    """僅在物件不存在時，才寫入 JSON 資料（已存在就不覆蓋）
+
+    給「建立任務」使用：同一個任務 ID 只能建立一次，已經有人建立過就回報衝突，不蓋掉既有的內容。
+
+    Args:
+        key (str): S3 object key
+        data (dict): 要寫入的 JSON 資料
+
+    Raises:
+        ConditionalWriteConflict: 物件已經存在時
+    """
+    try:
+        _client.put_object(
+            Bucket=BUCKET_NAME,
+            Key=key,
+            Body=json.dumps(data, ensure_ascii=False),
+            ContentType="application/json",
+            IfNoneMatch="*",
         )
     except ClientError as error:
         if _is_conditional_write_conflict(error):

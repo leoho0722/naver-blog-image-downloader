@@ -64,6 +64,19 @@ def write_job_if_match(job_id: str, job: dict, etag: str):
     s3.write_json_if_match(keys.job_result_key(job_id), job, etag)
 
 
+def create_job_if_absent(job_id: str, job: dict):
+    """只在任務文件不存在時才建立任務文件；已存在就不覆蓋，不會蓋掉既有的任務
+
+    Args:
+        job_id (str): 任務 ID
+        job (dict): 要建立的任務文件
+
+    Raises:
+        ConditionalWriteConflict: 任務文件已經存在時（既有的任務保持原樣）
+    """
+    s3.write_json_if_absent(keys.job_result_key(job_id), job)
+
+
 def update_job_status(job_id: str, status: JobStatus, result: dict | None = None):
     """更新任務的狀態與結果：先讀出整份任務文件，改完再整份寫回
 

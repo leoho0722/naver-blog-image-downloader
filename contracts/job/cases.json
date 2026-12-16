@@ -94,5 +94,22 @@
       "created_at": 1900000000,
       "updated_at": 1900000015
     }
+  },
+  {
+    "case": "claimed_with_token",
+    "job": {
+      "job_id": "00000000-0000-4000-8000-000000000006",
+      "status": "processing",
+      "blog_url": "https://blog.naver.com/fixture-user/225000000006",
+      "result": null,
+      "created_at": 1900000000,
+      "updated_at": 1900000010,
+      "parser": "ai",
+      "expires_at": 1900000480,
+      "dispatch_confirmed_at": 1900000005,
+      "worker_claimed_at": 1900000010,
+      "worker_claim_token": "00000000-0000-4000-8000-0000000000a1",
+      "worker_request_id": "r-1"
+    }
   }
 ]
