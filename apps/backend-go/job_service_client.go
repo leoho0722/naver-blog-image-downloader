@@ -884,15 +884,26 @@ func (o jsonObject) objectField(key string) (jsonObject, bool) {
 	return parseJSONObject(raw)
 }
 
-// jobField 讀出欄位的任務文件。欄位不存在、不是物件，或內容不能解成 Job (例如欄位型別不對) 時，第二個回傳值為 false；
-// 任務文件裡 Job 沒有的欄位 (例如認領代號) 直接忽略。
+// jobRequiredFields 是任務文件一定要有、而且不能是 null 的欄位。缺少任何一個時，Go 解開後只會得到零值
+// (例如期限變成 0、網址變成空字串)，worker 會把它誤判成逾時或網址錯誤而送出失敗，所以一律算回應形狀不對。
+var jobRequiredFields = []string{"job_id", "status", "blog_url", "created_at", "parser", "expires_at"}
+
+// jobField 讀出欄位的任務文件。欄位不存在、不是物件、缺少 jobRequiredFields 的任何一個或它是 null，
+// 或內容不能解成 Job (例如欄位型別不對) 時，第二個回傳值為 false；任務文件裡 Job 沒有的欄位 (例如認領代號) 直接忽略。
 func (o jsonObject) jobField(key string) (Job, bool) {
 	raw, present := o[key]
 	if !present {
 		return Job{}, false
 	}
-	if _, isObject := parseJSONObject(raw); !isObject {
+	document, isObject := parseJSONObject(raw)
+	if !isObject {
 		return Job{}, false
+	}
+	for _, field := range jobRequiredFields {
+		value, hasField := document[field]
+		if !hasField || string(bytes.TrimSpace(value)) == "null" {
+			return Job{}, false
+		}
 	}
 	var job Job
 	if err := json.Unmarshal(raw, &job); err != nil {

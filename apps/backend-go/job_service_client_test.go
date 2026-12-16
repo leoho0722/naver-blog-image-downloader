@@ -912,14 +912,14 @@ func shapeCase(name string, operation JobServiceOperation, payload string) jobSe
 	return jobServiceShapeCase{name: name, operation: operation, payload: payload}
 }
 
-// wrongShapeCases 列出各種形狀不對的回應：ok 缺少或不是布林、成功卻沒有 job 或 job 不對、create 的 created 與 next 不對、
+// wrongShapeCases 列出各種形狀不對的回應：ok 缺少或不是布林、成功卻沒有 job 或 job 不對 (含缺少必要欄位或它是 null)、create 的 created 與 next 不對、
 // confirm_dispatch 與 reject_dispatch 的 next 不對、失敗卻沒有 error 或 error 的欄位不對、conflict 與 not_processing 缺少必要欄位。
 func wrongShapeCases() []jobServiceShapeCase {
 	job := testJobServiceJobJSON("processing")
 	failure := func(code, extra string) string {
 		return fmt.Sprintf(`{"ok":false,"error":{"code":%q,"message":"m","retryable":false%s}}`, code, extra)
 	}
-	return []jobServiceShapeCase{
+	cases := []jobServiceShapeCase{
 		shapeCase("ok 不存在", JobServiceOperationClaim, fmt.Sprintf(`{"job":%s}`, job)),
 		shapeCase("ok 是字串", JobServiceOperationClaim, fmt.Sprintf(`{"ok":"true","job":%s}`, job)),
 		shapeCase("ok 是數字", JobServiceOperationClaim, fmt.Sprintf(`{"ok":1,"job":%s}`, job)),
@@ -928,9 +928,9 @@ func wrongShapeCases() []jobServiceShapeCase {
 		shapeCase("job 是 null", JobServiceOperationClaim, `{"ok":true,"job":null}`),
 		shapeCase("job 是陣列", JobServiceOperationClaim, `{"ok":true,"job":[]}`),
 		shapeCase("job 是字串", JobServiceOperationClaim, `{"ok":true,"job":"job"}`),
-		shapeCase("job 不是請求的那個任務", JobServiceOperationClaim, `{"ok":true,"job":{"job_id":"other","status":"processing"}}`),
-		shapeCase("job 的狀態不認得", JobServiceOperationClaim, fmt.Sprintf(`{"ok":true,"job":{"job_id":%q,"status":"weird"}}`, testJobServiceJobID)),
-		shapeCase("job 的欄位型別不對", JobServiceOperationClaim, fmt.Sprintf(`{"ok":true,"job":{"job_id":%q,"status":"processing","created_at":"yesterday"}}`, testJobServiceJobID)),
+		shapeCase("job 不是請求的那個任務", JobServiceOperationClaim, fmt.Sprintf(`{"ok":true,"job":%s}`, strings.Replace(job, testJobServiceJobID, "other", 1))),
+		shapeCase("job 的狀態不認得", JobServiceOperationClaim, fmt.Sprintf(`{"ok":true,"job":%s}`, testJobServiceJobJSON("weird"))),
+		shapeCase("job 的欄位型別不對", JobServiceOperationClaim, fmt.Sprintf(`{"ok":true,"job":%s}`, strings.Replace(job, `"created_at":1900000000`, `"created_at":"yesterday"`, 1))),
 		shapeCase("create 沒有 created", JobServiceOperationCreate, fmt.Sprintf(`{"ok":true,"next":"dispatch","job":%s}`, job)),
 		shapeCase("create 的 created 不是布林", JobServiceOperationCreate, fmt.Sprintf(`{"ok":true,"created":"yes","next":"dispatch","job":%s}`, job)),
 		shapeCase("create 沒有 next", JobServiceOperationCreate, fmt.Sprintf(`{"ok":true,"created":true,"job":%s}`, job)),
@@ -954,6 +954,33 @@ func wrongShapeCases() []jobServiceShapeCase {
 		shapeCase("not_processing 沒有 status", JobServiceOperationClaim, failure("not_processing", "")),
 		shapeCase("not_processing 的 status 是數字", JobServiceOperationClaim, failure("not_processing", `,"status":1`)),
 	}
+	// 任務文件一定要有的六個欄位逐一拿掉或改成 null：Go 解開後只會得到零值，不能當成成功。
+	// 這裡另外列出欄位名稱，不引用 jobRequiredFields，避免清單被改短時測試跟著變少。
+	for _, field := range []string{"job_id", "status", "blog_url", "created_at", "parser", "expires_at"} {
+		cases = append(cases,
+			shapeCase("job 缺少 "+field, JobServiceOperationClaim, fmt.Sprintf(`{"ok":true,"job":%s}`, testJobServiceJobJSONWithField(field, ""))),
+			shapeCase("job 的 "+field+" 是 null", JobServiceOperationClaim, fmt.Sprintf(`{"ok":true,"job":%s}`, testJobServiceJobJSONWithField(field, "null"))),
+		)
+	}
+	return cases
+}
+
+// testJobServiceJobJSONWithField 以處理中的測試任務為底，把指定欄位換成給定的原始 JSON 值；value 是空字串時拿掉這個欄位。
+func testJobServiceJobJSONWithField(field, value string) string {
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(testJobServiceJobJSON("processing")), &document); err != nil {
+		panic(err)
+	}
+	if value == "" {
+		delete(document, field)
+	} else {
+		document[field] = json.RawMessage(value)
+	}
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		panic(err)
+	}
+	return string(encoded)
 }
 
 // TestJobServiceClientRejectsWrongShapes 確認回應形狀只要有一處不對，就是 malformed_response 的呼叫失敗，不猜測、不補預設值：
