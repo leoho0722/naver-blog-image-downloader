@@ -60,6 +60,10 @@ const (
 	imageHostsEnvName = "IMAGE_HOSTS"
 )
 
+// jobServiceExportName 是任務服務函式 ARN 的 export 名稱，在 AI 解析器模板裡匯入時的寫法 (Fn::Sub 的樣板字串)：
+// 照片服務資源模板匯出它，AI 解析器模板把它放進 Go 函式的環境變數，Go 程式 (job_service_client.go) 讀取那個環境變數呼叫任務服務。
+const jobServiceExportName = "${Environment}-JobServiceFunctionArn"
+
 // yamlNode 代表模板中的一段 YAML 區塊 (不含標題那一行)。
 type yamlNode struct {
 	// path 只用在失敗訊息，標示這段區塊在模板的哪裡 (檔名，或「檔名 的 區塊名稱」)。
@@ -283,6 +287,15 @@ func refTarget(value string) (string, bool) {
 	return target, ok && target != ""
 }
 
+// subTemplateText 取出「!Sub "樣板字串"」寫法的樣板字串 (去掉外層引號)；值不是 !Sub 搭配字串時回傳 false。
+func subTemplateText(value string) (string, bool) {
+	text, ok := strings.CutPrefix(value, "!Sub ")
+	if !ok {
+		return "", false
+	}
+	return unquoteYAMLScalar(strings.TrimSpace(text)), true
+}
+
 // splitRouteKey 把「POST /api/photos/agent」拆成 HTTP 方法與路徑，格式不符時讓測試失敗。
 func splitRouteKey(t *testing.T, where string, routeKey string) (method string, path string) {
 	t.Helper()
@@ -465,6 +478,40 @@ func TestInfraGoFunctionPassesSecretARNAndNoAPIKey(t *testing.T) {
 	}
 	if variables.hasKey(anthropicAPIKeyEnv) {
 		t.Errorf("%s 的環境變數不可設定 %s，金鑰只能從 Secrets Manager 讀取", goFunctionID, anthropicAPIKeyEnv)
+	}
+}
+
+// spectra-scenario: backend-ai-photo-parser / Keep the Go template away from the photo bucket
+//
+// TestInfraGoFunctionPassesJobServiceFunctionName 驗證 AI 解析器模板放任務服務函式 ARN 的環境變數名稱，
+// 就是 Go 程式讀取任務服務函式的環境變數名稱 jobServiceFunctionEnvName：
+// 找出 Go 函式的環境變數中，值是匯入 ${Environment}-JobServiceFunctionArn 的那一個，剛好一個，而且名稱要和 Go 程式讀取的相同。
+// 兩邊名稱不一致時，函式部署後讀不到任務服務，提交一律回 503、背景工作一律回錯誤。
+// 這裡只核對名稱；匯入的名稱有沒有提供方、角色有沒有呼叫權限，由 infra/contract/aiparser 檢查。
+func TestInfraGoFunctionPassesJobServiceFunctionName(t *testing.T) {
+	template := loadInfraTemplate(t, aiParserTemplateFile)
+	variables := functionEnvironment(t, template, goFunctionID)
+
+	var jobServiceVariables []string
+	for _, entry := range variables.entries() {
+		block, found := variables.findChild(entry.key)
+		if !found {
+			continue
+		}
+		importValue, found := block.findScalar("Fn::ImportValue")
+		if !found {
+			continue
+		}
+		if text, isSub := subTemplateText(importValue); isSub && text == jobServiceExportName {
+			jobServiceVariables = append(jobServiceVariables, entry.key)
+		}
+	}
+
+	if len(jobServiceVariables) != 1 {
+		t.Fatalf("%s 的環境變數中，匯入 %s 的變數有 %d 個 (%v)，應該剛好 1 個，名稱是 %q", goFunctionID, jobServiceExportName, len(jobServiceVariables), jobServiceVariables, jobServiceFunctionEnvName)
+	}
+	if jobServiceVariables[0] != jobServiceFunctionEnvName {
+		t.Errorf("%s 的環境變數中，匯入 %s 的變數名稱是 %q，但 Go 程式讀取的名稱 jobServiceFunctionEnvName 是 %q，兩邊必須一致", goFunctionID, jobServiceExportName, jobServiceVariables[0], jobServiceFunctionEnvName)
 	}
 }
 

@@ -22,6 +22,15 @@ const (
 	pythonArnOutput = "PythonFunctionArn"
 )
 
+// nonBucketImports 是各後端模板 (鍵是模板以 repo 根目錄起算的路徑) 除了儲存桶名稱以外，允許匯入的名稱 (接在 ${Environment}- 後面的部分)：
+// 這些名稱由 photo-storage 以外的 stack 匯出，TestPhotoStorageExportMatchesBackendImports 不要求 photo-storage 匯出它們。
+// 沒有列在這裡的匯入，一律要是 photo-storage 匯出的名稱，所以儲存桶名稱的匯入寫錯時仍會失敗，不會因為有這張表而放行。
+// 目前只有 AI 解析器模板匯入照片服務資源模板匯出的任務服務函式 ARN (Go 經任務服務存取任務)；
+// 它的提供方由 infra/contract/aiparser 的 TestAIParserInterfaceMatchesOtherTemplates 確認 (照片服務資源模板以同一個名稱匯出)。
+var nonBucketImports = map[string][]string{
+	AIParserTemplate: {jobServiceArnExport},
+}
+
 // loadTemplateAt 載入 relativePath (以 repo 根目錄起算) 的 CloudFormation 模板，找不到或解析失敗時讓測試立刻失敗。
 func loadTemplateAt(t *testing.T, relativePath string) *contract.Template {
 	t.Helper()
@@ -288,6 +297,8 @@ func TestAPIGatewayImportsMatchExportedNames(t *testing.T) {
 // TestPhotoStorageExportMatchesBackendImports 確認 photo-storage 匯出的儲存桶名稱，就是 photo-resources 與 AI 解析器兩份模板匯入的名稱：
 // photo-storage 的輸出 PhotoBucketName 有 export (寫成 !Sub "${Environment}-<名稱>"，而且沒有條件，否則條件不成立的環境匯入不到)，
 // photo-resources 與 AI 解析器模板都匯入這個名稱，而且它們匯入的每個名稱 (寫成 !Sub "${Environment}-<名稱>") 都是 photo-storage 匯出的。
+// 唯一的例外是 nonBucketImports 列出的名稱 (AI 解析器模板匯入的任務服務函式 ARN)：它不是儲存桶名稱，由 photo-resources 匯出，不要求 photo-storage 匯出；
+// 除此之外的匯入，包括寫錯的儲存桶名稱，一律照舊要求 photo-storage 匯出，不會被放行。
 // 任何一邊改了名稱、另一邊沒跟著改，部署時才會被 CloudFormation 拒絕 (找不到被匯入的 export)；
 // 兩個後端的 CI 不監聽 photo-storage 模板 (只改這份模板的 PR 不會觸發它們)，所以由 Platform CI 在這裡先擋下來。
 // 匯入方各自的檢查 (匯入的名稱、不定義儲存桶、沒有參數) 在 infra/contract/shared 與 infra/contract/aiparser。
@@ -316,6 +327,10 @@ func TestPhotoStorageExportMatchesBackendImports(t *testing.T) {
 			t.Errorf("%s 沒有匯入 %s%s：%s 匯出的儲存桶名稱沒有人使用，這份模板的儲存桶名稱不是來自它", backendPath, environmentExportPrefix, bucketExport, PhotoStorageTemplate)
 		}
 		for _, name := range slices.Sorted(maps.Keys(imported)) {
+			// 不是儲存桶名稱的匯入 (nonBucketImports) 由別的 stack 匯出，不要求 photo-storage 匯出。
+			if slices.Contains(nonBucketImports[backendPath], name) {
+				continue
+			}
 			if _, exported := exports[name]; !exported {
 				t.Errorf("%s (第 %d 行) 匯入了 %s%s，但 %s 的輸出都沒有 export 這個名稱：只改了其中一邊的名稱，部署時會被 CloudFormation 拒絕", backendPath, imported[name], environmentExportPrefix, name, PhotoStorageTemplate)
 			}

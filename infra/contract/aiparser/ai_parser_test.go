@@ -18,6 +18,9 @@ import (
 // 測試環境用 test-ai-parser.json，正式環境用 prod-ai-parser.json (兩個檔都只有 Environment 一個公開參數)。
 // 儲存桶名稱不是參數：模板以 Fn::ImportValue 匯入照片儲存模板 (infra/platform/photo-storage.yaml) 匯出的 <環境>-PhotoBucketName，
 // 所以兩個參數檔都沒有儲存桶名稱，測試環境產生的儲存桶名稱也不會出現在 repo。
+// 任務服務函式的 ARN 也不是參數：Go 經任務服務存取任務，模板以 Fn::ImportValue 匯入照片服務資源模板 (infra/photo-resources.yaml)
+// 匯出的 <環境>-JobServiceFunctionArn，用在函式的環境變數與角色的呼叫權限。Go 1.0.7 起已不讀寫 S3，
+// 儲存桶名稱的匯入與角色的 S3 權限只為部署當下仍在執行的舊程式暫時保留，第二個 PR 移除 (屆時這個檔案的儲存桶檢查改成斷言沒有 S3)。
 
 const (
 	// aiParserStack 是測試環境 AI 解析器 stack 的名稱，也是它的參數檔檔名 (不含副檔名)。
@@ -26,6 +29,8 @@ const (
 	prodAIParserStack = "prod-ai-parser"
 	// apiGatewayTemplate 是 API Gateway 模板 (匯入 Go 函式 ARN) 以 repo 根目錄起算的路徑。
 	apiGatewayTemplate = "infra/platform/api-gateway.yaml"
+	// photoResourcesTemplate 是照片服務資源模板 (匯出任務服務函式 ARN) 以 repo 根目錄起算的路徑。
+	photoResourcesTemplate = "infra/photo-resources.yaml"
 )
 
 const (
@@ -68,6 +73,14 @@ const (
 	photoBucketID = "PhotoBucket"
 	// goFunctionExportName 是 Go 函式 ARN 的 export 名稱在模板裡的寫法 (Fn::Sub 的樣板字串)。
 	goFunctionExportName = "${Environment}-GoFunctionArn"
+	// jobServiceExportName 是任務服務函式 ARN 的 export 名稱在模板裡的寫法 (Fn::Sub 的樣板字串)：照片服務資源模板匯出它，這份模板匯入它。
+	jobServiceExportName = "${Environment}-JobServiceFunctionArn"
+	// jobServiceOutputName 是照片服務資源模板裡輸出任務服務函式 ARN 的輸出名稱。
+	jobServiceOutputName = "JobServiceFunctionArn"
+	// jobServiceFunctionEnvironmentVariable 是 Go 函式放任務服務函式 ARN 的環境變數名稱，與 Go 程式讀取的名稱相同 (比對在 apps/backend-go/infra_contract_test.go)。
+	jobServiceFunctionEnvironmentVariable = "JOB_SERVICE_FUNCTION_NAME"
+	// jobServiceRoleSid 是 Go 執行角色內嵌政策裡，授權呼叫任務服務函式的 statement 的識別名稱。
+	jobServiceRoleSid = "InvokeJobService"
 )
 
 // aiParserEnvironments 是 AI 解析器模板接受的兩個環境，多數檢查要對兩個環境各跑一次。
@@ -171,13 +184,16 @@ func requireExportSub(t *testing.T, what string, exportName *yaml.Node, want str
 }
 
 // expectedRoleStatements 回傳某個環境的 Go 執行角色內嵌政策應有的 statement，依模板的順序排列：
-// 日誌只寫自己的群組、自呼叫含 :* 形式、儲存桶只碰 jobs/ 與列舉、只讀傳入的那一個 secret。
-// 儲存桶名稱來自 <環境>-PhotoBucketName 的匯入。
+// 日誌只寫自己的群組、自呼叫含 :* 形式、只呼叫匯入的任務服務函式 (不帶版本與別名)、
+// 儲存桶只碰 jobs/ 與列舉 (Go 1.0.7 起不使用，只為部署當下仍在執行的舊程式保留，第二個 PR 移除)、只讀傳入的那一個 secret。
+// 任務服務函式的 ARN 來自 <環境>-JobServiceFunctionArn 的匯入，儲存桶名稱來自 <環境>-PhotoBucketName 的匯入。
 func expectedRoleStatements(environment string) []policyStatement {
 	bucketArn := "arn:${AWS::Partition}:s3:::" + importPlaceholderOpen + environment + "-PhotoBucketName}"
+	jobServiceArn := importPlaceholderOpen + environment + "-" + jobServiceOutputName + "}"
 	return []policyStatement{
 		newStatement("WriteOwnLogs", []string{"logs:CreateLogStream", "logs:PutLogEvents"}, []string{logGroupArnPrefix + "/aws/lambda/" + goDerivedName + ":*"}),
 		newStatement("InvokeOwnFunction", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + goDerivedName, functionArnPrefix + goDerivedName + ":*"}),
+		newStatement(jobServiceRoleSid, []string{"lambda:InvokeFunction"}, []string{jobServiceArn}),
 		newStatement("ReadAndWriteJobObjects", []string{"s3:GetObject", "s3:PutObject"}, []string{bucketArn + "/jobs/*"}),
 		newStatement("CheckJobObjectExistence", []string{"s3:ListBucket"}, []string{bucketArn}),
 		newStatement("ReadAnthropicSecret", []string{"secretsmanager:GetSecretValue"}, []string{secretArnPlaceholder}),
@@ -460,16 +476,18 @@ func TestAIParserFunctionProperties(t *testing.T) {
 
 // spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
 //
-// TestAIParserFunctionEnvironment 確認 Go 函式的環境變數剛好是四個：
-// 儲存桶名稱 (匯入 <環境>-PhotoBucketName，與 Python 函式使用同一個儲存桶)、圖片主機清單 (IMAGE_HOSTS)、
-// 模型名稱與 secret ARN。
+// TestAIParserFunctionEnvironment 確認 Go 函式的環境變數剛好是五個：
+// 任務服務函式的 ARN (JOB_SERVICE_FUNCTION_NAME，匯入 <環境>-JobServiceFunctionArn，Go 經它存取任務)、
+// 儲存桶名稱 (匯入 <環境>-PhotoBucketName，與 Python 函式使用同一個儲存桶；Go 1.0.7 起不讀這個變數，只為部署當下仍在執行的舊程式保留，第二個 PR 移除)、
+// 圖片主機清單 (IMAGE_HOSTS)、模型名稱與 secret ARN。
 func TestAIParserFunctionEnvironment(t *testing.T) {
 	for _, environment := range aiParserEnvironments {
 		t.Run(environment, func(t *testing.T) {
 			view := loadAIParser(t, environment)
 			variables := environmentVariables(t, view)
 
-			requireFieldNames(t, view.Name+" 的環境變數", variables, "IMAGE_HOSTS", "ANTHROPIC_MODEL", "ANTHROPIC_SECRET_ARN", "S3_BUCKET_NAME")
+			requireFieldNames(t, view.Name+" 的環境變數", variables, "IMAGE_HOSTS", "ANTHROPIC_MODEL", "ANTHROPIC_SECRET_ARN", "S3_BUCKET_NAME", jobServiceFunctionEnvironmentVariable)
+			requireEqual(t, view.Name+" 的 "+jobServiceFunctionEnvironmentVariable, variables[jobServiceFunctionEnvironmentVariable], map[string]any{"Fn::ImportValue": environment + "-" + jobServiceOutputName})
 			requireEqual(t, view.Name+" 的 S3_BUCKET_NAME", variables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": environment + "-PhotoBucketName"})
 			requireString(t, view.Name+" 的 ANTHROPIC_SECRET_ARN", variables["ANTHROPIC_SECRET_ARN"], secretArnPlaceholder)
 		})
@@ -482,7 +500,8 @@ func TestAIParserFunctionEnvironment(t *testing.T) {
 // 模板裡沒有任何 AWS::S3::Bucket 資源；模板的任何文字只要含 PhotoBucketName，就必須剛好是匯入的名稱 ${Environment}-PhotoBucketName
 // (所以沒有 PhotoBucketName 參數，也沒有 Ref 它或 ${PhotoBucketName} 的寫法)，也不含正式儲存桶的名稱 naver-blog-download-jobs；
 // 每個含 S3 ARN (s3:::) 的文字都以匯入的 ${BucketName} 組成，並且至少有一個這樣的文字 (避免檢查沒有對象時默默通過)；
-// 整份模板匯入的名稱剛好三處 (Go 函式的 S3_BUCKET_NAME 與角色的兩個 S3 權限)，每一處都是 ${Environment}-PhotoBucketName；
+// 只看儲存桶相關的匯入：模板匯入的名稱扣掉任務服務函式 ARN 的匯入 (它不是儲存桶，由 TestAIParserJobServiceComesFromImport 另外檢查) 之後，
+// 剩下的剛好三處 (Go 函式的 S3_BUCKET_NAME 與角色的兩個 S3 權限)，每一處都是 ${Environment}-PhotoBucketName，不能再多別的名稱；
 // 測試與正式兩個參數檔都沒有 PhotoBucketName，也沒有 S3 ARN 或正式儲存桶的名稱。
 // 匯入的名稱有沒有提供方，見 TestAIParserInterfaceMatchesOtherTemplates。
 func TestAIParserBucketNameComesFromImport(t *testing.T) {
@@ -515,7 +534,9 @@ func TestAIParserBucketNameComesFromImport(t *testing.T) {
 
 	var imported []string
 	collectImportedNames(tpl.Document, &imported)
-	requireEqual(t, "AI 解析器模板匯入的名稱", imported, []string{bucketExportName, bucketExportName, bucketExportName})
+	// 任務服務函式 ARN 的匯入不是儲存桶，先扣掉；剩下的匯入如果不是儲存桶名稱 (例如任務服務的匯入名稱寫錯)，在這裡也會比對失敗。
+	bucketImports := slices.DeleteFunc(slices.Clone(imported), func(name string) bool { return name == jobServiceExportName })
+	requireEqual(t, "AI 解析器模板匯入的儲存桶名稱", bucketImports, []string{bucketExportName, bucketExportName, bucketExportName})
 
 	for _, stack := range []string{aiParserStack, prodAIParserStack} {
 		text := readRepoText(t, parameterFilePath(stack))
@@ -523,6 +544,28 @@ func TestAIParserBucketNameComesFromImport(t *testing.T) {
 			if strings.Contains(text, forbidden) {
 				t.Errorf("%s 的參數檔含有 %q：儲存桶名稱只能由模板匯入，不寫進參數檔", stack, forbidden)
 			}
+		}
+	}
+}
+
+// spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
+//
+// TestAIParserJobServiceComesFromImport 確認任務服務函式的 ARN 一律來自匯入：
+// 模板匯入 ${Environment}-JobServiceFunctionArn 剛好兩處 (Go 函式的 JOB_SERVICE_FUNCTION_NAME 與角色的 InvokeJobService 呼叫權限)，每一處都是這個名稱；
+// 模板的任何文字都不含任務服務函式的名稱 (python-jobs)，也就是不自己用 stack 名稱重新推導 ARN。
+// 兩個環境各自求值後的內容，由 TestAIParserFunctionEnvironment 與 TestAIParserRole 確認；
+// 參數檔沒有任務服務的值，由 TestAIParserParameterFile 確認 (參數檔只有 Environment)；匯入的名稱有沒有提供方，見 TestAIParserInterfaceMatchesOtherTemplates。
+func TestAIParserJobServiceComesFromImport(t *testing.T) {
+	tpl := loadAIParser(t, "test").Template
+
+	var imported []string
+	collectImportedNames(tpl.Document, &imported)
+	jobServiceImports := slices.DeleteFunc(slices.Clone(imported), func(name string) bool { return name != jobServiceExportName })
+	requireEqual(t, "AI 解析器模板匯入的任務服務函式 ARN", jobServiceImports, []string{jobServiceExportName, jobServiceExportName})
+
+	for _, text := range collectStrings(tpl.Document) {
+		if strings.Contains(text, "python-jobs") {
+			t.Errorf("模板的文字 %q 含有任務服務函式的名稱：任務服務函式的 ARN 只能匯入 %s，不能自己用 stack 名稱重新推導", text, jobServiceExportName)
 		}
 	}
 }
@@ -659,7 +702,9 @@ func TestAIParserProductionFunctionConfigHasNoAPIKey(t *testing.T) {
 //
 // TestAIParserRole 確認兩個環境的 Go 執行角色：只信任 Lambda、只有一份內嵌政策且內容與預期的 statement 完全相同、
 // 沒有附加受管政策；測試環境另外帶權限邊界，正式環境不帶。
-// Go 函式使用自己的角色 (見 TestAIParserFunctionProperties)，儲存桶只碰 jobs/ 與列舉。
+// Go 函式使用自己的角色 (見 TestAIParserFunctionProperties)，儲存桶只碰 jobs/ 與列舉 (只為部署當下仍在執行的舊程式保留，第二個 PR 移除)。
+// 另外單獨確認呼叫任務服務的 statement (InvokeJobService) 剛好一個：動作只有 lambda:InvokeFunction，資源只有匯入的任務服務函式 ARN
+// (不帶版本與別名，也不含別的函式)，這樣 statement 被加寬時，失敗訊息能直接指出是哪一項。
 func TestAIParserRole(t *testing.T) {
 	for _, environment := range aiParserEnvironments {
 		t.Run(environment, func(t *testing.T) {
@@ -674,7 +719,20 @@ func TestAIParserRole(t *testing.T) {
 			requireFieldNames(t, what, role, wantFields...)
 			requireLambdaTrustOnly(t, what, role["AssumeRolePolicyDocument"])
 			mustList(t, what+" 的內嵌政策清單", role["Policies"], 1)
-			requireEqual(t, what+" 的內嵌政策 statement", view.inlinePolicyStatements(t, goRoleID, goRolePolicyName), expectedRoleStatements(environment))
+			statements := view.inlinePolicyStatements(t, goRoleID, goRolePolicyName)
+			requireEqual(t, what+" 的內嵌政策 statement", statements, expectedRoleStatements(environment))
+
+			var jobServiceStatements []policyStatement
+			for _, statement := range statements {
+				if statement.Sid == jobServiceRoleSid {
+					jobServiceStatements = append(jobServiceStatements, statement)
+				}
+			}
+			if len(jobServiceStatements) != 1 {
+				t.Fatalf("%s：statement %s 應該剛好有 1 個，實際有 %d 個", what, jobServiceRoleSid, len(jobServiceStatements))
+			}
+			requireEqual(t, what+" 的 "+jobServiceRoleSid+" 動作", jobServiceStatements[0].Actions, []string{"lambda:InvokeFunction"})
+			requireEqual(t, what+" 的 "+jobServiceRoleSid+" 資源", jobServiceStatements[0].Resources, []string{importPlaceholderOpen + environment + "-" + jobServiceOutputName + "}"})
 		})
 	}
 }
@@ -796,21 +854,27 @@ func TestAIParserExports(t *testing.T) {
 // spectra-scenario: infrastructure-environments / Keep the bucket in the photo storage template
 //
 // TestAIParserInterfaceMatchesOtherTemplates 確認 stack 之間的介面兩端寫得一致：
-// 這份模板匯入的名稱都是 ${Environment}-PhotoBucketName，照片儲存模板 (infra/platform/photo-storage.yaml) 以同一個名稱匯出儲存桶名稱；
+// 這份模板匯入的名稱只有兩種 (都以 Fn::ImportValue 搭配 Fn::Sub 的寫法)：${Environment}-PhotoBucketName，
+// 照片儲存模板 (infra/platform/photo-storage.yaml) 以同一個名稱匯出儲存桶名稱；
+// ${Environment}-JobServiceFunctionArn，照片服務資源模板 (infra/photo-resources.yaml) 以同一個名稱匯出任務服務函式的 ARN；
 // 這份模板匯出 ${Environment}-GoFunctionArn，api-gateway 模板的 AI 路由整合與呼叫權限都匯入同一個名稱 (且只匯入它)；
 // 任何一邊改了名稱、另一邊沒跟著改，部署時才會失敗，所以在這裡先擋下來。
+// Backend Go CI 在 infra/photo-resources.yaml 變動時也會執行這個測試，所以只改照片服務資源模板的匯出名稱，也會在 PR 上失敗。
 func TestAIParserInterfaceMatchesOtherTemplates(t *testing.T) {
 	aiParser := loadAIParser(t, "test").Template
 
 	var imported []string
 	collectImportedNames(aiParser.Document, &imported)
 	if len(imported) == 0 {
-		t.Error("AI 解析器模板應該以 Fn::ImportValue 匯入儲存桶名稱，實際沒有任何匯入")
+		t.Error("AI 解析器模板應該以 Fn::ImportValue 匯入儲存桶名稱與任務服務函式 ARN，實際沒有任何匯入")
 	}
 	for _, name := range imported {
-		if name != bucketExportName {
-			t.Errorf("AI 解析器模板匯入了 %q，只應該匯入 %q (以 Fn::ImportValue 搭配 Fn::Sub 的寫法)", name, bucketExportName)
+		if name != bucketExportName && name != jobServiceExportName {
+			t.Errorf("AI 解析器模板匯入了 %q，只應該匯入 %q (儲存桶名稱) 與 %q (任務服務函式 ARN)，且都以 Fn::ImportValue 搭配 Fn::Sub 的寫法", name, bucketExportName, jobServiceExportName)
 		}
+	}
+	if !slices.Contains(imported, jobServiceExportName) {
+		t.Errorf("AI 解析器模板沒有匯入 %q：Go 經任務服務存取任務，函式的環境變數與角色的呼叫權限都要用匯入的任務服務函式 ARN", jobServiceExportName)
 	}
 
 	photoStorage := loadTemplate(t, PhotoStorageTemplate)
@@ -819,6 +883,14 @@ func TestAIParserInterfaceMatchesOtherTemplates(t *testing.T) {
 		t.Errorf("%s 沒有輸出 PhotoBucketName：AI 解析器模板匯入的儲存桶名稱沒有提供方", PhotoStorageTemplate)
 	} else {
 		requireExportSub(t, PhotoStorageTemplate+" 的輸出 PhotoBucketName", bucketOutput.ExportName, bucketExportName)
+	}
+
+	photoResources := loadTemplate(t, photoResourcesTemplate)
+	jobServiceOutput, found := photoResources.Outputs[jobServiceOutputName]
+	if !found {
+		t.Errorf("%s 沒有輸出 %s：AI 解析器模板匯入的任務服務函式 ARN 沒有提供方", photoResourcesTemplate, jobServiceOutputName)
+	} else {
+		requireExportSub(t, photoResourcesTemplate+" 的輸出 "+jobServiceOutputName, jobServiceOutput.ExportName, jobServiceExportName)
 	}
 
 	requireExportSub(t, "AI 解析器模板的輸出 GoFunctionArn", aiParser.Outputs["GoFunctionArn"].ExportName, goFunctionExportName)
