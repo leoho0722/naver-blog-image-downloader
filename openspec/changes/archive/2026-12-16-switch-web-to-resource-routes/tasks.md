@@ -37,9 +37,38 @@
 
 ## 3. 合併與上線確認
 
-- [ ] 3.1 [after: 2.1, 2.2, 2.3] 開 PR 前以 `git diff --stat origin/main -- infra/` 確認 `infra/` 底下只改了 `infra/README.md`；開 PR，以 `/code-review high` 審查，處理影響部署或維運的問題並回覆、解決 LKAIKit 的審查對話後合併；確認 Web CI 成功、Web CD 部署 GitHub Pages 並建立 `web-v1.9.0` 與 Release，Backend CD、Backend Go CD、Platform CD 都沒有部署。驗證：在本任務下記錄 `infra/` 的 diff 統計、PR、各 workflow run 與 tag。
-- [ ] 3.2 [after: 3.1] 在正式網站（GitHub Pages）以 Claude in Chrome 走一次一般任務的擷取與全部下載，並送出一次部落格首頁網址。驗證：在本任務下記錄畫面結果、網路紀錄（一般提交沒有 `action` 且帶鍵；輪詢是 GET；同一份紀錄裡看得到 POST 的 `OPTIONS`，而 GET 沒有；打包是 `POST /api/packages`；預先簽名的下載網址要遮蔽），以及上線後到確認時為止，任務服務與打包服務的日誌群組沒有 `ERROR`、`Traceback`、`http_route_unknown`（以 `naver-readonly` 讀取）。
-- [ ] 3.3 [after: 3.2] 依 roadmap 的做法更新 issue：
+- [x] 3.1 [after: 2.1, 2.2, 2.3] 開 PR 前以 `git diff --stat origin/main -- infra/` 確認 `infra/` 底下只改了 `infra/README.md`；開 PR，以 `/code-review high` 審查，處理影響部署或維運的問題並回覆、解決 LKAIKit 的審查對話後合併；確認 Web CI 成功、Web CD 部署 GitHub Pages 並建立 `web-v1.9.0` 與 Release，Backend CD、Backend Go CD、Platform CD 都沒有部署。驗證：在本任務下記錄 `infra/` 的 diff 統計、PR、各 workflow run 與 tag。
+  - 2026-12-16 結果（時間為 UTC）：
+    - `git diff --stat origin/main -- infra/`：只有 `infra/README.md`（8 行新增、8 行刪除）。
+    - PR #164，兩個 commit：`b5e9fe8` 是實作、文件與 change；`175ffea` 修正 LKAIKit 指出的兩處說法。
+    - 審查：
+      - `/code-review high` 只找到一項：大寫的手機版主機。design 已記錄並決定只記錄不改，所以不修。
+      - LKAIKit 兩輪都是「沒有擋合併的問題」，也沒有審查對話。後端 CLAUDE.md 的打包路徑說法與規格的退避時間已修正；`hasJobStatus` 命名與 `.`、`..` 識別碼兩項記到 #81；其餘可選建議依合併門檻不修。
+      - 處理方式留言在 PR 上。
+    - 合併：squash 合併成 `8150d1e`，刪除分支。合併前 13 項檢查都成功或略過。
+    - `8150d1e` 觸發的 workflow：
+      - Web CI 49730904473、Backend CI 49730904193、Infra CI 49730904285 都成功。
+      - Web CD 49730998677 成功：Check Version、Build Pages artifact、Deploy to GitHub Pages、Release Notes & GitHub Release 都成功。tag `web-v1.9.0` 指向 `8150d1e`，Release「Web v1.9.0」在 06:02:37 發布。
+      - Backend CD 49731036535 結束狀態是 success，但只有 Build image 執行：notice 說版號沒有 bump，Deploy to production 與 release 都是 skipped，也沒有「部署內容還沒部署」的 warning。
+      - Backend Go CI 與 Platform CI 沒有觸發，所以 Backend Go CD、Platform CD 沒有執行。
+- [x] 3.2 [after: 3.1] 在正式網站（GitHub Pages）以 Claude in Chrome 走一次一般任務的擷取與全部下載，並送出一次部落格首頁網址。驗證：在本任務下記錄畫面結果、網路紀錄（一般提交沒有 `action` 且帶鍵；輪詢是 GET；同一份紀錄裡看得到 POST 的 `OPTIONS`，而 GET 沒有；打包是 `POST /api/packages`；預先簽名的下載網址要遮蔽），以及上線後到確認時為止，任務服務與打包服務的日誌群組沒有 `ERROR`、`Traceback`、`http_route_unknown`（以 `naver-readonly` 讀取）。
+  - 2026-12-16 結果（時間為 UTC）：
+    - 正式網站 `https://leoho0722.github.io/naver-blog-image-downloader/app` 顯示 v1.9.0。
+    - 部落格首頁網址 `https://blog.naver.com/edament`：表單下方顯示「請貼上單篇 Naver Blog 文章的網址」，沒有發出任何請求。
+    - 一般任務 `https://blog.naver.com/edament/224238392216`（Claude in Chrome，頁面上的記錄器遮蔽 API 主機與鍵的值）：
+      - 06:05:32 `POST /api/photos` 內容只有 `{"blog_url"}`，標頭是 `content-type` 與 36 字元的 `Idempotency-Key`，回 202。
+      - `GET /api/jobs/{job_id}` 三次，沒有請求內容也沒有標頭，回 200 並帶 `cache-control: no-store`。
+      - 相簿 23 張。
+    - 按「下載全部」：
+      - 06:06:00 `POST /api/packages` 內容 `{"job_id"}`，只有 `content-type`、沒有鍵，回 202。
+      - `GET /api/packages/{package_id}` 三次，回 200 並帶 `no-store`，最後一次是 completed（23 個檔案、82,847,249 bytes）。
+      - 對話框顯示「打包好了！共 23 張照片已壓縮成 ZIP」。
+      - 下載連結在頁面上換成無作用的連結，沒有真的下載，也沒有記錄預先簽名網址。
+    - 預檢的正向對照（chrome-devtools，隔離的瀏覽器環境 `prod-route-check-164`，同一份網路紀錄，頁面已關閉）：
+      - `OPTIONS /api/photos` 204 之後是 `POST /api/photos` 202。
+      - 兩次 `GET /api/jobs/{job_id}` 200 前面都沒有 `OPTIONS`。
+    - 日誌（`naver-readonly`，06:00 到 06:07）：`prod-photo-resources-python-jobs`（7 次呼叫）與 `prod-photo-resources-python-packager`（5 次呼叫）都沒有 `ERROR`、`Traceback`、`http_route_unknown`。
+- [x] 3.3 [after: 3.2] 依 roadmap 的做法更新 issue：
   - #68 勾選範圍並留言記錄上線結果後關閉。
   - #75 的步驟表把 B 標成完成，寫上 `web-v1.9.0`，版號欄改成 Web minor。
   - #69 寫入交接事項：
@@ -50,3 +79,9 @@
     5. C 可以上線的訊號：1.9.0 之後只有舊頁面會每 3 秒送一次 `POST /api/photos` 查詢進度，正式 stage 這條路由的請求量降到提交的量級，就代表舊頁面已經走完。
     6. C 上線後 Web 不能退回 1.9.0 之前，`infra/README.md`「回復的下限」要加 Web 一列。
   - 驗證：寫入後讀回各 issue，確認內容與準備的一致。
+  - 2026-12-16 結果：
+    - #68：本文的「範圍」改寫成已完成的摘要，加上「實作時和下方範圍不同或補充的地方」與「留給後續 issue」，五項範圍都勾選；版號改成 web minor（1.9.0）。另外留言記錄上線結果後，以 completed 關閉。
+    - #75：步驟表 B 標成「#68（2026-12-16 完成）」，版號欄改成「web minor（1.9.0）」，C 的前置改成「B（2026-12-16 完成）」。
+    - #69：新增「#68 留給這一步的事項（2026-12-16）」的六項交接；時機改成 #68 已於 2026-12-16 完成。
+    - #81：留言記下 PR #164 審查延後的兩項 Web 補強。
+    - 驗證：三個 issue 的本文與 #68 的留言讀回後，和準備的內容相同（只差結尾空白）。
