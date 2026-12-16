@@ -91,12 +91,14 @@
 
 解析寫成純函式，比照 `apps/backend-go/infra_contract_test.go` 的「縮排逐行解析，只抽出要比對的值」：輸入模板文字，輸出路由清單（邏輯名稱、`RouteKey`、匯入名稱），或拋出說明哪裡讀不出來的錯誤。
 
-- 在 `Resources:` 底下，以兩格縮排的名稱切出每個資源。
+- 在 `Resources:` 底下，以區塊內最淺的縮排當作資源名稱的縮排，切出每個資源（不固定是兩格）。讀值前一律去掉單引號或雙引號，和 Go 端以 yaml.v3 解析時接受的寫法一致。
 - 路由取 `Type: AWS::ApiGatewayV2::Route`、`RouteKey` 與 `Target`，`Target` 必須是 `!Sub "integrations/${<整合名稱>}"`。
 - 整合取 `IntegrationUri` 底下 `Fn::ImportValue: !Sub "${Environment}-<匯出名稱>"` 的匯出名稱。呼叫權限的 `FunctionName` 也有 `Fn::ImportValue`，但只看整合的 `IntegrationUri`。
 - 路由或它的整合帶 `Condition` 時失敗：逐行解析不求值條件，不能判斷哪個環境有這條路由。Go 端會依環境求值，不受這條限制。
 
-這個解析函式另有一組以內嵌字串為輸入的失敗案例：路由帶 `Condition`、`Target` 不是 `!Sub "integrations/${...}"`、整合沒有可辨識的匯入、未知的匯出名稱。另外有「不是空轉」的檢查：從真實模板至少解析出一條路由，而且每個服務的 `_ROUTES` 都不是空的。
+這個解析函式另有一組以內嵌字串為輸入的失敗案例：路由帶 `Condition`、`Target` 不是 `!Sub "integrations/${...}"`、整合沒有可辨識的匯入、未知的匯出名稱。另外有「不是空轉」的檢查：從真實模板至少解析出一條路由，每個服務的 `_ROUTES` 都不是空的，而且每個要比對的服務在模板裡都至少有一條路由（Go 端也在兩個環境各檢查一次）；某個服務的路由真的全部移除時，要一併更新兩邊的服務清單。
+
+兩邊的解析器接受的寫法要一致，否則一邊的 PR 通過後，另一條發版線要到下一個 PR 才失敗。所以 Python 測試另外用 Go 端 `readRouteTableKeys` 的同一套逐行規則讀 `routes/jobs.py` 與 `routes/packages.py` 的 `_ROUTES` 原始碼（`read_route_table_keys`，有多行項目、值不是單純名稱、以常數當鍵、`}` 有縮排的固定字串失敗案例），讀到的鍵要和執行時的 `_ROUTES` 依序相同。模板這一邊，Python 解析器讀 `Type`、`RouteKey` 時去掉外層引號，`Target` 與匯入名稱接受單引號或雙引號，和 Go 端以 yaml.v3 解析時一致；路由或整合帶 `Condition` 時，Go 端由既有的 `TestAPIGatewayResourceSet` 擋下。
 
 測試檔要先匯入 `flow_wiring`，再匯入 `routes.*` 與其他後端模組：`flow_wiring` 規定後端模組都在它替換 `boto3.client` 的那一段之後載入，避免建立真的 S3 client。
 
@@ -208,7 +210,7 @@
 ## Risks / Trade-offs
 
 - [逐行解析只認得目前的寫法，一邊改寫法時自己的 CI 會過，另一邊要到下一次 CI 才失敗] → Backend CD、Platform CD 都接在成功的 CI 之後，所以會擋住另一條發版線的下一次部署，直到測試修好。已排定的觸發點是 #69：路由收斂時 `_ROUTES` 的寫法或位置可能改變。#69 要在同一個 PR 一起改 `route_tables_test.go`；改到它會觸發 Platform CI 與 Infra CI，可以在同一個 PR 驗證。
-- [解析器某個分支寫成略過，比對就靜默失效] → 讀不出來一律失敗；每個失敗分支都有固定字串的案例，每次 CI 都會跑；另有「不是空轉」的檢查。
+- [解析器某個分支寫成略過，比對就靜默失效] → 讀不出來一律失敗；每個失敗分支都有固定字串的案例，每次 CI 都會跑；另有「不是空轉」的檢查，每個服務在模板裡都至少要有一條路由。
 - [參數名的觀察方式會誤擋兩種處理函式] → 這兩種情況都是誤擋，不是漏放：
   - 先驗證請求內容再讀路徑參數的處理函式：`body` 為 `None` 時先回 400，被讀取的集合會少。
   - 會驗證路徑參數值格式的處理函式：以參數名當值可能不合格而提前回 400，之後的參數就讀不到。

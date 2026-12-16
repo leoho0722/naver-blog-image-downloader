@@ -307,6 +307,12 @@ func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 			}
 
 			for _, service := range routeTableServices {
+				// 不是空轉的檢查：每個要比對的服務在這個環境都至少要有一條路由，否則整合的寫法一變、某個服務的路由全部被歸到別的類別時，比對會直接通過而看不出來；
+				// 若某個服務的路由真的全部從模板移除了，要一併更新 routeTableServices。
+				if len(routeKeysByExport[service.Export]) == 0 {
+					t.Errorf("環境 %s：模板裡沒有任何一條路由接到%s (匯入 %s-%s)，比對會空轉：若這個服務的路由真的全部移除了，要一併更新 routeTableServices", environment, service.Name, environment, service.Export)
+					continue
+				}
 				var missing []string
 				for _, routeKey := range routeKeysByExport[service.Export] {
 					if !slices.Contains(tableKeys[service.Export], routeKey) {

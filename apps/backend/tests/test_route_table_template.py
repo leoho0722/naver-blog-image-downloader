@@ -20,10 +20,16 @@
   讀不出來或遇到不認得的寫法就拋出例外，不靜默略過。後端沒有 YAML 套件，加套件要改映像的依賴來源，
   所以像 apps/backend-go/infra_contract_test.go 一樣，以縮排逐行解析，只抽出要比對的值
 - 解析函式的固定字串案例：每種讀不出來的寫法各一個，另有一個成功案例
-- 不是空轉的檢查：真實模板解析得出路由，兩個服務的對照表都不是空的
+- 不是空轉的檢查：真實模板解析得出路由，兩個服務的對照表都不是空的，而且每個服務在模板裡都至少有一條路由匯入它的函式
 - 單向比對：真實模板與兩個服務的路由對照表，各服務一個子測試
 - 路徑參數名比對：對照表的每一個鍵（包含模板還沒用到的鍵）各送一個 HTTP 事件進該服務的公開入口，
   確認處理函式從 pathParameters 讀取的名稱，剛好等於路由鍵大括號裡寫的名稱；鍵沒有大括號時，處理函式不能讀任何路徑參數
+- 對照表原始碼的寫法：用平台合約測試逐行讀的規則，檢查兩支路由檔的 _ROUTES 區塊，讀到的鍵要和執行時的對照表鍵依序相同
+
+兩邊的解析器接受的寫法要一致：平台合約測試（infra/contract/platform/route_tables_test.go）逐行讀 _ROUTES 的原始碼，
+而不是執行 Python，所以後端的 PR 若把 _ROUTES 改成它讀不出來的寫法（項目拆成多行、值改成 functools.partial 等），
+Backend CI 本身會通過，要等合併之後下一個 Platform CI 與 Infra CI 才失敗。這個檔案因此也用 Go 端的規則檢查 _ROUTES 原始碼，
+讓問題在後端的 PR 就被擋下。模板這一邊，Type、RouteKey 與兩個 !Sub 字串都接受單引號或雙引號，和 Go 端用 YAML 解析器的結果一致。
 
 路徑參數名的比對怎麼做：事件的 pathParameters 換成一個會記下被讀取的鍵的 dict 子類別（鍵與值都是路由鍵大括號裡的名稱），
 事件交給 flow_wiring 的 Backend.handle_event_at，由服務的公開入口處理，S3 與 Lambda 都是記憶體替身，不連真的 AWS。
@@ -33,6 +39,8 @@
 這時要改成依路由提供合格的請求內容與參數值。
 """
 
+import contextlib
+import io
 import json
 import re
 import unittest
@@ -41,7 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from flow_fakes import api_request, response_body
+from flow_fakes import api_request, event_json_lines, response_body
 from flow_wiring import Entry, install_backend_fakes
 
 # 後端模組要在 flow_wiring 替換 boto3.client 之後才載入，所以 routes 要排在上面的 flow_wiring 之後匯入
@@ -84,12 +92,23 @@ SKIPPED_EXPORT_REASONS = {
 # 出現第五個名稱時解析會失敗，逼人決定新的函式要不要納入比對
 KNOWN_EXPORTS = COMPARED_EXPORTS | frozenset(SKIPPED_EXPORT_REASONS)
 
-# Target 必須寫成 !Sub "integrations/${<整合的邏輯名稱>}"，括號捕捉到的是整合的邏輯名稱
-TARGET_PATTERN = re.compile(r'!Sub\s+"integrations/\$\{([A-Za-z0-9]+)\}"')
+# Target 必須寫成 !Sub "integrations/${<整合的邏輯名稱>}"，字串用雙引號或單引號都可以（前後要同一種），
+# 名稱群組（name）捕捉到的是整合的邏輯名稱；沒有引號或引號前後不同種都不認得
+TARGET_PATTERN = re.compile(r"""!Sub\s+(["'])integrations/\$\{(?P<name>[A-Za-z0-9]+)\}\1""")
 
-# 整合的 IntegrationUri 底下必須寫成 Fn::ImportValue: !Sub "${Environment}-<匯出名稱>"，
-# 括號捕捉到的是 ${Environment}- 之後的匯出名稱；這個樣式只套在 Fn::ImportValue 那一行的值
-IMPORT_VALUE_PATTERN = re.compile(r'!Sub\s+"\$\{Environment\}-([A-Za-z0-9_.:-]+)"')
+# 整合的 IntegrationUri 底下必須寫成 Fn::ImportValue: !Sub "${Environment}-<匯出名稱>"，字串用雙引號或單引號都可以（前後要同一種），
+# 名稱群組（name）捕捉到的是 ${Environment}- 之後的匯出名稱；這個樣式只套在 Fn::ImportValue 那一行的值
+IMPORT_VALUE_PATTERN = re.compile(r"""!Sub\s+(["'])\$\{Environment\}-(?P<name>[A-Za-z0-9_.:-]+)\1""")
+
+# 路由對照表開頭的那一行（和 infra/contract/platform/route_tables_test.go 的 routeTableStartPattern 同一個規則）：
+# 第 0 欄就是 _ROUTES（後面不能再接識別字的字元，所以 _ROUTES_OTHER 不算），而且以左大括號結尾（結尾可以有空白）。
+# 型別標註與等號怎麼寫都可以，例如「_ROUTES: dict[str, _RouteHandler] = {」
+ROUTE_TABLE_START_PATTERN = re.compile(r"^_ROUTES\b.*\{\s*$")
+
+# 路由對照表裡一個項目的那一行（和 route_tables_test.go 的 routeTableEntryPattern 同一個規則）：
+# 前面可以有縮排，路由鍵放在雙引號裡（不含雙引號與反斜線），處理函式是單純的識別字，後面一定要有逗號，
+# 行尾可以再接 # 開頭的註解。括號捕捉到的是路由鍵
+ROUTE_TABLE_ENTRY_PATTERN = re.compile(r'^\s*"([^"\\]+)"\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*(#.*)?$')
 
 # 路由鍵裡大括號包起來的路徑參數名，括號捕捉到的是名稱；
 # API Gateway 的貪婪參數 {proxy+} 在事件的 pathParameters 裡的名稱是 proxy，所以結尾的加號不算名稱
@@ -101,9 +120,22 @@ SYNC_HINT = "模板的寫法改了，要同步這個測試。"
 # 路由對照表與模板對不上時，附在失敗訊息最後的上線順序提醒
 ORDER_HINT = "新增路由要先合併後端、再合併平台；移除路由要先合併平台、再合併後端。"
 
+# 服務收到對不上路由表的 routeKey 時，印出的那一行 JSON 紀錄的 event 欄位值
+UNKNOWN_ROUTE_EVENT = "http_route_unknown"
+
+# 平台合約測試的檔案：它也逐行讀兩支路由檔的 _ROUTES，解析的規則要和這個測試一致
+ROUTE_TABLES_CONTRACT_TEST = "infra/contract/platform/route_tables_test.go"
+
+# 對照表的原始碼讀不出來或對不上時，失敗訊息最後固定附上的提醒（接在 ROUTE_TABLES_CONTRACT_TEST 的檔名之後）
+LAYOUT_HINT = " 逐行讀這個區塊，寫法改了要兩邊一起同步，否則 Platform CI 與 Infra CI 會在之後的 PR 失敗。"
+
 
 class TemplateParseError(Exception):
     """模板的寫法讀不出來，或出現這個測試還不認得的內容；訊息說明哪個資源、哪一種寫法"""
+
+
+class RouteTableLayoutError(Exception):
+    """路由對照表的原始碼，寫法不符合平台合約測試逐行讀的規則；訊息說明檔案、行號與哪一種寫法"""
 
 
 @dataclass(frozen=True)
@@ -130,12 +162,26 @@ class ServiceRouteTable:
     entry: Entry
     # 這個服務的路由對照表（routes 模組的 _ROUTES），鍵是 routeKey
     route_table: Mapping[str, Any]
+    # 這個服務的路由對照表所在的原始碼檔案（routes 模組的 __file__）：平台合約測試逐行讀的就是這個檔案
+    source_file: Path
 
 
-# 以 routeKey 分派請求的兩個服務，以及各自的公開入口與路由對照表
+# 以 routeKey 分派請求的兩個服務，以及各自的公開入口、路由對照表與原始碼檔案
 SERVICE_ROUTE_TABLES = (
-    ServiceRouteTable("任務服務", JOB_SERVICE_EXPORT, Entry.JOB_SERVICE, job_routes._ROUTES),
-    ServiceRouteTable("打包服務", PACKAGER_EXPORT, Entry.PACKAGER, package_routes._ROUTES),
+    ServiceRouteTable(
+        name="任務服務",
+        export_name=JOB_SERVICE_EXPORT,
+        entry=Entry.JOB_SERVICE,
+        route_table=job_routes._ROUTES,
+        source_file=Path(job_routes.__file__),
+    ),
+    ServiceRouteTable(
+        name="打包服務",
+        export_name=PACKAGER_EXPORT,
+        entry=Entry.PACKAGER,
+        route_table=package_routes._ROUTES,
+        source_file=Path(package_routes.__file__),
+    ),
 )
 
 
@@ -306,6 +352,18 @@ def _entry_value(entries: Iterable[_Entry], key: str) -> str | None:
     return None if entry is None else entry.value
 
 
+def _resource_type(fields: Iterable[_Entry]) -> str:
+    """讀出資源的 Type，去掉外層成對的單引號或雙引號
+
+    Args:
+        fields: 資源的直接子項目（Type、Properties 等）
+
+    Returns:
+        資源的類型，例如 AWS::ApiGatewayV2::Route；資源沒有 Type 時是空字串
+    """
+    return _unquote(_entry_value(fields, "Type") or "")
+
+
 def _properties_of(fields: Iterable[_Entry]) -> list[_Entry]:
     """讀出資源的 Properties 區塊底下的直接子項目
 
@@ -366,7 +424,7 @@ def _read_imported_export(integration_fields: Iterable[_Entry]) -> str | None:
     if imported is None:
         return None
     match = IMPORT_VALUE_PATTERN.fullmatch(imported)
-    return None if match is None else match.group(1)
+    return None if match is None else match.group("name")
 
 
 def _parse_route(name: str, fields: list[_Entry], resources: Mapping[str, list[_Entry]]) -> TemplateRoute:
@@ -406,12 +464,19 @@ def _parse_route(name: str, fields: list[_Entry], resources: Mapping[str, list[_
             '要寫成 !Sub "integrations/${<整合的邏輯名稱>}"。',
         )
 
-    integration_name = target_match.group(1)
+    integration_name = target_match.group("name")
     integration_fields = resources.get(integration_name)
-    if integration_fields is None or _entry_value(integration_fields, "Type") != INTEGRATION_RESOURCE_TYPE:
+    if integration_fields is None:
         raise _parse_error(
             f"路由 {name} 的 Target 指向整合 {integration_name}，",
-            "但模板的 Resources 裡沒有這個整合。",
+            "但模板的 Resources 裡沒有這個資源。",
+        )
+    integration_type = _resource_type(integration_fields)
+    if integration_type != INTEGRATION_RESOURCE_TYPE:
+        shown_type = integration_type or "（沒有 Type）"
+        raise _parse_error(
+            f"路由 {name} 的 Target 指向資源 {integration_name}，",
+            f"但它的 Type 是「{shown_type}」，不是 {INTEGRATION_RESOURCE_TYPE}。",
         )
     if _find_entry(integration_fields, "Condition") is not None:
         raise _parse_error(
@@ -443,6 +508,8 @@ def parse_template_routes(template_text: str) -> list[TemplateRoute]:
     - 路由的 Properties 底下有直接寫出文字的 RouteKey，以及 !Sub "integrations/${<整合名稱>}" 的 Target
     - 整合的 Properties 底下，IntegrationUri 的下一層是 Fn::ImportValue: !Sub "${Environment}-<匯出名稱>"
     - 路由與它的整合都沒有 Condition
+    - Type、RouteKey，以及兩個 !Sub 的字串，都接受雙引號或單引號（和 Go 端用 YAML 解析器的結果一致），
+      其他不認得的寫法（例如沒有引號的 !Sub 字串，或前後引號不同種）一律拋出例外
 
     Args:
         template_text: API Gateway 模板的完整文字
@@ -457,7 +524,7 @@ def parse_template_routes(template_text: str) -> list[TemplateRoute]:
     return [
         _parse_route(name, fields, resources)
         for name, fields in resources.items()
-        if _entry_value(fields, "Type") == ROUTE_RESOURCE_TYPE
+        if _resource_type(fields) == ROUTE_RESOURCE_TYPE
     ]
 
 
@@ -576,6 +643,107 @@ def describe_path_parameter_mismatch(
         f"路由 {route_key} 的鍵裡寫的路徑參數名是 {expected_text}，",
         f"但處理函式從 pathParameters 讀取的名稱是 {read_text}。",
         "兩者必須完全一致；處理函式改讀別的名稱，API Gateway 送來的路徑參數就會被當成缺少。",
+    ]
+    return "".join(parts)
+
+
+def describe_service_without_template_route(service_name: str, export_name: str) -> str:
+    """寫出「模板裡沒有任何路由匯入某個服務的函式」的失敗訊息，並提醒要一併更新服務清單
+
+    Args:
+        service_name: 服務名稱，例如「任務服務」
+        export_name: 服務的函式匯出名稱，例如 JobServiceFunctionArn
+
+    Returns:
+        正體中文的失敗訊息
+    """
+    parts = [
+        f"模板裡沒有任何路由匯入{service_name}的函式（{export_name}），比對會變成空轉。",
+        "若這個服務的路由真的全部從模板移除了，要一併更新 SERVICE_ROUTE_TABLES。",
+    ]
+    return "".join(parts)
+
+
+def _layout_error(*parts: str) -> RouteTableLayoutError:
+    """把說明接成一則例外，最後固定附上「平台合約測試也逐行讀這個區塊，寫法要兩邊一起同步」的提醒
+
+    Args:
+        *parts: 說明的各段文字，依序接在一起
+
+    Returns:
+        RouteTableLayoutError，呼叫端用 raise 拋出
+    """
+    return RouteTableLayoutError("".join(parts) + ROUTE_TABLES_CONTRACT_TEST + LAYOUT_HINT)
+
+
+def read_route_table_keys(source: str, path: str) -> list[str]:
+    """逐行讀路由檔的原始碼，取出 _ROUTES 對照表的全部路由鍵，依出現的順序回傳
+
+    規則和平台合約測試（infra/contract/platform/route_tables_test.go 的 readRouteTableKeys）完全相同：
+    從第一行符合 ROUTE_TABLE_START_PATTERN 的行往下讀，到第 0 欄的單獨一行右大括號為止（右大括號之後只能有空白）。
+    區塊裡每一行只能是空白行、# 開頭的註解（可以有縮排），或「"<路由鍵>": <處理函式名稱>,」（行尾可以接 # 註解）。
+    右大括號有縮排、項目拆成多行、拿常數當鍵、值不是單純的名稱（例如 functools.partial(...)），都讀不出來。
+
+    Args:
+        source: 路由檔的完整原始碼
+        path: 路由檔的名稱，只用在失敗訊息
+
+    Returns:
+        對照表的路由鍵，順序與原始碼相同
+
+    Raises:
+        RouteTableLayoutError: 找不到對照表、沒有以單獨一行右大括號結束、區塊裡沒有任何路由鍵，或有一行不是上面三種
+    """
+    lines = source.split("\n")
+    start = next((index for index, line in enumerate(lines) if ROUTE_TABLE_START_PATTERN.match(line)), None)
+    if start is None:
+        raise _layout_error(
+            f"{path} 找不到 _ROUTES 對照表：",
+            "要有一行開頭是 _ROUTES（第 0 欄）、結尾是左大括號的程式。",
+        )
+
+    keys: list[str] = []
+    for index in range(start + 1, len(lines)):
+        line = lines[index]
+        stripped = line.strip()
+        if line.rstrip(" \t\r") == "}":
+            if not keys:
+                raise _layout_error(
+                    f"{path} 第 {start + 1} 行開始的 _ROUTES 對照表裡，",
+                    "沒有讀到任何路由鍵。",
+                )
+            return keys
+        if stripped == "" or stripped.startswith("#"):
+            continue
+        match = ROUTE_TABLE_ENTRY_PATTERN.match(line)
+        if match is None:
+            raise _layout_error(
+                f"{path} 第 {index + 1} 行讀不出對照表的鍵（{stripped!r}），",
+                '這一行只能是空白行、# 開頭的註解，或「"路由鍵": 處理函式名稱,」（行尾可以接 # 註解）。',
+            )
+        keys.append(match.group(1))
+    raise _layout_error(
+        f"{path} 第 {start + 1} 行開始的 _ROUTES 對照表，",
+        "沒有以單獨一行右大括號結束。",
+    )
+
+
+def describe_route_table_keys_mismatch(path: str, source_keys: list[str], runtime_keys: list[str]) -> str:
+    """寫出「原始碼逐行讀出的鍵」和「執行時的對照表鍵」不同的失敗訊息
+
+    Args:
+        path: 路由檔的名稱
+        source_keys: 逐行讀原始碼取出的路由鍵，依出現的順序
+        runtime_keys: 執行時 _ROUTES 的鍵，依插入的順序
+
+    Returns:
+        正體中文的失敗訊息，附上平台合約測試也逐行讀這個區塊的提醒
+    """
+    parts = [
+        f"{path} 逐行讀出的鍵是 {source_keys}，",
+        f"和執行時的對照表鍵 {runtime_keys} 不同（鍵與順序都要一樣）。",
+        ROUTE_TABLES_CONTRACT_TEST,
+        LAYOUT_HINT,
     ]
     return "".join(parts)
 
@@ -786,6 +954,138 @@ Resources:
       Target: !Sub "integrations/${ConditionalIntegration}"
 """
 
+# 路由的 Target 指向的資源存在，但它是呼叫權限，不是整合（Type 也加了雙引號，訊息要寫出去掉引號之後的類型）
+TARGET_NOT_INTEGRATION_TEMPLATE = """\
+Resources:
+  NotAnIntegration:
+    Type: "AWS::Lambda::Permission"
+    Properties:
+      FunctionName:
+        Fn::ImportValue: !Sub "${Environment}-JobServiceFunctionArn"
+
+  BrokenRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      RouteKey: GET /api/jobs/{job_id}
+      Target: !Sub "integrations/${NotAnIntegration}"
+"""
+
+# 路由與整合的 Type 分別加了單引號與雙引號：兩種引號都要能解析
+QUOTED_TYPE_TEMPLATE = """\
+Resources:
+  QuotedIntegration:
+    Type: "AWS::ApiGatewayV2::Integration"
+    Properties:
+      IntegrationUri:
+        Fn::ImportValue: !Sub "${Environment}-JobServiceFunctionArn"
+
+  QuotedRoute:
+    Type: 'AWS::ApiGatewayV2::Route'
+    Properties:
+      RouteKey: GET /api/jobs/{job_id}
+      Target: !Sub "integrations/${QuotedIntegration}"
+"""
+
+# RouteKey、Target 的 !Sub 字串與匯入名稱的 !Sub 字串都用單引號：和雙引號一樣要能解析
+SINGLE_QUOTED_TEMPLATE = """\
+Resources:
+  SingleQuoteIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      IntegrationUri:
+        Fn::ImportValue: !Sub '${Environment}-PackagerFunctionArn'
+
+  SingleQuoteRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      RouteKey: 'POST /api/packages'
+      Target: !Sub 'integrations/${SingleQuoteIntegration}'
+"""
+
+# Target 的 !Sub 字串前後的引號不同種（雙引號開頭、單引號結尾）：不認得，要失敗
+MIXED_QUOTES_TEMPLATE = """\
+Resources:
+  BrokenIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      IntegrationUri:
+        Fn::ImportValue: !Sub "${Environment}-JobServiceFunctionArn"
+
+  BrokenRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      RouteKey: GET /api/jobs/{job_id}
+      Target: !Sub "integrations/${BrokenIntegration}'
+"""
+
+# 路由對照表原始碼的有效寫法：型別標註、空白行、有縮排的註解、行尾註解都接受；
+# 前面還有一個名稱相近的 _ROUTES_OTHER 區塊，不能被當成對照表
+ROUTE_TABLE_VALID_SOURCE = """\
+_ROUTES_OTHER = {
+    "GET /api/other": _handle_other,
+}
+
+# 對照表上方的註解
+_ROUTES: dict[str, _RouteHandler] = {
+    # 有縮排的註解行
+    "GET /api/jobs/{job_id}": _handle_job_status,  # 行尾註解
+
+    "POST /api/packages": _handle_package_create,
+}
+
+def other():
+    pass
+"""
+
+# 只有名稱相近的 _ROUTES_OTHER，沒有 _ROUTES
+ROUTE_TABLE_MISSING_SOURCE = """\
+_ROUTES_OTHER = {
+    "GET /api/other": _handle_other,
+}
+"""
+
+# 對照表的項目拆成多行：第 2 行只有「鍵: partial(」，讀不出完整的項目
+ROUTE_TABLE_MULTILINE_ENTRY_SOURCE = """\
+_ROUTES = {
+    "GET /api/jobs/{job_id}": partial(
+        _handle_job_status,
+    ),
+}
+"""
+
+# 對照表的值不是單純的名稱，而是帶點的名稱與呼叫
+ROUTE_TABLE_CALL_VALUE_SOURCE = """\
+_ROUTES = {
+    "GET /api/jobs/{job_id}": functools.partial(_handle_job_status, name="job_id"),
+}
+"""
+
+# 對照表拿常數當鍵，不是雙引號包起來的路由鍵
+ROUTE_TABLE_CONSTANT_KEY_SOURCE = """\
+_ROUTES = {
+    JOB_ROUTE_KEY: _handle_job_status,
+}
+"""
+
+# 對照表結尾的右大括號有縮排：只認第 0 欄的單獨一行右大括號
+ROUTE_TABLE_INDENTED_CLOSING_SOURCE = """\
+_ROUTES = {
+    "GET /api/jobs/{job_id}": _handle_job_status,
+    }
+"""
+
+# 對照表沒有以單獨一行右大括號結束
+ROUTE_TABLE_UNCLOSED_SOURCE = """\
+_ROUTES = {
+    "GET /api/jobs/{job_id}": _handle_job_status,
+"""
+
+# 對照表是空的：區塊裡沒有任何路由鍵
+ROUTE_TABLE_EMPTY_SOURCE = """\
+_ROUTES = {
+}
+"""
+
 
 class ParseTemplateRoutesTests(unittest.TestCase):
     """parse_template_routes 的固定字串案例：成功時結果正確，每一種讀不出來的寫法都拋出說明原因的例外"""
@@ -831,6 +1131,37 @@ class ParseTemplateRoutesTests(unittest.TestCase):
     def test_reject_target_that_points_at_a_missing_integration(self):
         """(b) Target 指向的整合不在模板裡時失敗，訊息寫出路由與找不到的整合名稱"""
         self.assert_parse_error(TARGET_MISSING_INTEGRATION_TEMPLATE, "BrokenRoute", "MissingIntegration")
+
+    def test_reject_target_that_points_at_a_resource_that_is_not_an_integration(self):
+        """(b) Target 指向存在、但不是整合的資源（例如呼叫權限）時失敗，訊息寫出路由、資源與去掉引號後的類型"""
+        self.assert_parse_error(
+            TARGET_NOT_INTEGRATION_TEMPLATE,
+            "BrokenRoute",
+            "NotAnIntegration",
+            "「AWS::Lambda::Permission」",
+        )
+
+    def test_reject_target_with_mismatched_quotes(self):
+        """(b) Target 的 !Sub 字串前後的引號不同種時失敗：只認得前後同一種的單引號或雙引號"""
+        self.assert_parse_error(MIXED_QUOTES_TEMPLATE, "BrokenRoute", "Target")
+
+    def test_read_route_and_integration_whose_type_is_quoted(self):
+        """路由的 Type 用單引號、整合的 Type 用雙引號時，兩者都照常解析，不會被悄悄略過"""
+        routes = parse_template_routes(QUOTED_TYPE_TEMPLATE)
+
+        self.assertEqual(
+            routes,
+            [TemplateRoute("QuotedRoute", "GET /api/jobs/{job_id}", "JobServiceFunctionArn")],
+        )
+
+    def test_read_route_key_target_and_import_written_with_single_quotes(self):
+        """RouteKey、Target 的 !Sub 字串與匯入名稱的 !Sub 字串都用單引號時，照常解析，結果與雙引號相同"""
+        routes = parse_template_routes(SINGLE_QUOTED_TEMPLATE)
+
+        self.assertEqual(
+            routes,
+            [TemplateRoute("SingleQuoteRoute", "POST /api/packages", "PackagerFunctionArn")],
+        )
 
     def test_reject_integration_without_recognizable_import(self):
         """(c) 整合的 IntegrationUri 不是 Fn::ImportValue 時失敗，訊息寫出路由與整合的邏輯名稱"""
@@ -912,6 +1243,19 @@ class TemplateAndRouteTableTests(unittest.TestCase):
             with self.subTest(service=service.name):
                 self.assertTrue(service.route_table, f"{service.name}的路由對照表是空的，比對會變成空轉")
 
+    def test_every_service_has_a_route_in_the_template(self):
+        """不是空轉的檢查：要比對的每個服務，在真實模板裡都至少有一條路由匯入它的函式
+
+        這樣某個服務的路由全部掉出模板的解析結果（例如寫法改了被略過）時，比對不會悄悄變成空轉。
+        """
+        routes = load_template_routes()
+
+        for service in SERVICE_ROUTE_TABLES:
+            with self.subTest(service=service.name):
+                imported = [route for route in routes if route.export_name == service.export_name]
+                message = describe_service_without_template_route(service.name, service.export_name)
+                self.assertTrue(imported, message)
+
     # spectra-scenario: infrastructure-environments / Accept matching templates and route tables
     # spectra-scenario: infrastructure-environments / Accept matching templates and route tables / Route tables compared per service
     # spectra-scenario: infrastructure-environments / Reject removing a route table key that the template still uses
@@ -967,18 +1311,22 @@ class PathParameterHelperTests(unittest.TestCase):
 class PathParameterNameTests(unittest.TestCase):
     """處理函式讀取的路徑參數名：經服務的公開入口送入 HTTP 事件，從事件的 pathParameters 觀察處理函式讀了哪些名稱"""
 
-    def send_route_event(self, service: ServiceRouteTable, route_key: str) -> tuple[Any, RecordingPathParameters]:
+    def send_route_event(
+        self,
+        service: ServiceRouteTable,
+        route_key: str,
+    ) -> tuple[Any, RecordingPathParameters, str]:
         """送一個該路由鍵的 HTTP 事件進服務的公開入口
 
         事件的 routeKey 是這個路由鍵，請求內容是 None；pathParameters 是記錄用的 dict，鍵與值都是路由鍵大括號裡的名稱。
-        後端接上記憶體替身（S3 與 Lambda），不連真的 AWS。
+        後端接上記憶體替身（S3 與 Lambda），不連真的 AWS。只有交給入口的這一次呼叫，標準輸出會被擷取下來。
 
         Args:
             service: 要送進哪個服務的公開入口
             route_key: 路由鍵，例如 GET /api/jobs/{job_id}
 
         Returns:
-            (入口的回應, 記錄用的路徑參數)
+            (入口的回應, 記錄用的路徑參數, 這一次呼叫印到標準輸出的文字)
         """
         method, path = route_key.split(" ", 1)
         parameters = RecordingPathParameters(path_parameter_names(route_key))
@@ -986,30 +1334,122 @@ class PathParameterNameTests(unittest.TestCase):
         # 事件裡放的是記錄用的物件本身，不是複本，處理函式讀取時才記得到
         event["pathParameters"] = parameters
         backend = install_backend_fakes(self)
-        response = backend.handle_event_at(service.entry, event)
-        return response, parameters
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            response = backend.handle_event_at(service.entry, event)
+        return response, parameters, output.getvalue()
 
     # spectra-scenario: infrastructure-environments / Reject a handler that reads a different path parameter name
     def test_handler_reads_exactly_the_path_parameter_names_in_its_route_key(self):
         """對照表的每一個鍵（包含模板還沒用到的）各送一個事件：處理函式讀取的名稱剛好等於路由鍵大括號裡的名稱
 
         鍵沒有大括號時，處理函式不能讀任何路徑參數。回應要是有 statusCode 的 dict，而且不是未知路由的 404，
-        才能確定事件真的進到那個鍵的處理函式，而不是被當成對不上的路由。
+        才能確定事件真的進到那個鍵的處理函式，而不是被當成對不上的路由。判斷「不是未知路由」用兩個依據：
+        回應內容沒有「未知的路徑」的文字，而且這次呼叫沒有印出 http_route_unknown 紀錄（不依賴訊息文字）。
         """
         for service in SERVICE_ROUTE_TABLES:
             for route_key in list(service.route_table):
                 with self.subTest(route_key=route_key):
-                    response, parameters = self.send_route_event(service, route_key)
+                    response, parameters, output = self.send_route_event(service, route_key)
                     expected_names = set(path_parameter_names(route_key))
 
                     self.assertIsInstance(response, dict)
                     self.assertIn("statusCode", response)
                     self.assertNotIn("未知的路徑", str(response_body(response)))
                     self.assertEqual(
+                        event_json_lines(output, UNKNOWN_ROUTE_EVENT),
+                        [],
+                        f"路由鍵 {route_key} 的事件被當成未知路由，模板與對照表的路由名稱對不上",
+                    )
+                    self.assertEqual(
                         parameters.read_keys,
                         expected_names,
                         describe_path_parameter_mismatch(route_key, expected_names, parameters.read_keys),
                     )
+
+
+class RouteTableSourceLayoutTests(unittest.TestCase):
+    """_ROUTES 原始碼的寫法：用平台合約測試逐行讀的規則檢查，兩邊的解析器接受的寫法要一致
+
+    平台合約測試（infra/contract/platform/route_tables_test.go）讀這兩支路由檔的文字，不執行 Python。
+    後端的 PR 若把 _ROUTES 改成它讀不出來的寫法（例如項目拆成多行、值改成 functools.partial），
+    Backend CI 本身會通過，要等合併之後下一個 Platform CI 或 Infra CI 才失敗。所以這裡用同一套規則檢查，在後端的 PR 就擋下。
+    """
+
+    def assert_layout_error(self, source: str, *keywords: str) -> None:
+        """確認逐行讀取會拋出 RouteTableLayoutError，訊息含有每個關鍵字，並提醒兩邊要一起同步
+
+        Args:
+            source: 要讀取的路由檔原始碼
+            *keywords: 訊息裡必須出現的關鍵字，例如行號
+        """
+        with self.assertRaises(RouteTableLayoutError) as context:
+            read_route_table_keys(source, "測試用路由檔")
+        message = str(context.exception)
+        for keyword in (*keywords, "測試用路由檔", "要兩邊一起同步", ROUTE_TABLES_CONTRACT_TEST):
+            self.assertIn(keyword, message)
+
+    def test_read_keys_in_order_and_accept_comments_blank_lines_and_type_annotation(self):
+        """有型別標註的開頭、空白行、有縮排的註解與行尾註解都接受，鍵依出現的順序回傳，名稱相近的 _ROUTES_OTHER 不算"""
+        keys = read_route_table_keys(ROUTE_TABLE_VALID_SOURCE, "測試用路由檔")
+
+        self.assertEqual(keys, ["GET /api/jobs/{job_id}", "POST /api/packages"])
+
+    def test_reject_source_without_route_table(self):
+        """沒有 _ROUTES（只有名稱相近的 _ROUTES_OTHER）時失敗"""
+        self.assert_layout_error(ROUTE_TABLE_MISSING_SOURCE, "找不到 _ROUTES")
+
+    def test_reject_entry_split_over_several_lines(self):
+        """項目拆成多行時失敗（例如 ruff 把過長的項目拆行），訊息寫出讀不出來的行號"""
+        self.assert_layout_error(ROUTE_TABLE_MULTILINE_ENTRY_SOURCE, "第 2 行")
+
+    def test_reject_value_that_is_not_a_plain_name(self):
+        """值不是單純的名稱（例如 functools.partial(...)）時失敗，訊息寫出讀不出來的行號"""
+        self.assert_layout_error(ROUTE_TABLE_CALL_VALUE_SOURCE, "第 2 行")
+
+    def test_reject_constant_as_key(self):
+        """拿常數當鍵，不是雙引號包起來的路由鍵時失敗，訊息寫出讀不出來的行號"""
+        self.assert_layout_error(ROUTE_TABLE_CONSTANT_KEY_SOURCE, "第 2 行")
+
+    def test_reject_indented_closing_brace(self):
+        """結尾的右大括號有縮排時失敗：只認第 0 欄的單獨一行右大括號"""
+        self.assert_layout_error(ROUTE_TABLE_INDENTED_CLOSING_SOURCE, "第 3 行")
+
+    def test_reject_route_table_that_is_not_closed(self):
+        """沒有以單獨一行右大括號結束時失敗"""
+        self.assert_layout_error(ROUTE_TABLE_UNCLOSED_SOURCE, "沒有以單獨一行右大括號結束")
+
+    def test_reject_empty_route_table(self):
+        """區塊裡沒有任何路由鍵時失敗"""
+        self.assert_layout_error(ROUTE_TABLE_EMPTY_SOURCE, "沒有讀到任何路由鍵")
+
+    def test_mismatch_message_lists_both_key_lists_and_the_sync_reminder(self):
+        """原始碼讀出的鍵與執行時的對照表鍵不同時，失敗訊息列出兩邊的鍵，並提醒平台合約測試也逐行讀這個區塊"""
+        message = describe_route_table_keys_mismatch("測試用路由檔", ["GET /a"], ["GET /b"])
+
+        self.assertIn("測試用路由檔", message)
+        self.assertIn("GET /a", message)
+        self.assertIn("GET /b", message)
+        self.assertIn(ROUTE_TABLES_CONTRACT_TEST, message)
+        self.assertIn("要兩邊一起同步", message)
+
+    def test_route_table_source_can_be_read_line_by_line_and_matches_runtime_keys(self):
+        """兩支真實的路由檔都能用平台合約測試的規則逐行讀出 _ROUTES，讀到的鍵和執行時的對照表鍵依序相同
+
+        鍵相同才能確認逐行讀到的就是執行時的對照表（不是檔案裡另一段長得像的內容）。
+        """
+        for service in SERVICE_ROUTE_TABLES:
+            with self.subTest(service=service.name):
+                path = str(service.source_file)
+                source = service.source_file.read_text(encoding="utf-8")
+                source_keys = read_route_table_keys(source, path)
+                runtime_keys = list(service.route_table)
+
+                self.assertEqual(
+                    source_keys,
+                    runtime_keys,
+                    describe_route_table_keys_mismatch(path, source_keys, runtime_keys),
+                )
 
 
 if __name__ == "__main__":
