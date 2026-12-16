@@ -386,7 +386,7 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 - **Go 改經任務服務，分兩個 PR 上線**（細節、預覽變更清單的指令與回復順序見 [`infra/README.md`](../../infra/README.md) 的「Go 改經任務服務的部署順序（兩個 PR）」）：
   1. **第一個 PR（Go 1.0.7）**：程式改經任務服務；模板給 Go 角色呼叫任務服務的權限（Sid `InvokeJobService`，只涵蓋匯入的任務服務函式 ARN）並加上環境變數 `JOB_SERVICE_FUNCTION_NAME`，**暫時保留** `jobs/*` 的 S3 權限與 `S3_BUCKET_NAME`。要在後端 `backend-v2.3.2`（含任務服務的六個寫入操作）正式部署之後才合併。
   2. **第二個 PR（Go 1.0.8）**：第一個 PR 正式部署並確認、至少過了 6 分鐘（Go 函式逾時 360 秒）後才合併，移除兩個 S3 權限與 `S3_BUCKET_NAME`。原因是同一次 stack 更新裡，函式的程式與角色的權限不保證同時生效，部署當下還在執行的舊 worker 會直接寫 `jobs/`；排隊中的背景事件由新程式處理，所以不必等 6 小時。
-  3. **回復的限制**：Go 1.0.7 起，後端（Python）不能回復到 `backend-v2.3.2` 之前、沒有寫入操作的版本：任務服務會把 Go 呼叫的操作當成無法辨識的請求，所有 AI 提交都回 503；非同步送出的 `complete` 與 `fail` 也被當成無法辨識的請求，舊版又不印 `job_result_ignored` 與 `job_result_failed`，付費解析的結果會被默默丟掉，任務在期限後變成逾時失敗，Go 的 `job_service_call` 只會記 `queued`。Go 自己回復時順序也不能反：先 revert 第二個 PR，再 revert 第一個 PR。
+  3. **回復的限制**：Go 1.0.7 起，後端（Python）不能回復到 `backend-v2.3.2`（change 01 完成的版本）之前：`backend-v2.3.0` 以前沒有寫入操作，任務服務會把 Go 呼叫的操作當成無法辨識的請求，所有 AI 提交都回 503；非同步送出的 `complete` 與 `fail` 也被當成無法辨識的請求，這些版本又不印 `job_result_ignored` 與 `job_result_failed`，付費解析的結果會被默默丟掉，任務在期限後變成逾時失敗，Go 的 `job_service_call` 只會記 `queued`。`backend-v2.3.1` 已有寫入操作，但不印 `job_result_failed`，`job_result_ignored` 在 `not_processing` 時也不帶 `status`，被丟掉的付費結果查不出來，所以也不用它。Go 自己回復時順序也不能反：先 revert 第二個 PR，再 revert 第一個 PR。
 
 ### AI 費用的緊急關閉
 

@@ -95,7 +95,7 @@ type ModelCallRecord struct {
 	Tokens ModelTokens
 }
 
-// ParseDiagnostics 是 Parse 交給 worker 的診斷資料，只進紀錄，不寫入 S3 的任務結果。
+// ParseDiagnostics 是 Parse 交給 worker 的診斷資料，只進紀錄，不放進寫回任務服務的任務結果。
 type ParseDiagnostics struct {
 	// Calls 依呼叫順序保存每次模型呼叫的紀錄；每篇文章最多一筆，沒有呼叫模型時是空的。
 	Calls []ModelCallRecord

@@ -65,7 +65,7 @@ type JobResult struct {
 	ElapsedTime float64 `json:"elapsed_time"`
 }
 
-// Job 是 Go 與 Python 共用的 S3 任務文件。
+// Job 是 Go 與 Python 共用的任務文件，Go 從任務服務的回應取得，形狀由 contracts/job 固定。
 type Job struct {
 	// JobID 是任務 ID，直接使用提交時的 Idempotency-Key (小寫 UUID)。
 	JobID string `json:"job_id"`

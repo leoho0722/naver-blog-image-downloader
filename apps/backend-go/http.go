@@ -372,7 +372,7 @@ func invokedFunctionARN(ctx context.Context) string {
 }
 
 // normalizeUUID 驗證 UUID (標準寫法、版本 1 到 8、RFC 變體) 並轉成小寫，
-// 讓 job_id 的寫法固定，可以直接當 S3 路徑的一部分。
+// 讓 job_id 的寫法固定，任務服務要求小寫 UUID，Python 也以它組出任務的存放位置。
 func normalizeUUID(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if !canonicalUUIDPattern.MatchString(value) {

@@ -75,11 +75,11 @@ func (e *DispatchFailure) Unwrap() error {
 }
 
 // WorkerEvent 是提交入口派送給背景 worker 的事件。
-// 事件裡不放文章網址，worker 一律回 S3 讀取任務資料，避免事件內容與任務不一致。
+// 事件裡不放文章網址，worker 一律向任務服務認領任務並取得任務資料，避免事件內容與任務不一致。
 type WorkerEvent struct {
 	// WorkerType 標明事件種類，固定是 workerTypeAgentPhoto ("agent_photo")；Lambda 靠 _worker_type 欄位認出這是背景事件。
 	WorkerType string `json:"_worker_type"`
-	// JobID 指出要處理哪個任務，是小寫 UUID；worker 依它回 S3 讀取任務資料。
+	// JobID 指出要處理哪個任務，是小寫 UUID；worker 以它向任務服務認領任務。
 	JobID string `json:"job_id"`
 }
 
