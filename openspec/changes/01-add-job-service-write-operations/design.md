@@ -94,7 +94,7 @@
 | `already_claimed` | 任務已被其他 worker 認領 | `claim` | 無 |
 | `claim_mismatch` | 任務不是由這個認領代號認領 | `complete`、`fail` | 無 |
 | `expired` | 任務已逾期 | `claim`、`complete`、`fail` | 無 |
-| `not_found` | 任務不存在（沿用） | 六個寫入操作都會 | 無 |
+| `not_found` | 任務不存在（沿用） | `create` 以外的五個寫入操作（`create` 遇到不存在的任務會建立） | 無 |
 | `malformed` | 任務資料格式錯誤（沿用） | 六個寫入操作都會 | 無 |
 | `unavailable` | 任務狀態更新發生競爭，請稍後重試。（沿用） | `create`、`confirm_dispatch`、`reject_dispatch`、`claim` | 無 |
 
