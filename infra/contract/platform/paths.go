@@ -15,3 +15,14 @@ const (
 	// 與它匯入的名稱 (確認 photo-storage 有匯出它匯入的儲存桶名稱)。
 	AIParserTemplate = "infra/ai-parser.yaml"
 )
+
+// 以下是 Python 後端的路由檔，同樣以 repo 根目錄起算的路徑，測試用 contract.RepoPath 組出實際的檔案位置；
+// 它們不屬於平台發版線，這個套件只讀檔案裡的 _ROUTES 路由對照表原始碼，不執行 Python。
+const (
+	// JobServiceRoutesFile 是任務服務的路由檔，裡面的 _ROUTES 是任務服務的路由對照表 (API Gateway 事件的 routeKey 對應到處理函式)；
+	// route_tables_test.go 讀它，確認模板裡接到任務服務函式的每條路由，路由鍵都在這張對照表裡。
+	JobServiceRoutesFile = "apps/backend/src/routes/jobs.py"
+	// PackagerRoutesFile 是打包服務的路由檔，裡面的 _ROUTES 是打包服務的路由對照表 (API Gateway 事件的 routeKey 對應到處理函式)；
+	// route_tables_test.go 讀它，確認模板裡接到打包服務函式的每條路由，路由鍵都在這張對照表裡。
+	PackagerRoutesFile = "apps/backend/src/routes/packages.py"
+)
