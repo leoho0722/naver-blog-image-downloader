@@ -2,10 +2,10 @@
 
 這個目錄是 AI 照片解析服務，測試與正式兩個環境都有部署（見[部署與發版](#部署與發版)），以一個 Go Lambda 同時扮演兩個角色：
 
-- **提交入口**：處理 HTTP API v2 的 `POST /api/photos/agent`，驗證請求、建立解析任務，再把任務派送給背景 worker。
-- **背景 worker**：收到派送事件後認領任務、讀取 Naver 文章並收集候選照片，請 Claude 挑出哪些是正文照片，由 Go 驗證選中的照片，最後把結果寫回 S3。
+- **提交入口**：處理 HTTP API v2 的 `POST /api/photos/agent`，驗證請求、經任務服務建立解析任務，再把任務派送給背景 worker。
+- **背景 worker**：收到派送事件後經任務服務認領任務、讀取 Naver 文章並收集候選照片，請 Claude 挑出哪些是正文照片，由 Go 驗證選中的照片，最後經任務服務把結果寫回任務。
 
-任務文件存放在 S3 的 `jobs/{job_id}/{job_id}_results.json`，格式與 Python 後端共用，`job_id` 直接使用經驗證的 `Idempotency-Key`（UUID）。Web 前端建立任務後，會透過 Python 後端的狀態查詢讀取同一份文件。
+任務文件存放在 S3 的 `jobs/{job_id}/{job_id}_results.json`，格式與 Python 後端共用，`job_id` 直接使用經驗證的 `Idempotency-Key`（UUID）。**Go 從 1.0.7 起不直接讀寫 S3**：任務的建立、認領與寫回都經 Python 的任務服務函式（見[任務服務客戶端](#任務服務客戶端)），任務規則（受理、期限、條件寫入、競爭時重讀）也只在任務服務裡有一份。Web 前端建立任務後，會透過 Python 後端的狀態查詢讀取同一份文件。
 
 ## 程式的分層
 
@@ -13,37 +13,117 @@
 
 | 層次 | 檔案 | 說明 |
 | --- | --- | --- |
-| 入口 | `main.go` | Lambda 入口：依事件種類交給提交入口或背景 worker，並讀取環境變數組出正式的處理器 |
+| 入口 | `main.go` | Lambda 入口：依事件種類交給提交入口或背景 worker，並讀取環境變數（含 `JOB_SERVICE_FUNCTION_NAME`）組出正式的處理器 |
 | 入口 | `http.go` | 提交入口的 HTTP 部分：解析與檢查請求、正規化文章網址、組出回應與白話的錯誤說明 |
-| 任務 | `submission.go` | 建立任務的規則：同鍵重送、冪等、派送前後的任務寫入，派送失敗時保存為失敗 |
+| 任務 | `job_service_client.go` | 任務服務客戶端：六個操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail`）的 Lambda 呼叫與回應解讀、規則錯誤與呼叫失敗兩種分類、`job_service_call` 紀錄（見[任務服務客戶端](#任務服務客戶端)）；任務文件的型別 `Job`、`JobResult` 也定義在這裡 |
+| 任務 | `submission.go` | 提交流程：經任務服務的 `create` 建立（或讀回）任務，依它回報的 `next` 與錯誤代號回應；派送確認或被確定拒絕時，呼叫 `confirm_dispatch` 或 `reject_dispatch` |
 | 任務 | `dispatch.go` | 把任務派送給背景 worker（非同步呼叫 Lambda），並把派送結果分成已確認、確定拒絕、結果不明三類（見[派送結果的三種分類](#派送結果的三種分類)） |
-| 擷取 | `worker.go` | 背景 worker：認領任務、在期限內呼叫解析器、把結果寫回任務 |
+| 擷取 | `worker.go` | 背景 worker：先檢查解析器、再經任務服務認領任務、在期限內呼叫解析器，最後以非同步的 `complete`／`fail` 把結果寫回 |
 | 擷取 | `parser.go` | 解析器的設定與整體流程，以及讀文章與驗證照片共用的對外連線工具 |
 | 擷取 | `article.go` | 讀取 Naver 文章頁（桌面版找不到時改讀手機版），確認是同一篇文章並取出候選照片 |
 | 擷取 | `selection.go` | 請 Claude 從候選照片挑出正文照片，模型無法使用時改用編輯器規則 |
 | 擷取 | `verify.go` | 逐張驗證選中的照片的格式與尺寸，可以時改用 w3840 的高畫質版本；單張失敗只略過那一張 |
 | 擷取 | `candidates.go` | 從文章 HTML 收集候選照片，整理成交給模型判斷的文字特徵 |
 | 擷取 | `secret.go` | 從 Secrets Manager 讀取 Anthropic 金鑰，並分類讀取失敗的原因 |
-| 儲存 | `job_store.go` | S3 上的任務文件：讀取，以及帶條件的建立與更新 |
 | 共用：紀錄 | `observability.go` | 結構化紀錄與模型用量 |
 
-和 Python 後端的對應：路由層對應「入口」，`jobs/` 對應「任務」，`extraction/` 對應「擷取」，`storage/` 對應「儲存」，`helper.py` 的紀錄函式對應「共用：紀錄」。
+和 Python 後端的對應：路由層對應「入口」，`jobs/` 對應「任務」（Go 的「任務」層是呼叫 Python 任務服務的客戶端，任務規則在 Python 的 `jobs/`），`extraction/` 對應「擷取」，`helper.py` 的紀錄函式對應「共用：紀錄」。Go 沒有「儲存」層：不直接讀寫 S3，也不帶 S3 用戶端。
 
-`worker.go` 也包含背景 worker 寫回結果時的任務狀態轉換（任務已逾期、解析器無法使用時改存為失敗），目前沒有搬到「任務」層。
+`submission.go` 與 `worker.go` 只依任務服務回報的 `next` 與錯誤代號決定下一步，不自己判斷任務是否已受理、是否逾期，也不做條件寫入。
+
+## 任務服務客戶端
+
+Go 存取任務的唯一方式，是用 Lambda Invoke 呼叫 Python 的任務服務函式（內部 API 的規則見 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「任務服務 `jobs/`」）。`job_service_client.go` 的 `JobServiceClient` 介面有六個方法，各對應一個操作；函式由環境變數 `JOB_SERVICE_FUNCTION_NAME` 指定（部署的值是任務服務函式的 ARN）。提交入口與背景 worker 都只依賴這個介面，測試可以換成替身。
+
+| 操作 | 方法 | 呼叫方式 | 誰在什麼時候呼叫 |
+| --- | --- | --- | --- |
+| `create` | `Create` | 同步（`RequestResponse`） | 提交入口：建立任務，或讀回同一把 `Idempotency-Key` 的既有任務，回報 `next` |
+| `confirm_dispatch` | `ConfirmDispatch` | 同步 | 提交入口：背景事件派送已確認 |
+| `reject_dispatch` | `RejectDispatch` | 同步 | 提交入口：背景事件被確定拒絕，任務改為失敗 |
+| `claim` | `Claim` | 同步 | worker：認領任務，每個任務只能認領一次 |
+| `complete` | `Complete` | 非同步（`Event`） | worker：寫回解析成功的結果 |
+| `fail` | `Fail` | 非同步（`Event`） | worker：寫回失敗的結果，或回報解析期限已到（`timed_out: true`） |
+
+**呼叫的時間限制與重試**：
+
+- 同步呼叫關閉 SDK 自己的重試（`aws.NopRetryer`，和派送一致），每次最多等 15 秒（任務服務自己的執行上限是 10 秒，再留 5 秒給冷啟動）。呼叫端 context 剩餘的時間更短時以它為準，所以提交裡的每次呼叫都是 15 秒與整體 25 秒剩餘時間中較短的那一個。
+- 非同步呼叫沿用 SDK 的預設重試；整個呼叫（含 SDK 重試的所有嘗試）同樣以 15 秒與呼叫端剩餘時間中較短的為上限，連線卡住時才不會一路等到 Lambda 逾時。成功只代表事件已排進佇列（Lambda 回 HTTP 202），任務服務有沒有寫入，要看任務服務的日誌。
+- `claim` 的結果不明時（被節流以外的呼叫失敗），worker 以**同一個認領代號**再呼叫一次，原因見[背景 worker](#背景-worker)。
+- `complete` 與 `fail` 的請求內容以實際送出的 JSON 計算，超過 256 KiB（剛好 256 KiB 仍送出）就不送，回傳分類 `request_too_large` 的呼叫失敗，由 worker 改送內容較小的 `fail`。
+
+**錯誤只有兩種**，呼叫端用 `errors.As` 取出後依型別處理：
+
+| 錯誤型別 | 意思 | 內容 |
+| --- | --- | --- |
+| `JobServiceRuleError` | 任務服務確實處理過這個請求，並依規則給了答案 | `Operation`、`Code`（`not_found`、`malformed`、`unavailable`、`bad_request`、`conflict`、`not_processing`、`already_claimed`、`claim_mismatch`、`expired`）、`Message`、`Retryable`；`conflict` 另帶 `Field`（`parser` 或 `blog_url`），`not_processing` 另帶已保存的 `Status` |
+| `JobServiceCallFailure` | 呼叫本身失敗，沒有拿到可以採信的回答，所以不知道任務服務有沒有處理 | `Operation`、`Kind`（分類，見下）；呼叫失敗來自 AWS 的錯誤時另帶 `ErrorCode`（AWS 錯誤代碼）與 `HTTPStatus` |
+
+呼叫失敗的分類（`Kind`）：`throttled`（Lambda 節流，HTTP 429，任務服務沒有執行這次呼叫）、`function_error`（任務服務執行失敗）、`timeout`、`canceled`、`connection_error`、`invoke_error`（Lambda 服務回了其他錯誤，例如沒有呼叫權限、函式不存在）、`not_json_object`（回應不是 JSON 物件）、`malformed_response`（回應形狀不對：缺少必要欄位、欄位型別不對、`next` 或 `field` 不認得、成功回應裡的任務 ID 和請求不同、非同步呼叫的狀態碼不是 202）、`unknown_error_code`、`request_not_built`（客戶端自己組不出請求，完全沒有呼叫）、`request_too_large`（見上）。
+
+**不認得的錯誤代號算呼叫失敗，不算規則錯誤**：任務服務回了上表沒有列出的代號（包括只有打包才會用到的 `not_ready`），客戶端記成 `unknown_error_code`。呼叫端無法對不認得的代號分支，結果和其他呼叫失敗一樣（提交回 503，worker 回錯誤），也和 Python 的 `jobs/client.py` 一致。兩種錯誤的文字都只有操作與分類，不含回應內容、函式 ARN 或帳號 ID，也不保留底層錯誤（SDK 的錯誤文字可能含 ARN）。
+
+### `job_service_call` 紀錄
+
+每次呼叫任務服務結束時寫一行紀錄（每次呼叫剛好一筆），用 `event = "job_service_call"` 篩選：
+
+| 欄位 | 說明 |
+| --- | --- |
+| `event` | 固定是 `job_service_call` |
+| `op` | 操作名稱：`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail` |
+| `job_id` | 任務 ID（就是 `Idempotency-Key`） |
+| `outcome` | 呼叫結果：同步呼叫成功是 `ok`，非同步呼叫已排進佇列是 `queued`；任務服務回規則錯誤時是它的錯誤代號（例如 `already_claimed`）；呼叫失敗時是上面的分類（例如 `timeout`）。`unclassified` 代表客戶端遇到沒有預期的錯誤型別，客戶端自己不會產生，出現就代表程式有誤 |
+| `duration_ms` | 這次呼叫花的時間，單位是毫秒（非同步呼叫包含 SDK 重試在內） |
+| `error_code` | 選用。呼叫失敗來自 AWS 的錯誤時才有，是 AWS 錯誤代碼（例如 `AccessDeniedException`），用來判斷是不是權限還沒生效；只收英數字、底線、句點、連字號且不超過 64 字元的值，其他一律不記 |
+| `error_http_status` | 選用。呼叫失敗帶有 Lambda 服務的 HTTP 狀態碼時才有 |
+
+紀錄等級：`ok` 與 `queued` 是 info，任務服務回規則錯誤是 warn，呼叫失敗是 error。紀錄不含回應內容、函式 ARN 與帳號 ID。
+
+**提交入口因任務服務而沒有受理時**，`submit_rejected` 紀錄的 `reason` 與欄位：
+
+| `reason` | 意思 | 欄位 |
+| --- | --- | --- |
+| `key_bound_to_other_job` | `create` 回 `conflict`，不符的欄位是 `parser`：這把 key 已綁定其他任務（回 409） | `job_id` |
+| `key_used_for_other_article` | `create` 回 `conflict`，不符的欄位是 `blog_url`：這把 key 已用於另一篇文章（回 409） | `job_id` |
+| `job_service_rule_error` | 任務服務回了提交入口無法處理的規則錯誤（`conflict` 以外的代號，例如 `unavailable`、`not_found`、`bad_request`，回 503） | `job_service_operation`（呼叫的操作）、`job_service_outcome`（錯誤代號） |
+| `job_service_call_failed` | 呼叫任務服務本身失敗（回 503） | `job_service_operation`、`job_service_outcome`（失敗的分類） |
+| `job_service_unexpected_next` | 任務服務回的 `next` 不是這個操作該有的值，提交入口不猜測（回 503） | `job_service_operation` |
+
+**`complete` 與 `fail` 有沒有真的寫入**，客戶端看不到（非同步呼叫），要看任務服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`：任務服務在結果沒有成功寫入時印 `job_result_ignored`（`reason` 是原因，`not_processing` 時另帶已保存的 `status`），以函式錯誤結束時印 `job_result_failed`。部署後確認 Go 與任務服務之間沒有問題，可以用 CloudWatch Logs Insights 查：
+
+```text
+# Go 的日誌群組（/aws/lambda/<stack 名稱>-go-photo-parser）：呼叫失敗的紀錄，依操作與分類統計
+fields op, outcome, error_code
+| filter event = "job_service_call" and level = "ERROR"
+| stats count() by op, outcome, error_code
+
+# 任務服務的日誌群組：被丟掉的付費結果（status = "completed" 的 not_processing 是同一個認領代號重複送達，不算）
+filter event = "job_result_ignored" and op = "complete" and (reason = "expired" or (reason = "not_processing" and status = "failed"))
+| stats count()
+
+# 任務服務的日誌群組：以函式錯誤結束、交給 Lambda 重試的 complete
+filter event = "job_result_failed" and op = "complete"
+| stats count()
+```
+
+另外看任務服務函式的 Lambda 指標 `Throttles`、`Errors`、`AsyncEventsDropped`。三個訊號的意義與日常檢查見 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「觀察被丟掉的付費結果」。
 
 ## 提交流程
 
 請求：`POST /api/photos/agent`，標頭帶 `Idempotency-Key`（UUID），本文為 `{"blog_url": "<文章網址>"}`，本文上限 16 KiB，且只能有 `blog_url` 一個欄位。
 
-文章網址只接受 `blog.naver.com` 或 `m.blog.naver.com` 的 HTTPS 單篇文章：`/{blogId}/{logNo}`、`PostView.naver`、`PostView.nhn`，或 `/{blogId}?logNo=...`。程式會正規化成 `https://blog.naver.com/{blogId}/{logNo}` 再存入 S3，追蹤參數與片段不參與同鍵比對。
+文章網址只接受 `blog.naver.com` 或 `m.blog.naver.com` 的 HTTPS 單篇文章：`/{blogId}/{logNo}`、`PostView.naver`、`PostView.nhn`，或 `/{blogId}?logNo=...`。程式會正規化成 `https://blog.naver.com/{blogId}/{logNo}` 再交給任務服務保存，追蹤參數與片段不參與同鍵比對。
+
+提交入口不自己讀寫任務，也不判斷任務是否已受理、是否逾期：這些規則都在 Python 的任務服務，提交入口只依任務服務回報的 `next` 與錯誤代號決定回應（客戶端見[任務服務客戶端](#任務服務客戶端)）。
 
 處理順序：
 
 1. 檢查事件格式、路徑與 HTTP 方法；解析器尚未就緒時直接回 503，不建立任務也不派送。解析器尚未就緒指的是初始化時設定有誤，或讀取 Anthropic 金鑰暫時失敗、還沒恢復（見[金鑰讀取](#金鑰讀取)）。
 2. 驗證請求本文、文章網址與 `Idempotency-Key`，不合格回 400。
-3. 以 S3 條件寫入（`If-None-Match: *`）建立任務。S3 會原子地判斷任務是否已存在，所以同一把 `Idempotency-Key` 同時送達多次，也只有一個請求能建立成功。
-4. 建立成功才派送背景事件（Lambda 非同步 Invoke，使用目前執行環境的 invoked ARN，保留呼叫時的 alias）。
-5. 派送確認後，以 ETag 條件更新寫入 `dispatch_confirmed_at`，再回 202。
+3. 呼叫任務服務的 `create`（`job_id` 就是 `Idempotency-Key`，網址是正規化後的結果）建立任務。任務服務以 S3 條件寫入（`If-None-Match: *`）原子地判斷任務是否已存在，所以同一把 `Idempotency-Key` 同時送達多次，也只有一個請求能建立成功。回應的 `next` 決定下一步：`dispatch` 往下派送；`accepted` 回 202 與原任務 ID，不派送；`failed` 回 500 與任務裡保存的錯誤說明，不派送。
+4. `next` 是 `dispatch` 才派送背景事件（Lambda 非同步 Invoke，使用目前執行環境的 invoked ARN，保留呼叫時的 alias）。
+5. 派送確認後，呼叫任務服務的 `confirm_dispatch`，依它回報的 `next` 回 202 或 500。
+
+**時間上限**：整個提交（含派送與每一次任務服務呼叫）以 25 秒為上限（`defaultSubmissionTimeLimit`），比 API Gateway 的 30 秒整合逾時短；每次呼叫任務服務最多等 15 秒，或整體剩下的時間，取較短的那一個。用完就回可重試的 503，Web 會以同一把 `Idempotency-Key` 重送；`create`、`confirm_dispatch`、`reject_dispatch` 對同一個請求重送都是安全的。
 
 ### 回應碼與錯誤訊息
 
@@ -56,10 +136,10 @@
 | 400 | 請求格式有問題，不建立任務：`Idempotency-Key` 缺少或格式錯誤、本文過大、本文有未知欄位或無法解碼，或事件格式不是 HTTP API v2 的 2.0 版、事件內容無法轉成 API Gateway 請求。 | 「這次送出的內容無法處理，請重新整理頁面後再試一次。」 |
 | 404 | API 路徑不對。 | 「找不到要求的服務，請重新整理頁面後再試一次。」 |
 | 405 | 不是 POST。 | 「這個操作目前不支援，請重新整理頁面後再試一次。」 |
-| 409 | 這把 `Idempotency-Key` 已綁定其他任務，或綁定的不是 AI 任務。 | 「這次送出與先前的請求衝突，請重新送出一次。」 |
-| 409 | 這把 `Idempotency-Key` 已用於另一篇文章。 | 「這次送出與先前另一篇文章的請求衝突，請重新送出一次。」 |
-| 503 | 暫時無法處理。可能是解析器尚未就緒、暫時無法讀寫 S3、派送結果不明，或重送時要把已逾期的任務改為失敗卻反覆遇到同時寫入。 | 「服務暫時忙碌，請稍後再試一次。」 |
-| 500 | 任務已確定失敗（例如派送被確定拒絕，或重送時發現任務已逾期且從未被受理），回傳已保存的錯誤說明；任務沒有任何可顯示的說明時，回「文章解析失敗，請稍後再重新提交。」。 | 例如「服務暫時無法開始處理這篇文章，請稍後再重新提交。」 |
+| 409 | 這把 `Idempotency-Key` 已綁定其他任務，或綁定的不是 AI 任務（`create` 回 `conflict`，`field` 是 `parser`）。 | 「這次送出與先前的請求衝突，請重新送出一次。」 |
+| 409 | 這把 `Idempotency-Key` 已用於另一篇文章（`create` 回 `conflict`，`field` 是 `blog_url`）。 | 「這次送出與先前另一篇文章的請求衝突，請重新送出一次。」 |
+| 503 | 暫時無法處理。可能是解析器尚未就緒、任務服務暫時無法使用（被節流、函式錯誤、逾時、連線錯誤、回應形狀不對、不認得的錯誤代號，或寫入反覆競爭而回 `unavailable`）、整個提交的 25 秒用完，或派送結果不明。 | 「服務暫時忙碌，請稍後再試一次。」 |
+| 500 | 任務已確定失敗（任務服務回報 `next` 是 `failed`，例如派送被確定拒絕，或重送時發現任務已逾期且從未被受理），回傳已保存的錯誤說明；任務沒有任何可顯示的說明時，回「文章解析失敗，請稍後再重新提交。」。 | 例如「服務暫時無法開始處理這篇文章，請稍後再重新提交。」 |
 
 Web 會自動重試 502、503、504，重試沿用同一次提交的 `Idempotency-Key`，所以不會建立重複任務；Web 不會自動重試 500，並會直接顯示回應中的 `error`。
 
@@ -67,35 +147,37 @@ Web 會自動重試 502、503、504，重試沿用同一次提交的 `Idempotenc
 
 | 分類 | 情況 | 處理 |
 | --- | --- | --- |
-| 已確認 | Lambda 回 HTTP 202 | 寫入 `dispatch_confirmed_at`，回 202 |
-| 結果不明 | 逾時、沒有回應、限流、函式更新中、服務端錯誤，以及任何無法分類的錯誤 | 任務維持處理中，回 503 |
-| 確定拒絕 | 權限不足、函式不存在、請求無效或過大（HTTP 400、403、404、413） | 任務以條件寫入改為 `failed`，回 500 |
+| 已確認 | Lambda 回 HTTP 202 | 呼叫任務服務的 `confirm_dispatch`，依它回報的 `next` 回 202（`accepted`）或 500（`failed`） |
+| 結果不明 | 逾時、沒有回應、限流、函式更新中、服務端錯誤，以及任何無法分類的錯誤 | 不呼叫任務服務，任務維持處理中，回 503 |
+| 確定拒絕 | 權限不足、函式不存在、請求無效或過大（HTTP 400、403、404、413） | 呼叫任務服務的 `reject_dispatch`，由任務服務把任務改為 `failed`，依它回報的 `next` 回 500（`failed`），任務已被受理時回 202（`accepted`） |
 
-判斷只看 SDK 回傳的錯誤代碼與 HTTP 狀態碼，不看錯誤訊息文字；無法判斷時一律當成「結果不明」，避免把可能已送達的任務永久標為失敗。每次派送只呼叫一次 Lambda，刻意停用 SDK 的自動重試；要不要再派送，交給客戶端以同一把 `Idempotency-Key` 重送時決定。派送失敗的原因分類寫在 `dispatch_failure` 紀錄。
+判斷只看 SDK 回傳的錯誤代碼與 HTTP 狀態碼，不看錯誤訊息文字；無法判斷時一律當成「結果不明」，避免把可能已送達的任務永久標為失敗。每次派送只呼叫一次 Lambda，刻意停用 SDK 的自動重試；要不要再派送，交給客戶端以同一把 `Idempotency-Key` 重送時決定。派送失敗的原因分類寫在 `dispatch_failure` 紀錄。`confirm_dispatch` 或 `reject_dispatch` 本身出錯（任何錯誤代號、被節流、逾時等）時回 503；回報的 `next` 不是這個操作該有的值時也回 503（紀錄的 `reason` 是 `job_service_unexpected_next`）。
 
 ### 同鍵重送與重新派送
 
-同一把 `Idempotency-Key` 再次送達時，不會建立第二個任務，而是讀回既有任務：
+同一把 `Idempotency-Key` 再次送達時，不會建立第二個任務：提交入口一樣呼叫 `create`，任務服務讀回既有任務，依重送規則判斷，提交入口只看 `next` 與錯誤代號：
 
-- 綁定其他文章或不是 AI 任務：回 409。
-- 已確認派送，或 worker 已認領：回 202 與原任務 ID，不再派送。
-- 已失敗：回 500 與已保存的錯誤說明，不再派送。
-- 處理中、未逾期、尚未確認也沒被認領：**重新派送同一個任務**，再依上面的三種分類回應。重複派送是安全的，因為 worker 以 ETag 條件寫入認領，每個任務最多只會啟動一次付費解析。
-- 處理中、已逾期、尚未確認也沒被認領：以 ETag 條件寫入改為 `failed`，回 500 與「AI 解析逾時，請重新提交文章。」，不派送；條件寫入競爭時重讀任務，依最新狀態回應，反覆競爭或讀不到任務時回 503。
-- 其餘情況（例如沒有受理紀錄卻已不是處理中）：回 503，不派送。
+- 綁定其他文章或不是 AI 任務：`conflict`，回 409。
+- 已受理（已確認派送，或 worker 已認領），或任務已完成（`next` 是 `accepted`）：回 202 與原任務 ID，不再派送。
+- 已失敗而且沒有受理紀錄，例如派送被確定拒絕（`next` 是 `failed`）：回 500 與已保存的錯誤說明，不再派送。處理中、已逾期、尚未確認也沒被認領的任務，由任務服務就地改為 `failed`（說明為「AI 解析逾時，請重新提交文章。」），同樣回 `failed`。
+- 處理中、未逾期、尚未確認也沒被認領（`next` 是 `dispatch`）：**重新派送同一個任務**，再依上面的三種分類回應。重複派送是安全的，因為 worker 認領時帶著自己的認領代號，任務服務對每個任務只接受第一個認領，所以每個任務最多只會啟動一次付費解析。
+- 其餘情況（例如寫入反覆競爭回 `unavailable`、保存的任務資料格式錯誤回 `malformed`）：回 503，不派送。
+
+和直接讀寫 S3 的做法比，有一處行為不同：確認派送時，若任務服務發現任務是沒有受理紀錄的 `failed`，現在回 500 與已保存的錯誤說明（原本回 503）。
 
 ## 任務期限與解析期限
 
-任務期限是**提交後 8 分鐘**：6 分鐘給解析視窗，2 分鐘給非同步事件排隊，總長須小於 Web 的 10 分鐘輪詢上限。期限以 UTC Unix 秒保存在 `expires_at`。
+任務期限是**提交後 8 分鐘**：6 分鐘給解析視窗，2 分鐘給非同步事件排隊，總長須小於 Web 的 10 分鐘輪詢上限。期限以 UTC Unix 秒保存在 `expires_at`，由任務服務在 `create` 建立任務時寫入。
 
-逾期的任務會收斂成 `failed`，說明為「AI 解析逾時，請重新提交文章。」。收斂可能發生在：
+逾期的任務會收斂成 `failed`，說明為「AI 解析逾時，請重新提交文章。」。判斷期限與寫入都由任務服務負責，Go 不比對期限，也不保留逾時說明的副本。收斂可能發生在：
 
-- worker 收到事件時任務已逾期：不啟動解析，直接改為 `failed`。
-- worker 解析途中或保存結果時發現逾期：不發布照片，改保存 `failed`。
-- Python 後端狀態查詢發現逾期：同樣以條件寫入收斂。
-- 用同一把 `Idempotency-Key` 重送時，發現任務已逾期且從未被受理：同樣以條件寫入收斂，並直接回 500。
+- worker 認領時任務已逾期：任務服務回 `expired`（它已把任務改為逾時失敗），worker 不啟動解析，記一筆 `terminal_status` 為 `failed` 的 `job_summary`。
+- worker 解析途中發現解析期限已到：不發布照片，送 `fail` 並帶 `timed_out: true`，逾時結果由任務服務寫入。
+- worker 的結果在期限之後才送到任務服務（`complete` 或 `fail`）：任務服務以它處理這次呼叫的時間比對期限，逾期的結果不會成為 `completed`，任務改成逾時失敗；這件事記在任務服務日誌的 `job_result_ignored`（見[任務服務客戶端](#任務服務客戶端)）。
+- Python 後端狀態查詢發現逾期：同樣由條件寫入收斂。
+- 用同一把 `Idempotency-Key` 重送時，`create` 發現任務已逾期且從未被受理：任務服務同樣收斂，回報 `next` 是 `failed`，提交入口直接回 500。
 
-所有寫入都使用 ETag 條件，競爭時會重讀任務，保留別人先寫入的終態，不會互相覆蓋。
+任務服務對任務的所有寫入都使用 ETag 條件，競爭時會重讀任務，保留別人先寫入的終態，不會互相覆蓋；規則見 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「任務服務 `jobs/`」。
 
 **解析期限**：worker 認領任務後，會把解析必須結束的時間定為下面三者中最早的一個，其中「保留時間」是留給保存結果的 20 秒：
 
@@ -107,17 +189,29 @@ Web 會自動重試 502、503、504，重試沿用同一次提交的 `Idempotenc
 
 ## 背景 worker
 
-worker 收到事件後（事件只帶 `_worker_type` 與 `job_id`，文章網址一律回 S3 讀取）：
+worker 收到事件後（事件只帶 `_worker_type` 與 `job_id`，文章網址由 `claim` 回傳的任務取得），依下面的順序執行，所有任務的讀寫都經任務服務：
 
-1. 任務已是終態就直接結束；已逾期就改為 `failed`（見上一節）；已被認領也直接結束，所以重複的事件是安全的。
-2. 解析器不可用時，依原因分兩種處理，兩種都只在紀錄留下設定錯誤的分類，不含金鑰：
-   - **暫時性**（讀取 Anthropic 金鑰失敗，分類 `secret_read_failed`）：先在冷卻時間過後嘗試重讀；仍然讀不到時，任務維持處理中、不認領，worker 回傳錯誤讓 Lambda 重送背景事件，等金鑰讀取恢復後再處理。
-   - **永久性**（金鑰、模型名稱或圖片主機設定有誤，secret 讀取被拒絕（分類 `secret_inaccessible`），secret 內容格式錯誤）：不重讀，直接把任務改為 `failed`，說明為「服務暫時無法解析這篇文章，請稍後再重新提交。」，讓使用者盡快看到原因。
-3. 以 ETag 條件寫入 `worker_claimed_at` 認領任務，**只有認領成功的事件才會呼叫解析器**。
-4. 在解析期限內呼叫解析器（見上一節）。
-5. 解析結束後先寫模型呼叫紀錄，再以條件寫入保存結果並寫入任務合計紀錄。任務文件超過 1 MiB 時，會改保存一份小型的 `failed` 文件，說明為「解析出來的照片資料太多，無法保存，請改用照片較少的文章。」，確保之後讀得回來，並寫入 `result_too_large` 紀錄。
+1. 驗證事件類型、`job_id` 與 Lambda request id（認領時一定要帶它，缺少時直接回傳錯誤，不呼叫任務服務）。
+2. **先檢查解析器**。解析器不可用時，依原因分兩種處理，兩種都只在紀錄留下設定錯誤的分類，不含金鑰：
+   - **暫時性**（讀取 Anthropic 金鑰失敗，分類 `secret_read_failed`）：先在冷卻時間過後嘗試重讀；仍然讀不到時，**不呼叫任務服務**，任務維持處理中、不認領，worker 回傳錯誤讓 Lambda 重送背景事件，等金鑰讀取恢復後再處理。這一步一定排在認領之前：認領之後重送的事件會用新的認領代號，認領不到同一個任務。
+   - **永久性**（金鑰、模型名稱或圖片主機設定有誤，secret 讀取被拒絕（分類 `secret_inaccessible`），secret 內容格式錯誤）：不重讀，繼續下一步認領，認領成功後直接送 `fail`，說明為「服務暫時無法解析這篇文章，請稍後再重新提交。」，讓使用者盡快看到原因。
+3. **認領**：以新的隨機認領代號（小寫 UUID，每次處理事件都產生一個）與這次呼叫的 Lambda request id 呼叫 `claim`，**只有認領成功的事件才會呼叫解析器**。Lambda 重送同一個背景事件時代號不同，任務服務回 `already_claimed`，所以重複的事件是安全的。認領的結果：
+   - 成功：繼續往下。
+   - `already_claimed`、`not_processing`（任務已完成或已失敗）、`not_found`：結束，不回傳錯誤。
+   - `expired`：任務服務已把任務改成逾時失敗，記一筆 `terminal_status` 為 `failed` 的 `job_summary` 後結束，不回傳錯誤。
+   - 呼叫失敗，而且不是被節流（逾時、連線錯誤、函式錯誤、回應不是 JSON 物件或形狀不對）：結果不明，任務服務可能已經寫入認領才逾時或失敗，所以以**同一個認領代號再呼叫一次**，同一個代號會得到相同的結果；再呼叫仍失敗就回傳錯誤。
+   - 被節流：這次呼叫沒有執行，直接回傳錯誤，讓 Lambda 重送事件。
+   - 其他代號（例如 `conflict`、`unavailable`）：回傳錯誤，讓 Lambda 重送事件。
+4. 認領回來的 `blog_url` 不是正規化後的結果（只有資料被改壞時才會發生）：不解析，送 `fail`，說明為「文章解析失敗，請稍後再重新提交。」。
+5. 在解析期限內呼叫解析器（見上一節）。
+6. 解析結束後先寫模型呼叫紀錄，再以非同步呼叫把結果寫回：
+   - 解析期限已到：寫一筆 `parse_failed` 紀錄（分類 `extraction_deadline`），送 `fail` 並帶 `timed_out: true`；解析器隨期限一起回傳的結果一律捨棄。
+   - 解析失敗：寫一筆 `parse_failed` 紀錄，送 `fail`，結果只含依失敗分類選定的固定說明（見下表）。
+   - 解析成功：送 `complete`。
+   - **256 KiB 上限**：`complete` 的請求內容（實際送出的 JSON）超過 256 KiB 時，客戶端不會送出它；worker 改送 `fail`，說明為「解析出來的照片資料太多，無法保存，請改用照片較少的文章。」，並寫入 `result_too_large` 紀錄。剛好 256 KiB 仍送 `complete`。
+7. 任務合計紀錄（`job_summary`）在 `complete` 或 `fail` 送出成功之後才寫，狀態是送出的狀態；送出失敗時 worker 回傳錯誤、不寫合計紀錄。`complete` 與 `fail` 是非同步呼叫，送出成功只代表事件已排進佇列；若任務服務之後因逾期或任務已被收斂而忽略這個結果，要看任務服務日誌的 `job_result_ignored`（見[任務服務客戶端](#任務服務客戶端)）。送出失敗而回傳錯誤時，Lambda 重送的事件會拿到 `already_claimed` 而結束，任務之後由期限收斂成逾時失敗。
 
-解析失敗時，任務的 `errors` 只保存依失敗分類選定的一句固定白話說明，不帶入底層錯誤文字、網址、金鑰或遠端回應內容；分類代號另外寫進 `parse_failed` 紀錄的 `failure_category` 欄位，方便查原因：
+解析失敗時，任務的 `errors` 只保存依失敗分類選定的一句固定白話說明，不帶入底層錯誤文字、網址、金鑰或遠端回應內容；分類代號另外寫進 `parse_failed` 紀錄的 `failure_category` 欄位，方便查原因（`extraction_deadline` 的說明由任務服務寫入，worker 只送 `timed_out`）：
 
 | 分類代號 | 情況 | 使用者看到的說明 |
 |---|---|---|
@@ -163,16 +257,17 @@ worker 收到事件後（事件只帶 `_worker_type` 與 `job_id`，文章網址
 
 ## 結構化紀錄與用量
 
-worker 與提交入口以 JSON 格式把紀錄寫到標準輸出（CloudWatch Logs），每筆一行，用 `event` 欄位區分種類，任務相關的紀錄都帶 `job_id`。紀錄只有數字與分類，不含模型輸出文字、文章內容、照片網址、候選編號或金鑰。
+worker、提交入口與任務服務客戶端以 JSON 格式把紀錄寫到標準輸出（CloudWatch Logs），每筆一行，用 `event` 欄位區分種類，任務相關的紀錄都帶 `job_id`。紀錄只有數字與分類，不含模型輸出文字、文章內容、照片網址、候選編號或金鑰。
 
 | `event` | 時機 | 主要欄位 |
 | --- | --- | --- |
 | `model_call` | 每次模型呼叫一筆（每篇文章最多一次）。成功為 info，其他結果為 warn | `job_id`、`call_number`、`http_attempts`（實際送出的 HTTP 請求次數，含 SDK 重試）、`outcome`（`success`、`api_error`、`transport_error`、`unverifiable`）、`http_status`、`api_error_type`（兩者有值才輸出）、`input_tokens`、`output_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens` |
-| `job_summary` | 任務進入終態時一筆 | `job_id`、`terminal_status`、`photo_count`、`failed_photo_count`、`total_input_tokens`、`total_output_tokens`、`total_cache_creation_input_tokens`、`total_cache_read_input_tokens`、`elapsed_seconds`，以及挑選結果的欄位（見下表） |
+| `job_summary` | 任務進入終態時一筆：worker 的 `complete` 或 `fail` 送出成功之後（狀態是送出的狀態），或 `claim` 回 `expired` 時（狀態是 `failed`）；送出失敗時不寫 | `job_id`、`terminal_status`、`photo_count`、`failed_photo_count`、`total_input_tokens`、`total_output_tokens`、`total_cache_creation_input_tokens`、`total_cache_read_input_tokens`、`elapsed_seconds`，以及挑選結果的欄位（見下表） |
 | `parser_unavailable` | 解析器無法使用時。**暫時性**（`config_error` 為 `secret_read_failed`）：warn，任務維持處理中，回傳錯誤讓 Lambda 重送背景事件。**永久性**（其他分類，包含 `secret_inaccessible`）：error，任務改為失敗，並另有一筆 `job_summary` | `job_id`、`config_error`（設定錯誤的分類） |
-| `submit_rejected` | 提交入口沒有受理請求（回 400、404、405、409 或 503）時。依情況為 info 或 warn | `job_id`（已知才有）、`http_status`、`reason`（沒有受理的原因分類）、`detail`（`reason` 為 `invalid_request` 時，說明哪一項驗證沒通過），以及底層錯誤的分類 `error_type`、`error_code`、`error_http_status`（有才輸出） |
+| `submit_rejected` | 提交入口沒有受理請求（回 400、404、405、409 或 503）時。依情況為 info 或 warn | `job_id`（已知才有）、`http_status`、`reason`（沒有受理的原因分類；與任務服務有關的五個原因見[任務服務客戶端](#任務服務客戶端)）、`detail`（`reason` 為 `invalid_request` 時，說明哪一項驗證沒通過）、`job_service_operation` 與 `job_service_outcome`（`reason` 為 `job_service_rule_error`、`job_service_call_failed` 或 `job_service_unexpected_next` 時，呼叫的操作與錯誤代號或失敗分類） |
 | `dispatch_failure` | 背景任務派送失敗時 | `job_id`、`failure_kind`（`rejected` 為 error，任務將保存為失敗；`outcome_unknown` 為 warn，任務維持處理中）、`error_type`、`error_code`、`error_http_status`（有才輸出） |
-| `result_too_large` | 解析結果太大、無法保存，改保存失敗任務時（warn） | `job_id`、`image_url_count`、`max_stored_job_bytes` |
+| `job_service_call` | 每次呼叫任務服務結束時一筆。`ok` 與 `queued` 為 info，任務服務回規則錯誤為 warn，呼叫失敗為 error | `op`、`job_id`、`outcome`、`duration_ms`，以及選用的 `error_code`、`error_http_status`（欄位的意思見[任務服務客戶端](#任務服務客戶端)） |
+| `result_too_large` | 解析結果太大、`complete` 的請求內容超過 256 KiB，worker 改送 `fail` 時（warn） | `job_id`、`image_url_count`、`max_request_bytes`（大小上限，單位是位元組） |
 
 `job_summary` 的挑選結果欄位，用來比較模型與 SmartEditor 圖片規則的挑選結果：
 
@@ -192,10 +287,10 @@ worker 與提交入口以 JSON 格式把紀錄寫到標準輸出（CloudWatch Lo
 
 （數值為示意。）
 
-`job_id` 就是提交時的 `Idempotency-Key`。要查某個任務的 token 用量與挑選結果，可在 CloudWatch Logs Insights 依 `job_id` 查詢：
+`job_id` 就是提交時的 `Idempotency-Key`。要查某個任務的 token 用量與挑選結果，可在 CloudWatch Logs Insights 依 `job_id` 查詢（同一個任務的 `job_service_call` 紀錄也會出現，`op` 與 `duration_ms` 是它的欄位，可以看到每次呼叫任務服務的操作與往返時間）：
 
 ```text
-fields @timestamp, event, call_number, http_attempts, outcome, input_tokens, output_tokens, total_input_tokens, total_output_tokens, selection_source, model_selected_count, rule_selected_count, model_only_count, rule_only_count
+fields @timestamp, event, op, duration_ms, call_number, http_attempts, outcome, input_tokens, output_tokens, total_input_tokens, total_output_tokens, selection_source, model_selected_count, rule_selected_count, model_only_count, rule_only_count
 | filter job_id = "<job_id>"
 | sort @timestamp asc
 ```
@@ -204,13 +299,14 @@ fields @timestamp, event, call_number, http_attempts, outcome, input_tokens, out
 
 ## 相依套件
 
-模型呼叫使用 Anthropic 官方 Go SDK：`github.com/anthropics/anthropic-sdk-go/v2`（版本見 `go.mod`）。其他主要相依套件有 AWS SDK for Go v2（S3、Lambda、Secrets Manager）、`golang.org/x/net/html`（解析文章 HTML）與 `golang.org/x/image/webp`（WebP 圖片）。
+模型呼叫使用 Anthropic 官方 Go SDK：`github.com/anthropics/anthropic-sdk-go/v2`（版本見 `go.mod`）。其他主要相依套件有 AWS SDK for Go v2（Lambda、Secrets Manager；Go 不直接讀寫 S3，沒有 S3 的 SDK）、`golang.org/x/net/html`（解析文章 HTML）與 `golang.org/x/image/webp`（WebP 圖片）。
 
 ## 環境變數
 
 | 名稱 | 說明 |
 | --- | --- |
-| `S3_BUCKET_NAME` | 必要。任務文件所在的 S3 儲存桶。缺少時初始化失敗，之後每個提交請求都回 503，不會嘗試使用預設儲存桶。 |
+| `JOB_SERVICE_FUNCTION_NAME` | 必要。任務服務 Lambda 函式的名稱或 ARN（部署的值是 ARN，由 `infra/ai-parser.yaml` 匯入 `<環境>-JobServiceFunctionArn`）；提交入口與背景 worker 都用它存取任務。缺少或只有空白時初始化失敗，之後每個提交請求都回 503，背景事件回傳錯誤。 |
+| `S3_BUCKET_NAME` | **Go 1.0.7 起不再讀取**。Go 不再讀寫 S3，程式也沒有 S3 用戶端。模板暫時保留這個環境變數（與 Go 角色的 S3 權限），只為部署當下仍在執行的舊程式，第二個 PR 移除（見[部署與發版](#部署與發版)）。 |
 | `ANTHROPIC_SECRET_ARN` | 部署時必要。存放 Anthropic 金鑰的 Secrets Manager secret 完整 ARN；secret 內容須是 JSON 物件，且 `ANTHROPIC_API_KEY` 欄位是非空白文字。讀取方式見[金鑰讀取](#金鑰讀取)。讀不到時**不會**退回使用環境變數裡的金鑰。金鑰本身不放進函式設定。 |
 | `ANTHROPIC_MODEL` | 必要。Anthropic 模型名稱，只接受英數字、`.`、`_`、`-`，且以英數字開頭，長度最多 128。 |
 | `IMAGE_HOSTS` | 必要。核准的圖片主機，以逗號分隔，目前只接受 `postfiles.pstatic.net`、`mblogthumb-phinf.pstatic.net` 與 `blogfiles.pstatic.net` 三個主機；不可空白、重複，或含連接埠與萬用字元。Python 的打包 worker（在打包服務函式）也讀同名的環境變數。 |
@@ -241,7 +337,11 @@ go vet ./...
 go test -race -count=1 ./...
 ```
 
-測試使用替身與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼、S3 任務狀態、背景派送、條件認領、逾期收斂、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。測試會讀取 repo 根目錄 `contracts/job/` 的共用任務案例 `../../contracts/job/cases.json`（Python 後端也讀取它），以及 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 只核對 Go 常數與模板字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
+測試使用任務服務替身（`helpers_test.go` 的 `fakeJobService`：測試指定每個操作要回的結果，替身記錄收到的請求）與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼（依任務服務的 `next` 與錯誤代號）、背景派送、worker 的檢查解析器、認領與寫回的順序、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。任務規則本身（受理、期限、條件寫入競爭）由 Python 任務服務的測試涵蓋（`apps/backend/tests/test_job_service_writes.py` 與共用範例），Go 不重寫一份。測試會讀取 repo 根目錄 `contracts/job/` 的兩份共用檔案：任務案例 `../../contracts/job/cases.json`（Python 後端也讀取它），以及任務服務操作的請求與回應範例 `../../contracts/job/operations.json`；`job_service_client_test.go` 逐一比對範例，確認客戶端組出的請求和範例的 `request` 相同，範例的 `response` 解讀成測試裡以範例名稱為鍵的預期結果（範例沒有預期結果時失敗並列出名稱，所以任務服務新增範例時，Go 一定要跟著決定怎麼解讀；`complete_bad_request` 這種客戶端不會送出的範例，以「無法組出請求」確認），Python 的 `tests/test_job_operation_contracts.py` 則以任務服務的實際行為確認同一份範例，兩邊的解讀因此一致（見 [`contracts/job/README.md`](../../contracts/job/README.md)）。測試也會讀取 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 只核對 Go 常數與模板字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
+
+### 命名規則
+
+型別、常數、變數、欄位與函式的名稱**不縮寫**：不用 `Op`、`Req`、`Resp`、`Cfg` 這類，改用完整單字（例如 `Operation`、`Request`、`Response`、`Config`）；Go 慣例的哨兵錯誤 `ErrXxx` 可以保留。同一個概念在 Python 已經有名稱時，沿用同一個名稱，兩邊對照閱讀與搜尋才找得到同一個詞：任務服務的操作名稱、錯誤代號與下一步，Go 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext` 對應 `apps/backend/src/data_models.py` 的同名型別；常數以完整的型別名稱為前綴，例如 `JobServiceOperationCreate`、`JobServiceErrorCodeNotFound`、`JobSubmissionNextDispatch`。Python 沒有對應名稱的概念（例如呼叫失敗的分類 `CallFailureKind`）也用完整單字。新增或改名時，Python 與 Go 兩邊一起改。任務服務請求的 `op` 欄位是既有的介面名稱，不受這條規則影響（Go 紀錄的 `op` 欄位也是同一個名稱）。寫法和 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「開發慣例」一致。
 
 ### 測試範圍與 `infra/contract` 的分工
 
@@ -249,8 +349,8 @@ go test -race -count=1 ./...
 
 | 檢查 | 位置 | 由哪個 CI 執行 |
 | --- | --- | --- |
-| Go 常數與模板字面值的一致性：API 模板的 AI 路由與呼叫權限路徑等於 `agentPhotoPath`、模型名稱符合 Go 的規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN` 而沒有 `ANTHROPIC_API_KEY`、兩份模板（`infra/photo-resources.yaml`、`infra/ai-parser.yaml`）的圖片主機清單等於 Go 的核准清單 | `apps/backend-go/infra_contract_test.go` | Backend Go CI |
-| AI 解析器模板 `infra/ai-parser.yaml` 的結構不變量：Go 角色只對單一 secret 授權、刪除政策分類、export 名稱、權限邊界、環境變數與固定值 | `infra/contract/aiparser` | Backend Go CI |
+| Go 常數與模板字面值的一致性：API 模板的 AI 路由與呼叫權限路徑等於 `agentPhotoPath`、模型名稱符合 Go 的規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN` 而沒有 `ANTHROPIC_API_KEY`、模板裡匯入任務服務函式 ARN 的環境變數名稱等於 Go 讀取的 `JOB_SERVICE_FUNCTION_NAME`、兩份模板（`infra/photo-resources.yaml`、`infra/ai-parser.yaml`）的圖片主機清單等於 Go 的核准清單 | `apps/backend-go/infra_contract_test.go` | Backend Go CI |
+| AI 解析器模板 `infra/ai-parser.yaml` 的結構不變量：Go 角色只對單一 secret 授權、角色呼叫任務服務的權限只涵蓋匯入的那一個函式 ARN、刪除政策分類、export 名稱、權限邊界、環境變數與固定值；任務服務函式 ARN 與 bucket 名稱都以 `Fn::ImportValue` 匯入，而且 `infra/photo-resources.yaml` 與 `infra/platform/photo-storage.yaml` 以同一個名稱匯出 | `infra/contract/aiparser` | Backend Go CI |
 | photo-resources 模板（`infra/photo-resources.yaml`）的結構不變量：不含 Go 資源、刪除政策分類、自呼叫權限、export 名稱、正式環境沒有公開入口 | `infra/contract/shared` | Backend CI 的模板檢查 job |
 | 平台的 API Gateway 模板（`infra/platform/api-gateway.yaml`）的結構不變量：AI 路由、整合與呼叫權限在測試與正式兩個環境一律建立（沒有開關）、刪除政策分類、匯入的名稱都有對應的 export、正式環境沒有公開入口 | `infra/contract/platform` | Platform CI 的 `contract-tests` job |
 | 帳戶基礎模板 `infra/account-bootstrap.yaml` 的信任與權限範圍，以及模板與參數檔不含帳號 ID | `infra/contract/account` | Infra CI |
@@ -282,7 +382,11 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 - **版號已發布時略過，不是失敗**：只改 Go 程式、模板或正式參數檔、沒有 bump 版號的合併，Backend Go CD 不建置、不更新任何 stack，只輸出 notice，逐一註明自上一個 Go tag 以來 `apps/backend-go`、`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 各自有沒有變更（每個路徑一行）；有變更代表還沒部署，要 bump 版號才會套用。Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 宣告的版號；tag 不存在才要求版號等於 `main` 宣告的版號，不相等時失敗（避免較舊的 commit 在較新的版本之後才部署）。
 - **與 Python、平台互相獨立**：Backend Go CD 只更新 `prod-ai-parser`，不更新 `prod-photo-resources`（由 Backend CD 負責）與 `prod-api-gateway`（由 Platform CD 負責）；Python 發版（Backend CD）與平台發版（Platform CD）也不會重新部署 Go。三條發版線（Python、Go、平台）共用同一個可重複使用的部署 workflow（`.github/workflows/deploy-component.yml`），保護措施相同（只部署 `main` 上由 push 觸發的 commit、版號必須等於 `main` 宣告的版號、部署 job 不執行該 commit 的腳本等）。同一次合併同時改到發版線之間互相依賴的檔案時，先發提供 export 或讀取資料的一方（規則見 [`infra/README.md`](../../infra/README.md) 的「三條發版線的部署順序」）。
 - **正式 secret**：Anthropic 金鑰放在使用者在 Secrets Manager 建立的正式 secret，名稱在 `prod/` 之下，內容是 JSON，頂層欄位是 `ANTHROPIC_API_KEY`（與測試 secret 相同）。secret 的 ARN 含帳號 ID，不寫進 repo 或 GitHub：只在本機第一次建立 `prod-ai-parser` 時給定，之後 Backend Go CD 的更新不傳它，沿用 stack 上的現值。
-- **首次建立 `prod-ai-parser`** 與其他正式操作（緊急回復、金鑰輪替）見 [`infra/README.md`](../../infra/README.md)。
+- **首次建立 `prod-ai-parser`** 與其他正式操作（緊急回復、金鑰輪替）見 [`infra/README.md`](../../infra/README.md)。`prod-ai-parser` 匯入 `prod-photo-resources` 的 `prod-JobServiceFunctionArn` 與 `prod-photo-storage` 的 `prod-PhotoBucketName`，所以這兩個 stack 要先存在。
+- **Go 改經任務服務，分兩個 PR 上線**（細節、預覽變更清單的指令與回復順序見 [`infra/README.md`](../../infra/README.md) 的「Go 改經任務服務的部署順序（兩個 PR）」）：
+  1. **第一個 PR（Go 1.0.7）**：程式改經任務服務；模板給 Go 角色呼叫任務服務的權限（Sid `InvokeJobService`，只涵蓋匯入的任務服務函式 ARN）並加上環境變數 `JOB_SERVICE_FUNCTION_NAME`，**暫時保留** `jobs/*` 的 S3 權限與 `S3_BUCKET_NAME`。要在後端 `backend-v2.3.2`（含任務服務的六個寫入操作）正式部署之後才合併。
+  2. **第二個 PR（Go 1.0.8）**：第一個 PR 正式部署並確認、至少過了 6 分鐘（Go 函式逾時 360 秒）後才合併，移除兩個 S3 權限與 `S3_BUCKET_NAME`。原因是同一次 stack 更新裡，函式的程式與角色的權限不保證同時生效，部署當下還在執行的舊 worker 會直接寫 `jobs/`；排隊中的背景事件由新程式處理，所以不必等 6 小時。
+  3. **回復的限制**：Go 1.0.7 起，後端（Python）不能回復到 `backend-v2.3.2` 之前、沒有寫入操作的版本：任務服務會把 Go 呼叫的操作當成無法辨識的請求，所有 AI 提交都回 503；非同步送出的 `complete` 與 `fail` 也被當成無法辨識的請求，舊版又不印 `job_result_ignored` 與 `job_result_failed`，付費解析的結果會被默默丟掉，任務在期限後變成逾時失敗，Go 的 `job_service_call` 只會記 `queued`。Go 自己回復時順序也不能反：先 revert 第二個 PR，再 revert 第一個 PR。
 
 ### AI 費用的緊急關閉
 
