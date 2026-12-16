@@ -193,7 +193,7 @@ Unit tests SHALL cover `client.ts` (timeout, retry, dual-layer JSON parsing) and
 
 #### Scenario: API client retry test
 
-- **GIVEN** a read-only request or a request that carries an `Idempotency-Key`
+- **GIVEN** a GET request or a POST request that carries an `Idempotency-Key`
 - **WHEN** MSW returns HTTP 503 twice then HTTP 200
 - **THEN** the test verifies the client retries and returns the successful response
 
