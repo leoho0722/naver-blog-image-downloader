@@ -138,6 +138,134 @@
       }
     },
     {
+      "name": "create_replay_worker_claimed",
+      "op": "create",
+      "now": 1900000600,
+      "stored": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": 1900000002
+      },
+      "request": {
+        "op": "create",
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "parser": "ai"
+      },
+      "response": {
+        "ok": true,
+        "created": false,
+        "next": "accepted",
+        "job": {
+          "job_id": "00000000-0000-4000-8000-000000000010",
+          "status": "processing",
+          "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+          "result": null,
+          "created_at": 1900000000,
+          "parser": "ai",
+          "expires_at": 1900000480,
+          "dispatch_confirmed_at": null,
+          "worker_claimed_at": 1900000002
+        }
+      },
+      "stored_after": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": 1900000002
+      }
+    },
+    {
+      "name": "create_replay_completed",
+      "op": "create",
+      "now": 1900000100,
+      "stored": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "completed",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": {
+          "total_images": 2,
+          "successful_downloads": 2,
+          "failure_downloads": 0,
+          "image_urls": [
+            "https://blogfiles.pstatic.net/fixture/a.jpg?type=w3840",
+            "https://blogfiles.pstatic.net/fixture/b.jpg?type=w3840"
+          ],
+          "errors": [],
+          "elapsed_time": 42.5
+        },
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": 1900000002
+      },
+      "request": {
+        "op": "create",
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "parser": "ai"
+      },
+      "response": {
+        "ok": true,
+        "created": false,
+        "next": "accepted",
+        "job": {
+          "job_id": "00000000-0000-4000-8000-000000000010",
+          "status": "completed",
+          "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+          "result": {
+            "total_images": 2,
+            "successful_downloads": 2,
+            "failure_downloads": 0,
+            "image_urls": [
+              "https://blogfiles.pstatic.net/fixture/a.jpg?type=w3840",
+              "https://blogfiles.pstatic.net/fixture/b.jpg?type=w3840"
+            ],
+            "errors": [],
+            "elapsed_time": 42.5
+          },
+          "created_at": 1900000000,
+          "parser": "ai",
+          "expires_at": 1900000480,
+          "dispatch_confirmed_at": null,
+          "worker_claimed_at": 1900000002
+        }
+      },
+      "stored_after": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "completed",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": {
+          "total_images": 2,
+          "successful_downloads": 2,
+          "failure_downloads": 0,
+          "image_urls": [
+            "https://blogfiles.pstatic.net/fixture/a.jpg?type=w3840",
+            "https://blogfiles.pstatic.net/fixture/b.jpg?type=w3840"
+          ],
+          "errors": [],
+          "elapsed_time": 42.5
+        },
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": 1900000002
+      }
+    },
+    {
       "name": "create_replay_expired",
       "op": "create",
       "now": 1900000480,
@@ -318,6 +446,40 @@
       }
     },
     {
+      "name": "create_conflict_parser",
+      "op": "create",
+      "now": 1900000100,
+      "stored": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000
+      },
+      "request": {
+        "op": "create",
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "parser": "ai"
+      },
+      "response": {
+        "ok": false,
+        "error": {
+          "code": "conflict",
+          "message": "請求與已保存的任務不符",
+          "retryable": false,
+          "field": "parser"
+        }
+      },
+      "stored_after": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000
+      }
+    },
+    {
       "name": "create_malformed_expires_at",
       "op": "create",
       "now": 1900000500,
@@ -407,6 +569,170 @@
       }
     },
     {
+      "name": "confirm_dispatch_on_worker_claimed",
+      "op": "confirm_dispatch",
+      "now": 1900000005,
+      "stored": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": 1900000004
+      },
+      "request": {
+        "op": "confirm_dispatch",
+        "job_id": "00000000-0000-4000-8000-000000000010"
+      },
+      "response": {
+        "ok": true,
+        "next": "accepted",
+        "job": {
+          "job_id": "00000000-0000-4000-8000-000000000010",
+          "status": "processing",
+          "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+          "result": null,
+          "created_at": 1900000000,
+          "parser": "ai",
+          "expires_at": 1900000480,
+          "dispatch_confirmed_at": null,
+          "worker_claimed_at": 1900000004
+        }
+      },
+      "stored_after": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": 1900000004
+      }
+    },
+    {
+      "name": "confirm_dispatch_on_failed",
+      "op": "confirm_dispatch",
+      "now": 1900000005,
+      "stored": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "failed",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": {
+          "total_images": 0,
+          "successful_downloads": 0,
+          "failure_downloads": 0,
+          "image_urls": [],
+          "errors": ["服務暫時無法開始處理這篇文章，請稍後再重新提交。"],
+          "elapsed_time": 0
+        },
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": null,
+        "updated_at": 1900000004
+      },
+      "request": {
+        "op": "confirm_dispatch",
+        "job_id": "00000000-0000-4000-8000-000000000010"
+      },
+      "response": {
+        "ok": true,
+        "next": "failed",
+        "job": {
+          "job_id": "00000000-0000-4000-8000-000000000010",
+          "status": "failed",
+          "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+          "result": {
+            "total_images": 0,
+            "successful_downloads": 0,
+            "failure_downloads": 0,
+            "image_urls": [],
+            "errors": ["服務暫時無法開始處理這篇文章，請稍後再重新提交。"],
+            "elapsed_time": 0
+          },
+          "created_at": 1900000000,
+          "parser": "ai",
+          "expires_at": 1900000480,
+          "dispatch_confirmed_at": null,
+          "worker_claimed_at": null,
+          "updated_at": 1900000004
+        }
+      },
+      "stored_after": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "failed",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": {
+          "total_images": 0,
+          "successful_downloads": 0,
+          "failure_downloads": 0,
+          "image_urls": [],
+          "errors": ["服務暫時無法開始處理這篇文章，請稍後再重新提交。"],
+          "elapsed_time": 0
+        },
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": null,
+        "updated_at": 1900000004
+      }
+    },
+    {
+      "name": "confirm_dispatch_on_expired_unaccepted",
+      "op": "confirm_dispatch",
+      "now": 1900000005,
+      "stored": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000001,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": null
+      },
+      "request": {
+        "op": "confirm_dispatch",
+        "job_id": "00000000-0000-4000-8000-000000000010"
+      },
+      "response": {
+        "ok": true,
+        "next": "accepted",
+        "job": {
+          "job_id": "00000000-0000-4000-8000-000000000010",
+          "status": "processing",
+          "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+          "result": null,
+          "created_at": 1900000000,
+          "parser": "ai",
+          "expires_at": 1900000001,
+          "dispatch_confirmed_at": 1900000005,
+          "worker_claimed_at": null,
+          "updated_at": 1900000005
+        }
+      },
+      "stored_after": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000001,
+        "dispatch_confirmed_at": 1900000005,
+        "worker_claimed_at": null,
+        "updated_at": 1900000005
+      }
+    },
+    {
       "name": "confirm_dispatch_not_found",
       "op": "confirm_dispatch",
       "now": 1900000005,
@@ -485,6 +811,128 @@
         "dispatch_confirmed_at": null,
         "worker_claimed_at": null,
         "updated_at": 1900000005
+      }
+    },
+    {
+      "name": "reject_dispatch_on_accepted",
+      "op": "reject_dispatch",
+      "now": 1900000005,
+      "stored": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": 1900000003,
+        "worker_claimed_at": null
+      },
+      "request": {
+        "op": "reject_dispatch",
+        "job_id": "00000000-0000-4000-8000-000000000010"
+      },
+      "response": {
+        "ok": true,
+        "next": "accepted",
+        "job": {
+          "job_id": "00000000-0000-4000-8000-000000000010",
+          "status": "processing",
+          "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+          "result": null,
+          "created_at": 1900000000,
+          "parser": "ai",
+          "expires_at": 1900000480,
+          "dispatch_confirmed_at": 1900000003,
+          "worker_claimed_at": null
+        }
+      },
+      "stored_after": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": 1900000003,
+        "worker_claimed_at": null
+      }
+    },
+    {
+      "name": "reject_dispatch_on_completed",
+      "op": "reject_dispatch",
+      "now": 1900000005,
+      "stored": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "completed",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": {
+          "total_images": 2,
+          "successful_downloads": 2,
+          "failure_downloads": 0,
+          "image_urls": [
+            "https://blogfiles.pstatic.net/fixture/a.jpg?type=w3840",
+            "https://blogfiles.pstatic.net/fixture/b.jpg?type=w3840"
+          ],
+          "errors": [],
+          "elapsed_time": 42.5
+        },
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": 1900000004
+      },
+      "request": {
+        "op": "reject_dispatch",
+        "job_id": "00000000-0000-4000-8000-000000000010"
+      },
+      "response": {
+        "ok": true,
+        "next": "accepted",
+        "job": {
+          "job_id": "00000000-0000-4000-8000-000000000010",
+          "status": "completed",
+          "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+          "result": {
+            "total_images": 2,
+            "successful_downloads": 2,
+            "failure_downloads": 0,
+            "image_urls": [
+              "https://blogfiles.pstatic.net/fixture/a.jpg?type=w3840",
+              "https://blogfiles.pstatic.net/fixture/b.jpg?type=w3840"
+            ],
+            "errors": [],
+            "elapsed_time": 42.5
+          },
+          "created_at": 1900000000,
+          "parser": "ai",
+          "expires_at": 1900000480,
+          "dispatch_confirmed_at": null,
+          "worker_claimed_at": 1900000004
+        }
+      },
+      "stored_after": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "completed",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": {
+          "total_images": 2,
+          "successful_downloads": 2,
+          "failure_downloads": 0,
+          "image_urls": [
+            "https://blogfiles.pstatic.net/fixture/a.jpg?type=w3840",
+            "https://blogfiles.pstatic.net/fixture/b.jpg?type=w3840"
+          ],
+          "errors": [],
+          "elapsed_time": 42.5
+        },
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": 1900000004
       }
     },
     {

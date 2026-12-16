@@ -436,18 +436,16 @@ func TestWorkerRecordsOneModelCallAndOneSummaryForCompletedJob(t *testing.T) {
 	}
 	answer := fakeAnthropicAnswerReply(t, fakeCorrectAnswer, fakeAnthropicUsage{input: 2500, output: 8, cacheCreation: 50, cacheRead: 700})
 	server := newFakeAnthropicServer(t, func(int, []byte) fakeAnthropicReply { return answer })
-	store := newMemoryJobStore()
-	store.Seed(pending)
-	logger, logs := newCapturedLogs()
-	worker := NewWorker(store, newRealClientParser(t, server.URL, articleResponses, imageResponses),
-		fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, WithWorkerLogger(logger))
+	harness := newWorkerHarness(t, newRealClientParser(t, server.URL, articleResponses, imageResponses),
+		fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, claimedJobOf(pending, pending.CreatedAt+30))
+	logs := harness.logs
 
-	if err := worker.Handle(context.Background(), WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: pending.JobID}); err != nil {
+	if err := harness.handle(pending.JobID); err != nil {
 		t.Fatalf("worker 應完成事件：%v", err)
 	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusCompleted || job.Result == nil || !reflect.DeepEqual(job.Result.ImageURLs, wantURLs) {
-		t.Fatalf("任務應以 Go 驗證的網址完成：job=%+v err=%v", job, err)
+	requireOperations(t, harness.jobService, JobServiceOperationClaim, JobServiceOperationComplete)
+	if complete := harness.jobService.CallsOf(JobServiceOperationComplete)[0]; complete.result == nil || !reflect.DeepEqual(complete.result.ImageURLs, wantURLs) {
+		t.Fatalf("worker 應以 Go 驗證的網址送出 complete：%+v", complete)
 	}
 
 	records := logs.records(t)
@@ -518,18 +516,16 @@ func TestWorkerRecordsHTTPAttemptsIncludingSDKRetries(t *testing.T) {
 		}
 		return answer
 	})
-	store := newMemoryJobStore()
-	store.Seed(pending)
-	logger, logs := newCapturedLogs()
-	worker := NewWorker(store, newRealClientParser(t, server.URL, articleResponses, imageResponses),
-		fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, WithWorkerLogger(logger))
+	harness := newWorkerHarness(t, newRealClientParser(t, server.URL, articleResponses, imageResponses),
+		fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, claimedJobOf(pending, pending.CreatedAt+30))
+	logs := harness.logs
 
-	if err := worker.Handle(context.Background(), WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: pending.JobID}); err != nil {
+	if err := harness.handle(pending.JobID); err != nil {
 		t.Fatalf("worker 應完成事件：%v", err)
 	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusCompleted || job.Result == nil || !reflect.DeepEqual(job.Result.ImageURLs, wantURLs) {
-		t.Fatalf("重試成功後任務應以 Go 驗證的網址完成：job=%+v err=%v", job, err)
+	requireOperations(t, harness.jobService, JobServiceOperationClaim, JobServiceOperationComplete)
+	if complete := harness.jobService.CallsOf(JobServiceOperationComplete)[0]; complete.result == nil || !reflect.DeepEqual(complete.result.ImageURLs, wantURLs) {
+		t.Fatalf("重試成功後 worker 應以 Go 驗證的網址送出 complete：%+v", complete)
 	}
 	if got := len(server.requestBodies()); got != wantServerRequests {
 		t.Fatalf("伺服器應收到 %d 次請求：got=%d", wantServerRequests, got)
@@ -548,7 +544,7 @@ func TestWorkerRecordsHTTPAttemptsIncludingSDKRetries(t *testing.T) {
 	requireNoSecretsInLogs(t, logs, fakeAnthropicTestKey)
 }
 
-// TestWorkerWritesNoModelCallRecordWhenArticleCannotBeRead 驗證文章讀不到時，worker 把任務保存為 failed 並帶白話的讀取失敗說明，
+// TestWorkerWritesNoModelCallRecordWhenArticleCannotBeRead 驗證文章讀不到時，worker 送 fail 並帶白話的讀取失敗說明，
 // 模型沒有被呼叫（伺服器沒收到任何請求），紀錄裡沒有模型呼叫紀錄，只有一筆合計紀錄，token 為 0。
 // spectra-scenario: backend-ai-photo-parser / Skip the model for an unreadable article
 func TestWorkerWritesNoModelCallRecordWhenArticleCannotBeRead(t *testing.T) {
@@ -559,23 +555,19 @@ func TestWorkerWritesNoModelCallRecordWhenArticleCannotBeRead(t *testing.T) {
 	}
 	answer := fakeAnthropicAnswerReply(t, fakeCorrectAnswer, fakeAnthropicUsage{input: 1, output: 1})
 	server := newFakeAnthropicServer(t, func(int, []byte) fakeAnthropicReply { return answer })
-	store := newMemoryJobStore()
-	store.Seed(pending)
-	logger, logs := newCapturedLogs()
-	worker := NewWorker(store, newRealClientParser(t, server.URL, articleResponses, map[string]parserHTTPResponse{}),
-		fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, WithWorkerLogger(logger))
+	harness := newWorkerHarness(t, newRealClientParser(t, server.URL, articleResponses, map[string]parserHTTPResponse{}),
+		fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, claimedJobOf(pending, pending.CreatedAt+30))
+	logs := harness.logs
 
-	if err := worker.Handle(context.Background(), WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: pending.JobID}); err != nil {
-		t.Fatalf("文章讀不到時 worker 應保存 failed 並完成事件：%v", err)
+	if err := harness.handle(pending.JobID); err != nil {
+		t.Fatalf("文章讀不到時 worker 應送 fail 並完成事件：%v", err)
 	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusFailed || job.Result == nil {
-		t.Fatalf("任務應為 failed：job=%+v err=%v", job, err)
-	}
-	// 讀不到文章時，任務只保存這個分類的固定說明
+	requireOperations(t, harness.jobService, JobServiceOperationClaim, JobServiceOperationFail)
+	fail := harness.jobService.CallsOf(JobServiceOperationFail)[0]
+	// 讀不到文章時，worker 只送這個分類的固定說明
 	const wantUserMessage = "無法讀取這篇文章，請確認網址是否正確，或稍後再試。"
-	if !reflect.DeepEqual(job.Result.Errors, []string{wantUserMessage}) || len(job.Result.ImageURLs) != 0 {
-		t.Fatalf("任務應帶白話的讀取失敗說明且不含照片：%+v", job.Result)
+	if fail.timedOut || fail.result == nil || !reflect.DeepEqual(fail.result.Errors, []string{wantUserMessage}) || len(fail.result.ImageURLs) != 0 {
+		t.Fatalf("fail 應帶白話的讀取失敗說明且不含照片：%+v", fail)
 	}
 	if got := len(server.requestBodies()); got != 0 {
 		t.Fatalf("文章讀不到時不得呼叫模型：requests=%d", got)
@@ -590,8 +582,8 @@ func TestWorkerWritesNoModelCallRecordWhenArticleCannotBeRead(t *testing.T) {
 }
 
 // TestWorkerRecordsRejectedModelCallWithoutLeakingAPIKey 驗證模型 API 拒絕（401）時，worker 改用 SmartEditor 圖片規則，
-// 任務仍以 Go 驗證的網址完成；紀錄寫下 api_error 的狀態碼與類型；即使上游錯誤訊息帶回金鑰原文，
-// 金鑰也不會進入紀錄或任務結果。
+// worker 仍以 Go 驗證的網址送 complete；紀錄寫下 api_error 的狀態碼與類型；即使上游錯誤訊息帶回金鑰原文，
+// 金鑰也不會進入紀錄或送出的結果。
 // spectra-scenario: backend-ai-photo-parser / Record the cause of a rejected model call
 func TestWorkerRecordsRejectedModelCallWithoutLeakingAPIKey(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
@@ -602,22 +594,21 @@ func TestWorkerRecordsRejectedModelCallWithoutLeakingAPIKey(t *testing.T) {
 	// 模擬異常的上游錯誤訊息把金鑰原文帶回來：紀錄與任務結果都不能出現它。
 	rejected := fakeAnthropicErrorReply(t, 401, "authentication_error", "invalid x-api-key: "+fakeAnthropicTestKey, nil)
 	server := newFakeAnthropicServer(t, func(int, []byte) fakeAnthropicReply { return rejected })
-	store := newMemoryJobStore()
-	store.Seed(pending)
-	logger, logs := newCapturedLogs()
-	worker := NewWorker(store, newRealClientParser(t, server.URL, articleResponses, imageResponses),
-		fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, WithWorkerLogger(logger))
+	harness := newWorkerHarness(t, newRealClientParser(t, server.URL, articleResponses, imageResponses),
+		fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, claimedJobOf(pending, pending.CreatedAt+30))
+	logs := harness.logs
 
-	if err := worker.Handle(context.Background(), WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: pending.JobID}); err != nil {
+	if err := harness.handle(pending.JobID); err != nil {
 		t.Fatalf("模型拒絕時 worker 應改用規則並完成事件：%v", err)
 	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusCompleted || job.Result == nil || !reflect.DeepEqual(job.Result.ImageURLs, wantURLs) || len(job.Result.Errors) != 0 {
-		t.Fatalf("改用規則後任務應以 Go 驗證的網址完成：job=%+v err=%v", job, err)
+	requireOperations(t, harness.jobService, JobServiceOperationClaim, JobServiceOperationComplete)
+	complete := harness.jobService.CallsOf(JobServiceOperationComplete)[0]
+	if complete.result == nil || !reflect.DeepEqual(complete.result.ImageURLs, wantURLs) || len(complete.result.Errors) != 0 {
+		t.Fatalf("改用規則後 worker 應以 Go 驗證的網址送出 complete：%+v", complete)
 	}
-	storedJob, err := json.Marshal(job)
-	if err != nil || strings.Contains(string(storedJob), fakeAnthropicTestKey) {
-		t.Fatalf("保存的任務不可含金鑰：err=%v", err)
+	sentResult, err := json.Marshal(complete.result)
+	if err != nil || strings.Contains(string(sentResult), fakeAnthropicTestKey) {
+		t.Fatalf("送出的結果不可含金鑰：err=%v", err)
 	}
 
 	calls := recordsWithEvent(logs.records(t), "model_call")
@@ -646,8 +637,6 @@ func TestWorkerRecordsRejectedModelCallWithoutLeakingAPIKey(t *testing.T) {
 // 以及帶有照片數、耗時與 token 合計的任務合計紀錄。
 func TestWorkerSummaryReportsParserObservationsForFailedJob(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
-	store := newMemoryJobStore()
-	store.Seed(pending)
 	parser := &stateTestParser{
 		err: errNoVerifiedPhotos,
 		diagnostics: ParseDiagnostics{
@@ -659,11 +648,11 @@ func TestWorkerSummaryReportsParserObservationsForFailedJob(t *testing.T) {
 			Elapsed:          2500 * time.Millisecond,
 		},
 	}
-	logger, logs := newCapturedLogs()
-	worker := NewWorker(store, parser, fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, WithWorkerLogger(logger))
+	harness := newWorkerHarness(t, parser, fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, claimedJobOf(pending, pending.CreatedAt+30))
+	logs := harness.logs
 
-	if err := worker.Handle(context.Background(), WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: pending.JobID}); err != nil {
-		t.Fatalf("解析失敗應保存 failed 並完成事件：%v", err)
+	if err := harness.handle(pending.JobID); err != nil {
+		t.Fatalf("解析失敗應送 fail 並完成事件：%v", err)
 	}
 	calls := recordsWithEvent(logs.records(t), "model_call")
 	if len(calls) != 1 || calls[0]["outcome"] != "unverifiable" || calls[0]["level"] != "WARN" {
@@ -681,20 +670,19 @@ func TestWorkerSummaryReportsParserObservationsForFailedJob(t *testing.T) {
 	}
 }
 
-// TestWorkerLogsSummaryForJobExpiredBeforeParsing 驗證任務在開始解析前就已逾期時不會啟動解析，
-// 仍會寫一筆合計紀錄，且沒有模型呼叫與 token 用量。
+// TestWorkerLogsSummaryForJobExpiredBeforeParsing 驗證認領時任務服務回報任務已逾期 (expired) 時不會啟動解析，
+// 不送 complete 或 fail，仍會寫一筆狀態為 failed 的合計紀錄，且沒有模型呼叫與 token 用量。
 func TestWorkerLogsSummaryForJobExpiredBeforeParsing(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
-	pending.ExpiresAt = pending.CreatedAt + 30
-	store := newMemoryJobStore()
-	store.Seed(pending)
 	parser := &countingParser{}
-	logger, logs := newCapturedLogs()
-	worker := NewWorker(store, parser, fixedClock{now: time.Unix(pending.ExpiresAt, 0).UTC()}, WithWorkerLogger(logger))
+	harness := newWorkerHarness(t, parser, fixedClock{now: time.Unix(pending.ExpiresAt, 0).UTC()}, claimedJobOf(pending, pending.CreatedAt+30))
+	harness.jobService.claimReplies = []claimReply{claimErrorReply(stubRuleError(JobServiceOperationClaim, JobServiceErrorCodeExpired))}
+	logs := harness.logs
 
-	if err := worker.Handle(context.Background(), WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: pending.JobID}); err != nil || parser.calls.Load() != 0 {
+	if err := harness.handle(pending.JobID); err != nil || parser.calls.Load() != 0 {
 		t.Fatalf("逾期任務不應啟動解析：err=%v calls=%d", err, parser.calls.Load())
 	}
+	requireOperations(t, harness.jobService, JobServiceOperationClaim)
 	summary := requireOneSummary(t, logs, pending.JobID, "failed")
 	if numberField(t, summary, "total_input_tokens") != 0 || len(recordsWithEvent(logs.records(t), "model_call")) != 0 {
 		t.Fatalf("沒有解析就不會有模型呼叫與用量：%s", logs.text())
@@ -760,18 +748,16 @@ func TestWorkerRecordsSelectionSourceAndDifferences(t *testing.T) {
 	}
 	answer := fakeAnthropicAnswerReply(t, selectionAnswer(allIDs...), fakeAnthropicUsage{input: 4000, output: 90})
 	server := newFakeAnthropicServer(t, func(int, []byte) fakeAnthropicReply { return answer })
-	store := newMemoryJobStore()
-	store.Seed(pending)
-	logger, logs := newCapturedLogs()
-	worker := NewWorker(store, newRealClientParser(t, server.URL, articleResponses, imageResponses),
-		fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, WithWorkerLogger(logger))
+	harness := newWorkerHarness(t, newRealClientParser(t, server.URL, articleResponses, imageResponses),
+		fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, claimedJobOf(pending, pending.CreatedAt+30))
+	logs := harness.logs
 
-	if err := worker.Handle(context.Background(), WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: pending.JobID}); err != nil {
+	if err := harness.handle(pending.JobID); err != nil {
 		t.Fatalf("worker 應完成事件：%v", err)
 	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusCompleted || job.Result == nil || !reflect.DeepEqual(job.Result.ImageURLs, wantURLs) {
-		t.Fatalf("任務應以 Go 驗證的 23 張網址完成：job=%+v err=%v", job, err)
+	requireOperations(t, harness.jobService, JobServiceOperationClaim, JobServiceOperationComplete)
+	if complete := harness.jobService.CallsOf(JobServiceOperationComplete)[0]; complete.result == nil || !reflect.DeepEqual(complete.result.ImageURLs, wantURLs) {
+		t.Fatalf("worker 應以 Go 驗證的 23 張網址送出 complete：%+v", complete)
 	}
 
 	summary := requireOneSummary(t, logs, pending.JobID, "completed")

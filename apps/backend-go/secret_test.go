@@ -448,7 +448,7 @@ func TestSecretReadFailureMakesWorkerParserUnavailable(t *testing.T) {
 	getter := &fakeSecretGetter{err: errors.New(testUnrecognizedSecretErrorText)}
 
 	parser, setupErr := newProductionPhotoParser(context.Background(), env, fixedSecretClient(getter))
-	worker := workerWithProductionParser(newMemoryJobStore(), fixedClock{now: time.Unix(1_700_000_000, 0).UTC()}, parser, setupErr)
+	worker := workerWithProductionParser(newFakeJobService(t), fixedClock{now: time.Unix(1_700_000_000, 0).UTC()}, parser, setupErr)
 
 	if worker.ParserReady() {
 		t.Fatal("讀取 secret 失敗時，worker 應視為解析器尚未就緒")
@@ -519,14 +519,14 @@ func secretReadLoader(env func(string) string, client secretValueGetter, recover
 // newWorkerAfterFailedSecretRead 組出「啟動時讀取 secret 暫時失敗」的 worker：
 // 啟動時的讀取與之後的每次重讀都走 secretReadLoader，讀取恢復後解析器是 recovered。
 // 啟動時的讀取沒有失敗，或失敗原因不是 secret_read_failed 時，讓測試失敗。
-func newWorkerAfterFailedSecretRead(t *testing.T, store JobRepository, clock Clock, client secretValueGetter, recovered PhotoParser, options ...WorkerOption) *Worker {
+func newWorkerAfterFailedSecretRead(t *testing.T, jobService JobServiceClient, clock Clock, client secretValueGetter, recovered PhotoParser, options ...WorkerOption) *Worker {
 	t.Helper()
 	load := secretReadLoader(reloadTestEnv(), client, recovered)
 	_, setupErr := load(context.Background())
 	if parserSetupCategory(setupErr) != "secret_read_failed" {
 		t.Fatalf("啟動時的讀取應以 secret_read_failed 失敗：%v", setupErr)
 	}
-	return workerWithProductionParser(store, clock, nil, setupErr, append(options, WithParserReloader(load))...)
+	return workerWithProductionParser(jobService, clock, nil, setupErr, append(options, WithParserReloader(load))...)
 }
 
 // TestWorkerRereadsSecretAfterCooldown 驗證啟動時讀取 secret 暫時失敗後：冷卻時間內的檢查不會重讀，
@@ -535,7 +535,7 @@ func TestWorkerRereadsSecretAfterCooldown(t *testing.T) {
 	getter := &fakeSecretGetter{err: errors.New(reloadTestThrottledMessage)}
 	clock := &advancingClock{now: time.Unix(1_700_000_000, 0).UTC()}
 	recovered := &countingParser{}
-	worker := newWorkerAfterFailedSecretRead(t, newMemoryJobStore(), clock, getter, recovered)
+	worker := newWorkerAfterFailedSecretRead(t, newFakeJobService(t), clock, getter, recovered)
 	if ready := worker.ParserReady(); ready || getter.calls != 1 {
 		t.Fatalf("啟動時讀取失敗，解析器應尚未就緒且只讀取過一次：ready=%v calls=%d", ready, getter.calls)
 	}
@@ -575,7 +575,7 @@ func TestWorkerRereadsSecretAfterCooldown(t *testing.T) {
 func TestWorkerRestartsCooldownAfterFailedReread(t *testing.T) {
 	getter := &fakeSecretGetter{err: errors.New(reloadTestThrottledMessage)}
 	clock := &advancingClock{now: time.Unix(1_700_000_000, 0).UTC()}
-	worker := newWorkerAfterFailedSecretRead(t, newMemoryJobStore(), clock, getter, &countingParser{})
+	worker := newWorkerAfterFailedSecretRead(t, newFakeJobService(t), clock, getter, &countingParser{})
 
 	clock.Advance(reloadTestPastCooldown)
 	if ready := worker.ParserReady(); ready || getter.calls != 2 {
@@ -639,7 +639,7 @@ func TestWorkerNeverRereadsPermanentSetupErrors(t *testing.T) {
 
 			loads := 0
 			clock := &advancingClock{now: time.Unix(1_700_000_000, 0).UTC()}
-			worker := workerWithProductionParser(newMemoryJobStore(), clock, nil, setupErr,
+			worker := workerWithProductionParser(newFakeJobService(t), clock, nil, setupErr,
 				WithParserReloader(func(context.Context) (PhotoParser, error) {
 					loads++
 					return &countingParser{}, nil
@@ -672,7 +672,7 @@ func TestWorkerReadsSecretOnceForConcurrentRequests(t *testing.T) {
 	}
 	clock := &advancingClock{now: time.Unix(1_700_000_000, 0).UTC()}
 	transientErr := newParserSetupError(setupCategorySecretReadFailed, secretReadFailedMessage)
-	worker := workerWithProductionParser(newMemoryJobStore(), clock, nil, transientErr,
+	worker := workerWithProductionParser(newFakeJobService(t), clock, nil, transientErr,
 		WithParserReloader(secretReadLoader(reloadTestEnv(), getter, &countingParser{})))
 	clock.Advance(reloadTestPastCooldown)
 

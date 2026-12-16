@@ -317,7 +317,7 @@ func (v *environmentView) inlinePolicyStatements(t *testing.T, roleID, policyNam
 }
 
 // policyStatement 是 IAM 政策文件裡的一個 statement，Action、Resource 與 Condition 的值一律整理成清單，
-// 這樣模板寫成單一字串或清單都能和預期的內容比對。
+// 這樣模板寫成單一字串或清單都能和預期的內容比對；Resource 直接匯入其他 stack 的值時，整理成 ${ImportValue:名稱} 的文字 (見 asResourceList)。
 type policyStatement struct {
 	// Sid 是 statement 的識別名稱；沒有寫時是空字串。
 	Sid string
@@ -362,8 +362,8 @@ func decodeStatements(document any) ([]policyStatement, error) {
 		if statement.Actions, ok = asStringList(item["Action"]); !ok {
 			return nil, fmt.Errorf("第 %d 個 statement 的 Action 不是字串或字串清單：%s", index+1, describeValue(item["Action"]))
 		}
-		if statement.Resources, ok = asStringList(item["Resource"]); !ok {
-			return nil, fmt.Errorf("第 %d 個 statement 的 Resource 不是字串或字串清單：%s", index+1, describeValue(item["Resource"]))
+		if statement.Resources, ok = asResourceList(item["Resource"]); !ok {
+			return nil, fmt.Errorf("第 %d 個 statement 的 Resource 不是字串、字串清單或匯入的值 (Fn::ImportValue)：%s", index+1, describeValue(item["Resource"]))
 		}
 		if rawCondition, hasCondition := item["Condition"]; hasCondition {
 			condition, err := decodeCondition(rawCondition)
@@ -471,6 +471,48 @@ func asStringList(value any) ([]string, bool) {
 		return items, true
 	}
 	return nil, false
+}
+
+// importedValueText 判斷值是不是只含 Fn::ImportValue 一個鍵、值是字串的 mapping (化簡後的 Fn::ImportValue 長這樣，見 renderIntrinsic)；
+// 是的話回傳 ${ImportValue:名稱} 的文字 (寫法與放在 Fn::Sub 變數裡的匯入相同，見 importPlaceholderOpen) 與 true，否則回傳 ("", false)。
+func importedValueText(value any) (string, bool) {
+	fields, isObject := value.(map[string]any)
+	if !isObject || len(fields) != 1 {
+		return "", false
+	}
+	name, isText := fields["Fn::ImportValue"].(string)
+	if !isText {
+		return "", false
+	}
+	return importPlaceholderOpen + name + "}", true
+}
+
+// asResourceList 把 statement 的 Resource 整理成 []string：規則同 asStringList (字串、字串清單，單一字串當成只有一個項目的清單)，
+// 另外接受直接匯入其他 stack 的值 (例如任務服務函式的 ARN)：Resource 本身，或清單裡的某個項目，是只含 Fn::ImportValue 一個鍵、值是字串的 mapping 時，
+// 轉成 ${ImportValue:名稱} 的文字 (見 importedValueText)。
+// 這個寬鬆只給 Resource：Action 與 Condition 仍然只用 asStringList，不接受匯入的值，因為匯入的值只可能是資源的名稱或 ARN。
+// 值是別種型別，或清單裡有不是字串也不是匯入的項目時回傳 (nil, false)。
+func asResourceList(value any) ([]string, bool) {
+	if text, isImport := importedValueText(value); isImport {
+		return []string{text}, true
+	}
+	items, isList := value.([]any)
+	if !isList {
+		return asStringList(value)
+	}
+	resources := make([]string, 0, len(items))
+	for _, element := range items {
+		if text, isImport := importedValueText(element); isImport {
+			resources = append(resources, text)
+			continue
+		}
+		text, isText := element.(string)
+		if !isText {
+			return nil, false
+		}
+		resources = append(resources, text)
+	}
+	return resources, true
 }
 
 // sortedFieldNames 回傳 mapping 全部的鍵並排序，用來確認屬性「剛好是這幾個，不多也不少」。

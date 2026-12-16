@@ -169,21 +169,22 @@ func TestParserSettingsAcceptThreeApprovedImageHosts(t *testing.T) {
 }
 
 // TestProductionWorkerKeepsUnavailableParserAsNilInterface 驗證 production parser 建立失敗時，worker 內的 parser 維持真正的 nil，
-// 任務因此被收斂為失敗，且不會被認領。
+// 事件因此先認領任務再送 fail (不是呼叫一個 nil 的解析器)，之後正常結束。
 func TestProductionWorkerKeepsUnavailableParserAsNilInterface(t *testing.T) {
 	job := loadAIPhotoJobFixtures(t)["new_pending"]
-	store := newMemoryJobStore()
-	store.Seed(job)
-	worker := workerWithProductionParser(store, fixedClock{now: time.Unix(job.CreatedAt+30, 0).UTC()}, nil, errors.New("缺少 AI 設定"))
+	jobService := newFakeJobService(t)
+	jobService.claimReplies = []claimReply{claimedReply(claimedJobOf(job, job.CreatedAt+30))}
+	worker := workerWithProductionParser(jobService, fixedClock{now: time.Unix(job.CreatedAt+30, 0).UTC()}, nil, errors.New("缺少 AI 設定"))
 	if worker.parser != nil {
 		t.Fatalf("setup 失敗的 production parser 必須維持真正 nil：%T", worker.parser)
 	}
-	err := worker.Handle(context.Background(), WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: job.JobID})
+	err := worker.Handle(makeWorkerContext(), workerEventFor(job.JobID))
 	if err != nil {
-		t.Fatalf("缺少 parser 設定時應把任務收斂為失敗並正常結束：%v", err)
+		t.Fatalf("缺少 parser 設定時應認領任務並送 fail 後正常結束：%v", err)
 	}
-	stored, _, readErr := store.Get(context.Background(), job.JobID)
-	if readErr != nil || stored.WorkerClaimedAt != nil || stored.Status != jobStatusFailed {
-		t.Fatalf("缺少 parser 設定時任務應為失敗且未被認領：job=%+v err=%v", stored, readErr)
+	requireOperations(t, jobService, JobServiceOperationClaim, JobServiceOperationFail)
+	fail := jobService.CallsOf(JobServiceOperationFail)[0]
+	if fail.timedOut || fail.result == nil || len(fail.result.Errors) != 1 || fail.result.Errors[0] != wantParserUnavailableMessage {
+		t.Fatalf("缺少 parser 設定時應送出解析器不可用的說明：%+v", fail)
 	}
 }

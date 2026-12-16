@@ -63,7 +63,7 @@ const (
 
 // 提交入口寫進結構化紀錄用的事件名稱。欄位 event 讓 CloudWatch Logs Insights 可以直接篩選紀錄種類。
 const (
-	// logEventSubmitRejected 是提交入口沒有受理請求 (回 4xx 或 503，或重送已逾期未受理的任務而收斂為失敗的 500) 時那一筆紀錄的事件名稱；
+	// logEventSubmitRejected 是提交入口沒有受理請求 (回 4xx 或 503) 時那一筆紀錄的事件名稱；
 	// 欄位 reason 說明是哪一種情況，使用者看到的白話說明背後的技術原因由它查證。
 	logEventSubmitRejected = "submit_rejected"
 )
@@ -76,41 +76,25 @@ const (
 	submitReasonRouteNotFound = "route_not_found"
 	// submitReasonMethodNotAllowed 代表請求方法不是 POST。
 	submitReasonMethodNotAllowed = "method_not_allowed"
-	// submitReasonDependencyMissing 代表提交入口缺少儲存、派送器或時鐘，尚未設定完成。
+	// submitReasonDependencyMissing 代表提交入口缺少任務服務客戶端或派送器，尚未設定完成。
 	submitReasonDependencyMissing = "dependency_missing"
 	// submitReasonParserNotReady 代表 AI 解析器尚未就緒 (沒有提供檢查、設定有誤或讀取 secret 暫時失敗)。
 	submitReasonParserNotReady = "parser_not_ready"
 	// submitReasonInvalidRequest 代表請求本文、文章網址或 Idempotency-Key 沒有通過驗證；細節寫在 detail 欄位。
 	submitReasonInvalidRequest = "invalid_request"
-	// submitReasonKeyBoundToOtherJob 代表同一把 Idempotency-Key 已綁定其他任務，或綁定的不是 AI 任務。
+	// submitReasonKeyBoundToOtherJob 代表同一把 Idempotency-Key 已綁定其他任務 (任務服務回 conflict，不符的欄位是 parser)。
 	submitReasonKeyBoundToOtherJob = "key_bound_to_other_job"
-	// submitReasonKeyUsedForOtherArticle 代表同一把 Idempotency-Key 已用於另一篇文章。
+	// submitReasonKeyUsedForOtherArticle 代表同一把 Idempotency-Key 已用於另一篇文章 (任務服務回 conflict，不符的欄位是 blog_url)。
 	submitReasonKeyUsedForOtherArticle = "key_used_for_other_article"
-	// submitReasonStoreReadFailed 代表暫時讀不到任務。
-	submitReasonStoreReadFailed = "store_read_failed"
-	// submitReasonStoreCreateFailed 代表暫時無法建立任務。
-	submitReasonStoreCreateFailed = "store_create_failed"
-	// submitReasonCreateContention 代表建立任務時反覆遇到競爭，超過重試次數。
-	submitReasonCreateContention = "create_contention"
-	// submitReasonReplayNotDispatchable 代表重送的任務不在可派送的狀態 (不是處理中也不是失敗，又沒有受理紀錄)，所以不再派送。
-	submitReasonReplayNotDispatchable = "replay_not_dispatchable"
-	// submitReasonExpiredOnReplay 代表重送時發現任務已逾期，又沒有派送確認也沒有 worker 認領，
-	// 已收斂為逾時失敗並回 500；這是正常收斂，不是錯誤。
-	submitReasonExpiredOnReplay = "expired_on_replay"
-	// submitReasonExpireSaveFailed 代表重送時發現任務已逾期未受理，但暫時無法把它保存為逾時失敗。
-	submitReasonExpireSaveFailed = "expire_save_failed"
-	// submitReasonExpireContention 代表重送時發現任務已逾期未受理，但把它保存為逾時失敗時反覆遇到競爭，超過重試次數。
-	submitReasonExpireContention = "expire_contention"
-	// submitReasonConfirmStateChanged 代表派送已確認，但任務已不是處理中 (例如已逾期或已失敗)，需要呼叫端重送。
-	submitReasonConfirmStateChanged = "confirm_state_changed"
-	// submitReasonConfirmSaveFailed 代表派送已確認，但暫時無法保存確認時間。
-	submitReasonConfirmSaveFailed = "confirm_save_failed"
-	// submitReasonConfirmContention 代表派送已確認，但保存確認時間時反覆遇到競爭，超過重試次數。
-	submitReasonConfirmContention = "confirm_contention"
-	// submitReasonRejectionSaveFailed 代表派送被確定拒絕，但任務狀態無法安全更新為失敗。
-	submitReasonRejectionSaveFailed = "rejection_save_failed"
-	// submitReasonRejectionContention 代表派送被確定拒絕，但把任務更新為失敗時反覆遇到競爭，超過重試次數。
-	submitReasonRejectionContention = "rejection_contention"
+	// submitReasonJobServiceRuleError 代表任務服務回了提交入口無法處理的規則錯誤 (conflict 以外的代號，例如 unavailable、
+	// not_found、bad_request)；欄位 job_service_operation 是呼叫的操作，job_service_outcome 是錯誤代號。
+	submitReasonJobServiceRuleError = "job_service_rule_error"
+	// submitReasonJobServiceCallFailed 代表呼叫任務服務本身失敗 (被節流、函式錯誤、逾時、連線錯誤或回應形狀不對)；
+	// 欄位 job_service_operation 是呼叫的操作，job_service_outcome 是失敗的分類。
+	submitReasonJobServiceCallFailed = "job_service_call_failed"
+	// submitReasonJobServiceUnexpectedNext 代表任務服務回的 next 不是這個操作該有的值 (例如確認派送回了要求再派送)，
+	// 提交入口不猜測，回可重試的 503；欄位 job_service_operation 是呼叫的操作。
+	submitReasonJobServiceUnexpectedNext = "job_service_unexpected_next"
 )
 
 // submissionRequest 是請求本文的 JSON 格式，只允許 blog_url 一個欄位。
@@ -134,7 +118,7 @@ type apiResponse struct {
 //   - 400：文章網址不合格 (請使用者換網址)，或請求格式、Idempotency-Key 無效 (請使用者重新整理後再試)。
 //   - 404、405：API 路徑或 HTTP 方法不對。
 //   - 409：同一把 Idempotency-Key 已綁定其他文章或其他任務。
-//   - 503：解析器尚未就緒、暫時無法讀寫 S3，或派送結果不明；可用同一把 Idempotency-Key 重試。
+//   - 503：解析器尚未就緒、暫時無法呼叫任務服務、整體時間用完，或派送結果不明；可用同一把 Idempotency-Key 重試。
 //   - 500：任務已確定失敗 (例如派送被確定拒絕)，回傳已保存的錯誤說明。
 //
 // 所有回應的 error 都是一般使用者看得懂、能照做的白話說明，不提內部用語；
@@ -149,7 +133,7 @@ func (s *Submitter) Handle(ctx context.Context, request events.APIGatewayV2HTTPR
 	if request.RequestContext.HTTP.Method != http.MethodPost {
 		return s.reject(slog.LevelInfo, http.StatusMethodNotAllowed, methodNotAllowedMessage, "", submitReasonMethodNotAllowed)
 	}
-	if s == nil || s.store == nil || s.dispatcher == nil || s.clock == nil {
+	if s == nil || s.jobService == nil || s.dispatcher == nil {
 		return s.busy("", submitReasonDependencyMissing)
 	}
 	if s.parser == nil || !s.parser.ParserReady() {
@@ -388,7 +372,7 @@ func invokedFunctionARN(ctx context.Context) string {
 }
 
 // normalizeUUID 驗證 UUID (標準寫法、版本 1 到 8、RFC 變體) 並轉成小寫，
-// 讓 job_id 的寫法固定，可以直接當 S3 路徑的一部分。
+// 讓 job_id 的寫法固定，任務服務要求小寫 UUID，Python 也以它組出任務的存放位置。
 func normalizeUUID(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if !canonicalUUIDPattern.MatchString(value) {

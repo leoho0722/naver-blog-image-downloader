@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	lambdaapi "github.com/aws/aws-sdk-go-v2/service/lambda"
@@ -14,25 +13,23 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-// TestLambdaServerFaultIsUnknownAndInvokeDoesNotRetry 驗證 Lambda 服務端錯誤視為結果不明：回 503、任務維持處理中；
-// Invoke 使用目前的 alias ARN 與非同步模式，且停用 SDK 自動重送。
+// TestLambdaServerFaultIsUnknownAndInvokeDoesNotRetry 驗證 Lambda 服務端錯誤視為結果不明：回 503，除了 create 之外
+// 不呼叫任務服務 (任務維持處理中)；Invoke 使用目前的 alias ARN 與非同步模式，且停用 SDK 自動重送。
 // spectra-scenario: backend-ai-photo-parser / Keep a throttled dispatch retryable
 func TestLambdaServerFaultIsUnknownAndInvokeDoesNotRetry(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	pending := fixtures["new_pending"]
 	server := lambdaHTTPResponseError(http.StatusInternalServerError, "ServiceException", smithy.FaultServer)
 	invoke := &fakeLambdaInvoker{err: server}
-	store := newMemoryJobStore()
+	jobService := newFakeJobService(t)
+	jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
 	functionARN := "arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"
-	response := NewSubmitter(store, NewLambdaDispatcher(invoke), fixedClock{now: time.Unix(pending.CreatedAt, 0)}, readyParser).
+	response := NewSubmitter(jobService, NewLambdaDispatcher(invoke), readyParser).
 		Handle(makeLambdaContext(functionARN), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
 	if response.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("Lambda server fault 應保留為未知結果並回覆 503，實際為 %d", response.StatusCode)
 	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusProcessing || job.Result != nil || job.DispatchConfirmedAt != nil {
-		t.Fatalf("Lambda server fault 不得把任務標記 failed：job=%+v err=%v", job, err)
-	}
+	requireOperations(t, jobService, JobServiceOperationCreate)
 	if invoke.input == nil || aws.ToString(invoke.input.FunctionName) != functionARN || invoke.input.InvocationType != lambdatypes.InvocationTypeEvent {
 		t.Fatalf("Invoke 必須使用目前 alias ARN 與非同步模式：%+v", invoke.input)
 	}
@@ -41,46 +38,40 @@ func TestLambdaServerFaultIsUnknownAndInvokeDoesNotRetry(t *testing.T) {
 	}
 }
 
-// TestLambdaServerStatusIsUnknown 驗證 Lambda 沒有回傳錯誤、但狀態碼是 500 時，同樣視為結果不明：回 503，任務維持處理中。
+// TestLambdaServerStatusIsUnknown 驗證 Lambda 沒有回傳錯誤、但狀態碼是 500 時，同樣視為結果不明：回 503，除了 create 之外不呼叫任務服務。
 // spectra-scenario: backend-ai-photo-parser / Keep a throttled dispatch retryable
 func TestLambdaServerStatusIsUnknown(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	pending := fixtures["new_pending"]
 	invoke := &fakeLambdaInvoker{output: &lambdaapi.InvokeOutput{StatusCode: http.StatusInternalServerError}}
-	store := newMemoryJobStore()
-	response := NewSubmitter(store, NewLambdaDispatcher(invoke), fixedClock{now: time.Unix(pending.CreatedAt, 0)}, readyParser).
+	jobService := newFakeJobService(t)
+	jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+	response := NewSubmitter(jobService, NewLambdaDispatcher(invoke), readyParser).
 		Handle(makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
 	if response.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("Lambda server 狀態應保留為未知結果並回覆 503，實際為 %d", response.StatusCode)
 	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusProcessing || job.Result != nil || job.DispatchConfirmedAt != nil {
-		t.Fatalf("Lambda server 狀態不得把任務標記 failed：job=%+v err=%v", job, err)
-	}
+	requireOperations(t, jobService, JobServiceOperationCreate)
 }
 
-// TestLambdaHTTP403IsExplicitDispatchRejection 驗證權限不足 (HTTP 403) 視為確定拒絕：回 500、任務保存為 failed，
-// 且 Invoke 停用 SDK 自動重送。
+// TestLambdaHTTP403IsExplicitDispatchRejection 驗證權限不足 (HTTP 403) 視為確定拒絕：呼叫任務服務的 reject_dispatch，
+// 它回 failed 就回 500 與它保存的說明，且 Invoke 停用 SDK 自動重送。
 // spectra-scenario: backend-ai-photo-parser / Report a background dispatch failure
 func TestLambdaHTTP403IsExplicitDispatchRejection(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	pending := fixtures["new_pending"]
 	invoke := &fakeLambdaInvoker{err: lambdaHTTPResponseError(http.StatusForbidden, "AccessDeniedException", smithy.FaultUnknown)}
-	store := newMemoryJobStore()
-	response := NewSubmitter(store, NewLambdaDispatcher(invoke), fixedClock{now: time.Unix(pending.CreatedAt, 0)}, readyParser).
+	jobService := newFakeJobService(t)
+	jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+	jobService.rejectDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextFailed, failedJobWithMessage(pending, wantDispatchRejectedMessage))}
+	response := NewSubmitter(jobService, NewLambdaDispatcher(invoke), readyParser).
 		Handle(makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
 	if response.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("權限不足（403）應視為明確拒絕並回 500，實際為 %d：%s", response.StatusCode, response.Body)
 	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusFailed || job.Result == nil || len(job.Result.Errors) == 0 {
-		t.Fatalf("權限不足（403）應持久化 failed：job=%+v err=%v", job, err)
-	}
-	if body := decodeAPIResponse(t, response); body.Error != wantDispatchRejectedMessage || body.Error != job.Result.Errors[0] {
-		t.Fatalf("500 回應應帶已持久化的白話錯誤說明：%+v", body)
-	}
-	if job.DispatchConfirmedAt != nil || job.WorkerClaimedAt != nil {
-		t.Fatalf("遭拒任務不可標記為已確認或已認領：%+v", job)
+	requireOperations(t, jobService, JobServiceOperationCreate, JobServiceOperationRejectDispatch)
+	if body := decodeAPIResponse(t, response); body.Error != wantDispatchRejectedMessage || body.JobID != "" || body.Status != "" {
+		t.Fatalf("500 回應應只帶任務服務保存的白話錯誤說明：%+v", body)
 	}
 	if invoke.retryer == nil || invoke.retryer.MaxAttempts() != 1 {
 		t.Fatalf("單次 Lambda Invoke 必須停用 SDK 重送：retryer=%T", invoke.retryer)
@@ -88,7 +79,7 @@ func TestLambdaHTTP403IsExplicitDispatchRejection(t *testing.T) {
 }
 
 // TestLambdaThrottleAndUpdateConflictKeepJobProcessing 驗證限流 (429) 與函式更新中 (409) 視為結果不明：
-// 回 503、任務維持處理中而不是 failed，Invoke 停用 SDK 自動重送。
+// 回 503，除了 create 之外不呼叫任務服務 (任務維持處理中，不是 failed)，Invoke 停用 SDK 自動重送。
 // spectra-scenario: backend-ai-photo-parser / Keep a throttled dispatch retryable
 func TestLambdaThrottleAndUpdateConflictKeepJobProcessing(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
@@ -107,8 +98,9 @@ func TestLambdaThrottleAndUpdateConflictKeepJobProcessing(t *testing.T) {
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			invoke := &fakeLambdaInvoker{err: testCase.err}
-			store := newMemoryJobStore()
-			response := NewSubmitter(store, NewLambdaDispatcher(invoke), fixedClock{now: time.Unix(pending.CreatedAt, 0)}, readyParser).
+			jobService := newFakeJobService(t)
+			jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+			response := NewSubmitter(jobService, NewLambdaDispatcher(invoke), readyParser).
 				Handle(makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
 			if response.StatusCode != http.StatusServiceUnavailable {
 				t.Fatalf("限流或函式更新中應視為結果不明並回 503，實際為 %d：%s", response.StatusCode, response.Body)
@@ -116,10 +108,7 @@ func TestLambdaThrottleAndUpdateConflictKeepJobProcessing(t *testing.T) {
 			if body := decodeAPIResponse(t, response); body.Error != wantServiceBusyMessage || body.JobID != "" || body.Status != "" {
 				t.Fatalf("503 回應只應帶白話的錯誤說明：%+v", body)
 			}
-			job, _, err := store.Get(context.Background(), pending.JobID)
-			if err != nil || job.Status != jobStatusProcessing || job.Result != nil || job.DispatchConfirmedAt != nil || job.WorkerClaimedAt != nil {
-				t.Fatalf("限流或函式更新中不得把任務標記 failed 或已確認：job=%+v err=%v", job, err)
-			}
+			requireOperations(t, jobService, JobServiceOperationCreate)
 			if invoke.retryer == nil || invoke.retryer.MaxAttempts() != 1 {
 				t.Fatalf("單次 Lambda Invoke 必須停用 SDK 重送：retryer=%T", invoke.retryer)
 			}
@@ -229,7 +218,10 @@ func TestDispatchFailureLogRecordsErrorCategoryOnly(t *testing.T) {
 	functionARN := "arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"
 	logger, logs := newCapturedLogs()
 	invoke := &fakeLambdaInvoker{err: lambdaHTTPResponseError(http.StatusForbidden, "AccessDeniedException", smithy.FaultUnknown)}
-	submitter := NewSubmitter(newMemoryJobStore(), NewLambdaDispatcher(invoke), fixedClock{now: time.Unix(pending.CreatedAt, 0).UTC()}, readyParser, WithSubmitterLogger(logger))
+	jobService := newFakeJobService(t)
+	jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+	jobService.rejectDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextFailed, failedJobWithMessage(pending, wantDispatchRejectedMessage))}
+	submitter := NewSubmitter(jobService, NewLambdaDispatcher(invoke), readyParser, WithSubmitterLogger(logger))
 
 	response := submitter.Handle(makeLambdaContext(functionARN), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
 	if response.StatusCode != http.StatusInternalServerError {
