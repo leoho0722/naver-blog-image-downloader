@@ -27,7 +27,7 @@ const (
 	// parserHTTPTimeout 是每次讀取 Naver 文章或圖片請求的時間上限。
 	parserHTTPTimeout = 15 * time.Second
 	// parserMaxWindow 是一次解析從開始到結束最長可用的時間。
-	// 任務有效時間（defaultJobLifetime）比它多出 2 分鐘，留給非同步事件排隊。
+	// 任務有效時間（8 分鐘，由任務服務在建立任務時決定）比它多出 2 分鐘，留給非同步事件排隊。
 	parserMaxWindow = 6 * time.Minute
 	// parserPublishReserve 是解析期限中預留給 worker 保存結果的時間。
 	// 解析實際可用的期限是 parserMaxWindow 扣掉它；worker 也會把任務期限 (expires_at) 與 Lambda 期限先扣掉它，再交給解析器。

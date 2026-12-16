@@ -48,10 +48,15 @@ func (h *lambdaHandler) Handle(ctx context.Context, raw json.RawMessage) (any, e
 	return h.submitter.Handle(ctx, request), nil
 }
 
-// newRuntimeHandler 讀取環境變數並建立正式環境的處理器：必須設定 S3_BUCKET_NAME，
-// AWS 憑證使用 Lambda 執行角色的預設憑證鏈；接著建立 S3 任務儲存、Lambda 派送器與 worker (含 AI 解析器，
+// newRuntimeHandler 讀取環境變數並建立正式環境的處理器：必須設定 JOB_SERVICE_FUNCTION_NAME (提交入口經任務服務存取任務)
+// 與 S3_BUCKET_NAME (背景 worker 仍直接讀寫 S3 任務)，任何一個沒有設定都回傳錯誤，由 main 改以空的處理器啟動；
+// AWS 憑證使用 Lambda 執行角色的預設憑證鏈；接著建立任務服務客戶端、S3 任務儲存、Lambda 派送器與 worker (含 AI 解析器，
 // 讀取 secret 暫時失敗時由 worker 在冷卻時間過後自行重讀，不必重新啟動 Lambda)。
 func newRuntimeHandler(ctx context.Context) (*lambdaHandler, error) {
+	jobServiceFunctionName := strings.TrimSpace(os.Getenv(jobServiceFunctionEnvName))
+	if jobServiceFunctionName == "" {
+		return nil, ErrJobServiceFunctionRequired
+	}
 	bucket := strings.TrimSpace(os.Getenv("S3_BUCKET_NAME"))
 	if bucket == "" {
 		return nil, ErrS3BucketRequired
@@ -64,18 +69,24 @@ func newRuntimeHandler(ctx context.Context) (*lambdaHandler, error) {
 	if err != nil {
 		return nil, err
 	}
-	dispatcher := NewLambdaDispatcher(lambdaapi.NewFromConfig(awsConfig))
+	lambdaClient := lambdaapi.NewFromConfig(awsConfig)
+	jobService, err := NewLambdaJobServiceClient(lambdaClient, jobServiceFunctionName)
+	if err != nil {
+		return nil, err
+	}
+	dispatcher := NewLambdaDispatcher(lambdaClient)
 	clock := systemClock{}
-	return assembleHandler(store, dispatcher, clock, NewProductionWorker(store, clock)), nil
+	return assembleHandler(jobService, dispatcher, NewProductionWorker(store, clock)), nil
 }
 
 // assembleHandler 把提交入口與背景 worker 接在一起。
 // 提交入口直接以 worker 的解析器狀態判斷能否受理，兩邊看到同一份解析器狀態：
 // 解析器設定有誤、或讀取 secret 暫時失敗還沒恢復時，提交入口回 503，不建立任務也不派送。
 // 提交入口的就緒檢查也會在冷卻時間過後觸發重讀 secret，讀取恢復後就能重新受理。
-func assembleHandler(store JobRepository, dispatcher BackgroundDispatcher, clock Clock, worker *Worker) *lambdaHandler {
+// 提交入口經 jobService 存取任務；worker 自己持有任務儲存，不經這裡。
+func assembleHandler(jobService JobServiceClient, dispatcher BackgroundDispatcher, worker *Worker) *lambdaHandler {
 	return &lambdaHandler{
-		submitter: NewSubmitter(store, dispatcher, clock, worker),
+		submitter: NewSubmitter(jobService, dispatcher, worker),
 		worker:    worker,
 	}
 }

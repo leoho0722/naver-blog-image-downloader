@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
@@ -54,9 +53,11 @@ func TestSubmitRejectsWithServiceUnavailableWhenParserNotConfigured(t *testing.T
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			store := newMemoryJobStore()
+			// workerStore 只給 worker 建構用 (worker 仍直接讀寫任務儲存)，提交入口經任務服務替身存取任務。
+			workerStore := newMemoryJobStore()
+			jobService := newFakeJobService(t)
 			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(store, dispatcher, clock, testCase.readiness(store))
+			submitter := NewSubmitter(jobService, dispatcher, testCase.readiness(workerStore))
 
 			response := submitter.Handle(makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
 			if response.StatusCode != http.StatusServiceUnavailable {
@@ -66,15 +67,15 @@ func TestSubmitRejectsWithServiceUnavailableWhenParserNotConfigured(t *testing.T
 			if body.Error != wantServiceBusyMessage || body.JobID != "" || body.Status != "" {
 				t.Fatalf("503 回應只應帶白話的錯誤說明，不可帶任務資料：%+v", body)
 			}
-			if store.Count() != 0 || dispatcher.CallCount() != 0 {
-				t.Fatalf("解析器尚未就緒時不應建立任務或派送：任務=%d 派送=%d", store.Count(), dispatcher.CallCount())
+			if jobService.CallCount() != 0 || dispatcher.CallCount() != 0 {
+				t.Fatalf("解析器尚未就緒時不應呼叫任務服務或派送：任務服務呼叫=%d 派送=%d", jobService.CallCount(), dispatcher.CallCount())
 			}
 		})
 	}
 }
 
 // TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter 驗證正式組裝的處理器，會把 worker 的解析器狀態接給提交入口：
-// 解析器設定失敗時提交回 503 且不建立任務，解析器就緒時回 202 並派送。
+// 解析器設定失敗時提交回 503 且不呼叫任務服務，解析器就緒時回 202 並派送 (呼叫 create 與 confirm_dispatch 各一次)。
 // spectra-scenario: backend-ai-photo-parser / Reject submissions while the parser is not configured
 func TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
@@ -91,8 +92,8 @@ func TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter(t *testing.T) {
 		worker func(store JobRepository) *Worker
 		// wantStatus 是預期的 HTTP 回應狀態碼。
 		wantStatus int
-		// wantJobs 是預期儲存裡最後的任務數量；零值代表不應建立任務。
-		wantJobs int
+		// wantJobServiceCalls 是預期任務服務收到的呼叫總數；零值代表不應呼叫任務服務。
+		wantJobServiceCalls int
 		// wantCalls 是預期的背景派送次數；零值代表不應派送。
 		wantCalls int
 	}{
@@ -108,16 +109,20 @@ func TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter(t *testing.T) {
 			worker: func(store JobRepository) *Worker {
 				return NewWorker(store, &countingParser{}, clock)
 			},
-			wantStatus: http.StatusAccepted,
-			wantJobs:   1,
-			wantCalls:  1,
+			wantStatus:          http.StatusAccepted,
+			wantJobServiceCalls: 2,
+			wantCalls:           1,
 		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			store := newMemoryJobStore()
+			// workerStore 只給 worker 建構用 (worker 仍直接讀寫任務儲存)，提交入口經任務服務替身存取任務。
+			workerStore := newMemoryJobStore()
+			jobService := newFakeJobService(t)
+			jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+			jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
 			dispatcher := &fakeDispatcher{}
-			handler := assembleHandler(store, dispatcher, clock, testCase.worker(store))
+			handler := assembleHandler(jobService, dispatcher, testCase.worker(workerStore))
 
 			result, handleErr := handler.Handle(context.Background(), rawRequest)
 			response, ok := result.(events.APIGatewayV2HTTPResponse)
@@ -127,15 +132,15 @@ func TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter(t *testing.T) {
 			if response.StatusCode != testCase.wantStatus {
 				t.Fatalf("預期回覆 %d，實際為 %d：%s", testCase.wantStatus, response.StatusCode, response.Body)
 			}
-			if store.Count() != testCase.wantJobs || dispatcher.CallCount() != testCase.wantCalls {
-				t.Fatalf("任務或派送數量不符：任務=%d 派送=%d", store.Count(), dispatcher.CallCount())
+			if jobService.CallCount() != testCase.wantJobServiceCalls || dispatcher.CallCount() != testCase.wantCalls {
+				t.Fatalf("任務服務呼叫或派送數量不符：任務服務呼叫=%d 派送=%d", jobService.CallCount(), dispatcher.CallCount())
 			}
 		})
 	}
 }
 
 // TestSubmitRoutesCleanAndMatchingStagePathsButRejectsOtherPrefixes 驗證路徑處理：沒有前綴、或前綴剛好等於 stage 名稱時受理，
-// 其他前綴回 404，不建立任務也不派送。
+// 其他前綴回 404，不呼叫任務服務也不派送。
 // spectra-scenario: backend-ai-photo-parser / Accept the named test stage route
 func TestSubmitRoutesCleanAndMatchingStagePathsButRejectsOtherPrefixes(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
@@ -158,28 +163,28 @@ func TestSubmitRoutesCleanAndMatchingStagePathsButRejectsOtherPrefixes(t *testin
 
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			store := newMemoryJobStore()
-			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(expected.CreatedAt, 0).UTC()}, readyParser)
+			harness := newSubmissionHarness(t)
+			harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, expected)}
+			harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
 			request := makeAPIGatewayRequest(expected.JobID, expected.BlogURL)
 			request.RawPath = testCase.rawPath
 			request.RequestContext.Stage = testCase.stage
 
-			response := submitter.Handle(makeLambdaContext(functionARN), request)
+			response := harness.submitter.Handle(makeLambdaContext(functionARN), request)
 			if response.StatusCode != testCase.wantStatus {
 				t.Fatalf("路徑 %q 預期回覆 %d，實際為 %d：%s", testCase.rawPath, testCase.wantStatus, response.StatusCode, response.Body)
 			}
 
 			if testCase.wantStatus == http.StatusAccepted {
 				body := decodeAPIResponse(t, response)
-				if body.JobID != expected.JobID || store.Count() != 1 || dispatcher.CallCount() != 1 {
-					t.Fatalf("合法路徑未進入 AI 提交：回應=%+v 任務=%d 派送=%d", body, store.Count(), dispatcher.CallCount())
+				if body.JobID != expected.JobID || len(harness.jobService.CallsOf(JobServiceOperationCreate)) != 1 || harness.dispatcher.CallCount() != 1 {
+					t.Fatalf("合法路徑未進入 AI 提交：回應=%+v 任務服務呼叫=%v 派送=%d", body, harness.jobService.Operations(), harness.dispatcher.CallCount())
 				}
 				return
 			}
 
-			if store.Count() != 0 || dispatcher.CallCount() != 0 {
-				t.Fatalf("不匹配的 stage 前綴不應建立任務或派送：任務=%d 派送=%d", store.Count(), dispatcher.CallCount())
+			if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
+				t.Fatalf("不匹配的 stage 前綴不應呼叫任務服務或派送：任務服務呼叫=%d 派送=%d", harness.jobService.CallCount(), harness.dispatcher.CallCount())
 			}
 		})
 	}
@@ -206,7 +211,7 @@ func TestNormalizeBlogURLCanonicalizesSupportedArticleForms(t *testing.T) {
 	}
 }
 
-// 四種常見的 Naver 分享網址都要正規化成同一個文章網址，並以它建立任務。
+// 四種常見的 Naver 分享網址都要正規化成同一個文章網址，並以它呼叫任務服務的 create。
 // spectra-scenario: backend-ai-photo-parser / Accept common Naver share URL forms / Normalize supported article URLs
 func TestSubmitNormalizesSupportedArticleURLForms(t *testing.T) {
 	const jobID = "00000000-0000-4000-8000-000000000001"
@@ -249,19 +254,20 @@ func TestSubmitNormalizesSupportedArticleURLForms(t *testing.T) {
 				t.Fatalf("網址 %q 預期正規化為 %q，實際為 %q", testCase.blogURL, testCase.wantStored, normalized)
 			}
 
-			store := newMemoryJobStore()
-			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(1_700_000_000, 0).UTC()}, readyParser)
-			response := submitter.Handle(
+			pending := loadAIPhotoJobFixtures(t)["new_pending"]
+			harness := newSubmissionHarness(t)
+			harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+			harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, loadAIPhotoJobFixtures(t)["claimed"])}
+			response := harness.submitter.Handle(
 				makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:test"),
 				makeAPIGatewayRequest(jobID, testCase.blogURL),
 			)
 			if response.StatusCode != http.StatusAccepted {
 				t.Fatalf("預期回覆 202，實際為 %d：%s", response.StatusCode, response.Body)
 			}
-			job, _, err := store.Get(context.Background(), jobID)
-			if err != nil || job.BlogURL != testCase.wantStored {
-				t.Fatalf("任務應保存正規化後的文章網址 %q：job=%+v err=%v", testCase.wantStored, job, err)
+			creates := harness.jobService.CallsOf(JobServiceOperationCreate)
+			if len(creates) != 1 || creates[0].jobID != jobID || creates[0].blogURL != testCase.wantStored {
+				t.Fatalf("create 應收到正規化後的文章網址 %q 與 Idempotency-Key：%+v", testCase.wantStored, creates)
 			}
 		})
 	}
@@ -298,7 +304,7 @@ func TestNormalizeBlogURLAcceptsHostAndQueryVariants(t *testing.T) {
 	}
 }
 
-// 部落格首頁、缺少或重複的文章參數，以及放寬格式後仍須擋下的主機、通訊協定、連接埠與路徑花招，都回 400 且不建立任務。
+// 部落格首頁、缺少或重複的文章參數，以及放寬格式後仍須擋下的主機、通訊協定、連接埠與路徑花招，都回 400 且不呼叫任務服務。
 // spectra-scenario: backend-ai-photo-parser / Reject an invalid article URL
 func TestSubmitRejectsNonArticleAndUnsafeURLShapesWithBadRequest(t *testing.T) {
 	const jobID = "00000000-0000-4000-8000-000000000001"
@@ -333,25 +339,23 @@ func TestSubmitRejectsNonArticleAndUnsafeURLShapesWithBadRequest(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			store := newMemoryJobStore()
-			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(1_700_000_000, 0).UTC()}, readyParser)
-			response := submitter.Handle(context.Background(), makeAPIGatewayRequest(jobID, testCase.blogURL))
+			harness := newSubmissionHarness(t)
+			response := harness.submitter.Handle(context.Background(), makeAPIGatewayRequest(jobID, testCase.blogURL))
 			if response.StatusCode != http.StatusBadRequest {
 				t.Fatalf("網址 %q 預期回覆 400，實際為 %d：%s", testCase.blogURL, response.StatusCode, response.Body)
 			}
 			if body := decodeAPIResponse(t, response); body.Error != wantRejectedArticleURLMessage {
 				t.Fatalf("網址 %q 的 400 應回白話說明：%+v", testCase.blogURL, body)
 			}
-			if store.Count() != 0 || dispatcher.CallCount() != 0 {
-				t.Fatalf("無效網址不應建立任務或派送：任務=%d 派送=%d", store.Count(), dispatcher.CallCount())
+			if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
+				t.Fatalf("無效網址不應呼叫任務服務或派送：任務服務呼叫=%d 派送=%d", harness.jobService.CallCount(), harness.dispatcher.CallCount())
 			}
 		})
 	}
 }
 
 // TestSubmitRejectsInvalidRequestWithoutCreatingOrDispatching 驗證缺少網址、非 HTTPS、不支援的主機、不是文章、
-// UUID 無效或缺少 Idempotency-Key 時，都回 400，不建立任務也不派送；
+// UUID 無效或缺少 Idempotency-Key 時，都回 400，不呼叫任務服務 (不建立任務) 也不派送；
 // 網址本身的問題回規格範例的說明：{"error":"請貼上單篇 Naver 部落格文章的網址。"}，
 // 金鑰的問題不是網址的錯，改回請使用者重新整理頁面的說明 (wantRequestFormatMessage)。
 // spectra-scenario: backend-ai-photo-parser / Reject an invalid article URL
@@ -383,8 +387,7 @@ func TestSubmitRejectsInvalidRequestWithoutCreatingOrDispatching(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			store := newMemoryJobStore()
-			dispatcher := &fakeDispatcher{}
+			harness := newSubmissionHarness(t)
 			request := makeAPIGatewayRequest(testCase.jobID, testCase.blogURL)
 			if testCase.omitKey {
 				request.Headers = nil
@@ -392,15 +395,15 @@ func TestSubmitRejectsInvalidRequestWithoutCreatingOrDispatching(t *testing.T) {
 			if testCase.rawBody != "" {
 				request.Body = testCase.rawBody
 			}
-			response := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(valid.CreatedAt, 0)}, readyParser).Handle(context.Background(), request)
+			response := harness.submitter.Handle(context.Background(), request)
 			if response.StatusCode != http.StatusBadRequest {
 				t.Fatalf("預期回覆 400，實際為 %d：%s", response.StatusCode, response.Body)
 			}
 			if wantBody := `{"error":"` + testCase.wantMessage + `"}`; response.Body != wantBody {
 				t.Fatalf("400 回應本文應與預期相同：預期 %s，實際 %s", wantBody, response.Body)
 			}
-			if store.Count() != 0 || dispatcher.CallCount() != 0 {
-				t.Fatalf("無效輸入不應建立任務或派送：任務=%d 派送=%d", store.Count(), dispatcher.CallCount())
+			if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
+				t.Fatalf("無效輸入不應呼叫任務服務或派送：任務服務呼叫=%d 派送=%d", harness.jobService.CallCount(), harness.dispatcher.CallCount())
 			}
 		})
 	}
@@ -408,7 +411,7 @@ func TestSubmitRejectsInvalidRequestWithoutCreatingOrDispatching(t *testing.T) {
 
 // TestSubmitExplainsMalformedRequestWithoutBlamingURL 驗證文章網址本身合格、但請求格式有問題時
 // (未知欄位、缺少或無效或重複的 Idempotency-Key、本文不是 JSON、後面多了其他資料、base64 無法解開、本文過大)，
-// 回 400，說明請使用者重新整理頁面後再試，不要求使用者換網址，也不建立任務、不派送；
+// 回 400，說明請使用者重新整理頁面後再試，不要求使用者換網址，也不呼叫任務服務 (不建立任務)、不派送；
 // 紀錄的 reason 仍是 invalid_request，detail 照舊指出是哪一項不合格，且紀錄不含文章網址。
 // spectra-scenario: backend-ai-photo-parser / Explain a malformed request without blaming the URL
 func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
@@ -483,14 +486,12 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			logger, logs := newCapturedLogs()
-			store := newMemoryJobStore()
-			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(pending.CreatedAt, 0).UTC()}, readyParser, WithSubmitterLogger(logger))
+			harness := newSubmissionHarness(t)
+			logs := harness.logs
 			request := makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
 			testCase.mutate(&request)
 
-			response := submitter.Handle(context.Background(), request)
+			response := harness.submitter.Handle(context.Background(), request)
 			if response.StatusCode != http.StatusBadRequest {
 				t.Fatalf("預期回覆 400，實際為 %d：%s", response.StatusCode, response.Body)
 			}
@@ -503,8 +504,8 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 				t.Fatalf("請求格式問題的說明不可要求使用者換網址：%q", body.Error)
 			}
 			requirePlainLanguage(t, response.Body)
-			if store.Count() != 0 || dispatcher.CallCount() != 0 {
-				t.Fatalf("請求格式有問題時不應建立任務或派送：任務=%d 派送=%d", store.Count(), dispatcher.CallCount())
+			if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
+				t.Fatalf("請求格式有問題時不應呼叫任務服務或派送：任務服務呼叫=%d 派送=%d", harness.jobService.CallCount(), harness.dispatcher.CallCount())
 			}
 			// 紀錄的分類不因說明改變：reason 仍是 invalid_request，detail 指出哪一項不合格。
 			requireLogRecord(t, logs, map[string]string{"event": "submit_rejected", "reason": "invalid_request", "detail": testCase.wantDetail})
@@ -543,26 +544,29 @@ func TestParseSubmissionRejectsOversizedBodies(t *testing.T) {
 
 // TestSubmitErrorResponsesUsePlainLanguage 走過提交入口的各條錯誤路徑 (400、404、405、409 兩種、503 各種、500)，
 // 確認每個回應的 error 都是預期的白話說明，不含 Idempotency-Key、ETag、派送、Lambda、金鑰等內部用語，
-// 而技術原因 (情況分類、底層錯誤的分類) 都寫進結構化紀錄，且紀錄不含文章網址。
+// 而技術原因 (情況分類、任務服務的操作與錯誤代號或失敗分類、底層錯誤的分類) 都寫進結構化紀錄，且紀錄不含文章網址。
 func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	pending := fixtures["new_pending"]
 	completed := fixtures["completed"]
 	legacy := fixtures["legacy_completed_without_ai_fields"]
 	otherURL := "https://blog.naver.com/another-user/225000000003"
-	clock := fixedClock{now: time.Unix(pending.CreatedAt, 0).UTC()}
+	create := JobServiceOperationCreate
+	confirm := JobServiceOperationConfirmDispatch
+	reject := JobServiceOperationRejectDispatch
 	rejectedDispatch := &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("權限不足")}
 	unknownDispatch := &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("回應遺失")}
-	// failedCopy 是 pending 任務被別人改成失敗後的樣子，用來模擬「派送確認時任務狀態已被改掉」。
-	failedCopy := pending
-	failedCopy.Status = jobStatusFailed
-	failedCopy.Result = &JobResult{ImageURLs: []string{}, Errors: []string{"其他寫入者保存的失敗說明。"}}
+	// withCreate 讓任務服務替身對 create 回指定的回應，並回傳一般的提交請求。
+	withCreate := func(harness *submissionHarness, reply createReply) events.APIGatewayV2HTTPRequest {
+		harness.jobService.createReplies = []createReply{reply}
+		return makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+	}
 
 	cases := []struct {
 		// name 是子測試名稱，說明這個案例走的錯誤路徑。
 		name string
-		// build 依擷取紀錄的 logger，組出提交入口與要送出的請求。
-		build func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest)
+		// build 設定提交測試用的物件 (可以換掉提交入口、指定任務服務與派送器的回應)，並回傳要送出的請求。
+		build func(harness *submissionHarness) events.APIGatewayV2HTTPRequest
 		// wantStatus 是預期的 HTTP 回應狀態碼。
 		wantStatus int
 		// wantMessage 是預期回應 error 欄位的白話說明。
@@ -572,9 +576,8 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 	}{
 		{
 			name: "article URL is not a single article",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				submitter := NewSubmitter(newMemoryJobStore(), &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, "https://blog.naver.com/fixture-user")
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				return makeAPIGatewayRequest(pending.JobID, "https://blog.naver.com/fixture-user")
 			},
 			wantStatus:  http.StatusBadRequest,
 			wantMessage: wantRejectedArticleURLMessage,
@@ -582,9 +585,8 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		},
 		{
 			name: "idempotency key is malformed",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				submitter := NewSubmitter(newMemoryJobStore(), &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest("not-a-uuid", pending.BlogURL)
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				return makeAPIGatewayRequest("not-a-uuid", pending.BlogURL)
 			},
 			// 金鑰有問題不是網址的錯，所以回請使用者重新整理頁面的說明，而不是請他換網址。
 			wantStatus:  http.StatusBadRequest,
@@ -593,11 +595,10 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		},
 		{
 			name: "event is not HTTP API v2",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				submitter := NewSubmitter(newMemoryJobStore(), &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
 				request := makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
 				request.Version = "1.0"
-				return submitter, request
+				return request
 			},
 			wantStatus:  http.StatusBadRequest,
 			wantMessage: wantRequestFormatMessage,
@@ -605,11 +606,10 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		},
 		{
 			name: "unknown path",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				submitter := NewSubmitter(newMemoryJobStore(), &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
 				request := makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
 				request.RawPath = "/api/other"
-				return submitter, request
+				return request
 			},
 			wantStatus:  http.StatusNotFound,
 			wantMessage: wantRouteNotFoundMessage,
@@ -617,11 +617,10 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		},
 		{
 			name: "method is not POST",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				submitter := NewSubmitter(newMemoryJobStore(), &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
 				request := makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
 				request.RequestContext.HTTP.Method = http.MethodGet
-				return submitter, request
+				return request
 			},
 			wantStatus:  http.StatusMethodNotAllowed,
 			wantMessage: wantMethodNotAllowedMessage,
@@ -629,9 +628,9 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		},
 		{
 			name: "dependency missing",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				submitter := NewSubmitter(nil, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				harness.submitter = NewSubmitter(nil, &fakeDispatcher{}, readyParser, WithSubmitterLogger(harness.logger))
+				return makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
 			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
@@ -639,9 +638,9 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		},
 		{
 			name: "parser not ready",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				submitter := NewSubmitter(newMemoryJobStore(), &fakeDispatcher{}, clock, stubParserReadiness(false), WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				harness.submitter = NewSubmitter(harness.jobService, harness.dispatcher, stubParserReadiness(false), WithSubmitterLogger(harness.logger))
+				return makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
 			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
@@ -649,11 +648,9 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		},
 		{
 			name: "key already bound to another job",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := newMemoryJobStore()
-				store.Seed(legacy)
-				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(legacy.JobID, legacy.BlogURL)
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				harness.jobService.createReplies = []createReply{createErrorReply(stubConflictError(create, ConflictFieldParser))}
+				return makeAPIGatewayRequest(legacy.JobID, legacy.BlogURL)
 			},
 			wantStatus:  http.StatusConflict,
 			wantMessage: wantConflictOtherJobMessage,
@@ -661,175 +658,116 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		},
 		{
 			name: "key already used for another article",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := newMemoryJobStore()
-				store.Seed(completed)
-				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(completed.JobID, otherURL)
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				harness.jobService.createReplies = []createReply{createErrorReply(stubConflictError(create, ConflictFieldBlogURL))}
+				return makeAPIGatewayRequest(completed.JobID, otherURL)
 			},
 			wantStatus:  http.StatusConflict,
 			wantMessage: wantConflictOtherArticleMessage,
 			wantLog:     map[string]string{"event": "submit_rejected", "reason": "key_used_for_other_article", "job_id": completed.JobID},
 		},
 		{
-			name: "store cannot read the existing job",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				delegate := newMemoryJobStore()
-				delegate.Seed(pending)
-				store := &faultyJobStore{delegate: delegate, getErr: errors.New("儲存暫時無法讀取")}
-				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			name: "job service reports a rule error on create",
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				return withCreate(harness, createErrorReply(stubRuleError(create, JobServiceErrorCodeUnavailable)))
 			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "store_read_failed", "error_type": "*errors.errorString"},
+			wantLog:     map[string]string{"event": "submit_rejected", "reason": "job_service_rule_error", "job_id": pending.JobID, "job_service_operation": "create", "job_service_outcome": "unavailable"},
 		},
 		{
-			name: "store cannot create the job",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := &faultyJobStore{delegate: newMemoryJobStore(), createErr: errors.New("儲存暫時無法寫入")}
-				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			name: "job service call is throttled on create",
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				return withCreate(harness, createErrorReply(stubCallFailure(create, CallFailureThrottled)))
 			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "store_create_failed"},
+			wantLog:     map[string]string{"event": "submit_rejected", "reason": "job_service_call_failed", "job_id": pending.JobID, "job_service_operation": "create", "job_service_outcome": "throttled"},
 		},
 		{
-			name: "creation keeps racing",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := &faultyJobStore{delegate: newMemoryJobStore(), createErr: ErrWriteConflict}
-				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			name: "job service response has the wrong shape",
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				return withCreate(harness, createErrorReply(stubCallFailure(create, CallFailureMalformedResponse)))
 			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "create_contention"},
+			wantLog:     map[string]string{"event": "submit_rejected", "reason": "job_service_call_failed", "job_id": pending.JobID, "job_service_operation": "create", "job_service_outcome": "malformed_response"},
+		},
+		{
+			name: "job service answers create with an unexpected next",
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				return withCreate(harness, createdReply(false, JobSubmissionNext("retry"), pending))
+			},
+			wantStatus:  http.StatusServiceUnavailable,
+			wantMessage: wantServiceBusyMessage,
+			wantLog:     map[string]string{"event": "submit_rejected", "reason": "job_service_unexpected_next", "job_id": pending.JobID, "job_service_operation": "create"},
 		},
 		{
 			name: "replay of an expired job that was never accepted",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := newMemoryJobStore()
-				store.Seed(pending)
-				submitter := NewSubmitter(store, &fakeDispatcher{}, fixedClock{now: time.Unix(pending.ExpiresAt, 0).UTC()}, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				return withCreate(harness, createdReply(false, JobSubmissionNextFailed, failedJobWithMessage(pending, wantExpiredJobMessage)))
 			},
 			wantStatus:  http.StatusInternalServerError,
 			wantMessage: wantExpiredJobMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "expired_on_replay", "job_id": pending.JobID},
-		},
-		{
-			name: "replay of a job in an unexpected state without any acceptance record",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				odd := pending
-				odd.Status = jobStatusCompleted
-				odd.Result = &JobResult{ImageURLs: []string{}, Errors: []string{}}
-				store := newMemoryJobStore()
-				store.Seed(odd)
-				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(odd.JobID, odd.BlogURL)
-			},
-			wantStatus:  http.StatusServiceUnavailable,
-			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "replay_not_dispatchable", "job_id": pending.JobID},
 		},
 		{
 			name: "dispatch outcome unknown",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				submitter := NewSubmitter(newMemoryJobStore(), &fakeDispatcher{err: unknownDispatch}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				harness.dispatcher.err = unknownDispatch
+				return withCreate(harness, createdReply(true, JobSubmissionNextDispatch, pending))
 			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
 			wantLog:     map[string]string{"event": "dispatch_failure", "failure_kind": "outcome_unknown", "job_id": pending.JobID},
 		},
 		{
-			name: "dispatch confirmed but the job changed state",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := newMemoryJobStore()
-				dispatcher := &fakeDispatcher{afterDispatch: func() { store.Seed(failedCopy) }}
-				submitter := NewSubmitter(store, dispatcher, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			name: "dispatch confirmed but the job service cannot record it",
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchErrorReply(stubCallFailure(confirm, CallFailureTimeout))}
+				return withCreate(harness, createdReply(true, JobSubmissionNextDispatch, pending))
 			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "confirm_state_changed"},
+			wantLog:     map[string]string{"event": "submit_rejected", "reason": "job_service_call_failed", "job_id": pending.JobID, "job_service_operation": "confirm_dispatch", "job_service_outcome": "timeout"},
 		},
 		{
-			name: "dispatch confirmed but the confirmation cannot be saved",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := &faultyJobStore{delegate: newMemoryJobStore(), updateErr: errors.New("儲存暫時無法更新")}
-				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			name: "dispatch confirmed but the job had already failed",
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextFailed, failedJobWithMessage(pending, "其他寫入者保存的失敗說明。"))}
+				return withCreate(harness, createdReply(true, JobSubmissionNextDispatch, pending))
 			},
-			wantStatus:  http.StatusServiceUnavailable,
-			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "confirm_save_failed"},
-		},
-		{
-			name: "dispatch confirmed but saving keeps racing",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := &faultyJobStore{delegate: newMemoryJobStore(), updateErr: ErrPrecondition}
-				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
-			},
-			wantStatus:  http.StatusServiceUnavailable,
-			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "confirm_contention"},
-		},
-		{
-			name: "dispatch confirmed but the job cannot be read back",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := &faultyJobStore{delegate: newMemoryJobStore(), updateErr: ErrPrecondition, getErr: errors.New("儲存暫時無法讀取")}
-				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
-			},
-			wantStatus:  http.StatusServiceUnavailable,
-			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "store_read_failed"},
+			wantStatus:  http.StatusInternalServerError,
+			wantMessage: "其他寫入者保存的失敗說明。",
 		},
 		{
 			name: "dispatch rejected and the failure is saved",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				submitter := NewSubmitter(newMemoryJobStore(), &fakeDispatcher{err: rejectedDispatch}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				harness.dispatcher.err = rejectedDispatch
+				harness.jobService.rejectDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextFailed, failedJobWithMessage(pending, wantDispatchRejectedMessage))}
+				return withCreate(harness, createdReply(true, JobSubmissionNextDispatch, pending))
 			},
 			wantStatus:  http.StatusInternalServerError,
 			wantMessage: wantDispatchRejectedMessage,
 			wantLog:     map[string]string{"event": "dispatch_failure", "failure_kind": "rejected", "job_id": pending.JobID},
 		},
 		{
-			name: "dispatch rejected but the failure cannot be saved",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := &faultyJobStore{delegate: newMemoryJobStore(), updateErr: errors.New("儲存暫時無法更新")}
-				submitter := NewSubmitter(store, &fakeDispatcher{err: rejectedDispatch}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
+			name: "dispatch rejected but the job service cannot record it",
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				harness.dispatcher.err = rejectedDispatch
+				harness.jobService.rejectDispatchReplies = []dispatchReply{dispatchErrorReply(stubRuleError(reject, JobServiceErrorCodeUnavailable))}
+				return withCreate(harness, createdReply(true, JobSubmissionNextDispatch, pending))
 			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "rejection_save_failed"},
-		},
-		{
-			name: "dispatch rejected but saving keeps racing",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				store := &faultyJobStore{delegate: newMemoryJobStore(), updateErr: ErrPrecondition}
-				submitter := NewSubmitter(store, &fakeDispatcher{err: rejectedDispatch}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
-			},
-			wantStatus:  http.StatusServiceUnavailable,
-			wantMessage: wantServiceBusyMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "rejection_contention"},
+			wantLog:     map[string]string{"event": "submit_rejected", "reason": "job_service_rule_error", "job_id": pending.JobID, "job_service_operation": "reject_dispatch", "job_service_outcome": "unavailable"},
 		},
 		{
 			name: "replay of a failed job without any saved message",
-			build: func(logger *slog.Logger) (*Submitter, events.APIGatewayV2HTTPRequest) {
-				failed := pending
+			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
+				failed := cloneJob(pending)
 				failed.Status = jobStatusFailed
 				failed.Result = nil
-				store := newMemoryJobStore()
-				store.Seed(failed)
-				submitter := NewSubmitter(store, &fakeDispatcher{}, clock, readyParser, WithSubmitterLogger(logger))
-				return submitter, makeAPIGatewayRequest(failed.JobID, failed.BlogURL)
+				return withCreate(harness, createdReply(false, JobSubmissionNextFailed, failed))
 			},
 			wantStatus:  http.StatusInternalServerError,
 			wantMessage: wantFailedFallbackMessage,
@@ -837,10 +775,10 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			logger, logs := newCapturedLogs()
-			submitter, request := testCase.build(logger)
+			harness := newSubmissionHarness(t)
+			request := testCase.build(harness)
 
-			response := submitter.Handle(makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"), request)
+			response := harness.submitter.Handle(makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"), request)
 			if response.StatusCode != testCase.wantStatus {
 				t.Fatalf("預期回覆 %d，實際為 %d：%s", testCase.wantStatus, response.StatusCode, response.Body)
 			}
@@ -850,10 +788,10 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 			}
 			requirePlainLanguage(t, response.Body)
 			if testCase.wantLog != nil {
-				requireLogRecord(t, logs, testCase.wantLog)
+				requireLogRecord(t, harness.logs, testCase.wantLog)
 			}
-			// 紀錄可以有任務 ID 與錯誤分類，但不可有文章網址、函式 ARN 或底層錯誤文字。
-			requireNoSecretsInLogs(t, logs, "blog.naver.com", "https://", "arn:aws", "權限不足", "回應遺失", "儲存暫時")
+			// 紀錄可以有任務 ID、任務服務的操作與錯誤分類，但不可有文章網址、函式 ARN 或底層錯誤文字。
+			requireNoSecretsInLogs(t, harness.logs, "blog.naver.com", "https://", "arn:aws", "權限不足", "回應遺失", "測試用的規則錯誤")
 		})
 	}
 }

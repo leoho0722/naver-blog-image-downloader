@@ -427,24 +427,28 @@ func TestWorkerFailsJobWhenSecretAccessDeniedWithoutRereading(t *testing.T) {
 }
 
 // TestSubmitterRetriesSecretReadThroughReadinessCheck 驗證提交入口的就緒檢查會觸發重讀：
-// secret 還讀不到時回 503，不建立任務也不派送；冷卻時間內即使 secret 已恢復也不重讀；
-// 冷卻時間過後的下一次提交重讀成功，改為受理 (202) 並派送。
+// secret 還讀不到時回 503，不呼叫任務服務也不派送；冷卻時間內即使 secret 已恢復也不重讀；
+// 冷卻時間過後的下一次提交重讀成功，改為受理 (202) 並派送 (呼叫 create 與 confirm_dispatch 各一次)。
 // spectra-scenario: backend-ai-photo-parser / Reject submissions while the parser is not configured
 func TestSubmitterRetriesSecretReadThroughReadinessCheck(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
 	clock := &advancingClock{now: time.Unix(pending.CreatedAt, 0).UTC()}
-	store := newMemoryJobStore()
+	// workerStore 只給 worker 建構用 (worker 仍直接讀寫任務儲存)，提交入口經任務服務替身存取任務。
+	workerStore := newMemoryJobStore()
+	jobService := newFakeJobService(t)
+	jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+	jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, loadAIPhotoJobFixtures(t)["claimed"])}
 	dispatcher := &fakeDispatcher{}
 	getter := &fakeSecretGetter{err: errors.New(reloadTestThrottledMessage)}
-	worker := newWorkerAfterFailedSecretRead(t, store, clock, getter, &countingParser{})
-	submitter := NewSubmitter(store, dispatcher, clock, worker)
+	worker := newWorkerAfterFailedSecretRead(t, workerStore, clock, getter, &countingParser{})
+	submitter := NewSubmitter(jobService, dispatcher, worker)
 	lambdaContext := makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging")
 	request := makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
 
-	// 還讀不到 secret：回 503，不建立任務也不派送。
+	// 還讀不到 secret：回 503，不呼叫任務服務也不派送。
 	response := submitter.Handle(lambdaContext, request)
-	if response.StatusCode != http.StatusServiceUnavailable || store.Count() != 0 || dispatcher.CallCount() != 0 {
-		t.Fatalf("讀不到 secret 時應回 503 且不建立任務、不派送：status=%d 任務=%d 派送=%d", response.StatusCode, store.Count(), dispatcher.CallCount())
+	if response.StatusCode != http.StatusServiceUnavailable || jobService.CallCount() != 0 || dispatcher.CallCount() != 0 {
+		t.Fatalf("讀不到 secret 時應回 503 且不呼叫任務服務、不派送：status=%d 任務服務呼叫=%d 派送=%d", response.StatusCode, jobService.CallCount(), dispatcher.CallCount())
 	}
 
 	// secret 已恢復，但冷卻時間還沒過：仍回 503，不重讀。
@@ -459,8 +463,8 @@ func TestSubmitterRetriesSecretReadThroughReadinessCheck(t *testing.T) {
 	// 冷卻時間過後的下一次提交：重讀成功，受理並派送。
 	clock.Advance(reloadTestPastCooldown - reloadTestWithinCooldown)
 	response = submitter.Handle(lambdaContext, request)
-	if response.StatusCode != http.StatusAccepted || getter.calls != 2 || store.Count() != 1 || dispatcher.CallCount() != 1 {
-		t.Fatalf("冷卻時間過後應重讀並受理提交：status=%d secret 讀取次數=%d 任務=%d 派送=%d", response.StatusCode, getter.calls, store.Count(), dispatcher.CallCount())
+	if response.StatusCode != http.StatusAccepted || getter.calls != 2 || len(jobService.CallsOf(JobServiceOperationCreate)) != 1 || dispatcher.CallCount() != 1 {
+		t.Fatalf("冷卻時間過後應重讀並受理提交：status=%d secret 讀取次數=%d 任務服務呼叫=%v 派送=%d", response.StatusCode, getter.calls, jobService.Operations(), dispatcher.CallCount())
 	}
 }
 

@@ -4,668 +4,267 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
-	"reflect"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/smithy-go"
 )
 
-// expectedJobLifetimeSeconds 是規格要求的任務有效秒數（提交後 8 分鐘），
-// 測試獨立保存這個數字，不呼叫被測程式的常數計算預期值。
-const expectedJobLifetimeSeconds int64 = 480
+// submissionTestFunctionARN 是提交測試使用的 Lambda invoked ARN (含 alias)，背景派送必須保留它。
+const submissionTestFunctionARN = "arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"
 
-// TestSubmitCreatesAndDispatchesNewJob 驗證合法請求會建立任務並派送一次：回 202，任務欄位符合共用 fixture，
-// 期限是提交後 8 分鐘，派送確認時間被記錄，且派送目標保留 Lambda alias。
+// submissionHarness 是提交入口測試共用的一組物件：任務服務替身、派送器替身、擷取紀錄的 logger，以及用它們組成的提交入口。
+type submissionHarness struct {
+	// jobService 是任務服務替身，測試依需要填入各操作的回應。
+	jobService *fakeJobService
+	// dispatcher 是派送器替身，預設派送已確認。
+	dispatcher *fakeDispatcher
+	// logger 是寫進 logs 的 logger；測試要換掉提交入口 (例如換成缺少依賴的) 時，用它讓新的提交入口寫到同一份紀錄。
+	logger *slog.Logger
+	// logs 擷取提交入口寫出的紀錄。
+	logs *capturedLogs
+	// submitter 是用上面三個物件組成的提交入口 (解析器永遠就緒)。
+	submitter *Submitter
+}
+
+// newSubmissionHarness 組出提交測試共用的物件；options 是額外的提交入口設定 (例如縮短整體時間上限)。
+func newSubmissionHarness(t *testing.T, options ...SubmitterOption) *submissionHarness {
+	t.Helper()
+	logger, logs := newCapturedLogs()
+	jobService := newFakeJobService(t)
+	dispatcher := &fakeDispatcher{}
+	allOptions := append([]SubmitterOption{WithSubmitterLogger(logger)}, options...)
+	return &submissionHarness{
+		jobService: jobService,
+		dispatcher: dispatcher,
+		logger:     logger,
+		logs:       logs,
+		submitter:  NewSubmitter(jobService, dispatcher, readyParser, allOptions...),
+	}
+}
+
+// submit 以指定的任務 ID (Idempotency-Key) 與文章網址送出一次提交，Lambda context 帶著 submissionTestFunctionARN。
+func (h *submissionHarness) submit(jobID, blogURL string) events.APIGatewayV2HTTPResponse {
+	return h.submitter.Handle(makeLambdaContext(submissionTestFunctionARN), makeAPIGatewayRequest(jobID, blogURL))
+}
+
+// requireOperations 確認任務服務替身依序收到的操作剛好是 want；沒有任何呼叫時 want 傳空。
+func requireOperations(t *testing.T, jobService *fakeJobService, want ...JobServiceOperation) {
+	t.Helper()
+	if got := jobService.Operations(); !slices.Equal(got, want) {
+		t.Fatalf("任務服務收到的呼叫順序不符：got=%v want=%v", got, want)
+	}
+}
+
+// requireAcceptedBody 確認 202 回應只帶原任務 ID 與處理中狀態，沒有錯誤說明。
+func requireAcceptedBody(t *testing.T, response events.APIGatewayV2HTTPResponse, jobID string) {
+	t.Helper()
+	if response.StatusCode != http.StatusAccepted {
+		t.Fatalf("預期回覆 202，實際為 %d：%s", response.StatusCode, response.Body)
+	}
+	if body := decodeAPIResponse(t, response); body.JobID != jobID || body.Status != jobStatusProcessing || body.Error != "" {
+		t.Fatalf("202 回應應只帶原任務 ID 與處理中狀態：%+v", body)
+	}
+}
+
+// requireErrorBody 確認回應的狀態碼與 error 說明，並確認回應只帶白話說明，沒有任務資料。
+func requireErrorBody(t *testing.T, response events.APIGatewayV2HTTPResponse, wantStatus int, wantMessage string) {
+	t.Helper()
+	if response.StatusCode != wantStatus {
+		t.Fatalf("預期回覆 %d，實際為 %d：%s", wantStatus, response.StatusCode, response.Body)
+	}
+	if body := decodeAPIResponse(t, response); body.Error != wantMessage || body.JobID != "" || body.Status != "" {
+		t.Fatalf("回應只應帶白話的錯誤說明 %q：%+v", wantMessage, body)
+	}
+	requirePlainLanguage(t, response.Body)
+}
+
+// TestSubmitCreatesAndDispatchesNewJob 驗證合法請求會經任務服務建立任務、派送一次並確認派送：回 202，
+// create 收到正規化後的文章網址與 Idempotency-Key，派送發生在 create 之後、confirm_dispatch 之前，
+// 派送目標保留 Lambda alias。
 // spectra-scenario: backend-ai-photo-parser / Accept an eligible test request
 func TestSubmitCreatesAndDispatchesNewJob(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	expected := fixtures["new_pending"]
-	store := newMemoryJobStore()
-	clock := &advancingClock{now: time.Unix(expected.CreatedAt, 0).UTC()}
-	dispatcher := &fakeDispatcher{afterDispatch: func() { clock.Advance(30 * time.Second) }}
-	submitter := NewSubmitter(store, dispatcher, clock, readyParser)
-	functionARN := "arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"
+	harness := newSubmissionHarness(t)
+	harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, expected)}
+	harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
+	// 派送發生當下，任務服務只應該收過 create，還沒有收到 confirm_dispatch。
+	var operationsAtDispatch []JobServiceOperation
+	harness.dispatcher.afterDispatch = func() { operationsAtDispatch = harness.jobService.Operations() }
 
-	response := submitter.Handle(makeLambdaContext(functionARN), makeAPIGatewayRequest(expected.JobID, expected.BlogURL))
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("預期回覆 202，實際為 %d：%s", response.StatusCode, response.Body)
+	response := harness.submit(expected.JobID, expected.BlogURL)
+	requireAcceptedBody(t, response, expected.JobID)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate, JobServiceOperationConfirmDispatch)
+	if !slices.Equal(operationsAtDispatch, []JobServiceOperation{JobServiceOperationCreate}) {
+		t.Fatalf("應該先 create 再派送，最後才 confirm_dispatch：派送當下的呼叫=%v", operationsAtDispatch)
 	}
-	body := decodeAPIResponse(t, response)
-	if body.JobID != expected.JobID || body.Status != jobStatusProcessing {
-		t.Fatalf("202 回應任務資料錯誤：%+v", body)
+	create := harness.jobService.CallsOf(JobServiceOperationCreate)[0]
+	if create.jobID != expected.JobID || create.blogURL != expected.BlogURL {
+		t.Fatalf("create 應帶 Idempotency-Key 與正規化後的文章網址：%+v", create)
 	}
-	job, _, err := store.Get(context.Background(), expected.JobID)
-	if err != nil {
-		t.Fatalf("讀回新任務失敗：%v", err)
+	if confirm := harness.jobService.CallsOf(JobServiceOperationConfirmDispatch)[0]; confirm.jobID != expected.JobID {
+		t.Fatalf("confirm_dispatch 應帶同一個任務 ID：%+v", confirm)
 	}
-	if job.BlogURL != expected.BlogURL || job.Parser != jobParserAI || job.ExpiresAt != expected.CreatedAt+expectedJobLifetimeSeconds || job.Result != nil {
-		t.Fatalf("新任務與共用 fixture 契約不符：%+v", job)
+	if harness.dispatcher.CallCount() != 1 || harness.dispatcher.events[0].WorkerType != workerTypeAgentPhoto || harness.dispatcher.events[0].JobID != expected.JobID {
+		t.Fatalf("背景派送次數或事件錯誤：%+v", harness.dispatcher)
 	}
-	if job.CreatedAt != expected.CreatedAt ||
-		job.DispatchConfirmedAt == nil || *job.DispatchConfirmedAt != expected.CreatedAt+30 ||
-		job.UpdatedAt == nil || *job.UpdatedAt != expected.CreatedAt+30 || job.WorkerClaimedAt != nil {
-		t.Fatalf("新任務派送時間欄位錯誤：%+v", job)
-	}
-	if dispatcher.CallCount() != 1 || dispatcher.events[0].WorkerType != workerTypeAgentPhoto {
-		t.Fatalf("背景派送次數或事件錯誤：%+v", dispatcher)
-	}
-	if dispatcher.arns[0] != functionARN {
-		t.Fatalf("派送目標沒有保留 Lambda alias：%q", dispatcher.arns[0])
+	if harness.dispatcher.arns[0] != submissionTestFunctionARN {
+		t.Fatalf("派送目標沒有保留 Lambda alias：%q", harness.dispatcher.arns[0])
 	}
 }
 
-// TestSubmitSetsExpiryEightMinutesAfterSubmission 驗證任務期限是提交時間的整數秒再加 8 分鐘 (480 秒)。
-// spectra-scenario: backend-ai-photo-parser / Accept an eligible test request
-func TestSubmitSetsExpiryEightMinutesAfterSubmission(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	// 固定時鐘帶有不滿一秒的部分，確認期限以提交的整數秒起算。
-	const submittedAtSeconds int64 = 1900000123
-	store := newMemoryJobStore()
-	dispatcher := &fakeDispatcher{}
-	submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(submittedAtSeconds, 987654321).UTC()}, readyParser)
-
-	response := submitter.Handle(context.Background(), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("預期回覆 202，實際為 %d：%s", response.StatusCode, response.Body)
-	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil {
-		t.Fatalf("讀回新任務失敗：%v", err)
-	}
-	if job.CreatedAt != submittedAtSeconds || job.ExpiresAt != submittedAtSeconds+expectedJobLifetimeSeconds {
-		t.Fatalf("新任務期限應為提交秒數加 %d 秒：created_at=%d expires_at=%d", expectedJobLifetimeSeconds, job.CreatedAt, job.ExpiresAt)
-	}
-}
-
-// TestSubmitterTreatsTypedNilDependenciesAsUnavailable 驗證傳入帶型別的 nil 儲存與派送器時，提交入口安全地回 503，不會因 nil 指標而當機。
+// TestSubmitterTreatsTypedNilDependenciesAsUnavailable 驗證傳入帶型別的 nil 任務服務客戶端與派送器時，提交入口安全地回 503，不會因 nil 指標而當機。
 func TestSubmitterTreatsTypedNilDependenciesAsUnavailable(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
-	var store *memoryJobStore
+	var jobService *fakeJobService
 	var dispatcher *fakeDispatcher
-	submitter := NewSubmitter(store, dispatcher, nil, readyParser)
+	submitter := NewSubmitter(jobService, dispatcher, readyParser)
 	response := submitter.Handle(context.Background(), makeAPIGatewayRequest(fixtures["new_pending"].JobID, fixtures["new_pending"].BlogURL))
 	if response.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("帶型別的 nil 提交依賴應安全回覆 503，實際為 %d", response.StatusCode)
 	}
 }
 
-// TestSubmitRejectsSameKeyForDifferentArticle 驗證同一把 Idempotency-Key 用在不同文章時回 409，不派送，也不改動既有任務。
+// submissionOutcomeCase 是「Submission outcomes」表的一列：任務服務與派送器的結果，以及提交入口預期的呼叫與回應。
+type submissionOutcomeCase struct {
+	// name 是子測試名稱，描述表中這一列的情況。
+	name string
+	// create 是任務服務對 create 的回應。
+	create createReply
+	// dispatchError 是派送器回傳的錯誤；nil 代表派送已確認。
+	dispatchError error
+	// confirm 是任務服務對 confirm_dispatch 的回應；這一列不會呼叫時留零值。
+	confirm dispatchReply
+	// reject 是任務服務對 reject_dispatch 的回應；這一列不會呼叫時留零值。
+	reject dispatchReply
+	// wantStatus 是預期的 HTTP 回應狀態碼。
+	wantStatus int
+	// wantMessage 是預期回應 error 欄位的內容；202 時為空字串。
+	wantMessage string
+	// wantDispatches 是預期的背景派送次數。
+	wantDispatches int
+	// wantOperations 是預期任務服務依序收到的操作。
+	wantOperations []JobServiceOperation
+}
+
+// TestSubmitAnswersFromJobServiceResult 逐列驗證「Submission outcomes」表：每一列的任務服務結果與派送結果，
+// 提交入口都要做出表中的後續呼叫並回應表中的狀態碼與說明。
+// spectra-scenario: backend-ai-photo-parser / Answer a submission from the job service result / Submission outcomes
+func TestSubmitAnswersFromJobServiceResult(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	claimed := fixtures["claimed"]
+	rejectedDispatch := &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("權限不足")}
+	unknownDispatch := &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("回應遺失")}
+	createThenConfirm := []JobServiceOperation{JobServiceOperationCreate, JobServiceOperationConfirmDispatch}
+	createThenReject := []JobServiceOperation{JobServiceOperationCreate, JobServiceOperationRejectDispatch}
+	createOnly := []JobServiceOperation{JobServiceOperationCreate}
+	cases := []submissionOutcomeCase{
+		{name: "next dispatch, dispatch confirmed, confirm_dispatch returns accepted", create: createdReply(true, JobSubmissionNextDispatch, pending), confirm: dispatchOutcomeReply(JobSubmissionNextAccepted, claimed), wantStatus: http.StatusAccepted, wantDispatches: 1, wantOperations: createThenConfirm},
+		{name: "next dispatch, dispatch rejected, reject_dispatch returns failed", create: createdReply(true, JobSubmissionNextDispatch, pending), dispatchError: rejectedDispatch, reject: dispatchOutcomeReply(JobSubmissionNextFailed, failedJobWithMessage(pending, wantDispatchRejectedMessage)), wantStatus: http.StatusInternalServerError, wantMessage: wantDispatchRejectedMessage, wantDispatches: 1, wantOperations: createThenReject},
+		{name: "next dispatch, dispatch outcome unknown", create: createdReply(true, JobSubmissionNextDispatch, pending), dispatchError: unknownDispatch, wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantDispatches: 1, wantOperations: createOnly},
+		{name: "next accepted", create: createdReply(false, JobSubmissionNextAccepted, claimed), wantStatus: http.StatusAccepted, wantOperations: createOnly},
+		{name: "next failed with the timeout explanation", create: createdReply(false, JobSubmissionNextFailed, failedJobWithMessage(pending, wantExpiredJobMessage)), wantStatus: http.StatusInternalServerError, wantMessage: wantExpiredJobMessage, wantOperations: createOnly},
+		{name: "conflict with field blog_url", create: createErrorReply(stubConflictError(JobServiceOperationCreate, ConflictFieldBlogURL)), wantStatus: http.StatusConflict, wantMessage: wantConflictOtherArticleMessage, wantOperations: createOnly},
+		{name: "unavailable", create: createErrorReply(stubRuleError(JobServiceOperationCreate, JobServiceErrorCodeUnavailable)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperations: createOnly},
+		{name: "the invocation is throttled", create: createErrorReply(stubCallFailure(JobServiceOperationCreate, CallFailureThrottled)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperations: createOnly},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newSubmissionHarness(t)
+			harness.jobService.createReplies = []createReply{testCase.create}
+			harness.jobService.confirmDispatchReplies = []dispatchReply{testCase.confirm}
+			harness.jobService.rejectDispatchReplies = []dispatchReply{testCase.reject}
+			harness.dispatcher.err = testCase.dispatchError
+
+			response := harness.submit(pending.JobID, pending.BlogURL)
+			if testCase.wantStatus == http.StatusAccepted {
+				requireAcceptedBody(t, response, pending.JobID)
+			} else {
+				requireErrorBody(t, response, testCase.wantStatus, testCase.wantMessage)
+			}
+			requireOperations(t, harness.jobService, testCase.wantOperations...)
+			if harness.dispatcher.CallCount() != testCase.wantDispatches {
+				t.Fatalf("背景派送次數不符：got=%d want=%d", harness.dispatcher.CallCount(), testCase.wantDispatches)
+			}
+		})
+	}
+}
+
+// TestSubmitAnswersConflictFromTheFieldThatDiffers 驗證 create 回 conflict 時，依不符的欄位 (field) 決定 409 的說明：
+// parser 不同是「這次送出與先前的請求衝突」，blog_url 不同是「這次送出與先前另一篇文章的請求衝突」；兩種都不派送，
+// 紀錄寫明原因 (綁定其他任務或用於另一篇文章) 與任務 ID。
 // spectra-scenario: backend-ai-photo-parser / Reject conflicting use of the same request key
-func TestSubmitRejectsSameKeyForDifferentArticle(t *testing.T) {
+func TestSubmitAnswersConflictFromTheFieldThatDiffers(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	existing := fixtures["completed"]
-	store := newMemoryJobStore()
-	store.Seed(existing)
-	dispatcher := &fakeDispatcher{}
 	otherURL := "https://m.blog.naver.com/another-user/225000000003"
-
-	response := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(existing.CreatedAt, 0)}, readyParser).
-		Handle(makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"), makeAPIGatewayRequest(existing.JobID, otherURL))
-	if response.StatusCode != http.StatusConflict {
-		t.Fatalf("預期回覆 409，實際為 %d：%s", response.StatusCode, response.Body)
-	}
-	if body := decodeAPIResponse(t, response); body.Error != wantConflictOtherArticleMessage {
-		t.Fatalf("409 應回能照做的白話說明：%+v", body)
-	}
-	if dispatcher.CallCount() != 0 {
-		t.Fatalf("衝突的 Idempotency-Key 不應派送：%d", dispatcher.CallCount())
-	}
-	job, _, err := store.Get(context.Background(), existing.JobID)
-	if err != nil || job.Status != jobStatusCompleted || job.BlogURL != existing.BlogURL {
-		t.Fatalf("衝突請求改動了既有任務：job=%+v err=%v", job, err)
-	}
-}
-
-// TestReplayOfExpiredUnacceptedJobReportsTimeout 驗證處理中、已逾期、沒有派送確認也沒有認領的任務被重送時，
-// 回 500 與逾時說明，並以條件寫入把任務保存為 failed (說明與 worker 發現逾期時相同)，不派送；
-// 之後再重送，因為任務已是 failed，回同一則說明，不再改寫任務。
-// spectra-scenario: backend-ai-photo-parser / Resubmit an expired job that was never accepted
-func TestReplayOfExpiredUnacceptedJobReportsTimeout(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
 	cases := []struct {
-		// name 是子測試名稱，說明重送時與期限的關係。
+		// name 是子測試名稱，說明不符的欄位。
 		name string
-		// nowAt 是重送時時鐘的時間，單位是 UTC Unix 秒。
-		nowAt int64
-	}{
-		{name: "exactly at the deadline", nowAt: pending.ExpiresAt},
-		{name: "after the deadline", nowAt: pending.ExpiresAt + 60},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			logger, logs := newCapturedLogs()
-			store := newMemoryJobStore()
-			store.Seed(pending)
-			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(testCase.nowAt, 0).UTC()}, readyParser, WithSubmitterLogger(logger))
-			request := makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
-
-			response := submitter.Handle(context.Background(), request)
-			if response.StatusCode != http.StatusInternalServerError {
-				t.Fatalf("已逾期且未受理的重送預期回覆 500，實際為 %d：%s", response.StatusCode, response.Body)
-			}
-			body := decodeAPIResponse(t, response)
-			if body.Error != wantExpiredJobMessage || body.JobID != "" || body.Status != "" {
-				t.Fatalf("500 應只帶逾時說明：%+v", body)
-			}
-			requirePlainLanguage(t, response.Body)
-			if dispatcher.CallCount() != 0 {
-				t.Fatalf("已逾期的任務不可再次派送：%d", dispatcher.CallCount())
-			}
-			job, etagAfterConverge, err := store.Get(context.Background(), pending.JobID)
-			if err != nil || job.Status != jobStatusFailed || job.Result == nil || len(job.Result.Errors) != 1 || job.Result.Errors[0] != wantExpiredJobMessage {
-				t.Fatalf("已逾期任務應保存為 failed 並帶逾時說明：job=%+v err=%v", job, err)
-			}
-			if len(job.Result.ImageURLs) != 0 || job.Result.TotalImages != 0 || job.Result.ElapsedTime != float64(testCase.nowAt-pending.CreatedAt) {
-				t.Fatalf("逾時失敗不應有照片，耗時應為建立到現在的秒數：%+v", job.Result)
-			}
-			if job.UpdatedAt == nil || *job.UpdatedAt != testCase.nowAt || job.DispatchConfirmedAt != nil || job.WorkerClaimedAt != nil || job.CreatedAt != pending.CreatedAt || job.ExpiresAt != pending.ExpiresAt {
-				t.Fatalf("收斂只應改狀態、結果與更新時間：%+v", job)
-			}
-			requireLogRecord(t, logs, map[string]string{"event": "submit_rejected", "reason": "expired_on_replay", "job_id": pending.JobID})
-			requireNoSecretsInLogs(t, logs, "blog.naver.com", "https://", pending.BlogURL)
-
-			retry := submitter.Handle(context.Background(), request)
-			if retry.StatusCode != http.StatusInternalServerError || decodeAPIResponse(t, retry).Error != wantExpiredJobMessage {
-				t.Fatalf("再次重送應得到同一則逾時說明：status=%d body=%s", retry.StatusCode, retry.Body)
-			}
-			_, etagAfterRetry, err := store.Get(context.Background(), pending.JobID)
-			if err != nil || etagAfterRetry != etagAfterConverge || dispatcher.CallCount() != 0 {
-				t.Fatalf("已是 failed 的任務重送不可改寫或派送：etag=%q 原 etag=%q calls=%d err=%v", etagAfterRetry, etagAfterConverge, dispatcher.CallCount(), err)
-			}
-		})
-	}
-}
-
-// 逾期未受理任務的收斂寫入輸給競爭者時，重讀任務並依最新狀態回應：
-// 已被認領、已確認派送或已完成都回 202，且任務保持競爭者寫入的樣子，不被改成失敗；
-// 已被別人保存為失敗，回那則已保存的說明；競爭者只是重存同樣的內容 (仍逾期未受理)，則用新 ETag 再收斂一次。
-func TestReplayOfExpiredJobFollowsLatestStateAfterConflict(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	expiredAt := pending.ExpiresAt + 60
-	// 競爭者寫入的各種任務狀態，都建立在 pending 之上，任務 ID 與文章網址維持不變。
-	claimed := pending
-	claimedAt := pending.CreatedAt + 30
-	claimed.WorkerClaimedAt = &claimedAt
-	claimed.UpdatedAt = &claimedAt
-	confirmed := pending
-	confirmedAt := pending.CreatedAt + 5
-	confirmed.DispatchConfirmedAt = &confirmedAt
-	confirmed.UpdatedAt = &confirmedAt
-	completed := claimed
-	completed.Status = jobStatusCompleted
-	completedAt := pending.CreatedAt + 90
-	completed.UpdatedAt = &completedAt
-	completed.Result = &JobResult{ImageURLs: []string{"https://blogfiles.pstatic.net/fixture/raced-photo.jpg?type=w3840"}, Errors: []string{}, TotalImages: 1, SuccessfulDownloads: 1}
-	failedByOther := pending
-	failedByOther.Status = jobStatusFailed
-	failedAt := expiredAt - 1
-	failedByOther.UpdatedAt = &failedAt
-	failedByOther.Result = &JobResult{ImageURLs: []string{}, Errors: []string{"其他寫入者保存的失敗說明。"}}
-
-	cases := []struct {
-		// name 是子測試名稱，說明競爭者寫入了什麼。
-		name string
-		// competitor 是競爭者在收斂寫入之前先寫入的任務。
-		competitor Job
-		// wantStatus 是預期的 HTTP 回應狀態碼。
-		wantStatus int
-		// wantError 是預期回應 error 欄位的內容；202 時為空字串。
-		wantError string
-	}{
-		{name: "claimed by a worker", competitor: claimed, wantStatus: http.StatusAccepted},
-		{name: "dispatch confirmed by another request", competitor: confirmed, wantStatus: http.StatusAccepted},
-		{name: "already completed", competitor: completed, wantStatus: http.StatusAccepted},
-		{name: "already failed by someone else", competitor: failedByOther, wantStatus: http.StatusInternalServerError, wantError: "其他寫入者保存的失敗說明。"},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			delegate := newMemoryJobStore()
-			delegate.Seed(pending)
-			updateCalls := 0
-			store := &faultyJobStore{delegate: delegate}
-			store.beforeUpdate = func() {
-				updateCalls++
-				if updateCalls == 1 {
-					delegate.Seed(testCase.competitor)
-				}
-			}
-			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(expiredAt, 0).UTC()}, readyParser)
-
-			response := submitter.Handle(context.Background(), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
-			if response.StatusCode != testCase.wantStatus {
-				t.Fatalf("預期回覆 %d，實際為 %d：%s", testCase.wantStatus, response.StatusCode, response.Body)
-			}
-			body := decodeAPIResponse(t, response)
-			if testCase.wantStatus == http.StatusAccepted && (body.JobID != pending.JobID || body.Status != jobStatusProcessing || body.Error != "") {
-				t.Fatalf("202 應回傳原任務 ID：%+v", body)
-			}
-			if testCase.wantStatus == http.StatusInternalServerError && (body.Error != testCase.wantError || body.JobID != "") {
-				t.Fatalf("500 應回已保存的失敗說明 %q：%+v", testCase.wantError, body)
-			}
-			if updateCalls != 1 || dispatcher.CallCount() != 0 {
-				t.Fatalf("輸給競爭者後應重讀並依最新狀態回應，不再寫入也不派送：updates=%d calls=%d", updateCalls, dispatcher.CallCount())
-			}
-			stored, _, err := delegate.Get(context.Background(), pending.JobID)
-			if err != nil || !reflect.DeepEqual(stored, cloneJob(testCase.competitor)) {
-				t.Fatalf("競爭者寫入的任務 (含受理紀錄與結果) 不可被改動：stored=%+v competitor=%+v err=%v", stored, testCase.competitor, err)
-			}
-		})
-	}
-
-	t.Run("competitor only re-saved the same expired job", func(t *testing.T) {
-		delegate := newMemoryJobStore()
-		delegate.Seed(pending)
-		updateCalls := 0
-		store := &faultyJobStore{delegate: delegate}
-		store.beforeUpdate = func() {
-			updateCalls++
-			// 前 maxConditionalWrites-1 次寫入前，競爭者都先重存同樣的內容 (仍逾期未受理)，只換掉 ETag；
-			// 最後一次沒人搶，收斂成功。
-			if updateCalls < maxConditionalWrites {
-				delegate.Seed(pending)
-			}
-		}
-		dispatcher := &fakeDispatcher{}
-		submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(expiredAt, 0).UTC()}, readyParser)
-
-		response := submitter.Handle(context.Background(), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
-		if response.StatusCode != http.StatusInternalServerError || decodeAPIResponse(t, response).Error != wantExpiredJobMessage {
-			t.Fatalf("仍逾期未受理時，重試後應收斂為逾時失敗：status=%d body=%s", response.StatusCode, response.Body)
-		}
-		stored, _, err := delegate.Get(context.Background(), pending.JobID)
-		if err != nil || stored.Status != jobStatusFailed || updateCalls != maxConditionalWrites || dispatcher.CallCount() != 0 {
-			t.Fatalf("應在最後一次條件寫入成功且不派送：job=%+v updates=%d calls=%d err=%v", stored, updateCalls, dispatcher.CallCount(), err)
-		}
-	})
-}
-
-// 逾期未受理任務的收斂一直無法完成時回 503 (Web 會自動重試)，任務維持處理中、不派送，
-// 並以對應的 reason 寫進紀錄：反覆競爭、重讀失敗、寫入出錯各有各的代號。
-func TestReplayOfExpiredJobReturns503WhenConvergenceCannotFinish(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	expiredAt := pending.ExpiresAt + 60
-	cases := []struct {
-		// name 是子測試名稱，說明收斂為什麼無法完成。
-		name string
-		// configure 設定儲存替身的故障，並回傳條件寫入次數的計數器。
-		configure func(store *faultyJobStore) *int
+		// field 是任務服務回報的不符欄位。
+		field ConflictField
+		// wantMessage 是預期回應的白話說明。
+		wantMessage string
 		// wantReason 是預期寫進紀錄的 reason。
 		wantReason string
-		// wantUpdates 是預期的條件寫入次數。
-		wantUpdates int
 	}{
-		{
-			name: "every conditional write conflicts",
-			configure: func(store *faultyJobStore) *int {
-				updates := 0
-				store.updateErr = ErrPrecondition
-				store.beforeUpdate = func() { updates++ }
-				return &updates
-			},
-			wantReason:  "expire_contention",
-			wantUpdates: maxConditionalWrites,
-		},
-		{
-			name: "write conflicts with S3 contention",
-			configure: func(store *faultyJobStore) *int {
-				updates := 0
-				store.updateErr = ErrWriteConflict
-				store.beforeUpdate = func() { updates++ }
-				return &updates
-			},
-			wantReason:  "expire_contention",
-			wantUpdates: maxConditionalWrites,
-		},
-		{
-			name: "the job cannot be read back after a conflict",
-			configure: func(store *faultyJobStore) *int {
-				updates := 0
-				store.updateErr = ErrPrecondition
-				store.beforeUpdate = func() {
-					updates++
-					store.getErr = errors.New("儲存暫時無法讀取")
-				}
-				return &updates
-			},
-			wantReason:  "store_read_failed",
-			wantUpdates: 1,
-		},
-		{
-			name: "the write fails for another reason",
-			configure: func(store *faultyJobStore) *int {
-				updates := 0
-				store.updateErr = errors.New("儲存暫時無法更新")
-				store.beforeUpdate = func() { updates++ }
-				return &updates
-			},
-			wantReason:  "expire_save_failed",
-			wantUpdates: 1,
-		},
+		{name: "parser differs", field: ConflictFieldParser, wantMessage: wantConflictOtherJobMessage, wantReason: "key_bound_to_other_job"},
+		{name: "blog_url differs", field: ConflictFieldBlogURL, wantMessage: wantConflictOtherArticleMessage, wantReason: "key_used_for_other_article"},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			logger, logs := newCapturedLogs()
-			delegate := newMemoryJobStore()
-			delegate.Seed(pending)
-			_, seededETag, err := delegate.Get(context.Background(), pending.JobID)
-			if err != nil {
-				t.Fatalf("讀回種子任務失敗：%v", err)
-			}
-			store := &faultyJobStore{delegate: delegate}
-			updates := testCase.configure(store)
-			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(expiredAt, 0).UTC()}, readyParser, WithSubmitterLogger(logger))
+			harness := newSubmissionHarness(t)
+			harness.jobService.createReplies = []createReply{createErrorReply(stubConflictError(JobServiceOperationCreate, testCase.field))}
 
-			response := submitter.Handle(context.Background(), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
-			if response.StatusCode != http.StatusServiceUnavailable {
-				t.Fatalf("收斂無法完成應回 503，實際為 %d：%s", response.StatusCode, response.Body)
+			response := harness.submit(existing.JobID, otherURL)
+			requireErrorBody(t, response, http.StatusConflict, testCase.wantMessage)
+			requireOperations(t, harness.jobService, JobServiceOperationCreate)
+			if harness.dispatcher.CallCount() != 0 {
+				t.Fatalf("衝突的 Idempotency-Key 不應派送：%d", harness.dispatcher.CallCount())
 			}
-			if body := decodeAPIResponse(t, response); body.Error != wantServiceBusyMessage || body.JobID != "" || body.Status != "" {
-				t.Fatalf("503 應只帶白話的忙碌說明：%+v", body)
-			}
-			requirePlainLanguage(t, response.Body)
-			requireLogRecord(t, logs, map[string]string{"event": "submit_rejected", "reason": testCase.wantReason, "job_id": pending.JobID})
-			requireNoSecretsInLogs(t, logs, "blog.naver.com", "https://", "儲存暫時")
-			if *updates != testCase.wantUpdates || dispatcher.CallCount() != 0 {
-				t.Fatalf("條件寫入次數或派送次數不符：updates=%d 預期=%d calls=%d", *updates, testCase.wantUpdates, dispatcher.CallCount())
-			}
-			stored, etag, err := delegate.Get(context.Background(), pending.JobID)
-			if err != nil || etag != seededETag || stored.Status != jobStatusProcessing || stored.Result != nil {
-				t.Fatalf("收斂失敗時任務應維持原樣：job=%+v etag=%q 原 etag=%q err=%v", stored, etag, seededETag, err)
-			}
+			requireLogRecord(t, harness.logs, map[string]string{"event": "submit_rejected", "reason": testCase.wantReason, "job_id": existing.JobID})
 		})
 	}
 }
 
-// 距離期限還差一秒的處理中任務尚未逾期：重送維持原本的行為，重新派送同一個任務並確認，不會被改成失敗。
-func TestReplayJustBeforeDeadlineStillRedispatches(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	store := newMemoryJobStore()
-	store.Seed(pending)
-	dispatcher := &fakeDispatcher{}
-	replayAt := pending.ExpiresAt - 1
-	submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(replayAt, 0).UTC()}, readyParser)
+// TestReplayOfExpiredUnacceptedJobReportsTimeout 驗證任務服務回報「重送的任務已逾期又沒有受理」(next 是 failed，任務已是帶逾時說明的 failed) 時，
+// 提交入口回 500 與逾時說明，不派送；之後再重送，任務服務一樣回 failed，回同一則說明。
+// 逾期判斷與保存失敗都由任務服務完成，提交入口只依 next 回應。
+// spectra-scenario: backend-ai-photo-parser / Resubmit an expired job that was never accepted
+func TestReplayOfExpiredUnacceptedJobReportsTimeout(t *testing.T) {
+	pending := loadAIPhotoJobFixtures(t)["new_pending"]
+	expired := failedJobWithMessage(pending, wantExpiredJobMessage)
+	expired.Result.ElapsedTime = float64(pending.ExpiresAt - pending.CreatedAt)
+	harness := newSubmissionHarness(t)
+	harness.jobService.createReplies = []createReply{createdReply(false, JobSubmissionNextFailed, expired)}
 
-	response := submitter.Handle(context.Background(), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("未逾期的重送應照常派送並回 202，實際為 %d：%s", response.StatusCode, response.Body)
+	response := harness.submit(pending.JobID, pending.BlogURL)
+	requireErrorBody(t, response, http.StatusInternalServerError, wantExpiredJobMessage)
+	if harness.dispatcher.CallCount() != 0 {
+		t.Fatalf("已逾期的任務不可再次派送：%d", harness.dispatcher.CallCount())
 	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusProcessing || job.Result != nil || job.DispatchConfirmedAt == nil || *job.DispatchConfirmedAt != replayAt || dispatcher.CallCount() != 1 {
-		t.Fatalf("未逾期的任務不可被改成失敗，且應派送一次並記錄確認時間：job=%+v calls=%d err=%v", job, dispatcher.CallCount(), err)
+
+	retry := harness.submit(pending.JobID, pending.BlogURL)
+	requireErrorBody(t, retry, http.StatusInternalServerError, wantExpiredJobMessage)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate, JobServiceOperationCreate)
+	if harness.dispatcher.CallCount() != 0 {
+		t.Fatalf("再次重送也不可派送：%d", harness.dispatcher.CallCount())
 	}
 }
 
-// 派送結果不明時任務維持處理中；同一把 Idempotency-Key 再次送達會重新派送一次（仍不明則再回 503）。
-func TestUnknownDispatchOutcomeKeepsJobProcessing(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	store := newMemoryJobStore()
-	dispatcher := &fakeDispatcher{err: &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("回應遺失")}}
-	submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(pending.CreatedAt, 0)}, readyParser)
-	request := makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
-
-	response := submitter.Handle(context.Background(), request)
-	if response.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("未知派送結果預期回覆 503，實際為 %d", response.StatusCode)
-	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusProcessing || job.Result != nil || job.DispatchConfirmedAt != nil {
-		t.Fatalf("未知派送結果不得偽裝成已接受或失敗：job=%+v err=%v", job, err)
-	}
-	response = submitter.Handle(context.Background(), request)
-	if response.StatusCode != http.StatusServiceUnavailable || dispatcher.CallCount() != 2 {
-		t.Fatalf("未知結果重送應重新派送一次，結果仍不明時回 503：status=%d calls=%d", response.StatusCode, dispatcher.CallCount())
-	}
-	job, _, err = store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusProcessing || job.Result != nil || job.DispatchConfirmedAt != nil || job.WorkerClaimedAt != nil {
-		t.Fatalf("重送後結果仍不明，任務應維持處理中：job=%+v err=%v", job, err)
-	}
-}
-
-// TestExplicitDispatchRejectionPersistsFailedJob 驗證派送被確定拒絕時，任務保存為 failed 並回 500，
-// 回應只帶已保存的錯誤說明，任務也不會被標記為已確認或已認領。
-// spectra-scenario: backend-ai-photo-parser / Report a background dispatch failure
-func TestExplicitDispatchRejectionPersistsFailedJob(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	store := newMemoryJobStore()
-	dispatcher := &fakeDispatcher{err: &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("明確拒絕")}}
-	response := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(pending.CreatedAt, 0)}, readyParser).
-		Handle(makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
-	if response.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("明確派送拒絕應回 500，實際為 %d：%s", response.StatusCode, response.Body)
-	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusFailed || job.Result == nil || len(job.Result.Errors) != 1 {
-		t.Fatalf("明確派送拒絕未持久化失敗結果：job=%+v err=%v", job, err)
-	}
-	if body := decodeAPIResponse(t, response); body.Error != wantDispatchRejectedMessage || body.Error != job.Result.Errors[0] || body.JobID != "" {
-		t.Fatalf("500 回應應只帶已持久化的白話錯誤說明：%+v", body)
-	}
-	if job.DispatchConfirmedAt != nil || job.WorkerClaimedAt != nil {
-		t.Fatalf("遭拒任務不可標記為已確認或已認領：%+v", job)
-	}
-}
-
-// TestRetryAfterLostResponseReturnsOriginalJobWithoutRedispatch 驗證客戶端沒收到第一次回應、改以等價的行動版網址重送時，
-// 回 202 與原任務 ID，不重複派送。
-// spectra-scenario: backend-ai-photo-parser / Retry after the acceptance response is lost
-func TestRetryAfterLostResponseReturnsOriginalJobWithoutRedispatch(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	store := newMemoryJobStore()
-	dispatcher := &fakeDispatcher{}
-	submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(pending.CreatedAt, 0)}, readyParser)
-	ctx := makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging")
-
-	firstResponse := submitter.Handle(ctx, makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
-	if firstResponse.StatusCode != http.StatusAccepted {
-		t.Fatalf("首次提交預期回覆 202，實際為 %d", firstResponse.StatusCode)
-	}
-	// 模擬客戶端未收到第一次 HTTP 回應，接著以等價的行動版網址重送。
-	retryURL := "https://m.blog.naver.com/fixture-user/225000000001/?from=share#photos"
-	retryResponse := submitter.Handle(ctx, makeAPIGatewayRequest(pending.JobID, retryURL))
-	if retryResponse.StatusCode != http.StatusAccepted {
-		t.Fatalf("已接受的重送預期回覆 202，實際為 %d：%s", retryResponse.StatusCode, retryResponse.Body)
-	}
-	body := decodeAPIResponse(t, retryResponse)
-	if body.JobID != pending.JobID || dispatcher.CallCount() != 1 {
-		t.Fatalf("重送未回傳原任務或重複派送：body=%+v calls=%d", body, dispatcher.CallCount())
-	}
-}
-
-// TestRetryAfterUnknownDispatchRedispatchesSameJobAndWorkerRunsOnce 驗證第一次派送結果不明、以同一把 key 重送並確認後，
-// 任務只多了派送確認時間，建立時間與期限不變；兩個事件同時到 worker 時，只會認領並解析一次。
-// spectra-scenario: backend-ai-photo-parser / Recover a job whose dispatch outcome was unknown
-// spectra-scenario: backend-ai-photo-parser / Retry after the acceptance response is lost
-func TestRetryAfterUnknownDispatchRedispatchesSameJobAndWorkerRunsOnce(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	store := newMemoryJobStore()
-	clock := &advancingClock{now: time.Unix(pending.CreatedAt, 0).UTC()}
-	dispatcher := &fakeDispatcher{err: &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("呼叫逾時")}}
-	submitter := NewSubmitter(store, dispatcher, clock, readyParser)
-	functionARN := "arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"
-	ctx := makeLambdaContext(functionARN)
-	request := makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
-
-	firstResponse := submitter.Handle(ctx, request)
-	if firstResponse.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("首次派送結果不明應回 503，實際為 %d：%s", firstResponse.StatusCode, firstResponse.Body)
-	}
-	job, _, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusProcessing || job.DispatchConfirmedAt != nil || job.WorkerClaimedAt != nil {
-		t.Fatalf("首次派送結果不明時任務應維持處理中且未確認：job=%+v err=%v", job, err)
-	}
-
-	// 第一次派送的事件沒有送達；客戶端以同一把 key 重送，這次派送成功。
-	dispatcher.SetError(nil)
-	clock.Advance(20 * time.Second)
-	retryResponse := submitter.Handle(ctx, request)
-	if retryResponse.StatusCode != http.StatusAccepted {
-		t.Fatalf("重送且第二次派送確認後應回 202，實際為 %d：%s", retryResponse.StatusCode, retryResponse.Body)
-	}
-	body := decodeAPIResponse(t, retryResponse)
-	if body.JobID != pending.JobID || body.Status != jobStatusProcessing {
-		t.Fatalf("重送應回傳原任務 ID：%+v", body)
-	}
-	if dispatcher.CallCount() != 2 {
-		t.Fatalf("重送應重新派送同一個任務一次，共兩次派送：%d", dispatcher.CallCount())
-	}
-	for index, event := range dispatcher.events {
-		if event.WorkerType != workerTypeAgentPhoto || event.JobID != pending.JobID || dispatcher.arns[index] != functionARN {
-			t.Fatalf("第 %d 次派送的事件或目標不符：event=%+v arn=%q", index+1, event, dispatcher.arns[index])
-		}
-	}
-	job, _, err = store.Get(context.Background(), pending.JobID)
-	if err != nil {
-		t.Fatalf("讀回重送後的任務失敗：%v", err)
-	}
-	if job.Status != jobStatusProcessing || job.DispatchConfirmedAt == nil || *job.DispatchConfirmedAt != pending.CreatedAt+20 || job.WorkerClaimedAt != nil {
-		t.Fatalf("重送確認後應只寫入派送確認時間：%+v", job)
-	}
-	if job.CreatedAt != pending.CreatedAt || job.ExpiresAt != pending.CreatedAt+expectedJobLifetimeSeconds {
-		t.Fatalf("重送不可改動建立時間或延長期限：created_at=%d expires_at=%d", job.CreatedAt, job.ExpiresAt)
-	}
-	if store.Count() != 1 {
-		t.Fatalf("重送不可建立另一個任務：%d", store.Count())
-	}
-
-	// 兩次派送的事件都送達 worker：只有一個事件認領任務並啟動解析。
-	parser := &countingParser{}
-	worker := NewWorker(store, parser, fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()})
-	start := make(chan struct{})
-	results := make(chan error, len(dispatcher.events))
-	for _, event := range dispatcher.events {
-		go func() {
-			<-start
-			results <- worker.Handle(context.Background(), event)
-		}()
-	}
-	close(start)
-	for range dispatcher.events {
-		if handleErr := <-results; handleErr != nil {
-			t.Fatalf("背景事件處理失敗：%v", handleErr)
-		}
-	}
-	if parser.calls.Load() != 1 {
-		t.Fatalf("兩次派送後 worker 應只認領並解析一次：%d", parser.calls.Load())
-	}
-	job, _, err = store.Get(context.Background(), pending.JobID)
-	if err != nil || job.Status != jobStatusCompleted || job.WorkerClaimedAt == nil || job.DispatchConfirmedAt == nil {
-		t.Fatalf("worker 完成後任務應為 completed 並保留派送與認領時間：job=%+v err=%v", job, err)
-	}
-}
-
-// 重送遇到處理中、未逾期、沒有派送確認也沒有認領的任務時，重新派送同一個任務，
-// 並沿用同樣的三類結果：已確認回 202、結果不明回 503 且任務維持處理中、確定拒絕持久化 failed 並回 500。
-func TestReplayOfUnconfirmedJobRedispatchesAndClassifiesOutcome(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	cases := []struct {
-		// name 是子測試名稱，說明這個案例的派送結果。
-		name string
-		// dispatchErr 是派送器要回傳的錯誤；nil 代表派送已確認。
-		dispatchErr error
-		// wantStatus 是預期的 HTTP 回應狀態碼。
-		wantStatus int
-		// wantJobStatus 是預期重送後任務的狀態。
-		wantJobStatus string
-		// wantConfirmed 代表預期任務是否已記錄派送確認時間。
-		wantConfirmed bool
-	}{
-		{name: "confirmed", wantStatus: http.StatusAccepted, wantJobStatus: jobStatusProcessing, wantConfirmed: true},
-		{name: "unknown outcome", dispatchErr: &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("回應遺失")}, wantStatus: http.StatusServiceUnavailable, wantJobStatus: jobStatusProcessing},
-		{name: "unclassified error is unknown", dispatchErr: errors.New("無法分類的錯誤"), wantStatus: http.StatusServiceUnavailable, wantJobStatus: jobStatusProcessing},
-		{name: "definite rejection", dispatchErr: &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("權限不足")}, wantStatus: http.StatusInternalServerError, wantJobStatus: jobStatusFailed},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			store := newMemoryJobStore()
-			store.Seed(pending)
-			dispatcher := &fakeDispatcher{err: testCase.dispatchErr}
-			replayAt := pending.CreatedAt + 10
-			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(replayAt, 0).UTC()}, readyParser)
-			functionARN := "arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"
-
-			response := submitter.Handle(makeLambdaContext(functionARN), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
-			if response.StatusCode != testCase.wantStatus {
-				t.Fatalf("預期回覆 %d，實際為 %d：%s", testCase.wantStatus, response.StatusCode, response.Body)
-			}
-			if dispatcher.CallCount() != 1 || dispatcher.events[0].JobID != pending.JobID || dispatcher.arns[0] != functionARN {
-				t.Fatalf("重送應以目前的 Lambda ARN 重新派送同一個任務一次：calls=%d events=%+v arns=%v", dispatcher.CallCount(), dispatcher.events, dispatcher.arns)
-			}
-			job, _, err := store.Get(context.Background(), pending.JobID)
-			if err != nil || job.Status != testCase.wantJobStatus || job.WorkerClaimedAt != nil {
-				t.Fatalf("重送後任務狀態不符：job=%+v err=%v", job, err)
-			}
-			if testCase.wantConfirmed != (job.DispatchConfirmedAt != nil) || (testCase.wantConfirmed && *job.DispatchConfirmedAt != replayAt) {
-				t.Fatalf("派送確認時間不符：confirmed=%v job=%+v", testCase.wantConfirmed, job)
-			}
-			body := decodeAPIResponse(t, response)
-			switch testCase.wantStatus {
-			case http.StatusAccepted:
-				if body.JobID != pending.JobID || body.Status != jobStatusProcessing {
-					t.Fatalf("202 應回傳原任務 ID：%+v", body)
-				}
-			case http.StatusInternalServerError:
-				if job.Result == nil || len(job.Result.Errors) != 1 || body.Error != wantDispatchRejectedMessage || body.Error != job.Result.Errors[0] {
-					t.Fatalf("500 應回傳已持久化的白話錯誤說明：body=%+v job=%+v", body, job)
-				}
-			case http.StatusServiceUnavailable:
-				if body.Error != wantServiceBusyMessage || job.Result != nil {
-					t.Fatalf("503 應只帶白話的錯誤說明且任務不寫入結果：body=%+v job=%+v", body, job)
-				}
-			}
-		})
-	}
-}
-
-// TestReplayOfClaimedJobReturnsOriginalJobWithoutDispatch 驗證 worker 已認領的任務被重送時，回 202 與原任務 ID，不派送，也不改寫任務。
-// spectra-scenario: backend-ai-photo-parser / Retry after the acceptance response is lost
-func TestReplayOfClaimedJobReturnsOriginalJobWithoutDispatch(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	claimed := fixtures["claimed"]
-	store := newMemoryJobStore()
-	store.Seed(claimed)
-	_, seededETag, err := store.Get(context.Background(), claimed.JobID)
-	if err != nil {
-		t.Fatalf("讀回種子任務失敗：%v", err)
-	}
-	dispatcher := &fakeDispatcher{}
-	submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(claimed.CreatedAt+60, 0).UTC()}, readyParser)
-
-	response := submitter.Handle(context.Background(), makeAPIGatewayRequest(claimed.JobID, claimed.BlogURL))
-	if response.StatusCode != http.StatusAccepted {
-		t.Fatalf("已被認領的任務重送應回 202，實際為 %d：%s", response.StatusCode, response.Body)
-	}
-	if body := decodeAPIResponse(t, response); body.JobID != claimed.JobID || body.Status != jobStatusProcessing {
-		t.Fatalf("重送應回傳原任務 ID：%+v", body)
-	}
-	_, etag, err := store.Get(context.Background(), claimed.JobID)
-	if err != nil || etag != seededETag || dispatcher.CallCount() != 0 {
-		t.Fatalf("已認領任務的重送不可派送或改寫任務：calls=%d etag=%q 原 etag=%q err=%v", dispatcher.CallCount(), etag, seededETag, err)
-	}
-}
-
-// 重送遇到已失敗的任務：回 500 與已持久化的第一則可顯示錯誤；沒有可顯示錯誤時用通用說明。
-// 不派送，也不改寫任務。
+// TestReplayOfFailedJobReturnsPersistedErrorWithoutRedispatch 驗證重送遇到已失敗的任務：回 500 與任務裡第一則可顯示的錯誤；
+// 沒有可顯示錯誤時用通用說明；不派送，也不呼叫 create 以外的操作。
 func TestReplayOfFailedJobReturnsPersistedErrorWithoutRedispatch(t *testing.T) {
 	// firstDisplayableError 是任務結果裡第一則可顯示的錯誤說明，預期回應會帶這一則。
 	const firstDisplayableError = "文章內容無法解析，請改用其他文章。"
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
+	pending := loadAIPhotoJobFixtures(t)["new_pending"]
 	cases := []struct {
 		// name 是子測試名稱，說明這個案例已保存的錯誤內容。
 		name string
@@ -674,78 +273,406 @@ func TestReplayOfFailedJobReturnsPersistedErrorWithoutRedispatch(t *testing.T) {
 		// wantError 是預期回應帶的錯誤說明。
 		wantError string
 	}{
-		{
-			name:      "first displayable error",
-			result:    &JobResult{ImageURLs: []string{}, Errors: []string{"", "   ", firstDisplayableError, "第二則錯誤說明"}},
-			wantError: firstDisplayableError,
-		},
+		{name: "first displayable error", result: &JobResult{ImageURLs: []string{}, Errors: []string{"", "   ", firstDisplayableError, "第二則錯誤說明"}}, wantError: firstDisplayableError},
 		{name: "no errors recorded", result: &JobResult{ImageURLs: []string{}, Errors: []string{}}, wantError: wantFailedFallbackMessage},
 		{name: "blank errors only", result: &JobResult{ImageURLs: []string{}, Errors: []string{"", "  "}}, wantError: wantFailedFallbackMessage},
 		{name: "no result recorded", result: nil, wantError: wantFailedFallbackMessage},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			failed := pending
+			failed := cloneJob(pending)
 			failed.Status = jobStatusFailed
 			failed.Result = testCase.result
-			failedAt := pending.CreatedAt + 5
-			failed.UpdatedAt = &failedAt
-			store := newMemoryJobStore()
-			store.Seed(failed)
-			_, seededETag, err := store.Get(context.Background(), failed.JobID)
-			if err != nil {
-				t.Fatalf("讀回種子任務失敗：%v", err)
-			}
-			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(store, dispatcher, fixedClock{now: time.Unix(pending.CreatedAt+10, 0).UTC()}, readyParser)
+			harness := newSubmissionHarness(t)
+			harness.jobService.createReplies = []createReply{createdReply(false, JobSubmissionNextFailed, failed)}
 
-			response := submitter.Handle(context.Background(), makeAPIGatewayRequest(failed.JobID, failed.BlogURL))
-			if response.StatusCode != http.StatusInternalServerError {
-				t.Fatalf("已失敗任務的重送應回 500，實際為 %d：%s", response.StatusCode, response.Body)
-			}
-			if body := decodeAPIResponse(t, response); body.Error != testCase.wantError || body.JobID != "" || body.Status != "" {
-				t.Fatalf("500 應只帶已持久化的錯誤說明：%+v", body)
-			}
-			_, etag, err := store.Get(context.Background(), failed.JobID)
-			if err != nil || etag != seededETag || dispatcher.CallCount() != 0 {
-				t.Fatalf("已失敗任務的重送不可派送或改寫任務：calls=%d etag=%q 原 etag=%q err=%v", dispatcher.CallCount(), etag, seededETag, err)
+			response := harness.submit(failed.JobID, failed.BlogURL)
+			requireErrorBody(t, response, http.StatusInternalServerError, testCase.wantError)
+			requireOperations(t, harness.jobService, JobServiceOperationCreate)
+			if harness.dispatcher.CallCount() != 0 {
+				t.Fatalf("已失敗任務的重送不可派送：%d", harness.dispatcher.CallCount())
 			}
 		})
 	}
 }
 
-// 派送被確定拒絕而持久化 failed 之後，同一把 key 重送得到同一則錯誤說明，不再派送。
-func TestReplayAfterDefiniteRejectionReturnsSamePersistedError(t *testing.T) {
+// TestReplayOfAcceptedJobReturnsOriginalJobWithoutDispatch 驗證任務服務回報重送的任務已受理 (next 是 accepted，例如 worker 已認領) 時，
+// 回 202 與原任務 ID，不派送，也不呼叫 create 以外的操作。
+// spectra-scenario: backend-ai-photo-parser / Retry after the acceptance response is lost
+func TestReplayOfAcceptedJobReturnsOriginalJobWithoutDispatch(t *testing.T) {
+	claimed := loadAIPhotoJobFixtures(t)["claimed"]
+	harness := newSubmissionHarness(t)
+	harness.jobService.createReplies = []createReply{createdReply(false, JobSubmissionNextAccepted, claimed)}
+
+	response := harness.submit(claimed.JobID, claimed.BlogURL)
+	requireAcceptedBody(t, response, claimed.JobID)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate)
+	if harness.dispatcher.CallCount() != 0 {
+		t.Fatalf("已受理任務的重送不可派送：%d", harness.dispatcher.CallCount())
+	}
+}
+
+// TestRetryAfterLostResponseReturnsOriginalJobWithoutRedispatch 驗證客戶端沒收到第一次回應、改以等價的行動版網址重送時，
+// create 收到同一個正規化網址，任務服務回報已受理，提交入口回 202 與原任務 ID，不重複派送。
+// spectra-scenario: backend-ai-photo-parser / Retry after the acceptance response is lost
+func TestRetryAfterLostResponseReturnsOriginalJobWithoutRedispatch(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	pending := fixtures["new_pending"]
-	store := newMemoryJobStore()
+	claimed := fixtures["claimed"]
+	harness := newSubmissionHarness(t)
+	harness.jobService.createReplies = []createReply{
+		createdReply(true, JobSubmissionNextDispatch, pending),
+		createdReply(false, JobSubmissionNextAccepted, claimed),
+	}
+	harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, claimed)}
+
+	requireAcceptedBody(t, harness.submit(pending.JobID, pending.BlogURL), pending.JobID)
+	// 模擬客戶端未收到第一次 HTTP 回應，接著以等價的行動版網址重送。
+	retryURL := "https://m.blog.naver.com/fixture-user/225000000001/?from=share#photos"
+	requireAcceptedBody(t, harness.submit(pending.JobID, retryURL), pending.JobID)
+
+	creates := harness.jobService.CallsOf(JobServiceOperationCreate)
+	if len(creates) != 2 || creates[1].jobID != pending.JobID || creates[1].blogURL != pending.BlogURL {
+		t.Fatalf("重送的 create 應帶同一把 key 與同一個正規化網址：%+v", creates)
+	}
+	if harness.dispatcher.CallCount() != 1 {
+		t.Fatalf("重送不可重複派送：%d", harness.dispatcher.CallCount())
+	}
+}
+
+// TestUnknownDispatchOutcomeKeepsJobProcessing 驗證派送結果不明時，提交入口回 503，也不呼叫 confirm_dispatch 或 reject_dispatch (任務維持處理中)；
+// 同一把 Idempotency-Key 再次送達時，任務服務回報還要派送 (next 是 dispatch)，就再派送一次，仍不明則再回 503。
+// spectra-scenario: backend-ai-photo-parser / Keep a throttled dispatch retryable
+func TestUnknownDispatchOutcomeKeepsJobProcessing(t *testing.T) {
+	pending := loadAIPhotoJobFixtures(t)["new_pending"]
+	harness := newSubmissionHarness(t)
+	harness.jobService.createReplies = []createReply{
+		createdReply(true, JobSubmissionNextDispatch, pending),
+		createdReply(false, JobSubmissionNextDispatch, pending),
+	}
+	harness.dispatcher.err = &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("回應遺失")}
+
+	requireErrorBody(t, harness.submit(pending.JobID, pending.BlogURL), http.StatusServiceUnavailable, wantServiceBusyMessage)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate)
+	requireErrorBody(t, harness.submit(pending.JobID, pending.BlogURL), http.StatusServiceUnavailable, wantServiceBusyMessage)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate, JobServiceOperationCreate)
+	if harness.dispatcher.CallCount() != 2 {
+		t.Fatalf("未知結果重送應重新派送一次：%d", harness.dispatcher.CallCount())
+	}
+}
+
+// TestExplicitDispatchRejectionAsksJobServiceToFailTheJob 驗證派送被確定拒絕時，提交入口呼叫 reject_dispatch (帶同一個任務 ID)，
+// 任務服務回 failed 就回 500 與它保存的錯誤說明；回應只帶白話說明，不帶任務資料，也不呼叫 confirm_dispatch。
+// 任務服務回 accepted (任務其實已被受理) 則回 202，不把已受理的任務當成失敗。
+// spectra-scenario: backend-ai-photo-parser / Report a background dispatch failure
+func TestExplicitDispatchRejectionAsksJobServiceToFailTheJob(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	claimed := fixtures["claimed"]
+	cases := []struct {
+		// name 是子測試名稱，說明 reject_dispatch 的結果。
+		name string
+		// reject 是任務服務對 reject_dispatch 的回應。
+		reject dispatchReply
+		// wantStatus 是預期的 HTTP 回應狀態碼。
+		wantStatus int
+	}{
+		{name: "the job service fails the job", reject: dispatchOutcomeReply(JobSubmissionNextFailed, failedJobWithMessage(pending, wantDispatchRejectedMessage)), wantStatus: http.StatusInternalServerError},
+		{name: "the job was already accepted", reject: dispatchOutcomeReply(JobSubmissionNextAccepted, claimed), wantStatus: http.StatusAccepted},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newSubmissionHarness(t)
+			harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+			harness.jobService.rejectDispatchReplies = []dispatchReply{testCase.reject}
+			harness.dispatcher.err = &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("明確拒絕")}
+
+			response := harness.submit(pending.JobID, pending.BlogURL)
+			if testCase.wantStatus == http.StatusAccepted {
+				requireAcceptedBody(t, response, pending.JobID)
+			} else {
+				requireErrorBody(t, response, http.StatusInternalServerError, wantDispatchRejectedMessage)
+			}
+			requireOperations(t, harness.jobService, JobServiceOperationCreate, JobServiceOperationRejectDispatch)
+			if reject := harness.jobService.CallsOf(JobServiceOperationRejectDispatch)[0]; reject.jobID != pending.JobID {
+				t.Fatalf("reject_dispatch 應帶同一個任務 ID：%+v", reject)
+			}
+		})
+	}
+}
+
+// TestRetryAfterUnknownDispatchRedispatchesSameJob 驗證第一次派送結果不明、以同一把 key 重送並確認派送後：
+// 兩次 create 帶同一個任務 ID 與網址，兩次派送的事件與目標相同，第二次派送確認後回 202 與原任務 ID，不建立另一個任務。
+// 兩個事件同時到 worker 時只會認領並解析一次，由 worker 的測試涵蓋。
+// spectra-scenario: backend-ai-photo-parser / Recover a job whose dispatch outcome was unknown
+func TestRetryAfterUnknownDispatchRedispatchesSameJob(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	claimed := fixtures["claimed"]
+	harness := newSubmissionHarness(t)
+	harness.jobService.createReplies = []createReply{
+		createdReply(true, JobSubmissionNextDispatch, pending),
+		createdReply(false, JobSubmissionNextDispatch, pending),
+	}
+	harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, claimed)}
+	harness.dispatcher.err = &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("呼叫逾時")}
+
+	requireErrorBody(t, harness.submit(pending.JobID, pending.BlogURL), http.StatusServiceUnavailable, wantServiceBusyMessage)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate)
+
+	// 第一次派送的事件沒有送達；客戶端以同一把 key 重送，這次派送成功。
+	harness.dispatcher.SetError(nil)
+	requireAcceptedBody(t, harness.submit(pending.JobID, pending.BlogURL), pending.JobID)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate, JobServiceOperationCreate, JobServiceOperationConfirmDispatch)
+	for _, create := range harness.jobService.CallsOf(JobServiceOperationCreate) {
+		if create.jobID != pending.JobID || create.blogURL != pending.BlogURL {
+			t.Fatalf("兩次 create 都應帶同一個任務 ID 與網址：%+v", create)
+		}
+	}
+	if harness.dispatcher.CallCount() != 2 {
+		t.Fatalf("重送應重新派送同一個任務一次，共兩次派送：%d", harness.dispatcher.CallCount())
+	}
+	for index, event := range harness.dispatcher.events {
+		if event.WorkerType != workerTypeAgentPhoto || event.JobID != pending.JobID || harness.dispatcher.arns[index] != submissionTestFunctionARN {
+			t.Fatalf("第 %d 次派送的事件或目標不符：event=%+v arn=%q", index+1, event, harness.dispatcher.arns[index])
+		}
+	}
+}
+
+// TestReplayOfUnconfirmedJobRedispatchesAndClassifiesOutcome 驗證任務服務回報重送的任務還要派送 (created 是 false、next 是 dispatch) 時，
+// 提交入口重新派送同一個任務，並沿用同樣的三類結果：已確認呼叫 confirm_dispatch 回 202、結果不明不呼叫任務服務回 503、
+// 確定拒絕呼叫 reject_dispatch 回 500。
+// spectra-scenario: backend-ai-photo-parser / Report a background dispatch failure
+// spectra-scenario: backend-ai-photo-parser / Keep a throttled dispatch retryable
+func TestReplayOfUnconfirmedJobRedispatchesAndClassifiesOutcome(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	claimed := fixtures["claimed"]
+	cases := []struct {
+		// name 是子測試名稱，說明這個案例的派送結果。
+		name string
+		// dispatchError 是派送器要回傳的錯誤；nil 代表派送已確認。
+		dispatchError error
+		// wantStatus 是預期的 HTTP 回應狀態碼。
+		wantStatus int
+		// wantOperations 是預期任務服務依序收到的操作。
+		wantOperations []JobServiceOperation
+	}{
+		{name: "confirmed", wantStatus: http.StatusAccepted, wantOperations: []JobServiceOperation{JobServiceOperationCreate, JobServiceOperationConfirmDispatch}},
+		{name: "unknown outcome", dispatchError: &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("回應遺失")}, wantStatus: http.StatusServiceUnavailable, wantOperations: []JobServiceOperation{JobServiceOperationCreate}},
+		{name: "unclassified error is unknown", dispatchError: errors.New("無法分類的錯誤"), wantStatus: http.StatusServiceUnavailable, wantOperations: []JobServiceOperation{JobServiceOperationCreate}},
+		{name: "definite rejection", dispatchError: &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("權限不足")}, wantStatus: http.StatusInternalServerError, wantOperations: []JobServiceOperation{JobServiceOperationCreate, JobServiceOperationRejectDispatch}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newSubmissionHarness(t)
+			harness.jobService.createReplies = []createReply{createdReply(false, JobSubmissionNextDispatch, pending)}
+			harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, claimed)}
+			harness.jobService.rejectDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextFailed, failedJobWithMessage(pending, wantDispatchRejectedMessage))}
+			harness.dispatcher.err = testCase.dispatchError
+
+			response := harness.submit(pending.JobID, pending.BlogURL)
+			switch testCase.wantStatus {
+			case http.StatusAccepted:
+				requireAcceptedBody(t, response, pending.JobID)
+			case http.StatusInternalServerError:
+				requireErrorBody(t, response, http.StatusInternalServerError, wantDispatchRejectedMessage)
+			default:
+				requireErrorBody(t, response, http.StatusServiceUnavailable, wantServiceBusyMessage)
+			}
+			requireOperations(t, harness.jobService, testCase.wantOperations...)
+			if harness.dispatcher.CallCount() != 1 || harness.dispatcher.events[0].JobID != pending.JobID || harness.dispatcher.arns[0] != submissionTestFunctionARN {
+				t.Fatalf("重送應以目前的 Lambda ARN 重新派送同一個任務一次：calls=%d events=%+v arns=%v", harness.dispatcher.CallCount(), harness.dispatcher.events, harness.dispatcher.arns)
+			}
+		})
+	}
+}
+
+// TestDispatchOutcomeAnswersFollowTheJobService 驗證派送之後呼叫的 confirm_dispatch 與 reject_dispatch，提交入口都依任務服務的回應處理：
+// next 是 failed 就回 500 與已保存的錯誤 (確認派送讀到沒有受理紀錄的 failed 也一樣)；next 是 accepted 回 202；
+// 任何錯誤代號、被節流、逾時、函式錯誤或連線錯誤都回可重試的 503，紀錄寫明操作與原因 (規則錯誤記代號，呼叫失敗記分類)。
+func TestDispatchOutcomeAnswersFollowTheJobService(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	claimed := fixtures["claimed"]
+	failedMessage := "其他寫入者保存的失敗說明。"
+	failed := failedJobWithMessage(pending, failedMessage)
+	confirm := JobServiceOperationConfirmDispatch
+	reject := JobServiceOperationRejectDispatch
+	rejectedDispatch := &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("權限不足")}
+	cases := []struct {
+		// name 是子測試名稱，說明這個案例的派送結果與任務服務的回應。
+		name string
+		// dispatchError 是派送器要回傳的錯誤；nil 代表派送已確認 (之後呼叫 confirm_dispatch)，否則是確定拒絕 (之後呼叫 reject_dispatch)。
+		dispatchError error
+		// reply 是任務服務對 confirm_dispatch 或 reject_dispatch 的回應。
+		reply dispatchReply
+		// wantStatus 是預期的 HTTP 回應狀態碼。
+		wantStatus int
+		// wantMessage 是預期回應 error 欄位的內容；202 時為空字串。
+		wantMessage string
+		// wantOperation 是預期寫進紀錄的操作；回 202 或 500 時為空字串，不查紀錄。
+		wantOperation JobServiceOperation
+		// wantOutcome 是預期寫進紀錄的 job_service_outcome；回 202 或 500 時為空字串。
+		wantOutcome string
+		// wantReason 是預期寫進紀錄的 reason；回 202 或 500 時為空字串。
+		wantReason string
+	}{
+		{name: "confirm_dispatch reads a failed job without acceptance records", reply: dispatchOutcomeReply(JobSubmissionNextFailed, failed), wantStatus: http.StatusInternalServerError, wantMessage: failedMessage},
+		{name: "confirm_dispatch reports the job missing", reply: dispatchErrorReply(stubRuleError(confirm, JobServiceErrorCodeNotFound)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantOutcome: "not_found", wantReason: "job_service_rule_error"},
+		{name: "confirm_dispatch is unavailable", reply: dispatchErrorReply(stubRuleError(confirm, JobServiceErrorCodeUnavailable)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantOutcome: "unavailable", wantReason: "job_service_rule_error"},
+		{name: "confirm_dispatch times out", reply: dispatchErrorReply(stubCallFailure(confirm, CallFailureTimeout)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantOutcome: "timeout", wantReason: "job_service_call_failed"},
+		{name: "confirm_dispatch hits a function error", reply: dispatchErrorReply(stubCallFailure(confirm, CallFailureFunctionError)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantOutcome: "function_error", wantReason: "job_service_call_failed"},
+		{name: "confirm_dispatch answers with an unexpected next", reply: dispatchOutcomeReply(JobSubmissionNextDispatch, pending), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantReason: "job_service_unexpected_next"},
+		{name: "reject_dispatch finds the job already accepted", dispatchError: rejectedDispatch, reply: dispatchOutcomeReply(JobSubmissionNextAccepted, claimed), wantStatus: http.StatusAccepted},
+		{name: "reject_dispatch is throttled", dispatchError: rejectedDispatch, reply: dispatchErrorReply(stubCallFailure(reject, CallFailureThrottled)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: reject, wantOutcome: "throttled", wantReason: "job_service_call_failed"},
+		{name: "reject_dispatch reports a bad request", dispatchError: rejectedDispatch, reply: dispatchErrorReply(stubRuleError(reject, JobServiceErrorCodeBadRequest)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: reject, wantOutcome: "bad_request", wantReason: "job_service_rule_error"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newSubmissionHarness(t)
+			harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+			harness.jobService.confirmDispatchReplies = []dispatchReply{testCase.reply}
+			harness.jobService.rejectDispatchReplies = []dispatchReply{testCase.reply}
+			harness.dispatcher.err = testCase.dispatchError
+
+			response := harness.submit(pending.JobID, pending.BlogURL)
+			if testCase.wantStatus == http.StatusAccepted {
+				requireAcceptedBody(t, response, pending.JobID)
+			} else {
+				requireErrorBody(t, response, testCase.wantStatus, testCase.wantMessage)
+			}
+			if testCase.wantReason != "" {
+				want := map[string]string{"event": "submit_rejected", "reason": testCase.wantReason, "job_id": pending.JobID, "job_service_operation": string(testCase.wantOperation)}
+				if testCase.wantOutcome != "" {
+					want["job_service_outcome"] = testCase.wantOutcome
+				}
+				requireLogRecord(t, harness.logs, want)
+				requireNoSecretsInLogs(t, harness.logs, "blog.naver.com", "https://", "arn:aws", "權限不足", "測試用的規則錯誤")
+			}
+		})
+	}
+}
+
+// TestReplayAfterDefiniteRejectionReturnsSamePersistedError 驗證派送被確定拒絕、任務服務把任務改成 failed 之後，
+// 同一把 key 重送，任務服務回報 failed，提交入口回同一則錯誤說明，不再呼叫 Lambda 派送。
+func TestReplayAfterDefiniteRejectionReturnsSamePersistedError(t *testing.T) {
+	pending := loadAIPhotoJobFixtures(t)["new_pending"]
+	failed := failedJobWithMessage(pending, wantDispatchRejectedMessage)
 	invoke := &fakeLambdaInvoker{err: lambdaHTTPResponseError(http.StatusForbidden, "AccessDeniedException", smithy.FaultUnknown)}
-	submitter := NewSubmitter(store, NewLambdaDispatcher(invoke), fixedClock{now: time.Unix(pending.CreatedAt, 0).UTC()}, readyParser)
-	ctx := makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging")
+	jobService := newFakeJobService(t)
+	jobService.createReplies = []createReply{
+		createdReply(true, JobSubmissionNextDispatch, pending),
+		createdReply(false, JobSubmissionNextFailed, failed),
+	}
+	jobService.rejectDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextFailed, failed)}
+	submitter := NewSubmitter(jobService, NewLambdaDispatcher(invoke), readyParser)
+	ctx := makeLambdaContext(submissionTestFunctionARN)
 	request := makeAPIGatewayRequest(pending.JobID, pending.BlogURL)
 
 	firstResponse := submitter.Handle(ctx, request)
-	if firstResponse.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("首次派送遭拒應回 500，實際為 %d：%s", firstResponse.StatusCode, firstResponse.Body)
-	}
-	_, etagAfterFirst, err := store.Get(context.Background(), pending.JobID)
-	if err != nil {
-		t.Fatalf("讀回失敗任務失敗：%v", err)
-	}
+	requireErrorBody(t, firstResponse, http.StatusInternalServerError, wantDispatchRejectedMessage)
 	invoke.input = nil
 
 	retryResponse := submitter.Handle(ctx, request)
-	if retryResponse.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("重送遇到已失敗任務應回 500，實際為 %d：%s", retryResponse.StatusCode, retryResponse.Body)
+	requireErrorBody(t, retryResponse, http.StatusInternalServerError, wantDispatchRejectedMessage)
+	if invoke.input != nil {
+		t.Fatalf("已失敗任務的重送不可再次呼叫 Lambda：%+v", invoke.input)
 	}
-	firstBody, retryBody := decodeAPIResponse(t, firstResponse), decodeAPIResponse(t, retryResponse)
-	if firstBody.Error == "" || retryBody.Error != firstBody.Error {
-		t.Fatalf("重送應回傳與首次相同的已持久化錯誤：first=%+v retry=%+v", firstBody, retryBody)
+	requireOperations(t, jobService, JobServiceOperationCreate, JobServiceOperationRejectDispatch, JobServiceOperationCreate)
+}
+
+// TestSubmitBoundsEveryJobServiceCallByTheOverallTimeLimit 驗證提交整體以 25 秒為上限：任務服務的每次呼叫都拿到有期限的 context，
+// 期限不晚於提交開始起算的 25 秒；Lambda 剩餘時間比 25 秒短時，以 Lambda 的期限為準。
+// 每次呼叫取 15 秒與剩下時間的較小者，15 秒那一半由任務服務客戶端處理，見 job_service_client_test.go。
+// spectra-scenario: backend-ai-photo-parser / Answer a submission from the job service result
+func TestSubmitBoundsEveryJobServiceCallByTheOverallTimeLimit(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	claimed := fixtures["claimed"]
+	t.Run("default limit is 25 seconds", func(t *testing.T) {
+		harness := newSubmissionHarness(t)
+		harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+		harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, claimed)}
+
+		requireAcceptedBody(t, harness.submit(pending.JobID, pending.BlogURL), pending.JobID)
+		for _, call := range harness.jobService.Calls() {
+			if !call.hasDeadline {
+				t.Fatalf("%s 收到的 context 沒有期限", call.operation)
+			}
+			remaining := call.deadline.Sub(call.startedAt)
+			if remaining > 25*time.Second || remaining < 24*time.Second {
+				t.Fatalf("%s 的期限應是提交開始起算的 25 秒：剩餘 %v", call.operation, remaining)
+			}
+		}
+	})
+	t.Run("a shorter Lambda deadline wins", func(t *testing.T) {
+		harness := newSubmissionHarness(t)
+		harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+		harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, claimed)}
+		ctx, cancel := context.WithTimeout(makeLambdaContext(submissionTestFunctionARN), 10*time.Second)
+		defer cancel()
+		lambdaDeadline, _ := ctx.Deadline()
+
+		requireAcceptedBody(t, harness.submitter.Handle(ctx, makeAPIGatewayRequest(pending.JobID, pending.BlogURL)), pending.JobID)
+		for _, call := range harness.jobService.Calls() {
+			if !call.hasDeadline || !call.deadline.Equal(lambdaDeadline) {
+				t.Fatalf("%s 的期限應是 Lambda 的期限：got=%v want=%v", call.operation, call.deadline, lambdaDeadline)
+			}
+		}
+	})
+}
+
+// TestSubmitGivesLaterCallsOnlyTheRemainingTime 驗證第一個呼叫用掉大部分時間時，下一個呼叫拿到的期限沒有超過剩下的時間：
+// 兩個呼叫共用同一個整體期限，第二個呼叫收到呼叫時，距離期限最多只剩「整體上限減去第一個呼叫花掉的時間」。
+// 測試把整體上限縮短，第一個呼叫真的等一段時間，不必等 25 秒。
+// spectra-scenario: backend-ai-photo-parser / Answer a submission from the job service result
+func TestSubmitGivesLaterCallsOnlyTheRemainingTime(t *testing.T) {
+	const (
+		// overallLimit 是這個測試縮短後的整體時間上限。
+		overallLimit = 400 * time.Millisecond
+		// firstCallDuration 是第一個呼叫 (create) 實際花掉的時間。
+		firstCallDuration = 300 * time.Millisecond
+	)
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	harness := newSubmissionHarness(t, WithSubmissionTimeLimit(overallLimit))
+	harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+	harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
+	harness.jobService.onCall = func(_ context.Context, record jobServiceRequestRecord) {
+		if record.operation == JobServiceOperationCreate {
+			time.Sleep(firstCallDuration)
+		}
 	}
-	_, etagAfterRetry, err := store.Get(context.Background(), pending.JobID)
-	if err != nil || etagAfterRetry != etagAfterFirst || invoke.input != nil {
-		t.Fatalf("已失敗任務的重送不可再次呼叫 Lambda 或改寫任務：invoked=%v etag=%q 原 etag=%q err=%v", invoke.input != nil, etagAfterRetry, etagAfterFirst, err)
+
+	requireAcceptedBody(t, harness.submit(pending.JobID, pending.BlogURL), pending.JobID)
+	create := harness.jobService.CallsOf(JobServiceOperationCreate)[0]
+	confirm := harness.jobService.CallsOf(JobServiceOperationConfirmDispatch)[0]
+	if !create.hasDeadline || !confirm.hasDeadline || !confirm.deadline.Equal(create.deadline) {
+		t.Fatalf("兩個呼叫應共用同一個整體期限：create=%v confirm=%v", create.deadline, confirm.deadline)
 	}
+	if remaining := confirm.deadline.Sub(confirm.startedAt); remaining > overallLimit-firstCallDuration {
+		t.Fatalf("第二個呼叫拿到的期限不可超過剩下的時間：剩餘 %v，上限 %v", remaining, overallLimit-firstCallDuration)
+	}
+}
+
+// TestSubmitReturnsRetryable503WhenTheOverallLimitRunsOut 驗證整體時間用完時 (任務服務的呼叫一直等到期限才回逾時)，
+// 提交入口回可重試的 503，不派送，紀錄寫明是呼叫失敗與逾時分類，讓 Web 以同一把 key 重送。
+// spectra-scenario: backend-ai-photo-parser / Answer a submission from the job service result
+func TestSubmitReturnsRetryable503WhenTheOverallLimitRunsOut(t *testing.T) {
+	pending := loadAIPhotoJobFixtures(t)["new_pending"]
+	harness := newSubmissionHarness(t, WithSubmissionTimeLimit(50*time.Millisecond))
+	harness.jobService.createReplies = []createReply{createErrorReply(stubCallFailure(JobServiceOperationCreate, CallFailureTimeout))}
+	// 模擬任務服務一直沒有回應：呼叫等到整體上限用完才結束。
+	harness.jobService.onCall = func(ctx context.Context, _ jobServiceRequestRecord) { <-ctx.Done() }
+
+	response := harness.submit(pending.JobID, pending.BlogURL)
+	requireErrorBody(t, response, http.StatusServiceUnavailable, wantServiceBusyMessage)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate)
+	if harness.dispatcher.CallCount() != 0 {
+		t.Fatalf("時間用完時不可派送：%d", harness.dispatcher.CallCount())
+	}
+	requireLogRecord(t, harness.logs, map[string]string{"event": "submit_rejected", "reason": "job_service_call_failed", "job_id": pending.JobID, "job_service_operation": "create", "job_service_outcome": "timeout"})
 }
 
 // TestS3JobStoreRequiresExplicitBucketName 驗證沒有設定儲存桶名稱 (只有空白) 時，建立任務儲存會回傳 ErrS3BucketRequired，

@@ -368,47 +368,270 @@ func requireLogRecord(t *testing.T, logs *capturedLogs, want map[string]string) 
 	return nil
 }
 
-// faultyJobStore 是會依設定回傳錯誤的儲存替身：沒有指定錯誤的操作都轉給記憶體儲存，
-// 用來走過提交入口「暫時讀不到、暫時寫不進去」的各條路徑。
-type faultyJobStore struct {
-	// delegate 是真正保存任務的記憶體儲存。
-	delegate *memoryJobStore
-	// createErr 不為 nil 時，CreateIfAbsent 一律回傳這個錯誤，不寫入任何任務。
-	createErr error
-	// getErr 不為 nil 時，Get 一律回傳這個錯誤。
-	getErr error
-	// updateErr 不為 nil 時，UpdateIfMatch 一律回傳這個錯誤，不改寫任務。
-	updateErr error
-	// beforeUpdate 不為 nil 時，每次 UpdateIfMatch 在判斷錯誤與轉給記憶體儲存之前先執行它，
-	// 可用來計算條件寫入的次數，或模擬競爭者在這次寫入之前先改了任務 (記憶體儲存的 ETag 因此改變)。
-	beforeUpdate func()
+// jobServiceRequestRecord 是任務服務替身收到的一次呼叫：哪個操作、帶了哪些參數，以及收到呼叫當下的 context 期限。
+// 只有那個操作會用到的參數有值，其餘維持零值。
+type jobServiceRequestRecord struct {
+	// operation 是這次呼叫的操作。
+	operation JobServiceOperation
+	// jobID 是呼叫帶的任務 ID。
+	jobID string
+	// blogURL 是 create 帶的文章網址；其他操作為空字串。
+	blogURL string
+	// claimToken 是 claim、complete、fail 帶的認領代號；其他操作為空字串。
+	claimToken string
+	// requestID 是 claim 帶的 Lambda request id；其他操作為空字串。
+	requestID string
+	// result 是 complete 或 fail (帶結果的那種) 送出的結果；其他情況為 nil。
+	result *JobResult
+	// timedOut 代表這次呼叫是 fail 加上「解析期限已到」。
+	timedOut bool
+	// startedAt 是替身收到這次呼叫的時間。
+	startedAt time.Time
+	// deadline 是替身收到這次呼叫時，context 的期限；hasDeadline 為 false 時沒有意義。
+	deadline time.Time
+	// hasDeadline 代表替身收到這次呼叫時，context 有期限。
+	hasDeadline bool
 }
 
-// CreateIfAbsent 有指定錯誤就回傳它，否則轉給記憶體儲存。
-func (s *faultyJobStore) CreateIfAbsent(ctx context.Context, job Job) (string, error) {
-	if s.createErr != nil {
-		return "", s.createErr
-	}
-	return s.delegate.CreateIfAbsent(ctx, job)
+// createReply 是任務服務替身對 create 的一次回應：成功的內容，或錯誤 (二選一，err 不是 nil 時用錯誤)。
+type createReply struct {
+	// result 是成功時回傳的內容。
+	result CreateResult
+	// err 是要回傳的錯誤；nil 代表成功。
+	err error
 }
 
-// Get 有指定錯誤就回傳它，否則轉給記憶體儲存。
-func (s *faultyJobStore) Get(ctx context.Context, jobID string) (Job, string, error) {
-	if s.getErr != nil {
-		return Job{}, "", s.getErr
-	}
-	return s.delegate.Get(ctx, jobID)
+// dispatchReply 是任務服務替身對 confirm_dispatch 或 reject_dispatch 的一次回應：成功的內容，或錯誤。
+type dispatchReply struct {
+	// result 是成功時回傳的內容。
+	result DispatchResult
+	// err 是要回傳的錯誤；nil 代表成功。
+	err error
 }
 
-// UpdateIfMatch 先執行 beforeUpdate (有指定才執行)，再依設定處理：有指定錯誤就回傳它，否則轉給記憶體儲存。
-func (s *faultyJobStore) UpdateIfMatch(ctx context.Context, job Job, etag string) error {
-	if s.beforeUpdate != nil {
-		s.beforeUpdate()
+// claimReply 是任務服務替身對 claim 的一次回應：認領之後的任務，或錯誤。
+type claimReply struct {
+	// job 是成功時回傳的任務。
+	job Job
+	// err 是要回傳的錯誤；nil 代表成功。
+	err error
+}
+
+// fakeJobService 是 JobServiceClient 的替身：測試指定每個操作要回的結果 (成功內容、規則錯誤或呼叫失敗)，
+// 替身依序記錄收到的每一次呼叫 (操作與參數)。
+// 每個操作的回應依「這個操作的第幾次呼叫」取用：第 N 次呼叫用第 N 個回應，呼叫次數超過回應數量時重複使用最後一個。
+// 沒有設定任何回應的操作被呼叫時，測試失敗並回傳呼叫失敗；complete 與 fail 是非同步呼叫，沒有設定回應時視為排進佇列成功。
+type fakeJobService struct {
+	// reporter 是目前的測試，收到沒有設定回應的呼叫時用它回報失敗。
+	reporter testing.TB
+	// mu 保護 calls，讓多個 goroutine 同時呼叫也安全。
+	mu sync.Mutex
+	// calls 依呼叫順序保存收到的每一次呼叫。
+	calls []jobServiceRequestRecord
+	// createReplies 是 create 的回應，依 create 的呼叫次序取用。
+	createReplies []createReply
+	// confirmDispatchReplies 是 confirm_dispatch 的回應，依 confirm_dispatch 的呼叫次序取用。
+	confirmDispatchReplies []dispatchReply
+	// rejectDispatchReplies 是 reject_dispatch 的回應，依 reject_dispatch 的呼叫次序取用。
+	rejectDispatchReplies []dispatchReply
+	// claimReplies 是 claim 的回應，依 claim 的呼叫次序取用。
+	claimReplies []claimReply
+	// completeReplies 是 complete 的回應 (nil 代表排進佇列成功)，依 complete 的呼叫次序取用；沒有設定時一律成功。
+	completeReplies []error
+	// failReplies 是 fail 的回應 (nil 代表排進佇列成功)，依 fail 的呼叫次序取用；沒有設定時一律成功。
+	failReplies []error
+	// onCall 不是 nil 時，每次呼叫記錄完之後、回應之前先執行它，可用來讓呼叫花一段時間，或等到 context 結束。
+	onCall func(ctx context.Context, record jobServiceRequestRecord)
+}
+
+// newFakeJobService 建立沒有設定任何回應的任務服務替身；測試依需要填入各操作的回應。
+func newFakeJobService(reporter testing.TB) *fakeJobService {
+	return &fakeJobService{reporter: reporter}
+}
+
+// recordCall 記錄一次呼叫 (補上收到呼叫的時間與 context 期限)，再執行 onCall，並回傳這個操作的第幾次呼叫 (從 0 起算)。
+func (f *fakeJobService) recordCall(ctx context.Context, record jobServiceRequestRecord) int {
+	record.startedAt = time.Now()
+	record.deadline, record.hasDeadline = ctx.Deadline()
+	f.mu.Lock()
+	index := 0
+	for _, previous := range f.calls {
+		if previous.operation == record.operation {
+			index++
+		}
 	}
-	if s.updateErr != nil {
-		return s.updateErr
+	f.calls = append(f.calls, record)
+	onCall := f.onCall
+	f.mu.Unlock()
+	if onCall != nil {
+		onCall(ctx, record)
 	}
-	return s.delegate.UpdateIfMatch(ctx, job, etag)
+	return index
+}
+
+// pickReply 取出一個操作的第 callIndex 次呼叫要用的回應；呼叫次數超過回應數量時用最後一個，完全沒有設定時讓測試失敗並回傳 false。
+func pickReply[Reply any](reporter testing.TB, operation JobServiceOperation, replies []Reply, callIndex int) (Reply, bool) {
+	var none Reply
+	if len(replies) == 0 {
+		reporter.Errorf("任務服務替身沒有設定 %s 的回應，卻收到呼叫", operation)
+		return none, false
+	}
+	if callIndex >= len(replies) {
+		callIndex = len(replies) - 1
+	}
+	return replies[callIndex], true
+}
+
+// Create 記錄呼叫，回傳測試設定的回應。
+func (f *fakeJobService) Create(ctx context.Context, jobID, blogURL string) (CreateResult, error) {
+	index := f.recordCall(ctx, jobServiceRequestRecord{operation: JobServiceOperationCreate, jobID: jobID, blogURL: blogURL})
+	reply, ok := pickReply(f.reporter, JobServiceOperationCreate, f.createReplies, index)
+	if !ok {
+		return CreateResult{}, &JobServiceCallFailure{Operation: JobServiceOperationCreate, Kind: CallFailureMalformedResponse}
+	}
+	return reply.result, reply.err
+}
+
+// ConfirmDispatch 記錄呼叫，回傳測試設定的回應。
+func (f *fakeJobService) ConfirmDispatch(ctx context.Context, jobID string) (DispatchResult, error) {
+	index := f.recordCall(ctx, jobServiceRequestRecord{operation: JobServiceOperationConfirmDispatch, jobID: jobID})
+	reply, ok := pickReply(f.reporter, JobServiceOperationConfirmDispatch, f.confirmDispatchReplies, index)
+	if !ok {
+		return DispatchResult{}, &JobServiceCallFailure{Operation: JobServiceOperationConfirmDispatch, Kind: CallFailureMalformedResponse}
+	}
+	return reply.result, reply.err
+}
+
+// RejectDispatch 記錄呼叫，回傳測試設定的回應。
+func (f *fakeJobService) RejectDispatch(ctx context.Context, jobID string) (DispatchResult, error) {
+	index := f.recordCall(ctx, jobServiceRequestRecord{operation: JobServiceOperationRejectDispatch, jobID: jobID})
+	reply, ok := pickReply(f.reporter, JobServiceOperationRejectDispatch, f.rejectDispatchReplies, index)
+	if !ok {
+		return DispatchResult{}, &JobServiceCallFailure{Operation: JobServiceOperationRejectDispatch, Kind: CallFailureMalformedResponse}
+	}
+	return reply.result, reply.err
+}
+
+// Claim 記錄呼叫，回傳測試設定的回應。
+func (f *fakeJobService) Claim(ctx context.Context, jobID, claimToken, requestID string) (Job, error) {
+	index := f.recordCall(ctx, jobServiceRequestRecord{operation: JobServiceOperationClaim, jobID: jobID, claimToken: claimToken, requestID: requestID})
+	reply, ok := pickReply(f.reporter, JobServiceOperationClaim, f.claimReplies, index)
+	if !ok {
+		return Job{}, &JobServiceCallFailure{Operation: JobServiceOperationClaim, Kind: CallFailureMalformedResponse}
+	}
+	return reply.job, reply.err
+}
+
+// Complete 記錄呼叫 (連同送出的結果)，回傳測試設定的回應；沒有設定回應時視為排進佇列成功。
+func (f *fakeJobService) Complete(ctx context.Context, jobID, claimToken string, result JobResult) error {
+	index := f.recordCall(ctx, jobServiceRequestRecord{operation: JobServiceOperationComplete, jobID: jobID, claimToken: claimToken, result: &result})
+	if len(f.completeReplies) == 0 {
+		return nil
+	}
+	reply, _ := pickReply(f.reporter, JobServiceOperationComplete, f.completeReplies, index)
+	return reply
+}
+
+// Fail 記錄呼叫 (連同送出的結果，或「解析期限已到」的標記)，回傳測試設定的回應；沒有設定回應時視為排進佇列成功。
+func (f *fakeJobService) Fail(ctx context.Context, jobID, claimToken string, failure JobFailure) error {
+	record := jobServiceRequestRecord{operation: JobServiceOperationFail, jobID: jobID, claimToken: claimToken, result: failure.result, timedOut: failure.timedOut}
+	index := f.recordCall(ctx, record)
+	if len(f.failReplies) == 0 {
+		return nil
+	}
+	reply, _ := pickReply(f.reporter, JobServiceOperationFail, f.failReplies, index)
+	return reply
+}
+
+// CallCount 回傳目前為止收到的呼叫總數 (所有操作合計)。
+func (f *fakeJobService) CallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+// Calls 回傳目前為止收到的每一次呼叫 (複本)，依呼叫順序排列。
+func (f *fakeJobService) Calls() []jobServiceRequestRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]jobServiceRequestRecord(nil), f.calls...)
+}
+
+// Operations 回傳目前為止收到的呼叫的操作，依呼叫順序排列，用來一次確認「呼叫了哪些操作、順序對不對」。
+func (f *fakeJobService) Operations() []JobServiceOperation {
+	calls := f.Calls()
+	operations := make([]JobServiceOperation, 0, len(calls))
+	for _, call := range calls {
+		operations = append(operations, call.operation)
+	}
+	return operations
+}
+
+// CallsOf 回傳目前為止指定操作收到的每一次呼叫 (複本)，依呼叫順序排列。
+func (f *fakeJobService) CallsOf(operation JobServiceOperation) []jobServiceRequestRecord {
+	var matched []jobServiceRequestRecord
+	for _, call := range f.Calls() {
+		if call.operation == operation {
+			matched = append(matched, call)
+		}
+	}
+	return matched
+}
+
+// 編譯期檢查：fakeJobService 必須實作 JobServiceClient 的每個方法。
+var _ JobServiceClient = (*fakeJobService)(nil)
+
+// createdReply 建立 create 成功的回應。
+func createdReply(created bool, next JobSubmissionNext, job Job) createReply {
+	return createReply{result: CreateResult{Created: created, Next: next, Job: job}}
+}
+
+// createErrorReply 建立 create 失敗的回應；err 通常是 stubRuleError、stubConflictError 或 stubCallFailure 的結果。
+func createErrorReply(err error) createReply {
+	return createReply{err: err}
+}
+
+// dispatchOutcomeReply 建立 confirm_dispatch 或 reject_dispatch 成功的回應。
+func dispatchOutcomeReply(next JobSubmissionNext, job Job) dispatchReply {
+	return dispatchReply{result: DispatchResult{Next: next, Job: job}}
+}
+
+// dispatchErrorReply 建立 confirm_dispatch 或 reject_dispatch 失敗的回應。
+func dispatchErrorReply(err error) dispatchReply {
+	return dispatchReply{err: err}
+}
+
+// claimedReply 建立 claim 成功的回應：認領之後的任務。
+func claimedReply(job Job) claimReply {
+	return claimReply{job: job}
+}
+
+// claimErrorReply 建立 claim 失敗的回應。
+func claimErrorReply(err error) claimReply {
+	return claimReply{err: err}
+}
+
+// stubRuleError 建立任務服務回的規則錯誤，只帶操作與錯誤代號 (不帶 field 與 status)。
+func stubRuleError(operation JobServiceOperation, code JobServiceErrorCode) error {
+	return &JobServiceRuleError{Operation: operation, Code: code, Message: "測試用的規則錯誤"}
+}
+
+// stubConflictError 建立任務服務回的 conflict 規則錯誤，field 是不符的欄位。
+func stubConflictError(operation JobServiceOperation, field ConflictField) error {
+	return &JobServiceRuleError{Operation: operation, Code: JobServiceErrorCodeConflict, Message: "請求與已保存的任務不符", Field: field}
+}
+
+// stubCallFailure 建立呼叫任務服務本身失敗的錯誤，kind 是失敗的分類。
+func stubCallFailure(operation JobServiceOperation, kind CallFailureKind) error {
+	return &JobServiceCallFailure{Operation: operation, Kind: kind}
+}
+
+// failedJobWithMessage 以 base 為底，組出一個已失敗的任務：結果沒有照片，錯誤說明依序是 messages。
+func failedJobWithMessage(base Job, messages ...string) Job {
+	failed := cloneJob(base)
+	failed.Status = jobStatusFailed
+	failed.Result = &JobResult{ImageURLs: []string{}, Errors: append([]string{}, messages...)}
+	return failed
 }
 
 // lambdaHTTPResponseError 模擬帶有指定 HTTP 狀態碼與錯誤代碼的 Lambda 錯誤。
