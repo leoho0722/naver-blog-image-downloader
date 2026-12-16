@@ -10,13 +10,16 @@
 - 認領（ClaimTest）：送 claim，涵蓋認領一次、同一個認領代號重送、不同代號、逾期優先於已認領、各種不能認領的任務，
   以及認領與逾時結果的寫入被別人搶先
 - 寫回結果（ResultTest）：送 complete 與 fail，涵蓋寫回成功、各種不能寫回的任務、寫入被別人搶先，
-  連續被搶先時讓呼叫以函式錯誤結束，以及成功以外的結果都印一行 job_result_ignored
+  結果送到前任務已被狀態查詢收斂成失敗，成功以外的結果都印一行 job_result_ignored（not_processing 另帶 status），
+  連續被搶先時讓呼叫以函式錯誤結束，並在例外往外拋之前印一行 job_result_failed
 - 無法辨識的寫入請求（UnrecognizedWriteRequestsTest）：欄位缺少或格式不對，回 bad_request，沒有任何 S3 與 Lambda 呼叫；
   op 是 complete 或 fail 時另外印一行 reason 為 bad_request 的 job_result_ignored
-- 其他例外（UnexpectedErrorTest）：S3 的 AccessDenied 這類規則以外的錯誤不攔截，讓這次呼叫以函式錯誤結束
+- 其他例外（UnexpectedErrorTest）：S3 的 AccessDenied 這類規則以外的錯誤不攔截，讓這次呼叫以函式錯誤結束；
+  只有 complete 與 fail 在例外往外拋之前印一行 job_result_failed，其他操作不印
 
 S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS。時間一律用固定時鐘。
-job_result_ignored 是印到標準輸出的一行 JSON，測試以 contextlib.redirect_stdout 擷取，再用 flow_fakes.event_json_lines 挑出來。
+job_result_ignored 與 job_result_failed 都是印到標準輸出的一行 JSON，
+測試以 contextlib.redirect_stdout 擷取，再用 flow_fakes.event_json_lines 挑出來。
 """
 
 import contextlib
@@ -33,6 +36,7 @@ from flow_fakes import SYNC_FUNCTION_ERROR, event_json_lines, freeze_time
 from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Backend, install_backend_fakes, job_service_context
 
 import job_service_app
+from jobs import api as job_api
 from jobs import repository
 from jobs.errors import JobConflictError
 
@@ -121,8 +125,10 @@ RESULT_NOW = 1_900_000_300
 CLAIM_MISMATCH_MESSAGE = "任務不是由這個認領代號認領"
 # worker 寫回失敗結果時，結果裡的錯誤訊息（spec 範例使用的文字）
 PARSE_FAILED_ERROR = "服務暫時無法解析這篇文章，請稍後再重新提交。"
-# complete 或 fail 沒有成功時，印出的那行紀錄的 event 欄位值
+# complete 或 fail 沒有成功（回了錯誤代號）時，印出的那行紀錄的 event 欄位值
 IGNORED_EVENT = "job_result_ignored"
+# complete 或 fail 以函式錯誤結束（例外往外拋）時，印出的那行紀錄的 event 欄位值
+FAILED_EVENT = "job_result_failed"
 
 
 def job_key(job_id: str) -> str:
@@ -389,19 +395,36 @@ def result_written_job(job: dict, status: str, result: dict, now: int) -> dict:
     return {**job, "status": status, "result": result, "updated_at": now}
 
 
-def ignored_entry(op: str, reason: str, job_id: str | None = AI_JOB_ID) -> dict:
-    """組出預期印出的 job_result_ignored 紀錄
+def ignored_entry(op: str, reason: str, job_id: str | None = AI_JOB_ID, **extra: Any) -> dict:
+    """組出預期印出的 job_result_ignored 紀錄，欄位順序是 event、op、job_id、reason，再接額外欄位
 
     Args:
         op: 請求的 op，complete 或 fail
         reason: 預期的 reason，回傳的錯誤代號
         job_id: 預期的 job_id；None 代表這行紀錄沒有 job_id 欄位（請求的 job_id 不是字串）
+        **extra: reason 另外帶的欄位；只有 not_processing 帶 status（值可以是 None），其他 reason 不傳
     """
     entry = {"event": IGNORED_EVENT, "op": op}
     if job_id is not None:
         entry["job_id"] = job_id
     entry["reason"] = reason
+    entry.update(extra)
     return entry
+
+
+def ignored_entry_for_error(op: str, expected_error: dict) -> dict:
+    """依預期的錯誤回傳值組出預期印出的 job_result_ignored 紀錄
+
+    reason 是錯誤代號；代號是 not_processing 時，紀錄另帶 status，值和回傳值裡的 status 相同（字串，或不是字串時的 None），
+    其他代號不帶 status。job_id 是 spec 範例的任務 ID。
+
+    Args:
+        op: 請求的 op，complete 或 fail
+        expected_error: 預期的錯誤回傳值
+    """
+    error = expected_error["error"]
+    extra = {"status": error["status"]} if error["code"] == "not_processing" else {}
+    return ignored_entry(op, error["code"], **extra)
 
 
 def ignored_entries(output: str) -> list[dict]:
@@ -411,6 +434,30 @@ def ignored_entries(output: str) -> list[dict]:
         output: 這段期間印到標準輸出的文字
     """
     return [json.loads(line) for line in event_json_lines(output, IGNORED_EVENT)]
+
+
+def failed_entry(op: str, error_type: str, job_id: str | None = AI_JOB_ID) -> dict:
+    """組出預期印出的 job_result_failed 紀錄，欄位順序是 event、op、job_id、error_type
+
+    Args:
+        op: 請求的 op，complete 或 fail
+        error_type: 預期的例外類別名稱
+        job_id: 預期的 job_id；None 代表這行紀錄沒有 job_id 欄位（請求的 job_id 不是字串）
+    """
+    entry = {"event": FAILED_EVENT, "op": op}
+    if job_id is not None:
+        entry["job_id"] = job_id
+    entry["error_type"] = error_type
+    return entry
+
+
+def failed_entries(output: str) -> list[dict]:
+    """從標準輸出的文字挑出所有 job_result_failed 紀錄，解析成 dict，依印出的順序排列
+
+    Args:
+        output: 這段期間印到標準輸出的文字
+    """
+    return [json.loads(line) for line in event_json_lines(output, FAILED_EVENT)]
 
 
 def error_result(code: str, message: str, *, retryable: bool = False, **extra: Any) -> dict:
@@ -2081,8 +2128,14 @@ class ResultTest(WriteOperationTestCase):
             self.assert_job_unchanged(backend, case.stored_job, etag)
         else:
             self.assert_job_written_once(backend, case.written_job, etag)
-        expected_logs = [] if case.logged_reason is None else [ignored_entry(case.event["op"], case.logged_reason)]
+        if case.logged_reason is None:
+            expected_logs = []
+        else:
+            # reason 與錯誤代號相同；not_processing 的那一行另帶 status（和回傳值的 status 相同），其他 reason 不帶
+            expected_logs = [ignored_entry_for_error(case.event["op"], case.expected_error)]
+            self.assertEqual(expected_logs[0]["reason"], case.logged_reason)
         self.assertEqual(ignored_entries(output), expected_logs)
+        self.assertEqual(failed_entries(output), [])
         self.assert_no_lambda_calls(backend)
 
     # spectra-scenario: backend-job-service / Store a claimed worker result
@@ -2103,11 +2156,43 @@ class ResultTest(WriteOperationTestCase):
             with self.subTest(case_name=case.name):
                 self.assert_result_outcome(case)
 
+    # spectra-scenario: backend-job-service / Log a result that arrives after a status query failed the job
+    def test_log_a_result_that_arrives_after_a_status_query_failed_the_job(self):
+        """已認領的處理中任務拖過期限：狀態查詢（get）在 1900000485 把它收斂成失敗，結果在 1900000500 才送到：
+        complete 回 not_processing 帶 status 為 failed，保存的任務（內容與 ETag）不變，
+        印剛好一行 job_result_ignored（reason 是 not_processing、status 是 failed）；get 那次什麼紀錄都沒印
+        """
+        stored_job = CLAIMED_BY_A
+        key = job_key(AI_JOB_ID)
+        backend, _ = self.arrange(stored_job, 1_900_000_485)
+
+        status_result, status_output = self.call_job_service_with_output(dispatch_event("get"))
+
+        failed_job = settled_job(stored_job, 1_900_000_485)
+        self.assertEqual(status_result, {"ok": True, "job": failed_job})
+        self.assertEqual(failed_job["result"]["elapsed_time"], 485)
+        self.assertEqual(backend.s3.read_json(key), failed_job)
+        self.assertEqual(ignored_entries(status_output), [])
+        self.assertEqual(failed_entries(status_output), [])
+        failed_etag = backend.s3.objects[key].etag
+
+        self.clock.set(1_900_000_500)
+        result, output = self.call_job_service_with_output(complete_event())
+
+        self.assert_error_result(result, error_result("not_processing", NOT_PROCESSING_MESSAGE, status="failed"))
+        self.assertEqual(backend.s3.read_json(key), failed_job)
+        self.assertEqual(backend.s3.objects[key].etag, failed_etag)
+        self.assertEqual(len(backend.s3.calls_to("put_object", key)), 1, "只有 get 收斂時寫過一次")
+        self.assertEqual(ignored_entries(output), [ignored_entry("complete", "not_processing", status="failed")])
+        self.assertEqual(failed_entries(output), [])
+        self.assert_no_lambda_calls(backend)
+
     # spectra-scenario: backend-job-service / Let Lambda retry a contended result
     def test_let_lambda_retry_a_contended_result(self):
         """已認領的處理中任務，每次條件寫入之前其他寫入者都先改過任務文件（仍是處理中、仍由認領代號 A 認領）：
         complete 與 fail 都在嘗試 3 次後拋出 JobConflictError（這次呼叫以函式錯誤結束，Lambda 才會重試非同步事件），
-        第 4 次沒有發生，任務仍是處理中、仍由 A 認領、沒有結果，也沒有印 job_result_ignored
+        第 4 次沒有發生，任務仍是處理中、仍由 A 認領、沒有結果；先印剛好一行 job_result_failed（error_type 是
+        JobConflictError，帶 job_id），而且沒有印 job_result_ignored
         """
         for op, event in (("complete", complete_event()), ("fail", fail_timeout_event())):
             with self.subTest(op=op):
@@ -2129,24 +2214,29 @@ class ResultTest(WriteOperationTestCase):
                 self.assertEqual(saved_job["status"], "processing")
                 self.assertEqual(saved_job["worker_claim_token"], TOKEN_A)
                 self.assertIsNone(saved_job["result"])
+                self.assertEqual(failed_entries(output.getvalue()), [failed_entry(op, "JobConflictError")])
                 self.assertEqual(ignored_entries(output.getvalue()), [])
                 self.assert_no_lambda_calls(backend)
 
     def test_end_the_invocation_as_a_function_error_when_a_result_keeps_conflicting(self):
         """經 Lambda 替身同步呼叫任務服務：寫回結果連續被搶先時，回應帶 FunctionError，處理函式拋出的是 JobConflictError，
-        和正式環境一樣，非同步呼叫遇到函式錯誤時 Lambda 會重試
+        和正式環境一樣，非同步呼叫遇到函式錯誤時 Lambda 會重試；例外往外拋之前，先印了一行 job_result_failed
         """
         stored_job = CLAIMED_BY_A
         backend, _ = self.arrange(stored_job, RESULT_NOW)
         self.lose_conditional_writes(backend, stored_job)
+        output = io.StringIO()
 
-        response = backend.lambda_client.invoke(
-            FunctionName=JOB_SERVICE_FUNCTION_NAME,
-            InvocationType="RequestResponse",
-            Payload=json.dumps(complete_event()),
-        )
+        with contextlib.redirect_stdout(output):
+            response = backend.lambda_client.invoke(
+                FunctionName=JOB_SERVICE_FUNCTION_NAME,
+                InvocationType="RequestResponse",
+                Payload=json.dumps(complete_event()),
+            )
 
         self.assertEqual(response["FunctionError"], "Unhandled")
+        self.assertEqual(failed_entries(output.getvalue()), [failed_entry("complete", "JobConflictError")])
+        self.assertEqual(ignored_entries(output.getvalue()), [])
         self.assertEqual(len(backend.lambda_client.sync_invocations), 1)
         invocation = backend.lambda_client.sync_invocations[0]
         self.assertEqual(invocation.outcome, SYNC_FUNCTION_ERROR)
@@ -2205,8 +2295,8 @@ class ResultTest(WriteOperationTestCase):
                 self.assertEqual(len(attempted_etags), 1)
                 self.assertEqual(len(backend.s3.calls_to("get_object", key)), 2)
                 self.assertEqual(backend.s3.read_json(key), other_job)
-                reason = expected_error["error"]["code"]
-                self.assertEqual(ignored_entries(output), [ignored_entry(event["op"], reason)])
+                self.assertEqual(ignored_entries(output), [ignored_entry_for_error(event["op"], expected_error)])
+                self.assertEqual(failed_entries(output), [])
                 self.assert_no_lambda_calls(backend)
 
     def test_write_again_after_a_result_write_loses_once(self):
@@ -2267,6 +2357,31 @@ class ResultTest(WriteOperationTestCase):
                 self.assertEqual(ignored_entries(output), [ignored_entry("complete", "claim_mismatch")])
                 self.assert_no_lambda_calls(backend)
 
+    def test_leave_out_the_job_id_that_is_not_a_string_in_the_failed_line(self):
+        """job_result_failed 的 job_id 只在請求的 job_id 是字串時才帶：job_id 是數字或 null 的 complete 與 fail 會先回 bad_request，
+        走不到例外，所以直接呼叫 jobs.api 的私有函式確認；空字串仍是字串，照樣帶 ""；其他操作與不是物件的事件不印
+        """
+        error = RuntimeError("測試用的例外")
+        rows = (
+            ("numeric_job_id", {"op": "complete", "job_id": 42}, [failed_entry("complete", "RuntimeError", None)]),
+            ("null_job_id", {"op": "fail", "job_id": None}, [failed_entry("fail", "RuntimeError", None)]),
+            ("missing_job_id", {"op": "complete"}, [failed_entry("complete", "RuntimeError", None)]),
+            ("empty_job_id", {"op": "fail", "job_id": ""}, [failed_entry("fail", "RuntimeError", "")]),
+            ("string_job_id", {"op": "complete", "job_id": "j1"}, [failed_entry("complete", "RuntimeError", "j1")]),
+            ("other_operation", {"op": "claim", "job_id": "j1"}, []),
+            ("op_that_is_not_a_string", {"op": ["complete"], "job_id": "j1"}, []),
+            ("event_that_is_not_an_object", "complete", []),
+        )
+        for name, event, expected in rows:
+            with self.subTest(case_name=name):
+                output = io.StringIO()
+
+                with contextlib.redirect_stdout(output):
+                    job_api._log_failed_result(event, error)
+
+                self.assertEqual(failed_entries(output.getvalue()), expected)
+                self.assertEqual(ignored_entries(output.getvalue()), [])
+
     def test_print_nothing_for_the_errors_of_the_other_operations(self):
         """其他操作（get、create、claim、confirm_dispatch）的錯誤不印 job_result_ignored：只有 complete 與 fail 才印"""
         events = (
@@ -2284,6 +2399,7 @@ class ResultTest(WriteOperationTestCase):
 
                 self.assertIs(result["ok"], False)
                 self.assertEqual(ignored_entries(output), [])
+                self.assertEqual(failed_entries(output), [])
                 self.assert_no_lambda_calls(backend)
 
 
@@ -2531,6 +2647,7 @@ class UnrecognizedWriteRequestsTest(WriteOperationTestCase):
         self.assert_no_lambda_calls(backend)
         self.assert_job_unchanged(backend, stored_job, etag)
         self.assertEqual(ignored_entries(output), [] if logged is None else logged)
+        self.assertEqual(failed_entries(output), [])
 
     # spectra-scenario: backend-job-service / Reject an unrecognized request
     # spectra-scenario: backend-job-service / Reject an unrecognized request / Unrecognized requests
@@ -2562,7 +2679,8 @@ class UnexpectedErrorTest(WriteOperationTestCase):
 
     def test_do_not_catch_unexpected_errors(self):
         """讀取、建立的條件寫入、收斂的條件寫入、確認與拒絕派送、認領與寫回結果的條件寫入遇到 AccessDenied：
-        都往外拋，保存的內容不變，也不印 job_result_ignored
+        都往外拋，保存的內容不變，而且不印 job_result_ignored；
+        只有 complete 與 fail 在例外往外拋之前印剛好一行 job_result_failed（error_type 是 ClientError），其他操作不印
         """
         # (名稱, 事件, 會失敗的 S3 方法, 事先保存的任務, 現在時間)
         rows = (
@@ -2598,6 +2716,9 @@ class UnexpectedErrorTest(WriteOperationTestCase):
                 else:
                     self.assertEqual(backend.s3.read_json(job_key(AI_JOB_ID)), stored_job)
                     self.assertEqual(backend.s3.objects[job_key(AI_JOB_ID)].etag, etag)
+                is_result_operation = event["op"] in ("complete", "fail")
+                expected_failed = [failed_entry(event["op"], "ClientError")] if is_result_operation else []
+                self.assertEqual(failed_entries(output.getvalue()), expected_failed)
                 self.assertEqual(ignored_entries(output.getvalue()), [])
                 self.assert_no_lambda_calls(backend)
 

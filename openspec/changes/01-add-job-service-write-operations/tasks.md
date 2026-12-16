@@ -15,4 +15,28 @@
       - AI 任務（Go，仍直接讀寫 S3）：`POST /api/photos/agent` 202，0.96 秒；`GET /api/jobs/{job_id}` 第 2 次 200 `completed`、4 張、`errors` 為空。
     - 任務服務 `test-photo-resources-python-jobs`（20:47 之後）：8 次呼叫，剛好是 6 次 `GET /api/jobs` 與打包請求、打包 worker 各 1 次 `get_packageable`。冷啟動 `Init Duration` 896 ms，`Duration` 23–100 ms，`Max Memory Used` 81 MB；`split-job-service` 任務 1.8 是 721 ms、19–86 ms、81 MB，冷啟動多約 175 ms，仍遠低於 3 秒。
     - 照片函式 2 次呼叫（提交冷啟動 `Init Duration` 3,454 ms；擷取 worker 8.07 秒、847 MB）；打包服務 4 次（冷啟動 2,034 ms 與 506 ms；打包 worker 1.92 秒）。三個日誌群組都沒有 `ERROR`、`Task timed out`、`Traceback`、`AccessDenied`、`Exception` 或 `job_result_ignored`。
-- [ ] 1.8 [after: 1.7] 開 PR、依 `/code-review high` 結果修正後合併，確認正式部署：Backend CD 成功並建立 `backend-v<新版號>`，再以 Deploy Test 部署 `main` 讓測試環境回到 `main`。驗證：在本任務下記錄 PR、CD run、以 `naver-readonly` 讀到三支 Python 函式的映像已更新、對正式 API 以 `GET /api/jobs/{job_id}` 查一個既有任務的結果，以及部署後到確認時為止 Logs Insights 在任務服務日誌群組查不到錯誤與 `job_result_ignored`（02 上線前不應有寫入操作的呼叫）。
+- [x] 1.8 [after: 1.7] 開 PR、依 `/code-review high` 結果修正後合併，確認正式部署：Backend CD 成功並建立 `backend-v<新版號>`，再以 Deploy Test 部署 `main` 讓測試環境回到 `main`。驗證：在本任務下記錄 PR、CD run、以 `naver-readonly` 讀到三支 Python 函式的映像已更新、對正式 API 以 `GET /api/jobs/{job_id}` 查一個既有任務的結果，以及部署後到確認時為止 Logs Insights 在任務服務日誌群組查不到錯誤與 `job_result_ignored`（02 上線前不應有寫入操作的呼叫）。
+  - 正式部署紀錄（2026-12-16，擁有者已在這個 session 同意；台北時間；AWS 以 `naver-readonly` 讀取）：
+    - PR #166 以 squash 合併成 `18fdf0b`；合併前 `/code-review high` 沒有發現問題，LKAIKit 的兩則對話（版號只升 patch、256 KiB 與 1 MB）回覆後解決，可選建議記在 #81（issuecomment-7771473317）。
+    - Backend CD（run 49802659819）成功：建置 21:01:24–21:02:51、部署到正式環境 21:02:55–21:10:43，並建立 `backend-v2.3.1`（21:17:32）。
+    - `prod-photo-resources` 在 21:08:07 `UPDATE_COMPLETE`，`PythonImageUri` 是 `naver-blog-image-downloader-lambda@sha256:199f7dfb4b01…`（和 CD 紀錄中的映像相同）。三支函式都換成這個映像，狀態 `Active`、更新 `Successful`：
+      - 照片函式 `naver-blog-image-downloader`：21:09:47
+      - 任務服務 `prod-photo-resources-python-jobs`：21:08:14，入口 `job_service_app.lambda_handler`
+      - 打包服務 `prod-photo-resources-python-packager`：21:09:01，入口 `packager_app.lambda_handler`
+    - Deploy Test 部署 `main`（run 49805904535，commit `18fdf0b`）：建置 21:18:22–21:21:05、部署 21:21:09–21:26:45，結論 `success`，測試環境回到 `main`。
+    - 正式 API（21:19:16）：
+      - `GET /api/jobs/{job_id}` 查既有任務 `4d97d9f1-…`：200 `completed`、23 張、`errors` 為空，3.40 秒（任務服務部署後第一次呼叫，冷啟動）。
+      - 查不存在的任務：404「任務不存在」，0.18 秒。
+      - 兩個回應都帶 `Cache-Control: no-store`。
+    - Logs Insights 查任務服務日誌群組（21:02:55 到確認時）：
+      - 錯誤（`ERROR`、`Task timed out`、`Traceback`、`AccessDenied`、`Exception`）與 `job_result_ignored` 都是 0 筆。
+      - 只有上面 2 次呼叫：冷啟動 `Init Duration` 2,817 ms，`Duration` 20–100 ms，`Max Memory Used` 81 MB。
+      - 正式環境的冷啟動比測試環境（896 ms）高，仍低於 `split-job-service` 定的 3 秒門檻。
+- [x] 1.9 [after: 1.8] 依設計「被丟掉的付費結果要查得到：not_processing 帶 status，函式錯誤印 job_result_failed」與 spec「The job service stores claimed results」，讓 02 上線後查得到被丟掉的付費結果，並修正封存前的寫法：
+  - `apps/backend/src/jobs/api.py`：`complete`／`fail` 的 `job_result_ignored` 在 `reason` 是 `not_processing` 時另帶 `status`（取回傳值 `error.status`，已保存的狀態不是字串時為 `null`），其他 `reason` 不帶；這兩個操作有例外要往外拋時（連續 3 次被搶先的 `JobConflictError`，或 S3 `AccessDenied` 這類規則以外的例外），`handle_request` 先以 `helper.log_event` 印一行 `{"event": "job_result_failed", "op", "job_id"（字串才帶）, "error_type": <例外類別名稱>}`，再讓同一個例外原樣往外拋，這時不印 `job_result_ignored`；其他操作的例外不印任何一行。
+  - `apps/backend/tests/test_job_service_writes.py`：Result outcomes 的 `not_processing` 列，紀錄含 `status: "completed"`；新增情境「Log a result that arrives after a status query failed the job」（`get` 在 `1900000485` 收斂成 `failed`，`complete` 在 `1900000500` 回 `not_processing`，紀錄含 `status: "failed"`）；「Let Lambda retry a contended result」改成印剛好一行 `job_result_failed`（`error_type` 是 `JobConflictError`）、沒有 `job_result_ignored`；`UnexpectedErrorTest` 中 `complete`／`fail` 遇到 `AccessDenied` 時印剛好一行 `job_result_failed`（`error_type` 是 `ClientError`），其他操作不印。
+  - `apps/backend/tests/test_job_operation_contracts.py` 的 `REQUIRED_ERROR_CODES` 加上 `JobServiceErrorCode.BAD_REQUEST`（`operations.json` 已有 `complete_bad_request`）；`contracts/job/README.md` 的範例要求改成和測試一致（每個寫入操作，以及 `conflict`、`not_processing`、`already_claimed`、`claim_mismatch`、`expired`、`not_found`、`malformed`、`bad_request`；`unavailable` 除外），並把「讀取它的測試」一節中「這個檔案」改成指名 `cases.json` 或 `operations.json`。
+  - `apps/backend/CLAUDE.md`：`job_result_ignored` 的欄位加上 `status`，新增 `job_result_failed` 的說明，「觀察被丟掉的付費結果」改成設計 Risks 第三項的三個訊號（兩個 Logs Insights 查詢與 `Throttles`、`Errors`、`AsyncEventsDropped` 指標）。
+  - 後端版號由主對話在 `apps/backend` 執行 `uv version --bump patch`（2.3.1 → 2.3.2）。
+  - 驗證：devcontainer 的整套 unittest、`ruff check .`、`ruff format --check .` 通過；`apps/backend-go` 的 `go test ./...` 通過；`grep -n "job_result_failed\|AsyncEventsDropped" apps/backend/CLAUDE.md openspec/changes/01-add-job-service-write-operations/design.md` 兩個檔案都有結果。
+- [ ] 1.10 [after: 1.9] 開 PR、依 `/code-review high` 結果修正後合併，確認 Backend CD 成功並建立 `backend-v2.3.2`，再以 Deploy Test 部署 `main`。驗證：在本任務下記錄 PR、CD run、以 `naver-readonly` 讀到三支 Python 函式（照片函式 `naver-blog-image-downloader`、`prod-photo-resources-python-jobs`、`prod-photo-resources-python-packager`）的映像已更新，以及部署後到確認時為止，Logs Insights 在任務服務日誌群組查不到錯誤、`job_result_ignored` 與 `job_result_failed`。

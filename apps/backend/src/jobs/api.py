@@ -27,16 +27,30 @@
   或寫入操作缺少它需要的欄位、欄位格式不對）：回 bad_request，不讀寫 S3；請求裡多出的欄位忽略
   欄位的格式檢查都在這個模組，jobs.service 假設收到的值已經檢查過
 
-complete 與 fail 通常以非同步呼叫送來，呼叫端收不到回傳值，所以這兩個操作只要沒有成功（回了錯誤代號，
-包括 bad_request），就以 helper.log_event 印出一行不受 DEBUG_MODE 控制的紀錄：
-{"event": "job_result_ignored", "op": <op>, "job_id": <job_id>, "reason": <錯誤代號>}。
-job_id 只在請求的 job_id 是字串時才有（空字串也算字串）。沒有這行，worker 的結果為什麼沒寫進去就查不到：
-非同步呼叫的函式正常結束，Lambda 不會重送。可以在 CloudWatch Logs Insights 選任務服務的日誌群組，
-以 event = "job_result_ignored" 查詢，再依 reason 分類。其他操作的錯誤不印這行。
+complete 與 fail 通常以非同步呼叫送來，呼叫端收不到回傳值，所以這兩個操作的結果都要在日誌查得到，
+以 helper.log_event 印出的紀錄都是一行 JSON，不受 DEBUG_MODE 控制：
 
-complete 與 fail 連續 3 次被搶先時，不轉成 unavailable 也不印這行，讓 JobConflictError 往外拋，
-這次呼叫以函式錯誤結束，Lambda 會重試非同步事件（失敗會出現在 Lambda 的錯誤指標）。
-其他例外（例如 S3 的 AccessDenied）也不攔截，讓這次呼叫以函式錯誤結束，呼叫端與錯誤監控才看得到。
+- 沒有成功（回了錯誤代號，包括 bad_request）：
+  {"event": "job_result_ignored", "op": <op>, "job_id": <job_id>, "reason": <錯誤代號>}。
+  reason 是 not_processing 時另外帶 "status"（已保存的任務狀態，不是字串時為 null），其他 reason 不帶。
+  status 為 completed 代表同一個認領代號的結果重複送達，failed 代表結果送到之前，任務已經被狀態查詢或別的寫入
+  收斂成失敗（例如拖過期限、被 GET /api/jobs/{job_id} 的輪詢收斂），也就是被丟掉的付費結果。
+  沒有這行，worker 的結果為什麼沒寫進去就查不到：非同步呼叫的函式正常結束，Lambda 不會重送。
+- 以函式錯誤結束（連續 3 次被搶先的 JobConflictError，或 S3 的 AccessDenied、SlowDown 這類規則以外的例外）：
+  {"event": "job_result_failed", "op": <op>, "job_id": <job_id>, "error_type": <例外的類別名稱>}，
+  印完再讓同一個例外原樣往外拋，這時不印 job_result_ignored。模板沒有設定 EventInvokeConfig，
+  Lambda 對非同步事件重試用完後直接丟棄事件，日誌原本只剩不含任務 ID 的 traceback，所以要在這裡補上任務 ID。
+- job_id 兩種紀錄都只在請求的 job_id 是字串時才有（空字串也算字串）。其他操作的錯誤與例外都不印這兩種紀錄。
+
+觀察被丟掉的付費結果：在 CloudWatch Logs Insights 選任務服務的日誌群組，查
+event = "job_result_ignored" and op = "complete"
+and (reason = "expired" or (reason = "not_processing" and status = "failed"))，
+以及 event = "job_result_failed" and op = "complete"，再加上任務服務的 Lambda 指標 Throttles、Errors、AsyncEventsDropped
+（重試用完被丟棄的事件）。status 為 completed 的 not_processing 是重複送達，不算。
+
+complete 與 fail 連續 3 次被搶先時，不轉成 unavailable，讓 JobConflictError 往外拋，這次呼叫以函式錯誤結束，
+Lambda 會重試非同步事件。其他例外（例如 S3 的 AccessDenied）也不攔截，讓這次呼叫以函式錯誤結束，
+呼叫端與錯誤監控才看得到。
 任務服務不知道打包的用語：任務還不能打包時只回報已保存的狀態與任務種類，給使用者看的訊息由打包那一邊決定。
 """
 
@@ -144,8 +158,11 @@ _RESULT_ERRORS = (
 # 寫回結果的兩個操作：它們沒有成功時，要印 job_result_ignored 紀錄
 _RESULT_OPERATIONS = (JobServiceOperation.COMPLETE, JobServiceOperation.FAIL)
 
-# complete 或 fail 沒有成功時，印出的那行紀錄的 event 欄位值，可用 CloudWatch Logs Insights 以它篩選
+# complete 或 fail 沒有成功（回了錯誤代號）時，印出的那行紀錄的 event 欄位值，可用 CloudWatch Logs Insights 以它篩選
 _IGNORED_RESULT_EVENT = "job_result_ignored"
+
+# complete 或 fail 以函式錯誤結束（例外往外拋）時，印出的那行紀錄的 event 欄位值，可用 CloudWatch Logs Insights 以它篩選
+_FAILED_RESULT_EVENT = "job_result_failed"
 
 
 def _is_non_empty_string(value: Any) -> bool:
@@ -417,30 +434,74 @@ def _fail(job_id: str, event: dict) -> dict:
     return {"ok": True, "job": job}
 
 
+def _result_log_entry(event: Any, event_name: str) -> dict[str, Any] | None:
+    """組出 complete 或 fail 的日誌紀錄開頭：event、op，以及請求的 job_id 是字串時才有的 job_id
+
+    job_result_ignored 與 job_result_failed 共用這個判斷：事件是物件，op 是字串 complete 或 fail 才組，
+    其他操作（包括事件不是物件、沒有 op）回 None，呼叫端就不印。job_id 是字串時才放進去（空字串也算字串），
+    其他型別的 job_id 不放，不轉成字串。
+
+    Args:
+        event (Any): 交給 handle_request 的事件，可能是任何 JSON 值
+        event_name (str): 紀錄的 event 欄位值
+
+    Returns:
+        dict[str, Any] | None: 紀錄的開頭，呼叫端再加上自己的欄位；不是 complete 或 fail 的事件為 None
+    """
+    if not isinstance(event, dict):
+        return None
+    op = event.get("op")
+    if not isinstance(op, str) or op not in _RESULT_OPERATIONS:
+        return None
+
+    entry: dict[str, Any] = {"event": event_name, "op": op}
+    job_id = event.get("job_id")
+    if isinstance(job_id, str):
+        entry["job_id"] = job_id
+    return entry
+
+
 def _log_ignored_result(event: Any, response: dict):
     """complete 或 fail 沒有成功時，印出一行 job_result_ignored 紀錄，讓看不到回應的呼叫端也查得到原因
 
     只看請求本身與回傳值，不重新判斷規則：事件是物件、op 是字串 complete 或 fail，而且回傳值是錯誤（ok 為 False）
     就印，reason 是回傳值的錯誤代號，所以規則失敗與 bad_request 都走這裡。其他操作的錯誤不印。
-    job_id 只在請求的 job_id 是字串時才放進去（空字串也算字串），其他型別的 job_id 不放，不轉成字串。
+    reason 是 not_processing 時另外帶 status，值原樣取回傳值 error 裡的 status（已保存的狀態，不是字串時為 None），
+    其他 reason 不帶 status。欄位順序：event、op、job_id（字串才有）、reason、status（只有 not_processing 才有）。
 
     Args:
         event (Any): 交給 handle_request 的事件，可能是任何 JSON 值
         response (dict): handle_request 算出來的回傳值
     """
-    if not isinstance(event, dict):
-        return
-    op = event.get("op")
-    if not isinstance(op, str) or op not in _RESULT_OPERATIONS:
-        return
     if response.get("ok") is not False:
         return
+    entry = _result_log_entry(event, _IGNORED_RESULT_EVENT)
+    if entry is None:
+        return
 
-    entry: dict[str, Any] = {"event": _IGNORED_RESULT_EVENT, "op": op}
-    job_id = event.get("job_id")
-    if isinstance(job_id, str):
-        entry["job_id"] = job_id
-    entry["reason"] = response["error"]["code"]
+    error = response["error"]
+    entry["reason"] = error["code"]
+    if error["code"] == JobServiceErrorCode.NOT_PROCESSING:
+        entry["status"] = error["status"]
+    helper.log_event(entry)
+
+
+def _log_failed_result(event: Any, error: Exception):
+    """complete 或 fail 要以函式錯誤結束時，在例外往外拋之前印出一行 job_result_failed 紀錄
+
+    非同步呼叫失敗時，Lambda 會重試，重試用完後事件直接丟棄；日誌原本只剩不含任務 ID 的 traceback，
+    所以在這裡把任務 ID 與例外的類別名稱留下來。只有 complete 與 fail 才印，其他操作的例外不印。
+    欄位順序：event、op、job_id（字串才有）、error_type。這個函式自己不拋出例外，也不吞掉原本的例外，由呼叫端重新拋出。
+
+    Args:
+        event (Any): 交給 handle_request 的事件，可能是任何 JSON 值
+        error (Exception): 要往外拋的例外；只記類別名稱，不記訊息
+    """
+    entry = _result_log_entry(event, _FAILED_RESULT_EVENT)
+    if entry is None:
+        return
+
+    entry["error_type"] = type(error).__name__
     helper.log_event(entry)
 
 
@@ -495,11 +556,14 @@ def _answer(event: Any) -> dict:
 
 
 def handle_request(event: Any, context) -> dict:
-    """處理任務服務收到的內部請求，回傳固定格式的結果；complete 或 fail 沒有成功時，另外印一行紀錄
+    """處理任務服務收到的內部請求，回傳固定格式的結果；complete 或 fail 沒有成功或以函式錯誤結束時，另外印一行紀錄
 
     操作有 get、get_packageable、create、confirm_dispatch、reject_dispatch、claim、complete、fail，
     怎麼辨識請求、各個操作怎麼檢查欄位與回報規則失敗，見 _answer 與各操作的處理函式。
-    complete 與 fail 連續被搶先而拋出的 JobConflictError、以及其他規則以外的例外，都不攔截，也不印紀錄。
+    - complete 或 fail 回了錯誤代號（包括 bad_request）：印一行 job_result_ignored（見 _log_ignored_result）
+    - complete 或 fail 有例外要往外拋（連續被搶先的 JobConflictError，或 S3 的 AccessDenied 這類規則以外的例外）：
+      先印一行 job_result_failed（見 _log_failed_result），再用原本的例外往外拋；這時不印 job_result_ignored
+    - 其他操作的例外原樣往外拋，不印任何紀錄
 
     Args:
         event (Any): Lambda 直接呼叫帶來的事件，可能是任何 JSON 值
@@ -508,6 +572,10 @@ def handle_request(event: Any, context) -> dict:
     Returns:
         dict: 成功結果、規則失敗的錯誤回傳值，或 bad_request 的錯誤回傳值
     """
-    response = _answer(event)
+    try:
+        response = _answer(event)
+    except Exception as error:
+        _log_failed_result(event, error)
+        raise
     _log_ignored_result(event, response)
     return response

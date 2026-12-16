@@ -33,7 +33,8 @@ WRITE_OPERATIONS = (
     JobServiceOperation.FAIL,
 )
 
-# 必須至少出現一次的錯誤代號（data_models.JobServiceErrorCode 的成員）；unavailable 依 spec 不放範例，由 test_job_service_writes.py 涵蓋
+# 每個寫入操作與這些錯誤代號（data_models.JobServiceErrorCode 的成員）都要有範例；unavailable 除外，
+# 它要讓同一個任務連續被搶先寫入才會出現，依 spec 不放範例，由 test_job_service_writes.py 涵蓋
 REQUIRED_ERROR_CODES = (
     # 請求與已保存的任務不符
     JobServiceErrorCode.CONFLICT,
@@ -49,6 +50,8 @@ REQUIRED_ERROR_CODES = (
     JobServiceErrorCode.NOT_FOUND,
     # 任務的 AI 欄位格式錯誤，無法判斷是否逾期
     JobServiceErrorCode.MALFORMED,
+    # 內部請求無法辨識（欄位缺少或格式不對）
+    JobServiceErrorCode.BAD_REQUEST,
 )
 
 
