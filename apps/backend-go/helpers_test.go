@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -632,6 +633,59 @@ func failedJobWithMessage(base Job, messages ...string) Job {
 	failed.Status = jobStatusFailed
 	failed.Result = &JobResult{ImageURLs: []string{}, Errors: append([]string{}, messages...)}
 	return failed
+}
+
+// workerTestRequestID 是背景 worker 測試使用的 Lambda request id；worker 認領任務時必須帶它。
+const workerTestRequestID = "worker-test-request-id"
+
+// lowercaseUUIDPattern 檢查小寫 UUID 的 8-4-4-4-12 寫法，用來確認 worker 產生的認領代號格式。
+var lowercaseUUIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// makeWorkerContext 建立背景 worker 測試使用的 context：帶著 Lambda request id (workerTestRequestID) 與 invoked ARN。
+func makeWorkerContext() context.Context {
+	return lambdacontext.NewContext(context.Background(), &lambdacontext.LambdaContext{
+		AwsRequestID:       workerTestRequestID,
+		InvokedFunctionArn: "arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging",
+	})
+}
+
+// workerEventFor 組出指定任務的背景 worker 事件。
+func workerEventFor(jobID string) WorkerEvent {
+	return WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: jobID}
+}
+
+// claimedJobOf 以 base 為底，組出被 worker 認領之後的任務：記下認領時間與更新時間 (UTC Unix 秒)，其餘欄位不變。
+func claimedJobOf(base Job, claimedAt int64) Job {
+	claimed := cloneJob(base)
+	claimed.WorkerClaimedAt = &claimedAt
+	claimed.UpdatedAt = &claimedAt
+	return claimed
+}
+
+// workerHarness 是背景 worker 測試共用的一組物件：任務服務替身、擷取紀錄的 logger，以及用它們組成的 worker。
+type workerHarness struct {
+	// jobService 是任務服務替身；claim 預設回傳建立時指定的已認領任務，其他操作依需要由測試填入回應。
+	jobService *fakeJobService
+	// logs 擷取 worker 寫出的紀錄。
+	logs *capturedLogs
+	// worker 是用上面的替身組成的 worker。
+	worker *Worker
+}
+
+// newWorkerHarness 組出背景 worker 測試共用的物件：claim 一律回傳 claimedJob，worker 使用指定的解析器與時鐘；
+// options 是額外的 worker 設定 (例如重讀 secret 的函式)。
+func newWorkerHarness(t *testing.T, parser PhotoParser, clock Clock, claimedJob Job, options ...WorkerOption) *workerHarness {
+	t.Helper()
+	logger, logs := newCapturedLogs()
+	jobService := newFakeJobService(t)
+	jobService.claimReplies = []claimReply{claimedReply(claimedJob)}
+	allOptions := append([]WorkerOption{WithWorkerLogger(logger)}, options...)
+	return &workerHarness{jobService: jobService, logs: logs, worker: NewWorker(jobService, parser, clock, allOptions...)}
+}
+
+// handle 以帶著 Lambda request id 的 context，讓 worker 處理指定任務的背景事件。
+func (h *workerHarness) handle(jobID string) error {
+	return h.worker.Handle(makeWorkerContext(), workerEventFor(jobID))
 }
 
 // lambdaHTTPResponseError 模擬帶有指定 HTTP 狀態碼與錯誤代碼的 Lambda 錯誤。

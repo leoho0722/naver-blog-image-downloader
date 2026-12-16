@@ -1108,6 +1108,115 @@ func TestJobServiceClientBuildsAsyncRequests(t *testing.T) {
 	}
 }
 
+// TestJobServiceClientLimitsAsyncRequestsTo256KiB 確認非同步呼叫的請求內容以實際送出的 JSON 計算：
+// 剛好 256 KiB (262144 位元組) 仍送出，多一個位元組就不送出，回傳 request_too_large，並寫一筆 outcome 是 request_too_large 的紀錄；
+// complete 與 fail 都適用同一個上限，同步呼叫不受這個上限影響。
+func TestJobServiceClientLimitsAsyncRequestsTo256KiB(t *testing.T) {
+	const maxRequestBytes = 262144
+	// resultWithPadding 組出一張照片、照片網址多帶 padding 個字元的結果，用來調整請求內容的大小。
+	resultWithPadding := func(padding int) JobResult {
+		return JobResult{ImageURLs: []string{"https://blogfiles.pstatic.net/" + strings.Repeat("a", padding)}}
+	}
+	// completeSize 算出 complete 請求內容的位元組數。
+	completeSize := func(padding int) int {
+		encoded, err := json.Marshal(jobServiceCompleteRequest{
+			Operation:  JobServiceOperationComplete,
+			JobID:      testJobServiceJobID,
+			ClaimToken: testJobServiceClaimToken,
+			Result:     normalizeJobResult(resultWithPadding(padding)),
+		})
+		if err != nil {
+			t.Fatalf("計算請求大小失敗：%v", err)
+		}
+		return len(encoded)
+	}
+	// failSize 算出 fail 請求內容的位元組數。
+	failSize := func(padding int) int {
+		result := normalizeJobResult(resultWithPadding(padding))
+		encoded, err := json.Marshal(jobServiceFailRequest{
+			Operation:  JobServiceOperationFail,
+			JobID:      testJobServiceJobID,
+			ClaimToken: testJobServiceClaimToken,
+			Result:     &result,
+		})
+		if err != nil {
+			t.Fatalf("計算請求大小失敗：%v", err)
+		}
+		return len(encoded)
+	}
+	completeExactPadding := maxRequestBytes - completeSize(0)
+	failExactPadding := maxRequestBytes - failSize(0)
+	if completeSize(completeExactPadding) != maxRequestBytes || failSize(failExactPadding) != maxRequestBytes {
+		t.Fatalf("測試的 padding 應讓請求內容剛好是 %d 位元組：complete=%d fail=%d", maxRequestBytes, completeSize(completeExactPadding), failSize(failExactPadding))
+	}
+
+	scenarios := []struct {
+		// name 是子測試名稱。
+		name string
+		// operation 是這個呼叫對應的任務服務操作。
+		operation JobServiceOperation
+		// call 以指定的照片網址多餘字元數呼叫客戶端，回傳那次呼叫的錯誤。
+		call func(client *LambdaJobServiceClient, padding int) error
+		// exactPadding 是讓請求內容剛好等於上限的多餘字元數。
+		exactPadding int
+	}{
+		{
+			name:      "complete",
+			operation: JobServiceOperationComplete,
+			call: func(client *LambdaJobServiceClient, padding int) error {
+				return client.Complete(context.Background(), testJobServiceJobID, testJobServiceClaimToken, resultWithPadding(padding))
+			},
+			exactPadding: completeExactPadding,
+		},
+		{
+			name:      "fail",
+			operation: JobServiceOperationFail,
+			call: func(client *LambdaJobServiceClient, padding int) error {
+				return client.Fail(context.Background(), testJobServiceJobID, testJobServiceClaimToken, FailureWithResult(resultWithPadding(padding)))
+			},
+			exactPadding: failExactPadding,
+		},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name+" 剛好等於上限仍送出", func(t *testing.T) {
+			fake := newFakeJobServiceLambda(replyWithPayload(http.StatusAccepted, ""))
+			client, logs := newTestJobServiceClient(t, fake)
+			if err := scenario.call(client, scenario.exactPadding); err != nil {
+				t.Fatalf("剛好等於上限應該送出：%v", err)
+			}
+			if len(fake.records) != 1 || len(fake.records[0].input.Payload) != maxRequestBytes {
+				t.Fatalf("應該送出一次，內容剛好 %d 位元組：records=%d", maxRequestBytes, len(fake.records))
+			}
+			requireCallRecord(t, requireOneCallRecord(t, logs), scenario.operation, "queued", "INFO")
+		})
+		t.Run(scenario.name+" 多一個位元組不送出", func(t *testing.T) {
+			fake := newFakeJobServiceLambda(replyWithPayload(http.StatusAccepted, ""))
+			client, logs := newTestJobServiceClient(t, fake)
+			err := scenario.call(client, scenario.exactPadding+1)
+			requireCallFailure(t, err, scenario.operation, CallFailureRequestTooLarge)
+			if len(fake.records) != 0 {
+				t.Fatalf("超過上限不應該送出呼叫：got=%d", len(fake.records))
+			}
+			requireCallRecord(t, requireOneCallRecord(t, logs), scenario.operation, string(CallFailureRequestTooLarge), "ERROR")
+		})
+	}
+
+	t.Run("同步呼叫不受這個上限影響", func(t *testing.T) {
+		claim := fmt.Sprintf(`{"ok":true,"job":%s}`, testJobServiceJobJSON("processing"))
+		fake := newFakeJobServiceLambda(replyWithPayload(http.StatusOK, claim))
+		client, _ := newTestJobServiceClient(t, fake)
+		if _, err := client.Create(context.Background(), testJobServiceJobID, "https://blog.naver.com/"+strings.Repeat("a", maxRequestBytes)); err != nil {
+			var callFailure *JobServiceCallFailure
+			if errors.As(err, &callFailure) && callFailure.Kind == CallFailureRequestTooLarge {
+				t.Fatalf("同步呼叫不應該因請求太大而被拒絕：%v", err)
+			}
+		}
+		if len(fake.records) != 1 {
+			t.Fatalf("同步呼叫應該送出：got=%d", len(fake.records))
+		}
+	})
+}
+
 // TestJobServiceClientRejectsUnexpectedAsyncStatus 確認非同步呼叫成功時 Lambda 必須回 HTTP 202；其他狀態碼或沒有輸出內容，都當成呼叫失敗。
 func TestJobServiceClientRejectsUnexpectedAsyncStatus(t *testing.T) {
 	outputs := []jobServiceOutputCase{

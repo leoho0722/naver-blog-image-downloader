@@ -12,12 +12,6 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 )
 
-// 提交入口與背景事件共用的基本常數。
-const (
-	// maxConditionalWrites 是背景 worker 的 S3 條件寫入遇到競爭時，最多重讀並重試的次數。
-	maxConditionalWrites = 3
-)
-
 // defaultSubmissionTimeLimit 是一次提交從開始到回應的整體時間上限 (25 秒)：
 // 比 API Gateway 的 30 秒整合逾時短，用完就回可重試的 503，讓 Web 以同一把 Idempotency-Key 重送。
 // 提交裡每次呼叫任務服務，都最多等 15 秒與這個整體上限剩下時間中較短的那一個 (15 秒的那一半由任務服務客戶端處理)。
@@ -26,14 +20,12 @@ const defaultSubmissionTimeLimit = 25 * time.Second
 // 寫進任務結果、會顯示給使用者的固定說明文字。
 // 說明要讓一般使用者看得懂、能照著做，不出現內部用語；技術原因另外寫進結構化紀錄。
 const (
-	// parserUnavailableMessage 是 AI 解析功能設定有誤、任務因此失敗時，保存在任務裡的說明。
+	// parserUnavailableMessage 是 AI 解析功能設定有誤、任務因此失敗時，worker 送給任務服務保存的說明。
 	parserUnavailableMessage = "服務暫時無法解析這篇文章，請稍後再重新提交。"
-	// resultTooLargeMessage 是解析出來的資料太多、無法保存時，保存在任務裡的說明。
+	// resultTooLargeMessage 是解析出來的資料太多、complete 的請求內容超過大小上限時，worker 改送給任務服務保存的說明。
 	resultTooLargeMessage = "解析出來的照片資料太多，無法保存，請改用照片較少的文章。"
-	// expiredJobMessage 是任務逾期而失敗時，保存在任務裡的說明；
-	// 內容須與 Python 後端 (jobs/service.py 的 _AI_EXPIRY_ERROR) 完全相同，不論哪一邊先發現逾期，使用者看到的終態都一致。
-	expiredJobMessage = "AI 解析逾時，請重新提交文章。"
-	// failedJobFallbackMessage 是已失敗任務沒有任何可顯示錯誤時的通用說明。
+	// failedJobFallbackMessage 是已失敗任務沒有任何可顯示錯誤時的通用說明；
+	// worker 認領到的文章網址被改壞、不解析而直接送 fail 時，保存的也是這句。
 	failedJobFallbackMessage = "文章解析失敗，請稍後再重新提交。"
 )
 

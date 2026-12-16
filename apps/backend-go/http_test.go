@@ -38,26 +38,25 @@ func TestSubmitRejectsWithServiceUnavailableWhenParserNotConfigured(t *testing.T
 	cases := []struct {
 		// name 是子測試名稱，說明這個案例的解析器就緒情境。
 		name string
-		// readiness 依測試用的儲存，組出提交入口使用的解析器就緒檢查物件；回傳 nil 代表沒有檢查物件。
-		readiness func(store JobRepository) ParserReadiness
+		// readiness 依測試用的任務服務替身，組出提交入口使用的解析器就緒檢查物件；回傳 nil 代表沒有檢查物件。
+		readiness func(jobService JobServiceClient) ParserReadiness
 	}{
-		{name: "no readiness check", readiness: func(JobRepository) ParserReadiness { return nil }},
-		{name: "typed nil readiness check", readiness: func(JobRepository) ParserReadiness { return missingWorker }},
-		{name: "readiness check reports not ready", readiness: func(JobRepository) ParserReadiness { return stubParserReadiness(false) }},
-		{name: "worker without parser", readiness: func(store JobRepository) ParserReadiness {
-			return NewWorker(store, nil, clock)
+		{name: "no readiness check", readiness: func(JobServiceClient) ParserReadiness { return nil }},
+		{name: "typed nil readiness check", readiness: func(JobServiceClient) ParserReadiness { return missingWorker }},
+		{name: "readiness check reports not ready", readiness: func(JobServiceClient) ParserReadiness { return stubParserReadiness(false) }},
+		{name: "worker without parser", readiness: func(jobService JobServiceClient) ParserReadiness {
+			return NewWorker(jobService, nil, clock)
 		}},
-		{name: "worker whose parser setup failed", readiness: func(store JobRepository) ParserReadiness {
-			return workerWithProductionParser(store, clock, nil, errors.New("缺少 AI 設定"))
+		{name: "worker whose parser setup failed", readiness: func(jobService JobServiceClient) ParserReadiness {
+			return workerWithProductionParser(jobService, clock, nil, errors.New("缺少 AI 設定"))
 		}},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			// workerStore 只給 worker 建構用 (worker 仍直接讀寫任務儲存)，提交入口經任務服務替身存取任務。
-			workerStore := newMemoryJobStore()
+			// 提交入口與 worker 共用同一個任務服務替身，正式環境也是同一個客戶端。
 			jobService := newFakeJobService(t)
 			dispatcher := &fakeDispatcher{}
-			submitter := NewSubmitter(jobService, dispatcher, testCase.readiness(workerStore))
+			submitter := NewSubmitter(jobService, dispatcher, testCase.readiness(jobService))
 
 			response := submitter.Handle(makeLambdaContext("arn:aws:lambda:us-east-1:123456789012:function:agent-parser:staging"), makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
 			if response.StatusCode != http.StatusServiceUnavailable {
@@ -88,8 +87,8 @@ func TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter(t *testing.T) {
 	cases := []struct {
 		// name 是子測試名稱，說明這個案例的解析器狀態。
 		name string
-		// worker 依測試用的儲存，組出正式組裝時使用的 worker。
-		worker func(store JobRepository) *Worker
+		// worker 依測試用的任務服務替身，組出正式組裝時使用的 worker。
+		worker func(jobService JobServiceClient) *Worker
 		// wantStatus 是預期的 HTTP 回應狀態碼。
 		wantStatus int
 		// wantJobServiceCalls 是預期任務服務收到的呼叫總數；零值代表不應呼叫任務服務。
@@ -99,15 +98,15 @@ func TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter(t *testing.T) {
 	}{
 		{
 			name: "parser setup failed",
-			worker: func(store JobRepository) *Worker {
-				return workerWithProductionParser(store, clock, nil, errors.New("缺少 AI 設定"))
+			worker: func(jobService JobServiceClient) *Worker {
+				return workerWithProductionParser(jobService, clock, nil, errors.New("缺少 AI 設定"))
 			},
 			wantStatus: http.StatusServiceUnavailable,
 		},
 		{
 			name: "parser ready",
-			worker: func(store JobRepository) *Worker {
-				return NewWorker(store, &countingParser{}, clock)
+			worker: func(jobService JobServiceClient) *Worker {
+				return NewWorker(jobService, &countingParser{}, clock)
 			},
 			wantStatus:          http.StatusAccepted,
 			wantJobServiceCalls: 2,
@@ -116,13 +115,12 @@ func TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			// workerStore 只給 worker 建構用 (worker 仍直接讀寫任務儲存)，提交入口經任務服務替身存取任務。
-			workerStore := newMemoryJobStore()
+			// 提交入口與 worker 共用同一個任務服務替身，正式環境也是同一個客戶端。
 			jobService := newFakeJobService(t)
 			jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
 			jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
 			dispatcher := &fakeDispatcher{}
-			handler := assembleHandler(jobService, dispatcher, testCase.worker(workerStore))
+			handler := assembleHandler(jobService, dispatcher, testCase.worker(jobService))
 
 			result, handleErr := handler.Handle(context.Background(), rawRequest)
 			response, ok := result.(events.APIGatewayV2HTTPResponse)

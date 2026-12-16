@@ -32,6 +32,9 @@ const (
 	logEventJobServiceCall = "job_service_call"
 	// maxErrorCodeLength 是寫進紀錄的 AWS 錯誤代碼長度上限，超過就不記錄，避免把非預期的長文字寫進紀錄。
 	maxErrorCodeLength = 64
+	// maxAsyncRequestBytes 是非同步呼叫 (complete 與 fail) 請求內容大小的上限 (256 KiB，單位是位元組)，以實際送出的 JSON 計算，
+	// 剛好等於上限仍會送出，多一個位元組就不送。取 256 KiB 而不是 AWS 文件新列的較大上限，不依賴較新的上限。
+	maxAsyncRequestBytes = 256 << 10
 )
 
 // JobServiceOperation 是任務服務的操作名稱，這裡只列出 Go 會呼叫的六個；沒有宣告的操作不會被送出，也不會被接受。
@@ -133,6 +136,9 @@ const (
 	// CallFailureRequestNotBuilt 代表客戶端自己組不出請求 (例如結果裡有無法編成 JSON 的數字，或失敗內容沒有指定)，
 	// 所以完全沒有呼叫任務服務。
 	CallFailureRequestNotBuilt CallFailureKind = "request_not_built"
+	// CallFailureRequestTooLarge 代表非同步呼叫的請求內容超過 maxAsyncRequestBytes (256 KiB)，客戶端不送出它，
+	// 所以完全沒有呼叫任務服務；呼叫端 (worker) 看到它要改送內容較小的 fail。
+	CallFailureRequestTooLarge CallFailureKind = "request_too_large"
 )
 
 // 紀錄 outcome 欄位在呼叫成功時的兩個值，以及客戶端無法分類時的一個值；規則錯誤與呼叫失敗則記錄錯誤代號或分類名稱。
@@ -249,6 +255,7 @@ type JobServiceClient interface {
 	// Claim 以認領代號與 Lambda request id 認領任務 (parser 固定是 ai)，成功時回傳認領之後保存的任務。同步呼叫。
 	Claim(ctx context.Context, jobID, claimToken, requestID string) (Job, error)
 	// Complete 寫回解析成功的結果。非同步呼叫，只確認事件已排進佇列，看不到任務服務有沒有寫入。
+	// 請求內容 (實際送出的 JSON) 超過 maxAsyncRequestBytes 時不送出，回傳分類為 request_too_large 的呼叫失敗。
 	Complete(ctx context.Context, jobID, claimToken string, result JobResult) error
 	// Fail 寫回失敗的結果或逾時。非同步呼叫，只確認事件已排進佇列，看不到任務服務有沒有寫入。
 	Fail(ctx context.Context, jobID, claimToken string, failure JobFailure) error
@@ -467,12 +474,16 @@ func (c *LambdaJobServiceClient) invokeSync(ctx context.Context, operation JobSe
 }
 
 // invokeAsync 以 Event 呼叫任務服務，沿用 SDK 預設的重試。成功只代表事件已排進佇列 (Lambda 回 HTTP 202)。
+// 請求內容超過 maxAsyncRequestBytes 時不送出，回傳 request_too_large。
 // 整個 Invoke (含 SDK 重試的所有嘗試) 共用同一個 context，最多等 jobServiceCallTimeout，呼叫端 context 剩餘時間更短時以它為準。
 // 呼叫端的 context 已經結束時不送出呼叫。
 func (c *LambdaJobServiceClient) invokeAsync(ctx context.Context, operation JobServiceOperation, request any) error {
 	payload, err := json.Marshal(request)
 	if err != nil {
 		return &JobServiceCallFailure{Operation: operation, Kind: CallFailureRequestNotBuilt}
+	}
+	if len(payload) > maxAsyncRequestBytes {
+		return &JobServiceCallFailure{Operation: operation, Kind: CallFailureRequestTooLarge}
 	}
 	if contextError := ctx.Err(); contextError != nil {
 		return classifyInvokeError(operation, contextError, contextError)
