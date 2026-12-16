@@ -4,13 +4,13 @@
 任務不存在、條件寫入一直被搶先、任務資料格式錯誤、任務還不能打包。
 後五個（JobRequestMismatchError、JobNotProcessingError、JobAlreadyClaimedError、ClaimMismatchError、JobExpiredError）
 是寫入操作（建立、確認派送、認領、寫回結果）才會遇到的情況。
-目前只有建立（create_submission）會拋出 JobRequestMismatchError；
-其餘四個（JobNotProcessingError、JobAlreadyClaimedError、ClaimMismatchError、JobExpiredError）
-要等認領與寫回結果的操作出現時才接上，目前還沒有任何操作會拋出它們。
+目前建立（create_submission）會拋出 JobRequestMismatchError；
+認領（claim）會拋出 JobRequestMismatchError、JobNotProcessingError、JobAlreadyClaimedError、JobExpiredError；
+只有 ClaimMismatchError 要等寫回結果的操作出現時才接上，目前還沒有任何操作會拋出它。
 
 這個檔只能匯入標準函式庫，目前什麼都不用匯入。任務服務的客戶端只要匯入這裡，
 就不會連帶載入任務儲存（jobs.repository、storage）。
-jobs.service 從這裡匯入它用到的例外（前四個，加上 JobRequestMismatchError），
+jobs.service 從這裡匯入它用到的例外（除了 ClaimMismatchError 以外的八個），
 所以 jobs.service.JobNotFoundError 這類寫法照常可用。
 """
 
@@ -24,7 +24,7 @@ class JobConflictError(RuntimeError):
 
     有兩種情況會拋出：
     - get 收斂逾期任務（AI 任務或一般任務）時，3 次寫入都被搶先，最後一次重讀時仍然逾期，請呼叫端稍後再查詢
-    - 寫入操作（目前是 create_submission、confirm_dispatch、reject_dispatch）讀任務、判斷、條件寫入，
+    - 寫入操作（目前是 create_submission、confirm_dispatch、reject_dispatch、claim）讀任務、判斷、條件寫入，
       每次寫入都被搶先，嘗試 3 次就用完了
     """
 
@@ -35,7 +35,8 @@ class MalformedJobError(ValueError):
     例如 expires_at 缺少、是字串或布林值、逾期任務缺少 ETag，或競爭後重讀時 JSON 解析失敗。
     一般任務的期限欄位格式不對時，改用 created_at 推算，不會拋出這個例外；
     一般任務只有逾期卻缺少 ETag 這種實際上不會發生的情況才會拋出。
-    提交與確認派送、拒絕派送這幾個寫入操作讀到不認得的任務狀態（不是處理中、已完成、已失敗）時，也用它回報。
+    提交與確認派送、拒絕派送這幾個寫入操作讀到不認得的任務狀態（不是處理中、已完成、已失敗），
+    以及認領讀到處理中任務的 expires_at 不是整數時，也用它回報。
     訊息文字與原本的錯誤相同，供呼叫端寫進 debug log。
     """
 
@@ -104,4 +105,7 @@ class ClaimMismatchError(Exception):
 
 
 class JobExpiredError(Exception):
-    """任務已到期限，已收斂成逾時失敗"""
+    """任務已到期限，已收斂成逾時失敗
+
+    認領（claim）把逾時結果條件寫入成功之後才會拋出；寫入被別人搶先時，會先重讀任務重新判斷，不會直接拋出。
+    """

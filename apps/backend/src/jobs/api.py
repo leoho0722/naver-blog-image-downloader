@@ -12,9 +12,13 @@
   成功回 {"ok": True, "next": <下一步>, "job": <任務文件>}
   下一步（next）是 dispatch（派送背景 worker）、accepted（已受理，不派送）或 failed（回已保存的失敗）三種之一，
   回應都不帶 ETag：條件寫入都在任務服務裡做完，呼叫端不必處理
-- 規則失敗（任務不存在、任務還不能打包、AI 欄位格式錯誤、寫入或逾期收斂一直被搶先、請求與已保存的任務不符）：
+- 請求 {"op": "claim", "job_id": ..., "claim_token": <小寫 UUID>, "request_id": <非空字串>, "parser": "ai"}：
+  讓 worker 認領任務，同一個任務只能認領一次，成功回 {"ok": True, "job": <認領之後或已保存的任務文件>}
+- 規則失敗（任務不存在、任務還不能打包、AI 欄位格式錯誤、寫入或逾期收斂一直被搶先、請求與已保存的任務不符、
+  任務已經結束、任務已被認領、任務已逾期）：
   回 {"ok": False, "error": {"code": ..., "message": ..., "retryable": ...}}；
-  任務還不能打包（not_ready）另外帶 status 與 is_ai 兩個欄位，請求與已保存的任務不符（conflict）另外帶 field 欄位
+  任務還不能打包（not_ready）另外帶 status 與 is_ai 兩個欄位，請求與已保存的任務不符（conflict）另外帶 field 欄位，
+  任務已經結束（not_processing）另外帶 status 欄位（已保存的狀態，不是字串時為 null）
 - 無法辨識的請求（不是物件、沒有 op、不認得的 op、缺少 job_id 或它不是非空字串，
   或寫入操作缺少它需要的欄位、欄位格式不對）：回 bad_request，不讀寫 S3；請求裡多出的欄位忽略
   欄位的格式檢查都在這個模組，jobs.service 假設收到的值已經檢查過
@@ -31,7 +35,16 @@ from typing import Any
 import helper
 from data_models import JobServiceErrorCode, JobServiceOperation
 from jobs import service
-from jobs.errors import JobConflictError, JobNotFoundError, JobNotReadyError, JobRequestMismatchError, MalformedJobError
+from jobs.errors import (
+    JobAlreadyClaimedError,
+    JobConflictError,
+    JobExpiredError,
+    JobNotFoundError,
+    JobNotProcessingError,
+    JobNotReadyError,
+    JobRequestMismatchError,
+    MalformedJobError,
+)
 
 
 @dataclass(frozen=True)
@@ -90,6 +103,18 @@ _CREATE_ERRORS = (JobRequestMismatchError, MalformedJobError, JobConflictError)
 # confirm_dispatch 與 reject_dispatch 要轉成錯誤代號的規則例外：任務不存在、任務資料格式錯誤、寫入一直被搶先
 _DISPATCH_ERRORS = (JobNotFoundError, MalformedJobError, JobConflictError)
 
+# claim 要轉成錯誤代號的規則例外：任務不存在、parser 不符、任務已經結束、任務資料格式錯誤、
+# 任務已逾期、任務已被認領、寫入一直被搶先
+_CLAIM_ERRORS = (
+    JobNotFoundError,
+    JobRequestMismatchError,
+    JobNotProcessingError,
+    MalformedJobError,
+    JobExpiredError,
+    JobAlreadyClaimedError,
+    JobConflictError,
+)
+
 
 def _is_non_empty_string(value: Any) -> bool:
     """判斷一個值是不是非空字串：任務 ID 與文章網址只接受這種值，數字、布林、清單、None 與空字串都不行
@@ -117,10 +142,22 @@ def _is_lowercase_uuid(value: Any) -> bool:
     return isinstance(value, str) and _LOWERCASE_UUID.fullmatch(value) is not None
 
 
+def _string_or_none(value: Any) -> str | None:
+    """已保存的任務狀態只有是字串時才原樣回報；任務文件被寫壞、狀態不是字串時回 None，不轉成字串
+
+    Args:
+        value (Any): 例外帶的已保存狀態
+
+    Returns:
+        str | None: 是字串時為原值，否則為 None
+    """
+    return value if isinstance(value, str) else None
+
+
 def _error(code: JobServiceErrorCode, **extra: Any) -> dict:
     """組出規則失敗的回傳值：訊息與 retryable 依錯誤代號查 _ERROR_DETAILS，呼叫處只決定代號與額外欄位
 
-    額外欄位（例如 not_ready 的 status 與 is_ai）放在 error 裡面。
+    額外欄位（例如 not_ready 的 status 與 is_ai、conflict 的 field、not_processing 的 status）放在 error 裡面。
 
     Args:
         code (JobServiceErrorCode): 錯誤代號；它是 StrEnum，序列化成 JSON 時就是代號字串本身
@@ -161,8 +198,15 @@ def _rule_error(job_id: str, error: Exception) -> dict:
             return _error(JobServiceErrorCode.CONFLICT, field=field)
         case JobNotReadyError(status=status, is_ai=is_ai):
             # 只帶已保存的狀態與任務種類；狀態不是字串（任務文件被寫壞）時回 None，不轉成字串
-            saved_status = status if isinstance(status, str) else None
-            return _error(JobServiceErrorCode.NOT_READY, status=saved_status, is_ai=bool(is_ai))
+            return _error(JobServiceErrorCode.NOT_READY, status=_string_or_none(status), is_ai=bool(is_ai))
+        case JobNotProcessingError(status=status):
+            # 任務已經結束：帶已保存的狀態，不是字串時回 None，和 not_ready 的做法相同
+            return _error(JobServiceErrorCode.NOT_PROCESSING, status=_string_or_none(status))
+        case JobAlreadyClaimedError():
+            return _error(JobServiceErrorCode.ALREADY_CLAIMED)
+        case JobExpiredError():
+            # 逾時結果已經寫入成功，任務已收斂成失敗
+            return _error(JobServiceErrorCode.EXPIRED)
         case MalformedJobError():
             helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
             return _error(JobServiceErrorCode.MALFORMED)
@@ -250,14 +294,41 @@ def _record_dispatch(job_id: str, record: Callable[[str], service.DispatchResult
     return {"ok": True, "next": result.next, "job": result.job}
 
 
+def _claim(job_id: str, event: dict) -> dict:
+    """處理 claim：先檢查欄位格式，再交給任務規則讓 worker 認領任務
+
+    欄位不合格（claim_token 不是小寫 UUID、request_id 不是非空字串、parser 不是 "ai"）一律回 bad_request，不讀寫 S3。
+
+    Args:
+        job_id (str): 任務 ID，已確認是非空字串
+        event (dict): 完整的請求事件，從裡面取 claim_token、request_id 與 parser
+
+    Returns:
+        dict: 成功時是 {"ok": True, "job": ...}，欄位不合格或規則失敗時是錯誤回傳值
+    """
+    claim_token = event.get("claim_token")
+    request_id = event.get("request_id")
+    parser = event.get("parser")
+    if not (_is_lowercase_uuid(claim_token) and _is_non_empty_string(request_id) and parser == _AI_PARSER):
+        return _error(JobServiceErrorCode.BAD_REQUEST)
+
+    try:
+        job = service.claim(job_id, claim_token, request_id, parser)
+    except _CLAIM_ERRORS as error:
+        return _rule_error(job_id, error)
+
+    return {"ok": True, "job": job}
+
+
 def handle_request(event: Any, context) -> dict:
     """處理任務服務收到的內部請求，回傳固定格式的結果
 
     先確認請求本身可以辨識：事件必須是物件、job_id 必須是非空字串，而且 op 必須是 JobServiceOperation 的其中一個值。
     任何一項不成立都回 bad_request，這時還沒呼叫任務規則，所以不會讀寫 S3。
-    目前接上的操作有 get、get_packageable、create、confirm_dispatch、reject_dispatch；
-    create 還要檢查自己的欄位（job_id 是小寫 UUID、blog_url 是非空字串、parser 是 "ai"），不合格同樣回 bad_request。
-    op 是列舉裡已經定義、但還沒接上的操作（目前是 claim、complete、fail）時，也回 bad_request，同樣不讀寫 S3。
+    目前接上的操作有 get、get_packageable、create、confirm_dispatch、reject_dispatch、claim；
+    create 還要檢查自己的欄位（job_id 是小寫 UUID、blog_url 是非空字串、parser 是 "ai"），
+    claim 也是（claim_token 是小寫 UUID、request_id 是非空字串、parser 是 "ai"），不合格同樣回 bad_request。
+    op 是列舉裡已經定義、但還沒接上的操作（目前是 complete、fail）時，也回 bad_request，同樣不讀寫 S3。
     請求裡多出的欄位忽略。
 
     Args:
@@ -292,7 +363,9 @@ def handle_request(event: Any, context) -> dict:
             return _record_dispatch(job_id, service.confirm_dispatch)
         case JobServiceOperation.REJECT_DISPATCH:
             return _record_dispatch(job_id, service.reject_dispatch)
+        case JobServiceOperation.CLAIM:
+            return _claim(job_id, event)
         case _:
-            # 還沒接上的寫入操作（claim、complete、fail）一律當成無法辨識的請求，不讀寫 S3。
-            # 列舉多了成員後，JobServiceOperation("claim") 會成功轉換；沒有這個預設分支時，函式會直接回傳 None
+            # 還沒接上的寫入操作（complete、fail）一律當成無法辨識的請求，不讀寫 S3。
+            # 列舉多了成員後，JobServiceOperation("complete") 會成功轉換；沒有這個預設分支時，函式會直接回傳 None
             return _error(JobServiceErrorCode.BAD_REQUEST)

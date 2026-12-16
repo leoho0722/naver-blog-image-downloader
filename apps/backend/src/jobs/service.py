@@ -7,7 +7,7 @@
 
 建立任務與寫回結果有兩組函式，規則不同，並存只是過渡（一般任務改用新的一組之後，會移除舊的一組）：
 - 舊的一組給照片函式用：create、complete、fail，直接覆蓋任務文件，不做條件寫入
-- 新的一組給任務服務的寫入操作用：create_submission、confirm_dispatch、reject_dispatch（之後還有認領與寫回結果），
+- 新的一組給任務服務的寫入操作用：create_submission、confirm_dispatch、reject_dispatch、claim（之後還有寫回結果），
   一律先讀任務（含 ETag）、判斷，再以 ETag 條件寫入；被別人搶先就重讀重判，最多 3 次
 """
 
@@ -18,7 +18,16 @@ from dataclasses import dataclass
 
 from data_models import JobStatus, JobSubmissionNext
 from jobs import repository
-from jobs.errors import JobConflictError, JobNotFoundError, JobNotReadyError, JobRequestMismatchError, MalformedJobError
+from jobs.errors import (
+    JobAlreadyClaimedError,
+    JobConflictError,
+    JobExpiredError,
+    JobNotFoundError,
+    JobNotProcessingError,
+    JobNotReadyError,
+    JobRequestMismatchError,
+    MalformedJobError,
+)
 
 # 一般任務從建立到期限的秒數：任務建立後超過這麼久還在處理中，就視為逾期
 REGULAR_JOB_LIFETIME_SECONDS = 300
@@ -30,7 +39,7 @@ SUBMISSION_LIFETIME_SECONDS = 480
 # 逾期任務（AI 任務與一般任務）收斂時，條件寫入最多嘗試的次數（每次被別人搶先就重讀再試）
 _EXPIRY_WRITE_RETRIES = 3
 
-# 寫入操作（create_submission、confirm_dispatch、reject_dispatch）最多嘗試的次數：
+# 寫入操作（create_submission、confirm_dispatch、reject_dispatch、claim）最多嘗試的次數：
 # 每次條件寫入被別人搶先，就重讀任務再判斷一次；用完仍被搶先，就拋出 JobConflictError
 _WRITE_ATTEMPTS = 3
 
@@ -411,7 +420,7 @@ def _retry_on_conflict[T](attempt: Callable[[], T]) -> T:
 
     每次嘗試都由 attempt 自己重新讀任務、重新判斷，這個函式只管次數：
     attempt 拋出 ConditionalWriteConflict（任務在讀取之後被別人更新、或建立時別人已先建立）才會重來，
-    其他例外（包含任務規則的例外）原樣往外拋，不重來。建立、確認派送、拒絕派送，之後的認領與寫回結果都共用它。
+    其他例外（包含任務規則的例外）原樣往外拋，不重來。建立、確認派送、拒絕派送、認領，之後的寫回結果都共用它。
 
     Args:
         attempt (Callable[[], T]): 一次完整的嘗試，成功時回傳結果
@@ -434,7 +443,7 @@ def _retry_on_conflict[T](attempt: Callable[[], T]) -> T:
 def _read_decide_write[T](job_id: str, decide: Callable[[dict, int], tuple[dict | None, T]]) -> tuple[dict, T]:
     """讀出已存在的任務，交給 decide 判斷，需要寫入就以 ETag 條件寫入；被搶先就重讀重判，最多 _WRITE_ATTEMPTS 次
 
-    給「任務一定要已經存在」的寫入操作共用（確認派送、拒絕派送，之後的認領與寫回結果）。
+    給「任務一定要已經存在」的寫入操作共用（確認派送、拒絕派送、認領，之後的寫回結果）。
     任務規則不符時，由 decide 在寫入之前直接拋出規則例外；這時什麼都沒寫。
 
     Args:
@@ -699,6 +708,77 @@ def reject_dispatch(job_id: str) -> DispatchResult:
         JobConflictError: 寫入連續被搶先
     """
     return _record_dispatch_outcome(job_id, _dispatch_rejected_job, JobSubmissionNext.FAILED)
+
+
+def _claimed_job(job: dict, now: int, claim_token: str, request_id: str) -> dict:
+    """依處理中、還沒有人認領的任務產生「已認領」的任務文件（不修改原本的文件）
+
+    Args:
+        job (dict): 處理中、worker_claimed_at 是 None 的任務文件
+        now (int): 目前時間（秒），寫進 worker_claimed_at 與 updated_at
+        claim_token (str): 這次認領的代號，worker 每次執行產生一個
+        request_id (str): 這次 Lambda 呼叫的 request id，另外記錄，不當成認領代號
+
+    Returns:
+        dict: 帶著四個認領欄位的新任務文件，其他欄位原樣保留
+    """
+    claimed_job = dict(job)
+    claimed_job["worker_claimed_at"] = now
+    claimed_job["updated_at"] = now
+    claimed_job["worker_claim_token"] = claim_token
+    claimed_job["worker_request_id"] = request_id
+    return claimed_job
+
+
+def claim(job_id: str, claim_token: str, request_id: str, parser: str) -> dict:
+    """讓一個 worker 認領任務：同一個任務只能認領一次，同一個認領代號重送會得到相同的結果
+
+    欄位格式（claim_token 是小寫 UUID、request_id 是非空字串、parser 是支援的值）由呼叫端先檢查。
+    判斷順序固定，期限排在已認領之前：
+    任務不存在；parser 和請求不同；狀態不是處理中；expires_at 不是整數；
+    已到（含）期限，就以 ETag 條件寫入逾時失敗，寫入成功之後才回報已逾期；
+    已經認領過，同一個認領代號回傳已保存的任務（不寫入），不同的代號或沒有記認領代號的舊任務回報已被認領；
+    其餘的任務以 ETag 條件寫入認領。寫入被別人搶先就重讀重判，最多 _WRITE_ATTEMPTS 次，
+    所以逾時結果被搶先時，可能重讀後發現別人已經寫入完成結果，就改回報任務已結束。
+
+    Args:
+        job_id (str): 任務 ID
+        claim_token (str): 認領代號，worker 每次執行產生一個；Lambda 重送同一個背景事件時代號不同，所以不會再次認領
+        request_id (str): 這次 Lambda 呼叫的 request id，另外記錄，不當成認領代號
+        parser (str): 解析器種類
+
+    Returns:
+        dict: 認領之後保存的任務文件；同一個代號重送時是已保存的任務文件
+
+    Raises:
+        JobNotFoundError: 任務不存在
+        JobRequestMismatchError: 保存的 parser 和請求不同（field 是 "parser"）
+        JobNotProcessingError: 任務已經不是處理中，帶已保存的狀態
+        MalformedJobError: 處理中任務的 expires_at 不是整數
+        JobExpiredError: 任務已到期限，已收斂成逾時失敗（寫入成功之後才拋出）
+        JobAlreadyClaimedError: 任務已被別的認領代號認領，或舊的認領沒有記認領代號
+        JobConflictError: 寫入連續被搶先
+    """
+
+    def decide(job: dict, now: int) -> tuple[dict | None, JobExpiredError | None]:
+        """依讀到的任務決定要寫入什麼；逾期時回傳逾時失敗的文件，並附上寫入成功之後要拋出的例外"""
+        if job.get("parser") != parser:
+            raise JobRequestMismatchError("parser")
+        status = job.get("status")
+        if status != JobStatus.PROCESSING:
+            raise JobNotProcessingError(status)
+        if _ai_job_deadline(job) <= now:
+            return _expired_job(job, now), JobExpiredError(f"任務 {job_id} 已逾期")
+        if job.get("worker_claimed_at") is not None:
+            if job.get("worker_claim_token") == claim_token:
+                return None, None
+            raise JobAlreadyClaimedError(f"任務 {job_id} 已被其他 worker 認領")
+        return _claimed_job(job, now, claim_token, request_id), None
+
+    stored_job, expired_error = _read_decide_write(job_id, decide)
+    if expired_error is not None:
+        raise expired_error
+    return stored_job
 
 
 def save_extraction_log(job_id: str, logs: list[dict]):

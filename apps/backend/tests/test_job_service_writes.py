@@ -1,4 +1,4 @@
-"""任務服務寫入操作的測試：驗證 spec backend-job-service 的 create、confirm_dispatch、reject_dispatch
+"""任務服務寫入操作的測試：驗證 spec backend-job-service 的 create、confirm_dispatch、reject_dispatch、claim
 
 分成幾段：
 - 只在不存在時建立任務（CreateJobIfAbsentTest）：直接呼叫 jobs.repository.create_job_if_absent，用記憶體 S3 確認
@@ -7,11 +7,13 @@
 - 提交（CreateSubmissionTest）：經任務服務的入口（job_service_app.lambda_handler）送 create，涵蓋新建任務、
   重送的各種結果、與已保存的任務不符、無法判斷的重送（資料格式錯誤、持續競爭），以及建立時被別人搶先
 - 派送結果（DispatchOutcomeTest）：送 confirm_dispatch 與 reject_dispatch，涵蓋各種任務的結果、任務不存在與持續競爭
+- 認領（ClaimTest）：送 claim，涵蓋認領一次、同一個認領代號重送、不同代號、逾期優先於已認領、各種不能認領的任務，
+  以及認領與逾時結果的寫入被別人搶先
 - 無法辨識的寫入請求（UnrecognizedWriteRequestsTest）：欄位缺少或格式不對，回 bad_request，沒有任何 S3 與 Lambda 呼叫
 - 其他例外（UnexpectedErrorTest）：S3 的 AccessDenied 這類規則以外的錯誤不攔截，讓這次呼叫以函式錯誤結束
 
 S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS。時間一律用固定時鐘。
-之後認領與寫回結果的測試也加在這個檔案。
+之後寫回結果的測試也加在這個檔案。
 """
 
 import json
@@ -88,6 +90,23 @@ MALFORMED_MESSAGE = "任務資料格式錯誤"
 UNAVAILABLE_MESSAGE = "任務狀態更新發生競爭，請稍後重試。"
 # 錯誤訊息：內部請求無法辨識
 BAD_REQUEST_MESSAGE = "無法辨識的任務服務請求"
+# 錯誤訊息：任務已經結束，不能再認領
+NOT_PROCESSING_MESSAGE = "任務已經結束"
+# 錯誤訊息：任務已被其他 worker 認領
+ALREADY_CLAIMED_MESSAGE = "任務已被其他 worker 認領"
+# 錯誤訊息：任務已逾期
+EXPIRED_MESSAGE = "任務已逾期"
+
+# spec 範例的認領代號 A（小寫 UUID）
+TOKEN_A = "00000000-0000-4000-8000-0000000000a1"
+# spec 範例的認領代號 B（小寫 UUID），代表另一個 worker
+TOKEN_B = "00000000-0000-4000-8000-0000000000b2"
+# 認領請求帶的 Lambda request id
+REQUEST_ID = "r-2"
+# 事先保存在已認領任務裡的 Lambda request id：和認領請求帶的不同，用來確認同一個代號重送時不會改寫它
+STORED_REQUEST_ID = "r-1"
+# 範例表「Claim outcomes」中，事先保存的認領發生的時間（UTC 秒）
+STORED_CLAIM_AT = 1_900_000_010
 
 
 def job_key(job_id: str) -> str:
@@ -237,6 +256,56 @@ def dispatch_event(op: str, job_id: str = AI_JOB_ID) -> dict:
     return {"op": op, "job_id": job_id}
 
 
+def claim_event(**changes: Any) -> dict:
+    """組出任務服務的 claim 請求事件：spec 範例的任務 ID、認領代號 A、request id r-2 與 parser
+
+    Args:
+        **changes: 要蓋掉預設值的欄位；值可以是任何 JSON 值，用來模擬格式不對的請求
+    """
+    return {
+        "op": "claim",
+        "job_id": AI_JOB_ID,
+        "claim_token": TOKEN_A,
+        "request_id": REQUEST_ID,
+        "parser": "ai",
+        **changes,
+    }
+
+
+def claimed_job(job: dict, now: int, claim_token: str, request_id: str) -> dict:
+    """依處理中、還沒有人認領的任務組出認領之後應該保存的文件：四個認領欄位寫上，其他欄位保留
+
+    Args:
+        job: 認領之前保存的任務文件
+        now: 認領時的現在時間（UTC 秒），也是 worker_claimed_at 與 updated_at
+        claim_token: 認領代號
+        request_id: 認領請求帶的 Lambda request id
+    """
+    return {
+        **job,
+        "worker_claimed_at": now,
+        "updated_at": now,
+        "worker_claim_token": claim_token,
+        "worker_request_id": request_id,
+    }
+
+
+def build_claimed_ai_job(claim_token: str, **changes: Any) -> dict:
+    """組出事先放進 S3 的、已經被某個認領代號認領的 AI 任務文件
+
+    Args:
+        claim_token: 事先保存的認領代號
+        **changes: 要蓋掉預設值的欄位，例如 expires_at
+    """
+    return build_ai_job(
+        worker_claimed_at=STORED_CLAIM_AT,
+        updated_at=STORED_CLAIM_AT,
+        worker_claim_token=claim_token,
+        worker_request_id=STORED_REQUEST_ID,
+        **changes,
+    )
+
+
 def error_result(code: str, message: str, *, retryable: bool = False, **extra: Any) -> dict:
     """組出規則失敗時預期的回傳值
 
@@ -244,7 +313,7 @@ def error_result(code: str, message: str, *, retryable: bool = False, **extra: A
         code: 錯誤代號
         message: 錯誤訊息
         retryable: 預期的可否重試，只有 unavailable 是 True
-        **extra: 這個錯誤代號才有的額外欄位（conflict 的 field）
+        **extra: 這個錯誤代號才有的額外欄位（conflict 的 field、not_processing 的 status）
     """
     return {"ok": False, "error": {"code": code, "message": message, "retryable": retryable, **extra}}
 
@@ -1194,7 +1263,415 @@ class DispatchOutcomeTest(WriteOperationTestCase):
                 self.assertEqual(backend.s3.keys(), [])
 
 
-# 範例表「Unrecognized requests」這次要涵蓋的五列，順序與 spec 相同
+@dataclass(frozen=True)
+class ClaimCase:
+    """範例表「Claim outcomes」的一列：事先保存的任務、請求的認領代號、現在時間，以及預期的結果與保存的結果"""
+
+    # 子測試名稱
+    name: str
+    # 事先保存的任務文件
+    stored_job: dict
+    # 請求帶的認領代號
+    claim_token: str
+    # 這一列固定的現在時間（UTC 秒）
+    now: int
+    # 預期的錯誤回傳值；None 代表成功，回傳 {"ok": True, "job": <保存的任務>}
+    expected_error: dict | None
+    # 回傳之後保存的任務文件；None 代表維持原樣（不該有任何寫入）
+    written_job: dict | None
+
+
+# 範例表「Claim outcomes」的全部八列，順序與 spec 相同
+CLAIM_CASES = (
+    ClaimCase(
+        name="claim_a_job_nobody_claimed",
+        stored_job=build_ai_job(),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=None,
+        written_job=claimed_job(build_ai_job(), 1_900_000_010, TOKEN_A, REQUEST_ID),
+    ),
+    ClaimCase(
+        name="claim_again_with_the_same_token",
+        stored_job=build_claimed_ai_job(TOKEN_A),
+        claim_token=TOKEN_A,
+        now=1_900_000_020,
+        expected_error=None,
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_with_another_token",
+        stored_job=build_claimed_ai_job(TOKEN_A),
+        claim_token=TOKEN_B,
+        now=1_900_000_020,
+        expected_error=error_result("already_claimed", ALREADY_CLAIMED_MESSAGE),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_job_claimed_without_a_token",
+        stored_job=build_ai_job(worker_claimed_at=STORED_CLAIM_AT),
+        claim_token=TOKEN_A,
+        now=1_900_000_020,
+        expected_error=error_result("already_claimed", ALREADY_CLAIMED_MESSAGE),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_completed_job",
+        stored_job=build_ai_job(status="completed", result=completed_result()),
+        claim_token=TOKEN_A,
+        now=1_900_000_020,
+        expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status="completed"),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_exactly_at_the_deadline",
+        stored_job=build_ai_job(),
+        claim_token=TOKEN_A,
+        now=AI_EXPIRES_AT,
+        expected_error=error_result("expired", EXPIRED_MESSAGE),
+        written_job=settled_job(build_ai_job(), AI_EXPIRES_AT),
+    ),
+    ClaimCase(
+        name="claim_an_expired_job_claimed_with_another_token",
+        stored_job=build_claimed_ai_job(TOKEN_B),
+        claim_token=TOKEN_A,
+        now=PAST_DEADLINE,
+        expected_error=error_result("expired", EXPIRED_MESSAGE),
+        written_job=settled_job(build_claimed_ai_job(TOKEN_B), PAST_DEADLINE),
+    ),
+    ClaimCase(
+        name="claim_a_job_without_a_parser",
+        stored_job=build_regular_job(),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
+        written_job=None,
+    ),
+)
+
+# 補充的認領情況：期限邊界、不看 dispatch_confirmed_at、parser 先於狀態判斷、狀態先於期限判斷、
+# 狀態不是字串（缺少、數字、清單）時 not_processing 帶 null、期限先於已認領判斷（同一個代號也一樣），
+# 以及處理中任務的 expires_at 不是整數（缺少、null、布林、浮點數、字串）回 malformed
+EXTRA_CLAIM_CASES = (
+    ClaimCase(
+        name="claim_one_second_before_the_deadline",
+        stored_job=build_ai_job(),
+        claim_token=TOKEN_A,
+        now=AI_EXPIRES_AT - 1,
+        expected_error=None,
+        written_job=claimed_job(build_ai_job(), AI_EXPIRES_AT - 1, TOKEN_A, REQUEST_ID),
+    ),
+    ClaimCase(
+        name="claim_a_job_whose_dispatch_was_confirmed",
+        stored_job=build_ai_job(dispatch_confirmed_at=CONFIRMED_AT),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=None,
+        written_job=claimed_job(build_ai_job(dispatch_confirmed_at=CONFIRMED_AT), 1_900_000_010, TOKEN_A, REQUEST_ID),
+    ),
+    ClaimCase(
+        name="claim_a_failed_job",
+        stored_job=build_ai_job(status="failed", result=rejected_result()),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status="failed"),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_job_without_a_status",
+        stored_job=without_field(build_ai_job(), "status"),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status=None),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_job_with_a_numeric_status",
+        stored_job=build_ai_job(status=5),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status=None),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_job_with_a_list_status",
+        stored_job=build_ai_job(status=["processing"]),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status=None),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_completed_job_without_a_parser",
+        stored_job=build_regular_job(status="completed", result=completed_result()),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_job_with_another_parser",
+        stored_job=build_ai_job(parser="other"),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_an_expired_job_claimed_with_the_same_token",
+        stored_job=build_claimed_ai_job(TOKEN_A),
+        claim_token=TOKEN_A,
+        now=AI_EXPIRES_AT,
+        expected_error=error_result("expired", EXPIRED_MESSAGE),
+        written_job=settled_job(build_claimed_ai_job(TOKEN_A), AI_EXPIRES_AT),
+    ),
+    ClaimCase(
+        name="claim_a_completed_job_with_a_deadline_that_is_not_an_integer",
+        stored_job=build_ai_job(status="completed", result=completed_result(), expires_at="soon"),
+        claim_token=TOKEN_A,
+        now=PAST_DEADLINE,
+        expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status="completed"),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_claimed_job_with_a_deadline_that_is_not_an_integer",
+        stored_job=build_claimed_ai_job(TOKEN_B, expires_at="soon"),
+        claim_token=TOKEN_A,
+        now=1_900_000_020,
+        expected_error=error_result("malformed", MALFORMED_MESSAGE),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_job_without_a_deadline",
+        stored_job=without_field(build_ai_job(), "expires_at"),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("malformed", MALFORMED_MESSAGE),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_job_with_a_null_deadline",
+        stored_job=build_ai_job(expires_at=None),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("malformed", MALFORMED_MESSAGE),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_job_with_a_boolean_deadline",
+        stored_job=build_ai_job(expires_at=True),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("malformed", MALFORMED_MESSAGE),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_job_with_a_float_deadline",
+        stored_job=build_ai_job(expires_at=float(AI_EXPIRES_AT)),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("malformed", MALFORMED_MESSAGE),
+        written_job=None,
+    ),
+    ClaimCase(
+        name="claim_a_job_with_a_string_deadline",
+        stored_job=build_ai_job(expires_at="soon"),
+        claim_token=TOKEN_A,
+        now=1_900_000_010,
+        expected_error=error_result("malformed", MALFORMED_MESSAGE),
+        written_job=None,
+    ),
+)
+
+
+class ClaimTest(WriteOperationTestCase):
+    """claim：讓一個 worker 認領任務，同一個任務只能認領一次（spec 的 Requirement：The job service lets one worker claim a job）"""
+
+    def assert_claim(self, case: ClaimCase):
+        """檢查一種認領情況：回預期的成功或錯誤結果，保存的任務維持原樣或剛好被條件寫入一次，沒有呼叫 Lambda
+
+        Args:
+            case: 範例表的一列
+        """
+        backend, etag = self.arrange(case.stored_job, case.now)
+
+        result = self.call_job_service(claim_event(claim_token=case.claim_token))
+
+        if case.expected_error is None:
+            expected_job = case.stored_job if case.written_job is None else case.written_job
+            self.assertEqual(result, {"ok": True, "job": expected_job})
+        else:
+            self.assert_error_result(result, case.expected_error)
+        if case.written_job is None:
+            self.assert_job_unchanged(backend, case.stored_job, etag)
+        else:
+            self.assert_job_written_once(backend, case.written_job, etag)
+        self.assert_no_lambda_calls(backend)
+
+    # spectra-scenario: backend-job-service / Claim a job once
+    # spectra-scenario: backend-job-service / Claim a job once / Claim outcomes
+    def test_claim_a_job_once(self):
+        """範例表每一列各用一個全新的後端：回預期的結果；認領與逾期收斂各條件寫入一次，其餘任務內容與 ETag 都沒變，
+        沒有 worker_claim_token 的舊認領回 already_claimed，期限先於已認領判斷
+        """
+        for case in CLAIM_CASES:
+            with self.subTest(case_name=case.name):
+                self.assert_claim(case)
+
+    def test_claim_the_other_stored_jobs(self):
+        """補充的認領情況：期限邊界、不看 dispatch_confirmed_at、判斷順序、狀態不是字串時帶 null、expires_at 不是整數回 malformed"""
+        for case in EXTRA_CLAIM_CASES:
+            with self.subTest(case_name=case.name):
+                self.assert_claim(case)
+
+    def test_claim_twice_with_the_same_token_writes_only_once(self):
+        """同一個認領代號重送（request id 不同）：第二次回已保存的任務，不寫入，也不改寫第一次記下的 request id"""
+        backend, etag = self.arrange(build_ai_job(), 1_900_000_010)
+
+        first = self.call_job_service(claim_event())
+        self.clock.set(1_900_000_020)
+        second = self.call_job_service(claim_event(request_id="r-3"))
+
+        expected_job = claimed_job(build_ai_job(), 1_900_000_010, TOKEN_A, REQUEST_ID)
+        self.assertEqual(first, {"ok": True, "job": expected_job})
+        self.assertEqual(second, {"ok": True, "job": expected_job})
+        self.assert_job_written_once(backend, expected_job, etag)
+        self.assert_no_lambda_calls(backend)
+
+    def test_ask_client_to_retry_when_claiming_keeps_conflicting(self):
+        """這個測試對應需求文字「條件寫入連續被搶先 3 次回 unavailable」，範例表沒有這一列。
+        每次條件寫入之前，其他寫入者都先改過任務文件（仍是處理中、沒有人認領、沒有逾期）：
+        嘗試 3 次後回可重試的 unavailable，第 4 次沒有發生，任務仍然沒有被認領
+        """
+        stored_job = build_ai_job()
+        key = job_key(AI_JOB_ID)
+        backend, etag = self.arrange(stored_job, 1_900_000_010)
+        attempted_etags = self.lose_conditional_writes(backend, stored_job)
+
+        result = self.call_job_service(claim_event())
+
+        self.assert_error_result(result, error_result("unavailable", UNAVAILABLE_MESSAGE, retryable=True))
+        self.assertEqual(len(attempted_etags), WRITE_ATTEMPTS)
+        self.assertEqual(attempted_etags[0], etag)
+        self.assertEqual(len(set(attempted_etags)), WRITE_ATTEMPTS)
+        self.assertEqual(len(backend.s3.calls_to("put_object", key)), WRITE_ATTEMPTS)
+        self.assertEqual(len(backend.s3.calls_to("get_object", key)), WRITE_ATTEMPTS)
+        saved_job = backend.s3.read_json(key)
+        self.assertEqual(saved_job["status"], "processing")
+        self.assertIsNone(saved_job["worker_claimed_at"])
+        self.assertNotIn("worker_claim_token", saved_job)
+        self.assert_no_lambda_calls(backend)
+
+    def test_report_unavailable_instead_of_expired_when_the_timeout_write_keeps_conflicting(self):
+        """逾期任務的逾時結果寫入連續被搶先 3 次：回可重試的 unavailable，不回 expired（逾時結果根本沒寫進去），
+        任務仍是處理中
+        """
+        stored_job = build_ai_job()
+        key = job_key(AI_JOB_ID)
+        backend, etag = self.arrange(stored_job, PAST_DEADLINE)
+        attempted_etags = self.lose_conditional_writes(backend, stored_job)
+
+        result = self.call_job_service(claim_event())
+
+        self.assert_error_result(result, error_result("unavailable", UNAVAILABLE_MESSAGE, retryable=True))
+        self.assertEqual(len(attempted_etags), WRITE_ATTEMPTS)
+        self.assertEqual(attempted_etags[0], etag)
+        self.assertEqual(len(backend.s3.calls_to("get_object", key)), WRITE_ATTEMPTS)
+        self.assertEqual(backend.s3.read_json(key)["status"], "processing")
+        self.assert_no_lambda_calls(backend)
+
+    def test_report_expired_after_the_timeout_write_loses_once(self):
+        """逾期任務的逾時結果寫入第一次被搶先（任務仍是處理中、沒有認領）：重讀後再判斷，第二次帶新的 ETag 寫入成功，
+        才回 expired，保存的是收斂成失敗的完整文件
+        """
+        stored_job = build_ai_job()
+        key = job_key(AI_JOB_ID)
+        backend, etag = self.arrange(stored_job, PAST_DEADLINE)
+        attempted_etags = self.lose_conditional_writes(backend, stored_job, times=1)
+
+        result = self.call_job_service(claim_event())
+
+        self.assert_error_result(result, error_result("expired", EXPIRED_MESSAGE))
+        self.assertEqual(len(attempted_etags), 2)
+        self.assertEqual(attempted_etags[0], etag)
+        self.assertNotEqual(attempted_etags[1], etag)
+        self.assertEqual(len(backend.s3.calls_to("get_object", key)), 2)
+        self.assertEqual(backend.s3.read_json(key), settled_job(stored_job, PAST_DEADLINE))
+        self.assert_no_lambda_calls(backend)
+
+    def test_decide_again_when_a_write_loses_to_another_writer(self):
+        """第一次條件寫入被別的寫入者搶先：重讀後依新的任務判斷，不再寫入，保存的任務是別人寫下的內容。
+        認領被另一個 worker 搶先回 already_claimed、被同一個代號搶先回已保存的任務，
+        逾時結果的寫入被別人搶先完成成 completed 或 failed，回 not_processing 帶別人寫下的狀態
+        """
+        other_claim = {"worker_claimed_at": 1_900_000_011, "worker_claim_token": TOKEN_B, "worker_request_id": "r-9"}
+        same_claim = {"worker_claimed_at": 1_900_000_011, "worker_claim_token": TOKEN_A, "worker_request_id": "r-9"}
+        completion = {"status": "completed", "result": completed_result()}
+        failure = {"status": "failed", "result": rejected_result()}
+        # (名稱, 現在時間, 被搶先之後別人寫下的欄位, 預期的錯誤回傳值；None 代表預期回傳別人寫下的任務)
+        rows = (
+            (
+                "claim_loses_to_another_token",
+                1_900_000_010,
+                other_claim,
+                error_result("already_claimed", ALREADY_CLAIMED_MESSAGE),
+            ),
+            ("claim_loses_to_the_same_token", 1_900_000_010, same_claim, None),
+            (
+                "timeout_write_loses_to_a_completion",
+                PAST_DEADLINE,
+                completion,
+                error_result("not_processing", NOT_PROCESSING_MESSAGE, status="completed"),
+            ),
+            (
+                "claim_loses_to_a_failure",
+                1_900_000_010,
+                failure,
+                error_result("not_processing", NOT_PROCESSING_MESSAGE, status="failed"),
+            ),
+        )
+        for name, now, changes, expected_error in rows:
+            with self.subTest(case_name=name):
+                stored_job = build_ai_job()
+                key = job_key(AI_JOB_ID)
+                backend, _ = self.arrange(stored_job, now)
+                attempted_etags = self.lose_conditional_writes(backend, stored_job, changes=changes, times=1)
+
+                result = self.call_job_service(claim_event())
+
+                other_job = {**stored_job, "updated_at": AI_CREATED_AT + 1, **changes}
+                if expected_error is None:
+                    self.assertEqual(result, {"ok": True, "job": other_job})
+                else:
+                    self.assert_error_result(result, expected_error)
+                self.assertEqual(len(attempted_etags), 1)
+                self.assertEqual(len(backend.s3.calls_to("get_object", key)), 2)
+                self.assertEqual(backend.s3.read_json(key), other_job)
+                self.assert_no_lambda_calls(backend)
+
+    def test_report_a_missing_job(self):
+        """沒有這個任務：回 not_found，沒有寫入任何 S3 物件，也沒有呼叫 Lambda"""
+        backend, _ = self.arrange(None)
+
+        result = self.call_job_service(claim_event(job_id=MISSING_AI_JOB_ID))
+
+        self.assert_error_result(result, error_result("not_found", NOT_FOUND_MESSAGE))
+        self.assertEqual(backend.s3.calls_to("put_object"), [])
+        self.assertEqual(backend.s3.keys(), [])
+        self.assert_no_lambda_calls(backend)
+
+    def test_ignore_extra_fields_in_the_request(self):
+        """請求裡多出的欄位忽略：照樣認領任務，保存的任務不含多出的欄位"""
+        backend, _ = self.arrange(build_ai_job(), 1_900_000_010)
+
+        result = self.call_job_service(claim_event(note="多出來的欄位", blog_url=OTHER_BLOG_URL))
+
+        self.assertEqual(result["job"]["worker_claim_token"], TOKEN_A)
+        self.assertNotIn("note", backend.s3.read_json(job_key(AI_JOB_ID)))
+        self.assertEqual(backend.s3.read_json(job_key(AI_JOB_ID))["blog_url"], AI_BLOG_URL)
+
+
+# 範例表「Unrecognized requests」這次要涵蓋的七列，順序與 spec 相同
 SPEC_UNRECOGNIZED_EVENTS = (
     ("create_with_only_a_job_id", {"op": "create", "job_id": "j1"}),
     (
@@ -1209,12 +1686,18 @@ SPEC_UNRECOGNIZED_EVENTS = (
     ("create_with_an_empty_blog_url", create_event(blog_url="")),
     ("create_with_the_regular_parser", create_event(parser="regular")),
     ("confirm_dispatch_with_an_empty_job_id", {"op": "confirm_dispatch", "job_id": ""}),
+    (
+        "claim_with_a_token_that_is_not_a_uuid",
+        {"op": "claim", "job_id": "j1", "claim_token": "not-a-uuid", "request_id": "r-1", "parser": "ai"},
+    ),
+    ("claim_without_a_request_id", {"op": "claim", "job_id": "j1", "claim_token": TOKEN_A, "parser": "ai"}),
 )
 
 # 補充的無法辨識的寫入請求，任務 ID、網址與 parser 都帶著剛好會讀到已保存任務的值，所以誤判成可辨識就會讀到它：
 # create 的任務 ID 格式不對（結尾多一個換行、前後有空白、大小寫混用、缺少或多出連字號、長度不對、其他文字的 UUID 寫法、
 # 阿拉伯數字以外的數字字元、不是字串）、網址缺少或不是非空字串、parser 缺少或不是剛好的 "ai"，
-# 以及 confirm_dispatch 與 reject_dispatch 的任務 ID 缺少或不是非空字串
+# 以及 confirm_dispatch 與 reject_dispatch 的任務 ID 缺少或不是非空字串，
+# claim 的任務 ID、認領代號（小寫 UUID）、request id（非空字串）與 parser 缺少或格式不對
 EXTRA_UNRECOGNIZED_EVENTS = (
     ("create_with_a_trailing_newline_in_the_job_id", create_event(job_id=AI_JOB_ID + "\n")),
     ("create_with_a_leading_space_in_the_job_id", create_event(job_id=" " + AI_JOB_ID)),
@@ -1254,6 +1737,29 @@ EXTRA_UNRECOGNIZED_EVENTS = (
     ("reject_dispatch_with_an_empty_job_id", {"op": "reject_dispatch", "job_id": ""}),
     ("reject_dispatch_with_a_boolean_job_id", {"op": "reject_dispatch", "job_id": True}),
     ("reject_dispatch_with_a_list_job_id", {"op": "reject_dispatch", "job_id": [AI_JOB_ID]}),
+    ("claim_without_a_job_id", {"op": "claim", "claim_token": TOKEN_A, "request_id": REQUEST_ID, "parser": "ai"}),
+    ("claim_with_an_empty_job_id", claim_event(job_id="")),
+    ("claim_with_a_null_job_id", claim_event(job_id=None)),
+    ("claim_without_a_token", {"op": "claim", "job_id": AI_JOB_ID, "request_id": REQUEST_ID, "parser": "ai"}),
+    ("claim_with_a_null_token", claim_event(claim_token=None)),
+    ("claim_with_an_empty_token", claim_event(claim_token="")),
+    ("claim_with_an_uppercase_token", claim_event(claim_token=TOKEN_A.upper())),
+    ("claim_with_a_trailing_newline_in_the_token", claim_event(claim_token=TOKEN_A + "\n")),
+    ("claim_with_a_token_without_hyphens", claim_event(claim_token=TOKEN_A.replace("-", ""))),
+    ("claim_with_a_numeric_token", claim_event(claim_token=42)),
+    ("claim_with_a_boolean_token", claim_event(claim_token=True)),
+    ("claim_with_a_list_token", claim_event(claim_token=[TOKEN_A])),
+    ("claim_with_an_empty_request_id", claim_event(request_id="")),
+    ("claim_with_a_null_request_id", claim_event(request_id=None)),
+    ("claim_with_a_numeric_request_id", claim_event(request_id=42)),
+    ("claim_with_a_boolean_request_id", claim_event(request_id=True)),
+    ("claim_with_a_list_request_id", claim_event(request_id=[REQUEST_ID])),
+    ("claim_without_a_parser", {"op": "claim", "job_id": AI_JOB_ID, "claim_token": TOKEN_A, "request_id": REQUEST_ID}),
+    ("claim_with_a_null_parser", claim_event(parser=None)),
+    ("claim_with_an_uppercase_parser", claim_event(parser="AI")),
+    ("claim_with_the_regular_parser", claim_event(parser="regular")),
+    ("claim_with_a_boolean_parser", claim_event(parser=True)),
+    ("claim_with_a_list_parser", claim_event(parser=["ai"])),
 )
 
 
@@ -1281,7 +1787,7 @@ class UnrecognizedWriteRequestsTest(WriteOperationTestCase):
     # spectra-scenario: backend-job-service / Reject an unrecognized request
     # spectra-scenario: backend-job-service / Reject an unrecognized request / Unrecognized requests
     def test_reject_the_unrecognized_requests_in_the_spec(self):
-        """spec 範例表這次涵蓋的五種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫"""
+        """spec 範例表這次涵蓋的七種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫"""
         for case_name, event in SPEC_UNRECOGNIZED_EVENTS:
             with self.subTest(case_name=case_name):
                 self.assert_bad_request(event)
@@ -1297,7 +1803,7 @@ class UnexpectedErrorTest(WriteOperationTestCase):
     """規則以外的錯誤（例如 S3 的 AccessDenied）不攔截，原樣往外拋，讓這次呼叫以函式錯誤結束"""
 
     def test_do_not_catch_unexpected_errors(self):
-        """讀取、建立的條件寫入、收斂的條件寫入、確認與拒絕派送的條件寫入遇到 AccessDenied：都往外拋，保存的內容不變"""
+        """讀取、建立的條件寫入、收斂的條件寫入、確認與拒絕派送與認領的條件寫入遇到 AccessDenied：都往外拋，保存的內容不變"""
         # (名稱, 事件, 會失敗的 S3 方法, 事先保存的任務, 現在時間)
         rows = (
             ("create_read", create_event(), "get_object", None, AI_CREATED_AT),
@@ -1307,6 +1813,9 @@ class UnexpectedErrorTest(WriteOperationTestCase):
             ("confirm_dispatch_write", dispatch_event("confirm_dispatch"), "put_object", build_ai_job(), DISPATCH_NOW),
             ("reject_dispatch_read", dispatch_event("reject_dispatch"), "get_object", None, DISPATCH_NOW),
             ("reject_dispatch_write", dispatch_event("reject_dispatch"), "put_object", build_ai_job(), DISPATCH_NOW),
+            ("claim_read", claim_event(), "get_object", None, DISPATCH_NOW),
+            ("claim_write", claim_event(), "put_object", build_ai_job(), DISPATCH_NOW),
+            ("claim_expiry_write", claim_event(), "put_object", build_ai_job(), PAST_DEADLINE),
         )
         for name, event, failing_operation, stored_job, now in rows:
             with self.subTest(case_name=name):
