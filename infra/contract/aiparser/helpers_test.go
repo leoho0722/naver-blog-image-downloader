@@ -19,7 +19,7 @@ import (
 const accountIDLength = 12
 
 // importPlaceholderOpen 是「匯入其他 stack 的值」(Fn::ImportValue) 放進 Fn::Sub 變數時，化簡後字串裡的寫法開頭：
-// 例如匯入 test-PhotoBucketName 會化簡成 ${ImportValue:test-PhotoBucketName}，結尾是右大括號。
+// 例如匯入 test-JobServiceFunctionArn 會化簡成 ${ImportValue:test-JobServiceFunctionArn}，結尾是右大括號。
 const importPlaceholderOpen = "${ImportValue:"
 
 // digitRun 比對一段連續的阿拉伯數字，用來找出長得像帳號 ID 的數字。
@@ -626,7 +626,7 @@ func collectIfConditionNames(node *yaml.Node, names map[string]bool) {
 }
 
 // collectImportedNames 走訪節點底下所有節點，把每個 Fn::ImportValue 匯入的 export 名稱 (寫在 Fn::Sub 裡的樣板字串，
-// 例如 ${Environment}-PhotoBucketName) 依出現順序加進 names；匯入的寫法不是「Fn::ImportValue 搭配純字串的 Fn::Sub」時，
+// 例如 ${Environment}-JobServiceFunctionArn) 依出現順序加進 names；匯入的寫法不是「Fn::ImportValue 搭配純字串的 Fn::Sub」時，
 // 記下 unrecognizedImport，讓測試能指出這種不合規定的寫法。
 func collectImportedNames(node *yaml.Node, names *[]string) {
 	if node == nil {
