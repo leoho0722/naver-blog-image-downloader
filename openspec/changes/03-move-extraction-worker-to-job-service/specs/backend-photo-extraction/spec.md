@@ -1,0 +1,307 @@
+## MODIFIED Requirements
+
+### Requirement: Extraction worker publishes the job result
+
+When the photo function, the Python function that serves `POST /api/photos`, receives an event with `_async_worker` and `_worker_type: "photos"`, or with `_async_worker` and no `_worker_type`, it SHALL run the extraction worker for the event's `job_id`. The worker SHALL ignore any `blog_url` that the event carries and SHALL use the `blog_url` of the job that it claims. The worker SHALL read and write the job, and store its extraction log, only by invoking the job service function named by the photo function's `JOB_SERVICE_FUNCTION_NAME` environment variable, and SHALL NOT read or write any object under `jobs/` itself.
+
+The worker SHALL first claim the job, as the `photo-jobs` requirement "Each photo job runs its extraction at most once" describes, by invoking the job service synchronously with `{"op": "claim", "job_id": <job_id>, "claim_token": <new lowercase UUID version 4>, "request_id": <Lambda request id of the invocation>, "parser": "regular"}`. It SHALL decide from the outcome:
+
+- The job service returns the job: the worker continues with that stored job.
+- The code `not_found` or `not_processing`, `already_claimed`, or `expired`: the worker SHALL print exactly one log line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "extraction_skipped", "job_id": <job_id>, "reason": <reason>}`, where `reason` is `job_not_processing`, `already_claimed`, or `job_expired` respectively, and SHALL end without an error.
+- Any other code of the job service's rules that the worker recognizes, such as `conflict`, `malformed`, or `bad_request`: the worker SHALL print the same line with `reason: "claim_refused"` and an `error_code` field holding the code, and SHALL end without an error.
+- The code `unavailable`, or Lambda refuses the invocation because the job service has no concurrency left: the invocation SHALL end with an error, so that Lambda delivers the event again.
+- Any other failure of the invocation, such as a function error, a timeout, a response that is not of the expected shape, or an error code that the worker does not recognize: the worker SHALL send the same request once more with the same claim token and SHALL decide from that second outcome by the rules above, except that a second failure of this kind SHALL end the invocation with an error.
+
+When the worker does not get the job back, it SHALL NOT start an extraction or a browser and SHALL NOT send any other request to the job service.
+
+The worker's finishing deadline SHALL be 20 seconds before the earlier of the end of the invocation, as given by the remaining time of the Lambda context, and the claimed job's `expires_at`. When the finishing deadline has already passed once the job is claimed, the worker SHALL NOT start an extraction; it SHALL print the `extraction_skipped` line with `reason: "finishing_deadline_passed"` and SHALL send `fail` with `timed_out: true`. Otherwise, after the URL check of the requirement "Python opens only Naver blog URLs", it SHALL extract the photos and publish the outcome. The job SHALL become `completed` when at least one image URL was extracted, `failed` when no image URL was extracted and the extraction reported errors, and `completed` when no image URL was extracted and no error was reported; in these three cases the published `result` SHALL be the extraction result (`total_images`, `successful_downloads`, `failure_downloads`, `image_urls`, `errors`, and `elapsed_time` rounded to two decimals). When the extraction raises an exception, the job SHALL become `failed` with `result: {"error": <exception message>}`.
+
+The worker SHALL publish by invoking the job service asynchronously (`InvocationType: "Event"`) with `{"op": "complete", "job_id": <job_id>, "claim_token": <claim token>, "result": <result>}` for a completed job and `{"op": "fail", "job_id": <job_id>, "claim_token": <claim token>, "result": <result>}` for a failed job; the job service applies its rules for claimed results, so a result that arrives after the job's deadline does not make the job `completed`. When the JSON text of a `complete` or `fail` request is longer than 262144 bytes, the worker SHALL NOT send it; it SHALL instead send `fail` with the result `{"total_images": 0, "successful_downloads": 0, "failure_downloads": 0, "image_urls": [], "errors": [<message>], "elapsed_time": <the extraction's elapsed time>}`, where the message is `解析出來的照片資料太多，無法保存，請改用照片較少的文章。` in place of a `complete` request and `照片擷取失敗，請稍後再重新提交。` in place of a `fail` request, and SHALL print `{"event": "result_too_large", "job_id": <job_id>, "image_url_count": <number of image URLs in the replaced request>, "max_request_bytes": 262144}`. A request of exactly 262144 bytes SHALL be sent. Each `complete` or `fail` invocation SHALL be attempted at most twice, each attempt SHALL wait at most 1 second to connect and at most 1 second for Lambda's answer, and the invocation SHALL count as not accepted only when its last attempt fails. When Lambda does not accept a `complete` or `fail` invocation, the worker SHALL store its log as described below and then end the invocation with an error.
+
+When the extraction has not returned by the finishing deadline, the worker SHALL send `fail` with `timed_out: true`, SHALL then stop the browser processes as the requirement "Extraction worker leaves no browser files or processes behind" describes for Lambda, and SHALL then store its collected log; an extraction result or exception that arrives after that SHALL NOT be sent. When that timeout handling has started, the worker SHALL wait up to 10 seconds for it to finish before the cleanup after the browser has closed and before storing its log, so no work of the timeout handling continues after the worker returns into a later invocation of the same execution environment.
+
+Whenever the worker has claimed the job, it SHALL store its collected log, after any timeout handling that it waited for, by invoking the job service synchronously with `{"op": "save_extraction_log", "job_id": <job_id>, "claim_token": <claim token>, "logs": [...]}` in one attempt that waits at most 1 second to connect and at most 3 seconds for the job service's answer, so the log stored last holds the entries of that handling. When storing the log fails for any reason, the worker SHALL print `{"event": "extraction_log_not_saved", "job_id": <job_id>, "error_type": <class name of the error>}` with `helper.log_event`, SHALL NOT retry, and SHALL NOT end the invocation with an error because of it.
+
+#### Scenario: Publish the extraction outcome
+
+- **GIVEN** a stored `processing` job whose deadline is later than the end of the invocation
+- **WHEN** the extraction worker runs for that job
+- **THEN** the job service receives exactly one asynchronous `complete` or `fail` request with the worker's claim token and the listed result, and the stored job ends with the listed status
+
+##### Example: extraction outcomes
+
+| Extraction outcome | Request | Stored status | Result |
+| ------------------ | ------- | ------------- | ------ |
+| 2 image URLs, no errors | `complete` | `completed` | the extraction result listing both URLs |
+| 0 image URLs, errors `["等待圖片元素超時"]` | `fail` | `failed` | the extraction result with that error |
+| 0 image URLs, no errors | `complete` | `completed` | the extraction result with an empty `image_urls` |
+| raises an exception with message `boom` | `fail` | `failed` | `{"error": "boom"}` |
+
+#### Scenario: Run the extraction worker for either kind of worker event
+
+- **GIVEN** a stored `processing` job whose `blog_url` is `https://blog.naver.com/user/1`
+- **WHEN** the photo function receives the listed event
+- **THEN** the extraction worker claims the job, the browser opens `https://blog.naver.com/user/1`, and the job leaves `processing`
+
+##### Example: worker events
+
+| Event | Sent by |
+| --- | --- |
+| `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>}` | the job service's regular job submission |
+| `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>, "blog_url": "https://example.com/"}` | the photo function's submission before this change |
+| `{"_async_worker": true, "job_id": <job_id>}` | an event without a worker type |
+
+#### Scenario: Store the extraction log for every outcome
+
+- **GIVEN** a stored `processing` job
+- **WHEN** the extraction worker finishes with a completed result or with an exception
+- **THEN** the job service receives `save_extraction_log` with the worker's claim token after the `complete` or `fail` request, and `jobs/{job_id}/{job_id}_logs.json` holds `{"job_id": <job_id>, "logs": [...]}` with at least one log entry
+
+#### Scenario: Skip a job that the worker cannot claim
+
+- **GIVEN** the listed stored job, a job log `{"job_id": <job_id>, "logs": ["earlier run"]}` stored by an earlier run, and the invocation has 120 seconds left
+- **WHEN** the extraction worker runs for that job
+- **THEN** no extraction starts, the job service receives only the `claim` request, the job log is unchanged, the stored job is the listed one, the invocation ends without an error, and standard output holds exactly one `extraction_skipped` line for the job with the listed fields
+
+##### Example: jobs the worker skips
+
+| Stored job | `claim` outcome | Stored job afterwards | Logged fields |
+| ---------- | --------------- | --------------------- | ------------- |
+| none | `not_found` | none | `reason: "job_not_processing"` |
+| `completed` with 1 image URL | `not_processing` | unchanged | `reason: "job_not_processing"` |
+| `failed` with the timeout result | `not_processing` | unchanged | `reason: "job_not_processing"` |
+| `processing`, claimed by an earlier run with another claim token | `already_claimed` | unchanged | `reason: "already_claimed"` |
+| `processing`, `expires_at` already reached | `expired` | `failed` with the timeout result, written by the job service | `reason: "job_expired"` |
+| `processing` AI job with `parser: "ai"` | `conflict` | unchanged | `reason: "claim_refused"`, `error_code: "conflict"` |
+| `processing` regular job | the code `bad_request` | unchanged | `reason: "claim_refused"`, `error_code: "bad_request"` |
+
+#### Scenario: Leave the event to Lambda when the job service is busy
+
+- **GIVEN** a stored `processing` job
+- **WHEN** the extraction worker runs for that job and the job service answers the `claim` request in the listed way
+- **THEN** the invocation ends with an error, no extraction starts, no `extraction_skipped` line is printed, and the stored job is unchanged
+
+##### Example: busy job service
+
+| `claim` outcome |
+| --- |
+| Lambda refuses the invocation because the job service has no concurrency left |
+| the code `unavailable` |
+
+#### Scenario: Claim again with the same token when the outcome is unknown
+
+- **GIVEN** a stored `processing` job, and the job service stores the claim of the first `claim` request but the invocation reports a function error
+- **WHEN** the extraction worker runs for that job
+- **THEN** the worker sends a second `claim` request with the same claim token and request id, gets the job back, and extracts the photos exactly once
+
+#### Scenario: Claim again when the code is not recognized
+
+- **GIVEN** a stored `processing` job, and the first `claim` request is answered with `ok: false` and the code `teapot`
+- **WHEN** the extraction worker runs for that job and the second `claim` request returns the job
+- **THEN** the second `claim` request carries the same claim token and request id, no `extraction_skipped` line is printed for the first answer, and the worker extracts the photos exactly once
+
+#### Scenario: Bound the time of each job service call
+
+- **WHEN** the extraction worker invokes the job service with the listed operation
+- **THEN** the invocation makes at most the listed number of attempts, and each attempt waits at most the listed time to connect and for the answer
+
+##### Example: Call limits
+
+| Operation | Attempts | Wait to connect | Wait for the answer |
+| --- | --- | --- | --- |
+| `complete` | 2 | 1 second | 1 second |
+| `fail` | 2 | 1 second | 1 second |
+| `save_extraction_log` | 1 | 1 second | 3 seconds |
+
+#### Scenario: Fail a job whose finishing deadline passed during the claim
+
+- **GIVEN** a stored `processing` job with `expires_at: 1300`, the current time 1281, and the invocation has 120 seconds left
+- **WHEN** the extraction worker runs for that job
+- **THEN** the worker claims the job, starts no extraction, prints one `extraction_skipped` line with `reason: "finishing_deadline_passed"`, sends `fail` with `timed_out: true`, and stores its log
+
+#### Scenario: Mark the job failed before Lambda stops the extraction
+
+- **GIVEN** a stored `processing` job whose `expires_at` is 300 seconds away, an invocation with 120 seconds left, and an extraction that does not return
+- **WHEN** the extraction worker runs for that job
+- **THEN** 100 seconds after the worker starts, the job service receives `fail` with `timed_out: true`, the browser processes are stopped after that request is sent, and only then does the job service receive `save_extraction_log`; when the extraction later returns 2 image URLs no `complete` request is sent
+
+#### Scenario: Finish before the job deadline when it comes first
+
+- **GIVEN** a stored `processing` job whose `expires_at` is 60 seconds away, an invocation with 120 seconds left, and an extraction that does not return
+- **WHEN** the extraction worker runs for that job
+- **THEN** 40 seconds after the worker starts, the job service receives `fail` with `timed_out: true`
+
+#### Scenario: Wait for the timeout handling before returning
+
+- **GIVEN** a stored `processing` job, an invocation with 20.2 seconds left, an extraction that returns 2 image URLs right after the timeout handling sends `fail`, and a timeout handling that is still stopping browser processes when the extraction returns
+- **WHEN** the extraction worker runs for that job
+- **THEN** the worker does not return while the timeout handling is still running; once the handling finishes, the worker returns, no `complete` request is sent, and the log stored last holds the timeout handling's entry for that job
+
+#### Scenario: Replace a request that is too large
+
+- **GIVEN** a stored `processing` job and an extraction whose outcome makes the listed request the listed number of bytes long
+- **WHEN** the extraction worker publishes the outcome
+- **THEN** the job service receives the listed request
+
+##### Example: request size
+
+| Outcome | JSON text of the request | Request the job service receives |
+| --- | --- | --- |
+| completed | 262144 bytes | that `complete` request |
+| completed | 262145 bytes | `fail` with `errors: ["解析出來的照片資料太多，無法保存，請改用照片較少的文章。"]`, and one `result_too_large` line is printed |
+| failed | 262145 bytes | `fail` with `errors: ["照片擷取失敗，請稍後再重新提交。"]`, and one `result_too_large` line is printed |
+
+#### Scenario: Keep the outcome when the log cannot be stored
+
+- **GIVEN** a stored `processing` job and an extraction that returns 2 image URLs
+- **WHEN** the extraction worker runs for that job and Lambda refuses the `save_extraction_log` invocation because the job service has no concurrency left
+- **THEN** the job service has received the `complete` request, standard output holds one `extraction_log_not_saved` line with `error_type: "ServiceThrottledError"`, and the invocation ends without an error
+
+#### Scenario: End with an error when the result cannot be sent
+
+- **GIVEN** a stored `processing` job and an extraction that returns 2 image URLs
+- **WHEN** Lambda does not accept the asynchronous `complete` invocation
+- **THEN** the worker still sends `save_extraction_log`, and then the invocation ends with an error
+
+### Requirement: Python opens only Naver blog URLs
+
+Python SHALL decide whether a `blog_url` can be opened with one function, `blog_url.normalize_blog_url`, shared by the extraction submission and the extraction worker. The function SHALL implement the article URL check and the normalized URL of the `photo-jobs` requirement "Photo jobs accept only single Naver blog article URLs", SHALL return the normalized URL for an accepted value and `None` for any other value, and SHALL NOT raise for any input, including a value that is not a string and a string with a lone surrogate, both of which it SHALL reject.
+
+This requirement SHALL govern the URL that the extraction worker asks the browser to open first: the worker SHALL open the normalized URL that `normalize_blog_url` returns for the `blog_url` of the job it claimed, SHALL NOT use any `blog_url` carried by the worker event, and SHALL NOT rewrite the URL in any other way before opening it. Redirects, refreshes and navigations that the opened page performs afterwards SHALL be outside this requirement.
+
+When the extraction worker of the requirement "Extraction worker publishes the job result" has claimed a job whose finishing deadline has not passed, and the claimed job's `blog_url` fails the check, the worker SHALL NOT start a browser or an extraction; it SHALL print exactly one log line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "extraction_rejected", "job_id": <job_id>, "reason": "blog_url_not_allowed"}`, SHALL send `fail` with `result: {"error": "請貼上單篇 Naver 部落格文章的網址。"}`, and SHALL store its collected log, both as that requirement describes. When the worker does not get the job back from `claim`, or the finishing deadline has passed once the job is claimed, the worker SHALL handle the job as that requirement describes, whatever the `blog_url`.
+
+#### Scenario: Refuse a stored blog URL that is not a single Naver blog article
+
+- **GIVEN** a stored `processing` job whose deadline is later than the end of the invocation and whose `blog_url` is listed
+- **WHEN** the extraction worker runs for an event with that `job_id`
+- **THEN** no browser and no extraction start, the job is `failed` with `result: {"error": "請貼上單篇 Naver 部落格文章的網址。"}`, `jobs/{job_id}/{job_id}_logs.json` is stored, and standard output holds exactly one `extraction_rejected` line with that `job_id` and `reason: "blog_url_not_allowed"`
+
+##### Example: blog URLs the worker refuses
+
+| Stored `blog_url` | Why |
+| --- | --- |
+| `https://example.com/` | not a Naver blog host |
+| `https://blog.naver.com/user` | blog home page, stored by a submission accepted before change `01-share-job-submission-rules` |
+
+#### Scenario: Open the desktop article page for any accepted spelling
+
+- **GIVEN** a stored `processing` job whose deadline is later than the end of the invocation and whose `blog_url` is listed
+- **WHEN** the extraction worker runs for an event with that `job_id`
+- **THEN** the browser is asked to open the listed URL first
+
+##### Example: URLs the browser opens
+
+| Stored `blog_url` | URL the browser opens |
+| --- | --- |
+| `https://blog.naver.com/user/1` | `https://blog.naver.com/user/1` |
+| `https://m.blog.naver.com/user/1` | `https://blog.naver.com/user/1` |
+| `HTTPS://M.BLOG.NAVER.COM/user/1` | `https://blog.naver.com/user/1` |
+| `https://m.blog.naver.com/PostView.naver?blogId=user&logNo=1` | `https://blog.naver.com/user/1` |
+
+#### Scenario: Skip a settled job before checking its blog URL
+
+- **GIVEN** a stored `completed` job whose `blog_url` is `https://example.com/`
+- **WHEN** the extraction worker runs for an event with that `job_id`
+- **THEN** no extraction starts, the job document is unchanged, standard output holds exactly one `extraction_skipped` line with `reason: "job_not_processing"`, and no `extraction_rejected` line is printed
+
+#### Scenario: Check a blog URL without raising
+
+- **WHEN** `normalize_blog_url` receives a listed value
+- **THEN** it returns the listed result and raises no exception
+
+##### Example: check results
+
+| Input | Result |
+| ----- | ------ |
+| `"https://blog.naver.com/user/1"` | `"https://blog.naver.com/user/1"` |
+| `" https://m.blog.naver.com/user/1 "` | `"https://blog.naver.com/user/1"` |
+| `"https://blog.naver.com:/user/1"` (a colon with no port number) | `None` |
+| `"https://blog.naver.com:abc/user/1"` | `None` |
+| `"https://[blog.naver.com/user/1"` | `None` |
+| `"https://blog.naver.com/user/1?q=\ud800"` (a lone surrogate) | `None` |
+| `None` | `None` |
+| `["https://blog.naver.com/user/1"]` | `None` |
+| `b"https://blog.naver.com/user/1"` | `None` |
+
+### Requirement: Python accepts regular extraction jobs asynchronously
+
+The rules in this requirement SHALL apply only to a request whose body passes the request body check of the `backend-api-routes` requirement "The photo function rejects malformed request bodies"; a request whose body fails that check SHALL receive that requirement's HTTP 400 instead, including a request whose `action` would otherwise be unknown. The `/api/photos` endpoint SHALL treat a request without `action`, or with `action: "download"`, as an extraction submission. A submission whose `blog_url` is absent, `null`, or the empty string `""` SHALL return HTTP 400 with `{"error": "缺少 blog_url 參數"}` and SHALL NOT write to S3 or invoke a worker. Any other `blog_url` SHALL pass `blog_url.normalize_blog_url`, the Python check of the `photo-jobs` requirement "Photo jobs accept only single Naver blog article URLs"; a submission whose `blog_url` fails that check, including a value that is not a string, a string that holds only whitespace, and a Naver blog URL that does not point to a single article, SHALL return HTTP 400 with `{"error": "請貼上單篇 Naver 部落格文章的網址。"}`, SHALL NOT echo any part of the submitted value, and SHALL NOT write to S3 or invoke a worker. When `blog_url` passes the check, Python SHALL store a new job at `jobs/{job_id}/{job_id}_results.json` with `job_id`, `status: "processing"`, the normalized URL that the check returns as `blog_url`, `result: null`, `created_at` in UTC Unix seconds, and `expires_at` equal to `created_at` plus 300, and SHALL store it before invoking the worker. Python SHALL then invoke its own function at the invoked function ARN with `InvocationType: "Event"` and the payload `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>, "blog_url": <the stored blog_url>}`, and SHALL return HTTP 202 with `job_id` and `status: "processing"`. A request with an `action` outside `download`, `status`, `package`, and `package_status` SHALL return HTTP 400 with `{"error": "未知的 action: <action>"}`. Whenever a request whose body passes that check holds an `action` field, the photo function SHALL, before applying the rules of any action, print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "legacy_action_request", "action": <action>}`, where `<action>` is the request's `action` when it is one of `download`, `status`, `package`, and `package_status`, and `unknown` otherwise; a request without `action`, and a request whose body fails that check, SHALL NOT print this line.
+
+#### Scenario: Submit a blog URL
+
+- **GIVEN** an empty photo bucket
+- **WHEN** a client posts `{"blog_url": "https://blog.naver.com/user/1"}` to `/api/photos`
+- **THEN** the response is HTTP 202 with a new `job_id` and `status: "processing"`, the job document at `jobs/{job_id}/{job_id}_results.json` has `status: "processing"`, `result: null`, and `expires_at` equal to its `created_at` plus 300, the document is written before the invocation, and the function is invoked once with `InvocationType: "Event"` and the `photos` worker payload for that job
+
+#### Scenario: Reject a submission without a blog URL
+
+- **GIVEN** an empty photo bucket
+- **WHEN** a client posts `{"action": "download"}` to `/api/photos`
+- **THEN** the response is HTTP 400 with `{"error": "缺少 blog_url 參數"}`, nothing is written to S3, and no worker is invoked
+
+#### Scenario: Reject a submission whose blog URL is not a single Naver blog article
+
+- **GIVEN** an empty photo bucket
+- **WHEN** a client posts `{"action": "download", "blog_url": <value>}` to `/api/photos` with a listed value
+- **THEN** the response is HTTP 400 with `{"error": "請貼上單篇 Naver 部落格文章的網址。"}`, nothing is written to S3, and no worker is invoked
+
+##### Example: rejected blog URL values
+
+| `blog_url` value | Why it fails the check |
+| ---------------- | ---------------------- |
+| `"https://example.com/"` | host is not a Naver blog host |
+| `"http://blog.naver.com/user/1"` | scheme is not `https` |
+| `"https://blog.naver.com.evil.example/user/1"` | host only starts with a Naver blog host |
+| `"https://evil.example/?u=https://blog.naver.com/user/1"` | the Naver blog URL is only in the query |
+| `"https://user@blog.naver.com/user/1"` | user information |
+| `"https://evil.example\\@blog.naver.com/user/1"` (the JSON escape for one backslash) | user information and a backslash; Chromium reads the backslash as a path separator and would open `evil.example` |
+| `"https://blog.naver.com:443/user/1"` | port number |
+| `"https://blog.naver.com:/user/1"` | empty port |
+| `"https://blog.naver.com./user/1"` | host ends with a dot |
+| `"https://bl\tog.naver.com/user/1"` (a tab inside the host) | control character |
+| `"https:blog.naver.com/user/1"` | no network location |
+| `"https://blog.naver.com/user"` | blog home page, not an article |
+| `"https://blog.naver.com/user/1?q="` followed by 2017 `a` characters | 2049 UTF-8 bytes, longer than 2048 |
+| `"   "` | only whitespace |
+| `123` | not a string |
+
+#### Scenario: Accept the spellings of a Naver blog article
+
+- **GIVEN** an empty photo bucket
+- **WHEN** a client posts `{"action": "download", "blog_url": <value>}` to `/api/photos` with a listed value
+- **THEN** the response is HTTP 202, and both the stored job's `blog_url` and the worker payload's `blog_url` equal the listed stored value
+
+##### Example: accepted blog URL values
+
+| `blog_url` value | Stored `blog_url` |
+| ---------------- | ----------------- |
+| `"https://m.blog.naver.com/user/1"` | `https://blog.naver.com/user/1` |
+| `"HTTPS://BLOG.NAVER.COM/user/1"` | `https://blog.naver.com/user/1` |
+| `"  https://blog.naver.com/user/1\n"` | `https://blog.naver.com/user/1` |
+| `"https://blog.naver.com/PostView.naver?blogId=user&logNo=1"` | `https://blog.naver.com/user/1` |
+| `"https://blog.naver.com/user/1?q="` followed by 2016 `a` characters | `https://blog.naver.com/user/1` (the input is 2048 UTF-8 bytes) |
+
+#### Scenario: Reject an unknown action
+
+- **GIVEN** any stored jobs
+- **WHEN** a client posts `{"action": "zip"}` to `/api/photos`
+- **THEN** the response is HTTP 400 with `{"error": "未知的 action: zip"}`
+
+#### Scenario: Log a request that carries an action
+
+- **GIVEN** any stored jobs
+- **WHEN** a client posts the listed body to `/api/photos`
+- **THEN** standard output holds the listed `legacy_action_request` lines, and the response is the one that the rules for that body give
+
+##### Example: Logged actions
+
+| Body | `legacy_action_request` lines |
+| --- | --- |
+| `{"action": "download", "blog_url": "https://blog.naver.com/user/1"}` | one, with `action: "download"` |
+| `{"action": "status", "job_id": "j1"}` | one, with `action: "status"` |
+| `{"action": "package_status", "package_id": "p1"}` | one, with `action: "package_status"` |
+| `{"action": "zip"}` | one, with `action: "unknown"` |
+| `{"action": 7}` | one, with `action: "unknown"` |
+| `{"blog_url": "https://blog.naver.com/user/1"}` | none |
+| the text `not json` | none |
