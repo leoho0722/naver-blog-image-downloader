@@ -65,6 +65,7 @@ class JobServiceOperation(StrEnum):
         CLAIM: worker 認領任務
         COMPLETE: 寫回已完成的結果
         FAIL: 寫回失敗，或回報解析到期（逾時）
+        SAVE_EXTRACTION_LOG: 替認領任務的擷取 worker 保存擷取 log（只看認領代號，不看任務狀態與期限）
     """
 
     GET = "get"
@@ -75,6 +76,7 @@ class JobServiceOperation(StrEnum):
     CLAIM = "claim"
     COMPLETE = "complete"
     FAIL = "fail"
+    SAVE_EXTRACTION_LOG = "save_extraction_log"
 
 
 class JobServiceErrorCode(StrEnum):
@@ -149,6 +151,33 @@ class PackagerErrorCode(StrEnum):
     MALFORMED = "malformed"
     UNAVAILABLE = "unavailable"
     BAD_REQUEST = "bad_request"
+
+
+class CallFailureKind(StrEnum):
+    """呼叫另一支 Lambda 函式本身失敗的分類：每一種都代表「沒有拿到被呼叫函式可以採信的回答」
+
+    workers.ServiceCallFailure 以它說明失敗的原因，呼叫端依它決定要不要重試、紀錄裡的 outcome 寫什麼。
+    名稱與值和 Go 的 CallFailureKind（apps/backend-go/job_service_client.go）一致；
+    Go 另外有 canceled、unknown_error_code、request_not_built、request_too_large 四種，
+    Python 這邊用到時再加，現在不先列出。
+
+    Attributes:
+        THROTTLED: Lambda 因並行名額不足拒絕這次呼叫（TooManyRequestsException，HTTP 429），被呼叫的函式沒有執行
+        FUNCTION_ERROR: 同步呼叫的回應帶 FunctionError（被呼叫的函式執行失敗）
+        NOT_JSON_OBJECT: 同步呼叫的回應內容不是 JSON 物件（空白、陣列、字串、null 或不是合法的 JSON）
+        TIMEOUT: 連線或讀取逾時，被呼叫的函式可能已經執行，也可能沒有
+        CONNECTION_ERROR: 連不上 Lambda 服務，或連線中途被中斷，被呼叫的函式可能已經執行，也可能沒有
+        INVOKE_ERROR: Lambda 服務回了其他錯誤（例如沒有呼叫權限、函式不存在、請求過大），會帶錯誤代碼與 HTTP 狀態碼
+        MALFORMED_RESPONSE: 回應的形狀不是約定的樣子；目前只有非同步呼叫的狀態碼不是 202 這一種
+    """
+
+    THROTTLED = "throttled"
+    FUNCTION_ERROR = "function_error"
+    NOT_JSON_OBJECT = "not_json_object"
+    TIMEOUT = "timeout"
+    CONNECTION_ERROR = "connection_error"
+    INVOKE_ERROR = "invoke_error"
+    MALFORMED_RESPONSE = "malformed_response"
 
 
 @dataclass

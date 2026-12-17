@@ -9,7 +9,7 @@
 ## 檔案
 
 - `cases.json`：六個任務案例（任務文件本身），兩邊的測試都讀這一份。
-- `operations.json`：任務服務寫入操作（建立提交、記錄派送、認領、寫回結果）的請求與回應範例，每個範例都附上呼叫前後保存的任務文件。Python 與 Go 的範例測試都讀它：Python 以任務服務的實際行為執行每個範例，Go 以它檢查任務服務客戶端組出的請求與對回應的解讀。
+- `operations.json`：任務服務寫入操作（建立提交、記錄派送、認領、寫回結果、保存擷取 log）的請求與回應範例，每個範例都附上呼叫前後保存的任務文件。Python 與 Go 的範例測試都讀它：Python 以任務服務的實際行為執行每個範例，Go 以它檢查任務服務客戶端組出的請求與對回應的解讀；Go 客戶端不會送出的範例（一般任務與保存擷取 log 的範例）由 Go 的測試列名略過，見下面「讀取它的測試」。
 - `blog_urls.json`：文章網址案例，每個案例是一個提交的網址，加上它該得到的判斷結果。Python 後端、Go 後端與 Web 的測試都讀這一份，逐筆比對。
 
 ## cases.json 的格式
@@ -47,7 +47,7 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 檔案是一個物件，只有一個欄位 `examples`，它的值是陣列，每個元素是一個範例。每個範例有七個欄位，依序是：
 
 - `name`：範例名稱，不能空白，也不能重複。
-- `op`：操作名稱，只會是 `create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail` 其中之一。
+- `op`：操作名稱，只會是 `create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail`、`save_extraction_log` 其中之一。
 - `now`：呼叫時的現在時間，是 Unix 秒（UTC），例如 `1900000000`。
 - `stored`：呼叫前保存在 S3 的任務文件；是 `null` 代表呼叫前還沒有這個任務。
 - `request`：送進任務服務的請求。
@@ -55,6 +55,11 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 - `stored_after`：呼叫後保存在 S3 的任務文件；是 `null` 代表呼叫後仍然沒有這個任務。沒有寫入時，它等於 `stored`。
 
 任務文件裡的時間欄位（`created_at`、`expires_at`、`updated_at` 等）也是 Unix 秒，和 `cases.json` 相同。
+
+兩類範例有特別的寫法：
+
+- **一般任務的範例**：`create_regular_new`、`create_regular_replay_expired`、`create_conflict_regular_on_ai`、`claim_regular`、`claim_legacy_without_parser`，請求的 `parser` 是 `regular`（`create_conflict_regular_on_ai` 是用 `regular` 重送 AI 任務，所以回 `conflict`）。`claim_legacy_without_parser` 的 `stored` 沒有 `parser` 欄位，代表照片函式的舊 `create` 寫的一般任務：任務服務把它當成 `regular`，所以可以用 `regular` 認領，認領之後保存的任務仍然沒有 `parser` 欄位。
+- **保存擷取 log 的範例**：`save_extraction_log_saved`、`save_extraction_log_claim_mismatch`、`save_extraction_log_not_found`、`save_extraction_log_bad_request`。`save_extraction_log` 不改任務文件，所以 `stored_after` 等於 `stored`；它寫的擷取 log 物件（`jobs/{job_id}/{job_id}_logs.json`）不在上面七個欄位裡，內容由 `apps/backend/tests/test_job_service_writes.py` 的 `SaveExtractionLogTest` 檢查。
 
 `unavailable` 沒有放進範例：它要讓同一個任務連續被別人搶先寫入、重試次數用完才會出現。範例檔只記錄一次呼叫的結果，所以這個情況由 `apps/backend/tests/test_job_service_writes.py` 涵蓋。
 
@@ -88,16 +93,37 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 ## 讀取它的測試
 
 - **Python**：`apps/backend/tests/flow_wiring.py` 的 `load_shared_job_cases()` 會讀 `cases.json`，回傳「案例名稱 → 任務文件」，供 `test_ai_job_state.py` 等 AI 任務狀態測試使用。檔案位置由 `flow_wiring.py` 的 `SHARED_JOB_CASES_PATH` 指向這裡。
-- **Python**（寫入操作範例）：`apps/backend/tests/test_job_operation_contracts.py` 逐一以任務服務入口執行 `operations.json` 的範例，比對回應與保存的任務；並檢查每個寫入操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail`），以及 `conflict`、`not_processing`、`already_claimed`、`claim_mismatch`、`expired`、`not_found`、`malformed`、`bad_request` 這八個錯誤代號，都至少有一個範例；`unavailable` 除外（理由見上面「operations.json 的格式」）。檔案位置由 `flow_wiring.py` 的 `SHARED_JOB_OPERATIONS_PATH` 指向這裡。
+- **Python**（寫入操作範例）：`apps/backend/tests/test_job_operation_contracts.py` 逐一以任務服務入口執行 `operations.json` 的範例，比對回應與保存的任務；並檢查每個寫入操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail`、`save_extraction_log`），以及 `conflict`、`not_processing`、`already_claimed`、`claim_mismatch`、`expired`、`not_found`、`malformed`、`bad_request` 這八個錯誤代號，都至少有一個範例，`create` 與 `claim` 也都至少有一個 `parser` 是 `regular` 的範例；`unavailable` 除外（理由見上面「operations.json 的格式」）。檔案位置由 `flow_wiring.py` 的 `SHARED_JOB_OPERATIONS_PATH` 指向這裡。
 - **Go**：`apps/backend-go/helpers_test.go` 的 `loadAIPhotoJobFixtures` 會讀 `cases.json`，並要求五個案例名稱都存在，少一個就讓測試失敗。認領、背景 worker 與觀測紀錄的測試也透過它取得案例。
 - **Python**（文章網址案例）：`apps/backend/tests/test_blog_url.py` 讀 `blog_urls.json`，逐筆以 `subTest` 比對 `blog_url.normalize_blog_url(input)` 與 `normalized`（`normalized` 是 `null` 時要回 `None`）。
 - **Go**（文章網址案例）：`apps/backend-go/http_test.go` 讀 `blog_urls.json`（讀檔的輔助函式在 `helpers_test.go`），逐筆比對 `NormalizeBlogURL`，`normalized` 是 `null` 時要回錯誤；拒絕的案例另外抽幾筆經 `Submitter.Handle` 確認回 400。
 - **Web**（文章網址案例）：`apps/web/src/__tests__/lib/services/url-validator.test.ts` 讀 `blog_urls.json`，逐筆確認 `isValid(input)` 等於 `normalized !== null`；Web 的 `isValid` 只回答接受或拒絕，不產生正規網址。
-- **Go**（寫入操作範例）：`apps/backend-go/job_service_client_test.go` 的 `TestJobServiceClientMatchesSharedExamples` 逐一比對 `operations.json` 的每個範例（Go 從 1.0.7 起經任務服務客戶端存取任務，客戶端的六個操作都以它檢查）：
+- **Go**（寫入操作範例）：`apps/backend-go/job_service_client_test.go` 的 `TestJobServiceClientMatchesSharedExamples` 逐一比對 `operations.json` 的範例，只有 `examplesNotSentByGoClient` 列名的九個範例不比對（Go 從 1.0.7 起經任務服務客戶端存取任務，客戶端的六個操作都以它檢查）：
   - **請求**：客戶端以範例 `request` 裡的輸入（任務 ID、文章網址、認領代號等）呼叫對應的方法，送出的請求內容必須和範例的 `request` 完全相同；同步操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`）用 `RequestResponse` 並停用 SDK 重試，非同步操作（`complete`、`fail`）用 `Event` 並沿用 SDK 的預設重試。
   - **回應**：把範例的 `response` 交給客戶端解讀，結果必須和測試裡「以範例名稱為鍵」的預期結果相同（成功時的 `next` 與任務狀態，或規則錯誤的代號，`conflict` 的 `field`，`not_processing` 的 `status`）。`complete` 與 `fail` 是非同步呼叫，客戶端看不到回應，所以測試直接把範例的 `response` 交給解讀函式確認。
-  - **新增範例時 Go 一定要跟著決定**：範例沒有預期結果時測試失敗並列出範例名稱；預期結果對應不到任何範例（範例被改名或刪除）也會失敗；六個操作都至少要有一個範例。
+  - **新增範例時 Go 一定要跟著決定**：範例沒有預期結果、也不在 `examplesNotSentByGoClient` 時測試失敗並列出範例名稱；預期結果對應不到任何範例（範例被改名或刪除）也會失敗；六個操作都至少要有一個會檢查的範例。
   - **客戶端不會送出的範例**：`complete_bad_request` 這類範例的請求格式不對（`result` 是陣列），是用來確認任務服務對壞請求回 `bad_request`。Go 的客戶端只接受正確型別的結果，根本組不出這種請求，所以這種範例不呼叫客戶端，改以「無法組出請求」確認（測試會確認 `complete` 的 `result` 真的轉不成 `JobResult`，或 `fail` 的內容真的組不出來，所以標記不會過期；仍會把它的 `response` 交給解讀函式，確認解讀成 `bad_request`）。只有 `complete` 與 `fail` 的範例可以這樣標記。
+  - **列名略過的範例（`examplesNotSentByGoClient`）**：Go 不會送出一般任務的請求（`parser` 是 `regular`，或認領沒有 `parser` 欄位的舊任務），也沒有 `save_extraction_log` 這個操作，所以這九個範例對 Go 沒有意義，不需要預期結果，測試直接略過：`create_regular_new`、`create_regular_replay_expired`、`create_conflict_regular_on_ai`、`claim_regular`、`claim_legacy_without_parser`、`save_extraction_log_saved`、`save_extraction_log_claim_mismatch`、`save_extraction_log_not_found`、`save_extraction_log_bad_request`。
+    - **用列名、不用自動判斷**：清單明確寫出範例名稱，不依 `parser` 或 `op` 自動略過，所以之後新增的範例仍然會逼 Go 的測試做一次決定（補預期結果，或確定它不會送出再加進清單），不會被悄悄漏掉。
+    - **清單不會過期**：清單裡的名稱不是檔案裡的範例（範例被改名或刪除了）時，測試失敗並列出名稱；同一個範例不能同時有預期結果又在清單裡。
+
+## 內部 API 的相容規則
+
+任務服務的內部 API（`jobs/api.py`，請求與回應的形狀由這個資料夾的範例固定）有兩種呼叫者：Python 的 `jobs.client` 與 Go 的任務服務客戶端。改動內部 API 的形狀之前，先分清楚誰會受影響：
+
+- **約束的對象**：跨發版線的呼叫者，目前只有 Go。Go 與任務服務各自部署（Go 由 Backend Go CD，任務服務由 Backend CD），部署當下兩邊的版本可能不同。Python 的 `jobs.client` 和任務服務用同一個映像、一起部署，不受這組規則限制。
+- **對 Go 是破壞性變更**（要先讓 Go 認得，再讓任務服務送出）：
+  - **新的錯誤代號**：Go 把它當成 `unknown_error_code`（呼叫失敗，不是規則錯誤）。
+  - **新的 `next` 值，或 `conflict` 的 `field` 出現新的值**：Go 把它當成 `malformed_response`。
+  - **任務文件的 `status` 出現新的值**；以及 `job_id`、`status`、`blog_url`、`created_at`、`parser`、`expires_at` 缺少、是 `null` 或改了型別：Go 把它當成 `malformed_response`。
+  - **既有操作新增必填的請求欄位**：Go 不會送，任務服務就會回 `bad_request`。
+- **不是破壞性變更**：
+  - 回應多出 Go 不讀的欄位（Go 忽略）。
+  - 新增操作（Go 不送它）。
+  - 任務服務接受更多請求欄位值，例如 `create` 與 `claim` 的 `parser: "regular"`（Go 仍然只送 `ai`）。
+- **要改既有操作的回應形狀時**：比照 `get` 開新操作，不直接改既有操作的回應。
+- **加入新的錯誤代號之前**：先決定 Go 要不要依 `retryable` 分流。現在 Go 不看 `retryable`：提交入口對 `conflict` 以外的規則錯誤一律回 503，worker 的 `claim` 只認 `already_claimed`、`not_processing`、`not_found`、`expired` 四個代號，其他讓 Lambda 重送。
+- **目前的狀態**：`02-accept-regular-jobs-in-job-service` 新增 `parser: "regular"` 與 `save_extraction_log`，沒有新增錯誤代號，對 Go 完全相容。
 
 ## 變動時會發生什麼
 
@@ -120,4 +146,4 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
   - **`input` 不能重複**，也不能放不是字串的輸入或落單代理字元（理由見上面「blog_urls.json 的格式」）。
   - **用腳本產生檔案**，不要手打 JSON：控制字元與看起來像空白的字元（例如 U+0000、U+001F、U+00A0、U+3000）要保持 `\uXXXX` 的跳脫寫法，直接貼進編輯器容易被轉成看不見的實際字元。寫完用 `grep` 確認跳脫寫法還在。
   - 要補的是新發現的不一致時，先把案例加進這份檔案，再修實作，才不會再漏。
-- 改 `operations.json` 時，Python 的範例測試與 Go 的範例測試（`apps/backend-go/job_service_client_test.go`）都要通過；任務服務的規則改了，範例要一起改。新增範例時，Go 的 `sharedJobExampleExpectations` 要補上這個範例的預期結果（客戶端要怎麼解讀它），否則 Go 的測試會失敗並列出範例名稱。
+- 改 `operations.json` 時，Python 的範例測試與 Go 的範例測試（`apps/backend-go/job_service_client_test.go`）都要通過；任務服務的規則改了，範例要一起改。新增範例時，Go 要二選一：在 `sharedJobExampleExpectations` 補上這個範例的預期結果（客戶端要怎麼解讀它），或確定 Go 客戶端不會送出它時，把名稱加進 `examplesNotSentByGoClient`；兩個都沒做，Go 的測試會失敗並列出範例名稱。

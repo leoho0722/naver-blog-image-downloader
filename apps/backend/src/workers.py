@@ -6,16 +6,22 @@
   其他類型一律忽略並印出 worker_event_ignored 紀錄
 - 自呼叫：invoke_async 讓 Lambda 以非同步方式呼叫自己，把 worker 排進背景執行
 - 同步呼叫：invoke_sync 以同步方式呼叫另一支 Lambda 函式，等它回傳 JSON 物件
+- 指名的非同步呼叫：invoke_async_by_name 以非同步方式呼叫指定名稱的 Lambda 函式，只確認事件已排進佇列
+- 呼叫失敗：invoke_sync 與 invoke_async_by_name 呼叫失敗時，一律拋出 ServiceCallFailure（或它的子類別），
+  以 kind 說明失敗的原因，呼叫端不必靠例外訊息的文字判斷
 """
 
 import json
+import re
 from collections.abc import Callable, Set
 from typing import Any
 
 import boto3
+import botocore.exceptions
 from botocore.config import Config
 
 import helper
+from data_models import CallFailureKind
 
 # 註冊表：worker 類型（例如 "photos"）對應到處理它的函式，由 @worker 寫入、由 dispatch 讀取；
 # 處理函式接收兩個參數：事件 dict 與 Lambda context
@@ -35,20 +41,140 @@ _SYNC_READ_TIMEOUT_SECONDS = 25
 # 被呼叫函式執行失敗時，放進例外訊息的回應內容最多保留幾個字，避免整段錯誤堆疊灌爆日誌
 _MAX_ERROR_DETAIL_CHARS = 500
 
+# 非同步呼叫成功時，Lambda 回的 HTTP 狀態碼：202 代表事件已排進佇列；其他狀態碼都不是約定的回應
+_ASYNC_ACCEPTED_STATUS_CODE = 202
 
-class ServiceThrottledError(Exception):
-    """被呼叫的函式被 Lambda 節流（沒有可用的並行名額），這次呼叫沒有執行
+# 確定被拒絕的 HTTP 狀態碼（比照 Go 的 isDefiniteRejectionStatus）：
+# 400（請求無效）、403（權限不足）、404（函式不存在）、413（請求過大）；這四種重試也不會改變結果。
+# 429（節流）、409（函式更新中）與 5xx 都可能因稍後重試而改變，不算確定拒絕
+_DEFINITE_REJECTION_HTTP_STATUSES = frozenset({400, 403, 404, 413})
 
-    與 ServiceInvocationError 各自獨立、互不繼承：呼叫端可以只攔節流（例如轉成 HTTP 503），
-    不會不小心連「函式執行出錯」也一起吞掉。
+# 讀取逾時與連線逾時的 botocore 例外類別：呼叫失敗分類成 timeout。連線逾時是連線錯誤的子類別，所以逾時要先判斷
+_TIMEOUT_ERROR_TYPES = (botocore.exceptions.ReadTimeoutError, botocore.exceptions.ConnectTimeoutError)
+
+# 連不上 Lambda 服務或連線中途被中斷的 botocore 例外類別：呼叫失敗分類成 connection_error。
+# 依序是：連線失敗（含無法解析的端點、SSL 錯誤、Proxy 錯誤）、連線在收到回應前被關閉、讀取回應內容的途中連線中斷
+_CONNECTION_ERROR_TYPES = (
+    botocore.exceptions.ConnectionError,
+    botocore.exceptions.ConnectionClosedError,
+    botocore.exceptions.ResponseStreamingError,
+)
+
+# 放進失敗資訊的 AWS 錯誤代碼長度上限（比照 Go 的 maxErrorCodeLength），超過就不記錄，避免把非預期的長文字寫進日誌
+_MAX_ERROR_CODE_CHARS = 64
+
+# 看起來像 AWS 錯誤代碼的寫法（比照 Go 的 safeErrorCode）：只有英數字、底線、句點與連字號，長度在上限內；
+# 不符合就不放進失敗資訊，避免把帶有 ARN 等內容的說明文字寫進日誌
+_SAFE_ERROR_CODE_PATTERN = re.compile(rf"[A-Za-z0-9_.\-]{{1,{_MAX_ERROR_CODE_CHARS}}}")
+
+
+class ServiceCallFailure(Exception):
+    """呼叫另一支 Lambda 函式失敗：沒有拿到被呼叫函式可以採信的回答
+
+    invoke_sync 與 invoke_async_by_name 呼叫失敗時只拋出這一種例外（或它的子類別），呼叫端只看欄位判斷，
+    不看例外訊息的文字。例外的訊息只有函式名稱與失敗原因的白話說明，不含 AWS 回傳的錯誤說明
+    （那段文字可能帶有角色 ARN 或帳號 ID）。
+
+    保留底層例外：從 botocore 的例外包裝而來時，以 raise ... from error 保留它，
+    取得方式是 error.__cause__（沒有底層例外時是 None）；只想要它的類別名稱（例如寫進紀錄的 error_type）
+    直接讀 error_type。
+
+    Attributes:
+        kind (CallFailureKind): 失敗的分類，用來決定要不要重試與紀錄裡的 outcome
+        error_code (str | None): Lambda 服務回的 AWS 錯誤代碼（例如 AccessDeniedException），
+            只有失敗來自 AWS 的錯誤、而且代碼通過字元與長度檢查時才有，其他情況是 None
+        error_http_status (int | None): Lambda 服務回的 HTTP 狀態碼，只有失敗帶有狀態碼時才有，其他情況是 None
     """
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: CallFailureKind,
+        error_code: str | None = None,
+        error_http_status: int | None = None,
+    ) -> None:
+        """建立呼叫失敗的例外
 
-class ServiceInvocationError(Exception):
+        Args:
+            message (str): 白話的失敗說明，帶函式名稱與失敗原因；不要放 AWS 回傳的錯誤說明
+            kind (CallFailureKind): 失敗的分類，只能用關鍵字傳入
+            error_code (str | None): AWS 錯誤代碼，沒有時是 None
+            error_http_status (int | None): HTTP 狀態碼，沒有時是 None
+        """
+        super().__init__(message)
+        self.kind = kind
+        self.error_code = error_code
+        self.error_http_status = error_http_status
+
+    @property
+    def is_definite_rejection(self) -> bool:
+        """Lambda 是不是明確拒絕了這次呼叫（重試也不會成功）
+
+        分類只依 kind 與 HTTP 狀態碼，不看例外訊息：kind 是 invoke_error，而且 HTTP 狀態碼是 400、403、404 或 413 才為真。
+        節流（429）、函式更新中（409）、伺服器錯誤（5xx）、逾時、連線錯誤、狀態碼不明的錯誤與其他任何情況都是假，
+        也就是「結果不明」，呼叫端不能因此把事情當成沒有發生。
+
+        Returns:
+            確定拒絕時為 True，其餘為 False
+        """
+        if self.kind != CallFailureKind.INVOKE_ERROR:
+            return False
+        return self.error_http_status in _DEFINITE_REJECTION_HTTP_STATUSES
+
+    @property
+    def error_type(self) -> str:
+        """失敗的來源類型名稱，給紀錄的 error_type 欄位用
+
+        有底層例外（__cause__）時是它的類別名稱（例如 ReadTimeoutError、ClientError），
+        沒有底層例外時是這個例外自己的類別名稱（例如 ServiceCallFailure、ServiceInvocationError），
+        比照 Go 記底層錯誤的型別。只回類別名稱，不含例外訊息。
+
+        Returns:
+            類別名稱
+        """
+        cause = self.__cause__
+        return type(cause).__name__ if cause is not None else type(self).__name__
+
+
+class ServiceThrottledError(ServiceCallFailure):
+    """被呼叫的函式被 Lambda 節流（沒有可用的並行名額），這次呼叫沒有執行；kind 固定是 throttled
+
+    與 ServiceInvocationError 各自獨立、互不繼承（兩者只共用基底的 ServiceCallFailure）：
+    呼叫端可以只攔節流（例如轉成 HTTP 503），不會不小心連「函式執行出錯」也一起吞掉。
+    """
+
+    def __init__(self, message: str, *, error_code: str | None = None, error_http_status: int | None = None) -> None:
+        """建立節流的例外
+
+        Args:
+            message (str): 白話的失敗說明
+            error_code (str | None): AWS 錯誤代碼，沒有時是 None
+            error_http_status (int | None): HTTP 狀態碼，沒有時是 None
+        """
+        super().__init__(
+            message,
+            kind=CallFailureKind.THROTTLED,
+            error_code=error_code,
+            error_http_status=error_http_status,
+        )
+
+
+class ServiceInvocationError(ServiceCallFailure):
     """同步呼叫的函式執行失敗，或回傳的內容不是預期的 JSON 物件
 
-    與 ServiceThrottledError 各自獨立、互不繼承。
+    kind 預設是 function_error；回傳的內容不是 JSON 物件時是 not_json_object。
+    與 ServiceThrottledError 各自獨立、互不繼承（兩者只共用基底的 ServiceCallFailure）。
     """
+
+    def __init__(self, message: str, *, kind: CallFailureKind = CallFailureKind.FUNCTION_ERROR) -> None:
+        """建立函式執行失敗或回應內容不對的例外
+
+        Args:
+            message (str): 白話的失敗說明
+            kind (CallFailureKind): 失敗的分類，只能用關鍵字傳入；預設是 function_error
+        """
+        super().__init__(message, kind=kind)
 
 
 def worker(worker_type: str) -> Callable[[Callable[[dict, Any], None]], Callable[[dict, Any], None]]:
@@ -176,6 +302,120 @@ def invoke_async(context, worker_type: str, payload: dict) -> None:
     )
 
 
+def _safe_error_code(raw_code: object) -> str | None:
+    """只放行看起來像 AWS 錯誤代碼的字串，其他一律回傳 None
+
+    Args:
+        raw_code (object): botocore 錯誤回應裡的 Error.Code，型別不一定是字串
+
+    Returns:
+        通過字元與長度檢查的錯誤代碼；不是字串、空字串、含其他字元或太長時是 None
+    """
+    if isinstance(raw_code, str) and _SAFE_ERROR_CODE_PATTERN.fullmatch(raw_code):
+        return raw_code
+    return None
+
+
+def _safe_http_status(raw_status: object) -> int | None:
+    """只放行整數的 HTTP 狀態碼（布林值不算），其他一律回傳 None
+
+    Args:
+        raw_status (object): botocore 錯誤回應裡的 ResponseMetadata.HTTPStatusCode，型別不一定是整數
+
+    Returns:
+        整數的狀態碼；不是整數時是 None
+    """
+    if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+        return raw_status
+    return None
+
+
+def _aws_error_details(error: Exception) -> tuple[str | None, int | None]:
+    """從 botocore 的 ClientError 取出 AWS 錯誤代碼與 HTTP 狀態碼，其他例外沒有這兩項
+
+    只讀錯誤回應裡的欄位，不看例外訊息；欄位不一定齊全、型別也不一定對，都要檢查，通不過的一律當作沒有。
+
+    Args:
+        error (Exception): botocore 拋出的例外；只有 ClientError 帶有錯誤回應，其他例外一律沒有
+
+    Returns:
+        (錯誤代碼, HTTP 狀態碼)，沒有或通不過檢查的項目是 None
+    """
+    if not isinstance(error, botocore.exceptions.ClientError):
+        return None, None
+    # ClientError.response 是 botocore 組好的錯誤回應，形狀是 {"Error": {...}, "ResponseMetadata": {...}}
+    response = error.response if isinstance(error.response, dict) else {}
+    error_code = None
+    error_http_status = None
+    error_detail = response.get("Error")
+    if isinstance(error_detail, dict):
+        error_code = _safe_error_code(error_detail.get("Code"))
+    response_metadata = response.get("ResponseMetadata")
+    if isinstance(response_metadata, dict):
+        error_http_status = _safe_http_status(response_metadata.get("HTTPStatusCode"))
+    return error_code, error_http_status
+
+
+def _throttled_failure(function_name: str, error: Exception) -> ServiceThrottledError:
+    """把 Lambda 的節流錯誤（TooManyRequestsException）轉成 ServiceThrottledError
+
+    Args:
+        function_name (str): 被呼叫的函式名稱，只放進失敗的說明
+        error (Exception): client.exceptions.TooManyRequestsException 的例外；真的 botocore 例外會帶錯誤代碼與狀態碼
+
+    Returns:
+        節流的失敗；呼叫端要以 raise ... from error 拋出，底層例外才會留在 __cause__
+    """
+    error_code, error_http_status = _aws_error_details(error)
+    return ServiceThrottledError(
+        f"函式「{function_name}」被節流，暫時無法呼叫",
+        error_code=error_code,
+        error_http_status=error_http_status,
+    )
+
+
+def _failure_from_aws_error(function_name: str, error: Exception) -> ServiceCallFailure:
+    """把 botocore 拋出的呼叫錯誤依例外類別分類成 ServiceCallFailure
+
+    只看例外的類別與錯誤回應裡的欄位（錯誤代碼、HTTP 狀態碼），不看例外訊息的文字。
+    分類順序（連線逾時是連線錯誤的子類別，所以逾時要先判斷）：
+    - 讀取逾時、連線逾時：timeout
+    - 連不上 Lambda 服務、連線在收到回應前被關閉、讀取回應內容的途中連線中斷：connection_error
+    - 其他 AWS 錯誤（例如 ClientError 與 botocore 的其他錯誤）：invoke_error，ClientError 帶錯誤代碼與 HTTP 狀態碼
+
+    Args:
+        function_name (str): 被呼叫的函式名稱，只放進失敗的說明
+        error (Exception): botocore 的 ClientError 或 BotoCoreError（含它們的子類別）
+
+    Returns:
+        分類好的失敗；呼叫端要以 raise ... from error 拋出，底層例外才會留在 __cause__
+    """
+    if isinstance(error, _TIMEOUT_ERROR_TYPES):
+        return ServiceCallFailure(
+            f"函式「{function_name}」等不到回應（逾時），不確定它有沒有執行",
+            kind=CallFailureKind.TIMEOUT,
+        )
+    if isinstance(error, _CONNECTION_ERROR_TYPES):
+        return ServiceCallFailure(
+            f"函式「{function_name}」連線失敗，不確定它有沒有執行",
+            kind=CallFailureKind.CONNECTION_ERROR,
+        )
+
+    error_code, error_http_status = _aws_error_details(error)
+    details = []
+    if error_code is not None:
+        details.append(f"錯誤代碼 {error_code}")
+    if error_http_status is not None:
+        details.append(f"HTTP {error_http_status}")
+    suffix = f"（{'，'.join(details)}）" if details else ""
+    return ServiceCallFailure(
+        f"函式「{function_name}」呼叫失敗{suffix}",
+        kind=CallFailureKind.INVOKE_ERROR,
+        error_code=error_code,
+        error_http_status=error_http_status,
+    )
+
+
 def invoke_sync(function_name: str, payload: dict, *, read_timeout_seconds: int = _SYNC_READ_TIMEOUT_SECONDS) -> dict:
     """以同步方式呼叫另一支 Lambda 函式，等它回傳 JSON 物件
 
@@ -184,6 +424,11 @@ def invoke_sync(function_name: str, payload: dict, *, read_timeout_seconds: int 
     - 總嘗試次數 1：關閉 SDK 自己對節流、5xx 與連線錯誤的重試
     - 連線逾時用上面的常數；讀取逾時預設用上面的常數，不採 SDK 預設的 60 秒讀取逾時
     每次呼叫都重新建立 Lambda client，不在模組載入時建立（與 invoke_async 相同）。
+
+    呼叫失敗一律拋出 ServiceCallFailure 或它的子類別（kind 對照見 data_models.CallFailureKind）：
+    節流是 ServiceThrottledError，函式執行失敗與回應內容不是 JSON 物件是 ServiceInvocationError，
+    逾時、連線錯誤與其他 AWS 錯誤是 ServiceCallFailure 本身，底層的 botocore 例外在 __cause__。
+    不是 botocore 的例外（程式寫錯、不認得的例外）不攔截，原樣往外拋。
 
     Args:
         function_name (str): 要呼叫的函式名稱或 ARN
@@ -196,8 +441,11 @@ def invoke_sync(function_name: str, payload: dict, *, read_timeout_seconds: int 
         被呼叫函式回傳的 JSON 物件（dict）
 
     Raises:
-        ServiceThrottledError: 被呼叫的函式被 Lambda 節流，這次呼叫沒有執行
-        ServiceInvocationError: 被呼叫的函式執行失敗（回應帶 FunctionError），或回傳的內容不是 JSON 物件
+        ServiceThrottledError: 被呼叫的函式被 Lambda 節流，這次呼叫沒有執行（kind 是 throttled）
+        ServiceInvocationError: 被呼叫的函式執行失敗（回應帶 FunctionError，kind 是 function_error），
+            或回傳的內容不是 JSON 物件（kind 是 not_json_object）
+        ServiceCallFailure: 讀取或連線逾時（timeout）、連不上 Lambda 服務（connection_error），
+            或其他 AWS 錯誤（invoke_error，帶錯誤代碼與 HTTP 狀態碼）
     """
     client = boto3.client(
         "lambda",
@@ -213,12 +461,16 @@ def invoke_sync(function_name: str, payload: dict, *, read_timeout_seconds: int 
             InvocationType="RequestResponse",
             Payload=json.dumps(payload),
         )
+        # 回應內容是可讀取的串流（bytes）；讀取時也可能逾時或連線中斷，所以和呼叫放在同一個 try 裡
+        raw = response["Payload"].read()
     except client.exceptions.TooManyRequestsException as error:
-        # 以 client 自己的例外類別辨識節流，不必匯入 botocore 的錯誤型別；其他 boto3 錯誤（含讀取逾時）不攔截
-        raise ServiceThrottledError(f"函式「{function_name}」被節流，暫時無法呼叫") from error
+        # 以 client 自己的例外類別辨識節流，不必匯入 botocore 的 ClientError 子類別
+        raise _throttled_failure(function_name, error) from error
+    except (botocore.exceptions.ClientError, botocore.exceptions.BotoCoreError) as error:
+        # 逾時、連線錯誤與其他 AWS 錯誤依例外類別分類；不是 botocore 的例外不攔截
+        raise _failure_from_aws_error(function_name, error) from error
 
-    # 回應內容是可讀取的串流（bytes）；以 replace 解碼，內容不是合法文字時也不會在組錯誤訊息時再出錯
-    raw = response["Payload"].read()
+    # 回應內容以 replace 解碼，內容不是合法文字時也不會在組錯誤訊息時再出錯；
     # 放進例外訊息的回應內容只留前段，方便查日誌又不會太長
     detail = raw.decode("utf-8", errors="replace")[:_MAX_ERROR_DETAIL_CHARS]
 
@@ -231,7 +483,81 @@ def invoke_sync(function_name: str, payload: dict, *, read_timeout_seconds: int 
         result = json.loads(raw)
     except ValueError as error:
         # JSONDecodeError 與 UnicodeDecodeError 都是 ValueError：內容不是 JSON，或不是合法的 UTF-8 文字
-        raise ServiceInvocationError(f"函式「{function_name}」的回應不是 JSON：{detail}") from error
+        raise ServiceInvocationError(
+            f"函式「{function_name}」的回應不是 JSON：{detail}",
+            kind=CallFailureKind.NOT_JSON_OBJECT,
+        ) from error
     if not isinstance(result, dict):
-        raise ServiceInvocationError(f"函式「{function_name}」的回應不是 JSON 物件：{detail}")
+        raise ServiceInvocationError(
+            f"函式「{function_name}」的回應不是 JSON 物件：{detail}",
+            kind=CallFailureKind.NOT_JSON_OBJECT,
+        )
     return result
+
+
+def invoke_async_by_name(
+    function_name: str,
+    payload: dict,
+    *,
+    max_attempts: int = 1,
+    connect_timeout_seconds: int = 2,
+    read_timeout_seconds: int = 3,
+) -> None:
+    """以非同步方式（InvocationType: Event）呼叫指定名稱的 Lambda 函式，只確認事件已排進佇列
+
+    與 invoke_async 的差別：invoke_async 只能讓這支函式呼叫它自己，這裡可以指定任何函式名稱或 ARN，
+    而且呼叫失敗時拋出 ServiceCallFailure，讓呼叫端依 kind 判斷是「確定被拒絕」還是「結果不明」。
+
+    預設只呼叫一次、不重試（和 Go 的 aws.NopRetryer 一致）：重送可能讓同一個事件被排進佇列兩次。
+    需要容忍暫時性錯誤的呼叫端（例如寫回結果）可以傳 max_attempts 加大。
+    Lambda client 以 botocore.config.Config 建立：retries 的總嘗試次數是 max_attempts、模式是 standard，
+    加上連線與讀取逾時；每次呼叫才建立 Lambda client，不在模組載入時建立。
+
+    狀態碼是 202 才算成功；其他狀態碼不是約定的回應，視為 malformed_response（這時不知道事件有沒有排進佇列）。
+    其他失敗的分類同 invoke_sync：節流是 ServiceThrottledError，逾時、連線錯誤與其他 AWS 錯誤是 ServiceCallFailure。
+    不是 botocore 的例外（程式寫錯、不認得的例外）不攔截，原樣往外拋。
+
+    Args:
+        function_name (str): 要呼叫的函式名稱或 ARN
+        payload (dict): 交給被呼叫函式的事件內容，會序列化成 JSON
+        max_attempts (int): 總嘗試次數（第一次加上重試），只能用關鍵字傳入；預設 1，只呼叫一次。必須是不小於 1 的整數
+        connect_timeout_seconds (int): 連上 Lambda 服務的逾時秒數，只能用關鍵字傳入；預設 2 秒
+        read_timeout_seconds (int): 等待 Lambda 服務回應的逾時秒數，只能用關鍵字傳入；預設 3 秒
+
+    Raises:
+        ValueError: max_attempts 不是不小於 1 的整數（呼叫端寫錯，不會呼叫 Lambda）
+        ServiceThrottledError: 被呼叫的函式被 Lambda 節流，這次呼叫沒有執行（kind 是 throttled）
+        ServiceCallFailure: 讀取或連線逾時（timeout）、連不上 Lambda 服務（connection_error）、
+            其他 AWS 錯誤（invoke_error，帶錯誤代碼與 HTTP 狀態碼），或狀態碼不是 202（malformed_response）
+    """
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+        raise ValueError(f"max_attempts 必須是不小於 1 的整數，收到 {max_attempts!r}")
+    # 先序列化：事件內容無法轉成 JSON 是呼叫端寫錯，不必建立 client 就讓它失敗
+    body = json.dumps(payload)
+    client = boto3.client(
+        "lambda",
+        config=Config(
+            retries={"total_max_attempts": max_attempts, "mode": "standard"},
+            connect_timeout=connect_timeout_seconds,
+            read_timeout=read_timeout_seconds,
+        ),
+    )
+    try:
+        response = client.invoke(
+            FunctionName=function_name,
+            InvocationType="Event",
+            Payload=body,
+        )
+    except client.exceptions.TooManyRequestsException as error:
+        raise _throttled_failure(function_name, error) from error
+    except (botocore.exceptions.ClientError, botocore.exceptions.BotoCoreError) as error:
+        raise _failure_from_aws_error(function_name, error) from error
+
+    status_code = response.get("StatusCode")
+    if status_code != _ASYNC_ACCEPTED_STATUS_CODE:
+        # boto3 遇到錯誤狀態碼通常會直接拋出 ClientError；走到這裡代表回應不是約定的 202，不知道事件有沒有排進佇列
+        raise ServiceCallFailure(
+            f"函式「{function_name}」的非同步呼叫回了非預期的狀態碼（{status_code!r}），不確定事件有沒有排進佇列",
+            kind=CallFailureKind.MALFORMED_RESPONSE,
+            error_http_status=_safe_http_status(status_code),
+        )

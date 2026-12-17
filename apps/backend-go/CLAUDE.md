@@ -57,7 +57,10 @@ Naver 部落格的 AI 照片解析服務，部署於 AWS Lambda（容器映像�
   - `JobServiceCallFailure`：呼叫本身失敗，不知道任務服務有沒有處理。`Kind`（`CallFailure*`）有 11 種：`throttled`、`function_error`、`timeout`、`canceled`、`connection_error`、`invoke_error`、`not_json_object`、`malformed_response`、`unknown_error_code`、`request_not_built`、`request_too_large`；來自 AWS 的錯誤另帶 `ErrorCode` 與 `HTTPStatus`。
   - **不認得的錯誤代號算呼叫失敗**（`unknown_error_code`），包括只有打包才會用到的 `not_ready`；回應只要有一處形狀不對（缺欄位、型別不對、`next` 或 `field` 不認得、任務 ID 與請求不同）也是 `malformed_response`，客戶端不猜測、不補預設值。兩種錯誤的文字只有操作與分類，不含回應內容、函式 ARN 或帳號 ID，也不保留底層錯誤（SDK 的錯誤文字可能含 ARN）。
 - **`job_service_call` 紀錄**（`logCall`，每次呼叫剛好一筆）：欄位 `event`、`op`、`job_id`、`outcome`、`duration_ms`，以及呼叫失敗帶有 AWS 錯誤代碼或 HTTP 狀態碼時才有的 `error_code`（只收英數字、底線、句點、連字號且不超過 64 字元）與 `error_http_status`。`outcome` 是 `ok`（同步成功）、`queued`（非同步已排進佇列）、規則錯誤的代號，或呼叫失敗的分類（客戶端遇到沒有預期的錯誤型別時是 `unclassified`，出現就代表程式有誤）。等級：成功是 info、規則錯誤是 warn、呼叫失敗是 error。
-- **新增或改動操作時**：Python 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext` 與 Go 的同名型別要一起改；`contracts/job/operations.json` 新增範例後，要在 `job_service_client_test.go` 的 `sharedJobExampleExpectations` 補上預期結果，否則測試會失敗並列出範例名稱。
+- **新增或改動操作時**：Python 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext` 與 Go 的同名型別要一起改（Go 不會送出的操作，例如 `save_extraction_log`，不新增 Go 的常數）。`contracts/job/operations.json` 新增範例後，Go 要替每個範例二選一，否則 `TestJobServiceClientMatchesSharedExamples` 會失敗並列出範例名稱：
+  - **Go 客戶端會送出的範例**：在 `job_service_client_test.go` 的 `sharedJobExampleExpectations` 補上預期結果。
+  - **Go 客戶端不會送出的範例**（目前是一般任務的範例，也就是 `parser` 是 `regular` 或沒有 `parser` 欄位的舊任務，以及 `save_extraction_log` 的範例，共九個）：把名稱加進同一個檔案的 `examplesNotSentByGoClient`，略過清單裡的範例不檢查，也不需要預期結果。
+  - **略過清單的規則**：清單明確列出範例名稱，不依 `parser` 或 `op` 自動略過，所以之後真正需要 Go 處理的範例不會被悄悄漏掉；清單裡的名稱不是檔案裡的範例（範例被改名或刪除了）時，測試也會失敗並列出名稱，清單才不會留下過期的名稱；同一個範例不能同時有預期結果又在清單裡。
 
 ### 提交流程
 
@@ -202,7 +205,7 @@ Go 有自己的版號與正式部署流程（Backend Go CD），與 Python、平
 
 | 測試檔 | 涵蓋 |
 | --- | --- |
-| `job_service_client_test.go` | 任務服務客戶端。`TestJobServiceClientMatchesSharedExamples` 讀 `../../contracts/job/operations.json`，逐一確認客戶端組出的請求等於範例的 `request`、範例的 `response` 解讀成 `sharedJobExampleExpectations` 以範例名稱為鍵的預期結果（沒有預期結果時失敗並列出名稱；`complete_bad_request` 這種客戶端不會送出的範例以「無法組出請求」確認）。另有同步與非同步的呼叫方式、錯誤分類（節流、函式錯誤、逾時、取消、連線）、回應不是 JSON 物件與形狀不對、不認得的代號、256 KiB 分界、`job_service_call` 紀錄、紀錄與錯誤不含敏感文字、建構函式驗證 |
+| `job_service_client_test.go` | 任務服務客戶端。`TestJobServiceClientMatchesSharedExamples` 讀 `../../contracts/job/operations.json`，逐一確認客戶端組出的請求等於範例的 `request`、範例的 `response` 解讀成 `sharedJobExampleExpectations` 以範例名稱為鍵的預期結果（沒有預期結果、也不在 `examplesNotSentByGoClient` 時失敗並列出名稱；一般任務與 `save_extraction_log` 的範例列在 `examplesNotSentByGoClient`，不檢查；`complete_bad_request` 這種客戶端不會送出的範例以「無法組出請求」確認）。另有同步與非同步的呼叫方式、錯誤分類（節流、函式錯誤、逾時、取消、連線）、回應不是 JSON 物件與形狀不對、不認得的代號、256 KiB 分界、`job_service_call` 紀錄、紀錄與錯誤不含敏感文字、建構函式驗證 |
 | `submission_test.go` | 提交流程：「Submission outcomes」表逐列、重送（逾期未受理、已失敗、已受理、遺失回應後重送、未確認重新派送）、派送三種結果與 `confirm_dispatch`／`reject_dispatch` 的 `next`、25 秒整體上限與剩餘時間 |
 | `http_test.go` | HTTP 層：解析器未設定回 503、路徑與 stage 前綴、網址正規化與各種網址形狀（`TestNormalizeBlogURLMatchesSharedCases` 逐筆比對共用案例 `contracts/job/blog_urls.json`，接受的案例要回傳 `normalized`，`normalized` 是 `null` 的案例要回傳錯誤；`TestSubmitRejectsSpellingsThatTheWebRejects` 確認六種原本 Go 會受理的寫法經提交入口回 400、不呼叫任務服務、不派送）、無效請求與過大本文、錯誤說明用白話、正式組裝的處理器把 worker 的解析器狀態接給提交入口 |
 | `dispatch_test.go` | 派送分類（限流與函式更新衝突為結果不明、403 為確定拒絕、非 202 狀態碼）、不重試、紀錄只記錯誤分類 |

@@ -4,6 +4,8 @@
 
 這是一個部署在 AWS Lambda 上的工具 API，採用模組化路由架構。目前提供從 Naver Blog 文章擷取高畫質圖片 URL 的功能，並採用 **API Gateway v2 (HTTP API)** + **非同步 Polling** 架構。除了 `POST /api/photos`，後端也有三條資源路由 `GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}`（平台 1.3.0 起由 API Gateway 對外提供，見下方「API 使用方式」與「部署」）。
 
+後端 2.4.1 起，任務服務函式的程式也能接收一般任務（`POST /api/photos`、`create` 與 `claim` 的 `parser: "regular"`、`save_extraction_log`，並能派送照片函式的擷取 worker），**但目前還沒有呼叫者**：API Gateway 的 `POST /api/photos` 仍接到照片函式，照片函式的擷取 worker 也仍是舊的，所以對使用者沒有任何差異，見下方「任務服務的一般任務提交」。
+
 ## 專案架構
 
 ```text
@@ -11,24 +13,25 @@
 ├── src/                        # 原始碼
 │   ├── app.py                  #   照片函式（原函式）的 Lambda 入口點：背景事件交給 workers（只執行這個入口負責的類型），其餘依 path 路由（匯入 routes.photos 登記 @route）
 │   ├── packager_app.py         #   打包服務函式的 Lambda 入口點：背景事件交給 workers（只執行 package），HTTP 事件交給 routes/packages.py，其餘交給 packager/api.py 的內部 API
-│   ├── job_service_app.py      #   任務服務函式的 Lambda 入口點：HTTP 事件交給 routes/jobs.py，其餘交給 jobs/api.py 的內部 API（get／get_packageable 讀取，以及六個寫入操作，02 上線前沒有呼叫者），沒有背景 worker
+│   ├── job_service_app.py      #   任務服務函式的 Lambda 入口點：HTTP 事件交給 routes/jobs.py（GET /api/jobs/{job_id}；POST /api/photos 已能接收一般任務，還沒有呼叫者），其餘交給 jobs/api.py 的內部 API（get／get_packageable 讀取，以及七個寫入操作：Go 用其中六個，save_extraction_log 與 parser 為 regular 的 create／claim 還沒有呼叫者），沒有背景 worker
 │   ├── router.py               #   輕量級路由器（@route 裝飾器；is_http_api_event 辨識 API Gateway 的 HTTP 事件，path_parameter 取路徑參數）
-│   ├── workers.py              #   背景 worker：@worker 註冊、dispatch 依入口負責的類型分派、invoke_async 自呼叫、invoke_sync 同步呼叫另一支函式
+│   ├── workers.py              #   背景 worker：@worker 註冊、dispatch 依入口負責的類型分派、invoke_async 自呼叫、invoke_sync 同步呼叫另一支函式、invoke_async_by_name 以非同步呼叫指定名稱的函式（ServiceCallFailure 說明呼叫失敗的分類）
 │   ├── request_body.py         #   請求內容的嚴格檢查（read_request_body、MALFORMED_BODY_MESSAGE），照片函式與 POST /api/packages 共用
 │   ├── routes/                 #   路由層：只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
 │   │   ├── __init__.py         #     套件說明；不匯入任何子模組，各入口自己匯入需要的路由模組
 │   │   ├── photos.py           #     /api/photos — 圖片擷取與打包的 action 分派（照片函式載入）
-│   │   ├── jobs.py             #     GET /api/jobs/{job_id}，依 routeKey 對照表處理（任務服務載入）
+│   │   ├── jobs.py             #     GET /api/jobs/{job_id} 與 POST /api/photos（一般任務提交，還沒有呼叫者），依 routeKey 對照表處理（任務服務載入）
 │   │   ├── job_responses.py    #     任務進度的回應對照（照片函式與任務服務共用）
 │   │   ├── packages.py         #     POST /api/packages、GET /api/packages/{package_id}，依 routeKey 對照表處理（打包服務載入）
 │   │   └── package_responses.py #    打包內部 API 結果的回應對照與狀態碼表（照片函式與打包服務共用）
 │   ├── jobs/                   #   任務服務
 │   │   ├── __init__.py         #     套件說明
-│   │   ├── api.py              #     任務服務的內部 API：八個操作（get／get_packageable 讀取，create／confirm_dispatch／reject_dispatch／claim／complete／fail 寫入，02 上線前沒有呼叫者）的固定回傳格式與錯誤代號
+│   │   ├── api.py              #     任務服務的內部 API：九個操作（get／get_packageable 讀取，create／confirm_dispatch／reject_dispatch／claim／complete／fail／save_extraction_log 寫入）的固定回傳格式與錯誤代號；create 與 claim 的 parser 接受 ai 與 regular
 │   │   ├── client.py           #     打包服務呼叫任務服務的客戶端（讀 JOB_SERVICE_FUNCTION_NAME，經 workers.invoke_sync 同步呼叫）
 │   │   ├── errors.py           #     任務規則的九個例外（只匯入標準函式庫，任務服務與客戶端共用）
 │   │   ├── repository.py       #     任務文件與擷取 log 的讀寫（只負責放在哪裡、怎麼讀寫）
-│   │   └── service.py          #     任務規則：建立與提交、認領、AI 逾時收斂、可否打包、寫回結果與 log
+│   │   ├── service.py          #     任務規則：建立與提交、認領、AI 逾時收斂、可否打包、寫回結果與 log
+│   │   └── submission.py       #     一般任務的提交流程：建立任務、派送擷取 worker、記錄派送被確定拒絕（POST /api/photos 呼叫，還沒有呼叫者）
 │   ├── extraction/             #   圖片擷取
 │   │   ├── __init__.py         #     套件說明
 │   │   └── naver.py            #     Naver Blog 擷取（Playwright、去重、排序）與 photos worker
@@ -48,7 +51,7 @@
 │   │   ├── s3.py               #     唯一的 S3 出口（client、bucket、讀寫、預先簽名網址）
 │   │   └── keys.py             #     所有 S3 存放位置的唯一定義
 │   ├── blog_url.py             #   Naver 部落格單篇文章網址的檢查與正規化（提交入口與擷取 worker 共用）
-│   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enum、任務服務內部 API 的 JobServiceOperation / JobServiceErrorCode / JobSubmissionNext enum、打包服務內部 API 的 PackagerOperation / PackagerErrorCode enum、DownloadResult dataclass
+│   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enum、任務服務內部 API 的 JobServiceOperation（九個操作）/ JobServiceErrorCode / JobSubmissionNext enum、呼叫失敗分類 CallFailureKind enum、打包服務內部 API 的 PackagerOperation / PackagerErrorCode enum、DownloadResult dataclass
 │   ├── helper.py               #   輔助函數（時間計算、除錯輸出、log 收集）
 │   └── response_builder.py     #   HTTP Response Builder（含 CORS headers；build_response 的 extra_headers 讓路由加上只屬於這一次回應的標頭，例如 Cache-Control）
 ├── tests/                      # 測試
@@ -82,7 +85,7 @@ API_GATEWAY_ID=your_api_gateway_id
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
-**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`PACKAGER_FUNCTION_NAME` 等，以及只設定在打包服務函式的 `IMAGE_HOSTS` 與 `JOB_SERVICE_FUNCTION_NAME`）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
+**`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數（`S3_BUCKET_NAME`、`DEBUG_MODE`、`PACKAGER_FUNCTION_NAME` 等，以及只設定在打包服務函式的 `IMAGE_HOSTS` 與 `JOB_SERVICE_FUNCTION_NAME`，與只設定在任務服務函式的 `EXTRACTION_FUNCTION_NAME`）由 `infra/photo-resources.yaml` 設定，不在這個檔案裡。
 
 ## 部署
 
@@ -107,6 +110,8 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 > 任務服務函式分兩個 PR 依序上線：第一個 PR 新增任務服務函式，並讓打包服務改成經它讀任務（已完成，後端 2.2.2，2026-12-15 正式部署；打包服務角色當時仍保留 `jobs/*` 的讀寫權限）；第二個 PR 在第一個 PR 正式部署並確認後才合併，收回打包服務角色的 `jobs/*` 權限（已完成，後端 2.2.3，2026-12-15 正式部署）。現在打包服務只經任務服務讀任務，角色沒有任何 `jobs/*` 權限。步驟、預覽變更清單與回復順序見 [`infra/README.md`](../../../infra/README.md) 的「任務服務拆分的部署順序（兩個 PR）」。
 
 > 三條資源路由（`GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}`）也分兩個 PR 依序上線（2026-12-16 都已上線：`backend-v2.3.0`、`platform-v1.3.0`），**順序是先後端、後平台，不能顛倒**：第一個 PR 是後端 2.3.0，三支函式都換成新映像，新程式能回應新路由，但 API Gateway 還沒設定這些路由；確認 Backend CD 部署成功後，才合併第二個 PR（平台 1.3.0），在 API Gateway 加上三條路由與呼叫權限，CORS 允許方法加上 `GET`。順序反過來時，新路由會打到舊程式：舊的任務服務與打包服務會把 HTTP 事件當成無法辨識的內部請求，回不含 `statusCode` 的 `bad_request` 物件，API Gateway 會把它當成 HTTP 200 的內容送出（不是 404）。平台 1.3.0 上線後，`prod-photo-resources` 的映像最早只能回復到 `backend-v2.3.0`；要退得更早，須先回復平台。
+
+> 任務服務接收一般任務（change `02-accept-regular-jobs-in-job-service`，後端 2.4.1）只有一個 PR，不必排順序，因為新能力都還沒有呼叫者：模板只多兩處，任務服務角色多了呼叫照片函式的權限（Sid `LambdaExtractionInvoke`），任務服務函式多了環境變數 `EXTRACTION_FUNCTION_NAME`，其餘是程式。API Gateway 的模板（`infra/platform/api-gateway.yaml`）不變。照片函式（擷取 worker 改用任務服務是 change `03-move-extraction-worker-to-job-service`）與 API Gateway 的路由切換（change `05-point-photo-route-at-job-service`）都還沒有做。步驟與預覽變更清單見 [`infra/README.md`](../../../infra/README.md)。
 
 ## API 使用方式
 
@@ -263,6 +268,35 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 - **未知路由**：函式收到模板設定了、程式卻不認得的路由時（兩邊的路由名稱對不上），回 HTTP 404（`未知的路徑: <path>`），並印出一行 JSON 紀錄 `{"event": "http_route_unknown", "route_key": ...}`。API Gateway 只會送出模板設定的路由，所以出現這筆紀錄代表模板與程式的路由名稱不一致；404 不進錯誤監控，這筆紀錄是唯一的線索，要用 CloudWatch Logs Insights 在任務服務或打包服務的日誌群組以 `event = "http_route_unknown"` 查詢。
 - **並行名額**：`POST /api/packages` 在呼叫任務服務的期間佔 2 個並行名額（打包服務、任務服務），比舊 `package` action 的 3 個少了照片函式那一個。函式本身沒有並行名額（被 Lambda 拒絕）時，是 API Gateway 自己回錯誤，不是這支程式回的。2026-12-16 在測試環境把任務服務與打包服務的保留並行數暫時設成 0 實測：三條路由都回 HTTP 503 `{"message":"Service Unavailable"}`，並帶 `access-control-allow-origin`，瀏覽器讀得到狀態碼；Web 1.9.0 的 GET 查詢最多送 3 次（兩條 GET 共用同一段重送，實測任務輪詢送了 3 次）、`POST /api/packages` 只送一次，之後都顯示「伺服器暫時無法使用，請稍後再試」（`errorServerUnavailable`），不是舊路徑的「打包服務忙碌中，請稍後再試。」。
 
+### 任務服務的一般任務提交（`POST /api/photos`，還沒有呼叫者）
+
+後端 2.4.1 起，任務服務函式（`<stack 名稱>-python-jobs`）的程式有一條 `POST /api/photos` 提交入口（`routes/jobs.py`），請求規則、錯誤訊息與回應碼比照 Go 後端的 `POST /api/photos/agent`。**這條路由目前沒有流量**：API Gateway 的 `POST /api/photos` 仍接到照片函式（上面「`POST /api/photos` — 圖片擷取」的 `action: "download"`），改接到任務服務是 change `05-point-photo-route-at-job-service`；照片函式的擷取 worker 也仍是舊的（讀事件的 `blog_url`、用 `jobs.service` 的舊函式），改用任務服務是 change `03-move-extraction-worker-to-job-service`。所以下面描述的是已寫好、已部署但還沒被使用的行為。
+
+請求：本文只有 `blog_url`（不帶 `action`），標頭帶 `Idempotency-Key`（UUID，就是任務的 `job_id`）：
+
+```json
+{
+  "blog_url": "https://blog.naver.com/username/12345"
+}
+```
+
+- **檢查順序**：本文 → 文章網址 → `Idempotency-Key`，第一個不合格的項目決定回應；網址排在 key 之前，所以兩者都不合格時看到的是請貼上單篇文章網址的訊息。
+- **本文**：不可以標成 base64（這個後端不解碼，不論內容是不是合法 JSON）、以 UTF-8 計算最多 16384 位元組（剛好 16384 照常接受）、必須通過上面「請求內容格式」的嚴格檢查，而且只能有 `blog_url` 一個欄位（只有大小寫不同的 `BLOG_URL` 也算多餘的欄位，Go 後端則接受它，兩邊在這一點不同，只有直接呼叫 API 的人會碰到，Web 只送小寫的 `blog_url`）；`blog_url` 不是字串也不是 `null` 時同樣回格式錯誤。
+- **文章網址**：用和 `action: "download"` 相同的規則（`blog_url.normalize_blog_url`），不合格回 `請貼上單篇 Naver 部落格文章的網址。`。
+- **`Idempotency-Key`**：標頭剛好一個（名稱不分大小寫）、值去掉前後空白後是標準寫法的 UUID（版本數字 1 到 8、變體數字 8、9、a、b，大小寫都接受），轉成小寫當成 `job_id`；重送同一把 key 是安全的。
+
+| 狀態碼 | 情況 | 本文 |
+|--------|------|------|
+| 202 | 任務已受理（新建立並派送成功，或重送時任務已受理、已完成） | `{"job_id": ..., "status": "processing"}` |
+| 400 | 本文、網址或 `Idempotency-Key` 不合格 | 本文與 key 不合格是 `這次送出的內容無法處理，請重新整理頁面後再試一次。`，網址不合格是 `請貼上單篇 Naver 部落格文章的網址。`；都不呼叫任何任務操作與 Lambda |
+| 409 | 同一把 key 已綁定其他任務，或已用於另一篇文章 | `這次送出與先前的請求衝突，請重新送出一次。` 或 `這次送出與先前另一篇文章的請求衝突，請重新送出一次。` |
+| 500 | 重送時任務已失敗（或已逾期），或派送被確定拒絕而任務標成失敗 | 任務保存的失敗說明；沒有時是 `照片擷取失敗，請稍後再重新提交。` |
+| 503 | 任務服務回了其他錯誤代號，或派送結果不明（任務維持處理中，同一把 key 再送會重新派送） | `服務暫時忙碌，請稍後再試一次。` |
+
+流程：經 `jobs.api` 的 `create`（`parser: "regular"`，期限 480 秒）建立任務，再以 `InvocationType: Event` 非同步呼叫環境變數 `EXTRACTION_FUNCTION_NAME` 指定的照片函式，只呼叫一次、關閉 AWS SDK 的重試；事件是 `{"_async_worker": true, "_worker_type": "photos", "job_id": <任務 ID>}`，**不帶網址**，worker 之後認領任務時才從任務取得網址。派送結果：狀態碼 202 算已確認；AWS 回 400、403、404、413 算確定拒絕，呼叫 `reject_dispatch`（任務還沒受理時把它標成失敗，已受理就維持原狀、回已受理）；其他情況（逾時、連線錯誤、節流、函式更新中、服務端錯誤、非 202）算結果不明。不呼叫 `confirm_dispatch`：一般任務在 worker 認領之前都算沒有受理。`EXTRACTION_FUNCTION_NAME` 沒設定時，請求檢查通過之後、建立任務之前，這次呼叫就以函式錯誤結束，不建立任務。
+
+回應只帶 CORS 標頭，不帶 `Cache-Control`。紀錄（一行 JSON，不受 `DEBUG_MODE` 影響，事件名稱與欄位和 Go 相同，不放網址、函式名稱、ARN 或帳號 ID）：`submit_rejected`（400、409，以及任務服務回了錯誤代號的 503；`reason` 是 `invalid_request`、`key_bound_to_other_job`、`key_used_for_other_article` 或 `job_service_rule_error`）與 `dispatch_failure`（派送沒有被確認時；`failure_kind` 是 `rejected` 或 `outcome_unknown`，另有 `error_type`，以及 AWS 錯誤才有的 `error_code`、`error_http_status`）；派送結果不明時只印 `dispatch_failure`。紀錄寫在任務服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`。
+
 ### 回應欄位說明（photos）
 
 | 欄位                          | 說明                                        |
@@ -303,7 +337,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 |------|------|------|----------|
 | 照片函式（原函式） | `app.lambda_handler`（映像預設的入口） | `POST /api/photos` 的所有 action、擷取 worker（只執行 `photos`，收到 `package` 的 worker 事件會忽略）；`package` 與 `package_status` 以同步呼叫轉給打包服務函式；沒有 `packages/*` 的 S3 權限，也沒有 `IMAGE_HOSTS` | 照舊 |
 | 打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`） | `packager_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 打包的入口邏輯與打包 worker；經任務服務函式讀任務；以同步呼叫回應照片函式的 `request_package` 與 `get_package`，也回應 API Gateway 的 `POST /api/packages` 與 `GET /api/packages/{package_id}`（平台 1.3.0 起）；有 `packages/*` 的 S3 權限、`IMAGE_HOSTS` 與 `JOB_SERVICE_FUNCTION_NAME` | `/aws/lambda/<stack 名稱>-python-packager` |
-| 任務服務函式 `<stack 名稱>-python-jobs`（正式是 `prod-photo-resources-python-jobs`） | `job_service_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 讀取任務並收斂逾期任務，以同步呼叫回應 `get`、`get_packageable` 與四個寫入操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`），以非同步呼叫接收 `complete` 與 `fail`（六個寫入操作在 change `02-switch-go-to-job-service` 上線前沒有呼叫者，Go 仍直接讀寫 S3 的 `jobs/`），也回應 API Gateway 的 `GET /api/jobs/{job_id}`（平台 1.3.0 起）；沒有背景 worker，不能呼叫任何函式；只有 `jobs/*` 的 S3 讀寫權限，沒有 `packages/*` 的權限，也沒有 `IMAGE_HOSTS` | `/aws/lambda/<stack 名稱>-python-jobs` |
+| 任務服務函式 `<stack 名稱>-python-jobs`（正式是 `prod-photo-resources-python-jobs`） | `job_service_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 讀取任務並收斂逾期任務，以同步呼叫回應 `get`、`get_packageable` 與五個寫入操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`save_extraction_log`），以非同步呼叫接收 `complete` 與 `fail`（Go 從 1.0.7 起用其中六個；`save_extraction_log` 與 `parser: "regular"` 的 `create`、`claim` 還沒有呼叫者），也回應 API Gateway 的 `GET /api/jobs/{job_id}`（平台 1.3.0 起）；程式裡另有 `POST /api/photos` 一般任務提交入口（後端 2.4.1 起，API Gateway 還沒有接過來，沒有流量）；沒有背景 worker；唯一會呼叫的函式是同一個 stack 的照片函式（Sid `LambdaExtractionInvoke`，只有 `POST /api/photos` 會以非同步呼叫派送擷取 worker），不能呼叫打包服務或 Go 函式；S3 只有 `jobs/*` 的讀寫權限，沒有 `packages/*` 的權限，也沒有 `IMAGE_HOSTS` | `/aws/lambda/<stack 名稱>-python-jobs` |
 
 照片函式與打包服務函式的設定相同：
 
@@ -323,6 +357,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 - **`PACKAGER_FUNCTION_NAME`**：照片函式的環境變數，值是打包服務函式的名稱，由模板提供；照片函式靠它找到打包服務。沒設定時，通過識別碼檢查的打包請求會以未處理的錯誤結束（API 回 500）。
 - **`JOB_SERVICE_FUNCTION_NAME`**：打包服務函式的環境變數，值是任務服務函式的名稱，由模板提供（只有打包服務函式有）；打包服務靠它找到任務服務，並有呼叫它的權限。沒設定或是空字串時，打包請求會以未處理的錯誤結束（API 回 500），打包 worker 會把打包標成失敗。
+- **`EXTRACTION_FUNCTION_NAME`**：任務服務函式的環境變數（只有任務服務函式有），值是照片函式的名稱，由模板提供（用名稱組成，不用 `Ref` 或 `Fn::GetAtt` 指向照片函式，避免之後照片函式引用任務服務時兩支函式互相依賴）；任務服務靠它派送擷取 worker，並有呼叫它的權限（Sid `LambdaExtractionInvoke`，兩個 ARN：不帶版本與加上 `:*`）。沒設定或是空字串時，`POST /api/photos` 通過請求檢查之後會以函式錯誤結束，不建立任務。目前沒有呼叫者，所以不會真的用到。
 - **任務服務的日誌**：任務服務函式的紀錄寫在自己的日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`，不在照片函式或打包服務函式的日誌群組；逾期任務的收斂寫入在打包路徑上由任務服務執行，打包服務的日誌看不到這筆寫入。
 - **`IMAGE_HOSTS`**：只設定在打包服務函式（值是核准的三個圖片主機），照片函式沒有這個環境變數；圖片主機檢查在打包 worker 執行，所以只有打包服務函式需要。
 - **被擋圖片主機的紀錄**：打包 worker 發現圖片網址不在核准主機清單（`IMAGE_HOSTS`）時，會印出一行 JSON 紀錄 `{"event": "image_host_blocked", ...}`。這筆紀錄寫在**打包服務函式**的日誌群組 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組；用 CloudWatch Logs Insights 查詢時要選打包服務的日誌群組，並以 `event = "image_host_blocked"` 篩選。

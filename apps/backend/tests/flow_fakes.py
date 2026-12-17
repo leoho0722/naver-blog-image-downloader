@@ -6,6 +6,7 @@
 
 Lambda 替身分兩種呼叫：非同步呼叫（Event）只記錄、不執行；同步呼叫（RequestResponse）依函式名稱
 找到 flow_wiring.py 登記的處理函式並執行，而且照正式環境跨過 Lambda 邊界的樣子，事件與回傳值都經過 JSON 來回。
+兩種呼叫都可以安排下一次呼叫失敗：同步呼叫可以被節流或回傳指定內容，非同步呼叫可以拋出指定的 AWS 錯誤或逾時。
 """
 
 import io
@@ -19,7 +20,7 @@ from unittest import mock
 
 import httpx
 from boto3.exceptions import S3UploadFailedError
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ReadTimeoutError
 
 # 帶 alias 的函式 ARN：後端以 context.invoked_function_arn 非同步呼叫自己，測試斷言派送時用的是這個值
 INVOKED_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:photos:test"
@@ -37,6 +38,8 @@ SYNC_FUNCTION_ERROR = "function_error"
 SYNC_THROTTLED = "throttled"
 # 同步呼叫的紀錄狀態：被安排成回傳指定內容（例如不是 JSON 物件的內容），處理函式沒有執行
 SYNC_ARRANGED_CONTENT = "arranged_content"
+# 安排非同步呼叫逾時時，ReadTimeoutError 帶的端點網址：只是讓例外長得和真的一樣，不是任何真實的位址
+_FAKE_LAMBDA_ENDPOINT_URL = "https://lambda.invalid/2015-03-31/functions/fake/invocations"
 # 替換 httpx.AsyncClient 之前先記住真正的類別，替身建立用戶端時才不會呼叫到被替換後的自己
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 # boto3 的 S3 方法名稱對應到 ClientError 的操作名稱，讓注入的錯誤看起來和真的 S3 錯誤一樣
@@ -69,6 +72,27 @@ def s3_client_error(code: str, http_status: int, operation: str = "get_object") 
         },
         _S3_OPERATION_NAMES.get(operation, operation),
     )
+
+
+def lambda_client_error(code: str, http_status: int) -> ClientError:
+    """建立與真實 Lambda Invoke 相同格式的 ClientError，用來安排非同步呼叫被 AWS 拒絕或失敗
+
+    Args:
+        code: AWS 錯誤代碼，例如 AccessDeniedException、TooManyRequestsException、ResourceConflictException
+        http_status: HTTP 狀態碼，例如 403、429、409
+    """
+    return ClientError(
+        {
+            "Error": {"Code": code, "Message": code},
+            "ResponseMetadata": {"HTTPStatusCode": http_status},
+        },
+        "Invoke",
+    )
+
+
+def lambda_read_timeout_error() -> ReadTimeoutError:
+    """建立 botocore 的讀取逾時例外（ReadTimeoutError），用來安排非同步呼叫等不到回應"""
+    return ReadTimeoutError(endpoint_url=_FAKE_LAMBDA_ENDPOINT_URL)
 
 
 @dataclass
@@ -333,7 +357,7 @@ class FakeS3:
 
 @dataclass
 class LambdaInvocation:
-    """Lambda 替身收到的一次非同步呼叫"""
+    """Lambda 替身收到的一次非同步呼叫：成功排進佇列的，以及被安排成失敗的（error 有值）"""
 
     # 在依序事件紀錄中的位置
     sequence: int
@@ -347,6 +371,8 @@ class LambdaInvocation:
     raw_payload: str
     # 呼叫時帶的其他參數
     extra: dict[str, Any] = field(default_factory=dict)
+    # 這次呼叫被安排成失敗時拋出的例外；成功排進佇列（回 202）時為 None。有值的呼叫沒有排進佇列，不會被當成 worker 派送執行
+    error: BaseException | None = None
 
 
 @dataclass
@@ -397,12 +423,17 @@ class FakeLambda:
     同一次呼叫同時符合「指定函式」與「不限函式」兩種安排時，優先套用指定函式的安排，不限函式的安排留給之後的呼叫。
     每個目標（某個函式名稱，或不限函式）同時只能有一個還沒用掉的安排，重複安排同一個目標會讓測試失敗；
     不同目標的安排可以同時存在。
+
+    fail_next_event_call、fail_next_event_call_with_aws_error 與 time_out_next_event_call 為「下一次非同步呼叫」安排失敗，
+    同樣各帶一個可省略的 function_name，指定函式優先、每個目標同時只能有一個還沒用掉的安排。
+    非同步呼叫的安排與同步呼叫的安排各自獨立，不會互相用掉。失敗的非同步呼叫也記進 invocations（error 有值），
+    讓測試能數「派送了幾次」，但它沒有排進佇列，所以不會被當成 worker 派送執行。
     """
 
     def __init__(self, event_log: EventLog | None = None):
         # 與 S3 替身共用的依序事件紀錄
         self.event_log = event_log or EventLog()
-        # 收到的每一次非同步呼叫（也就是 worker 派送），依發生順序排列；不含同步呼叫
+        # 收到的每一次非同步呼叫（也就是 worker 派送），依發生順序排列；不含同步呼叫。被安排成失敗的呼叫也在裡面（error 有值）
         self.invocations: list[LambdaInvocation] = []
         # 收到的每一次同步呼叫，依發生順序排列
         self.sync_invocations: list[SyncInvocation] = []
@@ -413,6 +444,9 @@ class FakeLambda:
         # 還沒用掉的同步呼叫安排：鍵是要套用的函式名稱，None 代表不限函式；值是產生這次回應的函式。
         # 每個鍵用掉一次就移除，沒有安排時是空的
         self._next_calls: dict[str | None, Callable[[SyncInvocation], dict[str, Any]]] = {}
+        # 還沒用掉的非同步呼叫失敗安排：鍵是要套用的函式名稱，None 代表不限函式；值是呼叫時要拋出的例外。
+        # 每個鍵用掉一次就移除，沒有安排時是空的
+        self._next_event_failures: dict[str | None, BaseException] = {}
 
     # ── 測試準備 ──
 
@@ -464,6 +498,50 @@ class FakeLambda:
 
         self._arrange_next_call(function_name, respond)
 
+    def fail_next_event_call(self, error: BaseException, function_name: str | None = None):
+        """安排下一次非同步呼叫（Event）失敗：invoke 拋出指定的例外，事件不會排進佇列；只用一次
+
+        失敗的呼叫仍然記進 invocations（error 欄位是這個例外）與依序事件紀錄，測試才能數「派送了幾次」；
+        run_dispatched_workers 不會執行它。
+
+        Args:
+            error: 呼叫時要拋出的例外，例如帶錯誤代碼與狀態碼的 ClientError（見 fail_next_event_call_with_aws_error）
+                或 botocore 的 ReadTimeoutError（見 time_out_next_event_call），也可以是任何其他例外，用來模擬無法分類的失敗
+            function_name: 只有呼叫這個函式的非同步呼叫才失敗，其他函式的非同步呼叫照常排進佇列；
+                要和後端呼叫時的 FunctionName 完全相同。沒帶時，下一次非同步呼叫就失敗，不論哪個函式
+
+        Raises:
+            AssertionError: 同一個目標（這個函式名稱，或沒帶時的「不限函式」）已經有還沒用掉的失敗安排
+        """
+        if function_name in self._next_event_failures:
+            target = "不限函式" if function_name is None else f"函式「{function_name}」"
+            raise AssertionError(f"已經有一個給{target}下一次非同步呼叫的失敗安排還沒用掉")
+        self._next_event_failures[function_name] = error
+
+    def fail_next_event_call_with_aws_error(self, code: str, http_status: int, function_name: str | None = None):
+        """安排下一次非同步呼叫被 AWS 拒絕：拋出帶指定錯誤代碼與 HTTP 狀態碼的 ClientError；只用一次
+
+        Args:
+            code: AWS 錯誤代碼，例如 AccessDeniedException、TooManyRequestsException、ResourceConflictException
+            http_status: HTTP 狀態碼，例如 403、429、409
+            function_name: 只有呼叫這個函式的非同步呼叫才失敗；沒帶時不限函式（與 fail_next_event_call 相同）
+
+        Raises:
+            AssertionError: 同一個目標已經有還沒用掉的失敗安排
+        """
+        self.fail_next_event_call(lambda_client_error(code, http_status), function_name)
+
+    def time_out_next_event_call(self, function_name: str | None = None):
+        """安排下一次非同步呼叫等不到回應：拋出 botocore 的 ReadTimeoutError；只用一次
+
+        Args:
+            function_name: 只有呼叫這個函式的非同步呼叫才逾時；沒帶時不限函式（與 fail_next_event_call 相同）
+
+        Raises:
+            AssertionError: 同一個目標已經有還沒用掉的失敗安排
+        """
+        self.fail_next_event_call(lambda_read_timeout_error(), function_name)
+
     # ── boto3 Lambda client 介面 ──
 
     def invoke(self, *, FunctionName: str, InvocationType: str = "RequestResponse", Payload="", **extra):
@@ -478,6 +556,9 @@ class FakeLambda:
         Returns:
             Event：{"StatusCode": 202}；RequestResponse：{"StatusCode": 200, "Payload": 可讀取的串流}，
             處理函式拋出例外時多一個 FunctionError
+
+        Raises:
+            Exception: Event 呼叫被安排成失敗時，拋出安排的例外（見 fail_next_event_call）
         """
         raw_payload = Payload.decode("utf-8") if isinstance(Payload, bytes) else Payload
         if InvocationType == "Event":
@@ -501,10 +582,22 @@ class FakeLambda:
         self._next_calls[function_name] = arranged
 
     def _invoke_async(self, function_name: str, raw_payload: str, extra: dict[str, Any]) -> dict[str, Any]:
-        """記錄一次非同步呼叫；payload 會解析成 dict 保存"""
+        """記錄一次非同步呼叫；payload 會解析成 dict 保存
+
+        先看有沒有為這一次安排好的失敗：指定這個函式的安排優先，沒有才看不限函式的安排，一次呼叫只用掉一個安排。
+        有安排時，這次呼叫照樣記下（error 欄位是安排的例外），再拋出那個例外；沒有安排時回 202，事件排進佇列。
+        """
         payload = json.loads(raw_payload)
         sequence = self.event_log.record("lambda", "invoke", payload.get("_worker_type"))
-        self.invocations.append(LambdaInvocation(sequence, function_name, "Event", payload, raw_payload, extra))
+        invocation = LambdaInvocation(sequence, function_name, "Event", payload, raw_payload, extra)
+        self.invocations.append(invocation)
+
+        failure = self._next_event_failures.pop(function_name, None)
+        if failure is None:
+            failure = self._next_event_failures.pop(None, None)
+        if failure is not None:
+            invocation.error = failure
+            raise failure
         return {"StatusCode": 202}
 
     def _invoke_sync(self, function_name: str, raw_payload: str, extra: dict[str, Any]) -> dict[str, Any]:

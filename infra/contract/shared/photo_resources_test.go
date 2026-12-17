@@ -108,6 +108,8 @@ const (
 	jobServiceFunctionNameVariable = "JOB_SERVICE_FUNCTION_NAME"
 	// jobServiceOutputName 是模板輸出任務服務函式 ARN 的輸出名稱。
 	jobServiceOutputName = "JobServiceFunctionArn"
+	// extractionFunctionNameVariable 是任務服務函式用來取得照片函式 (擷取 worker) 名稱的環境變數，只有任務服務函式有這個變數。
+	extractionFunctionNameVariable = "EXTRACTION_FUNCTION_NAME"
 	// testBoundaryArn 是測試環境角色必須套用的權限邊界 (naver-test-boundary) 的 ARN，帳號與分區用佔位符。
 	testBoundaryArn = "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/naver-test-boundary"
 )
@@ -123,6 +125,13 @@ const (
 
 // photoResourcesStacks 是 photo-resources 在兩個環境的 stack 名稱，多數檢查要對兩個環境各跑一次。
 var photoResourcesStacks = []string{photoResourcesStackTest, photoResourcesStackProd}
+
+// extractionFunctionExampleNames 是 spec 範例表「Photo function named for the job service」的兩列：每個環境的照片函式完整名稱 (把 ${AWS::StackName} 換成 stack 名稱之後)，
+// 也就是任務服務的 EXTRACTION_FUNCTION_NAME 與它的 ARN 裡的函式名稱。
+var extractionFunctionExampleNames = map[string]string{
+	photoResourcesStackTest: "test-photo-resources-python-photo-parser",
+	photoResourcesStackProd: "naver-blog-image-downloader",
+}
 
 // resourceTypeRule 是「某個邏輯名稱的資源應該是什麼類型」的預期。
 type resourceTypeRule struct {
@@ -421,7 +430,7 @@ func TestPhotoResourcesReferenceOnlyFunctionalConditions(t *testing.T) {
 // spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
 func TestPhotoResourcesNoGoResources(t *testing.T) {
 	forbiddenWords := []string{"anthropic", "secretsmanager", "go-photo-parser", "gophotoparser", "goimageuri", "gofunction"}
-	allowedVariables := []string{"S3_BUCKET_NAME", "DEBUG_MODE", "IMAGE_HOSTS", packagerFunctionNameVariable, jobServiceFunctionNameVariable}
+	allowedVariables := []string{"S3_BUCKET_NAME", "DEBUG_MODE", "IMAGE_HOSTS", packagerFunctionNameVariable, jobServiceFunctionNameVariable, extractionFunctionNameVariable}
 
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
@@ -1506,12 +1515,12 @@ func invokeAccessBySid(t *testing.T, what string, statements []policyStatement) 
 // spectra-scenario: infrastructure-environments / Self-invoke through a qualified ARN
 // spectra-scenario: infrastructure-environments / Call the packaging service from the photo function
 // spectra-scenario: infrastructure-environments / Call the job service from the packaging service
-// spectra-scenario: infrastructure-environments / Refuse every invocation from the job service
+// spectra-scenario: infrastructure-environments / Let the job service invoke only the extraction worker
 //
 // TestPackagerInvokePermissions 逐項比對三個執行角色可以呼叫的函式 (每一項都含不帶版本的 ARN 與帶版本或別名的 :* ARN)：
 // 打包服務角色只能呼叫自己 (自呼叫，打包 worker 用) 與同一個 stack 的任務服務函式 (Sid 是 LambdaJobServiceInvoke)，不能呼叫照片函式或 Go 函式；
 // 照片函式角色只能呼叫自己與同一個 stack 的打包服務函式 (Sid 是 LambdaPackagerInvoke)，不能呼叫其他函式 (例如 Go 函式)；
-// 任務服務角色什麼函式都不能呼叫 (沒有任何 lambda: 動作，更完整的檢查見 TestJobServiceRoleCannotInvokeAnyFunction)；
+// 任務服務角色只能呼叫同一個 stack 的照片函式 (Sid 是 LambdaExtractionInvoke，更完整的檢查見 TestJobServiceRoleInvokesOnlyExtractionFunction)；
 // 另外確認照片函式的 PACKAGER_FUNCTION_NAME 是打包服務函式的 Ref、打包服務函式的 JOB_SERVICE_FUNCTION_NAME 是任務服務函式的 Ref，
 // 而被呼叫的函式名稱就是政策允許呼叫的名稱。
 func TestPackagerInvokePermissions(t *testing.T) {
@@ -1536,10 +1545,12 @@ func TestPackagerInvokePermissions(t *testing.T) {
 					"LambdaPackagerInvoke": {functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"},
 				})
 
-			// 任務服務角色沒有任何呼叫函式的 statement。
+			// 任務服務角色只有一個呼叫函式的 statement (Sid 是 LambdaExtractionInvoke)：只能呼叫同一個 stack 的照片函式，兩個 ARN 都要有；不能呼叫打包服務或 Go 函式。
 			requireEqual(t, stack+" 的任務服務角色可以呼叫的函式",
 				invokeAccessBySid(t, stack+" 的任務服務角色", view.roleStatements(t, jobServiceRoleID)),
-				map[string][]string{})
+				map[string][]string{
+					"LambdaExtractionInvoke": {functionArnPrefix + photoName, functionArnPrefix + photoName + ":*"},
+				})
 
 			// 照片函式用環境變數取得打包服務的名稱 (Ref 打包服務函式)，這個名稱就是上面政策允許呼叫的名稱。
 			requireString(t, stack+" 的照片函式的 "+packagerFunctionNameVariable, functionVariables(t, view)[packagerFunctionNameVariable], "${"+packagerFunctionID+"}")
@@ -1680,8 +1691,8 @@ func TestJobServiceDefinedInBothEnvironments(t *testing.T) {
 // TestJobServiceFunctionSettings 確認任務服務函式的每個屬性，且屬性不多也不少：
 // 映像、x86_64、記憶體 1024 MB、逾時 10 秒、/tmp 512 MB、日誌格式 Text 並寫到自己的日誌群組、執行角色是自己的角色；
 // 映像、架構、/tmp 與套件型態與照片函式相同，記憶體比打包服務的 2048 MB 小，逾時比打包服務的 120 秒短；
-// 環境變數的鍵與值：S3_BUCKET_NAME 匯入 <環境>-PhotoBucketName，DEBUG_MODE 的條件同照片函式 (正式有、測試沒有)，
-// 沒有 IMAGE_HOSTS、PACKAGER_FUNCTION_NAME 與 JOB_SERVICE_FUNCTION_NAME。
+// 環境變數的鍵與值：S3_BUCKET_NAME 匯入 <環境>-PhotoBucketName，EXTRACTION_FUNCTION_NAME 是照片函式的名稱 (正式與測試各自的名稱見 extractionFunctionExampleNames)，
+// DEBUG_MODE 的條件同照片函式 (正式有、測試沒有)，沒有 IMAGE_HOSTS、PACKAGER_FUNCTION_NAME 與 JOB_SERVICE_FUNCTION_NAME。
 func TestJobServiceFunctionSettings(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
@@ -1716,11 +1727,14 @@ func TestJobServiceFunctionSettings(t *testing.T) {
 
 			variables := functionVariablesFor(t, view, jobServiceFunctionID)
 			requireEqual(t, what+" 的 S3_BUCKET_NAME", variables["S3_BUCKET_NAME"], map[string]any{"Fn::ImportValue": importedBucketExport(stack)})
+			// EXTRACTION_FUNCTION_NAME 的值是照片函式的名稱 (化簡後仍有 ${AWS::StackName} 佔位符)；代入 stack 名稱後就是範例表裡的名稱。
+			requireString(t, what+" 的 "+extractionFunctionNameVariable, variables[extractionFunctionNameVariable], expectedFunctionName(stack))
+			requireString(t, what+" 的 "+extractionFunctionNameVariable+" (代入 stack 名稱之後)", strings.ReplaceAll(expectedFunctionName(stack), stackNamePlaceholder, stack), extractionFunctionExampleNames[stack])
 			if stack == photoResourcesStackProd {
-				requireFieldNames(t, what+" 的環境變數", variables, "DEBUG_MODE", "S3_BUCKET_NAME")
+				requireFieldNames(t, what+" 的環境變數", variables, "DEBUG_MODE", extractionFunctionNameVariable, "S3_BUCKET_NAME")
 				requireString(t, what+" 的 DEBUG_MODE", variables["DEBUG_MODE"], "true")
 			} else {
-				requireFieldNames(t, what+" 的環境變數", variables, "S3_BUCKET_NAME")
+				requireFieldNames(t, what+" 的環境變數", variables, extractionFunctionNameVariable, "S3_BUCKET_NAME")
 			}
 
 			// DEBUG_MODE 的條件與照片函式相同：寫成 Fn::If 並引用 HasDebugMode。
@@ -1826,10 +1840,12 @@ func TestJobServiceRoleDefinition(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Limit the job service role to its own logs
 // spectra-scenario: infrastructure-environments / Compare the S3 access of the job service role
+// spectra-scenario: infrastructure-environments / Let the job service invoke only the extraction worker
 //
-// TestJobServiceRoleInlinePolicy 確認任務服務角色的內嵌政策，每個 statement 逐一比對 (動作與資源都不多不少)，剛好三個：
-// 只能寫入自己的日誌群組 (沒有 logs:CreateLogGroup)；jobs/* 的 s3:GetObject 與 s3:PutObject；整個儲存桶的 s3:ListBucket (statement S3BucketObjectCheck，沒有任何 Condition)。
-// 沒有 packages/* 的任何權限，也沒有任何 lambda: 動作。S3 資源的 ARN 由匯入的 <環境>-PhotoBucketName 組成。
+// TestJobServiceRoleInlinePolicy 確認任務服務角色的內嵌政策，每個 statement 逐一比對 (動作與資源都不多不少)，剛好四個：
+// 只能寫入自己的日誌群組 (沒有 logs:CreateLogGroup)；jobs/* 的 s3:GetObject 與 s3:PutObject；整個儲存桶的 s3:ListBucket (statement S3BucketObjectCheck，沒有任何 Condition)；
+// 只能呼叫同一個 stack 的照片函式 (statement LambdaExtractionInvoke，資源是照片函式的兩個 ARN，詳見 TestJobServiceRoleInvokesOnlyExtractionFunction)。
+// 沒有 packages/* 的任何權限，唯一的 lambda: 動作就是 LambdaExtractionInvoke。S3 資源的 ARN 由匯入的 <環境>-PhotoBucketName 組成。
 func TestJobServiceRoleInlinePolicy(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
@@ -1840,6 +1856,7 @@ func TestJobServiceRoleInlinePolicy(t *testing.T) {
 				newStatement("WriteOwnLogs", []string{"logs:CreateLogStream", "logs:PutLogEvents"}, []string{logGroupArnPrefix + "/aws/lambda/" + derivedJobServiceName + ":*"}),
 				newStatement("S3JobStorage", []string{"s3:GetObject", "s3:PutObject"}, []string{bucketArn + "/jobs/*"}),
 				newStatement("S3BucketObjectCheck", []string{"s3:ListBucket"}, []string{bucketArn}),
+				newStatement("LambdaExtractionInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + expectedFunctionName(stack), functionArnPrefix + expectedFunctionName(stack) + ":*"}),
 			}
 
 			requireEqual(t, stack+" 的任務服務角色的內嵌政策 statement", view.roleStatements(t, jobServiceRoleID), want)
@@ -1847,32 +1864,83 @@ func TestJobServiceRoleInlinePolicy(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Refuse every invocation from the job service
+// requireNoReferenceToPhotoFunction 確認 node 底下沒有用 Ref 或 Fn::GetAtt 指向照片函式資源，也沒有 Fn::Sub 的變數 ${PythonFunction} 或 ${PythonFunction.…} 指向它；
+// 有的話每一處都回報錯誤，並列出行號。任務服務的名稱與 ARN 只靠照片函式的名稱組成，照片函式之後就能以 Ref 取得任務服務，兩支函式不會互相依賴。
+// what 說明這是哪個資源或屬性，只用在失敗訊息。
+func requireNoReferenceToPhotoFunction(t *testing.T, what string, node *yaml.Node) {
+	t.Helper()
+	var walk func(current *yaml.Node)
+	walk = func(current *yaml.Node) {
+		if current == nil {
+			return
+		}
+		if in, isFunction := contract.AsIntrinsic(current); isFunction {
+			if in.Name == "Ref" && in.Args.Kind == yaml.ScalarNode && in.Args.Value == pythonFunctionID {
+				t.Errorf("%s 第 %d 行用 Ref 指向照片函式 %s：任務服務要用函式名稱組出 ARN，不能引用照片函式的資源", what, current.Line, pythonFunctionID)
+			}
+			if in.Name == "Fn::GetAtt" {
+				if resource, _, err := contract.GetAttParts(in); err == nil && resource == pythonFunctionID {
+					t.Errorf("%s 第 %d 行用 Fn::GetAtt 指向照片函式 %s：任務服務要用函式名稱組出 ARN，不能引用照片函式的資源", what, current.Line, pythonFunctionID)
+				}
+			}
+		}
+		for _, child := range current.Content {
+			walk(child)
+		}
+	}
+	walk(node)
+	for _, text := range contract.CollectStrings(node) {
+		if strings.Contains(text, "${"+pythonFunctionID+"}") || strings.Contains(text, "${"+pythonFunctionID+".") {
+			t.Errorf("%s 的文字 %q 用 Fn::Sub 的變數指向照片函式 %s：任務服務要用函式名稱組出 ARN", what, text, pythonFunctionID)
+		}
+	}
+}
+
+// spectra-scenario: infrastructure-environments / Let the job service invoke only the extraction worker
+// spectra-scenario: infrastructure-environments / Let the job service invoke only the extraction worker / Photo function named for the job service
+// spectra-scenario: infrastructure-environments / Refuse other invocations from the job service
 //
-// TestJobServiceRoleCannotInvokeAnyFunction 確認任務服務角色 (兩個環境) 沒有任何 statement 允許呼叫 Lambda 函式：
-// 角色實際擁有的每個 statement，動作都不是 lambda: 開頭 (lambda:InvokeFunction、lambda:InvokeAsync 與 lambda:* 都不行)，也不是涵蓋全部服務的 *；
-// 資源也不指向任何 Lambda 函式的 ARN。
-func TestJobServiceRoleCannotInvokeAnyFunction(t *testing.T) {
+// TestJobServiceRoleInvokesOnlyExtractionFunction 確認任務服務角色只能呼叫同一個 stack 的照片函式 (擷取 worker，程式以非同步方式派送)，兩個參數檔都檢查：
+// 角色裡能呼叫 Lambda 的 statement (動作含 lambda: 或是 *) 剛好一個，就是 LambdaExtractionInvoke：動作剛好是 lambda:InvokeFunction、Effect 是 Allow、沒有 Condition，
+// 資源剛好是照片函式名稱的兩個 ARN (不帶版本，以及加上 :* 的形式)；名稱代入 stack 名稱後就是範例表的名稱 (測試 test-photo-resources-python-photo-parser，正式 naver-blog-image-downloader)。
+// 其他 statement 不能指向 Lambda 函式的 ARN，所以打包服務與 Go 函式都不在允許的範圍內 (Refuse other invocations from the job service)。
+// 角色與 EXTRACTION_FUNCTION_NAME 都不能用 Ref 或 Fn::GetAtt 指向照片函式資源，見 requireNoReferenceToPhotoFunction。
+func TestJobServiceRoleInvokesOnlyExtractionFunction(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
 			view := loadPhotoResources(t, stack, nil)
+			what := stack + " 的任務服務角色"
+			name := expectedFunctionName(stack)
 
-			statements := view.roleStatements(t, jobServiceRoleID)
-			if len(statements) == 0 {
-				t.Fatalf("%s：任務服務角色應該有 statement，實際一個都沒有 (檢查沒有對象，不能默默通過)", stack)
-			}
-			for _, statement := range statements {
+			var invokeStatements []policyStatement
+			for _, statement := range view.roleStatements(t, jobServiceRoleID) {
+				if statement.Sid != "LambdaExtractionInvoke" {
+					for _, resource := range statement.Resources {
+						if strings.Contains(resource, ":lambda:") {
+							t.Errorf("%s：statement %q 的資源 %s 指向 Lambda 函式：任務服務只能呼叫照片函式 (LambdaExtractionInvoke)", what, statement.Sid, resource)
+						}
+					}
+				}
 				for _, action := range statement.Actions {
 					if strings.HasPrefix(action, "lambda:") || action == "*" {
-						t.Errorf("%s：任務服務角色的 statement %q 含有動作 %s：任務服務不能呼叫任何 Lambda 函式", stack, statement.Sid, action)
-					}
-				}
-				for _, resource := range statement.Resources {
-					if strings.Contains(resource, ":lambda:") {
-						t.Errorf("%s：任務服務角色的 statement %q 的資源 %s 指向 Lambda 函式：任務服務不能呼叫任何 Lambda 函式", stack, statement.Sid, resource)
+						invokeStatements = append(invokeStatements, statement)
+						break
 					}
 				}
 			}
+			if len(invokeStatements) != 1 {
+				t.Fatalf("%s：能呼叫 Lambda 的 statement 應該剛好有 1 個 (LambdaExtractionInvoke)，實際有 %d 個", what, len(invokeStatements))
+			}
+			requireEqual(t, what+" 的呼叫權限", invokeStatements[0], newStatement("LambdaExtractionInvoke", []string{"lambda:InvokeFunction"}, []string{functionArnPrefix + name, functionArnPrefix + name + ":*"}))
+			requireString(t, what+" 的照片函式名稱 (代入 stack 名稱之後)", strings.ReplaceAll(name, stackNamePlaceholder, stack), extractionFunctionExampleNames[stack])
+
+			// 角色與環境變數 EXTRACTION_FUNCTION_NAME 都不能引用照片函式的資源。
+			requireNoReferenceToPhotoFunction(t, what, view.Template.Resources[jobServiceRoleID].Node)
+			variable, found := contract.Lookup(view.Template.Resources[jobServiceFunctionID].Properties, "Environment", "Variables", extractionFunctionNameVariable)
+			if !found {
+				t.Fatalf("%s：任務服務函式的環境變數裡找不到 %s", stack, extractionFunctionNameVariable)
+			}
+			requireNoReferenceToPhotoFunction(t, stack+" 的任務服務函式的 "+extractionFunctionNameVariable, variable)
 		})
 	}
 }

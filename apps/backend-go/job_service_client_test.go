@@ -376,7 +376,8 @@ func (e jobServiceExpectation) neverSentBecause(reason string) jobServiceExpecta
 }
 
 // sharedJobExampleExpectations 列出 contracts/job/operations.json 每個範例的預期結果。
-// operations.json 新增範例時，這裡一定要跟著決定客戶端怎麼解讀它，否則 TestJobServiceClientMatchesSharedExamples 會失敗並列出範例名稱。
+// operations.json 新增範例時，這裡一定要跟著決定客戶端怎麼解讀它，否則 TestJobServiceClientMatchesSharedExamples 會失敗並列出範例名稱；
+// Go 客戶端不會送出的範例 (一般任務與 save_extraction_log 的範例) 不列在這裡，改列在 examplesNotSentByGoClient。
 func sharedJobExampleExpectations() []jobServiceExpectation {
 	return []jobServiceExpectation{
 		expectCreate("create_new_job", true, JobSubmissionNextDispatch, "processing"),
@@ -413,6 +414,102 @@ func sharedJobExampleExpectations() []jobServiceExpectation {
 	}
 }
 
+// examplesNotSentByGoClient 列出 contracts/job/operations.json 裡 Go 客戶端不會送出的範例名稱：
+// 這些範例對 Go 沒有意義，所以不需要預期結果，TestJobServiceClientMatchesSharedExamples 也不檢查它們。
+// 新增的範例預設都要在 sharedJobExampleExpectations 決定客戶端怎麼解讀，只有確定 Go 客戶端不會送出時才加進這份清單；
+// 不依 parser 或 op 自動略過，是因為那樣之後真的需要 Go 處理的範例會被悄悄漏掉。
+// 清單裡的名稱如果不在檔案裡 (範例被改名或刪除了)，測試會失敗並列出它，清單才不會留下過期的名稱。
+var examplesNotSentByGoClient = []string{
+	// 一般任務的建立與認領：Go 只建立與認領 parser 是 ai 的任務，不會送出 parser 是 regular 的請求，
+	// 也不會認領沒有 parser 欄位的舊一般任務。
+	"create_regular_new",
+	"create_regular_replay_expired",
+	"create_conflict_regular_on_ai",
+	"claim_regular",
+	"claim_legacy_without_parser",
+	// 保存擷取 log：只有 Python 的擷取 worker 會送 save_extraction_log，Go 沒有這個操作，也沒有對應的常數。
+	"save_extraction_log_saved",
+	"save_extraction_log_claim_mismatch",
+	"save_extraction_log_not_found",
+	"save_extraction_log_bad_request",
+}
+
+// notSentExampleNames 把 Go 客戶端不會送出的範例名稱列表轉成對照表；名稱空白或重複時讓測試失敗。
+func notSentExampleNames(t *testing.T, names []string) map[string]bool {
+	t.Helper()
+	byName := make(map[string]bool, len(names))
+	for _, name := range names {
+		if name == "" {
+			t.Fatal("Go 客戶端不會送出的範例名稱不可為空")
+		}
+		if byName[name] {
+			t.Fatalf("Go 客戶端不會送出的範例名稱重複：%q", name)
+		}
+		byName[name] = true
+	}
+	return byName
+}
+
+// sharedExampleListing 是共用範例檔和 Go 測試的兩份清單 (預期結果、不會送出的範例名稱) 對照之後的結果；
+// 每個欄位都是範例名稱，空的代表沒有問題。
+type sharedExampleListing struct {
+	// unlisted 是檔案裡有、卻既沒有預期結果、也不在不會送出的清單裡的範例名稱，依檔案順序排列。
+	unlisted []string
+	// staleExpectations 是有預期結果、檔案裡卻沒有的範例名稱，已排序。
+	staleExpectations []string
+	// staleNotSent 是在不會送出的清單裡、檔案裡卻沒有的範例名稱，已排序。
+	staleNotSent []string
+	// listedTwice 是同時有預期結果、又在不會送出的清單裡的範例名稱，已排序；
+	// 不會送出的範例沒有被檢查，它的預期結果永遠不會被用到，所以兩邊只能選一個。
+	listedTwice []string
+}
+
+// compareSharedExampleListing 把檔案裡的範例名稱 (依檔案順序) 和兩份清單對照，找出沒有決定、過期與兩邊都列的名稱。
+func compareSharedExampleListing(exampleNames []string, expectations map[string]jobServiceExpectation, notSent map[string]bool) sharedExampleListing {
+	inFile := make(map[string]bool, len(exampleNames))
+	var listing sharedExampleListing
+	for _, name := range exampleNames {
+		inFile[name] = true
+		if _, hasExpectation := expectations[name]; !hasExpectation && !notSent[name] {
+			listing.unlisted = append(listing.unlisted, name)
+		}
+	}
+	for name := range expectations {
+		if !inFile[name] {
+			listing.staleExpectations = append(listing.staleExpectations, name)
+		}
+		if notSent[name] {
+			listing.listedTwice = append(listing.listedTwice, name)
+		}
+	}
+	for name := range notSent {
+		if !inFile[name] {
+			listing.staleNotSent = append(listing.staleNotSent, name)
+		}
+	}
+	slices.Sort(listing.staleExpectations)
+	slices.Sort(listing.staleNotSent)
+	slices.Sort(listing.listedTwice)
+	return listing
+}
+
+// reportSharedExampleListing 把對照出來的問題一項一項回報給測試，每項都列出範例名稱。
+func reportSharedExampleListing(t *testing.T, listing sharedExampleListing) {
+	t.Helper()
+	if len(listing.unlisted) > 0 {
+		t.Errorf("共用範例沒有對應的預期結果，請在 sharedJobExampleExpectations 決定客戶端要怎麼解讀這些範例；確定 Go 客戶端不會送出它們時，才加進 examplesNotSentByGoClient：%s", strings.Join(listing.unlisted, "、"))
+	}
+	if len(listing.staleExpectations) > 0 {
+		t.Errorf("預期結果對應不到共用範例 (範例被改名或刪除了嗎？)：%s", strings.Join(listing.staleExpectations, "、"))
+	}
+	if len(listing.staleNotSent) > 0 {
+		t.Errorf("examplesNotSentByGoClient 裡的名稱不是共用範例 (範例被改名或刪除了嗎？)：%s", strings.Join(listing.staleNotSent, "、"))
+	}
+	if len(listing.listedTwice) > 0 {
+		t.Errorf("這些範例同時有預期結果、又列在 examplesNotSentByGoClient，兩邊只能選一個：%s", strings.Join(listing.listedTwice, "、"))
+	}
+}
+
 // expectationsByName 把預期結果列表轉成以範例名稱為鍵的對照表；名稱空白或重複時讓測試失敗。
 func expectationsByName(t *testing.T, list []jobServiceExpectation) map[string]jobServiceExpectation {
 	t.Helper()
@@ -431,39 +528,30 @@ func expectationsByName(t *testing.T, list []jobServiceExpectation) map[string]j
 
 // TestJobServiceClientMatchesSharedExamples 逐一檢查 contracts/job/operations.json 的每個範例：
 // 客戶端以範例 request 裡的輸入組出的請求，必須和範例的 request 相同；範例的 response 交給客戶端解讀後，
-// 必須和測試裡以範例名稱為鍵的預期結果相同。範例沒有預期結果時測試失敗並列出名稱。
-// 六個操作都至少要有一個範例。
+// 必須和測試裡以範例名稱為鍵的預期結果相同。範例沒有預期結果、也不在 examplesNotSentByGoClient 時測試失敗並列出名稱；
+// 在 examplesNotSentByGoClient 裡的範例 (例如一般任務的範例) 不檢查，也不需要預期結果；清單裡的名稱不是檔案裡的範例時也失敗並列出名稱。
+// 六個操作都至少要有一個會檢查的範例。
 // spectra-scenario: backend-ai-photo-parser / Check the Go client against the shared examples
+// spectra-scenario: backend-ai-photo-parser / Skip the examples that the Go client does not send
 func TestJobServiceClientMatchesSharedExamples(t *testing.T) {
 	examples := loadSharedJobOperationExamples(t)
 	expectations := expectationsByName(t, sharedJobExampleExpectations())
+	notSent := notSentExampleNames(t, examplesNotSentByGoClient)
 
 	seen := make(map[string]bool, len(examples))
+	exampleNames := make([]string, 0, len(examples))
 	coveredOperations := make(map[string]bool)
-	var unlisted []string
 	for _, example := range examples {
 		if seen[example.Name] {
 			t.Fatalf("共用範例的名稱重複：%q", example.Name)
 		}
 		seen[example.Name] = true
-		coveredOperations[example.Operation] = true
-		if _, listed := expectations[example.Name]; !listed {
-			unlisted = append(unlisted, example.Name)
+		exampleNames = append(exampleNames, example.Name)
+		if !notSent[example.Name] {
+			coveredOperations[example.Operation] = true
 		}
 	}
-	if len(unlisted) > 0 {
-		t.Errorf("共用範例沒有對應的預期結果，請在 sharedJobExampleExpectations 決定客戶端要怎麼解讀這些範例：%s", strings.Join(unlisted, "、"))
-	}
-	var stale []string
-	for name := range expectations {
-		if !seen[name] {
-			stale = append(stale, name)
-		}
-	}
-	slices.Sort(stale)
-	if len(stale) > 0 {
-		t.Errorf("預期結果對應不到共用範例 (範例被改名或刪除了嗎？)：%s", strings.Join(stale, "、"))
-	}
+	reportSharedExampleListing(t, compareSharedExampleListing(exampleNames, expectations, notSent))
 	for _, operation := range []JobServiceOperation{JobServiceOperationCreate, JobServiceOperationConfirmDispatch, JobServiceOperationRejectDispatch, JobServiceOperationClaim, JobServiceOperationComplete, JobServiceOperationFail} {
 		if !coveredOperations[string(operation)] {
 			t.Errorf("共用範例沒有操作 %s 的範例", operation)
@@ -471,6 +559,9 @@ func TestJobServiceClientMatchesSharedExamples(t *testing.T) {
 	}
 
 	for _, example := range examples {
+		if notSent[example.Name] {
+			continue
+		}
 		expectation, listed := expectations[example.Name]
 		if !listed {
 			continue
@@ -478,6 +569,42 @@ func TestJobServiceClientMatchesSharedExamples(t *testing.T) {
 		t.Run(example.Name, func(t *testing.T) {
 			checkSharedJobExample(t, example, expectation)
 		})
+	}
+}
+
+// TestSharedExampleListingNamesEveryProblem 確認對照函式把四種問題都找得出來，並且各自列出名稱：
+// 新範例沒有預期結果、也不在不會送出的清單 (unlisted)、預期結果對應不到範例 (staleExpectations)、
+// 不會送出的清單裡有檔案沒有的名稱 (staleNotSent)，以及同一個範例兩邊都列 (listedTwice)；
+// 另外確認每個範例都決定過之後，沒有任何問題，所以略過清單裡的範例不需要預期結果。
+// spectra-scenario: backend-ai-photo-parser / Skip the examples that the Go client does not send
+// spectra-scenario: backend-job-service / Make the Go test decide about a new example
+func TestSharedExampleListingNamesEveryProblem(t *testing.T) {
+	expectations := expectationsByName(t, []jobServiceExpectation{
+		expectJob("claim_new_job", "processing"),
+		expectJob("renamed_example", "processing"),
+		expectJob("listed_twice_example", "processing"),
+	})
+	notSent := notSentExampleNames(t, []string{"create_regular_new", "claim_regular", "removed_example", "listed_twice_example"})
+	exampleNames := []string{"claim_new_job", "create_regular_new", "claim_regular", "brand_new_example", "listed_twice_example"}
+
+	listing := compareSharedExampleListing(exampleNames, expectations, notSent)
+
+	want := sharedExampleListing{}
+	want.unlisted = []string{"brand_new_example"}
+	want.staleExpectations = []string{"renamed_example"}
+	want.staleNotSent = []string{"removed_example"}
+	want.listedTwice = []string{"listed_twice_example"}
+	if !reflect.DeepEqual(listing, want) {
+		t.Fatalf("對照結果不符：\ngot =%+v\nwant=%+v", listing, want)
+	}
+
+	decided := compareSharedExampleListing(
+		[]string{"claim_new_job", "create_regular_new", "claim_regular"},
+		expectationsByName(t, []jobServiceExpectation{expectJob("claim_new_job", "processing")}),
+		notSentExampleNames(t, []string{"create_regular_new", "claim_regular"}),
+	)
+	if !reflect.DeepEqual(decided, sharedExampleListing{}) {
+		t.Fatalf("每個範例都決定過，不應該有任何問題：%+v", decided)
 	}
 }
 

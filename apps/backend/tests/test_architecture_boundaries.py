@@ -5,7 +5,8 @@
 - S3 唯一出口：只有 storage/s3.py 建立 S3 client；
   只有它與 workers.py（呼叫 Lambda）可以匯入 boto3。
 - botocore 的匯入：storage/s3.py 可以匯入 botocore（轉換 S3 的錯誤）；
-  workers.py 只能匯入 botocore.config（用 Config 關閉同步呼叫的 SDK 重試）；其他模組都不行。
+  workers.py 只能匯入 botocore.config（用 Config 設定 SDK 的重試與逾時）與 botocore.exceptions
+  （依例外類別把逾時、連線錯誤與其他 AWS 錯誤分類成 ServiceCallFailure）；其他模組都不行。
 - 存放位置唯一定義：jobs/ 與 packages/ 開頭的 S3 路徑只在 storage/keys.py 出現，
   之後調整存放位置（例如 GitHub issue #72）只需要改那一個檔案。
 - 匯入方向：routes／worker → service → repository → storage。
@@ -25,6 +26,9 @@
 - 打包服務入口不載入任務規則與任務儲存：從 src/packager_app.py 出發的匯入鏈（展開方式同上）
   不能包含 jobs.service 或 jobs.repository；打包服務只經 jobs.client 向任務服務取得任務，
   違反時同樣列出完整的匯入鏈與每一步的位置。
+- 一般任務的提交流程只由路由層呼叫：jobs.api 的匯入鏈（展開方式同上）不能包含 jobs.submission，
+  避免內部 API 與提交流程互相匯入而循環；任務服務的 HTTP 路由（routes/jobs.py）只經 jobs.submission 提交一般任務，
+  自己不匯入 jobs.api、jobs.service、jobs.repository、workers 與 storage，違反時列出違規的檔案與行號。
 - 路由的匯入方向：只有 routes/ 底下的模組與三個入口（app.py、job_service_app.py、packager_app.py）可以匯入 routes 套件；
   只有 routes/ 底下的模組與 app.py 可以匯入 response_builder。jobs/、packager/、storage/ 這些規則層與儲存層不碰 HTTP，
   HTTP 狀態碼與回應形狀只在路由層決定。光看三個入口的匯入鏈擋不住這件事：
@@ -52,14 +56,15 @@ JOB_STORE_DIR = SRC_DIR / "job_store"
 # S3_CLIENT_FILE 是整個後端唯一可以建立 S3 client、可以匯入任何 botocore 模組的檔案（相對於 src 的路徑）
 S3_CLIENT_FILE = "storage/s3.py"
 
-# WORKERS_FILE 是呼叫 Lambda 的檔案（相對於 src 的路徑）：可以匯入 boto3，botocore 只能匯入 BOTOCORE_CONFIG_MODULE
+# WORKERS_FILE 是呼叫 Lambda 的檔案（相對於 src 的路徑）：可以匯入 boto3，botocore 只能匯入 WORKERS_BOTOCORE_MODULES 裡的模組
 WORKERS_FILE = "workers.py"
 
 # BOTO3_IMPORT_FILES 是可以匯入 boto3 的檔案：storage/s3.py 連 S3，workers.py 呼叫 Lambda
 BOTO3_IMPORT_FILES = frozenset({S3_CLIENT_FILE, WORKERS_FILE})
 
-# BOTOCORE_CONFIG_MODULE 是 WORKERS_FILE 唯一可以匯入的 botocore 模組，用來關閉 SDK 對同步呼叫的自動重試
-BOTOCORE_CONFIG_MODULE = "botocore.config"
+# WORKERS_BOTOCORE_MODULES 是 WORKERS_FILE 唯一可以匯入的兩個 botocore 模組：
+# botocore.config 用來設定 SDK 的重試與逾時，botocore.exceptions 用來依例外類別分類呼叫失敗
+WORKERS_BOTOCORE_MODULES = ("botocore.config", "botocore.exceptions")
 
 # KEYS_FILE 是所有 S3 存放位置的唯一定義處（相對於 src 的路徑）
 KEYS_FILE = "storage/keys.py"
@@ -123,6 +128,21 @@ JOB_SERVICE_ALLOWED_ROUTE_MODULES = frozenset({"routes", "routes.jobs", "routes.
 # 打包服務只經 jobs.client 向任務服務取得任務，不載入任務規則與任務儲存；
 # 打包服務角色已經沒有任何 jobs/* 權限，載入它們就可能在正式環境直接讀 jobs/，被 S3 以 AccessDenied 擋下
 PACKAGER_JOB_STORAGE_FORBIDDEN_MODULES = ("jobs.service", "jobs.repository")
+
+# JOB_API_MODULE 是任務服務內部 API 的模組（src/jobs/api.py）：匯入鏈從這裡開始往下展開
+JOB_API_MODULE = "jobs.api"
+
+# JOB_API_FORBIDDEN_MODULES 是內部 API 的匯入鏈不能出現的模組：一般任務的提交流程（jobs.submission）。
+# 提交流程經 jobs.api 呼叫 create 與 reject_dispatch，才會經過同一段欄位檢查；jobs.api 反過來匯入它就會循環
+JOB_API_FORBIDDEN_MODULES = ("jobs.submission",)
+
+# JOB_ROUTES_FILE 是任務服務的 HTTP 路由檔（相對於 src 的路徑）：提交一般任務時只經 jobs.submission，不直接碰任務規則與派送
+JOB_ROUTES_FILE = "routes/jobs.py"
+
+# JOB_ROUTES_FORBIDDEN_MODULES 是 JOB_ROUTES_FILE 自己不能匯入的模組：內部 API、任務規則、任務儲存、呼叫 Lambda 的 workers 與 storage。
+# 路由檔只做請求檢查與回應；建立任務與派送擷取 worker 的流程都在 jobs.submission，不然路由會繞過內部 API 的欄位檢查，
+# 或自己呼叫 Lambda。只看這個檔案自己的匯入，它匯入的共用回應對照（routes.job_responses）匯入 jobs.service 不算
+JOB_ROUTES_FORBIDDEN_MODULES = ("jobs.api", "jobs.service", "jobs.repository", "workers", "storage")
 
 # _DOCSTRING_OWNERS 是可以有 docstring 的語法節點類型：模組、類別與函式（含 async 函式）
 _DOCSTRING_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
@@ -414,9 +434,9 @@ def botocore_violation_lines(source: SourceFile) -> list[int]:
     """找出檔案裡不被允許的 botocore 匯入，回傳行號。
 
     - storage/s3.py：任何 botocore 匯入都允許。
-    - workers.py：只允許 botocore.config（例如 from botocore.config import Config）。
-      一個敘述裡只要有任何一個名稱不是 botocore.config 或它底下的名稱就算違規，
-      所以 import botocore.config, botocore.exceptions 會違規；
+    - workers.py：只允許 botocore.config 與 botocore.exceptions（例如 from botocore.config import Config、
+      import botocore.exceptions）。一個敘述裡只要有任何一個名稱不是這兩個模組或它們底下的名稱就算違規，
+      所以 import botocore.config, botocore.session 會違規；
       from botocore import config 因為也會列出頂層的 botocore，同樣判為違規，請寫成 from botocore.config import。
     - 其他檔案：任何 botocore 匯入都違規。
     """
@@ -427,8 +447,10 @@ def botocore_violation_lines(source: SourceFile) -> list[int]:
         botocore_names = [name for name in statement.candidates if _matches_module(name, "botocore")]
         if not botocore_names:
             continue
-        only_config = all(_matches_module(name, BOTOCORE_CONFIG_MODULE) for name in botocore_names)
-        if source.path == WORKERS_FILE and only_config:
+        only_allowed_modules = all(
+            any(_matches_module(name, allowed) for allowed in WORKERS_BOTOCORE_MODULES) for name in botocore_names
+        )
+        if source.path == WORKERS_FILE and only_allowed_modules:
             continue
         lines.append(statement.line)
     return lines
@@ -500,11 +522,12 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         )
 
     def test_botocore_imports_follow_allowed_files(self):
-        """botocore 只有 storage/s3.py 可以隨意匯入，workers.py 只能匯入 botocore.config，其他模組都不行。
+        """botocore 只有 storage/s3.py 可以隨意匯入，workers.py 只能匯入 botocore.config 與 botocore.exceptions，其他模組都不行。
 
         S3 的錯誤已在 storage/s3.py 轉成它自己的例外，其他模組不必也不該認得 botocore 的錯誤型別；
-        workers.py 只用 botocore.config 的 Config 關閉同步呼叫的 SDK 重試，辨識節流改用 client 自己的例外類別，
-        所以不能匯入 botocore.exceptions 等其他模組。
+        workers.py 用 botocore.config 的 Config 設定 SDK 的重試與逾時，用 botocore.exceptions 依例外類別
+        把逾時、連線錯誤與其他 AWS 錯誤包成 ServiceCallFailure（呼叫端不必認得 botocore 的例外），
+        辨識節流仍用 client 自己的例外類別，其他 botocore 模組（例如 botocore.session）一律不能匯入。
         """
         violations = []
         for source in load_sources():
@@ -512,8 +535,8 @@ class ArchitectureBoundaryTests(unittest.TestCase):
                 violations.append(format_location(source.path, line))
         self.assert_no_violations(
             violations,
-            rule="只有 storage/s3.py 可以匯入 botocore，workers.py 例外，但只能匯入 botocore.config",
-            reason="S3 錯誤在 storage/s3.py 轉成自己的例外；workers.py 只用 Config 關閉重試，其他模組不該認得 botocore",
+            rule="只有 storage/s3.py 可以匯入 botocore，workers.py 例外，但只能匯入 botocore.config 與 botocore.exceptions",
+            reason="S3 錯誤在 storage/s3.py 轉成自己的例外；workers.py 只用 Config 設定重試與逾時、分類呼叫失敗，其他模組不該認得 botocore",
         )
 
     def test_key_prefixes_are_only_defined_in_storage_keys(self):
@@ -702,6 +725,40 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             reason="打包服務只經 jobs.client 向任務服務取得任務，不能直接載入任務規則與任務儲存；下面列出完整的匯入鏈",
         )
 
+    def test_job_api_does_not_import_the_regular_job_submission(self):
+        """內部 API（jobs.api）的匯入鏈不能包含 jobs.submission。
+
+        一般任務的提交流程（jobs.submission）經 jobs.api 呼叫 create 與 reject_dispatch，才會經過 jobs/api.py 的欄位檢查；
+        jobs.api 反過來匯入它，兩個模組就會互相匯入而循環，內部 API 也不再只是「請求怎麼辨識、結果怎麼回報」。
+        從 src/jobs/api.py 出發，沿著 src 內部模組的匯入（含函式裡的匯入與上層套件的 __init__.py）遞迴展開，
+        違反時失敗訊息會列出完整的匯入鏈與每一步的位置。
+        """
+        walk = walk_imports(JOB_API_MODULE, JOB_API_FORBIDDEN_MODULES, load_sources())
+        self.assert_no_violations(
+            walk.violations,
+            rule="從 jobs.api 出發的匯入鏈不能包含 jobs.submission",
+            reason="提交流程經 jobs.api 呼叫任務操作，內部 API 不能反過來匯入它，否則兩個模組互相匯入；下面列出完整的匯入鏈",
+        )
+
+    def test_job_routes_submit_regular_jobs_only_through_the_submission_flow(self):
+        """任務服務的 HTTP 路由檔（routes/jobs.py）自己不匯入 jobs.api、jobs.service、jobs.repository、workers 與 storage。
+
+        POST /api/photos 的處理函式只檢查請求、呼叫 jobs.submission.submit_regular_job，再把結果轉成回應與紀錄；
+        建立任務與派送擷取 worker 的流程都在 jobs.submission。路由檔直接匯入這些模組，就可能繞過內部 API 的欄位檢查，
+        或自己呼叫 Lambda。只檢查這個檔案自己的匯入：它匯入的共用回應對照（routes.job_responses）本來就會匯入 jobs.service。
+        """
+        violations = []
+        for statement in find_imports(get_source(JOB_ROUTES_FILE)):
+            for candidate in statement.candidates:
+                if any(_matches_module(candidate, module) for module in JOB_ROUTES_FORBIDDEN_MODULES):
+                    violations.append(format_location(JOB_ROUTES_FILE, statement.line))
+                    break
+        self.assert_no_violations(
+            violations,
+            rule="routes/jobs.py 不可以匯入 jobs.api、jobs.service、jobs.repository、workers 與 storage",
+            reason="建立任務與派送擷取 worker 的流程都在 jobs.submission，路由檔直接匯入它們會繞過內部 API 的欄位檢查或自己呼叫 Lambda",
+        )
+
     def test_job_store_package_has_no_python_files(self):
         """src 底下的 job_store 資料夾不能再有任何 .py 檔。
 
@@ -838,11 +895,43 @@ class ScanSanityTests(unittest.TestCase):
             "jobs.api",
             "jobs.service",
             "jobs.repository",
+            "jobs.submission",
+            "workers",
+            "request_body",
+            "blog_url",
             "storage.s3",
         }
         missing = sorted(expected - walk.reached.keys())
         message = f"從 {JOB_SERVICE_ENTRY_MODULE} 展開的匯入鏈沒有走到這些模組：{missing}；展開方式可能寫錯了"
         self.assertEqual(missing, [], message)
+
+    def test_job_api_walk_reaches_the_job_rules(self):
+        """從 jobs.api 展開匯入鏈時，要實際走到任務規則與儲存，確認展開沒有空轉而讓「jobs.api 不匯入 jobs.submission」永遠通過。
+
+        內部 API 經 jobs.service 走到 jobs.repository，再走到 storage.s3，也走得到規則失敗的例外（jobs.errors）與共用的列舉（data_models）；
+        這幾層都要出現在結果裡，確認不是只展開了入口自己的匯入。
+        """
+        walk = walk_imports(JOB_API_MODULE, JOB_API_FORBIDDEN_MODULES, load_sources())
+        expected = {
+            "jobs.api",
+            "jobs",
+            "jobs.service",
+            "jobs.errors",
+            "jobs.repository",
+            "data_models",
+            "helper",
+            "storage.s3",
+        }
+        missing = sorted(expected - walk.reached.keys())
+        message = f"從 {JOB_API_MODULE} 展開的匯入鏈沒有走到這些模組：{missing}；展開方式可能寫錯了"
+        self.assertEqual(missing, [], message)
+
+    def test_job_routes_file_is_scanned_and_imports_the_submission_flow(self):
+        """routes/jobs.py 要掃得到，而且確實匯入 jobs.submission：確認「路由檔不直接匯入任務規則」的看守沒有因為路徑寫錯而空轉。"""
+        candidates: set[str] = set()
+        for statement in find_imports(get_source(JOB_ROUTES_FILE)):
+            candidates.update(statement.candidates)
+        self.assertIn("jobs.submission", candidates)
 
     def test_import_rules_find_real_importers(self):
         """各匯入規則要實際看得到目前程式裡的匯入，確認匯入解析沒有漏掉 from x import y 這種寫法。
@@ -1125,19 +1214,26 @@ class ScanHelperTests(unittest.TestCase):
         self.assertEqual(values, {"jobs/value", "packages/", "/x"})
 
     def test_botocore_rule_allows_only_expected_imports(self):
-        """storage/s3.py 可匯入任何 botocore；workers.py 只能匯入 botocore.config；其他檔案都不行。"""
+        """storage/s3.py 可匯入任何 botocore；workers.py 只能匯入 botocore.config 與 botocore.exceptions；其他檔案都不行。"""
         cases = [
             ("storage/s3.py", "from botocore.exceptions import ClientError", []),
             ("storage/s3.py", "import botocore", []),
             ("workers.py", "from botocore.config import Config", []),
             ("workers.py", "import botocore.config", []),
-            ("workers.py", "from botocore.exceptions import ClientError", [1]),
-            ("workers.py", "import botocore.exceptions", [1]),
+            ("workers.py", "from botocore.exceptions import ClientError", []),
+            ("workers.py", "import botocore.exceptions", []),
+            ("workers.py", "from botocore.exceptions import ClientError, ReadTimeoutError", []),
+            ("workers.py", "import botocore.config, botocore.exceptions", []),
             ("workers.py", "import botocore", [1]),
             ("workers.py", "from botocore import exceptions", [1]),
-            ("workers.py", "import botocore.config, botocore.exceptions", [1]),
+            ("workers.py", "from botocore import config", [1]),
+            ("workers.py", "import botocore.session", [1]),
+            ("workers.py", "from botocore.session import get_session", [1]),
+            ("workers.py", "import botocore.config, botocore.session", [1]),
             ("workers.py", "import boto3\nfrom botocore.config import Config\nimport botocore.session", [3]),
+            ("workers.py", "from botocore.exceptions import ClientError\nimport botocore.session", [2]),
             ("jobs/service.py", "from botocore.config import Config", [1]),
+            ("jobs/client.py", "from botocore.exceptions import ClientError", [1]),
             ("packager/service.py", "from botocore.exceptions import ClientError", [1]),
             ("app.py", "import botocore", [1]),
             ("app.py", "import boto3\nimport botocorex", []),

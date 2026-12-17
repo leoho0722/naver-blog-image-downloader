@@ -4,9 +4,13 @@
 - Lambda 替身的同步呼叫：事件與回傳值都經過 JSON 來回、處理函式的例外變成 FunctionError、
   可以安排下一次呼叫被節流或回傳不是 JSON 物件的內容（可以只指定某個函式）、同步呼叫不進 invocations、
   沒登記的函式名稱會讓測試失敗
-- 接到後端的真實流向：workers.invoke_sync 經 Lambda 替身呼叫打包服務與任務服務的入口，各種失敗對應成 workers 的例外
+- Lambda 替身的非同步呼叫失敗安排：可以安排下一次 Event 呼叫拋出指定的例外、帶錯誤代碼與狀態碼的 AWS 錯誤或讀取逾時
+  （可以只指定某個函式），失敗的呼叫照樣記進 invocations，與同步呼叫的安排各自獨立
+- 接到後端的真實流向：workers.invoke_sync 經 Lambda 替身呼叫打包服務與任務服務的入口，各種失敗對應成 workers 的例外；
+  workers.invoke_async_by_name 以環境裡的名稱呼叫照片函式，各種安排的失敗對應成 ServiceCallFailure
 - 任務服務的處理函式用自己的 log 清單：呼叫端在同一個行程裡收集的紀錄，不會被任務服務入口的清空動作清掉
-- flow_wiring 的入口分派：run_dispatched_workers 依函式 ARN 選入口，handle_event 依 worker 事件類型選入口
+- flow_wiring 的入口分派：run_dispatched_workers 依函式 ARN 或照片函式的名稱選入口（跳過失敗的呼叫），
+  handle_event 依 worker 事件類型選入口
 """
 
 import json
@@ -17,6 +21,7 @@ from typing import Any
 from unittest import mock
 
 import flow_wiring
+from botocore.exceptions import ClientError, ReadTimeoutError
 from flow_fakes import (
     FUNCTION_ERROR_UNHANDLED,
     INVOKED_FUNCTION_ARN,
@@ -28,9 +33,12 @@ from flow_fakes import (
     FakeLambda,
     FakeTooManyRequestsException,
     api_request,
+    lambda_client_error,
     lambda_context,
+    lambda_read_timeout_error,
 )
 from flow_wiring import (
+    EXTRACTION_FUNCTION_NAME,
     JOB_SERVICE_FUNCTION_ARN,
     JOB_SERVICE_FUNCTION_NAME,
     PACKAGER_FUNCTION_ARN,
@@ -42,6 +50,7 @@ from flow_wiring import (
 
 import helper
 import workers
+from data_models import CallFailureKind
 from jobs import client as job_client
 from jobs.errors import MalformedJobError
 
@@ -438,6 +447,152 @@ class FakeLambdaSyncCallTest(unittest.TestCase):
             sync_invoke(second.lambda_client, {}, function_name="only-in-first")
 
 
+class FakeLambdaEventFailureTest(unittest.TestCase):
+    """Lambda 替身的非同步呼叫失敗安排：拋出安排的例外、照樣記下這次呼叫、只用一次，可以只影響某個函式，也不影響同步呼叫"""
+
+    def test_raise_the_arranged_error_once_and_record_the_attempt(self):
+        """下一次 Event 呼叫拋出安排的例外；這次呼叫仍記進 invocations 與事件紀錄（error 是那個例外），之後的呼叫回 202"""
+        fake = FakeLambda()
+        error = RuntimeError("測試安排的失敗")
+        fake.fail_next_event_call(error)
+
+        with self.assertRaises(RuntimeError) as raised:
+            async_invoke(fake, {"job_id": "first"})
+        second = async_invoke(fake, {"job_id": "second"})
+
+        self.assertIs(raised.exception, error)
+        self.assertEqual(second, {"StatusCode": 202})
+        self.assertEqual([invocation.payload["job_id"] for invocation in fake.invocations], ["first", "second"])
+        self.assertIs(fake.invocations[0].error, error)
+        self.assertIsNone(fake.invocations[1].error)
+        self.assertEqual([invocation.invocation_type for invocation in fake.invocations], ["Event", "Event"])
+        self.assertEqual(len(fake.event_log.find("lambda", "invoke")), 2)
+
+    def test_raise_a_client_error_with_the_code_and_the_http_status(self):
+        """安排 AWS 錯誤：拋出 botocore 的 ClientError，帶指定的錯誤代碼與 HTTP 狀態碼，操作名稱是 Invoke"""
+        fake = FakeLambda()
+        fake.fail_next_event_call_with_aws_error("AccessDeniedException", 403)
+
+        with self.assertRaises(ClientError) as raised:
+            async_invoke(fake, {})
+
+        response = raised.exception.response
+        self.assertEqual(response["Error"]["Code"], "AccessDeniedException")
+        self.assertEqual(response["ResponseMetadata"]["HTTPStatusCode"], 403)
+        self.assertEqual(raised.exception.operation_name, "Invoke")
+        self.assertIsInstance(fake.invocations[0].error, ClientError)
+
+    def test_build_the_same_client_error_as_the_helper_function(self):
+        """lambda_client_error 建出的 ClientError 與安排時拋出的內容相同，測試可以直接用它來比對"""
+        expected = lambda_client_error("ResourceConflictException", 409)
+        fake = FakeLambda()
+        fake.fail_next_event_call_with_aws_error("ResourceConflictException", 409)
+
+        with self.assertRaises(ClientError) as raised:
+            async_invoke(fake, {})
+
+        self.assertEqual(raised.exception.response, expected.response)
+        self.assertEqual(raised.exception.operation_name, expected.operation_name)
+
+    def test_raise_a_read_timeout_error(self):
+        """安排逾時：拋出 botocore 的 ReadTimeoutError，也記進 invocations"""
+        fake = FakeLambda()
+        fake.time_out_next_event_call()
+
+        with self.assertRaises(ReadTimeoutError):
+            async_invoke(fake, {})
+
+        self.assertIsInstance(fake.invocations[0].error, ReadTimeoutError)
+        self.assertIsInstance(lambda_read_timeout_error(), ReadTimeoutError)
+
+    def test_fail_only_the_named_function(self):
+        """指定函式 B：函式 A 的 Event 呼叫照常回 202、也不會用掉安排；函式 B 的下一次呼叫失敗，再下一次回到 202"""
+        fake = FakeLambda()
+        fake.fail_next_event_call_with_aws_error("AccessDeniedException", 403, function_name=FUNCTION_B_NAME)
+
+        self.assertEqual(async_invoke(fake, {}, function_name=FUNCTION_A_NAME), {"StatusCode": 202})
+        with self.assertRaises(ClientError):
+            async_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+        self.assertEqual(async_invoke(fake, {}, function_name=FUNCTION_B_NAME), {"StatusCode": 202})
+
+        failed = [invocation.error is not None for invocation in fake.invocations]
+        self.assertEqual(failed, [False, True, False])
+
+    def test_apply_an_arrangement_without_a_function_name_to_whichever_function_is_called_next(self):
+        """沒帶函式名稱的安排：下一次 Event 呼叫就失敗，不論呼叫的是哪個函式，只用一次"""
+        fake = FakeLambda()
+        fake.time_out_next_event_call()
+
+        with self.assertRaises(ReadTimeoutError):
+            async_invoke(fake, {}, function_name=FUNCTION_A_NAME)
+
+        self.assertEqual(async_invoke(fake, {}, function_name=FUNCTION_B_NAME), {"StatusCode": 202})
+
+    def test_apply_the_named_arrangement_before_the_one_without_a_function_name(self):
+        """同時有指定函式與不限函式的安排：指定函式的先用，不限函式的留給之後的呼叫"""
+        fake = FakeLambda()
+        any_error = RuntimeError("不限函式的安排")
+        named_error = RuntimeError("指定函式的安排")
+        fake.fail_next_event_call(any_error)
+        fake.fail_next_event_call(named_error, function_name=FUNCTION_A_NAME)
+
+        with self.assertRaises(RuntimeError) as first:
+            async_invoke(fake, {}, function_name=FUNCTION_A_NAME)
+        with self.assertRaises(RuntimeError) as second:
+            async_invoke(fake, {}, function_name=FUNCTION_A_NAME)
+
+        self.assertIs(first.exception, named_error)
+        self.assertIs(second.exception, any_error)
+        self.assertEqual(async_invoke(fake, {}, function_name=FUNCTION_A_NAME), {"StatusCode": 202})
+
+    def test_reject_a_second_arrangement_for_the_same_target_before_the_first_is_used(self):
+        """同一個目標（不限函式，或某個函式名稱）已經有還沒用掉的安排，再安排會讓測試失敗；用掉之後可以再安排"""
+        for function_name in (None, FUNCTION_B_NAME):
+            with self.subTest(function_name=function_name):
+                fake = FakeLambda()
+                fake.time_out_next_event_call(function_name=function_name)
+
+                with self.assertRaises(AssertionError):
+                    fake.fail_next_event_call(RuntimeError("第二個安排"), function_name=function_name)
+
+                with self.assertRaises(ReadTimeoutError):
+                    async_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+                fake.fail_next_event_call(RuntimeError("用掉之後再安排"), function_name=function_name)
+
+    def test_keep_the_arrangements_of_different_targets_apart(self):
+        """不同目標（函式 A、函式 B、不限函式）的安排可以同時存在，各自只影響自己的那一次呼叫"""
+        fake = FakeLambda()
+        fake.fail_next_event_call_with_aws_error("AccessDeniedException", 403, function_name=FUNCTION_A_NAME)
+        fake.time_out_next_event_call(function_name=FUNCTION_B_NAME)
+        fake.fail_next_event_call(RuntimeError("不限函式"))
+
+        with self.assertRaises(ReadTimeoutError):
+            async_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+        with self.assertRaises(ClientError):
+            async_invoke(fake, {}, function_name=FUNCTION_A_NAME)
+        with self.assertRaises(RuntimeError):
+            async_invoke(fake, {}, function_name=FUNCTION_A_NAME)
+        self.assertEqual(async_invoke(fake, {}, function_name=FUNCTION_A_NAME), {"StatusCode": 202})
+
+    def test_keep_the_event_arrangements_apart_from_the_sync_ones(self):
+        """非同步呼叫只用掉非同步的安排，同步呼叫只用掉同步的安排，兩邊的安排互不影響"""
+        fake = FakeLambda()
+        fake.register(FUNCTION_NAME, lambda event: {"ok": True})
+        fake.throttle_next_call()
+        fake.time_out_next_event_call()
+
+        with self.assertRaises(ReadTimeoutError):
+            async_invoke(fake, {})
+        with self.assertRaises(fake.exceptions.TooManyRequestsException):
+            sync_invoke(fake, {})
+
+        fake.time_out_next_event_call()
+        response = sync_invoke(fake, {})
+        self.assertEqual(json.loads(response["Payload"].read()), {"ok": True})
+        with self.assertRaises(ReadTimeoutError):
+            async_invoke(fake, {})
+
+
 class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
     """真正的 workers.invoke_sync 經 Lambda 替身呼叫打包服務與任務服務的入口：接線與各種失敗的對應"""
 
@@ -553,6 +708,92 @@ class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
         self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.lambda_client.invocations, [])
         self.assertEqual(len(backend.lambda_client.sync_invocations), 5)
+
+
+class WorkersInvokeAsyncByNameThroughFakeTest(unittest.TestCase):
+    """真正的 workers.invoke_async_by_name 經 Lambda 替身呼叫照片函式：接線，與各種安排的失敗對應成 ServiceCallFailure"""
+
+    def test_register_the_photo_function_under_the_extraction_function_name_in_the_environment(self):
+        """環境裡的 EXTRACTION_FUNCTION_NAME 就是照片函式替身的名稱：和原函式 context 的名稱相同，而且不是原函式的 ARN"""
+        self.assertEqual(os.environ["EXTRACTION_FUNCTION_NAME"], EXTRACTION_FUNCTION_NAME)
+        self.assertEqual(lambda_context().function_name, EXTRACTION_FUNCTION_NAME)
+        self.assertNotEqual(EXTRACTION_FUNCTION_NAME, INVOKED_FUNCTION_ARN)
+
+    def test_queue_the_event_without_running_anything(self):
+        """成功的呼叫只記進 invocations（Event，沒有執行任何東西），也沒有同步呼叫與 S3 呼叫，之後可以由 run_dispatched_workers 執行"""
+        backend = install_backend_fakes(self)
+        payload = {"_async_worker": True, "_worker_type": "photos", "job_id": "j1"}
+
+        workers.invoke_async_by_name(EXTRACTION_FUNCTION_NAME, payload)
+
+        [invocation] = backend.lambda_client.invocations
+        self.assertEqual(invocation.function_name, EXTRACTION_FUNCTION_NAME)
+        self.assertEqual(invocation.invocation_type, "Event")
+        self.assertEqual(invocation.payload, payload)
+        self.assertIsNone(invocation.error)
+        self.assertEqual(backend.pending_invocations(), [invocation])
+        self.assertEqual(backend.lambda_client.sync_invocations, [])
+        self.assertEqual(backend.s3.calls, [])
+
+    def test_map_the_arranged_aws_errors_to_the_workers_failures(self):
+        """帶錯誤代碼與狀態碼的 AWS 錯誤變成 invoke_error 的 ServiceCallFailure：400、403、404、413 是確定拒絕，429 與 409 不是
+
+        替身的 TooManyRequestsException 是一般的 ClientError，不是 boto3 client.exceptions 的子類別，
+        所以分類是 invoke_error，不是 throttled；兩者都不是確定拒絕，都是結果不明。
+        """
+        backend = install_backend_fakes(self)
+        aws_errors = (
+            ("InvalidParameterValueException", 400, True),
+            ("AccessDeniedException", 403, True),
+            ("ResourceNotFoundException", 404, True),
+            ("RequestTooLargeException", 413, True),
+            ("TooManyRequestsException", 429, False),
+            ("ResourceConflictException", 409, False),
+            ("ServiceException", 500, False),
+        )
+
+        for code, http_status, definite in aws_errors:
+            with self.subTest(code=code):
+                backend.lambda_client.fail_next_event_call_with_aws_error(code, http_status)
+
+                with self.assertRaises(workers.ServiceCallFailure) as raised:
+                    workers.invoke_async_by_name(EXTRACTION_FUNCTION_NAME, {})
+
+                failure = raised.exception
+                self.assertEqual(failure.kind, CallFailureKind.INVOKE_ERROR)
+                self.assertEqual(failure.error_code, code)
+                self.assertEqual(failure.error_http_status, http_status)
+                self.assertIs(failure.is_definite_rejection, definite)
+                self.assertEqual(failure.error_type, "ClientError")
+
+        self.assertEqual(len(backend.lambda_client.invocations), len(aws_errors), "每次安排的失敗只呼叫一次，沒有重試")
+        self.assertEqual(backend.pending_invocations(), [])
+
+    def test_map_the_arranged_timeout_to_a_timeout_failure(self):
+        """讀取逾時變成 timeout 的 ServiceCallFailure：不是確定拒絕，沒有錯誤代碼與狀態碼，底層例外類別是 ReadTimeoutError"""
+        backend = install_backend_fakes(self)
+        backend.lambda_client.time_out_next_event_call()
+
+        with self.assertRaises(workers.ServiceCallFailure) as raised:
+            workers.invoke_async_by_name(EXTRACTION_FUNCTION_NAME, {})
+
+        failure = raised.exception
+        self.assertEqual(failure.kind, CallFailureKind.TIMEOUT)
+        self.assertIs(failure.is_definite_rejection, False)
+        self.assertIsNone(failure.error_code)
+        self.assertIsNone(failure.error_http_status)
+        self.assertEqual(failure.error_type, "ReadTimeoutError")
+
+    def test_not_catch_an_error_that_is_not_from_botocore(self):
+        """不是 botocore 的例外（程式寫錯、不認得的例外）原樣往外拋，不包成 ServiceCallFailure"""
+        backend = install_backend_fakes(self)
+        error = RuntimeError("不是 AWS 的錯誤")
+        backend.lambda_client.fail_next_event_call(error)
+
+        with self.assertRaises(RuntimeError) as raised:
+            workers.invoke_async_by_name(EXTRACTION_FUNCTION_NAME, {})
+
+        self.assertIs(raised.exception, error)
 
 
 class JobServiceLogScopeThroughFakeTest(unittest.TestCase):
@@ -679,6 +920,44 @@ class RunDispatchedWorkersTest(unittest.TestCase):
         self.assertEqual(backend.run_dispatched_workers(), [])
         self.assertEqual(photo_entry.call_count, 2)
         self.assertEqual(packager_entry.call_count, 1)
+
+    def test_hand_an_invocation_addressed_by_the_extraction_function_name_to_the_photo_entry(self):
+        """任務服務以照片函式的名稱（不是 ARN）派送的事件，交給原函式入口，帶原函式自己的 context"""
+        photo_entry, packager_entry = self.arrange_entries()
+        backend = install_backend_fakes(self)
+        payload = {"_async_worker": True, "_worker_type": "photos", "job_id": "from-job-service"}
+        workers.invoke_async_by_name(EXTRACTION_FUNCTION_NAME, payload)
+
+        executed = backend.run_dispatched_workers()
+
+        self.assertEqual([invocation.payload for invocation in executed], [payload])
+        self.assertEqual([call.args[0] for call in photo_entry.call_args_list], [payload])
+        photo_context = photo_entry.call_args_list[0].args[1]
+        self.assertEqual(photo_context.invoked_function_arn, INVOKED_FUNCTION_ARN)
+        self.assertEqual(photo_context.function_name, "photos")
+        packager_entry.assert_not_called()
+        self.assertEqual(backend.pending_invocations(), [])
+
+    def test_skip_the_invocations_that_were_arranged_to_fail(self):
+        """被安排成失敗的呼叫沒有排進佇列：不算 pending，也不執行；只有成功排進佇列的呼叫交給入口"""
+        photo_entry, packager_entry = self.arrange_entries()
+        backend = install_backend_fakes(self)
+        failed_payload = {"_async_worker": True, "_worker_type": "photos", "job_id": "failed"}
+        queued_payload = {"_async_worker": True, "_worker_type": "photos", "job_id": "queued"}
+        backend.lambda_client.fail_next_event_call_with_aws_error("AccessDeniedException", 403)
+        with self.assertRaises(workers.ServiceCallFailure):
+            workers.invoke_async_by_name(EXTRACTION_FUNCTION_NAME, failed_payload)
+        workers.invoke_async_by_name(EXTRACTION_FUNCTION_NAME, queued_payload)
+
+        self.assertEqual([invocation.payload for invocation in backend.pending_invocations()], [queued_payload])
+        executed = backend.run_dispatched_workers()
+
+        self.assertEqual(len(backend.lambda_client.invocations), 2)
+        self.assertEqual([invocation.payload for invocation in executed], [queued_payload])
+        self.assertEqual([call.args[0] for call in photo_entry.call_args_list], [queued_payload])
+        packager_entry.assert_not_called()
+        self.assertEqual(backend.pending_invocations(), [])
+        self.assertEqual(backend.run_dispatched_workers(), [])
 
     def test_fail_for_a_function_arn_it_does_not_know(self):
         """呼叫的函式 ARN 不是原函式也不是打包服務：讓測試失敗，訊息指出 ARN，兩個入口都沒有執行"""

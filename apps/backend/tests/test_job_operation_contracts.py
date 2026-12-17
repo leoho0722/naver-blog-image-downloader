@@ -3,7 +3,8 @@
 範例檔之後也給 Go 的客戶端測試共用，這個檔案確認任務服務的實際行為與範例相符：
 - 每個範例都用全新的替身後端執行：先保存 stored（null 代表不保存），把現在時間固定在 now，再呼叫任務服務的入口；
   回應經過 JSON 來回後要等於 response，保存的任務要等於 stored_after（null 代表 S3 裡沒有這個任務）
-- 每個寫入操作與必須出現的錯誤代號，都至少要有一個範例；少了就失敗，並列出缺少的名稱
+- 每個寫入操作（包括 save_extraction_log）、必須出現的錯誤代號，以及帶 parser 為 regular 的 create 與 claim，
+  都至少要有一個範例；少了就失敗，並列出缺少的名稱
 """
 
 import contextlib
@@ -17,7 +18,7 @@ from flow_wiring import SHARED_JOB_OPERATIONS_PATH, install_backend_fakes, job_s
 import job_service_app
 from data_models import JobServiceErrorCode, JobServiceOperation
 
-# 任務服務的六個寫入操作（data_models.JobServiceOperation 的成員）：每一個都必須至少有一個範例
+# 任務服務的七個寫入操作（data_models.JobServiceOperation 的成員）：每一個都必須至少有一個範例
 WRITE_OPERATIONS = (
     # 提交：任務不存在就建立，已存在就依重送規則回傳下一步
     JobServiceOperation.CREATE,
@@ -31,6 +32,16 @@ WRITE_OPERATIONS = (
     JobServiceOperation.COMPLETE,
     # worker 寫回失敗的結果，或回報解析逾時
     JobServiceOperation.FAIL,
+    # 替認領任務的擷取 worker 保存擷取 log
+    JobServiceOperation.SAVE_EXTRACTION_LOG,
+)
+
+# 必須帶 parser 為 regular 的 create 與 claim 範例：一般任務也要經共用範例，Python 的任務服務與 Go 的測試才會一起決定怎麼處理
+REGULAR_PARSER_OPERATIONS = (
+    # 建立一般任務
+    JobServiceOperation.CREATE,
+    # 認領一般任務
+    JobServiceOperation.CLAIM,
 )
 
 # 每個寫入操作與這些錯誤代號（data_models.JobServiceErrorCode 的成員）都要有範例；unavailable 除外，
@@ -61,23 +72,30 @@ def load_examples() -> list[dict]:
 
 
 def missing_coverage(examples: list[dict]) -> list[str]:
-    """找出範例裡缺少的寫入操作與必須出現的錯誤代號，回傳排序後的名稱清單；沒有缺少時是空清單
+    """找出範例裡缺少的寫入操作、必須出現的錯誤代號與一般任務的範例，回傳排序後的名稱清單；沒有缺少時是空清單
 
-    寫入操作看每個範例的 op；錯誤代號只看回應的 ok 是 false 時 error.code。
-    名稱用字串值，例如少了 claim 的範例時回傳 ["claim"]。
+    寫入操作看每個範例的 op；錯誤代號只看回應的 ok 是 false 時 error.code；
+    一般任務的範例看 create 與 claim 的請求，parser 是不是 "regular"。
+    名稱用字串值，例如少了 claim 的範例時回傳 ["claim"]；少了帶 regular 的 create 範例時回傳 ["create:regular"]。
 
     Args:
-        examples (list[dict]): 範例清單，每筆至少有 op 與 response
+        examples (list[dict]): 範例清單，每筆至少有 op、request 與 response
 
     Returns:
-        list[str]: 缺少的操作與錯誤代號名稱，已排序
+        list[str]: 缺少的操作、錯誤代號與一般任務範例的名稱，已排序
     """
     covered_operations = {example["op"] for example in examples}
     covered_codes = {
         example["response"]["error"]["code"] for example in examples if example["response"].get("ok") is False
     }
+    regular_operations = {example["op"] for example in examples if example["request"].get("parser") == "regular"}
     missing = [operation.value for operation in WRITE_OPERATIONS if operation.value not in covered_operations]
     missing += [code.value for code in REQUIRED_ERROR_CODES if code.value not in covered_codes]
+    missing += [
+        f"{operation.value}:regular"
+        for operation in REGULAR_PARSER_OPERATIONS
+        if operation.value not in regular_operations
+    ]
     return sorted(missing)
 
 
@@ -118,15 +136,29 @@ class JobOperationContractsTest(unittest.TestCase):
         self.assertEqual(duplicated, [], f"有重複的範例名稱：{duplicated}")
 
     def test_cover_every_write_operation_and_code(self):
-        """每個寫入操作與必須出現的錯誤代號，都至少有一個範例；缺少時，失敗訊息會列出缺少的名稱"""
+        """每個寫入操作（包括 save_extraction_log）、必須出現的錯誤代號，以及帶 regular 的 create 與 claim，
+        都至少有一個範例；缺少時，失敗訊息會列出缺少的名稱
+        """
         missing = missing_coverage(load_examples())
-        self.assertEqual(missing, [], f"範例缺少這些寫入操作或錯誤代號：{missing}")
+        self.assertEqual(missing, [], f"範例缺少這些寫入操作、錯誤代號或一般任務範例：{missing}")
 
     # spectra-scenario: backend-job-service / Require an example for every operation and code
     def test_name_a_missing_operation(self):
         """拿掉所有 claim 範例後，missing_coverage 會列出 claim，證明少了操作時上面的覆蓋測試會失敗並列出它"""
         examples = [example for example in load_examples() if example["op"] != "claim"]
         self.assertIn("claim", missing_coverage(examples))
+
+    def test_name_a_missing_save_extraction_log_example(self):
+        """拿掉所有 save_extraction_log 範例後，missing_coverage 會列出 save_extraction_log"""
+        examples = [example for example in load_examples() if example["op"] != "save_extraction_log"]
+        self.assertIn("save_extraction_log", missing_coverage(examples))
+
+    def test_name_a_missing_regular_example(self):
+        """拿掉所有帶 regular 的範例後，missing_coverage 會列出 create 與 claim 各缺一個一般任務範例"""
+        examples = [example for example in load_examples() if example["request"].get("parser") != "regular"]
+        missing = missing_coverage(examples)
+        self.assertIn("create:regular", missing)
+        self.assertIn("claim:regular", missing)
 
     def test_include_a_job_written_by_claim(self):
         """共用任務案例的 claimed_with_token 是由 claim 寫入的任務，帶著非空的認領代號與請求識別碼"""
