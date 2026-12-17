@@ -315,7 +315,7 @@ class CallFailureKindTests(unittest.TestCase):
     """data_models.CallFailureKind：成員名稱與值要和 Go 的 CallFailureKind（job_service_client.go）一致"""
 
     def test_members_and_values_match_go(self):
-        """七個分類的名稱與值固定；Python 沒有用到的 Go 分類（canceled 等）不先列出"""
+        """九個分類的名稱與值固定；Python 沒有用到的 Go 分類（canceled、request_not_built）不先列出"""
         expected = {
             "THROTTLED": "throttled",
             "FUNCTION_ERROR": "function_error",
@@ -324,6 +324,8 @@ class CallFailureKindTests(unittest.TestCase):
             "CONNECTION_ERROR": "connection_error",
             "INVOKE_ERROR": "invoke_error",
             "MALFORMED_RESPONSE": "malformed_response",
+            "UNKNOWN_ERROR_CODE": "unknown_error_code",
+            "REQUEST_TOO_LARGE": "request_too_large",
         }
         self.assertEqual({kind.name: kind.value for kind in CallFailureKind}, expected)
 

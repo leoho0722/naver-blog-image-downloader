@@ -12,6 +12,9 @@
 也不會連到 Naver。
 """
 
+import contextlib
+import io
+import json
 import os
 import unittest
 from collections.abc import Callable
@@ -25,6 +28,7 @@ from flow_fakes import (
     SYNC_RETURNED,
     SYNC_THROTTLED,
     SyncInvocation,
+    event_json_lines,
     response_body,
 )
 from flow_wiring import JOB_SERVICE_FUNCTION_NAME, PACKAGER_FUNCTION_NAME, Backend, install_backend_fakes
@@ -54,6 +58,8 @@ PACKAGE_CREATED_AT = 1_700_000_000
 UNAVAILABLE_RESULT = {"ok": False, "error": {"code": "unavailable", "message": BUSY_MESSAGE, "retryable": True}}
 # 環境變數沒設定時拋出的 RuntimeError 訊息裡會有的環境變數名稱
 FUNCTION_NAME_ENV = "JOB_SERVICE_FUNCTION_NAME"
+# 客戶端每次呼叫任務服務印出的紀錄，事件名稱（spec「Python callers log every job service call」規定的名稱）
+JOB_SERVICE_CALL_EVENT = "job_service_call"
 
 
 def job_key(job_id: str) -> str:
@@ -127,6 +133,30 @@ def get_packageable_event() -> dict:
     return {"op": "get_packageable", "job_id": JOB_ID}
 
 
+def job_service_call_lines(output: io.StringIO) -> list[dict]:
+    """從標準輸出挑出所有 job_service_call 紀錄，解析成 dict，依印出的順序排列
+
+    每筆的 duration_ms 必須是非負整數（毫秒數每次不同，不能直接比對），確認之後從結果拿掉，
+    所以回傳的 dict 只剩可以直接比對的欄位。
+    """
+    lines = []
+    for text in event_json_lines(output.getvalue(), JOB_SERVICE_CALL_EVENT):
+        line = json.loads(text)
+        duration = line.pop("duration_ms")
+        assert isinstance(duration, int) and not isinstance(duration, bool) and duration >= 0, line
+        lines.append(line)
+    return lines
+
+
+def get_packageable_call_line(outcome: str) -> dict:
+    """組出打包服務為 JOB_ID 呼叫 get_packageable 時，預期印出的 job_service_call 紀錄（不含 duration_ms）
+
+    Args:
+        outcome (str): 這次呼叫的 outcome，例如 ok 或 throttled
+    """
+    return {"event": JOB_SERVICE_CALL_EVENT, "op": "get_packageable", "job_id": JOB_ID, "outcome": outcome}
+
+
 def sync_calls_to(backend: Backend, function_name: str) -> list[SyncInvocation]:
     """列出 Lambda 替身收到的同步呼叫裡，呼叫指定函式的那幾次，依發生順序排列
 
@@ -194,6 +224,24 @@ class PackageThroughJobServiceTest(unittest.TestCase):
         self.assertEqual(document["result"]["file_count"], 1)
         self.assertEqual(backend.images.requested_urls, [IMAGE_URLS[0]])
 
+    def test_log_each_call_to_the_job_service(self):
+        """一次打包請求加上它的 worker：打包服務每次呼叫任務服務都印剛好一行 job_service_call，兩次都是 ok
+
+        紀錄是 {"event": "job_service_call", "op": "get_packageable", "job_id": 任務 ID, "outcome": "ok"}，
+        只多一個整數的 duration_ms，沒有 error_code 與 error_http_status。這是 Requirement
+        「Python callers log every job service call」本文的規則，沒有對應的獨立 Scenario，所以沒有 spectra-scenario 標記。
+        """
+        backend = install_backend_fakes(self)
+        seed_completed_job(backend)
+        serve_images(backend)
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            response = backend.request(package_body(indices=[0]))
+            backend.run_dispatched_workers()
+
+        self.assertEqual(response["statusCode"], 202)
+        self.assertEqual(job_service_call_lines(output), [get_packageable_call_line("ok")] * 2)
+
 
 class BusyJobServiceTest(unittest.TestCase):
     """任務服務沒有並行名額、呼叫被拒絕時：打包請求回 HTTP 503，打包 worker 把打包標成 failed"""
@@ -223,6 +271,35 @@ class BusyJobServiceTest(unittest.TestCase):
         self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.s3.keys("packages/"), [])
         self.assertEqual(backend.lambda_client.invocations, [])
+
+    def test_log_a_throttled_call_during_the_package_action(self):
+        """打包請求呼叫任務服務被節流：印剛好一行 job_service_call，outcome 是 throttled
+
+        替身的節流例外沒有 AWS 的錯誤回應，所以沒有 error_code 與 error_http_status。
+        這是 Requirement「Python callers log every job service call」本文的規則，沒有對應的獨立 Scenario，所以沒有標記。
+        """
+        backend = install_backend_fakes(self)
+        seed_completed_job(backend)
+        backend.lambda_client.throttle_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            response = backend.request(package_body())
+
+        self.assertEqual(response["statusCode"], 503)
+        self.assertEqual(job_service_call_lines(output), [get_packageable_call_line("throttled")])
+
+    def test_log_a_throttled_call_during_the_worker(self):
+        """打包 worker 呼叫任務服務被節流：印剛好一行 job_service_call，outcome 是 throttled，沒有其他的呼叫紀錄"""
+        backend = install_backend_fakes(self)
+        seed_completed_job(backend)
+        serve_images(backend)
+        seed_processing_package(backend)
+        backend.lambda_client.throttle_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            backend.handle_event(worker_event(WORKER_PACKAGE_ID, JOB_ID, [0]))
+
+        self.assertEqual(job_service_call_lines(output), [get_packageable_call_line("throttled")])
 
     # spectra-scenario: backend-image-packaging / Handle a busy job service
     # spectra-scenario: backend-image-packaging / Handle a busy job service / Busy job service outcomes

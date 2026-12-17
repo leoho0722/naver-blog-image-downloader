@@ -9,8 +9,8 @@
 - 接到後端的真實流向：workers.invoke_sync 經 Lambda 替身呼叫打包服務與任務服務的入口，各種失敗對應成 workers 的例外；
   workers.invoke_async_by_name 以環境裡的名稱呼叫照片函式，各種安排的失敗對應成 ServiceCallFailure
 - 任務服務的處理函式用自己的 log 清單：呼叫端在同一個行程裡收集的紀錄，不會被任務服務入口的清空動作清掉
-- flow_wiring 的入口分派：run_dispatched_workers 依函式 ARN 或照片函式的名稱選入口（跳過失敗的呼叫），
-  handle_event 依 worker 事件類型選入口
+- flow_wiring 的入口分派：run_dispatched_workers 依函式 ARN 或名稱選入口（跳過失敗的呼叫），
+  任務服務的非同步呼叫也交給它的入口；handle_event 依 worker 事件類型選入口
 """
 
 import json
@@ -33,6 +33,7 @@ from flow_fakes import (
     FakeLambda,
     FakeTooManyRequestsException,
     api_request,
+    freeze_time,
     lambda_client_error,
     lambda_context,
     lambda_read_timeout_error,
@@ -46,6 +47,7 @@ from flow_wiring import (
     Entry,
     install_backend_fakes,
     job_service_context,
+    load_shared_job_cases,
 )
 
 import helper
@@ -72,6 +74,9 @@ CALLER_ENTRY_MESSAGE = "caller-entry"
 CALLER_LATER_ENTRY_MESSAGE = "caller-later-entry"
 # 任務服務記下 AI 欄位格式錯誤時，那筆紀錄訊息裡的關鍵字：用來認出任務服務自己的紀錄
 JOB_SERVICE_ENTRY_KEYWORD = "AI 欄位格式錯誤"
+# 測試 complete 時固定的現在時間，早於共用任務案例 claimed_with_token 的期限（1900000480），
+# 這樣 complete 才會照常寫入結果，而不是因為逾期被拒絕
+NOW_BEFORE_EXPIRY = 1900000300
 
 
 @dataclass
@@ -104,6 +109,32 @@ def arrange_for_function(fake: FakeLambda, kind: str, function_name: str | None)
 def async_invoke(fake: FakeLambda, payload: Any, function_name: str = FUNCTION_NAME) -> dict:
     """以 Event 呼叫 Lambda 替身，與 workers.invoke_async 送出的方式相同"""
     return fake.invoke(FunctionName=function_name, InvocationType="Event", Payload=json.dumps(payload))
+
+
+def caller_debug_messages() -> list[str]:
+    """呼叫端 log 清單裡 debug_print 記下的文字，依記下的順序排列
+
+    呼叫端經 jobs.client 呼叫任務服務時，客戶端自己也會以 log_event 記下一筆 job_service_call
+    （沒有 message 欄位）；這裡只比對 debug 文字，看呼叫端的紀錄有沒有被任務服務清掉或混進任務服務的紀錄。
+    """
+    return [entry["message"] for entry in helper.get_logs() if "message" in entry]
+
+
+def complete_request_for(job: dict) -> dict:
+    """擷取 worker 寫回結果的 complete 請求，任務 ID 與認領代號取自已認領的任務"""
+    return {
+        "op": "complete",
+        "job_id": job["job_id"],
+        "claim_token": job["worker_claim_token"],
+        "result": {
+            "total_images": 1,
+            "successful_downloads": 1,
+            "failure_downloads": 0,
+            "image_urls": ["https://blogfiles.pstatic.net/fixture/a.jpg?type=w3840"],
+            "errors": [],
+            "elapsed_time": 1.5,
+        },
+    }
 
 
 class FakeLambdaSyncCallTest(unittest.TestCase):
@@ -844,7 +875,7 @@ class JobServiceLogScopeThroughFakeTest(unittest.TestCase):
         with self.assertRaises(MalformedJobError):
             job_client.get_packageable(JOB_ID)
 
-        caller_messages = [entry.get("message") for entry in helper.get_logs()]
+        caller_messages = caller_debug_messages()
         self.assertEqual(caller_messages, [CALLER_ENTRY_MESSAGE], "呼叫端的紀錄要留著，任務服務的紀錄不能混進來")
         job_service_messages = [entry.get("message") for entry in job_service_logs]
         self.assertEqual(len(job_service_messages), 1, "任務服務應該只記下自己的那一筆紀錄")
@@ -861,8 +892,7 @@ class JobServiceLogScopeThroughFakeTest(unittest.TestCase):
             job_client.get_packageable(JOB_ID)
         helper.debug_print(CALLER_LATER_ENTRY_MESSAGE)
 
-        caller_messages = [entry.get("message") for entry in helper.get_logs()]
-        self.assertEqual(caller_messages, [CALLER_ENTRY_MESSAGE, CALLER_LATER_ENTRY_MESSAGE])
+        self.assertEqual(caller_debug_messages(), [CALLER_ENTRY_MESSAGE, CALLER_LATER_ENTRY_MESSAGE])
 
     def test_restore_the_log_list_of_the_caller_when_the_job_service_fails(self):
         """任務服務以函式錯誤結束（讀任務時 S3 回 AccessDenied）：呼叫端的紀錄一樣留著，之後也繼續收集"""
@@ -972,6 +1002,57 @@ class RunDispatchedWorkersTest(unittest.TestCase):
         self.assertIn(unknown_arn, str(raised.exception))
         photo_entry.assert_not_called()
         packager_entry.assert_not_called()
+
+    def test_hand_an_invocation_addressed_to_the_job_service_to_the_job_service_entry(self):
+        """送給任務服務的非同步呼叫交給任務服務入口，用名稱或 ARN 送來都一樣
+
+        擷取 worker 寫回的 complete 就是這種呼叫。任務真的寫成 completed，
+        呼叫端在呼叫之前記下的 log 也留著，不會被任務服務入口的清空動作清掉。
+        """
+        self.addCleanup(helper.clear_logs)
+        for function_name in (JOB_SERVICE_FUNCTION_NAME, JOB_SERVICE_FUNCTION_ARN):
+            with self.subTest(function_name=function_name):
+                helper.clear_logs()
+                backend = install_backend_fakes(self)
+                freeze_time(self, NOW_BEFORE_EXPIRY)
+                job = load_shared_job_cases()["claimed_with_token"]
+                key = f"jobs/{job['job_id']}/{job['job_id']}_results.json"
+                backend.s3.seed_json(key, job)
+                helper.debug_print(CALLER_ENTRY_MESSAGE)
+                request = complete_request_for(job)
+                workers.invoke_async_by_name(function_name, request)
+
+                executed = backend.run_dispatched_workers()
+
+                self.assertEqual([invocation.function_name for invocation in executed], [function_name])
+                stored = backend.s3.read_json(key)
+                self.assertEqual(stored["status"], "completed")
+                self.assertEqual(stored["result"], request["result"])
+                caller_messages = [entry.get("message") for entry in helper.get_logs()]
+                self.assertEqual(caller_messages, [CALLER_ENTRY_MESSAGE], "任務服務入口不能清掉呼叫端的紀錄")
+
+    def test_raise_and_skip_a_job_service_call_that_was_arranged_to_be_rejected(self):
+        """送給任務服務的非同步呼叫被 AWS 拒絕：呼叫端拿到 ServiceCallFailure，沒有排進佇列
+
+        run_dispatched_workers 不執行它，pending_invocations 也不算它，任務維持處理中。
+        """
+        backend = install_backend_fakes(self)
+        job = load_shared_job_cases()["claimed_with_token"]
+        key = f"jobs/{job['job_id']}/{job['job_id']}_results.json"
+        backend.s3.seed_json(key, job)
+        backend.lambda_client.fail_next_event_call_with_aws_error(
+            "AccessDeniedException", 403, function_name=JOB_SERVICE_FUNCTION_NAME
+        )
+
+        with self.assertRaises(workers.ServiceCallFailure):
+            workers.invoke_async_by_name(JOB_SERVICE_FUNCTION_NAME, complete_request_for(job))
+
+        # 這次嘗試仍記進 invocations（error 有值），但沒有排進佇列
+        [attempt] = backend.lambda_client.invocations
+        self.assertIsNotNone(attempt.error)
+        self.assertEqual(backend.pending_invocations(), [])
+        self.assertEqual(backend.run_dispatched_workers(), [])
+        self.assertEqual(backend.s3.read_json(key)["status"], "processing")
 
 
 # handle_event 依事件選擇入口的案例：每一列是子測試名稱、事件，以及預期收到事件的入口（photo 或 packager）；

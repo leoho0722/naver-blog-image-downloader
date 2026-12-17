@@ -65,8 +65,9 @@ os.environ["PACKAGER_FUNCTION_NAME"] = PACKAGER_FUNCTION_NAME
 # 任務服務函式的名稱：和原函式的名稱 photos、打包服務的名稱 packager 都不同，測試才分得出事件送到了哪一支函式
 JOB_SERVICE_FUNCTION_NAME = "job-service"
 
-# 任務服務函式的 ARN：和原函式、打包服務的 ARN 都不同。任務服務不使用 context，也沒有非同步呼叫，
-# 這個值只是讓它的 context 完整，與另外兩支函式的 context 形狀一致
+# 任務服務函式的 ARN：和原函式、打包服務的 ARN 都不同。任務服務不使用 context，這個值只是讓它的 context 完整，
+# 與另外兩支函式的 context 形狀一致。擷取 worker 會以非同步呼叫送 complete 與 fail 給任務服務，
+# run_dispatched_workers 依函式名稱或這個 ARN 都把非同步呼叫交給任務服務的入口
 JOB_SERVICE_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:job-service"
 
 # 正式模板為打包服務函式設定的 JOB_SERVICE_FUNCTION_NAME：打包服務以這個名稱同步呼叫任務服務。
@@ -218,12 +219,13 @@ class Backend:
 
         每個呼叫依它的函式名稱或 ARN 交給對應的入口：原函式的 ARN（照片函式自己派送的 worker），
         或照片函式的名稱 EXTRACTION_FUNCTION_NAME（任務服務派送的擷取 worker），都交給原函式的入口；
-        打包服務的 ARN 交給打包服務的入口，與正式環境「事件送到被呼叫的那支函式」相同。
-        任務服務沒有非同步呼叫（它只收同步呼叫，沒有背景 worker），所以這裡不處理它的名稱。
+        打包服務的 ARN 交給打包服務的入口；任務服務的名稱 JOB_SERVICE_FUNCTION_NAME 與 JOB_SERVICE_FUNCTION_ARN
+        交給任務服務的入口，執行時用任務服務自己的 log 清單（見 _invoke_job_service）。擷取 worker 寫回結果時，
+        就是以非同步呼叫送 complete 與 fail 給任務服務。以上都與正式環境「事件送到被呼叫的那支函式」相同。
         被安排成失敗的呼叫（error 有值）沒有排進佇列，跳過它，不執行，也不放進回傳的清單。
 
         Raises:
-            AssertionError: 呼叫的函式名稱或 ARN 不是原函式也不是打包服務，測試不知道該交給哪個入口
+            AssertionError: 呼叫的函式名稱或 ARN 不是原函式、打包服務，也不是任務服務，測試不知道該交給哪個入口
         """
         executed = []
         while self._executed_invocations < len(self.lambda_client.invocations):
@@ -235,6 +237,8 @@ class Backend:
                 app.lambda_handler(invocation.payload, lambda_context())
             elif invocation.function_name == PACKAGER_FUNCTION_ARN:
                 packager_app.lambda_handler(invocation.payload, packager_context())
+            elif invocation.function_name in (JOB_SERVICE_FUNCTION_NAME, JOB_SERVICE_FUNCTION_ARN):
+                _invoke_job_service(invocation.payload)
             else:
                 raise AssertionError(f"測試不知道要把送給 {invocation.function_name} 的非同步呼叫交給哪個入口")
             executed.append(invocation)
@@ -257,7 +261,8 @@ def _invoke_packager(event: Any) -> Any:
 def _invoke_job_service(event: Any) -> Any:
     """任務服務在 Lambda 替身上的處理函式：以任務服務自己的 context 與自己的 log 清單執行任務服務的入口
 
-    打包服務同步呼叫任務服務時，Lambda 替身會執行這個函式，與正式環境直接執行任務服務函式的流向相同。
+    打包服務同步呼叫任務服務時，以及 run_dispatched_workers 執行擷取 worker 送來的非同步呼叫時，
+    Lambda 替身都會執行這個函式，與正式環境直接執行任務服務函式的流向相同。
 
     執行期間以 mock.patch.object(helper, "_logs", []) 換上一份新的 log 清單，結束（含拋出例外）後還原。
     原因：正式環境的任務服務在另一個行程，它入口的 helper.clear_logs() 不會清掉呼叫端（例如打包 worker）收集的紀錄。
@@ -285,6 +290,8 @@ def install_backend_fakes(test_case) -> Backend:
       而且執行期間用任務服務自己的 log 清單，不清掉呼叫端的紀錄（見 _invoke_job_service）
     - 任務服務以 EXTRACTION_FUNCTION_NAME 非同步呼叫照片函式時，Lambda 替身只記錄（invocations），
       不執行任何東西；run_dispatched_workers 再把它交給原函式的入口
+    - 擷取 worker 以非同步呼叫送來的 complete 與 fail：Lambda 替身同樣只記錄，run_dispatched_workers 再把它交給
+      任務服務的入口，執行期間用任務服務自己的 log 清單（見 _invoke_job_service）
     - 擷取模組（extraction.naver）的 Playwright 擷取函式換成擷取替身
     - httpx.AsyncClient 換成走替身傳輸層的用戶端
     - 系統暫存目錄（tempfile.tempdir）換成這個測試自己的暫存目錄：擷取 worker 每次執行都會清理並量測它，

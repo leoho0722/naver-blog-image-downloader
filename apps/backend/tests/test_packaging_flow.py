@@ -114,6 +114,8 @@ REGULAR_PROCESSING_MESSAGE = "照片擷取尚未完成，請稍後再試。"
 REGULAR_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重新提交文章。"
 # 圖片網址或轉址目的地被核准主機檢查擋下時，寫進標準輸出與打包 log 的事件名稱
 BLOCKED_EVENT = "image_host_blocked"
+# 打包服務每次呼叫任務服務時印的紀錄事件名稱（jobs.client 的 job_service_call）
+JOB_SERVICE_CALL_EVENT = "job_service_call"
 # 入口忽略 worker 事件時，寫進標準輸出的那一行紀錄的事件名稱
 IGNORED_EVENT = "worker_event_ignored"
 # 打包 log 存不進 S3 時，worker 印到標準輸出的事件名稱
@@ -1479,8 +1481,11 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
                     {"stage": blocked_case.stage, "scheme": blocked_case.scheme, "host": blocked_case.host},
                 )
                 if debug_mode is None:
-                    # 沒有開 debug：標準輸出只有這一行紀錄，沒有 [DEBUG] 前綴的純文字
-                    self.assertEqual(output.splitlines(), event_json_lines(output, BLOCKED_EVENT))
+                    # 沒有開 debug：標準輸出只有 JSON 紀錄，沒有 [DEBUG] 前綴的純文字；
+                    # 除了這一行被擋的紀錄，還有打包服務呼叫任務服務時印的 job_service_call（每次呼叫一行）
+                    blocked_lines = event_json_lines(output, BLOCKED_EVENT)
+                    call_lines = event_json_lines(output, JOB_SERVICE_CALL_EVENT)
+                    self.assertCountEqual(output.splitlines(), blocked_lines + call_lines)
                 else:
                     self.assertIn("[DEBUG]", output)
 
