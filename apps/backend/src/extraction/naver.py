@@ -510,7 +510,7 @@ def _mark_job_timed_out(job_id: str, claim_token: str, write_claim: _WriteClaim)
             stopped_count = browser_cleanup.stop_leftover_browsers()
             helper.debug_print(f"任務 {job_id} 逾時，已停止 {stopped_count} 個瀏覽器行程")
         except Exception as e:
-            helper.debug_print(f"任務 {job_id} 逾時後停止瀏覽器行程時發生錯誤: {e}")
+            helper.debug_print(f"任務 {job_id} 逾時後停止瀏覽器行程時發生錯誤: {type(e).__name__}")
 
         _save_extraction_log(job_id, claim_token)
     finally:

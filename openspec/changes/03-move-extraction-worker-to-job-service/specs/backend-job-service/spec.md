@@ -17,7 +17,7 @@ Each invocation of the job service function made by Python's job service client 
 - `connection_error`: the Lambda service could not be reached.
 - `invoke_error`: any other AWS error.
 
-A retried invocation SHALL print its own line. The line SHALL NOT contain the request's `result`, `logs`, `blog_url`, `claim_token`, the function name or ARN, or the text of an error message.
+Each invocation that the caller sends SHALL print its own line, so a `claim` that the worker sends again with the same token prints a second line. Retries that the AWS SDK makes inside one invocation, such as the second attempt of an asynchronous `complete` or `fail`, belong to that invocation and SHALL NOT print another line. The line SHALL NOT contain the request's `result`, `logs`, `blog_url`, `claim_token`, the function name or ARN, or the text of an error message.
 
 #### Scenario: Log each job service call of the extraction worker
 

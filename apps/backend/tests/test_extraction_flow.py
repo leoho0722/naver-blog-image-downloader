@@ -1102,7 +1102,6 @@ class ExtractionFlowTest(unittest.TestCase):
                 self.assertEqual(log_writes[0].params["ContentType"], "application/json")
                 self.assert_single_bucket(backend)
 
-    # spectra-scenario: backend-photo-extraction / Skip a job that the worker cannot claim
     # spectra-scenario: backend-job-service / Log each job service call of the extraction worker
     def test_log_each_job_service_call_of_the_extraction_worker(self):
         """處理中的一般任務、擷取回傳 2 個網址時，標準輸出依序有 claim（ok）、complete（queued）、save_extraction_log（ok）三行
@@ -1124,6 +1123,7 @@ class ExtractionFlowTest(unittest.TestCase):
                 # bool 是 int 的子類別，要另外排除
                 self.assertIs(type(line["duration_ms"]), int)
 
+    # spectra-scenario: backend-photo-extraction / Skip a job that the worker cannot claim
     # spectra-scenario: backend-photo-extraction / Skip a job that the worker cannot claim / jobs the worker skips
     def test_skip_a_job_that_the_worker_cannot_claim(self):
         """認領不到任務時：不擷取、不啟動瀏覽器，任務服務只收到 claim，任務與前一次執行的 log 都不變，正常結束，只印一行略過紀錄"""
