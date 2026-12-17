@@ -160,7 +160,7 @@ tests:
 ---
 ### Requirement: Platform CD deploys the shared infrastructure through CloudFormation
 
-The platform release line SHALL keep its semantic version in `infra/platform/VERSION` and its CloudFormation templates under `infra/platform/`, namely the photo storage template at `infra/platform/photo-storage.yaml` and the API Gateway template at `infra/platform/api-gateway.yaml`, while its parameter files SHALL stay under `infra/params/`. When Platform CI succeeds for a push to `main` and the platform version has no `platform-v<version>` tag, the Platform CD workflow SHALL check out the commit that Platform CI verified and update the production photo storage stack and then the production API Gateway stack through the production deployment role and the production execution role, passing each template and its production parameter file from that commit, without building, loading, or pushing any image, and SHALL NOT update the production photo resources stack or the production AI parser stack. When the production photo storage stack update fails, the workflow SHALL NOT update the production API Gateway stack. The workflow SHALL create the `platform-v<version>` tag and Release on the deployed commit only after both stack updates succeed. When the platform version already has a tag, the workflow SHALL succeed without updating a stack or creating a tag or Release, and SHALL report in notices that the version is already released and, for each of the platform template directory and the production parameter files of the photo storage and API Gateway stacks, whether that path changed since the release tag, and SHALL report a warning when the deployed content of the verified commit differs from that of the commit the release tag points to, as defined by the requirement "Release workflows deploy only the latest content of a version". When the platform version of the verified commit has no tag and differs from the version declared on the latest `main`, the workflow SHALL fail without updating a stack. When that version has no tag and equals the version declared on the latest `main` but the deployed content of the verified commit differs from that of the latest `main`, the workflow SHALL fail without updating a stack as defined by the requirement "Release workflows deploy only the latest content of a version". Runs of the Platform CD workflow SHALL be serialized as whole runs in a group of their own, so that they neither wait for nor replace Backend CD or Backend Go CD runs. Platform CI SHALL be triggered by the same path filters for pushes to `main` as for pull requests, covering the platform templates and version file, the parameter files of the photo storage and API Gateway stacks in both environments, the platform contract checks, and the contract root package, and SHALL lint the platform templates and run their contract checks before deployment; those checks SHALL confirm that the bucket-name export of the photo storage template is the name that the photo resources and AI parser templates import. Changes to the photo storage template or its parameter files SHALL NOT trigger Backend CI or Backend Go CI. Platform CI SHALL only read the repository and SHALL NOT deploy anything.
+The platform release line SHALL keep its semantic version in `infra/platform/VERSION` and its CloudFormation templates under `infra/platform/`, namely the photo storage template at `infra/platform/photo-storage.yaml` and the API Gateway template at `infra/platform/api-gateway.yaml`, while its parameter files SHALL stay under `infra/params/`. When Platform CI succeeds for a push to `main` and the platform version has no `platform-v<version>` tag, the Platform CD workflow SHALL check out the commit that Platform CI verified and update the production photo storage stack and then the production API Gateway stack through the production deployment role and the production execution role, passing each template and its production parameter file from that commit, without building, loading, or pushing any image, and SHALL NOT update the production photo resources stack or the production AI parser stack. When the production photo storage stack update fails, the workflow SHALL NOT update the production API Gateway stack. The workflow SHALL create the `platform-v<version>` tag and Release on the deployed commit only after both stack updates succeed. When the platform version already has a tag, the workflow SHALL succeed without updating a stack or creating a tag or Release, and SHALL report in notices that the version is already released and, for each of the platform template directory and the production parameter files of the photo storage and API Gateway stacks, whether that path changed since the release tag, and SHALL report a warning when the deployed content of the verified commit differs from that of the commit the release tag points to, as defined by the requirement "Release workflows deploy only the latest content of a version". When the platform version of the verified commit has no tag and differs from the version declared on the latest `main`, the workflow SHALL fail without updating a stack. When that version has no tag and equals the version declared on the latest `main` but the deployed content of the verified commit differs from that of the latest `main`, the workflow SHALL fail without updating a stack as defined by the requirement "Release workflows deploy only the latest content of a version". Runs of the Platform CD workflow SHALL be serialized as whole runs in a group of their own, so that they neither wait for nor replace Backend CD or Backend Go CD runs. Platform CI SHALL be triggered by the same path filters for pushes to `main` as for pull requests, covering the platform templates and version file, the parameter files of the photo storage and API Gateway stacks in both environments, the platform contract checks, and the contract root package, and SHALL lint the platform templates and run their contract checks before deployment; those checks SHALL confirm that the bucket-name export of the photo storage template is the name that the photo resources template imports and that the AI parser template imports nothing from the photo storage template. Changes to the photo storage template or its parameter files SHALL NOT trigger Backend CI or Backend Go CI. Platform CI SHALL only read the repository and SHALL NOT deploy anything.
 
 #### Scenario: Release a platform version
 
@@ -188,7 +188,7 @@ The platform release line SHALL keep its semantic version in `infra/platform/VER
 #### Scenario: Leave both function release lines untouched by photo storage changes
 
 - **WHEN** a commit that changes only `infra/platform/photo-storage.yaml` is merged to `main`
-- **THEN** neither Backend CI nor Backend Go CI runs, and Platform CI lints the template and confirms that its bucket-name export is the name that `infra/photo-resources.yaml` and `infra/ai-parser.yaml` import
+- **THEN** neither Backend CI nor Backend Go CI runs, and Platform CI lints the template and confirms that its bucket-name export is the name that `infra/photo-resources.yaml` imports and that `infra/ai-parser.yaml` imports nothing from it
 
 #### Scenario: Do not release the platform after a failed stack update
 
@@ -203,8 +203,8 @@ The platform release line SHALL keep its semantic version in `infra/platform/VER
 
 
 <!-- @trace
-source: block-stale-same-version-release
-updated: 2026-12-13
+source: 02-switch-go-to-job-service
+updated: 2026-12-17
 code:
   - .github/workflows/backend-cd.yml
   - .github/workflows/backend-go-cd.yml
@@ -214,9 +214,23 @@ code:
   - .github/workflows/platform-ci.yml
   - .github/workflows/release-component.yml
   - CLAUDE.md
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
   - apps/backend-go/VERSION
+  - apps/backend-go/go.mod
+  - apps/backend-go/go.sum
+  - apps/backend-go/http.go
+  - apps/backend-go/job_service_client.go
+  - apps/backend-go/job_store.go
+  - apps/backend-go/main.go
+  - apps/backend-go/parser.go
+  - apps/backend-go/submission.go
+  - apps/backend-go/worker.go
+  - apps/backend/CLAUDE.md
   - apps/backend/pyproject.toml
   - apps/backend/uv.lock
+  - contracts/job/README.md
+  - contracts/job/operations.json
   - infra/README.md
   - infra/ai-parser.yaml
   - infra/contract/aiparser/doc.go
@@ -235,6 +249,17 @@ code:
   - infra/platform/VERSION
   - infra/platform/photo-storage.yaml
 tests:
+  - apps/backend-go/dispatch_test.go
+  - apps/backend-go/helpers_test.go
+  - apps/backend-go/http_test.go
+  - apps/backend-go/infra_contract_test.go
+  - apps/backend-go/job_service_client_test.go
+  - apps/backend-go/job_state_test.go
+  - apps/backend-go/observability_test.go
+  - apps/backend-go/parser_test.go
+  - apps/backend-go/secret_test.go
+  - apps/backend-go/submission_test.go
+  - apps/backend-go/worker_claim_test.go
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/aiparser/helpers_test.go
