@@ -116,7 +116,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 > 任務服務接收一般任務（change `02-accept-regular-jobs-in-job-service`，後端 2.4.1）只有一個 PR，不必排順序，因為新能力都還沒有呼叫者：模板只多兩處，任務服務角色多了呼叫照片函式的權限（Sid `LambdaExtractionInvoke`），任務服務函式多了環境變數 `EXTRACTION_FUNCTION_NAME`，其餘是程式。API Gateway 的模板（`infra/platform/api-gateway.yaml`）不變。照片函式的擷取 worker 改用任務服務是 change `03-move-extraction-worker-to-job-service`（後端 2.5.0，見下一段），API Gateway 的路由切換（change `05-point-photo-route-at-job-service`）還沒有做。步驟與預覽變更清單見 [`infra/README.md`](../../infra/README.md)。
 
-> 擷取 worker 改經任務服務（change `03-move-extraction-worker-to-job-service`，後端 2.5.0）只有一個 PR，單獨演練與上線：模板只多兩處，照片函式的角色多了呼叫任務服務的權限（Sid `LambdaJobServiceInvoke`），照片函式多了環境變數 `JOB_SERVICE_FUNCTION_NAME`；其餘是程式。照片函式的 S3 權限（`jobs/*`）保留到 change `06-retire-photo-function-routes`，因為舊的提交與狀態查詢還在照片函式裡讀寫 `jobs/`，部署當下還在執行的舊 worker 也會直接寫 `jobs/`。回復的做法是 revert 這個 PR 並再 bump 後端 patch：舊 worker 直接讀寫 `jobs/`，S3 權限仍在，所以回復是安全的。步驟與預覽變更清單見 [`infra/README.md`](../../infra/README.md) 的「擷取 worker 改經任務服務的部署」。
+> 擷取 worker 改經任務服務（change `03-move-extraction-worker-to-job-service`，後端 2.5.0）只有一個 PR，單獨演練與上線：模板只多兩處，照片函式的角色多了呼叫任務服務的權限（Sid `LambdaJobServiceInvoke`），照片函式多了環境變數 `JOB_SERVICE_FUNCTION_NAME`；其餘是程式。照片函式的 S3 權限（`jobs/*`）保留到 change `06-retire-photo-function-routes`，因為舊的提交與狀態查詢還在照片函式裡讀寫 `jobs/`，部署當下還在執行的舊 worker 也會直接寫 `jobs/`。回復的做法是 revert 這個 PR，再把後端版號改成比最新的 `backend-v*` tag 更新的 patch（2.5.0 之後沒有別的版本時，在 `apps/backend` 執行 `uv version 2.5.1`；revert 之後檔案裡是 2.4.1，不要用 `uv version --bump patch`）：舊 worker 直接讀寫 `jobs/`，S3 權限仍在，所以回復是安全的。步驟與預覽變更清單見 [`infra/README.md`](../../infra/README.md) 的「擷取 worker 改經任務服務的部署」。
 
 ## API 使用方式
 

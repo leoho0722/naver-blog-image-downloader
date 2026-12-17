@@ -309,7 +309,7 @@ worker 只從事件取 `job_id`，網址取自 `claim` 回傳的任務，再經 
 1. 實作與驗證：任務 1.1–1.9。
 2. 測試環境演練（任務 2.1）與正式環境變更清單預覽（任務 2.2）。
 3. 開 PR、審查、合併（任務 2.3）。Backend CD 部署 `backend-v2.5.0`，之後做正式確認。
-4. **回復**：revert 這個 PR 並 bump patch。
+4. **回復**：revert 這個 PR，再把後端版號改成比最新的 `backend-v*` tag 更新的 patch（2.5.0 之後沒有別的版本時是 2.5.1，在 `apps/backend` 執行 `uv version 2.5.1`；revert 之後檔案裡是 2.4.1，不要用 `uv version --bump patch`，會得到比已部署的 2.5.0 還舊的 2.4.2，見 `infra/README.md` 的「標準回復」）。
    - 舊 worker 直接讀寫 `jobs/`，照片函式的 S3 權限仍在，所以回復安全。
    - 回復後 `JOB_SERVICE_FUNCTION_NAME` 與呼叫權限也一起移除，舊程式不使用它們。
    - 已由新 worker 認領的任務帶著 `worker_claim_token`，舊 worker 不看這個欄位，照常寫回。
