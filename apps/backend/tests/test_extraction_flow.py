@@ -1103,6 +1103,27 @@ class ExtractionFlowTest(unittest.TestCase):
                 self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-photo-extraction / Skip a job that the worker cannot claim
+    # spectra-scenario: backend-job-service / Log each job service call of the extraction worker
+    def test_log_each_job_service_call_of_the_extraction_worker(self):
+        """處理中的一般任務、擷取回傳 2 個網址時，標準輸出依序有 claim（ok）、complete（queued）、save_extraction_log（ok）三行
+        job_service_call，每行都帶這個任務的 job_id 與整數的 duration_ms"""
+        backend = install_backend_fakes(self)
+        self.seed_processing_job(backend)
+        backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS, elapsed_time=RAW_ELAPSED_TIME)
+
+        output = self.run_worker(backend, worker_event(STORED_JOB_ID))
+
+        call_lines = logged_events(output, JOB_SERVICE_CALL_EVENT)
+        self.assertEqual(
+            [(line["op"], line["outcome"]) for line in call_lines],
+            [("claim", "ok"), ("complete", "queued"), ("save_extraction_log", "ok")],
+        )
+        for line in call_lines:
+            with self.subTest(operation=line["op"]):
+                self.assertEqual(line["job_id"], STORED_JOB_ID)
+                # bool 是 int 的子類別，要另外排除
+                self.assertIs(type(line["duration_ms"]), int)
+
     # spectra-scenario: backend-photo-extraction / Skip a job that the worker cannot claim / jobs the worker skips
     def test_skip_a_job_that_the_worker_cannot_claim(self):
         """認領不到任務時：不擷取、不啟動瀏覽器，任務服務只收到 claim，任務與前一次執行的 log 都不變，正常結束，只印一行略過紀錄"""

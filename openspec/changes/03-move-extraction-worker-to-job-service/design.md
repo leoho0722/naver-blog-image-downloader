@@ -291,7 +291,7 @@ worker 只從事件取 `job_id`，網址取自 `claim` 回傳的任務，再經 
 
 ## Risks / Trade-offs
 
-- [每個一般任務多出 3 次同步與 1 次非同步的任務服務呼叫，和 `GET /api/jobs/{job_id}` 的輪詢共用任務服務的並行名額（帳戶上限 10）]：
+- [每個一般任務多出 2 次同步（`claim`、`save_extraction_log`；`claim` 結果不明時再多 1 次）與 1 次非同步（`complete` 或 `fail`）的任務服務呼叫，和 `GET /api/jobs/{job_id}` 的輪詢共用任務服務的並行名額（帳戶上限 10）]：
   - `claim` 被節流時交給 Lambda 重送；`complete` 送出後才被節流，由 Lambda 的非同步重試處理。
   - 沿用 #70 的三個觀察訊號：
     1. 任務服務日誌群組的 `job_result_ignored`（`op = "complete"`、`parser = "ai"`，且 `expired` 或 `not_processing` 加 `status = "failed"`）；一般任務的同類紀錄另外看。

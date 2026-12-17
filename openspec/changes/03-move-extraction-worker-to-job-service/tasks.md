@@ -58,7 +58,7 @@
   - **合約測試**：`infra/contract/shared/photo_resources_test.go` 的 `TestJobServiceFunctionNameOnlyOnPackager` 改成只有打包服務與照片函式有；照片函式能呼叫的對象斷言改成剛好是自己、打包服務與任務服務（spec「Test extraction infrastructure can be provisioned independently」的 Limit what the test Python role can invoke）；`S3JobStorage` 仍在。
 
   驗證：在 devcontainer 的 `infra/contract` 執行 `gofmt -l .`、`go vet ./...`、`go test -race -count=1 ./...`，並執行 `cfn-lint infra/photo-resources.yaml`，全部通過。
-- [ ] 1.9 [after: 1.5, 1.6, 1.7, 1.8] 依設計「Python minor，單獨演練與上線」更新版號與文件：
+- [x] 1.9 [after: 1.5, 1.6, 1.7, 1.8] 依設計「Python minor，單獨演練與上線」更新版號與文件：
   - **版號**：在 `apps/backend` 執行 `uv version --bump minor`，得到 2.5.0。
   - **`apps/backend/CLAUDE.md`**：
     - 擷取 worker 的流程、`jobs.client` 的新函式、`job_service_call`、`extraction_log_not_saved`、`result_too_large`、`extraction_skipped` 的新原因。
