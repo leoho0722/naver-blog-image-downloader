@@ -55,6 +55,7 @@ describe("url-validator", () => {
     // spectra-scenario: web-app-foundation / Reject a URL that does not point to a single article / article URL forms
     // spectra-scenario: web-app-foundation / Check the validator against the shared cases
     // spectra-scenario: photo-jobs / Every implementation agrees on the shared cases
+    // spectra-scenario: photo-jobs / Reject a URL that is not a single article or uses an unusual spelling
     // spectra-scenario: photo-jobs / Reject a URL that is not a single article or uses an unusual spelling / rejected URLs that an implementation accepted before this rule was shared
     it.each(SHARED_BLOG_URL_CASES)("isValid 與共用檔一致：$note", (item) => {
       expect(isValid(item.input), `網址：${item.input}`).toBe(

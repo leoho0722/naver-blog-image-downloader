@@ -307,7 +307,9 @@ func TestNormalizeBlogURLAcceptsHostAndQueryVariants(t *testing.T) {
 // 案例的 normalized 是網址時，必須回傳同一個正規網址；是 null 時，必須回傳錯誤，而且不能同時回傳網址。
 // Python 與 Web 的測試讀同一份檔案，三邊對每個案例得到相同的判斷。
 // spectra-scenario: photo-jobs / Every implementation agrees on the shared cases
+// spectra-scenario: photo-jobs / Normalize the supported spellings of an article
 // spectra-scenario: photo-jobs / Normalize the supported spellings of an article / accepted article URLs
+// spectra-scenario: photo-jobs / Reject a URL that is not a single article or uses an unusual spelling
 // spectra-scenario: photo-jobs / Reject a URL that is not a single article or uses an unusual spelling / rejected URLs that an implementation accepted before this rule was shared
 func TestNormalizeBlogURLMatchesSharedCases(t *testing.T) {
 	for index, testCase := range loadSharedBlogURLCases(t) {
@@ -382,6 +384,7 @@ func TestSubmitRejectsNonArticleAndUnsafeURLShapesWithBadRequest(t *testing.T) {
 // TestSubmitRejectsSpellingsThatTheWebRejects 驗證規格範例「spellings that Go accepted before the rule was shared」的每一列：
 // 這六種寫法在套用共用規則之前，會通過 url.Parse 而被受理；現在經提交入口都回 400 與白話說明 (請貼上單篇文章的網址)，
 // 不呼叫任務服務 (不建立任務)，也不派送背景事件。
+// spectra-scenario: backend-ai-photo-parser / Reject the spellings that the Web rejects
 // spectra-scenario: backend-ai-photo-parser / Reject the spellings that the Web rejects / spellings that Go accepted before the rule was shared
 func TestSubmitRejectsSpellingsThatTheWebRejects(t *testing.T) {
 	const jobID = "00000000-0000-4000-8000-000000000001"
