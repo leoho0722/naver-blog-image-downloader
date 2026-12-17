@@ -111,7 +111,7 @@ filter event = "job_result_failed" and op = "complete"
 
 請求：`POST /api/photos/agent`，標頭帶 `Idempotency-Key`（UUID），本文為 `{"blog_url": "<文章網址>"}`，本文上限 16 KiB，且只能有 `blog_url` 一個欄位。
 
-文章網址只接受 `blog.naver.com` 或 `m.blog.naver.com` 的 HTTPS 單篇文章：`/{blogId}/{logNo}`、`PostView.naver`、`PostView.nhn`，或 `/{blogId}?logNo=...`。程式會正規化成 `https://blog.naver.com/{blogId}/{logNo}` 再交給任務服務保存，追蹤參數與片段不參與同鍵比對。
+文章網址只接受 `blog.naver.com` 或 `m.blog.naver.com` 的 HTTPS 單篇文章：`/{blogId}/{logNo}`、`PostView.naver`、`PostView.nhn`，或 `/{blogId}?logNo=...`。程式會正規化成 `https://blog.naver.com/{blogId}/{logNo}` 再交給任務服務保存，追蹤參數與片段不參與同鍵比對。完整規則（含 `url.Parse` 之前的整串檢查）見下方的[文章網址規則](#文章網址規則)。
 
 提交入口不自己讀寫任務，也不判斷任務是否已受理、是否逾期：這些規則都在 Python 的任務服務，提交入口只依任務服務回報的 `next` 與錯誤代號決定回應（客戶端見[任務服務客戶端](#任務服務客戶端)）。
 
@@ -124,6 +124,26 @@ filter event = "job_result_failed" and op = "complete"
 5. 派送確認後，呼叫任務服務的 `confirm_dispatch`，依它回報的 `next` 回 202 或 500。
 
 **時間上限**：整個提交（含派送與每一次任務服務呼叫）以 25 秒為上限（`defaultSubmissionTimeLimit`），比 API Gateway 的 30 秒整合逾時短；每次呼叫任務服務最多等 15 秒，或整體剩下的時間，取較短的那一個。用完就回可重試的 503，Web 會以同一把 `Idempotency-Key` 重送；`create`、`confirm_dispatch`、`reject_dispatch` 對同一個請求重送都是安全的。
+
+### 文章網址規則
+
+提交的 `blog_url` 由 `NormalizeBlogURL`（`http.go`）檢查並正規化；不合格就回 400「請貼上單篇 Naver 部落格文章的網址。」（Python 後端用同一句）。規則的依據是 `photo-jobs` spec 的「Photo jobs accept only single Naver blog article URLs」，Web、Go 後端與 Python 後端用同一套規則，並以同一份案例檔 [`contracts/job/blog_urls.json`](../../contracts/job/blog_urls.json) 測試（案例檔的格式與用法見 [`contracts/job/README.md`](../../contracts/job/README.md)）。
+
+`NormalizeBlogURL` 依序做下面幾件事：
+
+1. 去掉前後的空白（Unicode 定義的 `White_Space` 字元，`strings.TrimSpace`；U+001F 這類控制字元不算空白），空字串或超過 2048 位元組就拒絕。
+2. **`url.Parse` 之前先檢查整串網址**（`checkBlogURLSpelling`，連片段 `#...` 也看）。Go 的 `url.Parse` 會放過一些 Web 與 Python 不接受的寫法，所以先擋下：
+   - 必須以 `https://` 開頭；只有 ASCII 的 `A`–`Z` 視同小寫，`ſ`（U+017F）這類看起來像字母的非 ASCII 字元不算
+   - 不能有反斜線與控制字元（U+0000–U+001F、U+007F；U+0080–U+009F 不在其中）
+   - 每個 `%` 後面都要接兩個十六進位數字
+   - 主機（`https://` 之後、第一個 `/`、`?` 或 `#` 之前的文字）必須完全等於 `blog.naver.com` 或 `m.blog.naver.com`（只有 ASCII 的 `A`–`Z` 視同小寫），所以帳號密碼、連接埠（含空的連接埠）、`%`、結尾的點都被擋下
+   - 原始路徑不能有 `%2F` 或 `%5C`（大小寫都算）
+   - 查詢（第一個 `?` 之後、片段之前的文字）不能有 `;`
+   - 路徑（`+` 維持原樣）與查詢的每一段（以 `&` 分段、略過空段、以第一個 `=` 分成名稱與值，`+` 先當成空白）都要能解碼成合法的 UTF-8，連網址用不到的參數也一樣，例如 `?x=%FF` 整個網址不合格
+3. 通過之後才交給 `url.Parse`，再判斷是不是單篇文章（這一段的判斷沒有改變）：HTTPS、主機、沒有帳號與連接埠，以及三種文章寫法：`/{blogId}/{logNo}`（結尾可以多一個 `/`）、`/PostView.naver` 或 `/PostView.nhn` 加上 `blogId` 與 `logNo` 查詢、`/{blogId}?logNo=...`；其他查詢參數與片段不影響結果。部落格 ID 以 Unicode 的字母或數字開頭，只含字母、數字、`_`、`-`，最多 64 個字元；文章編號是 1 到 20 個 ASCII 數字，不能全是 0。
+4. 輸出 `https://blog.naver.com/{blogId}/{logNo}`：部落格 ID 以 UTF-8 做百分號編碼（`url.PathEscape`），文章編號原樣保留（前導零不去掉）。
+
+套用共用規則之前，下面六種寫法 Go 會受理，現在都回 400，不呼叫任務服務、不派送背景事件：空的連接埠（`https://blog.naver.com:/user/12345`）、查詢裡的 `;`（`?a=1;b=2`）、解碼後不是 UTF-8 的查詢（`?x=%FF`）、查詢裡的反斜線、片段裡的控制字元（U+0000）、非 ASCII 部落格 ID 後的 `%2F`（`https://blog.naver.com/한글%2F12345`）。
 
 ### 回應碼與錯誤訊息
 
@@ -336,7 +356,7 @@ go vet ./...
 go test -race -count=1 ./...
 ```
 
-測試使用任務服務替身（`helpers_test.go` 的 `fakeJobService`：測試指定每個操作要回的結果，替身記錄收到的請求）與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼（依任務服務的 `next` 與錯誤代號）、背景派送、worker 的檢查解析器、認領與寫回的順序、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。任務規則本身（受理、期限、條件寫入競爭）由 Python 任務服務的測試涵蓋（`apps/backend/tests/test_job_service_writes.py` 與共用範例），Go 不重寫一份。測試會讀取 repo 根目錄 `contracts/job/` 的兩份共用檔案：任務案例 `../../contracts/job/cases.json`（Python 後端也讀取它），以及任務服務操作的請求與回應範例 `../../contracts/job/operations.json`；`job_service_client_test.go` 逐一比對範例，確認客戶端組出的請求和範例的 `request` 相同，範例的 `response` 解讀成測試裡以範例名稱為鍵的預期結果（範例沒有預期結果時失敗並列出名稱，所以任務服務新增範例時，Go 一定要跟著決定怎麼解讀；`complete_bad_request` 這種客戶端不會送出的範例，以「無法組出請求」確認），Python 的 `tests/test_job_operation_contracts.py` 則以任務服務的實際行為確認同一份範例，兩邊的解讀因此一致（見 [`contracts/job/README.md`](../../contracts/job/README.md)）。測試也會讀取 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 只核對 Go 常數與模板字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
+測試使用任務服務替身（`helpers_test.go` 的 `fakeJobService`：測試指定每個操作要回的結果，替身記錄收到的請求）與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼（依任務服務的 `next` 與錯誤代號）、背景派送、worker 的檢查解析器、認領與寫回的順序、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。任務規則本身（受理、期限、條件寫入競爭）由 Python 任務服務的測試涵蓋（`apps/backend/tests/test_job_service_writes.py` 與共用範例），Go 不重寫一份。測試會讀取 repo 根目錄 `contracts/job/` 的三份共用檔案：任務案例 `../../contracts/job/cases.json`（Python 後端也讀取它）、任務服務操作的請求與回應範例 `../../contracts/job/operations.json`，以及文章網址案例 `../../contracts/job/blog_urls.json`（Python 後端與 Web 也讀取它）；`http_test.go` 的 `TestNormalizeBlogURLMatchesSharedCases` 逐筆比對 `NormalizeBlogURL`（接受的案例要回傳 `normalized`，`normalized` 是 `null` 的案例要回傳錯誤），`TestSubmitRejectsSpellingsThatTheWebRejects` 確認六種原本 Go 會受理的寫法（見[文章網址規則](#文章網址規則)）經提交入口回 400、不呼叫任務服務、不派送；`job_service_client_test.go` 逐一比對範例，確認客戶端組出的請求和範例的 `request` 相同，範例的 `response` 解讀成測試裡以範例名稱為鍵的預期結果（範例沒有預期結果時失敗並列出名稱，所以任務服務新增範例時，Go 一定要跟著決定怎麼解讀；`complete_bad_request` 這種客戶端不會送出的範例，以「無法組出請求」確認），Python 的 `tests/test_job_operation_contracts.py` 則以任務服務的實際行為確認同一份範例，兩邊的解讀因此一致（見 [`contracts/job/README.md`](../../contracts/job/README.md)）。測試也會讀取 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 只核對 Go 常數與模板字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
 
 ### 命名規則
 

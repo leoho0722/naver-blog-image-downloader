@@ -22,7 +22,7 @@ Naver 部落格的 AI 照片解析服務，部署於 AWS Lambda（容器映像�
 | 層次 | 檔案 | 職責與主要型別、函式 |
 | --- | --- | --- |
 | 入口 | `main.go` | Lambda 入口。`lambdaHandler.Handle` 依事件有沒有 `_worker_type` 分流：有就交給 `Worker.Handle`，沒有就當成 API Gateway 請求交給 `Submitter.Handle`。`newRuntimeHandler` 讀 `JOB_SERVICE_FUNCTION_NAME`、建立 Lambda 用戶端、任務服務客戶端、派送器與 worker；`assembleHandler` 把提交入口與 worker 接在一起（兩邊共用同一個客戶端與同一份解析器狀態）。初始化失敗時 `main` 只記錄原因並以空的處理器啟動：提交請求回 503，背景事件回傳 `ErrParserUnavailable`，不讓函式反覆啟動失敗 |
-| 入口 | `http.go` | 提交入口的 HTTP 部分。`Submitter.Handle` 依序檢查事件版本（只收 2.0）、路徑（`requestPathWithoutStage` 容許 stage 前綴）、方法、依賴與解析器就緒，再交給 `parseSubmissionRequest`（本文 16 KiB 上限、只有 `blog_url` 一個欄位、`Idempotency-Key` 必須是 UUID）與 `NormalizeBlogURL`（正規化成 `https://blog.naver.com/{blogId}/{logNo}`）。回應用 `acceptedResponse`、`failedJobResponse`、`errorResponse` 組出；沒有受理時 `reject`／`busy` 寫一筆 `submit_rejected` 紀錄，原因代號是 `submitReason*` 常數。使用者看到的說明都是固定的白話句子（`invalidArticleURLMessage`、`serviceBusyMessage` 等），技術原因只進紀錄 |
+| 入口 | `http.go` | 提交入口的 HTTP 部分。`Submitter.Handle` 依序檢查事件版本（只收 2.0）、路徑（`requestPathWithoutStage` 容許 stage 前綴）、方法、依賴與解析器就緒，再交給 `parseSubmissionRequest`（本文 16 KiB 上限、只有 `blog_url` 一個欄位、`Idempotency-Key` 必須是 UUID）與 `NormalizeBlogURL`（正規化成 `https://blog.naver.com/{blogId}/{logNo}`；`url.Parse` 之前先做 `checkBlogURLSpelling` 整串檢查，規則見「文章網址規則」）。回應用 `acceptedResponse`、`failedJobResponse`、`errorResponse` 組出；沒有受理時 `reject`／`busy` 寫一筆 `submit_rejected` 紀錄，原因代號是 `submitReason*` 常數。使用者看到的說明都是固定的白話句子（`invalidArticleURLMessage`、`serviceBusyMessage` 等），技術原因只進紀錄 |
 | 任務 | `job_service_client.go` | 任務服務客戶端，詳見下一節。`JobServiceClient` 介面、`LambdaJobServiceClient` 實作、六個操作的請求與回應解讀（`interpretResponse`）、兩種錯誤型別（`JobServiceRuleError`、`JobServiceCallFailure`）、`job_service_call` 紀錄（`logCall`）；任務文件的型別 `Job`、`JobResult` 也定義在這裡 |
 | 任務 | `submission.go` | 提交流程。`Submitter` 的 `submit`（呼叫 `create` 並依 `next` 回應）、`answerCreateError`（`conflict` 轉 409）、`dispatchJob`（派送並依結果呼叫 `confirm_dispatch` 或 `reject_dispatch`）、`answerDispatchOutcome`、`busyFromJobServiceError`（任務服務出錯一律回 503 並記錄操作與原因）；`ParserReadiness` 介面、`isNilDependency`、25 秒整體上限 `defaultSubmissionTimeLimit` 與三句固定說明文字（`parserUnavailableMessage`、`resultTooLargeMessage`、`failedJobFallbackMessage`） |
 | 任務 | `dispatch.go` | 背景派送。`BackgroundDispatcher` 介面、`LambdaDispatcher`（非同步 Invoke 自己，停用 SDK 重試）、`DispatchFailure`（`DispatchRejected` 與 `DispatchOutcomeUnknown` 兩種）、`WorkerEvent`、錯誤分類 `isExplicitLambdaRejection`／`isDefiniteRejectionStatus` |
@@ -77,6 +77,25 @@ Naver 部落格的 AI 照片解析服務，部署於 AWS Lambda（容器映像�
 - 503 的紀錄都帶 `job_service_operation`（呼叫的操作）與 `job_service_outcome`（錯誤代號或失敗分類）兩個欄位。
 - **25 秒整體上限**：`submit` 一開始就以 `submissionTimeLimit`（預設 `defaultSubmissionTimeLimit`，25 秒，短於 API Gateway 的 30 秒整合逾時）建立 context，派送與每一次任務服務呼叫都共用它；用完就回可重試的 503，Web 帶同一把 `Idempotency-Key` 重送。`create`、`confirm_dispatch`、`reject_dispatch` 對同一個請求重送都是安全的。測試用 `WithSubmissionTimeLimit` 縮短上限。
 - 解析器尚未就緒（初始化設定有誤，或讀 secret 暫時失敗還沒恢復）時，提交入口在呼叫任務服務之前就回 503，不建立任務也不派送；就緒檢查（`ParserReady`）也會在冷卻時間過後順便觸發重讀 secret。
+
+### 文章網址規則
+
+`NormalizeBlogURL`（`http.go`）把提交的 `blog_url` 正規化成 `https://blog.naver.com/{blogId}/{logNo}`，不合格就回傳錯誤，提交入口回 400「請貼上單篇 Naver 部落格文章的網址。」（`invalidArticleURLMessage`，Python 的 `BLOG_URL_REJECTED_MESSAGE` 是同一句）。規則的唯一依據是 `photo-jobs` spec 的「Photo jobs accept only single Naver blog article URLs」；Web 的 `isValid`、Go 的 `NormalizeBlogURL` 與 Python 的 `blog_url.normalize_blog_url` 用同一份案例檔 `contracts/job/blog_urls.json` 測試（說明見 [`contracts/job/README.md`](../../contracts/job/README.md)），三邊對每個案例得到相同的判斷，兩個後端接受時也得到同一個正規網址。案例的預期值以 spec 為準：Go 的結果和案例不同，就是 Go 要修，不要改預期值。
+
+`NormalizeBlogURL` 的順序：
+
+1. 去掉前後空白（`strings.TrimSpace`，Unicode `White_Space`，U+001F 這類控制字元不算空白）；空字串或超過 2048 位元組就拒絕。
+2. **`checkBlogURLSpelling`：`url.Parse` 之前的整串檢查**。`url.Parse` 會放過 Web 與 Python 不接受的寫法，所以先對去掉前後空白後的整串（含片段）做下面這些檢查，網址自己依規則切成主機、路徑、查詢與片段（主機是 `https://` 之後到第一個 `/`、`?` 或 `#` 之前，片段是第一個 `#` 之後，查詢是片段之前、第一個 `?` 之後，路徑是主機結束處到查詢或片段之前），不先交給 `url.Parse`：
+   - 開頭必須是 `https://`（`httpsURLPrefix`）；只有 ASCII 的 `A`–`Z` 視同小寫（`lowercaseASCIILetters`，不用 `strings.ToLower`，它會把 Kelvin 符號 U+212A 這類非 ASCII 字元換成 ASCII 字母）
+   - 逐個位元組檢查，不能有反斜線與控制字元（U+0000–U+001F、U+007F；U+0080–U+009F 不在其中）
+   - 每個 `%` 後面都要接兩個十六進位數字（`isHexadecimalDigit`）
+   - 主機必須完全等於 `desktopBlogHost` 或 `mobileBlogHost`（比對前同樣只用 `lowercaseASCIILetters` 轉小寫），所以帳號密碼、連接埠（含空的連接埠）、`%`、結尾的點都被擋下
+   - 原始路徑不能有 `%2F` 或 `%5C`（大小寫都算）：路徑含非 ASCII 字元時，`url.Parse` 之後重新編碼的路徑已把 `%2F` 解成 `/`，後面的檢查看不出來
+   - 查詢不能有 `;`
+   - 路徑與查詢的每一段解碼後都必須是合法的 UTF-8（`decodesToValidUTF8`）：路徑 `+` 不變；查詢以 `&` 分段、略過空段、依第一個 `=` 分成名稱與值，`+` 先換成空白；即使那個參數之後不會被讀取也要檢查，所以 `?x=%FF` 整個網址不合格
+3. 通過之後才交給 `url.Parse` 與原本的文章寫法判斷：HTTPS、主機、沒有帳號與連接埠，以及三種文章寫法 `/{blogId}/{logNo}`（結尾可以多一個 `/`）、`/PostView.naver` 或 `/PostView.nhn` 加 `blogId` 與 `logNo` 查詢、`/{blogId}?logNo=...`；部落格 ID（`blogIDPattern`，最多 64 個字元）與文章編號（`postIDPattern`，1 到 20 位數字，不能全是 0）的格式。這一段的判斷與輸出的格式沒有改變，輸出的部落格 ID 用 `url.PathEscape`。
+
+套用共用規則之前，Go 會受理、現在回 400 的六種寫法（`TestSubmitRejectsSpellingsThatTheWebRejects`）：空的連接埠（`https://blog.naver.com:/user/12345`）、查詢裡的 `;`（`?a=1;b=2`）、解碼後不是 UTF-8 的查詢（`?x=%FF`）、查詢裡的反斜線、片段裡的控制字元（U+0000）、非 ASCII 部落格 ID 後的 `%2F`（`https://blog.naver.com/한글%2F12345`）。
 
 ### 背景 worker
 
@@ -179,12 +198,13 @@ Go 有自己的版號與正式部署流程（Backend Go CD），與 Python、平
 - **提交與派送**：`fakeDispatcher`、`fakeLambdaInvoker`、`makeAPIGatewayRequest`、`stubParserReadiness`。
 - **解析流程**：`parserRoundTripper`（假的 HTTP 傳輸，以網址指定回應）、`scriptedParserMessages` 與 `fakeAnthropicServer`（假的模型回應）、`newParserTestHarness`、各種文章 HTML 產生器。
 - **共用任務案例**：`loadAIPhotoJobFixtures` 讀 `../../contracts/job/cases.json`，要求五個案例名稱都在。
+- **共用文章網址案例**：`loadSharedBlogURLCases` 讀 `../../contracts/job/blog_urls.json`（`sharedBlogURLCase` 有 `Input`、`Normalized`、`Note`，`Normalized` 是 `nil` 代表該被拒絕），依檔案順序回傳；檔案讀不到、格式不對、沒有案例或 `input` 重複時讓測試失敗。
 
 | 測試檔 | 涵蓋 |
 | --- | --- |
 | `job_service_client_test.go` | 任務服務客戶端。`TestJobServiceClientMatchesSharedExamples` 讀 `../../contracts/job/operations.json`，逐一確認客戶端組出的請求等於範例的 `request`、範例的 `response` 解讀成 `sharedJobExampleExpectations` 以範例名稱為鍵的預期結果（沒有預期結果時失敗並列出名稱；`complete_bad_request` 這種客戶端不會送出的範例以「無法組出請求」確認）。另有同步與非同步的呼叫方式、錯誤分類（節流、函式錯誤、逾時、取消、連線）、回應不是 JSON 物件與形狀不對、不認得的代號、256 KiB 分界、`job_service_call` 紀錄、紀錄與錯誤不含敏感文字、建構函式驗證 |
 | `submission_test.go` | 提交流程：「Submission outcomes」表逐列、重送（逾期未受理、已失敗、已受理、遺失回應後重送、未確認重新派送）、派送三種結果與 `confirm_dispatch`／`reject_dispatch` 的 `next`、25 秒整體上限與剩餘時間 |
-| `http_test.go` | HTTP 層：解析器未設定回 503、路徑與 stage 前綴、網址正規化與各種網址形狀、無效請求與過大本文、錯誤說明用白話、正式組裝的處理器把 worker 的解析器狀態接給提交入口 |
+| `http_test.go` | HTTP 層：解析器未設定回 503、路徑與 stage 前綴、網址正規化與各種網址形狀（`TestNormalizeBlogURLMatchesSharedCases` 逐筆比對共用案例 `contracts/job/blog_urls.json`，接受的案例要回傳 `normalized`，`normalized` 是 `null` 的案例要回傳錯誤；`TestSubmitRejectsSpellingsThatTheWebRejects` 確認六種原本 Go 會受理的寫法經提交入口回 400、不呼叫任務服務、不派送）、無效請求與過大本文、錯誤說明用白話、正式組裝的處理器把 worker 的解析器狀態接給提交入口 |
 | `dispatch_test.go` | 派送分類（限流與函式更新衝突為結果不明、403 為確定拒絕、非 202 狀態碼）、不重試、紀錄只記錯誤分類 |
 | `worker_claim_test.go` | worker：認領（新代號、request id、重複事件只進一次解析器）、結果不明時以同一代號重呼叫、不重呼叫被節流的認領、依規則錯誤結束或失敗、寫回失敗時回錯誤且不寫合計紀錄、256 KiB 分界、`blog_url` 被改壞、解析器暫時與永久不可用、解析期限（任務期限減預留時間）、固定說明與失敗分類 |
 | `job_state_test.go` | worker 寫回的基本情境：期限內成功送 `complete`（帶認領代號與保序的結果）、已完成的任務重送時不重新解析、解析失敗送 `fail` |

@@ -7,7 +7,7 @@
 """
 
 import helper
-from blog_url import BLOG_URL_REJECTED_MESSAGE, check_blog_url
+from blog_url import BLOG_URL_REJECTED_MESSAGE, normalize_blog_url
 from data_models import JobStatus, PhotoAction
 from jobs import service as job_service
 from packager import client as package_client
@@ -26,11 +26,13 @@ def _handle_submit(body, context):
 
     blog_url 有兩種不同的 400：
     - 缺少（沒帶、是 null 或空字串）：回「缺少 blog_url 參數」
-    - 不合格（不是字串、只有空白、不是 Naver 部落格的 HTTPS 網址等）：回固定訊息 BLOG_URL_REJECTED_MESSAGE，
+    - 不合格（不是字串、只有空白，或不是單篇 Naver 部落格文章的網址等）：回固定訊息 BLOG_URL_REJECTED_MESSAGE，
       訊息不帶回使用者送來的任何文字
     兩種 400 都不建立任務、不寫任何 S3 物件、不派送 worker。
 
-    合格時，任務文件與 worker 事件存的都是去掉前後空白的網址，其他部分原樣保留。
+    合格時，任務文件與 worker 事件存的都是 normalize_blog_url 回傳的正規網址
+    （https://blog.naver.com/<部落格 ID>/<文章編號>，一律是桌面版主機），使用者送來的其他寫法（手機版、
+    前後空白、查詢參數、片段等）都不會被保存。
 
     Args:
         body (dict): 請求內容，需包含 blog_url
@@ -46,8 +48,8 @@ def _handle_submit(body, context):
         helper.debug_print(f"Response: {response}")
         return response
 
-    # 通過檢查、去掉前後空白的網址；不合格時是 None
-    blog_url = check_blog_url(submitted_blog_url)
+    # 通過檢查的正規網址，也是之後唯一保存與派送的網址；不合格時是 None
+    blog_url = normalize_blog_url(submitted_blog_url)
     if blog_url is None:
         response = build_response(400, {"error": BLOG_URL_REJECTED_MESSAGE})
         helper.debug_print(f"Response: {response}")

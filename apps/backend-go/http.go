@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambdacontext"
@@ -36,6 +37,16 @@ var (
 	blogIDPattern = regexp.MustCompile(`^[\pL\pN][\pL\pN_-]{0,63}$`)
 	// postIDPattern 檢查文章編號是 1 到 20 位的數字。
 	postIDPattern = regexp.MustCompile(`^[0-9]{1,20}$`)
+)
+
+// 文章網址整串檢查 (checkBlogURLSpelling) 與主機比對用的固定文字：必要的開頭，以及唯一接受的兩個主機。
+const (
+	// httpsURLPrefix 是文章網址必須有的開頭 (含 ://)，比對時只有 ASCII 的 A 到 Z 視為與小寫相同。
+	httpsURLPrefix = "https://"
+	// desktopBlogHost 是桌面版文章的主機，正規化後的網址一律使用它。
+	desktopBlogHost = "blog.naver.com"
+	// mobileBlogHost 是手機版文章的主機，只接受這種寫法，不會出現在正規化後的網址。
+	mobileBlogHost = "m.blog.naver.com"
 )
 
 // 提交入口直接回給呼叫端的固定說明文字。
@@ -393,10 +404,21 @@ func normalizeUUID(value string) (string, error) {
 // NormalizeBlogURL 把各種 Naver 單篇文章網址，正規化成 https://blog.naver.com/{blogId}/{logNo}。
 // 只接受 HTTPS、blog.naver.com 或 m.blog.naver.com 主機，不含帳號密碼與連接埠；
 // 追蹤參數與片段 (#...) 不參與比對，所以同一篇文章的不同寫法會得到同一個結果。
+// 網址不合格時一律回傳空字串加錯誤，任何輸入都不會讓它當機。
+//
+// 判斷規則的依據是 photo-jobs 規格的「Photo jobs accept only single Naver blog article URLs」，
+// Web、Go 與 Python 三邊用同一套規則；共用的測試案例放在 contracts/job/blog_urls.json，三邊的測試都逐筆比對。
+// Go 先對去掉前後空白後的整串網址做 checkBlogURLSpelling，擋下 url.Parse 不會擋的寫法
+// (空的連接埠、反斜線與控制字元、不完整的百分號編碼、查詢裡的分號、解碼後不是合法 UTF-8 等)，
+// 通過後才交給 url.Parse 與下方的文章寫法判斷；那些判斷與輸出的格式都沒有改變。
 func NormalizeBlogURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || len(raw) > 2048 {
 		return "", errors.New("文章網址為空或超過允許長度")
+	}
+	// 先檢查整串網址，含片段 (#...) 在內：片段雖然不解碼，反斜線、控制字元與不完整的百分號仍然不接受。
+	if err := checkBlogURLSpelling(raw); err != nil {
+		return "", err
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil {
@@ -409,7 +431,7 @@ func NormalizeBlogURL(raw string) (string, error) {
 		return "", errors.New("文章網址不得指定連接埠或編碼主機名稱")
 	}
 	host := strings.ToLower(parsed.Hostname())
-	if strings.HasSuffix(host, ".") || (host != "blog.naver.com" && host != "m.blog.naver.com") {
+	if strings.HasSuffix(host, ".") || (host != desktopBlogHost && host != mobileBlogHost) {
 		return "", errors.New("文章網址主機不受支援")
 	}
 	escapedPath := strings.ToLower(parsed.EscapedPath())
@@ -462,4 +484,103 @@ func NormalizeBlogURL(raw string) (string, error) {
 		return "", errors.New("Naver 文章識別資料格式錯誤")
 	}
 	return "https://blog.naver.com/" + url.PathEscape(blogID) + "/" + postID, nil
+}
+
+// checkBlogURLSpelling 對去掉前後空白後的整串文章網址，做 url.Parse 不會擋下的檢查，任何一項不合格就回傳錯誤。
+// 整串指的是連片段 (#...) 也看；網址依規則切成主機、路徑、查詢與片段，切法和 photo-jobs 規格一致，不先交給 url.Parse：
+//   - 主機是 https:// 之後到第一個 /、? 或 # 之前的文字。
+//   - 片段是第一個 # 之後的文字。
+//   - 查詢是第一個 # 之前、第一個 ? 之後的文字。
+//   - 路徑是主機結束處到查詢或片段之前的文字。
+//
+// 檢查的項目：開頭必須是 https://；整串不能有反斜線與控制字元 (U+0000 到 U+001F、U+007F，U+0080 到 U+009F 不在其中)；
+// 每個百分號後面都要接兩個十六進位數字；主機必須完全等於兩個主機之一，所以帳號、連接埠 (含空的連接埠)、
+// 百分號與結尾的點都會被擋下；路徑不能有 %2F 或 %5C (大小寫都算)；查詢不能有分號；
+// 路徑與查詢的每一段解碼後都必須是合法的 UTF-8，即使那個參數之後不會被讀取。
+// 回傳的錯誤只描述哪一項不合格，不含網址內容。
+func checkBlogURLSpelling(raw string) error {
+	if len(raw) < len(httpsURLPrefix) || lowercaseASCIILetters(raw[:len(httpsURLPrefix)]) != httpsURLPrefix {
+		return errors.New("文章網址必須使用 HTTPS")
+	}
+	// 逐個位元組檢查：多位元組字元的每個位元組都是 0x80 以上，不會被誤判成控制字元或反斜線。
+	for index := 0; index < len(raw); index++ {
+		character := raw[index]
+		if character < 0x20 || character == 0x7f || character == '\\' {
+			return errors.New("文章網址不得含有反斜線或控制字元")
+		}
+		if character != '%' {
+			continue
+		}
+		// 先確認百分號後面還有兩個位元組，才讀取它們，避免網址在百分號處結束時超出範圍。
+		if index+2 >= len(raw) || !isHexadecimalDigit(raw[index+1]) || !isHexadecimalDigit(raw[index+2]) {
+			return errors.New("文章網址含有不完整的百分號編碼")
+		}
+	}
+
+	withoutFragment, _, _ := strings.Cut(raw[len(httpsURLPrefix):], "#")
+	beforeQuery, query, _ := strings.Cut(withoutFragment, "?")
+	host, path := beforeQuery, ""
+	if slashIndex := strings.Index(beforeQuery, "/"); slashIndex >= 0 {
+		host, path = beforeQuery[:slashIndex], beforeQuery[slashIndex:]
+	}
+
+	// 主機必須完全相同，只有 ASCII 的 A 到 Z 視為與小寫相同，其他寫法一律不接受。
+	lowercaseHost := lowercaseASCIILetters(host)
+	if lowercaseHost != desktopBlogHost && lowercaseHost != mobileBlogHost {
+		return errors.New("文章網址主機不受支援")
+	}
+	// 路徑要照網址原本的寫法檢查：路徑有非 ASCII 字元時，url.Parse 之後的 EscapedPath 會從解碼後的路徑重新編碼，
+	// 原本寫的 %2F 已經變成 /，後面的檢查就看不出來。
+	lowercasePath := lowercaseASCIILetters(path)
+	if strings.Contains(lowercasePath, "%2f") || strings.Contains(lowercasePath, "%5c") {
+		return errors.New("文章網址路徑格式錯誤")
+	}
+	if strings.Contains(query, ";") {
+		return errors.New("文章網址的查詢不得含有分號")
+	}
+	// 路徑只做百分號解碼，加號不變。
+	if !decodesToValidUTF8(path, false) {
+		return errors.New("文章網址的路徑含有無法解讀的編碼")
+	}
+	// 查詢以 & 分段，空的段落略過；每一段的名稱與值都要能解碼成合法的 UTF-8，加號先換成空白。
+	for _, part := range strings.Split(query, "&") {
+		if part == "" {
+			continue
+		}
+		name, value, _ := strings.Cut(part, "=")
+		if !decodesToValidUTF8(name, true) || !decodesToValidUTF8(value, true) {
+			return errors.New("文章網址的查詢含有無法解讀的編碼")
+		}
+	}
+	return nil
+}
+
+// decodesToValidUTF8 檢查一段文字做百分號解碼後，是不是合法的 UTF-8；百分號必須已經通過完整性檢查，解碼失敗也算不合法。
+// formEncoded 是 true 時，用查詢參數的解碼方式 (application/x-www-form-urlencoded，加號先換成空白)；
+// 是 false 時，用路徑的解碼方式 (加號保持原樣)。
+func decodesToValidUTF8(component string, formEncoded bool) bool {
+	if formEncoded {
+		decoded, err := url.QueryUnescape(component)
+		return err == nil && utf8.ValidString(decoded)
+	}
+	decoded, err := url.PathUnescape(component)
+	return err == nil && utf8.ValidString(decoded)
+}
+
+// lowercaseASCIILetters 只把 ASCII 的 A 到 Z 換成小寫，其他字元 (包含 U+017F 這類看起來像 s 的字元) 原樣保留。
+// 和 strings.ToLower 不同：後者連 Kelvin 符號 (U+212A) 這類非 ASCII 字元也會換成 ASCII 字母，不符合規則
+// 「只有 ASCII 的 A 到 Z 視為與小寫相同」。
+func lowercaseASCIILetters(text string) string {
+	lowercase := []byte(text)
+	for index, character := range lowercase {
+		if 'A' <= character && character <= 'Z' {
+			lowercase[index] = character + ('a' - 'A')
+		}
+	}
+	return string(lowercase)
+}
+
+// isHexadecimalDigit 回報這個位元組是不是 ASCII 的十六進位數字 (0 到 9、a 到 f、A 到 F)。
+func isHexadecimalDigit(character byte) bool {
+	return '0' <= character && character <= '9' || 'a' <= character && character <= 'f' || 'A' <= character && character <= 'F'
 }

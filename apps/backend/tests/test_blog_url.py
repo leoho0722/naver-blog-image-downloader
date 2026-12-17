@@ -1,185 +1,187 @@
-"""blog_url.check_blog_url 的單元測試：直接呼叫檢查函式，逐項驗證 Naver 部落格網址的規則。
+"""blog_url.normalize_blog_url 的單元測試：直接呼叫檢查函式，驗證單篇 Naver 部落格文章網址的規則。
 
-檢查函式是只用標準函式庫的純函式，所以不需要 AWS 設定、Lambda 替身或瀏覽器。
-表格直接對應規格「Python opens only Naver blog URLs」的三張範例表：
-- check results：函式本身的回傳值，任何輸入都不拋出例外；
-- rejected blog URL values 與 accepted blog URL values：提交入口兩張範例表裡的每一個值。
-另外補上依需求內文推導出來的寫法（空帳號、連接埠 0、控制字元、以位元組計算長度……），
-守住「只放行兩個固定主機」這條安全邊界；這些補充的寫法不在規格範例表裡，所以不標 spectra-scenario。
+檢查函式是只用標準函式庫的純函式，所以不需要 AWS 設定、Lambda 替身或瀏覽器。測試分三塊：
+- 共用案例：讀 contracts/job/blog_urls.json（Python、Go 與 Web 三邊共用，規則的每條邊界都在裡面），逐筆比對；
+- 不能放進共用檔的案例：不是字串的輸入與含落單代理字元的字串，JSON 表達不出三種語言都收到的同一個字串，
+  所以留在這支測試，對應規格「Python opens only Naver blog URLs」範例表 check results 的非字串列與代理字元列
+  （表裡的字串列已經在共用檔裡），另外補上依需求內文推導出來的防線（超長輸入、每個 Unicode 字元、函式只有一個參數）；
+- 固定訊息的文字，以及模組只匯入標準函式庫。
 """
 
 import ast
+import inspect
+import json
 import pathlib
+import re
 import sys
 import unittest
 
-from blog_url import BLOG_URL_REJECTED_MESSAGE, check_blog_url
+from flow_wiring import SHARED_BLOG_URL_CASES_PATH
+
+from blog_url import BLOG_URL_REJECTED_MESSAGE, normalize_blog_url
 
 # BLOG_URL_MODULE_PATH 是 src/blog_url.py 的路徑，用來檢查這個模組只匯入標準函式庫
 BLOG_URL_MODULE_PATH = pathlib.Path(__file__).resolve().parent.parent / "src" / "blog_url.py"
 
-# URL_PREFIX 是長度邊界測試資料的開頭，23 個字元，每個字元都是 1 個 UTF-8 位元組
-URL_PREFIX = "https://blog.naver.com/"
+# VALID_ARTICLE_URL 是一個合格的單篇文章網址，它的正規網址就是它自己
+VALID_ARTICLE_URL = "https://blog.naver.com/user/1"
 
-# LONGEST_ACCEPTED_URL 是剛好 2048 位元組的網址（開頭 23 位元組加 2025 個 a），規格允許的最長長度
-LONGEST_ACCEPTED_URL = URL_PREFIX + "a" * 2025
+# LONE_HIGH_SURROGATE 是落單的高位代理字元 U+D800，單獨出現時無法編碼成 UTF-8。
+# 用 chr 產生，不寫成跳脫文字：跳脫文字容易被編輯工具轉成實際字元，而實際的代理字元寫不進 UTF-8 的檔案
+LONE_HIGH_SURROGATE = chr(0xD800)
 
-# TOO_LONG_URL 是 2049 位元組的網址（開頭 23 位元組加 2026 個 a），比上限多 1 位元組
-TOO_LONG_URL = URL_PREFIX + "a" * 2026
+# LONE_LOW_SURROGATE 是落單的低位代理字元 U+DC00，同樣無法編碼成 UTF-8
+LONE_LOW_SURROGATE = chr(0xDC00)
 
-# LONGEST_MULTIBYTE_URL 是剛好 2048 位元組的網址：開頭 23 位元組加 675 個「長」字（每個 3 位元組），字元數遠少於 2048
-LONGEST_MULTIBYTE_URL = URL_PREFIX + "\u9577" * 675
+# ASTRAL_CHARACTER 是 BMP 以外的合法字元（表情符號 U+1F600）：在 Python 裡它是一個字元，不是一對代理字元，不能被誤擋
+ASTRAL_CHARACTER = chr(0x1F600)
 
-# TOO_LONG_MULTIBYTE_URL 是 2051 位元組的網址：開頭 23 位元組加 676 個「長」字，字元數只有 699，長度要以位元組計算才擋得下
-TOO_LONG_MULTIBYTE_URL = URL_PREFIX + "\u9577" * 676
+# NORMALIZED_URL_PATTERN 是正規網址唯一可能的樣子：固定的桌面版主機，
+# 部落格 ID 只剩 ASCII 字母、數字、-、_ 與大寫十六進位的百分號跳脫，文章編號是 1 到 20 個 ASCII 數字
+NORMALIZED_URL_PATTERN = re.compile(r"https://blog\.naver\.com/(?:[A-Za-z0-9_-]|%[0-9A-F]{2})+/[0-9]{1,20}")
 
-# UNICODE_QUERY_URL 是查詢參數帶非 ASCII 字元（韓文「한글」）與片段的網址；路徑、查詢參數與片段都不檢查，要原樣保留
-UNICODE_QUERY_URL = "https://blog.naver.com/user/1?q=\ud55c\uae00&a=b#frag"
-
-# CHECK_RESULT_CASES 是規格範例「check results」的每一列：（情況名稱, 輸入, 預期回傳值），預期 None 代表不合格
-CHECK_RESULT_CASES = (
-    ("桌面版網址", "https://blog.naver.com/user/1", "https://blog.naver.com/user/1"),
-    ("手機版網址與前後空白", " https://m.blog.naver.com/user/1 ", "https://m.blog.naver.com/user/1"),
-    ("冒號後沒有連接埠", "https://blog.naver.com:/user/1", "https://blog.naver.com:/user/1"),
-    ("連接埠不是數字", "https://blog.naver.com:abc/user/1", None),
-    ("方括號沒有成對", "https://[blog.naver.com/user/1", None),
-    ("落單的代理字元", "https://blog.naver.com/user/1?q=\ud800", None),
-    ("None", None, None),
-    ("清單", ["https://blog.naver.com/user/1"], None),
-)
-
-# REJECTED_BLOG_URL_CASES 是規格範例「rejected blog URL values」的每一列：（不合格的原因, 提交的值）
-REJECTED_BLOG_URL_CASES = (
-    ("主機不是 Naver 部落格", "https://example.com/"),
-    ("scheme 不是 https", "http://blog.naver.com/user/1"),
-    ("主機只是開頭像 Naver 部落格", "https://blog.naver.com.evil.example/user/1"),
-    ("Naver 網址只在查詢參數裡", "https://evil.example/?u=https://blog.naver.com/user/1"),
-    ("有帳號", "https://user@blog.naver.com/user/1"),
-    ("有帳號與反斜線", "https://evil.example\\@blog.naver.com/user/1"),
-    ("有連接埠號碼", "https://blog.naver.com:443/user/1"),
-    ("主機結尾有點", "https://blog.naver.com./user/1"),
-    ("主機裡有 tab", "https://bl\tog.naver.com/user/1"),
-    ("沒有網路位置", "https:blog.naver.com/user/1"),
-    ("2049 位元組", TOO_LONG_URL),
-    ("只有空白", "   "),
-    ("不是字串", 123),
-)
-
-# ACCEPTED_BLOG_URL_CASES 是規格範例「accepted blog URL values」的每一列：（情況名稱, 提交的值, 預期保存的網址）
-ACCEPTED_BLOG_URL_CASES = (
-    ("手機版網址", "https://m.blog.naver.com/user/1", "https://m.blog.naver.com/user/1"),
-    ("大寫的 scheme 與主機", "HTTPS://BLOG.NAVER.COM/user/1", "HTTPS://BLOG.NAVER.COM/user/1"),
-    ("前後有空白與換行", "  https://blog.naver.com/user/1\n", "https://blog.naver.com/user/1"),
-    ("部落格首頁，不檢查路徑", "https://blog.naver.com/user", "https://blog.naver.com/user"),
-    ("剛好 2048 位元組", LONGEST_ACCEPTED_URL, LONGEST_ACCEPTED_URL),
-)
-
-# EXTRA_REJECTED_CASES 是規格範例表以外、依需求內文的規則推導出來必須不合格的寫法：（不合格的原因, 輸入）
-EXTRA_REJECTED_CASES = (
-    ("空字串", ""),
-    ("沒有 scheme", "blog.naver.com/user/1"),
-    ("只有雙斜線開頭", "//blog.naver.com/user/1"),
-    ("scheme 是 ftp", "ftp://blog.naver.com/user/1"),
-    ("空的帳號", "https://@blog.naver.com/user/1"),
-    ("空的帳號與密碼", "https://:@blog.naver.com/user/1"),
-    ("帳號與密碼", "https://user:pass@blog.naver.com/user/1"),
-    ("Naver 主機寫在帳號位置，真正的主機是別人", "https://blog.naver.com@evil.example/user/1"),
-    ("路徑裡有反斜線", "https://blog.naver.com/user\\1"),
-    ("用反斜線代替雙斜線", "https:\\\\blog.naver.com/user/1"),
-    ("連接埠是 0", "https://blog.naver.com:0/user/1"),
-    ("連接埠超出範圍", "https://blog.naver.com:99999/user/1"),
-    ("手機版主機帶連接埠", "https://m.blog.naver.com:443/user/1"),
-    ("主機含百分比編碼", "https://blog.naver.com%2f.evil.example/user/1"),
-    ("主機用全形字元書寫", "https://\uff42\uff4c\uff4f\uff47.naver.com/user/1"),
-    ("主機後面有空白字元", "https://blog.naver.com /user/1"),
-    ("主機是 IPv6 位址", "https://[::1]/user/1"),
-    ("方括號前面夾帶別人的主機", "https://evil.example[blog.naver.com]/user/1"),
-    ("別人的主機後面接片段", "https://evil.example#@blog.naver.com/user/1"),
-    ("別人的主機後面接查詢參數", "https://evil.example?@blog.naver.com/user/1"),
-    ("開頭有 NUL", "\x00https://blog.naver.com/user/1"),
-    ("結尾有 NUL", "https://blog.naver.com/user/1\x00"),
-    ("中間有換行", "https://blog.naver.com/user/1\nhttps://evil.example/"),
-    ("主機裡有 CR", "https://blog.\rnaver.com/user/1"),
-    ("路徑裡有 DEL", "https://blog.naver.com/user/\x7f1"),
-    ("路徑裡有 U+001F", "https://blog.naver.com/user\x1f/1"),
-    ("主機裡有落單的代理字元", "https://blog.naver.com\ud800/user/1"),
-    ("位元組超過 2048 但字元數不到 2048", TOO_LONG_MULTIBYTE_URL),
+# NON_STRING_CASES 是不是字串的輸入：（情況名稱, 輸入）。規格範例 check results 有 None、清單與位元組字串，
+# 提交入口的範例表有數字；其餘是依需求內文補上的各種型別。每一個都必須回傳 None，而且不拋例外
+NON_STRING_CASES = (
+    ("None", None),
+    ("清單", [VALID_ARTICLE_URL]),
     ("位元組字串", b"https://blog.naver.com/user/1"),
-    ("字典", {"blog_url": "https://blog.naver.com/user/1"}),
-    ("元組", ("https://blog.naver.com/user/1",)),
-    ("布林值", True),
+    ("可變的位元組字串", bytearray(b"https://blog.naver.com/user/1")),
+    ("整數", 123),
     ("浮點數", 1.5),
+    ("布林值", True),
+    ("元組", (VALID_ARTICLE_URL,)),
+    ("字典", {"blog_url": VALID_ARTICLE_URL}),
+    ("集合", {VALID_ARTICLE_URL}),
     ("一般物件", object()),
 )
 
-# EXTRA_ACCEPTED_CASES 是規格範例表以外、依需求內文的規則推導出來必須合格的寫法：（情況名稱, 輸入, 預期回傳值）
-EXTRA_ACCEPTED_CASES = (
-    ("大小寫混合的主機", "https://Blog.Naver.COM/user/1", "https://Blog.Naver.COM/user/1"),
-    ("前後有全形空白", "\u3000https://blog.naver.com/user/1\u3000", "https://blog.naver.com/user/1"),
-    ("前後有 tab 與換行", "\t\r\n https://m.blog.naver.com/user/1 \r\n", "https://m.blog.naver.com/user/1"),
-    ("沒有路徑", "https://blog.naver.com", "https://blog.naver.com"),
-    ("只有斜線", "https://blog.naver.com/", "https://blog.naver.com/"),
-    ("查詢參數與片段不檢查", UNICODE_QUERY_URL, UNICODE_QUERY_URL),
-    ("以位元組計算剛好 2048", LONGEST_MULTIBYTE_URL, LONGEST_MULTIBYTE_URL),
+# LONE_SURROGATE_CASES 是含落單代理字元的字串：（情況名稱, 輸入）。第一列是規格範例 check results 的代理字元列，
+# 其餘是依需求內文補上的位置與寫法。每一個都必須回傳 None，而且不拋例外
+LONE_SURROGATE_CASES = (
+    ("查詢裡的高位代理字元", VALID_ARTICLE_URL + "?q=" + LONE_HIGH_SURROGATE),
+    ("查詢裡的低位代理字元", VALID_ARTICLE_URL + "?q=" + LONE_LOW_SURROGATE),
+    ("片段裡的代理字元", VALID_ARTICLE_URL + "#" + LONE_HIGH_SURROGATE),
+    ("主機裡的代理字元", "https://blog.naver.com" + LONE_HIGH_SURROGATE + "/user/1"),
+    ("部落格 ID 裡的代理字元", "https://blog.naver.com/" + LONE_HIGH_SURROGATE + "/1"),
+    ("網址前面的代理字元", LONE_HIGH_SURROGATE + VALID_ARTICLE_URL),
+    ("網址後面的代理字元", VALID_ARTICLE_URL + LONE_HIGH_SURROGATE),
+    ("高位接低位仍是兩個落單的碼點", VALID_ARTICLE_URL + "?q=" + LONE_HIGH_SURROGATE + LONE_LOW_SURROGATE),
+    ("低位接高位", VALID_ARTICLE_URL + "?q=" + LONE_LOW_SURROGATE + LONE_HIGH_SURROGATE),
+    ("整個輸入只有一個代理字元", LONE_HIGH_SURROGATE),
+)
+
+# CHARACTER_POSITIONS 是「把一個字元放進網址的哪個位置」：（位置名稱, 字元前面的文字, 字元後面的文字）。
+# 用來逐一檢查每個 Unicode 字元，涵蓋整個輸入、主機、部落格 ID、查詢與片段，這些位置各自走不同的檢查
+CHARACTER_POSITIONS = (
+    ("整個輸入只有這一個字元", "", ""),
+    ("主機", "https://blog", ".naver.com/user/12345"),
+    ("部落格 ID", "https://blog.naver.com/", "/12345"),
+    ("查詢", "https://blog.naver.com/user/12345?q=", ""),
+    ("片段", "https://blog.naver.com/user/12345#", ""),
 )
 
 
-class BlogUrlCheckTests(unittest.TestCase):
-    """check_blog_url 的規則：只放行 https 的 blog.naver.com 與 m.blog.naver.com，其他回傳 None，不拋錯。"""
+def load_shared_blog_url_cases() -> list[dict]:
+    """讀取共用的文章網址案例，回傳案例清單（每一筆有 input、normalized、note 三個欄位）"""
+    return json.loads(SHARED_BLOG_URL_CASES_PATH.read_text(encoding="utf-8"))["cases"]
+
+
+class SharedBlogUrlCasesTests(unittest.TestCase):
+    """共用案例檔：Python、Go 與 Web 三邊讀同一份 contracts/job/blog_urls.json，每個案例都要得到檔案裡寫的結果。"""
+
+    # spectra-scenario: photo-jobs / Every implementation agrees on the shared cases
+    # spectra-scenario: photo-jobs / Normalize the supported spellings of an article / accepted article URLs
+    # spectra-scenario: photo-jobs / Reject a URL that is not a single article or uses an unusual spelling / rejected URLs that an implementation accepted before this rule was shared
+    # spectra-scenario: backend-photo-extraction / Check a blog URL without raising / check results
+    def test_every_shared_case_gets_the_listed_result(self):
+        """共用檔的每個案例：接受的輸入回傳列出的正規網址，拒絕的輸入（normalized 是 null）回傳 None"""
+        for case in load_shared_blog_url_cases():
+            with self.subTest(note=case["note"], input=case["input"]):
+                self.assertEqual(normalize_blog_url(case["input"]), case["normalized"])
+
+    def test_shared_cases_are_not_empty_and_have_both_outcomes(self):
+        """共用檔要真的讀到案例，而且接受與拒絕都有：路徑寫錯或檔案被清空時，逐筆比對的測試不能空轉就通過"""
+        cases = load_shared_blog_url_cases()
+        self.assertGreater(len(cases), 0)
+        self.assertTrue(any(case["normalized"] is not None for case in cases))
+        self.assertTrue(any(case["normalized"] is None for case in cases))
+
+
+class NormalizeBlogUrlWithoutRaisingTests(unittest.TestCase):
+    """不是字串的輸入與含落單代理字元的字串：共用檔放不下，留在這裡；任何輸入都回傳 None 或正規網址，不拋例外。"""
 
     def assert_all_rejected(self, cases: tuple[tuple[str, object], ...]) -> None:
         """表格裡的每個值都必須不合格（回傳 None）；檢查函式拋出例外時，該列的子測試也會失敗。"""
         for case_name, value in cases:
             with self.subTest(case_name=case_name):
-                self.assertIsNone(check_blog_url(value))
-
-    def assert_all_accepted(self, cases: tuple[tuple[str, str, str], ...]) -> None:
-        """表格裡的每個值都必須合格，而且回傳的是預期保存的網址（只去掉前後空白）。"""
-        for case_name, value, stored in cases:
-            with self.subTest(case_name=case_name):
-                self.assertEqual(check_blog_url(value), stored)
+                self.assertIsNone(normalize_blog_url(value))
 
     # spectra-scenario: backend-photo-extraction / Check a blog URL without raising / check results
-    def test_check_results_table(self):
-        """規格範例「check results」的每一列：回傳值照表，而且不拋出例外"""
-        for case_name, value, expected in CHECK_RESULT_CASES:
-            with self.subTest(case_name=case_name):
-                self.assertEqual(check_blog_url(value), expected)
+    def test_values_that_are_not_strings_are_rejected(self):
+        """規格範例中不是字串的列（None、清單、位元組字串、數字）與其他型別：回傳 None，不拋出例外"""
+        self.assert_all_rejected(NON_STRING_CASES)
 
-    # spectra-scenario: backend-photo-extraction / Reject a submission whose blog URL is not a Naver blog URL / rejected blog URL values
-    def test_rejected_blog_url_values(self):
-        """規格範例「rejected blog URL values」的每個值，檢查函式都回傳 None"""
-        self.assert_all_rejected(REJECTED_BLOG_URL_CASES)
+    # spectra-scenario: backend-photo-extraction / Check a blog URL without raising / check results
+    def test_strings_with_lone_surrogates_are_rejected(self):
+        """規格範例中含落單代理字元的列與其他位置、寫法：無法編碼成 UTF-8，回傳 None，不拋出例外"""
+        self.assert_all_rejected(LONE_SURROGATE_CASES)
 
-    # spectra-scenario: backend-photo-extraction / Accept the spellings of a Naver blog URL / accepted blog URL values
-    def test_accepted_blog_url_values(self):
-        """規格範例「accepted blog URL values」的每個值，檢查函式都回傳預期保存的網址"""
-        self.assert_all_accepted(ACCEPTED_BLOG_URL_CASES)
+    def test_every_lone_surrogate_is_rejected_in_every_position(self):
+        """U+D800 到 U+DFFF 的每個代理字元，放在網址的任何位置都不合格，而且不拋出例外"""
+        for code_point in range(0xD800, 0xE000):
+            surrogate = chr(code_point)
+            for position_name, prefix, suffix in CHARACTER_POSITIONS:
+                self.assertIsNone(
+                    normalize_blog_url(prefix + surrogate + suffix),
+                    msg=f"U+{code_point:04X} 放在「{position_name}」",
+                )
 
-    def test_extra_rejected_values(self):
-        """規格範例表以外必須擋下的寫法：空帳號、連接埠 0、控制字元、反斜線、位元組長度、各種非字串型別"""
-        self.assert_all_rejected(EXTRA_REJECTED_CASES)
+    def test_astral_characters_are_not_mistaken_for_lone_surrogates(self):
+        """BMP 以外的合法字元（表情符號）放在不檢查的片段與查詢裡，網址照常合格，不能被當成落單的代理字元擋下"""
+        for separator in ("#", "?q="):
+            with self.subTest(separator=separator):
+                self.assertEqual(
+                    normalize_blog_url(VALID_ARTICLE_URL + separator + ASTRAL_CHARACTER),
+                    VALID_ARTICLE_URL,
+                )
 
-    def test_extra_accepted_values(self):
-        """規格範例表以外必須放行的寫法：大小寫混合、全形空白、沒有路徑、查詢參數含 Unicode、剛好 2048 位元組"""
-        self.assert_all_accepted(EXTRA_ACCEPTED_CASES)
+    def test_very_long_inputs_are_decided_without_raising(self):
+        """超長的輸入不拋例外：太長的回傳 None；前後的空白再多，去掉之後夠短就照常合格"""
+        self.assertIsNone(normalize_blog_url(VALID_ARTICLE_URL + "?q=" + "a" * 1_000_000))
+        self.assertIsNone(normalize_blog_url(LONE_HIGH_SURROGATE * 1_000_000))
+        # 全形空格是 White_Space，會被去掉，去掉之後什麼都不剩
+        self.assertIsNone(normalize_blog_url(chr(0x3000) * 1_000_000))
+        self.assertEqual(
+            normalize_blog_url(chr(0x3000) * 1_000_000 + VALID_ARTICLE_URL + " " * 1_000_000),
+            VALID_ARTICLE_URL,
+        )
 
-    def test_boundary_test_data_has_the_intended_byte_lengths(self):
-        """長度邊界的測試資料本身要算對：差一個位元組，邊界測試就等於沒測到"""
-        self.assertEqual(len(URL_PREFIX.encode("utf-8")), 23)
-        self.assertEqual(len(LONGEST_ACCEPTED_URL.encode("utf-8")), 2048)
-        self.assertEqual(len(TOO_LONG_URL.encode("utf-8")), 2049)
-        self.assertEqual(len(LONGEST_MULTIBYTE_URL.encode("utf-8")), 2048)
-        self.assertEqual(len(TOO_LONG_MULTIBYTE_URL.encode("utf-8")), 2051)
-        # 兩個多位元組的網址字元數都不到 2048，確認擋不擋要看位元組，不是看字元數
-        self.assertLess(len(TOO_LONG_MULTIBYTE_URL), 2048)
+    def test_every_code_point_never_raises_and_accepted_results_are_safe(self):
+        """每個 Unicode 字元（落單的代理字元另外測；BMP 以外每隔一段取一個）放進網址的各個位置：
+        都不拋出例外，而且回傳不是 None 時，只會是正規網址的樣子，不會夾帶任何其他字元"""
+        # 要檢查的字元：整個 BMP，加上 BMP 以外每隔 0x100 取一個
+        code_points = [*range(0x10000), *range(0x10000, 0x110000, 0x100)]
+        for code_point in code_points:
+            if 0xD800 <= code_point <= 0xDFFF:
+                continue
+            character = chr(code_point)
+            for position_name, prefix, suffix in CHARACTER_POSITIONS:
+                result = normalize_blog_url(prefix + character + suffix)
+                if result is not None and NORMALIZED_URL_PATTERN.fullmatch(result) is None:
+                    self.fail(f"U+{code_point:04X} 放在「{position_name}」時，回傳了不是正規網址樣子的值：{result!r}")
+
+    def test_function_takes_only_the_value(self):
+        """函式只收要檢查的值，沒有任何參數可以放寬或關掉檢查"""
+        self.assertEqual(list(inspect.signature(normalize_blog_url).parameters), ["value"])
+
+
+class BlogUrlModuleTests(unittest.TestCase):
+    """模組本身的要求：固定訊息的文字、只匯入標準函式庫。"""
 
     def test_rejected_message_is_the_fixed_sentence(self):
-        """不合格訊息逐字等於規格與 design 的固定句子，提交入口與擷取 worker 共用這一句"""
-        self.assertEqual(
-            BLOG_URL_REJECTED_MESSAGE,
-            "blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。",
-        )
+        """不合格訊息逐字等於規格的固定句子（和 Go 後端的 invalidArticleURLMessage 相同），提交入口與擷取 worker 共用"""
+        self.assertEqual(BLOG_URL_REJECTED_MESSAGE, "請貼上單篇 Naver 部落格文章的網址。")
 
     def test_module_imports_only_standard_library(self):
         """blog_url.py 只匯入標準函式庫：不匯入 boto3、Playwright，也不匯入後端其他模組"""

@@ -75,6 +75,54 @@ func loadAIPhotoJobFixtures(t testing.TB) map[string]Job {
 	return fixtures
 }
 
+// sharedBlogURLCase 是共用文章網址案例檔 (contracts/job/blog_urls.json) 裡的一個案例：一個提交的網址，加上它該得到的判斷結果。
+type sharedBlogURLCase struct {
+	// Input 是要檢查的網址字串，原樣照寫，包含前後空白與控制字元。
+	Input string `json:"input"`
+	// Normalized 是接受時該得到的正規網址；檔案裡寫 null 代表這個網址該被拒絕，所以用指標，nil 就是拒絕。
+	Normalized *string `json:"normalized"`
+	// Note 是這筆案例測的規則說明 (英文短句)，測試失敗時用它看出是哪一條規則。
+	Note string `json:"note"`
+}
+
+// sharedBlogURLCaseFile 是共用文章網址案例檔的整體格式：一個物件，只有一個欄位 cases。
+type sharedBlogURLCaseFile struct {
+	// Cases 是檔案裡的所有案例，順序與檔案相同。
+	Cases []sharedBlogURLCase `json:"cases"`
+}
+
+// loadSharedBlogURLCases 讀取 Python、Go 與 Web 共用的文章網址案例，依檔案順序回傳。
+// 檔案讀不到、格式不對 (含多餘的欄位或資料)、沒有任何案例或 input 重複時都讓測試失敗，確保三邊用的是同一份資料。
+func loadSharedBlogURLCases(t testing.TB) []sharedBlogURLCase {
+	t.Helper()
+	path := filepath.Join("..", "..", "contracts", "job", "blog_urls.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("讀取共用文章網址案例失敗：%v", err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var file sharedBlogURLCaseFile
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatalf("解析共用文章網址案例失敗：%v", err)
+	}
+	// 檔案只能有一個 JSON 物件，後面不可再接其他資料。
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		t.Fatal("共用文章網址案例檔在 JSON 物件之後還有多餘資料")
+	}
+	if len(file.Cases) == 0 {
+		t.Fatal("共用文章網址案例檔沒有任何案例")
+	}
+	seen := make(map[string]bool, len(file.Cases))
+	for index, item := range file.Cases {
+		if seen[item.Input] {
+			t.Fatalf("共用文章網址案例的 input 重複 (第 %d 筆)：%q", index, item.Input)
+		}
+		seen[item.Input] = true
+	}
+	return file.Cases
+}
+
 // cloneJob 深層複製任務，避免測試與儲存共用同一個指標而意外互相改動。
 func cloneJob(job Job) Job {
 	if job.UpdatedAt != nil {

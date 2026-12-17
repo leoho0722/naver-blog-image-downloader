@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -302,6 +303,32 @@ func TestNormalizeBlogURLAcceptsHostAndQueryVariants(t *testing.T) {
 	}
 }
 
+// TestNormalizeBlogURLMatchesSharedCases 逐筆讀共用文章網址案例 (contracts/job/blog_urls.json)，比對 NormalizeBlogURL 的結果：
+// 案例的 normalized 是網址時，必須回傳同一個正規網址；是 null 時，必須回傳錯誤，而且不能同時回傳網址。
+// Python 與 Web 的測試讀同一份檔案，三邊對每個案例得到相同的判斷。
+// spectra-scenario: photo-jobs / Every implementation agrees on the shared cases
+// spectra-scenario: photo-jobs / Normalize the supported spellings of an article / accepted article URLs
+// spectra-scenario: photo-jobs / Reject a URL that is not a single article or uses an unusual spelling / rejected URLs that an implementation accepted before this rule was shared
+func TestNormalizeBlogURLMatchesSharedCases(t *testing.T) {
+	for index, testCase := range loadSharedBlogURLCases(t) {
+		t.Run(fmt.Sprintf("%03d %s", index, testCase.Note), func(t *testing.T) {
+			normalized, err := NormalizeBlogURL(testCase.Input)
+			if testCase.Normalized == nil {
+				if err == nil || normalized != "" {
+					t.Fatalf("案例預期被拒絕，實際回傳網址 %q 與錯誤 %v：輸入 %q", normalized, err, testCase.Input)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("案例預期正規化為 %q，實際被拒絕 (%v)：輸入 %q", *testCase.Normalized, err, testCase.Input)
+			}
+			if normalized != *testCase.Normalized {
+				t.Fatalf("案例預期正規化為 %q，實際為 %q：輸入 %q", *testCase.Normalized, normalized, testCase.Input)
+			}
+		})
+	}
+}
+
 // 部落格首頁、缺少或重複的文章參數，以及放寬格式後仍須擋下的主機、通訊協定、連接埠與路徑花招，都回 400 且不呼叫任務服務。
 // spectra-scenario: backend-ai-photo-parser / Reject an invalid article URL
 func TestSubmitRejectsNonArticleAndUnsafeURLShapesWithBadRequest(t *testing.T) {
@@ -347,6 +374,42 @@ func TestSubmitRejectsNonArticleAndUnsafeURLShapesWithBadRequest(t *testing.T) {
 			}
 			if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
 				t.Fatalf("無效網址不應呼叫任務服務或派送：任務服務呼叫=%d 派送=%d", harness.jobService.CallCount(), harness.dispatcher.CallCount())
+			}
+		})
+	}
+}
+
+// TestSubmitRejectsSpellingsThatTheWebRejects 驗證規格範例「spellings that Go accepted before the rule was shared」的每一列：
+// 這六種寫法在套用共用規則之前，會通過 url.Parse 而被受理；現在經提交入口都回 400 與白話說明 (請貼上單篇文章的網址)，
+// 不呼叫任務服務 (不建立任務)，也不派送背景事件。
+// spectra-scenario: backend-ai-photo-parser / Reject the spellings that the Web rejects / spellings that Go accepted before the rule was shared
+func TestSubmitRejectsSpellingsThatTheWebRejects(t *testing.T) {
+	const jobID = "00000000-0000-4000-8000-000000000001"
+	cases := []struct {
+		// name 是子測試名稱，說明這個案例的網址為什麼被拒絕。
+		name string
+		// blogURL 是請求送出的文章網址，照規格範例的寫法。
+		blogURL string
+	}{
+		{name: "empty port", blogURL: "https://blog.naver.com:/user/12345"},
+		{name: "semicolon in the query", blogURL: "https://blog.naver.com/user/12345?a=1;b=2"},
+		{name: "query part that does not decode to UTF-8", blogURL: "https://blog.naver.com/user/12345?x=%FF"},
+		{name: "backslash in the query", blogURL: "https://blog.naver.com/user/12345?q=a\\"},
+		{name: "control character in the fragment", blogURL: "https://blog.naver.com/user/12345#a\x00"},
+		{name: "encoded slash in the path", blogURL: "https://blog.naver.com/한글%2F12345"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newSubmissionHarness(t)
+			response := harness.submitter.Handle(context.Background(), makeAPIGatewayRequest(jobID, testCase.blogURL))
+			if response.StatusCode != http.StatusBadRequest {
+				t.Fatalf("網址 %q 預期回覆 400，實際為 %d：%s", testCase.blogURL, response.StatusCode, response.Body)
+			}
+			if wantBody := `{"error":"` + wantRejectedArticleURLMessage + `"}`; response.Body != wantBody {
+				t.Fatalf("網址 %q 的 400 回應本文應與預期相同：預期 %s，實際 %s", testCase.blogURL, wantBody, response.Body)
+			}
+			if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
+				t.Fatalf("被拒絕的網址不應呼叫任務服務或派送：任務服務呼叫=%d 派送=%d", harness.jobService.CallCount(), harness.dispatcher.CallCount())
 			}
 		})
 	}
