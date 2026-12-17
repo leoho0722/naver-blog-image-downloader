@@ -1,5 +1,5 @@
 // Package platform 檢查「平台發版線」的 CloudFormation 模板：目前是 infra/platform/api-gateway.yaml (API Gateway：HTTP API、路由、整合、呼叫權限與 stage)
-// 與 infra/platform/photo-storage.yaml (照片儲存：照片服務與 AI 解析器共用的 S3 儲存桶，photo_storage_test.go)。
+// 與 infra/platform/photo-storage.yaml (照片儲存：照片服務使用的 S3 儲存桶，photo_storage_test.go)。
 //
 // 這個套件由 Platform CI 執行，作為部署前的關卡。
 // 檢查的寫法是解析後的結構斷言 (刪除政策分類、條件與輸出、匯入名稱、公開入口等)，

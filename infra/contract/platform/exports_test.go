@@ -304,7 +304,7 @@ func TestPhotoStorageExportMatchesBackendImports(t *testing.T) {
 		}
 	}
 	if bucketExport == "" {
-		t.Fatalf("%s 的輸出 %s 沒有寫成 !Sub \"%s<名稱>\" 的 export：照片服務資源與 AI 解析器模板匯入的儲存桶名稱沒有提供方", PhotoStorageTemplate, photoBucketOutput, environmentExportPrefix)
+		t.Fatalf("%s 的輸出 %s 沒有寫成 !Sub \"%s<名稱>\" 的 export：照片服務資源模板匯入的儲存桶名稱沒有提供方", PhotoStorageTemplate, photoBucketOutput, environmentExportPrefix)
 	}
 	if export, isConditional := conditional[bucketExport]; isConditional {
 		t.Errorf("%s 的輸出 %s 帶有條件 %s：條件不成立的環境匯入不到儲存桶名稱，照片服務資源模板在每個環境都會匯入它", PhotoStorageTemplate, export.Output, export.Condition)

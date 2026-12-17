@@ -33,6 +33,8 @@ Go AI 解析器不再直接讀寫 S3 的 `jobs/`，改成呼叫任務服務（`<
   - Modified:
     - apps/backend-go/main.go
     - apps/backend-go/http.go
+    - apps/backend-go/dispatch.go
+    - apps/backend-go/parser.go
     - apps/backend-go/submission.go
     - apps/backend-go/worker.go
     - apps/backend-go/observability.go
@@ -45,18 +47,27 @@ Go AI 解析器不再直接讀寫 S3 的 `jobs/`，改成呼叫任務服務（`<
     - apps/backend-go/observability_test.go
     - apps/backend-go/http_test.go
     - apps/backend-go/dispatch_test.go
+    - apps/backend-go/parser_test.go
+    - apps/backend-go/secret_test.go
     - apps/backend-go/infra_contract_test.go
     - apps/backend-go/README.md
     - apps/backend-go/VERSION
     - infra/ai-parser.yaml
     - infra/contract/aiparser/ai_parser_test.go
+    - infra/contract/aiparser/doc.go
+    - infra/contract/aiparser/helpers_test.go
+    - infra/contract/aiparser/paths.go
     - infra/contract/platform/exports_test.go
+    - infra/contract/platform/doc.go
+    - infra/contract/platform/paths.go
+    - infra/contract/platform/photo_storage_test.go
+    - infra/contract/shared/paths.go
+    - infra/contract/shared/photo_resources_test.go
     - infra/README.md
     - contracts/job/README.md
     - apps/backend/CLAUDE.md
     - contracts/job/operations.json
     - CLAUDE.md
-    - README.md
   - New:
     - apps/backend-go/job_service_client.go
     - apps/backend-go/job_service_client_test.go
