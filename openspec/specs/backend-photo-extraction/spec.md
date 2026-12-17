@@ -8,7 +8,7 @@ Python's regular photo extraction behind `POST /api/photos`: it accepts a Naver 
 
 ### Requirement: Python accepts regular extraction jobs asynchronously
 
-The rules in this requirement SHALL apply only to a request whose body passes the request body check of the `backend-api-routes` requirement "The photo function rejects malformed request bodies"; a request whose body fails that check SHALL receive that requirement's HTTP 400 instead, including a request whose `action` would otherwise be unknown. The `/api/photos` endpoint SHALL treat a request without `action`, or with `action: "download"`, as an extraction submission. A submission whose `blog_url` is absent, `null`, or the empty string `""` SHALL return HTTP 400 with `{"error": "缺少 blog_url 參數"}` and SHALL NOT write to S3 or invoke a worker. Any other `blog_url` SHALL pass the Naver blog URL check of the requirement "Python opens only Naver blog URLs"; a submission whose `blog_url` fails that check, including a value that is not a string and a string that holds only whitespace, SHALL return HTTP 400 with `{"error": "blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。"}`, SHALL NOT echo any part of the submitted value, and SHALL NOT write to S3 or invoke a worker. When `blog_url` passes the check, Python SHALL store a new job at `jobs/{job_id}/{job_id}_results.json` with `job_id`, `status: "processing"`, the `blog_url` with its leading and trailing whitespace removed, `result: null`, `created_at` in UTC Unix seconds, and `expires_at` equal to `created_at` plus 300, and SHALL store it before invoking the worker. Python SHALL then invoke its own function at the invoked function ARN with `InvocationType: "Event"` and the payload `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>, "blog_url": <the stored blog_url>}`, and SHALL return HTTP 202 with `job_id` and `status: "processing"`. A request with an `action` outside `download`, `status`, `package`, and `package_status` SHALL return HTTP 400 with `{"error": "未知的 action: <action>"}`.
+The rules in this requirement SHALL apply only to a request whose body passes the request body check of the `backend-api-routes` requirement "The photo function rejects malformed request bodies"; a request whose body fails that check SHALL receive that requirement's HTTP 400 instead, including a request whose `action` would otherwise be unknown. The `/api/photos` endpoint SHALL treat a request without `action`, or with `action: "download"`, as an extraction submission. A submission whose `blog_url` is absent, `null`, or the empty string `""` SHALL return HTTP 400 with `{"error": "缺少 blog_url 參數"}` and SHALL NOT write to S3 or invoke a worker. Any other `blog_url` SHALL pass `blog_url.normalize_blog_url`, the Python check of the `photo-jobs` requirement "Photo jobs accept only single Naver blog article URLs"; a submission whose `blog_url` fails that check, including a value that is not a string, a string that holds only whitespace, and a Naver blog URL that does not point to a single article, SHALL return HTTP 400 with `{"error": "請貼上單篇 Naver 部落格文章的網址。"}`, SHALL NOT echo any part of the submitted value, and SHALL NOT write to S3 or invoke a worker. When `blog_url` passes the check, Python SHALL store a new job at `jobs/{job_id}/{job_id}_results.json` with `job_id`, `status: "processing"`, the normalized URL that the check returns as `blog_url`, `result: null`, `created_at` in UTC Unix seconds, and `expires_at` equal to `created_at` plus 300, and SHALL store it before invoking the worker. Python SHALL then invoke its own function at the invoked function ARN with `InvocationType: "Event"` and the payload `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>, "blog_url": <the stored blog_url>}`, and SHALL return HTTP 202 with `job_id` and `status: "processing"`. A request with an `action` outside `download`, `status`, `package`, and `package_status` SHALL return HTTP 400 with `{"error": "未知的 action: <action>"}`.
 
 #### Scenario: Submit a blog URL
 
@@ -22,11 +22,11 @@ The rules in this requirement SHALL apply only to a request whose body passes th
 - **WHEN** a client posts `{"action": "download"}` to `/api/photos`
 - **THEN** the response is HTTP 400 with `{"error": "缺少 blog_url 參數"}`, nothing is written to S3, and no worker is invoked
 
-#### Scenario: Reject a submission whose blog URL is not a Naver blog URL
+#### Scenario: Reject a submission whose blog URL is not a single Naver blog article
 
 - **GIVEN** an empty photo bucket
 - **WHEN** a client posts `{"action": "download", "blog_url": <value>}` to `/api/photos` with a listed value
-- **THEN** the response is HTTP 400 with `{"error": "blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。"}`, nothing is written to S3, and no worker is invoked
+- **THEN** the response is HTTP 400 with `{"error": "請貼上單篇 Naver 部落格文章的網址。"}`, nothing is written to S3, and no worker is invoked
 
 ##### Example: rejected blog URL values
 
@@ -39,14 +39,16 @@ The rules in this requirement SHALL apply only to a request whose body passes th
 | `"https://user@blog.naver.com/user/1"` | user information |
 | `"https://evil.example\\@blog.naver.com/user/1"` (the JSON escape for one backslash) | user information and a backslash; Chromium reads the backslash as a path separator and would open `evil.example` |
 | `"https://blog.naver.com:443/user/1"` | port number |
+| `"https://blog.naver.com:/user/1"` | empty port |
 | `"https://blog.naver.com./user/1"` | host ends with a dot |
-| `"https://bl\tog.naver.com/user/1"` (a tab inside the host) | control character; Python's URL parser would silently drop it |
+| `"https://bl\tog.naver.com/user/1"` (a tab inside the host) | control character |
 | `"https:blog.naver.com/user/1"` | no network location |
-| `"https://blog.naver.com/"` followed by 2026 `a` characters | 2049 UTF-8 bytes, longer than 2048 |
+| `"https://blog.naver.com/user"` | blog home page, not an article |
+| `"https://blog.naver.com/user/1?q="` followed by 2017 `a` characters | 2049 UTF-8 bytes, longer than 2048 |
 | `"   "` | only whitespace |
 | `123` | not a string |
 
-#### Scenario: Accept the spellings of a Naver blog URL
+#### Scenario: Accept the spellings of a Naver blog article
 
 - **GIVEN** an empty photo bucket
 - **WHEN** a client posts `{"action": "download", "blog_url": <value>}` to `/api/photos` with a listed value
@@ -56,11 +58,11 @@ The rules in this requirement SHALL apply only to a request whose body passes th
 
 | `blog_url` value | Stored `blog_url` |
 | ---------------- | ----------------- |
-| `"https://m.blog.naver.com/user/1"` | `https://m.blog.naver.com/user/1` |
-| `"HTTPS://BLOG.NAVER.COM/user/1"` | `HTTPS://BLOG.NAVER.COM/user/1` |
+| `"https://m.blog.naver.com/user/1"` | `https://blog.naver.com/user/1` |
+| `"HTTPS://BLOG.NAVER.COM/user/1"` | `https://blog.naver.com/user/1` |
 | `"  https://blog.naver.com/user/1\n"` | `https://blog.naver.com/user/1` |
-| `"https://blog.naver.com/user"` | `https://blog.naver.com/user` (the path is not checked) |
-| `"https://blog.naver.com/"` followed by 2025 `a` characters | the same value, 2048 UTF-8 bytes |
+| `"https://blog.naver.com/PostView.naver?blogId=user&logNo=1"` | `https://blog.naver.com/user/1` |
+| `"https://blog.naver.com/user/1?q="` followed by 2016 `a` characters | `https://blog.naver.com/user/1` (the input is 2048 UTF-8 bytes) |
 
 #### Scenario: Reject an unknown action
 
@@ -70,9 +72,14 @@ The rules in this requirement SHALL apply only to a request whose body passes th
 
 
 <!-- @trace
-source: validate-extraction-blog-url
-updated: 2026-12-13
+source: 01-share-job-submission-rules
+updated: 2026-12-17
 code:
+  - .github/workflows/web-ci.yml
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
+  - apps/backend-go/VERSION
+  - apps/backend-go/http.go
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
@@ -88,17 +95,26 @@ code:
   - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
+  - apps/web/CLAUDE.md
+  - contracts/job/README.md
+  - contracts/job/blog_urls.json
+  - infra/README.md
 tests:
+  - apps/backend-go/helpers_test.go
+  - apps/backend-go/http_test.go
+  - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_blog_url.py
   - apps/backend/tests/test_browser_cleanup.py
   - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_workers.py
+  - apps/web/src/__tests__/lib/services/url-validator.test.ts
 -->
 
 ---
@@ -429,17 +445,39 @@ tests:
 ---
 ### Requirement: Python opens only Naver blog URLs
 
-Python SHALL decide whether a `blog_url` is a Naver blog URL with one check, shared by the extraction submission and the extraction worker. The check SHALL remove leading and trailing whitespace, as Python's `str.strip()` defines it, and SHALL then accept the value only when all of the following hold: the value is a string; it is at most 2048 bytes when encoded as UTF-8; it contains no control character U+0000–U+001F or U+007F and no backslash; its scheme is `https`, compared case-insensitively; it has a network location; the network location has no user information and no port number; and its host, lowercased, is exactly `blog.naver.com` or `m.blog.naver.com`. The check SHALL NOT examine the path, the query, or the fragment. The check SHALL NOT raise for any input, including a string with a lone surrogate, and SHALL treat such an input as failing.
+Python SHALL decide whether a `blog_url` can be opened with one function, `blog_url.normalize_blog_url`, shared by the extraction submission and the extraction worker. The function SHALL implement the article URL check and the normalized URL of the `photo-jobs` requirement "Photo jobs accept only single Naver blog article URLs", SHALL return the normalized URL for an accepted value and `None` for any other value, and SHALL NOT raise for any input, including a value that is not a string and a string with a lone surrogate, both of which it SHALL reject.
 
-This requirement SHALL govern the URL that the extraction worker asks the browser to open first. Redirects, refreshes and navigations that the opened page performs afterwards SHALL be outside this requirement.
+This requirement SHALL govern the URL that the extraction worker asks the browser to open first: the worker SHALL open the normalized URL that `normalize_blog_url` returns for the event's `blog_url`, and SHALL NOT rewrite the URL in any other way before opening it. Redirects, refreshes and navigations that the opened page performs afterwards SHALL be outside this requirement.
 
-When the extraction worker of the requirement "Extraction worker publishes the job result" finds a stored `processing` job whose finishing deadline has not passed, and the event's `blog_url` fails the check, the worker SHALL NOT start a browser or an extraction; it SHALL mark the job `failed` with `result: {"error": "blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。"}`, SHALL print exactly one log line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "extraction_rejected", "job_id": <job_id>, "reason": "blog_url_not_allowed"}`, and SHALL store its collected log at `jobs/{job_id}/{job_id}_logs.json`. The update SHALL follow the update rules of the requirement "Extraction worker publishes the job result". When the job does not exist, is not `processing`, or its finishing deadline has passed, the worker SHALL skip the job as that requirement describes, whatever the `blog_url`.
+When the extraction worker of the requirement "Extraction worker publishes the job result" finds a stored `processing` job whose finishing deadline has not passed, and the event's `blog_url` fails the check, the worker SHALL NOT start a browser or an extraction; it SHALL mark the job `failed` with `result: {"error": "請貼上單篇 Naver 部落格文章的網址。"}`, SHALL print exactly one log line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "extraction_rejected", "job_id": <job_id>, "reason": "blog_url_not_allowed"}`, and SHALL store its collected log at `jobs/{job_id}/{job_id}_logs.json`. The update SHALL follow the update rules of the requirement "Extraction worker publishes the job result". When the job does not exist, is not `processing`, or its finishing deadline has passed, the worker SHALL skip the job as that requirement describes, whatever the `blog_url`.
 
-#### Scenario: Refuse a worker event whose blog URL is not a Naver blog URL
+#### Scenario: Refuse a worker event whose blog URL is not a single Naver blog article
 
 - **GIVEN** a stored `processing` job whose deadline is later than the end of the invocation
-- **WHEN** the extraction worker runs for an event with that `job_id` and `blog_url` `https://example.com/`
-- **THEN** no browser and no extraction start, the job is `failed` with `result: {"error": "blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。"}`, `jobs/{job_id}/{job_id}_logs.json` is stored, and standard output holds exactly one `extraction_rejected` line with that `job_id` and `reason: "blog_url_not_allowed"`
+- **WHEN** the extraction worker runs for an event with that `job_id` and a listed `blog_url`
+- **THEN** no browser and no extraction start, the job is `failed` with `result: {"error": "請貼上單篇 Naver 部落格文章的網址。"}`, `jobs/{job_id}/{job_id}_logs.json` is stored, and standard output holds exactly one `extraction_rejected` line with that `job_id` and `reason: "blog_url_not_allowed"`
+
+##### Example: blog URLs the worker refuses
+
+| `blog_url` | Why |
+| --- | --- |
+| `https://example.com/` | not a Naver blog host |
+| `https://blog.naver.com/user` | blog home page, stored by a submission accepted before this change |
+
+#### Scenario: Open the desktop article page for any accepted spelling
+
+- **GIVEN** a stored `processing` job whose deadline is later than the end of the invocation
+- **WHEN** the extraction worker runs for an event with that `job_id` and a listed `blog_url`
+- **THEN** the browser is asked to open the listed URL first
+
+##### Example: URLs the browser opens
+
+| Event `blog_url` | URL the browser opens |
+| --- | --- |
+| `https://blog.naver.com/user/1` | `https://blog.naver.com/user/1` |
+| `https://m.blog.naver.com/user/1` | `https://blog.naver.com/user/1` |
+| `HTTPS://M.BLOG.NAVER.COM/user/1` | `https://blog.naver.com/user/1` |
+| `https://m.blog.naver.com/PostView.naver?blogId=user&logNo=1` | `https://blog.naver.com/user/1` |
 
 #### Scenario: Skip a settled job before checking its blog URL
 
@@ -449,26 +487,32 @@ When the extraction worker of the requirement "Extraction worker publishes the j
 
 #### Scenario: Check a blog URL without raising
 
-- **WHEN** the check receives a listed value
+- **WHEN** `normalize_blog_url` receives a listed value
 - **THEN** it returns the listed result and raises no exception
 
 ##### Example: check results
 
 | Input | Result |
 | ----- | ------ |
-| `"https://blog.naver.com/user/1"` | accepted, `https://blog.naver.com/user/1` |
-| `" https://m.blog.naver.com/user/1 "` | accepted, `https://m.blog.naver.com/user/1` |
-| `"https://blog.naver.com:/user/1"` (a colon with no port number) | accepted, unchanged |
-| `"https://blog.naver.com:abc/user/1"` | rejected (the port is not a number) |
-| `"https://[blog.naver.com/user/1"` | rejected (Python's parser raises `ValueError`) |
-| `"https://blog.naver.com/user/1?q=\ud800"` (a lone surrogate) | rejected |
-| `None` | rejected |
-| `["https://blog.naver.com/user/1"]` | rejected |
+| `"https://blog.naver.com/user/1"` | `"https://blog.naver.com/user/1"` |
+| `" https://m.blog.naver.com/user/1 "` | `"https://blog.naver.com/user/1"` |
+| `"https://blog.naver.com:/user/1"` (a colon with no port number) | `None` |
+| `"https://blog.naver.com:abc/user/1"` | `None` |
+| `"https://[blog.naver.com/user/1"` | `None` |
+| `"https://blog.naver.com/user/1?q=\ud800"` (a lone surrogate) | `None` |
+| `None` | `None` |
+| `["https://blog.naver.com/user/1"]` | `None` |
+| `b"https://blog.naver.com/user/1"` | `None` |
 
 <!-- @trace
-source: validate-extraction-blog-url
-updated: 2026-12-13
+source: 01-share-job-submission-rules
+updated: 2026-12-17
 code:
+  - .github/workflows/web-ci.yml
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
+  - apps/backend-go/VERSION
+  - apps/backend-go/http.go
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
@@ -478,8 +522,18 @@ code:
   - apps/backend/src/extraction/naver.py
   - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
+  - apps/web/CLAUDE.md
+  - contracts/job/README.md
+  - contracts/job/blog_urls.json
+  - infra/README.md
 tests:
+  - apps/backend-go/helpers_test.go
+  - apps/backend-go/http_test.go
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_blog_url.py
   - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/web/src/__tests__/lib/services/url-validator.test.ts
 -->

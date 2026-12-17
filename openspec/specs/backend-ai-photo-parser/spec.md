@@ -8,7 +8,7 @@ Provide AI-assisted extraction of high-quality photos from public Naver Blog pos
 
 ### Requirement: API submits AI photo extraction asynchronously
 
-The test and production API Gateway deployments SHALL each route `POST /api/photos/agent` to the Go backend of the same environment. The request SHALL contain a `blog_url` identifying a single public Naver Blog article on `blog.naver.com` or `m.blog.naver.com` over HTTPS and a UUID in the `Idempotency-Key` header. Go SHALL accept the article forms `/{blogId}/{logNo}`, `/PostView.naver?blogId=…&logNo=…`, `/PostView.nhn?blogId=…&logNo=…`, and `/{blogId}?logNo=…` with other query parameters ignored, and SHALL normalize each to `https://blog.naver.com/{blogId}/{logNo}`. The Go backend SHALL create the initial job through the job service's `create`, which persists it with `expires_at` set to 8 minutes after submission, and SHALL return HTTP 202 with `job_id` and `status: "processing"` after confirming background dispatch or worker receipt. When the Lambda initialization could not configure the photo parser, the endpoint SHALL return HTTP 503 without creating a job or dispatching. Dispatch outcomes SHALL be classified as confirmed, unknown, or definitely rejected: timeouts, missing responses, Lambda throttling (HTTP 429), function update conflicts (HTTP 409), and service-side errors SHALL be unknown and SHALL leave the job processing with an HTTP 503 response; only errors that a retry cannot change, such as access denied, missing function, or invalid request (HTTP 400, 403, 404, 413), SHALL be definite rejections for which the Go backend calls the job service's `reject_dispatch`, which persists the job as `failed`, and the endpoint SHALL return HTTP 500 with an `error` message. Each environment's API, Lambda functions and their asynchronous workers, IAM roles and policies, and the S3 bucket for jobs and ZIP files SHALL be that environment's own resources: a test request SHALL NOT reach a production resource, and a production request SHALL NOT reach a test resource. The production Web build SHALL use the production API configuration. Error messages returned to the Web SHALL use plain language that a non-technical user can act on and SHALL NOT ask the user to act on internal identifiers such as the `Idempotency-Key`.
+The test and production API Gateway deployments SHALL each route `POST /api/photos/agent` to the Go backend of the same environment. The request SHALL contain a `blog_url` identifying a single public Naver Blog article on `blog.naver.com` or `m.blog.naver.com` over HTTPS and a UUID in the `Idempotency-Key` header. Go SHALL accept a `blog_url` only when `NormalizeBlogURL` accepts it under the article URL check of the `photo-jobs` requirement "Photo jobs accept only single Naver blog article URLs", which accepts the article forms `/{blogId}/{logNo}`, `/PostView.naver?blogId=…&logNo=…`, `/PostView.nhn?blogId=…&logNo=…`, and `/{blogId}?logNo=…` with other query parameters ignored, and SHALL use the normalized URL that the check returns, `https://blog.naver.com/{blogId}/{logNo}`, as the job's `blog_url`. The Go backend SHALL create the initial job through the job service's `create`, which persists it with `expires_at` set to 8 minutes after submission, and SHALL return HTTP 202 with `job_id` and `status: "processing"` after confirming background dispatch or worker receipt. When the Lambda initialization could not configure the photo parser, the endpoint SHALL return HTTP 503 without creating a job or dispatching. Dispatch outcomes SHALL be classified as confirmed, unknown, or definitely rejected: timeouts, missing responses, Lambda throttling (HTTP 429), function update conflicts (HTTP 409), and service-side errors SHALL be unknown and SHALL leave the job processing with an HTTP 503 response; only errors that a retry cannot change, such as access denied, missing function, or invalid request (HTTP 400, 403, 404, 413), SHALL be definite rejections for which the Go backend calls the job service's `reject_dispatch`, which persists the job as `failed`, and the endpoint SHALL return HTTP 500 with an `error` message. Each environment's API, Lambda functions and their asynchronous workers, IAM roles and policies, and the S3 bucket for jobs and ZIP files SHALL be that environment's own resources: a test request SHALL NOT reach a production resource, and a production request SHALL NOT reach a test resource. The production Web build SHALL use the production API configuration. Error messages returned to the Web SHALL use plain language that a non-technical user can act on and SHALL NOT ask the user to act on internal identifiers such as the `Idempotency-Key`.
 
 #### Scenario: Accept an eligible test request
 
@@ -39,6 +39,23 @@ The test and production API Gateway deployments SHALL each route `POST /api/phot
 
 - **WHEN** a client submits a missing URL, a non-HTTPS URL, a URL for an unsupported host, a blog home URL without an article number, or a missing or invalid `Idempotency-Key`
 - **THEN** the endpoint returns HTTP 400 and starts no extraction job
+
+#### Scenario: Reject the spellings that the Web rejects
+
+- **GIVEN** a valid `Idempotency-Key`
+- **WHEN** a client submits a listed `blog_url` to the AI endpoint
+- **THEN** the endpoint returns HTTP 400 with `{"error": "請貼上單篇 Naver 部落格文章的網址。"}`, calls no job service operation, and dispatches no background event
+
+##### Example: spellings that Go accepted before the rule was shared
+
+| `blog_url` | Why it is rejected |
+| --- | --- |
+| `https://blog.naver.com:/user/12345` | empty port |
+| `https://blog.naver.com/user/12345?a=1;b=2` | `;` in the query |
+| `https://blog.naver.com/user/12345?x=%FF` | a query part that does not decode to UTF-8 |
+| `https://blog.naver.com/user/12345?q=a` followed by a backslash | backslash in the query |
+| `https://blog.naver.com/user/12345#a` followed by U+0000 | control character in the fragment |
+| `https://blog.naver.com/한글%2F12345` | encoded `/` in the path |
 
 #### Scenario: Explain a malformed request without blaming the URL
 
@@ -82,7 +99,7 @@ The test and production API Gateway deployments SHALL each route `POST /api/phot
 
 
 <!-- @trace
-source: 02-switch-go-to-job-service
+source: 01-share-job-submission-rules
 updated: 2026-12-17
 code:
   - .devcontainer/devcontainer.json
@@ -115,12 +132,18 @@ code:
   - apps/backend-go/worker.go
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/blog_url.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_store/base.py
   - apps/backend/src/job_store/job.py
   - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
   - apps/web/.env.example
   - apps/web/.npmrc
+  - apps/web/CLAUDE.md
   - apps/web/leokit-scope-plugin.ts
   - apps/web/package.json
   - apps/web/src/components/blog-input/BlogInputForm.tsx
@@ -140,6 +163,7 @@ code:
   - apps/web/src/vite-env.d.ts
   - apps/web/vite.config.ts
   - contracts/job/README.md
+  - contracts/job/blog_urls.json
   - contracts/job/operations.json
   - infra/README.md
   - infra/account-bootstrap.yaml
@@ -169,14 +193,21 @@ tests:
   - apps/backend-go/submission_test.go
   - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/api.http
   - apps/backend/tests/fixtures/ai-photo-jobs.json
+  - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_blog_url.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
   - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/services/url-validator.test.ts
   - apps/web/src/__tests__/pages/GalleryPage.test.tsx
   - apps/web/src/__tests__/pages/HomePage.test.tsx
   - infra/contract/account/account_bootstrap_test.go

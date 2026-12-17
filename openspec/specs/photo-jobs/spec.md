@@ -1,0 +1,113 @@
+# photo-jobs Specification
+
+## Purpose
+
+Rules that AI jobs and regular jobs share, whichever backend creates or processes them. They exist so the Web, the Go backend, and the Python backend accept the same submissions and treat a job the same way, with shared cases under `contracts/job/` that each implementation tests against.
+
+## Requirements
+
+### Requirement: Photo jobs accept only single Naver blog article URLs
+
+Every place that decides whether a submitted `blog_url` can become a photo job SHALL use one article URL check: the Web's `isValid`, the Go backend's `NormalizeBlogURL`, and the Python backend's `blog_url.normalize_blog_url`. The check SHALL accept a string only when it points to a single Naver Blog article, SHALL reject every other string, and SHALL NOT raise or throw for any input.
+
+The check SHALL first remove leading and trailing characters that Unicode defines as `White_Space`, as Go's `strings.TrimSpace` does; other characters, such as U+001F, are not removed. The remaining URL is split as written: the host is the text between `https://` and the first `/`, `?`, or `#`; the fragment is the text after the first `#`; the query is the text after the first `?` that comes before the fragment; and the path is the text from the end of the host up to the query or the fragment. An accepted URL SHALL meet all of the following:
+
+- it is at most 2048 bytes in UTF-8;
+- it starts with `https://`, where only the ASCII letters `A`–`Z` match their lower-case forms, so a non-ASCII character such as `ſ` (U+017F) never matches `s`;
+- it contains no backslash and no control character U+0000–U+001F or U+007F;
+- every `%` in it is followed by two hexadecimal digits;
+- its host is exactly `blog.naver.com` or `m.blog.naver.com`, where only the ASCII letters `A`–`Z` match their lower-case forms, so user information, a port, an empty port, a `%`, a trailing dot, and any other host spelling are rejected;
+- its path contains no `%2F` or `%5C` in any letter case, and is read as written, without resolving `.` or `..` segments;
+- its query, when present, contains no `;`;
+- its path is percent-decoded without changing `+`, decodes to valid UTF-8, and has at most one trailing `/` removed before it is split into segments at `/`;
+- its query is split at `&`, empty parts are ignored, each part is split at its first `=` into a name and a value, and both are decoded as `application/x-www-form-urlencoded` (a `+` becomes a space, then percent escapes are decoded) before they are compared; parameter names are case-sensitive;
+- every part of its query decodes to valid UTF-8, so a part such as `x=%FF` rejects the URL even when its form does not read that parameter;
+- after this decoding, it has one of these forms, where other query parameters and the fragment are ignored:
+  - the path is `/{blogId}/{logNo}`, optionally followed by `/`
+  - the path is exactly `/PostView.naver` or `/PostView.nhn`, compared before any trailing `/` is removed, and the query has exactly one `blogId` and exactly one `logNo` parameter in any order
+  - the path is `/{blogId}`, optionally followed by `/`, and the query has exactly one `logNo` parameter
+
+`{blogId}` SHALL start with a Unicode letter or number, contain only Unicode letters, Unicode numbers, `_`, and `-`, and have at most 64 Unicode code points. `{logNo}` SHALL consist of 1 to 20 ASCII digits and SHALL NOT be all zeros.
+
+The Go and Python checks SHALL return the normalized URL of an accepted string: `https://blog.naver.com/`, then `{blogId}` encoded as UTF-8 with every byte other than an ASCII letter, an ASCII digit, `-`, and `_` written as `%` and two upper-case hexadecimal digits, then `/`, then `{logNo}` as written, including leading zeros. A backend SHALL store and pass on only the normalized URL.
+
+The shared cases SHALL live in `contracts/job/blog_urls.json` as `{"cases": [...]}`, where each case has a string `input`, a `normalized` that is the normalized URL or `null` when the check rejects the input, and a `note` that says why. The Python, Go, and Web unit tests SHALL each read the file and check every case: the Python and Go checks SHALL return `normalized` for an accepted input and reject an input whose `normalized` is `null`, and the Web's `isValid` SHALL return `true` exactly when `normalized` is not `null`. The file SHALL hold only inputs that JSON can carry as the same string in all three languages; inputs that are not strings, and strings with a lone surrogate, SHALL stay in the tests of the language that can receive them.
+
+#### Scenario: Normalize the supported spellings of an article
+
+- **WHEN** a listed `blog_url` passes through the Go or the Python check
+- **THEN** the check returns the listed normalized URL
+
+##### Example: accepted article URLs
+
+| `blog_url` | Normalized URL | Notes |
+| --- | --- | --- |
+| `https://blog.naver.com/user/12345` | `https://blog.naver.com/user/12345` | article path |
+| `https://m.blog.naver.com/user/12345/?from=share#photos` | `https://blog.naver.com/user/12345` | mobile host, trailing slash, query, and fragment |
+| `HTTPS://M.BLOG.NAVER.COM/user/12345` | `https://blog.naver.com/user/12345` | mobile host in upper case |
+| `https://blog.naver.com/PostView.naver?blogId=user&logNo=12345` | `https://blog.naver.com/user/12345` | PostView query |
+| `https://m.blog.naver.com/PostView.nhn?logNo=12345&blogId=user&Redirect=Log` | `https://blog.naver.com/user/12345` | parameters in another order with another parameter |
+| `https://blog.naver.com/user?Redirect=Log&logNo=12345` | `https://blog.naver.com/user/12345` | blog ID path with `logNo` |
+| `https://blog.naver.com/user/00012345` | `https://blog.naver.com/user/00012345` | leading zeros are kept |
+| `https://blog.naver.com/한글/12345` | `https://blog.naver.com/%ED%95%9C%EA%B8%80/12345` | non-ASCII blog ID |
+| `  https://blog.naver.com/user/12345` followed by a newline | `https://blog.naver.com/user/12345` | surrounding whitespace |
+
+#### Scenario: Reject a URL that is not a single article or uses an unusual spelling
+
+- **WHEN** a listed `blog_url` passes through the Web, the Go, or the Python check
+- **THEN** every check rejects it
+
+##### Example: rejected URLs that an implementation accepted before this rule was shared
+
+| `blog_url` | Why it is rejected | Accepted before by |
+| --- | --- | --- |
+| `https://blog.naver.com/user` | blog home page, not an article | Python |
+| `https://blog.naver.com:/user/12345` | empty port | Python, Go |
+| `https://blog.naver.com/user/12345?a=1;b=2` | `;` in the query | Python, Go |
+| `https://blog.naver.com/user/12345?x=%zz` | malformed percent escape in the query | Python, Go |
+| `https://blog.naver.com/user/12345?x=%FF` | a query part that does not decode to UTF-8 | Python, Go |
+| `https://blog.naver.com/user/12345?q=a` followed by a backslash | backslash in the query | Go |
+| `https://blog.naver.com/user/12345#a` followed by U+0000 | control character in the fragment | Go |
+| `https://blog.naver.com/한글%2F12345` | encoded `/` in the path | Python, Go |
+| `https://blog.naver.com/PostView.naver/?blogId=user&logNo=12345` | PostView path with a trailing slash | Python |
+| U+001F followed by `https://blog.naver.com/user/12345` | a control character is not whitespace | Python |
+
+#### Scenario: Every implementation agrees on the shared cases
+
+- **GIVEN** `contracts/job/blog_urls.json`
+- **WHEN** the Python, Go, and Web unit tests run
+- **THEN** each test checks every case in the file, and a case whose result differs from its `normalized` value fails that test
+
+<!-- @trace
+source: 01-share-job-submission-rules
+updated: 2026-12-17
+code:
+  - .github/workflows/web-ci.yml
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
+  - apps/backend-go/VERSION
+  - apps/backend-go/http.go
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/blog_url.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
+  - apps/web/CLAUDE.md
+  - contracts/job/README.md
+  - contracts/job/blog_urls.json
+  - infra/README.md
+tests:
+  - apps/backend-go/helpers_test.go
+  - apps/backend-go/http_test.go
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_blog_url.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/web/src/__tests__/lib/services/url-validator.test.ts
+-->

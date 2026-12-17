@@ -762,24 +762,7 @@ tests:
 ---
 ### Requirement: Naver URL validator ported from mobile
 
-The `url-validator.ts` service SHALL return `true` from `isValid(url)` only when `url` points to a single Naver Blog article, using the rules of the Go backend's article URL check, and SHALL return `false` for every other string without throwing. The validator SHALL NOT accept an input that the Go backend rejects. Where a rule below is stricter than the Go backend for an unusual input, the validator SHALL follow the rule and reject that input. After leading and trailing whitespace is removed, the URL is split as written: the host is the text between `https://` and the first `/`, `?`, or `#`; the fragment is the text after the first `#`; the query is the text after the first `?` that comes before the fragment; and the path is the text from the end of the host up to the query or the fragment. A valid URL SHALL meet all of the following:
-
-- it is at most 2048 bytes in UTF-8;
-- it starts with `https://`, where only the ASCII letters `A`–`Z` match their lower-case forms, so a non-ASCII character such as `ſ` (U+017F) never matches `s`;
-- it contains no backslash and no control character U+0000–U+001F or U+007F;
-- every `%` in it is followed by two hexadecimal digits;
-- its host is exactly `blog.naver.com` or `m.blog.naver.com`, where only the ASCII letters `A`–`Z` match their lower-case forms, so user information, a port, a `%`, a trailing dot, and any other host spelling are rejected;
-- its path contains no `%2F` or `%5C` in any letter case, and is read as written, without resolving `.` or `..` segments;
-- its query, when present, contains no `;`;
-- its path is percent-decoded without changing `+`, and at most one trailing `/` is removed before the path is split into segments at `/`;
-- its query is split at `&`, empty parts are ignored, each part is split at its first `=` into a name and a value, and both are decoded as `application/x-www-form-urlencoded` (a `+` becomes a space, then percent escapes are decoded) before they are compared; parameter names are case-sensitive;
-- every part of its query decodes to valid UTF-8, so a part such as `x=%FF` rejects the URL even when its form does not read that parameter;
-- after this decoding, it has one of these forms, where other query parameters and the fragment are ignored:
-  - the path is `/{blogId}/{logNo}`, optionally followed by `/`
-  - the path is exactly `/PostView.naver` or `/PostView.nhn`, and the query has exactly one `blogId` and exactly one `logNo` parameter in any order
-  - the path is `/{blogId}`, optionally followed by `/`, and the query has exactly one `logNo` parameter
-
-`{blogId}` SHALL start with a Unicode letter or number, contain only Unicode letters, Unicode numbers, `_`, and `-`, and have at most 64 Unicode code points. `{logNo}` SHALL consist of 1 to 20 ASCII digits and SHALL NOT be all zeros. `normalize(url)` SHALL convert mobile URLs to desktop URLs by replacing the first `://m.blog.naver.com/`, written in lower case, with `://blog.naver.com/`, and leave the rest of the URL unchanged; a mobile host written with any upper-case letter is not converted.
+The `url-validator.ts` service SHALL return `true` from `isValid(url)` exactly when `url` passes the article URL check of the `photo-jobs` requirement "Photo jobs accept only single Naver blog article URLs", and SHALL return `false` for every other string without throwing. The Web SHALL NOT accept an input that the Go or the Python backend rejects, and SHALL NOT reject an input that both backends accept; the shared cases in `contracts/job/blog_urls.json` SHALL be the record of that agreement. The Web unit tests for `url-validator.ts` SHALL read that file and check `isValid` against every case, and Web CI SHALL run when a file under `contracts/job/` changes. `normalize(url)` SHALL convert mobile URLs to desktop URLs by replacing the first `://m.blog.naver.com/`, written in lower case, with `://blog.naver.com/`, and leave the rest of the URL unchanged; a mobile host written with any upper-case letter is not converted. The backends store their own normalized URL, so `normalize` SHALL NOT be required to produce the backends' normalized URL.
 
 #### Scenario: Valid desktop URL
 
@@ -843,85 +826,107 @@ The `url-validator.ts` service SHALL return `true` from `isValid(url)` only when
 | `https://evil.example\@blog.naver.com/user/12345` | `false` | backslash |
 | `https://blog.naver.com/user/12345?q=` followed by 2100 `a` characters | `false` | longer than 2048 bytes |
 
+#### Scenario: Check the validator against the shared cases
+
+- **GIVEN** `contracts/job/blog_urls.json`
+- **WHEN** the Web unit tests for `url-validator.ts` run
+- **THEN** `isValid` returns `true` for every case whose `normalized` is not `null` and `false` for every case whose `normalized` is `null`
+
 
 <!-- @trace
-source: switch-web-to-resource-routes
-updated: 2026-12-16
+source: 01-share-job-submission-rules
+updated: 2026-12-17
 code:
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/tsconfig.tsbuildinfo
-  - apps/web/src/lib/i18n/messages/ja.json
-  - CLAUDE.md
-  - apps/web/src/lib/services/url-validator.ts
-  - apps/web/src/lib/services/blog-id.ts
-  - apps/web/CLAUDE.md
-  - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/index.html
-  - apps/backend/src/data_models.py
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/backend/src/routes/photos.py
-  - apps/web/package.json
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
-  - apps/web/src/components/gallery/ImageViewer.tsx
-  - apps/web/src/components/gallery/SelectionToolbar.tsx
-  - apps/backend/pyproject.toml
-  - apps/backend/src/response_builder.py
-  - apps/web/src/components/blog-input/FetchProgress.tsx
-  - apps/web/src/lib/api/types.ts
-  - apps/web/vite.config.ts
   - .github/workflows/web-ci.yml
-  - apps/web/src/lib/hooks/use-clipboard.ts
-  - apps/web/src/lib/api/client.ts
-  - apps/web/src/App.tsx
-  - apps/backend/README.md
-  - apps/web/src/components/settings/SettingsDrawer.tsx
-  - apps/backend/CLAUDE.md
-  - apps/web/src/index.css
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
-  - apps/web/src/routes.tsx
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/stores/use-settings-store.ts
-  - apps/web/tsconfig.json
-  - apps/backend/requirements.txt
-  - apps/web/.gitkeep
-  - apps/web/public/icons/icon_new.png
+  - CLAUDE.md
   - README.md
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/backend/src/job_store/package.py
-  - apps/web/.env.example
-  - apps/web/public/icons/icon_default.png
-  - apps/web/src/main.tsx
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/pages/HomePage.tsx
-  - apps/backend/.envExample
-  - apps/web/public/favicon.svg
-  - apps/web/src/lib/stores/use-gallery-store.ts
-  - apps/web/src/components/gallery/PhotoGrid.tsx
-  - apps/web/src/lib/i18n/config.ts
-  - apps/backend/src/app.py
-  - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/lib/hooks/use-polling.ts
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
+  - apps/backend-go/VERSION
+  - apps/backend-go/http.go
   - apps/backend/.env.example
-  - apps/backend/src/job_store/__init__.py
-  - apps/web/src/components/download/DownloadProgress.tsx
-  - apps/web/src/components/gallery/PhotoCard.tsx
+  - apps/backend/.envExample
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
   - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/requirements.txt
+  - apps/backend/src/app.py
+  - apps/backend/src/blog_url.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_store/__init__.py
+  - apps/backend/src/job_store/package.py
+  - apps/backend/src/response_builder.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
+  - apps/web/.env.example
+  - apps/web/.gitkeep
+  - apps/web/CLAUDE.md
+  - apps/web/index.html
+  - apps/web/package.json
+  - apps/web/public/favicon.svg
+  - apps/web/public/icons.svg
+  - apps/web/public/icons/icon_default.png
+  - apps/web/public/icons/icon_new.png
+  - apps/web/src/App.tsx
+  - apps/web/src/components/blog-input/BlogInputForm.tsx
+  - apps/web/src/components/blog-input/FetchProgress.tsx
+  - apps/web/src/components/download/DownloadProgress.tsx
+  - apps/web/src/components/gallery/ImageViewer.tsx
+  - apps/web/src/components/gallery/PhotoCard.tsx
+  - apps/web/src/components/gallery/PhotoGrid.tsx
+  - apps/web/src/components/gallery/SelectionToolbar.tsx
+  - apps/web/src/components/settings/LanguageSwitcher.tsx
+  - apps/web/src/components/settings/SettingsDrawer.tsx
+  - apps/web/src/components/settings/ThemeSwitcher.tsx
+  - apps/web/src/index.css
+  - apps/web/src/lib/api/client.ts
+  - apps/web/src/lib/api/photos.ts
+  - apps/web/src/lib/api/types.ts
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/hooks/use-clipboard.ts
+  - apps/web/src/lib/hooks/use-polling.ts
+  - apps/web/src/lib/i18n/config.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/services/blog-id.ts
+  - apps/web/src/lib/services/url-validator.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/lib/stores/use-download-store.ts
+  - apps/web/src/lib/stores/use-gallery-store.ts
+  - apps/web/src/lib/stores/use-settings-store.ts
+  - apps/web/src/main.tsx
+  - apps/web/src/pages/GalleryPage.tsx
+  - apps/web/src/pages/HomePage.tsx
+  - apps/web/src/pages/NotFoundPage.tsx
+  - apps/web/src/routes.tsx
+  - apps/web/tsconfig.json
+  - apps/web/tsconfig.tsbuildinfo
+  - apps/web/vite.config.ts
+  - contracts/job/README.md
+  - contracts/job/blog_urls.json
   - infra/README.md
 tests:
-  - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
-  - apps/web/src/__tests__/lib/services/blog-id.test.ts
+  - apps/backend-go/helpers_test.go
+  - apps/backend-go/http_test.go
   - apps/backend/tests/api.http
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_blog_url.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
+  - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/lib/hooks/use-polling.test.ts
+  - apps/web/src/__tests__/lib/services/blog-id.test.ts
   - apps/web/src/__tests__/lib/services/url-validator.test.ts
   - apps/web/src/__tests__/lib/stores/use-gallery-store.test.ts
-  - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/setup.ts
-  - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
 -->
 
 ---
