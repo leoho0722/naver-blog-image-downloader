@@ -1227,7 +1227,7 @@ tests:
 ---
 ### Requirement: The Go backend reaches jobs only through the job service
 
-The Go backend SHALL call the job service of its environment, named by `JOB_SERVICE_FUNCTION_NAME`, synchronously for `create`, `confirm_dispatch`, `reject_dispatch`, and `claim` and asynchronously for `complete` and `fail`, and SHALL NOT read or write any S3 object. The AI parser template SHALL set `JOB_SERVICE_FUNCTION_NAME` to the import of `<environment>-JobServiceFunctionArn`, SHALL allow the Go role `lambda:InvokeFunction` on that ARN, and SHALL give the Go role no S3 action and the Go function no `S3_BUCKET_NAME`. The submission endpoint SHALL answer from the job service's result: `next: "dispatch"` dispatches the background event, `next: "accepted"` returns HTTP 202 with the job ID, `next: "failed"` returns HTTP 500 with the job's stored error, `conflict` with `field: "parser"` returns HTTP 409 with `這次送出與先前的請求衝突，請重新送出一次。`, and `conflict` with `field: "blog_url"` returns HTTP 409 with `這次送出與先前另一篇文章的請求衝突，請重新送出一次。`; after a confirmed dispatch it SHALL call `confirm_dispatch` and after a definitely rejected dispatch `reject_dispatch`, and SHALL answer from their `next` the same way. Every other code, a throttled or failed invocation, a timeout, and a response that is not the documented shape SHALL return the retryable HTTP 503. The submission SHALL finish within 25 seconds, and each synchronous call SHALL wait at most 15 seconds. The worker SHALL check the parser before claiming, SHALL claim the job with a new random lowercase UUID claim token and the Lambda request ID, SHALL repeat once with the same token a claim whose invocation fails for any reason other than throttling (a timeout, a connection error, a function error, or a response that is not the documented shape), SHALL end without an error on `already_claimed`, `not_processing`, `not_found`, or `expired`, SHALL return an error on any other failed claim so that Lambda redelivers the event, and SHALL send `fail` with `timed_out: true` when its extraction deadline passes, `fail` with the failure explanation when extraction fails, and `complete` otherwise. A `complete` request larger than 256 KiB SHALL be replaced by `fail` with `解析出來的照片資料太多，無法保存，請改用照片較少的文章。`. The Go tests SHALL check every example of these six operations in `contracts/job/operations.json`: the client SHALL build the example's `request` from its inputs, and every example's `response` SHALL map to an outcome that the Go tests list for that example's name.
+The Go backend SHALL call the job service of its environment, named by `JOB_SERVICE_FUNCTION_NAME`, synchronously for `create`, `confirm_dispatch`, `reject_dispatch`, and `claim` and asynchronously for `complete` and `fail`, and SHALL NOT read or write any S3 object. The AI parser template SHALL set `JOB_SERVICE_FUNCTION_NAME` to the import of `<environment>-JobServiceFunctionArn`, SHALL allow the Go role `lambda:InvokeFunction` on that ARN, and SHALL give the Go role no S3 action and the Go function no `S3_BUCKET_NAME`. The submission endpoint SHALL answer from the job service's result: `next: "dispatch"` dispatches the background event, `next: "accepted"` returns HTTP 202 with the job ID, `next: "failed"` returns HTTP 500 with the job's stored error, `conflict` with `field: "parser"` returns HTTP 409 with `這次送出與先前的請求衝突，請重新送出一次。`, and `conflict` with `field: "blog_url"` returns HTTP 409 with `這次送出與先前另一篇文章的請求衝突，請重新送出一次。`; after a confirmed dispatch it SHALL call `confirm_dispatch` and after a definitely rejected dispatch `reject_dispatch`, and SHALL answer from their `next` the same way. Every other code, a throttled or failed invocation, a timeout, and a response that is not the documented shape SHALL return the retryable HTTP 503. The submission SHALL finish within 25 seconds, and each synchronous call SHALL wait at most 15 seconds. The worker SHALL check the parser before claiming, SHALL claim the job with a new random lowercase UUID claim token and the Lambda request ID, SHALL repeat once with the same token a claim whose invocation fails for any reason other than throttling (a timeout, a connection error, a function error, or a response that is not the documented shape), SHALL end without an error on `already_claimed`, `not_processing`, `not_found`, or `expired`, SHALL return an error on any other failed claim so that Lambda redelivers the event, and SHALL send `fail` with `timed_out: true` when its extraction deadline passes, `fail` with the failure explanation when extraction fails, and `complete` otherwise. A `complete` request larger than 256 KiB SHALL be replaced by `fail` with `解析出來的照片資料太多，無法保存，請改用照片較少的文章。`. The Go tests SHALL check every example of these six operations in `contracts/job/operations.json` except the examples that the Go tests list by name as not sent by the Go client, such as the examples of regular jobs: the client SHALL build the example's `request` from its inputs, and every other example's `response` SHALL map to an outcome that the Go tests list for that example's name. A name in that list that is not an example in the file SHALL fail the Go tests.
 
 #### Scenario: Answer a submission from the job service result
 
@@ -1279,9 +1279,16 @@ The Go backend SHALL call the job service of its environment, named by `JOB_SERV
 - **WHEN** the Go test suite runs
 - **THEN** the shared example test fails and names that example
 
+#### Scenario: Skip the examples that the Go client does not send
+
+- **GIVEN** `contracts/job/operations.json` holds the regular job examples `create_regular_new` and `claim_regular`, and the Go tests list both names as not sent by the Go client
+- **WHEN** the Go test suite runs
+- **THEN** the shared example test passes without an expected outcome for either example
+- **AND** when the list also holds a name that is not an example in the file, the shared example test fails and names it
+
 <!-- @trace
-source: 02-switch-go-to-job-service
-updated: 2026-12-17
+source: 02-accept-regular-jobs-in-job-service
+updated: 2026-12-18
 code:
   - CLAUDE.md
   - apps/backend-go/CLAUDE.md
@@ -1297,6 +1304,19 @@ code:
   - apps/backend-go/submission.go
   - apps/backend-go/worker.go
   - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/data_models.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/api.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/jobs/submission.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/workers.py
+  - apps/backend/uv.lock
   - contracts/job/README.md
   - contracts/job/operations.json
   - infra/README.md
@@ -1304,6 +1324,7 @@ code:
   - infra/contract/aiparser/doc.go
   - infra/contract/aiparser/paths.go
   - infra/contract/platform/paths.go
+  - infra/photo-resources.yaml
 tests:
   - apps/backend-go/dispatch_test.go
   - apps/backend-go/helpers_test.go
@@ -1316,6 +1337,15 @@ tests:
   - apps/backend-go/secret_test.go
   - apps/backend-go/submission_test.go
   - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_job_operation_contracts.py
+  - apps/backend/tests/test_job_service_writes.py
+  - apps/backend/tests/test_regular_job_submission.py
+  - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_workers.py
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/aiparser/helpers_test.go
   - infra/contract/platform/exports_test.go
