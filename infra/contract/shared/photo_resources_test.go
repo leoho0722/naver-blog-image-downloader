@@ -697,7 +697,7 @@ func TestPhotoResourcesImportedBucketNameIsExportedByPhotoStorage(t *testing.T) 
 // 以正式參數檔 prod-photo-resources.json 求值，S3_BUCKET_NAME 是匯入 prod-PhotoBucketName，
 // 而且正式參數檔 (以及它的文字) 沒有 PhotoBucketName，也沒有正式儲存桶的名稱 naver-blog-download-jobs。
 // 匯出 prod-PhotoBucketName 的正式 photo-storage stack，用它的正式參數檔建出的儲存桶就是 naver-blog-download-jobs。
-// 這個情境的另一半 (正式 Go 函式與 prod-ai-parser.json) 由 infra/contract/aiparser 的 TestAIParserProductionBucketNameFromPhotoStorage 檢查。
+// 這個情境的另一半 (正式 Go 函式與 prod-ai-parser.json) 由 infra/contract/aiparser 的 TestAIParserProductionFunctionHasNoBucket 檢查。
 func TestPhotoResourcesProductionBucketNameIsImported(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
 

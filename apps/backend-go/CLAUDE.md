@@ -11,7 +11,7 @@ Naver 部落格的 AI 照片解析服務，部署於 AWS Lambda（容器映像�
 - **提交入口**：處理 HTTP API v2 的 `POST /api/photos/agent`（請求帶 `Idempotency-Key` 與 `blog_url`），驗證請求、經任務服務建立任務，再派送背景事件，回 202、4xx 或可重試的 503。
 - **背景 worker**：提交入口以非同步 Invoke 呼叫自己，worker 經任務服務認領任務、讀 Naver 文章、請 Claude 從候選圖片挑出正文照片、由 Go 驗證選中的照片，最後經任務服務把結果寫回任務。
 
-**Go 不直接讀寫 S3**（1.0.7 起）：任務的建立、認領、派送記錄與結果寫回，都經 Python 的任務服務函式（`<stack 名稱>-python-jobs`）的六個操作，任務規則（受理、期限、條件寫入、競爭時重讀）只在任務服務裡有一份；Go 的程式沒有 S3 用戶端，也不讀 `S3_BUCKET_NAME`。任務文件的格式與 Python、Web 共用（`contracts/job/cases.json`），Web 建立任務後透過 Python 後端的狀態查詢讀同一份文件。
+**Go 不直接讀寫 S3**（程式自 1.0.7 起，模板自 1.0.8 起）：任務的建立、認領、派送記錄與結果寫回，都經 Python 的任務服務函式（`<stack 名稱>-python-jobs`）的六個操作，任務規則（受理、期限、條件寫入、競爭時重讀）只在任務服務裡有一份；Go 的程式沒有 S3 用戶端，函式設定沒有 `S3_BUCKET_NAME`，Go 角色也沒有任何 S3 權限。任務文件的格式與 Python、Web 共用（`contracts/job/cases.json`），Web 建立任務後透過 Python 後端的狀態查詢讀同一份文件。
 
 所有程式都在同一個 `main` 套件（Go 版本見 `go.mod`，Dockerfile 以 Go 1.27.4 建置），沒有子套件。兩個環境（測試與正式）共用同一份模板 `infra/ai-parser.yaml`，版號放在 `apps/backend-go/VERSION`，正式環境由 Backend Go CD 部署。
 
@@ -158,15 +158,14 @@ filter event = "job_result_failed" and op = "complete"
 | `ANTHROPIC_MODEL` | `parser.go` | 必要。模型名稱，必須符合 `modelNamePattern`；模板直接寫成字面值 |
 | `IMAGE_HOSTS` | `parser.go` | 必要。逗號分隔的圖片主機，只能從 `approvedImageHosts`（三個主機）挑選；模板直接寫成字面值，與打包服務函式共用同一份清單 |
 | `ANTHROPIC_API_KEY` | `secret.go` | **僅供本機替身測試**。只有沒設 `ANTHROPIC_SECRET_ARN` 時才讀，部署的函式設定不會有它 |
-| `S3_BUCKET_NAME` | 無（Go 不讀） | **Go 1.0.7 起不再讀取**。模板暫時保留它與 Go 角色的 `jobs/*` S3 權限，只為部署當下仍在執行的舊程式；第二個 PR 移除。不要在程式裡重新讀它或加回 S3 用戶端 |
 
 ## 部署
 
 Go 有自己的版號與正式部署流程（Backend Go CD），與 Python、平台各自獨立；部署流程、略過規則、首次建立 `prod-ai-parser`、金鑰輪替與 AI 費用的緊急關閉，見 README 的「部署與發版」與 [`infra/README.md`](../../infra/README.md)。開發時要記得：
 
 - **部署內容**是 `apps/backend-go/`（不含 `*_test.go`、`testdata` 與 `*.md`，它們不會進到執行檔）、`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json`，改了任何一個都要 bump `apps/backend-go/VERSION` 才會上線（沒 bump 時 Backend Go CD 只輸出 notice 略過）。
-- **Go 改經任務服務分兩個 PR，必須依序合併**（細節、預覽變更清單的指令與回復方式見 [`infra/README.md`](../../infra/README.md) 的「Go 改經任務服務的部署順序（兩個 PR）」）：第一個 PR（Go 1.0.7）改程式、給 Go 角色呼叫任務服務的權限（Sid `InvokeJobService`）與環境變數 `JOB_SERVICE_FUNCTION_NAME`，暫時保留 S3 權限與 `S3_BUCKET_NAME`；第二個 PR（Go 1.0.8）要等第一個 PR 正式部署並確認、再過至少 6 分鐘（Go 函式逾時 360 秒）才合併，移除兩個 S3 Sid 與 `S3_BUCKET_NAME`。原因：同一次 stack 更新裡，函式的程式與角色的權限不保證同時生效，部署當下還在執行的舊 worker 會直接寫 `jobs/`。
-- **回復的限制**（見 `infra/README.md` 的「回復的下限」）：兩個 PR 的回復順序不能反，先 revert 第二個 PR 再 revert 第一個；Go 1.0.7 起，**後端（Python）不能回復到 `backend-v2.3.2` 之前**：`backend-v2.3.0` 以前沒有任務服務的寫入操作，Go 的 AI 提交會全部回 503，非同步送出的 `complete`、`fail` 也會被默默丟掉；`backend-v2.3.1` 雖然有寫入操作，但不印 `job_result_failed`，`job_result_ignored` 在 `not_processing` 時也不帶 `status`，被丟掉的付費結果查不出來。
+- **Go 改經任務服務分兩個 PR，必須依序合併**（細節、預覽變更清單的指令與回復方式見 [`infra/README.md`](../../infra/README.md) 的「Go 改經任務服務的部署順序（兩個 PR）」）。目前的狀態：第一個 PR（Go 1.0.7）已於 2026-12-16 正式部署並確認；第二個 PR（Go 1.0.8）收回 S3 權限（Sid `ReadAndWriteJobObjects` 與 `CheckJobObjectExistence`）與 `S3_BUCKET_NAME`，合併後由 Backend Go CD 部署，並依 `infra/README.md` 的「Go 改經任務服務的部署順序（兩個 PR）」第 2 點確認。第一個 PR 當時給 Go 角色呼叫任務服務的權限（Sid `InvokeJobService`）與環境變數 `JOB_SERVICE_FUNCTION_NAME`，並暫時保留 S3 權限與 `S3_BUCKET_NAME`；第二個 PR 要等第一個 PR 正式部署並確認、再過至少 6 分鐘（Go 函式逾時 360 秒）才合併。原因：同一次 stack 更新裡，函式的程式與角色的權限不保證同時生效，部署當下還在執行的舊 worker 會直接寫 `jobs/`。
+- **回復的限制**（見 `infra/README.md` 的「回復的下限」）：兩個 PR 的回復順序不能反，先 revert 第二個 PR 再 revert 第一個（只 revert 第一個 PR 時，舊程式會在沒有 S3 權限的模板上讀寫 `jobs/` 而失敗）。目前的模板不能搭配早於 Go 1.0.7 的映像，那些映像直接讀寫 `jobs/`，沒有 S3 權限會失敗（推論，未實測）；要回到 1.0.7 以前，要取舊 tag 的模板，才會拿回 S3 權限。回到 1.0.7 或之後的 Go 映像，用目前的模板即可。另外，Go 1.0.7 起，**後端（Python）不能回復到 `backend-v2.3.2` 之前**：`backend-v2.3.0` 以前沒有任務服務的寫入操作，Go 的 AI 提交會全部回 503，非同步送出的 `complete`、`fail` 也會被默默丟掉；`backend-v2.3.1` 雖然有寫入操作，但不印 `job_result_failed`，`job_result_ignored` 在 `not_processing` 時也不帶 `status`，被丟掉的付費結果查不出來。
 - Go 要在後端 `backend-v2.3.2`（含六個寫入操作）之後才能上線，`prod-ai-parser` 也匯入 `prod-photo-resources` 的 `prod-JobServiceFunctionArn`，所以建立順序是 `photo-storage` → `photo-resources` → `ai-parser` → `api-gateway`。
 
 ## 測試

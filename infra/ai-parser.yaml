@@ -23,8 +23,6 @@ Description: 測試與正式共用的 Go AI 解析器資源 (Go Lambda 函式、
 # stack 之間的介面 (名稱一律以「<環境>-」開頭)：
 #   - 匯入 <環境>-JobServiceFunctionArn：photo-resources stack (infra/photo-resources.yaml) 匯出的任務服務函式 ARN，以 Fn::ImportValue 取得，不自己重新推導。
 #     Go 只經任務服務建立、認領與完成任務，函式的環境變數 JOB_SERVICE_FUNCTION_NAME 與角色的呼叫權限 (Sid InvokeJobService) 都用這個 ARN。
-#   - 匯入 <環境>-PhotoBucketName：photo-storage stack (infra/platform/photo-storage.yaml) 匯出的儲存桶名稱，以 Fn::ImportValue 取得，不自己重新推導。
-#     Go 1.0.7 起已不讀寫 S3，這個匯入只為部署當下仍在執行的舊程式暫時保留，第二個 PR 會連同 S3 權限一起移除。
 #   - 匯出 <環境>-GoFunctionArn：給 api-gateway stack 的 /api/photos/agent 路由匯入。
 # 建立順序是 photo-storage -> photo-resources -> ai-parser -> api-gateway：
 # ai-parser 匯入 photo-resources 的任務服務函式 ARN，所以 photo-resources 要先建立，ai-parser 才建立得起來。
@@ -36,7 +34,7 @@ Parameters:
     AllowedValues:
       - test
       - prod
-    Description: 部署的環境名稱，決定條件的結果，也是匯入任務服務函式 ARN 與儲存桶名稱、匯出函式 ARN 時 export 名稱的前綴。
+    Description: 部署的環境名稱，決定條件的結果，也是匯入任務服務函式 ARN、匯出函式 ARN 時 export 名稱的前綴。
 
   # Go 映像的完整位址，以 SHA-256 摘要 (digest) 固定版本。由部署流程在每次部署時傳入，不寫進參數檔。
   GoImageUri:
@@ -82,8 +80,6 @@ Resources:
   #   - 只能呼叫自己 (以非同步方式呼叫自己跑背景工作)；同時涵蓋不帶版本的函式 ARN 與任何帶版本或別名 (alias) 的 ARN (:*)，
   #     日後改用 alias 或版本 ARN 時自呼叫才不會被拒絕 (與 Python 函式相同)。
   #   - 只能呼叫任務服務函式 (Go 經它建立、認領與完成任務)；只涵蓋 photo-resources stack 匯出的那一個函式 ARN，不能呼叫其他函式。
-  #   - 暫時還能讀寫共用儲存桶的 jobs/ (任務暫存檔)，並列舉儲存桶以確認物件是否存在 (缺少的物件回 404 而不是 403)：
-  #     Go 1.0.7 起已不讀寫 S3，這兩項只為部署當下仍在執行的舊程式保留，第二個 PR 移除。
   #   - 只能對「這一個」Anthropic secret 做 secretsmanager:GetSecretValue。
   GoRole:
     Type: AWS::IAM::Role
@@ -121,7 +117,7 @@ Resources:
                 Resource:
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-go-photo-parser"
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-go-photo-parser:*"
-              # 呼叫任務服務函式：Go 的提交與背景工作都經它建立、認領與完成任務 (同步呼叫四個操作，非同步呼叫兩個寫回操作)，不再直接讀寫 S3。
+              # 呼叫任務服務函式：Go 的提交與背景工作都經它建立、認領與完成任務 (同步呼叫四個操作，非同步呼叫兩個寫回操作)。
               # 只允許 photo-resources stack 匯出的那一個函式 ARN (不帶版本與別名)，不能呼叫其他函式；
               # ARN 整個值就是匯入的內容，所以 Resource 直接放 Fn::ImportValue，不需要 Fn::Sub 的變數對照。
               - Sid: InvokeJobService
@@ -129,26 +125,6 @@ Resources:
                 Action: lambda:InvokeFunction
                 Resource:
                   Fn::ImportValue: !Sub "${Environment}-JobServiceFunctionArn"
-              # 讀寫任務暫存檔 (jobs/*)。Go 1.0.7 起已不讀寫 S3，這個權限只為部署當下仍在執行的舊程式保留 (舊程式直接讀寫 jobs/)，第二個 PR 移除。
-              # 儲存桶名稱來自 photo-storage stack 的 export；Fn::Sub 不能直接放 Fn::ImportValue，要放在變數對照裡。
-              - Sid: ReadAndWriteJobObjects
-                Effect: Allow
-                Action:
-                  - s3:GetObject
-                  - s3:PutObject
-                Resource: !Sub
-                  - "arn:${AWS::Partition}:s3:::${BucketName}/jobs/*"
-                  - BucketName:
-                      Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-              # 列舉儲存桶，讓舊程式讀不到物件時 S3 回 404 而不是 403。Go 1.0.7 起已不讀寫 S3，這個權限同樣只為部署當下仍在執行的舊程式保留，第二個 PR 移除。
-              - Sid: CheckJobObjectExistence
-                Effect: Allow
-                Action:
-                  - s3:ListBucket
-                Resource: !Sub
-                  - "arn:${AWS::Partition}:s3:::${BucketName}"
-                  - BucketName:
-                      Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
               # 只授權讀取傳入的那一個 secret，不使用萬用字元，也不涵蓋其他 secret。
               - Sid: ReadAnthropicSecret
                 Effect: Allow
@@ -171,14 +147,10 @@ Resources:
       Description: Go AI photo parser that extracts Naver blog photos with an Anthropic model.
       Environment:
         Variables:
-          # 任務服務函式的 ARN：Go 經它建立、認領與完成任務，不再直接讀寫 S3。值是 photo-resources stack 匯出的任務服務函式 ARN。
+          # 任務服務函式的 ARN：Go 經它建立、認領與完成任務。值是 photo-resources stack 匯出的任務服務函式 ARN。
           # Lambda 呼叫 (Invoke) 的 FunctionName 可以直接放函式 ARN，所以不必另外取得函式名稱；呼叫權限在 GoRole 的 Sid InvokeJobService。
           JOB_SERVICE_FUNCTION_NAME:
             Fn::ImportValue: !Sub "${Environment}-JobServiceFunctionArn"
-          # 任務暫存檔所在的儲存桶，與 Python 函式使用同一個，名稱由 photo-storage stack 匯出。
-          # Go 1.0.7 起已不讀這個變數 (不再讀寫 S3)，只為部署當下仍在執行的舊程式保留，第二個 PR 移除。
-          S3_BUCKET_NAME:
-            Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
           # 逗號分隔的核准圖片主機清單，共三個主機，與 Go 程式的核准清單 approvedImageHosts 相同；兩個環境一律設定，沒有開關。Go 程式只接受核准清單 approvedImageHosts 內的主機。
           IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net
           # 呼叫的 Anthropic 模型名稱，直接寫在模板；要換模型就改這裡，經 PR 審查後部署。

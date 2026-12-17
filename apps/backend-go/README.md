@@ -306,7 +306,6 @@ fields @timestamp, event, op, duration_ms, call_number, http_attempts, outcome, 
 | 名稱 | 說明 |
 | --- | --- |
 | `JOB_SERVICE_FUNCTION_NAME` | 必要。任務服務 Lambda 函式的名稱或 ARN（部署的值是 ARN，由 `infra/ai-parser.yaml` 匯入 `<環境>-JobServiceFunctionArn`）；提交入口與背景 worker 都用它存取任務。缺少或只有空白時初始化失敗，之後每個提交請求都回 503，背景事件回傳錯誤。 |
-| `S3_BUCKET_NAME` | **Go 1.0.7 起不再讀取**。Go 不再讀寫 S3，程式也沒有 S3 用戶端。模板暫時保留這個環境變數（與 Go 角色的 S3 權限），只為部署當下仍在執行的舊程式，第二個 PR 移除（見[部署與發版](#部署與發版)）。 |
 | `ANTHROPIC_SECRET_ARN` | 部署時必要。存放 Anthropic 金鑰的 Secrets Manager secret 完整 ARN；secret 內容須是 JSON 物件，且 `ANTHROPIC_API_KEY` 欄位是非空白文字。讀取方式見[金鑰讀取](#金鑰讀取)。讀不到時**不會**退回使用環境變數裡的金鑰。金鑰本身不放進函式設定。 |
 | `ANTHROPIC_MODEL` | 必要。Anthropic 模型名稱，只接受英數字、`.`、`_`、`-`，且以英數字開頭，長度最多 128。 |
 | `IMAGE_HOSTS` | 必要。核准的圖片主機，以逗號分隔，目前只接受 `postfiles.pstatic.net`、`mblogthumb-phinf.pstatic.net` 與 `blogfiles.pstatic.net` 三個主機；不可空白、重複，或含連接埠與萬用字元。Python 的打包 worker（在打包服務函式）也讀同名的環境變數。 |
@@ -350,7 +349,7 @@ go test -race -count=1 ./...
 | 檢查 | 位置 | 由哪個 CI 執行 |
 | --- | --- | --- |
 | Go 常數與模板字面值的一致性：API 模板的 AI 路由與呼叫權限路徑等於 `agentPhotoPath`、模型名稱符合 Go 的規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN` 而沒有 `ANTHROPIC_API_KEY`、模板裡匯入任務服務函式 ARN 的環境變數名稱等於 Go 讀取的 `JOB_SERVICE_FUNCTION_NAME`、兩份模板（`infra/photo-resources.yaml`、`infra/ai-parser.yaml`）的圖片主機清單等於 Go 的核准清單 | `apps/backend-go/infra_contract_test.go` | Backend Go CI |
-| AI 解析器模板 `infra/ai-parser.yaml` 的結構不變量：Go 角色只對單一 secret 授權、角色呼叫任務服務的權限只涵蓋匯入的那一個函式 ARN、刪除政策分類、export 名稱、權限邊界、環境變數與固定值；任務服務函式 ARN 與 bucket 名稱都以 `Fn::ImportValue` 匯入，而且 `infra/photo-resources.yaml` 與 `infra/platform/photo-storage.yaml` 以同一個名稱匯出 | `infra/contract/aiparser` | Backend Go CI |
+| AI 解析器模板 `infra/ai-parser.yaml` 的結構不變量：Go 角色只對單一 secret 授權、角色沒有任何 S3 權限、角色呼叫任務服務的權限只涵蓋匯入的那一個函式 ARN、刪除政策分類、export 名稱、權限邊界、環境變數與固定值；任務服務函式 ARN 以 `Fn::ImportValue` 匯入，而且 `infra/photo-resources.yaml` 以同一個名稱匯出，模板沒有儲存桶資源與儲存桶名稱（照片儲存桶與 photo-storage 的對照在 `infra/contract/platform`） | `infra/contract/aiparser` | Backend Go CI |
 | photo-resources 模板（`infra/photo-resources.yaml`）的結構不變量：不含 Go 資源、刪除政策分類、自呼叫權限、export 名稱、正式環境沒有公開入口 | `infra/contract/shared` | Backend CI 的模板檢查 job |
 | 平台的 API Gateway 模板（`infra/platform/api-gateway.yaml`）的結構不變量：AI 路由、整合與呼叫權限在測試與正式兩個環境一律建立（沒有開關）、刪除政策分類、匯入的名稱都有對應的 export、正式環境沒有公開入口 | `infra/contract/platform` | Platform CI 的 `contract-tests` job |
 | 帳戶基礎模板 `infra/account-bootstrap.yaml` 的信任與權限範圍，以及模板與參數檔不含帳號 ID | `infra/contract/account` | Infra CI |
@@ -382,11 +381,11 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 - **版號已發布時略過，不是失敗**：只改 Go 程式、模板或正式參數檔、沒有 bump 版號的合併，Backend Go CD 不建置、不更新任何 stack，只輸出 notice，逐一註明自上一個 Go tag 以來 `apps/backend-go`、`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 各自有沒有變更（每個路徑一行）；有變更代表還沒部署，要 bump 版號才會套用。Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 宣告的版號；tag 不存在才要求版號等於 `main` 宣告的版號，不相等時失敗（避免較舊的 commit 在較新的版本之後才部署）。
 - **與 Python、平台互相獨立**：Backend Go CD 只更新 `prod-ai-parser`，不更新 `prod-photo-resources`（由 Backend CD 負責）與 `prod-api-gateway`（由 Platform CD 負責）；Python 發版（Backend CD）與平台發版（Platform CD）也不會重新部署 Go。三條發版線（Python、Go、平台）共用同一個可重複使用的部署 workflow（`.github/workflows/deploy-component.yml`），保護措施相同（只部署 `main` 上由 push 觸發的 commit、版號必須等於 `main` 宣告的版號、部署 job 不執行該 commit 的腳本等）。同一次合併同時改到發版線之間互相依賴的檔案時，先發提供 export 或讀取資料的一方（規則見 [`infra/README.md`](../../infra/README.md) 的「三條發版線的部署順序」）。
 - **正式 secret**：Anthropic 金鑰放在使用者在 Secrets Manager 建立的正式 secret，名稱在 `prod/` 之下，內容是 JSON，頂層欄位是 `ANTHROPIC_API_KEY`（與測試 secret 相同）。secret 的 ARN 含帳號 ID，不寫進 repo 或 GitHub：只在本機第一次建立 `prod-ai-parser` 時給定，之後 Backend Go CD 的更新不傳它，沿用 stack 上的現值。
-- **首次建立 `prod-ai-parser`** 與其他正式操作（緊急回復、金鑰輪替）見 [`infra/README.md`](../../infra/README.md)。`prod-ai-parser` 匯入 `prod-photo-resources` 的 `prod-JobServiceFunctionArn` 與 `prod-photo-storage` 的 `prod-PhotoBucketName`，所以這兩個 stack 要先存在。
-- **Go 改經任務服務，分兩個 PR 上線**（細節、預覽變更清單的指令與回復順序見 [`infra/README.md`](../../infra/README.md) 的「Go 改經任務服務的部署順序（兩個 PR）」）：
-  1. **第一個 PR（Go 1.0.7）**：程式改經任務服務；模板給 Go 角色呼叫任務服務的權限（Sid `InvokeJobService`，只涵蓋匯入的任務服務函式 ARN）並加上環境變數 `JOB_SERVICE_FUNCTION_NAME`，**暫時保留** `jobs/*` 的 S3 權限與 `S3_BUCKET_NAME`。要在後端 `backend-v2.3.2`（含任務服務的六個寫入操作）正式部署之後才合併。
-  2. **第二個 PR（Go 1.0.8）**：第一個 PR 正式部署並確認、至少過了 6 分鐘（Go 函式逾時 360 秒）後才合併，移除兩個 S3 權限與 `S3_BUCKET_NAME`。原因是同一次 stack 更新裡，函式的程式與角色的權限不保證同時生效，部署當下還在執行的舊 worker 會直接寫 `jobs/`；排隊中的背景事件由新程式處理，所以不必等 6 小時。
-  3. **回復的限制**：Go 1.0.7 起，後端（Python）不能回復到 `backend-v2.3.2`（change 01 完成的版本）之前：`backend-v2.3.0` 以前沒有寫入操作，任務服務會把 Go 呼叫的操作當成無法辨識的請求，所有 AI 提交都回 503；非同步送出的 `complete` 與 `fail` 也被當成無法辨識的請求，這些版本又不印 `job_result_ignored` 與 `job_result_failed`，付費解析的結果會被默默丟掉，任務在期限後變成逾時失敗，Go 的 `job_service_call` 只會記 `queued`。`backend-v2.3.1` 已有寫入操作，但不印 `job_result_failed`，`job_result_ignored` 在 `not_processing` 時也不帶 `status`，被丟掉的付費結果查不出來，所以也不用它。Go 自己回復時順序也不能反：先 revert 第二個 PR，再 revert 第一個 PR。
+- **首次建立 `prod-ai-parser`** 與其他正式操作（緊急回復、金鑰輪替）見 [`infra/README.md`](../../infra/README.md)。`prod-ai-parser` 只匯入 `prod-photo-resources` 的 `prod-JobServiceFunctionArn`，所以 `prod-photo-resources` 要先存在。
+- **Go 改經任務服務，分兩個 PR 上線**（細節、預覽變更清單的指令與回復順序見 [`infra/README.md`](../../infra/README.md) 的「Go 改經任務服務的部署順序（兩個 PR）」）。目前的狀態：第一個 PR（Go 1.0.7）已於 2026-12-16 正式部署並確認；第二個 PR（Go 1.0.8）收回 Go 角色的 S3 權限與 `S3_BUCKET_NAME`，合併後由 Backend Go CD 部署，並依 `infra/README.md` 的「Go 改經任務服務的部署順序（兩個 PR）」第 2 點確認。兩個 PR 的內容如下：
+  1. **第一個 PR（Go 1.0.7）**：程式改經任務服務；模板給 Go 角色呼叫任務服務的權限（Sid `InvokeJobService`，只涵蓋匯入的任務服務函式 ARN）並加上環境變數 `JOB_SERVICE_FUNCTION_NAME`。當時還**暫時保留** `jobs/*` 的 S3 權限與 `S3_BUCKET_NAME`，讓部署當下仍在執行的舊程式可以完成；要在後端 `backend-v2.3.2`（含任務服務的六個寫入操作）正式部署之後才合併。
+  2. **第二個 PR（Go 1.0.8）**：移除兩個 S3 權限（Sid `ReadAndWriteJobObjects` 與 `CheckJobObjectExistence`）與 `S3_BUCKET_NAME`，完成後 Go 角色只剩寫日誌、呼叫自己、呼叫任務服務與讀取 Anthropic secret。第一個 PR 要先正式部署並確認、至少過了 6 分鐘（Go 函式逾時 360 秒）才合併。原因是同一次 stack 更新裡，函式的程式與角色的權限不保證同時生效，部署當下還在執行的舊 worker 會直接寫 `jobs/`；排隊中的背景事件由新程式處理，所以不必等 6 小時。
+  3. **回復的限制**：Go 自己回復時順序不能反：先 revert 第二個 PR，再 revert 第一個 PR（只 revert 第一個 PR 時，舊程式會在沒有 S3 權限的模板上讀寫 `jobs/` 而失敗）。目前的模板不能搭配早於 Go 1.0.7 的映像。那些映像直接讀寫 `jobs/`，模板沒有 S3 權限會因為權限不足而失敗；要回到 1.0.7 以前，要取舊 tag 的模板，才會拿回 S3 權限。另外，Go 1.0.7 起，後端（Python）不能回復到 `backend-v2.3.2`（change 01 完成的版本）之前：`backend-v2.3.0` 以前沒有寫入操作，任務服務會把 Go 呼叫的操作當成無法辨識的請求，所有 AI 提交都回 503；非同步送出的 `complete` 與 `fail` 也被當成無法辨識的請求，這些版本又不印 `job_result_ignored` 與 `job_result_failed`，付費解析的結果會被默默丟掉，任務在期限後變成逾時失敗，Go 的 `job_service_call` 只會記 `queued`。`backend-v2.3.1` 已有寫入操作，但不印 `job_result_failed`，`job_result_ignored` 在 `not_processing` 時也不帶 `status`，被丟掉的付費結果查不出來，所以也不用它。回到 1.0.7 或之後的 Go 映像，用目前的模板即可，因為它們已不讀寫 S3。
 
 ### AI 費用的緊急關閉
 
