@@ -19,7 +19,7 @@
 
   `tests/test_job_service_packaging.py` 補上打包服務的 `job_service_call` 斷言。驗證：在 devcontainer 執行 `python -m unittest tests.test_job_service_client_calls tests.test_job_service tests.test_job_service_packaging`，以及 `ruff check`、`ruff format --check`，全部通過。
 - [x] 1.2 讓流程測試的替身能把非同步呼叫送到任務服務。`apps/backend/tests/flow_wiring.py` 的 `Backend.run_dispatched_workers` 依 `Event` 呼叫的函式名稱或 ARN，把事件交給照片函式、打包服務或任務服務的入口，任務服務的執行沿用自己的 log 清單（既有的 `mock.patch.object(helper, "_logs", [])`）。`flow_fakes.py` 的 `FakeLambda` 能安排下一次 `Event` 呼叫被拒絕；照片函式的環境變數 `JOB_SERVICE_FUNCTION_NAME` 指向任務服務替身。驗證：`apps/backend/tests/test_flow_fakes_lambda.py` 新增「送給任務服務的 `Event` 呼叫會執行任務服務入口」與「被安排拒絕的 `Event` 呼叫拋出錯誤、不記成已送出」兩個測試，在 devcontainer 執行 `python -m unittest tests.test_flow_fakes_lambda` 通過。
-- [ ] 1.3 [after: 1.1, 1.2] 依設計「worker 依 claim 的結果決定下一步，比照 Go 的 claimJob」「不讀事件的網址，改用認領回來的任務」「擷取 log 由任務服務代存，保存失敗只記錄」，以及 spec「Extraction worker publishes the job result」「Python opens only Naver blog URLs」「Each photo job runs its extraction at most once」，改寫 `apps/backend/src/extraction/naver.py` 的 `handle_extraction_worker`：
+- [x] 1.3 [after: 1.1, 1.2] 依設計「worker 依 claim 的結果決定下一步，比照 Go 的 claimJob」「不讀事件的網址，改用認領回來的任務」「擷取 log 由任務服務代存，保存失敗只記錄」，以及 spec「Extraction worker publishes the job result」「Python opens only Naver blog URLs」「Each photo job runs its extraction at most once」，改寫 `apps/backend/src/extraction/naver.py` 的 `handle_extraction_worker`：
   - **認領**：以新的 `uuid4` 認領代號與 `context.aws_request_id` 呼叫 `jobs.client.claim`，依結果略過、以錯誤結束，或以同一個代號再認領一次；`JobServiceRuleError` 印 `claim_refused` 並正常結束，不認得的代號當成結果不明。
   - **網址檢查**：檢查認領回來的任務的網址，不合格就印 `extraction_rejected`、送 `fail`、保存 log。
   - **擷取與寫回**：擷取後以 `jobs.client.complete`／`fail` 寫回。
@@ -31,7 +31,7 @@
   - 「Each photo job runs its extraction at most once」的一般任務列：同一個事件送兩次，擷取替身只被呼叫一次。
 
   驗證：在 devcontainer 執行 `python -m unittest tests.test_extraction_flow`，以及 `ruff check`、`ruff format --check`，全部通過。
-- [ ] 1.4 [after: 1.3] 依設計「完成期限以認領回來的任務計算，已過期限就送 timed_out」與「計時到期改送 timed_out，寫回權維持原本的做法」，以及 spec「Extraction worker publishes the job result」，完成 worker 的期限與大小處理：
+- [x] 1.4 [after: 1.3] 依設計「完成期限以認領回來的任務計算，已過期限就送 timed_out」與「計時到期改送 timed_out，寫回權維持原本的做法」，以及 spec「Extraction worker publishes the job result」，完成 worker 的期限與大小處理：
   - **完成期限**：以認領回來的任務的 `expires_at` 計算；認領後已過期限時，印 `extraction_skipped`（`finishing_deadline_passed`）並送 `fail` 的 `timed_out: true`。
   - **計時器**：`_mark_job_timed_out` 依序送 `timed_out`、停止瀏覽器行程、保存 log（順序與時間預算見設計），不再在本機算逾時結果。
   - **大小檢查**：收到 `RequestTooLargeError` 時，改送設計指定的小 `fail`，並印 `result_too_large`。
@@ -50,7 +50,7 @@
   - **紀錄**：`apps/backend/src/jobs/api.py` 印 `job_result_ignored` 時，`reason` 是這三種才加 `parser`；回應內容不變。
 
   `apps/backend/tests/test_job_service_writes.py` 涵蓋 spec 的 Result outcomes 範例表（紀錄多 `parser: "ai"`）、Log the parser of an ignored result 的每一列、Log a result that arrives after a status query failed the job。驗證：在 devcontainer 執行 `python -m unittest tests.test_job_service_writes tests.test_job_operation_contracts`（共用範例不改也通過），以及 `ruff check`、`ruff format --check`，全部通過。
-- [ ] 1.7 [after: 1.3] 依設計「照片函式記錄帶 action 的請求，作為 04 合併門檻的訊號」與 spec「Python accepts regular extraction jobs asynchronously」，在 `apps/backend/src/routes/photos.py` 的 `handle_photos` 套用 action 規則之前，請求本文帶 `action` 時印一行 `legacy_action_request`（四個已知值記原值，其他記 `unknown`）。`apps/backend/tests/test_extraction_flow.py` 涵蓋 spec 情境 Log a request that carries an action 的每一列（含不帶 `action` 與本文不合格時不印）。驗證：在 devcontainer 執行 `python -m unittest tests.test_extraction_flow tests.test_routes`，以及 `ruff check`、`ruff format --check`，全部通過。
+- [x] 1.7 [after: 1.3] 依設計「照片函式記錄帶 action 的請求，作為 04 合併門檻的訊號」與 spec「Python accepts regular extraction jobs asynchronously」，在 `apps/backend/src/routes/photos.py` 的 `handle_photos` 套用 action 規則之前，請求本文帶 `action` 時印一行 `legacy_action_request`（四個已知值記原值，其他記 `unknown`）。`apps/backend/tests/test_extraction_flow.py` 涵蓋 spec 情境 Log a request that carries an action 的每一列（含不帶 `action` 與本文不合格時不印）。驗證：在 devcontainer 執行 `python -m unittest tests.test_extraction_flow tests.test_routes`，以及 `ruff check`、`ruff format --check`，全部通過。
 - [x] 1.8 依設計「模板：照片函式可以呼叫任務服務，S3 權限暫時保留」與 spec「Environments are defined by shared templates」「Python self-invocation accepts qualified function ARNs」「Packaging service owns package storage access」「Test extraction infrastructure can be provisioned independently」，修改 `infra/photo-resources.yaml`：
   - **權限**：`PythonPolicy` 加 Sid `LambdaJobServiceInvoke`，Resource 是任務服務的兩個 ARN。
   - **環境變數**：`PythonFunction` 加 `JOB_SERVICE_FUNCTION_NAME: !Ref JobServiceFunction`。

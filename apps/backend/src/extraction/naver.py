@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 
 from playwright.sync_api import Playwright, sync_playwright
@@ -12,13 +13,22 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 import helper
 from blog_url import BLOG_URL_REJECTED_MESSAGE, normalize_blog_url
-from data_models import DownloadResult, JobStatus
+from data_models import DownloadResult, JobServiceErrorCode, JobStatus
 from extraction import browser_cleanup
-from jobs import service as job_service
-from workers import worker
+from jobs import client as job_client
+from jobs.errors import (
+    ClaimMismatchError,
+    JobAlreadyClaimedError,
+    JobExpiredError,
+    JobNotFoundError,
+    JobNotProcessingError,
+    JobRequestMismatchError,
+    MalformedJobError,
+)
+from workers import ServiceCallFailure, ServiceThrottledError, worker
 
 # 完成期限比「呼叫結束時間」與「任務期限」兩者較早的那個，再提早的秒數（單位：秒）。
-# 和 Go 的 parserPublishReserve 相同，留這段時間把任務結果與 log 寫回 S3。
+# 和 Go 的 parserPublishReserve 相同，留這段時間把任務結果送給任務服務，並保存 log。
 _FINISH_RESERVE_SECONDS = 20
 
 # 主執行緒離開前，最多等已經開始的逾時處理幾秒（單位：秒）。
@@ -28,17 +38,41 @@ _TIMEOUT_HANDLER_WAIT_SECONDS = 10
 # 略過任務時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
 _SKIPPED_EVENT = "extraction_skipped"
 
-# 略過原因之一：任務文件不存在，或狀態不是處理中（已經完成或已經失敗）
+# 略過原因：認領時任務不存在，或狀態不是處理中（已經完成或已經失敗）；沿用既有的值，既有的查詢照常可用
 _SKIP_REASON_JOB_NOT_PROCESSING = "job_not_processing"
 
-# 略過原因之二：完成期限已經過了
+# 略過原因：完成期限已經過了（認領之後才發現，worker 會改送逾時失敗，不擷取）
 _SKIP_REASON_FINISHING_DEADLINE_PASSED = "finishing_deadline_passed"
+
+# 略過原因：任務已經被別的認領代號認領，例如 Lambda 重送了同一個背景事件，這次執行不再擷取
+_SKIP_REASON_ALREADY_CLAIMED = "already_claimed"
+
+# 略過原因：任務已逾期，任務服務在認領時已經把它改成逾時失敗
+_SKIP_REASON_JOB_EXPIRED = "job_expired"
+
+# 略過原因：任務服務依規則拒絕了認領（例如 conflict、malformed、bad_request），重送也不會成功；
+# 這一種的紀錄多帶 error_code 欄位，記下任務服務回報的錯誤代號
+_SKIP_REASON_CLAIM_REFUSED = "claim_refused"
+
+# 擷取 log 存不進任務服務時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選；
+# 命名與欄位比照打包的 package_log_not_saved
+_LOG_NOT_SAVED_EVENT = "extraction_log_not_saved"
 
 # 拒絕任務時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
 _REJECTED_EVENT = "extraction_rejected"
 
-# 拒絕原因：事件的 blog_url 不是單篇 Naver 部落格文章的網址（紀錄只放原因，不放使用者送來的網址）
+# 拒絕原因：認領回來的任務的 blog_url 不是單篇 Naver 部落格文章的網址（紀錄只放原因，不放使用者送來的網址）
 _REJECT_REASON_BLOG_URL_NOT_ALLOWED = "blog_url_not_allowed"
+
+# 結果太大、請求超過 jobs.client.MAX_ASYNC_REQUEST_BYTES 而改送失敗時，在標準輸出印出的那一行紀錄的事件名稱，
+# CloudWatch Logs Insights 可以用 event 欄位篩選；欄位比照 Go 的 result_too_large
+_RESULT_TOO_LARGE_EVENT = "result_too_large"
+
+# 取代太大的 complete 請求時，改送的失敗結果裡的說明（和 Go 的 resultTooLargeMessage 是同一句）
+_RESULT_TOO_LARGE_MESSAGE = "解析出來的照片資料太多，無法保存，請改用照片較少的文章。"
+
+# 取代太大的 fail 請求時（擷取的錯誤清單或例外訊息太長），改送的失敗結果裡的說明（和一般任務失敗的固定說明是同一句）
+_FAILED_RESULT_TOO_LARGE_MESSAGE = "照片擷取失敗，請稍後再重新提交。"
 
 
 def _dedup_urls(img_urls: list[str]) -> list[str]:
@@ -323,18 +357,18 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
 
 
 class _WriteClaim:
-    """決定「誰負責寫任務文件」：主執行緒（擷取結果）與背景計時器（逾時處理）只有一方能取得
+    """決定「誰負責把結果寫回任務」：主執行緒（擷取結果）與背景計時器（逾時處理）只有一方能取得
 
-    鎖只用來保護「檢查並設定旗標」這一小段；取得之後的 S3 寫入都不在鎖裡進行，
+    鎖只用來保護「檢查並設定旗標」這一小段；取得之後向任務服務送出結果都不在鎖裡進行，
     所以主執行緒卡在擷取裡的時候，計時器仍然拿得到寫回權。
     另外記下取得的是不是逾時處理，並讓主執行緒在離開前能等逾時處理做完。
     """
 
     def __init__(self):
         """建立還沒有任何一方取得寫回權的狀態"""
-        # 保護 _claimed 與 _claimed_by_timeout 的鎖；只在檢查與設定它們的瞬間持有，擷取與寫入 S3 時都不會持有
+        # 保護 _claimed 與 _claimed_by_timeout 的鎖；只在檢查與設定它們的瞬間持有，擷取與向任務服務送出結果時都不會持有
         self._lock = threading.Lock()
-        # 「已寫回」旗標：True 代表已經有一方取得寫回權（任務文件由它負責寫），另一方不能再寫
+        # 「已寫回」旗標：True 代表已經有一方取得寫回權（把結果送給任務服務由它負責），另一方不能再送
         self._claimed = False
         # 取得寫回權的是不是逾時處理：True 代表逾時處理已經開始（或已經做完）；沒有人取得，或取得的是主執行緒時為 False
         self._claimed_by_timeout = False
@@ -348,7 +382,7 @@ class _WriteClaim:
             for_timeout (bool): 呼叫端是不是逾時處理；逾時處理取得時會記下來，讓主執行緒知道要等它做完
 
         Returns:
-            bool: 第一次呼叫時為 True，呼叫端負責寫任務文件；之後的呼叫一律為 False，代表別人已經取得
+            bool: 第一次呼叫時為 True，呼叫端負責把結果送給任務服務；之後的呼叫一律為 False，代表別人已經取得
         """
         with self._lock:
             if self._claimed:
@@ -382,25 +416,24 @@ class _WriteClaim:
         return self._timeout_handling_done.wait(seconds)
 
 
-def _finishing_deadline(job: dict, invocation_end: float) -> float:
-    """算出 worker 的完成期限：呼叫結束時間與任務期限較早的那個，再提早 _FINISH_RESERVE_SECONDS 秒
+def _finishing_deadline(claimed_job: dict, invocation_end: float) -> float:
+    """算出 worker 的完成期限：呼叫結束時間與認領回來的任務期限較早的那個，再提早 _FINISH_RESERVE_SECONDS 秒
 
-    任務沒有可用的期限欄位時，只看呼叫結束時間。
+    任務期限取自認領回來的任務的 expires_at：任務服務的 claim 保證處理中任務的 expires_at 是整數
+    （不是整數時認領就回 malformed，worker 不會走到這裡），所以不需要再推算期限。
 
     Args:
-        job (dict): worker 開始前讀到的任務文件
+        claimed_job (dict): 認領回來的任務文件
         invocation_end (float): 這次 Lambda 呼叫預計結束的時間（UTC 秒）
 
     Returns:
-        float: 完成期限（UTC 秒）；worker 要在這個時間之前把任務結果與 log 寫回
+        float: 完成期限（UTC 秒）；worker 要在這個時間之前把任務結果送給任務服務，並保存 log
     """
-    job_deadline = job_service.regular_job_deadline(job)
-    earliest_end = invocation_end if job_deadline is None else min(invocation_end, job_deadline)
-    return earliest_end - _FINISH_RESERVE_SECONDS
+    return min(invocation_end, claimed_job["expires_at"]) - _FINISH_RESERVE_SECONDS
 
 
 def _run_extraction(job_id: str, blog_url: str) -> tuple[JobStatus, dict]:
-    """執行擷取，並依結果決定任務要標成什麼狀態、寫入什麼內容；不寫任何任務文件
+    """執行擷取，並依結果決定任務要標成什麼狀態、寫入什麼內容；不向任務服務送任何請求
 
     有圖片網址就是完成；沒有圖片網址但有錯誤就是失敗；兩者都沒有（例如文章本身沒有圖片）也是完成。
     擷取拋出例外時，任務標成失敗，內容只有 error 欄位。
@@ -428,20 +461,39 @@ def _run_extraction(job_id: str, blog_url: str) -> tuple[JobStatus, dict]:
         return JobStatus.FAILED, {"error": str(e)}
 
 
-def _mark_job_timed_out(job_id: str, job: dict, write_claim: _WriteClaim):
-    """背景計時器在完成期限到時呼叫：擷取還沒結束，就先把任務標成失敗、保存目前的 log，再停止瀏覽器行程
+def _save_extraction_log(job_id: str, claim_token: str):
+    """請任務服務保存這次執行收集到的 log；失敗只印一行 extraction_log_not_saved，不重試，也不讓這次執行失敗
+
+    log 只是除錯資料，結果早就送出了。如果讓例外往外拋，Lambda 重送的事件只會得到 already_claimed，一樣補不回 log。
+    紀錄只放例外的類別名稱，不放錯誤訊息，避免把函式名稱這類內容帶進日誌；不受 DEBUG_MODE 影響。
+
+    Args:
+        job_id (str): 任務 ID
+        claim_token (str): 這次執行認領任務時用的認領代號
+    """
+    try:
+        job_client.save_extraction_log(job_id, claim_token, helper.get_logs())
+    except Exception as error:
+        helper.log_event({"event": _LOG_NOT_SAVED_EVENT, "job_id": job_id, "error_type": type(error).__name__})
+
+
+def _mark_job_timed_out(job_id: str, claim_token: str, write_claim: _WriteClaim):
+    """背景計時器在完成期限到時呼叫：擷取還沒結束，就請任務服務把任務標成逾時失敗、停止瀏覽器行程，再保存目前的 log
 
     這個函式在計時器自己的執行緒裡執行，那時主執行緒可能還卡在擷取裡。
-    沒有取得寫回權（主執行緒已經在寫結果）就什麼都不做。
-    依序做三件事：把任務標成失敗、保存目前收集到的 log、停止瀏覽器行程。
-    最後一步（只在 Lambda 裡動作）讓主執行緒卡住的 Playwright 呼叫，因為跟瀏覽器的連線中斷而結束。
-    三步各自攔截例外、只記進 log，因為計時器執行緒裡拋出的例外沒有人接得到；
-    寫入任務失敗時，主執行緒之後也不會再寫任務文件，任務等讀取時再由期限收斂成失敗。
+    沒有取得寫回權（主執行緒已經在送結果）就什麼都不做。取得之後依序做三件事（時間預算見設計「計時到期改送 timed_out」）：
+    1. 送出帶 timed_out 的 fail：逾時結果由任務服務寫入，worker 不自己算；非同步呼叫，最多約 5 秒
+    2. 停止瀏覽器行程（只在 Lambda 裡動作）：讓主執行緒卡住的 Playwright 呼叫，因為跟瀏覽器的連線中斷而結束；
+       只掃描行程表並送出停止訊號，估計不到 1 秒
+    3. 保存目前收集到的 log：同步呼叫、只送一次，最多 4 秒。排在最後，保存的 log 才含有前兩步的紀錄
+    第 1 步與第 2 步各自攔截例外、只記進 log（只記例外的類別名稱，不記訊息，因為訊息可能帶函式名稱），因為計時器執行緒裡拋出的例外沒有人接得到；
+    其中一步失敗，仍會繼續做後面的步驟。第 1 步送出失敗時，主執行緒之後也不會再送結果，任務等期限收斂成逾時失敗。
+    第 3 步失敗只印一行 extraction_log_not_saved（見 _save_extraction_log）。
     做完（或三步都失敗）之後一定會通知寫回權，主執行緒離開前會等這個通知，最多等 _TIMEOUT_HANDLER_WAIT_SECONDS 秒。
 
     Args:
         job_id (str): 任務 ID
-        job (dict): worker 開始前讀到的任務文件，用來算逾時結果（created_at 等欄位）
+        claim_token (str): 這次執行認領任務時用的認領代號，寫回與保存 log 都要帶
         write_claim (_WriteClaim): 與主執行緒共用的寫回權
     """
     if not write_claim.claim(for_timeout=True):
@@ -450,160 +502,314 @@ def _mark_job_timed_out(job_id: str, job: dict, write_claim: _WriteClaim):
     try:
         helper.debug_print(f"任務 {job_id} 擷取超過完成期限，任務標成失敗")
         try:
-            job_service.fail(job_id, job_service.timeout_result(job, time.time()))
+            job_client.fail(job_id, claim_token, timed_out=True)
         except Exception as e:
-            helper.debug_print(f"任務 {job_id} 逾時後寫入失敗狀態時發生錯誤: {e}")
-
-        try:
-            job_service.save_extraction_log(job_id, helper.get_logs())
-        except Exception as e:
-            helper.debug_print(f"任務 {job_id} 逾時後保存 log 時發生錯誤: {e}")
+            helper.debug_print(f"任務 {job_id} 逾時後送出失敗狀態時發生錯誤: {type(e).__name__}")
 
         try:
             stopped_count = browser_cleanup.stop_leftover_browsers()
             helper.debug_print(f"任務 {job_id} 逾時，已停止 {stopped_count} 個瀏覽器行程")
         except Exception as e:
             helper.debug_print(f"任務 {job_id} 逾時後停止瀏覽器行程時發生錯誤: {e}")
+
+        _save_extraction_log(job_id, claim_token)
     finally:
         write_claim.finish_timeout_handling()
 
 
-def _reject_job_for_blog_url(job_id: str):
-    """事件的網址不是單篇 Naver 部落格文章的網址時，把任務標成失敗並保存 log；不啟動瀏覽器、不擷取
+def _reject_job_for_blog_url(job_id: str, claim_token: str):
+    """認領回來的任務的網址不是單篇 Naver 部落格文章的網址時，請任務服務把任務標成失敗；不啟動瀏覽器、不擷取
 
-    依序做三件事：印一行 extraction_rejected 紀錄（只有事件名稱、任務 ID 與原因，不放使用者送來的網址）、
-    保存擷取 log、最後才把任務標成失敗（結果只有固定訊息 BLOG_URL_REJECTED_MESSAGE，形狀和擷取拋出例外時相同）。
-    標成失敗而不是略過：略過的話任務要等期限（建立後 5 分鐘）才會被收斂成「照片擷取逾時」，訊息會誤導使用者。
+    依序做兩件事：印一行 extraction_rejected 紀錄（只有事件名稱、任務 ID 與原因，不放使用者送來的網址）、
+    送出 fail（結果只有固定訊息 BLOG_URL_REJECTED_MESSAGE，形狀和擷取拋出例外時相同）；擷取 log 由呼叫端最後一定會保存。
+    標成失敗而不是略過：略過的話任務要等期限（建立後 5 分鐘以上）才會被收斂成「照片擷取逾時」，訊息會誤導使用者。
 
-    先保存 log、最後才標失敗，是因為「任務已經是 failed」會讓 Lambda 的非同步重試在開始前檢查就被略過
-    （任務不在處理中，只印 extraction_skipped，不寫任何東西），拒絕紀錄就永遠補不回來。
-    這個順序讓兩種暫時性的 S3 錯誤都能靠重試補完：
-    - 保存 log 失敗：例外往外拋，任務還沒標失敗、仍在處理中，重試會再拒絕一次並覆寫 log（worker 開始時已清空 log list，
-      不會越積越多），然後標成失敗
-    - 標失敗失敗：log 已經保存，例外往外拋，任務仍在處理中，重試會再拒絕一次，重存 log 並標成失敗
-    重試在完成期限之前執行時，兩種情況最終都有「任務失敗狀態」與「擷取 log」兩個物件。
-    重試時若已過完成期限，會照開始前檢查略過，任務留在處理中，之後由查詢狀態時的逾時收斂成失敗（訊息是逾時，不是網址不合格）。
+    過去要「先存 log 再標失敗」，是因為任務一失敗，Lambda 重送的事件就會被開始前檢查略過，拒絕紀錄就補不回來；
+    現在 Lambda 重送的事件一律得到 already_claimed，順序不再影響能不能補完。
+    會走到這裡的，只有在共用網址規則（01）之前提交入口接受過的舊任務，例如部落格首頁的網址。
 
     Args:
         job_id (str): 任務 ID
+        claim_token (str): 這次執行認領任務時用的認領代號
+
+    Raises:
+        workers.ServiceCallFailure: Lambda 不接受這筆 fail；呼叫端會先保存 log 再讓例外往外拋
     """
     helper.debug_print(f"任務 {job_id} 的 blog_url 不是單篇 Naver 部落格文章的網址，不擷取，任務標成失敗")
     helper.log_event({"event": _REJECTED_EVENT, "job_id": job_id, "reason": _REJECT_REASON_BLOG_URL_NOT_ALLOWED})
-    job_service.save_extraction_log(job_id, helper.get_logs())
-    job_service.fail(job_id, {"error": BLOG_URL_REJECTED_MESSAGE})
+    job_client.fail(job_id, claim_token, result={"error": BLOG_URL_REJECTED_MESSAGE})
+
+
+def _log_skipped(job_id: str, reason: str, error_code: str | None = None):
+    """印一行 extraction_skipped 紀錄，說明這次執行為什麼沒有擷取；不受 DEBUG_MODE 影響，每次呼叫剛好一行
+
+    紀錄只有事件名稱、任務 ID 與原因，不放網址、認領代號或例外訊息；原因是 claim_refused 時才多一個 error_code。
+
+    Args:
+        job_id (str): 任務 ID
+        reason (str): 略過的原因，是上面 _SKIP_REASON_ 開頭的常數之一
+        error_code (str | None): 任務服務拒絕認領時回報的錯誤代號（例如 conflict、malformed、bad_request）；其他原因是 None，不放進紀錄
+    """
+    entry = {"event": _SKIPPED_EVENT, "job_id": job_id, "reason": reason}
+    if error_code is not None:
+        entry["error_code"] = error_code
+    helper.log_event(entry)
+
+
+def _claim_job(job_id: str, claim_token: str, request_id: str) -> dict | None:
+    """向任務服務認領任務，並依結果決定這次執行要不要繼續；比照 Go 的 claimJob
+
+    - 認領成功：回傳認領回來的任務文件（含 blog_url 與 expires_at），這次執行繼續
+    - 任務不存在或不是處理中（not_found、not_processing）、已被別的認領代號認領（already_claimed）、已逾期（expired，
+      任務服務已寫入逾時失敗）：印一行 extraction_skipped（reason 依序是 job_not_processing、already_claimed、job_expired），回傳 None，
+      這次執行正常結束
+    - 任務服務依規則拒絕（conflict、malformed、bad_request 等其他認得的錯誤代號，重送也不會成功）：印一行 extraction_skipped，
+      reason 是 claim_refused 並帶 error_code，回傳 None，這次執行正常結束；不讓 Lambda 白白重送
+    - 任務服務忙碌（unavailable，條件寫入連續被搶先），或被 Lambda 節流（這次呼叫沒有執行）：讓例外往外拋，不印 extraction_skipped，
+      這次執行以錯誤結束，Lambda 重送事件是安全的
+    - 其他呼叫失敗（函式錯誤、逾時、回應不是 JSON 物件或形狀不對、不認得的錯誤代號）：結果不明，任務服務可能已經寫入認領才失敗，
+      所以以同一個認領代號與 request id 再認領一次（任務服務對同一個代號回已保存的任務，不會把自己擋成 already_claimed），
+      再依第二次的結果照上面的規則處理；第二次又是這一類失敗就讓例外往外拋
+
+    extraction_skipped 每次執行最多印一行：第一次結果不明時不印，只依最後一次的結果印。
+    沒有拿到任務時不啟動瀏覽器、不擷取，也不向任務服務送其他請求（包括保存 log）。
+
+    Args:
+        job_id (str): 任務 ID，擷取 worker 事件裡的 job_id
+        claim_token (str): 這次執行的認領代號（小寫 UUID），兩次認領用同一個
+        request_id (str): 這次 Lambda 呼叫的 request id（context.aws_request_id），兩次認領用同一個
+
+    Returns:
+        dict | None: 認領成功時是認領回來的任務文件；沒有拿到任務、已印好略過紀錄時是 None
+
+    Raises:
+        jobs.errors.JobConflictError: 任務服務回報 unavailable
+        workers.ServiceThrottledError: 任務服務被節流
+        workers.ServiceCallFailure: 第二次認領也是結果不明的呼叫失敗
+    """
+    try:
+        try:
+            return job_client.claim(job_id, claim_token, request_id)
+        except ServiceThrottledError:
+            # 被節流時這次呼叫沒有執行，任務服務沒有寫入任何東西，不必再試，交給 Lambda 重送
+            raise
+        except ServiceCallFailure as failure:
+            helper.debug_print(f"任務 {job_id} 認領的結果不明（{type(failure).__name__}），以同一個認領代號再認領一次")
+            return job_client.claim(job_id, claim_token, request_id)
+    except (JobNotFoundError, JobNotProcessingError):
+        helper.debug_print(f"任務 {job_id} 不存在或已不是處理中，不擷取")
+        _log_skipped(job_id, _SKIP_REASON_JOB_NOT_PROCESSING)
+    except JobAlreadyClaimedError:
+        helper.debug_print(f"任務 {job_id} 已被別的認領代號認領，不擷取")
+        _log_skipped(job_id, _SKIP_REASON_ALREADY_CLAIMED)
+    except JobExpiredError:
+        helper.debug_print(f"任務 {job_id} 已逾期，任務服務已標成逾時失敗，不擷取")
+        _log_skipped(job_id, _SKIP_REASON_JOB_EXPIRED)
+    except JobRequestMismatchError:
+        helper.debug_print(f"任務 {job_id} 與認領請求不符，任務服務拒絕認領，不擷取")
+        _log_skipped(job_id, _SKIP_REASON_CLAIM_REFUSED, JobServiceErrorCode.CONFLICT.value)
+    except MalformedJobError:
+        helper.debug_print(f"任務 {job_id} 的資料格式錯誤，任務服務拒絕認領，不擷取")
+        _log_skipped(job_id, _SKIP_REASON_CLAIM_REFUSED, JobServiceErrorCode.MALFORMED.value)
+    except ClaimMismatchError:
+        helper.debug_print(f"任務 {job_id} 的認領代號不符，任務服務拒絕認領，不擷取")
+        _log_skipped(job_id, _SKIP_REASON_CLAIM_REFUSED, JobServiceErrorCode.CLAIM_MISMATCH.value)
+    except job_client.JobServiceRuleError as error:
+        helper.debug_print(f"任務 {job_id} 被任務服務依規則拒絕認領，不擷取")
+        _log_skipped(job_id, _SKIP_REASON_CLAIM_REFUSED, error.code.value)
+    return None
+
+
+def _publish_outcome(job_id: str, claim_token: str, status: JobStatus, result_data: dict, extraction_started_at: float):
+    """把擷取的結果送給任務服務：完成送 complete，失敗送 fail；請求太大送不出時，改送內容很小的 fail
+
+    jobs.client 在請求的 JSON 文字超過 jobs.client.MAX_ASYNC_REQUEST_BYTES（256 KiB，剛好等於上限仍會送）時不送，
+    拋出 RequestTooLargeError。這時任務服務完全沒有被呼叫，任務仍在處理中，所以這裡：
+    - 印一行 result_too_large 紀錄，欄位依序是 event、job_id、image_url_count（被取代的請求裡的照片網址數量，
+      擷取拋出例外的 fail 沒有照片網址，是 0）、max_request_bytes（大小上限）；不受 DEBUG_MODE 影響，不放網址與結果內容
+    - 改送 fail，結果是擷取結果的形狀：三個計數是 0、image_urls 是空的、errors 只有一句說明、elapsed_time 沿用擷取的耗時
+      （擷取拋出例外的結果沒有 elapsed_time，改用 extraction_started_at 到現在的秒數）；說明依被取代的請求而定：
+      原本是 complete 用 _RESULT_TOO_LARGE_MESSAGE，原本是 fail 用 _FAILED_RESULT_TOO_LARGE_MESSAGE
+    改送的 fail 又送出失敗時，不再處理，例外照常往外拋（呼叫端會先保存 log）。
+
+    Args:
+        job_id (str): 任務 ID
+        claim_token (str): 這次執行認領任務時用的認領代號
+        status (JobStatus): 擷取的結果要標成的狀態，已完成送 complete，已失敗送 fail
+        result_data (dict): 要寫進任務的結果內容
+        extraction_started_at (float): 擷取開始的時間（UTC 秒），結果沒有 elapsed_time 時用來算擷取花了多久
+
+    Raises:
+        workers.ServiceCallFailure: Lambda 不接受 complete 或 fail（含改送的那一筆）
+    """
+    try:
+        if status == JobStatus.COMPLETED:
+            job_client.complete(job_id, claim_token, result_data)
+        else:
+            job_client.fail(job_id, claim_token, result=result_data)
+    except job_client.RequestTooLargeError:
+        helper.log_event(
+            {
+                "event": _RESULT_TOO_LARGE_EVENT,
+                "job_id": job_id,
+                "image_url_count": len(result_data.get("image_urls", [])),
+                "max_request_bytes": job_client.MAX_ASYNC_REQUEST_BYTES,
+            }
+        )
+        if status == JobStatus.COMPLETED:
+            message = _RESULT_TOO_LARGE_MESSAGE
+        else:
+            message = _FAILED_RESULT_TOO_LARGE_MESSAGE
+        job_client.fail(
+            job_id,
+            claim_token,
+            result={
+                "total_images": 0,
+                "successful_downloads": 0,
+                "failure_downloads": 0,
+                "image_urls": [],
+                "errors": [message],
+                "elapsed_time": result_data.get(
+                    "elapsed_time", round(helper.calculate_elapsed_time(extraction_started_at), 2)
+                ),
+            },
+        )
+
+
+def _extract_claimed_job(job_id: str, claim_token: str, claimed_job: dict, invocation_end: float):
+    """處理已經認領成功的任務：檢查完成期限與網址、擷取，再把結果送給任務服務；不保存 log（由呼叫端最後保存）
+
+    依序做這些事：
+    1. 完成期限已經過了（認領花掉了時間，或任務快到期才重送事件）：不擷取，印一行 extraction_skipped
+       （finishing_deadline_passed），送出帶 timed_out 的 fail，逾時結果由任務服務寫入
+    2. 網址檢查：認領回來的任務的 blog_url（事件帶的網址一律不看）經 normalize_blog_url，不合格就不清理、不啟動瀏覽器、不擷取，
+       印一行 extraction_rejected 並送出 fail（見 _reject_job_for_blog_url）；合格時交給擷取、也是瀏覽器第一個開啟的，
+       是 normalize_blog_url 回傳的正規網址（一律是桌面版主機），不再用別的方式改寫
+    3. 清理並印出 start 資源紀錄，啟動背景計時器（到完成期限時，如果擷取還沒結束，由 _mark_job_timed_out
+       依序送 timed_out 的 fail、停止瀏覽器行程、保存 log）
+    4. 擷取，並依結果送出 complete 或 fail（請求太大送不出時，改送內容很小的 fail，見 _publish_outcome）；
+       主執行緒與計時器靠同一份寫回權決定誰送：先取得的一方送，另一方不送
+    5. 取消計時器；逾時處理如果已經開始，最多等 _TIMEOUT_HANDLER_WAIT_SECONDS 秒讓它做完，
+       免得它剩下的工作延續到同一個執行環境的下一次呼叫；再清理一次並印出 end 資源紀錄。
+       只要做過第 3 步，這一步就一定會做
+
+    網址通過檢查之前，worker 自己記的 log 都不放網址（它可能帶換行或其他控制字元，寫進 log 會偽造出多行紀錄）；
+    通過檢查後只記一行「檢查通過」，不記網址。
+
+    Args:
+        job_id (str): 任務 ID
+        claim_token (str): 這次執行認領任務時用的認領代號
+        claimed_job (dict): 認領回來的任務文件，取它的 blog_url 與 expires_at
+        invocation_end (float): 這次 Lambda 呼叫預計結束的時間（UTC 秒）
+
+    Raises:
+        workers.ServiceCallFailure: Lambda 不接受 complete 或 fail（含請求太大時改送的 fail）
+    """
+    finish_by = _finishing_deadline(claimed_job, invocation_end)
+    now = time.time()
+    if now >= finish_by:
+        helper.debug_print(
+            f"任務 {job_id} 已超過完成期限（完成期限 {finish_by}，現在 {now}），不擷取，任務標成逾時失敗"
+        )
+        _log_skipped(job_id, _SKIP_REASON_FINISHING_DEADLINE_PASSED)
+        job_client.fail(job_id, claim_token, timed_out=True)
+        return
+
+    # 檢查認領回來的任務的網址：合格時是正規網址（https://blog.naver.com/<部落格 ID>/<文章編號>），之後交給擷取、讓瀏覽器開啟的就是這個值；
+    # 不合格（含任務沒有 blog_url）是 None。放在清理與啟動瀏覽器之前，不合格的網址不會被瀏覽器開啟
+    normalized_blog_url = normalize_blog_url(claimed_job.get("blog_url"))
+    if normalized_blog_url is None:
+        _reject_job_for_blog_url(job_id, claim_token)
+        return
+    # 這行只說明檢查通過，不記網址：網址已存在任務文件裡，不必再多寫一份進 log
+    helper.debug_print("網址檢查通過，開始擷取")
+
+    # 寫回權：主執行緒（擷取結果）與計時器（逾時處理）只有先取得的一方能把結果送給任務服務
+    write_claim = _WriteClaim()
+
+    # 擷取前先清理一次並印出 start 資源紀錄；清理失敗只記 log、不往外拋
+    browser_cleanup.clean_up_and_report(job_id, browser_cleanup.PHASE_START)
+
+    # 背景計時器；建立之前先維持 None，finally 才知道要不要取消
+    timer = None
+    try:
+        # 計時器要等的秒數：完成期限減去現在（清理花掉的時間也要扣）；完成期限已經過了的話就是 0，立刻觸發
+        wait_seconds = max(0.0, finish_by - time.time())
+        timer = threading.Timer(wait_seconds, _mark_job_timed_out, args=(job_id, claim_token, write_claim))
+        # 設成 daemon，行程結束時不必等它
+        timer.daemon = True
+        timer.start()
+
+        # 擷取開始的時間：擷取拋出例外時結果沒有耗時，請求太大要改送小的 fail 時，用它算擷取花了多久
+        extraction_started_at = time.time()
+        status, result_data = _run_extraction(job_id, normalized_blog_url)
+        if write_claim.claim():
+            _publish_outcome(job_id, claim_token, status, result_data, extraction_started_at)
+        else:
+            helper.debug_print(f"任務 {job_id} 已逾時寫回，這次的結果不送出")
+    finally:
+        # 先取消計時器（還沒觸發的就不會再觸發），再等已經開始的逾時處理做完，
+        # 然後清理一次並印出 end 資源紀錄（這時瀏覽器已經關閉）；
+        # 放在 finally 裡，只要做過 start 清理，任何路徑都會做這一次
+        if timer is not None:
+            timer.cancel()
+        if not write_claim.wait_for_timeout_handling(_TIMEOUT_HANDLER_WAIT_SECONDS):
+            helper.debug_print(
+                f"任務 {job_id} 的逾時處理超過 {_TIMEOUT_HANDLER_WAIT_SECONDS} 秒仍未結束，照常清理並保存 log"
+            )
+        browser_cleanup.clean_up_and_report(job_id, browser_cleanup.PHASE_END)
 
 
 @worker("photos")
 def handle_extraction_worker(event, context):
-    """背景 worker：執行 Playwright 爬取圖片，結果與 log 寫入 S3
+    """背景 worker：認領任務、執行 Playwright 爬取圖片，結果與 log 一律經任務服務寫回
 
-    由 routes.photos 的 _handle_submit 透過 Lambda 非同步呼叫觸發。
+    由 routes.photos 的 _handle_submit 透過 Lambda 非同步呼叫觸發（事件帶 job_id 與 blog_url），
+    之後任務服務提交的一般任務，派送的事件則只帶 job_id。worker 只看事件的 job_id，事件帶的 blog_url 一律忽略：
+    網址取自認領回來的任務，事件與任務就不可能不一致。worker 不讀寫任何 S3 物件，任務與 log 都只經 jobs.client 向任務服務送請求。
 
-    開始前先檢查任務：任務不存在、狀態不是處理中，或完成期限已過時，不擷取，也不寫任何 S3 物件
-    （任務文件與擷取 log 都不寫），只在標準輸出印一行 extraction_skipped（含 job_id 與 reason）。
-    這樣 Lambda 重試送來的事件，不會把已經結束的任務蓋掉，也不會把前一次執行留下的完整 log
-    （例如逾時處理保存的）換成只有「略過」一行。
+    開始時先以新的 uuid4 認領代號與 Lambda 的 request id 認領任務（見 _claim_job）。認領是「每個任務最多擷取一次」的關卡：
+    Lambda 重送同一個事件時會產生新的認領代號，得到 already_claimed 而不再擷取，所以記憶體用完的文章不會再重跑；
+    沒有拿到任務時，不啟動瀏覽器、不擷取，也不向任務服務送其他請求。
 
-    任務仍在處理中、也還沒過完成期限時，再檢查事件的 blog_url 是不是單篇 Naver 部落格文章的網址
-    （normalize_blog_url，提交入口用的是同一個函式）。
-    不合格就不清理、不啟動瀏覽器、不擷取：印一行 extraction_rejected、保存 log、最後把任務標成失敗（結果是固定訊息，
-    順序的理由見 _reject_job_for_blog_url）。這一關放在兩個略過檢查之後，已結束或已過期的任務不論網址是什麼，
-    都照舊只印 extraction_skipped。合格時，交給擷取、也是瀏覽器第一個開啟的，是 normalize_blog_url 回傳的正規網址
-    （一律是桌面版主機，手機版與大小寫不同的寫法都已整理好），不再用別的方式改寫。
+    認領成功之後（_extract_claimed_job）：
+    - 完成期限 = 「呼叫結束時間」與「認領回來的任務的 expires_at」兩者較早的那個，再提早 _FINISH_RESERVE_SECONDS 秒。
+      呼叫結束時間是 worker 開始的時間加上 Lambda context 回報的剩餘時間
+    - 完成期限已過（印 extraction_skipped，送帶 timed_out 的 fail）、或網址不合格（印 extraction_rejected，送 fail）時，不擷取
+    - 其餘依序是清理、啟動背景計時器、擷取、依結果送出 complete 或 fail、取消計時器並等逾時處理、再清理一次。
+      有圖片網址就送 complete；沒有圖片但有錯誤送 fail；兩者都沒有也送 complete；擷取拋出例外送 fail（結果只有 error 欄位）。
+      complete 與 fail 是非同步呼叫，只代表事件已排進佇列；任務服務對期限之後才到的結果，會依規則把任務標成逾時失敗，不會是 completed。
+      請求超過 256 KiB 時不送，改送內容很小的 fail 並印一行 result_too_large（見 _publish_outcome）
+    - 擷取到完成期限還沒結束時，由計時器依序送 timed_out 的 fail、停止瀏覽器行程、保存 log（見 _mark_job_timed_out）；
+      之後擷取才回傳的結果不送
 
-    網址通過檢查之前，worker 自己記的 log（收集的 log list、保存到 S3 的擷取 log、debug_print 的標準輸出）都不放事件裡的原始網址，
-    因為它可能帶換行或其他控制字元，寫進 log 會偽造出多行紀錄；通過檢查後只記一行「檢查通過」，不記網址。
-    Lambda 入口（app.py）在 DEBUG_MODE 開啟時仍會印出整個事件（dict 的 repr，換行會被跳脫），由 #143 處理。
-
-    完成期限 = 「呼叫結束時間」與「任務期限」兩者較早的那個，再提早 _FINISH_RESERVE_SECONDS 秒。
-    呼叫結束時間是 worker 開始的時間加上 Lambda context 回報的剩餘時間。
-
-    通過檢查之後，依序做這些事：
-    1. 清理並印出 start 資源紀錄：刪掉上一次留下的專用暫存目錄，在 Lambda 裡也停止留下的瀏覽器行程
-    2. 啟動一個背景計時器，到完成期限時，如果擷取還沒結束，就把任務標成失敗（逾時結果）、保存目前的 log，
-       並停止瀏覽器行程，讓卡住的擷取結束。主執行緒與計時器靠同一份寫回權決定誰寫任務文件：
-       先取得的一方寫，另一方只記 log、不寫；所以逾時寫回之後，擷取才回傳的結果或例外不會改動任務
-    3. 擷取，並依結果寫回任務
-    4. 取消計時器；逾時處理如果已經開始，最多等 _TIMEOUT_HANDLER_WAIT_SECONDS 秒讓它做完，
-       免得它剩下的工作延續到同一個執行環境的下一次呼叫；再清理一次並印出 end 資源紀錄。
-       只要做過第 1 步，這一步就一定會做
-
-    略過任務的路徑不清理、不印資源紀錄。清理與量測失敗只記 log，不影響任務結果。
-    開始擷取之後，無論成功或失敗，最終都會將 debug log（含兩行資源紀錄與逾時處理的紀錄）儲存至 S3。
+    只要認領成功，不論後面怎麼結束（含送出失敗而讓例外往外拋），最後一定經 jobs.client.save_extraction_log 保存 log，
+    保存失敗只印一行 extraction_log_not_saved，不影響結果（見 _save_extraction_log）。
+    送不出 complete 或 fail 時，先保存 log，再讓例外往外拋，Lambda 重送的事件會得到 already_claimed，任務之後由期限收斂成逾時失敗。
 
     Args:
-        event (dict): 包含 job_id 與 blog_url 的 worker 事件
-        context: Lambda context，由 workers.dispatch 傳入，用 get_remaining_time_in_millis() 取得剩餘時間
+        event (dict): worker 事件，用到的只有 job_id
+        context: Lambda context，由 workers.dispatch 傳入，用 get_remaining_time_in_millis() 取得剩餘時間，用 aws_request_id 當認領的 request id
     """
     job_id = event["job_id"]
-    blog_url = event["blog_url"]
     helper.clear_logs()
-    # worker 開始的時間（UTC 秒），也是計算呼叫結束時間與完成期限的基準
+    # worker 開始的時間（UTC 秒），也是計算呼叫結束時間的基準
     started_at = time.time()
-    # 這裡只記任務 ID，不記事件裡的原始網址：網址還沒通過檢查，可能帶換行等控制字元，記進 log 會偽造出多行紀錄
+    # 這裡只記任務 ID：事件帶的網址不看，也不記
     helper.debug_print(f"Worker 開始處理任務: {job_id}")
 
     # 這次 Lambda 呼叫預計結束的時間（UTC 秒）：開始時間加上 context 回報的剩餘時間
     invocation_end = started_at + context.get_remaining_time_in_millis() / 1000
 
-    # 開始前的檢查放在 try/finally 之外：略過任務時不保存擷取 log（它會蓋掉前一次執行留下的 log），也不寫任何 S3 物件
-    job = job_service.get_processing(job_id)
-    if job is None:
-        helper.debug_print(f"任務 {job_id} 不存在或已不是處理中，不擷取、不寫入任務")
-        helper.log_event({"event": _SKIPPED_EVENT, "job_id": job_id, "reason": _SKIP_REASON_JOB_NOT_PROCESSING})
+    # 這次執行的認領代號：每次執行都產生新的小寫 UUID（版本 4），Lambda 重送同一個事件時代號不同，所以不會再認領到同一個任務
+    claim_token = str(uuid.uuid4())
+    claimed_job = _claim_job(job_id, claim_token, context.aws_request_id)
+    if claimed_job is None:
+        # 沒有拿到任務（已印好 extraction_skipped）：不擷取，也不保存 log，免得蓋掉前一次執行留下的 log
         return
-
-    finish_by = _finishing_deadline(job, invocation_end)
-    if started_at >= finish_by:
-        helper.debug_print(
-            f"任務 {job_id} 已超過完成期限（完成期限 {finish_by}，現在 {started_at}），不擷取、不寫入任務"
-        )
-        helper.log_event({"event": _SKIPPED_EVENT, "job_id": job_id, "reason": _SKIP_REASON_FINISHING_DEADLINE_PASSED})
-        return
-
-    # 檢查事件的網址：合格時是正規網址（https://blog.naver.com/<部落格 ID>/<文章編號>），之後交給擷取、讓瀏覽器開啟的就是這個值；
-    # 不合格是 None。放在清理與啟動瀏覽器之前，不合格的網址不會被瀏覽器開啟
-    normalized_blog_url = normalize_blog_url(blog_url)
-    if normalized_blog_url is None:
-        _reject_job_for_blog_url(job_id)
-        return
-    # 這行只說明檢查通過，不記網址：網址已存在任務文件裡，不必再多寫一份進 log
-    helper.debug_print("網址檢查通過，開始擷取")
 
     try:
-        # 寫回權：主執行緒（擷取結果）與計時器（逾時處理）只有先取得的一方能寫任務文件
-        write_claim = _WriteClaim()
-
-        # 擷取前先清理一次並印出 start 資源紀錄；清理失敗只記 log、不往外拋
-        browser_cleanup.clean_up_and_report(job_id, browser_cleanup.PHASE_START)
-
-        # 背景計時器；建立之前先維持 None，finally 才知道要不要取消
-        timer = None
-        try:
-            # 計時器要等的秒數：完成期限減去現在（清理花掉的時間也要扣）；完成期限已經過了的話就是 0，立刻觸發
-            wait_seconds = max(0.0, finish_by - time.time())
-            timer = threading.Timer(wait_seconds, _mark_job_timed_out, args=(job_id, job, write_claim))
-            # 設成 daemon，行程結束時不必等它
-            timer.daemon = True
-            timer.start()
-
-            status, result_data = _run_extraction(job_id, normalized_blog_url)
-            if not write_claim.claim():
-                helper.debug_print(f"任務 {job_id} 已逾時寫回，這次的結果不寫入任務")
-            elif status == JobStatus.COMPLETED:
-                job_service.complete(job_id, result_data)
-            else:
-                job_service.fail(job_id, result_data)
-        finally:
-            # 先取消計時器（還沒觸發的就不會再觸發），再等已經開始的逾時處理做完，
-            # 然後清理一次並印出 end 資源紀錄（這時瀏覽器已經關閉）；
-            # 放在 finally 裡，只要做過 start 清理，任何路徑都會做這一次
-            if timer is not None:
-                timer.cancel()
-            if not write_claim.wait_for_timeout_handling(_TIMEOUT_HANDLER_WAIT_SECONDS):
-                helper.debug_print(
-                    f"任務 {job_id} 的逾時處理超過 {_TIMEOUT_HANDLER_WAIT_SECONDS} 秒仍未結束，照常清理並保存 log"
-                )
-            browser_cleanup.clean_up_and_report(job_id, browser_cleanup.PHASE_END)
+        _extract_claimed_job(job_id, claim_token, claimed_job, invocation_end)
     finally:
-        job_service.save_extraction_log(job_id, helper.get_logs())
+        # 認領成功之後一定保存 log：擷取完成、略過、拒絕或送出失敗而讓例外往外拋，都會先走到這裡
+        _save_extraction_log(job_id, claim_token)
