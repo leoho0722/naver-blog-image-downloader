@@ -6,18 +6,22 @@
 - 請求 {"op": "get", "job_id": ...}：套用狀態查詢的規則，成功回 {"ok": True, "job": <任務文件>}
 - 請求 {"op": "get_packageable", "job_id": ...}：套用打包前的規則，成功回 {"ok": True, "job": <任務文件>}
   任務文件是逾期收斂之後保存的內容，原樣回傳，不挑欄位
-- 請求 {"op": "create", "job_id": <小寫 UUID>, "blog_url": <非空字串>, "parser": "ai"}：建立提交的任務，
+- 請求 {"op": "create", "job_id": <小寫 UUID>, "blog_url": <非空字串>, "parser": "ai" 或 "regular"}：建立提交的任務，
   任務已存在就依重送規則回傳下一步，成功回 {"ok": True, "created": <布林>, "next": <下一步>, "job": <任務文件>}
+  parser 只接受小寫的 "ai" 與 "regular"，其他值（包括 "Regular"）都是無法辨識的請求
 - 請求 {"op": "confirm_dispatch", "job_id": ...} 與 {"op": "reject_dispatch", "job_id": ...}：記錄派送的結果，
   成功回 {"ok": True, "next": <下一步>, "job": <任務文件>}
   下一步（next）是 dispatch（派送背景 worker）、accepted（已受理，不派送）或 failed（回已保存的失敗）三種之一，
   回應都不帶 ETag：條件寫入都在任務服務裡做完，呼叫端不必處理
-- 請求 {"op": "claim", "job_id": ..., "claim_token": <小寫 UUID>, "request_id": <非空字串>, "parser": "ai"}：
+- 請求 {"op": "claim", "job_id": ..., "claim_token": <小寫 UUID>, "request_id": <非空字串>, "parser": "ai" 或 "regular"}：
   讓 worker 認領任務，同一個任務只能認領一次，成功回 {"ok": True, "job": <認領之後或已保存的任務文件>}
 - 請求 {"op": "complete", "job_id": ..., "claim_token": <小寫 UUID>, "result": <JSON 物件>} 與
   {"op": "fail", "job_id": ..., "claim_token": <小寫 UUID>, ...}：worker 寫回已完成或已失敗的結果，
   成功回 {"ok": True, "job": <寫入之後的任務文件>}；fail 的 result（JSON 物件）與 timed_out（必須是 true，
   表示 worker 的解析期限已到，由任務服務寫入逾時結果）剛好要帶其中一個
+- 請求 {"op": "save_extraction_log", "job_id": ..., "claim_token": <小寫 UUID>, "logs": <JSON 陣列>}：
+  替認領任務的擷取 worker 保存擷取 log，成功回 {"ok": True}（沒有任務文件，也不改任務文件）；
+  任務不存在回 not_found，不是這個認領代號認領回 claim_mismatch；只看認領代號，不看任務狀態與期限
 - 規則失敗（任務不存在、任務還不能打包、AI 欄位格式錯誤、寫入或逾期收斂一直被搶先、請求與已保存的任務不符、
   任務已經結束、任務已被認領、不是這個認領代號認領、任務已逾期）：
   回 {"ok": False, "error": {"code": ..., "message": ..., "retryable": ...}}；
@@ -40,7 +44,8 @@ complete 與 fail 通常以非同步呼叫送來，呼叫端收不到回傳值�
   {"event": "job_result_failed", "op": <op>, "job_id": <job_id>, "error_type": <例外的類別名稱>}，
   印完再讓同一個例外原樣往外拋，這時不印 job_result_ignored。模板沒有設定 EventInvokeConfig，
   Lambda 對非同步事件重試用完後直接丟棄事件，日誌原本只剩不含任務 ID 的 traceback，所以要在這裡補上任務 ID。
-- job_id 兩種紀錄都只在請求的 job_id 是字串時才有（空字串也算字串）。其他操作的錯誤與例外都不印這兩種紀錄。
+- job_id 兩種紀錄都只在請求的 job_id 是字串時才有（空字串也算字串）。其他操作（包括 save_extraction_log）的錯誤與例外
+  都不印這兩種紀錄。save_extraction_log 的 S3 錯誤不攔截，讓這次呼叫以函式錯誤結束，由呼叫端自己記錄。
 
 觀察被丟掉的付費結果：在 CloudWatch Logs Insights 選任務服務的日誌群組，查
 event = "job_result_ignored" and op = "complete"
@@ -115,8 +120,8 @@ _ERROR_DETAILS: dict[JobServiceErrorCode, _ErrorDetail] = {
 # 要用 fullmatch 整段比對，不能用 match 加結尾的 $：$ 會讓結尾多一個換行的字串通過
 _LOWERCASE_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
-# create 目前接受的 parser 值；其他值（包含大小寫不同、不是字串）一律當成無法辨識的請求
-_AI_PARSER = "ai"
+# create 與 claim 接受的 parser 值：AI 任務與一般任務；其他值（包含大小寫不同、不是字串）一律當成無法辨識的請求
+_ACCEPTED_PARSERS = ("ai", "regular")
 
 # get 要轉成錯誤代號的規則例外：任務不存在、逾期收斂一直被搶先、AI 欄位格式錯誤
 _GET_ERRORS = (JobNotFoundError, JobConflictError, MalformedJobError)
@@ -155,6 +160,10 @@ _RESULT_ERRORS = (
     JobExpiredError,
 )
 
+# save_extraction_log 要轉成錯誤代號的規則例外：任務不存在、不是這個認領代號認領。
+# 不看任務狀態與期限，所以沒有 JobNotProcessingError、JobExpiredError；也不寫任務文件，所以沒有 JobConflictError
+_SAVE_EXTRACTION_LOG_ERRORS = (JobNotFoundError, ClaimMismatchError)
+
 # 寫回結果的兩個操作：它們沒有成功時，要印 job_result_ignored 紀錄
 _RESULT_OPERATIONS = (JobServiceOperation.COMPLETE, JobServiceOperation.FAIL)
 
@@ -189,6 +198,20 @@ def _is_lowercase_uuid(value: Any) -> bool:
         bool: 是小寫 UUID 時為 True
     """
     return isinstance(value, str) and _LOWERCASE_UUID.fullmatch(value) is not None
+
+
+def _is_accepted_parser(value: Any) -> bool:
+    """判斷一個值是不是 create 與 claim 接受的 parser：只有小寫的 "ai" 與 "regular"
+
+    不是字串（None、數字、布林、清單、字典）、大小寫不同（"Regular"）、前後多一個空白的字串都不是。
+
+    Args:
+        value (Any): 請求裡的 parser 欄位值
+
+    Returns:
+        bool: 是 "ai" 或 "regular" 時為 True
+    """
+    return isinstance(value, str) and value in _ACCEPTED_PARSERS
 
 
 def _string_or_none(value: Any) -> str | None:
@@ -304,7 +327,7 @@ def _get_packageable(job_id: str) -> dict:
 def _create(job_id: str, event: dict) -> dict:
     """處理 create：先檢查欄位格式，再交給任務規則建立任務或套用重送規則
 
-    欄位不合格（job_id 不是小寫 UUID、blog_url 不是非空字串、parser 不是 "ai"）一律回 bad_request，
+    欄位不合格（job_id 不是小寫 UUID、blog_url 不是非空字串、parser 不是 "ai" 或 "regular"）一律回 bad_request，
     不讀寫 S3。這裡不檢查 blog_url 是不是 Naver 文章網址，網址規則由提交入口負責。
 
     Args:
@@ -316,7 +339,7 @@ def _create(job_id: str, event: dict) -> dict:
     """
     blog_url = event.get("blog_url")
     parser = event.get("parser")
-    if not (_is_lowercase_uuid(job_id) and _is_non_empty_string(blog_url) and parser == _AI_PARSER):
+    if not (_is_lowercase_uuid(job_id) and _is_non_empty_string(blog_url) and _is_accepted_parser(parser)):
         return _error(JobServiceErrorCode.BAD_REQUEST)
 
     try:
@@ -348,7 +371,8 @@ def _record_dispatch(job_id: str, record: Callable[[str], service.DispatchResult
 def _claim(job_id: str, event: dict) -> dict:
     """處理 claim：先檢查欄位格式，再交給任務規則讓 worker 認領任務
 
-    欄位不合格（claim_token 不是小寫 UUID、request_id 不是非空字串、parser 不是 "ai"）一律回 bad_request，不讀寫 S3。
+    欄位不合格（claim_token 不是小寫 UUID、request_id 不是非空字串、parser 不是 "ai" 或 "regular"）一律回 bad_request，
+    不讀寫 S3。
 
     Args:
         job_id (str): 任務 ID，已確認是非空字串
@@ -360,7 +384,7 @@ def _claim(job_id: str, event: dict) -> dict:
     claim_token = event.get("claim_token")
     request_id = event.get("request_id")
     parser = event.get("parser")
-    if not (_is_lowercase_uuid(claim_token) and _is_non_empty_string(request_id) and parser == _AI_PARSER):
+    if not (_is_lowercase_uuid(claim_token) and _is_non_empty_string(request_id) and _is_accepted_parser(parser)):
         return _error(JobServiceErrorCode.BAD_REQUEST)
 
     try:
@@ -432,6 +456,33 @@ def _fail(job_id: str, event: dict) -> dict:
         return _rule_error(job_id, error)
 
     return {"ok": True, "job": job}
+
+
+def _save_extraction_log(job_id: str, event: dict) -> dict:
+    """處理 save_extraction_log：先檢查欄位格式，再交給任務規則替認領任務的 worker 保存擷取 log
+
+    欄位不合格（claim_token 不是小寫 UUID、logs 不是 JSON 陣列）一律回 bad_request，不讀寫 S3。
+    logs 的每個元素原樣保存，不檢查內容。成功只回 {"ok": True}，不帶任務文件，因為這個操作不改任務文件。
+    這個操作的錯誤不印 job_result_ignored、job_result_failed：那兩種紀錄只屬於 complete 與 fail。
+
+    Args:
+        job_id (str): 任務 ID，已確認是非空字串
+        event (dict): 完整的請求事件，從裡面取 claim_token 與 logs
+
+    Returns:
+        dict: 成功時是 {"ok": True}，欄位不合格或規則失敗時是錯誤回傳值
+    """
+    claim_token = event.get("claim_token")
+    logs = event.get("logs")
+    if not (_is_lowercase_uuid(claim_token) and isinstance(logs, list)):
+        return _error(JobServiceErrorCode.BAD_REQUEST)
+
+    try:
+        service.save_extraction_log_claimed(job_id, claim_token, logs)
+    except _SAVE_EXTRACTION_LOG_ERRORS as error:
+        return _rule_error(job_id, error)
+
+    return {"ok": True}
 
 
 def _result_log_entry(event: Any, event_name: str) -> dict[str, Any] | None:
@@ -549,6 +600,8 @@ def _answer(event: Any) -> dict:
             return _complete(job_id, event)
         case JobServiceOperation.FAIL:
             return _fail(job_id, event)
+        case JobServiceOperation.SAVE_EXTRACTION_LOG:
+            return _save_extraction_log(job_id, event)
         case _:
             # 列舉裡的操作目前都已接上。保留這個預設分支，是為了之後列舉多了成員、卻忘了在這裡接上時，
             # 一律當成無法辨識的請求（不讀寫 S3），不會讓函式直接回傳 None
@@ -558,12 +611,12 @@ def _answer(event: Any) -> dict:
 def handle_request(event: Any, context) -> dict:
     """處理任務服務收到的內部請求，回傳固定格式的結果；complete 或 fail 沒有成功或以函式錯誤結束時，另外印一行紀錄
 
-    操作有 get、get_packageable、create、confirm_dispatch、reject_dispatch、claim、complete、fail，
+    操作有 get、get_packageable、create、confirm_dispatch、reject_dispatch、claim、complete、fail、save_extraction_log，
     怎麼辨識請求、各個操作怎麼檢查欄位與回報規則失敗，見 _answer 與各操作的處理函式。
     - complete 或 fail 回了錯誤代號（包括 bad_request）：印一行 job_result_ignored（見 _log_ignored_result）
     - complete 或 fail 有例外要往外拋（連續被搶先的 JobConflictError，或 S3 的 AccessDenied 這類規則以外的例外）：
       先印一行 job_result_failed（見 _log_failed_result），再用原本的例外往外拋；這時不印 job_result_ignored
-    - 其他操作的例外原樣往外拋，不印任何紀錄
+    - 其他操作（包括 save_extraction_log）的錯誤與例外都不印這兩種紀錄；例外原樣往外拋
 
     Args:
         event (Any): Lambda 直接呼叫帶來的事件，可能是任何 JSON 值

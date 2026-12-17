@@ -14,7 +14,7 @@ Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、
 #     packages/* 的讀寫權限與圖片主機清單 IMAGE_HOSTS 只有它有；它沒有任何任務暫存檔的權限，任務文件一律經任務服務函式取得。
 #   - 任務服務函式 (JobServiceFunction)：負責讀取任務暫存檔 (jobs/*)，打包服務經它取得任務文件；
 #     同樣使用同一個映像，以 ImageConfig 換成任務服務自己的入口，有自己的角色 (只用內嵌政策)、日誌群組與 /tmp，名稱也由 stack 名稱衍生；
-#     它不能呼叫任何 Lambda 函式，沒有 packages/* 的權限，也沒有圖片主機清單 IMAGE_HOSTS；
+#     它只能呼叫同一個 stack 的照片函式 (擷取 worker，程式以非同步方式派送)，名稱由環境變數 EXTRACTION_FUNCTION_NAME 給出；沒有 packages/* 的權限，也沒有圖片主機清單 IMAGE_HOSTS；
 #     打包服務函式以環境變數 JOB_SERVICE_FUNCTION_NAME 取得它的名稱，只有打包服務函式有這個變數。
 # 共用的 S3 儲存桶在 infra/platform/photo-storage.yaml (由平台發版線管理)，這份模板只使用它的名稱：
 # 儲存桶名稱以 Fn::ImportValue 匯入 photo-storage stack 匯出的 <環境>-PhotoBucketName，不自己重新推導，所以同一環境的 photo-storage stack 必須先存在。
@@ -460,8 +460,11 @@ Resources:
 
   # 任務服務函式的執行角色。權限只來自一份內嵌政策，不附加任何受管政策
   # (帳戶基礎 stack 不放行新的受管政策，任務服務也就不需要)。
-  # 這個角色不能呼叫任何 Lambda 函式 (沒有 lambda:InvokeFunction)，S3 只有任務暫存檔 (jobs/*) 的讀寫與整個儲存桶的列舉，
-  # 沒有任何 packages/* 的權限，也不能自己建立日誌群組 (日誌群組由模板建立)。
+  # 這個角色只能呼叫同一個 stack 的照片函式 (擷取 worker，Sid 是 LambdaExtractionInvoke)，不能呼叫打包服務或 Go 函式；
+  # 程式以非同步方式 (InvocationType 為 Event) 派送，但 IAM 的 lambda:InvokeFunction 不區分同步與非同步。
+  # 照片函式的 ARN 用名稱組成 (與照片函式自己的自呼叫相同)，不用 Ref 或 GetAtt 指向照片函式的資源：之後照片函式會以 Ref 取得任務服務的名稱，
+  # 若這裡也引用照片函式，兩支函式就會互相依賴，CloudFormation 會拒絕整個模板。
+  # S3 只有任務暫存檔 (jobs/*) 的讀寫與整個儲存桶的列舉，沒有任何 packages/* 的權限，也不能自己建立日誌群組 (日誌群組由模板建立)。
   JobServiceRole:
     Type: AWS::IAM::Role
     DeletionPolicy: RetainExceptOnCreate
@@ -515,6 +518,21 @@ Resources:
                   - "arn:${AWS::Partition}:s3:::${BucketName}"
                   - BucketName:
                       Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
+              # 非同步呼叫照片函式 (擷取 worker)：任務服務派送擷取工作時以 InvocationType 為 Event 呼叫，只允許同一個 stack 的照片函式，不能呼叫其他函式。
+              # 同時涵蓋不帶版本的函式 ARN 與帶版本或別名的 ARN (:*)。ARN 由照片函式的名稱組成 (與照片函式自己的 LambdaSelfInvoke 相同的 !If)，
+              # 不用 Ref 或 GetAtt 指向照片函式的資源，理由見上面的角色註解。
+              - Sid: LambdaExtractionInvoke
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !If
+                    - HasPythonFunctionName
+                    - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${PythonFunctionName}"
+                    - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-photo-parser"
+                  - !If
+                    - HasPythonFunctionName
+                    - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${PythonFunctionName}:*"
+                    - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-photo-parser:*"
 
   # 任務服務 Lambda 函式 (容器映像)：與照片函式使用同一個映像 (PythonImageUri)，Dockerfile 的 ENTRYPOINT 與 CMD 都不變，
   # 只以 ImageConfig.Command 換成任務服務自己的入口 job_service_app.lambda_handler (這個入口只載入任務相關的程式，不載入瀏覽器與打包的程式)。
@@ -545,6 +563,13 @@ Resources:
             - HasDebugMode
             - !FindInMap [EnvironmentSettings, !Ref Environment, DebugMode]
             - !Ref AWS::NoValue
+          # 照片函式 (擷取 worker) 的名稱：任務服務以非同步方式呼叫它，派送擷取工作。
+          # 名稱用和照片函式的 FunctionName 相同的 !If 組出 (參數有值用參數，否則用 stack 名稱衍生)，不引用照片函式的資源 (理由見 JobServiceRole 的註解)；
+          # 呼叫權限在 JobServiceRole 的 LambdaExtractionInvoke。
+          EXTRACTION_FUNCTION_NAME: !If
+            - HasPythonFunctionName
+            - !Ref PythonFunctionName
+            - !Sub "${AWS::StackName}-python-photo-parser"
       EphemeralStorage:
         Size: 512
       LoggingConfig:

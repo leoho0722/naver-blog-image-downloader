@@ -1,17 +1,21 @@
-"""任務服務寫入操作的測試：驗證 spec backend-job-service 的 create、confirm_dispatch、reject_dispatch、claim、complete、fail
+"""任務服務寫入操作的測試：驗證 spec backend-job-service 的 create、confirm_dispatch、reject_dispatch、claim、complete、fail、
+save_extraction_log
 
 分成幾段：
 - 只在不存在時建立任務（CreateJobIfAbsentTest）：直接呼叫 jobs.repository.create_job_if_absent，用記憶體 S3 確認
   任務不存在時會建立且寫入帶著 IfNoneMatch="*" 的條件、任務已存在時拋出 ConditionalWriteConflict 且原本的內容與 ETag 不變、
   其他 S3 錯誤（例如 AccessDenied）照常往外拋
-- 提交（CreateSubmissionTest）：經任務服務的入口（job_service_app.lambda_handler）送 create，涵蓋新建任務、
-  重送的各種結果、與已保存的任務不符、無法判斷的重送（資料格式錯誤、持續競爭），以及建立時被別人搶先
+- 提交（CreateSubmissionTest）：經任務服務的入口（job_service_app.lambda_handler）送 create，涵蓋新建任務（AI 任務與一般任務）、
+  重送的各種結果（沒有 parser 欄位的舊一般任務當成 regular）、與已保存的任務不符、無法判斷的重送（資料格式錯誤、持續競爭），
+  以及建立時被別人搶先
 - 派送結果（DispatchOutcomeTest）：送 confirm_dispatch 與 reject_dispatch，涵蓋各種任務的結果、任務不存在與持續競爭
 - 認領（ClaimTest）：送 claim，涵蓋認領一次、同一個認領代號重送、不同代號、逾期優先於已認領、各種不能認領的任務，
-  以及認領與逾時結果的寫入被別人搶先
+  以及認領與逾時結果的寫入被別人搶先；另外涵蓋一般任務（parser 是 regular，或舊任務沒有 parser 欄位）的認領
 - 寫回結果（ResultTest）：送 complete 與 fail，涵蓋寫回成功、各種不能寫回的任務、寫入被別人搶先，
   結果送到前任務已被狀態查詢收斂成失敗，成功以外的結果都印一行 job_result_ignored（not_processing 另帶 status），
   連續被搶先時讓呼叫以函式錯誤結束，並在例外往外拋之前印一行 job_result_failed
+- 保存擷取 log（SaveExtractionLogTest）：送 save_extraction_log，涵蓋認領代號相符時寫入（不看任務狀態與期限）、
+  取代舊的 log、代號不符與任務不存在時不寫入，S3 錯誤不攔截，而且這個操作的錯誤不印 job_result_ignored、job_result_failed
 - 無法辨識的寫入請求（UnrecognizedWriteRequestsTest）：欄位缺少或格式不對，回 bad_request，沒有任何 S3 與 Lambda 呼叫；
   op 是 complete 或 fail 時另外印一行 reason 為 bad_request 的 job_result_ignored
 - 其他例外（UnexpectedErrorTest）：S3 的 AccessDenied 這類規則以外的錯誤不攔截，讓這次呼叫以函式錯誤結束；
@@ -67,6 +71,10 @@ STORED_JOB = {
 AI_JOB_ID = "00000000-0000-4000-8000-000000000010"
 # 「任務不存在」的測試使用的任務 ID：S3 裡沒有這個任務
 MISSING_AI_JOB_ID = "00000000-0000-4000-8000-000000000011"
+# spec 範例使用的一般任務 ID（小寫 UUID）
+REGULAR_JOB_ID = "00000000-0000-4000-8000-000000000011"
+# spec 範例使用的一般任務所屬的文章網址
+REGULAR_BLOG_URL = "https://blog.naver.com/fixture-user/225000000011"
 # spec 範例使用的 AI 任務所屬的文章網址
 AI_BLOG_URL = "https://blog.naver.com/fixture-user/225000000010"
 # 和 AI_BLOG_URL 不同的另一篇文章網址，用來模擬「重送時帶了不同的網址」
@@ -90,6 +98,8 @@ WRITE_ATTEMPTS = 3
 
 # 任務逾時被標成失敗時，寫進任務結果的錯誤訊息（AI 任務）
 AI_TIMEOUT_ERROR = "AI 解析逾時，請重新提交文章。"
+# 任務逾時被標成失敗時，寫進任務結果的錯誤訊息（一般任務，包括沒有 parser 欄位的舊任務）
+REGULAR_TIMEOUT_ERROR = "照片擷取逾時，請重新提交文章。"
 # 派送被確定拒絕、任務被標成失敗時，寫進任務結果的錯誤訊息
 DISPATCH_REJECTED_ERROR = "服務暫時無法開始處理這篇文章，請稍後再重新提交。"
 # 錯誤訊息：請求與已保存的任務不符
@@ -115,6 +125,10 @@ TOKEN_A = "00000000-0000-4000-8000-0000000000a1"
 TOKEN_B = "00000000-0000-4000-8000-0000000000b2"
 # 認領請求帶的 Lambda request id
 REQUEST_ID = "r-2"
+# 範例表「Claims of regular jobs」的認領請求帶的 Lambda request id
+REGULAR_REQUEST_ID = "r-3"
+# 範例表「Claims of regular jobs」固定的現在時間（UTC 秒）
+REGULAR_CLAIM_NOW = 1_900_000_010
 # 事先保存在已認領任務裡的 Lambda request id：和認領請求帶的不同，用來確認同一個代號重送時不會改寫它
 STORED_REQUEST_ID = "r-1"
 # 範例表「Claim outcomes」中，事先保存的認領發生的時間（UTC 秒）
@@ -142,6 +156,15 @@ def job_key(job_id: str) -> str:
     return f"jobs/{job_id}/{job_id}_results.json"
 
 
+def log_key(job_id: str) -> str:
+    """回傳擷取 log 在 S3 的位置
+
+    Args:
+        job_id: 任務 ID
+    """
+    return f"jobs/{job_id}/{job_id}_logs.json"
+
+
 def completed_result() -> dict:
     """組出已完成任務保存的擷取結果：1 個圖片網址"""
     return {
@@ -154,18 +177,19 @@ def completed_result() -> dict:
     }
 
 
-def timeout_result(elapsed_time: int) -> dict:
-    """組出 AI 任務逾時被標成失敗時保存的逾時結果
+def timeout_result(elapsed_time: int, error: str = AI_TIMEOUT_ERROR) -> dict:
+    """組出任務逾時被標成失敗時保存的逾時結果
 
     Args:
         elapsed_time: 現在時間減去任務的 created_at（秒）
+        error: 結果裡的錯誤訊息；沒有給時是 AI 任務的訊息，一般任務要給 REGULAR_TIMEOUT_ERROR
     """
     return {
         "total_images": 0,
         "successful_downloads": 0,
         "failure_downloads": 0,
         "image_urls": [],
-        "errors": [AI_TIMEOUT_ERROR],
+        "errors": [error],
         "elapsed_time": elapsed_time,
     }
 
@@ -219,6 +243,43 @@ def build_regular_job(**changes: Any) -> dict:
     }
 
 
+def build_submitted_regular_job(**changes: Any) -> dict:
+    """組出事先放進 S3 的、由任務服務的 create 建立的一般任務文件：spec 範例的一般任務 ID 與網址，
+    處理中、還沒有結果、還沒有受理，parser 是 regular，期限是建立時間加 480 秒
+
+    Args:
+        **changes: 要蓋掉預設值的欄位，例如 status、worker_claimed_at；可以放格式不對的值，模擬被寫壞的任務文件
+    """
+    return {
+        "job_id": REGULAR_JOB_ID,
+        "status": "processing",
+        "blog_url": REGULAR_BLOG_URL,
+        "result": None,
+        "created_at": AI_CREATED_AT,
+        "parser": "regular",
+        "expires_at": AI_EXPIRES_AT,
+        "dispatch_confirmed_at": None,
+        "worker_claimed_at": None,
+        **changes,
+    }
+
+
+def build_claimed_regular_job(claim_token: str, **changes: Any) -> dict:
+    """組出事先放進 S3 的、已經被某個認領代號認領的一般任務文件（由任務服務的 create 建立，parser 是 regular）
+
+    Args:
+        claim_token: 事先保存的認領代號
+        **changes: 要蓋掉預設值的欄位，例如 status、result
+    """
+    return build_submitted_regular_job(
+        worker_claimed_at=STORED_CLAIM_AT,
+        updated_at=STORED_CLAIM_AT,
+        worker_claim_token=claim_token,
+        worker_request_id=STORED_REQUEST_ID,
+        **changes,
+    )
+
+
 def without_field(job: dict, field: str) -> dict:
     """回傳少了某個欄位的任務文件，模擬欄位缺少的情況
 
@@ -229,14 +290,15 @@ def without_field(job: dict, field: str) -> dict:
     return {name: value for name, value in job.items() if name != field}
 
 
-def settled_job(job: dict, now: int) -> dict:
+def settled_job(job: dict, now: int, error: str = AI_TIMEOUT_ERROR) -> dict:
     """依逾期的任務組出收斂之後應該保存的文件：狀態改成失敗、帶逾時結果、updated_at 是現在時間，其他欄位保留
 
     Args:
         job: 收斂之前保存的任務文件
         now: 收斂時的現在時間（UTC 秒）
+        error: 逾時結果裡的錯誤訊息；沒有給時是 AI 任務的訊息，一般任務要給 REGULAR_TIMEOUT_ERROR
     """
-    return {**job, "status": "failed", "updated_at": now, "result": timeout_result(now - job["created_at"])}
+    return {**job, "status": "failed", "updated_at": now, "result": timeout_result(now - job["created_at"], error)}
 
 
 def confirmed_job(job: dict, now: int) -> dict:
@@ -383,6 +445,35 @@ def fail_timeout_event(**changes: Any) -> dict:
     return {"op": "fail", "job_id": AI_JOB_ID, "claim_token": TOKEN_A, "timed_out": True, **changes}
 
 
+def saved_log_entries() -> list:
+    """組出 spec 範例要保存的擷取 log：1 筆，帶時間（含小數）與中文訊息"""
+    return [{"timestamp": 1900000020.5, "message": "開始擷取"}]
+
+
+def saved_log_object(entries: list | None = None) -> dict:
+    """組出 spec 範例保存後的擷取 log 物件：spec 範例的一般任務 ID 與 log 內容
+
+    Args:
+        entries: 要放進 logs 的內容；沒有給時是 saved_log_entries() 的 1 筆
+    """
+    return {"job_id": REGULAR_JOB_ID, "logs": saved_log_entries() if entries is None else entries}
+
+
+def save_extraction_log_event(**changes: Any) -> dict:
+    """組出任務服務的 save_extraction_log 請求事件：spec 範例的一般任務 ID、認領代號 A 與 1 筆 log
+
+    Args:
+        **changes: 要蓋掉預設值的欄位；值可以是任何 JSON 值，用來模擬格式不對的請求
+    """
+    return {
+        "op": "save_extraction_log",
+        "job_id": REGULAR_JOB_ID,
+        "claim_token": TOKEN_A,
+        "logs": saved_log_entries(),
+        **changes,
+    }
+
+
 def result_written_job(job: dict, status: str, result: dict, now: int) -> dict:
     """依已認領的處理中任務組出寫回結果之後應該保存的文件：狀態與結果換掉、updated_at 是現在時間，其他欄位保留
 
@@ -518,18 +609,21 @@ class WriteOperationTestCase(unittest.TestCase):
         # 任務服務自己的 Lambda context：函式名稱與 ARN 都和照片函式、打包服務不同
         self.context = job_service_context()
 
-    def arrange(self, stored_job: dict | None, now: int = AI_CREATED_AT) -> tuple[Backend, str | None]:
+    def arrange(
+        self, stored_job: dict | None, now: int = AI_CREATED_AT, job_id: str = AI_JOB_ID
+    ) -> tuple[Backend, str | None]:
         """換上全新的替身，事先保存任務，並把現在時間調到指定的秒數
 
         Args:
             stored_job: 事先保存的任務文件；None 代表 S3 裡沒有這個任務
             now: 這次要固定的現在時間（UTC 秒）
+            job_id: 事先保存的任務的 ID，決定任務文件放在 S3 的哪個位置；沒有給時是 spec 範例的 AI 任務 ID
 
         Returns:
             (接上替身的後端, 事先保存的任務文件的 ETag)；沒有保存任務時 ETag 是 None
         """
         backend = install_backend_fakes(self)
-        etag = None if stored_job is None else backend.s3.seed_json(job_key(AI_JOB_ID), stored_job)
+        etag = None if stored_job is None else backend.s3.seed_json(job_key(job_id), stored_job)
         self.clock.set(now)
         return backend, etag
 
@@ -670,6 +764,8 @@ class ReplayCase:
     expected_next: str
     # 回傳之後保存的任務文件；None 代表維持原樣（不該有任何寫入）
     written_job: dict | None
+    # 請求帶的 parser：ai 或 regular；沒有給時是 ai
+    request_parser: str = "ai"
 
 
 # 範例表「Replay outcomes」的全部六列，順序與 spec 相同
@@ -772,6 +868,95 @@ EXTRA_REPLAY_CASES = (
     ),
 )
 
+# 一般任務（請求的 parser 是 regular）的重送情況，順序規則與範例表相同。
+# 保存的任務有兩種：parser 是 regular 的（任務服務的 create 建立的），
+# 以及沒有 parser 欄位的舊任務（照片函式的舊 create 建立的，期限是建立時間加 300 秒，沒有受理欄位），
+# 後者要當成 regular，所以不能被判成 parser 不符
+REGULAR_REPLAY_CASES = (
+    ReplayCase(
+        name="regular_processing_before_the_deadline",
+        stored_job=build_ai_job(parser="regular"),
+        now=1_900_000_100,
+        expected_next="dispatch",
+        written_job=None,
+        request_parser="regular",
+    ),
+    ReplayCase(
+        name="regular_with_dispatch_confirmed_after_the_deadline",
+        stored_job=build_ai_job(parser="regular", dispatch_confirmed_at=CONFIRMED_AT),
+        now=1_900_000_600,
+        expected_next="accepted",
+        written_job=None,
+        request_parser="regular",
+    ),
+    ReplayCase(
+        name="regular_with_worker_claimed_after_the_deadline",
+        stored_job=build_ai_job(parser="regular", worker_claimed_at=CLAIMED_AT),
+        now=1_900_000_600,
+        expected_next="accepted",
+        written_job=None,
+        request_parser="regular",
+    ),
+    ReplayCase(
+        name="regular_processing_exactly_at_the_deadline",
+        stored_job=build_ai_job(parser="regular"),
+        now=AI_EXPIRES_AT,
+        expected_next="failed",
+        written_job=settled_job(build_ai_job(parser="regular"), AI_EXPIRES_AT, REGULAR_TIMEOUT_ERROR),
+        request_parser="regular",
+    ),
+    ReplayCase(
+        name="regular_failed_without_acceptance",
+        stored_job=build_ai_job(parser="regular", status="failed", result=rejected_result()),
+        now=1_900_000_100,
+        expected_next="failed",
+        written_job=None,
+        request_parser="regular",
+    ),
+    ReplayCase(
+        name="regular_completed_with_worker_claimed",
+        stored_job=build_ai_job(
+            parser="regular", status="completed", worker_claimed_at=CLAIMED_AT, result=completed_result()
+        ),
+        now=1_900_000_100,
+        expected_next="accepted",
+        written_job=None,
+        request_parser="regular",
+    ),
+    ReplayCase(
+        name="job_without_a_parser_processing_before_its_deadline",
+        stored_job=build_regular_job(),
+        now=1_900_000_100,
+        expected_next="dispatch",
+        written_job=None,
+        request_parser="regular",
+    ),
+    ReplayCase(
+        name="job_without_a_parser_processing_exactly_at_its_deadline",
+        stored_job=build_regular_job(),
+        now=AI_CREATED_AT + 300,
+        expected_next="failed",
+        written_job=settled_job(build_regular_job(), AI_CREATED_AT + 300, REGULAR_TIMEOUT_ERROR),
+        request_parser="regular",
+    ),
+    ReplayCase(
+        name="job_without_a_parser_completed",
+        stored_job=build_regular_job(status="completed", result=completed_result()),
+        now=1_900_000_100,
+        expected_next="accepted",
+        written_job=None,
+        request_parser="regular",
+    ),
+    ReplayCase(
+        name="job_without_a_parser_failed",
+        stored_job=build_regular_job(status="failed", result=failed_parse_result()),
+        now=1_900_000_100,
+        expected_next="failed",
+        written_job=None,
+        request_parser="regular",
+    ),
+)
+
 
 @dataclass(frozen=True)
 class MismatchCase:
@@ -787,7 +972,7 @@ class MismatchCase:
     expected_field: str
 
 
-# 範例表「Conflicting submissions」的兩列，順序與 spec 相同
+# 範例表「Conflicting submissions」的三列，順序與 spec 相同
 MISMATCH_CASES = (
     MismatchCase(
         name="blog_url_differs",
@@ -801,10 +986,18 @@ MISMATCH_CASES = (
         request_changes={},
         expected_field="parser",
     ),
+    MismatchCase(
+        name="stored_ai_job_and_regular_request",
+        stored_job=build_ai_job(),
+        request_changes={"parser": "regular"},
+        expected_field="parser",
+    ),
 )
 
 # 補充的不符情況：parser 先於網址判斷、網址逐字比對（結尾斜線、大小寫都算不同）、
-# 保存的 parser 是別的值，以及不符的判斷排在受理、失敗之前（已受理或已失敗的任務，換了網址照樣回 conflict）
+# 保存的 parser 是別的值，以及不符的判斷排在受理、失敗之前（已受理或已失敗的任務，換了網址照樣回 conflict）；
+# 一般任務的情況：保存的 regular 任務被 ai 請求重送、網址不同（沒有 parser 欄位的舊任務也一樣）、
+# 保存的 parser 欄位存在卻是 null 或大小寫不同的值，這些都不是「沒有 parser 欄位」，不能當成 regular
 EXTRA_MISMATCH_CASES = (
     MismatchCase(
         name="both_parser_and_blog_url_differ",
@@ -841,6 +1034,36 @@ EXTRA_MISMATCH_CASES = (
         stored_job=build_ai_job(status="failed", result=rejected_result()),
         request_changes={"blog_url": OTHER_BLOG_URL},
         expected_field="blog_url",
+    ),
+    MismatchCase(
+        name="stored_regular_job_and_ai_request",
+        stored_job=build_ai_job(parser="regular"),
+        request_changes={},
+        expected_field="parser",
+    ),
+    MismatchCase(
+        name="stored_regular_job_with_another_blog_url",
+        stored_job=build_ai_job(parser="regular"),
+        request_changes={"parser": "regular", "blog_url": OTHER_BLOG_URL},
+        expected_field="blog_url",
+    ),
+    MismatchCase(
+        name="job_without_a_parser_with_another_blog_url",
+        stored_job=build_regular_job(),
+        request_changes={"parser": "regular", "blog_url": OTHER_BLOG_URL},
+        expected_field="blog_url",
+    ),
+    MismatchCase(
+        name="stored_parser_is_null_and_request_is_regular",
+        stored_job=build_ai_job(parser=None),
+        request_changes={"parser": "regular"},
+        expected_field="parser",
+    ),
+    MismatchCase(
+        name="stored_parser_differs_in_letter_case",
+        stored_job=build_ai_job(parser="Regular"),
+        request_changes={"parser": "regular"},
+        expected_field="parser",
     ),
 )
 
@@ -882,7 +1105,7 @@ class CreateSubmissionTest(WriteOperationTestCase):
         """
         backend, etag = self.arrange(case.stored_job, case.now)
 
-        result = self.call_job_service(create_event())
+        result = self.call_job_service(create_event(parser=case.request_parser))
 
         expected_job = case.stored_job if case.written_job is None else case.written_job
         self.assertEqual(result, {"ok": True, "created": False, "next": case.expected_next, "job": expected_job})
@@ -937,6 +1160,66 @@ class CreateSubmissionTest(WriteOperationTestCase):
         self.assertNotIn("IfMatch", writes[0].params)
         self.assertEqual(writes[0].json_body(), expected_job)
         self.assert_no_lambda_calls(backend)
+
+    # spectra-scenario: backend-job-service / Create a new regular job
+    def test_create_a_new_regular_job(self):
+        """沒有任務時：回 created 為 true、next 為 dispatch 與新的一般任務（parser 是 regular，期限和 AI 任務一樣是 480 秒）；
+        回傳與保存的任務相同，只寫入一次，寫入帶著只在不存在時才建立的條件，沒有呼叫 Lambda
+        """
+        backend, _ = self.arrange(None, job_id=REGULAR_JOB_ID)
+        key = job_key(REGULAR_JOB_ID)
+
+        result = self.call_job_service(create_event(job_id=REGULAR_JOB_ID, blog_url=REGULAR_BLOG_URL, parser="regular"))
+
+        expected_job = {
+            "job_id": REGULAR_JOB_ID,
+            "status": "processing",
+            "blog_url": REGULAR_BLOG_URL,
+            "result": None,
+            "created_at": 1_900_000_000,
+            "parser": "regular",
+            "expires_at": 1_900_000_480,
+            "dispatch_confirmed_at": None,
+            "worker_claimed_at": None,
+        }
+        self.assertEqual(result, {"ok": True, "created": True, "next": "dispatch", "job": expected_job})
+        self.assertIs(result["created"], True)
+        self.assertEqual(backend.s3.read_json(key), expected_job)
+        writes = backend.s3.calls_to("put_object")
+        self.assertEqual([call.key for call in writes], [key])
+        self.assertEqual(writes[0].params["IfNoneMatch"], "*")
+        self.assertNotIn("IfMatch", writes[0].params)
+        self.assertEqual(writes[0].json_body(), expected_job)
+        self.assert_no_lambda_calls(backend)
+
+    # spectra-scenario: backend-job-service / Settle an expired regular job on replay
+    def test_settle_an_expired_regular_job_on_replay(self):
+        """處理中、沒有受理的一般任務，現在時間剛好是期限：用同樣的 job_id、網址與 regular 重送，回 created 為 false 與 next 為 failed；
+        任務被條件寫入成失敗，updated_at 是現在時間，結果的錯誤訊息是一般任務的逾時訊息，elapsed_time 是 480，沒有呼叫 Lambda
+        """
+        stored_job = build_submitted_regular_job()
+        backend, etag = self.arrange(stored_job, AI_EXPIRES_AT, job_id=REGULAR_JOB_ID)
+
+        result = self.call_job_service(create_event(job_id=REGULAR_JOB_ID, blog_url=REGULAR_BLOG_URL, parser="regular"))
+
+        expected_job = settled_job(stored_job, AI_EXPIRES_AT, REGULAR_TIMEOUT_ERROR)
+        self.assertEqual(result, {"ok": True, "created": False, "next": "failed", "job": expected_job})
+        self.assertIs(result["created"], False)
+        self.assertEqual(result["job"]["status"], "failed")
+        self.assertEqual(result["job"]["updated_at"], 1_900_000_480)
+        self.assertEqual(result["job"]["result"]["errors"], ["照片擷取逾時，請重新提交文章。"])
+        self.assertEqual(result["job"]["result"]["elapsed_time"], 480)
+        self.assert_job_written_once(backend, expected_job, etag, REGULAR_JOB_ID)
+        self.assert_no_lambda_calls(backend)
+
+    def test_replay_a_regular_submission_for_an_existing_job(self):
+        """一般任務（請求的 parser 是 regular）的重送：保存的任務是 regular，或是沒有 parser 欄位的舊一般任務
+        （03 部署時照片函式舊程式建立、已排進佇列的任務），都不會被當成 parser 不符；
+        結果和 AI 任務的重送規則一致，逾期收斂寫的是一般任務的逾時訊息，舊任務收斂後仍然沒有 parser 欄位
+        """
+        for case in REGULAR_REPLAY_CASES:
+            with self.subTest(case_name=case.name):
+                self.assert_replay(case)
 
     # spectra-scenario: backend-job-service / Replay a submission for an existing job
     # spectra-scenario: backend-job-service / Replay a submission for an existing job / Replay outcomes
@@ -1652,6 +1935,146 @@ EXTRA_CLAIM_CASES = (
 )
 
 
+@dataclass(frozen=True)
+class RegularClaimCase:
+    """範例表「Claims of regular jobs」的一列：事先保存的任務、請求的 parser，以及預期的結果與保存的結果
+
+    請求都是 spec 範例的一般任務 ID、認領代號 A 與 request id r-3。
+    """
+
+    # 子測試名稱
+    name: str
+    # 事先保存的任務文件
+    stored_job: dict
+    # 請求帶的 parser：ai 或 regular
+    request_parser: str
+    # 預期的錯誤回傳值；None 代表成功，回傳 {"ok": True, "job": <保存的任務>}
+    expected_error: dict | None
+    # 回傳之後保存的任務文件；None 代表維持原樣（不該有任何寫入）
+    written_job: dict | None
+    # 這一列固定的現在時間（UTC 秒）；沒有給時是範例表固定的 1900000010
+    now: int = REGULAR_CLAIM_NOW
+
+
+# 範例表「Claims of regular jobs」使用的舊一般任務：由照片函式的舊 create 建立，沒有 parser 欄位
+LEGACY_REGULAR_JOB = without_field(build_submitted_regular_job(), "parser")
+# 照片函式的舊 create 原樣寫出來的任務：沒有 parser 欄位，也沒有受理欄位（dispatch_confirmed_at、worker_claimed_at）
+PHOTO_FUNCTION_JOB = {
+    "job_id": REGULAR_JOB_ID,
+    "status": "processing",
+    "blog_url": REGULAR_BLOG_URL,
+    "result": None,
+    "created_at": AI_CREATED_AT,
+    "expires_at": AI_EXPIRES_AT,
+}
+
+# 範例表「Claims of regular jobs」的全部四列，順序與 spec 相同
+REGULAR_CLAIM_CASES = (
+    RegularClaimCase(
+        name="claim_a_regular_job_as_regular",
+        stored_job=build_submitted_regular_job(),
+        request_parser="regular",
+        expected_error=None,
+        written_job=claimed_job(build_submitted_regular_job(), REGULAR_CLAIM_NOW, TOKEN_A, REGULAR_REQUEST_ID),
+    ),
+    RegularClaimCase(
+        name="claim_a_job_without_a_parser_as_regular",
+        stored_job=LEGACY_REGULAR_JOB,
+        request_parser="regular",
+        expected_error=None,
+        written_job=claimed_job(LEGACY_REGULAR_JOB, REGULAR_CLAIM_NOW, TOKEN_A, REGULAR_REQUEST_ID),
+    ),
+    RegularClaimCase(
+        name="claim_a_regular_job_as_ai",
+        stored_job=build_submitted_regular_job(),
+        request_parser="ai",
+        expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
+        written_job=None,
+    ),
+    RegularClaimCase(
+        name="claim_an_ai_job_as_regular",
+        stored_job=build_submitted_regular_job(parser="ai"),
+        request_parser="regular",
+        expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
+        written_job=None,
+    ),
+)
+
+# 補充的一般任務認領情況：照片函式的舊 create 寫出來的舊任務原樣（期限是建立時間加 300 秒、沒有受理欄位）、
+# 同一個認領代號重送、不同代號、已結束的任務、逾期（一般任務與舊任務都寫一般任務的逾時訊息，舊任務仍然沒有 parser 欄位）、
+# 沒有 parser 欄位的舊任務被 ai 請求認領、parser 欄位是 null 或大小寫不同的值（不是「沒有 parser 欄位」）
+EXTRA_REGULAR_CLAIM_CASES = (
+    RegularClaimCase(
+        name="claim_a_job_exactly_as_the_photo_function_writes_it",
+        stored_job=PHOTO_FUNCTION_JOB,
+        request_parser="regular",
+        expected_error=None,
+        written_job=claimed_job(PHOTO_FUNCTION_JOB, REGULAR_CLAIM_NOW, TOKEN_A, REGULAR_REQUEST_ID),
+    ),
+    RegularClaimCase(
+        name="claim_a_regular_job_again_with_the_same_token",
+        stored_job=build_claimed_regular_job(TOKEN_A),
+        request_parser="regular",
+        expected_error=None,
+        written_job=None,
+        now=1_900_000_020,
+    ),
+    RegularClaimCase(
+        name="claim_a_regular_job_claimed_with_another_token",
+        stored_job=build_claimed_regular_job(TOKEN_B),
+        request_parser="regular",
+        expected_error=error_result("already_claimed", ALREADY_CLAIMED_MESSAGE),
+        written_job=None,
+        now=1_900_000_020,
+    ),
+    RegularClaimCase(
+        name="claim_a_completed_regular_job",
+        stored_job=build_claimed_regular_job(TOKEN_A, status="completed", result=completed_result()),
+        request_parser="regular",
+        expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status="completed"),
+        written_job=None,
+        now=1_900_000_020,
+    ),
+    RegularClaimCase(
+        name="claim_a_regular_job_exactly_at_the_deadline",
+        stored_job=build_submitted_regular_job(),
+        request_parser="regular",
+        expected_error=error_result("expired", EXPIRED_MESSAGE),
+        written_job=settled_job(build_submitted_regular_job(), AI_EXPIRES_AT, REGULAR_TIMEOUT_ERROR),
+        now=AI_EXPIRES_AT,
+    ),
+    RegularClaimCase(
+        name="claim_a_job_without_a_parser_exactly_at_the_deadline",
+        stored_job=LEGACY_REGULAR_JOB,
+        request_parser="regular",
+        expected_error=error_result("expired", EXPIRED_MESSAGE),
+        written_job=settled_job(LEGACY_REGULAR_JOB, AI_EXPIRES_AT, REGULAR_TIMEOUT_ERROR),
+        now=AI_EXPIRES_AT,
+    ),
+    RegularClaimCase(
+        name="claim_a_job_without_a_parser_as_ai",
+        stored_job=LEGACY_REGULAR_JOB,
+        request_parser="ai",
+        expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
+        written_job=None,
+    ),
+    RegularClaimCase(
+        name="claim_a_job_whose_parser_is_null_as_regular",
+        stored_job=build_submitted_regular_job(parser=None),
+        request_parser="regular",
+        expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
+        written_job=None,
+    ),
+    RegularClaimCase(
+        name="claim_a_job_whose_parser_differs_in_letter_case_as_regular",
+        stored_job=build_submitted_regular_job(parser="Regular"),
+        request_parser="regular",
+        expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
+        written_job=None,
+    ),
+)
+
+
 class ClaimTest(WriteOperationTestCase):
     """claim：讓一個 worker 認領任務，同一個任務只能認領一次（spec 的 Requirement：The job service lets one worker claim a job）"""
 
@@ -1675,6 +2098,49 @@ class ClaimTest(WriteOperationTestCase):
         else:
             self.assert_job_written_once(backend, case.written_job, etag)
         self.assert_no_lambda_calls(backend)
+
+    def assert_regular_claim(self, case: RegularClaimCase):
+        """檢查一種一般任務的認領情況：請求是 spec 範例的一般任務 ID、認領代號 A 與 request id r-3，
+        回預期的成功或錯誤結果，保存的任務維持原樣或剛好被條件寫入一次，沒有呼叫 Lambda
+
+        Args:
+            case: 範例表的一列
+        """
+        backend, etag = self.arrange(case.stored_job, case.now, job_id=REGULAR_JOB_ID)
+
+        result = self.call_job_service(
+            claim_event(job_id=REGULAR_JOB_ID, request_id=REGULAR_REQUEST_ID, parser=case.request_parser)
+        )
+
+        if case.expected_error is None:
+            expected_job = case.stored_job if case.written_job is None else case.written_job
+            self.assertEqual(result, {"ok": True, "job": expected_job})
+        else:
+            self.assert_error_result(result, case.expected_error)
+        if case.written_job is None:
+            self.assert_job_unchanged(backend, case.stored_job, etag, REGULAR_JOB_ID)
+        else:
+            self.assert_job_written_once(backend, case.written_job, etag, REGULAR_JOB_ID)
+        self.assert_no_lambda_calls(backend)
+
+    # spectra-scenario: backend-job-service / Claim a regular job
+    # spectra-scenario: backend-job-service / Claim a regular job / Claims of regular jobs
+    def test_claim_a_regular_job(self):
+        """範例表每一列各用一個全新的後端：parser 是 regular 的任務，和沒有 parser 欄位的舊任務（當成 regular），
+        都能用 regular 認領，認領後保存的舊任務仍然沒有 parser 欄位；用 ai 認領 regular 任務、用 regular 認領 AI 任務，
+        回 conflict 與 parser，任務維持原樣
+        """
+        for case in REGULAR_CLAIM_CASES:
+            with self.subTest(case_name=case.name):
+                self.assert_regular_claim(case)
+
+    def test_claim_the_other_regular_jobs(self):
+        """補充的一般任務認領情況：舊 create 原樣寫出的任務、同一個代號重送、不同代號、已結束、逾期（寫一般任務的逾時訊息），
+        以及 parser 欄位是 null 或大小寫不同的值時，不當成沒有 parser 欄位，回 conflict
+        """
+        for case in EXTRA_REGULAR_CLAIM_CASES:
+            with self.subTest(case_name=case.name):
+                self.assert_regular_claim(case)
 
     # spectra-scenario: backend-job-service / Claim a job once
     # spectra-scenario: backend-job-service / Claim a job once / Claim outcomes
@@ -2383,13 +2849,21 @@ class ResultTest(WriteOperationTestCase):
                 self.assertEqual(ignored_entries(output.getvalue()), [])
 
     def test_print_nothing_for_the_errors_of_the_other_operations(self):
-        """其他操作（get、create、claim、confirm_dispatch）的錯誤不印 job_result_ignored：只有 complete 與 fail 才印"""
+        """其他操作（get、create、claim、confirm_dispatch、save_extraction_log）的錯誤不印 job_result_ignored：
+        只有 complete 與 fail 才印
+        """
         events = (
             ("get_a_missing_job", {"op": "get", "job_id": MISSING_AI_JOB_ID}),
             ("create_with_another_blog_url", create_event(blog_url=OTHER_BLOG_URL)),
             ("claim_with_another_token", claim_event(claim_token=TOKEN_B)),
-            ("claim_with_an_invalid_parser", claim_event(parser="regular")),
+            ("claim_with_an_invalid_parser", claim_event(parser="Regular")),
             ("confirm_dispatch_for_a_missing_job", dispatch_event("confirm_dispatch", MISSING_AI_JOB_ID)),
+            (
+                "save_extraction_log_with_another_token",
+                save_extraction_log_event(job_id=AI_JOB_ID, claim_token=TOKEN_B),
+            ),
+            ("save_extraction_log_for_a_missing_job", save_extraction_log_event(job_id=MISSING_AI_JOB_ID)),
+            ("save_extraction_log_with_invalid_logs", save_extraction_log_event(job_id=AI_JOB_ID, logs={})),
         )
         for name, event in events:
             with self.subTest(case_name=name):
@@ -2403,9 +2877,278 @@ class ResultTest(WriteOperationTestCase):
                 self.assert_no_lambda_calls(backend)
 
 
-# 範例表「Unrecognized requests」的全表 18 列，順序與 spec 相同。
-# 每列最後一個欄位是預期印出的 job_result_ignored 紀錄：只有 op 是 complete 或 fail 的最後四列各印一行，
-# reason 是 bad_request，job_id 是字串才帶；其他 14 列都不印
+@dataclass(frozen=True)
+class SaveExtractionLogCase:
+    """範例表「Log saving outcomes」的一列：事先保存的任務、現在時間，以及預期的結果與保存之後的 log 物件
+
+    請求都是 spec 範例的一般任務 ID、認領代號 A 與 1 筆 log。
+    """
+
+    # 子測試名稱
+    name: str
+    # 事先保存的任務文件；None 代表 S3 裡沒有這個任務
+    stored_job: dict | None
+    # 這一列固定的現在時間（UTC 秒）
+    now: int
+    # 預期的錯誤回傳值；None 代表成功，回傳 {"ok": True}
+    expected_error: dict | None
+    # 保存之後的 log 物件；None 代表 S3 裡沒有 log 物件（不該有任何寫入）
+    expected_log: dict | None
+
+
+# 範例表「Log saving outcomes」的全部六列，順序與 spec 相同
+SAVE_EXTRACTION_LOG_CASES = (
+    SaveExtractionLogCase(
+        name="save_for_a_processing_job_claimed_with_token_a",
+        stored_job=build_claimed_regular_job(TOKEN_A),
+        now=RESULT_NOW,
+        expected_error=None,
+        expected_log=saved_log_object(),
+    ),
+    SaveExtractionLogCase(
+        name="save_for_a_completed_job_claimed_with_token_a",
+        stored_job=build_claimed_regular_job(TOKEN_A, status="completed", result=worker_result()),
+        now=RESULT_NOW,
+        expected_error=None,
+        expected_log=saved_log_object(),
+    ),
+    SaveExtractionLogCase(
+        name="save_for_a_job_failed_by_timeout_after_its_deadline",
+        stored_job=settled_job(build_claimed_regular_job(TOKEN_A), PAST_DEADLINE, REGULAR_TIMEOUT_ERROR),
+        now=PAST_DEADLINE,
+        expected_error=None,
+        expected_log=saved_log_object(),
+    ),
+    SaveExtractionLogCase(
+        name="save_for_a_job_claimed_with_token_b",
+        stored_job=build_claimed_regular_job(TOKEN_B),
+        now=RESULT_NOW,
+        expected_error=error_result("claim_mismatch", CLAIM_MISMATCH_MESSAGE),
+        expected_log=None,
+    ),
+    SaveExtractionLogCase(
+        name="save_for_a_job_nobody_claimed",
+        stored_job=build_submitted_regular_job(),
+        now=RESULT_NOW,
+        expected_error=error_result("claim_mismatch", CLAIM_MISMATCH_MESSAGE),
+        expected_log=None,
+    ),
+    SaveExtractionLogCase(
+        name="save_for_a_missing_job",
+        stored_job=None,
+        now=RESULT_NOW,
+        expected_error=error_result("not_found", NOT_FOUND_MESSAGE),
+        expected_log=None,
+    ),
+)
+
+# 補充的保存情況：不看任務狀態（失敗並帶 worker 結果）、不看 parser（AI 任務、沒有 parser 欄位的舊任務）、
+# 不看期限欄位的格式；認領代號只比對完全相同的值：認領了卻沒有記代號、代號是 null、保存的代號只有大小寫不同，都是 claim_mismatch
+EXTRA_SAVE_EXTRACTION_LOG_CASES = (
+    SaveExtractionLogCase(
+        name="save_for_a_failed_job_with_a_worker_result",
+        stored_job=build_claimed_regular_job(TOKEN_A, status="failed", result=failed_parse_result()),
+        now=RESULT_NOW,
+        expected_error=None,
+        expected_log=saved_log_object(),
+    ),
+    SaveExtractionLogCase(
+        name="save_for_an_ai_job_claimed_with_token_a",
+        stored_job=build_claimed_regular_job(TOKEN_A, parser="ai"),
+        now=RESULT_NOW,
+        expected_error=None,
+        expected_log=saved_log_object(),
+    ),
+    SaveExtractionLogCase(
+        name="save_for_a_job_without_a_parser_claimed_with_token_a",
+        stored_job=without_field(build_claimed_regular_job(TOKEN_A), "parser"),
+        now=RESULT_NOW,
+        expected_error=None,
+        expected_log=saved_log_object(),
+    ),
+    SaveExtractionLogCase(
+        name="save_for_a_job_with_a_deadline_that_is_not_an_integer",
+        stored_job=build_claimed_regular_job(TOKEN_A, expires_at="soon"),
+        now=PAST_DEADLINE,
+        expected_error=None,
+        expected_log=saved_log_object(),
+    ),
+    SaveExtractionLogCase(
+        name="save_for_a_job_claimed_without_a_token",
+        stored_job=build_submitted_regular_job(worker_claimed_at=STORED_CLAIM_AT),
+        now=RESULT_NOW,
+        expected_error=error_result("claim_mismatch", CLAIM_MISMATCH_MESSAGE),
+        expected_log=None,
+    ),
+    SaveExtractionLogCase(
+        name="save_for_a_job_with_a_null_claim_token",
+        stored_job=build_claimed_regular_job(None),
+        now=RESULT_NOW,
+        expected_error=error_result("claim_mismatch", CLAIM_MISMATCH_MESSAGE),
+        expected_log=None,
+    ),
+    SaveExtractionLogCase(
+        name="save_for_a_job_whose_stored_token_differs_in_letter_case",
+        stored_job=build_claimed_regular_job(TOKEN_A.upper()),
+        now=RESULT_NOW,
+        expected_error=error_result("claim_mismatch", CLAIM_MISMATCH_MESSAGE),
+        expected_log=None,
+    ),
+)
+
+
+class SaveExtractionLogTest(WriteOperationTestCase):
+    """save_extraction_log：替認領任務的擷取 worker 保存擷取 log（spec 的 Requirement：The job service stores the extraction log）"""
+
+    def assert_save_outcome(self, case: SaveExtractionLogCase):
+        """檢查一種保存情況：回預期的成功或錯誤結果；任務文件的內容與 ETag 都沒變；
+        log 物件成功時剛好被寫入一次、內容等於預期，失敗時沒有任何寫入；不印 job_result_ignored 與 job_result_failed；
+        沒有呼叫 Lambda
+
+        Args:
+            case: 範例表的一列
+        """
+        backend, etag = self.arrange(case.stored_job, case.now, job_id=REGULAR_JOB_ID)
+
+        result, output = self.call_job_service_with_output(save_extraction_log_event())
+
+        if case.expected_error is None:
+            self.assertEqual(json.dumps(result, sort_keys=True), '{"ok": true}')
+        else:
+            self.assert_error_result(result, case.expected_error)
+        job_object_key = job_key(REGULAR_JOB_ID)
+        if case.stored_job is None:
+            self.assertNotIn(job_object_key, backend.s3.objects)
+        else:
+            self.assertEqual(backend.s3.read_json(job_object_key), case.stored_job, "任務文件應該維持原樣")
+            self.assertEqual(backend.s3.objects[job_object_key].etag, etag, "任務文件的 ETag 應該維持原樣")
+        log_object_key = log_key(REGULAR_JOB_ID)
+        if case.expected_log is None:
+            self.assertNotIn(log_object_key, backend.s3.objects)
+            self.assertEqual(backend.s3.written_keys(), [])
+        else:
+            self.assertEqual(backend.s3.read_json(log_object_key), case.expected_log)
+            self.assertEqual(backend.s3.written_keys(), [log_object_key])
+        self.assertEqual(ignored_entries(output), [])
+        self.assertEqual(failed_entries(output), [])
+        self.assert_no_lambda_calls(backend)
+
+    # spectra-scenario: backend-job-service / Save the log of the worker that claimed the job
+    # spectra-scenario: backend-job-service / Save the log of the worker that claimed the job / Log saving outcomes
+    def test_save_the_log_of_the_worker_that_claimed_the_job(self):
+        """範例表每一列各用一個全新的後端：認領代號相符時回 {"ok": true} 並寫入 log 物件，不看任務狀態與期限，任務文件不變；
+        代號不符（含沒有人認領）回 claim_mismatch、任務不存在回 not_found，都不寫入 log；每一列都不印 job_result_ignored 與 job_result_failed
+        """
+        for case in SAVE_EXTRACTION_LOG_CASES:
+            with self.subTest(case_name=case.name):
+                self.assert_save_outcome(case)
+
+    def test_save_the_other_logs(self):
+        """補充的保存情況：不看任務狀態（失敗並帶 worker 結果）、parser、期限欄位的格式；
+        認領了卻沒有記代號、代號是 null、保存的代號只有大小寫不同，都是 claim_mismatch
+        """
+        for case in EXTRA_SAVE_EXTRACTION_LOG_CASES:
+            with self.subTest(case_name=case.name):
+                self.assert_save_outcome(case)
+
+    # spectra-scenario: backend-job-service / Replace an earlier log
+    def test_replace_an_earlier_log(self):
+        """已完成、用代號 A 認領的任務，已有 1 筆的 log 物件：用代號 A 保存 2 筆 log，回 {"ok": true}，
+        log 物件剛好是新的 2 筆（舊的整份被取代），任務文件不變
+        """
+        stored_job = build_claimed_regular_job(TOKEN_A, status="completed", result=worker_result())
+        backend, etag = self.arrange(stored_job, RESULT_NOW, job_id=REGULAR_JOB_ID)
+        earlier_entries = [{"timestamp": 1900000010.0, "message": "先前保存的紀錄"}]
+        backend.s3.seed_json(log_key(REGULAR_JOB_ID), saved_log_object(earlier_entries))
+        new_entries = [
+            {"timestamp": 1900000020.5, "message": "開始擷取"},
+            {"timestamp": 1900000021.0, "message": "擷取完成"},
+        ]
+
+        result = self.call_job_service(save_extraction_log_event(logs=new_entries))
+
+        self.assertEqual(result, {"ok": True})
+        saved_log = backend.s3.read_json(log_key(REGULAR_JOB_ID))
+        self.assertEqual(saved_log, saved_log_object(new_entries))
+        self.assertEqual(len(saved_log["logs"]), 2)
+        self.assertEqual(backend.s3.written_keys(), [log_key(REGULAR_JOB_ID)])
+        self.assertEqual(backend.s3.read_json(job_key(REGULAR_JOB_ID)), stored_job)
+        self.assertEqual(backend.s3.objects[job_key(REGULAR_JOB_ID)].etag, etag)
+        self.assert_no_lambda_calls(backend)
+
+    def test_keep_the_log_when_another_token_tries_to_replace_it(self):
+        """已有 log 物件，別的認領代號想保存：回 claim_mismatch，log 物件的內容與 ETag 都沒變，沒有任何寫入
+        （擋住 Lambda 重送的事件，或別的 worker 把 log 蓋掉）
+        """
+        backend, _ = self.arrange(build_claimed_regular_job(TOKEN_A), RESULT_NOW, job_id=REGULAR_JOB_ID)
+        log_etag = backend.s3.seed_json(log_key(REGULAR_JOB_ID), saved_log_object())
+
+        result = self.call_job_service(
+            save_extraction_log_event(claim_token=TOKEN_B, logs=[{"timestamp": 1.0, "message": "別的 worker 的紀錄"}])
+        )
+
+        self.assert_error_result(result, error_result("claim_mismatch", CLAIM_MISMATCH_MESSAGE))
+        self.assertEqual(backend.s3.read_json(log_key(REGULAR_JOB_ID)), saved_log_object())
+        self.assertEqual(backend.s3.objects[log_key(REGULAR_JOB_ID)].etag, log_etag)
+        self.assertEqual(backend.s3.written_keys(), [])
+        self.assert_no_lambda_calls(backend)
+
+    def test_store_the_log_entries_as_given(self):
+        """log 的元素原樣保存，不檢查內容：空陣列、各種 JSON 型別的元素、缺少 timestamp 與 message 的物件、含換行與反斜線的文字"""
+        rows = (
+            ("empty_list", []),
+            ("entries_of_every_json_type", ["文字", 5, 1.5, True, None, {"nested": [1, {"a": None}]}, [1, 2]]),
+            ("entries_without_timestamp_or_message", [{"unexpected": "欄位"}]),
+            ("text_with_a_line_break_and_a_backslash", ["第一行\n第二行與反斜線 \\"]),
+        )
+        for name, entries in rows:
+            with self.subTest(case_name=name):
+                backend, _ = self.arrange(build_claimed_regular_job(TOKEN_A), RESULT_NOW, job_id=REGULAR_JOB_ID)
+
+                result = self.call_job_service(save_extraction_log_event(logs=entries))
+
+                self.assertEqual(result, {"ok": True})
+                self.assertEqual(backend.s3.read_json(log_key(REGULAR_JOB_ID)), saved_log_object(entries))
+
+    def test_ignore_extra_fields_in_the_request(self):
+        """請求裡多出的欄位忽略：照樣保存，log 物件只有 job_id 與 logs 兩個欄位"""
+        backend, _ = self.arrange(build_claimed_regular_job(TOKEN_A), RESULT_NOW, job_id=REGULAR_JOB_ID)
+
+        result = self.call_job_service(save_extraction_log_event(note="多出來的欄位", result={"a": 1}, parser="ai"))
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(backend.s3.read_json(log_key(REGULAR_JOB_ID)), saved_log_object())
+
+    def test_do_not_catch_s3_errors(self):
+        """讀任務或寫 log 物件遇到 S3 的 AccessDenied：往外拋，讓這次呼叫以函式錯誤結束；任務文件不變，沒有 log 物件，
+        而且不印 job_result_ignored 與 job_result_failed（那兩種紀錄只屬於 complete 與 fail）
+        """
+        rows = (
+            ("read_the_job", "get_object", job_key(REGULAR_JOB_ID)),
+            ("write_the_log", "put_object", log_key(REGULAR_JOB_ID)),
+        )
+        for name, failing_operation, failing_key in rows:
+            with self.subTest(case_name=name):
+                stored_job = build_claimed_regular_job(TOKEN_A)
+                backend, etag = self.arrange(stored_job, RESULT_NOW, job_id=REGULAR_JOB_ID)
+                backend.s3.fail(failing_operation, failing_key, "AccessDenied", 403)
+                output = io.StringIO()
+
+                with contextlib.redirect_stdout(output), self.assertRaises(ClientError) as raised:
+                    job_service_app.lambda_handler(save_extraction_log_event(), self.context)
+
+                self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
+                self.assertEqual(backend.s3.read_json(job_key(REGULAR_JOB_ID)), stored_job)
+                self.assertEqual(backend.s3.objects[job_key(REGULAR_JOB_ID)].etag, etag)
+                self.assertNotIn(log_key(REGULAR_JOB_ID), backend.s3.objects)
+                self.assertEqual(ignored_entries(output.getvalue()), [])
+                self.assertEqual(failed_entries(output.getvalue()), [])
+                self.assert_no_lambda_calls(backend)
+
+
+# 範例表「Unrecognized requests」的全表 21 列，順序與 spec 相同。
+# 每列最後一個欄位是預期印出的 job_result_ignored 紀錄：只有 op 是 complete 或 fail 的四列各印一行，
+# reason 是 bad_request，job_id 是字串才帶；其他 17 列（包括最後三列 save_extraction_log）都不印
 SPEC_UNRECOGNIZED_EVENTS = (
     ("empty_object", {}, []),
     ("string_instead_of_object", "get", []),
@@ -2426,7 +3169,7 @@ SPEC_UNRECOGNIZED_EVENTS = (
         [],
     ),
     ("create_with_an_empty_blog_url", create_event(blog_url=""), []),
-    ("create_with_the_regular_parser", create_event(parser="regular"), []),
+    ("create_with_an_uppercase_regular_parser", create_event(parser="Regular"), []),
     ("confirm_dispatch_with_an_empty_job_id", {"op": "confirm_dispatch", "job_id": ""}, []),
     (
         "claim_with_a_token_that_is_not_a_uuid",
@@ -2454,13 +3197,30 @@ SPEC_UNRECOGNIZED_EVENTS = (
         {"op": "fail", "job_id": "j1", "claim_token": TOKEN_A, "timed_out": False},
         [ignored_entry("fail", "bad_request", "j1")],
     ),
+    (
+        "save_extraction_log_without_logs",
+        {"op": "save_extraction_log", "job_id": "j1", "claim_token": TOKEN_A},
+        [],
+    ),
+    (
+        "save_extraction_log_with_logs_that_is_an_object",
+        {"op": "save_extraction_log", "job_id": "j1", "claim_token": TOKEN_A, "logs": {}},
+        [],
+    ),
+    (
+        "save_extraction_log_with_a_token_that_is_not_a_uuid",
+        {"op": "save_extraction_log", "job_id": "j1", "claim_token": "not-a-uuid", "logs": []},
+        [],
+    ),
 )
 
-# 補充的無法辨識的寫入請求，任務 ID、網址與 parser 都帶著剛好會讀到已保存任務的值，所以誤判成可辨識就會讀到它：
+# 補充的無法辨識的寫入請求，任務 ID、網址與 parser 都帶著剛好會讀到已保存任務的值，所以誤判成可辨識就會讀到它
+# （parser 是 regular 的各種寫法：大小寫不同、前後有空白、放進清單或物件，都不是剛好的 "regular"）：
 # create 的任務 ID 格式不對（結尾多一個換行、前後有空白、大小寫混用、缺少或多出連字號、長度不對、其他文字的 UUID 寫法、
 # 阿拉伯數字以外的數字字元、不是字串）、網址缺少或不是非空字串、parser 缺少或不是剛好的 "ai"，
 # 以及 confirm_dispatch 與 reject_dispatch 的任務 ID 缺少或不是非空字串，
-# claim 的任務 ID、認領代號（小寫 UUID）、request id（非空字串）與 parser 缺少或格式不對
+# claim 的任務 ID、認領代號（小寫 UUID）、request id（非空字串）與 parser 缺少或格式不對，
+# 以及 save_extraction_log 的任務 ID、認領代號（小寫 UUID）與 logs（JSON 陣列）缺少或格式不對
 EXTRA_UNRECOGNIZED_EVENTS = (
     ("create_with_a_trailing_newline_in_the_job_id", create_event(job_id=AI_JOB_ID + "\n")),
     ("create_with_a_leading_space_in_the_job_id", create_event(job_id=" " + AI_JOB_ID)),
@@ -2489,6 +3249,10 @@ EXTRA_UNRECOGNIZED_EVENTS = (
     ("create_with_an_empty_parser", create_event(parser="")),
     ("create_with_an_uppercase_parser", create_event(parser="AI")),
     ("create_with_a_parser_with_a_space", create_event(parser="ai ")),
+    ("create_with_a_regular_parser_with_a_space", create_event(parser="regular ")),
+    ("create_with_an_all_uppercase_regular_parser", create_event(parser="REGULAR")),
+    ("create_with_a_regular_parser_in_a_list", create_event(parser=["regular"])),
+    ("create_with_a_regular_parser_in_an_object", create_event(parser={"name": "regular"})),
     ("create_with_a_boolean_parser", create_event(parser=True)),
     ("create_with_a_numeric_parser", create_event(parser=1)),
     ("create_with_a_list_parser", create_event(parser=["ai"])),
@@ -2520,9 +3284,44 @@ EXTRA_UNRECOGNIZED_EVENTS = (
     ("claim_without_a_parser", {"op": "claim", "job_id": AI_JOB_ID, "claim_token": TOKEN_A, "request_id": REQUEST_ID}),
     ("claim_with_a_null_parser", claim_event(parser=None)),
     ("claim_with_an_uppercase_parser", claim_event(parser="AI")),
-    ("claim_with_the_regular_parser", claim_event(parser="regular")),
+    ("claim_with_an_uppercase_regular_parser", claim_event(parser="Regular")),
+    ("claim_with_a_regular_parser_with_a_space", claim_event(parser="regular ")),
+    ("claim_with_an_all_uppercase_regular_parser", claim_event(parser="REGULAR")),
+    ("claim_with_a_regular_parser_in_a_list", claim_event(parser=["regular"])),
     ("claim_with_a_boolean_parser", claim_event(parser=True)),
     ("claim_with_a_list_parser", claim_event(parser=["ai"])),
+    ("save_extraction_log_without_a_job_id", {"op": "save_extraction_log", "claim_token": TOKEN_A, "logs": []}),
+    ("save_extraction_log_with_an_empty_job_id", save_extraction_log_event(job_id="")),
+    ("save_extraction_log_with_a_null_job_id", save_extraction_log_event(job_id=None)),
+    ("save_extraction_log_with_a_numeric_job_id", save_extraction_log_event(job_id=42)),
+    ("save_extraction_log_with_a_list_job_id", save_extraction_log_event(job_id=[REGULAR_JOB_ID])),
+    (
+        "save_extraction_log_without_a_token",
+        {"op": "save_extraction_log", "job_id": REGULAR_JOB_ID, "logs": saved_log_entries()},
+    ),
+    ("save_extraction_log_with_a_null_token", save_extraction_log_event(claim_token=None)),
+    ("save_extraction_log_with_an_empty_token", save_extraction_log_event(claim_token="")),
+    ("save_extraction_log_with_an_uppercase_token", save_extraction_log_event(claim_token=TOKEN_A.upper())),
+    (
+        "save_extraction_log_with_a_trailing_newline_in_the_token",
+        save_extraction_log_event(claim_token=TOKEN_A + "\n"),
+    ),
+    (
+        "save_extraction_log_with_a_token_without_hyphens",
+        save_extraction_log_event(claim_token=TOKEN_A.replace("-", "")),
+    ),
+    ("save_extraction_log_with_a_numeric_token", save_extraction_log_event(claim_token=42)),
+    ("save_extraction_log_with_a_boolean_token", save_extraction_log_event(claim_token=True)),
+    ("save_extraction_log_with_a_list_token", save_extraction_log_event(claim_token=[TOKEN_A])),
+    (
+        "save_extraction_log_without_logs_in_a_full_request",
+        without_field(save_extraction_log_event(), "logs"),
+    ),
+    ("save_extraction_log_with_null_logs", save_extraction_log_event(logs=None)),
+    ("save_extraction_log_with_logs_as_text", save_extraction_log_event(logs="[]")),
+    ("save_extraction_log_with_numeric_logs", save_extraction_log_event(logs=1)),
+    ("save_extraction_log_with_boolean_logs", save_extraction_log_event(logs=True)),
+    ("save_extraction_log_with_logs_as_an_object", save_extraction_log_event(logs={"0": {"message": "開始擷取"}})),
 )
 
 # 補充的無法辨識的 complete 與 fail 請求（每列最後一個欄位是預期印出的紀錄，都是 reason 為 bad_request 的一行）：
@@ -2652,15 +3451,15 @@ class UnrecognizedWriteRequestsTest(WriteOperationTestCase):
     # spectra-scenario: backend-job-service / Reject an unrecognized request
     # spectra-scenario: backend-job-service / Reject an unrecognized request / Unrecognized requests
     def test_reject_the_unrecognized_requests_in_the_spec(self):
-        """spec 範例表的全部 18 種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫；
-        op 是 complete 或 fail 的 4 列各印一行 reason 為 bad_request 的 job_result_ignored，其他 14 列不印
+        """spec 範例表的全部 21 種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫；
+        op 是 complete 或 fail 的 4 列各印一行 reason 為 bad_request 的 job_result_ignored，其他 17 列不印
         """
         for case_name, event, logged in SPEC_UNRECOGNIZED_EVENTS:
             with self.subTest(case_name=case_name):
                 self.assert_bad_request(event, logged)
 
     def test_reject_other_malformed_write_requests(self):
-        """補充的格式錯誤寫入請求（任務 ID、網址、parser 的型別與內容不對）一律回 bad_request，不拋出例外，也不印紀錄"""
+        """補充的格式錯誤寫入請求（任務 ID、網址、parser、認領代號、logs 的型別與內容不對）一律回 bad_request，不拋出例外，也不印紀錄"""
         for case_name, event in EXTRA_UNRECOGNIZED_EVENTS:
             with self.subTest(case_name=case_name):
                 self.assert_bad_request(event)
@@ -2700,6 +3499,13 @@ class UnexpectedErrorTest(WriteOperationTestCase):
             ("fail_read", fail_timeout_event(), "get_object", None, RESULT_NOW),
             ("fail_write", fail_result_event(failed_parse_result()), "put_object", CLAIMED_BY_A, RESULT_NOW),
             ("fail_expiry_write", fail_timeout_event(), "put_object", CLAIMED_BY_A, PAST_DEADLINE),
+            (
+                "save_extraction_log_read",
+                save_extraction_log_event(job_id=AI_JOB_ID),
+                "get_object",
+                CLAIMED_BY_A,
+                RESULT_NOW,
+            ),
         )
         for name, event, failing_operation, stored_job, now in rows:
             with self.subTest(case_name=name):

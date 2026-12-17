@@ -90,10 +90,12 @@ MISSING_JOB_ID_MESSAGE = "缺少 job_id 參數"
 JOB_ROUTE_KEY = "GET /api/jobs/{job_id}"
 # 沒有路徑參數的測試所用的請求路徑：識別碼缺少，所以路徑裡也沒有識別碼
 JOB_PATH_WITHOUT_ID = "/api/jobs/"
-# 照片函式的路由鍵：任務服務不認得它，會回 404
-PHOTOS_ROUTE_KEY = "POST /api/photos"
-# 照片函式的請求路徑
+# 照片函式的請求路徑：打包服務不認得它，會回 404（任務服務從 change 02-accept-regular-jobs-in-job-service 起認得它，見 test_regular_job_submission.py）
 PHOTOS_PATH = "/api/photos"
+# 打包服務的路由鍵：任務服務不認得它，會回 404
+PACKAGES_ROUTE_KEY = "POST /api/packages"
+# 打包服務的請求路徑
+PACKAGES_PATH = "/api/packages"
 # 任務進度路由每個回應都要帶的快取標頭名稱
 CACHE_CONTROL = "Cache-Control"
 # 任務進度路由的快取標頭值：不快取，每次都要重新查詢
@@ -460,22 +462,22 @@ class UnknownRouteTests(unittest.TestCase):
 
     # spectra-scenario: backend-job-service / Answer an unknown route with 404
     def test_unknown_route_key_gets_404_and_a_log_entry(self):
-        """照片函式的路由（POST /api/photos）送進任務服務：回 404 與請求路徑，沒有讀 S3，並留下 http_route_unknown 紀錄
+        """打包服務的路由（POST /api/packages）送進任務服務：回 404 與請求路徑，沒有讀 S3，並留下 http_route_unknown 紀錄
 
-        也確認路徑帶 stage 前綴（/default/api/photos）時，訊息裡的路徑已去掉前綴。
+        也確認路徑帶 stage 前綴（/default/api/packages）時，訊息裡的路徑已去掉前綴。
         """
         staged_event = api_request(
-            {}, path=f"/default{PHOTOS_PATH}", method="POST", stage="default", route_key=PHOTOS_ROUTE_KEY
+            {}, path=f"/default{PACKAGES_PATH}", method="POST", stage="default", route_key=PACKAGES_ROUTE_KEY
         )
         cases = (
-            ("without_stage_prefix", api_request({}, path=PHOTOS_PATH, method="POST")),
+            ("without_stage_prefix", api_request({}, path=PACKAGES_PATH, method="POST")),
             ("with_stage_prefix", staged_event),
         )
         for name, event in cases:
             with self.subTest(case_name=name):
                 response, output = call_job_service(self.backend, event)
 
-                self.assert_unknown_route_response(response, output, route_key=PHOTOS_ROUTE_KEY, path=PHOTOS_PATH)
+                self.assert_unknown_route_response(response, output, route_key=PACKAGES_ROUTE_KEY, path=PACKAGES_PATH)
 
     def test_route_key_that_is_not_a_string_is_an_unknown_route(self):
         """routeKey 缺少、是 null，或不是字串（數字、清單、物件）：當成未知路由回 404，留下紀錄，不拋例外
@@ -546,13 +548,13 @@ class InternalRequestTests(unittest.TestCase):
     def test_http_event_with_internal_fields_is_not_an_internal_request(self):
         """HTTP 請求即使事件裡剛好也有 op 與 job_id 欄位，仍當成 HTTP 請求處理（回 404），不當成內部請求"""
         self.backend.s3.seed_json(job_key(JOB_ID), build_regular_job(status="completed", result=completed_result()))
-        event = api_request({}, path=PHOTOS_PATH, method="POST")
+        event = api_request({}, path=PACKAGES_PATH, method="POST")
         event.update({"op": "get", "job_id": JOB_ID})
 
         response, output = call_job_service(self.backend, event)
 
         self.assertEqual(response["statusCode"], 404)
-        self.assertEqual(response_body(response), {"error": f"未知的路徑: {PHOTOS_PATH}"})
+        self.assertEqual(response_body(response), {"error": f"未知的路徑: {PACKAGES_PATH}"})
         self.assertEqual(self.backend.s3.calls, [], "當成 HTTP 請求處理時，不該讀任何 S3 物件")
         self.assertEqual(len(event_json_lines(output, UNKNOWN_ROUTE_EVENT)), 1)
 

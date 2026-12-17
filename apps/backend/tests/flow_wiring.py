@@ -75,6 +75,15 @@ JOB_SERVICE_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:job-s
 # 也會換成測試用的名稱，否則客戶端會找不到登記在 Lambda 替身上的任務服務，測試結果也會隨開發者的環境而不同。
 os.environ["JOB_SERVICE_FUNCTION_NAME"] = JOB_SERVICE_FUNCTION_NAME
 
+# 正式模板為任務服務函式設定的 EXTRACTION_FUNCTION_NAME：任務服務以這個名稱非同步呼叫照片函式（原函式），派送擷取 worker。
+# 值是照片函式替身的名稱：和 flow_fakes.lambda_context 預設的 function_name 相同（photos），不是 ARN，
+# 也和原函式派送自己時用的 ARN（flow_fakes.INVOKED_FUNCTION_ARN）不同，測試才分得出事件是以名稱還是以 ARN 送到的。
+# 任務服務每次提交才讀這個環境變數，但仍和其他環境變數一起放在匯入後端之前設定；
+# 同樣用直接指定而不是 setdefault，即使開發者的環境已設定這個變數（例如設成別的值或空字串），
+# 也會換成照片函式替身的名稱，否則派送的事件會送到找不到的函式，測試結果也會隨開發者的環境而不同。
+EXTRACTION_FUNCTION_NAME = "photos"
+os.environ["EXTRACTION_FUNCTION_NAME"] = EXTRACTION_FUNCTION_NAME
+
 # 後端在匯入時就會建立 S3 client（storage.s3 唯一一個）；匯入期間先換成假物件，避免去讀本機的 AWS 設定。
 # 打包服務的入口 packager_app、任務服務的入口 job_service_app 與原函式的入口 app 一樣要在這一段匯入：
 # 它們匯入的模組會觸發同一批註冊與 S3 client 的建立，
@@ -200,24 +209,29 @@ class Backend:
         return job_service_app.lambda_handler(event, context or job_service_context())
 
     def pending_invocations(self) -> list[LambdaInvocation]:
-        """列出已派送但還沒執行的非同步呼叫"""
-        return self.lambda_client.invocations[self._executed_invocations :]
+        """列出已派送但還沒執行的非同步呼叫；被安排成失敗的呼叫沒有排進佇列，不算在內"""
+        not_executed = self.lambda_client.invocations[self._executed_invocations :]
+        return [invocation for invocation in not_executed if invocation.error is None]
 
     def run_dispatched_workers(self) -> list[LambdaInvocation]:
         """依派送順序執行所有還沒執行的非同步呼叫，回傳這次執行的呼叫
 
-        每個呼叫依它的函式 ARN 交給對應的入口：原函式的 ARN 交給原函式的入口，
+        每個呼叫依它的函式名稱或 ARN 交給對應的入口：原函式的 ARN（照片函式自己派送的 worker），
+        或照片函式的名稱 EXTRACTION_FUNCTION_NAME（任務服務派送的擷取 worker），都交給原函式的入口；
         打包服務的 ARN 交給打包服務的入口，與正式環境「事件送到被呼叫的那支函式」相同。
-        任務服務沒有非同步呼叫（它只收同步呼叫，沒有背景 worker），所以這裡不處理它的 ARN。
+        任務服務沒有非同步呼叫（它只收同步呼叫，沒有背景 worker），所以這裡不處理它的名稱。
+        被安排成失敗的呼叫（error 有值）沒有排進佇列，跳過它，不執行，也不放進回傳的清單。
 
         Raises:
-            AssertionError: 呼叫的函式 ARN 不是原函式也不是打包服務，測試不知道該交給哪個入口
+            AssertionError: 呼叫的函式名稱或 ARN 不是原函式也不是打包服務，測試不知道該交給哪個入口
         """
         executed = []
         while self._executed_invocations < len(self.lambda_client.invocations):
             invocation = self.lambda_client.invocations[self._executed_invocations]
             self._executed_invocations += 1
-            if invocation.function_name == INVOKED_FUNCTION_ARN:
+            if invocation.error is not None:
+                continue
+            if invocation.function_name in (INVOKED_FUNCTION_ARN, EXTRACTION_FUNCTION_NAME):
                 app.lambda_handler(invocation.payload, lambda_context())
             elif invocation.function_name == PACKAGER_FUNCTION_ARN:
                 packager_app.lambda_handler(invocation.payload, packager_context())
@@ -269,6 +283,8 @@ def install_backend_fakes(test_case) -> Backend:
     - Lambda 替身登記打包服務的處理函式：原函式以 PACKAGER_FUNCTION_NAME 同步呼叫時，會執行打包服務的入口
     - Lambda 替身也登記任務服務的處理函式：以 JOB_SERVICE_FUNCTION_NAME 同步呼叫時，會執行任務服務的入口，
       而且執行期間用任務服務自己的 log 清單，不清掉呼叫端的紀錄（見 _invoke_job_service）
+    - 任務服務以 EXTRACTION_FUNCTION_NAME 非同步呼叫照片函式時，Lambda 替身只記錄（invocations），
+      不執行任何東西；run_dispatched_workers 再把它交給原函式的入口
     - 擷取模組（extraction.naver）的 Playwright 擷取函式換成擷取替身
     - httpx.AsyncClient 換成走替身傳輸層的用戶端
     - 系統暫存目錄（tempfile.tempdir）換成這個測試自己的暫存目錄：擷取 worker 每次執行都會清理並量測它，

@@ -10,12 +10,16 @@
 - 新的一組給任務服務的寫入操作用：create_submission、confirm_dispatch、reject_dispatch、claim、
   complete_claimed、fail_claimed，一律先讀任務（含 ETag）、判斷，再以 ETag 條件寫入；
   被別人搶先就重讀重判，最多 3 次
+
+擷取 log 也有兩組：舊的 save_extraction_log 直接寫入，給照片函式用；
+新的 save_extraction_log_claimed 先確認認領代號，給任務服務的 save_extraction_log 操作用，不寫任務文件。
 """
 
 import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from data_models import JobStatus, JobSubmissionNext
 from jobs import repository
@@ -53,6 +57,10 @@ _REGULAR_EXPIRY_ERROR = "照片擷取逾時，請重新提交文章。"
 
 # 派送背景 worker 被確定拒絕、任務被標成失敗時，寫進任務結果的錯誤訊息
 _DISPATCH_REJECTED_ERROR = "服務暫時無法開始處理這篇文章，請稍後再重新提交。"
+
+# 保存的任務文件沒有 parser 欄位時，比對時當成的解析器種類：
+# 舊的一般任務（由照片函式的 create 建立）沒有 parser 欄位，它們就是一般任務
+_REGULAR_PARSER = "regular"
 
 
 def _ai_job_deadline(job: dict) -> int:
@@ -417,6 +425,21 @@ def _is_accepted(job: dict) -> bool:
     return job.get("dispatch_confirmed_at") is not None or job.get("worker_claimed_at") is not None
 
 
+def _stored_parser(job: dict) -> Any:
+    """讀出保存的任務的解析器種類，供重送比對與認領比對共用：沒有 parser 欄位的舊一般任務當成 "regular"
+
+    只有欄位完全不存在才套用預設；欄位存在但值是 null 或別的值，原樣回傳，所以會和請求的 parser 不符。
+    AI 任務一定有 parser 欄位，不受影響。
+
+    Args:
+        job (dict): 保存的任務文件
+
+    Returns:
+        Any: 保存的 parser 值；沒有 parser 欄位時是 "regular"
+    """
+    return job.get("parser", _REGULAR_PARSER)
+
+
 def _retry_on_conflict[T](attempt: Callable[[], T]) -> T:
     """執行「讀任務、判斷、條件寫入」的一次嘗試；條件寫入被別人搶先就重來，最多 _WRITE_ATTEMPTS 次
 
@@ -506,8 +529,9 @@ def _replay_submission(
 ) -> SubmissionResult:
     """任務已存在時的重送規則：依固定的順序判斷，決定呼叫端下一步該做什麼
 
-    順序：parser 不同回報不符；網址不同回報不符；已受理回 accepted；failed 回 failed；completed 回 accepted；
-    processing 還沒到期限回 dispatch；processing 已到（含）期限，就以 ETag 條件寫入逾時失敗並回 failed。
+    順序：parser 不同回報不符（保存的任務沒有 parser 欄位時，當成 "regular"）；網址不同回報不符；已受理回 accepted；
+    failed 回 failed；completed 回 accepted；processing 還沒到期限回 dispatch；
+    processing 已到（含）期限，就以 ETag 條件寫入逾時失敗並回 failed。
 
     Args:
         job_id (str): 任務 ID
@@ -525,7 +549,7 @@ def _replay_submission(
         MalformedJobError: 保存的狀態不認得，或處理中任務的 expires_at 不是整數
         repository.ConditionalWriteConflict: 逾時收斂的條件寫入被別人搶先（由呼叫端重試）
     """
-    if job.get("parser") != parser:
+    if _stored_parser(job) != parser:
         raise JobRequestMismatchError("parser")
     if job.get("blog_url") != blog_url:
         raise JobRequestMismatchError("blog_url")
@@ -552,8 +576,9 @@ def create_submission(job_id: str, blog_url: str, parser: str) -> SubmissionResu
     和舊的 create 不同：舊的 create 由服務自己產生 job_id、無條件覆蓋，給照片函式用；
     這個函式的 job_id 由呼叫端指定（同一個 job_id 重送是安全的），只在任務不存在時才寫入，
     期限是 SUBMISSION_LIFETIME_SECONDS 秒。兩組並存只是過渡，一般任務改用新的一組之後會移除舊的。
-    欄位格式（job_id 是小寫 UUID、blog_url 是非空字串、parser 是支援的值）由呼叫端先檢查；
+    欄位格式（job_id 是小寫 UUID、blog_url 是非空字串、parser 是 "ai" 或 "regular"）由呼叫端先檢查；
     這裡不檢查網址是不是 Naver 文章網址，原樣保存，比較時逐字比對。
+    兩種任務的期限都是 SUBMISSION_LIFETIME_SECONDS 秒；重送時，沒有 parser 欄位的舊一般任務當成 "regular"。
 
     每次嘗試先讀任務：不存在就以「只在不存在時寫入」建立，存在就走重送規則（見 _replay_submission）。
     建立或逾時收斂的寫入被別人搶先，就重讀重判，最多 _WRITE_ATTEMPTS 次。
@@ -567,7 +592,7 @@ def create_submission(job_id: str, blog_url: str, parser: str) -> SubmissionResu
         SubmissionResult: created 表示這次有沒有新建；next 是呼叫端下一步；job 是操作之後保存的任務文件
 
     Raises:
-        JobRequestMismatchError: 任務已存在，但保存的 parser 或網址和這次請求不同
+        JobRequestMismatchError: 任務已存在，但保存的 parser（沒有 parser 欄位時當成 "regular"）或網址和這次請求不同
         MalformedJobError: 保存的任務狀態不認得，或處理中任務的 expires_at 不是整數
         JobConflictError: 寫入連續被搶先
     """
@@ -735,9 +760,10 @@ def _claimed_job(job: dict, now: int, claim_token: str, request_id: str) -> dict
 def claim(job_id: str, claim_token: str, request_id: str, parser: str) -> dict:
     """讓一個 worker 認領任務：同一個任務只能認領一次，同一個認領代號重送會得到相同的結果
 
-    欄位格式（claim_token 是小寫 UUID、request_id 是非空字串、parser 是支援的值）由呼叫端先檢查。
+    欄位格式（claim_token 是小寫 UUID、request_id 是非空字串、parser 是 "ai" 或 "regular"）由呼叫端先檢查。
     判斷順序固定，期限排在已認領之前：
-    任務不存在；parser 和請求不同；狀態不是處理中；expires_at 不是整數；
+    任務不存在；parser 和請求不同（保存的任務沒有 parser 欄位時，當成 "regular"，所以舊的一般任務可以用 "regular" 認領）；
+    狀態不是處理中；expires_at 不是整數；
     已到（含）期限，就以 ETag 條件寫入逾時失敗，寫入成功之後才回報已逾期；
     已經認領過，同一個認領代號回傳已保存的任務（不寫入），不同的代號或沒有記認領代號的舊任務回報已被認領；
     其餘的任務以 ETag 條件寫入認領。寫入被別人搶先就重讀重判，最多 _WRITE_ATTEMPTS 次，
@@ -754,7 +780,7 @@ def claim(job_id: str, claim_token: str, request_id: str, parser: str) -> dict:
 
     Raises:
         JobNotFoundError: 任務不存在
-        JobRequestMismatchError: 保存的 parser 和請求不同（field 是 "parser"）
+        JobRequestMismatchError: 保存的 parser（沒有 parser 欄位時當成 "regular"）和請求不同（field 是 "parser"）
         JobNotProcessingError: 任務已經不是處理中，帶已保存的狀態
         MalformedJobError: 處理中任務的 expires_at 不是整數
         JobExpiredError: 任務已到期限，已收斂成逾時失敗（寫入成功之後才拋出）
@@ -764,7 +790,7 @@ def claim(job_id: str, claim_token: str, request_id: str, parser: str) -> dict:
 
     def decide(job: dict, now: int) -> tuple[dict | None, JobExpiredError | None]:
         """依讀到的任務決定要寫入什麼；逾期時回傳逾時失敗的文件，並附上寫入成功之後要拋出的例外"""
-        if job.get("parser") != parser:
+        if _stored_parser(job) != parser:
             raise JobRequestMismatchError("parser")
         status = job.get("status")
         if status != JobStatus.PROCESSING:
@@ -889,6 +915,32 @@ def fail_claimed(job_id: str, claim_token: str, *, result: dict | None = None, t
     if (result is not None) == timed_out:
         raise ValueError("fail_claimed 必須剛好給 result 或 timed_out 其中一個")
     return _store_claimed_result(job_id, claim_token, JobStatus.FAILED, result=result, timed_out=timed_out)
+
+
+def save_extraction_log_claimed(job_id: str, claim_token: str, logs: list) -> None:
+    """替認領任務的 worker 保存擷取 log：任務存在、而且是這個認領代號認領的，才寫入，已有的 log 整份換掉
+
+    和舊的 save_extraction_log 不同：舊的直接寫入，給照片函式用；這個函式先確認認領代號，
+    擋住 Lambda 重送的事件或別的 worker 把 log 蓋掉。
+    只看任務是否存在與認領代號，不看任務的狀態與期限（worker 可能在送出結果、甚至逾時處理之後才保存 log），
+    也不修改任務文件。log 只由認領的 worker 寫，所以不必條件寫入。
+    log 的每個元素原樣保存，不檢查內容。欄位格式（claim_token 是小寫 UUID、logs 是 JSON 陣列）由呼叫端先檢查。
+
+    Args:
+        job_id (str): 任務 ID
+        claim_token (str): 認領任務時的認領代號
+        logs (list): debug log 列表，原樣保存
+
+    Raises:
+        JobNotFoundError: 任務不存在
+        ClaimMismatchError: 任務不是由這個認領代號認領（沒有人認領、舊的認領沒有記認領代號，都算不符）
+    """
+    job = repository.read_job(job_id)
+    if job is None:
+        raise JobNotFoundError(f"任務不存在: {job_id}")
+    if job.get("worker_claim_token") != claim_token:
+        raise ClaimMismatchError(f"任務 {job_id} 不是由這個認領代號認領")
+    repository.write_extraction_log(job_id, logs)
 
 
 def save_extraction_log(job_id: str, logs: list[dict]):
