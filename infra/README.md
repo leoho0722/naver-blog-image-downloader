@@ -709,7 +709,7 @@ aws cloudformation delete-change-set --change-set-name <變更集 ARN>
 
 ### Go 改經任務服務的部署順序（兩個 PR）
 
-Go 原本自己以條件寫入讀寫 S3 的 `jobs/`，提交入口與背景 worker 各自判斷受理與期限。change `02-switch-go-to-job-service` 讓 Go 改經任務服務的六個寫入操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail`；操作由 change `01-add-job-service-write-operations` 新增，後端 `backend-v2.3.2` 起已正式上線）存取任務，任務規則只剩 Python 任務服務一份，`jobs/` 的寫入者只剩照片函式與任務服務。這件事分成兩個 PR（都是 Go 的 patch 版號），**必須依序合併與部署**，不能併成一個，也不能調換順序。目前的狀態：第一個 PR（Go 1.0.7）已於 2026-12-16 正式部署並確認；第二個 PR（Go 1.0.8）收回 Go 的 S3 權限，合併後由 Backend Go CD 部署，並依第 2 點確認。在第二個 PR 部署並確認之前，這件事還沒有完成；每個 PR 部署並確認後，在這裡更新狀態。
+Go 原本自己以條件寫入讀寫 S3 的 `jobs/`，提交入口與背景 worker 各自判斷受理與期限。change `02-switch-go-to-job-service` 讓 Go 改經任務服務的六個寫入操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail`；操作由 change `01-add-job-service-write-operations` 新增，後端 `backend-v2.3.2` 起已正式上線）存取任務，任務規則只剩 Python 任務服務一份，`jobs/` 的寫入者只剩照片函式與任務服務。這件事分成兩個 PR（都是 Go 的 patch 版號），**必須依序合併與部署**，不能併成一個，也不能調換順序。目前的狀態：兩個 PR 都已正式部署並確認，這件事已完成。第一個 PR（Go 1.0.7，PR #169）在 2026-12-16 確認；第二個 PR（Go 1.0.8，PR #170）在 2026-12-17 確認，Go 角色從此沒有 S3 權限。
 
 - 兩個 PR 都在 `backend-v2.3.2` 正式部署之後才合併：Go 呼叫的操作要先在任務服務上線。`prod-ai-parser` 也匯入 `prod-photo-resources` 的 `prod-JobServiceFunctionArn`，所以 `prod-photo-resources` 要先於 `prod-ai-parser` 存在（見「stack 之間的介面與建立順序」）。
 - 同一次 stack 更新裡，函式的程式與角色的權限不保證同時生效；部署當下正在執行的舊 worker 還會直接讀寫 `jobs/`。所以 Go 角色要等第二個 PR 才收回 S3 權限。
