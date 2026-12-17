@@ -125,7 +125,7 @@
     - `JobServiceRole`：`Policies`（DirectModification），`prod-photo-resources-python-jobs-policy` 從三個 statement（`WriteOwnLogs`、`S3JobStorage`、`S3BucketObjectCheck`）變成四個，多了 `LambdaExtractionInvoke`（`lambda:InvokeFunction`，Resource 只有 `arn:aws:lambda:ap-northeast-1:<ACCOUNT>:function:naver-blog-image-downloader` 與加上 `:*` 的 ARN，沒有 Condition），其他三個不變。
   - 三支函式的映像沒有出現在清單裡，因為依做法沿用了正式函式目前的映像；映像的更新由 Backend CD 部署 `backend-v2.4.1` 時帶入（`PythonImageUri` 參數改變，三支函式的 `Code` 跟著改，與歷次發版相同）。
   - 說明後已刪除變更集，`prod-photo-resources` 沒有剩下的變更集，stack 狀態與最後更新時間（`UPDATE_COMPLETE`，2026-12-17T13:06:12Z）都沒變。
-- [ ] 2.3 [after: 2.2] 開 PR（本文寫 `Refs #69`），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
+- [x] 2.3 [after: 2.2] 開 PR（本文寫 `Refs #69`），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
   - **部署**：
     - Backend CD 建立 `backend-v2.4.1`，Backend Go CD 建立 `backend-go-v1.0.10`。
     - 執行 `gh workflow enable deploy-test.yml` 後，以 Deploy Test 部署 `main`。
@@ -135,9 +135,48 @@
     - 部署後到確認時，任務服務沿用三個訊號：`job_result_ignored`、`job_result_failed`，以及 `Throttles`、`Errors`、`AsyncEventsDropped` 都沒有異常；照片函式與 Go 沒有新的錯誤。
   - **驗證**：紀錄寫在本任務下方。
 
+  部署紀錄（2026-12-17，時間皆為 UTC；帳號 ID、API 主機與 bucket 名稱遮蔽，預先簽名網址不記錄）：
+  - PR #174（`feat/accept-regular-jobs-in-job-service`）：CI 全部通過；LKAIKit 結論「沒有擋合併的問題」，五項可選建議移到 #81。`/code-review high` 回報一項 important：一般任務以同一把 key 重送時，若第二次派送被確定拒絕，`reject_dispatch` 會把第一次已排進佇列的任務改成 `failed`。這是本 change spec 明文規定的行為，新路由在 02 沒有呼叫者，依合併門檻不在本 PR 修正，記在 #81（issuecomment-7812593545）並列為 04 讓路由有流量之前要處理的事項。16:22 以 squash 合併為 `4574863`。
+  - 正式部署：
+    - Backend Go CD（run 50100154886）16:24:35–16:25:46 部署，建立 `backend-go-v1.0.10`。
+    - Backend CD（run 50100127769）16:24:49–16:29:44 部署，建立 `backend-v2.4.1`。
+    - 兩者的 GitHub Release 都已建立；Web CD 只跑版號檢查（Web 版號沒變，不部署）。
+  - 測試環境：執行 `gh workflow enable deploy-test.yml`（狀態回到 `active`）後，以 Deploy Test 部署 `main`（run 50102091105）：成功，建置映像 16:32:07–16:34:37、部署 16:34:42–16:39:56，測試環境回到 `main` 的程式；Deploy Test 維持啟用。
+  - 設定確認（`naver-readonly`）：
+    - 任務服務 `prod-photo-resources-python-jobs`（LastModified 16:27:09，`Successful`）的環境變數是 `DEBUG_MODE`、`S3_BUCKET_NAME`、`EXTRACTION_FUNCTION_NAME`，`EXTRACTION_FUNCTION_NAME` 是 `naver-blog-image-downloader`，逾時 10 秒、1024 MB。
+    - 角色 `prod-photo-resources-python-jobs-role` 沒有受管政策，內嵌政策有 `WriteOwnLogs`、`S3JobStorage`、`S3BucketObjectCheck`、`LambdaExtractionInvoke`；`LambdaExtractionInvoke` 的 Resource 只有 `arn:aws:lambda:ap-northeast-1:<ACCOUNT>:function:naver-blog-image-downloader` 與加上 `:*` 的 ARN，沒有 Condition。
+    - 照片函式、打包服務與任務服務的 CodeSha256 相同（`9f3a5fdf…`），`prod-photo-resources` 是 `UPDATE_COMPLETE`（16:26:38）。
+  - 正式 Web 的操作（16:32–16:35）：以 Claude in Chrome 開啟正式網站（Web 1.9.0），下載網址在頁面內換成 `#zip-ready`，擁有者的下載資料夾沒有新增檔案；請求送到 `<api>`。
+    - 一般任務 `66397b57`，網址 `https://m.blog.naver.com/edament/224238392216`：
+      - 提交與進度：`POST /api/photos` 202，4,785 ms（照片函式冷啟動 Init Duration 3,833.37 ms、Duration 203.89 ms）；第一次 `GET /api/jobs/{job_id}` 2,394 ms（任務服務冷啟動 Init Duration 1,924.45 ms）；約 16 s 後 `completed`、23 張。
+      - 保存的任務：`blog_url` 是 `https://blog.naver.com/edament/224238392216`，沒有 `parser` 欄位，期限 300 秒（照片函式的舊流程）；擷取 worker Duration 9,127.24 ms、689 MB。
+      - 打包：`POST /api/packages` 2,563 ms（打包服務冷啟動 Init Duration 1,756.82 ms），約 9.6 s 後完成（worker 6,012.77 ms、350 MB）。
+    - AI 任務 `e8997325`，網址 `https://m.blog.naver.com/danharutravel/224192039897`：
+      - 提交與進度：`POST /api/photos/agent` 202，1,163 ms（Go 冷啟動 Init Duration 326.87 ms）；第一次輪詢就 `completed`、14 張。
+      - 保存的任務：`parser` 是 `ai`，期限 480 秒，已受理、已認領。
+      - 打包：`POST /api/packages` 565 ms，約 3.5 s 後完成（worker 1,132.31 ms）。
+    - Web 這一側：兩個提交都帶 `content-type` 與 UUID 的 `idempotency-key`；`GET /api/jobs/{job_id}` 與 `GET /api/packages/{package_id}` 都帶 `Cache-Control: no-store`；console 沒有錯誤。
+  - 模型呼叫的異常（與本 change 無關，要擁有者確認）：
+    - 這篇 AI 任務的 `model_call` 是 `api_error`（HTTP 400、`invalid_request_error`、token 0），所以改用規則挑選（`job_summary` 的 `selection_source` 是 `heuristic_fallback`，`model_selected_count` 0）。
+    - 為了分辨是文章的問題還是整體的問題，16:35 另送一篇 01 正式確認時模型呼叫成功的 AI 任務 `27a0eb51`（`https://m.blog.naver.com/agrippa0603/224502345639`）：同樣 HTTP 400、`invalid_request_error`，以規則挑出 4 張後 `completed`。
+    - 研判與本 change 無關：
+      - Go 1.0.10 相對 1.0.9 只改了測試、文件與 `VERSION`，執行的程式相同。
+      - 測試環境 16:06 以同一份 Go 程式解析同一篇文章，模型呼叫成功。
+      - 正式環境 13:11（01 的正式確認）模型呼叫也成功。
+    - 推測是正式環境金鑰所屬的 Anthropic 帳戶這一側（例如額度或用量上限）回的 400。紀錄依設計不含錯誤文字，需要擁有者在 Anthropic Console 確認。任務照常 `completed`，只是沒有用到模型挑選。
+  - 錯誤檢查（部署開始 16:24:00 到確認結束）：
+    - 照片函式、Go、任務服務、打包服務的日誌群組都沒有 `ERROR`、`Traceback`、`Task timed out`、`panic`、`AccessDenied`。
+    - 照片函式沒有 `extraction_rejected`、`extraction_skipped`、`worker_event_ignored`；Go 的 `WARN` 只有上面兩筆 `model_call`。
+    - Go 的 `job_service_call`：`create` ok 2 筆（162–173 ms）、`confirm_dispatch` ok 2 筆（102–113 ms）、`claim` ok 2 筆（101–154 ms）、`complete` queued 2 筆（32–39 ms），沒有失敗。
+    - 任務服務沒有 `http_route_unknown`、`submit_rejected`、`dispatch_failure`（新路由沒有流量，符合預期）。
+  - 任務服務的三個訊號（同一段時間）：
+    - `job_result_ignored` 與 `job_result_failed` 都是 0 筆（含 `op = "complete"` 的兩個查詢）。
+    - `Invocations` 17（與 REPORT 筆數相同）；`Errors`、`Throttles`、`AsyncEventsDropped` 都是 0。
+    - Duration 平均 71.9 ms、最大 135.9 ms，82 MB。
+
 ## 3. 進度記錄
 
-- [ ] 3.1 [after: 2.3] 依 roadmap 進度記在 issue 樹的做法，在 #69 留言寫出 02 已完成：
+- [x] 3.1 [after: 2.3] 依 roadmap 進度記在 issue 樹的做法，在 #69 留言寫出 02 已完成：
   - 任務服務的新能力：`parser: "regular"`、`save_extraction_log`、`POST /api/photos`、可派送照片函式。
   - 03（`03-move-extraction-worker-to-job-service`）要注意的事：
     - 派送事件只帶 `job_id`。
@@ -145,3 +184,9 @@
   - 04（`04-forward-photo-submissions-to-job-service`）要注意的事：新路由在 04 才有真正的流量，任務服務冷啟動的 `Duration` 要在 04 的演練記錄，超過 5 秒就在 04 調高逾時。
 
   驗證：以 `gh issue view 69 --comments` 確認留言內容。
+
+  紀錄（2026-12-17）：
+  - 已在 #69 留言（issuecomment-7813137238），寫出任務服務的四項新能力、給 03 與 04 的注意事項，以及 02 實作時記下的事項。
+  - 04 的段落另外寫了 `/code-review high` 的發現：重送時的確定拒絕會把已排進佇列的任務改成失敗，要在路由有流量之前處理。
+  - #69 本文沒有因這一步而完成的項目，不勾選，原因寫在留言裡。
+  - 以 `gh issue view 69 --comments` 確認留言已送出、內容完整。

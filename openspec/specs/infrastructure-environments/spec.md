@@ -521,7 +521,7 @@ tests:
 ---
 ### Requirement: Python self-invocation accepts qualified function ARNs
 
-The production and test execution roles of the photo function and of the packaging service function SHALL each allow asynchronous invocation of their own function both by its unqualified ARN and by any qualified ARN of that function. The execution role of the photo function SHALL also allow synchronous invocation of the packaging service function of the same stack by its unqualified ARN and by any qualified ARN of it. The execution role of the packaging service function SHALL also allow synchronous invocation of the job service function of the same stack by its unqualified ARN and by any qualified ARN of it. The execution role of the job service function SHALL NOT allow invoking any Lambda function.
+The production and test execution roles of the photo function and of the packaging service function SHALL each allow asynchronous invocation of their own function both by its unqualified ARN and by any qualified ARN of that function. The execution role of the photo function SHALL also allow synchronous invocation of the packaging service function of the same stack by its unqualified ARN and by any qualified ARN of it. The execution role of the packaging service function SHALL also allow synchronous invocation of the job service function of the same stack by its unqualified ARN and by any qualified ARN of it. The execution role of the job service function SHALL allow invoking only the photo function of the same stack, by its unqualified ARN and by any qualified ARN of it, so that the job service can dispatch the extraction worker asynchronously. Each of those ARNs, and the job service function's `EXTRACTION_FUNCTION_NAME` environment variable, SHALL be built from the photo function's name, which is the `PythonFunctionName` parameter when it is not empty and `<stack>-python-photo-parser` otherwise, and SHALL NOT refer to the photo function resource with `Ref` or `Fn::GetAtt`, so that the photo function can refer to the job service later without a circular dependency in the template.
 
 #### Scenario: Self-invoke through a qualified ARN
 
@@ -541,53 +541,79 @@ The production and test execution roles of the photo function and of the packagi
 - **WHEN** the packaging service function invokes it with `InvocationType: "RequestResponse"`
 - **THEN** the invocation is allowed, and the same role is refused when it invokes the photo function or the Go function
 
-#### Scenario: Refuse every invocation from the job service
+#### Scenario: Let the job service invoke only the extraction worker
 
 - **WHEN** the photo resources template is evaluated with the test and with the production parameter file
-- **THEN** the job service function's execution role contains no statement that allows `lambda:InvokeFunction`
+- **THEN** the job service function's execution role has exactly one statement that allows `lambda:InvokeFunction`, its resources are exactly the listed photo function ARN and the same ARN followed by `:*`, the job service function's `EXTRACTION_FUNCTION_NAME` is the listed name, and neither refers to the photo function resource with `Ref` or `Fn::GetAtt`
+
+##### Example: Photo function named for the job service
+
+| Parameter file | `EXTRACTION_FUNCTION_NAME` | Unqualified ARN in the job service role |
+| --- | --- | --- |
+| test | `test-photo-resources-python-photo-parser` | `arn:aws:lambda:<region>:<account>:function:test-photo-resources-python-photo-parser` |
+| production | `naver-blog-image-downloader` | `arn:aws:lambda:<region>:<account>:function:naver-blog-image-downloader` |
+
+#### Scenario: Refuse other invocations from the job service
+
+- **GIVEN** the deployed job service function
+- **WHEN** it invokes the packaging service function or the Go function
+- **THEN** the invocation is refused
 
 
 <!-- @trace
-source: split-job-service
-updated: 2026-12-15
+source: 02-accept-regular-jobs-in-job-service
+updated: 2026-12-18
 code:
+  - apps/backend-go/CLAUDE.md
   - apps/backend-go/README.md
+  - apps/backend-go/VERSION
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
   - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/service.py
+  - apps/backend/src/jobs/submission.py
   - apps/backend/src/packager/api.py
   - apps/backend/src/packager/client.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
+  - apps/backend/src/routes/jobs.py
   - apps/backend/src/routes/photos.py
   - apps/backend/src/storage/s3.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
+  - contracts/job/README.md
+  - contracts/job/operations.json
   - infra/README.md
   - infra/account-bootstrap.yaml
   - infra/photo-resources.yaml
 tests:
   - apps/backend-go/infra_contract_test.go
+  - apps/backend-go/job_service_client_test.go
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_operation_contracts.py
   - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_package_forwarding.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_regular_job_submission.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/shared/helpers_test.go
