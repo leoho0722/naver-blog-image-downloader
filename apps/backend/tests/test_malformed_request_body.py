@@ -7,7 +7,7 @@
   action 欄位本身、下載的 blog_url、狀態查詢與打包的 job_id、打包狀態的 package_id
 - 落單的代理字元就算不在 action 會讀的欄位裡（藏在物件的鍵、陣列元素，或 3000 層巢狀陣列最裡面），
   也一律回 400，而且回應本文能以 UTF-8 嚴格編碼
-- 合法的代理字元對（例如 😀 的跳脫對）照常處理，回 202，任務文件裡存的是還原後的 😀
+- 合法的代理字元對（例如 😀 的跳脫對）照常受理，回 202，任務文件裡存的是正規網址（查詢參數不會被保存）
 - 三種空 body（空字串、事件沒有 body 欄位、body 為 null）視同空物件，和以前一樣回 400「缺少 blog_url 參數」
 - 路徑不存在時回 404，不去解析 body（即使 body 本身是壞的）
 
@@ -370,8 +370,8 @@ class MalformedRequestBodyTests(unittest.TestCase):
                 self._assert_malformed_body_rejection(response)
 
     # spectra-scenario: backend-api-routes / Accept text with a valid surrogate pair
-    def test_valid_surrogate_pair_is_accepted_and_restored(self):
-        """合法的代理字元對（😀 的跳脫對）照常處理：回 202，任務文件裡存的是還原後的 😀"""
+    def test_valid_surrogate_pair_is_accepted_and_the_normalized_url_is_stored(self):
+        """合法的代理字元對（😀 的跳脫對）照常受理：回 202，任務文件裡存的是提交網址的正規網址，不帶查詢參數"""
         body_text = json.dumps({"action": "download", "blog_url": UNICODE_BLOG_URL})
         # 先確認送出的是 API Gateway 會交出的跳脫形式，而不是直接帶著 😀 字元
         self.assertIn(VALID_PAIR_ESCAPE, body_text, "body 文字應帶有 😀 的跳脫對")
@@ -387,8 +387,8 @@ class MalformedRequestBodyTests(unittest.TestCase):
         stored_job = self.backend.s3.read_json(job_document_key(job_id))
         self.assertEqual(
             stored_job["blog_url"],
-            UNICODE_BLOG_URL,
-            "任務文件裡的網址應是還原後的 😀，不是跳脫文字",
+            BLOG_URL,
+            "任務文件裡的網址應是正規網址 https://blog.naver.com/user/1，查詢參數（含 😀）不會被保存",
         )
 
 

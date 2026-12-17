@@ -3,9 +3,10 @@
 涵蓋五件事：
 - 開始前檢查：重試送來的 worker 事件遇到已結束、或已過完成期限的任務時，不擷取、不寫任何 S3 物件
   （任務文件與前一次執行留下的 log 都不動），只在標準輸出印一行 extraction_skipped
-- 網址檢查：任務仍在處理中、也沒過完成期限，但事件的 blog_url 不是 Naver 部落格網址時，不清理、不啟動瀏覽器、不擷取，
+- 網址檢查：任務仍在處理中、也沒過完成期限，但事件的 blog_url 不是單篇 Naver 部落格文章的網址時，不清理、不啟動瀏覽器、不擷取，
   任務標成失敗（結果是固定訊息）、保存 log，標準輸出印一行 extraction_rejected；網址檢查排在上面兩個略過檢查之後，
-  已結束或已過期的任務不論網址是什麼，都照舊只印 extraction_skipped；合格的網址去掉前後空白後才交給擷取；
+  已結束或已過期的任務不論網址是什麼，都照舊只印 extraction_skipped；合格的網址整理成正規網址（一律是桌面版主機）
+  後才交給擷取，瀏覽器開啟的就是它；
   拒絕時先保存 log、最後才標成失敗，保存 log 或標失敗遇到 S3 暫時性錯誤，重送同一個事件就能補完；
   不合格的原始網址不會出現在任何 log（保存到 S3 的 log、DEBUG_MODE 的標準輸出）
 - 背景計時：擷取卡住時，到了完成期限（呼叫結束時間與任務期限較早的那個，再提早 20 秒），
@@ -69,16 +70,25 @@ SKIPPED_REASON_JOB_NOT_PROCESSING = "job_not_processing"
 SKIPPED_REASON_FINISHING_DEADLINE_PASSED = "finishing_deadline_passed"
 # worker 拒絕任務時，在標準輸出印出的那一行紀錄的事件名稱
 REJECTED_EVENT = "extraction_rejected"
-# 拒絕紀錄的 reason：事件的 blog_url 不是 Naver 部落格網址
+# 拒絕紀錄的 reason：事件的 blog_url 不是單篇 Naver 部落格文章的網址
 REJECTED_REASON_BLOG_URL_NOT_ALLOWED = "blog_url_not_allowed"
 # worker 開始清理（也就是準備啟動瀏覽器）時，在標準輸出印出的資源紀錄的事件名稱；被拒絕的任務不會印
 RESOURCES_EVENT = "extraction_resources"
 # 網址不合格時，任務失敗結果裡的固定訊息，逐字照 spec，不從後端程式匯入，後端改了訊息測試才會失敗
-BLOG_URL_REJECTED_ERROR = "blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。"
+BLOG_URL_REJECTED_ERROR = "請貼上單篇 Naver 部落格文章的網址。"
 # 不是 Naver 部落格的網址，spec 情境用的就是這個值
 NOT_NAVER_BLOG_URL = "https://example.com/"
-# 合格網址前後各帶空白與換行：交給擷取之前要去掉前後空白
+# 部落格首頁：主機正確但不是單篇文章；舊版提交入口接受過，已保存的任務可能帶著它，worker 要拒絕
+BLOG_HOME_PAGE_URL = "https://blog.naver.com/user"
+# 合格網址前後各帶空白與換行：整理成正規網址時要去掉前後空白
 PADDED_BLOG_URL = f"  {BLOG_URL}\n"
+# 規格範例「URLs the browser opens」的每一列：（情況名稱, 事件的 blog_url）；瀏覽器開啟的網址都是正規網址 BLOG_URL
+ACCEPTED_WORKER_BLOG_URLS = (
+    ("桌面版網址", "https://blog.naver.com/user/1"),
+    ("手機版網址", "https://m.blog.naver.com/user/1"),
+    ("大寫的手機版 scheme 與主機", "HTTPS://M.BLOG.NAVER.COM/user/1"),
+    ("手機版的 PostView 寫法", "https://m.blog.naver.com/PostView.naver?blogId=user&logNo=1"),
+)
 # 放進不合格網址裡的特殊標記：它出現在任何 log 裡，就代表原始網址被記進 log
 LEAK_MARKER = "leak-marker-7f3a9c"
 # 不合格而且帶換行與特殊標記的網址：換行可以偽造出多行紀錄，標記用來確認原始網址有沒有被記進 log
@@ -578,27 +588,30 @@ class ExtractionDeadlineTest(unittest.TestCase):
         self.assertEqual(skipped_entries, [{"event": SKIPPED_EVENT, "job_id": JOB_ID, "reason": reason}])
         self.assertEqual(event_json_lines(output, REJECTED_EVENT), [])
 
-    # spectra-scenario: backend-photo-extraction / Refuse a worker event whose blog URL is not a Naver blog URL
-    def test_refuse_worker_event_whose_blog_url_is_not_a_naver_blog_url(self):
-        """處理中、沒過期的任務，事件的 blog_url 是 https://example.com/：不擷取，任務標成失敗並保存 log
+    # spectra-scenario: backend-photo-extraction / Refuse a worker event whose blog URL is not a single Naver blog article
+    # spectra-scenario: backend-photo-extraction / Refuse a worker event whose blog URL is not a single Naver blog article / blog URLs the worker refuses
+    def test_refuse_worker_event_whose_blog_url_is_not_a_single_naver_blog_article(self):
+        """處理中、沒過期的任務，事件的 blog_url 是 https://example.com/ 或部落格首頁：不擷取，任務標成失敗並保存 log
 
         標準輸出剛好印一行 extraction_rejected，而且沒有清理、沒有背景計時器。
         """
-        job = build_regular_job()
-        backend = install_backend_fakes(self)
-        timers = install_fake_timer(self)
-        backend.s3.seed_json(results_key(JOB_ID), job)
-        # 萬一 worker 開始擷取，替身有結果可以回傳，測試才看得出是「擷取被呼叫」，而不是替身沒安排結果
-        backend.extraction.returns(NOT_NAVER_BLOG_URL, image_urls=IMAGE_URLS)
+        for blog_url in (NOT_NAVER_BLOG_URL, BLOG_HOME_PAGE_URL):
+            with self.subTest(blog_url=blog_url):
+                job = build_regular_job()
+                backend = install_backend_fakes(self)
+                timers = install_fake_timer(self)
+                backend.s3.seed_json(results_key(JOB_ID), job)
+                # 萬一 worker 開始擷取，替身有結果可以回傳，測試才看得出是「擷取被呼叫」，而不是替身沒安排結果
+                backend.extraction.returns(blog_url, image_urls=IMAGE_URLS)
 
-        output = self.run_worker(backend, NOT_NAVER_WORKER_EVENT)
+                output = self.run_worker(backend, {**WORKER_EVENT, "blog_url": blog_url})
 
-        self.assert_rejected_for_blog_url(backend, job, timers, output)
-        # 紀錄只放事件名稱、任務 ID 與原因，不帶使用者送來的網址
-        self.assertNotIn("example.com", event_json_lines(output, REJECTED_EVENT)[0])
+                self.assert_rejected_for_blog_url(backend, job, timers, output)
+                # 紀錄只放事件名稱、任務 ID 與原因，不帶使用者送來的網址
+                self.assertNotIn(blog_url, event_json_lines(output, REJECTED_EVENT)[0])
 
     def test_refuse_worker_event_whose_blog_url_is_not_a_string(self):
-        """事件的 blog_url 不是字串（沒有值或型別不對）：和不是 Naver 部落格網址一樣被拒絕，不會因為檢查而拋出例外
+        """事件的 blog_url 不是字串（沒有值或型別不對）：和不是單篇文章的網址一樣被拒絕，不會因為檢查而拋出例外
 
         這是 spec「Python opens only Naver blog URLs」需求內文的補充（檢查對任何輸入都不拋錯），
         不屬於任何一個 scenario，所以不標 spectra-scenario。
@@ -662,16 +675,38 @@ class ExtractionDeadlineTest(unittest.TestCase):
                     self.assertEqual(backend.s3.read_json(results_key(JOB_ID)), job)
                     self.assertEqual(backend.s3.read_json(logs_key(JOB_ID)), EARLIER_LOG)
 
-    def test_extract_with_blog_url_trimmed_of_surrounding_whitespace(self):
-        """事件的 blog_url 前後有空白、換行：檢查合格，交給擷取的是去掉前後空白的網址，任務照常完成
+    # spectra-scenario: backend-photo-extraction / Open the desktop article page for any accepted spelling
+    # spectra-scenario: backend-photo-extraction / Open the desktop article page for any accepted spelling / URLs the browser opens
+    def test_open_the_desktop_article_page_for_any_accepted_spelling(self):
+        """事件的 blog_url 是任何一種合格的寫法：交給擷取、讓瀏覽器第一個開啟的，是桌面版的正規網址
 
-        這是 spec「Python opens only Naver blog URLs」需求內文的補充（合格時用去掉前後空白的網址），
+        用擷取替身記錄 worker 交給擷取的網址（不啟動瀏覽器）；替身只安排正規網址的結果，
+        worker 若交來別的網址，替身會記成沒有安排結果而讓測試失敗。
+        """
+        for case_name, blog_url in ACCEPTED_WORKER_BLOG_URLS:
+            with self.subTest(case_name=case_name):
+                backend = install_backend_fakes(self)
+                install_fake_timer(self)
+                backend.s3.seed_json(results_key(JOB_ID), build_regular_job())
+                backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS)
+
+                output = self.run_worker(backend, {**WORKER_EVENT, "blog_url": blog_url})
+
+                self.assertEqual(backend.extraction.calls, [BLOG_URL])
+                self.assertEqual(backend.s3.read_json(results_key(JOB_ID))["status"], "completed")
+                self.assertEqual(event_json_lines(output, REJECTED_EVENT), [])
+                self.assertEqual(event_json_lines(output, SKIPPED_EVENT), [])
+
+    def test_extract_with_blog_url_trimmed_of_surrounding_whitespace(self):
+        """事件的 blog_url 前後有空白、換行：檢查合格，交給擷取的是不帶空白的正規網址，任務照常完成
+
+        這是 spec「Python opens only Naver blog URLs」需求內文的補充（前後空白不會留到開啟的網址），
         不屬於任何一個 scenario，所以不標 spectra-scenario。
         """
         backend = install_backend_fakes(self)
         install_fake_timer(self)
         backend.s3.seed_json(results_key(JOB_ID), build_regular_job())
-        # 只安排去掉空白之後的網址：擷取若收到帶空白的原文，替身會記成沒有安排結果而讓測試失敗
+        # 只安排正規網址（不帶空白）的結果：擷取若收到帶空白的原文，替身會記成沒有安排結果而讓測試失敗
         backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS)
 
         output = self.run_worker(backend, {**WORKER_EVENT, "blog_url": PADDED_BLOG_URL})

@@ -11,7 +11,7 @@ from playwright.sync_api import Playwright, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 import helper
-from blog_url import BLOG_URL_REJECTED_MESSAGE, check_blog_url
+from blog_url import BLOG_URL_REJECTED_MESSAGE, normalize_blog_url
 from data_models import DownloadResult, JobStatus
 from extraction import browser_cleanup
 from jobs import service as job_service
@@ -37,7 +37,7 @@ _SKIP_REASON_FINISHING_DEADLINE_PASSED = "finishing_deadline_passed"
 # 拒絕任務時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
 _REJECTED_EVENT = "extraction_rejected"
 
-# 拒絕原因：事件的 blog_url 不是可以開啟的 Naver 部落格網址（紀錄只放原因，不放使用者送來的網址）
+# 拒絕原因：事件的 blog_url 不是單篇 Naver 部落格文章的網址（紀錄只放原因，不放使用者送來的網址）
 _REJECT_REASON_BLOG_URL_NOT_ALLOWED = "blog_url_not_allowed"
 
 
@@ -175,8 +175,11 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
     啟動後都還原。瀏覽器啟動後，不論從哪條路徑離開（正常結束、提早 return、拋出例外）都會關閉，而且只關一次；
     離開 Playwright 之後，專用暫存目錄一定會被刪除。關閉與刪除失敗都只記 log，不影響擷取結果。
 
+    瀏覽器開啟的第一個網址就是傳進來的網址，不另外改寫；呼叫端（擷取 worker）負責先以 blog_url.normalize_blog_url
+    整理成正規網址（https://blog.naver.com/<部落格 ID>/<文章編號>，一律是桌面版主機）。
+
     Args:
-        blog_url (str): Naver Blog 文章 URL
+        blog_url (str): 單篇文章的正規網址，由 normalize_blog_url 回傳
 
     Returns:
         DownloadResult 包含擷取到的圖片 URL、錯誤訊息與統計資訊
@@ -213,11 +216,8 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
                 )
                 page = context.new_page()
 
-                # 將手機版 URL 轉為桌面版，確保載入桌面版頁面結構
-                if "m.blog.naver.com" in blog_url:
-                    blog_url = blog_url.replace("m.blog.naver.com", "blog.naver.com", 1)
-                    helper.debug_print(f"已將手機版 URL 轉為桌面版: {blog_url}")
-
+                # 這裡開啟的就是呼叫端交來的正規網址（一律是桌面版主機，頁面結構是桌面版），不再改寫網址：
+                # 手機版與大小寫不同的寫法，都已在 normalize_blog_url 整理成正規網址
                 helper.debug_print(f"正在訪問: {blog_url}")
                 page.goto(blog_url, wait_until="domcontentloaded", timeout=30000)
                 page.wait_for_timeout(500)  # 等待頁面穩定
@@ -407,7 +407,7 @@ def _run_extraction(job_id: str, blog_url: str) -> tuple[JobStatus, dict]:
 
     Args:
         job_id (str): 任務 ID，只用在 log 訊息
-        blog_url (str): Naver Blog 文章 URL
+        blog_url (str): 單篇文章的正規網址，原樣交給瀏覽器開啟
 
     Returns:
         tuple[JobStatus, dict]: 任務要標成的狀態，以及要寫進任務的結果內容
@@ -469,7 +469,7 @@ def _mark_job_timed_out(job_id: str, job: dict, write_claim: _WriteClaim):
 
 
 def _reject_job_for_blog_url(job_id: str):
-    """事件的網址不是 Naver 部落格網址時，把任務標成失敗並保存 log；不啟動瀏覽器、不擷取
+    """事件的網址不是單篇 Naver 部落格文章的網址時，把任務標成失敗並保存 log；不啟動瀏覽器、不擷取
 
     依序做三件事：印一行 extraction_rejected 紀錄（只有事件名稱、任務 ID 與原因，不放使用者送來的網址）、
     保存擷取 log、最後才把任務標成失敗（結果只有固定訊息 BLOG_URL_REJECTED_MESSAGE，形狀和擷取拋出例外時相同）。
@@ -487,7 +487,7 @@ def _reject_job_for_blog_url(job_id: str):
     Args:
         job_id (str): 任務 ID
     """
-    helper.debug_print(f"任務 {job_id} 的 blog_url 不是 Naver 部落格網址，不擷取，任務標成失敗")
+    helper.debug_print(f"任務 {job_id} 的 blog_url 不是單篇 Naver 部落格文章的網址，不擷取，任務標成失敗")
     helper.log_event({"event": _REJECTED_EVENT, "job_id": job_id, "reason": _REJECT_REASON_BLOG_URL_NOT_ALLOWED})
     job_service.save_extraction_log(job_id, helper.get_logs())
     job_service.fail(job_id, {"error": BLOG_URL_REJECTED_MESSAGE})
@@ -504,10 +504,12 @@ def handle_extraction_worker(event, context):
     這樣 Lambda 重試送來的事件，不會把已經結束的任務蓋掉，也不會把前一次執行留下的完整 log
     （例如逾時處理保存的）換成只有「略過」一行。
 
-    任務仍在處理中、也還沒過完成期限時，再檢查事件的 blog_url 是不是 Naver 部落格網址（check_blog_url）。
+    任務仍在處理中、也還沒過完成期限時，再檢查事件的 blog_url 是不是單篇 Naver 部落格文章的網址
+    （normalize_blog_url，提交入口用的是同一個函式）。
     不合格就不清理、不啟動瀏覽器、不擷取：印一行 extraction_rejected、保存 log、最後把任務標成失敗（結果是固定訊息，
     順序的理由見 _reject_job_for_blog_url）。這一關放在兩個略過檢查之後，已結束或已過期的任務不論網址是什麼，
-    都照舊只印 extraction_skipped。合格時，交給擷取的是去掉前後空白的網址。
+    都照舊只印 extraction_skipped。合格時，交給擷取、也是瀏覽器第一個開啟的，是 normalize_blog_url 回傳的正規網址
+    （一律是桌面版主機，手機版與大小寫不同的寫法都已整理好），不再用別的方式改寫。
 
     網址通過檢查之前，worker 自己記的 log（收集的 log list、保存到 S3 的擷取 log、debug_print 的標準輸出）都不放事件裡的原始網址，
     因為它可能帶換行或其他控制字元，寫進 log 會偽造出多行紀錄；通過檢查後只記一行「檢查通過」，不記網址。
@@ -559,13 +561,13 @@ def handle_extraction_worker(event, context):
         helper.log_event({"event": _SKIPPED_EVENT, "job_id": job_id, "reason": _SKIP_REASON_FINISHING_DEADLINE_PASSED})
         return
 
-    # 檢查事件的網址：合格時是去掉前後空白的網址，之後交給擷取的就是這個值；不合格是 None。
-    # 放在清理與啟動瀏覽器之前，不合格的網址不會被瀏覽器開啟
-    checked_blog_url = check_blog_url(blog_url)
-    if checked_blog_url is None:
+    # 檢查事件的網址：合格時是正規網址（https://blog.naver.com/<部落格 ID>/<文章編號>），之後交給擷取、讓瀏覽器開啟的就是這個值；
+    # 不合格是 None。放在清理與啟動瀏覽器之前，不合格的網址不會被瀏覽器開啟
+    normalized_blog_url = normalize_blog_url(blog_url)
+    if normalized_blog_url is None:
         _reject_job_for_blog_url(job_id)
         return
-    # 這行只說明檢查通過，不記網址：網址已存在任務文件裡，查詢參數與片段沒有檢查，不必再多寫一份進 log
+    # 這行只說明檢查通過，不記網址：網址已存在任務文件裡，不必再多寫一份進 log
     helper.debug_print("網址檢查通過，開始擷取")
 
     try:
@@ -585,7 +587,7 @@ def handle_extraction_worker(event, context):
             timer.daemon = True
             timer.start()
 
-            status, result_data = _run_extraction(job_id, checked_blog_url)
+            status, result_data = _run_extraction(job_id, normalized_blog_url)
             if not write_claim.claim():
                 helper.debug_print(f"任務 {job_id} 已逾時寫回，這次的結果不寫入任務")
             elif status == JobStatus.COMPLETED:

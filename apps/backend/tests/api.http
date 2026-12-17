@@ -9,7 +9,7 @@ Content-Type: application/json
 
 {
   "action": "download",
-  "blog_url": "https://blog.naver.com/username/post_id"
+  "blog_url": "https://blog.naver.com/username/12345"
 }
 
 ### 查詢任務狀態

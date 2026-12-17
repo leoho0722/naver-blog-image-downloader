@@ -98,6 +98,9 @@ _extraction_naver = sys.modules["extraction.naver"]
 SHARED_JOB_CASES_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "cases.json"
 # 任務服務寫入操作的請求與回應範例，放在 repo 根目錄的 contracts/job/operations.json，Python 的範例測試與之後 Go 的客戶端測試共用這一份。
 SHARED_JOB_OPERATIONS_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "operations.json"
+# 單篇文章網址的共用案例（網址 → 判斷結果），放在 repo 根目錄的 contracts/job/blog_urls.json，Python、Go 與 Web 三邊的測試都讀這一份。
+# 路徑的算法和上面兩個檔案相同，Python 這邊由 tests/test_blog_url.py 逐筆比對 blog_url.normalize_blog_url。
+SHARED_BLOG_URL_CASES_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "blog_urls.json"
 
 
 class Entry(StrEnum):

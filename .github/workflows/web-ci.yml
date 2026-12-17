@@ -5,11 +5,15 @@ on:
     branches: [main]
     paths:
       - 'apps/web/**'
+      # 網址檢查的測試（url-validator）會讀 contracts/job/ 底下的共用案例，變動時 Web CI 也要執行。
+      - 'contracts/job/**'
       - '.github/workflows/web-ci.yml'
   pull_request:
     branches: [main]
     paths:
       - 'apps/web/**'
+      # 網址檢查的測試（url-validator）會讀 contracts/job/ 底下的共用案例，變動時 Web CI 也要執行。
+      - 'contracts/job/**'
       - '.github/workflows/web-ci.yml'
   workflow_dispatch:
 

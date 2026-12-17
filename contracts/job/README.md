@@ -1,13 +1,16 @@
-# contracts/job：共用任務案例與任務服務操作範例
+# contracts/job：共用任務案例、任務服務操作範例與文章網址案例
 
-這個資料夾放 **Python 後端與 Go 後端共用的任務範例**：任務文件的案例，以及任務服務寫入操作的請求與回應範例。
+這個資料夾放 **Python 後端、Go 後端與 Web 共用的範例**：任務文件的案例、任務服務寫入操作的請求與回應範例，以及「哪些網址算單篇 Naver 部落格文章」的判斷案例。任務文件案例與操作範例由兩個後端共用，文章網址案例由三邊共用。
 
 「任務文件」是 AI 照片解析流程存在 S3 上的任務記錄，裡面有任務編號、狀態、結果與各種時間。Python 後端（`apps/backend`）與 Go 後端（`apps/backend-go`）都要能正確讀寫同一種格式，所以案例放在 repo 根目錄，兩邊都看得到，不屬於任何一個後端。
+
+「文章網址案例」是一張「網址 → 判斷結果」的對照表：同一個字串交給 Web、Go 後端與 Python 後端，三邊都要得到同樣的答案（接受或拒絕；兩個後端接受時，還要得到同一個正規網址）。規則本身寫在 `photo-jobs` spec 的「Photo jobs accept only single Naver blog article URLs」，這份檔案只是讓三邊用同一批案例測試它，不是規則的來源；案例的預期值和 spec 不同時，以 spec 為準。
 
 ## 檔案
 
 - `cases.json`：六個任務案例（任務文件本身），兩邊的測試都讀這一份。
 - `operations.json`：任務服務寫入操作（建立提交、記錄派送、認領、寫回結果）的請求與回應範例，每個範例都附上呼叫前後保存的任務文件。Python 與 Go 的範例測試都讀它：Python 以任務服務的實際行為執行每個範例，Go 以它檢查任務服務客戶端組出的請求與對回應的解讀。
+- `blog_urls.json`：文章網址案例，每個案例是一個提交的網址，加上它該得到的判斷結果。Python 後端、Go 後端與 Web 的測試都讀這一份，逐筆比對。
 
 ## cases.json 的格式
 
@@ -55,11 +58,41 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 
 `unavailable` 沒有放進範例：它要讓同一個任務連續被別人搶先寫入、重試次數用完才會出現。範例檔只記錄一次呼叫的結果，所以這個情況由 `apps/backend/tests/test_job_service_writes.py` 涵蓋。
 
+## blog_urls.json 的格式
+
+檔案是一個物件，只有一個欄位 `cases`，它的值是陣列，每個元素是一個案例。每個案例有三個欄位，依序是：
+
+```json
+{
+  "cases": [
+    {
+      "input": "https://m.blog.naver.com/user/12345/?from=share#photos",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "mobile host, trailing slash, query, and fragment"
+    }
+  ]
+}
+```
+
+- `input`：要檢查的網址字串，原樣照寫，包含前後空白與控制字元（控制字元與看起來像空白的字元，在檔案裡一律寫成 `\u0000` 這種跳脫寫法，才看得出來）。不能重複，以字串完全相同判斷。
+- `normalized`：這個網址該得到的結果。
+  - **接受**：寫出正規網址，也就是 `https://blog.naver.com/`，接著是部落格 ID 以 UTF-8 編碼的結果（除了 ASCII 字母、數字、`-`、`_` 以外的每個位元組，都寫成 `%` 加兩位大寫十六進位），再接 `/` 與文章編號（原樣保留，前導零不去掉）。
+  - **拒絕**：寫 `null`。
+- `note`：用英文短句說明這筆案例測的是哪一條規則，例如 `mobile host in upper case`、`empty port`。
+
+收案例的原則：
+
+- **只收三種語言都能表達成同一個字串的輸入**：不是字串的輸入（`None`、數字、位元組、清單），以及含落單代理字元（U+D800 到 U+DFFF 單獨出現）的字串，不放在這裡，留在各語言自己的測試。原因是 JSON 解碼時，Go 會把落單代理字元換成 U+FFFD，JavaScript 與 Python 則原樣保留，三邊收到的不是同一個字串。
+- **案例涵蓋規則的每一條邊界**：長度上限剛好與超過、通訊協定與主機的各種寫法（帳號密碼、連接埠、相似字元、編碼繞過）、`%` 的跳脫、路徑與查詢的限制、三種單篇文章寫法、部落格 ID 與文章編號的格式，每條都同時有接受與拒絕的案例。
+
 ## 讀取它的測試
 
 - **Python**：`apps/backend/tests/flow_wiring.py` 的 `load_shared_job_cases()` 會讀 `cases.json`，回傳「案例名稱 → 任務文件」，供 `test_ai_job_state.py` 等 AI 任務狀態測試使用。檔案位置由 `flow_wiring.py` 的 `SHARED_JOB_CASES_PATH` 指向這裡。
 - **Python**（寫入操作範例）：`apps/backend/tests/test_job_operation_contracts.py` 逐一以任務服務入口執行 `operations.json` 的範例，比對回應與保存的任務；並檢查每個寫入操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail`），以及 `conflict`、`not_processing`、`already_claimed`、`claim_mismatch`、`expired`、`not_found`、`malformed`、`bad_request` 這八個錯誤代號，都至少有一個範例；`unavailable` 除外（理由見上面「operations.json 的格式」）。檔案位置由 `flow_wiring.py` 的 `SHARED_JOB_OPERATIONS_PATH` 指向這裡。
 - **Go**：`apps/backend-go/helpers_test.go` 的 `loadAIPhotoJobFixtures` 會讀 `cases.json`，並要求五個案例名稱都存在，少一個就讓測試失敗。認領、背景 worker 與觀測紀錄的測試也透過它取得案例。
+- **Python**（文章網址案例）：`apps/backend/tests/test_blog_url.py` 讀 `blog_urls.json`，逐筆以 `subTest` 比對 `blog_url.normalize_blog_url(input)` 與 `normalized`（`normalized` 是 `null` 時要回 `None`）。
+- **Go**（文章網址案例）：`apps/backend-go/http_test.go` 讀 `blog_urls.json`（讀檔的輔助函式在 `helpers_test.go`），逐筆比對 `NormalizeBlogURL`，`normalized` 是 `null` 時要回錯誤；拒絕的案例另外抽幾筆經 `Submitter.Handle` 確認回 400。
+- **Web**（文章網址案例）：`apps/web/src/__tests__/lib/services/url-validator.test.ts` 讀 `blog_urls.json`，逐筆確認 `isValid(input)` 等於 `normalized !== null`；Web 的 `isValid` 只回答接受或拒絕，不產生正規網址。
 - **Go**（寫入操作範例）：`apps/backend-go/job_service_client_test.go` 的 `TestJobServiceClientMatchesSharedExamples` 逐一比對 `operations.json` 的每個範例（Go 從 1.0.7 起經任務服務客戶端存取任務，客戶端的六個操作都以它檢查）：
   - **請求**：客戶端以範例 `request` 裡的輸入（任務 ID、文章網址、認領代號等）呼叫對應的方法，送出的請求內容必須和範例的 `request` 完全相同；同步操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`）用 `RequestResponse` 並停用 SDK 重試，非同步操作（`complete`、`fail`）用 `Event` 並沿用 SDK 的預設重試。
   - **回應**：把範例的 `response` 交給客戶端解讀，結果必須和測試裡「以範例名稱為鍵」的預期結果相同（成功時的 `next` 與任務狀態，或規則錯誤的代號，`conflict` 的 `field`，`not_processing` 的 `status`）。`complete` 與 `fail` 是非同步呼叫，客戶端看不到回應，所以測試直接把範例的 `response` 交給解讀函式確認。
@@ -68,17 +101,23 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 
 ## 變動時會發生什麼
 
-- **Backend CI**（Python 後端）與 **Backend Go CI**（Go 後端）都監聽這個資料夾，只要它有變動，兩個 CI 都會執行。
+- **Backend CI**（Python 後端）、**Backend Go CI**（Go 後端）與 **Web CI**（Web）都監聽這個資料夾，只要它有變動，三個 CI 都會執行。Web CI 監聽它是因為 Web 的測試也讀 `blog_urls.json`。
 - 合併到 `main` 後，Backend CD 與 Backend Go CD 會接著執行；兩個元件目前的版號都已發布（對應的 tag 已存在）時，兩個 CD 略過、不部署；如果之前已經 bump 但還沒發布的版號，CD 會照常部署那個版號。
+- Web CI 成功後，Web CD 也會接著執行，但這個資料夾不在 Web 的部署內容裡（Web 的程式沒有讀它，只有測試讀）：沒有 bump 版號時，Web CD 依版號關卡略過、不部署網站，所以只改這個資料夾不需要升 Web 的版號。
 
 ## 和 infra/contract/ 的差別
 
-- `contracts/job/`：兩個後端共用的「資料案例」，是程式讀取的測試資料。
+- `contracts/job/`：Python 後端、Go 後端與 Web 共用的「資料案例」（任務文件與操作範例由兩個後端共用，文章網址案例由三邊共用），是測試讀取的資料。
 - `infra/contract/`：一組 Go 測試，檢查 CloudFormation 模板與 GitHub workflow 的設定是否一致，例如 workflow 的觸發路徑與模板的字面值。它不是資料，也不被後端程式讀取。
 
 ## 修改案例時
 
-- 兩邊的測試都要通過：Python 的 `apps/backend` 單元測試，以及 Go 的 `apps/backend-go` 測試。
+- 兩邊的測試都要通過：Python 的 `apps/backend` 單元測試，以及 Go 的 `apps/backend-go` 測試。改了 `blog_urls.json` 時，Web 的測試（在 `apps/web` 執行 `pnpm test`）也要通過，三邊都要讀到同一份檔案。
 - 不要改名或刪除案例。Go 的 `loadAIPhotoJobFixtures` 會要求五個名稱都在，Python 測試也用名稱找案例。新增案例時，也要確認兩邊的測試仍然通過。
 - 欄位格式是 Python 與 Go 共用的約定，改動前要確認兩邊的任務讀寫程式都跟得上。
+- 新增 `blog_urls.json` 的案例時：
+  - **預期值以 spec 為準**：`normalized` 照 `photo-jobs` spec 的規則寫，不要為了讓某一邊的測試通過而改預期值；三邊有一邊的結果和它不同，就是那一邊的實作要修。
+  - **`input` 不能重複**，也不能放不是字串的輸入或落單代理字元（理由見上面「blog_urls.json 的格式」）。
+  - **用腳本產生檔案**，不要手打 JSON：控制字元與看起來像空白的字元（例如 U+0000、U+001F、U+00A0、U+3000）要保持 `\uXXXX` 的跳脫寫法，直接貼進編輯器容易被轉成看不見的實際字元。寫完用 `grep` 確認跳脫寫法還在。
+  - 要補的是新發現的不一致時，先把案例加進這份檔案，再修實作，才不會再漏。
 - 改 `operations.json` 時，Python 的範例測試與 Go 的範例測試（`apps/backend-go/job_service_client_test.go`）都要通過；任務服務的規則改了，範例要一起改。新增範例時，Go 的 `sharedJobExampleExpectations` 要補上這個範例的預期結果（客戶端要怎麼解讀它），否則 Go 的測試會失敗並列出範例名稱。

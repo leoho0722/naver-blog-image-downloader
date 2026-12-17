@@ -1,0 +1,1789 @@
+{
+  "cases": [
+    {
+      "input": "https://blog.naver.com/user/12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "article path"
+    },
+    {
+      "input": "https://m.blog.naver.com/user/12345/?from=share#photos",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "mobile host, trailing slash, query, and fragment"
+    },
+    {
+      "input": "HTTPS://M.BLOG.NAVER.COM/user/12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "mobile host in upper case"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=user&logNo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "PostView.naver query"
+    },
+    {
+      "input": "https://m.blog.naver.com/PostView.nhn?logNo=12345&blogId=user&Redirect=Log",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "PostView.nhn query in another order with another parameter"
+    },
+    {
+      "input": "https://blog.naver.com/user?Redirect=Log&logNo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "blog ID path with logNo query"
+    },
+    {
+      "input": "https://blog.naver.com/user/00012345",
+      "normalized": "https://blog.naver.com/user/00012345",
+      "note": "leading zeros of logNo are kept"
+    },
+    {
+      "input": "https://blog.naver.com/한글/12345",
+      "normalized": "https://blog.naver.com/%ED%95%9C%EA%B8%80/12345",
+      "note": "non-ASCII blog ID is percent-encoded in upper case"
+    },
+    {
+      "input": "  https://blog.naver.com/user/12345\n",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "surrounding whitespace is removed"
+    },
+    {
+      "input": "https://blog.naver.com/user",
+      "normalized": null,
+      "note": "blog home page, not an article"
+    },
+    {
+      "input": "https://blog.naver.com:/user/12345",
+      "normalized": null,
+      "note": "empty port"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?a=1;b=2",
+      "normalized": null,
+      "note": "semicolon in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%zz",
+      "normalized": null,
+      "note": "malformed percent escape in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%FF",
+      "normalized": null,
+      "note": "query part that does not decode to UTF-8"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?q=a\\",
+      "normalized": null,
+      "note": "backslash in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#a\u0000",
+      "normalized": null,
+      "note": "control character U+0000 in the fragment"
+    },
+    {
+      "input": "https://blog.naver.com/한글%2F12345",
+      "normalized": null,
+      "note": "encoded slash in the path after a non-ASCII blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver/?blogId=user&logNo=12345",
+      "normalized": null,
+      "note": "PostView path with a trailing slash"
+    },
+    {
+      "input": "\u001fhttps://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "U+001F is a control character, not whitespace"
+    },
+    {
+      "input": "https://blog.naver.com/user?log%4Eo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "parameter name is decoded before it is compared"
+    },
+    {
+      "input": "https://blog.naver.com/my_blog-1?logNo=12345",
+      "normalized": "https://blog.naver.com/my_blog-1/12345",
+      "note": "blog ID with underscore and hyphen"
+    },
+    {
+      "input": "HTTPS://BLOG.NAVER.COM/user/12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "scheme and desktop host in upper case"
+    },
+    {
+      "input": "  https://blog.naver.com/user/12345  ",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "surrounding spaces"
+    },
+    {
+      "input": "https://blog.naver.com",
+      "normalized": null,
+      "note": "no path"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=1&logNo=2",
+      "normalized": null,
+      "note": "logNo appears twice"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=1&%6CogNo=2",
+      "normalized": null,
+      "note": "encoded parameter name repeats logNo"
+    },
+    {
+      "input": "https://blog.naver.com/user?LOGNO=12345",
+      "normalized": null,
+      "note": "parameter names are case-sensitive"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=123+45",
+      "normalized": null,
+      "note": "plus in the query decodes to a space"
+    },
+    {
+      "input": "https://blog.naver.com/user#?logNo=12345",
+      "normalized": null,
+      "note": "logNo only in the fragment"
+    },
+    {
+      "input": "https://blog.naver.com/user?x=1#&logNo=12345",
+      "normalized": null,
+      "note": "logNo after the first # belongs to the fragment"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=user",
+      "normalized": null,
+      "note": "PostView without logNo"
+    },
+    {
+      "input": "https://blog.naver.com/user/000",
+      "normalized": null,
+      "note": "logNo is all zeros"
+    },
+    {
+      "input": "https://blog.naver.com/user/12a",
+      "normalized": null,
+      "note": "logNo is not all digits"
+    },
+    {
+      "input": "https://blog.naver.com/a/b/c",
+      "normalized": null,
+      "note": "three path segments"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345//",
+      "normalized": null,
+      "note": "two trailing slashes"
+    },
+    {
+      "input": "https://blog.naver.com/x/../user/12345",
+      "normalized": null,
+      "note": "dot-dot segment is not resolved"
+    },
+    {
+      "input": "https://blog.naver.com/_user/12345",
+      "normalized": null,
+      "note": "blog ID starts with an underscore"
+    },
+    {
+      "input": "http://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "not https"
+    },
+    {
+      "input": "http\u017f://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "long s U+017F in the scheme never matches s"
+    },
+    {
+      "input": "https:blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "missing slashes after the scheme"
+    },
+    {
+      "input": "https://blog.naver.com:443/user/12345",
+      "normalized": null,
+      "note": "port"
+    },
+    {
+      "input": "https://name@blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "user information"
+    },
+    {
+      "input": "https://blog.naver.com./user/12345",
+      "normalized": null,
+      "note": "trailing dot in the host"
+    },
+    {
+      "input": "https://blog%2Enaver.com/user/12345",
+      "normalized": null,
+      "note": "percent escape in the host"
+    },
+    {
+      "input": "https://blog\uff0enaver.com/user/12345",
+      "normalized": null,
+      "note": "full-width dot U+FF0E in the host"
+    },
+    {
+      "input": "https://blog.naver.com/user%2F1/12345",
+      "normalized": null,
+      "note": "encoded slash in the path"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#%zz",
+      "normalized": null,
+      "note": "malformed percent escape in the fragment"
+    },
+    {
+      "input": "https://evil.example\\@blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "backslash and user information trick"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?q=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "normalized": null,
+      "note": "far over 2048 bytes"
+    },
+    {
+      "input": "https://example.com/page",
+      "normalized": null,
+      "note": "host is not a Naver blog"
+    },
+    {
+      "input": "https://m.blog.naver.com/user/12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "mobile host article path"
+    },
+    {
+      "input": "",
+      "normalized": null,
+      "note": "empty string"
+    },
+    {
+      "input": "not a url",
+      "normalized": null,
+      "note": "plain text"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=fixture-user&logNo=225000000001&trackingCode=share",
+      "normalized": "https://blog.naver.com/fixture-user/225000000001",
+      "note": "PostView.naver with a tracking parameter"
+    },
+    {
+      "input": "https://m.blog.naver.com/PostView.naver?blogId=user&logNo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "mobile PostView.naver"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.nhn?blogId=user&logNo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "desktop PostView.nhn"
+    },
+    {
+      "input": "https://m.blog.naver.com/PostView.nhn?blogId=user&logNo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "mobile PostView.nhn"
+    },
+    {
+      "input": "https://m.blog.naver.com/user?logNo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "mobile host with logNo query"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=12345&Redirect=Log&from=share",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "logNo query before other parameters"
+    },
+    {
+      "input": "https://blog.naver.com/user/?logNo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "trailing slash with logNo query"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.nhn?blogId=user&logNo=12345&Redirect=Log",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "PostView.nhn with another parameter"
+    },
+    {
+      "input": "https://m.blog.naver.com/user",
+      "normalized": null,
+      "note": "mobile blog home page"
+    },
+    {
+      "input": "https://blog.naver.com/user/",
+      "normalized": null,
+      "note": "blog home page with a trailing slash"
+    },
+    {
+      "input": "https://blog.naver.com/user?Redirect=Log",
+      "normalized": null,
+      "note": "blog home page with only another parameter"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=",
+      "normalized": null,
+      "note": "logNo query without a value"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=abc",
+      "normalized": null,
+      "note": "logNo query is not digits"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=000",
+      "normalized": null,
+      "note": "logNo query is all zeros"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.nhn?blogId=user",
+      "normalized": null,
+      "note": "PostView.nhn without logNo"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.nhn?logNo=12345",
+      "normalized": null,
+      "note": "PostView.nhn without blogId"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.nhn?blogId=user&blogId=other&logNo=12345",
+      "normalized": null,
+      "note": "PostView.nhn with blogId twice"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.nhn?blogId=user&logNo=12345&logNo=12346",
+      "normalized": null,
+      "note": "PostView.nhn with logNo twice"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=user&logNo=12345&logNo=12346",
+      "normalized": null,
+      "note": "PostView.naver with logNo twice"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.nhn/?logNo=12345",
+      "normalized": null,
+      "note": "PostView.nhn is not a blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345/extra",
+      "normalized": null,
+      "note": "extra path segment after the article"
+    },
+    {
+      "input": "https://example.com/user?logNo=12345",
+      "normalized": null,
+      "note": "unsupported host with logNo query"
+    },
+    {
+      "input": "https://blog.naver.com.example.com/user?logNo=12345",
+      "normalized": null,
+      "note": "lookalike host that only starts like Naver"
+    },
+    {
+      "input": "https://example.com/PostView.nhn?blogId=user&logNo=12345",
+      "normalized": null,
+      "note": "unsupported host with PostView.nhn"
+    },
+    {
+      "input": "http://blog.naver.com/user?logNo=12345",
+      "normalized": null,
+      "note": "not https, logNo query form"
+    },
+    {
+      "input": "https://blog.naver.com:8443/user?logNo=12345",
+      "normalized": null,
+      "note": "port with logNo query"
+    },
+    {
+      "input": "https://blog.naver.com/user%2F12345?logNo=12345",
+      "normalized": null,
+      "note": "encoded slash inside the blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/..?logNo=12345",
+      "normalized": null,
+      "note": "dot-dot as the blog ID"
+    },
+    {
+      "input": "https://example.com/fixture-user/225000000001",
+      "normalized": null,
+      "note": "unsupported host with an article path"
+    },
+    {
+      "input": "\n\t https://blog.naver.com/user/12345 \r\n",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "newline and tab around the URL are removed"
+    },
+    {
+      "input": "\u3000https://blog.naver.com/user/12345\u3000",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "ideographic space U+3000 around the URL is removed"
+    },
+    {
+      "input": "\u0085https://blog.naver.com/user/12345\u0085",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "U+0085 is White_Space and is removed"
+    },
+    {
+      "input": "\ufeffhttps://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "byte order mark U+FEFF is not White_Space"
+    },
+    {
+      "input": "   ",
+      "normalized": null,
+      "note": "only spaces"
+    },
+    {
+      "input": "https://blog.naver.com/user/ 12345",
+      "normalized": null,
+      "note": "space inside the path"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=a\tb",
+      "normalized": null,
+      "note": "tab inside the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#a\u007fb",
+      "normalized": null,
+      "note": "DEL U+007F in the fragment"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#\u0000",
+      "normalized": null,
+      "note": "NUL in the fragment"
+    },
+    {
+      "input": "HtTpS://BlOg.NaVeR.CoM/user/12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "scheme and host in mixed case"
+    },
+    {
+      "input": "https://M.BLOG.NAVER.COM/user/12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "mobile host in upper case"
+    },
+    {
+      "input": "https://blog.naver.c\u043em/user/12345",
+      "normalized": null,
+      "note": "Cyrillic o U+043E in the host"
+    },
+    {
+      "input": "https://www.blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "extra www label"
+    },
+    {
+      "input": "https://blog.naver.com.example.com/user/12345",
+      "normalized": null,
+      "note": "host only starts like Naver"
+    },
+    {
+      "input": "https://xblog.naver.com/user/12345",
+      "normalized": null,
+      "note": "extra letter before the host"
+    },
+    {
+      "input": "https://blog.naver.com@evil.example/user/12345",
+      "normalized": null,
+      "note": "real host comes after the at sign"
+    },
+    {
+      "input": "https://evil.example#@blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "host ends at the hash sign"
+    },
+    {
+      "input": "https://blog.naver.com?logNo=12345",
+      "normalized": null,
+      "note": "query right after the host, no path"
+    },
+    {
+      "input": "https://blog.naver.com#/user/12345",
+      "normalized": null,
+      "note": "fragment right after the host, no path"
+    },
+    {
+      "input": "https://blog.naver.com/",
+      "normalized": null,
+      "note": "path is only a slash"
+    },
+    {
+      "input": "https://blog.naver.com/?logNo=12345",
+      "normalized": null,
+      "note": "path is only a slash, no blog ID"
+    },
+    {
+      "input": "https:///blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "empty host"
+    },
+    {
+      "input": "//blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "no scheme"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#@evil.example",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "at sign in the fragment does not change the host"
+    },
+    {
+      "input": "https://blog.naver.com/user%2f1/12345",
+      "normalized": null,
+      "note": "lower-case %2f in the path"
+    },
+    {
+      "input": "https://blog.naver.com/user%5C1/12345",
+      "normalized": null,
+      "note": "encoded backslash %5C in the path"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345%5c",
+      "normalized": null,
+      "note": "lower-case %5c at the end of the path"
+    },
+    {
+      "input": "https://blog.naver.com/%75ser/%31%32345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "path is percent-decoded before it is split"
+    },
+    {
+      "input": "https://blog.naver.com/PostView%2Enaver?blogId=user&logNo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "path that decodes to exactly /PostView.naver"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.NAVER?blogId=user&logNo=12345",
+      "normalized": null,
+      "note": "PostView path is case-sensitive"
+    },
+    {
+      "input": "https://blog.naver.com/./user/12345",
+      "normalized": null,
+      "note": "dot segment is not resolved, so there are three segments"
+    },
+    {
+      "input": "https://blog.naver.com//user/12345",
+      "normalized": null,
+      "note": "double slash after the host gives an empty segment"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?next=%2Fa%2Fb",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "encoded slash is allowed in the query"
+    },
+    {
+      "input": "https://blog.naver.com/%FF/12345",
+      "normalized": null,
+      "note": "path escape is not valid UTF-8"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345%",
+      "normalized": null,
+      "note": "percent at the end of the path"
+    },
+    {
+      "input": "https://blog.naver.com/user/%4/12345",
+      "normalized": null,
+      "note": "percent followed by only one hex digit"
+    },
+    {
+      "input": "https://blog.naver.com/한글블로그/12345",
+      "normalized": "https://blog.naver.com/%ED%95%9C%EA%B8%80%EB%B8%94%EB%A1%9C%EA%B7%B8/12345",
+      "note": "Korean blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/%ED%95%9C%EA%B8%80/12345",
+      "normalized": "https://blog.naver.com/%ED%95%9C%EA%B8%80/12345",
+      "note": "percent-encoded Korean blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#a;b",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "semicolon is allowed in the fragment"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "empty query"
+    },
+    {
+      "input": "https://blog.naver.com/user?&&logNo=12345&",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "empty query parts are ignored"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=12345&x=a=b",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "equals sign inside a value is kept"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo",
+      "normalized": null,
+      "note": "parameter without equals sign has an empty value"
+    },
+    {
+      "input": "https://blog.naver.com/user?log+No=12345",
+      "normalized": null,
+      "note": "plus in a parameter name decodes to a space"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=%31%32%33",
+      "normalized": "https://blog.naver.com/user/123",
+      "note": "parameter value is percent-decoded"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=12345&logNo=12345",
+      "normalized": null,
+      "note": "logNo twice with the same value"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=00012345",
+      "normalized": "https://blog.naver.com/user/00012345",
+      "note": "logNo query with leading zeros"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?BlogId=user&logNo=12345",
+      "normalized": null,
+      "note": "blogId parameter name is case-sensitive"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=user&blogId=user&logNo=12345",
+      "normalized": null,
+      "note": "blogId twice with the same value"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=_user&logNo=12345",
+      "normalized": null,
+      "note": "blogId in the query starts with an underscore"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=us+er&logNo=12345",
+      "normalized": null,
+      "note": "plus in the blogId query decodes to a space"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=%ED%95%9C%EA%B8%80&logNo=12345",
+      "normalized": "https://blog.naver.com/%ED%95%9C%EA%B8%80/12345",
+      "note": "percent-encoded Korean blogId in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%",
+      "normalized": null,
+      "note": "percent at the end of the query"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=user&logNo=12345&x=%FF",
+      "normalized": null,
+      "note": "another PostView parameter is not valid UTF-8"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=\\y",
+      "normalized": null,
+      "note": "backslash in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#a\\b",
+      "normalized": null,
+      "note": "backslash in the fragment"
+    },
+    {
+      "input": "https://blog.naver.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/12345",
+      "normalized": "https://blog.naver.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/12345",
+      "note": "blog ID of exactly 64 characters"
+    },
+    {
+      "input": "https://blog.naver.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/12345",
+      "normalized": null,
+      "note": "blog ID of 65 characters"
+    },
+    {
+      "input": "https://blog.naver.com/𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀/12345",
+      "normalized": "https://blog.naver.com/%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80%F0%A0%80%80/12345",
+      "note": "64 rare characters, counted as characters not UTF-16 units"
+    },
+    {
+      "input": "https://blog.naver.com/𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀𠀀/12345",
+      "normalized": null,
+      "note": "65 rare characters"
+    },
+    {
+      "input": "https://blog.naver.com/\uff11\uff12\uff13/12345",
+      "normalized": "https://blog.naver.com/%EF%BC%91%EF%BC%92%EF%BC%93/12345",
+      "note": "full-width digits are Unicode numbers in a blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/-user/12345",
+      "normalized": null,
+      "note": "blog ID starts with a hyphen"
+    },
+    {
+      "input": "https://blog.naver.com/user.name/12345",
+      "normalized": null,
+      "note": "dot in the blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/us%20er/12345",
+      "normalized": null,
+      "note": "space in the blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/user/11111111111111111111",
+      "normalized": "https://blog.naver.com/user/11111111111111111111",
+      "note": "logNo of exactly 20 digits"
+    },
+    {
+      "input": "https://blog.naver.com/user/111111111111111111111",
+      "normalized": null,
+      "note": "logNo of 21 digits"
+    },
+    {
+      "input": "https://blog.naver.com/user/00000000000000000000",
+      "normalized": null,
+      "note": "logNo of 20 zeros"
+    },
+    {
+      "input": "https://blog.naver.com/user/\uff11\uff12\uff13\uff14\uff15",
+      "normalized": null,
+      "note": "full-width digits are not ASCII digits in logNo"
+    },
+    {
+      "input": "https://blog.naver.com/user/%2012345",
+      "normalized": null,
+      "note": "logNo decodes to a leading space"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?q=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "exactly 2048 bytes"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?q=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "normalized": null,
+      "note": "2049 bytes"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "Korean fragment of 2047 bytes"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가",
+      "normalized": null,
+      "note": "Korean fragment of 2050 bytes, fewer than 2048 characters"
+    },
+    {
+      "input": "   https://blog.naver.com/user/12345?q=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   ",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "exactly 2048 bytes after whitespace is removed"
+    },
+    {
+      "input": "https://m.blog.naver.com/fixture-user/225000000001/?from=share#photos",
+      "normalized": "https://blog.naver.com/fixture-user/225000000001",
+      "note": "shared fixture article from the mobile host with query and fragment"
+    },
+    {
+      "input": "http://blog.naver.com/fixture-user/225000000001",
+      "normalized": null,
+      "note": "not https, article path"
+    },
+    {
+      "input": "https://blog.naver.com/fixture-user",
+      "normalized": null,
+      "note": "fixture blog home page"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=12345&logNo=12346",
+      "normalized": null,
+      "note": "logNo query twice with different values"
+    },
+    {
+      "input": "https://blog.naver.com/another-user/225000000003",
+      "normalized": "https://blog.naver.com/another-user/225000000003",
+      "note": "another valid article used by the key conflict test"
+    },
+    {
+      "input": "https://blog.naver.com/user/1",
+      "normalized": "https://blog.naver.com/user/1",
+      "note": "desktop article path with logNo 1"
+    },
+    {
+      "input": "https://blog.naver.com:/user/1",
+      "normalized": null,
+      "note": "empty port, short article path"
+    },
+    {
+      "input": "http://blog.naver.com/user/1",
+      "normalized": null,
+      "note": "not https, short article path"
+    },
+    {
+      "input": " https://m.blog.naver.com/user/1 ",
+      "normalized": "https://blog.naver.com/user/1",
+      "note": "mobile host with surrounding spaces and logNo 1"
+    },
+    {
+      "input": "https://blog.naver.com:abc/user/1",
+      "normalized": null,
+      "note": "non-numeric port"
+    },
+    {
+      "input": "https://[blog.naver.com/user/1",
+      "normalized": null,
+      "note": "unbalanced bracket in the host"
+    },
+    {
+      "input": "https://example.com/",
+      "normalized": null,
+      "note": "unsupported host with only a slash"
+    },
+    {
+      "input": "https://blog.naver.com.evil.example/user/1",
+      "normalized": null,
+      "note": "host only starts like Naver"
+    },
+    {
+      "input": "https://evil.example/?u=https://blog.naver.com/user/1",
+      "normalized": null,
+      "note": "Naver URL only inside a query parameter"
+    },
+    {
+      "input": "https://user@blog.naver.com/user/1",
+      "normalized": null,
+      "note": "user information"
+    },
+    {
+      "input": "https://evil.example\\@blog.naver.com/user/1",
+      "normalized": null,
+      "note": "backslash before an at sign"
+    },
+    {
+      "input": "https://blog.naver.com:443/user/1",
+      "normalized": null,
+      "note": "port 443"
+    },
+    {
+      "input": "https://blog.naver.com./user/1",
+      "normalized": null,
+      "note": "trailing dot in the host, short article path"
+    },
+    {
+      "input": "https://bl\tog.naver.com/user/1",
+      "normalized": null,
+      "note": "tab inside the host"
+    },
+    {
+      "input": "https:blog.naver.com/user/1",
+      "normalized": null,
+      "note": "missing slashes after the scheme, short article path"
+    },
+    {
+      "input": "https://blog.naver.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "normalized": null,
+      "note": "2049 bytes and only a blog ID path"
+    },
+    {
+      "input": "https://m.blog.naver.com/user/1",
+      "normalized": "https://blog.naver.com/user/1",
+      "note": "mobile host with logNo 1"
+    },
+    {
+      "input": "HTTPS://BLOG.NAVER.COM/user/1",
+      "normalized": "https://blog.naver.com/user/1",
+      "note": "scheme and host in upper case with logNo 1"
+    },
+    {
+      "input": "  https://blog.naver.com/user/1\n",
+      "normalized": "https://blog.naver.com/user/1",
+      "note": "spaces and newline around the URL"
+    },
+    {
+      "input": "https://blog.naver.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "normalized": null,
+      "note": "exactly 2048 bytes, but a blog ID path is not an article"
+    },
+    {
+      "input": "blog.naver.com/user/1",
+      "normalized": null,
+      "note": "no scheme"
+    },
+    {
+      "input": "//blog.naver.com/user/1",
+      "normalized": null,
+      "note": "scheme-relative URL"
+    },
+    {
+      "input": "ftp://blog.naver.com/user/1",
+      "normalized": null,
+      "note": "ftp scheme"
+    },
+    {
+      "input": "https://@blog.naver.com/user/1",
+      "normalized": null,
+      "note": "empty user information"
+    },
+    {
+      "input": "https://:@blog.naver.com/user/1",
+      "normalized": null,
+      "note": "empty user name and password"
+    },
+    {
+      "input": "https://user:pass@blog.naver.com/user/1",
+      "normalized": null,
+      "note": "user name and password"
+    },
+    {
+      "input": "https://blog.naver.com@evil.example/user/1",
+      "normalized": null,
+      "note": "Naver host written as user information"
+    },
+    {
+      "input": "https://blog.naver.com/user\\1",
+      "normalized": null,
+      "note": "backslash in the path"
+    },
+    {
+      "input": "https:\\\\blog.naver.com/user/1",
+      "normalized": null,
+      "note": "backslashes instead of slashes"
+    },
+    {
+      "input": "https://blog.naver.com:0/user/1",
+      "normalized": null,
+      "note": "port 0"
+    },
+    {
+      "input": "https://blog.naver.com:99999/user/1",
+      "normalized": null,
+      "note": "port out of range"
+    },
+    {
+      "input": "https://m.blog.naver.com:443/user/1",
+      "normalized": null,
+      "note": "mobile host with a port"
+    },
+    {
+      "input": "https://blog.naver.com%2f.evil.example/user/1",
+      "normalized": null,
+      "note": "encoded slash in the host"
+    },
+    {
+      "input": "https://\uff42\uff4c\uff4f\uff47.naver.com/user/1",
+      "normalized": null,
+      "note": "full-width letters in the host"
+    },
+    {
+      "input": "https://blog.naver.com /user/1",
+      "normalized": null,
+      "note": "space after the host"
+    },
+    {
+      "input": "https://[::1]/user/1",
+      "normalized": null,
+      "note": "IPv6 address as the host"
+    },
+    {
+      "input": "https://evil.example[blog.naver.com]/user/1",
+      "normalized": null,
+      "note": "another host before brackets"
+    },
+    {
+      "input": "https://evil.example#@blog.naver.com/user/1",
+      "normalized": null,
+      "note": "another host before a fragment"
+    },
+    {
+      "input": "https://evil.example?@blog.naver.com/user/1",
+      "normalized": null,
+      "note": "another host before a query"
+    },
+    {
+      "input": "\u0000https://blog.naver.com/user/1",
+      "normalized": null,
+      "note": "NUL before the URL"
+    },
+    {
+      "input": "https://blog.naver.com/user/1\u0000",
+      "normalized": null,
+      "note": "NUL after the URL"
+    },
+    {
+      "input": "https://blog.naver.com/user/1\nhttps://evil.example/",
+      "normalized": null,
+      "note": "newline between two URLs"
+    },
+    {
+      "input": "https://blog.\rnaver.com/user/1",
+      "normalized": null,
+      "note": "carriage return inside the host"
+    },
+    {
+      "input": "https://blog.naver.com/user/\u007f1",
+      "normalized": null,
+      "note": "DEL inside the path"
+    },
+    {
+      "input": "https://blog.naver.com/user\u001f/1",
+      "normalized": null,
+      "note": "U+001F inside the path"
+    },
+    {
+      "input": "https://blog.naver.com/長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長",
+      "normalized": null,
+      "note": "2051 bytes, fewer than 2048 characters, and only a blog ID path"
+    },
+    {
+      "input": "https://Blog.Naver.COM/user/1",
+      "normalized": "https://blog.naver.com/user/1",
+      "note": "host in mixed case with logNo 1"
+    },
+    {
+      "input": "\u3000https://blog.naver.com/user/1\u3000",
+      "normalized": "https://blog.naver.com/user/1",
+      "note": "ideographic spaces around the URL with logNo 1"
+    },
+    {
+      "input": "\t\r\n https://m.blog.naver.com/user/1 \r\n",
+      "normalized": "https://blog.naver.com/user/1",
+      "note": "tab and line breaks around the mobile URL"
+    },
+    {
+      "input": "https://blog.naver.com/user/1?q=한글&a=b#frag",
+      "normalized": "https://blog.naver.com/user/1",
+      "note": "raw Korean characters in the query are allowed"
+    },
+    {
+      "input": "https://blog.naver.com/長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長長",
+      "normalized": null,
+      "note": "exactly 2048 bytes, but a blog ID path is not an article"
+    },
+    {
+      "input": "\u000bhttps://blog.naver.com/user/12345\u000b",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space line tabulation around the URL is removed"
+    },
+    {
+      "input": "\fhttps://blog.naver.com/user/12345\f",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space form feed around the URL is removed"
+    },
+    {
+      "input": "\u00a0https://blog.naver.com/user/12345\u00a0",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space no-break space around the URL is removed"
+    },
+    {
+      "input": "\u1680https://blog.naver.com/user/12345\u1680",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space ogham space mark around the URL is removed"
+    },
+    {
+      "input": "\u2000https://blog.naver.com/user/12345\u2000",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space en quad around the URL is removed"
+    },
+    {
+      "input": "\u2001https://blog.naver.com/user/12345\u2001",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space em quad around the URL is removed"
+    },
+    {
+      "input": "\u2002https://blog.naver.com/user/12345\u2002",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space en space around the URL is removed"
+    },
+    {
+      "input": "\u2003https://blog.naver.com/user/12345\u2003",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space em space around the URL is removed"
+    },
+    {
+      "input": "\u2004https://blog.naver.com/user/12345\u2004",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space three-per-em space around the URL is removed"
+    },
+    {
+      "input": "\u2005https://blog.naver.com/user/12345\u2005",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space four-per-em space around the URL is removed"
+    },
+    {
+      "input": "\u2006https://blog.naver.com/user/12345\u2006",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space six-per-em space around the URL is removed"
+    },
+    {
+      "input": "\u2007https://blog.naver.com/user/12345\u2007",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space figure space around the URL is removed"
+    },
+    {
+      "input": "\u2008https://blog.naver.com/user/12345\u2008",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space punctuation space around the URL is removed"
+    },
+    {
+      "input": "\u2009https://blog.naver.com/user/12345\u2009",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space thin space around the URL is removed"
+    },
+    {
+      "input": "\u200ahttps://blog.naver.com/user/12345\u200a",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space hair space around the URL is removed"
+    },
+    {
+      "input": "\u2028https://blog.naver.com/user/12345\u2028",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space line separator around the URL is removed"
+    },
+    {
+      "input": "\u2029https://blog.naver.com/user/12345\u2029",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space paragraph separator around the URL is removed"
+    },
+    {
+      "input": "\u202fhttps://blog.naver.com/user/12345\u202f",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space narrow no-break space around the URL is removed"
+    },
+    {
+      "input": "\u205fhttps://blog.naver.com/user/12345\u205f",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "White_Space medium mathematical space around the URL is removed"
+    },
+    {
+      "input": "\u001chttps://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "U+001C is a control character, not whitespace"
+    },
+    {
+      "input": "\u001dhttps://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "U+001D is a control character, not whitespace"
+    },
+    {
+      "input": "\u001ehttps://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "U+001E is a control character, not whitespace"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345\u001f",
+      "normalized": null,
+      "note": "U+001F after the URL is not removed"
+    },
+    {
+      "input": "\u007fhttps://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "DEL before the URL is not removed"
+    },
+    {
+      "input": "\u180ehttps://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "Mongolian vowel separator U+180E is not White_Space"
+    },
+    {
+      "input": "\u200bhttps://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "zero width space U+200B before the URL"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345\u200b",
+      "normalized": null,
+      "note": "zero width space U+200B after the URL"
+    },
+    {
+      "input": "\u3000",
+      "normalized": null,
+      "note": "only an ideographic space"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345 https://evil.example",
+      "normalized": null,
+      "note": "second URL after a space"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=a b",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "raw space inside the query is allowed"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#\u0080",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "C1 control U+0080 is not in the forbidden range"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=\u009f",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "C1 control U+009F in the query is not in the forbidden range"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=\u001f",
+      "normalized": null,
+      "note": "U+001F inside the query"
+    },
+    {
+      "input": "https://blog\u0000.naver.com/user/12345",
+      "normalized": null,
+      "note": "NUL inside the host"
+    },
+    {
+      "input": "HTTP://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "upper-case http is still not https"
+    },
+    {
+      "input": "HTTP\u017f://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "long s in an upper-case scheme"
+    },
+    {
+      "input": "https:/blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "only one slash after the scheme"
+    },
+    {
+      "input": "https//blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "missing colon after the scheme"
+    },
+    {
+      "input": "javascript:alert(1)//https://blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "javascript scheme that mentions the Naver URL"
+    },
+    {
+      "input": "https://",
+      "normalized": null,
+      "note": "scheme only"
+    },
+    {
+      "input": "https://blog.naver.com:443@evil.example/user/12345",
+      "normalized": null,
+      "note": "port-looking text before an at sign"
+    },
+    {
+      "input": "https://blog.naver.com%40evil.example/user/12345",
+      "normalized": null,
+      "note": "encoded at sign in the host"
+    },
+    {
+      "input": "https://blog.naver.com%2Fuser/12345",
+      "normalized": null,
+      "note": "encoded slash in the host"
+    },
+    {
+      "input": "https://blog.naver.com:",
+      "normalized": null,
+      "note": "empty port and no path"
+    },
+    {
+      "input": "https://m.blog.naver.com:/user/12345",
+      "normalized": null,
+      "note": "empty port on the mobile host"
+    },
+    {
+      "input": "https://blog\u3002naver.com/user/12345",
+      "normalized": null,
+      "note": "ideographic full stop U+3002 in the host"
+    },
+    {
+      "input": "https://xn--blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "punycode-looking label before the host"
+    },
+    {
+      "input": "https://blogxnaverxcom/user/12345",
+      "normalized": null,
+      "note": "dots in the host are literal"
+    },
+    {
+      "input": "https://blog-naver.com/user/12345",
+      "normalized": null,
+      "note": "hyphen instead of a dot in the host"
+    },
+    {
+      "input": "https://m.m.blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "mobile label twice"
+    },
+    {
+      "input": "https://mblog.naver.com/user/12345",
+      "normalized": null,
+      "note": "mobile label without the dot"
+    },
+    {
+      "input": "https://127.0.0.1/user/12345",
+      "normalized": null,
+      "note": "IPv4 address as the host"
+    },
+    {
+      "input": "https://naver.me/abc",
+      "normalized": null,
+      "note": "Naver short link host"
+    },
+    {
+      "input": "https://evil.example/@blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "Naver host written inside the path"
+    },
+    {
+      "input": "https://evil.example/blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "Naver host as the first path segment"
+    },
+    {
+      "input": "https://?x=blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "empty host before a query"
+    },
+    {
+      "input": "https://#blog.naver.com/user/12345",
+      "normalized": null,
+      "note": "empty host before a fragment"
+    },
+    {
+      "input": "https://blog.naver.com/user%2F12345",
+      "normalized": null,
+      "note": "encoded slash joins blog ID and logNo"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345%2F",
+      "normalized": null,
+      "note": "encoded slash at the end of the path"
+    },
+    {
+      "input": "https://blog.naver.com/user%5c/12345",
+      "normalized": null,
+      "note": "lower-case encoded backslash after the blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345%252F",
+      "normalized": null,
+      "note": "double-encoded slash leaves a percent in logNo"
+    },
+    {
+      "input": "https://blog.naver.com/us%25er/12345",
+      "normalized": null,
+      "note": "encoded percent sign inside the blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/user%00/12345",
+      "normalized": null,
+      "note": "encoded NUL inside the blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/user%0A/12345",
+      "normalized": null,
+      "note": "encoded newline after the blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345%0A",
+      "normalized": null,
+      "note": "encoded newline after logNo"
+    },
+    {
+      "input": "https://blog.naver.com/%2e%2e/12345",
+      "normalized": null,
+      "note": "encoded dot-dot as the blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/%2E/12345",
+      "normalized": null,
+      "note": "encoded dot as the blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/user//12345",
+      "normalized": null,
+      "note": "empty segment between blog ID and logNo"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345/",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "one trailing slash after the article path"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345/?logNo=999",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "logNo in the path wins, the query logNo is ignored"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?logNo=1&logNo=2",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "repeated logNo in the query is ignored when the path has logNo"
+    },
+    {
+      "input": "https://blog.naver.com/User/12345",
+      "normalized": "https://blog.naver.com/User/12345",
+      "note": "blog ID keeps its letter case"
+    },
+    {
+      "input": "https://blog.naver.com/a/1",
+      "normalized": "https://blog.naver.com/a/1",
+      "note": "shortest blog ID and logNo"
+    },
+    {
+      "input": "https://blog.naver.com/1/12345",
+      "normalized": "https://blog.naver.com/1/12345",
+      "note": "blog ID that starts with a digit"
+    },
+    {
+      "input": "https://blog.naver.com/user-/12345",
+      "normalized": "https://blog.naver.com/user-/12345",
+      "note": "blog ID that ends with a hyphen"
+    },
+    {
+      "input": "https://blog.naver.com/us_er-1/12345",
+      "normalized": "https://blog.naver.com/us_er-1/12345",
+      "note": "blog ID with underscore and hyphen in the middle"
+    },
+    {
+      "input": "https://blog.naver.com/a%2Db%5Fc/12345",
+      "normalized": "https://blog.naver.com/a-b_c/12345",
+      "note": "encoded hyphen and underscore are decoded and written plainly"
+    },
+    {
+      "input": "https://blog.naver.com/%ed%95%9c%ea%b8%80/12345",
+      "normalized": "https://blog.naver.com/%ED%95%9C%EA%B8%80/12345",
+      "note": "lower-case hex in the path is written in upper case"
+    },
+    {
+      "input": "https://blog.naver.com/%C0%AF/12345",
+      "normalized": null,
+      "note": "overlong UTF-8 encoding of a slash"
+    },
+    {
+      "input": "https://blog.naver.com/%ED%A0%80/12345",
+      "normalized": null,
+      "note": "UTF-8 encoded surrogate in the path"
+    },
+    {
+      "input": "https://blog.naver.com/%F4%90%80%80/12345",
+      "normalized": null,
+      "note": "UTF-8 sequence above U+10FFFF in the path"
+    },
+    {
+      "input": "https://blog.naver.com/%E0%A4/12345",
+      "normalized": null,
+      "note": "truncated UTF-8 sequence in the path"
+    },
+    {
+      "input": "https://blog.naver.com/user?=12345&logNo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "parameter with an empty name is ignored"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=12345?x=1",
+      "normalized": null,
+      "note": "second question mark belongs to the logNo value"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=12345=6",
+      "normalized": null,
+      "note": "equals sign inside the logNo value"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=12345%0A",
+      "normalized": null,
+      "note": "encoded newline after logNo in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=111111111111111111111",
+      "normalized": null,
+      "note": "logNo query of 21 digits"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=11111111111111111111",
+      "normalized": "https://blog.naver.com/user/11111111111111111111",
+      "note": "logNo query of exactly 20 digits"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=12345#",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "empty fragment"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "empty fragment after an article path"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?#frag",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "empty query before a fragment"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%3B",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "encoded semicolon is allowed in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%5C",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "encoded backslash is allowed in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?next=%2f",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "lower-case encoded slash is allowed in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#%2F",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "encoded slash is allowed in the fragment"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=1&y=2#z",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "other parameters and the fragment are ignored"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?fromRss=true&trackingCode=rss",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "RSS tracking parameters"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?redirect=https://evil.example/",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "URL as the value of an ignored parameter"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#https://evil.example",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "URL inside the fragment"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?a+b=c+d",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "plus signs in an ignored parameter"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#%FF",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "fragment is not decoded, so %FF there is harmless"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=12345;",
+      "normalized": null,
+      "note": "semicolon at the end of the query"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=12345;x=1",
+      "normalized": null,
+      "note": "semicolon inside a logNo query"
+    },
+    {
+      "input": "https://blog.naver.com/user;x/12345",
+      "normalized": null,
+      "note": "semicolon in the blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/user?log%4eo=12345",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "lower-case hex in a parameter name"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%C0%AF",
+      "normalized": null,
+      "note": "overlong UTF-8 in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%ED%A0%80",
+      "normalized": null,
+      "note": "UTF-8 encoded surrogate in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%E0%A4",
+      "normalized": null,
+      "note": "truncated UTF-8 sequence in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345#%",
+      "normalized": null,
+      "note": "percent at the end of the fragment"
+    },
+    {
+      "input": "https://blog.naver.com%/user/12345",
+      "normalized": null,
+      "note": "percent in the host"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%\uff11\uff11",
+      "normalized": null,
+      "note": "percent followed by full-width digits"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%+1",
+      "normalized": null,
+      "note": "percent followed by a plus sign and a digit"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%-1",
+      "normalized": null,
+      "note": "percent followed by a minus sign and a digit"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=% 1",
+      "normalized": null,
+      "note": "percent followed by a space and a digit"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?x=%4e%4E",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "lower-case and upper-case hex digits are both valid"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=user&logNo=12345#x",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "PostView.naver with a fragment"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=user&logNo=12345&redirect=Dlog&widgetTypeCall=true&noTrackingCode=true&directAccess=false",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "PostView.naver with typical share parameters"
+    },
+    {
+      "input": "https://m.blog.naver.com/PostView.naver?blogId=user&logNo=12345&navType=by",
+      "normalized": "https://blog.naver.com/user/12345",
+      "note": "mobile PostView.naver with a navigation parameter"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=한글&logNo=12345",
+      "normalized": "https://blog.naver.com/%ED%95%9C%EA%B8%80/12345",
+      "note": "raw Korean blogId in the PostView query"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=&logNo=12345",
+      "normalized": null,
+      "note": "empty blogId in the PostView query"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.naver?blogId=user&logNo=",
+      "normalized": null,
+      "note": "empty logNo in the PostView query"
+    },
+    {
+      "input": "https://blog.naver.com/PostView.nhn?blogId=user&logNo=000",
+      "normalized": null,
+      "note": "all-zero logNo in the PostView query"
+    },
+    {
+      "input": "https://blog.naver.com/PostList.naver?blogId=user&logNo=12345",
+      "normalized": null,
+      "note": "PostList.naver is not a PostView path"
+    },
+    {
+      "input": "https://blog.naver.com/postview.naver?blogId=user&logNo=12345",
+      "normalized": null,
+      "note": "lower-case PostView path"
+    },
+    {
+      "input": "https://blog.naver.com/가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가/12345",
+      "normalized": "https://blog.naver.com/%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80%EA%B0%80/12345",
+      "note": "64 Korean characters, counted as characters not bytes"
+    },
+    {
+      "input": "https://blog.naver.com/가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가가/12345",
+      "normalized": null,
+      "note": "65 Korean characters"
+    },
+    {
+      "input": "https://blog.naver.com/\u00b2/12345",
+      "normalized": "https://blog.naver.com/%C2%B2/12345",
+      "note": "superscript two is a Unicode number (category No)"
+    },
+    {
+      "input": "https://blog.naver.com/\u2167/12345",
+      "normalized": "https://blog.naver.com/%E2%85%A7/12345",
+      "note": "Roman numeral eight is a Unicode number (category Nl)"
+    },
+    {
+      "input": "https://blog.naver.com/\u0661\u0662\u0663/12345",
+      "normalized": "https://blog.naver.com/%D9%A1%D9%A2%D9%A3/12345",
+      "note": "Arabic-Indic digits are Unicode numbers in a blog ID"
+    },
+    {
+      "input": "https://blog.naver.com/a\u0301/12345",
+      "normalized": null,
+      "note": "combining mark U+0301 is neither a letter nor a number"
+    },
+    {
+      "input": "https://blog.naver.com/😀/12345",
+      "normalized": null,
+      "note": "emoji is neither a letter nor a number"
+    },
+    {
+      "input": "https://blog.naver.com/user/\u0661\u0662\u0663",
+      "normalized": null,
+      "note": "Arabic-Indic digits are not ASCII digits in logNo"
+    },
+    {
+      "input": "https://blog.naver.com/user/12\u00b2",
+      "normalized": null,
+      "note": "superscript two is not an ASCII digit in logNo"
+    },
+    {
+      "input": "https://blog.naver.com/user/00000000000000000001",
+      "normalized": "https://blog.naver.com/user/00000000000000000001",
+      "note": "20-digit logNo with leading zeros, not all zeros"
+    },
+    {
+      "input": "https://blog.naver.com/user/10",
+      "normalized": "https://blog.naver.com/user/10",
+      "note": "logNo with a zero that is not leading"
+    },
+    {
+      "input": "https://blog.naver.com/user/0",
+      "normalized": null,
+      "note": "logNo is a single zero"
+    },
+    {
+      "input": "https://blog.naver.com/user/00",
+      "normalized": null,
+      "note": "logNo is two zeros"
+    },
+    {
+      "input": "%",
+      "normalized": null,
+      "note": "single percent sign"
+    },
+    {
+      "input": "\u0000",
+      "normalized": null,
+      "note": "single NUL"
+    },
+    {
+      "input": "https://%",
+      "normalized": null,
+      "note": "percent as the host"
+    },
+    {
+      "input": "https://blog.naver.com/%ZZ/12345",
+      "normalized": null,
+      "note": "percent followed by non-hex letters"
+    },
+    {
+      "input": "https://blog.naver.com/%E0%A4%A/12345",
+      "normalized": null,
+      "note": "truncated percent escape after a UTF-8 lead byte"
+    },
+    {
+      "input": "https://blog.naver.com/user?logNo=%E0%A4%A",
+      "normalized": null,
+      "note": "truncated percent escape in the query"
+    },
+    {
+      "input": "https://blog.naver.com/user/12345?%=%",
+      "normalized": null,
+      "note": "percent signs as parameter name and value"
+    },
+    {
+      "input": "https://blog.naver.com/%E0%E0%E0",
+      "normalized": null,
+      "note": "repeated incomplete UTF-8 sequences"
+    }
+  ]
+}

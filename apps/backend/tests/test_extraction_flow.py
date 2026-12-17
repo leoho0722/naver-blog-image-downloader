@@ -46,15 +46,13 @@ SKIPPED_EVENT = "extraction_skipped"
 # 任務文件不存在時，略過紀錄的 reason
 SKIPPED_REASON_JOB_NOT_PROCESSING = "job_not_processing"
 # 網址不合格時，提交入口回的固定錯誤訊息（照規格逐字寫出，不從程式匯入，改了程式的訊息測試才會失敗）
-BLOG_URL_REJECTED_ERROR = "blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。"
+BLOG_URL_REJECTED_ERROR = "請貼上單篇 Naver 部落格文章的網址。"
 # 網址缺少（沒帶、null、空字串）時，提交入口回的錯誤訊息
 BLOG_URL_MISSING_ERROR = "缺少 blog_url 參數"
-# 長度邊界測試資料的開頭：23 個字元，每個字元都是 1 個 UTF-8 位元組
-BLOG_URL_PREFIX = "https://blog.naver.com/"
-# 2049 位元組的網址（開頭 23 位元組加 2026 個 a），比 2048 位元組的上限多 1 位元組
-TOO_LONG_BLOG_URL = BLOG_URL_PREFIX + "a" * 2026
-# 剛好 2048 位元組的網址（開頭 23 位元組加 2025 個 a），是允許的最長長度
-LONGEST_ACCEPTED_BLOG_URL = BLOG_URL_PREFIX + "a" * 2025
+# 2049 位元組的網址（BLOG_URL 的 29 位元組，加上 ?q= 的 3 位元組與 2017 個 a），比 2048 位元組的上限多 1 位元組
+TOO_LONG_BLOG_URL = BLOG_URL + "?q=" + "a" * 2017
+# 剛好 2048 位元組的網址（BLOG_URL 的 29 位元組，加上 ?q= 的 3 位元組與 2016 個 a），是允許的最長長度；它的正規網址就是 BLOG_URL
+LONGEST_ACCEPTED_BLOG_URL = BLOG_URL + "?q=" + "a" * 2016
 # 狀態查詢時 S3 沒有文件的任務 job_id
 MISSING_JOB_ID = "missing-job"
 # 狀態查詢時 S3 讀取文件會回報 AccessDenied 的任務 job_id
@@ -124,7 +122,7 @@ class AcceptedBlogUrlCase:
     name: str
     # 提交的 blog_url
     blog_url: str
-    # 任務文件與 worker 事件的 blog_url 應該等於的值：提交的值去掉前後空白，其他部分原樣保留
+    # 任務文件與 worker 事件的 blog_url 應該等於的值：提交網址的正規網址（一律是桌面版主機，只有部落格 ID 與文章編號）
     stored_blog_url: str
 
 
@@ -185,7 +183,7 @@ EXCEPTION_CASE = ExtractionCase(
     status="failed",
     result={"error": EXCEPTION_MESSAGE},
 )
-# 提交時網址不合格的範例表（rejected blog URL values）的全部十三列
+# 提交時網址不合格的範例表（rejected blog URL values）的全部十五列
 REJECTED_BLOG_URL_CASES = (
     RejectedBlogUrlCase("主機不是 Naver 部落格", "https://example.com/"),
     RejectedBlogUrlCase("scheme 不是 https", "http://blog.naver.com/user/1"),
@@ -195,21 +193,23 @@ REJECTED_BLOG_URL_CASES = (
     # Python 字串裡的兩條反斜線是一條實際的反斜線；Chromium 會把它當成路徑分隔，實際開啟 evil.example
     RejectedBlogUrlCase("有帳號與反斜線", "https://evil.example\\@blog.naver.com/user/1"),
     RejectedBlogUrlCase("有連接埠號碼", "https://blog.naver.com:443/user/1"),
+    RejectedBlogUrlCase("冒號後面沒有連接埠號碼", "https://blog.naver.com:/user/1"),
     RejectedBlogUrlCase("主機結尾有點", "https://blog.naver.com./user/1"),
-    # 主機裡夾一個 tab：Python 的網址解析器會默默刪掉它，所以要在解析前擋下
+    # 主機裡夾一個 tab：控制字元一律不合格；瀏覽器會默默刪掉它，看到的主機就和檢查的不一樣了
     RejectedBlogUrlCase("主機裡有 tab", "https://bl\tog.naver.com/user/1"),
     RejectedBlogUrlCase("沒有網路位置", "https:blog.naver.com/user/1"),
-    RejectedBlogUrlCase("2049 位元組", TOO_LONG_BLOG_URL),
+    RejectedBlogUrlCase("部落格首頁，不是單篇文章", "https://blog.naver.com/user"),
+    RejectedBlogUrlCase("2049 位元組，超過 2048", TOO_LONG_BLOG_URL),
     RejectedBlogUrlCase("只有空白", "   "),
     RejectedBlogUrlCase("不是字串", 123),
 )
-# 提交時網址合格的範例表（accepted blog URL values）的全部五列
+# 提交時網址合格的範例表（accepted blog URL values）的全部五列：保存與派送的都是正規網址
 ACCEPTED_BLOG_URL_CASES = (
-    AcceptedBlogUrlCase("手機版網址", "https://m.blog.naver.com/user/1", "https://m.blog.naver.com/user/1"),
-    AcceptedBlogUrlCase("大寫的 scheme 與主機", "HTTPS://BLOG.NAVER.COM/user/1", "HTTPS://BLOG.NAVER.COM/user/1"),
-    AcceptedBlogUrlCase("前後有空白與換行", "  https://blog.naver.com/user/1\n", "https://blog.naver.com/user/1"),
-    AcceptedBlogUrlCase("部落格首頁，不檢查路徑", "https://blog.naver.com/user", "https://blog.naver.com/user"),
-    AcceptedBlogUrlCase("剛好 2048 位元組", LONGEST_ACCEPTED_BLOG_URL, LONGEST_ACCEPTED_BLOG_URL),
+    AcceptedBlogUrlCase("手機版網址", "https://m.blog.naver.com/user/1", BLOG_URL),
+    AcceptedBlogUrlCase("大寫的 scheme 與主機", "HTTPS://BLOG.NAVER.COM/user/1", BLOG_URL),
+    AcceptedBlogUrlCase("前後有空白與換行", "  https://blog.naver.com/user/1\n", BLOG_URL),
+    AcceptedBlogUrlCase("PostView 的查詢寫法", "https://blog.naver.com/PostView.naver?blogId=user&logNo=1", BLOG_URL),
+    AcceptedBlogUrlCase("剛好 2048 位元組", LONGEST_ACCEPTED_BLOG_URL, BLOG_URL),
 )
 # 規格範例表以外、依需求內文也要當成不合格的非字串值：以前會被「有沒有值」的檢查當成缺少或放行，現在一律回不合格的訊息
 NON_STRING_BLOG_URL_VALUES = (0, False, True, 1.5, [], ["https://blog.naver.com/user/1"], {}, {"url": BLOG_URL})
@@ -372,10 +372,10 @@ class ExtractionFlowTest(unittest.TestCase):
                 self.assertEqual(backend.s3.keys(), [])
                 self.assertEqual(backend.lambda_client.invocations, [])
 
-    # spectra-scenario: backend-photo-extraction / Reject a submission whose blog URL is not a Naver blog URL
-    # spectra-scenario: backend-photo-extraction / Reject a submission whose blog URL is not a Naver blog URL / rejected blog URL values
-    def test_reject_submission_whose_blog_url_is_not_a_naver_blog_url(self):
-        """不是 Naver 部落格網址的 blog_url 回 HTTP 400 與固定訊息，不寫入任何 S3 物件，也不派送 worker"""
+    # spectra-scenario: backend-photo-extraction / Reject a submission whose blog URL is not a single Naver blog article
+    # spectra-scenario: backend-photo-extraction / Reject a submission whose blog URL is not a single Naver blog article / rejected blog URL values
+    def test_reject_submission_whose_blog_url_is_not_a_single_naver_blog_article(self):
+        """不是單篇 Naver 部落格文章的 blog_url 回 HTTP 400 與固定訊息，不寫入任何 S3 物件，也不派送 worker"""
         for case in REJECTED_BLOG_URL_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)
@@ -406,10 +406,10 @@ class ExtractionFlowTest(unittest.TestCase):
                 self.assertEqual(backend.s3.keys(), [])
                 self.assertEqual(backend.lambda_client.invocations, [])
 
-    # spectra-scenario: backend-photo-extraction / Accept the spellings of a Naver blog URL
-    # spectra-scenario: backend-photo-extraction / Accept the spellings of a Naver blog URL / accepted blog URL values
-    def test_accept_the_spellings_of_a_naver_blog_url(self):
-        """合格的網址寫法回 HTTP 202；任務文件與 worker 事件存的都是去掉前後空白的網址，其他部分原樣保留"""
+    # spectra-scenario: backend-photo-extraction / Accept the spellings of a Naver blog article
+    # spectra-scenario: backend-photo-extraction / Accept the spellings of a Naver blog article / accepted blog URL values
+    def test_accept_the_spellings_of_a_naver_blog_article(self):
+        """合格的網址寫法回 HTTP 202；任務文件與 worker 事件存的都是正規網址，使用者送來的寫法不會被保存"""
         for case in ACCEPTED_BLOG_URL_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)
@@ -438,6 +438,17 @@ class ExtractionFlowTest(unittest.TestCase):
                     },
                 )
                 self.assert_single_bucket(backend)
+
+                # 派送出去的 worker 事件帶的是正規網址，所以交給擷取（瀏覽器第一個開啟）的也是它，
+                # 使用者送來的手機版、大小寫不同等寫法都不會進到擷取
+                backend.extraction.returns(case.stored_blog_url, image_urls=IMAGE_URLS)
+                backend.run_dispatched_workers()
+                self.assertEqual(backend.extraction.calls, [case.stored_blog_url])
+
+    def test_boundary_blog_urls_have_the_listed_byte_lengths(self):
+        """範例表的長度邊界資料自己要算對：差一個位元組，邊界就等於沒測到（2048 合格、2049 不合格）"""
+        self.assertEqual(len(LONGEST_ACCEPTED_BLOG_URL.encode("utf-8")), 2048)
+        self.assertEqual(len(TOO_LONG_BLOG_URL.encode("utf-8")), 2049)
 
     # spectra-scenario: backend-photo-extraction / Reject an unknown action
     def test_reject_unknown_action(self):

@@ -50,7 +50,7 @@
 │   │   ├── __init__.py         #     套件說明
 │   │   ├── s3.py               #     唯一的 S3 出口（client、bucket、讀寫、預先簽名網址）
 │   │   └── keys.py             #     所有 S3 存放位置的唯一定義
-│   ├── blog_url.py             #   Naver 部落格網址檢查（提交入口與擷取 worker 共用）
+│   ├── blog_url.py             #   Naver 部落格單篇文章網址的檢查與正規化（提交入口與擷取 worker 共用）
 │   ├── data_models.py          #   JobStatus / PackageStatus / PhotoAction enum、任務服務內部 API 的 JobServiceOperation / JobServiceErrorCode / JobSubmissionNext enum、打包服務內部 API 的 PackagerOperation / PackagerErrorCode enum、DownloadResult dataclass
 │   ├── helper.py               #   輔助函數（時間計算、除錯輸出、log 收集）
 │   └── response_builder.py     #   HTTP Response Builder（含 CORS headers；build_response 的 extra_headers 讓路由加上只屬於這一次回應的標頭，例如 Cache-Control）
@@ -66,7 +66,7 @@
 └── uv.lock                     # 依賴的鎖定版本（以 uv lock 產生，不要手動編輯）
 ```
 
-> 共用的任務案例 `contracts/job/cases.json` 與任務服務寫入操作的請求與回應範例 `contracts/job/operations.json` 放在 repo 根目錄（Python 與 Go 後端共用），不在這個資料夾裡；說明見 [`contracts/job/README.md`](../../contracts/job/README.md)。
+> 共用的任務案例 `contracts/job/cases.json`、任務服務寫入操作的請求與回應範例 `contracts/job/operations.json`（兩者由 Python 與 Go 後端共用），以及文章網址案例 `contracts/job/blog_urls.json`（Python、Go 後端與 Web 共用）放在 repo 根目錄，不在這個資料夾裡；說明見 [`contracts/job/README.md`](../../contracts/job/README.md)。
 
 > 後端沒有部署腳本或 Makefile 部署目標：Lambda、S3、IAM 與 API Gateway 都由 monorepo 的 [`infra/`](../../infra/README.md) CloudFormation 模板定義，部署流程見下方「部署」。
 
@@ -139,21 +139,26 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 ```json
 {
   "action": "download",
-  "blog_url": "https://blog.naver.com/username/post_id"
+  "blog_url": "https://blog.naver.com/username/12345"
 }
 ```
 
-`blog_url` 會先去掉前後空白，再依下面的規則檢查，全部符合才會建立任務：
+`blog_url` 必須是單篇 Naver 部落格文章的網址。它會先去掉前後的空白（Unicode 定義的 `White_Space` 字元，和 Go 的 `strings.TrimSpace` 相同；U+001F 這類控制字元不算空白，不會被去掉），再依下面的規則檢查，全部符合才會建立任務。Web、Go 後端與這個後端用同一套規則，並以同一份案例檔 [`contracts/job/blog_urls.json`](../../contracts/job/blog_urls.json) 測試：
 
 - 必須是字串
 - 以 UTF-8 編碼後最多 2048 位元組
-- 不含控制字元（例如換行、Tab；範圍是 U+0000–U+001F 與 U+007F）與反斜線 `\`
-- 通訊協定是 `https`（大小寫不拘）
-- 不含帳號或密碼（連空的帳號，例如 `https://@blog.naver.com/`，也不行），也不含連接埠號碼（例如 `:443`）
-- 主機（大小寫不拘）剛好是 `blog.naver.com` 或 `m.blog.naver.com`
-- 不檢查路徑、查詢參數與片段，所以部落格首頁（例如 `https://blog.naver.com/username`）也合格
+- 以 `https://` 開頭；只有 ASCII 的 `A`–`Z` 視同小寫，所以 `HTTPS://` 也行，但 `ſ`（U+017F）這類看起來像字母的非 ASCII 字元不算
+- 不含控制字元（例如換行、Tab；範圍是 U+0000–U+001F 與 U+007F）與反斜線 `\`，每個 `%` 後面都要接兩個十六進位數字
+- 主機剛好是 `blog.naver.com` 或 `m.blog.naver.com`（只有 ASCII 的 `A`–`Z` 視同小寫）；帳號密碼、連接埠（連空的連接埠，例如 `https://blog.naver.com:/...`，也不行）、`%`、結尾的點與其他寫法的主機都不合格
+- 路徑不含 `%2F` 或 `%5C`（大小寫都算），並照原樣讀取，不處理 `.` 與 `..`；查詢不含 `;`
+- 路徑與查詢都要能還原成合法的 UTF-8；查詢的每一段都要檢查，連這個網址用不到的參數也一樣（例如 `?x=%FF` 會讓整個網址不合格）
+- 是下面三種單篇文章寫法之一；其他查詢參數與片段不影響結果，參數名稱分大小寫：
+  - `/{blogId}/{logNo}`，結尾可以多一個 `/`
+  - `/PostView.naver` 或 `/PostView.nhn`（結尾不能有 `/`），查詢剛好有一個 `blogId` 與一個 `logNo`，順序不拘
+  - `/{blogId}`，結尾可以多一個 `/`，查詢剛好有一個 `logNo`
+- 部落格 ID 以 Unicode 的字母或數字開頭，只含 Unicode 字母、數字、`_` 與 `-`，最多 64 個字元；文章編號是 1 到 20 個 ASCII 數字，不能全是 0
 
-合格時，任務與擷取 worker 用的都是去掉前後空白的網址；網址的大小寫與手機版網域原樣保留。
+合格時，任務與擷取 worker 用的都是「正規網址」`https://blog.naver.com/{blogId}/{logNo}`：一律是桌面版主機；部落格 ID 以 UTF-8 編碼，除了 ASCII 字母、數字、`-` 與 `_` 以外的每個位元組都寫成 `%` 加兩位大寫十六進位（例如 `한글` 寫成 `%ED%95%9C%EA%B8%80`）；文章編號原樣保留，前導零不去掉。使用者送來的其他寫法（手機版主機、大小寫、前後空白、查詢參數、片段）都不會被保存，例如 `https://m.blog.naver.com/user/12345/?from=share#photos` 保存為 `https://blog.naver.com/user/12345`。
 
 回應（HTTP 202）：
 
@@ -169,9 +174,9 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 | 情況 | 訊息 |
 |------|------|
 | 沒帶 `blog_url`，或值是 `null`、空字串 | `缺少 blog_url 參數` |
-| 值不是字串（例如數字、陣列）、只有空白，或不符合上面的規則 | `blog_url 必須是 Naver 部落格的 HTTPS 網址（blog.naver.com 或 m.blog.naver.com）。` |
+| 值不是字串（例如數字、陣列）、只有空白，或不符合上面的規則（包含主機正確、但不是單篇文章的網址，例如部落格首頁） | `請貼上單篇 Naver 部落格文章的網址。` |
 
-擷取 worker 在任務仍在處理中、也還沒過期時，會用同一套規則再檢查一次（正常提交的網址會通過這次檢查；它擋下的是部署前已排入的舊事件或直接派送的事件）。若檢查不合格，任務會變成 `failed`，查詢狀態時回 HTTP 500，`result` 只有 `error`，內容是上表第二列的訊息。
+擷取 worker 在任務仍在處理中、也還沒過期時，會用同一個函式（`blog_url.normalize_blog_url`）再檢查一次，瀏覽器開啟的就是它回傳的正規網址（一律是桌面版主機，不再另外改寫網址）。正常提交的網址早就是正規網址，會通過這次檢查；它擋下的是部署前已排入的舊事件（例如更早的版本接受過的部落格首頁網址）或直接派送的事件。若檢查不合格，任務會變成 `failed`，查詢狀態時回 HTTP 500，`result` 只有 `error`，內容是上表第二列的訊息。
 
 #### 查詢任務狀態
 
@@ -327,7 +332,7 @@ gh workflow run deploy-test.yml --ref main -f ref=<要部署的分支或 commit>
 
 ## CI/CD（GitHub Actions）
 
-- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、`contracts/job/**`（Python 與 Go 後端共用的任務案例）、photo-resources 模板（`infra/photo-resources.yaml`）、它的兩份參數檔（正式與測試）、`infra/contract/shared/**`、`infra/contract` 根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）或 workflow 本身（`.github/workflows/backend-ci.yml`）有變動時觸發，包含五個 job；同一個 PR 有新的推送時會取消還在執行的舊 run，`push` 到 `main` 與手動執行的 run 各自獨立、不會被取消：
+- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、`contracts/job/**`（Python 與 Go 後端共用的任務案例，以及 Python、Go 與 Web 三邊共用的文章網址案例 `blog_urls.json`；Web CI 也監聽這個資料夾）、photo-resources 模板（`infra/photo-resources.yaml`）、它的兩份參數檔（正式與測試）、`infra/contract/shared/**`、`infra/contract` 根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）或 workflow 本身（`.github/workflows/backend-ci.yml`）有變動時觸發，包含五個 job；同一個 PR 有新的推送時會取消還在執行的舊 run，`push` 到 `main` 與手動執行的 run 各自獨立、不會被取消：
   - `lint`：唯讀的 Ruff lint + format 檢查（以 uv 安裝 `uv.lock` 鎖定版本的 ruff，checkout 不保存憑證）。檢查的是 PR 分支最新的 commit；不會自動修正的情況（`push`、手動執行、來自 fork 的 PR）有問題就直接 fail。來自本 repo 的 PR 上有問題時這個 job 維持通過，改由 `lint-autofix` 修正並回報結果；這幾個 CI 有 paths 過濾，沒觸發的 workflow 會讓必要檢查一直停在等待，目前不建議把它們的 job 設成分支保護的必要檢查；之後要設時三個修正 job 也要計入。詳見 [`infra/README.md`](../../infra/README.md) 的「workflow 一覽」。
   - `lint-autofix`：只在來自本 repo 的 PR 上、`lint` 發現問題時執行（fork 的 PR 拿不到 App 的私鑰，修正推不回 fork），以 GitHub App 的安裝 token checkout 並推回修正（`GITHUB_TOKEN` 只能讀取），推回的 commit 會觸發 CI，修正 commit 的作者是 App 的 bot（App 與 repo 設定見 [`infra/README.md`](../../infra/README.md) 的「GitHub App 與 repo 設定」）；只套用 Ruff 的安全修正（`ruff check --fix`，不帶 `--unsafe-fixes`）與 `ruff format`，修正後先檢查，通過才把變更 commit 回 PR branch；仍有問題就不推回任何修正、讓 PR 失敗，由人在本機處理（先檢查再推回，修不掉的問題不會被推回 PR 分支）。和 Backend Go CI、Web CI 的 `format-autofix` 排隊執行（共用同一個 concurrency group），三邊同時有問題時不會互相讓推送被拒。
   - `test`：以 `uv sync --locked` 安裝 `uv.lock` 鎖定的依賴後執行 Python 單元測試；`uv.lock` 與 `pyproject.toml` 不一致時直接失敗。
