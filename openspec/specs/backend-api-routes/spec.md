@@ -162,7 +162,7 @@ When the Python photo function (`app.lambda_handler`) receives an HTTP API event
 - **GIVEN** the photo function receives a `POST /api/photos` HTTP API event for `{"action": "download", "blog_url": "https://blog.naver.com/user/1?q=中文한글\ud83d\ude00"}`, where `\ud83d\ude00` is the escape pair for 😀
 - **WHEN** `lambda_handler` processes the event
 - **THEN** the response is HTTP 202 with a `job_id` and `status: "processing"`
-- **AND** the stored job's `blog_url` equals `https://blog.naver.com/user/1?q=中文한글😀`
+- **AND** the stored job's `blog_url` equals `https://blog.naver.com/user/1`, the normalized URL of the submitted article
 
 #### Scenario: Treat an empty body as an empty object
 
@@ -186,20 +186,41 @@ When the Python photo function (`app.lambda_handler`) receives an HTTP API event
 - **THEN** the response is HTTP 404 with `{"error": "未知的路徑: /api/whatsNew"}`
 - **AND** the function makes no call to the photo bucket
 
+
 <!-- @trace
-source: reject-malformed-request-body
-updated: 2026-12-11
+source: 01-share-job-submission-rules
+updated: 2026-12-17
 code:
+  - .github/workflows/web-ci.yml
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
+  - apps/backend-go/VERSION
+  - apps/backend-go/http.go
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
+  - apps/backend/src/blog_url.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/router.py
+  - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
+  - apps/web/CLAUDE.md
+  - contracts/job/README.md
+  - contracts/job/blog_urls.json
+  - infra/README.md
 tests:
+  - apps/backend-go/helpers_test.go
+  - apps/backend-go/http_test.go
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_blog_url.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_malformed_request_body.py
+  - apps/web/src/__tests__/lib/services/url-validator.test.ts
 -->
 
 ---

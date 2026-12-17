@@ -91,8 +91,11 @@ class SharedBlogUrlCasesTests(unittest.TestCase):
     """共用案例檔：Python、Go 與 Web 三邊讀同一份 contracts/job/blog_urls.json，每個案例都要得到檔案裡寫的結果。"""
 
     # spectra-scenario: photo-jobs / Every implementation agrees on the shared cases
+    # spectra-scenario: photo-jobs / Normalize the supported spellings of an article
     # spectra-scenario: photo-jobs / Normalize the supported spellings of an article / accepted article URLs
+    # spectra-scenario: photo-jobs / Reject a URL that is not a single article or uses an unusual spelling
     # spectra-scenario: photo-jobs / Reject a URL that is not a single article or uses an unusual spelling / rejected URLs that an implementation accepted before this rule was shared
+    # spectra-scenario: backend-photo-extraction / Check a blog URL without raising
     # spectra-scenario: backend-photo-extraction / Check a blog URL without raising / check results
     def test_every_shared_case_gets_the_listed_result(self):
         """共用檔的每個案例：接受的輸入回傳列出的正規網址，拒絕的輸入（normalized 是 null）回傳 None"""

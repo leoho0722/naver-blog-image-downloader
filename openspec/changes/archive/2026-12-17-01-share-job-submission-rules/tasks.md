@@ -106,7 +106,7 @@
     - (12) Web 的截圖：每一步共 14 張，存在 scratchpad（不錄 GIF）。
     - (13) Web 的網路請求：一般任務 `POST <api>/api/photos` 202、`GET <api>/api/jobs/<id>` 兩次 200、`POST <api>/api/packages` 202、`GET <api>/api/packages/<id>` 兩次 200；AI `POST <api>/api/photos/agent` 202、`GET <api>/api/jobs/<id>` 200、`POST <api>/api/packages` 202、`GET <api>/api/packages/<id>` 200。另以 chrome-devtools（隔離的瀏覽器環境）送一篇大寫手機版網址的 AI 解析：CORS 預檢 `OPTIONS` 204（`access-control-allow-headers: content-type,idempotency-key`、`access-control-allow-methods: GET,POST`、`access-control-allow-origin: http://localhost:4173`）；`POST` 帶 `content-type` 與 `idempotency-key`（值等於回傳的 job ID），請求內容是使用者輸入的原字串，保存的 `blog_url` 是 `https://blog.naver.com/agrippa0603/224502345639`。
     - (14) Web 的 console 訊息：本頁沒有訊息；Claude in Chrome 列出的 7 則都來自其他瀏覽器擴充功能的 content script，與本專案無關；chrome-devtools 的隔離環境沒有任何訊息。
-- [ ] 2.2 [after: 2.1] 開 PR，本文寫 `Closes #140` 與 `Refs #69`，依 `/code-review high` 的結果修正後合併，確認正式部署。
+- [x] 2.2 [after: 2.1] 開 PR，本文寫 `Closes #140` 與 `Refs #69`，依 `/code-review high` 的結果修正後合併，確認正式部署。
   - **部署確認**：
     - Backend CD 建立 `backend-v2.4.0`，Backend Go CD 建立 `backend-go-v1.0.9`。
     - 執行 `gh workflow enable deploy-test.yml` 後，以 Deploy Test 部署 `main`。
@@ -116,10 +116,19 @@
     - 部署後到確認時，照片函式與 Go 沒有新的錯誤。
     - 任務服務沿用三個訊號：`job_result_ignored`、`job_result_failed`，以及 `Throttles`、`Errors`、`AsyncEventsDropped`。
   - **驗證**：上述紀錄寫在本任務下方。
+  - 部署紀錄（2026-12-17，時間皆為 UTC；帳號 ID、API 主機與 bucket 名稱遮蔽，預先簽名網址不記錄）：
+    - PR #172（`feat/share-job-submission-rules`）：CI 全部通過。Web CI 的 `Build, Test & Format` 在 PR 與 `main` 都通過完整檢查（`pnpm exec tsc -b`、`pnpm test` 27 個檔案 636 個測試、`tsc -b && vite build`、Prettier `format:check`），補上任務 1.5 本機做不到的 Web 檢查。LKAIKit 結論「沒有擋合併的問題」，五項可選建議移到 #81；`/code-review high` 沒有重要問題。13:01 以 squash 合併為 `8087d1b`，#140 隨 PR 關閉。
+    - 正式部署：Backend Go CD（run 50059198902）13:04:15–13:05:20 部署，建立 `backend-go-v1.0.9`；Backend CD（run 50059205370）13:04:55–13:08:47 部署，建立 `backend-v2.4.0`；兩者的 GitHub Release 都已建立。Web CD 只跑版號檢查，網站部署與發版都略過（Web 版號沒變）。
+    - 測試環境：執行 `gh workflow enable deploy-test.yml`（狀態回到 `active`）後，以 Deploy Test 部署 `main`（run 50060676932）：成功，建置映像 13:11:05–13:13:43、部署 13:13:47–13:18:48（映像 tag `8087d1b053a6-50060676932-1`），測試環境回到 `main` 的程式；Deploy Test 維持啟用。
+    - 正式確認（13:11:16–13:11:29，`naver-readonly` 讀 stack 輸出、任務文件與日誌；請求送到 `<api>`）：
+      - 一般任務 `POST /api/photos`，網址 `https://m.blog.naver.com/edament/224238392216`：202（4.71 s，照片函式冷啟動 Init Duration 3,940.65 ms），約 3.5 s 後 `completed`、23 張；保存的 `blog_url` 是 `https://blog.naver.com/edament/224238392216`，擷取 log 的「正在訪問」也是這個網址；worker Duration 8,580 ms、689 MB。
+      - AI 任務 `POST /api/photos/agent`，網址 `https://m.blog.naver.com/agrippa0603/224502345639`：202（5.71 s，Go 冷啟動 Init Duration 2,746.37 ms，任務服務冷啟動 Init Duration 1,926.08 ms），輪詢第一次就 `completed`、4 張；保存的 `blog_url` 是 `https://blog.naver.com/agrippa0603/224502345639`、`parser` 是 `ai`。Go 的 `job_service_call`：`create` ok 2,401 ms（任務服務冷啟動）、`confirm_dispatch` ok 108 ms、`claim` ok 97 ms、`complete` queued 50 ms；`model_call` success 1 筆；worker Duration 1,979 ms。
+    - 錯誤檢查（部署開始 13:04:15 到 13:12:18）：照片函式（`/aws/lambda/naver-blog-image-downloader`）、Go、任務服務、打包服務的日誌群組都沒有 `ERROR`、`Traceback`、`Task timed out`、`panic`、`AccessDenied`，REPORT 沒有任何一筆帶錯誤類型；照片函式沒有 `extraction_rejected`、`extraction_skipped`、`worker_event_ignored`；Go 沒有 `WARN`／`ERROR` 等級的紀錄。
+    - 任務服務的三個訊號（同一段時間）：`job_result_ignored` 與 `job_result_failed` 都是 0 筆（含 `op = "complete"` 的兩個查詢）；`Invocations` 7（與 REPORT 筆數相同）、`Errors`、`Throttles`、`AsyncEventsDropped` 都是 0。
 
 ## 3. 進度記錄
 
-- [ ] 3.1 [after: 2.2] 依 roadmap 進度記在 issue 樹的做法，更新 issue。
+- [x] 3.1 [after: 2.2] 依 roadmap 進度記在 issue 樹的做法，更新 issue。
   - **#140**：確認已由 PR 關閉。
   - **#69**：在本文的範圍勾選「規則與案例放在 `contracts/job`」中屬於網址的部分。
   - **#69 留言**：寫出 01 已完成，並列出：
@@ -127,3 +136,4 @@
     - 三邊的函式：`normalize_blog_url`、`NormalizeBlogURL`、`isValid`。
     - 下一步是 `02-accept-regular-jobs-in-job-service`。
   - **驗證**：以 `gh issue view 69 --comments` 與 `gh issue view 140` 確認內容與狀態。
+  - 進度紀錄（2026-12-17）：#140 由 PR #172 關閉（`closedByPullRequestsReferences` 是 172）。#69 本文範圍的「所有任務套用 8 分鐘期限，並只接受…單一文章的網址」拆成兩項，勾選網址的一項（註明 01、PR #172），8 分鐘期限維持未勾選。#69 留言（issuecomment-7807261995）寫出 01 已完成、共用案例 `contracts/job/blog_urls.json`、三邊的函式 `normalize_blog_url`、`NormalizeBlogURL`、`isValid`、「#68 留給這一步的事項」第 2、3 點的處理，以及下一步是 `02-accept-regular-jobs-in-job-service`。PR #172 的 LKAIKit 可選建議記在 #81（issuecomment-7806789713）。
