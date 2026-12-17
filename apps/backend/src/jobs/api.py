@@ -37,6 +37,9 @@ complete 與 fail 通常以非同步呼叫送來，呼叫端收不到回傳值�
 - 沒有成功（回了錯誤代號，包括 bad_request）：
   {"event": "job_result_ignored", "op": <op>, "job_id": <job_id>, "reason": <錯誤代號>}。
   reason 是 not_processing 時另外帶 "status"（已保存的任務狀態，不是字串時為 null），其他 reason 不帶。
+  reason 是 not_processing、claim_mismatch、expired 時另外帶 "parser"（已保存任務的 parser，任務沒有 parser 欄位
+  或它不是字串時為 null，例如擷取 worker 改用任務服務之前由照片函式建立的一般任務），其他 reason 不帶。
+  parser 只寫進紀錄，不放進回給呼叫端的回傳值。
   status 為 completed 代表同一個認領代號的結果重複送達，failed 代表結果送到之前，任務已經被狀態查詢或別的寫入
   收斂成失敗（例如拖過期限、被 GET /api/jobs/{job_id} 的輪詢收斂），也就是被丟掉的付費結果。
   沒有這行，worker 的結果為什麼沒寫進去就查不到：非同步呼叫的函式正常結束，Lambda 不會重送。
@@ -48,10 +51,11 @@ complete 與 fail 通常以非同步呼叫送來，呼叫端收不到回傳值�
   都不印這兩種紀錄。save_extraction_log 的 S3 錯誤不攔截，讓這次呼叫以函式錯誤結束，由呼叫端自己記錄。
 
 觀察被丟掉的付費結果：在 CloudWatch Logs Insights 選任務服務的日誌群組，查
-event = "job_result_ignored" and op = "complete"
+event = "job_result_ignored" and op = "complete" and parser = "ai"
 and (reason = "expired" or (reason = "not_processing" and status = "failed"))，
 以及 event = "job_result_failed" and op = "complete"，再加上任務服務的 Lambda 指標 Throttles、Errors、AsyncEventsDropped
 （重試用完被丟棄的事件）。status 為 completed 的 not_processing 是重複送達，不算。
+一般任務的同類紀錄（parser 是 regular，或舊任務沒有 parser 欄位而是 null）不在這個查詢裡，另外看。
 
 complete 與 fail 連續 3 次被搶先時，不轉成 unavailable，讓 JobConflictError 往外拋，這次呼叫以函式錯誤結束，
 Lambda 會重試非同步事件。其他例外（例如 S3 的 AccessDenied）也不攔截，讓這次呼叫以函式錯誤結束，
@@ -88,6 +92,17 @@ class _ErrorDetail:
     message: str
     # 呼叫端稍後重送同一個請求，有沒有機會成功
     retryable: bool
+
+
+@dataclass(frozen=True)
+class _Answer:
+    """_answer 的結果：回給呼叫端的回傳值，加上只給 job_result_ignored 紀錄用、不回給呼叫端的資料"""
+
+    # 回給呼叫端的回傳值，能直接序列化成 JSON；這個欄位以外的資料都不會回給呼叫端
+    response: dict
+    # complete 或 fail 因為任務已經結束、認領代號不符或任務已逾期而失敗時，已保存任務的 parser
+    # （任務沒有 parser 欄位或它不是字串時為 None）；只寫進 job_result_ignored 紀錄，不放進回傳值。其他情況都是 None
+    stored_parser: str | None = None
 
 
 # 每個錯誤代號固定搭配的訊息與能不能重試，和 spec 的錯誤代號表相同：一個代號只有一種訊息、一種 retryable。
@@ -172,6 +187,15 @@ _IGNORED_RESULT_EVENT = "job_result_ignored"
 
 # complete 或 fail 以函式錯誤結束（例外往外拋）時，印出的那行紀錄的 event 欄位值，可用 CloudWatch Logs Insights 以它篩選
 _FAILED_RESULT_EVENT = "job_result_failed"
+
+# job_result_ignored 紀錄會另外帶 parser 的錯誤代號：任務已經結束、認領代號不符、任務已逾期。
+# 這三種都是讀到任務之後才失敗，知道已保存任務的 parser；其他代號沒有任務（not_found）、沒有讀任務（bad_request）
+# 或很少見（malformed），不帶
+_PARSER_LOGGED_ERROR_CODES = (
+    JobServiceErrorCode.NOT_PROCESSING,
+    JobServiceErrorCode.CLAIM_MISMATCH,
+    JobServiceErrorCode.EXPIRED,
+)
 
 
 def _is_non_empty_string(value: Any) -> bool:
@@ -288,6 +312,28 @@ def _rule_error(job_id: str, error: Exception) -> dict:
             raise error
 
 
+def _result_rule_error(job_id: str, error: Exception) -> _Answer:
+    """complete 與 fail 共用：把任務規則的例外對應成錯誤回傳值，並帶上只給紀錄用的已保存任務的 parser
+
+    回傳值本身和 _rule_error 完全相同，不帶 parser；只有任務已經結束、認領代號不符、任務已逾期這三種例外才有 parser，
+    其他例外（任務不存在、任務資料格式錯誤）的 parser 是 None，紀錄也不會帶。
+
+    Args:
+        job_id (str): 任務 ID，只用來寫 debug log
+        error (Exception): 呼叫任務規則時接到的例外，必須是 _RESULT_ERRORS 其中一種
+
+    Returns:
+        _Answer: response 是對應的錯誤回傳值；stored_parser 是例外帶的 parser，沒有時為 None
+
+    Raises:
+        Exception: _rule_error 不認得的例外原樣再拋出
+    """
+    response = _rule_error(job_id, error)
+    if isinstance(error, (JobNotProcessingError, ClaimMismatchError, JobExpiredError)):
+        return _Answer(response, stored_parser=error.parser)
+    return _Answer(response)
+
+
 def _get(job_id: str) -> dict:
     """處理 get：交給任務規則取得任務文件，並把規則失敗對應成錯誤代號
 
@@ -395,7 +441,7 @@ def _claim(job_id: str, event: dict) -> dict:
     return {"ok": True, "job": job}
 
 
-def _complete(job_id: str, event: dict) -> dict:
+def _complete(job_id: str, event: dict) -> _Answer:
     """處理 complete：先檢查欄位格式，再交給任務規則寫入已完成的結果
 
     欄位不合格（claim_token 不是小寫 UUID、result 不是 JSON 物件）一律回 bad_request，不讀寫 S3。
@@ -406,22 +452,23 @@ def _complete(job_id: str, event: dict) -> dict:
         event (dict): 完整的請求事件，從裡面取 claim_token 與 result
 
     Returns:
-        dict: 成功時是 {"ok": True, "job": ...}，欄位不合格或規則失敗時是錯誤回傳值
+        _Answer: response 成功時是 {"ok": True, "job": ...}，欄位不合格或規則失敗時是錯誤回傳值；
+            stored_parser 見 _result_rule_error
     """
     claim_token = event.get("claim_token")
     result = event.get("result")
     if not (_is_lowercase_uuid(claim_token) and isinstance(result, dict)):
-        return _error(JobServiceErrorCode.BAD_REQUEST)
+        return _Answer(_error(JobServiceErrorCode.BAD_REQUEST))
 
     try:
         job = service.complete_claimed(job_id, claim_token, result)
     except _RESULT_ERRORS as error:
-        return _rule_error(job_id, error)
+        return _result_rule_error(job_id, error)
 
-    return {"ok": True, "job": job}
+    return _Answer({"ok": True, "job": job})
 
 
-def _fail(job_id: str, event: dict) -> dict:
+def _fail(job_id: str, event: dict) -> _Answer:
     """處理 fail：先檢查欄位格式，再交給任務規則寫入已失敗的結果，或 worker 回報解析到期的逾時結果
 
     欄位不合格一律回 bad_request，不讀寫 S3：claim_token 不是小寫 UUID；result 與 timed_out 沒有剛好帶一個
@@ -433,7 +480,8 @@ def _fail(job_id: str, event: dict) -> dict:
         event (dict): 完整的請求事件，從裡面取 claim_token、result 與 timed_out
 
     Returns:
-        dict: 成功時是 {"ok": True, "job": ...}，欄位不合格或規則失敗時是錯誤回傳值
+        _Answer: response 成功時是 {"ok": True, "job": ...}，欄位不合格或規則失敗時是錯誤回傳值；
+            stored_parser 見 _result_rule_error
     """
     claim_token = event.get("claim_token")
     has_result = "result" in event
@@ -441,11 +489,11 @@ def _fail(job_id: str, event: dict) -> dict:
     result = event.get("result")
     timed_out = event.get("timed_out")
     if not _is_lowercase_uuid(claim_token) or has_result == has_timed_out:
-        return _error(JobServiceErrorCode.BAD_REQUEST)
+        return _Answer(_error(JobServiceErrorCode.BAD_REQUEST))
     if has_result and not isinstance(result, dict):
-        return _error(JobServiceErrorCode.BAD_REQUEST)
+        return _Answer(_error(JobServiceErrorCode.BAD_REQUEST))
     if has_timed_out and timed_out is not True:
-        return _error(JobServiceErrorCode.BAD_REQUEST)
+        return _Answer(_error(JobServiceErrorCode.BAD_REQUEST))
 
     try:
         if has_result:
@@ -453,9 +501,9 @@ def _fail(job_id: str, event: dict) -> dict:
         else:
             job = service.fail_claimed(job_id, claim_token, timed_out=True)
     except _RESULT_ERRORS as error:
-        return _rule_error(job_id, error)
+        return _result_rule_error(job_id, error)
 
-    return {"ok": True, "job": job}
+    return _Answer({"ok": True, "job": job})
 
 
 def _save_extraction_log(job_id: str, event: dict) -> dict:
@@ -512,18 +560,25 @@ def _result_log_entry(event: Any, event_name: str) -> dict[str, Any] | None:
     return entry
 
 
-def _log_ignored_result(event: Any, response: dict):
+def _log_ignored_result(event: Any, answer: _Answer):
     """complete 或 fail 沒有成功時，印出一行 job_result_ignored 紀錄，讓看不到回應的呼叫端也查得到原因
 
-    只看請求本身與回傳值，不重新判斷規則：事件是物件、op 是字串 complete 或 fail，而且回傳值是錯誤（ok 為 False）
-    就印，reason 是回傳值的錯誤代號，所以規則失敗與 bad_request 都走這裡。其他操作的錯誤不印。
+    只看請求本身與 _answer 的結果，不重新判斷規則：事件是物件、op 是字串 complete 或 fail，
+    而且回傳值是錯誤（ok 為 False）就印，reason 是回傳值的錯誤代號，所以規則失敗與 bad_request 都走這裡。
+    其他操作的錯誤不印。
     reason 是 not_processing 時另外帶 status，值原樣取回傳值 error 裡的 status（已保存的狀態，不是字串時為 None），
-    其他 reason 不帶 status。欄位順序：event、op、job_id（字串才有）、reason、status（只有 not_processing 才有）。
+    其他 reason 不帶 status。
+    reason 是 not_processing、claim_mismatch、expired 時另外帶 parser，值取 answer.stored_parser
+    （已保存任務的 parser，任務沒有 parser 欄位或它不是字串時為 None，印出來是 null），其他 reason 不帶 parser。
+    parser 不在回傳值裡，回傳值不受影響。
+    欄位順序：event、op、job_id（字串才有）、reason、status（只有 not_processing 才有）、
+    parser（上面三種 reason 才有）。
 
     Args:
         event (Any): 交給 handle_request 的事件，可能是任何 JSON 值
-        response (dict): handle_request 算出來的回傳值
+        answer (_Answer): _answer 算出來的結果，含回傳值與只給紀錄用的 parser
     """
+    response = answer.response
     if response.get("ok") is not False:
         return
     entry = _result_log_entry(event, _IGNORED_RESULT_EVENT)
@@ -534,6 +589,8 @@ def _log_ignored_result(event: Any, response: dict):
     entry["reason"] = error["code"]
     if error["code"] == JobServiceErrorCode.NOT_PROCESSING:
         entry["status"] = error["status"]
+    if error["code"] in _PARSER_LOGGED_ERROR_CODES:
+        entry["parser"] = answer.stored_parser
     helper.log_event(entry)
 
 
@@ -556,7 +613,7 @@ def _log_failed_result(event: Any, error: Exception):
     helper.log_event(entry)
 
 
-def _answer(event: Any) -> dict:
+def _answer(event: Any) -> _Answer:
     """辨識請求並交給對應的任務規則，算出回傳值（不含 job_result_ignored 紀錄，那一行由 handle_request 印）
 
     先確認請求本身可以辨識：事件必須是物件、job_id 必須是非空字串，而且 op 必須是 JobServiceOperation 的其中一個值。
@@ -567,45 +624,46 @@ def _answer(event: Any) -> dict:
         event (Any): Lambda 直接呼叫帶來的事件，可能是任何 JSON 值
 
     Returns:
-        dict: 成功結果、規則失敗的錯誤回傳值，或 bad_request 的錯誤回傳值
+        _Answer: response 是成功結果、規則失敗的錯誤回傳值，或 bad_request 的錯誤回傳值；
+            stored_parser 只有 complete 與 fail 失敗時才可能有值，見 _result_rule_error
     """
     if not isinstance(event, dict):
-        return _error(JobServiceErrorCode.BAD_REQUEST)
+        return _Answer(_error(JobServiceErrorCode.BAD_REQUEST))
 
     job_id = event.get("job_id")
     if not _is_non_empty_string(job_id):
-        return _error(JobServiceErrorCode.BAD_REQUEST)
+        return _Answer(_error(JobServiceErrorCode.BAD_REQUEST))
 
     # op 可能是任何 JSON 值：沒帶、None、數字、布林、清單、字典，或不認得的字串（大小寫不同也算），
     # 轉成 JobServiceOperation 時都會拋出 ValueError，一律回 bad_request，不會落到任何任務規則
     try:
         op = JobServiceOperation(event.get("op"))
     except ValueError:
-        return _error(JobServiceErrorCode.BAD_REQUEST)
+        return _Answer(_error(JobServiceErrorCode.BAD_REQUEST))
 
     match op:
         case JobServiceOperation.GET:
-            return _get(job_id)
+            return _Answer(_get(job_id))
         case JobServiceOperation.GET_PACKAGEABLE:
-            return _get_packageable(job_id)
+            return _Answer(_get_packageable(job_id))
         case JobServiceOperation.CREATE:
-            return _create(job_id, event)
+            return _Answer(_create(job_id, event))
         case JobServiceOperation.CONFIRM_DISPATCH:
-            return _record_dispatch(job_id, service.confirm_dispatch)
+            return _Answer(_record_dispatch(job_id, service.confirm_dispatch))
         case JobServiceOperation.REJECT_DISPATCH:
-            return _record_dispatch(job_id, service.reject_dispatch)
+            return _Answer(_record_dispatch(job_id, service.reject_dispatch))
         case JobServiceOperation.CLAIM:
-            return _claim(job_id, event)
+            return _Answer(_claim(job_id, event))
         case JobServiceOperation.COMPLETE:
             return _complete(job_id, event)
         case JobServiceOperation.FAIL:
             return _fail(job_id, event)
         case JobServiceOperation.SAVE_EXTRACTION_LOG:
-            return _save_extraction_log(job_id, event)
+            return _Answer(_save_extraction_log(job_id, event))
         case _:
             # 列舉裡的操作目前都已接上。保留這個預設分支，是為了之後列舉多了成員、卻忘了在這裡接上時，
             # 一律當成無法辨識的請求（不讀寫 S3），不會讓函式直接回傳 None
-            return _error(JobServiceErrorCode.BAD_REQUEST)
+            return _Answer(_error(JobServiceErrorCode.BAD_REQUEST))
 
 
 def handle_request(event: Any, context) -> dict:
@@ -626,9 +684,9 @@ def handle_request(event: Any, context) -> dict:
         dict: 成功結果、規則失敗的錯誤回傳值，或 bad_request 的錯誤回傳值
     """
     try:
-        response = _answer(event)
+        answer = _answer(event)
     except Exception as error:
         _log_failed_result(event, error)
         raise
-    _log_ignored_result(event, response)
-    return response
+    _log_ignored_result(event, answer)
+    return answer.response

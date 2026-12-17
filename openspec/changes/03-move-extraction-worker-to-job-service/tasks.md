@@ -37,7 +37,7 @@
   - **大小檢查**：收到 `RequestTooLargeError` 時，改送設計指定的小 `fail`，並印 `result_too_large`。
 
   改寫 `apps/backend/tests/test_extraction_deadline.py`，涵蓋 spec 情境 Fail a job whose finishing deadline passed during the claim、Mark the job failed before Lambda stops the extraction（含三步的順序）、Finish before the job deadline when it comes first、Wait for the timeout handling before returning、Replace a request that is too large 的每一列；既有的真實計時器測試保留。驗證：在 devcontainer 執行 `python -m unittest tests.test_extraction_deadline tests.test_browser_cleanup` 通過。
-- [ ] 1.5 [after: 1.4] 依設計「移除 worker 不再使用的舊函式，保留提交與狀態查詢用的」：
+- [x] 1.5 [after: 1.4] 依設計「移除 worker 不再使用的舊函式，保留提交與狀態查詢用的」：
   - **移除**：`apps/backend/src/jobs/service.py` 的 `complete`、`fail`、`get_processing`、`save_extraction_log`，以及 `apps/backend/src/jobs/repository.py` 中搜尋後確認已沒有呼叫者的函式。
   - **保留**：`create`、`get`、`regular_job_deadline` 與 `write_extraction_log`。
   - **邊界測試**：`apps/backend/tests/test_architecture_boundaries.py` 新增「`extraction` 套件不匯入 `jobs.service`、`jobs.repository`、`storage`」，違反時列出檔案與行號。
@@ -45,7 +45,7 @@
   驗證：
   - 暫時在 `extraction/naver.py` 加一行 `import jobs.service`，確認新測試失敗（確認後移除）。
   - 在 devcontainer 執行完整的 `python -m unittest`，以及 `ruff check`、`ruff format --check`，全部通過。
-- [ ] 1.6 [after: 1.5] 依設計「job_result_ignored 帶 parser，被丟掉的付費結果只算 AI 任務」與 spec「The job service stores claimed results」，讓任務服務的 `job_result_ignored` 帶 `parser`：
+- [x] 1.6 [after: 1.5] 依設計「job_result_ignored 帶 parser，被丟掉的付費結果只算 AI 任務」與 spec「The job service stores claimed results」，讓任務服務的 `job_result_ignored` 帶 `parser`：
   - **例外**：`apps/backend/src/jobs/errors.py` 的 `JobNotProcessingError`、`ClaimMismatchError`、`JobExpiredError` 多帶已保存任務的 `parser`（沒有或不是字串時是 `None`）；`apps/backend/src/jobs/service.py` 拋出時帶入。
   - **紀錄**：`apps/backend/src/jobs/api.py` 印 `job_result_ignored` 時，`reason` 是這三種才加 `parser`；回應內容不變。
 

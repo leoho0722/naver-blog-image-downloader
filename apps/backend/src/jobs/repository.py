@@ -4,9 +4,6 @@
 jobs 套件裡只有這個檔案可以匯入 storage，其他模組都要經由這裡存取。
 """
 
-import time
-
-from data_models import JobStatus
 from storage import keys, s3
 
 # 條件寫入時「物件已被別人更新」的例外，從 storage.s3 原樣轉出，
@@ -75,26 +72,6 @@ def create_job_if_absent(job_id: str, job: dict):
         ConditionalWriteConflict: 任務文件已經存在時（既有的任務保持原樣）
     """
     s3.write_json_if_absent(keys.job_result_key(job_id), job)
-
-
-def update_job_status(job_id: str, status: JobStatus, result: dict | None = None):
-    """更新任務的狀態與結果：先讀出整份任務文件，改完再整份寫回
-
-    任務文件不存在時什麼都不做（不會憑空建立任務）。
-
-    Args:
-        job_id (str): 任務 ID
-        status (JobStatus): 新的任務狀態
-        result (dict | None): 任務執行結果，None 表示不更新結果欄位
-    """
-    job = read_job(job_id)
-    if job is None:
-        return
-    job["status"] = status
-    job["updated_at"] = int(time.time())
-    if result is not None:
-        job["result"] = result
-    write_job(job_id, job)
 
 
 def write_extraction_log(job_id: str, logs: list[dict]):

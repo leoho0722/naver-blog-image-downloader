@@ -12,7 +12,8 @@ save_extraction_log
 - 認領（ClaimTest）：送 claim，涵蓋認領一次、同一個認領代號重送、不同代號、逾期優先於已認領、各種不能認領的任務，
   以及認領與逾時結果的寫入被別人搶先；另外涵蓋一般任務（parser 是 regular，或舊任務沒有 parser 欄位）的認領
 - 寫回結果（ResultTest）：送 complete 與 fail，涵蓋寫回成功、各種不能寫回的任務、寫入被別人搶先，
-  結果送到前任務已被狀態查詢收斂成失敗，成功以外的結果都印一行 job_result_ignored（not_processing 另帶 status），
+  結果送到前任務已被狀態查詢收斂成失敗，成功以外的結果都印一行 job_result_ignored（not_processing 另帶 status，
+  not_processing、claim_mismatch、expired 另帶已保存任務的 parser，回應不帶 parser），
   連續被搶先時讓呼叫以函式錯誤結束，並在例外往外拋之前印一行 job_result_failed
 - 保存擷取 log（SaveExtractionLogTest）：送 save_extraction_log，涵蓋認領代號相符時寫入（不看任務狀態與期限）、
   取代舊的 log、代號不符與任務不存在時不寫入，S3 錯誤不攔截，而且這個操作的錯誤不印 job_result_ignored、job_result_failed
@@ -41,8 +42,8 @@ from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Backend, install_backend_fake
 
 import job_service_app
 from jobs import api as job_api
-from jobs import repository
-from jobs.errors import JobConflictError
+from jobs import repository, service
+from jobs.errors import ClaimMismatchError, JobConflictError, JobExpiredError, JobNotProcessingError
 
 # 測試用的任務 ID
 JOB_ID = "job-1"
@@ -143,6 +144,8 @@ PARSE_FAILED_ERROR = "服務暫時無法解析這篇文章，請稍後再重新�
 IGNORED_EVENT = "job_result_ignored"
 # complete 或 fail 以函式錯誤結束（例外往外拋）時，印出的那行紀錄的 event 欄位值
 FAILED_EVENT = "job_result_failed"
+# job_result_ignored 紀錄會另外帶 parser 的 reason：任務已經結束、認領代號不符、任務已逾期；其他 reason 不帶
+PARSER_LOGGED_REASONS = ("not_processing", "claim_mismatch", "expired")
 
 
 def job_key(job_id: str) -> str:
@@ -493,7 +496,8 @@ def ignored_entry(op: str, reason: str, job_id: str | None = AI_JOB_ID, **extra:
         op: 請求的 op，complete 或 fail
         reason: 預期的 reason，回傳的錯誤代號
         job_id: 預期的 job_id；None 代表這行紀錄沒有 job_id 欄位（請求的 job_id 不是字串）
-        **extra: reason 另外帶的欄位；只有 not_processing 帶 status（值可以是 None），其他 reason 不傳
+        **extra: reason 另外帶的欄位，依印出的順序傳入：not_processing 帶 status（值可以是 None），
+            not_processing、claim_mismatch、expired 帶 parser（值可以是 None），其他 reason 不傳
     """
     entry = {"event": IGNORED_EVENT, "op": op}
     if job_id is not None:
@@ -503,18 +507,32 @@ def ignored_entry(op: str, reason: str, job_id: str | None = AI_JOB_ID, **extra:
     return entry
 
 
-def ignored_entry_for_error(op: str, expected_error: dict) -> dict:
+def logged_parser(stored_job: dict | None) -> str | None:
+    """預期紀錄帶的 parser：已保存任務的 parser 是字串時為原值；沒有任務、沒有 parser 欄位或它不是字串時為 None
+
+    Args:
+        stored_job: 事先保存的任務文件；None 代表 S3 裡沒有這個任務
+    """
+    parser = None if stored_job is None else stored_job.get("parser")
+    return parser if isinstance(parser, str) else None
+
+
+def ignored_entry_for_error(op: str, expected_error: dict, stored_job: dict | None) -> dict:
     """依預期的錯誤回傳值組出預期印出的 job_result_ignored 紀錄
 
-    reason 是錯誤代號；代號是 not_processing 時，紀錄另帶 status，值和回傳值裡的 status 相同（字串，或不是字串時的 None），
-    其他代號不帶 status。job_id 是 spec 範例的任務 ID。
+    reason 是錯誤代號；代號是 not_processing 時，紀錄另帶 status，值和回傳值裡的 status 相同
+    （字串，或不是字串時的 None），其他代號不帶 status。代號是 not_processing、claim_mismatch、expired 時，
+    紀錄另帶 parser，值是已保存任務的 parser（見 logged_parser），其他代號不帶 parser。job_id 是 spec 範例的任務 ID。
 
     Args:
         op: 請求的 op，complete 或 fail
         expected_error: 預期的錯誤回傳值
+        stored_job: 事先保存的任務文件；None 代表 S3 裡沒有這個任務
     """
     error = expected_error["error"]
     extra = {"status": error["status"]} if error["code"] == "not_processing" else {}
+    if error["code"] in PARSER_LOGGED_REASONS:
+        extra["parser"] = logged_parser(stored_job)
     return ignored_entry(op, error["code"], **extra)
 
 
@@ -2569,15 +2587,110 @@ EXTRA_RESULT_CASES = (
 )
 
 
+@dataclass(frozen=True)
+class LoggedParserCase:
+    """範例表「Logged parser」的一列：事先保存的任務、現在時間，以及預期的錯誤回傳值與紀錄多出的欄位
+
+    請求都是 spec 範例的 complete，帶認領代號 A 與結果 R，任務 ID 是 spec 範例的 AI 任務 ID。
+    """
+
+    # 子測試名稱
+    name: str
+    # 事先保存的任務文件；None 代表 S3 裡沒有這個任務
+    stored_job: dict | None
+    # 這一列固定的現在時間（UTC 秒）
+    now: int
+    # 預期的錯誤回傳值；parser 只寫進紀錄，所以這裡沒有 parser
+    expected_error: dict
+    # 預期紀錄在 event、op、job_id 之後的欄位，依印出的順序排列（reason、status、parser）；紀錄不能有這些以外的欄位
+    logged_fields: dict
+
+
+# 範例表「Logged parser」的全部四列，順序與 spec 相同
+LOGGED_PARSER_CASES = (
+    LoggedParserCase(
+        name="expired_regular_job",
+        stored_job=build_claimed_regular_job(TOKEN_A, job_id=AI_JOB_ID),
+        now=AI_EXPIRES_AT,
+        expected_error=error_result("expired", EXPIRED_MESSAGE),
+        logged_fields={"reason": "expired", "parser": "regular"},
+    ),
+    LoggedParserCase(
+        name="failed_job_without_a_parser",
+        stored_job=settled_job(CLAIMED_REGULAR_JOB, 1_900_000_300, REGULAR_TIMEOUT_ERROR),
+        now=1_900_000_300,
+        expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status="failed"),
+        logged_fields={"reason": "not_processing", "status": "failed", "parser": None},
+    ),
+    LoggedParserCase(
+        name="regular_job_claimed_with_another_token",
+        stored_job=build_claimed_regular_job(TOKEN_B, job_id=AI_JOB_ID),
+        now=1_900_000_300,
+        expected_error=error_result("claim_mismatch", CLAIM_MISMATCH_MESSAGE),
+        logged_fields={"reason": "claim_mismatch", "parser": "regular"},
+    ),
+    LoggedParserCase(
+        name="missing_job",
+        stored_job=None,
+        now=1_900_000_300,
+        expected_error=error_result("not_found", NOT_FOUND_MESSAGE),
+        logged_fields={"reason": "not_found"},
+    ),
+)
+
+# 補充的情況：已保存的 parser 不是字串時印 null（null、數字、清單）、已完成的一般任務也帶 parser、
+# 任務資料格式錯誤（malformed）不帶 parser 欄位
+EXTRA_LOGGED_PARSER_CASES = (
+    LoggedParserCase(
+        name="failed_job_with_a_null_parser",
+        stored_job=build_claimed_ai_job(TOKEN_A, status="failed", result=failed_parse_result(), parser=None),
+        now=RESULT_NOW,
+        expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status="failed"),
+        logged_fields={"reason": "not_processing", "status": "failed", "parser": None},
+    ),
+    LoggedParserCase(
+        name="job_claimed_with_another_token_with_a_numeric_parser",
+        stored_job=build_claimed_ai_job(TOKEN_B, parser=5),
+        now=RESULT_NOW,
+        expected_error=error_result("claim_mismatch", CLAIM_MISMATCH_MESSAGE),
+        logged_fields={"reason": "claim_mismatch", "parser": None},
+    ),
+    LoggedParserCase(
+        name="expired_job_with_a_list_parser",
+        stored_job=build_claimed_ai_job(TOKEN_A, parser=["ai"]),
+        now=AI_EXPIRES_AT,
+        expected_error=error_result("expired", EXPIRED_MESSAGE),
+        logged_fields={"reason": "expired", "parser": None},
+    ),
+    LoggedParserCase(
+        name="completed_regular_job",
+        stored_job=build_claimed_regular_job(TOKEN_A, job_id=AI_JOB_ID, status="completed", result=worker_result()),
+        now=1_900_000_310,
+        expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status="completed"),
+        logged_fields={"reason": "not_processing", "status": "completed", "parser": "regular"},
+    ),
+    LoggedParserCase(
+        name="regular_job_with_a_deadline_that_is_not_an_integer",
+        stored_job=build_claimed_regular_job(TOKEN_A, job_id=AI_JOB_ID, expires_at="soon"),
+        now=RESULT_NOW,
+        expected_error=error_result("malformed", MALFORMED_MESSAGE),
+        logged_fields={"reason": "malformed"},
+    ),
+)
+
+
 class ResultTest(WriteOperationTestCase):
     """complete 與 fail：worker 寫回結果（spec 的 Requirement：The job service stores claimed results）"""
 
-    def assert_result_outcome(self, case: ResultCase):
+    def assert_result_outcome(self, case: ResultCase) -> list[dict]:
         """檢查一種寫回情況：回預期的成功或錯誤結果，保存的任務維持原樣或剛好被條件寫入一次，
         job_result_ignored 紀錄在失敗時剛好印一行（內容正確）、成功時一行都不印，沒有呼叫 Lambda
 
         Args:
             case: 範例表的一列
+
+        Returns:
+            這次呼叫印出的 job_result_ignored 紀錄（解析成 dict，依印出的順序排列），讓呼叫端另外檢查欄位
         """
         backend, etag = self.arrange(case.stored_job, case.now)
 
@@ -2597,10 +2710,32 @@ class ResultTest(WriteOperationTestCase):
         if case.logged_reason is None:
             expected_logs = []
         else:
-            # reason 與錯誤代號相同；not_processing 的那一行另帶 status（和回傳值的 status 相同），其他 reason 不帶
-            expected_logs = [ignored_entry_for_error(case.event["op"], case.expected_error)]
+            # reason 與錯誤代號相同；not_processing 的那一行另帶 status（和回傳值的 status 相同），
+            # not_processing、claim_mismatch、expired 另帶已保存任務的 parser，其他 reason 不帶
+            expected_logs = [ignored_entry_for_error(case.event["op"], case.expected_error, case.stored_job)]
             self.assertEqual(expected_logs[0]["reason"], case.logged_reason)
         self.assertEqual(ignored_entries(output), expected_logs)
+        self.assertEqual(failed_entries(output), [])
+        self.assert_no_lambda_calls(backend)
+        return ignored_entries(output)
+
+    def assert_logged_parser(self, case: LoggedParserCase):
+        """檢查範例表「Logged parser」的一列：complete 回預期的錯誤，印剛好一行 job_result_ignored，
+        欄位剛好是 event、op、job_id 加上這一列列出的欄位（不能多）、順序也相同，沒有呼叫 Lambda
+
+        Args:
+            case: 範例表的一列
+        """
+        backend, _ = self.arrange(case.stored_job, case.now)
+
+        result, output = self.call_job_service_with_output(complete_event())
+
+        self.assert_error_result(result, case.expected_error)
+        logged = ignored_entries(output)
+        self.assertEqual(
+            logged, [{"event": IGNORED_EVENT, "op": "complete", "job_id": AI_JOB_ID, **case.logged_fields}]
+        )
+        self.assertEqual(list(logged[0]), ["event", "op", "job_id", *case.logged_fields], "欄位的順序")
         self.assertEqual(failed_entries(output), [])
         self.assert_no_lambda_calls(backend)
 
@@ -2608,11 +2743,19 @@ class ResultTest(WriteOperationTestCase):
     # spectra-scenario: backend-job-service / Store a claimed worker result / Result outcomes
     def test_store_a_claimed_worker_result(self):
         """範例表每一列各用一個全新的後端：回預期的結果；成功與逾期收斂各條件寫入一次，其餘任務內容與 ETag 都沒變，
-        沒有任務時不寫入任何物件；job_result_ignored 在成功時不印，其他每種結果各印一行，reason 是回傳的錯誤代號
+        沒有任務時不寫入任何物件；job_result_ignored 在成功時不印，其他每種結果各印一行，reason 是回傳的錯誤代號；
+        reason 是 not_processing、claim_mismatch、expired 的那一行多 parser: "ai"，其他 reason 不帶 parser
         """
         for case in RESULT_CASES:
             with self.subTest(case_name=case.name):
-                self.assert_result_outcome(case)
+                logged = self.assert_result_outcome(case)
+                # 範例表的任務都是 AI 任務：reason 是 not_processing、claim_mismatch、expired 的列，
+                # 紀錄多 parser: "ai"，其他列的紀錄沒有 parser 欄位
+                for entry in logged:
+                    if case.logged_reason in PARSER_LOGGED_REASONS:
+                        self.assertEqual(entry["parser"], "ai")
+                    else:
+                        self.assertNotIn("parser", entry)
 
     def test_store_the_other_results(self):
         """補充的寫回情況：期限邊界、多餘的欄位、空物件的結果、不看 parser、判斷順序、狀態不是字串時帶 null、
@@ -2626,7 +2769,8 @@ class ResultTest(WriteOperationTestCase):
     def test_log_a_result_that_arrives_after_a_status_query_failed_the_job(self):
         """已認領的處理中任務拖過期限：狀態查詢（get）在 1900000485 把它收斂成失敗，結果在 1900000500 才送到：
         complete 回 not_processing 帶 status 為 failed，保存的任務（內容與 ETag）不變，
-        印剛好一行 job_result_ignored（reason 是 not_processing、status 是 failed）；get 那次什麼紀錄都沒印
+        印剛好一行 job_result_ignored（reason 是 not_processing、status 是 failed、parser 是 ai）；
+        get 那次什麼紀錄都沒印
         """
         stored_job = CLAIMED_BY_A
         key = job_key(AI_JOB_ID)
@@ -2649,9 +2793,58 @@ class ResultTest(WriteOperationTestCase):
         self.assertEqual(backend.s3.read_json(key), failed_job)
         self.assertEqual(backend.s3.objects[key].etag, failed_etag)
         self.assertEqual(len(backend.s3.calls_to("put_object", key)), 1, "只有 get 收斂時寫過一次")
-        self.assertEqual(ignored_entries(output), [ignored_entry("complete", "not_processing", status="failed")])
+        self.assertEqual(
+            ignored_entries(output), [ignored_entry("complete", "not_processing", status="failed", parser="ai")]
+        )
         self.assertEqual(failed_entries(output), [])
         self.assert_no_lambda_calls(backend)
+
+    # spectra-scenario: backend-job-service / Log the parser of an ignored result
+    # spectra-scenario: backend-job-service / Log the parser of an ignored result / Logged parser
+    def test_log_the_parser_of_an_ignored_result(self):
+        """範例表每一列各用一個全新的後端：complete 都失敗，印剛好一行 job_result_ignored，欄位剛好是 event、op、job_id
+        加上列出的欄位（不能多），欄位的順序也相同：一般任務印 parser 是 regular，沒有 parser 欄位的舊任務印 null，
+        任務不存在時沒有 parser 欄位；「沒有 parser 的失敗任務」那一列的任務文件確實沒有 parser 鍵
+        """
+        for case in LOGGED_PARSER_CASES:
+            with self.subTest(case_name=case.name):
+                self.assert_logged_parser(case)
+        without_parser = next(case for case in LOGGED_PARSER_CASES if case.name == "failed_job_without_a_parser")
+        self.assertNotIn("parser", without_parser.stored_job)
+
+    def test_log_the_other_parsers_of_ignored_results(self):
+        """補充的情況：已保存的 parser 是 null、數字、清單時印 null；已完成的一般任務也帶 parser；
+        任務資料格式錯誤（malformed）不帶 parser 欄位
+        """
+        for case in EXTRA_LOGGED_PARSER_CASES:
+            with self.subTest(case_name=case.name):
+                self.assert_logged_parser(case)
+
+    def test_keep_the_parser_out_of_the_answer(self):
+        """parser 只寫進紀錄，不放進回給呼叫端的內容：每一種失敗（含 parser 是 regular、缺少、不是字串的任務，
+        complete 與 fail）回傳值只有 ok 與 error，error 物件的欄位剛好等於預期的錯誤回傳值
+        （code、message、retryable，not_processing 再多 status）
+        """
+        rows = [
+            (case.name, case.stored_job, case.event, case.now, case.expected_error)
+            for case in RESULT_CASES + EXTRA_RESULT_CASES
+            if case.expected_error is not None
+        ]
+        rows += [
+            (case.name, case.stored_job, complete_event(), case.now, case.expected_error)
+            for case in LOGGED_PARSER_CASES + EXTRA_LOGGED_PARSER_CASES
+        ]
+        for name, stored_job, event, now, expected_error in rows:
+            with self.subTest(case_name=name):
+                self.arrange(stored_job, now)
+
+                result = self.call_job_service(event)
+
+                self.assert_error_result(result, expected_error)
+                self.assertEqual(set(result), {"ok", "error"})
+                self.assertEqual(set(result["error"]), set(expected_error["error"]))
+                self.assertNotIn("parser", result["error"])
+                self.assertNotIn('"parser"', json.dumps(result))
 
     # spectra-scenario: backend-job-service / Let Lambda retry a contended result
     def test_let_lambda_retry_a_contended_result(self):
@@ -2761,7 +2954,9 @@ class ResultTest(WriteOperationTestCase):
                 self.assertEqual(len(attempted_etags), 1)
                 self.assertEqual(len(backend.s3.calls_to("get_object", key)), 2)
                 self.assertEqual(backend.s3.read_json(key), other_job)
-                self.assertEqual(ignored_entries(output), [ignored_entry_for_error(event["op"], expected_error)])
+                self.assertEqual(
+                    ignored_entries(output), [ignored_entry_for_error(event["op"], expected_error, stored_job)]
+                )
                 self.assertEqual(failed_entries(output), [])
                 self.assert_no_lambda_calls(backend)
 
@@ -2805,7 +3000,7 @@ class ResultTest(WriteOperationTestCase):
         self.assertEqual(len(attempted_etags), 2)
         self.assertEqual(attempted_etags[0], etag)
         self.assertEqual(backend.s3.read_json(key), settled_job(stored_job, PAST_DEADLINE))
-        self.assertEqual(ignored_entries(output), [ignored_entry("complete", "expired")])
+        self.assertEqual(ignored_entries(output), [ignored_entry("complete", "expired", parser="ai")])
 
     def test_print_the_line_whether_or_not_debug_mode_is_on(self):
         """job_result_ignored 不受 DEBUG_MODE 控制：沒有開 debug 與開了 debug，都剛好印一行"""
@@ -2820,7 +3015,7 @@ class ResultTest(WriteOperationTestCase):
                 result, output = self.call_job_service_with_output(complete_event(claim_token=TOKEN_B))
 
                 self.assert_error_result(result, error_result("claim_mismatch", CLAIM_MISMATCH_MESSAGE))
-                self.assertEqual(ignored_entries(output), [ignored_entry("complete", "claim_mismatch")])
+                self.assertEqual(ignored_entries(output), [ignored_entry("complete", "claim_mismatch", parser="ai")])
                 self.assert_no_lambda_calls(backend)
 
     def test_leave_out_the_job_id_that_is_not_a_string_in_the_failed_line(self):
@@ -2875,6 +3070,104 @@ class ResultTest(WriteOperationTestCase):
                 self.assertEqual(ignored_entries(output), [])
                 self.assertEqual(failed_entries(output), [])
                 self.assert_no_lambda_calls(backend)
+
+
+class RuleErrorParserTest(WriteOperationTestCase):
+    """任務規則例外帶已保存任務的 parser：直接呼叫 jobs.service，不經任務服務的入口"""
+
+    def test_have_no_parser_when_raised_without_one(self):
+        """建立例外時沒給 parser（例如 jobs.client 還原例外的寫法）：parser 是 None，狀態與說明文字照舊"""
+        not_processing = JobNotProcessingError("failed")
+        self.assertEqual(not_processing.status, "failed")
+        self.assertIsNone(not_processing.parser)
+        for error_type in (ClaimMismatchError, JobExpiredError):
+            with self.subTest(error_type=error_type.__name__):
+                error = error_type("說明文字")
+                self.assertEqual(str(error), "說明文字")
+                self.assertIsNone(error.parser)
+                self.assertIsNone(error_type().parser)
+
+    def test_carry_the_parser_of_the_stored_job(self):
+        """claim、complete_claimed、fail_claimed、save_extraction_log_claimed 拋出三個例外時，都帶已保存任務的 parser：
+        字串原樣帶出，沒有 parser 欄位時是 None（不套用 regular）；逾期的例外在逾時結果寫入成功之後才拋出，
+        帶的是被寫成失敗的那個任務的 parser
+        """
+        finished_without_parser = settled_job(CLAIMED_REGULAR_JOB, 1_900_000_300, REGULAR_TIMEOUT_ERROR)
+        # (名稱, 事先保存的任務, 現在時間, 要呼叫的函式, 預期拋出的例外, 預期的 parser)
+        rows = (
+            (
+                "claim_a_completed_ai_job",
+                build_ai_job(status="completed", result=worker_result()),
+                AI_CREATED_AT,
+                lambda: service.claim(AI_JOB_ID, TOKEN_A, REQUEST_ID, "ai"),
+                JobNotProcessingError,
+                "ai",
+            ),
+            (
+                "claim_a_failed_job_without_a_parser",
+                build_regular_job(status="failed", result=failed_parse_result()),
+                AI_CREATED_AT + 100,
+                lambda: service.claim(AI_JOB_ID, TOKEN_A, REQUEST_ID, "regular"),
+                JobNotProcessingError,
+                None,
+            ),
+            (
+                "claim_an_expired_regular_job",
+                build_submitted_regular_job(job_id=AI_JOB_ID),
+                AI_EXPIRES_AT,
+                lambda: service.claim(AI_JOB_ID, TOKEN_A, REQUEST_ID, "regular"),
+                JobExpiredError,
+                "regular",
+            ),
+            (
+                "complete_a_job_claimed_with_another_token",
+                CLAIMED_BY_B,
+                RESULT_NOW,
+                lambda: service.complete_claimed(AI_JOB_ID, TOKEN_A, worker_result()),
+                ClaimMismatchError,
+                "ai",
+            ),
+            (
+                "complete_a_finished_job_without_a_parser",
+                finished_without_parser,
+                1_900_000_300,
+                lambda: service.complete_claimed(AI_JOB_ID, TOKEN_A, worker_result()),
+                JobNotProcessingError,
+                None,
+            ),
+            (
+                "fail_an_expired_regular_job",
+                build_claimed_regular_job(TOKEN_A, job_id=AI_JOB_ID),
+                AI_EXPIRES_AT,
+                lambda: service.fail_claimed(AI_JOB_ID, TOKEN_A, timed_out=True),
+                JobExpiredError,
+                "regular",
+            ),
+            (
+                "fail_a_job_claimed_with_another_token_and_a_numeric_parser",
+                build_claimed_ai_job(TOKEN_B, parser=5),
+                RESULT_NOW,
+                lambda: service.fail_claimed(AI_JOB_ID, TOKEN_A, timed_out=True),
+                ClaimMismatchError,
+                None,
+            ),
+            (
+                "save_the_log_of_a_regular_job_claimed_with_another_token",
+                build_claimed_regular_job(TOKEN_B, job_id=AI_JOB_ID),
+                RESULT_NOW,
+                lambda: service.save_extraction_log_claimed(AI_JOB_ID, TOKEN_A, saved_log_entries()),
+                ClaimMismatchError,
+                "regular",
+            ),
+        )
+        for name, stored_job, now, call, error_type, expected_parser in rows:
+            with self.subTest(case_name=name):
+                self.arrange(stored_job, now)
+
+                with self.assertRaises(error_type) as raised:
+                    call()
+
+                self.assertEqual(raised.exception.parser, expected_parser)
 
 
 @dataclass(frozen=True)
