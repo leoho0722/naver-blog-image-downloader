@@ -24,6 +24,8 @@ from botocore.exceptions import ClientError, ReadTimeoutError
 
 # 帶 alias 的函式 ARN：後端以 context.invoked_function_arn 非同步呼叫自己，測試斷言派送時用的是這個值
 INVOKED_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:photos:test"
+# Lambda context 替身預設的 request id（context.aws_request_id）：擷取 worker 認領任務時把它記成 request_id
+LAMBDA_REQUEST_ID = "test-request-id"
 # 沒有設定 S3_BUCKET_NAME 環境變數時，後端使用的 bucket 名稱
 DEFAULT_BUCKET_NAME = "naver-blog-download-jobs"
 # 同步呼叫的處理函式拋出例外時，Lambda 回應裡 FunctionError 欄位的值（與真正的 Lambda 相同）
@@ -841,9 +843,12 @@ def api_request(
 
 
 def lambda_context(
-    arn: str = INVOKED_FUNCTION_ARN, function_name: str = "photos", remaining_time_ms: int = 120_000
+    arn: str = INVOKED_FUNCTION_ARN,
+    function_name: str = "photos",
+    remaining_time_ms: int = 120_000,
+    aws_request_id: str = LAMBDA_REQUEST_ID,
 ) -> SimpleNamespace:
-    """建立 Lambda context 替身，帶 function_name、invoked_function_arn 與 get_remaining_time_in_millis()
+    """建立 Lambda context 替身，帶 function_name、invoked_function_arn、aws_request_id 與 get_remaining_time_in_millis()
 
     get_remaining_time_in_millis() 不帶參數，回傳 remaining_time_ms，與真正 Lambda context 的用法相同。
 
@@ -851,10 +856,12 @@ def lambda_context(
         arn: 後端派送背景 worker 時呼叫的函式 ARN，預設是原函式的 ARN
         function_name: 這支函式的名稱，預設是原函式的名稱 photos
         remaining_time_ms: get_remaining_time_in_millis() 回傳的剩餘毫秒數，預設 120 秒，與照片函式的逾時相同
+        aws_request_id: 這次 Lambda 呼叫的 request id，擷取 worker 認領任務時當成 request_id；預設是 LAMBDA_REQUEST_ID
     """
     return SimpleNamespace(
         function_name=function_name,
         invoked_function_arn=arn,
+        aws_request_id=aws_request_id,
         get_remaining_time_in_millis=lambda: remaining_time_ms,
     )
 

@@ -21,6 +21,14 @@ from workers import ServiceThrottledError, invoke_async
 _PACKAGE_SERVICE_BUSY_MESSAGE = "打包服務忙碌中，請稍後再試。"
 
 
+# 請求本文帶 action 欄位時，印出的那一行紀錄的事件名稱。Web 1.9.0 起已不再帶 action，
+# 帶 action 的請求只會來自舊頁面，所以這筆紀錄可以用來判斷還有沒有舊頁面在使用；等 action 功能拿掉時，這筆紀錄會跟著移除
+_LEGACY_ACTION_REQUEST_EVENT = "legacy_action_request"
+
+# action 不是四個已知值之一時，紀錄裡 action 欄位改記的文字，不把使用者送來的任意內容寫進 log
+_UNKNOWN_ACTION_FOR_LOG = "unknown"
+
+
 def _handle_submit(body, context):
     """處理下載請求：檢查 blog_url → 建立 S3 任務 → 非同步呼叫 worker → 回傳 job_id
 
@@ -85,9 +93,32 @@ def _handle_status(body):
     return job_status_response(job_id)
 
 
+def _action_for_log(raw_action) -> str:
+    """決定 legacy_action_request 紀錄裡 action 欄位要寫的值
+
+    值是 download、status、package、package_status 其中之一（而且必須是字串、完全相等）時，記原值；
+    其他任何值（包括 null、數字、清單，或不認得的文字）一律記成 unknown，不把使用者送來的任意文字寫進 log。
+    已知值用 PhotoAction 判斷，不另外列一份字串清單。
+
+    Args:
+        raw_action: 請求本文裡 action 欄位的值，可能是任何 JSON 值
+
+    Returns:
+        str: 已知的 action 原值，或 unknown
+    """
+    if not isinstance(raw_action, str):
+        return _UNKNOWN_ACTION_FOR_LOG
+    try:
+        return str(PhotoAction(raw_action))
+    except ValueError:
+        return _UNKNOWN_ACTION_FOR_LOG
+
+
 @route("/api/photos", method="POST")
 def handle_photos(body: dict, event: dict, context) -> dict:
     """路由入口：依 action 分派至 submit 或 status handler
+
+    本文帶 action 欄位時（不論值是什麼），先印一行 legacy_action_request 紀錄，然後才套用 action 的規則。
 
     Args:
         body (dict): 請求 body
@@ -97,6 +128,10 @@ def handle_photos(body: dict, event: dict, context) -> dict:
     Returns:
         API Gateway 回應 dict
     """
+    # 在套用任何 action 的規則之前記下：本文有 action 欄位就印一行，值是 null、數字等也一樣；沒有 action 欄位就不印
+    if "action" in body:
+        helper.log_event({"event": _LEGACY_ACTION_REQUEST_EVENT, "action": _action_for_log(body["action"])})
+
     raw_action = body.get("action", PhotoAction.DOWNLOAD)
     try:
         action = PhotoAction(raw_action)

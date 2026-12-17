@@ -29,6 +29,8 @@
 - 一般任務的提交流程只由路由層呼叫：jobs.api 的匯入鏈（展開方式同上）不能包含 jobs.submission，
   避免內部 API 與提交流程互相匯入而循環；任務服務的 HTTP 路由（routes/jobs.py）只經 jobs.submission 提交一般任務，
   自己不匯入 jobs.api、jobs.service、jobs.repository、workers 與 storage，違反時列出違規的檔案與行號。
+- 擷取套件只經 jobs.client 讀寫任務：extraction/ 底下的檔案不能匯入 jobs.service、jobs.repository 與 storage，
+  擷取 worker 保存 log 與讀寫任務都經任務服務，違反時列出違規的檔案與行號。
 - 路由的匯入方向：只有 routes/ 底下的模組與三個入口（app.py、job_service_app.py、packager_app.py）可以匯入 routes 套件；
   只有 routes/ 底下的模組與 app.py 可以匯入 response_builder。jobs/、packager/、storage/ 這些規則層與儲存層不碰 HTTP，
   HTTP 狀態碼與回應形狀只在路由層決定。光看三個入口的匯入鏈擋不住這件事：
@@ -143,6 +145,13 @@ JOB_ROUTES_FILE = "routes/jobs.py"
 # 路由檔只做請求檢查與回應；建立任務與派送擷取 worker 的流程都在 jobs.submission，不然路由會繞過內部 API 的欄位檢查，
 # 或自己呼叫 Lambda。只看這個檔案自己的匯入，它匯入的共用回應對照（routes.job_responses）匯入 jobs.service 不算
 JOB_ROUTES_FORBIDDEN_MODULES = ("jobs.api", "jobs.service", "jobs.repository", "workers", "storage")
+
+# EXTRACTION_PREFIX 是擷取套件的資料夾在 src 底下的開頭（相對於 src 的路徑）：擷取 worker 與瀏覽器清理都在這個資料夾底下
+EXTRACTION_PREFIX = "extraction/"
+
+# EXTRACTION_FORBIDDEN_MODULES 是擷取套件的檔案不能直接匯入的模組：任務規則（jobs.service）、任務儲存（jobs.repository）與 S3（storage）。
+# 擷取 worker 只經 jobs.client 讀寫任務與保存 log，所以這三個模組都不該出現在擷取套件裡
+EXTRACTION_FORBIDDEN_MODULES = ("jobs.service", "jobs.repository", "storage")
 
 # _DOCSTRING_OWNERS 是可以有 docstring 的語法節點類型：模組、類別與函式（含 async 函式）
 _DOCSTRING_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
@@ -759,6 +768,25 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             reason="建立任務與派送擷取 worker 的流程都在 jobs.submission，路由檔直接匯入它們會繞過內部 API 的欄位檢查或自己呼叫 Lambda",
         )
 
+    def test_extraction_package_imports_jobs_only_through_the_client(self):
+        """擷取套件（extraction/ 底下的每個檔案）不能匯入 jobs.service、jobs.repository 或 storage，任務只經 jobs.client 讀寫。
+
+        擷取 worker 只能經任務服務讀寫任務與保存 log，任務規則與 S3 的存放位置才只在任務服務那一側。
+        照片函式的 S3 權限之後會收回（change 06），擷取程式若還直接讀寫 jobs/，正式環境會被 S3 以 AccessDenied 擋下。
+        照片函式整體在 change 04 之前仍會因 routes.photos 載入 jobs.service，所以這次只看守 extraction 這一層。
+        每個檔案的 import 敘述都看，包括寫在函式裡的匯入，以及 from jobs import service、import jobs.service as x、
+        import storage.s3 等寫法；違反時列出違規的檔案與行號。
+        """
+        violations = []
+        for module in EXTRACTION_FORBIDDEN_MODULES:
+            locations = disallowed_importers(module, lambda path: not path.startswith(EXTRACTION_PREFIX))
+            violations.extend(f"{location}（匯入 {module}）" for location in locations)
+        self.assert_no_violations(
+            violations,
+            rule="extraction/ 底下的檔案不能匯入 jobs.service、jobs.repository 或 storage",
+            reason="擷取 worker 只經 jobs.client 讀寫任務與保存 log，不能直接碰任務規則與 S3，否則會繞過任務服務",
+        )
+
     def test_job_store_package_has_no_python_files(self):
         """src 底下的 job_store 資料夾不能再有任何 .py 檔。
 
@@ -932,6 +960,26 @@ class ScanSanityTests(unittest.TestCase):
         for statement in find_imports(get_source(JOB_ROUTES_FILE)):
             candidates.update(statement.candidates)
         self.assertIn("jobs.submission", candidates)
+
+    def test_extraction_scan_finds_the_worker_and_its_job_client_import(self):
+        """擷取套件的檔案要掃得到，而且擷取 worker（extraction/naver.py）確實匯入 jobs.client。
+
+        確認「擷取套件不碰任務規則與儲存」的看守沒有因為路徑寫錯而空轉：掃不到檔案，或認不出匯入，看守都會默默通過。
+        """
+        scanned = [source.path for source in load_sources() if source.path.startswith(EXTRACTION_PREFIX)]
+        self.assertIn(
+            "extraction/naver.py",
+            scanned,
+            "掃描結果沒有 extraction/naver.py，擷取套件的看守會因此空轉通過",
+        )
+        candidates: set[str] = set()
+        for statement in find_imports(get_source("extraction/naver.py")):
+            candidates.update(statement.candidates)
+        self.assertIn(
+            "jobs.client",
+            candidates,
+            "extraction/naver.py 應該匯入 jobs.client，沒找到代表匯入解析寫錯了，擷取套件的看守會因此空轉通過",
+        )
 
     def test_import_rules_find_real_importers(self):
         """各匯入規則要實際看得到目前程式裡的匯入，確認匯入解析沒有漏掉 from x import y 這種寫法。

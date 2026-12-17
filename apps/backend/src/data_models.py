@@ -158,8 +158,7 @@ class CallFailureKind(StrEnum):
 
     workers.ServiceCallFailure 以它說明失敗的原因，呼叫端依它決定要不要重試、紀錄裡的 outcome 寫什麼。
     名稱與值和 Go 的 CallFailureKind（apps/backend-go/job_service_client.go）一致；
-    Go 另外有 canceled、unknown_error_code、request_not_built、request_too_large 四種，
-    Python 這邊用到時再加，現在不先列出。
+    Go 另外有 canceled、request_not_built 兩種，Python 用到時再加，現在不先列出。
 
     Attributes:
         THROTTLED: Lambda 因並行名額不足拒絕這次呼叫（TooManyRequestsException，HTTP 429），被呼叫的函式沒有執行
@@ -168,7 +167,11 @@ class CallFailureKind(StrEnum):
         TIMEOUT: 連線或讀取逾時，被呼叫的函式可能已經執行，也可能沒有
         CONNECTION_ERROR: 連不上 Lambda 服務，或連線中途被中斷，被呼叫的函式可能已經執行，也可能沒有
         INVOKE_ERROR: Lambda 服務回了其他錯誤（例如沒有呼叫權限、函式不存在、請求過大），會帶錯誤代碼與 HTTP 狀態碼
-        MALFORMED_RESPONSE: 回應的形狀不是約定的樣子；目前只有非同步呼叫的狀態碼不是 202 這一種
+        MALFORMED_RESPONSE: 回應的形狀不是約定的樣子，例如非同步呼叫的狀態碼不是 202，
+            或 jobs.client 讀到的任務服務回應缺少必要欄位、欄位型別不對
+        UNKNOWN_ERROR_CODE: 任務服務回了呼叫端不認得的錯誤代號；由 jobs.client 判斷，不是 Lambda 呼叫本身的失敗
+        REQUEST_TOO_LARGE: 非同步呼叫的請求內容超過上限，jobs.client 不送出它，所以完全沒有呼叫任務服務；
+            只用在 job_service_call 紀錄的 outcome，不會出現在 ServiceCallFailure 的 kind 上
     """
 
     THROTTLED = "throttled"
@@ -178,6 +181,8 @@ class CallFailureKind(StrEnum):
     CONNECTION_ERROR = "connection_error"
     INVOKE_ERROR = "invoke_error"
     MALFORMED_RESPONSE = "malformed_response"
+    UNKNOWN_ERROR_CODE = "unknown_error_code"
+    REQUEST_TOO_LARGE = "request_too_large"
 
 
 @dataclass

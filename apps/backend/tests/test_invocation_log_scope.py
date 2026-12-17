@@ -278,8 +278,9 @@ class PhotoFunctionLogScopeTest(LogScopeTestCase):
                 self.send_status_request_for_job_b(backend)
             executed = backend.run_dispatched_workers()
 
-        self.assertEqual(len(executed), 1)
-        self.assertEqual(executed[0].payload["job_id"], job_a_id)
+        # 執行的非同步呼叫有兩個：照片函式派送的擷取 worker，以及 worker 寫回結果時送給任務服務的 complete
+        self.assertEqual([invocation.payload.get("op") for invocation in executed], [None, "complete"])
+        self.assertEqual([invocation.payload["job_id"] for invocation in executed], [job_a_id, job_a_id])
         self.assertEqual(backend.extraction.calls, [BLOG_URL])
         logs = self.assert_stored_log(backend, extraction_log_key(job_a_id), id_field="job_id", owner_id=job_a_id)
         # log 裡要有任務 A 自己的紀錄（worker 開始處理任務時寫的），下面「沒有任務 B」的檢查才不會因為 log 是空的而空過

@@ -88,7 +88,7 @@ Go 存取任務的唯一方式，是用 Lambda Invoke 呼叫 Python 的任務服
 | `job_service_call_failed` | 呼叫任務服務本身失敗（回 503） | `job_service_operation`、`job_service_outcome`（失敗的分類） |
 | `job_service_unexpected_next` | 任務服務回的 `next` 不是這個操作該有的值，提交入口不猜測（回 503） | `job_service_operation` |
 
-**`complete` 與 `fail` 有沒有真的寫入**，客戶端看不到（非同步呼叫），要看任務服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`：任務服務在結果沒有成功寫入時印 `job_result_ignored`（`reason` 是原因，`not_processing` 時另帶已保存的 `status`），以函式錯誤結束時印 `job_result_failed`。部署後確認 Go 與任務服務之間沒有問題，可以用 CloudWatch Logs Insights 查：
+**`complete` 與 `fail` 有沒有真的寫入**，客戶端看不到（非同步呼叫），要看任務服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`：任務服務在結果沒有成功寫入時印 `job_result_ignored`（`reason` 是原因，`not_processing` 時另帶已保存的 `status`；後端 2.5.0 起 `not_processing`、`claim_mismatch`、`expired` 另帶已保存任務的 `parser`），以函式錯誤結束時印 `job_result_failed`。部署後確認 Go 與任務服務之間沒有問題，可以用 CloudWatch Logs Insights 查：
 
 ```text
 # Go 的日誌群組（/aws/lambda/<stack 名稱>-go-photo-parser）：呼叫失敗的紀錄，依操作與分類統計
@@ -96,8 +96,9 @@ fields op, outcome, error_code
 | filter event = "job_service_call" and level = "ERROR"
 | stats count() by op, outcome, error_code
 
-# 任務服務的日誌群組：被丟掉的付費結果（status = "completed" 的 not_processing 是同一個認領代號重複送達，不算）
-filter event = "job_result_ignored" and op = "complete" and (reason = "expired" or (reason = "not_processing" and status = "failed"))
+# 任務服務的日誌群組：被丟掉的付費結果（status = "completed" 的 not_processing 是同一個認領代號重複送達，不算；
+# 後端 2.5.0 起一般任務也經 complete 寫回，以 parser = "ai" 只算 AI 任務，一般任務的同類紀錄另外看）
+filter event = "job_result_ignored" and op = "complete" and parser = "ai" and (reason = "expired" or (reason = "not_processing" and status = "failed"))
 | stats count()
 
 # 任務服務的日誌群組：以函式錯誤結束、交給 Lambda 重試的 complete

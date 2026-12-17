@@ -15,7 +15,7 @@ Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、
 #   - 任務服務函式 (JobServiceFunction)：負責讀取任務暫存檔 (jobs/*)，打包服務經它取得任務文件；
 #     同樣使用同一個映像，以 ImageConfig 換成任務服務自己的入口，有自己的角色 (只用內嵌政策)、日誌群組與 /tmp，名稱也由 stack 名稱衍生；
 #     它只能呼叫同一個 stack 的照片函式 (擷取 worker，程式以非同步方式派送)，名稱由環境變數 EXTRACTION_FUNCTION_NAME 給出；沒有 packages/* 的權限，也沒有圖片主機清單 IMAGE_HOSTS；
-#     打包服務函式以環境變數 JOB_SERVICE_FUNCTION_NAME 取得它的名稱，只有打包服務函式有這個變數。
+#     打包服務函式與照片函式都以環境變數 JOB_SERVICE_FUNCTION_NAME 取得任務服務的名稱，任務服務函式本身沒有這個變數；照片函式的擷取 worker 用它認領任務、寫回結果、保存 log。
 # 共用的 S3 儲存桶在 infra/platform/photo-storage.yaml (由平台發版線管理)，這份模板只使用它的名稱：
 # 儲存桶名稱以 Fn::ImportValue 匯入 photo-storage stack 匯出的 <環境>-PhotoBucketName，不自己重新推導，所以同一環境的 photo-storage stack 必須先存在。
 
@@ -174,7 +174,7 @@ Resources:
                 - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${PythonFunctionName}:*"
                 - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-python-photo-parser:*"
 
-  # 存取 S3、自呼叫與呼叫打包服務的受管政策 (正式環境是 naver-blog-downloader-async-policy)。
+  # 存取 S3、自呼叫、呼叫打包服務與呼叫任務服務的受管政策 (正式環境是 naver-blog-downloader-async-policy)。
   # 照片函式的 S3 權限只有任務暫存檔 (jobs/*) 加上整個儲存桶的列舉 (s3:ListBucket，兩個環境都有)；packages/* 的任何權限都由打包服務的角色負責，這份政策不給。
   PythonPolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -236,6 +236,17 @@ Resources:
             Resource:
               - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-packager"
               - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-packager:*"
+          # 呼叫任務服務 (照片函式的擷取 worker 經它認領任務、寫回結果、保存 log)。呼叫方式可能是同步 (RequestResponse) 或非同步 (Event)，
+          # IAM 的 lambda:InvokeFunction 不分這兩種，所以兩者都涵蓋。只允許同一個 stack 的任務服務函式，不能呼叫其他函式。
+          # 同樣同時涵蓋不帶版本的函式 ARN 與帶版本或別名的 ARN (:*)，寫法與打包服務角色的同名 statement (LambdaJobServiceInvoke) 相同。
+          # ARN 由任務服務的衍生名稱 (stack 名稱加 -python-jobs) 組成：任務服務以名稱組出照片函式的 ARN (02 那次變更加入的 LambdaExtractionInvoke)，
+          # 沒有 Ref 或 GetAtt 指向照片函式，所以照片函式這邊引用任務服務不會讓兩支函式互相依賴 (下面的環境變數 JOB_SERVICE_FUNCTION_NAME 用 Ref 指向任務服務，理由相同)。
+          - Sid: LambdaJobServiceInvoke
+            Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource:
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-jobs"
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-jobs:*"
 
   # Python 函式的執行角色。權限都來自上面兩個受管政策，角色本身沒有內嵌政策。
   PythonRole:
@@ -294,6 +305,9 @@ Resources:
           # 打包服務函式的名稱：照片函式以同步方式呼叫它 (RequestResponse)，把打包的請求交給它處理。
           # 用 Ref 取得名稱 (Lambda 函式的 Ref 就是函式名稱)；呼叫權限在上面的 PythonPolicy (Sid 是 LambdaPackagerInvoke)。
           PACKAGER_FUNCTION_NAME: !Ref PackagerFunction
+          # 任務服務函式的名稱：照片函式的擷取 worker 經它認領任務、寫回結果、保存 log，呼叫權限在上面的 PythonPolicy (Sid 是 LambdaJobServiceInvoke)。
+          # 用 Ref 取得名稱 (Lambda 函式的 Ref 就是函式名稱)，和打包服務函式的同名變數相同；任務服務函式本身沒有這個變數。
+          JOB_SERVICE_FUNCTION_NAME: !Ref JobServiceFunction
       EphemeralStorage:
         Size: 512
       LoggingConfig:
@@ -436,7 +450,7 @@ Resources:
           IMAGE_HOSTS: postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net
           # 任務服務函式的名稱：打包服務以同步方式呼叫它 (RequestResponse)，經它取得任務文件。
           # 用 Ref 取得名稱 (Lambda 函式的 Ref 就是函式名稱)；呼叫權限在上面的 PackagerRole (Sid 是 LambdaJobServiceInvoke)。
-          # 只有打包服務函式有這個變數，照片函式與任務服務函式都沒有。
+          # 打包服務與照片函式都有這個變數 (兩者都會呼叫任務服務)，任務服務函式本身沒有。
           JOB_SERVICE_FUNCTION_NAME: !Ref JobServiceFunction
       EphemeralStorage:
         Size: 512

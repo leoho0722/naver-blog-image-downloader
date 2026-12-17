@@ -1479,8 +1479,11 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
                     {"stage": blocked_case.stage, "scheme": blocked_case.scheme, "host": blocked_case.host},
                 )
                 if debug_mode is None:
-                    # 沒有開 debug：標準輸出只有這一行紀錄，沒有 [DEBUG] 前綴的純文字
-                    self.assertEqual(output.splitlines(), event_json_lines(output, BLOCKED_EVENT))
+                    # 沒有開 debug：標準輸出每一行都是 JSON 紀錄，沒有 [DEBUG] 前綴的純文字。
+                    # 除了被擋的那一行，還有其他事件的紀錄（例如呼叫任務服務的 job_service_call、
+                    # 舊 action 的 legacy_action_request），所以只檢查每一行都能解析成 JSON 物件，不逐一列出事件名稱
+                    for line in output.splitlines():
+                        self.assertIsInstance(json.loads(line), dict, f"沒開 debug 時不該有純文字輸出：{line}")
                 else:
                     self.assertIn("[DEBUG]", output)
 
