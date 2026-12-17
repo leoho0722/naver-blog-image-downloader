@@ -9,7 +9,7 @@ import (
 	"github.com/leoho0722/naver-blog-image-downloader/infra/contract"
 )
 
-// 這個檔案檢查照片儲存模板 (infra/platform/photo-storage.yaml)：照片服務與 AI 解析器共用的 S3 儲存桶。
+// 這個檔案檢查照片儲存模板 (infra/platform/photo-storage.yaml)：照片服務使用的 S3 儲存桶。
 // 儲存桶屬性的斷言是從 infra/contract/shared 的 photo_resources_test.go 原樣搬來的 (儲存桶原本定義在 photo-resources 模板)，
 // 只換載入的模板 (PhotoStorageTemplate) 與參數檔 (<環境>-photo-storage.json)，斷言的內容與期望值都沒有改。
 // 檢查都只讀檔案、不連線 AWS。
