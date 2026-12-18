@@ -31,6 +31,27 @@
     - **保存的擷取 log**（`naver-readonly` 讀 `jobs/839a257a-5b85-444c-b0d0-51ebe4ad1938/839a257a-5b85-444c-b0d0-51ebe4ad1938_logs.json`；`debug_print` 不論 `DEBUG_MODE` 都會收進這份 log）：86 筆，有 1 筆「正在開啟文章頁面」；含 `blog.naver.com`、`edament`、`224238392216`、`正在訪問`、`requestContext`、`sourceIp`、`x-forwarded-for` 的都是 0 筆。
     - **日誌**（`naver-readonly` 以 Logs Insights 查 15:24:00 部署之後到查詢當下）：照片函式 16 行、任務服務 49 行、打包服務 20 行。三個群組含 `marker-drill`、`requestContext`、`sourceIp`、`x-forwarded-for`、`accountId`、`Raw Event`、`Parsed Request Body`、`blog.naver.com`、`正在訪問`、`isBase64Encoded` 的行都是 0；含 error、traceback、Task timed out、AccessDenied 的行是 0；Go 函式的 ERROR、panic、Task timed out、AccessDenied 也是 0。事件：照片函式 `submission_forward` 2 行、`job_service_call` 3 行（`claim` ok 201 ms、`save_extraction_log` ok 220 ms、`complete` queued 81 ms）、`extraction_resources` 2 行；任務服務 `submit_rejected` 1 行；打包服務 `job_service_call` 2 行；沒有 `dispatch_failure`。
     - 重送與 `reject_dispatch` 失敗的情境由 1.1、1.2 的單元測試涵蓋，沒有在 AWS 上製造 403。
-- [ ] 4.2 [after: 4.1] 開 PR（本文寫 `Closes #143`、`Refs #81`），跑 `/code-review high`，依合併門檻（只修 🟡 以上與文件寫錯事實的 🟢，其餘記到 #81）修正後以 squash 合併。驗證：`gh pr view <PR> --json state` 是 `MERGED`，`#143` 已關閉。
-- [ ] 4.3 [after: 4.2] 正式部署確認：Backend CD 建立 `backend-v3.0.1`；`gh workflow enable deploy-test.yml` 並以 Deploy Test 部署 `main`；以 `naver-readonly` 查正式三支函式日誌群組部署之後的 `[DEBUG]` 行（同 4.1 的條件）、`submission_forward` 的 `outcome` 分布與 `dispatch_failure` 筆數；以正式 Web 送一篇一般任務確認完成。驗證：結果記在本任務下方（同樣遮蔽）。
-- [ ] 4.4 [after: 4.3] 依 roadmap 進度記在 issue 樹的做法留言：#81 記下兩項派送問題已修（PR、版號、測試名稱），以及 Non-Goals 裡 Go 的 AI 任務在「202 之後 `confirm_dispatch` 失敗、再重送被確定拒絕」的窄窗口；#143 補一則上線確認；#69 的交接補充 04 之後待辦的三件已由這個 change 處理。驗證：以 `gh issue view 81 --comments`、`gh issue view 143 --comments`、`gh issue view 69 --comments` 確認留言內容。
+- [x] 4.2 [after: 4.1] 開 PR（本文寫 `Closes #143`、`Refs #81`），跑 `/code-review high`，依合併門檻（只修 🟡 以上與文件寫錯事實的 🟢，其餘記到 #81）修正後以 squash 合併。驗證：`gh pr view <PR> --json state` 是 `MERGED`，`#143` 已關閉。
+  - 結果（2026-12-18）：PR #180。`/code-review high 180` 沒有重要問題。CI 全部通過。LKAIKit 兩輪的結論都是「🟢 沒有擋合併的問題」，共 3 條 🟢，處理如下：
+    - design 說 `DEBUG_MODE` 的輸出不含 `Idempotency-Key` 的值：屬於文件寫錯事實，已修正（`e8ef247`）。`Idempotency-Key` 轉成小寫就是 `job_id`，紀錄本來就會記 `job_id`。
+    - `created: true` 的請求和並行的重送之間仍有極窄的窗口：記到 #81。
+    - `test_debug_output_scope.py` 沒有確認包住的任務服務入口真的被呼叫：記到 #81。
+    - 15:38:12 UTC 以 squash 合併（`547b407`），`gh pr view 180 --json state` 是 `MERGED`，#143 已關閉。
+- [x] 4.3 [after: 4.2] 正式部署確認：Backend CD 建立 `backend-v3.0.1`；`gh workflow enable deploy-test.yml` 並以 Deploy Test 部署 `main`；以 `naver-readonly` 查正式三支函式日誌群組部署之後的 `[DEBUG]` 行（同 4.1 的條件）、`submission_forward` 的 `outcome` 分布與 `dispatch_failure` 筆數；以正式 Web 送一篇一般任務確認完成。驗證：結果記在本任務下方（同樣遮蔽）。
+  - 結果（2026-12-18，時間為 UTC；帳號 ID、API 主機與 ARN 遮蔽，預先簽名網址不記錄）：
+    - **部署**：Backend CD run 50328956822 成功（15:47:22 結束），建立 `backend-v3.0.1` 與 GitHub Release（15:47:15）。正式三支函式的 `LastModified`：任務服務 15:43:12、打包服務 15:43:59、照片函式 15:44:45，`LastUpdateStatus` 都是 `Successful`，`DEBUG_MODE` 都是 `true`。`gh workflow enable deploy-test.yml` 之後，以 Deploy Test（run 50330574092）把 `main` 部署到測試環境，成功；測試環境三支函式的 `LastModified` 是 15:52:09–15:53:42，`LastUpdateStatus` 都是 `Successful`。
+    - **正式 Web**（Claude in Chrome，`https://leoho0722.github.io/naver-blog-image-downloader/app`，Web 1.9.0）：一般任務 `6ee6d99a-d26a-4588-b714-459cf6672688`，網址 `https://m.blog.naver.com/edament/224238392216`。`POST /api/photos` 202，`GET /api/jobs/{job_id}` 4 次 200，完成，相簿 23 張。console 從送出前開始記錄，沒有錯誤。
+    - **`[DEBUG]` 行**（`naver-readonly` 以 Logs Insights 查 15:45:00 之後）：
+      - 照片函式：96 行，其中 `[DEBUG]` 84 行。事件摘要 2 行：`事件摘要：API Gateway 請求，method='POST'，rawPath='/default/api/photos'` 與 `事件摘要：背景 worker 事件，_worker_type='photos'，job_id='6ee6d99a-…'`。兩次呼叫的第一行 `[DEBUG]` 都是事件摘要。擷取那一行是「正在開啟文章頁面」。
+      - 任務服務：28 行，其中 `[DEBUG]` 4 行，都是 `GET /api/jobs/{job_id}` 的 `Response:`（回給使用者的回應：狀態、CORS 標頭與結果，結果裡有照片網址）。這行不在這個 change 的範圍。
+      - 打包服務：0 行（這段時間沒有打包）。
+      - 兩個群組的 `[DEBUG]` 行裡，含 `requestContext`、`sourceIp`、`x-forwarded-for`、`accountId`、`Raw Event`、`Parsed Request Body`、`Event: `、`blog.naver.com`、`正在訪問`、`isBase64Encoded`、`blog_url`、`user-agent`、`idempotency-key`、`rawQueryString`、`cookies` 的行都是 0。像 IP 的數字（`a.b.c.d`）與 12 位數字（帳號 ID 的長度）也都是 0。第一次查詢的條件多了 `headers` 與 `error`，任務服務那 4 行 `Response:` 被算進去；那是回應自己的 CORS 標頭與結果的 `errors` 欄位，不是請求內容，改用上面的條件重查。
+    - **`submission_forward`**：1 行，`outcome` 是 `ok`、`http_status` 202、1,891 ms。沒有 `throttled`、`timeout`、`function_error`。
+    - **`dispatch_failure`**：0 筆。任務服務日誌群組也沒有 `submit_rejected`、`job_result_ignored`、`job_result_failed`。
+    - **照片函式的擷取 worker**：`claim` ok 148 ms、`save_extraction_log` ok 183 ms、`complete` queued 77 ms。`REPORT` 2 行，Init 最長 3,628 ms、Duration 最長 9,493 ms、記憶體最多 684 MB。沒有 traceback、Task timed out、AccessDenied。
+    - **Lambda 指標**（15:40 起）：照片函式與任務服務的 `Errors`、`Throttles` 都是 0，任務服務的 `AsyncEventsDropped` 是 0。
+- [x] 4.4 [after: 4.3] 依 roadmap 進度記在 issue 樹的做法留言：#81 記下兩項派送問題已修（PR、版號、測試名稱），以及 Non-Goals 裡 Go 的 AI 任務在「202 之後 `confirm_dispatch` 失敗、再重送被確定拒絕」的窄窗口；#143 補一則上線確認；#69 的交接補充 04 之後待辦的三件已由這個 change 處理。驗證：以 `gh issue view 81 --comments`、`gh issue view 143 --comments`、`gh issue view 69 --comments` 確認留言內容。
+  - 結果（2026-12-18）：
+    - #81 留言（issuecomment-7845683865）：兩項派送問題已修正（PR #180、`backend-v3.0.1`、`RepeatedDispatchRejectionTests` 與 `DispatchFailureLogTimingTests`），以及留下的三項：Go 的 AI 任務的窄窗口（design Risks 第一項），與 PR #180 的兩條 LKAIKit 🟢。
+    - #143 留言（issuecomment-7845684450）：上線確認，以及刻意保留在 debug 輸出的內容（`job_id`、照片網址、狀態查詢的 `Response:`、Playwright 的錯誤訊息）。
+    - #69 留言（issuecomment-7845684985）：04 之後的三件修正已上線，對 05、06 的影響，以及回復 04 時版號至少是 3.0.2。
