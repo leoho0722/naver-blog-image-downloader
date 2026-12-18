@@ -16,9 +16,10 @@
 - 打包服務入口不載入擷取程式：從 src/packager_app.py 出發的匯入鏈（含函式裡的匯入、匯入子模組時一併載入的上層套件）
   不能包含 extraction 或 playwright，而且 routes 套件底下只能有 routes、routes.packages、routes.package_responses
   （以允許清單看守，之後新增的路由模組預設不會被打包服務載入），違反時列出完整的匯入鏈與每一步的位置。
-- 照片函式入口不載入打包 worker 與打包規則：從 src/app.py 出發的匯入鏈（展開方式同上）
-  不能包含 packager.worker 或 packager.service；打包只經 packager.client 同步呼叫打包服務，
-  而且 routes 套件底下只能有 routes、routes.photos、routes.job_responses、routes.package_responses（同樣以允許清單看守），
+- 照片函式入口不載入任務規則、任務儲存、打包程式與請求內容檢查：從 src/app.py 出發的匯入鏈（展開方式同上）
+  不能包含 jobs.service、jobs.repository、packager 底下的任何模組（含打包 worker 與打包規則）或 request_body；
+  照片函式只把 POST /api/photos 原樣轉給任務服務，並執行擷取 worker（只經 jobs.client 讀寫任務），
+  而且 routes 套件底下只能有 routes 與 routes.photos（同樣以允許清單看守），
   違反時同樣列出完整的匯入鏈與每一步的位置。
 - 任務服務入口只載入任務程式：從 src/job_service_app.py 出發的匯入鏈（含函式裡的匯入，以及匯入子模組時一併載入的上層套件）
   不能包含 extraction、packager 或 playwright，而且 routes 套件底下只能有 routes、routes.jobs、routes.job_responses
@@ -82,7 +83,7 @@ REPOSITORY_FILES = frozenset({"jobs/repository.py", "packager/repository.py"})
 ROUTES_ENTRY_FILES = frozenset({"app.py", "job_service_app.py", "packager_app.py"})
 
 # RESPONSE_BUILDER_ENTRY_FILES 是 routes/ 底下的模組以外，唯一可以匯入 response_builder 的檔案（相對於 src 的路徑）：
-# 照片函式的入口 app.py，它自己回應 CORS preflight 與找不到路由、請求內容格式錯誤這類不屬於任何路由的回應
+# 照片函式的入口 app.py，它自己回應 CORS preflight 與找不到路由這類不屬於任何路由的回應
 RESPONSE_BUILDER_ENTRY_FILES = frozenset({"app.py"})
 
 # PACKAGER_ENTRY_MODULE 是打包服務的入口模組（src/packager_app.py）：匯入鏈從這裡開始往下展開
@@ -93,7 +94,7 @@ PACKAGER_ENTRY_MODULE = "packager_app"
 PACKAGER_FORBIDDEN_MODULES = ("extraction", "playwright")
 
 # PACKAGER_ALLOWED_ROUTE_MODULES 是打包服務的匯入鏈裡，routes 套件底下唯一可以出現的模組：
-# 套件本身、打包服務自己的路由（routes.packages），以及它與照片函式共用的打包結果回應對照（routes.package_responses）。
+# 套件本身、打包服務自己的路由（routes.packages），以及它用來把打包結果轉成回應的回應對照（routes.package_responses）。
 # 和 JOB_SERVICE_ALLOWED_ROUTE_MODULES 一樣以允許清單看守：之後新增的路由模組預設不會被打包服務載入，
 # 要讓打包服務載入新的路由模組，得先來改這份清單，改動會在審查時被看見
 PACKAGER_ALLOWED_ROUTE_MODULES = frozenset({"routes", "routes.packages", "routes.package_responses"})
@@ -101,27 +102,33 @@ PACKAGER_ALLOWED_ROUTE_MODULES = frozenset({"routes", "routes.packages", "routes
 # PHOTO_ENTRY_MODULE 是照片函式（原函式）的入口模組（src/app.py）：匯入鏈從這裡開始往下展開
 PHOTO_ENTRY_MODULE = "app"
 
-# PHOTO_FORBIDDEN_MODULES 是照片函式的匯入鏈不能出現的模組：打包 worker 與打包提交規則。
-# 打包規則只在打包服務函式執行，照片函式只經 packager.client 同步呼叫它；
-# 匯入它們，就會讓照片函式又註冊打包 worker、又能自己建立打包
-PHOTO_FORBIDDEN_MODULES = ("packager.worker", "packager.service")
+# PHOTO_FORBIDDEN_MODULES 是照片函式的匯入鏈不能出現的模組：任務規則（jobs.service）、任務儲存（jobs.repository）、
+# packager 套件本身與它底下的任何模組（包括打包 worker、打包提交規則、內部 API、打包儲存），
+# 以及請求內容檢查（request_body）。
+# 照片函式只把 POST /api/photos 原樣轉給任務服務，並執行擷取 worker（只經 jobs.client 讀寫任務）：
+# 任務規則與請求內容的檢查都在任務服務，打包規則在打包服務；
+# 匯入它們，照片函式就會又自己讀寫任務、檢查請求或建立打包。
+# 比對時子模組也算（見 walk_imports 的 _matches_module）：
+# packager 會擋下 packager.service、packager.worker 等底下所有模組；
+# 名稱只是開頭相同的模組（例如 request_body_extra）不算
+PHOTO_FORBIDDEN_MODULES = ("jobs.service", "jobs.repository", "packager", "request_body")
 
 # PHOTO_ALLOWED_ROUTE_MODULES 是照片函式的匯入鏈裡，routes 套件底下唯一可以出現的模組：
-# 套件本身、照片路由（routes.photos），以及它與另外兩支函式共用的任務進度回應對照（routes.job_responses）
-# 與打包結果回應對照（routes.package_responses）。任務服務的路由（routes.jobs）與打包服務的路由（routes.packages）不在清單裡。
+# 套件本身與照片路由（routes.photos，只負責轉送）。任務服務的路由（routes.jobs）、打包服務的路由（routes.packages），
+# 以及它們用來轉成回應的回應對照（routes.job_responses、routes.package_responses）都不在清單裡。
 # 同樣以允許清單看守：之後新增的路由模組預設不會被照片函式載入，要讓照片函式載入新的路由模組，得先來改這份清單
-PHOTO_ALLOWED_ROUTE_MODULES = frozenset({"routes", "routes.photos", "routes.job_responses", "routes.package_responses"})
+PHOTO_ALLOWED_ROUTE_MODULES = frozenset({"routes", "routes.photos"})
 
 # JOB_SERVICE_ENTRY_MODULE 是任務服務的入口模組（src/job_service_app.py）：匯入鏈從這裡開始往下展開
 JOB_SERVICE_ENTRY_MODULE = "job_service_app"
 
 # JOB_SERVICE_FORBIDDEN_MODULES 是任務服務的匯入鏈不能出現的模組：擷取程式、打包程式與 Playwright。
-# 任務服務只載入任務相關的程式，不載入這些模組；比對時子模組也算，例如 packager.client 會被 packager 擋下。
+# 任務服務只載入任務相關的程式，不載入這些模組；比對時子模組也算，例如 packager.service 會被 packager 擋下。
 # routes 不在這裡：任務服務要載入自己的路由，routes 底下哪些模組可以載入，由 JOB_SERVICE_ALLOWED_ROUTE_MODULES 決定
 JOB_SERVICE_FORBIDDEN_MODULES = ("extraction", "packager", "playwright")
 
 # JOB_SERVICE_ALLOWED_ROUTE_MODULES 是任務服務的匯入鏈裡，routes 套件底下唯一可以出現的模組：
-# 套件本身、任務服務自己的路由（routes.jobs），以及它與照片函式共用的任務進度回應對照（routes.job_responses）。
+# 套件本身、任務服務自己的路由（routes.jobs），以及它用來把任務進度轉成回應的回應對照（routes.job_responses）。
 # 以允許清單看守，而不是列出禁止的模組：之後新增的路由模組（例如照片或打包的路由）預設不會被任務服務載入，
 # 要讓任務服務載入新的路由模組，得先來改這份清單，改動會在審查時被看見
 JOB_SERVICE_ALLOWED_ROUTE_MODULES = frozenset({"routes", "routes.jobs", "routes.job_responses"})
@@ -625,8 +632,8 @@ class ArchitectureBoundaryTests(unittest.TestCase):
     def test_only_routes_and_the_photo_entry_import_response_builder(self):
         """只有 routes/ 底下的模組與照片函式入口（app.py）可以匯入 response_builder。
 
-        response_builder 組出 HTTP 回應（狀態碼、headers、CORS）。路由層與照片函式入口（它自己回應 CORS preflight、
-        找不到路由與請求內容格式錯誤）才負責 HTTP 回應；jobs/、packager/、storage/ 這些規則層與儲存層匯入它，
+        response_builder 組出 HTTP 回應（狀態碼、headers、CORS）。路由層與照片函式入口（它自己回應 CORS preflight
+        與找不到路由）才負責 HTTP 回應；jobs/、packager/、storage/ 這些規則層與儲存層匯入它，
         就等於在規則裡決定 HTTP 狀態碼與回應形狀，路由層的對照就失去意義。
         任務服務與打包服務的入口也不直接匯入它：它們的 HTTP 請求交給自己的路由模組（routes.jobs、routes.packages）組出回應，
         所以兩個入口不在允許名單內。
@@ -666,30 +673,33 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         )
 
     # spectra-scenario: backend-image-packaging / Check the imports of both entries
-    def test_photo_entry_loads_no_package_worker_or_rules_and_only_its_route_modules(self):
-        """照片函式入口（app）不載入打包 worker 與打包規則，也只載入自己的路由，檢查兩件事：
+    def test_photo_entry_loads_no_job_rules_packaging_code_or_request_body_and_only_its_route_modules(self):
+        """照片函式入口（app）不載入任務規則、任務儲存、打包程式與請求內容檢查，也只載入自己的路由，檢查兩件事：
 
-        1. 匯入鏈不能包含 packager.worker 或 packager.service（禁止清單）。
-        2. routes 套件底下只能有 routes、routes.photos、routes.job_responses 與 routes.package_responses（允許清單），
-           任務服務的路由（routes.jobs）、打包服務的路由（routes.packages）、之後新增的路由模組等其他模組都不能被載入。
+        1. 匯入鏈不能包含 jobs.service、jobs.repository、packager 底下的任何模組（包括打包 worker、打包規則與打包 API）
+           或 request_body（禁止清單；子模組也算，所以寫 packager 就擋下 packager.service 等底下所有模組）。
+        2. routes 套件底下只能有 routes 與 routes.photos（允許清單），
+           任務服務的路由（routes.jobs）、打包服務的路由（routes.packages）、兩個回應對照
+           （routes.job_responses、routes.package_responses）與之後新增的路由模組等其他模組都不能被載入。
 
-        打包 worker 與打包提交規則只在打包服務函式執行，照片函式只經 packager.client 同步呼叫打包服務；
-        照片函式一載入它們，就會又註冊打包 worker、又能自己建立打包，拆分就失去意義。
-        路由也一樣：照片函式只需要自己的路由與共用的回應對照，載入任務服務或打包服務的路由，
-        就會讓照片函式也註冊別的函式的路由。
+        照片函式只把 POST /api/photos 原樣轉給任務服務，並執行擷取 worker（只經 jobs.client 讀寫任務）：
+        任務規則與請求內容的檢查都在任務服務，打包規則在打包服務。照片函式一載入它們，
+        就會又自己讀寫任務、檢查請求內容或建立打包，轉送與拆分就失去意義；之後收回照片函式的 S3 與呼叫打包服務的權限時，
+        這樣的程式在正式環境也會被 AWS 擋下。
+        路由也一樣：照片函式只需要自己的路由，載入別的函式的路由或回應對照，就會把不屬於它的程式一起帶進來。
         從 src/app.py 出發，沿著 src 內部模組的匯入（含函式裡的匯入與上層套件的 __init__.py）遞迴展開，
-        違反時失敗訊息會列出完整的匯入鏈與每一步的位置。
+        違反時失敗訊息會列出違規的模組，以及完整的匯入鏈與每一步的位置。
         """
         walk = walk_imports(PHOTO_ENTRY_MODULE, PHOTO_FORBIDDEN_MODULES, load_sources())
         self.assert_no_violations(
             walk.violations,
-            rule="從 app 出發的匯入鏈不能包含 packager.worker 或 packager.service",
-            reason="打包規則只在打包服務函式執行，照片函式只經 packager.client 呼叫它；下面列出完整的匯入鏈",
+            rule="從 app 出發的匯入鏈不能包含 jobs.service、jobs.repository、packager 底下的任何模組或 request_body",
+            reason="照片函式只轉送提交與執行擷取 worker，任務規則、請求檢查與打包規則都不在這裡；下面列出違規模組與匯入鏈",
         )
         self.assert_no_violations(
             unexpected_modules(walk, "routes", PHOTO_ALLOWED_ROUTE_MODULES),
-            rule="從 app 出發的匯入鏈，routes 底下只能有 routes、routes.photos、routes.job_responses 與 routes.package_responses",
-            reason="照片函式只載入自己的路由與共用的回應對照，載入別的函式的路由會讓它也註冊那些路由；下面列出完整的匯入鏈",
+            rule="從 app 出發的匯入鏈，routes 底下只能有 routes 與 routes.photos",
+            reason="照片函式只載入自己的路由，載入別的函式的路由或回應對照會把不屬於它的程式帶進來；下面列出匯入鏈",
         )
 
     # spectra-scenario: backend-job-service / Check the imports of the job service entry
@@ -773,7 +783,9 @@ class ArchitectureBoundaryTests(unittest.TestCase):
 
         擷取 worker 只能經任務服務讀寫任務與保存 log，任務規則與 S3 的存放位置才只在任務服務那一側。
         照片函式的 S3 權限之後會收回（change 06），擷取程式若還直接讀寫 jobs/，正式環境會被 S3 以 AccessDenied 擋下。
-        照片函式整體在 change 04 之前仍會因 routes.photos 載入 jobs.service，所以這次只看守 extraction 這一層。
+        照片函式入口整體不載入 jobs.service 與 jobs.repository 的看守是
+        test_photo_entry_loads_no_job_rules_packaging_code_or_request_body_and_only_its_route_modules（看匯入鏈），
+        這裡只看守 extraction 這一層（看每個檔案直接匯入的位置）。
         每個檔案的 import 敘述都看，包括寫在函式裡的匯入，以及 from jobs import service、import jobs.service as x、
         import storage.s3 等寫法；違反時列出違規的檔案與行號。
         """
@@ -873,30 +885,32 @@ class ScanSanityTests(unittest.TestCase):
     def test_photo_entry_walk_reaches_the_photo_function_modules(self):
         """從 app 展開匯入鏈時，要實際走到照片函式用到的模組，確認展開沒有空轉而讓照片函式的看守永遠通過。
 
-        包含 packager.client（打包只經它同步呼叫打包服務）與 extraction.naver（擷取 worker 的註冊），
-        也包含兩層以上才走到的 jobs.repository 與 storage.s3，確認不是只展開了入口自己的匯入。
-        路由也要走得到：照片路由（routes.photos）、它匯入的兩個共用回應對照（routes.job_responses、routes.package_responses），
-        以及入口自己匯入的 request_body，確認路由的允許清單看守不是空轉。
+        照片函式只剩轉送 POST /api/photos 與擷取 worker：路由的匯入鏈走到照片路由（routes.photos）、
+        路由器（router）、回應組裝（response_builder）與 workers（同步轉送給任務服務）；
+        擷取 worker 的註冊走到 extraction.naver，再經兩層以上走到 jobs.client、jobs.errors（擷取 worker 只經任務服務讀寫任務）、
+        blog_url 與 extraction.browser_cleanup，確認不是只展開了入口自己的匯入。
+        照片函式不載入請求內容檢查（request_body）、任務規則與任務儲存（jobs.service、jobs.repository）、
+        打包程式（packager）與兩個回應對照（routes.job_responses、routes.package_responses），所以這幾個模組不在清單裡；
+        禁止載入它們的規則由 test_photo_entry_loads_no_job_rules_packaging_code_or_request_body_and_only_its_route_modules
+        看守，這裡只確認清單裡的模組走得到，兩個看守都不是空轉。
         """
         walk = walk_imports(PHOTO_ENTRY_MODULE, PHOTO_FORBIDDEN_MODULES, load_sources())
         expected = {
             "app",
+            "helper",
             "routes",
             "routes.photos",
-            "routes.job_responses",
-            "routes.package_responses",
             "router",
-            "request_body",
             "response_builder",
             "workers",
-            "packager",
-            "packager.client",
+            "data_models",
             "extraction",
             "extraction.naver",
+            "extraction.browser_cleanup",
             "jobs",
-            "jobs.service",
-            "jobs.repository",
-            "storage.s3",
+            "jobs.client",
+            "jobs.errors",
+            "blog_url",
         }
         missing = sorted(expected - walk.reached.keys())
         message = f"從 {PHOTO_ENTRY_MODULE} 展開的匯入鏈沒有走到這些模組：{missing}；展開方式可能寫錯了"
@@ -994,11 +1008,11 @@ class ScanSanityTests(unittest.TestCase):
             "jobs.repository": {"jobs/service.py"},
             "packager.repository": {"packager/service.py"},
             "storage": {"jobs/repository.py", "packager/repository.py"},
+            # routes/photos.py 只轉送提交，不再匯入共用的回應對照，所以不在這份清單裡
             "routes": {
                 "app.py",
                 "job_service_app.py",
                 "packager_app.py",
-                "routes/photos.py",
                 "routes/jobs.py",
                 "routes/packages.py",
             },
@@ -1079,6 +1093,74 @@ class ScanHelperTests(unittest.TestCase):
                 sources = build_sources({"entry.py": code, **package_files})
                 walk = walk_imports("entry", forbidden, sources)
                 self.assertEqual(walk.violations, expected)
+
+    def test_import_walk_matches_every_module_the_photo_entry_must_not_load(self):
+        """照片函式入口的禁止清單（PHOTO_FORBIDDEN_MODULES）各種匯入寫法都抓得到，子模組也算，違規訊息列出違規的模組。
+
+        確認照片函式入口的新看守不是空轉：任務規則（jobs.service）、任務儲存（jobs.repository）、
+        packager 套件本身與它底下的任何模組、請求內容檢查（request_body），
+        直接匯入、from 套件 import 子模組、取別名的匯入都要抓到。
+        from packager import worker 這類寫法，第一個符合禁止清單的名稱是套件本身，所以訊息列出的模組是 packager。
+        jobs.client、jobs.errors 是擷取 worker 合法使用的模組，名稱只是開頭相同的模組
+        （request_body_extra、packager_app）也不是禁止的模組，都不能被誤判。
+        """
+        package_files = {
+            "jobs/__init__.py": "",
+            "jobs/client.py": "",
+            "jobs/errors.py": "",
+            "jobs/service.py": "",
+            "jobs/repository.py": "",
+            "packager/__init__.py": "",
+            "packager/api.py": "",
+            "packager/client.py": "",
+            "packager/service.py": "",
+            "packager/worker.py": "",
+            "packager_app.py": "",
+            "request_body.py": "",
+            "request_body_extra.py": "",
+        }
+        cases = [
+            ("import jobs.service", ["entry → jobs.service（entry.py:1）"]),
+            ("import jobs.service as job_service", ["entry → jobs.service（entry.py:1）"]),
+            ("from jobs import service", ["entry → jobs.service（entry.py:1）"]),
+            ("from jobs.service import get", ["entry → jobs.service（entry.py:1）"]),
+            ("import jobs.repository", ["entry → jobs.repository（entry.py:1）"]),
+            ("from jobs import repository", ["entry → jobs.repository（entry.py:1）"]),
+            ("import packager", ["entry → packager（entry.py:1）"]),
+            ("import packager.service", ["entry → packager.service（entry.py:1）"]),
+            ("import packager.worker", ["entry → packager.worker（entry.py:1）"]),
+            ("import packager.api", ["entry → packager.api（entry.py:1）"]),
+            ("import packager.client", ["entry → packager.client（entry.py:1）"]),
+            ("from packager.service import request_package", ["entry → packager.service（entry.py:1）"]),
+            ("from packager import worker", ["entry → packager（entry.py:1）"]),
+            ("import request_body", ["entry → request_body（entry.py:1）"]),
+            ("from request_body import read_request_body", ["entry → request_body（entry.py:1）"]),
+            ("import jobs", []),
+            ("import jobs.client", []),
+            ("from jobs import client, errors", []),
+            ("import request_body_extra", []),
+            ("import packager_app", []),
+        ]
+        for code, expected in cases:
+            with self.subTest(code=code):
+                sources = build_sources({"entry.py": code, **package_files})
+                walk = walk_imports("entry", PHOTO_FORBIDDEN_MODULES, sources)
+                self.assertEqual(walk.violations, expected)
+
+    def test_import_walk_reports_a_forbidden_module_imported_by_the_photo_route(self):
+        """照片路由（routes.photos）多匯入一行禁止的模組時，訊息列出違規的模組與完整的匯入鏈"""
+        sources = build_sources(
+            {
+                "entry.py": "import routes.photos",
+                "routes/__init__.py": "",
+                "routes/photos.py": "\nimport packager.service",
+                "packager/__init__.py": "",
+                "packager/service.py": "",
+            }
+        )
+        walk = walk_imports("entry", PHOTO_FORBIDDEN_MODULES, sources)
+        expected = ["entry → routes.photos → packager.service（entry.py:1、routes/photos.py:2）"]
+        self.assertEqual(walk.violations, expected)
 
     def test_import_walk_finds_imports_inside_functions(self):
         """寫在函式裡面的匯入也算：它會在函式被呼叫時載入，一樣不能出現在打包服務的匯入鏈。"""

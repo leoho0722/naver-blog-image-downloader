@@ -764,8 +764,8 @@ def _extract_claimed_job(job_id: str, claim_token: str, claimed_job: dict, invoc
 def handle_extraction_worker(event, context):
     """背景 worker：認領任務、執行 Playwright 爬取圖片，結果與 log 一律經任務服務寫回
 
-    由 routes.photos 的 _handle_submit 透過 Lambda 非同步呼叫觸發（事件帶 job_id 與 blog_url），
-    之後任務服務提交的一般任務，派送的事件則只帶 job_id。worker 只看事件的 job_id，事件帶的 blog_url 一律忽略：
+    由任務服務的提交（jobs.submission.submit_regular_job）透過 Lambda 非同步呼叫觸發，派送的事件只帶 job_id。
+    worker 只看事件的 job_id，事件就算帶了 blog_url 也一律忽略：
     網址取自認領回來的任務，事件與任務就不可能不一致。worker 不讀寫任何 S3 物件，任務與 log 都只經 jobs.client 向任務服務送請求。
 
     開始時先以新的 uuid4 認領代號與 Lambda 的 request id 認領任務（見 _claim_job）。認領是「每個任務最多擷取一次」的關卡：

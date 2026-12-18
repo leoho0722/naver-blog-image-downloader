@@ -1,9 +1,10 @@
 """任務進度的回應對照：把任務狀態查詢的結果轉成 HTTP 回應
 
-照片函式的 status action 與任務服務的 GET /api/jobs/{job_id} 共用這一份對照，
-新舊路由才不會回不一樣的狀態碼與內容。
+任務服務的 GET /api/jobs/{job_id} 用這一份對照決定狀態碼與回應內容，
+狀態碼與內容只在這裡決定，路由模組只負責取出識別碼與加上標頭。
 
-這個模組會匯入 jobs.service 讀取並收斂任務，所以只有需要讀任務的入口（照片函式、任務服務）可以載入它。
+這個模組會匯入 jobs.service 讀取並收斂任務，所以只有需要讀任務的入口（任務服務）可以載入它，
+照片函式與打包服務都不載入它，由 tests/test_architecture_boundaries.py 看守。
 """
 
 import helper
@@ -25,7 +26,7 @@ def job_status_response(job_id: str, *, extra_headers: dict[str, str] | None = N
     Args:
         job_id (str): 任務識別碼，呼叫端已確認有帶
         extra_headers (dict[str, str] | None): 每一個回應（含錯誤回應）都要額外加上的標頭，
-            原樣交給 build_response；沒給時回應只有一般的標頭，照片函式的 status action 就不傳。
+            原樣交給 build_response；沒給時回應只有一般的標頭。
             任務服務的 GET /api/jobs/{job_id} 用它加上 Cache-Control: no-store
 
     Returns:

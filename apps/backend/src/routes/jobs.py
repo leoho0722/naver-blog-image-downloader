@@ -3,9 +3,10 @@
 這個模組只由任務服務的入口（job_service_app）載入，照片函式與打包服務都不載入它。
 API Gateway 送來的 HTTP 請求交給 handle_http_event，依事件的 routeKey 找到處理函式。
 
-- GET /api/jobs/{job_id}：任務進度的回應對照與照片函式的 status action 共用 routes.job_responses，
-  所以新舊兩條路由對同一個任務一定回一樣的狀態碼與內容，差別只在新路由多帶 Cache-Control: no-store。
-- POST /api/photos：一般任務的提交入口，請求規則、錯誤訊息與回應碼比照 Go 後端的 POST /api/photos/agent。
+- GET /api/jobs/{job_id}：任務進度的狀態碼與回應內容由 routes.job_responses 決定，這裡只取出識別碼，
+  並讓每個回應都帶 Cache-Control: no-store。
+- POST /api/photos：一般任務的提交入口，照片函式把收到的 API Gateway 事件原樣轉到這裡（見 routes.photos），
+  請求規則、錯誤訊息與回應碼比照 Go 後端的 POST /api/photos/agent。
   這個模組只做請求檢查（本文、網址、Idempotency-Key）、呼叫 jobs.submission.submit_regular_job，
   再把結果轉成 HTTP 回應與 submit_rejected、dispatch_failure 紀錄；建立任務與派送擷取 worker 的流程都在 jobs.submission，
   這裡不直接呼叫 jobs.api、jobs.service 與 workers，由 tests/test_architecture_boundaries.py 看守。
@@ -418,7 +419,7 @@ def handle_http_event(event: dict, context: Any) -> dict:
     並以 helper.log_event 印出一行 `{"event": "http_route_unknown", "route_key": <事件的 routeKey>}`，
     不呼叫任務規則、不讀任何 S3 物件。未知路由的 404 不需要 Cache-Control。
     routeKey 或 pathParameters 缺少、型別不對時都不會拋出例外，而是回 404 或 400；
-    請求路徑沿用照片函式的 router.extract_route_info 取得，API Gateway 送來的事件一定帶字串的 rawPath。
+    請求路徑以 router.extract_route_info 取得，API Gateway 格式的事件一定帶字串的 rawPath。
 
     Args:
         event (dict): API Gateway 事件，呼叫端已確認它是 HTTP 請求（router.is_http_api_event）

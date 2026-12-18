@@ -1,10 +1,15 @@
-"""Python 圖片打包流程測試：只經由 Lambda 入口驗證 spec backend-image-packaging。
+"""Python 圖片打包流程測試：只經由打包服務的 Lambda 入口驗證 spec backend-image-packaging。
+
+打包請求（POST /api/packages）與狀態查詢（GET /api/packages/{package_id}）以 API Gateway 事件的形式，
+直接交給打包服務的入口（Backend.handle_event_at(Entry.PACKAGER, ...)），不經照片函式；
+背景 worker 也由打包服務的入口執行。
 
 涵蓋五段流程：
 - 打包請求：新打包先寫入打包文件與快取索引，再派送 package worker，並回 HTTP 202
 - 快取查詢：已完成且 ZIP 還在的打包直接回 HTTP 200，其餘狀況都當成沒有快取，改建立新打包
-- 請求檢查：缺少 job_id、任務不存在、任務尚未完成或已失敗、indices 格式錯誤的請求，不會建立任何打包
-- 狀態查詢：回報處理中、已完成、已失敗、不存在與缺少 package_id 五種情況
+- 請求檢查：缺少 job_id、任務不存在、任務尚未完成或已失敗、indices 格式錯誤、請求內容格式錯誤的請求，
+  不會建立任何打包
+- 狀態查詢：回報處理中、已完成、已失敗、不存在與缺少 package_id 五種情況，讀打包文件失敗時以例外結束
 - 打包 worker：只從核准的圖片主機下載圖片（逐跳檢查轉址）、組成 ZIP、先上傳 ZIP 再標成 completed，
   失敗時記下原因，並把執行 log 存在 packages/ 底下
 
@@ -25,10 +30,21 @@ from unittest import mock
 from urllib.parse import urlsplit
 
 from botocore.exceptions import ClientError
-from flow_fakes import SYNC_FUNCTION_ERROR, S3Call, event_json_lines, expected_bucket_name, freeze_time, response_body
-from flow_wiring import PACKAGER_FUNCTION_ARN, PACKAGER_FUNCTION_NAME, Backend, install_backend_fakes
-
-import workers
+from flow_fakes import (
+    S3Call,
+    api_request,
+    event_json_lines,
+    expected_bucket_name,
+    freeze_time,
+    response_body,
+)
+from flow_wiring import (
+    PACKAGER_FUNCTION_ARN,
+    Backend,
+    Entry,
+    assert_photo_function_not_called,
+    install_backend_fakes,
+)
 
 # 事先保存的一般任務 ID（spec 範例使用 abc）
 JOB_ID = "abc"
@@ -92,6 +108,8 @@ WORKER_TIME = 1_700_000_100
 WORKER_PACKAGE_ID = "worker-package"
 # 打包文件已經不存在的打包 ID：直接送 worker 事件時，S3 沒有這個打包的文件
 GONE_PACKAGE_ID = "gone-package"
+# 讀取打包文件時 S3 回 AccessDenied 的打包 ID：狀態查詢要以函式錯誤結束，不能當成不存在
+UNREADABLE_PACKAGE_ID = "unreadable-package"
 # 打包 worker 測試用的三個圖片網址，檔名明確
 PACKAGE_IMAGE_URLS = [
     "https://postfiles.pstatic.net/blog/a.jpg?type=w3840",
@@ -124,6 +142,20 @@ IMAGE_HOSTS_MISSING_ERROR = "IMAGE_HOSTS 未設定或沒有有效的圖片主機
 IMAGE_HOSTS_INVALID_ERROR = "IMAGE_HOSTS 必須只列出核准的 HTTPS 圖片主機。"
 # 已失敗的一般任務保存的結果：擷取 worker 出錯時寫入的錯誤資訊
 FAILED_JOB_RESULT = {"error": "擷取失敗"}
+# 建立打包的路由鍵：打包服務依事件的 routeKey 找到處理函式
+PACKAGE_CREATE_ROUTE_KEY = "POST /api/packages"
+# 建立打包的請求路徑：放進事件的 rawPath 與 requestContext.http.path，和 API Gateway 送來的事件一致
+PACKAGE_CREATE_PATH = "/api/packages"
+# 查詢打包狀態的路由鍵：打包識別碼放在路徑參數 package_id
+PACKAGE_STATUS_ROUTE_KEY = "GET /api/packages/{package_id}"
+# 標記「事件完全沒有 pathParameters 欄位」，和任何一種 pathParameters 的值都分得開
+PATH_PARAMETERS_ABSENT = object()
+# 請求內容不是合法的 JSON 物件時，打包服務回給使用者的錯誤訊息
+MALFORMED_BODY_MESSAGE = "請求內容格式錯誤，請檢查輸入後再試一次。"
+# 缺少 job_id（沒帶、不是字串）時，打包服務回給使用者的錯誤訊息
+MISSING_JOB_ID_MESSAGE = "缺少 job_id 參數"
+# 缺少 package_id（路徑參數沒帶、不是字串、空字串）時，打包服務回給使用者的錯誤訊息
+MISSING_PACKAGE_ID_MESSAGE = "缺少 package_id 參數"
 
 
 def job_results_key(job_id: str) -> str:
@@ -162,17 +194,57 @@ def ignored_worker_event_logs(output: str) -> list[dict[str, Any]]:
     return [json.loads(line) for line in event_json_lines(output, IGNORED_EVENT)]
 
 
-def package_request_body(job_id: str, indices: Any = None) -> dict:
-    """組出打包請求的 body；indices 是 None 時不帶這個欄位，代表打包全部照片"""
-    body = {"action": "package", "job_id": job_id}
+def package_create_event_from_body(body: dict | None) -> dict:
+    """組出建立打包路由的 API Gateway 事件：POST /api/packages，請求內容是 body（None 代表沒有請求內容）"""
+    return api_request(body, path=PACKAGE_CREATE_PATH, method="POST", route_key=PACKAGE_CREATE_ROUTE_KEY)
+
+
+def package_create_event_with_text(text: str) -> dict:
+    """組出請求內容是原始文字的建立打包事件：用來送不合法的 JSON 文字，api_request 只會放入合法的 JSON"""
+    event = package_create_event_from_body(None)
+    event["body"] = text
+    return event
+
+
+def package_create_event(job_id: str, indices: Any = None) -> dict:
+    """組出建立打包的事件：請求內容是 job_id；indices 是 None 時不帶這個欄位，代表打包全部照片"""
+    body = {"job_id": job_id}
     if indices is not None:
         body["indices"] = indices
-    return body
+    return package_create_event_from_body(body)
 
 
-def package_status_body(package_id: str) -> dict:
-    """組出查詢打包狀態請求的 body"""
-    return {"action": "package_status", "package_id": package_id}
+def package_status_event(package_id: str) -> dict:
+    """組出查詢某個打包狀態的事件：識別碼放在 pathParameters.package_id，路徑與路徑參數一致，沒有請求內容"""
+    return api_request(
+        None,
+        path=f"/api/packages/{package_id}",
+        method="GET",
+        route_key=PACKAGE_STATUS_ROUTE_KEY,
+        path_parameters={"package_id": package_id},
+    )
+
+
+def package_status_event_with_parameters(path_parameters: Any) -> dict:
+    """組出查詢打包狀態的事件，pathParameters 照指定的值放入
+
+    Args:
+        path_parameters: 事件的 pathParameters，可以是任何形狀；PATH_PARAMETERS_ABSENT 代表事件沒有這個欄位
+    """
+    event = api_request(None, path="/api/packages/", method="GET", route_key=PACKAGE_STATUS_ROUTE_KEY)
+    if path_parameters is not PATH_PARAMETERS_ABSENT:
+        event["pathParameters"] = path_parameters
+    return event
+
+
+def request_package(backend: Backend, job_id: str, indices: Any = None) -> dict:
+    """把建立打包的事件直接交給打包服務的入口，回傳入口的回傳值（HTTP 回應）"""
+    return backend.handle_event_at(Entry.PACKAGER, package_create_event(job_id, indices))
+
+
+def request_package_status(backend: Backend, package_id: str) -> dict:
+    """把查詢打包狀態的事件直接交給打包服務的入口，回傳入口的回傳值（HTTP 回應）"""
+    return backend.handle_event_at(Entry.PACKAGER, package_status_event(package_id))
 
 
 def worker_payload(package_id: str, indices: list[int] | None, job_id: str = JOB_ID) -> dict:
@@ -697,8 +769,9 @@ class PackagingFlowTestCase(unittest.TestCase):
 
         cache key 不在測試裡重算，一律從後端寫入的打包文件讀出。
         """
-        response = backend.request(package_request_body(JOB_ID, indices))
+        response = request_package(backend, JOB_ID, indices)
         self.assertEqual(response["statusCode"], 202)
+        assert_photo_function_not_called(self, backend)
         package_id = response_body(response)["package_id"]
         cache_key = backend.s3.read_json(package_state_key(package_id))["cache_key"]
         return package_id, cache_key
@@ -717,7 +790,7 @@ class PackagingFlowTestCase(unittest.TestCase):
 
 
 class PackagingRequestFlowTest(PackagingFlowTestCase):
-    """經由 Lambda 入口驗證打包請求、快取查詢、請求檢查與打包狀態查詢"""
+    """直接打打包服務的 POST /api/packages 與 GET /api/packages/{package_id}，驗證打包請求、快取查詢、請求檢查與打包狀態查詢"""
 
     def assert_new_package(self, backend: Backend, response: dict, indices: list[int] | None):
         """檢查一次「建立新打包」的全部對外結果
@@ -748,23 +821,27 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         invocations = backend.lambda_client.invocations
         self.assertEqual(len(invocations), 1)
         invocation = invocations[0]
-        # 打包 worker 由打包服務以它自己的 ARN 派送，不是原函式的 ARN
+        # 打包 worker 由打包服務以它自己的 ARN 派送，不是照片函式的 ARN
         self.assertEqual(invocation.function_name, PACKAGER_FUNCTION_ARN)
         self.assertEqual(invocation.invocation_type, "Event")
         self.assertEqual(invocation.payload, worker_payload(package_id, indices))
         # 兩份文件都要先寫入，worker 才被派送
         for write in writes:
             self.assertLess(write.sequence, invocation.sequence)
+        # 請求直接交給打包服務的入口：照片函式沒有轉送，也沒有被呼叫
+        assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Create a new package job
     # spectra-scenario: backend-image-packaging / Dispatch the package worker from a new package request
+    # spectra-scenario: backend-image-packaging / Answer the package routes
+    # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_create_package_for_selected_indices(self):
         """已完成的任務選擇照片 [0, 2] 打包：回 HTTP 202，兩份文件先寫入，再派送帶著 indices 的 package worker"""
         backend = install_backend_fakes(self)
         seed_completed_job(backend)
 
-        response = backend.request(package_request_body(JOB_ID, [0, 2]))
+        response = request_package(backend, JOB_ID, [0, 2])
 
         self.assert_new_package(backend, response, [0, 2])
 
@@ -775,7 +852,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         backend = install_backend_fakes(self)
         seed_completed_job(backend)
 
-        response = backend.request(package_request_body(JOB_ID))
+        response = request_package(backend, JOB_ID)
 
         self.assert_new_package(backend, response, None)
 
@@ -815,6 +892,8 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
     # spectra-scenario: backend-image-packaging / Reuse existing completed package
     # spectra-scenario: backend-image-packaging / Find package by cache key
     # spectra-scenario: backend-image-packaging / Generate pre-signed download URL
+    # spectra-scenario: backend-image-packaging / Answer the package routes
+    # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_reuse_existing_completed_package(self):
         """相同任務與照片的打包已完成且 ZIP 還在：回 HTTP 200 與每次新簽發的下載網址，不派送 worker"""
         backend = install_backend_fakes(self)
@@ -827,7 +906,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         calls_before = len(backend.s3.calls)
 
         # 第一次命中時把同樣的照片換了順序，仍然要命中同一個打包
-        first_response = backend.request(package_request_body(JOB_ID, [2, 0]))
+        first_response = request_package(backend, JOB_ID, [2, 0])
 
         self.assertEqual(first_response["statusCode"], 200)
         first_body = response_body(first_response)
@@ -840,7 +919,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(len(first_signed), 1)
         self.assert_presigned_zip_call(first_signed[0], package_id)
 
-        second_response = backend.request(package_request_body(JOB_ID, [0, 2]))
+        second_response = request_package(backend, JOB_ID, [0, 2])
 
         self.assertEqual(second_response["statusCode"], 200)
         second_body = response_body(second_response)
@@ -863,7 +942,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         package_id, _ = self.submit_package(backend, [0, 2])
         complete_package(backend, package_id, COUNTLESS_PACKAGE_RESULT)
 
-        response = backend.request(package_request_body(JOB_ID, [0, 2]))
+        response = request_package(backend, JOB_ID, [0, 2])
 
         self.assertEqual(response["statusCode"], 200)
         body = response_body(response)
@@ -884,7 +963,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(backend.s3.read_json(cache_index_key(all_key)), {"package_id": all_id})
         complete_package(backend, all_id, COMPLETED_PACKAGE_RESULT)
 
-        response = backend.request(package_request_body(JOB_ID))
+        response = request_package(backend, JOB_ID)
 
         self.assertEqual(response["statusCode"], 200)
         body = response_body(response)
@@ -928,7 +1007,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 case.prepare(backend, first_id, cache_key)
                 calls_before = len(backend.s3.calls)
 
-                response = backend.request(package_request_body(JOB_ID, [0, 2]))
+                response = request_package(backend, JOB_ID, [0, 2])
 
                 self.assertEqual(response["statusCode"], 202)
                 body = response_body(response)
@@ -969,7 +1048,8 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
 
     # spectra-scenario: backend-image-packaging / Find package by cache key
     def test_propagate_s3_error_reading_package_state(self):
-        """快取索引指向的打包文件讀取時得到 AccessDenied：打包服務以函式錯誤結束，原函式往外拋錯，不當成沒有快取，也不再建立新打包"""
+        """快取索引指向的打包文件讀取時得到 AccessDenied：打包服務以函式錯誤結束（例外原樣往外拋，沒有 HTTP 回應），
+        不當成沒有快取，也不再建立新打包"""
         backend = install_backend_fakes(self)
         seed_completed_job(backend)
         first_id, _ = self.submit_package(backend, [0, 2])
@@ -977,25 +1057,20 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         backend.s3.fail("get_object", state_key, "AccessDenied", 403)
         writes_before = backend.s3.written_keys()
 
-        with self.assertRaises(workers.ServiceInvocationError):
-            backend.request(package_request_body(JOB_ID, [0, 2]))
+        # 打包服務直接收到請求，S3 的錯誤沒有經過照片函式包裝，拋出來的就是 S3 的 AccessDenied
+        with self.assertRaises(ClientError) as raised:
+            request_package(backend, JOB_ID, [0, 2])
 
-        # 打包服務那一側的例外就是 S3 的 AccessDenied，而且它以函式錯誤結束（最後一次呼叫打包服務就是這次請求）。
-        # 只看呼叫打包服務的那幾次：打包服務在讀快取之前會先同步呼叫任務服務，那一次發生在打包服務的呼叫之內，
-        # 同步呼叫清單的最後一筆是任務服務的呼叫，不是這次請求要檢查的對象
-        packager_calls = [
-            call for call in backend.lambda_client.sync_invocations if call.function_name == PACKAGER_FUNCTION_NAME
-        ]
-        failed_call = packager_calls[-1]
-        self.assertEqual(failed_call.outcome, SYNC_FUNCTION_ERROR)
-        self.assertIsInstance(failed_call.error, ClientError)
-        self.assertEqual(failed_call.error.response["Error"]["Code"], "AccessDenied")
+        self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
         self.assertEqual(len(backend.s3.calls_to("get_object", state_key)), 1)
         self.assertEqual(backend.s3.written_keys(), writes_before)
         self.assertEqual(len(backend.lambda_client.invocations), 1)
+        assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Reject indices that are not integers
+    # spectra-scenario: backend-image-packaging / Answer the package routes
+    # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_reject_indices_that_are_not_integers(self):
         """indices 不是整數陣列時回 HTTP 400：S3 完全沒有被讀取，不建立打包，也不派送 worker"""
         invalid_indices = (
@@ -1010,33 +1085,78 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 backend = install_backend_fakes(self)
                 seed_completed_job(backend)
 
-                response = backend.request(package_request_body(JOB_ID, indices))
+                response = request_package(backend, JOB_ID, indices)
 
                 self.assertEqual(response["statusCode"], 400)
                 self.assertEqual(response_body(response), {"error": INVALID_INDICES_MESSAGE})
                 self.assertEqual(backend.s3.calls, [])
                 self.assertEqual(backend.s3.keys("packages/"), [])
                 self.assertEqual(backend.lambda_client.invocations, [])
+                assert_photo_function_not_called(self, backend)
 
     # spectra-scenario: backend-image-packaging / Package request with missing job_id
     def test_reject_package_request_without_job_id(self):
-        """沒帶 job_id 的打包請求回 HTTP 400：不讀取也不寫入 S3，也不派送 worker"""
+        """沒帶 job_id 的打包請求（請求內容是 {}）回 HTTP 400：不讀取也不寫入 S3，也不派送 worker"""
         backend = install_backend_fakes(self)
 
-        response = backend.request({"action": "package"})
+        response = backend.handle_event_at(Entry.PACKAGER, package_create_event_from_body({}))
 
         self.assertEqual(response["statusCode"], 400)
-        self.assertEqual(response_body(response), {"error": "缺少 job_id 參數"})
+        self.assertEqual(response_body(response), {"error": MISSING_JOB_ID_MESSAGE})
         self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.lambda_client.invocations, [])
+        assert_photo_function_not_called(self, backend)
+
+    # spectra-scenario: backend-image-packaging / Reject a malformed package request
+    # spectra-scenario: backend-image-packaging / Reject a malformed package request / Rejected package requests
+    def test_reject_malformed_package_requests(self):
+        """範例表的五種不合格請求：都回 HTTP 400 與對應的訊息，不讀寫 S3，也不呼叫任何 Lambda 函式
+
+        前兩列是請求內容的格式不合格（含 NaN 的內容、不是物件的內容），後兩列是 job_id 缺少或不是字串，
+        最後一列是狀態查詢的路徑參數 package_id 是空字串。S3 裡事先放了已完成的任務與一份處理中的打包，
+        所以任何讀取或寫入都會留在 S3 的呼叫紀錄裡。同步與非同步的 Lambda 呼叫紀錄都必須是空的。
+        """
+        rejected_requests = (
+            (
+                "body_contains_nan",
+                package_create_event_with_text('{"job_id": "a", "indices": [NaN]}'),
+                MALFORMED_BODY_MESSAGE,
+            ),
+            ("body_is_an_array", package_create_event_with_text("[1, 2]"), MALFORMED_BODY_MESSAGE),
+            ("job_id_missing", package_create_event_from_body({"indices": [0]}), MISSING_JOB_ID_MESSAGE),
+            ("job_id_is_a_number", package_create_event_from_body({"job_id": 123}), MISSING_JOB_ID_MESSAGE),
+            (
+                "package_id_is_empty",
+                package_status_event_with_parameters({"package_id": ""}),
+                MISSING_PACKAGE_ID_MESSAGE,
+            ),
+        )
+        for case_name, event, expected_message in rejected_requests:
+            with self.subTest(case_name=case_name):
+                backend = install_backend_fakes(self)
+                seed_completed_job(backend)
+                backend.s3.seed_json(
+                    package_state_key(STORED_PACKAGE_ID),
+                    build_package_document(STORED_PACKAGE_ID, JOB_ID, [0], STORED_CACHE_KEY),
+                )
+
+                response = backend.handle_event_at(Entry.PACKAGER, event)
+
+                self.assertEqual(response["statusCode"], 400)
+                self.assertEqual(response_body(response), {"error": expected_message})
+                self.assertEqual(backend.s3.calls, [])
+                self.assertEqual(backend.lambda_client.sync_invocations, [])
+                self.assertEqual(backend.lambda_client.invocations, [])
 
     # spectra-scenario: backend-image-packaging / Package request with invalid job_id
+    # spectra-scenario: backend-image-packaging / Answer the package routes
+    # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_reject_package_request_for_unknown_job(self):
         """任務不存在的打包請求回 HTTP 404：不建立打包，也不派送 worker"""
         backend = install_backend_fakes(self)
         self.assertEqual(backend.s3.keys(), [])
 
-        response = backend.request(package_request_body(MISSING_JOB_ID))
+        response = request_package(backend, MISSING_JOB_ID)
 
         self.assertEqual(response["statusCode"], 404)
         self.assertEqual(response_body(response), {"error": "任務不存在"})
@@ -1044,6 +1164,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(backend.s3.written_keys(), [])
         self.assertEqual(backend.s3.keys(), [])
         self.assertEqual(backend.lambda_client.invocations, [])
+        assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job
@@ -1071,7 +1192,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 writes_before = backend.s3.written_keys()
                 calls_before = len(backend.s3.calls)
 
-                response = backend.request(package_request_body(JOB_ID, [0, 2]))
+                response = request_package(backend, JOB_ID, [0, 2])
 
                 self.assertEqual(response["statusCode"], 409)
                 self.assertEqual(response_body(response), {"error": expected_message})
@@ -1081,9 +1202,12 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 # 沒有建立新的打包文件或快取索引，也沒有再派送 worker（只剩一開始建立舊打包時派送的那一次）
                 self.assert_no_s3_changes(backend, writes_before, documents_before)
                 self.assertEqual(len(backend.lambda_client.invocations), 1)
+                assert_photo_function_not_called(self, backend)
                 self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Query processing package
+    # spectra-scenario: backend-image-packaging / Answer the package routes
+    # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_query_processing_package(self):
         """查詢還在處理中的打包：回 HTTP 200，只有 package_id 與 status，查詢本身不寫入 S3"""
         backend = install_backend_fakes(self)
@@ -1092,16 +1216,19 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         documents_before = stored_json_documents(backend)
         writes_before = backend.s3.written_keys()
 
-        response = backend.request(package_status_body(package_id))
+        response = request_package_status(backend, package_id)
 
         self.assertEqual(response["statusCode"], 200)
         self.assertEqual(response_body(response), {"package_id": package_id, "status": "processing"})
         self.assertEqual(backend.s3.calls_to("generate_presigned_url"), [])
         self.assert_no_s3_changes(backend, writes_before, documents_before)
         self.assertEqual(len(backend.lambda_client.invocations), 1)
+        assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Query completed package
+    # spectra-scenario: backend-image-packaging / Answer the package routes
+    # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_query_completed_package(self):
         """查詢已完成的打包：回 HTTP 200 與每次新簽發的下載網址、檔案數與大小，查詢本身不寫入 S3"""
         backend = install_backend_fakes(self)
@@ -1111,8 +1238,8 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         documents_before = stored_json_documents(backend)
         writes_before = backend.s3.written_keys()
 
-        first_response = backend.request(package_status_body(package_id))
-        second_response = backend.request(package_status_body(package_id))
+        first_response = request_package_status(backend, package_id)
+        second_response = request_package_status(backend, package_id)
 
         self.assertEqual(first_response["statusCode"], 200)
         first_body = response_body(first_response)
@@ -1141,7 +1268,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         package_id, _ = self.submit_package(backend, [0, 2])
         complete_package(backend, package_id, COUNTLESS_PACKAGE_RESULT)
 
-        response = backend.request(package_status_body(package_id))
+        response = request_package_status(backend, package_id)
 
         self.assertEqual(response["statusCode"], 200)
         body = response_body(response)
@@ -1149,6 +1276,8 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Query failed package
+    # spectra-scenario: backend-image-packaging / Answer the package routes
+    # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_query_failed_package(self):
         """查詢失敗的打包：回 HTTP 500，帶著保存的錯誤訊息；結果沒有 error 欄位時用預設訊息；查詢本身不寫入 S3"""
         stored_results = (
@@ -1164,22 +1293,25 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 documents_before = stored_json_documents(backend)
                 writes_before = backend.s3.written_keys()
 
-                response = backend.request(package_status_body(package_id))
+                response = request_package_status(backend, package_id)
 
                 self.assertEqual(response["statusCode"], 500)
                 expected_body = {"package_id": package_id, "status": "failed", "error": expected_error}
                 self.assertEqual(response_body(response), expected_body)
                 self.assert_no_s3_changes(backend, writes_before, documents_before)
                 self.assertEqual(len(backend.lambda_client.invocations), 1)
+                assert_photo_function_not_called(self, backend)
                 self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Query non-existent package
+    # spectra-scenario: backend-image-packaging / Answer the package routes
+    # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_query_missing_package(self):
         """S3 沒有這個打包的文件：狀態查詢回 HTTP 404，也不寫入 S3"""
         backend = install_backend_fakes(self)
         self.assertEqual(backend.s3.keys(), [])
 
-        response = backend.request(package_status_body(MISSING_PACKAGE_ID))
+        response = request_package_status(backend, MISSING_PACKAGE_ID)
 
         self.assertEqual(response["statusCode"], 404)
         self.assertEqual(response_body(response), {"error": "打包任務不存在"})
@@ -1187,24 +1319,57 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(backend.s3.written_keys(), [])
         self.assertEqual(backend.s3.keys(), [])
         self.assertEqual(backend.lambda_client.invocations, [])
+        assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Query without a package ID
     def test_reject_status_query_without_package_id(self):
-        """狀態查詢沒帶 package_id 時回 HTTP 400：完全不讀取也不寫入 S3，已保存的打包不受影響"""
+        """路徑參數沒有可用的 package_id 時回 HTTP 400：完全不讀取也不寫入 S3，已保存的打包不受影響
+
+        四種情況：事件沒有 pathParameters 欄位、pathParameters 是空物件、package_id 是空字串（spec 的情境）、
+        package_id 不是字串。
+        """
+        cases = (
+            ("path_parameters_absent", PATH_PARAMETERS_ABSENT),
+            ("path_parameters_empty", {}),
+            ("package_id_empty", {"package_id": ""}),
+            ("package_id_not_a_string", {"package_id": 123}),
+        )
+        for case_name, path_parameters in cases:
+            with self.subTest(case_name=case_name):
+                backend = install_backend_fakes(self)
+                seed_completed_job(backend)
+                package_key = package_state_key(STORED_PACKAGE_ID)
+                stored_package = build_package_document(STORED_PACKAGE_ID, JOB_ID, [0], STORED_CACHE_KEY)
+                backend.s3.seed_json(package_key, stored_package)
+
+                response = backend.handle_event_at(
+                    Entry.PACKAGER, package_status_event_with_parameters(path_parameters)
+                )
+
+                self.assertEqual(response["statusCode"], 400)
+                self.assertEqual(response_body(response), {"error": MISSING_PACKAGE_ID_MESSAGE})
+                self.assertEqual(backend.s3.calls, [])
+                self.assertEqual(backend.s3.read_json(package_key), stored_package)
+                self.assertEqual(backend.lambda_client.invocations, [])
+                assert_photo_function_not_called(self, backend)
+
+    # spectra-scenario: backend-image-packaging / End the invocation when storage fails
+    def test_end_the_status_query_with_an_error_when_storage_fails(self):
+        """讀取打包文件時得到 AccessDenied：打包服務以函式錯誤結束（例外原樣往外拋，沒有 HTTP 回應），不當成不存在"""
         backend = install_backend_fakes(self)
-        seed_completed_job(backend)
-        package_key = package_state_key(STORED_PACKAGE_ID)
-        stored_package = build_package_document(STORED_PACKAGE_ID, JOB_ID, [0], STORED_CACHE_KEY)
-        backend.s3.seed_json(package_key, stored_package)
+        package_key = package_state_key(UNREADABLE_PACKAGE_ID)
+        backend.s3.seed_json(package_key, build_package_document(UNREADABLE_PACKAGE_ID, JOB_ID, [0], STORED_CACHE_KEY))
+        backend.s3.fail("get_object", package_key, "AccessDenied", 403)
 
-        response = backend.request({"action": "package_status"})
+        with self.assertRaises(ClientError) as raised:
+            request_package_status(backend, UNREADABLE_PACKAGE_ID)
 
-        self.assertEqual(response["statusCode"], 400)
-        self.assertEqual(response_body(response), {"error": "缺少 package_id 參數"})
-        self.assertEqual(backend.s3.calls, [])
-        self.assertEqual(backend.s3.read_json(package_key), stored_package)
+        self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
+        self.assertEqual(len(backend.s3.calls_to("get_object", package_key)), 1)
+        self.assertEqual(backend.s3.written_keys(), [])
         self.assertEqual(backend.lambda_client.invocations, [])
+        assert_photo_function_not_called(self, backend)
 
 
 class PackageWorkerFlowTest(PackagingFlowTestCase):
@@ -1480,8 +1645,8 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
                 )
                 if debug_mode is None:
                     # 沒有開 debug：標準輸出每一行都是 JSON 紀錄，沒有 [DEBUG] 前綴的純文字。
-                    # 除了被擋的那一行，還有其他事件的紀錄（例如呼叫任務服務的 job_service_call、
-                    # 舊 action 的 legacy_action_request），所以只檢查每一行都能解析成 JSON 物件，不逐一列出事件名稱
+                    # 除了被擋的那一行，還有打包請求與 worker 每次呼叫任務服務時印出的 job_service_call 紀錄，
+                    # 所以只檢查每一行都能解析成 JSON 物件，不逐一列出事件名稱
                     for line in output.splitlines():
                         self.assertIsInstance(json.loads(line), dict, f"沒開 debug 時不該有純文字輸出：{line}")
                 else:

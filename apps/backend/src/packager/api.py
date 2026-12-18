@@ -15,7 +15,8 @@
 
 其他例外（例如 S3 的 AccessDenied，或任務服務執行失敗、回傳的內容不是預期的形狀）不攔截，
 讓這次呼叫以函式錯誤結束，呼叫端與錯誤監控才看得到。
-這個模組不能匯入 routes 或 response_builder：HTTP 狀態碼只由 routes 層決定（照片函式的 routes.photos 與打包服務的 routes.packages 都經 routes.package_responses 對應狀態碼）。
+這個模組不能匯入 routes 或 response_builder：HTTP 狀態碼只由 routes 層決定
+（打包服務的 routes.packages 經 routes.package_responses 對應狀態碼）。
 """
 
 from dataclasses import asdict

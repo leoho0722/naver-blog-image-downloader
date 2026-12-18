@@ -6,7 +6,7 @@
 
 Lambda 替身分兩種呼叫：非同步呼叫（Event）只記錄、不執行；同步呼叫（RequestResponse）依函式名稱
 找到 flow_wiring.py 登記的處理函式並執行，而且照正式環境跨過 Lambda 邊界的樣子，事件與回傳值都經過 JSON 來回。
-兩種呼叫都可以安排下一次呼叫失敗：同步呼叫可以被節流或回傳指定內容，非同步呼叫可以拋出指定的 AWS 錯誤或逾時。
+兩種呼叫都可以安排下一次呼叫失敗：同步呼叫可以被節流、逾時或回傳指定內容，非同步呼叫可以拋出指定的 AWS 錯誤或逾時。
 """
 
 import io
@@ -40,6 +40,8 @@ SYNC_FUNCTION_ERROR = "function_error"
 SYNC_THROTTLED = "throttled"
 # 同步呼叫的紀錄狀態：被安排成回傳指定內容（例如不是 JSON 物件的內容），處理函式沒有執行
 SYNC_ARRANGED_CONTENT = "arranged_content"
+# 同步呼叫的紀錄狀態：被安排成等不到回應（讀取逾時），處理函式沒有執行
+SYNC_TIMED_OUT = "timed_out"
 # 安排非同步呼叫逾時時，ReadTimeoutError 帶的端點網址：只是讓例外長得和真的一樣，不是任何真實的位址
 _FAKE_LAMBDA_ENDPOINT_URL = "https://lambda.invalid/2015-03-31/functions/fake/invocations"
 # 替換 httpx.AsyncClient 之前先記住真正的類別，替身建立用戶端時才不會呼叫到被替換後的自己
@@ -417,7 +419,8 @@ class FakeLambda:
       事件與回傳值都經過 JSON 序列化再解析，處理函式拋出例外時改回帶 FunctionError 的回應，不讓例外穿出 invoke。
     - 其他呼叫方式：沒有替身的行為，直接讓測試失敗。
 
-    throttle_next_call 與 respond_to_next_call_with 可以為「下一次同步呼叫」安排結果，各自帶一個可省略的 function_name：
+    throttle_next_call、respond_to_next_call_with 與 time_out_next_call 可以為「下一次同步呼叫」安排結果，
+    各自帶一個可省略的 function_name：
     - 沒帶（None）：下一次同步呼叫就套用，不論呼叫的是哪個函式
     - 帶了：只有下一次呼叫「那個函式」的同步呼叫才套用，呼叫其他函式的同步呼叫照常執行處理函式，也不會用掉這個安排。
       同步呼叫巢狀發生時（例如照片函式呼叫打包服務，打包服務再呼叫任務服務），測試才能只讓其中一段被節流
@@ -499,6 +502,26 @@ class FakeLambda:
             return {"StatusCode": 200, "Payload": io.BytesIO(content)}
 
         self._arrange_next_call(function_name, respond)
+
+    def time_out_next_call(self, function_name: str | None = None):
+        """安排下一次同步呼叫等不到回應：拋出 botocore 的 ReadTimeoutError，處理函式不執行；只用一次
+
+        與 time_out_next_event_call 相同，用 lambda_read_timeout_error 組出例外；差別只在這裡安排的是同步呼叫。
+        被呼叫的函式可能已經執行，也可能沒有，替身一律當成沒有執行（處理函式不會被呼叫）。
+
+        Args:
+            function_name: 只有呼叫這個函式的同步呼叫才逾時，其他函式的同步呼叫照常執行；
+                要和後端呼叫時的 FunctionName 完全相同（與 register 相同）。沒帶時，下一次同步呼叫就逾時，不論哪個函式
+
+        Raises:
+            AssertionError: 同一個目標（這個函式名稱，或沒帶時的「不限函式」）已經有還沒用掉的安排
+        """
+
+        def time_out(record: SyncInvocation) -> dict[str, Any]:
+            record.outcome = SYNC_TIMED_OUT
+            raise lambda_read_timeout_error()
+
+        self._arrange_next_call(function_name, time_out)
 
     def fail_next_event_call(self, error: BaseException, function_name: str | None = None):
         """安排下一次非同步呼叫（Event）失敗：invoke 拋出指定的例外，事件不會排進佇列；只用一次
@@ -605,7 +628,7 @@ class FakeLambda:
     def _invoke_sync(self, function_name: str, raw_payload: str, extra: dict[str, Any]) -> dict[str, Any]:
         """記錄一次同步呼叫，再依安排或登記的處理函式產生回應
 
-        先看有沒有為這一次安排好的結果（節流或指定內容）：指定這個函式的安排優先，沒有才看不限函式的安排，
+        先看有沒有為這一次安排好的結果（節流、逾時或指定內容）：指定這個函式的安排優先，沒有才看不限函式的安排，
         一次呼叫只用掉一個安排，另一個留給之後的呼叫；都沒有的話執行登記的處理函式：
         事件先解析成純 JSON 再交給它，回傳值序列化成 JSON 才交給呼叫端，所以不能跨過 Lambda 邊界的值（例如 dataclass）
         會讓測試失敗；處理函式拋出例外時，回帶 FunctionError 的回應，與真正的 Lambda 相同。
@@ -813,6 +836,7 @@ def api_request(
     stage: str = "$default",
     route_key: str | None = None,
     path_parameters: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
 ):
     """建立 API Gateway v2（HTTP API）格式的請求事件
 
@@ -825,6 +849,8 @@ def api_request(
         stage: API Gateway 的 stage 名稱，放進 requestContext.stage
         route_key: 路由鍵，例如 "GET /api/jobs/{job_id}"；沒給時用 "<method> <path>"
         path_parameters: 路徑參數，例如 {"job_id": "j1"}；有給才放進事件的 pathParameters，沒給時事件不含這個欄位
+        headers: 請求標頭，例如 {"Idempotency-Key": "..."}；有給才放進事件的 headers（複製一份，之後改動傳入的 dict 不影響事件），
+            沒給時事件不含這個欄位
 
     Returns:
         符合 API Gateway v2 格式的事件 dict
@@ -839,6 +865,8 @@ def api_request(
     }
     if path_parameters is not None:
         event["pathParameters"] = path_parameters
+    if headers is not None:
+        event["headers"] = dict(headers)
     return event
 
 

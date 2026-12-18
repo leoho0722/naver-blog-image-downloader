@@ -38,7 +38,7 @@ complete 與 fail 通常以非同步呼叫送來，呼叫端收不到回傳值�
   {"event": "job_result_ignored", "op": <op>, "job_id": <job_id>, "reason": <錯誤代號>}。
   reason 是 not_processing 時另外帶 "status"（已保存的任務狀態，不是字串時為 null），其他 reason 不帶。
   reason 是 not_processing、claim_mismatch、expired 時另外帶 "parser"（已保存任務的 parser，任務沒有 parser 欄位
-  或它不是字串時為 null，例如擷取 worker 改用任務服務之前由照片函式建立的一般任務），其他 reason 不帶。
+  或它不是字串時為 null，例如後端 3.0.0 之前由照片函式舊的 create 建立、還沒結束的一般任務），其他 reason 不帶。
   parser 只寫進紀錄，不放進回給呼叫端的回傳值。
   status 為 completed 代表同一個認領代號的結果重複送達，failed 代表結果送到之前，任務已經被狀態查詢或別的寫入
   收斂成失敗（例如拖過期限、被 GET /api/jobs/{job_id} 的輪詢收斂），也就是被丟掉的付費結果。

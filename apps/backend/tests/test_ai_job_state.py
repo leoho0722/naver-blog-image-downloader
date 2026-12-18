@@ -3,13 +3,31 @@
 import unittest
 
 from botocore.exceptions import ClientError
-from flow_fakes import freeze_time, response_body, s3_client_error
-from flow_wiring import install_backend_fakes, load_shared_job_cases
+from flow_fakes import api_request, freeze_time, response_body, s3_client_error
+from flow_wiring import Entry, install_backend_fakes, load_shared_job_cases
+
+# 任務進度路由的路由鍵：API Gateway 事件的 routeKey 就是這個值
+JOB_STATUS_ROUTE_KEY = "GET /api/jobs/{job_id}"
 
 
 def job_key(job_id: str) -> str:
     """回傳任務文件在 S3 的 key，格式為 jobs/{job_id}/{job_id}_results.json"""
     return f"jobs/{job_id}/{job_id}_results.json"
+
+
+def job_status_event(job_id: str) -> dict:
+    """組出任務進度路由的 API Gateway 事件：GET /api/jobs/{job_id}，識別碼放在 pathParameters.job_id，沒有請求內容
+
+    Args:
+        job_id: 要查詢的任務 ID
+    """
+    return api_request(
+        None,
+        path=f"/api/jobs/{job_id}",
+        method="GET",
+        route_key=JOB_STATUS_ROUTE_KEY,
+        path_parameters={"job_id": job_id},
+    )
 
 
 class AIJobStateTests(unittest.TestCase):
@@ -19,12 +37,12 @@ class AIJobStateTests(unittest.TestCase):
         self.clock = freeze_time(self, 0)
 
     def status(self, job_id, now):
-        """把時鐘調到 now 後，經由 Lambda 入口查詢任務狀態，回傳狀態碼與解析後的 body"""
+        """把時鐘調到 now 後，經由任務服務的入口查詢任務進度（GET /api/jobs/{job_id}），回傳狀態碼與解析後的 body"""
         self.clock.set(now)
-        response = self.backend.request({"action": "status", "job_id": job_id})
+        response = self.backend.handle_event_at(Entry.JOB_SERVICE, job_status_event(job_id))
         return response["statusCode"], response_body(response)
 
-    # spectra-scenario: backend-ai-photo-parser / Poll an AI job through Python
+    # spectra-scenario: backend-ai-photo-parser / Poll an AI job through the job status route
     def test_status_reports_processing_and_published_result(self):
         pending = self.fixtures["new_pending"]
         self.backend.s3.seed_json(job_key(pending["job_id"]), pending)

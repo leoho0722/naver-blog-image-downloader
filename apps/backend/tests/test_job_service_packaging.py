@@ -7,9 +7,10 @@
   打包請求都以未處理的錯誤結束，任務服務只被嘗試呼叫一次（環境變數沒設定時一次都沒有）
 - worker 遇到任務服務的其他失敗：把打包標成 failed，不下載圖片，而且不會被說成是忙碌
 
-請求由原函式的入口（app.lambda_handler）送出，worker 由打包服務的入口執行；原函式、打包服務與任務服務
-三支函式都是真的入口，用 Lambda 替身串起來。S3、Lambda 與圖片下載都是記憶體替身，不會連到真正的 AWS，
-也不會連到 Naver。
+打包請求（POST /api/packages）直接交給打包服務的入口（packager_app.lambda_handler），不經照片函式；
+worker 也由打包服務的入口執行。打包服務與任務服務兩支函式都是真的入口，用 Lambda 替身串起來；
+照片函式在這些流程裡不會被呼叫，每個測試都確認這一點。S3、Lambda 與圖片下載都是記憶體替身，
+不會連到真正的 AWS，也不會連到 Naver。
 """
 
 import contextlib
@@ -28,10 +29,17 @@ from flow_fakes import (
     SYNC_RETURNED,
     SYNC_THROTTLED,
     SyncInvocation,
+    api_request,
     event_json_lines,
     response_body,
 )
-from flow_wiring import JOB_SERVICE_FUNCTION_NAME, PACKAGER_FUNCTION_NAME, Backend, install_backend_fakes
+from flow_wiring import (
+    JOB_SERVICE_FUNCTION_NAME,
+    Backend,
+    Entry,
+    assert_photo_function_not_called,
+    install_backend_fakes,
+)
 
 import workers
 
@@ -54,12 +62,14 @@ WORKER_PACKAGE_ID = "worker-package"
 STORED_CACHE_KEY = "0123456789abcdef"
 # 事先放進 S3 的 processing 打包文件的建立時間（UTC 秒）；內容不重要，只要是整數
 PACKAGE_CREATED_AT = 1_700_000_000
-# 任務服務沒有並行名額、呼叫被拒絕時，打包服務回給原函式的結果（spec 規定的內容，retryable 只有它是 True）
-UNAVAILABLE_RESULT = {"ok": False, "error": {"code": "unavailable", "message": BUSY_MESSAGE, "retryable": True}}
 # 環境變數沒設定時拋出的 RuntimeError 訊息裡會有的環境變數名稱
 FUNCTION_NAME_ENV = "JOB_SERVICE_FUNCTION_NAME"
 # 客戶端每次呼叫任務服務印出的紀錄，事件名稱（spec「Python callers log every job service call」規定的名稱）
 JOB_SERVICE_CALL_EVENT = "job_service_call"
+# 建立打包的路由鍵：打包服務依事件的 routeKey 找到處理函式（spec「The packaging service answers the package routes」）
+PACKAGE_CREATE_ROUTE_KEY = "POST /api/packages"
+# 建立打包的請求路徑：放進事件的 rawPath 與 requestContext.http.path，和 API Gateway 送來的事件一致
+PACKAGE_CREATE_PATH = "/api/packages"
 
 
 def job_key(job_id: str) -> str:
@@ -123,9 +133,24 @@ def worker_event(package_id: str, job_id: str, indices: list[int] | None) -> dic
     }
 
 
-def package_body(**fields: Any) -> dict:
-    """組出打包請求的內容：任務是 JOB_ID；indices 等欄位以關鍵字帶入，沒帶就不放進請求"""
-    return {"action": "package", "job_id": JOB_ID, **fields}
+def package_create_event(**fields: Any) -> dict:
+    """組出 POST /api/packages 的 API Gateway 事件：任務是 JOB_ID；indices 等欄位以關鍵字帶入，沒帶就不放進請求內容"""
+    return api_request(
+        {"job_id": JOB_ID, **fields},
+        path=PACKAGE_CREATE_PATH,
+        method="POST",
+        route_key=PACKAGE_CREATE_ROUTE_KEY,
+    )
+
+
+def request_package(backend: Backend, **fields: Any) -> Any:
+    """把 POST /api/packages 事件直接交給打包服務的入口，回傳入口的回傳值（HTTP 回應）
+
+    Args:
+        backend (Backend): 已接上替身的後端
+        **fields: 請求內容裡 job_id 以外的欄位，例如 indices
+    """
+    return backend.handle_event_at(Entry.PACKAGER, package_create_event(**fields))
 
 
 def get_packageable_event() -> dict:
@@ -160,8 +185,8 @@ def get_packageable_call_line(outcome: str) -> dict:
 def sync_calls_to(backend: Backend, function_name: str) -> list[SyncInvocation]:
     """列出 Lambda 替身收到的同步呼叫裡，呼叫指定函式的那幾次，依發生順序排列
 
-    一次打包請求會有「原函式 → 打包服務」與「打包服務 → 任務服務」兩段同步呼叫，
-    所以看某一段的呼叫次數與內容，一定要先依函式名稱篩選。
+    打包請求直接交給打包服務的入口，沒有照片函式轉送的那一段，同步呼叫只有「打包服務 → 任務服務」；
+    但看某一段的呼叫次數與內容，仍然要先依函式名稱篩選，才分得出這次呼叫送給哪一支函式。
     """
     return [call for call in backend.lambda_client.sync_invocations if call.function_name == function_name]
 
@@ -178,7 +203,7 @@ def serve_images(backend: Backend):
 
 
 def seed_processing_package(backend: Backend):
-    """事先在 S3 放入處理中的打包文件，任務是 JOB_ID，打包第一張照片，代表原函式已經建立好、正等 worker 的打包"""
+    """事先在 S3 放入處理中的打包文件，任務是 JOB_ID，打包第一張照片，代表打包服務已經建立好、正等 worker 的打包"""
     backend.s3.seed_json(
         package_state_key(WORKER_PACKAGE_ID), processing_package_document(WORKER_PACKAGE_ID, JOB_ID, [0])
     )
@@ -193,13 +218,13 @@ class PackageThroughJobServiceTest(unittest.TestCase):
 
         兩次的事件都是 {"op": "get_packageable", "job_id": 任務 ID}，都正常回傳；第一次發生在 worker 被派送之前，
         第二次發生在 worker 執行時。任務文件在 S3 只被讀兩次（各由任務服務讀一次），打包服務自己沒有另外讀；
-        原函式只呼叫打包服務一次。最後打包是 completed，file_count 是 1。
+        照片函式沒有被呼叫。最後打包是 completed，file_count 是 1。
         """
         backend = install_backend_fakes(self)
         seed_completed_job(backend)
         serve_images(backend)
 
-        response = backend.request(package_body(indices=[0]))
+        response = request_package(backend, indices=[0])
 
         self.assertEqual(response["statusCode"], 202)
         package_id = response_body(response)["package_id"]
@@ -217,7 +242,7 @@ class PackageThroughJobServiceTest(unittest.TestCase):
         dispatch = backend.lambda_client.invocations[0]
         self.assertLess(job_service_calls[0].sequence, dispatch.sequence)
         self.assertLess(dispatch.sequence, job_service_calls[1].sequence)
-        self.assertEqual(len(sync_calls_to(backend, PACKAGER_FUNCTION_NAME)), 1)
+        assert_photo_function_not_called(self, backend)
         self.assertEqual(len(backend.s3.calls_to("get_object", job_key(JOB_ID))), 2)
         document = backend.s3.read_json(package_state_key(package_id))
         self.assertEqual(document["status"], "completed")
@@ -236,7 +261,7 @@ class PackageThroughJobServiceTest(unittest.TestCase):
         serve_images(backend)
 
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            response = backend.request(package_body(indices=[0]))
+            response = request_package(backend, indices=[0])
             backend.run_dispatched_workers()
 
         self.assertEqual(response["statusCode"], 202)
@@ -248,31 +273,29 @@ class BusyJobServiceTest(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Handle a busy job service
     # spectra-scenario: backend-image-packaging / Handle a busy job service / Busy job service outcomes
-    def test_answer_503_when_the_job_service_is_busy_during_the_package_action(self):
-        """只讓任務服務那一段被節流：原函式回 HTTP 503 與忙碌訊息；沒有任何打包文件，也沒有派送 worker
+    # spectra-scenario: backend-image-packaging / Report a busy job service through the package route
+    def test_answer_503_when_the_job_service_is_busy_during_the_package_request(self):
+        """任務服務被節流：打包服務直接回 HTTP 503 與忙碌訊息；沒有任何打包文件，也沒有派送 worker
 
-        打包服務那一段照常執行完，回傳可以重試的 unavailable（retryable 為 True）；
         任務服務只被嘗試呼叫一次，被節流所以沒有執行。S3 完全沒有被呼叫：沒讀任務、沒查快取索引，
-        packages/ 底下沒有任何物件，也沒有任何 Event 呼叫。
+        packages/ 底下沒有任何物件，也沒有任何 Event 呼叫；照片函式沒有被呼叫。
         """
         backend = install_backend_fakes(self)
         seed_completed_job(backend)
         backend.lambda_client.throttle_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
 
-        response = backend.request(package_body())
+        response = request_package(backend)
 
         self.assertEqual(response["statusCode"], 503)
         self.assertEqual(response_body(response), {"error": BUSY_MESSAGE})
-        packager_calls = sync_calls_to(backend, PACKAGER_FUNCTION_NAME)
-        self.assertEqual([call.outcome for call in packager_calls], [SYNC_RETURNED])
-        self.assertEqual(packager_calls[0].result, UNAVAILABLE_RESULT)
         job_service_calls = sync_calls_to(backend, JOB_SERVICE_FUNCTION_NAME)
         self.assertEqual([call.outcome for call in job_service_calls], [SYNC_THROTTLED])
+        assert_photo_function_not_called(self, backend)
         self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.s3.keys("packages/"), [])
         self.assertEqual(backend.lambda_client.invocations, [])
 
-    def test_log_a_throttled_call_during_the_package_action(self):
+    def test_log_a_throttled_call_during_the_package_request(self):
         """打包請求呼叫任務服務被節流：印剛好一行 job_service_call，outcome 是 throttled
 
         替身的節流例外沒有 AWS 的錯誤回應，所以沒有 error_code 與 error_http_status。
@@ -283,7 +306,7 @@ class BusyJobServiceTest(unittest.TestCase):
         backend.lambda_client.throttle_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
 
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            response = backend.request(package_body())
+            response = request_package(backend)
 
         self.assertEqual(response["statusCode"], 503)
         self.assertEqual(job_service_call_lines(output), [get_packageable_call_line("throttled")])
@@ -425,14 +448,14 @@ class FailedJobServiceCallTest(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Fail without retry when the job service call fails
     # spectra-scenario: backend-image-packaging / Fail without retry when the job service call fails / Failed job service calls
-    def test_end_the_package_action_with_an_unhandled_error_when_the_call_fails(self):
-        """函式錯誤、內容不是 JSON 物件、bad_request、成功卻沒有 job 物件：原函式拋出 ServiceInvocationError
+    def test_end_the_package_request_with_an_unhandled_error_when_the_call_fails(self):
+        """函式錯誤、內容不是 JSON 物件、bad_request、成功卻沒有 job 物件：打包服務拋出 ServiceInvocationError
 
-        原函式以未處理的錯誤結束，API 回 HTTP 500。
+        打包服務以未處理的錯誤結束（沒有回 HTTP 回應，API 會回 HTTP 500）。
 
-        任務服務剛好被嘗試呼叫一次，沒有重試。打包服務那一段以函式錯誤結束，真正的原因是 ServiceInvocationError，
-        不是節流，所以沒有被轉成可以重試的 unavailable，原函式也沒有回 HTTP 503。
-        沒有打包文件、快取索引或 ZIP（packages/ 底下沒有任何物件），也沒有派送 worker。
+        任務服務剛好被嘗試呼叫一次，沒有重試。真正的原因是 ServiceInvocationError，
+        不是節流，所以沒有被轉成可以重試的 unavailable，也沒有回 HTTP 503。
+        沒有打包文件、快取索引或 ZIP（packages/ 底下沒有任何物件），也沒有派送 worker；照片函式沒有被呼叫。
         """
         for case in FAILED_CALL_CASES:
             with self.subTest(case_name=case.name):
@@ -441,23 +464,21 @@ class FailedJobServiceCallTest(unittest.TestCase):
                 case.arrange(backend)
 
                 with self.assertRaises(workers.ServiceInvocationError):
-                    backend.request(package_body())
+                    request_package(backend)
 
                 job_service_calls = sync_calls_to(backend, JOB_SERVICE_FUNCTION_NAME)
                 self.assertEqual([call.outcome for call in job_service_calls], [case.job_service_outcome])
-                packager_calls = sync_calls_to(backend, PACKAGER_FUNCTION_NAME)
-                self.assertEqual([call.outcome for call in packager_calls], [SYNC_FUNCTION_ERROR])
-                self.assertIsInstance(packager_calls[0].error, workers.ServiceInvocationError)
+                assert_photo_function_not_called(self, backend)
                 self.assertEqual(backend.s3.keys("packages/"), [])
                 self.assertEqual(backend.s3.written_keys(), [])
                 self.assertEqual(backend.lambda_client.invocations, [])
 
     # spectra-scenario: backend-image-packaging / Fail without retry when the job service call fails
-    def test_end_the_package_action_with_an_unhandled_error_without_calling_when_the_name_is_missing(self):
+    def test_end_the_package_request_with_an_unhandled_error_without_calling_when_the_name_is_missing(self):
         """JOB_SERVICE_FUNCTION_NAME 沒設定或是空字串：打包服務拋出 RuntimeError，一次都沒有呼叫任務服務
 
-        打包服務那一段以函式錯誤結束，原函式拋出 ServiceInvocationError（API 回 500）。
-        沒有打包文件，也沒有派送 worker。
+        打包服務以未處理的錯誤結束（API 會回 500），錯誤說明指出缺少哪個環境變數。
+        沒有打包文件，也沒有派送 worker；照片函式沒有被呼叫。
         """
         for case_name, value in UNSET_FUNCTION_NAME_CASES:
             with self.subTest(case_name=case_name):
@@ -466,14 +487,12 @@ class FailedJobServiceCallTest(unittest.TestCase):
 
                 with mock.patch.dict(os.environ):
                     set_job_service_function_name(value)
-                    with self.assertRaises(workers.ServiceInvocationError):
-                        backend.request(package_body())
+                    with self.assertRaises(RuntimeError) as raised:
+                        request_package(backend)
 
+                self.assertIn(FUNCTION_NAME_ENV, str(raised.exception))
                 self.assertEqual(sync_calls_to(backend, JOB_SERVICE_FUNCTION_NAME), [])
-                packager_calls = sync_calls_to(backend, PACKAGER_FUNCTION_NAME)
-                self.assertEqual([call.outcome for call in packager_calls], [SYNC_FUNCTION_ERROR])
-                self.assertIsInstance(packager_calls[0].error, RuntimeError)
-                self.assertIn(FUNCTION_NAME_ENV, str(packager_calls[0].error))
+                assert_photo_function_not_called(self, backend)
                 self.assertEqual(backend.s3.keys("packages/"), [])
                 self.assertEqual(backend.s3.written_keys(), [])
                 self.assertEqual(backend.lambda_client.invocations, [])

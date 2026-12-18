@@ -13,13 +13,15 @@ Lambda 的執行環境會被重複使用，所以三支函式（照片函式、�
 不管入口收到的是什麼事件，也不管它返回或拋出例外。
 
 涵蓋五個情境：
-- backend-api-routes：照片函式的紀錄不跨呼叫累積（範例表四種前面的呼叫），以及擷取 worker 的 log 只有 worker 自己的紀錄
+- backend-api-routes：照片函式的紀錄不跨呼叫累積（範例表三種前面的呼叫：轉送 POST /api/photos、未知路由、打包 worker 事件），
+  以及擷取 worker 的 log 只有 worker 自己的紀錄
 - backend-image-packaging：打包服務的紀錄不跨呼叫累積（範例表三種前面的呼叫，含 POST /api/packages），
   以及打包 worker 的 log 只有 worker 自己的紀錄
 - backend-job-service：任務服務的入口一開始就清掉呼叫之前已經記下的紀錄（任務服務沒有背景 worker，所以沒有 worker log 的情境）
 
-限制：測試裡照片函式與打包服務在同一個行程，照片函式轉送 package、package_status 時會呼叫打包服務的入口，
-打包服務的入口會把照片函式這次請求先前的紀錄清掉，所以照片函式的測試不使用這兩種請求。
+照片函式只把 POST /api/photos 原樣轉給任務服務，所以照片函式的兩個測試把任務服務換成替身
+（flow_wiring.stand_in_for_job_service_http_events）：HTTP 事件一律回 HTTP 202，內部請求照常交給真的任務服務入口。
+這樣記下幾筆紀錄只取決於照片函式自己，不會被任務服務處理提交時記的東西影響。
 
 S3、Lambda、擷取與圖片下載都是記憶體替身，不會連到真正的 AWS，也不會連到 Naver。
 """
@@ -32,21 +34,34 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 from flow_fakes import api_request, response_body
-from flow_wiring import Backend, Entry, install_backend_fakes, job_service_context, packager_context
+from flow_wiring import (
+    EXTRACTION_FUNCTION_NAME,
+    JOB_SERVICE_FUNCTION_NAME,
+    Backend,
+    Entry,
+    install_backend_fakes,
+    job_service_context,
+    packager_context,
+    stand_in_for_job_service_http_events,
+)
 
 import helper
 import job_service_app
 import packager_app
 
-# 任務 A 的 job_id：前面的呼叫都用它，最後留下的紀錄裡不該再出現；刻意取成不會出現在其他欄位裡的名稱，避免誤判
+# 任務 A 的 job_id：打包服務的測試用它，前面的呼叫都帶它，最後留下的紀錄裡不該再出現；
+# 刻意取成不會出現在其他欄位裡的名稱，避免誤判
 JOB_A_ID = "alpha-job-7f3a9c"
-# 任務 B 的 job_id：最後一個呼叫（或擷取 worker 開始之前的狀態查詢）用它；和任務 A 的 job_id 互相不是對方的一部分
-JOB_B_ID = "bravo-job-2d81e5"
+# 照片函式測試用的 Idempotency-Key A（小寫 UUID，版本 4、變體 8）：前面的呼叫都用它，最後留下的紀錄裡不該再出現；
+# 擷取 worker 的測試裡，它是事先提交的任務 A 的 job_id。和 B 互相不是對方的一部分
+IDEMPOTENCY_KEY_A = "00000000-0000-4000-8000-0000000000a1"
+# 照片函式測試用的 Idempotency-Key B（小寫 UUID，版本 4、變體 8）：最後一個呼叫（或擷取 worker 開始之前轉送的請求）用它
+IDEMPOTENCY_KEY_B = "00000000-0000-4000-8000-0000000000b2"
 # 打包服務忽略事件的測試所用的另一個任務 ID：事件只帶它，S3 裡沒有這個任務
 OTHER_JOB_ID = "other-job"
 # 不存在的打包 ID：打包服務的最後一個呼叫查詢它，S3 裡沒有這個打包
 MISSING_PACKAGE_ID = "unknown-package"
-# 事先保存的任務所屬的部落格文章網址，也是擷取替身要回傳結果的網址
+# 事先保存或提交的任務所屬的部落格文章網址，也是擷取替身要回傳結果的網址
 BLOG_URL = "https://blog.naver.com/user/1"
 # 事先保存的任務建立的時間（UTC 秒）
 JOB_CREATED_AT = 1_699_999_000
@@ -60,8 +75,8 @@ IMAGE_URLS = [
 IMAGE_CONTENTS = [b"image-a", b"image-b", b"image-c"]
 # 忽略 worker 事件時印出的那一行紀錄的事件名稱；打包服務的紀錄裡不該再出現它
 IGNORED_EVENT = "worker_event_ignored"
-# 情境裡「三個 status 請求」的請求數量
-STATUS_REQUEST_COUNT = 3
+# 情境裡「三個 POST /api/photos 請求」的請求數量
+FORWARDED_REQUEST_COUNT = 3
 # 不存在的任務 ID：任務服務的測試要它的 get 回「任務不存在」，S3 裡沒有這個任務
 MISSING_JOB_ID = "missing"
 # 任務服務的測試在呼叫入口之前先記下的那筆紀錄的訊息：呼叫之後，log list 裡不該再有它
@@ -81,11 +96,6 @@ def extraction_log_key(job_id: str) -> str:
 def package_log_key(package_id: str) -> str:
     """回傳打包 worker 執行 log 在 S3 的位置（和打包文件放在同一個 packages/ 資料夾）"""
     return f"packages/{package_id}/{package_id}_logs.json"
-
-
-def status_request_body(job_id: str) -> dict:
-    """組出查詢任務狀態的請求 body"""
-    return {"action": "status", "job_id": job_id}
 
 
 def seed_completed_job(backend: Backend, job_id: str):
@@ -186,66 +196,103 @@ class LogScopeTestCase(unittest.TestCase):
 class PhotoFunctionLogScopeTest(LogScopeTestCase):
     """照片函式（app.lambda_handler）：每次呼叫只留下這一次呼叫的紀錄，擷取 worker 的 log 只有 worker 自己的紀錄"""
 
-    def send_status_request_for_job_b(self, backend: Backend):
-        """送出任務 B 的 status 請求，確認回 HTTP 200：每個情境最後一個呼叫，也是取得基準筆數的呼叫"""
-        response = backend.request(status_request_body(JOB_B_ID))
-        self.assertEqual(response["statusCode"], 200)
+    # 任務服務替身收到的 HTTP 事件清單；只由 install_backend_with_job_service_stand_in 設定，還沒設定時是 None
+    forwarded_events: list[dict] | None = None
 
-    def send_three_status_requests_for_job_a(self, backend: Backend):
-        """範例表第 1 列：三個 POST /api/photos，body 是 status 與任務 A 的 job_id，每個都回 HTTP 200"""
-        for _ in range(STATUS_REQUEST_COUNT):
-            response = backend.request(status_request_body(JOB_A_ID))
-            self.assertEqual(response["statusCode"], 200)
+    def install_backend_with_job_service_stand_in(self) -> Backend:
+        """建立接好替身的後端，把任務服務換成只回 HTTP 202 的替身，並把替身收到的事件清單存進 self.forwarded_events
 
-    def send_malformed_body_request(self, backend: Backend):
-        """範例表第 2 列：body 文字缺少右大括號的 POST /api/photos，回 HTTP 400
+        forward_submission 要讀這份清單，所以會呼叫它的測試一律用這個方法建立後端，不要自己呼叫 install_backend_fakes。
 
-        先用 api_request 組出標準的事件，再把 body 換成缺右大括號的文字。
-        事件沒有 _async_worker 標記，所以 handle_event 會把它交給照片函式的入口。
+        Returns:
+            接好替身的後端
         """
-        event = api_request(status_request_body(JOB_A_ID))
-        event["body"] = f'{{"action": "status", "job_id": "{JOB_A_ID}"'
-        response = backend.handle_event(event)
-        self.assertEqual(response["statusCode"], 400)
+        backend = install_backend_fakes(self)
+        self.forwarded_events = stand_in_for_job_service_http_events(backend)
+        return backend
+
+    def forward_submission(self, backend: Backend, idempotency_key: str):
+        """經照片函式送出一個帶指定 Idempotency-Key 的 POST /api/photos，確認任務服務替身的 HTTP 202 原樣回來
+
+        範例表第 1 列的請求，也是每個情境最後一個呼叫（帶 key B）、取得基準筆數的呼叫。
+        照片函式不讀本文與標頭，轉送時把整個事件交給任務服務替身；替身對 HTTP 事件一律回 HTTP 202，
+        並把收到的事件記進 self.forwarded_events（stand_in_for_job_service_http_events 的回傳值），這裡確認標頭與本文沒有被改動。
+        後端要用 install_backend_with_job_service_stand_in 建立，否則失敗訊息會指出這一點。
+
+        Args:
+            backend: 接上替身的後端
+            idempotency_key: 請求的 Idempotency-Key 標頭的值
+        """
+        self.assertIsNotNone(
+            self.forwarded_events,
+            "先以 install_backend_with_job_service_stand_in 建立後端，才有任務服務替身收到的事件清單",
+        )
+        received_before = len(self.forwarded_events)
+        response = backend.request({"blog_url": BLOG_URL}, headers={"Idempotency-Key": idempotency_key})
+        self.assertEqual(response["statusCode"], 202)
+        # 任務服務替身剛好多收到一個 HTTP 事件，就是照片函式原封不動轉來的這個請求
+        self.assertEqual(len(self.forwarded_events), received_before + 1)
+        forwarded = self.forwarded_events[-1]
+        self.assertEqual(forwarded["headers"], {"Idempotency-Key": idempotency_key})
+        self.assertEqual(json.loads(forwarded["body"]), {"blog_url": BLOG_URL})
+
+    def forward_three_submissions_with_key_a(self, backend: Backend):
+        """範例表第 1 列：三個帶 key A、本文是 {"blog_url": "https://blog.naver.com/user/1"} 的 POST /api/photos，每個都回 HTTP 202"""
+        for _ in range(FORWARDED_REQUEST_COUNT):
+            self.forward_submission(backend, IDEMPOTENCY_KEY_A)
 
     def send_unknown_route_request(self, backend: Backend):
-        """範例表第 3 列：POST /api/unknown，body 帶任務 A 的 job_id，找不到路由回 HTTP 404"""
-        response = backend.request({"job_id": JOB_A_ID}, path="/api/unknown")
+        """範例表第 2 列：POST /api/unknown，body 是 {"job_id": A}，找不到路由回 HTTP 404"""
+        response = backend.request({"job_id": IDEMPOTENCY_KEY_A}, path="/api/unknown")
         self.assertEqual(response["statusCode"], 404)
 
     def send_package_worker_event(self, backend: Backend):
-        """範例表第 4 列：_worker_type 是 package 的 worker 事件，帶任務 A 的 job_id；照片函式忽略它，沒有回傳值
+        """範例表第 3 列：_worker_type 是 package 的 worker 事件，帶 A 當 job_id；照片函式忽略它，沒有回傳值
 
         一定要用 handle_event_at 指定照片函式的入口：handle_event 看到 _worker_type 是 package 的 worker 事件，
         會照正式環境的流向改交給打包服務的入口，那樣就不是在測照片函式了。
         """
-        event = {"_async_worker": True, "_worker_type": "package", "job_id": JOB_A_ID}
+        event = {"_async_worker": True, "_worker_type": "package", "job_id": IDEMPOTENCY_KEY_A}
         result = backend.handle_event_at(Entry.PHOTO, event)
         self.assertIsNone(result)
+
+    def submit_job_a_without_running_its_worker(self, backend: Backend):
+        """經任務服務的入口提交任務 A（帶 key A 的 POST /api/photos），擷取 worker 只派送、還沒執行
+
+        不經照片函式：照片函式的轉送在這個測試裡會被替身接走，不會建立任務。任務服務建立一般任務、
+        派送擷取 worker（Lambda 替身記下這次非同步呼叫），之後由 run_dispatched_workers 執行。
+        """
+        event = api_request(
+            {"blog_url": BLOG_URL},
+            path="/api/photos",
+            method="POST",
+            headers={"Idempotency-Key": IDEMPOTENCY_KEY_A},
+        )
+        response = backend.handle_event_at(Entry.JOB_SERVICE, event)
+        self.assertEqual(response["statusCode"], 202)
+        self.assertEqual(response_body(response), {"job_id": IDEMPOTENCY_KEY_A, "status": "processing"})
 
     # spectra-scenario: backend-api-routes / Do not carry entries across invocations
     # spectra-scenario: backend-api-routes / Do not carry entries across invocations / earlier invocations
     def test_do_not_carry_entries_across_invocations(self):
-        """前面的呼叫之後再送任務 B 的 status：紀錄沒有提到任務 A 的 job_id，筆數和只送這個 status 時相同
+        """前面的呼叫之後再送帶 key B 的 POST /api/photos：紀錄沒有提到 key A，筆數和只送這個請求時相同
 
-        範例表四種前面的呼叫各跑一個子測試，每個子測試都重新安裝替身、重新放入任務 A 與 B、重新清空 log。
-        先清空 log 再只送任務 B 的 status，取得基準筆數；再清空一次，送出前面的呼叫與同一個 status，和基準比較。
+        範例表三種前面的呼叫各跑一個子測試，每個子測試都重新安裝替身與任務服務替身（HTTP 事件一律回 HTTP 202）、重新清空 log。
+        先清空 log 再只送帶 key B 的請求，取得基準筆數；再清空一次，送出前面的呼叫與同一個請求，和基準比較。
+        前面的呼叫送完之後，先確認它們確實記下了提到 key A 的紀錄，之後「沒有 key A」的檢查才不會因為根本沒記而空過。
         """
         earlier_invocations = (
-            ("three_status_requests", self.send_three_status_requests_for_job_a),
-            ("malformed_body", self.send_malformed_body_request),
+            ("three_submissions", self.forward_three_submissions_with_key_a),
             ("unknown_route", self.send_unknown_route_request),
             ("package_worker_event", self.send_package_worker_event),
         )
         for earlier_name, send_earlier_invocations in earlier_invocations:
             with self.subTest(earlier=earlier_name):
-                backend = install_backend_fakes(self)
-                seed_completed_job(backend, JOB_A_ID)
-                seed_completed_job(backend, JOB_B_ID)
+                backend = self.install_backend_with_job_service_stand_in()
 
                 helper.clear_logs()
                 with quiet_stdout():
-                    self.send_status_request_for_job_b(backend)
+                    self.forward_submission(backend, IDEMPOTENCY_KEY_B)
                 baseline_count = len(helper.get_logs())
                 # 基準筆數一定要大於 0，否則「筆數相同」的比較什麼都證明不了
                 self.assertGreater(baseline_count, 0)
@@ -253,39 +300,61 @@ class PhotoFunctionLogScopeTest(LogScopeTestCase):
                 helper.clear_logs()
                 with quiet_stdout():
                     send_earlier_invocations(backend)
-                    self.send_status_request_for_job_b(backend)
+                    self.assertNotEqual(
+                        entries_mentioning(helper.get_logs(), IDEMPOTENCY_KEY_A),
+                        [],
+                        "前面的呼叫應該記下了提到 key A 的紀錄",
+                    )
+                    self.forward_submission(backend, IDEMPOTENCY_KEY_B)
                 logs = helper.get_logs()
 
-                self.assert_no_entry_mentions(logs, JOB_A_ID, "任務 A 的 job_id")
-                self.assertEqual(len(logs), baseline_count, "筆數應該和只送任務 B 的 status 時相同")
+                self.assert_no_entry_mentions(logs, IDEMPOTENCY_KEY_A, "Idempotency-Key A")
+                self.assertEqual(len(logs), baseline_count, "筆數應該和只送帶 key B 的請求時相同")
 
     # spectra-scenario: backend-api-routes / Store only the worker's own entries in the extraction log
     def test_store_only_the_workers_own_entries_in_the_extraction_log(self):
-        """先提交任務 A（worker 還沒執行），送三個任務 B 的 status，再執行任務 A 的擷取 worker：log 沒有任務 B 的紀錄
+        """先提交任務 A（worker 還沒執行），經照片函式轉送三個帶 key B 的請求，再執行任務 A 的擷取 worker：log 沒有 key B
 
-        任務 A 用 download 建立，擷取替身要先安排好結果，否則替身在測試結束時會檢查失敗。
+        任務 A 經任務服務的入口建立並派送；任務服務替身對 HTTP 事件回 HTTP 202，內部請求（claim、save_extraction_log、
+        complete、fail）照常交給真的任務服務，所以 worker 能認領任務、寫回結果與保存 log。
+        擷取替身要先安排好結果，否則替身在測試結束時會檢查失敗。worker 送給任務服務的 save_extraction_log 請求，
+        就是它的擷取 log：直接檢查請求帶的 logs，再確認存進 S3 的是同一份。
         """
-        backend = install_backend_fakes(self)
-        seed_completed_job(backend, JOB_B_ID)
+        backend = self.install_backend_with_job_service_stand_in()
         backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS[:1])
         helper.clear_logs()
 
         with quiet_stdout():
-            submit_response = backend.request({"action": "download", "blog_url": BLOG_URL})
-            self.assertEqual(submit_response["statusCode"], 202)
-            job_a_id = response_body(submit_response)["job_id"]
-            for _ in range(STATUS_REQUEST_COUNT):
-                self.send_status_request_for_job_b(backend)
+            self.submit_job_a_without_running_its_worker(backend)
+            for _ in range(FORWARDED_REQUEST_COUNT):
+                self.forward_submission(backend, IDEMPOTENCY_KEY_B)
             executed = backend.run_dispatched_workers()
 
-        # 執行的非同步呼叫有兩個：照片函式派送的擷取 worker，以及 worker 寫回結果時送給任務服務的 complete
+        # 執行的非同步呼叫有兩個：任務服務派送的擷取 worker（以照片函式的名稱呼叫），以及 worker 寫回結果時送給任務服務的 complete
+        self.assertEqual(
+            [invocation.function_name for invocation in executed],
+            [EXTRACTION_FUNCTION_NAME, JOB_SERVICE_FUNCTION_NAME],
+        )
         self.assertEqual([invocation.payload.get("op") for invocation in executed], [None, "complete"])
-        self.assertEqual([invocation.payload["job_id"] for invocation in executed], [job_a_id, job_a_id])
+        self.assertEqual([invocation.payload["job_id"] for invocation in executed], [IDEMPOTENCY_KEY_A] * 2)
         self.assertEqual(backend.extraction.calls, [BLOG_URL])
-        logs = self.assert_stored_log(backend, extraction_log_key(job_a_id), id_field="job_id", owner_id=job_a_id)
-        # log 裡要有任務 A 自己的紀錄（worker 開始處理任務時寫的），下面「沒有任務 B」的檢查才不會因為 log 是空的而空過
-        self.assertNotEqual(entries_mentioning(logs, job_a_id), [], "擷取 log 應該有任務 A 自己的紀錄")
-        self.assert_no_entry_mentions(logs, JOB_B_ID, "任務 B 的 job_id")
+        log_requests = [
+            call
+            for call in backend.lambda_client.sync_invocations
+            if call.function_name == JOB_SERVICE_FUNCTION_NAME and call.payload.get("op") == "save_extraction_log"
+        ]
+        self.assertEqual(len(log_requests), 1)
+        self.assertEqual(log_requests[0].payload["job_id"], IDEMPOTENCY_KEY_A)
+        logs = log_requests[0].payload["logs"]
+        self.assertGreaterEqual(len(logs), 1)
+        # log 裡要有任務 A 自己的紀錄（worker 呼叫任務服務時留下的），下面「沒有 key B」的檢查才不會因為 log 是空的而空過
+        self.assertNotEqual(entries_mentioning(logs, IDEMPOTENCY_KEY_A), [], "擷取 log 應該有任務 A 自己的紀錄")
+        self.assert_no_entry_mentions(logs, IDEMPOTENCY_KEY_B, "Idempotency-Key B")
+        # 任務服務存進 S3 的就是 worker 送來的那一份 log
+        stored_logs = self.assert_stored_log(
+            backend, extraction_log_key(IDEMPOTENCY_KEY_A), id_field="job_id", owner_id=IDEMPOTENCY_KEY_A
+        )
+        self.assertEqual(stored_logs, logs)
 
 
 class PackagingServiceLogScopeTest(LogScopeTestCase):

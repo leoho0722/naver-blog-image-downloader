@@ -4,22 +4,23 @@
 API Gateway 的 HTTP 請求（事件裡有 requestContext.http）送進服務的入口後，由該服務的路由模組依 routeKey 處理。
 
 任務服務（routes.jobs）的測試直接把事件交給任務服務的入口（Backend.handle_event_at(Entry.JOB_SERVICE, ...)），涵蓋：
-- 任務進度：五種存放狀態的狀態碼與內容，和照片函式 status action 相同，只多一個 Cache-Control: no-store
+- 任務進度：範例表 Job status responses 的五列，狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store，
+  逾期的處理中任務被收斂成失敗並寫回，其餘列沒有任何 S3 寫入
 - 缺少任務識別碼：pathParameters 缺少、是空物件、job_id 是空字串（以及其他不能用的形狀）都回 400，而且完全沒有讀 S3
 - 不讀請求內容：body 不是合法 JSON 也照常回應
 - 未知路由：routeKey 不認得（或不是字串）回 404，沒有讀 S3，並留下一筆 http_route_unknown 紀錄
-- Cache-Control 不外漏：同一個行程裡，任務服務回應過 GET 之後，照片函式的回應仍然沒有 Cache-Control
+- Cache-Control 不外漏：同一個行程裡，任務服務回應過 GET 之後，回應 POST /api/photos（帶 Idempotency-Key 的提交）仍然沒有 Cache-Control
 - 內部請求照舊：沒有 requestContext.http 的事件仍然交給任務服務的內部 API
 
 打包服務（routes.packages）的測試把事件交給打包服務的入口（Backend.handle_event_at(Entry.PACKAGER, ...)），涵蓋：
-- 九種結果：新路由與舊的 package、package_status action 各用一個全新的後端與相同的存放資料，
-  狀態碼與內容相同，建立或重用同一份打包、派送 worker 的次數也相同；只有 GET 路由多帶 Cache-Control: no-store
+- 九種結果：範例表 Package route responses 的九列，狀態碼與內容等於表中列的值；建立或重用打包、派送 worker、
+  呼叫任務服務的次數也都斷言；只有 GET 路由多帶 Cache-Control: no-store
 - 任務服務忙碌：任務服務被節流時回 503，沒有建立打包、沒有派送 worker
 - 被擋下的請求：請求內容不合格、識別碼缺少或不是字串，都回 400，不讀寫 S3、不呼叫任何 Lambda
 - Cache-Control 不外漏：GET 路由的回應帶它，同一個行程之後的 POST 路由回應不帶
 - 其他錯誤：讀打包文件時 S3 拒絕存取，這次呼叫以例外結束，不回 HTTP 回應
 - 未知路由：routeKey 不認得（或不是字串）回 404，沒有讀 S3，並留下一筆 http_route_unknown 紀錄
-- 內部 API：路由送給內部 API 的請求和照片函式送出的完全相同；內部 API 回 bad_request 時拋出 ServiceInvocationError；
+- 內部 API：路由送給內部 API 的請求帶著請求的 job_id 與 indices（或 package_id）；內部 API 回 bad_request 時拋出 ServiceInvocationError；
   worker 事件與內部請求仍照舊處理
 
 S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS。時間一律用固定時鐘。
@@ -28,7 +29,6 @@ S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS。時間一律�
 import contextlib
 import io
 import json
-import re
 import unittest
 import uuid
 from collections.abc import Callable
@@ -41,7 +41,6 @@ from flow_fakes import SYNC_THROTTLED, api_request, event_json_lines, freeze_tim
 from flow_wiring import (
     JOB_SERVICE_FUNCTION_NAME,
     PACKAGER_FUNCTION_ARN,
-    PACKAGER_FUNCTION_NAME,
     Backend,
     Entry,
     install_backend_fakes,
@@ -90,8 +89,10 @@ MISSING_JOB_ID_MESSAGE = "缺少 job_id 參數"
 JOB_ROUTE_KEY = "GET /api/jobs/{job_id}"
 # 沒有路徑參數的測試所用的請求路徑：識別碼缺少，所以路徑裡也沒有識別碼
 JOB_PATH_WITHOUT_ID = "/api/jobs/"
-# 照片函式的請求路徑：打包服務不認得它，會回 404（任務服務從 change 02-accept-regular-jobs-in-job-service 起認得它，見 test_regular_job_submission.py）
+# 提交文章的請求路徑：打包服務不認得它，會回 404（任務服務認得它，見 test_regular_job_submission.py）
 PHOTOS_PATH = "/api/photos"
+# 提交文章時帶的 Idempotency-Key（小寫 UUID，版本 4、變體 8，與 spec 範例相同）：任務服務把它當成新任務的 job_id
+SUBMISSION_KEY = "00000000-0000-4000-8000-000000000041"
 # 打包服務的路由鍵：任務服務不認得它，會回 404
 PACKAGES_ROUTE_KEY = "POST /api/packages"
 # 打包服務的請求路徑
@@ -224,6 +225,8 @@ class StatusCase:
     status_code: int
     # 預期的完整回應內容（解析後的 JSON）
     body: dict
+    # 這一列會不會把逾期的處理中任務收斂成失敗並寫回 S3：會的話只寫任務文件這一份物件，不會的話完全沒有 S3 寫入
+    settles_job: bool = False
 
 
 # 範例表「Job status responses」的五列：處理中、已完成、逾期、不存在、AI 欄位格式錯誤
@@ -251,6 +254,7 @@ STATUS_CASES = (
         now=PAST_DEADLINE,
         status_code=500,
         body={"job_id": JOB_ID, "status": "failed", "result": timeout_result(PAST_DEADLINE_ELAPSED)},
+        settles_job=True,
     ),
     StatusCase(
         name="missing_job",
@@ -315,7 +319,7 @@ class JobStatusRouteTests(unittest.TestCase):
     def backend_with_job(self, case: StatusCase) -> Backend:
         """建立一個全新的後端，並依範例表的這一列放好任務、固定現在時間
 
-        每次都換一個全新的後端：逾期的任務在兩條路徑上都會被收斂成失敗並寫回，共用同一份存放資料就不公平。
+        每次都換一個全新的後端：逾期的任務會被收斂成失敗並寫回，各列共用同一份存放資料，前一列的寫入會影響後一列。
 
         Args:
             case: 範例表的一列
@@ -340,40 +344,36 @@ class JobStatusRouteTests(unittest.TestCase):
         self.assertEqual(backend.lambda_client.invocations, [])
         self.assertEqual(backend.lambda_client.sync_invocations, [])
 
-    # spectra-scenario: backend-job-service / Answer the job status route like the status action
-    # spectra-scenario: backend-job-service / Answer the job status route like the status action / Job status responses
-    def test_job_status_route_answers_like_the_status_action(self):
-        """五種存放狀態各用兩個全新的後端：新路由的狀態碼與內容等於表中列的值，也等於舊 status action 的結果
+    # spectra-scenario: backend-job-service / Answer the job status route for each stored job
+    # spectra-scenario: backend-job-service / Answer the job status route for each stored job / Job status responses
+    def test_job_status_route_answers_each_stored_job(self):
+        """範例表五列各用一個全新的後端：回應的狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store
 
-        新路由的每個回應都帶 Cache-Control: no-store，其餘標頭與舊 status action 相同；
-        逾期的任務在兩條路徑上都被收斂成失敗並寫回，寫回的內容也相同。
+        其餘標頭只有一般的 CORS 標頭。逾期的處理中任務被收斂成失敗並寫回（只寫任務文件這一份物件），
+        其他列的 S3 沒有任何寫入，保存的任務原樣不變；任務服務沒有呼叫任何 Lambda。
         """
         for case in STATUS_CASES:
             with self.subTest(case_name=case.name):
-                job_backend = self.backend_with_job(case)
-                response = job_backend.handle_event_at(Entry.JOB_SERVICE, existing_job_event(case.job_id))
+                backend = self.backend_with_job(case)
+
+                response = backend.handle_event_at(Entry.JOB_SERVICE, existing_job_event(case.job_id))
+
                 self.assertEqual(unknown_route_entries(), [], "認得的路由不該留下 http_route_unknown 紀錄")
-
-                photo_backend = self.backend_with_job(case)
-                old_response = photo_backend.request({"action": "status", "job_id": case.job_id})
-
                 self.assertEqual(response["statusCode"], case.status_code)
                 self.assertEqual(response_body(response), case.body)
-                self.assertEqual(response["statusCode"], old_response["statusCode"])
-                self.assertEqual(response_body(response), response_body(old_response))
+                self.assertEqual(response["headers"], {**CORS_HEADERS, CACHE_CONTROL: NO_STORE})
 
-                self.assertEqual(response["headers"][CACHE_CONTROL], NO_STORE)
-                self.assertNotIn(CACHE_CONTROL, old_response["headers"])
-                self.assertEqual(response["headers"], {**old_response["headers"], CACHE_CONTROL: NO_STORE})
-
-                self.assertEqual(job_backend.s3.keys(), photo_backend.s3.keys())
-                for key in job_backend.s3.keys():
-                    self.assertEqual(job_backend.s3.read_json(key), photo_backend.s3.read_json(key))
-                self.assertEqual(job_backend.lambda_client.invocations, [])
-                self.assertEqual(job_backend.lambda_client.sync_invocations, [])
+                if case.settles_job:
+                    self.assertEqual(backend.s3.written_keys(), [job_key(case.job_id)])
+                else:
+                    self.assertEqual(backend.s3.written_keys(), [], "不需要收斂的任務不該被寫入")
+                    if case.stored_job is not None:
+                        self.assertEqual(backend.s3.read_json(job_key(case.job_id)), case.stored_job)
+                self.assertEqual(backend.lambda_client.invocations, [])
+                self.assertEqual(backend.lambda_client.sync_invocations, [])
 
     def test_expired_job_is_settled_as_failed_with_the_timeout_message(self):
-        """期限已過的處理中任務：新路由回 500 並帶逾時錯誤訊息，保存的任務也被改成失敗（只寫一次）"""
+        """期限已過的處理中任務：任務進度路由回 500 並帶逾時錯誤訊息，保存的任務也被改成失敗（只寫一次）"""
         case = next(item for item in STATUS_CASES if item.name == "processing_regular_job_past_deadline")
         backend = self.backend_with_job(case)
 
@@ -510,20 +510,27 @@ class CacheHeaderScopeTests(unittest.TestCase):
         self.backend = install_backend_fakes(self)
 
     # spectra-scenario: backend-job-service / Keep the cache header out of other responses
-    def test_cache_header_stays_out_of_photo_function_responses(self):
-        """同一個行程先讓任務服務回應 GET，再讓照片函式回應 POST /api/photos：後者的標頭沒有 Cache-Control
+    def test_cache_header_stays_out_of_submission_responses(self):
+        """同一個行程先讓任務服務回應 GET，再讓任務服務回應 POST /api/photos（帶 Idempotency-Key 的提交）：
+        後者的標頭沒有 Cache-Control
 
-        照片函式的回應標頭就是一般的 CORS 標頭，共用的 CORS_HEADERS 也沒有被加上 Cache-Control。
+        提交的回應標頭就是一般的 CORS 標頭，共用的 CORS_HEADERS 也沒有被加上 Cache-Control。
         """
         self.backend.s3.seed_json(job_key(JOB_ID), build_regular_job(status="completed", result=completed_result()))
+        submission_event = api_request(
+            {"blog_url": BLOG_URL},
+            path=PHOTOS_PATH,
+            method="POST",
+            headers={"Idempotency-Key": SUBMISSION_KEY},
+        )
 
         job_response = self.backend.handle_event_at(Entry.JOB_SERVICE, existing_job_event(JOB_ID))
-        photo_response = self.backend.request({"action": "status", "job_id": JOB_ID})
+        submission_response = self.backend.handle_event_at(Entry.JOB_SERVICE, submission_event)
 
         self.assertEqual(job_response["headers"][CACHE_CONTROL], NO_STORE)
-        self.assertEqual(photo_response["statusCode"], 200)
-        self.assertNotIn(CACHE_CONTROL, photo_response["headers"])
-        self.assertEqual(photo_response["headers"], dict(CORS_HEADERS))
+        self.assertEqual(submission_response["statusCode"], 202)
+        self.assertNotIn(CACHE_CONTROL, submission_response["headers"])
+        self.assertEqual(submission_response["headers"], dict(CORS_HEADERS))
         self.assertNotIn(CACHE_CONTROL, CORS_HEADERS)
 
 
@@ -743,27 +750,17 @@ def call_packaging_service(backend: Backend, event: Any) -> tuple[Any, str]:
 def sync_calls_to(backend: Backend, function_name: str) -> list:
     """列出 Lambda 替身收到的同步呼叫裡，呼叫指定函式的那幾次，依發生順序排列
 
-    舊的 action 會先由照片函式呼叫打包服務，打包服務再呼叫任務服務；新路由直接在打包服務裡處理，
-    所以看某一段的呼叫次數時，一定要先依函式名稱篩選。
+    打包服務直接在自己的行程裡處理路由，不經 Lambda 同步呼叫自己；它唯一會做的同步呼叫是向任務服務確認任務能不能打包，
+    所以看某一段的呼叫次數時，先依函式名稱篩選。
     """
     return [call for call in backend.lambda_client.sync_invocations if call.function_name == function_name]
 
 
-def parsed_body(response: dict) -> dict:
-    """解析回應本文，並去掉預先簽名下載網址裡的呼叫序號
-
-    S3 替身產生的下載網址尾端帶 &call=<序號>，序號是這次呼叫在整份事件紀錄中的位置；
-    舊的 action 比新路由多一次「照片函式呼叫打包服務」的事件，序號自然不同，這是替身的流水號，不是回應內容的差異，
-    所以比對前先去掉。網址的其餘部分（主機、打包 ID、有效秒數）都照常比對。
-    """
-    body = response_body(response)
-    if isinstance(body.get("download_url"), str):
-        body = {**body, "download_url": re.sub(r"&call=\d+\Z", "", body["download_url"])}
-    return body
-
-
 def mask_package_id(text: str, package_id: str | None) -> str:
     """把文字裡新建立的打包 ID 換成固定標記，讓兩個各自產生隨機 ID 的後端可以互相比對
+
+    使用者：test_body_fields_other_than_job_id_and_indices_are_ignored（同一個打包請求多帶欄位與不帶欄位，各用一個全新的後端，
+    比對兩邊的回應、S3 內容與派送的 worker），不是已移除的新舊路徑比對留下的。
 
     Args:
         text: 要處理的文字，例如 S3 的 key、保存的內容或派送的事件
@@ -778,20 +775,23 @@ def masked_body(body: dict, package_id: str | None) -> dict:
 
 
 def storage_snapshot(backend: Backend, package_id: str | None) -> dict[str, str]:
-    """拍下 S3 目前保存的全部物件：key 對應內容，新建立的打包 ID 以標記取代"""
+    """拍下 S3 目前保存的全部物件：key 對應內容，新建立的打包 ID 以標記取代
+
+    使用者：test_body_fields_other_than_job_id_and_indices_are_ignored（同一個打包請求多帶欄位與不帶欄位，各用一個全新的後端，
+    比對兩邊的回應、S3 內容與派送的 worker），不是已移除的新舊路徑比對留下的。
+    """
     return {
         mask_package_id(key, package_id): mask_package_id(backend.s3.read_bytes(key).decode("utf-8"), package_id)
         for key in backend.s3.keys()
     }
 
 
-def written_key_list(backend: Backend, package_id: str | None) -> list[str]:
-    """依發生順序列出所有寫入的 key，新建立的打包 ID 以標記取代"""
-    return [mask_package_id(key, package_id) for key in backend.s3.written_keys()]
-
-
 def dispatched_workers(backend: Backend, package_id: str | None) -> list[tuple[str, str]]:
-    """列出所有派送的 worker（非同步呼叫）：被呼叫的函式與事件內容，新建立的打包 ID 以標記取代"""
+    """列出所有派送的 worker（非同步呼叫）：被呼叫的函式與事件內容，新建立的打包 ID 以標記取代
+
+    使用者：test_body_fields_other_than_job_id_and_indices_are_ignored（同一個打包請求多帶欄位與不帶欄位，各用一個全新的後端，
+    比對兩邊的回應、S3 內容與派送的 worker），不是已移除的新舊路徑比對留下的。
+    """
     return [
         (invocation.function_name, mask_package_id(json.dumps(invocation.payload, sort_keys=True), package_id))
         for invocation in backend.lambda_client.invocations
@@ -800,43 +800,42 @@ def dispatched_workers(backend: Backend, package_id: str | None) -> list[tuple[s
 
 @dataclass(frozen=True)
 class PackageRouteCase:
-    """範例表「Package route responses」的一列：事先保存的資料、新路由的請求、等價的舊 action，以及預期的結果"""
+    """範例表「Package route responses」的一列：事先保存的資料、送給打包服務的請求，以及預期的結果"""
 
     # 子測試名稱
     name: str
-    # 準備函式：把這一列描述的任務與打包放進 S3；新舊兩條路徑各用一個全新的後端，都照這個函式準備
+    # 準備函式：把這一列描述的任務與打包放進 S3；每一列都用一個全新的後端，照這個函式準備
     arrange: Callable[[Backend], None]
     # 送給打包服務的 API Gateway 事件
     event: dict
-    # 等價的舊 action：送給照片函式 POST /api/photos 的請求內容
-    action_request: dict
     # 預期的 HTTP 狀態碼
     status_code: int
     # 預期的回應內容（解析後的 JSON）：新建立的打包 ID 與新簽發的下載網址每次都不同，以標記取代
     body: dict
-    # 這一列會不會建立新打包：會的話兩條路徑各派送一個 worker，各自產生隨機的打包 ID；不會的話都不派送
+    # 這一列打包服務向任務服務確認任務能不能打包的同步呼叫次數：照片選擇格式錯誤的請求與 GET 路由都不呼叫，其餘的剛好呼叫一次
+    job_service_calls: int
+    # 這一列會不會建立新打包：會的話寫入打包文件與快取索引、派送一個 worker；不會的話沒有任何 S3 寫入，也不派送
     creates_package: bool = False
     # 這一列是不是查詢路由（GET）：只有查詢路由的回應帶 Cache-Control: no-store
     is_status_route: bool = False
 
 
 # 範例表「Package route responses」的九列，順序與 spec 相同：
-# 前五列是 POST /api/packages（對應 package action），後四列是 GET /api/packages/{package_id}（對應 package_status）
+# 前五列是 POST /api/packages，後四列是 GET /api/packages/{package_id}
 PACKAGE_ROUTE_CASES = (
     PackageRouteCase(
         name="new_package_for_completed_job",
         arrange=seed_completed_job,
         event=create_event({"job_id": JOB_ID, "indices": [0]}),
-        action_request={"action": "package", "job_id": JOB_ID, "indices": [0]},
         status_code=202,
         body={"package_id": PACKAGE_ID_MARK, "status": "processing"},
+        job_service_calls=1,
         creates_package=True,
     ),
     PackageRouteCase(
         name="reusable_completed_package",
         arrange=seed_reusable_completed_package,
         event=create_event({"job_id": JOB_ID, "indices": [0]}),
-        action_request={"action": "package", "job_id": JOB_ID, "indices": [0]},
         status_code=200,
         body={
             "package_id": STORED_PACKAGE_ID,
@@ -845,45 +844,45 @@ PACKAGE_ROUTE_CASES = (
             "file_count": COMPLETED_FILE_COUNT,
             "file_size": COMPLETED_FILE_SIZE,
         },
+        job_service_calls=1,
     ),
     PackageRouteCase(
         name="invalid_indices",
         arrange=seed_completed_job,
         event=create_event({"job_id": JOB_ID, "indices": "0"}),
-        action_request={"action": "package", "job_id": JOB_ID, "indices": "0"},
         status_code=400,
         body={"error": INVALID_INDICES_MESSAGE},
+        job_service_calls=0,
     ),
     PackageRouteCase(
         name="job_not_found",
         arrange=seed_nothing,
         event=create_event({"job_id": NO_SUCH_JOB_ID}),
-        action_request={"action": "package", "job_id": NO_SUCH_JOB_ID},
         status_code=404,
         body={"error": NOT_FOUND_MESSAGE},
+        job_service_calls=1,
     ),
     PackageRouteCase(
         name="processing_ai_job",
         arrange=seed_processing_ai_job,
         event=create_event({"job_id": JOB_ID}),
-        action_request={"action": "package", "job_id": JOB_ID},
         status_code=409,
         body={"error": AI_PROCESSING_MESSAGE},
+        job_service_calls=1,
     ),
     PackageRouteCase(
         name="processing_package",
         arrange=seed_processing_package,
         event=status_event(STORED_PACKAGE_ID),
-        action_request={"action": "package_status", "package_id": STORED_PACKAGE_ID},
         status_code=200,
         body={"package_id": STORED_PACKAGE_ID, "status": "processing"},
+        job_service_calls=0,
         is_status_route=True,
     ),
     PackageRouteCase(
         name="completed_package",
         arrange=seed_completed_package,
         event=status_event(STORED_PACKAGE_ID),
-        action_request={"action": "package_status", "package_id": STORED_PACKAGE_ID},
         status_code=200,
         body={
             "package_id": STORED_PACKAGE_ID,
@@ -892,31 +891,32 @@ PACKAGE_ROUTE_CASES = (
             "file_count": COMPLETED_FILE_COUNT,
             "file_size": COMPLETED_FILE_SIZE,
         },
+        job_service_calls=0,
         is_status_route=True,
     ),
     PackageRouteCase(
         name="failed_package",
         arrange=seed_failed_package,
         event=status_event(STORED_PACKAGE_ID),
-        action_request={"action": "package_status", "package_id": STORED_PACKAGE_ID},
         status_code=500,
         body={"package_id": STORED_PACKAGE_ID, "status": "failed", "error": PACKAGE_FAILURE_MESSAGE},
+        job_service_calls=0,
         is_status_route=True,
     ),
     PackageRouteCase(
         name="package_not_found",
         arrange=seed_nothing,
         event=status_event(UNKNOWN_PACKAGE_ID),
-        action_request={"action": "package_status", "package_id": UNKNOWN_PACKAGE_ID},
         status_code=404,
         body={"error": PACKAGE_NOT_FOUND_MESSAGE},
+        job_service_calls=0,
         is_status_route=True,
     ),
 )
 
 
 class PackageRouteResponseTests(unittest.TestCase):
-    """POST /api/packages 與 GET /api/packages/{package_id}：結果與舊的 package、package_status action 相同"""
+    """POST /api/packages 與 GET /api/packages/{package_id}：回應、S3 寫入、派送的 worker 與呼叫任務服務的次數"""
 
     def setUp(self):
         """固定時間在任務建立的時間：AI 任務的期限在它之後，所以還沒逾期"""
@@ -925,7 +925,7 @@ class PackageRouteResponseTests(unittest.TestCase):
     def backend_for(self, case: PackageRouteCase) -> Backend:
         """建立一個全新的後端，並依範例表的這一列放好任務與打包
 
-        每次都換一個全新的後端：建立打包會寫入打包文件與快取索引，兩條路徑共用同一份存放資料就不公平。
+        每次都換一個全新的後端：建立打包會寫入打包文件與快取索引，各列共用同一份存放資料，前一列的寫入會影響後一列。
 
         Args:
             case: 範例表的一列
@@ -948,70 +948,78 @@ class PackageRouteResponseTests(unittest.TestCase):
         self.assertIn(package_zip_key(body["package_id"]), body["download_url"])
         return {**body, "download_url": DOWNLOAD_URL_MARK}
 
-    # spectra-scenario: backend-image-packaging / Answer the package routes like the package actions
-    # spectra-scenario: backend-image-packaging / Answer the package routes like the package actions / Package route responses
-    def test_package_routes_answer_like_the_package_actions(self):
-        """九列各用兩個全新的後端：新路由的狀態碼與內容等於表中列的值，也等於舊 action 的結果，兩邊的效果也相同
+    # spectra-scenario: backend-image-packaging / Answer the package routes
+    # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
+    def test_package_routes_answer_each_stored_state(self):
+        """九列各用一個全新的後端：回應的狀態碼與內容等於表中列的值，建立或重用打包、派送 worker 與呼叫任務服務的次數也符合
 
-        效果相同是指：寫入 S3 的物件與順序、派送的 worker 次數與內容、呼叫任務服務的次數都一樣
-        （打包 ID 是隨機產生的，所以先換成標記再比對）。新路由在打包服務的行程裡直接處理，
-        不會再經 Lambda 同步呼叫打包服務自己；舊 action 則剛好呼叫一次。
-        只有查詢路由（GET）的回應多帶 Cache-Control: no-store，其餘標頭與舊 action 相同。
+        - 建立打包（第 1 列）：新打包 ID 是 UUID，寫入打包文件與快取索引（依這個順序，快取鍵是 job_id 加 indices 算出來的），
+          派送一個 worker：打包服務以自己的 ARN 做 Event 呼叫，事件帶新打包 ID、job_id 與 indices
+        - 重用打包（第 2 列）：回傳已保存的打包 ID 與新簽發的下載網址，沒有任何 S3 寫入，也沒有派送 worker
+        - 其餘各列：沒有任何 S3 寫入，也沒有派送 worker
+        - 打包服務只向任務服務同步呼叫 job_service_calls 次（照片選擇格式錯誤的請求與 GET 路由不呼叫），
+          不會再經 Lambda 同步呼叫打包服務自己，也沒有呼叫任何其他函式
+        - 只有查詢路由（GET）的回應帶 Cache-Control: no-store，其餘回應的標頭就是一般的 CORS 標頭
         """
         for case in PACKAGE_ROUTE_CASES:
             with self.subTest(case_name=case.name):
-                route_backend = self.backend_for(case)
-                response, _ = call_packaging_service(route_backend, case.event)
+                backend = self.backend_for(case)
+
+                response, _ = call_packaging_service(backend, case.event)
+
                 self.assertEqual(unknown_route_entries(), [], "認得的路由不該留下 http_route_unknown 紀錄")
-
-                action_backend = self.backend_for(case)
-                old_response = action_backend.request(case.action_request)
-
                 self.assertEqual(response["statusCode"], case.status_code)
-                self.assertEqual(old_response["statusCode"], case.status_code)
+                body = response_body(response)
+                package_id = body["package_id"] if case.creates_package else None
+                if package_id is not None:
+                    self.assertEqual(str(uuid.UUID(package_id)), package_id, "新建立的打包 ID 應該是 UUID")
+                self.assertEqual(self.with_fresh_download_url_marked(masked_body(body, package_id)), case.body)
 
-                route_body = parsed_body(response)
-                action_body = parsed_body(old_response)
-                route_package_id = route_body["package_id"] if case.creates_package else None
-                action_package_id = action_body["package_id"] if case.creates_package else None
-                if case.creates_package:
-                    for package_id in (route_package_id, action_package_id):
-                        self.assertEqual(str(uuid.UUID(package_id)), package_id, "新建立的打包 ID 應該是 UUID")
-                route_body = masked_body(route_body, route_package_id)
-                action_body = masked_body(action_body, action_package_id)
-                self.assertEqual(route_body, action_body)
-                self.assertEqual(self.with_fresh_download_url_marked(route_body), case.body)
-
+                expected_headers = dict(CORS_HEADERS)
                 if case.is_status_route:
-                    self.assertEqual(response["headers"], {**old_response["headers"], CACHE_CONTROL: NO_STORE})
+                    expected_headers[CACHE_CONTROL] = NO_STORE
+                self.assertEqual(response["headers"], expected_headers)
+
+                called_functions = [call.function_name for call in backend.lambda_client.sync_invocations]
+                self.assertEqual(called_functions, [JOB_SERVICE_FUNCTION_NAME] * case.job_service_calls)
+                if case.creates_package:
+                    self.assert_package_created_and_dispatched(backend, package_id)
                 else:
-                    self.assertNotIn(CACHE_CONTROL, response["headers"])
-                    self.assertEqual(response["headers"], old_response["headers"])
-                self.assertEqual(old_response["headers"], dict(CORS_HEADERS))
+                    self.assertEqual(backend.s3.written_keys(), [], "沒有建立打包的請求不該寫入任何 S3 物件")
+                    self.assertEqual(backend.lambda_client.invocations, [], "沒有建立打包的請求不該派送 worker")
 
-                expected_workers = 1 if case.creates_package else 0
-                self.assertEqual(len(route_backend.lambda_client.invocations), expected_workers)
-                self.assertEqual(len(action_backend.lambda_client.invocations), expected_workers)
-                self.assertEqual(
-                    dispatched_workers(route_backend, route_package_id),
-                    dispatched_workers(action_backend, action_package_id),
-                )
-                self.assertEqual(
-                    written_key_list(route_backend, route_package_id),
-                    written_key_list(action_backend, action_package_id),
-                )
-                self.assertEqual(
-                    storage_snapshot(route_backend, route_package_id),
-                    storage_snapshot(action_backend, action_package_id),
-                )
-                self.assertEqual(
-                    len(sync_calls_to(route_backend, JOB_SERVICE_FUNCTION_NAME)),
-                    len(sync_calls_to(action_backend, JOB_SERVICE_FUNCTION_NAME)),
-                )
-                self.assertEqual(sync_calls_to(route_backend, PACKAGER_FUNCTION_NAME), [])
-                self.assertEqual(len(sync_calls_to(action_backend, PACKAGER_FUNCTION_NAME)), 1)
+    def assert_package_created_and_dispatched(self, backend: Backend, package_id: str):
+        """檢查建立打包的結果：寫入打包文件與快取索引、派送剛好一個打包 worker
 
-    # spectra-scenario: backend-image-packaging / Answer the package routes like the package actions
+        Args:
+            backend: 接上替身的後端
+            package_id: 回應裡新建立的打包 ID
+        """
+        cache_key = package_cache_key(JOB_ID, [0])
+        self.assertEqual(backend.s3.written_keys(), [package_state_key(package_id), cache_index_key(cache_key)])
+        stored_package = backend.s3.read_json(package_state_key(package_id))
+        self.assertEqual(stored_package["status"], "processing")
+        self.assertEqual(stored_package["job_id"], JOB_ID)
+        self.assertEqual(stored_package["indices"], [0])
+        self.assertEqual(stored_package["cache_key"], cache_key)
+        self.assertEqual(backend.s3.read_json(cache_index_key(cache_key)), {"package_id": package_id})
+
+        self.assertEqual(len(backend.lambda_client.invocations), 1)
+        invocation = backend.lambda_client.invocations[0]
+        self.assertEqual(invocation.function_name, PACKAGER_FUNCTION_ARN)
+        self.assertEqual(invocation.invocation_type, "Event")
+        self.assertEqual(
+            invocation.payload,
+            {
+                "_async_worker": True,
+                "_worker_type": "package",
+                "package_id": package_id,
+                "job_id": JOB_ID,
+                "indices": [0],
+            },
+        )
+
+    # spectra-scenario: backend-image-packaging / Answer the package routes
     def test_new_package_is_dispatched_by_the_packaging_service_and_finishes(self):
         """新建立的打包，worker 由打包服務以自己的 ARN 派送；執行 worker 之後，GET 路由回已完成與新簽發的下載網址"""
         backend = install_backend_fakes(self)
@@ -1051,7 +1059,7 @@ class PackageRouteResponseTests(unittest.TestCase):
         self.assertIn(package_zip_key(package_id), queried_body["download_url"])
         self.assertEqual(queried["headers"][CACHE_CONTROL], NO_STORE)
 
-    # spectra-scenario: backend-image-packaging / Answer the package routes like the package actions
+    # spectra-scenario: backend-image-packaging / Answer the package routes
     def test_body_fields_other_than_job_id_and_indices_are_ignored(self):
         """請求內容多帶 action、package_id、blog_url 等欄位：結果與只帶 job_id 和 indices 時完全相同"""
         extra_fields = {
@@ -1080,7 +1088,7 @@ class PackageRouteResponseTests(unittest.TestCase):
             outcomes.append(outcome)
         self.assertEqual(outcomes[0], outcomes[1])
 
-    # spectra-scenario: backend-image-packaging / Answer the package routes like the package actions
+    # spectra-scenario: backend-image-packaging / Answer the package routes
     def test_status_route_does_not_read_the_request_body(self):
         """GET 路由的事件帶著不合法的 JSON 文字（{not json）當 body：仍照打包的狀態回 200，不回請求內容格式錯誤"""
         backend = install_backend_fakes(self)
@@ -1096,7 +1104,7 @@ class PackageRouteResponseTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Report a busy job service through the package route
     def test_busy_job_service_answers_503_without_creating_a_package(self):
-        """任務服務沒有並行名額：新路由回 503 與忙碌訊息，和舊 action 相同；沒有建立打包、沒有派送 worker
+        """任務服務沒有並行名額：POST 路由回 503 與忙碌訊息；沒有建立打包、沒有派送 worker
 
         任務服務只被嘗試呼叫一次、被節流所以沒有執行，S3 完全沒有被呼叫（沒讀任務、也沒讀快取索引），
         packages/ 底下沒有任何物件。POST 路由的回應不帶 Cache-Control。
@@ -1116,13 +1124,6 @@ class PackageRouteResponseTests(unittest.TestCase):
         self.assertEqual(backend.lambda_client.invocations, [])
         self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.s3.keys("packages/"), [])
-
-        action_backend = install_backend_fakes(self)
-        seed_completed_job(action_backend)
-        action_backend.lambda_client.throttle_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
-        old_response = action_backend.request({"action": "package", "job_id": JOB_ID, "indices": [0]})
-        self.assertEqual(old_response["statusCode"], 503)
-        self.assertEqual(response_body(old_response), response_body(response))
 
 
 def seed_stored_state(backend: Backend):
@@ -1499,15 +1500,17 @@ FIXED_REQUEST_RESULT = {"ok": True, "cached": False, "package": FIXED_PACKAGE}
 # get_package 的固定成功結果：處理中
 FIXED_GET_RESULT = {"ok": True, "package": FIXED_PACKAGE}
 
-# 建立打包的請求內容裡，indices 的各種寫法（其他欄位一律是 job_id）：不合法的值也原樣轉交，由打包規則判斷
+# 建立打包的請求內容裡，indices 的各種寫法（其他欄位一律是 job_id），以及送給內部 API 的 indices 應有的值：
+# 不合法的值也原樣轉交，由打包規則判斷；沒帶或是 null 時送 None，代表打包全部照片。
+# 每一列是子測試名稱、請求內容裡 job_id 以外的欄位，以及內部請求的 indices
 FORWARDED_INDICES_FIELDS = (
-    ("missing", {}),
-    ("null", {"indices": None}),
-    ("list", {"indices": [0, 2]}),
-    ("empty_list", {"indices": []}),
-    ("comma_separated_string", {"indices": "0,2"}),
-    ("boolean_element", {"indices": [True]}),
-    ("object", {"indices": {"0": 1}}),
+    ("missing", {}, None),
+    ("null", {"indices": None}, None),
+    ("list", {"indices": [0, 2]}, [0, 2]),
+    ("empty_list", {"indices": []}, []),
+    ("comma_separated_string", {"indices": "0,2"}, "0,2"),
+    ("boolean_element", {"indices": [True]}, [True]),
+    ("object", {"indices": {"0": 1}}, {"0": 1}),
 )
 
 
@@ -1519,36 +1522,31 @@ class PackageInternalApiTests(unittest.TestCase):
         freeze_time(self, CREATED_AT)
         self.backend = install_backend_fakes(self)
 
-    def test_create_route_sends_the_same_internal_request_as_the_photo_function(self):
-        """建立打包時，路由送給內部 API 的請求，和照片函式經 packager.client 送給打包服務的完全相同
+    def test_create_route_sends_the_job_id_and_indices_to_the_internal_api(self):
+        """建立打包時，路由送給內部 API 的請求只有 op、job_id 與 indices，context 原樣交給內部 API
 
-        indices 原樣轉交（沒帶或是 null 時是 None，不合法的內容也不改寫），context 原樣交給內部 API。
+        indices 原樣轉交（沒帶或是 null 時是 None，不合法的內容也不改寫）；請求內容裡其他欄位不會被帶進內部請求。
         """
         context = packager_context()
-        for name, fields in FORWARDED_INDICES_FIELDS:
+        for name, fields, expected_indices in FORWARDED_INDICES_FIELDS:
             with self.subTest(case_name=name):
-                action_backend = install_backend_fakes(self)
-                action_backend.lambda_client.register(PACKAGER_FUNCTION_NAME, lambda event: FIXED_REQUEST_RESULT)
-                action_backend.request({"action": "package", "job_id": JOB_ID, **fields})
-                sent_by_photo_function = sync_calls_to(action_backend, PACKAGER_FUNCTION_NAME)[0].payload
+                event = create_event({"job_id": JOB_ID, "blog_url": BLOG_URL, **fields})
 
                 with mock.patch.object(packager_api, "handle_request", return_value=FIXED_REQUEST_RESULT) as handler:
-                    response = package_routes.handle_http_event(create_event({"job_id": JOB_ID, **fields}), context)
+                    response = package_routes.handle_http_event(event, context)
 
                 self.assertEqual(response["statusCode"], 202)
                 handler.assert_called_once()
                 internal_request, passed_context = handler.call_args.args
-                self.assertEqual(json.loads(json.dumps(internal_request)), sent_by_photo_function)
-                self.assertEqual(internal_request["op"], PackagerOperation.REQUEST_PACKAGE)
+                self.assertEqual(
+                    internal_request,
+                    {"op": PackagerOperation.REQUEST_PACKAGE, "job_id": JOB_ID, "indices": expected_indices},
+                )
                 self.assertIs(passed_context, context)
 
-    def test_status_route_sends_the_same_internal_request_as_the_photo_function(self):
-        """查詢打包時，路由送給內部 API 的請求，和照片函式經 packager.client 送給打包服務的完全相同"""
+    def test_status_route_sends_the_package_id_to_the_internal_api(self):
+        """查詢打包時，路由送給內部 API 的請求只有 op 與 package_id，context 原樣交給內部 API"""
         context = packager_context()
-        action_backend = install_backend_fakes(self)
-        action_backend.lambda_client.register(PACKAGER_FUNCTION_NAME, lambda event: FIXED_GET_RESULT)
-        action_backend.request({"action": "package_status", "package_id": STORED_PACKAGE_ID})
-        sent_by_photo_function = sync_calls_to(action_backend, PACKAGER_FUNCTION_NAME)[0].payload
 
         with mock.patch.object(packager_api, "handle_request", return_value=FIXED_GET_RESULT) as handler:
             response = package_routes.handle_http_event(status_event(STORED_PACKAGE_ID), context)
@@ -1556,14 +1554,13 @@ class PackageInternalApiTests(unittest.TestCase):
         self.assertEqual(response["statusCode"], 200)
         handler.assert_called_once()
         internal_request, passed_context = handler.call_args.args
-        self.assertEqual(json.loads(json.dumps(internal_request)), sent_by_photo_function)
-        self.assertEqual(internal_request["op"], PackagerOperation.GET_PACKAGE)
+        self.assertEqual(internal_request, {"op": PackagerOperation.GET_PACKAGE, "package_id": STORED_PACKAGE_ID})
         self.assertIs(passed_context, context)
 
     def test_unusable_internal_result_ends_the_invocation_with_an_error(self):
         """內部 API 回 bad_request、不認得的錯誤代號，或形狀不對的結果：兩條路由都拋出 ServiceInvocationError
 
-        與照片函式相同，這次呼叫以函式錯誤結束，不把內部訊息回給使用者。
+        這次呼叫以函式錯誤結束，不把內部訊息回給使用者。
         """
         events = (("create", create_event({"job_id": JOB_ID})), ("status", status_event(STORED_PACKAGE_ID)))
         for result_name, result in UNUSABLE_INTERNAL_RESULTS:

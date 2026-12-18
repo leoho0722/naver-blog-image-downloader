@@ -5,17 +5,17 @@
 這些例外定義在 jobs/errors.py，這裡從那裡匯入，所以 jobs.service.JobNotFoundError 這類寫法照常可用。
 任務文件怎麼存、存在哪裡，都交給 jobs.repository。
 
-建立任務有兩個函式，規則不同，並存只是過渡：
-- 舊的 create 給照片函式的提交用，直接覆蓋任務文件，不做條件寫入；照片函式的提交改由任務服務接收後（change 04）移除
-- 新的 create_submission 給任務服務的寫入操作用：任務 ID 由呼叫端指定，只在任務不存在時才寫入，重送時依規則回傳下一步
+這個模組只在任務服務函式執行：照片函式與打包服務函式都不載入它，要讀寫任務一律經 jobs.client 呼叫任務服務。
 
-寫回結果與擷取 log 只剩新的一組，給任務服務的寫入操作用：
+建立任務只有 create_submission 一個函式，給任務服務的寫入操作用：
+任務 ID 由呼叫端指定，只在任務不存在時才寫入，重送時依規則回傳下一步。
+
+寫回結果與擷取 log 也只有一組，給任務服務的寫入操作用：
 - complete_claimed、fail_claimed 一律先讀任務（含 ETag）、判斷，再以 ETag 條件寫入；被別人搶先就重讀重判，最多 3 次
 - save_extraction_log_claimed 先確認認領代號，再寫入擷取 log，不寫任務文件
 """
 
 import time
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -34,11 +34,12 @@ from jobs.errors import (
     MalformedJobError,
 )
 
-# 一般任務從建立到期限的秒數：任務建立後超過這麼久還在處理中，就視為逾期
+# 舊一般任務的推算期限秒數：沒有整數 expires_at 的舊一般任務，期限是 created_at 加上這個值（見 regular_job_deadline）。
+# 新建立的任務一律寫入 expires_at，不會用到它；它只給舊任務推算期限，和提交的 SUBMISSION_LIFETIME_SECONDS 是兩回事
 REGULAR_JOB_LIFETIME_SECONDS = 300
 
 # 提交的新任務（create_submission）從建立到期限的秒數：建立後超過這麼久還在處理中，就視為逾期。
-# 這是提交專用的期限，和一般任務的 REGULAR_JOB_LIFETIME_SECONDS 是兩回事，兩個值不要混用
+# 不論 parser 是 "ai" 或 "regular" 都用這個值，不要和只給舊任務推算期限用的 REGULAR_JOB_LIFETIME_SECONDS 混用
 SUBMISSION_LIFETIME_SECONDS = 480
 
 # 逾期任務（AI 任務與一般任務）收斂時，條件寫入最多嘗試的次數（每次被別人搶先就重讀再試）
@@ -58,7 +59,7 @@ _REGULAR_EXPIRY_ERROR = "照片擷取逾時，請重新提交文章。"
 _DISPATCH_REJECTED_ERROR = "服務暫時無法開始處理這篇文章，請稍後再重新提交。"
 
 # 保存的任務文件沒有 parser 欄位時，比對時當成的解析器種類：
-# 舊的一般任務（由照片函式的 create 建立）沒有 parser 欄位，它們就是一般任務
+# 舊的一般任務（任務服務接手提交之前，由照片函式建立的）沒有 parser 欄位，它們就是一般任務
 _REGULAR_PARSER = "regular"
 
 
@@ -263,29 +264,6 @@ def _converge_or_raise_malformed(job_id: str, job: dict, etag: str | None) -> di
         return _converge_expired_job(job_id, job, etag)
     except ValueError as error:
         raise MalformedJobError(str(error)) from error
-
-
-def create(blog_url: str) -> str:
-    """建立新任務，把初始狀態（處理中）與期限（建立後 REGULAR_JOB_LIFETIME_SECONDS 秒）寫入 S3
-
-    Args:
-        blog_url (str): Naver Blog 文章 URL
-
-    Returns:
-        str: 新建立的任務 ID（UUID）
-    """
-    job_id = str(uuid.uuid4())
-    created_at = int(time.time())
-    job_data = {
-        "job_id": job_id,
-        "status": JobStatus.PROCESSING,
-        "blog_url": blog_url,
-        "result": None,
-        "created_at": created_at,
-        "expires_at": created_at + REGULAR_JOB_LIFETIME_SECONDS,
-    }
-    repository.write_job(job_id, job_data)
-    return job_id
 
 
 def get(job_id: str) -> dict:
@@ -550,9 +528,8 @@ def _replay_submission(
 def create_submission(job_id: str, blog_url: str, parser: str) -> SubmissionResult:
     """建立提交的新任務；任務已經存在就依重送規則回傳下一步，不覆蓋、不重建
 
-    和舊的 create 不同：舊的 create 由服務自己產生 job_id、無條件覆蓋，只給照片函式的提交用（提交改由任務服務接收後移除）；
-    這個函式的 job_id 由呼叫端指定（同一個 job_id 重送是安全的），只在任務不存在時才寫入，
-    期限是 SUBMISSION_LIFETIME_SECONDS 秒。兩者並存只是過渡，舊的 create 移除後只剩這個函式。
+    job_id 由呼叫端指定（同一個 job_id 重送是安全的），只在任務不存在時才寫入，
+    期限是 SUBMISSION_LIFETIME_SECONDS 秒。
     欄位格式（job_id 是小寫 UUID、blog_url 是非空字串、parser 是 "ai" 或 "regular"）由呼叫端先檢查；
     這裡不檢查網址是不是 Naver 文章網址，原樣保存，比較時逐字比對。
     兩種任務的期限都是 SUBMISSION_LIFETIME_SECONDS 秒；重送時，沒有 parser 欄位的舊一般任務當成 "regular"。

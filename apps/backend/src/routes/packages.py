@@ -2,18 +2,17 @@
 
 這個模組只由打包服務的入口（packager_app）載入，照片函式與任務服務都不載入它。
 API Gateway 送來的 HTTP 請求交給 handle_http_event，依事件的 routeKey 找到處理函式。
-處理函式把請求整理成打包服務的內部請求（內容和照片函式經 packager.client 送出的完全相同），
+處理函式把請求整理成打包服務的內部請求（packager.api 看得懂的 {"op": ..., ...}），
 在同一個行程直接交給 packager.api.handle_request 處理，再把結果交給 routes.package_responses 轉成 HTTP 回應。
-這樣驗證順序、錯誤代號與 unavailable（任務服務被節流）都和照片函式看到的一樣，
-新舊兩條路由對同一份存放資料一定回一樣的狀態碼與內容、做一樣的事
-（建立或重用同一份打包、派送 worker 的次數相同）；差別只在 GET 路由的回應多帶 Cache-Control: no-store。
+所以驗證順序、錯誤代號與 unavailable（任務服務被節流）都由 packager.api 決定，這裡不自己判斷；
+GET 路由的每個回應多帶 Cache-Control: no-store，POST 路由不帶。
 
 只匯入 helper、data_models、packager.api、request_body、response_builder、router、routes.package_responses
 與標準函式庫，不匯入 routes.jobs、routes.job_responses（它會帶進 jobs.service）、routes.photos，
-也不匯入 packager.client 與 extraction 底下的模組：打包服務不載入任務規則與任務儲存，也不載入擷取程式，
+也不匯入 extraction 底下的模組：打包服務不載入任務規則與任務儲存，也不載入擷取程式，
 這一點由 tests/test_architecture_boundaries.py 看守。
 
-未知路由的處理與 routes.jobs 相同：兩份小段重複是刻意的，等舊的 action 下架（#69）時再收成一種寫法。
+未知路由的處理與 routes.jobs 相同：兩份小段重複是刻意的，任務服務與打包服務各自載入自己的路由模組，不互相匯入。
 """
 
 from collections.abc import Callable
@@ -45,7 +44,7 @@ def _handle_package_create(event: dict, context: Any) -> dict:
     job_id 缺少、不是字串或是空字串時回 400「缺少 job_id 參數」。兩種 400 都不呼叫內部 API，所以不讀寫任何 S3 物件、
     不呼叫任何 Lambda。請求內容裡 job_id 與 indices 以外的欄位一律忽略。
     通過檢查後，把 job_id 與請求內容裡的 indices（沒帶時是 None，代表打包全部照片）原樣交給內部 API，
-    indices 的格式由打包規則驗證，這裡不自己驗證或轉換，才不會與照片函式的 package action 回不一樣的結果。
+    indices 的格式由打包規則驗證，這裡不自己驗證或轉換，格式錯誤的回應才只有打包規則這一處決定。
     這個路由的回應不帶 Cache-Control。
 
     Args:
@@ -115,7 +114,7 @@ def handle_http_event(event: dict, context: Any) -> dict:
     並以 helper.log_event 印出一行 `{"event": "http_route_unknown", "route_key": <事件的 routeKey>}`，
     不呼叫內部 API、不讀任何 S3 物件。未知路由的 404 不需要 Cache-Control。這段處理與 routes.jobs 相同。
     routeKey 或 pathParameters 缺少、型別不對，以及請求內容不合格時都不會拋出例外，而是回 404 或 400；
-    請求路徑沿用照片函式的 router.extract_route_info 取得，API Gateway 送來的事件一定帶字串的 rawPath。
+    請求路徑以 router.extract_route_info 取得，API Gateway 送來的事件一定帶字串的 rawPath。
 
     Args:
         event (dict): API Gateway 事件，呼叫端已確認它是 HTTP 請求（router.is_http_api_event）

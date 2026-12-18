@@ -1,6 +1,7 @@
 """請求內容的嚴格解析：把 API Gateway 事件的請求內容解析成 JSON 物件
 
-這個模組負責把 API Gateway 事件的請求內容以嚴格模式解析成 JSON 物件，照片函式與打包服務的 `POST /api/packages` 共用。
+這個模組負責把 API Gateway 事件的請求內容以嚴格模式解析成 JSON 物件，
+任務服務的 `POST /api/photos` 與打包服務的 `POST /api/packages` 共用。
 格式不合法時回傳 None，呼叫端回 400 並帶 `MALFORMED_BODY_MESSAGE`。
 """
 
