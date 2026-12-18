@@ -79,6 +79,8 @@ FORWARD_EVENT = "submission_forward"
 LEGACY_ACTION_EVENT = "legacy_action_request"
 # 環境變數名稱：任務服務函式的名稱
 FUNCTION_NAME_ENV = "JOB_SERVICE_FUNCTION_NAME"
+# Lambda 同步呼叫的請求內容上限（6 MB，6291456 位元組）：轉給任務服務的事件超過它就會被 Lambda 拒絕
+LAMBDA_SYNC_PAYLOAD_LIMIT_BYTES = 6 * 1024 * 1024
 # 任務服務替身固定回答的物件（spec 範例）：照片函式要原樣回傳它
 STAND_IN_RESPONSE = {
     "statusCode": 400,
@@ -507,6 +509,29 @@ class ForwardUnchangedTests(ForwardTestCase):
                 self.assertEqual(response, STAND_IN_RESPONSE)
                 self.assert_nothing_stored_or_dispatched()
                 self.assert_forward_line(output, "ok", 400)
+
+    def test_forward_a_large_non_ascii_body_within_the_lambda_payload_limit(self):
+        """本文是約 3.3 MB 的韓文時，轉給任務服務的內容不跳脫非 ASCII 字元，仍在 Lambda 同步呼叫的 6 MB 上限內
+
+        舊的寫法把每個韓文字寫成 6 個位元組的 \\uXXXX，轉送的內容超過 6 MB，Lambda 以 RequestEntityTooLargeException 拒絕，
+        使用者拿到 500（測試環境演練時重現過）。現在送出的內容和事件本身差不多大，由真正的任務服務回答：
+        本文超過 16384 位元組，回 400 與重新整理的說明，不建立任務、不派送 worker。
+        """
+        event = api_request({"blog_url": "가" * 1_100_000}, headers=SUBMISSION_HEADERS)
+        self.assertGreater(len(json.dumps(event)), LAMBDA_SYNC_PAYLOAD_LIMIT_BYTES, "測資要大到舊的寫法會超過上限")
+        lambda_client = self.backend.lambda_client
+
+        with mock.patch.object(lambda_client, "invoke", wraps=lambda_client.invoke) as invoke:
+            response, output = self.capture(self.backend.handle_event, event)
+
+        [call] = invoke.call_args_list
+        sent_bytes = len(call.kwargs["Payload"].encode("utf-8"))
+        self.assertLess(sent_bytes, LAMBDA_SYNC_PAYLOAD_LIMIT_BYTES)
+        self.assertEqual(json.loads(call.kwargs["Payload"]), event)
+        self.assertEqual(response["statusCode"], 400)
+        self.assertEqual(response_body(response), {"error": RELOAD_MESSAGE})
+        self.assert_nothing_stored_or_dispatched()
+        self.assert_forward_line(output, "ok", 400)
 
 
 class BusyJobServiceTests(ForwardTestCase):

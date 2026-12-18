@@ -668,6 +668,35 @@ class InvokeSyncTests(AwsErrorClassificationMixin, unittest.TestCase):
         self.assertIsInstance(kwargs["Payload"], str)
         self.assertEqual(json.loads(kwargs["Payload"]), PAYLOAD)
 
+    def test_sends_non_ascii_text_as_utf8_without_escapes(self):
+        """非 ASCII 字元直接以 UTF-8 送出、不寫成 \\uXXXX 跳脫，也不留多餘的空白，被呼叫端解析之後的內容不變"""
+        payload = {"blog_url": "https://blog.naver.com/가나다/1", "text": "照片😀", "count": 2}
+        self.client.invoke.return_value = self.successful_response()
+
+        workers.invoke_sync(FUNCTION_NAME, payload)
+
+        sent = self.client.invoke.call_args.kwargs["Payload"]
+        self.assertIsInstance(sent, str)
+        self.assertIn("가나다", sent)
+        self.assertIn("照片😀", sent)
+        self.assertNotIn("\\u", sent)
+        self.assertNotIn(", ", sent)
+        self.assertNotIn(": ", sent)
+        self.assertEqual(json.loads(sent), payload)
+
+    def test_falls_back_to_escapes_when_the_text_cannot_be_utf8_encoded(self):
+        """內容含有落單的代理字元時不能以 UTF-8 編碼，退回原本全部跳脫的寫法，照常送出，內容不變"""
+        payload = {"text": "前\ud800後", "other": "가"}
+        self.client.invoke.return_value = self.successful_response()
+
+        workers.invoke_sync(FUNCTION_NAME, payload)
+
+        sent = self.client.invoke.call_args.kwargs["Payload"]
+        self.assertEqual(sent, json.dumps(payload))
+        self.assertTrue(sent.isascii())
+        sent.encode("utf-8")
+        self.assertEqual(json.loads(sent), payload)
+
     def test_returns_an_empty_object(self):
         """回傳空的 JSON 物件 {} 也是合法的結果，不能被當成失敗"""
         self.client.invoke.return_value = lambda_response(b"{}")

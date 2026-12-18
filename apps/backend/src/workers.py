@@ -419,6 +419,31 @@ def _failure_from_aws_error(function_name: str, error: Exception) -> ServiceCall
     )
 
 
+def _serialize_sync_payload(payload: dict) -> str:
+    """把同步呼叫的事件內容序列化成要送給 Lambda 的 JSON 文字
+
+    中文、韓文、表情符號這類非 ASCII 字元直接以 UTF-8 送出，不寫成 \\uXXXX 跳脫，也不留多餘的空白：
+    跳脫會讓每個字元從 3 到 4 個位元組變成 6 到 12 個位元組。照片函式把收到的整個 API Gateway 事件原樣轉給任務服務時，
+    收得進來的事件（Lambda 同步呼叫上限 6 MB）跳脫之後可能超過同一個上限，Lambda 就以 RequestEntityTooLargeException 拒絕，
+    使用者拿到 500，而不是任務服務本來會回的 400。
+    內容含有落單的代理字元（例如 JSON 跳脫 \\ud800 解析出來的字元）時，它不能以 UTF-8 編碼，
+    這時退回原本的寫法（非 ASCII 字元一律跳脫），送出的內容和以前相同，不會因為編碼而失敗。
+
+    Args:
+        payload (dict): 交給被呼叫函式的事件內容
+
+    Returns:
+        要放進 Payload 的 JSON 文字；被呼叫端解析之後的內容和 payload 相同
+    """
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    try:
+        # botocore 送出前會把文字以 UTF-8 編碼，先在這裡試一次，編不了就改用全部跳脫的寫法
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(payload)
+    return text
+
+
 def invoke_sync(
     function_name: str,
     payload: dict,
@@ -441,7 +466,7 @@ def invoke_sync(
 
     Args:
         function_name (str): 要呼叫的函式名稱或 ARN
-        payload (dict): 交給被呼叫函式的事件內容，會序列化成 JSON
+        payload (dict): 交給被呼叫函式的事件內容，以 _serialize_sync_payload 序列化成 JSON（非 ASCII 字元不跳脫）
         read_timeout_seconds (int): 等待被呼叫函式回應的秒數，只能用關鍵字傳入；預設 25 秒。
             被呼叫端自己又會同步呼叫別的函式時（打包服務呼叫任務服務），內層要傳比外層短的值，
             內層才會在外層放棄等待之前先結束
@@ -478,7 +503,7 @@ def invoke_sync(
         response = client.invoke(
             FunctionName=function_name,
             InvocationType="RequestResponse",
-            Payload=json.dumps(payload),
+            Payload=_serialize_sync_payload(payload),
         )
         # 回應內容是可讀取的串流（bytes）；讀取時也可能逾時或連線中斷，所以和呼叫放在同一個 try 裡
         raw = response["Payload"].read()
