@@ -108,6 +108,8 @@ WORKER_TIME = 1_700_000_100
 WORKER_PACKAGE_ID = "worker-package"
 # 打包文件已經不存在的打包 ID：直接送 worker 事件時，S3 沒有這個打包的文件
 GONE_PACKAGE_ID = "gone-package"
+# 讀取打包文件時 S3 回 AccessDenied 的打包 ID：狀態查詢要以函式錯誤結束，不能當成不存在
+UNREADABLE_PACKAGE_ID = "unreadable-package"
 # 打包 worker 測試用的三個圖片網址，檔名明確
 PACKAGE_IMAGE_URLS = [
     "https://postfiles.pstatic.net/blog/a.jpg?type=w3840",
@@ -1356,12 +1358,12 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
     def test_end_the_status_query_with_an_error_when_storage_fails(self):
         """讀取打包文件時得到 AccessDenied：打包服務以函式錯誤結束（例外原樣往外拋，沒有 HTTP 回應），不當成不存在"""
         backend = install_backend_fakes(self)
-        package_key = package_state_key("p1")
-        backend.s3.seed_json(package_key, build_package_document("p1", JOB_ID, [0], STORED_CACHE_KEY))
+        package_key = package_state_key(UNREADABLE_PACKAGE_ID)
+        backend.s3.seed_json(package_key, build_package_document(UNREADABLE_PACKAGE_ID, JOB_ID, [0], STORED_CACHE_KEY))
         backend.s3.fail("get_object", package_key, "AccessDenied", 403)
 
         with self.assertRaises(ClientError) as raised:
-            request_package_status(backend, "p1")
+            request_package_status(backend, UNREADABLE_PACKAGE_ID)
 
         self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
         self.assertEqual(len(backend.s3.calls_to("get_object", package_key)), 1)

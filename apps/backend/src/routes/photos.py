@@ -39,7 +39,8 @@ _FUNCTION_NAME_ENV = "JOB_SERVICE_FUNCTION_NAME"
 _READ_TIMEOUT_SECONDS = 15
 
 # 被節流時回給使用者的說明，狀態碼 503：和任務服務自己忙碌時回的說明是同一句（routes.jobs 的 _SERVICE_BUSY_MESSAGE），
-# 所以使用者不論是照片函式還是任務服務忙碌，看到的都一樣；Web 對 503 會自動重試。
+# 所以使用者不論是照片函式還是任務服務忙碌，看到的都一樣。Web 1.9.0 起的提交帶 Idempotency-Key，遇到 503 會以同一把 key
+# 自動重送（apps/web/src/lib/api/client.ts 的 apiPost，最多送 3 次）；節流時任務服務沒有執行，所以重送是安全的。
 # 這裡自己寫一份，不匯入 routes.jobs：照片函式的入口不載入任務服務的路由，測試確認兩句相同
 _SERVICE_BUSY_MESSAGE = "服務暫時忙碌，請稍後再試一次。"
 

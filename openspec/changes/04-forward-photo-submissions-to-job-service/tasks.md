@@ -151,7 +151,8 @@
     - 在正式 Web 各送一篇一般任務與 AI 任務，都 `completed`。
     - 以 `curl` 送一次 `{"action": "status", "job_id": "00000000-0000-4000-8000-000000000000"}` 到正式 `POST /api/photos`，得到 400 與重新整理的訊息。
     - 部署後到確認時：
-      - 照片函式日誌群組的 `submission_forward` 沒有持續的失敗。
+      - 照片函式日誌群組的 `submission_forward` 沒有持續的失敗：以 `filter event = "submission_forward" | stats count(), avg(duration_ms), max(duration_ms) by outcome` 記錄各 `outcome` 的筆數與耗時。
+      - `timeout` 與 `function_error`（任務服務可能已經建立任務，使用者手動重送會用新的 key，可能多一個任務）另以 `filter event = "submission_forward" and outcome in ["timeout", "function_error"] | stats count() by bin(1d)` 記錄每天的筆數，筆數不低時是提早做 change 05 的依據。
       - 任務服務的三個訊號沒有異常：`job_result_ignored`（`op = "complete"` 且 `expired` 或 `not_processing` 加 `status = "failed"`）、`job_result_failed`、`Throttles`／`Errors`／`AsyncEventsDropped`。
 
   驗證：
@@ -163,7 +164,7 @@
 - [ ] 3.1 [after: 2.3] 依 roadmap 進度記在 issue 樹的做法，在 #69 留言寫出 04 已完成：
   - action 已拿掉、提交由任務服務決定、一般任務期限 8 分鐘。
   - 2.2 的門檻數字。
-  - `submission_forward` 的耗時。
+  - `submission_forward` 的耗時，以及 `timeout`、`function_error` 每天的筆數。
   - 05 要注意的事：平台 patch 只換 `POST /api/photos` 的整合對象與呼叫權限，行為不變；06 才收回照片函式的權限。
 
   驗證：以 `gh issue view 69 --comments` 確認留言內容。

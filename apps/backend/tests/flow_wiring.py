@@ -252,6 +252,8 @@ class Backend:
             self._executed_invocations += 1
             if invocation.error is not None:
                 continue
+            # INVOKED_FUNCTION_ARN 是後端 3.0.0 以前照片函式派送自己時用的 ARN，現在的程式不會再以它派送，留著只是保險；
+            # change 06 收回 LambdaSelfInvoke 時，和 photo_function_calls 的同一組名稱一起檢查能不能拿掉
             if invocation.function_name in (INVOKED_FUNCTION_ARN, EXTRACTION_FUNCTION_NAME):
                 app.lambda_handler(invocation.payload, lambda_context())
             elif invocation.function_name == PACKAGER_FUNCTION_ARN:
@@ -350,6 +352,8 @@ def photo_function_calls(backend: Backend) -> list[Any]:
 
     照片函式有兩種寫法：任務服務派送擷取 worker 時用函式名稱 EXTRACTION_FUNCTION_NAME，
     照片函式自己的 ARN 是帶 alias 的 INVOKED_FUNCTION_ARN（後端 3.0.0 以前照片函式派送自己時用它）；兩種都算。
+    現在的程式不會再以 INVOKED_FUNCTION_ARN 呼叫，算進來只是保險；change 06 收回 LambdaSelfInvoke 時，
+    和 Backend.run_dispatched_workers 交給照片函式入口的那一組名稱一起檢查能不能拿掉。
 
     Args:
         backend: install_backend_fakes 回傳的、接好替身的後端
