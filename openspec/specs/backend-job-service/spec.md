@@ -8,7 +8,7 @@ The job service is a Python Lambda function that reads job documents under `jobs
 
 ### Requirement: The job service answers internal requests
 
-Each environment SHALL run a job service function separate from the photo function and the packaging service function. The job service SHALL accept a synchronous Lambda invocation whose event is a JSON object with an `op` field and SHALL return a JSON object. For `{"op": "get", "job_id": <non-empty string>}` it SHALL apply the rules of the photo function's status query to that job, including settling an expired `processing` job, AI or regular, to `failed` before answering. For `{"op": "get_packageable", "job_id": <non-empty string>}` it SHALL apply the same settling first and SHALL answer with the job only when the job's status after settling is `completed`. A successful request SHALL return `{"ok": true, "job": <job document>}`, where `<job document>` is the stored job document after settling, unchanged in shape. A rule failure SHALL return `{"ok": false, "error": {"code": <code>, "message": <message>, "retryable": <boolean>}}` with the code, message, and `retryable` listed below: `not_found` (`任務不存在`, `false`) when the job does not exist, also when it disappears while being settled; `not_ready` (`任務尚未完成或已失敗，不能打包`, `false`) only for `get_packageable` when the job is not `completed`; `malformed` (`任務資料格式錯誤`, `false`) when the AI fields of the job cannot be parsed; and `unavailable` (`任務狀態更新發生競爭，請稍後重試。`, `true`), among these two operations only for `get`, when 3 conditional writes in a row that settle an expired job fail and the job read after the last attempt is still expired. A `not_ready` error SHALL also carry `status`, the stored status when it is a string and `null` otherwise, and `is_ai`, which is `true` exactly when the job's `parser` is `"ai"`. When those 3 conditional writes fail during `get_packageable`, the job service SHALL read the stored job once more and SHALL return `not_ready` with that job's stored status. An HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, SHALL be answered as the requirements "The job service answers the job status route" and "The job service accepts regular job submissions" describe and SHALL NOT be treated as an internal request. Any other event that is not an object, has no `op` or an `op` other than `get`, `get_packageable`, `create`, `confirm_dispatch`, `reject_dispatch`, `claim`, `complete`, `fail`, and `save_extraction_log`, lacks `job_id` as a non-empty string, or lacks a field in the form that the requirement of its write operation lists, SHALL return the code `bad_request` with the message `無法辨識的任務服務請求` and `retryable: false` without reading or writing any S3 object. The write operations `create`, `confirm_dispatch`, `reject_dispatch`, `claim`, `complete`, `fail`, and `save_extraction_log` SHALL follow the requirements "The job service creates and replays submitted jobs", "The job service records the dispatch outcome", "The job service lets one worker claim a job", "The job service stores claimed results", and "The job service stores the extraction log", and SHALL use the same response shape with the codes those requirements list. Unknown extra fields in a request SHALL be ignored. Any other error SHALL end the invocation as a function error. The job service SHALL NOT run a background worker in its own process. An internal request SHALL NOT invoke any Lambda function; the only Lambda invocation the job service SHALL make is the asynchronous dispatch of the extraction worker that the requirement "The job service accepts regular job submissions" describes.
+Each environment SHALL run a job service function separate from the photo function and the packaging service function. The job service SHALL accept a synchronous Lambda invocation whose event is a JSON object with an `op` field and SHALL return a JSON object. For `{"op": "get", "job_id": <non-empty string>}` it SHALL apply the rules of the job status route, as the requirement "The job service answers the job status route" lists them, to that job, including settling an expired `processing` job, AI or regular, to `failed` before answering. For `{"op": "get_packageable", "job_id": <non-empty string>}` it SHALL apply the same settling first and SHALL answer with the job only when the job's status after settling is `completed`. A successful request SHALL return `{"ok": true, "job": <job document>}`, where `<job document>` is the stored job document after settling, unchanged in shape. A rule failure SHALL return `{"ok": false, "error": {"code": <code>, "message": <message>, "retryable": <boolean>}}` with the code, message, and `retryable` listed below: `not_found` (`任務不存在`, `false`) when the job does not exist, also when it disappears while being settled; `not_ready` (`任務尚未完成或已失敗，不能打包`, `false`) only for `get_packageable` when the job is not `completed`; `malformed` (`任務資料格式錯誤`, `false`) when the AI fields of the job cannot be parsed; and `unavailable` (`任務狀態更新發生競爭，請稍後重試。`, `true`), among these two operations only for `get`, when 3 conditional writes in a row that settle an expired job fail and the job read after the last attempt is still expired. A `not_ready` error SHALL also carry `status`, the stored status when it is a string and `null` otherwise, and `is_ai`, which is `true` exactly when the job's `parser` is `"ai"`. When those 3 conditional writes fail during `get_packageable`, the job service SHALL read the stored job once more and SHALL return `not_ready` with that job's stored status. An HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, SHALL be answered as the requirements "The job service answers the job status route" and "The job service accepts regular job submissions" describe and SHALL NOT be treated as an internal request. Any other event that is not an object, has no `op` or an `op` other than `get`, `get_packageable`, `create`, `confirm_dispatch`, `reject_dispatch`, `claim`, `complete`, `fail`, and `save_extraction_log`, lacks `job_id` as a non-empty string, or lacks a field in the form that the requirement of its write operation lists, SHALL return the code `bad_request` with the message `無法辨識的任務服務請求` and `retryable: false` without reading or writing any S3 object. The write operations `create`, `confirm_dispatch`, `reject_dispatch`, `claim`, `complete`, `fail`, and `save_extraction_log` SHALL follow the requirements "The job service creates and replays submitted jobs", "The job service records the dispatch outcome", "The job service lets one worker claim a job", "The job service stores claimed results", and "The job service stores the extraction log", and SHALL use the same response shape with the codes those requirements list. Unknown extra fields in a request SHALL be ignored. Any other error SHALL end the invocation as a function error. The job service SHALL NOT start a background worker. An internal request SHALL NOT invoke any Lambda function; the only Lambda invocation the job service SHALL make is the asynchronous dispatch of the extraction worker that the requirement "The job service accepts regular job submissions" describes.
 
 #### Scenario: Return a job from the job service
 
@@ -79,7 +79,7 @@ Each environment SHALL run a job service function separate from the photo functi
 
 
 <!-- @trace
-source: 02-accept-regular-jobs-in-job-service
+source: 04-forward-photo-submissions-to-job-service
 updated: 2026-12-18
 code:
   - apps/backend-go/CLAUDE.md
@@ -92,6 +92,7 @@ code:
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
   - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
@@ -128,7 +129,10 @@ tests:
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
@@ -136,9 +140,11 @@ tests:
   - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_job_service_writes.py
-  - apps/backend/tests/test_package_forwarding.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_regular_job_submission.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
@@ -188,7 +194,6 @@ tests:
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_package_forwarding.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
   - infra/contract/account/account_bootstrap_test.go
@@ -250,7 +255,6 @@ tests:
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_package_forwarding.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_resource_routes.py
@@ -262,13 +266,13 @@ tests:
 ---
 ### Requirement: The job service answers the job status route
 
-The API route `GET /api/jobs/{job_id}` SHALL be served by the job service function. When the job service receives an HTTP API event whose `routeKey` is `GET /api/jobs/{job_id}`, it SHALL take the job identifier from `pathParameters.job_id`, SHALL NOT read the request body, and SHALL answer with the same HTTP status code and the same JSON body that the photo function returns for `POST /api/photos` with `{"action": "status", "job_id": <the same identifier>}` when the identifier is a non-empty string: HTTP 200 with `job_id`, `status`, and `result` when the job has a result, for a job that is not `failed`; HTTP 500 with the same fields for a `failed` job, including a job settled to `failed` because its deadline passed; HTTP 404 with `{"error": "任務不存在"}` when the job does not exist; HTTP 503 with `{"error": "任務狀態更新發生競爭，請稍後重試。"}` when 3 conditional writes in a row that settle an expired job fail; and HTTP 500 with `{"error": "AI 任務資料格式錯誤，無法查詢狀態。"}` when the AI fields of the job cannot be parsed. Both routes SHALL produce these responses with the same code. When `pathParameters.job_id` is missing, is not a string, or is an empty string, the job service SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}` without reading any S3 object. When the job service receives an HTTP API event whose `routeKey` is neither `GET /api/jobs/{job_id}` nor `POST /api/photos`, it SHALL return HTTP 404 with `{"error": "未知的路徑: <path>"}`, where `<path>` is the request path without the stage prefix, and SHALL record a log entry whose `event` is `http_route_unknown` and that carries the `route_key`, without reading any S3 object. Every response to `GET /api/jobs/{job_id}`, including the error responses, SHALL carry the header `Cache-Control: no-store`, and adding that header SHALL NOT change the headers of any other response of the same process. Any other error SHALL end the invocation as a function error.
+The API route `GET /api/jobs/{job_id}` SHALL be served by the job service function. When the job service receives an HTTP API event whose `routeKey` is `GET /api/jobs/{job_id}`, it SHALL take the job identifier from `pathParameters.job_id`, SHALL NOT read the request body, and, when the identifier is a non-empty string, SHALL answer: HTTP 200 with `job_id`, `status`, and `result` when the job has a result, for a job that is not `failed`; HTTP 500 with the same fields for a `failed` job, including a job settled to `failed` because its deadline passed; HTTP 404 with `{"error": "任務不存在"}` when the job does not exist; HTTP 503 with `{"error": "任務狀態更新發生競爭，請稍後重試。"}` when 3 conditional writes in a row that settle an expired job fail; and HTTP 500 with `{"error": "AI 任務資料格式錯誤，無法查詢狀態。"}` when the AI fields of the job cannot be parsed. When `pathParameters.job_id` is missing, is not a string, or is an empty string, the job service SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}` without reading any S3 object. When the job service receives an HTTP API event whose `routeKey` is neither `GET /api/jobs/{job_id}` nor `POST /api/photos`, it SHALL return HTTP 404 with `{"error": "未知的路徑: <path>"}`, where `<path>` is the request path without the stage prefix, and SHALL record a log entry whose `event` is `http_route_unknown` and that carries the `route_key`, without reading any S3 object. Every response to `GET /api/jobs/{job_id}`, including the error responses, SHALL carry the header `Cache-Control: no-store`, and adding that header SHALL NOT change the headers of any other response of the same process. Any other error SHALL end the invocation as a function error.
 
-#### Scenario: Answer the job status route like the status action
+#### Scenario: Answer the job status route for each stored job
 
 - **GIVEN** the stored job listed below
-- **WHEN** the job service receives `GET /api/jobs/{job_id}` for that job, and the photo function receives `POST /api/photos` with `{"action": "status", "job_id": <the same job_id>}`
-- **THEN** both responses have the listed status code and the same JSON body, and the job service response carries `Cache-Control: no-store`
+- **WHEN** the job service receives `GET /api/jobs/{job_id}` for that job
+- **THEN** the response has the listed status code and JSON body and carries `Cache-Control: no-store`
 
 ##### Example: Job status responses
 
@@ -313,7 +317,7 @@ The API route `GET /api/jobs/{job_id}` SHALL be served by the job service functi
 
 
 <!-- @trace
-source: 02-accept-regular-jobs-in-job-service
+source: 04-forward-photo-submissions-to-job-service
 updated: 2026-12-18
 code:
   - apps/backend-go/CLAUDE.md
@@ -326,12 +330,16 @@ code:
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
   - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/jobs/submission.py
   - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/response_builder.py
@@ -355,13 +363,20 @@ tests:
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_operation_contracts.py
+  - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_job_service_writes.py
-  - apps/backend/tests/test_package_forwarding.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_regular_job_submission.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py

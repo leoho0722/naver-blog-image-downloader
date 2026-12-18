@@ -154,7 +154,7 @@
 
   - 查詢：`filter event = "legacy_action_request" | stats count() by bin(1d), action` 與 `filter @type = "REPORT" | stats count() by bin(1d)`，範圍 2026-12-17 00:00 UTC 到查詢當下。
   - **擁有者決定提早判定通過**（2026-12-18）：上面的「連續 3 天」沒有走完，由擁有者改判。理由：03 上線後沒有任何帶 `action` 的請求；照片函式一天只有個位數呼叫，再等 3 天得到的多半是「沒人使用」，幾乎沒有新資訊；閒置的舊分頁本來就不送請求，等多久都偵測不到。合併的最壞情況是還開著舊分頁的人下一次操作看到「請重新整理頁面」，重新整理後正常，不會遺失資料。
-- [ ] 2.3 [after: 2.2] 開 PR（本文寫 `Refs #69`，註明這是 API 的破壞性變更與回復下限），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
+- [x] 2.3 [after: 2.2] 開 PR（本文寫 `Refs #69`，註明這是 API 的破壞性變更與回復下限），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
   - **合併前**：比照 `infra/README.md` 的發版檢查清單，預覽 `prod-photo-resources` 的變更清單。
   - **部署**：Backend CD 建立 `backend-v3.0.0`；執行 `gh workflow enable deploy-test.yml` 後，以 Deploy Test 部署 `main`。
   - **正式確認**：
@@ -169,12 +169,30 @@
   - 變更清單只有三支函式的映像，沒有 `Replacement: True`。
   - 確認紀錄寫在本任務下方。
 
+  **紀錄（2026-12-18，帳號 ID、API 主機與 ARN 遮蔽，預先簽名網址不記錄）**：
+
+  - **合併前的變更清單**：沒有建立變更集，改以 `naver-readonly` 取出 `prod-photo-resources` 目前保存的模板與參數，和分支逐字比對。正式 stack 保存的模板把非 ASCII 字元存成 `?`，比對時把分支模板的非 ASCII 字元同樣換成 `?`，兩者完全相同；`PythonImageUri` 以外的參數也相同。模板裡引用 `PythonImageUri` 的只有三支函式（`PythonFunction`、`PackagerFunction`、`JobServiceFunction` 的 `ImageUri`），所以這次部署只會換三支函式的映像，沒有替換。
+  - **合併**：PR #178 以 squash 合併為 `5e47424`（14:29 UTC 前後）。
+  - **部署**：Backend CD run 50315812909：建置映像 14:29:57–14:31:37、部署正式環境 14:31:45–14:35:50（照片函式 `LastModified` 14:34:54），建立 `backend-v3.0.0` 與 GitHub Release。`gh workflow enable deploy-test.yml` 後，Deploy Test run 50315713779 部署 `main` 到測試環境，成功。
+  - **舊頁面的請求**：以 `curl` 送 `{"action": "status", "job_id": "00000000-0000-4000-8000-000000000000"}` 到正式 `POST /api/photos`（不帶 `Idempotency-Key`）：HTTP 400，本文 `{"error": "這次送出的內容無法處理，請重新整理頁面後再試一次。"}`。
+  - **正式 Web**（Claude in Chrome，`https://leoho0722.github.io/naver-blog-image-downloader/app`，Web 1.9.0）：
+    1. 一般任務，網址 `https://m.blog.naver.com/edament/224238392216`：`POST /api/photos` 202，588 ms；輪詢 4 次（93–115 ms）後 `completed`，23 張。
+    2. AI 任務，網址 `https://m.blog.naver.com/danharutravel/224192039897`：`POST /api/photos/agent` 202，794 ms；輪詢 2 次（96–107 ms）後 `completed`，8 張。
+    - console 沒有錯誤。
+  - **部署後到確認時（14:34:54–14:39 UTC）**：
+    - 照片函式的 `submission_forward` 共 2 行，`outcome` 都是 `ok`：`http_status` 202 一行 345 ms（一般任務）、400 一行 2,272 ms（舊頁面的請求，任務服務冷啟動）。`timeout` 與 `function_error` 0 筆。
+    - 照片函式的擷取 worker：`claim` ok 149 ms、`save_extraction_log` ok 123 ms、`complete` queued 70 ms；沒有 `extraction_skipped`、`extraction_rejected`、`extraction_log_not_saved`、`worker_event_ignored`、`result_too_large`，也沒有錯誤、逾時或 `AccessDenied`。照片函式 `REPORT` 3 行：Init 最長 3,883 ms、Duration 最長 9,569 ms、記憶體最多 679 MB。
+    - 任務服務：被丟掉的付費結果（`job_result_ignored`，`op = "complete"` 且 `expired` 或 `not_processing` 加 `status = "failed"`）0 筆、`job_result_failed` 0 筆、沒有錯誤；`REPORT` 15 行，Init 最長 1,746 ms、Duration 最長 292 ms。
+    - Lambda 指標（14:30 起，指標可能延遲數分鐘）：任務服務 `Throttles`、`Errors`、`AsyncEventsDropped` 都是 0；照片函式 `Errors`、`Throttles` 都是 0。
+
 ## 3. 進度記錄
 
-- [ ] 3.1 [after: 2.3] 依 roadmap 進度記在 issue 樹的做法，在 #69 留言寫出 04 已完成：
+- [x] 3.1 [after: 2.3] 依 roadmap 進度記在 issue 樹的做法，在 #69 留言寫出 04 已完成：
   - action 已拿掉、提交由任務服務決定、一般任務期限 8 分鐘。
   - 2.2 的門檻數字。
   - `submission_forward` 的耗時，以及 `timeout`、`function_error` 每天的筆數。
   - 05 要注意的事：平台 patch 只換 `POST /api/photos` 的整合對象與呼叫權限，行為不變；06 才收回照片函式的權限。
 
   驗證：以 `gh issue view 69 --comments` 確認留言內容。
+
+  **紀錄**：2026-12-18 在 #69 留言（issuecomment-7843704128），並更新 #69 本文：勾選「一般任務沿用 #70 已上線的寫入操作」「任務服務規定建立任務必須帶 Idempotency-Key」「所有任務套用 8 分鐘期限」三項，「`POST /api/photos` 改接任務服務」與「`packager.client` …一併移除」兩項註明 04 已完成的部分。
