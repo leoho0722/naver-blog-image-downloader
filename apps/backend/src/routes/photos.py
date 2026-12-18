@@ -113,7 +113,7 @@ def handle_photos(event: dict, context) -> dict:
         return build_response(503, {"error": _SERVICE_BUSY_MESSAGE})
     except ServiceCallFailure as failure:
         # 任務服務可能已經執行，也可能沒有，無法判斷，讓這次呼叫以函式錯誤結束
-        _log_forward(str(failure.kind), started_nanoseconds)
+        _log_forward(failure.kind.value, started_nanoseconds)
         raise
 
     # statusCode 只認整數：布林是整數的子類別，字串、浮點數與缺少都不算，不然 API Gateway 會把它當成 HTTP 200 的內容送出

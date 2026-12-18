@@ -299,7 +299,7 @@ def _invoke_job_service(event: Any) -> Any:
         return job_service_app.lambda_handler(event, job_service_context())
 
 
-def stand_in_for_job_service_http_events(backend: Backend):
+def stand_in_for_job_service_http_events(backend: Backend) -> list[dict]:
     """把任務服務在 Lambda 替身上的處理函式換成替身：API Gateway 的 HTTP 事件一律回 HTTP 202，內部請求照常交給真的任務服務
 
     給「只想知道照片函式轉送了請求，不想讓真的任務服務處理提交」的測試用，例如照片函式的 log 範圍測試。
@@ -315,7 +315,13 @@ def stand_in_for_job_service_http_events(backend: Backend):
 
     Args:
         backend: install_backend_fakes 回傳的、接好替身的後端
+
+    Returns:
+        替身收到的 HTTP 事件清單（經過 JSON 來回，依收到的順序），之後每收到一個就加進同一份清單；
+        測試可以用它確認照片函式轉送的事件內容，不必從 Lambda 替身的 sync_invocations 篩選
     """
+    # 替身收到的 HTTP 事件，依收到的順序排列；回傳給測試，讓它檢查轉送的內容
+    received_http_events: list[dict] = []
 
     def stand_in(event: Any) -> Any:
         """HTTP 事件回固定的 HTTP 202，其他事件交給真的任務服務入口
@@ -327,6 +333,7 @@ def stand_in_for_job_service_http_events(backend: Backend):
             HTTP 事件是固定的 202 回應物件；其他事件是真的任務服務入口的回傳值
         """
         if router.is_http_api_event(event):
+            received_http_events.append(event)
             return {
                 "statusCode": 202,
                 "headers": {"Content-Type": "application/json"},
@@ -335,6 +342,38 @@ def stand_in_for_job_service_http_events(backend: Backend):
         return _invoke_job_service(event)
 
     backend.lambda_client.register(JOB_SERVICE_FUNCTION_NAME, stand_in)
+    return received_http_events
+
+
+def photo_function_calls(backend: Backend) -> list[Any]:
+    """列出 Lambda 替身收到的所有呼叫（同步與非同步）裡，送給照片函式的那幾次
+
+    照片函式有兩種寫法：任務服務派送擷取 worker 時用函式名稱 EXTRACTION_FUNCTION_NAME，
+    照片函式自己的 ARN 是帶 alias 的 INVOKED_FUNCTION_ARN（後端 3.0.0 以前照片函式派送自己時用它）；兩種都算。
+
+    Args:
+        backend: install_backend_fakes 回傳的、接好替身的後端
+    """
+    photo_function_names = (EXTRACTION_FUNCTION_NAME, INVOKED_FUNCTION_ARN)
+    all_calls = [*backend.lambda_client.sync_invocations, *backend.lambda_client.invocations]
+    return [call for call in all_calls if call.function_name in photo_function_names]
+
+
+def assert_photo_function_not_called(test_case: Any, backend: Backend):
+    """檢查照片函式沒有被呼叫：沒有任何呼叫（同步或非同步）送給照片函式，打包服務也沒有被任何函式以 RequestResponse 呼叫過
+
+    給打包的測試用：打包請求與打包 worker 都直接交給打包服務的入口，照片函式不該參與。
+    後端 3.0.0 以前，照片函式是唯一會以 RequestResponse 同步呼叫打包服務的函式（轉送舊的打包 action 時），
+    所以打包服務沒有被同步呼叫過，就代表請求不是經照片函式轉送來的；3.0.0 起沒有任何函式同步呼叫打包服務。
+    改了照片函式的識別方式（例如 change 06 收回照片函式的自呼叫）時，只要改這裡。
+
+    Args:
+        test_case: 目前的測試（unittest.TestCase），用來斷言
+        backend: install_backend_fakes 回傳的、接好替身的後端
+    """
+    test_case.assertEqual(photo_function_calls(backend), [])
+    sync_calls = backend.lambda_client.sync_invocations
+    test_case.assertEqual([call for call in sync_calls if call.function_name == PACKAGER_FUNCTION_NAME], [])
 
 
 def install_backend_fakes(test_case) -> Backend:

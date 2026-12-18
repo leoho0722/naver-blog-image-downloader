@@ -38,6 +38,10 @@ _SYNC_CONNECT_TIMEOUT_SECONDS = 5
 # 這樣使用者已經收到逾時錯誤後，呼叫端不會還在白等
 _SYNC_READ_TIMEOUT_SECONDS = 25
 
+# 找出代理字元（U+D800 到 U+DFFF）的正規表示式：同步呼叫的內容含有它時不能以 UTF-8 編碼，
+# _serialize_sync_payload 改用非 ASCII 字元全部跳脫的寫法
+_SURROGATE_PATTERN = re.compile(r"[\ud800-\udfff]")
+
 # 被呼叫函式執行失敗時，放進例外訊息的回應內容最多保留幾個字，避免整段錯誤堆疊灌爆日誌
 _MAX_ERROR_DETAIL_CHARS = 500
 
@@ -436,10 +440,9 @@ def _serialize_sync_payload(payload: dict) -> str:
         要放進 Payload 的 JSON 文字；被呼叫端解析之後的內容和 payload 相同
     """
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    try:
-        # botocore 送出前會把文字以 UTF-8 編碼，先在這裡試一次，編不了就改用全部跳脫的寫法
-        text.encode("utf-8")
-    except UnicodeEncodeError:
+    # botocore 送出前會把文字以 UTF-8 編碼，編不了的只有代理字元（U+D800 到 U+DFFF）；
+    # 以正規表示式找它，不必為了檢查另外編碼出一份和內容一樣大的位元組（最多約 6 MB）
+    if _SURROGATE_PATTERN.search(text):
         return json.dumps(payload)
     return text
 

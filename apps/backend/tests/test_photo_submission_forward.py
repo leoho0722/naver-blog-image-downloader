@@ -555,6 +555,8 @@ class BusyJobServiceTests(ForwardTestCase):
 
     def test_use_the_same_busy_message_as_the_job_service(self):
         """照片函式的 503 說明和任務服務自己忙碌時回的說明是同一句：兩邊的常數相同，也等於 spec 寫的文字"""
+        # 刻意讀兩個模組的私有常數：照片函式不能匯入 routes.jobs（邊界測試看守），所以兩邊各寫一份，
+        # 只能由測試確認兩句一致；不為了測試把它們改成公開常數
         self.assertEqual(BUSY_MESSAGE, job_routes._SERVICE_BUSY_MESSAGE)
         self.assertEqual(BUSY_MESSAGE, photo_routes._SERVICE_BUSY_MESSAGE)
 

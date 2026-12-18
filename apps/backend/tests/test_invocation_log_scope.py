@@ -200,14 +200,21 @@ class PhotoFunctionLogScopeTest(LogScopeTestCase):
         """經照片函式送出一個帶指定 Idempotency-Key 的 POST /api/photos，確認任務服務替身的 HTTP 202 原樣回來
 
         範例表第 1 列的請求，也是每個情境最後一個呼叫（帶 key B）、取得基準筆數的呼叫。
-        照片函式不讀本文與標頭，轉送時把整個事件交給任務服務替身；替身對 HTTP 事件一律回 HTTP 202。
+        照片函式不讀本文與標頭，轉送時把整個事件交給任務服務替身；替身對 HTTP 事件一律回 HTTP 202，
+        並把收到的事件記進 self.forwarded_events（stand_in_for_job_service_http_events 的回傳值），這裡確認標頭與本文沒有被改動。
 
         Args:
             backend: 接上替身的後端
             idempotency_key: 請求的 Idempotency-Key 標頭的值
         """
+        received_before = len(self.forwarded_events)
         response = backend.request({"blog_url": BLOG_URL}, headers={"Idempotency-Key": idempotency_key})
         self.assertEqual(response["statusCode"], 202)
+        # 任務服務替身剛好多收到一個 HTTP 事件，就是照片函式原封不動轉來的這個請求
+        self.assertEqual(len(self.forwarded_events), received_before + 1)
+        forwarded = self.forwarded_events[-1]
+        self.assertEqual(forwarded["headers"], {"Idempotency-Key": idempotency_key})
+        self.assertEqual(json.loads(forwarded["body"]), {"blog_url": BLOG_URL})
 
     def forward_three_submissions_with_key_a(self, backend: Backend):
         """範例表第 1 列：三個帶 key A、本文是 {"blog_url": "https://blog.naver.com/user/1"} 的 POST /api/photos，每個都回 HTTP 202"""
@@ -262,7 +269,7 @@ class PhotoFunctionLogScopeTest(LogScopeTestCase):
         for earlier_name, send_earlier_invocations in earlier_invocations:
             with self.subTest(earlier=earlier_name):
                 backend = install_backend_fakes(self)
-                stand_in_for_job_service_http_events(backend)
+                self.forwarded_events = stand_in_for_job_service_http_events(backend)
 
                 helper.clear_logs()
                 with quiet_stdout():
@@ -295,7 +302,7 @@ class PhotoFunctionLogScopeTest(LogScopeTestCase):
         就是它的擷取 log：直接檢查請求帶的 logs，再確認存進 S3 的是同一份。
         """
         backend = install_backend_fakes(self)
-        stand_in_for_job_service_http_events(backend)
+        self.forwarded_events = stand_in_for_job_service_http_events(backend)
         backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS[:1])
         helper.clear_logs()
 

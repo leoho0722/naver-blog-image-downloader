@@ -24,7 +24,6 @@ from typing import Any
 from unittest import mock
 
 from flow_fakes import (
-    INVOKED_FUNCTION_ARN,
     SYNC_ARRANGED_CONTENT,
     SYNC_FUNCTION_ERROR,
     SYNC_RETURNED,
@@ -35,11 +34,10 @@ from flow_fakes import (
     response_body,
 )
 from flow_wiring import (
-    EXTRACTION_FUNCTION_NAME,
     JOB_SERVICE_FUNCTION_NAME,
-    PACKAGER_FUNCTION_NAME,
     Backend,
     Entry,
+    assert_photo_function_not_called,
     install_backend_fakes,
 )
 
@@ -191,31 +189,6 @@ def sync_calls_to(backend: Backend, function_name: str) -> list[SyncInvocation]:
     但看某一段的呼叫次數與內容，仍然要先依函式名稱篩選，才分得出這次呼叫送給哪一支函式。
     """
     return [call for call in backend.lambda_client.sync_invocations if call.function_name == function_name]
-
-
-def photo_function_calls(backend: Backend) -> list[Any]:
-    """列出 Lambda 替身收到的所有呼叫（同步與非同步）裡，送給照片函式的那幾次
-
-    照片函式有兩種寫法：任務服務派送擷取 worker 時用函式名稱 EXTRACTION_FUNCTION_NAME，
-    照片函式派送自己時用帶 alias 的 ARN INVOKED_FUNCTION_ARN；兩種都算。
-    """
-    photo_function_names = (EXTRACTION_FUNCTION_NAME, INVOKED_FUNCTION_ARN)
-    all_calls = [*backend.lambda_client.sync_invocations, *backend.lambda_client.invocations]
-    return [call for call in all_calls if call.function_name in photo_function_names]
-
-
-def assert_photo_function_not_called(test_case: unittest.TestCase, backend: Backend):
-    """檢查照片函式沒有被呼叫：沒有任何呼叫送給照片函式，打包服務也沒有被任何函式以 RequestResponse 呼叫過
-
-    照片函式是唯一可能以 RequestResponse 同步呼叫打包服務的函式（轉送打包請求時），
-    所以打包服務沒有被同步呼叫過，就代表請求不是由照片函式轉送來的。
-
-    Args:
-        test_case (unittest.TestCase): 目前的測試，用來斷言
-        backend (Backend): 已接上替身的後端
-    """
-    test_case.assertEqual(photo_function_calls(backend), [])
-    test_case.assertEqual(sync_calls_to(backend, PACKAGER_FUNCTION_NAME), [])
 
 
 def seed_completed_job(backend: Backend):

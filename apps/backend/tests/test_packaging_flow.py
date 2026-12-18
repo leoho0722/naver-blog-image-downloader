@@ -31,7 +31,6 @@ from urllib.parse import urlsplit
 
 from botocore.exceptions import ClientError
 from flow_fakes import (
-    INVOKED_FUNCTION_ARN,
     S3Call,
     api_request,
     event_json_lines,
@@ -40,11 +39,10 @@ from flow_fakes import (
     response_body,
 )
 from flow_wiring import (
-    EXTRACTION_FUNCTION_NAME,
     PACKAGER_FUNCTION_ARN,
-    PACKAGER_FUNCTION_NAME,
     Backend,
     Entry,
+    assert_photo_function_not_called,
     install_backend_fakes,
 )
 
@@ -764,20 +762,6 @@ class PackagingFlowTestCase(unittest.TestCase):
         """檢查所有 S3 呼叫用的都是同一個 bucket，而且符合 S3_BUCKET_NAME 的預設規則"""
         self.assertEqual(backend.s3.buckets_used(), {expected_bucket_name()})
 
-    def assert_photo_function_not_called(self, backend: Backend):
-        """檢查照片函式沒有被呼叫：沒有任何呼叫（同步或非同步）送給照片函式，打包服務也沒有被任何函式以 RequestResponse 呼叫過
-
-        照片函式有兩種寫法：任務服務派送擷取 worker 時用函式名稱 EXTRACTION_FUNCTION_NAME，
-        照片函式自己的 ARN 是帶 alias 的 INVOKED_FUNCTION_ARN；兩種都算。
-        後端 3.0.0 以前，照片函式是唯一會以 RequestResponse 同步呼叫打包服務的函式（轉送舊的打包 action 時），
-        所以打包服務沒有被同步呼叫過，就代表請求不是經照片函式轉送來的。
-        """
-        photo_function_names = (EXTRACTION_FUNCTION_NAME, INVOKED_FUNCTION_ARN)
-        sync_calls = backend.lambda_client.sync_invocations
-        all_calls = [*sync_calls, *backend.lambda_client.invocations]
-        self.assertEqual([call for call in all_calls if call.function_name in photo_function_names], [])
-        self.assertEqual([call for call in sync_calls if call.function_name == PACKAGER_FUNCTION_NAME], [])
-
     def submit_package(self, backend: Backend, indices: list[int] | None = None) -> tuple[str, str]:
         """送出打包請求並確認回 HTTP 202，回傳新打包的 package_id 與 cache key
 
@@ -785,7 +769,7 @@ class PackagingFlowTestCase(unittest.TestCase):
         """
         response = request_package(backend, JOB_ID, indices)
         self.assertEqual(response["statusCode"], 202)
-        self.assert_photo_function_not_called(backend)
+        assert_photo_function_not_called(self, backend)
         package_id = response_body(response)["package_id"]
         cache_key = backend.s3.read_json(package_state_key(package_id))["cache_key"]
         return package_id, cache_key
@@ -843,7 +827,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         for write in writes:
             self.assertLess(write.sequence, invocation.sequence)
         # 請求直接交給打包服務的入口：照片函式沒有轉送，也沒有被呼叫
-        self.assert_photo_function_not_called(backend)
+        assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Create a new package job
@@ -1079,7 +1063,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(len(backend.s3.calls_to("get_object", state_key)), 1)
         self.assertEqual(backend.s3.written_keys(), writes_before)
         self.assertEqual(len(backend.lambda_client.invocations), 1)
-        self.assert_photo_function_not_called(backend)
+        assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Reject indices that are not integers
@@ -1106,7 +1090,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 self.assertEqual(backend.s3.calls, [])
                 self.assertEqual(backend.s3.keys("packages/"), [])
                 self.assertEqual(backend.lambda_client.invocations, [])
-                self.assert_photo_function_not_called(backend)
+                assert_photo_function_not_called(self, backend)
 
     # spectra-scenario: backend-image-packaging / Package request with missing job_id
     def test_reject_package_request_without_job_id(self):
@@ -1119,7 +1103,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(response_body(response), {"error": MISSING_JOB_ID_MESSAGE})
         self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.lambda_client.invocations, [])
-        self.assert_photo_function_not_called(backend)
+        assert_photo_function_not_called(self, backend)
 
     # spectra-scenario: backend-image-packaging / Reject a malformed package request
     # spectra-scenario: backend-image-packaging / Reject a malformed package request / Rejected package requests
@@ -1178,7 +1162,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(backend.s3.written_keys(), [])
         self.assertEqual(backend.s3.keys(), [])
         self.assertEqual(backend.lambda_client.invocations, [])
-        self.assert_photo_function_not_called(backend)
+        assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job
@@ -1216,7 +1200,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 # 沒有建立新的打包文件或快取索引，也沒有再派送 worker（只剩一開始建立舊打包時派送的那一次）
                 self.assert_no_s3_changes(backend, writes_before, documents_before)
                 self.assertEqual(len(backend.lambda_client.invocations), 1)
-                self.assert_photo_function_not_called(backend)
+                assert_photo_function_not_called(self, backend)
                 self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Query processing package
@@ -1237,7 +1221,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(backend.s3.calls_to("generate_presigned_url"), [])
         self.assert_no_s3_changes(backend, writes_before, documents_before)
         self.assertEqual(len(backend.lambda_client.invocations), 1)
-        self.assert_photo_function_not_called(backend)
+        assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Query completed package
@@ -1314,7 +1298,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 self.assertEqual(response_body(response), expected_body)
                 self.assert_no_s3_changes(backend, writes_before, documents_before)
                 self.assertEqual(len(backend.lambda_client.invocations), 1)
-                self.assert_photo_function_not_called(backend)
+                assert_photo_function_not_called(self, backend)
                 self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Query non-existent package
@@ -1333,7 +1317,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(backend.s3.written_keys(), [])
         self.assertEqual(backend.s3.keys(), [])
         self.assertEqual(backend.lambda_client.invocations, [])
-        self.assert_photo_function_not_called(backend)
+        assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Query without a package ID
@@ -1366,7 +1350,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
                 self.assertEqual(backend.s3.calls, [])
                 self.assertEqual(backend.s3.read_json(package_key), stored_package)
                 self.assertEqual(backend.lambda_client.invocations, [])
-                self.assert_photo_function_not_called(backend)
+                assert_photo_function_not_called(self, backend)
 
     # spectra-scenario: backend-image-packaging / End the invocation when storage fails
     def test_end_the_status_query_with_an_error_when_storage_fails(self):
@@ -1383,7 +1367,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         self.assertEqual(len(backend.s3.calls_to("get_object", package_key)), 1)
         self.assertEqual(backend.s3.written_keys(), [])
         self.assertEqual(backend.lambda_client.invocations, [])
-        self.assert_photo_function_not_called(backend)
+        assert_photo_function_not_called(self, backend)
 
 
 class PackageWorkerFlowTest(PackagingFlowTestCase):
