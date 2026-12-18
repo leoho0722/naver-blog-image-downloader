@@ -227,7 +227,7 @@ tests:
 ---
 ### Requirement: Test extraction infrastructure can be provisioned independently
 
-CloudFormation SHALL provision a shared private S3 bucket from the photo storage template, the Python test Lambda function and its execution role from the shared photo resources template, and the Go test Lambda function and its distinct execution role from the AI parser template, all with `Environment` set to `test`. The test API Gateway SHALL be its own stack and SHALL route `/api/photos/agent` to the Go function exported by the test AI parser stack. The stacks SHALL take both test container images as inputs, configure the Python function to use the test bucket by importing its name from the test photo storage stack and the Go function to reach jobs through the test job service by importing `test-JobServiceFunctionArn`, and output the two function ARNs and the bucket name. An operator SHALL be able to update the test stacks either locally or through the manually triggered test deployment workflow. The roles SHALL limit asynchronous invocation to their respective function; the Python role SHALL limit data access to the test bucket, and the Go role SHALL allow no S3 action and SHALL allow `lambda:InvokeFunction` only on its own function and the test job service function. The test web origin SHALL be able to retrieve a ZIP using its signed S3 URL. The Go function SHALL receive the Anthropic credential only as the ARN of a Secrets Manager secret in `ANTHROPIC_SECRET_ARN`, SHALL read the `ANTHROPIC_API_KEY` field of that secret during initialization and, after a transient read failure, SHALL retry the read on a later invocation no more than once per cooldown period. A read rejected because the secret does not exist, access is denied, or the request is invalid SHALL be a permanent configuration error that is not retried, and its role SHALL allow `secretsmanager:GetSecretValue` only on that secret. The function configuration SHALL NOT contain the API key. The model written in the AI parser template SHALL be an identifier that the Go parser accepts.
+CloudFormation SHALL provision a shared private S3 bucket from the photo storage template, the Python test Lambda function and its execution role from the shared photo resources template, and the Go test Lambda function and its distinct execution role from the AI parser template, all with `Environment` set to `test`. The test API Gateway SHALL be its own stack and SHALL route `/api/photos/agent` to the Go function exported by the test AI parser stack. The stacks SHALL take both test container images as inputs, configure the Python function to use the test bucket by importing its name from the test photo storage stack and the Go function to reach jobs through the test job service by importing `test-JobServiceFunctionArn`, and output the two function ARNs and the bucket name. An operator SHALL be able to update the test stacks either locally or through the manually triggered test deployment workflow. The Python role SHALL allow `lambda:InvokeFunction` only on its own function, the test packaging service function, and the test job service function, and SHALL limit data access to the test bucket; the Go role SHALL allow no S3 action and SHALL allow `lambda:InvokeFunction` only on its own function and the test job service function. The test web origin SHALL be able to retrieve a ZIP using its signed S3 URL. The Go function SHALL receive the Anthropic credential only as the ARN of a Secrets Manager secret in `ANTHROPIC_SECRET_ARN`, SHALL read the `ANTHROPIC_API_KEY` field of that secret during initialization and, after a transient read failure, SHALL retry the read on a later invocation no more than once per cooldown period. A read rejected because the secret does not exist, access is denied, or the request is invalid SHALL be a permanent configuration error that is not retried, and its role SHALL allow `secretsmanager:GetSecretValue` only on that secret. The function configuration SHALL NOT contain the API key. The model written in the AI parser template SHALL be an identifier that the Go parser accepts.
 
 #### Scenario: Provision test workers and storage from source control
 
@@ -247,10 +247,16 @@ CloudFormation SHALL provision a shared private S3 bucket from the photo storage
 - **WHEN** an operator stores a new key value in the same secret and a new execution environment starts
 - **THEN** the new execution environment uses the new key without a stack update
 
+#### Scenario: Limit what the test Python role can invoke
+
+- **GIVEN** the shared photo resources template deployed with `Environment` set to `test`
+- **WHEN** an operator reads the policies of the Python test role
+- **THEN** `lambda:InvokeFunction` is allowed only on the Python test function, the test packaging service function, and the test job service function, each by its unqualified ARN and by its qualified ARNs
+
 
 <!-- @trace
-source: 02-switch-go-to-job-service
-updated: 2026-12-17
+source: 03-move-extraction-worker-to-job-service
+updated: 2026-12-18
 code:
   - .github/workflows/deploy-test.yml
   - .github/workflows/platform-cd.yml
@@ -269,7 +275,19 @@ code:
   - apps/backend-go/submission.go
   - apps/backend-go/worker.go
   - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/jobs/api.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/errors.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - contracts/job/README.md
   - contracts/job/operations.json
@@ -302,6 +320,18 @@ tests:
   - apps/backend-go/secret_test.go
   - apps/backend-go/submission_test.go
   - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_workers.py
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/aiparser/helpers_test.go

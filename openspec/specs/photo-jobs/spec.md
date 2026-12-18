@@ -111,3 +111,68 @@ tests:
   - apps/backend/tests/test_malformed_request_body.py
   - apps/web/src/__tests__/lib/services/url-validator.test.ts
 -->
+
+---
+### Requirement: Each photo job runs its extraction at most once
+
+Each photo job, AI or regular, SHALL be extracted by at most one worker run. Before a worker reads the article of a job, it SHALL claim the job through the job service's `claim` operation with a claim token that it creates for that run alone, and a run that does not get the job back from `claim` SHALL NOT read the article, call a model, or start a browser. The Go worker and the Python extraction worker SHALL each create a new random lowercase UUID version 4 as the claim token for every run, and SHALL record the Lambda request id of the run separately as `request_id`, so that a run started by Lambda delivering the same worker event again gets `already_claimed` and ends without extracting. A job whose claiming run ended without publishing a result, for example because it ran out of memory, SHALL stay `processing` until its deadline, after which the job service settles it to `failed` with the timeout message of its parser.
+
+#### Scenario: Do not extract a job again for a repeated worker event
+
+- **GIVEN** a stored `processing` job of the listed parser that an earlier run claimed with another claim token and that has not reached its deadline
+- **WHEN** Lambda delivers the same worker event again to the listed worker
+- **THEN** the worker's `claim` returns `already_claimed`, and the worker reads no article, starts no browser, calls no model, and sends no `complete` or `fail` for the job
+
+##### Example: Repeated worker events
+
+| Parser | Worker |
+| --- | --- |
+| `ai` | the Go worker of `POST /api/photos/agent` |
+| `regular` | the Python extraction worker in the photo function |
+
+#### Scenario: Settle a job whose only run stopped early
+
+- **GIVEN** a stored `processing` regular job with `expires_at` 1900000300, claimed at 1900000001 by a run that stopped without publishing a result
+- **WHEN** a client reads the job at 1900000300 through `GET /api/jobs/{job_id}`
+- **THEN** the job is `failed` with `errors: ["照片擷取逾時，請重新提交文章。"]`
+
+<!-- @trace
+source: 03-move-extraction-worker-to-job-service
+updated: 2026-12-18
+code:
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/jobs/api.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/errors.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
+  - apps/backend/uv.lock
+  - infra/README.md
+  - infra/photo-resources.yaml
+tests:
+  - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_workers.py
+  - infra/contract/shared/photo_resources_test.go
+-->

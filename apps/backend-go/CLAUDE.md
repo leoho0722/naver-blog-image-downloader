@@ -170,7 +170,7 @@ filter event = "job_result_failed" and op = "complete"
 
 `complete` 與 `fail` 是非同步呼叫，Go 這邊只記得到 `queued`。結果有沒有寫進任務，要看任務服務的 `job_result_ignored` 與 `job_result_failed`，以及它的 Lambda 指標 `Throttles`、`Errors`、`AsyncEventsDropped`；三個訊號的意義與日常檢查見 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「觀察被丟掉的付費結果」。
 
-被丟掉的付費結果的查詢要帶 `parser = "ai"`：Python 的擷取 worker 改經任務服務之後（後端 2.5.0），一般任務也會送 `complete`，結果拖過期限時任務服務一樣印 `job_result_ignored`，但那不是付費結果。一般任務的同類紀錄（`parser` 是 `regular`，或 03 之前由照片函式建立、沒有 `parser` 欄位而記成 `null` 的任務）不在這個查詢裡，另外看（拿掉 `parser = "ai"` 條件、以 `stats count() by parser` 分組即可）；量多代表一般任務的擷取常拖過期限。
+被丟掉的付費結果的查詢要帶 `parser = "ai"`：Python 的擷取 worker 改經任務服務之後（後端 2.5.0），一般任務也會送 `complete`，結果拖過期限時任務服務一樣印 `job_result_ignored`，但那不是付費結果。一般任務的同類紀錄不在這個查詢裡（change 04 讓提交改由任務服務接收之前，一般任務都由照片函式舊的 `create` 建立、沒有 `parser` 欄位，記成 `null`；任務服務的提交建立的一般任務才記成 `regular`，所以 04 之前不能用 `parser = "regular"` 篩選），另外看（拿掉 `parser = "ai"` 條件、以 `stats count() by parser` 分組即可）；量多代表一般任務的擷取常拖過期限。
 
 ### 環境變數
 
