@@ -196,17 +196,37 @@ class LogScopeTestCase(unittest.TestCase):
 class PhotoFunctionLogScopeTest(LogScopeTestCase):
     """照片函式（app.lambda_handler）：每次呼叫只留下這一次呼叫的紀錄，擷取 worker 的 log 只有 worker 自己的紀錄"""
 
+    # 任務服務替身收到的 HTTP 事件清單；只由 install_backend_with_job_service_stand_in 設定，還沒設定時是 None
+    forwarded_events: list[dict] | None = None
+
+    def install_backend_with_job_service_stand_in(self) -> Backend:
+        """建立接好替身的後端，把任務服務換成只回 HTTP 202 的替身，並把替身收到的事件清單存進 self.forwarded_events
+
+        forward_submission 要讀這份清單，所以會呼叫它的測試一律用這個方法建立後端，不要自己呼叫 install_backend_fakes。
+
+        Returns:
+            接好替身的後端
+        """
+        backend = install_backend_fakes(self)
+        self.forwarded_events = stand_in_for_job_service_http_events(backend)
+        return backend
+
     def forward_submission(self, backend: Backend, idempotency_key: str):
         """經照片函式送出一個帶指定 Idempotency-Key 的 POST /api/photos，確認任務服務替身的 HTTP 202 原樣回來
 
         範例表第 1 列的請求，也是每個情境最後一個呼叫（帶 key B）、取得基準筆數的呼叫。
         照片函式不讀本文與標頭，轉送時把整個事件交給任務服務替身；替身對 HTTP 事件一律回 HTTP 202，
         並把收到的事件記進 self.forwarded_events（stand_in_for_job_service_http_events 的回傳值），這裡確認標頭與本文沒有被改動。
+        後端要用 install_backend_with_job_service_stand_in 建立，否則失敗訊息會指出這一點。
 
         Args:
             backend: 接上替身的後端
             idempotency_key: 請求的 Idempotency-Key 標頭的值
         """
+        self.assertIsNotNone(
+            self.forwarded_events,
+            "先以 install_backend_with_job_service_stand_in 建立後端，才有任務服務替身收到的事件清單",
+        )
         received_before = len(self.forwarded_events)
         response = backend.request({"blog_url": BLOG_URL}, headers={"Idempotency-Key": idempotency_key})
         self.assertEqual(response["statusCode"], 202)
@@ -268,8 +288,7 @@ class PhotoFunctionLogScopeTest(LogScopeTestCase):
         )
         for earlier_name, send_earlier_invocations in earlier_invocations:
             with self.subTest(earlier=earlier_name):
-                backend = install_backend_fakes(self)
-                self.forwarded_events = stand_in_for_job_service_http_events(backend)
+                backend = self.install_backend_with_job_service_stand_in()
 
                 helper.clear_logs()
                 with quiet_stdout():
@@ -301,8 +320,7 @@ class PhotoFunctionLogScopeTest(LogScopeTestCase):
         擷取替身要先安排好結果，否則替身在測試結束時會檢查失敗。worker 送給任務服務的 save_extraction_log 請求，
         就是它的擷取 log：直接檢查請求帶的 logs，再確認存進 S3 的是同一份。
         """
-        backend = install_backend_fakes(self)
-        self.forwarded_events = stand_in_for_job_service_http_events(backend)
+        backend = self.install_backend_with_job_service_stand_in()
         backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS[:1])
         helper.clear_logs()
 

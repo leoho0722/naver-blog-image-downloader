@@ -646,6 +646,7 @@ class FailedForwardTests(ForwardTestCase):
         )
         for failure in failures:
             with self.subTest(kind=failure.kind), mock.patch.object(photo_routes, "invoke_sync", side_effect=failure):
+                self.reset()
                 error, output = self.capture_error(
                     workers.ServiceCallFailure, self.backend.request, SUBMISSION_BODY, headers=SUBMISSION_HEADERS
                 )
