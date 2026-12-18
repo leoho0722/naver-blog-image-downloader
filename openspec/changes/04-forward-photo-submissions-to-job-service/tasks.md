@@ -78,7 +78,7 @@
 
 ## 2. 演練、合併門檻與上線
 
-- [ ] 2.1 [after: 1.6] 在測試環境演練，做法見設計「演練、合併門檻與上線」。
+- [x] 2.1 [after: 1.6] 在測試環境演練，做法見設計「演練、合併門檻與上線」。
   - **部署**：以 Deploy Test 部署分支，執行 `gh workflow disable deploy-test.yml`。
   - **操作**：用 Claude in Chrome 從本機 Web 開發伺服器（指向測試 API）完成：
     - 一般任務與 AI 任務。
@@ -96,6 +96,36 @@
   - 帶 `action` 的請求得到 400 與「這次送出的內容無法處理，請重新整理頁面後再試一次。」。
   - 照片函式沒有 `submission_forward` 的失敗。
   - 任務服務的 `job_result_ignored`（`op = "complete"`）與 `job_result_failed` 都是 0 筆。
+  **演練紀錄（UTC 2026-12-18 12:57–13:01，分支 `5eeffaa`；帳號 ID、API 主機、bucket 名稱與 ARN 遮蔽，預先簽名網址不記錄）**：
+
+  - **部署**：Deploy Test run 50298439345（輸入 `feat/forward-photo-submissions-to-job-service`，解析為 `5eeffaa`）成功：建置映像 12:48:01–12:50:15、部署 12:50:23–12:55:54；三支 Python 函式（`test-photo-resources-python-photo-parser`、`-python-jobs`、`-python-packager`）都是 `Successful`，CodeSha256 相同（`b382d88c…`）。之後執行 `gh workflow disable deploy-test.yml`（狀態 `disabled_manually`），合併後恢復。模板沒有改，所以沒有另外用分支模板更新 stack。
+  - **Web 的來源**：本機 vite 開發伺服器缺 LeoKit 套件（`node_modules/@leoho0722` 不存在）而無法載入，改用和 03 演練相同的本機 preview 容器 `naver-web-test-preview`（`http://localhost:4173/app`）。它的建置是 12-16 23:58（本地時間）的 `apps/web` 1.9.0，之後 `apps/web` 只改過測試檔；建置指向測試 API（`<api>`），送 `Idempotency-Key`、用 `/api/jobs` 與 `/api/packages`，程式裡沒有 `action`。
+  - **Web 操作**（Claude in Chrome；下載網址在頁面內換成 `#zip-ready`，ZIP 只在頁面內讀取，擁有者的下載資料夾沒有新增 ZIP）：
+    1. 一般任務 `8ab80d4c`（冷），網址 `https://m.blog.naver.com/edament/224238392216`：`POST /api/photos` 202，6,446 ms；202 之後約 9.5 s `completed`、23 張（輪詢 3 次，91–106 ms）。打包全部：`POST /api/packages` 1,589 ms，約 8.7 s 後完成，ZIP 23 個檔案、82,847,249 bytes。
+    2. AI 任務 `ddd6fe07`，網址 `https://m.blog.naver.com/danharutravel/224192039897`：`POST /api/photos/agent` 202，1,104 ms；202 之後約 6.2 s `completed`、8 張（輪詢 2 次，86–103 ms）。打包全部：`POST /api/packages` 523 ms，約 3.6 s 後完成，ZIP 8 個檔案、2,920,114 bytes。
+    3. 不存在的文章 `6489ed55`（一般任務，熱），網址 `https://blog.naver.com/edament/999999999999`：`POST /api/photos` 202，399 ms；約 6.2 s `completed`、34 張（Naver 對不存在的文章編號顯示部落格的其他文章，和 02、03 演練相同，既有行為）。
+    4. 舊頁面的請求：同一個分頁以 `fetch` 送 `{"action": "status", "job_id": "8ab80d4c-…"}`（`Content-Type: application/json`，不帶 `Idempotency-Key`）到 `POST /api/photos`：HTTP 400，本文 `{"error": "這次送出的內容無法處理，請重新整理頁面後再試一次。"}`，177 ms；瀏覽器讀得到狀態碼與本文（CORS 放行），回應不帶 `Cache-Control`；任務 `8ab80d4c` 之後仍是 `completed`，沒有改動。
+    5. 錯誤訊息：部落格首頁 `https://blog.naver.com/edament` 由 Web 在送出前擋下，畫面顯示「請貼上單篇 Naver Blog 文章的網址」，沒有送出任何 API 請求。
+    - 截圖：每一步都截圖檢視（輸入頁、處理中、兩個相簿、兩個「打包好了！」對話框、首頁網址的錯誤訊息）；依本任務不錄 GIF。
+    - 網路請求：API 請求共 16 個，全部成功（`POST /api/photos` 202、202、400；`GET /api/jobs/{job_id}` 7 次 200；`POST /api/photos/agent` 202；`POST /api/packages` 2 次；`GET /api/packages/{package_id}` 3 次），主機記為 `<api>`。兩個提交的 `job_id` 就是 Web 產生的 `Idempotency-Key`（任務服務以它當任務 ID），代表標頭有送到。瀏覽器工具看不到預檢請求，另以終端機送 `OPTIONS`（`Origin: http://localhost:4173`、要求 `POST` 與 `content-type,idempotency-key`）到 `/api/photos`、`/api/photos/agent`、`/api/packages`：三條都回 204，`access-control-allow-origin: http://localhost:4173`、`allow-methods: GET,POST`、`allow-headers: content-type,idempotency-key`。
+    - console：只有瀏覽器擴充功能自己的訊息，Web 沒有任何錯誤或警告。
+  - **照片函式**（`submission_forward` 共 3 行，`outcome` 都是 `ok`）：
+    - 冷啟動的轉送 2,035 ms（`http_status` 202，任務服務也是冷啟動）；熱的轉送 289 ms（202）；帶 `action` 的請求 63 ms（400）。
+    - REPORT：冷啟動 Init Duration 3,819.58 ms、轉送那次 Duration 2,037.91 ms、90 MB；熱的轉送 291.24 ms；帶 `action` 的轉送 65.82 ms。擷取 worker Duration 8,590.91 ms（23 張）、5,091.73 ms（34 張），Max Memory Used 681–691 MB。
+    - `job_service_call`：`claim` ok 2 次（140–154 ms）、`save_extraction_log` ok 2 次（198–238 ms）、`complete` queued 2 次（60–89 ms）。
+    - 錯誤日誌（`[ERROR]`、Traceback、`Task timed out`、`AccessDenied`、`Runtime.`）0 筆；結構化事件只有 `extraction_resources` 4 行，`extraction_skipped`、`extraction_rejected`、`extraction_log_not_saved`、`result_too_large`、`worker_event_ignored` 都是 0 筆。指標 Invocations 5、Errors 0、Throttles 0、AsyncEventsDropped 0。
+  - **任務服務**：
+    - 冷啟動處理 `POST /api/photos`（request `9d249d87`）：Init Duration 1,185.92 ms、Duration 304.15 ms，合計約 1.5 s，低於 02 設計的 5 s 門檻，不必調高逾時與派送的讀取逾時，這個 change 維持模板不改。之後另一個執行環境冷啟動一次（Init 541.15 ms）。
+    - Duration：熱呼叫 1.52–229.56 ms（`POST /api/photos` 的熱提交含派送 229.56 ms），Max Memory Used 81–85 MB。
+    - 錯誤日誌 0 筆；`job_result_ignored`、`job_result_failed`、`http_route_unknown`、`dispatch_failure` 都是 0 筆；`submit_rejected` 1 筆（`http_status` 400、`reason` `invalid_request`，就是帶 `action` 的那次）。指標 Invocations 24、Errors 0、Throttles 0、AsyncEventsDropped 0。
+  - **任務文件**（以 `naver-readonly` 唯讀讀取）：
+    - `8ab80d4c` 與 `6489ed55`：`parser` 是 `regular`、`blog_url` 是正規網址（桌面版主機）、`expires_at - created_at` 是 480、`dispatch_confirmed_at` 是 `null`（一般任務不確認派送）、有 `worker_claimed_at` 與 `worker_claim_token`、`completed`。
+    - `ddd6fe07`：`parser` 是 `ai`、期限 480 秒、`dispatch_confirmed_at` 有值、`completed`、8 張。
+  - **Go**：提交 Init 360.69 ms、Duration 335.33 ms、39 MB；worker Duration 4,001.14 ms、42 MB。`job_service_call`：`create` 185 ms、`confirm_dispatch` 104 ms、`claim` 112 ms 都是 ok，`complete` queued 27 ms。`model_call` 是 `success`，`job_summary` 的 `selection_source` 是 `model`、`model_selected_count` 8。沒有 ERROR、WARN、panic。
+  - **打包服務**：Init Duration 709.23 ms、564.64 ms；23 張打包的 worker Duration 7,127.09 ms、350 MB；8 張的 900.08 ms、108 MB；`get_packageable` ok 4 次（82–194 ms，平均 132.25 ms）。錯誤日誌、`image_host_blocked`、`package_log_not_saved` 都是 0 筆。
+
+  驗證結果：一般任務與 AI 任務都 `completed`、打包完成；一般任務的 `expires_at` 是 `created_at` 加 480；帶 `action` 的請求得到 400 與「這次送出的內容無法處理，請重新整理頁面後再試一次。」；照片函式的 `submission_forward` 沒有 `ok` 以外的 `outcome`；任務服務的 `job_result_ignored`（`op = "complete"`）與 `job_result_failed` 都是 0 筆；任務服務冷啟動處理 `POST /api/photos` 約 1.5 s，沒有超過 5 s 門檻。
+
 - [ ] 2.2 [after: 2.1] 依設計「合併前以 legacy_action_request 確認舊頁面已經走完」，在 PR 合併前以 `naver-readonly` 唯讀查正式環境照片函式的日誌群組：以 Logs Insights 查 `event = "legacy_action_request"`，以 UTC 日為單位計數並依 `action` 分組，範圍是 03 上線之後、日誌保留期內的每一天。
 
   沒過門檻就不合併，隔天再查；03 上線滿 14 天仍沒過就回報擁有者。
