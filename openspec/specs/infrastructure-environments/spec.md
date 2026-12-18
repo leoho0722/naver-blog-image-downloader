@@ -8,7 +8,7 @@ Define the test and production AWS environments with version-controlled CloudFor
 
 ### Requirement: Environments are defined by shared templates
 
-The repository SHALL define the photo bucket, the photo resources, and the HTTP API of both environments with the same three CloudFormation templates, namely the photo storage template and the API Gateway template of the platform release line and the photo resources template, selected by an `Environment` parameter that accepts only `test` and `prod`, and SHALL define the Go AI parser function, its role, its log group, and access to the Anthropic secret only in a separate AI parser template. The photo storage template SHALL define the photo bucket, SHALL contain only Amazon S3 resources, and SHALL export the bucket name as `<environment>-PhotoBucketName`; the photo resources template SHALL NOT define an S3 bucket and SHALL obtain the bucket name only by importing that export, so the photo storage stack of an environment SHALL exist before its photo resources stack is created or updated; the AI parser template SHALL NOT define or reference any S3 bucket and SHALL reach jobs only through the import of `<environment>-JobServiceFunctionArn`, so the photo resources stack of an environment SHALL exist before its AI parser stack is created or updated. The API Gateway template SHALL own every route of its API: the `/api/photos/agent` route, its integration, and its invoke permission SHALL exist in every environment without a parameter that turns them off, and SHALL reach the Go function through the AI parser stack's export, so the AI parser stack of an environment SHALL exist before its API Gateway stack is created or updated. The API Gateway template SHALL also define, in every environment without a parameter that turns them off, the job status route `GET /api/jobs/{job_id}`, which SHALL reach the job service function through the import of `<environment>-JobServiceFunctionArn`, and the package routes `POST /api/packages` and `GET /api/packages/{package_id}`, which SHALL reach the packaging service function through the import of `<environment>-PackagerFunctionArn`, so the photo resources stack of an environment SHALL exist before its API Gateway stack is created or updated. Every route of the API SHALL use the method `GET` or `POST`, never `ANY`, and SHALL have its own integration and its own invoke permission; the source ARN of an invoke permission SHALL end with the route's path in which every path parameter is replaced by `*`. The photo resources template SHALL NOT contain any Go resource, and the Backend CD workflow SHALL NOT deploy the AI parser template. The photo resources template SHALL define, in every environment, the photo function that serves `POST /api/photos`, a packaging service function, and a job service function, all three running the same Python container image given by the template's single image parameter, the packaging service and the job service each through its own image command, each function with its own execution role and log group; the packaging service function SHALL be named after the stack with the suffix `-python-packager`, the job service function SHALL be named after the stack with the suffix `-python-jobs`, and the template SHALL export their ARNs as `<environment>-PackagerFunctionArn` and `<environment>-JobServiceFunctionArn`. In every environment, the packaging service function SHALL receive the name of the job service function of the same stack as `JOB_SERVICE_FUNCTION_NAME`, and no other function of the photo resources template SHALL receive that variable. In every environment, the packaging service function SHALL receive the same approved image hosts as the Go function, and the photo function SHALL NOT receive the approved image hosts. Values fixed by design, namely the model, the approved image hosts, throttling limits, memory, and timeout, SHALL be written in the templates rather than passed as parameters. The public parameters of each stack SHALL be kept in a version-controlled parameter file that every deployment passes explicitly, and only values that embed an account ID or must stay private SHALL be kept from the previous deployment of a stack. The templates and parameter files SHALL NOT contain an AWS account ID or an ARN that embeds an account ID. Resources that hold data or carry an external identifier SHALL be kept when their stack is deleted or they are replaced, except that a newly created resource SHALL be removed when the stack operation that created it rolls back; routes, integrations, and invoke permissions SHALL be deleted together with their template definition.
+The repository SHALL define the photo bucket, the photo resources, and the HTTP API of both environments with the same three CloudFormation templates, namely the photo storage template and the API Gateway template of the platform release line and the photo resources template, selected by an `Environment` parameter that accepts only `test` and `prod`, and SHALL define the Go AI parser function, its role, its log group, and access to the Anthropic secret only in a separate AI parser template. The photo storage template SHALL define the photo bucket, SHALL contain only Amazon S3 resources, and SHALL export the bucket name as `<environment>-PhotoBucketName`; the photo resources template SHALL NOT define an S3 bucket and SHALL obtain the bucket name only by importing that export, so the photo storage stack of an environment SHALL exist before its photo resources stack is created or updated; the AI parser template SHALL NOT define or reference any S3 bucket and SHALL reach jobs only through the import of `<environment>-JobServiceFunctionArn`, so the photo resources stack of an environment SHALL exist before its AI parser stack is created or updated. The API Gateway template SHALL own every route of its API: the `/api/photos/agent` route, its integration, and its invoke permission SHALL exist in every environment without a parameter that turns them off, and SHALL reach the Go function through the AI parser stack's export, so the AI parser stack of an environment SHALL exist before its API Gateway stack is created or updated. The API Gateway template SHALL also define, in every environment without a parameter that turns them off, the job status route `GET /api/jobs/{job_id}`, which SHALL reach the job service function through the import of `<environment>-JobServiceFunctionArn`, and the package routes `POST /api/packages` and `GET /api/packages/{package_id}`, which SHALL reach the packaging service function through the import of `<environment>-PackagerFunctionArn`, so the photo resources stack of an environment SHALL exist before its API Gateway stack is created or updated. Every route of the API SHALL use the method `GET` or `POST`, never `ANY`, and SHALL have its own integration and its own invoke permission; the source ARN of an invoke permission SHALL end with the route's path in which every path parameter is replaced by `*`. The photo resources template SHALL NOT contain any Go resource, and the Backend CD workflow SHALL NOT deploy the AI parser template. The photo resources template SHALL define, in every environment, the photo function that serves `POST /api/photos`, a packaging service function, and a job service function, all three running the same Python container image given by the template's single image parameter, the packaging service and the job service each through its own image command, each function with its own execution role and log group; the packaging service function SHALL be named after the stack with the suffix `-python-packager`, the job service function SHALL be named after the stack with the suffix `-python-jobs`, and the template SHALL export their ARNs as `<environment>-PackagerFunctionArn` and `<environment>-JobServiceFunctionArn`. In every environment, the packaging service function and the photo function SHALL each receive the name of the job service function of the same stack as `JOB_SERVICE_FUNCTION_NAME`, and the job service function SHALL NOT receive that variable. In every environment, the packaging service function SHALL receive the same approved image hosts as the Go function, and the photo function SHALL NOT receive the approved image hosts. Values fixed by design, namely the model, the approved image hosts, throttling limits, memory, and timeout, SHALL be written in the templates rather than passed as parameters. The public parameters of each stack SHALL be kept in a version-controlled parameter file that every deployment passes explicitly, and only values that embed an account ID or must stay private SHALL be kept from the previous deployment of a stack. The templates and parameter files SHALL NOT contain an AWS account ID or an ARN that embeds an account ID. Resources that hold data or carry an external identifier SHALL be kept when their stack is deleted or they are replaced, except that a newly created resource SHALL be removed when the stack operation that created it rolls back; routes, integrations, and invoke permissions SHALL be deleted together with their template definition.
 
 #### Scenario: Deploy the test environment from the templates
 
@@ -74,7 +74,7 @@ The repository SHALL define the photo bucket, the photo resources, and the HTTP 
 #### Scenario: Define the job service in the photo resources template
 
 - **WHEN** the photo resources template is evaluated with the test and with the production parameter file
-- **THEN** the job service function overrides the image command with `job_service_app.lambda_handler`, has no `IMAGE_HOSTS` and no `PACKAGER_FUNCTION_NAME`, has `S3_BUCKET_NAME` from the import of `<environment>-PhotoBucketName`, uses 1024 MB of memory and a 10-second timeout, writes to the log group `/aws/lambda/<stack>-python-jobs`, the packaging service function's `JOB_SERVICE_FUNCTION_NAME` names it, and the outputs export `<environment>-JobServiceFunctionArn`
+- **THEN** the job service function overrides the image command with `job_service_app.lambda_handler`, has no `IMAGE_HOSTS` and no `PACKAGER_FUNCTION_NAME`, has `S3_BUCKET_NAME` from the import of `<environment>-PhotoBucketName`, uses 1024 MB of memory and a 10-second timeout, writes to the log group `/aws/lambda/<stack>-python-jobs`, the `JOB_SERVICE_FUNCTION_NAME` of the packaging service function and of the photo function names it, and the outputs export `<environment>-JobServiceFunctionArn`
 
 ##### Example: Job service names per environment
 
@@ -101,8 +101,8 @@ The repository SHALL define the photo bucket, the photo resources, and the HTTP 
 
 
 <!-- @trace
-source: 02-switch-go-to-job-service
-updated: 2026-12-17
+source: 03-move-extraction-worker-to-job-service
+updated: 2026-12-18
 code:
   - CLAUDE.md
   - apps/backend-go/CLAUDE.md
@@ -124,10 +124,12 @@ code:
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
+  - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/packager/api.py
   - apps/backend/src/packager/client.py
@@ -174,11 +176,15 @@ tests:
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_service.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_package_forwarding.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
@@ -521,7 +527,7 @@ tests:
 ---
 ### Requirement: Python self-invocation accepts qualified function ARNs
 
-The production and test execution roles of the photo function and of the packaging service function SHALL each allow asynchronous invocation of their own function both by its unqualified ARN and by any qualified ARN of that function. The execution role of the photo function SHALL also allow synchronous invocation of the packaging service function of the same stack by its unqualified ARN and by any qualified ARN of it. The execution role of the packaging service function SHALL also allow synchronous invocation of the job service function of the same stack by its unqualified ARN and by any qualified ARN of it. The execution role of the job service function SHALL allow invoking only the photo function of the same stack, by its unqualified ARN and by any qualified ARN of it, so that the job service can dispatch the extraction worker asynchronously. Each of those ARNs, and the job service function's `EXTRACTION_FUNCTION_NAME` environment variable, SHALL be built from the photo function's name, which is the `PythonFunctionName` parameter when it is not empty and `<stack>-python-photo-parser` otherwise, and SHALL NOT refer to the photo function resource with `Ref` or `Fn::GetAtt`, so that the photo function can refer to the job service later without a circular dependency in the template.
+The production and test execution roles of the photo function and of the packaging service function SHALL each allow asynchronous invocation of their own function both by its unqualified ARN and by any qualified ARN of that function. The execution role of the photo function SHALL also allow synchronous invocation of the packaging service function of the same stack by its unqualified ARN and by any qualified ARN of it, and SHALL allow invocation of the job service function of the same stack, synchronously and asynchronously, by its unqualified ARN and by any qualified ARN of it, so that the extraction worker can claim jobs, publish results, and store its log. The execution role of the packaging service function SHALL also allow synchronous invocation of the job service function of the same stack by its unqualified ARN and by any qualified ARN of it. The execution role of the job service function SHALL allow invoking only the photo function of the same stack, by its unqualified ARN and by any qualified ARN of it, so that the job service can dispatch the extraction worker asynchronously. Each of those ARNs, and the job service function's `EXTRACTION_FUNCTION_NAME` environment variable, SHALL be built from the photo function's name, which is the `PythonFunctionName` parameter when it is not empty and `<stack>-python-photo-parser` otherwise, and SHALL NOT refer to the photo function resource with `Ref` or `Fn::GetAtt`, so that the photo function can refer to the job service later without a circular dependency in the template.
 
 #### Scenario: Self-invoke through a qualified ARN
 
@@ -533,7 +539,13 @@ The production and test execution roles of the photo function and of the packagi
 
 - **GIVEN** the photo function's `PACKAGER_FUNCTION_NAME` names the packaging service function of the same stack
 - **WHEN** the photo function invokes it with `InvocationType: "RequestResponse"`
-- **THEN** the invocation is allowed, and the same role is refused when it invokes any other function, such as the Go function
+- **THEN** the invocation is allowed, and the same role is refused when it invokes any function other than its own function, the packaging service function, and the job service function, such as the Go function
+
+#### Scenario: Call the job service from the photo function
+
+- **GIVEN** the photo function's `JOB_SERVICE_FUNCTION_NAME` names the job service function of the same stack
+- **WHEN** the photo function invokes it with `InvocationType: "RequestResponse"` and with `InvocationType: "Event"`
+- **THEN** both invocations are allowed
 
 #### Scenario: Call the job service from the packaging service
 
@@ -561,7 +573,7 @@ The production and test execution roles of the photo function and of the packagi
 
 
 <!-- @trace
-source: 02-accept-regular-jobs-in-job-service
+source: 03-move-extraction-worker-to-job-service
 updated: 2026-12-18
 code:
   - apps/backend-go/CLAUDE.md
@@ -574,11 +586,13 @@ code:
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
   - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
+  - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/jobs/submission.py
   - apps/backend/src/packager/api.py
@@ -603,10 +617,13 @@ tests:
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_operation_contracts.py
   - apps/backend/tests/test_job_service.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_package_forwarding.py
@@ -623,7 +640,7 @@ tests:
 ---
 ### Requirement: Packaging service owns package storage access
 
-In every environment, the execution role of the packaging service function SHALL allow `s3:GetObject` and `s3:PutObject` on `packages/*` of the environment's photo bucket, and SHALL NOT allow any S3 action on `jobs/*` of that bucket, because it obtains job documents only from the job service. In the test environment, that role SHALL also allow `s3:AbortMultipartUpload` on `packages/*`. In every environment, the execution role of the packaging service function and the execution role of the photo function SHALL each allow `s3:ListBucket` on the photo bucket without any condition, so that S3 answers `NoSuchKey` instead of `AccessDenied` when either function reads an object that does not exist. The packaging service function's execution role SHALL be able to write only to its own log group and SHALL be able to invoke only its own function and the job service function of the same stack. The photo function's execution role SHALL NOT allow any S3 action on `packages/*`, and SHALL be able to invoke only its own function and the packaging service function of the same stack. In the test environment, both roles SHALL carry the test permissions boundary.
+In every environment, the execution role of the packaging service function SHALL allow `s3:GetObject` and `s3:PutObject` on `packages/*` of the environment's photo bucket, and SHALL NOT allow any S3 action on `jobs/*` of that bucket, because it obtains job documents only from the job service. In the test environment, that role SHALL also allow `s3:AbortMultipartUpload` on `packages/*`. In every environment, the execution role of the packaging service function and the execution role of the photo function SHALL each allow `s3:ListBucket` on the photo bucket without any condition, so that S3 answers `NoSuchKey` instead of `AccessDenied` when either function reads an object that does not exist. The packaging service function's execution role SHALL be able to write only to its own log group and SHALL be able to invoke only its own function and the job service function of the same stack. The photo function's execution role SHALL NOT allow any S3 action on `packages/*`, and SHALL be able to invoke only its own function, the packaging service function, and the job service function of the same stack. In the test environment, both roles SHALL carry the test permissions boundary.
 
 #### Scenario: Compare the S3 access of the two roles
 
@@ -646,9 +663,10 @@ In every environment, the execution role of the packaging service function SHALL
 
 
 <!-- @trace
-source: split-job-service
-updated: 2026-12-15
+source: 03-move-extraction-worker-to-job-service
+updated: 2026-12-18
 code:
+  - apps/backend-go/CLAUDE.md
   - apps/backend-go/README.md
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
@@ -656,10 +674,13 @@ code:
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
+  - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/packager/api.py
   - apps/backend/src/packager/client.py
@@ -680,10 +701,14 @@ tests:
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_service.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_package_forwarding.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
