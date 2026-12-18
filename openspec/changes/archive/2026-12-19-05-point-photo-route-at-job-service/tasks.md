@@ -12,6 +12,8 @@
   驗證：
   - 暫時拿掉 `DependsOn`，確認新斷言失敗（確認後還原）。
   - 在 devcontainer 的 `infra/contract` 執行 `gofmt -l .`、`go vet ./...`、`go test -race -count=1 ./...`，並執行 `cfn-lint infra/platform/api-gateway.yaml`，全部通過。
+
+  突變測試紀錄（2026-12-18 UTC，封存前由 `/spectra-verify` 指出沒有紀錄而重跑，在 devcontainer 對 `main` 的 `7c29274` 暫時修改後以 `git checkout` 還原）：拿掉 `PhotosIntegration` 的 `DependsOn` 之後，`go test -count=1 -run TestAPIGatewayPhotosIntegrationWaitsForInvokePermission ./platform` 失敗，四個模板案例（測試環境、正式環境，以及兩者帶網頁來源的變體）都指出「`PhotosIntegration` 的 `DependsOn` 是 `[]`，缺少呼叫權限 `PhotosInvokePermission`」。
 - [x] 1.2 [after: 1.1] 依設計「兩邊的路由表測試一起改，照片函式的匯出不再算已知」與 spec「Service routes in the API template have handlers in the service route tables」，同時修改兩邊的測試：
   - **`infra/contract/platform/route_tables_test.go`**：已知匯出清單移除 `PythonFunctionArn`，匯入它的路由視為未知匯出而失敗。change 04 在 `TestAPIGatewayRoutesMatchServiceRouteTables` 加的照片函式轉送比對（`photoFunctionRouteKeys`、`case pythonArnExport` 與函式註解裡說明它的兩句）一併刪除。
   - **`apps/backend/tests/test_route_table_template.py`**：
@@ -26,6 +28,8 @@
   驗證：
   - 在 devcontainer 執行 `infra/contract` 的 `go test -race -count=1 ./...` 與 `apps/backend` 的 `python -m unittest tests.test_route_table_template`，都通過。
   - 暫時把模板的 `PhotosIntegration` 改回匯入 `PythonFunctionArn`，確認兩邊的測試都失敗並指出這條路由（確認後還原）。
+
+  突變測試紀錄（2026-12-18 UTC，同 1.1 的方式重跑並還原）：把 `PhotosIntegration` 的 `IntegrationUri` 改回匯入 `${Environment}-PythonFunctionArn` 之後，Go 的 `TestAPIGatewayRoutesMatchServiceRouteTables` 在 test、prod 兩個環境都失敗，指出「路由 `PhotosRoute` 匯入的名稱是 `PythonFunctionArn`，不是已知的三個函式 ARN 匯出之一」；Python 的 `test_route_table_template.py`（36 個測試）有 4 個以 `TemplateParseError` 失敗，指出「路由 `PhotosRoute` 的整合 `PhotosIntegration` 匯入了這個測試不認得的函式匯出 `PythonFunctionArn`」。另外，任務原文的 `python -m unittest tests.test_route_table_template` 在 devcontainer 會因找不到 `flow_fakes` 而失敗，實際以 `python -m unittest discover -s tests -p test_route_table_template.py` 執行。
 - [x] 1.3 [after: 1.2] 依設計「版號、回復與文件」：
   - **版號**：`infra/platform/VERSION` 改成 1.3.1。
   - **`infra/README.md`**：
@@ -56,6 +60,7 @@
   - 帶 `action` 的請求得到 400 與「這次送出的內容無法處理，請重新整理頁面後再試一次。」。
   - 部署時間之後，照片函式日誌群組沒有 `submission_forward`。
   - 任務服務沒有錯誤，`job_result_ignored`（`op = "complete"`）與 `job_result_failed` 都是 0 筆。
+
   **演練紀錄（2026-12-18 UTC，分支 commit `8f7c4a7`）**：
 
   - **前提的實際情況**：任務原文寫「`main`（Python 3.0.0）」，是 3.0.1 之前寫的。實際上 `main` 是後端 3.0.1，測試環境三支 Python 函式由 Deploy Test run 50330574092（`main` 的 `547b407`）部署，三支用同一個映像 digest，更新時間 2026-12-18 15:52–15:53；`547b407` 之後 `main` 沒有後端或 photo-resources 模板的變更，所以不必重新部署。
@@ -86,6 +91,7 @@
   驗證：
   - 兩項確認都成立。
   - 變更清單只有 `PhotosIntegration`（Modify）與 `PhotosInvokePermission`（Modify，`Replacement: True`）。
+
   **確認紀錄（2026-12-18 UTC）**：
 
   - **前提的實際情況**：任務原文寫「`backend-v3.0.0`」，是 3.0.1 之前寫的。正式環境目前是 `backend-v3.0.1`（3.0.0 之後的 patch，不影響這個前提），兩個版本都確認：
@@ -101,7 +107,7 @@
 
   驗證結果：兩項確認都成立；變更清單只有 `PhotosIntegration`（Modify）與 `PhotosInvokePermission`（Modify，`Replacement: True`）。
 
-- [ ] 2.3 [after: 2.2] 開 PR（本文寫 `Refs #69`），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
+- [x] 2.3 [after: 2.2] 開 PR（本文寫 `Refs #69`），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
   - **部署**：Platform CD 建立 `platform-v1.3.1`；執行 `gh workflow enable deploy-test.yml` 後，以 Deploy Test 部署 `main`。
   - **正式確認**：
     - 在正式 Web 送一篇一般任務，`completed`。
@@ -111,10 +117,41 @@
 
   驗證：確認紀錄寫在本任務下方。
 
+  **合併與正式確認紀錄（2026-12-18 UTC）**：
+
+  - **PR #182**：
+    - `/code-review high 182` 與 LKAIKit 第一輪都指出同一個問題（🟡）：回復時整個 revert 會拿掉 `PhotosIntegration` 的 `DependsOn`，回復的那幾秒提交會失敗。
+    - `fc70a28` 改成「revert 之後加回 `DependsOn` 與它的合約測試，再 bump 平台 patch」，並寫明不能只改兩個 `Fn::ImportValue`（兩邊的路由比對測試不認得 `PythonFunctionArn`）。這個做法先在暫時分支上演練過：revert 加回兩處之後，`infra/contract` 的 Go 測試、`cfn-lint` 與 `tests/test_route_table_template.py` 都通過。
+    - 平台的緊急回復（直接部署 `platform-v1.3.0` 的模板）也補上同一步。
+    - 同一個 commit 修正 design 對 `PHOTO_EXPORT` 的描述（🟢，文件寫錯事實），任務 1.2 下方補上實作說明。
+    - LKAIKit 其餘的 🟢（第一輪 2 條、第二輪 5 條）不擋合併：記到 #81（issuecomment-7848343696），其中 tasks.md 少空行那條隨封存修正。
+    - CI 全部通過，17:37:47 以 squash 合併為 `7c29274`。
+  - **Platform CD**（run 50351622673）：
+    - `Deploy to production` 成功（17:39:05–17:40:00），`prod-api-gateway` 從 17:39:26 更新到 17:39:37 `UPDATE_COMPLETE`。
+    - 事件順序和測試環境相同：新的呼叫權限 17:39:29–31 → 整合 17:39:31–33 → 清理階段刪除舊的權限 17:39:35–36。
+    - 第一次執行時，`Release Notes & GitHub Release` 在 `Generate release notes` 失敗（17:40:15–17:40:21，6 秒），失敗的 log 一直取不到（`BlobNotFound`）。`main` 沒有新的 commit，依 `release-component.yml` 的說明以 `gh run rerun --failed` 只重跑失敗的 job，第 2 次成功：tag `platform-v1.3.1` 建在 `7c29274`，Release 於 17:43:19 發布。重跑沒有重新部署（`prod-api-gateway` 的 `LastUpdatedTime` 仍是 17:39:26）。
+  - **Deploy Test**：`gh workflow enable deploy-test.yml` 之後，以 run 50351609228 部署 `main`（`7c29274`），成功；`test-photo-resources` 於 17:42:36 更新，`test-api-gateway` 已是演練時部署的模板（和 `main` 相同），沒有變動。
+  - **正式確認**（部署完成 17:39:37 之後；以 `naver-readonly` 查日誌與指標）：
+    1. **一般任務**：以 Claude in Chrome 在正式 Web（`https://leoho0722.github.io/naver-blog-image-downloader/app`，v1.9.0）送 `https://m.blog.naver.com/edament/224238392216`。任務 `07a0af53`，`POST /api/photos` 534 ms，輪詢 3 次（87–117 ms）後 `completed`，23 張。沒有按「下載全部」，擁有者的電腦沒有下載任何檔案。console 只有 3 則 Chrome 擴充功能訊息通道的例外，不是網頁的錯誤。
+    2. **帶 `action` 的請求**：17:42:09 以 `curl` 送 `{"action": "status", "job_id": "00000000-0000-4000-8000-000000000000"}` 到正式 `POST /api/photos`，回 400 `{"error": "這次送出的內容無法處理，請重新整理頁面後再試一次。"}`，1.28 s。任務服務印一行 `submit_rejected`（`invalid_request`，400）。
+    3. **照片函式**（`/aws/lambda/naver-blog-image-downloader`）：
+       - 部署完成之後 `submission_forward` 0 筆，部署前 1 小時也沒有提交。
+       - 只被呼叫一次，是 `07a0af53` 的擷取 worker：Init 459.06 ms、Duration 8,411.07 ms、683 MB。
+       - `job_service_call`：`claim` ok 303 ms、`complete` queued 96 ms、`save_extraction_log` ok 207 ms。
+       - 沒有 `extraction_skipped`、`extraction_rejected`、`worker_event_ignored`、`extraction_log_not_saved`、`result_too_large`，沒有錯誤。
+    4. **任務服務**（`/aws/lambda/prod-photo-resources-python-jobs`）：
+       - REPORT 8 行（`Invocations` 8）。`curl` 那次是冷啟動：Init 539.24 ms、Duration 1.64 ms。提交（含派送）300.61 ms，其他呼叫 26.49–92.28 ms，80–85 MB。
+       - `job_result_ignored`（`op = "complete"`，`expired` 或 `not_processing` 且 `status = "failed"`）0 筆、`job_result_failed` 0 筆，沒有錯誤。
+       - `Errors`、`Throttles`、`AsyncEventsDropped` 都是 0。
+
+  驗證結果：Platform CD 建立 `platform-v1.3.1`；Deploy Test 已恢復並部署 `main`；四項正式確認都通過。
+
 ## 3. 進度記錄
 
-- [ ] 3.1 [after: 2.3] 依 roadmap 進度記在 issue 樹的做法，在 #69 留言寫出 05 已完成：
+- [x] 3.1 [after: 2.3] 依 roadmap 進度記在 issue 樹的做法，在 #69 留言寫出 05 已完成：
   - `POST /api/photos` 直接由任務服務處理。
   - 06 要注意的事：照片函式已不接任何路由，可以刪除轉送、`PythonFunctionArn` 匯出與權限；平台的回復下限已記錄。
 
   驗證：以 `gh issue view 69 --comments` 確認留言內容。
+
+  **留言紀錄（2026-12-18 UTC）**：#69 issuecomment-7848665631（17:46:53Z），寫出 05 已完成（平台 1.3.1、PR #182、正式確認的四項與耗時）與給 06 的交接：可刪除的轉送與路由程式、可收回的 `PythonFunctionArn` 匯出與照片函式不再使用的權限與環境變數、移除匯出前兩個環境都要已套用平台 1.3.1、回復下限與回復 1.3.1 時要加回 `DependsOn`。同時編輯 #69 本文，勾選「`POST /api/photos` 改接任務服務」，並更新 #75 步驟表的 C 列。以 `gh issue view 69 --json comments,body` 確認留言與勾選。
