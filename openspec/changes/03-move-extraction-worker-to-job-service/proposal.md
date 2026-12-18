@@ -60,9 +60,10 @@
 ## Impact
 
 - Python：
-  - 程式：`apps/backend/src/extraction/naver.py`、`apps/backend/src/jobs/client.py`、`apps/backend/src/jobs/service.py`、`apps/backend/src/jobs/repository.py`、`apps/backend/src/workers.py`、`apps/backend/src/app.py`、`apps/backend/src/jobs/errors.py`、`apps/backend/src/jobs/api.py`、`apps/backend/src/routes/photos.py`。
-  - 測試：`apps/backend/tests/test_extraction_flow.py`、`apps/backend/tests/test_extraction_deadline.py`、`apps/backend/tests/test_job_service.py`、`apps/backend/tests/test_job_service_client_calls.py`（新增）、`apps/backend/tests/test_job_service_packaging.py`、`apps/backend/tests/test_architecture_boundaries.py`、`apps/backend/tests/flow_fakes.py`、`apps/backend/tests/flow_wiring.py`、`apps/backend/tests/test_flow_fakes_lambda.py`、`apps/backend/tests/test_job_service_writes.py`。
+  - 程式：`apps/backend/src/extraction/naver.py`、`apps/backend/src/jobs/client.py`、`apps/backend/src/jobs/service.py`、`apps/backend/src/jobs/repository.py`、`apps/backend/src/workers.py`、`apps/backend/src/data_models.py`、`apps/backend/src/jobs/errors.py`、`apps/backend/src/jobs/api.py`、`apps/backend/src/routes/photos.py`。
+  - 測試：`apps/backend/tests/test_extraction_flow.py`、`apps/backend/tests/test_extraction_deadline.py`、`apps/backend/tests/test_job_service_client_calls.py`（新增）、`apps/backend/tests/test_job_service_packaging.py`、`apps/backend/tests/test_architecture_boundaries.py`、`apps/backend/tests/flow_fakes.py`、`apps/backend/tests/flow_wiring.py`、`apps/backend/tests/test_flow_fakes_lambda.py`、`apps/backend/tests/test_job_service_writes.py`、`apps/backend/tests/test_invocation_log_scope.py`、`apps/backend/tests/test_packaging_flow.py`、`apps/backend/tests/test_workers.py`、`apps/backend/tests/test_regular_job_expiry.py`（封存前補上「Settle a job whose only run stopped early」的測試）。
   - 版號：`apps/backend/pyproject.toml`、`apps/backend/uv.lock`。
-  - 文件：`apps/backend/CLAUDE.md`、`apps/backend/README.md`。
+  - 文件：`apps/backend/CLAUDE.md`、`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md`。
 - 模板：`infra/photo-resources.yaml`；合約測試在 `infra/contract/shared/photo_resources_test.go`。
-- 文件：`infra/README.md`、`apps/backend-go/CLAUDE.md`（只改查詢範例，Go 不 bump）。
+- 文件：`infra/README.md`、`apps/backend-go/CLAUDE.md`、`apps/backend-go/README.md`（只改查詢範例與說明，Go 不 bump）。
+- Go 測試：`apps/backend-go/worker_claim_test.go`（封存前替既有的重複事件測試加上 `photo-jobs` 情境的標註與「不送 `fail`」的斷言，Go 程式不變、不 bump）。

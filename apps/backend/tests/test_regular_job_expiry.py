@@ -1,10 +1,12 @@
 """一般任務期限的流程測試：只經由 Lambda 入口驗證「一般任務到了期限就收斂成失敗」。
 
-涵蓋兩段流程：
+涵蓋三段流程：
 - 狀態查詢（app.lambda_handler）：讀到逾期的處理中任務時，以條件寫入把它改成失敗並帶逾時結果；
   寫入被其他寫入者搶先時重讀再判斷，連續 3 次都被搶先、而且仍然逾期，就回 HTTP 503 請用戶端稍後重試
 - 打包（app.lambda_handler 轉呼叫 packager_app.lambda_handler，以及直接送給打包服務的 package worker 事件）：
   判斷能不能打包之前，先把逾期的任務收斂成失敗，不建立打包、不派送 worker、不下載圖片
+- 認領之後中斷的任務（job_service_app.lambda_handler）：worker 經任務服務認領之後沒有寫回結果就停止
+  （例如記憶體用完），任務到了期限，由 GET /api/jobs/{job_id} 收斂成逾時失敗
 
 時間一律用固定時鐘；S3、Lambda 與圖片下載都是記憶體替身，不會連到真正的 AWS，也不會連到 Naver。
 """
@@ -12,8 +14,8 @@
 import unittest
 from dataclasses import dataclass
 
-from flow_fakes import S3Call, freeze_time, response_body
-from flow_wiring import Backend, install_backend_fakes
+from flow_fakes import S3Call, api_request, freeze_time, response_body
+from flow_wiring import Backend, Entry, install_backend_fakes
 
 # 測試用的部落格文章網址
 BLOG_URL = "https://blog.naver.com/user/1"
@@ -43,6 +45,20 @@ PACKAGE_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重新提交
 PACKAGE_PROCESSING_MESSAGE = "照片擷取尚未完成，請稍後再試。"
 # 逾期收斂的條件寫入最多嘗試的次數
 CONFLICT_WRITE_ATTEMPTS = 3
+# 「認領之後中斷」的測試：照片函式舊的提交建立任務的時間（UTC 秒），期限是它加 300 秒
+STOPPED_RUN_CREATED_AT = 1_900_000_000
+# 「認領之後中斷」的測試：任務文件的 expires_at（UTC 秒）
+STOPPED_RUN_EXPIRES_AT = 1_900_000_300
+# 「認領之後中斷」的測試：唯一一次 worker 執行認領任務的時間（UTC 秒）
+STOPPED_RUN_CLAIMED_AT = 1_900_000_001
+# 「認領之後中斷」的測試：到期限時，逾時結果的 elapsed_time（秒），也就是期限減去建立時間
+STOPPED_RUN_ELAPSED = 300
+# 「認領之後中斷」的測試：唯一一次 worker 執行的認領代號（小寫 UUID）
+STOPPED_RUN_CLAIM_TOKEN = "0f6b2c7e-3d4a-4b8e-9c1d-2a3b4c5d6e7f"
+# 「認領之後中斷」的測試：唯一一次 worker 執行的 Lambda request id
+STOPPED_RUN_REQUEST_ID = "stopped-run-request"
+# 任務進度路由的路由鍵：API Gateway 事件的 routeKey 就是這個值
+JOB_STATUS_ROUTE_KEY = "GET /api/jobs/{job_id}"
 # 「已完成」的任務保存的圖片網址
 IMAGE_URL = "https://postfiles.pstatic.net/blog/1.jpg?type=w3840"
 # 「已完成」的任務保存的擷取結果：1 個圖片網址
@@ -220,7 +236,7 @@ DEADLINE_CASES = (
 
 
 class RegularJobExpiryTestCase(unittest.TestCase):
-    """兩組測試共用的底子：固定時鐘，以及檢查任務文件有沒有被收斂的斷言"""
+    """三組測試共用的底子：固定時鐘，以及檢查任務文件有沒有被收斂的斷言"""
 
     def setUp(self):
         """固定時間在任務建立的時間；需要調整現在時間時，用 self.clock"""
@@ -442,6 +458,53 @@ class PackagingExpiryTest(RegularJobExpiryTestCase):
         self.assert_job_untouched(backend, job)
         self.assertEqual(backend.s3.written_keys(), [])
         self.assert_nothing_packaged(backend)
+
+
+class StoppedRunExpiryTest(RegularJobExpiryTestCase):
+    """經由任務服務驗證：唯一一次 worker 執行認領任務之後沒有寫回結果就停止，任務到期限時被收斂成逾時失敗"""
+
+    def claim_as_the_only_run(self, backend: Backend) -> dict:
+        """把時鐘調到認領時間，以內部請求代替擷取 worker 認領任務，回傳認領之後保存的任務文件"""
+        self.clock.set(STOPPED_RUN_CLAIMED_AT)
+        claim_request = {
+            "op": "claim",
+            "job_id": JOB_ID,
+            "claim_token": STOPPED_RUN_CLAIM_TOKEN,
+            "request_id": STOPPED_RUN_REQUEST_ID,
+            "parser": "regular",
+        }
+        answer = backend.handle_event_at(Entry.JOB_SERVICE, claim_request)
+        self.assertTrue(answer["ok"])
+        return backend.s3.read_json(job_key(JOB_ID))
+
+    # spectra-scenario: photo-jobs / Settle a job whose only run stopped early
+    def test_settle_a_job_whose_only_run_stopped_early(self):
+        """認領之後沒有送 complete 或 fail：到期限那一刻查 GET /api/jobs/{job_id}，回 500 並把任務收斂成逾時失敗"""
+        backend = install_backend_fakes(self)
+        stored_job = build_regular_job(created_at=STOPPED_RUN_CREATED_AT, expires_at=STOPPED_RUN_EXPIRES_AT)
+        backend.s3.seed_json(job_key(JOB_ID), stored_job)
+        claimed_job = self.claim_as_the_only_run(backend)
+        self.assertEqual(claimed_job["worker_claimed_at"], STOPPED_RUN_CLAIMED_AT)
+        self.assertEqual(claimed_job["status"], "processing")
+
+        self.clock.set(STOPPED_RUN_EXPIRES_AT)
+        status_event = api_request(
+            None,
+            path=f"/api/jobs/{JOB_ID}",
+            method="GET",
+            route_key=JOB_STATUS_ROUTE_KEY,
+            path_parameters={"job_id": JOB_ID},
+        )
+        response = backend.handle_event_at(Entry.JOB_SERVICE, status_event)
+
+        expected_result = timeout_result(STOPPED_RUN_ELAPSED)
+        self.assertEqual(response["statusCode"], 500)
+        self.assertEqual(response_body(response), {"job_id": JOB_ID, "status": "failed", "result": expected_result})
+        self.assertEqual(expected_result["errors"], [TIMEOUT_ERROR])
+        # 收斂只改狀態、結果與 updated_at，認領欄位原樣保留
+        expected_job = settled_job(claimed_job, STOPPED_RUN_EXPIRES_AT, STOPPED_RUN_ELAPSED)
+        self.assertEqual(backend.s3.read_json(job_key(JOB_ID)), expected_job)
+        self.assertEqual(backend.lambda_client.invocations, [])
 
 
 if __name__ == "__main__":

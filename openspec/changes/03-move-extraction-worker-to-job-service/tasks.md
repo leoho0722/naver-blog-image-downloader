@@ -56,6 +56,7 @@
   - **環境變數**：`PythonFunction` 加 `JOB_SERVICE_FUNCTION_NAME: !Ref JobServiceFunction`。
   - **註解**：檔頭「只有打包服務函式有這個變數」的說法改寫。
   - **合約測試**：`infra/contract/shared/photo_resources_test.go` 的 `TestJobServiceFunctionNameOnlyOnPackager` 改成只有打包服務與照片函式有；照片函式能呼叫的對象斷言改成剛好是自己、打包服務與任務服務（spec「Test extraction infrastructure can be provisioned independently」的 Limit what the test Python role can invoke）；`S3JobStorage` 仍在。
+  - spectra-exclude: backend-ai-photo-parser / Rotate the API key without redeploying | 需要新的 Lambda 執行環境讀取 Secrets Manager 才能觀察；這個情境沒有被本變更修改，只是跟著被修改的需求「Test extraction infrastructure can be provisioned independently」一起帶進來，本變更只讓照片函式的角色多一個呼叫任務服務的權限，不改讀取金鑰的方式，以 add-go-agent-photo-parser 5.12 的輪替驗收為證據
 
   驗證：在 devcontainer 的 `infra/contract` 執行 `gofmt -l .`、`go vet ./...`、`go test -race -count=1 ./...`，並執行 `cfn-lint infra/photo-resources.yaml`，全部通過。
 - [x] 1.9 [after: 1.5, 1.6, 1.7, 1.8] 依設計「Python minor，單獨演練與上線」更新版號與文件：
@@ -93,7 +94,7 @@
   - 照片函式沒有 `job_service_call` 失敗、`extraction_log_not_saved`、`result_too_large`、`Task timed out`。
   - 任務服務的 `job_result_ignored`（`op = "complete"`）與 `job_result_failed` 都是 0 筆。
 
-  **演練紀錄（2026-12-18 UTC 18:44–18:55，分支 `3775e45`）**：
+  **演練紀錄（UTC 2026-12-17 18:44–18:55，分支 `3775e45`）**：
 
   - **部署**：Deploy Test run 50127726285 成功後執行 `gh workflow disable deploy-test.yml`。以 `naver-test-deployer` 建立變更集 `awscli-cloudformation-package-deploy-1797532954`：只有 `PythonFunction`（`Environment`，新增 `JOB_SERVICE_FUNCTION_NAME: test-photo-resources-python-jobs`）與 `PythonPolicy`（`PolicyDocument`，新增 Sid `LambdaJobServiceInvoke`，`S3JobStorage` 保留），兩者都是 Modify、`Replacement=False`；執行後 `UPDATE_COMPLETE`。
   - **舊頁面的請求**（curl）：`{"action":"status"}` 回 400「缺少 job_id 參數」、帶 `job_id` 的 `status` 回 500（該任務已逾時失敗）、`{"action":"bogus-action"}` 回 400「未知的 action」；照片函式印出 `legacy_action_request` 3 筆（`status` 2、`unknown` 1）。
@@ -112,7 +113,7 @@
   驗證結果：變更清單符合（只有兩項 Modify、沒有重建）；一般任務與 AI 任務都 completed，打包有完成（AI 任務的「打包全部」因 #71 失敗，選取打包完成）；照片函式的四種失敗訊號都是 0；任務服務的 `job_result_ignored` 與 `job_result_failed` 都是 0 筆。
 - [x] 2.2 [after: 2.1] 預覽正式環境 `prod-photo-resources` 的變更清單，做法比照 `infra/README.md` 的發版檢查清單；在 PR 合併前執行。驗證：變更只有 `PythonPolicy`、`PythonFunction` 的環境變數與三支函式的映像，沒有任何 `Replacement: True`；結果寫在本任務下方。
 
-  **預覽結果（2026-12-18 UTC 18:57）**：以 `naver-root` 暫時啟用 `naver-prod-deployer`，用分支 `4e4d4bf` 的模板與 `infra/params/prod-photo-resources.json`、目前的 `PythonImageUri` 建立變更集 `awscli-cloudformation-package-deploy-1797533858`（不執行），檢視後刪除；金鑰已停用（`Inactive`，`InvalidClientTokenId` 確認）。
+  **預覽結果（UTC 2026-12-17 18:57）**：以 `naver-root` 暫時啟用 `naver-prod-deployer`，用分支 `4e4d4bf` 的模板與 `infra/params/prod-photo-resources.json`、目前的 `PythonImageUri` 建立變更集 `awscli-cloudformation-package-deploy-1797533858`（不執行），檢視後刪除；金鑰已停用（`Inactive`，`InvalidClientTokenId` 確認）。
   - `PythonFunction`（Modify、`Replacement=False`）：只有 `Environment`，新增 `JOB_SERVICE_FUNCTION_NAME: prod-photo-resources-python-jobs`，沒有移除或改值；映像相同（預覽沿用目前的映像，三支函式的映像由 Backend CD 換）。
   - `PythonPolicy`（Modify、`Replacement=False`）：只有 `PolicyDocument`，新增 Sid `LambdaJobServiceInvoke`（`lambda:InvokeFunction`，資源是 `prod-photo-resources-python-jobs` 與它加上 `:*`），`S3JobStorage` 等原有四個保留。
   - 沒有其他資源變更，沒有任何 `Replacement: True`。
@@ -126,7 +127,7 @@
       - 任務服務沿用三個訊號：`job_result_ignored`（`op = "complete"`、`parser = "ai"`，且 `expired` 或 `not_processing` 加 `status = "failed"`）、`job_result_failed`、`Throttles`／`Errors`／`AsyncEventsDropped`，都沒有異常。
   - **驗證**：紀錄寫在本任務下方。
 
-  部署紀錄（2026-12-18，時間皆為 UTC 2026-12-17；帳號 ID、API 主機與 bucket 名稱遮蔽，預先簽名網址不記錄）：
+  部署紀錄（時間皆為 UTC 2026-12-17；帳號 ID、API 主機與 bucket 名稱遮蔽，預先簽名網址不記錄）：
   - PR #176（`feat/move-extraction-worker-to-job-service`）：
     - CI 全部通過；`/code-review high` 沒有重要問題。
     - LKAIKit 審了三輪：

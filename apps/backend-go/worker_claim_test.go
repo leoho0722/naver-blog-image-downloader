@@ -212,9 +212,12 @@ func TestWorkerAnswersFromJobServiceResult(t *testing.T) {
 }
 
 // TestDuplicateWorkerEventsOnlyEnterParserOnce 驗證兩個相同的背景事件同時到達時，各自以新的認領代號呼叫 claim，
-// 任務服務只讓一個事件認領成功 (另一個得到 already_claimed)：只有認領成功的事件啟動解析並送 complete，兩個事件都正常結束。
+// 任務服務只讓一個事件認領成功 (另一個得到 already_claimed)：只有認領成功的事件啟動解析並送 complete，
+// 得到 already_claimed 的事件不送 complete 也不送 fail，兩個事件都正常結束。
 // spectra-scenario: backend-ai-photo-parser / Retry after the acceptance response is lost
 // spectra-scenario: backend-ai-photo-parser / Retain a published index mapping on worker retry
+// spectra-scenario: photo-jobs / Do not extract a job again for a repeated worker event
+// spectra-scenario: photo-jobs / Do not extract a job again for a repeated worker event / Repeated worker events
 func TestDuplicateWorkerEventsOnlyEnterParserOnce(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
 	jobService := newFakeJobService(t)
@@ -253,6 +256,9 @@ func TestDuplicateWorkerEventsOnlyEnterParserOnce(t *testing.T) {
 	completes := jobService.CallsOf(JobServiceOperationComplete)
 	if len(completes) != 1 || completes[0].claimToken != claims[0].claimToken {
 		t.Fatalf("只有認領成功的事件送 complete，並帶它的認領代號：claims=%+v completes=%+v", claims, completes)
+	}
+	if fails := jobService.CallsOf(JobServiceOperationFail); len(fails) != 0 {
+		t.Fatalf("得到 already_claimed 的事件不應送 fail：%+v", fails)
 	}
 	expectedResult := JobResult{
 		TotalImages:         1,
