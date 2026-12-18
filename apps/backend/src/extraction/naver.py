@@ -252,7 +252,8 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
 
                 # 這裡開啟的就是呼叫端交來的正規網址（一律是桌面版主機，頁面結構是桌面版），不再改寫網址：
                 # 手機版與大小寫不同的寫法，都已在 normalize_blog_url 整理成正規網址
-                helper.debug_print(f"正在訪問: {blog_url}")
+                # 這行只說明正在開啟文章頁面，不記網址：網址已存在任務文件裡，不必再多寫一份進擷取 log
+                helper.debug_print("正在開啟文章頁面")
                 page.goto(blog_url, wait_until="domcontentloaded", timeout=30000)
                 page.wait_for_timeout(500)  # 等待頁面穩定
 

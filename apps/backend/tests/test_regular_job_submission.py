@@ -11,6 +11,10 @@ API Gateway 的 HTTP 請求（routeKey 是 POST /api/photos，帶 Idempotency-Ke
   失敗說明的挑選與資料格式錯誤
 - 派送結果（DispatchOutcomeTests）：範例表「Dispatch outcomes」的每一列，加上確定拒絕與結果不明的分類、
   reject_dispatch 的競爭與錯誤
+- 重送時派送被確定拒絕（RepeatedDispatchRejectionTests）：範例表「Definite rejections of a repeated dispatch」的每一列，
+  回 503、任務維持處理中、沒有呼叫 reject_dispatch；加上 create 回的 created 不是布林時當成程式有誤
+- dispatch_failure 的印出時機（DispatchFailureLogTimingTests）：派送被確定拒絕、reject_dispatch 之後以例外結束時，
+  dispatch_failure 已經印在例外之前
 - 拒絕的原因（RejectionReasonTests）：範例表「Rejection reasons」的每一列
 - 設定與範圍（ConfigurationTests、RouteScopeTests）：沒設定 EXTRACTION_FUNCTION_NAME 時在建立任務之前結束、
   Cache-Control 不外漏、內部請求不派送、其他錯誤不攔截
@@ -33,7 +37,7 @@ from unittest import mock
 import boto3
 import flow_wiring
 from botocore.exceptions import ClientError, EndpointConnectionError
-from flow_fakes import FakeLambda, api_request, event_json_lines, freeze_time, response_body
+from flow_fakes import FakeLambda, api_request, event_json_lines, freeze_time, response_body, s3_client_error
 from flow_wiring import EXTRACTION_FUNCTION_NAME, Backend, Entry, install_backend_fakes
 
 from response_builder import CORS_HEADERS
@@ -1304,6 +1308,147 @@ class DispatchOutcomeTests(SubmissionTestCase):
         self.assert_log_lines(output, submit_rejected=[rejected], dispatch_failure=[ACCESS_DENIED_FAILURE])
         printed_events = [entry["event"] for entry in self.printed_log_entries(output)]
         self.assertEqual(printed_events, [DISPATCH_FAILURE_EVENT, SUBMIT_REJECTED_EVENT])
+
+
+@dataclass(frozen=True)
+class RepeatedRejectionCase:
+    """範例表「Definite rejections of a repeated dispatch」的一列：派送回的 AWS 錯誤，與預期紀錄的錯誤代碼和狀態碼"""
+
+    # 子測試名稱
+    name: str
+    # 派送時 AWS 回的錯誤代碼，也是預期 dispatch_failure 紀錄的 error_code
+    error_code: str
+    # 派送時 AWS 回的 HTTP 狀態碼，也是預期 dispatch_failure 紀錄的 error_http_status
+    http_status: int
+
+
+# 範例表「Definite rejections of a repeated dispatch」的四列：四種確定拒絕的狀態碼
+REPEATED_REJECTION_CASES = (
+    RepeatedRejectionCase("invalid_request_content_400", "InvalidRequestContentException", 400),
+    RepeatedRejectionCase("access_denied_403", "AccessDeniedException", 403),
+    RepeatedRejectionCase("resource_not_found_404", "ResourceNotFoundException", 404),
+    RepeatedRejectionCase("request_too_large_413", "RequestTooLargeException", 413),
+)
+
+
+class RepeatedDispatchRejectionTests(SubmissionTestCase):
+    """重送時派送被確定拒絕：比照結果不明，回 503、任務維持處理中，不呼叫 reject_dispatch，因為先前的派送可能已經送達"""
+
+    # spectra-scenario: backend-job-service / Keep a repeated submission processing when its dispatch is definitely rejected
+    # spectra-scenario: backend-job-service / Keep a repeated submission processing when its dispatch is definitely rejected / Definite rejections of a repeated dispatch
+    def test_keep_a_repeated_submission_processing_when_its_dispatch_is_definitely_rejected(self):
+        """範例表的四列（400、403、404、413）：回 503 與忙碌說明；保存的任務與重送前逐欄相同；沒有任何 S3 寫入
+        （沒有呼叫 reject_dispatch）；只派送一次；標準輸出剛好一行 failure_kind 是 rejected 的 dispatch_failure，
+        error_code 與 error_http_status 照表；沒有 submit_rejected
+        """
+        for case in REPEATED_REJECTION_CASES:
+            with self.subTest(case_name=case.name):
+                self.reset(REPLAY_AT)
+                stored_job = new_job()
+                self.backend.s3.seed_json(job_key(), stored_job)
+                self.backend.lambda_client.fail_next_event_call_with_aws_error(case.error_code, case.http_status)
+
+                response, output = self.submit(valid_event())
+
+                self.assert_response(response, 503, {"error": SERVICE_BUSY_MESSAGE})
+                self.assertEqual(self.backend.s3.read_json(job_key()), stored_job, "保存的任務不該被改寫")
+                self.assertEqual(self.backend.s3.written_keys(), [], "不該呼叫 reject_dispatch，也不該寫入任何 S3 物件")
+                invocations = self.backend.lambda_client.invocations
+                self.assertEqual([item.payload for item in invocations], [dispatch_event()], "只該派送一次")
+                self.assertEqual([item.invocation_type for item in invocations], ["Event"])
+                failure = dispatch_failure_entry(
+                    "rejected", "ClientError", error_code=case.error_code, error_http_status=case.http_status
+                )
+                self.assert_log_lines(output, submit_rejected=[], dispatch_failure=[failure])
+                self.assertEqual(self.printed_log_entries(output), [failure], "標準輸出只該有這一行紀錄")
+
+    def test_dispatch_again_with_the_same_key_after_a_repeated_dispatch_was_rejected(self):
+        """第一次提交的派送結果不明（任務維持處理中），同一把 key 重送時派送被確定拒絕（回 503、任務不變），
+        第三次再送，這次派送成功就回 202：任務從頭到尾沒有被標成失敗
+        """
+        self.backend.lambda_client.time_out_next_event_call()
+        first, _ = self.submit(valid_event())
+        self.backend.lambda_client.fail_next_event_call_with_aws_error("AccessDeniedException", 403)
+        second, second_output = self.submit(valid_event())
+        third, _ = self.submit(valid_event())
+
+        self.assertEqual(first["statusCode"], 503)
+        self.assert_response(second, 503, {"error": SERVICE_BUSY_MESSAGE})
+        self.assertEqual(self.printed_entries(second_output, DISPATCH_FAILURE_EVENT), [ACCESS_DENIED_FAILURE])
+        self.assert_response(third, 202, ACCEPTED_BODY)
+        self.assertEqual(self.backend.s3.read_json(job_key()), new_job())
+        self.assertEqual(self.backend.s3.written_keys(), [job_key()], "只有第一次提交寫過任務")
+        self.assertEqual([item.error is None for item in self.backend.lambda_client.invocations], [False, False, True])
+
+    def test_treat_a_created_flag_that_is_not_a_boolean_as_a_program_error(self):
+        """create 回報要派送，但 created 不是布林（缺少、字串、數字、null）：是程式有誤，以函式錯誤結束（RuntimeError），
+        不猜測是不是重送，所以沒有派送，也沒有寫入任何 S3 物件
+        """
+        job = new_job()
+        shapes = (
+            ("missing", {"ok": True, "next": "dispatch", "job": job}),
+            ("string", {"ok": True, "created": "yes", "next": "dispatch", "job": job}),
+            ("number", {"ok": True, "created": 1, "next": "dispatch", "job": job}),
+            ("null", {"ok": True, "created": None, "next": "dispatch", "job": job}),
+        )
+        for case_name, created in shapes:
+            with self.subTest(case_name=case_name):
+                self.reset()
+
+                with mock.patch("jobs.api.handle_request", return_value=created):
+                    with self.assertRaises(RuntimeError) as raised:
+                        self.submit(valid_event())
+
+                self.assertIn("created", str(raised.exception))
+                self.assert_nothing_happened()
+
+
+class DispatchFailureLogTimingTests(SubmissionTestCase):
+    """dispatch_failure 在派送失敗當下就印出：之後 reject_dispatch 以例外結束，這一行也已經印在例外之前"""
+
+    def deny_s3_access_once_the_job_is_stored(self, output: io.StringIO) -> list[str]:
+        """讓 create 把任務存好之後的每一次 S3 讀寫都拋出 AccessDenied，回傳每次被拒絕的當下標準輸出已經印出的文字
+
+        Args:
+            output: 這次呼叫用來接標準輸出的緩衝區；每次拒絕存取時，把它目前的內容記下來，用來確認紀錄印在例外之前
+        """
+        printed_when_denied: list[str] = []
+
+        def deny_access(s3, operation, _target_key, _params, _call_number):
+            """任務已經存進 S3 之後，任何讀寫都在做事之前先拋出 AccessDenied（任務存進去之前的讀寫照常）"""
+            if job_key() not in s3.objects:
+                return
+            printed_when_denied.append(output.getvalue())
+            raise s3_client_error("AccessDenied", 403, operation)
+
+        self.backend.s3.before_operation = deny_access
+        return printed_when_denied
+
+    # spectra-scenario: backend-job-service / Log a rejected dispatch before reject_dispatch fails
+    def test_log_a_rejected_dispatch_before_reject_dispatch_fails(self):
+        """第一次提交、派送回 AccessDeniedException（HTTP 403）、create 存好任務之後 S3 讀寫都拋出 AccessDenied：
+        這次呼叫以 S3 的例外結束（不攔截）；標準輸出剛好一行 failure_kind 是 rejected 的 dispatch_failure，
+        而且 S3 第一次拒絕存取（reject_dispatch 讀任務）的當下它已經印出，印在例外之前；沒有 submit_rejected
+        """
+        self.backend.lambda_client.fail_next_event_call_with_aws_error("AccessDeniedException", 403)
+        output = io.StringIO()
+        printed_when_denied = self.deny_s3_access_once_the_job_is_stored(output)
+
+        with contextlib.redirect_stdout(output), self.assertRaises(ClientError) as raised:
+            self.backend.handle_event_at(Entry.JOB_SERVICE, valid_event())
+
+        self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
+        self.assertTrue(printed_when_denied, "reject_dispatch 應該讀過任務，讀的時候被拒絕存取")
+        self.assertEqual(
+            self.printed_entries(printed_when_denied[0], DISPATCH_FAILURE_EVENT),
+            [ACCESS_DENIED_FAILURE],
+            "第一次被 S3 拒絕存取之前，dispatch_failure 就該印出",
+        )
+        self.assert_log_lines(output.getvalue(), submit_rejected=[], dispatch_failure=[ACCESS_DENIED_FAILURE])
+        self.assertEqual(self.printed_log_entries(output.getvalue()), [ACCESS_DENIED_FAILURE])
+        invocations = self.backend.lambda_client.invocations
+        self.assertEqual([item.payload for item in invocations], [dispatch_event()], "只該派送一次")
+        self.assertEqual(self.backend.s3.read_json(job_key()), new_job(), "任務沒有被改寫")
 
 
 class RejectionReasonTests(SubmissionTestCase):

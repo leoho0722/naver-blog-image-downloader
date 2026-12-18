@@ -1,10 +1,13 @@
 """擷取 worker 不留下瀏覽器檔案與行程的測試：驗證 spec backend-photo-extraction 的
 「Extraction worker leaves no browser files or processes behind」。
 
-分兩組：
+分三組：
 - 瀏覽器在每條路徑都會關閉：用假的 sync_playwright 直接呼叫 download_images_from_naver_blog，
   檢查瀏覽器只關閉一次、專用暫存目錄已刪除、driver 啟動當下的 TMPDIR 是專用目錄，結束後 TMPDIR 已還原；
   另外檢查 driver 啟動當下 core 檔案大小的 soft limit 是 0（瀏覽器當掉也不寫 core dump），結束後已還原
+- 開啟文章頁面不記網址：同樣用假的 sync_playwright 直接呼叫 download_images_from_naver_blog，
+  驗證 spec backend-photo-extraction 的「The extraction worker does not record the article URL」：
+  開著 DEBUG_MODE，擷取 log 與標準輸出都不含文章網址，照片網址照常記錄
 - 清理與資源紀錄：經由 app.lambda_handler 送進擷取 worker 事件（擷取函式照舊換成替身），
   檢查開始前就刪掉上次留下的檔案與行程、不在 Lambda 裡就不停止任何行程、
   只在 Lambda 裡刪除系統暫存目錄的 core 檔，以及開始與結束各印一行資源紀錄
@@ -28,6 +31,8 @@ from unittest import mock
 
 from flow_fakes import event_json_lines, freeze_time
 from flow_wiring import install_backend_fakes
+
+import helper
 
 # 擷取模組要在 flow_wiring 匯入之後才取得：flow_wiring 經由 app 載入它，這裡只是取同一個模組，不會重複註冊 worker
 naver_module = importlib.import_module("extraction.naver")
@@ -458,6 +463,67 @@ class CloseBrowserOnEveryPathTest(unittest.TestCase):
             (CORE_LIMIT_BYTES, original_hard),
             "擷取結束後 soft limit 應該回到測試設定的值，hard limit 不變",
         )
+
+
+# 「開啟文章頁面不記網址」測試用的文章網址：部落格 ID 帶一段特別的標記，網址一旦被記進任何紀錄，就找得到這段標記
+MARKED_BLOG_URL = "https://blog.naver.com/urlmarkeruser/225000000011"
+# 上面那個網址裡的標記：它出現在擷取 log 或標準輸出的任何地方，就代表文章網址被記進去了
+BLOG_URL_MARKER = "urlmarkeruser"
+# 開啟文章頁面那一步應該記下的固定訊息：只說明正在開啟文章頁面，不帶網址
+OPEN_ARTICLE_PAGE_MESSAGE = "正在開啟文章頁面"
+# 假頁面上兩張圖片擷取之後，擷取結果與 log 應該有的照片網址（縮圖的 type 參數換成 w3840），依檔名編號由小到大
+MARKED_IMAGE_URLS = (
+    "https://postfiles.pstatic.net/a/1.jpg?type=w3840",
+    "https://postfiles.pstatic.net/a/2.jpg?type=w3840",
+)
+# 「開啟文章頁面不記網址」測試的假頁面行為：頁面載入成功，上面有兩張帶縮圖網址的圖片
+MARKED_PAGE_BEHAVIOR = PageBehavior(
+    image_elements=(
+        {"data-lazy-src": "https://postfiles.pstatic.net/a/1.jpg?type=w80_blur"},
+        {"data-lazy-src": "https://postfiles.pstatic.net/a/2.jpg?type=w80_blur"},
+    ),
+)
+
+
+class OpenArticleWithoutRecordingUrlTest(unittest.TestCase):
+    """用假的 sync_playwright 直接呼叫擷取函式，驗證開啟文章頁面那一步不把文章網址記進擷取 log 與標準輸出"""
+
+    # spectra-scenario: backend-photo-extraction / Open the article without recording its URL
+    def test_open_the_article_without_recording_its_url(self):
+        """DEBUG_MODE 開啟時，擷取 log 有「正在開啟文章頁面」那一筆，沒有任何一筆含網址，標準輸出也不含，兩張照片網址仍在 log 裡
+
+        標準輸出要確實印出「正在開啟文章頁面」，證明 DEBUG_MODE 真的讓紀錄印到標準輸出，「不含網址」的檢查才有意義。
+        """
+        # 清空 log list，這次擷取留下的紀錄才不會混進前面別的測試的紀錄；測試結束再清一次，不留給後面的測試
+        helper.clear_logs()
+        self.addCleanup(helper.clear_logs)
+        fake = FakeSyncPlaywright(MARKED_PAGE_BEHAVIOR)
+        # 這次擷取印到標準輸出的文字
+        output = io.StringIO()
+        # 暫存目錄要在替換 tempfile.tempdir 與環境變數之前先建好，否則它會建在被替換的位置
+        with tempfile.TemporaryDirectory() as tmp_root:
+            with (
+                mock.patch.object(tempfile, "tempdir", tmp_root),
+                mock.patch.dict(os.environ, {"DEBUG_MODE": "1"}),
+                mock.patch.object(naver_module, "sync_playwright", fake),
+                contextlib.redirect_stdout(output),
+            ):
+                result = naver_module.download_images_from_naver_blog(MARKED_BLOG_URL)
+
+        # 擷取確實開啟了頁面並取得兩張照片，後面的檢查才不是對一個空的 log 在確認「沒有網址」
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.image_urls, list(MARKED_IMAGE_URLS))
+        collected_log = helper.get_logs()
+        # 擷取 log 每一筆的 debug_print 訊息；log_entry 與 log_event 的紀錄沒有 message 欄位，這裡略過
+        messages = [entry["message"] for entry in collected_log if "message" in entry]
+        # 擷取 log 的全文：每一筆（含 log_entry 與 log_event 的結構化紀錄）的所有欄位都在裡面
+        collected_log_text = json.dumps(collected_log, ensure_ascii=False)
+        self.assertIn(OPEN_ARTICLE_PAGE_MESSAGE, messages)
+        self.assertNotIn(BLOG_URL_MARKER, collected_log_text)
+        self.assertIn(OPEN_ARTICLE_PAGE_MESSAGE, output.getvalue())
+        self.assertNotIn(BLOG_URL_MARKER, output.getvalue())
+        for image_url in MARKED_IMAGE_URLS:
+            self.assertIn(image_url, collected_log_text, "照片網址的逐張紀錄應該仍在擷取 log 裡")
 
 
 class CleanupFlowTest(unittest.TestCase):
