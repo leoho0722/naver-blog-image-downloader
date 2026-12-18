@@ -6,41 +6,41 @@
 
 ## Requirements
 
-### Requirement: Package action accepts job_id and optional indices
+### Requirement: Package requests accept job_id and optional indices
 
-The `/api/photos` endpoint SHALL accept `action: "package"` requests with a `job_id` (required) and an optional `indices` array of integers. When `indices` is omitted, all images from the original job SHALL be packaged. The endpoint SHALL return HTTP 202 with a `package_id` and `status: "processing"` for a new package job. In the test environment, both completed Go extraction jobs and completed Python extraction jobs SHALL be eligible for this same packaging action. Selection indexes SHALL refer to the published `image_urls` order of the supplied job. Python SHALL check that the job, whether an AI job or a regular job, has a stored `completed` status before cache lookup, dispatch, or worker downloads. The package action SHALL reject a job without persisted completion with HTTP 409. The rejection message SHALL depend on whether the job is an AI job, SHALL state that extraction failed for a `failed` job, and SHALL state that extraction is still running for any other status; the package worker SHALL record the same message when the job it receives is not completed. When an AI job document has malformed AI fields, such as an `expires_at` that cannot be parsed, the package action SHALL return HTTP 500 with an `error` message and no package status, the package worker SHALL mark the package as failed with an `error` message, and neither condition SHALL escape as an unhandled Lambda error. When `indices` is present but is not an array of integers, the package action SHALL return HTTP 400 with an `error` message and SHALL NOT create a package. The package worker SHALL ignore each index outside the range from `0` to `N - 1`, where `N` is the number of published images, including every negative index, and SHALL package the remaining images.
+The packaging service's route `POST /api/packages` SHALL accept a request body with a `job_id` (required) and an optional `indices` array of integers. When `indices` is omitted, all images from the original job SHALL be packaged. The route SHALL return HTTP 202 with a `package_id` and `status: "processing"` for a new package job. Completed Go extraction jobs and completed Python extraction jobs SHALL both be eligible for this same package request. Selection indexes SHALL refer to the published `image_urls` order of the supplied job. Python SHALL check that the job, whether an AI job or a regular job, has a stored `completed` status before cache lookup, dispatch, or worker downloads. The package request SHALL reject a job without persisted completion with HTTP 409. The rejection message SHALL depend on whether the job is an AI job, SHALL state that extraction failed for a `failed` job, and SHALL state that extraction is still running for any other status; the package worker SHALL record the same message when the job it receives is not completed. When an AI job document has malformed AI fields, such as an `expires_at` that cannot be parsed, the package request SHALL return HTTP 500 with an `error` message and no package status, the package worker SHALL mark the package as failed with an `error` message, and neither condition SHALL escape as an unhandled Lambda error. When `indices` is present but is not an array of integers, the package request SHALL return HTTP 400 with an `error` message and SHALL NOT create a package. The package worker SHALL ignore each index outside the range from `0` to `N - 1`, where `N` is the number of published images, including every negative index, and SHALL package the remaining images.
 
 #### Scenario: Package all images from a completed job
 
-- **WHEN** client sends `{ "action": "package", "job_id": "<valid-job-id>" }` and the job status is "completed"
+- **WHEN** client sends `POST /api/packages` with `{ "job_id": "<valid-job-id>" }` and the job status is "completed"
 - **THEN** the system returns HTTP 202 with `{ "package_id": "<uuid>", "status": "processing" }`
 
 #### Scenario: Package selected images by indices
 
-- **WHEN** client sends `{ "action": "package", "job_id": "<valid-job-id>", "indices": [0, 2, 4] }`
+- **WHEN** client sends `POST /api/packages` with `{ "job_id": "<valid-job-id>", "indices": [0, 2, 4] }`
 - **THEN** the system packages only the images at positions 0, 2, and 4 from the job's `image_urls` array
 
 #### Scenario: Package request with invalid job_id
 
-- **WHEN** client sends `{ "action": "package", "job_id": "<non-existent-id>" }`
+- **WHEN** client sends `POST /api/packages` with `{ "job_id": "<non-existent-id>" }`
 - **THEN** the system returns HTTP 404 with `{ "error": "任務不存在" }`
 
 #### Scenario: Package request with missing job_id
 
-- **WHEN** client sends `{ "action": "package" }`
+- **WHEN** client sends `POST /api/packages` with `{}`
 - **THEN** the system returns HTTP 400 with `{ "error": "缺少 job_id 參數" }`
 
 #### Scenario: Download the first and third photos of a completed Go job
 
 - **GIVEN** a completed Go job in the test environment publishes an ordered list of 10 valid article photos
 - **WHEN** the client requests its first and third photos using `indices: [0, 2]` and polls the package to completion
-- **THEN** the existing package interface returns an S3 pre-signed URL whose ZIP contains exactly the first and third photos from the published list
+- **THEN** the package routes return an S3 pre-signed URL whose ZIP contains exactly the first and third photos from the published list
 
 #### Scenario: Reject packaging for an incomplete job
 
 - **GIVEN** an AI job or a regular job has the listed persisted status
 - **WHEN** a client requests a ZIP for the job
-- **THEN** the package action returns HTTP 409 with the listed message, without returning a cached package, creating a package, or starting a package worker
+- **THEN** the package request returns HTTP 409 with the listed message, without returning a cached package, creating a package, or starting a package worker
 
 ##### Example: Rejection message by job kind and status
 
@@ -55,12 +55,12 @@ The `/api/photos` endpoint SHALL accept `action: "package"` requests with a `job
 
 - **GIVEN** an AI job document whose `expires_at` cannot be parsed
 - **WHEN** a client requests a ZIP for the job, or a package worker receives that job
-- **THEN** the package action returns HTTP 500 with an `error` message and no package status, and the package worker marks the package as failed with an `error` message
+- **THEN** the package request returns HTTP 500 with an `error` message and no package status, and the package worker marks the package as failed with an `error` message
 
 #### Scenario: Reject indices that are not integers
 
-- **WHEN** a client sends `{ "action": "package", "job_id": "<valid-job-id>", "indices": [0, "2"] }`
-- **THEN** the endpoint returns HTTP 400 with an `error` message and creates no package
+- **WHEN** a client sends `POST /api/packages` with `{ "job_id": "<valid-job-id>", "indices": [0, "2"] }`
+- **THEN** the route returns HTTP 400 with an `error` message and creates no package
 
 #### Scenario: Skip indices outside the published range
 
@@ -76,8 +76,8 @@ The `/api/photos` endpoint SHALL accept `action: "package"` requests with a `job
 
 
 <!-- @trace
-source: unify-packaging-rules
-updated: 2026-12-11
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
   - apps/backend-go/README.md
   - apps/backend-go/VERSION
@@ -88,12 +88,27 @@ code:
   - apps/backend/docs/README_en-US.md
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/helper.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/fetcher.py
   - apps/backend/src/packager/filenames.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
   - infra/README.md
@@ -104,34 +119,93 @@ tests:
   - apps/backend-go/infra_contract_test.go
   - apps/backend-go/parser_test.go
   - apps/backend-go/secret_test.go
+  - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_helper_log_event.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/shared/photo_resources_test.go
+-->
+
+
+<!-- @trace
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
+code:
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
+  - infra/README.md
+tests:
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
 -->
 
 ---
 ### Requirement: Package cache reuses existing ZIP for same job and indices
 
-When a `package` request arrives, the system SHALL compute a cache key from `job_id` and sorted `indices` (using `SHA-256(job_id + ":" + sorted(indices).join(","))`, first 16 characters). The system SHALL query existing packages in S3 for a matching `cache_key` with status "completed". If a matching completed package is found and the ZIP file still exists in S3, the system SHALL return HTTP 200 with the existing `package_id` and a freshly generated pre-signed URL, without triggering a new worker. If no match is found, the system SHALL proceed with creating a new package.
+When a package request arrives, the system SHALL compute a cache key from `job_id` and sorted `indices` (using `SHA-256(job_id + ":" + sorted(indices).join(","))`, first 16 characters). The system SHALL query existing packages in S3 for a matching `cache_key` with status "completed". If a matching completed package is found and the ZIP file still exists in S3, the system SHALL return HTTP 200 with the existing `package_id` and a freshly generated pre-signed URL, without triggering a new worker. If no match is found, the system SHALL proceed with creating a new package.
 
 #### Scenario: Reuse existing completed package
 
-- **WHEN** client sends `{ "action": "package", "job_id": "abc", "indices": [0, 1, 2] }` and a completed package with the same cache key exists in S3
+- **WHEN** client sends `POST /api/packages` with `{ "job_id": "abc", "indices": [0, 1, 2] }` and a completed package with the same cache key exists in S3
 - **THEN** the system returns HTTP 200 with the existing `package_id`, a new pre-signed `download_url`, `file_count`, and `file_size`
 
 #### Scenario: No cache match proceeds normally
 
-- **WHEN** client sends `{ "action": "package", "job_id": "abc", "indices": [0, 1, 2] }` and no completed package with matching cache key exists
+- **WHEN** client sends `POST /api/packages` with `{ "job_id": "abc", "indices": [0, 1, 2] }` and no completed package with matching cache key exists
 - **THEN** the system creates a new package job and returns HTTP 202 with a new `package_id`
 
 #### Scenario: Cache key with all images (no indices)
 
-- **WHEN** client sends `{ "action": "package", "job_id": "abc" }` without indices and a cached package for all images exists
+- **WHEN** client sends `POST /api/packages` with `{ "job_id": "abc" }` without indices and a cached package for all images exists
 - **THEN** the system returns the cached result (cache key uses `"all"` as the indices component)
 
 #### Scenario: Expired cache (ZIP deleted by lifecycle)
@@ -141,79 +215,112 @@ When a `package` request arrives, the system SHALL compute a cache key from `job
 
 
 <!-- @trace
-source: web-app-with-backend-packaging
-updated: 2026-04-12
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/tsconfig.tsbuildinfo
-  - apps/web/src/lib/i18n/messages/ja.json
-  - CLAUDE.md
-  - apps/web/src/lib/services/url-validator.ts
-  - apps/web/src/lib/services/blog-id.ts
-  - apps/web/CLAUDE.md
-  - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/index.html
-  - apps/backend/src/data_models.py
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/backend/src/routes/photos.py
-  - apps/web/package.json
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
-  - apps/web/src/components/gallery/ImageViewer.tsx
-  - apps/web/src/components/gallery/SelectionToolbar.tsx
-  - apps/backend/pyproject.toml
-  - apps/backend/src/response_builder.py
-  - apps/web/src/components/blog-input/FetchProgress.tsx
-  - apps/web/src/lib/api/types.ts
-  - apps/web/vite.config.ts
-  - apps/web/src/components/layout/RootLayout.tsx
   - .github/workflows/web-ci.yml
-  - apps/web/src/lib/hooks/use-clipboard.ts
-  - apps/web/src/lib/api/client.ts
-  - apps/web/src/App.tsx
-  - apps/backend/README.md
-  - apps/web/src/components/settings/SettingsDrawer.tsx
-  - apps/backend/CLAUDE.md
-  - apps/web/src/index.css
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
-  - apps/web/src/routes.tsx
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/stores/use-settings-store.ts
-  - apps/web/tsconfig.json
-  - apps/backend/requirements.txt
-  - apps/web/.gitkeep
-  - apps/web/public/icons/icon_new.png
+  - CLAUDE.md
   - README.md
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/backend/src/job_store/package.py
-  - apps/web/.env.example
-  - apps/web/public/icons/icon_default.png
-  - apps/web/src/main.tsx
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/pages/HomePage.tsx
-  - apps/backend/.envExample
-  - apps/web/public/favicon.svg
-  - apps/web/src/lib/stores/use-gallery-store.ts
-  - apps/web/src/components/gallery/PhotoGrid.tsx
-  - apps/web/src/lib/i18n/config.ts
-  - apps/backend/src/app.py
-  - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/lib/hooks/use-polling.ts
   - apps/backend/.env.example
+  - apps/backend/.envExample
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/requirements.txt
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
   - apps/backend/src/job_store/__init__.py
+  - apps/backend/src/job_store/package.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/response_builder.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
+  - apps/web/.env.example
+  - apps/web/.gitkeep
+  - apps/web/CLAUDE.md
+  - apps/web/index.html
+  - apps/web/package.json
+  - apps/web/public/favicon.svg
+  - apps/web/public/icons.svg
+  - apps/web/public/icons/icon_default.png
+  - apps/web/public/icons/icon_new.png
+  - apps/web/src/App.tsx
+  - apps/web/src/components/blog-input/BlogInputForm.tsx
+  - apps/web/src/components/blog-input/FetchProgress.tsx
   - apps/web/src/components/download/DownloadProgress.tsx
+  - apps/web/src/components/gallery/ImageViewer.tsx
   - apps/web/src/components/gallery/PhotoCard.tsx
+  - apps/web/src/components/gallery/PhotoGrid.tsx
+  - apps/web/src/components/gallery/SelectionToolbar.tsx
+  - apps/web/src/components/layout/RootLayout.tsx
+  - apps/web/src/components/settings/LanguageSwitcher.tsx
+  - apps/web/src/components/settings/SettingsDrawer.tsx
+  - apps/web/src/components/settings/ThemeSwitcher.tsx
+  - apps/web/src/index.css
+  - apps/web/src/lib/api/client.ts
+  - apps/web/src/lib/api/photos.ts
+  - apps/web/src/lib/api/types.ts
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/hooks/use-clipboard.ts
+  - apps/web/src/lib/hooks/use-polling.ts
+  - apps/web/src/lib/i18n/config.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/services/blog-id.ts
+  - apps/web/src/lib/services/url-validator.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/lib/stores/use-download-store.ts
+  - apps/web/src/lib/stores/use-gallery-store.ts
+  - apps/web/src/lib/stores/use-settings-store.ts
+  - apps/web/src/main.tsx
+  - apps/web/src/pages/GalleryPage.tsx
+  - apps/web/src/pages/HomePage.tsx
+  - apps/web/src/pages/NotFoundPage.tsx
+  - apps/web/src/routes.tsx
+  - apps/web/tsconfig.json
+  - apps/web/tsconfig.tsbuildinfo
+  - apps/web/vite.config.ts
+  - infra/README.md
 tests:
-  - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
-  - apps/web/src/__tests__/lib/services/blog-id.test.ts
   - apps/backend/tests/api.http
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
+  - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/lib/hooks/use-polling.test.ts
+  - apps/web/src/__tests__/lib/services/blog-id.test.ts
   - apps/web/src/__tests__/lib/services/url-validator.test.ts
   - apps/web/src/__tests__/lib/stores/use-gallery-store.test.ts
-  - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/setup.ts
 -->
 
@@ -242,123 +349,206 @@ The package worker SHALL use `httpx.AsyncClient` to concurrently download images
 source: web-app-with-backend-packaging
 updated: 2026-04-12
 code:
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/tsconfig.tsbuildinfo
-  - apps/web/src/lib/i18n/messages/ja.json
-  - CLAUDE.md
-  - apps/web/src/lib/services/url-validator.ts
-  - apps/web/src/lib/services/blog-id.ts
-  - apps/web/CLAUDE.md
-  - apps/web/src/lib/stores/use-blog-input-store.ts
-  - apps/web/index.html
-  - apps/backend/src/data_models.py
-  - apps/web/src/components/blog-input/BlogInputForm.tsx
-  - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/backend/src/routes/photos.py
-  - apps/web/package.json
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
-  - apps/web/src/lib/api/photos.ts
-  - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
-  - apps/web/src/components/gallery/ImageViewer.tsx
-  - apps/web/src/components/gallery/SelectionToolbar.tsx
-  - apps/backend/pyproject.toml
-  - apps/backend/src/response_builder.py
-  - apps/web/src/components/blog-input/FetchProgress.tsx
-  - apps/web/src/lib/api/types.ts
-  - apps/web/vite.config.ts
-  - apps/web/src/components/layout/RootLayout.tsx
   - .github/workflows/web-ci.yml
-  - apps/web/src/lib/hooks/use-clipboard.ts
-  - apps/web/src/lib/api/client.ts
-  - apps/web/src/App.tsx
-  - apps/backend/README.md
-  - apps/web/src/components/settings/SettingsDrawer.tsx
-  - apps/backend/CLAUDE.md
-  - apps/web/src/index.css
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
-  - apps/web/src/routes.tsx
-  - apps/web/src/lib/config/api.ts
-  - apps/web/src/lib/stores/use-settings-store.ts
-  - apps/web/tsconfig.json
-  - apps/backend/requirements.txt
-  - apps/web/.gitkeep
-  - apps/web/public/icons/icon_new.png
+  - CLAUDE.md
   - README.md
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/backend/src/job_store/package.py
-  - apps/web/.env.example
-  - apps/web/public/icons/icon_default.png
-  - apps/web/src/main.tsx
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/pages/HomePage.tsx
-  - apps/backend/.envExample
-  - apps/web/public/favicon.svg
-  - apps/web/src/lib/stores/use-gallery-store.ts
-  - apps/web/src/components/gallery/PhotoGrid.tsx
-  - apps/web/src/lib/i18n/config.ts
-  - apps/backend/src/app.py
-  - apps/web/src/lib/stores/use-download-store.ts
-  - apps/web/src/lib/hooks/use-polling.ts
   - apps/backend/.env.example
+  - apps/backend/.envExample
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/pyproject.toml
+  - apps/backend/requirements.txt
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
   - apps/backend/src/job_store/__init__.py
+  - apps/backend/src/job_store/package.py
+  - apps/backend/src/response_builder.py
+  - apps/backend/src/routes/photos.py
+  - apps/web/.env.example
+  - apps/web/.gitkeep
+  - apps/web/CLAUDE.md
+  - apps/web/index.html
+  - apps/web/package.json
+  - apps/web/public/favicon.svg
+  - apps/web/public/icons.svg
+  - apps/web/public/icons/icon_default.png
+  - apps/web/public/icons/icon_new.png
+  - apps/web/src/App.tsx
+  - apps/web/src/components/blog-input/BlogInputForm.tsx
+  - apps/web/src/components/blog-input/FetchProgress.tsx
   - apps/web/src/components/download/DownloadProgress.tsx
+  - apps/web/src/components/gallery/ImageViewer.tsx
   - apps/web/src/components/gallery/PhotoCard.tsx
+  - apps/web/src/components/gallery/PhotoGrid.tsx
+  - apps/web/src/components/gallery/SelectionToolbar.tsx
+  - apps/web/src/components/layout/RootLayout.tsx
+  - apps/web/src/components/settings/LanguageSwitcher.tsx
+  - apps/web/src/components/settings/SettingsDrawer.tsx
+  - apps/web/src/components/settings/ThemeSwitcher.tsx
+  - apps/web/src/index.css
+  - apps/web/src/lib/api/client.ts
+  - apps/web/src/lib/api/photos.ts
+  - apps/web/src/lib/api/types.ts
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/hooks/use-clipboard.ts
+  - apps/web/src/lib/hooks/use-polling.ts
+  - apps/web/src/lib/i18n/config.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/services/blog-id.ts
+  - apps/web/src/lib/services/url-validator.ts
+  - apps/web/src/lib/stores/use-blog-input-store.ts
+  - apps/web/src/lib/stores/use-download-store.ts
+  - apps/web/src/lib/stores/use-gallery-store.ts
+  - apps/web/src/lib/stores/use-settings-store.ts
+  - apps/web/src/main.tsx
+  - apps/web/src/pages/GalleryPage.tsx
+  - apps/web/src/pages/HomePage.tsx
+  - apps/web/src/pages/NotFoundPage.tsx
+  - apps/web/src/routes.tsx
+  - apps/web/tsconfig.json
+  - apps/web/tsconfig.tsbuildinfo
+  - apps/web/vite.config.ts
 tests:
-  - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
-  - apps/web/src/__tests__/lib/services/blog-id.test.ts
   - apps/backend/tests/api.http
+  - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/lib/hooks/use-polling.test.ts
+  - apps/web/src/__tests__/lib/services/blog-id.test.ts
   - apps/web/src/__tests__/lib/services/url-validator.test.ts
   - apps/web/src/__tests__/lib/stores/use-gallery-store.test.ts
-  - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/setup.ts
 -->
 
 ---
-### Requirement: Package status query returns current state
+### Requirement: Package status route returns current state
 
-The `/api/photos` endpoint SHALL accept `action: "package_status"` requests with a `package_id`. The system SHALL return the current packaging state from S3. A request without `package_id` SHALL return HTTP 400 with `{ "error": "缺少 package_id 參數" }` without reading S3.
+The packaging service's route `GET /api/packages/{package_id}` SHALL take the package identifier from the path and SHALL return the current packaging state from S3. A request whose identifier is missing, is not a string, or is an empty string SHALL return HTTP 400 with `{ "error": "缺少 package_id 參數" }` without reading S3.
 
 #### Scenario: Query processing package
 
-- **WHEN** client sends `{ "action": "package_status", "package_id": "<uuid>" }` and packaging is in progress
+- **WHEN** client sends `GET /api/packages/<uuid>` and packaging is in progress
 - **THEN** the system returns HTTP 200 with `{ "package_id": "<uuid>", "status": "processing" }`
 
 #### Scenario: Query completed package
 
-- **WHEN** client sends `{ "action": "package_status", "package_id": "<uuid>" }` and packaging is completed
+- **WHEN** client sends `GET /api/packages/<uuid>` and packaging is completed
 - **THEN** the system returns HTTP 200 with `{ "package_id": "<uuid>", "status": "completed", "download_url": "<s3-presigned-url>", "file_count": <N>, "file_size": <bytes> }`
 
 #### Scenario: Query failed package
 
-- **WHEN** client sends `{ "action": "package_status", "package_id": "<uuid>" }` and packaging failed
+- **WHEN** client sends `GET /api/packages/<uuid>` and packaging failed
 - **THEN** the system returns HTTP 500 with `{ "package_id": "<uuid>", "status": "failed", "error": "<message>" }`
 
 #### Scenario: Query non-existent package
 
-- **WHEN** client sends `{ "action": "package_status", "package_id": "<non-existent>" }`
+- **WHEN** client sends `GET /api/packages/<non-existent>`
 - **THEN** the system returns HTTP 404 with `{ "error": "打包任務不存在" }`
 
 #### Scenario: Query without a package ID
 
 - **GIVEN** any stored packages
-- **WHEN** client sends `{ "action": "package_status" }`
+- **WHEN** the packaging service receives `GET /api/packages/{package_id}` with `pathParameters` `{"package_id": ""}`
 - **THEN** the system returns HTTP 400 with `{ "error": "缺少 package_id 參數" }` and reads nothing from S3
 
 
 <!-- @trace
-source: 01-cover-python-backend-flows
-updated: 2026-12-09
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
+code:
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
+  - infra/README.md
 tests:
+  - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
+-->
+
+
+<!-- @trace
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
+code:
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
+  - infra/README.md
+tests:
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
 -->
 
 ---
@@ -441,8 +631,8 @@ An entry that runs a worker SHALL NOT print a `worker_event_ignored` line for th
 #### Scenario: Dispatch the package worker from a new package request
 
 - **GIVEN** a stored completed job and no cached package for the requested indices
-- **WHEN** a client posts `{"action": "package", "job_id": <job_id>, "indices": [0]}`
-- **THEN** the photo function invokes the packaging service once with `RequestResponse`, and the packaging service invokes its own function ARN once with `InvocationType: "Event"` and the `package` worker payload carrying the new `package_id`, the `job_id`, and `[0]`; the photo function makes no `Event` invocation
+- **WHEN** a client sends `POST /api/packages` with `{"job_id": <job_id>, "indices": [0]}`
+- **THEN** the packaging service invokes its own function ARN once with `InvocationType: "Event"` and the `package` worker payload carrying the new `package_id`, the `job_id`, and `[0]`
 
 #### Scenario: Ignore a worker event that the entry does not run
 
@@ -475,8 +665,8 @@ An entry that runs a worker SHALL NOT print a `worker_event_ignored` line for th
 
 
 <!-- @trace
-source: log-ignored-worker-events
-updated: 2026-12-11
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
@@ -484,16 +674,45 @@ code:
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/helper.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
 tests:
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_helper_log_event.py
-  - apps/backend/tests/test_package_forwarding.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
 -->
 
@@ -713,7 +932,7 @@ tests:
 ---
 ### Requirement: Package worker reports why a job cannot be packaged
 
-The package worker SHALL decide from the stored job. It SHALL mark the package `failed` with `{"error": "原始任務不存在或無結果"}` when the job does not exist or is `completed` without a stored result, with the rejection message of the package action when the job is not `completed`, and with `{"error": "沒有可打包的圖片"}` when no image URL remains after applying `indices`; in each of these cases it SHALL NOT download any image or store a ZIP. When the package state document does not exist, the package worker SHALL NOT create it.
+The package worker SHALL decide from the stored job. It SHALL mark the package `failed` with `{"error": "原始任務不存在或無結果"}` when the job does not exist or is `completed` without a stored result, with the rejection message of the package request when the job is not `completed`, and with `{"error": "沒有可打包的圖片"}` when no image URL remains after applying `indices`; in each of these cases it SHALL NOT download any image or store a ZIP. When the package state document does not exist, the package worker SHALL NOT create it.
 
 #### Scenario: Report why a job cannot be packaged
 
@@ -739,8 +958,8 @@ The package worker SHALL decide from the stored job. It SHALL mark the package `
 
 
 <!-- @trace
-source: move-package-logs-to-packages
-updated: 2026-12-15
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
   - apps/backend-go/README.md
   - apps/backend-go/VERSION
@@ -751,13 +970,28 @@ code:
   - apps/backend/docs/README_en-US.md
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/helper.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/fetcher.py
   - apps/backend/src/packager/filenames.py
   - apps/backend/src/packager/repository.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
   - apps/backend/src/storage/keys.py
   - apps/backend/uv.lock
@@ -769,13 +1003,23 @@ tests:
   - apps/backend-go/infra_contract_test.go
   - apps/backend-go/parser_test.go
   - apps/backend-go/secret_test.go
+  - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_helper_log_event.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/shared/photo_resources_test.go
 -->
@@ -858,7 +1102,6 @@ code:
   - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/packager/api.py
-  - apps/backend/src/packager/client.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
@@ -891,7 +1134,6 @@ tests:
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_package_forwarding.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_resource_routes.py
@@ -903,118 +1145,19 @@ tests:
 -->
 
 ---
-### Requirement: Photo function forwards package actions to the packaging service
-
-For `{"action": "package", ...}` and `{"action": "package_status", ...}` whose request body passes the request body check of the `backend-api-routes` requirement "The photo function rejects malformed request bodies", the photo function SHALL first check the required identifier; a request whose body fails that check SHALL receive that requirement's HTTP 400 without invoking the packaging service. The identifier check works as follows: when `job_id` (for `package`) or `package_id` (for `package_status`) is missing, empty, or not a string, it SHALL return HTTP 400 with `缺少 job_id 參數` or `缺少 package_id 參數` without invoking the packaging service. For a request that passes this check, the photo function SHALL keep returning the same HTTP status codes and response bodies as before the split. It SHALL invoke the packaging service function named by the `PACKAGER_FUNCTION_NAME` environment variable exactly once with `InvocationType: "RequestResponse"`, with the AWS SDK's own retries turned off and with a read timeout shorter than the API's 30-second integration timeout, sending `request_package` with the request's `job_id` and its `indices` unchanged, or `get_package` with the request's `package_id`, and SHALL NOT retry. It SHALL map a returned error code to HTTP 400 for `invalid`, HTTP 404 for `not_found`, HTTP 409 for `not_ready`, HTTP 500 for `malformed`, and HTTP 503 for `unavailable`, with the body `{"error": <message>}`. A successful `request_package` SHALL become HTTP 200 with `package_id`, `status`, `download_url`, `file_count`, and `file_size` when `cached` is true, and HTTP 202 with `package_id` and `status` otherwise. A successful `get_package` SHALL become HTTP 200 with `package_id`, `status`, `download_url`, `file_count`, and `file_size` for `completed`, HTTP 500 with `package_id`, `status`, and `error` for `failed`, and HTTP 200 with `package_id` and `status` for any other status. When the invocation is refused because the packaging service has no concurrency left, the photo function SHALL return HTTP 503 with `{"error": "打包服務忙碌中，請稍後再試。"}`. When `PACKAGER_FUNCTION_NAME` is missing, the invocation fails in any other way or reports a function error, the response is not a JSON object, or it carries an error code other than `invalid`, `not_found`, `not_ready`, `malformed`, and `unavailable` (including `bad_request`), the photo function SHALL end with an unhandled error. The photo function SHALL NOT read or write any object under `packages/`.
-
-#### Scenario: Keep the package responses after the split
-
-- **GIVEN** the packaging service returns the listed result
-- **WHEN** a client posts the listed action to `POST /api/photos`
-- **THEN** the client receives the listed HTTP status and body
-
-##### Example: Responses built from packaging service results
-
-| Action | Packaging service result | HTTP status | Body fields |
-| --- | --- | --- | --- |
-| `package` | `ok: true`, `cached: false`, status `processing` | 202 | `package_id`, `status` |
-| `package` | `ok: true`, `cached: true`, status `completed` | 200 | `package_id`, `status`, `download_url`, `file_count`, `file_size` |
-| `package` | `invalid` | 400 | `error` |
-| `package` | `not_found` | 404 | `error` |
-| `package` | `not_ready` | 409 | `error` |
-| `package` | `malformed` | 500 | `error` |
-| `package` | `unavailable` with message `打包服務忙碌中，請稍後再試。` | 503 | `error` |
-| `package` | invocation refused for lack of concurrency | 503 | `error` |
-| `package_status` | `ok: true`, status `processing` | 200 | `package_id`, `status` |
-| `package_status` | `ok: true`, status `completed` | 200 | `package_id`, `status`, `download_url`, `file_count`, `file_size` |
-| `package_status` | `ok: true`, status `failed` | 500 | `package_id`, `status`, `error` |
-| `package_status` | `not_found` | 404 | `error` |
-| `package_status` | invocation refused for lack of concurrency | 503 | `error` |
-
-#### Scenario: Reject a missing identifier before calling the packaging service
-
-- **WHEN** a client posts one of the listed bodies to `POST /api/photos`
-- **THEN** the response is HTTP 400 with the listed `error`, and the packaging service is not invoked
-
-##### Example: Identifiers rejected by the photo function
-
-| Request body | `error` |
-| --- | --- |
-| `{"action": "package"}` | `缺少 job_id 參數` |
-| `{"action": "package", "job_id": ""}` | `缺少 job_id 參數` |
-| `{"action": "package", "job_id": 42}` | `缺少 job_id 參數` |
-| `{"action": "package_status"}` | `缺少 package_id 參數` |
-| `{"action": "package_status", "package_id": ["p1"]}` | `缺少 package_id 參數` |
-
-#### Scenario: Fail without retry when the packaging service call fails
-
-- **GIVEN** the packaging service invocation fails as listed
-- **WHEN** a client posts `{"action": "package", "job_id": "job-1"}`
-- **THEN** the photo function makes exactly one invocation attempt and ends with the listed outcome
-
-##### Example: Failed packaging service calls
-
-| Invocation result | Photo function outcome |
-| --- | --- |
-| refused for lack of concurrency | HTTP 503 with `打包服務忙碌中，請稍後再試。` |
-| `FunctionError: "Unhandled"` | unhandled error |
-| payload that is not a JSON object | unhandled error |
-| `ok: false` with code `bad_request` | unhandled error |
-
-
-<!-- @trace
-source: split-job-service
-updated: 2026-12-15
-code:
-  - apps/backend/CLAUDE.md
-  - apps/backend/README.md
-  - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
-  - apps/backend/pyproject.toml
-  - apps/backend/src/app.py
-  - apps/backend/src/job_service_app.py
-  - apps/backend/src/jobs/api.py
-  - apps/backend/src/jobs/client.py
-  - apps/backend/src/jobs/errors.py
-  - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
-  - apps/backend/src/packager/service.py
-  - apps/backend/src/packager/worker.py
-  - apps/backend/src/router.py
-  - apps/backend/src/routes/photos.py
-  - apps/backend/uv.lock
-  - infra/README.md
-  - infra/photo-resources.yaml
-tests:
-  - apps/backend/tests/flow_fakes.py
-  - apps/backend/tests/flow_wiring.py
-  - apps/backend/tests/test_architecture_boundaries.py
-  - apps/backend/tests/test_flow_fakes_lambda.py
-  - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_job_service.py
-  - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_malformed_request_body.py
-  - apps/backend/tests/test_package_forwarding.py
-  - apps/backend/tests/test_packager_service.py
-  - apps/backend/tests/test_packaging_flow.py
-  - infra/contract/account/account_bootstrap_test.go
-  - infra/contract/shared/photo_resources_test.go
--->
-
----
 ### Requirement: Packaging service loads no extraction code
 
-The packaging service entry and every module it imports, directly or indirectly, SHALL NOT import the photo extraction package or Playwright, and the only modules of the route package it SHALL import are the package itself (`routes`), the package route module (`routes.packages`), and the shared package response module (`routes.package_responses`). After the photo function stops handling package workers, the photo function entry and every module it imports SHALL NOT import the package worker or the package submission rules.
+The packaging service entry and every module it imports, directly or indirectly, SHALL NOT import the photo extraction package or Playwright, and the only modules of the route package it SHALL import are the package itself (`routes`), the package route module (`routes.packages`), and the shared package response module (`routes.package_responses`). The photo function entry and every module it imports SHALL NOT import any module of the packaging package (`packager`), including the package worker, the package submission rules, and the packaging service client.
 
 #### Scenario: Check the imports of both entries
 
 - **WHEN** the architecture boundary tests read the import chains starting at the packaging service entry and at the photo function entry
-- **THEN** the packaging service chain contains no extraction module and no `playwright` import, the only modules under `routes` in that chain are `routes`, `routes.packages`, and `routes.package_responses`, and the photo function chain contains no `packager.worker` and no `packager.service`
+- **THEN** the packaging service chain contains no extraction module and no `playwright` import, the only modules under `routes` in that chain are `routes`, `routes.packages`, and `routes.package_responses`, and the photo function chain contains no module under `packager`
 
 
 <!-- @trace
-source: add-job-and-package-routes
-updated: 2026-12-16
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
   - apps/backend-go/README.md
   - apps/backend/CLAUDE.md
@@ -1024,9 +1167,14 @@ code:
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
   - apps/backend/src/packager/api.py
-  - apps/backend/src/packager/client.py
+  - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/response_builder.py
@@ -1050,14 +1198,19 @@ tests:
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_package_forwarding.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
   - infra/contract/account/account_bootstrap_test.go
@@ -1133,7 +1286,6 @@ tests:
   - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_package_forwarding.py
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_resource_routes.py
   - infra/contract/platform/api_gateway_test.go
@@ -1142,12 +1294,12 @@ tests:
 ---
 ### Requirement: Packaging settles an expired regular job before checking it
 
-Before the packaging service decides whether a regular job can be packaged, for the package action and for the package worker alike, it SHALL apply the `backend-photo-extraction` requirement "Regular jobs end at their deadline": an expired `processing` regular job SHALL be marked `failed` with the timeout result through the same conditional write, and the packaging decision SHALL use the job after that write. The package action SHALL then reject the job with HTTP 409 and `照片擷取已失敗，無法打包，請重新提交文章。`, and the package worker SHALL mark the package `failed` with that message; neither SHALL return a cached package, create a package, start a package worker, or download any image. When 3 conditional write attempts in a row fail and the job read after the last attempt is still expired, the packaging service SHALL read the stored job once more and SHALL reject it with the rejection message for its stored status, as the requirement "Package action accepts job_id and optional indices" lists for regular jobs. A regular job that is not expired SHALL be decided from its stored status without any write to the job document.
+Before the packaging service decides whether a regular job can be packaged, for the package request and for the package worker alike, the job service SHALL apply the `backend-photo-extraction` requirement "Regular jobs end at their deadline" while it answers the packaging service's `get_packageable`: an expired `processing` regular job SHALL be marked `failed` with the timeout result through the same conditional write, and the packaging decision SHALL use the job after that write. The package request SHALL then reject the job with HTTP 409 and `照片擷取已失敗，無法打包，請重新提交文章。`, and the package worker SHALL mark the package `failed` with that message; neither SHALL return a cached package, create a package, start a package worker, or download any image. When 3 conditional write attempts in a row fail and the job read after the last attempt is still expired, the job service SHALL read the stored job once more and answer `not_ready` with that stored status, and the packaging service SHALL reject the job with the rejection message for that status, as the requirement "Package requests accept job_id and optional indices" lists for regular jobs. A regular job that is not expired SHALL be decided from its stored status without any write to the job document.
 
 #### Scenario: Reject packaging for an expired regular job
 
 - **GIVEN** a stored `processing` regular job whose deadline has passed
-- **WHEN** a client posts `{"action": "package", "job_id": <job_id>}`
+- **WHEN** a client sends `POST /api/packages` with `{"job_id": <job_id>}`
 - **THEN** the response is HTTP 409 with `{"error": "照片擷取已失敗，無法打包，請重新提交文章。"}`, the stored job becomes `failed` with the timeout result, and no package document, package worker invocation, or ZIP exists
 
 #### Scenario: Fail a package whose regular job expired after the request
@@ -1159,45 +1311,74 @@ Before the packaging service decides whether a regular job can be packaged, for 
 #### Scenario: Keep rejecting a regular job that has not expired
 
 - **GIVEN** a stored `processing` regular job whose deadline is 10 seconds away
-- **WHEN** a client posts `{"action": "package", "job_id": <job_id>}`
+- **WHEN** a client sends `POST /api/packages` with `{"job_id": <job_id>}`
 - **THEN** the response is HTTP 409 with `{"error": "照片擷取尚未完成，請稍後再試。"}`, and the job document is unchanged
 
+
 <!-- @trace
-source: expire-and-clean-regular-extraction
-updated: 2026-12-13
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
   - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
   - apps/backend/src/extraction/browser_cleanup.py
   - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
+  - infra/README.md
 tests:
+  - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_browser_cleanup.py
   - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
 -->
 
 ---
 ### Requirement: The packaging service reads jobs only through the job service
 
-The packaging service SHALL obtain the job for the package action and for the package worker only by invoking the job service function named by its `JOB_SERVICE_FUNCTION_NAME` environment variable with `{"op": "get_packageable", "job_id": <job_id>}`, exactly once per decision, with `InvocationType: "RequestResponse"`, with the AWS SDK's own retries turned off, with a read timeout shorter than the read timeout the photo function uses for its packaging service invocation, so that a slow job service invocation ends the packaging service invocation before the photo function stops waiting, and SHALL NOT retry. It SHALL treat the job service's `not_found`, `not_ready` (with the returned `status` and `is_ai`), and `malformed` exactly as it treated the same outcomes when it read the job itself, so that the requirements "Package action accepts job_id and optional indices", "Package worker reports why a job cannot be packaged", and "Packaging settles an expired regular job before checking it" keep their responses and stored results; the settling write that the last requirement describes SHALL be performed by the job service. When the job service invocation is refused for lack of concurrency, the package worker SHALL mark the package `failed` with `打包服務忙碌中，請稍後再試。`, SHALL NOT download any image, and SHALL still store its package log. When `JOB_SERVICE_FUNCTION_NAME` is missing or empty, the invocation fails in any other way or reports a function error, or the response is not a JSON object of the expected shape or carries an error code other than `not_found`, `not_ready`, and `malformed`, `request_package` SHALL end the invocation as a function error, and the package worker SHALL mark the package `failed` without downloading any image. The packaging service entry and every module it imports, directly or indirectly, SHALL NOT import `jobs.service` or `jobs.repository`.
+The packaging service SHALL obtain the job for the package request and for the package worker only by invoking the job service function named by its `JOB_SERVICE_FUNCTION_NAME` environment variable with `{"op": "get_packageable", "job_id": <job_id>}`, exactly once per decision, with `InvocationType: "RequestResponse"`, with the AWS SDK's own retries turned off, with a read timeout of 15 seconds, shorter than the 30-second integration timeout of the API, so that a slow job service invocation ends the packaging service invocation before the client receives a gateway timeout, and SHALL NOT retry. It SHALL treat the job service's `not_found`, `not_ready` (with the returned `status` and `is_ai`), and `malformed` exactly as it treated the same outcomes when it read the job itself, so that the requirements "Package requests accept job_id and optional indices", "Package worker reports why a job cannot be packaged", and "Packaging settles an expired regular job before checking it" keep their responses and stored results; the settling write that the last requirement describes SHALL be performed by the job service. When the job service invocation is refused for lack of concurrency, the package worker SHALL mark the package `failed` with `打包服務忙碌中，請稍後再試。`, SHALL NOT download any image, and SHALL still store its package log. When `JOB_SERVICE_FUNCTION_NAME` is missing or empty, the invocation fails in any other way or reports a function error, or the response is not a JSON object of the expected shape or carries an error code other than `not_found`, `not_ready`, and `malformed`, `request_package` SHALL end the invocation as a function error, and the package worker SHALL mark the package `failed` without downloading any image. The packaging service entry and every module it imports, directly or indirectly, SHALL NOT import `jobs.service` or `jobs.repository`.
 
 #### Scenario: Package a job through the job service
 
 - **GIVEN** a stored completed regular job with 2 image URLs
-- **WHEN** a client posts `{"action": "package", "job_id": <job_id>, "indices": [0]}` and the package worker runs
-- **THEN** the job service received exactly two synchronous `get_packageable` requests for that job, one during the package action and one during the package worker, and the package becomes `completed` with `file_count` 1
+- **WHEN** a client sends `POST /api/packages` with `{"job_id": <job_id>, "indices": [0]}` and the package worker runs
+- **THEN** the job service received exactly two synchronous `get_packageable` requests for that job, one during the package request and one during the package worker, and the package becomes `completed` with `file_count` 1
 
 #### Scenario: Handle a busy job service
 
@@ -1209,14 +1390,14 @@ The packaging service SHALL obtain the job for the package action and for the pa
 
 | Step whose job service invocation is refused | Outcome |
 | --- | --- |
-| a client posts `{"action": "package", "job_id": <job_id>}` | HTTP 503 with `{"error": "打包服務忙碌中，請稍後再試。"}`, and no package document or package worker invocation exists |
+| a client sends `POST /api/packages` with `{"job_id": <job_id>}` | HTTP 503 with `{"error": "打包服務忙碌中，請稍後再試。"}`, and no package document or package worker invocation exists |
 | the package worker runs for a stored `processing` package of that job | the package becomes `failed` with `打包服務忙碌中，請稍後再試。`, no image is downloaded, and `packages/{package_id}/{package_id}_logs.json` holds the worker log |
 
 #### Scenario: Fail without retry when the job service call fails
 
-- **GIVEN** a stored completed regular job, and the job service invocation of the package action ends as listed
-- **WHEN** a client posts `{"action": "package", "job_id": <job_id>}`
-- **THEN** the packaging service makes exactly one job service invocation attempt, no package document exists, and the photo function ends with an unhandled error
+- **GIVEN** a stored completed regular job, and the job service invocation of the package request ends as listed
+- **WHEN** a client sends `POST /api/packages` with `{"job_id": <job_id>}`
+- **THEN** the packaging service makes exactly one job service invocation attempt, no package document exists, and the packaging service invocation ends with a function error
 
 ##### Example: Failed job service calls
 
@@ -1232,38 +1413,58 @@ The packaging service SHALL obtain the job for the package action and for the pa
 - **WHEN** the architecture boundary tests read the import chain starting at the packaging service entry
 - **THEN** the chain contains no `jobs.service` and no `jobs.repository`
 
+
 <!-- @trace
-source: split-job-service
-updated: 2026-12-15
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
+  - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
   - infra/README.md
   - infra/photo-resources.yaml
 tests:
+  - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_package_forwarding.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/shared/photo_resources_test.go
 -->
@@ -1273,31 +1474,31 @@ tests:
 
 The API routes `POST /api/packages` and `GET /api/packages/{package_id}` SHALL be served by the packaging service function.
 
-When the packaging service receives an HTTP API event whose `routeKey` is `POST /api/packages`, it SHALL first apply the request body check of the `backend-api-routes` requirement "The photo function rejects malformed request bodies" and SHALL return that requirement's HTTP 400 for a body that fails it. For a body that passes, when `job_id` is missing, is not a string, or is an empty string, it SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}`. Otherwise, given the same stored jobs and packages, it SHALL answer with the same HTTP status code and JSON body that the photo function returns for `POST /api/photos` with `{"action": "package", "job_id": <job_id>}` plus the request's `indices` when the request has one, and SHALL have the same effects: the same package created or reused, and a package worker started exactly when that action starts one. Fields of the body other than `job_id` and `indices` SHALL be ignored.
+When the packaging service receives an HTTP API event whose `routeKey` is `POST /api/packages`, it SHALL first apply the request body check of the `backend-api-routes` requirement "API routes reject malformed request bodies" and SHALL return HTTP 400 with `{"error": "請求內容格式錯誤，請檢查輸入後再試一次。"}` for a body that fails it. For a body that passes, when `job_id` is missing, is not a string, or is an empty string, it SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}`. Otherwise it SHALL answer with the request's `job_id`, and its `indices` when the request has one, as the requirements "Package requests accept job_id and optional indices", "Package cache reuses existing ZIP for same job and indices", "Packaging settles an expired regular job before checking it", and "The packaging service reads jobs only through the job service" describe. Fields of the body other than `job_id` and `indices` SHALL be ignored.
 
-When the packaging service receives an HTTP API event whose `routeKey` is `GET /api/packages/{package_id}`, it SHALL take the package identifier from `pathParameters.package_id` and SHALL NOT read the request body. When the identifier is missing, is not a string, or is an empty string, it SHALL return HTTP 400 with `{"error": "缺少 package_id 參數"}`. Otherwise, given the same stored packages, it SHALL answer with the same HTTP status code and JSON body that the photo function returns for `POST /api/photos` with `{"action": "package_status", "package_id": <package_id>}`.
+When the packaging service receives an HTTP API event whose `routeKey` is `GET /api/packages/{package_id}`, it SHALL take the package identifier from `pathParameters.package_id` and SHALL NOT read the request body. When the identifier is missing, is not a string, or is an empty string, it SHALL return HTTP 400 with `{"error": "缺少 package_id 參數"}`. Otherwise it SHALL answer as the requirement "Package status route returns current state" describes.
 
 A request that these routes reject with HTTP 400 because its body fails the request body check or its identifier is missing, not a string, or empty SHALL NOT read or write any S3 object and SHALL NOT invoke any Lambda function. When the packaging service receives an HTTP API event whose `routeKey` is any other value, it SHALL return HTTP 404 with `{"error": "未知的路徑: <path>"}`, where `<path>` is the request path without the stage prefix, and SHALL record a log entry whose `event` is `http_route_unknown` and that carries the `route_key`, without reading or writing any S3 object. Every response to `GET /api/packages/{package_id}`, including the error responses, SHALL carry the header `Cache-Control: no-store`, and adding that header SHALL NOT change the headers of any other response of the same process; responses to `POST /api/packages` SHALL NOT carry it. Any other error, such as a failed S3 read, SHALL end the invocation as a function error instead of returning an HTTP response.
 
-#### Scenario: Answer the package routes like the package actions
+#### Scenario: Answer the package routes
 
 - **GIVEN** the stored state listed below
-- **WHEN** a client sends the listed request to the packaging service, and the equivalent `POST /api/photos` action to the photo function
-- **THEN** both responses have the listed status code and the same JSON body
+- **WHEN** a client sends the listed request to the packaging service
+- **THEN** the response has the listed status code and JSON body
 
 ##### Example: Package route responses
 
-| Stored state | Request to the packaging service | Equivalent action | Status code | Body |
-| --- | --- | --- | --- | --- |
-| completed job with 2 images, no reusable package for indices `[0]` | `POST /api/packages` with `{"job_id": <job>, "indices": [0]}` | `package` | 202 | `package_id`, `status: "processing"` |
-| completed job, completed package reusable for indices `[0]` | `POST /api/packages` with `{"job_id": <job>, "indices": [0]}` | `package` | 200 | `package_id`, `status: "completed"`, `download_url`, `file_count`, `file_size` |
-| completed job | `POST /api/packages` with `{"job_id": <job>, "indices": "0"}` | `package` | 400 | `{"error": <the invalid indices message>}` |
-| no job with that `job_id` | `POST /api/packages` with `{"job_id": "missing-job"}` | `package` | 404 | `{"error": "任務不存在"}` |
-| `processing` AI job | `POST /api/packages` with `{"job_id": <job>}` | `package` | 409 | `{"error": "AI 解析尚未完成，請稍後再試。"}` |
-| package in `processing` | `GET /api/packages/{package_id}` | `package_status` | 200 | `package_id`, `status: "processing"` |
-| completed package | `GET /api/packages/{package_id}` | `package_status` | 200 | `package_id`, `status: "completed"`, `download_url`, `file_count`, `file_size` |
-| failed package whose result error is `部分圖片下載失敗` | `GET /api/packages/{package_id}` | `package_status` | 500 | `package_id`, `status: "failed"`, `error: "部分圖片下載失敗"` |
-| no package `unknown-package` | `GET /api/packages/unknown-package` | `package_status` | 404 | the not-found message of the packaging service |
+| Stored state | Request to the packaging service | Status code | Body |
+| --- | --- | --- | --- |
+| completed job with 2 images, no reusable package for indices `[0]` | `POST /api/packages` with `{"job_id": <job>, "indices": [0]}` | 202 | `package_id`, `status: "processing"` |
+| completed job, completed package reusable for indices `[0]` | `POST /api/packages` with `{"job_id": <job>, "indices": [0]}` | 200 | `package_id`, `status: "completed"`, `download_url`, `file_count`, `file_size` |
+| completed job | `POST /api/packages` with `{"job_id": <job>, "indices": "0"}` | 400 | `{"error": <the invalid indices message>}` |
+| no job with that `job_id` | `POST /api/packages` with `{"job_id": "missing-job"}` | 404 | `{"error": "任務不存在"}` |
+| `processing` AI job | `POST /api/packages` with `{"job_id": <job>}` | 409 | `{"error": "AI 解析尚未完成，請稍後再試。"}` |
+| package in `processing` | `GET /api/packages/{package_id}` | 200 | `package_id`, `status: "processing"` |
+| completed package | `GET /api/packages/{package_id}` | 200 | `package_id`, `status: "completed"`, `download_url`, `file_count`, `file_size` |
+| failed package whose result error is `部分圖片下載失敗` | `GET /api/packages/{package_id}` | 500 | `package_id`, `status: "failed"`, `error: "部分圖片下載失敗"` |
+| no package `unknown-package` | `GET /api/packages/unknown-package` | 404 | the not-found message of the packaging service |
 
 #### Scenario: Report a busy job service through the package route
 
@@ -1338,8 +1539,8 @@ A request that these routes reject with HTTP 400 because its body fails the requ
 - **AND** `helper.get_logs()` holds an entry whose `event` is `http_route_unknown` and whose `route_key` is `GET /api/jobs/{job_id}`
 
 <!-- @trace
-source: add-job-and-package-routes
-updated: 2026-12-16
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
@@ -1348,8 +1549,14 @@ code:
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
   - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/response_builder.py
@@ -1367,10 +1574,19 @@ code:
 tests:
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_package_forwarding.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
   - infra/contract/platform/api_gateway_test.go
 -->

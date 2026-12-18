@@ -727,19 +727,19 @@ tests:
 ---
 ### Requirement: Python can look up a stable AI extraction result
 
-The Go backend SHALL create, claim, and finish AI jobs only through the job service, which stores them as S3 task documents compatible with the existing Python status and packaging interfaces. AI jobs SHALL record `parser: "ai"` and `expires_at` as UTC Unix seconds. Existing jobs without the AI marker SHALL remain readable. The Python status action SHALL return the stored processing, completed, or failed state. On observing an expired processing AI job, the job service, whether it serves a Go submission, claim, or worker result or a Python status or package request, SHALL persist failure through a conditional transition from processing. The Go worker SHALL stop extraction before the deadline, and the job service SHALL compare the deadline with the time at which it stores a worker result. A worker retry or late result SHALL NOT replace a persisted terminal state. On a conflicting write, the job service SHALL read the stored state before deciding its next transition or response. When repeated write conflicts prevent the status action from settling an expired job, it SHALL return HTTP 503 with an `error` message. When an AI job document has malformed AI fields, the status action SHALL return HTTP 500 with an `error` message. The status action SHALL NOT let either condition escape as an unhandled Lambda error.
+The Go backend SHALL create, claim, and finish AI jobs only through the job service, which stores them as S3 task documents that the job status route and the package routes read. AI jobs SHALL record `parser: "ai"` and `expires_at` as UTC Unix seconds. Existing jobs without the AI marker SHALL remain readable. The job status route `GET /api/jobs/{job_id}`, which the job service answers, SHALL return the stored processing, completed, or failed state. On observing an expired processing AI job, the job service, whether it serves a Go submission, claim, or worker result, a job status request, or a package request, SHALL persist failure through a conditional transition from processing. The Go worker SHALL stop extraction before the deadline, and the job service SHALL compare the deadline with the time at which it stores a worker result. A worker retry or late result SHALL NOT replace a persisted terminal state. On a conflicting write, the job service SHALL read the stored state before deciding its next transition or response. When repeated write conflicts prevent the job status route from settling an expired job, it SHALL return HTTP 503 with an `error` message. When an AI job document has malformed AI fields, the job status route SHALL return HTTP 500 with an `error` message. The job service SHALL NOT let either condition escape as an unhandled Lambda error.
 
-#### Scenario: Poll an AI job through Python
+#### Scenario: Poll an AI job through the job status route
 
-- **GIVEN** the test AI endpoint returned a job ID
-- **WHEN** a client polls `POST /api/photos` with `action: "status"` and that job ID before and after successful extraction
-- **THEN** Python reports `processing` while the job is active and `completed` with the resulting photo list when it finishes
+- **GIVEN** the AI endpoint returned a job ID
+- **WHEN** a client polls `GET /api/jobs/{job_id}` with that job ID before and after successful extraction
+- **THEN** the job service reports `processing` while the job is active and `completed` with the resulting photo list when it finishes
 
 #### Scenario: Reject a late completion after timeout
 
 - **GIVEN** an AI job remains processing past its deadline
 - **WHEN** a client checks its status and a delayed worker subsequently tries to publish an image list
-- **THEN** Python persists and reports a failed job with an error and the delayed result does not become a completed photo list
+- **THEN** the job service persists and reports a failed job with an error and the delayed result does not become a completed photo list
 
 #### Scenario: Reject a late worker result without a status poll
 
@@ -763,18 +763,18 @@ The Go backend SHALL create, claim, and finish AI jobs only through the job serv
 
 - **GIVEN** an expired processing AI job whose conditional failure write keeps conflicting
 - **WHEN** a client polls its status
-- **THEN** Python returns HTTP 503 with an `error` message
+- **THEN** the job service returns HTTP 503 with an `error` message
 
 #### Scenario: Report malformed AI job data
 
 - **GIVEN** an AI job document whose `expires_at` cannot be parsed
 - **WHEN** a client polls its status
-- **THEN** Python returns HTTP 500 with an `error` message and no job status
+- **THEN** the job service returns HTTP 500 with an `error` message and no job status
 
 
 <!-- @trace
-source: 02-switch-go-to-job-service
-updated: 2026-12-17
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
   - .github/workflows/web-ci.yml
   - CLAUDE.md
@@ -792,7 +792,29 @@ code:
   - apps/backend-go/submit.go
   - apps/backend-go/worker.go
   - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
   - apps/web/.npmrc
   - apps/web/src/lib/api/client.ts
   - apps/web/src/lib/api/types.ts
@@ -818,8 +840,22 @@ tests:
   - apps/backend-go/submission_test.go
   - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
   - infra/contract/aiparser/ai_parser_test.go
@@ -1147,7 +1183,6 @@ tests:
   - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_package_forwarding.py
   - apps/backend/tests/test_resource_routes.py
   - infra/contract/platform/api_gateway_test.go
 -->

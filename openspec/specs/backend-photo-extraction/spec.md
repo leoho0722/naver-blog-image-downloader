@@ -6,91 +6,77 @@ Python's regular photo extraction behind `POST /api/photos`: it accepts a Naver 
 
 ## Requirements
 
-### Requirement: Python accepts regular extraction jobs asynchronously
+### Requirement: The photo function forwards regular job submissions to the job service
 
-The rules in this requirement SHALL apply only to a request whose body passes the request body check of the `backend-api-routes` requirement "The photo function rejects malformed request bodies"; a request whose body fails that check SHALL receive that requirement's HTTP 400 instead, including a request whose `action` would otherwise be unknown. The `/api/photos` endpoint SHALL treat a request without `action`, or with `action: "download"`, as an extraction submission. A submission whose `blog_url` is absent, `null`, or the empty string `""` SHALL return HTTP 400 with `{"error": "缺少 blog_url 參數"}` and SHALL NOT write to S3 or invoke a worker. Any other `blog_url` SHALL pass `blog_url.normalize_blog_url`, the Python check of the `photo-jobs` requirement "Photo jobs accept only single Naver blog article URLs"; a submission whose `blog_url` fails that check, including a value that is not a string, a string that holds only whitespace, and a Naver blog URL that does not point to a single article, SHALL return HTTP 400 with `{"error": "請貼上單篇 Naver 部落格文章的網址。"}`, SHALL NOT echo any part of the submitted value, and SHALL NOT write to S3 or invoke a worker. When `blog_url` passes the check, Python SHALL store a new job at `jobs/{job_id}/{job_id}_results.json` with `job_id`, `status: "processing"`, the normalized URL that the check returns as `blog_url`, `result: null`, `created_at` in UTC Unix seconds, and `expires_at` equal to `created_at` plus 300, and SHALL store it before invoking the worker. Python SHALL then invoke its own function at the invoked function ARN with `InvocationType: "Event"` and the payload `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>, "blog_url": <the stored blog_url>}`, and SHALL return HTTP 202 with `job_id` and `status: "processing"`. A request with an `action` outside `download`, `status`, `package`, and `package_status` SHALL return HTTP 400 with `{"error": "未知的 action: <action>"}`. Whenever a request whose body passes that check holds an `action` field, the photo function SHALL, before applying the rules of any action, print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "legacy_action_request", "action": <action>}`, where `<action>` is the request's `action` when it is one of `download`, `status`, `package`, and `package_status`, and `unknown` otherwise; a request without `action`, and a request whose body fails that check, SHALL NOT print this line.
+The Python photo function (`app.lambda_handler`) SHALL hand every HTTP API event for `POST /api/photos` to the job service, which decides the submission as the `backend-job-service` requirement "The job service accepts regular job submissions" describes: the request rules, the article URL check, the `Idempotency-Key`, the job creation with `parser: "regular"` and a deadline 480 seconds after creation, the dispatch of the extraction worker, and every response. The photo function SHALL NOT read or check the request body or headers of such an event and SHALL NOT read or write any S3 object while handling it.
 
-#### Scenario: Submit a blog URL
+It SHALL read the job service function name from its `JOB_SERVICE_FUNCTION_NAME` environment variable and SHALL invoke that function exactly once with `InvocationType: "RequestResponse"`, with the AWS SDK's own retries turned off, with a read timeout of 15 seconds, and with the received event unchanged as the payload, and SHALL NOT retry. When the invocation returns a JSON object whose `statusCode` is an integer and not a boolean, the photo function SHALL return that object unchanged. When Lambda refuses the invocation for lack of concurrency, the photo function SHALL return HTTP 503 with `{"error": "服務暫時忙碌，請稍後再試一次。"}`, the message the job service uses for the same situation, with the headers that `response_builder.build_response` adds to every API response. When `JOB_SERVICE_FUNCTION_NAME` is missing or empty, the invocation reports a function error or fails in any other way, or the returned payload is not a JSON object with an integer `statusCode`, the invocation of the photo function SHALL end as a function error.
 
-- **GIVEN** an empty photo bucket
-- **WHEN** a client posts `{"blog_url": "https://blog.naver.com/user/1"}` to `/api/photos`
-- **THEN** the response is HTTP 202 with a new `job_id` and `status: "processing"`, the job document at `jobs/{job_id}/{job_id}_results.json` has `status: "processing"`, `result: null`, and `expires_at` equal to its `created_at` plus 300, the document is written before the invocation, and the function is invoked once with `InvocationType: "Event"` and the `photos` worker payload for that job
+For each such event, the photo function SHALL print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "submission_forward", "outcome": <outcome>, "duration_ms": <integer milliseconds spent on the invocation>}`, plus `http_status` when the outcome is `ok`. The outcome SHALL be `ok`; `throttled`; `function_error`; `not_json_object` when the payload is not a JSON object; `malformed_response` when it is a JSON object without an integer `statusCode`; `timeout` when connecting to Lambda or reading its answer timed out; `connection_error` when the Lambda service could not be reached; `invoke_error` for any other AWS error; or `not_configured` when the environment variable is missing or empty and no invocation is made. The line SHALL NOT contain the event, the request body, any header, the submitted URL, the function name or ARN, or an account ID.
 
-#### Scenario: Reject a submission without a blog URL
+A request body that selects an operation with an `action` field, which pages older than Web 1.9.0 send, SHALL receive the job service's HTTP 400 with `{"error": "這次送出的內容無法處理，請重新整理頁面後再試一次。"}`; the photo function SHALL NOT answer `action` itself. An HTTP API event for any other path or method SHALL receive HTTP 404 with `{"error": "未知的路徑: <path>"}` without reading the request body and without invoking any function. `OPTIONS` preflight requests and `_async_worker` events SHALL be handled as before.
 
-- **GIVEN** an empty photo bucket
-- **WHEN** a client posts `{"action": "download"}` to `/api/photos`
-- **THEN** the response is HTTP 400 with `{"error": "缺少 blog_url 參數"}`, nothing is written to S3, and no worker is invoked
+#### Scenario: Submit a blog URL through the photo function
 
-#### Scenario: Reject a submission whose blog URL is not a single Naver blog article
+- **GIVEN** an empty photo bucket and a job service that answers through the shared flow fakes, with the current time 1900000000
+- **WHEN** the photo function receives `POST /api/photos` with the `Idempotency-Key` `00000000-0000-4000-8000-000000000041` and the body `{"blog_url": "https://m.blog.naver.com/user/1"}`
+- **THEN** the job service receives exactly one `RequestResponse` invocation whose payload equals the received event, and the response is HTTP 202 with `{"job_id": "00000000-0000-4000-8000-000000000041", "status": "processing"}`
+- **AND** the stored job has `blog_url` `https://blog.naver.com/user/1`, `parser: "regular"`, `created_at` 1900000000, and `expires_at` 1900000480, and the extraction worker is invoked once with `InvocationType: "Event"` and `{"_async_worker": true, "_worker_type": "photos", "job_id": "00000000-0000-4000-8000-000000000041"}`
+- **AND** the photo function prints one `submission_forward` line with `outcome: "ok"` and `http_status: 202`
 
-- **GIVEN** an empty photo bucket
-- **WHEN** a client posts `{"action": "download", "blog_url": <value>}` to `/api/photos` with a listed value
-- **THEN** the response is HTTP 400 with `{"error": "請貼上單篇 Naver 部落格文章的網址。"}`, nothing is written to S3, and no worker is invoked
+#### Scenario: Ask pages that still send an action to reload
 
-##### Example: rejected blog URL values
+- **GIVEN** an empty photo bucket and a job service that answers through the shared flow fakes
+- **WHEN** the photo function receives `POST /api/photos` without an `Idempotency-Key` header and with the listed body
+- **THEN** the response is HTTP 400 with `{"error": "這次送出的內容無法處理，請重新整理頁面後再試一次。"}`, no job is read or written, and no worker is invoked
 
-| `blog_url` value | Why it fails the check |
-| ---------------- | ---------------------- |
-| `"https://example.com/"` | host is not a Naver blog host |
-| `"http://blog.naver.com/user/1"` | scheme is not `https` |
-| `"https://blog.naver.com.evil.example/user/1"` | host only starts with a Naver blog host |
-| `"https://evil.example/?u=https://blog.naver.com/user/1"` | the Naver blog URL is only in the query |
-| `"https://user@blog.naver.com/user/1"` | user information |
-| `"https://evil.example\\@blog.naver.com/user/1"` (the JSON escape for one backslash) | user information and a backslash; Chromium reads the backslash as a path separator and would open `evil.example` |
-| `"https://blog.naver.com:443/user/1"` | port number |
-| `"https://blog.naver.com:/user/1"` | empty port |
-| `"https://blog.naver.com./user/1"` | host ends with a dot |
-| `"https://bl\tog.naver.com/user/1"` (a tab inside the host) | control character |
-| `"https:blog.naver.com/user/1"` | no network location |
-| `"https://blog.naver.com/user"` | blog home page, not an article |
-| `"https://blog.naver.com/user/1?q="` followed by 2017 `a` characters | 2049 UTF-8 bytes, longer than 2048 |
-| `"   "` | only whitespace |
-| `123` | not a string |
+##### Example: requests from pages older than Web 1.9.0
 
-#### Scenario: Accept the spellings of a Naver blog article
+| Body |
+| --- |
+| `{"action": "download", "blog_url": "https://blog.naver.com/user/1"}` |
+| `{"action": "status", "job_id": "00000000-0000-4000-8000-000000000041"}` |
+| `{"action": "package", "job_id": "00000000-0000-4000-8000-000000000041", "indices": [0]}` |
+| `{"action": "package_status", "package_id": "p1"}` |
 
-- **GIVEN** an empty photo bucket
-- **WHEN** a client posts `{"action": "download", "blog_url": <value>}` to `/api/photos` with a listed value
-- **THEN** the response is HTTP 202, and both the stored job's `blog_url` and the worker payload's `blog_url` equal the listed stored value
+#### Scenario: Forward a body without reading it
 
-##### Example: accepted blog URL values
+- **GIVEN** a job service stand-in that answers every invocation with `{"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": "{\"error\": \"x\"}"}`
+- **WHEN** the photo function receives `POST /api/photos` whose `body` is the text `{`
+- **THEN** the job service receives the event unchanged and the photo function returns the stand-in's object unchanged
 
-| `blog_url` value | Stored `blog_url` |
-| ---------------- | ----------------- |
-| `"https://m.blog.naver.com/user/1"` | `https://blog.naver.com/user/1` |
-| `"HTTPS://BLOG.NAVER.COM/user/1"` | `https://blog.naver.com/user/1` |
-| `"  https://blog.naver.com/user/1\n"` | `https://blog.naver.com/user/1` |
-| `"https://blog.naver.com/PostView.naver?blogId=user&logNo=1"` | `https://blog.naver.com/user/1` |
-| `"https://blog.naver.com/user/1?q="` followed by 2016 `a` characters | `https://blog.naver.com/user/1` (the input is 2048 UTF-8 bytes) |
+#### Scenario: Report a busy job service
 
-#### Scenario: Reject an unknown action
+- **GIVEN** Lambda refuses the invocation of the job service for lack of concurrency
+- **WHEN** the photo function receives `POST /api/photos` with a valid submission
+- **THEN** the response is HTTP 503 with `{"error": "服務暫時忙碌，請稍後再試一次。"}`, and the photo function prints one `submission_forward` line with `outcome: "throttled"`
 
-- **GIVEN** any stored jobs
-- **WHEN** a client posts `{"action": "zip"}` to `/api/photos`
-- **THEN** the response is HTTP 400 with `{"error": "未知的 action: zip"}`
+#### Scenario: End the invocation when the forward fails
 
-#### Scenario: Log a request that carries an action
+- **GIVEN** the job service invocation ends as listed
+- **WHEN** the photo function receives `POST /api/photos` with a valid submission
+- **THEN** the invocation of the photo function ends as a function error after exactly one invocation attempt, and the photo function prints one `submission_forward` line with the listed outcome
 
-- **GIVEN** any stored jobs
-- **WHEN** a client posts the listed body to `/api/photos`
-- **THEN** standard output holds the listed `legacy_action_request` lines, and the response is the one that the rules for that body give
+##### Example: failed forwards
 
-##### Example: Logged actions
-
-| Body | `legacy_action_request` lines |
+| Job service invocation | `outcome` |
 | --- | --- |
-| `{"action": "download", "blog_url": "https://blog.naver.com/user/1"}` | one, with `action: "download"` |
-| `{"action": "status", "job_id": "j1"}` | one, with `action: "status"` |
-| `{"action": "package_status", "package_id": "p1"}` | one, with `action: "package_status"` |
-| `{"action": "zip"}` | one, with `action: "unknown"` |
-| `{"action": 7}` | one, with `action: "unknown"` |
-| `{"blog_url": "https://blog.naver.com/user/1"}` | none |
-| the text `not json` | none |
+| `FunctionError: "Unhandled"` | `function_error` |
+| payload `[]` | `not_json_object` |
+| payload `{"body": "{}"}` without `statusCode` | `malformed_response` |
+| payload `{"statusCode": true}` | `malformed_response` |
+| the read times out after 15 seconds | `timeout` |
+| `JOB_SERVICE_FUNCTION_NAME` is empty, so no invocation is attempted | `not_configured` |
+
+#### Scenario: Return 404 for an unknown path without parsing the body
+
+- **GIVEN** the photo function receives a `POST /api/whatsNew` HTTP API event whose `body` is `{`
+- **WHEN** `lambda_handler` processes the event
+- **THEN** the response is HTTP 404 with `{"error": "未知的路徑: /api/whatsNew"}`, no function is invoked, and the function makes no call to the photo bucket
 
 
 <!-- @trace
-source: 03-move-extraction-worker-to-job-service
+source: 04-forward-photo-submissions-to-job-service
 updated: 2026-12-18
 code:
   - .github/workflows/web-ci.yml
@@ -108,13 +94,23 @@ code:
   - apps/backend/src/data_models.py
   - apps/backend/src/extraction/browser_cleanup.py
   - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
@@ -129,6 +125,8 @@ tests:
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_blog_url.py
   - apps/backend/tests/test_browser_cleanup.py
@@ -142,10 +140,60 @@ tests:
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
   - apps/web/src/__tests__/lib/services/url-validator.test.ts
   - infra/contract/shared/photo_resources_test.go
+-->
+
+
+<!-- @trace
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
+code:
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
+  - infra/README.md
+tests:
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
 -->
 
 ---
@@ -360,14 +408,14 @@ tests:
 -->
 
 ---
-### Requirement: Status query reports the stored regular job
+### Requirement: The job status route reports the stored regular job
 
-`action: "status"` SHALL return the stored state of a job that has no `parser: "ai"` marker. It SHALL NOT write to S3, except to mark an expired regular job `failed` as the requirement "Regular jobs end at their deadline" describes; the response SHALL then report the job after that write. A `processing` job SHALL return HTTP 200 with `job_id` and `status`, and without a `result` key while the stored result is `null`. A `completed` job SHALL return HTTP 200 with `job_id`, `status`, and the stored `result`. A `failed` job SHALL return HTTP 500 with `job_id`, `status`, and the stored `result`. When 3 conditional write attempts in a row fail and the job read after the last attempt is still expired, the status query SHALL return HTTP 503 with `{"error": "任務狀態更新發生競爭，請稍後重試。"}`. A request without `job_id` SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}`, and a `job_id` whose document S3 reports as missing (`NoSuchKey`) SHALL return HTTP 404 with `{"error": "任務不存在"}`. Any other S3 error while reading the job, such as `AccessDenied`, SHALL NOT be reported as an unknown job; it SHALL escape the handler as an unhandled function error.
+`GET /api/jobs/{job_id}`, which the job service answers as the `backend-job-service` requirement "The job service answers the job status route" describes, SHALL return the stored state of a job that has no `parser: "ai"` marker. It SHALL NOT write to S3, except to mark an expired regular job `failed` as the requirement "Regular jobs end at their deadline" describes; the response SHALL then report the job after that write. A `processing` job SHALL return HTTP 200 with `job_id` and `status`, and without a `result` key while the stored result is `null`. A `completed` job SHALL return HTTP 200 with `job_id`, `status`, and the stored `result`. A `failed` job SHALL return HTTP 500 with `job_id`, `status`, and the stored `result`. When 3 conditional write attempts in a row fail and the job read after the last attempt is still expired, the route SHALL return HTTP 503 with `{"error": "任務狀態更新發生競爭，請稍後重試。"}`. A request whose `pathParameters.job_id` is missing, is not a string, or is an empty string SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}`, and a `job_id` whose document S3 reports as missing (`NoSuchKey`) SHALL return HTTP 404 with `{"error": "任務不存在"}`. Any other S3 error while reading the job, such as `AccessDenied`, SHALL NOT be reported as an unknown job; it SHALL end the job service invocation as a function error.
 
 #### Scenario: Query a stored regular job
 
 - **GIVEN** a stored regular job in the listed state whose deadline has not passed
-- **WHEN** a client posts `{"action": "status", "job_id": <job_id>}`
+- **WHEN** a client sends `GET /api/jobs/{job_id}` for that job
 - **THEN** the response matches the listed status code and body, and nothing is written to S3
 
 ##### Example: stored states
@@ -381,69 +429,145 @@ tests:
 #### Scenario: Report an expired regular job as failed
 
 - **GIVEN** a stored `processing` regular job whose deadline has passed
-- **WHEN** a client posts `{"action": "status", "job_id": <job_id>}`
+- **WHEN** a client sends `GET /api/jobs/{job_id}` for that job
 - **THEN** the stored job becomes `failed` with the timeout result, and the response is HTTP 500 with `job_id`, `status: "failed"`, and that result
 
 #### Scenario: Ask the client to retry when settlement keeps conflicting
 
 - **GIVEN** a stored expired `processing` regular job, and another writer changes the job document before each of 3 conditional writes while leaving it expired `processing`
-- **WHEN** a client posts `{"action": "status", "job_id": <job_id>}`
+- **WHEN** a client sends `GET /api/jobs/{job_id}` for that job
 - **THEN** the response is HTTP 503 with `{"error": "任務狀態更新發生競爭，請稍後重試。"}`
 
 #### Scenario: Reject a status query without a job ID
 
 - **GIVEN** any stored jobs
-- **WHEN** a client posts `{"action": "status"}`
+- **WHEN** the job service receives `GET /api/jobs/{job_id}` with `pathParameters` `{"job_id": ""}`
 - **THEN** the response is HTTP 400 with `{"error": "缺少 job_id 參數"}`
 
 #### Scenario: Report an unknown job
 
 - **GIVEN** no job stored for `missing-job` and S3 answers `NoSuchKey` for its document
-- **WHEN** a client posts `{"action": "status", "job_id": "missing-job"}`
+- **WHEN** a client sends `GET /api/jobs/missing-job`
 - **THEN** the response is HTTP 404 with `{"error": "任務不存在"}`
 
 #### Scenario: Propagate an S3 error other than a missing job
 
 - **GIVEN** S3 answers `AccessDenied` when the job document of `locked-job` is read
-- **WHEN** a client posts `{"action": "status", "job_id": "locked-job"}`
-- **THEN** the handler raises that S3 error instead of returning a response, and nothing is written to S3
+- **WHEN** a client sends `GET /api/jobs/locked-job`
+- **THEN** the job service invocation ends with that S3 error as a function error instead of returning a response, and nothing is written to S3
 
 
 <!-- @trace
-source: expire-and-clean-regular-extraction
-updated: 2026-12-13
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
   - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
   - apps/backend/src/extraction/browser_cleanup.py
   - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
+  - infra/README.md
 tests:
+  - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_browser_cleanup.py
   - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
+-->
+
+
+<!-- @trace
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
+code:
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/uv.lock
+  - infra/README.md
+tests:
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
 -->
 
 ---
 ### Requirement: Regular jobs end at their deadline
 
-A regular job is a job document without the `parser: "ai"` marker. The deadline of a regular job SHALL be its `expires_at` when `expires_at` is an integer and not a boolean; otherwise `created_at` plus 300 seconds when `created_at` is an integer or a float and not a boolean; a regular job with neither has no deadline. A regular job is expired when its stored status is `processing` and the current UTC Unix time in seconds is at or after its deadline. When the status query or the packaging service reads an expired regular job, Python SHALL mark it `failed` with a conditional write that succeeds only when the job document is unchanged since that read, and SHALL then continue with the failed job. The failed job SHALL keep its other stored fields, SHALL set `updated_at` to the current time, and SHALL store the timeout result `{"total_images": 0, "successful_downloads": 0, "failure_downloads": 0, "image_urls": [], "errors": ["照片擷取逾時，請重新提交文章。"], "elapsed_time": <max(0, now - created_at) in seconds>}`, using the current time in place of a `created_at` that is missing or not a number. When the conditional write fails because the job changed, Python SHALL read the job again and decide again from the stored state, up to 3 write attempts in total. A regular job that is not expired SHALL NOT be written by the status query or the packaging service.
+A regular job is a job document without the `parser: "ai"` marker. The deadline of a regular job SHALL be its `expires_at` when `expires_at` is an integer and not a boolean; otherwise `created_at` plus 300 seconds when `created_at` is an integer or a float and not a boolean; a regular job with neither has no deadline. A regular job is expired when its stored status is `processing` and the current UTC Unix time in seconds is at or after its deadline. When the job service reads an expired regular job to answer the job status route, `get`, or `get_packageable`, it SHALL mark the job `failed` with a conditional write that succeeds only when the job document is unchanged since that read, and SHALL then continue with the failed job. The failed job SHALL keep its other stored fields, SHALL set `updated_at` to the current time, and SHALL store the timeout result `{"total_images": 0, "successful_downloads": 0, "failure_downloads": 0, "image_urls": [], "errors": ["照片擷取逾時，請重新提交文章。"], "elapsed_time": <max(0, now - created_at) in seconds>}`, using the current time in place of a `created_at` that is missing or not a number. When the conditional write fails because the job changed, the job service SHALL read the job again and decide again from the stored state, up to 3 write attempts in total. A regular job that is not expired SHALL NOT be written by these reads. A regular job created through the job service's `create` stores `expires_at` 480 seconds after `created_at`; the 300-second rule applies only to regular jobs stored without an integer `expires_at`.
 
 #### Scenario: Settle an expired regular job on read
 
 - **GIVEN** a stored regular job in the listed state, and the current time listed
-- **WHEN** a client posts `{"action": "status", "job_id": <job_id>}`
+- **WHEN** a client sends `GET /api/jobs/{job_id}` for that job
 - **THEN** the stored job and the response follow the listed outcome
 
 ##### Example: deadline outcomes
@@ -459,34 +583,62 @@ A regular job is a job document without the `parser: "ai"` marker. The deadline 
 
 #### Scenario: Keep a result written by another writer during settlement
 
-- **GIVEN** an expired `processing` regular job, and the extraction worker stores `completed` with 1 image URL after the status query reads the job and before its conditional write
-- **WHEN** the status query tries to mark the job `failed`
-- **THEN** the conditional write fails, the status query reads the job again, the stored job stays `completed`, and the response is HTTP 200 with `status: "completed"`
+- **GIVEN** an expired `processing` regular job, and another writer stores `completed` with 1 image URL after the job status route reads the job and before its conditional write
+- **WHEN** the job status route tries to mark the job `failed`
+- **THEN** the conditional write fails, the job service reads the job again, the stored job stays `completed`, and the response is HTTP 200 with `status: "completed"`
 
 
 <!-- @trace
-source: expire-and-clean-regular-extraction
-updated: 2026-12-13
+source: 04-forward-photo-submissions-to-job-service
+updated: 2026-12-18
 code:
   - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
   - apps/backend/src/extraction/browser_cleanup.py
   - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
+  - infra/README.md
 tests:
+  - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_browser_cleanup.py
   - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
 -->
 
