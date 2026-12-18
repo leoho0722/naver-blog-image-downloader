@@ -85,7 +85,7 @@
 2. **第一次提交被確定拒絕**：不變，仍呼叫 `reject_dispatch`，回 HTTP 500「服務暫時無法開始處理這篇文章，請稍後再重新提交。」，任務是 `failed`，一行 `dispatch_failure`（`rejected`）。
 3. **`reject_dispatch` 以例外結束**：第一次提交的派送回 403、`reject_dispatch` 讀寫 S3 遇到 `AccessDenied`，這次呼叫以函式錯誤結束（例外往外拋），標準輸出仍剛好一行 `dispatch_failure`（`failure_kind: "rejected"`、`error_code: "AccessDeniedException"`、`error_http_status: 403`），而且印在例外之前。
 4. **紀錄的位置**：每一次沒有被確認的派送剛好一行 `dispatch_failure`，由 `jobs/submission.py` 印；`routes/jobs.py` 不再印它。欄位與值和 02 的 spec、Go 相同。
-5. **`DEBUG_MODE` 的輸出**：`DEBUG_MODE` 開啟時，下列呼叫印到標準輸出的內容與收進 `helper.get_logs()` 的內容，都不含事件帶的帳號 ID、`x-forwarded-for` 的 IP、請求本文裡的值、`Idempotency-Key` 的值與使用者送來的網址：
+5. **`DEBUG_MODE` 的輸出**：`DEBUG_MODE` 開啟時，下列呼叫印到標準輸出的內容與收進 `helper.get_logs()` 的內容，都不含事件帶的帳號 ID、`x-forwarded-for` 的 IP、請求本文裡的值與使用者送來的網址（`Idempotency-Key` 不在其中：它轉成小寫就是 `job_id`，事件摘要、`dispatch_failure` 等紀錄本來就記 `job_id`）：
    - 照片函式收到 `POST /api/photos`（轉送到任務服務，任務服務真的處理提交）
    - 打包服務收到 `POST /api/packages`
    - 照片函式收到擷取 worker 事件並完成一次擷取：保存的擷取 log 與標準輸出不含任務的 `blog_url`
@@ -101,7 +101,7 @@
 **驗收**
 
 - `apps/backend/tests/test_regular_job_submission.py`：新增重送時被確定拒絕的測試（403、400、404、413，每種都確認 503、任務不變、沒有呼叫 `reject_dispatch`、紀錄如上）與 `reject_dispatch` 拋出 S3 例外時仍印 `dispatch_failure` 的測試；既有的「Dispatch outcomes」範例照常通過。
-- 新增 `apps/backend/tests/test_debug_output_scope.py`：開著 `DEBUG_MODE`，以帶標記值的事件（`requestContext.accountId` `123456789012`、`x-forwarded-for` `203.0.113.7`、`Idempotency-Key` 與 `blog_url` 帶可辨識的值）跑上面三種呼叫，標準輸出與 log list（以及保存的擷取 log）都不含這些標記；照片函式的事件摘要行存在。
+- 新增 `apps/backend/tests/test_debug_output_scope.py`：開著 `DEBUG_MODE`，以帶標記值的事件（`requestContext.accountId` `123456789012`、`x-forwarded-for` `203.0.113.7`、標頭與 `blog_url` 帶可辨識的值；`Idempotency-Key` 就是 `job_id`，不當成標記）跑上面三種呼叫，標準輸出與 log list（以及保存的擷取 log）都不含這些標記；照片函式的事件摘要行存在。
 - `apps/backend/tests/test_invocation_log_scope.py` 照常通過（它比對的是筆數與識別碼，摘要變小不影響筆數）。
 - `apps/backend/tests/test_extraction_deadline.py` 兩段 docstring 裡「入口會印 `[DEBUG] Event: ...`」的說法改成新的行為。
 - devcontainer 內全部單元測試、`ruff check`、`ruff format --check` 通過。
