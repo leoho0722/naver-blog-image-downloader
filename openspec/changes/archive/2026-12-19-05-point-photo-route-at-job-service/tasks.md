@@ -12,6 +12,8 @@
   驗證：
   - 暫時拿掉 `DependsOn`，確認新斷言失敗（確認後還原）。
   - 在 devcontainer 的 `infra/contract` 執行 `gofmt -l .`、`go vet ./...`、`go test -race -count=1 ./...`，並執行 `cfn-lint infra/platform/api-gateway.yaml`，全部通過。
+
+  突變測試紀錄（2026-12-18 UTC，封存前由 `/spectra-verify` 指出沒有紀錄而重跑，在 devcontainer 對 `main` 的 `7c29274` 暫時修改後以 `git checkout` 還原）：拿掉 `PhotosIntegration` 的 `DependsOn` 之後，`go test -count=1 -run TestAPIGatewayPhotosIntegrationWaitsForInvokePermission ./platform` 失敗，四個環境案例都指出「`PhotosIntegration` 的 `DependsOn` 是 `[]`，缺少呼叫權限 `PhotosInvokePermission`」。
 - [x] 1.2 [after: 1.1] 依設計「兩邊的路由表測試一起改，照片函式的匯出不再算已知」與 spec「Service routes in the API template have handlers in the service route tables」，同時修改兩邊的測試：
   - **`infra/contract/platform/route_tables_test.go`**：已知匯出清單移除 `PythonFunctionArn`，匯入它的路由視為未知匯出而失敗。change 04 在 `TestAPIGatewayRoutesMatchServiceRouteTables` 加的照片函式轉送比對（`photoFunctionRouteKeys`、`case pythonArnExport` 與函式註解裡說明它的兩句）一併刪除。
   - **`apps/backend/tests/test_route_table_template.py`**：
@@ -26,6 +28,8 @@
   驗證：
   - 在 devcontainer 執行 `infra/contract` 的 `go test -race -count=1 ./...` 與 `apps/backend` 的 `python -m unittest tests.test_route_table_template`，都通過。
   - 暫時把模板的 `PhotosIntegration` 改回匯入 `PythonFunctionArn`，確認兩邊的測試都失敗並指出這條路由（確認後還原）。
+
+  突變測試紀錄（2026-12-18 UTC，同 1.1 的方式重跑並還原）：把 `PhotosIntegration` 的 `IntegrationUri` 改回匯入 `${Environment}-PythonFunctionArn` 之後，Go 的 `TestAPIGatewayRoutesMatchServiceRouteTables` 在 test、prod 兩個環境都失敗，指出「路由 `PhotosRoute` 匯入的名稱是 `PythonFunctionArn`，不是已知的三個函式 ARN 匯出之一」；Python 的 `test_route_table_template.py`（36 個測試）有 4 個以 `TemplateParseError` 失敗，指出「路由 `PhotosRoute` 的整合 `PhotosIntegration` 匯入了這個測試不認得的函式匯出 `PythonFunctionArn`」。另外，任務原文的 `python -m unittest tests.test_route_table_template` 在 devcontainer 會因找不到 `flow_fakes` 而失敗，實際以 `python -m unittest discover -s tests -p test_route_table_template.py` 執行。
 - [x] 1.3 [after: 1.2] 依設計「版號、回復與文件」：
   - **版號**：`infra/platform/VERSION` 改成 1.3.1。
   - **`infra/README.md`**：
@@ -149,3 +153,5 @@
   - 06 要注意的事：照片函式已不接任何路由，可以刪除轉送、`PythonFunctionArn` 匯出與權限；平台的回復下限已記錄。
 
   驗證：以 `gh issue view 69 --comments` 確認留言內容。
+
+  **留言紀錄（2026-12-18 UTC）**：#69 issuecomment-7848665631（17:46:53Z），寫出 05 已完成（平台 1.3.1、PR #182、正式確認的四項與耗時）與給 06 的交接：可刪除的轉送與路由程式、可收回的 `PythonFunctionArn` 匯出與照片函式不再使用的權限與環境變數、移除匯出前兩個環境都要已套用平台 1.3.1、回復下限與回復 1.3.1 時要加回 `DependsOn`。同時編輯 #69 本文，勾選「`POST /api/photos` 改接任務服務」，並更新 #75 步驟表的 C 列。以 `gh issue view 69 --json comments,body` 確認留言與勾選。

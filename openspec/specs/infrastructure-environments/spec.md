@@ -8,13 +8,13 @@ Define the test and production AWS environments with version-controlled CloudFor
 
 ### Requirement: Environments are defined by shared templates
 
-The repository SHALL define the photo bucket, the photo resources, and the HTTP API of both environments with the same three CloudFormation templates, namely the photo storage template and the API Gateway template of the platform release line and the photo resources template, selected by an `Environment` parameter that accepts only `test` and `prod`, and SHALL define the Go AI parser function, its role, its log group, and access to the Anthropic secret only in a separate AI parser template. The photo storage template SHALL define the photo bucket, SHALL contain only Amazon S3 resources, and SHALL export the bucket name as `<environment>-PhotoBucketName`; the photo resources template SHALL NOT define an S3 bucket and SHALL obtain the bucket name only by importing that export, so the photo storage stack of an environment SHALL exist before its photo resources stack is created or updated; the AI parser template SHALL NOT define or reference any S3 bucket and SHALL reach jobs only through the import of `<environment>-JobServiceFunctionArn`, so the photo resources stack of an environment SHALL exist before its AI parser stack is created or updated. The API Gateway template SHALL own every route of its API: the `/api/photos/agent` route, its integration, and its invoke permission SHALL exist in every environment without a parameter that turns them off, and SHALL reach the Go function through the AI parser stack's export, so the AI parser stack of an environment SHALL exist before its API Gateway stack is created or updated. The API Gateway template SHALL also define, in every environment without a parameter that turns them off, the job status route `GET /api/jobs/{job_id}`, which SHALL reach the job service function through the import of `<environment>-JobServiceFunctionArn`, and the package routes `POST /api/packages` and `GET /api/packages/{package_id}`, which SHALL reach the packaging service function through the import of `<environment>-PackagerFunctionArn`, so the photo resources stack of an environment SHALL exist before its API Gateway stack is created or updated. Every route of the API SHALL use the method `GET` or `POST`, never `ANY`, and SHALL have its own integration and its own invoke permission; the source ARN of an invoke permission SHALL end with the route's path in which every path parameter is replaced by `*`. The photo resources template SHALL NOT contain any Go resource, and the Backend CD workflow SHALL NOT deploy the AI parser template. The photo resources template SHALL define, in every environment, the photo function that serves `POST /api/photos`, a packaging service function, and a job service function, all three running the same Python container image given by the template's single image parameter, the packaging service and the job service each through its own image command, each function with its own execution role and log group; the packaging service function SHALL be named after the stack with the suffix `-python-packager`, the job service function SHALL be named after the stack with the suffix `-python-jobs`, and the template SHALL export their ARNs as `<environment>-PackagerFunctionArn` and `<environment>-JobServiceFunctionArn`. In every environment, the packaging service function and the photo function SHALL each receive the name of the job service function of the same stack as `JOB_SERVICE_FUNCTION_NAME`, and the job service function SHALL NOT receive that variable. In every environment, the packaging service function SHALL receive the same approved image hosts as the Go function, and the photo function SHALL NOT receive the approved image hosts. Values fixed by design, namely the model, the approved image hosts, throttling limits, memory, and timeout, SHALL be written in the templates rather than passed as parameters. The public parameters of each stack SHALL be kept in a version-controlled parameter file that every deployment passes explicitly, and only values that embed an account ID or must stay private SHALL be kept from the previous deployment of a stack. The templates and parameter files SHALL NOT contain an AWS account ID or an ARN that embeds an account ID. Resources that hold data or carry an external identifier SHALL be kept when their stack is deleted or they are replaced, except that a newly created resource SHALL be removed when the stack operation that created it rolls back; routes, integrations, and invoke permissions SHALL be deleted together with their template definition.
+The repository SHALL define the photo bucket, the photo resources, and the HTTP API of both environments with the same three CloudFormation templates, namely the photo storage template and the API Gateway template of the platform release line and the photo resources template, selected by an `Environment` parameter that accepts only `test` and `prod`, and SHALL define the Go AI parser function, its role, its log group, and access to the Anthropic secret only in a separate AI parser template. The photo storage template SHALL define the photo bucket, SHALL contain only Amazon S3 resources, and SHALL export the bucket name as `<environment>-PhotoBucketName`; the photo resources template SHALL NOT define an S3 bucket and SHALL obtain the bucket name only by importing that export, so the photo storage stack of an environment SHALL exist before its photo resources stack is created or updated; the AI parser template SHALL NOT define or reference any S3 bucket and SHALL reach jobs only through the import of `<environment>-JobServiceFunctionArn`, so the photo resources stack of an environment SHALL exist before its AI parser stack is created or updated. The API Gateway template SHALL own every route of its API: the `/api/photos/agent` route, its integration, and its invoke permission SHALL exist in every environment without a parameter that turns them off, and SHALL reach the Go function through the AI parser stack's export, so the AI parser stack of an environment SHALL exist before its API Gateway stack is created or updated. The API Gateway template SHALL also define, in every environment without a parameter that turns them off, the job submission route `POST /api/photos` and the job status route `GET /api/jobs/{job_id}`, which SHALL both reach the job service function through the import of `<environment>-JobServiceFunctionArn`, and the package routes `POST /api/packages` and `GET /api/packages/{package_id}`, which SHALL reach the packaging service function through the import of `<environment>-PackagerFunctionArn`, so the photo resources stack of an environment SHALL exist before its API Gateway stack is created or updated. Every route of the API SHALL use the method `GET` or `POST`, never `ANY`, and SHALL have its own integration and its own invoke permission; the source ARN of an invoke permission SHALL end with the route's path in which every path parameter is replaced by `*`. The photo resources template SHALL NOT contain any Go resource, and the Backend CD workflow SHALL NOT deploy the AI parser template. The photo resources template SHALL define, in every environment, the photo function that runs the extraction worker, a packaging service function, and a job service function that serves `POST /api/photos` and `GET /api/jobs/{job_id}`, all three running the same Python container image given by the template's single image parameter, the packaging service and the job service each through its own image command, each function with its own execution role and log group; the packaging service function SHALL be named after the stack with the suffix `-python-packager`, the job service function SHALL be named after the stack with the suffix `-python-jobs`, and the template SHALL export their ARNs as `<environment>-PackagerFunctionArn` and `<environment>-JobServiceFunctionArn`. In every environment, the packaging service function and the photo function SHALL each receive the name of the job service function of the same stack as `JOB_SERVICE_FUNCTION_NAME`, and the job service function SHALL NOT receive that variable. In every environment, the packaging service function SHALL receive the same approved image hosts as the Go function, and the photo function SHALL NOT receive the approved image hosts. Values fixed by design, namely the model, the approved image hosts, throttling limits, memory, and timeout, SHALL be written in the templates rather than passed as parameters. The public parameters of each stack SHALL be kept in a version-controlled parameter file that every deployment passes explicitly, and only values that embed an account ID or must stay private SHALL be kept from the previous deployment of a stack. The templates and parameter files SHALL NOT contain an AWS account ID or an ARN that embeds an account ID. Resources that hold data or carry an external identifier SHALL be kept when their stack is deleted or they are replaced, except that a newly created resource SHALL be removed when the stack operation that created it rolls back; routes, integrations, and invoke permissions SHALL be deleted together with their template definition.
 
 #### Scenario: Deploy the test environment from the templates
 
 - **GIVEN** test container images and the test parameter files
 - **WHEN** an operator deploys the photo storage template, then the shared photo resources template, then the AI parser template, then the API Gateway template with `Environment` set to `test`
-- **THEN** the test API routes `POST /api/photos/agent` to the Go function, `POST /api/photos` to the Python photo function, `GET /api/jobs/{job_id}` to the job service function, and `POST /api/packages` and `GET /api/packages/{package_id}` to the packaging service function, the photo function, the packaging service function, and the job service function use the bucket of the test photo storage stack, the Go function reads and writes jobs through the test job service, and a ZIP of an AI job's photos can be packaged by the packaging service and downloaded
+- **THEN** the test API routes `POST /api/photos/agent` to the Go function, `POST /api/photos` and `GET /api/jobs/{job_id}` to the job service function, and `POST /api/packages` and `GET /api/packages/{package_id}` to the packaging service function, the photo function, the packaging service function, and the job service function use the bucket of the test photo storage stack, the Go function reads and writes jobs through the test job service, and a ZIP of an AI job's photos can be packaged by the packaging service and downloaded
 
 #### Scenario: Keep the bucket in the photo storage template
 
@@ -92,17 +92,19 @@ The repository SHALL define the photo bucket, the photo resources, and the HTTP 
 
 | Stack | Route | Function export | Source ARN path |
 | --- | --- | --- | --- |
+| `test-api-gateway` | `POST /api/photos` | `test-JobServiceFunctionArn` | `/*/*/api/photos` |
 | `test-api-gateway` | `GET /api/jobs/{job_id}` | `test-JobServiceFunctionArn` | `/*/*/api/jobs/*` |
 | `test-api-gateway` | `POST /api/packages` | `test-PackagerFunctionArn` | `/*/*/api/packages` |
 | `test-api-gateway` | `GET /api/packages/{package_id}` | `test-PackagerFunctionArn` | `/*/*/api/packages/*` |
+| `prod-api-gateway` | `POST /api/photos` | `prod-JobServiceFunctionArn` | `/*/*/api/photos` |
 | `prod-api-gateway` | `GET /api/jobs/{job_id}` | `prod-JobServiceFunctionArn` | `/*/*/api/jobs/*` |
 | `prod-api-gateway` | `POST /api/packages` | `prod-PackagerFunctionArn` | `/*/*/api/packages` |
 | `prod-api-gateway` | `GET /api/packages/{package_id}` | `prod-PackagerFunctionArn` | `/*/*/api/packages/*` |
 
 
 <!-- @trace
-source: 03-move-extraction-worker-to-job-service
-updated: 2026-12-18
+source: 05-point-photo-route-at-job-service
+updated: 2026-12-19
 code:
   - CLAUDE.md
   - apps/backend-go/CLAUDE.md
@@ -189,12 +191,14 @@ tests:
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_route_table_template.py
   - apps/backend/tests/test_workers.py
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/aiparser/helpers_test.go
   - infra/contract/platform/api_gateway_test.go
   - infra/contract/platform/exports_test.go
+  - infra/contract/platform/route_tables_test.go
   - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
 -->
@@ -846,7 +850,7 @@ tests:
 ---
 ### Requirement: Service routes in the API template have handlers in the service route tables
 
-For each Python service function that answers API Gateway requests by `routeKey`, namely the job service (route table in `apps/backend/src/routes/jobs.py`) and the packaging service (route table in `apps/backend/src/routes/packages.py`), every `RouteKey` in `infra/platform/api-gateway.yaml` whose integration imports that function's ARN export (`<environment>-JobServiceFunctionArn` or `<environment>-PackagerFunctionArn`) SHALL be, character for character, a key of that service's route table, in both environments. A route table key that no template route uses yet SHALL NOT fail the check, so that a route is added by merging the backend before the platform and is removed by merging the platform before the backend. For every key of those route tables, the path parameter names that the key's handler reads from `pathParameters` SHALL be exactly the names written in braces in the key, and a key without braces SHALL have a handler that reads no path parameter. Every route in the template SHALL have an integration that imports one of four known function ARN exports: `JobServiceFunctionArn` and `PackagerFunctionArn` are checked by the rules above, while `PythonFunctionArn` (the photo function, which matches requests by path and method instead of `routeKey`) and `GoFunctionArn` (whose route is checked by the Go backend's own contract test) are not; a route that imports any other export, or whose route key, target or imported export cannot be read, SHALL fail the check. A pull request that breaks these rules SHALL fail CI before it is merged: a change to the template fails Platform CI and Infra CI, and a change to a route table or a handler fails Backend CI.
+For each Python service function that answers API Gateway requests by `routeKey`, namely the job service (route table in `apps/backend/src/routes/jobs.py`) and the packaging service (route table in `apps/backend/src/routes/packages.py`), every `RouteKey` in `infra/platform/api-gateway.yaml` whose integration imports that function's ARN export (`<environment>-JobServiceFunctionArn` or `<environment>-PackagerFunctionArn`) SHALL be, character for character, a key of that service's route table, in both environments. A route table key that no template route uses yet SHALL NOT fail the check, so that a route is added by merging the backend before the platform and is removed by merging the platform before the backend. For every key of those route tables, the path parameter names that the key's handler reads from `pathParameters` SHALL be exactly the names written in braces in the key, and a key without braces SHALL have a handler that reads no path parameter. Every route in the template SHALL have an integration that imports one of three known function ARN exports: `JobServiceFunctionArn` and `PackagerFunctionArn` are checked by the rules above, while `GoFunctionArn` (whose route is checked by the Go backend's own contract test) is not; `PythonFunctionArn`, the photo function's export, SHALL NOT be imported by any route, because the photo function serves no API route; a route that imports any other export, or whose route key, target or imported export cannot be read, SHALL fail the check. A pull request that breaks these rules SHALL fail CI before it is merged: a change to the template fails Platform CI and Infra CI, and a change to a route table or a handler fails Backend CI.
 
 #### Scenario: Accept matching templates and route tables
 
@@ -857,6 +861,7 @@ For each Python service function that answers API Gateway requests by `routeKey`
 
 | Service | Export imported by the integration | Route keys in the template and in the route table | Path parameters read by the handler |
 | ------- | ---------------------------------- | ------------------------------------------------- | ----------------------------------- |
+| Job service | `<environment>-JobServiceFunctionArn` | `POST /api/photos` | none |
 | Job service | `<environment>-JobServiceFunctionArn` | `GET /api/jobs/{job_id}` | `job_id` |
 | Packaging service | `<environment>-PackagerFunctionArn` | `POST /api/packages` | none |
 | Packaging service | `<environment>-PackagerFunctionArn` | `GET /api/packages/{package_id}` | `package_id` |
@@ -883,18 +888,25 @@ For each Python service function that answers API Gateway requests by `routeKey`
 
 #### Scenario: Reject a template route that imports an unknown function export
 
-- **WHEN** a pull request adds a route to `infra/platform/api-gateway.yaml` whose integration imports an export other than `PythonFunctionArn`, `GoFunctionArn`, `JobServiceFunctionArn` and `PackagerFunctionArn`, without changing the Python backend
+- **WHEN** a pull request adds a route to `infra/platform/api-gateway.yaml` whose integration imports an export other than `GoFunctionArn`, `JobServiceFunctionArn` and `PackagerFunctionArn`, including `PythonFunctionArn`, without changing the Python backend
 - **THEN** the platform contract check fails in Platform CI and Infra CI, the failure names the route and the imported export, and Backend CI does not run
 
 <!-- @trace
-source: match-route-tables-with-template
-updated: 2026-12-16
+source: 05-point-photo-route-at-job-service
+updated: 2026-12-19
 code:
   - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
   - infra/README.md
   - infra/contract/platform/doc.go
   - infra/contract/platform/paths.go
+  - infra/platform/VERSION
+  - infra/platform/api-gateway.yaml
 tests:
   - apps/backend/tests/test_route_table_template.py
+  - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/exports_test.go
   - infra/contract/platform/route_tables_test.go
 -->

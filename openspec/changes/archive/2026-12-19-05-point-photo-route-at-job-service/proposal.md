@@ -59,3 +59,7 @@ API Gateway 仍把這條路由接到照片函式，造成兩個問題：
     - apps/backend/tests/test_route_table_template.py
     - infra/README.md
     - apps/backend/CLAUDE.md
+    - apps/backend/README.md
+    - apps/backend/docs/README_zh-TW.md
+    - apps/backend/docs/README_en-US.md
+    - infra/contract/platform/paths.go
