@@ -19,6 +19,8 @@
     - 已知匯出清單同步。
     - change 04 加的照片函式轉送比對一併刪除：`find_route_keys_not_forwardable`、`describe_route_keys_not_forwardable`、`test_find_photo_function_route_key_that_the_job_service_does_not_handle`、`test_job_service_handles_every_route_key_the_photo_function_forwards`，以及 `SKIPPED_EXPORT_REASONS` 裡照片函式那一項的說明。
     - 範例表新增的「任務服務 `POST /api/photos`、不讀路徑參數」由測試涵蓋。
+
+    實作說明（PR #182 的審查指出，任務原文保留）：改成任務服務匯出的只有合法的測試用模板片段 `VALID_TEMPLATE`；`PHOTO_EXPORT` 保留 `PythonFunctionArn`，改當成「路由不能匯入的名稱」，用在 `PHOTO_FUNCTION_EXPORT_TEMPLATE`、`test_reject_route_that_imports_the_photo_function_export` 與失敗訊息。
   - **`infra/contract/platform/exports_test.go`**：刪除「photo-resources 的 `PythonFunctionArn` 必須被 API Gateway 匯入」的檢查與相關註解。
 
   驗證：

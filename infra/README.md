@@ -822,9 +822,10 @@ change `05-point-photo-route-at-job-service`（平台 1.3.1，平台 patch，#69
   3. 照片函式的日誌群組在部署完成之後不再出現 `submission_forward`：`filter event = "submission_forward" | stats count() by bin(1h)`，部署完成之後的時段應該是 0 筆（部署當下已經在轉送中的請求，可能在部署前後各印出幾筆，看部署完成之後的時段）。
   4. 任務服務的三個訊號沒有異常：被丟掉的付費結果（`job_result_ignored`，`op = "complete"`，`reason` 是 `expired`，或是 `not_processing` 且 `status` 是 `failed`；AI 任務加 `parser = "ai"`）、`job_result_failed`，以及任務服務函式的 `Throttles`、`Errors`、`AsyncEventsDropped` 指標（查詢與意義見 [`apps/backend/CLAUDE.md`](../apps/backend/CLAUDE.md) 的「觀察被丟掉的付費結果」）。少了照片函式那一段呼叫，一筆提交只佔任務服務 1 個並行名額；若任務服務的 `Throttles` 常見，使用者看到的是 API Gateway 的 503 `{"message":"Service Unavailable"}`（Web 會自動重送，仍失敗才顯示「伺服器暫時無法使用，請稍後再試」），再另開 change 調整，不在這一步處理。
   5. 確認紀錄寫在這個 change 的 `tasks.md` 對應任務下方。
-- **回復**：revert 這個 PR，再 bump 平台 patch，API Gateway 就回到照片函式。版號要比最新的 `platform-v*` tag 更新（1.3.1 之後沒有別的版本時是 1.3.2，直接把 `infra/platform/VERSION` 改成 1.3.2；revert 之後檔案裡是 1.3.0，只加一會得到已發布的 1.3.1，CD 只會略過，見「標準回復」）。**回復是否安全要看 change 06 有沒有部署**：
-  - 06 部署之前，照片函式仍會轉送，回復安全。
-  - 06 部署之後，照片函式已不處理 `POST /api/photos`，回復會讓提交全部回 404，所以 06 部署後平台不能回到 `platform-v1.3.1` 之前。
+- **回復**：revert 這個 PR，**把 `PhotosIntegration` 的 `DependsOn: PhotosInvokePermission` 與它的合約測試 `TestAPIGatewayPhotosIntegrationWaitsForInvokePermission`（`infra/contract/platform/api_gateway_test.go`）加回來**，再 bump 平台 patch，API Gateway 就回到照片函式。版號要比最新的 `platform-v*` tag 更新（1.3.1 之後沒有別的版本時是 1.3.2，直接把 `infra/platform/VERSION` 改成 1.3.2；revert 之後檔案裡是 1.3.0，只加一會得到已發布的 1.3.1，CD 只會略過，見「標準回復」）。
+  - **為什麼要加回 `DependsOn`**：回復時 `PhotosInvokePermission` 的 `FunctionName` 從任務服務改回照片函式，一樣會被取代（新的權限先建立，舊的在清理階段才刪除）。revert 會把 `DependsOn` 一起拿掉，整合就可能比照片函式的新權限先切回去，回復的那幾秒 `POST /api/photos` 會失敗，正是這個 change 要避免的情況。這個依賴不論整合指向哪支函式都成立，它的測試也不看整合指向哪支函式，所以兩者都留著。
+  - **為什麼不只改兩個 `Fn::ImportValue`**：合約測試只認得任務服務、打包服務與 Go 三個匯出，路由匯入 `PythonFunctionArn` 會讓 Go 與 Python 的路由比對測試都失敗，所以要整個 revert，讓測試一起回到 1.3.0 的版本。2026-12-19 在暫時分支上演練過：revert 之後加回這兩處，`infra/contract` 的 Go 測試（`go vet`、`go test -race -count=1 ./...`）、`cfn-lint infra/platform/api-gateway.yaml` 與 `tests/test_route_table_template.py` 都通過。
+  - **回復是否安全要看 change 06 有沒有部署**：06 部署之前，照片函式仍會轉送，回復安全；06 部署之後，照片函式已不處理 `POST /api/photos`，回復會讓提交全部回 404，所以 06 部署後平台不能回到 `platform-v1.3.1` 之前。
   - 平台 1.3.1 上線之後，`prod-photo-resources` 的映像也不能回到 `backend-v2.5.0` 之前。
   - 兩條下限與理由見「回復的下限」。
 - **範圍外**：刪除照片函式的轉送與路由程式（`routes/photos.py`、`submission_forward` 紀錄、`app.py` 的路由查找）、移除 `PythonFunctionArn` 匯出、收回照片函式不再使用的權限與環境變數（`PACKAGER_FUNCTION_NAME`、`LambdaPackagerInvoke`、`LambdaSelfInvoke`、`S3JobStorage`、`S3BucketObjectCheck`），都是 change `06-retire-photo-function-routes`。這些在平台 1.3.1 之後仍在，只是照片函式收不到請求。
@@ -1685,7 +1686,7 @@ rm -rf "$WORK_DIR"
 
 `platform-v1.1.1` 是 photo-storage 的第一個版本，問題就出在它時沒有更早的 tag 可退回，要用 revert 加 bump `infra/platform/VERSION` 往前修正（見「標準回復」）；bucket 的到期規則一旦讓物件過期被刪除，回復模板也找不回物件。回復的 tag 也必須仍然匯出 `<環境>-PhotoBucketName`（`platform-v1.1.1` 起都有），否則被匯入的 export 無法移除。
 
-回復 `prod-api-gateway`（前一個 tag 必須不早於 `platform-v1.3.0`；要用更早的 tag，必須先把 Web 回復成舊 action 的寫法並確認已部署，見上表；後端 3.0.0 部署之後不能這樣做，見「回復的下限」的 Web 那一列；回復到 `platform-v1.3.0`（讓 `POST /api/photos` 回到照片函式）之前，**先確認 change `06-retire-photo-function-routes` 還沒部署**：06 部署之後照片函式不再處理 `POST /api/photos`，回到 1.3.0 會讓提交全部回 404）：
+回復 `prod-api-gateway`（前一個 tag 必須不早於 `platform-v1.3.0`；要用更早的 tag，必須先把 Web 回復成舊 action 的寫法並確認已部署，見上表；後端 3.0.0 部署之後不能這樣做，見「回復的下限」的 Web 那一列；回復到 `platform-v1.3.0`（讓 `POST /api/photos` 回到照片函式）之前，**先確認 change `06-retire-photo-function-routes` 還沒部署**：06 部署之後照片函式不再處理 `POST /api/photos`，回到 1.3.0 會讓提交全部回 404）。從 `platform-v1.3.1` 以後回到 `platform-v1.3.0` 時，1.3.0 的模板沒有 `PhotosIntegration` 的 `DependsOn: PhotosInvokePermission`：第 1 步取出模板之後、部署之前，在 `$WORK_DIR/api-gateway.yaml` 的 `PhotosIntegration` 底下加上 `DependsOn:` 與 `- PhotosInvokePermission` 兩行（和 `Type` 同一層），再照常部署。回復時呼叫權限的 `FunctionName` 改回照片函式，一樣會被取代，少了這個依賴，整合可能比照片函式的新權限先切回去，回復的那幾秒提交會失敗（見「API Gateway 改接任務服務的部署」的「回復」）。步驟：
 
 ```bash
 # 假設已設定 AWS_PROFILE、AWS_REGION、AWS_ACCOUNT_ID、PROD_EXEC_ROLE_ARN（見「緊急回復（Python）」）

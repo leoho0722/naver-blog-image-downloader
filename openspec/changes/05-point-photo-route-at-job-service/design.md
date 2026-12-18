@@ -59,7 +59,7 @@
 | 檔案 | 改動 |
 | --- | --- |
 | `infra/contract/platform/route_tables_test.go` | 已知匯出清單移除 `PythonFunctionArn` |
-| `apps/backend/tests/test_route_table_template.py` | `PHOTO_EXPORT` 與測試用模板片段改成任務服務的匯出；已知匯出清單同步 |
+| `apps/backend/tests/test_route_table_template.py` | 合法的測試用模板片段（`VALID_TEMPLATE`）改成任務服務的匯出；`PHOTO_EXPORT` 保留 `PythonFunctionArn`，改當成「路由不能匯入的名稱」，用在拒絕的測試與失敗訊息；已知匯出清單同步 |
 | `infra/contract/platform/api_gateway_test.go` | `apiPhotosRoute` 改成任務服務的匯出；新增 `PhotosIntegration` 的 `DependsOn` 必須含 `PhotosInvokePermission` |
 | `infra/contract/platform/exports_test.go` | 刪除「photo-resources 的 `PythonFunctionArn` 必須被 API Gateway 匯入」；匯入名稱仍要有提供方的檢查不變 |
 
@@ -81,7 +81,10 @@
 
 **版號**：平台 patch（1.3.0 → 1.3.1），#69 已規劃。
 
-**回復**：revert 這個 PR 並 bump patch，API Gateway 回到照片函式。
+**回復**：revert 這個 PR，把 `PhotosIntegration` 的 `DependsOn: PhotosInvokePermission` 與它的合約測試加回來，再 bump patch，API Gateway 回到照片函式。
+
+- 要加回 `DependsOn`：回復時 `PhotosInvokePermission` 的 `FunctionName` 改回照片函式，一樣會被取代；revert 會把這個依賴一起拿掉，整合就可能比照片函式的新權限先切回去，回復的那幾秒提交會失敗（PR #182 的審查指出）。
+- 不只改兩個 `Fn::ImportValue`：兩邊的路由比對測試不認得 `PythonFunctionArn`，要整個 revert，讓測試一起回到 1.3.0 的版本。
 
 - 06 部署之前，照片函式仍會轉送，回復安全。
 - 06 部署之後，照片函式已不處理 `POST /api/photos`，回復會讓提交全部回 404。
