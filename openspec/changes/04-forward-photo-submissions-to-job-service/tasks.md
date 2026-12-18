@@ -137,13 +137,23 @@
     - 一般提交（手機版網址）回 202（358 ms），任務 `completed`，14 張照片；擷取 worker 的 `claim` 147 ms、`save_extraction_log` 211 ms、`complete` 92 ms（queued）。
     - 任務服務只有兩筆 `submit_rejected`（兩個 400），沒有錯誤；照片函式沒有錯誤日誌。
 
-- [ ] 2.2 [after: 2.1] 依設計「合併前以 legacy_action_request 確認舊頁面已經走完」，在 PR 合併前以 `naver-readonly` 唯讀查正式環境照片函式的日誌群組：以 Logs Insights 查 `event = "legacy_action_request"`，以 UTC 日為單位計數並依 `action` 分組，範圍是 03 上線之後、日誌保留期內的每一天。
+- [x] 2.2 [after: 2.1] 依設計「合併前以 legacy_action_request 確認舊頁面已經走完」，在 PR 合併前以 `naver-readonly` 唯讀查正式環境照片函式的日誌群組：以 Logs Insights 查 `event = "legacy_action_request"`，以 UTC 日為單位計數並依 `action` 分組，範圍是 03 上線之後、日誌保留期內的每一天。
 
   沒過門檻就不合併，隔天再查；03 上線滿 14 天仍沒過就回報擁有者。
 
   驗證：
   - 03 已上線至少 3 天，而且最近連續 3 天每天都是 0 筆。
   - 每天的筆數與 `action` 分布寫在本任務下方，帳號 ID 遮蔽。
+
+  **紀錄（2026-12-18 14:24 UTC，`naver-readonly`，正式環境照片函式的日誌群組）**：
+
+  | UTC 日 | `legacy_action_request` | 照片函式的呼叫次數（`REPORT` 行） |
+  | --- | --- | --- |
+  | 12-17（03 於 19:19 上線之後） | 0（沒有任何 `action`） | 6 |
+  | 12-18（到 14:24） | 0 | 0 |
+
+  - 查詢：`filter event = "legacy_action_request" | stats count() by bin(1d), action` 與 `filter @type = "REPORT" | stats count() by bin(1d)`，範圍 2026-12-17 00:00 UTC 到查詢當下。
+  - **擁有者決定提早判定通過**（2026-12-18）：上面的「連續 3 天」沒有走完，由擁有者改判。理由：03 上線後沒有任何帶 `action` 的請求；照片函式一天只有個位數呼叫，再等 3 天得到的多半是「沒人使用」，幾乎沒有新資訊；閒置的舊分頁本來就不送請求，等多久都偵測不到。合併的最壞情況是還開著舊分頁的人下一次操作看到「請重新整理頁面」，重新整理後正常，不會遺失資料。
 - [ ] 2.3 [after: 2.2] 開 PR（本文寫 `Refs #69`，註明這是 API 的破壞性變更與回復下限），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
   - **合併前**：比照 `infra/README.md` 的發版檢查清單，預覽 `prod-photo-resources` 的變更清單。
   - **部署**：Backend CD 建立 `backend-v3.0.0`；執行 `gh workflow enable deploy-test.yml` 後，以 Deploy Test 部署 `main`。

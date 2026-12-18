@@ -757,6 +757,7 @@ change `04-forward-photo-submissions-to-job-service`（後端 3.0.0，Python maj
   - **門檻**：03（後端 2.5.0）已在正式環境上線至少 3 天，而且最近連續 3 天每天都是 0 筆。3 天是估計值：舊頁面是沒有重新整理的分頁，使用者回來時多半會重新載入，連續 3 天沒有任何請求，代表已經沒有人停在舊頁面。
   - **沒過門檻就不合併**，隔天再查；03 上線滿 14 天仍沒過，回報擁有者決定（例如在 Web 加提示，或接受舊頁面看到重新整理的訊息）。
   - 每天的筆數與 `action` 分布寫在這個 change 的 `tasks.md` 對應任務下方，帳號 ID 遮蔽。
+  - 實際結果：擁有者於 2026-12-18 改判提早通過（03 上線後 0 筆、照片函式一天只有個位數呼叫，再等幾乎沒有新資訊），理由寫在 change 04 的 `tasks.md` 任務 2.2。
 - **預覽正式環境的變更清單**：做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（暫時啟用 `naver-prod-deployer`、只建立變更集不執行、逐項說明後刪除、停用金鑰），但這次模板沒有變，變更只會是映像：`PythonImageUri` 不要沿用正式現值（沿用的話變更清單是空的，看不出有沒有預期以外的項目），改成與現值不同的映像位址，例如演練時 Deploy Test 建置的映像位址（帶 digest；只建立變更集、不執行，不會真的換掉正式的映像）。**預期只有三支函式（`PythonFunction`、`PackagerFunction`、`JobServiceFunction`）的映像是 Modify，沒有任何 `Replacement: True`**，其他資源都不應出現。
 - **測試環境的演練**：以 Deploy Test 部署這個 PR 的分支（模板沒有改，取自 `main` 的模板與分支的模板相同，不必在本機用分支模板更新），再 `gh workflow disable deploy-test.yml` 暫停 Deploy Test，避免演練到一半被別的部署蓋掉；合併後恢復。用 Claude in Chrome 從本機 Web 開發伺服器（指向測試 API）完成：一般任務與 AI 任務、相簿與全部下載（ZIP 只存到 scratchpad）、一篇不存在的文章；另在同一個分頁以 `fetch` 送 `{"action": "status", "job_id": <剛才的任務>}` 到測試 API 的 `POST /api/photos`，確認畫面會顯示的是重新整理的那一句訊息。要記錄：
   - 兩種任務都 `completed`、打包完成；一般任務的 `expires_at` 是 `created_at` 加 480；帶 `action` 的請求得到 400 與「這次送出的內容無法處理，請重新整理頁面後再試一次。」。
