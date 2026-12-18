@@ -1,0 +1,159 @@
+## MODIFIED Requirements
+
+### Requirement: API routes reject malformed request bodies
+
+The function `request_body.read_request_body` SHALL decide whether the JSON body of an API request can be used. Every API route that reads a JSON body SHALL apply it before it reads any field of the body: the job service's `POST /api/photos`, as the `backend-job-service` requirement "The job service accepts regular job submissions" describes, and the packaging service's `POST /api/packages`, as the `backend-image-packaging` requirement "The packaging service answers the package routes" describes. Each route SHALL answer a rejected body with HTTP 400 and its own fixed `error` message, which SHALL NOT contain any text from the request, and with the headers that `response_builder.build_response` adds to every API response. The check SHALL reject the body when any of the following holds: the body text is not valid JSON, or parsing it fails, including a nesting depth that the JSON parser itself refuses; the body contains `NaN`, `Infinity`, `-Infinity`, or a number that overflows to infinity such as `1e400`; the body is marked `isBase64Encoded`, because base64 text is not decoded; the parsed value is not a JSON object; or any string in the parsed body (object values, object keys, and array elements at any nesting depth) fails strict UTF-8 encoding, which happens only for a lone surrogate code point in U+D800–U+DFFF such as the one the JSON escape `\ud800` decodes to. While handling a rejected request, the route SHALL NOT call S3 and SHALL NOT invoke any Lambda function with either `InvocationType: "Event"` or `InvocationType: "RequestResponse"`. An event without a `body` field, an event whose `body` field holds JSON null, and an event whose `body` is an empty string SHALL be treated as an empty JSON object; a JSON null `body` field is distinct from the body text `null`, which parses to a value that is not a JSON object and is therefore rejected. A JSON escape pair that forms one valid character, such as `\ud83d\ude00` (😀), SHALL NOT be rejected. The check SHALL complete without a recursion error for every body that the JSON parser accepts, including a body nested 3000 levels deep. The Python photo function serves no API route and SHALL NOT apply this check.
+
+#### Scenario: Reject a body that is not a standard JSON object
+
+- **GIVEN** the job service receives `POST /api/photos` with the `Idempotency-Key` `00000000-0000-4000-8000-000000000042` and the listed body, and the packaging service receives `POST /api/packages` with the same body
+- **WHEN** both handle their event
+- **THEN** the job service returns HTTP 400 with `{"error": "這次送出的內容無法處理，請重新整理頁面後再試一次。"}` and the packaging service returns HTTP 400 with `{"error": "請求內容格式錯誤，請檢查輸入後再試一次。"}`
+- **AND** while handling the requests neither makes an S3 call, an `Event` invocation, or a `RequestResponse` invocation
+
+##### Example: rejected body texts
+
+| Body text | Notes |
+| --- | --- |
+| `{` | not valid JSON |
+| `[]` | an array, not an object |
+| `"abc"` | a string, not an object |
+| `1` | a number, not an object |
+| `null` | JSON null, not an object |
+| `{"x": ` followed by 10000 `[`, then 10000 `]`, then `}` | deeper than the JSON parser accepts |
+| the base64 text of `{"job_id": "abc"}`, with `isBase64Encoded: true` | base64 text is not decoded |
+| `{"job_id": "abc", "indices": [NaN]}` | non-standard constant |
+| `{"job_id": "abc", "indices": [Infinity]}` | non-standard constant |
+| `{"job_id": "abc", "indices": [-Infinity]}` | non-standard constant |
+| `{"job_id": "abc", "indices": [1e400]}` | overflows to infinity |
+| `{"blog_url": NaN}` | non-standard constant outside `indices` |
+
+#### Scenario: Reject a lone surrogate anywhere in the body
+
+- **GIVEN** the listed route receives a body text that carries the six-character JSON escape `\ud800` exactly as API Gateway delivers it, and the job service request carries a valid `Idempotency-Key`
+- **WHEN** the route handles the event
+- **THEN** the response is the route's HTTP 400 for a malformed body, no job or package is written, and no function is invoked
+
+##### Example: where the lone surrogate sits
+
+| Route | Request body | Notes |
+| --- | --- | --- |
+| `POST /api/photos` | `{"blog_url": "\ud800"}` | the field the route reads |
+| `POST /api/packages` | `{"job_id": "\ud800"}` | the field the route reads |
+| `POST /api/packages` | `{"job_id": "abc", "\ud800": 1}` | object keys are checked |
+| `POST /api/packages` | `{"job_id": "abc", "indices": [0, "\ud800"]}` | array elements are checked |
+| `POST /api/packages` | `{"job_id": "abc", "extra": <the string "\ud800" inside 3000 nested arrays>}` | the check finishes without a recursion error |
+
+#### Scenario: Accept text with a valid surrogate pair
+
+- **GIVEN** no job is stored for the identifier `中文한글😀`
+- **WHEN** the packaging service receives `POST /api/packages` with the body `{"job_id": "中文한글\ud83d\ude00"}`, where `\ud83d\ude00` is the escape pair for 😀
+- **THEN** the body passes the check, the job service receives `get_packageable` for `中文한글😀`, and the response is HTTP 404 with `{"error": "任務不存在"}`
+
+#### Scenario: Treat an empty body as an empty object
+
+- **GIVEN** the packaging service receives a `POST /api/packages` HTTP API event whose `body` is as listed
+- **WHEN** it handles the event
+- **THEN** the response is HTTP 400 with `{"error": "缺少 job_id 參數"}`, not the malformed-body message
+- **AND** nothing is written to S3 and no function is invoked
+
+##### Example: empty bodies
+
+| Event `body` | Notes |
+| --- | --- |
+| an empty string | empty body text |
+| no `body` field | the event carries no `body` key at all |
+| JSON null (`None` in Python) | the `body` key is present but holds null; the body text `null` is a different case and is rejected |
+
+### Requirement: The photo function keeps collected log entries only for the current invocation
+
+The collected log is the module-level list that `helper.get_logs()` returns; `helper.debug_print`, `helper.log_entry`, and `helper.log_event` add entries to it. The Python photo function (`app.lambda_handler`) SHALL empty the collected log at the start of every invocation, before it records any entry for the event, whatever the event is: an `_async_worker` event or an event that it ignores as the `backend-photo-extraction` requirement "The photo function runs only the extraction worker" describes. When an invocation returns or raises, the collected log SHALL hold only entries recorded during that invocation. Recording SHALL stay as it is: the three helpers SHALL keep adding entries regardless of `DEBUG_MODE` and SHALL keep printing exactly as before. The extraction worker SHALL still empty the collected log when it starts, so the extraction log that the worker sends with the job service's `save_extraction_log` SHALL hold only entries recorded after the worker started and no entry recorded during an earlier invocation.
+
+#### Scenario: Do not carry entries across invocations
+
+- **GIVEN** the `Idempotency-Key` values A and B
+- **WHEN** the photo function handles the listed earlier invocations and then an HTTP API event for `POST /api/photos` with key B, all in the same process
+- **THEN** `helper.get_logs()` contains no entry that mentions A
+- **AND** the number of entries equals the number the photo function records when it handles only the event with key B
+
+##### Example: earlier invocations
+
+| Earlier invocations | What they record |
+| --- | --- |
+| three HTTP API events for `POST /api/photos` with key A and the body `{"blog_url": "https://blog.naver.com/user/1"}` | an event summary with the method and the path, and an `event_ignored` entry each |
+| one HTTP API event for `POST /api/unknown` with the body `{"job_id": "A"}` | an event summary with the method and the path, and an `event_ignored` entry |
+| one event `{"_async_worker": true, "_worker_type": "package", "job_id": "A"}` | an event summary carrying `_worker_type` and `job_id`, and a `worker_event_ignored` entry carrying `job_id` |
+
+#### Scenario: Store only the worker's own entries in the extraction log
+
+- **GIVEN** a dispatched regular job A whose extraction worker has not run yet
+- **WHEN** the photo function receives three HTTP API events for `POST /api/photos` with the `Idempotency-Key` B and then runs the extraction worker for job A
+- **THEN** the worker's `save_extraction_log` request for job A carries at least one log entry
+- **AND** no entry in that request mentions B
+
+### Requirement: The What's New endpoint is retired
+
+The Python backend SHALL NOT register a handler for `/api/whatsNew` in any of its functions, and the shared API template SHALL NOT define a route for that path in any environment. A `POST /api/whatsNew` request SHALL receive HTTP 404 and SHALL NOT cause the backend to read or write any object in the photo bucket.
+
+#### Scenario: Reject a What's New request at the backend
+
+- **GIVEN** the listed Python function receives an HTTP API event for `POST /api/whatsNew` whose `routeKey` is `POST /api/whatsNew` and whose body is `{"version": "1.6.1", "locale": "zh-TW"}`
+- **WHEN** the function's entry processes the event
+- **THEN** the listed result holds
+- **AND** the function makes no call to the photo bucket and invokes no function
+
+##### Example: What's New request by function
+
+| Function | Result |
+| --- | --- |
+| the job service (`job_service_app.lambda_handler`) | HTTP 404 whose body's `error` is `未知的路徑: /api/whatsNew`, and one `http_route_unknown` line |
+| the packaging service (`packager_app.lambda_handler`) | HTTP 404 whose body's `error` is `未知的路徑: /api/whatsNew`, and one `http_route_unknown` line |
+| the photo function (`app.lambda_handler`) | returns `None` and prints one `event_ignored` line with `reason: "not_a_worker_event"` |
+
+#### Scenario: Define no What's New route in the templates
+
+- **WHEN** the API template is evaluated with the test parameter file and with the production parameter file
+- **THEN** no route key in either result contains `/api/whatsNew`
+- **AND** the template defines no `HasWhatsNewRoute` condition
+
+#### Scenario: Reject a What's New request at the production API
+
+- **GIVEN** the release containing this change has been deployed to production
+- **WHEN** a client sends `POST /api/whatsNew` to the production API base URL
+- **THEN** the response status is 404
+- **AND** submitting an article, polling its status, and packaging photos through the same base URL still succeed
+
+### Requirement: Debug output does not record request contents
+
+When `DEBUG_MODE` is set, the Python photo function (`app.lambda_handler`), the job service function (`job_service_app.lambda_handler`), and the packaging service function (`packager_app.lambda_handler`) SHALL NOT print to standard output, and SHALL NOT add to the collected log, any of these parts of an API Gateway event: the body, the headers, the `requestContext` other than the HTTP method, `pathParameters`, `queryStringParameters`, `rawQueryString`, and `cookies`; nor any article URL that the request carries. This SHALL hold for every route that these functions answer and for every HTTP API event that the photo function ignores, as the `backend-photo-extraction` requirement "The photo function runs only the extraction worker" describes. This requirement covers the API Gateway event of the invocation that receives the request; it does not forbid identifiers that name a job or a package (`job_id`, which is the lowercased `Idempotency-Key`, and `package_id`), the `rawPath` in the photo function's summary, the response that a route returns to the caller (such as the `Response:` debug line of `GET /api/jobs/{job_id}`), or the fields of a later worker event (such as the `indices` that the packaging worker reads).
+
+The photo function SHALL still record, with `helper.debug_print`, exactly one summary entry for each event before it runs or ignores the event: for an object with `_async_worker`, the summary SHALL name `_worker_type` when it is a string, or say that no usable type is given otherwise, and SHALL name `job_id` and `package_id` when each is a string; for an HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, the summary SHALL name the HTTP method and `rawPath` when each is a string; for any other event, the summary SHALL name only the type of the event. Building the summary SHALL NOT raise for any event. `request_body.read_request_body` SHALL NOT record the event or the parsed body; its rules and its result SHALL stay as the requirement "API routes reject malformed request bodies" describes. Lines printed with `helper.log_event`, such as `event_ignored`, `submit_rejected`, and `dispatch_failure`, SHALL keep the fields that their own requirements list.
+
+#### Scenario: Keep request contents out of debug output
+
+- **GIVEN** `DEBUG_MODE` is set, and the listed event carries `requestContext.accountId` `123456789012`, the header `x-forwarded-for: 203.0.113.7`, and the header `x-debug-marker: header-marker-7f3a`
+- **WHEN** the listed function handles the event
+- **THEN** neither standard output nor the collected log of any function that handled the event contains `123456789012`, `203.0.113.7`, `header-marker-7f3a`, or the listed body marker
+
+##### Example: Events that carry request contents
+
+| Event | Function that receives it | Body marker |
+| --- | --- | --- |
+| `POST /api/photos` with the body `{"blog_url": "https://blog.naver.com/bodymarkeruser/225000000011"}` and a valid `Idempotency-Key`, which the job service answers by creating the job and dispatching the worker | job service | `bodymarkeruser` |
+| the same `POST /api/photos` event, which the photo function ignores: it returns `None` and prints one `event_ignored` line | photo function | `bodymarkeruser` |
+| `POST /api/packages` with the body `{"job_id": <a completed job>, "indices": [0], "note": "body-marker-9c2e"}` | packaging service | `body-marker-9c2e` |
+
+#### Scenario: Record a summary of each event in the photo function
+
+- **GIVEN** `DEBUG_MODE` is set
+- **WHEN** the photo function handles the listed event
+- **THEN** the first entry of its collected log is the summary of the event, naming the listed values and none of the other fields of the event, and no other entry of its collected log is a summary of the event
+
+##### Example: Event summaries
+
+| Event | Summary names |
+| --- | --- |
+| HTTP API event with method `POST` and `rawPath` `/default/api/photos` | `POST` and `/default/api/photos` |
+| `{"_async_worker": true, "_worker_type": "package", "job_id": "00000000-0000-4000-8000-000000000011", "note": "field-marker-5d1b"}` | `package` and `00000000-0000-4000-8000-000000000011`, and not `field-marker-5d1b` |
+| `{"_async_worker": true, "_worker_type": 7, "job_id": 123}` | that no usable `_worker_type` is given, and no `job_id` |
+| `["not", "an", "object"]` | only the type `list` |
