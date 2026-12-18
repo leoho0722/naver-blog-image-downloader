@@ -1,81 +1,77 @@
 ### 變數設定（從 .env 讀取 API_GATEWAY_ID 與 AWS_REGION）
 @baseUrl = https://{{$dotenv API_GATEWAY_ID}}.execute-api.{{$dotenv AWS_REGION}}.amazonaws.com/default
 
-### ===== /api/photos =====
+### 示範用的 Idempotency-Key，同時也是任務的 job_id（必須是標準寫法的 UUID）
+# 每次要提交「新的」任務，都要把它換成一把新的 UUID，不能一直用同一把：
+# 同一把 key 再送一次是重送，只會得到同一個任務的結果；同一把 key 換一篇文章會得到 409。
+# 下面的查詢任務與建立打包也用這個值，所以換 key 之後，它們會跟著指向新的任務。
+@jobId = 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
-### 提交下載請求
+### ===== 五條路由 =====
+# POST /api/photos            照片函式把請求原樣轉給任務服務，由任務服務決定怎麼回答（後端 3.0.0 起不再接受 action）
+# POST /api/photos/agent      Go 後端的 AI 解析（見檔案最下面的說明）
+# GET  /api/jobs/{job_id}     任務服務回應：查詢任務進度
+# POST /api/packages          打包服務回應：建立打包
+# GET  /api/packages/{package_id}  打包服務回應：查詢打包進度
+
+### ===== POST /api/photos — 提交文章網址 =====
+# 本文只能有 blog_url 一個欄位，標頭一定要帶 Idempotency-Key。
+# 成功回 202 {"job_id": ..., "status": "processing"}，job_id 就是上面的 Idempotency-Key。
+
+### 提交文章網址（一般任務）
 POST {{baseUrl}}/api/photos
 Content-Type: application/json
+Idempotency-Key: {{jobId}}
 
 {
-  "action": "download",
   "blog_url": "https://blog.naver.com/username/12345"
 }
 
-### 查詢任務狀態
+### 示範 400：本文帶了舊的 action 欄位（只有 1.8.2 以前的舊頁面會這樣送）
+# 照片函式不讀本文，由任務服務回 400：「這次送出的內容無法處理，請重新整理頁面後再試一次。」
+# 帶了 action 就是本文有 blog_url 以外的欄位；沒有 Idempotency-Key 也一樣是這個 400。
 POST {{baseUrl}}/api/photos
 Content-Type: application/json
 
 {
   "action": "status",
-  "job_id": "替換為實際的 job_id"
+  "job_id": "{{jobId}}"
 }
 
-### ===== /api/photos — 圖片打包 =====
+### ===== GET /api/jobs/{job_id} — 查詢任務進度 =====
+# 不帶請求內容。處理中回 200 與 status 是 processing；完成回 200 並帶 result；
+# 失敗回 500；任務不存在回 404。回應帶 Cache-Control: no-store。
 
-### 打包全部圖片
-POST {{baseUrl}}/api/photos
+### 查詢任務進度（job_id 就是提交時的 Idempotency-Key）
+GET {{baseUrl}}/api/jobs/{{jobId}}
+
+### ===== POST /api/packages 與 GET /api/packages/{package_id} — 圖片打包 =====
+# 任務要先完成才能打包，否則回 409。
+# 網址裡的 <package_id> 要換成 POST /api/packages 回應裡的 package_id（連同角括號一起換掉）。
+# POST /api/packages 不帶 Cache-Control；GET /api/packages/{package_id} 的回應帶 Cache-Control: no-store。
+
+### 打包全部圖片（省略 indices 時打包全部）
+POST {{baseUrl}}/api/packages
 Content-Type: application/json
 
 {
-  "action": "package",
-  "job_id": "替換為實際的 job_id"
+  "job_id": "{{jobId}}"
 }
 
 ### 打包指定圖片（依索引）
-POST {{baseUrl}}/api/photos
-Content-Type: application/json
-
-{
-  "action": "package",
-  "job_id": "替換為實際的 job_id",
-  "indices": [0, 1, 2]
-}
-
-### 查詢打包狀態
-POST {{baseUrl}}/api/photos
-Content-Type: application/json
-
-{
-  "action": "package_status",
-  "package_id": "替換為實際的 package_id"
-}
-
-### ===== 資源路由（平台 1.3.0 起可用）=====
-# 下面三條路由是上面 POST /api/photos 三個 action 的對應新路由，狀態碼與回應內容相同。
-# 後端 2.3.0 與平台 1.3.0 已於 2026-12-16 上線，正式與測試環境都可以呼叫。
-# 兩條 GET 路由的回應帶 Cache-Control: no-store；POST /api/packages 不帶。
-# 網址裡的 <job_id>、<package_id> 要換成實際的識別碼（連同角括號一起換掉）。
-
-### 查詢任務狀態（對應 POST /api/photos 的 status，由任務服務函式回應）
-GET {{baseUrl}}/api/jobs/<job_id>
-
-### 打包全部圖片（對應 package，由打包服務函式回應）
 POST {{baseUrl}}/api/packages
 Content-Type: application/json
 
 {
-  "job_id": "替換為實際的 job_id"
-}
-
-### 打包指定圖片（依索引，對應 package；indices 可省略，省略時打包全部）
-POST {{baseUrl}}/api/packages
-Content-Type: application/json
-
-{
-  "job_id": "替換為實際的 job_id",
+  "job_id": "{{jobId}}",
   "indices": [0, 1, 2]
 }
 
-### 查詢打包狀態（對應 package_status，由打包服務函式回應）
+### 查詢打包進度
 GET {{baseUrl}}/api/packages/<package_id>
+
+### ===== POST /api/photos/agent — AI 解析（Go 後端）=====
+# 這條路由由 Go 函式回應（說明見 apps/backend-go/README.md），不是這個 Python 後端；
+# 它用的 API 基底網址與上面相同，請求格式和 POST /api/photos 一樣：本文只有 blog_url，標頭帶 Idempotency-Key。
+# AI 解析會呼叫付費的模型，所以這個檔案不放可以直接送出的範例，需要時再自己加一個請求。
+# 解析完成後，一樣用 GET /api/jobs/{job_id} 查進度、用 POST /api/packages 打包。

@@ -2,7 +2,7 @@
 
 其他流程測試都信任這些替身，所以替身本身的行為要先被驗證：
 - Lambda 替身的同步呼叫：事件與回傳值都經過 JSON 來回、處理函式的例外變成 FunctionError、
-  可以安排下一次呼叫被節流或回傳不是 JSON 物件的內容（可以只指定某個函式）、同步呼叫不進 invocations、
+  可以安排下一次呼叫被節流、讀取逾時或回傳不是 JSON 物件的內容（可以只指定某個函式）、同步呼叫不進 invocations、
   沒登記的函式名稱會讓測試失敗
 - Lambda 替身的非同步呼叫失敗安排：可以安排下一次 Event 呼叫拋出指定的例外、帶錯誤代碼與狀態碼的 AWS 錯誤或讀取逾時
   （可以只指定某個函式），失敗的呼叫照樣記進 invocations，與同步呼叫的安排各自獨立
@@ -30,6 +30,7 @@ from flow_fakes import (
     SYNC_PENDING,
     SYNC_RETURNED,
     SYNC_THROTTLED,
+    SYNC_TIMED_OUT,
     FakeLambda,
     FakeTooManyRequestsException,
     api_request,
@@ -399,6 +400,68 @@ class FakeLambdaSyncCallTest(unittest.TestCase):
         outcomes = [record.outcome for record in fake.sync_invocations]
         self.assertEqual(outcomes, [SYNC_THROTTLED, SYNC_RETURNED] * 2)
 
+    def test_time_out_only_the_next_call(self):
+        """安排逾時後，下一次呼叫拋出 botocore 的 ReadTimeoutError，處理函式不執行，紀錄的狀態是 timed_out；再下一次恢復正常"""
+        fake = FakeLambda()
+        calls = []
+        fake.register(FUNCTION_NAME, lambda event: calls.append(event) or {"ok": True})
+        fake.time_out_next_call()
+
+        with self.assertRaises(ReadTimeoutError):
+            sync_invoke(fake, {"n": 1})
+
+        self.assertEqual(calls, [])
+        self.assertEqual(fake.sync_invocations[0].outcome, SYNC_TIMED_OUT)
+        response = sync_invoke(fake, {"n": 2})
+        self.assertEqual(json.loads(response["Payload"].read()), {"ok": True})
+        self.assertEqual(calls, [{"n": 2}])
+        self.assertEqual([record.outcome for record in fake.sync_invocations], [SYNC_TIMED_OUT, SYNC_RETURNED])
+        self.assertEqual(fake.invocations, [], "同步呼叫不進非同步呼叫的紀錄")
+
+    def test_time_out_only_the_named_function(self):
+        """帶 function_name 時，只有呼叫那個函式的同步呼叫逾時：其他函式照常執行，也不會用掉這個安排"""
+        fake = FakeLambda()
+        fake.register(FUNCTION_A_NAME, lambda event: {"from": "a"})
+        fake.register(FUNCTION_B_NAME, lambda event: {"from": "b"})
+        fake.time_out_next_call(function_name=FUNCTION_B_NAME)
+
+        response_a = sync_invoke(fake, {}, function_name=FUNCTION_A_NAME)
+        with self.assertRaises(ReadTimeoutError):
+            sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+        response_b = sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+
+        self.assertEqual(json.loads(response_a["Payload"].read()), {"from": "a"})
+        self.assertEqual(json.loads(response_b["Payload"].read()), {"from": "b"})
+        outcomes = [record.outcome for record in fake.sync_invocations]
+        self.assertEqual(outcomes, [SYNC_RETURNED, SYNC_TIMED_OUT, SYNC_RETURNED])
+
+    def test_reject_a_second_arrangement_for_the_same_target_before_the_time_out_is_used(self):
+        """同一個目標（不限函式，或某個函式名稱）已經有還沒用掉的逾時安排，再安排任何結果都讓測試失敗；用掉之後可以再安排"""
+        for function_name in (None, FUNCTION_B_NAME):
+            with self.subTest(function_name=function_name):
+                fake = FakeLambda()
+                fake.register(FUNCTION_B_NAME, lambda event: {})
+                fake.time_out_next_call(function_name=function_name)
+
+                with self.assertRaises(AssertionError):
+                    fake.time_out_next_call(function_name=function_name)
+                with self.assertRaises(AssertionError):
+                    fake.throttle_next_call(function_name=function_name)
+
+                with self.assertRaises(ReadTimeoutError):
+                    sync_invoke(fake, {}, function_name=FUNCTION_B_NAME)
+                fake.time_out_next_call(function_name=function_name)
+
+    def test_keep_the_sync_time_out_apart_from_async_calls(self):
+        """同步的逾時安排只在同步呼叫用掉：Event 呼叫照常回 202，不會用掉它"""
+        fake = FakeLambda()
+        fake.register(FUNCTION_NAME, lambda event: {"ok": True})
+        fake.time_out_next_call()
+
+        self.assertEqual(async_invoke(fake, {}), {"StatusCode": 202})
+        with self.assertRaises(ReadTimeoutError):
+            sync_invoke(fake, {})
+
     def test_keep_sync_calls_apart_from_async_calls(self):
         """Event 只進 invocations 與事件紀錄的 invoke，不執行處理函式；同步呼叫只進 sync_invocations 與 invoke_sync"""
         fake = FakeLambda()
@@ -676,6 +739,26 @@ class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
         self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.lambda_client.invocations, [])
         self.assertEqual(len(backend.lambda_client.sync_invocations), 5)
+
+    def test_map_the_arranged_timeout_of_the_job_service_to_a_timeout_failure(self):
+        """同步呼叫等不到回應變成 timeout 的 ServiceCallFailure：不是確定拒絕，沒有錯誤代碼與狀態碼，底層例外類別是 ReadTimeoutError"""
+        backend = install_backend_fakes(self)
+        backend.lambda_client.time_out_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
+
+        with self.assertRaises(workers.ServiceCallFailure) as raised:
+            workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "get", "job_id": "gone"})
+
+        failure = raised.exception
+        # 逾時是基底的 ServiceCallFailure，不是節流或函式錯誤的子類別
+        self.assertIs(type(failure), workers.ServiceCallFailure)
+        self.assertEqual(failure.kind, CallFailureKind.TIMEOUT)
+        self.assertIs(failure.is_definite_rejection, False)
+        self.assertIsNone(failure.error_code)
+        self.assertIsNone(failure.error_http_status)
+        self.assertEqual(failure.error_type, "ReadTimeoutError")
+        self.assertEqual(backend.s3.calls, [])
+        [record] = backend.lambda_client.sync_invocations
+        self.assertEqual(record.outcome, SYNC_TIMED_OUT)
 
     def test_throttle_only_the_job_service_call_nested_in_the_packaging_call(self):
         """巢狀呼叫（呼叫端 → 打包服務 → 任務服務）時，指定任務服務的節流只落在最內層那一段，打包服務那一段照常執行"""

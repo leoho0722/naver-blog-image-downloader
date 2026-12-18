@@ -11,16 +11,6 @@ from storage import keys, s3
 ConditionalWriteConflict = s3.ConditionalWriteConflict
 
 
-def write_job(job_id: str, job: dict):
-    """把任務文件整份寫入 S3（已存在就覆蓋）
-
-    Args:
-        job_id (str): 任務 ID
-        job (dict): 要寫入的任務文件
-    """
-    s3.write_json(keys.job_result_key(job_id), job)
-
-
 def read_job(job_id: str) -> dict | None:
     """讀取任務文件（一般讀取）
 

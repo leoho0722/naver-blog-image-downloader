@@ -1,14 +1,17 @@
 """Python 一般圖片擷取流程測試：只經由 Lambda 入口驗證 spec backend-photo-extraction 與 photo-jobs。
 
 涵蓋四段流程：
-- 提交網址：先檢查網址，不合格回 HTTP 400；合格就把任務文件寫進 S3，再派送背景 worker，並回傳 HTTP 202
+- 提交：照片函式把 POST /api/photos 原樣轉給任務服務（請求帶 Idempotency-Key），由任務服務建立一般任務、派送擷取 worker，
+  再回 HTTP 202。提交規則的測試各在別處：轉送本身在 test_photo_submission_forward.py，任務服務的請求檢查與拒絕在
+  test_regular_job_submission.py，網址規則的案例在 test_blog_url.py 與共用案例檔。這裡只留提交之後的流程需要的部分：
+  各種合格的網址寫法一路到擷取收到的網址，以及一個長度邊界（2049 位元組）
 - 背景 worker：先向任務服務認領任務（認領不到就不擷取），擷取後以非同步的 complete 或 fail 把結果送給任務服務，
   最後請任務服務保存執行 log；認領不到、任務服務忙碌、結果不明、保存 log 失敗與送不出結果各有測試
 - 網址檢查：worker 只開啟認領回來的任務的網址（事件帶的網址一律忽略），不合格的任務標成失敗
-- 狀態查詢：回報已保存的任務，讀取 S3 時的其他錯誤不會被誤報成「任務不存在」
+- 狀態查詢：任務服務的 GET /api/jobs/{job_id} 回報已保存的任務，讀取 S3 時的其他錯誤不會被誤報成「任務不存在」
 
 S3、Lambda 與擷取都是記憶體替身，不會連到真正的 AWS，也不會啟動瀏覽器。任務服務在替身 Lambda 裡執行真正的入口：
-claim 與 save_extraction_log 是同步呼叫，送出時就會執行；complete 與 fail 是非同步呼叫，只記錄，
+照片函式轉送的提交、claim 與 save_extraction_log 是同步呼叫，送出時就會執行；complete 與 fail 是非同步呼叫，只記錄，
 要呼叫 Backend.run_dispatched_workers() 才會交給任務服務的入口，任務才會真的被寫入。
 """
 
@@ -24,7 +27,6 @@ from unittest import mock
 
 from botocore.exceptions import ClientError
 from flow_fakes import (
-    INVOKED_FUNCTION_ARN,
     LAMBDA_REQUEST_ID,
     api_request,
     event_json_lines,
@@ -33,7 +35,7 @@ from flow_fakes import (
     lambda_context,
     response_body,
 )
-from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Backend, install_backend_fakes
+from flow_wiring import EXTRACTION_FUNCTION_NAME, JOB_SERVICE_FUNCTION_NAME, Backend, Entry, install_backend_fakes
 
 import jobs.api as jobs_api
 from blog_url import normalize_blog_url
@@ -46,8 +48,17 @@ BLOG_URL = "https://blog.naver.com/user/1"
 SUBMIT_TIME = 1_700_000_000
 # 背景 worker 執行時固定的時間（UTC 秒），任務文件的 updated_at 應該等於它，並且和 created_at 不同
 WORKER_TIME = 1_700_000_100
-# 任務從建立到期限的秒數：一般任務的期限是建立時間再加 300 秒
+# 事先保存的舊一般任務（沒有 parser 欄位，改版前由照片函式建立）從建立到期限的秒數：建立時間再加 300 秒；
+# 任務服務新建立的任務，期限是建立時間再加 480 秒（見 SUBMISSION_LIFETIME_SECONDS）
 JOB_LIFETIME_SECONDS = 300
+# 任務服務新建立的一般任務從建立到期限的秒數：建立時間再加 480 秒
+SUBMISSION_LIFETIME_SECONDS = 480
+# 經照片函式提交時帶的 Idempotency-Key（小寫 UUID，版本 4、變體 8，與 spec 範例相同）：任務服務把它當成新任務的 job_id
+SUBMISSION_KEY = "00000000-0000-4000-8000-000000000041"
+# 任務進度路由的路由鍵：API Gateway 事件的 routeKey 就是這個值
+JOB_ROUTE_KEY = "GET /api/jobs/{job_id}"
+# 任務進度路由每個回應都要帶的快取標頭值：不快取，每次都要重新查詢
+NO_STORE = "no-store"
 # 擷取替身回報的兩個圖片網址
 IMAGE_URLS = [
     "https://postfiles.pstatic.net/blog/1.jpg?type=w3840",
@@ -83,14 +94,8 @@ LOG_NOT_SAVED_EVENT = "extraction_log_not_saved"
 RESOURCES_EVENT = "extraction_resources"
 # 每次呼叫任務服務時，jobs.client 在標準輸出印出的紀錄的事件名稱
 JOB_SERVICE_CALL_EVENT = "job_service_call"
-# 照片函式收到本文帶 action 欄位的請求時，在標準輸出印出的那一行紀錄的事件名稱
-LEGACY_ACTION_EVENT = "legacy_action_request"
 # 網址不合格時，提交入口與任務失敗結果共用的固定錯誤訊息（照規格逐字寫出，不從程式匯入，改了程式的訊息測試才會失敗）
 BLOG_URL_REJECTED_ERROR = "請貼上單篇 Naver 部落格文章的網址。"
-# 網址缺少（沒帶、null、空字串）時，提交入口回的錯誤訊息
-BLOG_URL_MISSING_ERROR = "缺少 blog_url 參數"
-# 請求本文不是合法的 JSON 物件（例如 not json）時，入口回的錯誤訊息（照規格逐字寫出，不從程式匯入）
-MALFORMED_BODY_ERROR = "請求內容格式錯誤，請檢查輸入後再試一次。"
 # 2049 位元組的網址（BLOG_URL 的 29 位元組，加上 ?q= 的 3 位元組與 2017 個 a），比 2048 位元組的上限多 1 位元組
 TOO_LONG_BLOG_URL = BLOG_URL + "?q=" + "a" * 2017
 # 剛好 2048 位元組的網址（BLOG_URL 的 29 位元組，加上 ?q= 的 3 位元組與 2016 個 a），是允許的最長長度；它的正規網址就是 BLOG_URL
@@ -162,42 +167,24 @@ class StoredStateCase:
 
 @dataclass(frozen=True)
 class RejectedBlogUrlCase:
-    """範例表「rejected blog URL values」或「blog URLs the worker refuses」的一列：blog_url，以及它不合格的原因"""
+    """範例表「blog URLs the worker refuses」的一列：任務保存的 blog_url，以及它不合格的原因"""
 
     # 子測試名稱，也就是不合格的原因
     name: str
-    # blog_url；提交時可以是任何 JSON 值（例如數字），所以不限定型別
+    # blog_url；保存在任務文件裡，可以是任何 JSON 值，所以不限定型別
     blog_url: object
 
 
 @dataclass(frozen=True)
 class AcceptedBlogUrlCase:
-    """範例表「accepted blog URL values」的一列：提交的 blog_url，以及任務文件與 worker 事件應該存的網址"""
+    """合格網址寫法的一列：經照片函式提交的 blog_url，以及任務文件與擷取（瀏覽器第一個開啟）應該收到的網址"""
 
     # 子測試名稱
     name: str
     # 提交的 blog_url
     blog_url: str
-    # 任務文件與 worker 事件的 blog_url 應該等於的值：提交網址的正規網址（一律是桌面版主機，只有部落格 ID 與文章編號）
+    # 任務文件的 blog_url 與擷取收到的網址應該等於的值：提交網址的正規網址（一律是桌面版主機，只有部落格 ID 與文章編號）
     stored_blog_url: str
-
-
-@dataclass(frozen=True)
-class LoggedActionCase:
-    """範例表「Logged actions」的一列：送出的請求本文，預期印出的 legacy_action_request 紀錄，以及回應"""
-
-    # 子測試名稱
-    name: str
-    # 送出的請求本文（JSON 物件）；為 None 時改用 raw_text 送出
-    body: dict | None
-    # 直接放進事件 body 的原始文字（不是 JSON 物件，例如 not json）；只有 body 是 None 時才用
-    raw_text: str | None
-    # 預期印出的 legacy_action_request 紀錄裡 action 欄位的值，依印出順序排列；沒有紀錄時是空的
-    logged_actions: list[str]
-    # 預期的 HTTP 狀態碼
-    http_status: int
-    # 預期的回應 body；受理（202）時 job_id 是新產生的，比對前會先去掉它
-    expected_body: dict
 
 
 @dataclass(frozen=True)
@@ -365,6 +352,21 @@ def event_without_worker_type(job_id: str) -> dict:
     return {"_async_worker": True, "job_id": job_id}
 
 
+def job_status_event(job_id: str) -> dict:
+    """組出查詢任務進度的 API Gateway 事件：GET /api/jobs/{job_id}，沒有請求內容，識別碼放在 pathParameters
+
+    Args:
+        job_id: 要查詢的任務 ID；空字串用來模擬路徑參數缺少可用的識別碼
+    """
+    return api_request(
+        None,
+        path=f"/api/jobs/{job_id}",
+        method="GET",
+        route_key=JOB_ROUTE_KEY,
+        path_parameters={"job_id": job_id},
+    )
+
+
 def request_context(*, request_id: str = REQUEST_ID, remaining_time_ms: int = 120_000):
     """建立交給擷取 worker 的 Lambda context 替身：預設剩餘 120 秒，與照片函式的逾時相同
 
@@ -498,94 +500,14 @@ EXCEPTION_CASE = ExtractionCase(
     status="failed",
     result={"error": EXCEPTION_MESSAGE},
 )
-# 提交時網址不合格的範例表（rejected blog URL values）的全部十五列
-REJECTED_BLOG_URL_CASES = (
-    RejectedBlogUrlCase("主機不是 Naver 部落格", "https://example.com/"),
-    RejectedBlogUrlCase("scheme 不是 https", "http://blog.naver.com/user/1"),
-    RejectedBlogUrlCase("主機只是開頭像 Naver 部落格", "https://blog.naver.com.evil.example/user/1"),
-    RejectedBlogUrlCase("Naver 網址只在查詢參數裡", "https://evil.example/?u=https://blog.naver.com/user/1"),
-    RejectedBlogUrlCase("有帳號", "https://user@blog.naver.com/user/1"),
-    # Python 字串裡的兩條反斜線是一條實際的反斜線；Chromium 會把它當成路徑分隔，實際開啟 evil.example
-    RejectedBlogUrlCase("有帳號與反斜線", "https://evil.example\\@blog.naver.com/user/1"),
-    RejectedBlogUrlCase("有連接埠號碼", "https://blog.naver.com:443/user/1"),
-    RejectedBlogUrlCase("冒號後面沒有連接埠號碼", "https://blog.naver.com:/user/1"),
-    RejectedBlogUrlCase("主機結尾有點", "https://blog.naver.com./user/1"),
-    # 主機裡夾一個 tab：控制字元一律不合格；瀏覽器會默默刪掉它，看到的主機就和檢查的不一樣了
-    RejectedBlogUrlCase("主機裡有 tab", "https://bl\tog.naver.com/user/1"),
-    RejectedBlogUrlCase("沒有網路位置", "https:blog.naver.com/user/1"),
-    RejectedBlogUrlCase("部落格首頁，不是單篇文章", "https://blog.naver.com/user"),
-    RejectedBlogUrlCase("2049 位元組，超過 2048", TOO_LONG_BLOG_URL),
-    RejectedBlogUrlCase("只有空白", "   "),
-    RejectedBlogUrlCase("不是字串", 123),
-)
-# 提交時網址合格的範例表（accepted blog URL values）的全部五列：保存與派送的都是正規網址
+# 經照片函式提交時，合格的網址寫法的五列：任務保存的、擷取（瀏覽器第一個開啟）收到的都是正規網址。
+# 其他合格與不合格的寫法由共用案例檔 contracts/job/blog_urls.json（test_blog_url.py）與 test_regular_job_submission.py 涵蓋
 ACCEPTED_BLOG_URL_CASES = (
     AcceptedBlogUrlCase("手機版網址", "https://m.blog.naver.com/user/1", BLOG_URL),
     AcceptedBlogUrlCase("大寫的 scheme 與主機", "HTTPS://BLOG.NAVER.COM/user/1", BLOG_URL),
     AcceptedBlogUrlCase("前後有空白與換行", "  https://blog.naver.com/user/1\n", BLOG_URL),
     AcceptedBlogUrlCase("PostView 的查詢寫法", "https://blog.naver.com/PostView.naver?blogId=user&logNo=1", BLOG_URL),
     AcceptedBlogUrlCase("剛好 2048 位元組", LONGEST_ACCEPTED_BLOG_URL, BLOG_URL),
-)
-# 規格範例表以外、依需求內文也要當成不合格的非字串值：以前會被「有沒有值」的檢查當成缺少或放行，現在一律回不合格的訊息
-NON_STRING_BLOG_URL_VALUES = (0, False, True, 1.5, [], ["https://blog.naver.com/user/1"], {}, {"url": BLOG_URL})
-# 範例表「Logged actions」的全部七列：本文帶 action 時印出的紀錄與回應；沒有 action 或本文不合格時一行也不印
-LOGGED_ACTION_CASES = (
-    LoggedActionCase(
-        name="download",
-        body={"action": "download", "blog_url": BLOG_URL},
-        raw_text=None,
-        logged_actions=["download"],
-        http_status=202,
-        expected_body={"status": "processing"},
-    ),
-    LoggedActionCase(
-        name="status",
-        body={"action": "status", "job_id": "j1"},
-        raw_text=None,
-        logged_actions=["status"],
-        http_status=404,
-        expected_body={"error": "任務不存在"},
-    ),
-    LoggedActionCase(
-        name="package_status",
-        body={"action": "package_status", "package_id": "p1"},
-        raw_text=None,
-        logged_actions=["package_status"],
-        http_status=404,
-        expected_body={"error": "打包任務不存在"},
-    ),
-    LoggedActionCase(
-        name="zip",
-        body={"action": "zip"},
-        raw_text=None,
-        logged_actions=["unknown"],
-        http_status=400,
-        expected_body={"error": "未知的 action: zip"},
-    ),
-    LoggedActionCase(
-        name="number",
-        body={"action": 7},
-        raw_text=None,
-        logged_actions=["unknown"],
-        http_status=400,
-        expected_body={"error": "未知的 action: 7"},
-    ),
-    LoggedActionCase(
-        name="without_action",
-        body={"blog_url": BLOG_URL},
-        raw_text=None,
-        logged_actions=[],
-        http_status=202,
-        expected_body={"status": "processing"},
-    ),
-    LoggedActionCase(
-        name="not_json",
-        body=None,
-        raw_text="not json",
-        logged_actions=[],
-        http_status=400,
-        expected_body={"error": MALFORMED_BODY_ERROR},
-    ),
 )
 # 擷取結果範例表的全部四列
 EXTRACTION_CASES = (TWO_URLS_CASE, NO_URLS_WITH_ERRORS_CASE, NO_URLS_NO_ERRORS_CASE, EXCEPTION_CASE)
@@ -787,11 +709,34 @@ class ExtractionFlowTest(unittest.TestCase):
             backend.handle_event(event, context or request_context())
         return output.getvalue(), raised.exception
 
+    def forward_submission(self, backend: Backend, blog_url: object) -> dict:
+        """經照片函式送出帶 Idempotency-Key 的提交請求，回傳回應
+
+        照片函式把請求原樣轉給任務服務，任務服務建立任務並派送擷取 worker；提交時印的紀錄（submission_forward 等）不放進測試輸出。
+
+        Args:
+            backend: 接好替身的後端
+            blog_url: 本文的 blog_url；可以放任何 JSON 值，用來模擬不合格的網址
+        """
+        with contextlib.redirect_stdout(io.StringIO()):
+            return backend.request({"blog_url": blog_url}, headers={"Idempotency-Key": SUBMISSION_KEY})
+
     def submit_blog_url(self, backend: Backend) -> str:
-        """送出提交請求、確認回應是 HTTP 202，回傳新任務的 job_id"""
-        response = backend.request({"blog_url": BLOG_URL})
+        """經照片函式送出提交請求（帶 Idempotency-Key）、確認回應是 HTTP 202，回傳新任務的 job_id（就是 Idempotency-Key）"""
+        response = self.forward_submission(backend, BLOG_URL)
         self.assertEqual(response["statusCode"], 202)
-        return response_body(response)["job_id"]
+        job_id = response_body(response)["job_id"]
+        self.assertEqual(job_id, SUBMISSION_KEY)
+        return job_id
+
+    def query_job_status(self, backend: Backend, job_id: str) -> dict:
+        """把 GET /api/jobs/{job_id} 的請求交給任務服務的入口，回傳回應
+
+        Args:
+            backend: 接好替身的後端
+            job_id: 要查詢的任務 ID；空字串用來模擬缺少識別碼
+        """
+        return backend.handle_event_at(Entry.JOB_SERVICE, job_status_event(job_id))
 
     def seed_processing_job(self, backend: Backend, **overrides) -> dict:
         """在 S3 放一份處理中的一般任務（STORED_JOB_ID），並把時間調到 worker 執行的時間，回傳放進去的任務文件
@@ -805,207 +750,58 @@ class ExtractionFlowTest(unittest.TestCase):
         self.clock.set(WORKER_TIME)
         return stored_job
 
-    # spectra-scenario: backend-photo-extraction / Submit a blog URL
-    def test_submit_blog_url(self):
-        """提交部落格網址：先寫入處理中的任務文件，再非同步派送 photos worker，最後回 HTTP 202"""
-        submissions = (
-            ("without_action", {"blog_url": BLOG_URL}),
-            ("with_download_action", {"action": "download", "blog_url": BLOG_URL}),
-        )
-        for case_name, request_body in submissions:
-            with self.subTest(case_name=case_name):
-                backend = install_backend_fakes(self)
-                self.assertEqual(backend.s3.keys(), [])
-
-                response = backend.request(request_body)
-
-                self.assertEqual(response["statusCode"], 202)
-                body = response_body(response)
-                job_id = body["job_id"]
-                self.assertIsInstance(job_id, str)
-                self.assertNotEqual(job_id, "")
-                self.assertEqual(body, {"job_id": job_id, "status": "processing"})
-
-                document_key = results_key(job_id)
-                expected_document = {
-                    "job_id": job_id,
-                    "status": "processing",
-                    "blog_url": BLOG_URL,
-                    "result": None,
-                    "created_at": SUBMIT_TIME,
-                    # 一般任務的期限是提交時間再加 300 秒
-                    "expires_at": SUBMIT_TIME + 300,
-                }
-                self.assertEqual(backend.s3.keys(), [document_key])
-                self.assertEqual(backend.s3.read_json(document_key), expected_document)
-                stored_document = backend.s3.read_json(document_key)
-                self.assertEqual(stored_document["expires_at"], stored_document["created_at"] + 300)
-                self.assertEqual(backend.s3.written_keys(), [document_key])
-                document_writes = backend.s3.calls_to("put_object", document_key)
-                self.assertEqual(len(document_writes), 1)
-                self.assertEqual(document_writes[0].params["ContentType"], "application/json")
-
-                invocations = backend.lambda_client.invocations
-                self.assertEqual(len(invocations), 1)
-                invocation = invocations[0]
-                expected_payload = {
-                    "_async_worker": True,
-                    "_worker_type": "photos",
-                    "job_id": job_id,
-                    "blog_url": BLOG_URL,
-                }
-                self.assertEqual(invocation.function_name, INVOKED_FUNCTION_ARN)
-                self.assertEqual(invocation.invocation_type, "Event")
-                self.assertEqual(invocation.payload, expected_payload)
-
-                # 任務文件要先寫入，worker 才被派送
-                self.assertLess(document_writes[0].sequence, invocation.sequence)
-                self.assert_single_bucket(backend)
-
-    # spectra-scenario: backend-photo-extraction / Reject a submission without a blog URL
-    def test_reject_submission_without_blog_url(self):
-        """沒帶、null 或空字串的 blog_url 都回 HTTP 400「缺少 blog_url 參數」，不寫入 S3，也不派送 worker"""
-        requests = (
-            ("with_download_action", {"action": "download"}),
-            ("without_action", {}),
-            # 需求內文：blog_url 是 null 或空字串也算缺少，回同一句訊息
-            ("with_null_blog_url", {"action": "download", "blog_url": None}),
-            ("with_empty_blog_url", {"action": "download", "blog_url": ""}),
-        )
-        for case_name, request_body in requests:
-            with self.subTest(case_name=case_name):
-                backend = install_backend_fakes(self)
-                self.assertEqual(backend.s3.keys(), [])
-
-                response = backend.request(request_body)
-
-                self.assertEqual(response["statusCode"], 400)
-                self.assertEqual(response_body(response), {"error": BLOG_URL_MISSING_ERROR})
-                self.assertEqual(backend.s3.written_keys(), [])
-                self.assertEqual(backend.s3.keys(), [])
-                self.assertEqual(backend.lambda_client.invocations, [])
-
-    # spectra-scenario: backend-photo-extraction / Reject a submission whose blog URL is not a single Naver blog article
-    # spectra-scenario: backend-photo-extraction / Reject a submission whose blog URL is not a single Naver blog article / rejected blog URL values
-    def test_reject_submission_whose_blog_url_is_not_a_single_naver_blog_article(self):
-        """不是單篇 Naver 部落格文章的 blog_url 回 HTTP 400 與固定訊息，不寫入任何 S3 物件，也不派送 worker"""
-        for case in REJECTED_BLOG_URL_CASES:
-            with self.subTest(case_name=case.name):
-                backend = install_backend_fakes(self)
-                self.assertEqual(backend.s3.keys(), [])
-
-                response = backend.request({"action": "download", "blog_url": case.blog_url})
-
-                self.assertEqual(response["statusCode"], 400)
-                # 回應本文只有固定訊息，所以也不會帶回使用者送來的任何文字
-                self.assertEqual(response_body(response), {"error": BLOG_URL_REJECTED_ERROR})
-                self.assertEqual(backend.s3.written_keys(), [])
-                self.assertEqual(backend.s3.keys(), [])
-                self.assertEqual(backend.lambda_client.invocations, [])
-
-    # 規格範例表以外的補充：依需求內文，不是字串的值回「不合格」的固定訊息，不是「缺少」的訊息，所以不標 spectra-scenario
-    def test_reject_submission_whose_blog_url_is_not_a_string(self):
-        """0、false、空清單這類不是字串的 blog_url，回不合格的固定訊息（以前會被當成缺少），一樣不寫入、不派送"""
-        for blog_url in NON_STRING_BLOG_URL_VALUES:
-            with self.subTest(blog_url=blog_url):
-                backend = install_backend_fakes(self)
-                self.assertEqual(backend.s3.keys(), [])
-
-                response = backend.request({"action": "download", "blog_url": blog_url})
-
-                self.assertEqual(response["statusCode"], 400)
-                self.assertEqual(response_body(response), {"error": BLOG_URL_REJECTED_ERROR})
-                self.assertEqual(backend.s3.written_keys(), [])
-                self.assertEqual(backend.s3.keys(), [])
-                self.assertEqual(backend.lambda_client.invocations, [])
-
-    # spectra-scenario: backend-photo-extraction / Accept the spellings of a Naver blog article
-    # spectra-scenario: backend-photo-extraction / Accept the spellings of a Naver blog article / accepted blog URL values
-    def test_accept_the_spellings_of_a_naver_blog_article(self):
-        """合格的網址寫法回 HTTP 202；任務文件與 worker 事件存的都是正規網址，使用者送來的寫法不會被保存"""
+    # 規格範例表以外的補充：各種合格的網址寫法經照片函式轉送、由任務服務建立任務之後，一路到擷取收到的網址都是正規網址。
+    # 轉送本身是 test_photo_submission_forward.py 的 Submit a blog URL through the photo function，任務服務對網址寫法的
+    # 檢查是 test_regular_job_submission.py 與共用案例檔；這裡補的是後兩者沒有串起來的「提交到擷取」，含 2048 位元組的長度邊界
+    def test_forward_the_spellings_of_a_naver_blog_article(self):
+        """合格的網址寫法經照片函式提交回 HTTP 202；任務文件存的是正規網址，派送的事件只帶 job_id，擷取收到的也是正規網址"""
         for case in ACCEPTED_BLOG_URL_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)
                 self.assertEqual(backend.s3.keys(), [])
 
-                response = backend.request({"action": "download", "blog_url": case.blog_url})
+                response = self.forward_submission(backend, case.blog_url)
 
                 self.assertEqual(response["statusCode"], 202)
-                job_id = response_body(response)["job_id"]
-                document_key = results_key(job_id)
-                self.assertEqual(response_body(response), {"job_id": job_id, "status": "processing"})
+                self.assertEqual(response_body(response), {"job_id": SUBMISSION_KEY, "status": "processing"})
+                document_key = results_key(SUBMISSION_KEY)
                 self.assertEqual(backend.s3.written_keys(), [document_key])
                 self.assertEqual(backend.s3.read_json(document_key)["blog_url"], case.stored_blog_url)
 
-                invocations = backend.lambda_client.invocations
-                self.assertEqual(len(invocations), 1)
-                self.assertEqual(invocations[0].function_name, INVOKED_FUNCTION_ARN)
-                self.assertEqual(invocations[0].invocation_type, "Event")
+                # 派送給擷取 worker 的事件只帶 job_id，不帶網址：使用者送來的寫法不會進到 worker
+                [invocation] = backend.lambda_client.invocations
+                self.assertEqual(invocation.function_name, EXTRACTION_FUNCTION_NAME)
+                self.assertEqual(invocation.invocation_type, "Event")
                 self.assertEqual(
-                    invocations[0].payload,
-                    {
-                        "_async_worker": True,
-                        "_worker_type": "photos",
-                        "job_id": job_id,
-                        "blog_url": case.stored_blog_url,
-                    },
+                    invocation.payload,
+                    {"_async_worker": True, "_worker_type": "photos", "job_id": SUBMISSION_KEY},
                 )
                 self.assert_single_bucket(backend)
 
-                # 派送出去的 worker 事件帶的是正規網址，所以交給擷取（瀏覽器第一個開啟）的也是它，
-                # 使用者送來的手機版、大小寫不同等寫法都不會進到擷取
+                # worker 認領任務後，交給擷取（瀏覽器第一個開啟）的是任務保存的正規網址
                 backend.extraction.returns(case.stored_blog_url, image_urls=IMAGE_URLS)
-                backend.run_dispatched_workers()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    backend.run_dispatched_workers()
                 self.assertEqual(backend.extraction.calls, [case.stored_blog_url])
 
     def test_boundary_blog_urls_have_the_listed_byte_lengths(self):
-        """範例表的長度邊界資料自己要算對：差一個位元組，邊界就等於沒測到（2048 合格、2049 不合格）"""
+        """長度邊界的資料自己要算對：差一個位元組，邊界就等於沒測到（2048 合格、2049 不合格）"""
         self.assertEqual(len(LONGEST_ACCEPTED_BLOG_URL.encode("utf-8")), 2048)
         self.assertEqual(len(TOO_LONG_BLOG_URL.encode("utf-8")), 2049)
 
-    # spectra-scenario: backend-photo-extraction / Reject an unknown action
-    def test_reject_unknown_action(self):
-        """action 不在 download、status、package、package_status 之內時回 HTTP 400，已保存的任務不受影響"""
+    # 規格範例表以外的補充：2049 位元組（比上限多 1 位元組）的網址經照片函式提交，由任務服務回不合格的固定訊息，
+    # 不建立任務、不派送 worker；2048 位元組合格的另一邊在 test_forward_the_spellings_of_a_naver_blog_article
+    def test_reject_a_blog_url_one_byte_over_the_limit_through_the_photo_function(self):
+        """2049 位元組的 blog_url 經照片函式提交回 HTTP 400 與固定訊息，不寫入任何 S3 物件，也不派送 worker"""
         backend = install_backend_fakes(self)
-        stored_key = results_key(STORED_JOB_ID)
-        stored_document = build_job_document(STORED_JOB_ID)
-        backend.s3.seed_json(stored_key, stored_document)
 
-        response = backend.request({"action": "zip"})
+        response = self.forward_submission(backend, TOO_LONG_BLOG_URL)
 
         self.assertEqual(response["statusCode"], 400)
-        self.assertEqual(response_body(response), {"error": "未知的 action: zip"})
-        self.assertEqual(backend.s3.written_keys(), [])
+        # 回應本文只有固定訊息，所以也不會帶回使用者送來的任何文字
+        self.assertEqual(response_body(response), {"error": BLOG_URL_REJECTED_ERROR})
+        self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.lambda_client.invocations, [])
-        self.assertEqual(backend.s3.read_json(stored_key), stored_document)
-
-    # spectra-scenario: backend-photo-extraction / Log a request that carries an action
-    # spectra-scenario: backend-photo-extraction / Log a request that carries an action / Logged actions
-    def test_log_a_request_that_carries_an_action(self):
-        """本文帶 action 欄位時，在套用 action 的規則之前印一行 legacy_action_request（已知值記原值，其他記 unknown）；
-        沒有 action 欄位或本文不合格時不印，回應照規則給的"""
-        for case in LOGGED_ACTION_CASES:
-            with self.subTest(case_name=case.name):
-                backend = install_backend_fakes(self)
-                if case.body is not None:
-                    event = api_request(case.body)
-                else:
-                    # 原始文字不是 JSON 物件：直接換掉事件的 body，模擬送來的就是那段文字
-                    event = {**api_request(None), "body": case.raw_text}
-
-                output = io.StringIO()
-                with contextlib.redirect_stdout(output):
-                    response = backend.handle_event(event)
-
-                # 紀錄的行數與 action 值都要對；沒有 action 的請求與本文不合格的請求，一行都不能印
-                expected = [{"event": LEGACY_ACTION_EVENT, "action": action} for action in case.logged_actions]
-                self.assertEqual(logged_events(output.getvalue(), LEGACY_ACTION_EVENT), expected)
-                self.assertEqual(response["statusCode"], case.http_status)
-                body = response_body(response)
-                if case.http_status == 202:
-                    # 受理時 job_id 是新產生的，只確認它是字串，其餘欄位照規則比對
-                    self.assertIsInstance(body.pop("job_id"), str)
-                self.assertEqual(body, case.expected_body)
 
     # spectra-scenario: backend-photo-extraction / Publish the extraction outcome
     # spectra-scenario: backend-photo-extraction / Publish the extraction outcome / extraction outcomes
@@ -1020,14 +816,16 @@ class ExtractionFlowTest(unittest.TestCase):
                 document_key = results_key(job_id)
                 submitted_document = backend.s3.read_json(document_key)
                 self.assertEqual(submitted_document["status"], "processing")
+                # 任務服務建立的一般任務，期限是提交時間再加 480 秒
+                self.assertEqual(submitted_document["expires_at"], SUBMIT_TIME + SUBMISSION_LIFETIME_SECONDS)
 
                 self.clock.set(WORKER_TIME)
                 executed = backend.run_dispatched_workers()
 
-                # 兩個非同步呼叫：照片函式的 worker 事件，以及 worker 送給任務服務的 complete 或 fail
+                # 兩個非同步呼叫：任務服務派送的擷取 worker（以照片函式的名稱呼叫），以及 worker 送給任務服務的 complete 或 fail
                 self.assertEqual(
                     [invocation.function_name for invocation in executed],
-                    [INVOKED_FUNCTION_ARN, JOB_SERVICE_FUNCTION_NAME],
+                    [EXTRACTION_FUNCTION_NAME, JOB_SERVICE_FUNCTION_NAME],
                 )
                 self.assertEqual(backend.extraction.calls, [BLOG_URL])
                 claims = job_service_sync_calls(backend, "claim")
@@ -1040,7 +838,7 @@ class ExtractionFlowTest(unittest.TestCase):
                     requests[0].payload,
                     {"op": case.operation, "job_id": job_id, "claim_token": claim_token, "result": case.result},
                 )
-                # 提交時會寫入 expires_at（建立時間加 300 秒），認領與寫回結果都要保留它與其他欄位，updated_at 更新
+                # 提交時會寫入 parser 與 expires_at（建立時間加 480 秒）等欄位，認領與寫回結果都要保留它們，updated_at 更新
                 expected_document = {
                     **claimed_document(submitted_document, claim_token),
                     "status": case.status,
@@ -1512,7 +1310,8 @@ class ExtractionFlowTest(unittest.TestCase):
     # spectra-scenario: backend-photo-extraction / Query a stored regular job
     # spectra-scenario: backend-photo-extraction / Query a stored regular job / stored states
     def test_query_stored_regular_job(self):
-        """查詢已保存的一般任務：回應的狀態碼與 body 依任務狀態而定，而且完全不寫入 S3"""
+        """查詢已保存的一般任務：任務服務的 GET /api/jobs/{job_id} 回應的狀態碼與 body 依任務狀態而定，
+        每個回應都帶 Cache-Control: no-store，而且完全不寫入 S3"""
         for case in STORED_STATE_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)
@@ -1520,54 +1319,60 @@ class ExtractionFlowTest(unittest.TestCase):
                 stored_document = build_job_document(STORED_JOB_ID, case.status, case.result)
                 backend.s3.seed_json(stored_key, stored_document)
 
-                response = backend.request({"action": "status", "job_id": STORED_JOB_ID})
+                response = self.query_job_status(backend, STORED_JOB_ID)
 
                 self.assertEqual(response["statusCode"], case.http_status)
                 self.assertEqual(response_body(response), case.body)
+                self.assertEqual(response["headers"]["Cache-Control"], NO_STORE)
                 self.assertEqual(backend.s3.written_keys(), [])
                 self.assertEqual(backend.lambda_client.invocations, [])
+                self.assertEqual(backend.lambda_client.sync_invocations, [])
                 self.assertEqual(backend.s3.read_json(stored_key), stored_document)
                 self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-photo-extraction / Reject a status query without a job ID
     def test_reject_status_query_without_job_id(self):
-        """狀態查詢沒帶 job_id 時回 HTTP 400，已保存的任務不受影響"""
+        """任務服務的 GET /api/jobs/{job_id} 的 pathParameters 是 {"job_id": ""} 時回 HTTP 400，完全不讀寫 S3，已保存的任務不受影響"""
         backend = install_backend_fakes(self)
         stored_key = results_key(STORED_JOB_ID)
         stored_document = build_job_document(STORED_JOB_ID)
         backend.s3.seed_json(stored_key, stored_document)
 
-        response = backend.request({"action": "status"})
+        response = self.query_job_status(backend, "")
 
         self.assertEqual(response["statusCode"], 400)
         self.assertEqual(response_body(response), {"error": "缺少 job_id 參數"})
-        self.assertEqual(backend.s3.written_keys(), [])
+        self.assertEqual(response["headers"]["Cache-Control"], NO_STORE)
+        # 缺少識別碼時不讀、也不寫任何 S3 物件（seed_json 與 read_json 是測試自己的準備與檢查，不算在呼叫裡）
+        self.assertEqual(backend.s3.calls, [])
+        self.assertEqual(backend.lambda_client.invocations, [])
         self.assertEqual(backend.s3.read_json(stored_key), stored_document)
 
     # spectra-scenario: backend-photo-extraction / Report an unknown job
     def test_report_unknown_job(self):
-        """S3 回報任務文件不存在（NoSuchKey）時，狀態查詢回 HTTP 404"""
+        """S3 回報任務文件不存在（NoSuchKey）時，GET /api/jobs/missing-job 回 HTTP 404"""
         backend = install_backend_fakes(self)
         self.assertEqual(backend.s3.keys(), [])
 
-        response = backend.request({"action": "status", "job_id": MISSING_JOB_ID})
+        response = self.query_job_status(backend, MISSING_JOB_ID)
 
         self.assertEqual(response["statusCode"], 404)
         self.assertEqual(response_body(response), {"error": "任務不存在"})
+        self.assertEqual(response["headers"]["Cache-Control"], NO_STORE)
         self.assertEqual(len(backend.s3.calls_to("get_object", results_key(MISSING_JOB_ID))), 1)
         self.assertEqual(backend.s3.written_keys(), [])
         self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-photo-extraction / Propagate an S3 error other than a missing job
     def test_propagate_s3_error_other_than_missing_job(self):
-        """讀取任務文件得到 AccessDenied 時，錯誤要往外拋，不能被當成任務不存在，也不寫入 S3"""
+        """讀取任務文件得到 AccessDenied 時，任務服務的入口以這個錯誤結束（函式錯誤），不能被當成任務不存在，也不寫入 S3"""
         backend = install_backend_fakes(self)
         locked_key = results_key(LOCKED_JOB_ID)
         backend.s3.seed_json(locked_key, build_job_document(LOCKED_JOB_ID))
         backend.s3.fail("get_object", locked_key, "AccessDenied", 403)
 
         with self.assertRaises(ClientError) as raised:
-            backend.request({"action": "status", "job_id": LOCKED_JOB_ID})
+            self.query_job_status(backend, LOCKED_JOB_ID)
 
         self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
         self.assertEqual(backend.s3.written_keys(), [])

@@ -1,14 +1,13 @@
 """打包內部 API 結果的回應對照：把打包服務回傳的結果物件轉成 HTTP 回應
 
-照片函式的 package／package_status action，與打包服務的 POST /api/packages、
-GET /api/packages/{package_id} 共用這一份對照，新舊路由才不會回不一樣的狀態碼與內容。
+打包服務的 POST /api/packages、GET /api/packages/{package_id} 用這一份對照決定狀態碼與回應內容。
 HTTP 狀態碼與回應內容只在這個檔案決定：
 打包服務回報的錯誤代號對應到哪個狀態碼，集中在 PACKAGE_ERROR_STATUS_CODES 這一張表。
 
 這個模組只匯入 response_builder、data_models 與 workers，不能匯入 packager 與 jobs 底下的任何模組
-（包括 packager.api、packager.service、packager.client，以及 jobs.service 等）：
-照片函式的匯入鏈不能有 packager.service，打包服務載入這個模組時，也不能連帶載入照片函式才用的東西。
-被節流時的 503 與識別碼檢查不在這裡，由各個路由自己處理；這裡只看打包服務已經回傳的結果。
+（包括 packager.api、packager.service，以及 jobs.service 等）：
+打包服務載入這個模組時，不能連帶載入打包規則與任務規則；照片函式也不載入它。
+識別碼檢查不在這裡，由各個路由自己處理；這裡只看打包服務已經回傳的結果。
 """
 
 from data_models import PackagerErrorCode, PackageStatus
@@ -29,9 +28,8 @@ PACKAGE_ERROR_STATUS_CODES = {
     PackagerErrorCode.NOT_READY: 409,
     # AI 任務資料格式錯誤，無法判斷能不能打包
     PackagerErrorCode.MALFORMED: 500,
-    # 打包服務去呼叫任務服務時，任務服務沒有並行名額；訊息與狀態碼和打包服務本身被節流時相同
-    # （都是 503 與「打包服務忙碌中，請稍後再試。」那一句，照片函式的 _PACKAGE_SERVICE_BUSY_MESSAGE），
-    # 使用者看到的是同一種忙碌回應
+    # 打包服務去呼叫任務服務時，任務服務沒有並行名額；回 503 與「打包服務忙碌中，請稍後再試。」那一句
+    # （訊息由 packager.service.PACKAGE_BUSY_MESSAGE 決定，打包 worker 遇到同樣情況寫進打包文件的也是這一句）
     PackagerErrorCode.UNAVAILABLE: 503,
 }
 
@@ -153,7 +151,7 @@ def package_status_response(result: dict, *, extra_headers: dict[str, str] | Non
     Args:
         result (dict): 打包服務 get_package 回傳的結果物件
         extra_headers (dict[str, str] | None): 每一個回應（含規則失敗與打包失敗的回應）都要額外加上的標頭，
-            原樣交給 build_response；沒給時回應只有一般的標頭，照片函式的 package_status action 就不傳。
+            原樣交給 build_response；沒給時回應只有一般的標頭。
             打包服務的 GET /api/packages/{package_id} 用它加上 Cache-Control: no-store
 
     Returns:

@@ -1,10 +1,11 @@
 """一般任務期限的流程測試：只經由 Lambda 入口驗證「一般任務到了期限就收斂成失敗」。
 
 涵蓋三段流程：
-- 狀態查詢（app.lambda_handler）：讀到逾期的處理中任務時，以條件寫入把它改成失敗並帶逾時結果；
-  寫入被其他寫入者搶先時重讀再判斷，連續 3 次都被搶先、而且仍然逾期，就回 HTTP 503 請用戶端稍後重試
-- 打包（app.lambda_handler 轉呼叫 packager_app.lambda_handler，以及直接送給打包服務的 package worker 事件）：
-  判斷能不能打包之前，先把逾期的任務收斂成失敗，不建立打包、不派送 worker、不下載圖片
+- 狀態查詢（GET /api/jobs/{job_id} 送給 job_service_app.lambda_handler）：讀到逾期的處理中任務時，
+  以條件寫入把它改成失敗並帶逾時結果；寫入被其他寫入者搶先時重讀再判斷，連續 3 次都被搶先、而且仍然逾期，
+  就回 HTTP 503 請用戶端稍後重試
+- 打包（POST /api/packages 送給 packager_app.lambda_handler，以及直接送給打包服務的 package worker 事件）：
+  判斷能不能打包之前，先由任務服務把逾期的任務收斂成失敗，不建立打包、不派送 worker、不下載圖片
 - 認領之後中斷的任務（job_service_app.lambda_handler）：worker 經任務服務認領之後沒有寫回結果就停止
   （例如記憶體用完），任務到了期限，由 GET /api/jobs/{job_id} 收斂成逾時失敗
 
@@ -15,7 +16,7 @@ import unittest
 from dataclasses import dataclass
 
 from flow_fakes import S3Call, api_request, freeze_time, response_body
-from flow_wiring import Backend, Entry, install_backend_fakes
+from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Backend, Entry, install_backend_fakes
 
 # 測試用的部落格文章網址
 BLOG_URL = "https://blog.naver.com/user/1"
@@ -45,7 +46,7 @@ PACKAGE_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重新提交
 PACKAGE_PROCESSING_MESSAGE = "照片擷取尚未完成，請稍後再試。"
 # 逾期收斂的條件寫入最多嘗試的次數
 CONFLICT_WRITE_ATTEMPTS = 3
-# 「認領之後中斷」的測試：照片函式舊的提交建立任務的時間（UTC 秒），期限是它加 300 秒
+# 「認領之後中斷」的測試：事先保存的舊一般任務（沒有 parser 欄位，期限 300 秒）的建立時間（UTC 秒），期限是它加 300 秒
 STOPPED_RUN_CREATED_AT = 1_900_000_000
 # 「認領之後中斷」的測試：任務文件的 expires_at（UTC 秒）
 STOPPED_RUN_EXPIRES_AT = 1_900_000_300
@@ -59,6 +60,10 @@ STOPPED_RUN_CLAIM_TOKEN = "0f6b2c7e-3d4a-4b8e-9c1d-2a3b4c5d6e7f"
 STOPPED_RUN_REQUEST_ID = "stopped-run-request"
 # 任務進度路由的路由鍵：API Gateway 事件的 routeKey 就是這個值
 JOB_STATUS_ROUTE_KEY = "GET /api/jobs/{job_id}"
+# 建立打包路由的路由鍵：API Gateway 事件的 routeKey 就是這個值
+PACKAGE_CREATE_ROUTE_KEY = "POST /api/packages"
+# 建立打包路由的請求路徑
+PACKAGE_CREATE_PATH = "/api/packages"
 # 「已完成」的任務保存的圖片網址
 IMAGE_URL = "https://postfiles.pstatic.net/blog/1.jpg?type=w3840"
 # 「已完成」的任務保存的擷取結果：1 個圖片網址
@@ -162,6 +167,35 @@ def build_package_worker_event() -> dict:
         "job_id": JOB_ID,
         "indices": None,
     }
+
+
+def job_status_event(job_id: str) -> dict:
+    """組出任務進度路由的 API Gateway 事件：GET /api/jobs/{job_id}，識別碼放在 pathParameters.job_id，沒有請求內容
+
+    Args:
+        job_id: 要查詢的任務 ID
+    """
+    return api_request(
+        None,
+        path=f"/api/jobs/{job_id}",
+        method="GET",
+        route_key=JOB_STATUS_ROUTE_KEY,
+        path_parameters={"job_id": job_id},
+    )
+
+
+def package_create_event(job_id: str) -> dict:
+    """組出建立打包路由的 API Gateway 事件：POST /api/packages，請求內容只有 job_id，沒帶 indices 代表打包全部照片
+
+    Args:
+        job_id: 要打包的任務 ID
+    """
+    return api_request(
+        {"job_id": job_id},
+        path=PACKAGE_CREATE_PATH,
+        method="POST",
+        route_key=PACKAGE_CREATE_ROUTE_KEY,
+    )
 
 
 @dataclass(frozen=True)
@@ -281,12 +315,12 @@ class RegularJobExpiryTestCase(unittest.TestCase):
 
 
 class StatusExpiryTest(RegularJobExpiryTestCase):
-    """經由 Lambda 入口驗證狀態查詢對逾期一般任務的收斂"""
+    """經由任務服務的入口驗證任務進度路由對逾期一般任務的收斂"""
 
     def query_status(self, backend: Backend, now: int) -> tuple[int, dict]:
-        """把時鐘調到 now 後，經由 Lambda 入口查詢任務狀態，回傳 HTTP 狀態碼與解析後的 body"""
+        """把時鐘調到 now 後，經由任務服務的入口查詢任務進度（GET /api/jobs/{job_id}），回傳 HTTP 狀態碼與解析後的 body"""
         self.clock.set(now)
-        response = backend.request({"action": "status", "job_id": JOB_ID})
+        response = backend.handle_event_at(Entry.JOB_SERVICE, job_status_event(JOB_ID))
         return response["statusCode"], response_body(response)
 
     # spectra-scenario: backend-photo-extraction / Settle an expired regular job on read
@@ -391,7 +425,7 @@ class StatusExpiryTest(RegularJobExpiryTestCase):
 
 
 class PackagingExpiryTest(RegularJobExpiryTestCase):
-    """經由 Lambda 入口驗證打包服務在判斷能不能打包之前，先收斂逾期的一般任務"""
+    """經由打包服務的入口驗證打包服務在判斷能不能打包之前，先由任務服務收斂逾期的一般任務"""
 
     def assert_nothing_packaged(self, backend: Backend):
         """檢查沒有留下任何打包的痕跡：packages/ 底下沒有物件、沒有派送 worker、沒有建立下載用戶端也沒有請求圖片網址"""
@@ -399,6 +433,11 @@ class PackagingExpiryTest(RegularJobExpiryTestCase):
         self.assertEqual(backend.lambda_client.invocations, [])
         self.assertEqual(backend.images.client_options, [])
         self.assertEqual(backend.images.requested_urls, [])
+
+    def assert_only_job_service_called(self, backend: Backend):
+        """檢查整個請求只同步呼叫了任務服務一次（確認任務能不能打包），沒有呼叫任何其他函式"""
+        called_functions = [call.function_name for call in backend.lambda_client.sync_invocations]
+        self.assertEqual(called_functions, [JOB_SERVICE_FUNCTION_NAME])
 
     # spectra-scenario: backend-image-packaging / Reject packaging for an expired regular job
     def test_reject_packaging_for_expired_regular_job(self):
@@ -408,7 +447,7 @@ class PackagingExpiryTest(RegularJobExpiryTestCase):
         etag = backend.s3.seed_json(job_key(JOB_ID), job)
         self.clock.set(PAST_DEADLINE)
 
-        response = backend.request({"action": "package", "job_id": JOB_ID})
+        response = backend.handle_event_at(Entry.PACKAGER, package_create_event(JOB_ID))
 
         self.assertEqual(response["statusCode"], 409)
         self.assertEqual(response_body(response), {"error": PACKAGE_FAILED_MESSAGE})
@@ -416,6 +455,7 @@ class PackagingExpiryTest(RegularJobExpiryTestCase):
         # 整個請求只寫了任務文件這一份物件，沒有打包文件、快取索引或 ZIP
         self.assertEqual(backend.s3.written_keys(), [job_key(JOB_ID)])
         self.assert_nothing_packaged(backend)
+        self.assert_only_job_service_called(backend)
 
     # spectra-scenario: backend-image-packaging / Fail a package whose regular job expired after the request
     def test_fail_package_whose_regular_job_expired_after_the_request(self):
@@ -451,13 +491,14 @@ class PackagingExpiryTest(RegularJobExpiryTestCase):
         backend.s3.seed_json(job_key(JOB_ID), job)
         self.clock.set(EXPIRES_AT - 10)
 
-        response = backend.request({"action": "package", "job_id": JOB_ID})
+        response = backend.handle_event_at(Entry.PACKAGER, package_create_event(JOB_ID))
 
         self.assertEqual(response["statusCode"], 409)
         self.assertEqual(response_body(response), {"error": PACKAGE_PROCESSING_MESSAGE})
         self.assert_job_untouched(backend, job)
         self.assertEqual(backend.s3.written_keys(), [])
         self.assert_nothing_packaged(backend)
+        self.assert_only_job_service_called(backend)
 
 
 class StoppedRunExpiryTest(RegularJobExpiryTestCase):
@@ -488,14 +529,7 @@ class StoppedRunExpiryTest(RegularJobExpiryTestCase):
         self.assertEqual(claimed_job["status"], "processing")
 
         self.clock.set(STOPPED_RUN_EXPIRES_AT)
-        status_event = api_request(
-            None,
-            path=f"/api/jobs/{JOB_ID}",
-            method="GET",
-            route_key=JOB_STATUS_ROUTE_KEY,
-            path_parameters={"job_id": JOB_ID},
-        )
-        response = backend.handle_event_at(Entry.JOB_SERVICE, status_event)
+        response = backend.handle_event_at(Entry.JOB_SERVICE, job_status_event(JOB_ID))
 
         expected_result = timeout_result(STOPPED_RUN_ELAPSED)
         self.assertEqual(response["statusCode"], 500)

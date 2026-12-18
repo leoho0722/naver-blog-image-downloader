@@ -1,6 +1,7 @@
 """共用 AI 任務的 Python ZIP 打包測試。
 
-請求與 worker 事件全部經由 Lambda 入口（app.lambda_handler）送出；
+打包請求（POST /api/packages）與 worker 事件直接交給打包服務的 Lambda 入口（packager_app.lambda_handler），
+不經照片函式；只有最後一個測試為了確認每個背景呼叫送到正確的函式，另外把一般任務的提交交給任務服務的入口。
 S3、Lambda 與圖片下載都是記憶體替身，不會連到真正的 AWS，也不會連到 Naver。
 """
 
@@ -10,8 +11,15 @@ import unittest
 import zipfile
 from unittest import mock
 
-from flow_fakes import INVOKED_FUNCTION_ARN, S3Call, freeze_time, response_body, s3_client_error
-from flow_wiring import PACKAGER_FUNCTION_ARN, PRODUCTION_IMAGE_HOSTS, Backend, install_backend_fakes
+from flow_fakes import S3Call, api_request, freeze_time, response_body, s3_client_error
+from flow_wiring import (
+    EXTRACTION_FUNCTION_NAME,
+    PACKAGER_FUNCTION_ARN,
+    PRODUCTION_IMAGE_HOSTS,
+    Backend,
+    Entry,
+    install_backend_fakes,
+)
 
 from data_models import JobStatus, PackageStatus
 
@@ -62,6 +70,14 @@ CONFLICTED_WRITE_COUNT = 3
 # 條件寫入被搶先三次後，後端為了決定拒絕訊息而重讀任務文件，這是任務文件的第幾次讀取（也是總共讀了幾次）：
 # 第 1 次是第一次讀取，第 2 到 4 次是每次被搶先後的重讀，第 5 次是三次都被搶先後的最後一次重讀，第 6 次才是這一次
 REJECTION_JOB_READ_NUMBER = 6
+# 建立打包的路由鍵：打包服務依事件的 routeKey 找到處理函式
+PACKAGE_CREATE_ROUTE_KEY = "POST /api/packages"
+# 建立打包的請求路徑：放進事件的 rawPath 與 requestContext.http.path，和 API Gateway 送來的事件一致
+PACKAGE_CREATE_PATH = "/api/packages"
+# 提交一般任務的路由鍵：任務服務依事件的 routeKey 找到處理函式
+SUBMISSION_ROUTE_KEY = "POST /api/photos"
+# 提交一般任務時帶的 Idempotency-Key：小寫的標準 UUID（版本 4、變體 8），任務服務把它當成新任務的 job_id
+SUBMISSION_KEY = "00000000-0000-4000-8000-000000000021"
 
 
 def job_key(job_id: str) -> str:
@@ -79,12 +95,24 @@ def package_zip_key(package_id: str) -> str:
     return f"packages/{package_id}/images.zip"
 
 
-def package_request_body(job_id: str, indices: object = None) -> dict:
-    """組出打包請求的 body；indices 是 None 時不帶這個欄位，代表打包全部照片"""
-    body = {"action": "package", "job_id": job_id}
+def package_create_event(body: dict) -> dict:
+    """組出 POST /api/packages 的 API Gateway 事件，請求內容就是 body"""
+    return api_request(body, path=PACKAGE_CREATE_PATH, method="POST", route_key=PACKAGE_CREATE_ROUTE_KEY)
+
+
+def request_package(backend: Backend, job_id: str, indices: object = None) -> dict:
+    """把 POST /api/packages 事件直接交給打包服務的入口，回傳入口的回傳值（HTTP 回應）
+
+    Args:
+        backend (Backend): 已接上替身的後端
+        job_id (str): 要打包的任務 ID
+        indices (object): 要打包的照片位置；None 時不帶這個欄位，代表打包全部照片；
+            其他值（包括格式不對的值）原樣放進請求內容
+    """
+    body = {"job_id": job_id}
     if indices is not None:
         body["indices"] = indices
-    return body
+    return backend.handle_event_at(Entry.PACKAGER, package_create_event(body))
 
 
 def completed_ai_job(image_urls: list[str]) -> dict:
@@ -265,7 +293,7 @@ class AIJobPackagingTests(unittest.TestCase):
         requested_urls = backend.images.requested_urls
 
         def submit_and_process(indices):
-            response = backend.request(package_request_body(AI_JOB_ID, indices))
+            response = request_package(backend, AI_JOB_ID, indices)
             body = response_body(response)
             self.assertEqual(response["statusCode"], 202)
             self.assertEqual(body["status"], PackageStatus.PROCESSING)
@@ -289,7 +317,7 @@ class AIJobPackagingTests(unittest.TestCase):
             self.assertEqual(archive.read("first.jpg"), image_contents[image_urls[0]])
             self.assertEqual(archive.read("third.jpg"), image_contents[image_urls[2]])
 
-        second_response = backend.request(package_request_body(AI_JOB_ID, [2, 0]))
+        second_response = request_package(backend, AI_JOB_ID, [2, 0])
         self.assertEqual(len(requested_urls), first_request_count + 2)
 
         selected_request_count = len(requested_urls)
@@ -325,6 +353,8 @@ class AIJobPackagingTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job
     # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job / Rejection message by job kind and status
+    # spectra-scenario: backend-image-packaging / Answer the package routes
+    # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_incomplete_expired_and_failed_ai_jobs_are_rejected_before_cache_or_dispatch(self):
         # 最後一欄是逾期收斂寫入任務文件的次數：只有已逾期的處理中任務會被寫成 failed
         cases = (
@@ -346,7 +376,7 @@ class AIJobPackagingTests(unittest.TestCase):
                 }
                 job_etag = backend.s3.seed_json(job_key(AI_JOB_ID), job)
 
-                response = backend.request(package_request_body(AI_JOB_ID, [0, 2]))
+                response = request_package(backend, AI_JOB_ID, [0, 2])
 
                 self.assertEqual(response["statusCode"], 409)
                 self.assertEqual(response_body(response), {"error": expected_message})
@@ -368,7 +398,7 @@ class AIJobPackagingTests(unittest.TestCase):
                 backend = install_backend_fakes(self)
                 job_etag = arrange_write_conflict(backend, reread_fields)
 
-                response = backend.request(package_request_body(AI_JOB_ID))
+                response = request_package(backend, AI_JOB_ID)
 
                 self.assertEqual(response["statusCode"], 409)
                 self.assertEqual(response_body(response), {"error": expected_message})
@@ -441,7 +471,7 @@ class AIJobPackagingTests(unittest.TestCase):
                 }
                 job_etag = backend.s3.seed_json(job_key(AI_JOB_ID), job)
 
-                response = backend.request(package_request_body(AI_JOB_ID, [0, 2]))
+                response = request_package(backend, AI_JOB_ID, [0, 2])
 
                 self.assertEqual(response["statusCode"], 500)
                 self.assertEqual(response_body(response), {"error": MALFORMED_MESSAGE})
@@ -480,7 +510,7 @@ class AIJobPackagingTests(unittest.TestCase):
                 backend = install_backend_fakes(self)
                 backend.s3.seed_json(job_key(AI_JOB_ID), job)
 
-                response = backend.request(package_request_body(AI_JOB_ID, invalid_indices))
+                response = request_package(backend, AI_JOB_ID, invalid_indices)
 
                 self.assertEqual(response["statusCode"], 400)
                 self.assertEqual(response_body(response), {"error": INVALID_INDICES_MESSAGE})
@@ -504,7 +534,7 @@ class AIJobPackagingTests(unittest.TestCase):
             backend.images.serve(url, content)
 
         # 超出範圍的索引仍是整數，提交階段要照常受理並把原始索引交給 worker
-        response = backend.request(package_request_body(AI_JOB_ID, OUT_OF_RANGE_INDICES))
+        response = request_package(backend, AI_JOB_ID, OUT_OF_RANGE_INDICES)
         self.assertEqual(response["statusCode"], 202)
         package_id = response_body(response)["package_id"]
 
@@ -554,8 +584,8 @@ class AIJobPackagingTests(unittest.TestCase):
     def test_missing_and_unknown_job_ids_keep_existing_responses(self):
         backend = install_backend_fakes(self)
 
-        missing = backend.request({"action": "package"})
-        unknown = backend.request(package_request_body("missing-job"))
+        missing = backend.handle_event_at(Entry.PACKAGER, package_create_event({}))
+        unknown = request_package(backend, "missing-job")
 
         self.assertEqual(missing["statusCode"], 400)
         self.assertEqual(response_body(missing)["error"], "缺少 job_id 參數")
@@ -565,9 +595,16 @@ class AIJobPackagingTests(unittest.TestCase):
         self.assertEqual([call.key for call in backend.s3.calls_to("get_object")], [job_key("missing-job")])
         self.assert_nothing_packaged(backend)
 
+    # spectra-scenario: backend-image-packaging / Dispatch the package worker from a new package request
     # spectra-scenario: backend-image-packaging / No cache match proceeds normally
-    def test_each_background_invocation_uses_its_own_invoked_function_alias_arn(self):
-        """擷取 worker 由原函式以原函式自己的 ARN 派送，打包 worker 由打包服務以打包服務自己的 ARN 派送"""
+    def test_each_background_invocation_is_sent_to_the_function_that_runs_it(self):
+        """擷取 worker 由任務服務以照片函式的名稱派送，打包 worker 由打包服務以打包服務自己的 ARN 派送
+
+        提交直接交給任務服務的入口（照片函式不參與），帶小寫 UUID 的 Idempotency-Key：任務服務以環境變數
+        EXTRACTION_FUNCTION_NAME 的名稱非同步呼叫照片函式，事件是 photos worker 並帶著新任務的 job_id。
+        打包請求直接交給打包服務的入口：打包服務以它自己 context 裡的 ARN 派送 package worker。
+        兩個背景呼叫各送到各自的函式，沒有互相送錯。
+        """
         legacy_job = {
             "job_id": "legacy-job",
             "status": JobStatus.COMPLETED,
@@ -576,16 +613,27 @@ class AIJobPackagingTests(unittest.TestCase):
         backend = install_backend_fakes(self)
         backend.s3.seed_json(job_key(legacy_job["job_id"]), legacy_job)
 
-        submit_response = backend.request({"blog_url": "https://blog.naver.com/user/1"})
-        package_response = backend.request(package_request_body(legacy_job["job_id"]))
+        submit_response = backend.handle_event_at(
+            Entry.JOB_SERVICE,
+            api_request(
+                {"blog_url": "https://blog.naver.com/user/1"},
+                route_key=SUBMISSION_ROUTE_KEY,
+                headers={"Idempotency-Key": SUBMISSION_KEY},
+            ),
+        )
+        package_response = request_package(backend, legacy_job["job_id"])
 
         self.assertEqual(submit_response["statusCode"], 202)
+        self.assertEqual(response_body(submit_response)["job_id"], SUBMISSION_KEY)
         self.assertEqual(package_response["statusCode"], 202)
         invocations = backend.lambda_client.invocations
         self.assertEqual(len(invocations), 2)
         extraction_invocation, package_invocation = invocations
-        self.assertEqual(extraction_invocation.function_name, INVOKED_FUNCTION_ARN)
+        self.assertEqual(extraction_invocation.function_name, EXTRACTION_FUNCTION_NAME)
+        self.assertEqual(extraction_invocation.payload["_worker_type"], "photos")
+        self.assertEqual(extraction_invocation.payload["job_id"], SUBMISSION_KEY)
         self.assertEqual(package_invocation.function_name, PACKAGER_FUNCTION_ARN)
+        self.assertEqual(package_invocation.payload["_worker_type"], "package")
 
 
 if __name__ == "__main__":

@@ -1,235 +1,129 @@
-"""/api/photos 路由：只負責請求解析、必填欄位驗證、action 分派與 HTTP 回應
+"""/api/photos 路由：照片函式把 POST /api/photos 的請求原樣轉給任務服務，由任務服務決定怎麼回答
 
-任務規則交給 jobs.service；打包規則在打包服務函式裡，這支函式只經 packager.client 以同步呼叫轉給它，
-不載入打包規則，也不讀寫 packages/ 底下的任何物件。HTTP 狀態碼與回應內容由這個檔案與兩個共用的回應對照模組決定：
-任務進度的回應在 routes.job_responses；打包服務回報的錯誤代號對應到哪個狀態碼，
-集中在 routes.package_responses 的 PACKAGE_ERROR_STATUS_CODES 這一張表。
+照片函式不讀請求的本文與標頭，也不讀寫任何 S3 物件：它把收到的整個 API Gateway 事件當成內容，
+以同步呼叫交給任務服務函式，再把任務服務回的 HTTP 回應原樣交還給呼叫端。檢查請求內容、檢查文章網址、
+Idempotency-Key、建立任務、派送擷取 worker 與所有回應碼的規則都只有一份，在任務服務（routes.jobs 與 jobs.submission）。
+所以帶 action 欄位的舊頁面請求，也是由任務服務回 400「請重新整理頁面」，這裡不認得 action。
+
+轉送的結果與印出的 submission_forward 紀錄：
+
+- 任務服務回了 JSON 物件，而且 statusCode 是整數（布林不算）：原樣回傳，outcome 是 ok，紀錄另帶 http_status
+- Lambda 因為沒有並行名額拒絕這次呼叫（任務服務沒有執行）：回 HTTP 503，outcome 是 throttled。
+  這時任務服務沒有建立任何東西，Web 以同一把 Idempotency-Key 重送是安全的
+- 其他呼叫失敗（函式執行失敗、回傳的內容不是 JSON 物件、逾時、連線錯誤、其他 AWS 錯誤）：
+  任務服務可能已經建立任務，照片函式無法判斷，所以讓這次呼叫以函式錯誤結束（API Gateway 回 500），
+  outcome 是失敗的分類（workers.ServiceCallFailure 的 kind）；重送同一把 key 會得到原本任務的結果，不會重複建立
+- 回傳的是 JSON 物件、卻沒有整數的 statusCode：不能當成 HTTP 回應交出去，一樣以函式錯誤結束，outcome 是 malformed_response
+- 環境變數 JOB_SERVICE_FUNCTION_NAME 沒設定或是空字串：不呼叫任何函式，以函式錯誤結束，outcome 是 not_configured
+
+這個模組只匯入 helper、data_models、response_builder、router 與 workers，不匯入 jobs、packager、request_body 與 routes.jobs：
+照片函式的入口不載入任務規則與打包程式，由 tests/test_architecture_boundaries.py 看守。
 """
 
+import os
+import time
+
 import helper
-from blog_url import BLOG_URL_REJECTED_MESSAGE, normalize_blog_url
-from data_models import JobStatus, PhotoAction
-from jobs import service as job_service
-from packager import client as package_client
+from data_models import CallFailureKind
 from response_builder import build_response
 from router import route
-from routes.job_responses import job_status_response
-from routes.package_responses import package_status_response, request_package_response
-from workers import ServiceThrottledError, invoke_async
+from workers import ServiceCallFailure, ServiceInvocationError, ServiceThrottledError, invoke_sync
 
-# 打包服務沒有並行名額、呼叫被 Lambda 拒絕時，回給使用者的錯誤訊息
-_PACKAGE_SERVICE_BUSY_MESSAGE = "打包服務忙碌中，請稍後再試。"
+# 環境變數名稱：任務服務函式的名稱，值由 CloudFormation 模板以任務服務函式的 Ref 提供
+_FUNCTION_NAME_ENV = "JOB_SERVICE_FUNCTION_NAME"
 
+# 等待任務服務回應的秒數：任務服務自己的執行上限是 10 秒，再留 5 秒給冷啟動，和 jobs.client 呼叫任務服務的讀取逾時相同；
+# 也短於 API Gateway 的 30 秒整合逾時，所以使用者已經收到逾時錯誤之後，照片函式不會還在白等
+_READ_TIMEOUT_SECONDS = 15
 
-# 請求本文帶 action 欄位時，印出的那一行紀錄的事件名稱。Web 1.9.0 起已不再帶 action，
-# 帶 action 的請求只會來自舊頁面，所以這筆紀錄可以用來判斷還有沒有舊頁面在使用；等 action 功能拿掉時，這筆紀錄會跟著移除
-_LEGACY_ACTION_REQUEST_EVENT = "legacy_action_request"
+# 被節流時回給使用者的說明，狀態碼 503：和任務服務自己忙碌時回的說明是同一句（routes.jobs 的 _SERVICE_BUSY_MESSAGE），
+# 所以使用者不論是照片函式還是任務服務忙碌，看到的都一樣；Web 對 503 會自動重試。
+# 這裡自己寫一份，不匯入 routes.jobs：照片函式的入口不載入任務服務的路由，測試確認兩句相同
+_SERVICE_BUSY_MESSAGE = "服務暫時忙碌，請稍後再試一次。"
 
-# action 不是四個已知值之一時，紀錄裡 action 欄位改記的文字，不把使用者送來的任意內容寫進 log
-_UNKNOWN_ACTION_FOR_LOG = "unknown"
+# 每次轉送印出的那一行紀錄的事件名稱；轉送到 API Gateway 直接接任務服務之後，這一段呼叫就不存在了，紀錄也跟著消失，
+# 所以不沿用 job_service_call 的名稱，避免以 op 分組的查詢多出一個不是任務服務操作的值
+_SUBMISSION_FORWARD_EVENT = "submission_forward"
 
+# submission_forward 紀錄的 outcome：任務服務回了帶整數 statusCode 的 JSON 物件，原樣交還給呼叫端
+_OUTCOME_OK = "ok"
 
-def _handle_submit(body, context):
-    """處理下載請求：檢查 blog_url → 建立 S3 任務 → 非同步呼叫 worker → 回傳 job_id
-
-    blog_url 有兩種不同的 400：
-    - 缺少（沒帶、是 null 或空字串）：回「缺少 blog_url 參數」
-    - 不合格（不是字串、只有空白，或不是單篇 Naver 部落格文章的網址等）：回固定訊息 BLOG_URL_REJECTED_MESSAGE，
-      訊息不帶回使用者送來的任何文字
-    兩種 400 都不建立任務、不寫任何 S3 物件、不派送 worker。
-
-    合格時，任務文件與 worker 事件存的都是 normalize_blog_url 回傳的正規網址
-    （https://blog.naver.com/<部落格 ID>/<文章編號>，一律是桌面版主機），使用者送來的其他寫法（手機版、
-    前後空白、查詢參數、片段等）都不會被保存。
-
-    Args:
-        body (dict): 請求內容，需包含 blog_url
-        context: Lambda context，用於取得 invoked_function_arn 進行非同步自呼叫
-
-    Returns:
-        API Gateway 回應 dict（HTTP 202 含 job_id，或 400 錯誤）
-    """
-    # 使用者送來的原始值，可能是任何 JSON 型別，還沒檢查過，不能直接存入或派送
-    submitted_blog_url = body.get("blog_url")
-    if submitted_blog_url is None or submitted_blog_url == "":
-        response = build_response(400, {"error": "缺少 blog_url 參數"})
-        helper.debug_print(f"Response: {response}")
-        return response
-
-    # 通過檢查的正規網址，也是之後唯一保存與派送的網址；不合格時是 None
-    blog_url = normalize_blog_url(submitted_blog_url)
-    if blog_url is None:
-        response = build_response(400, {"error": BLOG_URL_REJECTED_MESSAGE})
-        helper.debug_print(f"Response: {response}")
-        return response
-
-    job_id = job_service.create(blog_url)
-    helper.debug_print(f"已建立任務: {job_id}，準備非同步呼叫 worker")
-
-    # 非同步呼叫自身處理
-    invoke_async(context, "photos", {"job_id": job_id, "blog_url": blog_url})
-
-    response = build_response(202, {"job_id": job_id, "status": JobStatus.PROCESSING})
-    helper.debug_print(f"Response: {response}")
-    return response
+# submission_forward 紀錄的 outcome：環境變數沒設定或是空字串，沒有呼叫任務服務。
+# 它不是 Lambda 呼叫失敗的分類，所以不放進 data_models.CallFailureKind（那一份和 Go 共用名稱與值）
+_OUTCOME_NOT_CONFIGURED = "not_configured"
 
 
-def _handle_status(body):
-    """查詢任務狀態與結果
+def _log_forward(outcome: str, started_nanoseconds: int, http_status: int | None = None) -> None:
+    """印一行 submission_forward 紀錄，每次轉送剛好一行；不受 DEBUG_MODE 影響
+
+    欄位依序是 event、outcome、duration_ms（整數毫秒，從開始轉送到結果出來，捨去小數），outcome 是 ok 時再加 http_status。
+    紀錄只有這幾個欄位，不放事件、請求本文、標頭、文章網址、函式名稱、ARN、帳號 ID 或例外訊息。
 
     Args:
-        body (dict): 請求內容，需包含 job_id
-
-    Returns:
-        API Gateway 回應 dict（HTTP 200/404/500 含任務狀態；逾期收斂持續競爭回 503，
-        AI 任務資料格式錯誤回 500 且只帶 error）
+        outcome (str): 這次轉送的結果，規則見模組說明
+        started_nanoseconds (int): 開始轉送時 time.monotonic_ns() 的值，用來算 duration_ms
+        http_status (int | None): 任務服務回應的 HTTP 狀態碼；只有 outcome 是 ok 時才給，其他情況是 None，紀錄就不帶這個欄位
     """
-    job_id = body.get("job_id")
-    if not job_id:
-        response = build_response(400, {"error": "缺少 job_id 參數"})
-        helper.debug_print(f"Response: {response}")
-        return response
-
-    return job_status_response(job_id)
-
-
-def _action_for_log(raw_action) -> str:
-    """決定 legacy_action_request 紀錄裡 action 欄位要寫的值
-
-    值是 download、status、package、package_status 其中之一（而且必須是字串、完全相等）時，記原值；
-    其他任何值（包括 null、數字、清單，或不認得的文字）一律記成 unknown，不把使用者送來的任意文字寫進 log。
-    已知值用 PhotoAction 判斷，不另外列一份字串清單。
-
-    Args:
-        raw_action: 請求本文裡 action 欄位的值，可能是任何 JSON 值
-
-    Returns:
-        str: 已知的 action 原值，或 unknown
-    """
-    if not isinstance(raw_action, str):
-        return _UNKNOWN_ACTION_FOR_LOG
-    try:
-        return str(PhotoAction(raw_action))
-    except ValueError:
-        return _UNKNOWN_ACTION_FOR_LOG
+    entry: dict[str, object] = {
+        "event": _SUBMISSION_FORWARD_EVENT,
+        "outcome": outcome,
+        # 整數毫秒（捨去小數），用整數運算，不會有浮點數的誤差
+        "duration_ms": (time.monotonic_ns() - started_nanoseconds) // 1_000_000,
+    }
+    if http_status is not None:
+        entry["http_status"] = http_status
+    helper.log_event(entry)
 
 
 @route("/api/photos", method="POST")
-def handle_photos(body: dict, event: dict, context) -> dict:
-    """路由入口：依 action 分派至 submit 或 status handler
+def handle_photos(event: dict, context) -> dict:
+    """路由入口：把 POST /api/photos 的事件原樣同步轉給任務服務，回傳任務服務的回應
 
-    本文帶 action 欄位時（不論值是什麼），先印一行 legacy_action_request 紀錄，然後才套用 action 的規則。
+    不讀本文與標頭，也不讀寫 S3；整個事件原封不動當成呼叫的內容，只呼叫一次，不重試（關閉 SDK 自己的重試）。
+    每次轉送剛好印一行 submission_forward 紀錄（見模組說明）。
 
-    Args:
-        body (dict): 請求 body
-        event (dict): 原始 Lambda event
-        context: Lambda context
-
-    Returns:
-        API Gateway 回應 dict
-    """
-    # 在套用任何 action 的規則之前記下：本文有 action 欄位就印一行，值是 null、數字等也一樣；沒有 action 欄位就不印
-    if "action" in body:
-        helper.log_event({"event": _LEGACY_ACTION_REQUEST_EVENT, "action": _action_for_log(body["action"])})
-
-    raw_action = body.get("action", PhotoAction.DOWNLOAD)
-    try:
-        action = PhotoAction(raw_action)
-    except ValueError:
-        return build_response(400, {"error": f"未知的 action: {raw_action}"})
-
-    match action:
-        case PhotoAction.DOWNLOAD:
-            return _handle_submit(body, context)
-        case PhotoAction.STATUS:
-            return _handle_status(body)
-        case PhotoAction.PACKAGE:
-            return _handle_package(body)
-        case PhotoAction.PACKAGE_STATUS:
-            return _handle_package_status(body)
-
-
-def _is_non_empty_string(value) -> bool:
-    """判斷請求裡的識別碼是不是非空字串：數字、清單、None 與空字串都不算
+    只有這幾種失敗會印紀錄：Lambda 節流（回 503）、任務服務呼叫失敗（workers.ServiceCallFailure）、
+    回傳的內容沒有整數 statusCode，以及環境變數沒設定。不是 ServiceCallFailure 的例外（程式寫錯、
+    不認得的例外）不攔截、原樣往外拋，也不印紀錄。
 
     Args:
-        value: 請求裡的識別碼，可能是任何 JSON 值
+        event (dict): 原始 Lambda event（API Gateway v2 的 POST /api/photos 請求）
+        context: Lambda context，轉送用不到，只為了和其他入口的 handler 介面一致
 
     Returns:
-        bool: 是非空字串時為 True
-    """
-    return isinstance(value, str) and value != ""
-
-
-def _package_service_busy_response(error: ServiceThrottledError) -> dict:
-    """打包服務被節流時的回應：HTTP 503，請使用者稍後再試
-
-    Web 對唯讀請求遇到 503 會自動重試，所以 package_status 的短暫節流使用者不會看到；
-    package 會建立打包，Web 不重送，使用者看到訊息後自行重試。
-
-    Args:
-        error (ServiceThrottledError): 節流的例外，內容只寫進除錯輸出
-
-    Returns:
-        dict: API Gateway 回應 dict（HTTP 503 且只帶 error）
-    """
-    helper.debug_print(f"打包服務被節流: {error}")
-    return build_response(503, {"error": _PACKAGE_SERVICE_BUSY_MESSAGE})
-
-
-def _handle_package(body):
-    """處理打包請求：驗證 job_id → 轉給打包服務 → 依結果與例外決定 HTTP 回應
-
-    job_id 缺少、是空字串或不是字串回 400，這時不呼叫打包服務。indices 原樣轉交，
-    格式驗證、讀任務、查快取、建立打包與派送 worker 都在打包服務裡進行。
-    若相同 job_id + indices 已有未過期的已完成打包，打包服務會直接回傳快取結果。
-
-    Args:
-        body (dict): 請求內容，需包含 job_id，可選 indices
-
-    Returns:
-        API Gateway 回應 dict（HTTP 200 快取命中 / HTTP 202 新任務 / 400/404/409/500 打包服務回報的規則失敗，
-        只帶 error；打包服務被節流，或打包服務回報任務服務忙碌（unavailable），都回 503）
+        API Gateway 回應 dict：任務服務回傳的物件原樣交回（statusCode 是整數）；被節流時是 HTTP 503，只帶 error
 
     Raises:
-        RuntimeError: PACKAGER_FUNCTION_NAME 沒設定
-        ServiceInvocationError: 打包服務執行失敗、回傳的內容不是預期的形狀，或錯誤代號不認得（含 bad_request）
+        RuntimeError: JOB_SERVICE_FUNCTION_NAME 沒設定或是空字串，這時不會呼叫 Lambda
+        ServiceInvocationError: 任務服務執行失敗、回傳的內容不是 JSON 物件，或是 JSON 物件卻沒有整數的 statusCode
+        ServiceCallFailure: 讀取或連線逾時、連不上 Lambda 服務，或其他 AWS 錯誤
     """
-    job_id = body.get("job_id")
-    if not _is_non_empty_string(job_id):
-        return build_response(400, {"error": "缺少 job_id 參數"})
+    started_nanoseconds = time.monotonic_ns()
+    # 每次轉送才讀環境變數，不在模組載入時讀；沒設定或是空字串都視同沒設定，不退回別的函式
+    function_name = os.environ.get(_FUNCTION_NAME_ENV, "")
+    if not function_name:
+        _log_forward(_OUTCOME_NOT_CONFIGURED, started_nanoseconds)
+        raise RuntimeError(f"{_FUNCTION_NAME_ENV} 未設定")
 
     try:
-        result = package_client.request_package(job_id, body.get("indices"))
-    except ServiceThrottledError as error:
-        return _package_service_busy_response(error)
+        result = invoke_sync(function_name, event, read_timeout_seconds=_READ_TIMEOUT_SECONDS)
+    except ServiceThrottledError:
+        # 任務服務沒有執行，沒有建立任何東西，請使用者稍後重試
+        _log_forward(CallFailureKind.THROTTLED.value, started_nanoseconds)
+        return build_response(503, {"error": _SERVICE_BUSY_MESSAGE})
+    except ServiceCallFailure as failure:
+        # 任務服務可能已經執行，也可能沒有，無法判斷，讓這次呼叫以函式錯誤結束
+        _log_forward(str(failure.kind), started_nanoseconds)
+        raise
 
-    return request_package_response(result)
+    # statusCode 只認整數：布林是整數的子類別，字串、浮點數與缺少都不算，不然 API Gateway 會把它當成 HTTP 200 的內容送出
+    status_code = result.get("statusCode")
+    if not isinstance(status_code, int) or isinstance(status_code, bool):
+        _log_forward(CallFailureKind.MALFORMED_RESPONSE.value, started_nanoseconds)
+        raise ServiceInvocationError(
+            "任務服務的回應沒有整數的 statusCode，無法當成 HTTP 回應交還給呼叫端",
+            kind=CallFailureKind.MALFORMED_RESPONSE,
+        )
 
-
-def _handle_package_status(body):
-    """查詢打包任務狀態與結果：驗證 package_id → 轉給打包服務 → 依結果與例外決定 HTTP 回應
-
-    package_id 缺少、是空字串或不是字串回 400，這時不呼叫打包服務。
-
-    Args:
-        body (dict): 請求內容，需包含 package_id
-
-    Returns:
-        API Gateway 回應 dict（HTTP 200 含打包狀態，已完成時加上下載網址、檔案數與大小；打包失敗回 500 並加上 error；
-        打包服務回報的規則失敗（例如 404）只帶 error；打包服務被節流回 503）
-
-    Raises:
-        RuntimeError: PACKAGER_FUNCTION_NAME 沒設定
-        ServiceInvocationError: 打包服務執行失敗、回傳的內容不是預期的形狀，或錯誤代號不認得（含 bad_request）
-    """
-    package_id = body.get("package_id")
-    if not _is_non_empty_string(package_id):
-        return build_response(400, {"error": "缺少 package_id 參數"})
-
-    try:
-        result = package_client.get_package(package_id)
-    except ServiceThrottledError as error:
-        return _package_service_busy_response(error)
-
-    return package_status_response(result)
+    _log_forward(_OUTCOME_OK, started_nanoseconds, http_status=status_code)
+    return result

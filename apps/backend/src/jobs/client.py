@@ -1,12 +1,12 @@
 """任務服務的呼叫端：打包服務與擷取 worker 用它向任務服務讀寫任務，並把任務規則的失敗還原成例外
 
-和 packager/client.py 不同，這個模組會解讀任務服務的結果：呼叫端只想知道「拿到任務文件」或「任務規則失敗」，
+這個模組會解讀任務服務的結果：呼叫端只想知道「拿到任務文件」或「任務規則失敗」，
 不該每個呼叫端都自己拆 {"ok": ...} 這種跨函式的格式。
 
 五個函式，各自的呼叫方式：
 
-- get_packageable（打包服務用）：workers.invoke_sync 同步呼叫，只試一次、不重試，讀取逾時 15 秒，
-  比照片函式等打包服務的 25 秒短；成功回傳任務服務收斂之後保存的任務文件（dict）
+- get_packageable（打包服務用）：workers.invoke_sync 同步呼叫，只試一次、不重試，讀取逾時 15 秒
+  （比 API Gateway 的 30 秒整合逾時短，理由見 _READ_TIMEOUT_SECONDS）；成功回傳任務服務收斂之後保存的任務文件（dict）
 - claim（擷取 worker 用）：同上，認領任務（parser 固定是 "regular"），成功回傳認領之後保存的任務文件
 - save_extraction_log（擷取 worker 用）：workers.invoke_sync 同步呼叫，只試一次，連線逾時 1 秒、讀取逾時 3 秒，
   成功沒有回傳值（任務服務回 {"ok": true}，沒有 job）
@@ -73,8 +73,8 @@ from workers import ServiceCallFailure, ServiceInvocationError, invoke_async_by_
 _FUNCTION_NAME_ENV = "JOB_SERVICE_FUNCTION_NAME"
 
 # 等待任務服務回應的秒數（get_packageable 與 claim 用）：任務服務的執行上限是 10 秒（模板的 Timeout），再留 5 秒給冷啟動。
-# 一定要比照片函式等打包服務的 25 秒（workers 的預設讀取逾時）短：打包服務自己也要冷啟動、做完後續工作，
-# 內層先逾時，打包服務會在建立打包之前就以函式錯誤結束，照片函式回 500 時不會留下使用者看不到的打包
+# 一定要比 API Gateway 的 30 秒整合逾時短：打包服務（API Gateway 直接呼叫它）自己也要冷啟動、做完後續工作，
+# 任務服務太慢時，打包服務先放棄，在建立打包之前就以函式錯誤結束，使用者收到逾時錯誤之後不會留下他看不到的打包
 _READ_TIMEOUT_SECONDS = 15
 
 # 保存擷取 log 時，連上 Lambda 服務的逾時秒數：連不上就趕快放棄，保存 log 只是除錯資料，不能拖慢逾時處理

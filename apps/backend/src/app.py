@@ -1,10 +1,9 @@
-"""Lambda 入口點：先查路由，路由存在才檢查請求內容，再交給對應的路由模組處理"""
+"""Lambda 入口點：先查路由，路由存在就把事件原樣交給對應的路由模組處理，入口自己不讀請求內容"""
 
 import extraction.naver  # noqa: F401 — 匯入擷取模組，觸發 @worker("photos") 的註冊
 import helper
 import routes.photos  # noqa: F401 — 匯入照片路由模組，觸發 @route 裝飾器註冊
 import workers
-from request_body import MALFORMED_BODY_MESSAGE, read_request_body
 from response_builder import build_cors_preflight, build_response
 from router import extract_route_info, find_handler
 
@@ -18,17 +17,19 @@ WORKER_TYPES = frozenset({"photos"})
 def lambda_handler(event, context):
     """Lambda 入口點：根據 HTTP path 路由至對應 handler
 
+    照片函式現在只轉送 POST /api/photos（交給任務服務決定怎麼回答，見 routes.photos）與執行擷取 worker，
+    入口不讀請求的本文與標頭，所以不再有「請求內容格式錯誤」的 400；請求內容的檢查都在任務服務。
+
     處理順序：
     1. 清空 log list：每次呼叫一開始先 `helper.clear_logs()`，所有事件都會經過，
-       包括 worker 事件、CORS preflight、找不到路由、請求內容格式錯誤
+       包括 worker 事件、CORS preflight 與找不到路由
     2. 非同步 worker 模式（_async_worker 標記）：交給 workers.dispatch 依 _worker_type 分派，
        並傳入這次呼叫的 context；只執行 WORKER_TYPES 裡的類型（目前只有 photos），沒帶時當成 photos；
        不在 WORKER_TYPES 裡或不認得的類型（包括 package，它由打包服務函式執行）
        忽略並印出 worker_event_ignored 紀錄
     3. CORS preflight（OPTIONS）：直接回傳 preflight 回應
-    4. 查路由（API Gateway v2 rawPath + method）：找不到回 404，這時不解析請求內容
-    5. 解析並檢查請求內容：格式不合法（包括字串無法以 UTF-8 編碼）回 400（固定訊息），不再往下處理
-    6. 以解析後的請求內容呼叫路由對應的 handler
+    4. 查路由（API Gateway v2 rawPath + method）：找不到回 404，這時不讀請求內容，也不呼叫任何函式
+    5. 把原始事件與 context 原樣交給路由對應的 handler，不先讀、不先檢查請求內容
 
     Args:
         event: Lambda event（API Gateway 請求或非同步 worker 呼叫）
@@ -59,10 +60,6 @@ def lambda_handler(event, context):
     if handler is None:
         return build_response(404, {"error": f"未知的路徑: {path}"})
 
-    # 5. 路由存在才解析請求內容：格式不合法就回 400，不會走到任何 action 的處理
-    body = read_request_body(event)
-    if body is None:
-        return build_response(400, {"error": MALFORMED_BODY_MESSAGE})
-
-    # 6. 交給路由的 handler 處理；handler 之後的錯誤照舊往外拋，不在這裡攔截
-    return handler(body=body, event=event, context=context)
+    # 5. 路由存在就把事件原樣交給 handler：不讀本文、不讀標頭，請求內容的規則由任務服務決定；
+    #    handler 之後的錯誤照舊往外拋，不在這裡攔截
+    return handler(event=event, context=context)
