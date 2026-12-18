@@ -127,6 +127,12 @@ EARLIER_LOG = {"job_id": STORED_JOB_ID, "logs": ["earlier run"]}
 LEAK_MARKER = "leak-marker-7f3a9c"
 # 第二次執行（Lambda 重送同一個 worker 事件）的 Lambda request id：和第一次不同，用來確認兩次認領的 request id 各自記錄
 OTHER_REQUEST_ID = "test-request-id-second"
+# 「擷取 log 不記文章網址」測試事先存進 S3 替身的一般任務 job_id（小寫 UUID，版本 4、變體 8，與 spec 範例相同）
+URL_MARKER_JOB_ID = "00000000-0000-4000-8000-000000000011"
+# 上面那個任務保存的文章網址：部落格 ID 帶一段特別的標記，網址一旦被記進任何紀錄，就找得到這段標記；它已經是正規網址，擷取收到的就是它
+URL_MARKER_BLOG_URL = "https://blog.naver.com/urlmarkeruser/225000000011"
+# 上面那個網址裡的標記：它出現在保存的擷取 log 或標準輸出的任何地方，就代表文章網址被記進去了
+URL_MARKER = "urlmarkeruser"
 
 
 @dataclass(frozen=True)
@@ -1306,6 +1312,48 @@ class ExtractionFlowTest(unittest.TestCase):
                     self.assertNotIn(claim_token, text)
                     self.assertNotIn(stored_blog_url, text)
                     self.assertNotIn(LEAK_MARKER, text)
+
+    # spectra-scenario: backend-photo-extraction / Store an extraction log without the article URL
+    def test_store_an_extraction_log_without_the_article_url(self):
+        """DEBUG_MODE 開啟時，worker 認領處理中的一般任務並擷取到一張照片：任務是 completed，保存的擷取 log 與標準輸出都不含文章網址
+
+        任務直接存進 S3 替身，只把擷取 worker 事件送給照片函式的入口，不經 POST /api/photos；
+        擷取收到的網址就是任務保存的網址，所以網址若被記進 log，就會出現在 log 或標準輸出裡。
+        """
+        backend = install_backend_fakes(self)
+        # 處理中的一般任務：期限（建立時間加 480 秒）晚於這次呼叫的結束時間（worker 開始的時間加上剩餘的 120 秒）
+        backend.s3.seed_json(
+            results_key(URL_MARKER_JOB_ID),
+            build_job_document(
+                URL_MARKER_JOB_ID,
+                blog_url=URL_MARKER_BLOG_URL,
+                parser="regular",
+                expires_at=SUBMIT_TIME + SUBMISSION_LIFETIME_SECONDS,
+            ),
+        )
+        self.clock.set(WORKER_TIME)
+        backend.extraction.returns(URL_MARKER_BLOG_URL, image_urls=IMAGE_URLS[:1], elapsed_time=RAW_ELAPSED_TIME)
+
+        with mock.patch.dict(os.environ, {"DEBUG_MODE": "1"}):
+            worker_output = self.run_worker(backend, worker_event(URL_MARKER_JOB_ID))
+            # complete 是非同步呼叫，要交給任務服務的入口，任務才會真的被寫成 completed
+            with contextlib.redirect_stdout(io.StringIO()) as dispatched_output:
+                executed = backend.run_dispatched_workers()
+        output = worker_output + dispatched_output.getvalue()
+
+        # 擷取確實用任務保存的網址執行過，complete 也確實交給任務服務執行了，後面「不含網址」的檢查才不是空轉
+        self.assertEqual(backend.extraction.calls, [URL_MARKER_BLOG_URL])
+        self.assertEqual([invocation.function_name for invocation in executed], [JOB_SERVICE_FUNCTION_NAME])
+        stored_job = backend.s3.read_json(results_key(URL_MARKER_JOB_ID))
+        self.assertEqual(stored_job["status"], "completed")
+        self.assertEqual(stored_job["result"]["image_urls"], IMAGE_URLS[:1])
+        # 保存的擷取 log 以原始文字檢查，不經過 JSON 解析，任何寫進去的網址都找得到
+        stored_log_text = backend.s3.read_bytes(logs_key(URL_MARKER_JOB_ID)).decode("utf-8")
+        self.assertIn(URL_MARKER_JOB_ID, stored_log_text)
+        self.assertNotIn(URL_MARKER, stored_log_text)
+        # DEBUG_MODE 開啟時 debug 訊息會印到標準輸出，確認有印，「標準輸出不含網址」才有意義
+        self.assertIn("[DEBUG]", output)
+        self.assertNotIn(URL_MARKER, output)
 
     # spectra-scenario: backend-photo-extraction / Query a stored regular job
     # spectra-scenario: backend-photo-extraction / Query a stored regular job / stored states

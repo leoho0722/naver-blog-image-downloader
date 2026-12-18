@@ -1,34 +1,43 @@
-"""一般任務的提交流程：建立任務、派送擷取 worker、記錄派送被確定拒絕，回傳具型別的結果給路由層
+"""一般任務的提交流程：建立任務、派送擷取 worker、記錄沒有被確認的派送，回傳具型別的結果給路由層
 
 路由層（routes/jobs.py 的 POST /api/photos）檢查完請求之後，只呼叫這個模組的 submit_regular_job，
-再把回傳的結果轉成 HTTP 回應與紀錄；路由層不解讀內部 API 的 dict，也不直接呼叫 jobs.api、jobs.service 與 workers。
+再把回傳的結果轉成 HTTP 回應與 submit_rejected 紀錄；路由層不解讀內部 API 的 dict，也不直接呼叫 jobs.api、jobs.service 與 workers。
 之後若有第二個入口要建立一般任務（例如重新派送），可以直接重用這裡的流程。
 
 流程（比照 Go 後端的提交入口）：
 1. 讀環境變數 EXTRACTION_FUNCTION_NAME（照片函式的名稱，擷取 worker 在那裡執行）。沒設定或是空字串時拋出 RuntimeError，
    而且這時還沒有呼叫任何任務操作，所以不會建立任務，也不會派送。
 2. 經 jobs.api.handle_request 在同一個行程呼叫 create（parser 是 regular）：經過內部 API 的欄位檢查，不會繞過它。
-   依 create 回報的下一步（next）：dispatch 就派送，accepted 回已受理，failed 回已保存的失敗；
+   依 create 回報的下一步（next）：dispatch 就派送（並把 create 回報的 created 一起交給派送：true 是這次新建立的任務，
+   false 是重送，也就是同一把 Idempotency-Key 先前已建立過任務），accepted 回已受理，failed 回已保存的失敗；
    請求與已保存的任務不符（conflict）與其他錯誤代號各有自己的結果。
 3. 派送：以 workers.invoke_async_by_name 非同步呼叫照片函式，事件是
    {"_async_worker": true, "_worker_type": "photos", "job_id": <任務 ID>}，不帶文章網址，worker 認領任務時才取得網址。
-   只呼叫一次，關閉 AWS SDK 自己的重試。派送結果分三類：
+   只呼叫一次，關閉 AWS SDK 自己的重試。派送沒有被確認（確定拒絕或結果不明）時，先以 helper.log_event 印一行 dispatch_failure，
+   再做後續的處理（包括呼叫 reject_dispatch），所以就算 reject_dispatch 之後以例外結束，這一行也已經印出；
+   位置與 Go 後端 apps/backend-go/submission.go 相同（先 logDispatchFailure，再 RejectDispatch）。派送結果分三類：
    - 已確認（狀態碼 202）：回已受理。不呼叫 confirm_dispatch：一般任務在 worker 認領之前都算沒有受理，
      同一把 Idempotency-Key 重送時 create 會回 dispatch，再派送一次，第二個 worker 的 claim 會得到 already_claimed 而結束。
-   - 確定拒絕（ServiceCallFailure.is_definite_rejection 為真）：呼叫 reject_dispatch，依它回報的下一步回已受理或已保存的失敗；
-     它回錯誤代號時回忙碌。
+   - 確定拒絕（ServiceCallFailure.is_definite_rejection 為真）：
+     第一次提交（created 是 true）呼叫 reject_dispatch，依它回報的下一步回已受理或已保存的失敗，它回錯誤代號時回忙碌；
+     重送（created 是 false）比照結果不明，不呼叫 reject_dispatch 或任何任務操作，任務維持處理中，回忙碌。
+     原因：重送代表先前至少有一次請求走到 dispatch，那次的派送可能已經送達（只是回應遺失），
+     這一次的確定拒絕只能證明「這一次」沒有排進佇列，不能證明先前的也沒有，所以不能把任務標成失敗。
    - 結果不明（其他所有 ServiceCallFailure，以及任何其他例外）：不呼叫任務操作，任務維持處理中，回忙碌；
      同一把 Idempotency-Key 再送一次時會重新派送。
 
-只匯入 workers、jobs.api、data_models 與標準函式庫；不可以匯入 jobs.service 與 jobs.repository（任務規則一律經 jobs.api），
+只匯入 helper、workers、jobs.api、data_models 與標準函式庫；不可以匯入 jobs.service 與 jobs.repository（任務規則一律經 jobs.api），
 而且 jobs.api 不可以反過來匯入這個模組，避免循環，由 tests/test_architecture_boundaries.py 看守。
-這個模組不碰 HTTP：狀態碼、錯誤訊息與紀錄都由路由層決定。
+這個模組不碰 HTTP：狀態碼、錯誤訊息與 submit_rejected 紀錄都由路由層決定；dispatch_failure 紀錄由這個模組在派送失敗當下印，
+因為它描述的是派送本身，不是 HTTP 回應。
 """
 
 import os
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
+import helper
 import workers
 from data_models import JobServiceErrorCode, JobServiceOperation, JobSubmissionNext
 from jobs import api as job_api
@@ -45,6 +54,9 @@ _REGULAR_PARSER = "regular"
 # 已失敗的任務沒有任何可顯示的錯誤說明時，回給使用者的通用說明
 FAILED_JOB_FALLBACK_MESSAGE = "照片擷取失敗，請稍後再重新提交。"
 
+# 派送擷取 worker 沒有被確認時，那一筆紀錄的事件名稱，和 Go 後端相同；欄位 failure_kind 區分確定拒絕與結果不明
+_DISPATCH_FAILURE_EVENT = "dispatch_failure"
+
 
 class SubmissionOutcome(StrEnum):
     """一般任務提交的結果種類：路由層依它決定 HTTP 回應
@@ -53,7 +65,7 @@ class SubmissionOutcome(StrEnum):
         ACCEPTED: 任務已受理（新建立並派送成功、重送時任務已經受理或已完成，或派送被拒絕但任務其實已受理），回 202
         FAILED: 任務已失敗（重送時任務已失敗或已逾時，或派送被確定拒絕而任務標成失敗），回 500 與保存的失敗說明
         CONFLICT: 同一把 Idempotency-Key 已綁定其他任務或其他文章，回 409
-        BUSY: 暫時無法處理，回可重試的 503（任務服務回了其他錯誤代號，或派送結果不明）
+        BUSY: 暫時無法處理，回可重試的 503（任務服務回了其他錯誤代號，派送結果不明，或重送時派送被確定拒絕）
     """
 
     ACCEPTED = "accepted"
@@ -88,7 +100,7 @@ class DispatchFailureKind(StrEnum):
 
 @dataclass(frozen=True)
 class DispatchFailure:
-    """一次沒有被確認的派送：路由層據此印 dispatch_failure 紀錄
+    """一次沒有被確認的派送：提交流程據此印 dispatch_failure 紀錄
 
     只有分類與錯誤類型，不含例外訊息：SDK 的錯誤文字可能帶函式 ARN 或帳號 ID，不能寫進紀錄。
     """
@@ -108,11 +120,13 @@ class RegularJobSubmission:
     """submit_regular_job 的結果：outcome 決定回應，其餘欄位是回應與紀錄需要的資料，沒有用到的欄位是 None
 
     各種 outcome 會帶的欄位：
-    - ACCEPTED：不帶任何欄位；任務是在派送被拒絕之後才發現已受理時，dispatch_failure 有值
-    - FAILED：failure_message 是要回給使用者的失敗說明；派送被確定拒絕而任務標成失敗時，dispatch_failure 有值
+    - ACCEPTED：不帶任何欄位
+    - FAILED：failure_message 是要回給使用者的失敗說明
     - CONFLICT：conflict_field 是不符的欄位
-    - BUSY：二選一。任務服務回了其他錯誤代號時，job_service_operation 與 job_service_outcome 有值
-      （reject_dispatch 的錯誤另外帶 dispatch_failure）；派送結果不明時，只有 dispatch_failure 有值
+    - BUSY：任務服務回了其他錯誤代號時，job_service_operation 與 job_service_outcome 有值；
+      派送結果不明，或重送時派送被確定拒絕時，其餘欄位都是 None
+
+    派送沒有被確認的紀錄（dispatch_failure）不放在結果裡：提交流程已經在派送失敗當下印出。
     """
 
     # 提交的結果種類
@@ -125,8 +139,6 @@ class RegularJobSubmission:
     job_service_operation: JobServiceOperation | None = None
     # outcome 是 BUSY 且是任務服務回了錯誤代號時，任務服務回的錯誤代號
     job_service_outcome: JobServiceErrorCode | None = None
-    # 派送沒有被確認時的失敗資訊（確定拒絕或結果不明）；派送已確認，或這次沒有派送時是 None
-    dispatch_failure: DispatchFailure | None = None
 
 
 def _extraction_function_name() -> str:
@@ -173,29 +185,25 @@ def _first_displayable_message(job: dict) -> str | None:
     return None
 
 
-def _failed_submission(job: dict, dispatch_failure: DispatchFailure | None = None) -> RegularJobSubmission:
+def _failed_submission(job: dict) -> RegularJobSubmission:
     """組出「任務已失敗」的結果：失敗說明取任務保存的第一則可顯示的說明，沒有時用通用說明
 
     Args:
         job (dict): create 或 reject_dispatch 回傳的任務文件
-        dispatch_failure (DispatchFailure | None): 派送被確定拒絕時的失敗資訊；沒有派送失敗時是 None
 
     Returns:
         RegularJobSubmission: outcome 是 FAILED 的結果
     """
     message = _first_displayable_message(job) or FAILED_JOB_FALLBACK_MESSAGE
-    return RegularJobSubmission(SubmissionOutcome.FAILED, failure_message=message, dispatch_failure=dispatch_failure)
+    return RegularJobSubmission(SubmissionOutcome.FAILED, failure_message=message)
 
 
-def _busy_from_rule_error(
-    operation: JobServiceOperation, error: dict, dispatch_failure: DispatchFailure | None = None
-) -> RegularJobSubmission:
+def _busy_from_rule_error(operation: JobServiceOperation, error: dict) -> RegularJobSubmission:
     """組出「任務服務回了錯誤代號」的忙碌結果：記下出錯的操作與錯誤代號，路由層回可重試的 503
 
     Args:
         operation (JobServiceOperation): 出錯的操作
         error (dict): 內部 API 回傳值裡的 error 物件，code 是 JobServiceErrorCode 的其中一個值
-        dispatch_failure (DispatchFailure | None): 出錯的操作是 reject_dispatch 時，它之前的派送失敗資訊；其他情況是 None
 
     Returns:
         RegularJobSubmission: outcome 是 BUSY 的結果
@@ -204,7 +212,6 @@ def _busy_from_rule_error(
         SubmissionOutcome.BUSY,
         job_service_operation=operation,
         job_service_outcome=JobServiceErrorCode(error["code"]),
-        dispatch_failure=dispatch_failure,
     )
 
 
@@ -251,16 +258,64 @@ def _invoke_extraction_worker(function_name: str, job_id: str) -> DispatchFailur
     return None
 
 
-def _dispatch_job(function_name: str, job_id: str) -> RegularJobSubmission:
+def _log_dispatch_failure(job_id: str, failure: DispatchFailure) -> None:
+    """印一行 dispatch_failure 紀錄：派送擷取 worker 沒有被確認，failure_kind 說明是確定拒絕還是結果不明
+
+    經 helper.log_event 印成純 JSON，不受 DEBUG_MODE 控制，欄位名稱和 Go 後端相同。
+    error_type 是失敗來源的類型名稱；error_code 與 error_http_status 只有 AWS 錯誤帶有時才寫。
+    紀錄不含例外訊息、函式名稱、ARN 或帳號 ID。
+
+    Args:
+        job_id (str): 任務 ID
+        failure (DispatchFailure): 這次沒有被確認的派送
+    """
+    entry: dict[str, Any] = {
+        "event": _DISPATCH_FAILURE_EVENT,
+        "job_id": job_id,
+        "failure_kind": failure.kind.value,
+        "error_type": failure.error_type,
+    }
+    if failure.error_code is not None:
+        entry["error_code"] = failure.error_code
+    if failure.error_http_status is not None:
+        entry["error_http_status"] = failure.error_http_status
+    helper.log_event(entry)
+
+
+def _is_repeated_submission(create_response: dict) -> bool:
+    """依 create 成功回傳值裡的 created 判斷這次是不是重送：created 是 false，代表同一把 Idempotency-Key 先前已建立過任務
+
+    Args:
+        create_response (dict): create 成功時的回傳值
+
+    Returns:
+        bool: created 是 false（重送）時為 True；created 是 true（這次新建立的任務）時為 False
+
+    Raises:
+        RuntimeError: created 不是布林（程式有誤，不猜測）
+    """
+    is_created = create_response.get("created")
+    if not isinstance(is_created, bool):
+        raise RuntimeError(f"create 回報了不是布林的 created：{is_created!r}")
+    return not is_created
+
+
+def _dispatch_job(function_name: str, job_id: str, is_repeated_submission: bool) -> RegularJobSubmission:
     """派送擷取 worker，並依派送結果組出提交結果
+
+    派送沒有被確認（確定拒絕或結果不明）時，先印一行 dispatch_failure，再做後續的處理，所以就算後續的
+    reject_dispatch 以例外結束，這一行也已經印出。
 
     Args:
         function_name (str): 照片函式的名稱
         job_id (str): 要處理的任務 ID
+        is_repeated_submission (bool): 這次是不是重送（create 回 created: false，同一把 Idempotency-Key 先前已建立過任務）；
+            重送代表先前至少有一次請求走到 dispatch，那次的派送可能已經送達，只是回應遺失
 
     Returns:
         RegularJobSubmission: 已確認是 ACCEPTED；結果不明是 BUSY（任務維持處理中）；
-            確定拒絕時呼叫 reject_dispatch，依它回報的下一步是 ACCEPTED 或 FAILED，它回錯誤代號時是 BUSY
+            重送時被確定拒絕也是 BUSY（不呼叫任何任務操作，任務維持處理中）；
+            第一次提交被確定拒絕時呼叫 reject_dispatch，依它回報的下一步是 ACCEPTED 或 FAILED，它回錯誤代號時是 BUSY
 
     Raises:
         RuntimeError: reject_dispatch 回報的下一步不是 accepted 或 failed（程式有誤，不猜測）
@@ -268,16 +323,22 @@ def _dispatch_job(function_name: str, job_id: str) -> RegularJobSubmission:
     failure = _invoke_extraction_worker(function_name, job_id)
     if failure is None:
         return RegularJobSubmission(SubmissionOutcome.ACCEPTED)
+    # 先印紀錄，再做任何後續處理：reject_dispatch 讀寫 S3 時可能以例外結束，那時這一行已經印出
+    _log_dispatch_failure(job_id, failure)
     if failure.kind == DispatchFailureKind.OUTCOME_UNKNOWN:
-        return RegularJobSubmission(SubmissionOutcome.BUSY, dispatch_failure=failure)
+        return RegularJobSubmission(SubmissionOutcome.BUSY)
+    if is_repeated_submission:
+        # 重送時的確定拒絕只能證明這一次沒有排進佇列，先前的派送可能已經送達，所以比照結果不明：
+        # 不呼叫 reject_dispatch，任務維持處理中，同一把 Idempotency-Key 再送一次會重新派送
+        return RegularJobSubmission(SubmissionOutcome.BUSY)
 
     rejected = job_api.handle_request({"op": JobServiceOperation.REJECT_DISPATCH, "job_id": job_id}, None)
     if not rejected["ok"]:
-        return _busy_from_rule_error(JobServiceOperation.REJECT_DISPATCH, rejected["error"], failure)
+        return _busy_from_rule_error(JobServiceOperation.REJECT_DISPATCH, rejected["error"])
     if rejected["next"] == JobSubmissionNext.ACCEPTED:
-        return RegularJobSubmission(SubmissionOutcome.ACCEPTED, dispatch_failure=failure)
+        return RegularJobSubmission(SubmissionOutcome.ACCEPTED)
     if rejected["next"] == JobSubmissionNext.FAILED:
-        return _failed_submission(rejected["job"], failure)
+        return _failed_submission(rejected["job"])
     raise RuntimeError(f"reject_dispatch 回報了不認得的下一步：{rejected['next']!r}")
 
 
@@ -297,7 +358,7 @@ def submit_regular_job(job_id: str, blog_url: str) -> RegularJobSubmission:
 
     Raises:
         RuntimeError: EXTRACTION_FUNCTION_NAME 沒設定或是空字串（這時沒有建立任務，也沒有派送），
-            或任務服務回報了不認得的下一步（程式有誤，不猜測）
+            或任務服務回報了不認得的下一步，或要派送時回報的 created 不是布林（程式有誤，不猜測）
     """
     function_name = _extraction_function_name()
 
@@ -308,7 +369,7 @@ def submit_regular_job(job_id: str, blog_url: str) -> RegularJobSubmission:
     if not created["ok"]:
         return _answer_create_error(created["error"])
     if created["next"] == JobSubmissionNext.DISPATCH:
-        return _dispatch_job(function_name, job_id)
+        return _dispatch_job(function_name, job_id, _is_repeated_submission(created))
     if created["next"] == JobSubmissionNext.ACCEPTED:
         return RegularJobSubmission(SubmissionOutcome.ACCEPTED)
     if created["next"] == JobSubmissionNext.FAILED:

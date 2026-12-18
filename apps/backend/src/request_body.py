@@ -3,12 +3,13 @@
 這個模組負責把 API Gateway 事件的請求內容以嚴格模式解析成 JSON 物件，
 任務服務的 `POST /api/photos` 與打包服務的 `POST /api/packages` 共用。
 格式不合法時回傳 None，呼叫端回 400 並帶 `MALFORMED_BODY_MESSAGE`。
+
+這個模組不把事件或解析後的請求內容記進 log，也不印出來：請求內容可能帶使用者送來的網址，
+正式環境開著 DEBUG_MODE，記下來就會進 CloudWatch（#143），所以只匯入標準函式庫，不匯入 helper。
 """
 
 import json
 import math
-
-import helper
 
 # 請求內容格式不合法時，回給使用者的固定錯誤訊息：
 # 不管是哪一種格式問題都回這一句，而且不帶回請求裡的任何文字，回應內容才一定安全
@@ -133,14 +134,14 @@ def read_request_body(event: dict) -> dict | None:
     不處理 isBase64Encoded：base64 文字不會先解碼，當成一般字串解析，結果不是 JSON 物件就算不合法。
     任何字串（物件的值、鍵、陣列元素，任何深度）無法以 UTF-8 編碼時，也視為不合法、回傳 None。
 
+    不把事件或解析後的請求內容記進 log，也不印出來（見模組說明），所以呼叫端不必擔心請求內容被印進 CloudWatch。
+
     Args:
         event: API Gateway 的 Lambda event
 
     Returns:
         請求內容 dict；內容不合法時回傳 None
     """
-    helper.debug_print(f"Raw Event: {event}")
-
     body = event.get("body")
 
     if body is None or body == "":
@@ -157,5 +158,4 @@ def read_request_body(event: dict) -> dict | None:
     if _contains_unencodable_text(body):
         return None
 
-    helper.debug_print(f"Parsed Request Body: {body}")
     return body

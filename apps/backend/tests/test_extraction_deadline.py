@@ -1206,7 +1206,8 @@ class ExtractionDeadlineTest(unittest.TestCase):
     def test_rejected_blog_url_is_not_saved_to_the_stored_log(self):
         """不合格的網址帶換行與特殊標記：保存給任務服務的擷取 log 與標準輸出全文都不含原始網址，只有 extraction_rejected 與固定的說明
 
-        經由 Lambda 入口執行。入口自己的 DEBUG_MODE 輸出（Event: ...）不在這個測試範圍，下一個測試直接呼叫 worker。
+        經由 Lambda 入口執行。入口自己的 DEBUG_MODE 輸出（入口只記一行事件摘要，不記事件內容，
+        規則與測試見 tests/test_debug_output_scope.py）不在這個測試範圍，下一個測試直接呼叫 worker。
         這是 spec「Python opens only Naver blog URLs」需求內文的補充（紀錄不帶使用者送來的網址），
         不屬於任何一個 scenario，所以不標 spectra-scenario。
         """
@@ -1229,8 +1230,9 @@ class ExtractionDeadlineTest(unittest.TestCase):
     def test_rejected_blog_url_is_not_printed_when_debug_mode_is_on(self):
         """開著 DEBUG_MODE，不合格的網址帶換行與特殊標記：worker 印到標準輸出的內容不含原始網址
 
-        直接呼叫擷取 worker，不經 Lambda 入口：入口開著 DEBUG_MODE 時會把整個事件印成 `[DEBUG] Event: ...`
-        （app.py，不在這次範圍，所有事件都一樣），經由入口會讓這裡的斷言被入口的輸出蓋掉。
+        直接呼叫擷取 worker，不經 Lambda 入口：入口開著 DEBUG_MODE 時會先印一行 `[DEBUG] 事件摘要：...`
+        （app.py，入口只記事件摘要，不記事件內容，規則與測試見 tests/test_debug_output_scope.py），
+        這個測試只要看 worker 自己印出的內容，所以不經入口，入口的輸出就不會混進這裡的斷言。
         這是 spec「Python opens only Naver blog URLs」需求內文的補充（紀錄不帶使用者送來的網址），
         不屬於任何一個 scenario，所以不標 spectra-scenario。
         """

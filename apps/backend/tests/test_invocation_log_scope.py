@@ -23,6 +23,11 @@ Lambda 的執行環境會被重複使用，所以三支函式（照片函式、�
 （flow_wiring.stand_in_for_job_service_http_events）：HTTP 事件一律回 HTTP 202，內部請求照常交給真的任務服務入口。
 這樣記下幾筆紀錄只取決於照片函式自己，不會被任務服務處理提交時記的東西影響。
 
+照片函式的入口一開始會用 helper.debug_print 記一筆事件摘要，不記事件本身：摘要只有 POST 這類方法與路徑，
+或背景 worker 事件的類型與識別碼（job_id、package_id），不含本文、標頭與帳號 ID 等其他欄位
+（規則與測試見 tests/test_debug_output_scope.py）。所以這裡說「前面的呼叫記下的紀錄」，指的是這筆事件摘要加上
+轉送、忽略 worker 事件時另外記的紀錄，不是整個事件。
+
 S3、Lambda、擷取與圖片下載都是記憶體替身，不會連到真正的 AWS，也不會連到 Naver。
 """
 
@@ -278,8 +283,12 @@ class PhotoFunctionLogScopeTest(LogScopeTestCase):
         """前面的呼叫之後再送帶 key B 的 POST /api/photos：紀錄沒有提到 key A，筆數和只送這個請求時相同
 
         範例表三種前面的呼叫各跑一個子測試，每個子測試都重新安裝替身與任務服務替身（HTTP 事件一律回 HTTP 202）、重新清空 log。
+        三種前面的呼叫各會記一筆事件摘要（方法與路徑，或 worker 事件的類型與 job_id）：轉送的另記一筆 submission_forward，
+        忽略 worker 事件的另記一筆 worker_event_ignored，找不到路由的只有摘要。
         先清空 log 再只送帶 key B 的請求，取得基準筆數；再清空一次，送出前面的呼叫與同一個請求，和基準比較。
-        前面的呼叫送完之後，先確認它們確實記下了提到 key A 的紀錄，之後「沒有 key A」的檢查才不會因為根本沒記而空過。
+        前面的呼叫送完之後，先確認它們確實記下了紀錄，「筆數相同」的比較才擋得住跨呼叫累積：入口現在只記事件摘要，
+        轉送與找不到路由的呼叫不再記下標頭與本文，所以不一定有提到 key A 的紀錄，「沒有 key A」只是補充檢查，
+        真正擋住累積的是筆數比較（前面的呼叫留下任何一筆，筆數就會多於基準）。
         """
         earlier_invocations = (
             ("three_submissions", self.forward_three_submissions_with_key_a),
@@ -300,11 +309,7 @@ class PhotoFunctionLogScopeTest(LogScopeTestCase):
                 helper.clear_logs()
                 with quiet_stdout():
                     send_earlier_invocations(backend)
-                    self.assertNotEqual(
-                        entries_mentioning(helper.get_logs(), IDEMPOTENCY_KEY_A),
-                        [],
-                        "前面的呼叫應該記下了提到 key A 的紀錄",
-                    )
+                    self.assertGreater(len(helper.get_logs()), 0, "前面的呼叫應該記下了紀錄")
                     self.forward_submission(backend, IDEMPOTENCY_KEY_B)
                 logs = helper.get_logs()
 

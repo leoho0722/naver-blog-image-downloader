@@ -8,8 +8,9 @@ API Gateway 送來的 HTTP 請求交給 handle_http_event，依事件的 routeKe
 - POST /api/photos：一般任務的提交入口，照片函式把收到的 API Gateway 事件原樣轉到這裡（見 routes.photos），
   請求規則、錯誤訊息與回應碼比照 Go 後端的 POST /api/photos/agent。
   這個模組只做請求檢查（本文、網址、Idempotency-Key）、呼叫 jobs.submission.submit_regular_job，
-  再把結果轉成 HTTP 回應與 submit_rejected、dispatch_failure 紀錄；建立任務與派送擷取 worker 的流程都在 jobs.submission，
-  這裡不直接呼叫 jobs.api、jobs.service 與 workers，由 tests/test_architecture_boundaries.py 看守。
+  再把結果轉成 HTTP 回應與 submit_rejected 紀錄；建立任務與派送擷取 worker 的流程都在 jobs.submission
+  （dispatch_failure 紀錄也由它在派送失敗當下印，這裡不印），這裡不直接呼叫 jobs.api、jobs.service 與 workers，
+  由 tests/test_architecture_boundaries.py 看守。
   回應只帶 build_response 的標頭，不帶 Cache-Control。
 
 匯入的模組：helper、request_body、blog_url、data_models、jobs.submission、response_builder、router、routes.job_responses
@@ -96,9 +97,6 @@ _REQUEST_CONFLICT_OTHER_ARTICLE_MESSAGE = "這次送出與先前另一篇文章�
 
 # 提交入口沒有受理請求（回 400、409 或 503）時，那一筆紀錄的事件名稱，和 Go 後端相同；欄位 reason 說明是哪一種情況
 _SUBMIT_REJECTED_EVENT = "submit_rejected"
-
-# 派送擷取 worker 沒有被確認時，那一筆紀錄的事件名稱，和 Go 後端相同；欄位 failure_kind 區分確定拒絕與結果不明
-_DISPATCH_FAILURE_EVENT = "dispatch_failure"
 
 
 class _SubmitRejectedReason(StrEnum):
@@ -271,7 +269,7 @@ def _parse_submission_request(event: dict) -> _SubmissionRequest:
 
 
 def _log_submit_rejected(status_code: int, reason: _SubmitRejectedReason, job_id: str | None, **fields: str) -> None:
-    """印一行 submit_rejected 紀錄：提交入口沒有受理請求（400、409，或不是派送結果不明的 503）的技術原因
+    """印一行 submit_rejected 紀錄：提交入口沒有受理請求（400、409，或任務服務回了錯誤代號的 503）的技術原因
 
     經 helper.log_event 印成純 JSON，不受 DEBUG_MODE 控制，欄位名稱與 reason 的值都和 Go 後端相同。
     紀錄只有狀態碼、原因分類與任務服務的操作與錯誤代號，不含使用者送來的網址、函式名稱、ARN 或帳號 ID。
@@ -288,30 +286,6 @@ def _log_submit_rejected(status_code: int, reason: _SubmitRejectedReason, job_id
     entry["http_status"] = status_code
     entry["reason"] = reason.value
     entry.update(fields)
-    helper.log_event(entry)
-
-
-def _log_dispatch_failure(job_id: str, failure: job_submission.DispatchFailure) -> None:
-    """印一行 dispatch_failure 紀錄：派送擷取 worker 沒有被確認，failure_kind 說明是確定拒絕還是結果不明
-
-    經 helper.log_event 印成純 JSON，不受 DEBUG_MODE 控制，欄位名稱和 Go 後端相同。
-    error_type 是失敗來源的類型名稱；error_code 與 error_http_status 只有 AWS 錯誤帶有時才寫。
-    紀錄不含例外訊息、函式名稱、ARN 或帳號 ID。
-
-    Args:
-        job_id (str): 任務 ID
-        failure (job_submission.DispatchFailure): 這次沒有被確認的派送
-    """
-    entry: dict[str, Any] = {
-        "event": _DISPATCH_FAILURE_EVENT,
-        "job_id": job_id,
-        "failure_kind": failure.kind.value,
-        "error_type": failure.error_type,
-    }
-    if failure.error_code is not None:
-        entry["error_code"] = failure.error_code
-    if failure.error_http_status is not None:
-        entry["error_http_status"] = failure.error_http_status
     helper.log_event(entry)
 
 
@@ -335,15 +309,16 @@ def _rejected_response(
 
 
 def _submission_response(job_id: str, submission: job_submission.RegularJobSubmission) -> dict:
-    """把 submit_regular_job 的結果轉成 HTTP 回應，並印出需要的紀錄
+    """把 submit_regular_job 的結果轉成 HTTP 回應，並印出需要的 submit_rejected 紀錄
 
-    派送沒有被確認時，先印 dispatch_failure（不論最後回什麼）。回應與 submit_rejected 紀錄：
+    這裡不印 dispatch_failure：派送沒有被確認的當下，jobs.submission 已經印過（不論最後回什麼）。回應與 submit_rejected 紀錄：
     - 已受理：202 與 job_id、status 是 processing，沒有 submit_rejected。
     - 已失敗：500 與保存的失敗說明（Web 不會自動重試 500），沒有 submit_rejected。
     - 衝突：409，不符的欄位是 parser 回綁定其他任務的說明（key_bound_to_other_job），是 blog_url 回用於另一篇文章的說明
       （key_used_for_other_article）。
     - 忙碌：503 與忙碌說明。任務服務回了錯誤代號時印 submit_rejected（job_service_rule_error，帶操作與錯誤代號）；
-      派送結果不明時只有 dispatch_failure，沒有 submit_rejected，任務維持處理中，同一把 Idempotency-Key 再送會重新派送。
+      派送結果不明，或重送時派送被確定拒絕時，沒有 submit_rejected（只有 jobs.submission 印的 dispatch_failure），
+      任務維持處理中，同一把 Idempotency-Key 再送會重新派送。
 
     Args:
         job_id (str): 任務 ID
@@ -352,9 +327,6 @@ def _submission_response(job_id: str, submission: job_submission.RegularJobSubmi
     Returns:
         API Gateway 回應 dict
     """
-    if submission.dispatch_failure is not None:
-        _log_dispatch_failure(job_id, submission.dispatch_failure)
-
     if submission.outcome == job_submission.SubmissionOutcome.ACCEPTED:
         return build_response(202, {"job_id": job_id, "status": JobStatus.PROCESSING})
     if submission.outcome == job_submission.SubmissionOutcome.FAILED:
