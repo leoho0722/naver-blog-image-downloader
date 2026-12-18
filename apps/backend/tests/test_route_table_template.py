@@ -84,7 +84,10 @@ COMPARED_EXPORTS = frozenset({JOB_SERVICE_EXPORT, PACKAGER_EXPORT})
 
 # 認得但不比對的匯出名稱，值是不比對的原因；原因只是說明，組成已知名稱時只用它的鍵
 SKIPPED_EXPORT_REASONS = {
-    PHOTO_EXPORT: "照片函式用 rawPath 與 @route 比對請求，不用 routeKey，沒有路由對照表",
+    PHOTO_EXPORT: (
+        "照片函式用 rawPath 與 @route 比對請求，不用 routeKey，沒有自己的路由對照表；"
+        "它轉送給任務服務的路由鍵另外和任務服務的對照表比對（find_route_keys_not_forwardable）"
+    ),
     AI_EXPORT: "AI 路由由 apps/backend-go/infra_contract_test.go 比對",
 }
 
@@ -559,6 +562,42 @@ def find_missing_route_keys(
     """
     template_keys = {route.route_key for route in routes if route.export_name == export_name}
     return sorted(template_keys - set(route_table))
+
+
+def find_route_keys_not_forwardable(routes: Iterable[TemplateRoute], job_route_table: Collection[str]) -> list[str]:
+    """找出模板接到照片函式的路由鍵之中，任務服務的路由對照表沒有的那些
+
+    後端 3.0.0 起，照片函式不讀請求，把 API Gateway 送來的整個事件原樣轉給任務服務，
+    任務服務再以事件的 routeKey 查 routes.jobs 的 _ROUTES。照片函式自己用 rawPath 與 method 找處理函式，
+    所以模板的路由鍵寫成別的樣子（例如 ANY /api/photos）時，照片函式照樣轉送，任務服務卻對每一筆提交回 404。
+    模板沒有任何路由接到照片函式時（change 05 把 POST /api/photos 改接任務服務之後就是這樣）回空清單，
+    那時這條路由改由一般的服務比對（find_missing_route_keys）涵蓋。
+
+    Args:
+        routes: 模板解析出的路由
+        job_route_table: 任務服務的路由對照表（鍵是 routeKey）
+
+    Returns:
+        任務服務的對照表缺少的路由鍵，排序後回傳；都有時是空清單
+    """
+    return find_missing_route_keys(routes, PHOTO_EXPORT, job_route_table)
+
+
+def describe_route_keys_not_forwardable(missing_keys: Iterable[str]) -> str:
+    """寫出照片函式轉送的路由鍵不在任務服務對照表裡的失敗訊息
+
+    Args:
+        missing_keys: 任務服務的對照表缺少的路由鍵
+
+    Returns:
+        正體中文的失敗訊息，路由鍵排序後列出
+    """
+    key_text = "、".join(f"「{key}」" for key in sorted(missing_keys))
+    return (
+        f"模板接到照片函式（{PHOTO_EXPORT}）的路由鍵 {key_text} 不在任務服務的路由對照表（routes.jobs 的 _ROUTES）裡："
+        "照片函式把收到的事件原樣轉給任務服務，任務服務以事件的 routeKey 找處理函式，"
+        f"對不上時每一筆提交都會回 404 並印 {UNKNOWN_ROUTE_EVENT}。模板的路由鍵要和任務服務的對照表逐字相同。"
+    )
 
 
 def describe_missing_route_keys(service_name: str, missing_keys: Iterable[str]) -> str:
@@ -1224,6 +1263,29 @@ class RouteKeyComparisonTests(unittest.TestCase):
         self.assertIn("新增路由要先合併後端、再合併平台", message)
         self.assertIn("移除路由要先合併平台、再合併後端", message)
 
+    def test_find_photo_function_route_key_that_the_job_service_does_not_handle(self):
+        """接到照片函式的路由鍵要在任務服務的對照表裡：寫成 ANY /api/photos 時找得出來，失敗訊息寫出照片函式、任務服務與紀錄名稱；
+        只比對接到照片函式的路由，沒有任何路由接到照片函式時是空清單"""
+        job_route_table = {"GET /api/jobs/{job_id}", "POST /api/photos"}
+        routes = [
+            TemplateRoute("PhotosRoute", "ANY /api/photos", PHOTO_EXPORT),
+            TemplateRoute("PackageCreateRoute", "POST /api/packages", PACKAGER_EXPORT),
+        ]
+
+        missing = find_route_keys_not_forwardable(routes, job_route_table)
+        message = describe_route_keys_not_forwardable(missing)
+
+        self.assertEqual(missing, ["ANY /api/photos"])
+        self.assertIn("照片函式", message)
+        self.assertIn("任務服務", message)
+        self.assertIn("「ANY /api/photos」", message)
+        self.assertIn(UNKNOWN_ROUTE_EVENT, message)
+
+        matching_routes = [TemplateRoute("PhotosRoute", "POST /api/photos", PHOTO_EXPORT)]
+        self.assertEqual(find_route_keys_not_forwardable(matching_routes, job_route_table), [])
+        routes_without_photo_function = [TemplateRoute("JobStatusRoute", "GET /api/jobs/{job_id}", JOB_SERVICE_EXPORT)]
+        self.assertEqual(find_route_keys_not_forwardable(routes_without_photo_function, job_route_table), [])
+
 
 class TemplateAndRouteTableTests(unittest.TestCase):
     """真實的 API Gateway 模板與兩個服務的路由對照表：模板接到服務的路由，路由鍵都要在對照表裡"""
@@ -1267,6 +1329,17 @@ class TemplateAndRouteTableTests(unittest.TestCase):
             with self.subTest(service=service.name):
                 missing = find_missing_route_keys(routes, service.export_name, service.route_table)
                 self.assertEqual(missing, [], describe_missing_route_keys(service.name, missing))
+
+    def test_job_service_handles_every_route_key_the_photo_function_forwards(self):
+        """模板接到照片函式的每個路由鍵，都是任務服務路由對照表的鍵：照片函式把事件原樣轉給任務服務，由它以 routeKey 分派
+
+        不要求模板一定有接到照片函式的路由：change 05 把 POST /api/photos 改接任務服務之後就沒有了，
+        那時這條路由由 test_route_table_has_every_template_route_key 比對。
+        """
+        routes = load_template_routes()
+
+        missing = find_route_keys_not_forwardable(routes, job_routes._ROUTES)
+        self.assertEqual(missing, [], describe_route_keys_not_forwardable(missing))
 
 
 class PathParameterHelperTests(unittest.TestCase):

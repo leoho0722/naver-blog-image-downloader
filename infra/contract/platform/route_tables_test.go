@@ -265,6 +265,8 @@ def handle_http_event(event: dict, context: Any) -> dict:
 // 每條路由都必須讀得出 RouteKey，以及 Target 指向的整合；整合的 IntegrationUri 必須是 Fn::ImportValue 加上「<環境>-<名稱>」，
 // 而且名稱必須是四個已知的函式 ARN 匯出之一：讀不出來，或匯入其他名稱 (模板新增了別的函式)，都算失敗，提醒要決定新函式要不要納入比對。
 // 匯入任務服務或打包服務匯出名稱的路由，路由鍵必須在對應那支檔案的對照表裡；對照表多出來的路由鍵允許 (路由要先在後端加上、再讓平台接進來)。
+// 匯入照片函式匯出名稱的路由，路由鍵也必須在任務服務的對照表裡：後端 3.0.0 起照片函式把收到的整個事件原樣轉給任務服務，由任務服務以 routeKey 分派。
+// 不要求一定有接到照片函式的路由：change 05 把 POST /api/photos 改接任務服務之後就沒有了，那時由任務服務的比對涵蓋。
 func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 	tableKeys := make(map[string][]string, len(routeTableServices))
 	for _, service := range routeTableServices {
@@ -280,6 +282,8 @@ func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 			}
 
 			routeKeysByExport := make(map[string][]string)
+			// photoFunctionRouteKeys 是接到照片函式的路由鍵：照片函式把事件原樣轉給任務服務，所以要和任務服務的對照表比對。
+			var photoFunctionRouteKeys []string
 			for _, routeID := range slices.Sorted(maps.Keys(view.Active)) {
 				if view.Active[routeID].Type != routeResourceType {
 					continue
@@ -291,7 +295,9 @@ func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 				}
 				switch exportName {
 				case pythonArnExport:
-					// 照片函式 (Python) 用請求的 rawPath 與 @route 裝飾器比對路由，不用 routeKey 分派，沒有 _ROUTES 對照表可以比對，所以不在這裡檢查。
+					// 照片函式 (Python) 用請求的 rawPath 與 @route 裝飾器比對路由，沒有自己的 _ROUTES 對照表；
+					// 但它把收到的事件原樣轉給任務服務 (後端 3.0.0 起)，任務服務以事件的 routeKey 查自己的 _ROUTES，所以路由鍵另外和任務服務的對照表比對。
+					photoFunctionRouteKeys = append(photoFunctionRouteKeys, routeKey)
 				case goArnExport:
 					// AI 解析器 (Go 函式) 的路由由 apps/backend-go/infra_contract_test.go 比對，這裡不重複檢查。
 				default:
@@ -304,6 +310,17 @@ func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 					}
 					routeKeysByExport[exportName] = append(routeKeysByExport[exportName], routeKey)
 				}
+			}
+
+			var notForwardable []string
+			for _, routeKey := range photoFunctionRouteKeys {
+				if !slices.Contains(tableKeys[jobServiceArnExport], routeKey) {
+					notForwardable = append(notForwardable, routeKey)
+				}
+			}
+			if len(notForwardable) > 0 {
+				slices.Sort(notForwardable)
+				t.Errorf("環境 %s：模板接到照片函式 (匯入 %s-%s) 的路由鍵 %q 不在任務服務的路由對照表 (%s 的 _ROUTES) 裡：照片函式把收到的事件原樣轉給任務服務，任務服務以事件的 routeKey 找處理函式，對不上時每一筆提交都會回 404 並印 http_route_unknown，模板的路由鍵要和任務服務的對照表逐字相同", environment, environment, pythonArnExport, notForwardable, JobServiceRoutesFile)
 			}
 
 			for _, service := range routeTableServices {

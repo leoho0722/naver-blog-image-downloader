@@ -12,7 +12,9 @@ Idempotency-Key、建立任務、派送擷取 worker 與所有回應碼的規則
   這時任務服務沒有建立任何東西，Web 以同一把 Idempotency-Key 重送是安全的
 - 其他呼叫失敗（函式執行失敗、回傳的內容不是 JSON 物件、逾時、連線錯誤、其他 AWS 錯誤）：
   任務服務可能已經建立任務，照片函式無法判斷，所以讓這次呼叫以函式錯誤結束（API Gateway 回 500），
-  outcome 是失敗的分類（workers.ServiceCallFailure 的 kind）；重送同一把 key 會得到原本任務的結果，不會重複建立
+  outcome 是失敗的分類（workers.ServiceCallFailure 的 kind）；重送同一把 key 會得到原本任務的結果，不會重複建立。
+  但 Web 對 500 不自動重送，使用者手動重送會產生新的 key，任務服務若已經建立了任務，就會多一個任務、多擷取一次
+  （接受的取捨，change 05 讓 API Gateway 直接接任務服務之後，這一段轉送消失）
 - 回傳的是 JSON 物件、卻沒有整數的 statusCode：不能當成 HTTP 回應交出去，一樣以函式錯誤結束，outcome 是 malformed_response
 - 環境變數 JOB_SERVICE_FUNCTION_NAME 沒設定或是空字串：不呼叫任何函式，以函式錯誤結束，outcome 是 not_configured
 
