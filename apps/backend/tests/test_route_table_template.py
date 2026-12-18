@@ -5,6 +5,10 @@
 找處理函式。模板 infra/platform/api-gateway.yaml 接到這兩支函式的每一條路由，路由鍵都必須和對照表的某個鍵逐字相同；
 對不上的話，上線後那條路由的請求會落入未知路由，回 404「未知的路徑」，只有 http_route_unknown 紀錄看得到。
 
+模板的每條路由都必須匯入三個已知的函式匯出之一：任務服務與打包服務（要和路由對照表比對），
+以及 AI 解析器（只認得、不比對）。照片函式（PythonFunctionArn）不接任何 API 路由：
+匯入它的路由，和匯入其他不認得的名稱一樣，解析時直接失敗。
+
 誰擋下哪一種錯誤：
 - 這個測試由 Backend CI 執行，擋下「只改 Python」的 PR，例如移除或改名對照表的鍵，而模板仍在使用它。
 - 「只改模板」的 PR（例如改了路由鍵，或在後端之前先加路由）由 infra/contract/platform/route_tables_test.go 擋下，
@@ -22,6 +26,8 @@
 - 解析函式的固定字串案例：每種讀不出來的寫法各一個，另有一個成功案例
 - 不是空轉的檢查：真實模板解析得出路由，兩個服務的對照表都不是空的，而且每個服務在模板裡都至少有一條路由匯入它的函式
 - 單向比對：真實模板與兩個服務的路由對照表，各服務一個子測試
+- 範例表逐列寫死：spec 範例表「Route tables compared per service」的四列（服務、匯出、路由鍵、處理函式讀的路徑參數名稱）
+  寫死在測試裡，逐列確認模板、對照表與處理函式三方都對得上，不從模板或對照表推出來
 - 路徑參數名比對：對照表的每一個鍵（包含模板還沒用到的鍵）各送一個 HTTP 事件進該服務的公開入口，
   確認處理函式從 pathParameters 讀取的名稱，剛好等於路由鍵大括號裡寫的名稱；鍵沒有大括號時，處理函式不能讀任何路徑參數
 - 對照表原始碼的寫法：用平台合約測試逐行讀的規則，檢查兩支路由檔的 _ROUTES 區塊，讀到的鍵要和執行時的對照表鍵依序相同
@@ -73,7 +79,7 @@ JOB_SERVICE_EXPORT = "JobServiceFunctionArn"
 # 打包服務函式在模板裡的匯出名稱
 PACKAGER_EXPORT = "PackagerFunctionArn"
 
-# 照片函式（Python 原函式）在模板裡的匯出名稱
+# 照片函式（Python 原函式）的匯出名稱：照片函式不接任何 API 路由，任何路由匯入它都算失敗
 PHOTO_EXPORT = "PythonFunctionArn"
 
 # AI 解析器（Go 函式）在模板裡的匯出名稱
@@ -84,15 +90,11 @@ COMPARED_EXPORTS = frozenset({JOB_SERVICE_EXPORT, PACKAGER_EXPORT})
 
 # 認得但不比對的匯出名稱，值是不比對的原因；原因只是說明，組成已知名稱時只用它的鍵
 SKIPPED_EXPORT_REASONS = {
-    PHOTO_EXPORT: (
-        "照片函式用 rawPath 與 @route 比對請求，不用 routeKey，沒有自己的路由對照表；"
-        "它轉送給任務服務的路由鍵另外和任務服務的對照表比對（find_route_keys_not_forwardable）"
-    ),
     AI_EXPORT: "AI 路由由 apps/backend-go/infra_contract_test.go 比對",
 }
 
-# 模板裡每條路由的整合都必須匯入其中一個名稱：要比對的兩個加上不比對的兩個。
-# 出現第五個名稱時解析會失敗，逼人決定新的函式要不要納入比對
+# 模板裡每條路由的整合都必須匯入其中一個名稱：要比對的兩個加上不比對的一個。
+# 出現第四個名稱時解析會失敗（照片函式的 PythonFunctionArn 也一樣，它不接任何 API 路由），逼人決定新的函式要不要納入比對
 KNOWN_EXPORTS = COMPARED_EXPORTS | frozenset(SKIPPED_EXPORT_REASONS)
 
 # Target 必須寫成 !Sub "integrations/${<整合的邏輯名稱>}"，字串用雙引號或單引號都可以（前後要同一種），
@@ -185,6 +187,31 @@ SERVICE_ROUTE_TABLES = (
         route_table=package_routes._ROUTES,
         source_file=Path(package_routes.__file__),
     ),
+)
+
+
+@dataclass(frozen=True)
+class RouteTableExample:
+    """spec 範例表「Route tables compared per service」的一列：值都是寫死的，不從模板或對照表推出來"""
+
+    # 服務名稱，寫在失敗訊息裡，例如「任務服務」
+    service_name: str
+    # 這條路由的整合匯入的函式匯出名稱（${Environment}- 之後的部分），例如 JobServiceFunctionArn
+    export_name: str
+    # 模板與服務的路由對照表共用的路由鍵，例如 GET /api/jobs/{job_id}
+    route_key: str
+    # 處理函式從 pathParameters 讀取的名稱；路由鍵沒有大括號時是空集合
+    path_parameter_names: frozenset[str]
+
+
+# spec 範例表「Route tables compared per service」的四列，逐列寫死：
+# 值直接抄自 spec，不引用上面的匯出名稱常數，也不從 SERVICE_ROUTE_TABLES 或模板推出來，
+# 這樣模板與對照表（甚至上面的常數）被一起改錯時，這個測試仍會失敗
+ROUTE_TABLE_EXAMPLES = (
+    RouteTableExample("任務服務", "JobServiceFunctionArn", "POST /api/photos", frozenset()),
+    RouteTableExample("任務服務", "JobServiceFunctionArn", "GET /api/jobs/{job_id}", frozenset({"job_id"})),
+    RouteTableExample("打包服務", "PackagerFunctionArn", "POST /api/packages", frozenset()),
+    RouteTableExample("打包服務", "PackagerFunctionArn", "GET /api/packages/{package_id}", frozenset({"package_id"})),
 )
 
 
@@ -443,7 +470,7 @@ def _parse_route(name: str, fields: list[_Entry], resources: Mapping[str, list[_
 
     Raises:
         TemplateParseError: 路由或整合帶 Condition、讀不出路由鍵、Target 不是 !Sub "integrations/${...}"、
-            Target 指向的整合不存在、整合沒有可辨識的匯入，或匯入的名稱不在已知的四個之內
+            Target 指向的整合不存在、整合沒有可辨識的匯入，或匯入的名稱不在已知的三個之內
     """
     if _find_entry(fields, "Condition") is not None:
         raise _parse_error(
@@ -497,7 +524,7 @@ def _parse_route(name: str, fields: list[_Entry], resources: Mapping[str, list[_
         known_names = "、".join(sorted(KNOWN_EXPORTS))
         raise _parse_error(
             f"路由 {name} 的整合 {integration_name} 匯入了這個測試不認得的函式匯出 {export_name}，",
-            f"目前只認得 {known_names}。",
+            f"目前只認得 {known_names}（照片函式的 {PHOTO_EXPORT} 不接任何 API 路由，路由不能匯入它）。",
             "請決定這個新函式要不要納入路由鍵的比對，再更新這個測試的已知名稱。",
         )
     return TemplateRoute(name, route_key, export_name)
@@ -562,42 +589,6 @@ def find_missing_route_keys(
     """
     template_keys = {route.route_key for route in routes if route.export_name == export_name}
     return sorted(template_keys - set(route_table))
-
-
-def find_route_keys_not_forwardable(routes: Iterable[TemplateRoute], job_route_table: Collection[str]) -> list[str]:
-    """找出模板接到照片函式的路由鍵之中，任務服務的路由對照表沒有的那些
-
-    後端 3.0.0 起，照片函式不讀請求，把 API Gateway 送來的整個事件原樣轉給任務服務，
-    任務服務再以事件的 routeKey 查 routes.jobs 的 _ROUTES。照片函式自己用 rawPath 與 method 找處理函式，
-    所以模板的路由鍵寫成別的樣子（例如 ANY /api/photos）時，照片函式照樣轉送，任務服務卻對每一筆提交回 404。
-    模板沒有任何路由接到照片函式時（change 05 把 POST /api/photos 改接任務服務之後就是這樣）回空清單，
-    那時這條路由改由一般的服務比對（find_missing_route_keys）涵蓋。
-
-    Args:
-        routes: 模板解析出的路由
-        job_route_table: 任務服務的路由對照表（鍵是 routeKey）
-
-    Returns:
-        任務服務的對照表缺少的路由鍵，排序後回傳；都有時是空清單
-    """
-    return find_missing_route_keys(routes, PHOTO_EXPORT, job_route_table)
-
-
-def describe_route_keys_not_forwardable(missing_keys: Iterable[str]) -> str:
-    """寫出照片函式轉送的路由鍵不在任務服務對照表裡的失敗訊息
-
-    Args:
-        missing_keys: 任務服務的對照表缺少的路由鍵
-
-    Returns:
-        正體中文的失敗訊息，路由鍵排序後列出
-    """
-    key_text = "、".join(f"「{key}」" for key in sorted(missing_keys))
-    return (
-        f"模板接到照片函式（{PHOTO_EXPORT}）的路由鍵 {key_text} 不在任務服務的路由對照表（routes.jobs 的 _ROUTES）裡："
-        "照片函式把收到的事件原樣轉給任務服務，任務服務以事件的 routeKey 找處理函式，"
-        f"對不上時每一筆提交都會回 404 並印 {UNKNOWN_ROUTE_EVENT}。模板的路由鍵要和任務服務的對照表逐字相同。"
-    )
 
 
 def describe_missing_route_keys(service_name: str, missing_keys: Iterable[str]) -> str:
@@ -703,6 +694,36 @@ def describe_service_without_template_route(service_name: str, export_name: str)
     return "".join(parts)
 
 
+def send_route_event(
+    test_case: unittest.TestCase,
+    service: ServiceRouteTable,
+    route_key: str,
+) -> tuple[Any, RecordingPathParameters, str]:
+    """送一個該路由鍵的 HTTP 事件進服務的公開入口
+
+    事件的 routeKey 是這個路由鍵，請求內容是 None；pathParameters 是記錄用的 dict，鍵與值都是路由鍵大括號裡的名稱。
+    後端接上記憶體替身（S3 與 Lambda），不連真的 AWS。只有交給入口的這一次呼叫，標準輸出會被擷取下來。
+
+    Args:
+        test_case: 目前執行的測試，替身接上後端時用它在測試結束時還原
+        service: 要送進哪個服務的公開入口
+        route_key: 路由鍵，例如 GET /api/jobs/{job_id}
+
+    Returns:
+        (入口的回應, 記錄用的路徑參數, 這一次呼叫印到標準輸出的文字)
+    """
+    method, path = route_key.split(" ", 1)
+    parameters = RecordingPathParameters(path_parameter_names(route_key))
+    event = api_request(None, path=path, method=method, route_key=route_key)
+    # 事件裡放的是記錄用的物件本身，不是複本，處理函式讀取時才記得到
+    event["pathParameters"] = parameters
+    backend = install_backend_fakes(test_case)
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        response = backend.handle_event_at(service.entry, event)
+    return response, parameters, output.getvalue()
+
+
 def _layout_error(*parts: str) -> RouteTableLayoutError:
     """把說明接成一則例外，最後固定附上「平台合約測試也逐行讀這個區塊，寫法要兩邊一起同步」的提醒
 
@@ -788,7 +809,7 @@ def describe_route_table_keys_mismatch(path: str, source_keys: list[str], runtim
 
 
 # 一份有效的最小模板：頂層有 Parameters 與 Outputs，Resources 裡有三條路由。
-# 照片路由的呼叫權限匯入的是別的函式，解析不能拿它判斷；任務路由寫在它的整合前面，路由鍵加引號並帶行尾註解；
+# 提交路由的呼叫權限匯入的是別的函式（Go 函式），解析不能拿它判斷；狀態路由寫在它的整合前面，路由鍵加引號並帶行尾註解；
 # 階段資源有巢狀內容與帶引號的鍵，解析要略過
 VALID_TEMPLATE = """\
 AWSTemplateFormatVersion: "2010-09-09"
@@ -799,14 +820,16 @@ Parameters:
 
 # 頂層的整行註解不是資源
 Resources:
-  # 照片函式的整合
+  # 任務服務的提交整合
   PhotosIntegration:
     Type: AWS::ApiGatewayV2::Integration
+    DependsOn:
+      - PhotosInvokePermission
     Properties:
       ApiId: !Ref HttpApi
       IntegrationType: AWS_PROXY
       IntegrationUri:
-        Fn::ImportValue: !Sub "${Environment}-PythonFunctionArn"
+        Fn::ImportValue: !Sub "${Environment}-JobServiceFunctionArn"
 
   # 呼叫權限的 FunctionName 也有 Fn::ImportValue，但匯入的是別的函式
   PhotosInvokePermission:
@@ -943,7 +966,7 @@ Resources:
       Target: !Sub "integrations/${BrokenIntegration}"
 """
 
-# 整合匯入了四個已知名稱以外的函式匯出
+# 整合匯入了三個已知名稱以外的函式匯出
 UNKNOWN_EXPORT_TEMPLATE = """\
 Resources:
   NewFunctionIntegration:
@@ -957,6 +980,22 @@ Resources:
     Properties:
       RouteKey: GET /api/new/{new_id}
       Target: !Sub "integrations/${NewFunctionIntegration}"
+"""
+
+# 整合匯入了照片函式的匯出（PythonFunctionArn）：照片函式不接任何 API 路由，不是已知名稱
+PHOTO_FUNCTION_EXPORT_TEMPLATE = """\
+Resources:
+  PhotoFunctionIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      IntegrationUri:
+        Fn::ImportValue: !Sub "${Environment}-PythonFunctionArn"
+
+  PhotoFunctionRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      RouteKey: POST /api/photos
+      Target: !Sub "integrations/${PhotoFunctionIntegration}"
 """
 
 # 路由帶 Condition
@@ -1149,7 +1188,7 @@ class ParseTemplateRoutesTests(unittest.TestCase):
         self.assertEqual(
             routes,
             [
-                TemplateRoute("PhotosRoute", "POST /api/photos", "PythonFunctionArn"),
+                TemplateRoute("PhotosRoute", "POST /api/photos", "JobServiceFunctionArn"),
                 TemplateRoute("JobStatusRoute", "GET /api/jobs/{job_id}", "JobServiceFunctionArn"),
                 TemplateRoute("PackageCreateRoute", "POST /api/packages", "PackagerFunctionArn"),
             ],
@@ -1207,8 +1246,20 @@ class ParseTemplateRoutesTests(unittest.TestCase):
         self.assert_parse_error(NO_IMPORT_TEMPLATE, "BrokenRoute", "BrokenIntegration", "IntegrationUri")
 
     def test_reject_unknown_export_name(self):
-        """(d) 匯入名稱不是四個已知名稱之一時失敗，訊息寫出路由與匯入名稱，並說要決定新函式要不要納入比對"""
+        """(d) 匯入名稱不是三個已知名稱之一時失敗，訊息寫出路由與匯入名稱，並說要決定新函式要不要納入比對"""
         self.assert_parse_error(UNKNOWN_EXPORT_TEMPLATE, "NewFunctionRoute", "NewFunctionArn", "納入")
+
+    # spectra-scenario: infrastructure-environments / Reject a template route that imports an unknown function export
+    def test_reject_route_that_imports_the_photo_function_export(self):
+        """(d) 路由匯入照片函式的匯出（PythonFunctionArn）時失敗：照片函式不接任何 API 路由，訊息寫出路由與匯入名稱"""
+        self.assertNotIn(PHOTO_EXPORT, KNOWN_EXPORTS)
+
+        self.assert_parse_error(
+            PHOTO_FUNCTION_EXPORT_TEMPLATE,
+            "PhotoFunctionRoute",
+            PHOTO_EXPORT,
+            "不接任何 API 路由",
+        )
 
     def test_reject_route_with_condition(self):
         """(e) 路由帶 Condition 時失敗：逐行解析不求值條件"""
@@ -1237,10 +1288,10 @@ class RouteKeyComparisonTests(unittest.TestCase):
         )
 
     def test_only_compare_routes_that_import_the_service_export(self):
-        """只比對匯入該服務函式的路由：匯入別的函式（例如照片函式）的路由鍵不算這個服務缺少"""
+        """只比對匯入該服務函式的路由：匯入別的函式（例如 AI 解析器）的路由鍵不算這個服務缺少"""
         routes = [
             TemplateRoute("JobStatusRoute", "GET /api/jobs/{job_id}", JOB_SERVICE_EXPORT),
-            TemplateRoute("PhotosRoute", "POST /api/photos", PHOTO_EXPORT),
+            TemplateRoute("AiAgentRoute", "POST /api/photos/agent", AI_EXPORT),
             TemplateRoute("PackageCreateRoute", "POST /api/packages", PACKAGER_EXPORT),
         ]
 
@@ -1262,29 +1313,6 @@ class RouteKeyComparisonTests(unittest.TestCase):
         self.assertIn("「GET /api/jobs/{job_id}」、「GET /api/jobs/{job_id}/b」", message)
         self.assertIn("新增路由要先合併後端、再合併平台", message)
         self.assertIn("移除路由要先合併平台、再合併後端", message)
-
-    def test_find_photo_function_route_key_that_the_job_service_does_not_handle(self):
-        """接到照片函式的路由鍵要在任務服務的對照表裡：寫成 ANY /api/photos 時找得出來，失敗訊息寫出照片函式、任務服務與紀錄名稱；
-        只比對接到照片函式的路由，沒有任何路由接到照片函式時是空清單"""
-        job_route_table = {"GET /api/jobs/{job_id}", "POST /api/photos"}
-        routes = [
-            TemplateRoute("PhotosRoute", "ANY /api/photos", PHOTO_EXPORT),
-            TemplateRoute("PackageCreateRoute", "POST /api/packages", PACKAGER_EXPORT),
-        ]
-
-        missing = find_route_keys_not_forwardable(routes, job_route_table)
-        message = describe_route_keys_not_forwardable(missing)
-
-        self.assertEqual(missing, ["ANY /api/photos"])
-        self.assertIn("照片函式", message)
-        self.assertIn("任務服務", message)
-        self.assertIn("「ANY /api/photos」", message)
-        self.assertIn(UNKNOWN_ROUTE_EVENT, message)
-
-        matching_routes = [TemplateRoute("PhotosRoute", "POST /api/photos", PHOTO_EXPORT)]
-        self.assertEqual(find_route_keys_not_forwardable(matching_routes, job_route_table), [])
-        routes_without_photo_function = [TemplateRoute("JobStatusRoute", "GET /api/jobs/{job_id}", JOB_SERVICE_EXPORT)]
-        self.assertEqual(find_route_keys_not_forwardable(routes_without_photo_function, job_route_table), [])
 
 
 class TemplateAndRouteTableTests(unittest.TestCase):
@@ -1330,16 +1358,63 @@ class TemplateAndRouteTableTests(unittest.TestCase):
                 missing = find_missing_route_keys(routes, service.export_name, service.route_table)
                 self.assertEqual(missing, [], describe_missing_route_keys(service.name, missing))
 
-    def test_job_service_handles_every_route_key_the_photo_function_forwards(self):
-        """模板接到照片函式的每個路由鍵，都是任務服務路由對照表的鍵：照片函式把事件原樣轉給任務服務，由它以 routeKey 分派
+    # spectra-scenario: infrastructure-environments / Accept matching templates and route tables / Route tables compared per service
+    def test_each_example_route_is_wired_through_template_route_table_and_handler(self):
+        """範例表的每一列都用寫死的值，逐列確認模板、服務的路由對照表與處理函式三方對得上
 
-        不要求模板一定有接到照片函式的路由：change 05 把 POST /api/photos 改接任務服務之後就沒有了，
-        那時這條路由由 test_route_table_has_every_template_route_key 比對。
+        每一列確認三件事：模板有這個路由鍵，而且匯入表中的匯出；該服務的對照表有這個鍵；
+        經服務入口送一個該路由鍵的事件，處理函式讀的路徑參數名稱剛好等於表中的值。
+
+        和 test_route_table_has_every_template_route_key、
+        test_handler_reads_exactly_the_path_parameter_names_in_its_route_key 不同：
+        那兩個測試要比對的值是從模板或對照表推出來的，模板與對照表被一起改錯
+        （例如 POST /api/photos 又被改接到別的函式，或兩邊同時改了路由鍵）時仍會通過；
+        這個測試的期望值寫死在 ROUTE_TABLE_EXAMPLES，不會跟著一起變。
+        服務只用寫死的匯出名稱，從 SERVICE_ROUTE_TABLES 找出公開入口與對照表。
         """
         routes = load_template_routes()
+        services_by_export = {service.export_name: service for service in SERVICE_ROUTE_TABLES}
 
-        missing = find_route_keys_not_forwardable(routes, job_routes._ROUTES)
-        self.assertEqual(missing, [], describe_route_keys_not_forwardable(missing))
+        for example in ROUTE_TABLE_EXAMPLES:
+            with self.subTest(service=example.service_name, route_key=example.route_key):
+                template_exports = [route.export_name for route in routes if route.route_key == example.route_key]
+                self.assertEqual(
+                    template_exports,
+                    [example.export_name],
+                    f"模板裡路由鍵 {example.route_key} 應該剛好有一條路由，而且匯入 {example.export_name}（{example.service_name}）",
+                )
+
+                self.assertIn(
+                    example.export_name,
+                    services_by_export,
+                    f"沒有任何服務的路由對照表對應到 {example.export_name}（{example.service_name}）",
+                )
+                service = services_by_export[example.export_name]
+                self.assertIn(
+                    example.route_key,
+                    service.route_table,
+                    f"{example.service_name}的路由對照表沒有路由鍵 {example.route_key}",
+                )
+
+                response, parameters, output = send_route_event(self, service, example.route_key)
+
+                self.assertIsInstance(response, dict)
+                self.assertIn("statusCode", response)
+                self.assertNotIn("未知的路徑", str(response_body(response)))
+                self.assertEqual(
+                    event_json_lines(output, UNKNOWN_ROUTE_EVENT),
+                    [],
+                    f"路由鍵 {example.route_key} 的事件被當成未知路由，模板與對照表的路由名稱對不上",
+                )
+                self.assertEqual(
+                    parameters.read_keys,
+                    set(example.path_parameter_names),
+                    describe_path_parameter_mismatch(
+                        example.route_key,
+                        example.path_parameter_names,
+                        parameters.read_keys,
+                    ),
+                )
 
 
 class PathParameterHelperTests(unittest.TestCase):
@@ -1384,34 +1459,6 @@ class PathParameterHelperTests(unittest.TestCase):
 class PathParameterNameTests(unittest.TestCase):
     """處理函式讀取的路徑參數名：經服務的公開入口送入 HTTP 事件，從事件的 pathParameters 觀察處理函式讀了哪些名稱"""
 
-    def send_route_event(
-        self,
-        service: ServiceRouteTable,
-        route_key: str,
-    ) -> tuple[Any, RecordingPathParameters, str]:
-        """送一個該路由鍵的 HTTP 事件進服務的公開入口
-
-        事件的 routeKey 是這個路由鍵，請求內容是 None；pathParameters 是記錄用的 dict，鍵與值都是路由鍵大括號裡的名稱。
-        後端接上記憶體替身（S3 與 Lambda），不連真的 AWS。只有交給入口的這一次呼叫，標準輸出會被擷取下來。
-
-        Args:
-            service: 要送進哪個服務的公開入口
-            route_key: 路由鍵，例如 GET /api/jobs/{job_id}
-
-        Returns:
-            (入口的回應, 記錄用的路徑參數, 這一次呼叫印到標準輸出的文字)
-        """
-        method, path = route_key.split(" ", 1)
-        parameters = RecordingPathParameters(path_parameter_names(route_key))
-        event = api_request(None, path=path, method=method, route_key=route_key)
-        # 事件裡放的是記錄用的物件本身，不是複本，處理函式讀取時才記得到
-        event["pathParameters"] = parameters
-        backend = install_backend_fakes(self)
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            response = backend.handle_event_at(service.entry, event)
-        return response, parameters, output.getvalue()
-
     # spectra-scenario: infrastructure-environments / Reject a handler that reads a different path parameter name
     def test_handler_reads_exactly_the_path_parameter_names_in_its_route_key(self):
         """對照表的每一個鍵（包含模板還沒用到的）各送一個事件：處理函式讀取的名稱剛好等於路由鍵大括號裡的名稱
@@ -1423,7 +1470,7 @@ class PathParameterNameTests(unittest.TestCase):
         for service in SERVICE_ROUTE_TABLES:
             for route_key in list(service.route_table):
                 with self.subTest(route_key=route_key):
-                    response, parameters, output = self.send_route_event(service, route_key)
+                    response, parameters, output = send_route_event(self, service, route_key)
                     expected_names = set(path_parameter_names(route_key))
 
                     self.assertIsInstance(response, dict)

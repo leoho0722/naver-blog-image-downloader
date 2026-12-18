@@ -17,9 +17,6 @@ const (
 	// environmentExportPrefix 是 export 名稱與匯入名稱在模板裡 (Fn::Sub 的樣板字串) 一律以它開頭的部分：
 	// 環境名稱由 Environment 參數帶入，不寫死 test 或 prod，接在後面的才是「名稱」本身。
 	environmentExportPrefix = "${Environment}-"
-	// pythonArnOutput 是 photo-resources 模板裡提供 Python 函式 ARN 的輸出名稱，
-	// API Gateway 的 Python 路由 (整合與呼叫權限) 靠匯入它的 export 才能指向 Python 函式。
-	pythonArnOutput = "PythonFunctionArn"
 )
 
 // loadTemplateAt 載入 relativePath (以 repo 根目錄起算) 的 CloudFormation 模板，找不到或解析失敗時讓測試立刻失敗。
@@ -191,8 +188,7 @@ type exportProvider struct {
 
 // TestAPIGatewayImportsMatchExportedNames 確認 API Gateway 匯入的函式 ARN，另一邊真的有人 export：
 // API Gateway 模板匯入的每個名稱，都必須是 photo-resources、photo-storage 或 AI 解析器三份模板其中一份輸出的 export 名稱
-// (三邊都寫成 !Sub "${Environment}-<名稱>")；AI 解析器模板輸出的名稱 (Go 函式 ARN) 由 infra/contract/aiparser 檢查它與 AI 解析器模板的對應，
-// 而且 photo-resources 輸出的 PythonFunctionArn 確實被 API Gateway 匯入 (Python 路由不會因為少了匯入而默默消失)。
+// (三邊都寫成 !Sub "${Environment}-<名稱>")；AI 解析器模板輸出的名稱 (Go 函式 ARN) 由 infra/contract/aiparser 檢查它與 AI 解析器模板的對應。
 // 各模板輸出的名稱都是從模板的 Outputs 讀出來的，不寫死名稱。
 // 另外也會檢查三個提供方 (photo-resources、photo-storage 與 AI 解析器) 的匯出名稱兩兩不重複：同一個名稱不能被兩邊同時 export。
 // photo-storage 匯出的儲存桶名稱 (PhotoBucketName) 是給 photo-resources 匯入的，不被 API Gateway 匯入也不算問題
@@ -258,27 +254,6 @@ func TestAPIGatewayImportsMatchExportedNames(t *testing.T) {
 	for _, provider := range providers {
 		for _, problem := range conditionalImportProblems(provider.Path, imported, provider.Conditional) {
 			t.Error(problem)
-		}
-	}
-
-	// photo-resources 輸出的 PythonFunctionArn 必須被 API Gateway 匯入。
-	pythonOutput, declared := photoResources.Outputs[pythonArnOutput]
-	if !declared {
-		t.Errorf("%s 沒有輸出 %s：API Gateway 的 Python 路由匯入的函式 ARN 沒有提供方", PhotoResourcesTemplate, pythonArnOutput)
-		return
-	}
-	if pythonOutput.ExportName == nil {
-		t.Errorf("%s 的輸出 %s 沒有 export：API Gateway 匯入不到 Python 函式的 ARN", PhotoResourcesTemplate, pythonArnOutput)
-		return
-	}
-	// export 名稱的寫法不合規定時，exportedNames 已經回報錯誤，所以這裡只處理寫法正確的 export (帶條件的 export 也在內，它若被匯入，問題由 conditionalImportProblems 回報)。
-	for exportName, outputName := range photoExports {
-		if outputName != pythonArnOutput {
-			continue
-		}
-		if _, isImported := imported[exportName]; !isImported {
-			t.Errorf("%s 輸出 %s 的 export 名稱是 %s%s，但 %s 沒有匯入它：API Gateway 的 Python 路由不會指向 Python 函式",
-				PhotoResourcesTemplate, pythonArnOutput, environmentExportPrefix, exportName, APIGatewayTemplate)
 		}
 	}
 }

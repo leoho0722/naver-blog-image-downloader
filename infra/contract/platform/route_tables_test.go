@@ -92,7 +92,7 @@ type routeTableService struct {
 }
 
 // routeTableServices 是要和模板比對的服務：任務服務與打包服務各一筆。
-// 照片函式 (PythonFunctionArn) 與 AI 解析器 (GoFunctionArn) 不在裡面，原因寫在 TestAPIGatewayRoutesMatchServiceRouteTables。
+// AI 解析器 (GoFunctionArn) 不在裡面，原因寫在 TestAPIGatewayRoutesMatchServiceRouteTables；照片函式 (PythonFunctionArn) 不接任何路由，匯入它的路由會讓測試失敗。
 var routeTableServices = []routeTableService{
 	{"任務服務", jobServiceArnExport, JobServiceRoutesFile},
 	{"打包服務", packagerArnExport, PackagerRoutesFile},
@@ -263,10 +263,9 @@ def handle_http_event(event: dict, context: Any) -> dict:
 // TestAPIGatewayRoutesMatchServiceRouteTables 對測試與正式兩個環境，確認模板裡接到任務服務與打包服務的每條路由，路由鍵都在該服務的 Python 路由對照表裡：
 // 先讀兩支路由檔 (見 routeTableServices) 的 _ROUTES 區塊，再逐一檢查模板在這個環境實際建立的每條路由。
 // 每條路由都必須讀得出 RouteKey，以及 Target 指向的整合；整合的 IntegrationUri 必須是 Fn::ImportValue 加上「<環境>-<名稱>」，
-// 而且名稱必須是四個已知的函式 ARN 匯出之一：讀不出來，或匯入其他名稱 (模板新增了別的函式)，都算失敗，提醒要決定新函式要不要納入比對。
+// 而且名稱必須是三個已知的函式 ARN 匯出 (任務服務、打包服務與 AI 解析器) 之一：讀不出來，或匯入其他名稱 (模板新增了別的函式)，都算失敗，提醒要決定新函式要不要納入比對。
+// 照片函式 (PythonFunctionArn) 不接任何 API 路由，匯入它和匯入其他不認得的名稱一樣算失敗。
 // 匯入任務服務或打包服務匯出名稱的路由，路由鍵必須在對應那支檔案的對照表裡；對照表多出來的路由鍵允許 (路由要先在後端加上、再讓平台接進來)。
-// 匯入照片函式匯出名稱的路由，路由鍵也必須在任務服務的對照表裡：後端 3.0.0 起照片函式把收到的整個事件原樣轉給任務服務，由任務服務以 routeKey 分派。
-// 不要求一定有接到照片函式的路由：change 05 把 POST /api/photos 改接任務服務之後就沒有了，那時由任務服務的比對涵蓋。
 func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 	tableKeys := make(map[string][]string, len(routeTableServices))
 	for _, service := range routeTableServices {
@@ -282,8 +281,6 @@ func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 			}
 
 			routeKeysByExport := make(map[string][]string)
-			// photoFunctionRouteKeys 是接到照片函式的路由鍵：照片函式把事件原樣轉給任務服務，所以要和任務服務的對照表比對。
-			var photoFunctionRouteKeys []string
 			for _, routeID := range slices.Sorted(maps.Keys(view.Active)) {
 				if view.Active[routeID].Type != routeResourceType {
 					continue
@@ -294,10 +291,6 @@ func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 					continue
 				}
 				switch exportName {
-				case pythonArnExport:
-					// 照片函式 (Python) 用請求的 rawPath 與 @route 裝飾器比對路由，沒有自己的 _ROUTES 對照表；
-					// 但它把收到的事件原樣轉給任務服務 (後端 3.0.0 起)，任務服務以事件的 routeKey 查自己的 _ROUTES，所以路由鍵另外和任務服務的對照表比對。
-					photoFunctionRouteKeys = append(photoFunctionRouteKeys, routeKey)
 				case goArnExport:
 					// AI 解析器 (Go 函式) 的路由由 apps/backend-go/infra_contract_test.go 比對，這裡不重複檢查。
 				default:
@@ -305,22 +298,11 @@ func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 						return service.Export == exportName
 					})
 					if !known {
-						t.Errorf("環境 %s：路由 %s 匯入的名稱是 %s，不是已知的四個函式 ARN 匯出 (%s、%s、%s、%s) 之一：新函式的路由要決定納不納入對照表比對，納入就在 routeTableServices 加一筆，不納入就在這個測試的 switch 寫明原因", environment, routeID, exportName, pythonArnExport, goArnExport, jobServiceArnExport, packagerArnExport)
+						t.Errorf("環境 %s：路由 %s 匯入的名稱是 %s，不是已知的三個函式 ARN 匯出 (%s、%s、%s) 之一 (照片函式的 %s 不接任何 API 路由，路由不能匯入它)：新函式的路由要決定納不納入對照表比對，納入就在 routeTableServices 加一筆，不納入就在這個測試的 switch 寫明原因", environment, routeID, exportName, goArnExport, jobServiceArnExport, packagerArnExport, pythonArnExport)
 						continue
 					}
 					routeKeysByExport[exportName] = append(routeKeysByExport[exportName], routeKey)
 				}
-			}
-
-			var notForwardable []string
-			for _, routeKey := range photoFunctionRouteKeys {
-				if !slices.Contains(tableKeys[jobServiceArnExport], routeKey) {
-					notForwardable = append(notForwardable, routeKey)
-				}
-			}
-			if len(notForwardable) > 0 {
-				slices.Sort(notForwardable)
-				t.Errorf("環境 %s：模板接到照片函式 (匯入 %s-%s) 的路由鍵 %q 不在任務服務的路由對照表 (%s 的 _ROUTES) 裡：照片函式把收到的事件原樣轉給任務服務，任務服務以事件的 routeKey 找處理函式，對不上時每一筆提交都會回 404 並印 http_route_unknown，模板的路由鍵要和任務服務的對照表逐字相同", environment, environment, pythonArnExport, notForwardable, JobServiceRoutesFile)
 			}
 
 			for _, service := range routeTableServices {
