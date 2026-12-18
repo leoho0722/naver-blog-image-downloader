@@ -889,9 +889,9 @@ The job service SHALL then read its `EXTRACTION_FUNCTION_NAME` environment varia
 - `conflict` with `field: "blog_url"`: HTTP 409 with `{"error": "這次送出與先前另一篇文章的請求衝突，請重新送出一次。"}`.
 - any other error code: HTTP 503 with `{"error": "服務暫時忙碌，請稍後再試一次。"}`.
 
-To dispatch, the job service SHALL invoke the function named by `EXTRACTION_FUNCTION_NAME` exactly once, with `InvocationType: "Event"`, with the AWS SDK's own retries turned off, and with the payload `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>}`; the worker reads the article URL from the job it claims. The outcome SHALL be classified as follows: an answer with HTTP status 202 is confirmed; an AWS error whose HTTP status is 400, 403, 404, or 413 is definitely rejected; every other outcome, including a timeout, a connection error, throttling (HTTP 429), a function update conflict (HTTP 409), a service error, an answer with a status other than 202, and any exception that the invocation itself raises, is unknown. A confirmed dispatch SHALL be answered with HTTP 202, `job_id`, and `status: "processing"`, and the job service SHALL NOT call `confirm_dispatch`: a regular job counts as accepted only when a worker claims it, and `claim` turns a repeated dispatch into `already_claimed`. A definitely rejected dispatch SHALL be followed by `reject_dispatch` for the job and answered by its `next` in the way `create`'s `accepted` and `failed` are answered, or with HTTP 503 when it returns an error. An unknown outcome SHALL be answered with HTTP 503 and SHALL leave the job `processing`, so that the same `Idempotency-Key` sent again dispatches the job again.
+To dispatch, the job service SHALL invoke the function named by `EXTRACTION_FUNCTION_NAME` exactly once, with `InvocationType: "Event"`, with the AWS SDK's own retries turned off, and with the payload `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>}`; the worker reads the article URL from the job it claims. The outcome SHALL be classified as follows: an answer with HTTP status 202 is confirmed; an AWS error whose HTTP status is 400, 403, 404, or 413 is definitely rejected; every other outcome, including a timeout, a connection error, throttling (HTTP 429), a function update conflict (HTTP 409), a service error, an answer with a status other than 202, and any exception that the invocation itself raises, is unknown. A confirmed dispatch SHALL be answered with HTTP 202, `job_id`, and `status: "processing"`, and the job service SHALL NOT call `confirm_dispatch`: a regular job counts as accepted only when a worker claims it, and `claim` turns a repeated dispatch into `already_claimed`. When `create` answered with `created: true`, a definitely rejected dispatch SHALL be followed by `reject_dispatch` for the job and answered by its `next` in the way `create`'s `accepted` and `failed` are answered, or with HTTP 503 when it returns an error. When `create` answered with `created: false`, an earlier request with the same key already reached `next: "dispatch"` and that earlier dispatch can already be queued, so a definitely rejected dispatch proves nothing about it: the job service SHALL answer it like an unknown outcome, with HTTP 503 and `{"error": "服務暫時忙碌，請稍後再試一次。"}`, SHALL NOT call `reject_dispatch` or any other job service operation for it, and SHALL leave the job `processing`. An unknown outcome SHALL be answered with HTTP 503 and SHALL leave the job `processing`, so that the same `Idempotency-Key` sent again dispatches the job again.
 
-Each HTTP 400 and 409 response, and each HTTP 503 response other than the one for an unknown dispatch outcome, SHALL be accompanied by exactly one `submit_rejected` line printed with `helper.log_event`, whatever the value of `DEBUG_MODE`, with `http_status`, the listed `reason`, `job_id` once the request has passed the checks, and `job_service_operation` and `job_service_outcome` when the reason is `job_service_rule_error`. Each dispatch that is not confirmed SHALL be accompanied by exactly one `dispatch_failure` line with `job_id`, `failure_kind` (`rejected` or `outcome_unknown`), `error_type`, and, when the AWS error has them, `error_code` and `error_http_status`. The event names, field names, and reason values SHALL be the ones the Go backend uses for the same situation, and no line SHALL contain the submitted URL, a function name or ARN, or an account ID. Every response of this route SHALL carry the headers that `response_builder.build_response` adds to every API response and SHALL NOT carry `Cache-Control`. The route SHALL read and write S3 objects only through `create` and `reject_dispatch`. Any other error outside the dispatch, such as an S3 error, SHALL end the invocation as a function error.
+Each HTTP 400 and 409 response, and each HTTP 503 response other than the ones for an unknown dispatch outcome and for a definitely rejected dispatch of a repeated submission, SHALL be accompanied by exactly one `submit_rejected` line printed with `helper.log_event`, whatever the value of `DEBUG_MODE`, with `http_status`, the listed `reason`, `job_id` once the request has passed the checks, and `job_service_operation` and `job_service_outcome` when the reason is `job_service_rule_error`. Each dispatch that is not confirmed SHALL be accompanied by exactly one `dispatch_failure` line with `job_id`, `failure_kind` (`rejected` or `outcome_unknown`), `error_type`, and, when the AWS error has them, `error_code` and `error_http_status`; a definitely rejected dispatch of a repeated submission SHALL carry `failure_kind: "rejected"`. The job service SHALL print that line as soon as the dispatch fails, before it calls `reject_dispatch` or answers, so that the line is printed even when `reject_dispatch` then ends the invocation as a function error. The event names, field names, and reason values SHALL be the ones the Go backend uses for the same situation, and no line SHALL contain the submitted URL, a function name or ARN, or an account ID. Every response of this route SHALL carry the headers that `response_builder.build_response` adds to every API response and SHALL NOT carry `Cache-Control`. The route SHALL read and write S3 objects only through `create` and `reject_dispatch`. Any other error outside the dispatch, such as an S3 error, SHALL end the invocation as a function error.
 
 #### Scenario: Accept a new regular submission
 
@@ -959,6 +959,27 @@ The valid key is `00000000-0000-4000-8000-000000000011`; the article URL is `htt
 | AWS error `ResourceConflictException` with HTTP 409 | HTTP 503 with `{"error": "服務暫時忙碌，請稍後再試一次。"}` | `processing` | one `dispatch_failure` with `failure_kind: "outcome_unknown"` |
 | read timeout | HTTP 503 with `{"error": "服務暫時忙碌，請稍後再試一次。"}` | `processing` | one `dispatch_failure` with `failure_kind: "outcome_unknown"` |
 
+#### Scenario: Keep a repeated submission processing when its dispatch is definitely rejected
+
+- **GIVEN** a stored regular job `00000000-0000-4000-8000-000000000011` that is `processing`, has `worker_claimed_at` `null`, has `blog_url` `https://blog.naver.com/fixture-user/225000000011`, and has `created_at` `1900000000` and `expires_at` `1900000480`
+- **WHEN** the job service receives `POST /api/photos` with that key and that `blog_url` at time `1900000100`, and the dispatch ends with the listed AWS error
+- **THEN** the response is HTTP 503 with `{"error": "服務暫時忙碌，請稍後再試一次。"}`, the stored job is unchanged and still `processing`, `reject_dispatch` is not called and no S3 object is written, standard output holds exactly one `dispatch_failure` line with `job_id` `00000000-0000-4000-8000-000000000011`, `failure_kind: "rejected"`, and the listed `error_code` and `error_http_status`, and no `submit_rejected` line is printed
+
+##### Example: Definite rejections of a repeated dispatch
+
+| AWS error | `error_code` | `error_http_status` |
+| --- | --- | --- |
+| `InvalidRequestContentException` with HTTP 400 | `InvalidRequestContentException` | `400` |
+| `AccessDeniedException` with HTTP 403 | `AccessDeniedException` | `403` |
+| `ResourceNotFoundException` with HTTP 404 | `ResourceNotFoundException` | `404` |
+| `RequestTooLargeException` with HTTP 413 | `RequestTooLargeException` | `413` |
+
+#### Scenario: Log a rejected dispatch before reject_dispatch fails
+
+- **GIVEN** no job `00000000-0000-4000-8000-000000000011` exists, and every S3 read or write made after `create` has stored that job fails with `AccessDenied`
+- **WHEN** the job service receives a valid submission with that key, and the dispatch ends with the AWS error `AccessDeniedException` with HTTP 403, so that the job service calls `reject_dispatch` and `reject_dispatch` raises the S3 error
+- **THEN** the invocation ends as a function error, and standard output holds exactly one `dispatch_failure` line with `job_id` `00000000-0000-4000-8000-000000000011`, `failure_kind: "rejected"`, `error_code: "AccessDeniedException"`, and `error_http_status: 403`, printed before the error ends the invocation
+
 #### Scenario: Log the reason of a rejected submission
 
 - **WHEN** the job service answers a submission with a listed response
@@ -979,9 +1000,10 @@ The valid key is `00000000-0000-4000-8000-000000000011`; the article URL is `htt
 - **WHEN** the job service receives a valid submission
 - **THEN** the invocation ends as a function error, no job is created, and no Lambda function is invoked
 
+
 <!-- @trace
-source: 02-accept-regular-jobs-in-job-service
-updated: 2026-12-18
+source: fix-regular-dispatch-and-debug-logs
+updated: 2026-12-19
 code:
   - apps/backend-go/CLAUDE.md
   - apps/backend-go/README.md
@@ -991,12 +1013,15 @@ code:
   - apps/backend/docs/README_en-US.md
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
   - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
   - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/jobs/submission.py
+  - apps/backend/src/request_body.py
   - apps/backend/src/routes/jobs.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
@@ -1009,7 +1034,12 @@ tests:
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_browser_cleanup.py
+  - apps/backend/tests/test_debug_output_scope.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_operation_contracts.py
   - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_regular_job_submission.py
