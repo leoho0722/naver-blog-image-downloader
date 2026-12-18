@@ -759,6 +759,9 @@ def sync_calls_to(backend: Backend, function_name: str) -> list:
 def mask_package_id(text: str, package_id: str | None) -> str:
     """把文字裡新建立的打包 ID 換成固定標記，讓兩個各自產生隨機 ID 的後端可以互相比對
 
+    使用者：test_body_fields_other_than_job_id_and_indices_are_ignored（同一個打包請求多帶欄位與不帶欄位，各用一個全新的後端，
+    比對兩邊的回應、S3 內容與派送的 worker），不是已移除的新舊路徑比對留下的。
+
     Args:
         text: 要處理的文字，例如 S3 的 key、保存的內容或派送的事件
         package_id: 這個後端新建立的打包 ID；沒有建立打包時是 None，文字原樣回傳
@@ -772,7 +775,11 @@ def masked_body(body: dict, package_id: str | None) -> dict:
 
 
 def storage_snapshot(backend: Backend, package_id: str | None) -> dict[str, str]:
-    """拍下 S3 目前保存的全部物件：key 對應內容，新建立的打包 ID 以標記取代"""
+    """拍下 S3 目前保存的全部物件：key 對應內容，新建立的打包 ID 以標記取代
+
+    使用者：test_body_fields_other_than_job_id_and_indices_are_ignored（同一個打包請求多帶欄位與不帶欄位，各用一個全新的後端，
+    比對兩邊的回應、S3 內容與派送的 worker），不是已移除的新舊路徑比對留下的。
+    """
     return {
         mask_package_id(key, package_id): mask_package_id(backend.s3.read_bytes(key).decode("utf-8"), package_id)
         for key in backend.s3.keys()
@@ -780,7 +787,11 @@ def storage_snapshot(backend: Backend, package_id: str | None) -> dict[str, str]
 
 
 def dispatched_workers(backend: Backend, package_id: str | None) -> list[tuple[str, str]]:
-    """列出所有派送的 worker（非同步呼叫）：被呼叫的函式與事件內容，新建立的打包 ID 以標記取代"""
+    """列出所有派送的 worker（非同步呼叫）：被呼叫的函式與事件內容，新建立的打包 ID 以標記取代
+
+    使用者：test_body_fields_other_than_job_id_and_indices_are_ignored（同一個打包請求多帶欄位與不帶欄位，各用一個全新的後端，
+    比對兩邊的回應、S3 內容與派送的 worker），不是已移除的新舊路徑比對留下的。
+    """
     return [
         (invocation.function_name, mask_package_id(json.dumps(invocation.payload, sort_keys=True), package_id))
         for invocation in backend.lambda_client.invocations

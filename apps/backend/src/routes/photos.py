@@ -16,6 +16,9 @@ Idempotency-Key、建立任務、派送擷取 worker 與所有回應碼的規則
   但 Web 對 500 不自動重送，使用者手動重送會產生新的 key，任務服務若已經建立了任務，就會多一個任務、多擷取一次
   （接受的取捨，change 05 讓 API Gateway 直接接任務服務之後，這一段轉送消失；為什麼不回 502 或 504 讓 Web 自動重送，
   見 apps/backend/CLAUDE.md 的「為什麼只有節流回 503」）
+- 事件太大：照片函式收到的事件已在 Lambda 同步呼叫的 6 MB 上限內（API Gateway 呼叫照片函式也受這個上限），
+  workers.invoke_sync 轉送時不跳脫非 ASCII 字元，內容和收到的事件大小相近；萬一仍超過，Lambda 以 RequestEntityTooLargeException 拒絕，
+  和其他 AWS 錯誤一樣以函式錯誤結束，outcome 是 invoke_error
 - 回傳的是 JSON 物件、卻沒有整數的 statusCode：不能當成 HTTP 回應交出去，一樣以函式錯誤結束，outcome 是 malformed_response
 - 環境變數 JOB_SERVICE_FUNCTION_NAME 沒設定或是空字串：不呼叫任何函式，以函式錯誤結束，outcome 是 not_configured
 
