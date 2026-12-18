@@ -217,7 +217,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 #### 背景擷取（擷取 worker）
 
-提交之後，任務服務以非同步呼叫照片函式，派送 `photos` worker（事件只帶 `job_id`；後端 2.5.0 以前的照片函式自己派送的事件還帶 `blog_url`，worker 一律忽略它）。worker 只看事件的 `job_id`，網址一律取自它認領回來的任務；任務與擷取 log 都經任務服務函式讀寫，worker 自己不讀寫 S3。每次執行依序做：
+提交之後，任務服務以非同步呼叫照片函式，派送 `photos` worker（事件只帶 `job_id`；後端 3.0.0 之前，照片函式自己派送的事件還帶 `blog_url`，worker 一律忽略它）。worker 只看事件的 `job_id`，網址一律取自它認領回來的任務；任務與擷取 log 都經任務服務函式讀寫，worker 自己不讀寫 S3。每次執行依序做：
 
 1. **認領**：以新產生的認領代號（UUID）呼叫任務服務的 `claim`。拿到任務才繼續；任務不存在、已結束、已被別的認領代號認領、已逾期，或任務服務依規則拒絕時，只印一行 `extraction_skipped`（`reason` 依序是 `job_not_processing`、`already_claimed`、`job_expired`、`claim_refused`），不擷取就正常結束。任務服務沒有並行名額時，worker 以錯誤結束，由 Lambda 重送事件；結果不明（例如函式錯誤、逾時）時，以同一個認領代號再認領一次。Lambda 重送同一個事件時得到 `already_claimed`，所以每個任務最多擷取一次：記憶體用完的文章不再有第二次機會，要等任務期限才變成失敗（#125）。
 2. **完成期限**：呼叫結束時間與任務期限較早的那個，再提早 20 秒。認領之後已經過了就不擷取，印一行 `extraction_skipped`（`finishing_deadline_passed`）並回報逾時失敗。

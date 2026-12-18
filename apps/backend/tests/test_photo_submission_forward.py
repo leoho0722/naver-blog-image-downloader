@@ -4,7 +4,7 @@
 
 POST /api/photos 的 API Gateway 事件交給照片函式的入口（app.lambda_handler），照片函式不讀本文與標頭，
 把整個事件以同步呼叫轉給任務服務，再原樣回傳任務服務的回應。S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS，
-時間一律用固定時鐘；斷言的有回應、任務服務收到的事件、保存的任務、派送的 Event 呼叫，以及印出的 submission_forward 紀錄。分成幾段：
+時間一律用固定時鐘；斷言的是回應、任務服務收到的事件、保存的任務、派送的 Event 呼叫，以及印出的 submission_forward 紀錄。分成幾段：
 - 經照片函式提交（SubmitThroughPhotoFunctionTests）：範例「Submit a blog URL through the photo function」，
   Lambda 替身接上真的任務服務入口，所以任務由任務服務建立、擷取 worker 由任務服務派送；另確認呼叫的設定（只呼叫一次、逾時 15 秒）
 - 舊頁面（ReloadLegacyPageTests）：帶 action 的本文由任務服務回 400「請重新整理頁面」，照片函式不自己回答

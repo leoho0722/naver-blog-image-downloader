@@ -126,6 +126,17 @@
 
   驗證結果：一般任務與 AI 任務都 `completed`、打包完成；一般任務的 `expires_at` 是 `created_at` 加 480；帶 `action` 的請求得到 400 與「這次送出的內容無法處理，請重新整理頁面後再試一次。」；照片函式的 `submission_forward` 沒有 `ok` 以外的 `outcome`；任務服務的 `job_result_ignored`（`op = "complete"`）與 `job_result_failed` 都是 0 筆；任務服務冷啟動處理 `POST /api/photos` 約 1.5 s，沒有超過 5 s 門檻。
 
+  **審查後補充（UTC 2026-12-18 13:01–13:21）**：PR #178 的 `/code-review high` 指出，轉送時 `json.dumps` 的預設值把每個中文、韓文字寫成 6 個位元組的 `\uXXXX`，很大的非 ASCII 本文轉送時會超過 Lambda 同步呼叫的 6 MB 上限。
+
+  - **修正前（分支 `5eeffaa`）重現**：以 curl 送約 3.3 MB 的韓文本文（`{"blog_url": "가" × 1,100,000}`，跳脫後約 6.6 MB），回 HTTP 500。照片函式印 `submission_forward`（`outcome` 是 `invoke_error`，322 ms），錯誤是 `RequestEntityTooLargeException`（HTTP 413）。
+  - **修正**（commit `817a591`）：`workers.invoke_sync` 改以 `_serialize_sync_payload` 序列化。非 ASCII 字元直接以 UTF-8 送出，不留多餘空白；含落單的代理字元時，退回全部跳脫。
+  - **重新部署**：以 Deploy Test 部署 `817a591`（run 50302411344，三支函式 `Successful`），之後再暫停 Deploy Test。
+  - **修正後**：
+    - 同一個 3.3 MB 的請求回 400「這次送出的內容無法處理，請重新整理頁面後再試一次。」（curl 6.2 s，含冷啟動）。`submission_forward` 是 `ok`、`http_status` 400、1,691 ms，照片函式 Init Duration 3,457.05 ms、Duration 1,746.87 ms、103 MB。
+    - 帶 `action` 的請求回 400（74 ms）。
+    - 一般提交（手機版網址）回 202（358 ms），任務 `completed`，14 張照片；擷取 worker 的 `claim` 147 ms、`save_extraction_log` 211 ms、`complete` 92 ms（queued）。
+    - 任務服務只有兩筆 `submit_rejected`（兩個 400），沒有錯誤；照片函式沒有錯誤日誌。
+
 - [ ] 2.2 [after: 2.1] 依設計「合併前以 legacy_action_request 確認舊頁面已經走完」，在 PR 合併前以 `naver-readonly` 唯讀查正式環境照片函式的日誌群組：以 Logs Insights 查 `event = "legacy_action_request"`，以 UTC 日為單位計數並依 `action` 分組，範圍是 03 上線之後、日誌保留期內的每一天。
 
   沒過門檻就不合併，隔天再查；03 上線滿 14 天仍沒過就回報擁有者。

@@ -223,7 +223,7 @@ class MalformedRequestBodyTests(unittest.TestCase):
             return self.backend.handle_event_at(entry, event)
 
     def _assert_no_aws_activity(self):
-        """確認到目前為止，後端沒有碰 S3、沒有派送任何非同步 Lambda 呼叫，也沒有同步呼叫任何函式"""
+        """確認到目前為止，後端沒有碰 S3、沒有派送任何非同步 Lambda 呼叫、沒有同步呼叫任何函式，也沒有建立任何 AWS client"""
         self.assertEqual(
             self.backend.s3.calls,
             [],
@@ -238,6 +238,12 @@ class MalformedRequestBodyTests(unittest.TestCase):
             self.backend.lambda_client.sync_invocations,
             [],
             "格式錯誤的請求不應同步呼叫任何函式（RequestResponse 呼叫）",
+        )
+        # 處理過程中若臨時建立 AWS client，會被記在 requested_services 裡
+        self.assertEqual(
+            self.backend.aws.requested_services,
+            [],
+            "格式錯誤的請求不應建立任何 AWS client",
         )
 
     def _assert_malformed_body_rejection(self, entry: Entry, response: dict):
