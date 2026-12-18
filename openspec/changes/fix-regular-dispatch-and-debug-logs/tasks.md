@@ -12,9 +12,10 @@
 
 ## 3. 文件、版號與全部檢查
 
-- [ ] 3.1 [after: 1.2, 2.2, 2.3] 文件同步：`apps/backend/CLAUDE.md`、`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md` 裡關於 `dispatch_failure` 由誰印、派送被確定拒絕時的回應（第一次提交 500、重送 503）、`submit_rejected` 哪些 503 不印，以及 `DEBUG_MODE` 輸出內容（入口的事件摘要、`read_request_body` 不印、擷取 log 不記網址）的段落，都改成新的行為。驗證：以 `grep -n "dispatch_failure\|Raw Event\|Event:\|正在訪問\|reject_dispatch" apps/backend/CLAUDE.md apps/backend/README.md apps/backend/docs/README_zh-TW.md apps/backend/docs/README_en-US.md` 逐筆檢視，四份都改到、沒有留下舊說法。
+- [x] 3.1 [after: 1.2, 2.2, 2.3] 文件同步：`apps/backend/CLAUDE.md`、`apps/backend/README.md`、`apps/backend/docs/README_zh-TW.md`、`apps/backend/docs/README_en-US.md` 裡關於 `dispatch_failure` 由誰印、派送被確定拒絕時的回應（第一次提交 500、重送 503）、`submit_rejected` 哪些 503 不印，以及 `DEBUG_MODE` 輸出內容（入口的事件摘要、`read_request_body` 不印、擷取 log 不記網址）的段落，都改成新的行為。驗證：以 `grep -n "dispatch_failure\|Raw Event\|Event:\|正在訪問\|reject_dispatch" apps/backend/CLAUDE.md apps/backend/README.md apps/backend/docs/README_zh-TW.md apps/backend/docs/README_en-US.md` 逐筆檢視，四份都改到、沒有留下舊說法。
 - [x] 3.2 Python 版號 bump 成 `3.0.1`：在 `apps/backend` 執行 `uv version --bump patch`，`pyproject.toml` 與 `uv.lock` 的專案版號一起更新。驗證：兩個檔案都是 `3.0.1`，`tests/test_build_config_versions.py` 通過。
-- [ ] 3.3 [after: 1.2, 2.2, 2.3, 3.1, 3.2] 全部檢查：在 devcontainer 執行全部單元測試、`uv run --no-sync ruff check .` 與 `uv run --no-sync ruff format --check .`。驗證：`Ran ... OK`、ruff 都沒有問題。
+- [x] 3.3 [after: 1.2, 2.2, 2.3, 3.1, 3.2] 全部檢查：在 devcontainer 執行全部單元測試、`uv run --no-sync ruff check .` 與 `uv run --no-sync ruff format --check .`。驗證：`Ran ... OK`、ruff 都沒有問題。
+  - 結果（2026-12-18，devcontainer，`uv sync --locked` 之後）：`Ran 761 tests` OK；`ruff check .` All checks passed；`ruff format --check .` 77 files already formatted。
 
 ## 4. 演練、合併與上線確認（主對話執行）
 
