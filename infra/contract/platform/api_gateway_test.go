@@ -70,7 +70,7 @@ const (
 	lambdaInvokeAction = "lambda:InvokeFunction"
 	// apiGatewayPrincipal 是呼叫權限信任的服務，只有 API Gateway 可以呼叫函式。
 	apiGatewayPrincipal = "apigateway.amazonaws.com"
-	// pythonArnExport 是 Python 函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
+	// pythonArnExport 是照片函式 (Python) ARN 的 export 名稱接在「<環境>-」之後的部分：照片函式不接任何 API 路由，任何路由都不能匯入它，這裡只用來在失敗訊息提醒原因。
 	pythonArnExport = "PythonFunctionArn"
 	// goArnExport 是 Go 函式 ARN 的 export 名稱接在「<環境>-」之後的部分。
 	goArnExport = "GoFunctionArn"
@@ -147,8 +147,8 @@ type apiRouteRule struct {
 }
 
 var (
-	// apiPhotosRoute 是 POST /api/photos：Python 函式，兩個環境都有。
-	apiPhotosRoute = apiRouteRule{"PhotosRoute", "PhotosIntegration", "PhotosInvokePermission", "POST /api/photos", "/api/photos", pythonArnExport}
+	// apiPhotosRoute 是 POST /api/photos：任務服務函式 (一般任務的提交)，兩個環境都有，沒有條件。
+	apiPhotosRoute = apiRouteRule{"PhotosRoute", "PhotosIntegration", "PhotosInvokePermission", "POST /api/photos", "/api/photos", jobServiceArnExport}
 	// apiAgentRoute 是 POST /api/photos/agent：Go 函式 (AI 解析器)，兩個環境都有，沒有條件 (沒有關閉 AI 路由的開關)。
 	apiAgentRoute = apiRouteRule{"AiAgentRoute", "AiAgentIntegration", "AiAgentInvokePermission", aiRouteKey, "/api/photos/agent", goArnExport}
 	// apiJobStatusRoute 是 GET /api/jobs/{job_id}：任務查詢函式，兩個環境都有，沒有條件。
@@ -567,8 +567,8 @@ func TestAPIGatewayProductionCorsAnswersAiPreflight(t *testing.T) {
 // spectra-scenario: backend-ai-photo-parser / Apply the GitHub Pages origin to the Python routes
 // spectra-scenario: backend-ai-photo-parser / Allow GitHub Pages to read the resource routes
 //
-// TestAPIGatewayProductionCorsCoversPythonRoutes 確認 Python 路由、AI 路由、任務查詢路由與打包路由允許相同的 CORS：CORS 是整個 API 的設定、不分路由，
-// 所以 Python 路由 (POST /api/photos)、AI 路由 (POST /api/photos/agent)、任務查詢路由 (GET /api/jobs/{job_id}) 與兩條打包路由
+// TestAPIGatewayProductionCorsCoversPythonRoutes 確認提交路由、AI 路由、任務查詢路由與打包路由允許相同的 CORS：CORS 是整個 API 的設定、不分路由，
+// 所以提交路由 (POST /api/photos，任務服務)、AI 路由 (POST /api/photos/agent)、任務查詢路由 (GET /api/jobs/{job_id}) 與兩條打包路由
 // (POST /api/packages、GET /api/packages/{package_id}) 允許的來源 (只有 GitHub Pages 網站的來源)、方法與標頭都相同；
 // 這些路由在正式環境都有建立；CorsConfiguration 的欄位剛好只有來源、方法、標頭三項 (沒有 MaxAge、ExposeHeaders、AllowCredentials 等)，
 // 來源剛好等於 prodCorsOrigin、方法剛好是 GET、POST 與 OPTIONS、標頭剛好是 content-type 與 idempotency-key。
@@ -803,11 +803,26 @@ func TestAPIGatewayRoutesIntegrationsAndPermissions(t *testing.T) {
 	}
 }
 
+// TestAPIGatewayPhotosIntegrationWaitsForInvokePermission 確認 POST /api/photos 的整合依賴它自己的呼叫權限，兩個環境都一樣：
+// 呼叫權限的 FunctionName 改成任務服務後會被取代，新的權限先建立、舊的權限在 stack 更新完成後的清理階段才刪除，
+// 所以整合必須等新權限建好才切換；少了這個依賴，兩者沒有先後順序，整合可能先指向還沒有呼叫權限的任務服務，請求會失敗幾秒。
+func TestAPIGatewayPhotosIntegrationWaitsForInvokePermission(t *testing.T) {
+	for _, tc := range apiGatewayCases {
+		t.Run(tc.Name, func(t *testing.T) {
+			view := loadAPIGateway(t, tc.Stack, tc.Extra)
+			dependsOn := view.Active[apiPhotosRoute.IntegrationID].DependsOn
+			if !slices.Contains(dependsOn, apiPhotosRoute.PermissionID) {
+				t.Errorf("%s 的整合 %s 的 DependsOn 是 %q，缺少呼叫權限 %s：少了這個依賴，切換時整合可能先指向還沒有呼叫權限的任務服務，請求會失敗幾秒", tc.Name, apiPhotosRoute.IntegrationID, dependsOn, apiPhotosRoute.PermissionID)
+			}
+		})
+	}
+}
+
 // spectra-scenario: infrastructure-environments / Route the resource routes to their services
 // spectra-scenario: infrastructure-environments / Route the resource routes to their services / Resource routes per environment
 // spectra-scenario: infrastructure-environments / Deploy the test environment from the templates
 //
-// TestAPIGatewayResourceRoutesPerEnvironment 照 spec 範例表逐列確認任務查詢路由與兩條打包路由在兩個環境的接法：
+// TestAPIGatewayResourceRoutesPerEnvironment 照 spec 範例表逐列確認提交路由 POST /api/photos、任務查詢路由與兩條打包路由在兩個環境的接法：
 // 每一列的路由都有自己的整合與呼叫權限 (名稱依操作命名，不依資源命名)，整合與呼叫權限匯入的 export 名稱帶著環境前綴 (例如 test-JobServiceFunctionArn)，
 // 呼叫權限的 SourceArn 以 spec 列出的路徑結尾，路徑參數寫成 * (例如 /*/*/api/jobs/*)，不是字面的 {job_id}；
 // 路由也依賴自己的呼叫權限，而且 stage 依賴這條路由。
@@ -829,9 +844,11 @@ func TestAPIGatewayResourceRoutesPerEnvironment(t *testing.T) {
 		// sourceArnPath 是呼叫權限的 SourceArn 在 API ID 之後的部分。
 		sourceArnPath string
 	}{
+		{apiGatewayStackTest, "POST /api/photos", "PhotosRoute", "PhotosIntegration", "PhotosInvokePermission", "test-JobServiceFunctionArn", "/*/*/api/photos"},
 		{apiGatewayStackTest, "GET /api/jobs/{job_id}", "JobStatusRoute", "JobStatusIntegration", "JobStatusInvokePermission", "test-JobServiceFunctionArn", "/*/*/api/jobs/*"},
 		{apiGatewayStackTest, "POST /api/packages", "PackageCreateRoute", "PackageCreateIntegration", "PackageCreateInvokePermission", "test-PackagerFunctionArn", "/*/*/api/packages"},
 		{apiGatewayStackTest, "GET /api/packages/{package_id}", "PackageStatusRoute", "PackageStatusIntegration", "PackageStatusInvokePermission", "test-PackagerFunctionArn", "/*/*/api/packages/*"},
+		{apiGatewayStackProd, "POST /api/photos", "PhotosRoute", "PhotosIntegration", "PhotosInvokePermission", "prod-JobServiceFunctionArn", "/*/*/api/photos"},
 		{apiGatewayStackProd, "GET /api/jobs/{job_id}", "JobStatusRoute", "JobStatusIntegration", "JobStatusInvokePermission", "prod-JobServiceFunctionArn", "/*/*/api/jobs/*"},
 		{apiGatewayStackProd, "POST /api/packages", "PackageCreateRoute", "PackageCreateIntegration", "PackageCreateInvokePermission", "prod-PackagerFunctionArn", "/*/*/api/packages"},
 		{apiGatewayStackProd, "GET /api/packages/{package_id}", "PackageStatusRoute", "PackageStatusIntegration", "PackageStatusInvokePermission", "prod-PackagerFunctionArn", "/*/*/api/packages/*"},
@@ -977,9 +994,9 @@ func TestAPIGatewayTestEnvironmentStage(t *testing.T) {
 
 // spectra-scenario: backend-ai-photo-parser / Throttle only the AI route
 //
-// TestAPIGatewayThrottlesOnlyTheAiRoute 確認節流只落在 AI 路由，不擋到 Python 路由：
+// TestAPIGatewayThrottlesOnlyTheAiRoute 確認節流只落在 AI 路由，不擋到提交路由 (POST /api/photos)：
 // 正式 stage 的 RouteSettings 剛好只有 AI 路由的路由鍵一項，內容是每秒 2 個請求、突發 5 個 (寫在模板)，
-// 路由鍵對得到模板實際建立的 AI 路由、不是 Python 的路由，stage 也依賴這條路由 (路由先存在才能對它設定節流)；
+// 路由鍵對得到模板實際建立的 AI 路由、不是提交路由，stage 也依賴這條路由 (路由先存在才能對它設定節流)；
 // 正式 stage 的預設設定仍然只有詳細指標、沒有節流 (其他路由維持原本沒有節流的現況)；
 // 測試 stage 沒有 RouteSettings，仍然是整個 stage 節流每秒 2 個請求、突發 5 個；
 // 兩個節流條件各自只在一個環境成立。
@@ -998,7 +1015,7 @@ func TestAPIGatewayThrottlesOnlyTheAiRoute(t *testing.T) {
 	requireString(t, prodWhat+" 對 AI 路由的 ThrottlingRateLimit", aiSettings["ThrottlingRateLimit"], throttleRateLimit)
 	requireString(t, prodWhat+" 對 AI 路由的 ThrottlingBurstLimit", aiSettings["ThrottlingBurstLimit"], throttleBurstLimit)
 
-	// 路由鍵必須是模板實際建立的路由，而且 AI 路由的路由鍵對到 AI 路由、Python 路由沒有被設定節流。
+	// 路由鍵必須是模板實際建立的路由，而且 AI 路由的路由鍵對到 AI 路由、提交路由沒有被設定節流。
 	routeIDByKey := make(map[string]string)
 	for logicalID, resource := range prodView.Active {
 		if resource.Type == routeResourceType {
@@ -1013,7 +1030,7 @@ func TestAPIGatewayThrottlesOnlyTheAiRoute(t *testing.T) {
 	}
 	requireString(t, prodWhat+" 的 AI 路由鍵對到的路由", routeIDByKey[aiRouteKey], apiAgentRoute.RouteID)
 	if _, throttled := routeSettings[apiPhotosRoute.RouteKey]; throttled {
-		t.Errorf("%s 不應該對 Python 路由 %s 設定節流：節流只限制 AI 路由", prodWhat, apiPhotosRoute.RouteKey)
+		t.Errorf("%s 不應該對提交路由 %s 設定節流：節流只限制 AI 路由", prodWhat, apiPhotosRoute.RouteKey)
 	}
 	if !slices.Contains(prodView.Active[apiStageID].DependsOn, apiAgentRoute.RouteID) {
 		t.Errorf("%s 的 DependsOn %q 應該含有 AI 路由 %s：路由先建立，stage 才能對它設定節流", prodWhat, prodView.Active[apiStageID].DependsOn, apiAgentRoute.RouteID)
@@ -1043,7 +1060,7 @@ func TestAPIGatewayThrottlesOnlyTheAiRoute(t *testing.T) {
 }
 
 // TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes 確認 stage 的 DependsOn 只含沒有條件的路由、而且至少有一條，
-// 並且剛好是模板裡全部沒有條件的路由，其中一定有 apiRoutes 列出的每一條路由 (Python 路由、AI 路由、任務查詢路由與兩條打包路由)：帶條件的路由 (條件不成立時不存在) 不能被無條件的 stage 依賴，
+// 並且剛好是模板裡全部沒有條件的路由，其中一定有 apiRoutes 列出的每一條路由 (提交路由、AI 路由、任務查詢路由與兩條打包路由)：帶條件的路由 (條件不成立時不存在) 不能被無條件的 stage 依賴，
 // 否則 CloudFormation 會以「Unresolved resource dependencies」拒絕模板；至少依賴一條一定存在的路由，stage 建好時才已有路由；
 // 依賴 AI 路由，是因為正式 stage 要對它設定節流 (RouteSettings)，路由必須先建立。
 // AI 路由、任務查詢路由與兩條打包路由都沒有條件 (沒有關閉它們的開關)，所以 stage 可以直接依賴它們。
@@ -1154,7 +1171,7 @@ func collectImportValues(node *yaml.Node, found *[]contract.Intrinsic) {
 }
 
 // TestAPIGatewayImportsFollowNamingRule 確認模板匯入的名稱：每個 Fn::ImportValue 都寫成 !Sub "${Environment}-<函式 ARN 的 export 名稱>"，
-// 只匯入 Python 照片函式、Go 函式、任務查詢函式與打包函式四個函式的 ARN，次數剛好是每條路由的整合與呼叫權限各一次，不自己重新推導函式 ARN。
+// 只匯入任務服務函式、打包函式與 Go 函式三個函式的 ARN (不再匯入 Python 照片函式)，次數剛好是每條路由的整合與呼叫權限各一次，不自己重新推導函式 ARN。
 func TestAPIGatewayImportsFollowNamingRule(t *testing.T) {
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 

@@ -11,11 +11,11 @@ Description: 測試與正式共用的 API Gateway 資源 (HTTP API、stage、這
 # 因為正式 stage 還承載既有的 Python 路由，不能整個 stage 節流。
 #
 # 這份模板擁有這個 API 的全部路由：每條路由各有自己的整合與呼叫權限，從模板刪掉一條路由，它的整合與權限也會一起從 AWS 移除。
-# 函式本身不在這份模板裡：Python 照片函式、任務查詢函式與打包函式的 ARN 由 photo-resources stack 匯出，Go 函式的 ARN 由 ai-parser stack 匯出，
-# 這份模板一律以 Fn::ImportValue 取得 (名稱是「<環境>-PythonFunctionArn」、「<環境>-JobServiceFunctionArn」、
-# 「<環境>-PackagerFunctionArn」與「<環境>-GoFunctionArn」)，不自己重新推導。
+# 函式本身不在這份模板裡：任務服務函式與打包函式的 ARN 由 photo-resources stack 匯出，Go 函式的 ARN 由 ai-parser stack 匯出，
+# 這份模板一律以 Fn::ImportValue 取得 (只匯入三個名稱：「<環境>-JobServiceFunctionArn」、「<環境>-PackagerFunctionArn」與「<環境>-GoFunctionArn」，
+# 不再匯入「<環境>-PythonFunctionArn」)，不自己重新推導。
 # 建立順序是 photo-resources -> ai-parser -> api-gateway：AI 路由在兩個環境都沒有開關，一律匯入 Go 函式的 ARN，
-# 任務查詢與打包的三條路由也沒有開關，一律匯入 photo-resources 匯出的函式 ARN，
+# 提交、任務查詢與打包的四條路由也沒有開關，一律匯入 photo-resources 匯出的函式 ARN，
 # 所以每個環境都必須先有自己的 photo-resources 與 ai-parser stack，才能建立或更新這份模板的 stack。
 
 Parameters:
@@ -86,7 +86,7 @@ Mappings:
       # GitHub Pages 日後改用自訂網域，或 GitHub 帳號改名，網站的來源就會跟著變：
       # 要先改這個值並 bump infra/platform/VERSION，否則網站會被自己的 API 擋掉。
       # 方法含 GET (任務查詢與打包狀態查詢用) 與 OPTIONS；標頭除了原有的 content-type，再加上 AI 提交會帶的 idempotency-key (標頭一律小寫)。
-      # 這是 API 層級的設定，Python 路由 (POST /api/photos)、AI 路由、任務查詢路由與兩條打包路由允許相同的來源、方法與標頭。
+      # 這是 API 層級的設定，任務提交路由 (POST /api/photos)、AI 路由、任務查詢路由與兩條打包路由允許相同的來源、方法與標頭。
       # API 設定了 CORS 時，API Gateway 會忽略後端回傳的 CORS 標頭，所以 Python 回應自帶的「任何來源」標頭不會生效，以這裡的設定為準。
       # 預檢由 API Gateway 直接回應，不呼叫 Go 函式，所以模板不需要 OPTIONS 路由。
       CorsAllowOrigin: "https://leoho0722.github.io"
@@ -165,16 +165,21 @@ Resources:
       Tags:
         Environment: !Ref Environment
 
-  # --- POST /api/photos：Python 函式，兩個環境都有 ---
+  # --- POST /api/photos：任務服務函式處理 (一般任務的提交，job_id 就是 Idempotency-Key)，兩個環境都有、沒有條件 ---
+  # 照片函式不再接任何路由，只執行背景的擷取 worker。
   # 整合的屬性與正式現況一致：AWS_PROXY、POST、payload 格式 2.0、逾時 30000 毫秒、整合位址是函式 ARN 本身。
   PhotosIntegration:
     Type: AWS::ApiGatewayV2::Integration
+    # 整合要等新的呼叫權限建好才切換：權限的 FunctionName 改成任務服務後會被取代，新的權限先建立，舊的權限要等 stack 更新完成後的清理階段才刪除，
+    # 所以切換期間兩支函式都有權限。少了這個 DependsOn，整合與權限之間沒有先後順序，整合可能先切到任務服務，而它還沒有權限，請求會失敗幾秒。
+    DependsOn:
+      - PhotosInvokePermission
     Properties:
       ApiId: !Ref HttpApi
       IntegrationType: AWS_PROXY
       IntegrationMethod: POST
       IntegrationUri:
-        Fn::ImportValue: !Sub "${Environment}-PythonFunctionArn"
+        Fn::ImportValue: !Sub "${Environment}-JobServiceFunctionArn"
       PayloadFormatVersion: "2.0"
       TimeoutInMillis: 30000
 
@@ -184,7 +189,7 @@ Resources:
     Properties:
       Action: lambda:InvokeFunction
       FunctionName:
-        Fn::ImportValue: !Sub "${Environment}-PythonFunctionArn"
+        Fn::ImportValue: !Sub "${Environment}-JobServiceFunctionArn"
       Principal: apigateway.amazonaws.com
       SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*/api/photos"
 
