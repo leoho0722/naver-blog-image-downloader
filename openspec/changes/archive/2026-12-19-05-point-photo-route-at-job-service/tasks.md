@@ -13,7 +13,7 @@
   - 暫時拿掉 `DependsOn`，確認新斷言失敗（確認後還原）。
   - 在 devcontainer 的 `infra/contract` 執行 `gofmt -l .`、`go vet ./...`、`go test -race -count=1 ./...`，並執行 `cfn-lint infra/platform/api-gateway.yaml`，全部通過。
 
-  突變測試紀錄（2026-12-18 UTC，封存前由 `/spectra-verify` 指出沒有紀錄而重跑，在 devcontainer 對 `main` 的 `7c29274` 暫時修改後以 `git checkout` 還原）：拿掉 `PhotosIntegration` 的 `DependsOn` 之後，`go test -count=1 -run TestAPIGatewayPhotosIntegrationWaitsForInvokePermission ./platform` 失敗，四個環境案例都指出「`PhotosIntegration` 的 `DependsOn` 是 `[]`，缺少呼叫權限 `PhotosInvokePermission`」。
+  突變測試紀錄（2026-12-18 UTC，封存前由 `/spectra-verify` 指出沒有紀錄而重跑，在 devcontainer 對 `main` 的 `7c29274` 暫時修改後以 `git checkout` 還原）：拿掉 `PhotosIntegration` 的 `DependsOn` 之後，`go test -count=1 -run TestAPIGatewayPhotosIntegrationWaitsForInvokePermission ./platform` 失敗，四個模板案例（測試環境、正式環境，以及兩者帶網頁來源的變體）都指出「`PhotosIntegration` 的 `DependsOn` 是 `[]`，缺少呼叫權限 `PhotosInvokePermission`」。
 - [x] 1.2 [after: 1.1] 依設計「兩邊的路由表測試一起改，照片函式的匯出不再算已知」與 spec「Service routes in the API template have handlers in the service route tables」，同時修改兩邊的測試：
   - **`infra/contract/platform/route_tables_test.go`**：已知匯出清單移除 `PythonFunctionArn`，匯入它的路由視為未知匯出而失敗。change 04 在 `TestAPIGatewayRoutesMatchServiceRouteTables` 加的照片函式轉送比對（`photoFunctionRouteKeys`、`case pythonArnExport` 與函式註解裡說明它的兩句）一併刪除。
   - **`apps/backend/tests/test_route_table_template.py`**：
