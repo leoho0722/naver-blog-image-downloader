@@ -79,28 +79,50 @@
 - Affected specs: `backend-photo-extraction`, `backend-image-packaging`, `backend-job-service`, `backend-api-routes`, `backend-ai-photo-parser`, `photo-jobs`
 - Affected code:
   - Modified:
-    - apps/backend/src/app.py
-    - apps/backend/src/routes/photos.py
-    - apps/backend/src/data_models.py
-    - apps/backend/src/jobs/service.py
-    - apps/backend/tests/flow_wiring.py
-    - apps/backend/tests/flow_fakes.py
-    - apps/backend/tests/test_resource_routes.py
-    - apps/backend/tests/test_malformed_request_body.py
-    - apps/backend/tests/test_extraction_flow.py
-    - apps/backend/tests/test_packaging_flow.py
-    - apps/backend/tests/test_regular_job_expiry.py
-    - apps/backend/tests/test_invocation_log_scope.py
-    - apps/backend/tests/test_ai_packaging.py
-    - apps/backend/tests/test_ai_job_state.py
-    - apps/backend/tests/test_job_service_packaging.py
-    - apps/backend/tests/test_architecture_boundaries.py
-    - apps/backend/tests/api.http
-    - apps/backend/pyproject.toml
-    - apps/backend/uv.lock
     - apps/backend/CLAUDE.md
     - apps/backend/README.md
+    - apps/backend/docs/README_en-US.md
+    - apps/backend/docs/README_zh-TW.md
+    - apps/backend/pyproject.toml
+    - apps/backend/src/app.py
+    - apps/backend/src/data_models.py
+    - apps/backend/src/extraction/naver.py
+    - apps/backend/src/job_service_app.py
+    - apps/backend/src/jobs/__init__.py
+    - apps/backend/src/jobs/api.py
+    - apps/backend/src/jobs/client.py
+    - apps/backend/src/jobs/repository.py
+    - apps/backend/src/jobs/service.py
+    - apps/backend/src/packager/api.py
+    - apps/backend/src/packager/service.py
+    - apps/backend/src/packager_app.py
+    - apps/backend/src/request_body.py
+    - apps/backend/src/routes/__init__.py
+    - apps/backend/src/routes/job_responses.py
+    - apps/backend/src/routes/jobs.py
+    - apps/backend/src/routes/package_responses.py
+    - apps/backend/src/routes/packages.py
+    - apps/backend/src/routes/photos.py
+    - apps/backend/src/workers.py
+    - apps/backend/tests/api.http
+    - apps/backend/tests/flow_fakes.py
+    - apps/backend/tests/flow_wiring.py
+    - apps/backend/tests/test_ai_job_state.py
+    - apps/backend/tests/test_ai_packaging.py
+    - apps/backend/tests/test_architecture_boundaries.py
+    - apps/backend/tests/test_extraction_flow.py
+    - apps/backend/tests/test_flow_fakes_lambda.py
+    - apps/backend/tests/test_invocation_log_scope.py
+    - apps/backend/tests/test_job_service_packaging.py
+    - apps/backend/tests/test_malformed_request_body.py
+    - apps/backend/tests/test_packaging_flow.py
+    - apps/backend/tests/test_regular_job_expiry.py
+    - apps/backend/tests/test_resource_routes.py
+    - apps/backend/tests/test_route_table_template.py
+    - apps/backend/tests/test_workers.py
+    - apps/backend/uv.lock
     - infra/README.md
+    - infra/contract/platform/route_tables_test.go
   - New:
     - apps/backend/tests/test_photo_submission_forward.py
   - Removed:
