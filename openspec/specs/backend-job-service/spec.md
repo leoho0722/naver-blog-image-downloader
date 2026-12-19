@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The job service is a Python Lambda function that reads job documents under `jobs/` on behalf of other functions and settles expired jobs while doing so. It answers synchronous internal requests, so that functions other than the photo function never read or write job storage themselves.
+The job service is a Python Lambda function that owns the job documents under `jobs/`: it reads and writes them on behalf of other functions, settles expired jobs while doing so, and answers the job routes `POST /api/photos` and `GET /api/jobs/{job_id}`. It answers internal requests from the other functions, so that no other function reads or writes job storage itself.
 
 ## Requirements
 
@@ -203,17 +203,17 @@ tests:
 ---
 ### Requirement: The job service loads only job code
 
-The job service entry and every module it imports, directly or indirectly, including imports written inside functions and the parent packages loaded with a submodule, SHALL NOT import the photo extraction package, the packaging package, or Playwright, and the only modules of the route package it SHALL import are the package itself (`routes`), the job status route module (`routes.jobs`), and the shared job status response module (`routes.job_responses`). The photo route module (`routes.photos`), the package route modules (`routes.packages` and `routes.package_responses`), and any route module added later SHALL NOT be imported.
+The job service entry and every module it imports, directly or indirectly, including imports written inside functions and the parent packages loaded with a submodule, SHALL NOT import the photo extraction package, the packaging package, or Playwright, and the only modules of the route package it SHALL import are the package itself (`routes`) and the job route module (`routes.jobs`). The package route module (`routes.packages`) and any route module added later SHALL NOT be imported.
 
 #### Scenario: Check the imports of the job service entry
 
 - **WHEN** the architecture boundary tests read the import chain starting at the job service entry
-- **THEN** the chain contains no module under `extraction` or `packager` and no `playwright` import, and the only modules under `routes` in the chain are `routes`, `routes.jobs`, and `routes.job_responses`
+- **THEN** the chain contains no module under `extraction` or `packager` and no `playwright` import, and the only modules under `routes` in the chain are `routes` and `routes.jobs`
 
 
 <!-- @trace
-source: add-job-and-package-routes
-updated: 2026-12-16
+source: 06-retire-photo-function-routes
+updated: 2026-12-19
 code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
@@ -223,6 +223,7 @@ code:
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
   - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
@@ -240,6 +241,7 @@ code:
   - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
   - infra/photo-resources.yaml
@@ -250,14 +252,22 @@ tests:
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_debug_output_scope.py
+  - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_service.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
+  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/platform/api_gateway_test.go
   - infra/contract/shared/photo_resources_test.go

@@ -8,14 +8,22 @@ Defines which HTTP routes the backend exposes through the test and production AP
 
 ### Requirement: The What's New endpoint is retired
 
-The Python backend SHALL NOT register a handler for `/api/whatsNew`, and the shared API template SHALL NOT define a route for that path in any environment. A `POST /api/whatsNew` request SHALL receive HTTP 404 and SHALL NOT cause the backend to read or write any object in the photo bucket.
+The Python backend SHALL NOT register a handler for `/api/whatsNew` in any of its functions, and the shared API template SHALL NOT define a route for that path in any environment. A `POST /api/whatsNew` request SHALL receive HTTP 404 and SHALL NOT cause the backend to read or write any object in the photo bucket.
 
 #### Scenario: Reject a What's New request at the backend
 
-- **GIVEN** the Python function receives an HTTP API event for `POST /api/whatsNew` with the body `{"version": "1.6.1", "locale": "zh-TW"}`
-- **WHEN** `lambda_handler` processes the event
-- **THEN** the response status is 404 and the body's `error` is `未知的路徑: /api/whatsNew`
-- **AND** the function makes no call to the photo bucket
+- **GIVEN** the listed Python function receives an HTTP API event for `POST /api/whatsNew` whose `routeKey` is `POST /api/whatsNew` and whose body is `{"version": "1.6.1", "locale": "zh-TW"}`
+- **WHEN** the function's entry processes the event
+- **THEN** the listed result holds
+- **AND** the function makes no call to the photo bucket and invokes no function
+
+##### Example: What's New request by function
+
+| Function | Result |
+| --- | --- |
+| the job service (`job_service_app.lambda_handler`) | HTTP 404 whose body's `error` is `未知的路徑: /api/whatsNew`, and one `http_route_unknown` line |
+| the packaging service (`packager_app.lambda_handler`) | HTTP 404 whose body's `error` is `未知的路徑: /api/whatsNew`, and one `http_route_unknown` line |
+| the photo function (`app.lambda_handler`) | returns `None` and prints one `event_ignored` line with `reason: "not_a_worker_event"` |
 
 #### Scenario: Define no What's New route in the templates
 
@@ -32,8 +40,8 @@ The Python backend SHALL NOT register a handler for `/api/whatsNew`, and the sha
 
 
 <!-- @trace
-source: 03-remove-whats-new
-updated: 2026-12-04
+source: 06-retire-photo-function-routes
+updated: 2026-12-19
 code:
   - apps/backend/.env.example
   - apps/backend/CLAUDE.md
@@ -41,14 +49,45 @@ code:
   - apps/backend/docs/README_en-US.md
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/job_service_app.py
   - apps/backend/src/job_store/__init__.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
   - apps/backend/tests/api.http
+  - apps/backend/uv.lock
   - infra/README.md
   - infra/api-gateway.yaml
   - infra/photo-resources.yaml
 tests:
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_debug_output_scope.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_http_helpers.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_packager_service.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/shared/api_gateway_test.go
   - infra/contract/shared/helpers_test.go
@@ -99,7 +138,7 @@ tests:
 ---
 ### Requirement: API routes reject malformed request bodies
 
-The function `request_body.read_request_body` SHALL decide whether the JSON body of an API request can be used. Every API route that reads a JSON body SHALL apply it before it reads any field of the body: the job service's `POST /api/photos`, as the `backend-job-service` requirement "The job service accepts regular job submissions" describes, and the packaging service's `POST /api/packages`, as the `backend-image-packaging` requirement "The packaging service answers the package routes" describes. Each route SHALL answer a rejected body with HTTP 400 and its own fixed `error` message, which SHALL NOT contain any text from the request, and with the headers that `response_builder.build_response` adds to every API response. The check SHALL reject the body when any of the following holds: the body text is not valid JSON, or parsing it fails, including a nesting depth that the JSON parser itself refuses; the body contains `NaN`, `Infinity`, `-Infinity`, or a number that overflows to infinity such as `1e400`; the body is marked `isBase64Encoded`, because base64 text is not decoded; the parsed value is not a JSON object; or any string in the parsed body (object values, object keys, and array elements at any nesting depth) fails strict UTF-8 encoding, which happens only for a lone surrogate code point in U+D800–U+DFFF such as the one the JSON escape `\ud800` decodes to. While handling a rejected request, the route SHALL NOT call S3 and SHALL NOT invoke any Lambda function with either `InvocationType: "Event"` or `InvocationType: "RequestResponse"`. An event without a `body` field, an event whose `body` field holds JSON null, and an event whose `body` is an empty string SHALL be treated as an empty JSON object; a JSON null `body` field is distinct from the body text `null`, which parses to a value that is not a JSON object and is therefore rejected. A JSON escape pair that forms one valid character, such as `\ud83d\ude00` (😀), SHALL NOT be rejected. The check SHALL complete without a recursion error for every body that the JSON parser accepts, including a body nested 3000 levels deep. The Python photo function SHALL NOT apply this check: it hands `POST /api/photos` to the job service unchanged, as the `backend-photo-extraction` requirement "The photo function forwards regular job submissions to the job service" describes.
+The function `request_body.read_request_body` SHALL decide whether the JSON body of an API request can be used. Every API route that reads a JSON body SHALL apply it before it reads any field of the body: the job service's `POST /api/photos`, as the `backend-job-service` requirement "The job service accepts regular job submissions" describes, and the packaging service's `POST /api/packages`, as the `backend-image-packaging` requirement "The packaging service answers the package routes" describes. Each route SHALL answer a rejected body with HTTP 400 and its own fixed `error` message, which SHALL NOT contain any text from the request, and with the headers that `response_builder.build_response` adds to every API response. The check SHALL reject the body when any of the following holds: the body text is not valid JSON, or parsing it fails, including a nesting depth that the JSON parser itself refuses; the body contains `NaN`, `Infinity`, `-Infinity`, or a number that overflows to infinity such as `1e400`; the body is marked `isBase64Encoded`, because base64 text is not decoded; the parsed value is not a JSON object; or any string in the parsed body (object values, object keys, and array elements at any nesting depth) fails strict UTF-8 encoding, which happens only for a lone surrogate code point in U+D800–U+DFFF such as the one the JSON escape `\ud800` decodes to. While handling a rejected request, the route SHALL NOT call S3 and SHALL NOT invoke any Lambda function with either `InvocationType: "Event"` or `InvocationType: "RequestResponse"`. An event without a `body` field, an event whose `body` field holds JSON null, and an event whose `body` is an empty string SHALL be treated as an empty JSON object; a JSON null `body` field is distinct from the body text `null`, which parses to a value that is not a JSON object and is therefore rejected. A JSON escape pair that forms one valid character, such as `\ud83d\ude00` (😀), SHALL NOT be rejected. The check SHALL complete without a recursion error for every body that the JSON parser accepts, including a body nested 3000 levels deep. The Python photo function serves no API route and SHALL NOT apply this check.
 
 #### Scenario: Reject a body that is not a standard JSON object
 
@@ -164,8 +203,8 @@ The function `request_body.read_request_body` SHALL decide whether the JSON body
 
 
 <!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
+source: 06-retire-photo-function-routes
+updated: 2026-12-19
 code:
   - .github/workflows/web-ci.yml
   - apps/backend-go/CLAUDE.md
@@ -197,11 +236,13 @@ code:
   - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - apps/web/CLAUDE.md
   - contracts/job/README.md
   - contracts/job/blog_urls.json
   - infra/README.md
+  - infra/photo-resources.yaml
 tests:
   - apps/backend-go/helpers_test.go
   - apps/backend-go/http_test.go
@@ -212,97 +253,58 @@ tests:
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_blog_url.py
+  - apps/backend/tests/test_debug_output_scope.py
   - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
   - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
   - apps/web/src/__tests__/lib/services/url-validator.test.ts
--->
-
-
-<!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
-code:
-  - apps/backend/CLAUDE.md
-  - apps/backend/README.md
-  - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
-  - apps/backend/pyproject.toml
-  - apps/backend/src/app.py
-  - apps/backend/src/data_models.py
-  - apps/backend/src/extraction/naver.py
-  - apps/backend/src/job_service_app.py
-  - apps/backend/src/jobs/__init__.py
-  - apps/backend/src/jobs/client.py
-  - apps/backend/src/jobs/repository.py
-  - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
-  - apps/backend/src/packager/service.py
-  - apps/backend/src/packager_app.py
-  - apps/backend/src/request_body.py
-  - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
-  - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
-  - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
-  - apps/backend/uv.lock
-  - infra/README.md
-tests:
-  - apps/backend/tests/api.http
-  - apps/backend/tests/flow_fakes.py
-  - apps/backend/tests/flow_wiring.py
-  - apps/backend/tests/test_ai_job_state.py
-  - apps/backend/tests/test_ai_packaging.py
-  - apps/backend/tests/test_architecture_boundaries.py
-  - apps/backend/tests/test_extraction_flow.py
-  - apps/backend/tests/test_flow_fakes_lambda.py
-  - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_malformed_request_body.py
-  - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
-  - apps/backend/tests/test_regular_job_expiry.py
-  - apps/backend/tests/test_resource_routes.py
+  - infra/contract/shared/photo_resources_test.go
 -->
 
 ---
 ### Requirement: The photo function keeps collected log entries only for the current invocation
 
-The collected log is the module-level list that `helper.get_logs()` returns; `helper.debug_print`, `helper.log_entry`, and `helper.log_event` add entries to it. The Python photo function (`app.lambda_handler`) SHALL empty the collected log at the start of every invocation, before it records any entry for the event, whatever the event is: a `POST /api/photos` request that it forwards to the job service, an event for an unknown route, a CORS preflight, or an `_async_worker` event. When an invocation returns or raises, the collected log SHALL hold only entries recorded during that invocation. Recording SHALL stay as it is: the three helpers SHALL keep adding entries regardless of `DEBUG_MODE` and SHALL keep printing exactly as before. The extraction worker SHALL still empty the collected log when it starts, so the extraction log that the worker sends with the job service's `save_extraction_log` SHALL hold only entries recorded after the worker started and no entry recorded during an earlier invocation.
+The collected log is the module-level list that `helper.get_logs()` returns; `helper.debug_print`, `helper.log_entry`, and `helper.log_event` add entries to it. The Python photo function (`app.lambda_handler`) SHALL empty the collected log at the start of every invocation, before it records any entry for the event, whatever the event is: an `_async_worker` event or an event that it ignores as the `backend-photo-extraction` requirement "The photo function runs only the extraction worker" describes. When an invocation returns or raises, the collected log SHALL hold only entries recorded during that invocation. Recording SHALL stay as it is: the three helpers SHALL keep adding entries regardless of `DEBUG_MODE` and SHALL keep printing exactly as before. The extraction worker SHALL still empty the collected log when it starts, so the extraction log that the worker sends with the job service's `save_extraction_log` SHALL hold only entries recorded after the worker started and no entry recorded during an earlier invocation.
 
 #### Scenario: Do not carry entries across invocations
 
-- **GIVEN** a job service stand-in that answers every forwarded request with HTTP 202, and the `Idempotency-Key` values A and B
-- **WHEN** the photo function handles the listed earlier invocations and then a `POST /api/photos` request with key B, all in the same process
+- **GIVEN** the `Idempotency-Key` values A and B
+- **WHEN** the photo function handles the listed earlier invocations and then an HTTP API event for `POST /api/photos` with key B, all in the same process
 - **THEN** `helper.get_logs()` contains no entry that mentions A
-- **AND** the number of entries equals the number the photo function records when it handles only the request with key B
+- **AND** the number of entries equals the number the photo function records when it handles only the event with key B
 
 ##### Example: earlier invocations
 
 | Earlier invocations | What they record |
 | --- | --- |
-| three `POST /api/photos` requests with key A and the body `{"blog_url": "https://blog.naver.com/user/1"}` | an event summary with the method and the path, and a `submission_forward` entry each |
-| one `POST /api/unknown` request with the body `{"job_id": "A"}` | an event summary with the method and the path, then HTTP 404 |
+| three HTTP API events for `POST /api/photos` with key A and the body `{"blog_url": "https://blog.naver.com/user/1"}` | an event summary with the method and the path, and an `event_ignored` entry each |
+| one HTTP API event for `POST /api/unknown` with the body `{"job_id": "A"}` | an event summary with the method and the path, and an `event_ignored` entry |
 | one event `{"_async_worker": true, "_worker_type": "package", "job_id": "A"}` | an event summary carrying `_worker_type` and `job_id`, and a `worker_event_ignored` entry carrying `job_id` |
 
 #### Scenario: Store only the worker's own entries in the extraction log
 
-- **GIVEN** a dispatched regular job A whose extraction worker has not run yet, and a job service stand-in that answers forwarded requests with HTTP 202
-- **WHEN** the photo function forwards three `POST /api/photos` requests with the `Idempotency-Key` B and then runs the extraction worker for job A
+- **GIVEN** a dispatched regular job A whose extraction worker has not run yet
+- **WHEN** the photo function receives three HTTP API events for `POST /api/photos` with the `Idempotency-Key` B and then runs the extraction worker for job A
 - **THEN** the worker's `save_extraction_log` request for job A carries at least one log entry
 - **AND** no entry in that request mentions B
 
 
 <!-- @trace
-source: fix-regular-dispatch-and-debug-logs
+source: 06-retire-photo-function-routes
 updated: 2026-12-19
 code:
   - apps/backend/CLAUDE.md
@@ -324,14 +326,17 @@ code:
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
+  - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
   - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
   - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
+  - infra/photo-resources.yaml
 tests:
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
@@ -344,22 +349,30 @@ tests:
   - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
   - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_regular_job_submission.py
   - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
+  - infra/contract/shared/photo_resources_test.go
 -->
 
 ---
 ### Requirement: Debug output does not record request contents
 
-When `DEBUG_MODE` is set, the Python photo function (`app.lambda_handler`), the job service function (`job_service_app.lambda_handler`), and the packaging service function (`packager_app.lambda_handler`) SHALL NOT print to standard output, and SHALL NOT add to the collected log, any of these parts of an API Gateway event: the body, the headers, the `requestContext` other than the HTTP method, `pathParameters`, `queryStringParameters`, `rawQueryString`, and `cookies`; nor any article URL that the request carries. This SHALL hold for every route that these functions answer and for every event that the photo function forwards to the job service. This requirement covers the API Gateway event of the invocation that receives the request; it does not forbid identifiers that name a job or a package (`job_id`, which is the lowercased `Idempotency-Key`, and `package_id`), the `rawPath` in the photo function's summary, the response that a route returns to the caller (such as the `Response:` debug line of `GET /api/jobs/{job_id}`), or the fields of a later worker event (such as the `indices` that the packaging worker reads).
+When `DEBUG_MODE` is set, the Python photo function (`app.lambda_handler`), the job service function (`job_service_app.lambda_handler`), and the packaging service function (`packager_app.lambda_handler`) SHALL NOT print to standard output, and SHALL NOT add to the collected log, any of these parts of an API Gateway event: the body, the headers, the `requestContext` other than the HTTP method, `pathParameters`, `queryStringParameters`, `rawQueryString`, and `cookies`; nor any article URL that the request carries. This SHALL hold for every route that these functions answer and for every HTTP API event that the photo function ignores, as the `backend-photo-extraction` requirement "The photo function runs only the extraction worker" describes. This requirement covers the API Gateway event of the invocation that receives the request; it does not forbid identifiers that name a job or a package (`job_id`, which is the lowercased `Idempotency-Key`, and `package_id`), the `rawPath` in the photo function's summary, the response that a route returns to the caller (such as the `Response:` debug line of `GET /api/jobs/{job_id}`), or the fields of a later worker event (such as the `indices` that the packaging worker reads).
 
-The photo function SHALL still record, with `helper.debug_print`, exactly one summary entry for each event before it handles the event: for an object with `_async_worker`, the summary SHALL name `_worker_type` when it is a string, or say that no usable type is given otherwise, and SHALL name `job_id` and `package_id` when each is a string; for an HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, the summary SHALL name the HTTP method and `rawPath` when each is a string; for any other event, the summary SHALL name only the type of the event. Building the summary SHALL NOT raise for any event. `request_body.read_request_body` SHALL NOT record the event or the parsed body; its rules and its result SHALL stay as the requirement "API routes reject malformed request bodies" describes. Lines printed with `helper.log_event`, such as `submission_forward`, `submit_rejected`, and `dispatch_failure`, SHALL keep the fields that their own requirements list.
+The photo function SHALL still record, with `helper.debug_print`, exactly one summary entry for each event before it runs or ignores the event: for an object with `_async_worker`, the summary SHALL name `_worker_type` when it is a string, or say that no usable type is given otherwise, and SHALL name `job_id` and `package_id` when each is a string; for an HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, the summary SHALL name the HTTP method and `rawPath` when each is a string; for any other event, the summary SHALL name only the type of the event. Building the summary SHALL NOT raise for any event. `request_body.read_request_body` SHALL NOT record the event or the parsed body; its rules and its result SHALL stay as the requirement "API routes reject malformed request bodies" describes. Lines printed with `helper.log_event`, such as `event_ignored`, `submit_rejected`, and `dispatch_failure`, SHALL keep the fields that their own requirements list.
 
 #### Scenario: Keep request contents out of debug output
 
@@ -371,7 +384,8 @@ The photo function SHALL still record, with `helper.debug_print`, exactly one su
 
 | Event | Function that receives it | Body marker |
 | --- | --- | --- |
-| `POST /api/photos` with the body `{"blog_url": "https://blog.naver.com/bodymarkeruser/225000000011"}` and a valid `Idempotency-Key`, forwarded to the job service, which creates the job and dispatches the worker | photo function, then job service | `bodymarkeruser` |
+| `POST /api/photos` with the body `{"blog_url": "https://blog.naver.com/bodymarkeruser/225000000011"}` and a valid `Idempotency-Key`, which the job service answers by creating the job and dispatching the worker | job service | `bodymarkeruser` |
+| the same `POST /api/photos` event, which the photo function ignores: it returns `None` and prints one `event_ignored` line | photo function | `bodymarkeruser` |
 | `POST /api/packages` with the body `{"job_id": <a completed job>, "indices": [0], "note": "body-marker-9c2e"}` | packaging service | `body-marker-9c2e` |
 
 #### Scenario: Record a summary of each event in the photo function
@@ -390,7 +404,7 @@ The photo function SHALL still record, with `helper.debug_print`, exactly one su
 | `["not", "an", "object"]` | only the type `list` |
 
 <!-- @trace
-source: fix-regular-dispatch-and-debug-logs
+source: 06-retire-photo-function-routes
 updated: 2026-12-19
 code:
   - apps/backend/CLAUDE.md
@@ -399,16 +413,46 @@ code:
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
   - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/submission.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
+  - apps/backend/src/router.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
   - apps/backend/uv.lock
+  - infra/README.md
+  - infra/photo-resources.yaml
 tests:
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_browser_cleanup.py
   - apps/backend/tests/test_debug_output_scope.py
   - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_packager_service.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
+  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_submission.py
+  - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
+  - infra/contract/shared/photo_resources_test.go
 -->

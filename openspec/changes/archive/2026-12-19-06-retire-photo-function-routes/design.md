@@ -186,10 +186,10 @@
 - 沒有 `parser` 的任務當成一般任務（`claim` 與 `create` 的比對，共用範例 `claim_legacy_without_parser`）。
 - 一般任務沒有 `expires_at` 時以 `created_at` 加 300 秒推算期限（`regular_job_deadline` 與 `REGULAR_JOB_LIFETIME_SECONDS`）。
 
-04 上線後，所有新任務都由 `create` 建立、帶 `parser` 與 `expires_at`；`jobs/` 的生命週期是 1 天（`infra/platform/photo-storage.yaml` 的 `ExpirationInDays: 1`），所以 04 在正式環境上線超過 1 天之後，舊任務都已刪除，這兩段分支就沒有用途。
+04 上線後，所有新任務都由 `create` 建立、帶 `parser` 與 `expires_at`；`jobs/` 的生命週期是 1 天（`infra/platform/photo-storage.yaml` 的 `ExpirationInDays: 1`），所以 04 之前建立的舊任務會被 S3 刪除，刪完之後這兩段分支就沒有用途。S3 以物件最後一次寫入的時間加 1 天、再往後取到下一個 UTC 午夜算出到期時間，到期之後才非同步刪除，可能再晚幾天；舊任務被擷取 worker 寫回結果或被狀態查詢收斂時，最後寫入時間也會更新。所以「04 上線超過 1 天」只是大約的時間點，刪除前要直接確認 `jobs/` 底下已經沒有缺少 `parser` 欄位的任務文件（06 封存前的 `/spectra-review`（審查 PR #184 的程式與文件）指出後更正：原本寫 04 上線超過 1 天之後舊任務就都已刪除，沒有算進取到午夜與非同步刪除）。
 
 - 這一步不刪：分支橫跨任務服務的規則與共用範例，刪除要另外改 Go 的範例預期，不和收權限放在同一個 PR。
-- 任務 3.1 開 issue「移除 03、04 之前任務的過渡分支」，本文列出兩段分支、刪除條件（04 在正式環境上線超過 1 天）與要一起改的共用範例。
+- 任務 3.1 開 issue「移除 03、04 之前任務的過渡分支」，本文列出兩段分支、刪除條件（`jobs/` 底下已經沒有缺少 `parser` 欄位的任務文件，也就是 04 之前建立的舊任務都已被 S3 生命週期刪除；最早在 04 上線 1 天多之後）與要一起改的共用範例。
 - 同一個 issue 也記錄 Web 的過時註解：`apps/web/src/lib/api/photos.ts` 與 `apps/web/src/lib/api/client.ts` 仍寫「`POST /api/photos` 由照片函式處理」「到 #69 之前不看 `Idempotency-Key`」，留到下一次 Web 發版時一起改（只改註解不值得單獨 bump Web）。
 
 ### 演練與上線

@@ -2,204 +2,13 @@
 
 ## Purpose
 
-Python's regular photo extraction behind `POST /api/photos`: it accepts a Naver Blog URL, extracts the photo URLs in a background worker, and reports the stored job state. It also fixes where regular job documents and extraction logs are stored, which the packaging flow and operators rely on.
+Python's regular photo extraction: the job service accepts a Naver Blog URL through `POST /api/photos` and dispatches the extraction worker, the photo function runs only that worker, which extracts the photo URLs in the background, and `GET /api/jobs/{job_id}` reports the stored job state. It also fixes where regular job documents and extraction logs are stored, which the packaging flow and operators rely on.
 
 ## Requirements
 
-### Requirement: The photo function forwards regular job submissions to the job service
-
-The Python photo function (`app.lambda_handler`) SHALL hand every HTTP API event for `POST /api/photos` to the job service, which decides the submission as the `backend-job-service` requirement "The job service accepts regular job submissions" describes: the request rules, the article URL check, the `Idempotency-Key`, the job creation with `parser: "regular"` and a deadline 480 seconds after creation, the dispatch of the extraction worker, and every response. The photo function SHALL NOT read or check the request body or headers of such an event and SHALL NOT read or write any S3 object while handling it.
-
-It SHALL read the job service function name from its `JOB_SERVICE_FUNCTION_NAME` environment variable and SHALL invoke that function exactly once with `InvocationType: "RequestResponse"`, with the AWS SDK's own retries turned off, with a read timeout of 15 seconds, and with the received event unchanged as the payload, and SHALL NOT retry. When the invocation returns a JSON object whose `statusCode` is an integer and not a boolean, the photo function SHALL return that object unchanged. When Lambda refuses the invocation for lack of concurrency, the photo function SHALL return HTTP 503 with `{"error": "服務暫時忙碌，請稍後再試一次。"}`, the message the job service uses for the same situation, with the headers that `response_builder.build_response` adds to every API response. When `JOB_SERVICE_FUNCTION_NAME` is missing or empty, the invocation reports a function error or fails in any other way, or the returned payload is not a JSON object with an integer `statusCode`, the invocation of the photo function SHALL end as a function error.
-
-For each such event, the photo function SHALL print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "submission_forward", "outcome": <outcome>, "duration_ms": <integer milliseconds spent on the invocation>}`, plus `http_status` when the outcome is `ok`. The outcome SHALL be `ok`; `throttled`; `function_error`; `not_json_object` when the payload is not a JSON object; `malformed_response` when it is a JSON object without an integer `statusCode`; `timeout` when connecting to Lambda or reading its answer timed out; `connection_error` when the Lambda service could not be reached; `invoke_error` for any other AWS error; or `not_configured` when the environment variable is missing or empty and no invocation is made. The line SHALL NOT contain the event, the request body, any header, the submitted URL, the function name or ARN, or an account ID.
-
-A request body that selects an operation with an `action` field, which pages older than Web 1.9.0 send, SHALL receive the job service's HTTP 400 with `{"error": "這次送出的內容無法處理，請重新整理頁面後再試一次。"}`; the photo function SHALL NOT answer `action` itself. An HTTP API event for any other path or method SHALL receive HTTP 404 with `{"error": "未知的路徑: <path>"}` without reading the request body and without invoking any function. `OPTIONS` preflight requests and `_async_worker` events SHALL be handled as before.
-
-#### Scenario: Submit a blog URL through the photo function
-
-- **GIVEN** an empty photo bucket and a job service that answers through the shared flow fakes, with the current time 1900000000
-- **WHEN** the photo function receives `POST /api/photos` with the `Idempotency-Key` `00000000-0000-4000-8000-000000000041` and the body `{"blog_url": "https://m.blog.naver.com/user/1"}`
-- **THEN** the job service receives exactly one `RequestResponse` invocation whose payload equals the received event, and the response is HTTP 202 with `{"job_id": "00000000-0000-4000-8000-000000000041", "status": "processing"}`
-- **AND** the stored job has `blog_url` `https://blog.naver.com/user/1`, `parser: "regular"`, `created_at` 1900000000, and `expires_at` 1900000480, and the extraction worker is invoked once with `InvocationType: "Event"` and `{"_async_worker": true, "_worker_type": "photos", "job_id": "00000000-0000-4000-8000-000000000041"}`
-- **AND** the photo function prints one `submission_forward` line with `outcome: "ok"` and `http_status: 202`
-
-#### Scenario: Ask pages that still send an action to reload
-
-- **GIVEN** an empty photo bucket and a job service that answers through the shared flow fakes
-- **WHEN** the photo function receives `POST /api/photos` without an `Idempotency-Key` header and with the listed body
-- **THEN** the response is HTTP 400 with `{"error": "這次送出的內容無法處理，請重新整理頁面後再試一次。"}`, no job is read or written, and no worker is invoked
-
-##### Example: requests from pages older than Web 1.9.0
-
-| Body |
-| --- |
-| `{"action": "download", "blog_url": "https://blog.naver.com/user/1"}` |
-| `{"action": "status", "job_id": "00000000-0000-4000-8000-000000000041"}` |
-| `{"action": "package", "job_id": "00000000-0000-4000-8000-000000000041", "indices": [0]}` |
-| `{"action": "package_status", "package_id": "p1"}` |
-
-#### Scenario: Forward a body without reading it
-
-- **GIVEN** a job service stand-in that answers every invocation with `{"statusCode": 400, "headers": {"Content-Type": "application/json"}, "body": "{\"error\": \"x\"}"}`
-- **WHEN** the photo function receives `POST /api/photos` whose `body` is the text `{`
-- **THEN** the job service receives the event unchanged and the photo function returns the stand-in's object unchanged
-
-#### Scenario: Report a busy job service
-
-- **GIVEN** Lambda refuses the invocation of the job service for lack of concurrency
-- **WHEN** the photo function receives `POST /api/photos` with a valid submission
-- **THEN** the response is HTTP 503 with `{"error": "服務暫時忙碌，請稍後再試一次。"}`, and the photo function prints one `submission_forward` line with `outcome: "throttled"`
-
-#### Scenario: End the invocation when the forward fails
-
-- **GIVEN** the job service invocation ends as listed
-- **WHEN** the photo function receives `POST /api/photos` with a valid submission
-- **THEN** the invocation of the photo function ends as a function error after exactly one invocation attempt, and the photo function prints one `submission_forward` line with the listed outcome
-
-##### Example: failed forwards
-
-| Job service invocation | `outcome` |
-| --- | --- |
-| `FunctionError: "Unhandled"` | `function_error` |
-| payload `[]` | `not_json_object` |
-| payload `{"body": "{}"}` without `statusCode` | `malformed_response` |
-| payload `{"statusCode": true}` | `malformed_response` |
-| the read times out after 15 seconds | `timeout` |
-| `JOB_SERVICE_FUNCTION_NAME` is empty, so no invocation is attempted | `not_configured` |
-
-#### Scenario: Return 404 for an unknown path without parsing the body
-
-- **GIVEN** the photo function receives a `POST /api/whatsNew` HTTP API event whose `body` is `{`
-- **WHEN** `lambda_handler` processes the event
-- **THEN** the response is HTTP 404 with `{"error": "未知的路徑: /api/whatsNew"}`, no function is invoked, and the function makes no call to the photo bucket
-
-
-<!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
-code:
-  - .github/workflows/web-ci.yml
-  - apps/backend-go/CLAUDE.md
-  - apps/backend-go/README.md
-  - apps/backend-go/VERSION
-  - apps/backend-go/http.go
-  - apps/backend/CLAUDE.md
-  - apps/backend/README.md
-  - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
-  - apps/backend/pyproject.toml
-  - apps/backend/src/app.py
-  - apps/backend/src/blog_url.py
-  - apps/backend/src/data_models.py
-  - apps/backend/src/extraction/browser_cleanup.py
-  - apps/backend/src/extraction/naver.py
-  - apps/backend/src/job_service_app.py
-  - apps/backend/src/jobs/__init__.py
-  - apps/backend/src/jobs/api.py
-  - apps/backend/src/jobs/client.py
-  - apps/backend/src/jobs/errors.py
-  - apps/backend/src/jobs/repository.py
-  - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
-  - apps/backend/src/packager/service.py
-  - apps/backend/src/packager/worker.py
-  - apps/backend/src/packager_app.py
-  - apps/backend/src/request_body.py
-  - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
-  - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
-  - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
-  - apps/backend/src/workers.py
-  - apps/backend/uv.lock
-  - apps/web/CLAUDE.md
-  - contracts/job/README.md
-  - contracts/job/blog_urls.json
-  - infra/README.md
-  - infra/photo-resources.yaml
-tests:
-  - apps/backend-go/helpers_test.go
-  - apps/backend-go/http_test.go
-  - apps/backend/tests/api.http
-  - apps/backend/tests/flow_fakes.py
-  - apps/backend/tests/flow_wiring.py
-  - apps/backend/tests/test_ai_job_state.py
-  - apps/backend/tests/test_ai_packaging.py
-  - apps/backend/tests/test_architecture_boundaries.py
-  - apps/backend/tests/test_blog_url.py
-  - apps/backend/tests/test_browser_cleanup.py
-  - apps/backend/tests/test_extraction_deadline.py
-  - apps/backend/tests/test_extraction_flow.py
-  - apps/backend/tests/test_flow_fakes_lambda.py
-  - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_job_service_client_calls.py
-  - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_job_service_writes.py
-  - apps/backend/tests/test_malformed_request_body.py
-  - apps/backend/tests/test_packager_service.py
-  - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
-  - apps/backend/tests/test_regular_job_expiry.py
-  - apps/backend/tests/test_resource_routes.py
-  - apps/backend/tests/test_workers.py
-  - apps/web/src/__tests__/lib/services/url-validator.test.ts
-  - infra/contract/shared/photo_resources_test.go
--->
-
-
-<!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
-code:
-  - apps/backend/CLAUDE.md
-  - apps/backend/README.md
-  - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
-  - apps/backend/pyproject.toml
-  - apps/backend/src/app.py
-  - apps/backend/src/data_models.py
-  - apps/backend/src/extraction/naver.py
-  - apps/backend/src/job_service_app.py
-  - apps/backend/src/jobs/__init__.py
-  - apps/backend/src/jobs/client.py
-  - apps/backend/src/jobs/repository.py
-  - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
-  - apps/backend/src/packager/service.py
-  - apps/backend/src/packager_app.py
-  - apps/backend/src/request_body.py
-  - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
-  - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
-  - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
-  - apps/backend/uv.lock
-  - infra/README.md
-tests:
-  - apps/backend/tests/api.http
-  - apps/backend/tests/flow_fakes.py
-  - apps/backend/tests/flow_wiring.py
-  - apps/backend/tests/test_ai_job_state.py
-  - apps/backend/tests/test_ai_packaging.py
-  - apps/backend/tests/test_architecture_boundaries.py
-  - apps/backend/tests/test_extraction_flow.py
-  - apps/backend/tests/test_flow_fakes_lambda.py
-  - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_malformed_request_body.py
-  - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
-  - apps/backend/tests/test_regular_job_expiry.py
-  - apps/backend/tests/test_resource_routes.py
--->
-
----
 ### Requirement: Extraction worker publishes the job result
 
-When the photo function, the Python function that serves `POST /api/photos`, receives an event with `_async_worker` and `_worker_type: "photos"`, or with `_async_worker` and no `_worker_type`, it SHALL run the extraction worker for the event's `job_id`. The worker SHALL ignore any `blog_url` that the event carries and SHALL use the `blog_url` of the job that it claims. The worker SHALL read and write the job, and store its extraction log, only by invoking the job service function named by the photo function's `JOB_SERVICE_FUNCTION_NAME` environment variable, and SHALL NOT read or write any object under `jobs/` itself.
+When the photo function, the Python function that runs only the extraction worker, receives an event with `_async_worker` and `_worker_type: "photos"`, or with `_async_worker` and no `_worker_type`, it SHALL run the extraction worker for the event's `job_id`. The worker SHALL ignore any `blog_url` that the event carries and SHALL use the `blog_url` of the job that it claims. The worker SHALL read and write the job, and store its extraction log, only by invoking the job service function named by the photo function's `JOB_SERVICE_FUNCTION_NAME` environment variable, and SHALL NOT read or write any object under `jobs/` itself.
 
 The worker SHALL first claim the job, as the `photo-jobs` requirement "Each photo job runs its extraction at most once" describes, by invoking the job service synchronously with `{"op": "claim", "job_id": <job_id>, "claim_token": <new lowercase UUID version 4>, "request_id": <Lambda request id of the invocation>, "parser": "regular"}`. It SHALL decide from the outcome:
 
@@ -362,8 +171,8 @@ Whenever the worker has claimed the job, it SHALL store its collected log, after
 
 
 <!-- @trace
-source: 03-move-extraction-worker-to-job-service
-updated: 2026-12-18
+source: 06-retire-photo-function-routes
+updated: 2026-12-19
 code:
   - apps/backend-go/CLAUDE.md
   - apps/backend-go/README.md
@@ -376,13 +185,23 @@ code:
   - apps/backend/src/data_models.py
   - apps/backend/src/extraction/browser_cleanup.py
   - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
+  - apps/backend/src/router.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
@@ -393,16 +212,23 @@ tests:
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_browser_cleanup.py
+  - apps/backend/tests/test_debug_output_scope.py
   - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
+  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
   - apps/backend/tests/test_workers.py
   - infra/contract/shared/photo_resources_test.go
 -->
@@ -891,4 +717,84 @@ tests:
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_regular_job_submission.py
+-->
+
+---
+### Requirement: The photo function runs only the extraction worker
+
+The Python photo function (`app.lambda_handler`) SHALL serve no API route. At the start of every invocation it SHALL empty the collected log and then record exactly one summary of the event with `helper.debug_print`, as the `backend-api-routes` requirement "Debug output does not record request contents" describes; it SHALL then hand an event that is a JSON object carrying `_async_worker` to `workers.dispatch`, which runs only the `photos` worker as the requirement "Extraction worker publishes the job result" describes and ignores every other worker type with a `worker_event_ignored` line. Every other event, including an HTTP API event, an event that is not a JSON object, and a JSON object whose `requestContext` is not an object, SHALL be ignored: the function SHALL print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "event_ignored", "reason": "not_a_worker_event"}`, SHALL return `None`, and SHALL NOT raise, read or write any S3 object, or invoke any function. The line SHALL NOT contain any part of the event. The photo function entry and every module it imports, directly or indirectly, SHALL NOT import `router`, any module under `routes`, `request_body`, `response_builder`, `storage`, `jobs.service`, `jobs.repository`, or any module under `packager`.
+
+#### Scenario: Ignore events that are not worker events
+
+- **WHEN** the photo function receives the listed event
+- **THEN** it returns `None` without raising, prints one `event_ignored` line with `reason: "not_a_worker_event"`, and makes no S3 call and no function invocation
+- **AND** its collected log holds exactly two entries: the summary of the event first, then the `event_ignored` entry
+
+##### Example: ignored events
+
+| Event | Notes |
+| --- | --- |
+| an HTTP API event for `POST /api/photos` with the body `{"blog_url": "https://blog.naver.com/user/1"}` | the route now goes to the job service |
+| an HTTP API event for `OPTIONS /api/photos` | preflight requests are answered by API Gateway |
+| the string `"requestContext http"` | not a JSON object; reading a route from it used to raise `AttributeError` |
+| `{"requestContext": "http"}` | `requestContext` is not an object; reading a route from it used to raise `TypeError` |
+| `{}` | no `_async_worker` |
+
+#### Scenario: Keep running the extraction worker
+
+- **GIVEN** a regular job `00000000-0000-4000-8000-000000000061` created by the job service and still `processing`
+- **WHEN** the photo function receives `{"_async_worker": true, "_worker_type": "photos", "job_id": "00000000-0000-4000-8000-000000000061"}`
+- **THEN** the worker claims the job through the job service and publishes its result, and no `event_ignored` line is printed
+
+#### Scenario: Check the imports of the photo function entry
+
+- **WHEN** the architecture boundary tests read the import chain starting at the photo function entry
+- **THEN** the chain contains no `router`, no module under `routes`, no `request_body`, no `response_builder`, no `storage`, no `jobs.service`, no `jobs.repository`, and no module under `packager`
+
+<!-- @trace
+source: 06-retire-photo-function-routes
+updated: 2026-12-19
+code:
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/router.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
+  - apps/backend/uv.lock
+  - infra/README.md
+  - infra/photo-resources.yaml
+tests:
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_debug_output_scope.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_http_helpers.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_packager_service.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
+  - infra/contract/shared/photo_resources_test.go
 -->

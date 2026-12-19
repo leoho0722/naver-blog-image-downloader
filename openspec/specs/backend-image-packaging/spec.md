@@ -1025,139 +1025,19 @@ tests:
 -->
 
 ---
-### Requirement: Packaging service answers internal requests
-
-Each environment SHALL run the packaging rules in a packaging service function separate from the photo function that serves `POST /api/photos`. The packaging service SHALL accept a synchronous Lambda invocation whose event is a JSON object with an `op` field and SHALL return a JSON object. For `{"op": "request_package", "job_id": <non-empty string>, "indices": <any JSON value, optional>}` it SHALL apply the package submission rules to that job and those indices. For `{"op": "get_package", "package_id": <non-empty string>}` it SHALL apply the package status rules to that package. A successful `request_package` SHALL return `{"ok": true, "cached": <boolean>, "package": <package>}`, and a successful `get_package` SHALL return `{"ok": true, "package": <package>}`, where `<package>` holds exactly `package_id`, `status`, `download_url`, `file_count`, `file_size`, and `error`; `download_url` and `error` SHALL be `null` when they do not apply, and `file_count` and `file_size` SHALL be `0` unless the package is `completed`. A rule failure SHALL return `{"ok": false, "error": {"code": <code>, "message": <message>, "retryable": false}}` with the code and message listed below; the code `invalid` SHALL be used only for `indices` that are present and are not an array of integers. When the job service invocation that `request_package` makes is refused because the job service has no concurrency left, `request_package` SHALL return `{"ok": false, "error": {"code": "unavailable", "message": "打包服務忙碌中，請稍後再試。", "retryable": true}}` without looking up the cache, creating a package, or starting a package worker; `unavailable` is the only code whose `retryable` is `true`. An HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, SHALL be answered as the requirement "The packaging service answers the package routes" describes and SHALL NOT be treated as an internal request. Any other event that is not an object, has no `op` or an unknown `op`, or lacks the identifier its `op` needs as a non-empty string SHALL return the code `bad_request` with the message `無法辨識的打包服務請求` without reading or writing any S3 object. Any other error SHALL end the invocation as a function error.
-
-#### Scenario: Return a package from the packaging service
-
-- **GIVEN** a stored completed job
-- **WHEN** the packaging service receives `request_package` for that job, then `get_package` for the returned `package_id`
-- **THEN** both return `ok: true` with a package object holding the six fields
-
-##### Example: Package request outcomes
-
-| Stored state | Operation | Result |
-| --- | --- | --- |
-| completed job, no reusable package for indices `[0]` | `request_package` with `[0]` | `cached: false`, `package.status: "processing"`, `download_url` and `error` are `null`, `file_count` and `file_size` are `0` |
-| completed job, completed package reusable for indices `[0]` | `request_package` with `[0]` | `cached: true`, `package.status: "completed"` with a fresh `download_url`, `file_count`, and `file_size` |
-| failed package whose result error is `部分圖片下載失敗` | `get_package` | `package.status: "failed"`, `package.error: "部分圖片下載失敗"` |
-
-#### Scenario: Report a rule failure as an error code
-
-- **GIVEN** the stored state listed below
-- **WHEN** the packaging service receives the listed operation
-- **THEN** it returns `ok: false` with the listed code and message, `retryable: false`, and creates no package
-
-##### Example: Error codes
-
-| Stored state | Operation | `code` | `message` |
-| --- | --- | --- | --- |
-| completed job | `request_package` with `indices: "0"` | `invalid` | `照片選擇格式錯誤，請重新選擇照片後再試一次。` |
-| no job `missing` | `request_package` for `missing` | `not_found` | `任務不存在` |
-| `processing` regular job | `request_package` | `not_ready` | `照片擷取尚未完成，請稍後再試。` |
-| `failed` AI job | `request_package` | `not_ready` | `AI 解析已失敗，無法打包，請重新提交文章。` |
-| AI job whose `expires_at` cannot be parsed | `request_package` | `malformed` | `AI 任務資料格式錯誤，無法打包。` |
-| no package `gone` | `get_package` for `gone` | `not_found` | `打包任務不存在` |
-
-#### Scenario: Reject an unrecognized request
-
-- **GIVEN** any stored jobs and packages
-- **WHEN** the packaging service receives one of the events listed below
-- **THEN** it returns `ok: false` with code `bad_request` and message `無法辨識的打包服務請求`, and reads or writes no S3 object
-
-##### Example: Unrecognized requests
-
-| Event |
-| --- |
-| `{}` |
-| `"request_package"` |
-| `{"op": "delete_package", "package_id": "p1"}` |
-| `{"op": "request_package"}` |
-| `{"op": "request_package", "job_id": ""}` |
-| `{"op": "get_package", "package_id": 42}` |
-
-#### Scenario: Report a busy job service as a retryable error
-
-- **GIVEN** a stored completed job, and the job service invocation of the next `request_package` is refused for lack of concurrency
-- **WHEN** the packaging service receives `request_package` for that job
-- **THEN** it returns `ok: false` with code `unavailable`, message `打包服務忙碌中，請稍後再試。`, and `retryable: true`, and no package document, cache index, or package worker invocation exists
-
-
-<!-- @trace
-source: add-job-and-package-routes
-updated: 2026-12-16
-code:
-  - apps/backend-go/README.md
-  - apps/backend/CLAUDE.md
-  - apps/backend/README.md
-  - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
-  - apps/backend/pyproject.toml
-  - apps/backend/src/app.py
-  - apps/backend/src/data_models.py
-  - apps/backend/src/job_service_app.py
-  - apps/backend/src/jobs/api.py
-  - apps/backend/src/jobs/client.py
-  - apps/backend/src/jobs/errors.py
-  - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
-  - apps/backend/src/packager/service.py
-  - apps/backend/src/packager/worker.py
-  - apps/backend/src/packager_app.py
-  - apps/backend/src/request_body.py
-  - apps/backend/src/response_builder.py
-  - apps/backend/src/router.py
-  - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
-  - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
-  - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
-  - apps/backend/src/storage/s3.py
-  - apps/backend/src/workers.py
-  - apps/backend/uv.lock
-  - infra/README.md
-  - infra/account-bootstrap.yaml
-  - infra/photo-resources.yaml
-  - infra/platform/VERSION
-  - infra/platform/api-gateway.yaml
-tests:
-  - apps/backend-go/infra_contract_test.go
-  - apps/backend/tests/api.http
-  - apps/backend/tests/flow_fakes.py
-  - apps/backend/tests/flow_wiring.py
-  - apps/backend/tests/test_ai_packaging.py
-  - apps/backend/tests/test_architecture_boundaries.py
-  - apps/backend/tests/test_flow_fakes_lambda.py
-  - apps/backend/tests/test_http_helpers.py
-  - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_job_service.py
-  - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_packager_service.py
-  - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_resource_routes.py
-  - apps/backend/tests/test_workers.py
-  - infra/contract/account/account_bootstrap_test.go
-  - infra/contract/platform/api_gateway_test.go
-  - infra/contract/shared/helpers_test.go
-  - infra/contract/shared/photo_resources_test.go
--->
-
----
 ### Requirement: Packaging service loads no extraction code
 
-The packaging service entry and every module it imports, directly or indirectly, SHALL NOT import the photo extraction package or Playwright, and the only modules of the route package it SHALL import are the package itself (`routes`), the package route module (`routes.packages`), and the shared package response module (`routes.package_responses`). The photo function entry and every module it imports SHALL NOT import any module of the packaging package (`packager`), including the package worker, the package submission rules, and the packaging service client.
+The packaging service entry and every module it imports, directly or indirectly, SHALL NOT import the photo extraction package or Playwright, and the only modules of the route package it SHALL import are the package itself (`routes`) and the package route module (`routes.packages`). The photo function entry and every module it imports SHALL NOT import any module of the packaging package (`packager`), including the package worker, the package submission rules, and the packaging service client.
 
 #### Scenario: Check the imports of both entries
 
 - **WHEN** the architecture boundary tests read the import chains starting at the packaging service entry and at the photo function entry
-- **THEN** the packaging service chain contains no extraction module and no `playwright` import, the only modules under `routes` in that chain are `routes`, `routes.packages`, and `routes.package_responses`, and the photo function chain contains no module under `packager`
+- **THEN** the packaging service chain contains no extraction module and no `playwright` import, the only modules under `routes` in that chain are `routes` and `routes.packages`, and the photo function chain contains no module under `packager`
 
 
 <!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
+source: 06-retire-photo-function-routes
+updated: 2026-12-19
 code:
   - apps/backend-go/README.md
   - apps/backend/CLAUDE.md
@@ -1201,17 +1081,22 @@ tests:
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_debug_output_scope.py
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
   - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
   - apps/backend/tests/test_workers.py
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/platform/api_gateway_test.go
@@ -1222,34 +1107,34 @@ tests:
 ---
 ### Requirement: The packaging service keeps collected log entries only for the current invocation
 
-The packaging service function (`packager_app.lambda_handler`) SHALL empty the collected log, the module-level list that `helper.get_logs()` returns, at the start of every invocation, before it handles the event, whatever the event is: an internal request (`request_package`, `get_package`, or a request it answers with `bad_request`), an HTTP API event for `POST /api/packages`, `GET /api/packages/{package_id}`, or any other route, or an `_async_worker` event. When an invocation returns or raises, the collected log SHALL hold only entries recorded during that invocation. `helper.debug_print`, `helper.log_entry`, and `helper.log_event` SHALL keep adding and printing entries exactly as before. The package worker SHALL still empty the collected log when it starts, so the package log stored at `packages/{package_id}/{package_id}_logs.json` SHALL hold only entries recorded after the worker started and no entry recorded during an earlier invocation.
+The packaging service function (`packager_app.lambda_handler`) SHALL empty the collected log, the module-level list that `helper.get_logs()` returns, at the start of every invocation, before it handles the event, whatever the event is: an HTTP API event for `POST /api/packages`, `GET /api/packages/{package_id}`, or any other route, an `_async_worker` event, or an event that it ignores as the requirement "The packaging service serves only package routes and package workers" describes. When an invocation returns or raises, the collected log SHALL hold only entries recorded during that invocation. `helper.debug_print`, `helper.log_entry`, and `helper.log_event` SHALL keep adding and printing entries exactly as before. The package worker SHALL still empty the collected log when it starts, so the package log stored at `packages/{package_id}/{package_id}_logs.json` SHALL hold only entries recorded after the worker started and no entry recorded during an earlier invocation.
 
 #### Scenario: Do not carry entries across invocations
 
 - **GIVEN** a stored completed job A with at least one image, and no package `unknown-package`
-- **WHEN** the packaging service handles the listed earlier invocation and then `{"op": "get_package", "package_id": "unknown-package"}`, in the same process
+- **WHEN** the packaging service handles the listed earlier invocation and then `GET /api/packages/unknown-package`, in the same process
 - **THEN** `helper.get_logs()` contains no entry that mentions job A's `job_id` or the `package_id` created earlier
-- **AND** `helper.get_logs()` contains no entry whose `event` is `worker_event_ignored`
+- **AND** `helper.get_logs()` contains no entry whose `event` is `worker_event_ignored` or `event_ignored`
 
 ##### Example: earlier invocations
 
-| Earlier invocation | What it records today |
+| Earlier invocation | What it records |
 | --- | --- |
-| `{"op": "request_package", "job_id": <job A>, "indices": [0]}` that creates package P | a message naming P before the package worker is dispatched |
+| `{"op": "get_package", "package_id": "p-of-job-A"}` | an `event_ignored` entry |
 | `{"_async_worker": true, "_worker_type": "photos", "job_id": <job A>}` | a `worker_event_ignored` entry carrying `job_id` |
 | `POST /api/packages` with `{"job_id": <job A>, "indices": [0]}` that creates package P | a message naming P before the package worker is dispatched |
 
 #### Scenario: Store only the worker's own entries in the package log
 
 - **GIVEN** a stored completed job A with at least one image
-- **WHEN** the packaging service handles `request_package` for job A with indices `[0]`, creating package P, then the ignored event `{"_async_worker": true, "_worker_type": "photos", "job_id": "other-job"}`, and then runs the package worker for P
+- **WHEN** the packaging service handles `POST /api/packages` with `{"job_id": <job A>, "indices": [0]}`, creating package P, then the ignored event `{"_async_worker": true, "_worker_type": "photos", "job_id": "other-job"}`, and then runs the package worker for P
 - **THEN** `packages/{P}/{P}_logs.json` holds `{"package_id": <P>, "logs": [...]}` with at least one entry
 - **AND** no entry in that log mentions `other-job`, and none has `event` equal to `worker_event_ignored`
 
 
 <!-- @trace
-source: add-job-and-package-routes
-updated: 2026-12-16
+source: 06-retire-photo-function-routes
+updated: 2026-12-19
 code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
@@ -1260,8 +1145,10 @@ code:
   - apps/backend/src/data_models.py
   - apps/backend/src/helper.py
   - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
   - apps/backend/src/packager/api.py
   - apps/backend/src/packager/repository.py
+  - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
@@ -1274,6 +1161,7 @@ code:
   - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
   - apps/backend/src/storage/keys.py
+  - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
   - infra/photo-resources.yaml
@@ -1282,13 +1170,26 @@ code:
 tests:
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_debug_output_scope.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
+  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
   - infra/contract/platform/api_gateway_test.go
+  - infra/contract/shared/photo_resources_test.go
 -->
 
 ---
@@ -1372,7 +1273,7 @@ tests:
 ---
 ### Requirement: The packaging service reads jobs only through the job service
 
-The packaging service SHALL obtain the job for the package request and for the package worker only by invoking the job service function named by its `JOB_SERVICE_FUNCTION_NAME` environment variable with `{"op": "get_packageable", "job_id": <job_id>}`, exactly once per decision, with `InvocationType: "RequestResponse"`, with the AWS SDK's own retries turned off, with a read timeout of 15 seconds, shorter than the 30-second integration timeout of the API, so that a slow job service invocation ends the packaging service invocation before the client receives a gateway timeout, and SHALL NOT retry. It SHALL treat the job service's `not_found`, `not_ready` (with the returned `status` and `is_ai`), and `malformed` exactly as it treated the same outcomes when it read the job itself, so that the requirements "Package requests accept job_id and optional indices", "Package worker reports why a job cannot be packaged", and "Packaging settles an expired regular job before checking it" keep their responses and stored results; the settling write that the last requirement describes SHALL be performed by the job service. When the job service invocation is refused for lack of concurrency, the package worker SHALL mark the package `failed` with `打包服務忙碌中，請稍後再試。`, SHALL NOT download any image, and SHALL still store its package log. When `JOB_SERVICE_FUNCTION_NAME` is missing or empty, the invocation fails in any other way or reports a function error, or the response is not a JSON object of the expected shape or carries an error code other than `not_found`, `not_ready`, and `malformed`, `request_package` SHALL end the invocation as a function error, and the package worker SHALL mark the package `failed` without downloading any image. The packaging service entry and every module it imports, directly or indirectly, SHALL NOT import `jobs.service` or `jobs.repository`.
+The packaging service SHALL obtain the job for the package request and for the package worker only by invoking the job service function named by its `JOB_SERVICE_FUNCTION_NAME` environment variable with `{"op": "get_packageable", "job_id": <job_id>}`, exactly once per decision, with `InvocationType: "RequestResponse"`, with the AWS SDK's own retries turned off, with a read timeout of 15 seconds, shorter than the 30-second integration timeout of the API, so that a slow job service invocation ends the packaging service invocation before the client receives a gateway timeout, and SHALL NOT retry. It SHALL treat the job service's `not_found`, `not_ready` (with the returned `status` and `is_ai`), and `malformed` exactly as it treated the same outcomes when it read the job itself, so that the requirements "Package requests accept job_id and optional indices", "Package worker reports why a job cannot be packaged", and "Packaging settles an expired regular job before checking it" keep their responses and stored results; the settling write that the last requirement describes SHALL be performed by the job service. When the job service invocation is refused for lack of concurrency, the package worker SHALL mark the package `failed` with `打包服務忙碌中，請稍後再試。`, SHALL NOT download any image, and SHALL still store its package log. When `JOB_SERVICE_FUNCTION_NAME` is missing or empty, the invocation fails in any other way or reports a function error, or the response is not a JSON object of the expected shape or carries an error code other than `not_found`, `not_ready`, and `malformed`, the package request SHALL end the invocation as a function error, and the package worker SHALL mark the package `failed` without downloading any image. The packaging service entry and every module it imports, directly or indirectly, SHALL NOT import `jobs.service` or `jobs.repository`.
 
 #### Scenario: Package a job through the job service
 
@@ -1415,8 +1316,8 @@ The packaging service SHALL obtain the job for the package request and for the p
 
 
 <!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
+source: 06-retire-photo-function-routes
+updated: 2026-12-19
 code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
@@ -1438,12 +1339,14 @@ code:
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
+  - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
   - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
   - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
   - infra/photo-resources.yaml
@@ -1454,17 +1357,24 @@ tests:
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_debug_output_scope.py
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_service.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
   - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/shared/photo_resources_test.go
 -->
@@ -1474,7 +1384,7 @@ tests:
 
 The API routes `POST /api/packages` and `GET /api/packages/{package_id}` SHALL be served by the packaging service function.
 
-When the packaging service receives an HTTP API event whose `routeKey` is `POST /api/packages`, it SHALL first apply the request body check of the `backend-api-routes` requirement "API routes reject malformed request bodies" and SHALL return HTTP 400 with `{"error": "請求內容格式錯誤，請檢查輸入後再試一次。"}` for a body that fails it. For a body that passes, when `job_id` is missing, is not a string, or is an empty string, it SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}`. Otherwise it SHALL answer with the request's `job_id`, and its `indices` when the request has one, as the requirements "Package requests accept job_id and optional indices", "Package cache reuses existing ZIP for same job and indices", "Packaging settles an expired regular job before checking it", and "The packaging service reads jobs only through the job service" describe. Fields of the body other than `job_id` and `indices` SHALL be ignored.
+When the packaging service receives an HTTP API event whose `routeKey` is `POST /api/packages`, it SHALL first apply the request body check of the `backend-api-routes` requirement "API routes reject malformed request bodies" and SHALL return HTTP 400 with `{"error": "請求內容格式錯誤，請檢查輸入後再試一次。"}` for a body that fails it. For a body that passes, when `job_id` is missing, is not a string, or is an empty string, it SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}`. Otherwise it SHALL answer with the request's `job_id`, and its `indices` when the request has one, as the requirements "Package requests accept job_id and optional indices", "Package cache reuses existing ZIP for same job and indices", "Packaging settles an expired regular job before checking it", and "The packaging service reads jobs only through the job service" describe. Fields of the body other than `job_id` and `indices` SHALL be ignored. The route module SHALL call the package rules in the same process and SHALL turn their outcomes into the responses listed below; no other function or request envelope SHALL sit between the route and the rules.
 
 When the packaging service receives an HTTP API event whose `routeKey` is `GET /api/packages/{package_id}`, it SHALL take the package identifier from `pathParameters.package_id` and SHALL NOT read the request body. When the identifier is missing, is not a string, or is an empty string, it SHALL return HTTP 400 with `{"error": "缺少 package_id 參數"}`. Otherwise it SHALL answer as the requirement "Package status route returns current state" describes.
 
@@ -1492,13 +1402,14 @@ A request that these routes reject with HTTP 400 because its body fails the requ
 | --- | --- | --- | --- |
 | completed job with 2 images, no reusable package for indices `[0]` | `POST /api/packages` with `{"job_id": <job>, "indices": [0]}` | 202 | `package_id`, `status: "processing"` |
 | completed job, completed package reusable for indices `[0]` | `POST /api/packages` with `{"job_id": <job>, "indices": [0]}` | 200 | `package_id`, `status: "completed"`, `download_url`, `file_count`, `file_size` |
-| completed job | `POST /api/packages` with `{"job_id": <job>, "indices": "0"}` | 400 | `{"error": <the invalid indices message>}` |
+| completed job | `POST /api/packages` with `{"job_id": <job>, "indices": "0"}` | 400 | `{"error": "照片選擇格式錯誤，請重新選擇照片後再試一次。"}` |
 | no job with that `job_id` | `POST /api/packages` with `{"job_id": "missing-job"}` | 404 | `{"error": "任務不存在"}` |
 | `processing` AI job | `POST /api/packages` with `{"job_id": <job>}` | 409 | `{"error": "AI 解析尚未完成，請稍後再試。"}` |
+| AI job whose `expires_at` cannot be parsed | `POST /api/packages` with `{"job_id": <job>}` | 500 | `{"error": "AI 任務資料格式錯誤，無法打包。"}` |
 | package in `processing` | `GET /api/packages/{package_id}` | 200 | `package_id`, `status: "processing"` |
 | completed package | `GET /api/packages/{package_id}` | 200 | `package_id`, `status: "completed"`, `download_url`, `file_count`, `file_size` |
 | failed package whose result error is `部分圖片下載失敗` | `GET /api/packages/{package_id}` | 500 | `package_id`, `status: "failed"`, `error: "部分圖片下載失敗"` |
-| no package `unknown-package` | `GET /api/packages/unknown-package` | 404 | the not-found message of the packaging service |
+| no package `unknown-package` | `GET /api/packages/unknown-package` | 404 | `{"error": "打包任務不存在"}` |
 
 #### Scenario: Report a busy job service through the package route
 
@@ -1538,9 +1449,10 @@ A request that these routes reject with HTTP 400 because its body fails the requ
 - **THEN** it returns HTTP 404 with `{"error": "未知的路徑: /api/jobs/j1"}` and reads or writes no S3 object
 - **AND** `helper.get_logs()` holds an entry whose `event` is `http_route_unknown` and whose `route_key` is `GET /api/jobs/{job_id}`
 
+
 <!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
+source: 06-retire-photo-function-routes
+updated: 2026-12-19
 code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
@@ -1567,8 +1479,10 @@ code:
   - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
   - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
+  - infra/photo-resources.yaml
   - infra/platform/VERSION
   - infra/platform/api-gateway.yaml
 tests:
@@ -1578,15 +1492,90 @@ tests:
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_debug_output_scope.py
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
   - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
   - infra/contract/platform/api_gateway_test.go
+  - infra/contract/shared/photo_resources_test.go
+-->
+
+---
+### Requirement: The packaging service serves only package routes and package workers
+
+Each environment SHALL run the packaging rules in a packaging service function separate from the photo function and the job service function. The packaging service entry (`packager_app.lambda_handler`) SHALL hand an HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, to the package routes as the requirement "The packaging service answers the package routes" describes, and SHALL hand an object carrying `_async_worker` to `workers.dispatch`, which runs only the `package` worker and ignores every other worker type with a `worker_event_ignored` line. Every other event, including an object with an `op` field, an event that is not a JSON object, and an object whose `requestContext` is not an object, SHALL be ignored: the entry SHALL print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "event_ignored", "reason": "unsupported_event"}`, SHALL return `None`, and SHALL NOT raise, read or write any S3 object, or invoke any function. The package routes SHALL call the package rules in the same process, without a request and response envelope between the route module and the rules.
+
+#### Scenario: Ignore events the packaging service does not serve
+
+- **WHEN** the packaging service receives the listed event
+- **THEN** it returns `None` without raising, prints one `event_ignored` line with `reason: "unsupported_event"`, and makes no S3 call and no function invocation
+
+##### Example: ignored events
+
+| Event | Notes |
+| --- | --- |
+| `{"op": "request_package", "job_id": "j1", "indices": [0]}` | the internal request the photo function used to send |
+| `{"op": "get_package", "package_id": "p1"}` | the internal request the photo function used to send |
+| the string `"requestContext http"` | not a JSON object |
+| `{"requestContext": "http"}` | `requestContext` is not an object |
+
+<!-- @trace
+source: 06-retire-photo-function-routes
+updated: 2026-12-19
+code:
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/router.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/job_responses.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/package_responses.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/routes/photos.py
+  - apps/backend/src/workers.py
+  - apps/backend/uv.lock
+  - infra/README.md
+  - infra/photo-resources.yaml
+tests:
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_debug_output_scope.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_http_helpers.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service_client_calls.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_packager_service.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_photo_job_routes.py
+  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_routes.py
+  - apps/backend/tests/test_workers.py
+  - infra/contract/shared/photo_resources_test.go
 -->
