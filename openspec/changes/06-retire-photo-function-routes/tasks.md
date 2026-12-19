@@ -310,7 +310,7 @@
     - 金鑰在腳本結束時停用（兩次執行都是），`list-access-keys` 是 `Inactive`，`aws sts get-caller-identity --profile naver-prod-deployer` 回 `InvalidClientTokenId`。
 
   驗證結果：兩項確認都成立；變更清單只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，映像與環境變數）、`PackagerFunction` 與 `JobServiceFunction`（Modify，映像），沒有 `Replacement: True`。通過。
-- [ ] 2.3 [after: 2.2] 開 PR（本文寫 `Closes #116` 與 `Refs #69`），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
+- [x] 2.3 [after: 2.2] 開 PR（本文寫 `Closes #116` 與 `Refs #69`），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
   - **部署**：確認 Backend CD 建立 `backend-v3.0.2` 並部署成功。
   - **正式確認**：做法見設計「演練與上線」的上線後確認，正式送一篇一般任務與一篇 AI 任務，各打包一次。
 
@@ -320,6 +320,67 @@
   - 任務服務沒有錯誤，兩個 Logs Insights 查詢都是 0 筆。
   - 三支函式的 `Errors`、`Throttles` 與任務服務的 `AsyncEventsDropped` 沒有異常。
   - `prod-photo-resources` 的輸出與 `list-exports` 都沒有 `PythonFunctionArn`（以 `naver-readonly` 確認）。
+
+  **上線紀錄（2026-12-19 UTC）**：
+
+  - **PR 與審查**：PR #184（`Closes #116`、`Refs #69`）。`/code-review high` 沒有重要問題。LKAIKit 審查三輪，處理方式如下：
+    - 第一輪是 🟢，其中屬於文件寫錯事實或可能誤導的項目已在 `b7d138d` 修正：正式環境匯入方檢查改成列出所有沒有刪除的 stack、補上 2.5.0 到 3.0.1 映像的相容性依據、proposal 的 Impact 補上六個檔案、spec 拿掉過時的「later」。
+    - 第二輪有一個 🟡：變更清單的預期把「輸出 `PythonFunctionArn` 被移除」列成一項，但變更集不列輸出。已在 `3adc822` 修正。
+    - 第三輪是 🟢。其餘可選優化記到 #81。
+    - CI 全部通過。06:45:03 以 squash 合併成 `27f7e0d`，#116 由 PR 關閉。
+  - **部署**：Backend CD run 50456130818 成功（Build image、Deploy to production、Release 三個 job 都是 `success`），`backend-v3.0.2` 的 tag 指向 `27f7e0d`，Release 在 06:53:07 發布。
+    - `prod-photo-resources` 在 06:49:39 開始更新，06:51:23 `UPDATE_COMPLETE`。事件順序：`PythonPolicy` → `JobServiceFunction` → `PythonFunction` 與 `PackagerFunction`，只有 `UPDATE_IN_PROGRESS`／`UPDATE_COMPLETE`，沒有取代。
+    - 更新之後：
+      - 輸出只剩 `PackagerFunctionArn`、`JobServiceFunctionArn`。
+      - `prod-` 匯出剩 `GoFunctionArn`、`JobServiceFunctionArn`、`PackagerFunctionArn`、`PhotoBucketName`，`prod-PythonFunctionArn` 已消失。
+      - 照片函式的環境變數只有 `DEBUG_MODE` 與 `JOB_SERVICE_FUNCTION_NAME`。
+      - 照片函式的角色只附加基本執行政策與受管政策 `PythonPolicy`（版本 v20），沒有內嵌政策。`PythonPolicy` 只剩一個 statement：`LambdaJobServiceInvoke`（`lambda:InvokeFunction`，資源是 `…:function:prod-photo-resources-python-jobs` 與加上 `:*` 的 ARN）。
+  - **測試環境**：06:50 以 `gh workflow enable deploy-test.yml` 恢復 Deploy Test，以 Deploy Test run 50456190157 部署 `main`（成功）。`test-photo-resources` 在 06:51:05 `UPDATE_COMPLETE`，`PythonImageUri` 是 `main` 建置的映像（`test-python-photo-parser@sha256:37172f71…`）。
+  - **正式確認**（Claude in Chrome，正式 Web 1.9.0 以上的 `/app`；06:54 開始）：
+    - **一般任務**（`edament/224238392216`）：
+      - `job_id` `8c5fa706…`，`completed`，23 張照片。
+      - `POST /api/photos` 3,835 ms：部署後第一次呼叫任務服務，任務服務冷啟動 Init 2,938.64 ms。
+    - **一般任務的打包**：
+      - 按「下載全部」時，Web 會以 `window.location.href` 下載，ZIP 會存到使用者的電腦，所以不按這個鈕，改在頁面內用同一組 API 打包。
+      - `POST /api/packages` 建立打包 `b72449fe…`，打包文件建立於 06:55:17，06:55:23 `completed`（約 6 秒）。
+      - 頁面內讀 ZIP 被正式儲存桶的 CORS 擋下（`Failed to fetch`），所以改以 `naver-readonly` 讀 S3：`images.zip` 是 82,847,249 位元組，和 2.1 演練的 ZIP 相同。
+      - 同一組請求再送一次是快取命中：200，422 ms，`file_count` 23，`file_size` 82,847,249。
+    - **AI 任務**（`danharutravel/224192039897`）：
+      - `job_id` `71f47415…`，`completed`，8 張照片；`POST /api/photos/agent` 904 ms。
+    - **AI 任務的打包**：
+      - `POST /api/packages` 202（507 ms），輪詢 1 次後 `completed`（約 1.6 秒）。
+      - `file_count` 8，`file_size` 2,920,114，和 2.1 演練相同。
+    - 瀏覽器主控台沒有錯誤；只有主控台監聽開始之後的紀錄看得到。
+  - **日誌**（`naver-readonly`，06:51:23 起到 06:57，`filter-log-events` 讀全部紀錄）：
+    - **照片函式**（`/aws/lambda/naver-blog-image-downloader`）：
+      - 91 行，1 次呼叫，就是一般任務的擷取 worker：冷啟動 Init 1,600.50 ms、Duration 10,177.36 ms、Max Memory Used 682 MB。
+      - `job_service_call`：`claim` `ok` 361 ms、`complete` `queued` 99 ms、`save_extraction_log` `ok` 122 ms。
+      - 以下都是 0：`AccessDenied`、`event_ignored`、`[ERROR]`、Traceback、`Task timed out`、`submission_forward`、`worker_event_ignored`。
+    - **任務服務**（`/aws/lambda/prod-photo-resources-python-jobs`）：
+      - 63 行，19 次呼叫，冷啟動 1 次（Init 2,938.64 ms），最長 Duration 303.44 ms。
+      - 以下都是 0：錯誤、`AccessDenied`、`job_result_ignored`、`job_result_failed`、`dispatch_failure`、`submit_rejected`、`http_route_unknown`。
+      - Logs Insights 依 `infra/README.md`「合併後的確認」第 3 點查詢，三個查詢都是 0 筆：
+        1. `job_result_ignored`，條件是 `op = "complete"`，而且 `reason` 是 `expired`，或 `not_processing` 且 `status = "failed"`。
+        2. `op = "complete"` 的 `job_result_failed`。
+        3. 兩種事件合計。
+      - 第一次查詢掃描的紀錄數是 0，所以把範圍往前多算 60 秒，先以 `stats count()` 確認 Insights 看得到 63 筆，再重跑三個查詢。
+    - **打包服務**（`/aws/lambda/prod-photo-resources-python-packager`）：
+      - 45 行，11 次呼叫，冷啟動 2 次（Init 1,644.50 ms 與 670.88 ms）。
+      - `get_packageable` 5 次都是 `ok`（75 到 192 ms）。
+      - 錯誤、`AccessDenied`、`event_ignored`、`http_route_unknown` 都是 0。
+    - **Go**（`/aws/lambda/prod-ai-parser-go-photo-parser`）：
+      - 12 行，2 次呼叫。
+      - `job_service_call`：`create` 174 ms、`confirm_dispatch` 108 ms、`claim` 122 ms，都是 `ok`；`complete` 是 `queued`，64 ms。
+      - `model_call` 是 `success`，`job_summary` 8 張照片。
+      - 錯誤與 `AccessDenied` 都是 0。
+      - 第一次查詢用錯了日誌群組名稱（`/aws/lambda/prod-ai-parser`）而被拒絕，改用 stack 資源列出的名稱。
+  - **指標**（06:50 起，`AWS/Lambda`）：
+    - 照片函式：Invocations 1、Errors 0、Throttles 0。
+    - 任務服務：Invocations 19、Errors 0、Throttles 0、`AsyncEventsDropped` 0。
+    - 打包服務：Invocations 11、Errors 0、Throttles 0。
+  - **匯出**：見上面「部署」，`prod-photo-resources` 的輸出與 `list-exports` 都沒有 `PythonFunctionArn`。
+
+  驗證結果：兩種任務都完成、打包完成；照片函式日誌群組沒有 `AccessDenied`、`event_ignored` 與錯誤；任務服務沒有錯誤，Logs Insights 查詢都是 0 筆；三支函式的 `Errors`、`Throttles` 與任務服務的 `AsyncEventsDropped` 都是 0；正式的 `PythonFunctionArn` 輸出與匯出都已消失。通過。
 
 ## 3. 進度記錄
 
@@ -334,3 +395,26 @@
   - #69 已關閉，留言與 #75 的步驟表都已更新。
   - `get` 沒有呼叫者時，新 issue 已建立。
   - 過渡分支的 issue 已建立，本文有刪除條件與 Web 的兩個檔案。
+
+  **進度紀錄（2026-12-19 UTC）**：
+
+  - **`get` 的呼叫者**：在 `apps/backend/src`、`apps/backend-go`、`apps/web/src` 搜尋，結果是沒有呼叫者，已開 #185「移除任務服務沒有呼叫者的 get 操作」，本文引用 #69 的交接與搜尋結果。
+    - Python 只有 `jobs/api.py` 處理 `get`；客戶端 `jobs/client.py` 只送 `get_packageable`、`claim`、`complete`、`fail`、`save_extraction_log`。
+    - Go 只用 `create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail` 六個操作常數，沒有 `get` 的常數。
+    - Web 只呼叫 HTTP 路由（`/api/photos`、`/api/photos/agent`、`/api/jobs/`、`/api/packages`、`/api/packages/`）。
+  - **過渡分支**：已開 #186「移除 03、04 之前任務的過渡分支」。本文列出：
+    - 兩段分支：`_stored_parser` 與 `claim_legacy_without_parser`；`regular_job_deadline` 的 `created_at` 退路與 `REGULAR_JOB_LIFETIME_SECONDS`。
+    - Go 測試 `examplesNotSentByGoClient` 要一起拿掉的範例名稱。
+    - 刪除條件：04 在正式環境上線超過 1 天。`backend-v3.0.0` 在 2026-12-18 14:37 UTC 發布，所以最早在 2026-12-19 14:37 UTC 之後，刪除前以 `naver-readonly` 確認 `jobs/` 沒有更早的任務。
+    - Web 的過時註解：`apps/web/src/lib/api/photos.ts` 與 `apps/web/src/lib/api/client.ts`，下一次 Web 發版時改。
+  - **#75**：步驟表 C 那一列改成「#69（2026-12-19 完成）」，補上 `backend-v3.0.2`，版號欄改成「Python patch（3.0.2，2026-12-19 完成）」。
+  - **#116**：PR #184 在 06:45:03 合併時自動關閉（06:45:04）。
+  - **#81**：留言列出 06 的範圍外項目（`infra/platform/api-gateway.yaml` 的檔頭註解、`apps/backend-go/infra_contract_test.go` 的「兩支 Python 函式」）與 PR #184 審查沒有修的可選優化，共 10 項（issuecomment-7862771500）。
+  - **#69**：本文剩下的五個勾選項目都已逐一確認完成：
+    - `get`：已開 #185。
+    - 照片函式改成擷取 worker：06 完成。
+    - 打包需求的改寫：04 封存時完成，PR #179。
+    - `photo-jobs` spec：01 封存時新增，PR #173。
+    - #67 的過渡結構：06 完成。
+
+    #70 交接的相容規則也已寫在 `contracts/job/README.md`。勾選本文並留言、關閉 #69 的動作被 Claude Code 的自動權限檢查擋下，**還沒有執行**，等擁有者允許後再做。
