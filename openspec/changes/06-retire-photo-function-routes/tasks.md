@@ -405,7 +405,10 @@
   - **過渡分支**：已開 #186「移除 03、04 之前任務的過渡分支」。本文列出：
     - 兩段分支：`_stored_parser` 與 `claim_legacy_without_parser`；`regular_job_deadline` 的 `created_at` 退路與 `REGULAR_JOB_LIFETIME_SECONDS`。
     - Go 測試 `examplesNotSentByGoClient` 要一起拿掉的範例名稱。
-    - 刪除條件：04 在正式環境上線超過 1 天。`backend-v3.0.0` 在 2026-12-18 14:37 UTC 發布，所以最早在 2026-12-19 14:37 UTC 之後，刪除前以 `naver-readonly` 確認 `jobs/` 沒有更早的任務。
+    - 刪除條件：`jobs/` 底下已經沒有缺少 `parser` 欄位的任務文件（04 之前建立的舊任務都已被 S3 生命週期刪除），刪除前以 `naver-readonly` 讀 `jobs/*/*_results.json` 確認。
+      - 依據：S3 以物件最後一次寫入的時間加 1 天、再往後取到下一個 UTC 午夜算到期，到期之後才非同步刪除。舊任務被擷取 worker 寫回結果或被狀態查詢收斂時，最後寫入時間也會更新，所以看「最後寫入時間早於某個時間點」不準，要直接看有沒有 `parser` 欄位。
+      - 2026-12-19 07:1x UTC 的實際狀況（`naver-readonly`，唯讀）：`jobs/` 有 15 份任務文件，3 份沒有 `parser` 欄位，最後寫入都在 2026-12-17，已在 2026-12-19 00:00 UTC 到期，但還沒被刪除。
+      - PR #184 審查後更正：原本寫「04 在正式環境上線超過 1 天，最早在 2026-12-19 14:37 UTC 之後」，沒有算進取到午夜與非同步刪除；#186 本文同步更正。
     - Web 的過時註解：`apps/web/src/lib/api/photos.ts` 與 `apps/web/src/lib/api/client.ts`，下一次 Web 發版時改。
   - **#75**：步驟表 C 那一列改成「#69（2026-12-19 完成）」，補上 `backend-v3.0.2`，版號欄改成「Python patch（3.0.2，2026-12-19 完成）」。
   - **#116**：PR #184 在 06:45:03 合併時自動關閉（06:45:04）。
