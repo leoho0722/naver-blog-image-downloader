@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The job service is a Python Lambda function that reads job documents under `jobs/` on behalf of other functions and settles expired jobs while doing so. It answers synchronous internal requests, so that functions other than the photo function never read or write job storage themselves.
+The job service is a Python Lambda function that owns the job documents under `jobs/`: it reads and writes them on behalf of other functions, settles expired jobs while doing so, and answers the job routes `POST /api/photos` and `GET /api/jobs/{job_id}`. It answers internal requests from the other functions, so that no other function reads or writes job storage itself.
 
 ## Requirements
 

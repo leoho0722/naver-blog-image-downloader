@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Python's regular photo extraction behind `POST /api/photos`: it accepts a Naver Blog URL, extracts the photo URLs in a background worker, and reports the stored job state. It also fixes where regular job documents and extraction logs are stored, which the packaging flow and operators rely on.
+Python's regular photo extraction: the job service accepts a Naver Blog URL through `POST /api/photos` and dispatches the extraction worker, the photo function runs only that worker, which extracts the photo URLs in the background, and `GET /api/jobs/{job_id}` reports the stored job state. It also fixes where regular job documents and extraction logs are stored, which the packaging flow and operators rely on.
 
 ## Requirements
 
