@@ -3,9 +3,11 @@
 涵蓋三段流程：
 - 狀態查詢（GET /api/jobs/{job_id} 送給 job_service_app.lambda_handler）：讀到逾期的處理中任務時，
   以條件寫入把它改成失敗並帶逾時結果；寫入被其他寫入者搶先時重讀再判斷，連續 3 次都被搶先、而且仍然逾期，
-  就回 HTTP 503 請用戶端稍後重試
+  就回 HTTP 503 請用戶端稍後重試；處理中的任務沒有整數 expires_at（缺少、不是整數或是布林值）時，
+  無法判斷期限，回 HTTP 500 的資料格式錯誤，任務不會被寫入，也不會改用 created_at 推算期限
 - 打包（POST /api/packages 送給 packager_app.lambda_handler，以及直接送給打包服務的 package worker 事件）：
-  判斷能不能打包之前，先由任務服務把逾期的任務收斂成失敗，不建立打包、不派送 worker、不下載圖片
+  判斷能不能打包之前，先由任務服務把逾期的任務收斂成失敗，不建立打包、不派送 worker、不下載圖片；
+  處理中的任務沒有整數 expires_at 時，打包請求回 HTTP 500、打包 worker 把打包標成失敗，任務都不會被寫入
 - 認領之後中斷的任務（job_service_app.lambda_handler）：worker 經任務服務認領之後沒有寫回結果就停止
   （例如記憶體用完），任務到了期限，由 GET /api/jobs/{job_id} 收斂成逾時失敗
 
@@ -40,13 +42,17 @@ PACKAGE_CREATED_AT = 1_100
 TIMEOUT_ERROR = "照片擷取逾時，請重新提交文章。"
 # 逾期收斂的條件寫入連續被搶先、重讀後仍然逾期時，狀態查詢回的錯誤訊息
 STATUS_CONFLICT_MESSAGE = "任務狀態更新發生競爭，請稍後重試。"
+# 處理中的任務沒有整數 expires_at 時，狀態查詢回的錯誤訊息（任務資料格式錯誤，任務不會被寫入）
+MALFORMED_STATUS_MESSAGE = "任務資料格式錯誤，無法查詢狀態。"
+# 處理中的任務沒有整數 expires_at 時，打包請求回的錯誤訊息，也是打包 worker 保存的錯誤訊息
+PACKAGE_MALFORMED_MESSAGE = "任務資料格式錯誤，無法打包。"
 # 一般任務已經失敗時，打包請求回的拒絕訊息，也是打包 worker 保存的錯誤訊息
 PACKAGE_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重新提交文章。"
 # 一般任務還在處理中時，打包請求回的拒絕訊息
 PACKAGE_PROCESSING_MESSAGE = "照片擷取尚未完成，請稍後再試。"
 # 逾期收斂的條件寫入最多嘗試的次數
 CONFLICT_WRITE_ATTEMPTS = 3
-# 「認領之後中斷」的測試：事先保存的舊一般任務（沒有 parser 欄位，期限 300 秒）的建立時間（UTC 秒），期限是它加 300 秒
+# 「認領之後中斷」的測試：事先保存的一般任務（parser 是 regular）的建立時間（UTC 秒），期限是它加 300 秒（測試自己選的值）
 STOPPED_RUN_CREATED_AT = 1_900_000_000
 # 「認領之後中斷」的測試：任務文件的 expires_at（UTC 秒）
 STOPPED_RUN_EXPIRES_AT = 1_900_000_300
@@ -112,18 +118,22 @@ def build_regular_job(
     *,
     status: str = "processing",
     created_at: int | None = CREATED_AT,
-    expires_at: int | None = EXPIRES_AT,
+    expires_at: int | str | bool | None = EXPIRES_AT,
     result: dict | None = None,
+    parser: str | None = "regular",
 ) -> dict:
-    """組出事先放進 S3 的一般任務文件（沒有 parser 欄位）
+    """組出事先放進 S3 的一般任務文件（預設 parser 是 regular）
 
     Args:
         status: 任務狀態，預設是處理中
         created_at: 建立時間；None 代表文件沒有這個欄位
-        expires_at: 期限；None 代表文件沒有這個欄位
+        expires_at: 期限；None 代表文件沒有這個欄位；也可以放整數以外的值（字串、布林值），模擬格式錯誤的任務文件
         result: 任務結果，預設是還沒有結果
+        parser: 解析器種類，預設是 regular；None 代表文件沒有 parser 這個欄位（不是寫入 null）
     """
     job = {"job_id": JOB_ID, "status": status, "blog_url": BLOG_URL, "result": result}
+    if parser is not None:
+        job["parser"] = parser
     if created_at is not None:
         job["created_at"] = created_at
     if expires_at is not None:
@@ -198,6 +208,16 @@ def package_create_event(job_id: str) -> dict:
     )
 
 
+# 範例表「Processing jobs without an integer deadline」的四列：子測試名稱與事先保存的處理中任務。
+# 狀態查詢、打包請求與打包 worker 三組測試共用同一份：處理中的任務沒有整數 expires_at 時，一律是任務資料格式錯誤
+NO_INTEGER_DEADLINE_JOBS = (
+    ("no_expires_at", build_regular_job(expires_at=None)),
+    ("expires_at_is_a_string", build_regular_job(expires_at="1300")),
+    ("expires_at_is_a_boolean", build_regular_job(expires_at=True)),
+    ("no_parser_and_no_expires_at", build_regular_job(parser=None, expires_at=None)),
+)
+
+
 @dataclass(frozen=True)
 class DeadlineCase:
     """範例表「deadline outcomes」的一列：事先保存的一般任務、現在時間，以及狀態查詢之後應該看到的結果"""
@@ -208,7 +228,8 @@ class DeadlineCase:
     stored_job: dict
     # 狀態查詢時固定的現在時間（UTC 秒）
     now: int
-    # 任務被收斂成失敗時，逾時結果的 elapsed_time（秒）；None 代表任務不會被收斂，也不該有任何寫入
+    # 任務被收斂成失敗時，逾時結果的 elapsed_time（秒）；None 代表任務不會被收斂，也不該有任何寫入：
+    # 包含回 HTTP 200 的任務，以及回 HTTP 500 資料格式錯誤的任務（沒有整數 expires_at 的處理中任務）
     elapsed_time: int | None
     # 預期的 HTTP 狀態碼
     status_code: int
@@ -216,7 +237,7 @@ class DeadlineCase:
     expected_body: dict
 
 
-# 範例表「deadline outcomes」的全部六列
+# 範例表「deadline outcomes」的全部七列
 DEADLINE_CASES = (
     DeadlineCase(
         name="processing_before_expires_at",
@@ -235,32 +256,40 @@ DEADLINE_CASES = (
         expected_body={"job_id": JOB_ID, "status": "failed", "result": timeout_result(300)},
     ),
     DeadlineCase(
-        name="processing_without_expires_at_at_created_at_plus_300",
+        name="processing_without_expires_at_at_created_at_plus_300_is_malformed",
         stored_job=build_regular_job(expires_at=None),
         now=1_300,
-        elapsed_time=300,
+        elapsed_time=None,
         status_code=500,
-        expected_body={"job_id": JOB_ID, "status": "failed", "result": timeout_result(300)},
+        expected_body={"error": MALFORMED_STATUS_MESSAGE},
     ),
     DeadlineCase(
-        name="processing_without_expires_at_before_created_at_plus_300",
+        name="processing_without_expires_at_before_created_at_plus_300_is_malformed",
         stored_job=build_regular_job(expires_at=None),
         now=1_299,
         elapsed_time=None,
-        status_code=200,
-        expected_body={"job_id": JOB_ID, "status": "processing"},
+        status_code=500,
+        expected_body={"error": MALFORMED_STATUS_MESSAGE},
     ),
     DeadlineCase(
-        name="processing_without_any_deadline",
+        name="processing_without_any_deadline_is_malformed",
         stored_job=build_regular_job(created_at=None, expires_at=None),
         now=999_999,
         elapsed_time=None,
-        status_code=200,
-        expected_body={"job_id": JOB_ID, "status": "processing"},
+        status_code=500,
+        expected_body={"error": MALFORMED_STATUS_MESSAGE},
     ),
     DeadlineCase(
         name="completed_long_after_expires_at",
         stored_job=build_regular_job(status="completed", result=COMPLETED_RESULT),
+        now=5_000,
+        elapsed_time=None,
+        status_code=200,
+        expected_body={"job_id": JOB_ID, "status": "completed", "result": COMPLETED_RESULT},
+    ),
+    DeadlineCase(
+        name="completed_without_parser_and_expires_at",
+        stored_job=build_regular_job(status="completed", result=COMPLETED_RESULT, parser=None, expires_at=None),
         now=5_000,
         elapsed_time=None,
         status_code=200,
@@ -326,7 +355,11 @@ class StatusExpiryTest(RegularJobExpiryTestCase):
     # spectra-scenario: backend-photo-extraction / Settle an expired regular job on read
     # spectra-scenario: backend-photo-extraction / Settle an expired regular job on read / deadline outcomes
     def test_settle_expired_regular_job_on_read(self):
-        """範例表每一列各用一個全新的後端：逾期的處理中任務被收斂成失敗，其餘任務原樣回報而且沒有寫入 S3"""
+        """範例表每一列各用一個全新的後端：逾期的處理中任務被收斂成失敗，其餘任務原樣回報而且沒有寫入 S3
+
+        沒有整數 expires_at 的處理中任務回 HTTP 500 的資料格式錯誤，不論現在時間離 created_at 加 300 秒還有多久，
+        任務都維持原樣；沒有 parser 與 expires_at 的已完成任務照保存的狀態回答。
+        """
         for case in DEADLINE_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)
@@ -342,6 +375,28 @@ class StatusExpiryTest(RegularJobExpiryTestCase):
                 else:
                     self.assert_job_settled(backend, case.stored_job, etag, case.now, case.elapsed_time)
                     self.assertEqual(backend.s3.written_keys(), [job_key(JOB_ID)])
+
+    # spectra-scenario: backend-photo-extraction / Report a processing regular job without an integer deadline
+    # spectra-scenario: backend-photo-extraction / Report a processing regular job without an integer deadline / Processing jobs without an integer deadline
+    def test_report_processing_regular_job_without_an_integer_deadline(self):
+        """範例表四列各用一個全新的後端：回 HTTP 500 與資料格式錯誤的訊息、帶 Cache-Control: no-store，任務原樣不變
+
+        現在時間設在 created_at 加 300 秒之後：以前會改用 created_at 推算期限而把任務收斂成逾時失敗，現在不會，也沒有任何 S3 寫入。
+        """
+        for name, job in NO_INTEGER_DEADLINE_JOBS:
+            with self.subTest(case_name=name):
+                backend = install_backend_fakes(self)
+                backend.s3.seed_json(job_key(JOB_ID), job)
+                self.clock.set(PAST_DEADLINE)
+
+                response = backend.handle_event_at(Entry.JOB_SERVICE, job_status_event(JOB_ID))
+
+                self.assertEqual(response["statusCode"], 500)
+                self.assertEqual(response_body(response), {"error": MALFORMED_STATUS_MESSAGE})
+                self.assertEqual(response["headers"]["Cache-Control"], "no-store")
+                self.assert_job_untouched(backend, job)
+                self.assertEqual(backend.s3.written_keys(), [])
+                self.assertEqual(backend.lambda_client.invocations, [])
 
     # spectra-scenario: backend-photo-extraction / Keep a result written by another writer during settlement
     def test_keep_result_written_by_another_writer_during_settlement(self):
@@ -499,6 +554,55 @@ class PackagingExpiryTest(RegularJobExpiryTestCase):
         self.assertEqual(backend.s3.written_keys(), [])
         self.assert_nothing_packaged(backend)
         self.assert_only_job_service_called(backend)
+
+    # spectra-scenario: backend-image-packaging / Report a processing regular job without an integer deadline when packaging
+    def test_report_processing_regular_job_without_an_integer_deadline_when_packaging(self):
+        """沒有整數 expires_at 的處理中任務被要求打包（範例表四列，各用一個全新的後端）：
+        回 HTTP 500 與資料格式錯誤的訊息，任務原樣不變，沒有打包文件、沒有派送 worker、沒有 ZIP
+        """
+        for name, job in NO_INTEGER_DEADLINE_JOBS:
+            with self.subTest(case_name=name):
+                backend = install_backend_fakes(self)
+                backend.s3.seed_json(job_key(JOB_ID), job)
+                self.clock.set(PAST_DEADLINE)
+
+                response = backend.handle_event_at(Entry.PACKAGER, package_create_event(JOB_ID))
+
+                self.assertEqual(response["statusCode"], 500)
+                self.assertEqual(response_body(response), {"error": PACKAGE_MALFORMED_MESSAGE})
+                self.assert_job_untouched(backend, job)
+                self.assertEqual(backend.s3.written_keys(), [])
+                self.assert_nothing_packaged(backend)
+                self.assert_only_job_service_called(backend)
+
+    # spectra-scenario: backend-image-packaging / Fail a package whose regular job has no integer deadline
+    def test_fail_package_whose_regular_job_has_no_integer_deadline(self):
+        """沒有整數 expires_at 的處理中任務，打包 worker 執行時（範例表四列，各用一個全新的後端）：
+        把處理中的打包標成失敗並留下資料格式錯誤的訊息，任務原樣不變，沒有下載任何圖片，也沒有 ZIP
+        """
+        for name, job in NO_INTEGER_DEADLINE_JOBS:
+            with self.subTest(case_name=name):
+                backend = install_backend_fakes(self)
+                backend.s3.seed_json(job_key(JOB_ID), job)
+                package_document = build_package_document()
+                backend.s3.seed_json(package_state_key(PACKAGE_ID), package_document)
+                self.clock.set(PAST_DEADLINE)
+
+                backend.handle_event(build_package_worker_event())
+
+                expected_package = {
+                    **package_document,
+                    "status": "failed",
+                    "updated_at": PAST_DEADLINE,
+                    "result": {"error": PACKAGE_MALFORMED_MESSAGE},
+                }
+                self.assertEqual(backend.s3.read_json(package_state_key(PACKAGE_ID)), expected_package)
+                self.assert_job_untouched(backend, job)
+                self.assertNotIn(package_zip_key(PACKAGE_ID), backend.s3.keys())
+                self.assertEqual(backend.s3.calls_to("upload_file"), [])
+                self.assertEqual(backend.s3.calls_to("generate_presigned_url"), [])
+                self.assertEqual(backend.images.client_options, [])
+                self.assertEqual(backend.images.requested_urls, [])
 
 
 class StoppedRunExpiryTest(RegularJobExpiryTestCase):

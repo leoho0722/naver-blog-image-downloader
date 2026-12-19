@@ -48,7 +48,7 @@ BLOG_URL = "https://blog.naver.com/user/1"
 SUBMIT_TIME = 1_700_000_000
 # 背景 worker 執行時固定的時間（UTC 秒），任務文件的 updated_at 應該等於它，並且和 created_at 不同
 WORKER_TIME = 1_700_000_100
-# 事先保存的舊一般任務（沒有 parser 欄位，改版前由照片函式建立）從建立到期限的秒數：建立時間再加 300 秒；
+# 事先保存的一般任務（parser 是 regular）從建立到期限的秒數：期限是建立時間加 300 秒（測試自己選的值）；
 # 任務服務新建立的任務，期限是建立時間再加 480 秒（見 SUBMISSION_LIFETIME_SECONDS）
 JOB_LIFETIME_SECONDS = 300
 # 任務服務新建立的一般任務從建立到期限的秒數：建立時間再加 480 秒
@@ -270,7 +270,7 @@ def logs_key(job_id: str) -> str:
 
 
 def build_job_document(job_id: str, status: str = "processing", result: dict | None = None, **overrides) -> dict:
-    """組出事先放進 S3 的一般任務文件（沒有 parser 欄位），期限是建立時間再加 300 秒
+    """組出事先放進 S3 的一般任務文件（parser 是 regular），期限是建立時間加 300 秒（測試自己選的值）
 
     Args:
         job_id: 任務 ID
@@ -282,6 +282,8 @@ def build_job_document(job_id: str, status: str = "processing", result: dict | N
         "job_id": job_id,
         "status": status,
         "blog_url": BLOG_URL,
+        # 解析器種類：一般任務固定是 regular；要測 AI 任務時用 overrides 換成 "ai"
+        "parser": "regular",
         "result": result,
         "created_at": SUBMIT_TIME,
         "expires_at": SUBMIT_TIME + JOB_LIFETIME_SECONDS,

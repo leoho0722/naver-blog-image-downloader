@@ -58,8 +58,10 @@ STORED_CACHE_KEY = "0123456789abcdef"
 # 事先保存的任務所屬的部落格文章網址
 BLOG_URL = "https://blog.naver.com/user/1"
 # 事先保存的任務建立的時間（UTC 秒）
-# 只比現在時間早 100 秒：原本早 1000 秒，建立時間太舊，處理中的一般任務會被 5 分鐘的期限判定逾期，改變這些測試要驗的「處理中」行為
+# 比現在時間早 100 秒的一個固定值：處理中的任務是否逾期只看 expires_at（見下面的 REGULAR_JOB_EXPIRES_AT），不看建立時間，所以這個值只是任務文件上的欄位
 JOB_CREATED_AT = 1_699_999_900
+# 一般任務的期限：建立時間加 480 秒（8 分鐘），晚於測試的固定時鐘（NOW、WORKER_TIME），處理中的任務不會被判定逾期
+REGULAR_JOB_EXPIRES_AT = JOB_CREATED_AT + 480
 # 每個測試固定的現在時間（UTC 秒）：打包文件的 created_at 應該等於它，未逾期的 AI 任務到期時間必須比它晚
 NOW = 1_700_000_000
 # 已完成任務保存的三個圖片網址，檔名明確，打包後的 ZIP 檔名就是 a.jpg、b.jpg、c.jpg
@@ -149,8 +151,16 @@ def completed_job_document(job_id: str = JOB_ID) -> dict:
 
 
 def regular_job_document(job_id: str, status: str, result: dict | None) -> dict:
-    """組出指定狀態與結果的一般任務文件（沒有 parser 欄位）"""
-    return {"job_id": job_id, "status": status, "blog_url": BLOG_URL, "result": result, "created_at": JOB_CREATED_AT}
+    """組出指定狀態與結果的一般任務文件（帶 parser 與期限）"""
+    return {
+        "job_id": job_id,
+        "status": status,
+        "blog_url": BLOG_URL,
+        "result": result,
+        "created_at": JOB_CREATED_AT,
+        "parser": "regular",
+        "expires_at": REGULAR_JOB_EXPIRES_AT,
+    }
 
 
 def ai_job_document(job_id: str, status: str, expires_at: Any, result: dict | None) -> dict:

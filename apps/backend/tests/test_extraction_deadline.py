@@ -165,7 +165,7 @@ def build_regular_job(
     expires_at: int = EXPIRES_AT,
     blog_url: object = BLOG_URL,
 ) -> dict:
-    """組出事先放進 S3 的處理中一般任務文件（沒有 parser 欄位）
+    """組出事先放進 S3 的處理中一般任務文件（parser 是 regular）
 
     Args:
         created_at: 建立時間（UTC 秒）
@@ -176,6 +176,8 @@ def build_regular_job(
         "job_id": JOB_ID,
         "status": "processing",
         "blog_url": blog_url,
+        # 解析器種類：一般任務固定是 regular
+        "parser": "regular",
         "result": None,
         "created_at": created_at,
         "expires_at": expires_at,

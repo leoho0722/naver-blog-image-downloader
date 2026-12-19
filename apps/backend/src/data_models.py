@@ -67,7 +67,7 @@ class JobServiceErrorCode(StrEnum):
     Attributes:
         NOT_FOUND: 任務不存在
         NOT_READY: 任務尚未完成或已失敗，不能打包（只有 get_packageable）
-        MALFORMED: 任務的 AI 欄位格式錯誤，無法判斷是否逾期
+        MALFORMED: 任務資料格式錯誤，無法判斷是否逾期
         UNAVAILABLE: 條件寫入連續被別人搶先，稍後重試有機會成功（唯一可以重試的代號）
         BAD_REQUEST: 內部請求本身無法辨識
         CONFLICT: 請求與已保存的任務不符（提交的 parser 或網址和保存的不一樣）

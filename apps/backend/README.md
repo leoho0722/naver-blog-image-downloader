@@ -32,7 +32,7 @@
 │   │   ├── client.py           #     打包服務與擷取 worker 呼叫任務服務的客戶端（讀 JOB_SERVICE_FUNCTION_NAME；get_packageable／claim／save_extraction_log 經 workers.invoke_sync 同步呼叫，complete／fail 經 workers.invoke_async_by_name 非同步呼叫；每次呼叫印一行 job_service_call）
 │   │   ├── errors.py           #     任務規則的九個例外（只匯入標準函式庫，任務服務與客戶端共用）
 │   │   ├── repository.py       #     任務文件與擷取 log 的讀寫（只負責放在哪裡、怎麼讀寫）
-│   │   ├── service.py          #     任務規則：建立與提交、認領、AI 逾時收斂、可否打包、寫回結果與 log
+│   │   ├── service.py          #     任務規則：建立與提交、認領、逾時收斂（AI 任務與一般任務）、可否打包、寫回結果與 log
 │   │   └── submission.py       #     一般任務的提交流程：建立任務、派送擷取 worker、派送沒有被確認時印 dispatch_failure（任務服務的 POST /api/photos 呼叫）
 │   ├── extraction/             #   圖片擷取
 │   │   ├── __init__.py         #     套件說明
@@ -229,7 +229,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 ### `GET /api/jobs/{job_id}` — 查詢任務進度
 
-由任務服務函式（`<stack 名稱>-python-jobs`，入口 `job_service_app.lambda_handler`）直接回應，不經照片函式。不帶請求內容；`job_id` 就是提交時的 `Idempotency-Key`（`POST /api/photos` 與 `POST /api/photos/agent` 都是），缺少回 HTTP 400（`缺少 job_id 參數`），這時不讀任何 S3 物件。逾期的處理中任務會先收斂成 `failed`。回應的狀態碼：200（處理中與已完成，已完成時帶 `result`）、404（任務不存在）、500（任務已失敗，`result` 帶失敗說明；或 AI 任務的資料格式錯誤）、503（逾期任務的收斂持續競爭，稍後重試）。每個回應（含 400 與錯誤回應，未知路由的 404 除外）都帶 `Cache-Control: no-store`，進度不會被瀏覽器或中間的快取重用。
+由任務服務函式（`<stack 名稱>-python-jobs`，入口 `job_service_app.lambda_handler`）直接回應，不經照片函式。不帶請求內容；`job_id` 就是提交時的 `Idempotency-Key`（`POST /api/photos` 與 `POST /api/photos/agent` 都是），缺少回 HTTP 400（`缺少 job_id 參數`），這時不讀任何 S3 物件。逾期的處理中任務會先收斂成 `failed`。回應的狀態碼：200（處理中與已完成，已完成時帶 `result`）、404（任務不存在）、500（任務已失敗，`result` 帶失敗說明；或任務資料格式錯誤，AI 任務與一般任務都會，回應只帶 `error`：「任務資料格式錯誤，無法查詢狀態。」）、503（逾期任務的收斂持續競爭，稍後重試）。每個回應（含 400 與錯誤回應，未知路由的 404 除外）都帶 `Cache-Control: no-store`，進度不會被瀏覽器或中間的快取重用。
 
 回應（完成，HTTP 200）：
 
@@ -312,7 +312,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 | 400 | `job_id`／`package_id` 缺少、空字串或不是字串；`indices` 格式錯誤；請求內容不合格 |
 | 404 | 任務或打包不存在 |
 | 409 | 任務尚未完成或已失敗，不能打包 |
-| 500 | AI 任務資料格式錯誤，無法打包；`GET /api/packages/{package_id}` 查到打包失敗（回應另帶 `error`）；打包服務發生內部錯誤 |
+| 500 | 任務資料格式錯誤，無法打包（AI 任務與一般任務都會）；`GET /api/packages/{package_id}` 查到打包失敗（回應另帶 `error`）；打包服務發生內部錯誤 |
 | 503 | 打包服務忙碌中（任務服務沒有可用的並行名額，打包服務回報可以重試的錯誤），請稍後再試；Web 的 `GET /api/packages/{package_id}` 會自動重試，`POST /api/packages` 只送一次、要使用者自行重試 |
 
 #### 共通規則

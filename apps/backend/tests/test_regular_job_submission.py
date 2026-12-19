@@ -7,7 +7,7 @@ API Gateway 的 HTTP 請求（routeKey 是 POST /api/photos，帶 Idempotency-Ke
   派送出去的事件交給照片函式入口，以及用內部請求代替擷取 worker，確認只靠事件裡的 job_id 就能認領並完成任務
 - 沒有通過檢查的請求（RejectedRequestTests）：範例表「Rejected submission requests」的每一列，加上欄位型別、
   標頭寫法、本文大小邊界與 base64 本文的檢查；都回 400，不讀寫 S3、不呼叫任何 Lambda，印一行 invalid_request
-- 重送（RepeatedSubmissionTests）：範例表「Repeated submissions」的每一列，加上逾期收斂、舊任務沒有 parser、
+- 重送（RepeatedSubmissionTests）：範例表「Repeated submissions」的每一列，加上逾期收斂、保存的任務沒有 parser（回 409）、
   失敗說明的挑選與資料格式錯誤
 - 派送結果（DispatchOutcomeTests）：範例表「Dispatch outcomes」的每一列，加上確定拒絕與結果不明的分類、
   reject_dispatch 的競爭與錯誤
@@ -1017,17 +1017,24 @@ class RepeatedSubmissionTests(SubmissionTestCase):
         self.assertEqual(self.backend.s3.read_json(job_key()), new_job())
         self.assertEqual(self.backend.s3.written_keys(), [job_key()], "只有第一次提交寫過任務")
 
-    def test_treat_a_stored_job_without_parser_as_regular(self):
-        """保存的任務沒有 parser 欄位（照片函式舊程式建立的一般任務）：同一把 key 與同一個網址重送，當成一般任務，再派送一次"""
-        legacy_job = {key: value for key, value in new_job().items() if key != "parser"}
+    def test_reject_a_stored_job_without_parser(self):
+        """保存的任務沒有 parser 欄位：同一把 key 與同一個網址重送，任務服務回 conflict（parser），
+        回 409 與「這次送出與先前的請求衝突」，剛好印一行 reason 是 key_bound_to_other_job 的 submit_rejected，
+        沒有 dispatch_failure，不派送，保存的任務不變
+        """
+        job_without_parser = {key: value for key, value in new_job().items() if key != "parser"}
         self.reset(REPLAY_AT)
-        self.backend.s3.seed_json(job_key(), legacy_job)
+        self.backend.s3.seed_json(job_key(), job_without_parser)
 
-        response, _ = self.submit(valid_event())
+        response, output = self.submit(valid_event())
 
-        self.assert_response(response, 202, ACCEPTED_BODY)
-        self.assertEqual([item.payload for item in self.backend.lambda_client.invocations], [dispatch_event()])
-        self.assertEqual(self.backend.s3.read_json(job_key()), legacy_job)
+        self.assert_response(response, 409, {"error": CONFLICT_OTHER_JOB_MESSAGE})
+        self.assertEqual(self.backend.lambda_client.invocations, [])
+        self.assertEqual(self.backend.s3.read_json(job_key()), job_without_parser, "保存的任務不該被改寫")
+        self.assertEqual(self.backend.s3.written_keys(), [])
+        self.assert_log_lines(
+            output, submit_rejected=[rejected_entry(409, "key_bound_to_other_job")], dispatch_failure=[]
+        )
 
     def test_settle_an_expired_job_and_answer_with_the_timeout_message(self):
         """期限到了還沒受理的任務重送：任務被收斂成失敗（逾時結果），回 500 與逾時說明，不派送，也沒有紀錄"""

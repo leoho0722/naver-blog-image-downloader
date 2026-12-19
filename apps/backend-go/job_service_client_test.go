@@ -420,13 +420,11 @@ func sharedJobExampleExpectations() []jobServiceExpectation {
 // 不依 parser 或 op 自動略過，是因為那樣之後真的需要 Go 處理的範例會被悄悄漏掉。
 // 清單裡的名稱如果不在檔案裡 (範例被改名或刪除了)，測試會失敗並列出它，清單才不會留下過期的名稱。
 var examplesNotSentByGoClient = []string{
-	// 一般任務的建立與認領：Go 只建立與認領 parser 是 ai 的任務，不會送出 parser 是 regular 的請求，
-	// 也不會認領沒有 parser 欄位的舊一般任務。
+	// 一般任務的建立與認領：Go 只建立與認領 parser 是 ai 的任務，不會送出 parser 是 regular 的請求。
 	"create_regular_new",
 	"create_regular_replay_expired",
 	"create_conflict_regular_on_ai",
 	"claim_regular",
-	"claim_legacy_without_parser",
 	// 保存擷取 log：只有 Python 的擷取 worker 會送 save_extraction_log，Go 沒有這個操作，也沒有對應的常數。
 	"save_extraction_log_saved",
 	"save_extraction_log_claim_mismatch",

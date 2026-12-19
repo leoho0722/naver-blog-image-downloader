@@ -18,7 +18,6 @@
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
 
 from data_models import JobStatus, JobSubmissionNext
 from jobs import repository
@@ -34,12 +33,8 @@ from jobs.errors import (
     MalformedJobError,
 )
 
-# 舊一般任務的推算期限秒數：沒有整數 expires_at 的舊一般任務，期限是 created_at 加上這個值（見 regular_job_deadline）。
-# 新建立的任務一律寫入 expires_at，不會用到它；它只給舊任務推算期限，和提交的 SUBMISSION_LIFETIME_SECONDS 是兩回事
-REGULAR_JOB_LIFETIME_SECONDS = 300
-
 # 提交的新任務（create_submission）從建立到期限的秒數：建立後超過這麼久還在處理中，就視為逾期。
-# 不論 parser 是 "ai" 或 "regular" 都用這個值，不要和只給舊任務推算期限用的 REGULAR_JOB_LIFETIME_SECONDS 混用
+# 不論 parser 是 "ai" 或 "regular" 都用這個值
 SUBMISSION_LIFETIME_SECONDS = 480
 
 # 逾期任務（AI 任務與一般任務）收斂時，條件寫入最多嘗試的次數（每次被別人搶先就重讀再試）
@@ -58,18 +53,15 @@ _REGULAR_EXPIRY_ERROR = "照片擷取逾時，請重新提交文章。"
 # 派送背景 worker 被確定拒絕、任務被標成失敗時，寫進任務結果的錯誤訊息
 _DISPATCH_REJECTED_ERROR = "服務暫時無法開始處理這篇文章，請稍後再重新提交。"
 
-# 保存的任務文件沒有 parser 欄位時，比對時當成的解析器種類：
-# 舊的一般任務（任務服務接手提交之前，由照片函式建立的）沒有 parser 欄位，它們就是一般任務
-_REGULAR_PARSER = "regular"
 
+def _job_deadline(job: dict) -> int:
+    """讀出任務的期限（UTC 秒），供逾期判斷與提交、認領、寫回結果等寫入操作共用
 
-def _ai_job_deadline(job: dict) -> int:
-    """讀出 AI 任務的期限（UTC 秒），供逾期判斷與提交、認領、寫回結果等寫入操作共用
-
-    期限必須是整數（不含布林值）；缺少或格式不對就無法判斷是否逾期，一律視為任務資料格式錯誤。
+    AI 任務與一般任務的規則相同：期限必須是整數（不含布林值）；
+    缺少或格式不對就無法判斷是否逾期，一律視為任務資料格式錯誤，不會改用其他欄位推算。
 
     Args:
-        job (dict): AI 任務文件
+        job (dict): 任務文件
 
     Returns:
         int: expires_at 欄位的值
@@ -79,54 +71,8 @@ def _ai_job_deadline(job: dict) -> int:
     """
     expires_at = job.get("expires_at")
     if isinstance(expires_at, bool) or not isinstance(expires_at, int):
-        raise MalformedJobError("AI 任務缺少有效的 expires_at")
+        raise MalformedJobError("任務缺少有效的 expires_at")
     return expires_at
-
-
-def is_ai_job_expired(job: dict, now: int | None = None) -> bool:
-    """判斷 AI 處理中任務是否已到期限，供狀態查詢與打包共用
-
-    Args:
-        job (dict): 任務文件
-        now (int | None): 目前時間（秒），None 表示取現在的時間
-
-    Returns:
-        bool: 是 AI 任務、仍在處理中且已到期限時為 True；其他任務一律為 False
-
-    Raises:
-        MalformedJobError: AI 處理中任務的 expires_at 缺少或不是整數時（它是 ValueError 的子類別）
-    """
-    if job.get("parser") != "ai" or job.get("status") != JobStatus.PROCESSING:
-        return False
-
-    expires_at = _ai_job_deadline(job)
-    now_seconds = int(time.time()) if now is None else int(now)
-    return now_seconds >= expires_at
-
-
-def regular_job_deadline(job: dict) -> int | float | None:
-    """算出一般任務的期限（UTC 秒），供逾期收斂使用
-
-    只算一般任務的期限，不看 status 也不看 parser；AI 任務的期限由 is_ai_job_expired 判斷。
-    有 expires_at 且它是整數（不含布林值）時，期限就是它；否則 created_at 是整數或浮點數
-    （不含布林值）時，期限是 created_at 加上 REGULAR_JOB_LIFETIME_SECONDS（舊任務沒有 expires_at，用這個推算）；
-    兩個欄位都沒有可用的值，就沒有期限。期限欄位的格式不對時不拋出例外，改用 created_at 推算。
-
-    Args:
-        job (dict): 任務文件
-
-    Returns:
-        int | float | None: 一般任務的期限（UTC 秒）；沒有可用的期限欄位時為 None
-    """
-    expires_at = job.get("expires_at")
-    if isinstance(expires_at, int) and not isinstance(expires_at, bool):
-        return expires_at
-
-    created_at = job.get("created_at")
-    if isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
-        return created_at + REGULAR_JOB_LIFETIME_SECONDS
-
-    return None
 
 
 def timeout_result(job: dict, now: int | float) -> dict:
@@ -159,7 +105,8 @@ def timeout_result(job: dict, now: int | float) -> dict:
 def _is_expired(job: dict, now: int) -> bool:
     """判斷任務（AI 任務或一般任務）是否已逾期，供收斂迴圈與最後一次重讀共用
 
-    AI 任務照 is_ai_job_expired 判斷；一般任務必須是處理中、有期限，而且現在時間到達（含）期限才算逾期。
+    兩種任務規則相同：不是處理中的任務不算逾期；處理中的任務以 _job_deadline 取得期限，現在時間到達（含）期限才算逾期。
+    處理中的任務沒有整數 expires_at 時無法判斷，不會當成沒逾期，而是拋出例外。
 
     Args:
         job (dict): 任務文件
@@ -169,16 +116,12 @@ def _is_expired(job: dict, now: int) -> bool:
         bool: 已逾期時為 True
 
     Raises:
-        ValueError: AI 處理中任務的 expires_at 缺少或不是整數時（一般任務不會拋出）
+        MalformedJobError: 處理中任務的 expires_at 缺少、不是整數或是布林值時（它是 ValueError 的子類別）
     """
-    if job.get("parser") == "ai":
-        return is_ai_job_expired(job, now)
-
     if job.get("status") != JobStatus.PROCESSING:
         return False
 
-    deadline = regular_job_deadline(job)
-    return deadline is not None and now >= deadline
+    return now >= _job_deadline(job)
 
 
 def _expired_job(job: dict, now: int) -> dict:
@@ -201,7 +144,7 @@ def _expired_job(job: dict, now: int) -> dict:
 def _converge_expired_job(job_id: str, job: dict, etag: str | None) -> dict | None:
     """條件收斂逾期的任務：逾期就以 ETag 條件寫入「已失敗」，競爭後重讀並保留已保存的狀態
 
-    AI 任務與一般任務走同一條流程，只有「怎麼判斷逾期」不同（見 _is_expired）。
+    AI 任務與一般任務走同一條流程，逾期的判斷規則也相同（見 _is_expired）。
 
     Args:
         job_id (str): 任務 ID
@@ -212,7 +155,7 @@ def _converge_expired_job(job_id: str, job: dict, etag: str | None) -> dict | No
         收斂後的任務文件；競爭後重讀時任務已不存在則回傳 None
 
     Raises:
-        ValueError: AI 欄位格式錯誤，或逾期任務缺少 ETag 時
+        ValueError: 任務資料格式錯誤（處理中任務的 expires_at 無法判斷），或逾期任務缺少 ETag 時
         JobConflictError: 條件寫入連續被搶先，最後一次重讀時仍然逾期
     """
     current_job = job
@@ -278,7 +221,7 @@ def get(job_id: str) -> dict:
     Raises:
         JobNotFoundError: 任務不存在，或收斂過程中讀不到任務時
         JobConflictError: 逾期收斂的條件寫入持續被搶先，請稍後再查詢時
-        MalformedJobError: 任務的 AI 欄位格式錯誤時
+        MalformedJobError: 任務資料格式錯誤時（處理中任務的 expires_at 缺少、不是整數或是布林值）
     """
     job, etag = repository.read_job_with_etag(job_id)
     if not job:
@@ -307,7 +250,7 @@ def get_packageable(job_id: str) -> dict:
     Raises:
         JobNotFoundError: 任務不存在，或收斂過程中讀不到任務時
         JobNotReadyError: 任務尚未完成或已失敗，不能打包時；帶已保存的任務狀態與是否為 AI 任務
-        MalformedJobError: 任務的 AI 欄位格式錯誤時
+        MalformedJobError: 任務資料格式錯誤時（處理中任務的 expires_at 缺少、不是整數或是布林值）
     """
     job, etag = repository.read_job_with_etag(job_id)
     if not job:
@@ -364,26 +307,10 @@ def _is_accepted(job: dict) -> bool:
     return job.get("dispatch_confirmed_at") is not None or job.get("worker_claimed_at") is not None
 
 
-def _stored_parser(job: dict) -> Any:
-    """讀出保存的任務的解析器種類，供重送比對與認領比對共用：沒有 parser 欄位的舊一般任務當成 "regular"
-
-    只有欄位完全不存在才套用預設；欄位存在但值是 null 或別的值，原樣回傳，所以會和請求的 parser 不符。
-    AI 任務一定有 parser 欄位，不受影響。
-
-    Args:
-        job (dict): 保存的任務文件
-
-    Returns:
-        Any: 保存的 parser 值；沒有 parser 欄位時是 "regular"
-    """
-    return job.get("parser", _REGULAR_PARSER)
-
-
 def _stored_parser_or_none(job: dict) -> str | None:
     """讀出保存的任務的 parser，帶進任務規則例外，給內部 API 寫 job_result_ignored 紀錄用
 
-    和 _stored_parser 不同：沒有 parser 欄位的舊一般任務不套用 "regular"，因為紀錄要如實反映任務文件裡有什麼；
-    沒有 parser 欄位，或它的值不是字串（null、數字、清單等），一律回 None。
+    紀錄要如實反映任務文件裡有什麼：沒有 parser 欄位，或它的值不是字串（null、數字、清單等），一律回 None。
 
     Args:
         job (dict): 保存的任務文件
@@ -484,7 +411,7 @@ def _replay_submission(
 ) -> SubmissionResult:
     """任務已存在時的重送規則：依固定的順序判斷，決定呼叫端下一步該做什麼
 
-    順序：parser 不同回報不符（保存的任務沒有 parser 欄位時，當成 "regular"）；網址不同回報不符；已受理回 accepted；
+    順序：parser 不同回報不符（保存的任務沒有 parser 欄位時，也和任何請求都不同）；網址不同回報不符；已受理回 accepted；
     failed 回 failed；completed 回 accepted；processing 還沒到期限回 dispatch；
     processing 已到（含）期限，就以 ETag 條件寫入逾時失敗並回 failed。
 
@@ -504,7 +431,7 @@ def _replay_submission(
         MalformedJobError: 保存的狀態不認得，或處理中任務的 expires_at 不是整數
         repository.ConditionalWriteConflict: 逾時收斂的條件寫入被別人搶先（由呼叫端重試）
     """
-    if _stored_parser(job) != parser:
+    if job.get("parser") != parser:
         raise JobRequestMismatchError("parser")
     if job.get("blog_url") != blog_url:
         raise JobRequestMismatchError("blog_url")
@@ -517,7 +444,7 @@ def _replay_submission(
     if status != JobStatus.PROCESSING:
         raise MalformedJobError(f"任務 {job_id} 的狀態無法辨識: {status!r}")
 
-    if _ai_job_deadline(job) > now:
+    if _job_deadline(job) > now:
         return SubmissionResult(created=False, next=JobSubmissionNext.DISPATCH, job=job)
 
     expired_job = _expired_job(job, now)
@@ -532,7 +459,7 @@ def create_submission(job_id: str, blog_url: str, parser: str) -> SubmissionResu
     期限是 SUBMISSION_LIFETIME_SECONDS 秒。
     欄位格式（job_id 是小寫 UUID、blog_url 是非空字串、parser 是 "ai" 或 "regular"）由呼叫端先檢查；
     這裡不檢查網址是不是 Naver 文章網址，原樣保存，比較時逐字比對。
-    兩種任務的期限都是 SUBMISSION_LIFETIME_SECONDS 秒；重送時，沒有 parser 欄位的舊一般任務當成 "regular"。
+    兩種任務的期限都是 SUBMISSION_LIFETIME_SECONDS 秒；重送時，保存的任務沒有 parser 欄位，和任何請求都不符。
 
     每次嘗試先讀任務：不存在就以「只在不存在時寫入」建立，存在就走重送規則（見 _replay_submission）。
     建立或逾時收斂的寫入被別人搶先，就重讀重判，最多 _WRITE_ATTEMPTS 次。
@@ -546,7 +473,7 @@ def create_submission(job_id: str, blog_url: str, parser: str) -> SubmissionResu
         SubmissionResult: created 表示這次有沒有新建；next 是呼叫端下一步；job 是操作之後保存的任務文件
 
     Raises:
-        JobRequestMismatchError: 任務已存在，但保存的 parser（沒有 parser 欄位時當成 "regular"）或網址和這次請求不同
+        JobRequestMismatchError: 任務已存在，但保存的 parser（沒有 parser 欄位也算不同）或網址和這次請求不同
         MalformedJobError: 保存的任務狀態不認得，或處理中任務的 expires_at 不是整數
         JobConflictError: 寫入連續被搶先
     """
@@ -716,7 +643,7 @@ def claim(job_id: str, claim_token: str, request_id: str, parser: str) -> dict:
 
     欄位格式（claim_token 是小寫 UUID、request_id 是非空字串、parser 是 "ai" 或 "regular"）由呼叫端先檢查。
     判斷順序固定，期限排在已認領之前：
-    任務不存在；parser 和請求不同（保存的任務沒有 parser 欄位時，當成 "regular"，所以舊的一般任務可以用 "regular" 認領）；
+    任務不存在；parser 和請求不同（保存的任務沒有 parser 欄位時，和任何請求都不同，一律回報不符）；
     狀態不是處理中；expires_at 不是整數；
     已到（含）期限，就以 ETag 條件寫入逾時失敗，寫入成功之後才回報已逾期；
     已經認領過，同一個認領代號回傳已保存的任務（不寫入），不同的代號或沒有記認領代號的舊任務回報已被認領；
@@ -734,7 +661,7 @@ def claim(job_id: str, claim_token: str, request_id: str, parser: str) -> dict:
 
     Raises:
         JobNotFoundError: 任務不存在
-        JobRequestMismatchError: 保存的 parser（沒有 parser 欄位時當成 "regular"）和請求不同（field 是 "parser"）
+        JobRequestMismatchError: 保存的 parser（沒有 parser 欄位也算不同）和請求不同（field 是 "parser"）
         JobNotProcessingError: 任務已經不是處理中，帶已保存的狀態與 parser
         MalformedJobError: 處理中任務的 expires_at 不是整數
         JobExpiredError: 任務已到期限，已收斂成逾時失敗（寫入成功之後才拋出），帶已保存任務的 parser
@@ -744,12 +671,12 @@ def claim(job_id: str, claim_token: str, request_id: str, parser: str) -> dict:
 
     def decide(job: dict, now: int) -> tuple[dict | None, JobExpiredError | None]:
         """依讀到的任務決定要寫入什麼；逾期時回傳逾時失敗的文件，並附上寫入成功之後要拋出的例外"""
-        if _stored_parser(job) != parser:
+        if job.get("parser") != parser:
             raise JobRequestMismatchError("parser")
         status = job.get("status")
         if status != JobStatus.PROCESSING:
             raise JobNotProcessingError(status, parser=_stored_parser_or_none(job))
-        if _ai_job_deadline(job) <= now:
+        if _job_deadline(job) <= now:
             return _expired_job(job, now), JobExpiredError(f"任務 {job_id} 已逾期", parser=_stored_parser_or_none(job))
         if job.get("worker_claimed_at") is not None:
             if job.get("worker_claim_token") == claim_token:
@@ -800,7 +727,7 @@ def _store_claimed_result(
             raise JobNotProcessingError(saved_status, parser=_stored_parser_or_none(job))
         if job.get("worker_claim_token") != claim_token:
             raise ClaimMismatchError(f"任務 {job_id} 不是由這個認領代號認領", parser=_stored_parser_or_none(job))
-        if _ai_job_deadline(job) <= now:
+        if _job_deadline(job) <= now:
             return _expired_job(job, now), JobExpiredError(f"任務 {job_id} 已逾期", parser=_stored_parser_or_none(job))
         stored_job = dict(job)
         stored_job["status"] = status

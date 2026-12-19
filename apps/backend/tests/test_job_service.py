@@ -2,7 +2,7 @@
 
 入口就是任務服務的內部 API，涵蓋四段行為：
 - 成功結果：get_packageable 對已完成的任務回傳 ok 與保存的任務文件
-- 規則失敗：任務不存在、任務還不能打包、AI 欄位格式錯誤、逾期收斂一直被搶先，各回固定的錯誤代號、訊息與可否重試
+- 規則失敗：任務不存在、任務還不能打包、任務資料格式錯誤、逾期收斂一直被搶先，各回固定的錯誤代號、訊息與可否重試
 - 無法辨識的請求：回 bad_request，完全沒有讀寫 S3，也沒有呼叫任何 Lambda
 - 其他例外：不攔截，讓這次呼叫以函式錯誤結束
 
@@ -72,7 +72,7 @@ STATUS_REREAD_NUMBER = 6
 NOT_FOUND_MESSAGE = "任務不存在"
 # 錯誤訊息：任務還不能打包
 NOT_READY_MESSAGE = "任務尚未完成或已失敗，不能打包"
-# 錯誤訊息：任務的 AI 欄位格式錯誤
+# 錯誤訊息：任務資料格式錯誤
 MALFORMED_MESSAGE = "任務資料格式錯誤"
 # 錯誤訊息：逾期收斂的寫入一直被搶先，請稍後重試
 UNAVAILABLE_MESSAGE = "任務狀態更新發生競爭，請稍後重試。"
@@ -179,6 +179,14 @@ def build_ai_job(
     }
 
 
+def build_regular_job_without_expires_at() -> dict:
+    """組出事先放進 S3 的一般任務文件：處理中、parser 是 regular、沒有 expires_at（無法判斷期限，是任務資料格式錯誤）"""
+    job = build_regular_job()
+    job["parser"] = "regular"
+    del job["expires_at"]
+    return job
+
+
 def settled_job(job: dict, now: int, elapsed_time: int) -> dict:
     """依逾期的任務組出收斂之後應該保存的文件：狀態改成失敗、帶逾時結果、updated_at 是現在時間，其他欄位保留
 
@@ -267,7 +275,7 @@ SUCCESS_CASES = (
     ),
 )
 
-# 範例表「Error codes」的全部六列，順序與 spec 相同
+# 範例表「Error codes」的全部七列，順序與 spec 相同
 ERROR_CASES = (
     ErrorCase(
         name="get_packageable_for_missing_job",
@@ -317,6 +325,15 @@ ERROR_CASES = (
     ErrorCase(
         name="get_packageable_for_processing_ai_job_with_unreadable_expires_at",
         stored_job=build_ai_job(expires_at="soon"),
+        op="get_packageable",
+        job_id=JOB_ID,
+        now=PAST_DEADLINE,
+        expected=error_result("malformed", MALFORMED_MESSAGE),
+        settled=None,
+    ),
+    ErrorCase(
+        name="get_packageable_for_processing_regular_job_without_expires_at",
+        stored_job=build_regular_job_without_expires_at(),
         op="get_packageable",
         job_id=JOB_ID,
         now=PAST_DEADLINE,
@@ -505,8 +522,9 @@ class ErrorCodeTest(JobServiceTestCase):
 
     # spectra-scenario: backend-job-service / Report a rule failure as an error code
     # spectra-scenario: backend-job-service / Report a rule failure as an error code / Error codes
+    # spectra-scenario: backend-photo-extraction / Report a processing regular job without an integer deadline to the packaging service
     def test_report_a_rule_failure_as_an_error_code(self):
-        """範例表全部六列各用一個全新的後端：回預期的錯誤代號、訊息、可否重試與額外欄位，保存的任務之後如表所列"""
+        """範例表全部七列各用一個全新的後端：回預期的錯誤代號、訊息、可否重試與額外欄位，保存的任務之後如表所列"""
         for case in ERROR_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)

@@ -567,6 +567,8 @@ class CleanupFlowTest(unittest.TestCase):
                 "job_id": JOB_ID,
                 "status": "processing",
                 "blog_url": BLOG_URL,
+                # 解析器種類：一般任務固定是 regular
+                "parser": "regular",
                 "result": None,
                 "created_at": NOW,
                 "expires_at": NOW + JOB_LIFETIME_SECONDS,

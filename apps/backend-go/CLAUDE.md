@@ -59,7 +59,7 @@ Naver 部落格的 AI 照片解析服務，部署於 AWS Lambda（容器映像�
 - **`job_service_call` 紀錄**（`logCall`，每次呼叫剛好一筆）：欄位 `event`、`op`、`job_id`、`outcome`、`duration_ms`，以及呼叫失敗帶有 AWS 錯誤代碼或 HTTP 狀態碼時才有的 `error_code`（只收英數字、底線、句點、連字號且不超過 64 字元）與 `error_http_status`。`outcome` 是 `ok`（同步成功）、`queued`（非同步已排進佇列）、規則錯誤的代號，或呼叫失敗的分類（客戶端遇到沒有預期的錯誤型別時是 `unclassified`，出現就代表程式有誤）。等級：成功是 info、規則錯誤是 warn、呼叫失敗是 error。
 - **新增或改動操作時**：Python 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext` 與 Go 的同名型別要一起改（Go 不會送出的操作，例如 `save_extraction_log`，不新增 Go 的常數）。`contracts/job/operations.json` 新增範例後，Go 要替每個範例二選一，否則 `TestJobServiceClientMatchesSharedExamples` 會失敗並列出範例名稱：
   - **Go 客戶端會送出的範例**：在 `job_service_client_test.go` 的 `sharedJobExampleExpectations` 補上預期結果。
-  - **Go 客戶端不會送出的範例**（目前是一般任務的範例，也就是 `parser` 是 `regular` 或沒有 `parser` 欄位的舊任務，以及 `save_extraction_log` 的範例，共九個）：把名稱加進同一個檔案的 `examplesNotSentByGoClient`，略過清單裡的範例不檢查，也不需要預期結果。
+  - **Go 客戶端不會送出的範例**（目前是一般任務的範例，也就是 `parser` 是 `regular`，以及 `save_extraction_log` 的範例，共八個）：把名稱加進同一個檔案的 `examplesNotSentByGoClient`，略過清單裡的範例不檢查，也不需要預期結果。
   - **略過清單的規則**：清單明確列出範例名稱，不依 `parser` 或 `op` 自動略過，所以之後真正需要 Go 處理的範例不會被悄悄漏掉；清單裡的名稱不是檔案裡的範例（範例被改名或刪除了）時，測試也會失敗並列出名稱，清單才不會留下過期的名稱；同一個範例不能同時有預期結果又在清單裡。
 
 ### 提交流程
@@ -170,7 +170,7 @@ filter event = "job_result_failed" and op = "complete"
 
 `complete` 與 `fail` 是非同步呼叫，Go 這邊只記得到 `queued`。結果有沒有寫進任務，要看任務服務的 `job_result_ignored` 與 `job_result_failed`，以及它的 Lambda 指標 `Throttles`、`Errors`、`AsyncEventsDropped`；三個訊號的意義與日常檢查見 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「觀察被丟掉的付費結果」。
 
-被丟掉的付費結果的查詢要帶 `parser = "ai"`：Python 的擷取 worker 改經任務服務之後（後端 2.5.0），一般任務也會送 `complete`，結果拖過期限時任務服務一樣印 `job_result_ignored`，但那不是付費結果。一般任務的同類紀錄不在這個查詢裡（change 04 讓提交改由任務服務接收之前，一般任務都由照片函式舊的 `create` 建立、沒有 `parser` 欄位，記成 `null`；任務服務的提交建立的一般任務才記成 `regular`，所以 04 之前不能用 `parser = "regular"` 篩選），另外看（拿掉 `parser = "ai"` 條件、以 `stats count() by parser` 分組即可）；量多代表一般任務的擷取常拖過期限。
+被丟掉的付費結果的查詢要帶 `parser = "ai"`：Python 的擷取 worker 改經任務服務之後（後端 2.5.0），一般任務也會送 `complete`，結果拖過期限時任務服務一樣印 `job_result_ignored`，但那不是付費結果。一般任務的同類紀錄不在這個查詢裡（change 04 讓提交改由任務服務接收之前，一般任務都由照片函式舊的 `create` 建立、沒有 `parser` 欄位，記成 `null`，這些舊任務最多 5 分鐘就結束，後端 3.0.5 起任務服務也不再接受沒有 `parser` 的任務，預期不會再出現；任務服務的提交建立的一般任務才記成 `regular`，所以 04 之前的紀錄不能用 `parser = "regular"` 篩選），另外看（拿掉 `parser = "ai"` 條件、以 `stats count() by parser` 分組即可）；量多代表一般任務的擷取常拖過期限。
 
 ### 環境變數
 
