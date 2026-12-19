@@ -2151,9 +2151,9 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
     # spectra-scenario: backend-image-packaging / Hide the error of an unexpected packaging failure
     # spectra-scenario: backend-image-packaging / Hide the error of an unexpected packaging failure / unexpected failures
     def test_hide_the_error_of_an_unexpected_packaging_failure(self):
-        """範例表的四種非預期失敗：打包文件只有固定訊息加錯誤代碼，標準輸出剛好一行 package_failed，兩者都不含例外原文
+        """範例表的五種非預期失敗：打包文件只有固定訊息加錯誤代碼，標準輸出剛好一行 package_failed，兩者都不含例外原文
 
-        四列都在沒開 DEBUG_MODE 時執行，證明 package_failed 不受 DEBUG_MODE 影響、一定會印出。
+        五列都在沒開 DEBUG_MODE 時執行，證明 package_failed 不受 DEBUG_MODE 影響、一定會印出。
         例外自己的說明照舊只寫進打包 log 的 debug 紀錄，同一行 package_failed 也跟著存進打包 log。
         """
         for case in UNEXPECTED_FAILURE_CASES:

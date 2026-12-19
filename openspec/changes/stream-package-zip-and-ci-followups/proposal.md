@@ -112,44 +112,50 @@ CI 看守的補強：
 - Affected specs: `backend-image-packaging`、`backend-api-routes`、`backend-photo-extraction`、`backend-ai-photo-parser`、`backend-job-service`、`infrastructure-environments`、`delivery-pipelines`
 - Affected code:
   - Modified:
-    - apps/backend/pyproject.toml
-    - apps/backend/uv.lock
-    - apps/backend/src/packager/fetcher.py
-    - apps/backend/src/packager/archive.py
-    - apps/backend/src/packager/worker.py
-    - apps/backend/src/routes/jobs.py
-    - apps/backend/tests/test_packaging_flow.py
-    - apps/backend/tests/test_ai_image_download.py
-    - apps/backend/tests/test_job_service_writes.py
-    - apps/backend/tests/test_job_service.py
-    - apps/backend/tests/test_resource_routes.py
-    - apps/backend/tests/test_photo_function_entry.py
-    - apps/backend/tests/test_invocation_log_scope.py
-    - infra/photo-resources.yaml
-    - infra/contract/shared/photo_resources_test.go
-    - infra/contract/platform/api_gateway_test.go
-    - infra/contract/platform/exports_test.go
-    - infra/contract/workflows/helpers_test.go
-    - infra/contract/workflows/release_lines_test.go
-    - infra/contract/workflows/platform_cd_test.go
-    - infra/contract/workflows/platform_ci_test.go
-    - infra/contract/workflows/backend_ci_test.go
-    - infra/contract/workflows/backend_go_ci_test.go
-    - infra/contract/workflows/infra_ci_test.go
-    - infra/contract/workflows/backend_cd_test.go
-    - infra/contract/workflows/backend_go_cd_test.go
-    - infra/contract/workflows/web_cd_test.go
-    - infra/contract/workflows/deploy_component_test.go
-    - infra/contract/workflows/image_inputs_behavior_test.go
-    - infra/contract/workflows/skip_steps_behavior_test.go
-    - .github/workflows/deploy-component.yml
-    - .github/workflows/deploy-test.yml
     - .github/workflows/backend-ci.yml
     - .github/workflows/backend-go-ci.yml
+    - .github/workflows/deploy-component.yml
+    - .github/workflows/deploy-test.yml
+    - .github/workflows/web-cd.yml
+    - apps/backend/CLAUDE.md
+    - apps/backend/pyproject.toml
+    - apps/backend/src/packager/archive.py
+    - apps/backend/src/packager/fetcher.py
+    - apps/backend/src/packager/repository.py
+    - apps/backend/src/packager/worker.py
+    - apps/backend/src/routes/jobs.py
+    - apps/backend/src/storage/s3.py
+    - apps/backend/tests/flow_fakes.py
+    - apps/backend/tests/test_ai_image_download.py
+    - apps/backend/tests/test_invocation_log_scope.py
+    - apps/backend/tests/test_job_service_writes.py
+    - apps/backend/tests/test_job_service.py
+    - apps/backend/tests/test_packaging_flow.py
+    - apps/backend/tests/test_photo_function_entry.py
+    - apps/backend/tests/test_resource_routes.py
+    - apps/backend/uv.lock
+    - infra/contract/platform/api_gateway_test.go
+    - infra/contract/platform/doc.go
+    - infra/contract/platform/exports_test.go
+    - infra/contract/shared/photo_resources_test.go
+    - infra/contract/workflows/backend_cd_test.go
+    - infra/contract/workflows/backend_ci_test.go
+    - infra/contract/workflows/backend_go_ci_test.go
+    - infra/contract/workflows/checkout_uv_rules_test.go
+    - infra/contract/workflows/deploy_component_test.go
+    - infra/contract/workflows/helpers_test.go
+    - infra/contract/workflows/image_inputs_behavior_test.go
+    - infra/contract/workflows/infra_ci_test.go
+    - infra/contract/workflows/platform_cd_test.go
+    - infra/contract/workflows/platform_ci_test.go
+    - infra/contract/workflows/release_lines_test.go
+    - infra/contract/workflows/skip_steps_behavior_test.go
+    - infra/photo-resources.yaml
     - infra/README.md
   - New:
     - apps/backend/src/packager/error_codes.py
     - apps/backend/tests/test_packaging_error_codes.py
     - infra/contract/platform/go_handler_path_test.go
+    - infra/contract/workflows/ci_trigger_names_test.go
     - infra/contract/workflows/version_cross_check_behavior_test.go
   - Removed: none

@@ -62,7 +62,7 @@
 - **不建立發版線之間的共同關卡**：使用者選擇把檢查搬進對應的 CI，理由見決策「跨發版線的檢查搬進對應的 CI」。
 - **不把跨線檢查拆成獨立套件**：Backend CI 與 Backend Go CI 執行整個 `infra/contract/platform`，平台本身的檢查失敗也會擋住這兩條線。真的出現誤擋，或要加第四個跨線檢查時，再拆成獨立套件。
 - **不整理「必要檢查 job」的單一清單，也不改 Web CI 的 checkout**：必要檢查 job 目前散在 7 個測試函式；Web CI 的 `build-and-test` 與 Backend CI 的 `test` 不在任何清單，`web-ci.yml` 的 checkout 取的是分支最新的 commit，不是觸發的 commit。這兩項另開 issue。
-- **不改 `web-cd.yml` 那兩份讀版號的 sed**：#81 只要求後端的 `pyproject.toml`，而 Web 已有 Node.js 交叉比對。
+- **不改 `web-cd.yml` 那兩份讀版號的 sed**：#81 只要求後端的 `pyproject.toml`，而 Web 已有 Node.js 交叉比對。`web-cd.yml` 只在檔頭的註解多一行，說明 `deploy-component.yml` 的 tomllib 交叉比對只比對 `pyproject.toml`，Web CD 沒有這一步；`web_cd_test.go` 要求兩個檔案的版號步驟逐字相同，這一行讓讀者知道多出來的步驟為什麼不必同步。
 
 ## Decisions
 
@@ -295,6 +295,12 @@ ZIP 不壓縮。Naver 的照片多是已壓縮的 JPEG，`ZIP_DEFLATED` 幾乎�
 - 「第一次建立（或刪除後重建）」的 `read -r -p` 在子 shell 裡照常可用。
 - 平台緊急回復的替換片段，改成說明替換的是子 shell 裡的哪一行。
 
+實作時有三處例外（tasks 4.1 的實作紀錄，PR #193 審查後寫回這裡）：
+
+- **「photo-storage 的匯入」不包進子 shell**：之後的 `IMPORT` 變更集與套用最終模板都要沿用同一份參數複本，所以 `WORK_DIR` 留在目前的 shell，該節最後加「刪除複本」步驟，以說明文字請操作者在同一個終端機執行 `rm -rf "$WORK_DIR"`。
+- **之後的區塊要沿用的 `export` 與變數設定留在子 shell 外**：子 shell 裡設定的值在子 shell 結束後就不見了。
+- **平台 `prod-api-gateway` 的緊急回復在取出模板後暫停**：1.3.0 的回復要先手動加回 `DependsOn`，所以取出模板與部署分成兩段，不在同一個子 shell 裡一次做完。
+
 另外三項文件補強：
 
 - **恢復正式節流**（「AI 費用的緊急關閉」）：恢復前先以 `naver-readonly` 執行 `aws cloudformation get-template --stack-name prod-api-gateway`，讀出 `ApiStage` 的 `RouteSettings`，以部署中的值為準，不以工作目錄的模板為準。
@@ -341,7 +347,7 @@ ZIP 不壓縮。Naver 的照片多是已壓縮的 JPEG，`ZIP_DEFLATED` 幾乎�
 **演練**（測試環境，合併前）：
 
 - **部署**：
-  - 以 Deploy Test 部署分支的映像，結束後執行 `gh workflow disable deploy-test.yml`。
+  - 以 Deploy Test 部署分支的映像，結束後執行 `gh workflow disable deploy-test.yml`。Deploy Test 只能從 `main` 執行，用的是 `main` 上的 workflow，所以演練驗證不到分支上 `deploy-test.yml` 的 v6（見 Risks）。
   - Deploy Test 一律使用 `main` 的模板，所以接著以 `naver-test-deployer` 用分支的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立變更集並執行，`PythonImageUri` 與兩個服務的映像沿用剛部署的值。
   - 預期變更集只有 `PackagerFunction`（Modify，`EphemeralStorage`）。
 - **操作**：用 Claude in Chrome 從本機 Web 開發伺服器（指向測試 API）完成：
@@ -392,7 +398,7 @@ ZIP 不壓縮。Naver 的照片多是已壓縮的 JPEG，`ZIP_DEFLATED` 幾乎�
 - Backend CI 與 Backend Go CI 的合約測試指令含 `./platform`。Platform CI 的指令與 job 不變。
 - `deploy-component.yml` 的 build job 有 `Cross-check pyproject version with tomllib` 步驟，以 `python3 -I -c` 讀版號，位置與寫法如決策所述。
 - `.github/workflows/` 沒有任何 `aws-actions/configure-aws-credentials@v5`。
-- `infra/README.md` 沒有以 `rm -rf "$WORK_DIR"` 結尾、卻沒有 `set -euo pipefail` 與 `trap` 的指令區塊。以 `grep -n 'rm -rf "$WORK_DIR"' infra/README.md` 列出的每一處，都要位在 `trap` 裡或說明文字裡。
+- `infra/README.md` 沒有以 `rm -rf "$WORK_DIR"` 結尾、卻沒有 `set -euo pipefail` 與 `trap` 的指令區塊。以 `grep -n 'rm -rf "$WORK_DIR"' infra/README.md` 列出的每一處，都要位在 `trap` 裡或說明文字裡；「photo-storage 的匯入」的「刪除複本」步驟屬於說明文字（見決策「維運文件的指令區塊改在嚴格模式的子 shell 執行」的三處例外）。
 
 **驗收**
 

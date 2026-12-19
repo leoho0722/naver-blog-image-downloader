@@ -115,6 +115,7 @@
     - `Validate inputs` 寫 `if: steps.version.outputs.skip == 'true'`。
     - `Extract version and check release tag` 寫通知步驟的條件。
   - 驗證：`go test -race -count=1 ./workflows` 通過，`Validate inputs` 的反例在改函式之前不被回報、之後被回報。
+  - 補記（PR #193 審查後）：design 列的第三個反例「通知步驟以外的步驟套用通知步驟的條件」也在測試裡（案例「之後新增的步驟套用通知步驟的條件」），這裡原本只列了兩個。
 - [x] 3.6 [after: 3.5] 依決策「build job 以 tomllib 再讀一次 Python 版號」與 spec「Backend CD reads the backend version consistently」，在 `.github/workflows/deploy-component.yml` 的 build job 新增步驟 `Cross-check pyproject version with tomllib`。
   - 位置在 `Extract version and check release tag` 之後、`Verify deployed content matches main` 之前，沒有 `if` 與 `continue-on-error`。
   - `VERSION_FORMAT` 是 `pyproject` 時，以 `python3 -I -c` 用 `tomllib` 讀 `project.version`，和版號步驟輸出的版號比對；不同或讀不到時，輸出列出檔名與兩個值的 `::error::` 並失敗。其他格式印一行說明後成功。
@@ -214,7 +215,7 @@
   - 收尾：寫明 `test-photo-resources` 改回 `main` 的模板或沿用到合併後。
   - 驗證：兩個打包都是 `completed`，紀錄與推算的上限寫在本任務下方。
   - 實作紀錄（2026-12-19）：
-    - 部署：Deploy Test（run 50498292164）以 commit `30fd170` 部署成功。Deploy Test 只能從 `main` 執行（test environment 的部署分支只允許 `main`），用的是 `main` 上的 `deploy-test.yml`，所以這次仍是 `configure-aws-credentials@v5`，紀錄有 Node.js 20 的棄用 warning；分支上 `deploy-test.yml` 的 v6 要到合併後第一次執行 Deploy Test 才會跑到（design 的 Risks 寫「Deploy Test 在演練時先以分支的 workflow 執行一次」做不到）。接著以 `naver-test-deployer` 用分支的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json`（其他參數沿用目前的值）建立變更集，清單只有 `PackagerFunction` 的 Modify（屬性 `EphemeralStorage`，`Replacement: False`），執行後打包服務函式是記憶體 2048 MB、逾時 120 秒、`/tmp` 2048 MB。
+    - 部署：Deploy Test（run 50498292164）以 commit `30fd170` 部署成功。Deploy Test 只能從 `main` 執行（test environment 的部署分支只允許 `main`），用的是 `main` 上的 `deploy-test.yml`，所以這次仍是 `configure-aws-credentials@v5`，紀錄有 Node.js 20 的棄用 warning；分支上 `deploy-test.yml` 的 v6 要到合併後第一次執行 Deploy Test 才會跑到（design 原本在 Risks 寫「Deploy Test 在演練時先以分支的 workflow 執行一次」，做不到，已改寫；演練段落也補上這個限制）。接著以 `naver-test-deployer` 用分支的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json`（其他參數沿用目前的值）建立變更集，清單只有 `PackagerFunction` 的 Modify（屬性 `EphemeralStorage`，`Replacement: False`），執行後打包服務函式是記憶體 2048 MB、逾時 120 秒、`/tmp` 2048 MB。
     - 操作：本機 `apps/web/node_modules` 缺少 LeoKit（GitHub Packages，本機沒有 `NODE_AUTH_TOKEN`），改用預覽容器的映像與 volume `naver-web-preview-nm`（含 LeoKit 0.1.0）在容器裡跑 `pnpm dev --host 0.0.0.0 --port 4173 --strictPort`，以 Claude in Chrome 完成兩次「全部下載」，畫面都顯示「打包好了！」。Chrome 下載的檔案停在 `~/Downloads` 的暫存檔名，資料已完整，複製到 scratchpad 驗證：`unzip -t` 沒有錯誤，`unzip -v` 的項目全部是 `Stored`。
     - 紀錄（打包 worker 那次呼叫的 `REPORT`；兩次都沒有 `package_failed`）：
 
@@ -235,6 +236,11 @@
   - 等 Backend CI、Backend Go CI、Platform CI、Infra CI 與 PR AI Review。
   - 只修 🟡 以上與文件寫錯事實的 🟢，其餘記進後續 issue，回覆後 resolve 討論串。
   - 驗證：所有 checks 成功、討論串全部 resolve，由使用者同意後 squash 合併。
+  - 審查紀錄（PR #193，2026-12-19）：
+    - `/code-review high`：沒有重要問題。
+    - LKAIKit 第一輪：🟡 兩個都已修（上傳時連線中斷歸到 `1002`；以約 2 GB 的打包實測記憶體，見 5.2）。文件寫錯事實的 🟢：Impact 清單與 5.2 過時的引用已修；`TestBuildStepConditionProblems` 的第三個反例已在測試裡，補記在 3.5；design「ZIP 改用 ZIP_STORED」的 `writestr` 回填說明查證後是對的（Python 3.12 的 `writestr` 經 `open(zinfo, 'w')` 寫入，寫完回頭改寫 local header），不改。
+    - LKAIKit 第二輪：🟡 三個。README 指令區塊的三處例外寫回 design 的決策與 Implementation Contract；演練段落補上 Deploy Test 只能從 `main` 執行、驗證不到 v6；記憶體餘裕和第一輪同一類、沒有減少，依合併門檻回報使用者決定。文件寫錯事實的 🟢：測試 docstring 的「四種」改成五種，Impact 清單依實際 diff 重寫，design 補上 `web-cd.yml` 只加一行檔頭註解。
+    - 記進後續 issue 的 🟢（5.5 開 issue 時列入）：`configure-aws-credentials` 改以 commit SHA 釘選；`StoredZipWriter.__exit__` 在區塊已拋例外時，`close()` 的次生例外會蓋掉原本的例外；寫入與下一批下載序列進行；README 預覽的 fork PR 取不到 head commit、`headRefOid` 與 CI 通過的 commit 之間的時間差，以及 head 與合併結果的差異；只重跑 release 的核對只比對映像 digest；`go_handler_path_test.go` 的 `TestMain` 讓整個套件提前退出；`platformImageInputProblems` 同一問題回報兩次；tomllib 交叉比對沒擋版號尾端的換行；「Store only the worker's own entries」情境擋不住照片函式入口漏清 log。
 - [ ] 5.4 [after: 5.3] 依決策「演練與上線」做正式確認：
   - Backend CD 部署 `backend-v3.0.6` 成功，deploy job 沒有 Node.js 20 的棄用 warning。首次部署在更新 stack 前失敗時，依 Migration Plan 第 5 步以新的 PR 修正並重新觸發，不重跑失敗的 run。
   - 以 `naver-readonly` 確認正式打包服務函式的 `EphemeralStorage` 是 2048 MB。
