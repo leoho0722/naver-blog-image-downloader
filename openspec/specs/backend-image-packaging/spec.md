@@ -1195,7 +1195,7 @@ tests:
 ---
 ### Requirement: Packaging settles an expired regular job before checking it
 
-Before the packaging service decides whether a regular job can be packaged, for the package request and for the package worker alike, the job service SHALL apply the `backend-photo-extraction` requirement "Regular jobs end at their deadline" while it answers the packaging service's `get_packageable`: an expired `processing` regular job SHALL be marked `failed` with the timeout result through the same conditional write, and the packaging decision SHALL use the job after that write. The package request SHALL then reject the job with HTTP 409 and `照片擷取已失敗，無法打包，請重新提交文章。`, and the package worker SHALL mark the package `failed` with that message; neither SHALL return a cached package, create a package, start a package worker, or download any image. When 3 conditional write attempts in a row fail and the job read after the last attempt is still expired, the job service SHALL read the stored job once more and answer `not_ready` with that stored status, and the packaging service SHALL reject the job with the rejection message for that status, as the requirement "Package requests accept job_id and optional indices" lists for regular jobs. A regular job that is not expired SHALL be decided from its stored status without any write to the job document.
+Before the packaging service decides whether a regular job can be packaged, for the package request and for the package worker alike, the job service SHALL apply the `backend-photo-extraction` requirement "Regular jobs end at their deadline" while it answers the packaging service's `get_packageable`: an expired `processing` regular job SHALL be marked `failed` with the timeout result through the same conditional write, and the packaging decision SHALL use the job after that write. The package request SHALL then reject the job with HTTP 409 and `照片擷取已失敗，無法打包，請重新提交文章。`, and the package worker SHALL mark the package `failed` with that message; neither SHALL return a cached package, create a package, start a package worker, or download any image. When 3 conditional write attempts in a row fail and the job read after the last attempt is still expired, the job service SHALL read the stored job once more and answer `not_ready` with that stored status, and the packaging service SHALL reject the job with the rejection message for that status, as the requirement "Package requests accept job_id and optional indices" lists for regular jobs. A `processing` regular job whose `expires_at` is missing, is not an integer, or is a boolean SHALL NOT be written and SHALL NOT be packaged: the job service SHALL answer `get_packageable` with `malformed` as the `backend-photo-extraction` requirement "Regular jobs end at their deadline" describes, the package request SHALL return HTTP 500 with `{"error": "任務資料格式錯誤，無法打包。"}`, and the package worker SHALL mark the package `failed` with `任務資料格式錯誤，無法打包。`; neither SHALL return a cached package, create a package, start a package worker, or download any image. A regular job that is not expired SHALL be decided from its stored status without any write to the job document.
 
 #### Scenario: Reject packaging for an expired regular job
 
@@ -1215,11 +1215,25 @@ Before the packaging service decides whether a regular job can be packaged, for 
 - **WHEN** a client sends `POST /api/packages` with `{"job_id": <job_id>}`
 - **THEN** the response is HTTP 409 with `{"error": "照片擷取尚未完成，請稍後再試。"}`, and the job document is unchanged
 
+#### Scenario: Report a processing regular job without an integer deadline when packaging
+
+- **GIVEN** a stored `processing` regular job with `parser: "regular"`, `created_at: 1000`, and no `expires_at`
+- **WHEN** a client sends `POST /api/packages` with `{"job_id": <job_id>}`
+- **THEN** the response is HTTP 500 with `{"error": "任務資料格式錯誤，無法打包。"}`, the job document is unchanged, and no package document, package worker invocation, or ZIP exists
+
+#### Scenario: Fail a package whose regular job has no integer deadline
+
+- **GIVEN** a stored `processing` package for a regular job that is `processing` with `parser: "regular"` and no `expires_at`
+- **WHEN** the package worker runs for that package
+- **THEN** the package becomes `failed` with `任務資料格式錯誤，無法打包。`, the job document is unchanged, and no image is downloaded
+
 
 <!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
+source: remove-legacy-job-branches
+updated: 2026-12-19
 code:
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
@@ -1231,24 +1245,25 @@ code:
   - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
   - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
+  - contracts/job/README.md
+  - contracts/job/operations.json
   - infra/README.md
 tests:
+  - apps/backend-go/job_service_client_test.go
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
@@ -1260,12 +1275,15 @@ tests:
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_operation_contracts.py
+  - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_regular_job_submission.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
 -->
@@ -1405,7 +1423,8 @@ A request that these routes reject with HTTP 400 because its body fails the requ
 | completed job | `POST /api/packages` with `{"job_id": <job>, "indices": "0"}` | 400 | `{"error": "照片選擇格式錯誤，請重新選擇照片後再試一次。"}` |
 | no job with that `job_id` | `POST /api/packages` with `{"job_id": "missing-job"}` | 404 | `{"error": "任務不存在"}` |
 | `processing` AI job | `POST /api/packages` with `{"job_id": <job>}` | 409 | `{"error": "AI 解析尚未完成，請稍後再試。"}` |
-| AI job whose `expires_at` cannot be parsed | `POST /api/packages` with `{"job_id": <job>}` | 500 | `{"error": "AI 任務資料格式錯誤，無法打包。"}` |
+| `processing` AI job whose `expires_at` cannot be parsed | `POST /api/packages` with `{"job_id": <job>}` | 500 | `{"error": "任務資料格式錯誤，無法打包。"}` |
+| `processing` regular job with `parser: "regular"` and no `expires_at` | `POST /api/packages` with `{"job_id": <job>}` | 500 | `{"error": "任務資料格式錯誤，無法打包。"}` |
 | package in `processing` | `GET /api/packages/{package_id}` | 200 | `package_id`, `status: "processing"` |
 | completed package | `GET /api/packages/{package_id}` | 200 | `package_id`, `status: "completed"`, `download_url`, `file_count`, `file_size` |
 | failed package whose result error is `部分圖片下載失敗` | `GET /api/packages/{package_id}` | 500 | `package_id`, `status: "failed"`, `error: "部分圖片下載失敗"` |
@@ -1451,9 +1470,11 @@ A request that these routes reject with HTTP 400 because its body fails the requ
 
 
 <!-- @trace
-source: 06-retire-photo-function-routes
+source: remove-legacy-job-branches
 updated: 2026-12-19
 code:
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
@@ -1464,48 +1485,55 @@ code:
   - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
   - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
+  - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/response_builder.py
   - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
+  - contracts/job/README.md
+  - contracts/job/operations.json
   - infra/README.md
   - infra/photo-resources.yaml
   - infra/platform/VERSION
   - infra/platform/api-gateway.yaml
 tests:
+  - apps/backend-go/job_service_client_test.go
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_browser_cleanup.py
   - apps/backend/tests/test_debug_output_scope.py
+  - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_operation_contracts.py
+  - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_photo_function_entry.py
   - apps/backend/tests/test_photo_job_routes.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_regular_job_submission.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
   - apps/backend/tests/test_workers.py

@@ -236,7 +236,7 @@ tests:
 ---
 ### Requirement: The job status route reports the stored regular job
 
-`GET /api/jobs/{job_id}`, which the job service answers as the `backend-job-service` requirement "The job service answers the job status route" describes, SHALL return the stored state of a job that has no `parser: "ai"` marker. It SHALL NOT write to S3, except to mark an expired regular job `failed` as the requirement "Regular jobs end at their deadline" describes; the response SHALL then report the job after that write. A `processing` job SHALL return HTTP 200 with `job_id` and `status`, and without a `result` key while the stored result is `null`. A `completed` job SHALL return HTTP 200 with `job_id`, `status`, and the stored `result`. A `failed` job SHALL return HTTP 500 with `job_id`, `status`, and the stored `result`. When 3 conditional write attempts in a row fail and the job read after the last attempt is still expired, the route SHALL return HTTP 503 with `{"error": "任務狀態更新發生競爭，請稍後重試。"}`. A request whose `pathParameters.job_id` is missing, is not a string, or is an empty string SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}`, and a `job_id` whose document S3 reports as missing (`NoSuchKey`) SHALL return HTTP 404 with `{"error": "任務不存在"}`. Any other S3 error while reading the job, such as `AccessDenied`, SHALL NOT be reported as an unknown job; it SHALL end the job service invocation as a function error.
+`GET /api/jobs/{job_id}`, which the job service answers as the `backend-job-service` requirement "The job service answers the job status route" describes, SHALL return the stored state of a job that has no `parser: "ai"` marker. It SHALL NOT write to S3, except to mark an expired regular job `failed` as the requirement "Regular jobs end at their deadline" describes; the response SHALL then report the job after that write. A `processing` job whose `expires_at` is an integer that has not passed SHALL return HTTP 200 with `job_id` and `status`, and without a `result` key while the stored result is `null`. A `processing` job whose `expires_at` is missing, is not an integer, or is a boolean SHALL return HTTP 500 with `{"error": "任務資料格式錯誤，無法查詢狀態。"}` and no other field, and SHALL NOT be written, as the requirement "Regular jobs end at their deadline" describes. A `completed` job SHALL return HTTP 200 with `job_id`, `status`, and the stored `result`. A `failed` job SHALL return HTTP 500 with `job_id`, `status`, and the stored `result`. When 3 conditional write attempts in a row fail and the job read after the last attempt is still expired, the route SHALL return HTTP 503 with `{"error": "任務狀態更新發生競爭，請稍後重試。"}`. A request whose `pathParameters.job_id` is missing, is not a string, or is an empty string SHALL return HTTP 400 with `{"error": "缺少 job_id 參數"}`, and a `job_id` whose document S3 reports as missing (`NoSuchKey`) SHALL return HTTP 404 with `{"error": "任務不存在"}`. Any other S3 error while reading the job, such as `AccessDenied`, SHALL NOT be reported as an unknown job; it SHALL end the job service invocation as a function error.
 
 #### Scenario: Query a stored regular job
 
@@ -257,6 +257,21 @@ tests:
 - **GIVEN** a stored `processing` regular job whose deadline has passed
 - **WHEN** a client sends `GET /api/jobs/{job_id}` for that job
 - **THEN** the stored job becomes `failed` with the timeout result, and the response is HTTP 500 with `job_id`, `status: "failed"`, and that result
+
+#### Scenario: Report a processing regular job without an integer deadline
+
+- **GIVEN** the stored `processing` job listed below
+- **WHEN** a client sends `GET /api/jobs/{job_id}` for that job
+- **THEN** the response is HTTP 500 with `{"error": "任務資料格式錯誤，無法查詢狀態。"}`, and nothing is written to S3
+
+##### Example: Processing jobs without an integer deadline
+
+| Stored job |
+| --- |
+| `processing`, `parser: "regular"`, `created_at: 1000`, no `expires_at` |
+| `processing`, `parser: "regular"`, `expires_at` is the string `"1300"` |
+| `processing`, `parser: "regular"`, `expires_at: true` |
+| `processing`, no `parser` field, `created_at: 1000`, no `expires_at` |
 
 #### Scenario: Ask the client to retry when settlement keeps conflicting
 
@@ -284,140 +299,11 @@ tests:
 
 
 <!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
-code:
-  - apps/backend/CLAUDE.md
-  - apps/backend/README.md
-  - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
-  - apps/backend/pyproject.toml
-  - apps/backend/src/app.py
-  - apps/backend/src/data_models.py
-  - apps/backend/src/extraction/browser_cleanup.py
-  - apps/backend/src/extraction/naver.py
-  - apps/backend/src/job_service_app.py
-  - apps/backend/src/jobs/__init__.py
-  - apps/backend/src/jobs/client.py
-  - apps/backend/src/jobs/repository.py
-  - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
-  - apps/backend/src/packager/service.py
-  - apps/backend/src/packager/worker.py
-  - apps/backend/src/packager_app.py
-  - apps/backend/src/request_body.py
-  - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
-  - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
-  - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
-  - apps/backend/src/workers.py
-  - apps/backend/uv.lock
-  - infra/README.md
-tests:
-  - apps/backend/tests/api.http
-  - apps/backend/tests/flow_fakes.py
-  - apps/backend/tests/flow_wiring.py
-  - apps/backend/tests/test_ai_job_state.py
-  - apps/backend/tests/test_ai_packaging.py
-  - apps/backend/tests/test_architecture_boundaries.py
-  - apps/backend/tests/test_browser_cleanup.py
-  - apps/backend/tests/test_extraction_deadline.py
-  - apps/backend/tests/test_extraction_flow.py
-  - apps/backend/tests/test_flow_fakes_lambda.py
-  - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_malformed_request_body.py
-  - apps/backend/tests/test_packager_service.py
-  - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
-  - apps/backend/tests/test_regular_job_expiry.py
-  - apps/backend/tests/test_resource_routes.py
-  - apps/backend/tests/test_workers.py
--->
-
-
-<!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
-code:
-  - apps/backend/CLAUDE.md
-  - apps/backend/README.md
-  - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
-  - apps/backend/pyproject.toml
-  - apps/backend/src/app.py
-  - apps/backend/src/data_models.py
-  - apps/backend/src/extraction/naver.py
-  - apps/backend/src/job_service_app.py
-  - apps/backend/src/jobs/__init__.py
-  - apps/backend/src/jobs/client.py
-  - apps/backend/src/jobs/repository.py
-  - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
-  - apps/backend/src/packager/service.py
-  - apps/backend/src/packager_app.py
-  - apps/backend/src/request_body.py
-  - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
-  - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
-  - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
-  - apps/backend/uv.lock
-  - infra/README.md
-tests:
-  - apps/backend/tests/api.http
-  - apps/backend/tests/flow_fakes.py
-  - apps/backend/tests/flow_wiring.py
-  - apps/backend/tests/test_ai_job_state.py
-  - apps/backend/tests/test_ai_packaging.py
-  - apps/backend/tests/test_architecture_boundaries.py
-  - apps/backend/tests/test_extraction_flow.py
-  - apps/backend/tests/test_flow_fakes_lambda.py
-  - apps/backend/tests/test_invocation_log_scope.py
-  - apps/backend/tests/test_job_service_packaging.py
-  - apps/backend/tests/test_malformed_request_body.py
-  - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
-  - apps/backend/tests/test_regular_job_expiry.py
-  - apps/backend/tests/test_resource_routes.py
--->
-
----
-### Requirement: Regular jobs end at their deadline
-
-A regular job is a job document without the `parser: "ai"` marker. The deadline of a regular job SHALL be its `expires_at` when `expires_at` is an integer and not a boolean; otherwise `created_at` plus 300 seconds when `created_at` is an integer or a float and not a boolean; a regular job with neither has no deadline. A regular job is expired when its stored status is `processing` and the current UTC Unix time in seconds is at or after its deadline. When the job service reads an expired regular job to answer the job status route or `get_packageable`, it SHALL mark the job `failed` with a conditional write that succeeds only when the job document is unchanged since that read, and SHALL then continue with the failed job. The failed job SHALL keep its other stored fields, SHALL set `updated_at` to the current time, and SHALL store the timeout result `{"total_images": 0, "successful_downloads": 0, "failure_downloads": 0, "image_urls": [], "errors": ["照片擷取逾時，請重新提交文章。"], "elapsed_time": <max(0, now - created_at) in seconds>}`, using the current time in place of a `created_at` that is missing or not a number. When the conditional write fails because the job changed, the job service SHALL read the job again and decide again from the stored state, up to 3 write attempts in total. A regular job that is not expired SHALL NOT be written by these reads. A regular job created through the job service's `create` stores `expires_at` 480 seconds after `created_at`; the 300-second rule applies only to regular jobs stored without an integer `expires_at`.
-
-#### Scenario: Settle an expired regular job on read
-
-- **GIVEN** a stored regular job in the listed state, and the current time listed
-- **WHEN** a client sends `GET /api/jobs/{job_id}` for that job
-- **THEN** the stored job and the response follow the listed outcome
-
-##### Example: deadline outcomes
-
-| Stored job | Current time | Stored status afterwards | Response |
-| ---------- | ------------ | ------------------------ | -------- |
-| `processing`, `created_at: 1000`, `expires_at: 1300` | 1299 | `processing` | HTTP 200, `status: "processing"` |
-| `processing`, `created_at: 1000`, `expires_at: 1300` | 1300 | `failed` with the timeout result, `elapsed_time: 300` | HTTP 500, `status: "failed"`, the timeout result |
-| `processing`, `created_at: 1000`, no `expires_at` | 1300 | `failed` with the timeout result | HTTP 500, `status: "failed"` |
-| `processing`, `created_at: 1000`, no `expires_at` | 1299 | `processing` | HTTP 200, `status: "processing"` |
-| `processing`, no `created_at`, no `expires_at` | 999999 | `processing` | HTTP 200, `status: "processing"` |
-| `completed`, `expires_at: 1300`, 1 image URL | 5000 | `completed`, unchanged | HTTP 200, `status: "completed"` |
-
-#### Scenario: Keep a result written by another writer during settlement
-
-- **GIVEN** an expired `processing` regular job, and another writer stores `completed` with 1 image URL after the job status route reads the job and before its conditional write
-- **WHEN** the job status route tries to mark the job `failed`
-- **THEN** the conditional write fails, the job service reads the job again, the stored job stays `completed`, and the response is HTTP 200 with `status: "completed"`
-
-
-<!-- @trace
-source: remove-unused-job-service-get
+source: remove-legacy-job-branches
 updated: 2026-12-19
 code:
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
@@ -431,6 +317,103 @@ code:
   - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/errors.py
+  - apps/backend/src/jobs/repository.py
+  - apps/backend/src/jobs/service.py
+  - apps/backend/src/packager/service.py
+  - apps/backend/src/packager/worker.py
+  - apps/backend/src/packager_app.py
+  - apps/backend/src/request_body.py
+  - apps/backend/src/routes/__init__.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/routes/packages.py
+  - apps/backend/src/workers.py
+  - apps/backend/uv.lock
+  - contracts/job/README.md
+  - contracts/job/operations.json
+  - infra/README.md
+tests:
+  - apps/backend-go/job_service_client_test.go
+  - apps/backend/tests/api.http
+  - apps/backend/tests/flow_fakes.py
+  - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_job_state.py
+  - apps/backend/tests/test_ai_packaging.py
+  - apps/backend/tests/test_architecture_boundaries.py
+  - apps/backend/tests/test_browser_cleanup.py
+  - apps/backend/tests/test_extraction_deadline.py
+  - apps/backend/tests/test_extraction_flow.py
+  - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_operation_contracts.py
+  - apps/backend/tests/test_job_service.py
+  - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packager_service.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_regular_job_expiry.py
+  - apps/backend/tests/test_regular_job_submission.py
+  - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_workers.py
+-->
+
+---
+### Requirement: Regular jobs end at their deadline
+
+A regular job is a job document without the `parser: "ai"` marker. The deadline of a regular job SHALL be its `expires_at`, which SHALL be an integer and not a boolean; no deadline SHALL be derived from `created_at`. A regular job is expired when its stored status is `processing` and the current UTC Unix time in seconds is at or after its deadline. When the job service reads a `processing` regular job whose `expires_at` is missing, is not an integer, or is a boolean, to answer the job status route or `get_packageable`, it SHALL NOT write the job and SHALL report the job as malformed, the same as a `processing` AI job with such an `expires_at`: the job status route SHALL return HTTP 500 with `{"error": "任務資料格式錯誤，無法查詢狀態。"}`, and `get_packageable` SHALL return the code `malformed`. A `completed` or `failed` regular job SHALL be answered from its stored status whatever its `expires_at`. When the job service reads an expired regular job to answer the job status route or `get_packageable`, it SHALL mark the job `failed` with a conditional write that succeeds only when the job document is unchanged since that read, and SHALL then continue with the failed job. The failed job SHALL keep its other stored fields, SHALL set `updated_at` to the current time, and SHALL store the timeout result `{"total_images": 0, "successful_downloads": 0, "failure_downloads": 0, "image_urls": [], "errors": ["照片擷取逾時，請重新提交文章。"], "elapsed_time": <max(0, now - created_at) in seconds>}`, using the current time in place of a `created_at` that is missing or not a number. When the conditional write fails because the job changed, the job service SHALL read the job again and decide again from the stored state, up to 3 write attempts in total. A regular job that is not expired SHALL NOT be written by these reads. Every job created through the job service's `create` stores an integer `expires_at` 480 seconds after `created_at`.
+
+#### Scenario: Settle an expired regular job on read
+
+- **GIVEN** a stored regular job in the listed state, and the current time listed
+- **WHEN** a client sends `GET /api/jobs/{job_id}` for that job
+- **THEN** the stored job and the response follow the listed outcome
+
+##### Example: deadline outcomes
+
+| Stored job | Current time | Stored status afterwards | Response |
+| ---------- | ------------ | ------------------------ | -------- |
+| `processing`, `created_at: 1000`, `expires_at: 1300` | 1299 | `processing` | HTTP 200, `status: "processing"` |
+| `processing`, `created_at: 1000`, `expires_at: 1300` | 1300 | `failed` with the timeout result, `elapsed_time: 300` | HTTP 500, `status: "failed"`, the timeout result |
+| `processing`, `created_at: 1000`, no `expires_at` | 1300 | `processing`, unchanged | HTTP 500, `{"error": "任務資料格式錯誤，無法查詢狀態。"}` |
+| `processing`, `created_at: 1000`, no `expires_at` | 1299 | `processing`, unchanged | HTTP 500, `{"error": "任務資料格式錯誤，無法查詢狀態。"}` |
+| `processing`, no `created_at`, no `expires_at` | 999999 | `processing`, unchanged | HTTP 500, `{"error": "任務資料格式錯誤，無法查詢狀態。"}` |
+| `completed`, `expires_at: 1300`, 1 image URL | 5000 | `completed`, unchanged | HTTP 200, `status: "completed"` |
+| `completed`, no `parser` field, no `expires_at`, 1 image URL | 5000 | `completed`, unchanged | HTTP 200, `status: "completed"` |
+
+#### Scenario: Report a processing regular job without an integer deadline to the packaging service
+
+- **GIVEN** a stored `processing` regular job with `parser: "regular"`, `created_at: 1000`, and no `expires_at`
+- **WHEN** the job service receives `{"op": "get_packageable", "job_id": <job_id>}` for that job
+- **THEN** it returns `ok: false` with code `malformed`, message `任務資料格式錯誤`, and `retryable: false`, and the stored job is unchanged
+
+#### Scenario: Keep a result written by another writer during settlement
+
+- **GIVEN** an expired `processing` regular job, and another writer stores `completed` with 1 image URL after the job status route reads the job and before its conditional write
+- **WHEN** the job status route tries to mark the job `failed`
+- **THEN** the conditional write fails, the job service reads the job again, the stored job stays `completed`, and the response is HTTP 200 with `status: "completed"`
+
+
+<!-- @trace
+source: remove-legacy-job-branches
+updated: 2026-12-19
+code:
+  - apps/backend-go/CLAUDE.md
+  - apps/backend-go/README.md
+  - apps/backend/CLAUDE.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/backend/docs/README_zh-TW.md
+  - apps/backend/pyproject.toml
+  - apps/backend/src/app.py
+  - apps/backend/src/data_models.py
+  - apps/backend/src/extraction/browser_cleanup.py
+  - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
+  - apps/backend/src/jobs/api.py
+  - apps/backend/src/jobs/client.py
+  - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/packager/service.py
@@ -444,8 +427,10 @@ code:
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - contracts/job/README.md
+  - contracts/job/operations.json
   - infra/README.md
 tests:
+  - apps/backend-go/job_service_client_test.go
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
@@ -458,6 +443,7 @@ tests:
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_operation_contracts.py
   - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py

@@ -59,6 +59,7 @@
     - apps/backend/src/routes/packages.py
     - apps/backend/src/packager/service.py
     - apps/backend/src/packager/worker.py
+    - apps/backend/src/extraction/naver.py
     - apps/backend/tests/test_job_service_writes.py
     - apps/backend/tests/test_regular_job_submission.py
     - apps/backend/tests/test_regular_job_expiry.py
@@ -70,6 +71,8 @@
     - apps/backend/tests/test_job_service.py
     - apps/backend/tests/test_resource_routes.py
     - apps/backend/tests/test_ai_packaging.py
+    - apps/backend/tests/test_flow_fakes_lambda.py
+    - apps/backend/tests/test_job_operation_contracts.py
     - apps/backend/CLAUDE.md
     - apps/backend/README.md
     - apps/backend/docs/README_zh-TW.md
@@ -78,6 +81,7 @@
     - apps/backend/uv.lock
     - apps/backend-go/job_service_client_test.go
     - apps/backend-go/CLAUDE.md
+    - apps/backend-go/README.md
     - contracts/job/operations.json
     - contracts/job/README.md
   - New: 無
