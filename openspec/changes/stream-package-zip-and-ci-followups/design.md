@@ -360,7 +360,7 @@ ZIP 不壓縮。Naver 的照片多是已壓縮的 JPEG，`ZIP_DEFLATED` 幾乎�
 - Backend CD 部署 `backend-v3.0.6` 成功，deploy job 的紀錄沒有 Node.js 20 的棄用 warning。
 - 以 `naver-readonly` 確認正式打包服務函式的 `EphemeralStorage` 是 2048 MB。
 - 正式送一篇一般任務與一篇 AI 任務並各打包一次，打包服務的日誌群組沒有錯誤，也沒有 `package_failed`。
-- Platform CD、Backend Go CD 若在這次合併被觸發，確認它們略過、沒有失敗。v6 的 action 在這兩條線下一次部署時才會實際執行，記在 #81 的結案留言。
+- Platform CD、Backend Go CD 若在這次合併被觸發，確認它們略過、沒有失敗。v6 的 action 在這兩條線下一次部署時才會實際執行，Deploy Test 也是合併後下一次執行時才會跑到，記在 #81 的結案留言。
 
 ## Implementation Contract
 
@@ -417,7 +417,7 @@ ZIP 不壓縮。Naver 的照片多是已壓縮的 JPEG，`ZIP_DEFLATED` 幾乎�
 - [打包服務的暫存空間變大後，費用或冷啟動改變] → 費用依決策「打包服務的暫存空間調到 2048 MB」的估算，每月不到 0.01 美元；冷啟動預期不受影響，這是估計，上線後比較一週的 Init Duration 與 Duration。
 - [`infra/contract/platform` 讀 Go 原始碼，Go 端改寫常數時檢查失敗] → 這是預期的保護；錯誤訊息寫明讀的是哪個檔案的哪個常數，以及要怎麼改。Go 處理器改名或把路徑改成組合出來的值時，要一起改讀取方式。
 - [Backend CI 與 Backend Go CI 跑整個 `platform`，平台本身的檢查失敗也會擋住它們] → 先接受；出現誤擋時拆出獨立的跨線套件（Non-Goals）。
-- [`configure-aws-credentials@v6` 在三條 CD 與 Deploy Test 的第一次執行才真的驗證] → Backend CD 在這次合併就會執行；Deploy Test 在演練時先以分支的 workflow 執行一次；Platform CD 與 Backend Go CD 下一次部署時確認，失敗時可回到 `@v5`，部署前的步驟都沒有副作用。
+- [`configure-aws-credentials@v6` 在三條 CD 與 Deploy Test 的第一次執行才真的驗證] → Backend CD 在這次合併就會執行；Deploy Test 只能從 `main` 執行（test environment 只允許 `main` 部署，2026-12-19 演練時確認），演練用的是 `main` 上仍是 v5 的 workflow，所以 Deploy Test 與 Platform CD、Backend Go CD 都在合併後下一次執行時確認，失敗時可回到 `@v5`，部署前的步驟都沒有副作用。
 - [只改 workflow 的 sed 時 Backend CI 不會觸發] → 版號交叉比對放在 build job，每次 CD 都執行，不依賴 CI 的觸發。
 - [CI 看守的新規則誤擋現有 workflow] → 每個新規則先對 `main` 現有的 workflow 執行，確認沒有誤判再加反例；誤判時調整規則，不改 workflow。
 - [PR 範圍大，AI 審查不收斂] → 依決策「合併門檻」處理。

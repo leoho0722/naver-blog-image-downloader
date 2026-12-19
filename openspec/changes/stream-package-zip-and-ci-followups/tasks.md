@@ -200,7 +200,7 @@
     - `apps/backend-go`：`go test -race -count=1 ./...` ok。
     - `cfn-lint==1.61.0`（`.github/actions/setup-cfn-lint` 的版號）檢查 `infra/*.yaml infra/platform/*.yaml`，結束狀態 0。
     - `actionlint` 結束狀態 0；`spectra validate stream-package-zip-and-ci-followups` valid。
-- [ ] 5.2 [after: 5.1] 依決策「演練與上線」與「打包服務的執行時限維持 120 秒，演練量測後再決定」在測試環境演練：
+- [x] 5.2 [after: 5.1] 依決策「演練與上線」與「打包服務的執行時限維持 120 秒，演練量測後再決定」在測試環境演練：
   - 部署：
     - 以 Deploy Test 部署分支（確認 v6 的 action 成功取得憑證、沒有 Node.js 20 的棄用 warning），結束後 `gh workflow disable deploy-test.yml`。
     - 以 `naver-test-deployer` 用分支的模板與 `infra/params/test-photo-resources.json` 更新 `test-photo-resources`，預期變更集只有 `PackagerFunction`。
@@ -212,6 +212,19 @@
   - 停下來的條件：推算的上限不到約 2 GB 時，不往下做 5.3，回報使用者決定調高 `Timeout`（以 `/spectra-ingest` 加進這個 change）或把目標改成推算出的大小。
   - 收尾：寫明 `test-photo-resources` 改回 `main` 的模板或沿用到合併後。
   - 驗證：兩個打包都是 `completed`，紀錄與推算的上限寫在本任務下方。
+  - 實作紀錄（2026-12-19）：
+    - 部署：Deploy Test（run 50498292164）以 commit `30fd170` 部署成功。Deploy Test 只能從 `main` 執行（test environment 的部署分支只允許 `main`），用的是 `main` 上的 `deploy-test.yml`，所以這次仍是 `configure-aws-credentials@v5`，紀錄有 Node.js 20 的棄用 warning；分支上 `deploy-test.yml` 的 v6 要到合併後第一次執行 Deploy Test 才會跑到（design 的 Risks 寫「Deploy Test 在演練時先以分支的 workflow 執行一次」做不到）。接著以 `naver-test-deployer` 用分支的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json`（其他參數沿用目前的值）建立變更集，清單只有 `PackagerFunction` 的 Modify（屬性 `EphemeralStorage`，`Replacement: False`），執行後打包服務函式是記憶體 2048 MB、逾時 120 秒、`/tmp` 2048 MB。
+    - 操作：本機 `apps/web/node_modules` 缺少 LeoKit（GitHub Packages，本機沒有 `NODE_AUTH_TOKEN`），改用預覽容器的映像與 volume `naver-web-preview-nm`（含 LeoKit 0.1.0）在容器裡跑 `pnpm dev --host 0.0.0.0 --port 4173 --strictPort`，以 Claude in Chrome 完成兩次「全部下載」，畫面都顯示「打包好了！」。Chrome 下載的檔案停在 `~/Downloads` 的暫存檔名，資料已完整，複製到 scratchpad 驗證：`unzip -t` 沒有錯誤，`unzip -v` 的項目全部是 `Stored`。
+    - 紀錄（打包 worker 那次呼叫的 `REPORT`；兩次都沒有 `package_failed`）：
+
+      | 文章 | 2026-12-18 基準（ZIP_DEFLATED，`/tmp` 512 MB） | 2026-12-19（ZIP_STORED 邊下載邊寫入，`/tmp` 2048 MB） |
+      | --- | --- | --- |
+      | 23 張（`edament/224238392216`，一般） | 23 檔、82,847,249 bytes；Duration 9,286 ms；Max Memory Used 351 MB | 23 檔（全部 `Stored`）、82,896,875 bytes；Duration 2,871.01 ms；Max Memory Used 280 MB |
+      | 111 張（`b_melda/224502579003`，AI） | 失敗：`[Errno 28] No space left on device`；Duration 13,744 ms；Max Memory Used 750 MB | 111 檔（全部 `Stored`）、330,026,004 bytes；Duration 6,165.96 ms；Max Memory Used 602 MB |
+
+    - 目前能打包的上限（推算）：111 張的處理速度是 330,026,004 ÷ 6.166 秒 ≈ 53,523,864 bytes/秒，120 秒內約能處理 6,422,863,671 bytes；和暫存空間 2,147,483,648 bytes（2048 MiB）取小，上限是 **2,147,483,648 bytes（約 2 GiB），由暫存空間決定**，照這個速度約 40 秒做完，沒有碰到「不到約 2 GB」的停止條件。這是單次量測的推算：下載速度取決於 Naver 的圖片主機，沒有實測接近 2 GB 的文章。
+    - 記憶體：Max Memory Used 從 23 張的 280 MB 到 111 張的 602 MB，隨 ZIP 大小上升（ZIP 寫在 `/tmp`，圖片一批 8 張留在記憶體）；增加的部分是不是寫檔的頁面快取（可回收）沒有量測，接近 2 GB 的打包要再觀察 Max Memory Used。
+    - 收尾：`test-photo-resources` 沿用分支的模板到合併後（合併後 `main` 的模板與它相同；沒合併的話，下一次 Deploy Test 會以 `main` 的模板改回 512 MB）。Deploy Test 結束後執行 `gh workflow disable deploy-test.yml`。
 - [ ] 5.3 [after: 5.2] 依決策「合併門檻」開 PR（body 寫明合併門檻與推算的打包上限），合併前要完成：
   - 自動執行 `/code-review high`。
   - 等 Backend CI、Backend Go CI、Platform CI、Infra CI 與 PR AI Review。
@@ -224,7 +237,7 @@
   - Platform CD、Backend Go CD 若被觸發，都是略過而不是失敗。
   - 驗證：結果記在本任務下方。
 - [ ] 5.5 [after: 5.4] 更新 issue：
-  - 在 #71、#81 留下結案說明。說明含 2026-12-19 確認已完成而不需處理的 cfn-lint 遮蔽、推算的打包上限、錯誤代碼對照表，以及 Platform CD、Backend Go CD 下一次部署時要確認 v6 的 action。
+  - 在 #71、#81 留下結案說明。說明含 2026-12-19 確認已完成而不需處理的 cfn-lint 遮蔽、推算的打包上限、錯誤代碼對照表，以及 Platform CD、Backend Go CD 與 Deploy Test 下一次執行時要確認 v6 的 action。
   - 開兩個後續 issue：必要檢查 job 的單一清單與 Web CI 的 checkout（Non-Goals）；打包逾時時停在 `processing` 並被重試兩次（Risks）。
   - 關閉 #71、#81；審查移到後續的項目開新 issue。
   - 驗證：`gh issue view 71` 與 `gh issue view 81` 的狀態是 closed，留言連到 PR。
