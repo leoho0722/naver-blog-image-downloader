@@ -21,7 +21,7 @@
 - 請求 {"op": "save_extraction_log", "job_id": ..., "claim_token": <小寫 UUID>, "logs": <JSON 陣列>}：
   替認領任務的擷取 worker 保存擷取 log，成功回 {"ok": True}（沒有任務文件，也不改任務文件）；
   任務不存在回 not_found，不是這個認領代號認領回 claim_mismatch；只看認領代號，不看任務狀態與期限
-- 規則失敗（任務不存在、任務還不能打包、AI 欄位格式錯誤、寫入一直被搶先、請求與已保存的任務不符、
+- 規則失敗（任務不存在、任務還不能打包、任務資料格式錯誤、寫入一直被搶先、請求與已保存的任務不符、
   任務已經結束、任務已被認領、不是這個認領代號認領、任務已逾期）：
   回 {"ok": False, "error": {"code": ..., "message": ..., "retryable": ...}}；
   任務還不能打包（not_ready）另外帶 status 與 is_ai 兩個欄位，請求與已保存的任務不符（conflict）另外帶 field 欄位，
@@ -54,7 +54,7 @@ event = "job_result_ignored" and op = "complete" and parser = "ai"
 and (reason = "expired" or (reason = "not_processing" and status = "failed"))，
 以及 event = "job_result_failed" and op = "complete"，再加上任務服務的 Lambda 指標 Throttles、Errors、AsyncEventsDropped
 （重試用完被丟棄的事件）。status 為 completed 的 not_processing 是重複送達，不算。
-一般任務的同類紀錄（parser 是 regular，或舊任務沒有 parser 欄位而是 null）不在這個查詢裡，另外看。
+一般任務的同類紀錄（parser 是 regular；任務文件沒有 parser 欄位時記成 null）不在這個查詢裡，另外看。
 
 complete 與 fail 連續 3 次被搶先時，不轉成 unavailable，讓 JobConflictError 往外拋，這次呼叫以函式錯誤結束，
 Lambda 會重試非同步事件。其他例外（例如 S3 的 AccessDenied）也不攔截，讓這次呼叫以函式錯誤結束，
@@ -111,7 +111,7 @@ _ERROR_DETAILS: dict[JobServiceErrorCode, _ErrorDetail] = {
     JobServiceErrorCode.NOT_FOUND: _ErrorDetail("任務不存在", retryable=False),
     # 任務還不能打包；這句只說明任務的狀況，給使用者看的打包訊息由打包服務決定
     JobServiceErrorCode.NOT_READY: _ErrorDetail("任務尚未完成或已失敗，不能打包", retryable=False),
-    # 任務資料格式錯誤：AI 欄位（例如 expires_at）無法判斷是否逾期，或保存的任務狀態不認得
+    # 任務資料格式錯誤：任務的欄位（例如 expires_at）無法判斷是否逾期，或保存的任務狀態不認得
     JobServiceErrorCode.MALFORMED: _ErrorDetail("任務資料格式錯誤", retryable=False),
     # 條件寫入（建立、確認派送、拒絕派送、認領）一直被別人搶先：稍後重試有機會成功，是唯一可以重試的代號。
     # complete 與 fail 連續被搶先時不回這個代號，改成讓呼叫以函式錯誤結束
@@ -137,7 +137,7 @@ _LOWERCASE_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 # create 與 claim 接受的 parser 值：AI 任務與一般任務；其他值（包含大小寫不同、不是字串）一律當成無法辨識的請求
 _ACCEPTED_PARSERS = ("ai", "regular")
 
-# get_packageable 要轉成錯誤代號的規則例外：任務不存在、任務還不能打包、AI 欄位格式錯誤。
+# get_packageable 要轉成錯誤代號的規則例外：任務不存在、任務還不能打包、任務資料格式錯誤。
 # 沒有 JobConflictError：get_packageable 的規則在收斂一直被搶先時，
 # 已經改成重讀並拋出 JobNotReadyError，不會有 unavailable
 _GET_PACKAGEABLE_ERRORS = (JobNotFoundError, JobNotReadyError, MalformedJobError)
@@ -302,7 +302,7 @@ def _rule_error(job_id: str, error: Exception) -> dict:
             # 逾時結果已經寫入成功，任務已收斂成失敗
             return _error(JobServiceErrorCode.EXPIRED)
         case MalformedJobError():
-            helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
+            helper.debug_print(f"任務 {job_id} 的資料格式錯誤: {error}")
             return _error(JobServiceErrorCode.MALFORMED)
         case _:
             raise error

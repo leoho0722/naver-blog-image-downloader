@@ -98,7 +98,7 @@ _ASYNC_READ_TIMEOUT_SECONDS = 1
 # 擷取 worker 收到 RequestTooLargeError 後，要在 result_too_large 紀錄裡寫出這個上限，所以不加底線
 MAX_ASYNC_REQUEST_BYTES = 256 * 1024
 
-# claim 請求的 parser 欄位：擷取 worker 處理的一律是一般任務；沒有 parser 欄位的舊一般任務，任務服務也當成 "regular"
+# claim 請求的 parser 欄位：擷取 worker 處理的一律是一般任務，所以認領時帶 "regular"
 _REGULAR_PARSER = "regular"
 
 # conflict 錯誤的 field 欄位認得的值：請求和已保存的任務不符的是 parser 或 blog_url（和 jobs.submission.ConflictField 的值相同；
@@ -564,7 +564,7 @@ def get_packageable(job_id: str) -> dict:
         RuntimeError: JOB_SERVICE_FUNCTION_NAME 沒設定，這時不會呼叫 Lambda
         JobNotFoundError: 任務不存在
         JobNotReadyError: 任務尚未完成或已失敗，帶任務服務回報的 status 與 is_ai
-        MalformedJobError: 任務的 AI 欄位格式錯誤
+        MalformedJobError: 任務資料格式錯誤
         workers.ServiceThrottledError: 任務服務被節流，這次呼叫沒有執行
         workers.ServiceInvocationError: 任務服務執行失敗、回傳的內容不是 JSON 物件、結果的形狀不對，
             或錯誤代號無法還原成任務規則例外（包括 bad_request、unavailable 與不認得的代號）

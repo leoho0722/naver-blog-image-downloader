@@ -62,12 +62,12 @@ def handle_package_worker(event, context):
             )
             return
         except MalformedJobError as error:
-            # 任務文件的 AI 欄位無法解析（例如 expires_at）：把打包標為失敗，不下載圖片
-            helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
+            # 任務文件的欄位無法解析（例如 expires_at）：把打包標為失敗，不下載圖片
+            helper.debug_print(f"任務 {job_id} 的資料格式錯誤: {error}")
             repository.update_package(
                 package_id,
                 PackageStatus.FAILED,
-                {"error": service.AI_PACKAGE_MALFORMED_MESSAGE},
+                {"error": service.PACKAGE_MALFORMED_MESSAGE},
             )
             return
         except ServiceThrottledError as error:

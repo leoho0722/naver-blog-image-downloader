@@ -59,7 +59,7 @@ REQUIRED_ERROR_CODES = (
     JobServiceErrorCode.EXPIRED,
     # 任務不存在
     JobServiceErrorCode.NOT_FOUND,
-    # 任務的 AI 欄位格式錯誤，無法判斷是否逾期
+    # 任務資料格式錯誤，無法判斷是否逾期
     JobServiceErrorCode.MALFORMED,
     # 內部請求無法辨識（欄位缺少或格式不對）
     JobServiceErrorCode.BAD_REQUEST,

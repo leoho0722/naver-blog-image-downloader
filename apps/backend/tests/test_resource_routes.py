@@ -4,7 +4,7 @@
 API Gateway 的 HTTP 請求（事件裡有 requestContext.http）送進服務的入口後，由該服務的路由模組依 routeKey 處理。
 
 任務服務（routes.jobs）的測試直接把事件交給任務服務的入口（Backend.handle_event_at(Entry.JOB_SERVICE, ...)），涵蓋：
-- 任務進度：範例表 Job status responses 的五列，狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store，
+- 任務進度：範例表 Job status responses 的六列，狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store，
   逾期的處理中任務被收斂成失敗並寫回，其餘列沒有任何 S3 寫入
 - 缺少任務識別碼：pathParameters 缺少、是空物件、job_id 是空字串（以及其他不能用的形狀）都回 400，而且完全沒有讀 S3
 - 不讀請求內容：body 不是合法 JSON 也照常回應
@@ -13,7 +13,7 @@ API Gateway 的 HTTP 請求（事件裡有 requestContext.http）送進服務的
 - 內部請求照舊：沒有 requestContext.http 的事件仍然交給任務服務的內部 API
 
 打包服務（routes.packages）的測試把事件交給打包服務的入口（Backend.handle_event_at(Entry.PACKAGER, ...)），涵蓋：
-- 十種結果：範例表 Package route responses 的十列，狀態碼與內容等於表中列的值；建立或重用打包、派送 worker、
+- 十一種結果：範例表 Package route responses 的十一列，狀態碼與內容等於表中列的值；建立或重用打包、派送 worker、
   呼叫任務服務的次數也都斷言；只有 GET 路由多帶 Cache-Control: no-store
 - 任務服務忙碌：任務服務被節流時回 503，沒有建立打包、沒有派送 worker
 - 被擋下的請求：請求內容不合格、識別碼缺少或不是字串，都回 400，不讀寫 S3、不呼叫任何 Lambda
@@ -81,8 +81,8 @@ IMAGE_URLS = [
 TIMEOUT_ERROR = "照片擷取逾時，請重新提交文章。"
 # 錯誤訊息：找不到指定的任務
 NOT_FOUND_MESSAGE = "任務不存在"
-# 錯誤訊息：AI 任務的資料格式錯誤，無法查詢狀態
-AI_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法查詢狀態。"
+# 錯誤訊息：任務資料格式錯誤，無法查詢狀態
+MALFORMED_MESSAGE = "任務資料格式錯誤，無法查詢狀態。"
 # 錯誤訊息：請求沒有帶可用的任務識別碼
 MISSING_JOB_ID_MESSAGE = "缺少 job_id 參數"
 
@@ -154,6 +154,14 @@ def build_regular_job(*, status: str = "processing", result: dict | None = None)
         "created_at": CREATED_AT,
         "expires_at": EXPIRES_AT,
     }
+
+
+def build_regular_job_without_expires_at() -> dict:
+    """組出事先放進 S3、還在處理中、parser 是 regular、沒有 expires_at 的一般任務文件（無法判斷期限，是任務資料格式錯誤）"""
+    job = build_regular_job()
+    job["parser"] = "regular"
+    del job["expires_at"]
+    return job
 
 
 def build_ai_job(*, expires_at: Any) -> dict:
@@ -230,7 +238,7 @@ class StatusCase:
     settles_job: bool = False
 
 
-# 範例表「Job status responses」的五列：處理中、已完成、逾期、不存在、AI 欄位格式錯誤
+# 範例表「Job status responses」的六列：處理中、已完成、逾期、不存在、任務資料格式錯誤（AI 任務與一般任務各一列）
 STATUS_CASES = (
     StatusCase(
         name="processing_regular_job_with_deadline_ahead",
@@ -271,7 +279,15 @@ STATUS_CASES = (
         job_id=JOB_ID,
         now=PAST_DEADLINE,
         status_code=500,
-        body={"error": AI_MALFORMED_MESSAGE},
+        body={"error": MALFORMED_MESSAGE},
+    ),
+    StatusCase(
+        name="processing_regular_job_without_expires_at",
+        stored_job=build_regular_job_without_expires_at(),
+        job_id=JOB_ID,
+        now=PAST_DEADLINE,
+        status_code=500,
+        body={"error": MALFORMED_MESSAGE},
     ),
 )
 
@@ -348,7 +364,7 @@ class JobStatusRouteTests(unittest.TestCase):
     # spectra-scenario: backend-job-service / Answer the job status route for each stored job
     # spectra-scenario: backend-job-service / Answer the job status route for each stored job / Job status responses
     def test_job_status_route_answers_each_stored_job(self):
-        """範例表五列各用一個全新的後端：回應的狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store
+        """範例表六列各用一個全新的後端：回應的狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store
 
         其餘標頭只有一般的 CORS 標頭。逾期的處理中任務被收斂成失敗並寫回（只寫任務文件這一份物件），
         其他列的 S3 沒有任何寫入，保存的任務原樣不變；任務服務沒有呼叫任何 Lambda。
@@ -600,8 +616,8 @@ PACKAGE_FAILURE_MESSAGE = "部分圖片下載失敗"
 INVALID_INDICES_MESSAGE = "照片選擇格式錯誤，請重新選擇照片後再試一次。"
 # 錯誤訊息：AI 任務還在處理中，不能打包
 AI_PROCESSING_MESSAGE = "AI 解析尚未完成，請稍後再試。"
-# 錯誤訊息：AI 任務的資料格式錯誤（期限讀不懂），無法打包
-AI_PACKAGE_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法打包。"
+# 錯誤訊息：任務資料格式錯誤（期限讀不懂），無法打包
+PACKAGE_MALFORMED_MESSAGE = "任務資料格式錯誤，無法打包。"
 # 錯誤訊息：找不到指定的打包
 PACKAGE_NOT_FOUND_MESSAGE = "打包任務不存在"
 # 錯誤訊息：打包服務或任務服務沒有並行名額
@@ -673,6 +689,11 @@ def seed_processing_ai_job(backend: Backend):
 def seed_malformed_ai_job(backend: Backend):
     """放入還在處理中、但期限讀不懂的 AI 任務：任務服務無法判斷它能不能打包"""
     backend.s3.seed_json(job_key(JOB_ID), build_ai_job(expires_at="soon"))
+
+
+def seed_malformed_regular_job(backend: Backend):
+    """放入還在處理中、parser 是 regular、但沒有 expires_at 的一般任務：任務服務無法判斷它能不能打包"""
+    backend.s3.seed_json(job_key(JOB_ID), build_regular_job_without_expires_at())
 
 
 def seed_processing_package(backend: Backend):
@@ -830,8 +851,8 @@ class PackageRouteCase:
     is_status_route: bool = False
 
 
-# 範例表「Package route responses」的十列，順序與 spec 相同：
-# 前六列是 POST /api/packages，後四列是 GET /api/packages/{package_id}
+# 範例表「Package route responses」的十一列，順序與 spec 相同：
+# 前七列是 POST /api/packages，後四列是 GET /api/packages/{package_id}
 PACKAGE_ROUTE_CASES = (
     PackageRouteCase(
         name="new_package_for_completed_job",
@@ -885,7 +906,15 @@ PACKAGE_ROUTE_CASES = (
         arrange=seed_malformed_ai_job,
         event=create_event({"job_id": JOB_ID}),
         status_code=500,
-        body={"error": AI_PACKAGE_MALFORMED_MESSAGE},
+        body={"error": PACKAGE_MALFORMED_MESSAGE},
+        job_service_calls=1,
+    ),
+    PackageRouteCase(
+        name="malformed_regular_job",
+        arrange=seed_malformed_regular_job,
+        event=create_event({"job_id": JOB_ID}),
+        status_code=500,
+        body={"error": PACKAGE_MALFORMED_MESSAGE},
         job_service_calls=1,
     ),
     PackageRouteCase(
@@ -969,7 +998,7 @@ class PackageRouteResponseTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / Answer the package routes
     # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_package_routes_answer_each_stored_state(self):
-        """十列各用一個全新的後端：回應的狀態碼與內容等於表中列的值，建立或重用打包、派送 worker 與呼叫任務服務的次數也符合
+        """十一列各用一個全新的後端：回應的狀態碼與內容等於表中列的值，建立或重用打包、派送 worker 與呼叫任務服務的次數也符合
 
         - 建立打包（第 1 列）：新打包 ID 是 UUID，寫入打包文件與快取索引（依這個順序，快取鍵是 job_id 加 indices 算出來的），
           派送一個 worker：打包服務以自己的 ARN 做 Event 呼叫，事件帶新打包 ID、job_id 與 indices

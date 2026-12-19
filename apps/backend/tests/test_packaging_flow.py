@@ -59,8 +59,10 @@ STORED_CACHE_KEY = "0123456789abcdef"
 # 事先保存的任務所屬的部落格文章網址
 BLOG_URL = "https://blog.naver.com/user/1"
 # 事先保存的任務建立的時間（UTC 秒）
-# 只比送出時間早 100 秒：原本早 1000 秒，建立時間太舊，處理中的一般任務會被 5 分鐘的期限判定逾期，改變這些測試要驗的「處理中」行為
+# 比送出時間早 100 秒的一個固定值：處理中的任務是否逾期只看 expires_at（見下面的 REGULAR_JOB_EXPIRES_AT），不看建立時間，所以這個值只是任務文件上的欄位
 JOB_CREATED_AT = 1_699_999_900
+# 一般任務的期限：建立時間加 480 秒（8 分鐘），晚於測試的固定時鐘（SUBMIT_TIME、WORKER_TIME），處理中的任務不會被判定逾期
+REGULAR_JOB_EXPIRES_AT = JOB_CREATED_AT + 480
 # 送出請求時固定的時間（UTC 秒），打包文件的 created_at 應該等於它
 SUBMIT_TIME = 1_700_000_000
 # 已完成任務保存的三個圖片網址
@@ -291,13 +293,15 @@ def build_job_document(
     status: str = "completed",
     result: dict | None = COMPLETED_JOB_RESULT,
 ) -> dict:
-    """組出事先放進 S3 的一般任務文件（沒有 parser 欄位）；沒指定時是已完成、帶三個圖片網址的任務"""
+    """組出事先放進 S3 的一般任務文件（帶 parser 與期限）；沒指定時是已完成、帶三個圖片網址的任務"""
     return {
         "job_id": job_id,
         "status": status,
         "blog_url": BLOG_URL,
         "result": result,
         "created_at": JOB_CREATED_AT,
+        "parser": "regular",
+        "expires_at": REGULAR_JOB_EXPIRES_AT,
     }
 
 

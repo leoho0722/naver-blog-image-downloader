@@ -1892,57 +1892,6 @@
       }
     },
     {
-      "name": "claim_legacy_without_parser",
-      "op": "claim",
-      "now": 1900000010,
-      "stored": {
-        "job_id": "00000000-0000-4000-8000-000000000011",
-        "status": "processing",
-        "blog_url": "https://blog.naver.com/fixture-user/225000000011",
-        "result": null,
-        "created_at": 1900000000,
-        "expires_at": 1900000480,
-        "dispatch_confirmed_at": null,
-        "worker_claimed_at": null
-      },
-      "request": {
-        "op": "claim",
-        "job_id": "00000000-0000-4000-8000-000000000011",
-        "claim_token": "00000000-0000-4000-8000-0000000000a1",
-        "request_id": "r-3",
-        "parser": "regular"
-      },
-      "response": {
-        "ok": true,
-        "job": {
-          "job_id": "00000000-0000-4000-8000-000000000011",
-          "status": "processing",
-          "blog_url": "https://blog.naver.com/fixture-user/225000000011",
-          "result": null,
-          "created_at": 1900000000,
-          "expires_at": 1900000480,
-          "dispatch_confirmed_at": null,
-          "worker_claimed_at": 1900000010,
-          "updated_at": 1900000010,
-          "worker_claim_token": "00000000-0000-4000-8000-0000000000a1",
-          "worker_request_id": "r-3"
-        }
-      },
-      "stored_after": {
-        "job_id": "00000000-0000-4000-8000-000000000011",
-        "status": "processing",
-        "blog_url": "https://blog.naver.com/fixture-user/225000000011",
-        "result": null,
-        "created_at": 1900000000,
-        "expires_at": 1900000480,
-        "dispatch_confirmed_at": null,
-        "worker_claimed_at": 1900000010,
-        "updated_at": 1900000010,
-        "worker_claim_token": "00000000-0000-4000-8000-0000000000a1",
-        "worker_request_id": "r-3"
-      }
-    },
-    {
       "name": "save_extraction_log_saved",
       "op": "save_extraction_log",
       "now": 1900000300,

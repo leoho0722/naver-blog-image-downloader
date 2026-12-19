@@ -6,11 +6,12 @@ save_extraction_log
   任務不存在時會建立且寫入帶著 IfNoneMatch="*" 的條件、任務已存在時拋出 ConditionalWriteConflict 且原本的內容與 ETag 不變、
   其他 S3 錯誤（例如 AccessDenied）照常往外拋
 - 提交（CreateSubmissionTest）：經任務服務的入口（job_service_app.lambda_handler）送 create，涵蓋新建任務（AI 任務與一般任務）、
-  重送的各種結果（沒有 parser 欄位的舊一般任務當成 regular）、與已保存的任務不符、無法判斷的重送（資料格式錯誤、持續競爭），
-  以及建立時被別人搶先
+  重送的各種結果、與已保存的任務不符（包括保存的任務沒有 parser 欄位：它和任何請求都不符）、
+  無法判斷的重送（資料格式錯誤、持續競爭），以及建立時被別人搶先
 - 派送結果（DispatchOutcomeTest）：送 confirm_dispatch 與 reject_dispatch，涵蓋各種任務的結果、任務不存在與持續競爭
 - 認領（ClaimTest）：送 claim，涵蓋認領一次、同一個認領代號重送、不同代號、逾期優先於已認領、各種不能認領的任務，
-  以及認領與逾時結果的寫入被別人搶先；另外涵蓋一般任務（parser 是 regular，或舊任務沒有 parser 欄位）的認領
+  以及認領與逾時結果的寫入被別人搶先；另外涵蓋一般任務（parser 是 regular）的認領，
+  以及沒有 parser 欄位的任務不論用 ai 或 regular 都回 conflict（parser 的比對排在狀態與期限之前）
 - 寫回結果（ResultTest）：送 complete 與 fail，涵蓋寫回成功、各種不能寫回的任務、寫入被別人搶先，
   結果送到前任務已被狀態查詢收斂成失敗，成功以外的結果都印一行 job_result_ignored（not_processing 另帶 status，
   not_processing、claim_mismatch、expired 另帶已保存任務的 parser，回應不帶 parser），
@@ -99,7 +100,7 @@ WRITE_ATTEMPTS = 3
 
 # 任務逾時被標成失敗時，寫進任務結果的錯誤訊息（AI 任務）
 AI_TIMEOUT_ERROR = "AI 解析逾時，請重新提交文章。"
-# 任務逾時被標成失敗時，寫進任務結果的錯誤訊息（一般任務，包括沒有 parser 欄位的舊任務）
+# 任務逾時被標成失敗時，寫進任務結果的錯誤訊息（一般任務）
 REGULAR_TIMEOUT_ERROR = "照片擷取逾時，請重新提交文章。"
 # 派送被確定拒絕、任務被標成失敗時，寫進任務結果的錯誤訊息
 DISPATCH_REJECTED_ERROR = "服務暫時無法開始處理這篇文章，請稍後再重新提交。"
@@ -230,7 +231,10 @@ def build_ai_job(**changes: Any) -> dict:
 
 
 def build_regular_job(**changes: Any) -> dict:
-    """組出事先放進 S3 的一般任務文件：沒有 parser 欄位，也沒有受理欄位，期限是建立時間加 300 秒
+    """組出事先放進 S3 的、沒有 parser 欄位的任務文件：也沒有受理欄位，期限是建立時間加 300 秒
+
+    用在兩種地方：不看 parser 的操作（確認派送、寫回結果等），以及要確認沒有 parser 欄位的任務
+    在重送與認領時回 conflict 的案例。
 
     Args:
         **changes: 要蓋掉預設值的欄位
@@ -887,9 +891,8 @@ EXTRA_REPLAY_CASES = (
 )
 
 # 一般任務（請求的 parser 是 regular）的重送情況，順序規則與範例表相同。
-# 保存的任務有兩種：parser 是 regular 的（任務服務的 create 建立的），
-# 以及沒有 parser 欄位的舊任務（照片函式的舊 create 建立的，期限是建立時間加 300 秒，沒有受理欄位），
-# 後者要當成 regular，所以不能被判成 parser 不符
+# 保存的任務都是 parser 為 regular 的（任務服務的 create 建立的）；
+# 沒有 parser 欄位的任務不在這裡，它和任何請求都不符，見 MISMATCH_CASES
 REGULAR_REPLAY_CASES = (
     ReplayCase(
         name="regular_processing_before_the_deadline",
@@ -941,38 +944,6 @@ REGULAR_REPLAY_CASES = (
         written_job=None,
         request_parser="regular",
     ),
-    ReplayCase(
-        name="job_without_a_parser_processing_before_its_deadline",
-        stored_job=build_regular_job(),
-        now=1_900_000_100,
-        expected_next="dispatch",
-        written_job=None,
-        request_parser="regular",
-    ),
-    ReplayCase(
-        name="job_without_a_parser_processing_exactly_at_its_deadline",
-        stored_job=build_regular_job(),
-        now=AI_CREATED_AT + 300,
-        expected_next="failed",
-        written_job=settled_job(build_regular_job(), AI_CREATED_AT + 300, REGULAR_TIMEOUT_ERROR),
-        request_parser="regular",
-    ),
-    ReplayCase(
-        name="job_without_a_parser_completed",
-        stored_job=build_regular_job(status="completed", result=completed_result()),
-        now=1_900_000_100,
-        expected_next="accepted",
-        written_job=None,
-        request_parser="regular",
-    ),
-    ReplayCase(
-        name="job_without_a_parser_failed",
-        stored_job=build_regular_job(status="failed", result=failed_parse_result()),
-        now=1_900_000_100,
-        expected_next="failed",
-        written_job=None,
-        request_parser="regular",
-    ),
 )
 
 
@@ -990,7 +961,7 @@ class MismatchCase:
     expected_field: str
 
 
-# 範例表「Conflicting submissions」的三列，順序與 spec 相同
+# 範例表「Conflicting submissions」的四列，順序與 spec 相同
 MISMATCH_CASES = (
     MismatchCase(
         name="blog_url_differs",
@@ -1005,6 +976,12 @@ MISMATCH_CASES = (
         expected_field="parser",
     ),
     MismatchCase(
+        name="stored_job_has_no_parser_and_the_request_is_regular_with_the_same_blog_url",
+        stored_job=build_regular_job(),
+        request_changes={"parser": "regular"},
+        expected_field="parser",
+    ),
+    MismatchCase(
         name="stored_ai_job_and_regular_request",
         stored_job=build_ai_job(),
         request_changes={"parser": "regular"},
@@ -1014,8 +991,8 @@ MISMATCH_CASES = (
 
 # 補充的不符情況：parser 先於網址判斷、網址逐字比對（結尾斜線、大小寫都算不同）、
 # 保存的 parser 是別的值，以及不符的判斷排在受理、失敗之前（已受理或已失敗的任務，換了網址照樣回 conflict）；
-# 一般任務的情況：保存的 regular 任務被 ai 請求重送、網址不同（沒有 parser 欄位的舊任務也一樣）、
-# 保存的 parser 欄位存在卻是 null 或大小寫不同的值，這些都不是「沒有 parser 欄位」，不能當成 regular
+# 一般任務的情況：保存的 regular 任務被 ai 請求重送、網址不同、
+# 保存的 parser 欄位存在卻是 null 或大小寫不同的值，這些都和請求的 parser 不符
 EXTRA_MISMATCH_CASES = (
     MismatchCase(
         name="both_parser_and_blog_url_differ",
@@ -1062,12 +1039,6 @@ EXTRA_MISMATCH_CASES = (
     MismatchCase(
         name="stored_regular_job_with_another_blog_url",
         stored_job=build_ai_job(parser="regular"),
-        request_changes={"parser": "regular", "blog_url": OTHER_BLOG_URL},
-        expected_field="blog_url",
-    ),
-    MismatchCase(
-        name="job_without_a_parser_with_another_blog_url",
-        stored_job=build_regular_job(),
         request_changes={"parser": "regular", "blog_url": OTHER_BLOG_URL},
         expected_field="blog_url",
     ),
@@ -1231,9 +1202,8 @@ class CreateSubmissionTest(WriteOperationTestCase):
         self.assert_no_lambda_calls(backend)
 
     def test_replay_a_regular_submission_for_an_existing_job(self):
-        """一般任務（請求的 parser 是 regular）的重送：保存的任務是 regular，或是沒有 parser 欄位的舊一般任務
-        （03 部署時照片函式舊程式建立、已排進佇列的任務），都不會被當成 parser 不符；
-        結果和 AI 任務的重送規則一致，逾期收斂寫的是一般任務的逾時訊息，舊任務收斂後仍然沒有 parser 欄位
+        """一般任務（請求的 parser 是 regular）的重送：保存的任務是 regular，不會被判成 parser 不符；
+        結果和 AI 任務的重送規則一致，逾期收斂寫的是一般任務的逾時訊息
         """
         for case in REGULAR_REPLAY_CASES:
             with self.subTest(case_name=case.name):
@@ -1260,7 +1230,9 @@ class CreateSubmissionTest(WriteOperationTestCase):
     # spectra-scenario: backend-job-service / Reject a submission that conflicts with the stored job
     # spectra-scenario: backend-job-service / Reject a submission that conflicts with the stored job / Conflicting submissions
     def test_reject_a_submission_that_conflicts_with_the_stored_job(self):
-        """範例表每一列各用一個全新的後端：回 conflict、固定的訊息、retryable 為 false 與不符的 field，保存的任務不變"""
+        """範例表每一列各用一個全新的後端：回 conflict、固定的訊息、retryable 為 false 與不符的 field，保存的任務不變；
+        保存的任務沒有 parser 欄位時，不論請求的 parser 是 ai 或 regular（網址相同）都回 parser 不符
+        """
         for case in MISMATCH_CASES:
             with self.subTest(case_name=case.name):
                 self.assert_mismatch(case)
@@ -1974,17 +1946,9 @@ class RegularClaimCase:
     now: int = REGULAR_CLAIM_NOW
 
 
-# 範例表「Claims of regular jobs」使用的舊一般任務：由照片函式的舊 create 建立，沒有 parser 欄位
-LEGACY_REGULAR_JOB = without_field(build_submitted_regular_job(), "parser")
-# 照片函式的舊 create 原樣寫出來的任務：沒有 parser 欄位，也沒有受理欄位（dispatch_confirmed_at、worker_claimed_at）
-PHOTO_FUNCTION_JOB = {
-    "job_id": REGULAR_JOB_ID,
-    "status": "processing",
-    "blog_url": REGULAR_BLOG_URL,
-    "result": None,
-    "created_at": AI_CREATED_AT,
-    "expires_at": AI_EXPIRES_AT,
-}
+# 範例表「Claims of regular jobs」使用的沒有 parser 欄位的任務：其他欄位和任務服務建立的一般任務相同；
+# 它和任何請求都不符，認領一律回 conflict
+REGULAR_JOB_WITHOUT_PARSER = without_field(build_submitted_regular_job(), "parser")
 
 # 範例表「Claims of regular jobs」的全部四列，順序與 spec 相同
 REGULAR_CLAIM_CASES = (
@@ -1996,11 +1960,11 @@ REGULAR_CLAIM_CASES = (
         written_job=claimed_job(build_submitted_regular_job(), REGULAR_CLAIM_NOW, TOKEN_A, REGULAR_REQUEST_ID),
     ),
     RegularClaimCase(
-        name="claim_a_job_without_a_parser_as_regular",
-        stored_job=LEGACY_REGULAR_JOB,
+        name="claim_a_job_without_a_parser_as_regular_is_a_conflict",
+        stored_job=REGULAR_JOB_WITHOUT_PARSER,
         request_parser="regular",
-        expected_error=None,
-        written_job=claimed_job(LEGACY_REGULAR_JOB, REGULAR_CLAIM_NOW, TOKEN_A, REGULAR_REQUEST_ID),
+        expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
+        written_job=None,
     ),
     RegularClaimCase(
         name="claim_a_regular_job_as_ai",
@@ -2018,17 +1982,10 @@ REGULAR_CLAIM_CASES = (
     ),
 )
 
-# 補充的一般任務認領情況：照片函式的舊 create 寫出來的舊任務原樣（期限是建立時間加 300 秒、沒有受理欄位）、
-# 同一個認領代號重送、不同代號、已結束的任務、逾期（一般任務與舊任務都寫一般任務的逾時訊息，舊任務仍然沒有 parser 欄位）、
-# 沒有 parser 欄位的舊任務被 ai 請求認領、parser 欄位是 null 或大小寫不同的值（不是「沒有 parser 欄位」）
+# 補充的一般任務認領情況：同一個認領代號重送、不同代號、已結束的任務、逾期（寫一般任務的逾時訊息）、
+# 沒有 parser 欄位的任務到了期限也先回 conflict（parser 的比對排在期限之前）、
+# parser 欄位是 null 或大小寫不同的值時回 conflict
 EXTRA_REGULAR_CLAIM_CASES = (
-    RegularClaimCase(
-        name="claim_a_job_exactly_as_the_photo_function_writes_it",
-        stored_job=PHOTO_FUNCTION_JOB,
-        request_parser="regular",
-        expected_error=None,
-        written_job=claimed_job(PHOTO_FUNCTION_JOB, REGULAR_CLAIM_NOW, TOKEN_A, REGULAR_REQUEST_ID),
-    ),
     RegularClaimCase(
         name="claim_a_regular_job_again_with_the_same_token",
         stored_job=build_claimed_regular_job(TOKEN_A),
@@ -2062,19 +2019,12 @@ EXTRA_REGULAR_CLAIM_CASES = (
         now=AI_EXPIRES_AT,
     ),
     RegularClaimCase(
-        name="claim_a_job_without_a_parser_exactly_at_the_deadline",
-        stored_job=LEGACY_REGULAR_JOB,
+        name="claim_a_job_without_a_parser_exactly_at_the_deadline_is_a_conflict",
+        stored_job=REGULAR_JOB_WITHOUT_PARSER,
         request_parser="regular",
-        expected_error=error_result("expired", EXPIRED_MESSAGE),
-        written_job=settled_job(LEGACY_REGULAR_JOB, AI_EXPIRES_AT, REGULAR_TIMEOUT_ERROR),
-        now=AI_EXPIRES_AT,
-    ),
-    RegularClaimCase(
-        name="claim_a_job_without_a_parser_as_ai",
-        stored_job=LEGACY_REGULAR_JOB,
-        request_parser="ai",
         expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
         written_job=None,
+        now=AI_EXPIRES_AT,
     ),
     RegularClaimCase(
         name="claim_a_job_whose_parser_is_null_as_regular",
@@ -2144,17 +2094,17 @@ class ClaimTest(WriteOperationTestCase):
     # spectra-scenario: backend-job-service / Claim a regular job
     # spectra-scenario: backend-job-service / Claim a regular job / Claims of regular jobs
     def test_claim_a_regular_job(self):
-        """範例表每一列各用一個全新的後端：parser 是 regular 的任務，和沒有 parser 欄位的舊任務（當成 regular），
-        都能用 regular 認領，認領後保存的舊任務仍然沒有 parser 欄位；用 ai 認領 regular 任務、用 regular 認領 AI 任務，
-        回 conflict 與 parser，任務維持原樣
+        """範例表每一列各用一個全新的後端：parser 是 regular 的任務能用 regular 認領；
+        沒有 parser 欄位的任務用 regular 認領、用 ai 認領 regular 任務、用 regular 認領 AI 任務，
+        都回 conflict 與 parser，任務維持原樣
         """
         for case in REGULAR_CLAIM_CASES:
             with self.subTest(case_name=case.name):
                 self.assert_regular_claim(case)
 
     def test_claim_the_other_regular_jobs(self):
-        """補充的一般任務認領情況：舊 create 原樣寫出的任務、同一個代號重送、不同代號、已結束、逾期（寫一般任務的逾時訊息），
-        以及 parser 欄位是 null 或大小寫不同的值時，不當成沒有 parser 欄位，回 conflict
+        """補充的一般任務認領情況：同一個代號重送、不同代號、已結束、逾期（寫一般任務的逾時訊息），
+        沒有 parser 欄位的任務到了期限也回 conflict、不寫入，以及 parser 欄位是 null 或大小寫不同的值時回 conflict
         """
         for case in EXTRA_REGULAR_CLAIM_CASES:
             with self.subTest(case_name=case.name):
@@ -2347,7 +2297,7 @@ class ResultCase:
 CLAIMED_BY_A = build_claimed_ai_job(TOKEN_A)
 # 範例表「Result outcomes」用的任務：處理中，已用認領代號 B 認領
 CLAIMED_BY_B = build_claimed_ai_job(TOKEN_B)
-# 補充情況用的任務：沒有 parser 的一般任務，已用認領代號 A 認領（寫回結果不看 parser）
+# 補充情況用的任務：沒有 parser 欄位的任務，已用認領代號 A 認領（寫回結果不看 parser）
 CLAIMED_REGULAR_JOB = build_regular_job(
     worker_claimed_at=STORED_CLAIM_AT, worker_claim_token=TOKEN_A, worker_request_id=STORED_REQUEST_ID
 )
@@ -3100,7 +3050,7 @@ class RuleErrorParserTest(WriteOperationTestCase):
 
     def test_carry_the_parser_of_the_stored_job(self):
         """claim、complete_claimed、fail_claimed、save_extraction_log_claimed 拋出三個例外時，都帶已保存任務的 parser：
-        字串原樣帶出，沒有 parser 欄位時是 None（不套用 regular）；逾期的例外在逾時結果寫入成功之後才拋出，
+        字串原樣帶出，沒有 parser 欄位時是 None；逾期的例外在逾時結果寫入成功之後才拋出，
         帶的是被寫成失敗的那個任務的 parser
         """
         finished_without_parser = settled_job(CLAIMED_REGULAR_JOB, 1_900_000_300, REGULAR_TIMEOUT_ERROR)
@@ -3115,12 +3065,12 @@ class RuleErrorParserTest(WriteOperationTestCase):
                 "ai",
             ),
             (
-                "claim_a_failed_job_without_a_parser",
-                build_regular_job(status="failed", result=failed_parse_result()),
+                "claim_a_failed_regular_job",
+                build_submitted_regular_job(job_id=AI_JOB_ID, status="failed", result=failed_parse_result()),
                 AI_CREATED_AT + 100,
                 lambda: service.claim(AI_JOB_ID, TOKEN_A, REQUEST_ID, "regular"),
                 JobNotProcessingError,
-                None,
+                "regular",
             ),
             (
                 "claim_an_expired_regular_job",

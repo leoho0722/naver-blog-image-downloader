@@ -11,7 +11,7 @@ HTTP 狀態碼與回應內容只在這個模組決定（打包規則 packager �
 - InvalidIndicesError（indices 有帶但不是整數陣列）回 400「照片選擇格式錯誤，請重新選擇照片後再試一次。」
 - JobNotFoundError（任務不存在）回 404「任務不存在」
 - JobNotReadyError（任務尚未完成或已失敗）回 409，訊息由 packager.service.rejection_message 依任務種類與狀態決定
-- MalformedJobError（AI 任務的資料格式錯誤）回 500「AI 任務資料格式錯誤，無法打包。」，並以 helper.debug_print 記下原因
+- MalformedJobError（任務資料格式錯誤）回 500「任務資料格式錯誤，無法打包。」，並以 helper.debug_print 記下原因
 - workers.ServiceThrottledError（任務服務沒有並行名額，只有 POST 會遇到）回 503「打包服務忙碌中，請稍後再試。」，
   並以 helper.debug_print 記下原因；這時還沒查快取、沒建立打包、沒派送 worker
 - get_status 成功：依打包狀態回 200（已完成時帶下載網址、檔案數與大小，處理中只帶 package_id 與 status）或 500（已失敗，帶 error）
@@ -178,9 +178,9 @@ def _handle_package_create(event: dict, context: Any) -> dict:
         # 任務尚未完成或已失敗（AI 任務含逾期收斂一直被搶先），依任務種類與已保存的狀態決定訊息
         return build_response(409, {"error": service.rejection_message(error.status, is_ai=error.is_ai)})
     except MalformedJobError as error:
-        # 任務文件的 AI 欄位無法解析（例如 expires_at）：不查快取、不派送 worker，也不回傳打包狀態
-        helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
-        return build_response(500, {"error": service.AI_PACKAGE_MALFORMED_MESSAGE})
+        # 任務文件的欄位無法解析（例如 expires_at）：不查快取、不派送 worker，也不回傳打包狀態
+        helper.debug_print(f"任務 {job_id} 的資料格式錯誤: {error}")
+        return build_response(500, {"error": service.PACKAGE_MALFORMED_MESSAGE})
     except ServiceThrottledError as error:
         # 任務服務沒有並行名額，這次呼叫沒有執行：不查快取、不建立打包、不派送 worker。
         # 稍後重送同一個請求有機會成功；其他服務層的失敗不在這裡處理，讓這次呼叫以函式錯誤結束

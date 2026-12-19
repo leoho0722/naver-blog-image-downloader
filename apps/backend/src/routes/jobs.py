@@ -145,8 +145,8 @@ class _SubmissionRequest:
 
 # 狀態查詢時，逾期的 AI 任務收斂寫入持續被別人搶先，請使用者稍後再查詢的訊息
 _AI_STATUS_CONFLICT_MESSAGE = "任務狀態更新發生競爭，請稍後重試。"
-# 狀態查詢時，AI 任務資料格式錯誤的訊息
-_AI_STATUS_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法查詢狀態。"
+# 狀態查詢時，任務資料格式錯誤的訊息
+_STATUS_MALFORMED_MESSAGE = "任務資料格式錯誤，無法查詢狀態。"
 
 
 def _job_status_response(job_id: str, *, extra_headers: dict[str, str] | None = None) -> dict:
@@ -162,7 +162,7 @@ def _job_status_response(job_id: str, *, extra_headers: dict[str, str] | None = 
 
     Returns:
         API Gateway 回應 dict（HTTP 200/404/500 含任務狀態；逾期收斂持續競爭回 503，
-        AI 任務資料格式錯誤回 500 且只帶 error）
+        任務資料格式錯誤回 500 且只帶 error）
     """
     try:
         job = job_service.get(job_id)
@@ -177,9 +177,9 @@ def _job_status_response(job_id: str, *, extra_headers: dict[str, str] | None = 
         helper.debug_print(f"Response: {response}")
         return response
     except MalformedJobError as error:
-        # 任務文件的 AI 欄位無法解析（例如 expires_at），不回傳任務狀態
-        helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
-        response = build_response(500, {"error": _AI_STATUS_MALFORMED_MESSAGE}, extra_headers=extra_headers)
+        # 任務文件的欄位無法解析（例如 expires_at），不回傳任務狀態
+        helper.debug_print(f"任務 {job_id} 的資料格式錯誤: {error}")
+        response = build_response(500, {"error": _STATUS_MALFORMED_MESSAGE}, extra_headers=extra_headers)
         helper.debug_print(f"Response: {response}")
         return response
 

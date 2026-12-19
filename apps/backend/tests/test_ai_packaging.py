@@ -40,7 +40,7 @@ PROCESSING_MESSAGE = "AI 解析尚未完成，請稍後再試。"
 # AI 任務已經失敗（含逾期）時，打包請求或 worker 保存的拒絕訊息
 FAILED_MESSAGE = "AI 解析已失敗，無法打包，請重新提交文章。"
 # AI 任務的到期時間無法解析時，打包請求或 worker 保存的錯誤訊息
-MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法打包。"
+MALFORMED_MESSAGE = "任務資料格式錯誤，無法打包。"
 # 打包請求的 indices 不是整數陣列時，預期收到的錯誤訊息
 INVALID_INDICES_MESSAGE = "照片選擇格式錯誤，請重新選擇照片後再試一次。"
 # 不是「整數陣列」的 indices：陣列裡混入字串、布林值、浮點數，以及整個不是陣列的字串與單一整數

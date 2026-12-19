@@ -73,8 +73,8 @@ MALFORMED_AI_JOB = {"job_id": JOB_ID, "status": "processing", "parser": "ai", "e
 CALLER_ENTRY_MESSAGE = "caller-entry"
 # 呼叫端在呼叫任務服務之後記下的那筆紀錄的訊息：證明呼叫之後呼叫端的 log 清單仍然可以繼續收集紀錄
 CALLER_LATER_ENTRY_MESSAGE = "caller-later-entry"
-# 任務服務記下 AI 欄位格式錯誤時，那筆紀錄訊息裡的關鍵字：用來認出任務服務自己的紀錄
-JOB_SERVICE_ENTRY_KEYWORD = "AI 欄位格式錯誤"
+# 任務服務記下資料格式錯誤時，那筆紀錄訊息裡的關鍵字：用來認出任務服務自己的紀錄
+JOB_SERVICE_ENTRY_KEYWORD = "資料格式錯誤"
 # 測試 complete 時固定的現在時間，早於共用任務案例 claimed_with_token 的期限（1900000480），
 # 這樣 complete 才會照常寫入結果，而不是因為逾期被拒絕
 NOW_BEFORE_EXPIRY = 1900000300
