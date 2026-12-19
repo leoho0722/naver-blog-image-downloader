@@ -392,7 +392,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
     - 照片函式的環境變數刪除 `S3_BUCKET_NAME` 與 `PACKAGER_FUNCTION_NAME`，只留 `DEBUG_MODE`（只有正式環境）與 `JOB_SERVICE_FUNCTION_NAME`
     - 刪除輸出 `PythonFunctionArn` 與匯出 `<環境>-PythonFunctionArn`：平台 1.3.1 之前 API Gateway 匯入它，平台 1.3.1 起沒有匯入方
     - 政策與函式的邏輯 ID、名稱都不變，CloudFormation 只更新政策內容與函式設定
-  - **預期的正式環境變更清單**：`PythonPolicy` 是 Modify；`PythonFunction` 是 Modify（映像與環境變數）；`PackagerFunction` 與 `JobServiceFunction` 是 Modify（映像）；輸出 `PythonFunctionArn` 被移除；沒有任何 `Replacement: True`
+  - **預期的正式環境變更清單**：`PythonPolicy` 是 Modify；`PythonFunction` 是 Modify（映像與環境變數）；`PackagerFunction` 與 `JobServiceFunction` 是 Modify（映像）；沒有任何 `Replacement: True`。CloudFormation 的變更集只列資源，不列輸出，所以輸出 `PythonFunctionArn` 的移除不在清單裡，部署之後以 `describe-stacks` 與 `list-exports` 確認它已消失
   - **合併前提**：正式環境已部署平台 1.3.1，合併前確認 `prod-PythonFunctionArn` 沒有匯入方（`naver-readonly` 沒有 `ListImports` 權限，做法見 `infra/README.md` 的「刪除照片函式轉送與路由、收回權限的部署」）；CloudFormation 不允許移除仍被匯入的匯出，沒確認就合併，更新會失敗並回滾。後端 3.0.0 起的照片函式程式已不讀寫 S3、不呼叫自己、不呼叫打包服務，所以同一次 stack 更新裡程式與權限不同時生效也沒關係
   - **合約測試**（`infra/contract/shared/photo_resources_test.go`）：新增 `TestPhotoFunctionRoleAllowsOnlyJobServiceInvoke`，嚴格比對照片函式的政策與角色只有 `LambdaJobServiceInvoke`，多出任何 S3 動作或多出任何可呼叫的函式都會失敗；`TestPhotoResourcesExports` 只剩兩個輸出（`PackagerFunctionArn`、`JobServiceFunctionArn`）
   - **回復與兩條回復下限**（細節見 `infra/README.md` 的「回復的下限」）：只 revert 這個 PR 並 bump 後端 patch（版號要比 3.0.2 新，見「標準回復」），就回到 3.0.1 的程式與模板，權限與匯出都回來，可以安全回復。要回到 04 之前的 Python（後端 3.0.0 以前），要依序先 revert 這個 PR，再把平台回復到 1.3.0（05 之前），最後才回復 Python。這個 PR 部署之後：(1) 平台不能低於 `platform-v1.3.1`，1.3.0 的模板匯入 `PythonFunctionArn`，而這個匯出已不存在，部署會失敗；(2) `prod-photo-resources` 的映像不能低於 `backend-v2.5.0`，除了平台 1.3.1 寫下的理由（見上一項），還有照片函式已沒有任何 `jobs/*` 權限，2.5.0 之前的擷取 worker 直接讀寫 `jobs/`，會被 S3 以 `AccessDenied` 擋下

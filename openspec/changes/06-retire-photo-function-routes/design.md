@@ -197,7 +197,7 @@
 **演練**（測試環境）：
 
 - **前提**：`test-api-gateway` 已是 05 的版本，以 `aws cloudformation list-imports --export-name test-PythonFunctionArn` 確認沒有匯入方。
-- **部署**：以 Deploy Test 部署分支（建置並推送映像；模板仍取自 `main`），結束後執行 `gh workflow disable deploy-test.yml`。再以 `naver-test-deployer` 用分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立變更清單、說明後執行，`PythonImageUri` 沿用剛部署的值。不做這一步，測試環境的照片函式仍保有舊的權限與匯出，演練看不到收回權限的效果。預期變更清單：`PythonPolicy`（Modify）、`PythonFunction`（Modify，環境變數）與輸出 `PythonFunctionArn` 的移除；映像已由 Deploy Test 換好，所以沒有映像的變更（正式的預覽換成新映像，另外有三支函式的映像）。
+- **部署**：以 Deploy Test 部署分支（建置並推送映像；模板仍取自 `main`），結束後執行 `gh workflow disable deploy-test.yml`。再以 `naver-test-deployer` 用分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立變更清單、說明後執行，`PythonImageUri` 沿用剛部署的值。不做這一步，測試環境的照片函式仍保有舊的權限與匯出，演練看不到收回權限的效果。預期變更清單：`PythonPolicy`（Modify）與 `PythonFunction`（Modify，環境變數）兩項；映像已由 Deploy Test 換好，所以沒有映像的變更（正式的預覽換成新映像，另外有三支函式的映像）。CloudFormation 的變更集只列資源，不列輸出，輸出的移除在執行後以 `describe-stacks` 的 Outputs 與 `list-exports` 確認 `test-PythonFunctionArn` 已消失。
 - **操作**：用 Claude in Chrome 從本機 Web 開發伺服器（指向測試 API）完成：
   - 一般任務與 AI 任務各一次，看相簿、全部下載（ZIP 只存到 scratchpad）。
   - 一篇不存在的文章。
@@ -210,7 +210,7 @@
 **合併前**：
 
 - 以 `naver-readonly` 確認 `prod-PythonFunctionArn` 沒有匯入方，以及 `platform-v1.3.1` 的 Platform CD run 成功。
-- 比照 `infra/README.md` 的發版檢查清單預覽 `prod-photo-resources` 的變更清單（`PythonImageUri` 換成演練時建置的映像），預期只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，映像與環境變數）、`PackagerFunction` 與 `JobServiceFunction`（Modify，映像）與輸出 `PythonFunctionArn` 的移除，沒有 `Replacement: True`。
+- 比照 `infra/README.md` 的發版檢查清單預覽 `prod-photo-resources` 的變更清單（`PythonImageUri` 換成演練時建置的映像），預期只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，映像與環境變數）、`PackagerFunction` 與 `JobServiceFunction`（Modify，映像），沒有 `Replacement: True`。變更集不列輸出，`PythonFunctionArn` 的移除在合併、Backend CD 部署之後，以 `naver-readonly` 的 `describe-stacks` 與 `list-exports` 確認。
 
 **上線後**（正式確認）：
 

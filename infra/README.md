@@ -870,11 +870,11 @@ change `06-retire-photo-function-routes`（後端 3.0.2，Python patch，#69 路
   - `PythonPolicy`：Modify。
   - `PythonFunction`：Modify（映像與環境變數）。
   - `PackagerFunction` 與 `JobServiceFunction`：Modify（映像）。
-  - 輸出 `PythonFunctionArn` 被移除。
   - 沒有任何 `Replacement: True`，也不應出現其他資源。
+  - CloudFormation 的變更集只列資源，不列輸出，所以輸出 `PythonFunctionArn` 的移除不會出現在清單裡；合併、Backend CD 部署之後，以 `naver-readonly` 執行 `describe-stacks`（看 `prod-photo-resources` 的 Outputs）與 `list-exports`，確認 `prod-PythonFunctionArn` 已消失。
 - **測試環境的演練**：Deploy Test 的模板一律取自 `main`，用它部署分支不會套用這次的模板，所以部署要分兩步（下面第 2 項：先以 Deploy Test 換映像，再以分支的模板更新 stack）。演練的步驟：
   1. 確認 `test-api-gateway` 已套用平台 1.3.1，而且 `test-PythonFunctionArn` 沒有匯入方（上面的指令）。
-  2. 以 Deploy Test 部署分支（建置並推送映像；模板仍取自 `main`），結束後執行 `gh workflow disable deploy-test.yml`，避免演練到一半被別的部署蓋掉；再以 `naver-test-deployer`，用分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立 `test-photo-resources` 的變更清單，`PythonImageUri` 沿用剛部署的值（做法見「本機部署測試環境」的「之後的更新」），說明後執行。不做這一步，測試環境的照片函式仍保有舊的權限與匯出，演練看不到收回權限的效果。變更清單預期只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，環境變數）與輸出 `PythonFunctionArn` 的移除：映像已由 Deploy Test 換好，所以不像正式的預覽那樣有三支函式的映像變更。
+  2. 以 Deploy Test 部署分支（建置並推送映像；模板仍取自 `main`），結束後執行 `gh workflow disable deploy-test.yml`，避免演練到一半被別的部署蓋掉；再以 `naver-test-deployer`，用分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立 `test-photo-resources` 的變更清單，`PythonImageUri` 沿用剛部署的值（做法見「本機部署測試環境」的「之後的更新」），說明後執行。不做這一步，測試環境的照片函式仍保有舊的權限與匯出，演練看不到收回權限的效果。變更清單預期只有 `PythonPolicy`（Modify）與 `PythonFunction`（Modify，環境變數）兩項：映像已由 Deploy Test 換好，所以不像正式的預覽那樣有三支函式的映像變更；輸出的移除不會列在變更集裡，執行後以 `describe-stacks` 的 Outputs 與 `list-exports` 確認 `test-PythonFunctionArn` 已消失。
   3. 用 Claude in Chrome 從本機 Web 開發伺服器（指向測試 API）完成一般任務與 AI 任務、相簿、全部下載（ZIP 只存到 scratchpad），以及一篇不存在的文章；另以測試部署者 profile 直接呼叫照片函式的三種事件（API Gateway 形狀的事件、字串 `"requestContext http"`、`{"requestContext": "http"}`）與打包服務的 `{"op": "get_package", "package_id": "p1"}`。
   4. 要確認：兩種任務都 `completed`、打包完成；直接呼叫的事件都回 `null`，各留一行 `event_ignored`，沒有錯誤；照片函式日誌群組沒有 `AccessDenied` 與錯誤；任務服務沒有錯誤，`job_result_ignored`（`op = "complete"`）與 `job_result_failed` 都是 0 筆。照片函式的 Init Duration 與 Max Memory Used 另外記錄，和平台 1.3.1 演練時的數字並列（匯入的模組變少，預期 Init Duration 下降，這是推論，以量到的數字為準）。
   5. 記錄比照 `02-switch-go-to-job-service` 任務 1.8 的 14 項清單（不含閒置測試與 GIF），寫在這個 change 的 `tasks.md` 對應任務下方；帳號 ID、API ID、ARN、預先簽名網址一律遮蔽。
@@ -883,7 +883,8 @@ change `06-retire-photo-function-routes`（後端 3.0.2，Python patch，#69 路
   2. 照片函式的日誌群組沒有 `AccessDenied`、`event_ignored` 與錯誤：正式環境沒有任何東西會送擷取 worker 以外的事件給照片函式，出現 `event_ignored` 代表有人直接呼叫或設定錯誤。
   3. 任務服務沒有錯誤，兩個 Logs Insights 查詢都是 0 筆：被丟掉的付費結果（`job_result_ignored`，`op = "complete"`，`reason` 是 `expired`，或是 `not_processing` 且 `status` 是 `failed`；AI 任務加 `parser = "ai"`）與 `job_result_failed`（查詢與意義見 [`apps/backend/CLAUDE.md`](../apps/backend/CLAUDE.md) 的「觀察被丟掉的付費結果」）。
   4. 三支函式的 `Errors`、`Throttles`，以及任務服務的 `AsyncEventsDropped` 沒有異常。
-  5. 確認紀錄寫在這個 change 的 `tasks.md` 對應任務下方。
+  5. 以 `naver-readonly` 執行 `describe-stacks` 與 `list-exports`，`prod-photo-resources` 的輸出與帳戶的匯出都沒有 `PythonFunctionArn`（變更集不列輸出，所以要在部署之後確認）。
+  6. 確認紀錄寫在這個 change 的 `tasks.md` 對應任務下方。
 - **回復**：revert 這個 PR，並把後端版號改成比最新的 `backend-v*` tag 更新的 patch（3.0.2 之後沒有別的版本時是 3.0.3，在 `apps/backend` 執行 `uv version 3.0.3`；revert 之後檔案裡是 3.0.1，它已有 tag，沿用會被 Backend CD 略過，不要用 `uv version --bump patch`，見「標準回復」），Backend CD 就會以 3.0.1 的程式與模板部署，權限與匯出都會回來。這樣回復是安全的。
   - **要回到後端 3.0.0 以前（04 之前，照片函式還處理 `POST /api/photos` 與舊 action）要依序三步**：先 revert 這個 PR（讓 `PythonFunctionArn` 匯出與照片函式的權限回來）；再把 `prod-api-gateway` 回復到 `platform-v1.3.0`（05 之前，`POST /api/photos` 才會回到照片函式，做法見「平台的緊急回復」與「API Gateway 改接任務服務的部署」的「回復」）；最後才回復 Python。順序顛倒會失敗：這個 PR 還在時回復平台，`platform-v1.3.0` 的模板匯入已不存在的 `PythonFunctionArn`，部署會失敗。
   - **這個 PR 部署之後的兩條下限**（細節見「回復的下限」）：平台不能低於 `platform-v1.3.1`；`prod-photo-resources` 的映像不能低於 `backend-v2.5.0`，除了平台 1.3.1 寫下的理由（`backend-v2.4.1` 的任務服務與擷取 worker 對不上），還有照片函式已沒有任何 `jobs/*` 權限：`backend-v2.5.0` 之前的擷取 worker 直接讀寫 `jobs/`，會被 S3 以 `AccessDenied` 擋下。

@@ -232,7 +232,7 @@
   - **遮蔽**：紀錄中的帳號 ID、API ID、ARN、預先簽名網址一律遮蔽。
 
   驗證：
-  - 測試環境的變更清單只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify）與輸出 `PythonFunctionArn` 的移除，沒有 `Replacement: True`。
+  - 測試環境的變更清單只有 `PythonPolicy`（Modify）與 `PythonFunction`（Modify）兩項，沒有 `Replacement: True`；執行後 `test-photo-resources` 的輸出與 `list-exports` 都沒有 `PythonFunctionArn`（變更集只列資源，不列輸出）。
   - 兩種任務都 `completed`、打包完成。
   - 直接呼叫的四個事件都回 `null`，各留一行 `event_ignored`，沒有錯誤。
   - 照片函式日誌群組沒有 `AccessDenied` 與錯誤。
@@ -287,7 +287,7 @@
 
   驗證：
   - 兩項確認都成立。
-  - 變更清單只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，映像與環境變數）、`PackagerFunction` 與 `JobServiceFunction`（Modify，映像）與輸出 `PythonFunctionArn` 的移除，沒有 `Replacement: True`。
+  - 變更清單只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，映像與環境變數）、`PackagerFunction` 與 `JobServiceFunction`（Modify，映像），沒有 `Replacement: True`（變更集只列資源，輸出的移除在 2.3 部署後確認）。
 
   **確認紀錄（2026-12-19 UTC）**：
 
@@ -319,6 +319,7 @@
   - 照片函式日誌群組沒有 `AccessDenied`、`event_ignored` 與錯誤。
   - 任務服務沒有錯誤，兩個 Logs Insights 查詢都是 0 筆。
   - 三支函式的 `Errors`、`Throttles` 與任務服務的 `AsyncEventsDropped` 沒有異常。
+  - `prod-photo-resources` 的輸出與 `list-exports` 都沒有 `PythonFunctionArn`（以 `naver-readonly` 確認）。
 
 ## 3. 進度記錄
 
