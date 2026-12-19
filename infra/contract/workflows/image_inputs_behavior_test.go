@@ -446,6 +446,62 @@ func TestDeployComponentValidateInputsRejectsBadImageSourcePaths(t *testing.T) {
 	}
 }
 
+// requireStackImageMismatchRejected 確認驗證輸入的步驟因為映像輸入與 stacks 的映像參數對不上而失敗：
+// 結束碼不是 0、標準輸出剛好一行 ::error::，而且那一行寫出 wantMessage (這種不一致的失敗訊息裡一段穩定的文字)。
+func requireStackImageMismatchRejected(t *testing.T, result scriptResult, wantMessage string) {
+	t.Helper()
+	if result.ExitCode == 0 {
+		t.Fatalf("映像輸入與 stacks 的映像參數對不上時，驗證輸入的步驟必須失敗，實際卻以結束碼 0 結束：%v", result)
+	}
+	requireOutputLines(t, result, validateErrorCommand)
+	requireContains(t, result.Stdout[0], "失敗訊息", wantMessage)
+}
+
+// TestDeployComponentValidateInputsRejectsImageStackMismatch 實際執行驗證輸入的步驟，確認映像輸入與 stacks 的映像參數對得上。兩種對不上的設定都要在建置之前失敗：
+//   - 三個映像輸入都填 (有映像，映像來源給合法的值)，卻沒有任何 stack 接收映像參數 (stacks 最後一欄都留空)：建好的映像不會被部署；
+//   - 三個映像輸入都不填 (沒有映像，映像來源留空)，卻有 stack 接收映像參數 (stacks 最後一欄有填)：沒有映像可以傳給它。
+//
+// 其餘輸入都給合法的值，所以失敗只可能來自這個不一致。每個案例都要結束碼非 0、標準輸出剛好一行 ::error::，而且那一行寫出這種不一致的說明；
+// 只比對其中一段穩定的文字，不比對整句措辭。三個都填的案例一定要給合法的 IMAGE_SOURCE_PATHS，讓失敗只能來自 stack 不一致：若映像來源不合法，失敗就可能來自映像來源，無法確定測到的是哪一條規則。
+func TestDeployComponentValidateInputsRejectsImageStackMismatch(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("找不到 bash，無法執行 workflow 步驟的腳本，略過這個行為測試：%v", err)
+	}
+	script := loadValidateInputsStep(t)
+
+	// cases 是兩種映像輸入與 stacks 對不上的設定，每個案例的 stacks 都刻意和映像輸入不一致
+	cases := []struct {
+		// name 是子測試名稱，說明三個映像輸入是填還是不填，以及 stacks 的映像參數哪一邊對不上。
+		name string
+		// withImage 表示三個映像輸入都填 (有映像)；false 是三個都不填 (沒有映像)。
+		withImage bool
+		// stacks 是這個案例的 stacks 寫法：有映像時用沒有 stack 接收映像參數的寫法，沒有映像時用有的寫法。
+		stacks validateInputsStacks
+		// wantMessage 是失敗訊息裡一定要有的一段文字，取自這種不一致各自的說明，只比對這段。
+		wantMessage string
+	}{
+		{"all_three_image_inputs_without_stack_image_parameter", true, stacksWithoutImage, "至少要有一個 stack 接收映像參數"},
+		{"no_image_inputs_with_stack_image_parameter", false, stacksWithImage, "不能有 stack 接收映像參數"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			// env 是驗證輸入的步驟與 workflow 層級的環境變數：其餘輸入都是合法的值，STACKS 是這個案例的 stacks
+			env := validateInputsStepEnv(c.stacks.stacks)
+			// image 是三個映像輸入 (workflow 層級的 env)：有映像時都填合法的值，沒有映像時都是空字串
+			image := map[string]string{dockerfileEnvName: "", buildContextEnvName: "", imageNameEnvName: ""}
+			if c.withImage {
+				image = map[string]string{dockerfileEnvName: validDockerfile, buildContextEnvName: validBuildContext, imageNameEnvName: validImageName}
+				// 有映像時映像來源給合法的值，好讓失敗只來自 stack 不一致；沒有映像時維持空字串 (validateInputsStepEnv 的預設值)
+				env[imageSourcePathsEnvName] = validImageSourcePaths
+			}
+			maps.Copy(env, image)
+			result, _ := runValidateInputsWithOutput(t, bash, script, env, nil)
+			requireStackImageMismatchRejected(t, result, c.wantMessage)
+		})
+	}
+}
+
 // requireDeployContentPaths 確認步驟寫進 GITHUB_OUTPUT 的輸出裡有 deploy_content_paths，而且每一行依序剛好是 want (沒有空白行，不多也不少)。
 func requireDeployContentPaths(t *testing.T, outputs map[string]string, want []string) {
 	t.Helper()

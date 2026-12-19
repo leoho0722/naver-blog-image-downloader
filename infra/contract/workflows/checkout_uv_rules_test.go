@@ -11,9 +11,10 @@ import (
 
 // 這個檔案放「checkout 與 uv 安裝」這一類的 CI workflow 檢查規則：
 // checkout 不能把推送用的 token 留在 .git/config (persist-credentials: false)，
-// 檢查用的 checkout 要取 PR 分支最新的 commit，
+// 自動修正相關的檢查用 checkout 要取 PR 分支最新的 commit，
+// 會擋住部署的必要檢查 job 的 checkout 只能取觸發這次 CI 的 commit (不設 repository，ref 不寫或逐字是 ${{ github.sha }})，
 // 還有 uv sync 一律帶 --locked，依鎖定檔安裝。
-// Backend CI 與 Backend Go CI 共用，每條規則都有對應的表格測試。
+// 各條 CI 共用，每條規則都有對應的表格測試。
 
 // headCommitRef 是檢查用的 checkout 必須設的 ref (多餘的空白與換行壓成一個空格之後比對)：
 // PR 觸發時取 PR 分支最新的 commit，也就是自動修正 job 會修改的版本；push 與手動執行時沒有 PR，退回觸發的 commit。
@@ -86,6 +87,47 @@ func requireCheckoutsPullRequestHead(t *testing.T, workflow *contract.Workflow, 
 	t.Helper()
 	steps := jobSteps(t, mustJob(t, workflow, jobName), jobName)
 	for _, problem := range headCheckoutProblems(steps) {
+		t.Errorf("job %s：%s", jobName, problem)
+	}
+}
+
+// triggeringCommitRef 是必要檢查的 checkout 唯一可以明寫的 ref (逐字比對，不壓空白)：
+// 它就是觸發這次 CI 的 commit；PR 觸發時是 PR 合併進目標分支之後的暫時 commit，push 與手動執行時是推送或選定的那個 commit。
+// 不寫 ref 時 actions/checkout 的預設值也是同一個 commit，所以「不寫」與「寫這一行」等價。
+const triggeringCommitRef = "${{ github.sha }}"
+
+// requiredCheckoutProblems 檢查步驟清單裡的 actions/checkout 步驟，回傳所有不符之處 (全部符合時是空清單)：
+// 至少要有一個 checkout；每一個都不能設 repository，ref 只能不寫，或逐字等於 triggeringCommitRef。
+// 必要檢查 (會擋住部署的 CI job) 要測的是觸發這次 CI 的 commit：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過。
+// 不接受 headCommitRef：它在 PR 上取的是 PR 分支自己的最新 commit，不是 CI 該測的合併結果；只接受兩種寫法，看守最簡單。
+// 問題訊息只寫步驟位置與名稱 (名稱經過 redactDigits)，不印 ref 與 repository 的值。
+func requiredCheckoutProblems(steps []stepView) []string {
+	var problems []string
+	checkouts := 0
+	for _, step := range steps {
+		if !strings.HasPrefix(step.Uses, "actions/checkout@") {
+			continue
+		}
+		checkouts++
+		if ref, set := step.With["ref"]; set && ref != triggeringCommitRef {
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 的 checkout 的 ref 只能不寫，或逐字是 %s：必要檢查要測觸發這次 CI 的 commit，設了別的 ref 就會改測別的版本，CI 通過不代表觸發的 commit 通過 (為避免把值印進記錄，這裡不列出實際的 ref)", step.Index+1, redactDigits(step.Name), triggeringCommitRef))
+		}
+		if _, set := step.With["repository"]; set {
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 的 checkout 不能設 repository：必要檢查要測本 repo 觸發這次 CI 的 commit，指向別的 repo 就會改測別處的程式，CI 通過不代表觸發的 commit 通過 (為避免把值印進記錄，這裡不列出實際的 repository)", step.Index+1, redactDigits(step.Name)))
+		}
+	}
+	if checkouts == 0 {
+		problems = append(problems, "沒有 checkout 步驟，就讀不到要檢查的程式，掃描範圍不對的話，檢查的 commit 是否正確等於沒有做")
+	}
+	return problems
+}
+
+// requireCheckoutsUseTriggeringCommit 確認 workflow 裡 jobName 這個 job 至少有一個 checkout，而且每一個都只取觸發這次 CI 的 commit：
+// 不設 repository，ref 不寫或逐字是 triggeringCommitRef (見 requiredCheckoutProblems)。只套用在會擋住部署的必要檢查 job 上。
+func requireCheckoutsUseTriggeringCommit(t *testing.T, workflow *contract.Workflow, jobName string) {
+	t.Helper()
+	steps := jobSteps(t, mustJob(t, workflow, jobName), jobName)
+	for _, problem := range requiredCheckoutProblems(steps) {
 		t.Errorf("job %s：%s", jobName, problem)
 	}
 }
@@ -217,6 +259,97 @@ func TestHeadCheckoutProblems(t *testing.T) {
 	}
 	for _, c := range cases {
 		expectProblem(t, c.name, headCheckoutProblems(c.steps), c.wantProblem)
+	}
+}
+
+// requiredCheckoutCase 是 TestRequiredCheckoutProblems 的一組步驟與預期結果。
+type requiredCheckoutCase struct {
+	// name 是案例名稱，只用在失敗訊息。
+	name string
+	// steps 是 job 的步驟。
+	steps []stepView
+	// wantProblems 是預期回報的問題總數；0 表示預期通過。
+	wantProblems int
+	// wantText 是預期的問題裡必須含有的文字；空字串表示不檢查 (預期通過的案例也是空字串)。
+	wantText string
+	// forbiddenTexts 是任何一則問題都不能含有的文字：設定的 ref 與 repository 的值，確認訊息沒有把值印出來。
+	forbiddenTexts []string
+}
+
+// TestRequiredCheckoutProblems 確認必要檢查的 checkout 的規則：至少一個 checkout，每一個都不能設 repository，
+// ref 只能不寫或逐字是 ${{ github.sha }} (觸發這次 CI 的 commit)，其餘都不通過；問題訊息要指出步驟位置與名稱，而且不印 ref 與 repository 的值。
+// 反例有：ref 是分支名稱 (main)、ref 是 github.head_ref、ref 是 headCommitRef (PR 分支最新的 commit，必要檢查不接受)、
+// ref 只差空白或換行 (不壓空白，逐字比對)、設了 repository、兩項都不符 (回報兩個問題)、第二個 checkout 不符、完全沒有 checkout (含只有其他 action、run 裡提到 actions/checkout)；
+// 正例有：with 沒有 ref、with 只有 persist-credentials、checkout 沒有 with、ref 逐字是 ${{ github.sha }}、兩個 checkout 都設對；
+// 另外其他 action (非 checkout) 設了 ref 與 repository 不算。
+func TestRequiredCheckoutProblems(t *testing.T) {
+	// 以下幾個值是反例的 ref 與 repository，也是 forbiddenTexts 要確認「沒被印出來」的內容
+	const (
+		// distinctiveRef 是特別挑過的 ref：含 12 位連續數字，不會撞到訊息裡的說明文字，印出來就一定看得到。
+		distinctiveRef = "refs/heads/release-123456789012"
+		// pullRequestHeadRepository 是 PR 來源 repo 的運算式，常見於把 checkout 指向 fork 的寫法。
+		pullRequestHeadRepository = "${{ github.event.pull_request.head.repo.full_name }}"
+	)
+	checkout := func(name string, with map[string]string) stepView {
+		return stepView{Name: name, Uses: "actions/checkout@v6", With: with}
+	}
+	cases := []requiredCheckoutCase{
+		// 正例
+		{"with 沒有 ref", []stepView{checkout("Checkout code", map[string]string{"persist-credentials": "false"})}, 0, "", nil},
+		{"checkout 沒有 with", []stepView{checkout("Checkout code", nil)}, 0, "", nil},
+		{"ref 逐字是 github.sha", []stepView{checkout("Checkout code", map[string]string{"ref": triggeringCommitRef, "persist-credentials": "false"})}, 0, "", nil},
+		{"兩個 checkout 都設對，還有別的步驟", []stepView{
+			checkout("Checkout code", map[string]string{"ref": triggeringCommitRef}),
+			{Name: "Set up uv", Uses: "astral-sh/setup-uv@v10.4.2"},
+			checkout("Checkout other", map[string]string{"persist-credentials": "false"}),
+		}, 0, "", nil},
+		{"其他 action 設了 ref 與 repository 不算", []stepView{
+			checkout("Checkout code", map[string]string{"persist-credentials": "false"}),
+			{Name: "Other action", Uses: "example/other@v1", With: map[string]string{"ref": distinctiveRef, "repository": pullRequestHeadRepository}},
+		}, 0, "", nil},
+
+		// 反例：ref 與 repository
+		{"ref 是分支名稱 main", []stepView{checkout("Checkout code", map[string]string{"ref": "main"})}, 1, "第 1 個步驟 (Checkout code) 的 checkout 的 ref 只能不寫", []string{"main"}},
+		{"ref 是 github.head_ref", []stepView{checkout("Checkout code", map[string]string{"ref": "${{ github.head_ref }}"})}, 1, "第 1 個步驟 (Checkout code) 的 checkout 的 ref 只能不寫", []string{"head_ref"}},
+		{"ref 是 headCommitRef (PR 分支最新的 commit，必要檢查不接受)", []stepView{checkout("Checkout code", map[string]string{"ref": headCommitRef})}, 1, "第 1 個步驟 (Checkout code) 的 checkout 的 ref 只能不寫", []string{"pull_request", "head.sha"}},
+		{"ref 只差空白 (不壓空白，逐字比對)", []stepView{checkout("Checkout code", map[string]string{"ref": "${{  github.sha }}"})}, 1, "的 ref 只能不寫", []string{"${{  github.sha }}"}},
+		{"ref 尾端多一個換行", []stepView{checkout("Checkout code", map[string]string{"ref": triggeringCommitRef + "\n"})}, 1, "的 ref 只能不寫", nil},
+		{"ref 是空字串", []stepView{checkout("Checkout code", map[string]string{"ref": ""})}, 1, "的 ref 只能不寫", nil},
+		{"ref 含連續數字，值不能被印出來", []stepView{checkout("Checkout code", map[string]string{"ref": distinctiveRef})}, 1, "的 ref 只能不寫", []string{distinctiveRef, "123456789012", "release-"}},
+		{"設了 repository", []stepView{checkout("Checkout code", map[string]string{"repository": pullRequestHeadRepository})}, 1, "第 1 個步驟 (Checkout code) 的 checkout 不能設 repository", []string{"pull_request", "full_name"}},
+		{"repository 是空字串", []stepView{checkout("Checkout code", map[string]string{"repository": ""})}, 1, "不能設 repository", nil},
+		{"ref 與 repository 都不符，各回報一個問題", []stepView{checkout("Checkout code", map[string]string{"ref": distinctiveRef, "repository": pullRequestHeadRepository})}, 2, "不能設 repository", []string{distinctiveRef, "123456789012", "pull_request"}},
+		{"第二個 checkout 不符", []stepView{
+			checkout("Checkout code", map[string]string{"ref": triggeringCommitRef}),
+			{Index: 1, Name: "Checkout other", Uses: "actions/checkout@v6", With: map[string]string{"ref": "${{ github.head_ref }}"}},
+		}, 1, "第 2 個步驟 (Checkout other)", []string{"head_ref"}},
+
+		// 反例：沒有 checkout
+		{"沒有任何步驟", nil, 1, "沒有 checkout 步驟", nil},
+		{"只有其他 action", []stepView{{Name: "Set up uv", Uses: "astral-sh/setup-uv@v10.4.2", With: map[string]string{"ref": triggeringCommitRef}}}, 1, "沒有 checkout 步驟", nil},
+		{"run 裡提到 actions/checkout 不算", []stepView{{Name: "說明", Run: "echo actions/checkout@v6"}}, 1, "沒有 checkout 步驟", nil},
+	}
+	for _, c := range cases {
+		problems := requiredCheckoutProblems(c.steps)
+		if len(problems) != c.wantProblems {
+			t.Errorf("案例「%s」：預期 %d 個問題，實際是 %d 個 (%q)", c.name, c.wantProblems, len(problems), problems)
+		}
+		if c.wantText != "" {
+			expectProblem(t, c.name, problems, c.wantText)
+		}
+		for _, problem := range problems {
+			for _, forbidden := range c.forbiddenTexts {
+				if strings.Contains(problem, forbidden) {
+					t.Errorf("案例「%s」：問題訊息不能印出 ref 或 repository 的值，但含有 %q：%q", c.name, forbidden, problem)
+				}
+			}
+		}
+	}
+
+	// 步驟名稱含 6 位以上的連續數字時要遮蔽，而且步驟位置仍然是看得到的
+	problems := requiredCheckoutProblems([]stepView{{Index: 3, Name: "Checkout 123456789012", Uses: "actions/checkout@v6", With: map[string]string{"ref": "main"}}})
+	if len(problems) != 1 || !strings.Contains(problems[0], "第 4 個步驟 (Checkout <連續數字>)") || strings.Contains(problems[0], "123456789012") {
+		t.Errorf("步驟名稱裡的連續數字必須被遮蔽，並且指出是第 4 個步驟：實際的問題是 %q", problems)
 	}
 }
 

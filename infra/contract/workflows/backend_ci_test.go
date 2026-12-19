@@ -33,12 +33,14 @@ const backendCIDockerfile = "apps/backend/Dockerfile"
 // backendCIBuildDirectory 是 image job 的建置目錄 (docker build 的最後一個參數)，以 repo 根目錄起算。
 const backendCIBuildDirectory = "apps/backend"
 
-// backendCISharedPackages 是 Backend CI 模板檢查 job 在 infra/contract 執行 go test 必須依序列出的套件，不多也不少：
-// 根套件 (.) 與共用模板的一致性檢查 (shared 子套件)。
+// backendCIContractPackages 是 Backend CI 模板檢查 job 在 infra/contract 執行 go test 必須依序列出的套件，不多也不少：
+// 根套件 (.)、共用模板的一致性檢查 (shared 子套件) 與平台的一致性檢查 (platform 子套件)。
 // 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測；Backend CD 只等 Backend CI，
 // 這些自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以 Backend CI 也要執行根套件 (觸發路徑本來就含根套件的檔案)。
-// 其他子套件由 Infra CI、Platform CI 與各自的 CI 負責。
-var backendCISharedPackages = []string{".", "./shared"}
+// platform 子套件是跨發版線的檢查：它比對 photo-resources 與 AI 解析器、photo-storage 的 export 名稱 (名稱衝突與 API Gateway 的匯入對照)，
+// 只改 photo-resources 的 export 時，Backend CD 部署前就會跑到它；Platform CI 與 Backend Go CI 也各自執行同一個套件。
+// 其他子套件由 Infra CI 與各自的 CI 負責。
+var backendCIContractPackages = []string{".", "./shared", "./platform"}
 
 // backendCISetupUVActionPrefix 是安裝 uv 的 action (astral-sh/setup-uv) 在步驟 uses 的開頭，含 @ 才不會誤認名稱只是前綴相同的其他 action。
 const backendCISetupUVActionPrefix = "astral-sh/setup-uv@"
@@ -235,19 +237,25 @@ func TestBackendCITriggerPaths(t *testing.T) {
 	}
 }
 
+// spectra-scenario: delivery-pipelines / Run the cross-line checks in each CI
+// spectra-scenario: delivery-pipelines / Run the cross-line checks in each CI / cross-line checks by CI
+//
 // TestBackendCITemplateChecksJob 確認 Backend CI 的模板檢查 job：
 // 只有 contents: read 權限、checkout 不保存憑證、沒有 environment 與 secret；
 // 以 cfn-lint 檢查 photo-resources 模板 (而且只檢查它)：執行 cfn-lint 的步驟，run 去掉前後空白、把反斜線續行接回一行之後必須逐字等於 cfn-lint infra/photo-resources.yaml
 // (不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 exactRunProblem)，而且實際在 repo 根目錄執行；
 // cfn-lint 的安裝方式與版本不在這裡看守，由 TestSetupCfnLintActionPinsOneVersion、TestTemplateLintJobsUseSetupCfnLintAction 與 TestWorkflowsDoNotInstallCfnLintDirectly 負責；
 // 並在 infra/contract 目錄執行 go test：整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，
-// 指令與步驟的 run 都逐字等於 go test -race -count=1 . ./shared
+// 指令與步驟的 run 都逐字等於 go test -race -count=1 . ./shared ./platform
 // (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；run 也不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，Go 版本取自 infra/contract/go.mod；
 // go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
-// 兩個步驟的工作目錄都以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)。
+// 兩個步驟的工作目錄都以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)；
+// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
 func TestBackendCITemplateChecksJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	job := mustJob(t, workflow, backendCITemplatesJob)
+	// 模板檢查與契約測試是 Backend CD 部署前的必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
+	requireCheckoutsUseTriggeringCommit(t, workflow, backendCITemplatesJob)
 
 	grants, present := permissionsOf(t, job, backendCITemplatesJob)
 	if !present || !maps.Equal(grants, map[string]string{"contents": "read"}) {
@@ -306,15 +314,15 @@ func TestBackendCITemplateChecksJob(t *testing.T) {
 	goTest := requireSingleGoTest(t, backendCITemplatesJob, steps)
 	// 模板檢查與契約測試是 Backend CD 部署前的關卡：job 與執行 cfn-lint、go test 的步驟都必須無條件執行，
 	// 不能被 if 略過 (例如只在 pull_request 執行、main 的 push 略過)、被 continue-on-error 放行，job 也不能有 needs
-	requireUnconditionalChecks(t, backendCITemplatesJob, job, lintStep, goTest.Step)
+	requireUnconditionalChecks(t, workflow, backendCITemplatesJob, job, lintStep, goTest.Step)
 	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
 	requireStepWorkingDirectory(t, workflow, backendCITemplatesJob, goTest.Step, "go test", "infra/contract")
-	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 . ./shared，所以也不會含其他子套件 (./...、./aiparser、./account、./workflows、./platform)：
-	// 那些子套件由 Infra CI、Platform CI 與各自的 CI 檢查；少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
+	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 . ./shared ./platform，所以也不會含其他子套件 (./...、./aiparser、./account、./workflows)：
+	// 那些子套件由 Infra CI 與各自的 CI 檢查；少掉 ./platform，只改 photo-resources 的 export 時，Backend CD 部署前就不會跑到 platform 的名稱衝突與匯入對照；少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
 	// 少列根套件 (.)，根套件的自測就沒有任何會擋住 Backend CD 的 CI 執行；
 	// 多加 -run、-short 等選項，也可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
 	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend CD 照樣部署
-	requireExactGoTestStep(t, goTest, backendCISharedPackages...)
+	requireExactGoTestStep(t, goTest, backendCIContractPackages...)
 	// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (寫進 $GITHUB_ENV 或 go env -w)：
 	// Go 會把 GOFLAGS 當成額外的參數，設成 -run=^$ 就是指令與 run 一個字都沒變、卻一個測試都不執行，CI 照樣成功，Backend CD 照樣部署 (共用的規則見 goFlagsProblems)
 	requireNoGoFlags(t, workflow, backendCITemplatesJob, job, steps)

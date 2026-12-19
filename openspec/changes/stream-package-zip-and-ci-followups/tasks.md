@@ -1,0 +1,230 @@
+## 1. 版號與打包（#71）
+
+- [x] 1.1 依決策「版號：後端升 patch，其他線不升版」，在 `apps/backend` 執行 `uv version --bump patch`，`apps/backend/pyproject.toml` 與 `apps/backend/uv.lock` 的專案版號從 3.0.5 變成 3.0.6。`infra/platform/VERSION`、`apps/backend-go/VERSION` 與 `apps/web/package.json` 的版號不動。
+  - 驗證：devcontainer 內 `test_build_config_versions.py` 通過（uv.lock 的專案版號等於 pyproject.toml）。`git diff main --stat` 不含另外三個版號檔。
+- [x] 1.2 依決策「邊下載邊寫入 ZIP，每批依相簿順序寫入」與「ZIP 改用 ZIP_STORED」，實作 spec「Package worker downloads images and creates ZIP」的下載與寫入方式。
+  - `packager.fetcher.download_images` 不再收 `tmp_dir`，改收寫入函式 `write_image(filename, content)`：
+    - 每批（最多 8 張）的 `gather` 結束後，依相簿順序對成功的照片各呼叫一次，呼叫完就不再持有這一批的內容，回傳已寫入的檔名列表。
+    - `write_image` 拋出的例外直接往外拋。
+  - `_download_one` 改成回傳 `bytes`，不寫檔。
+  - `packager.archive` 的 `write_zip` 換成以 `ZIP_STORED` 開啟的 ZIP 寫入物件，提供 `add(filename, content)`，可以用 `with` 關閉，關閉後提供 ZIP 檔的大小；`os.path.getsize` 留在 `archive`。
+  - `packager.worker.handle_package_worker` 先開 ZIP 再下載，以 ZIP 寫入物件關閉後提供的大小填 `file_size`，不自己量檔案。
+  - `apps/backend/tests/test_ai_image_download.py` 的 `download`、`download_with_log` 與其他直接呼叫 `fetcher.download_images(urls, tmp_dir, ...)` 的測試，改用新的寫入函式收集結果。
+  - `apps/backend/tests/test_packaging_flow.py` 新增兩個測試：
+    - 標 `# spectra-scenario: backend-image-packaging / Store images without compression in album order`：三張的 ZIP 依序是 `a.jpg`、`b.jpg`、`c.jpg`，每個項目的 `compress_type` 是 `ZIP_STORED`，內容等於伺服器回的 bytes。
+    - 標 `# spectra-scenario: backend-image-packaging / Keep only the ZIP in the temporary directory`：10 張，每寫入一張後，worker 的暫存目錄只有 `images.zip`。
+  - 驗證：
+    - devcontainer 內這兩個測試檔與 `test_packager_service.py`、`test_ai_packaging.py` 全部通過。
+    - 兩個新測試在改程式之前先執行一次，失敗（項目是 `ZIP_DEFLATED`、暫存目錄有圖片檔）。
+    - 既有的 `Successful packaging of all images`、`Partial download failure during packaging` 測試照常通過。
+- [x] 1.3 [after: 1.2] 依決策「打包的非預期失敗改寫固定訊息與錯誤代碼」，新增錯誤代碼的定義與查表，對應 spec「Package worker downloads images and creates ZIP」的錯誤代碼對照表。
+  - 新檔 `apps/backend/src/packager/error_codes.py`：
+    - `PackagingErrorCode(IntEnum)`：`UNEXPECTED = 1000`、`STORAGE_FULL = 1001`、`UPLOAD_FAILED = 1002`、`IMAGE_HOSTS_INVALID = 1003`，每個成員各自寫正體中文註解。
+    - 以代碼數值為鍵的意思對照表，內容依決策的表。
+    - `classify_packaging_error(error)`：`OSError` 而且 `errno` 是 `errno.ENOSPC` → `STORAGE_FULL`；`boto3.exceptions.S3UploadFailedError` → `UPLOAD_FAILED`；`ImageHostsConfigurationError` → `IMAGE_HOSTS_INVALID`；其他 → `UNEXPECTED`。
+    - `packaging_error_meaning(code_value: int)`：以數值查表，查不到時回 `未知的錯誤代碼`。
+  - `packager.fetcher`：新增 `ImageHostsConfigurationError(ValueError)`，`get_image_hosts` 的三個設定錯誤改拋它，訊息文字不變。
+  - 新檔 `apps/backend/tests/test_packaging_error_codes.py`：
+    - 標 `# spectra-scenario: backend-image-packaging / Look up the meaning of every packaging error code` 與 `/ packaging error codes`，涵蓋範例表的五列（含查不到的 `9999`）。
+    - `classify_packaging_error` 的案例：`OSError(28, ...)`、`PermissionError(13, ...)`、`S3UploadFailedError`、`ImageHostsConfigurationError`、一般的 `ValueError`。
+    - 每個 `PackagingErrorCode` 成員在對照表都有意思，數值不重複。
+  - 驗證：devcontainer 內新測試檔、`test_ai_image_download.py` 與 `test_packaging_flow.py` 通過（`get_image_hosts` 拋的錯誤仍是 `ValueError`）。
+- [x] 1.4 [after: 1.3] 依決策「打包的非預期失敗改寫固定訊息與錯誤代碼」，修改 `packager.worker.handle_package_worker` 最外層的 `except Exception`：
+  - 加上 `_PACKAGING_FAILED_MESSAGE = "打包時發生錯誤，請稍後再試。"`，打包文件的 `error` 寫成這句加上 `（錯誤代碼：<代碼數值>）`。
+  - 以 `helper.log_event` 印一行 `package_failed`，帶 `package_id`、`job_id`、`error_type`、`error_code`（整數）與 `error_meaning`，不帶例外原文。
+  - 例外說明照舊以 `helper.debug_print` 寫進打包 log。
+  - `test_packaging_flow.py` 的 `UnconfiguredHostsCase` 預期訊息改成 `打包時發生錯誤，請稍後再試。（錯誤代碼：1003）`。
+  - 新增測試標 `# spectra-scenario: backend-image-packaging / Hide the error of an unexpected packaging failure` 與它的 `/ unexpected failures`，涵蓋範例表的四列：`OSError(28, ...)`、`S3UploadFailedError`、`IMAGE_HOSTS` 缺少、`PermissionError(13, ...)`。
+  - 四列都斷言：打包文件的 `error` 等於表中的值、不含 `Errno` 與例外原文；標準輸出剛好一行 `package_failed`，欄位等於表中的值，`error_meaning` 等於查表結果，不含例外原文。
+  - `Complete failure during packaging` 的測試斷言 `所有圖片下載失敗` 而且沒有 ZIP。
+  - 驗證：devcontainer 內 `test_packaging_flow.py` 通過，新測試在改程式之前失敗（`error` 是例外原文、沒有 `package_failed`）。
+- [x] 1.5 依決策「打包服務的暫存空間調到 2048 MB」，把 `infra/photo-resources.yaml` 中 `PackagerFunction` 的 `EphemeralStorage.Size` 改成 `2048`，照片函式與任務服務函式維持 `512`，`Timeout` 維持 `120`。
+  - `infra/contract/shared/photo_resources_test.go` 的 `TestPackagerFunctionSettings`：
+    - 改成要求 `2048`。
+    - 「與照片函式相同」的比對清單拿掉 `EphemeralStorage`。
+    - 加上 `// spectra-scenario: backend-image-packaging / Give the packaging service room for a large ZIP`。
+  - `TestPhotoResourcesProductionFunction` 與 `TestJobServiceFunctionSettings` 仍要求 `512`。
+  - 驗證：`cd infra/contract && go test -race -count=1 . ./shared` 通過，`cfn-lint infra/photo-resources.yaml` 通過；先只改測試時 `TestPackagerFunctionSettings` 失敗。
+
+## 2. 後端與 spec 文字的後續（#81 留言）
+
+- [x] 2.1 依決策「spec 文字的修正範圍」，讓測試輔助函式的名稱與內容一致，並以測試涵蓋 spec「The job service answers the job status route」範例表新增的三列。
+  - `apps/backend/tests/test_job_service_writes.py`：`build_regular_job` 改名 `build_job_without_parser`，`CLAIMED_REGULAR_JOB` 改名 `CLAIMED_JOB_WITHOUT_PARSER`。
+  - `apps/backend/tests/test_job_service.py` 與 `apps/backend/tests/test_resource_routes.py`：
+    - `build_regular_job` 帶 `"parser": "regular"`。
+    - `build_regular_job_without_expires_at` 拿掉補 `parser` 的那一行。
+    - 原本依賴「沒有 parser」的案例，改用明確的 `build_job_without_parser`。
+  - `test_resource_routes.py` 中標 `backend-job-service / Answer the job status route for each stored job / Job status responses` 的範例表從六列補成九列：沒有 `parser` 的 `completed` 回 200、`failed` 回 500 帶結果、`processing` 而沒有 `expires_at` 回 500 與 `任務資料格式錯誤，無法查詢狀態。`。檔案開頭說明「六列」的文字一起改。
+  - 驗證：devcontainer 內完整 unittest 通過，`grep -rn "CLAIMED_REGULAR_JOB" apps/backend/tests` 沒有結果。
+- [x] 2.2 依決策「spec 文字的修正範圍」，把 `apps/backend/src/routes/jobs.py` 的 `_AI_STATUS_CONFLICT_MESSAGE` 改名 `_STATUS_CONFLICT_MESSAGE`，註解改成不分任務種類（AI 任務與一般任務的逾期收斂持續競爭都回這一句），訊息文字 `任務狀態更新發生競爭，請稍後重試。` 不變。
+  - 驗證：`grep -rn "_AI_STATUS_CONFLICT_MESSAGE" apps/backend` 沒有結果；devcontainer 內檢查 503 回應內容的既有測試照常通過。
+- [x] 2.3 依 spec「The photo function runs only the extraction worker」，照片函式收到帶 `_async_worker` 鍵的事件，不論值是什麼都交給 `workers.dispatch`。
+  - 在 `apps/backend/tests/test_photo_function_entry.py` 新增測試：`{"_async_worker": false, "_worker_type": "photos", "job_id": <處理中的一般任務>}` 照常認領並發布結果，沒有 `event_ignored`。
+  - 標 `# spectra-scenario: backend-photo-extraction / Keep running the extraction worker` 與 `/ worker events whatever the marker value`。
+  - 驗證：devcontainer 內 `test_photo_function_entry.py` 通過。程式本來就只看鍵是否存在，所以這個測試在改動前後都應通過；改動前先執行，確認它真的走到擷取 worker。
+- [x] 2.4 依 spec「The photo function keeps collected log entries only for the current invocation」改寫的情境，`apps/backend/tests/test_invocation_log_scope.py` 中標 `backend-api-routes / Do not carry entries across invocations` 與 `Store only the worker's own entries in the extraction log` 的測試，改用照片函式實際記下的 `job_id`（A、B）。
+  - 較早的呼叫依新範例表：三次 `package` worker 事件帶 A、一次 `thumbnail` worker 事件帶 A、一次 `POST /api/photos` 的 HTTP 事件。
+  - 驗證：
+    - devcontainer 內通過。
+    - 暫時把照片函式開頭清空 log 的那一行註解掉再執行，兩個測試都失敗（測完還原）。這證明情境不再只是形式上的檢查。
+  - 實作紀錄（2026-12-19）：註解掉 `app.py` 開頭的 `helper.clear_logs()` 後兩個測試都失敗（已還原）。第二個測試失敗的是它在執行擷取 worker 之前的前置斷言（三個任務 B 的 `package` 事件之後只剩一筆 `worker_event_ignored`）；spec 寫的結果（保存的 log 不提到 B）本身不會失敗，因為 `handle_extraction_worker` 開始時自己也會清空 log。
+- [x] 2.5 依決策「spec 文字的修正範圍」，確認只改 spec 文字的三條需求「The packaging service serves only package routes and package workers」、「Production resources are adopted without replacement」與「Python can look up a stable AI extraction result」都有測試對應：
+  - 第一條的情境名稱與範例沒變，既有標記照常對應。
+  - 第二條的 `Define no public function URL in the templates` 改寫後，`infra/contract/platform/public_entry_test.go` 的 `TestPlatformTemplatesDefineNoPublicEntryPoints` 與 `infra/contract/shared/public_entry_test.go` 的 `TestSharedTemplatesDefineNoPublicEntryPoints` 都會擋下 `$default`。兩者呼叫 `FindPublicEntryPoints`，`TestPublicEntryDetectorFindsKnownPatterns` 有 `$default` 的樣本，兩個測試檔也已有 `// spectra-scenario: infrastructure-environments / Define no public function URL in the templates` 標記（2026-12-19 確認），所以不改程式。
+  - 第三條只改需求文字、改成引用 `backend-job-service`，情境沒變；沒有 AI 標記的任務由 2.1 補的範例列涵蓋。
+  - 驗證：`grep -rn "Define no public function URL in the templates" infra/contract` 有結果，`cd infra/contract && go test -race -count=1 . ./shared ./platform` 通過。
+
+## 3. CI 看守與跨發版線的檢查（#81 本文）
+
+- [x] 3.1 依決策「失敗訊息只列名稱，不印原始值」修改三處：
+  - `infra/contract/workflows/helpers_test.go` 的 `unconditionalCheckProblems`：印步驟名稱時經過 `redactDigits`。
+  - `release_lines_test.go` 的 `checkRegionsEqual`：訊息只列兩條發版線的名稱，不印區域值。
+  - `platform_cd_test.go`：把拒絕映像輸入的檢查抽成純函式 `platformImageInputProblems`，只回報輸入名稱。
+  - 測試：
+    - `TestUnconditionalCheckProblems` 補一個步驟名稱含 12 位數字的案例。
+    - `TestReleaseLineRulesReportDuplicates` 的區域案例斷言訊息不含 `us-east-1`。
+    - 新增 `TestPlatformImageInputProblems`，以含 12 位數字與網址的值斷言訊息不含原值。
+  - 驗證：`cd infra/contract && go test -race -count=1 ./workflows` 通過；三個新斷言在改檢查函式之前先失敗。
+- [x] 3.2 [after: 3.1] 依決策「必要步驟生效的 shell 只接受預設或 bash」修改 `helpers_test.go`：
+  - `stepView` 加上 `Shell`，`jobSteps` 讀步驟的 `shell`。
+  - 新增 `effectiveShell`，依步驟 → job `defaults.run.shell` → workflow `defaults.run.shell` 取值。
+  - 對 `unconditionalCheckProblems` 檢查的同一批必要步驟，生效的 shell 不是空字串或 `bash` 就回報。
+  - 新增 `TestEffectiveShell`：
+    - 三層覆寫的順序。
+    - `bash -n {0}`、`sh`、`pwsh`、`python` 被回報。
+    - 不寫與 `bash` 通過。
+  - 驗證：`go test -race -count=1 ./workflows` 通過，`main` 現有的 workflow 沒有誤判；新反例在加規則之前不被回報。
+- [x] 3.3 [after: 3.2] 依決策「必要檢查的 checkout 只接受觸發的 commit」，新增純函式 `requiredCheckoutProblems`：`actions/checkout` 不能設 `repository`，`ref` 只能不寫或逐字是 `${{ github.sha }}`，訊息不印原值。
+  - 套用在 7 個必要檢查 job 的測試：`TestPlatformCITemplateLintJob`、`TestPlatformCIContractTestsJob`、`TestBackendCITemplateChecksJob`、`TestBackendGoCITestJob`、`TestBackendGoCIAIParserContractJob`、`TestInfraCICfnLintCoversAllTemplates`、`TestInfraCIContractTestsJob`。
+  - 新增 `TestRequiredCheckoutProblems`：
+    - 反例：`ref: main`、`ref: ${{ github.head_ref }}`、`ref: ${{ github.event.pull_request.head.sha || github.sha }}`、設了 `repository`。
+    - 正例：不寫、`${{ github.sha }}`。
+  - 驗證：`go test -race -count=1 ./workflows` 通過，反例都被回報。
+- [x] 3.4 [after: 3.1] 依決策「CD 觸發來源的唯一性涵蓋四條 CD」，新增純函式 `ciTriggerNameProblems` 與以發版線表為準的檢查：
+  - 每條 CD 的 `on.workflow_run.workflows` 恰好一個名稱。
+  - `.github/workflows/` 所有 `.yml`、`.yaml` 檔中，生效名稱（沒寫 `name` 時是檔案路徑）等於它的檔案，只能是這條線的 `CIFile`。
+  - 新增 `TestCITriggerNameProblems`，反例為：另一個檔案同名、CI 檔改名、CD 列了兩個名稱。
+  - 驗證：`go test -race -count=1 ./workflows` 通過，四條線（Python、Go、平台、Web）都被檢查。
+- [x] 3.5 依決策「Backend CD 的略過條件以步驟名稱限定」，把 `infra/contract/workflows/deploy_component_test.go` 的 `TestBackendCDReservesSkipForExistingTag` 裡逐步驟判斷 `if` 的部分抽成純函式 `buildStepConditionProblems`，依步驟名稱決定唯一允許的 `if`：
+  - 映像步驟：`backendSkipStepCondition`。
+  - `Report skipped release`、`Warn if main's version is unreleased`、`Warn if deployed content changed since the release tag`：`backendSkipReportCondition`。
+  - `Verify deployed content matches main`：`backendContentCheckCondition`。
+  - 其他步驟不寫 `if`。
+  - 新增 `TestBuildStepConditionProblems`，反例為：
+    - `Validate inputs` 寫 `if: steps.version.outputs.skip == 'true'`。
+    - `Extract version and check release tag` 寫通知步驟的條件。
+  - 驗證：`go test -race -count=1 ./workflows` 通過，`Validate inputs` 的反例在改函式之前不被回報、之後被回報。
+- [x] 3.6 [after: 3.5] 依決策「build job 以 tomllib 再讀一次 Python 版號」與 spec「Backend CD reads the backend version consistently」，在 `.github/workflows/deploy-component.yml` 的 build job 新增步驟 `Cross-check pyproject version with tomllib`。
+  - 位置在 `Extract version and check release tag` 之後、`Verify deployed content matches main` 之前，沒有 `if` 與 `continue-on-error`。
+  - `VERSION_FORMAT` 是 `pyproject` 時，以 `python3 -I -c` 用 `tomllib` 讀 `project.version`，和版號步驟輸出的版號比對；不同或讀不到時，輸出列出檔名與兩個值的 `::error::` 並失敗。其他格式印一行說明後成功。
+  - 新增測試：
+    - 靜態檢查 `TestDeployComponentCrossChecksPyprojectVersion`：位置、沒有 `if` 與 `continue-on-error`、只有一個 `python3 -I -c`、沒有其他 `python3` 呼叫、不展開 `${{ }}`。
+    - 行為測試 `TestDeployComponentCrossCheckRejectsMisreadPyprojectVersion`，放在新檔 `infra/contract/workflows/version_cross_check_behavior_test.go`，以 bash 實際執行：
+      - 多行字串裡的 `version = "9.9.9"` 加上 `version<TAB>= "3.0.6"`，要失敗；相同版號通過；`plain-text` 不比對。
+      - 工作目錄放一個被 import 時會寫出記號檔的 `tomllib.py`，步驟通過而且記號檔不存在。
+    - 標 `// spectra-scenario: delivery-pipelines / Refuse a backend version that cannot be read consistently`、`/ Ignore a tomllib module in the working directory` 與 `/ Skip the cross-check for plain-text version files`。
+  - `deploy_component_test.go` 裡說 build job「不執行任何語言環境」一類的註解與失敗訊息，改成寫明唯一的例外是這個 `python3 -I -c`。
+  - 確認 Web CD 與 build job 逐字相同的看守仍通過：新步驟只在 `deploy-component.yml`；若看守比對整個步驟清單，就把它列為 build job 獨有。
+  - 驗證：`go test -race -count=1 ./workflows` 通過；行為測試的失敗案例在加步驟之前不存在；把步驟暫時改成 `python3 -c` 時，`tomllib.py` 的案例失敗（測完還原）。
+- [x] 3.7 依決策「行為測試補映像輸入與平台略過報告的反例」，在 `infra/contract/workflows/image_inputs_behavior_test.go` 新增 `TestDeployComponentValidateInputsRejectsImageStackMismatch`。
+  - 以 `runValidateInputsWithOutput` 實際執行 `Validate inputs`，涵蓋兩種情況，都要失敗並剛好輸出一行 `::error::`：
+    - 三個映像輸入都填（含合法的 `IMAGE_SOURCE_PATHS`），卻沒有 stack 接收映像。
+    - 三個都不填，卻有 stack 需要映像。
+  - 驗證：`go test -race -count=1 -run TestDeployComponentValidateInputsRejectsImageStackMismatch ./workflows` 通過。
+- [x] 3.8 依決策「行為測試補映像輸入與平台略過報告的反例」，把 `infra/contract/workflows/skip_steps_behavior_test.go` 的 `newReportFixture` 參數化（tag 名稱與 `skip_notice_paths`），新增 `TestSkipStepReportPlatformParameterFileChange`：
+  - 條件：tag 是 `platform-v1.0.0`，之後只有一個 commit 改 `infra/params/prod-api-gateway.json`。
+  - 預期：notice 中這個檔案是 1 個 commit，`infra/platform` 與 `infra/params/prod-photo-storage.json` 是 0。
+  - 驗證：`go test -race -count=1 ./workflows` 通過，既有 4 個 Backend 的 Report 測試照常通過。
+- [x] 3.9 依決策「platform 的匯出對照逐環境比對」，把 `infra/contract/platform/exports_test.go` 的 `TestAPIGatewayImportsMatchExportedNames` 改成對 `test`、`prod` 各以 `LoadEnvironmentView` 與 `contract.Resolve`，依參數檔求出有效的匯入與匯出再比對。
+  - 三個提供方的名稱重複檢查保留，同樣逐環境執行。
+  - 某個 `Condition` 或匯入名稱求值不出來時，檢查失敗並列出模板與項目名稱，不略過。
+  - `conditionalImportProblems` 與 `TestConditionalImportProblems` 依新的比對方式改寫或移除。
+  - 新增樣本測試：只在 `test` 匯入的名稱，在 `prod` 不會失敗；`prod` 匯入而沒有匯出的名稱仍然失敗；條件求值不出來時失敗。
+  - 驗證：`cd infra/contract && go test -race -count=1 ./platform` 通過。
+- [x] 3.10 [after: 3.3, 3.9] 依決策「跨發版線的檢查搬進對應的 CI」與 spec「Release lines run the cross-line contract checks before deployment」，讓 `infra/contract/platform` 讀 Go 處理器的路徑，並讓兩個後端 CI 執行它：
+  - 新檔 `infra/contract/platform/go_handler_path_test.go`：
+    - 純函式以 `go/parser` 讀 Go 原始碼，取出指定常數的字串值；找不到常數、或值不是單一個字串字面值時，回傳指出檔案與常數名稱、並說明要怎麼改的錯誤。
+    - 讀 `apps/backend-go/http.go` 的 `agentPhotoPath`。讀取失敗時測試失敗，不 panic、不略過（例如在 `TestMain` 讀一次，失敗時印出錯誤並以非零狀態結束）。
+    - 新增 `TestReadGoStringConstant`，標 `// spectra-scenario: delivery-pipelines / Refuse a Go handler path that cannot be read` 與 `/ Go handler sources`，涵蓋範例表的三列。
+  - `api_gateway_test.go`：`aiRouteKey` 與 `apiAgentRoute` 改用讀到的路徑組出 `RouteKey`（`POST ` 加路徑）與呼叫權限的路徑，不再寫死 `/api/photos/agent`。`TestAPIGatewayRoutesIntegrationsAndPermissions` 標 `// spectra-scenario: delivery-pipelines / Stop a platform release whose AI route no longer matches the Go handler` 與 `/ Stop a Go release whose handler path no longer matches the AI route`。
+  - `exports_test.go` 的 `TestConflictingExportNames` 標 `// spectra-scenario: delivery-pipelines / Stop a backend release whose new export collides with another release line`。
+  - `.github/workflows/backend-ci.yml` 的合約測試加上 `./platform`；`.github/workflows/backend-go-ci.yml` 的合約 job 加上 `./platform`。`platform-ci.yml` 不改。
+  - 看守清單 `backendCISharedPackages`、`backendGoCIAIParserPackages` 加上 `./platform`，兩個測試標 `// spectra-scenario: delivery-pipelines / Run the cross-line checks in each CI` 與 `/ cross-line checks by CI`。`platformCIContractPackages` 不變。
+  - 驗證：
+    - `cd infra/contract && go test -race -count=1 ./platform ./workflows` 通過。
+    - `grep -rn '"/api/photos/agent"' infra/contract/platform` 只剩樣本測試裡的字串。
+    - 暫時改 `apps/backend-go/http.go` 的 `agentPhotoPath`，`go test ./platform` 失敗；暫時改 `infra/platform/api-gateway.yaml` 的 AI 路由，同樣失敗；暫時在 `infra/photo-resources.yaml` 加一個和 AI 解析器同名的 export，同樣失敗。三項暫時改動都還原，不提交。
+  - 實作紀錄（2026-12-19）：三項暫時改動都讓 `go test ./platform` 失敗，還原後通過；另把 `agentPhotoPath` 改成 `"/api/photos" + "/agent"`，整個套件在 `TestMain` 印出指出檔案與常數的訊息後失敗。兩份看守清單改名為 `backendCIContractPackages`、`backendGoCIContractPackages`；「Stop a backend release whose new export collides with another release line」的標記除了 `TestConflictingExportNames`，也加在實際擋下衝突的 `TestAPIGatewayImportsMatchExportedNames`；`TestPlatformCIContractTestsJob` 也標了「Run the cross-line checks in each CI」。
+- [x] 3.11 [after: 3.6] 依決策「configure-aws-credentials 升到 v6」，把 `.github/workflows/deploy-component.yml` 與 `.github/workflows/deploy-test.yml` 的 `aws-actions/configure-aws-credentials@v5` 改成 `@v6`，`role-to-assume`、`aws-region`、`mask-aws-account-id: true` 不變。
+  - 驗證：
+    - `grep -rn "configure-aws-credentials@v5" .github/workflows` 沒有結果，`go test -race -count=1 ./workflows` 通過。
+    - 實際執行由 5.2 的 Deploy Test 與 5.4 的 Backend CD 確認。
+
+## 4. 維運文件（#81 本文）
+
+- [x] 4.1 依決策「維運文件的指令區塊改在嚴格模式的子 shell 執行」，把 `infra/README.md` 的指令區塊改成 `( set -euo pipefail; WORK_DIR="$(mktemp -d)"; trap 'rm -rf "$WORK_DIR"' EXIT; … )`，取檔或部署失敗時保留失敗的結束狀態。
+  - 範圍：
+    - 9 個以 `rm -rf "$WORK_DIR"` 結尾的區塊：兩個「預覽正式 stack 的變更清單」、預覽 `prod-ai-parser`、第一次建立（或刪除後重建）、首次建立 `prod-ai-parser`、緊急回復（Python）、Go 的緊急回復、平台的緊急回復的兩個區塊。
+    - 「photo-storage 的匯入」建立 `WORK_DIR` 卻沒有清理的區塊。
+  - 細節：
+    - 首次建立 `prod-ai-parser` 的 trap 要涵蓋步驟 4、5。
+    - 平台緊急回復的替換片段，改成說明替換子 shell 裡的哪一行。
+  - 驗證：
+    - 內容審閱。
+    - 把每個區塊各存成 scratchpad 的檔案，以 `bash -n` 確認語法。
+    - `grep -n 'rm -rf "$WORK_DIR"' infra/README.md` 列出的每一處，都在 `trap` 裡或說明文字裡。
+  - 實作紀錄（2026-12-19）：9 個區塊改成子 shell，`bash -n` 全部通過，aws 子指令與 `--profile`／`--region` 的用法和 `main` 相同。和 design 字面不同的三處：「photo-storage 的匯入」沒有包進子 shell，因為之後的 IMPORT 變更集與套用最終模板都要沿用同一份參數複本，改成在該節最後加「刪除複本」步驟；之後區塊要沿用的 `export` 與變數設定留在子 shell 外；平台 `prod-api-gateway` 的緊急回復在取出模板後暫停，讓 1.3.0 回復能先手動加 `DependsOn`。
+- [x] 4.2 [after: 4.1] 依決策「維運文件的指令區塊改在嚴格模式的子 shell 執行」的另外三項文件補強，修改 `infra/README.md`：
+  - 「AI 費用的緊急關閉」恢復節流前，先以 `naver-readonly` 執行 `aws cloudformation get-template --stack-name prod-api-gateway`，以部署中的 `RouteSettings` 為準。
+  - 「Backend CD」只重跑 release 前，先核對 stack 目前部署的內容與 tag、Release 是否已存在；Platform CD 與 Web CD 的同類段落改成引用它。
+  - 三個「預覽正式變更集」段落與寫「做法同」的段落，改成以 CI 已通過的 head commit 建立乾淨的 worktree（`git worktree add --detach`）執行，並記錄 `git rev-parse HEAD`。
+  - 驗證：內容審閱；文件裡的每個 AWS 指令都明確帶 `--profile` 與 `--region`。
+  - 實作紀錄（2026-12-19）：「每個 AWS 指令都明確帶 `--profile` 與 `--region`」以這次新增的指令為範圍（`get-template`、`describe-stacks` 的核對指令都帶 `--profile naver-readonly --region ap-northeast-1`）；文件既有的指令多半沿用同一節開頭的 `export AWS_PROFILE`、`export AWS_REGION`，design 沒有要求改寫，這次不動。三個預覽區塊的 worktree 寫法以 scratchpad 的小型 repo 實跑（`aws` 換成替身、`rm -rf` 換成印出路徑），bash 與 zsh 都在成功時結束狀態 0、部署失敗時保留失敗的結束狀態，兩種情況 worktree 都被清掉。以 `naver-readonly` 實查 `get-template`：CloudFormation 保存的模板把非 ASCII 字元都換成了 `?`，直接 `diff -B` 每行中文都是差異，所以 README 的比對改成先把 repo 模板的非 ASCII 字元換成 `?`；這樣比對，`prod-photo-storage`、`prod-api-gateway` 和 `platform-v1.3.1`、`prod-photo-resources` 和 `backend-v3.0.5` 都沒有差異。
+- [x] 4.3 [after: 3.6, 3.10, 4.2] 更新 `infra/README.md`「一致性檢查（`infra/contract`）」：
+  - 表格的「由誰執行」欄依決策「跨發版線的檢查搬進對應的 CI」更新：`infra/contract/platform` 也由 Backend CI 與 Backend Go CI 執行，並寫明它從 `apps/backend-go/http.go` 讀 `agentPhotoPath`。
+  - `infra/contract/workflows` 一列補上決策「build job 以 tomllib 再讀一次 Python 版號」的看守。
+  - 驗證：內容審閱，表格寫的指令和三個 CI workflow 的實際指令逐字相同。
+
+## 5. 驗證、演練與上線
+
+- [x] 5.1 [after: 1.1, 1.4, 1.5, 2.1, 2.2, 2.3, 2.4, 2.5, 3.4, 3.7, 3.8, 3.9, 3.11, 4.3] 全部驗證通過：
+  - devcontainer 內 `apps/backend` 的完整 unittest、`ruff check`、`ruff format --check`。
+  - `cd infra/contract && go test -race -count=1 ./...` 與 `gofmt -l .` 沒有輸出。
+  - `cd apps/backend-go && go test -race -count=1 ./...`。
+  - 以 `.github/actions/setup-cfn-lint` 的版號執行 `cfn-lint`，涵蓋 `infra/*.yaml` 與 `infra/platform/*.yaml`。
+  - `spectra validate stream-package-zip-and-ci-followups`。
+  - 驗證：以上指令的結果記在本任務下方。
+  - 實作紀錄（2026-12-19）：
+    - `apps/backend`（devcontainer）：unittest 771 個 OK；`ruff check` 通過；`ruff format --check` 76 個檔案都已排版。
+    - `infra/contract`：`gofmt -l .` 沒有輸出，`go vet ./...` 通過，`go test -race -count=1 ./...` 六個套件都 ok。
+    - `apps/backend-go`：`go test -race -count=1 ./...` ok。
+    - `cfn-lint==1.61.0`（`.github/actions/setup-cfn-lint` 的版號）檢查 `infra/*.yaml infra/platform/*.yaml`，結束狀態 0。
+    - `actionlint` 結束狀態 0；`spectra validate stream-package-zip-and-ci-followups` valid。
+- [ ] 5.2 [after: 5.1] 依決策「演練與上線」與「打包服務的執行時限維持 120 秒，演練量測後再決定」在測試環境演練：
+  - 部署：
+    - 以 Deploy Test 部署分支（確認 v6 的 action 成功取得憑證、沒有 Node.js 20 的棄用 warning），結束後 `gh workflow disable deploy-test.yml`。
+    - 以 `naver-test-deployer` 用分支的模板與 `infra/params/test-photo-resources.json` 更新 `test-photo-resources`，預期變更集只有 `PackagerFunction`。
+  - 操作：用 Claude in Chrome 從本機 Web 開發伺服器，完成 111 張（`b_melda/224502579003`，AI）與 23 張（`edament/224238392216`，一般）的「全部下載」。ZIP 存到 scratchpad，以 `unzip -v` 確認項目是 `Stored`。
+  - 紀錄：
+    - `file_size`、Duration、Max Memory Used，和 #71 的 2026-12-18 基準並列。
+    - 以 111 張的 `file_size` 除以 Duration 算出每秒處理的位元組數，推算 120 秒內能完成的大小，和暫存空間的上限取小，寫成「目前能打包的上限（推算）」。
+    - 帳號 ID、API ID、ARN、預先簽名網址一律遮蔽。
+  - 停下來的條件：推算的上限不到約 2 GB 時，不往下做 5.3，回報使用者決定調高 `Timeout`（以 `/spectra-ingest` 加進這個 change）或把目標改成推算出的大小。
+  - 收尾：寫明 `test-photo-resources` 改回 `main` 的模板或沿用到合併後。
+  - 驗證：兩個打包都是 `completed`，紀錄與推算的上限寫在本任務下方。
+- [ ] 5.3 [after: 5.2] 依決策「合併門檻」開 PR（body 寫明合併門檻與推算的打包上限），合併前要完成：
+  - 自動執行 `/code-review high`。
+  - 等 Backend CI、Backend Go CI、Platform CI、Infra CI 與 PR AI Review。
+  - 只修 🟡 以上與文件寫錯事實的 🟢，其餘記進後續 issue，回覆後 resolve 討論串。
+  - 驗證：所有 checks 成功、討論串全部 resolve，由使用者同意後 squash 合併。
+- [ ] 5.4 [after: 5.3] 依決策「演練與上線」做正式確認：
+  - Backend CD 部署 `backend-v3.0.6` 成功，deploy job 沒有 Node.js 20 的棄用 warning。首次部署在更新 stack 前失敗時，依 Migration Plan 第 5 步以新的 PR 修正並重新觸發，不重跑失敗的 run。
+  - 以 `naver-readonly` 確認正式打包服務函式的 `EphemeralStorage` 是 2048 MB。
+  - 正式送一篇一般任務與一篇 AI 任務並各打包一次，打包服務的日誌群組沒有錯誤，也沒有 `package_failed`。
+  - Platform CD、Backend Go CD 若被觸發，都是略過而不是失敗。
+  - 驗證：結果記在本任務下方。
+- [ ] 5.5 [after: 5.4] 更新 issue：
+  - 在 #71、#81 留下結案說明。說明含 2026-12-19 確認已完成而不需處理的 cfn-lint 遮蔽、推算的打包上限、錯誤代碼對照表，以及 Platform CD、Backend Go CD 下一次部署時要確認 v6 的 action。
+  - 開兩個後續 issue：必要檢查 job 的單一清單與 Web CI 的 checkout（Non-Goals）；打包逾時時停在 `processing` 並被重試兩次（Risks）。
+  - 關閉 #71、#81；審查移到後續的項目開新 issue。
+  - 驗證：`gh issue view 71` 與 `gh issue view 81` 的狀態是 closed，留言連到 PR。

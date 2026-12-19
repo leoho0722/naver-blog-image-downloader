@@ -11,15 +11,18 @@
   不會建立任何打包
 - 狀態查詢：回報處理中、已完成、已失敗、不存在與缺少 package_id 五種情況，讀打包文件失敗時以例外結束
 - 打包 worker：只從核准的圖片主機下載圖片（逐跳檢查轉址）、組成 ZIP、先上傳 ZIP 再標成 completed，
-  失敗時記下原因，並把執行 log 存在 packages/ 底下
+  失敗時記下原因（非預期的失敗只留固定訊息與錯誤代碼，不放例外原文），並把執行 log 存在 packages/ 底下
 
 S3、Lambda 與圖片下載都是記憶體替身，不會連到真正的 AWS，也不會連到 Naver。
 """
 
 import contextlib
+import errno
 import io
 import json
 import os
+import stat
+import tempfile
 import unittest
 import uuid
 import zipfile
@@ -138,10 +141,16 @@ BLOCKED_EVENT = "image_host_blocked"
 IGNORED_EVENT = "worker_event_ignored"
 # 打包 log 存不進 S3 時，worker 印到標準輸出的事件名稱
 LOG_NOT_SAVED_EVENT = "package_log_not_saved"
-# 環境變數 IMAGE_HOSTS 缺少時，打包失敗保存的錯誤訊息
-IMAGE_HOSTS_MISSING_ERROR = "IMAGE_HOSTS 未設定或沒有有效的圖片主機。"
-# 環境變數 IMAGE_HOSTS 列出核准清單以外的主機時，打包失敗保存的錯誤訊息
-IMAGE_HOSTS_INVALID_ERROR = "IMAGE_HOSTS 必須只列出核准的 HTTPS 圖片主機。"
+# 打包因非預期的失敗而結束時，worker 印到標準輸出的那一行紀錄的事件名稱
+PACKAGE_FAILED_EVENT = "package_failed"
+# 打包遇到其他非預期的錯誤（錯誤代碼 1000）時，打包失敗保存的錯誤訊息：固定訊息加上錯誤代碼，不帶例外原文
+UNEXPECTED_FAILURE_ERROR = "打包時發生錯誤，請稍後再試。（錯誤代碼：1000）"
+# 打包服務的暫存空間不足（錯誤代碼 1001）時，打包失敗保存的錯誤訊息
+STORAGE_FULL_FAILURE_ERROR = "打包時發生錯誤，請稍後再試。（錯誤代碼：1001）"
+# ZIP 上傳到 S3 失敗（錯誤代碼 1002）時，打包失敗保存的錯誤訊息
+UPLOAD_FAILURE_ERROR = "打包時發生錯誤，請稍後再試。（錯誤代碼：1002）"
+# 環境變數 IMAGE_HOSTS 缺少，或列出核准清單以外的主機（錯誤代碼 1003）時，打包失敗保存的錯誤訊息；兩種設定錯誤的訊息相同
+IMAGE_HOSTS_FAILURE_ERROR = "打包時發生錯誤，請稍後再試。（錯誤代碼：1003）"
 # 已失敗的一般任務保存的結果：擷取 worker 出錯時寫入的錯誤資訊
 FAILED_JOB_RESULT = {"error": "擷取失敗"}
 # 建立打包的路由鍵：打包服務依事件的 routeKey 找到處理函式
@@ -748,11 +757,125 @@ class UnconfiguredHostsCase:
 # 情境「Fail the package when the approved hosts are not configured」的兩種設定：
 # 缺少環境變數；列出核准清單以外的主機（即使同時列出核准的主機，整份清單仍視為不合法）
 UNCONFIGURED_HOSTS_CASES = (
-    UnconfiguredHostsCase(name="missing", image_hosts=None, error=IMAGE_HOSTS_MISSING_ERROR),
+    UnconfiguredHostsCase(name="missing", image_hosts=None, error=IMAGE_HOSTS_FAILURE_ERROR),
     UnconfiguredHostsCase(
         name="host_outside_approved_list",
         image_hosts="postfiles.pstatic.net,images.example",
-        error=IMAGE_HOSTS_INVALID_ERROR,
+        error=IMAGE_HOSTS_FAILURE_ERROR,
+    ),
+)
+
+
+def raise_on_second_zip_write(error_factory: Callable[[], BaseException]) -> Callable[..., None]:
+    """回傳「安裝失敗」的函式：打包 worker 寫入第二張圖片時，zipfile.ZipFile.writestr 拋出 error_factory 組出的例外
+
+    從外面觀察：只替換 zipfile.ZipFile.writestr，不碰打包 worker 內部的程式。第一次寫入照常執行原本的方法，
+    所以 ZIP 裡已經有第一張圖片，第二次寫入才失敗，模擬寫到一半暫存空間用完或沒有寫入權限。
+
+    Args:
+        error_factory (Callable[[], BaseException]): 每次失敗時組出一個新的例外，不同子測試不共用同一個例外物件
+
+    Returns:
+        Callable[..., None]: 安裝失敗的函式，參數依序是後端、package_id、ExitStack；
+            替換會放進 ExitStack，離開時自動還原
+    """
+
+    def install(backend: Backend, package_id: str, stack: contextlib.ExitStack) -> None:
+        """在 stack 裡把 zipfile.ZipFile.writestr 換成「第二次呼叫就拋出例外」的版本"""
+        # 替換之前的原本方法：第一次呼叫照常交給它
+        real_writestr = zipfile.ZipFile.writestr
+        # writestr 到目前為止被呼叫了幾次
+        write_count = 0
+
+        def writestr_failing_on_second_call(zip_file, *args, **kwargs):
+            """第二次呼叫拋出例外，其他次呼叫照常寫入"""
+            nonlocal write_count
+            write_count += 1
+            if write_count == 2:
+                raise error_factory()
+            return real_writestr(zip_file, *args, **kwargs)
+
+        stack.enter_context(mock.patch.object(zipfile.ZipFile, "writestr", new=writestr_failing_on_second_call))
+
+    return install
+
+
+def deny_zip_upload(backend: Backend, package_id: str, stack: contextlib.ExitStack) -> None:
+    """安裝失敗：這個打包的 ZIP 上傳到 S3 時被拒絕（AccessDenied），假 S3 照 boto3 的做法包成 S3UploadFailedError"""
+    backend.s3.fail("upload_file", package_zip_key(package_id), "AccessDenied", 403)
+
+
+def remove_image_hosts_setting(backend: Backend, package_id: str, stack: contextlib.ExitStack) -> None:
+    """安裝失敗：環境變數 IMAGE_HOSTS 不存在；環境變數的變動放進 stack，離開時自動還原"""
+    stack.enter_context(mock.patch.dict(os.environ))
+    os.environ.pop("IMAGE_HOSTS", None)
+
+
+@dataclass(frozen=True)
+class UnexpectedFailureCase:
+    """範例表「unexpected failures」的一列：怎麼製造失敗，以及打包文件的錯誤訊息與 package_failed 紀錄應該有的值"""
+
+    # 子測試名稱
+    name: str
+    # 安裝失敗的函式：參數依序是後端、package_id、ExitStack；放進 ExitStack 的替換在 worker 執行完之後還原
+    install_failure: Callable[[Backend, str, contextlib.ExitStack], None]
+    # 打包文件應該保存的錯誤訊息
+    error: str
+    # package_failed 紀錄的 error_type：例外的類別名稱
+    error_type: str
+    # package_failed 紀錄的 error_code：錯誤代碼的整數值
+    error_code: int
+    # package_failed 紀錄的 error_meaning：錯誤代碼的意思，逐字寫出表中的文字
+    error_meaning: str
+    # 例外自己的說明裡的片段：只能出現在打包 log 的 debug 紀錄，不能出現在打包文件的 error 與 package_failed 那一行
+    exception_texts: tuple[str, ...]
+    # worker 嘗試上傳 ZIP 的次數：只有上傳失敗那一列是 1，其餘列在上傳之前就失敗，是 0
+    upload_attempts: int
+
+
+# 範例表「unexpected failures」的全部四列：寫入第二張圖片時暫存空間不足、ZIP 上傳被拒絕、IMAGE_HOSTS 缺少、
+# 寫入第二張圖片時沒有權限（errno 13 不是空間不足，歸到其他非預期的錯誤）
+UNEXPECTED_FAILURE_CASES = (
+    UnexpectedFailureCase(
+        name="storage_full_while_writing_zip",
+        install_failure=raise_on_second_zip_write(lambda: OSError(errno.ENOSPC, "No space left on device")),
+        error=STORAGE_FULL_FAILURE_ERROR,
+        error_type="OSError",
+        error_code=1001,
+        error_meaning="打包服務的暫存空間不足",
+        exception_texts=("No space left on device",),
+        upload_attempts=0,
+    ),
+    UnexpectedFailureCase(
+        name="zip_upload_denied",
+        install_failure=deny_zip_upload,
+        error=UPLOAD_FAILURE_ERROR,
+        error_type="S3UploadFailedError",
+        error_code=1002,
+        error_meaning="ZIP 上傳到 S3 失敗",
+        # S3UploadFailedError 的說明帶著 S3 的錯誤代碼、上傳的檔案與 key
+        exception_texts=("AccessDenied", "Failed to upload", "images.zip"),
+        upload_attempts=1,
+    ),
+    UnexpectedFailureCase(
+        name="image_hosts_missing",
+        install_failure=remove_image_hosts_setting,
+        error=IMAGE_HOSTS_FAILURE_ERROR,
+        error_type="ImageHostsConfigurationError",
+        error_code=1003,
+        error_meaning="圖片主機設定（IMAGE_HOSTS）無法使用",
+        exception_texts=("IMAGE_HOSTS 未設定",),
+        upload_attempts=0,
+    ),
+    UnexpectedFailureCase(
+        name="permission_denied_while_writing_zip",
+        install_failure=raise_on_second_zip_write(lambda: PermissionError(errno.EACCES, "Permission denied")),
+        error=UNEXPECTED_FAILURE_ERROR,
+        error_type="PermissionError",
+        error_code=1000,
+        error_meaning="其他非預期的錯誤",
+        exception_texts=("Permission denied",),
+        upload_attempts=0,
     ),
 )
 
@@ -1484,8 +1607,13 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
         indices: list[int] | None,
         cache_key: str,
         error: str,
+        upload_attempts: int = 0,
     ):
-        """檢查打包失敗後的全部對外結果：打包文件是 failed 並帶著錯誤訊息，沒有 ZIP，也沒有簽發下載網址"""
+        """檢查打包失敗後的全部對外結果：打包文件是 failed 並帶著錯誤訊息，沒有 ZIP，也沒有簽發下載網址
+
+        upload_attempts 是 worker 嘗試上傳 ZIP 的次數，預設 0（上傳之前就失敗）；上傳本身失敗時是 1，
+        上傳失敗，S3 裡一樣沒有 ZIP。
+        """
         expected_document = build_finished_package_document(
             package_id,
             job_id,
@@ -1496,7 +1624,7 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
         )
         self.assertEqual(backend.s3.read_json(package_state_key(package_id)), expected_document)
         self.assertNotIn(package_zip_key(package_id), backend.s3.keys())
-        self.assertEqual(backend.s3.calls_to("upload_file"), [])
+        self.assertEqual(len(backend.s3.calls_to("upload_file")), upload_attempts)
         self.assertEqual(backend.s3.calls_to("generate_presigned_url"), [])
         self.assert_json_writes(backend)
         self.assert_single_bucket(backend)
@@ -1515,6 +1643,78 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
         self.assertEqual(sorted(backend.images.requested_urls), sorted(PACKAGE_IMAGE_URLS))
         self.assert_package_completed(backend, package_id, JOB_ID, None, cache_key, expected_entries)
         self.assertEqual(backend.s3.read_json(package_state_key(package_id))["result"]["file_count"], 3)
+
+    # spectra-scenario: backend-image-packaging / Store images without compression in album order
+    def test_store_images_without_compression_in_album_order(self):
+        """三張圖片依相簿順序放進 ZIP，每個項目都是 ZIP_STORED（不壓縮）、解壓權限是 0o644，內容等於伺服器回傳的位元組
+
+        只讀上傳到 S3 的 ZIP 來檢查，不碰打包 worker 內部的程式。
+        """
+        backend = install_backend_fakes(self)
+        seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
+        serve_images(backend, PACKAGE_IMAGE_URLS, PACKAGE_IMAGE_CONTENTS)
+
+        package_id, _ = self.submit_and_run_worker(backend)
+
+        with zipfile.ZipFile(io.BytesIO(backend.s3.read_bytes(package_zip_key(package_id)))) as archive:
+            entries = archive.infolist()
+            self.assertEqual([entry.filename for entry in entries], PACKAGE_ENTRY_NAMES)
+            self.assertEqual([entry.compress_type for entry in entries], [zipfile.ZIP_STORED] * len(entries))
+            # 項目記下的檔案類型與權限（external_attr 的高 16 位元）是一般檔案、rw-r--r--，和以前圖片存成檔案再打包時相同
+            self.assertEqual([entry.external_attr >> 16 for entry in entries], [stat.S_IFREG | 0o644] * len(entries))
+            self.assertEqual([archive.read(entry) for entry in entries], PACKAGE_IMAGE_CONTENTS)
+
+    # spectra-scenario: backend-image-packaging / Keep only the ZIP in the temporary directory
+    def test_keep_only_the_zip_in_the_temporary_directory(self):
+        """10 張圖片（分成兩批下載）：每次寫入 ZIP 之後，打包 worker 的暫存目錄裡都只有 images.zip
+
+        從外面觀察：記下打包 worker 建立的暫存目錄，並在每次 zipfile.ZipFile.write 與 writestr 執行完之後，
+        列出那個目錄裡的檔案。
+        """
+        image_urls = [f"https://postfiles.pstatic.net/blog/photo-{number}.jpg?type=w3840" for number in range(1, 11)]
+        image_contents = [f"image-{number}".encode() for number in range(1, 11)]
+        expected_entries = [(f"photo-{number}.jpg", image_contents[number - 1]) for number in range(1, 11)]
+        backend = install_backend_fakes(self)
+        seed_job_with_images(backend, image_urls)
+        serve_images(backend, image_urls, image_contents)
+        # 打包 worker 在測試期間建立的暫存目錄路徑
+        worker_directories: list[str] = []
+        # 每次寫入 ZIP 之後，worker 暫存目錄裡的檔名（已排序）
+        listings_after_each_write: list[list[str]] = []
+        # 替換之前的原本類別：記錄用的子類別要繼承它，才能照常建立與清除暫存目錄
+        real_temporary_directory = tempfile.TemporaryDirectory
+        real_write = zipfile.ZipFile.write
+        real_writestr = zipfile.ZipFile.writestr
+
+        class RecordingTemporaryDirectory(real_temporary_directory):
+            """行為和 tempfile.TemporaryDirectory 相同，另外記下建立出來的目錄路徑"""
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                worker_directories.append(self.name)
+
+        def observe_after_write(real_method):
+            """包住 ZipFile 的寫入方法：先照常寫入，再記下 worker 暫存目錄裡的檔名"""
+
+            def observing_method(zip_file, *args, **kwargs):
+                result = real_method(zip_file, *args, **kwargs)
+                listings_after_each_write.append(sorted(os.listdir(worker_directories[-1])))
+                return result
+
+            return observing_method
+
+        with (
+            mock.patch.object(tempfile, "TemporaryDirectory", new=RecordingTemporaryDirectory),
+            mock.patch.object(zipfile.ZipFile, "write", new=observe_after_write(real_write)),
+            mock.patch.object(zipfile.ZipFile, "writestr", new=observe_after_write(real_writestr)),
+        ):
+            package_id, cache_key = self.submit_and_run_worker(backend)
+
+        self.assertEqual(len(worker_directories), 1)
+        self.assertGreaterEqual(len(listings_after_each_write), len(image_urls))
+        for listing in listings_after_each_write:
+            self.assertEqual(listing, ["images.zip"])
+        self.assert_package_completed(backend, package_id, JOB_ID, None, cache_key, expected_entries)
 
     # spectra-scenario: backend-image-packaging / Package worker triggered by async invoke
     def test_run_package_worker_from_event(self):
@@ -1738,7 +1938,7 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
 
     # spectra-scenario: backend-image-packaging / Fail the package when the approved hosts are not configured
     def test_fail_package_when_approved_hosts_are_not_configured(self):
-        """IMAGE_HOSTS 缺少，或列出核准清單以外的主機：打包失敗並帶著錯誤訊息，沒有建立下載用戶端，也沒有請求任何圖片"""
+        """IMAGE_HOSTS 缺少，或列出核准清單以外的主機：打包失敗並帶著固定訊息加錯誤代碼 1003，沒有建立下載用戶端或請求圖片"""
         for case in UNCONFIGURED_HOSTS_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)
@@ -1923,6 +2123,74 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
             json.loads(lines[0]),
             {"event": LOG_NOT_SAVED_EVENT, "package_id": package_id, "error_type": "ClientError"},
         )
+
+    # spectra-scenario: backend-image-packaging / Hide the error of an unexpected packaging failure
+    # spectra-scenario: backend-image-packaging / Hide the error of an unexpected packaging failure / unexpected failures
+    def test_hide_the_error_of_an_unexpected_packaging_failure(self):
+        """範例表的四種非預期失敗：打包文件只有固定訊息加錯誤代碼，標準輸出剛好一行 package_failed，兩者都不含例外原文
+
+        四列都在沒開 DEBUG_MODE 時執行，證明 package_failed 不受 DEBUG_MODE 影響、一定會印出。
+        例外自己的說明照舊只寫進打包 log 的 debug 紀錄，同一行 package_failed 也跟著存進打包 log。
+        """
+        for case in UNEXPECTED_FAILURE_CASES:
+            with self.subTest(case_name=case.name):
+                backend = install_backend_fakes(self)
+                seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
+                serve_images(backend, PACKAGE_IMAGE_URLS, PACKAGE_IMAGE_CONTENTS)
+                self.clock.set(SUBMIT_TIME)
+                package_id, cache_key = self.submit_package(backend)
+                self.clock.set(WORKER_TIME)
+
+                with contextlib.ExitStack() as stack:
+                    # 明確關閉 DEBUG_MODE：package_failed 要在沒開的時候照樣印出
+                    stack.enter_context(mock.patch.dict(os.environ))
+                    os.environ.pop("DEBUG_MODE", None)
+                    case.install_failure(backend, package_id, stack)
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        executed = backend.run_dispatched_workers()
+
+                self.assertEqual([invocation.payload for invocation in executed], [worker_payload(package_id, None)])
+                printed = output.getvalue()
+                # DEBUG_MODE 真的沒開：標準輸出沒有任何 [DEBUG] 行
+                self.assertNotIn("[DEBUG]", printed)
+                # 打包文件：failed，error 剛好是固定訊息加錯誤代碼，沒有 ZIP，沒有簽發下載網址
+                self.assert_package_failed(
+                    backend, package_id, JOB_ID, None, cache_key, case.error, upload_attempts=case.upload_attempts
+                )
+                # 標準輸出：剛好一行 package_failed，欄位等於表中的值，error_code 是整數
+                expected_line = {
+                    "event": PACKAGE_FAILED_EVENT,
+                    "package_id": package_id,
+                    "job_id": JOB_ID,
+                    "error_type": case.error_type,
+                    "error_code": case.error_code,
+                    "error_meaning": case.error_meaning,
+                }
+                lines = event_json_lines(printed, PACKAGE_FAILED_EVENT)
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(json.loads(lines[0]), expected_line)
+                self.assertIsInstance(json.loads(lines[0])["error_code"], int)
+                # 打包文件的 error、那一行紀錄與標準輸出全文，都沒有 Errno 與例外自己的說明
+                stored_error = backend.s3.read_json(package_state_key(package_id))["result"]["error"]
+                for hidden_text in ("Errno", *case.exception_texts):
+                    self.assertNotIn(hidden_text, stored_error)
+                    self.assertNotIn(hidden_text, lines[0])
+                    self.assertNotIn(hidden_text, printed)
+                # 打包 log：同一行 package_failed 也存進去（只多一個 timestamp），例外的說明則只留在 debug 紀錄
+                stored_logs = backend.s3.read_json(package_log_key(package_id))["logs"]
+                logged_failures = [entry for entry in stored_logs if entry.get("event") == PACKAGE_FAILED_EVENT]
+                self.assertEqual(len(logged_failures), 1)
+                logged_failure = dict(logged_failures[0])
+                self.assertIsInstance(logged_failure.pop("timestamp"), int | float)
+                self.assertEqual(logged_failure, expected_line)
+                debug_failures = [
+                    entry["message"]
+                    for entry in stored_logs
+                    if str(entry.get("message", "")).startswith(f"打包失敗: {package_id}")
+                ]
+                self.assertEqual(len(debug_failures), 1)
+                for exception_text in case.exception_texts:
+                    self.assertIn(exception_text, debug_failures[0])
 
 
 if __name__ == "__main__":

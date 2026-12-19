@@ -230,7 +230,7 @@ def build_ai_job(**changes: Any) -> dict:
     }
 
 
-def build_regular_job(**changes: Any) -> dict:
+def build_job_without_parser(**changes: Any) -> dict:
     """組出事先放進 S3 的、沒有 parser 欄位的任務文件：也沒有受理欄位，期限是建立時間加 300 秒
 
     用在兩種地方：不看 parser 的操作（確認派送、寫回結果等），以及要確認沒有 parser 欄位的任務
@@ -971,13 +971,13 @@ MISMATCH_CASES = (
     ),
     MismatchCase(
         name="stored_job_has_no_parser",
-        stored_job=build_regular_job(),
+        stored_job=build_job_without_parser(),
         request_changes={},
         expected_field="parser",
     ),
     MismatchCase(
         name="stored_job_has_no_parser_and_the_request_is_regular_with_the_same_blog_url",
-        stored_job=build_regular_job(),
+        stored_job=build_job_without_parser(),
         request_changes={"parser": "regular"},
         expected_field="parser",
     ),
@@ -996,7 +996,7 @@ MISMATCH_CASES = (
 EXTRA_MISMATCH_CASES = (
     MismatchCase(
         name="both_parser_and_blog_url_differ",
-        stored_job=build_regular_job(),
+        stored_job=build_job_without_parser(),
         request_changes={"blog_url": OTHER_BLOG_URL},
         expected_field="parser",
     ),
@@ -1528,11 +1528,11 @@ EXTRA_DISPATCH_CASES = (
     ),
     DispatchCase(
         name="confirm_job_without_a_parser",
-        stored_job=build_regular_job(),
+        stored_job=build_job_without_parser(),
         op="confirm_dispatch",
         now=DISPATCH_NOW,
         expected_next="accepted",
-        written_job=confirmed_job(build_regular_job(), DISPATCH_NOW),
+        written_job=confirmed_job(build_job_without_parser(), DISPATCH_NOW),
     ),
 )
 
@@ -1782,7 +1782,7 @@ CLAIM_CASES = (
     ),
     ClaimCase(
         name="claim_a_job_without_a_parser",
-        stored_job=build_regular_job(),
+        stored_job=build_job_without_parser(),
         claim_token=TOKEN_A,
         now=1_900_000_010,
         expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
@@ -1844,7 +1844,7 @@ EXTRA_CLAIM_CASES = (
     ),
     ClaimCase(
         name="claim_a_completed_job_without_a_parser",
-        stored_job=build_regular_job(status="completed", result=completed_result()),
+        stored_job=build_job_without_parser(status="completed", result=completed_result()),
         claim_token=TOKEN_A,
         now=1_900_000_010,
         expected_error=error_result("conflict", CONFLICT_MESSAGE, field="parser"),
@@ -2298,7 +2298,7 @@ CLAIMED_BY_A = build_claimed_ai_job(TOKEN_A)
 # 範例表「Result outcomes」用的任務：處理中，已用認領代號 B 認領
 CLAIMED_BY_B = build_claimed_ai_job(TOKEN_B)
 # 補充情況用的任務：沒有 parser 欄位的任務，已用認領代號 A 認領（寫回結果不看 parser）
-CLAIMED_REGULAR_JOB = build_regular_job(
+CLAIMED_JOB_WITHOUT_PARSER = build_job_without_parser(
     worker_claimed_at=STORED_CLAIM_AT, worker_claim_token=TOKEN_A, worker_request_id=STORED_REQUEST_ID
 )
 
@@ -2410,11 +2410,11 @@ EXTRA_RESULT_CASES = (
     ),
     ResultCase(
         name="complete_a_job_without_a_parser",
-        stored_job=CLAIMED_REGULAR_JOB,
+        stored_job=CLAIMED_JOB_WITHOUT_PARSER,
         event=complete_event(),
         now=AI_CREATED_AT + 100,
         expected_error=None,
-        written_job=result_written_job(CLAIMED_REGULAR_JOB, "completed", worker_result(), AI_CREATED_AT + 100),
+        written_job=result_written_job(CLAIMED_JOB_WITHOUT_PARSER, "completed", worker_result(), AI_CREATED_AT + 100),
         logged_reason=None,
     ),
     ResultCase(
@@ -2567,7 +2567,7 @@ LOGGED_PARSER_CASES = (
     ),
     LoggedParserCase(
         name="failed_job_without_a_parser",
-        stored_job=settled_job(CLAIMED_REGULAR_JOB, 1_900_000_300, REGULAR_TIMEOUT_ERROR),
+        stored_job=settled_job(CLAIMED_JOB_WITHOUT_PARSER, 1_900_000_300, REGULAR_TIMEOUT_ERROR),
         now=1_900_000_300,
         expected_error=error_result("not_processing", NOT_PROCESSING_MESSAGE, status="failed"),
         logged_fields={"reason": "not_processing", "status": "failed", "parser": None},
@@ -3053,7 +3053,7 @@ class RuleErrorParserTest(WriteOperationTestCase):
         字串原樣帶出，沒有 parser 欄位時是 None；逾期的例外在逾時結果寫入成功之後才拋出，
         帶的是被寫成失敗的那個任務的 parser
         """
-        finished_without_parser = settled_job(CLAIMED_REGULAR_JOB, 1_900_000_300, REGULAR_TIMEOUT_ERROR)
+        finished_without_parser = settled_job(CLAIMED_JOB_WITHOUT_PARSER, 1_900_000_300, REGULAR_TIMEOUT_ERROR)
         # (名稱, 事先保存的任務, 現在時間, 要呼叫的函式, 預期拋出的例外, 預期的 parser)
         rows = (
             (

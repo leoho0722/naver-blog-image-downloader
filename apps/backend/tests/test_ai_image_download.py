@@ -2,10 +2,10 @@
 
 import asyncio
 import contextlib
+import errno
 import io
 import json
 import os
-import tempfile
 import unittest
 import zipfile
 from unittest import mock
@@ -117,28 +117,38 @@ class AIImageDownloadTests(unittest.TestCase):
         """
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
+    def collect_downloads(self, urls, **download_arguments):
+        """呼叫 fetcher.download_images，用寫入函式收集每張成功下載的照片，回傳（檔名, 內容）列表
+
+        列表依寫入函式被呼叫的順序排列；同時確認 download_images 回傳的檔名列表，和寫入函式收到的檔名完全相同。
+
+        Args:
+            urls: 要下載的圖片網址列表
+            **download_arguments: 其餘原樣交給 fetcher.download_images 的參數（image_hosts、client_factory 等）
+        """
+        # 寫入函式收到的（檔名, 內容），依被呼叫的順序排列
+        collected = []
+
+        def write_image(filename, content):
+            collected.append((filename, content))
+
+        written_filenames = asyncio.run(fetcher.download_images(urls, write_image, **download_arguments))
+
+        self.assertEqual(written_filenames, [filename for filename, _ in collected])
+        return collected
+
     def download(self, urls, handler, *, hosts=APPROVED_HOSTS):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            return asyncio.run(
-                fetcher.download_images(
-                    urls,
-                    tmp_dir,
-                    image_hosts=hosts,
-                    client_factory=client_factory_for(handler),
-                )
-            )
+        """下載 urls，回傳下載成功的照片（檔名, 內容）列表"""
+        return self.collect_downloads(urls, image_hosts=hosts, client_factory=client_factory_for(handler))
 
     def download_with_log(self, urls, handler):
         """同 download，另外帶入 LOG_FIELDS 並擷取標準輸出，回傳（下載成功的照片, 標準輸出的 image_host_blocked 行）"""
-        with tempfile.TemporaryDirectory() as tmp_dir, contextlib.redirect_stdout(io.StringIO()) as output:
-            downloaded = asyncio.run(
-                fetcher.download_images(
-                    urls,
-                    tmp_dir,
-                    image_hosts=APPROVED_HOSTS,
-                    client_factory=client_factory_for(handler),
-                    log_fields=LOG_FIELDS,
-                )
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            downloaded = self.collect_downloads(
+                urls,
+                image_hosts=APPROVED_HOSTS,
+                client_factory=client_factory_for(handler),
+                log_fields=LOG_FIELDS,
             )
         return downloaded, event_json_lines(output.getvalue(), BLOCKED_EVENT)
 
@@ -186,19 +196,9 @@ class AIImageDownloadTests(unittest.TestCase):
                 return httpx.Response(302, headers={"Location": "../cdn/photo.jpg"}, request=request)
             return httpx.Response(200, content=b"photo-bytes", request=request)
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            downloaded = asyncio.run(
-                fetcher.download_images(
-                    [source],
-                    tmp_dir,
-                    image_hosts=APPROVED_HOSTS,
-                    client_factory=client_factory_for(relative_redirect_handler),
-                )
-            )
-            self.assertEqual(requests, [source, destination])
-            self.assertEqual(len(downloaded), 1)
-            with open(downloaded[0][1], "rb") as image_file:
-                self.assertEqual(image_file.read(), b"photo-bytes")
+        downloaded = self.download([source], relative_redirect_handler)
+        self.assertEqual(requests, [source, destination])
+        self.assertEqual(downloaded, [("photo.jpg", b"photo-bytes")])
 
         loop_requests = []
 
@@ -475,7 +475,8 @@ class AIImageDownloadTests(unittest.TestCase):
         self.assertEqual(backend.images.requested_urls, [])
         package = backend.s3.read_json(PACKAGE_STATE_KEY)
         self.assertEqual(package["status"], PackageStatus.FAILED)
-        self.assertIn("IMAGE_HOSTS", package["result"]["error"])
+        # 使用者看到的是固定訊息加上錯誤代碼 1003（圖片主機設定無法使用），不含設定值或例外原文
+        self.assertEqual(package["result"]["error"], "打包時發生錯誤，請稍後再試。（錯誤代碼：1003）")
 
     # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
     def test_blocked_urls_write_one_log_line_with_stage_scheme_and_host(self):
@@ -575,14 +576,11 @@ class AIImageDownloadTests(unittest.TestCase):
 
     def test_blocked_log_has_only_event_stage_scheme_and_host_without_log_fields(self):
         """沒有帶入 log_fields 時，紀錄只有 event、stage、scheme、host"""
-        with tempfile.TemporaryDirectory() as tmp_dir, contextlib.redirect_stdout(io.StringIO()) as output:
-            downloaded = asyncio.run(
-                fetcher.download_images(
-                    ["https://images.example/a.jpg"],
-                    tmp_dir,
-                    image_hosts=APPROVED_HOSTS,
-                    client_factory=client_factory_for(lambda request: httpx.Response(200, request=request)),
-                )
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            downloaded = self.collect_downloads(
+                ["https://images.example/a.jpg"],
+                image_hosts=APPROVED_HOSTS,
+                client_factory=client_factory_for(lambda request: httpx.Response(200, request=request)),
             )
 
         self.assertEqual(downloaded, [])
@@ -610,16 +608,9 @@ class AIImageDownloadTests(unittest.TestCase):
 
         # 環境變數只列出 postfiles.pstatic.net：另一個核准主機不在這次的設定裡，也不能下載
         with mock.patch.dict(os.environ, {"IMAGE_HOSTS": "postfiles.pstatic.net"}):
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                downloaded = asyncio.run(
-                    fetcher.download_images(
-                        [approved_url, unlisted_url],
-                        tmp_dir,
-                        client_factory=recording_factory,
-                    )
-                )
+            downloaded = self.collect_downloads([approved_url, unlisted_url], client_factory=recording_factory)
 
-        self.assertEqual([name for name, _ in downloaded], ["approved.jpg"])
+        self.assertEqual(downloaded, [("approved.jpg", b"photo-bytes")])
         self.assertEqual(requests, [approved_url])
         self.assertEqual(len(client_options), 1)
         self.assertIs(client_options[0]["follow_redirects"], False)
@@ -639,19 +630,43 @@ class AIImageDownloadTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ):
             os.environ.pop("IMAGE_HOSTS", None)
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                with self.assertRaises(ValueError) as raised:
-                    asyncio.run(
-                        fetcher.download_images(
-                            ["https://postfiles.pstatic.net/photos/photo.jpg"],
-                            tmp_dir,
-                            client_factory=recording_factory,
-                        )
-                    )
+            with self.assertRaises(ValueError) as raised:
+                self.collect_downloads(
+                    ["https://postfiles.pstatic.net/photos/photo.jpg"],
+                    client_factory=recording_factory,
+                )
 
         self.assertEqual(str(raised.exception), "IMAGE_HOSTS 未設定或沒有有效的圖片主機。")
         self.assertEqual(client_options, [])
         self.assertEqual(requests, [])
+
+    def test_write_failure_is_raised_and_not_counted_as_a_failed_download(self):
+        """寫入函式拋出的例外（例如暫存空間不足）直接往外拋，不會被當成那張照片下載失敗而略過"""
+        first_url = "https://postfiles.pstatic.net/photos/first.jpg"
+        second_url = "https://postfiles.pstatic.net/photos/second.jpg"
+        # 寫入函式收到的檔名，依被呼叫的順序排列
+        written_filenames = []
+
+        def handler(request):
+            return httpx.Response(200, content=b"photo-bytes", request=request)
+
+        def failing_write_image(filename, content):
+            written_filenames.append(filename)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with self.assertRaises(OSError) as raised:
+            asyncio.run(
+                fetcher.download_images(
+                    [first_url, second_url],
+                    failing_write_image,
+                    image_hosts=APPROVED_HOSTS,
+                    client_factory=client_factory_for(handler),
+                )
+            )
+
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        # 第一次寫入就失敗，整個下載中止，沒有再寫第二張
+        self.assertEqual(written_filenames, ["first.jpg"])
 
     # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
     # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts / Blocked destinations

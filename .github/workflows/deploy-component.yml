@@ -553,6 +553,47 @@ jobs:
             echo "skip=${SKIP}"
           } >> "$GITHUB_OUTPUT"
 
+      # 以 Python 內建的 tomllib 再讀一次後端的版號，和上一個步驟用 sed 讀到的版號交叉比對，兩個值不同或 tomllib 讀不到就失敗，不建置映像也不部署。
+      # 為什麼要比對：共用的版號讀法（read_version）用 sed，因為 deploy job 持有 AWS 憑證、release-component.yml 持有發版權限，兩處都不能執行語言環境，四份讀法又必須逐字相同；
+      # 但 sed 讀 TOML 仍有誤讀的可能（例如 [project] 裡有一個多行字串，其中一行長得像 version = "9.9.9"，真正的 version 卻因為等號前是 Tab 而讀不到），
+      # 所以在不持有任何部署憑證的 build job，再用 TOML 解析器讀一次。ubuntu-latest 內建 Python 3.12，tomllib 是標準函式庫。
+      # 這個步驟不安裝任何套件，也不執行 repo 裡的檔案：python3 -I -c 只執行下面引號裡那一小段程式文字。
+      # -I（隔離模式）讓 Python 不把目前的工作目錄與使用者目錄放進模組搜尋路徑，也不讀 PYTHON* 環境變數，
+      # 所以 repo 根目錄就算放了一個 tomllib.py，import tomllib 載入的仍是標準函式庫，不會執行那個檔案。
+      # 版號步驟不論略過與否都會輸出 version，所以這個步驟沒有 if，每次都執行：版號讀錯時，略過的判斷也可能是錯的，略過時也要比對。
+      # 只有版號檔的讀取方式（呼叫端的輸入 version_format）是 pyproject 才比對；其他格式沒有 TOML 可以讀，印一行說明後成功結束，不執行 python3。
+      # 這個步驟只在這個檔案的 build job，Web CD 沒有這份（Web 的版號檔是 package.json，由它自己的步驟用 Node.js 交叉比對），所以不在逐字相同的看守範圍內。
+      - name: Cross-check pyproject version with tomllib
+        env:
+          # 版號檔的路徑與讀取方式，都是呼叫端傳入的輸入（和版號步驟用的值相同）
+          VERSION_FILE: ${{ inputs.version_file }}
+          VERSION_FORMAT: ${{ inputs.version_format }}
+          # 上一個步驟用 sed 讀到的版號（已確認是 X.Y.Z 三段版號）
+          SED_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # 只有 pyproject 格式的版號檔才用 tomllib 比對；其他格式（例如 plain-text 的純文字版號檔）沒有 TOML 可以讀，印一行說明後成功結束，不執行 python3
+          if [ "$VERSION_FORMAT" != "pyproject" ]; then
+            echo "版號檔的讀取方式是 ${VERSION_FORMAT}，不是 pyproject，不需要用 tomllib 交叉比對版號"
+            exit 0
+          fi
+
+          # tomllib 讀到的版號：以 TOML 解析 $VERSION_FILE，取 [project] 的 version。
+          # python3 -I -c 只執行引號裡這一小段程式文字，不執行 repo 裡的檔案；檔名以第一個命令列參數傳入（程式裡的 sys.argv[1]），不拼進程式文字。
+          # 找不到 python3、檔案讀取失敗、不是合法的 TOML 或沒有 project.version 時，這個指令會以非零的結束碼結束（原因在上方的錯誤訊息），這裡再補上說明並讓步驟失敗
+          if ! TOMLLIB_VERSION=$(python3 -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "$VERSION_FILE"); then
+            echo "::error::tomllib 無法讀取 ${VERSION_FILE} 的 project.version（找不到 python3、檔案讀取失敗、不是合法的 TOML，或沒有 project.version），sed 讀到「${SED_VERSION}」。這次不會建置映像、不會部署，也不會建立 tag 與 Release"
+            exit 1
+          fi
+
+          # 兩個值不同時失敗。訊息裡 tomllib 讀到的值取自版號檔，先把不能印出的字元（例如換行）換成問號，不讓值裡的換行變成另一行 workflow 命令
+          if [ "$SED_VERSION" != "$TOMLLIB_VERSION" ]; then
+            echo "::error::${VERSION_FILE} 的版號有兩種讀法，結果不同：sed 讀到「${SED_VERSION}」，tomllib 讀到「${TOMLLIB_VERSION//[^[:print:]]/?}」。請確認 [project] 的 version。這次不會建置映像、不會部署，也不會建立 tag 與 Release"
+            exit 1
+          fi
+          echo "版號交叉比對通過：sed 與 tomllib 讀到的都是 ${SED_VERSION}"
+
       # 要部署時（沒有略過，版號的 tag 還不存在，而且版號等於 main 宣告的版號），部署內容必須等於 origin/main，不同就失敗，不建置、不推送映像。
       # 版號步驟只比對版號：上一個步驟（Verify commit is on main）已確認這次的 commit 是 origin/main 的祖先，
       # 所以內容不同，只可能是 main 上之後的 commit 以同一個版號改了部署內容（部署內容的組成見檔頭的說明）。
@@ -991,7 +1032,7 @@ jobs:
           fi
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v5
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-deploy-prod
           aws-region: ${{ inputs.aws_region }}

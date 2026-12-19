@@ -102,6 +102,9 @@ type stepView struct {
 	ContinueOnError string
 	// WorkingDirectory 是步驟的 working-directory，沒有寫時是空字串 (在 repo 根目錄執行)。
 	WorkingDirectory string
+	// Shell 是步驟自己寫的 shell，沒有寫時是空字串 (沿用 job 或 workflow 層級 defaults.run.shell，兩邊都沒寫就用 GitHub 的預設 bash -e {0})；
+	// 步驟實際生效的 shell 要經過 effectiveShell 才知道。
+	Shell string
 }
 
 // cloudFormationDeploy 是 job 裡的一個 aws cloudformation deploy 指令，連同它所在的步驟。
@@ -246,6 +249,7 @@ func jobSteps(t *testing.T, job *yaml.Node, jobName string) []stepView {
 		step.Run, _ = textAt(node, "run")
 		step.ContinueOnError, _ = textAt(node, "continue-on-error")
 		step.WorkingDirectory, _ = textAt(node, "working-directory")
+		step.Shell, _ = textAt(node, "shell")
 		steps = append(steps, step)
 	}
 	return steps
@@ -799,18 +803,20 @@ func jobGateOf(job *yaml.Node) jobGate {
 }
 
 // unconditionalCheckProblems 檢查「必要檢查」的 job 與步驟是不是無條件執行，回傳所有問題 (沒有問題時是空清單)；不需要 *testing.T，方便用表格測試涵蓋通過與不通過的例子。
-// gate 是 job 層級的欄位 (jobGateOf)，steps 是要看守的步驟 (例如執行 go test 或 cfn-lint 的那一步)，jobName 只用在訊息。
+// gate 是 job 層級的欄位 (jobGateOf)，steps 是要看守的步驟 (例如執行 go test 或 cfn-lint 的那一步)，jobName 只用在訊息；訊息裡的步驟名稱先經過 redactDigits 遮蔽 6 位以上的連續數字。
+// workflowDefaultShell 與 jobDefaultShell 是 workflow 層級與 job 層級的 defaults.run.shell，沒設時都傳空字串，用來算出各步驟實際生效的 shell (見 effectiveShell)。
 // 會回報：
 //   - job 層級的 if：條件不成立時整個 job 被略過；
 //   - job 層級的 continue-on-error (不是空字串也不是 false)：job 失敗會被放行；
 //   - job 層級的 needs：被依賴的 job 若被略過或失敗被放行，這個 job 也可能被略過，workflow 卻仍然成功，所以必要檢查的 job 不能依賴其他 job；
 //   - 指定步驟的 if：條件不成立時 (例如只在 pull_request 執行、main 的 push 略過) 步驟被略過；
-//   - 指定步驟的 continue-on-error (不是空字串也不是 false)：步驟失敗會被放行。
+//   - 指定步驟的 continue-on-error (不是空字串也不是 false)：步驟失敗會被放行；
+//   - 指定步驟實際生效的 shell 不是預設也不是 bash：步驟名義上執行、實際上沒有跑指令 (例如 bash -n {0})，或 run 的內容被別的直譯器解讀 (見 requiredStepShellProblems)。
 //
 // 為什麼要這麼嚴：Platform CD、Backend CD 與 Backend Go CD 只看各自的 CI 整體結論是不是 success。
-// 必要檢查被略過或失敗被放行，CI 仍然是 success，CD 就會部署沒有通過檢查的模板。
+// 必要檢查被略過、失敗被放行或根本沒有執行，CI 仍然是 success，CD 就會部署沒有通過檢查的模板。
 // Infra CI 沒有 CD，但看守共用同一套寫法，一併套用。
-func unconditionalCheckProblems(jobName string, gate jobGate, steps ...stepView) []string {
+func unconditionalCheckProblems(jobName string, gate jobGate, workflowDefaultShell, jobDefaultShell string, steps ...stepView) []string {
 	var problems []string
 	if gate.If != "" {
 		problems = append(problems, fmt.Sprintf("job %s 有 if 條件 (%s)：條件不成立時整個 job 會被略過，CI 仍會成功，CD 會部署沒有通過檢查的模板", jobName, redactDigits(gate.If)))
@@ -823,20 +829,69 @@ func unconditionalCheckProblems(jobName string, gate jobGate, steps ...stepView)
 	}
 	for _, step := range steps {
 		if step.If != "" {
-			problems = append(problems, fmt.Sprintf("job %s 的第 %d 個步驟 (%s) 有 if 條件 (%s)：被略過時 CI 仍會成功，CD 會部署沒有通過檢查的模板", jobName, step.Index+1, step.Name, redactDigits(step.If)))
+			problems = append(problems, fmt.Sprintf("job %s 的第 %d 個步驟 (%s) 有 if 條件 (%s)：被略過時 CI 仍會成功，CD 會部署沒有通過檢查的模板", jobName, step.Index+1, redactDigits(step.Name), redactDigits(step.If)))
 		}
 		if step.ContinueOnError != "" && step.ContinueOnError != "false" {
-			problems = append(problems, fmt.Sprintf("job %s 的第 %d 個步驟 (%s) 設了 continue-on-error (%s)：步驟失敗會被放行，CI 仍會成功，CD 會部署沒有通過檢查的模板", jobName, step.Index+1, step.Name, redactDigits(step.ContinueOnError)))
+			problems = append(problems, fmt.Sprintf("job %s 的第 %d 個步驟 (%s) 設了 continue-on-error (%s)：步驟失敗會被放行，CI 仍會成功，CD 會部署沒有通過檢查的模板", jobName, step.Index+1, redactDigits(step.Name), redactDigits(step.ContinueOnError)))
 		}
+	}
+	// 實際生效的 shell 只接受預設或 bash 的規則集中在這一行呼叫的函式
+	problems = append(problems, requiredStepShellProblems(jobName, workflowDefaultShell, jobDefaultShell, steps)...)
+	return problems
+}
+
+// requiredStepShell 是必要檢查的步驟除了「不寫 shell」(GitHub 的預設，等於 bash -e {0}) 以外，唯一接受的 shell。
+const requiredStepShell = "bash"
+
+// effectiveShell 決定 run 步驟實際生效的 shell，依「步驟自己的 shell → job 層級的 defaults.run.shell → workflow 層級的 defaults.run.shell」的順序，取第一個有寫 (不是空字串) 的：
+// workflowDefault 是 workflow 層級的 defaults.run.shell，jobDefault 是 job 層級的，沒設時都傳空字串 (參數的順序與 effectiveDefaultWorkingDirectory 相同)。
+// 步驟有寫就以步驟為準，即使 job 或 workflow 層級寫了別的；步驟沒寫時 job 層級優先，job 層級也沒寫才用 workflow 層級的；
+// 三處都沒寫時回傳空字串，表示用 GitHub 的預設 (Linux 上等於 bash -e {0})。
+func effectiveShell(step stepView, workflowDefault, jobDefault string) string {
+	if step.Shell != "" {
+		return step.Shell
+	}
+	if jobDefault != "" {
+		return jobDefault
+	}
+	return workflowDefault
+}
+
+// requiredStepShellProblems 檢查必要檢查的步驟實際生效的 shell (見 effectiveShell)，回傳所有不符之處 (全部符合時是空清單)：
+// 生效的 shell 只能是空字串 (沒寫，GitHub 的預設 bash -e {0}) 或 requiredStepShell (bash)，其他寫法一律回報，例如 bash -n {0}、sh、pwsh、python。
+// 為什麼要擋：看守規則是用 bash 的語意讀 run 的內容 (指令、參數、exit 0、|| true 等)，換成別的直譯器，實際執行的和看守看到的就可能不同，
+// 例如 bash -n {0} 只檢查語法、不執行任何指令，步驟顯示成功卻一個指令都沒跑；sh、pwsh、python 同樣是用別的直譯器解讀同一段文字。
+// 這些寫法 CI 都仍會成功，CD 照樣部署沒有通過檢查的模板。
+// 步驟自己沒寫 shell 時，job 或 workflow 層級的 defaults.run.shell 一樣會生效，所以兩邊都要看。
+// steps 是要看守的步驟 (都是 run 步驟)，順序與它們傳進來的順序相同；jobName 只用在訊息；訊息裡的步驟名稱與 shell 的值先經過 redactDigits 遮蔽 6 位以上的連續數字。
+func requiredStepShellProblems(jobName string, workflowDefaultShell, jobDefaultShell string, steps []stepView) []string {
+	var problems []string
+	for _, step := range steps {
+		shell := effectiveShell(step, workflowDefaultShell, jobDefaultShell)
+		if shell == "" || shell == requiredStepShell {
+			continue
+		}
+		problems = append(problems, fmt.Sprintf("job %s 的第 %d 個步驟 (%s) 生效的 shell 是 %q：必要檢查的步驟只能用預設的 shell (不寫 shell) 或 %s，其他寫法會讓實際執行的和看守看到的 run 內容不同 (例如 bash -n {0} 只檢查語法、不執行任何指令，步驟顯示成功卻沒有跑檢查)，CI 仍會成功，CD 會部署沒有通過檢查的模板；生效的 shell 依序取自步驟自己的 shell、job 層級、workflow 層級的 defaults.run.shell，請移除設定或改成 %s", jobName, step.Index+1, redactDigits(step.Name), redactDigits(shell), requiredStepShell, requiredStepShell))
 	}
 	return problems
 }
 
+// workflowUnconditionalCheckProblems 讀出 workflow 與 job 層級的 defaults.run.shell，再檢查 job 與指定的步驟是不是無條件執行，回傳所有問題 (規則見 unconditionalCheckProblems)：
+// workflow 是 job 所在的 workflow (讀最上層的 defaults.run.shell)，job 是 job 的 mapping 節點 (讀 if、continue-on-error、needs 與 job 層級的 defaults.run.shell)，
+// steps 是要看守的步驟，jobName 只用在訊息。
+func workflowUnconditionalCheckProblems(workflow *contract.Workflow, jobName string, job *yaml.Node, steps ...stepView) []string {
+	workflowDefaultShell, _ := textAt(workflow.Document, "defaults", "run", "shell")
+	jobDefaultShell, _ := textAt(job, "defaults", "run", "shell")
+	return unconditionalCheckProblems(jobName, jobGateOf(job), workflowDefaultShell, jobDefaultShell, steps...)
+}
+
 // requireUnconditionalChecks 確認 job 與指定的步驟是無條件執行 (規則見 unconditionalCheckProblems)；有問題時讓測試失敗，每個問題一則訊息。
-// job 是 job 的 mapping 節點，steps 是要看守的步驟 (例如執行 go test 或 cfn-lint 的那一步)。
-func requireUnconditionalChecks(t *testing.T, jobName string, job *yaml.Node, steps ...stepView) {
+// workflow 是 job 所在的 workflow (讀 workflow 層級的 defaults.run.shell)，job 是 job 的 mapping 節點，
+// steps 是要看守的步驟 (例如執行 go test 或 cfn-lint 的那一步)。
+// 步驟實際生效的 shell 以實際生效的值判斷 (見 workflowUnconditionalCheckProblems)：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.shell。
+func requireUnconditionalChecks(t *testing.T, workflow *contract.Workflow, jobName string, job *yaml.Node, steps ...stepView) {
 	t.Helper()
-	for _, problem := range unconditionalCheckProblems(jobName, jobGateOf(job), steps...) {
+	for _, problem := range workflowUnconditionalCheckProblems(workflow, jobName, job, steps...) {
 		t.Error(problem)
 	}
 }
@@ -2471,14 +2526,15 @@ type unconditionalCheckCase struct {
 	// steps 是要看守的步驟，只有它們會被檢查；沒有被指定的步驟不會傳進來。
 	steps []stepView
 	// wantProblems 是預期依序回報的問題各自必須含有的文字，問題的數量也必須剛好相同；預期通過時是 nil。
-	// 回報的順序固定：job 的 if、job 的 continue-on-error、job 的 needs，然後依步驟的順序，每個步驟先 if 再 continue-on-error。
+	// 回報的順序固定：job 的 if、job 的 continue-on-error、job 的 needs，然後依步驟的順序，每個步驟先 if 再 continue-on-error，最後依步驟的順序回報生效的 shell 不符的步驟。
+	// 這個表格的案例都沒有設定 shell (預設 shell 的案例見 TestEffectiveShell)。
 	wantProblems []string
 }
 
 // TestUnconditionalCheckProblems 確認「必要檢查要無條件執行」的共用規則：
 // job 與指定步驟都沒有 if、continue-on-error、needs 時通過 (continue-on-error: false 與空的 needs 清單視為沒有設定)；
 // 步驟 if: github.event_name == 'pull_request'、步驟 continue-on-error: true、job 層級的 if、job 層級的 continue-on-error、job 有 needs，
-// 以及 continue-on-error 寫成運算式與同時有多個問題時，都要回報，而且訊息指出 job 名稱、步驟名稱與問題。
+// 以及 continue-on-error 寫成運算式與同時有多個問題時，都要回報，而且訊息指出 job 名稱、步驟名稱與問題；步驟名稱含 6 位以上的連續數字時，訊息只顯示遮蔽後的名稱。
 func TestUnconditionalCheckProblems(t *testing.T) {
 	// goTest 與 lint 是兩個要看守的步驟，各案例只改它們和正確寫法不同的地方
 	goTest := stepView{Index: 1, Name: "Run platform contract tests", Run: "go test -race -count=1 . ./platform"}
@@ -2494,6 +2550,8 @@ func TestUnconditionalCheckProblems(t *testing.T) {
 	}
 	// digits 在執行時才組出 12 位數字，原始碼裡不寫任何看起來像帳號 ID 的數字
 	digits := strings.Repeat("7", 12)
+	// deploy 的步驟名稱含 12 位數字 (和 AWS 帳號 ID 同長度)，用來確認步驟名稱印在訊息裡之前會被遮蔽
+	deploy := stepView{Index: 1, Name: "Deploy to " + digits, Run: "aws sts get-caller-identity"}
 
 	cases := []unconditionalCheckCase{
 		// 通過
@@ -2583,9 +2641,15 @@ func TestUnconditionalCheckProblems(t *testing.T) {
 			[]stepView{withIf(goTest, "github.repository_id == "+digits)},
 			[]string{"有 if 條件 (github.repository_id == <連續數字>)"},
 		},
+		{
+			"步驟名稱含 6 位以上連續數字：訊息只顯示遮蔽後的名稱",
+			jobGate{},
+			[]stepView{withIf(deploy, "github.event_name == 'pull_request'")},
+			[]string{"job contract-tests 的第 2 個步驟 (Deploy to <連續數字>) 有 if 條件 (github.event_name == 'pull_request')"},
+		},
 	}
 	for _, c := range cases {
-		problems := unconditionalCheckProblems("contract-tests", c.gate, c.steps...)
+		problems := unconditionalCheckProblems("contract-tests", c.gate, "", "", c.steps...)
 		if len(problems) != len(c.wantProblems) {
 			t.Errorf("案例「%s」：預期有 %d 個問題，實際有 %d 個：%q", c.name, len(c.wantProblems), len(problems), problems)
 			continue
@@ -2597,6 +2661,222 @@ func TestUnconditionalCheckProblems(t *testing.T) {
 			if strings.Contains(problems[index], digits) {
 				t.Errorf("案例「%s」：問題訊息不能印出 6 位以上的連續數字，實際是「%s」", c.name, problems[index])
 			}
+		}
+	}
+}
+
+// effectiveShellCase 是 TestEffectiveShell 第一段的一組三個層級的 shell 與預期結果。
+type effectiveShellCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// workflowDefault 是 workflow 層級的 defaults.run.shell，沒設時是空字串。
+	workflowDefault string
+	// jobDefault 是 job 層級的 defaults.run.shell，沒設時是空字串。
+	jobDefault string
+	// stepShell 是步驟自己的 shell，沒設時是空字串。
+	stepShell string
+	// want 是預期實際生效的 shell；三處都沒設時是空字串 (GitHub 的預設)。
+	want string
+}
+
+// requiredShellCase 是 TestEffectiveShell 第二段的一組 job 層級欄位、兩個層級的預設 shell、要看守的步驟與預期結果。
+type requiredShellCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// gate 是 job 層級的 if、continue-on-error 與 needs。
+	gate jobGate
+	// workflowDefault 是 workflow 層級的 defaults.run.shell，沒設時是空字串。
+	workflowDefault string
+	// jobDefault 是 job 層級的 defaults.run.shell，沒設時是空字串。
+	jobDefault string
+	// steps 是要看守的步驟 (各自的 Shell 是步驟自己寫的 shell)。
+	steps []stepView
+	// wantProblems 是預期依序回報的問題各自必須含有的文字，問題的數量也必須剛好相同；預期通過時是 nil。
+	wantProblems []string
+}
+
+// yamlShellCase 是 TestEffectiveShell 第三段的一組合成 workflow 三個位置的 shell 與預期結果。
+type yamlShellCase struct {
+	// name 是案例說明，只用在失敗訊息。
+	name string
+	// workflowShell 是合成的 workflow 最上層 defaults.run.shell，空字串表示不寫。
+	workflowShell string
+	// jobShell 是合成的 job 底下 defaults.run.shell，空字串表示不寫。
+	jobShell string
+	// stepShell 是合成的步驟自己的 shell，空字串表示不寫。
+	stepShell string
+	// wantShell 是預期被回報的生效 shell；空字串表示預期通過。
+	wantShell string
+}
+
+// TestEffectiveShell 確認必要檢查的步驟「實際生效的 shell 只接受預設或 bash」的規則，分三段：
+//  1. effectiveShell 決定實際生效的 shell：三處都沒寫是空字串；只有一處寫就用那一處；
+//     步驟自己寫的優先於 job 層級的 defaults.run.shell，job 層級的優先於 workflow 層級的 defaults.run.shell
+//     (workflow 層級設 sh 時 job 層級設 bash 可以覆寫，job 層級設 bash 時步驟設 pwsh 又覆寫回 pwsh)。
+//  2. 經過 unconditionalCheckProblems：必要步驟生效的 shell 是 bash -n {0}、sh、pwsh、python 時各回報一個問題，訊息指出 job 名稱、步驟位置、步驟名稱與生效的 shell
+//     (步驟自己沒寫 shell，但 job 或 workflow 層級的 defaults.run.shell 是 sh 也要回報)；
+//     不寫 shell 與 bash (含被步驟或 job 層級覆寫成 bash) 通過；有多個問題時順序固定，步驟名稱與 shell 的值裡 6 位以上的連續數字會被遮蔽。
+//  3. 載入合成的 workflow，確認 jobSteps 讀得到步驟的 shell、workflowUnconditionalCheckProblems 讀得到 job 與 workflow 兩個層級的 defaults.run.shell。
+func TestEffectiveShell(t *testing.T) {
+	// 第一段：實際生效的 shell
+	effectiveCases := []effectiveShellCase{
+		{"三層都沒寫", "", "", "", ""},
+		{"只有 workflow 層級設 sh", "sh", "", "", "sh"},
+		{"只有 job 層級設 pwsh", "", "pwsh", "", "pwsh"},
+		{"只有步驟設 python", "", "", "python", "python"},
+		{"job 層級設 bash，覆寫 workflow 層級的 sh", "sh", "bash", "", "bash"},
+		{"步驟設 pwsh，覆寫 job 層級的 bash", "", "bash", "pwsh", "pwsh"},
+		{"步驟設 bash，覆寫 workflow 層級的 sh (job 層級沒寫)", "sh", "", "bash", "bash"},
+		{"三層都設，以步驟為準", "sh", "bash", "pwsh", "pwsh"},
+		{"workflow 與 job 層級都設，步驟沒寫，以 job 層級為準", "bash", "sh", "", "sh"},
+		{"workflow 與 job 層級設成同一個 shell", "bash", "bash", "", "bash"},
+		{"shell 含空白與 {0} 時原文照傳", "", "", "bash -n {0}", "bash -n {0}"},
+	}
+	for _, c := range effectiveCases {
+		if got := effectiveShell(stepView{Shell: c.stepShell}, c.workflowDefault, c.jobDefault); got != c.want {
+			t.Errorf("案例「%s」：workflow 層級是 %q、job 層級是 %q、步驟自己是 %q 時預期 %q，實際是 %q", c.name, c.workflowDefault, c.jobDefault, c.stepShell, c.want, got)
+		}
+	}
+
+	// 第二段：必要步驟生效的 shell 不是預設也不是 bash 就回報。
+	// goTest 與 lint 是兩個要看守的步驟 (位置與名稱和 TestUnconditionalCheckProblems 相同)，各案例只改它們和正確寫法不同的地方
+	goTest := stepView{Index: 1, Name: "Run platform contract tests", Run: "go test -race -count=1 . ./platform"}
+	lint := stepView{Index: 3, Name: "Lint platform templates", Run: "cfn-lint infra/platform/*.yaml"}
+	// withShell 回傳只改步驟自己的 shell 的步驟複本
+	withShell := func(step stepView, shell string) stepView {
+		step.Shell = shell
+		return step
+	}
+	// withIf 回傳只改 if 的步驟複本
+	withIf := func(step stepView, value string) stepView {
+		step.If = value
+		return step
+	}
+	// wantShell 回傳預期的問題裡必須含有的文字：指出 job 名稱、步驟位置、步驟名稱與生效的 shell
+	wantShell := func(step stepView, shell string) string {
+		return fmt.Sprintf("job contract-tests 的第 %d 個步驟 (%s) 生效的 shell 是 %q", step.Index+1, step.Name, shell)
+	}
+	// digits 在執行時才組出 12 位數字，原始碼裡不寫任何看起來像帳號 ID 的數字
+	digits := strings.Repeat("7", 12)
+	// deploy 的步驟名稱含 12 位數字 (和 AWS 帳號 ID 同長度)，用來確認步驟名稱與 shell 的值印在訊息裡之前會被遮蔽
+	deploy := stepView{Index: 1, Name: "Deploy to " + digits, Run: "aws sts get-caller-identity"}
+
+	requiredCases := []requiredShellCase{
+		// 通過
+		{"三處都沒寫 shell", jobGate{}, "", "", []stepView{goTest, lint}, nil},
+		{"步驟自己寫 bash", jobGate{}, "", "", []stepView{withShell(goTest, "bash")}, nil},
+		{"job 層級寫 bash", jobGate{}, "", "bash", []stepView{goTest}, nil},
+		{"workflow 層級寫 bash", jobGate{}, "bash", "", []stepView{goTest}, nil},
+		{"workflow 層級寫 sh，job 層級寫 bash 覆寫", jobGate{}, "sh", "bash", []stepView{goTest}, nil},
+		{"workflow 層級寫 pwsh，步驟自己寫 bash 覆寫", jobGate{}, "pwsh", "", []stepView{withShell(goTest, "bash")}, nil},
+		{"沒有指定任何步驟，預設 shell 不符也沒有問題", jobGate{}, "sh", "pwsh", nil, nil},
+		// 步驟自己寫的 shell 不符
+		{"步驟自己寫 bash -n {0}", jobGate{}, "", "", []stepView{withShell(goTest, "bash -n {0}")}, []string{wantShell(goTest, "bash -n {0}")}},
+		{"步驟自己寫 sh", jobGate{}, "", "", []stepView{withShell(goTest, "sh")}, []string{wantShell(goTest, "sh")}},
+		{"步驟自己寫 pwsh", jobGate{}, "", "", []stepView{withShell(goTest, "pwsh")}, []string{wantShell(goTest, "pwsh")}},
+		{"步驟自己寫 python", jobGate{}, "", "", []stepView{withShell(goTest, "python")}, []string{wantShell(goTest, "python")}},
+		{"步驟自己寫 pwsh，覆寫 job 層級的 bash", jobGate{}, "", "bash", []stepView{withShell(goTest, "pwsh")}, []string{wantShell(goTest, "pwsh")}},
+		// 步驟自己沒寫，shell 取自 job 或 workflow 層級的 defaults.run.shell
+		{"步驟沒寫，job 層級寫 sh", jobGate{}, "", "sh", []stepView{goTest}, []string{wantShell(goTest, "sh")}},
+		{"步驟沒寫，workflow 層級寫 sh", jobGate{}, "sh", "", []stepView{goTest}, []string{wantShell(goTest, "sh")}},
+		{"步驟沒寫，job 層級寫 bash -n {0}", jobGate{}, "", "bash -n {0}", []stepView{goTest}, []string{wantShell(goTest, "bash -n {0}")}},
+		{"步驟沒寫，workflow 層級寫 python", jobGate{}, "python", "", []stepView{goTest}, []string{wantShell(goTest, "python")}},
+		{"步驟沒寫，job 層級寫 pwsh 覆寫 workflow 層級的 bash", jobGate{}, "bash", "pwsh", []stepView{goTest}, []string{wantShell(goTest, "pwsh")}},
+		// 多個步驟與多個問題
+		{"兩個步驟只有第二個不符，指出的是第二個步驟", jobGate{}, "", "", []stepView{goTest, withShell(lint, "sh")}, []string{wantShell(lint, "sh")}},
+		{"兩個步驟都繼承 job 層級的 sh，各回報一個，順序與步驟相同", jobGate{}, "", "sh", []stepView{goTest, lint}, []string{wantShell(goTest, "sh"), wantShell(lint, "sh")}},
+		{
+			"和其他問題同時有時全部回報，shell 的問題排在最後",
+			jobGate{If: "github.event_name == 'pull_request'"},
+			"",
+			"sh",
+			[]stepView{withIf(goTest, "always()")},
+			[]string{
+				"job contract-tests 有 if 條件 (github.event_name == 'pull_request')",
+				"第 2 個步驟 (Run platform contract tests) 有 if 條件 (always())",
+				wantShell(goTest, "sh"),
+			},
+		},
+		// 遮蔽
+		{
+			"步驟名稱與 shell 的值含 6 位以上連續數字：訊息只顯示遮蔽後的內容",
+			jobGate{},
+			"",
+			"",
+			[]stepView{withShell(deploy, "sh "+digits)},
+			[]string{`job contract-tests 的第 2 個步驟 (Deploy to <連續數字>) 生效的 shell 是 "sh <連續數字>"`},
+		},
+	}
+	for _, c := range requiredCases {
+		problems := unconditionalCheckProblems("contract-tests", c.gate, c.workflowDefault, c.jobDefault, c.steps...)
+		if len(problems) != len(c.wantProblems) {
+			t.Errorf("案例「%s」：預期有 %d 個問題，實際有 %d 個：%q", c.name, len(c.wantProblems), len(problems), problems)
+			continue
+		}
+		for index, want := range c.wantProblems {
+			if !strings.Contains(problems[index], want) {
+				t.Errorf("案例「%s」：第 %d 個問題必須含有「%s」，實際是「%s」", c.name, index+1, want, problems[index])
+			}
+			if strings.Contains(problems[index], digits) {
+				t.Errorf("案例「%s」：問題訊息不能印出 6 位以上的連續數字，實際是「%s」", c.name, problems[index])
+			}
+		}
+	}
+
+	// 第三段：載入合成的 workflow，確認三個位置的 shell 都讀得到
+	// shellBlock 回傳縮排為 indent 的 defaults.run.shell 區塊 (YAML 文字)；shell 是空字串時回傳空字串 (不寫 defaults)
+	shellBlock := func(indent, shell string) string {
+		if shell == "" {
+			return ""
+		}
+		return indent + "defaults:\n" + indent + "  run:\n" + indent + `    shell: "` + shell + "\"\n"
+	}
+	yamlCases := []yamlShellCase{
+		{"三處都沒寫", "", "", "", ""},
+		{"只有 workflow 層級寫 sh", "sh", "", "", "sh"},
+		{"只有 job 層級寫 sh", "", "sh", "", "sh"},
+		{"只有步驟寫 pwsh", "", "", "pwsh", "pwsh"},
+		{"步驟寫 bash -n {0}", "", "", "bash -n {0}", "bash -n {0}"},
+		{"workflow 層級寫 sh，job 層級寫 bash 覆寫", "sh", "bash", "", ""},
+		{"job 層級寫 bash，步驟寫 pwsh 覆寫", "", "bash", "pwsh", "pwsh"},
+		{"workflow 層級寫 pwsh，步驟寫 bash 覆寫", "pwsh", "", "bash", ""},
+		{"只有 workflow 層級寫 bash", "bash", "", "", ""},
+	}
+	for _, c := range yamlCases {
+		// stepShellLine 是步驟自己的 shell 那一行 (YAML 文字)；步驟不寫時是空字串
+		stepShellLine := ""
+		if c.stepShell != "" {
+			stepShellLine = `        shell: "` + c.stepShell + "\"\n"
+		}
+		content := "name: synthetic\n" +
+			"on: push\n" +
+			shellBlock("", c.workflowShell) +
+			"jobs:\n" +
+			"  check:\n" +
+			"    runs-on: ubuntu-latest\n" +
+			shellBlock("    ", c.jobShell) +
+			"    steps:\n" +
+			"      - name: Run check\n" +
+			stepShellLine +
+			"        run: echo ok\n"
+		workflow := loadSyntheticWorkflow(t, content)
+		job := mustJob(t, workflow, "check")
+		steps := jobSteps(t, job, "check")
+		if len(steps) != 1 {
+			t.Fatalf("案例「%s」：合成的 job 必須剛好有一個步驟，實際有 %d 個", c.name, len(steps))
+		}
+		if steps[0].Shell != c.stepShell {
+			t.Errorf("案例「%s」：jobSteps 必須讀出步驟自己的 shell %q，實際是 %q", c.name, c.stepShell, steps[0].Shell)
+		}
+		problems := workflowUnconditionalCheckProblems(workflow, "check", job, steps...)
+		if c.wantShell == "" {
+			if len(problems) != 0 {
+				t.Errorf("案例「%s」：預期全部通過，實際的問題是 %q", c.name, problems)
+			}
+			continue
+		}
+		if want := fmt.Sprintf("生效的 shell 是 %q", c.wantShell); len(problems) != 1 || !strings.Contains(problems[0], want) {
+			t.Errorf("案例「%s」：預期剛好一個含「%s」的問題，實際的問題是 %q", c.name, want, problems)
 		}
 	}
 }

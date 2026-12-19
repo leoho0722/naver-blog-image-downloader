@@ -43,12 +43,14 @@ const (
 	backendGoCIImageJob = "image"
 )
 
-// backendGoCIAIParserPackages 是 aiparser-contract job 在 infra/contract 執行的 go test 必須依序列出的套件，不多也不少：
-// 根套件 (.) 與 AI 解析器模板的一致性檢查 (aiparser 子套件)；其他子套件由 Infra CI 或 Backend CI 負責
+// backendGoCIContractPackages 是 aiparser-contract job 在 infra/contract 執行的 go test 必須依序列出的套件，不多也不少：
+// 根套件 (.)、AI 解析器模板的一致性檢查 (aiparser 子套件) 與平台的一致性檢查 (platform 子套件)；其他子套件由 Infra CI 或 Backend CI 負責
 // (Infra CI 以 ./... 執行整個模組，所以 ./aiparser 在 infra/** 變更時也會由它重跑)。
 // 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測；Backend Go CD 只等 Backend Go CI，
 // 這些自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以 Backend Go CI 也要執行根套件 (觸發路徑本來就含根套件的檔案)。
-var backendGoCIAIParserPackages = []string{".", "./aiparser"}
+// platform 子套件是跨發版線的檢查：它比對 AI 解析器與 photo-resources、photo-storage 的 export 名稱，也讀 apps/backend-go/http.go 的 agentPhotoPath 與 API Gateway 的 AI 路由比對，
+// 只改 ai-parser 的 export，或只改 Go 的 agentPhotoPath 時，Backend Go CD 部署前就會被擋下；Platform CI 與 Backend CI 也各自執行同一個套件。
+var backendGoCIContractPackages = []string{".", "./aiparser", "./platform"}
 
 // backendGoCIModulePackages 是 test job 在 apps/backend-go 執行的 go test 必須列出的套件：只有一個 "./..."，涵蓋 Go 後端整個模組，
 // 之後新增套件也會自動被執行；其中的 infra_contract_test.go 會讀模組以外的 infra/platform/api-gateway.yaml 與 infra/photo-resources.yaml，
@@ -192,14 +194,18 @@ func TestBackendGoCIGoTestJobs(t *testing.T) {
 	}
 }
 
-// TestBackendGoCIAIParserContractJob 確認 aiparser-contract 這個 job 在 infra/contract 執行 go test，只測根套件 (.) 與 ./aiparser：
+// spectra-scenario: delivery-pipelines / Run the cross-line checks in each CI
+// spectra-scenario: delivery-pipelines / Run the cross-line checks in each CI / cross-line checks by CI
+//
+// TestBackendGoCIAIParserContractJob 確認 aiparser-contract 這個 job 在 infra/contract 執行 go test，只測根套件 (.)、./aiparser 與 ./platform：
 // 這個 job 的權限只有 contents: read、checkout 不保存憑證、Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前；
 // 整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，它所在步驟實際的工作目錄是 infra/contract
 // (以實際生效的值判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
-// 而且指令與步驟的 run 都逐字等於 go test -race -count=1 . ./aiparser
+// 而且指令與步驟的 run 都逐字等於 go test -race -count=1 . ./aiparser ./platform
 // (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；
 // run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
-// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)；
+// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
 func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	_, steps := backendGoCIJobSteps(t, workflow)
@@ -207,6 +213,8 @@ func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	jobName := backendGoCIAIParserContractJob
 	job := mustJob(t, workflow, jobName)
 	own := steps[jobName]
+	// 契約測試是 Backend Go CD 部署前的必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
+	requireCheckoutsUseTriggeringCommit(t, workflow, jobName)
 
 	grants, present := permissionsOf(t, job, "job "+jobName)
 	if !present || !maps.Equal(grants, backendGoCIReadOnly) {
@@ -240,17 +248,17 @@ func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	// 收集整個 job 所有步驟的 go test，必須剛好一個：不能只看第一個含 go test 的步驟，後面另外多加的 go test 也要被看到
 	goTest := requireSingleGoTest(t, jobName, own)
 	// 契約測試是 Backend Go CD 部署前的關卡：job 與執行 go test 的步驟都必須無條件執行，不能被 if 略過 (例如只在 pull_request 執行、main 的 push 略過)、被 continue-on-error 放行，job 也不能有 needs
-	requireUnconditionalChecks(t, jobName, job, goTest.Step)
+	requireUnconditionalChecks(t, workflow, jobName, job, goTest.Step)
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}
 	// 以實際生效的工作目錄判斷：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
 	requireStepWorkingDirectory(t, workflow, jobName, goTest.Step, "go test", backendGoCIContractDirectory)
-	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 . ./aiparser：少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
+	// 指令與步驟的 run 都必須逐字等於 go test -race -count=1 . ./aiparser ./platform：少掉 ./platform，只改 ai-parser 的 export 或只改 Go 的 agentPhotoPath 時，Backend Go CD 部署前就擋不住；少掉 -count=1，Go 可能沿用上次的測試結果，模板改了也沒有重新檢查；
 	// 少列根套件 (.)，根套件的自測就沒有任何會擋住 Backend Go CD 的 CI 執行；
 	// 多加 -run、-short 等選項，或多列、少列套件，都可能讓測試被篩掉、一個都不執行，CI 卻仍然顯示成功；
 	// run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，指令本身仍然是對的，但測試沒有真的執行或沒有決定步驟的結果，Backend Go CD 照樣部署
-	requireExactGoTestStep(t, goTest, backendGoCIAIParserPackages...)
+	requireExactGoTestStep(t, goTest, backendGoCIContractPackages...)
 	// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (寫進 $GITHUB_ENV 或 go env -w)：
 	// Go 會把 GOFLAGS 當成額外的參數，設成 -run=^$ 就是指令與 run 一個字都沒變、卻一個測試都不執行，CI 照樣成功，Backend Go CD 照樣部署 (共用的規則見 goFlagsProblems)
 	requireNoGoFlags(t, workflow, jobName, job, own)
@@ -263,11 +271,14 @@ func TestBackendGoCIAIParserContractJob(t *testing.T) {
 // (不能少掉 -count=1：apps/backend-go 的 infra_contract_test.go 會讀模組以外的模板，少了它 Go 可能沿用上次的測試結果；
 // 也不能多加 -run、-short 等選項，或改列別的套件；
 // run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
-// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)；
+// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
 func TestBackendGoCITestJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	_, steps := backendGoCIJobSteps(t, workflow)
 	own := steps[backendGoCITestJob]
+	// Go 後端測試是 Backend Go CD 部署前的必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
+	requireCheckoutsUseTriggeringCommit(t, workflow, backendGoCITestJob)
 
 	setupGo, ok := findStep(own, func(step stepView) bool {
 		return strings.HasPrefix(step.Uses, backendGoCISetupGoActionPrefix)
@@ -279,7 +290,7 @@ func TestBackendGoCITestJob(t *testing.T) {
 	// 收集整個 job 所有步驟的 go test，必須剛好一個
 	goTest := requireSingleGoTest(t, backendGoCITestJob, own)
 	// Go 後端測試是 Backend Go CD 部署前的關卡：job 與執行 go test 的步驟都必須無條件執行，不能被 if 略過 (例如只在 pull_request 執行、main 的 push 略過)、被 continue-on-error 放行，job 也不能有 needs
-	requireUnconditionalChecks(t, backendGoCITestJob, mustJob(t, workflow, backendGoCITestJob), goTest.Step)
+	requireUnconditionalChecks(t, workflow, backendGoCITestJob, mustJob(t, workflow, backendGoCITestJob), goTest.Step)
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}

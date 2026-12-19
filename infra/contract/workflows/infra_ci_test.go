@@ -343,6 +343,7 @@ func TestInfraCICheckoutsDoNotPersistCredentials(t *testing.T) {
 // cfn-lint 的安裝方式與版本不在這裡看守，由 TestSetupCfnLintActionPinsOneVersion、TestTemplateLintJobsUseSetupCfnLintAction 與 TestWorkflowsDoNotInstallCfnLintDirectly 負責。
 // 執行 cfn-lint 的步驟的 run 全文必須逐字等於 cfn-lint 加上 infraCICfnLintPattern (見 requireExactRun)。
 // 執行 cfn-lint 的步驟實際的工作目錄必須是 repo 根目錄：以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)。
+// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
 func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	lintJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "cfn-lint")
@@ -350,6 +351,8 @@ func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 		t.Fatalf("Infra CI 必須剛好有一個 job 執行 cfn-lint，實際有 %d 個", len(lintJobs))
 	}
 	job := lintJobs[0]
+	// 模板檢查是必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
+	requireCheckoutsUseTriggeringCommit(t, workflow, job.Name)
 
 	lintStep, ok := findStep(job.Steps, func(step stepView) bool {
 		return len(findCommands(step.Run, "cfn-lint")) > 0
@@ -358,7 +361,7 @@ func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 		t.Fatalf("job %s 必須執行 cfn-lint", job.Name)
 	}
 	// Infra CI 沒有 CD，但看守和其他 CI 共用同一套寫法：job 與執行 cfn-lint 的步驟都必須無條件執行
-	requireUnconditionalChecks(t, job.Name, job.Node, lintStep)
+	requireUnconditionalChecks(t, workflow, job.Name, job.Node, lintStep)
 	// 步驟的 run 全文也必須逐字等於這一行：前面加 exit 0、後面加 || true 或多一行其他指令時，cfn-lint 指令本身仍然對，只有比對 run 全文才抓得到 (見 requireExactRun)
 	requireExactRun(t, lintStep, "cfn-lint "+infraCICfnLintPattern)
 	// 以實際生效的工作目錄判斷 (空字串是 repo 根目錄)：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
@@ -454,7 +457,8 @@ func TestInfraCIActionlintJob(t *testing.T) {
 // 不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，
 // 它所在步驟實際的工作目錄是 infra/contract (以實際生效的值判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
 // Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前；
-// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)；
+// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
 func TestInfraCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	testJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "go", "test")
@@ -462,6 +466,8 @@ func TestInfraCIContractTestsJob(t *testing.T) {
 		t.Fatalf("Infra CI 必須剛好有一個 job 執行 go test，實際有 %d 個", len(testJobs))
 	}
 	job := testJobs[0]
+	// 契約測試是必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
+	requireCheckoutsUseTriggeringCommit(t, workflow, job.Name)
 
 	setupGo, ok := findStep(job.Steps, func(step stepView) bool {
 		return strings.HasPrefix(step.Uses, "actions/setup-go@")
@@ -476,7 +482,7 @@ func TestInfraCIContractTestsJob(t *testing.T) {
 	// 收集整個 job 所有步驟的 go test，必須剛好一個：不能只看第一個含 go test 的步驟，後面另外多加的 go test 也要被看到
 	goTest := requireSingleGoTest(t, job.Name, job.Steps)
 	// Infra CI 沒有 CD，但看守和其他 CI 共用同一套寫法：job 與執行 go test 的步驟都必須無條件執行，不能被 if 略過、被 continue-on-error 放行，job 也不能有 needs
-	requireUnconditionalChecks(t, job.Name, job.Node, goTest.Step)
+	requireUnconditionalChecks(t, workflow, job.Name, job.Node, goTest.Step)
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}

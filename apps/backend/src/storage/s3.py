@@ -1,9 +1,12 @@
-"""S3 的唯一出口：整個後端只有這個檔案會建立 S3 client、認得 botocore 的錯誤型別，其他模組都經由這裡讀寫 S3"""
+"""S3 的唯一出口：整個後端只有這個檔案會建立 S3 client、認得 botocore 與 boto3 的 S3 錯誤型別，
+其他模組都經由這裡讀寫 S3
+"""
 
 import json
 import os
 
 import boto3
+from boto3.exceptions import S3UploadFailedError
 from botocore.exceptions import ClientError
 
 # 存放任務與打包檔案的 S3 bucket 名稱，沒設定環境變數時使用預設的正式 bucket 名稱（載入模組時讀取一次）
@@ -177,6 +180,22 @@ def upload_file(file_path: str, key: str):
         key (str): 上傳後的 S3 object key
     """
     _client.upload_file(file_path, BUCKET_NAME, key)
+
+
+def is_upload_failure(error: BaseException) -> bool:
+    """判斷例外是不是 upload_file 上傳失敗時拋出的例外
+
+    boto3 上傳檔案失敗時（例如沒有寫入權限），會把底層的 S3 錯誤包成 S3UploadFailedError。
+    這個函式讓其他模組不必認得 AWS SDK 的例外型別，也能判斷「上傳失敗」。
+    例外本身不會被改寫，呼叫端拿到的仍是原本的例外。
+
+    Args:
+        error (BaseException): 要判斷的例外，任何型別都可以傳入
+
+    Returns:
+        bool: 是上傳失敗的例外回傳 True，其他例外（包括不是例外的值）回傳 False
+    """
+    return isinstance(error, S3UploadFailedError)
 
 
 def object_exists_lenient(key: str) -> bool:

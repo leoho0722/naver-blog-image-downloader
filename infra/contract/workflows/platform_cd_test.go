@@ -1,6 +1,7 @@
 package workflows
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"regexp"
@@ -157,6 +158,22 @@ func platformPathSamples(t *testing.T, path string) []string {
 	return []string{path}
 }
 
+// platformImageInputProblems 檢查 Platform CD 的呼叫端有沒有傳入映像相關的輸入，回傳所有問題 (沒有問題時是空清單)；不需要 *testing.T，方便測試直接比對結果。
+// 平台沒有映像，所以三個映像輸入 (backendImageInputs) 與 image_source_paths 都不能傳入，依固定順序逐一檢查。
+// 訊息只列輸入的名稱，不印它的值：值可能含帳號 ID 或 ECR 網址，而 CI 的 log 是公開的。
+func platformImageInputProblems(inputs map[string]string) []string {
+	var problems []string
+	for _, name := range backendImageInputs {
+		if _, given := inputs[name]; given {
+			problems = append(problems, fmt.Sprintf("Platform CD 沒有映像，不能傳入映像輸入 %s：三個映像輸入都填或都不填，平台一個都不填", name))
+		}
+	}
+	if _, given := inputs["image_source_paths"]; given {
+		problems = append(problems, "Platform CD 沒有映像，不能傳入 image_source_paths：沒有映像時它必須留空")
+	}
+	return problems
+}
+
 // spectra-scenario: delivery-pipelines / Release a platform version
 // spectra-scenario: delivery-pipelines / Skip an unchanged platform version
 // TestPlatformCDTriggerAndWorkflowSettings 確認 Platform CD 的呼叫端只由 Platform CI 完成後觸發 (workflow_run，不是 Backend CI 或 Backend Go CI)，
@@ -310,10 +327,8 @@ func TestPlatformCDCallerPassesPlatformInputs(t *testing.T) {
 // (其他步驟的細節由 TestDeployComponentWorkflowImageStepsNeedImage 檢查，這裡確認 Platform CD 走的是那條「沒有映像」的路)。
 func TestPlatformCDPassesNoImageInputs(t *testing.T) {
 	inputs := platformCallerInputs(t)
-	for _, name := range backendImageInputs {
-		if value, given := inputs[name]; given {
-			t.Errorf("Platform CD 沒有映像，不能傳入映像輸入 %s (實際傳了 %q)：三個映像輸入都填或都不填，平台一個都不填", name, value)
-		}
+	for _, problem := range platformImageInputProblems(inputs) {
+		t.Error(problem)
 	}
 
 	reusable, steps := loadBackendCD(t)
@@ -344,8 +359,8 @@ func TestPlatformCDPassesNoImageInputs(t *testing.T) {
 // 實際輸出由 image_inputs_behavior_test.go 執行腳本檢查)；而且 stacks 的模板與正式參數檔剛好就是 platformDeployContentPaths 的內容 (依序)。
 func TestPlatformCDPassesNoImageSourcePaths(t *testing.T) {
 	inputs := platformCallerInputs(t)
-	if value, given := inputs["image_source_paths"]; given {
-		t.Errorf("Platform CD 沒有映像，不能傳入 image_source_paths (實際傳了 %q)：沒有映像時它必須留空", value)
+	for _, problem := range platformImageInputProblems(inputs) {
+		t.Error(problem)
 	}
 
 	stacks, problems := parseStackLinesWithImage(inputs["stacks"], false)
@@ -358,6 +373,41 @@ func TestPlatformCDPassesNoImageSourcePaths(t *testing.T) {
 	}
 	if !slices.Equal(files, platformDeployContentPaths) {
 		t.Errorf("Platform CD 的部署內容必須依序剛好是 stacks 每一行的模板與正式參數檔 %q (design 的表格)，stacks 實際給出 %q", platformDeployContentPaths, files)
+	}
+}
+
+// TestPlatformImageInputProblems 確認映像輸入檢查的規則：Platform CD 沒有映像，三個映像輸入與 image_source_paths 都不能傳入；
+// 傳入時每一個都回報一個問題，順序固定，訊息含輸入名稱，而且不印出輸入的原值 (值可能含帳號 ID 或 ECR 網址，CI 的 log 是公開的)；都沒有傳入時沒有問題。
+func TestPlatformImageInputProblems(t *testing.T) {
+	// account 是 12 位數字，和 AWS 帳號 ID 同長度；執行時才組出來，原始碼裡不寫看起來像帳號 ID 的數字 (和 TestRedactDigits 相同的做法)
+	account := strings.Repeat("7", 12)
+	// leaked 是帳號 ID 加上 ECR 網址的值，模擬有人把它誤填進映像相關的輸入
+	leaked := account + ".dkr.ecr.us-east-1.amazonaws.com/repo:tag"
+	// names 是預期回報的順序：三個映像輸入依 backendImageInputs 的順序，最後是 image_source_paths
+	names := []string{"dockerfile_path", "build_context", "ecr_repository", "image_source_paths"}
+
+	// 反例：四個輸入都有值，每一個都要回報一個問題
+	problems := platformImageInputProblems(map[string]string{
+		"dockerfile_path":    leaked,
+		"build_context":      leaked,
+		"ecr_repository":     leaked,
+		"image_source_paths": leaked,
+	})
+	if len(problems) != len(names) {
+		t.Fatalf("四個映像相關的輸入都有值時，每一個都必須回報一個問題，實際有 %d 個：%q", len(problems), redactAll(problems))
+	}
+	for index, name := range names {
+		if !strings.Contains(problems[index], name) {
+			t.Errorf("第 %d 個問題必須含有輸入名稱 %s，實際是 %q", index+1, name, redactDigits(problems[index]))
+		}
+		if strings.Contains(problems[index], account) || strings.Contains(problems[index], "amazonaws.com") {
+			t.Errorf("問題訊息不能印出輸入的原值 (帳號 ID 或 ECR 網址)，實際是 %q", redactDigits(problems[index]))
+		}
+	}
+
+	// 正例：都沒有傳入時沒有問題
+	if problems := platformImageInputProblems(map[string]string{}); len(problems) != 0 {
+		t.Errorf("都沒有傳入映像相關的輸入時不該有問題，實際是 %q", redactAll(problems))
 	}
 }
 

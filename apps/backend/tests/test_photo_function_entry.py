@@ -12,7 +12,8 @@
   event_ignored（不含事件內容）、收集的 log 剛好兩筆（先是事件摘要，再是 event_ignored），沒有任何 S3 呼叫與函式呼叫；
   另外開著 DEBUG_MODE 再跑一次，確認 event_ignored 那一行不受 DEBUG_MODE 影響
 - Keep running the extraction worker：任務服務建立的處理中一般任務，照片函式收到 worker 事件後照常認領、擷取並寫回結果，
-  不印 event_ignored
+  不印 event_ignored；`_async_worker` 是 True 或 False 都照常執行（入口只看鍵是否存在）：
+  test_keep_running_the_extraction_worker_when_the_marker_is_false 覆蓋 False 的情況
 
 另有一個補充測試，原本由照片函式轉送提交的測試涵蓋（那組測試隨照片路由一起刪除，這個測試留下來）：
 照片函式不負責的 worker 事件（不認得的類型、package、類型不是字串）仍被 workers.dispatch 忽略並印 worker_event_ignored
@@ -269,13 +270,16 @@ class PhotoFunctionEntryTests(unittest.TestCase):
                 self.assertNotIn(IDEMPOTENCY_KEY, output)
                 self.assert_no_call_made(backend)
 
-    # spectra-scenario: backend-photo-extraction / Keep running the extraction worker
-    def test_keep_running_the_extraction_worker(self):
-        """任務服務建立的處理中一般任務：照片函式收到 worker 事件後認領任務、擷取並寫回結果，不印 event_ignored
+    def assert_extraction_worker_runs(self, worker_event: Any):
+        """任務服務建立的處理中一般任務：照片函式收到 worker_event 後認領任務、擷取並寫回結果，不印 event_ignored
 
         任務以任務服務入口的內部請求 create 建立（parser 是 regular，只建立任務、不派送），所以事件只有這次直接交給
         照片函式入口的那一個。worker 認領任務（同步呼叫任務服務）、擷取 2 個圖片網址，再以非同步的 complete 寫回；
         非同步呼叫只記錄，交給 Backend.run_dispatched_workers() 之後，任務服務才真的把任務寫成 completed。
+        照片函式只看事件有沒有 _async_worker 這個鍵，不看它的值，所以 True 與 False 都要照常執行。
+
+        Args:
+            worker_event: 交給照片函式入口的 worker 事件，帶任務的 job_id（WORKER_JOB_ID），_async_worker 的值可以是 True 或 False
         """
         backend = install_backend_fakes(self)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -288,7 +292,6 @@ class PhotoFunctionEntryTests(unittest.TestCase):
         self.assertEqual(backend.s3.read_json(document_key)["status"], "processing")
         self.assertEqual(backend.lambda_client.invocations, [], "建立任務只建立文件、不派送")
         backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS, elapsed_time=RAW_ELAPSED_TIME)
-        worker_event = {"_async_worker": True, "_worker_type": "photos", "job_id": WORKER_JOB_ID}
 
         result, output = self.call_photo_function(backend, worker_event)
 
@@ -323,6 +326,18 @@ class PhotoFunctionEntryTests(unittest.TestCase):
         stored_job = backend.s3.read_json(document_key)
         self.assertEqual(stored_job["status"], "completed")
         self.assertEqual(stored_job["result"], EXPECTED_RESULT)
+
+    # spectra-scenario: backend-photo-extraction / Keep running the extraction worker
+    # spectra-scenario: backend-photo-extraction / Keep running the extraction worker / worker events whatever the marker value
+    def test_keep_running_the_extraction_worker(self):
+        """_async_worker 是 True（任務服務派送的事件）：照片函式照常認領、擷取、寫回，不印 event_ignored"""
+        self.assert_extraction_worker_runs({"_async_worker": True, "_worker_type": "photos", "job_id": WORKER_JOB_ID})
+
+    # spectra-scenario: backend-photo-extraction / Keep running the extraction worker
+    # spectra-scenario: backend-photo-extraction / Keep running the extraction worker / worker events whatever the marker value
+    def test_keep_running_the_extraction_worker_when_the_marker_is_false(self):
+        """_async_worker 是 False：照片函式只看鍵是否存在，所以照常認領、擷取、寫回，不因為值是 False 而忽略"""
+        self.assert_extraction_worker_runs({"_async_worker": False, "_worker_type": "photos", "job_id": WORKER_JOB_ID})
 
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run / Ignored worker events

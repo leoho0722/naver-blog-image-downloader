@@ -19,6 +19,7 @@ name: Web CD
 # 例如 main 上同一個版號已經有較新的部署內容時，較舊 commit 的 run 在建置前就失敗，不會把網站換回舊內容，也不會建立 tag；由較新 commit 的 run 部署並建立 tag。
 # GitHub Actions 的步驟之間不能共用腳本，兩個檔案各留一份，由 infra/contract/workflows/web_cd_test.go 的看守測試確認逐字相同（run 腳本連註解也一樣），改一邊要兩邊一起改。
 # 另外多了兩個步驟：Declare deployed content（寫出 Web 的部署內容）與 Cross-check web version with Node.js（用 Node.js 再讀一次版號交叉比對）。
+# 反過來，build job 的 Cross-check pyproject version with tomllib（用 tomllib 再讀一次 Python 的版號）只比對 pyproject.toml，這裡沒有。
 #
 # 這個檔案只剩觸發條件、來源條件、版號關卡與呼叫：建置與部署的步驟在 deploy-pages.yml，tag 與 Release 的步驟在 release-component.yml。
 # push 到 main 不會直接部署：deploy-pages.yml 只能被這裡的 pages job 呼叫，沒有手動執行的入口（手動執行會繞過版號關卡，讓沒有對應 tag 的內容上線）。

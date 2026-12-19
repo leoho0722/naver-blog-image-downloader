@@ -374,7 +374,7 @@ Resources:
   # 打包服務 Lambda 函式 (容器映像)：與照片函式使用同一個映像 (PythonImageUri)，Dockerfile 的 ENTRYPOINT 與 CMD 都不變，
   # 只以 ImageConfig.Command 換成打包服務自己的入口 packager_app.lambda_handler (這個入口不載入瀏覽器相關的程式)。
   # 名稱由 stack 名稱衍生 (兩個環境都一樣，不由參數檔給名稱)，以 ${AWS::StackName}- 開頭，正式執行角色才放行建立。
-  # 記憶體、逾時與 /tmp 大小與照片函式相同。
+  # 記憶體與逾時與照片函式相同；/tmp 比照片函式大 (2048 MB，照片函式是 512 MB)，讓打包大型 ZIP 時有足夠的暫存空間。
   PackagerFunction:
     Type: AWS::Lambda::Function
     DeletionPolicy: RetainExceptOnCreate
@@ -407,7 +407,7 @@ Resources:
           # 打包服務與照片函式都有這個變數 (兩者都會呼叫任務服務)，任務服務函式本身沒有。
           JOB_SERVICE_FUNCTION_NAME: !Ref JobServiceFunction
       EphemeralStorage:
-        Size: 512
+        Size: 2048
       LoggingConfig:
         LogFormat: Text
         LogGroup: !Ref PackagerLogGroup
@@ -506,7 +506,7 @@ Resources:
   # 只以 ImageConfig.Command 換成任務服務自己的入口 job_service_app.lambda_handler (這個入口只載入任務相關的程式，不載入瀏覽器與打包的程式)。
   # 名稱由 stack 名稱衍生 (兩個環境都一樣，不由參數檔給名稱)，以 ${AWS::StackName}- 開頭，正式執行角色才放行建立。
   # 記憶體 1024 MB (任務服務不處理圖片，比打包服務的 2048 MB 小)、逾時 10 秒 (比呼叫端同步呼叫的 25 秒讀取逾時短，
-  # 任務服務卡住時會先以函式錯誤結束，不會讓呼叫端等到讀取逾時)；/tmp 大小、架構與日誌格式與另外兩支函式相同。
+  # 任務服務卡住時會先以函式錯誤結束，不會讓呼叫端等到讀取逾時)；/tmp 大小與照片函式相同 (512 MB，打包服務較大，見它的註解)，架構與日誌格式與另外兩支函式相同。
   JobServiceFunction:
     Type: AWS::Lambda::Function
     DeletionPolicy: RetainExceptOnCreate

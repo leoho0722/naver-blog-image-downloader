@@ -12,7 +12,7 @@ import helper
 from data_models import PackageStatus
 from jobs import client as job_client
 from jobs.errors import JobNotFoundError, JobNotReadyError, MalformedJobError
-from packager import archive, fetcher, repository, selection, service
+from packager import archive, error_codes, fetcher, repository, selection, service
 from workers import ServiceThrottledError, worker
 
 # 打包 log 存不進 S3 時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
@@ -22,6 +22,15 @@ _LOG_NOT_SAVED_EVENT = "package_log_not_saved"
 # 打包文件裡給使用者看的固定訊息。例外本身的說明可能帶函式名稱、任務服務的呼叫堆疊，
 # 呼叫權限有問題時還會帶帳號 ID 與角色 ARN，所以只寫進打包 log，不放進打包文件
 _JOB_UNAVAILABLE_MESSAGE = "暫時無法讀取任務資料，請稍後再試。"
+
+# 打包時發生沒有其他訊息可用的非預期失敗（例如寫入 ZIP 失敗、暫存空間不足、上傳失敗、IMAGE_HOSTS 設定不能用），
+# 打包文件裡給使用者看的固定訊息的前半句。完整的訊息會在後面用全形括號附上錯誤代碼，
+# 例如「打包時發生錯誤，請稍後再試。（錯誤代碼：1001）」。例外本身的說明可能帶暫存路徑、bucket 名稱或 S3 key，
+# 所以不放進打包文件，也不印到一定會輸出的紀錄，只寫進打包 log
+_PACKAGING_FAILED_MESSAGE = "打包時發生錯誤，請稍後再試。"
+
+# 打包因非預期的失敗而結束時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
+_PACKAGE_FAILED_EVENT = "package_failed"
 
 
 @worker("package")
@@ -34,7 +43,10 @@ def handle_package_worker(event, context):
     打包文件沒有期限，也沒有收斂機制，如果讓例外往外拋交給 Lambda 重試，重試都失敗後事件會被丟棄，
     打包會一直停在處理中。其他取任務的失敗（任務服務執行失敗、回傳內容不對、呼叫被拒絕、環境變數沒設定）
     同樣標成失敗、不下載圖片，但打包文件只放固定訊息，例外的說明只寫進打包 log：
-    說明可能帶函式名稱、呼叫堆疊，甚至帳號 ID 與角色 ARN，不能顯示給使用者。不論結果如何，結束時都保存打包 log。
+    說明可能帶函式名稱、呼叫堆疊，甚至帳號 ID 與角色 ARN，不能顯示給使用者。
+    其他沒有訊息可用的非預期失敗（寫入 ZIP 失敗、暫存空間不足、上傳失敗、IMAGE_HOSTS 設定不能用等）也一樣：
+    打包文件只放固定訊息加上錯誤代碼，標準輸出印一行 package_failed（不帶例外原文），例外的說明只寫進打包 log。
+    不論結果如何，結束時都保存打包 log。
 
     Args:
         event (dict): 包含 package_id、job_id、indices 的 worker 事件
@@ -103,44 +115,70 @@ def handle_package_worker(event, context):
             return
 
         with tempfile.TemporaryDirectory(prefix="pkg_") as tmp_dir:
-            downloaded = asyncio.run(
-                fetcher.download_images(
-                    selected.image_urls,
-                    tmp_dir,
-                    image_hosts=allowed_image_hosts,
-                    album_positions=selected.album_positions,
-                    # 被擋的圖片網址會以這些欄位寫成 image_host_blocked 紀錄，方便依打包、任務與任務種類篩選
-                    log_fields={
-                        "package_id": package_id,
-                        "job_id": job_id,
-                        "parser": "ai" if job.get("parser") == "ai" else "regular",
-                    },
+            zip_path = os.path.join(tmp_dir, "images.zip")
+            # 先開好 ZIP 再下載：每一批下載完就直接寫進 ZIP，暫存目錄裡不會有獨立的圖片檔，只有這一個 ZIP；
+            # 離開 with 區塊時 ZIP 才會關閉，之後才讀得到它的大小
+            with archive.StoredZipWriter(zip_path) as zip_writer:
+                written_filenames = asyncio.run(
+                    fetcher.download_images(
+                        selected.image_urls,
+                        zip_writer.add,
+                        image_hosts=allowed_image_hosts,
+                        album_positions=selected.album_positions,
+                        # 被擋的圖片網址會以這些欄位寫成 image_host_blocked 紀錄，方便依打包、任務與任務種類篩選
+                        log_fields={
+                            "package_id": package_id,
+                            "job_id": job_id,
+                            "parser": "ai" if job.get("parser") == "ai" else "regular",
+                        },
+                    )
                 )
-            )
 
-            if not downloaded:
+            if not written_filenames:
+                # 這時暫存目錄裡只有一個沒有任何項目的 ZIP，不上傳，離開暫存目錄時一併刪除
                 repository.update_package(package_id, PackageStatus.FAILED, {"error": "所有圖片下載失敗"})
                 return
 
-            zip_path = os.path.join(tmp_dir, "images.zip")
-            file_size = archive.write_zip(zip_path, downloaded)
             repository.upload_zip(package_id, zip_path)
+            file_size = zip_writer.size
 
         download_url = repository.download_url(package_id)
         repository.update_package(
             package_id,
             PackageStatus.COMPLETED,
             {
-                "file_count": len(downloaded),
+                "file_count": len(written_filenames),
                 "file_size": file_size,
                 "download_url": download_url,
             },
         )
-        helper.debug_print(f"打包完成: {package_id}，{len(downloaded)} 張圖片，{file_size} bytes")
+        helper.debug_print(f"打包完成: {package_id}，{len(written_filenames)} 張圖片，{file_size} bytes")
 
-    except Exception as e:
-        helper.debug_print(f"打包失敗: {package_id}，錯誤: {e}")
-        repository.update_package(package_id, PackageStatus.FAILED, {"error": str(e)})
+    except Exception as error:
+        # 沒有其他訊息可用的失敗：把例外歸到一個錯誤代碼，打包文件與紀錄都只放代碼，不放例外的原文
+        # 這次失敗的錯誤代碼，只由例外的種類決定
+        error_code = error_codes.classify_packaging_error(error)
+        # 錯誤代碼的整數值，寫進打包文件的訊息與紀錄（紀錄裡是 JSON 整數）
+        error_code_value = int(error_code)
+        # 例外的說明照舊只寫進打包 log，供開發者查看；它可能帶暫存路徑、bucket 或 key，所以不放進下面兩處
+        helper.debug_print(f"打包失敗: {package_id}，錯誤: {error}")
+        # 先印紀錄再更新打包文件：就算更新打包文件時又出錯，這一行也已經留下；不受 DEBUG_MODE 影響，
+        # 只放例外的類別名稱、代碼與代碼的意思，不放例外的原文，這一行也會跟著打包 log 存到 S3
+        helper.log_event(
+            {
+                "event": _PACKAGE_FAILED_EVENT,
+                "package_id": package_id,
+                "job_id": job_id,
+                "error_type": type(error).__name__,
+                "error_code": error_code_value,
+                "error_meaning": error_codes.packaging_error_meaning(error_code_value),
+            }
+        )
+        repository.update_package(
+            package_id,
+            PackageStatus.FAILED,
+            {"error": f"{_PACKAGING_FAILED_MESSAGE}（錯誤代碼：{error_code_value}）"},
+        )
     finally:
         try:
             repository.save_package_log(package_id, helper.get_logs())

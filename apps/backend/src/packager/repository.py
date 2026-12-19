@@ -113,6 +113,21 @@ def upload_zip(package_id: str, file_path: str):
     s3.upload_file(file_path, keys.package_zip_key(package_id))
 
 
+def is_zip_upload_failure(error: BaseException) -> bool:
+    """判斷例外是不是 upload_zip 上傳 ZIP 失敗時拋出的例外
+
+    判斷的依據在 storage 層（storage.s3.is_upload_failure），這裡只是讓打包的錯誤代碼
+    （packager.error_codes）不必直接認得 storage 或 AWS SDK 的例外型別。
+
+    Args:
+        error (BaseException): 要判斷的例外，任何型別都可以傳入
+
+    Returns:
+        bool: 上傳 ZIP 失敗時回傳 True，其他情況回傳 False
+    """
+    return s3.is_upload_failure(error)
+
+
 def download_url(package_id: str) -> str:
     """產生 ZIP 檔案的預先簽名下載連結，有效 3600 秒（1 小時），每次呼叫都重新產生
 

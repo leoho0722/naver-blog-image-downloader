@@ -235,12 +235,15 @@ func TestPlatformCICheckoutsDropCredentials(t *testing.T) {
 // (不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，否則檢查沒有真的執行、或沒有決定步驟的結果，CI 仍然顯示成功，Platform CD 照樣部署；共用的比對規則見 exactRunProblem)；
 // 步驟實際的工作目錄必須是 repo 根目錄：以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
 // 所以只在 workflow 層級設了預設目錄也會被抓到；job 另外不能設定 defaults。
+// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
 func TestPlatformCITemplateLintJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, platformCIFile)
 	names, steps := platformCIJobSteps(t, workflow)
 	if lintJobs := platformCIJobsRunning(names, steps, "cfn-lint"); !slices.Equal(lintJobs, []string{platformCITemplateLintJob}) {
 		t.Fatalf("Platform CI 必須剛好有一個 job (%s) 執行 cfn-lint，實際執行的 job 是 %q", platformCITemplateLintJob, lintJobs)
 	}
+	// 模板檢查是 Platform CD 部署前的必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
+	requireCheckoutsUseTriggeringCommit(t, workflow, platformCITemplateLintJob)
 	own := steps[platformCITemplateLintJob]
 	job := mustJob(t, workflow, platformCITemplateLintJob)
 	if _, has := contract.Lookup(job, "defaults"); has {
@@ -254,7 +257,7 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 		t.Fatalf("job %s 必須執行 cfn-lint", platformCITemplateLintJob)
 	}
 	// 模板檢查是 Platform CD 部署前的關卡：job 與執行 cfn-lint 的步驟都必須無條件執行，不能被 if 略過、被 continue-on-error 放行，job 也不能有 needs
-	requireUnconditionalChecks(t, platformCITemplateLintJob, job, lintStep)
+	requireUnconditionalChecks(t, workflow, platformCITemplateLintJob, job, lintStep)
 	// run 必須只有那一個 cfn-lint 指令：只看抽出來的指令與參數，看不到前面的 exit 0、後面的 || true 這類 shell 控制流程
 	requireExactRun(t, lintStep, "cfn-lint "+platformCICfnLintPattern)
 	// 以實際生效的工作目錄判斷 (空字串是 repo 根目錄)：步驟沒寫時會繼承 job 或 workflow 層級的預設，只看步驟自己的欄位會誤判
@@ -270,6 +273,8 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
+// spectra-scenario: delivery-pipelines / Run the cross-line checks in each CI
+// spectra-scenario: delivery-pipelines / Run the cross-line checks in each CI / cross-line checks by CI
 // TestPlatformCIContractTestsJob 確認剛好一個 job (contract-tests) 在 infra/contract 以 -race 並停用測試結果快取執行 go test，只測根套件 (.) 與 ./platform：
 // 安裝 Go 在測試之前；Go 版本取自 infra/contract/go.mod，快取依據是 infra/contract/go.sum；
 // 整個 job 所有步驟合起來只有一個 go test 指令 (不能在別的步驟另外加一個)，它所在步驟實際的工作目錄是 infra/contract
@@ -277,13 +282,16 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 // 而且指令與步驟的 run 都逐字等於 go test -race -count=1 . ./platform
 // (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；
 // run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
-// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
+// go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)；
+// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
 func TestPlatformCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, platformCIFile)
 	names, steps := platformCIJobSteps(t, workflow)
 	if testJobs := platformCIJobsRunning(names, steps, "go", "test"); !slices.Equal(testJobs, []string{platformCIContractTestsJob}) {
 		t.Fatalf("Platform CI 必須剛好有一個 job (%s) 執行 go test，實際執行的 job 是 %q", platformCIContractTestsJob, testJobs)
 	}
+	// 契約測試是 Platform CD 部署前的必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
+	requireCheckoutsUseTriggeringCommit(t, workflow, platformCIContractTestsJob)
 	own := steps[platformCIContractTestsJob]
 
 	setupGo, ok := findStep(own, func(step stepView) bool {
@@ -302,7 +310,7 @@ func TestPlatformCIContractTestsJob(t *testing.T) {
 	// 收集整個 job 所有步驟的 go test，必須剛好一個：不能只看第一個含 go test 的步驟，後面另外多加的 go test 也要被看到
 	goTest := requireSingleGoTest(t, platformCIContractTestsJob, own)
 	// 契約測試是 Platform CD 部署前的關卡：job 與執行 go test 的步驟都必須無條件執行，不能被 if 略過 (例如只在 pull_request 執行、main 的 push 略過)、被 continue-on-error 放行，job 也不能有 needs
-	requireUnconditionalChecks(t, platformCIContractTestsJob, mustJob(t, workflow, platformCIContractTestsJob), goTest.Step)
+	requireUnconditionalChecks(t, workflow, platformCIContractTestsJob, mustJob(t, workflow, platformCIContractTestsJob), goTest.Step)
 	if setupGo.Index >= goTest.Step.Index {
 		t.Errorf("必須先安裝 Go (第 %d 個步驟) 再執行 go test (第 %d 個步驟)", setupGo.Index+1, goTest.Step.Index+1)
 	}

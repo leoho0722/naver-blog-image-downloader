@@ -70,7 +70,7 @@ const (
 	backendReportStepName = "Report skipped release"
 	// backendWarnStepName 是 build job 裡「略過時，main 宣告的版號還沒有 tag 就輸出 warning」的步驟名稱。
 	backendWarnStepName = "Warn if main's version is unreleased"
-	// backendVerifyContentStepName 是 build job 裡「要部署時，部署內容必須等於 origin/main」的步驟名稱，緊接在版號步驟 (Extract version and check release tag) 之後。
+	// backendVerifyContentStepName 是 build job 裡「要部署時，部署內容必須等於 origin/main」的步驟名稱，緊接在以 tomllib 交叉比對版號的步驟 (Cross-check pyproject version with tomllib) 之後。
 	backendVerifyContentStepName = "Verify deployed content matches main"
 	// backendVerifyContentAgainStepName 是 deploy job 裡取得 AWS 憑證之前再比對一次部署內容的步驟名稱，緊接在 Verify version is still declared on main 之後。
 	backendVerifyContentAgainStepName = "Verify deployed content still matches main"

@@ -1,6 +1,7 @@
 package workflows
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"regexp"
@@ -680,6 +681,97 @@ func TestDeployComponentWorkflowFailsWhenReleaseTagExistsInFailMode(t *testing.T
 	}
 }
 
+// buildStepConditionReason 是 build job 的步驟 if 不符規定時，失敗訊息共用的原因說明。
+const buildStepConditionReason = "build job 的步驟只有三類可以寫 if，而且依步驟的名稱與內容各有唯一的寫法：映像步驟 (建置、儲存、上傳映像)、略過時才輸出的通知步驟、要部署時才執行的比對部署內容步驟；" +
+	"其他步驟 (輸入檢查、版號步驟、版號交叉比對步驟 Cross-check pyproject version with tomllib 等) 不論有沒有略過都必須執行，版號步驟裡 main 版號的比對只在沒有略過時執行，那是步驟內部的判斷，不是步驟的 if"
+
+// buildStepNamedConditions 是 build job 裡依步驟名稱限定 if 的步驟：鍵是步驟名稱，值是該步驟唯一允許的 if。
+// 映像步驟不在這裡，它們依內容辨認 (見 isBuildImageStep)；不在這裡、也不是映像步驟的步驟一律不能寫 if。
+var buildStepNamedConditions = map[string]string{
+	// 略過時輸出略過說明的步驟：只在版號已發布而略過時執行。
+	backendReportStepName: backendSkipReportCondition,
+	// 略過時提醒 main 宣告的版號還沒有 tag 的步驟：只在版號已發布而略過時執行。
+	backendWarnStepName: backendSkipReportCondition,
+	// 略過時提醒部署內容和已發布的 tag 不同的步驟：只在版號已發布而略過時執行。
+	backendWarnContentStepName: backendSkipReportCondition,
+	// 比對部署內容是否等於 origin/main 的步驟：只在沒有略過 (skip 是 false，要部署) 時執行。
+	backendVerifyContentStepName: backendContentCheckCondition,
+}
+
+// buildStepConditionLabels 是三個允許的 if 在失敗訊息裡的稱呼：鍵是 if 的原文，值是用途與常數名稱。
+// 訊息只印這些稱呼，不印 workflow 裡的 if 原文。
+var buildStepConditionLabels = map[string]string{
+	// 映像步驟的條件：沒有略過而且有映像。
+	backendSkipStepCondition: "映像步驟的條件 backendSkipStepCondition",
+	// 略過時通知步驟的條件：只在版號已發布而略過時執行。
+	backendSkipReportCondition: "略過時通知步驟的條件 backendSkipReportCondition",
+	// 比對部署內容步驟的條件：只在要部署時執行。
+	backendContentCheckCondition: "比對部署內容步驟的條件 backendContentCheckCondition",
+}
+
+// isBuildImageStep 判斷 build job 的一個步驟是不是映像步驟：執行 docker build、執行 docker save，或呼叫 actions/upload-artifact。
+// 依步驟的內容辨認，不看名稱，所以改了名稱的映像步驟也一樣要寫映像步驟的條件。
+func isBuildImageStep(step stepView) bool {
+	return len(findCommands(step.Run, "docker", "build")) > 0 ||
+		len(findCommands(step.Run, "docker", "save")) > 0 ||
+		strings.HasPrefix(step.Uses, "actions/upload-artifact@")
+}
+
+// buildStepAllowedCondition 回傳 build job 的一個步驟唯一允許的 if；空字串表示這個步驟不能寫 if。
+// 映像步驟 (見 isBuildImageStep) 是 backendSkipStepCondition；
+// 其他步驟依名稱查 buildStepNamedConditions (三個略過時的通知步驟與比對部署內容的步驟)；
+// 名稱不在表裡的步驟 (包含輸入檢查、版號步驟與之後新增的步驟) 都是空字串。
+func buildStepAllowedCondition(step stepView) string {
+	if isBuildImageStep(step) {
+		return backendSkipStepCondition
+	}
+	return buildStepNamedConditions[step.Name]
+}
+
+// buildStepConditionLabel 把步驟目前的 if 轉成失敗訊息裡的稱呼：
+// 沒有寫是「沒有 if」，是三個允許的條件之一時用 buildStepConditionLabels 的稱呼，
+// 其他寫法一律是「不在三個允許條件內的 if (原文不印出)」，不把 workflow 裡的 if 原文放進訊息。
+func buildStepConditionLabel(condition string) string {
+	if condition == "" {
+		return "沒有 if"
+	}
+	if label, known := buildStepConditionLabels[condition]; known {
+		return label
+	}
+	return "不在三個允許條件內的 if (原文不印出)"
+}
+
+// buildStepConditionProblems 檢查 build job 每個步驟的 if，回傳所有不符之處 (全部符合時是空清單)：
+// 每個步驟依名稱與內容只有唯一允許的 if (見 buildStepAllowedCondition)，目前的 if 必須逐字等於它：
+//   - 映像步驟 (docker build、docker save、actions/upload-artifact)：backendSkipStepCondition；
+//   - Report skipped release、Warn if main's version is unreleased、Warn if deployed content changed since the release tag：backendSkipReportCondition；
+//   - Verify deployed content matches main：backendContentCheckCondition；
+//   - 其他步驟 (包含 Validate inputs、Extract version and check release tag 與之後新增的步驟)：不寫 if。
+//
+// 規則依步驟名稱限定，不看 if 的值是不是三個允許條件之一：Validate inputs 寫了通知步驟的條件 (略過時才執行) 也算問題，
+// 輸入檢查會在略過時被跳過。沒有 if 的其他步驟自然通過，不依賴步驟清單的長度或順序。
+// 第幾個步驟以步驟在清單裡的位置判斷；訊息裡印出的步驟名稱先遮蔽 6 位以上的連續數字，if 只印稱呼 (見 buildStepConditionLabel)，不印原文。
+func buildStepConditionProblems(steps []stepView) []string {
+	var problems []string
+	for index, step := range steps {
+		allowed := buildStepAllowedCondition(step)
+		if step.If == allowed {
+			continue
+		}
+
+		name := redactDigits(step.Name)
+		if name == "" {
+			name = "未命名"
+		}
+		wanted := "不寫 if"
+		if allowed != "" {
+			wanted = buildStepConditionLabels[allowed]
+		}
+		problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 現在是「%s」，依步驟的名稱與內容必須是「%s」：%s", index+1, name, buildStepConditionLabel(step.If), wanted, buildStepConditionReason))
+	}
+	return problems
+}
+
 // spectra-scenario: delivery-pipelines / Skip an unchanged backend version
 // spectra-scenario: delivery-pipelines / Merge a contract-only change without a version bump
 // TestBackendCDReservesSkipForExistingTag 確認 reusable workflow 的「版號已發布時略過」做法 (Backend CD 與 Backend Go CD 都使用)：
@@ -687,8 +779,10 @@ func TestDeployComponentWorkflowFailsWhenReleaseTagExistsInFailMode(t *testing.T
 // 建置、儲存與上傳映像的步驟只在 skip 不是 true 而且有映像時執行 (有沒有映像見 TestDeployComponentWorkflowImageStepsNeedImage)，輸出略過說明的步驟只在 skip 是 true 時執行 (說明以 ::notice:: 輸出，
 // 並以 git rev-list --count 註明自該 tag 以來指定的路徑有沒有變更)；
 // deploy 的 if 在四個來源條件之外多一個「skip 不是 true」的條件，release 依賴 deploy，所以也跟著略過；build 與 release 的 if 沒有這個條件。
-// build job 裡只有一個步驟的 if 不是上面兩種：比對部署內容的 Verify deployed content matches main，if 是 steps.version.outputs.skip == 'false' (只在要部署時執行)，
-// 它的位置與其他細節由 TestDeployComponentWorkflowContentChecksPlacement 檢查。
+// build job 每個步驟的 if 依步驟名稱與內容只有唯一允許的寫法 (見 buildStepConditionProblems，反例由 TestBuildStepConditionProblems 檢查)：
+// 映像步驟是 backendSkipStepCondition，三個略過時的通知步驟 (Report skipped release、Warn if main's version is unreleased、Warn if deployed content changed since the release tag) 是 backendSkipReportCondition，
+// 比對部署內容的 Verify deployed content matches main 是 steps.version.outputs.skip == 'false' (只在要部署時執行)，其他步驟 (包含 Validate inputs) 不寫 if；
+// 比對部署內容的步驟的位置與其他細節由 TestDeployComponentWorkflowContentChecksPlacement 檢查。
 func TestBackendCDReservesSkipForExistingTag(t *testing.T) {
 	workflow, steps := loadBackendCD(t)
 	version := mustStepByID(t, steps["build"], "build", "version")
@@ -708,18 +802,9 @@ func TestBackendCDReservesSkipForExistingTag(t *testing.T) {
 		t.Errorf("build job 的輸出 skip 必須取自版號步驟，實際是 %q", got)
 	}
 
-	for _, step := range steps["build"] {
-		isImageStep := len(findCommands(step.Run, "docker", "build")) > 0 ||
-			len(findCommands(step.Run, "docker", "save")) > 0 ||
-			strings.HasPrefix(step.Uses, "actions/upload-artifact@")
-		if isImageStep && step.If != backendSkipStepCondition {
-			t.Errorf("步驟 %q 的 if 必須是 %q (版號已發布而略過時、或沒有映像時不建置、不上傳)，實際是 %q", step.Name, backendSkipStepCondition, step.If)
-		}
-		// 唯一的例外是比對部署內容的步驟 (Verify deployed content matches main)：它只在沒有略過 (skip 是 false，要部署) 時執行，if 必須逐字是 backendContentCheckCondition
-		isContentCheck := step.Name == backendVerifyContentStepName && step.If == backendContentCheckCondition
-		if !isImageStep && step.If != "" && step.If != backendSkipReportCondition && !isContentCheck {
-			t.Errorf("步驟 %q 有預期之外的 if (%q)：輸入檢查、版號步驟等不能因為略過而不執行 (版號步驟裡 main 版號的比對只在沒有略過時執行，那是步驟內部的判斷，不是步驟的 if；只有比對部署內容的步驟 %q 的 if 是 %q)", step.Name, step.If, backendVerifyContentStepName, backendContentCheckCondition)
-		}
+	// 每個步驟的 if 依步驟名稱與內容只有唯一允許的寫法 (映像步驟、三個略過時的通知步驟、比對部署內容的步驟各一種，其他步驟不寫 if)，判斷在 buildStepConditionProblems
+	for _, problem := range buildStepConditionProblems(steps["build"]) {
+		t.Error(problem)
 	}
 	report := mustStepByName(t, steps["build"], "build", backendReportStepName)
 	if report.If != backendSkipReportCondition {
@@ -749,13 +834,160 @@ func TestBackendCDReservesSkipForExistingTag(t *testing.T) {
 	}
 }
 
+// TestBuildStepConditionProblems 確認 build job 每個步驟的 if 依步驟的名稱與內容只有唯一允許的寫法：
+//   - 通過：現在 deploy-component.yml build job 的 12 個步驟 (這裡依實際的名稱、順序與 if 模擬；真正的檔案由 TestBackendCDReservesSkipForExistingTag 讀檔後呼叫同一個函式)、
+//     多出來的沒有 if 的步驟 (步驟清單的長度與順序不寫死)、沒有任何步驟、沒有名稱而且沒有 if 的步驟；
+//   - 不通過：Validate inputs 寫成 if: steps.version.outputs.skip == 'true' (輸入檢查會在略過時被跳過)，
+//     Extract version and check release tag 寫成通知步驟的條件 (版號步驟會在要部署時被跳過)，
+//     Cross-check pyproject version with tomllib 寫了 if (版號交叉比對步驟略過時也要比對)，通知步驟以外的步驟 (包含沒有名稱的步驟) 套用通知步驟或其他兩種條件，
+//     不在三個允許條件內的寫法，三個通知步驟與比對部署內容的步驟少了 if、寫成別的步驟的條件或寫得和允許的條件只差一點，
+//     映像步驟 (依內容辨認，改名也一樣) 少了 if、只寫「沒有略過」、或寫成通知步驟的條件。
+//
+// 訊息指出步驟的位置與名稱 (6 位以上的連續數字先遮蔽)，並以稱呼說明現在與應該的 if，不印出 workflow 裡 if 的原文。
+func TestBuildStepConditionProblems(t *testing.T) {
+	const (
+		// validateStepName 是 build job 驗證輸入的步驟名稱，它不論有沒有略過都必須執行。
+		validateStepName = "Validate inputs"
+		// versionStepName 是 build job 取得版號並檢查 release tag 的步驟名稱，它不論有沒有略過都必須執行。
+		versionStepName = "Extract version and check release tag"
+		// crossCheckStepName 是 build job 的版號交叉比對步驟名稱 (緊接在版號步驟之後)，它不論有沒有略過都必須執行，所以不能寫 if。
+		crossCheckStepName = pyprojectCrossCheckStepName
+		// futureStepName 是模擬「之後才新增的步驟」的名稱，它沒有 if，用來確認步驟清單變長時其他步驟仍自然通過。
+		futureStepName = "A step added later"
+	)
+	// noticeSkippedCondition 是通知步驟的條件原文：只在版號已發布而略過時執行。
+	// 設計文件的反例直接寫出這段原文 (Validate inputs 寫成 if: steps.version.outputs.skip == 'true')，這裡確認它和常數 backendSkipReportCondition 一致，常數改了這個測試會提醒。
+	noticeSkippedCondition := "steps.version.outputs.skip == 'true'"
+	if noticeSkippedCondition != backendSkipReportCondition {
+		t.Fatalf("測試用的通知步驟條件必須等於 backendSkipReportCondition，目前不一致：測試是 %q，常數是 %q", noticeSkippedCondition, backendSkipReportCondition)
+	}
+
+	// currentBuildSteps 回傳依 deploy-component.yml 現在 build job 的 12 個步驟 (名稱、順序與 if) 模擬的清單；每次呼叫都回傳新的清單，案例修改它時不互相影響。
+	currentBuildSteps := func() []stepView {
+		return []stepView{
+			{Name: "Checkout code", Uses: "actions/checkout@v6"},
+			{Name: "Verify commit is on main", Run: "git fetch origin main"},
+			{Name: validateStepName, Run: "echo validate"},
+			{Name: versionStepName, Run: "echo version"},
+			{Name: crossCheckStepName, Run: "echo cross-check"},
+			{Name: backendVerifyContentStepName, If: backendContentCheckCondition, Run: "echo verify"},
+			{Name: backendReportStepName, If: backendSkipReportCondition, Run: "echo report"},
+			{Name: backendWarnStepName, If: backendSkipReportCondition, Run: "echo warn"},
+			{Name: backendWarnContentStepName, If: backendSkipReportCondition, Run: "echo warn content"},
+			{Name: "Build Docker image", If: backendSkipStepCondition, Run: "docker build --tag image ."},
+			{Name: "Save image to a file", If: backendSkipStepCondition, Run: "docker save image --output image.tar"},
+			{Name: "Upload image artifact", If: backendSkipStepCondition, Uses: "actions/upload-artifact@v7"},
+		}
+	}
+	// withCondition 回傳模擬的清單，並把指定名稱的步驟的 if 換成 condition；找不到那個步驟時讓測試立刻失敗 (步驟改名時要同步更新這個測試)。
+	withCondition := func(name, condition string) []stepView {
+		steps := currentBuildSteps()
+		for index := range steps {
+			if steps[index].Name == name {
+				steps[index].If = condition
+				return steps
+			}
+		}
+		t.Fatalf("模擬的 build job 步驟裡沒有名為 %q 的步驟", name)
+		return nil
+	}
+	// wantMessage 組出指定步驟的失敗訊息裡「步驟名稱、現在的 if、應該的 if」那一段，案例用它確認訊息說對了三件事。
+	wantMessage := func(name, current, wanted string) string {
+		return fmt.Sprintf("(%s) 現在是「%s」，依步驟的名稱與內容必須是「%s」", name, current, wanted)
+	}
+
+	const (
+		// labelSkipStep 是映像步驟的條件在訊息裡的稱呼。
+		labelSkipStep = "映像步驟的條件 backendSkipStepCondition"
+		// labelSkipReport 是通知步驟的條件在訊息裡的稱呼。
+		labelSkipReport = "略過時通知步驟的條件 backendSkipReportCondition"
+		// labelContentCheck 是比對部署內容步驟的條件在訊息裡的稱呼。
+		labelContentCheck = "比對部署內容步驟的條件 backendContentCheckCondition"
+		// labelNoCondition 是沒有 if 在訊息裡的稱呼 (現在沒有寫)。
+		labelNoCondition = "沒有 if"
+		// labelUnknown 是不在三個允許條件內的 if 在訊息裡的稱呼。
+		labelUnknown = "不在三個允許條件內的 if (原文不印出)"
+		// labelMustNotWrite 是「不能寫 if」在訊息裡的稱呼 (應該的 if)。
+		labelMustNotWrite = "不寫 if"
+	)
+
+	cases := []stepProblemCase{
+		{"現在 build job 的 12 個步驟全部符合", currentBuildSteps(), ""},
+		{"多一個沒有 if 的步驟 (步驟清單長度不固定)", append(currentBuildSteps(), stepView{Name: futureStepName, Run: "echo future"}), ""},
+		{"沒有 if 的步驟放在最前面 (順序不固定)", append([]stepView{{Name: futureStepName, Run: "echo future"}}, currentBuildSteps()...), ""},
+		{"沒有任何步驟", nil, ""},
+		{"沒有名稱而且沒有 if 的步驟", []stepView{{Run: "echo ok"}}, ""},
+		{"只有一個映像步驟而且 if 正確", []stepView{{Name: "任意名稱", If: backendSkipStepCondition, Run: "docker build ."}}, ""},
+
+		// 設計文件指定的反例：Validate inputs 與 Extract version and check release tag
+		{"Validate inputs 寫 if: steps.version.outputs.skip == 'true'", withCondition(validateStepName, noticeSkippedCondition), wantMessage(validateStepName, labelSkipReport, labelMustNotWrite)},
+		{"Extract version and check release tag 寫成通知步驟的條件", withCondition(versionStepName, backendSkipReportCondition), wantMessage(versionStepName, labelSkipReport, labelMustNotWrite)},
+		{"Validate inputs 寫成映像步驟的條件", withCondition(validateStepName, backendSkipStepCondition), wantMessage(validateStepName, labelSkipStep, labelMustNotWrite)},
+		{"Extract version and check release tag 寫成比對部署內容的條件", withCondition(versionStepName, backendContentCheckCondition), wantMessage(versionStepName, labelContentCheck, labelMustNotWrite)},
+		{"Validate inputs 寫了不在清單內的條件", withCondition(validateStepName, "always()"), wantMessage(validateStepName, labelUnknown, labelMustNotWrite)},
+		{"Cross-check pyproject version with tomllib 寫成通知步驟的條件 (略過時不比對)", withCondition(crossCheckStepName, backendSkipReportCondition), wantMessage(crossCheckStepName, labelSkipReport, labelMustNotWrite)},
+		{"Cross-check pyproject version with tomllib 寫成比對部署內容的條件 (略過時不比對)", withCondition(crossCheckStepName, backendContentCheckCondition), wantMessage(crossCheckStepName, labelContentCheck, labelMustNotWrite)},
+		{"第二個步驟有問題時指出位置與名稱", []stepView{{Name: "Checkout code"}, {Name: validateStepName, If: backendSkipReportCondition}}, "第 2 個步驟 (" + validateStepName + ")"},
+
+		// 通知步驟以外的步驟套用通知步驟的條件
+		{"Checkout code 套用通知步驟的條件", withCondition("Checkout code", backendSkipReportCondition), wantMessage("Checkout code", labelSkipReport, labelMustNotWrite)},
+		{"之後新增的步驟套用通知步驟的條件", append(currentBuildSteps(), stepView{Name: futureStepName, If: backendSkipReportCondition}), wantMessage(futureStepName, labelSkipReport, labelMustNotWrite)},
+		{"沒有名稱的步驟寫了 if", []stepView{{Run: "echo ok", If: backendSkipReportCondition}}, wantMessage("未命名", labelSkipReport, labelMustNotWrite)},
+
+		// 三個通知步驟：唯一允許 backendSkipReportCondition
+		{"Report skipped release 少了 if", withCondition(backendReportStepName, ""), wantMessage(backendReportStepName, labelNoCondition, labelSkipReport)},
+		{"Report skipped release 寫成映像步驟的條件", withCondition(backendReportStepName, backendSkipStepCondition), wantMessage(backendReportStepName, labelSkipStep, labelSkipReport)},
+		{"Warn if main's version is unreleased 少了 if", withCondition(backendWarnStepName, ""), wantMessage(backendWarnStepName, labelNoCondition, labelSkipReport)},
+		{"Warn if main's version is unreleased 寫成比對部署內容的條件", withCondition(backendWarnStepName, backendContentCheckCondition), wantMessage(backendWarnStepName, labelContentCheck, labelSkipReport)},
+		{"Warn if deployed content changed since the release tag 少了 if", withCondition(backendWarnContentStepName, ""), wantMessage(backendWarnContentStepName, labelNoCondition, labelSkipReport)},
+		{"Warn if deployed content changed since the release tag 寫了不在清單內的條件", withCondition(backendWarnContentStepName, noticeSkippedCondition+" && always()"), wantMessage(backendWarnContentStepName, labelUnknown, labelSkipReport)},
+
+		// 比對部署內容的步驟：唯一允許 backendContentCheckCondition
+		{"Verify deployed content matches main 少了 if", withCondition(backendVerifyContentStepName, ""), wantMessage(backendVerifyContentStepName, labelNoCondition, labelContentCheck)},
+		{"Verify deployed content matches main 寫成通知步驟的條件", withCondition(backendVerifyContentStepName, backendSkipReportCondition), wantMessage(backendVerifyContentStepName, labelSkipReport, labelContentCheck)},
+		{"Verify deployed content matches main 的條件只差一點", withCondition(backendVerifyContentStepName, backendContentCheckCondition+" || always()"), wantMessage(backendVerifyContentStepName, labelUnknown, labelContentCheck)},
+
+		// 映像步驟：依內容辨認，唯一允許 backendSkipStepCondition
+		{"Build Docker image 少了 if", withCondition("Build Docker image", ""), wantMessage("Build Docker image", labelNoCondition, labelSkipStep)},
+		{"Save image to a file 只寫沒有略過", withCondition("Save image to a file", backendNotSkippedCondition), wantMessage("Save image to a file", labelUnknown, labelSkipStep)},
+		{"Upload image artifact 寫成通知步驟的條件", withCondition("Upload image artifact", backendSkipReportCondition), wantMessage("Upload image artifact", labelSkipReport, labelSkipStep)},
+		{"改名的映像步驟 (docker save) 仍要映像步驟的條件", []stepView{{Name: "Package", Run: "docker save image --output image.tar"}}, wantMessage("Package", labelNoCondition, labelSkipStep)},
+		{"名稱像通知步驟的映像步驟要映像步驟的條件", []stepView{{Name: backendReportStepName, If: backendSkipReportCondition, Run: "docker build ."}}, wantMessage(backendReportStepName, labelSkipReport, labelSkipStep)},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, buildStepConditionProblems(c.steps), c.wantProblem)
+	}
+
+	// 每個反例都只有一個步驟有問題：必須剛好回報一個問題，不能多報其他步驟
+	for _, c := range cases {
+		if c.wantProblem == "" {
+			continue
+		}
+		if problems := buildStepConditionProblems(c.steps); len(problems) != 1 {
+			t.Errorf("案例「%s」：只有一個步驟有問題，預期剛好回報一個問題，實際是 %q", c.name, problems)
+		}
+	}
+
+	// 兩個步驟都有問題時，兩個都要回報
+	problems := buildStepConditionProblems(append(withCondition(validateStepName, backendSkipReportCondition), stepView{Name: futureStepName, If: backendSkipReportCondition}))
+	if len(problems) != 2 {
+		t.Errorf("兩個步驟的 if 都不符時必須回報兩個問題，實際是 %q", problems)
+	}
+
+	// 步驟名稱可能含 6 位以上的連續數字 (AWS 帳號 ID)，必須遮蔽；if 的原文也不能出現在訊息裡
+	problems = buildStepConditionProblems([]stepView{{Name: "Deploy 123456789012", If: "inputs.account == '987654321098'"}})
+	if len(problems) != 1 || strings.Contains(problems[0], "123456789012") || strings.Contains(problems[0], "987654321098") || strings.Contains(problems[0], "inputs.account") {
+		t.Errorf("問題訊息不能印出 6 位以上的連續數字，也不能印出 if 的原文，實際的問題是 %q", problems)
+	}
+}
+
 // spectra-scenario: delivery-pipelines / Do not deploy an outdated commit
 //
 // TestBackendCDRejectsVersionNotDeclaredOnMain 確認 build 與 deploy 兩個 job 都比對「這次要部署的版號」與「origin/main 目前宣告的版號」，
 // 不相等就失敗 (不推送映像、不更新 stack、不建立 tag)：CD run 的排隊順序取決於 Backend CI 跑完的先後而不是 commit 的先後，
 // 較舊版號的 commit 可能在較新版號部署完成之後才輪到，沒有這項比對會把正式環境換回舊版。
 // 版號檔的路徑與讀取方式來自呼叫端傳入的輸入：
-// build 的比對在建置映像之前，讀 main 的版號與讀這次 commit 的版號用同一個函式 (pyproject 以 sed 只讀 [project] 區段的 version，樣式和 deploy 的相同，plain-text 讀第一行，不執行任何語言環境)；
+// build 的比對在建置映像之前，讀 main 的版號與讀這次 commit 的版號用同一個函式 (pyproject 以 sed 只讀 [project] 區段的 version，樣式和 deploy 的相同，plain-text 讀第一行；版號步驟本身不執行任何語言環境，build job 唯一的例外是另一個步驟 Cross-check pyproject version with tomllib 的那一個 python3 -I -c，見 TestDeployComponentCrossChecksPyprojectVersion)；
 // build 的比對排在 tag 的判斷之後，只在沒有略過 (要部署) 時執行：tag 已存在而且 on_tag_exists 是 skip 時略過，不會部署任何東西，所以不比對
 // (這個順序由 TestBackendGoCDComparesVersionWithMain 與 TestBackendGoCDSkipsPublishedVersion 檢查 (Platform CD 由 TestPlatformCDComparesVersionWithMain 與 TestPlatformCDSkipsPublishedVersion 檢查)，三個呼叫端共用同一個版號步驟；fail 模式下 tag 已存在時失敗，由 TestDeployComponentWorkflowFailsWhenReleaseTagExistsInFailMode 檢查)；
 // deploy 的比對重新 fetch main，並且排在取得 AWS 憑證之前 (縮小 build 與部署之間 main 又前進的時間窗，失敗時不推送映像也不更新 stack)，
@@ -775,10 +1007,11 @@ func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
 		if reads := findCommands(guard.Run, "read_version"); len(reads) != 2 {
 			t.Errorf("build job 的版號步驟必須呼叫 read_version 兩次 (這次 commit 與 main 各一次)，實際有 %d 次", len(reads))
 		}
-		// 不執行語言環境：pyproject 只以 sed 讀 [project] 區段的 version，樣式和 deploy job 的相同 (四份 read_version 統一用 sed)，
-		// 這樣版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗，不會等到 deploy 才發現
+		// 版號步驟不執行語言環境：pyproject 只以 sed 讀 [project] 區段的 version，樣式和 deploy job 的相同 (四份 read_version 統一用 sed)，
+		// 這樣版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗，不會等到 deploy 才發現。
+		// build job 唯一執行語言環境的是另一個步驟 Cross-check pyproject version with tomllib 的那一個 python3 -I -c，不在版號步驟裡
 		if pythons := findCommands(guard.Run, "python3"); len(pythons) != 0 {
-			t.Errorf("build job 的版號步驟不能執行語言環境 (python3)：版號改以 sed 讀取，和 deploy job 相同，實際有 %q", pythons)
+			t.Errorf("build job 的版號步驟不能執行語言環境 (python3)：版號改以 sed 讀取，和 deploy job 相同 (build job 唯一可以執行 python3 的是步驟 %s 的那一個 python3 -I -c)，實際有 %q", pyprojectCrossCheckStepName, pythons)
 		}
 		buildScript := pyprojectSedScript(guard.Run)
 		deployScript := pyprojectSedScript(mainVersionGuard(t, "deploy", steps["deploy"]).Run)
@@ -843,7 +1076,7 @@ func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
 
 // TestBackendCDDeploySedReadsPyprojectVersion 確認四份 read_version (build 的版號步驟、略過時輸出 warning 的步驟、deploy 的比對步驟，以及 release-component.yml 的 release 比對步驟) 共用的 sed，
 // 讀得到 apps/backend/pyproject.toml 的版號。
-// 四份都以 sed 只比對 [project] 區段裡 version = "X.Y.Z" (雙引號) 的那一行，不執行任何語言環境 (deploy job 持有 AWS 憑證，不能執行語言環境)；
+// 四份都以 sed 只比對 [project] 區段裡 version = "X.Y.Z" (雙引號) 的那一行，不執行任何語言環境 (deploy job 持有 AWS 憑證，不能執行語言環境；build job 唯一的例外是另一個步驟 Cross-check pyproject version with tomllib 的那一個 python3 -I -c，它不在 read_version 裡)；
 // 版號如果改成單引號，或在 [project] 裡寫成別的格式，四份都讀不到版號：build job 在建置映像之前就會失敗，不會等到 deploy 才失敗，這個測試先在 CI 擋下來。
 // sed 指令稿不是另外抄一份：測試從四個步驟 (versionReaderSteps) 各取出實際的指令稿 (pyprojectSedScript，找 sed 指令中含有 ^\[project\] 的 token)，
 // 要求四份相同 (四份 read_version 逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，這裡再從指令稿確認)，
@@ -891,6 +1124,134 @@ func TestBackendCDDeploySedReadsPyprojectVersion(t *testing.T) {
 	}
 }
 
+const (
+	// pyprojectCrossCheckStepName 是 build job 裡以 tomllib 再讀一次 Python 後端的版號，和版號步驟 (以 sed 讀) 讀到的版號交叉比對的步驟名稱，
+	// 緊接在版號步驟 (Extract version and check release tag) 之後、比對部署內容的步驟 (Verify deployed content matches main) 之前。
+	pyprojectCrossCheckStepName = "Cross-check pyproject version with tomllib"
+	// pyprojectCrossCheckVersionExpression 是交叉比對步驟取得 sed 讀到的版號的運算式：取自版號步驟 (id 是 version) 輸出的 version。
+	pyprojectCrossCheckVersionExpression = "${{ steps.version.outputs.version }}"
+	// pyprojectCrossCheckFormat 是交叉比對步驟唯一會比對的版號檔讀取方式 (呼叫端的輸入 version_format 的值)：其他格式 (例如 plain-text) 印一行說明後成功結束。
+	pyprojectCrossCheckFormat = "pyproject"
+)
+
+// pyprojectCrossCheckEnv 是交叉比對步驟自己宣告的 env：鍵是環境變數名稱，值是 workflow 裡的運算式。
+// 行為測試 (version_cross_check_behavior_test.go) 給步驟的環境變數鍵必須和這裡剛好相同，步驟新增環境變數時兩邊會一起失敗。
+var pyprojectCrossCheckEnv = map[string]string{
+	// VERSION_FILE 是版號檔的路徑：取自呼叫端的輸入 version_file，和版號步驟用的值相同。
+	"VERSION_FILE": backendVersionFileExpression,
+	// VERSION_FORMAT 是版號檔的讀取方式：取自呼叫端的輸入 version_format，是 pyproject 才比對。
+	"VERSION_FORMAT": backendVersionFormatExpression,
+	// SED_VERSION 是版號步驟用 sed 讀到的版號 (已確認是 X.Y.Z 三段版號)，tomllib 讀到的值要和它比對。
+	"SED_VERSION": pyprojectCrossCheckVersionExpression,
+}
+
+// spectra-scenario: delivery-pipelines / Refuse a backend version that cannot be read consistently
+// TestDeployComponentCrossChecksPyprojectVersion 確認 build job 的 Cross-check pyproject version with tomllib 步驟 (以 Python 內建的 tomllib 再讀一次版號，和版號步驟用 sed 讀到的版號比對)：
+//   - 位置緊接在版號步驟 (Extract version and check release tag) 之後，在比對部署內容的步驟 (Verify deployed content matches main) 之前，
+//     而且 deploy 與 release 只在 build 成功之後才執行，所以它失敗時不建置映像、不更新 stack、不建立 tag 與 Release
+//     (比對部署內容的步驟緊接在它之後，由 TestDeployComponentWorkflowContentChecksPlacement 檢查)；
+//   - 是沒有 if、沒有 continue-on-error 的 run 步驟，每次都執行 (略過時也要比對：版號讀錯時，略過的判斷也可能是錯的)，
+//     env 剛好是 pyprojectCrossCheckEnv (版號檔與讀取方式取自呼叫端的輸入，sed 讀到的版號取自版號步驟的輸出)；
+//   - 只在版號檔的讀取方式是 pyproject 時才執行比對，其他格式在 python3 之前成功結束；
+//   - 整個腳本只有一個 python3 -I -c (-I 讓 Python 不從工作目錄載入模組，直接執行引號裡的一小段程式文字，不執行 repo 裡的檔案)，沒有其他 python 呼叫，
+//     也沒有套件管理工具與其他語言環境、shell 腳本的呼叫；程式文字裡沒有 $ (不把任何值拼進程式文字)，版號檔的路徑以命令列參數 $VERSION_FILE 傳入；
+//   - 腳本裡不展開任何 ${{ }} 運算式，兩個值不同或讀不到時輸出 ::error:: 並 exit 1，沒有 || true 之類的放行寫法。
+//
+// 腳本實際比對的結果 (相同通過、sed 誤讀時失敗並列出檔名與兩個版號、工作目錄的 tomllib.py 不被載入、其他格式不比對) 由 version_cross_check_behavior_test.go 執行腳本檢查。
+func TestDeployComponentCrossChecksPyprojectVersion(t *testing.T) {
+	_, steps := loadBackendCD(t)
+	build := steps["build"]
+	version := mustStepByID(t, build, "build", "version")
+	cross := mustStepByName(t, build, "build", pyprojectCrossCheckStepName)
+	verify := mustStepByName(t, build, "build", backendVerifyContentStepName)
+
+	if cross.Index != version.Index+1 {
+		t.Errorf("%s (第 %d 個步驟) 必須緊接在版號步驟 (第 %d 個步驟) 之後", pyprojectCrossCheckStepName, cross.Index+1, version.Index+1)
+	}
+	if cross.Index >= verify.Index {
+		t.Errorf("%s (第 %d 個步驟) 必須在 %s (第 %d 個步驟) 之前：版號讀錯時不能再比對部署內容、建置映像", pyprojectCrossCheckStepName, cross.Index+1, backendVerifyContentStepName, verify.Index+1)
+	}
+	if cross.Uses != "" || cross.Run == "" {
+		t.Fatalf("步驟 %q 必須是 run 步驟，不能呼叫 action (uses：%q)", cross.Name, cross.Uses)
+	}
+	if cross.If != "" {
+		t.Errorf("步驟 %q 不能有 if (略過時也要比對：版號讀錯時，略過的判斷也可能是錯的)，實際有 if (原文不印出)", cross.Name)
+	}
+	if cross.ContinueOnError != "" {
+		t.Errorf("步驟 %q 不能設 continue-on-error (%s)：兩個值不同時 job 必須失敗", cross.Name, cross.ContinueOnError)
+	}
+	if !maps.Equal(cross.Env, pyprojectCrossCheckEnv) {
+		t.Errorf("步驟 %q 的 env 必須剛好是 %v (版號檔與讀取方式取自呼叫端的輸入，sed 讀到的版號取自版號步驟的輸出)，實際是 %v", cross.Name, pyprojectCrossCheckEnv, cross.Env)
+	}
+	if strings.Contains(cross.Run, "${{") {
+		t.Errorf("步驟 %q 的 run 不能展開 ${{ }} 運算式 (值一律以 env 傳入，不讓運算式的內容變成腳本的一部分)", cross.Name)
+	}
+	if commandIndex(cross.Run, "set", "-euo", "pipefail") != 0 {
+		t.Errorf("步驟 %q 的第一個指令必須是 set -euo pipefail：python3 失敗時整個步驟就失敗", cross.Name)
+	}
+
+	// 其他格式在 python3 之前成功結束：先比對讀取方式不是 pyproject，再 exit 0，後面才執行 python3
+	pythonIndex := commandIndex(cross.Run, "python3")
+	formatIndex := commandIndex(cross.Run, "[", "$VERSION_FORMAT", "!=", pyprojectCrossCheckFormat, "]")
+	if formatIndex < 0 || formatIndex > pythonIndex {
+		t.Errorf("步驟 %q 必須先確認版號檔的讀取方式是 %s (位置 %d)，才執行 python3 (位置 %d)：其他格式沒有 TOML 可以讀", cross.Name, pyprojectCrossCheckFormat, formatIndex, pythonIndex)
+	}
+	if exitIndex := commandIndexAfter(cross.Run, formatIndex, "exit", "0"); formatIndex < 0 || exitIndex < 0 || exitIndex > pythonIndex {
+		t.Errorf("步驟 %q 在讀取方式不是 %s 時必須 exit 0 (位置 %d)，而且在 python3 (位置 %d) 之前結束", cross.Name, pyprojectCrossCheckFormat, exitIndex, pythonIndex)
+	}
+
+	// 只有一個 python3 -I -c，沒有其他 python 呼叫：任何指令的任何一個 token，只要開頭的詞是 python (含帶路徑的 /usr/bin/python3、接在 env 或 bash -c 後面的寫法)，
+	// 就算一次 python 呼叫；訊息 (echo 的引號內容) 開頭的詞是 ::error::，不會被算進去
+	var pythonCalls [][]string
+	for _, command := range shellCommands(cross.Run) {
+		for _, token := range command {
+			if fields := strings.Fields(token); len(fields) > 0 && strings.HasPrefix(programName(fields[0]), "python") {
+				pythonCalls = append(pythonCalls, command)
+				break
+			}
+		}
+		for _, token := range command {
+			if strings.Contains(token, "PYTHON") {
+				t.Errorf("步驟 %q 不能設定 PYTHON* 環境變數 (例如 PYTHONPATH 會改變 Python 載入模組的位置)，實際的指令是 %s", cross.Name, redactCommand(command))
+			}
+		}
+		// python3 以外的套件管理工具、語言環境與 shell 腳本都不能出現：這個步驟不安裝套件，也不執行 repo 裡的檔案
+		if program := programName(command[0]); program != "python3" && slices.Contains(backendPackageAndScriptTools, program) {
+			t.Errorf("步驟 %q 不能執行 %s：這個步驟不安裝任何套件，也不執行 repo 裡的檔案，唯一的例外是 python3 -I -c，實際的指令是 %s", cross.Name, program, redactCommand(command))
+		}
+	}
+	if len(pythonCalls) != 1 {
+		t.Fatalf("步驟 %q 必須剛好有一個 python3 -I -c (沒有其他 python 呼叫)，實際有 %d 個 python 呼叫：%s", cross.Name, len(pythonCalls), redactCommands(pythonCalls))
+	}
+	call := pythonCalls[0]
+	if len(call) < 5 || !slices.Equal(call[:3], []string{"python3", "-I", "-c"}) {
+		t.Fatalf("步驟 %q 唯一的 python 呼叫必須是 python3 -I -c <程式文字> $VERSION_FILE (-I 讓 Python 不從工作目錄與使用者目錄載入模組，tomllib.py 這類檔案不會被執行)，實際是 %s", cross.Name, redactCommand(call))
+	}
+	if !strings.Contains(call[3], "tomllib") {
+		t.Errorf("步驟 %q 的程式文字必須以 tomllib 讀版號檔，實際的程式文字是 %q", cross.Name, redactDigits(call[3]))
+	}
+	if strings.Contains(call[3], "$") {
+		t.Errorf("步驟 %q 的程式文字不能含有 $ (不把任何值拼進程式文字，版號檔的路徑以命令列參數傳入)，實際的程式文字是 %q", cross.Name, redactDigits(call[3]))
+	}
+	if !slices.Equal(call[4:], []string{"$VERSION_FILE"}) {
+		t.Errorf("步驟 %q 的 python3 只能收到一個命令列參數 $VERSION_FILE (版號檔的路徑)，實際的參數是 %q", cross.Name, redactAll(call[4:]))
+	}
+
+	// 兩個值不同或讀不到時失敗：比對 sed 與 tomllib 的版號，輸出 ::error::，exit 1，沒有放行的寫法
+	if commandIndex(cross.Run, "[", "$SED_VERSION", "!=", "$TOMLLIB_VERSION", "]") < 0 {
+		t.Errorf("步驟 %q 必須比對 sed 讀到的版號 ($SED_VERSION) 與 tomllib 讀到的版號 ($TOMLLIB_VERSION)", cross.Name)
+	}
+	if !strings.Contains(cross.Run, "::error::") {
+		t.Errorf("步驟 %q 在兩個值不同或 tomllib 讀不到時必須輸出 ::error::", cross.Name)
+	}
+	if commandIndex(cross.Run, "exit", "1") < 0 {
+		t.Errorf("步驟 %q 在兩個值不同或 tomllib 讀不到時必須 exit 1", cross.Name)
+	}
+	if commandIndex(cross.Run, "true") >= 0 || commandIndex(cross.Run, ":") >= 0 {
+		t.Errorf("步驟 %q 不能以 || true 之類的寫法放行", cross.Name)
+	}
+}
+
 // versionReaderStep 是 reusable workflow 裡定義 read_version 的一個步驟。
 type versionReaderStep struct {
 	// where 是步驟的位置說明 (哪個 job 的哪個步驟)，只用在失敗訊息。
@@ -933,7 +1294,8 @@ func pyprojectSedScript(run string) string {
 // GitHub Actions 的步驟之間不能共用 shell 函式 (抽成腳本檔或本機 action 會從被部署的 commit 讀程式；放進環境變數再 eval，
 // actionlint、shellcheck 與這裡的測試都看不到函式內容)，所以保留四份，由這個測試綁住：
 // 從 read_version() { 到結尾的 }，連裡面的註解都逐字相同；
-// 四份都不執行語言環境 (沒有 python3 或 tomllib)，只以 sed 讀版號，所以版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗；
+// 四份 read_version 都不執行語言環境 (沒有 python3 或 tomllib)，只以 sed 讀版號，所以版號檔寫成讀不到的格式 (例如單引號) 時，在建置映像之前就會失敗；
+// build job 唯一執行語言環境的是另一個步驟 Cross-check pyproject version with tomllib 的那一個 python3 -I -c，它不在 read_version 裡；
 // 四個步驟的 VERSION_FORMAT 都取自呼叫端的輸入 (函式依它決定怎麼讀)。
 // sed 的樣式讀不讀得到實際的 pyproject 版號，由 TestBackendCDDeploySedReadsPyprojectVersion 檢查。
 func TestDeployComponentWorkflowReadVersionIsIdentical(t *testing.T) {
@@ -951,7 +1313,7 @@ func TestDeployComponentWorkflowReadVersionIsIdentical(t *testing.T) {
 			continue
 		}
 		if strings.Contains(definition, "python3") || strings.Contains(definition, "tomllib") {
-			t.Errorf("%s的 read_version 不能執行語言環境 (python3、tomllib)：四份都只以 sed 讀版號，實際的定義是 %q", reader.where, definition)
+			t.Errorf("%s的 read_version 不能執行語言環境 (python3、tomllib)：四份都只以 sed 讀版號 (build job 唯一執行語言環境的是另一個步驟 %s 的那一個 python3 -I -c，不在 read_version 裡)，實際的定義是 %q", reader.where, pyprojectCrossCheckStepName, definition)
 		}
 		if !haveWant {
 			want, haveWant = definition, true
@@ -1865,7 +2227,8 @@ func requireContentCheckStep(t *testing.T, jobName string, step stepView, wantIf
 }
 
 // TestDeployComponentWorkflowContentChecksPlacement 確認三個部署內容步驟的位置、條件與環境變數：
-//   - build job 的 Verify deployed content matches main 緊接在版號步驟 (Extract version and check release tag) 之後，if 是 steps.version.outputs.skip == 'false'
+//   - build job 的 Verify deployed content matches main 緊接在版號交叉比對步驟 (Cross-check pyproject version with tomllib) 之後 (交叉比對步驟緊接在版號步驟 Extract version and check release tag 之後，
+//     見 TestDeployComponentCrossChecksPyprojectVersion)，if 是 steps.version.outputs.skip == 'false'
 //     (只在要部署時執行)，env 只有 DEPLOY_CONTENT_PATHS，取自驗證輸入的步驟 (steps.inputs.outputs.deploy_content_paths)；
 //   - build job 的 Warn if deployed content changed since the release tag 緊接在 Warn if main's version is unreleased 之後，if 和略過說明相同 (steps.version.outputs.skip == 'true')，
 //     env 只有 TAG (版號步驟輸出的 tag) 與 DEPLOY_CONTENT_PATHS；
@@ -1877,10 +2240,10 @@ func TestDeployComponentWorkflowContentChecksPlacement(t *testing.T) {
 	_, steps := loadBackendCD(t)
 	build, deploy := steps["build"], steps["deploy"]
 
-	version := mustStepByID(t, build, "build", "version")
+	crossCheck := mustStepByName(t, build, "build", pyprojectCrossCheckStepName)
 	verify := mustStepByName(t, build, "build", backendVerifyContentStepName)
-	if verify.Index != version.Index+1 {
-		t.Errorf("%s (第 %d 個步驟) 必須緊接在版號步驟 (第 %d 個步驟) 之後", backendVerifyContentStepName, verify.Index+1, version.Index+1)
+	if verify.Index != crossCheck.Index+1 {
+		t.Errorf("%s (第 %d 個步驟) 必須緊接在版號交叉比對步驟 %s (第 %d 個步驟) 之後 (交叉比對步驟緊接在版號步驟之後)", backendVerifyContentStepName, verify.Index+1, pyprojectCrossCheckStepName, crossCheck.Index+1)
 	}
 	requireContentCheckStep(t, "build", verify, backendContentCheckCondition, map[string]string{contentPathsEnvName: backendBuildContentPathsExpression})
 
