@@ -53,7 +53,7 @@ openspec/         — Spectra SDD specs 與 change proposals
 
 ## 開發環境（Dev Container）
 
-repo 根目錄的 Dev Container 會掛載整個工作區，提供 Node.js 26、pnpm 10、Python 3.12、Go 1.27 與 AWS CLI v2。官方 Anthropic Go SDK v2.15.0 要求 Go 1.25 以上，Go 1.27 可供後續 Go 實作使用。
+repo 根目錄的 Dev Container 會掛載整個工作區，提供 Node.js 26、pnpm 10、Python 3.12、uv、Go 1.27 與 AWS CLI v2；uv 的版本和 `apps/backend/pyproject.toml` 的 `[tool.uv] required-version` 相同。官方 Anthropic Go SDK v2.15.0 要求 Go 1.25 以上，Go 1.27 可供後續 Go 實作使用。
 
 ### 使用 VS Code
 
@@ -74,11 +74,20 @@ devcontainer up --workspace-folder .
 devcontainer exec --workspace-folder . node --version
 devcontainer exec --workspace-folder . pnpm --version
 devcontainer exec --workspace-folder . python --version
+devcontainer exec --workspace-folder . uv --version
 devcontainer exec --workspace-folder . go version
 devcontainer exec --workspace-folder . aws --version
 ```
 
-預期輸出分別以 `v26.`、`10.`、`Python 3.12.`、`go version go1.27.` 和 `aws-cli/2.` 開頭。這些命令只驗證工具版本，不會登入 AWS。Dev Container 設定不掛載主機 AWS 憑證，也不在映像或設定檔內保存 AWS、GitHub Packages 或 Anthropic 憑證；需要服務存取權時，請在執行階段使用核准的登入方式。
+預期輸出分別以 `v26.`、`10.`、`Python 3.12.`、`uv <required-version 的版本>`、`go version go1.27.` 和 `aws-cli/2.` 開頭。這些命令只驗證工具版本，不會登入 AWS。Dev Container 設定不掛載主機 AWS 憑證，也不在映像或設定檔內保存 AWS、GitHub Packages 或 Anthropic 憑證；需要服務存取權時，請在執行階段使用核准的登入方式。
+
+### 在 Dev Container 使用 uv
+
+uv 不是用 Dev Container 的 feature 安裝，而是由 `.devcontainer/Dockerfile` 從固定版本的 uv 映像複製進來。這個映像參照（標籤與摘要）和 `apps/backend/Dockerfile` 逐字相同，`apps/backend/tests/test_build_config_dockerfile.py` 會檢查。升級 uv 時，`required-version`、`apps/backend/Dockerfile` 與 `.devcontainer/Dockerfile` 三處要一起改。
+
+容器內的環境變數 `UV_PROJECT_ENVIRONMENT` 指向 `/home/vscode/.venvs/naver-backend`。在容器內的 `apps/backend` 執行 `uv sync --locked` 時，虛擬環境會建在容器使用者的家目錄，不會用到、也不會覆蓋主機在 `apps/backend/.venv` 建立的虛擬環境（工作區是從主機掛載進來的，兩邊共用同一個資料夾）。
+
+改了 `.devcontainer/` 底下的設定，要重建容器才會生效：VS Code 執行命令面板中的 `Dev Containers: Rebuild Container`，或以 Dev Container CLI 執行 `devcontainer up --workspace-folder . --remove-existing-container`。
 
 ### 安裝 GitHub Packages 的 LeoKit
 

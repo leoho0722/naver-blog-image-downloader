@@ -1,6 +1,6 @@
 [project]
 name = "naver-blog-image-downloader-lambda"
-version = "3.0.2"
+version = "3.0.3"
 requires-python = ">=3.12"
 # 正式環境（Lambda 映像）需要的套件；實際安裝的版本由 uv.lock 鎖定。
 dependencies = [
@@ -23,7 +23,7 @@ dev = [
 
 [tool.uv]
 # uv 本身的版本：CI 的 astral-sh/setup-uv 從這裡讀取，Dockerfile 複製 uv 的映像版本也必須相同（tests/test_build_config_dockerfile.py 會檢查）
-required-version = "==0.13.10"
+required-version = "==0.14.0"
 
 [tool.ruff]
 target-version = "py312"

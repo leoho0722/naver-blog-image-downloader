@@ -563,7 +563,7 @@ Naver Blog 工具 API，部署於 AWS Lambda（容器映像模式）。透過模
 - Python 版本：3.12，寫在 `.python-version`；本機、CI 與 Lambda 映像（基底 `mcr.microsoft.com/playwright/python:v1.65.3-noble`）用同一個次版本。
 - 依賴一律以 uv 管理：宣告在 `pyproject.toml`（正式依賴在 `[project].dependencies`，ruff 在 `dev` 群組），鎖定版本在 `uv.lock`，不要用 pip 或 `requirements.txt`；uv 本身的版本寫在 `[tool.uv] required-version`。
 - 改了依賴就執行 `uv lock` 重新鎖定，並把 `uv.lock` 一起 commit；CI 以 `uv sync --locked` 安裝，`uv.lock` 過期會直接失敗。
-- 升級 Playwright 時，`pyproject.toml` 的 `playwright==X.Y.Z` 與 Dockerfile 基底映像的 `vX.Y.Z-noble` 要一起改；uv 版本（`required-version` 與 Dockerfile 的 uv 映像）、Python 版本（`.python-version`、`requires-python`、ruff 的 `target-version` 與 Dockerfile 的 `UV_PYTHON`）同理，`tests/test_build_config_dockerfile.py` 與 `tests/test_build_config_versions.py` 會檢查這幾處是否一致。Dockerfile 的基底映像與 uv 映像都以 `tag@sha256:<digest>` 固定（tag 可被重新指向，digest 鎖定確切內容，映像才能重現），升級時 digest 要一起改，以 `docker buildx imagetools inspect <映像:tag>` 查多架構 index 的 Digest（不是單一架構的）；`tests/test_build_config_dockerfile.py` 會檢查兩處都帶 digest。
+- 升級 Playwright 時，`pyproject.toml` 的 `playwright==X.Y.Z` 與 Dockerfile 基底映像的 `vX.Y.Z-noble` 要一起改；uv 版本（`required-version`、Dockerfile 的 uv 映像，以及 repo 根目錄 Dev Container 的 `.devcontainer/Dockerfile`，後者的映像參照要和 Dockerfile 逐字相同）、Python 版本（`.python-version`、`requires-python`、ruff 的 `target-version` 與 Dockerfile 的 `UV_PYTHON`）同理，`tests/test_build_config_dockerfile.py` 與 `tests/test_build_config_versions.py` 會檢查這幾處是否一致。Dockerfile 的基底映像與 uv 映像都以 `tag@sha256:<digest>` 固定（tag 可被重新指向，digest 鎖定確切內容，映像才能重現），升級時 digest 要一起改，以 `docker buildx imagetools inspect <映像:tag>` 查多架構 index 的 Digest（不是單一架構的）；`tests/test_build_config_dockerfile.py` 會檢查兩處都帶 digest。
 - 常用指令（在 `apps/backend` 執行）：
 
   ```bash

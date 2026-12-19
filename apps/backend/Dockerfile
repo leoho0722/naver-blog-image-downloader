@@ -12,8 +12,8 @@ FROM mcr.microsoft.com/playwright/python:v1.65.3-noble@sha256:480ed4660a817474a4
 # 和基底映像一樣以「標籤@摘要」固定：標籤可以被重新指向別的內容，摘要鎖定確切內容，映像才能重現；
 # 升級時版號與摘要要一起改，測試也會檢查這裡有帶摘要。
 # 查摘要：執行 docker buildx imagetools inspect ghcr.io/astral-sh/uv:<新版號>，取輸出最上方的 Digest（多架構 index 的摘要，不是 Manifests 清單裡單一架構的）。
-# 目前的摘要是 2026-12-05 以上述指令查到的，內容和 0.13.10 標籤相同。
-COPY --from=ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f /uv /bin/uv
+# 目前的摘要是 2026-12-19 以上述指令查到的，內容和 0.14.0 標籤相同。
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /bin/uv
 
 # 設置環境變數
 ENV PYTHONUNBUFFERED=1

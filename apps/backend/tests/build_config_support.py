@@ -1,11 +1,11 @@
 """看守建置設定一致性的測試共用內容：檔案路徑、讀檔函式，以及多個主題都會用到的解析函式與錯誤訊息原因。
 
-Dockerfile、pyproject.toml、.python-version 與 uv.lock 各自寫了版本，必須互相對得上。
+Dockerfile、pyproject.toml、.python-version 與 uv.lock 各自寫了版本，必須互相對得上；repo 根目錄 Dev Container 的 Dockerfile（.devcontainer/Dockerfile）也寫了 uv 的版本。
 這幾個檔案各自寫著同一件事的版本。只改其中一處、忘了改另一處時，建置出來的映像就會和 CI 的環境不一致，
 而且不會立刻出錯，要等到部署後才發現。
 
 檢查依主題分在三個測試檔，這個模組只放它們共用的部分。檔名不以 test_ 開頭，unittest 不會把它當成測試檔來執行：
-- test_build_config_dockerfile.py：Dockerfile 與映像（基底映像、uv 映像、映像摘要、UV_PYTHON、入口點、預先編譯）。
+- test_build_config_dockerfile.py：Dockerfile 與映像（基底映像、uv 映像、映像摘要、UV_PYTHON、入口點、預先編譯），以及 Dev Container 的 uv 映像。
 - test_build_config_versions.py：Python 與 uv 版本、依賴固定版本、uv.lock 記錄的專案版號。
 - test_build_config_ruff.py：Ruff 設定看守（不安全的修正、extend、另外的設定檔、預設排除清單與 Ruff 版本）。
 
@@ -22,6 +22,10 @@ BACKEND_DIR = pathlib.Path(__file__).resolve().parent.parent
 
 # DOCKERFILE 是 Lambda 映像的建置檔路徑。
 DOCKERFILE = BACKEND_DIR / "Dockerfile"
+
+# DEVCONTAINER_DOCKERFILE 是 Dev Container 映像的建置檔路徑；apps/backend 往上兩層（依序經過 apps、repo 根目錄）就是 repo 根目錄。
+# 開發時在 Dev Container 裡執行 uv，它的 uv 映像必須和 Lambda 映像的相同。
+DEVCONTAINER_DOCKERFILE = BACKEND_DIR.parent.parent / ".devcontainer" / "Dockerfile"
 
 # PYPROJECT 是專案設定檔 pyproject.toml 的路徑。
 PYPROJECT = BACKEND_DIR / "pyproject.toml"
@@ -93,6 +97,11 @@ def _toml_value(data, *path):
 def _read_dockerfile():
     """讀出 Dockerfile 的完整文字。"""
     return DOCKERFILE.read_text(encoding="utf-8")
+
+
+def _read_devcontainer_dockerfile():
+    """讀出 Dev Container 的 Dockerfile（.devcontainer/Dockerfile）的完整文字。"""
+    return DEVCONTAINER_DOCKERFILE.read_text(encoding="utf-8")
 
 
 def _read_pyproject():
