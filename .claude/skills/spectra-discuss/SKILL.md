@@ -2,7 +2,6 @@
 name: spectra-discuss
 description: "Structure an explicitly requested Spectra pre-change decision without implementing it. Use when an explicitly requested Spectra decision has fuzzy requirements or competing approaches to compare before a proposal"
 argument-hint: "[topic]"
-disallowed-tools: [Edit, Write]
 license: MIT
 compatibility: Requires spectra CLI.
 metadata:
@@ -45,6 +44,10 @@ Use the active conversation language for user-visible analysis, questions, label
 - Write headings, table columns, and labels as plain descriptions in the conversation language; section names in this template stay internal.
 - Commands, paths, identifiers, and required handoff lines stay verbatim.
 - Emphasis, grouping, and pointing are carried by the words and the structure alone: a heading, a list, a table cell, bold text, or the sentence itself.
+
+**Map paths**
+
+Resolve map status `path` and `tickets[].path` from Spectra's main project root. In a linked worktree, follow its `.git` file to the worktree's Git directory, then resolve `commondir` relative to that directory. Use `core.worktree` if configured, resolving relative values from the common Git directory. Otherwise use the common Git directory's parent. Read only from that root. If root resolution fails, report the path problem and stop.
 
 ---
 
@@ -92,6 +95,8 @@ Use Grep and Glob to find related source files, not docs/tests. Spend only a few
 - With an unresolved user-owned trade-off, ask one focused question with a recommendation, regardless of source-file count. Investigate missing facts yourself.
 
 Use only evidence-supported assumptions; there is no count quota or mode-announcement gate.
+
+When the topic holds more open decisions than one session can settle, suggest `/spectra-map <topic>` to chart them as a map.
 
 ### Assumptions mode
 
@@ -200,6 +205,13 @@ spectra list --json
 
 Use an explicit change or unique confirmed conversation target first. Otherwise scout normally, using a sole relevant candidate as context. Ask about scope only when identity matters and remains ambiguous.
 
+When the topic is a map ticket, written `<map-id> <n>`, run `spectra map status "<map-id>" --json`.
+
+- For a direct invocation, leave the ticket unclaimed and proceed only if `<n>` is in `ready`. Otherwise report its state, `blockedBy`, and any relevant `problems`, then stop.
+- For a handoff from map, carry this session's successful claim for the same ticket.
+
+For either entry point, read the selected `tickets[].path` from the main project root. The ticket's question is the topic, and the map's resolutions, unknowns and out-of-scope items are context.
+
 ### Capture decisions
 
 In the active conversation language, summarize the settled decision, rationale or key trade-off, and capture destination; choose labels and layout naturally.
@@ -212,15 +224,20 @@ Where to capture:
 | Design decision made | `openspec/changes/<name>/design.md` |
 | Scope changed | `openspec/changes/<name>/proposal.md` |
 | New work identified | `openspec/changes/<name>/tasks.md` |
+| Map ticket settled | `openspec/maps/<map-id>/tickets/<n>.md`, written with `spectra map close "<map-id>" <n> --stdin` |
 | Vocabulary drift | `openspec/LANGUAGE.md` |
 
 **Vocabulary drift** means a recurring concept is missing, ambiguous, or pulling away from Step 0 vocabulary. Name it in the conclusion and direct capture to `openspec/LANGUAGE.md`. The conclusion summary SHALL preserve this contract — do not silently rewrite the term in artifacts without recording the drift.
 
 Offer to capture, name the target file, and write only after the user agrees.
 
+For a map ticket, name its resolved path when offering to capture. When the resolution reverses an entry in force from `spectra decisions` and the user has agreed to reverse it, start the resolution with the line `**Supersedes**: <change or map id> / <heading>`, copied from that entry.
+
+After consent and immediately before running `spectra map close`, rerun `spectra map status "<map-id>" --json`. For a direct invocation, close only if `<n>` is in the fresh `ready` list. For a handoff, use this session's successful claim of the same ticket while it remains `claimed`. If the applicable check fails, report why, including `blockedBy` and any relevant `problems`, and leave the ticket unchanged.
+
 ### Transition to action
 
-When the discussion converges on building something, suggest `/spectra-propose <name>`. For an existing change, list artifact updates for approval and let propose/ingest/apply carry them.
+When the discussion converges on building something, suggest `/spectra-propose <name>`. For an existing change, list artifact updates for approval and let propose/ingest/apply carry them. For a map ticket, report the map's ready tickets from `spectra map status "<map-id>" --json` after closing it.
 
 ---
 

@@ -1,6 +1,7 @@
 ---
 name: spectra-audit
 description: "Perform an explicit security audit of changed code for dangerous defaults, type confusion, unsafe API surfaces, and silent failures. Use when that security audit is requested, not merely because a diff touches paths or config"
+argument-hint: "[change-name]"
 disallowed-tools: [Edit, Write]
 license: MIT
 compatibility: Requires spectra CLI.
@@ -14,8 +15,34 @@ Audit changed code for security sharp edges: APIs, defaults, and boundaries that
 
 This standalone skill is report-only: do not mutate files, reformat, stage or commit. Return one consolidated report; the main thread decides whether to authorize a fix.
 
+**Input**: An optional change name (or `--change <name>`) and optional `--base <revision>`. With neither argument, inspect the current worktree diff.
+
+
+## When To Use Which Check
+
+- `analyze` checks artifact-to-artifact consistency before implementation: proposal, design, tasks, specs, ambiguity, gaps, and locale alignment.
+- `verify` checks finished implementation against artifacts: task completion, requirement implementation, scenario coverage, example traceability, and design adherence.
+- `review` checks code quality in the implementation diff: correctness, efficiency, simplification and reuse, and convention adherence.
+- `audit` checks security sharp edges: dangerous defaults, type confusion, unsafe API surfaces, and silent failures.
+- `drift` checks artifact-to-codebase staleness after time has passed: broken anchors, task collisions, and whether the plan should be refreshed.
 **Prerequisites**: the `spectra` CLI. When `spectra` is not found, check its install location: `%LOCALAPPDATA%\Spectra\spectra.exe` on Windows, `~/.local/bin/spectra` on macOS. When that file runs, use its full path in place of `spectra` for every remaining command, and tell the user once that `spectra` is not on this agent's PATH: fully quitting and reopening the agent (closing its window can leave it running) makes it read the current PATH. When neither runs, report the error and STOP.
 
+## Write for the reader
+
+The reader is using Spectra for the first time: they know their own project and have not learned this workflow's vocabulary. Every user-visible message is written so that reader can act on it.
+
+### Conversation language
+
+Use the active conversation language for user-visible analysis, questions, labels, and conclusion. Resolve it in this order: an explicit language instruction for subsequent user-visible output; the primary natural language of the current user request; the most recently established conversation language when the request is mixed or contains only technical identifiers. Keep established Traditional Chinese or English. User context selects it independently of the internal template and repository artifact locale; artifacts use the locale returned by `spectra instructions`.
+
+### Plain wording
+
+- Lead with what happened and what the reader does next; evidence and detail follow.
+- Keep a term only when the reader can see it on screen, type it in a command, or open it as a file (change, spec, proposal, tasks, archive, CLI output such as Critical). Explain it in one clause the first time it appears.
+- Every other term belongs to this workflow, so say what it means for the reader: "scenario coverage" becomes "which spec scenarios have a test"; RED becomes "the new test failed before the change, as intended".
+- Write headings, table columns, and labels as plain descriptions in the conversation language; section names in this template stay internal.
+- Commands, paths, identifiers, and required handoff lines stay verbatim.
+- Emphasis, grouping, and pointing are carried by the words and the structure alone: a heading, a list, a table cell, bold text, or the sentence itself.
 ## Standalone Audit
 
 ### Phase 1: Capture and classify once
@@ -75,24 +102,8 @@ Merge the lens results, deduplicate overlaps, and discard claims without defensi
 
 Before reporting, run `spectra scope --check-snapshot "<snapshot_id>" --json` with the same optional change/base arguments. On failure, discard the snapshot and findings, refresh and re-check; if scope stays unstable, report the limitation and stop.
 
-Report `scope_source`, `base_revision`, `head_revision`, reviewed paths, limitations and ordinary mode or deep mode. Report no security sharp edges only when scope is sufficient and all selected content was inspected. Otherwise retain unverified content alongside any findings. End findings with a severity summary.
+Report `scope_source`, `base_revision`, `head_revision`, reviewed paths, limitations and ordinary mode or deep mode. Report no security sharp edges only when scope is sufficient and all selected content was inspected. Otherwise retain unverified content alongside any findings. Group findings by severity and end with a severity summary.
 
-## Write for the reader
-
-The reader is using Spectra for the first time: they know their own project and have not learned this workflow's vocabulary. Every user-visible message is written so that reader can act on it.
-
-### Conversation language
-
-Use the active conversation language for user-visible analysis, questions, labels, and conclusion. Resolve it in this order: an explicit language instruction for subsequent user-visible output; the primary natural language of the current user request; the most recently established conversation language when the request is mixed or contains only technical identifiers. Keep established Traditional Chinese or English. User context selects it independently of the internal template and repository artifact locale; artifacts use the locale returned by `spectra instructions`.
-
-### Plain wording
-
-- Lead with what happened and what the reader does next; evidence and detail follow.
-- Keep a term only when the reader can see it on screen, type it in a command, or open it as a file (change, spec, proposal, tasks, archive, CLI output such as Critical). Explain it in one clause the first time it appears.
-- Every other term belongs to this workflow, so say what it means for the reader: "scenario coverage" becomes "which spec scenarios have a test"; RED becomes "the new test failed before the change, as intended".
-- Write headings, table columns, and labels as plain descriptions in the conversation language; section names in this template stay internal.
-- Commands, paths, identifiers, and required handoff lines stay verbatim.
-- Emphasis, grouping, and pointing are carried by the words and the structure alone: a heading, a list, a table cell, bold text, or the sentence itself.
 
 ---
 

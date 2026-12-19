@@ -42,13 +42,16 @@ Use the active conversation language for user-visible analysis, questions, label
 1. **Select the change**
 
    Use an explicit name, else a unique confirmed conversation target. If unresolved, list and auto-select only one candidate, otherwise ask.
-   - Ambiguous: run `spectra list --json` and `spectra list --parked --json`; mark parked entries and ask. Empty: suggest `/spectra-propose` and STOP.
+   When listing candidates, run `spectra list --changes --parked --json`. Use both `changes` and `parked` and label parked entries.
+   - Ambiguous: ask for the target. Empty: suggest `/spectra-propose` and STOP.
 
    Announce "Using change: <name>"; override `/spectra-apply <other>`.
 
 2. **Check status and parking**
 
-   Run `spectra status --change "<name>" --json` and `spectra list --parked --json`; errors stop. If parked, disclose parking; restore when already explicitly requested. A known refusal blocks restore. With missing authorization, ask before:
+   After selection, run `spectra status --change "<name>" --json` and `spectra list --parked --json`. Use Step 1 results only to choose the change. Check the selected name in the fresh `parked` list. Stop on command errors.
+
+   If parked, disclose parking and restore when already explicitly requested. A known refusal blocks restore. With missing authorization, ask before:
 
    `spectra unpark "<name>"`, `spectra in-progress add "<name>"`, then `spectra status --change "<name>" --json`.
 
@@ -56,20 +59,19 @@ Use the active conversation language for user-visible analysis, questions, label
 
 3. **Load compact instructions and preflight**
 
-   **Initial completion check**: `spectra instructions apply --change "<name>" --json --summary`.
-   If `state: "all_done"`: report existing completion and verification evidence (missing execution: not-run), give step 7's handoff, and STOP before implementation preflight/analyze. Otherwise load:
-
-   `spectra instructions apply --change "<name>" --json --compact`
-
-   Read `tasks.md` at `contextFiles.tasks`; follow returned diagnostics/preflight/instruction.
-
-   - `blocked`: report `blockedReason`; missing artifacts -> `/spectra-propose`. STOP.
-   - Compact `all_done`: same exit.
-   - Preflight: continue on clean; summarize warnings; for critical, list missing files/source artifacts and ask to continue.
-
-   Run `spectra analyze <name> --json`; summarize Warning/Suggestion findings. For Critical, give location and recommendation; ask fix, continue, or stop.
-
-   Use CLI `dormancy`: `triggered` runs `spectra drift <name> --json` before tasks; `fresh` skips full drift; `unknown` reports its reason. Surface findings; continue authorized apply unless a new decision is needed. Core owns dates/history.
+   - **Initial completion check**: run `spectra instructions apply --change "<name>" --json --summary`.
+     - If `state: "all_done"`: report existing completion and verification evidence (missing execution: not-run), give step 7's handoff, and STOP before implementation preflight/analyze.
+   - Otherwise run `spectra instructions apply --change "<name>" --json --compact`.
+     - Read `tasks.md` at `contextFiles.tasks` and follow the returned diagnostics, preflight, and instruction.
+     - `blocked`: report `blockedReason`. For missing artifacts, suggest `/spectra-propose`. STOP.
+     - `all_done`: take the same exit as the initial completion check.
+     - **Preflight**: continue on clean. Summarize warnings. For critical findings, list missing files/source artifacts and ask whether to continue.
+   - **Analyze**: run `spectra analyze <name> --json` and summarize Warning/Suggestion findings. For Critical, give the location and recommendation, then ask whether to fix, continue, or stop.
+   - **Dormancy**: use the CLI `dormancy` result. Core owns dates/history.
+     - `triggered`: run `spectra drift <name> --json` before tasks.
+     - `fresh`: skip full drift.
+     - `unknown`: report its reason.
+     - Surface findings and continue authorized apply unless a new decision is needed.
 
    **Context validity**: if full required content remains loaded with matching version/content fingerprints, reuse without another identical file read. On file changes, when compaction removes needed content, or if identity is uncertain, reload affected content before editing or checking. Necessary rereads remain allowed. With matching identities for relevant source/tests/config/environment and recorded command/scope/result source, reuse valid results without rerunning the gate; missing or stale evidence remains unverified and needs affected checks.
 4. **Read context and project preferences**
@@ -108,11 +110,24 @@ Use the active conversation language for user-visible analysis, questions, label
       **Classify by the deliverable**, not the word "owner": an implementation with a note such as "verification performed by owner" can finish before that verification. A task delivering an executed verification result stays pending until that result exists. An explicit condition such as "mark done only after owner acceptance" remains binding until satisfied or explicitly changed by the user. Continue other authorized dependency-ready tasks.
    2. For `## Design Source`, read `.spectra/design-cache/<name>/*.dc.html` under the validity rule. Missing source: pause and ask to re-provide it; never guess visual values.
    3. A path-only/vague task, contract conflict or refuted premise (disproved savings/mechanism) blocks work. Pause, report evidence and propose an artifact update; never edit artifacts silently.
-   4. Check reuse/patterns, scope, efficiency/placeholders; first TDD tests use `##### Example:` GIVEN/WHEN/THEN values. Whether or not tdd is on, above each test you write or change for a delta-spec scenario or example, add one comment line per scenario or example it verifies: a `//`, `#`, `--`, `;`, `/*`, `*` or `<!--` marker, then `spectra-scenario: <capability> / <scenario>`, plus ` / <example>` for an example, with the capability folder and heading names copied from the delta spec.
+   4. Check reuse/patterns, scope, efficiency, and placeholders. For the first TDD tests, use `##### Example:` GIVEN/WHEN/THEN values.
+
+      With any TDD setting, copy the capability folder and heading names from the delta spec for both markers. For an example, append ` / <example>`.
+
+      Before deciding an exclusion, reuse the current test scope criterion if already loaded (including from TDD). Otherwise fetch `spectra instructions --skill test-scope --agent claude`.
+
+      - `spectra-scenario: <capability> / <scenario> [ / <example>]`: above each test you write or change, add one comment line per scenario or example it verifies. Start the line with `//`, `#`, `--`, `;`, `/*`, `*`, or `<!--`.
+      - `spectra-exclude: <capability> / <scenario> [ / <example>] | <ground>`: for a scenario or example the test scope criterion excludes, record this as a bullet with its ground under the task in `tasks.md` so `/spectra-verify` recognizes it. Report required behavior as unverified when the test environment cannot observe it.
+
    5. Capture the baseline as above.
    6. Change only what the task's behavior requires; fix defects you meet under the root-cause fix rule below.
-   7. **Verify before marking done**: review `tasks.md` and Implementation Contract under the validity rule; for implementation, confirm every implementation requirement and required test file, then run authorized relevant checks and require their success. Missing implementation or an unresolved relevant failure keeps the task pending. Passing verification does not settle a refuted premise. With `tdd: true`, a test the task names whose subject the test scope criterion excludes is met by its recorded exclusion ground; report that test with its ground when marking the task done.
-      Checks explicitly reserved for the owner remain not-run: record task number, command/manual action and reason as non-checkbox evidence in `tasks.md`, or reference a separate owner task with that information. Preserve task wording, numbering and dependencies. Once implementation criteria above are met, proceed to task done without waiting for owner results, another permission request, or an ingest rewrite. Owner restrictions defer execution; required test code, authorized checks and known failures retain their obligations. Example: check 1.1 after its implementation checks; leave owner app acceptance 2.1 pending. Verification deliverables and explicit owner completion gates still require their actual results.
+   7. **Verify before marking done**
+      - Review `tasks.md` and the Implementation Contract under the validity rule.
+      - For implementation, confirm every implementation requirement and required test file, then run authorized relevant checks and require their success. Missing implementation or an unresolved relevant failure keeps the task pending. Passing verification does not settle a refuted premise.
+      - With `tdd: true`, a test the task names whose subject the test scope criterion excludes is met by its recorded exclusion ground. Report that test with its ground when marking the task done.
+      - Checks explicitly reserved for the owner remain not-run. Record task number, command/manual action and reason as non-checkbox evidence in `tasks.md`, or reference a separate owner task with that information. Preserve task wording, numbering and dependencies.
+      - Owner restrictions defer execution. Required test code, authorized checks and known failures retain their obligations. Verification deliverables and explicit owner completion gates still require their actual results.
+      - Once the implementation criteria are met, proceed to task done without waiting for owner results, another permission request, or an ingest rewrite. For example, check 1.1 after its implementation checks and leave owner app acceptance 2.1 pending.
    8. A worker's task: `spectra task done --change "<name>" <task-number> --file <path>`; repeat `--file` for every worker-reported touched path. Your own task with a baseline: omit `--file`; without one, repeat `--file <path>` for attributable source/tests. With no baseline or explicit files, update only the checkbox; never attribute the whole dirty tree.
 
    **Classify failures before pausing**:
@@ -127,11 +142,21 @@ Use the active conversation language for user-visible analysis, questions, label
 
 6. **Final check**
 
-   Run `spectra instructions apply --change "<name>" --json --summary`. If state is `all_done`, do not request instructions again. Run `spectra instructions apply --change "<name>" --json --compact` only when state is not `all_done` and authorized dependency-ready work remains. If only owner verification and work waiting on it remain, report their task numbers and pending evidence, then finish this session without repeating compact requests or requiring immediate owner acceptance.
-
-   **Check that every spec scenario has a test** (`tdd: true` only): run `spectra coverage "<name>" --json` and classify each `#### Scenario`/`##### Example` of an ADDED or MODIFIED requirement in the delta specs into exactly one of three results: covered by a test, excluded by the test scope criterion (`spectra instructions --skill tdd --agent claude`), or an uncovered gap. A `missing` entry is an uncovered gap; for an `excluded` entry, report its ground for exclusion and leave it out of the gaps/test recommendations; an `annotated` entry is covered by a test once confirmed under `/spectra-verify` **Scenario Coverage**/**Example Traceability**, otherwise an uncovered gap. Recommend gap fixes or report "every scenario has a test or a recorded exclusion". This check does not block completion. When `tdd` is not `true`, skip this check entirely and proceed to the completion report unchanged.
-   With delta specs, fetch `spectra instructions --skill verify-spec-coverage --agent claude` once and use only its Scenario Coverage and Example Traceability checks, reporting their findings as the three results above.
-   Run this coverage check even when handing off owner work. A present but unexecuted test establishes coverage only, not a passing result.
+   - **Check progress**: run `spectra instructions apply --change "<name>" --json --summary`.
+     - If state is `all_done`, keep the result and do not request instructions again.
+     - Run `spectra instructions apply --change "<name>" --json --compact` only when state is not `all_done` and authorized dependency-ready work remains. Continue that work.
+     - If only owner verification and work waiting on it remain, proceed to the coverage check below. Report their task numbers and pending evidence in the status report, then finish this session without repeating compact requests or requiring immediate owner acceptance.
+   - **Check that every spec scenario has a test**
+     - When `tdd` is not `true` or there are no delta specs, skip this check entirely and proceed to the completion report unchanged.
+     - With `tdd: true` and delta specs, run the audit even when handing off owner work.
+       - Run `spectra coverage "<name>" --json` once.
+       - Fetch `spectra instructions --skill verify-spec-coverage --agent claude` once. Reuse the coverage JSON as input to the helper's Scenario Coverage and Example Traceability checks. Run only those two checks.
+       - Classify each `#### Scenario`/`##### Example` of an ADDED or MODIFIED requirement in the delta specs as covered by a test, excluded by the test scope criterion, or an uncovered gap. Assign exactly one of three results and skip scenarios and examples in REMOVED blocks.
+         - A `missing` entry is an uncovered gap.
+         - For an `excluded` entry, report its ground for exclusion and leave it out of the gaps and test recommendations. Use the test scope criterion from `spectra instructions --skill tdd --agent claude` already loaded in step 4.
+         - An `annotated` entry is covered by a test once confirmed under both checks. Otherwise report it as an uncovered gap.
+       - Report each gap as a warning with a recommendation. This check does not block completion. If every scenario and example is covered by a test or excluded by the test scope criterion, report "every scenario has a test or a recorded exclusion".
+       - A present but unexecuted test establishes coverage only. Report its execution as unverified. Proceed to the status report with the audit findings and point to `/spectra-verify <name>` for full verification.
 
 7. **Report status**
 

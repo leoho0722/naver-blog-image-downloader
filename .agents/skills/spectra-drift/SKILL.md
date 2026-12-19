@@ -2,6 +2,7 @@
 name: spectra-drift
 description: "Detect drift between an identified Spectra change and the current codebase. Use when an identified Spectra change has sat idle or its design references may have moved"
 argument-hint: "[change-name]"
+disallowed-tools: [Edit, Write]
 license: MIT
 compatibility: Requires spectra CLI.
 metadata:
@@ -24,11 +25,28 @@ Detect drift between a Spectra change and the current codebase state. Reports ti
 
 **Prerequisites**: the `spectra` CLI. When `spectra` is not found, check its install location: `%LOCALAPPDATA%\Spectra\spectra.exe` on Windows, `~/.local/bin/spectra` on macOS. When that file runs, use its full path in place of `spectra` for every remaining command, and tell the user once that `spectra` is not on this agent's PATH: fully quitting and reopening the agent (closing its window can leave it running) makes it read the current PATH. When neither runs, report the error and STOP.
 
+## Write for the reader
+
+The reader is using Spectra for the first time: they know their own project and have not learned this workflow's vocabulary. Every user-visible message is written so that reader can act on it.
+
+### Conversation language
+
+Use the active conversation language for user-visible analysis, questions, labels, and conclusion. Resolve it in this order: an explicit language instruction for subsequent user-visible output; the primary natural language of the current user request; the most recently established conversation language when the request is mixed or contains only technical identifiers. Keep established Traditional Chinese or English. User context selects it independently of the internal template and repository artifact locale; artifacts use the locale returned by `spectra instructions`.
+
+### Plain wording
+
+- Lead with what happened and what the reader does next; evidence and detail follow.
+- Keep a term only when the reader can see it on screen, type it in a command, or open it as a file (change, spec, proposal, tasks, archive, CLI output such as Critical). Explain it in one clause the first time it appears.
+- Every other term belongs to this workflow, so say what it means for the reader: "scenario coverage" becomes "which spec scenarios have a test"; RED becomes "the new test failed before the change, as intended".
+- Write headings, table columns, and labels as plain descriptions in the conversation language; section names in this template stay internal.
+- Commands, paths, identifiers, and required handoff lines stay verbatim.
+- Emphasis, grouping, and pointing are carried by the words and the structure alone: a heading, a list, a table cell, bold text, or the sentence itself.
+
 **Steps**
 
 1. **Select the change**
 
-   Use an explicit name first, then a unique confirmed conversation target. Otherwise list candidates and auto-select only one candidate; ask for the missing target when ambiguous. Use `spectra list --json` and `spectra list --parked --json`; label parked candidates.
+   Use an explicit name first, then a unique confirmed conversation target. Otherwise run `spectra list --changes --parked --json`. Use `changes` and `parked` as candidates and label parked entries. Auto-select only one candidate. Ask for the missing target when ambiguous.
 
 2. **Run programmatic drift analysis**
 
@@ -47,22 +65,6 @@ Detect drift between a Spectra change and the current codebase state. Reports ti
    - `recommended_action`: structured `{ action_kind, change_name, flags }` data used to render the next step
    - `primary_recommendation`: legacy field retained for compatibility only; do not parse `primary_recommendation` or use it to drive follow-up behavior
 
-## Write for the reader
-
-The reader is using Spectra for the first time: they know their own project and have not learned this workflow's vocabulary. Every user-visible message is written so that reader can act on it.
-
-### Conversation language
-
-Use the active conversation language for user-visible analysis, questions, labels, and conclusion. Resolve it in this order: an explicit language instruction for subsequent user-visible output; the primary natural language of the current user request; the most recently established conversation language when the request is mixed or contains only technical identifiers. Keep established Traditional Chinese or English. User context selects it independently of the internal template and repository artifact locale; artifacts use the locale returned by `spectra instructions`.
-
-### Plain wording
-
-- Lead with what happened and what the reader does next; evidence and detail follow.
-- Keep a term only when the reader can see it on screen, type it in a command, or open it as a file (change, spec, proposal, tasks, archive, CLI output such as Critical). Explain it in one clause the first time it appears.
-- Every other term belongs to this workflow, so say what it means for the reader: "scenario coverage" becomes "which spec scenarios have a test"; RED becomes "the new test failed before the change, as intended".
-- Write headings, table columns, and labels as plain descriptions in the conversation language; section names in this template stay internal.
-- Commands, paths, identifiers, and required handoff lines stay verbatim.
-- Emphasis, grouping, and pointing are carried by the words and the structure alone: a heading, a list, a table cell, bold text, or the sentence itself.
 
 3. **Present the report**
 

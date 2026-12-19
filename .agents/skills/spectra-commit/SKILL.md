@@ -16,7 +16,7 @@ This is a **utility skill** (not a workflow step). It reads source file tracking
 
 **Input**: Optionally specify a change name after `$spectra-commit` (e.g., `$spectra-commit add-auth`). If omitted, check if it can be inferred from conversation context. If vague or ambiguous you MUST prompt for available changes.
 
-**Prerequisites**: This skill requires `git`. Run `git --version`. If git is not available (command not found or similar error), inform the user to install git and STOP.
+Run `git --version` to check that Git is available. If it fails, inform the user to install Git and STOP.
 
 **Prerequisites**: the `spectra` CLI. When `spectra` is not found, check its install location: `%LOCALAPPDATA%\Spectra\spectra.exe` on Windows, `~/.local/bin/spectra` on macOS. When that file runs, use its full path in place of `spectra` for every remaining command, and tell the user once that `spectra` is not on this agent's PATH: fully quitting and reopening the agent (closing its window can leave it running) makes it read the current PATH. When neither runs, report the error and STOP.
 
@@ -119,53 +119,33 @@ Use the active conversation language for user-visible analysis, questions, label
 
 8. **Prepare the confirmed paths and message**
 
-   The commit includes each candidate's complete current content, including staged and unstaged changes. Use the complete plan approval for that content and message before execution. Use private temporary files outside the worktree: write each exact repository-relative file path followed by NUL to `<paths-file>`, and write the approved message to `<message-file>`. Write data through a file API and pass filenames as separate command arguments.
+   Keep the approved `snapshot_id`, the complete confirmed path list and the approved message. Include deletions and both rename endpoints. A path-limited commit includes each file's complete current content, including staged and unstaged changes.
 
-   Include deleted paths and both rename endpoints. Records contain raw paths: spaces, newlines, leading hyphens, non-ASCII bytes and pathspec magic are literal data. An unrepresentable path blocks planning.
+   Write exact project-relative paths followed by NUL and the approved message to private temporary files outside the worktree. Pass filenames as separate arguments. For a short list of simple names, repeat `--path <path>` instead of `--paths-file`. Use the NUL file for special names or long lists.
 
-   Keep unrelated index entries untouched. A path-limited commit uses worktree content, so the plan must expose partial staging and exclude mixed work unless its complete content was explicitly confirmed.
+9. **Commit the approved plan**
 
-   Before preparation, check `spectra scope --check-snapshot "<snapshot_id>" --json` and compare the approved message and candidate fingerprints. Changed HEAD, content or index invalidates the plan; redisplay it for confirmation.
-
-   Only candidates absent from both HEAD and the index need registration. Journal their absent preimages, write just those paths as NUL records to `<new-paths-file>`, and run this only when that list is nonempty:
+   Run the following once. Changed HEAD, content or index invalidates the plan. The CLI protects the index, runs Git with repository hooks enabled, and verifies the result.
 
    ```bash
-   git --literal-pathspecs add --intent-to-add --pathspec-from-file="<new-paths-file>" --pathspec-file-nul
+   spectra commit --snapshot "<snapshot_id>" --paths-file "<paths-file>" --message-file "<message-file>" --json
    ```
 
-   Record the entries this operation actually created, including flags, even after an error. Preserve existing entries and pre-existing intent-to-add state. Compare all other index entries with the plan and candidate content again; only the journaled registration is an expected change. Any unexpected change stops execution and requires a fresh plan.
+10. **Report the returned status**
 
-   **Cancellation or preparation failure:** With no registration, leave staging untouched. Otherwise acquire the actual Git index's `index.lock` exclusively. While holding it, compare each journaled entry with its written value; a mismatch leaves cleanup pending. Copy the *current* index to an owned temporary index, and run the following with `GIT_INDEX_FILE` pointing only to that copy and journaled paths supplied on stdin as NUL records:
+   - `committed`: Show `commit_hash` and the actual `message`.
+   - `committed_with_pending_issues`: Show the created hash and message with `observed_differences` and `pending_issues`. Never retry, amend, reset or roll back that commit.
+   - `invalidated`: Show the reason and any `pending_cleanup`. Refresh the scope, rebuild the plan and reconfirm before executing it.
+   - `hook_rejected`: Report Git and hook output, `hook_modified_paths` and `pending_cleanup`. Ask for a fresh confirmation if the user proceeds after content changes.
+   - `git_failed`: Report Git output, exit code, any `hook_modified_paths`, and cleanup issues. Wait for the user before trying again.
+   - `unsupported_git`: Show the Git capability failure and stop.
+   - `outcome_unknown`: Show `head_before`, `head_after`, Git output and exit code, and any pending issues or cleanup. Resolve what happened before another attempt.
 
-   ```bash
-   git --literal-pathspecs update-index --force-remove -z --stdin
-   ```
-
-   Publish that copy through the owned lock only after successful validation, preserving index permissions. This removes only registrations that were originally absent. Preserve concurrent entries; a busy lock or failed comparison leaves cleanup pending. Remove only locks and temporary files this workflow owns. Cancellation ends without committing.
-
-9. **Commit**
-
-   Immediately before commit, recheck HEAD, approved message, candidate bytes/type/mode and index entries against the plan plus journaled registrations. Any unexpected change invalidates confirmation: conditionally clean up owned registrations, display the new plan and wait. A busy index lock stops execution and stays owned by its writer.
-
-   ```bash
-   git --literal-pathspecs commit --only --pathspec-from-file="<paths-file>" --pathspec-file-nul -F "<message-file>"
-   ```
-
-   This native command limits the commit even when other paths are already staged. If Git lacks these options, report the unsupported version and stop. Keep repository hooks enabled.
-
-10. **Verify and report the actual outcome**
-
-    Retain Git exit status, stdout and stderr. Read and retain the resulting HEAD hash immediately, then verify its parent, tree diff, candidate blob identities/modes, message, worktree and unrelated index entries against the confirmed plan. Compare tree paths without rename detection so both rename endpoints are checked. Account for Git clean filters and message cleanup when comparing expected blobs/message; if their effects cannot be established before confirmation, stop planning. A path list or `git status` alone does not prove the content matches.
-
-    - No new commit and Git failed: report the hook/error output and apply only the conditional registration cleanup above. If a hook changed candidate content, disclose its diff and invalidate confirmation. Preserve hook edits and unrelated staging; arbitrary hook side effects require separate owner handling.
-    - A commit exists: show its actual hash and message. If its parent/tree/content differs, unrelated entries changed, or a later check/cleanup fails, report the commit hash and pending issue, including observed differences. Never retry commit, amend, reset or roll back that history automatically. A successful Git exit alone does not mean verification passed.
-    - HEAD cannot be read, or a moved HEAD cannot be identified as this attempt's commit: report retained output/hash evidence and outcome unknown/pending. Resolve that uncertainty before any further commit attempt.
-
-    Remove only owned temporary files. Report cleanup failures as pending alongside the actual commit outcome.
+   Clean up the temporary inputs you created and report any cleanup error with the result.
 
 **Guardrails**
 
-- Use the native path-limited command above; unrestricted commit, `git add .`, `git add -A`, reset, stash and `--no-verify` are forbidden shortcuts.
+- Execute the approved plan through the scoped CLI. Unrestricted `git commit`, `git add .`, `git add -A`, `git reset`, `git stash` and `--no-verify` are forbidden shortcuts.
 - **NEVER commit files the user hasn't confirmed** — always show the file list and get explicit confirmation first
 - **Always show the full file list before committing** — no silent staging
 - If the tracking file is missing, warn but don't block — artifact-only commits are valid

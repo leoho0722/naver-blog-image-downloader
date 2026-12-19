@@ -16,12 +16,6 @@ This tool can discover bare plan names under `~/.claude/plans/` and also accepts
 
 **Prerequisites**: the `spectra` CLI. When `spectra` is not found, check its install location: `%LOCALAPPDATA%\Spectra\spectra.exe` on Windows, `~/.local/bin/spectra` on macOS. When that file runs, use its full path in place of `spectra` for every remaining command, and tell the user once that `spectra` is not on this agent's PATH: fully quitting and reopening the agent (closing its window can leave it running) makes it read the current PATH. When neither runs, report the error and STOP.
 
-**Input**: Optional existing change name or plan file:
-
-- `/spectra-ingest add-auth`
-- `/spectra-ingest ./plans/add-auth.md`
-- `/spectra-ingest`
-
 ## Write for the reader
 
 The reader is using Spectra for the first time: they know their own project and have not learned this workflow's vocabulary. Every user-visible message is written so that reader can act on it.
@@ -39,16 +33,18 @@ Use the active conversation language for user-visible analysis, questions, label
 - Commands, paths, identifiers, and required handoff lines stay verbatim.
 - Emphasis, grouping, and pointing are carried by the words and the structure alone: a heading, a list, a table cell, bold text, or the sentence itself.
 
+**Input**: Optional existing change name or plan file:
+
+- `/spectra-ingest add-auth`
+- `/spectra-ingest ./plans/add-auth.md`
+- `/spectra-ingest`
+
+
 **Steps**
 
 1. **Resolve the requirement source and target hint**
 
-   Reuse an explicit or uniquely confirmed source and target before enumerating candidates. Validate an identified target with `spectra status --change "<name>" --json`. For unresolved identity or a bare change/plan collision, list exact active/parked IDs:
-
-   ```bash
-   spectra list --json
-   spectra list --parked --json
-   ```
+   Reuse an explicit or uniquely confirmed source and target before enumerating candidates. Validate an identified target with `spectra status --change "<name>" --json`. For unresolved identity or a bare change/plan collision, run `spectra list --changes --parked --json` once and read exact IDs from `changes` and `parked`.
 
    Keep `requirement_source` and `target_change` as independent values. Apply these rules in order:
 
@@ -76,15 +72,39 @@ Use the active conversation language for user-visible analysis, questions, label
 
    Then read existing artifacts for context. The selected change is `target_change`; it does not replace `requirement_source`.
 
+   Use the incoming requirement or plan for the prior-decision search terms.
+
+
+   In a linked worktree, resolve the main project root from the Git common directory. Use `core.worktree` when configured (relative to the common directory for relative values), otherwise use the common directory's parent. Resolve the spec directory using the main project's `.spectra.yaml` (`spec_dir` or legacy `dir`, defaulting to `openspec`).
+
+   Read `LANGUAGE.md` in that spec directory before writing artifacts and reuse its canonical terms. If absent, continue silently.
+
+   **Prior decisions**: run `spectra decisions "<term>" --json` once for each of the 2-5 search terms from the topic or requirement, in parallel.
+
+   **Entry state**: an entry with `superseded` true is no longer in force, and so is an entry named in another returned entry's `unresolvableSupersession` text; say that this reversal's reference failed to resolve. Judge a Non-Goals item (`kind` `nonGoal`) from its own text: a scope limit of its own change leaves later work open, and a reasoned rejection stays in force.
+
+   **Citing and reversing**: cite each relevant entry in force by its `change` and `heading`, with its recorded reason, as evidence in your recommendation or in the proposal or design you write. When the topic, the requirement, or your recommendation would reverse such an entry, name it and its reason and leave reopening to the user; recommend reopening only when its friction justifies that, and build on the reversal, including creating a change for it, only after the user agrees.
+
+   **Query failure**: when the command exits with an error or is unavailable, tell the user that prior decisions were not checked and continue with the remaining steps.
+
 4. **Update artifacts**
 
-   For the first artifact, fetch full instructions without `--omit-context`:
+   When updating `proposal.md`, infer a candidate type from its existing section headings.
+
+   - `## Problem` / `## Root Cause` → `--type bug-fix`
+   - `## Summary` / `## Motivation` → `--type refactor`
+
+   For a candidate type, use the selected change's `schemaName` from `spectra status --change "<name>" --json`. Run `spectra templates --schema "<schemaName>" --json` and use the flag only if the proposal entry's `variants` lists that type. Otherwise use the schema's base template without `--type`.
+
+   Pass the chosen flag only to `spectra instructions proposal` requests, including full retries after `contextRef` changes. If the CLI reports a missing variant, retry with the base template.
+
+   For the first artifact, fetch full instructions without `--omit-context`.
 
    ```bash
    spectra instructions <artifact-id> --change "<name>" --json
    ```
 
-   **Artifact context cache**: request the first artifact without `--omit-context`. In that first full response, cache its `context` and `contextRef`; both fields absent is the empty-context state, and only one is inconsistent and must not be cached. For each later artifact add `--omit-context` and compare the returned `contextRef` against the cache — equal, including absent on both sides, means reuse the cached context. When `contextRef` changes, discard the cache and request the current artifact instructions again without `--omit-context`, then replace the cache from that response.
+   For later artifacts, add `--omit-context`.
 
    ```bash
    spectra instructions <artifact-id> --change "<name>" --json --omit-context
@@ -94,32 +114,35 @@ Use the active conversation language for user-visible analysis, questions, label
 
    Apply the matching `requirement_source` mapping below; keep the selected change-id.
 
-For a plan-file source, map the parsed plan while preserving the selected change-id.
+   **Artifact context cache**: request the first artifact without `--omit-context`. In that first full response, cache its `context` and `contextRef`; both fields absent is the empty-context state, and only one is inconsistent and must not be cached. For each later artifact add `--omit-context` and compare the returned `contextRef` against the cache — equal, including absent on both sides, means reuse the cached context. When `contextRef` changes, discard the cache and request the current artifact instructions again without `--omit-context`, then replace the cache from that response.
+
+For a plan-file source, map proposal content into the sections in the returned `template`. Preserve the selected change-id.
 
 **Plan-to-Artifact Mapping**:
 
 | Plan Section | Artifact | How to Map |
 | --- | --- | --- |
 | Title | Artifact title / summary | Preserve the selected change-id |
-| Context | proposal: Why | Direct content transfer |
-| Stages overview | proposal: What | Summarize all stages |
+| Context | proposal | Carry over the motivation |
+| Stages overview | proposal | Summarize the approach across stages |
 | Individual stages | tasks.md groups | One stage = one `##` heading, sub-items = `- [ ]` |
-| File paths | proposal: Impact | Affected code list |
+| File paths | proposal | List affected code |
 | Verification steps | tasks.md | Final verification task group |
 
-For a conversation source, map the resolved context while updating artifacts.
+For a conversation source, map proposal content into the sections in the returned `template`.
 
 **Context-to-Artifact Mapping**:
 
 | Conversation Element | Artifact | How to Map |
 | --- | --- | --- |
-| Goal / requirement | proposal: Why | Extract motivation from discussion |
-| Discussed approach | proposal: What | Summarize agreed approach |
-| Mentioned files | proposal: Impact | Affected code list |
+| Goal / requirement | proposal | Extract motivation from discussion |
+| Discussed approach | proposal | Summarize the agreed approach |
+| Mentioned files | proposal | List affected code |
 | Discussion phases | tasks.md groups | One topic = one `##` heading |
 
    **When updating an existing change:**
-   - When the user explicitly cancels or supersedes a requirement, remove or replace it in current proposal/design/specs; preserve unaffected content. Record a `Supersedes` decision pointing to the old decision and its replacement.
+   - When the user explicitly agrees to reverse an entry from `spectra decisions`, add a new decision in `design.md`, creating it when the change would otherwise skip it. Directly under that decision's heading, write `**Supersedes**: <change> / <heading>`, copying both values verbatim from the entry's JSON `change` and `heading`. If the cited entry belongs to this change, keep its original heading and text in the indexed section as history.
+   - When the user explicitly cancels or supersedes a requirement, remove or replace it in current proposal/design/specs outside retained decision history. Preserve unaffected content and record the cancellation or replacement, following the `Supersedes` rule above for indexed decisions.
    - Remove cancelled pending tasks from the executable checklist; map each to the decision or replacement in a non-checkbox change note: cancelled pending work is not completed work.
    - Preserve completed `[x]` descriptions and touched provenance unchanged. Superseded completed behavior needs a new pending compensation or migration task linked to that history. Trace historical records by original task_desc and provenance: CLI checkbox indices differ from document task numbers; new indices cannot reinterpret old records.
    - In the same update, repair all affected `[after: ...]` references and check for missing prerequisites and cycles with analyze. Preserve existing `[P]` markers on retained tasks unchanged.
@@ -134,7 +157,7 @@ For a conversation source, map the resolved context while updating artifacts.
 
    Specs use `spectra new artifact spec <capability-name> --change "<name>" --stdin --force`.
 
-   On validation failure, follow Analyze-Fix Loop item 4 below. Re-check `spectra status --change "<name>" --json` after each artifact.
+   On validation failure, follow the Analyze-Fix Loop **Validation retry cap** rule. Re-check `spectra status --change "<name>" --json` after each artifact.
 
    Express ordering on new tasks with `[after: <task-number>]`. Leave existing `[P]` markers exactly as they are.
 
@@ -171,7 +194,7 @@ For a conversation source, map the resolved context while updating artifacts.
       - Critical remains: report **not ready** with locations, reasons and next actions; continue only artifact handling and validation.
       - Warnings only: list remaining warnings without claiming resolution; continue to validation.
       - No Critical/Warning: report consistency and continue to validation.
-   4. Every validation retry (including artifact creation) requires a concrete correction; at most 2 corrections per failing gate. Stop on repeated diagnostics without progress. A failed validation remains **not ready** until corrected artifacts pass.
+   4. **Validation retry cap**. Every validation retry, including artifact creation, requires a concrete correction. Allow at most 2 corrections per failing gate. Stop on repeated diagnostics without progress. A failed validation remains **not ready** until corrected artifacts pass.
    5. Saving or parking preserves this not-ready result. Only offer apply when Critical is zero and validation passed; otherwise end with blockers and next actions.
 7. **Validation**
 
@@ -179,11 +202,17 @@ For a conversation source, map the resolved context while updating artifacts.
    spectra validate "<name>"
    ```
 
-   On failure, follow Analyze-Fix Loop item 4 above and report the actual result.
+   On failure, follow the Analyze-Fix Loop **Validation retry cap** rule and report the actual result.
+
+   **Refresh review translations**
+
+   When the artifact `locale` is non-English and this update created or modified delta specs, fetch `spectra instructions --skill review-translation --agent claude` and follow it for those delta specs only. Proceed to the summary with readiness determined by analysis and validation.
 
 8. **Summary and next steps**
 
    Show source used, change name/location, artifacts updated, and validation result.
+
+   Include any untranslated capabilities reported by the translation helper.
 
    With unresolved Critical or failed validation, end with blockers and next actions. Only the ready branch below offers apply.
 

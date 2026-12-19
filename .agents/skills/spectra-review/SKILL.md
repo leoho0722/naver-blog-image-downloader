@@ -2,6 +2,7 @@
 name: spectra-review
 description: "Review code changed for an identified Spectra change for correctness, efficiency, reuse, and conventions. Use when an identified Spectra change has implementation ready for code-quality review; for spec conformance use verify"
 argument-hint: "[change-name]"
+disallowed-tools: [Edit, Write]
 license: MIT
 compatibility: Requires spectra CLI.
 metadata:
@@ -28,13 +29,30 @@ This skill is report-only. It SHALL NOT create, modify, delete, overwrite, refor
 
 **Prerequisites**: the `spectra` CLI. When `spectra` is not found, check its install location: `%LOCALAPPDATA%\Spectra\spectra.exe` on Windows, `~/.local/bin/spectra` on macOS. When that file runs, use its full path in place of `spectra` for every remaining command, and tell the user once that `spectra` is not on this agent's PATH: fully quitting and reopening the agent (closing its window can leave it running) makes it read the current PATH. When neither runs, report the error and STOP.
 
+## Write for the reader
+
+The reader is using Spectra for the first time: they know their own project and have not learned this workflow's vocabulary. Every user-visible message is written so that reader can act on it.
+
+### Conversation language
+
+Use the active conversation language for user-visible analysis, questions, labels, and conclusion. Resolve it in this order: an explicit language instruction for subsequent user-visible output; the primary natural language of the current user request; the most recently established conversation language when the request is mixed or contains only technical identifiers. Keep established Traditional Chinese or English. User context selects it independently of the internal template and repository artifact locale; artifacts use the locale returned by `spectra instructions`.
+
+### Plain wording
+
+- Lead with what happened and what the reader does next; evidence and detail follow.
+- Keep a term only when the reader can see it on screen, type it in a command, or open it as a file (change, spec, proposal, tasks, archive, CLI output such as Critical). Explain it in one clause the first time it appears.
+- Every other term belongs to this workflow, so say what it means for the reader: "scenario coverage" becomes "which spec scenarios have a test"; RED becomes "the new test failed before the change, as intended".
+- Write headings, table columns, and labels as plain descriptions in the conversation language; section names in this template stay internal.
+- Commands, paths, identifiers, and required handoff lines stay verbatim.
+- Emphasis, grouping, and pointing are carried by the words and the structure alone: a heading, a list, a table cell, bold text, or the sentence itself.
+
 **Steps**
 
 1. **Determine change name**
    - An explicit change-name argument wins.
-   - Otherwise use a unique confirmed context target. If none is established, run `spectra list --json`.
-   - Auto-select only when there is exactly one single active change.
-   - For zero or multiple active changes, return the candidate list or empty-state message and ask the user to rerun `$spectra-review <change-name>`.
+   - Otherwise use a unique confirmed context target. If none is established, run `spectra list --changes --parked --read-only --json`.
+   - Auto-select a single active change only when `changes` contains exactly one entry.
+   - For zero or multiple active changes, list candidates and label entries in `parked` as parked. Use an empty-state message when both lists are empty. Ask the user to rerun `$spectra-review <change-name>` after restoring a parked choice if needed.
 
 2. **Load intent context**
 
@@ -111,20 +129,3 @@ This skill is report-only. It SHALL NOT create, modify, delete, overwrite, refor
 
 - Report-only: do not edit, run rewriting formatters, stage or commit.
 - Findings must identify actionable defects in the changed implementation scope.
-
-## Write for the reader
-
-The reader is using Spectra for the first time: they know their own project and have not learned this workflow's vocabulary. Every user-visible message is written so that reader can act on it.
-
-### Conversation language
-
-Use the active conversation language for user-visible analysis, questions, labels, and conclusion. Resolve it in this order: an explicit language instruction for subsequent user-visible output; the primary natural language of the current user request; the most recently established conversation language when the request is mixed or contains only technical identifiers. Keep established Traditional Chinese or English. User context selects it independently of the internal template and repository artifact locale; artifacts use the locale returned by `spectra instructions`.
-
-### Plain wording
-
-- Lead with what happened and what the reader does next; evidence and detail follow.
-- Keep a term only when the reader can see it on screen, type it in a command, or open it as a file (change, spec, proposal, tasks, archive, CLI output such as Critical). Explain it in one clause the first time it appears.
-- Every other term belongs to this workflow, so say what it means for the reader: "scenario coverage" becomes "which spec scenarios have a test"; RED becomes "the new test failed before the change, as intended".
-- Write headings, table columns, and labels as plain descriptions in the conversation language; section names in this template stay internal.
-- Commands, paths, identifiers, and required handoff lines stay verbatim.
-- Emphasis, grouping, and pointing are carried by the words and the structure alone: a heading, a list, a table cell, bold text, or the sentence itself.

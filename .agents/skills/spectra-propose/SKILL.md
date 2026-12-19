@@ -33,11 +33,17 @@ Use the active conversation language for user-visible analysis, questions, label
 - Commands, paths, identifiers, and required handoff lines stay verbatim.
 - Emphasis, grouping, and pointing are carried by the words and the structure alone: a heading, a list, a table cell, bold text, or the sentence itself.
 
+**Map paths**
+
+Resolve map status `path` and `tickets[].path` from Spectra's main project root. In a linked worktree, follow its `.git` file to the worktree's Git directory, then resolve `commondir` relative to that directory. Use `core.worktree` if configured, resolving relative values from the common Git directory. Otherwise use the common Git directory's parent. Read only from that root. If root resolution fails, report the path problem and stop.
+
 **Steps**
 
 1. **Determine the requirement source**
 
    a. **Argument provided** → use it as the requirement description, then derive a kebab-case change name.
+
+   When the argument is a map id listed by `spectra map status --json`, the map is the source. Run `spectra map status "<map-id>" --json` and read its `tickets[].path` files from the main project root. With `complete` false, list the open and claimed tickets, the unknowns, and each `problems` entry with its file and message. Continue only after the user confirms. The destination is the requirement. The proposal's Why names the map directory from the status `path` with a trailing slash. The design cites each resolution it relies on by map id and ticket title in Context so each decision keeps one `spectra decisions` entry. Keep `## Decisions` for decisions made in propose.
 
    b. **Plan file available**:
    - If conversation context names an explicit path to an existing plan file, ask whether to use the plan file or conversation context.
@@ -66,7 +72,11 @@ Use the active conversation language for user-visible analysis, questions, label
 
 3. **Scan existing specs and prior decisions**
 
-   For `no-spec`, skip the spec scan. Otherwise list `openspec/specs/*/spec.md`, compare spec IDs to the requirement, read short Purpose snippets for up to 3 candidates, and show related specs only as info.
+   In a linked worktree, resolve the main project root from the Git common directory. Use `core.worktree` when configured (relative to the common directory for relative values), otherwise use the common directory's parent. Resolve the spec directory using the main project's `.spectra.yaml` (`spec_dir` or legacy `dir`, defaulting to `openspec`).
+
+   Read `LANGUAGE.md` in that spec directory before writing artifacts and reuse its canonical terms. If absent, continue silently.
+
+   For `no-spec`, skip the spec scan. Otherwise list `specs/*/spec.md` under that spec directory, compare spec IDs to the requirement, read short Purpose snippets for up to 3 candidates, and show related specs only as info.
 
    **Prior decisions**: run `spectra decisions "<term>" --json` once for each of the 2-5 search terms from the topic or requirement, in parallel.
 
@@ -111,7 +121,7 @@ Use the active conversation language for user-visible analysis, questions, label
 
    **Artifact context cache**: request the first artifact without `--omit-context`. In that first full response, cache its `context` and `contextRef`; both fields absent is the empty-context state, and only one is inconsistent and must not be cached. For each later artifact add `--omit-context` and compare the returned `contextRef` against the cache — equal, including absent on both sides, means reuse the cached context. When `contextRef` changes, discard the cache and request the current artifact instructions again without `--omit-context`, then replace the cache from that response.
 
-   On validation failure, follow Analyze-Fix Loop item 4 below.
+   On validation failure, follow the Analyze-Fix Loop **Validation retry cap** rule.
 
 6. **Get artifact build order**
 
@@ -177,7 +187,7 @@ Use the active conversation language for user-visible analysis, questions, label
       - Critical remains: report **not ready** with locations, reasons and next actions; continue only artifact handling and validation.
       - Warnings only: list remaining warnings without claiming resolution; continue to validation.
       - No Critical/Warning: report consistency and continue to validation.
-   4. Every validation retry (including artifact creation) requires a concrete correction; at most 2 corrections per failing gate. Stop on repeated diagnostics without progress. A failed validation remains **not ready** until corrected artifacts pass.
+   4. **Validation retry cap**. Every validation retry, including artifact creation, requires a concrete correction. Allow at most 2 corrections per failing gate. Stop on repeated diagnostics without progress. A failed validation remains **not ready** until corrected artifacts pass.
    5. Saving or parking preserves this not-ready result. Only offer apply when Critical is zero and validation passed; otherwise end with blockers and next actions.
 10. **Validation**
 
@@ -185,7 +195,7 @@ Use the active conversation language for user-visible analysis, questions, label
     spectra validate "<name>"
     ```
 
-    On failure, follow Analyze-Fix Loop item 4 above and report the actual result.
+    On failure, follow the Analyze-Fix Loop **Validation retry cap** rule and report the actual result.
 
 11. **Write review translations**
 
