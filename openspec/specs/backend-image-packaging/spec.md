@@ -327,7 +327,11 @@ tests:
 ---
 ### Requirement: Package worker downloads images and creates ZIP
 
-The package worker SHALL use `httpx.AsyncClient` to concurrently download images from Naver CDN to Lambda `/tmp`. The worker SHALL package all downloaded images into a ZIP file using Python `zipfile` module, upload the ZIP to S3 at `packages/{package_id}/images.zip`, and update the package status to "completed" with a pre-signed S3 download URL valid for 1 hour.
+The package worker SHALL use `httpx.AsyncClient` to download images from Naver CDN concurrently, at most 8 images at a time. The worker SHALL keep each downloaded image in memory and SHALL NOT write it to a file of its own. When every download of a batch has finished, the worker SHALL write each image of that batch that downloaded successfully into one ZIP file named `images.zip` in a temporary directory under Lambda `/tmp`, using the Python `zipfile` module with the `ZIP_STORED` method, SHALL do so before it starts the next batch, and SHALL NOT keep the content of a batch once that batch has been written. The entries of the ZIP SHALL follow the order of the selected images in the job's published `image_urls`. From the first download until the upload, the worker's temporary directory SHALL hold no file other than `images.zip`. The packaging service function SHALL have 2048 MB of ephemeral storage. The worker SHALL upload the ZIP to S3 at `packages/{package_id}/images.zip` and update the package status to "completed" with a pre-signed S3 download URL valid for 1 hour.
+
+An image whose download fails SHALL be left out of the ZIP, and the other images SHALL still be packaged. When no image downloads successfully, the worker SHALL mark the package `failed` with `{"error": "所有圖片下載失敗"}`. A failed write to the ZIP SHALL NOT be counted as a failed download of an image.
+
+When the worker raises an error that no other requirement of this capability assigns a message to, such as a failed write to the ZIP, a full `/tmp`, a failed upload, or an `IMAGE_HOSTS` value that cannot be used, the worker SHALL pick a packaging error code for it: `1001` when the error is an `OSError` whose `errno` is `ENOSPC`, `1002` when it is an `S3UploadFailedError`, which the backend's ZIP upload SHALL raise for every upload failure that S3 or botocore reports, including a lost connection or a timeout that boto3 itself does not wrap, `1003` when the approved image hosts cannot be read from `IMAGE_HOSTS`, and `1000` for any other error. The worker SHALL mark the package `failed` with `{"error": "打包時發生錯誤，請稍後再試。（錯誤代碼：<code>）"}`, where `<code>` is the decimal value of the picked code, and SHALL NOT put the error's own message in the stored `error`. The worker SHALL also print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as a JSON object with `event` `package_failed`, `package_id`, `job_id`, `error_type` holding the class name of the error, `error_code` holding the code as an integer, and `error_meaning` holding the meaning of the code; the line SHALL NOT contain the error's own message. The backend SHALL keep one table that maps the value of each packaging error code to its meaning, and SHALL take `error_meaning` from that table by the code's value.
 
 #### Scenario: Successful packaging of all images
 
@@ -341,38 +345,91 @@ The package worker SHALL use `httpx.AsyncClient` to concurrently download images
 
 #### Scenario: Complete failure during packaging
 
-- **WHEN** the worker fails to download any images or encounters a critical error
-- **THEN** the worker updates the package status to "failed" with an error message
+- **WHEN** the worker fails to download any image
+- **THEN** the worker updates the package status to "failed" with `{"error": "所有圖片下載失敗"}` and stores no ZIP
+
+#### Scenario: Store images without compression in album order
+
+- **GIVEN** a stored completed job whose `image_urls` are three approved image URLs whose file names are `a.jpg`, `b.jpg`, and `c.jpg`, in that order
+- **WHEN** the package worker packages the job without `indices`
+- **THEN** the stored ZIP has the entries `a.jpg`, `b.jpg`, and `c.jpg` in that order, every entry uses the `ZIP_STORED` method, and every entry holds the bytes that its URL returned
+
+#### Scenario: Keep only the ZIP in the temporary directory
+
+- **GIVEN** a stored completed job with 10 approved image URLs
+- **WHEN** the package worker writes each downloaded image into the ZIP
+- **THEN** after every write, the worker's temporary directory holds exactly one file, `images.zip`
+
+#### Scenario: Hide the error of an unexpected packaging failure
+
+- **GIVEN** a stored `processing` package for a completed job with 3 approved image URLs
+- **WHEN** the package worker runs and the listed failure happens
+- **THEN** the package becomes `failed` with the listed `error`, and the stored `error` contains neither `Errno` nor the error's own message
+- **AND** standard output holds exactly one `package_failed` line with the package's `package_id` and `job_id`, the listed `error_type` and `error_code`, and the `error_meaning` of that code, and the line contains neither `Errno` nor the error's own message
+
+##### Example: unexpected failures
+
+| Failure | Stored `error` | `error_type` | `error_code` |
+| --- | --- | --- | --- |
+| writing the second image into the ZIP raises `OSError(28, "No space left on device")` | `打包時發生錯誤，請稍後再試。（錯誤代碼：1001）` | `OSError` | `1001` |
+| uploading the ZIP to S3 fails with `AccessDenied`, which boto3 raises as `S3UploadFailedError` | `打包時發生錯誤，請稍後再試。（錯誤代碼：1002）` | `S3UploadFailedError` | `1002` |
+| uploading the ZIP to S3 cannot connect to S3 (`EndpointConnectionError`), which the backend's upload wraps as `S3UploadFailedError` | `打包時發生錯誤，請稍後再試。（錯誤代碼：1002）` | `S3UploadFailedError` | `1002` |
+| `IMAGE_HOSTS` is missing | `打包時發生錯誤，請稍後再試。（錯誤代碼：1003）` | `ImageHostsConfigurationError` | `1003` |
+| writing the second image into the ZIP raises `PermissionError(13, "Permission denied")` | `打包時發生錯誤，請稍後再試。（錯誤代碼：1000）` | `PermissionError` | `1000` |
+
+#### Scenario: Look up the meaning of every packaging error code
+
+- **WHEN** the backend looks up the listed code value in its table of packaging error codes
+- **THEN** it gets the listed meaning
+
+##### Example: packaging error codes
+
+| Code value | Meaning |
+| --- | --- |
+| `1000` | `其他非預期的錯誤` |
+| `1001` | `打包服務的暫存空間不足` |
+| `1002` | `ZIP 上傳到 S3 失敗` |
+| `1003` | `圖片主機設定（IMAGE_HOSTS）無法使用` |
+| `9999` | `未知的錯誤代碼` |
+
+#### Scenario: Give the packaging service room for a large ZIP
+
+- **WHEN** the shared templates are evaluated with the production or the test parameter files
+- **THEN** the packaging service function has `EphemeralStorage.Size` 2048
 
 
 <!-- @trace
-source: web-app-with-backend-packaging
-updated: 2026-04-12
+source: stream-package-zip-and-ci-followups
+updated: 2026-12-20
 code:
+  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-component.yml
+  - .github/workflows/deploy-test.yml
   - .github/workflows/web-ci.yml
   - CLAUDE.md
   - README.md
   - apps/backend/.env.example
-  - apps/backend/.envExample
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/pyproject.toml
-  - apps/backend/requirements.txt
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
-  - apps/backend/src/job_store/__init__.py
-  - apps/backend/src/job_store/package.py
+  - apps/backend/src/packager/archive.py
+  - apps/backend/src/packager/error_codes.py
+  - apps/backend/src/packager/fetcher.py
+  - apps/backend/src/packager/repository.py
+  - apps/backend/src/packager/worker.py
   - apps/backend/src/response_builder.py
-  - apps/backend/src/routes/photos.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/storage/s3.py
+  - apps/backend/uv.lock
   - apps/web/.env.example
-  - apps/web/.gitkeep
   - apps/web/CLAUDE.md
   - apps/web/index.html
   - apps/web/package.json
   - apps/web/public/favicon.svg
   - apps/web/public/icons.svg
-  - apps/web/public/icons/icon_default.png
-  - apps/web/public/icons/icon_new.png
   - apps/web/src/App.tsx
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/components/blog-input/FetchProgress.tsx
@@ -381,7 +438,6 @@ code:
   - apps/web/src/components/gallery/PhotoCard.tsx
   - apps/web/src/components/gallery/PhotoGrid.tsx
   - apps/web/src/components/gallery/SelectionToolbar.tsx
-  - apps/web/src/components/layout/RootLayout.tsx
   - apps/web/src/components/settings/LanguageSwitcher.tsx
   - apps/web/src/components/settings/SettingsDrawer.tsx
   - apps/web/src/components/settings/ThemeSwitcher.tsx
@@ -411,8 +467,19 @@ code:
   - apps/web/tsconfig.json
   - apps/web/tsconfig.tsbuildinfo
   - apps/web/vite.config.ts
+  - infra/README.md
+  - infra/contract/platform/doc.go
+  - infra/photo-resources.yaml
 tests:
   - apps/backend/tests/api.http
+  - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service.py
+  - apps/backend/tests/test_job_service_writes.py
+  - apps/backend/tests/test_packaging_error_codes.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/lib/hooks/use-polling.test.ts
@@ -420,6 +487,24 @@ tests:
   - apps/web/src/__tests__/lib/services/url-validator.test.ts
   - apps/web/src/__tests__/lib/stores/use-gallery-store.test.ts
   - apps/web/src/__tests__/setup.ts
+  - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/exports_test.go
+  - infra/contract/platform/go_handler_path_test.go
+  - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/checkout_uv_rules_test.go
+  - infra/contract/workflows/ci_trigger_names_test.go
+  - infra/contract/workflows/deploy_component_test.go
+  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/version_cross_check_behavior_test.go
 -->
 
 ---
@@ -1544,7 +1629,7 @@ tests:
 ---
 ### Requirement: The packaging service serves only package routes and package workers
 
-Each environment SHALL run the packaging rules in a packaging service function separate from the photo function and the job service function. The packaging service entry (`packager_app.lambda_handler`) SHALL hand an HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, to the package routes as the requirement "The packaging service answers the package routes" describes, and SHALL hand an object carrying `_async_worker` to `workers.dispatch`, which runs only the `package` worker and ignores every other worker type with a `worker_event_ignored` line. Every other event, including an object with an `op` field, an event that is not a JSON object, and an object whose `requestContext` is not an object, SHALL be ignored: the entry SHALL print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "event_ignored", "reason": "unsupported_event"}`, SHALL return `None`, and SHALL NOT raise, read or write any S3 object, or invoke any function. The package routes SHALL call the package rules in the same process, without a request and response envelope between the route module and the rules.
+Each environment SHALL run the packaging rules in a packaging service function separate from the photo function and the job service function. The packaging service entry (`packager_app.lambda_handler`) SHALL hand an HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, to the package routes as the requirement "The packaging service answers the package routes" describes, and SHALL hand an object carrying `_async_worker` to `workers.dispatch`, which runs only the `package` worker and ignores every other worker type with a `worker_event_ignored` line. Every other event, including an object with an `op` field, an event that is not a JSON object, and an object whose `requestContext` is not an object, SHALL be ignored: the entry SHALL print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "event_ignored", "reason": "unsupported_event"}`, SHALL return `None`, and SHALL NOT raise, read or write any S3 object, or invoke any function. How the package routes call the package rules is defined only by the requirement "The packaging service answers the package routes".
 
 #### Scenario: Ignore events the packaging service does not serve
 
@@ -1561,9 +1646,13 @@ Each environment SHALL run the packaging rules in a packaging service function s
 | `{"requestContext": "http"}` | `requestContext` is not an object |
 
 <!-- @trace
-source: 06-retire-photo-function-routes
-updated: 2026-12-19
+source: stream-package-zip-and-ci-followups
+updated: 2026-12-20
 code:
+  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-component.yml
+  - .github/workflows/deploy-test.yml
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
@@ -1573,37 +1662,60 @@ code:
   - apps/backend/src/data_models.py
   - apps/backend/src/job_service_app.py
   - apps/backend/src/jobs/__init__.py
-  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/archive.py
+  - apps/backend/src/packager/error_codes.py
+  - apps/backend/src/packager/fetcher.py
+  - apps/backend/src/packager/repository.py
   - apps/backend/src/packager/service.py
+  - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
+  - apps/backend/src/storage/s3.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
+  - infra/contract/platform/doc.go
   - infra/photo-resources.yaml
 tests:
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_debug_output_scope.py
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_packager_service.py
+  - apps/backend/tests/test_packaging_error_codes.py
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_photo_function_entry.py
   - apps/backend/tests/test_photo_job_routes.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
   - apps/backend/tests/test_workers.py
+  - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/exports_test.go
+  - infra/contract/platform/go_handler_path_test.go
   - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/checkout_uv_rules_test.go
+  - infra/contract/workflows/ci_trigger_names_test.go
+  - infra/contract/workflows/deploy_component_test.go
+  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/version_cross_check_behavior_test.go
 -->

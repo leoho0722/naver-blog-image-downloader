@@ -296,6 +296,9 @@ The API route `GET /api/jobs/{job_id}` SHALL be served by the job service functi
 | no job with that `job_id` | 404 | `{"error": "任務不存在"}` |
 | `processing` AI job whose `expires_at` is the string `"soon"` | 500 | `{"error": "任務資料格式錯誤，無法查詢狀態。"}` |
 | `processing` regular job with `parser: "regular"` and no `expires_at` | 500 | `{"error": "任務資料格式錯誤，無法查詢狀態。"}` |
+| `completed` job without `parser` with 2 image URLs | 200 | `job_id`, `status: "completed"`, `result` with the 2 image URLs |
+| `failed` job without `parser` whose `result.errors` is `["照片擷取逾時，請重新提交文章。"]` | 500 | `job_id`, `status: "failed"`, `result.errors` is `["照片擷取逾時，請重新提交文章。"]` |
+| `processing` job without `parser` and with no `expires_at` | 500 | `{"error": "任務資料格式錯誤，無法查詢狀態。"}` |
 
 #### Scenario: Reject a job status request without a job identifier
 
@@ -330,9 +333,13 @@ The API route `GET /api/jobs/{job_id}` SHALL be served by the job service functi
 
 
 <!-- @trace
-source: remove-legacy-job-branches
-updated: 2026-12-19
+source: stream-package-zip-and-ci-followups
+updated: 2026-12-20
 code:
+  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-component.yml
+  - .github/workflows/deploy-test.yml
   - apps/backend-go/CLAUDE.md
   - apps/backend-go/README.md
   - apps/backend-go/VERSION
@@ -352,6 +359,10 @@ code:
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/jobs/submission.py
+  - apps/backend/src/packager/archive.py
+  - apps/backend/src/packager/error_codes.py
+  - apps/backend/src/packager/fetcher.py
+  - apps/backend/src/packager/repository.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
@@ -361,11 +372,13 @@ code:
   - apps/backend/src/routes/__init__.py
   - apps/backend/src/routes/jobs.py
   - apps/backend/src/routes/packages.py
+  - apps/backend/src/storage/s3.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - contracts/job/README.md
   - contracts/job/operations.json
   - infra/README.md
+  - infra/contract/platform/doc.go
   - infra/photo-resources.yaml
   - infra/platform/VERSION
   - infra/platform/api-gateway.yaml
@@ -374,6 +387,7 @@ tests:
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
@@ -389,13 +403,31 @@ tests:
   - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
+  - apps/backend/tests/test_packaging_error_codes.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_regular_job_submission.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
   - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/exports_test.go
+  - infra/contract/platform/go_handler_path_test.go
   - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/checkout_uv_rules_test.go
+  - infra/contract/workflows/ci_trigger_names_test.go
+  - infra/contract/workflows/deploy_component_test.go
+  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/version_cross_check_behavior_test.go
 -->
 
 ---
