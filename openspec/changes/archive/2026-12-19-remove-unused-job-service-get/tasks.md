@@ -173,7 +173,7 @@
 
 ## 3. 上線
 
-- [ ] 3.1 [after: 2.4] 開 PR（本文寫 `Closes #185` 與 `Refs #69`），依 `/code-review high` 的結果修正後合併，然後確認正式部署：
+- [x] 3.1 [after: 2.4] 開 PR（本文寫 `Closes #185` 與 `Refs #69`），依 `/code-review high` 的結果修正後合併，然後確認正式部署：
   - **部署**：確認 Backend CD 建立 `backend-v3.0.4` 並部署成功。`prod-photo-resources` 的變更只有三支 Python 函式的映像，沒有 `Replacement: True`。
   - **正式確認**：做法見設計的 Migration Plan。以 Claude in Chrome 在正式 Web 送出一篇一般任務，等到完成後打包全部照片並下載。
 
@@ -182,10 +182,28 @@
   - 以 `naver-readonly` 查任務服務日誌群組 `/aws/lambda/prod-photo-resources-python-jobs` 部署之後的紀錄，沒有錯誤。
   - 結果與 PR 編號記在本任務下方。
 
+  **上線紀錄（2026-12-19 UTC）**：
+
+  - **PR 與審查**：PR #189（`Closes #185`、`Refs #69`）。
+    - `/code-review high` 沒有找到問題。
+    - LKAIKit 判定沒有擋合併的問題，提了三個 🟢：tasks 1.4 把 `CONFLICT_CASES` 寫成在 `test_ai_job_state.py`（其實在 `test_job_service.py`），屬於文件寫錯事實，已在 `4340f97` 修正；另外兩個查證後不成立（它說可能沒用到的常數都還有使用處，說缺少的 `job_result_failed` 斷言測試裡已經有）。
+    - CI 兩輪都全部通過，沒有行內討論串。09:43:29 以 squash 合併成 `44cfe68`，#185 由 PR 關閉。
+  - **部署**：Backend CD（run 50472302329）成功，09:52:29 建立 `backend-v3.0.4`。`prod-photo-resources` 在 09:48:48–09:50:27 只更新了 `JobServiceFunction`、`PythonFunction`、`PackagerFunction` 三支函式，沒有資源被建立或刪除（沒有替換）。
+  - **正式確認**（Claude in Chrome，正式 Web）：
+    - 一般任務 `2284f795`，網址 `https://m.blog.naver.com/edament/224238392216`：任務服務冷啟動（Init Duration 3,192.62 ms），約 30 秒後 `completed`、23 張，狀態查詢每次都回 200。
+    - 下載全部：打包 `d33f1958` 完成，`images.zip` 82,847,249 bytes（和 04、05、06 相同）；下載到本機的 ZIP 有 23 個檔案，`unzip -t` 沒有錯誤。
+    - 以 `naver-readonly` 查部署完成（09:50:27）之後的日誌：任務服務 50 筆、打包服務 17 筆事件，沒有 `ERROR`、`Traceback`、`AccessDenied`、`job_result_ignored`、`job_result_failed`、`bad_request` 與逾時。
+
 ## 4. 進度記錄
 
-- [ ] 4.1 [after: 3.1] 依 roadmap 進度記在 issue 樹的做法：
+- [x] 4.1 [after: 3.1] 依 roadmap 進度記在 issue 樹的做法：
   - **#185**：確認已由 PR 關閉；在 #185 留言寫出 PR、`backend-v3.0.4` 與部署日期。
   - **#69**：留言補一句「`get` 已在 #185 移除」。
 
   驗證：#185 已關閉並有完成留言；#69 有補充留言。
+
+  **進度紀錄（2026-12-19 UTC）**：
+
+  - **#185**：09:43:30 由 PR #189 關閉；已留言寫出 PR、`backend-v3.0.4`、部署時間與正式確認結果（issuecomment-7864992284）。
+  - **#69**：已補一則留言，說明 `get` 已在 #185 移除（issuecomment-7864992539）。
+  - **#75**：步驟表沒有列 #185，不需要更新。

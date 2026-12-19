@@ -8,7 +8,7 @@ The job service is a Python Lambda function that owns the job documents under `j
 
 ### Requirement: The job service answers internal requests
 
-Each environment SHALL run a job service function separate from the photo function and the packaging service function. The job service SHALL accept a synchronous Lambda invocation whose event is a JSON object with an `op` field and SHALL return a JSON object. For `{"op": "get", "job_id": <non-empty string>}` it SHALL apply the rules of the job status route, as the requirement "The job service answers the job status route" lists them, to that job, including settling an expired `processing` job, AI or regular, to `failed` before answering. For `{"op": "get_packageable", "job_id": <non-empty string>}` it SHALL apply the same settling first and SHALL answer with the job only when the job's status after settling is `completed`. A successful request SHALL return `{"ok": true, "job": <job document>}`, where `<job document>` is the stored job document after settling, unchanged in shape. A rule failure SHALL return `{"ok": false, "error": {"code": <code>, "message": <message>, "retryable": <boolean>}}` with the code, message, and `retryable` listed below: `not_found` (`任務不存在`, `false`) when the job does not exist, also when it disappears while being settled; `not_ready` (`任務尚未完成或已失敗，不能打包`, `false`) only for `get_packageable` when the job is not `completed`; `malformed` (`任務資料格式錯誤`, `false`) when the AI fields of the job cannot be parsed; and `unavailable` (`任務狀態更新發生競爭，請稍後重試。`, `true`), among these two operations only for `get`, when 3 conditional writes in a row that settle an expired job fail and the job read after the last attempt is still expired. A `not_ready` error SHALL also carry `status`, the stored status when it is a string and `null` otherwise, and `is_ai`, which is `true` exactly when the job's `parser` is `"ai"`. When those 3 conditional writes fail during `get_packageable`, the job service SHALL read the stored job once more and SHALL return `not_ready` with that job's stored status. An HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, SHALL be answered as the requirements "The job service answers the job status route" and "The job service accepts regular job submissions" describe and SHALL NOT be treated as an internal request. Any other event that is not an object, has no `op` or an `op` other than `get`, `get_packageable`, `create`, `confirm_dispatch`, `reject_dispatch`, `claim`, `complete`, `fail`, and `save_extraction_log`, lacks `job_id` as a non-empty string, or lacks a field in the form that the requirement of its write operation lists, SHALL return the code `bad_request` with the message `無法辨識的任務服務請求` and `retryable: false` without reading or writing any S3 object. The write operations `create`, `confirm_dispatch`, `reject_dispatch`, `claim`, `complete`, `fail`, and `save_extraction_log` SHALL follow the requirements "The job service creates and replays submitted jobs", "The job service records the dispatch outcome", "The job service lets one worker claim a job", "The job service stores claimed results", and "The job service stores the extraction log", and SHALL use the same response shape with the codes those requirements list. Unknown extra fields in a request SHALL be ignored. Any other error SHALL end the invocation as a function error. The job service SHALL NOT start a background worker. An internal request SHALL NOT invoke any Lambda function; the only Lambda invocation the job service SHALL make is the asynchronous dispatch of the extraction worker that the requirement "The job service accepts regular job submissions" describes.
+Each environment SHALL run a job service function separate from the photo function and the packaging service function. The job service SHALL accept a synchronous Lambda invocation whose event is a JSON object with an `op` field and SHALL return a JSON object. For `{"op": "get_packageable", "job_id": <non-empty string>}` it SHALL first settle the job as the job status route does, as the requirement "The job service answers the job status route" describes it, changing an expired `processing` job, AI or regular, to `failed`, and SHALL answer with the job only when the job's status after settling is `completed`. A successful request SHALL return `{"ok": true, "job": <job document>}`, where `<job document>` is the stored job document after settling, unchanged in shape. A rule failure SHALL return `{"ok": false, "error": {"code": <code>, "message": <message>, "retryable": <boolean>}}` with the code, message, and `retryable` listed below: `not_found` (`任務不存在`, `false`) when the job does not exist, also when it disappears while being settled; `not_ready` (`任務尚未完成或已失敗，不能打包`, `false`) when the job is not `completed`; and `malformed` (`任務資料格式錯誤`, `false`) when the AI fields of the job cannot be parsed. A `not_ready` error SHALL also carry `status`, the stored status when it is a string and `null` otherwise, and `is_ai`, which is `true` exactly when the job's `parser` is `"ai"`. When 3 conditional writes in a row that settle an expired job fail during `get_packageable`, the job service SHALL read the stored job once more and SHALL return `not_ready` with that job's stored status; `get_packageable` SHALL NOT return `unavailable`. An HTTP API event, meaning an object whose `requestContext` is an object holding an `http` object, SHALL be answered as the requirements "The job service answers the job status route" and "The job service accepts regular job submissions" describe and SHALL NOT be treated as an internal request. Any other event that is not an object, has no `op` or an `op` other than `get_packageable`, `create`, `confirm_dispatch`, `reject_dispatch`, `claim`, `complete`, `fail`, and `save_extraction_log`, lacks `job_id` as a non-empty string, or lacks a field in the form that the requirement of its write operation lists, SHALL return the code `bad_request` with the message `無法辨識的任務服務請求` and `retryable: false` without reading or writing any S3 object. An event whose `op` is `get` is such an event: the job service has no `get` operation, and the job status route reads a job inside the job service without an internal request. The write operations `create`, `confirm_dispatch`, `reject_dispatch`, `claim`, `complete`, `fail`, and `save_extraction_log` SHALL follow the requirements "The job service creates and replays submitted jobs", "The job service records the dispatch outcome", "The job service lets one worker claim a job", "The job service stores claimed results", and "The job service stores the extraction log", and SHALL use the same response shape with the codes those requirements list. Unknown extra fields in a request SHALL be ignored. Any other error SHALL end the invocation as a function error. The job service SHALL NOT start a background worker. An internal request SHALL NOT invoke any Lambda function; the only Lambda invocation the job service SHALL make is the asynchronous dispatch of the extraction worker that the requirement "The job service accepts regular job submissions" describes.
 
 #### Scenario: Return a job from the job service
 
@@ -22,8 +22,6 @@ Each environment SHALL run a job service function separate from the photo functi
 | --- | --- | --- | --- |
 | `completed` regular job with 2 image URLs | `get_packageable` | equal to the stored document | unchanged |
 | `completed` AI job with 2 image URLs | `get_packageable` | equal to the stored document, with `parser: "ai"` | unchanged |
-| `processing` regular job whose deadline is 10 seconds away | `get` | `status: "processing"` | unchanged |
-| `processing` regular job whose deadline has passed | `get` | `status: "failed"`, `result.errors` is `["照片擷取逾時，請重新提交文章。"]` | `failed` with the same result |
 
 #### Scenario: Report a rule failure as an error code
 
@@ -35,15 +33,12 @@ Each environment SHALL run a job service function separate from the photo functi
 
 | Stored state | Operation | `code` | `message` | `retryable` | Extra fields | Stored job afterwards |
 | --- | --- | --- | --- | --- | --- | --- |
-| no job `missing` | `get` for `missing` | `not_found` | `任務不存在` | `false` | none | none |
 | no job `missing` | `get_packageable` for `missing` | `not_found` | `任務不存在` | `false` | none | none |
 | `processing` regular job whose deadline is 10 seconds away | `get_packageable` | `not_ready` | `任務尚未完成或已失敗，不能打包` | `false` | `status: "processing"`, `is_ai: false` | unchanged |
 | `failed` AI job | `get_packageable` | `not_ready` | `任務尚未完成或已失敗，不能打包` | `false` | `status: "failed"`, `is_ai: true` | unchanged |
 | `processing` regular job whose deadline has passed | `get_packageable` | `not_ready` | `任務尚未完成或已失敗，不能打包` | `false` | `status: "failed"`, `is_ai: false` | `failed` with the timeout result |
 | regular job whose `status` is `42` | `get_packageable` | `not_ready` | `任務尚未完成或已失敗，不能打包` | `false` | `status: null`, `is_ai: false` | unchanged |
-| `processing` AI job whose `expires_at` is the string `"soon"` | `get` | `malformed` | `任務資料格式錯誤` | `false` | none | unchanged |
 | `processing` AI job whose `expires_at` is the string `"soon"` | `get_packageable` | `malformed` | `任務資料格式錯誤` | `false` | none | unchanged |
-| expired `processing` AI job whose 3 settling writes in a row lose to other writes that keep it `processing` and expired | `get` | `unavailable` | `任務狀態更新發生競爭，請稍後重試。` | `true` | none | `processing` |
 
 #### Scenario: Reject an unrecognized request
 
@@ -56,11 +51,12 @@ Each environment SHALL run a job service function separate from the photo functi
 | Event |
 | --- |
 | `{}` |
-| `"get"` |
+| `"get_packageable"` |
 | `{"op": "create", "job_id": "j1"}` |
-| `{"op": "get"}` |
+| `{"op": "get_packageable"}` |
 | `{"op": "get_packageable", "job_id": ""}` |
-| `{"op": "get", "job_id": 42}` |
+| `{"op": "get_packageable", "job_id": 42}` |
+| `{"op": "get", "job_id": "j1"}` |
 | `{"_async_worker": true, "_worker_type": "photos", "job_id": "j1"}` |
 | `{"op": "delete", "job_id": "j1"}` |
 | `{"op": "create", "job_id": "00000000-0000-4000-8000-00000000001A", "blog_url": "https://blog.naver.com/fixture-user/225000000010", "parser": "ai"}` |
@@ -79,8 +75,8 @@ Each environment SHALL run a job service function separate from the photo functi
 
 
 <!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
+source: remove-unused-job-service-get
+updated: 2026-12-19
 code:
   - apps/backend-go/CLAUDE.md
   - apps/backend-go/README.md
@@ -101,7 +97,6 @@ code:
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/jobs/submission.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
@@ -109,11 +104,8 @@ code:
   - apps/backend/src/response_builder.py
   - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/src/storage/s3.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
@@ -138,12 +130,12 @@ tests:
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_operation_contracts.py
   - apps/backend/tests/test_job_service.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_regular_job_submission.py
   - apps/backend/tests/test_resource_routes.py
@@ -161,29 +153,31 @@ The job service entry (`job_service_app.lambda_handler`) SHALL empty the collect
 #### Scenario: Drop entries recorded before the invocation
 
 - **GIVEN** the collected log holds an entry with the message `earlier-entry` recorded in the same process before the invocation
-- **WHEN** the job service handles `{"op": "get", "job_id": "missing"}`
+- **WHEN** the job service handles `{"op": "get_packageable", "job_id": "missing"}`
 - **THEN** after it returns, `helper.get_logs()` contains no entry whose message is `earlier-entry`
 
 
 <!-- @trace
-source: split-job-service
-updated: 2026-12-15
+source: remove-unused-job-service-get
+updated: 2026-12-19
 code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
   - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/data_models.py
   - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
-  - apps/backend/src/routes/photos.py
+  - apps/backend/src/router.py
   - apps/backend/uv.lock
+  - contracts/job/README.md
   - infra/README.md
   - infra/photo-resources.yaml
 tests:
@@ -191,11 +185,16 @@ tests:
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_service.py
+  - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_packager_service.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_regular_job_submission.py
+  - apps/backend/tests/test_resource_routes.py
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/shared/photo_resources_test.go
 -->
@@ -682,8 +681,8 @@ Token A is `00000000-0000-4000-8000-0000000000a1` and token B is `00000000-0000-
 #### Scenario: Log a result that arrives after a status query failed the job
 
 - **GIVEN** the stored AI job `00000000-0000-4000-8000-000000000010` is `processing`, claimed with token A, with `created_at` `1900000000` and `expires_at` `1900000480`
-- **WHEN** the job service answers `get` for that job at `1900000485`, and then receives `complete` with token A and result R at `1900000500`
-- **THEN** the `get` changes the job to `failed` with the timeout result and `result.elapsed_time` `485`, the `complete` returns `not_processing` with `status: "failed"` and leaves the job unchanged, and the job service prints one `job_result_ignored` line with `op: "complete"`, `reason: "not_processing"`, `status: "failed"`, and `parser: "ai"`
+- **WHEN** the job service answers `GET /api/jobs/{job_id}` for that job at `1900000485`, and then receives `complete` with token A and result R at `1900000500`
+- **THEN** the status query returns HTTP 500 with `status: "failed"` and changes the job to `failed` with the timeout result and `result.elapsed_time` `485`, prints no `job_result_ignored` or `job_result_failed` line, the `complete` returns `not_processing` with `status: "failed"` and leaves the job unchanged, and the job service prints one `job_result_ignored` line with `op: "complete"`, `reason: "not_processing"`, `status: "failed"`, and `parser: "ai"`
 
 #### Scenario: Log the parser of an ignored result
 
@@ -702,8 +701,8 @@ Token A is `00000000-0000-4000-8000-0000000000a1` and token B is `00000000-0000-
 
 
 <!-- @trace
-source: 03-move-extraction-worker-to-job-service
-updated: 2026-12-18
+source: remove-unused-job-service-get
+updated: 2026-12-19
 code:
   - apps/backend-go/CLAUDE.md
   - apps/backend-go/README.md
@@ -714,12 +713,14 @@ code:
   - apps/backend/pyproject.toml
   - apps/backend/src/data_models.py
   - apps/backend/src/extraction/naver.py
+  - apps/backend/src/job_service_app.py
+  - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/api.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/routes/photos.py
+  - apps/backend/src/router.py
   - apps/backend/src/storage/s3.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
@@ -735,12 +736,16 @@ tests:
   - apps/backend/tests/test_extraction_deadline.py
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
+  - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_operation_contracts.py
+  - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_regular_job_submission.py
+  - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_workers.py
   - infra/contract/shared/photo_resources_test.go
 -->
