@@ -75,13 +75,22 @@
 
 ## 5. 上線與追蹤
 
-- [ ] 5.1 [after: 4.1, 4.2] 開 PR 並審查：commit 用正體中文 Conventional Commits；開好後跑 `/code-review high`；依合併門檻處理 AI 審查意見（只修 🟡 以上與寫錯事實的 🟢，其餘記到後續）。PR 編號與審查結果記在這個任務下方。
+- [x] 5.1 [after: 4.1, 4.2] 開 PR 並審查：commit 用正體中文 Conventional Commits；開好後跑 `/code-review high`；依合併門檻處理 AI 審查意見（只修 🟡 以上與寫錯事實的 🟢，其餘記到後續）。PR 編號與審查結果記在這個任務下方。
+  - 紀錄（2026-12-20）：PR #199。`/code-review high` 回報 4 個 🟢：README 三份的 `failure_downloads` 列寫成「沒有取得網址的照片數」，AI 任務不成立（文件寫錯事實，已改成「沒有成功取得的照片數」）；`test_extraction_result.py` 新增的五個識別字用了縮寫（違反 `apps/backend/CLAUDE.md` 的命名規則，已改成完整單字）；漏抓的照片不再被計為失敗、失敗依元素計算不去重（兩個取捨，記進 `design.md` 的 Risks）。
+  - 紀錄：LKAIKit 兩輪（`2d6e4ee`、`0adfa5a`）結論都是「🟢 沒有擋合併的問題」，沒有行內討論串。第一輪指出 `CLAUDE.md` 對這支測試比對欄位的描述漏了錯誤清單（文件寫錯事實，已補上）；其餘可選建議（`image_urls` 的說明、位址空間上限的前提、記錄 `img.se-image-resource` 元素數）與上面兩個取捨一起記在 #200。
 
-- [ ] 5.2 [after: 5.1] 測試環境確認：以 Deploy Test（`ref` 是 PR 分支）部署後，經測試 API 以一般任務送出 `14bogang/224508317507`、`2min_love/224498167361`、`arium_log/224501487613`、`cookie360/224504284827`：
+- [x] 5.2 [after: 5.1] 測試環境確認：以 Deploy Test（`ref` 是 PR 分支）部署後，經測試 API 以一般任務送出 `14bogang/224508317507`、`2min_love/224498167361`、`arium_log/224501487613`、`cookie360/224504284827`：
   - 每個都在 480 秒內變成 `completed`，照片數是 12、20、18、39 張（2026-12-19 量的；作者之後改過文章時，以驗收當下重新量的張數為準，並記下差異）。
   - 每篇回傳的照片順序和文章一致，核對方式同任務 4.2；不一致時在合併前停下來決定。
   - 以 `--profile naver-readonly` 查測試照片函式在這段時間的日誌，沒有 `Runtime.OutOfMemory`。
   - 結果（任務、張數、順序核對的結論、擷取耗時與 Max Memory Used）記在這個任務下方。
+  - 結果（2026-12-20，Deploy Test run `50523335724` 部署 `2d6e4ee`；之後的 commit 只改測試與文件，映像裡的程式相同）：四篇都在送出後 17～23 秒 `completed`，三個張數與 2026-12-19 量的相同，`failure_downloads` 都是 0、`errors` 都是空的：
+    - `14bogang/224508317507`：12 張，擷取 16.46 秒。
+    - `2min_love/224498167361`：20 張，擷取 15.02 秒。
+    - `arium_log/224501487613`：18 張，擷取 12.67 秒。
+    - `cookie360/224504284827`：39 張，擷取 15.88 秒。
+  - 結果：順序核對沿用任務 4.2 的做法，在同一個映像的 Chromium 裡開啟每篇的 `PostView.naver`，捲到底後依畫面位置排序照片。四篇的 `img.se-image-resource` 數量都等於回傳張數（沒有漏抓），DOM 順序等於畫面順序，回傳的順序也和畫面完全一致。舊規則會改變位置的張數：`14bogang` 12 張全部、`arium_log` 18 張全部、`cookie360` 39 張中的 38 張，`2min_love` 0 張。`cookie360` 第一次核對時，等網路閒置逾時 30 秒，改成等頁面 `load` 後成功，和順序無關。
+  - 結果：以 `--profile naver-readonly` 查測試照片函式從送出起的日誌，只有四筆 `REPORT`，Duration 14.1～17.8 秒，Max Memory Used 650～773 MiB（上限 2048 MB），沒有 `Runtime.OutOfMemory`、`ERROR` 與 `Traceback`。腳本放在 scratchpad 的 `verify52/`，不在 repo。
 
 - [ ] 5.3 [after: 5.2] 擁有者同意後 squash 合併；Backend CD 部署 `backend-v3.0.7` 成功後做正式確認：在正式網站以一般任務送出 `14bogang/224508317507`，變成 `completed`、12 張（或驗收當下重新量的張數），照片順序和文章一致，並能打包下載；以 `--profile naver-readonly` 查部署之後照片函式、任務服務與打包服務的日誌，沒有 `Runtime.OutOfMemory`、`ERROR` 與 `Traceback`。結果記在這個任務下方。
 
