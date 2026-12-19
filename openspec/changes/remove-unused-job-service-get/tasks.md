@@ -51,7 +51,7 @@
     - `test_report_a_rule_failure_as_an_error_code` 的 docstring「範例表前八列」改成「範例表全部六列」。
   - **`test_ask_client_to_retry_when_settlement_keeps_conflicting`**：刪除這個以 `get` 測 `unavailable` 的測試。其他地方已經測了同樣的結果：
     - 一般任務：`test_regular_job_expiry.py` 的同名測試經 `GET /api/jobs/{job_id}` 斷言 503、剛好 3 次嘗試、每次 ETag 不同。
-    - AI 任務：`test_ai_job_state.py` 的 `test_status_returns_503_when_expiry_write_keeps_conflicting` 斷言 503 與任務維持處理中；嘗試次數由同一檔 `CONFLICT_CASES` 的 `ai_job_still_processing`（經 `get_packageable`）斷言。狀態查詢和 `get_packageable` 共用 `jobs/service.py` 的 `_converge_expired_job`。
+    - AI 任務：`test_ai_job_state.py` 的 `test_status_returns_503_when_expiry_write_keeps_conflicting` 斷言 503 與任務維持處理中；嘗試次數由 `test_job_service.py` 的 `CONFLICT_CASES`（`ai_job_still_processing`，經 `get_packageable`）斷言。狀態查詢和 `get_packageable` 共用 `jobs/service.py` 的 `_converge_expired_job`。
     - `lose_every_settlement_write` 仍給 `get_packageable` 的競爭測試用，保留。
     - 刪除後若有常數或輔助函式不再被使用，一併刪除。
   - **`test_do_not_catch_unexpected_errors`**：只測 `get_packageable`。
