@@ -1564,7 +1564,7 @@ class RouteScopeTests(SubmissionTestCase):
     def test_treat_an_http_event_with_internal_fields_as_a_submission(self):
         """HTTP 請求即使事件裡剛好也有 op 與 job_id 欄位，仍當成提交處理（回 202），不當成內部請求"""
         event = valid_event()
-        event.update({"op": "get", "job_id": "other-job"})
+        event.update({"op": "get_packageable", "job_id": "other-job"})
 
         response, _ = self.submit(event)
 

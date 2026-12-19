@@ -1,7 +1,7 @@
 """任務服務的測試：驗證 spec backend-job-service，涵蓋入口（job_service_app.lambda_handler）與客戶端（jobs.client）
 
 入口就是任務服務的內部 API，涵蓋四段行為：
-- 成功結果：get 與 get_packageable 回傳 ok 與收斂之後保存的任務文件，逾期的處理中任務先被收斂成失敗再回傳
+- 成功結果：get_packageable 對已完成的任務回傳 ok 與保存的任務文件
 - 規則失敗：任務不存在、任務還不能打包、AI 欄位格式錯誤、逾期收斂一直被搶先，各回固定的錯誤代號、訊息與可否重試
 - 無法辨識的請求：回 bad_request，完全沒有讀寫 S3，也沒有呼叫任何 Lambda
 - 其他例外：不攔截，讓這次呼叫以函式錯誤結束
@@ -210,7 +210,7 @@ class SuccessCase:
     name: str
     # 事先保存的任務文件
     stored_job: dict
-    # 要送出的操作，get 或 get_packageable
+    # 要送出的操作，只有 get_packageable
     op: str
     # 這一列固定的現在時間（UTC 秒）
     now: int
@@ -218,19 +218,17 @@ class SuccessCase:
     returned_job: dict
     # 預期回傳的任務文件裡 parser 欄位的值；一般任務沒有這個欄位，所以是 None
     parser: str | None
-    # 這次請求會不會把逾期的任務收斂成失敗並寫回；會的話，保存的任務之後等於 returned_job，否則維持原樣
-    settles: bool
 
 
 @dataclass(frozen=True)
 class ErrorCase:
-    """範例表「Error codes」的一列（不含需要安排競爭的最後一列）：事先保存的狀態、操作與預期的結果"""
+    """範例表「Error codes」的一列：事先保存的狀態、操作與預期的結果"""
 
     # 子測試名稱
     name: str
     # 事先保存的任務文件；None 代表 S3 裡沒有這個任務
     stored_job: dict | None
-    # 要送出的操作，get 或 get_packageable
+    # 要送出的操作，只有 get_packageable
     op: str
     # 請求帶的任務 ID
     job_id: str
@@ -249,7 +247,7 @@ COMPLETED_AI_JOB = build_ai_job(status="completed", result=completed_result())
 # 範例表用的任務：處理中的一般任務，期限是 EXPIRES_AT；現在時間離期限 10 秒時還沒逾期，過了期限就逾期
 PROCESSING_REGULAR_JOB = build_regular_job()
 
-# 範例表「Successful job service requests」的全部四列，順序與 spec 相同
+# 範例表「Successful job service requests」的全部兩列，順序與 spec 相同
 SUCCESS_CASES = (
     SuccessCase(
         name="completed_regular_job_for_get_packageable",
@@ -258,7 +256,6 @@ SUCCESS_CASES = (
         now=PAST_DEADLINE,
         returned_job=COMPLETED_REGULAR_JOB,
         parser=None,
-        settles=False,
     ),
     SuccessCase(
         name="completed_ai_job_for_get_packageable",
@@ -267,39 +264,11 @@ SUCCESS_CASES = (
         now=PAST_DEADLINE,
         returned_job=COMPLETED_AI_JOB,
         parser="ai",
-        settles=False,
-    ),
-    SuccessCase(
-        name="processing_regular_job_with_deadline_ahead_for_get",
-        stored_job=PROCESSING_REGULAR_JOB,
-        op="get",
-        now=TEN_SECONDS_BEFORE_DEADLINE,
-        returned_job=PROCESSING_REGULAR_JOB,
-        parser=None,
-        settles=False,
-    ),
-    SuccessCase(
-        name="processing_regular_job_past_deadline_for_get",
-        stored_job=PROCESSING_REGULAR_JOB,
-        op="get",
-        now=PAST_DEADLINE,
-        returned_job=settled_job(PROCESSING_REGULAR_JOB, PAST_DEADLINE, PAST_DEADLINE_ELAPSED),
-        parser=None,
-        settles=True,
     ),
 )
 
-# 範例表「Error codes」除了「持續競爭」那一列以外的八列，順序與 spec 相同
+# 範例表「Error codes」的全部六列，順序與 spec 相同
 ERROR_CASES = (
-    ErrorCase(
-        name="get_for_missing_job",
-        stored_job=None,
-        op="get",
-        job_id=MISSING_JOB_ID,
-        now=CREATED_AT,
-        expected=error_result("not_found", NOT_FOUND_MESSAGE),
-        settled=None,
-    ),
     ErrorCase(
         name="get_packageable_for_missing_job",
         stored_job=None,
@@ -343,15 +312,6 @@ ERROR_CASES = (
         job_id=JOB_ID,
         now=PAST_DEADLINE,
         expected=error_result("not_ready", NOT_READY_MESSAGE, status=None, is_ai=False),
-        settled=None,
-    ),
-    ErrorCase(
-        name="get_for_processing_ai_job_with_unreadable_expires_at",
-        stored_job=build_ai_job(expires_at="soon"),
-        op="get",
-        job_id=JOB_ID,
-        now=PAST_DEADLINE,
-        expected=error_result("malformed", MALFORMED_MESSAGE),
         settled=None,
     ),
     ErrorCase(
@@ -515,7 +475,7 @@ class ReturnJobTest(JobServiceTestCase):
     # spectra-scenario: backend-job-service / Return a job from the job service
     # spectra-scenario: backend-job-service / Return a job from the job service / Successful job service requests
     def test_return_the_job_from_the_job_service(self):
-        """範例表每一列各用一個全新的後端：回傳 ok 與任務文件，逾期的處理中任務被收斂成失敗，其餘任務原樣回傳而且沒有寫入"""
+        """範例表每一列各用一個全新的後端：回傳 ok 與原樣的任務文件，保存的任務不變，也沒有寫入"""
         for case in SUCCESS_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)
@@ -526,9 +486,7 @@ class ReturnJobTest(JobServiceTestCase):
 
                 self.assertEqual(result, {"ok": True, "job": case.returned_job})
                 self.assertEqual(result["job"].get("parser"), case.parser)
-                self.assert_stored_job_afterwards(
-                    backend, JOB_ID, case.stored_job, etag, case.returned_job if case.settles else None
-                )
+                self.assert_stored_job_afterwards(backend, JOB_ID, case.stored_job, etag, None)
                 self.assert_no_lambda_calls(backend)
 
 
@@ -548,7 +506,7 @@ class ErrorCodeTest(JobServiceTestCase):
     # spectra-scenario: backend-job-service / Report a rule failure as an error code
     # spectra-scenario: backend-job-service / Report a rule failure as an error code / Error codes
     def test_report_a_rule_failure_as_an_error_code(self):
-        """範例表前八列各用一個全新的後端：回預期的錯誤代號、訊息、可否重試與額外欄位，保存的任務之後如表所列"""
+        """範例表全部六列各用一個全新的後端：回預期的錯誤代號、訊息、可否重試與額外欄位，保存的任務之後如表所列"""
         for case in ERROR_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)
@@ -562,32 +520,6 @@ class ErrorCodeTest(JobServiceTestCase):
                 self.assert_error_result(result, case.expected)
                 self.assert_stored_job_afterwards(backend, case.job_id, case.stored_job, etag, case.settled)
                 self.assert_no_lambda_calls(backend)
-
-    # spectra-scenario: backend-job-service / Report a rule failure as an error code
-    # spectra-scenario: backend-job-service / Report a rule failure as an error code / Error codes
-    def test_ask_client_to_retry_when_settlement_keeps_conflicting(self):
-        """逾期的處理中 AI 任務，每次條件寫入之前其他寫入者都先改過任務文件（仍是處理中且逾期）：
-        嘗試 3 次後 get 回可重試的 unavailable，任務文件仍是處理中
-        """
-        backend = install_backend_fakes(self)
-        key = job_key(JOB_ID)
-        expired_job = build_ai_job()
-        etag = backend.s3.seed_json(key, expired_job)
-        attempted_etags = self.lose_every_settlement_write(backend, expired_job)
-        self.clock.set(EXPIRES_AT)
-
-        result = self.call_job_service(request_event("get"))
-
-        self.assert_error_result(result, error_result("unavailable", UNAVAILABLE_MESSAGE, retryable=True))
-        # 剛好嘗試 3 次，第一次帶讀取時的 ETag，之後每次都帶重讀時拿到的新 ETag，沒有第 4 次
-        self.assertEqual(len(attempted_etags), CONFLICT_WRITE_ATTEMPTS)
-        self.assertEqual(attempted_etags[0], etag)
-        self.assertEqual(len(set(attempted_etags)), CONFLICT_WRITE_ATTEMPTS)
-        self.assertEqual(len(backend.s3.calls_to("put_object", key)), CONFLICT_WRITE_ATTEMPTS)
-        stored_job = backend.s3.read_json(key)
-        self.assertEqual(stored_job["status"], "processing")
-        self.assertIsNone(stored_job["result"])
-        self.assert_no_lambda_calls(backend)
 
     # spectra-scenario: backend-job-service / Report a rule failure as an error code
     def test_report_stored_status_when_settlement_keeps_conflicting_for_get_packageable(self):
@@ -622,55 +554,51 @@ class ErrorCodeTest(JobServiceTestCase):
 
     def test_do_not_catch_unexpected_errors(self):
         """規則以外的錯誤（例如 S3 的 AccessDenied）不攔截，原樣往外拋，讓這次呼叫以函式錯誤結束"""
-        for op in ("get", "get_packageable"):
-            with self.subTest(op=op):
-                backend = install_backend_fakes(self)
-                backend.s3.fail("get_object", job_key(JOB_ID), "AccessDenied", 403)
+        backend = install_backend_fakes(self)
+        backend.s3.fail("get_object", job_key(JOB_ID), "AccessDenied", 403)
 
-                with self.assertRaises(ClientError) as raised:
-                    job_service_app.lambda_handler(request_event(op), self.context)
+        with self.assertRaises(ClientError) as raised:
+            job_service_app.lambda_handler(request_event("get_packageable"), self.context)
 
-                self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
-                self.assertEqual(backend.s3.written_keys(), [])
-                self.assert_no_lambda_calls(backend)
+        self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
+        self.assertEqual(backend.s3.written_keys(), [])
+        self.assert_no_lambda_calls(backend)
 
 
-# 範例表「Unrecognized requests」的全部七列，順序與 spec 相同
+# 範例表「Unrecognized requests」裡的八列，順序與 spec 相同
 UNRECOGNIZED_EVENTS = (
     ("empty_object", {}),
-    ("string_instead_of_object", "get"),
+    ("string_instead_of_object", "get_packageable"),
     ("unknown_op", {"op": "create", "job_id": OTHER_JOB_ID}),
-    ("get_without_job_id", {"op": "get"}),
+    ("get_packageable_without_job_id", {"op": "get_packageable"}),
     ("get_packageable_with_empty_job_id", {"op": "get_packageable", "job_id": ""}),
-    ("get_with_numeric_job_id", {"op": "get", "job_id": 42}),
+    ("get_packageable_with_numeric_job_id", {"op": "get_packageable", "job_id": 42}),
+    ("get_job", {"op": "get", "job_id": OTHER_JOB_ID}),
     ("worker_event", {"_async_worker": True, "_worker_type": "photos", "job_id": OTHER_JOB_ID}),
 )
 
 # 補充的無法辨識請求：事件不是物件（null、清單、數字、布林），op 缺少、是 null、大小寫不同、空字串，
 # 或是不能當字典鍵的清單與物件、數字與布林，任務 ID 缺少或是 null、布林、零、浮點數、清單、物件，
-# 以及 get_packageable 缺少任務 ID、帶了別的欄位名稱
+# 以及 get_packageable 只帶了別的欄位名稱
 EXTRA_UNRECOGNIZED_EVENTS = (
     ("null_event", None),
-    ("list_event", [{"op": "get", "job_id": OTHER_JOB_ID}]),
+    ("list_event", [{"op": "get_packageable", "job_id": OTHER_JOB_ID}]),
     ("number_event", 42),
     ("true_event", True),
     ("null_op", {"op": None, "job_id": OTHER_JOB_ID}),
     ("missing_op", {"job_id": OTHER_JOB_ID}),
-    ("op_in_other_case", {"op": "GET", "job_id": OTHER_JOB_ID}),
+    ("op_in_other_case", {"op": "GET_PACKAGEABLE", "job_id": OTHER_JOB_ID}),
     ("empty_op", {"op": "", "job_id": OTHER_JOB_ID}),
-    ("list_op", {"op": ["get"], "job_id": OTHER_JOB_ID}),
-    ("object_op", {"op": {"name": "get"}, "job_id": OTHER_JOB_ID}),
+    ("list_op", {"op": ["get_packageable"], "job_id": OTHER_JOB_ID}),
+    ("object_op", {"op": {"name": "get_packageable"}, "job_id": OTHER_JOB_ID}),
     ("numeric_op", {"op": 1, "job_id": OTHER_JOB_ID}),
     ("true_op", {"op": True, "job_id": OTHER_JOB_ID}),
-    ("null_job_id", {"op": "get", "job_id": None}),
-    ("true_job_id", {"op": "get", "job_id": True}),
-    ("zero_job_id", {"op": "get", "job_id": 0}),
-    ("float_job_id", {"op": "get", "job_id": 1.5}),
-    ("list_job_id", {"op": "get", "job_id": [OTHER_JOB_ID]}),
-    ("object_job_id", {"op": "get", "job_id": {"id": OTHER_JOB_ID}}),
-    ("get_packageable_without_job_id", {"op": "get_packageable"}),
-    ("get_packageable_with_null_job_id", {"op": "get_packageable", "job_id": None}),
-    ("get_packageable_with_numeric_job_id", {"op": "get_packageable", "job_id": 42}),
+    ("null_job_id", {"op": "get_packageable", "job_id": None}),
+    ("true_job_id", {"op": "get_packageable", "job_id": True}),
+    ("zero_job_id", {"op": "get_packageable", "job_id": 0}),
+    ("float_job_id", {"op": "get_packageable", "job_id": 1.5}),
+    ("list_job_id", {"op": "get_packageable", "job_id": [OTHER_JOB_ID]}),
+    ("object_job_id", {"op": "get_packageable", "job_id": {"id": OTHER_JOB_ID}}),
     ("get_packageable_with_package_id_only", {"op": "get_packageable", "package_id": OTHER_JOB_ID}),
 )
 
@@ -697,7 +625,7 @@ class UnrecognizedRequestsTest(JobServiceTestCase):
     # spectra-scenario: backend-job-service / Reject an unrecognized request
     # spectra-scenario: backend-job-service / Reject an unrecognized request / Unrecognized requests
     def test_reject_the_unrecognized_requests_in_the_spec(self):
-        """spec 範例表的七種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫"""
+        """spec 範例表的八種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫"""
         for case_name, event in UNRECOGNIZED_EVENTS:
             with self.subTest(case_name=case_name):
                 self.assert_bad_request(event)

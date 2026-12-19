@@ -41,7 +41,6 @@ class JobServiceOperation(StrEnum):
     """任務服務內部 API 的操作名稱：任務服務（jobs.api）辨識請求、呼叫端（jobs.client）組出請求，都用這一份
 
     Attributes:
-        GET: 取得任務文件，套用狀態查詢的規則（逾期的處理中任務先收斂成失敗）
         GET_PACKAGEABLE: 取得可以打包的任務文件，任務收斂後不是已完成就回報不能打包
         CREATE: 建立或重送提交：任務不存在就建立，已存在就依重送規則回傳下一步
         CONFIRM_DISPATCH: 記錄背景 worker 已受理（派送已確認）
@@ -52,7 +51,6 @@ class JobServiceOperation(StrEnum):
         SAVE_EXTRACTION_LOG: 替認領任務的擷取 worker 保存擷取 log（只看認領代號，不看任務狀態與期限）
     """
 
-    GET = "get"
     GET_PACKAGEABLE = "get_packageable"
     CREATE = "create"
     CONFIRM_DISPATCH = "confirm_dispatch"

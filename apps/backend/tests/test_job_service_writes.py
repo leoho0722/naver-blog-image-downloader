@@ -37,7 +37,7 @@ from typing import Any
 from unittest import mock
 
 from botocore.exceptions import ClientError
-from flow_fakes import SYNC_FUNCTION_ERROR, event_json_lines, freeze_time
+from flow_fakes import SYNC_FUNCTION_ERROR, api_request, event_json_lines, freeze_time, response_body
 from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Backend, install_backend_fakes, job_service_context
 
 import job_service_app
@@ -2767,19 +2767,30 @@ class ResultTest(WriteOperationTestCase):
 
     # spectra-scenario: backend-job-service / Log a result that arrives after a status query failed the job
     def test_log_a_result_that_arrives_after_a_status_query_failed_the_job(self):
-        """已認領的處理中任務拖過期限：狀態查詢（get）在 1900000485 把它收斂成失敗，結果在 1900000500 才送到：
+        """已認領的處理中任務拖過期限：狀態查詢（GET /api/jobs/{job_id}，經任務服務的入口）在 1900000485
+        把它收斂成失敗（HTTP 500，本文帶 status 為 failed 與 result.elapsed_time 485），結果在 1900000500 才送到：
         complete 回 not_processing 帶 status 為 failed，保存的任務（內容與 ETag）不變，
         印剛好一行 job_result_ignored（reason 是 not_processing、status 是 failed、parser 是 ai）；
-        get 那次什麼紀錄都沒印
+        狀態查詢那次什麼紀錄都沒印
         """
         stored_job = CLAIMED_BY_A
         key = job_key(AI_JOB_ID)
         backend, _ = self.arrange(stored_job, 1_900_000_485)
+        status_event = api_request(
+            None,
+            path=f"/api/jobs/{AI_JOB_ID}",
+            method="GET",
+            route_key="GET /api/jobs/{job_id}",
+            path_parameters={"job_id": AI_JOB_ID},
+        )
 
-        status_result, status_output = self.call_job_service_with_output(dispatch_event("get"))
+        status_response, status_output = self.call_job_service_with_output(status_event)
 
         failed_job = settled_job(stored_job, 1_900_000_485)
-        self.assertEqual(status_result, {"ok": True, "job": failed_job})
+        status_body = response_body(status_response)
+        self.assertEqual(status_response["statusCode"], 500)
+        self.assertEqual(status_body["status"], "failed")
+        self.assertEqual(status_body["result"]["elapsed_time"], 485)
         self.assertEqual(failed_job["result"]["elapsed_time"], 485)
         self.assertEqual(backend.s3.read_json(key), failed_job)
         self.assertEqual(ignored_entries(status_output), [])
@@ -2792,7 +2803,7 @@ class ResultTest(WriteOperationTestCase):
         self.assert_error_result(result, error_result("not_processing", NOT_PROCESSING_MESSAGE, status="failed"))
         self.assertEqual(backend.s3.read_json(key), failed_job)
         self.assertEqual(backend.s3.objects[key].etag, failed_etag)
-        self.assertEqual(len(backend.s3.calls_to("put_object", key)), 1, "只有 get 收斂時寫過一次")
+        self.assertEqual(len(backend.s3.calls_to("put_object", key)), 1, "只有狀態查詢收斂時寫過一次")
         self.assertEqual(
             ignored_entries(output), [ignored_entry("complete", "not_processing", status="failed", parser="ai")]
         )
@@ -3044,11 +3055,11 @@ class ResultTest(WriteOperationTestCase):
                 self.assertEqual(ignored_entries(output.getvalue()), [])
 
     def test_print_nothing_for_the_errors_of_the_other_operations(self):
-        """其他操作（get、create、claim、confirm_dispatch、save_extraction_log）的錯誤不印 job_result_ignored：
-        只有 complete 與 fail 才印
+        """其他操作（get_packageable、create、claim、confirm_dispatch、save_extraction_log）的錯誤
+        不印 job_result_ignored：只有 complete 與 fail 才印
         """
         events = (
-            ("get_a_missing_job", {"op": "get", "job_id": MISSING_AI_JOB_ID}),
+            ("get_packageable_for_a_missing_job", {"op": "get_packageable", "job_id": MISSING_AI_JOB_ID}),
             ("create_with_another_blog_url", create_event(blog_url=OTHER_BLOG_URL)),
             ("claim_with_another_token", claim_event(claim_token=TOKEN_B)),
             ("claim_with_an_invalid_parser", claim_event(parser="Regular")),
@@ -3439,16 +3450,17 @@ class SaveExtractionLogTest(WriteOperationTestCase):
                 self.assert_no_lambda_calls(backend)
 
 
-# 範例表「Unrecognized requests」的全表 21 列，順序與 spec 相同。
+# 範例表「Unrecognized requests」的全表 22 列，順序與 spec 相同。
 # 每列最後一個欄位是預期印出的 job_result_ignored 紀錄：只有 op 是 complete 或 fail 的四列各印一行，
-# reason 是 bad_request，job_id 是字串才帶；其他 17 列（包括最後三列 save_extraction_log）都不印
+# reason 是 bad_request，job_id 是字串才帶；其他 18 列（包括最後三列 save_extraction_log）都不印
 SPEC_UNRECOGNIZED_EVENTS = (
     ("empty_object", {}, []),
-    ("string_instead_of_object", "get", []),
+    ("string_instead_of_object", "get_packageable", []),
     ("create_with_only_a_job_id", {"op": "create", "job_id": "j1"}, []),
-    ("get_without_job_id", {"op": "get"}, []),
+    ("get_packageable_without_job_id", {"op": "get_packageable"}, []),
     ("get_packageable_with_empty_job_id", {"op": "get_packageable", "job_id": ""}, []),
-    ("get_with_numeric_job_id", {"op": "get", "job_id": 42}, []),
+    ("get_packageable_with_numeric_job_id", {"op": "get_packageable", "job_id": 42}, []),
+    ("get_job", {"op": "get", "job_id": "j1"}, []),
     ("worker_event", {"_async_worker": True, "_worker_type": "photos", "job_id": "j1"}, []),
     ("unknown_op", {"op": "delete", "job_id": "j1"}, []),
     (
@@ -3744,8 +3756,8 @@ class UnrecognizedWriteRequestsTest(WriteOperationTestCase):
     # spectra-scenario: backend-job-service / Reject an unrecognized request
     # spectra-scenario: backend-job-service / Reject an unrecognized request / Unrecognized requests
     def test_reject_the_unrecognized_requests_in_the_spec(self):
-        """spec 範例表的全部 21 種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫；
-        op 是 complete 或 fail 的 4 列各印一行 reason 為 bad_request 的 job_result_ignored，其他 17 列不印
+        """spec 範例表的全部 22 種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫；
+        op 是 complete 或 fail 的 4 列各印一行 reason 為 bad_request 的 job_result_ignored，其他 18 列不印
         """
         for case_name, event, logged in SPEC_UNRECOGNIZED_EVENTS:
             with self.subTest(case_name=case_name):

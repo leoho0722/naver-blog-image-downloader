@@ -54,7 +54,7 @@ def is_http_api_event(event: Any) -> bool:
     """判斷事件是不是 API Gateway（HTTP API）送來的 HTTP 請求
 
     任務服務與打包服務的入口用它分辨 API Gateway 送來的 HTTP 請求（事件裡有 requestContext.http）與其他事件。
-    其他函式送來的內部請求（例如 {"op": "get", ...}）與背景 worker 事件都沒有 requestContext，所以回傳 False：
+    其他函式送來的內部請求（例如 {"op": "get_packageable", ...}）與背景 worker 事件都沒有 requestContext，所以回傳 False：
     任務服務把內部請求交給自己的內部 API；打包服務把 worker 事件交給 worker，其餘事件一律忽略。
 
     不論事件是什麼型別都不會拋出例外：只要其中任何一層不是 dict，就直接回傳 False。

@@ -12,7 +12,7 @@
 交給 routes.jobs 依 routeKey 處理：GET /api/jobs/{job_id} 查詢任務進度，POST /api/photos 提交一般任務
 （檢查請求、建立 parser 是 regular 的任務，再以 Event 非同步呼叫環境變數 EXTRACTION_FUNCTION_NAME 指定的照片函式，
 事件是 {"_async_worker": true, "_worker_type": "photos", "job_id": <任務 ID>}，不帶網址，也不呼叫 confirm_dispatch）；
-其他事件都是內部請求，交給 jobs.api 處理（打包服務同步呼叫的 get 與 get_packageable，
+其他事件都是內部請求，交給 jobs.api 處理（打包服務同步呼叫的 get_packageable，
 以及 Go 函式與照片函式的擷取 worker 送來的寫入操作與 save_extraction_log）。
 HTTP 請求不會被當成內部請求；內部請求不會呼叫任何 Lambda 函式，
 任務服務唯一會做的 Lambda 呼叫，就是 POST /api/photos 的非同步派送。
@@ -32,7 +32,7 @@ def lambda_handler(event, context):
     2. API Gateway 送來的 HTTP 請求（`router.is_http_api_event` 為 True）：交給 routes.jobs.handle_http_event，
        依 routeKey 回應 GET /api/jobs/{job_id} 或 POST /api/photos，回傳 API Gateway 回應 dict；
        不是內部請求，不會走到 jobs.api；routeKey 不認得時回 404
-    3. 其他事件：交給 jobs.api.handle_request，回傳內部操作的結果（get、get_packageable 與寫入操作、save_extraction_log）；
+    3. 其他事件：交給 jobs.api.handle_request，回傳內部操作的結果（get_packageable 與寫入操作、save_extraction_log）；
        不是任務操作的事件一律回 bad_request，包括帶 `_async_worker` 的背景 worker 事件（任務服務沒有背景 worker）
 
     Args:
