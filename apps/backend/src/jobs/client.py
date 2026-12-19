@@ -329,7 +329,7 @@ def _restore_packageable_error(code: JobServiceErrorCode, error: dict, message: 
 
     認得的有三個：not_found、not_ready、malformed。其他認得的代號（包括 bad_request 與 unavailable）
     不是任務規則的失敗，而是呼叫端或任務服務出了問題，一律是 ServiceInvocationError；
-    unavailable 只有 get 會回，get_packageable 不會，所以這裡不還原它。
+    get_packageable 不會回 unavailable（連續被搶先時改回 not_ready），所以這裡不還原它。
 
     Args:
         code (JobServiceErrorCode): 任務服務回報的錯誤代號，已確認是 get_packageable 認得的

@@ -711,7 +711,7 @@ class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
         """invoke_sync 以環境裡的名稱呼叫任務服務的入口：得到內部 API 的結果；無法辨識的請求不碰 S3"""
         backend = install_backend_fakes(self)
 
-        unknown_job = workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "get", "job_id": "gone"})
+        unknown_job = workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "get_packageable", "job_id": "gone"})
         unrecognized = workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "delete", "job_id": "gone"})
 
         self.assertIs(unknown_job["ok"], False)
@@ -725,7 +725,7 @@ class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
     def test_map_the_arranged_failures_of_the_job_service_to_the_workers_errors(self):
         """任務服務的安排：節流變成 ServiceThrottledError；函式錯誤與非 JSON 物件的內容變成 ServiceInvocationError"""
         backend = install_backend_fakes(self)
-        event = {"op": "get", "job_id": "gone"}
+        event = {"op": "get_packageable", "job_id": "gone"}
 
         backend.lambda_client.throttle_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
         with self.assertRaises(workers.ServiceThrottledError):
@@ -749,7 +749,7 @@ class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
         backend.lambda_client.time_out_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
 
         with self.assertRaises(workers.ServiceCallFailure) as raised:
-            workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "get", "job_id": "gone"})
+            workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "get_packageable", "job_id": "gone"})
 
         failure = raised.exception
         # 逾時是基底的 ServiceCallFailure，不是節流或函式錯誤的子類別
@@ -770,7 +770,7 @@ class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
         def packaging_service_that_calls_the_job_service(event):
             """打包服務的替身處理函式：在裡面同步呼叫任務服務，回報任務服務那一段有沒有被節流"""
             try:
-                workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "get", "job_id": "gone"})
+                workers.invoke_sync(JOB_SERVICE_FUNCTION_NAME, {"op": "get_packageable", "job_id": "gone"})
             except workers.ServiceThrottledError:
                 return {"job_service": "throttled"}
             return {"job_service": "answered"}

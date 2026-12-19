@@ -1129,7 +1129,12 @@ class CallLimitTest(MockedLambdaTestCase):
         """invoke_sync 可以指定連線逾時；讀取逾時照指定，總嘗試次數仍是 1"""
         self.answer_with({})
 
-        workers.invoke_sync("test-function", {"op": "get"}, read_timeout_seconds=3, connect_timeout_seconds=1)
+        workers.invoke_sync(
+            "test-function",
+            {"op": "get_packageable", "job_id": "j1"},
+            read_timeout_seconds=3,
+            connect_timeout_seconds=1,
+        )
 
         config = self.boto3_client.call_args.kwargs["config"]
         self.assertEqual(config.connect_timeout, 1)
@@ -1140,7 +1145,7 @@ class CallLimitTest(MockedLambdaTestCase):
         """沒指定連線逾時時，既有的呼叫端不受影響：連線逾時 5 秒、讀取逾時 25 秒、總嘗試次數 1"""
         self.answer_with({})
 
-        workers.invoke_sync("test-function", {"op": "get"})
+        workers.invoke_sync("test-function", {"op": "get_packageable", "job_id": "j1"})
 
         config = self.boto3_client.call_args.kwargs["config"]
         self.assertEqual(config.connect_timeout, 5)
@@ -1152,7 +1157,11 @@ class CallLimitTest(MockedLambdaTestCase):
         for connect_timeout in (0, -1, True, False, "1", 1.5, None):
             with self.subTest(connect_timeout=connect_timeout):
                 with self.assertRaises(ValueError):
-                    workers.invoke_sync("test-function", {"op": "get"}, connect_timeout_seconds=connect_timeout)
+                    workers.invoke_sync(
+                        "test-function",
+                        {"op": "get_packageable", "job_id": "j1"},
+                        connect_timeout_seconds=connect_timeout,
+                    )
 
                 self.boto3_client.assert_not_called()
                 self.client.invoke.assert_not_called()
@@ -1160,7 +1169,7 @@ class CallLimitTest(MockedLambdaTestCase):
     def test_invoke_sync_takes_the_connect_timeout_only_as_a_keyword(self):
         """連線逾時只能用關鍵字傳入，不會因為位置排錯悄悄變成別的設定"""
         with self.assertRaises(TypeError):
-            workers.invoke_sync("test-function", {"op": "get"}, 3, 1)
+            workers.invoke_sync("test-function", {"op": "get_packageable", "job_id": "j1"}, 3, 1)
 
         self.boto3_client.assert_not_called()
 

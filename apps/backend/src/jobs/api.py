@@ -3,7 +3,6 @@
 這個模組只決定「請求長什麼樣子、結果與規則失敗怎麼回報」，不含任務規則（逾期收斂、判斷能不能打包都交給 jobs.service），
 也不直接碰 S3（不匯入 jobs.repository 與 storage）。回傳值一律是能直接序列化成 JSON 的 dict：
 
-- 請求 {"op": "get", "job_id": ...}：套用狀態查詢的規則，成功回 {"ok": True, "job": <任務文件>}
 - 請求 {"op": "get_packageable", "job_id": ...}：套用打包前的規則，成功回 {"ok": True, "job": <任務文件>}
   任務文件是逾期收斂之後保存的內容，原樣回傳，不挑欄位
 - 請求 {"op": "create", "job_id": <小寫 UUID>, "blog_url": <非空字串>, "parser": "ai" 或 "regular"}：建立提交的任務，
@@ -22,7 +21,7 @@
 - 請求 {"op": "save_extraction_log", "job_id": ..., "claim_token": <小寫 UUID>, "logs": <JSON 陣列>}：
   替認領任務的擷取 worker 保存擷取 log，成功回 {"ok": True}（沒有任務文件，也不改任務文件）；
   任務不存在回 not_found，不是這個認領代號認領回 claim_mismatch；只看認領代號，不看任務狀態與期限
-- 規則失敗（任務不存在、任務還不能打包、AI 欄位格式錯誤、寫入或逾期收斂一直被搶先、請求與已保存的任務不符、
+- 規則失敗（任務不存在、任務還不能打包、AI 欄位格式錯誤、寫入一直被搶先、請求與已保存的任務不符、
   任務已經結束、任務已被認領、不是這個認領代號認領、任務已逾期）：
   回 {"ok": False, "error": {"code": ..., "message": ..., "retryable": ...}}；
   任務還不能打包（not_ready）另外帶 status 與 is_ai 兩個欄位，請求與已保存的任務不符（conflict）另外帶 field 欄位，
@@ -114,7 +113,7 @@ _ERROR_DETAILS: dict[JobServiceErrorCode, _ErrorDetail] = {
     JobServiceErrorCode.NOT_READY: _ErrorDetail("任務尚未完成或已失敗，不能打包", retryable=False),
     # 任務資料格式錯誤：AI 欄位（例如 expires_at）無法判斷是否逾期，或保存的任務狀態不認得
     JobServiceErrorCode.MALFORMED: _ErrorDetail("任務資料格式錯誤", retryable=False),
-    # 條件寫入（逾期收斂、建立、確認派送、拒絕派送、認領）一直被別人搶先：稍後重試有機會成功，是唯一可以重試的代號。
+    # 條件寫入（建立、確認派送、拒絕派送、認領）一直被別人搶先：稍後重試有機會成功，是唯一可以重試的代號。
     # complete 與 fail 連續被搶先時不回這個代號，改成讓呼叫以函式錯誤結束
     JobServiceErrorCode.UNAVAILABLE: _ErrorDetail("任務狀態更新發生競爭，請稍後重試。", retryable=True),
     # 內部請求無法辨識；這是內部錯誤，不是給使用者看的訊息
@@ -137,9 +136,6 @@ _LOWERCASE_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 
 # create 與 claim 接受的 parser 值：AI 任務與一般任務；其他值（包含大小寫不同、不是字串）一律當成無法辨識的請求
 _ACCEPTED_PARSERS = ("ai", "regular")
-
-# get 要轉成錯誤代號的規則例外：任務不存在、逾期收斂一直被搶先、AI 欄位格式錯誤
-_GET_ERRORS = (JobNotFoundError, JobConflictError, MalformedJobError)
 
 # get_packageable 要轉成錯誤代號的規則例外：任務不存在、任務還不能打包、AI 欄位格式錯誤。
 # 沒有 JobConflictError：get_packageable 的規則在收斂一直被搶先時，
@@ -332,23 +328,6 @@ def _result_rule_error(job_id: str, error: Exception) -> _Answer:
     if isinstance(error, (JobNotProcessingError, ClaimMismatchError, JobExpiredError)):
         return _Answer(response, stored_parser=error.parser)
     return _Answer(response)
-
-
-def _get(job_id: str) -> dict:
-    """處理 get：交給任務規則取得任務文件，並把規則失敗對應成錯誤代號
-
-    Args:
-        job_id (str): 任務 ID，已確認是非空字串
-
-    Returns:
-        dict: 成功時是 {"ok": True, "job": ...}，規則失敗時是錯誤回傳值
-    """
-    try:
-        job = service.get(job_id)
-    except _GET_ERRORS as error:
-        return _rule_error(job_id, error)
-
-    return {"ok": True, "job": job}
 
 
 def _get_packageable(job_id: str) -> dict:
@@ -642,8 +621,6 @@ def _answer(event: Any) -> _Answer:
         return _Answer(_error(JobServiceErrorCode.BAD_REQUEST))
 
     match op:
-        case JobServiceOperation.GET:
-            return _Answer(_get(job_id))
         case JobServiceOperation.GET_PACKAGEABLE:
             return _Answer(_get_packageable(job_id))
         case JobServiceOperation.CREATE:
@@ -669,7 +646,7 @@ def _answer(event: Any) -> _Answer:
 def handle_request(event: Any, context) -> dict:
     """處理任務服務收到的內部請求，回傳固定格式的結果；complete 或 fail 沒有成功或以函式錯誤結束時，另外印一行紀錄
 
-    操作有 get、get_packageable、create、confirm_dispatch、reject_dispatch、claim、complete、fail、save_extraction_log，
+    操作有 get_packageable、create、confirm_dispatch、reject_dispatch、claim、complete、fail、save_extraction_log，
     怎麼辨識請求、各個操作怎麼檢查欄位與回報規則失敗，見 _answer 與各操作的處理函式。
     - complete 或 fail 回了錯誤代號（包括 bad_request）：印一行 job_result_ignored（見 _log_ignored_result）
     - complete 或 fail 有例外要往外拋（連續被搶先的 JobConflictError，或 S3 的 AccessDenied 這類規則以外的例外）：

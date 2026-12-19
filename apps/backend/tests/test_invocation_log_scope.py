@@ -82,7 +82,7 @@ WORKER_EVENT_IGNORED = "worker_event_ignored"
 EVENT_IGNORED = "event_ignored"
 # 情境裡「三個 POST /api/photos 請求」的請求數量
 SUBMISSION_REQUEST_COUNT = 3
-# 不存在的任務 ID：任務服務的測試要它的 get 回「任務不存在」，S3 裡沒有這個任務
+# 不存在的任務 ID：任務服務的測試要它的 get_packageable 回「任務不存在」，S3 裡沒有這個任務
 MISSING_JOB_ID = "missing"
 # 任務服務的測試在呼叫入口之前先記下的那筆紀錄的訊息：呼叫之後，log list 裡不該再有它
 EARLIER_ENTRY_MESSAGE = "earlier-entry"
@@ -483,12 +483,12 @@ class JobServiceLogScopeTest(LogScopeTestCase):
 
     # spectra-scenario: backend-job-service / Drop entries recorded before the invocation
     def test_drop_entries_recorded_before_the_invocation(self):
-        """先記下 earlier-entry，再處理 get 不存在的任務 missing：返回之後，log list 裡沒有 earlier-entry"""
+        """先記下 earlier-entry，再處理 get_packageable 不存在的任務 missing：返回之後，log list 裡沒有 earlier-entry"""
         install_backend_fakes(self)
         self.record_earlier_entry()
 
         with quiet_stdout():
-            result = call_job_service({"op": "get", "job_id": MISSING_JOB_ID})
+            result = call_job_service({"op": "get_packageable", "job_id": MISSING_JOB_ID})
 
         # 確認入口真的處理了這個請求（回任務不存在），而不是在更早的地方就結束
         self.assertFalse(result["ok"])
@@ -502,9 +502,9 @@ class JobServiceLogScopeTest(LogScopeTestCase):
         每個事件各跑一個子測試，都重新安裝替身、重新清空 log；這些事件都不會讓入口拋出例外。
         """
         events = (
-            ("task_request", {"op": "get", "job_id": MISSING_JOB_ID}),
+            ("task_request", {"op": "get_packageable", "job_id": MISSING_JOB_ID}),
             ("empty_object", {}),
-            ("string_instead_of_object", "get"),
+            ("string_instead_of_object", "get_packageable"),
             ("worker_event", {"_async_worker": True, "_worker_type": "photos", "job_id": OTHER_JOB_ID}),
         )
         for case_name, event in events:
@@ -526,7 +526,7 @@ class JobServiceLogScopeTest(LogScopeTestCase):
         self.record_earlier_entry()
 
         with quiet_stdout(), self.assertRaises(ClientError):
-            call_job_service({"op": "get", "job_id": MISSING_JOB_ID})
+            call_job_service({"op": "get_packageable", "job_id": MISSING_JOB_ID})
 
         self.assert_earlier_entry_dropped()
 

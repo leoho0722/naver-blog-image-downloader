@@ -121,7 +121,7 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
   - 回應多出 Go 不讀的欄位（Go 忽略）。
   - 新增操作（Go 不送它）。
   - 任務服務接受更多請求欄位值，例如 `create` 與 `claim` 的 `parser: "regular"`（Go 仍然只送 `ai`）。
-- **要改既有操作的回應形狀時**：比照 `get` 開新操作，不直接改既有操作的回應。
+- **要改既有操作的回應形狀時**：另開新操作，不直接改既有操作的回應。
 - **加入新的錯誤代號之前**：先決定 Go 要不要依 `retryable` 分流。現在 Go 不看 `retryable`：提交入口對 `conflict` 以外的規則錯誤一律回 503，worker 的 `claim` 只認 `already_claimed`、`not_processing`、`not_found`、`expired` 四個代號，其他讓 Lambda 重送。
 - **目前的狀態**：`02-accept-regular-jobs-in-job-service` 新增 `parser: "regular"` 與 `save_extraction_log`，沒有新增錯誤代號，對 Go 完全相容。
 

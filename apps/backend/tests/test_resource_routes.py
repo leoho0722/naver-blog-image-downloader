@@ -544,11 +544,11 @@ class InternalRequestTests(unittest.TestCase):
         self.backend = install_backend_fakes(self)
 
     def test_internal_request_still_goes_to_the_internal_api(self):
-        """不是 HTTP 請求的事件（{"op": "get", "job_id": ...}）照舊交給內部 API：回 ok 與任務文件，不是 HTTP 回應"""
+        """不是 HTTP 請求的事件（{"op": "get_packageable", "job_id": ...}）照舊交給內部 API：回 ok 與任務文件，不是 HTTP 回應"""
         job = build_regular_job(status="completed", result=completed_result())
         self.backend.s3.seed_json(job_key(JOB_ID), job)
 
-        result = self.backend.handle_event_at(Entry.JOB_SERVICE, {"op": "get", "job_id": JOB_ID})
+        result = self.backend.handle_event_at(Entry.JOB_SERVICE, {"op": "get_packageable", "job_id": JOB_ID})
 
         self.assertEqual(result, {"ok": True, "job": job})
         self.assertEqual(unknown_route_entries(), [])
@@ -557,7 +557,7 @@ class InternalRequestTests(unittest.TestCase):
         """HTTP 請求即使事件裡剛好也有 op 與 job_id 欄位，仍當成 HTTP 請求處理（回 404），不當成內部請求"""
         self.backend.s3.seed_json(job_key(JOB_ID), build_regular_job(status="completed", result=completed_result()))
         event = api_request({}, path=PACKAGES_PATH, method="POST")
-        event.update({"op": "get", "job_id": JOB_ID})
+        event.update({"op": "get_packageable", "job_id": JOB_ID})
 
         response, output = call_job_service(self.backend, event)
 

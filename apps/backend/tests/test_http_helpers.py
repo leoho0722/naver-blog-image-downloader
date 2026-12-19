@@ -107,8 +107,8 @@ class IsHttpApiEventTests(unittest.TestCase):
         self.assertTrue(is_http_api_event({"requestContext": {"http": {}}}))
 
     def test_internal_op_event_is_not_http_api_event(self):
-        """任務服務的內部請求（{"op": "get", "job_id": ...}）沒有 requestContext，回傳 False"""
-        self.assertFalse(is_http_api_event({"op": "get", "job_id": "j1"}))
+        """任務服務的內部請求（{"op": "get_packageable", "job_id": ...}）沒有 requestContext，回傳 False"""
+        self.assertFalse(is_http_api_event({"op": "get_packageable", "job_id": "j1"}))
 
     def test_worker_event_is_not_http_api_event(self):
         """背景 worker 事件沒有 requestContext，回傳 False"""
