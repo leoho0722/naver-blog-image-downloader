@@ -33,7 +33,7 @@ Background: since backend 2.4.1, the code of the job service function can accept
 │   │   └── submission.py       #     Submission flow of regular jobs: create the job, dispatch the extraction worker, print dispatch_failure when a dispatch is not confirmed (called by the job service's POST /api/photos)
 │   ├── extraction/             #   Image extraction
 │   │   ├── __init__.py         #     Package description
-│   │   └── naver.py            #     Naver Blog extraction (Playwright, dedup, sort) and the photos worker (claims jobs, publishes results and stores its log through the job service)
+│   │   └── naver.py            #     Naver Blog extraction (Playwright, dedup in article order) and the photos worker (claims jobs, publishes results and stores its log through the job service)
 │   ├── packager/               #   Packaging service
 │   │   ├── __init__.py         #     Package marker (empty file)
 │   │   ├── selection.py        #     indices validation, cache key, image selection by index
@@ -52,6 +52,7 @@ Background: since backend 2.4.1, the code of the job service function can accept
 │   ├── helper.py               #   Helper functions (time, debug output, log collection)
 │   └── response_builder.py     #   HTTP response builder (with CORS headers; the extra_headers argument of build_response lets a route add headers for that one response only, such as Cache-Control)
 ├── tests/                      # Tests
+│   ├── browser_fakes.py        #   Shared fake Playwright for extraction tests (browser, page and image elements)
 │   ├── build_config_support.py #   Shared helpers for the build-config guard tests
 │   ├── flow_fakes.py           #   Fakes for flow tests (in-memory S3, Lambda with synchronous calls, extraction, image download)
 │   ├── flow_wiring.py          #   Wiring for flow tests (connects the fakes to backend modules and routes calls to the photo function, packaging service and job service entries)
@@ -297,16 +298,23 @@ No request body. A missing `package_id` returns HTTP 400 (`缺少 package_id 參
 
 ### Response Fields (photos)
 
+The `result` returned by `GET /api/jobs/{job_id}` has the same fields for regular jobs and AI jobs, and both kinds of jobs follow three rules: photos are listed in the order they appear in the article; photos that point to the same URL count once; `total_images` equals `successful_downloads` plus `failure_downloads`.
+
 | Field                         | Description                                      |
 | ----------------------------- | ------------------------------------------------ |
 | `job_id`                      | Job ID (used for polling)                        |
 | `status`                      | Job status (`processing` / `completed` / `failed`) |
-| `result.total_images`         | Total number of images found in the article      |
-| `result.successful_downloads` | Number of images with URLs successfully retrieved |
-| `result.failure_downloads`    | Number of images that failed to process          |
-| `result.image_urls`           | List of image URLs                               |
+| `result.total_images`         | Total number of photos; equals `successful_downloads` plus `failure_downloads` |
+| `result.successful_downloads` | Number of photos with a URL; equals the number of entries in `image_urls` |
+| `result.failure_downloads`    | Number of photos that could not be obtained; the two kinds of jobs count it differently, see below the table |
+| `result.image_urls`           | Photo URLs in article order, each URL listed once |
 | `result.errors`               | List of error messages                           |
 | `result.elapsed_time`         | Processing time (in seconds)                     |
+
+How `failure_downloads` is counted:
+
+- Regular jobs: the number of image elements in the article without a usable URL (since backend 3.0.7; earlier versions derived the counts from numbers in file names, which went wrong for file names with timestamps and could use up the photo function's memory, see #125).
+- AI jobs: the number of photos the AI selected that failed verification. Images without a source, or whose URL is not an HTTPS URL on an approved image host, never become candidates and are not counted at all.
 
 ## CI/CD (GitHub Actions)
 

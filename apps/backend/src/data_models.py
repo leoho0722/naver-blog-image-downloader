@@ -140,9 +140,9 @@ class DownloadResult:
     """圖片下載結果
 
     Attributes:
-        total_images: 頁面上找到的圖片總數
-        successful_downloads: 成功擷取的圖片數量
-        failure_downloads: 失敗的圖片數量
+        total_images: 成功加失敗的張數（successful_downloads + failure_downloads）；重複的網址只算一張
+        successful_downloads: 去重後取得的圖片網址數（等於 image_urls 的長度）
+        failure_downloads: 讀不到可用網址的圖片元素數
         image_urls: 成功擷取的圖片 URL 列表
         errors: 錯誤訊息列表
         elapsed_time: 執行耗時（秒）

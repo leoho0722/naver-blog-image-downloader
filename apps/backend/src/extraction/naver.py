@@ -1,4 +1,4 @@
-"""Naver Blog 一般擷取（Playwright 擷取、去重、依編號排序）與註冊為 `photos` 的擷取 worker"""
+"""Naver Blog 一般擷取（Playwright 擷取、依文章順序去重）與註冊為 `photos` 的擷取 worker"""
 
 import contextlib
 import os
@@ -112,46 +112,6 @@ def _dedup_urls(img_urls: list[str]) -> list[str]:
     return unique_urls
 
 
-def _sort_urls_by_number(img_urls: list[str]) -> list[str]:
-    """根據檔名中的數字編號（如 /1.jpg、_31.jpg）遞增排序
-
-    Args:
-        img_urls (list[str]): 圖片 URL 列表
-
-    Returns:
-        按編號排序後的圖片 URL 列表
-    """
-    if len(img_urls) <= 1:
-        return img_urls
-
-    try:
-        url_with_numbers = []
-        for url in img_urls:
-            match = re.search(r"[/_](\d+)\.(jpg|jpeg|png|gif)", url, re.IGNORECASE)
-            if match:
-                number = int(match.group(1))
-                url_with_numbers.append((number, url))
-            else:
-                url_with_numbers.append((float("inf"), url))
-
-        helper.debug_print(f"提取到的編號: {[num for num, _ in url_with_numbers]}")
-
-        all_numbers = [num for num, _ in url_with_numbers if num != float("inf")]
-        is_sorted = all(all_numbers[i] <= all_numbers[i + 1] for i in range(len(all_numbers) - 1))
-
-        if not is_sorted:
-            url_with_numbers.sort(key=lambda x: x[0])
-            img_urls = [url for _, url in url_with_numbers]
-            helper.debug_print(f"圖片順序已修正,排序後編號: {[num for num, _ in url_with_numbers]}")
-        else:
-            helper.debug_print("圖片順序正確,無需調整")
-
-    except Exception as e:
-        helper.debug_print(f"順序修正時發生錯誤: {e},保持原順序")
-
-    return img_urls
-
-
 @contextlib.contextmanager
 def _tmpdir_for_driver(dedicated_dir: str) -> Iterator[None]:
     """在區塊內把環境變數 TMPDIR 指向專用暫存目錄，離開區塊時（含例外）還原成原本的值
@@ -202,7 +162,11 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
 
     透過 Playwright Chromium 訪問文章頁面，直接從 img 元素的
     data-lazy-src / src 屬性提取縮圖 URL，將 type 參數替換為
-    w3840 取得最高解析度原圖。去重後按檔名編號排序。
+    w3840 取得最高解析度原圖。圖片依文章（文件）順序去重，
+    每個網址只留第一次出現的位置，不依檔名重新排序。
+
+    張數只依圖片元素計算，不從檔名推算：成功張數是去重後的網址數，
+    失敗張數是讀不到可用網址的圖片元素數，總張數是兩者相加。
 
     瀏覽器的暫存檔集中放在系統暫存目錄底下的專用目錄（browser_cleanup.DEDICATED_DIR_NAME）：
     driver 啟動的當下 TMPDIR 指向它（同一段時間 core 檔案大小的 soft limit 也是 0，瀏覽器當掉不寫 core dump），
@@ -221,6 +185,8 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
     start_time = helper.get_current_time()
     errors = []
     img_urls = []
+    # 讀不到可用網址的圖片元素數（沒有 data-lazy-src 與 src，或值不是以 http 開頭）
+    unusable_element_count = 0
 
     try:
         # 專用暫存目錄要在 driver 啟動之前就建好；它的路徑也要在改 TMPDIR 之前就算好
@@ -302,6 +268,8 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
                     raw_url = elem.get_attribute("data-lazy-src") or elem.get_attribute("src")
                     if not raw_url or not raw_url.startswith("http"):
                         errors.append(f"第{i + 1}張圖片無法取得 URL")
+                        # 這個元素讀不到可用網址，算一次失敗
+                        unusable_element_count += 1
                         helper.debug_print(f"第 {i + 1} 張圖片無有效 URL，跳過")
                         continue
 
@@ -310,9 +278,8 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
                     img_urls.append(full_url)
                     helper.debug_print(f"第 {i + 1} 張圖片 URL: {full_url}")
 
-                # 去重 + 排序
+                # 依文章順序去重，保留每個網址第一次出現的位置（不依檔名重新排序）
                 img_urls = _dedup_urls(img_urls)
-                img_urls = _sort_urls_by_number(img_urls)
             finally:
                 # 不論正常結束、提早 return 或拋出例外，都在這裡關閉瀏覽器，而且只關一次；
                 # 關閉本身失敗只記 log，不改變擷取結果
@@ -321,24 +288,16 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
                 except Exception as close_error:
                     helper.debug_print(f"關閉瀏覽器時發生錯誤: {close_error}")
 
-        # 根據最終序號缺漏計算實際失敗數量
-        final_numbers = set()
-        for url in img_urls:
-            m = re.search(r"[/_](\d+)\.(jpg|jpeg|png|gif)", url, re.IGNORECASE)
-            if m:
-                final_numbers.add(int(m.group(1)))
-        if final_numbers:
-            expected_total = max(max(final_numbers), len(img_elements))
-            actual_failures = len(set(range(1, expected_total + 1)) - final_numbers)
-        else:
-            expected_total = len(img_elements)
-            actual_failures = expected_total
+        # 張數只依圖片元素計算，不從檔名推算：
+        # 成功是去重後的網址數、失敗是讀不到可用網址的元素數，總數是兩者相加
+        successful_downloads = len(img_urls)
+        failure_downloads = unusable_element_count
 
         elapsed = helper.calculate_elapsed_time(start_time)
         return DownloadResult(
-            total_images=expected_total,
-            successful_downloads=len(img_urls),
-            failure_downloads=actual_failures,
+            total_images=successful_downloads + failure_downloads,
+            successful_downloads=successful_downloads,
+            failure_downloads=failure_downloads,
             image_urls=img_urls,
             errors=errors,
             elapsed_time=elapsed,
