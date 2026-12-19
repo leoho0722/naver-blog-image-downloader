@@ -28,7 +28,7 @@ _REGULAR_PACKAGE_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重
 # 打包入口與打包 worker 發現 AI 任務資料格式錯誤（例如到期時間讀不懂）時，共用的錯誤訊息
 AI_PACKAGE_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法打包。"
 
-# 任務服務沒有並行名額、呼叫被 Lambda 拒絕時，打包入口（回 unavailable）與打包 worker（寫進打包文件的錯誤）
+# 任務服務沒有並行名額、呼叫被 Lambda 拒絕時，打包路由（routes.packages 回 503）與打包 worker（寫進打包文件的錯誤）
 # 共用的錯誤訊息，使用者不論在建立打包時還是之後查詢打包狀態，看到的都是同一句話
 PACKAGE_BUSY_MESSAGE = "打包服務忙碌中，請稍後再試。"
 
@@ -188,8 +188,8 @@ def request_package(job_id: str, indices: list[int] | None, context) -> PackageR
         jobs.errors.JobNotReadyError: 任務（AI 任務或一般任務）尚未完成或已失敗時，原樣往外拋；
             這時還沒查快取，也沒建立打包、沒派送 worker
         jobs.errors.MalformedJobError: AI 任務資料格式錯誤時，原樣往外拋
-        workers.ServiceThrottledError: 任務服務沒有並行名額、呼叫被拒絕時，原樣往外拋，由打包服務入口轉成
-            retryable 的 unavailable；這時一樣還沒查快取，也沒建立打包、沒派送 worker
+        workers.ServiceThrottledError: 任務服務沒有並行名額、呼叫被拒絕時，原樣往外拋，由打包路由
+            （routes.packages）轉成 503；這時一樣還沒查快取，也沒建立打包、沒派送 worker
         workers.ServiceInvocationError: 任務服務執行失敗、回傳的內容不是預期的形狀或錯誤代號不認得時，
             原樣往外拋，讓打包服務以函式錯誤結束
         RuntimeError: JOB_SERVICE_FUNCTION_NAME 沒設定時，原樣往外拋，這時不會呼叫 Lambda

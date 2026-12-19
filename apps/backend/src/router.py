@@ -1,76 +1,61 @@
-"""輕量級路由器：登記並查找 HTTP path + method 對應的 handler（執行 handler 由呼叫端負責）"""
+"""輕量級路由器：從 API Gateway 事件取出路徑與路由資訊，並依路由鍵交給路由表裡的處理函式
 
-from collections.abc import Callable
+只有任務服務與打包服務的入口使用（照片函式不服務任何 API 路由，也不匯入這個模組）。
+服務入口用 answer_by_route_key：依 API Gateway 事件的 routeKey 交給路由表裡的處理函式；
+找不到時回 404，並以 helper.log_event 印出一行紀錄。路由表由各路由模組自己定義（routes.jobs、routes.packages 的 _ROUTES）。
+"""
+
+from collections.abc import Callable, Mapping
 from typing import Any
 
-_routes: dict[tuple[str, str], Callable] = {}
+import helper
+from response_builder import build_response
 
 
-def route(path: str, method: str = "POST"):
-    """路由裝飾器：註冊 (path, method) → handler 映射
-
-    Args:
-        path (str): HTTP 路徑（如 /api/photos）
-        method (str): HTTP 方法（預設 POST）
-
-    Returns:
-        裝飾器函式
-    """
-
-    def decorator(func):
-        _routes[(path.rstrip("/"), method.upper())] = func
-        return func
-
-    return decorator
-
-
-def find_handler(path: str, method: str) -> Callable | None:
-    """查找匹配 (path, method) 的 handler，只查找、不執行
-
-    路徑會先去掉結尾的 /、方法會轉成大寫再比對，和 route 裝飾器登記時的規則一致。
-
-    Args:
-        path (str): HTTP 路徑
-        method (str): HTTP 方法
-
-    Returns:
-        登記的 handler 函式，找不到匹配路由則回傳 None
-    """
-    return _routes.get((path.rstrip("/"), method.upper()))
-
-
-def extract_route_info(event: dict) -> tuple[str, str]:
+def extract_route_info(event: Any) -> tuple[str, str]:
     """從 API Gateway v2 (HTTP API) event 提取 HTTP path 與 method
 
     自動移除 rawPath 中的 stage 前綴（如 /default/api/photos → /api/photos）。
+    事件的形狀不可信，這個函式不論事件是什麼都不會拋出例外，規則如下：
+    - event、event["requestContext"]、event["requestContext"]["http"] 其中任何一層不是 dict，回傳 ("", "")。
+    - rawPath 不是字串時路徑是 ""；http 裡的 method 不是字串時方法是 ""，另一項照常取出。
+    - requestContext 的 stage 是非空字串，而且路徑以 /<stage>/ 開頭時，去掉 /<stage>；stage 不是字串就當成沒有 stage。
 
     Args:
-        event (dict): Lambda event
+        event (Any): Lambda 事件，型別不固定，可能是 dict、清單、字串或 None
 
     Returns:
         (path, method) tuple，無法辨識格式時回傳 ("", "")
     """
-    if "requestContext" in event and "http" in event.get("requestContext", {}):
-        rc_http = event["requestContext"]["http"]
-        path = event.get("rawPath", "")
-        method = rc_http.get("method", "")
+    if not isinstance(event, dict):
+        return "", ""
+    request_context = event.get("requestContext")
+    if not isinstance(request_context, dict):
+        return "", ""
+    http_info = request_context.get("http")
+    if not isinstance(http_info, dict):
+        return "", ""
 
-        # rawPath 含 stage 前綴（如 /default/api/photos），需移除
-        stage = event["requestContext"].get("stage", "")
-        if stage and path.startswith(f"/{stage}/"):
-            path = path[len(f"/{stage}") :]
+    raw_path = event.get("rawPath")
+    path = raw_path if isinstance(raw_path, str) else ""
+    method = http_info.get("method")
+    if not isinstance(method, str):
+        method = ""
 
-        return path, method
+    # rawPath 含 stage 前綴（如 /default/api/photos），需移除
+    stage = request_context.get("stage")
+    if isinstance(stage, str) and stage and path.startswith(f"/{stage}/"):
+        path = path[len(f"/{stage}") :]
 
-    return "", ""
+    return path, method
 
 
 def is_http_api_event(event: Any) -> bool:
     """判斷事件是不是 API Gateway（HTTP API）送來的 HTTP 請求
 
-    任務服務與打包服務的入口用它分辨兩種事件：一種是 API Gateway 送來的 HTTP 請求（事件裡有 requestContext.http），
-    另一種是其他函式送來的內部請求（例如 {"op": "get", ...}）或背景 worker 事件。內部請求與 worker 事件都沒有
-    requestContext，所以回傳 False，交給各自的內部 API 或 worker 處理。
+    任務服務與打包服務的入口用它分辨 API Gateway 送來的 HTTP 請求（事件裡有 requestContext.http）與其他事件。
+    其他函式送來的內部請求（例如 {"op": "get", ...}）與背景 worker 事件都沒有 requestContext，所以回傳 False：
+    任務服務把內部請求交給自己的內部 API；打包服務把 worker 事件交給 worker，其餘事件一律忽略。
 
     不論事件是什麼型別都不會拋出例外：只要其中任何一層不是 dict，就直接回傳 False。
 
@@ -112,3 +97,32 @@ def path_parameter(event: Any, name: str) -> str | None:
     if isinstance(value, str) and value:
         return value
     return None
+
+
+def answer_by_route_key(event: Any, context: Any, route_table: Mapping[str, Callable[[dict, Any], dict]]) -> dict:
+    """依 API Gateway（HTTP API）事件的 routeKey 交給路由表裡的處理函式；找不到時回 404 並印出一筆紀錄
+
+    routeKey 是字串而且在路由表裡，就呼叫對應的處理函式，原樣回傳它的結果。否則（routeKey 不是字串，或不在路由表裡）：
+    - 以 helper.log_event 印一行 {"event": "http_route_unknown", "route_key": <事件裡原本的 routeKey>}，值不轉型。
+    - 回 404 {"error": "未知的路徑: <path>"}，path 是 extract_route_info 取得、去掉 stage 前綴的請求路徑。
+    - 不呼叫任何處理函式，這個 404 也不帶 Cache-Control。
+
+    Args:
+        event (Any): API Gateway 事件，呼叫端已確認它是 HTTP 請求（見 is_http_api_event）；不是 dict 時當成沒有 routeKey
+        context (Any): Lambda context，找到處理函式時原樣交給它
+        route_table (Mapping[str, Callable[[dict, Any], dict]]): 路由表，鍵是路由鍵（例如 "GET /api/jobs/{job_id}"），值是處理函式
+
+    Returns:
+        API Gateway 回應 dict：找到時是處理函式的回傳值，找不到時是 404
+    """
+    route_key = event.get("routeKey") if isinstance(event, dict) else None
+    # 先確認是字串再查表：dict.get 遇到清單、dict 這類不能當鍵的值會拋出 TypeError
+    handler = route_table.get(route_key) if isinstance(route_key, str) else None
+    if handler is not None:
+        return handler(event, context)
+
+    # API Gateway 只會送出模板設定的路由，走到這裡代表模板與程式的路由名稱對不上。
+    # 這種 404 屬於 4xx，不會進錯誤監控，這一筆紀錄就是唯一的線索，所以一定要印
+    path, _ = extract_route_info(event)
+    helper.log_event({"event": "http_route_unknown", "route_key": route_key})
+    return build_response(404, {"error": f"未知的路徑: {path}"})

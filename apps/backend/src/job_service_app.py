@@ -2,13 +2,13 @@
 
 任務服務與照片函式共用同一個映像，由 CloudFormation 的 ImageConfig.Command 把入口換成 job_service_app.lambda_handler。
 這個入口只匯入任務需要的模組：helper、jobs.api（間接是 jobs.service、jobs.repository、storage），
-以及 HTTP 路由需要的 router、routes、routes.jobs、routes.job_responses、response_builder、request_body 與 blog_url，
+以及 HTTP 路由需要的 router、routes、routes.jobs、response_builder、request_body 與 blog_url，
 還有一般任務提交流程的 jobs.submission（間接是 workers，用來非同步呼叫照片函式，派送擷取 worker）。
-不匯入擷取（extraction）、Playwright、打包（packager）、照片路由（routes.photos）與註冊背景 worker 的程式
+不匯入擷取（extraction）、Playwright、打包（packager）與註冊背景 worker 的程式
 （匯入了 workers 模組，但沒有登記任何 worker，也不呼叫 workers.dispatch），這一點由 tests/test_architecture_boundaries.py 看守。
 
 兩種事件的分辨方式：事件裡有 requestContext.http（是物件裡的物件），就是 API Gateway 格式的 HTTP 請求
-（GET /api/jobs/{job_id} 由 API Gateway 直接送來，POST /api/photos 由照片函式把收到的事件原樣同步轉來），
+（GET /api/jobs/{job_id} 由 API Gateway 直接送來；POST /api/photos 平台 1.3.1 起由 API Gateway 直接送來），
 交給 routes.jobs 依 routeKey 處理：GET /api/jobs/{job_id} 查詢任務進度，POST /api/photos 提交一般任務
 （檢查請求、建立 parser 是 regular 的任務，再以 Event 非同步呼叫環境變數 EXTRACTION_FUNCTION_NAME 指定的照片函式，
 事件是 {"_async_worker": true, "_worker_type": "photos", "job_id": <任務 ID>}，不帶網址，也不呼叫 confirm_dispatch）；

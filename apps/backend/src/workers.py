@@ -427,9 +427,10 @@ def _serialize_sync_payload(payload: dict) -> str:
     """把同步呼叫的事件內容序列化成要送給 Lambda 的 JSON 文字
 
     中文、韓文、表情符號這類非 ASCII 字元直接以 UTF-8 送出，不寫成 \\uXXXX 跳脫，也不留多餘的空白：
-    跳脫會讓每個字元從 3 到 4 個位元組變成 6 到 12 個位元組。照片函式把收到的整個 API Gateway 事件原樣轉給任務服務時，
-    收得進來的事件（Lambda 同步呼叫上限 6 MB）跳脫之後可能超過同一個上限，Lambda 就以 RequestEntityTooLargeException 拒絕，
-    使用者拿到 500，而不是任務服務本來會回的 400。
+    跳脫會讓每個字元從 3 到 4 個位元組變成 6 到 12 個位元組。目前會經過這裡的同步呼叫是 jobs/client.py 的
+    get_packageable、claim 與 save_extraction_log，其中 save_extraction_log 帶的擷取 log 有中文說明，內容最大；
+    事件愈大，跳脫之後愈容易超過 Lambda 同步呼叫的上限（6 MB），Lambda 就以 RequestEntityTooLargeException 拒絕，
+    呼叫端拿不到任務服務的回答。
     內容含有落單的代理字元（例如 JSON 跳脫 \\ud800 解析出來的字元）時，它不能以 UTF-8 編碼，
     這時退回原本的寫法（非 ASCII 字元一律跳脫），送出的內容和以前相同，不會因為編碼而失敗。
 

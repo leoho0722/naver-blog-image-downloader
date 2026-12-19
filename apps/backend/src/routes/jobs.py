@@ -3,18 +3,18 @@
 這個模組只由任務服務的入口（job_service_app）載入，照片函式與打包服務都不載入它。
 API Gateway 送來的 HTTP 請求交給 handle_http_event，依事件的 routeKey 找到處理函式。
 
-- GET /api/jobs/{job_id}：任務進度的狀態碼與回應內容由 routes.job_responses 決定，這裡只取出識別碼，
+- GET /api/jobs/{job_id}：在本模組轉成回應（狀態碼與回應內容由 _job_status_response 決定，它只用 jobs.service 的 get 查任務），這裡只取出識別碼，
   並讓每個回應都帶 Cache-Control: no-store。
-- POST /api/photos：一般任務的提交入口，照片函式把收到的 API Gateway 事件原樣轉到這裡（見 routes.photos），
+- POST /api/photos：一般任務的提交入口，平台 1.3.1 起由 API Gateway 直接送來，
   請求規則、錯誤訊息與回應碼比照 Go 後端的 POST /api/photos/agent。
   這個模組只做請求檢查（本文、網址、Idempotency-Key）、呼叫 jobs.submission.submit_regular_job，
   再把結果轉成 HTTP 回應與 submit_rejected 紀錄；建立任務與派送擷取 worker 的流程都在 jobs.submission
-  （dispatch_failure 紀錄也由它在派送失敗當下印，這裡不印），這裡不直接呼叫 jobs.api、jobs.service 與 workers，
+  （dispatch_failure 紀錄也由它在派送失敗當下印，這裡不印），這裡不直接呼叫 jobs.api 與 workers，jobs.service 只為上面 GET 的 get 而匯入（只能用 get），
   由 tests/test_architecture_boundaries.py 看守。
   回應只帶 build_response 的標頭，不帶 Cache-Control。
 
-匯入的模組：helper、request_body、blog_url、data_models、jobs.submission、response_builder、router、routes.job_responses
-與標準函式庫，不匯入 routes.photos、routes.packages、routes.package_responses，也不匯入 packager 與 extraction 底下的模組：
+匯入的模組：helper、request_body、blog_url、data_models、jobs.errors、jobs.service、jobs.submission、response_builder、router
+與標準函式庫，不匯入 routes.packages，也不匯入 packager 與 extraction 底下的模組：
 任務服務只載入任務程式，這一點由 tests/test_architecture_boundaries.py 看守。
 """
 
@@ -29,10 +29,11 @@ import helper
 import request_body
 from blog_url import BLOG_URL_REJECTED_MESSAGE, normalize_blog_url
 from data_models import JobStatus
+from jobs import service as job_service
 from jobs import submission as job_submission
+from jobs.errors import JobConflictError, JobNotFoundError, MalformedJobError
 from response_builder import build_response
-from router import extract_route_info, path_parameter
-from routes.job_responses import job_status_response
+from router import answer_by_route_key, path_parameter
 
 # 任務路由的處理函式型別：接收 API Gateway 事件與 Lambda context，回傳 API Gateway 回應 dict
 _RouteHandler = Callable[[dict, Any], dict]
@@ -142,11 +143,60 @@ class _SubmissionRequest:
     blog_url: str
 
 
+# 狀態查詢時，逾期的 AI 任務收斂寫入持續被別人搶先，請使用者稍後再查詢的訊息
+_AI_STATUS_CONFLICT_MESSAGE = "任務狀態更新發生競爭，請稍後重試。"
+# 狀態查詢時，AI 任務資料格式錯誤的訊息
+_AI_STATUS_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法查詢狀態。"
+
+
+def _job_status_response(job_id: str, *, extra_headers: dict[str, str] | None = None) -> dict:
+    """查詢任務狀態與結果，並轉成 HTTP 回應
+
+    呼叫端要先確認 job_id 有帶；這個函式只負責查任務與對應回應，不檢查識別碼。
+
+    Args:
+        job_id (str): 任務識別碼，呼叫端已確認有帶
+        extra_headers (dict[str, str] | None): 每一個回應（含錯誤回應）都要額外加上的標頭，
+            原樣交給 build_response；沒給時回應只有一般的標頭。
+            任務服務的 GET /api/jobs/{job_id} 用它加上 Cache-Control: no-store
+
+    Returns:
+        API Gateway 回應 dict（HTTP 200/404/500 含任務狀態；逾期收斂持續競爭回 503，
+        AI 任務資料格式錯誤回 500 且只帶 error）
+    """
+    try:
+        job = job_service.get(job_id)
+    except JobNotFoundError:
+        response = build_response(404, {"error": "任務不存在"}, extra_headers=extra_headers)
+        helper.debug_print(f"Response: {response}")
+        return response
+    except JobConflictError as error:
+        # 逾期任務的收斂寫入一直被其他寫入搶先，請用戶端稍後再查詢
+        helper.debug_print(f"任務 {job_id} 逾期收斂持續競爭: {error}")
+        response = build_response(503, {"error": _AI_STATUS_CONFLICT_MESSAGE}, extra_headers=extra_headers)
+        helper.debug_print(f"Response: {response}")
+        return response
+    except MalformedJobError as error:
+        # 任務文件的 AI 欄位無法解析（例如 expires_at），不回傳任務狀態
+        helper.debug_print(f"任務 {job_id} 的 AI 欄位格式錯誤: {error}")
+        response = build_response(500, {"error": _AI_STATUS_MALFORMED_MESSAGE}, extra_headers=extra_headers)
+        helper.debug_print(f"Response: {response}")
+        return response
+
+    response_body = {"job_id": job_id, "status": job["status"]}
+    if job.get("result"):
+        response_body["result"] = job["result"]
+    status_code = 500 if job["status"] == JobStatus.FAILED else 200
+    response = build_response(status_code, response_body, extra_headers=extra_headers)
+    helper.debug_print(f"Response: {response}")
+    return response
+
+
 def _handle_job_status(event: dict, context: Any) -> dict:
     """處理 GET /api/jobs/{job_id}：從路徑參數取出任務識別碼，查詢任務進度
 
     不讀請求內容（body 是什麼都不管）。識別碼缺少、不是字串或是空字串時回 400，不讀任何 S3 物件；
-    其餘交給 routes.job_responses 查任務並轉成回應。每個回應（含 400 與錯誤回應）都帶 Cache-Control: no-store。
+    其餘交給 _job_status_response 查任務並轉成回應。每個回應（含 400 與錯誤回應）都帶 Cache-Control: no-store。
 
     Args:
         event (dict): API Gateway 事件，識別碼在 pathParameters.job_id
@@ -158,7 +208,7 @@ def _handle_job_status(event: dict, context: Any) -> dict:
     job_id = path_parameter(event, "job_id")
     if job_id is None:
         return build_response(400, {"error": "缺少 job_id 參數"}, extra_headers=_NO_STORE_HEADERS)
-    return job_status_response(job_id, extra_headers=_NO_STORE_HEADERS)
+    return _job_status_response(job_id, extra_headers=_NO_STORE_HEADERS)
 
 
 def _read_submitted_blog_url(event: dict) -> str | None:
@@ -384,14 +434,13 @@ _ROUTES: dict[str, _RouteHandler] = {
 
 
 def handle_http_event(event: dict, context: Any) -> dict:
-    """處理 API Gateway（HTTP API）送給任務服務的請求，依事件的 routeKey 交給對應的處理函式
+    """處理 API Gateway（HTTP API）送給任務服務的請求，依事件的 routeKey 交給本模組路由表 _ROUTES 的處理函式
 
-    routeKey 不是字串（例如事件沒有這個欄位）或不在路由表裡，都當成未知路由：
-    回 404 `{"error": "未知的路徑: <path>"}`（path 是去掉 stage 前綴的請求路徑，與照片函式相同），
-    並以 helper.log_event 印出一行 `{"event": "http_route_unknown", "route_key": <事件的 routeKey>}`，
-    不呼叫任務規則、不讀任何 S3 物件。未知路由的 404 不需要 Cache-Control。
+    找到處理函式就呼叫它，回傳它的結果。找不到（routeKey 不是字串，或不在 _ROUTES 裡）時的處理，由
+    router.answer_by_route_key 負責：回 404 `{"error": "未知的路徑: <path>"}`、以 helper.log_event 印出
+    http_route_unknown 紀錄、不呼叫任何處理函式、不讀任何 S3 物件，這個 404 不需要 Cache-Control。
     routeKey 或 pathParameters 缺少、型別不對時都不會拋出例外，而是回 404 或 400；
-    請求路徑以 router.extract_route_info 取得，API Gateway 格式的事件一定帶字串的 rawPath。
+    未知路由的請求路徑由 router.extract_route_info 取得，API Gateway 格式的事件一定帶字串的 rawPath。
 
     Args:
         event (dict): API Gateway 事件，呼叫端已確認它是 HTTP 請求（router.is_http_api_event）
@@ -400,14 +449,4 @@ def handle_http_event(event: dict, context: Any) -> dict:
     Returns:
         API Gateway 回應 dict
     """
-    route_key = event.get("routeKey")
-    # 先確認是字串再查表：dict.get 遇到清單、dict 這類不能當鍵的值會拋出 TypeError
-    handler = _ROUTES.get(route_key) if isinstance(route_key, str) else None
-    if handler is not None:
-        return handler(event, context)
-
-    # API Gateway 只會送出模板設定的路由，走到這裡代表模板與程式的路由名稱對不上。
-    # 這種 404 屬於 4xx，不會進錯誤監控，這一筆紀錄就是唯一的線索，所以一定要印
-    path, _ = extract_route_info(event)
-    helper.log_event({"event": "http_route_unknown", "route_key": route_key})
-    return build_response(404, {"error": f"未知的路徑: {path}"})
+    return answer_by_route_key(event, context, _ROUTES)

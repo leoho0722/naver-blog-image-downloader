@@ -1,8 +1,8 @@
 """Python 一般圖片擷取流程測試：只經由 Lambda 入口驗證 spec backend-photo-extraction 與 photo-jobs。
 
 涵蓋四段流程：
-- 提交：照片函式把 POST /api/photos 原樣轉給任務服務（請求帶 Idempotency-Key），由任務服務建立一般任務、派送擷取 worker，
-  再回 HTTP 202。提交規則的測試各在別處：轉送本身在 test_photo_submission_forward.py，任務服務的請求檢查與拒絕在
+- 提交：POST /api/photos 由 API Gateway 直接交給任務服務（請求帶 Idempotency-Key），由任務服務建立一般任務、派送擷取 worker，
+  再回 HTTP 202。提交規則的測試各在別處：任務服務的請求檢查與拒絕在
   test_regular_job_submission.py，網址規則的案例在 test_blog_url.py 與共用案例檔。這裡只留提交之後的流程需要的部分：
   各種合格的網址寫法一路到擷取收到的網址，以及一個長度邊界（2049 位元組）
 - 背景 worker：先向任務服務認領任務（認領不到就不擷取），擷取後以非同步的 complete 或 fail 把結果送給任務服務，
@@ -11,7 +11,7 @@
 - 狀態查詢：任務服務的 GET /api/jobs/{job_id} 回報已保存的任務，讀取 S3 時的其他錯誤不會被誤報成「任務不存在」
 
 S3、Lambda 與擷取都是記憶體替身，不會連到真正的 AWS，也不會啟動瀏覽器。任務服務在替身 Lambda 裡執行真正的入口：
-照片函式轉送的提交、claim 與 save_extraction_log 是同步呼叫，送出時就會執行；complete 與 fail 是非同步呼叫，只記錄，
+claim 與 save_extraction_log 是同步呼叫，送出時就會執行；complete 與 fail 是非同步呼叫，只記錄，
 要呼叫 Backend.run_dispatched_workers() 才會交給任務服務的入口，任務才會真的被寫入。
 """
 
@@ -53,7 +53,7 @@ WORKER_TIME = 1_700_000_100
 JOB_LIFETIME_SECONDS = 300
 # 任務服務新建立的一般任務從建立到期限的秒數：建立時間再加 480 秒
 SUBMISSION_LIFETIME_SECONDS = 480
-# 經照片函式提交時帶的 Idempotency-Key（小寫 UUID，版本 4、變體 8，與 spec 範例相同）：任務服務把它當成新任務的 job_id
+# 提交時帶的 Idempotency-Key（小寫 UUID，版本 4、變體 8，與 spec 範例相同）：任務服務把它當成新任務的 job_id
 SUBMISSION_KEY = "00000000-0000-4000-8000-000000000041"
 # 任務進度路由的路由鍵：API Gateway 事件的 routeKey 就是這個值
 JOB_ROUTE_KEY = "GET /api/jobs/{job_id}"
@@ -183,7 +183,7 @@ class RejectedBlogUrlCase:
 
 @dataclass(frozen=True)
 class AcceptedBlogUrlCase:
-    """合格網址寫法的一列：經照片函式提交的 blog_url，以及任務文件與擷取（瀏覽器第一個開啟）應該收到的網址"""
+    """合格網址寫法的一列：提交的 blog_url，以及任務文件與擷取（瀏覽器第一個開啟）應該收到的網址"""
 
     # 子測試名稱
     name: str
@@ -506,7 +506,7 @@ EXCEPTION_CASE = ExtractionCase(
     status="failed",
     result={"error": EXCEPTION_MESSAGE},
 )
-# 經照片函式提交時，合格的網址寫法的五列：任務保存的、擷取（瀏覽器第一個開啟）收到的都是正規網址。
+# 提交時，合格的網址寫法的五列：任務保存的、擷取（瀏覽器第一個開啟）收到的都是正規網址。
 # 其他合格與不合格的寫法由共用案例檔 contracts/job/blog_urls.json（test_blog_url.py）與 test_regular_job_submission.py 涵蓋
 ACCEPTED_BLOG_URL_CASES = (
     AcceptedBlogUrlCase("手機版網址", "https://m.blog.naver.com/user/1", BLOG_URL),
@@ -716,9 +716,9 @@ class ExtractionFlowTest(unittest.TestCase):
         return output.getvalue(), raised.exception
 
     def forward_submission(self, backend: Backend, blog_url: object) -> dict:
-        """經照片函式送出帶 Idempotency-Key 的提交請求，回傳回應
+        """送出帶 Idempotency-Key 的提交請求（直接交給任務服務的入口），回傳回應
 
-        照片函式把請求原樣轉給任務服務，任務服務建立任務並派送擷取 worker；提交時印的紀錄（submission_forward 等）不放進測試輸出。
+        任務服務建立任務並派送擷取 worker；提交時印的紀錄不放進測試輸出。
 
         Args:
             backend: 接好替身的後端
@@ -728,7 +728,7 @@ class ExtractionFlowTest(unittest.TestCase):
             return backend.request({"blog_url": blog_url}, headers={"Idempotency-Key": SUBMISSION_KEY})
 
     def submit_blog_url(self, backend: Backend) -> str:
-        """經照片函式送出提交請求（帶 Idempotency-Key）、確認回應是 HTTP 202，回傳新任務的 job_id（就是 Idempotency-Key）"""
+        """送出提交請求（帶 Idempotency-Key）、確認回應是 HTTP 202，回傳新任務的 job_id（就是 Idempotency-Key）"""
         response = self.forward_submission(backend, BLOG_URL)
         self.assertEqual(response["statusCode"], 202)
         job_id = response_body(response)["job_id"]
@@ -756,11 +756,11 @@ class ExtractionFlowTest(unittest.TestCase):
         self.clock.set(WORKER_TIME)
         return stored_job
 
-    # 規格範例表以外的補充：各種合格的網址寫法經照片函式轉送、由任務服務建立任務之後，一路到擷取收到的網址都是正規網址。
-    # 轉送本身是 test_photo_submission_forward.py 的 Submit a blog URL through the photo function，任務服務對網址寫法的
-    # 檢查是 test_regular_job_submission.py 與共用案例檔；這裡補的是後兩者沒有串起來的「提交到擷取」，含 2048 位元組的長度邊界
+    # 規格範例表以外的補充：各種合格的網址寫法提交給任務服務、由任務服務建立任務之後，一路到擷取收到的網址都是正規網址。
+    # 任務服務對網址寫法的檢查是 test_regular_job_submission.py 與共用案例檔；
+    # 這裡補的是它們沒有串起來的「提交到擷取」，含 2048 位元組的長度邊界
     def test_forward_the_spellings_of_a_naver_blog_article(self):
-        """合格的網址寫法經照片函式提交回 HTTP 202；任務文件存的是正規網址，派送的事件只帶 job_id，擷取收到的也是正規網址"""
+        """合格的網址寫法提交後回 HTTP 202；任務文件存的是正規網址，派送的事件只帶 job_id，擷取收到的也是正規網址"""
         for case in ACCEPTED_BLOG_URL_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)
@@ -795,10 +795,10 @@ class ExtractionFlowTest(unittest.TestCase):
         self.assertEqual(len(LONGEST_ACCEPTED_BLOG_URL.encode("utf-8")), 2048)
         self.assertEqual(len(TOO_LONG_BLOG_URL.encode("utf-8")), 2049)
 
-    # 規格範例表以外的補充：2049 位元組（比上限多 1 位元組）的網址經照片函式提交，由任務服務回不合格的固定訊息，
+    # 規格範例表以外的補充：2049 位元組（比上限多 1 位元組）的網址提交給任務服務，由它回不合格的固定訊息，
     # 不建立任務、不派送 worker；2048 位元組合格的另一邊在 test_forward_the_spellings_of_a_naver_blog_article
     def test_reject_a_blog_url_one_byte_over_the_limit_through_the_photo_function(self):
-        """2049 位元組的 blog_url 經照片函式提交回 HTTP 400 與固定訊息，不寫入任何 S3 物件，也不派送 worker"""
+        """2049 位元組的 blog_url 提交後回 HTTP 400 與固定訊息，不寫入任何 S3 物件，也不派送 worker"""
         backend = install_backend_fakes(self)
 
         response = self.forward_submission(backend, TOO_LONG_BLOG_URL)

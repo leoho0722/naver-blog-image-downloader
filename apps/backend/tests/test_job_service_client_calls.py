@@ -33,7 +33,7 @@ from unittest import mock
 
 import botocore.exceptions
 from botocore.config import Config
-from flow_fakes import event_json_lines, freeze_time
+from flow_fakes import api_request, event_json_lines, freeze_time, response_body
 from flow_wiring import SHARED_JOB_OPERATIONS_PATH, Entry, install_backend_fakes
 
 import helper
@@ -1313,9 +1313,9 @@ class PackagingServiceCallLogTest(unittest.TestCase):
     # spectra-scenario: backend-job-service / Log the outcome of a failed call
     # spectra-scenario: backend-job-service / Log the outcome of a failed call / Call outcomes
     def test_log_not_ready_when_the_job_cannot_be_packaged_yet(self):
-        """打包服務為還在處理中的一般任務呼叫 get_packageable：任務服務回 not_ready，紀錄的 outcome 是 not_ready
+        """POST /api/packages 為還在處理中的一般任務呼叫 get_packageable：任務服務回 not_ready，紀錄的 outcome 是 not_ready
 
-        打包服務自己回 not_ready 給呼叫端；標準輸出只有一行 job_service_call，op 是 get_packageable，
+        打包服務回 HTTP 409 與任務還在處理中的訊息；標準輸出只有一行 job_service_call，op 是 get_packageable，
         帶任務 ID，沒有 error_code 與 error_http_status。任務服務的入口真的執行了（Lambda 替身串起三支函式）。
         """
         freeze_time(self, PROCESSING_CREATED_AT)
@@ -1332,11 +1332,13 @@ class PackagingServiceCallLogTest(unittest.TestCase):
             },
         )
 
-        with captured_stdout() as output:
-            result = backend.handle_event_at(Entry.PACKAGER, {"op": "request_package", "job_id": JOB_ID})
+        event = api_request({"job_id": JOB_ID}, path="/api/packages", method="POST")
 
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["error"]["code"], "not_ready")
+        with captured_stdout() as output:
+            response = backend.handle_event_at(Entry.PACKAGER, event)
+
+        self.assertEqual(response["statusCode"], 409)
+        self.assertEqual(response_body(response), {"error": "照片擷取尚未完成，請稍後再試。"})
         lines = call_log_lines(output)
         self.assertEqual(len(lines), 1)
         line = lines[0]

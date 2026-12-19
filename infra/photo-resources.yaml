@@ -7,8 +7,10 @@ Description: 測試與正式共用的照片服務資源 (Python Lambda 函式、
 #   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
 # 記憶體、逾時與圖片主機清單等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Backend CD 部署。
 # Go AI 解析器的資源不放在這份模板 (見 infra/ai-parser.yaml)，這裡只放三支 Python 函式與它們的角色、政策與日誌群組：
-#   - 原本的照片函式 (PythonFunction)：處理 POST /api/photos，角色權限來自兩個受管政策；
-#     它只讀寫任務暫存檔 (jobs/*)，沒有任何 packages/* 的權限，也沒有圖片主機清單 IMAGE_HOSTS，打包一律交給打包服務函式。
+#   - 原本的照片函式 (PythonFunction)：現在只執行擷取 worker (由任務服務以非同步方式派送)，沒有任何 API 路由接它，角色權限來自兩個受管政策；
+#     它沒有任何 S3 權限 (jobs/* 與 packages/* 都沒有)，也沒有儲存桶名稱 S3_BUCKET_NAME 與圖片主機清單 IMAGE_HOSTS；
+#     它不呼叫自己、不呼叫打包服務，唯一能呼叫的函式是同一個 stack 的任務服務函式，任務的認領、結果寫回與擷取 log 都經任務服務；
+#     因為沒有路由接它，這份模板也不匯出它的 ARN。
 #   - 打包服務函式 (PackagerFunction)：負責打包下載的 ZIP，與照片函式使用同一個映像，只是以 ImageConfig 換成打包服務自己的入口；
 #     它有自己的角色 (只用內嵌政策)、日誌群組與 /tmp，名稱都由 stack 名稱衍生 (以 ${AWS::StackName}- 開頭，正式執行角色才放行建立)；
 #     packages/* 的讀寫權限與圖片主機清單 IMAGE_HOSTS 只有它有；它沒有任何任務暫存檔的權限，任務文件一律經任務服務函式取得。
@@ -62,7 +64,7 @@ Parameters:
   PythonPolicyName:
     Type: String
     Default: ""
-    Description: 存取 S3 與自呼叫的受管政策名稱；留空時由 stack 名稱衍生。
+    Description: 呼叫任務服務的受管政策名稱；留空時由 stack 名稱衍生。
     AllowedPattern: '^[A-Za-z0-9+=,.@_-]{0,128}$'
     ConstraintDescription: 政策名稱只能使用英數字與 +=,.@_- 符號，最長 128 個字元，或留空。
 
@@ -85,8 +87,8 @@ Parameters:
 Mappings:
   EnvironmentSettings:
     test:
-      # Python 函式的描述。
-      FunctionDescription: Dedicated test Python photo parser and packager.
+      # 照片函式 (只執行擷取 worker) 的描述。
+      FunctionDescription: Dedicated test Python extraction worker.
       # 空字串代表不設定 DEBUG_MODE 環境變數。Python 以「變數有值就開啟」判斷 (bool(os.environ.get(...)))，
       # 連 "false" 都會被當成開啟，所以測試環境不能寫 "false"，必須整個不設定。
       DebugMode: ""
@@ -107,7 +109,7 @@ Conditions:
   UsePermissionsBoundary: !Equals [!Ref Environment, test]
   # 正式環境的日誌政策含整個區域的 logs:CreateLogGroup (Lambda 主控台產生的內容)；測試環境的日誌群組由模板建立，不需要。
   AllowLogGroupCreation: !Equals [!Ref Environment, prod]
-  # 測試環境清除中斷的分段上傳 (s3:AbortMultipartUpload 權限，只有打包服務角色需要，照片函式沒有 packages/* 的權限)；正式環境沒有。
+  # 測試環境清除中斷的分段上傳 (s3:AbortMultipartUpload 權限，只有打包服務角色需要，照片函式沒有任何 S3 權限)；正式環境沒有。
   # 儲存桶的生命週期規則在 photo-storage 模板，那裡有一個同名條件，兩份模板各自推得一次。
   CleanUpIncompleteUploads: !Equals [!Ref Environment, test]
 
@@ -174,8 +176,10 @@ Resources:
                 - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${PythonFunctionName}:*"
                 - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-python-photo-parser:*"
 
-  # 存取 S3、自呼叫、呼叫打包服務與呼叫任務服務的受管政策 (正式環境是 naver-blog-downloader-async-policy)。
-  # 照片函式的 S3 權限只有任務暫存檔 (jobs/*) 加上整個儲存桶的列舉 (s3:ListBucket，兩個環境都有)；packages/* 的任何權限都由打包服務的角色負責，這份政策不給。
+  # 呼叫任務服務的受管政策 (正式環境是 naver-blog-downloader-async-policy，政策名稱沿用原本的名稱)。
+  # 照片函式現在只執行擷取 worker，唯一需要的權限就是呼叫任務服務：
+  # 沒有任何 S3 權限 (任務暫存檔 jobs/*、打包 ZIP packages/* 與整個儲存桶的列舉都沒有)，不呼叫自己 (擷取 worker 由任務服務派送)，也不呼叫打包服務。
+  # 這份政策只有一個 statement，要再加任何權限，必須同步修改 infra/contract/shared 的合約測試。
   PythonPolicy:
     Type: AWS::IAM::ManagedPolicy
     DeletionPolicy: RetainExceptOnCreate
@@ -185,61 +189,16 @@ Resources:
         - HasPythonPolicyName
         - !Ref PythonPolicyName
         - !Sub "${AWS::StackName}-python-photo-policy"
-      # 政策文件的 JSON 形狀 (只有一項時 Action 與 Resource 寫成字串、不包成清單) 照正式現況，
+      # 政策文件的 JSON 形狀 (只有一項時 Action 寫成字串、不包成清單) 照正式現況，
       # 與匯入時的寫法一致：不要只為了 JSON 的形狀多出一個政策版本 (CloudFormation 更新內容時會新增版本並保留上一個版本、刪除更早的版本，接管後版本數維持在 2 個)。
-      # 只有自呼叫的 Resource 因為有兩個 ARN，是清單。
+      # 只有 Resource 因為有兩個 ARN，是清單。
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
-          # 以下兩個 S3 權限的儲存桶名稱，都來自 photo-storage stack 的 export；
-          # Fn::Sub 不能直接放 Fn::ImportValue，要放在變數對照裡。
-          # 一般與 AI 任務的暫存檔。
-          - Sid: S3JobStorage
-            Effect: Allow
-            Action:
-              - s3:PutObject
-              - s3:GetObject
-            Resource: !Sub
-              - "arn:${AWS::Partition}:s3:::${BucketName}/jobs/*"
-              - BucketName:
-                  Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-          # 讓函式讀不到物件時 S3 回 NoSuchKey（程式據此回「任務不存在」）；沒有這個權限時，S3 會回 AccessDenied，
-          # API 就會回 500。兩個環境都需要，所以一律加入，不依環境區分。
-          - Sid: S3BucketObjectCheck
-            Effect: Allow
-            Action: s3:ListBucket
-            Resource: !Sub
-              - "arn:${AWS::Partition}:s3:::${BucketName}"
-              - BucketName:
-                  Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
-          # 自呼叫 (以非同步方式呼叫自己跑背景工作)：同時涵蓋不帶版本的函式 ARN 與任何帶版本或別名 (alias) 的 ARN (:*)，
-          # 日後改用 alias 或版本 ARN 時自呼叫才不會被拒絕。
-          - Sid: LambdaSelfInvoke
-            Effect: Allow
-            Action: lambda:InvokeFunction
-            Resource:
-              - !If
-                - HasPythonFunctionName
-                - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${PythonFunctionName}"
-                - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-photo-parser"
-              - !If
-                - HasPythonFunctionName
-                - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${PythonFunctionName}:*"
-                - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-photo-parser:*"
-          # 同步呼叫打包服務 (InvocationType 為 RequestResponse，等它回覆打包結果)：只允許同一個 stack 的打包服務函式，不能呼叫其他函式。
-          # 同樣同時涵蓋不帶版本的函式 ARN 與帶版本或別名的 ARN (:*)。
-          # ARN 由打包服務的衍生名稱 (stack 名稱加 -python-packager) 組成，不用 GetAtt 指向打包服務函式：
-          # 這份政策會附在照片函式的角色上，而照片函式又以 Ref 取得打包服務的名稱，用名稱組成 ARN 才不會讓政策與函式互相依賴。
-          - Sid: LambdaPackagerInvoke
-            Effect: Allow
-            Action: lambda:InvokeFunction
-            Resource:
-              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-packager"
-              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-packager:*"
           # 呼叫任務服務 (照片函式的擷取 worker 經它認領任務、寫回結果、保存 log)。呼叫方式可能是同步 (RequestResponse) 或非同步 (Event)，
-          # IAM 的 lambda:InvokeFunction 不分這兩種，所以兩者都涵蓋。只允許同一個 stack 的任務服務函式，不能呼叫其他函式。
-          # 同樣同時涵蓋不帶版本的函式 ARN 與帶版本或別名的 ARN (:*)，寫法與打包服務角色的同名 statement (LambdaJobServiceInvoke) 相同。
-          # ARN 由任務服務的衍生名稱 (stack 名稱加 -python-jobs) 組成：任務服務以名稱組出照片函式的 ARN (02 那次變更加入的 LambdaExtractionInvoke)，
+          # IAM 的 lambda:InvokeFunction 不分這兩種，所以兩者都涵蓋。只允許同一個 stack 的任務服務函式，不能呼叫其他函式 (包含照片函式自己與打包服務函式)。
+          # 同時涵蓋不帶版本的函式 ARN 與帶版本或別名的 ARN (:*)，寫法與打包服務角色的同名 statement (LambdaJobServiceInvoke) 相同。
+          # ARN 由任務服務的衍生名稱 (stack 名稱加 -python-jobs) 組成：任務服務以名稱組出照片函式的 ARN (任務服務角色的 LambdaExtractionInvoke)，
           # 沒有 Ref 或 GetAtt 指向照片函式，所以照片函式這邊引用任務服務不會讓兩支函式互相依賴 (下面的環境變數 JOB_SERVICE_FUNCTION_NAME 用 Ref 指向任務服務，理由相同)。
           - Sid: LambdaJobServiceInvoke
             Effect: Allow
@@ -294,17 +253,12 @@ Resources:
       Description: !FindInMap [EnvironmentSettings, !Ref Environment, FunctionDescription]
       Environment:
         Variables:
-          # 任務暫存檔所在的儲存桶，名稱由 photo-storage stack 匯出，與 Go 函式使用同一個。
-          # 照片函式只讀寫這個儲存桶的任務暫存檔 (jobs/*)；打包 ZIP (packages/*) 由打包服務函式處理，照片函式沒有權限。
-          S3_BUCKET_NAME:
-            Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
+          # 照片函式只有兩個環境變數：沒有儲存桶名稱 S3_BUCKET_NAME (它不讀寫任何 S3 物件)，也沒有打包服務函式的名稱 PACKAGER_FUNCTION_NAME (它不呼叫打包服務)。
+          # 條件同打包服務函式與任務服務函式：正式環境開啟，測試環境不設定 (Python 以「有值就開啟」判斷)，只控制 debug 訊息是否印到 CloudWatch log。
           DEBUG_MODE: !If
             - HasDebugMode
             - !FindInMap [EnvironmentSettings, !Ref Environment, DebugMode]
             - !Ref AWS::NoValue
-          # 打包服務函式的名稱：照片函式以同步方式呼叫它 (RequestResponse)，把打包的請求交給它處理。
-          # 用 Ref 取得名稱 (Lambda 函式的 Ref 就是函式名稱)；呼叫權限在上面的 PythonPolicy (Sid 是 LambdaPackagerInvoke)。
-          PACKAGER_FUNCTION_NAME: !Ref PackagerFunction
           # 任務服務函式的名稱：照片函式的擷取 worker 經它認領任務、寫回結果、保存 log，呼叫權限在上面的 PythonPolicy (Sid 是 LambdaJobServiceInvoke)。
           # 用 Ref 取得名稱 (Lambda 函式的 Ref 就是函式名稱)，和打包服務函式的同名變數相同；任務服務函式本身沒有這個變數。
           JOB_SERVICE_FUNCTION_NAME: !Ref JobServiceFunction
@@ -389,7 +343,7 @@ Resources:
                         Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
                 - !Ref AWS::NoValue
               # 讓打包服務讀不到打包文件時 S3 回 NoSuchKey（程式據此回「打包任務不存在」）；沒有這個權限時，S3 會回 AccessDenied，
-              # 讓請求變成 500。兩個環境都需要，所以一律加入，與照片函式的政策相同。
+              # 讓請求變成 500。兩個環境都需要，所以一律加入，與任務服務角色的政策相同。
               - Sid: S3BucketObjectCheck
                 Effect: Allow
                 Action: s3:ListBucket
@@ -407,7 +361,7 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-packager"
                   - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-python-packager:*"
               # 同步呼叫任務服務 (InvocationType 為 RequestResponse，等它回覆任務文件)：只允許同一個 stack 的任務服務函式，不能呼叫其他函式 (例如照片函式或 Go 函式)。
-              # 同時涵蓋不帶版本的函式 ARN 與帶版本或別名的 ARN (:*)，與照片函式呼叫打包服務的做法相同。
+              # 同時涵蓋不帶版本的函式 ARN 與帶版本或別名的 ARN (:*)，與上面自呼叫的寫法相同。
               # ARN 由任務服務的衍生名稱 (stack 名稱加 -python-jobs) 組成，不用 GetAtt 指向任務服務函式：
               # 打包服務函式又以 Ref 取得任務服務的名稱，用名稱組成 ARN 才不會讓這個角色與函式互相依賴。
               - Sid: LambdaJobServiceInvoke
@@ -437,7 +391,7 @@ Resources:
           - packager_app.lambda_handler
       Environment:
         Variables:
-          # 打包 ZIP 與任務暫存檔所在的儲存桶，名稱由 photo-storage stack 匯出，與照片函式使用同一個。
+          # 打包 ZIP 所在的儲存桶，名稱由 photo-storage stack 匯出，與任務服務函式使用同一個。
           S3_BUCKET_NAME:
             Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
           # 條件同照片函式：正式環境開啟，測試環境不設定 (Python 以「有值就開啟」判斷)。
@@ -476,7 +430,7 @@ Resources:
   # (帳戶基礎 stack 不放行新的受管政策，任務服務也就不需要)。
   # 這個角色只能呼叫同一個 stack 的照片函式 (擷取 worker，Sid 是 LambdaExtractionInvoke)，不能呼叫打包服務或 Go 函式；
   # 程式以非同步方式 (InvocationType 為 Event) 派送，但 IAM 的 lambda:InvokeFunction 不區分同步與非同步。
-  # 照片函式的 ARN 用名稱組成 (與照片函式自己的自呼叫相同)，不用 Ref 或 GetAtt 指向照片函式的資源：之後照片函式會以 Ref 取得任務服務的名稱，
+  # 照片函式的 ARN 用名稱組成 (名稱的 !If 與照片函式的 FunctionName 相同)，不用 Ref 或 GetAtt 指向照片函式的資源：照片函式以 Ref 取得任務服務的名稱，
   # 若這裡也引用照片函式，兩支函式就會互相依賴，CloudFormation 會拒絕整個模板。
   # S3 只有任務暫存檔 (jobs/*) 的讀寫與整個儲存桶的列舉，沒有任何 packages/* 的權限，也不能自己建立日誌群組 (日誌群組由模板建立)。
   JobServiceRole:
@@ -524,7 +478,7 @@ Resources:
                   - BucketName:
                       Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
               # 讓任務服務讀不到任務文件時 S3 回 NoSuchKey（程式據此回「任務不存在」）；沒有這個權限時，S3 會回 AccessDenied，
-              # 讓請求變成 500。兩個環境都需要，所以一律加入，與照片函式、打包服務的政策相同。
+              # 讓請求變成 500。兩個環境都需要，所以一律加入，與打包服務的政策相同。
               - Sid: S3BucketObjectCheck
                 Effect: Allow
                 Action: s3:ListBucket
@@ -533,7 +487,7 @@ Resources:
                   - BucketName:
                       Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
               # 非同步呼叫照片函式 (擷取 worker)：任務服務派送擷取工作時以 InvocationType 為 Event 呼叫，只允許同一個 stack 的照片函式，不能呼叫其他函式。
-              # 同時涵蓋不帶版本的函式 ARN 與帶版本或別名的 ARN (:*)。ARN 由照片函式的名稱組成 (與照片函式自己的 LambdaSelfInvoke 相同的 !If)，
+              # 同時涵蓋不帶版本的函式 ARN 與帶版本或別名的 ARN (:*)。ARN 由照片函式的名稱組成 (與照片函式的 FunctionName 相同的 !If)，
               # 不用 Ref 或 GetAtt 指向照片函式的資源，理由見上面的角色註解。
               - Sid: LambdaExtractionInvoke
                 Effect: Allow
@@ -569,7 +523,7 @@ Resources:
           - job_service_app.lambda_handler
       Environment:
         Variables:
-          # 任務暫存檔所在的儲存桶，名稱由 photo-storage stack 匯出，與另外兩支函式使用同一個。
+          # 任務暫存檔所在的儲存桶，名稱由 photo-storage stack 匯出，與打包服務函式使用同一個。
           S3_BUCKET_NAME:
             Fn::ImportValue: !Sub "${Environment}-PhotoBucketName"
           # 條件同照片函式：正式環境開啟，測試環境不設定 (Python 以「有值就開啟」判斷)。
@@ -595,21 +549,16 @@ Resources:
 
 # 其他 stack 一律以 Fn::ImportValue 取得這個值，不自己重新推導。export 一旦被匯入就不能改名或移除，
 # 名稱由 infra/contract/shared 的一致性測試固定。
+# 照片函式 (PythonFunction) 沒有任何 API 路由接它，所以這裡沒有它的輸出，也不匯出它的 ARN：只有任務服務以非同步方式派送擷取工作給它。
 Outputs:
-  PythonFunctionArn:
-    Description: Python 函式的 ARN，給同一環境的 API Gateway stack 匯入。
-    Value: !GetAtt PythonFunction.Arn
-    Export:
-      Name: !Sub "${Environment}-PythonFunctionArn"
-
   PackagerFunctionArn:
-    Description: 打包服務函式的 ARN，給之後要把打包路由接到打包服務的 stack 匯入。
+    Description: 打包服務函式的 ARN，給同一環境的 API Gateway stack 匯入。
     Value: !GetAtt PackagerFunction.Arn
     Export:
       Name: !Sub "${Environment}-PackagerFunctionArn"
 
   JobServiceFunctionArn:
-    Description: 任務服務函式的 ARN，目前沒有匯入方，預留給之後需要呼叫任務服務的 stack 匯入。
+    Description: 任務服務函式的 ARN，給同一環境的 API Gateway stack 與 AI 解析器 stack 匯入。
     Value: !GetAtt JobServiceFunction.Arn
     Export:
       Name: !Sub "${Environment}-JobServiceFunctionArn"

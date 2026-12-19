@@ -690,9 +690,12 @@ class FakeLambdaEventFailureTest(unittest.TestCase):
 class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
     """真正的 workers.invoke_sync 經 Lambda 替身呼叫打包服務與任務服務的入口：接線與各種失敗的對應"""
 
-    def test_register_the_packaging_service_under_the_function_name_in_the_environment(self):
-        """原函式環境裡的 PACKAGER_FUNCTION_NAME 就是 Lambda 替身上登記的打包服務名稱，而且和原函式的 ARN 不同"""
-        self.assertEqual(os.environ["PACKAGER_FUNCTION_NAME"], PACKAGER_FUNCTION_NAME)
+    def test_name_the_packaging_service_differently_from_the_photo_function(self):
+        """打包服務在 Lambda 替身上的名稱與 ARN 都和原函式不同：事件送到哪一支函式才分得出來
+
+        後端沒有任何函式呼叫打包服務，所以這個名稱不再設定成環境變數，只用來登記替身與確認沒有人呼叫它。
+        """
+        self.assertNotEqual(PACKAGER_FUNCTION_NAME, lambda_context().function_name)
         self.assertNotEqual(PACKAGER_FUNCTION_ARN, INVOKED_FUNCTION_ARN)
 
     def test_register_the_job_service_under_the_function_name_in_the_environment(self):
@@ -790,22 +793,34 @@ class WorkersInvokeSyncThroughFakeTest(unittest.TestCase):
         self.assertEqual(calls, expected)
 
     def test_call_the_packaging_service_entry(self):
-        """invoke_sync 以環境裡的名稱呼叫打包服務的入口：得到內部 API 的結果；無法辨識的請求不碰 S3"""
+        """invoke_sync 以環境裡的名稱呼叫打包服務的入口：HTTP 請求得到 API Gateway 回應；打包服務不處理的事件被忽略，不碰 S3
+
+        查詢不存在的打包，入口真的讀了 S3，回 404 的回應。入口忽略的事件沒有回傳值，Lambda 的回傳內容是 null，
+        不是 JSON 物件，所以 invoke_sync 拋出 ServiceInvocationError；兩次呼叫在替身上的結果都是 returned。
+        """
         backend = install_backend_fakes(self)
+        query_event = api_request(
+            None,
+            path="/api/packages/gone",
+            method="GET",
+            route_key="GET /api/packages/{package_id}",
+            path_parameters={"package_id": "gone"},
+        )
 
-        unknown_package = workers.invoke_sync(PACKAGER_FUNCTION_NAME, {"op": "get_package", "package_id": "gone"})
-        unrecognized = workers.invoke_sync(PACKAGER_FUNCTION_NAME, {"op": "delete_package"})
+        unknown_package = workers.invoke_sync(PACKAGER_FUNCTION_NAME, query_event)
+        with self.assertRaises(workers.ServiceInvocationError):
+            workers.invoke_sync(PACKAGER_FUNCTION_NAME, {"op": "delete_package"})
 
-        self.assertIs(unknown_package["ok"], False)
-        self.assertEqual(unknown_package["error"]["code"], "not_found")
-        self.assertEqual(unrecognized["error"]["code"], "bad_request")
+        self.assertEqual(unknown_package["statusCode"], 404)
+        self.assertEqual(json.loads(unknown_package["body"]), {"error": "打包任務不存在"})
         self.assertEqual([call.key for call in backend.s3.calls], ["packages/gone/gone_results.json"])
         self.assertEqual([record.outcome for record in backend.lambda_client.sync_invocations], [SYNC_RETURNED] * 2)
 
     def test_map_the_arranged_failures_to_the_workers_errors(self):
         """節流變成 ServiceThrottledError；函式錯誤與不是 JSON 物件的內容都變成 ServiceInvocationError"""
         backend = install_backend_fakes(self)
-        event = {"op": "get_package", "package_id": "gone"}
+        # 任意的事件內容：這個測試安排的失敗都不會讓打包服務的入口執行，所以內容是什麼都沒有影響
+        event = {"note": "任意的事件內容"}
 
         backend.lambda_client.throttle_next_call()
         with self.assertRaises(workers.ServiceThrottledError):
@@ -993,7 +1008,7 @@ class JobServiceLogScopeThroughFakeTest(unittest.TestCase):
 
 
 class RunDispatchedWorkersTest(unittest.TestCase):
-    """run_dispatched_workers 依非同步呼叫的函式 ARN，把事件交給對應的入口"""
+    """run_dispatched_workers 依非同步呼叫的函式名稱或 ARN，把事件交給對應的入口"""
 
     def arrange_entries(self) -> tuple[mock.Mock, mock.Mock]:
         """把兩個入口換成假的，回傳（原函式入口, 打包服務入口），測試結束自動還原"""
@@ -1002,19 +1017,19 @@ class RunDispatchedWorkersTest(unittest.TestCase):
         return photo_entry, packager_entry
 
     def test_hand_each_invocation_to_the_entry_of_the_called_function(self):
-        """送給原函式 ARN 的事件交給原函式入口，送給打包服務 ARN 的交給打包服務入口，各自帶自己的 context"""
+        """送給照片函式名稱的事件交給原函式入口，送給打包服務 ARN 的交給打包服務入口，各自帶自己的 context"""
         photo_entry, packager_entry = self.arrange_entries()
         backend = install_backend_fakes(self)
         first = {"_async_worker": True, "_worker_type": "photos", "job_id": "first"}
         second = {"_async_worker": True, "_worker_type": "package", "package_id": "second"}
         third = {"_async_worker": True, "_worker_type": "photos", "job_id": "third"}
         queued = (
-            (INVOKED_FUNCTION_ARN, first),
+            (EXTRACTION_FUNCTION_NAME, first),
             (PACKAGER_FUNCTION_ARN, second),
-            (INVOKED_FUNCTION_ARN, third),
+            (EXTRACTION_FUNCTION_NAME, third),
         )
-        for function_arn, payload in queued:
-            async_invoke(backend.lambda_client, payload, function_name=function_arn)
+        for function_name, payload in queued:
+            async_invoke(backend.lambda_client, payload, function_name=function_name)
         self.assertEqual(len(backend.pending_invocations()), 3)
 
         executed = backend.run_dispatched_workers()
@@ -1150,7 +1165,6 @@ HANDLE_EVENT_CASES = (
     ("list_worker_type", {"_async_worker": True, "_worker_type": ["package"]}, "photo"),
     ("package_type_without_marker", {"_worker_type": "package", "package_id": "p1"}, "photo"),
     ("http_request", api_request({"action": "package_status", "package_id": "p1"}), "photo"),
-    ("internal_request", {"op": "get_package", "package_id": "p1"}, "photo"),
     ("job_service_request", {"op": "get_packageable", "job_id": "j1"}, "photo"),
     ("string_event", "package", "photo"),
     ("null_event", None, "photo"),

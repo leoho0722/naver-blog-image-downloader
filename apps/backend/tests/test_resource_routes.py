@@ -13,15 +13,18 @@ API Gateway 的 HTTP 請求（事件裡有 requestContext.http）送進服務的
 - 內部請求照舊：沒有 requestContext.http 的事件仍然交給任務服務的內部 API
 
 打包服務（routes.packages）的測試把事件交給打包服務的入口（Backend.handle_event_at(Entry.PACKAGER, ...)），涵蓋：
-- 九種結果：範例表 Package route responses 的九列，狀態碼與內容等於表中列的值；建立或重用打包、派送 worker、
+- 十種結果：範例表 Package route responses 的十列，狀態碼與內容等於表中列的值；建立或重用打包、派送 worker、
   呼叫任務服務的次數也都斷言；只有 GET 路由多帶 Cache-Control: no-store
 - 任務服務忙碌：任務服務被節流時回 503，沒有建立打包、沒有派送 worker
 - 被擋下的請求：請求內容不合格、識別碼缺少或不是字串，都回 400，不讀寫 S3、不呼叫任何 Lambda
 - Cache-Control 不外漏：GET 路由的回應帶它，同一個行程之後的 POST 路由回應不帶
 - 其他錯誤：讀打包文件時 S3 拒絕存取，這次呼叫以例外結束，不回 HTTP 回應
 - 未知路由：routeKey 不認得（或不是字串）回 404，沒有讀 S3，並留下一筆 http_route_unknown 紀錄
-- 內部 API：路由送給內部 API 的請求帶著請求的 job_id 與 indices（或 package_id）；內部 API 回 bad_request 時拋出 ServiceInvocationError；
-  worker 事件與內部請求仍照舊處理
+- 打包規則：路由直接呼叫 packager.service 的 request_package 與 get_status，交給它們請求的 job_id、原樣的 indices 與 context
+  （或 package_id）
+- 入口分辨事件種類：HTTP 請求即使帶著 op 欄位也照樣走路由（回 404 與 http_route_unknown，不是被忽略）；
+  事件同時像 HTTP 請求又帶 _async_worker 時，先當成 worker 事件（被忽略的 worker 事件與其他不屬於打包服務的事件，
+  由 tests/test_packager_service.py 驗證）
 
 S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS。時間一律用固定時鐘。
 """
@@ -49,9 +52,7 @@ from flow_wiring import (
 
 import helper
 import routes.packages as package_routes
-import workers
-from data_models import PackagerOperation
-from packager import api as packager_api
+from packager import service as package_service
 from packager.selection import cache_key as package_cache_key
 from response_builder import CORS_HEADERS
 
@@ -599,6 +600,8 @@ PACKAGE_FAILURE_MESSAGE = "部分圖片下載失敗"
 INVALID_INDICES_MESSAGE = "照片選擇格式錯誤，請重新選擇照片後再試一次。"
 # 錯誤訊息：AI 任務還在處理中，不能打包
 AI_PROCESSING_MESSAGE = "AI 解析尚未完成，請稍後再試。"
+# 錯誤訊息：AI 任務的資料格式錯誤（期限讀不懂），無法打包
+AI_PACKAGE_MALFORMED_MESSAGE = "AI 任務資料格式錯誤，無法打包。"
 # 錯誤訊息：找不到指定的打包
 PACKAGE_NOT_FOUND_MESSAGE = "打包任務不存在"
 # 錯誤訊息：打包服務或任務服務沒有並行名額
@@ -613,6 +616,8 @@ PACKAGE_ID_MARK = "<新建立的打包 ID>"
 DOWNLOAD_URL_MARK = "<新簽發的下載網址>"
 # 打包服務忽略不負責的 worker 事件時印出的紀錄的事件名稱
 IGNORED_WORKER_EVENT = "worker_event_ignored"
+# 打包服務忽略不屬於它的事件（例如內部請求）時印出的紀錄的事件名稱；HTTP 請求不該留下它
+IGNORED_EVENT = "event_ignored"
 # 代表「事件裡根本沒有 pathParameters 這個欄位」的標記：不能用 None，因為 pathParameters 是 null 是另一種情況
 PATH_PARAMETERS_ABSENT = object()
 
@@ -663,6 +668,11 @@ def seed_completed_job(backend: Backend):
 def seed_processing_ai_job(backend: Backend):
     """放入還在處理中、期限還沒到的 AI 任務"""
     backend.s3.seed_json(job_key(JOB_ID), build_ai_job(expires_at=EXPIRES_AT))
+
+
+def seed_malformed_ai_job(backend: Backend):
+    """放入還在處理中、但期限讀不懂的 AI 任務：任務服務無法判斷它能不能打包"""
+    backend.s3.seed_json(job_key(JOB_ID), build_ai_job(expires_at="soon"))
 
 
 def seed_processing_package(backend: Backend):
@@ -820,8 +830,8 @@ class PackageRouteCase:
     is_status_route: bool = False
 
 
-# 範例表「Package route responses」的九列，順序與 spec 相同：
-# 前五列是 POST /api/packages，後四列是 GET /api/packages/{package_id}
+# 範例表「Package route responses」的十列，順序與 spec 相同：
+# 前六列是 POST /api/packages，後四列是 GET /api/packages/{package_id}
 PACKAGE_ROUTE_CASES = (
     PackageRouteCase(
         name="new_package_for_completed_job",
@@ -868,6 +878,14 @@ PACKAGE_ROUTE_CASES = (
         event=create_event({"job_id": JOB_ID}),
         status_code=409,
         body={"error": AI_PROCESSING_MESSAGE},
+        job_service_calls=1,
+    ),
+    PackageRouteCase(
+        name="malformed_ai_job",
+        arrange=seed_malformed_ai_job,
+        event=create_event({"job_id": JOB_ID}),
+        status_code=500,
+        body={"error": AI_PACKAGE_MALFORMED_MESSAGE},
         job_service_calls=1,
     ),
     PackageRouteCase(
@@ -951,7 +969,7 @@ class PackageRouteResponseTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / Answer the package routes
     # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_package_routes_answer_each_stored_state(self):
-        """九列各用一個全新的後端：回應的狀態碼與內容等於表中列的值，建立或重用打包、派送 worker 與呼叫任務服務的次數也符合
+        """十列各用一個全新的後端：回應的狀態碼與內容等於表中列的值，建立或重用打包、派送 worker 與呼叫任務服務的次數也符合
 
         - 建立打包（第 1 列）：新打包 ID 是 UUID，寫入打包文件與快取索引（依這個順序，快取鍵是 job_id 加 indices 算出來的），
           派送一個 worker：打包服務以自己的 ARN 做 Event 呼叫，事件帶新打包 ID、job_id 與 indices
@@ -1362,23 +1380,6 @@ class PackageStorageFailureTests(unittest.TestCase):
         self.assertEqual(self.backend.s3.written_keys(), [])
         self.assertEqual(self.backend.lambda_client.invocations, [])
 
-    # spectra-scenario: backend-image-packaging / End the invocation when storage fails
-    def test_denied_job_read_ends_the_invocation_with_an_error(self):
-        """建立打包時，任務服務讀任務遇到 AccessDenied：任務服務以函式錯誤結束，POST 路由拋出 ServiceInvocationError
-
-        任務服務只被呼叫一次，沒有重試，沒有查快取、建立打包，也沒有派送 worker。
-        """
-        seed_completed_job(self.backend)
-        self.backend.s3.fail("get_object", job_key(JOB_ID), "AccessDenied", 403)
-
-        with self.assertRaises(workers.ServiceInvocationError):
-            call_packaging_service(self.backend, create_event({"job_id": JOB_ID, "indices": [0]}))
-
-        sync_calls = self.backend.lambda_client.sync_invocations
-        self.assertEqual([call.function_name for call in sync_calls], [JOB_SERVICE_FUNCTION_NAME])
-        self.assertEqual(self.backend.s3.written_keys(), [])
-        self.assertEqual(self.backend.lambda_client.invocations, [])
-
 
 class PackageUnknownRouteTests(unittest.TestCase):
     """打包服務收到不認得的路由：回 404、不讀 S3、留下 http_route_unknown 紀錄"""
@@ -1477,32 +1478,21 @@ class PackageUnknownRouteTests(unittest.TestCase):
                 )
 
 
-# 內部 API 回傳的、路由無法轉成 HTTP 回應的結果：bad_request、不認得的錯誤代號，以及形狀不對的結果；
-# 每一列是子測試名稱與內部 API 回傳的結果
-UNUSABLE_INTERNAL_RESULTS = (
-    ("bad_request", {"ok": False, "error": {"code": "bad_request", "message": "x", "retryable": False}}),
-    ("unknown_code", {"ok": False, "error": {"code": "internal", "message": "x", "retryable": False}}),
-    ("ok_missing", {"package": {"package_id": STORED_PACKAGE_ID, "status": "processing"}}),
-    ("error_is_a_string", {"ok": False, "error": "not_found"}),
+# 打包規則（packager.service）回傳的固定打包樣貌：處理中，不適用的欄位照規則是 None 與 0
+FIXED_PACKAGE_VIEW = package_service.PackageView(
+    package_id=STORED_PACKAGE_ID,
+    status="processing",
+    download_url=None,
+    file_count=0,
+    file_size=0,
+    error=None,
 )
+# 打包規則的 request_package 回傳的固定成功結果：新建立（沒有命中快取）、處理中
+FIXED_REQUEST_OUTCOME = package_service.PackageRequestResult(cached=False, package=FIXED_PACKAGE_VIEW)
 
-# 內部 API 回傳的固定打包內容：處理中、不適用的欄位照規則是 None 與 0
-FIXED_PACKAGE = {
-    "package_id": STORED_PACKAGE_ID,
-    "status": "processing",
-    "download_url": None,
-    "file_count": 0,
-    "file_size": 0,
-    "error": None,
-}
-# request_package 的固定成功結果：新建立、處理中
-FIXED_REQUEST_RESULT = {"ok": True, "cached": False, "package": FIXED_PACKAGE}
-# get_package 的固定成功結果：處理中
-FIXED_GET_RESULT = {"ok": True, "package": FIXED_PACKAGE}
-
-# 建立打包的請求內容裡，indices 的各種寫法（其他欄位一律是 job_id），以及送給內部 API 的 indices 應有的值：
-# 不合法的值也原樣轉交，由打包規則判斷；沒帶或是 null 時送 None，代表打包全部照片。
-# 每一列是子測試名稱、請求內容裡 job_id 以外的欄位，以及內部請求的 indices
+# 建立打包的請求內容裡，indices 的各種寫法（其他欄位一律是 job_id），以及交給打包規則的 indices 應有的值：
+# 不合法的值也原樣轉交，由打包規則判斷；沒帶或是 null 時交 None，代表打包全部照片。
+# 每一列是子測試名稱、請求內容裡 job_id 以外的欄位，以及交給打包規則的 indices
 FORWARDED_INDICES_FIELDS = (
     ("missing", {}, None),
     ("null", {"indices": None}, None),
@@ -1514,75 +1504,44 @@ FORWARDED_INDICES_FIELDS = (
 )
 
 
-class PackageInternalApiTests(unittest.TestCase):
-    """路由與內部 API 的銜接，以及加入 HTTP 路由之後，入口對其他事件的處理仍照舊"""
+class PackageRouteEntryTests(unittest.TestCase):
+    """打包路由與打包規則的銜接，以及入口分辨事件種類的順序（worker 事件先於 HTTP 判斷，HTTP 請求不看 op 欄位）"""
 
     def setUp(self):
         """固定時間在任務建立的時間，並換上全部替身"""
         freeze_time(self, CREATED_AT)
         self.backend = install_backend_fakes(self)
 
-    def test_create_route_sends_the_job_id_and_indices_to_the_internal_api(self):
-        """建立打包時，路由送給內部 API 的請求只有 op、job_id 與 indices，context 原樣交給內部 API
+    def test_create_route_sends_the_job_id_and_indices_to_the_package_rules(self):
+        """建立打包時，路由呼叫打包規則 request_package，交給它的只有 job_id、indices 與 context
 
-        indices 原樣轉交（沒帶或是 null 時是 None，不合法的內容也不改寫）；請求內容裡其他欄位不會被帶進內部請求。
+        indices 原樣轉交（沒帶或是 null 時是 None，不合法的內容也不改寫），由打包規則驗證；請求內容裡其他欄位不會被帶進去。
         """
         context = packager_context()
         for name, fields, expected_indices in FORWARDED_INDICES_FIELDS:
             with self.subTest(case_name=name):
                 event = create_event({"job_id": JOB_ID, "blog_url": BLOG_URL, **fields})
 
-                with mock.patch.object(packager_api, "handle_request", return_value=FIXED_REQUEST_RESULT) as handler:
+                with mock.patch.object(package_service, "request_package", return_value=FIXED_REQUEST_OUTCOME) as rules:
                     response = package_routes.handle_http_event(event, context)
 
                 self.assertEqual(response["statusCode"], 202)
-                handler.assert_called_once()
-                internal_request, passed_context = handler.call_args.args
-                self.assertEqual(
-                    internal_request,
-                    {"op": PackagerOperation.REQUEST_PACKAGE, "job_id": JOB_ID, "indices": expected_indices},
-                )
+                rules.assert_called_once()
+                passed_job_id, passed_indices, passed_context = rules.call_args.args
+                self.assertEqual(passed_job_id, JOB_ID)
+                self.assertEqual(passed_indices, expected_indices)
                 self.assertIs(passed_context, context)
 
-    def test_status_route_sends_the_package_id_to_the_internal_api(self):
-        """查詢打包時，路由送給內部 API 的請求只有 op 與 package_id，context 原樣交給內部 API"""
-        context = packager_context()
-
-        with mock.patch.object(packager_api, "handle_request", return_value=FIXED_GET_RESULT) as handler:
-            response = package_routes.handle_http_event(status_event(STORED_PACKAGE_ID), context)
+    def test_status_route_sends_the_package_id_to_the_package_rules(self):
+        """查詢打包時，路由呼叫打包規則 get_status，交給它的只有 package_id"""
+        with mock.patch.object(package_service, "get_status", return_value=FIXED_PACKAGE_VIEW) as rules:
+            response = package_routes.handle_http_event(status_event(STORED_PACKAGE_ID), packager_context())
 
         self.assertEqual(response["statusCode"], 200)
-        handler.assert_called_once()
-        internal_request, passed_context = handler.call_args.args
-        self.assertEqual(internal_request, {"op": PackagerOperation.GET_PACKAGE, "package_id": STORED_PACKAGE_ID})
-        self.assertIs(passed_context, context)
+        rules.assert_called_once_with(STORED_PACKAGE_ID)
 
-    def test_unusable_internal_result_ends_the_invocation_with_an_error(self):
-        """內部 API 回 bad_request、不認得的錯誤代號，或形狀不對的結果：兩條路由都拋出 ServiceInvocationError
-
-        這次呼叫以函式錯誤結束，不把內部訊息回給使用者。
-        """
-        events = (("create", create_event({"job_id": JOB_ID})), ("status", status_event(STORED_PACKAGE_ID)))
-        for result_name, result in UNUSABLE_INTERNAL_RESULTS:
-            for route_name, event in events:
-                with self.subTest(result=result_name, route=route_name):
-                    with mock.patch.object(packager_api, "handle_request", return_value=result) as handler:
-                        with self.assertRaises(workers.ServiceInvocationError):
-                            self.backend.handle_event_at(Entry.PACKAGER, event)
-
-                    handler.assert_called_once()
-
-    def test_internal_request_still_goes_to_the_internal_api(self):
-        """不是 HTTP 請求的事件（{"op": "get_package", ...}）照舊交給內部 API：回 ok 與打包內容，不是 HTTP 回應"""
-        seed_processing_package(self.backend)
-
-        result = self.backend.handle_event_at(Entry.PACKAGER, {"op": "get_package", "package_id": STORED_PACKAGE_ID})
-
-        self.assertEqual(result, FIXED_GET_RESULT)
-        self.assertEqual(unknown_route_entries(), [])
-
-    def test_http_event_with_internal_fields_is_not_an_internal_request(self):
-        """HTTP 請求即使事件裡剛好也有 op 與 package_id 欄位，仍當成 HTTP 請求處理（回 404），不當成內部請求"""
+    def test_http_event_with_op_fields_is_still_an_http_request(self):
+        """HTTP 請求即使事件裡剛好也有 op 與 package_id 欄位，仍當成 HTTP 請求處理（回 404），不會被當成要忽略的事件"""
         seed_processing_package(self.backend)
         event = api_request({}, path=PHOTOS_PATH, method="POST")
         event.update({"op": "get_package", "package_id": STORED_PACKAGE_ID})
@@ -1593,6 +1552,7 @@ class PackageInternalApiTests(unittest.TestCase):
         self.assertEqual(response_body(response), {"error": f"未知的路徑: {PHOTOS_PATH}"})
         self.assertEqual(self.backend.s3.calls, [], "當成 HTTP 請求處理時，不該讀任何 S3 物件")
         self.assertEqual(len(event_json_lines(output, UNKNOWN_ROUTE_EVENT)), 1)
+        self.assertEqual(event_json_lines(output, IGNORED_EVENT), [])
 
     def test_worker_event_is_handled_before_the_http_check(self):
         """事件同時像 HTTP 請求又帶 _async_worker 時，先當成 worker 事件：交給 worker 分派，不走路由

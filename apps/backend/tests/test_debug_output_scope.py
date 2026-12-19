@@ -8,12 +8,13 @@
 - Record a summary of each event in the photo function：照片函式的入口只記一筆事件摘要，不記事件本身。
   範例表四種事件各跑一個子測試，確認 log list 的第一筆是摘要、含表中的值、不含事件的其他欄位，而且沒有第二筆摘要。
   範例表的 worker 事件刻意用照片函式會忽略的類型（package、7）：照片函式執行擷取 worker 時，worker 開始就會清空 log list，
-  第一筆摘要會被清掉，所以這裡不用 photos。HTTP 那一列照片函式會把事件轉給任務服務，所以把任務服務換成替身
-  （flow_wiring.stand_in_for_job_service_http_events），照片函式的 log list 才只取決於它自己。
-- Keep request contents out of debug output：開著 DEBUG_MODE，帶著帳號 ID、使用者的 IP 與標頭、本文標記的請求經照片函式
-  （轉送到真的任務服務）與打包服務處理，標準輸出全文與收集的 log list 都不含這些標記。
-  照片函式那一列也確認請求真的被處理（回 202、任務建立、擷取 worker 派送一次），測試才不是空轉；
-  任務服務的入口另外包一層，把它自己收集的 log list 也記下來檢查。
+  第一筆摘要會被清掉，所以這裡不用 photos。HTTP 與清單那兩列照片函式也一律忽略，所以四列的入口回傳值都是 None，
+  log list 只取決於照片函式自己，不需要任務服務替身。
+- Keep request contents out of debug output：開著 DEBUG_MODE，帶著帳號 ID、使用者的 IP 與標頭、本文標記的請求
+  送給任務服務、照片函式與打包服務，標準輸出全文與收集的 log list 都不含這些標記（範例表三列）：
+  任務服務那一列是 API Gateway 直接送來的 POST /api/photos，先確認請求真的被處理（回 202、任務建立、擷取 worker 派送一次），
+  測試才不是空轉；照片函式那一列是同一個事件，照片函式忽略它，回 None、印一行 event_ignored；
+  打包服務那一列先確認回 202、建立打包並派送打包 worker。
 
 另外有一個補充測試（不屬於任何 scenario）：事件摘要的函式面對任何型別、任何奇怪內容的事件都不拋出例外，
 而且一定是一行、能以 UTF-8 編碼的文字。
@@ -29,19 +30,16 @@ import unittest
 from typing import Any, NamedTuple
 from unittest import mock
 
-from flow_fakes import api_request, response_body
+from flow_fakes import api_request, event_json_lines, response_body
 from flow_wiring import (
     EXTRACTION_FUNCTION_NAME,
-    JOB_SERVICE_FUNCTION_NAME,
     Backend,
     Entry,
     install_backend_fakes,
-    stand_in_for_job_service_http_events,
 )
 
 import app
 import helper
-import job_service_app
 
 # 事件帶的帳號 ID（requestContext.accountId）：標準輸出與 log list 都不該出現它
 ACCOUNT_ID = "123456789012"
@@ -69,6 +67,8 @@ JOB_CREATED_AT = 1_699_999_000
 DEBUG_MODE_ENVIRONMENT = {"DEBUG_MODE": "1"}
 # 事件摘要那一筆紀錄的開頭：照片函式入口記的摘要一定以它開頭，用來數摘要有幾筆
 SUMMARY_PREFIX = "事件摘要："
+# 照片函式忽略不是 worker 事件的事件時，印出的那一行紀錄解析後的內容（spec 範例表第二列：回 None、印一行 event_ignored）
+IGNORED_ENTRY = {"event": "event_ignored", "reason": "not_a_worker_event"}
 # 摘要在 _worker_type 不是字串時寫的說明
 NO_USABLE_TYPE_TEXT = "沒有可用的類型"
 # 範例表第二列的 job_id（worker 事件帶的識別碼，摘要要記它）
@@ -138,12 +138,11 @@ class EventSummaryCase(NamedTuple):
     expected_texts: tuple[str, ...]
     # 摘要裡一定不能有的文字：事件的其他欄位，或表中寫「not」「no」的值
     forbidden_texts: tuple[str, ...]
-    # 入口預期回傳的 HTTP 狀態碼；背景 worker 事件被忽略、沒有回傳值時是 None
-    expected_status_code: int | None
 
 
-# 範例表 Event summaries 的四列。HTTP 那一列回 202 是任務服務替身的回答（照片函式原樣轉回）；
-# 清單那一列不是 API Gateway 事件，找不到路由，回 404；兩個 worker 事件的類型不是 photos，照片函式忽略它們，沒有回傳值
+# 範例表 Event summaries 的四列。照片函式對四種事件都沒有回傳值（回傳 None）：
+# HTTP 與清單那兩列不是 worker 事件，一律忽略並印 event_ignored；兩個 worker 事件的類型不是 photos，照片函式忽略它們，
+# 印 worker_event_ignored
 EVENT_SUMMARY_CASES = (
     EventSummaryCase(
         case_name="http_api_event",
@@ -158,28 +157,24 @@ EVENT_SUMMARY_CASES = (
             COOKIE_MARKER,
             PATH_PARAMETER_MARKER,
         ),
-        expected_status_code=202,
     ),
     EventSummaryCase(
         case_name="worker_event_with_string_fields",
         event={"_async_worker": True, "_worker_type": "package", "job_id": WORKER_JOB_ID, "note": WORKER_NOTE_MARKER},
         expected_texts=("package", WORKER_JOB_ID),
         forbidden_texts=(WORKER_NOTE_MARKER, "note"),
-        expected_status_code=None,
     ),
     EventSummaryCase(
         case_name="worker_event_with_unusable_fields",
         event={"_async_worker": True, "_worker_type": 7, "job_id": 123},
         expected_texts=(NO_USABLE_TYPE_TEXT,),
         forbidden_texts=("job_id", "123"),
-        expected_status_code=None,
     ),
     EventSummaryCase(
         case_name="list_event",
         event=["not", "an", "object"],
         expected_texts=("list",),
         forbidden_texts=("not", "object"),
-        expected_status_code=404,
     ),
 )
 
@@ -274,22 +269,19 @@ class EventSummaryTest(DebugOutputTestCase):
     def test_record_a_summary_of_each_event_in_the_photo_function(self):
         """範例表四列各跑一個子測試：log list 第一筆是摘要，含表中的值、不含其他欄位，沒有第二筆摘要
 
-        每個子測試都重新安裝替身並把任務服務換成替身（HTTP 事件一律回 HTTP 202），DEBUG_MODE 開著。
-        另外確認摘要有照 helper.debug_print 的規則印到標準輸出，也確認入口的回傳值，才知道事件真的走完了入口。
+        每個子測試都重新安裝替身，DEBUG_MODE 開著。
+        另外確認摘要有照 helper.debug_print 的規則印到標準輸出，也確認入口沒有回傳值（四種事件照片函式都只忽略，不回應），
+        才知道事件真的走完了入口。
         """
         for case in EVENT_SUMMARY_CASES:
             with self.subTest(case_name=case.case_name):
                 backend = install_backend_fakes(self)
-                stand_in_for_job_service_http_events(backend)
                 helper.clear_logs()
 
                 result, printed = self.call_with_debug_mode(backend, Entry.PHOTO, case.event)
                 logs = helper.get_logs()
 
-                if case.expected_status_code is None:
-                    self.assertIsNone(result)
-                else:
-                    self.assertEqual(result["statusCode"], case.expected_status_code)
+                self.assertIsNone(result)
                 self.assertGreaterEqual(len(logs), 1)
                 summary = logs[0].get("message")
                 self.assertIsInstance(summary, str, "第一筆紀錄應該是 debug_print 記下的摘要")
@@ -329,30 +321,18 @@ class DescribeEventSafetyTest(unittest.TestCase):
 
 
 class RequestContentsTest(DebugOutputTestCase):
-    """請求內容不會被印進標準輸出，也不會被收進 log list：照片函式（連同轉送的任務服務）與打包服務"""
+    """請求內容不會被印進標準輸出，也不會被收進 log list：任務服務、照片函式（忽略事件）與打包服務"""
 
-    def capture_job_service_logs(self) -> list[dict]:
-        """包住任務服務的入口，回傳一份清單：每次入口結束時，把它當時用的 log 清單內容追加進去
+    def build_photo_submission_event(self) -> dict:
+        """組出範例表第 1、2 列的事件：帶帳號 ID、使用者的 IP、標頭標記，本文是帶標記的文章網址與有效的 Idempotency-Key
 
-        Lambda 替身執行任務服務的處理函式時，會先換上任務服務自己的 log 清單（不然它入口的清空會清掉呼叫端的紀錄），
-        處理函式再呼叫 job_service_app.lambda_handler。這裡把那個入口包一層：返回或拋出例外時，
-        在換回呼叫端的清單之前，把任務服務自己記下的紀錄記下來。測試結束時自動還原。
-
-        Returns:
-            任務服務自己記下的紀錄，依發生順序排列；一開始是空的
+        任務服務收到它會建立任務並派送擷取 worker，照片函式收到同一個事件則忽略它。
         """
-        captured: list[dict] = []
-        real_handler = job_service_app.lambda_handler
-
-        def capturing_handler(event, context):
-            """呼叫真正的入口，不論返回或拋出例外，結束時都把任務服務自己的 log 清單內容記下來"""
-            try:
-                return real_handler(event, context)
-            finally:
-                captured.extend(helper.get_logs())
-
-        self.enterContext(mock.patch.object(job_service_app, "lambda_handler", new=capturing_handler))
-        return captured
+        return build_request_event(
+            {"blog_url": SUBMITTED_BLOG_URL},
+            path="/api/photos",
+            extra_headers={"Idempotency-Key": IDEMPOTENCY_KEY},
+        )
 
     def assert_no_request_contents(self, printed: str, collected_logs: dict[str, list[dict]], body_marker: str):
         """檢查標準輸出全文與每一份收集的 log list 都不含帳號 ID、使用者的 IP、標頭標記與這一列的本文標記
@@ -372,24 +352,20 @@ class RequestContentsTest(DebugOutputTestCase):
 
     # spectra-scenario: backend-api-routes / Keep request contents out of debug output
     # spectra-scenario: backend-api-routes / Keep request contents out of debug output / Events that carry request contents
-    def test_keep_request_contents_out_of_debug_output_when_the_photo_function_forwards_a_submission(self):
-        """POST /api/photos 經照片函式轉送給真的任務服務：標準輸出全文與兩支函式的 log list 都不含請求內容
+    def test_keep_request_contents_out_of_debug_output_in_the_job_service(self):
+        """POST /api/photos 直接送給任務服務入口：標準輸出全文與任務服務的 log list 都不含請求內容
 
-        事件帶帳號 ID、x-forwarded-for 的 IP、標頭標記，本文是帶標記的文章網址與有效的 Idempotency-Key。
-        Lambda 替身接上真的任務服務入口：任務建立、擷取 worker 派送一次，所以任務服務也處理了這個事件。
-        先確認這些事實再檢查標記，測試才不會因為請求根本沒被處理而空過。
+        API Gateway 的 POST /api/photos 直接交給任務服務。事件帶帳號 ID、x-forwarded-for 的 IP、標頭標記，
+        本文是帶標記的文章網址與有效的 Idempotency-Key。
+        先確認請求真的被處理（回 202、任務建立且保存的網址帶著本文標記、擷取 worker 派送一次、沒有同步呼叫任何函式），
+        再檢查標記，測試才不會因為請求根本沒被處理而空過。任務服務處理成功的提交不印 debug 訊息，所以標準輸出與 log list
+        可能是空的；這是允許的，需求只要求標記不出現。
         """
         backend = install_backend_fakes(self)
-        job_service_logs = self.capture_job_service_logs()
-        event = build_request_event(
-            {"blog_url": SUBMITTED_BLOG_URL},
-            path="/api/photos",
-            extra_headers={"Idempotency-Key": IDEMPOTENCY_KEY},
-        )
         helper.clear_logs()
 
-        response, printed = self.call_with_debug_mode(backend, Entry.PHOTO, event)
-        photo_logs = helper.get_logs()
+        response, printed = self.call_with_debug_mode(backend, Entry.JOB_SERVICE, self.build_photo_submission_event())
+        job_service_logs = helper.get_logs()
 
         # 請求真的被處理：回 202、任務由任務服務建立（保存的網址帶著本文標記）、擷取 worker 剛好派送一次
         self.assertEqual(response["statusCode"], 202)
@@ -400,18 +376,36 @@ class RequestContentsTest(DebugOutputTestCase):
         self.assertEqual(len(dispatches), 1)
         self.assertEqual(dispatches[0].function_name, EXTRACTION_FUNCTION_NAME)
         self.assertEqual(dispatches[0].payload["job_id"], IDEMPOTENCY_KEY)
-        # 任務服務真的被呼叫過，而且 DEBUG_MODE 真的開著：照片函式至少記下摘要，標準輸出有 [DEBUG] 的行
-        self.assertEqual(
-            [call.function_name for call in backend.lambda_client.sync_invocations], [JOB_SERVICE_FUNCTION_NAME]
-        )
-        self.assertGreaterEqual(len(photo_logs), 1)
-        self.assertIn("[DEBUG] ", printed)
+        self.assertEqual(backend.lambda_client.sync_invocations, [])
 
-        self.assert_no_request_contents(
-            printed,
-            {"照片函式": photo_logs, "任務服務": job_service_logs},
-            PHOTO_BODY_MARKER,
-        )
+        self.assert_no_request_contents(printed, {"任務服務": job_service_logs}, PHOTO_BODY_MARKER)
+
+    # spectra-scenario: backend-api-routes / Keep request contents out of debug output
+    # spectra-scenario: backend-api-routes / Keep request contents out of debug output / Events that carry request contents
+    def test_keep_request_contents_out_of_debug_output_when_the_photo_function_ignores_the_event(self):
+        """同一個 POST /api/photos 事件送給照片函式：回 None、印剛好一行 event_ignored，標準輸出與 log list 都不含請求內容
+
+        照片函式只記一筆事件摘要與 event_ignored，不呼叫任何函式、不讀寫 S3。先確認這些事實，
+        並確認 DEBUG_MODE 真的開著（標準輸出有 [DEBUG] 的摘要行），再檢查標記，測試才不會空過。
+        """
+        backend = install_backend_fakes(self)
+        helper.clear_logs()
+
+        result, printed = self.call_with_debug_mode(backend, Entry.PHOTO, self.build_photo_submission_event())
+        photo_logs = helper.get_logs()
+
+        # 事件被忽略：回 None、剛好一行 event_ignored，沒有 S3 呼叫，也沒有任何函式呼叫
+        self.assertIsNone(result)
+        ignored_lines = event_json_lines(printed, "event_ignored")
+        self.assertEqual([json.loads(line) for line in ignored_lines], [IGNORED_ENTRY])
+        self.assertEqual(backend.s3.calls, [])
+        self.assertEqual(backend.lambda_client.sync_invocations, [])
+        self.assertEqual(backend.lambda_client.invocations, [])
+        # DEBUG_MODE 真的開著：照片函式記下事件摘要與 event_ignored，標準輸出有 [DEBUG] 的摘要行
+        self.assertEqual(len(photo_logs), 2)
+        self.assertIn(f"[DEBUG] {SUMMARY_PREFIX}", printed)
+
+        self.assert_no_request_contents(printed, {"照片函式": photo_logs}, PHOTO_BODY_MARKER)
 
     # spectra-scenario: backend-api-routes / Keep request contents out of debug output
     # spectra-scenario: backend-api-routes / Keep request contents out of debug output / Events that carry request contents
