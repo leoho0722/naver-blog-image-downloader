@@ -747,7 +747,7 @@ tests:
 ---
 ### Requirement: Python can look up a stable AI extraction result
 
-The Go backend SHALL create, claim, and finish AI jobs only through the job service, which stores them as S3 task documents that the job status route and the package routes read. AI jobs SHALL record `parser: "ai"` and `expires_at` as UTC Unix seconds. Existing jobs without the AI marker SHALL remain readable. The job status route `GET /api/jobs/{job_id}`, which the job service answers, SHALL return the stored processing, completed, or failed state. On observing an expired processing AI job, the job service, whether it serves a Go submission, claim, or worker result, a job status request, or a package request, SHALL persist failure through a conditional transition from processing. The Go worker SHALL stop extraction before the deadline, and the job service SHALL compare the deadline with the time at which it stores a worker result. A worker retry or late result SHALL NOT replace a persisted terminal state. On a conflicting write, the job service SHALL read the stored state before deciding its next transition or response. When repeated write conflicts prevent the job status route from settling an expired job, it SHALL return HTTP 503 with an `error` message. When an AI job document has malformed AI fields, the job status route SHALL return HTTP 500 with an `error` message. The job service SHALL NOT let either condition escape as an unhandled Lambda error.
+The Go backend SHALL create, claim, and finish AI jobs only through the job service, which stores them as S3 task documents that the job status route and the package routes read. AI jobs SHALL record `parser: "ai"` and `expires_at` as UTC Unix seconds. Jobs without the AI marker SHALL remain readable through the job status route when they are `completed` or `failed`, or `processing` with an integer `expires_at`; a `processing` job without the AI marker whose `expires_at` is missing, is not an integer, or is a boolean SHALL be answered as malformed job data, as the `backend-job-service` requirement "The job service answers the job status route" describes. The job status route `GET /api/jobs/{job_id}`, which the job service answers, SHALL return the stored processing, completed, or failed state. On observing an expired processing AI job, the job service, whether it serves a Go submission, claim, or worker result, a job status request, or a package request, SHALL persist failure through a conditional transition from processing. The Go worker SHALL stop extraction before the deadline, and the job service SHALL compare the deadline with the time at which it stores a worker result. A worker retry or late result SHALL NOT replace a persisted terminal state. On a conflicting write, the job service SHALL read the stored state before deciding its next transition or response. When repeated write conflicts prevent the job status route from settling an expired job, it SHALL return HTTP 503 with an `error` message. When an AI job document has malformed AI fields, the job status route SHALL return HTTP 500 with an `error` message. The job service SHALL NOT let either condition escape as an unhandled Lambda error.
 
 #### Scenario: Poll an AI job through the job status route
 
@@ -793,9 +793,13 @@ The Go backend SHALL create, claim, and finish AI jobs only through the job serv
 
 
 <!-- @trace
-source: 04-forward-photo-submissions-to-job-service
-updated: 2026-12-18
+source: stream-package-zip-and-ci-followups
+updated: 2026-12-20
 code:
+  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-component.yml
+  - .github/workflows/deploy-test.yml
   - .github/workflows/web-ci.yml
   - CLAUDE.md
   - apps/backend-go/CLAUDE.md
@@ -805,11 +809,9 @@ code:
   - apps/backend-go/go.sum
   - apps/backend-go/http.go
   - apps/backend-go/job_service_client.go
-  - apps/backend-go/job_store.go
   - apps/backend-go/main.go
   - apps/backend-go/parser.go
   - apps/backend-go/submission.go
-  - apps/backend-go/submit.go
   - apps/backend-go/worker.go
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
@@ -824,16 +826,18 @@ code:
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/archive.py
+  - apps/backend/src/packager/error_codes.py
+  - apps/backend/src/packager/fetcher.py
+  - apps/backend/src/packager/repository.py
   - apps/backend/src/packager/service.py
+  - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
+  - apps/backend/src/storage/s3.py
   - apps/backend/uv.lock
   - apps/web/.npmrc
   - apps/web/src/lib/api/client.ts
@@ -846,7 +850,9 @@ code:
   - infra/ai-parser.yaml
   - infra/contract/aiparser/doc.go
   - infra/contract/aiparser/paths.go
+  - infra/contract/platform/doc.go
   - infra/contract/platform/paths.go
+  - infra/photo-resources.yaml
 tests:
   - apps/backend-go/dispatch_test.go
   - apps/backend-go/helpers_test.go
@@ -858,7 +864,6 @@ tests:
   - apps/backend-go/parser_test.go
   - apps/backend-go/secret_test.go
   - apps/backend-go/submission_test.go
-  - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
@@ -870,18 +875,37 @@ tests:
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_packaging_error_codes.py
   - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
+  - apps/backend/tests/test_photo_function_entry.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/aiparser/helpers_test.go
+  - infra/contract/platform/api_gateway_test.go
   - infra/contract/platform/exports_test.go
+  - infra/contract/platform/go_handler_path_test.go
   - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/checkout_uv_rules_test.go
+  - infra/contract/workflows/ci_trigger_names_test.go
+  - infra/contract/workflows/deploy_component_test.go
+  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/version_cross_check_behavior_test.go
 -->
 
 ---

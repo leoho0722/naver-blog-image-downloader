@@ -74,6 +74,12 @@
   - 第二條的 `Define no public function URL in the templates` 改寫後，`infra/contract/platform/public_entry_test.go` 的 `TestPlatformTemplatesDefineNoPublicEntryPoints` 與 `infra/contract/shared/public_entry_test.go` 的 `TestSharedTemplatesDefineNoPublicEntryPoints` 都會擋下 `$default`。兩者呼叫 `FindPublicEntryPoints`，`TestPublicEntryDetectorFindsKnownPatterns` 有 `$default` 的樣本，兩個測試檔也已有 `// spectra-scenario: infrastructure-environments / Define no public function URL in the templates` 標記（2026-12-19 確認），所以不改程式。
   - 第三條只改需求文字、改成引用 `backend-job-service`，情境沒變；沒有 AI 標記的任務由 2.1 補的範例列涵蓋。
   - 驗證：`grep -rn "Define no public function URL in the templates" infra/contract` 有結果，`cd infra/contract && go test -race -count=1 . ./shared ./platform` 通過。
+  - 驗證時找出的排除（2026-12-20，`/spectra-verify`）：下面五項是這條需求原樣帶過來、這次沒有改的情境，要在正式環境實際操作才觀察得到，單元測試無法模擬。
+  - spectra-exclude: infrastructure-environments / Keep the production API after adoption | 需要實際匯入並更新正式環境才能觀察；這個 change 沒有改這個情境，以 01-manage-all-environments-with-cloudformation 4.2 的驗收紀錄為證據
+  - spectra-exclude: infrastructure-environments / Detect no drift after adoption | 需要實際匯入正式資源才能執行漂移偵測；這個 change 沒有改這個情境，以 01-manage-all-environments-with-cloudformation 4.1 的漂移偵測紀錄為證據
+  - spectra-exclude: infrastructure-environments / Remove unused public entry points after adoption | 需要實際移除正式資源才能觀察；這個 change 沒有改這個情境，以 01-manage-all-environments-with-cloudformation 4.3 的驗收紀錄為證據
+  - spectra-exclude: infrastructure-environments / Move the production bucket to the photo storage stack | 需要實際把正式儲存桶匯入 photo-storage stack 才能觀察；這個 change 沒有改這個情境，以 move-photo-bucket-to-storage-stack 3.7、3.8 的正式匯入紀錄為證據
+  - spectra-exclude: infrastructure-environments / Move the production bucket to the photo storage stack / Production bucket after the move | 同上一項：要實際搬移正式儲存桶才能觀察，以 move-photo-bucket-to-storage-stack 3.7、3.8 的正式匯入紀錄為證據
 
 ## 3. CI 看守與跨發版線的檢查（#81 本文）
 
@@ -162,6 +168,7 @@
     - `grep -rn "configure-aws-credentials@v5" .github/workflows` 沒有結果，`go test -race -count=1 ./workflows` 通過。
     - 實際執行由 5.2 的 Deploy Test 與 5.4 的 Backend CD 確認。
   - 補記（PR #193 審查後）：Deploy Test 只能從 `main` 執行，5.2 用的是 `main` 上的 v5，驗證不到 v6。v6 改由 5.4 的 Backend CD 確認；Deploy Test、Platform CD 與 Backend Go CD 在合併後下一次執行時確認，寫進 5.5 的結案留言。
+  - Deploy Test 的確認（2026-12-20，使用者要求恢復 Deploy Test）：以 `gh workflow enable deploy-test.yml` 恢復後，用 `main`（`278d875`）執行（run 50509406555，2026-12-19 16:11:33 到 16:19:45 UTC），兩個 job 都成功，四個測試 stack 都更新完成。deploy job 下載的是 `aws-actions/configure-aws-credentials@v6`，以 OIDC 取得憑證成功；沒有 annotation，沒有 Node.js 20 的棄用 warning，只有和 5.4 相同、出現在 `actions/download-artifact@v8` 那一步的 `DEP0005`。Deploy Test 依使用者要求維持啟用。還沒確認 v6 的只剩 Platform CD 與 Backend Go CD，要等它們下一次真的部署。
 
 ## 4. 維運文件（#81 本文）
 
@@ -232,7 +239,7 @@
       - 記憶體：Max Memory Used 貼近 2048 MB，但函式沒有被停掉。同一個執行環境之後一次 79 ms 的狀態查詢也回報 2037 MB，所以這個數字是執行環境的最高水位；推測包含寫入 `/tmp` 的頁面快取（記憶體吃緊時核心可以回收），Python 行程本身用了多少沒有量。
       - 結論：約 2 GB 的打包實測可以完成，上限仍由暫存空間決定。記憶體已貼近上限，依 Risks「接近 2048 MB 時另開 issue」列進 5.5 的後續 issue。合成任務與 ZIP 放在 `jobs/`、`packages/` 底下，儲存桶的生命週期規則 1 天後刪除。
     - 收尾：`test-photo-resources` 沿用分支的模板到合併後（合併後 `main` 的模板與它相同；沒合併的話，下一次 Deploy Test 會以 `main` 的模板改回 512 MB）。Deploy Test 結束後執行 `gh workflow disable deploy-test.yml`。
-- [ ] 5.3 [after: 5.2] 依決策「合併門檻」開 PR（body 寫明合併門檻與推算的打包上限），合併前要完成：
+- [x] 5.3 [after: 5.2] 依決策「合併門檻」開 PR（body 寫明合併門檻與推算的打包上限），合併前要完成：
   - 自動執行 `/code-review high`。
   - 等 Backend CI、Backend Go CI、Platform CI、Infra CI 與 PR AI Review。
   - 只修 🟡 以上與文件寫錯事實的 🟢，其餘記進後續 issue，回覆後 resolve 討論串。
@@ -243,15 +250,36 @@
     - LKAIKit 第二輪：🟡 三個。README 指令區塊的三處例外寫回 design 的決策與 Implementation Contract；演練段落補上 Deploy Test 只能從 `main` 執行、驗證不到 v6；記憶體餘裕和第一輪同一類、沒有減少，依合併門檻回報使用者決定。文件寫錯事實的 🟢：測試 docstring 的「四種」改成五種，Impact 清單依實際 diff 重寫，design 補上 `web-cd.yml` 只加一行檔頭註解。
     - LKAIKit 第三輪：🟡 一個：README 預覽正式變更集用的 head commit 可能少了 `main` 後來的變更，和 CI 測的合併結果不同。已在三個預覽區塊加上 `git merge-base --is-ancestor origin/main` 檢查，沒有包含最新 `main` 就停下來，步驟說明與引用這個做法的段落一起更新；`bash -n`（佔位字換成假值）三個區塊都通過，以 `origin/main~1` 試跑時被擋下。文件寫錯事實的 🟢：`fetcher` 兩處 docstring 改寫 `ImageHostsConfigurationError`；README 的 `jq` 片段註明實際執行時在子 shell 裡；design 的上限改成三者取小並引用補量測；3.11 補記 v6 的確認時機。
     - LKAIKit 第四輪：結論是「🟢 沒有擋合併的問題」。文件寫錯事實的 🟢 三則已修：上傳函式與 spec 的「每一種上傳失敗」限縮成 S3 或 botocore 回報的失敗；`api_gateway_test.go` 的註解補上 Backend Go CD；預覽區塊先以 `git cat-file -e` 確認 commit 在本機，不在時改印 fork PR 的取法，不再誤報成「沒有包含 main」（以不存在的 SHA 試跑時印出正確訊息）。
+    - 記憶體餘裕的決定（使用者，2026-12-19）：依約 2 GB 打包實測成功合併，記憶體貼近上限另開後續 issue（5.5 的第三個 issue）。
+    - LKAIKit 第五輪：結論是「🟢 沒有擋合併的問題」，沒有新的討論串。CI 全部通過，`c94dff6` 以 squash 合併成 `278d875`（15:07:45 UTC）。
     - 記進後續 issue 的 🟢（5.5 開 issue 時列入）：`configure-aws-credentials` 改以 commit SHA 釘選；`StoredZipWriter.__exit__` 在區塊已拋例外時，`close()` 的次生例外會蓋掉原本的例外；寫入與下一批下載序列進行；README 預覽的 fork PR 取不到 head commit、`headRefOid` 與 CI 通過的 commit 之間的時間差，以及 head 與合併結果的差異；只重跑 release 的核對只比對映像 digest；`go_handler_path_test.go` 的 `TestMain` 讓整個套件提前退出；`platformImageInputProblems` 同一問題回報兩次；tomllib 交叉比對沒擋版號尾端的換行；「Store only the worker's own entries」情境擋不住照片函式入口漏清 log；`StoredZipWriter` 的邊界行為沒有單元測試；spec 寫到 `_async_worker` 為 `null`，範例表與測試只涵蓋 `false`；`/tmp` 加大後留意暫存 ZIP 的清理與費用；`test_packaging_flow.py` 觀察暫存目錄時依賴「最後建立的 TemporaryDirectory 就是 worker 的」；README 列出 tag 的指令放進子 shell 後受 `pipefail` 影響；`version_cross_check_behavior_test.go` 假的 `python3` 改用宿主的 PATH。
-- [ ] 5.4 [after: 5.3] 依決策「演練與上線」做正式確認：
+- [x] 5.4 [after: 5.3] 依決策「演練與上線」做正式確認：
   - Backend CD 部署 `backend-v3.0.6` 成功，deploy job 沒有 Node.js 20 的棄用 warning。首次部署在更新 stack 前失敗時，依 Migration Plan 第 5 步以新的 PR 修正並重新觸發，不重跑失敗的 run。
   - 以 `naver-readonly` 確認正式打包服務函式的 `EphemeralStorage` 是 2048 MB。
   - 正式送一篇一般任務與一篇 AI 任務並各打包一次，打包服務的日誌群組沒有錯誤，也沒有 `package_failed`。
   - Platform CD、Backend Go CD 若被觸發，都是略過而不是失敗。
   - 驗證：結果記在本任務下方。
-- [ ] 5.5 [after: 5.4] 更新 issue：
+  - 上線紀錄（2026-12-19 UTC）：
+    - **部署**：合併 commit `278d875` 觸發的四條 CI 都通過。Backend CD run 50502977268 的 Build image、Deploy to production、Release 三個 job 都是 `success`，`backend-v3.0.6` 的 Release 在 15:15:34 發布。`prod-photo-resources` 在 15:11:52 `UPDATE_COMPLETE`，`PythonImageUri` 是 `naver-blog-image-downloader-lambda@sha256:2a6cce00…`。
+    - **v6 與 Node.js 20**：deploy job 下載的是 `aws-actions/configure-aws-credentials@v6`，以 OIDC 取得憑證成功；三個 job 都沒有 annotation，沒有 Node.js 20 的棄用 warning。log 裡有一行 Node 的 `DEP0005`（`Buffer()` 已棄用），出現在 `actions/download-artifact@v8` 那一步，和 v6、Node.js 20 無關。
+    - **暫存空間**：以 `naver-readonly` 確認 `prod-photo-resources-python-packager` 的 `EphemeralStorage` 是 2048 MB（記憶體 2048 MB、逾時 120 秒），照片函式與任務服務函式仍是 512 MB。
+    - **另外兩條 CD**：Platform CD run 50502942614 與 Backend Go CD run 50503003938 都是 `success`，Deploy 與 Release 是 `skipped`，以 notice 說明版號沒有 bump。Backend Go CD 另以 notice 列出 `apps/backend-go` 自 `backend-go-v1.0.10` 以來有 3 個 commit（#176、#177、#191，只改 `CLAUDE.md`、`README.md` 與兩個測試檔），和這次的 PR 無關。
+    - **正式確認**（以 curl 直接呼叫正式 API，API 位址由 `prod-api-gateway` 的輸出組出；15:18:01 到 15:18:34）：
+      - 一般任務（`edament/224238392216`）：`POST /api/photos` 202（3.78 秒，任務服務冷啟動），輪詢 4 次後 `completed`，23 張照片、沒有錯誤。`POST /api/packages` 202，輪詢 1 次後 `completed`：`file_count` 23，`file_size` 82,896,875（change 06 以 `ZIP_DEFLATED` 打包同一篇是 82,847,249，多 49,626 位元組，符合改成不壓縮的預期）。同一組請求再送一次是快取命中：200（0.38 秒）。
+      - AI 任務（`danharutravel/224192039897`）：`POST /api/photos/agent` 202（0.72 秒），輪詢 2 次後 `completed`，8 張照片。打包 202，輪詢 1 次後 `completed`：`file_count` 8，`file_size` 2,925,871（change 06 是 2,920,114）。再送一次是快取命中：200。
+    - **日誌**（`naver-readonly`，正式確認開始前 60 秒到結束後 120 秒，`filter-log-events`）：
+      - 打包服務：38 行、8 次呼叫、冷啟動 2 次；一般任務的打包 worker Duration 2,747.51 ms、Max Memory Used 252 MB。`get_packageable` 6 次都是 `ok`（80 到 124 ms）。`package_failed`、`AccessDenied`、Traceback、`[ERROR]`、`Task timed out`、`Runtime exited`、`image_host_blocked`、`package_log_not_saved`、`event_ignored`、`http_route_unknown` 都是 0。
+      - 照片函式：1 次呼叫（一般任務的擷取 worker，冷啟動），Duration 8,226.21 ms、Max Memory Used 681 MB；`claim` `ok`、`complete` `queued`、`save_extraction_log` `ok`；錯誤類的紀錄都是 0。
+      - 任務服務：20 次呼叫、冷啟動 1 次（Init 2,961.63 ms），最長 Duration 282.81 ms；`job_result_ignored`、`job_result_failed`、`dispatch_failure`、`submit_rejected` 與錯誤類的紀錄都是 0。
+      - Go：2 次呼叫；`create`、`confirm_dispatch`、`claim` 都是 `ok`，`complete` 是 `queued`；錯誤類的紀錄都是 0。
+- [x] 5.5 [after: 5.4] 更新 issue：
   - 在 #71、#81 留下結案說明。說明含 2026-12-19 確認已完成而不需處理的 cfn-lint 遮蔽、推算的打包上限、錯誤代碼對照表，以及 Platform CD、Backend Go CD 與 Deploy Test 下一次執行時要確認 v6 的 action。
   - 開三個後續 issue：必要檢查 job 的單一清單與 Web CI 的 checkout（Non-Goals）；打包逾時時停在 `processing` 並被重試兩次（Risks）；打包服務約 2 GB 的打包 Max Memory Used 達 2037 MB，貼近 2048 MB（Risks，5.2 的補量測）。
   - 關閉 #71、#81；審查移到後續的項目開新 issue。
   - 驗證：`gh issue view 71` 與 `gh issue view 81` 的狀態是 closed，留言連到 PR。
+  - 實作紀錄（2026-12-19）：
+    - #71：本文三項勾選，結案留言寫改動前後的量測、上限約 2 GiB、錯誤代碼對照表與正式確認，連到 PR #193，以 completed 關閉。
+    - 後續 issue：#194（約 2 GB 的打包記憶體最高水位 2037 MB）、#195（打包撞到執行時限時停在 `processing`、Lambda 再重試兩次）、#196（必要檢查 job 的單一清單與 Web CI 的 checkout）。
+    - #81 的留言除了「兩則留言的 6 項」，還有其他 PR 延後到這裡的項目，不在這次範圍。關閉前逐則對照 `main`（`278d875`）盤點：40 則留言拆出 143 項，已解決 24、這次處理 6、已不適用 7，仍待處理約 100 項（已合併重複），連同 5.3 記下的 🟢 一起移到 #197。
+    - #81：本文 16 項勾選，結案留言逐項對照任務編號、寫明 v6 在 Platform CD、Backend Go CD 與 Deploy Test 下一次執行時要確認，以 completed 關閉。
+    - `infra/README.md` 指向這個已知限制的四處（兩處「追蹤在 #81」、兩處「#81 的限制」）改成 #197，和封存一起提交；`apps/backend/CLAUDE.md` 裡「這個問題記在 #81」的歷史出處保留。

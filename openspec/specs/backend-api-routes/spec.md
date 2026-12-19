@@ -282,31 +282,35 @@ The collected log is the module-level list that `helper.get_logs()` returns; `he
 
 #### Scenario: Do not carry entries across invocations
 
-- **GIVEN** the `Idempotency-Key` values A and B
-- **WHEN** the photo function handles the listed earlier invocations and then an HTTP API event for `POST /api/photos` with key B, all in the same process
+- **GIVEN** the job IDs A and B
+- **WHEN** the photo function handles the listed earlier invocations and then the event `{"_async_worker": true, "_worker_type": "package", "job_id": B}`, all in the same process
 - **THEN** `helper.get_logs()` contains no entry that mentions A
-- **AND** the number of entries equals the number the photo function records when it handles only the event with key B
+- **AND** the number of entries equals the number the photo function records when it handles only the event for B
 
 ##### Example: earlier invocations
 
 | Earlier invocations | What they record |
 | --- | --- |
-| three HTTP API events for `POST /api/photos` with key A and the body `{"blog_url": "https://blog.naver.com/user/1"}` | an event summary with the method and the path, and an `event_ignored` entry each |
-| one HTTP API event for `POST /api/unknown` with the body `{"job_id": "A"}` | an event summary with the method and the path, and an `event_ignored` entry |
-| one event `{"_async_worker": true, "_worker_type": "package", "job_id": "A"}` | an event summary carrying `_worker_type` and `job_id`, and a `worker_event_ignored` entry carrying `job_id` |
+| three events `{"_async_worker": true, "_worker_type": "package", "job_id": A}` | an event summary carrying `_worker_type` and `job_id`, and a `worker_event_ignored` entry carrying `job_id`, each |
+| one event `{"_async_worker": true, "_worker_type": "thumbnail", "job_id": A}` | an event summary carrying `_worker_type` and `job_id`, and a `worker_event_ignored` entry carrying `job_id` |
+| one HTTP API event for `POST /api/photos` with the body `{"blog_url": "https://blog.naver.com/user/1"}` | an event summary with the method and the path, and an `event_ignored` entry |
 
 #### Scenario: Store only the worker's own entries in the extraction log
 
-- **GIVEN** a dispatched regular job A whose extraction worker has not run yet
-- **WHEN** the photo function receives three HTTP API events for `POST /api/photos` with the `Idempotency-Key` B and then runs the extraction worker for job A
+- **GIVEN** a dispatched regular job A whose extraction worker has not run yet, and a job ID B
+- **WHEN** the photo function receives three events `{"_async_worker": true, "_worker_type": "package", "job_id": B}` and then runs the extraction worker for job A
 - **THEN** the worker's `save_extraction_log` request for job A carries at least one log entry
 - **AND** no entry in that request mentions B
 
 
 <!-- @trace
-source: 06-retire-photo-function-routes
-updated: 2026-12-19
+source: stream-package-zip-and-ci-followups
+updated: 2026-12-20
 code:
+  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-component.yml
+  - .github/workflows/deploy-test.yml
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
@@ -322,25 +326,29 @@ code:
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
   - apps/backend/src/jobs/submission.py
-  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/archive.py
+  - apps/backend/src/packager/error_codes.py
+  - apps/backend/src/packager/fetcher.py
+  - apps/backend/src/packager/repository.py
   - apps/backend/src/packager/service.py
+  - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
+  - apps/backend/src/storage/s3.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
+  - infra/contract/platform/doc.go
   - infra/photo-resources.yaml
 tests:
   - apps/backend/tests/api.http
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/backend/tests/test_architecture_boundaries.py
@@ -351,20 +359,39 @@ tests:
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packager_service.py
+  - apps/backend/tests/test_packaging_error_codes.py
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_photo_function_entry.py
   - apps/backend/tests/test_photo_job_routes.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_regular_job_submission.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
   - apps/backend/tests/test_workers.py
+  - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/exports_test.go
+  - infra/contract/platform/go_handler_path_test.go
   - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/checkout_uv_rules_test.go
+  - infra/contract/workflows/ci_trigger_names_test.go
+  - infra/contract/workflows/deploy_component_test.go
+  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/version_cross_check_behavior_test.go
 -->
 
 ---

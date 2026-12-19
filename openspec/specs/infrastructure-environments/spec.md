@@ -241,7 +241,7 @@ The production API Gateway, Python Lambda function, its execution role and manag
 #### Scenario: Define no public function URL in the templates
 
 - **WHEN** the shared templates are evaluated with the production parameter files
-- **THEN** they define no `AWS::Lambda::Url`, no `AWS::Lambda::Permission` whose principal is `*`, and no route whose key starts with `ANY `
+- **THEN** they define no `AWS::Lambda::Url`, no `AWS::Lambda::Permission` whose principal is `*`, no route whose key starts with `ANY `, and no route whose key is `$default`
 
 #### Scenario: Detect no drift after adoption
 
@@ -261,14 +261,25 @@ The production API Gateway, Python Lambda function, its execution role and manag
 
 
 <!-- @trace
-source: move-photo-bucket-to-storage-stack
-updated: 2026-12-09
+source: stream-package-zip-and-ci-followups
+updated: 2026-12-20
 code:
+  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
   - .github/workflows/platform-cd.yml
   - .github/workflows/platform-ci.yml
   - apps/backend-go/VERSION
+  - apps/backend/CLAUDE.md
   - apps/backend/pyproject.toml
+  - apps/backend/src/packager/archive.py
+  - apps/backend/src/packager/error_codes.py
+  - apps/backend/src/packager/fetcher.py
+  - apps/backend/src/packager/repository.py
+  - apps/backend/src/packager/worker.py
+  - apps/backend/src/routes/jobs.py
+  - apps/backend/src/storage/s3.py
   - apps/backend/uv.lock
   - infra/README.md
   - infra/ai-parser.yaml
@@ -288,26 +299,43 @@ code:
   - infra/platform/VERSION
   - infra/platform/photo-storage.yaml
 tests:
+  - apps/backend/tests/test_ai_image_download.py
+  - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service.py
+  - apps/backend/tests/test_job_service_writes.py
+  - apps/backend/tests/test_packaging_error_codes.py
+  - apps/backend/tests/test_packaging_flow.py
+  - apps/backend/tests/test_photo_function_entry.py
+  - apps/backend/tests/test_resource_routes.py
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/aiparser/helpers_test.go
   - infra/contract/deletion_test.go
   - infra/contract/platform/api_gateway_test.go
   - infra/contract/platform/exports_test.go
+  - infra/contract/platform/go_handler_path_test.go
   - infra/contract/platform/helpers_test.go
   - infra/contract/platform/photo_storage_test.go
   - infra/contract/platform/public_entry_test.go
   - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
   - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_ci_test.go
   - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/checkout_uv_rules_test.go
+  - infra/contract/workflows/ci_trigger_names_test.go
+  - infra/contract/workflows/deploy_component_test.go
   - infra/contract/workflows/deploy_test_test.go
+  - infra/contract/workflows/helpers_test.go
   - infra/contract/workflows/image_inputs_behavior_test.go
   - infra/contract/workflows/infra_ci_test.go
   - infra/contract/workflows/platform_cd_behavior_test.go
   - infra/contract/workflows/platform_cd_test.go
   - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/version_cross_check_behavior_test.go
 -->
 
 ---

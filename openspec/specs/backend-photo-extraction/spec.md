@@ -711,7 +711,7 @@ tests:
 ---
 ### Requirement: The photo function runs only the extraction worker
 
-The Python photo function (`app.lambda_handler`) SHALL serve no API route. At the start of every invocation it SHALL empty the collected log and then record exactly one summary of the event with `helper.debug_print`, as the `backend-api-routes` requirement "Debug output does not record request contents" describes; it SHALL then hand an event that is a JSON object carrying `_async_worker` to `workers.dispatch`, which runs only the `photos` worker as the requirement "Extraction worker publishes the job result" describes and ignores every other worker type with a `worker_event_ignored` line. Every other event, including an HTTP API event, an event that is not a JSON object, and a JSON object whose `requestContext` is not an object, SHALL be ignored: the function SHALL print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "event_ignored", "reason": "not_a_worker_event"}`, SHALL return `None`, and SHALL NOT raise, read or write any S3 object, or invoke any function. The line SHALL NOT contain any part of the event. The photo function entry and every module it imports, directly or indirectly, SHALL NOT import `router`, any module under `routes`, `request_body`, `response_builder`, `storage`, `jobs.service`, `jobs.repository`, or any module under `packager`.
+The Python photo function (`app.lambda_handler`) SHALL serve no API route. At the start of every invocation it SHALL empty the collected log and then record exactly one summary of the event with `helper.debug_print`, as the `backend-api-routes` requirement "Debug output does not record request contents" describes; it SHALL then hand an event that is a JSON object carrying the key `_async_worker` to `workers.dispatch`, whatever the value of that key, including `false` and `null`. `workers.dispatch` runs only the `photos` worker as the requirement "Extraction worker publishes the job result" describes and ignores every other worker type with a `worker_event_ignored` line. Every other event, including an HTTP API event, an event that is not a JSON object, and a JSON object whose `requestContext` is not an object, SHALL be ignored: the function SHALL print exactly one line with `helper.log_event`, whatever the value of `DEBUG_MODE`, as the JSON object `{"event": "event_ignored", "reason": "not_a_worker_event"}`, SHALL return `None`, and SHALL NOT raise, read or write any S3 object, or invoke any function. The line SHALL NOT contain any part of the event. The photo function entry and every module it imports, directly or indirectly, SHALL NOT import `router`, any module under `routes`, `request_body`, `response_builder`, `storage`, `jobs.service`, `jobs.repository`, or any module under `packager`.
 
 #### Scenario: Ignore events that are not worker events
 
@@ -732,8 +732,15 @@ The Python photo function (`app.lambda_handler`) SHALL serve no API route. At th
 #### Scenario: Keep running the extraction worker
 
 - **GIVEN** a regular job `00000000-0000-4000-8000-000000000061` created by the job service and still `processing`
-- **WHEN** the photo function receives `{"_async_worker": true, "_worker_type": "photos", "job_id": "00000000-0000-4000-8000-000000000061"}`
+- **WHEN** the photo function receives the listed event
 - **THEN** the worker claims the job through the job service and publishes its result, and no `event_ignored` line is printed
+
+##### Example: worker events whatever the marker value
+
+| Event | Notes |
+| --- | --- |
+| `{"_async_worker": true, "_worker_type": "photos", "job_id": "00000000-0000-4000-8000-000000000061"}` | the event the job service dispatches |
+| `{"_async_worker": false, "_worker_type": "photos", "job_id": "00000000-0000-4000-8000-000000000061"}` | only the presence of the key counts, not its value |
 
 #### Scenario: Check the imports of the photo function entry
 
@@ -741,9 +748,13 @@ The Python photo function (`app.lambda_handler`) SHALL serve no API route. At th
 - **THEN** the chain contains no `router`, no module under `routes`, no `request_body`, no `response_builder`, no `storage`, no `jobs.service`, no `jobs.repository`, and no module under `packager`
 
 <!-- @trace
-source: 06-retire-photo-function-routes
-updated: 2026-12-19
+source: stream-package-zip-and-ci-followups
+updated: 2026-12-20
 code:
+  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/deploy-component.yml
+  - .github/workflows/deploy-test.yml
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
@@ -753,37 +764,60 @@ code:
   - apps/backend/src/data_models.py
   - apps/backend/src/job_service_app.py
   - apps/backend/src/jobs/__init__.py
-  - apps/backend/src/packager/api.py
+  - apps/backend/src/packager/archive.py
+  - apps/backend/src/packager/error_codes.py
+  - apps/backend/src/packager/fetcher.py
+  - apps/backend/src/packager/repository.py
   - apps/backend/src/packager/service.py
+  - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
+  - apps/backend/src/storage/s3.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
+  - infra/contract/platform/doc.go
   - infra/photo-resources.yaml
 tests:
   - apps/backend/tests/flow_wiring.py
+  - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_architecture_boundaries.py
   - apps/backend/tests/test_debug_output_scope.py
   - apps/backend/tests/test_extraction_flow.py
   - apps/backend/tests/test_flow_fakes_lambda.py
   - apps/backend/tests/test_http_helpers.py
   - apps/backend/tests/test_invocation_log_scope.py
+  - apps/backend/tests/test_job_service.py
   - apps/backend/tests/test_job_service_client_calls.py
   - apps/backend/tests/test_job_service_packaging.py
+  - apps/backend/tests/test_job_service_writes.py
   - apps/backend/tests/test_packager_service.py
+  - apps/backend/tests/test_packaging_error_codes.py
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_photo_function_entry.py
   - apps/backend/tests/test_photo_job_routes.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
   - apps/backend/tests/test_workers.py
+  - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/exports_test.go
+  - infra/contract/platform/go_handler_path_test.go
   - infra/contract/shared/photo_resources_test.go
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/checkout_uv_rules_test.go
+  - infra/contract/workflows/ci_trigger_names_test.go
+  - infra/contract/workflows/deploy_component_test.go
+  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/version_cross_check_behavior_test.go
 -->
