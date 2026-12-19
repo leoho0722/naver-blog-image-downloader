@@ -47,7 +47,7 @@
 
 **Goals:**
 
-- 暫存空間不再是約 500 MB 的瓶頸：`/tmp` 只放一份 ZIP，暫存空間 2048 MB。能打包的大小是暫存空間與 120 秒執行時限兩者中較小的，由演練量測後寫進 tasks。
+- 暫存空間不再是約 500 MB 的瓶頸：`/tmp` 只放一份 ZIP，暫存空間 2048 MB。能打包的大小是暫存空間、120 秒執行時限與記憶體三者中最小的，由演練量測後寫進 tasks（2026-12-19 實測約 2 GB 的打包可以完成，上限約 2 GiB，由暫存空間決定，見 tasks 5.2）。
 - 打包的非預期失敗只給使用者固定的白話訊息與數字錯誤代碼，例外原文只留在打包 log；維運可以從一定會印出的 `package_failed` 紀錄看出錯誤代碼與它的意思。
 - 完成 #81 本文列出、而且還沒完成的每一項：CI 看守、跨發版線的檢查、維運文件、`configure-aws-credentials` 升級、`$default` 的 spec 文字。
 - 完成 #81 兩則留言的 6 項：spec 文字、測試輔助函式與常數的名稱。
@@ -305,7 +305,7 @@ ZIP 不壓縮。Naver 的照片多是已壓縮的 JPEG，`ZIP_DEFLATED` 幾乎�
 
 - **恢復正式節流**（「AI 費用的緊急關閉」）：恢復前先以 `naver-readonly` 執行 `aws cloudformation get-template --stack-name prod-api-gateway`，讀出 `ApiStage` 的 `RouteSettings`，以部署中的值為準，不以工作目錄的模板為準。
 - **只重跑 release**（「Backend CD」的失敗處理）：重跑前先核對 stack 目前部署的內容（映像參數的 digest；平台看模板）是否就是那個 run 的 commit，以及 tag 與 Release 是否已經存在；已有後續部署時，依歷史發版處理。Platform CD 與 Web CD 的同類段落改成引用這一段。
-- **預覽正式變更集**（三個部署順序章節，以及寫「做法同」的段落）：以 CI 已通過的 head commit 建立乾淨的 worktree（`git worktree add --detach`）執行，並記錄 `git rev-parse HEAD`。
+- **預覽正式變更集**（三個部署順序章節，以及寫「做法同」的段落）：以 CI 已通過的 head commit 建立乾淨的 worktree（`git worktree add --detach`）執行，並記錄 `git rev-parse HEAD`。PR 分支要先包含最新的 `main`（`git merge-base --is-ancestor` 檢查，沒有就停下來），head commit 的內容才等於 CI 測過的合併結果（PR #193 第三輪審查後補上）。
 
 ### spec 文字的修正範圍
 
@@ -356,7 +356,7 @@ ZIP 不壓縮。Naver 的照片多是已壓縮的 JPEG，`ZIP_DEFLATED` 幾乎�
   - ZIP 只存到 scratchpad，以 `unzip -v` 確認項目是 `Stored`、張數與 Web 顯示相同。
 - **紀錄**：
   - 每個打包記錄 `file_size`、worker 的 Duration 與 Max Memory Used，和 #71 的 2026-12-18 基準並列：111 張失敗於 13,744 ms／750 MB，23 張 9,286 ms／351 MB。
-  - 以 111 張的 `file_size` 除以 Duration 算出每秒處理的位元組數，推算 120 秒內能完成的大小，和暫存空間的上限取小，寫成「目前能打包的上限」。這是推算，不是實測 2 GB 的打包。
+  - 以 111 張的 `file_size` 除以 Duration 算出每秒處理的位元組數，推算 120 秒內能完成的大小，和暫存空間的上限取小，寫成「目前能打包的上限」。這是推算，不是實測 2 GB 的打包；PR #193 審查後另以合成的 666 張任務實測約 2 GB 的打包並記錄 Max Memory Used，上限改成暫存空間、執行時限與記憶體三者取小（見 tasks 5.2）。
   - 帳號 ID、API ID、ARN、預先簽名網址一律遮蔽。
 - **停下來的條件**：推算的上限不到約 2 GB 時，回報使用者，依決策「打包服務的執行時限維持 120 秒，演練量測後再決定」處理，使用者決定前不開 PR。
 - **收尾**：演練結束後，以 `main` 的模板把 `test-photo-resources` 改回，或等合併後由下一次 Deploy Test 沿用。在演練任務下方寫明採用哪一個。

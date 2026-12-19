@@ -55,7 +55,7 @@ class ImageHostsConfigurationError(ValueError):
 def get_image_hosts(config_value: str | Collection[str] | None = None) -> frozenset[str]:
     """讀取並驗證所有任務可使用的圖片主機清單
 
-    config_value 是 None 時讀取環境變數 IMAGE_HOSTS（逗號分隔）；環境變數缺少或不合法一律拋出 ValueError，
+    config_value 是 None 時讀取環境變數 IMAGE_HOSTS（逗號分隔）；環境變數缺少或不合法一律拋出 ImageHostsConfigurationError（ValueError 的子類別），
     不會退回成「不檢查」。清單只能從核准的三個主機中挑選，不能新增主機。
     """
     configured_hosts = os.environ.get("IMAGE_HOSTS") if config_value is None else config_value
@@ -171,7 +171,7 @@ async def download_images(
         image_urls (list[str]): 圖片 URL 列表
         write_image (Callable[[str, bytes], None]): 寫出一張圖片的函式，第一個參數是 ZIP 內的檔名，
             第二個參數是圖片的內容；每批下載結束後依相簿順序、對成功的照片各呼叫一次
-        image_hosts: 核准的圖片主機；None 表示讀取環境變數 IMAGE_HOSTS，缺少或不合法時拋出 ValueError，
+        image_hosts: 核准的圖片主機；None 表示讀取環境變數 IMAGE_HOSTS，缺少或不合法時拋出 ImageHostsConfigurationError（ValueError 的子類別），
             不會退回成「不檢查」。所有任務都要檢查，且主機清單的錯誤會在建立用戶端與發出任何請求之前拋出
         client_factory: 建立 HTTP 用戶端的函式，測試時用來換成替身
         album_positions (list[int] | None): 與 image_urls 一一對應、從 1 起算的相簿位置，

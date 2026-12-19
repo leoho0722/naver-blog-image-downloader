@@ -161,6 +161,7 @@
   - 驗證：
     - `grep -rn "configure-aws-credentials@v5" .github/workflows` 沒有結果，`go test -race -count=1 ./workflows` 通過。
     - 實際執行由 5.2 的 Deploy Test 與 5.4 的 Backend CD 確認。
+  - 補記（PR #193 審查後）：Deploy Test 只能從 `main` 執行，5.2 用的是 `main` 上的 v5，驗證不到 v6。v6 改由 5.4 的 Backend CD 確認；Deploy Test、Platform CD 與 Backend Go CD 在合併後下一次執行時確認，寫進 5.5 的結案留言。
 
 ## 4. 維運文件（#81 本文）
 
@@ -240,7 +241,8 @@
     - `/code-review high`：沒有重要問題。
     - LKAIKit 第一輪：🟡 兩個都已修（上傳時連線中斷歸到 `1002`；以約 2 GB 的打包實測記憶體，見 5.2）。文件寫錯事實的 🟢：Impact 清單與 5.2 過時的引用已修；`TestBuildStepConditionProblems` 的第三個反例已在測試裡，補記在 3.5；design「ZIP 改用 ZIP_STORED」的 `writestr` 回填說明查證後是對的（Python 3.12 的 `writestr` 經 `open(zinfo, 'w')` 寫入，寫完回頭改寫 local header），不改。
     - LKAIKit 第二輪：🟡 三個。README 指令區塊的三處例外寫回 design 的決策與 Implementation Contract；演練段落補上 Deploy Test 只能從 `main` 執行、驗證不到 v6；記憶體餘裕和第一輪同一類、沒有減少，依合併門檻回報使用者決定。文件寫錯事實的 🟢：測試 docstring 的「四種」改成五種，Impact 清單依實際 diff 重寫，design 補上 `web-cd.yml` 只加一行檔頭註解。
-    - 記進後續 issue 的 🟢（5.5 開 issue 時列入）：`configure-aws-credentials` 改以 commit SHA 釘選；`StoredZipWriter.__exit__` 在區塊已拋例外時，`close()` 的次生例外會蓋掉原本的例外；寫入與下一批下載序列進行；README 預覽的 fork PR 取不到 head commit、`headRefOid` 與 CI 通過的 commit 之間的時間差，以及 head 與合併結果的差異；只重跑 release 的核對只比對映像 digest；`go_handler_path_test.go` 的 `TestMain` 讓整個套件提前退出；`platformImageInputProblems` 同一問題回報兩次；tomllib 交叉比對沒擋版號尾端的換行；「Store only the worker's own entries」情境擋不住照片函式入口漏清 log。
+    - LKAIKit 第三輪：🟡 一個：README 預覽正式變更集用的 head commit 可能少了 `main` 後來的變更，和 CI 測的合併結果不同。已在三個預覽區塊加上 `git merge-base --is-ancestor origin/main` 檢查，沒有包含最新 `main` 就停下來，步驟說明與引用這個做法的段落一起更新；`bash -n`（佔位字換成假值）三個區塊都通過，以 `origin/main~1` 試跑時被擋下。文件寫錯事實的 🟢：`fetcher` 兩處 docstring 改寫 `ImageHostsConfigurationError`；README 的 `jq` 片段註明實際執行時在子 shell 裡；design 的上限改成三者取小並引用補量測；3.11 補記 v6 的確認時機。
+    - 記進後續 issue 的 🟢（5.5 開 issue 時列入）：`configure-aws-credentials` 改以 commit SHA 釘選；`StoredZipWriter.__exit__` 在區塊已拋例外時，`close()` 的次生例外會蓋掉原本的例外；寫入與下一批下載序列進行；README 預覽的 fork PR 取不到 head commit、`headRefOid` 與 CI 通過的 commit 之間的時間差，以及 head 與合併結果的差異；只重跑 release 的核對只比對映像 digest；`go_handler_path_test.go` 的 `TestMain` 讓整個套件提前退出；`platformImageInputProblems` 同一問題回報兩次；tomllib 交叉比對沒擋版號尾端的換行；「Store only the worker's own entries」情境擋不住照片函式入口漏清 log；`StoredZipWriter` 的邊界行為沒有單元測試；spec 寫到 `_async_worker` 為 `null`，範例表與測試只涵蓋 `false`；`/tmp` 加大後留意暫存 ZIP 的清理與費用。
 - [ ] 5.4 [after: 5.3] 依決策「演練與上線」做正式確認：
   - Backend CD 部署 `backend-v3.0.6` 成功，deploy job 沒有 Node.js 20 的棄用 warning。首次部署在更新 stack 前失敗時，依 Migration Plan 第 5 步以新的 PR 修正並重新觸發，不重跑失敗的 run。
   - 以 `naver-readonly` 確認正式打包服務函式的 `EphemeralStorage` 是 2048 MB。

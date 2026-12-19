@@ -638,7 +638,7 @@ Backend CD（Python）、Backend Go CD 與 Platform CD 各自獨立、可能同�
 
 **預覽正式 stack 的變更清單**（第二與第三個 PR 合併前各做一次）：模板要確定「只改了預期的資源」才合併。**預覽的內容必須是 CI 已通過的那個 commit，不是工作目錄裡的檔案**：工作目錄可能有還沒提交、還沒通過 CI 的改動，預覽出來的清單就和之後合併、部署的內容對不上。做法：
 
-1. 先確認這個 PR 的 CI 全部通過，而且通過的就是目前的 head commit（`gh pr checks <PR 編號>`）；PR 又推了新的 commit，就等新的 CI 通過再預覽。
+1. 先確認這個 PR 的 CI 全部通過，而且通過的就是目前的 head commit（`gh pr checks <PR 編號>`）；PR 又推了新的 commit，就等新的 CI 通過再預覽。PR 分支還要已包含最新的 `main`（指令區塊以 `git merge-base --is-ancestor` 檢查，沒有就停下來）：`pull_request` 觸發的 CI 測的是 PR 合併進 `main` 的結果，分支已包含 `main` 時，head commit 的內容就等於那個合併結果；沒有的話，先把 `main` 合併進 PR 分支（或 rebase），等 CI 重跑通過再預覽。預覽之後、合併之前 `main` 又合併了別的 PR 時，重做一次。
 2. 在 repo 根目錄，以那個 head commit 建立**乾淨的 worktree**（`git worktree add --detach`）：只含已經提交的內容，不建立也不移動任何分支，用完就移除。commit 還不在本機時，先 `git fetch origin`。
 3. 在 worktree 裡取模板與參數檔（下面的指令用 `$PREVIEW_DIR` 指向它），並以 `git rev-parse HEAD` 印出實際預覽的完整 commit，記進 PR 說明或這個 change 的 `tasks.md`，之後才對得上「預覽的是哪一版」。
 4. 經擁有者同意後暫時啟用 `naver-prod-deployer`（見「本機操作身分」），用那個 commit 的模板、正式參數檔、正式執行角色，以及正式函式目前使用的映像，對 `prod-photo-resources` 建立一份**不執行**的變更集。逐項向擁有者說明後刪除，再合併，最後停用 `naver-prod-deployer`。
@@ -658,8 +658,13 @@ PREVIEW_COMMIT="$(gh pr view <PR 編號> --json headRefOid --jq .headRefOid)"
   PREVIEW_DIR="$WORK_DIR/preview"
   trap 'git worktree remove --force "$PREVIEW_DIR" 2>/dev/null || true; rm -rf "$WORK_DIR"; git worktree prune' EXIT
 
+  # PR 分支必須已包含最新的 main：CI 測的是「PR 合併進 main 的結果」，head 少了 main 後來的變更時，預覽的模板就和合併後部署的內容不同
+  git fetch --quiet origin
+  git merge-base --is-ancestor origin/main "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}" \
+    || { echo "PR 分支還沒包含最新的 main：先把 main 合併進 PR 分支（或 rebase），等 CI 重跑通過再預覽" >&2; exit 1; }
+
   # 以 commit 建立乾淨的 worktree（--detach：不建立也不移動分支），不會用到工作目錄裡還沒提交或還沒通過 CI 的改動
-  git worktree add --detach "$PREVIEW_DIR" "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}"
+  git worktree add --detach "$PREVIEW_DIR" "$PREVIEW_COMMIT"
   # 記下實際預覽的 commit
   echo "預覽的 commit：$(git -C "$PREVIEW_DIR" rev-parse HEAD)"
 
@@ -723,7 +728,7 @@ aws cloudformation delete-change-set --change-set-name <變更集 ARN>
    - 合併前：做法同第一個 PR（Deploy Test 部署分支、暫停 Deploy Test、以 `naver-test-deployer` 用分支模板更新 `test-photo-resources`），再重跑第一個 PR 的打包情境。變更清單只應修改 `PackagerRole`；更新後打包服務角色的內嵌政策沒有 `jobs/` 的資源；打包情境的結果與第一個 PR 相同、打包 log 照常寫進 `packages/`，打包服務日誌群組沒有 `AccessDenied`。接著預覽正式 stack 的變更清單（做法見下方）。
    - 合併後：Backend CD 部署正式環境並建立 `backend-v2.2.3`；恢復 Deploy Test 並部署 `main`。用 `naver-readonly` 確認打包服務角色的政策沒有 `jobs/` 的資源；對正式 API 打包一次成功；並以 Logs Insights 確認部署後到確認時為止，打包服務日誌群組查不到 `AccessDenied`、`package_log_not_saved` 與 `worker_event_ignored`。
 
-**預覽正式 stack 的變更清單**（兩個 PR 合併前各做一次）：做法與「打包服務拆分的部署順序（三個 PR）」相同，包含以 CI 已通過的 head commit 建立乾淨的 worktree（`git worktree add --detach`）、記錄 `git rev-parse HEAD`，前置確認與理由見那一節。經擁有者同意後暫時啟用 `naver-prod-deployer`（見「本機操作身分」），在那個 worktree 裡，用該 commit 的模板、正式參數檔、正式執行角色，以及正式函式目前使用的映像，對 `prod-photo-resources` 建立一份**不執行**的變更集。逐項向擁有者說明後刪除，再停用 `naver-prod-deployer` 並確認金鑰狀態是 `Inactive`，最後才合併：
+**預覽正式 stack 的變更清單**（兩個 PR 合併前各做一次）：做法與「打包服務拆分的部署順序（三個 PR）」相同，包含以 CI 已通過、已包含最新 `main` 的 head commit 建立乾淨的 worktree（`git worktree add --detach`）、記錄 `git rev-parse HEAD`，前置確認與理由見那一節。經擁有者同意後暫時啟用 `naver-prod-deployer`（見「本機操作身分」），在那個 worktree 裡，用該 commit 的模板、正式參數檔、正式執行角色，以及正式函式目前使用的映像，對 `prod-photo-resources` 建立一份**不執行**的變更集。逐項向擁有者說明後刪除，再停用 `naver-prod-deployer` 並確認金鑰狀態是 `Inactive`，最後才合併：
 
 ```bash
 export AWS_PROFILE=naver-prod-deployer
@@ -738,8 +743,13 @@ PREVIEW_COMMIT="$(gh pr view <PR 編號> --json headRefOid --jq .headRefOid)"
   PREVIEW_DIR="$WORK_DIR/preview"
   trap 'git worktree remove --force "$PREVIEW_DIR" 2>/dev/null || true; rm -rf "$WORK_DIR"; git worktree prune' EXIT
 
+  # PR 分支必須已包含最新的 main：CI 測的是「PR 合併進 main 的結果」，head 少了 main 後來的變更時，預覽的模板就和合併後部署的內容不同
+  git fetch --quiet origin
+  git merge-base --is-ancestor origin/main "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}" \
+    || { echo "PR 分支還沒包含最新的 main：先把 main 合併進 PR 分支（或 rebase），等 CI 重跑通過再預覽" >&2; exit 1; }
+
   # 以 commit 建立乾淨的 worktree（--detach：不建立也不移動分支），不會用到工作目錄裡還沒提交或還沒通過 CI 的改動
-  git worktree add --detach "$PREVIEW_DIR" "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}"
+  git worktree add --detach "$PREVIEW_DIR" "$PREVIEW_COMMIT"
   # 記下實際預覽的 commit
   echo "預覽的 commit：$(git -C "$PREVIEW_DIR" rev-parse HEAD)"
 
@@ -797,7 +807,7 @@ change `02-accept-regular-jobs-in-job-service`（後端 2.4.1、Go 1.0.10）讓�
   - `JobServiceFunction` 多一個環境變數 `EXTRACTION_FUNCTION_NAME`，值是照片函式的名稱。
   - 名稱與兩個 ARN 都用名稱組成（當時和 `LambdaSelfInvoke` 相同的 `!If`，後端 3.0.2 刪除 `LambdaSelfInvoke` 之後，是和照片函式的 `FunctionName` 相同的 `!If`），不用 `Ref` 或 `Fn::GetAtt`：change 03（後端 2.5.0）讓照片函式以 `!Ref JobServiceFunction` 取得任務服務的名稱（`JOB_SERVICE_FUNCTION_NAME`，與打包服務相同），如果這裡引用照片函式，兩支函式互相依賴，CloudFormation 會拒絕整個模板。照片函式與打包服務、打包服務與任務服務之間的授權（`LambdaPackagerInvoke`、`LambdaJobServiceInvoke`）早已用同樣的寫法。
   - 合約測試（`infra/contract/shared/photo_resources_test.go`）：`TestJobServiceRoleInvokesOnlyExtractionFunction`（取代原本看守「任務服務不能呼叫任何函式」的 `TestJobServiceRoleCannotInvokeAnyFunction`）確認兩個環境都只能呼叫照片函式的兩個 ARN、不能引用照片函式的資源；`TestJobServiceRoleInlinePolicy` 的 statement 數是 4；`TestJobServiceFunctionSettings` 檢查 `EXTRACTION_FUNCTION_NAME`。
-- **預覽正式環境的變更清單**：比照「發版檢查清單」，做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（以 CI 已通過的 head commit 建立乾淨的 worktree 執行並記錄 `git rev-parse HEAD`）。預期只有 `JobServiceRole` 的政策與 `JobServiceFunction` 的環境變數（Modify），加上三支函式的映像；不能有任何 `Replacement: True`。
+- **預覽正式環境的變更清單**：比照「發版檢查清單」，做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（以 CI 已通過、已包含最新 `main` 的 head commit 建立乾淨的 worktree 執行並記錄 `git rev-parse HEAD`）。預期只有 `JobServiceRole` 的政策與 `JobServiceFunction` 的環境變數（Modify），加上三支函式的映像；不能有任何 `Replacement: True`。
 - **確認部署的設定**：用 `naver-readonly` 讀任務服務函式的設定與角色政策，確認 `EXTRACTION_FUNCTION_NAME` 是上面的名稱、`LambdaExtractionInvoke` 只指向它（紀錄中的 ARN 與帳號 ID 一律遮蔽）。
 - **測試環境的演練**：Deploy Test 的模板一律取自 `main`，所以要演練分支上的模板，要用 `naver-test-deployer` 以分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立變更清單（`PythonImageUri` 沿用 Deploy Test 剛部署的值，做法見「本機部署測試環境」），說明後執行。新路由沒有呼叫者，照片函式也仍是舊 worker，所以這次演練不從外部呼叫新路由；它的 AWS 接線（權限、環境變數、派送）要到 change 04（照片函式把提交轉給這條路由）的演練才第一次端對端執行，那時要記錄任務服務冷啟動的 `Init Duration` 與 `Duration`：`invoke_async_by_name` 的連線逾時 2 秒、讀取逾時 3 秒是估計值（讓派送最多約 5 秒，加上 `create`，仍在任務服務的 10 秒上限內），冷啟動時超過 5 秒就在 change 04 把任務服務的逾時調高，並讓讀取逾時跟著調整。
 - **回復**：revert 這個 PR，後端與 Go 各 bump patch（沒有呼叫者，回復不影響使用者）。這次不改變「回復的下限」：Python 映像的回復下限在 API Gateway 改接任務服務（平台 1.3.1，change 05）之後才改變，已寫進「回復的下限」。
@@ -814,7 +824,7 @@ change `03-move-extraction-worker-to-job-service`（後端 2.5.0，Python minor�
   - **S3 權限（`S3JobStorage`）當時不收，後端 3.0.2（change `06-retire-photo-function-routes`）才收回**：舊的提交與狀態查詢還在照片函式裡讀寫 `jobs/`，部署當下還在執行的舊 worker 也會直接寫 `jobs/`。
   - 合約測試（`infra/contract/shared/photo_resources_test.go`）：`TestJobServiceFunctionNameOnlyOnPackager` 改名為 `TestJobServiceFunctionNameOnlyOnPackagerAndPhotoFunction`（只有打包服務函式與照片函式有 `JOB_SERVICE_FUNCTION_NAME`，任務服務函式自己沒有）；`TestPhotoResourcesSelfInvokeCoversQualifiedArns` 與 `TestPackagerInvokePermissions` 把照片函式角色能呼叫的函式改成剛好三組（每組都含不帶版本與 `:*` 兩個 ARN）；兩個環境的受管政策 statement 清單與函式的環境變數清單，也多了 `LambdaJobServiceInvoke` 與 `JOB_SERVICE_FUNCTION_NAME`。
 - **部署當下舊 worker 與新 worker 的關係**：同一個事件只會送到一個執行環境，所以對同一個任務只會有一個 worker 在執行。部署當下還在執行或已排進佇列的舊 worker 直接讀寫 `jobs/`，不看認領代號；舊 worker 寫完之後，新 worker 的重送得到 `not_processing`。新 worker 認領的任務帶 `worker_claim_token`，之後同一個任務的重送事件得到 `already_claimed`。照片函式舊的提交建立的一般任務沒有 `parser` 欄位，任務服務的 `claim` 把它當成 `"regular"`，所以新 worker 認領得到它們。
-- **預覽正式環境的變更清單**：比照「發版檢查清單」，做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（以 CI 已通過的 head commit 建立乾淨的 worktree 執行並記錄 `git rev-parse HEAD`）。預期只有 `PythonPolicy`（多了 `LambdaJobServiceInvoke`）與 `PythonFunction` 的環境變數（多了 `JOB_SERVICE_FUNCTION_NAME`）是 Modify，加上三支函式的映像；不能有任何 `Replacement: True`。
+- **預覽正式環境的變更清單**：比照「發版檢查清單」，做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（以 CI 已通過、已包含最新 `main` 的 head commit 建立乾淨的 worktree 執行並記錄 `git rev-parse HEAD`）。預期只有 `PythonPolicy`（多了 `LambdaJobServiceInvoke`）與 `PythonFunction` 的環境變數（多了 `JOB_SERVICE_FUNCTION_NAME`）是 Modify，加上三支函式的映像；不能有任何 `Replacement: True`。
 - **測試環境的演練**：Deploy Test 的模板一律取自 `main`，所以要演練分支上的模板，要用 `naver-test-deployer` 以分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立變更清單（`PythonImageUri` 沿用 Deploy Test 剛部署的值，做法見「本機部署測試環境」），說明後執行。之後從本機 Web 開發伺服器（指向測試 API）各送一次一般任務與 AI 任務、相簿、全部下載，另送一篇不存在的文章看錯誤訊息；再以舊頁面的請求形狀（`{"action": "status", "job_id": ...}`）送一次 `POST /api/photos`，確認照片函式印出 `legacy_action_request`（`action: "status"`）。要記錄：照片函式日誌的 `job_service_call`（`claim`、`complete`、`save_extraction_log` 的 `duration_ms`）、照片函式的 Init Duration、Duration、Max Memory Used，以及任務服務的 Init Duration 與 `save_extraction_log`、`complete` 的 `duration_ms`（對照設計的時間預算：寫回最多約 5 秒、保存 log 最多 4 秒）；任務服務日誌不能有 `job_result_ignored` 或 `job_result_failed`。紀錄中的帳號 ID、API ID、ARN 與預先簽名網址一律遮蔽。
 - **合併後的確認**：Backend CD 部署 `backend-v2.5.0` 之後，正式環境各送一篇一般任務與 AI 任務；用 `naver-readonly` 確認正式照片函式的環境變數名稱有 `JOB_SERVICE_FUNCTION_NAME`（只列名稱，不列值）；以 Logs Insights 確認照片函式日誌群組的 `job_service_call` 沒有持續的失敗，任務服務日誌群組被丟掉的付費結果（要帶 `parser = "ai"`）與 `job_result_failed` 的查詢都是 0 筆，一般任務的同類紀錄量不多（change 04 之前的一般任務都由照片函式舊的 `create` 建立、沒有 `parser` 欄位，紀錄裡記成 `null`，所以不能用 `parser = "regular"` 篩選，要拿掉 `parser = "ai"` 條件、以 `stats count() by parser` 分組看），任務服務的 `Throttles`、`Errors`、`AsyncEventsDropped` 指標沒有異常（查詢與意義見 [`apps/backend/CLAUDE.md`](../apps/backend/CLAUDE.md) 的「觀察被丟掉的付費結果」）。
 - **回復**：revert 這個 PR，再把後端版號改成比最新的 `backend-v*` tag 更新的 patch（2.5.0 之後沒有別的版本時是 2.5.1，在 `apps/backend` 執行 `uv version 2.5.1`；revert 之後檔案裡是 2.4.1，不要用 `uv version --bump patch`，會得到比已部署的 2.5.0 還舊的 2.4.2，見「標準回復」）。回復是安全的：舊 worker 直接讀寫 `jobs/`，照片函式的 S3 權限在後端 3.0.2 之前仍在（`S3JobStorage` 沒有收），所以回復到 2.4.1 的程式不會被 S3 擋下；回復後 `JOB_SERVICE_FUNCTION_NAME` 與 `LambdaJobServiceInvoke` 也一起移除，舊程式不使用它們；已由新 worker 認領的任務帶著 `worker_claim_token`，舊 worker 不看這個欄位，照常寫回。這次不新增「回復的下限」（見該節的說明），但後端 3.0.2（change 06）收回照片函式的 S3 權限之後，下限變成 `backend-v2.5.0`。
@@ -834,7 +844,7 @@ change `04-forward-photo-submissions-to-job-service`（後端 3.0.0，Python maj
   - **沒過門檻就不合併**，隔天再查；03 上線滿 14 天仍沒過，回報擁有者決定（例如在 Web 加提示，或接受舊頁面看到重新整理的訊息）。
   - 每天的筆數與 `action` 分布寫在這個 change 的 `tasks.md` 對應任務下方，帳號 ID 遮蔽。
   - 實際結果：擁有者於 2026-12-18 改判提早通過（03 上線後 0 筆、照片函式一天只有個位數呼叫，再等幾乎沒有新資訊），理由寫在 change 04 的 `tasks.md` 任務 2.2。
-- **預覽正式環境的變更清單**：做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（以 CI 已通過的 head commit 建立乾淨的 worktree（`git worktree add --detach`）執行並記錄 `git rev-parse HEAD`、暫時啟用 `naver-prod-deployer`、只建立變更集不執行、逐項說明後刪除、停用金鑰），但這次模板沒有變，變更只會是映像：`PythonImageUri` 不要沿用正式現值（沿用的話變更清單是空的，看不出有沒有預期以外的項目），改成與現值不同的映像位址，例如演練時 Deploy Test 建置的映像位址（帶 digest；只建立變更集、不執行，不會真的換掉正式的映像）。**預期只有三支函式（`PythonFunction`、`PackagerFunction`、`JobServiceFunction`）的映像是 Modify，沒有任何 `Replacement: True`**，其他資源都不應出現。
+- **預覽正式環境的變更清單**：做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（以 CI 已通過、已包含最新 `main` 的 head commit 建立乾淨的 worktree（`git worktree add --detach`）執行並記錄 `git rev-parse HEAD`、暫時啟用 `naver-prod-deployer`、只建立變更集不執行、逐項說明後刪除、停用金鑰），但這次模板沒有變，變更只會是映像：`PythonImageUri` 不要沿用正式現值（沿用的話變更清單是空的，看不出有沒有預期以外的項目），改成與現值不同的映像位址，例如演練時 Deploy Test 建置的映像位址（帶 digest；只建立變更集、不執行，不會真的換掉正式的映像）。**預期只有三支函式（`PythonFunction`、`PackagerFunction`、`JobServiceFunction`）的映像是 Modify，沒有任何 `Replacement: True`**，其他資源都不應出現。
 - **測試環境的演練**：以 Deploy Test 部署這個 PR 的分支（模板沒有改，取自 `main` 的模板與分支的模板相同，不必在本機用分支模板更新），再 `gh workflow disable deploy-test.yml` 暫停 Deploy Test，避免演練到一半被別的部署蓋掉；合併後恢復。用 Claude in Chrome 從本機 Web 開發伺服器（指向測試 API）完成：一般任務與 AI 任務、相簿與全部下載（ZIP 只存到 scratchpad）、一篇不存在的文章；另在同一個分頁以 `fetch` 送 `{"action": "status", "job_id": <剛才的任務>}` 到測試 API 的 `POST /api/photos`，確認畫面會顯示的是重新整理的那一句訊息。要記錄：
   - 兩種任務都 `completed`、打包完成；一般任務的 `expires_at` 是 `created_at` 加 480；帶 `action` 的請求得到 400 與「這次送出的內容無法處理，請重新整理頁面後再試一次。」。
   - 照片函式日誌的 `submission_forward` 的 `duration_ms`（冷啟動與熱啟動各一次），不能有 `ok` 以外的 `outcome`；照片函式與任務服務的 Init Duration、Duration、Max Memory Used。
@@ -874,7 +884,7 @@ change `05-point-photo-route-at-job-service`（平台 1.3.1，平台 patch，#69
   - **`PhotosIntegration` 新增 `DependsOn: PhotosInvokePermission`**：讓新的權限一定先建好，整合才切換。少了這一行，整合與權限之間沒有先後順序，整合可能先切到任務服務，而任務服務還沒有權限，那幾秒的請求會失敗。
   - 合約測試（同一個 PR）：`infra/contract/platform/api_gateway_test.go` 的 `apiPhotosRoute` 改成匯入任務服務，新增 `TestAPIGatewayPhotosIntegrationWaitsForInvokePermission`（兩個環境的 `PhotosIntegration` 的 `DependsOn` 都要含 `PhotosInvokePermission`），`TestAPIGatewayResourceRoutesPerEnvironment` 的範例表多了兩個環境的 `POST /api/photos`；`route_tables_test.go` 的已知匯出只剩 `JobServiceFunctionArn`、`PackagerFunctionArn`（和路由對照表比對）與 `GoFunctionArn`（認得、不比對），匯入 `PythonFunctionArn` 的路由會讓測試失敗，change 04 加的轉送比對已刪除；`exports_test.go` 刪除「photo-resources 的 `PythonFunctionArn` 必須被 API Gateway 匯入」，匯入的名稱仍要有提供方、export 名稱不重複等檢查不變；`apps/backend/tests/test_route_table_template.py` 的已知匯出同樣只剩三個，並把範例表的四列寫死（見「API 路由一覽」）。
 - **合併前的前提：正式環境已經是後端 3.0.0 以後的映像**（合併當時正式是 `backend-v3.0.1`），也就是照片函式已經在轉送、帶 `action` 的請求由任務服務回 400。若平台比後端 3.0.0 先上線，任務服務會直接收到 Web 1.8.2 以前舊頁面帶 `action` 的請求，拿掉 `action` 的時間點就變成這個平台 patch。合併前以 `gh` 確認 `backend-v3.0.0` 的 tag 與它的 Backend CD run 已成功，並以 `naver-readonly` 確認正式照片函式的日誌群組（`/aws/lambda/naver-blog-image-downloader`）在那次部署之後出現過 `submission_forward`。
-- **預覽正式環境的變更清單**：做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（以 CI 已通過的 head commit 建立乾淨的 worktree（`git worktree add --detach`）執行並記錄 `git rev-parse HEAD`、暫時啟用 `naver-prod-deployer`、只建立變更集不執行、逐項說明後刪除、停用金鑰），對象換成 `prod-api-gateway`，用那個 commit 上的 `infra/platform/api-gateway.yaml` 與 `infra/params/prod-api-gateway.json`，沒有映像參數。**預期只有兩項**：`PhotosIntegration` 是 Modify；`PhotosInvokePermission` 是 Modify 且 `Replacement: True`（它被取代是預期的，理由見上面）。其他資源都不應出現，尤其不能有路由、stage 或其他整合。bump 平台版號之前，也先確認 `photo-storage.yaml` 沒有不該一起發布的變更（見「Platform CI 與 Platform CD」的 #81 限制）。
+- **預覽正式環境的變更清單**：做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（以 CI 已通過、已包含最新 `main` 的 head commit 建立乾淨的 worktree（`git worktree add --detach`）執行並記錄 `git rev-parse HEAD`、暫時啟用 `naver-prod-deployer`、只建立變更集不執行、逐項說明後刪除、停用金鑰），對象換成 `prod-api-gateway`，用那個 commit 上的 `infra/platform/api-gateway.yaml` 與 `infra/params/prod-api-gateway.json`，沒有映像參數。**預期只有兩項**：`PhotosIntegration` 是 Modify；`PhotosInvokePermission` 是 Modify 且 `Replacement: True`（它被取代是預期的，理由見上面）。其他資源都不應出現，尤其不能有路由、stage 或其他整合。bump 平台版號之前，也先確認 `photo-storage.yaml` 沒有不該一起發布的變更（見「Platform CI 與 Platform CD」的 #81 限制）。
 - **測試環境的演練**：Deploy Test 的模板一律取自 `main`，用它部署分支不會套用這次的 API Gateway 模板，演練期間也要停用，否則會把測試環境蓋回 `main` 的模板：
   1. 確認測試環境的三支 Python 函式是 `main`（後端 3.0.0 以後）的映像；不是的話，先以 Deploy Test 部署 `main`。
   2. 執行 `gh workflow disable deploy-test.yml` 暫停 Deploy Test。
@@ -936,7 +946,7 @@ change `06-retire-photo-function-routes`（後端 3.0.2，Python patch，#69 路
   ```
 
   另以 `gh` 確認 `platform-v1.3.1` 的 tag 已建立，而且它的 Platform CD run 成功。
-- **預覽正式環境的變更清單**：做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（以 CI 已通過的 head commit 建立乾淨的 worktree（`git worktree add --detach`）執行並記錄 `git rev-parse HEAD`、暫時啟用 `naver-prod-deployer`、只建立變更集不執行、逐項說明後刪除、停用金鑰），對象是 `prod-photo-resources`，用那個 commit 上的 `infra/photo-resources.yaml` 與 `infra/params/prod-photo-resources.json`。`PythonImageUri` 改成與現值不同的映像位址（例如演練時 Deploy Test 建置的映像，帶 digest），才看得到三支函式的映像變更；只建立變更集、不執行，不會真的換掉正式的映像。**預期的變更清單**：
+- **預覽正式環境的變更清單**：做法同「打包服務拆分的部署順序（三個 PR）」的「預覽正式 stack 的變更清單」（以 CI 已通過、已包含最新 `main` 的 head commit 建立乾淨的 worktree（`git worktree add --detach`）執行並記錄 `git rev-parse HEAD`、暫時啟用 `naver-prod-deployer`、只建立變更集不執行、逐項說明後刪除、停用金鑰），對象是 `prod-photo-resources`，用那個 commit 上的 `infra/photo-resources.yaml` 與 `infra/params/prod-photo-resources.json`。`PythonImageUri` 改成與現值不同的映像位址（例如演練時 Deploy Test 建置的映像，帶 digest），才看得到三支函式的映像變更；只建立變更集、不執行，不會真的換掉正式的映像。**預期的變更清單**：
   - `PythonPolicy`：Modify。
   - `PythonFunction`：Modify（映像與環境變數）。
   - `PackagerFunction` 與 `JobServiceFunction`：Modify（映像）。
@@ -980,7 +990,7 @@ Go 原本自己以條件寫入讀寫 S3 的 `jobs/`，提交入口與背景 work
    - 合併後：Backend Go CD 部署正式環境並建立 `backend-go-v1.0.7`；`gh workflow enable deploy-test.yml` 恢復 Deploy Test，再以 Deploy Test 部署 `main`。用 `naver-readonly` 確認正式 Go 函式（`prod-ai-parser-go-photo-parser`）的環境變數名稱有 `JOB_SERVICE_FUNCTION_NAME`（只列名稱，不列值）；經擁有者同意後對正式 API 送一篇 AI 解析並輪詢到 `completed`（`create`、`confirm_dispatch`、`claim`、`complete` 這幾個寫入路徑第一次在正式環境實際執行）；並以 Logs Insights 確認部署後到確認時為止，Go 日誌群組的 `job_service_call` 沒有持續的失敗，任務服務日誌群組沒有錯誤，`job_result_ignored`（被丟掉的付費結果）與 `job_result_failed` 的查詢都是 0 筆，任務服務的 `Throttles`、`Errors`、`AsyncEventsDropped` 指標沒有異常（查詢與意義見 [`apps/backend/CLAUDE.md`](../apps/backend/CLAUDE.md) 的「觀察被丟掉的付費結果」與 [`apps/backend-go/README.md`](../apps/backend-go/README.md) 的「任務服務客戶端」）。**第一個 PR 正式部署並確認之後，至少再過 6 分鐘，才能合併第二個 PR。**
 2. **第二個 PR（Go 1.0.8）**：移除 `ReadAndWriteJobObjects`、`CheckJobObjectExistence`、`S3_BUCKET_NAME` 與提到儲存桶的註解，合約測試改成斷言 Go 角色沒有任何 S3 動作、模板沒有儲存桶名稱或 S3 ARN。合併後由 Backend Go CD 部署，部署後照第一個 PR 的做法確認。合併前的演練與合併後的確認做法同第一個 PR，變更清單只應修改 `GoRole` 與 `GoFunction`，更新後 Go 角色的內嵌政策沒有 S3 動作、函式沒有 `S3_BUCKET_NAME`，Go 日誌群組沒有 `AccessDenied`。
 
-**預覽正式 stack 的變更清單**（兩個 PR 合併前各做一次）：做法與「任務服務拆分的部署順序（兩個 PR）」相同（也就是「打包服務拆分的部署順序（三個 PR）」的做法），只是對象換成 `prod-ai-parser`，包含以 CI 已通過的 head commit 建立乾淨的 worktree（`git worktree add --detach`）、記錄 `git rev-parse HEAD`，前置確認與理由見「打包服務拆分的部署順序（三個 PR）」。經擁有者同意後暫時啟用 `naver-prod-deployer`（見「本機操作身分」），在那個 worktree 裡，用該 commit 的模板、正式參數檔、正式執行角色，以及正式函式目前使用的映像，對 `prod-ai-parser` 建立一份**不執行**的變更集。逐項向擁有者說明後刪除，再停用 `naver-prod-deployer` 並確認金鑰狀態是 `Inactive`，最後才合併：
+**預覽正式 stack 的變更清單**（兩個 PR 合併前各做一次）：做法與「任務服務拆分的部署順序（兩個 PR）」相同（也就是「打包服務拆分的部署順序（三個 PR）」的做法），只是對象換成 `prod-ai-parser`，包含以 CI 已通過、已包含最新 `main` 的 head commit 建立乾淨的 worktree（`git worktree add --detach`）、記錄 `git rev-parse HEAD`，前置確認與理由見「打包服務拆分的部署順序（三個 PR）」。經擁有者同意後暫時啟用 `naver-prod-deployer`（見「本機操作身分」），在那個 worktree 裡，用該 commit 的模板、正式參數檔、正式執行角色，以及正式函式目前使用的映像，對 `prod-ai-parser` 建立一份**不執行**的變更集。逐項向擁有者說明後刪除，再停用 `naver-prod-deployer` 並確認金鑰狀態是 `Inactive`，最後才合併：
 
 ```bash
 export AWS_PROFILE=naver-prod-deployer
@@ -995,8 +1005,13 @@ PREVIEW_COMMIT="$(gh pr view <PR 編號> --json headRefOid --jq .headRefOid)"
   PREVIEW_DIR="$WORK_DIR/preview"
   trap 'git worktree remove --force "$PREVIEW_DIR" 2>/dev/null || true; rm -rf "$WORK_DIR"; git worktree prune' EXIT
 
+  # PR 分支必須已包含最新的 main：CI 測的是「PR 合併進 main 的結果」，head 少了 main 後來的變更時，預覽的模板就和合併後部署的內容不同
+  git fetch --quiet origin
+  git merge-base --is-ancestor origin/main "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}" \
+    || { echo "PR 分支還沒包含最新的 main：先把 main 合併進 PR 分支（或 rebase），等 CI 重跑通過再預覽" >&2; exit 1; }
+
   # 以 commit 建立乾淨的 worktree（--detach：不建立也不移動分支），不會用到工作目錄裡還沒提交或還沒通過 CI 的改動
-  git worktree add --detach "$PREVIEW_DIR" "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}"
+  git worktree add --detach "$PREVIEW_DIR" "$PREVIEW_COMMIT"
   # 記下實際預覽的 commit
   echo "預覽的 commit：$(git -C "$PREVIEW_DIR" rev-parse HEAD)"
 
@@ -1170,7 +1185,7 @@ aws cloudformation deploy \
      infra/params/test-photo-resources.json > "$WORK_DIR/photo-resources.json"
   ```
 
-- 複本檔可能含受保護值，不要放在 repo 裡。除了「photo-storage 的匯入」（見該節），文件中的部署區塊都把暫存目錄 `WORK_DIR` 放在子 shell（`( … )`）裡：子 shell 結束時（不論成功或失敗）會以 `trap` 刪除暫存目錄；失敗時以失敗的結束狀態結束，後面的部署不會接著執行。嚴格模式（`set -euo pipefail`）只在子 shell 裡生效，不影響終端機；之後區塊或終端機還要沿用的 `export` 與變數設定，則留在子 shell 外面。
+- 複本檔可能含受保護值，不要放在 repo 裡。上面的 `jq` 片段只示範怎麼把參數併進複本，實際執行時寫在部署區塊的子 shell 裡。除了「photo-storage 的匯入」（見該節），文件中的部署區塊都把暫存目錄 `WORK_DIR` 放在子 shell（`( … )`）裡：子 shell 結束時（不論成功或失敗）會以 `trap` 刪除暫存目錄；失敗時以失敗的結束狀態結束，後面的部署不會接著執行。嚴格模式（`set -euo pipefail`）只在子 shell 裡生效，不影響終端機；之後區塊或終端機還要沿用的 `export` 與變數設定，則留在子 shell 外面。
 
 ### 準備映像
 
