@@ -306,7 +306,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 | `status`                      | 任務狀態（`processing` / `completed` / `failed`） |
 | `result.total_images`         | 照片總數，等於 `successful_downloads` 加 `failure_downloads` |
 | `result.successful_downloads` | 取得網址的照片數，等於 `image_urls` 的張數  |
-| `result.failure_downloads`    | 沒有取得網址的照片數，兩種任務的算法不同，見表格下方 |
+| `result.failure_downloads`    | 沒有成功取得的照片數，兩種任務的算法不同，見表格下方 |
 | `result.image_urls`           | 照片網址清單，依文章順序排列，同一個網址只出現一次 |
 | `result.errors`               | 錯誤訊息清單                                |
 | `result.elapsed_time`         | 處理時間（秒）                              |

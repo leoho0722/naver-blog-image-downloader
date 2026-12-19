@@ -306,7 +306,7 @@ The `result` returned by `GET /api/jobs/{job_id}` has the same fields for regula
 | `status`                      | Job status (`processing` / `completed` / `failed`) |
 | `result.total_images`         | Total number of photos; equals `successful_downloads` plus `failure_downloads` |
 | `result.successful_downloads` | Number of photos with a URL; equals the number of entries in `image_urls` |
-| `result.failure_downloads`    | Number of photos without a URL; the two kinds of jobs count it differently, see below the table |
+| `result.failure_downloads`    | Number of photos that could not be obtained; the two kinds of jobs count it differently, see below the table |
 | `result.image_urls`           | Photo URLs in article order, each URL listed once |
 | `result.errors`               | List of error messages                           |
 | `result.elapsed_time`         | Processing time (in seconds)                     |

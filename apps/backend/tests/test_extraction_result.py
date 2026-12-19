@@ -41,9 +41,9 @@ BLOG_URL = "https://blog.naver.com/user/1"
 # 正確的程式處理幾個圖片元素只多用極少的記憶體，離這個上限很遠；舊的算法在多用掉這麼多之前就會因記憶體不足而中止
 ADDRESS_SPACE_MARGIN_BYTES = 256 * 1024 * 1024
 # 讀取測試行程目前位址空間大小的檔案路徑（只有 Linux 有）
-PROC_SELF_STATUS_PATH = "/proc/self/status"
+PROCESS_STATUS_PATH = "/proc/self/status"
 # 在上面那個檔案裡找「目前位址空間大小」那一行：VmSize，單位是 kB
-VM_SIZE_PATTERN = re.compile(r"^VmSize:\s+(\d+)\s*kB", re.MULTILINE)
+VIRTUAL_MEMORY_SIZE_PATTERN = re.compile(r"^VmSize:\s+(\d+)\s*kB", re.MULTILINE)
 
 
 def run_extraction(behavior: PageBehavior) -> DownloadResult:
@@ -59,9 +59,9 @@ def run_extraction(behavior: PageBehavior) -> DownloadResult:
         擷取函式回傳的完整結果
     """
     # 暫存目錄要在替換 tempfile.tempdir 與環境變數之前先建好，否則它會建在被替換的位置
-    with tempfile.TemporaryDirectory() as tmp_root:
+    with tempfile.TemporaryDirectory() as temporary_root:
         with (
-            mock.patch.object(tempfile, "tempdir", tmp_root),
+            mock.patch.object(tempfile, "tempdir", temporary_root),
             mock.patch.dict(os.environ),
             mock.patch.object(naver_module, "sync_playwright", FakeSyncPlaywright(behavior)),
         ):
@@ -135,17 +135,17 @@ class ExtractionResultTest(unittest.TestCase):
         if not sys.platform.startswith("linux"):
             self.skipTest(f"位址空間上限只在 Linux 上可靠，目前的平台是 {sys.platform}，略過這個測試")
         try:
-            status_text = Path(PROC_SELF_STATUS_PATH).read_text(encoding="utf-8")
+            status_text = Path(PROCESS_STATUS_PATH).read_text(encoding="utf-8")
         except OSError as error:
-            self.skipTest(f"讀不到 {PROC_SELF_STATUS_PATH}，沒辦法算出位址空間上限，略過這個測試：{error}")
-        vm_size_match = VM_SIZE_PATTERN.search(status_text)
-        if vm_size_match is None:
-            self.skipTest(f"{PROC_SELF_STATUS_PATH} 裡找不到 VmSize，沒辦法算出位址空間上限，略過這個測試")
+            self.skipTest(f"讀不到 {PROCESS_STATUS_PATH}，沒辦法算出位址空間上限，略過這個測試：{error}")
+        virtual_memory_size_match = VIRTUAL_MEMORY_SIZE_PATTERN.search(status_text)
+        if virtual_memory_size_match is None:
+            self.skipTest(f"{PROCESS_STATUS_PATH} 裡找不到 VmSize，沒辦法算出位址空間上限，略過這個測試")
         # 測試行程目前的位址空間大小（位元組）：/proc 裡的單位是 kB，一 kB 是 1024 位元組
-        vm_size_bytes = int(vm_size_match.group(1)) * 1024
+        virtual_memory_size_bytes = int(virtual_memory_size_match.group(1)) * 1024
         original_soft, original_hard = resource.getrlimit(resource.RLIMIT_AS)
         # 要設定的新 soft limit：目前的位址空間再加 256 MiB；原本的 soft limit 更小時，不調高它
-        new_soft = vm_size_bytes + ADDRESS_SPACE_MARGIN_BYTES
+        new_soft = virtual_memory_size_bytes + ADDRESS_SPACE_MARGIN_BYTES
         if original_soft != resource.RLIM_INFINITY:
             new_soft = min(new_soft, original_soft)
         try:
