@@ -6,6 +6,8 @@ Dockerfile 與 pyproject.toml、.python-version 各自寫著同一件事的版�
   虛擬環境裡的 Playwright 就找不到它要用的瀏覽器。
 - uv：CI 依 pyproject.toml 的 required-version 安裝 uv，Dockerfile 另外從映像複製 uv；
   兩邊版本不同，本機、CI 與映像安裝依賴的行為就可能不一樣。
+  repo 根目錄的 Dev Container（.devcontainer/Dockerfile）也從同一個 uv 映像複製 uv，映像參照（標籤與摘要）必須和 Dockerfile 的逐字相同，
+  否則開發環境的 uv 會和 required-version 不同，uv 直接拒絕處理這個專案。
 - Python：.python-version 決定本機與 CI 用的 Python 次版本，Dockerfile 的 UV_PYTHON 決定映像裡的虛擬環境用哪個 Python，兩邊必須一致；
   pyproject.toml 的 requires-python 下限與 ruff 的 target-version 也必須和 .python-version 一致，那兩項由 test_build_config_versions.py 檢查。
 - 入口點：Dockerfile 的 ENTRYPOINT 以絕對路徑執行虛擬環境的 python，路徑必須和 UV_PROJECT_ENVIRONMENT 對得上，否則映像找不到 python。
@@ -28,6 +30,7 @@ from build_config_support import (
     _find_requirement,
     _pinned_version,
     _python_version_file_value,
+    _read_devcontainer_dockerfile,
     _read_dockerfile,
     _read_pyproject,
     _read_python_version,
@@ -314,6 +317,22 @@ class DockerfileConsistencyTest(unittest.TestCase):
             required_version,
             f"Dockerfile 的 uv 映像是 {image_version}，但 pyproject.toml 的 required-version 是 =={required_version}。"
             "兩邊必須相同：請改 Dockerfile 的 ghcr.io/astral-sh/uv: 標籤，或改 pyproject.toml 的 [tool.uv] required-version。",
+        )
+
+    def test_devcontainer_uv_image_matches_lambda_image(self):
+        """Dev Container 複製 uv 的映像參照（標籤與 @sha256 摘要）必須和 Dockerfile 的 uv 映像逐字相同。
+
+        Dockerfile 的 uv 映像已由上面兩個測試確認等於 required-version、而且帶摘要，所以兩邊逐字相同，
+        Dev Container 的 uv 也就是 required-version 的版本，內容也和 Lambda 映像裡的 uv 相同。
+        """
+        devcontainer_tag = _uv_image_tag(_read_devcontainer_dockerfile())
+        lambda_tag = _uv_image_tag(_read_dockerfile())
+        self.assertEqual(
+            devcontainer_tag,
+            lambda_tag,
+            f".devcontainer/Dockerfile 的 uv 映像是「{devcontainer_tag}」，但 apps/backend/Dockerfile 的是「{lambda_tag}」。"
+            "兩邊必須逐字相同（標籤與 @sha256 摘要都一樣），開發環境的 uv 才會等於 pyproject.toml 的 required-version："
+            "升級 uv 時 required-version、apps/backend/Dockerfile 與 .devcontainer/Dockerfile 要一起改。",
         )
 
     def test_playwright_base_image_is_pinned_by_digest(self):

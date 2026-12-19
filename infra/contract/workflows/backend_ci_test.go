@@ -65,7 +65,8 @@ const backendCILintCheckStepID = "lint_check"
 const backendCIFormatCheckStepID = "format_check"
 
 // backendCITriggerPaths 是 Backend CI 的 push 與 pull_request 觸發路徑都必須恰好等於的清單 (元素與順序都相同)：
-// 後端程式、Python 與 Go 共用的任務案例 (contracts/job/)、photo-resources 模板與它的兩個參數檔 (正式與測試)、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)、cfn-lint 的安裝 action (.github/actions/setup-cfn-lint/**)，以及 workflow 本身。
+// 後端程式、Python 與 Go 共用的任務案例 (contracts/job/)、photo-resources 模板與它的兩個參數檔 (正式與測試)、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (*.go、go.mod、go.sum)、cfn-lint 的安裝 action (.github/actions/setup-cfn-lint/**)、workflow 本身，
+// 以及 Dev Container 的 Dockerfile (.devcontainer/Dockerfile：它的 uv 映像必須和 apps/backend/Dockerfile 的相同，由 Backend CI 的 Python 測試檢查)。
 // 兩個事件監聽同一組路徑：合併到 main 之後 Backend CI 成功會接著觸發 Backend CD，CD 依版號決定部署或略過
 // (版號已發布時略過，並以 notice 列出沒有部署的變更)，所以只改一致性檢查或測試環境參數檔的合併，Backend CI 照常執行、Backend CD 成功略過，不必 bump 版號。
 // 不含 AI 解析器與 API Gateway 的檔案，見 backendCIExcludedPaths。
@@ -81,6 +82,7 @@ var backendCITriggerPaths = []string{
 	"infra/contract/go.sum",
 	".github/workflows/backend-ci.yml",
 	".github/actions/setup-cfn-lint/**",
+	".devcontainer/Dockerfile",
 }
 
 // backendCITriggerSamples 是實際的檔案路徑，push 與 pull_request 的觸發路徑都必須涵蓋它們 (這些檔案變更時 Backend CI 都要執行)：
@@ -156,7 +158,7 @@ func backendCIPathDifference(leftName string, left []string, rightName string, r
 // spectra-scenario: delivery-pipelines / Leave the Python release line untouched by API Gateway changes
 // TestBackendCITriggerPaths 確認 Backend CI 的 push 與 pull_request 監聽同一組觸發路徑。
 // 兩個事件的路徑清單必須完全相同 (元素與順序都一樣，不同時訊息會列出兩邊的差異)，而且都恰好等於 backendCITriggerPaths：
-// 後端程式、Python 與 Go 共用的任務案例 (contracts/job/)、photo-resources 模板、測試與正式環境的 photo-resources 參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)、cfn-lint 的安裝 action (.github/actions/setup-cfn-lint/**)，以及 workflow 本身。
+// 後端程式、Python 與 Go 共用的任務案例 (contracts/job/)、photo-resources 模板、測試與正式環境的 photo-resources 參數檔、共用模板的一致性檢查 (shared 子套件) 與它依賴的根套件 (infra/contract/*.go、go.mod、go.sum)、cfn-lint 的安裝 action (.github/actions/setup-cfn-lint/**)、workflow 本身，以及 Dev Container 的 Dockerfile。
 // 合併到 main 之後 Backend CI 成功會接著觸發 Backend CD，CD 依版號決定部署或略過 (版號已發布時略過，並以 notice 列出沒有部署的變更)，
 // 所以只改共用模板一致性檢查或測試環境參數檔的合併，Backend CI 照常執行、Backend CD 成功略過，不必 bump 版號。
 // 兩個事件都必須涵蓋後端檔案、共用的任務案例 (contracts/job/cases.json)、測試環境參數檔、共用模板的一致性檢查，以及 infra/contract 根套件的每個 *.go 檔；

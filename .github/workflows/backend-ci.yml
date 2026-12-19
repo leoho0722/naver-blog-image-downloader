@@ -4,7 +4,7 @@ name: Backend CI
 # 改其中一邊時另一邊要一起改；infra/contract/workflows 的 TestBackendCITriggerPaths 會檢查。
 # 合併到 main 之後，Backend CI 成功會接著觸發 Backend CD，CD 依版號決定要部署還是略過：
 # 版號已經發布過（已有對應的 backend-v tag）時，CD 不會部署，並以 notice 列出沒有部署的變更。
-# 所以只改這份 CI 檔、共用模板的一致性檢查或測試環境參數檔的合併，不必 bump 版號，Backend CD 也不會因此失敗。
+# 所以只改這份 CI 檔、共用模板的一致性檢查、測試環境參數檔或 Dev Container 的 Dockerfile 的合併，不必 bump 版號，Backend CD 也不會因此失敗。
 # Python 與 Go 共用的任務案例（contracts/job/）也在這份 CI 的觸發範圍內，變動時 Backend CI 與 Backend Go CI 都會執行。
 # API Gateway 的模板與參數檔不在這份 CI 的觸發範圍：它們由 Platform CI 檢查、Platform CD 部署（見 platform-ci.yml）。
 on:
@@ -29,6 +29,8 @@ on:
       - '.github/workflows/backend-ci.yml'
       # cfn-lint 的版號寫在 .github/actions/setup-cfn-lint/action.yml，只升級 cfn-lint 的 PR 也要觸發檢查。
       - '.github/actions/setup-cfn-lint/**'
+      # Dev Container 的 uv 映像必須和 apps/backend/Dockerfile 的相同（apps/backend/tests/test_build_config_dockerfile.py 檢查），只改它的 PR 也要觸發檢查。
+      - '.devcontainer/Dockerfile'
   pull_request:
     branches: [main]
     paths:
@@ -50,6 +52,8 @@ on:
       - '.github/workflows/backend-ci.yml'
       # cfn-lint 的版號寫在 .github/actions/setup-cfn-lint/action.yml，只升級 cfn-lint 的 PR 也要觸發檢查。
       - '.github/actions/setup-cfn-lint/**'
+      # Dev Container 的 uv 映像必須和 apps/backend/Dockerfile 的相同（apps/backend/tests/test_build_config_dockerfile.py 檢查），只改它的 PR 也要觸發檢查。
+      - '.devcontainer/Dockerfile'
   workflow_dispatch:
 
 # GITHUB_TOKEN 在整份 workflow 都只給讀取權限，沒有任何 job 能用它寫入；

@@ -1,11 +1,18 @@
 {
   "name": "Naver Blog Image Downloader",
-  "image": "mcr.microsoft.com/devcontainers/base:bookworm",
+  // 映像由同一個資料夾的 Dockerfile 建置：基底是 mcr.microsoft.com/devcontainers/base:bookworm，再放進固定版本的 uv
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
   "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
   "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
   "remoteUser": "vscode",
   "containerEnv": {
-    "npm_config_store_dir": "/home/vscode/.local/share/pnpm/store"
+    "npm_config_store_dir": "/home/vscode/.local/share/pnpm/store",
+    // 後端的虛擬環境放在容器使用者的家目錄，不用工作區裡的 apps/backend/.venv：
+    // 工作區是從主機掛載進來的，主機（macOS）也會在那裡建立虛擬環境，容器內執行 uv sync 會把它換成 Linux 版，主機就不能用了。
+    // 這個變數對容器內所有 uv 專案都有效；目前 repo 只有 apps/backend 一個 uv 專案，之後新增第二個時，要改成各專案分開的位置
+    "UV_PROJECT_ENVIRONMENT": "/home/vscode/.venvs/naver-backend"
   },
   "features": {
     "ghcr.io/devcontainers/features/node:2": {
