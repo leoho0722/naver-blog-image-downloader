@@ -103,6 +103,8 @@
     - apps/backend/src/jobs/__init__.py
     - apps/backend/src/workers.py
     - apps/backend/src/data_models.py
+    - apps/backend/src/packager/service.py
+    - apps/backend/src/routes/__init__.py
     - apps/backend/tests/test_http_helpers.py
     - apps/backend/tests/test_packager_service.py
     - apps/backend/tests/test_architecture_boundaries.py
@@ -114,6 +116,9 @@
     - apps/backend/tests/test_workers.py
     - apps/backend/tests/flow_wiring.py
     - apps/backend/tests/test_routes.py
+    - apps/backend/tests/test_extraction_flow.py
+    - apps/backend/tests/test_job_service_client_calls.py
+    - apps/backend/tests/test_packaging_flow.py
     - infra/photo-resources.yaml
     - infra/contract/shared/photo_resources_test.go
     - apps/backend/pyproject.toml
@@ -125,6 +130,7 @@
     - infra/README.md
   - New:
     - apps/backend/tests/test_photo_function_entry.py
+    - apps/backend/tests/test_photo_job_routes.py
   - Removed:
     - apps/backend/src/routes/photos.py
     - apps/backend/src/routes/job_responses.py

@@ -296,6 +296,7 @@
     - `prod-photo-resources` 兩處，是它自己的輸出 `PythonFunctionArn` 與匯出名稱。
     - `test-photo-resources` 已沒有（2.1 已套用分支的模板）。
     - 其他 8 個 stack 都沒有，沒有任何 `Fn::ImportValue` 匯入它。
+    - PR #184 的 LKAIKit 審查指出狀態篩選會漏掉回滾失敗、更新中這類 stack，文件的指令改成列出所有沒有刪除的 stack。依新指令重跑（06:45）：一樣是 12 個 stack（11 個 `UPDATE_COMPLETE`、1 個 `CREATE_COMPLETE`，沒有其他狀態），結果相同。
   - **平台 1.3.1 已上線**：`platform-v1.3.1` 的 tag 指向 `7c29274`；Platform CD run 50351622673 的結論是 `success`（第 2 次執行，head `7c29274`）。
   - **正式變更清單的預覽**（06:33，暫時啟用 `naver-prod-deployer`）：
     - 以分支上的 `infra/photo-resources.yaml` 與 `infra/params/prod-photo-resources.json` 執行 `aws cloudformation deploy --no-execute-changeset`。`PythonImageUri` 換成 2.1 由 Deploy Test 建置的映像（`test-python-photo-parser@sha256:a7ae6907…`，帶 digest；正式現值是 `naver-blog-image-downloader-lambda@sha256:9e9573ba…`）。
