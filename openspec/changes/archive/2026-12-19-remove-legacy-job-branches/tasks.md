@@ -137,7 +137,7 @@
 
 ## 5. 上線與追蹤
 
-- [ ] 5.1 [after: 4.2] 開 PR 並審查，再依設計「合併前再確認一次刪除條件」確認刪除條件：
+- [x] 5.1 [after: 4.2] 開 PR 並審查，再依設計「合併前再確認一次刪除條件」確認刪除條件：
   - 開 PR：commit 用正體中文 Conventional Commits，開好後跑 `/code-review high`。
   - 合併前以 `--profile naver-readonly` 唯讀列出正式 bucket 的 `jobs/*/*_results.json`，逐份確認都有 `parser` 欄位。
   - 結果記在這個任務下方：份數、時間範圍與缺少 `parser` 的份數，不記內容。
@@ -147,13 +147,26 @@
   - PR：#191（commit `2bf5230`）。
   - 刪除條件（2026-12-19T11:34Z，`naver-readonly` 唯讀）：正式 bucket 的 `jobs/*/*_results.json` 共 8 份，最後修改時間 2026-12-18T14:38Z ~ 2026-12-19T09:54Z，缺少 `parser` 的 0 份。
 
-- [ ] 5.2 [after: 5.1] 合併與部署：
+- [x] 5.2 [after: 5.1] 合併與部署：
   - 擁有者同意後 squash 合併。
   - Backend CD 部署 `backend-v3.0.5` 成功後做正式確認：在正式網站送一篇一般任務，確認完成並能打包下載。
   - 以 `--profile naver-readonly` 查任務服務與打包服務在部署之後的日誌，沒有 `job_result_failed` 與未處理的錯誤。
   - 結果記在這個任務下方。
 
-- [ ] 5.3 [after: 5.2] 更新 issue 與記憶：
+  上線紀錄（2026-12-19 UTC）：
+  - **合併**：PR #191 的 CI 兩輪都全部通過；`/code-review high` 沒有找到重要問題。LKAIKit 兩輪都提出同一個 🟡（「沒有 `parser` 的任務以 `ai` 認領沒有測試」），查證是誤判：`CLAIM_CASES` 的 `claim_a_job_without_a_parser` 就是這個情況（`claim_event()` 預設送 `parser: "ai"`），兩次都附證據回覆並解決討論串；另兩個 🟢（測試輔助函式的命名、多餘的賦值）不擋合併，沒改。擁有者同意後 squash 合併成 `103f231`。
+  - **部署**：Backend CD 成功並建立 `backend-v3.0.5`；三支函式在 11:47:55 到 11:48:42 換成同一個新映像，狀態都是 `Successful`（Go 與 Web 的 CD 因沒有升版號而略過）。
+  - **正式確認**（Claude in Chrome，正式 Web）：
+    - 一般任務 `440af425`，網址 `https://m.blog.naver.com/edament/224238392216`：任務服務冷啟動（Init Duration 2,834.22 ms），擷取 worker 11:51:59 認領、11:52:09 送出 `complete`（`queued`），頁面顯示 23 張照片。
+    - 下載全部：打包完成，打包服務呼叫兩次 `get_packageable` 都是 `ok`（187 ms、92 ms）；下載的 ZIP 82,847,249 bytes（和 #185 的正式確認相同），有 23 個檔案，`unzip -t` 沒有錯誤。
+    - 以 `naver-readonly` 查部署完成（11:48:42）之後的日誌：任務服務 38 筆、打包服務 17 筆、照片函式 91 筆，都沒有 `ERROR`、`Traceback`、`job_result_failed`、`job_result_ignored`、`AccessDenied`、`submit_rejected`、`MalformedJob` 與逾時。
+
+- [x] 5.3 [after: 5.2] 更新 issue 與記憶：
   - 在 #186 留言說明完成的範圍與版號，並關閉 #186；Web 的兩個過時註解留到下一次 Web 發版，在留言裡註明。
   - 依 #186 所在的 issue 樹，比照 #60 的做法更新父 issue 的步驟表。
   - 更新記憶 `project_backend_service_split.md`。
+
+  結果（2026-12-19 UTC）：
+  - **#186**：已留言說明完成範圍、`backend-v3.0.5`、刪除條件與正式確認結果，並註明 Web 的兩個過時註解留到下一次 Web 發版（issuecomment-7866607191），之後關閉。
+  - **步驟表**：#186 沒有設定父 issue（本文只寫 `Refs #69`），#75 的步驟表也沒有列 #186（和 #185 相同），不需要更新。
+  - **記憶**：`project_backend_service_split.md` 已記上 #186 完成、PR #191 與 `backend-v3.0.5`。
