@@ -36,7 +36,7 @@
 │   │   └── submission.py       #     一般任務的提交流程：建立任務、派送擷取 worker、派送沒有被確認時印 dispatch_failure（任務服務的 POST /api/photos 呼叫）
 │   ├── extraction/             #   圖片擷取
 │   │   ├── __init__.py         #     套件說明
-│   │   └── naver.py            #     Naver Blog 擷取（Playwright、去重、排序）與 photos worker（經任務服務認領任務、寫回結果與保存 log）
+│   │   └── naver.py            #     Naver Blog 擷取（Playwright、依文章順序去重）與 photos worker（經任務服務認領任務、寫回結果與保存 log）
 │   ├── packager/               #   打包服務
 │   │   ├── __init__.py         #     套件標記（空檔）
 │   │   ├── selection.py        #     indices 驗證、快取鍵、依索引選圖
@@ -55,6 +55,7 @@
 │   ├── helper.py               #   輔助函數（時間計算、除錯輸出、log 收集）
 │   └── response_builder.py     #   HTTP Response Builder（含 CORS headers；build_response 的 extra_headers 讓路由加上只屬於這一次回應的標頭，例如 Cache-Control）
 ├── tests/                      # 測試
+│   ├── browser_fakes.py        #   擷取測試共用的假 Playwright（瀏覽器、頁面與圖片元素）
 │   ├── build_config_support.py #   建置設定看守測試共用的輔助函式
 │   ├── flow_fakes.py           #   流程測試用的替身（記憶體 S3、Lambda（含同步呼叫）、擷取與圖片下載）
 │   ├── flow_wiring.py          #   流程測試的接線（把替身接到後端模組，並依函式分派到照片函式、打包服務與任務服務三個入口）
@@ -323,16 +324,23 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 ### 回應欄位說明（photos）
 
+`GET /api/jobs/{job_id}` 回傳的 `result`，一般任務與 AI 任務用同一組欄位，兩種任務都遵守三條規則：照片依文章裡出現的順序排列；指向同一個網址的照片只算一張；`total_images` 等於 `successful_downloads` 加 `failure_downloads`。
+
 | 欄位 | 說明 |
 |------|------|
 | `job_id` | 任務 ID（用於輪詢查詢） |
 | `status` | 任務狀態（`processing` / `completed` / `failed`） |
-| `result.total_images` | 文章中找到的圖片總數 |
-| `result.successful_downloads` | 成功取得 URL 的圖片數量 |
-| `result.failure_downloads` | 處理失敗的圖片數量 |
-| `result.image_urls` | 圖片 URL 清單 |
+| `result.total_images` | 照片總數，等於 `successful_downloads` 加 `failure_downloads` |
+| `result.successful_downloads` | 取得網址的照片數，等於 `image_urls` 的張數 |
+| `result.failure_downloads` | 沒有取得網址的照片數，兩種任務的算法不同，見表格下方 |
+| `result.image_urls` | 照片網址清單，依文章順序排列，同一個網址只出現一次 |
 | `result.errors` | 錯誤訊息清單 |
 | `result.elapsed_time` | 處理時間（秒） |
+
+`failure_downloads` 的算法：
+
+- 一般任務：文章裡讀不到可用網址的圖片元素數（後端 3.0.7 起；以前從檔名裡的數字推算張數，檔名帶時間戳時會算錯，甚至用完照片函式的記憶體，見 #125）。
+- AI 任務：AI 選中、但驗證沒有通過的照片數。沒有來源、或不是核准圖片主機上的 HTTPS 網址的圖片一開始就不成為候選，不計入任何張數。
 
 ## CI/CD（GitHub Actions）
 
