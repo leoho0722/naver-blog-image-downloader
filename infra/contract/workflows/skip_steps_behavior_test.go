@@ -81,7 +81,8 @@ const (
 	unbornBranch = "unborn-checkout"
 )
 
-// 以下是 Report skipped release 步驟的測試 repo 用到的固定內容。三個要留意的路徑直接取自 backendSkipNoticePaths (Backend CD 呼叫端傳入的 skip_notice_paths，順序相同)，
+// 以下是 Backend 的 Report skipped release 步驟的測試 repo 用到的固定內容 (組成 backendReportLine，見 reportLine；Platform 的另外寫在 platformReportLine)。
+// 三個要留意的路徑直接取自 backendSkipNoticePaths (Backend CD 呼叫端傳入的 skip_notice_paths，順序相同)，
 // 不另外再寫一份，它們的內容與順序由 TestBackendCDSkipsPublishedVersion 檢查。
 var (
 	// reportBackendDir 是後端程式的目錄，第一個要留意的路徑。
@@ -94,8 +95,11 @@ var (
 	reportBackendFile = reportBackendDir + "/app/main.py"
 )
 
-// reportTag 是 Report skipped release 步驟的測試 repo 已經發布的 tag，也是步驟 env 的 TAG。
+// reportTag 是 Backend 的 Report skipped release 步驟的測試 repo 已經發布的 tag，也是步驟 env 的 TAG。
 const reportTag = "backend-v2.0.2"
+
+// platformReportTag 是 Platform 的 Report skipped release 步驟的測試 repo 已經發布的 tag (前綴取自 platformTagPrefix，版號 1.0.0)，也是步驟 env 的 TAG。
+const platformReportTag = platformTagPrefix + "1.0.0"
 
 // gitBaseArgs 是每個 git 指令都帶的全域選項：commit 需要的名字與信箱 (信箱用保留網域 .invalid，不會是真人)，
 // 以及 commit 與 tag 都不簽章 (測試 repo 沒有金鑰，tag 一律是 lightweight tag)。
@@ -792,10 +796,50 @@ func TestSkipStepWarnReportsUnreadableMainVersion(t *testing.T) {
 	}
 }
 
-// reportHistory 描述 Report skipped release 步驟的測試 repo 在 reportTag 之後的歷史：被檢查的 commit 是哪一個，以及它之後 origin/main 上還有哪些 commit。
+// reportLine 描述 Report skipped release 步驟的測試 repo 屬於哪一條發版線：已經發布的 tag、呼叫端要留意的路徑，以及發布當時 repo 裡的檔案。
+// 兩條發版線 (Backend 與 Platform) 共用同一個步驟與同一種測試 repo，只有這三樣內容不同，所以由 newReportFixture 依它建立測試 repo。
+type reportLine struct {
+	// tag 是這條發版線已經發布的 tag，也是步驟 env 的 TAG；測試 repo 的第一個 commit 會打上它。
+	tag string
+	// noticePaths 是這條發版線的呼叫端傳給步驟的 skip_notice_paths (步驟 env 的 SKIP_NOTICE_PATHS 每行一個)，順序就是 notice 的順序。
+	// 每個路徑在 releaseFiles 裡都必須有檔案 (路徑本身是檔案，或是它底下有檔案)，newReportFixture 會檢查，免得步驟查的是不存在的路徑而讓測試空轉。
+	noticePaths []string
+	// releaseFiles 是打上 tag 的第一個 commit 建立的檔案 (路徑 -> 內容)，也就是「已經發布的版本」裡有哪些檔案。
+	releaseFiles map[string]string
+}
+
+// backendReportLine 是 Backend 發版線的 reportLine：tag 是 reportTag，要留意的路徑是 backendSkipNoticePaths 的三個路徑 (後端目錄、photo-resources 模板與正式參數檔)，
+// 發布當時另外有版號檔 apps/backend/pyproject.toml (宣告 2.0.2，步驟不讀它，只讓這個 repo 長得像真的)。
+var backendReportLine = reportLine{
+	tag:         reportTag,
+	noticePaths: backendSkipNoticePaths,
+	releaseFiles: map[string]string{
+		"apps/backend/pyproject.toml": "[project]\nname = \"backend\"\nversion = \"2.0.2\"\n",
+		reportBackendFile:             "version 1\n",
+		reportTemplate:                "version 1\n",
+		reportParameterFile:           "{}\n",
+	},
+}
+
+// platformReportLine 是 Platform 發版線的 reportLine：tag 是 platformReportTag，要留意的路徑是 platformCDSkipNoticePaths 的三個路徑
+// (平台模板資料夾、photo-storage 的正式參數檔與 API Gateway 的正式參數檔)；它們的內容與順序由 TestPlatformCDSkipsPublishedVersion 檢查，這裡不另外再寫一份。
+// 發布當時有版號檔 infra/platform/VERSION (宣告 1.0.0，在平台模板資料夾底下)、兩個平台模板，以及兩個正式參數檔。
+var platformReportLine = reportLine{
+	tag:         platformReportTag,
+	noticePaths: platformCDSkipNoticePaths,
+	releaseFiles: map[string]string{
+		platformVersionFile:               "1.0.0\n",
+		platformPhotoStorageTemplate:      "version 1\n",
+		platformAPIGatewayTemplate:        "version 1\n",
+		platformPhotoStorageParameterFile: "{}\n",
+		platformAPIGatewayParameterFile:   "{}\n",
+	},
+}
+
+// reportHistory 描述 Report skipped release 步驟的測試 repo 在發版線的 tag 之後的歷史：被檢查的 commit 是哪一個，以及它之後 origin/main 上還有哪些 commit。
 // 兩個欄位都是 commit 的清單，每一個 map (路徑 -> 新內容) 建立一個 commit，依序排列。
 type reportHistory struct {
-	// commitsAfterTag 是 reportTag 之後、一直到被檢查的 commit 為止的 commit；被檢查的 commit 是最後一個，沒有的話就是打上 reportTag 的那個 commit。
+	// commitsAfterTag 是 reportLine 的 tag 之後、一直到被檢查的 commit 為止的 commit；被檢查的 commit 是最後一個，沒有的話就是打上 tag 的那個 commit。
 	// clone 之後 HEAD 停在被檢查的 commit，也就是 GitHub 上 actions/checkout 以 SHA 取出的、觸發這次 run 的那個 commit。
 	commitsAfterTag []map[string]string
 	// commitsAfterChecked 是被檢查的 commit 之後，才合併進 origin/main 的 commit：它們不屬於被檢查的 commit，所以不能被算進「自 tag 以來的變更」；
@@ -803,19 +847,29 @@ type reportHistory struct {
 	commitsAfterChecked []map[string]string
 }
 
-// newReportFixture 建立 Report skipped release 步驟的測試 repo：第一個 commit 建立三個要留意的路徑底下的檔案 (reportBackendFile 在 reportBackendDir 底下)，
-// 並打上 reportTag；接著依 history 建立 commit，clone 之後 HEAD 停在被檢查的 commit (見 reportHistory)。
-func newReportFixture(t *testing.T, tools scriptTools, history reportHistory) *repoFixture {
+// newReportFixture 建立 Report skipped release 步驟的測試 repo：第一個 commit 建立 line.releaseFiles 的檔案 (line.noticePaths 的每個路徑底下都有檔案)，
+// 並打上 line.tag；接著依 history 建立 commit，clone 之後 HEAD 停在被檢查的 commit (見 reportHistory)。
+// line.noticePaths 有任何一個路徑在 line.releaseFiles 裡找不到檔案時讓測試立刻失敗：步驟查的路徑在 repo 裡不存在的話，「沒有變更」是理所當然，測試就失去意義。
+func newReportFixture(t *testing.T, tools scriptTools, line reportLine, history reportHistory) *repoFixture {
 	t.Helper()
+	for _, noticePath := range line.noticePaths {
+		// covered 記錄 releaseFiles 有沒有檔案在這個路徑上或它底下
+		covered := false
+		for releaseFile := range line.releaseFiles {
+			if releaseFile == noticePath || strings.HasPrefix(releaseFile, noticePath+"/") {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			t.Fatalf("要留意的路徑 %s 在發布時的檔案 %q 裡找不到 (路徑本身或它底下都沒有檔案)，測試 repo 沒有這個路徑，「沒有變更」就不代表什麼", noticePath, slices.Sorted(maps.Keys(line.releaseFiles)))
+		}
+	}
+
 	f := newRepoFixture(t, tools)
-	// checked 是被檢查的 commit，先是打上 reportTag 的 commit，之後被 history.commitsAfterTag 的最後一個 commit 取代
-	checked := f.commit("release 2.0.2", map[string]string{
-		"apps/backend/pyproject.toml": "[project]\nname = \"backend\"\nversion = \"2.0.2\"\n",
-		reportBackendFile:             "version 1\n",
-		reportTemplate:                "version 1\n",
-		reportParameterFile:           "{}\n",
-	})
-	f.tag(reportTag, checked)
+	// checked 是被檢查的 commit，先是打上 line.tag 的 commit，之後被 history.commitsAfterTag 的最後一個 commit 取代
+	checked := f.commit("release "+line.tag, line.releaseFiles)
+	f.tag(line.tag, checked)
 	for i, files := range history.commitsAfterTag {
 		checked = f.commit(fmt.Sprintf("change %d after the tag", i+1), files)
 	}
@@ -888,7 +942,7 @@ func TestSkipStepReportMarksChangedPaths(t *testing.T) {
 		t.Fatalf("Backend CD 呼叫端傳入的 skip_notice_paths 是 %q，這個測試的 repo 是依 backendSkipNoticePaths (%q) 建立的，兩邊必須相同", got, backendSkipNoticePaths)
 	}
 
-	f := newReportFixture(t, tools, reportHistory{
+	f := newReportFixture(t, tools, backendReportLine, reportHistory{
 		commitsAfterTag: []map[string]string{{reportTemplate: "version 2\n"}},
 	})
 	result := f.run(step, map[string]string{"TAG": reportTag, "SKIP_NOTICE_PATHS": noticePaths})
@@ -908,7 +962,7 @@ func TestSkipStepReportCountsCommitsPerPath(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadSkipStep(t, backendReportStepName)
 
-	f := newReportFixture(t, tools, reportHistory{
+	f := newReportFixture(t, tools, backendReportLine, reportHistory{
 		commitsAfterTag: []map[string]string{
 			{reportBackendFile: "version 2\n"},
 			{reportBackendFile: "version 3\n", reportTemplate: "version 2\n"},
@@ -936,7 +990,7 @@ func TestSkipStepReportCountsParameterFileChange(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadSkipStep(t, backendReportStepName)
 
-	f := newReportFixture(t, tools, reportHistory{
+	f := newReportFixture(t, tools, backendReportLine, reportHistory{
 		commitsAfterTag: []map[string]string{
 			{reportParameterFile: "{\"changed\": \"after the tag\"}\n"},
 		},
@@ -947,6 +1001,43 @@ func TestSkipStepReportCountsParameterFileChange(t *testing.T) {
 	requireSkipReport(t, result, reportTag, backendSkipNoticePaths, map[string]int{reportParameterFile: 1})
 }
 
+// spectra-scenario: delivery-pipelines / Skip an unchanged platform version
+// TestSkipStepReportPlatformParameterFileChange 實際執行 Report skipped release 步驟，涵蓋 Skip an unchanged platform version 的 notice 部分：
+// platformReportTag (platform-v1.0.0) 之後只有一個 commit 改了 API Gateway 的正式參數檔 infra/params/prod-api-gateway.json (platformAPIGatewayParameterFile)，
+// SKIP_NOTICE_PATHS 取自 Platform CD 呼叫端真正傳入的 skip_notice_paths 輸入 (三個路徑)，結束碼 0；
+// 依序輸出一行含 platform-v1.0.0 的 ::notice::，接著三個路徑各一行 ::notice::，
+// 只有 infra/params/prod-api-gateway.json 那一行寫出 1 個 commit，infra/platform 與 infra/params/prod-photo-storage.json 沒有變更 (0 個 commit)。
+// 既有的 Backend 測試只涵蓋 Backend 的三個路徑，這個測試補上 Platform 的路徑與 tag 前綴，所以 newReportFixture 才參數化 (見 reportLine)。
+// 抓得到的改壞：步驟查詢的路徑錯了 (每個路徑都查同一個不存在的路徑)，或 Platform CD 傳入的 skip_notice_paths 少了、多了、順序不同。
+func TestSkipStepReportPlatformParameterFileChange(t *testing.T) {
+	tools := requireScriptTools(t)
+	step := loadSkipStep(t, backendReportStepName)
+
+	// noticePaths 是呼叫端真正傳入的 skip_notice_paths；測試 repo 的檔案取自 platformCDSkipNoticePaths 的三個路徑，
+	// 所以呼叫端傳入的內容與順序必須和它相同，否則步驟檢查的路徑和測試 repo 對不起來 (這裡先失敗，免得後面的失敗訊息讓人看不懂)
+	noticePaths := platformCallerInputs(t)["skip_notice_paths"]
+	if got := inputLines(noticePaths); !slices.Equal(got, platformCDSkipNoticePaths) {
+		t.Fatalf("Platform CD 呼叫端傳入的 skip_notice_paths 是 %q，這個測試的 repo 是依 platformCDSkipNoticePaths (%q) 建立的，兩邊必須相同", got, platformCDSkipNoticePaths)
+	}
+
+	f := newReportFixture(t, tools, platformReportLine, reportHistory{
+		commitsAfterTag: []map[string]string{
+			{platformAPIGatewayParameterFile: "{\"changed\": \"after the tag\"}\n"},
+		},
+	})
+	result := f.run(step, map[string]string{"TAG": platformReportTag, "SKIP_NOTICE_PATHS": noticePaths})
+
+	result.requireSuccess(t)
+	requireSkipReport(t, result, platformReportTag, inputLines(noticePaths), map[string]int{
+		// 唯一有變更的路徑：tag 之後剛好 1 個 commit 改了它
+		platformAPIGatewayParameterFile: 1,
+		// 平台模板資料夾沒有變更：明列 0，讓預期一目了然 (沒列出的路徑也預期沒有變更，見 requireSkipReport)
+		platformTemplateDirectory: 0,
+		// photo-storage 的正式參數檔沒有變更
+		platformPhotoStorageParameterFile: 0,
+	})
+}
+
 // TestSkipStepReportWithoutPaths 實際執行 Report skipped release 步驟，確認呼叫端沒有指定要留意的路徑 (SKIP_NOTICE_PATHS 是空白) 時：
 // 結束碼 0、標準輸出只有一行含 tag 的 ::notice::，不逐一列出路徑 (skip_notice_paths 是選填的輸入，沒傳時就是空白)。
 // 這是步驟的另一個分支，spec 沒有對應的 Scenario，所以沒有 spectra-scenario 標註。
@@ -954,7 +1045,7 @@ func TestSkipStepReportWithoutPaths(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadSkipStep(t, backendReportStepName)
 
-	f := newReportFixture(t, tools, reportHistory{
+	f := newReportFixture(t, tools, backendReportLine, reportHistory{
 		commitsAfterTag: []map[string]string{{reportTemplate: "version 2\n"}},
 	})
 	result := f.run(step, map[string]string{"TAG": reportTag, "SKIP_NOTICE_PATHS": ""})

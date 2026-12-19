@@ -1265,10 +1265,11 @@ func TestPackagerServiceDefinedInBothEnvironments(t *testing.T) {
 }
 
 // spectra-scenario: infrastructure-environments / Define the job service in the photo resources template
+// spectra-scenario: backend-image-packaging / Give the packaging service room for a large ZIP
 //
 // TestPackagerFunctionSettings 確認打包服務函式的每個屬性，且屬性不多也不少：
-// 映像、x86_64、記憶體 2048 MB、逾時 120 秒、/tmp 512 MB、日誌格式 Text 並寫到自己的日誌群組、執行角色是自己的角色；
-// 這些設定與照片函式相同；環境變數的鍵與值：S3_BUCKET_NAME 匯入 <環境>-PhotoBucketName，
+// 映像、x86_64、記憶體 2048 MB、逾時 120 秒、/tmp 2048 MB、日誌格式 Text 並寫到自己的日誌群組、執行角色是自己的角色；
+// 這些設定 (/tmp 除外，它比照片函式大) 與照片函式相同；環境變數的鍵與值：S3_BUCKET_NAME 匯入 <環境>-PhotoBucketName，
 // IMAGE_HOSTS 是直接寫在模板的字面值，JOB_SERVICE_FUNCTION_NAME 是任務服務函式的 Ref，DEBUG_MODE 的條件同照片函式 (正式有、測試沒有)。
 func TestPackagerFunctionSettings(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
@@ -1286,13 +1287,13 @@ func TestPackagerFunctionSettings(t *testing.T) {
 			requireStrings(t, what+" 的 ImageConfig.Command", mustDig(t, what, properties, "ImageConfig", "Command"), packagerImageCommand)
 			requireString(t, what+" 的 MemorySize", properties["MemorySize"], "2048")
 			requireString(t, what+" 的 Timeout", properties["Timeout"], "120")
-			requireString(t, what+" 的 EphemeralStorage.Size", mustDig(t, what, properties, "EphemeralStorage", "Size"), "512")
+			requireString(t, what+" 的 EphemeralStorage.Size", mustDig(t, what, properties, "EphemeralStorage", "Size"), "2048")
 			requireString(t, what+" 的 LoggingConfig.LogFormat", mustDig(t, what, properties, "LoggingConfig", "LogFormat"), "Text")
 			requireString(t, what+" 的 LoggingConfig.LogGroup", mustDig(t, what, properties, "LoggingConfig", "LogGroup"), "${"+packagerLogGroupID+"}")
 			requireString(t, what+" 的 Role", properties["Role"], "${"+packagerRoleID+".Arn}")
 
-			// 映像、架構、記憶體、逾時與 /tmp 的設定與照片函式相同。
-			for _, key := range []string{"Architectures", "Code", "EphemeralStorage", "MemorySize", "PackageType", "Timeout"} {
+			// 映像、架構、記憶體與逾時的設定與照片函式相同；/tmp 不在這份清單裡，它比照片函式大，由上面的 EphemeralStorage.Size 檢查。
+			for _, key := range []string{"Architectures", "Code", "MemorySize", "PackageType", "Timeout"} {
 				requireEqual(t, what+" 的 "+key+" (應與照片函式相同)", properties[key], photo[key])
 			}
 

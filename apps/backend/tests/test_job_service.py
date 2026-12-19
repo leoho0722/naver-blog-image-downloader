@@ -136,7 +136,7 @@ def build_regular_job(
     status: Any = "processing",
     result: dict | None = None,
 ) -> dict:
-    """組出事先放進 S3 的一般任務文件（沒有 parser 欄位）
+    """組出事先放進 S3 的一般任務文件（parser 是 regular，期限 expires_at 是整數）
 
     Args:
         job_id: 任務 ID
@@ -149,8 +149,21 @@ def build_regular_job(
         "blog_url": BLOG_URL,
         "result": result,
         "created_at": CREATED_AT,
+        "parser": "regular",
         "expires_at": EXPIRES_AT,
     }
+
+
+def build_job_without_parser(*, status: Any = "processing", result: dict | None = None) -> dict:
+    """組出事先放進 S3 的任務文件：沒有 parser 欄位，其餘欄位和一般任務文件相同（期限 expires_at 是整數）
+
+    Args:
+        status: 任務狀態，預設是處理中
+        result: 任務結果，預設是還沒有結果
+    """
+    job = build_regular_job(status=status, result=result)
+    del job["parser"]
+    return job
 
 
 def build_ai_job(
@@ -182,7 +195,6 @@ def build_ai_job(
 def build_regular_job_without_expires_at() -> dict:
     """組出事先放進 S3 的一般任務文件：處理中、parser 是 regular、沒有 expires_at（無法判斷期限，是任務資料格式錯誤）"""
     job = build_regular_job()
-    job["parser"] = "regular"
     del job["expires_at"]
     return job
 
@@ -224,7 +236,7 @@ class SuccessCase:
     now: int
     # 預期回傳的任務文件
     returned_job: dict
-    # 預期回傳的任務文件裡 parser 欄位的值；一般任務沒有這個欄位，所以是 None
+    # 預期回傳的任務文件裡 parser 欄位的值；任務文件沒有這個欄位時是 None
     parser: str | None
 
 
@@ -252,10 +264,12 @@ class ErrorCase:
 COMPLETED_REGULAR_JOB = build_regular_job(status="completed", result=completed_result())
 # 範例表用的任務：已完成的 AI 任務，保存 2 個圖片網址
 COMPLETED_AI_JOB = build_ai_job(status="completed", result=completed_result())
+# 補充用的任務：已完成、沒有 parser 欄位的任務，保存 2 個圖片網址
+COMPLETED_JOB_WITHOUT_PARSER = build_job_without_parser(status="completed", result=completed_result())
 # 範例表用的任務：處理中的一般任務，期限是 EXPIRES_AT；現在時間離期限 10 秒時還沒逾期，過了期限就逾期
 PROCESSING_REGULAR_JOB = build_regular_job()
 
-# 範例表「Successful job service requests」的全部兩列，順序與 spec 相同
+# 範例表「Successful job service requests」的兩列，順序與 spec 相同，後面接一列補充：沒有 parser 欄位的已完成任務
 SUCCESS_CASES = (
     SuccessCase(
         name="completed_regular_job_for_get_packageable",
@@ -263,7 +277,7 @@ SUCCESS_CASES = (
         op="get_packageable",
         now=PAST_DEADLINE,
         returned_job=COMPLETED_REGULAR_JOB,
-        parser=None,
+        parser="regular",
     ),
     SuccessCase(
         name="completed_ai_job_for_get_packageable",
@@ -272,6 +286,14 @@ SUCCESS_CASES = (
         now=PAST_DEADLINE,
         returned_job=COMPLETED_AI_JOB,
         parser="ai",
+    ),
+    SuccessCase(
+        name="completed_job_without_parser_for_get_packageable",
+        stored_job=COMPLETED_JOB_WITHOUT_PARSER,
+        op="get_packageable",
+        now=PAST_DEADLINE,
+        returned_job=COMPLETED_JOB_WITHOUT_PARSER,
+        parser=None,
     ),
 )
 
@@ -492,7 +514,7 @@ class ReturnJobTest(JobServiceTestCase):
     # spectra-scenario: backend-job-service / Return a job from the job service
     # spectra-scenario: backend-job-service / Return a job from the job service / Successful job service requests
     def test_return_the_job_from_the_job_service(self):
-        """範例表每一列各用一個全新的後端：回傳 ok 與原樣的任務文件，保存的任務不變，也沒有寫入"""
+        """範例表每一列（加上補充的沒有 parser 欄位的任務）各用一個全新的後端：回傳 ok 與原樣的任務文件，保存的任務不變，也沒有寫入"""
         for case in SUCCESS_CASES:
             with self.subTest(case_name=case.name):
                 backend = install_backend_fakes(self)

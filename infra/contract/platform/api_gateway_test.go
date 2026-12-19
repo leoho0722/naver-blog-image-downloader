@@ -85,13 +85,17 @@ const (
 )
 
 const (
-	// aiRouteKey 是 AI 路由的 RouteKey，也是正式 stage 的 RouteSettings 用來設定節流的路由鍵。
-	aiRouteKey = "POST /api/photos/agent"
 	// throttleRateLimit 是節流每秒允許的請求數：正式對 AI 路由的 RouteSettings 與測試整個 stage 的節流都是這個值。
 	throttleRateLimit = "2"
 	// throttleBurstLimit 是節流的突發請求數上限：正式對 AI 路由的 RouteSettings 與測試整個 stage 的節流都是這個值。
 	throttleBurstLimit = "5"
 )
+
+// aiRouteKey 是 AI 路由的 RouteKey (POST 加路徑)，也是正式 stage 的 RouteSettings 用來設定節流的路由鍵。
+// 路徑不寫死在這個測試裡，而是取自 Go 處理器原始碼的常數 agentPhotoPath (讀法見 go_handler_path_test.go)：
+// 所以 Go 的路徑與模板的 AI 路由對不上時，用到它的檢查會失敗：Platform CI 與 Backend Go CI 都執行這個套件，
+// 只改模板的 PR 在 Platform CD 部署 API Gateway 之前、只改 Go 路徑的 PR 在 Backend Go CD 部署 Go 函式之前就會被擋下。
+var aiRouteKey = "POST " + goHandlerAgentPathResult.Path
 
 const (
 	// prodCorsOrigin 是正式 API 唯一允許的 CORS 來源：GitHub Pages 網站的來源 (協定加主機，沒有路徑也沒有結尾斜線)，
@@ -149,8 +153,9 @@ type apiRouteRule struct {
 var (
 	// apiPhotosRoute 是 POST /api/photos：任務服務函式 (一般任務的提交)，兩個環境都有，沒有條件。
 	apiPhotosRoute = apiRouteRule{"PhotosRoute", "PhotosIntegration", "PhotosInvokePermission", "POST /api/photos", "/api/photos", jobServiceArnExport}
-	// apiAgentRoute 是 POST /api/photos/agent：Go 函式 (AI 解析器)，兩個環境都有，沒有條件 (沒有關閉 AI 路由的開關)。
-	apiAgentRoute = apiRouteRule{"AiAgentRoute", "AiAgentIntegration", "AiAgentInvokePermission", aiRouteKey, "/api/photos/agent", goArnExport}
+	// apiAgentRoute 是 POST 加上 Go 處理器的路徑 (目前是 /api/photos/agent)：Go 函式 (AI 解析器)，兩個環境都有，沒有條件 (沒有關閉 AI 路由的開關)。
+	// 路由鍵 (aiRouteKey) 與呼叫權限的路徑都取自 Go 處理器原始碼的常數 agentPhotoPath，不寫死。
+	apiAgentRoute = apiRouteRule{"AiAgentRoute", "AiAgentIntegration", "AiAgentInvokePermission", aiRouteKey, goHandlerAgentPathResult.Path, goArnExport}
 	// apiJobStatusRoute 是 GET /api/jobs/{job_id}：任務查詢函式，兩個環境都有，沒有條件。
 	apiJobStatusRoute = apiRouteRule{"JobStatusRoute", "JobStatusIntegration", "JobStatusInvokePermission", "GET /api/jobs/{job_id}", "/api/jobs/{job_id}", jobServiceArnExport}
 	// apiPackageCreateRoute 是 POST /api/packages：打包函式，兩個環境都有，沒有條件。
@@ -760,10 +765,15 @@ func TestBrowserOriginProblem(t *testing.T) {
 	}
 }
 
+// spectra-scenario: delivery-pipelines / Stop a platform release whose AI route no longer matches the Go handler
+// spectra-scenario: delivery-pipelines / Stop a Go release whose handler path no longer matches the AI route
+//
 // TestAPIGatewayRoutesIntegrationsAndPermissions 確認每條路由、它專屬的整合與呼叫權限，屬性剛好等於預期，不多也不少：
 // 整合是 AWS_PROXY、POST、payload 格式 2.0、逾時 30000 毫秒、整合位址是匯入的函式 ARN 本身；
 // 呼叫權限的 SourceArn 是「<API>/*/*/<路徑>」而且沒有 SourceAccount (正式現況)，路徑裡的路徑參數 (例如 {job_id}) 要寫成 *；
 // 路由的 Target 指向自己的整合，並等呼叫權限建好才建立。
+// AI 路由的路由鍵 (POST 加路徑) 與呼叫權限的路徑用的是 Go 處理器原始碼裡 agentPhotoPath 的值 (見 go_handler_path_test.go)，不是寫死的字串：
+// 所以只改模板的 AI 路由 (平台發版線)，或只改 Go 的 agentPhotoPath (Go 發版線)，兩邊對不上時這個測試都會失敗，擋在部署之前。
 func TestAPIGatewayRoutesIntegrationsAndPermissions(t *testing.T) {
 	for _, tc := range apiGatewayCases {
 		t.Run(tc.Name, func(t *testing.T) {

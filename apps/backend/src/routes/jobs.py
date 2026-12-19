@@ -143,8 +143,8 @@ class _SubmissionRequest:
     blog_url: str
 
 
-# 狀態查詢時，逾期的 AI 任務收斂寫入持續被別人搶先，請使用者稍後再查詢的訊息
-_AI_STATUS_CONFLICT_MESSAGE = "任務狀態更新發生競爭，請稍後重試。"
+# 狀態查詢時，逾期任務的收斂寫入持續被別人搶先（AI 任務與一般任務都會），請使用者稍後再查詢的訊息
+_STATUS_CONFLICT_MESSAGE = "任務狀態更新發生競爭，請稍後重試。"
 # 狀態查詢時，任務資料格式錯誤的訊息
 _STATUS_MALFORMED_MESSAGE = "任務資料格式錯誤，無法查詢狀態。"
 
@@ -173,7 +173,7 @@ def _job_status_response(job_id: str, *, extra_headers: dict[str, str] | None = 
     except JobConflictError as error:
         # 逾期任務的收斂寫入一直被其他寫入搶先，請用戶端稍後再查詢
         helper.debug_print(f"任務 {job_id} 逾期收斂持續競爭: {error}")
-        response = build_response(503, {"error": _AI_STATUS_CONFLICT_MESSAGE}, extra_headers=extra_headers)
+        response = build_response(503, {"error": _STATUS_CONFLICT_MESSAGE}, extra_headers=extra_headers)
         helper.debug_print(f"Response: {response}")
         return response
     except MalformedJobError as error:

@@ -274,14 +274,16 @@ jobs:
           go-version-file: infra/contract/go.mod
           cache-dependency-path: infra/contract/go.sum
 
-      # 跑根套件（.）與 AI 解析器模板的子套件（./aiparser）；帳戶模板與 workflow 的子套件由 Infra CI 執行，共用模板的子套件由 Backend CI 執行。
+      # 跑根套件（.）、AI 解析器模板的子套件（./aiparser）與平台的子套件（./platform）；帳戶模板與 workflow 的子套件由 Infra CI 執行，共用模板的子套件由 Backend CI 執行。
       # 根套件放著公開入口偵測、刪除政策分類表等共用函式與它們的自測：Backend Go CD 只等這份 CI，
       # 根套件的自測若只剩 Infra CI 會執行，偵測器退化時部署關卡就擋不住，所以這裡也要跑（這份 CI 的觸發路徑本來就含根套件的檔案）。
+      # ./platform 是跨發版線的檢查：它會比對 AI 解析器與其他模板的 export 名稱，也會讀 apps/backend-go/http.go 的 agentPhotoPath，確認它和 API Gateway 的 AI 路由一致，
+      # 只改 ai-parser 的 export，或只改 Go 的 agentPhotoPath 時，Backend Go CD 部署前就會被擋下。
       # -count=1 讓 Go 不沿用上次的測試結果：Go 判斷能不能沿用時，不會重新檢查模組以外的檔案，
       # 而契約測試讀的模板、參數檔都在 infra/contract 模組之外；CI 還原 Go 的快取後，只改模板可能直接顯示上次的成功結果（cached），新模板沒有真的被檢查
       - name: Run AI parser contract tests
         working-directory: infra/contract
-        run: go test -race -count=1 . ./aiparser
+        run: go test -race -count=1 . ./aiparser ./platform
 
   # 只建置 Go 映像、不推送：Dockerfile 或依賴出錯時在 PR 階段就會發現，不必等到合併後 Backend Go CD 才知道。
   # 關閉 provenance／SBOM 與指定 linux/amd64 的旗標和 Backend Go CD 的共用部署 workflow（deploy-component.yml）相同

@@ -235,6 +235,20 @@ class FakeS3:
         error = s3_client_error(code, http_status, operation)
         self._injected_errors.append(InjectedError(operation, key, error, times))
 
+    def fail_with(self, operation: str, key: str, error: BaseException, *, times: int | None = None):
+        """安排某個方法存取某個 key 時拋出指定的例外（例如 botocore 的連線錯誤）
+
+        和 fail 不同，例外原樣拋出，不必是 S3 回的錯誤；upload_file 只會把 ClientError
+        包成 S3UploadFailedError，其他例外照真實 boto3 的行為原樣往外拋。
+
+        Args:
+            operation: 要攔截的 boto3 方法名稱，例如 upload_file
+            key: 要攔截的 key
+            error: 要拋出的例外
+            times: 拋出幾次後恢復正常；None 代表每次都拋
+        """
+        self._injected_errors.append(InjectedError(operation, key, error, times))
+
     # ── 查詢 ──
 
     def read_json(self, key: str) -> Any:

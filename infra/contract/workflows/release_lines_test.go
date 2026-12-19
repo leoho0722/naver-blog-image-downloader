@@ -294,7 +294,7 @@ func checkConcurrencyGroupsDiffer(lines []releaseLine) []string {
 
 // checkRegionsEqual 檢查規則 4：有區域的線，區域都相同，任一邊沒有區域就略過。
 // 區域不是機密，但 AWS_REGION 只是 production environment 的變數，呼叫的 job 讀不到，所以每個呼叫端各自直接寫出區域，沒有單一來源：
-// 只改了其中一個，另一條線就會把正式環境部署到不同的區域。回傳所有問題，空清單代表沒有問題。
+// 只改了其中一個，另一條線就會把正式環境部署到不同的區域。訊息只列兩條線的名稱，不印區域值 (失敗訊息只列名稱，不印原始值)。回傳所有問題，空清單代表沒有問題。
 func checkRegionsEqual(lines []releaseLine) []string {
 	var problems []string
 	pairsOf(lines, func(left, right releaseLine) {
@@ -302,7 +302,7 @@ func checkRegionsEqual(lines []releaseLine) []string {
 			return
 		}
 		if left.Region != right.Region {
-			problems = append(problems, fmt.Sprintf("%s：%s 的區域是 %q，%s 的區域是 %q，有區域的發版線區域必須相同：區域改了，所有呼叫端 workflow 要一起改", releaseLineRuleRegion, nameLabel(left.Name), left.Region, nameLabel(right.Name), right.Region))
+			problems = append(problems, fmt.Sprintf("%s：%s 與 %s 的區域不同，有區域的發版線區域必須相同：區域改了，所有呼叫端 workflow 要一起改", releaseLineRuleRegion, nameLabel(left.Name), nameLabel(right.Name)))
 		}
 	})
 	return problems
@@ -587,9 +587,13 @@ type releaseLineCase struct {
 
 // TestReleaseLineRulesReportDuplicates 對八條規則各用反例確認它真的會回報問題：
 // 在真實表的複本上，故意把兩條線的值設成重複或互相包含，確認那條規則 (與整體入口 checkReleaseLines) 都回報問題，
-// 而且問題訊息提到那條規則的名稱與兩條線的名稱。這是防止規則寫壞 (永遠通過) 的看守。
+// 而且問題訊息提到那條規則的名稱與兩條線的名稱。區域不同的反例另外確認訊息不印區域值 (見函式末尾)。這是防止規則寫壞 (永遠通過) 的看守。
 func TestReleaseLineRulesReportDuplicates(t *testing.T) {
 	baseline := releaseLines(t)
+	// changePlatformRegion 把 Platform 的區域改成 us-east-1 (真實表的區域不是它)，規則 4 應該回報區域不同。
+	changePlatformRegion := func(t *testing.T, lines []releaseLine) {
+		lineNamed(t, lines, "Platform").Region = "us-east-1"
+	}
 	cases := []releaseLineCase{
 		{"規則 1：元件名稱相同", releaseLineRuleIdentity, checkIdentityDiffers, func(t *testing.T, lines []releaseLine) {
 			lineNamed(t, lines, "Platform").ComponentName = lineNamed(t, lines, "Backend").ComponentName
@@ -635,9 +639,7 @@ func TestReleaseLineRulesReportDuplicates(t *testing.T) {
 			web.ConcurrencyExpression = web.ConcurrencyExpression + " " + borrowed
 		}, "Platform", "Web"},
 
-		{"規則 4：區域不同", releaseLineRuleRegion, checkRegionsEqual, func(t *testing.T, lines []releaseLine) {
-			lineNamed(t, lines, "Platform").Region = "us-east-1"
-		}, "Backend", "Platform"},
+		{"規則 4：區域不同", releaseLineRuleRegion, checkRegionsEqual, changePlatformRegion, "Backend", "Platform"},
 
 		{"規則 5：stack 名稱重複", releaseLineRuleStacks, checkStacksDiffer, func(t *testing.T, lines []releaseLine) {
 			lineNamed(t, lines, "Backend Go").Stacks[0].Name = lineNamed(t, lines, "Backend").Stacks[0].Name
@@ -735,6 +737,16 @@ func TestReleaseLineRulesReportDuplicates(t *testing.T) {
 				t.Errorf("反例「%s」也應該讓整體入口 checkReleaseLines 回報同樣的問題，實際的問題是 %q", c.name, all)
 			}
 		})
+	}
+
+	// 區域不同的訊息只列兩條線的名稱，不印區域值 (失敗訊息只列名稱，不印原始值)：
+	// 上面的反例把 Platform 的區域改成 us-east-1，訊息裡不能出現這個值；失敗時也不附上問題內容，避免 CI 的 log 印出區域值。
+	regionLines := cloneReleaseLines(baseline)
+	changePlatformRegion(t, regionLines)
+	for _, problem := range checkRegionsEqual(regionLines) {
+		if strings.Contains(problem, "us-east-1") {
+			t.Errorf("區域不同的問題訊息不能印出區域值 us-east-1，訊息只能列兩條發版線的名稱")
+		}
 	}
 }
 
