@@ -1,6 +1,6 @@
 ## 1. 收掉照片函式的路由與 #67 的過渡結構（Python patch 3.0.1 → 3.0.2）
 
-- [ ] 1.1 依設計「照片函式只把 worker 事件交給 workers.dispatch，其他事件一律忽略」的 #116 部分與「回應模組併回路由模組，未知路由改用 router 的同一個函式」，修改 `apps/backend/src/router.py`：
+- [x] 1.1 依設計「照片函式只把 worker 事件交給 workers.dispatch，其他事件一律忽略」的 #116 部分與「回應模組併回路由模組，未知路由改用 router 的同一個函式」，修改 `apps/backend/src/router.py`：
   - **`extract_route_info`**：`event`、`requestContext`、`http` 任何一層不是 dict 時回 `("", "")`；`rawPath` 不是字串時路徑是 `""`；`method` 不是字串時方法是 `""`。stage 前綴的處理不變。
   - **新增 `answer_by_route_key(event, context, route_table)`**：行為照設計的 Implementation Contract。
   - **兩個路由模組**：`routes.jobs.handle_http_event` 與 `routes.packages.handle_http_event` 改成呼叫它，刪除各自那份相同的未知路由處理。
@@ -12,7 +12,17 @@
   - 新的 `extract_route_info` 測試在改程式前失敗（`AttributeError` 或 `TypeError`），改後通過；改程式前的失敗訊息記在本任務下方。
   - `tests/test_resource_routes.py` 既有的未知路由情境不改也通過。
   - 在 devcontainer 執行完整的 `python -m unittest`、`ruff check`、`ruff format --check`，全部通過。
-- [ ] 1.2 [after: 1.1] 依設計「打包路由直接呼叫打包規則，打包服務忽略內部請求」與 spec「The packaging service answers the package routes」「The packaging service reads jobs only through the job service」，先把測試改成經路由，再讓路由直接呼叫打包規則：
+
+  結果（2026-12-19，devcontainer）：
+  - 改程式前：`tests/test_http_helpers.py` 換回原本的 `router.py` 時，整個模組因為沒有 `answer_by_route_key` 而無法匯入，這不算測試真的失敗。所以只把新的 `answer_by_route_key` 加到原本的 `router.py`，留著原本的 `extract_route_info` 再跑：28 個測試中 1 個失敗、9 個錯誤。
+    - `ExtractRouteInfoTests` 的四種不是 dict 的事件拋出 `AttributeError: 'str' object has no attribute 'get'` 與 `TypeError: argument of type 'NoneType' is not iterable`、`TypeError: string indices must be integers, not 'str'`。
+    - `rawPath` 是 123 拋出 `AttributeError: 'int' object has no attribute 'startswith'`。
+    - `method` 是 `None` 時回 `('/api/jobs/abc', None)`，不是 `('/api/jobs/abc', '')`。
+    - `AnswerByRouteKeyTests` 的四種形狀不對的事件同樣拋錯。
+  - 改程式後：新的測試全部通過；`tests/test_resource_routes.py` 沒有修改，也通過。
+  - `router.py` 現在匯入 `response_builder`（替兩個服務回 404），所以 `tests/test_architecture_boundaries.py` 的 `RESPONSE_BUILDER_ENTRY_FILES` 加上 `router.py`，並改寫允許名單的說明與違規訊息。1.5 刪掉 `app.py` 的路由程式時，再把 `app.py` 從這份名單拿掉。
+  - 完整單元測試 770 個通過，`ruff check` 與 `ruff format --check` 都通過。
+- [x] 1.2 [after: 1.1] 依設計「打包路由直接呼叫打包規則，打包服務忽略內部請求」與 spec「The packaging service answers the package routes」「The packaging service reads jobs only through the job service」，先把測試改成經路由，再讓路由直接呼叫打包規則：
   - **測試先改**：`tests/test_packager_service.py` 中送 `{"op": "request_package", ...}`、`{"op": "get_package", ...}` 的情境（成功、快取、失敗的打包、錯誤代號表、任務服務忙碌、不攔截的例外），改成經 `POST /api/packages`、`GET /api/packages/{package_id}` 驗證 spec 範例表的狀態碼與內容。內容與 `tests/test_resource_routes.py` 既有的情境完全重複的，刪除重複的一份。這一步完成時，程式還沒改，測試要全部通過。
   - **程式再改**：`routes.packages` 直接呼叫 `packager.service.request_package` 與 `packager.service.get_status`，依設計的對照表把例外轉成回應；原 `routes.package_responses` 的回應組裝併入 `routes.packages`，刪除 `routes/package_responses.py`。
   - **紀錄**：任務資料格式錯誤與任務服務被節流時印的 `debug_print` 照搬，不新增紀錄事件。
@@ -21,7 +31,16 @@
   - 改程式前後，打包路由的測試全部通過，且回應內容一字不差。
   - spec「The packaging service answers the package routes」範例表的每一列都有測試，包括新寫明訊息的三列（400 的照片選擇格式錯誤、500 的 AI 任務資料格式錯誤、404 的打包任務不存在）。
   - 在 devcontainer 執行完整的 `python -m unittest`、`ruff check`、`ruff format --check`，全部通過。
-- [ ] 1.3 [after: 1.2] 依設計「打包路由直接呼叫打包規則，打包服務忽略內部請求」與 spec「The packaging service serves only package routes and package workers」「Packaging service answers internal requests」（REMOVED）「The packaging service keeps collected log entries only for the current invocation」「Packaging service loads no extraction code」：
+
+  結果（2026-12-19，devcontainer）：
+  - 測試先改：`tests/test_packager_service.py` 的打包情境改成經兩條路由，與 `tests/test_resource_routes.py` 完全重複的四組刪掉一份。程式還沒改時跑完整單元測試，767 個通過。
+  - 範例表的每一列：Package route responses 的十列都在 `tests/test_resource_routes.py` 的 `PACKAGE_ROUTE_CASES`。其中 500「AI 任務資料格式錯誤，無法打包。」原本只在 `test_packager_service.py` 以內部請求驗證，這次補成路由的一列。
+  - 程式再改：`routes/packages.py` 直接呼叫 `packager.service` 並在同一個模組轉成回應，刪除 `routes/package_responses.py`。
+    - `tests/test_resource_routes.py` 原本 mock 內部 API 的兩個測試，改成 mock 打包規則，確認路由把 `job_id`、原樣的 `indices` 與 `context`，或 `package_id` 交給規則。
+    - 「內部 API 回不能用的結果」那個測試已沒有對應的路徑，刪除。
+    - 邊界測試的匯入鏈與匯入者清單拿掉 `routes.package_responses`。
+  - 改程式後跑完整單元測試，766 個通過，回應內容的斷言都沒改；`ruff check` 與 `ruff format --check` 通過。
+- [x] 1.3 [after: 1.2] 依設計「打包路由直接呼叫打包規則，打包服務忽略內部請求」與 spec「The packaging service serves only package routes and package workers」「Packaging service answers internal requests」（REMOVED）「The packaging service keeps collected log entries only for the current invocation」「Packaging service loads no extraction code」：
   - **入口**：`packager_app.lambda_handler` 的第四個分支改成印 `{"event": "event_ignored", "reason": "unsupported_event"}`、回傳 `None`；更新檔頭與函式註解。
   - **刪除**：`apps/backend/src/packager/api.py`；`data_models.PackagerOperation`、`PackagerErrorCode`（先搜尋 `src` 與 `tests` 確認沒有其他使用者）。
   - **測試**：
@@ -33,16 +52,47 @@
   驗證：
   - 在 `apps/backend` 搜尋 `request_package"`、`get_package"`、`packager.api`、`package_responses`，只剩 spec 情境用到的測試事件。
   - 在 devcontainer 執行完整的 `python -m unittest`、`ruff check`、`ruff format --check`，全部通過。
-- [ ] 1.4 [after: 1.3] 依設計「回應模組併回路由模組，未知路由改用 router 的同一個函式」與 spec「The job service loads only job code」：
+
+  結果（2026-12-19，devcontainer）：
+  - 入口的第四個分支改成印 `event_ignored`（`reason` 是 `unsupported_event`）後回傳 `None`。
+  - 刪除 `packager/api.py`、`PackagerOperation`、`PackagerErrorCode`；刪除前確認只剩 `packager/api.py` 使用這兩個型別。
+  - 測試對應：
+    - spec 範例表 ignored events 的四列在 `tests/test_packager_service.py` 的 `UnsupportedEventsTest`。
+    - earlier invocations 的三列在 `tests/test_invocation_log_scope.py` 的 `PackagingServiceLogScopeTest`。
+    - 打包服務的路由允許清單縮成 `routes` 與 `routes.packages`。
+  - 搜尋 `request_package"`、`get_package"`、`packager.api`、`package_responses`、`PackagerOperation`、`PackagerErrorCode`，`src` 已沒有；`tests` 只剩幾種：
+    - 被忽略的事件（spec 範例表與補充案例）。
+    - 「HTTP 事件帶 `op` 欄位仍走路由」的測試事件。
+    - mock 的目標 `packager.service.request_package`。
+    - 邊界測試合成的匯入範例。
+  - 另外修正兩處描述舊行為的註解：
+    - `packager/service.py` 的「打包入口回 unavailable」改成「`routes.packages` 回 503」。
+    - `router.is_http_api_event` 的說明改成「打包服務忽略其他事件」。
+  - `tests/test_workers.py` 有一個早就存在的情境標註，指向已不存在的情境標題，改成指向 `Run the extraction worker for either kind of worker event / worker events`。
+  - 完整單元測試 765 個通過，`ruff check` 與 `ruff format --check` 通過。
+- [x] 1.4 [after: 1.3] 依設計「回應模組併回路由模組，未知路由改用 router 的同一個函式」與 spec「The job service loads only job code」：
   - **合併**：`routes.job_responses.job_status_response` 併入 `routes.jobs`，刪除 `routes/job_responses.py`；改寫提到它的註解（`job_service_app.py`、`routes/jobs.py` 的檔頭）。
   - **註解**（#81 第 6 條）：`job_service_app.py` 的模組說明、`routes/jobs.py` 的模組說明（`POST /api/photos` 那一項）與 `jobs/__init__.py` 的模組說明，不再寫「照片函式把收到的事件原樣轉來」，改成 API Gateway 直接送來（平台 1.3.1 起）。`job_service_app.py` 說明派送擷取 worker 的句子（非同步呼叫照片函式）照舊。
   - **測試**：改用 `routes.jobs` 的匯入；`tests/test_architecture_boundaries.py` 的任務服務匯入鏈只允許 `routes` 與 `routes.jobs`。
+  - **`routes/jobs.py` 匯入 `jobs.service` 的邊界**（依設計同一個決策的「`routes/jobs.py` 匯入 `jobs.service` 的邊界」）：
+    - 邊界測試的禁止清單拿掉 `jobs.service`，改成看守 `routes/jobs.py` 從 `jobs.service` 只用 `get`。
+    - 狀態查詢的例外改從 `jobs.errors` 匯入。
+    - 以合成的原始碼確認新規則擋得下 `create_submission`，也不會誤判只用 `get` 的寫法。
 
   驗證：
   - 暫時在 `routes/jobs.py` 加一行 `import routes.packages`，確認邊界測試失敗（確認後移除），失敗的測試名稱與訊息記在本任務下方。
   - 在 `apps/backend/src/job_service_app.py`、`apps/backend/src/routes/jobs.py`、`apps/backend/src/jobs/__init__.py` 搜尋「轉送」「轉來」「轉到」，沒有描述照片函式轉送提交的句子。
   - 在 devcontainer 執行完整的 `python -m unittest`、`ruff check`、`ruff format --check`，全部通過。
-- [ ] 1.5 [after: 1.4] 依設計「照片函式只把 worker 事件交給 workers.dispatch，其他事件一律忽略」與 spec「The photo function runs only the extraction worker」「The photo function forwards regular job submissions to the job service」（REMOVED）「The photo function keeps collected log entries only for the current invocation」「API routes reject malformed request bodies」「The What's New endpoint is retired」「Debug output does not record request contents」「Extraction worker publishes the job result」：
+
+  結果（2026-12-19，devcontainer）：
+  - 暫時在 `routes/jobs.py` 加 `import routes.packages`：`test_job_service_entry_loads_only_job_code` 失敗，訊息是「從 job_service_app 出發的匯入鏈不能包含 extraction、packager 或 playwright」，違規位置是 `job_service_app → routes.jobs → routes.packages → packager`。移除後通過。
+  - 另外暫時讓 `routes/jobs.py` 呼叫 `job_service.create_submission`：新的 `test_job_routes_use_only_get_from_the_job_service` 失敗，訊息是「routes/jobs.py 從 jobs.service 只能用 get」，列出 `用到 jobs.service.create_submission` 的行號。移除後通過。
+  - 合併與清理：
+    - `routes/job_responses.py` 的回應組裝併入 `routes/jobs.py`（`_job_status_response`），內容只改了名稱與例外的匯入來源（改從 `jobs.errors`，與 `jobs.service` 用的是同一批類別），然後刪除該檔。
+    - `src` 與 `tests` 已沒有 `job_responses`。
+    - 三個檔案搜尋「轉送」「轉來」「轉到」都沒有結果。
+  - 完整單元測試 770 個通過（新增 5 個邊界測試），`ruff check` 與 `ruff format --check` 通過。
+- [x] 1.5 [after: 1.4] 依設計「照片函式只把 worker 事件交給 workers.dispatch，其他事件一律忽略」與 spec「The photo function runs only the extraction worker」「The photo function forwards regular job submissions to the job service」（REMOVED）「The photo function keeps collected log entries only for the current invocation」「API routes reject malformed request bodies」「The What's New endpoint is retired」「Debug output does not record request contents」「Extraction worker publishes the job result」：
   - **入口**：`app.lambda_handler` 照設計的 Implementation Contract 改寫，更新檔頭與函式註解：
     - 清空紀錄後先以 `helper.debug_print(_describe_event(event))` 記一行摘要，再分流（3.0.1 的行為保留）。
     - `_describe_event` 判斷 HTTP 事件改用 `app.py` 自己的檢查（事件、`requestContext`、`http` 三層都是 dict），不再匯入 `router`；摘要的文字一字不變，`_describe_event` 註解裡提到 #116「留到 change 06 處理」的句子一併改寫。
@@ -71,7 +121,29 @@
   - 暫時在 `app.py` 加一行 `import storage`，確認邊界測試失敗（確認後移除），失敗的測試名稱與訊息記在本任務下方。
   - `apps/backend/src` 搜尋 `PACKAGER_FUNCTION_NAME`、`find_handler`、`routes.photos` 沒有結果；`apps/backend/tests` 搜尋 `stand_in_for_job_service_http_events`，只剩仍有使用者時的定義與呼叫。
   - 在 devcontainer 執行完整的 `python -m unittest`、`ruff check`、`ruff format --check`，全部通過。
-- [ ] 1.6 [after: 1.5] 依設計「模板收回照片函式的權限、S3 設定與匯出」與 spec「Environments are defined by shared templates」「Python self-invocation accepts qualified function ARNs」「Packaging service owns package storage access」「Service routes in the API template have handlers in the service route tables」「Test extraction infrastructure can be provisioned independently」：
+
+  結果（2026-12-19，devcontainer）：
+  - 改程式前（先只加新測試）：
+    - `tests/test_photo_function_entry.py` 有 10 個子測試失敗，都停在「回傳值應為 `None`」（`test_ignore_events_that_are_not_worker_events` 與開著 `DEBUG_MODE` 的 `test_print_the_ignored_line_whatever_the_debug_mode_is` 各五列）：
+      - `POST /api/photos` 被轉送給任務服務並建立任務，回 202。
+      - `OPTIONS` 回 204 的 CORS preflight。
+      - 字串事件、`requestContext` 是字串、空物件都回 404「未知的路徑: 」。
+    - 驗證原本預期字串事件會拋錯；1.1 已讓 `extract_route_info` 不拋錯，所以實際是回 404，不是拋例外。
+    - 新的 `test_photo_entry_loads_no_route_response_storage_job_rule_or_packaging_code` 失敗，違規是 `app → response_builder`、`app → router`、`app → routes.photos`。
+    - worker 事件照常執行的兩個測試，改前就通過，留作回歸保護。
+  - 改程式後新測試全部通過。暫時在 `app.py` 加 `import storage`，有兩個測試失敗，移除後通過：
+    - `test_only_repositories_import_storage`：「只有 jobs/repository.py 與 packager/repository.py 可以匯入 storage」。
+    - `test_photo_entry_loads_no_route_response_storage_job_rule_or_packaging_code`：違規是 `app → storage`。
+  - 搜尋結果：`src` 搜尋 `PACKAGER_FUNCTION_NAME`、`find_handler`、`routes.photos`、`routes/photos.py` 沒有結果；`flow_wiring.stand_in_for_job_service_http_events` 已沒有使用者，連同定義刪除。
+  - 測試接線的調整：
+    - `Backend.request` 預設改送任務服務入口（與 API Gateway 現在的接法相同），另有 `entry` 參數，測照片函式忽略事件時指定 `Entry.PHOTO`；所以擷取 worker 的既有測試只改了 docstring 的「經照片函式轉送」字樣，邏輯沒改也通過。
+    - `run_dispatched_workers` 與 `photo_function_calls` 只認 `EXTRACTION_FUNCTION_NAME`。
+    - `INVOKED_FUNCTION_ARN` 只剩照片函式 Lambda context 的 `invoked_function_arn` 與比對兩支函式 ARN 不同的斷言，沒有測試再以它派送照片函式。
+  - 被刪的 `tests/test_photo_submission_forward.py` 有兩個測試，驗證主 spec `photo-jobs` 仍有效的情境。這兩個測試搬到新檔 `tests/test_photo_job_routes.py`，改成直接送給任務服務入口：
+    - 「Follow both kinds of jobs through the same routes」。
+    - 「Refuse a body that selects an operation」。
+  - 完整單元測試 756 個通過，`ruff check` 與 `ruff format --check` 通過。
+- [x] 1.6 [after: 1.5] 依設計「模板收回照片函式的權限、S3 設定與匯出」與 spec「Environments are defined by shared templates」「Python self-invocation accepts qualified function ARNs」「Packaging service owns package storage access」「Service routes in the API template have handlers in the service route tables」「Test extraction infrastructure can be provisioned independently」：
   - **模板** `infra/photo-resources.yaml`：
     - `PythonPolicy` 只留 `LambdaJobServiceInvoke`。
     - `PythonFunction` 只留 `DEBUG_MODE` 與 `JOB_SERVICE_FUNCTION_NAME`。
@@ -85,7 +157,25 @@
   - 暫時在 `PythonPolicy` 加回 `S3BucketObjectCheck`，確認合約測試失敗（確認後移除），失敗的測試名稱與訊息記在本任務下方。
   - 在 devcontainer 的 `infra/contract` 執行 `go test -race -count=1 ./...` 通過，並對 `infra/photo-resources.yaml` 跑 `cfn-lint` 沒有錯誤。
   - 在 devcontainer 執行完整的 `python -m unittest` 通過。
-- [ ] 1.7 [after: 1.6] 依設計「版號、回復與文件」：
+
+  結果（2026-12-19，devcontainer）：
+  - 暫時在 `PythonPolicy` 加回 `S3BucketObjectCheck`（`s3:ListBucket`，資源是儲存桶），`infra/contract/shared` 有 5 個測試失敗：
+    - `TestPhotoResourcesProductionPolicies`：「正式照片函式政策：statement "S3BucketObjectCheck" 多出動作 s3:ListBucket：照片函式不讀寫任何 S3 物件，政策不能有任何 S3 動作或萬用動作」，另報資源不在允許的範圍內。
+    - `TestPhotoResourcesTestEnvironmentPolicies`：同樣兩則，前綴是「測試照片函式政策」。
+    - `TestPhotoFunctionRoleAllowsOnlyJobServiceInvoke`：兩個 stack 的政策與角色各自報「多出動作 s3:ListBucket」。
+    - `TestPackagerRoleS3Access`：「正式的照片函式角色 不應該有任何 S3 動作」，實際有 `map[bucket:[s3:ListBucket]]`；測試環境同樣。
+    - `TestPhotoResourcesBucketNameComesFromImport`：匯入儲存桶名稱的次數不符。
+  - 移除後，`gofmt -l` 沒有輸出，`go vet ./...` 沒有問題，`go test -race -count=1 ./...` 六個套件都通過。
+  - `cfn-lint infra/photo-resources.yaml` 沒有錯誤（cfn-lint 1.61.0）。
+  - 完整單元測試 756 個通過。
+  - 模板改動前後：
+    - `PythonPolicy` 原本有 `S3JobStorage`、`S3BucketObjectCheck`、`LambdaSelfInvoke`、`LambdaPackagerInvoke`、`LambdaJobServiceInvoke` 五個 statement，改後只剩 `LambdaJobServiceInvoke`，它的 Action 與 Resource 都沒變。
+    - `PythonFunction` 的環境變數剩下 `DEBUG_MODE`（只有正式環境有）與 `JOB_SERVICE_FUNCTION_NAME`。
+    - 刪除輸出 `PythonFunctionArn` 與匯出 `<環境>-PythonFunctionArn`。
+  - 照片函式入口的匯入鏈（`app`、`blog_url`、`data_models`、`extraction.*`、`helper`、`jobs.client`、`jobs.errors`、`workers`）不讀被刪的環境變數，也不碰 `storage`。
+  - `JobServiceFunctionArn` 的說明照實寫成「給同一環境的 API Gateway stack 與 AI 解析器 stack 匯入」（`infra/ai-parser.yaml` 也匯入它），design 已同步。
+  - `apps/backend/tests/flow_wiring.py` 的 `S3_BUCKET_NAME` 保留：同一個行程裡的任務服務與打包服務入口仍經 `storage.s3` 讀它。
+- [x] 1.7 [after: 1.6] 依設計「版號、回復與文件」：
   - **版號**：在 `apps/backend` 執行 `uv version --bump patch`，得到 3.0.2。
   - **`apps/backend/CLAUDE.md`**：
     - 照片函式只跑擷取 worker 與 `event_ignored`。
@@ -106,6 +196,25 @@
   - 在 devcontainer 執行 `uv sync --locked` 與 `python -m unittest discover -s tests -p test_build_config_versions.py` 通過。
   - 在 `apps/backend/CLAUDE.md`、`apps/backend/README.md`、兩份 docs README、`infra/README.md` 搜尋 `目前正式是`、`backend-v3.0.1`、`Service Unavailable`、`PythonFunctionArn`、`routes.photos`、`find_handler`、`packager.api`：沒有把 `backend-v3.0.1` 寫成目前正式版本的句子；`Service Unavailable` 的完整說明只在「API Gateway 改接任務服務的部署」；`PythonFunctionArn` 只出現在描述歷史、回復與 05 部署的句子。
   - 內容審閱：文件提到的模組、事件、權限與 1.1～1.6 完成後的程式和模板一致。
+
+  結果（2026-12-19）：
+  - 版號：`uv version --bump patch --no-sync` 把 3.0.1 改成 3.0.2（`pyproject.toml` 與 `uv.lock` 各一行）。devcontainer 內 `uv sync --locked` 通過，`test_build_config_versions.py` 的 21 個測試通過。
+  - 搜尋結果（五份文件，依序是 `apps/backend/CLAUDE.md`、`apps/backend/README.md`、`docs/README_zh-TW.md`、`docs/README_en-US.md`、`infra/README.md`）：
+    - `目前正式是`：0、0、0、0、0。
+    - `backend-v3.0.1`：1、1、1、1、2，都寫成「合併當時正式是 `backend-v3.0.1`」，描述 05 的合併前提。
+    - `Service Unavailable`：
+      - 前四份各 1 處：2026-12-16 對三條資源路由的實測紀錄。
+      - `infra/README.md` 有 3 處：打包服務並行名額的同一項實測，以及「API Gateway 改接任務服務的部署」內的完整說明。
+    - `routes.photos`：都是 0。
+    - `find_handler`：CLAUDE.md 3 處、`infra/README.md` 1 處，都是「已在 3.0.2 刪除」。
+    - `packager.api`：CLAUDE.md 2 處，都是「後端 3.0.2 前」的歷史說明。
+    - `PythonFunctionArn`：只出現在 05 的改接、06 刪除輸出、回復下限與三步順序、匯出表的移除說明，以及路由比對測試把它當成不認得的匯出。
+  - 主對話審閱時另外修正兩件事：
+    - 合併前確認匯入方的做法：`naver-readonly` 沒有 `cloudformation:ListImports` 權限（實測回 `AccessDenied`）。文件與 2.2 改成兩種做法：測試環境以 `naver-test-deployer` 執行 `list-imports`；正式環境以 `naver-readonly` 讀每個 stack 已部署的模板，確認沒有 `Fn::ImportValue` 匯入 `PythonFunctionArn`。design 同步。
+    - 正式變更清單的預覽：比照先前幾次的正式預覽，`PythonImageUri` 換成演練時建置的映像。預期清單多了 `PackagerFunction` 與 `JobServiceFunction` 的映像（Modify），2.2 與 design 同步。
+  - `test_resource_routes.py` 的打包結果照實寫成十種（`PACKAGE_ROUTE_CASES` 有十列）。
+  - 五份文件的 `\ud` 跳脫數與改前相同（3、3、3、3、0）。
+  - `spectra analyze` 只有 3 個原本就有的建議，`spectra validate` 通過。
 
 ## 2. 演練與上線
 
@@ -130,13 +239,13 @@
   - 任務服務沒有錯誤，`job_result_ignored`（`op = "complete"`）與 `job_result_failed` 都是 0 筆。
 - [ ] 2.2 [after: 2.1] 依設計「演練與上線」的合併前確認，在 PR 合併前完成兩項確認，結果寫在本任務下方，帳號 ID 遮蔽。
   - **05 已上線**：
-    - 以 `naver-readonly` 執行 `aws cloudformation list-imports --export-name prod-PythonFunctionArn`，確認沒有匯入方。
+    - 確認 `prod-PythonFunctionArn` 沒有匯入方：`naver-readonly` 沒有 `cloudformation:ListImports` 權限（2026-12-19 實測回 `AccessDenied`），改以 `naver-readonly` 讀帳戶內每個 stack 目前部署的模板，搜尋 `PythonFunctionArn`，只能出現在註解與 photo-resources 自己的輸出，不能出現在 `Fn::ImportValue`（做法見 `infra/README.md` 的「刪除照片函式轉送與路由、收回權限的部署」）。
     - 以 `gh` 確認 `platform-v1.3.1` 的 tag（05 封存時已確認指向 `7c29274`）與它的 Platform CD run 50351622673 成功（第 2 次執行）。
-  - **預覽變更清單**：比照 `infra/README.md` 的發版檢查清單，預覽 `prod-photo-resources` 的變更清單。
+  - **預覽變更清單**：比照 `infra/README.md` 的發版檢查清單，預覽 `prod-photo-resources` 的變更清單；`PythonImageUri` 換成演練時 Deploy Test 建置的映像位址（帶 digest，只建立變更集、不執行），才看得到三支函式的映像變更，做法同先前幾次的正式預覽。
 
   驗證：
   - 兩項確認都成立。
-  - 變更清單只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify）與輸出 `PythonFunctionArn` 的移除，沒有 `Replacement: True`。
+  - 變更清單只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，映像與環境變數）、`PackagerFunction` 與 `JobServiceFunction`（Modify，映像）與輸出 `PythonFunctionArn` 的移除，沒有 `Replacement: True`。
 - [ ] 2.3 [after: 2.2] 開 PR（本文寫 `Closes #116` 與 `Refs #69`），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
   - **部署**：確認 Backend CD 建立 `backend-v3.0.2` 並部署成功。
   - **正式確認**：做法見設計「演練與上線」的上線後確認，正式送一篇一般任務與一篇 AI 任務，各打包一次。

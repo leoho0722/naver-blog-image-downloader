@@ -1,20 +1,29 @@
-"""HTTP 輔助函式的單元測試：辨識 HTTP API 事件、回應標頭的複本，以及測試替身組出的請求事件。
+"""HTTP 輔助函式的單元測試：辨識 HTTP API 事件、取出請求路徑與方法、依 routeKey 交給處理函式、回應標頭的複本，
+以及測試替身組出的請求事件。
 
-這些函式都是純函式，不需要 AWS 設定、Lambda 替身或瀏覽器，直接呼叫即可。涵蓋三件事：
+這些函式不需要 AWS 設定、Lambda 替身或瀏覽器，直接呼叫即可（answer_by_route_key 會印出與記錄未知路由，測試時會收起
+標準輸出並清空紀錄）。涵蓋五件事：
 - is_http_api_event 只對 API Gateway 送來的 HTTP 請求回傳 True；內部請求、worker 事件與其他型別一律回傳 False，
   而且不拋出例外
+- extract_route_info 不論事件是什麼形狀都不拋出例外：不是 HTTP 請求時回傳 ("", "")，路徑或方法的型別不對時只有那一項是空字串，
+  正常事件會去掉 stage 前綴
+- answer_by_route_key 的 routeKey 找得到就交給處理函式、原樣回傳結果；找不到或不是字串時回 404，並印出與記錄一筆 http_route_unknown
 - build_response 與 build_cors_preflight 每次回傳獨立的 headers，呼叫端改動回應不會影響共用的 CORS_HEADERS，
   額外標頭只出現在那一次回應裡
 - flow_fakes.api_request 不帶新參數時，事件內容與原本相同；帶新參數時照參數填入
 """
 
+import contextlib
+import io
 import json
 import unittest
+from typing import Any
 
-from flow_fakes import api_request
+from flow_fakes import api_request, event_json_lines, response_body
 
+import helper
 from response_builder import CORS_HEADERS, build_cors_preflight, build_response
-from router import is_http_api_event
+from router import answer_by_route_key, extract_route_info, is_http_api_event
 
 # NO_STORE_HEADERS 是查詢路由會加上的額外標頭：回應不快取，每次都要重新查詢
 NO_STORE_HEADERS = {"Cache-Control": "no-store"}
@@ -28,6 +37,62 @@ JOB_ROUTE_KEY = "GET /api/jobs/{job_id}"
 JOB_PATH_PARAMETERS = {"job_id": "j1"}
 # NON_DICT_EVENTS 是不是 dict 的事件樣本：None、清單與字串都不能被當成 HTTP 請求
 NON_DICT_EVENTS = (None, [], "text")
+# UNKNOWN_ROUTE_EVENT 是路由找不到時，answer_by_route_key 印出與記錄的紀錄事件名稱
+UNKNOWN_ROUTE_EVENT = "http_route_unknown"
+# TABLE_ROUTE_KEY 是路由表裡登記的路由鍵，用來測試找得到的情況
+TABLE_ROUTE_KEY = "GET /api/x"
+# TABLE_PATH 是 TABLE_ROUTE_KEY 對應的請求路徑
+TABLE_PATH = "/api/x"
+# UNLISTED_ROUTE_KEY 是沒有登記在路由表裡的路由鍵，用來測試找不到的情況
+UNLISTED_ROUTE_KEY = "POST /api/whatsNew"
+# UNLISTED_PATH 是 UNLISTED_ROUTE_KEY 對應的請求路徑
+UNLISTED_PATH = "/api/whatsNew"
+# STAGE_NAME 是 API Gateway 的 stage 名稱，帶著它的請求路徑開頭會多出 /default 這一段
+STAGE_NAME = "default"
+# UNSTAGED_JOB_PATH 是去掉 stage 前綴後的任務查詢路徑
+UNSTAGED_JOB_PATH = "/api/jobs/abc"
+# STAGED_JOB_PATH 是帶 stage 前綴的任務查詢路徑，去掉前綴後是 UNSTAGED_JOB_PATH
+STAGED_JOB_PATH = "/default/api/jobs/abc"
+# MALFORMED_ROUTE_EVENTS 是形狀不對的事件樣本：字串、缺少 requestContext、requestContext 或 http 不是物件、None 與清單，
+# extract_route_info 與 answer_by_route_key 遇到都不能拋出例外
+MALFORMED_ROUTE_EVENTS = (
+    "requestContext http",
+    {"requestContext": "http"},
+    {"requestContext": {"http": "GET"}},
+    None,
+    [],
+)
+
+
+def answer_and_capture(event: Any, context: Any, route_table: dict) -> tuple[dict, str]:
+    """呼叫 answer_by_route_key，並收下這次呼叫印到標準輸出的文字
+
+    呼叫前先清空 log list，之後 helper.get_logs() 只剩這一次呼叫的紀錄；標準輸出收起來，避免測試輸出被紀錄蓋滿。
+
+    Args:
+        event (Any): API Gateway 事件
+        context (Any): Lambda context 替身
+        route_table (dict): 路由表，鍵是路由鍵，值是處理函式
+
+    Returns:
+        (回應 dict, 印到標準輸出的文字)
+    """
+    helper.clear_logs()
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        response = answer_by_route_key(event, context, route_table)
+    return response, output.getvalue()
+
+
+def unknown_route_entries() -> list[dict]:
+    """列出 log list 裡所有 http_route_unknown 紀錄
+
+    answer_and_capture 會先清空 log list，所以這裡只會有最近一次呼叫的紀錄。
+
+    Returns:
+        紀錄的 dict 清單，每筆多一個 timestamp 欄位
+    """
+    return [entry for entry in helper.get_logs() if entry.get("event") == UNKNOWN_ROUTE_EVENT]
 
 
 class IsHttpApiEventTests(unittest.TestCase):
@@ -162,6 +227,135 @@ class ApiRequestEventTests(unittest.TestCase):
         self.assertIsNone(event["body"])
         self.assertEqual(event["rawPath"], JOB_PATH)
         self.assertEqual(event["requestContext"]["http"]["method"], "GET")
+
+
+class ExtractRouteInfoTests(unittest.TestCase):
+    """確認 extract_route_info 不論事件是什麼形狀都不拋出例外；正常事件照常取出路徑與方法，並去掉 stage 前綴"""
+
+    def test_events_without_an_http_object_give_empty_pair(self):
+        """事件本身、requestContext 或 requestContext.http 其中任何一層不是 dict（字串、清單或 None），
+        回傳 ("", "")，不拋出例外"""
+        for event in MALFORMED_ROUTE_EVENTS:
+            with self.subTest(event=event):
+                self.assertEqual(extract_route_info(event), ("", ""))
+
+    def test_non_string_raw_path_gives_empty_path_and_keeps_method(self):
+        """rawPath 不是字串（這裡是 123）時路徑是 ""，方法照常取出"""
+        event = api_request(None, path=UNSTAGED_JOB_PATH, method="GET")
+        event["rawPath"] = 123
+        self.assertEqual(extract_route_info(event), ("", "GET"))
+
+    def test_non_string_method_gives_empty_method_and_keeps_path(self):
+        """http 裡的 method 不是字串（這裡是 None）時方法是 ""，路徑照常取出"""
+        event = api_request(None, path=UNSTAGED_JOB_PATH, method="GET")
+        event["requestContext"]["http"]["method"] = None
+        self.assertEqual(extract_route_info(event), (UNSTAGED_JOB_PATH, ""))
+
+    def test_normal_event_loses_its_stage_prefix(self):
+        """正常的 API Gateway 事件：stage 是 default、rawPath 帶著 /default 前綴，回傳去掉前綴的路徑與方法"""
+        event = api_request(None, path=STAGED_JOB_PATH, method="GET", stage=STAGE_NAME)
+        self.assertEqual(extract_route_info(event), (UNSTAGED_JOB_PATH, "GET"))
+
+    def test_non_string_stage_is_treated_as_no_stage(self):
+        """requestContext.stage 不是字串（這裡是 None）時當成沒有 stage，路徑的前綴照原樣保留"""
+        event = api_request(None, path=STAGED_JOB_PATH, method="GET", stage=STAGE_NAME)
+        event["requestContext"]["stage"] = None
+        self.assertEqual(extract_route_info(event), (STAGED_JOB_PATH, "GET"))
+
+
+class AnswerByRouteKeyTests(unittest.TestCase):
+    """確認 answer_by_route_key：routeKey 在路由表裡就交給處理函式；不是字串或不在表裡時回 404，並印出與記錄一筆 http_route_unknown"""
+
+    def assert_unknown_route_answer(self, response: dict, output: str, path: str, route_key: Any) -> None:
+        """檢查未知路由的結果：404 與固定格式的訊息、不帶 Cache-Control，log list 與標準輸出各剛好一筆 http_route_unknown
+
+        Args:
+            response (dict): answer_by_route_key 的回傳值
+            output (str): 呼叫期間印到標準輸出的文字
+            path (str): 請求路徑，訊息裡應該出現它
+            route_key (Any): 事件裡原本的 routeKey，紀錄的 route_key 應該與它相等
+        """
+        self.assertEqual(response["statusCode"], 404)
+        self.assertEqual(response_body(response), {"error": f"未知的路徑: {path}"})
+        self.assertEqual(response["headers"], CORS_HEADERS)
+        entries = unknown_route_entries()
+        self.assertEqual(len(entries), 1, "應該剛好一筆 http_route_unknown 紀錄")
+        self.assertEqual(entries[0]["route_key"], route_key)
+        printed = event_json_lines(output, UNKNOWN_ROUTE_EVENT)
+        self.assertEqual(len(printed), 1, "紀錄應該印成剛好一行 JSON")
+        self.assertEqual(json.loads(printed[0]), {"event": UNKNOWN_ROUTE_EVENT, "route_key": route_key})
+
+    def test_route_key_in_table_calls_handler_and_returns_its_value(self):
+        """routeKey 在路由表裡：呼叫對應的處理函式，收到同一個 event 與 context，回傳值原樣回傳，沒有 http_route_unknown 紀錄"""
+        calls = []
+        expected_response = {"statusCode": 200, "body": "{}"}
+
+        def handler(event: dict, context: Any) -> dict:
+            """記下收到的 event 與 context，回傳事先準備好的回應"""
+            calls.append((event, context))
+            return expected_response
+
+        event = api_request(None, path=TABLE_PATH, method="GET", route_key=TABLE_ROUTE_KEY)
+        context = object()
+        response, output = answer_and_capture(event, context, {TABLE_ROUTE_KEY: handler})
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][0], event)
+        self.assertIs(calls[0][1], context)
+        self.assertIs(response, expected_response)
+        self.assertEqual(unknown_route_entries(), [])
+        self.assertEqual(event_json_lines(output, UNKNOWN_ROUTE_EVENT), [])
+
+    def test_non_string_route_key_gives_404_and_logs_the_original_value(self):
+        """routeKey 不是字串（沒有這個欄位，或是清單）：回 404，處理函式沒有被呼叫，紀錄的 route_key 是事件裡原本的值"""
+        missing_route_key_event = api_request(None, path=TABLE_PATH, method="GET", route_key=TABLE_ROUTE_KEY)
+        del missing_route_key_event["routeKey"]
+        list_route_key_event = api_request(None, path=TABLE_PATH, method="GET", route_key=TABLE_ROUTE_KEY)
+        list_route_key_event["routeKey"] = [TABLE_ROUTE_KEY]
+        cases = (
+            (missing_route_key_event, None),
+            (list_route_key_event, [TABLE_ROUTE_KEY]),
+        )
+        calls = []
+
+        def handler(event: dict, context: Any) -> dict:
+            """記下被呼叫的 event（測試用，這個處理函式不應該被呼叫）"""
+            calls.append(event)
+            return {}
+
+        for event, route_key in cases:
+            with self.subTest(route_key=route_key):
+                response, output = answer_and_capture(event, object(), {TABLE_ROUTE_KEY: handler})
+                self.assertEqual(calls, [])
+                self.assert_unknown_route_answer(response, output, TABLE_PATH, route_key)
+
+    def test_route_key_missing_from_table_gives_404_and_logs_it(self):
+        """routeKey 是字串但不在路由表裡（例如 POST /api/whatsNew）：回 404，處理函式沒有被呼叫，紀錄的 route_key 是那個字串"""
+        calls = []
+
+        def handler(event: dict, context: Any) -> dict:
+            """記下被呼叫的 event（測試用，這個處理函式不應該被呼叫）"""
+            calls.append(event)
+            return {}
+
+        event = api_request(None, path=UNLISTED_PATH, method="POST", route_key=UNLISTED_ROUTE_KEY)
+        response, output = answer_and_capture(event, object(), {TABLE_ROUTE_KEY: handler})
+        self.assertEqual(calls, [])
+        self.assert_unknown_route_answer(response, output, UNLISTED_PATH, UNLISTED_ROUTE_KEY)
+
+    def test_malformed_events_get_404_without_raising(self):
+        """形狀不對的事件（字串、清單、None，或 requestContext、http 不是物件）：不拋出例外，回 404，紀錄的 route_key 是 None"""
+        calls = []
+
+        def handler(event: dict, context: Any) -> dict:
+            """記下被呼叫的 event（測試用，這個處理函式不應該被呼叫）"""
+            calls.append(event)
+            return {}
+
+        for event in MALFORMED_ROUTE_EVENTS:
+            with self.subTest(event=event):
+                response, output = answer_and_capture(event, object(), {TABLE_ROUTE_KEY: handler})
+                self.assertEqual(calls, [])
+                self.assert_unknown_route_answer(response, output, "", None)
 
 
 if __name__ == "__main__":

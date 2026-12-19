@@ -118,6 +118,17 @@
   - 找不到就印 `http_route_unknown`，回 404「未知的路徑: <path>」。
   - 兩個路由模組的 `handle_http_event` 都改成呼叫它。
 - 路由表仍各自定義在 `routes.jobs`、`routes.packages`（名稱 `_ROUTES` 不變），路由表與模板的對照測試（`tests/test_route_table_template.py`、`infra/contract/platform/route_tables_test.go`）不用改。
+- **`routes/jobs.py` 匯入 `jobs.service` 的邊界**（apply 1.4 時補上的決策）：
+  - 衝突：`job_status_response` 併入之後，`routes/jobs.py` 自己就匯入 `jobs.service`，可是現有的邊界測試 `test_job_routes_submit_regular_jobs_only_through_the_submission_flow` 規定這個檔案不能匯入 `jobs.service`，用意是讓 `POST /api/photos` 不能繞過 `jobs/api.py` 的欄位檢查。
+  - 改法：
+    - 從禁止清單拿掉 `jobs.service`，改成新的規則：`routes/jobs.py` 從 `jobs.service` 只能用 `get`。
+    - 狀態查詢用到的例外改從 `jobs.errors` 匯入。
+    - `jobs.api`、`jobs.repository`、`workers`、`storage` 仍禁止。
+    - 新規則同樣以 `ast` 看守，並以合成的原始碼確認它擋得下 `create_submission` 這類寫入函式。
+  - 理由：狀態查詢的規則只在 `jobs.service.get`（內部 API 的 `get` 沒有呼叫者，見「記錄 get 操作的呼叫者」），直接呼叫符合「路由模組一律直接呼叫規則」；提交的欄位檢查只在 `jobs/api.py`，寫入函式仍不能從路由直接呼叫，「每個操作的欄位檢查只有一份」的不變條件不變。
+  - 替代方案：
+    - 不合併 `routes.job_responses`。不採用：違反 spec「The job service loads only job code」的路由模組允許清單（只有 `routes` 與 `routes.jobs`）。
+    - 整個放行 `jobs.service`。不採用：路由檔就能直接呼叫 `create_submission`，繞過欄位檢查而沒有測試擋下。
 
 ### 模板收回照片函式的權限、S3 設定與匯出
 
@@ -128,14 +139,14 @@
 - 參數 `PythonPolicyName` 的 `Description` 改成「呼叫任務服務的受管政策名稱」。
 - `PythonFunction` 的環境變數刪除 `S3_BUCKET_NAME`（`PACKAGER_FUNCTION_NAME` 若還在也刪除），只留 `DEBUG_MODE` 與 `JOB_SERVICE_FUNCTION_NAME`。測試環境的 `FunctionDescription` 改成 `Dedicated test Python extraction worker.`。
 - 刪除輸出 `PythonFunctionArn`。
-- `PackagerFunctionArn`、`JobServiceFunctionArn` 的 `Description` 改成「給同一環境的 API Gateway stack 匯入」。
+- `PackagerFunctionArn` 的 `Description` 改成「給同一環境的 API Gateway stack 匯入」；`JobServiceFunctionArn` 改成「給同一環境的 API Gateway stack 與 AI 解析器 stack 匯入」（`infra/ai-parser.yaml` 也匯入它，apply 1.6 時照實寫）。
 
 **順序與安全性**：
 
 - 3.0.0 起的照片函式程式已經不讀寫 S3、不呼叫自己、不呼叫打包服務。所以同一次 stack 更新裡，程式與權限不同時生效也沒關係：部署當下還在跑的 3.0.1 worker 不需要被收回的權限。
 - 演練用照片函式日誌群組的 `AccessDenied` 確認。
 - `storage.s3` 的預設儲存桶名稱不會被照片函式用到：新的邊界測試要求照片函式的匯入鏈不含 `storage`、`jobs.service`、`jobs.repository`。就算有人日後加回匯入，照片函式也沒有任何 S3 權限，只會得到 `AccessDenied`，不會寫到別的儲存桶。
-- **匯出移除的前提**：CloudFormation 不允許移除仍有 stack 匯入的 export，若 05 沒有在某個環境部署，那個環境的 photo-resources 更新會失敗並回滾，不會留下一半的狀態。05 已在兩個環境部署（見 Context），演練前與合併前仍以 `list-imports` 確認測試與正式環境都沒有匯入方，不靠失敗來發現。
+- **匯出移除的前提**：CloudFormation 不允許移除仍有 stack 匯入的 export，若 05 沒有在某個環境部署，那個環境的 photo-resources 更新會失敗並回滾，不會留下一半的狀態。05 已在兩個環境部署（見 Context），演練前與合併前仍確認測試與正式環境都沒有匯入方，不靠失敗來發現：測試環境以 `naver-test-deployer` 執行 `list-imports`；正式環境因 `naver-readonly` 沒有 `cloudformation:ListImports` 權限（apply 時實測），改以它讀每個 stack 已部署的模板，確認沒有 `Fn::ImportValue` 匯入 `PythonFunctionArn`。
 
 **合約測試**（`infra/contract/shared/photo_resources_test.go`）：
 
@@ -199,7 +210,7 @@
 **合併前**：
 
 - 以 `naver-readonly` 確認 `prod-PythonFunctionArn` 沒有匯入方，以及 `platform-v1.3.1` 的 Platform CD run 成功。
-- 比照 `infra/README.md` 的發版檢查清單預覽 `prod-photo-resources` 的變更清單，預期只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify）與輸出 `PythonFunctionArn` 的移除，沒有 `Replacement: True`。
+- 比照 `infra/README.md` 的發版檢查清單預覽 `prod-photo-resources` 的變更清單（`PythonImageUri` 換成演練時建置的映像），預期只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，映像與環境變數）、`PackagerFunction` 與 `JobServiceFunction`（Modify，映像）與輸出 `PythonFunctionArn` 的移除，沒有 `Replacement: True`。
 
 **上線後**（正式確認）：
 

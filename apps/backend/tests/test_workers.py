@@ -26,8 +26,8 @@ IGNORED_EVENT_NAME = "worker_event_ignored"
 # 同步呼叫測試用的函式名稱，例外訊息要帶著它方便查日誌
 FUNCTION_NAME = "test-photo-resources-python-packager"
 
-# 兩個呼叫函式測試用的事件內容，含中文，確認序列化後再解析會得到相同內容
-PAYLOAD = {"op": "request_package", "job_id": "任務-1", "indices": [0, 2]}
+# 兩個呼叫函式測試用的事件內容：只是任意的內容，和任何函式的操作無關；含中文，確認序列化後再解析會得到相同內容
+PAYLOAD = {"note": "任意的事件內容", "name": "任務-1", "values": [0, 2]}
 
 # 組 botocore 例外時帶入的端點網址；只用來組例外訊息，測試不會真的連線
 ENDPOINT_URL = "https://lambda.example.invalid"
@@ -176,7 +176,7 @@ class DispatchTests(unittest.TestCase):
                 expected_log = ignored_log("not_accepted", worker_type, accepted_types, job_id="job-1")
                 self.assert_ignored_with_log(event, worker_types, expected_log)
 
-    # spectra-scenario: backend-photo-extraction / Run the extraction worker for an event without a worker type
+    # spectra-scenario: backend-photo-extraction / Run the extraction worker for either kind of worker event / worker events
     def test_event_without_type_runs_photos_worker(self):
         """事件沒帶 _worker_type 時照舊當成 photos：photos 在集合裡就執行擷取 worker，打包 worker 不執行，不印忽略紀錄"""
         event = {"_async_worker": True, "job_id": "job-1", "blog_url": "https://blog.naver.com/example"}

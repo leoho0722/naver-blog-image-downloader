@@ -828,7 +828,7 @@ class PackagingRequestFlowTest(PackagingFlowTestCase):
         # 兩份文件都要先寫入，worker 才被派送
         for write in writes:
             self.assertLess(write.sequence, invocation.sequence)
-        # 請求直接交給打包服務的入口：照片函式沒有轉送，也沒有被呼叫
+        # 請求直接交給打包服務的入口：照片函式沒有被呼叫
         assert_photo_function_not_called(self, backend)
         self.assert_single_bucket(backend)
 

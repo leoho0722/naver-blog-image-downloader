@@ -17,7 +17,6 @@ from unittest import mock
 import boto3
 import httpx
 from flow_fakes import (
-    INVOKED_FUNCTION_ARN,
     EventLog,
     FakeAwsClients,
     FakeExtraction,
@@ -49,20 +48,14 @@ os.environ["S3_BUCKET_NAME"] = TEST_BUCKET_NAME
 PRODUCTION_IMAGE_HOSTS = "postfiles.pstatic.net,mblogthumb-phinf.pstatic.net,blogfiles.pstatic.net"
 os.environ["IMAGE_HOSTS"] = PRODUCTION_IMAGE_HOSTS
 
-# 打包服務函式的名稱：和原函式的名稱 photos 不同，測試才分得出事件送到了哪一支函式
+# 打包服務函式的名稱：和原函式的名稱 photos 不同，測試才分得出事件送到了哪一支函式。
+# 照片函式與其他函式都不呼叫打包服務（打包都由 API Gateway 直接送到打包服務），所以後端沒有任何環境變數指向它；
+# Lambda 替身仍以這個名稱登記打包服務，測試以它確認沒有任何函式同步呼叫打包服務（對這個名稱沒有任何同步呼叫）
 PACKAGER_FUNCTION_NAME = "packager"
 
 # 打包服務函式的 ARN：和原函式的 ARN（flow_fakes.INVOKED_FUNCTION_ARN）不同。
 # 打包服務派送打包 worker 時，會以它自己 context 裡的這個 ARN 呼叫自己
 PACKAGER_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:packager"
-
-# 正式模板仍為照片函式設定 PACKAGER_FUNCTION_NAME（打包服務函式的名稱），但照片函式的程式不再使用它：
-# 照片函式不呼叫打包服務，打包都由 API Gateway 直接送到打包服務。Lambda 替身仍以這個名稱登記打包服務，
-# 測試以它確認照片函式沒有呼叫打包服務（對這個名稱沒有任何同步呼叫）。
-# 和其他環境變數一起放在匯入後端之前設定，同樣用直接指定而不是 setdefault：
-# 即使開發者的環境已設定這個變數（例如設成別的值或空字串），也會換成測試用的名稱，
-# 否則照片函式若誤呼叫打包服務，測試會找不到登記在 Lambda 替身上的函式，測試結果也會隨開發者的環境而不同。
-os.environ["PACKAGER_FUNCTION_NAME"] = PACKAGER_FUNCTION_NAME
 
 # 任務服務函式的名稱：和原函式的名稱 photos、打包服務的名稱 packager 都不同，測試才分得出事件送到了哪一支函式
 JOB_SERVICE_FUNCTION_NAME = "job-service"
@@ -79,9 +72,8 @@ JOB_SERVICE_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:job-s
 os.environ["JOB_SERVICE_FUNCTION_NAME"] = JOB_SERVICE_FUNCTION_NAME
 
 # 正式模板為任務服務函式設定的 EXTRACTION_FUNCTION_NAME：任務服務以這個名稱非同步呼叫照片函式（原函式），派送擷取 worker。
-# 值是照片函式替身的名稱：和 flow_fakes.lambda_context 預設的 function_name 相同（photos），不是 ARN，
-# 也和照片函式自己的 ARN（flow_fakes.INVOKED_FUNCTION_ARN，後端 3.0.0 以前照片函式派送自己時用它）不同，
-# 測試才分得出事件是以名稱還是以 ARN 送到的。
+# 值是照片函式替身的名稱：和 flow_fakes.lambda_context 預設的 function_name 相同（photos），不是 ARN。
+# 照片函式不再派送自己，所有送給它的擷取 worker 事件都由任務服務以這個名稱派送。
 # 任務服務每次提交才讀這個環境變數，但仍和其他環境變數一起放在匯入後端之前設定；
 # 同樣用直接指定而不是 setdefault，即使開發者的環境已設定這個變數（例如設成別的值或空字串），
 # 也會換成照片函式替身的名稱，否則派送的事件會送到找不到的函式，測試結果也會隨開發者的環境而不同。
@@ -94,14 +86,11 @@ os.environ["EXTRACTION_FUNCTION_NAME"] = EXTRACTION_FUNCTION_NAME
 # 若在這一段以外才匯入其中一個，萬一它是第一個載入 storage.s3 的入口，就會用真正的 boto3.client 建立 S3 client。
 # helper 也放在這一段：它不建立任何 AWS client，放這裡只是為了讓「所有後端模組都在這一段匯入」的規則保持單純，
 # 之後新增入口時不必另外判斷該放哪裡；任務服務的處理函式要換掉它的 log 清單（見 _invoke_job_service）。
-# router 同理：它不建立任何 AWS client，任務服務的替身要用它判斷事件是不是 API Gateway 的 HTTP 事件
-# （見 stand_in_for_job_service_http_events）。
 with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入時建立的 AWS client")):
     import app
     import helper
     import job_service_app
     import packager_app
-    import router
     from storage import s3 as _storage_s3
 
 # 擷取模組要從 app 已載入的模組裡取，不能在這裡自己匯入：自己匯入也會觸發 @worker("photos") 的註冊，
@@ -173,13 +162,24 @@ class Backend:
         method: str = "POST",
         headers: dict[str, str] | None = None,
         context=None,
+        entry: Entry | str = Entry.JOB_SERVICE,
     ):
-        """以 API Gateway v2 事件把一個 HTTP 請求送給照片函式的入口，回傳後端的回應
+        """以 API Gateway v2 事件把一個 HTTP 請求送給指定的入口，回傳入口的回傳值
 
+        預設送給任務服務的入口：API Gateway 的 POST /api/photos 直接交給任務服務，提交與任務進度的測試都走這條路。
+        照片函式不服務任何 API 路由，收到 HTTP 事件只會忽略它（回傳 None）；要測這件事，指定 entry=Entry.PHOTO。
         headers 有給才放進事件（例如 {"Idempotency-Key": ...}），沒給時事件不含 headers，和 api_request 相同。
+
+        Args:
+            body: 請求內容，dict 會轉成 JSON 字串；None 代表沒有請求內容
+            path: 請求路徑，預設 /api/photos
+            method: HTTP 方法，預設 POST
+            headers: 請求標頭；沒給時事件不含 headers
+            context: Lambda context；沒給時，各入口用自己的 context
+            entry: 要送給哪個入口，預設是任務服務
         """
         event = api_request(body, path=path, method=method, headers=headers)
-        return app.lambda_handler(event, context or lambda_context())
+        return self.handle_event_at(entry, event, context)
 
     def handle_event(self, event: Any, context=None):
         """把任意事件直接交給 Lambda 入口（例如手動組出的背景 worker 事件），入口依正式環境的流向選擇
@@ -235,9 +235,8 @@ class Backend:
     def run_dispatched_workers(self) -> list[LambdaInvocation]:
         """依派送順序執行所有還沒執行的非同步呼叫，回傳這次執行的呼叫
 
-        每個呼叫依它的函式名稱或 ARN 交給對應的入口：原函式的 ARN（後端 3.0.0 以前照片函式自己派送的 worker，
-        部署當下佇列裡仍可能有這種事件），
-        或照片函式的名稱 EXTRACTION_FUNCTION_NAME（任務服務派送的擷取 worker），都交給原函式的入口；
+        每個呼叫依它的函式名稱或 ARN 交給對應的入口：照片函式的名稱 EXTRACTION_FUNCTION_NAME
+        （任務服務派送的擷取 worker；照片函式不再派送自己，所以沒有別的寫法）交給原函式的入口；
         打包服務的 ARN 交給打包服務的入口；任務服務的名稱 JOB_SERVICE_FUNCTION_NAME 與 JOB_SERVICE_FUNCTION_ARN
         交給任務服務的入口，執行時用任務服務自己的 log 清單（見 _invoke_job_service）。擷取 worker 寫回結果時，
         就是以非同步呼叫送 complete 與 fail 給任務服務。以上都與正式環境「事件送到被呼叫的那支函式」相同。
@@ -252,9 +251,7 @@ class Backend:
             self._executed_invocations += 1
             if invocation.error is not None:
                 continue
-            # INVOKED_FUNCTION_ARN 是後端 3.0.0 以前照片函式派送自己時用的 ARN，現在的程式不會再以它派送，留著只是保險；
-            # change 06 收回 LambdaSelfInvoke 時，和 photo_function_calls 的同一組名稱一起檢查能不能拿掉
-            if invocation.function_name in (INVOKED_FUNCTION_ARN, EXTRACTION_FUNCTION_NAME):
+            if invocation.function_name == EXTRACTION_FUNCTION_NAME:
                 app.lambda_handler(invocation.payload, lambda_context())
             elif invocation.function_name == PACKAGER_FUNCTION_ARN:
                 packager_app.lambda_handler(invocation.payload, packager_context())
@@ -301,66 +298,17 @@ def _invoke_job_service(event: Any) -> Any:
         return job_service_app.lambda_handler(event, job_service_context())
 
 
-def stand_in_for_job_service_http_events(backend: Backend) -> list[dict]:
-    """把任務服務在 Lambda 替身上的處理函式換成替身：API Gateway 的 HTTP 事件一律回 HTTP 202，內部請求照常交給真的任務服務
-
-    給「只想知道照片函式轉送了請求，不想讓真的任務服務處理提交」的測試用，例如照片函式的 log 範圍測試。
-    替身登記在 backend 的 Lambda 替身上，只影響這個測試，測試結束時隨 install_backend_fakes 建立的替身一起丟掉。
-
-    - HTTP 事件（事件的 requestContext.http 是物件，例如照片函式轉送來的 POST /api/photos）：
-      不建立任務、不派送 worker，回 {"statusCode": 202, "headers": {"Content-Type": "application/json"},
-      "body": '{"status": "processing"}'}。替身自己不記任何 log，所以不會混進呼叫端收集的紀錄
-    - 其他事件（內部請求，例如擷取 worker 送來的 claim 與 save_extraction_log）：交給真的任務服務入口，
-      與沒有換成替身時相同（含執行期間用任務服務自己的 log 清單，見 _invoke_job_service）
-    - 非同步呼叫（擷取 worker 寫回結果的 complete 與 fail）不經 Lambda 替身登記的處理函式，
-      run_dispatched_workers 一律交給真的任務服務入口，所以不受這個替身影響
-
-    Args:
-        backend: install_backend_fakes 回傳的、接好替身的後端
-
-    Returns:
-        替身收到的 HTTP 事件清單（經過 JSON 來回，依收到的順序），之後每收到一個就加進同一份清單；
-        測試可以用它確認照片函式轉送的事件內容，不必從 Lambda 替身的 sync_invocations 篩選
-    """
-    # 替身收到的 HTTP 事件，依收到的順序排列；回傳給測試，讓它檢查轉送的內容
-    received_http_events: list[dict] = []
-
-    def stand_in(event: Any) -> Any:
-        """HTTP 事件回固定的 HTTP 202，其他事件交給真的任務服務入口
-
-        Args:
-            event: 任務服務收到的事件，已經過 JSON 來回
-
-        Returns:
-            HTTP 事件是固定的 202 回應物件；其他事件是真的任務服務入口的回傳值
-        """
-        if router.is_http_api_event(event):
-            received_http_events.append(event)
-            return {
-                "statusCode": 202,
-                "headers": {"Content-Type": "application/json"},
-                "body": json.dumps({"status": "processing"}),
-            }
-        return _invoke_job_service(event)
-
-    backend.lambda_client.register(JOB_SERVICE_FUNCTION_NAME, stand_in)
-    return received_http_events
-
-
 def photo_function_calls(backend: Backend) -> list[Any]:
     """列出 Lambda 替身收到的所有呼叫（同步與非同步）裡，送給照片函式的那幾次
 
-    照片函式有兩種寫法：任務服務派送擷取 worker 時用函式名稱 EXTRACTION_FUNCTION_NAME，
-    照片函式自己的 ARN 是帶 alias 的 INVOKED_FUNCTION_ARN（後端 3.0.0 以前照片函式派送自己時用它）；兩種都算。
-    現在的程式不會再以 INVOKED_FUNCTION_ARN 呼叫，算進來只是保險；change 06 收回 LambdaSelfInvoke 時，
-    和 Backend.run_dispatched_workers 交給照片函式入口的那一組名稱一起檢查能不能拿掉。
+    只有任務服務會呼叫照片函式（派送擷取 worker），以函式名稱 EXTRACTION_FUNCTION_NAME 呼叫；
+    照片函式不再派送自己，所以沒有別的寫法。和 Backend.run_dispatched_workers 交給照片函式入口的名稱是同一個。
 
     Args:
         backend: install_backend_fakes 回傳的、接好替身的後端
     """
-    photo_function_names = (EXTRACTION_FUNCTION_NAME, INVOKED_FUNCTION_ARN)
     all_calls = [*backend.lambda_client.sync_invocations, *backend.lambda_client.invocations]
-    return [call for call in all_calls if call.function_name in photo_function_names]
+    return [call for call in all_calls if call.function_name == EXTRACTION_FUNCTION_NAME]
 
 
 def assert_photo_function_not_called(test_case: Any, backend: Backend):
@@ -368,8 +316,8 @@ def assert_photo_function_not_called(test_case: Any, backend: Backend):
 
     給打包的測試用：打包請求與打包 worker 都直接交給打包服務的入口，照片函式不該參與。
     後端 3.0.0 以前，照片函式是唯一會以 RequestResponse 同步呼叫打包服務的函式（轉送舊的打包 action 時），
-    所以打包服務沒有被同步呼叫過，就代表請求不是經照片函式轉送來的；3.0.0 起沒有任何函式同步呼叫打包服務。
-    改了照片函式的識別方式（例如 change 06 收回照片函式的自呼叫）時，只要改這裡。
+    3.0.0 起沒有任何函式同步呼叫打包服務，所以打包服務沒有被同步呼叫過，就代表沒有函式替它轉送請求。
+    改了照片函式的識別方式時，只要改這裡。
 
     Args:
         test_case: 目前的測試（unittest.TestCase），用來斷言

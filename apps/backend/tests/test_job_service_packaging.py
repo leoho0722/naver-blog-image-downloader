@@ -185,7 +185,7 @@ def get_packageable_call_line(outcome: str) -> dict:
 def sync_calls_to(backend: Backend, function_name: str) -> list[SyncInvocation]:
     """列出 Lambda 替身收到的同步呼叫裡，呼叫指定函式的那幾次，依發生順序排列
 
-    打包請求直接交給打包服務的入口，沒有照片函式轉送的那一段，同步呼叫只有「打包服務 → 任務服務」；
+    打包請求直接交給打包服務的入口，同步呼叫只有「打包服務 → 任務服務」；
     但看某一段的呼叫次數與內容，仍然要先依函式名稱篩選，才分得出這次呼叫送給哪一支函式。
     """
     return [call for call in backend.lambda_client.sync_invocations if call.function_name == function_name]
