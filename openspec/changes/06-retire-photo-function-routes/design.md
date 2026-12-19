@@ -197,7 +197,7 @@
 **演練**（測試環境）：
 
 - **前提**：`test-api-gateway` 已是 05 的版本，以 `aws cloudformation list-imports --export-name test-PythonFunctionArn` 確認沒有匯入方。
-- **部署**：以 Deploy Test 部署分支（建置並推送映像；模板仍取自 `main`），結束後執行 `gh workflow disable deploy-test.yml`。再以 `naver-test-deployer` 用分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立變更清單、說明後執行，`PythonImageUri` 沿用剛部署的值。不做這一步，測試環境的照片函式仍保有舊的權限與匯出，演練看不到收回權限的效果。預期變更清單和正式環境相同：`PythonPolicy`（Modify）、`PythonFunction`（Modify）與輸出 `PythonFunctionArn` 的移除。
+- **部署**：以 Deploy Test 部署分支（建置並推送映像；模板仍取自 `main`），結束後執行 `gh workflow disable deploy-test.yml`。再以 `naver-test-deployer` 用分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立變更清單、說明後執行，`PythonImageUri` 沿用剛部署的值。不做這一步，測試環境的照片函式仍保有舊的權限與匯出，演練看不到收回權限的效果。預期變更清單：`PythonPolicy`（Modify）、`PythonFunction`（Modify，環境變數）與輸出 `PythonFunctionArn` 的移除；映像已由 Deploy Test 換好，所以沒有映像的變更（正式的預覽換成新映像，另外有三支函式的映像）。
 - **操作**：用 Claude in Chrome 從本機 Web 開發伺服器（指向測試 API）完成：
   - 一般任務與 AI 任務各一次，看相簿、全部下載（ZIP 只存到 scratchpad）。
   - 一篇不存在的文章。

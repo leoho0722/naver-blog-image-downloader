@@ -875,7 +875,7 @@ change `06-retire-photo-function-routes`（後端 3.0.2，Python patch，#69 路
   - 沒有任何 `Replacement: True`，也不應出現其他資源。
 - **測試環境的演練**：Deploy Test 的模板一律取自 `main`，用它部署分支不會套用這次的模板，所以演練分兩步：
   1. 確認 `test-api-gateway` 已套用平台 1.3.1，而且 `test-PythonFunctionArn` 沒有匯入方（上面的指令）。
-  2. 以 Deploy Test 部署分支（建置並推送映像；模板仍取自 `main`），結束後執行 `gh workflow disable deploy-test.yml`，避免演練到一半被別的部署蓋掉；再以 `naver-test-deployer`，用分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立 `test-photo-resources` 的變更清單，`PythonImageUri` 沿用剛部署的值（做法見「本機部署測試環境」的「之後的更新」），說明後執行。不做這一步，測試環境的照片函式仍保有舊的權限與匯出，演練看不到收回權限的效果。變更清單預期和正式環境相同。
+  2. 以 Deploy Test 部署分支（建置並推送映像；模板仍取自 `main`），結束後執行 `gh workflow disable deploy-test.yml`，避免演練到一半被別的部署蓋掉；再以 `naver-test-deployer`，用分支上的 `infra/photo-resources.yaml` 與 `infra/params/test-photo-resources.json` 建立 `test-photo-resources` 的變更清單，`PythonImageUri` 沿用剛部署的值（做法見「本機部署測試環境」的「之後的更新」），說明後執行。不做這一步，測試環境的照片函式仍保有舊的權限與匯出，演練看不到收回權限的效果。變更清單預期只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，環境變數）與輸出 `PythonFunctionArn` 的移除：映像已由 Deploy Test 換好，所以不像正式的預覽那樣有三支函式的映像變更。
   3. 用 Claude in Chrome 從本機 Web 開發伺服器（指向測試 API）完成一般任務與 AI 任務、相簿、全部下載（ZIP 只存到 scratchpad），以及一篇不存在的文章；另以測試部署者 profile 直接呼叫照片函式的三種事件（API Gateway 形狀的事件、字串 `"requestContext http"`、`{"requestContext": "http"}`）與打包服務的 `{"op": "get_package", "package_id": "p1"}`。
   4. 要確認：兩種任務都 `completed`、打包完成；直接呼叫的事件都回 `null`，各留一行 `event_ignored`，沒有錯誤；照片函式日誌群組沒有 `AccessDenied` 與錯誤；任務服務沒有錯誤，`job_result_ignored`（`op = "complete"`）與 `job_result_failed` 都是 0 筆。照片函式的 Init Duration 與 Max Memory Used 另外記錄，和平台 1.3.1 演練時的數字並列（匯入的模組變少，預期 Init Duration 下降，這是推論，以量到的數字為準）。
   5. 記錄比照 `02-switch-go-to-job-service` 任務 1.8 的 14 項清單（不含閒置測試與 GIF），寫在這個 change 的 `tasks.md` 對應任務下方；帳號 ID、API ID、ARN、預先簽名網址一律遮蔽。

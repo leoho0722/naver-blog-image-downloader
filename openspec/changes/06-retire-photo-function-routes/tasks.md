@@ -218,7 +218,7 @@
 
 ## 2. 演練與上線
 
-- [ ] 2.1 [after: 1.7] 在測試環境演練，做法見設計「演練與上線」。
+- [x] 2.1 [after: 1.7] 在測試環境演練，做法見設計「演練與上線」。
   - **前提**：`test-api-gateway` 已由 Deploy Test run 50351609228 套用平台 1.3.1（05 的 2.1 演練）；仍以 `aws cloudformation list-imports --export-name test-PythonFunctionArn` 確認沒有匯入方。
   - **部署**：
     - 以 Deploy Test 部署分支（建置並推送映像；模板仍取自 `main`），結束後執行 `gh workflow disable deploy-test.yml`。
@@ -237,7 +237,49 @@
   - 直接呼叫的四個事件都回 `null`，各留一行 `event_ignored`，沒有錯誤。
   - 照片函式日誌群組沒有 `AccessDenied` 與錯誤。
   - 任務服務沒有錯誤，`job_result_ignored`（`op = "complete"`）與 `job_result_failed` 都是 0 筆。
-- [ ] 2.2 [after: 2.1] 依設計「演練與上線」的合併前確認，在 PR 合併前完成兩項確認，結果寫在本任務下方，帳號 ID 遮蔽。
+
+  **演練紀錄（2026-12-19 UTC，分支 commit `1d6589b`）**：
+
+  - **前提**：
+    - `test-api-gateway` 已是平台 1.3.1（Deploy Test run 50351609228）。
+    - `naver-readonly` 沒有 `cloudformation:ListImports` 權限（實測回 `AccessDenied`），改以 `naver-test-deployer` 執行 `list-imports --export-name test-PythonFunctionArn`，回「Export 'test-PythonFunctionArn' is not imported by any stack.」。
+    - 另以 `naver-readonly` 對帳戶內每個 stack 執行 `get-template` 搜尋 `PythonFunctionArn`：只出現在兩個 api-gateway 模板開頭的註解（「不再匯入」）與兩個 photo-resources 自己的輸出，沒有任何 `Fn::ImportValue`。
+  - **部署**：
+    - Deploy Test run 50453358957 部署分支（建置與部署兩個 job 都成功，06:22–06:24；模板取自 `main`），結束後執行 `gh workflow disable deploy-test.yml`（狀態 `disabled_manually`）。
+    - 以 `naver-test-deployer` 建立 `test-photo-resources` 的變更集，參數只有 `infra/params/test-photo-resources.json` 加上 `PythonImageUri` 沿用現值（`UsePreviousValue`）。變更清單剛好兩項：`PythonFunction` Modify（`Environment`、`Description`，`RequiresRecreation: Never`）；`PythonPolicy` Modify（`PolicyDocument`，`RequiresRecreation: Never`）。沒有 `Replacement: True`，沒有其他資源。輸出的移除不列在變更清單裡，以執行後的輸出與匯出確認（見下一點）。
+    - 06:25:18 執行，06:25:54 `UPDATE_COMPLETE`（`PythonPolicy` 06:25:22–06:25:41，`PythonFunction` 06:25:44–06:25:51）。
+    - 執行後：stack 輸出只剩 `PackagerFunctionArn`、`JobServiceFunctionArn`；`test-` 開頭的匯出剩 `test-GoFunctionArn`、`test-JobServiceFunctionArn`、`test-PackagerFunctionArn`、`test-PhotoBucketName`，`test-PythonFunctionArn` 已不存在。照片函式的環境變數只剩 `JOB_SERVICE_FUNCTION_NAME`（測試環境沒有 `DEBUG_MODE`），描述是 `Dedicated test Python extraction worker.`；角色的受管政策 `test-photo-resources-python-photo-policy` 只有一個 statement（`LambdaJobServiceInvoke`，`lambda:InvokeFunction`，資源是 `…:function:test-photo-resources-python-jobs` 與加上 `:*` 的 ARN），另一個是寫自己日誌的基本執行政策，沒有內嵌政策。
+  - **Web 操作**（Claude in Chrome，本機 `http://localhost:4173/app` 指向測試 API；`/api/packages` 的回應在頁面內把下載網址換成 `#zip-ready`，ZIP 只在頁面內讀取，下載資料夾沒有新增 ZIP；GIF 依任務省略）：
+    1. 一般任務 `afef10b4`（任務服務冷啟動），網址 `https://m.blog.naver.com/edament/224238392216`：約 8 秒後 `completed`、23 張。全部下載：打包完成，ZIP 23 個檔案、82,847,249 bytes（和 04、05 相同）。之後以同一個任務再送一次 `POST /api/packages`，命中快取回 200（490 ms），`file_count` 23、`file_size` 82,847,249，下載回來的 ZIP 同樣 23 個檔案。
+    2. AI 任務 `37f07d54`，網址 `https://m.blog.naver.com/danharutravel/224192039897`：`POST /api/photos/agent` 202，1,135 ms；202 之後約 7.2 s `completed`、8 張（輪詢 2 次，96–115 ms）。全部下載：`POST /api/packages` 202，555 ms，約 3.5 s 後完成（輪詢 1 次，97 ms），ZIP 8 個檔案、2,920,114 bytes（和 04、05 相同）。
+    3. 不存在的文章 `1a8a4c86`（一般任務，熱），網址 `https://blog.naver.com/edament/999999999999`：`POST /api/photos` 202，368 ms（05 是 350 ms）；約 9.6 s `completed`、34 張（Naver 對不存在的文章編號顯示部落格的其他文章，和 02 到 05 的演練相同，既有行為）。
+    4. Web 的 console 沒有錯誤或例外。
+  - **直接呼叫**（`naver-test-deployer`，`aws lambda invoke --log-type Tail`）：
+
+    | 事件 | 函式 | 回傳 | 日誌 | Duration |
+    | --- | --- | --- | --- | --- |
+    | API Gateway 形狀的 `POST /api/photos`（帶 `Idempotency-Key`、`x-forwarded-for` `203.0.113.7`、`requestContext.accountId` `123456789012` 與帶標記的網址） | 照片函式 | `null`，沒有 `FunctionError` | 剛好一行 `{"event": "event_ignored", "reason": "not_a_worker_event"}` | 1.49 ms |
+    | 字串 `"requestContext http"` | 照片函式 | `null` | 同上一行 | 2.62 ms |
+    | `{"requestContext": "http"}` | 照片函式 | `null` | 同上一行 | 1.07 ms |
+    | `{"op": "get_package", "package_id": "p1"}` | 打包服務 | `null` | 剛好一行 `{"event": "event_ignored", "reason": "unsupported_event"}` | 2.56 ms |
+
+    四次呼叫都沒有讀寫 S3、沒有呼叫其他函式（任務服務與打包服務的日誌群組在同一時間沒有對應的紀錄），也沒有建立任務（第一個事件的標記網址沒有進入任何日誌群組）。
+  - **照片函式**（`/aws/lambda/test-photo-resources-python-photo-parser`，06:25:54 之後，以 `filter-log-events` 讀全部紀錄）：5 次呼叫，2 次是擷取 worker、3 次是上面的直接呼叫，沒有任何 HTTP 請求送到它。`AccessDenied`、`ERROR`、`Traceback`、`Task timed out`、`submission_forward` 都是 0。`job_service_call` 全部成功：`claim` ok 361 ms／146 ms、`complete` queued 105 ms／78 ms、`save_extraction_log` ok 192 ms／235 ms。和 05 演練並列：
+
+    | 項目 | 05（平台 1.3.1 演練，後端 3.0.1 映像） | 06（後端 3.0.2 映像） |
+    | --- | --- | --- |
+    | 23 張的 worker（冷啟動） | Init Duration 2,839.66 ms、Duration 8,188.37 ms、Max Memory Used 678 MB | Init Duration 2,103.66 ms、Duration 8,348.12 ms、Max Memory Used 641 MB |
+    | 34 張的 worker（熱） | Duration 5,200.11 ms、688 MB | Duration 6,480.57 ms、693 MB |
+    | 直接呼叫的忽略事件 | 沒有這一項 | 1.07–2.62 ms、693 MB（同一個執行環境） |
+
+    Init Duration 少了約 736 ms，方向符合「匯入的模組變少」的推論，但各只有一次冷啟動的樣本，不能當成結論；擷取的 Duration 主要取決於 Naver 與瀏覽器，兩次的差異不屬於這次的變更。
+  - **任務服務**（`/aws/lambda/test-photo-resources-python-jobs`）：REPORT 26 行。冷啟動處理第一筆 `POST /api/photos`：Init Duration 3,495.15 ms、Duration 303.99 ms，合計約 3.8 s，低於 02 設計的 5 s 門檻；另一個執行環境冷啟動一次（Init 543.46 ms）；其他熱呼叫 24.74–245.73 ms；Max Memory Used 81–85 MB。`job_result_ignored`、`job_result_failed`、`dispatch_failure`、`submit_rejected`、`http_route_unknown`、`ERROR` 都是 0。
+  - **打包服務**（`/aws/lambda/test-photo-resources-python-packager`）：Init Duration 1,007.67 ms（`POST /api/packages`，Duration 465.90 ms）、610.47 ms（輪詢落到新的執行環境）；23 張打包的 worker Duration 6,412.51 ms、356 MB；`get_packageable` ok 5 次（81–191 ms）。`image_host_blocked`、`package_log_not_saved` 與錯誤都是 0；另有直接呼叫的那一行 `event_ignored`。
+  - **Go**（`/aws/lambda/test-ai-parser-go-photo-parser`）：提交 Init 377.19 ms、Duration 353.08 ms、39 MB；worker Duration 3,228.65 ms、40 MB。`job_service_call`：`create` 182 ms、`confirm_dispatch` 125 ms、`claim` 107 ms 都是 ok，`complete` queued 56 ms；`model_call` 成功一次，`job_summary` 是 `completed`、8 張。沒有 ERROR、panic、Task timed out、AccessDenied。
+  - **Deploy Test**：維持停用，合併後在 2.3 恢復並部署 `main`。
+
+  驗證結果：變更清單只有 `PythonPolicy`（Modify）與 `PythonFunction`（Modify），輸出 `PythonFunctionArn` 與匯出 `test-PythonFunctionArn` 已移除，沒有 `Replacement: True`；一般任務與 AI 任務都 `completed`、打包完成；直接呼叫的四個事件都回 `null`，各留一行 `event_ignored`，沒有錯誤；照片函式日誌群組沒有 `AccessDenied` 與錯誤；任務服務沒有錯誤，`job_result_ignored`（`op = "complete"`）與 `job_result_failed` 都是 0 筆。全部通過。
+- [x] 2.2 [after: 2.1] 依設計「演練與上線」的合併前確認，在 PR 合併前完成兩項確認，結果寫在本任務下方，帳號 ID 遮蔽。
   - **05 已上線**：
     - 確認 `prod-PythonFunctionArn` 沒有匯入方：`naver-readonly` 沒有 `cloudformation:ListImports` 權限（2026-12-19 實測回 `AccessDenied`），改以 `naver-readonly` 讀帳戶內每個 stack 目前部署的模板，搜尋 `PythonFunctionArn`，只能出現在註解與 photo-resources 自己的輸出，不能出現在 `Fn::ImportValue`（做法見 `infra/README.md` 的「刪除照片函式轉送與路由、收回權限的部署」）。
     - 以 `gh` 確認 `platform-v1.3.1` 的 tag（05 封存時已確認指向 `7c29274`）與它的 Platform CD run 50351622673 成功（第 2 次執行）。
@@ -246,6 +288,27 @@
   驗證：
   - 兩項確認都成立。
   - 變更清單只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，映像與環境變數）、`PackagerFunction` 與 `JobServiceFunction`（Modify，映像）與輸出 `PythonFunctionArn` 的移除，沒有 `Replacement: True`。
+
+  **確認紀錄（2026-12-19 UTC）**：
+
+  - **`prod-PythonFunctionArn` 沒有匯入方**（06:31，`naver-readonly`）：對帳戶內 12 個 stack（狀態為 `CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`）讀目前部署的模板並搜尋 `PythonFunctionArn`：
+    - `prod-api-gateway` 與 `test-api-gateway` 各一處，都在第 16 行的註解（平台 1.3.1 寫的「不再匯入」）。
+    - `prod-photo-resources` 兩處，是它自己的輸出 `PythonFunctionArn` 與匯出名稱。
+    - `test-photo-resources` 已沒有（2.1 已套用分支的模板）。
+    - 其他 8 個 stack 都沒有，沒有任何 `Fn::ImportValue` 匯入它。
+  - **平台 1.3.1 已上線**：`platform-v1.3.1` 的 tag 指向 `7c29274`；Platform CD run 50351622673 的結論是 `success`（第 2 次執行，head `7c29274`）。
+  - **正式變更清單的預覽**（06:33，暫時啟用 `naver-prod-deployer`）：
+    - 以分支上的 `infra/photo-resources.yaml` 與 `infra/params/prod-photo-resources.json` 執行 `aws cloudformation deploy --no-execute-changeset`。`PythonImageUri` 換成 2.1 由 Deploy Test 建置的映像（`test-python-photo-parser@sha256:a7ae6907…`，帶 digest；正式現值是 `naver-blog-image-downloader-lambda@sha256:9e9573ba…`）。
+    - 第一次執行在 `CreateChangeSet` 得到 `AccessDenied`（「Cross-account pass role is not allowed.」），沒有建立變更集。原因是腳本讀帳號 ID 時，剛啟用的金鑰還沒有完全生效，帳號 ID 是空字串，組出的執行角色 ARN 少了帳號。腳本改成重試到讀出 12 位數的帳號 ID 後，第二次成功。
+    - 變更清單剛好 4 項，都是 Modify、`Replacement: False`、`RequiresRecreation: Never`：
+      - `PythonPolicy`（`PolicyDocument`）：statement 從 `S3JobStorage`、`S3BucketObjectCheck`、`LambdaSelfInvoke`、`LambdaPackagerInvoke`、`LambdaJobServiceInvoke` 五個，變成只剩 `LambdaJobServiceInvoke`（`lambda:InvokeFunction`，資源是 `…:function:prod-photo-resources-python-jobs` 與加上 `:*` 的 ARN，和前一版相同）。
+      - `PythonFunction`（`Code` 與 `Environment`）：環境變數移除 `PACKAGER_FUNCTION_NAME` 與 `S3_BUCKET_NAME`，沒有新增、沒有改值；描述不變。
+      - `PackagerFunction`、`JobServiceFunction`：只有 `Code`（映像）。
+    - 輸出的移除不列在變更清單裡；模板已沒有 `PythonFunctionArn` 輸出（1.6 的合約測試 `TestPhotoResourcesExports` 看守），2.1 在測試環境執行後已確認輸出與匯出都消失。
+    - 之後：刪除變更集（剩 0 個），stack 仍是 `UPDATE_COMPLETE`（最後更新 2026-12-18T15:43:05Z，沒有被改動），正式輸出仍是三個（`PackagerFunctionArn`、`PythonFunctionArn`、`JobServiceFunctionArn`）。
+    - 金鑰在腳本結束時停用（兩次執行都是），`list-access-keys` 是 `Inactive`，`aws sts get-caller-identity --profile naver-prod-deployer` 回 `InvalidClientTokenId`。
+
+  驗證結果：兩項確認都成立；變更清單只有 `PythonPolicy`（Modify）、`PythonFunction`（Modify，映像與環境變數）、`PackagerFunction` 與 `JobServiceFunction`（Modify，映像），沒有 `Replacement: True`。通過。
 - [ ] 2.3 [after: 2.2] 開 PR（本文寫 `Closes #116` 與 `Refs #69`），依 `/code-review high` 的結果修正後合併，然後確認正式部署。
   - **部署**：確認 Backend CD 建立 `backend-v3.0.2` 並部署成功。
   - **正式確認**：做法見設計「演練與上線」的上線後確認，正式送一篇一般任務與一篇 AI 任務，各打包一次。
