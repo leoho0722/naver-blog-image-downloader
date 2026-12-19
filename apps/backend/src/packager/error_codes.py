@@ -20,7 +20,7 @@ class PackagingErrorCode(IntEnum):
     UNEXPECTED = 1000
     # 打包服務的暫存空間不足：寫入 ZIP 時，作業系統回報已經沒有可用的空間
     STORAGE_FULL = 1001
-    # ZIP 上傳到 S3 失敗：S3 拒絕上傳（例如沒有寫入權限），或上傳時連線中斷、逾時（storage.s3.upload_file 一律包成 S3UploadFailedError）
+    # ZIP 上傳到 S3 失敗：S3 拒絕上傳（例如沒有寫入權限），或上傳時連線中斷、逾時（S3 與 botocore 回報的失敗由 storage.s3.upload_file 包成 S3UploadFailedError）
     UPLOAD_FAILED = 1002
     # 圖片主機設定（環境變數 IMAGE_HOSTS）無法使用：缺少、格式錯誤，或列出了未核准的主機
     IMAGE_HOSTS_INVALID = 1003

@@ -173,7 +173,7 @@ def write_json_if_absent(key: str, data: dict):
 
 
 def upload_file(file_path: str, key: str):
-    """把本機檔案上傳到 S3；上傳失敗一律拋出 S3UploadFailedError
+    """把本機檔案上傳到 S3；S3 或 botocore 回報的上傳失敗一律拋出 S3UploadFailedError
 
     boto3 只把 S3 回的錯誤（ClientError，例如沒有寫入權限）包成 S3UploadFailedError，
     連線中斷、逾時這類 botocore 錯誤（BotoCoreError，SDK 自己的重試用完之後）會原樣拋出。
@@ -196,7 +196,7 @@ def upload_file(file_path: str, key: str):
 def is_upload_failure(error: BaseException) -> bool:
     """判斷例外是不是 upload_file 上傳失敗時拋出的例外
 
-    upload_file 上傳失敗時一律拋出 S3UploadFailedError：S3 拒絕上傳（例如沒有寫入權限）由 boto3 包裝，
+    upload_file 遇到 S3 或 botocore 回報的上傳失敗時一律拋出 S3UploadFailedError（讀本機檔案的 OSError 這類錯誤不包裝）：S3 拒絕上傳（例如沒有寫入權限）由 boto3 包裝，
     連線中斷、逾時這類 botocore 錯誤由 upload_file 自己包裝。
     這個函式讓其他模組不必認得 AWS SDK 的例外型別，也能判斷「上傳失敗」。
     例外本身不會被改寫，呼叫端拿到的仍是原本的例外。

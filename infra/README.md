@@ -660,7 +660,10 @@ PREVIEW_COMMIT="$(gh pr view <PR 編號> --json headRefOid --jq .headRefOid)"
 
   # PR 分支必須已包含最新的 main：CI 測的是「PR 合併進 main 的結果」，head 少了 main 後來的變更時，預覽的模板就和合併後部署的內容不同
   git fetch --quiet origin
-  git merge-base --is-ancestor origin/main "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}" \
+  # 先確認本機有這個 commit：不在本機時 merge-base 也會失敗，訊息會誤報成「沒有包含 main」
+  git cat-file -e "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}^{commit}" 2>/dev/null \
+    || { echo "本機沒有 commit $PREVIEW_COMMIT：fork 的 PR 先執行 git fetch origin pull/<PR 編號>/head" >&2; exit 1; }
+  git merge-base --is-ancestor origin/main "$PREVIEW_COMMIT" \
     || { echo "PR 分支還沒包含最新的 main：先把 main 合併進 PR 分支（或 rebase），等 CI 重跑通過再預覽" >&2; exit 1; }
 
   # 以 commit 建立乾淨的 worktree（--detach：不建立也不移動分支），不會用到工作目錄裡還沒提交或還沒通過 CI 的改動
@@ -745,7 +748,10 @@ PREVIEW_COMMIT="$(gh pr view <PR 編號> --json headRefOid --jq .headRefOid)"
 
   # PR 分支必須已包含最新的 main：CI 測的是「PR 合併進 main 的結果」，head 少了 main 後來的變更時，預覽的模板就和合併後部署的內容不同
   git fetch --quiet origin
-  git merge-base --is-ancestor origin/main "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}" \
+  # 先確認本機有這個 commit：不在本機時 merge-base 也會失敗，訊息會誤報成「沒有包含 main」
+  git cat-file -e "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}^{commit}" 2>/dev/null \
+    || { echo "本機沒有 commit $PREVIEW_COMMIT：fork 的 PR 先執行 git fetch origin pull/<PR 編號>/head" >&2; exit 1; }
+  git merge-base --is-ancestor origin/main "$PREVIEW_COMMIT" \
     || { echo "PR 分支還沒包含最新的 main：先把 main 合併進 PR 分支（或 rebase），等 CI 重跑通過再預覽" >&2; exit 1; }
 
   # 以 commit 建立乾淨的 worktree（--detach：不建立也不移動分支），不會用到工作目錄裡還沒提交或還沒通過 CI 的改動
@@ -1007,7 +1013,10 @@ PREVIEW_COMMIT="$(gh pr view <PR 編號> --json headRefOid --jq .headRefOid)"
 
   # PR 分支必須已包含最新的 main：CI 測的是「PR 合併進 main 的結果」，head 少了 main 後來的變更時，預覽的模板就和合併後部署的內容不同
   git fetch --quiet origin
-  git merge-base --is-ancestor origin/main "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}" \
+  # 先確認本機有這個 commit：不在本機時 merge-base 也會失敗，訊息會誤報成「沒有包含 main」
+  git cat-file -e "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}^{commit}" 2>/dev/null \
+    || { echo "本機沒有 commit $PREVIEW_COMMIT：fork 的 PR 先執行 git fetch origin pull/<PR 編號>/head" >&2; exit 1; }
+  git merge-base --is-ancestor origin/main "$PREVIEW_COMMIT" \
     || { echo "PR 分支還沒包含最新的 main：先把 main 合併進 PR 分支（或 rebase），等 CI 重跑通過再預覽" >&2; exit 1; }
 
   # 以 commit 建立乾淨的 worktree（--detach：不建立也不移動分支），不會用到工作目錄裡還沒提交或還沒通過 CI 的改動

@@ -93,7 +93,8 @@ const (
 
 // aiRouteKey 是 AI 路由的 RouteKey (POST 加路徑)，也是正式 stage 的 RouteSettings 用來設定節流的路由鍵。
 // 路徑不寫死在這個測試裡，而是取自 Go 處理器原始碼的常數 agentPhotoPath (讀法見 go_handler_path_test.go)：
-// 所以 Go 的路徑與模板的 AI 路由對不上時，用到它的檢查會失敗，Platform CD 部署 API Gateway 之前就會被擋下。
+// 所以 Go 的路徑與模板的 AI 路由對不上時，用到它的檢查會失敗：Platform CI 與 Backend Go CI 都執行這個套件，
+// 只改模板的 PR 在 Platform CD 部署 API Gateway 之前、只改 Go 路徑的 PR 在 Backend Go CD 部署 Go 函式之前就會被擋下。
 var aiRouteKey = "POST " + goHandlerAgentPathResult.Path
 
 const (
