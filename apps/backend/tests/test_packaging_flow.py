@@ -32,7 +32,7 @@ from typing import Any
 from unittest import mock
 from urllib.parse import urlsplit
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from flow_fakes import (
     S3Call,
     api_request,
@@ -805,6 +805,19 @@ def deny_zip_upload(backend: Backend, package_id: str, stack: contextlib.ExitSta
     backend.s3.fail("upload_file", package_zip_key(package_id), "AccessDenied", 403)
 
 
+def lose_connection_during_zip_upload(backend: Backend, package_id: str, stack: contextlib.ExitStack) -> None:
+    """安裝失敗：這個打包的 ZIP 上傳到 S3 時連不上 S3（EndpointConnectionError）
+
+    真實 boto3 不會把這類 botocore 錯誤包成 S3UploadFailedError，假 S3 也照樣原樣拋出，
+    要由 storage.s3.upload_file 自己包成 S3UploadFailedError，才會歸到上傳失敗的代碼。
+    """
+    backend.s3.fail_with(
+        "upload_file",
+        package_zip_key(package_id),
+        EndpointConnectionError(endpoint_url="https://s3.ap-northeast-1.amazonaws.com"),
+    )
+
+
 def remove_image_hosts_setting(backend: Backend, package_id: str, stack: contextlib.ExitStack) -> None:
     """安裝失敗：環境變數 IMAGE_HOSTS 不存在；環境變數的變動放進 stack，離開時自動還原"""
     stack.enter_context(mock.patch.dict(os.environ))
@@ -833,8 +846,8 @@ class UnexpectedFailureCase:
     upload_attempts: int
 
 
-# 範例表「unexpected failures」的全部四列：寫入第二張圖片時暫存空間不足、ZIP 上傳被拒絕、IMAGE_HOSTS 缺少、
-# 寫入第二張圖片時沒有權限（errno 13 不是空間不足，歸到其他非預期的錯誤）
+# 範例表「unexpected failures」的全部五列：寫入第二張圖片時暫存空間不足、ZIP 上傳被拒絕、ZIP 上傳時連線中斷、
+# IMAGE_HOSTS 缺少、寫入第二張圖片時沒有權限（errno 13 不是空間不足，歸到其他非預期的錯誤）
 UNEXPECTED_FAILURE_CASES = (
     UnexpectedFailureCase(
         name="storage_full_while_writing_zip",
@@ -855,6 +868,17 @@ UNEXPECTED_FAILURE_CASES = (
         error_meaning="ZIP 上傳到 S3 失敗",
         # S3UploadFailedError 的說明帶著 S3 的錯誤代碼、上傳的檔案與 key
         exception_texts=("AccessDenied", "Failed to upload", "images.zip"),
+        upload_attempts=1,
+    ),
+    UnexpectedFailureCase(
+        name="zip_upload_connection_lost",
+        install_failure=lose_connection_during_zip_upload,
+        error=UPLOAD_FAILURE_ERROR,
+        error_type="S3UploadFailedError",
+        error_code=1002,
+        error_meaning="ZIP 上傳到 S3 失敗",
+        # 包裝後的說明帶著上傳的檔案、key 與連線錯誤本身的說明
+        exception_texts=("Could not connect to the endpoint URL", "Failed to upload", "images.zip"),
         upload_attempts=1,
     ),
     UnexpectedFailureCase(

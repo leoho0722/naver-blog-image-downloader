@@ -38,6 +38,7 @@
   - 四列都斷言：打包文件的 `error` 等於表中的值、不含 `Errno` 與例外原文；標準輸出剛好一行 `package_failed`，欄位等於表中的值，`error_meaning` 等於查表結果，不含例外原文。
   - `Complete failure during packaging` 的測試斷言 `所有圖片下載失敗` 而且沒有 ZIP。
   - 驗證：devcontainer 內 `test_packaging_flow.py` 通過，新測試在改程式之前失敗（`error` 是例外原文、沒有 `package_failed`）。
+  - PR #193 審查後補上（2026-12-19）：boto3 的 `upload_file` 只把 `ClientError` 包成 `S3UploadFailedError`，連線中斷、逾時這類 `BotoCoreError` 會原樣拋出，原本被歸成 `1000`。`storage.s3.upload_file` 改成把 `BotoCoreError` 也包成 `S3UploadFailedError`（原本的錯誤留在 `__cause__`），分類規則不變；範例表加第五列「上傳時連不上 S3（`EndpointConnectionError`）→ `1002`」，假 S3 加 `fail_with` 拋任意例外。暫時拿掉包裝時，新的一列得到 `1000` 而失敗；還原後 devcontainer 內 771 個測試、`ruff check`、`ruff format --check` 都通過。
 - [x] 1.5 依決策「打包服務的暫存空間調到 2048 MB」，把 `infra/photo-resources.yaml` 中 `PackagerFunction` 的 `EphemeralStorage.Size` 改成 `2048`，照片函式與任務服務函式維持 `512`，`Timeout` 維持 `120`。
   - `infra/contract/shared/photo_resources_test.go` 的 `TestPackagerFunctionSettings`：
     - 改成要求 `2048`。
@@ -222,8 +223,12 @@
       | 23 張（`edament/224238392216`，一般） | 23 檔、82,847,249 bytes；Duration 9,286 ms；Max Memory Used 351 MB | 23 檔（全部 `Stored`）、82,896,875 bytes；Duration 2,871.01 ms；Max Memory Used 280 MB |
       | 111 張（`b_melda/224502579003`，AI） | 失敗：`[Errno 28] No space left on device`；Duration 13,744 ms；Max Memory Used 750 MB | 111 檔（全部 `Stored`）、330,026,004 bytes；Duration 6,165.96 ms；Max Memory Used 602 MB |
 
-    - 目前能打包的上限（推算）：111 張的處理速度是 330,026,004 ÷ 6.166 秒 ≈ 53,523,864 bytes/秒，120 秒內約能處理 6,422,863,671 bytes；和暫存空間 2,147,483,648 bytes（2048 MiB）取小，上限是 **2,147,483,648 bytes（約 2 GiB），由暫存空間決定**，照這個速度約 40 秒做完，沒有碰到「不到約 2 GB」的停止條件。這是單次量測的推算：下載速度取決於 Naver 的圖片主機，沒有實測接近 2 GB 的文章。
-    - 記憶體：Max Memory Used 從 23 張的 280 MB 到 111 張的 602 MB，隨 ZIP 大小上升（ZIP 寫在 `/tmp`，圖片一批 8 張留在記憶體）；增加的部分是不是寫檔的頁面快取（可回收）沒有量測，接近 2 GB 的打包要再觀察 Max Memory Used。
+    - 目前能打包的上限：暫存空間、120 秒的執行時限與記憶體三者取小。執行時限：111 張的處理速度是 330,026,004 ÷ 6.166 秒 ≈ 53,523,864 bytes/秒，120 秒內約能處理 6,422,863,671 bytes（推算）；暫存空間是 2,147,483,648 bytes（2048 MiB）；記憶體見下一點的實測。三者取小，上限約 2 GiB，由暫存空間決定，沒有碰到「不到約 2 GB」的停止條件。下載速度取決於 Naver 的圖片主機，每次執行會不同。
+    - 記憶體（PR #193 審查後補量測，2026-12-19）：Max Memory Used 從 23 張的 280 MB 到 111 張的 602 MB，隨 ZIP 大小上升；審查指出照這個斜率直線外推，ZIP 約 1.4 GB 時就會到 2048 MB，上限可能由記憶體決定。為了確認，以 `naver-test-deployer` 在測試儲存桶放一份合成的已完成 AI 任務（111 張的網址重複 6 次，共 666 張），經測試 API 的 `POST /api/packages` 打包全部：
+      - 結果：`completed`、666 檔、1,980,158,106 bytes（S3 上的大小相同）；打包 worker 的 Duration 49,394.55 ms、Max Memory Used 2037 MB；打包服務的日誌群組沒有 `package_failed`、`Runtime exited`、`Task timed out`、`Traceback`。
+      - 速度：1,980,158,106 ÷ 49.39 秒 ≈ 40,088,595 bytes/秒，比 111 張那次慢，120 秒內仍約能處理 4.8 GB，執行時限不是上限。
+      - 記憶體：Max Memory Used 貼近 2048 MB，但函式沒有被停掉。同一個執行環境之後一次 79 ms 的狀態查詢也回報 2037 MB，所以這個數字是執行環境的最高水位；推測包含寫入 `/tmp` 的頁面快取（記憶體吃緊時核心可以回收），Python 行程本身用了多少沒有量。
+      - 結論：約 2 GB 的打包實測可以完成，上限仍由暫存空間決定。記憶體已貼近上限，依 Risks「接近 2048 MB 時另開 issue」列進 5.5 的後續 issue。合成任務與 ZIP 放在 `jobs/`、`packages/` 底下，儲存桶的生命週期規則 1 天後刪除。
     - 收尾：`test-photo-resources` 沿用分支的模板到合併後（合併後 `main` 的模板與它相同；沒合併的話，下一次 Deploy Test 會以 `main` 的模板改回 512 MB）。Deploy Test 結束後執行 `gh workflow disable deploy-test.yml`。
 - [ ] 5.3 [after: 5.2] 依決策「合併門檻」開 PR（body 寫明合併門檻與推算的打包上限），合併前要完成：
   - 自動執行 `/code-review high`。
@@ -238,6 +243,6 @@
   - 驗證：結果記在本任務下方。
 - [ ] 5.5 [after: 5.4] 更新 issue：
   - 在 #71、#81 留下結案說明。說明含 2026-12-19 確認已完成而不需處理的 cfn-lint 遮蔽、推算的打包上限、錯誤代碼對照表，以及 Platform CD、Backend Go CD 與 Deploy Test 下一次執行時要確認 v6 的 action。
-  - 開兩個後續 issue：必要檢查 job 的單一清單與 Web CI 的 checkout（Non-Goals）；打包逾時時停在 `processing` 並被重試兩次（Risks）。
+  - 開三個後續 issue：必要檢查 job 的單一清單與 Web CI 的 checkout（Non-Goals）；打包逾時時停在 `processing` 並被重試兩次（Risks）；打包服務約 2 GB 的打包 Max Memory Used 達 2037 MB，貼近 2048 MB（Risks，5.2 的補量測）。
   - 關閉 #71、#81；審查移到後續的項目開新 issue。
   - 驗證：`gh issue view 71` 與 `gh issue view 81` 的狀態是 closed，留言連到 PR。

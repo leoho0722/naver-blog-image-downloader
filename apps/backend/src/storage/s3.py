@@ -7,7 +7,7 @@ import os
 
 import boto3
 from boto3.exceptions import S3UploadFailedError
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 # 存放任務與打包檔案的 S3 bucket 名稱，沒設定環境變數時使用預設的正式 bucket 名稱（載入模組時讀取一次）
 BUCKET_NAME = os.environ.get("S3_BUCKET_NAME", "naver-blog-download-jobs")
@@ -173,19 +173,31 @@ def write_json_if_absent(key: str, data: dict):
 
 
 def upload_file(file_path: str, key: str):
-    """把本機檔案上傳到 S3
+    """把本機檔案上傳到 S3；上傳失敗一律拋出 S3UploadFailedError
+
+    boto3 只把 S3 回的錯誤（ClientError，例如沒有寫入權限）包成 S3UploadFailedError，
+    連線中斷、逾時這類 botocore 錯誤（BotoCoreError，SDK 自己的重試用完之後）會原樣拋出。
+    這裡比照 boto3 的寫法，把後者也包成 S3UploadFailedError，原本的錯誤留在 __cause__，
+    呼叫端只要認得一種「上傳失敗」，不必知道失敗的是哪一種錯誤。
 
     Args:
         file_path (str): 本機檔案路徑
         key (str): 上傳後的 S3 object key
+
+    Raises:
+        S3UploadFailedError: S3 拒絕上傳，或上傳時連線中斷、逾時
     """
-    _client.upload_file(file_path, BUCKET_NAME, key)
+    try:
+        _client.upload_file(file_path, BUCKET_NAME, key)
+    except BotoCoreError as error:
+        raise S3UploadFailedError(f"Failed to upload {file_path} to {BUCKET_NAME}/{key}: {error}") from error
 
 
 def is_upload_failure(error: BaseException) -> bool:
     """判斷例外是不是 upload_file 上傳失敗時拋出的例外
 
-    boto3 上傳檔案失敗時（例如沒有寫入權限），會把底層的 S3 錯誤包成 S3UploadFailedError。
+    upload_file 上傳失敗時一律拋出 S3UploadFailedError：S3 拒絕上傳（例如沒有寫入權限）由 boto3 包裝，
+    連線中斷、逾時這類 botocore 錯誤由 upload_file 自己包裝。
     這個函式讓其他模組不必認得 AWS SDK 的例外型別，也能判斷「上傳失敗」。
     例外本身不會被改寫，呼叫端拿到的仍是原本的例外。
 

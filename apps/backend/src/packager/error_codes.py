@@ -20,7 +20,7 @@ class PackagingErrorCode(IntEnum):
     UNEXPECTED = 1000
     # 打包服務的暫存空間不足：寫入 ZIP 時，作業系統回報已經沒有可用的空間
     STORAGE_FULL = 1001
-    # ZIP 上傳到 S3 失敗：S3 拒絕上傳（例如沒有寫入權限），或上傳中途失敗
+    # ZIP 上傳到 S3 失敗：S3 拒絕上傳（例如沒有寫入權限），或上傳時連線中斷、逾時（storage.s3.upload_file 一律包成 S3UploadFailedError）
     UPLOAD_FAILED = 1002
     # 圖片主機設定（環境變數 IMAGE_HOSTS）無法使用：缺少、格式錯誤，或列出了未核准的主機
     IMAGE_HOSTS_INVALID = 1003
@@ -50,7 +50,7 @@ def classify_packaging_error(error: BaseException) -> PackagingErrorCode:
     # 寫入時空間已滿：OSError 的 errno 是 ENOSPC；errno 是其他值（例如沒有權限）的 OSError 不算
     if isinstance(error, OSError) and error.errno == errno.ENOSPC:
         return PackagingErrorCode.STORAGE_FULL
-    # ZIP 上傳到 S3 失敗：由 repository 判斷，判斷的程式在 storage 層（S3UploadFailedError）
+    # ZIP 上傳到 S3 失敗：由 repository 判斷，判斷的程式在 storage 層（S3UploadFailedError，連線錯誤也被包成它）
     if repository.is_zip_upload_failure(error):
         return PackagingErrorCode.UPLOAD_FAILED
     # 環境變數 IMAGE_HOSTS 無法使用，由 fetcher.get_image_hosts 拋出

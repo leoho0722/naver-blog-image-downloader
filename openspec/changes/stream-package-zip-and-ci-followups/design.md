@@ -117,7 +117,7 @@ ZIP 不壓縮。Naver 的照片多是已壓縮的 JPEG，`ZIP_DEFLATED` 幾乎�
   | --- | --- | --- | --- |
   | `UNEXPECTED` | `1000` | `其他非預期的錯誤` | 以下都不符合 |
   | `STORAGE_FULL` | `1001` | `打包服務的暫存空間不足` | `OSError`，而且 `errno` 是 `errno.ENOSPC` |
-  | `UPLOAD_FAILED` | `1002` | `ZIP 上傳到 S3 失敗` | `boto3.exceptions.S3UploadFailedError` |
+  | `UPLOAD_FAILED` | `1002` | `ZIP 上傳到 S3 失敗` | `boto3.exceptions.S3UploadFailedError`（boto3 只包裝 S3 回的錯誤；連線中斷、逾時這類 `BotoCoreError` 由 `storage.s3.upload_file` 也包成它，PR #193 審查後補上） |
   | `IMAGE_HOSTS_INVALID` | `1003` | `圖片主機設定（IMAGE_HOSTS）無法使用` | `fetcher.ImageHostsConfigurationError` |
 
 - 一張以代碼數值為鍵的意思對照表，以及兩個函式：
@@ -409,7 +409,7 @@ ZIP 不壓縮。Naver 的照片多是已壓縮的 JPEG，`ZIP_DEFLATED` 幾乎�
 
 ## Risks / Trade-offs
 
-- [ZIP 內的照片一批結束才寫入，同一批的 8 張在記憶體停留得比以前久] → 現在也是整張讀進記憶體，峰值預期相近（估計）；介面約定每批寫完就釋放，避免峰值變成 16 張。演練記錄 Max Memory Used，接近 2048 MB 時另開 issue。
+- [ZIP 內的照片一批結束才寫入，同一批的 8 張在記憶體停留得比以前久] → 現在也是整張讀進記憶體，峰值預期相近（估計）；介面約定每批寫完就釋放，避免峰值變成 16 張。演練記錄 Max Memory Used，接近 2048 MB 時另開 issue。2026-12-19 的補量測（PR #193 審查後）：約 2 GB 的打包（666 張，1,980,158,106 bytes）Max Memory Used 是 2037 MB，貼近 2048 MB 但函式沒有被停掉，推測包含可回收的頁面快取，所以另開 issue（tasks 5.5）。真的用完記憶體時，行程被直接停掉，最外層的錯誤處理不會執行：打包停在 `processing`，沒有 `package_failed`，也沒有錯誤代碼 `1001`，Lambda 再重試兩次。
 - [`ZIP_STORED` 讓 ZIP 比現在稍大，下載時間稍長] → JPEG 本來就壓不小，差異預期很小（估計）。演練記錄 `file_size`，和 2026-12-18 的 23 張基準 82,847,249 bytes 比較。
 - [大型打包可能先撞到 120 秒的執行時限] → 逾時時最外層的錯誤處理不會執行，打包文件停在 `processing`；沒有 `EventInvokeConfig`，Lambda 再重試兩次；使用者要等 Web 輪詢 200 次、每次 3 秒，約 10 分鐘才看到逾時，看不到白話訊息。這次以演練推算上限，不到約 2 GB 時由使用者決定調整時限或下修目標；逾時時的行為本身不在這次處理。
 - [照片總大小超過上限的文章仍會失敗] → 暫存空間不足時，使用者看到白話訊息與錯誤代碼 `1001`；正式日誌的 `package_failed` 出現 `1001` 時再評估調到 10240 MB。
