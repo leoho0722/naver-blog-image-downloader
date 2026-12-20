@@ -28,7 +28,7 @@ import (
 //
 // 原本在 deploy_component_test.go 的五個讀 release job 的測試 (名稱不變) 也搬到這裡，改讀 release-component.yml：
 // TestBackendCDReleasesOnlyAfterDeploy、TestBackendCDReleaseNotesCoverDeployedPaths、
-// TestDeployComponentWorkflowReleaseContentCheckPlacement、...UsesBash32Syntax、...ReadsVersionTwice。
+// TestDeployComponentWorkflowReleaseContentCheckPlacement、...UsesBash32Syntax、...ReadsMainVersion。
 // 比對腳本實際怎麼判斷，由 content_check_behavior_test.go 執行腳本檢查。
 
 const (
@@ -48,8 +48,26 @@ const (
 	releaseComponentCheckoutStepName = "Checkout code"
 	// releaseComponentVerifyMainStepName 是確認 commit 位於 main 的步驟名稱，緊接在 checkout 之後。
 	releaseComponentVerifyMainStepName = "Verify commit is on main"
+	// releaseComponentCheckExistingTagStepName 是檢查遠端是否已有這次發版 tag 與 Release 的步驟名稱，緊接在 Verify commit is on main 之後。
+	releaseComponentCheckExistingTagStepName = "Check existing release tag"
+	// releaseComponentRefuseRerunStepName 是拒絕只重跑 release 的步驟名稱，排在 Check existing release tag 之後、Get commits since last release tag 之前。
+	releaseComponentRefuseRerunStepName = "Refuse a re-run of only the release"
 	// releaseComponentCommitsStepName 是整理自上一個 tag 以來的 commit 的步驟名稱。
 	releaseComponentCommitsStepName = "Get commits since last release tag"
+	// releaseComponentCreateExistingReleaseStepName 是 tag 已存在於這次部署 commit、只缺 Release 時補建 Release 的步驟名稱，緊接在 Generate release notes 之後。
+	releaseComponentCreateExistingReleaseStepName = "Create release for existing tag"
+	// releaseComponentExistingStepID 是 Check existing release tag 步驟的 id，後續步驟的 if 以 steps.existing.outputs.state 判斷路徑。
+	releaseComponentExistingStepID = "existing"
+	// releaseComponentNotDoneCondition 是 state 不是 done 時執行的條件 (Get commits since last release tag 與 Generate release notes)。
+	releaseComponentNotDoneCondition = "steps.existing.outputs.state != 'done'"
+	// releaseComponentBackfillCondition 是 state 為 backfill 時執行的條件 (Create release for existing tag)。
+	releaseComponentBackfillCondition = "steps.existing.outputs.state == 'backfill'"
+	// releaseComponentFullPathCondition 是走完整發版路徑的條件 (state 不是 backfill 也不是 done；空值或未知值一律走完整路徑)。
+	releaseComponentFullPathCondition = "steps.existing.outputs.state != 'backfill' && steps.existing.outputs.state != 'done'"
+	// releaseComponentGitHubTokenExpression 是步驟透過 GH_TOKEN 讀取預設權限 token 的運算式。
+	releaseComponentGitHubTokenExpression = "${{ github.token }}"
+	// releaseComponentNameExpression 是步驟取得元件名稱的運算式：取自輸入 component_name。
+	releaseComponentNameExpression = "${{ inputs.component_name }}"
 	// releaseComponentTagExpression 是 release-component.yml 的步驟取得 tag 的運算式：取自輸入 tag。
 	releaseComponentTagExpression = "${{ inputs.tag }}"
 	// releaseComponentVersionExpression 是 release-component.yml 的步驟取得版號的運算式：取自輸入 version。
@@ -68,15 +86,32 @@ const (
 	releaseComponentLeakMarker = "LEAKMARK7f3a"
 )
 
-// releaseComponentStepNames 是 release-component.yml 的 release job 依序擁有的七個步驟名稱，不多也不少。
+// releaseComponentStepNames 是 release-component.yml 的 release job 依序擁有的步驟名稱，不多也不少。
 var releaseComponentStepNames = []string{
 	releaseComponentValidateStepName,
 	releaseComponentCheckoutStepName,
 	releaseComponentVerifyMainStepName,
+	releaseComponentCheckExistingTagStepName,
+	releaseComponentRefuseRerunStepName,
 	releaseComponentCommitsStepName,
 	backendGenerateNotesStepName,
+	releaseComponentCreateExistingReleaseStepName,
 	backendVerifyContentBeforeReleaseStepName,
 	backendCreateReleaseStepName,
+}
+
+// releaseComponentStepConditions 是 release-component.yml 的 release job 每個步驟唯一允許的 if 條件 (空字串代表不能寫 if)。
+var releaseComponentStepConditions = map[string]string{
+	releaseComponentValidateStepName:              "",
+	releaseComponentCheckoutStepName:              "",
+	releaseComponentVerifyMainStepName:            "",
+	releaseComponentCheckExistingTagStepName:      "",
+	releaseComponentRefuseRerunStepName:           releaseComponentFullPathCondition,
+	releaseComponentCommitsStepName:               releaseComponentNotDoneCondition,
+	backendGenerateNotesStepName:                  releaseComponentNotDoneCondition,
+	releaseComponentCreateExistingReleaseStepName: releaseComponentBackfillCondition,
+	backendVerifyContentBeforeReleaseStepName:     releaseComponentFullPathCondition,
+	backendCreateReleaseStepName:                  releaseComponentFullPathCondition,
 }
 
 // releaseComponentCallWith 是 deploy-component.yml 的 release job 以 with 傳給 release-component.yml 的九個輸入：鍵是輸入名稱，值是傳入的運算式。
@@ -414,9 +449,8 @@ func TestReleaseComponentWorkflowJobSettings(t *testing.T) {
 	}
 }
 
-// TestReleaseComponentWorkflowStepOrder 確認 release job 的步驟依序是 Validate release inputs、Checkout code、Verify commit is on main、
-// Get commits since last release tag、Generate release notes、Verify deployed content still matches main before release、Create release，不多也不少：
-// 輸入檢查必須在 checkout 之前 (不合格時不動到任何 tag)，建立 tag 與 Release 是最後一個步驟。
+// TestReleaseComponentWorkflowStepOrder 確認 release job 的步驟順序與 releaseComponentStepNames 完全相同，不多也不少：
+// 輸入檢查在 checkout 之前，檢查既有 tag 在整理 commit 之前，補建 Release 在 Generate release notes 之後、比對步驟之前，建立 tag 與 Release 是最後一個步驟。
 func TestReleaseComponentWorkflowStepOrder(t *testing.T) {
 	_, steps := loadReleaseComponent(t)
 
@@ -427,6 +461,133 @@ func TestReleaseComponentWorkflowStepOrder(t *testing.T) {
 	if !slices.Equal(names, releaseComponentStepNames) {
 		t.Errorf("release job 的步驟必須依序是 %q，實際是 %q", releaseComponentStepNames, names)
 	}
+}
+
+// TestReleaseComponentWorkflowStepConditions 確認 release job 每個步驟的 if 剛好符合 design 的表格：
+// 空值或未知的 state 一律走完整路徑 (不寫成 == 'new')，沒有寫在表格的步驟不能有 if。
+func TestReleaseComponentWorkflowStepConditions(t *testing.T) {
+	_, steps := loadReleaseComponent(t)
+
+	for _, step := range steps {
+		want, known := releaseComponentStepConditions[step.Name]
+		if !known {
+			t.Errorf("步驟 %q 不在 releaseComponentStepConditions 表格裡，請同步更新看守測試", step.Name)
+			continue
+		}
+		if step.If != want {
+			t.Errorf("步驟 %q 的 if 必須是 %q，實際是 %q", step.Name, want, step.If)
+		}
+	}
+}
+
+// TestReleaseComponentWorkflowGHTokenOnlyInExistingTagSteps 確認 GH_TOKEN 與 github.token 只給 Check existing release tag 與 Create release for existing tag 兩個步驟：
+// 其他步驟不需要也不應該拿到 GH_TOKEN。
+func TestReleaseComponentWorkflowGHTokenOnlyInExistingTagSteps(t *testing.T) {
+	_, steps := loadReleaseComponent(t)
+
+	allowed := map[string]bool{
+		releaseComponentCheckExistingTagStepName:      true,
+		releaseComponentCreateExistingReleaseStepName: true,
+	}
+	for _, step := range steps {
+		token, hasToken := step.Env["GH_TOKEN"]
+		if allowed[step.Name] {
+			if token != releaseComponentGitHubTokenExpression {
+				t.Errorf("步驟 %q 的 env GH_TOKEN 必須是 %s，實際是 %q", step.Name, releaseComponentGitHubTokenExpression, token)
+			}
+			continue
+		}
+		if hasToken {
+			t.Errorf("步驟 %q 不能宣告 GH_TOKEN (只有 Check existing release tag 與 Create release for existing tag 需要)", step.Name)
+		}
+		for key, value := range step.Env {
+			if strings.Contains(value, "github.token") {
+				t.Errorf("步驟 %q 的 env %s 不能引用 github.token", step.Name, key)
+			}
+		}
+		for key, value := range step.With {
+			if strings.Contains(value, "github.token") {
+				t.Errorf("步驟 %q 的 with %s 不能引用 github.token", step.Name, key)
+			}
+		}
+		if strings.Contains(step.Run, "GH_TOKEN") {
+			t.Errorf("步驟 %q 的 run 不能引用 GH_TOKEN", step.Name)
+		}
+	}
+}
+
+// requireBash32RunStep 確認 release job 的一個 run 步驟只使用 macOS 內建 bash 3.2 也支援的語法，且不使用 jq (減少依賴)。
+func requireBash32RunStep(t *testing.T, step stepView, forbidJQ bool) {
+	t.Helper()
+	if step.Uses != "" || step.Run == "" {
+		t.Fatalf("步驟 %q 必須是 run 步驟，不能呼叫 action (uses：%q)", step.Name, step.Uses)
+	}
+	// forbidden 是 bash 3.2 沒有的指令：每一項是指令開頭的字，與顯示在失敗訊息的寫法
+	forbidden := []struct {
+		// words 是指令開頭的字。
+		words []string
+		// shown 是顯示在失敗訊息的寫法。
+		shown string
+	}{
+		{[]string{"mapfile"}, "mapfile"},
+		{[]string{"readarray"}, "readarray"},
+		{[]string{"declare", "-A"}, "declare -A"},
+		{[]string{"typeset", "-A"}, "typeset -A"},
+		{[]string{"declare", "-n"}, "declare -n"},
+		{[]string{"local", "-n"}, "local -n"},
+		{[]string{"coproc"}, "coproc"},
+	}
+	if forbidJQ {
+		forbidden = append(forbidden, struct {
+			words []string
+			shown string
+		}{[]string{"jq"}, "jq"})
+	}
+	for _, syntax := range forbidden {
+		if commandIndex(step.Run, syntax.words...) >= 0 {
+			t.Errorf("%s 在 macOS runner 執行，不能使用 %s", step.Name, syntax.shown)
+		}
+	}
+	script := releaseScriptWithoutComments(step.Run)
+	for _, syntax := range releaseComponentBash4Patterns {
+		if syntax.pattern.MatchString(script) {
+			t.Errorf("%s 在 macOS runner 執行，內建的 bash 是 3.2 版，不能使用 %s", step.Name, syntax.shown)
+		}
+	}
+}
+
+// TestReleaseComponentExistingTagStepsUseBash32Syntax 確認 Check existing release tag 與 Create release for existing tag 只用 bash 3.2 語法且不使用 jq。
+func TestReleaseComponentExistingTagStepsUseBash32Syntax(t *testing.T) {
+	_, steps := loadReleaseComponent(t)
+	for _, name := range []string{releaseComponentCheckExistingTagStepName, releaseComponentCreateExistingReleaseStepName} {
+		requireBash32RunStep(t, mustStepByName(t, steps, releaseComponentJob, name), true)
+	}
+}
+
+// TestReleaseComponentRefuseRerunStepSettings 確認 Refuse a re-run of only the release 的 env、if、權限與語法符合設計：
+//   - env 剛好是 RUN_ATTEMPT、DEPLOY_RUN_ATTEMPT、HEAD_SHA、TAG (run 網址由 runner 提供的環境變數組成，不放進步驟 env，也沒有 GH_TOKEN)；
+//   - if 是 releaseComponentFullPathCondition (state 不是 backfill 也不是 done)；
+//   - 不呼叫 gh、只用 bash 3.2 語法且不使用 jq。
+func TestReleaseComponentRefuseRerunStepSettings(t *testing.T) {
+	_, steps := loadReleaseComponent(t)
+	step := mustStepByName(t, steps, releaseComponentJob, releaseComponentRefuseRerunStepName)
+
+	if step.If != releaseComponentFullPathCondition {
+		t.Errorf("步驟 %q 的 if 必須是 %q，實際是 %q", step.Name, releaseComponentFullPathCondition, step.If)
+	}
+	wantEnv := map[string]string{
+		contentRunAttemptEnvName:       backendRunAttemptExpression,
+		contentDeployRunAttemptEnvName: releaseComponentDeployRunAttemptExpression,
+		"HEAD_SHA":                     headSHAExpression,
+		"TAG":                          releaseComponentTagExpression,
+	}
+	if !maps.Equal(step.Env, wantEnv) {
+		t.Errorf("步驟 %q 的 env 必須剛好是 %v，實際是 %v", step.Name, wantEnv, step.Env)
+	}
+	if calls := findCommands(step.Run, "gh"); len(calls) != 0 {
+		t.Errorf("步驟 %q 不能呼叫 gh，實際呼叫了 %q", step.Name, calls)
+	}
+	requireBash32RunStep(t, step, true)
 }
 
 // TestReleaseComponentWorkflowVerifiesCommitOnMain 確認 Validate release inputs 之後的兩個步驟是「checkout 已部署的 commit」與「確認它位於 origin/main」，
@@ -471,6 +632,19 @@ func TestReleaseComponentWorkflowStepsReadInputs(t *testing.T) {
 		t.Errorf("步驟 %q 的 env 必須剛好是 %v，實際是 %v", verify.Name, wantEnv, verify.Env)
 	}
 
+	existing := mustStepByName(t, steps, releaseComponentJob, releaseComponentCheckExistingTagStepName)
+	if existing.ID != releaseComponentExistingStepID {
+		t.Errorf("步驟 %q 的 id 必須是 %q，實際是 %q", existing.Name, releaseComponentExistingStepID, existing.ID)
+	}
+	wantExistingEnv := map[string]string{
+		"TAG":      releaseComponentTagExpression,
+		"HEAD_SHA": headSHAExpression,
+		"GH_TOKEN": releaseComponentGitHubTokenExpression,
+	}
+	if !maps.Equal(existing.Env, wantExistingEnv) {
+		t.Errorf("步驟 %q 的 env 必須剛好是 %v，實際是 %v", existing.Name, wantExistingEnv, existing.Env)
+	}
+
 	commits := mustStepByName(t, steps, releaseComponentJob, releaseComponentCommitsStepName)
 	wantCommitsEnv := map[string]string{
 		"TAG":                 releaseComponentTagExpression,
@@ -496,6 +670,17 @@ func TestReleaseComponentWorkflowStepsReadInputs(t *testing.T) {
 	}
 	if !maps.Equal(notes.With, wantNotes) {
 		t.Errorf("步驟 %q 的 with 必須剛好是 %v，實際是 %v", notes.Name, wantNotes, notes.With)
+	}
+
+	backfill := mustStepByName(t, steps, releaseComponentJob, releaseComponentCreateExistingReleaseStepName)
+	wantBackfillEnv := map[string]string{
+		"TAG":            releaseComponentTagExpression,
+		"COMPONENT_NAME": releaseComponentNameExpression,
+		"VERSION":        releaseComponentVersionExpression,
+		"GH_TOKEN":       releaseComponentGitHubTokenExpression,
+	}
+	if !maps.Equal(backfill.Env, wantBackfillEnv) {
+		t.Errorf("步驟 %q 的 env 必須剛好是 %v，實際是 %v", backfill.Name, wantBackfillEnv, backfill.Env)
 	}
 
 	create := mustStepByName(t, steps, releaseComponentJob, backendCreateReleaseStepName)
@@ -1027,11 +1212,10 @@ func TestBackendCDReleaseNotesCoverDeployedPaths(t *testing.T) {
 // TestDeployComponentWorkflowReleaseContentCheckPlacement 確認 release 的比對步驟 Verify deployed content still matches main before release 的位置、環境變數與資料來源：
 //   - 在 release-component.yml 裡緊接在 Generate release notes 之後、Create release 之前 (產生 Release Notes 可能要數分鐘，放在它之後才能把建立 tag 前的時間窗縮到最短；
 //     Create release 仍是 release job 的最後一個步驟，由 TestBackendCDReleasesOnlyAfterDeploy 檢查)；
-//   - 是 run 步驟，沒有 if (deploy 略過時整個 release job 就不執行)，沒有 continue-on-error，env 剛好六個：
+//   - 是 run 步驟，if 是 releaseComponentFullPathCondition，沒有 continue-on-error，env 剛好四個：
 //     DEPLOY_CONTENT_PATHS 取自輸入 deploy_content_paths (呼叫端把 deploy job 的輸出轉交過來)，
-//     VERSION 是輸入 version (這次部署的版號)，VERSION_FILE 與 VERSION_FORMAT 取自輸入 version_file 與 version_format (版號檔的路徑與讀取方式)，
-//     RUN_ATTEMPT 是 release job 這次的執行次數 (github.run_attempt)，DEPLOY_RUN_ATTEMPT 是輸入 deploy_run_attempt (deploy job 部署時的執行次數)，
-//     兩個不同代表只重跑了 release，main 的版號不同時不能直接放行 (見 TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice 與行為測試)；
+//     VERSION 是輸入 version (這次部署的版號)，VERSION_FILE 與 VERSION_FORMAT 取自輸入 version_file 與 version_format (版號檔的路徑與讀取方式)；
+//     只重跑 release 的判斷已移至前面的 Refuse a re-run of only the release 步驟，這個步驟不再需要執行次數；
 //   - deploy-component.yml 的 deploy job 的輸出 deploy_content_paths 是 needs.build.outputs.deploy_content_paths (轉交 build job 的輸出)，輸出 run_attempt 是 github.run_attempt，
 //     release job 的 needs 仍只有 deploy，with 把這些輸出對應到 release-component.yml 的輸入 (見 TestDeployComponentWorkflowReleaseJobCallsReleaseComponent)。
 //
@@ -1041,21 +1225,20 @@ func TestDeployComponentWorkflowReleaseContentCheckPlacement(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendDeployWorkflowFile)
 
 	notes := mustStepByName(t, release, releaseComponentJob, backendGenerateNotesStepName)
+	backfill := mustStepByName(t, release, releaseComponentJob, releaseComponentCreateExistingReleaseStepName)
 	check := mustStepByName(t, release, releaseComponentJob, backendVerifyContentBeforeReleaseStepName)
 	create := mustStepByName(t, release, releaseComponentJob, backendCreateReleaseStepName)
-	if check.Index != notes.Index+1 {
-		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後", backendVerifyContentBeforeReleaseStepName, check.Index+1, backendGenerateNotesStepName, notes.Index+1)
+	if backfill.Index != notes.Index+1 || check.Index != backfill.Index+1 {
+		t.Errorf("%s (第 %d 個步驟) 前面只能隔著 %s (第 %d 個步驟) 緊接在 %s (第 %d 個步驟) 之後", backendVerifyContentBeforeReleaseStepName, check.Index+1, releaseComponentCreateExistingReleaseStepName, backfill.Index+1, backendGenerateNotesStepName, notes.Index+1)
 	}
 	if create.Index != check.Index+1 {
 		t.Errorf("%s (第 %d 個步驟) 必須緊接在 %s (第 %d 個步驟) 之後：比對之後不能再有別的步驟拉長時間窗", backendCreateReleaseStepName, create.Index+1, backendVerifyContentBeforeReleaseStepName, check.Index+1)
 	}
-	requireContentCheckStep(t, releaseComponentJob, check, "", map[string]string{
-		contentPathsEnvName:            releaseComponentContentPathsExpression,
-		contentVersionEnvName:          releaseComponentVersionExpression,
-		contentVersionFileEnvName:      backendVersionFileExpression,
-		contentVersionFormatEnvName:    backendVersionFormatExpression,
-		contentRunAttemptEnvName:       backendRunAttemptExpression,
-		contentDeployRunAttemptEnvName: releaseComponentDeployRunAttemptExpression,
+	requireContentCheckStep(t, releaseComponentJob, check, releaseComponentFullPathCondition, map[string]string{
+		contentPathsEnvName:         releaseComponentContentPathsExpression,
+		contentVersionEnvName:       releaseComponentVersionExpression,
+		contentVersionFileEnvName:   backendVersionFileExpression,
+		contentVersionFormatEnvName: backendVersionFormatExpression,
 	})
 
 	if got, _ := textAt(mustJob(t, workflow, "deploy"), "outputs", backendContentPathsOutput); got != backendDeployContentPathsExpression {
@@ -1096,19 +1279,19 @@ func TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax(t *testing.T
 }
 
 // spectra-scenario: delivery-pipelines / Release the deployed version when main moved to a newer version
-// spectra-scenario: delivery-pipelines / Do not release a superseded commit when only the release is re-run
-// TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice 確認 release job 的比對步驟 Verify deployed content still matches main before release 以 read_version 讀版號，而且剛好呼叫兩次，兩處的用途不同：
-//   - 第一處讀 origin/main 宣告的版號 (和 deploy job 的比對步驟相同)，拿它和這次部署的版號比對；
-//   - 第二處在只重跑 release 而且 main 的版號不同時，逐一讀 HEAD 之後每個 commit 宣告的版號，找出仍宣告這次版號的最後一個 commit (在迴圈裡，原始碼只有一處)。
-//
-// 這次部署的版號直接取自 env 的 VERSION (輸入 version)，不需要再讀自己的版號檔，所以和 build job 的版號步驟 (讀這次 commit 與 main，也是兩次，用途不同) 不是同一回事；
-// 呼叫的 read_version 是步驟自己定義的那一份，四份定義逐字相同 (build、deploy 兩個 job 在 deploy-component.yml，release 在 release-component.yml) 由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，
+// TestDeployComponentWorkflowReleaseContentCheckReadsMainVersion 確認 release job 的比對步驟 Verify deployed content still matches main before release 只以 read_version 讀一次 origin/main 宣告的版號，
+// 不再以 git rev-list 掃描 HEAD..origin/main 歷史 (只重跑 release 已由前面的 Refuse a re-run of only the release 步驟擋下)。
+// 這次部署的版號直接取自 env 的 VERSION (輸入 version)，不需要再讀自己的版號檔；
+// 呼叫的 read_version 是步驟自己定義的那一份，四份定義逐字相同由 TestDeployComponentWorkflowReadVersionIsIdentical 檢查，
 // sed 的樣式讀不讀得到實際的版號由 TestBackendCDDeploySedReadsPyprojectVersion 檢查。
-func TestDeployComponentWorkflowReleaseContentCheckReadsVersionTwice(t *testing.T) {
+func TestDeployComponentWorkflowReleaseContentCheckReadsMainVersion(t *testing.T) {
 	_, steps := loadReleaseComponent(t)
 	check := mustStepByName(t, steps, releaseComponentJob, backendVerifyContentBeforeReleaseStepName)
 
-	if reads := findCommands(check.Run, "read_version"); len(reads) != 2 {
-		t.Errorf("%s 必須剛好呼叫兩次 read_version (讀 main 的版號一次，只重跑 release 時逐一讀之後的 commit 的版號一次)，實際有 %d 次", backendVerifyContentBeforeReleaseStepName, len(reads))
+	if reads := findCommands(check.Run, "read_version"); len(reads) != 1 {
+		t.Errorf("%s 必須剛好呼叫一次 read_version (讀 origin/main 的版號)，實際有 %d 次", backendVerifyContentBeforeReleaseStepName, len(reads))
+	}
+	if revLists := findCommands(check.Run, "git", "rev-list"); len(revLists) != 0 {
+		t.Errorf("%s 不能再以 git rev-list 掃描歷史，實際有 %q", backendVerifyContentBeforeReleaseStepName, revLists)
 	}
 }

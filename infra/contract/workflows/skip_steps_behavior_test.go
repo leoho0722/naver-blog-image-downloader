@@ -79,6 +79,14 @@ const (
 	// unbornBranch 是臨時 repo 的 clone 在 git init 時的預設分支名稱：刻意不叫 main，而且它是未出生的分支 (沒有 commit)，
 	// 之後 checkout --detach 不會讓它變成實際存在的本機分支，clone 裡因此沒有任何本機分支。
 	unbornBranch = "unborn-checkout"
+	// testGitHubRepository 是模擬 GitHub runner 提供的 GITHUB_REPOSITORY，供 release 步驟組成 API 路徑與 run 網址。
+	testGitHubRepository = "owner/repo"
+	// testGitHubServerURL 是模擬 GitHub runner 提供的 GITHUB_SERVER_URL，供 release 步驟組成 run 網址。
+	testGitHubServerURL = "https://github.com"
+	// testGitHubRunID 是模擬 GitHub runner 提供的 GITHUB_RUN_ID，供 release 步驟組成 run 網址。
+	testGitHubRunID = "987654321"
+	// testGitHubRunURL 是由上面三個模擬 runner 環境變數組出的 run 網址，供行為測試斷言。
+	testGitHubRunURL = testGitHubServerURL + "/" + testGitHubRepository + "/actions/runs/" + testGitHubRunID
 )
 
 // 以下是 Backend 的 Report skipped release 步驟的測試 repo 用到的固定內容 (組成 backendReportLine，見 reportLine；Platform 的另外寫在 platformReportLine)。
@@ -429,8 +437,10 @@ type repoFixture struct {
 	t *testing.T
 	// tools 是 bash 與 git 的路徑。
 	tools scriptTools
-	// root 是這組 repo 的根目錄 (t.TempDir())，origin、clone、home 與腳本檔都放在它底下。
+	// root 是這組 repo 的根目錄 (t.TempDir())，origin、clone、home、runnerTemp 與腳本檔都放在它底下。
 	root string
+	// runnerTemp 是模擬 GitHub runner 提供的 RUNNER_TEMP 目錄，供步驟寫出與讀取暫存檔 (例如 commits.txt 與 release_notes.md)。
+	runnerTemp string
 	// env 是執行 git 與步驟腳本的基本環境變數 (見 isolatedEnv)，步驟自己的 env 另外加上去。
 	env []string
 	// origin 是「遠端」repo 的目錄，commit 與 tag 都建立在這裡。
@@ -447,11 +457,21 @@ func newRepoFixture(t *testing.T, tools scriptTools) *repoFixture {
 	if err := os.Mkdir(home, 0o755); err != nil {
 		t.Fatalf("建立 HOME 目錄失敗：%v", err)
 	}
+	runnerTemp := filepath.Join(root, "runner-temp")
+	if err := os.Mkdir(runnerTemp, 0o755); err != nil {
+		t.Fatalf("建立 RUNNER_TEMP 目錄失敗：%v", err)
+	}
 	f := &repoFixture{
-		t:      t,
-		tools:  tools,
-		root:   root,
-		env:    isolatedEnv(root, home),
+		t:          t,
+		tools:      tools,
+		root:       root,
+		runnerTemp: runnerTemp,
+		env: append(isolatedEnv(root, home),
+			"RUNNER_TEMP="+runnerTemp,
+			"GITHUB_REPOSITORY="+testGitHubRepository,
+			"GITHUB_SERVER_URL="+testGitHubServerURL,
+			"GITHUB_RUN_ID="+testGitHubRunID,
+		),
 		origin: filepath.Join(root, "origin"),
 		clone:  filepath.Join(root, "clone"),
 	}
@@ -512,6 +532,13 @@ func (f *repoFixture) tag(name, revision string) {
 	f.git(f.origin, "tag", name, revision)
 }
 
+// annotatedTag 在「遠端」repo 的 revision 打上一個 annotated tag (帶訊息、不簽章)，
+// 用來模擬人工建立的 tag，確認 git ls-remote 取 ^{} 解開後的 commit SHA。
+func (f *repoFixture) annotatedTag(name, revision, message string) {
+	f.t.Helper()
+	f.git(f.origin, "tag", "-a", name, "-m", message, revision)
+}
+
 // cloneAt 比照 actions/checkout 以 SHA 加 fetch-depth: 0 取出 revision 的做法，在 f.clone 建立工作目錄 (只用本機路徑，不連網)：
 // git init 建立空 repo、加入 origin、把所有遠端分支抓成 refs/remotes/origin/* 並抓所有 tag，最後以 detached HEAD 切到 revision。
 // 結果只有 origin/* 遠端分支與 tag，沒有任何本機分支 (所以也沒有本機 main)，HEAD 停在 revision，而 revision 可以落後於 origin/main。
@@ -529,11 +556,25 @@ func (f *repoFixture) cloneAt(revision string) {
 	}
 }
 
-// run 在 clone 裡執行步驟的 run 腳本：env 是測試給定的步驟環境變數，鍵必須和 workflow 步驟宣告的 env 剛好相同；
-// 腳本寫成檔案 (放在 clone 之外，不會變成 repo 的內容)，以 bash --noprofile --norc -eo pipefail 執行，
-// 和 GitHub 對 shell: bash 的作法相同。回傳結束碼與輸出；步驟不是 run 步驟 (沒有腳本，空腳本會「成功」而且沒有輸出，讓測試空轉)、
-// bash 無法啟動、腳本逾時、腳本結束後留下的子行程一直佔住輸出管線，或輸出超過上限 (輸出被截斷，不能拿來斷言) (見 runCommand) 時，讓測試立刻失敗。
-func (f *repoFixture) run(step stepView, env map[string]string) scriptResult {
+// envWithPathPrefix 複製 env 並把 pathPrefix 放到 PATH 最前面 (pathPrefix 是空字串時原樣複製)，
+// 讓行為測試可以把替身執行檔 (例如 fake gh) 放進測試的暫存目錄而不影響其他測試。
+func envWithPathPrefix(env []string, pathPrefix string) []string {
+	cloned := slices.Clone(env)
+	if pathPrefix == "" {
+		return cloned
+	}
+	for i, entry := range cloned {
+		if value, found := strings.CutPrefix(entry, "PATH="); found {
+			cloned[i] = "PATH=" + pathPrefix + string(os.PathListSeparator) + value
+			return cloned
+		}
+	}
+	return append(cloned, "PATH="+pathPrefix)
+}
+
+// runStep 在 clone 裡執行步驟的 run 腳本：env 鍵必須和 workflow 步驟宣告的剛好相同；
+// pathPrefix 非空時會放到 PATH 最前面；captureOutput 為 true 時建立空的 GITHUB_OUTPUT 並解析步驟寫入的輸出。
+func (f *repoFixture) runStep(step stepView, env map[string]string, pathPrefix string, captureOutput bool) (scriptResult, map[string]string) {
 	f.t.Helper()
 	if step.Run == "" {
 		f.t.Fatalf("步驟 %q 必須是 run 步驟 (這個測試要執行它的腳本)，實際沒有 run 腳本", step.Name)
@@ -546,8 +587,17 @@ func (f *repoFixture) run(step stepView, env map[string]string) scriptResult {
 	if err := os.WriteFile(scriptPath, []byte(step.Run), 0o600); err != nil {
 		f.t.Fatalf("寫出步驟腳本失敗：%v", err)
 	}
-	// scriptEnv 是這次執行腳本的完整環境變數：基本環境加上步驟自己的 env
-	scriptEnv := slices.Clone(f.env)
+	// scriptEnv 是這次執行腳本的完整環境變數：基本環境 (可選 PATH 前綴與 GITHUB_OUTPUT)，加上步驟自己的 env
+	scriptEnv := envWithPathPrefix(f.env, pathPrefix)
+	var outputPath string
+	if captureOutput {
+		// outputPath 是 GITHUB_OUTPUT 指到的檔案：和 GitHub 的 runner 一樣，每次執行前先建立一個空檔案
+		outputPath = filepath.Join(f.root, "github_output")
+		if err := os.WriteFile(outputPath, nil, 0o600); err != nil {
+			f.t.Fatalf("建立 GITHUB_OUTPUT 的檔案失敗：%v", err)
+		}
+		scriptEnv = append(scriptEnv, githubOutputEnvName+"="+outputPath)
+	}
 	for _, name := range slices.Sorted(maps.Keys(env)) {
 		scriptEnv = append(scriptEnv, name+"="+env[name])
 	}
@@ -555,43 +605,42 @@ func (f *repoFixture) run(step stepView, env map[string]string) scriptResult {
 	if err != nil {
 		f.t.Fatalf("執行 %s 來跑步驟 %q 失敗：%v\n標準輸出：%s\n標準錯誤：%s", f.tools.bash, step.Name, err, output.Stdout, output.Stderr)
 	}
-	return scriptResult{ExitCode: output.ExitCode, Stdout: splitLines(output.Stdout), Stderr: output.Stderr}
+	result := scriptResult{ExitCode: output.ExitCode, Stdout: splitLines(output.Stdout), Stderr: output.Stderr}
+	if !captureOutput {
+		return result, nil
+	}
+	written, err := os.ReadFile(outputPath)
+	if err != nil {
+		f.t.Fatalf("讀取 GITHUB_OUTPUT 的檔案失敗：%v", err)
+	}
+	return result, parseGitHubOutput(f.t, string(written))
+}
+
+// run 在 clone 裡執行步驟的 run 腳本 (詳細說明見 runStep)。
+func (f *repoFixture) run(step stepView, env map[string]string) scriptResult {
+	f.t.Helper()
+	result, _ := f.runStep(step, env, "", false)
+	return result
+}
+
+// runWithPath 和 run 一樣在 clone 裡執行步驟的 run 腳本，另外把 pathPrefix 放到 PATH 最前面 (供測試放入替身執行檔)。
+func (f *repoFixture) runWithPath(step stepView, env map[string]string, pathPrefix string) scriptResult {
+	f.t.Helper()
+	result, _ := f.runStep(step, env, pathPrefix, false)
+	return result
 }
 
 // runWithOutput 和 run 一樣在 clone 裡執行步驟的 run 腳本，另外在步驟開始前建立空的 GITHUB_OUTPUT 檔案並加進基本環境
 // (不放進步驟 env，所以「env 鍵和步驟宣告的剛好相同」的檢查不變)，執行後以 parseGitHubOutput 回傳步驟寫進 GITHUB_OUTPUT 的輸出。
 func (f *repoFixture) runWithOutput(step stepView, env map[string]string) (scriptResult, map[string]string) {
 	f.t.Helper()
-	if step.Run == "" {
-		f.t.Fatalf("步驟 %q 必須是 run 步驟 (這個測試要執行它的腳本)，實際沒有 run 腳本", step.Name)
-	}
-	if given, declared := slices.Sorted(maps.Keys(env)), slices.Sorted(maps.Keys(step.Env)); !slices.Equal(given, declared) {
-		f.t.Fatalf("步驟 %q 在 workflow 宣告的 env 是 %q，測試給定的是 %q：兩邊必須剛好相同，否則測試會拿缺值的環境變數執行腳本 (或漏給新增的變數)", step.Name, declared, given)
-	}
+	return f.runStep(step, env, "", true)
+}
 
-	scriptPath := filepath.Join(f.root, "step.sh")
-	if err := os.WriteFile(scriptPath, []byte(step.Run), 0o600); err != nil {
-		f.t.Fatalf("寫出步驟腳本失敗：%v", err)
-	}
-	// outputPath 是 GITHUB_OUTPUT 指到的檔案：和 GitHub 的 runner 一樣，每次執行前先建立一個空檔案
-	outputPath := filepath.Join(f.root, "github_output")
-	if err := os.WriteFile(outputPath, nil, 0o600); err != nil {
-		f.t.Fatalf("建立 GITHUB_OUTPUT 的檔案失敗：%v", err)
-	}
-	// scriptEnv 是這次執行腳本的完整環境變數：基本環境、GITHUB_OUTPUT，加上步驟自己的 env
-	scriptEnv := append(slices.Clone(f.env), githubOutputEnvName+"="+outputPath)
-	for _, name := range slices.Sorted(maps.Keys(env)) {
-		scriptEnv = append(scriptEnv, name+"="+env[name])
-	}
-	output, err := runCommand(f.t.Context(), defaultCommandLimits, f.clone, scriptEnv, f.tools.bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
-	if err != nil {
-		f.t.Fatalf("執行 %s 來跑步驟 %q 失敗：%v\n標準輸出：%s\n標準錯誤：%s", f.tools.bash, step.Name, err, output.Stdout, output.Stderr)
-	}
-	written, err := os.ReadFile(outputPath)
-	if err != nil {
-		f.t.Fatalf("讀取 GITHUB_OUTPUT 的檔案失敗：%v", err)
-	}
-	return scriptResult{ExitCode: output.ExitCode, Stdout: splitLines(output.Stdout), Stderr: output.Stderr}, parseGitHubOutput(f.t, string(written))
+// runWithOutputAndPath 和 runWithOutput 一樣建立空的 GITHUB_OUTPUT 並解析輸出，另外把 pathPrefix 放到 PATH 最前面 (供測試放入替身執行檔)。
+func (f *repoFixture) runWithOutputAndPath(step stepView, env map[string]string, pathPrefix string) (scriptResult, map[string]string) {
+	f.t.Helper()
+	return f.runStep(step, env, pathPrefix, true)
 }
 
 // loadSkipStep 從 Backend CD 的 reusable workflow 的 build job，依名稱取出一個略過步驟，找不到時讓測試立刻失敗；

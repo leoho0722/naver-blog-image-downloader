@@ -15,10 +15,9 @@ import (
 //   - build job 的 Warn if deployed content changed since the release tag：版號已發布而略過時，tag 建在比這次 commit 舊的 commit 上而且部署內容不同，才輸出 warning；
 //     tag 已經建在比這次 commit 新的 commit 上時只輸出一般文字，兩個 commit 分岔或比對指令本身失敗時輸出「無法比對」的 warning (比對失敗不能被當成「已包含」)，一律以 0 結束；
 //   - release-component.yml (共用的發版流程，由 deploy-component.yml 的 release job 呼叫) 的 Verify deployed content still matches main before release：stack 更新之後、建立 tag 之前，重新取得 origin/main 再判斷：
-//     沒有部署內容的路徑、取不到 origin/main 或讀不到它宣告的版號就失敗 (可重跑)；main 宣告的版號和這次部署的版號不同時，看 release 和 deploy 是不是同一次執行：
-//     同一次執行 (RUN_ATTEMPT 等於 DEPLOY_RUN_ATTEMPT)，代表 main 已改用新的版號，照常放行 (一行一般文字，以 0 結束，不比對內容)；
-//     只重跑了 release (兩個次數不同)，上一次部署之後同一個版號可能已由較新的 commit 部署過，改比對「main 上仍宣告這個版號的最後一個 commit」和這次 commit 的部署內容，不同就失敗；
-//     版號相同才比對部署內容，不同就失敗 (不建立 tag 與 Release，不要重跑)，比對指令失敗也失敗；
+//     這個步驟只在通過 Refuse a re-run of only the release 之後執行，所以一定是和部署同一次執行；
+//     沒有部署內容的路徑、取不到 origin/main 或讀不到它宣告的版號就失敗 (排除原因後選 Re-run all jobs)；main 宣告的版號和這次部署的版號不同時，代表 main 已改用新的版號，照常放行 (一行一般文字，以 0 結束，不比對內容)；
+//     版號相同才比對部署內容，不同就失敗 (不建立 tag 與 Release，不要重跑)，比對指令失敗也失敗 (排除原因後選 Re-run all jobs)；
 //     這份腳本的錯誤訊息和上面兩個比對步驟不同 (stack 已經更新)，所以不要求逐字相同。
 //
 // 為什麼要執行：同資料夾的看守測試讀的是腳本的「文字」，看不出比對的結果實際怎麼走。
@@ -28,7 +27,7 @@ import (
 // 做法 (沿用 skip_steps_behavior_test.go 的工具：newRepoFixture、commit、tag、cloneAt、run、requireOutputLines，不重複造輪子)：
 //   - 依步驟名稱從 reusable workflow (build 與 deploy 的步驟在 deploy-component.yml，release 的步驟在 release-component.yml) 取出三個步驟，在臨時 repo 的 clone (只有 origin/* 遠端分支與 tag，沒有本機分支，HEAD 是 detached) 裡執行；
 //   - 步驟 env 的鍵必須和 workflow 步驟宣告的剛好相同 (見 repoFixture.run)：build 與 deploy 的比對步驟只有 DEPLOY_CONTENT_PATHS (部署內容，多行，每行一個 git pathspec)，
-//     略過時的提醒步驟多一個 TAG (已經發布的 tag)，release 的比對步驟多五個：VERSION (這次部署的版號)、VERSION_FILE 與 VERSION_FORMAT (版號檔的路徑與讀取方式)、RUN_ATTEMPT 與 DEPLOY_RUN_ATTEMPT (release 與 deploy 各自的執行次數)；
+//     略過時的提醒步驟多一個 TAG (已經發布的 tag)，release 的比對步驟多三個：VERSION (這次部署的版號)、VERSION_FILE 與 VERSION_FORMAT (版號檔的路徑與讀取方式)；
 //   - 部署內容取自 design 的表格 (三條線各自的 *DeployContentPaths)，臨時 repo 的檔案也依各條發版線真實的路徑建立，
 //     所以 :(exclude) 排除、* 萬用字元與資料夾的 pathspec 都是照真實設定比對。
 //
@@ -51,14 +50,10 @@ const (
 	contentVersionFileEnvName = "VERSION_FILE"
 	// contentVersionFormatEnvName 是 release 比對步驟的環境變數：版號檔的讀取方式 (呼叫端傳入的輸入 version_format)。
 	contentVersionFormatEnvName = "VERSION_FORMAT"
-	// contentRunAttemptEnvName 是 release 比對步驟的環境變數：release job 這次是第幾次執行 (github.run_attempt)。
+	// contentRunAttemptEnvName 是 Refuse a re-run of only the release 步驟的環境變數：release job 這次是第幾次執行 (github.run_attempt)。
 	contentRunAttemptEnvName = "RUN_ATTEMPT"
-	// contentDeployRunAttemptEnvName 是 release 比對步驟的環境變數：deploy job 部署時是第幾次執行 (deploy job 的輸出 run_attempt)。
+	// contentDeployRunAttemptEnvName 是 Refuse a re-run of only the release 步驟的環境變數：部署那次的執行次數 (輸入 deploy_run_attempt)。
 	contentDeployRunAttemptEnvName = "DEPLOY_RUN_ATTEMPT"
-	// contentFirstAttempt 是「第一次執行」的次數：release 與 deploy 在同一次執行時，兩個次數都是它；只重跑 release 時，deploy 的次數仍是它。
-	contentFirstAttempt = "1"
-	// contentRerunAttempt 是「重跑」的次數：只重跑 release 時，release 的次數是它，和 deploy 的次數 (contentFirstAttempt) 不同。
-	contentRerunAttempt = "2"
 	// contentErrorCommand 是 error 命令的名稱：內容不同時比對步驟輸出的 ::error::，GitHub 會顯示成錯誤。
 	contentErrorCommand = "error"
 	// contentChangedContent 是「改過」的檔案內容：臨時 repo 的檔案原本都是 version 1，這個內容和它不同。
@@ -204,22 +199,12 @@ func contentWarnEnv(tag string, paths []string) map[string]string {
 }
 
 // contentReleaseEnv 回傳 release 比對步驟的 env：DEPLOY_CONTENT_PATHS，加上這次部署的版號 (VERSION，也就是被檢查的 commit 宣告的版號)，
-// 這條發版線的版號檔路徑 (VERSION_FILE) 和讀取方式 (VERSION_FORMAT)，以及 release 與 deploy 的執行次數 (RUN_ATTEMPT 與 DEPLOY_RUN_ATTEMPT)，鍵和 workflow 步驟宣告的剛好相同。
-// 兩個執行次數都是第一次：release 和 deploy 在同一次執行，不是只重跑 release。
+// 這條發版線的版號檔路徑 (VERSION_FILE) 和讀取方式 (VERSION_FORMAT)，鍵和 workflow 步驟宣告的剛好相同。
 func contentReleaseEnv(line contentLine, version string, paths []string) map[string]string {
 	env := contentPathsEnv(paths)
 	env[contentVersionEnvName] = version
 	env[contentVersionFileEnvName] = line.versionFile
 	env[contentVersionFormatEnvName] = line.versionFormat
-	env[contentRunAttemptEnvName] = contentFirstAttempt
-	env[contentDeployRunAttemptEnvName] = contentFirstAttempt
-	return env
-}
-
-// contentReleaseRerunEnv 回傳「只重跑 release」時 release 比對步驟的 env：和 contentReleaseEnv 相同，只有 release 的執行次數改成重跑的次數，deploy 仍是第一次部署的次數。
-func contentReleaseRerunEnv(line contentLine, version string, paths []string) map[string]string {
-	env := contentReleaseEnv(line, version, paths)
-	env[contentRunAttemptEnvName] = contentRerunAttempt
 	return env
 }
 
@@ -1198,89 +1183,20 @@ func TestContentReleaseVerifyPassesWhenMainMovedToNewerVersion(t *testing.T) {
 	}
 }
 
-// contentRerunHistory 建立 Go 發版線「A、B 宣告同一個版號、C 改用新版號」的歷史，回傳 repo，clone 的 HEAD 是 A 或 B：
-// 第一個 commit 宣告 1.0.6；A 把版號改成 1.0.7；B 維持 1.0.7，改了 apps/backend-go/article.go；C 把版號改成 1.0.8 (只改版號)。
-// clone 在 HEAD 要停的 commit 建好之後，後面的 commit 才合併進 main，所以步驟必須自己重新取得 origin/main 才看得到它們。
-// clonesAtB 是 true 時 HEAD 是 B，false 時 HEAD 是 A。
-func contentRerunHistory(t *testing.T, tools scriptTools, clonesAtB bool) *repoFixture {
-	t.Helper()
-	f, _ := contentBackendGo.newRepo(t, tools, "1.0.6")
-	a := contentBackendGo.bump(f, "1.0.7")
-	if !clonesAtB {
-		f.cloneAt(a)
-	}
-	b := f.commit("B: change the Go source under the same version", map[string]string{contentGoArticleFile: contentChangedContent})
-	if clonesAtB {
-		f.cloneAt(b)
-	}
-	contentBackendGo.bump(f, "1.0.8")
-	return f
-}
-
-// spectra-scenario: delivery-pipelines / Do not release a superseded commit when only the release is re-run
-// spectra-scenario: delivery-pipelines / Do not release a superseded commit when only the release is re-run / Re-run an older Go release after the version moved on
-// TestContentReleaseVerifyChecksLastSameVersionCommitWhenOnlyReleaseIsRerun 實際執行 release job 的 Verify deployed content still matches main before release 步驟，涵蓋 Example Re-run an older Go release after the version moved on：
-// A、B 都宣告 apps/backend-go/VERSION 1.0.7，B 改了 apps/backend-go/article.go，A 與 B 的部署都更新了 stack，兩個 release 都沒有建立 tag，C 之後把版號改成 1.0.8；
-// 這時只重跑 release (RUN_ATTEMPT 是 2，DEPLOY_RUN_ATTEMPT 是 1)：main 的版號 (1.0.8) 和這次部署的版號 (1.0.7) 不同，但不能直接放行，
-// 因為上一次部署之後，同一個版號可能已經由較新的 commit 部署過，這次的 commit 不一定是這個版號最後一次部署的。
-// 步驟改成比對「main 上仍宣告 1.0.7 的最後一個 commit (B)」和 HEAD 的部署內容：
-//   - HEAD 是 A：和 B 的部署內容不同，結束碼 1、剛好一行 ::error::，列出 apps/backend-go/article.go，不建立 tag；
-//   - HEAD 是 B：B 就是仍宣告 1.0.7 的最後一個 commit，部署內容相同，結束碼 0，沒有任何 workflow 命令，接著 release job 才在 B 上建立 tag。
-func TestContentReleaseVerifyChecksLastSameVersionCommitWhenOnlyReleaseIsRerun(t *testing.T) {
-	tools := requireScriptTools(t)
-	step := loadContentReleaseVerifyStep(t)
-	env := contentReleaseRerunEnv(contentBackendGo, "1.0.7", contentBackendGo.deployContent)
-
-	t.Run("head_is_a", func(t *testing.T) {
-		f := contentRerunHistory(t, tools, false)
-
-		requireContentMismatch(t, f.run(step, env), []string{contentGoArticleFile})
-		if tags := f.git(f.clone, "tag", "--list"); tags != "" {
-			t.Errorf("比對步驟不能建立任何 tag，實際有 %q", tags)
-		}
-	})
-	t.Run("head_is_b", func(t *testing.T) {
-		f := contentRerunHistory(t, tools, true)
-
-		result := f.run(step, env)
-		requireExitCode(t, result, 0)
-		requireNoWorkflowCommands(t, result)
-	})
-}
-
-// TestContentReleaseVerifyPassesWhenOnlyReleaseIsRerunWithoutLaterFix 確認只重跑 release 時，main 改用新版號之後沒有「同一個版號的內容修正」，照常放行：
-// A 宣告 1.0.7 並完成部署 (release 沒有建立 tag)，之後 main 上只有 C：把版號改成 1.0.8，同時改了 apps/backend-go/article.go (屬於 1.0.8 的內容，不是 1.0.7 的修正)；
-// 只重跑 release (RUN_ATTEMPT 是 2，DEPLOY_RUN_ATTEMPT 是 1)，HEAD 是 A：main 上沒有任何仍宣告 1.0.7 的 commit，比對的對象就是 HEAD 自己，部署內容相同，
-// 結束碼 0，沒有任何 workflow 命令，接著 release job 才在 A 上建立 tag；步驟必須自己重新取得 origin/main，C 是 clone 建好之後才合併的。
-// 這一項沒有對應的 spec 情境，是 design 的 Behavior (只重跑 release：沒有仍宣告這個版號的後續 commit 時，比對 HEAD 自己)。
-func TestContentReleaseVerifyPassesWhenOnlyReleaseIsRerunWithoutLaterFix(t *testing.T) {
+// spectra-scenario: delivery-pipelines / Release the deployed version when main moved to a newer version
+// TestContentReleaseVerifyPassesWhenMainMovedPastSameVersionFix 確認比對步驟不再分辨執行次數也不掃描歷史：
+// 就算 A 之後有同版號的內容修正 (B)，接著 C 把版號改成 1.0.8，比對步驟看到 main 已改用新版號 (1.0.8) 就照常放行
+// (只重跑 release 已由前面的 Refuse a re-run of only the release 步驟擋下，走到這裡的都是和部署同一次執行)：
+// 結束碼 0、沒有 ::error::、標準輸出剛好一行一般文字，寫出 main 宣告的版號 1.0.8，不比對內容；接著 release job 才在 A 上建立 tag。
+func TestContentReleaseVerifyPassesWhenMainMovedPastSameVersionFix(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentReleaseVerifyStep(t)
 
 	f, _ := contentBackendGo.newRepo(t, tools, "1.0.6")
 	a := contentBackendGo.bump(f, "1.0.7")
 	f.cloneAt(a)
-	f.commit("C: bump the version and change the Go source", map[string]string{
-		contentBackendGo.versionFile: contentBackendGo.renderVersion("1.0.8"),
-		contentGoArticleFile:         contentChangedContent,
-	})
-
-	result := f.run(step, contentReleaseRerunEnv(contentBackendGo, "1.0.7", contentBackendGo.deployContent))
-	requireExitCode(t, result, 0)
-	requireNoWorkflowCommands(t, result)
-}
-
-// spectra-scenario: delivery-pipelines / Release the deployed version when main moved to a newer version
-// TestContentReleaseVerifyPassesInSameAttemptWhenMainMovedPastSameVersionFix 確認 release 和 deploy 在同一次執行 (RUN_ATTEMPT 與 DEPLOY_RUN_ATTEMPT 都是 1) 時，
-// 就算 main 上有同一個版號的內容修正 (B)，之後版號又改成 1.0.8 (C)，仍然照常放行：
-// 歷史和 TestContentReleaseVerifyChecksLastSameVersionCommitWhenOnlyReleaseIsRerun 相同，HEAD 是 A，環境變數只有執行次數不同。
-// 同一條發版線的 run 在 concurrency group 裡依序執行，這次的部署到 release 之間不會有別的 run 更新 stack，這次就是 1.0.7 最後一次部署，
-// 所以結束碼 0、沒有 ::error::、標準輸出剛好一行一般文字，寫出 main 宣告的版號 1.0.8，不比對內容；接著 release job 才在 A 上建立 tag。
-func TestContentReleaseVerifyPassesInSameAttemptWhenMainMovedPastSameVersionFix(t *testing.T) {
-	tools := requireScriptTools(t)
-	step := loadContentReleaseVerifyStep(t)
-
-	f := contentRerunHistory(t, tools, false)
+	f.commit("B: change the Go source under the same version", map[string]string{contentGoArticleFile: contentChangedContent})
+	contentBackendGo.bump(f, "1.0.8")
 
 	result := f.run(step, contentReleaseEnv(contentBackendGo, "1.0.7", contentBackendGo.deployContent))
 	requireExitCode(t, result, 0)
@@ -1411,13 +1327,14 @@ func TestContentReleaseVerifyFailsWhenMainVersionIsUnreadable(t *testing.T) {
 			result := f.run(step, contentReleaseEnv(line, c.release.bumped, line.deployContent))
 			requireExitCode(t, result, 1)
 			requireOutputLines(t, result, contentErrorCommand)
+			requireContains(t, result.Stdout[0], "讀不到版號的可重跑錯誤訊息", "Re-run all jobs")
 		})
 	}
 }
 
 // TestContentReleaseVerifyFailsWhenComparisonFails 確認 release job 的比對步驟在無法比對時也失敗，不會放行去建立 tag (這一項沒有對應的 spec 情境，是 design 的 Behavior)：
-//   - 取得 origin/main 失敗：clone 的 origin 指向不存在的位置，步驟必須以結束碼 1 結束，標準輸出剛好一行 ::error::，不能拿 clone 裡舊的 origin/main 比對之後放行；
-//   - 比對指令失敗 (結束碼不是 0 或 1)：部署內容裡有 git 不認得的 pathspec 寫法 (:(bogus)…，git 結束碼 128)，步驟必須以結束碼 1 結束，標準輸出剛好一行 ::error::，不列檔案；
+//   - 取得 origin/main 失敗：clone 的 origin 指向不存在的位置，步驟必須以結束碼 1 結束，標準輸出剛好一行 ::error:: 並要求 Re-run all jobs，不能拿 clone 裡舊的 origin/main 比對之後放行；
+//   - 比對指令失敗 (結束碼不是 0 或 1)：部署內容裡有 git 不認得的 pathspec 寫法 (:(bogus)…，git 結束碼 128)，步驟必須以結束碼 1 結束，標準輸出剛好一行 ::error:: 並要求 Re-run all jobs，不列檔案；
 //   - 沒有部署內容的路徑 (DEPLOY_CONTENT_PATHS 是空字串)：不能拿「沒有路徑」去比對 (沒有 pathspec 的比對會變成整棵樹，結果沒有意義)，同樣以結束碼 1 結束，剛好一行 ::error::。
 //
 // 每一種情況都確認標準錯誤沒有任何以 :: 開頭的行 (GitHub 對標準錯誤的每一行也會解析 workflow 命令，例如 set -x 印出的指令)。
@@ -1433,6 +1350,7 @@ func TestContentReleaseVerifyFailsWhenComparisonFails(t *testing.T) {
 		result := f.run(step, contentReleaseEnv(contentBackendGo, "1.0.7", contentBackendGo.deployContent))
 		requireExitCode(t, result, 1)
 		requireOutputLines(t, result, contentErrorCommand)
+		requireContains(t, result.Stdout[0], "取不到 main 的可重跑錯誤訊息", "Re-run all jobs")
 	})
 	t.Run("invalid_pathspec", func(t *testing.T) {
 		f, a := contentBackendGo.newRepo(t, tools, "1.0.7")
@@ -1441,6 +1359,7 @@ func TestContentReleaseVerifyFailsWhenComparisonFails(t *testing.T) {
 		result := f.run(step, contentReleaseEnv(contentBackendGo, "1.0.7", []string{":(bogus)apps/backend-go"}))
 		requireExitCode(t, result, 1)
 		requireOutputLines(t, result, contentErrorCommand)
+		requireContains(t, result.Stdout[0], "比對失敗的可重跑錯誤訊息", "Re-run all jobs")
 	})
 	t.Run("no_content_paths", func(t *testing.T) {
 		f, a := contentBackendGo.newRepo(t, tools, "1.0.7")
