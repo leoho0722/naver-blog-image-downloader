@@ -12,6 +12,10 @@
 // 放進函式的環境變數 JOB_SERVICE_FUNCTION_NAME 與角色的呼叫權限 (Sid InvokeJobService)。
 // 這個套件確認這個匯入有提供方 (為此只讀照片服務資源模板的輸出，不檢查它的其他內容)，並確認呼叫權限只涵蓋這一個函式。
 //
+// Go 函式的非同步呼叫設定 (GoEventInvokeConfig) 的事件最長保留時間要等於任務期限：event_invoke_config_test.go 以根套件的
+// contract.ReadPythonIntegerConstant 用文字讀 apps/backend/src/jobs/service.py 的 SUBMISSION_LIFETIME_SECONDS (不執行 Python)，
+// 再以 contract.CheckEventAgeMatchesLifetime 比較；這是這個套件唯一讀 Python 原始碼的檢查。
+//
 // 刪除政策分類表與檢查在根套件 infra/contract，和 infra/contract/shared、infra/contract/platform 共用同一份；
 // 這個套件的 helpers_test.go 其餘的輔助函式 (含多處理 Fn::ImportValue 的 Fn::Sub 化簡) 仍是自己的一份。
 package aiparser

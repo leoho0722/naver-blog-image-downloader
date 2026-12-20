@@ -30,6 +30,7 @@ type deletionRule struct {
 // (四份模板共用這一張表，只在這裡維護)。
 // 新增資源類型時要先決定它屬於哪一類，再把它加進來；沒有分類的資源類型會讓檢查失敗，避免漏掉防誤刪設定。
 // AWS::Lambda::Url 列為預設刪除行為：它只會出現在匯入用與匯入後的過渡版本 (之後會被移除)，最終的模板不含這個資源。
+// AWS::Lambda::EventInvokeConfig (函式的非同步呼叫設定) 不持有資料也沒有對外識別，列為預設刪除行為：從模板移除時就從函式上移除，回到 Lambda 的預設。
 var deletionClassification = []deletionRule{
 	{"AWS::S3::Bucket", deletionKeepData},
 	{"AWS::ApiGatewayV2::Api", deletionKeepData},
@@ -42,6 +43,7 @@ var deletionClassification = []deletionRule{
 	{"AWS::ApiGatewayV2::Route", deletionDefault},
 	{"AWS::ApiGatewayV2::Integration", deletionDefault},
 	{"AWS::Lambda::Permission", deletionDefault},
+	{"AWS::Lambda::EventInvokeConfig", deletionDefault},
 	{"AWS::Lambda::Url", deletionDefault},
 }
 

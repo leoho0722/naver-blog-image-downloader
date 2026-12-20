@@ -40,7 +40,8 @@ _DEFAULT_FAILED_MESSAGE = "打包失敗"
 
 # 打包從建立起算的期限（秒）：打包服務函式的執行時限 120 秒，再加 60 秒的餘裕（給非同步事件排隊與寫入的時間）；
 # 新建立的打包文件把 expires_at 設成 created_at 加上這個值。
-# 改這個值或打包服務函式的執行時限時，infra/contract/shared 的合約測試會檢查兩者的關係；
+# 打包服務函式的非同步事件也最多在佇列待這麼久（模板的 PackagerEventInvokeConfig），改這個值時要同步改 infra/photo-resources.yaml；
+# 改這個值或打包服務函式的執行時限時，infra/contract/shared 的合約測試會檢查它們的關係；
 # 合約測試以文字讀取下面這一行，所以它必須單獨一行、寫成整數字面值，不加型別註記與行尾註解
 PACKAGE_LIFETIME_SECONDS = 180
 

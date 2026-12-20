@@ -13,10 +13,14 @@
 // 這個套件的 helpers_test.go 只留接 testing.T 的薄包裝與這份模板專用的輔助函式 (例如 IAM 政策 statement 的整理，
 // 以及先把 Fn::Sub 變數裡的 Fn::ImportValue 換成純文字再化簡，因為根套件的化簡只接受化簡成字串的 Fn::Sub 變數)。
 //
-// 唯一不是只看模板的檢查是 package_lifetime_test.go：它會讀 Python 打包規則的原始碼 (apps/backend/src/packager/service.py)，
-// 以文字取出裡面的常數 PACKAGE_LIFETIME_SECONDS (打包從建立起算的期限，單位是秒)，不執行 Python，
-// 再對照兩個環境的打包服務函式 (PackagerFunction) 的 Timeout，要求期限至少比 Timeout 長 60 秒，
-// 避免有人調高 Timeout 卻忘了調高期限，讓正常完成的打包被狀態查詢誤判成逾期。
-// 因為只以文字讀取，那個常數必須獨立一行，寫成 PACKAGE_LIFETIME_SECONDS = <整數> (行首不縮排，不加型別註記與行尾註解)；
+// 不是只看模板的檢查有兩個，都會讀 Python 後端的原始碼，以根套件的 contract.ReadPythonIntegerConstant 用文字取出期限常數 (單位是秒)，不執行 Python：
+//   - package_lifetime_test.go：讀打包規則 (apps/backend/src/packager/service.py) 的 PACKAGE_LIFETIME_SECONDS (打包從建立起算的期限)，
+//     對照兩個環境的打包服務函式 (PackagerFunction) 的 Timeout，要求期限至少比 Timeout 長 60 秒，
+//     避免有人調高 Timeout 卻忘了調高期限，讓正常完成的打包被狀態查詢誤判成逾期。
+//   - event_invoke_config_test.go：另外讀任務規則 (apps/backend/src/jobs/service.py) 的 SUBMISSION_LIFETIME_SECONDS (任務從建立起算的期限)，
+//     要求三支函式的非同步呼叫設定 (AWS::Lambda::EventInvokeConfig) 的事件最長保留時間等於各自處理的工作的期限
+//     (照片函式與任務服務函式是任務期限，打包服務函式是打包期限)，避免有人改了期限卻忘了改模板。
+//
+// 因為只以文字讀取，這兩個常數都必須獨立一行，寫成 <常數名稱> = <整數> (行首不縮排，不加型別註記與行尾註解)；
 // 讀不到時測試會失敗，錯誤訊息會寫明檔案、常數與改法。
 package shared

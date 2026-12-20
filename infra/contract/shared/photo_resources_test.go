@@ -217,14 +217,20 @@ func requireLambdaTrustOnly(t *testing.T, what string, document any) {
 	requireString(t, what+" 的信任政策 Principal", mustDig(t, what, statement, "Principal", "Service"), "lambda.amazonaws.com")
 }
 
-// TestPhotoResourcesResourceSet 確認兩個環境都建立同一組資源：照片函式、打包服務與任務服務各一組函式、角色與日誌群組，加上兩個受管政策，不多也不少；
+// TestPhotoResourcesResourceSet 確認兩個環境都建立同一組資源：照片函式、打包服務與任務服務各一組函式、角色、日誌群組與非同步呼叫設定，加上兩個受管政策，不多也不少
+// (非同步呼叫設定的內容由 TestPhotoResourcesEventInvokeConfigSettings 檢查)；
 // 而且模板裡宣告的資源 (不論條件) 沒有任何 AWS::S3::Bucket：儲存桶已搬到 photo-storage 模板，由 infra/contract/platform 檢查。
 func TestPhotoResourcesResourceSet(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
 			view := loadPhotoResources(t, stack, nil)
-			wantIDs := make([]string, 0, len(photoResourceTypes))
-			for _, rule := range photoResourceTypes {
+			// 非同步呼叫設定是附屬資源，不在 photoResourceTypes 裡 (那份清單也被保留正式資料的檢查使用)，這裡另外加進預期的資源。
+			wantRules := slices.Clone(photoResourceTypes)
+			for _, config := range photoEventInvokeConfigs {
+				wantRules = append(wantRules, resourceTypeRule{config.Lifetime.ConfigID, eventInvokeConfigType})
+			}
+			wantIDs := make([]string, 0, len(wantRules))
+			for _, rule := range wantRules {
 				wantIDs = append(wantIDs, rule.LogicalID)
 				resource, found := view.Active[rule.LogicalID]
 				if !found {

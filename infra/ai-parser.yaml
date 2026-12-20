@@ -164,6 +164,21 @@ Resources:
       Role: !GetAtt GoRole.Arn
       Timeout: 360
 
+  # Go 函式的非同步呼叫設定：Go 函式受理 AI 任務後，以非同步方式 (Event 呼叫) 把解析工作派給自己 (背景的 AI 解析 worker)。
+  # 重試次數維持 Lambda 預設的 2 次，行為和沒有這個設定時相同。
+  # 事件最多在佇列待 480 秒，等於任務的期限 (apps/backend/src/jobs/service.py 的 SUBMISSION_LIFETIME_SECONDS，AI 任務與一般任務共用)：
+  # 事件在任務建立之後才排進佇列，所以事件待滿 480 秒時任務一定已經逾期，丟掉它不改變結果 (狀態查詢會把逾期的任務記為逾時失敗)。
+  # 被丟掉的事件算進這支函式的 AsyncEventsDropped 指標；不設定失敗時的轉送目的地 (DestinationConfig)。
+  # 480 與期限常數的關係由 infra/contract/aiparser/event_invoke_config_test.go 檢查，改了常數就要同步改這裡 (也要同步改 infra/photo-resources.yaml)。
+  # 這個設定不設刪除政策：從模板移除時也從函式上移除，回到 Lambda 的預設 (重試 2 次、事件最多保留 6 小時)。
+  GoEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref GoFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 480
+
 # 其他 stack 一律以 Fn::ImportValue 取得這個值，不自己重新推導。export 一旦被匯入就不能改名或移除，
 # 名稱由 infra/contract/aiparser 的一致性測試固定。
 Outputs:

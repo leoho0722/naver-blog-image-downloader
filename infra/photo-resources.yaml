@@ -271,6 +271,21 @@ Resources:
       Role: !GetAtt PythonRole.Arn
       Timeout: 120
 
+  # 照片函式 (擷取 worker) 的非同步呼叫設定：任務服務以非同步方式 (Event 呼叫) 把擷取工作派給它。
+  # 重試次數維持 Lambda 預設的 2 次，行為和沒有這個設定時相同。
+  # 事件最多在佇列待 480 秒，等於任務的期限 (apps/backend/src/jobs/service.py 的 SUBMISSION_LIFETIME_SECONDS)：
+  # 事件在任務建立之後才排進佇列，所以事件待滿 480 秒時任務一定已經逾期，丟掉它不改變結果 (狀態查詢會把逾期的任務記為逾時失敗)。
+  # 被丟掉的事件算進這支函式的 AsyncEventsDropped 指標；不設定失敗時的轉送目的地 (DestinationConfig)。
+  # 480 與期限常數的關係由 infra/contract/shared/event_invoke_config_test.go 檢查，改了常數就要同步改這裡。
+  # 這個設定不設刪除政策：從模板移除時也從函式上移除，回到 Lambda 的預設 (重試 2 次、事件最多保留 6 小時)。
+  PythonEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref PythonFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 480
+
   # 打包服務的日誌群組：由模板建立，讓保留天數受版控 (與照片函式相同，來自 Mappings)；
   # 打包服務函式的 LoggingConfig 明確指向它，確保它先於函式建立。
   # 打包服務的日誌與照片函式的日誌分開寫，所以查打包的紀錄要看這個日誌群組。
@@ -375,11 +390,9 @@ Resources:
   # 只以 ImageConfig.Command 換成打包服務自己的入口 packager_app.lambda_handler (這個入口不載入瀏覽器相關的程式)。
   # 名稱由 stack 名稱衍生 (兩個環境都一樣，不由參數檔給名稱)，以 ${AWS::StackName}- 開頭，正式執行角色才放行建立。
   # 記憶體與逾時與照片函式相同；/tmp 比照片函式大 (2048 MB，照片函式是 512 MB)，讓打包大型 ZIP 時有足夠的暫存空間。
-  # 這支函式沒有設定 EventInvokeConfig，所以非同步事件沿用 Lambda 的預設：執行失敗或被停掉 (例如撞到 120 秒的執行時限、記憶體用完) 時，最多再重試 2 次 (前一次以錯誤結束才會再試)。
+  # 非同步事件的重試次數與最長保留時間設定在下面的 PackagerEventInvokeConfig (重試 2 次、事件最多保留 180 秒)。
   # 重試不會重做打包：打包 worker 開始時先認領打包文件，重試或重複送達的事件若看到打包已被認領，就直接結束 (日誌紀錄 package_worker_skipped)，不下載、不寫 ZIP；這次重試正常結束，所以 Lambda 不會再重試第二次。
   # 被停掉的打包，由打包文件的期限 (建立後 180 秒) 在狀態查詢時改記為失敗。
-  # 這次不先設定，還有一個原因：兩個 CloudFormation 執行角色都沒有 lambda:PutFunctionEventInvokeConfig 權限，要先改帳戶基礎模板並部署。
-  # 之後由 #203 替所有會收到非同步事件的函式統一設定 EventInvokeConfig。
   PackagerFunction:
     Type: AWS::Lambda::Function
     DeletionPolicy: RetainExceptOnCreate
@@ -419,6 +432,22 @@ Resources:
       MemorySize: 2048
       Role: !GetAtt PackagerRole.Arn
       Timeout: 120
+
+  # 打包服務函式的非同步呼叫設定：打包服務以非同步方式 (Event 呼叫) 把打包工作派給自己。
+  # 重試次數維持 Lambda 預設的 2 次：執行失敗或被停掉 (例如撞到 120 秒的執行時限、記憶體用完) 時再試，前一次以錯誤結束才會再試；
+  # 重試不會重做打包，理由見 PackagerFunction 的註解。
+  # 事件最多在佇列待 180 秒，等於打包的期限 (apps/backend/src/packager/service.py 的 PACKAGE_LIFETIME_SECONDS)：
+  # 事件在打包文件建立之後才排進佇列，所以事件待滿 180 秒時打包一定已經逾期，丟掉它不改變結果 (狀態查詢會把逾期的打包記為失敗)。
+  # 被丟掉的事件算進這支函式的 AsyncEventsDropped 指標；不設定失敗時的轉送目的地 (DestinationConfig)。
+  # 180 與期限常數的關係由 infra/contract/shared/event_invoke_config_test.go 檢查，改了常數就要同步改這裡。
+  # 這個設定不設刪除政策：從模板移除時也從函式上移除，回到 Lambda 的預設 (重試 2 次、事件最多保留 6 小時)。
+  PackagerEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref PackagerFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 180
 
   # 任務服務的日誌群組：由模板建立，讓保留天數受版控 (與照片函式相同，來自 Mappings)；
   # 任務服務函式的 LoggingConfig 明確指向它，確保它先於函式建立。
@@ -551,6 +580,21 @@ Resources:
       MemorySize: 1024
       Role: !GetAtt JobServiceRole.Arn
       Timeout: 10
+
+  # 任務服務函式的非同步呼叫設定：照片函式的擷取 worker 與 Go 函式的 AI 解析 worker 以非同步方式 (Event 呼叫) 送來寫回結果 (complete) 與失敗 (fail)。
+  # 重試次數維持 Lambda 預設的 2 次，行為和沒有這個設定時相同。
+  # 事件最多在佇列待 480 秒，等於任務的期限 (apps/backend/src/jobs/service.py 的 SUBMISSION_LIFETIME_SECONDS)：
+  # 結果在任務建立之後才送出，所以事件待滿 480 秒時任務一定已經逾期；這時任務服務收到結果也只會把任務記為逾時失敗，丟掉它不改變結果。
+  # 被丟掉的事件算進這支函式的 AsyncEventsDropped 指標；不設定失敗時的轉送目的地 (DestinationConfig)。
+  # 480 與期限常數的關係由 infra/contract/shared/event_invoke_config_test.go 檢查，改了常數就要同步改這裡。
+  # 這個設定不設刪除政策：從模板移除時也從函式上移除，回到 Lambda 的預設 (重試 2 次、事件最多保留 6 小時)。
+  JobServiceEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref JobServiceFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      MaximumEventAgeInSeconds: 480
 
 # 其他 stack 一律以 Fn::ImportValue 取得這個值，不自己重新推導。export 一旦被匯入就不能改名或移除，
 # 名稱由 infra/contract/shared 的一致性測試固定。
