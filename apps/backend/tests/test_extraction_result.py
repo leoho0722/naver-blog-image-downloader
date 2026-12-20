@@ -289,16 +289,18 @@ class ExtractionResultTest(unittest.TestCase):
         )
 
     def test_read_src_when_data_lazy_src_is_empty(self):
-        """data-lazy-src 是空字串時改讀 src：src 是可用的網址就算成功，src 也沒有就算失敗
+        """data-lazy-src 是空字串時改讀 src：src 是可用的網址就算成功，src 沒有或不是 http 開頭就算失敗
 
         需求寫的是 data-lazy-src「沒有或是空的」都改讀 src，情境範例只用到「沒有」，這裡補上「空的」。
-        兩個元素依序是：data-lazy-src 是空字串、src 是 http 開頭的網址；data-lazy-src 是空字串、沒有 src。
+        三個元素的 data-lazy-src 都是空字串，src 依序是：http 開頭的網址、沒有 src、data: 開頭的網址。
+        第三個元素確認空的 data-lazy-src 真的退回去讀 src，再由「是不是 http 開頭」判定失敗。
         """
         result = run_extraction(
             PageBehavior(
                 image_elements=(
                     {"data-lazy-src": "", "src": "https://postfiles.pstatic.net/a/empty_lazy.jpg?type=w80_blur"},
                     {"data-lazy-src": ""},
+                    {"data-lazy-src": "", "src": "data:image/gif;base64,R0lGODlhAQABAAAAACw="},
                 ),
             )
         )
@@ -306,10 +308,10 @@ class ExtractionResultTest(unittest.TestCase):
         self.assert_extraction_result(
             result,
             image_urls=["https://postfiles.pstatic.net/a/empty_lazy.jpg?type=w3840"],
-            total_images=2,
+            total_images=3,
             successful_downloads=1,
-            failure_downloads=1,
-            errors=["第2張圖片無法取得 URL"],
+            failure_downloads=2,
+            errors=["第2張圖片無法取得 URL", "第3張圖片無法取得 URL"],
         )
 
     def test_return_zero_counts_when_no_image_element_is_found(self):
