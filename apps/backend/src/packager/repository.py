@@ -10,18 +10,44 @@ import uuid
 from data_models import PackageStatus
 from storage import keys, s3
 
+# 條件寫入時「物件已被別人更新」的例外，從 storage.s3 原樣轉出，
+# 讓 packager.service 接得到這個例外，卻不必直接匯入 storage
+ConditionalWriteConflict = s3.ConditionalWriteConflict
 
-def create_package(job_id: str, indices: list[int] | None, cache_key: str) -> str:
+
+def create_package(
+    job_id: str,
+    indices: list[int] | None,
+    cache_key: str,
+    *,
+    created_at: int,
+    expires_at: int,
+) -> str:
     """建立新打包任務：先寫入打包文件（處理中），再寫入快取索引
+
+    這裡不取現在時間：建立時間與期限都由呼叫端算好交進來，原樣寫進打包文件。
 
     Args:
         job_id (str): 原始圖片擷取任務 ID
         indices (list[int] | None): 要打包的圖片索引，None 表示全部
         cache_key (str): 快取鍵（SHA-256 前 16 字元），用於重複請求比對
+        created_at (int): 打包的建立時間（UTC 整數秒）；只能用關鍵字傳入，避免和 expires_at 放反
+        expires_at (int): 打包的期限（UTC 整數秒），必須晚於 created_at；只能用關鍵字傳入
 
     Returns:
         str: 新建立的打包任務 ID（UUID）
+
+    Raises:
+        TypeError: created_at 或 expires_at 不是整數（布林值不算整數）時，什麼都沒有寫入
+        ValueError: expires_at 沒有晚於 created_at（例如兩個值放反）時，什麼都沒有寫入
     """
+    # 時間欄位在打包文件裡一律是整數秒：型別不對（例如把小數的現在時間直接交進來）就明確失敗，不默默寫進 S3
+    for field_name, value in (("created_at", created_at), ("expires_at", expires_at)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{field_name} 必須是整數秒，收到：{type(value).__name__}")
+    if expires_at <= created_at:
+        raise ValueError("expires_at 必須晚於 created_at")
+
     package_id = str(uuid.uuid4())
     package_data = {
         "package_id": package_id,
@@ -30,7 +56,8 @@ def create_package(job_id: str, indices: list[int] | None, cache_key: str) -> st
         "indices": indices,
         "cache_key": cache_key,
         "result": None,
-        "created_at": int(time.time()),
+        "created_at": created_at,
+        "expires_at": expires_at,
     }
     s3.write_json(keys.package_result_key(package_id), package_data)
 
@@ -52,6 +79,34 @@ def get_package(package_id: str) -> dict | None:
         打包文件 dict，打包任務不存在時回傳 None
     """
     return s3.read_json(keys.package_result_key(package_id))
+
+
+def read_package_with_etag(package_id: str) -> tuple[dict | None, str | None]:
+    """讀取打包文件與目前的 ETag，供之後的條件寫入使用
+
+    只有 S3 回報 NoSuchKey 才當成打包任務不存在；其他 S3 錯誤照常往外拋。
+
+    Args:
+        package_id (str): 打包任務 ID
+
+    Returns:
+        tuple[dict | None, str | None]: (打包文件, ETag)；打包任務不存在時為 (None, None)
+    """
+    return s3.read_json_with_etag(keys.package_result_key(package_id))
+
+
+def write_package_if_match(package_id: str, package: dict, etag: str):
+    """只在打包文件的 ETag 與讀取時相同（沒被別人更新過）時，才寫入打包文件
+
+    Args:
+        package_id (str): 打包任務 ID
+        package (dict): 要寫入的打包文件
+        etag (str): 讀取打包文件時取得的 ETag
+
+    Raises:
+        ConditionalWriteConflict: 打包文件在讀取之後已被別人更新時（文件保持被別人更新後的樣子，不會被覆蓋）
+    """
+    s3.write_json_if_match(keys.package_result_key(package_id), package, etag)
 
 
 def update_package(package_id: str, status: PackageStatus, result: dict | None = None):

@@ -109,6 +109,9 @@ DOWNLOAD_URL_SECONDS = 3600
 INVALID_INDICES_MESSAGE = "照片選擇格式錯誤，請重新選擇照片後再試一次。"
 # 打包 worker 執行時固定的時間（UTC 秒），打包文件的 updated_at 應該等於它，並且和 created_at 不同
 WORKER_TIME = 1_700_000_100
+# 打包文件的期限（UTC 秒）：送出請求的時間加 180 秒（逐字寫出，不從後端的常數取得）；
+# 比 WORKER_TIME 晚，所以事先放進 S3 的種子打包文件在 worker 執行時還沒到期限
+PACKAGE_EXPIRES_AT = SUBMIT_TIME + 180
 # 直接送 worker 事件的測試所使用的打包 ID：事先在 S3 放好它的 processing 打包文件
 WORKER_PACKAGE_ID = "worker-package"
 # 打包文件已經不存在的打包 ID：直接送 worker 事件時，S3 沒有這個打包的文件
@@ -322,7 +325,7 @@ def build_package_document(
     status: str = "processing",
     result: dict | None = None,
 ) -> dict:
-    """組出打包文件：預設是剛建立、還在處理中的樣子，created_at 是固定的送出時間"""
+    """組出打包文件：預設是剛建立、還在處理中的樣子，created_at 是固定的送出時間，expires_at 是它加 180 秒"""
     return {
         "package_id": package_id,
         "status": status,
@@ -331,6 +334,7 @@ def build_package_document(
         "cache_key": cache_key,
         "result": result,
         "created_at": SUBMIT_TIME,
+        "expires_at": PACKAGE_EXPIRES_AT,
     }
 
 

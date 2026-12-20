@@ -5,6 +5,7 @@
 任務不在這裡讀：要確認任務能不能打包，一律經 jobs.client 向任務服務詢問，不匯入任務規則與任務儲存的模組。
 """
 
+import time
 from dataclasses import dataclass
 
 import helper
@@ -34,6 +35,12 @@ PACKAGE_BUSY_MESSAGE = "打包服務忙碌中，請稍後再試。"
 
 # 打包失敗但打包文件沒有記下錯誤原因時，回報給使用者的預設訊息
 _DEFAULT_FAILED_MESSAGE = "打包失敗"
+
+# 打包從建立起算的期限（秒）：打包服務函式的執行時限 120 秒，再加 60 秒的餘裕（給非同步事件排隊與寫入的時間）；
+# 新建立的打包文件把 expires_at 設成 created_at 加上這個值。
+# 改這個值或打包服務函式的執行時限時，infra/contract/shared 的合約測試會檢查兩者的關係；
+# 合約測試以文字讀取下面這一行，所以它必須單獨一行、寫成整數字面值，不加型別註記與行尾註解
+PACKAGE_LIFETIME_SECONDS = 180
 
 
 class InvalidIndicesError(Exception):
@@ -212,7 +219,16 @@ def request_package(job_id: str, indices: list[int] | None, context) -> PackageR
         helper.debug_print(f"打包快取命中: {pid}")
         return PackageRequestResult(cached=True, package=view)
 
-    package_id = repository.create_package(job_id, indices, cache_key)
+    # 建立時間與期限都由這裡算出，且只取一次現在時間，兩者的差一定剛好是 PACKAGE_LIFETIME_SECONDS
+    created_at = int(time.time())
+    expires_at = created_at + PACKAGE_LIFETIME_SECONDS
+    package_id = repository.create_package(
+        job_id,
+        indices,
+        cache_key,
+        created_at=created_at,
+        expires_at=expires_at,
+    )
     helper.debug_print(f"已建立打包任務: {package_id}，準備非同步呼叫 worker")
 
     invoke_async(context, "package", {"package_id": package_id, "job_id": job_id, "indices": indices})
