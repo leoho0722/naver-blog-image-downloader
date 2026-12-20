@@ -105,7 +105,7 @@ Naver 部落格的 AI 照片解析服務，部署於 AWS Lambda（容器映像�
 
 ### 文章網址規則
 
-`NormalizeBlogURL`（`http.go`）把提交的 `blog_url` 正規化成 `https://blog.naver.com/{blogId}/{logNo}`，不合格就回傳錯誤，提交入口回 400「請貼上單篇 Naver 部落格文章的網址。」（`invalidArticleURLMessage`，Python 的 `BLOG_URL_REJECTED_MESSAGE` 是同一句）。規則的唯一依據是 `photo-jobs` spec 的「Photo jobs accept only single Naver blog article URLs」；Web 的 `isValid`、Go 的 `NormalizeBlogURL` 與 Python 的 `blog_url.normalize_blog_url` 用同一份案例檔 `contracts/job/blog_urls.json` 測試（說明見 [`contracts/job/README.md`](../../contracts/job/README.md)），三邊對每個案例得到相同的判斷，兩個後端接受時也得到同一個正規網址。案例的預期值以 spec 為準：Go 的結果和案例不同，就是 Go 要修，不要改預期值。
+`NormalizeBlogURL`（`http.go`）把提交的 `blog_url` 正規化成 `https://blog.naver.com/{blogId}/{logNo}`，不合格就回傳錯誤，提交入口回 400「請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：2022）」（代碼前的說明是 `invalidArticleURLMessage`，Python 的 `BLOG_URL_REJECTED_MESSAGE` 是同一句）。規則的唯一依據是 `photo-jobs` spec 的「Photo jobs accept only single Naver blog article URLs」；Web 的 `isValid`、Go 的 `NormalizeBlogURL` 與 Python 的 `blog_url.normalize_blog_url` 用同一份案例檔 `contracts/job/blog_urls.json` 測試（說明見 [`contracts/job/README.md`](../../contracts/job/README.md)），三邊對每個案例得到相同的判斷，兩個後端接受時也得到同一個正規網址。案例的預期值以 spec 為準：Go 的結果和案例不同，就是 Go 要修，不要改預期值。
 
 `NormalizeBlogURL` 的順序：
 
