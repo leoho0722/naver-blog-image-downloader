@@ -32,11 +32,12 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 # Naver Blog Image Downloader — Monorepo Guidelines
 
-此 monorepo 包含三個元件：
+此 monorepo 包含四個元件，各有自己的發版線（見「版號管理與發布流程」）：
 
 - `apps/backend/` — Python AWS Lambda（詳見 [apps/backend/CLAUDE.md](apps/backend/CLAUDE.md)）
 - `apps/backend-go/` — Go AWS Lambda（AI 解析器，詳見 [apps/backend-go/CLAUDE.md](apps/backend-go/CLAUDE.md)）
 - `apps/web/` — Vite + React 19 + TypeScript Web app（詳見 [apps/web/CLAUDE.md](apps/web/CLAUDE.md)）
+- `infra/platform/` — 照片 bucket 與 API Gateway 的 CloudFormation 模板（platform）；其他元件的模板也在 `infra/`，部署與回復程序見 [infra/README.md](infra/README.md)
 
 行動版 App（Flutter iOS/Android）已停止維護並自 repo 移除，最後一版保存在 `mobile-v1.6.1` tag。
 
@@ -46,15 +47,27 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 所有程式碼註解、docstring、log 訊息、錯誤訊息一律以**正體中文**撰寫，使用連 PM 或新手也能理解的白話說明，避免過度技術術語。
 
+每個識別字都要有自己的說明，不能用一段話同時說明兩個以上的識別字；群組上方只寫整體用途。所有程式都適用，包括測試裡的替身：
+
+- Go：常數與變數群組的每個成員、struct 的每個欄位、interface 的每個 method、每個函式，上方各一則註解。
+- Python：模組層級的常數、函式與類別各自有註解或 docstring；類別的成員（enum 成員、dataclass 欄位、類別屬性）在類別 docstring 的 `Attributes:` 段落逐一說明。
+- TypeScript：interface 與 type 的每個欄位、匯出的常數與函式，上方各一則 `/** */` 註解。
+
+### 驗證在 Dev Container 內執行
+
+backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Container（`.devcontainer/`）裡執行，不在 macOS 本機直接跑，指令見各元件的 CLAUDE.md。Python 在容器內使用 `containerEnv` 的 `UV_PROJECT_ENVIRONMENT` 指定的環境，不能用到 `apps/backend/.venv`：那是本機 macOS 建立、經掛載共用的，容器內的 uv 用到它會換成 Linux 版，本機就不能再用。
+
 ### 版號管理與發布流程
 
-新增功能、重大變更或修正 bug 前，須 bump 該元件的 version 檔案，遵循 semver：
+改了某個元件的**部署內容**（範圍見下文與各元件的 CLAUDE.md）就要 bump 該元件的 version 檔案，沒改到就不 bump。只改 `.github/` 底下的 workflow、action、script 或 `.github/lkai.json`、看守它們的測試，或只改文件（`*.md`）時，各元件都不 bump，CD 會以 notice 略過。
 
-- **Minor**（`1.5.0 → 1.6.0`）：對使用者可見的新功能或行為變更。
-- **Patch**（`1.5.0 → 1.5.1`）：Bug 修正、開發者工具、自動化腳本、CI/CD 等不影響正式使用者的改動。
+bump 幾號遵循 semver：
+
+- **Minor**（`1.5.0 → 1.6.0`）：對使用者可見的新功能或行為變更，例如新畫面、新 API、行為調整。
+- **Patch**（`1.5.0 → 1.5.1`）：Bug 修正，以及使用者看不到的改動，例如開發者工具、自動化腳本、lint/format 規則、建置設定（Dockerfile、依賴版本）。
 - **Major**：API 破壞性變更。
 
-例如 Spectra 工具腳本、lint/format 規則調整皆屬 patch；新畫面、新 API、行為調整則屬 minor。
+版號的基準是 `main` 上的版號（`git show origin/main:<version 檔案>`）：同一個 PR 不論累積幾次改動，最多只比 `main` 多跳一次；`main` 的版號還沒有 tag 時沿用同一個版號（見下方「同一個版號的修正」）。
 
 | 元件       | version 檔案                  | Tag 格式                | 未 bump 時的 CD 行為       |
 |------------|-------------------------------|-------------------------|----------------------------|
@@ -71,4 +84,12 @@ backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `m
 
 ### 鐵的紀律：Spectra SDD 工作流
 
-所有功能變更皆須走 `propose → apply ⇄ ingest → archive` 流程。建立 change 時，若 `openspec/specs/` 已有相關 spec，須在 proposal 的 Modified Capabilities 中自動關聯，確保 archive 時 delta spec 能同步回主 spec。詳細工具用法請參考頂部 Spectra 區塊。
+會改變行為的改動（新功能、行為調整、bug 修正，以及 API、部署設定或 CI 行為的變更）都要走 `propose → apply ⇄ ingest → archive` 流程。使用者要求這類改動時，即使沒提到 Spectra，也直接以 `/spectra-propose` 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。
+
+以下改動不改變任何行為，可以不走 Spectra 直接改：
+
+- 只改文件與註解（README、CLAUDE.md、程式註解）
+- 只新增或修改測試
+- 開發工具與建置設定（Dev Container、lint 規則、工具或依賴的版本）
+
+建立 change 時，若 `openspec/specs/` 已有相關 spec，須在 proposal 的 Modified Capabilities 中自動關聯，確保 archive 時 delta spec 能同步回主 spec。詳細工具用法請參考頂部 Spectra 區塊。

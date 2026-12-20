@@ -1,14 +1,16 @@
 schema: spec-driven
 
 context: |
-  專案架構：Monorepo，包含兩個元件
-    - apps/backend/ — Python AWS Lambda（Playwright 爬蟲、S3 打包、非同步 Polling）
-    - apps/web/     — Vite + React 19 + TypeScript Web app（React Router v7、Zustand、Tailwind CSS 4、react-i18next、Vitest）
+  專案架構：Monorepo，包含四個元件，各有自己的發版線
+    - apps/backend/    — Python AWS Lambda，同一個映像部署成三支函式：照片函式（只執行 Playwright 擷取 worker）、任務服務（擁有任務與任務規則）、打包服務（ZIP 打包）
+    - apps/backend-go/ — Go AWS Lambda，AI 照片解析器，經任務服務存取任務
+    - apps/web/        — Vite + React 19 + TypeScript Web app（React Router v7、Zustand、Tailwind CSS 4、react-i18next、Vitest），部署在 GitHub Pages
+    - infra/platform/  — 照片 bucket 與 API Gateway 的 CloudFormation 模板（platform）；其他元件的模板也在 infra/
   行動版 App（Flutter iOS/Android）已停止維護並自 repo 移除，最後一版保存在 mobile-v1.6.1 tag
-  程式碼註解與 log 語言：所有註解、docstring、log 訊息、錯誤訊息一律以正體中文撰寫，白話說明、避免過度技術術語
-  版號管理：新增功能、重大變更或修正 bug 前，須 bump 該元件 version 檔案（backend: apps/backend/pyproject.toml；web: apps/web/package.json），遵循 semver；Git Tag 格式為 backend-v<semver> 與 web-v<semver>
+  程式碼註解與 log 語言：所有註解、docstring、log 訊息、錯誤訊息一律以正體中文撰寫，白話說明、避免過度技術術語；每個識別字各自說明，不合寫
+  版號管理：改了元件的部署內容才 bump 該元件的 version 檔案（backend: apps/backend/pyproject.toml；backend-go: apps/backend-go/VERSION；platform: infra/platform/VERSION；web: apps/web/package.json），遵循 semver；Git Tag 格式為 <元件>-v<semver>（backend-v、backend-go-v、platform-v、web-v）；細節見根目錄 CLAUDE.md
   Git Commit 風格：使用正體中文撰寫 Conventional Commits（<type>(<scope>): <描述>），body 使用列點格式
-  開發流程：鐵的紀律，所有功能變更皆須走 Spectra SDD 流程（propose → apply ⇄ ingest → archive）
+  開發流程：會改變行為的改動（含 bug 修正）都走 Spectra SDD 流程（propose → apply ⇄ ingest → archive）；只改文件與註解、只改測試、只改開發工具與建置設定時不必
   Domain: Naver Blog 圖片下載工具，Web 前端 + 後端 Lambda 服務
 
 rules:
