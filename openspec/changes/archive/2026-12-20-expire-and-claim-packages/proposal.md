@@ -69,6 +69,7 @@
     - apps/backend/src/packager/repository.py
     - apps/backend/src/packager/service.py
     - apps/backend/src/packager/worker.py
+    - apps/backend/src/routes/packages.py（只改 `_handle_package_status` 的 docstring：狀態查詢可能寫入打包文件）
     - apps/backend/tests/test_packaging_error_codes.py
     - apps/backend/tests/test_packager_service.py
     - apps/backend/tests/test_packaging_flow.py
