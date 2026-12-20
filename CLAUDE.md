@@ -53,7 +53,7 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 - Python：每個模組層級的常數、函式、類別，以及類別的每個方法，各自有註解或 docstring（函式裡定義的函式和區域變數一樣不必另外說明）；類別的成員（enum 成員、dataclass 欄位、類別屬性）各自在上方寫 `#` 註解，不能只列在類別 docstring 的 `Attributes:` 裡。
 - TypeScript：每個常數、變數、函式（含 React 元件與 hook）、型別、class，以及 class 的每個方法與屬性、enum 的每個成員、interface 與 type 的每個欄位，上方各一則 `/** */` 註解。
 
-只有 `//go:embed`、`# spectra-scenario:` 這類給工具看的標記不算說明。看守測試會列出缺漏：Go 是 `apps/backend-go` 與 `infra/contract` 的 `identifier_comments_test.go`，Python 是 `apps/backend/tests/test_identifier_comments.py`。一則註解同時說明兩個名稱的寫法測試抓不到，要靠審查。
+只有 `//go:embed`、`# spectra-scenario:` 這類給工具看的標記不算說明。看守測試會列出缺漏：Go 是 `apps/backend-go` 與 `infra/contract` 的 `identifier_comments_test.go`，Python 是 `apps/backend/tests/test_identifier_comments.py`，Web 是 `apps/web/src/__tests__/identifier-comments.test.ts`。一則註解同時說明兩個名稱的寫法測試抓不到，要靠審查。
 
 ### 驗證在 Dev Container 內執行
 
