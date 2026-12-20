@@ -24,12 +24,13 @@ class PackagingErrorMeaningTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / Look up the meaning of every packaging error code
     # spectra-scenario: backend-image-packaging / Look up the meaning of every packaging error code / packaging error codes
     def test_look_up_the_meaning_of_every_listed_code(self):
-        """範例表的五列：1000 到 1003 各得到自己的說明，查不到的 9999 得到「未知的錯誤代碼」"""
+        """範例表的六列：1000 到 1004 各得到自己的說明，查不到的 9999 得到「未知的錯誤代碼」"""
         expected_meanings = {
             1000: "其他非預期的錯誤",
             1001: "打包服務的暫存空間不足",
             1002: "ZIP 上傳到 S3 失敗",
             1003: "圖片主機設定（IMAGE_HOSTS）無法使用",
+            1004: "打包沒有在期限內完成",
             9999: "未知的錯誤代碼",
         }
         for code_value, expected_meaning in expected_meanings.items():
@@ -46,9 +47,36 @@ class PackagingErrorMeaningTests(unittest.TestCase):
 
     def test_values_that_are_not_listed_codes_return_the_unknown_text(self):
         """不在對照表裡、或不是整數的值，都回傳「未知的錯誤代碼」，不拋出例外"""
-        for value in [0, -1, 1004, "1001", None, [1000]]:
+        for value in [0, -1, 1005, "1001", None, [1000]]:
             with self.subTest(value=value):
                 self.assertEqual(error_codes.packaging_error_meaning(value), "未知的錯誤代碼")
+
+
+class PackagingFailureMessageTests(unittest.TestCase):
+    """失敗訊息：固定句後面附上錯誤代碼，1000 到 1004 的訊息逐字符合；不是整數或是布林值的輸入拋出 TypeError"""
+
+    # spectra-scenario: backend-image-packaging / Hide the error of an unexpected packaging failure
+    def test_message_of_each_code_from_1000_to_1004_is_the_fixed_sentence_and_the_code(self):
+        """1000 到 1004 的訊息逐字符合；傳入 PackagingErrorCode 的成員時，結果與傳入整數相同"""
+        expected_messages = {
+            1000: "打包時發生錯誤，請稍後再試。（錯誤代碼：1000）",
+            1001: "打包時發生錯誤，請稍後再試。（錯誤代碼：1001）",
+            1002: "打包時發生錯誤，請稍後再試。（錯誤代碼：1002）",
+            1003: "打包時發生錯誤，請稍後再試。（錯誤代碼：1003）",
+            1004: "打包時發生錯誤，請稍後再試。（錯誤代碼：1004）",
+        }
+        for code_value, expected_message in expected_messages.items():
+            with self.subTest(code_value=code_value):
+                self.assertEqual(error_codes.packaging_failure_message(code_value), expected_message)
+                member = error_codes.PackagingErrorCode(code_value)
+                self.assertEqual(error_codes.packaging_failure_message(member), expected_message)
+
+    def test_values_that_are_not_integers_or_are_booleans_raise_type_error(self):
+        """字串、None、清單、小數與布林值都拋出 TypeError，不組出任何訊息"""
+        for value in ["1001", None, [1001], 1001.0, True, False]:
+            with self.subTest(value=value):
+                with self.assertRaises(TypeError):
+                    error_codes.packaging_failure_message(value)
 
 
 class ClassifyPackagingErrorTests(unittest.TestCase):
@@ -87,6 +115,22 @@ class ClassifyPackagingErrorTests(unittest.TestCase):
         for label, error, expected_code in cases:
             with self.subTest(label=label):
                 self.assertIs(error_codes.classify_packaging_error(error), expected_code)
+
+    def test_no_error_is_classified_as_the_deadline_code(self):
+        """各種例外都不會歸到 1004（DEADLINE_EXCEEDED），這個代碼只在打包服務收斂逾期的打包時使用"""
+        errors = [
+            OSError(errno.ENOSPC, "No space left on device"),
+            PermissionError(13, "Permission denied"),
+            S3UploadFailedError("Failed to upload images.zip"),
+            fetcher.ImageHostsConfigurationError("IMAGE_HOSTS 未設定或沒有有效的圖片主機。"),
+            ValueError("其他"),
+            RuntimeError("其他"),
+            TimeoutError("逾時"),
+        ]
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                code = error_codes.classify_packaging_error(error)
+                self.assertIsNot(code, error_codes.PackagingErrorCode.DEADLINE_EXCEEDED)
 
 
 class ImageHostsConfigurationErrorTests(unittest.TestCase):

@@ -11,6 +11,9 @@
 - 背景 worker 事件：只執行 package worker，其他類型的 worker 事件一律忽略並印出一行 worker_event_ignored 紀錄；
   POST /api/packages 派送出去的 worker 事件交給入口後，能讓打包完成
 - 入口選擇：流程測試只認得三個明確的入口
+- 打包文件的期限與條件讀寫：建立打包時 expires_at 等於 created_at 加 180 秒；packager.repository 的
+  create_package 只照呼叫端給的時間寫入並拒絕不合格的時間，read_package_with_etag 與 write_package_if_match
+  帶 ETag 讀取與條件寫入
 
 範例表 Package route responses 的十列、Rejected package requests、任務服務忙碌、未知路由等情境逐列驗證，
 寫在 tests/test_resource_routes.py；這個檔案只留下需要經打包服務入口驗證、而且那邊沒有涵蓋的斷言。
@@ -41,6 +44,7 @@ from flow_fakes import (
 from flow_wiring import JOB_SERVICE_FUNCTION_NAME, PACKAGER_FUNCTION_ARN, Backend, Entry, install_backend_fakes
 
 import workers
+from packager import repository
 from response_builder import CORS_HEADERS
 
 # 事先保存的一般任務 ID（spec 範例使用 abc）
@@ -64,6 +68,10 @@ JOB_CREATED_AT = 1_699_999_900
 REGULAR_JOB_EXPIRES_AT = JOB_CREATED_AT + 480
 # 每個測試固定的現在時間（UTC 秒）：打包文件的 created_at 應該等於它，未逾期的 AI 任務到期時間必須比它晚
 NOW = 1_700_000_000
+# 驗證打包期限的測試所固定的現在時間（UTC 秒），就是 spec 範例「Create a new package job」使用的 1900000000
+CREATION_TIME = 1_900_000_000
+# 在 CREATION_TIME 建立的打包，期限是建立時間加 180 秒；測試逐字寫出這個值，不從後端的常數取得
+EXPECTED_EXPIRES_AT = 1_900_000_180
 # 已完成任務保存的三個圖片網址，檔名明確，打包後的 ZIP 檔名就是 a.jpg、b.jpg、c.jpg
 IMAGE_URLS = [
     "https://postfiles.pstatic.net/blog/a.jpg?type=w3840",
@@ -427,6 +435,65 @@ class PackageRouteOutcomesTest(PackagerServiceTestCase):
                 self.assertIsNone(backend.s3.read_json(package_state_key(package_id))["indices"])
                 payloads = [invocation.payload for invocation in backend.lambda_client.invocations]
                 self.assertEqual(payloads, [worker_event(package_id, JOB_ID, None)])
+
+    # spectra-scenario: backend-image-packaging / Create a new package job
+    def test_create_a_package_that_expires_180_seconds_after_it_is_created(self):
+        """現在時間是 1900000000，為 [0, 2] 建立新打包：打包文件的 created_at 是 1900000000、expires_at 是 1900000180
+
+        整份打包文件的欄位剛好是 package_id、status、job_id、indices、cache_key、result、created_at、expires_at，
+        快取索引指向同一個打包，兩份文件都在派送 package worker 之前寫入。
+        """
+        backend = install_backend_fakes(self)
+        backend.s3.seed_json(job_key(JOB_ID), completed_job_document())
+        self.clock.set(CREATION_TIME)
+
+        response = self.call_packager(backend, create_package_event(JOB_ID, indices=[0, 2]))
+
+        self.assertEqual(response["statusCode"], 202)
+        package_id = response_body(response)["package_id"]
+        state_key = package_state_key(package_id)
+        document = backend.s3.read_json(state_key)
+        # 快取鍵不在測試裡重算，從後端寫入的文件讀出，只確認格式
+        cache_key = document["cache_key"]
+        self.assertRegex(cache_key, r"\A[0-9a-f]{16}\Z")
+        expected_document = {
+            "package_id": package_id,
+            "status": "processing",
+            "job_id": JOB_ID,
+            "indices": [0, 2],
+            "cache_key": cache_key,
+            "result": None,
+            "created_at": 1_900_000_000,
+            "expires_at": EXPECTED_EXPIRES_AT,
+        }
+        self.assertEqual(document, expected_document)
+        # 兩個時間欄位都是整數：1900000000.0 與 1900000000 比較時相等，所以另外檢查型別
+        self.assertIs(type(document["created_at"]), int)
+        self.assertIs(type(document["expires_at"]), int)
+        index_key = cache_index_key(cache_key)
+        self.assertEqual(backend.s3.read_json(index_key), {"package_id": package_id})
+        # 兩份文件都先寫入，worker 才被派送
+        self.assertEqual(sorted(backend.s3.written_keys()), sorted([state_key, index_key]))
+        invocations = backend.lambda_client.invocations
+        self.assertEqual(len(invocations), 1)
+        for write in backend.s3.calls_to("put_object"):
+            self.assertLess(write.sequence, invocations[0].sequence)
+
+    # spectra-scenario: backend-image-packaging / Create a new package job
+    def test_store_the_creation_time_in_whole_seconds(self):
+        """現在時間帶著小數（1900000000.9）時，created_at 取整數秒 1900000000，expires_at 是 1900000180，兩者都是整數"""
+        backend = install_backend_fakes(self)
+        backend.s3.seed_json(job_key(JOB_ID), completed_job_document())
+        self.clock.set(1_900_000_000.9)
+
+        response = self.call_packager(backend, create_package_event(JOB_ID, indices=[0]))
+
+        self.assertEqual(response["statusCode"], 202)
+        document = backend.s3.read_json(package_state_key(response_body(response)["package_id"]))
+        self.assertEqual(document["created_at"], 1_900_000_000)
+        self.assertEqual(document["expires_at"], EXPECTED_EXPIRES_AT)
+        self.assertIs(type(document["created_at"]), int)
+        self.assertIs(type(document["expires_at"]), int)
 
 
 @dataclass(frozen=True)
@@ -815,6 +882,168 @@ class WorkerEventsTest(PackagerServiceTestCase):
         self.assert_response(queried, 200, expected_body, is_status_route=True)
         self.assertIn(package_zip_key(package_id), download_url)
         self.assertEqual(len(backend.lambda_client.invocations), 1)
+
+
+class PackageRepositoryTest(unittest.TestCase):
+    """packager.repository 直接讀寫打包文件：建立時只照呼叫端給的時間寫入，以及帶 ETag 的讀取與條件寫入"""
+
+    # spectra-scenario: backend-image-packaging / Create a new package job
+    def test_create_package_stores_the_given_times_without_reading_the_clock(self):
+        """建立打包時 created_at 與 expires_at 原樣寫進打包文件，不取現在時間；其餘欄位照舊，快取索引指向它"""
+        backend = install_backend_fakes(self)
+        # 現在時間刻意和呼叫端給的時間不同：寫進文件的是呼叫端給的值
+        freeze_time(self, NOW)
+
+        package_id = repository.create_package(
+            JOB_ID,
+            [0, 2],
+            STORED_CACHE_KEY,
+            created_at=CREATION_TIME,
+            expires_at=EXPECTED_EXPIRES_AT,
+        )
+
+        expected_document = {
+            "package_id": package_id,
+            "status": "processing",
+            "job_id": JOB_ID,
+            "indices": [0, 2],
+            "cache_key": STORED_CACHE_KEY,
+            "result": None,
+            "created_at": 1_900_000_000,
+            "expires_at": 1_900_000_180,
+        }
+        self.assertEqual(backend.s3.read_json(package_state_key(package_id)), expected_document)
+        self.assertEqual(backend.s3.read_json(cache_index_key(STORED_CACHE_KEY)), {"package_id": package_id})
+
+    def test_create_package_takes_the_times_only_by_keyword(self):
+        """created_at 與 expires_at 用位置參數傳入會失敗：兩個整數放反的錯誤不會默默通過，也沒有寫入任何東西"""
+        backend = install_backend_fakes(self)
+
+        with self.assertRaises(TypeError):
+            repository.create_package(JOB_ID, [0], STORED_CACHE_KEY, CREATION_TIME, EXPECTED_EXPIRES_AT)
+
+        self.assertEqual(backend.s3.calls, [])
+
+    def test_create_package_rejects_times_that_are_not_whole_seconds(self):
+        """created_at 或 expires_at 是小數、布林值、字串或 None 時拋出 TypeError，沒有寫入任何東西"""
+        invalid_times = (
+            ("float", 1_900_000_000.5),
+            ("bool", True),
+            ("string", "1900000000"),
+            ("none", None),
+        )
+        for case_name, invalid_time in invalid_times:
+            for field_name in ("created_at", "expires_at"):
+                with self.subTest(case_name=case_name, field_name=field_name):
+                    backend = install_backend_fakes(self)
+                    times = {"created_at": CREATION_TIME, "expires_at": EXPECTED_EXPIRES_AT}
+                    times[field_name] = invalid_time
+
+                    with self.assertRaises(TypeError) as raised:
+                        repository.create_package(JOB_ID, [0], STORED_CACHE_KEY, **times)
+
+                    self.assertIn(field_name, str(raised.exception))
+                    self.assertEqual(backend.s3.calls, [])
+
+    def test_create_package_rejects_a_deadline_that_is_not_after_the_creation_time(self):
+        """expires_at 等於或早於 created_at（例如兩個值放反）時拋出 ValueError，沒有寫入任何東西"""
+        for case_name, created_at, expires_at in (
+            ("same_second", CREATION_TIME, CREATION_TIME),
+            ("swapped", EXPECTED_EXPIRES_AT, CREATION_TIME),
+        ):
+            with self.subTest(case_name=case_name):
+                backend = install_backend_fakes(self)
+
+                with self.assertRaises(ValueError):
+                    repository.create_package(
+                        JOB_ID,
+                        [0],
+                        STORED_CACHE_KEY,
+                        created_at=created_at,
+                        expires_at=expires_at,
+                    )
+
+                self.assertEqual(backend.s3.calls, [])
+
+    def test_read_a_stored_package_with_its_etag(self):
+        """讀到存在的打包文件：回傳文件內容與 S3 目前的 ETag"""
+        backend = install_backend_fakes(self)
+        stored = package_document(WORKER_PACKAGE_ID, JOB_ID, [0], "processing", None)
+        stored["expires_at"] = NOW + 180
+        etag = backend.s3.seed_json(package_state_key(WORKER_PACKAGE_ID), stored)
+
+        package, read_etag = repository.read_package_with_etag(WORKER_PACKAGE_ID)
+
+        self.assertEqual(package, stored)
+        self.assertEqual(read_etag, etag)
+
+    def test_read_a_missing_package_returns_nothing(self):
+        """打包文件不存在時回傳 (None, None)，不拋例外"""
+        install_backend_fakes(self)
+
+        self.assertEqual(repository.read_package_with_etag(WORKER_PACKAGE_ID), (None, None))
+
+    def test_read_a_package_does_not_hide_other_s3_errors(self):
+        """讀取時 S3 回 AccessDenied 這類不是「不存在」的錯誤：照常往外拋，不當成打包不存在"""
+        backend = install_backend_fakes(self)
+        backend.s3.fail("get_object", package_state_key(WORKER_PACKAGE_ID), "AccessDenied", 403)
+
+        with self.assertRaises(ClientError) as raised:
+            repository.read_package_with_etag(WORKER_PACKAGE_ID)
+
+        self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
+
+    def test_write_a_package_when_the_etag_still_matches(self):
+        """文件在讀取之後沒被改過：用讀到的 ETag 寫入成功，S3 上的文件是新內容，寫入帶著 IfMatch 條件"""
+        backend = install_backend_fakes(self)
+        key = package_state_key(WORKER_PACKAGE_ID)
+        backend.s3.seed_json(key, package_document(WORKER_PACKAGE_ID, JOB_ID, [0], "processing", None))
+        package, etag = repository.read_package_with_etag(WORKER_PACKAGE_ID)
+        package["status"] = "failed"
+        package["result"] = {"error": PACKAGE_FAILURE_MESSAGE}
+
+        repository.write_package_if_match(WORKER_PACKAGE_ID, package, etag)
+
+        self.assertEqual(backend.s3.read_json(key), package)
+        writes = backend.s3.calls_to("put_object", key)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(writes[0].params["IfMatch"], etag)
+        # 寫入之後文件換了新的 ETag
+        self.assertNotEqual(backend.s3.objects[key].etag, etag)
+
+    def test_refuse_to_write_a_package_that_was_updated_after_it_was_read(self):
+        """文件在讀取之後被別人改過：拋出 repository.ConditionalWriteConflict，S3 上留著別人寫的內容，不被覆蓋"""
+        backend = install_backend_fakes(self)
+        key = package_state_key(WORKER_PACKAGE_ID)
+        backend.s3.seed_json(key, package_document(WORKER_PACKAGE_ID, JOB_ID, [0], "processing", None))
+        package, etag = repository.read_package_with_etag(WORKER_PACKAGE_ID)
+        # 另一個寫入者搶先把打包標成失敗，S3 上的 ETag 因此改變
+        updated_by_other = package_document(
+            WORKER_PACKAGE_ID, JOB_ID, [0], "failed", {"error": PACKAGE_FAILURE_MESSAGE}
+        )
+        other_etag = backend.s3.seed_json(key, updated_by_other)
+        package["status"] = "completed"
+
+        with self.assertRaises(repository.ConditionalWriteConflict):
+            repository.write_package_if_match(WORKER_PACKAGE_ID, package, etag)
+
+        self.assertEqual(backend.s3.read_json(key), updated_by_other)
+        self.assertEqual(backend.s3.objects[key].etag, other_etag)
+
+    def test_write_a_package_does_not_turn_other_s3_errors_into_a_conflict(self):
+        """條件寫入時 S3 回 AccessDenied 這類不是衝突的錯誤：照常往外拋，不會被當成 ConditionalWriteConflict"""
+        backend = install_backend_fakes(self)
+        key = package_state_key(WORKER_PACKAGE_ID)
+        stored = package_document(WORKER_PACKAGE_ID, JOB_ID, [0], "processing", None)
+        backend.s3.seed_json(key, stored)
+        package, etag = repository.read_package_with_etag(WORKER_PACKAGE_ID)
+        backend.s3.fail("put_object", key, "AccessDenied", 403)
+
+        with self.assertRaises(ClientError) as raised:
+            repository.write_package_if_match(WORKER_PACKAGE_ID, package, etag)
+
+        self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
+        self.assertEqual(backend.s3.read_json(key), stored)
 
 
 class EntrySelectionTest(unittest.TestCase):

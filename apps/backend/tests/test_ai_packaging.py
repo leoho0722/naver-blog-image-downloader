@@ -497,8 +497,8 @@ class AIJobPackagingTests(unittest.TestCase):
 
                 self.assert_no_download(backend)
                 self.assert_job_writes(backend, job_etag, 0)
-                # 打包文件只被更新一次：直接標成 failed 並留下格式錯誤的訊息
-                self.assertEqual(len(backend.s3.calls_to("put_object", package_state_key(WORKER_PACKAGE_ID))), 1)
+                # 打包文件只被寫入兩次：一次是 worker 開始時的認領，一次是直接標成 failed 並留下格式錯誤的訊息
+                self.assertEqual(len(backend.s3.calls_to("put_object", package_state_key(WORKER_PACKAGE_ID))), 2)
                 self.assert_package_failed(backend, MALFORMED_MESSAGE)
 
     # spectra-scenario: backend-image-packaging / Reject indices that are not integers
