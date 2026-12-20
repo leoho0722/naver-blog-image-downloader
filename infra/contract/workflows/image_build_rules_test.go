@@ -246,8 +246,11 @@ func dockerBuildStep(run string) []stepView {
 // 缺少或寫錯任何一個建置選項、帶 --push、--output、-o、docker 的子指令不是 build (push、login、save、run、buildx build、
 // docker-compose、先接全域選項)、兩個 docker build、沒有 docker build、使用登入或推送映像的 action 都不通過。
 func TestDockerBuildOnlyProblems(t *testing.T) {
+	// dockerfile 是 docker build 的 -f 預期指定的 Dockerfile。
 	const dockerfile = "apps/backend/Dockerfile"
+	// directory 是 docker build 預期的建置目錄。
 	const directory = "apps/backend"
+	// canonical 是符合所有規則的標準 docker build 指令。
 	const canonical = "docker build \\\n  --provenance=false \\\n  --sbom=false \\\n  --platform linux/amd64 \\\n  -f apps/backend/Dockerfile \\\n  apps/backend"
 	cases := []dockerBuildOnlyCase{
 		{"正式的寫法 (反斜線換行)", dockerBuildStep(canonical), ""},

@@ -216,6 +216,7 @@ func TestParserSkipsUnusableSourcesBeforeSelectionAndNumbersSkippedPhotosAmongSe
 // spectra-scenario: backend-ai-photo-parser / Keep supported body photos and remove repeated references
 func TestParserKeepsBodyPhotoOrderAndDeduplicatesVerifiedVariants(t *testing.T) {
 	blogID := strings.Repeat("漢", 20)
+	// logNo 是這篇假文章的文章編號。
 	const logNo = "224238392216"
 	a400 := parserImageURL("article/photo-a.jpg", "w400", "a%2Fb")
 	a800 := parserImageURL("article/photo-a.jpg", "w800", "a%2Fb")
@@ -259,6 +260,7 @@ func TestParserKeepsBodyPhotoOrderAndDeduplicatesVerifiedVariants(t *testing.T) 
 // 診斷資料記錄略過的張數。
 // spectra-scenario: backend-ai-photo-parser / Fail when no body photo can be verified
 func TestParserFailsWhenNoBodyPhotoCanBeVerified(t *testing.T) {
+	// wantMessage 是照片全部無法驗證時，解析器回傳的錯誤文字（errNoVerifiedPhotos）。
 	const wantMessage = "文章中的照片全部無法驗證，請稍後重試。"
 	a400 := parserImageURL("article/none-a.jpg", "w400", "none-a")
 	b400 := parserImageURL("article/none-b.jpg", "w400", "none-b")

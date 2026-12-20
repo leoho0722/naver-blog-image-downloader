@@ -1397,7 +1397,9 @@ type stackLinesCase struct {
 // 接收映像的 stack 數量取決於有沒有映像：有映像 (parseStackLines) 時沒有任何 stack 接收映像不符合規定，
 // 沒有映像 (parseStackLinesWithImage 的 hasImage 是 false) 時有任何 stack 接收映像不符合規定。
 func TestParseStackLines(t *testing.T) {
+	// photo 是一行 photo-resources 的 stack (正式參數檔、接收映像)，格式是「stack|模板|參數檔|映像參數」。
 	const photo = "prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|PythonImageUri"
+	// gateway 是一行 api-gateway 的 stack (正式參數檔、不接收映像)，最後一欄是空的。
 	const gateway = "prod-api-gateway|infra/platform/api-gateway.yaml|infra/params/prod-api-gateway.json|"
 	// photoWithTemplate 組出一行 photo-resources 的 stack (正式參數檔、接收映像)，模板換成指定的路徑。
 	photoWithTemplate := func(template string) string {
@@ -1997,8 +1999,9 @@ type exactRunCase struct {
 // 以不換行空格 (U+00A0) 分隔的指令、空的 run，以及指令本身和預期不同 (少了 -count=1、cfn-lint 多一個檔案)。
 // 拒絕時的說明必須含預期的指令與整理後實際的內容，失敗訊息才看得出差在哪裡，而且不能印出 6 位以上的連續數字。
 func TestExactRunProblem(t *testing.T) {
-	// goTestRun 是 Platform CI 契約測試步驟預期的 run；cfnLintRun 是 Platform CI 模板檢查步驟預期的 run
+	// goTestRun 是 Platform CI 契約測試步驟預期的 run
 	const goTestRun = "go test -race -count=1 . ./platform"
+	// cfnLintRun 是 Platform CI 模板檢查步驟預期的 run
 	const cfnLintRun = "cfn-lint infra/platform/*.yaml"
 
 	cases := []exactRunCase{
@@ -2083,8 +2086,9 @@ type goTestStepCase struct {
 // 指令本身是對的，但 run 前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令時，只有 run 全文的檢查抓得到，說明要指出第幾個步驟與實際的 run；
 // 指令本身就不符時只回報指令的問題 (run 一定也不符，不重複回報)。
 func TestGoTestStepProblems(t *testing.T) {
-	// withRoot 是根套件加上一個子套件的預期套件清單；goTestRun 是對應的 run
+	// withRoot 是根套件加上一個子套件的預期套件清單
 	withRoot := []string{".", "./platform"}
+	// goTestRun 是 withRoot 對應的 run
 	const goTestRun = "go test -race -count=1 . ./platform"
 	// wantRunProblem 是 run 全文不符時說明開頭的固定文字 (步驟位置與說明的開頭)
 	const wantRunProblem = "第 2 個步驟 (Run platform contract tests)：步驟的 run 必須只有一個指令"

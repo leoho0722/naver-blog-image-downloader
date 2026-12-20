@@ -1264,6 +1264,7 @@ func TestJobServiceClientBuildsAsyncRequests(t *testing.T) {
 // 剛好 256 KiB (262144 位元組) 仍送出，多一個位元組就不送出，回傳 request_too_large，並寫一筆 outcome 是 request_too_large 的紀錄；
 // complete 與 fail 都適用同一個上限，同步呼叫不受這個上限影響。
 func TestJobServiceClientLimitsAsyncRequestsTo256KiB(t *testing.T) {
+	// maxRequestBytes 是非同步呼叫的請求大小上限 256 KiB，以位元組計。
 	const maxRequestBytes = 262144
 	// resultWithPadding 組出一張照片、照片網址多帶 padding 個字元的結果，用來調整請求內容的大小。
 	resultWithPadding := func(padding int) JobResult {

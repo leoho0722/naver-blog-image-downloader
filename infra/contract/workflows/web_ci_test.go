@@ -238,8 +238,10 @@ func TestSetupNodeCacheUnsetProblems(t *testing.T) {
 	}
 
 	const (
+		// wantCache 是設了 cache 時，說明裡必須出現的文字。
 		wantCache = "設了 cache"
-		wantNone  = "沒有使用 actions/setup-node 的步驟"
+		// wantNone 是沒有 setup-node 步驟時，說明裡必須出現的文字。
+		wantNone = "沒有使用 actions/setup-node 的步驟"
 	)
 	cases := []stepProblemCase{
 		{"沒有設 cache，只設 package-manager-cache: false", []stepView{nodeOff}, ""},

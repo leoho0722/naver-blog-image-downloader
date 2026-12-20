@@ -402,6 +402,7 @@ func TestCITriggerNameProblemsAcceptIntendedShape(t *testing.T) {
 // TestCITriggerNameProblemsRedactDigits 確認問題訊息裡的檔名與 workflow 名稱都經過 redactDigits：
 // CD 列的名稱、CI 檔的生效名稱與別的檔案同名時印出的名稱，只要含 6 位以上的連續數字，訊息裡都只能出現 <連續數字>，不能出現原本的數字。
 func TestCITriggerNameProblemsRedactDigits(t *testing.T) {
+	// digitRun 是 12 位的連續數字，問題訊息裡不能出現它。
 	const digitRun = "123456789012"
 	lines, effectiveNames := ciTriggerFixture()
 	// 第一條線：CD 列了兩個名稱，名稱含連續數字 (規則 1)

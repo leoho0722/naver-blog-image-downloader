@@ -301,6 +301,7 @@ func TestDeploymentRolesAcceptOnlyImmutableSubjects(t *testing.T) {
 		}
 	}
 
+	// audience 是 OIDC token 正確的 audience，各案例都帶這個值，只改 sub。
 	const audience = "sts.amazonaws.com"
 	cases := []subjectCase{
 		{name: "正式環境的不可變 sub", subject: prefix + ":environment:production", audience: audience, prodAccepts: true},
@@ -1860,6 +1861,7 @@ func TestIgnoredW3037OnlyHidesTagActionNames(t *testing.T) {
 // 與 AWS 實際送出的資源格式一致；未編碼版本則保持原樣。避免日後有人把編碼換成不會編碼 : 的做法 (例如 url.PathEscape)，
 // 讓測試又離真實格式更遠。
 func TestApiTagArnEncodesTheInnerArn(t *testing.T) {
+	// apiID 是假的 API ID，用來組出標籤 ARN。
 	const apiID = "abcdefghij"
 	wantEncoded := "arn:" + testPartition + ":apigateway:" + testRegion + "::/tags/arn%3A" + testPartition +
 		"%3Aapigateway%3A" + testRegion + "%3A%3A%2Fapis%2F" + apiID

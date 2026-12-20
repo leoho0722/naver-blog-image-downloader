@@ -410,10 +410,14 @@ func TestAppTokenStepProblems(t *testing.T) {
 	}
 
 	const (
-		wantMissing  = "沒有 actions/create-github-app-token 步驟"
+		// wantMissing 是沒有取得 App token 步驟時，說明裡必須出現的文字。
+		wantMissing = "沒有 actions/create-github-app-token 步驟"
+		// wantMultiple 是取得 App token 的步驟不只一個時，說明裡必須出現的文字。
 		wantMultiple = "必須剛好一個"
-		wantSHA      = "必須改成 40 碼小寫十六進位的 commit SHA"
-		wantName     = "必須完全寫成 actions/create-github-app-token"
+		// wantSHA 是 action 沒以 SHA 固定時，說明裡必須出現的文字。
+		wantSHA = "必須改成 40 碼小寫十六進位的 commit SHA"
+		// wantName 是 action 名稱的大小寫不對或多接了子目錄時，說明裡必須出現的文字。
+		wantName = "必須完全寫成 actions/create-github-app-token"
 	)
 	cases := []stepProblemCase{
 		{"正確的 App token 步驟", []stepView{goodStep()}, ""},
@@ -521,6 +525,7 @@ func TestAppTokenStepProblems(t *testing.T) {
 
 	// 失敗訊息不能印出 6 位以上的連續數字，也不能印出 private-key 寫死的內容 (私鑰不能被印進公開的 log)
 	digits := strings.Repeat("7", 12)
+	// keyMarker 是寫死在 private-key 的假私鑰開頭，失敗訊息裡不能出現它。
 	const keyMarker = "-----BEGIN RSA PRIVATE KEY-----"
 	leaky := goodStep()
 	leaky.Name = "Create App token " + digits
@@ -544,6 +549,7 @@ func TestAppTokenStepProblems(t *testing.T) {
 // TestFindAppTokenStep 確認取得 App token 步驟的函式：剛好一個時回傳它 (含它在清單裡的位置與 id)，
 // 換大小寫的寫法也找得到 (不能躲過計算)；沒有，或有兩個以上時回傳 false，不去猜是哪一個。
 func TestFindAppTokenStep(t *testing.T) {
+	// sha 是測試用的 40 碼 commit SHA。
 	const sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	if len(sha) != 40 {
 		t.Fatalf("測試用的 commit SHA 必須是 40 碼，實際是 %d 碼", len(sha))
@@ -781,7 +787,9 @@ func TestAppTokenCheckoutProblems(t *testing.T) {
 
 	// 失敗訊息不能印出 6 位以上的連續數字，也不能印出 token 與 ssh-key 寫死的內容 (可能是憑證本身，不能被印進公開的 log)
 	digits := strings.Repeat("7", 12)
+	// keyMarker 是寫死在 ssh-key 的假私鑰開頭，失敗訊息裡不能出現它。
 	const keyMarker = "-----BEGIN OPENSSH PRIVATE KEY-----"
+	// tokenMarker 是寫死在 token 的假 token，失敗訊息裡不能出現它。
 	const tokenMarker = "ghp_hardcoded_token_marker"
 	leakyToken := stepView{Name: "Create App token " + digits, ID: "app_" + digits, Uses: pinned}
 	leaky := stepView{

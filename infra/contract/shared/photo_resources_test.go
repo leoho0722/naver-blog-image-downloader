@@ -515,6 +515,7 @@ func TestPhotoResourcesFunctionEnvironmentVariables(t *testing.T) {
 func TestPhotoResourcesProductionFunction(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
 	properties := view.properties(t, pythonFunctionID)
+	// what 是失敗訊息裡指出受檢函式的名稱。
 	const what = "正式函式"
 
 	requireFieldNames(t, what, properties, "Architectures", "Code", "Description", "Environment", "EphemeralStorage", "FunctionName", "LoggingConfig", "MemorySize", "PackageType", "Role", "Timeout")
@@ -536,6 +537,7 @@ func TestPhotoResourcesProductionFunction(t *testing.T) {
 func TestPhotoResourcesProductionRole(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
 	role := view.properties(t, pythonRoleID)
+	// what 是失敗訊息裡指出受檢角色的名稱。
 	const what = "正式角色"
 
 	requireFieldNames(t, what, role, "AssumeRolePolicyDocument", "ManagedPolicyArns", "MaxSessionDuration", "Path", "RoleName")
@@ -552,6 +554,7 @@ func TestPhotoResourcesProductionLogGroup(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackProd, nil)
 
 	logGroup := view.properties(t, pythonLogGroupID)
+	// logWhat 是失敗訊息裡指出受檢日誌群組的名稱。
 	const logWhat = "正式日誌群組"
 	requireFieldNames(t, logWhat, logGroup, "LogGroupName", "RetentionInDays")
 	requireString(t, logWhat+" 的 LogGroupName", logGroup["LogGroupName"], "/aws/lambda/"+prodFunctionName)
@@ -591,6 +594,7 @@ func TestPhotoResourcesTestEnvironmentResources(t *testing.T) {
 	view := loadPhotoResources(t, photoResourcesStackTest, nil)
 
 	function := view.properties(t, pythonFunctionID)
+	// functionWhat 是失敗訊息裡指出受檢函式的名稱。
 	const functionWhat = "測試函式"
 	requireFieldNames(t, functionWhat, function, "Architectures", "Code", "Description", "Environment", "EphemeralStorage", "FunctionName", "LoggingConfig", "MemorySize", "PackageType", "Role", "Timeout")
 	requireString(t, functionWhat+" 的 FunctionName", function["FunctionName"], testDerivedFunctionName)
@@ -599,6 +603,7 @@ func TestPhotoResourcesTestEnvironmentResources(t *testing.T) {
 	requireString(t, functionWhat+" 的 Timeout", function["Timeout"], "120")
 
 	role := view.properties(t, pythonRoleID)
+	// roleWhat 是失敗訊息裡指出受檢角色的名稱。
 	const roleWhat = "測試角色"
 	requireFieldNames(t, roleWhat, role, "AssumeRolePolicyDocument", "ManagedPolicyArns", "MaxSessionDuration", "Path", "PermissionsBoundary", "RoleName")
 	requireString(t, roleWhat+" 的 RoleName", role["RoleName"], "${AWS::StackName}-python-photo-parser-role")
@@ -1348,6 +1353,7 @@ func TestPackagerLogGroup(t *testing.T) {
 		t.Run(stack, func(t *testing.T) {
 			view := loadPhotoResources(t, stack, nil)
 			logGroup := view.properties(t, packagerLogGroupID)
+			// what 是失敗訊息裡指出受檢日誌群組的名稱。
 			const what = "打包服務日誌群組"
 
 			requireFieldNames(t, what, logGroup, "LogGroupName", "RetentionInDays")
@@ -1392,6 +1398,7 @@ func TestPackagerRoleDefinition(t *testing.T) {
 		t.Run(stack, func(t *testing.T) {
 			view := loadPhotoResources(t, stack, nil)
 			role := view.properties(t, packagerRoleID)
+			// what 是失敗訊息裡指出受檢角色的名稱。
 			const what = "打包服務角色"
 
 			if stack == photoResourcesStackTest {
@@ -1901,6 +1908,7 @@ func TestJobServiceLogGroup(t *testing.T) {
 		t.Run(stack, func(t *testing.T) {
 			view := loadPhotoResources(t, stack, nil)
 			logGroup := view.properties(t, jobServiceLogGroupID)
+			// what 是失敗訊息裡指出受檢日誌群組的名稱。
 			const what = "任務服務日誌群組"
 
 			requireFieldNames(t, what, logGroup, "LogGroupName", "RetentionInDays")
@@ -1925,6 +1933,7 @@ func TestJobServiceRoleDefinition(t *testing.T) {
 		t.Run(stack, func(t *testing.T) {
 			view := loadPhotoResources(t, stack, nil)
 			role := view.properties(t, jobServiceRoleID)
+			// what 是失敗訊息裡指出受檢角色的名稱。
 			const what = "任務服務角色"
 
 			if stack == photoResourcesStackTest {

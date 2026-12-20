@@ -752,6 +752,7 @@ func TestDeployTestIsNotTriggeredByMerges(t *testing.T) {
 // TestDeployTestPatternRequiresProdStacks 確認判斷 stacks 輸入格式的規則：只有同時要求 prod- 開頭的 stack 與 prod- 開頭的參數檔才算 (見 stackLinePattern)，
 // 允許 test- 的寫法、stack 沒有前綴、參數檔不分環境，或不是合法的正規表示式都不算。
 func TestDeployTestPatternRequiresProdStacks(t *testing.T) {
+	// patternCase 是一個 stacks 輸入格式的案例。
 	type patternCase struct {
 		// name 是案例名稱，只用在失敗訊息。
 		name string
@@ -812,6 +813,7 @@ func TestDeployTestValidatedStackVariables(t *testing.T) {
 		}
 	}
 
+	// template 是 workflow 的樣板，TRIGGERS 與 VALIDATE 由各案例換成自己的內容。
 	const template = `on:
   TRIGGERS
 jobs:
@@ -856,6 +858,7 @@ jobs:
 	}
 	// exitOnMismatch 是標準的檢查寫法：這一行不符合格式就 exit 1。
 	exitOnMismatch := []string{`if ! [[ "$LINE" =~ $STACK_PATTERN ]]; then`, `  echo "格式不符"`, `  exit 1`, `fi`}
+	// syntheticCase 是一個自組 workflow 的案例。
 	type syntheticCase struct {
 		// name 是案例名稱，只用在失敗訊息。
 		name string

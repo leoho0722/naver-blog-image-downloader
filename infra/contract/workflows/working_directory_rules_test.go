@@ -113,7 +113,9 @@ func TestPreCheckoutWorkingDirectoryProblems(t *testing.T) {
 		return step
 	}
 
+	// wantNoDirectory 是 checkout 前的 run 步驟沒有指定工作目錄時，說明裡必須出現的文字。
 	const wantNoDirectory = "排在 checkout 之前，會用 job 預設的工作目錄"
+	// defaultDirectory 是案例裡 job 預設的工作目錄。
 	const defaultDirectory = "apps/web"
 
 	cases := []workingDirectoryCase{

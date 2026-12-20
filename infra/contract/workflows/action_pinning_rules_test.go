@@ -228,6 +228,7 @@ func TestIsWritableJob(t *testing.T) {
 // tag (v10.4.2)、大版本 tag (v10)、分支 (main)、39 碼或 41 碼、大寫十六進位、含非十六進位字元、沒有 @、@ 後面是空的、
 // 名稱只是前綴相似的 actions-xxx/ 與 my-actions/ (不是官方)、docker:// 映像沒有 digest 或 digest 不完整都不通過。
 func TestUnpinnedActionProblems(t *testing.T) {
+	// sha 是測試用的 40 碼 commit SHA，代表以 SHA 固定的正確寫法。
 	const sha = "36300bab3f61b84e19f32b6bd26b7897f3c7e951"
 	if len(sha) != 40 {
 		t.Fatalf("測試用的 commit SHA 必須是 40 碼，實際是 %d 碼", len(sha))
@@ -236,8 +237,11 @@ func TestUnpinnedActionProblems(t *testing.T) {
 	upperDigest := "sha256:" + strings.Repeat("0123456789ABCDEF", 4)
 
 	const (
-		wantSHA    = "必須改成 40 碼小寫十六進位的 commit SHA"
-		wantNoRef  = "沒有寫版本"
+		// wantSHA 是第三方 action 沒以 SHA 固定時，說明裡必須出現的文字。
+		wantSHA = "必須改成 40 碼小寫十六進位的 commit SHA"
+		// wantNoRef 是 uses 沒寫 @ 版本時，說明裡必須出現的文字。
+		wantNoRef = "沒有寫版本"
+		// wantDigest 是 docker:// 映像沒有完整 digest 時，說明裡必須出現的文字。
 		wantDigest = "sha256: 加 64 碼小寫十六進位的 digest"
 	)
 	cases := []stepProblemCase{
@@ -301,6 +305,7 @@ func TestUnpinnedActionProblems(t *testing.T) {
 // TestActionUsagesIn 確認只挑出 uses 以指定前綴 (含 @) 開頭的步驟，依清單順序，並記下 job 名稱、步驟順序 (從 1 開始) 與 uses 的完整內容；
 // 名稱只是前綴相同的其他 action (setup-uv-extra)、run 裡提到的名稱、官方 action 都不算，沒有符合的步驟或沒有任何步驟時是空清單。
 func TestActionUsagesIn(t *testing.T) {
+	// prefix 是要挑出的 action 名稱前綴 (含 @)。
 	const prefix = "astral-sh/setup-uv@"
 	steps := []stepView{
 		{Name: "Checkout code", Uses: "actions/checkout@v6"},
@@ -339,10 +344,14 @@ type actionRefCase struct {
 // 不一致時訊息要列出每一處的 job 名稱。
 func TestActionRefMismatchProblems(t *testing.T) {
 	const (
-		pinned      = "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"
+		// pinned 是以 SHA 固定的寫法，代表各處一致時的正確寫法。
+		pinned = "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"
+		// otherPinned 是以另一個 SHA 固定的寫法，用在只有 SHA 不同的案例。
 		otherPinned = "astral-sh/setup-uv@4f1b3a9d8c2e7a6b5d4c3b2a1f0e9d8c7b6a5f4e"
-		tagged      = "astral-sh/setup-uv@v10.4.2"
-		wantTwo     = "目前有 2 種不同的寫法"
+		// tagged 是以版本 tag 引用的寫法，用在有一處改回 tag 的案例。
+		tagged = "astral-sh/setup-uv@v10.4.2"
+		// wantTwo 是出現兩種寫法時，說明裡必須出現的文字。
+		wantTwo = "目前有 2 種不同的寫法"
 	)
 	// use 回傳指定 job 與步驟順序的使用紀錄，步驟名稱一律是 Set up uv，讓每個案例只寫出 job、順序與 uses
 	use := func(job string, number int, uses string) actionUsage {

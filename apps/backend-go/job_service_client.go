@@ -657,13 +657,19 @@ func isTimeoutErrorCode(errorCode string) bool {
 
 // isTimeoutError 判斷錯誤鏈裡有沒有「回報自己是逾時」的錯誤，例如網路逾時與 SDK 的讀取逾時。
 func isTimeoutError(err error) bool {
-	var timeoutError interface{ Timeout() bool }
+	var timeoutError interface {
+		// Timeout 回報這個錯誤是不是逾時。
+		Timeout() bool
+	}
 	return errors.As(err, &timeoutError) && timeoutError.Timeout()
 }
 
 // isCanceledError 判斷錯誤鏈裡有沒有 SDK 的「已取消」錯誤。
 func isCanceledError(err error) bool {
-	var canceledError interface{ CanceledError() bool }
+	var canceledError interface {
+		// CanceledError 回報這個錯誤是不是 SDK 的「已取消」。
+		CanceledError() bool
+	}
 	return errors.As(err, &canceledError) && canceledError.CanceledError()
 }
 

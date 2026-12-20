@@ -620,6 +620,7 @@ func TestBackendCDGroupProblems(t *testing.T) {
 	conditions := strings.Join(mainPushSourceClauses, " && ")
 	reversed := slices.Clone(mainPushSourceClauses)
 	slices.Reverse(reversed)
+	// skipped 是不合格的 run 使用的 concurrency group，帶 github.run_id，每次 run 都不同。
 	const skipped = "format('backend-cd-skipped-{0}', github.run_id)"
 
 	cases := []backendCDGroupCase{

@@ -14,7 +14,9 @@ import (
 // TestValidatePhotoParserSettingsReportsErrorCategory 驗證各種設定錯誤會得到對應的分類，錯誤文字不含金鑰，
 // 沒有分類的錯誤歸為 unknown，被包裝過的設定錯誤也能取出分類。
 func TestValidatePhotoParserSettingsReportsErrorCategory(t *testing.T) {
+	// model 是符合規則的模型名稱，給只想測其他設定錯誤的案例使用。
 	const model = "claude-sonnet-5-5"
+	// hosts 是核准清單裡的圖片主機，給只想測其他設定錯誤的案例使用。
 	const hosts = "postfiles.pstatic.net"
 	cases := []struct {
 		// name 是這個情境的說明，也是子測試的名稱。

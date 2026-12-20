@@ -254,6 +254,7 @@ func TestNormalizeBlogURLCanonicalizesSupportedArticleForms(t *testing.T) {
 // 四種常見的 Naver 分享網址都要正規化成同一個文章網址，並以它呼叫任務服務的 create。
 // spectra-scenario: backend-ai-photo-parser / Accept common Naver share URL forms / Normalize supported article URLs
 func TestSubmitNormalizesSupportedArticleURLForms(t *testing.T) {
+	// jobID 是送出提交時帶的 Idempotency-Key，也就是建立的任務 ID。
 	const jobID = "00000000-0000-4000-8000-000000000001"
 	cases := []struct {
 		// name 是子測試名稱，說明這個案例的網址寫法。
@@ -375,6 +376,7 @@ func TestNormalizeBlogURLMatchesSharedCases(t *testing.T) {
 // 部落格首頁、缺少或重複的文章參數，以及放寬格式後仍須擋下的主機、通訊協定、連接埠與路徑花招，都回 400 且不呼叫任務服務。
 // spectra-scenario: backend-ai-photo-parser / Reject an invalid article URL
 func TestSubmitRejectsNonArticleAndUnsafeURLShapesWithBadRequest(t *testing.T) {
+	// jobID 是送出提交時帶的 Idempotency-Key，也就是建立的任務 ID。
 	const jobID = "00000000-0000-4000-8000-000000000001"
 	cases := []struct {
 		// name 是子測試名稱，說明這個案例為什麼不是合法的單篇文章網址。
@@ -430,6 +432,7 @@ func TestSubmitRejectsNonArticleAndUnsafeURLShapesWithBadRequest(t *testing.T) {
 // spectra-scenario: backend-ai-photo-parser / Reject the spellings that the Web rejects
 // spectra-scenario: backend-ai-photo-parser / Reject the spellings that the Web rejects / spellings that Go accepted before the rule was shared
 func TestSubmitRejectsSpellingsThatTheWebRejects(t *testing.T) {
+	// jobID 是送出提交時帶的 Idempotency-Key，也就是建立的任務 ID。
 	const jobID = "00000000-0000-4000-8000-000000000001"
 	cases := []struct {
 		// name 是子測試名稱，說明這個案例的網址為什麼被拒絕。
