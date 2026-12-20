@@ -1,4 +1,4 @@
-"""打包規則：快取能不能重用、建立並派送打包、查詢打包狀態、不能打包時的拒絕訊息
+"""打包規則：快取能不能重用、建立並派送打包、查詢打包狀態（含把過了期限的打包收斂成失敗）、不能打包時的拒絕訊息
 
 這個模組只管「打包該怎麼處理」，不決定 HTTP 狀態碼；規則的結果以回傳值或具名例外回報，
 由入口（routes）對應成 HTTP 回應。打包文件、快取索引與 ZIP 怎麼存、存在哪裡，都交給 packager.repository。
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import helper
 from data_models import JobStatus, PackageStatus
 from jobs import client as job_client
-from packager import repository, selection
+from packager import error_codes, repository, selection
 from workers import invoke_async
 
 # AI 任務還沒完成（處理中、讀不到或無法判斷）而不能打包時，給使用者看的訊息
@@ -41,6 +41,17 @@ _DEFAULT_FAILED_MESSAGE = "打包失敗"
 # 改這個值或打包服務函式的執行時限時，infra/contract/shared 的合約測試會檢查兩者的關係；
 # 合約測試以文字讀取下面這一行，所以它必須單獨一行、寫成整數字面值，不加型別註記與行尾註解
 PACKAGE_LIFETIME_SECONDS = 180
+
+# 把過了期限的打包收斂成失敗時，讀取、判斷、條件寫入這一輪最多嘗試的次數：
+# 寫入被別人搶先（打包在讀取之後被更新）就重讀重判，次數用完仍被搶先時不拋錯，改回答最後一次讀到的打包。
+# 比照 jobs.service 的 _WRITE_ATTEMPTS，兩邊各自定義，打包服務不匯入任務規則
+_WRITE_ATTEMPTS = 3
+
+# 打包過了期限被收斂成失敗時印出的紀錄事件名稱：和打包 worker 失敗時印的事件名稱相同，維運用同一個查詢就能看到所有打包失敗
+_PACKAGE_FAILED_EVENT = "package_failed"
+
+# 打包過了期限被收斂成失敗時，紀錄裡 error_type 的值：這種失敗不是例外造成的，所以用固定字串，不是例外的類別名稱
+_DEADLINE_EXCEEDED_ERROR_TYPE = "PackageDeadlineExceeded"
 
 
 class InvalidIndicesError(Exception):
@@ -238,8 +249,110 @@ def request_package(job_id: str, indices: list[int] | None, context) -> PackageR
     return PackageRequestResult(cached=False, package=view)
 
 
+def _deadline_reached(package: dict, now: int) -> bool:
+    """判斷打包是否已經到了期限而且還在處理中，要被收斂成失敗；查詢狀態與打包 worker 共用同一套判斷
+
+    要同時滿足三件事：打包的狀態是處理中、expires_at 是整數（布林值不算整數，小數、字串也不算）、
+    現在時間（整數秒）大於或等於 expires_at。狀態不是處理中的打包（已完成、已失敗）照存放的內容回答，
+    不看 expires_at；沒有整數 expires_at 的打包（例如這個欄位出現之前建立的打包）不收斂，照舊回答。
+
+    Args:
+        package (dict): 讀到的打包文件
+        now (int): 現在時間（UTC 整數秒）；布林值與小數都不收，呼叫端要自己取整數秒，避免差一秒的判斷默默通過
+
+    Returns:
+        bool: 處理中而且已到期限時為 True，其餘情況為 False
+
+    Raises:
+        TypeError: package 不是 dict，或 now 不是整數（布林值不算整數）時，這是呼叫端寫錯，不會默默回答「沒到期限」
+    """
+    if not isinstance(package, dict):
+        raise TypeError(f"package 必須是 dict，不能是 {type(package).__name__}")
+    if isinstance(now, bool) or not isinstance(now, int):
+        raise TypeError(f"now 必須是整數秒，不能是 {type(now).__name__}")
+
+    if package.get("status") != PackageStatus.PROCESSING:
+        return False
+
+    expires_at = package.get("expires_at")
+    if isinstance(expires_at, bool) or not isinstance(expires_at, int):
+        return False
+
+    return now >= expires_at
+
+
+def _settle_expired_package(package_id: str, package: dict, *, etag: str, now: int) -> dict:
+    """把讀到的、已到期限的處理中打包收斂成失敗：以讀取時的 ETag 條件寫入，成功後才印一行 package_failed
+
+    寫入的文件是讀到的打包文件複製一份，只改三個欄位：狀態改成失敗、結果改成逾時的固定訊息（錯誤代碼 1004）、
+    updated_at 改成現在時間；其他欄位（包括之後加進打包文件的欄位）原樣保留。寫入被別人搶先時（打包在讀取之後已被更新，
+    例如 worker 已經寫入結果）不寫、不印紀錄，讓 ConditionalWriteConflict 往外拋，由呼叫端的重試迴圈重讀重判。
+    打包還沒到期限就呼叫它是呼叫端寫錯，會直接拋出 ValueError，不會把還在處理中的打包寫成失敗。
+
+    Args:
+        package_id (str): 打包任務 ID
+        package (dict): 讀到的打包文件，必須是處理中而且已到期限（_deadline_reached 為真）
+        etag (str): 讀取這份打包文件時取得的 ETag；只能用關鍵字傳入，避免和同為字串的 package_id 放反
+        now (int): 現在時間（UTC 整數秒），同時是到期判斷與 updated_at 用的時間；只能用關鍵字傳入
+
+    Returns:
+        dict: 已寫入 S3 的失敗打包文件
+
+    Raises:
+        TypeError: package 不是 dict，或 now 不是整數（布林值不算整數）時，什麼都沒有寫入
+        ValueError: 打包不是「處理中而且已到期限」時，什麼都沒有寫入；etag 是空的時也會拋出（由儲存層檢查），同樣什麼都沒有寫入
+        repository.ConditionalWriteConflict: 打包在讀取之後已被別人更新，文件保持別人更新後的樣子，不會被覆蓋，也沒有印紀錄
+    """
+    if not _deadline_reached(package, now):
+        raise ValueError("打包還沒到期限，或已不是處理中，不能收斂成失敗")
+
+    deadline_code = int(error_codes.PackagingErrorCode.DEADLINE_EXCEEDED)
+
+    settled = dict(package)
+    settled["status"] = PackageStatus.FAILED
+    settled["result"] = {"error": error_codes.packaging_failure_message(deadline_code)}
+    settled["updated_at"] = now
+    repository.write_package_if_match(package_id, settled, etag)
+
+    # 寫入成功才印紀錄：被搶先的那一次沒有把打包收斂成失敗，不能先宣告失敗。不受 DEBUG_MODE 影響，一定會印出
+    helper.log_event(
+        {
+            "event": _PACKAGE_FAILED_EVENT,
+            "package_id": package_id,
+            "job_id": package.get("job_id"),
+            "error_type": _DEADLINE_EXCEEDED_ERROR_TYPE,
+            "error_code": deadline_code,
+            "error_meaning": error_codes.packaging_error_meaning(deadline_code),
+        }
+    )
+    return settled
+
+
+def _answer_with_package(package_id: str, package: dict) -> PackageView:
+    """把一份打包文件整理成對外呈現的樣貌；已完成的打包另外新簽發下載網址
+
+    Args:
+        package_id (str): 打包任務 ID
+        package (dict): 打包文件
+
+    Returns:
+        PackageView: 對外呈現的打包任務樣貌
+    """
+    download_url = None
+    if package["status"] == PackageStatus.COMPLETED:
+        download_url = repository.download_url(package_id)
+    return _package_view(package_id, package, download_url=download_url)
+
+
 def get_status(package_id: str) -> PackageView:
     """查詢打包任務的狀態與結果；已完成時會帶上新產生的預先簽名下載網址
+
+    讀到處理中、expires_at 是整數而且已到期限的打包時，先把它收斂成失敗（錯誤代碼 1004）再回答，
+    這樣 worker 沒有結束打包（例如被系統停掉）時，使用者也不會一直看到處理中。收斂的寫入以讀取時的 ETag 條件寫入：
+    被別人搶先（通常是 worker 剛寫入結果）就重讀重判，最多 _WRITE_ATTEMPTS 次，重讀到的通常已是 worker 的結果，照它回答。
+    次數用完仍被搶先時不拋錯，回答最後一次讀到的打包，下一次輪詢會再試；這和任務狀態查詢（回 503）不同，
+    因為打包狀態由 Web 每 3 秒輪詢，回答處理中不會造成錯誤的結果，不必讓使用者看到錯誤。
+    沒有整數 expires_at 的打包、狀態不是處理中的打包，都照存放的內容回答，不收斂。
 
     Args:
         package_id (str): 打包任務 ID
@@ -248,13 +361,25 @@ def get_status(package_id: str) -> PackageView:
         PackageView: 對外呈現的打包任務樣貌
 
     Raises:
-        PackageNotFoundError: 查不到這個打包任務時
+        PackageNotFoundError: 查不到這個打包任務時（包括收斂被搶先、重讀時打包已經不見）
     """
-    package = repository.get_package(package_id)
-    if not package:
-        raise PackageNotFoundError(f"打包任務不存在: {package_id}")
+    last_read = None
+    for _ in range(_WRITE_ATTEMPTS):
+        package, etag = repository.read_package_with_etag(package_id)
+        if not package:
+            raise PackageNotFoundError(f"打包任務不存在: {package_id}")
+        last_read = package
 
-    download_url = None
-    if package["status"] == PackageStatus.COMPLETED:
-        download_url = repository.download_url(package_id)
-    return _package_view(package_id, package, download_url=download_url)
+        now = int(time.time())
+        if not _deadline_reached(package, now):
+            return _answer_with_package(package_id, package)
+
+        try:
+            settled = _settle_expired_package(package_id, package, etag=etag, now=now)
+        except repository.ConditionalWriteConflict:
+            # 被別人搶先：這次的判斷已經過時，進下一次重讀重判
+            continue
+        return _answer_with_package(package_id, settled)
+
+    # 每一次寫入都被搶先：不拋錯，回答最後一次讀到的打包，下一次輪詢會再試
+    return _answer_with_package(package_id, last_read)
