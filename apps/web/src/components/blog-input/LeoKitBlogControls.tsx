@@ -5,51 +5,53 @@ import "@leoho0722/leokit/tokens.css";
 import "@leoho0722/leokit/leokit.css";
 import "./leokit-blog-controls.css";
 
+/** LeoKitBlogControls 從外層表單收到的文字、狀態與回呼 */
 type LeoKitBlogControlsProps = {
-  // 網址輸入框目前的內容（受控值，以這個為準）
+  /** 網址輸入框目前的內容（受控值，以這個為準） */
   value: string;
-  // 使用者在輸入框打字時呼叫，參數是目前整段文字
+  /** 使用者在輸入框打字時呼叫，參數是目前整段文字 */
   onValueChange: (value: string) => void;
-  // 輸入框本體的 id，讓表單裡的隱藏 <label htmlFor> 能指到它
+  /** 輸入框本體的 id，讓表單裡的隱藏 <label htmlFor> 能指到它 */
   inputId: string;
-  // 輸入框的欄位名稱（螢幕報讀器會唸的文字）
+  /** 輸入框的欄位名稱（螢幕報讀器會唸的文字） */
   inputLabel: string;
-  // 輸入框沒有內容時顯示的格式提示
+  /** 輸入框沒有內容時顯示的格式提示 */
   placeholder: string;
-  // 錯誤訊息元素的 id，有錯誤訊息時輸入框用 aria-describedby 指向它
+  /** 錯誤訊息元素的 id，有錯誤訊息時輸入框用 aria-describedby 指向它 */
   errorId: string;
-  // 輸入框本身有問題（沒填或格式不對）時為 true，輸入框會標成錯誤狀態
+  /** 輸入框本身有問題（沒填或格式不對）時為 true，輸入框會標成錯誤狀態 */
   hasInputError: boolean;
-  // 畫面上是否正顯示錯誤訊息；為 true 時輸入框才會關聯到 errorId
+  /** 畫面上是否正顯示錯誤訊息；為 true 時輸入框才會關聯到 errorId */
   hasErrorMessage: boolean;
-  // 請求進行中時為 true，輸入框、兩個按鈕與開關全部停用
+  /** 請求進行中時為 true，輸入框、兩個按鈕與開關全部停用 */
   disabled: boolean;
-  // 「貼上」按鈕的文字
+  /** 「貼上」按鈕的文字 */
   pasteLabel: string;
-  // 使用者按下「貼上」時呼叫
+  /** 使用者按下「貼上」時呼叫 */
   onPaste: () => void;
-  // 「擷取圖片」按鈕目前該顯示的文字（請求進行中時是「擷取中」的文字）
+  /** 「擷取圖片」按鈕目前該顯示的文字（請求進行中時是「擷取中」的文字） */
   fetchLabel: string;
-  // 「使用 AI 解析」開關的文字
+  /** 「使用 AI 解析」開關的文字 */
   aiPhotoParserLabel: string;
-  // 「使用 AI 解析」開關目前是否開啟
+  /** 「使用 AI 解析」開關目前是否開啟 */
   aiPhotoParserEnabled: boolean;
-  // 使用者切換開關時呼叫，參數是切換後是否開啟
+  /** 使用者切換開關時呼叫，參數是切換後是否開啟 */
   onAiPhotoParserChange: (enabled: boolean) => void;
-  // 目前畫面實際是亮色還是暗色，LeoKit 元件依此套用對應的配色
+  /** 目前畫面實際是亮色還是暗色，LeoKit 元件依此套用對應的配色 */
   resolvedScheme: "light" | "dark";
 };
 
+/** effect 建立並放進容器的 LeoKit 元件，之後每次渲染都靠這份參照同步狀態 */
 type MountedControls = {
-  // LeoKit 輸入框的外層容器，錯誤狀態的樣式加在這一層
+  /** LeoKit 輸入框的外層容器，錯誤狀態的樣式加在這一層 */
   field: HTMLDivElement;
-  // 輸入框本體，網址內容與各種原生屬性都設在這裡
+  /** 輸入框本體，網址內容與各種原生屬性都設在這裡 */
   input: HTMLInputElement;
-  // 「貼上」按鈕
+  /** 「貼上」按鈕 */
   pasteButton: HTMLButtonElement;
-  // 「擷取圖片」按鈕，type 為 submit，按下會送出外層表單
+  /** 「擷取圖片」按鈕，type 為 submit，按下會送出外層表單 */
   fetchButton: HTMLButtonElement;
-  // 「使用 AI 解析」開關，每個建置都會建立
+  /** 「使用 AI 解析」開關，每個建置都會建立 */
   toggle: HTMLButtonElement;
 };
 

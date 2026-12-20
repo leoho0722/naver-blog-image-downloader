@@ -5,12 +5,14 @@ import { describe, expect, it, vi } from "vitest";
 import PhotoCard from "../../../components/gallery/PhotoCard";
 import type { PhotoEntity } from "../../../lib/api/types";
 
+/** 卡片測試用的照片 */
 const PHOTO: PhotoEntity = {
   id: "test-1",
   url: "https://img.example.com/1.jpg",
   filename: "1.jpg",
 };
 
+/** 渲染一張照片卡片；沒指定的參數用預設值（第一張、不在選取模式、未選取、回呼是空的 mock） */
 function renderCard(
   overrides: Partial<{
     index: number;

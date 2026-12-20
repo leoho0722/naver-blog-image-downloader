@@ -12,6 +12,7 @@ import {
   type FetchError,
 } from "../../../lib/stores/use-blog-input-store";
 
+/** 模擬 react-i18next 時用的設定：目前語系、要不要改讀真實翻譯，以及各語系的翻譯；各測試可以直接改它 */
 const mockI18n = vi.hoisted(() => ({
   // 目前模擬的語系
   locale: "zh-TW" as "zh-TW" | "en" | "ja" | "ko",
@@ -80,31 +81,33 @@ afterEach(() => {
   mockI18n.useRealTraditionalChineseMessages = false;
 });
 
-// 測試用的文章網址（與規格範例相同）
+/** 測試用的文章網址（與規格範例相同） */
 const ARTICLE_URL = "https://blog.naver.com/user/12345";
 
-// 一般任務（Python 解析）提交的 API 路徑（相對於 API_BASE_URL）
+/** 一般任務（Python 解析）提交的 API 路徑（相對於 API_BASE_URL） */
 const PYTHON_ROUTE = "/api/photos";
 
-// 查詢任務狀態的 API 路徑前綴（相對於 API_BASE_URL），後面接任務編號
+/** 查詢任務狀態的 API 路徑前綴（相對於 API_BASE_URL），後面接任務編號 */
 const JOB_STATUS_ROUTE = "/api/jobs";
 
-// 瀏覽器在網路錯誤時丟出的原文，畫面上不應該出現
+/** 瀏覽器在網路錯誤時丟出的原文，畫面上不應該出現 */
 const BROWSER_NETWORK_ERROR_TEXT = "Failed to fetch";
 
-// 後端回報的錯誤字串（與規格範例相同：被拒絕的文章網址）
+/** 後端回報的錯誤字串（與規格範例相同：被拒絕的文章網址） */
 const SERVER_ERROR_MESSAGE = "請貼上單篇 Naver 部落格文章的網址。";
 
-// 一種失敗類型與它在 en 語系預期顯示的訊息
+/** 一種失敗類型與它在 en 語系預期顯示的訊息 */
 interface LocalizedErrorCase {
-  // 失敗類型（store 保存的錯誤類型），同時是測試案例名稱的一部分
+  /** 失敗類型（store 保存的錯誤類型），同時是測試案例名稱的一部分 */
   type: FetchError["type"];
-  // 警示區預期顯示的英文訊息（取自 en.json 的真實翻譯）
+  /** 警示區預期顯示的英文訊息（取自 en.json 的真實翻譯） */
   expectedMessage: string;
 }
 
-// 沒有後端字串時的五種失敗類型，與規格範例前五列的對應：
-// 網路錯誤、請求逾時、HTTP 503 重試後仍失敗、HTTP 500、其他失敗（如非 JSON 的 404）
+/**
+ * 沒有後端字串時的五種失敗類型，與規格範例前五列的對應：
+ * 網路錯誤、請求逾時、HTTP 503 重試後仍失敗、HTTP 500、其他失敗（如非 JSON 的 404）
+ */
 const LOCALIZED_ERROR_CASES: LocalizedErrorCase[] = [
   { type: "networkError", expectedMessage: en.errorNetworkError },
   { type: "timeout", expectedMessage: en.errorTimeout },
@@ -113,31 +116,33 @@ const LOCALIZED_ERROR_CASES: LocalizedErrorCase[] = [
   { type: "unknown", expectedMessage: en.errorGeneric },
 ];
 
-// 取得網址輸入框
+/** 取得網址輸入框 */
 function getUrlInput() {
   return screen.getByRole("textbox");
 }
 
-// 取得 LeoKit 的「使用 AI 解析」開關（每個建置都有）
+/** 取得 LeoKit 的「使用 AI 解析」開關（每個建置都有） */
 function getLeoKitToggle(name = "使用 AI 解析") {
   return screen.getByRole("switch", { name });
 }
 
-// 假 fetch 記錄下來的一次請求
+/** 假 fetch 記錄下來的一次請求 */
 interface RecordedRequest {
-  // HTTP 方法：提交文章是 POST，輪詢任務狀態是 GET
+  /** HTTP 方法：提交文章是 POST，輪詢任務狀態是 GET */
   method: string;
-  // 請求路徑（相對於 API_BASE_URL），例如 /api/photos、/api/photos/agent 或 /api/jobs/{job_id}
+  /** 請求路徑（相對於 API_BASE_URL），例如 /api/photos、/api/photos/agent 或 /api/jobs/{job_id} */
   path: string;
-  // 請求內容（JSON）；GET 請求沒有內容，所以是 null
+  /** 請求內容（JSON）；GET 請求沒有內容，所以是 null */
   body: Record<string, unknown> | null;
-  // Idempotency-Key 標頭的值；請求沒有帶這個標頭時為 null
+  /** Idempotency-Key 標頭的值；請求沒有帶這個標頭時為 null */
   idempotencyKey: string | null;
 }
 
-// 建立會記錄每個請求的假 fetch。
-// 提交文章（POST，Python 或 AI 路徑）依路徑回不同的任務編號，
-// 輪詢任務狀態（GET）一律回「失敗」，讓表單輪詢一次就結束並解除鎖定
+/**
+ * 建立會記錄每個請求的假 fetch。
+ * 提交文章（POST，Python 或 AI 路徑）依路徑回不同的任務編號，
+ * 輪詢任務狀態（GET）一律回「失敗」，讓表單輪詢一次就結束並解除鎖定
+ */
 function createRecordingFetch(requests: RecordedRequest[]) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input).slice(API_BASE_URL.length);
@@ -167,17 +172,17 @@ function createRecordingFetch(requests: RecordedRequest[]) {
   });
 }
 
-// 取出提交文章的請求（POST）
+/** 取出提交文章的請求（POST） */
 function submissionsOf(requests: RecordedRequest[]) {
   return requests.filter((request) => request.method === "POST");
 }
 
-// 取出輪詢任務狀態的請求（GET）
+/** 取出輪詢任務狀態的請求（GET） */
 function statusRequestsOf(requests: RecordedRequest[]) {
   return requests.filter((request) => request.method === "GET");
 }
 
-// 按下「擷取圖片」並推進假時間，讓表單送出請求、輪詢一次後結束
+/** 按下「擷取圖片」並推進假時間，讓表單送出請求、輪詢一次後結束 */
 async function submitAndPollOnce(
   fetchMock: ReturnType<typeof createRecordingFetch>,
 ) {

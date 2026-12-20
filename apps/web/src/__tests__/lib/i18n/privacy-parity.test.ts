@@ -13,8 +13,10 @@ import zhTW from "../../../lib/i18n/messages/zh-TW.json";
  * 另外 sections 陣列的長度與 id 順序必須完全相同，避免跨語系對照錯位。
  */
 
+/** 一個語系的翻譯 JSON（巢狀物件） */
 type Locale = Record<string, unknown>;
 
+/** 把巢狀的翻譯物件攤平成「a.b.c」形式的鍵清單 */
 function flattenKeys(obj: Locale, prefix = ""): string[] {
   const keys: string[] = [];
   for (const [key, value] of Object.entries(obj)) {
@@ -28,18 +30,24 @@ function flattenKeys(obj: Locale, prefix = ""): string[] {
   return keys;
 }
 
+/** 取出某個 namespace（例如 privacy）底下的所有鍵 */
 function keysUnder(obj: Locale, namespace: string): string[] {
   return flattenKeys(obj).filter(
     (k) => k === namespace || k.startsWith(`${namespace}.`),
   );
 }
 
+/** 隱私政策翻譯裡的一個段落 */
 interface PrivacySection {
+  /** 段落的識別碼，四個語系的順序必須相同 */
   id: string;
+  /** 段落標題 */
   title: string;
+  /** 段落內文：一段文字，或分成多段的文字清單 */
   body: string | string[];
 }
 
+/** 取出某個語系隱私政策的段落清單 */
 function getSections(locale: Locale): PrivacySection[] {
   const privacy = locale.privacy as { sections: PrivacySection[] };
   return privacy.sections;

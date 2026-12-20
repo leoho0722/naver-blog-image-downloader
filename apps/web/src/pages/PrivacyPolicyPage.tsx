@@ -4,6 +4,28 @@ import PrivacyPolicySection from "../components/privacy/PrivacyPolicySection";
 import { PRIVACY_POLICY_LAST_UPDATED } from "../lib/config/privacy-policy";
 import { usePageMeta } from "../lib/hooks/use-page-meta";
 
+/** 由 i18n 讀出的單一章節結構，對應 `privacy.sections[]` */
+interface PrivacySection {
+  /** 章節的穩定 id，用在標題的錨點 */
+  id: string;
+  /** 章節標題 */
+  title: string;
+  /** 章節內文：字串是一段，字串陣列是每項一段 */
+  body: string | string[];
+}
+
+/** 由 i18n 讀出的 contact 區塊結構，對應 `privacy.contact.*` */
+interface PrivacyContact {
+  /** 聯絡方式區塊的標題 */
+  title: string;
+  /** 聯絡方式的說明文字 */
+  body: string;
+  /** GitHub Issues 連結的文字 */
+  issueLinkLabel: string;
+  /** GitHub Issues 的網址 */
+  issueUrl: string;
+}
+
 /**
  * PrivacyPolicyPage——掛於 PublicLayout 下的 `/privacy` 頁面。
  *
@@ -17,22 +39,6 @@ import { usePageMeta } from "../lib/hooks/use-page-meta";
  * 頁面刻意不顯示 Web 版號：使用者進入此頁是為了瀏覽隱私政策，
  * 與 Web App 版號無直接相關；版號資訊統一顯示在 App Layout 的 header。
  */
-
-/** 由 i18n 讀出的單一章節結構，對應 `privacy.sections[]` */
-interface PrivacySection {
-  id: string;
-  title: string;
-  body: string | string[];
-}
-
-/** 由 i18n 讀出的 contact 區塊結構，對應 `privacy.contact.*` */
-interface PrivacyContact {
-  title: string;
-  body: string;
-  issueLinkLabel: string;
-  issueUrl: string;
-}
-
 export default function PrivacyPolicyPage() {
   const { t } = useTranslation();
 

@@ -3,13 +3,24 @@ import {
   type AppLocale,
 } from "../../lib/stores/use-settings-store";
 
-const LOCALES: { value: AppLocale; label: string }[] = [
+/** 語言清單的選項，依畫面上由上到下的順序排列 */
+const LOCALES: {
+  /** 選了這個選項後要套用的語系 */
+  value: AppLocale;
+  /** 選項上顯示的語言名稱 */
+  label: string;
+}[] = [
   { value: "zh-TW", label: "繁體中文" },
   { value: "en", label: "English" },
   { value: "ja", label: "日本語" },
   { value: "ko", label: "한국어" },
 ];
 
+/**
+ * 設定抽屜裡的語言清單，目前選中的語言會打勾。
+ *
+ * 目前只有 SettingsDrawer 用到它，而 SettingsDrawer 已經沒有畫面使用。
+ */
 export default function LanguageSwitcher() {
   const { locale, updateLocale } = useSettingsStore();
 

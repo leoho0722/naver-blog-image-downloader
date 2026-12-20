@@ -4,6 +4,11 @@ import { Link } from "react-router-dom";
 
 import ThemeLocaleControls from "../layout/ThemeLocaleControls";
 
+/**
+ * 公開頁面共用的頂部導覽列：左邊是回到介紹頁的網站名稱，右邊是語言與主題切換。
+ *
+ * 導覽列固定在頂端，頁面往下捲動後加上陰影，和底下的內容分出層次。
+ */
 export default function IntroNav() {
   const { t } = useTranslation();
   const [scrolled, setScrolled] = useState(false);

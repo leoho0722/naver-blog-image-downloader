@@ -3,11 +3,19 @@ import { useEffect, useRef } from "react";
 import LanguageSwitcher from "./LanguageSwitcher";
 import ThemeSwitcher from "./ThemeSwitcher";
 
+/** SettingsDrawer 收到的開關狀態與關閉回呼 */
 interface SettingsDrawerProps {
+  /** 抽屜是否打開；為 false 時什麼都不渲染 */
   open: boolean;
+  /** 使用者按遮罩或 Esc 要關閉抽屜時呼叫 */
   onClose: () => void;
 }
 
+/**
+ * 從畫面側邊滑出的設定抽屜，裡面有主題與語言設定。
+ *
+ * 目前沒有畫面使用這個元件：Web App 的設定改由頁首的 AppHeaderControls 提供。
+ */
 export default function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
   const panelRef = useRef<HTMLDivElement>(null);
 

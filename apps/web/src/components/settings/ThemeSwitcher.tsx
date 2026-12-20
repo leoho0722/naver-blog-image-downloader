@@ -3,12 +3,23 @@ import {
   type ThemeMode,
 } from "../../lib/stores/use-settings-store";
 
-const THEMES: { value: ThemeMode; label: string }[] = [
+/** 主題選項，依畫面上由左到右的順序排列 */
+const THEMES: {
+  /** 選了這個選項後要套用的主題 */
+  value: ThemeMode;
+  /** 選項上顯示的文字 */
+  label: string;
+}[] = [
   { value: "system", label: "系統" },
   { value: "light", label: "亮色" },
   { value: "dark", label: "暗色" },
 ];
 
+/**
+ * 設定抽屜裡的三段式主題選擇（系統、亮色、暗色）。
+ *
+ * 目前只有 SettingsDrawer 用到它，而 SettingsDrawer 已經沒有畫面使用。
+ */
 export default function ThemeSwitcher() {
   const { theme, updateTheme } = useSettingsStore();
 

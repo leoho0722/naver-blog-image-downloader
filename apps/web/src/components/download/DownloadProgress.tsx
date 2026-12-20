@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { useModalDialog } from "../../lib/hooks/use-modal-dialog";
 import { useDownloadStore } from "../../lib/stores/use-download-store";
 
+/** DownloadProgress 從 GalleryPage 收到的參數 */
 interface DownloadProgressProps {
   /** 對話框關閉後呼叫（按確定／關閉，或打包結束後按 Esc），用來把下載狀態清回 idle */
   onClose: () => void;

@@ -10,6 +10,12 @@ import type { FetchResult, PhotoEntity } from "../lib/api/types";
 import { useDownloadStore } from "../lib/stores/use-download-store";
 import { useGalleryStore } from "../lib/stores/use-gallery-store";
 
+/**
+ * 相簿頁：顯示擷取到的照片，提供選取、檢視大圖與打包下載。
+ *
+ * 從首頁導過來時，照片放在導覽的 state 裡，載入 gallery store；
+ * 直接打開網址或重新整理時 store 裡沒有這個相簿，就導回首頁（無法還原相簿狀態）。
+ */
 export default function GalleryPage() {
   const { t } = useTranslation();
   const location = useLocation();

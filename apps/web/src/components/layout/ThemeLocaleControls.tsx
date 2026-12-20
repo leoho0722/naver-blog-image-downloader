@@ -10,6 +10,9 @@ import {
 import { useColorScheme } from "../../lib/hooks/use-color-scheme";
 import { useSettingsStore } from "../../lib/stores/use-settings-store";
 
+/**
+ * 公開頁面導覽列上的語言與主題切換：四個語言按鈕，加上一個在亮色與暗色之間切換的主題鈕。
+ */
 export default function ThemeLocaleControls() {
   const { t } = useTranslation();
   const { locale, updateTheme, updateLocale } = useSettingsStore();

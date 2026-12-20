@@ -17,6 +17,7 @@ vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 
+/** 沒有任何照片的擷取結果 */
 const EMPTY_RESULT: FetchResult = {
   photos: [],
   blogId: "sample-post",
@@ -25,6 +26,7 @@ const EMPTY_RESULT: FetchResult = {
   failureDownloads: 0,
 };
 
+/** 有兩張照片的擷取結果 */
 const PHOTO_RESULT: FetchResult = {
   photos: [
     { id: "photo-0", url: "https://img.example/0.jpg", filename: "first.jpg" },
@@ -36,6 +38,7 @@ const PHOTO_RESULT: FetchResult = {
   failureDownloads: 0,
 };
 
+/** 和 PHOTO_RESULT 同一篇文章、但照片換成另一張的擷取結果，用來模擬重新擷取同一篇 */
 const UPDATED_PHOTO_RESULT: FetchResult = {
   ...PHOTO_RESULT,
   photos: [
@@ -47,11 +50,13 @@ const UPDATED_PHOTO_RESULT: FetchResult = {
   ],
 };
 
+/** 把目前的路徑顯示在畫面上，讓測試確認有沒有被導回首頁 */
 function CurrentPath() {
   const location = useLocation();
   return <output data-testid="current-path">{location.pathname}</output>;
 }
 
+/** 相簿頁加上三個按鈕：導到兩種擷取結果，以及回到上一頁，用來測試同一個網址換了結果時的行為 */
 function RouteSwitchControls() {
   const navigate = useNavigate();
 
@@ -88,6 +93,7 @@ function RouteSwitchControls() {
   );
 }
 
+/** 以指定的路徑與導覽 state 渲染相簿頁（也可以換成別的元件），/app 渲染成代表首頁的佔位元素 */
 function renderGallery(path: string, state?: unknown, page = <GalleryPage />) {
   const entry = state === undefined ? path : { pathname: path, state };
 

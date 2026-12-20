@@ -3,11 +3,13 @@ import type { AppLocale, ThemeMode } from "../stores/use-settings-store";
 /** 畫面實際呈現的配色；「系統」模式會依作業系統的設定解析成其中一種 */
 export type ColorScheme = "light" | "dark";
 
+/** 設定浮層三個主題選項文字的翻譯鍵 */
 type ThemeLabelKey =
   | "settingsThemeSystem"
   | "settingsThemeLight"
   | "settingsThemeDark";
 
+/** 頁首快切鈕無障礙名稱的翻譯鍵 */
 type QuickToggleLabelKey = "settingsSwitchToDark" | "settingsSwitchToLight";
 
 /** 公開頁導覽列主題鈕的圖示：顯示「目前看到的是亮色還是暗色」 */
@@ -33,6 +35,7 @@ export const QUICK_TOGGLE_LABEL_KEYS: Record<ColorScheme, QuickToggleLabelKey> =
     dark: "settingsSwitchToLight",
   };
 
+/** 語言的縮寫，用於公開頁導覽列上空間較小的語言按鈕 */
 export const LOCALE_LABELS: Record<AppLocale, string> = {
   "zh-TW": "繁中",
   en: "EN",
@@ -48,6 +51,7 @@ export const LOCALE_FULL_LABELS: Record<AppLocale, string> = {
   ko: "한국어",
 };
 
+/** 網站支援的語系，依畫面上的排列順序 */
 export const LOCALES: AppLocale[] = ["zh-TW", "en", "ja", "ko"];
 
 /**

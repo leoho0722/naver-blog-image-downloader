@@ -9,54 +9,54 @@ import { createLeoKitScopePlugin } from "../../../leokit-scope-plugin";
  * 輸入的 CSS 都是一行一條規則的小片段，不需要真的安裝 LeoKit。
  */
 
-// LeoKit 套件 package.json 的 name，期望值刻意寫死，不從產品程式引用
+/** LeoKit 套件 package.json 的 name，期望值刻意寫死，不從產品程式引用 */
 const LEOKIT_NAME = "@leoho0722/leokit";
 
-// 另一個不是 LeoKit 的套件名稱，用來驗證別人的樣式檔不會被改寫
+/** 另一個不是 LeoKit 的套件名稱，用來驗證別人的樣式檔不會被改寫 */
 const OTHER_PACKAGE_NAME = "other-ui-kit";
 
-// 範圍選擇器，期望值刻意寫死，不從產品程式引用，產品常數被改掉時測試會失敗
+/** 範圍選擇器，期望值刻意寫死，不從產品程式引用，產品常數被改掉時測試會失敗 */
 const SCOPE_SELECTOR = ".leokit-blog-controls";
 
-// 連結本機 LeoKit 原始碼時，樣式檔的實際路徑：在 node_modules 之外
+/** 連結本機 LeoKit 原始碼時，樣式檔的實際路徑：在 node_modules 之外 */
 const LINKED_STYLESHEET_PATH = "/tmp/LeoKit/web/dist/leokit.css";
 
-// 連結本機 LeoKit 原始碼時，另一個樣式檔（token）的實際路徑，與上面同一個目錄
+/** 連結本機 LeoKit 原始碼時，另一個樣式檔（token）的實際路徑，與上面同一個目錄 */
 const LINKED_TOKENS_PATH = "/tmp/LeoKit/web/dist/tokens.css";
 
-// 連結本機 LeoKit 原始碼時，專案根目錄的 package.json 路徑（dist 目錄裡沒有 package.json）
+/** 連結本機 LeoKit 原始碼時，專案根目錄的 package.json 路徑（dist 目錄裡沒有 package.json） */
 const LINKED_PACKAGE_JSON_PATH = "/tmp/LeoKit/web/package.json";
 
-// 一般安裝（pnpm 或 npm 裝進 node_modules）時，樣式檔的路徑：在 node_modules 之內
+/** 一般安裝（pnpm 或 npm 裝進 node_modules）時，樣式檔的路徑：在 node_modules 之內 */
 const INSTALLED_STYLESHEET_PATH =
   "/tmp/app/node_modules/@leoho0722/leokit/dist/leokit.css";
 
-// 一般安裝時，LeoKit 套件 package.json 的路徑
+/** 一般安裝時，LeoKit 套件 package.json 的路徑 */
 const INSTALLED_PACKAGE_JSON_PATH =
   "/tmp/app/node_modules/@leoho0722/leokit/package.json";
 
-// 放在 LeoKit 專案底下、但自己是另一個套件的樣式檔路徑
+/** 放在 LeoKit 專案底下、但自己是另一個套件的樣式檔路徑 */
 const NESTED_STYLESHEET_PATH = "/tmp/LeoKit/web/vendor/other-ui-kit/styles.css";
 
-// 連結本機 LeoKit 時，磁碟上存在的 package.json：只有專案根目錄那一份，名稱是 LeoKit
+/** 連結本機 LeoKit 時，磁碟上存在的 package.json：只有專案根目錄那一份，名稱是 LeoKit */
 const LINKED_NAMES = new Map([[LINKED_PACKAGE_JSON_PATH, LEOKIT_NAME]]);
 
-// 一般安裝時，磁碟上存在的 package.json：LeoKit 套件目錄那一份
+/** 一般安裝時，磁碟上存在的 package.json：LeoKit 套件目錄那一份 */
 const INSTALLED_NAMES = new Map([[INSTALLED_PACKAGE_JSON_PATH, LEOKIT_NAME]]);
 
-// 內層目錄是另一個套件、外層才是 LeoKit 時，磁碟上存在的 package.json
+/** 內層目錄是另一個套件、外層才是 LeoKit 時，磁碟上存在的 package.json */
 const NESTED_NAMES = new Map([
   [LINKED_PACKAGE_JSON_PATH, LEOKIT_NAME],
   ["/tmp/LeoKit/web/vendor/other-ui-kit/package.json", OTHER_PACKAGE_NAME],
 ]);
 
-// 單純的一條規則，用在只關心「有沒有被改寫」的測試
+/** 單純的一條規則，用在只關心「有沒有被改寫」的測試 */
 const SIMPLE_CSS = ".lk-btn { color: red; }";
 
-// 單純那條規則被限定範圍後應有的樣子
+/** 單純那條規則被限定範圍後應有的樣子 */
 const SIMPLE_SCOPED_CSS = ".leokit-blog-controls .lk-btn { color: red; }";
 
-// 模擬 LeoKit 樣式檔：token（:root 與主題選擇器）、通用 class、元件 class、巢狀規則、包在 @media 裡的規則
+/** 模擬 LeoKit 樣式檔：token（:root 與主題選擇器）、通用 class、元件 class、巢狀規則、包在 @media 裡的規則 */
 const LEOKIT_INPUT_CSS = [
   ':root, [data-theme="light"] { --brand: #1e5fcc; }',
   ".label { font-size: 14px; }",
@@ -65,9 +65,11 @@ const LEOKIT_INPUT_CSS = [
   "@media (min-width: 600px) { .lk-btn { padding: 4px; } }",
 ].join("\n");
 
-// 上面那段 CSS 被限定範圍後應有的樣子：
-// :root 換成容器、[data-theme] 接在容器後面、其他選擇器加「容器 + 空白」；
-// 巢狀規則（&:hover 與 .lk-title）不重複加前綴；包在 @media 裡的規則照樣加
+/**
+ * 上面那段 CSS 被限定範圍後應有的樣子：
+ * :root 換成容器、[data-theme] 接在容器後面、其他選擇器加「容器 + 空白」；
+ * 巢狀規則（&:hover 與 .lk-title）不重複加前綴；包在 @media 裡的規則照樣加
+ */
 const LEOKIT_SCOPED_CSS = [
   '.leokit-blog-controls, .leokit-blog-controls[data-theme="light"] { --brand: #1e5fcc; }',
   ".leokit-blog-controls .label { font-size: 14px; }",
@@ -76,47 +78,51 @@ const LEOKIT_SCOPED_CSS = [
   "@media (min-width: 600px) { .leokit-blog-controls .lk-btn { padding: 4px; } }",
 ].join("\n");
 
-// 上面那段輸出裡「.leokit-blog-controls」應出現的次數：
-// 第一條規則兩個選擇器各一次，加上其餘四條最外層規則各一次，共 6 次；多於 6 代表有重複前綴
+/**
+ * 上面那段輸出裡「.leokit-blog-controls」應出現的次數：
+ * 第一條規則兩個選擇器各一次，加上其餘四條最外層規則各一次，共 6 次；多於 6 代表有重複前綴
+ */
 const EXPECTED_PREFIX_COUNT = 6;
 
-// 一條一般規則加上兩個 @keyframes：規則要加前綴，@keyframes 裡的 from／to 不能加
+/** 一條一般規則加上兩個 @keyframes：規則要加前綴，@keyframes 裡的 from／to 不能加 */
 const KEYFRAMES_CSS = [
   ".lk-spinner { animation: lk-spin 1s; }",
   "@keyframes lk-spin { from { opacity: 0; } to { opacity: 1; } }",
   "@-webkit-keyframes lk-spin { to { opacity: 1; } }",
 ].join("\n");
 
-// 上面那段 CSS 被限定範圍後應有的樣子：只有 .lk-spinner 那一條加前綴
+/** 上面那段 CSS 被限定範圍後應有的樣子：只有 .lk-spinner 那一條加前綴 */
 const KEYFRAMES_SCOPED_CSS = [
   ".leokit-blog-controls .lk-spinner { animation: lk-spin 1s; }",
   "@keyframes lk-spin { from { opacity: 0; } to { opacity: 1; } }",
   "@-webkit-keyframes lk-spin { to { opacity: 1; } }",
 ].join("\n");
 
-// 只有 @keyframes 的樣式檔：看得到規則（from、to），但沒有任何一條會被加上前綴
+/** 只有 @keyframes 的樣式檔：看得到規則（from、to），但沒有任何一條會被加上前綴 */
 const KEYFRAMES_ONLY_CSS =
   "@keyframes lk-spin { from { opacity: 0; } to { opacity: 1; } }";
 
-// 只有 @font-face 與 @property 的樣式檔：這兩種 at 規則沒有選擇器，不需要也不能改寫
+/** 只有 @font-face 與 @property 的樣式檔：這兩種 at 規則沒有選擇器，不需要也不能改寫 */
 const AT_RULES_ONLY_CSS = [
   '@font-face { font-family: "LeoKit Sans"; src: local("LeoKit Sans"); }',
   '@property --lk-gap { syntax: "<length>"; inherits: false; initial-value: 0px; }',
 ].join("\n");
 
-// 載入了 LeoKit 樣式檔卻沒有改寫任何規則時，錯誤訊息裡必須有的說明
+/** 載入了 LeoKit 樣式檔卻沒有改寫任何規則時，錯誤訊息裡必須有的說明 */
 const EXPECTED_FAILURE_REASON = "沒有任何規則被限定範圍";
 
-// 同一個目錄底下兩個樣式檔共用查詢結果時，讀取 package.json 的總次數：
-// dist 目錄一次（不存在）、上一層專案根目錄一次（找到 LeoKit），第二個樣式檔直接用快取
+/**
+ * 同一個目錄底下兩個樣式檔共用查詢結果時，讀取 package.json 的總次數：
+ * dist 目錄一次（不存在）、上一層專案根目錄一次（找到 LeoKit），第二個樣式檔直接用快取
+ */
 const EXPECTED_READER_CALLS = 2;
 
-// 建立一個假的 package.json 名稱查詢：只認識傳入的路徑，其他路徑一律回傳 undefined（等同檔案不存在）
+/** 建立一個假的 package.json 名稱查詢：只認識傳入的路徑，其他路徑一律回傳 undefined（等同檔案不存在） */
 function createFakeReader(packageNames: Map<string, string>) {
   return vi.fn((packageJsonPath: string) => packageNames.get(packageJsonPath));
 }
 
-// 用假的名稱查詢建立 LeoKit 樣式範圍外掛
+/** 用假的名稱查詢建立 LeoKit 樣式範圍外掛 */
 function createPlugin(packageNames: Map<string, string>) {
   return createLeoKitScopePlugin({
     readPackageName: createFakeReader(packageNames),

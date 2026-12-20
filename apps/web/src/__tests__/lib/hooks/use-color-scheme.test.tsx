@@ -33,6 +33,10 @@ function installControllableMatchMedia(initialDark: boolean) {
   };
 }
 
+/**
+ * 清掉模組快取後重新載入設定 store 與 useColorScheme，
+ * 讓 store 在每個測試裡重新從 localStorage 讀取初始主題
+ */
 async function loadModules() {
   vi.resetModules();
   const store = await import("../../../lib/stores/use-settings-store");

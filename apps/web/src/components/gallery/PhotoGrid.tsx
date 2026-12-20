@@ -6,10 +6,17 @@ import { useGalleryStore } from "../../lib/stores/use-gallery-store";
 
 import PhotoCard from "./PhotoCard";
 
+/** PhotoGrid 從 GalleryPage 收到的參數 */
 interface PhotoGridProps {
+  /** 不在選取模式時，使用者按下照片要打開檢視器，參數是被按下的照片 */
   onViewPhoto: (photo: PhotoEntity) => void;
 }
 
+/**
+ * 相簿的照片格線：依螢幕寬度排成 2 到 4 欄，相簿是空的時顯示提示文字。
+ *
+ * 照片與選取狀態直接讀 gallery store；選取模式下按照片是切換選取，否則打開檢視器。
+ */
 export default function PhotoGrid({ onViewPhoto }: PhotoGridProps) {
   const { t } = useTranslation();
   const photos = useGalleryStore((s) => s.photos);

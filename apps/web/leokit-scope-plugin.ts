@@ -39,36 +39,38 @@ export type PackageNameReader = (packageJsonPath: string) => string | undefined;
 
 /** 建立外掛時的選項 */
 export type LeoKitScopePluginOptions = {
-  // 讀取 package.json 套件名稱的函式；由呼叫端提供，外掛本身不碰檔案系統
+  /** 讀取 package.json 套件名稱的函式；由呼叫端提供，外掛本身不碰檔案系統 */
   readPackageName: PackageNameReader;
 };
 
-// vite 設定裡 css.postcss 的選項型別（拿掉字串與 undefined 的寫法，只留物件寫法）。
-// 本專案沒有把 postcss 列為直接相依，所以 PostCSS 的型別一律從 vite 的設定型別取得
+/**
+ * vite 設定裡 css.postcss 的選項型別（拿掉字串與 undefined 的寫法，只留物件寫法）。
+ * 本專案沒有把 postcss 列為直接相依，所以 PostCSS 的型別一律從 vite 的設定型別取得
+ */
 type PostcssOptions = Exclude<CSSOptions["postcss"], string | undefined>;
 
-// vite 設定的 css.postcss.plugins 陣列裡，單一外掛的型別
+/** vite 設定的 css.postcss.plugins 陣列裡，單一外掛的型別 */
 type PostcssPlugin = NonNullable<PostcssOptions["plugins"]>[number];
 
-// 規則往上找父層時，每一層節點用到的欄位（PostCSS 的 Container 與 Document 都符合）
+/** 規則往上找父層時，每一層節點用到的欄位（PostCSS 的 Container 與 Document 都符合） */
 type AncestorNode = {
-  // 節點種類：root 是檔案最外層、rule 是一般規則、atrule 是 @media 這類 at 規則
+  /** 節點種類：root 是檔案最外層、rule 是一般規則、atrule 是 @media 這類 at 規則 */
   type: string;
-  // at 規則的名稱（不含 @），例如 media、keyframes；其他節點沒有這個欄位
+  /** at 規則的名稱（不含 @），例如 media、keyframes；其他節點沒有這個欄位 */
   name?: unknown;
-  // 再上一層的節點；到最外層就沒有
+  /** 再上一層的節點；到最外層就沒有 */
   parent?: AncestorNode | undefined;
 };
 
-// 單一 LeoKit 樣式檔在這次處理裡的規則統計
+/** 單一 LeoKit 樣式檔在這次處理裡的規則統計 */
 type RuleCounts = {
-  // 走訪到幾條規則（含巢狀規則與 @keyframes 裡的 from／to 步驟）
+  /** 走訪到幾條規則（含巢狀規則與 @keyframes 裡的 from／to 步驟） */
   seen: number;
-  // 其中實際加上範圍前綴的規則數
+  /** 其中實際加上範圍前綴的規則數 */
   scoped: number;
 };
 
-// 比對 @keyframes 與 @-webkit-keyframes 這類名稱；它們裡面的 from／to／百分比不是選擇器，不能加前綴
+/** 比對 @keyframes 與 @-webkit-keyframes 這類名稱；它們裡面的 from／to／百分比不是選擇器，不能加前綴 */
 const KEYFRAMES_AT_RULE_NAME = /(?:^|-)keyframes$/i;
 
 /**

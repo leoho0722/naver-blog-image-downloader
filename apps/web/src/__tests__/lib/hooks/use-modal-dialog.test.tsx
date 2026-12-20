@@ -5,8 +5,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { useModalDialog } from "../../../lib/hooks/use-modal-dialog";
 import { pressEscapeOn } from "../../test-utils/dialog";
 
+/** Harness 收到的回呼，原樣交給 useModalDialog */
 interface HarnessProps {
+  /** 對話框關閉後呼叫 */
   onClose: () => void;
+  /** 使用者按 Esc 要求關閉時呼叫 */
   onCancel?: (event: Event) => void;
 }
 
@@ -22,6 +25,7 @@ function Harness({ onClose, onCancel }: HarnessProps) {
   );
 }
 
+/** 從渲染結果裡找出 <dialog>；找不到就讓測試失敗 */
 function getDialog(container: HTMLElement) {
   const dialog = container.querySelector("dialog");
   if (!dialog) throw new Error("找不到 dialog");

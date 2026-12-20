@@ -14,6 +14,7 @@ import { useColorScheme } from "../../lib/hooks/use-color-scheme";
 import type { ThemeMode } from "../../lib/stores/use-settings-store";
 import { useSettingsStore } from "../../lib/stores/use-settings-store";
 
+/** 設定浮層裡三個主題選項由上到下的順序 */
 const THEME_ORDER: ThemeMode[] = ["system", "light", "dark"];
 
 /** 設定浮層的 id：設定鈕透過 popovertarget 指向它 */

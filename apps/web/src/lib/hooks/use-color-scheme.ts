@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 import type { ColorScheme } from "../config/ui-controls";
 import { useSettingsStore } from "../stores/use-settings-store";
 
+/** 查詢作業系統是否設成深色模式的 media query */
 const DARK_QUERY = "(prefers-color-scheme: dark)";
 
 /** 訂閱作業系統亮暗設定的變化（例如手機依時間自動切換深色模式） */
@@ -12,6 +13,7 @@ function subscribe(onChange: () => void) {
   return () => mediaQuery.removeEventListener("change", onChange);
 }
 
+/** 讀取作業系統目前的亮暗設定 */
 function getSystemScheme(): ColorScheme {
   return window.matchMedia(DARK_QUERY).matches ? "dark" : "light";
 }

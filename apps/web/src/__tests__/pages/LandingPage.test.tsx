@@ -22,6 +22,7 @@ vi.mock("react-router-dom", () => ({
   ),
 }));
 
+/** 載入並渲染介紹頁 */
 async function renderLandingPage() {
   const { default: LandingPage } = await import("../../pages/LandingPage");
   render(<LandingPage />);

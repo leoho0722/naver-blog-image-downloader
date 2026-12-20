@@ -51,6 +51,11 @@ export const appRoutes = [
   },
 ];
 
+/**
+ * 建立整個網站的路由器。
+ *
+ * basename 是網站所在的路徑前綴，預設讀建置時的 BASE_URL（由 VITE_BASE_PATH 設定，沒設時是 /）。
+ */
 export function createAppRouter(basename = import.meta.env.BASE_URL) {
   return createBrowserRouter(appRoutes, { basename });
 }

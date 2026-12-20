@@ -5,6 +5,8 @@ import "@testing-library/jest-dom/vitest";
  * 會蓋掉 jsdom 提供的瀏覽器版本，導致測試裡讀寫 localStorage 直接出錯。
  * 這裡在被蓋掉的情況下，改回使用 jsdom 的 Web Storage。
  */
+
+/** jsdom 建立的瀏覽器 window；不是在 jsdom 環境下執行時是 undefined */
 const jsdomWindow = (globalThis as { jsdom?: { window: Window } }).jsdom
   ?.window;
 if (jsdomWindow) {

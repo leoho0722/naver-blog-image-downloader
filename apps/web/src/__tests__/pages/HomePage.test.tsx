@@ -5,6 +5,7 @@ import HomePage from "../../pages/HomePage";
 import type { FetchResult } from "../../lib/api/types";
 import { useBlogInputStore } from "../../lib/stores/use-blog-input-store";
 
+/** 模擬 useNavigate 回傳的函式，用來確認首頁有沒有導到相簿頁 */
 const mockNavigate = vi.fn();
 
 vi.mock("react-router-dom", () => ({
@@ -34,6 +35,7 @@ vi.mock("../../components/onboarding/OnboardingCard", () => ({
   default: () => <div data-testid="onboarding-card" />,
 }));
 
+/** 模擬的設定 store 回傳的「是否看過歡迎卡」；每個測試開始前重設為 true */
 let mockHasSeenOnboarding = true;
 vi.mock("../../lib/stores/use-settings-store", () => ({
   useSettingsStore: (selector?: (s: Record<string, unknown>) => unknown) => {
@@ -42,6 +44,7 @@ vi.mock("../../lib/stores/use-settings-store", () => ({
   },
 }));
 
+/** 有一張照片的擷取結果 */
 const FETCH_RESULT: FetchResult = {
   photos: [{ id: "0", url: "https://img/0.jpg", filename: "0.jpg" }],
   blogId: "abc123",
@@ -50,6 +53,7 @@ const FETCH_RESULT: FetchResult = {
   failureDownloads: 0,
 };
 
+/** 沒有任何照片的擷取結果 */
 const EMPTY_FETCH_RESULT: FetchResult = {
   ...FETCH_RESULT,
   photos: [],
