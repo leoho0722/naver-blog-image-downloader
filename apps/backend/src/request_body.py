@@ -73,8 +73,10 @@ class _UnrepresentableNumber:
 
     它刻意不是 str 或 dict 的子類別，也不是 None：路由用 isinstance(value, str) 判斷 blog_url 是不是字串，
     標記物件若是字串，就會被當成網址；它也不是 dict，所以放在最外層是「不是物件」。
-    放在 blog_url 的值裡，路由判成 blog_url 的型別不對；放在其他成員裡，路由判成多了 blog_url 以外的成員。
-    它只會留在解析後的 dict 裡，路由一定會拒絕這次請求，不會被寫進紀錄、回應或任務。
+    放在成員裡時，拒絕的原因依 photo-jobs 的判斷順序決定，不一定是型別不對：本文只有 blog_url 一個成員、
+    標記物件在它的值裡時，是 blog_url 的型別不對；本文還有其他成員時，先是多了 blog_url 以外的成員；
+    成員名稱重複時，inspect_request_body 先回報名稱重複，解析結果不會交給路由。
+    不論哪一種，這次請求一定被拒絕，標記物件不會被寫進紀錄、回應或任務。
     """
 
     def __repr__(self) -> str:
