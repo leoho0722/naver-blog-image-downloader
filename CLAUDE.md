@@ -47,19 +47,19 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 所有程式碼註解、docstring、log 訊息、錯誤訊息一律以**正體中文**撰寫，使用連 PM 或新手也能理解的白話說明，避免過度技術術語。
 
-每個識別字都要有自己的說明，不能用一段話同時說明兩個以上的識別字；群組上方只寫整體用途。所有程式都適用，包括測試裡的替身：
+每個宣告的識別字（函式內的區域變數除外）都要有自己的說明，不能用一段話同時說明兩個以上的識別字；群組上方只寫整體用途。所有程式都適用（不分是否匯出），包括測試裡的替身：
 
-- Go：常數與變數群組的每個成員、struct 的每個欄位、interface 的每個 method、每個函式，上方各一則註解。
-- Python：模組層級的常數、函式與類別各自有註解或 docstring；類別的成員（enum 成員、dataclass 欄位、類別屬性）在類別 docstring 的 `Attributes:` 段落逐一說明。
-- TypeScript：interface 與 type 的每個欄位、匯出的常數與函式，上方各一則 `/** */` 註解。
+- Go：每個常數、變數、函式、型別與方法，以及 struct 的每個欄位、interface 的每個 method，上方各一則註解。
+- Python：每個模組層級的常數、函式、類別，以及類別的每個方法，各自有註解或 docstring；類別的成員（enum 成員、dataclass 欄位、類別屬性）在類別 docstring 的 `Attributes:` 段落逐一說明。
+- TypeScript：每個常數、函式（含 React 元件與 hook）、型別，以及 interface 與 type 的每個欄位，上方各一則 `/** */` 註解。
 
 ### 驗證在 Dev Container 內執行
 
-backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Container（`.devcontainer/`）裡執行，不在 macOS 本機直接跑，指令見各元件的 CLAUDE.md。Python 在容器內使用 `containerEnv` 的 `UV_PROJECT_ENVIRONMENT` 指定的環境，不能用到 `apps/backend/.venv`：那是本機 macOS 建立、經掛載共用的，容器內的 uv 用到它會換成 Linux 版，本機就不能再用。
+backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Container（`.devcontainer/`）裡執行，不在 macOS 本機直接跑，指令見各元件的 CLAUDE.md。例外是 `cfn-lint` 與 Docker 指令：Dev Container 不保證提供，在主機執行（見 `infra/README.md`）。Python 在容器內使用 `containerEnv` 的 `UV_PROJECT_ENVIRONMENT` 指定的環境，不能用到 `apps/backend/.venv`：那是本機 macOS 建立、經掛載共用的，容器內的 uv 用到它會換成 Linux 版，本機就不能再用。
 
 ### 版號管理與發布流程
 
-改了某個元件的**部署內容**（範圍見下文與各元件的 CLAUDE.md）就要 bump 該元件的 version 檔案，沒改到就不 bump。只改 `.github/` 底下的 workflow、action、script 或 `.github/lkai.json`、看守它們的測試，或只改文件（`*.md`）時，各元件都不 bump，CD 會以 notice 略過。
+改了某個元件的**部署內容**（範圍見下文與各元件的 CLAUDE.md）就要 bump 該元件的 version 檔案，沒改到就不 bump。只改 `.github/` 底下的 workflow、action、script 或 `.github/lkai.json`、看守它們的測試，或只改不屬於部署內容的文件（例如各元件的 `CLAUDE.md`、`apps/backend/README.md`、`infra/README.md`）時，各元件都不 bump：CD 不會執行，或執行後以 notice 略過。
 
 bump 幾號遵循 semver：
 
@@ -67,7 +67,7 @@ bump 幾號遵循 semver：
 - **Patch**（`1.5.0 → 1.5.1`）：Bug 修正，以及使用者看不到的改動，例如開發者工具、自動化腳本、lint/format 規則、建置設定（Dockerfile、依賴版本）。
 - **Major**：API 破壞性變更。
 
-版號的基準是 `main` 上的版號（`git show origin/main:<version 檔案>`）：同一個 PR 不論累積幾次改動，最多只比 `main` 多跳一次；`main` 的版號還沒有 tag 時沿用同一個版號（見下方「同一個版號的修正」）。
+版號的基準是 `main` 上的版號（先 `git fetch origin`，再看 `git show origin/main:<version 檔案>`）：同一個 PR 不論累積幾次改動，最多只比 `main` 多跳一次。`main` 的版號還沒有 tag 時，這次需要的層級不高於當初那次 bump 就沿用同一個版號（見下方「同一個版號的修正」）；需要更高一級時，從最新的 tag 往上跳到那一級（例如 `main` 上還沒 tag 的 1.5.1 是 bug 修正，這次是新功能，就改成 1.6.0）。
 
 | 元件       | version 檔案                  | Tag 格式                | 未 bump 時的 CD 行為       |
 |------------|-------------------------------|-------------------------|----------------------------|
@@ -84,9 +84,9 @@ backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `m
 
 ### 鐵的紀律：Spectra SDD 工作流
 
-會改變行為的改動（新功能、行為調整、bug 修正，以及 API、部署設定或 CI 行為的變更）都要走 `propose → apply ⇄ ingest → archive` 流程。使用者要求這類改動時，即使沒提到 Spectra，也直接以 `/spectra-propose` 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。
+會改變行為的改動（新功能、行為調整、bug 修正，以及 API、CloudFormation 模板與參數檔或 CI 行為的變更）都要走 `propose → apply ⇄ ingest → archive` 流程。使用者要求這類改動時，即使沒提到 Spectra，也直接以 `/spectra-propose` 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。
 
-以下改動不改變任何行為，可以不走 Spectra 直接改：
+以下改動可以不走 Spectra 直接改（建置設定或依賴版本屬於部署內容時，仍要照上面的規則 bump）：
 
 - 只改文件與註解（README、CLAUDE.md、程式註解）
 - 只新增或修改測試
