@@ -111,7 +111,10 @@ class PackageClaimOutcome(StrEnum):
 
 
 class PackageResultOutcome(StrEnum):
-    """打包 worker 保存結果的結果：只有 STORED 代表結果已經在打包文件裡，其他結果都代表結果沒有寫進去（打包文件維持原狀）"""
+    """打包 worker 保存結果的結果：只有 STORED 代表結果已經在打包文件裡，其他結果都代表結果沒有寫進去
+
+    DEADLINE_PASSED 時，這次呼叫已把打包收斂成失敗（錯誤代碼 1004）；其餘沒有寫進去的結果，打包文件維持判斷當下的樣子。
+    """
 
     # 結果已經保存，或這次執行先前已經把同樣的結果寫進打包文件（寫入其實成功、回應卻遺失，重送時被判成條件衝突）
     STORED = "stored"
@@ -571,7 +574,8 @@ def store_worker_result(
 
     條件寫入被搶先（打包在讀取之後被更新）就重讀重判，最多 _WRITE_ATTEMPTS 次，次數用完回 WRITE_CONFLICT。
     讀取或寫入遇到條件衝突以外的 S3 錯誤（例如 SlowDown）不攔截，原樣往外拋。
-    結果不是 STORED 時，打包文件維持判斷當下的樣子，沒有被這次執行改動；要不要記紀錄由呼叫端決定。
+    結果是 DEADLINE_PASSED 時，這次呼叫已在第 4 步把打包收斂成 1004 的失敗；其餘不是 STORED 的結果，
+    打包文件維持判斷當下的樣子，沒有被這次執行改動。要不要記紀錄由呼叫端決定。
 
     Args:
         package_id (str): 打包任務 ID
