@@ -8,7 +8,7 @@
 @jobId = 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 ### ===== 五條路由 =====
-# POST /api/photos            照片函式把請求原樣轉給任務服務，由任務服務決定怎麼回答（後端 3.0.0 起不再接受 action）
+# POST /api/photos            API Gateway 直接把請求交給任務服務，由任務服務決定怎麼回答（後端 3.0.0 起不再接受 action）
 # POST /api/photos/agent      Go 後端的 AI 解析（見檔案最下面的說明）
 # GET  /api/jobs/{job_id}     任務服務回應：查詢任務進度
 # POST /api/packages          打包服務回應：建立打包
@@ -28,7 +28,7 @@ Idempotency-Key: {{jobId}}
 }
 
 ### 示範 400：本文帶了舊的 action 欄位（只有 1.8.2 以前的舊頁面會這樣送）
-# 照片函式不讀本文，由任務服務回 400：「這次送出的內容無法處理，請重新整理頁面後再試一次。」
+# API Gateway 直接把請求交給任務服務，由任務服務回 400：「這次送出的內容無法處理，請重新整理頁面後再試一次。」
 # 帶了 action 就是本文有 blog_url 以外的欄位；沒有 Idempotency-Key 也一樣是這個 400。
 POST {{baseUrl}}/api/photos
 Content-Type: application/json

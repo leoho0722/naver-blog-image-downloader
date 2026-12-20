@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: 測試與正式共用的照片儲存資源 (照片服務與 AI 解析器共用的 S3 儲存桶)，以參數 Environment 區分環境。
+Description: 測試與正式共用的照片儲存資源 (照片服務使用的 S3 儲存桶，AI 解析器不使用)，以參數 Environment 區分環境。
 
 # 這份模板由測試 (test) 與正式 (prod) 兩個環境共用，兩個環境的差異只來自兩個地方：
 #   1. 參數檔 infra/params/<環境>-photo-storage.json：環境識別、正式的儲存桶名稱。
@@ -13,7 +13,7 @@ Description: 測試與正式共用的照片儲存資源 (照片服務與 AI 解�
 # 由平台發版線負責部署 (版號檔 infra/platform/VERSION)：Platform CD 先更新 prod-photo-storage，成功後才更新 prod-api-gateway。
 # 兩個環境的 stack 都是以資源匯入建立的 (把既有的儲存桶接管進來)；stack 不見了要重新接管時，做法見 infra/README.md 的「重新匯入正式資源」。
 #
-# stack 之間的介面：匯出 <環境>-PhotoBucketName，給同一環境的 photo-resources 與 ai-parser 以 Fn::ImportValue 匯入。
+# stack 之間的介面：匯出 <環境>-PhotoBucketName，只給同一環境的 photo-resources 以 Fn::ImportValue 匯入；ai-parser 不匯入這份模板的任何名稱。
 # 建立順序是 photo-storage -> photo-resources -> ai-parser -> api-gateway。
 
 Parameters:
@@ -163,7 +163,7 @@ Resources:
 # 其他 stack 一律以 Fn::ImportValue 取得這個值，不自己重新推導。export 一旦被匯入就不能改名或移除。
 Outputs:
   PhotoBucketName:
-    Description: 儲存桶名稱，給同一環境的照片服務與 AI 解析器 stack 匯入。
+    Description: 儲存桶名稱，給同一環境的照片服務 stack 匯入 (AI 解析器 stack 不匯入)。
     Value: !Ref PhotoBucket
     Export:
       Name: !Sub "${Environment}-PhotoBucketName"

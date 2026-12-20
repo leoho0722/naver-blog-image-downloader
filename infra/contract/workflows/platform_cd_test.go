@@ -46,7 +46,7 @@ const (
 	// webTagPrefix 是 Web 的 tag 前綴，tag 是 web-v<版號>，由 Web CD 建立 (見 web_cd_test.go 的 webCDTagAssignment)。
 	// 這裡只用在發版線表 (release_lines_test.go 的 releaseLines)，確認四條發版線的 tag 前綴互不為開頭。
 	webTagPrefix = "web-v"
-	// platformPhotoStorageStackName 是 Platform CD 更新的第一個正式 stack：照片儲存桶，兩個函式的 stack 會匯入它匯出的儲存桶名稱。
+	// platformPhotoStorageStackName 是 Platform CD 更新的第一個正式 stack：照片儲存桶，Python 函式的 stack 會匯入它匯出的儲存桶名稱。
 	platformPhotoStorageStackName = "prod-photo-storage"
 	// platformAPIGatewayStackName 是 Platform CD 更新的第二個 (最後一個) 正式 stack。
 	platformAPIGatewayStackName = "prod-api-gateway"
@@ -743,7 +743,7 @@ func TestPlatformCDUpdatesPhotoStorageBeforeAPIGateway(t *testing.T) {
 		t.Fatalf("stacks 輸入必須恰好兩行 (第一行 %s，第二行 %s)，實際有 %d 行：%q", platformPhotoStorageStackName, platformAPIGatewayStackName, len(lines), lines)
 	}
 	if !strings.HasPrefix(lines[0], platformPhotoStorageStackName+"|") {
-		t.Errorf("stacks 輸入的第一行必須是 %s：photo-storage 先更新，兩個函式的 stack 才匯入得到它匯出的儲存桶名稱，實際是 %q", platformPhotoStorageStackName, lines[0])
+		t.Errorf("stacks 輸入的第一行必須是 %s：photo-storage 先更新，Python 函式的 stack 才匯入得到它匯出的儲存桶名稱，實際是 %q", platformPhotoStorageStackName, lines[0])
 	}
 	if !strings.HasPrefix(lines[1], platformAPIGatewayStackName+"|") {
 		t.Errorf("stacks 輸入的第二行必須是 %s：photo-storage 更新成功後才更新 API Gateway，實際是 %q", platformAPIGatewayStackName, lines[1])

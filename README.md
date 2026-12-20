@@ -16,11 +16,12 @@ graph TD
     S3Pkg["packages/ — ZIP 打包"]
 
     Web -- "提交 / 輪詢 / 打包" --> APIGW
-    APIGW -- "POST /api/photos<br/>(blog_url + Idempotency-Key)" --> Photos
+    APIGW -- "POST /api/photos<br/>(blog_url + Idempotency-Key)" --> Jobs
     APIGW -- "GET /api/jobs/{job_id}" --> Jobs
     APIGW -- "POST /api/packages<br/>GET /api/packages/{package_id}" --> Packager
     Packager -- "讀取任務" --> Jobs
-    Photos --> S3
+    Jobs -- "派送擷取 worker" --> Photos
+    Photos -- "認領與寫回結果" --> Jobs
     Jobs --> S3
     Packager --> S3
     S3 --- S3Jobs
@@ -31,8 +32,8 @@ graph TD
 
 Lambda 執行 Playwright 爬蟲時間常超過 API Gateway 29 秒硬限制，因此改為三段式流程：
 
-1. **Submit**：Web `POST /api/photos`，內容只有 `blog_url`（不帶 `action`），標頭帶 `Idempotency-Key`；照片函式立即建立 S3 job → HTTP 202 + `job_id`
-2. **背景執行**：照片函式以 `_async_worker` 自呼叫，Playwright 抓圖、結果寫入 S3
+1. **Submit**：Web `POST /api/photos`，內容只有 `blog_url`（不帶 `action`），標頭帶 `Idempotency-Key`；任務服務函式立即建立 S3 job → HTTP 202 + `job_id`
+2. **背景執行**：任務服務以非同步呼叫派送照片函式的擷取 worker，Playwright 抓圖，結果經任務服務寫入 S3
 3. **Polling**：Web 每 3 秒一次 `GET /api/jobs/{job_id}`（由任務服務函式回應），最多 10 分鐘；完成時取回 `image_urls` 清單
 
 下載照片時，打包也是同樣的非同步流程：Web `POST /api/packages`（內容 `job_id`，選了照片時加 `indices`）送出打包，打包服務函式回 `package_id`；之後每 3 秒一次 `GET /api/packages/{package_id}` 輪詢，完成時取回 ZIP 的下載連結。

@@ -14,15 +14,15 @@ name: Platform CD
 # - 沒有映像：不傳 dockerfile_path、build_context、ecr_repository 三個輸入，所以不建置、不載入、不推送任何映像，
 #   只用 photo-storage 與 API Gateway 的模板與各自的正式參數檔更新 stack；deploy-component.yml 的映像步驟在沒有映像時都會略過。
 # - 只更新兩個 stack，依序是 prod-photo-storage 與 prod-api-gateway。Python 與 Go 兩個函式的 stack 不在這裡更新，各由自己的發版線負責。
-#   photo-storage 排在前面：兩個函式的 stack 會匯入它匯出的儲存桶名稱。deploy-component.yml 依 stacks 清單的順序逐一更新，
+#   photo-storage 排在前面：Python 函式的 stack 會匯入它匯出的儲存桶名稱。deploy-component.yml 依 stacks 清單的順序逐一更新，
 #   任何一個失敗整個步驟就失敗：photo-storage 更新失敗時不會更新 API Gateway，也不會建立 tag 與 Release。
 # - 版號已經發布時是「略過」而不是「失敗」：Platform CI 的觸發路徑涵蓋平台模板與版號檔（infra/platform）、
 #   photo-storage 與 API Gateway 的四個參數檔（正式與測試各兩個），
 #   只改它們卻沒有 bump 版號的合併會讓這個 workflow 跑起來，這時不部署，只輸出 notice，
 #   逐一說明自上一個 platform-v tag 以來，平台模板資料夾（infra/platform）與兩個正式參數檔各自有沒有尚未部署的變更。
 #
-# 部署順序：平台發版線同時在兩條函式發版線的上游與下游：上游是 photo-storage 提供儲存桶名稱，下游是 API Gateway 匯入兩個函式的 ARN。
-# stack 之間的依賴仍是單向：photo-storage -> 兩個函式的 stack -> API Gateway。
+# 部署順序：平台發版線同時在函式發版線的上游與下游：上游是 photo-storage 提供儲存桶名稱（只有 Python 函式的 stack 匯入它），下游是 API Gateway 匯入兩條函式發版線的函式 ARN。
+# stack 之間的依賴仍是單向：photo-storage -> Python 函式的 stack -> API Gateway（Go 函式的 stack 不匯入 photo-storage，只匯入 Python 函式的 stack 匯出的任務服務函式 ARN）。
 # 函式的 stack 與這裡的 stack 屬於不同的發版線，可以同時更新，先後不定，不再有自動保證的順序。
 # 換映像不會改變函式的 ARN，匯入的 export 名稱由兩邊各自的測試固定；新增 export 時順序錯了，CloudFormation 會直接失敗，不會改到現有資源。
 # 但是對既有函式新增路由、改整合屬性或 CORS 標頭時，路由可能比程式先上線。
@@ -97,7 +97,7 @@ jobs:
       # 區域沒有單一來源：backend-cd.yml 與 backend-go-cd.yml 也各寫了一份，三份必須相同，
       # 由 infra/contract/workflows/release_lines_test.go 的發版線表檢查（有區域的線區域都相同），改區域時三個檔案一起改
       aws_region: ap-northeast-1
-      # 依序更新兩個正式 stack：先 prod-photo-storage（照片儲存桶，兩個函式的 stack 會匯入它匯出的儲存桶名稱），
+      # 依序更新兩個正式 stack：先 prod-photo-storage（照片儲存桶，Python 函式的 stack 會匯入它匯出的儲存桶名稱），
       # 再 prod-api-gateway，各自以自己的模板與正式參數檔部署。清單的順序就是更新順序，photo-storage 更新失敗時不會更新 API Gateway。
       # 兩個 stack 都不接收映像，映像參數欄位留空，行尾保留最後一個 |。
       # 參數檔沒有列出的參數，aws cloudformation deploy 會沿用 stack 上的現值

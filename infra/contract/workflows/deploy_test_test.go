@@ -166,7 +166,7 @@ type deployTestStack struct {
 }
 
 // deployTestStacks 是 workflow 更新的四個測試 stack，順序就是更新順序：
-// photo-storage 最先 (兩個函式的 stack 會匯入它匯出的儲存桶名稱)，photo-resources 其次，ai-parser 再來，API Gateway 最後 (後面的 stack 會匯入前面 stack 匯出的值)。
+// photo-storage 最先 (Python 函式的 stack 會匯入它匯出的儲存桶名稱)，photo-resources 其次，ai-parser 再來，API Gateway 最後 (後面的 stack 會匯入前面 stack 匯出的值)。
 // photo-storage 與 API Gateway 都不接收映像，只傳參數檔。
 var deployTestStacks = []deployTestStack{
 	{"test-photo-storage", "infra/platform/photo-storage.yaml", "infra/params/test-photo-storage.json", "", "", ""},
@@ -1536,7 +1536,7 @@ func TestDeployTestImageTagsAreUniquePerRun(t *testing.T) {
 // test-ai-parser 與 test-api-gateway：每次都傳入該 stack 的參數檔 (環境是 test)、CAPABILITY_NAMED_IAM、測試執行角色與
 // --no-fail-on-empty-changeset；除參數檔外只傳映像參數 (photo-resources 傳 Python 映像、ai-parser 傳 Go 映像，都以 digest 指定，
 // photo-storage 與 API Gateway 不傳)，而且更新發生在映像推送之後；
-// photo-storage 在四個之中最先更新 (兩個函式的 stack 會匯入它匯出的儲存桶名稱)。
+// photo-storage 在四個之中最先更新 (Python 函式的 stack 會匯入它匯出的儲存桶名稱)。
 func TestDeployTestUpdatesTestStacksInOrder(t *testing.T) {
 	_, steps := loadDeployTest(t)
 	deploys := cloudFormationDeploys(steps["deploy"])

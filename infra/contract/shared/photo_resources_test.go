@@ -672,7 +672,7 @@ func TestPhotoResourcesBucketNameComesFromImport(t *testing.T) {
 // TestPhotoResourcesImportedBucketNameIsExportedByPhotoStorage 確認這份模板匯入的儲存桶名稱，有 photo-storage 模板以同一個名稱匯出：
 // photo-storage 模板的輸出 PhotoBucketName 寫成 export !Sub "${Environment}-PhotoBucketName"，與這份模板匯入的 ${Environment}-PhotoBucketName 完全相同。
 // 任何一邊改了名稱、另一邊沒跟著改，部署時才會失敗，所以在這裡先擋下來；
-// 反方向 (photo-storage 匯出的名稱就是兩個後端匯入的名稱) 由 infra/contract/platform 的 TestPhotoStorageExportMatchesBackendImports 檢查。
+// 反方向 (photo-storage 匯出的名稱就是 photo-resources 匯入的名稱，AI 解析器不匯入) 由 infra/contract/platform 的 TestPhotoStorageExportMatchesBackendImports 檢查。
 func TestPhotoResourcesImportedBucketNameIsExportedByPhotoStorage(t *testing.T) {
 	var imported []string
 	collectImportedNames(loadPhotoResources(t, photoResourcesStackTest, nil).Template.Document, &imported)

@@ -1,7 +1,7 @@
 /**
  * 擷取照片與打包下載用的五個請求函式。每個函式對應的路由與負責回應的服務如下：
  *
- * - submitJob：POST /api/photos，由照片函式（Python）建立一般任務。
+ * - submitJob：POST /api/photos，由任務服務建立一般任務。
  * - submitAiPhotoJob：POST /api/photos/agent，由 Go 函式建立 AI 任務。
  * - checkJobStatus：GET /api/jobs/{job_id}，由任務服務回報任務進度。
  * - requestPackage：POST /api/packages，由打包服務建立打包工作。
@@ -13,7 +13,7 @@
 import { apiGet, apiPost, IDEMPOTENCY_KEY_HEADER } from "./client";
 import type { JobStatusResponse, PackageResponse } from "./types";
 
-/** 提交一般任務的路徑，由照片函式（Python）處理。 */
+/** 提交一般任務的路徑，由任務服務處理。 */
 const PHOTOS_PATH = "/api/photos";
 
 /** 提交 AI 任務的路徑，由 Go 函式處理。 */
@@ -29,7 +29,7 @@ const PACKAGES_PATH = "/api/packages";
  * 提交文章網址，建立一般任務並回傳任務編號。
  * 每次呼叫都產生一把新的 Idempotency-Key，網路錯誤、逾時或 HTTP 502、503、504 時，
  * apiPost 會用同一把鍵重送；之後使用者再次主動送出，則是另一次呼叫、另一把鍵。
- * 注意：到 #69 之前，Python 的 POST /api/photos 不看這把鍵，重送可能多建立一個一般任務（擁有者已接受）。
+ * 任務服務以這把鍵當任務編號（後端 3.0.0 起，#69），同一把鍵的重送不會再建立第二個一般任務。
  * @param blogUrl 已經檢查過、整理過的文章網址。
  */
 export async function submitJob(blogUrl: string): Promise<string> {
