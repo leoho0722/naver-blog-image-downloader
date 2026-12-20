@@ -73,6 +73,12 @@ const (
 	methodNotAllowedMessage = "這個操作目前不支援，請重新整理頁面後再試一次。"
 )
 
+// 提交入口回給呼叫端的回應標頭名稱。HTTP 標頭名稱不分大小寫，這裡和 content-type 一樣用小寫。
+const (
+	// allowHeaderName 是 405 回應列出可用 HTTP 方法的標頭名稱，只有方法不對的回應才帶它。
+	allowHeaderName = "allow"
+)
+
 // 每個提交的 400 在回應說明後面接的錯誤代碼寫法，以及請求本文裡唯一允許的成員名稱。
 const (
 	// errorCodeSuffixFormat 是接在說明文字後面的錯誤代碼寫法 (全形括號與冒號)，%d 是錯誤代碼的十進位數值，
@@ -172,7 +178,7 @@ type apiResponse struct {
 //   - 202：任務已受理 (新建立，或同一把 Idempotency-Key 重送)，回傳 job_id 與 processing。
 //   - 400：文章網址不合格 (請使用者換網址)，或事件版本、請求格式、Idempotency-Key 無效 (請使用者重新整理後再試)；
 //     每個 400 的 error 都是白話說明加上「（錯誤代碼：N）」，紀錄多帶 error_code 與 error_meaning，代碼定義見 SubmissionRequestErrorCode。
-//   - 404、405：API 路徑或 HTTP 方法不對 (不帶錯誤代碼)。
+//   - 404、405：API 路徑或 HTTP 方法不對 (不帶錯誤代碼)；405 另外帶 allow 標頭，值是 POST，告訴呼叫端可以用的方法。
 //   - 409：同一把 Idempotency-Key 已綁定其他文章或其他任務。
 //   - 503：解析器尚未就緒、暫時無法呼叫任務服務、整體時間用完，或派送結果不明；可用同一把 Idempotency-Key 重試。
 //   - 500：任務已確定失敗 (例如派送被確定拒絕)，回傳已保存的錯誤說明。
@@ -187,7 +193,11 @@ func (s *Submitter) Handle(ctx context.Context, request events.APIGatewayV2HTTPR
 		return s.reject(slog.LevelInfo, http.StatusNotFound, routeNotFoundMessage, "", submitReasonRouteNotFound)
 	}
 	if request.RequestContext.HTTP.Method != http.MethodPost {
-		return s.reject(slog.LevelInfo, http.StatusMethodNotAllowed, methodNotAllowedMessage, "", submitReasonMethodNotAllowed)
+		// 405 要告訴呼叫端可以用的方法，所以在 reject 的回應上加 allow 標頭；只有這裡帶它，其他回應不變。
+		// jsonResponse 一定會建立 Headers 這個 map，所以可以直接寫入。
+		response := s.reject(slog.LevelInfo, http.StatusMethodNotAllowed, methodNotAllowedMessage, "", submitReasonMethodNotAllowed)
+		response.Headers[allowHeaderName] = http.MethodPost
+		return response
 	}
 	if s == nil || s.jobService == nil || s.dispatcher == nil {
 		return s.busy("", submitReasonDependencyMissing)

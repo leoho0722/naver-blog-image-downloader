@@ -175,6 +175,60 @@ func TestSubmitAcceptsAgentRouteUnderStageNamedAPI(t *testing.T) {
 	}
 }
 
+// TestSubmitNamesTheAllowedMethodWhenTheMethodIsWrong 驗證方法不對時的回應。以 GET 送出一個合格的請求時，
+// 回 405、固定的白話說明與 allow: POST 標頭，不呼叫任務服務也不派送，紀錄照舊寫 method_not_allowed，content-type 也不改變；
+// 受理的 202 與路徑不對的 404 都不帶 allow 標頭，因為只有 405 才列出可以用的方法。
+// spectra-scenario: backend-ai-photo-parser / Name the allowed method when the method is wrong
+func TestSubmitNamesTheAllowedMethodWhenTheMethodIsWrong(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	expected := fixtures["new_pending"]
+
+	t.Run("GET gets 405 that names POST", func(t *testing.T) {
+		harness := newSubmissionHarness(t)
+		request := makeAPIGatewayRequest(expected.JobID, expected.BlogURL)
+		request.RequestContext.HTTP.Method = http.MethodGet
+
+		response := harness.submitter.Handle(makeLambdaContext(submissionTestFunctionARN), request)
+		requireErrorBody(t, response, http.StatusMethodNotAllowed, wantMethodNotAllowedMessage)
+		if allow := response.Headers["allow"]; allow != http.MethodPost {
+			t.Fatalf("405 回應的 allow 標頭應為 POST，實際為 %q", allow)
+		}
+		// content-type 維持 JSON 的寫法，這次加上 allow 標頭不應該動到它。
+		if contentType := response.Headers["content-type"]; contentType != "application/json; charset=utf-8" {
+			t.Fatalf("405 回應的 content-type 不應改變，實際為 %q", contentType)
+		}
+		requireOperations(t, harness.jobService)
+		if harness.dispatcher.CallCount() != 0 {
+			t.Fatalf("方法不對時不應派送，實際派送 %d 次", harness.dispatcher.CallCount())
+		}
+		requireLogRecord(t, harness.logs, map[string]string{"event": "submit_rejected", "reason": "method_not_allowed"})
+	})
+
+	t.Run("accepted POST has no allow header", func(t *testing.T) {
+		harness := newSubmissionHarness(t)
+		harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, expected)}
+		harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
+
+		response := harness.submit(expected.JobID, expected.BlogURL)
+		requireAcceptedBody(t, response, expected.JobID)
+		if _, present := response.Headers["allow"]; present {
+			t.Fatalf("受理的 202 回應不應帶 allow 標頭：%v", response.Headers)
+		}
+	})
+
+	t.Run("unknown path gets 404 without allow header", func(t *testing.T) {
+		harness := newSubmissionHarness(t)
+		request := makeAPIGatewayRequest(expected.JobID, expected.BlogURL)
+		request.RawPath = "/api/other"
+
+		response := harness.submitter.Handle(makeLambdaContext(submissionTestFunctionARN), request)
+		requireErrorBody(t, response, http.StatusNotFound, wantRouteNotFoundMessage)
+		if _, present := response.Headers["allow"]; present {
+			t.Fatalf("404 回應不應帶 allow 標頭：%v", response.Headers)
+		}
+	})
+}
+
 // TestNormalizeBlogURLCanonicalizesSupportedArticleForms 驗證行動版網址 (含追蹤參數與片段) 與 PostView.naver 網址，
 // 都會正規化成共用 fixture 的文章網址。
 // spectra-scenario: backend-ai-photo-parser / Accept common Naver share URL forms
