@@ -43,8 +43,9 @@ REQUEST_FORMAT_MESSAGE = "這次送出的內容無法處理，請重新整理頁
 ARTICLE_URL_MESSAGE = "請貼上單篇 Naver 部落格文章的網址。"
 # 回文章網址說明的兩個代碼：2021 沒有帶文章網址、2022 文章網址不是單篇 Naver 部落格文章；其他代碼都回請求格式說明
 ARTICLE_URL_ERROR_CODES = (2021, 2022)
-# 合格的 Idempotency-Key、合格的文章網址：只用在下面「合格的請求」，用來讓請求通過檢查、走到本文檢查那一步
+# 合格的 Idempotency-Key：只用在下面「合格的請求」，讓請求通過鍵的檢查、走到本文檢查那一步
 VALID_KEY = "00000000-0000-4000-8000-000000000011"
+# 合格的文章網址：只用在下面「合格的請求」，讓請求通過網址的檢查、走到本文檢查那一步
 VALID_BLOG_URL = "https://blog.naver.com/user/12345"
 # 提交被拒絕時印的紀錄事件名稱
 SUBMIT_REJECTED_EVENT = "submit_rejected"

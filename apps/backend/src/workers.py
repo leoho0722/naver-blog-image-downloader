@@ -295,7 +295,7 @@ def invoke_async(context, worker_type: str, payload: dict) -> None:
     """讓這支 Lambda 以非同步方式呼叫自己，把指定類型的 worker 排進背景執行
 
     每次呼叫都重新建立 Lambda client，不在模組載入時建立。事件內容依序是
-    _async_worker、_worker_type，接著才是 payload 的欄位，與原本兩處派送產生的內容相同。
+    _async_worker、_worker_type，接著才是 payload 的欄位。目前只有打包服務用它派送打包 worker。
 
     Args:
         context: Lambda context，取 invoked_function_arn 當作要呼叫的函式

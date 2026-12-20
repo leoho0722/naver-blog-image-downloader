@@ -22,7 +22,8 @@ import httpx
 from boto3.exceptions import S3UploadFailedError
 from botocore.exceptions import ClientError, ReadTimeoutError
 
-# 帶 alias 的函式 ARN：後端以 context.invoked_function_arn 非同步呼叫自己，測試斷言派送時用的是這個值
+# Lambda context 替身預設的函式 ARN（帶 alias 的照片函式）；任務服務與打包服務的 context 各自改用 flow_wiring 的
+# JOB_SERVICE_FUNCTION_ARN、PACKAGER_FUNCTION_ARN。後端以 context.invoked_function_arn 非同步呼叫自己，測試靠 ARN 分辨事件送到了哪一支函式
 INVOKED_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:photos:test"
 # Lambda context 替身預設的 request id（context.aws_request_id）：擷取 worker 認領任務時把它記成 request_id
 LAMBDA_REQUEST_ID = "test-request-id"
@@ -117,6 +118,7 @@ class EventLog:
     """S3 替身與 Lambda 替身共用的依序事件紀錄，用來斷言「先寫入再派送」這類先後順序"""
 
     def __init__(self):
+        """建立還沒有任何事件的紀錄"""
         # 依發生順序排列的所有呼叫
         self.events: list[RecordedEvent] = []
 
@@ -193,6 +195,7 @@ class FakeS3:
     """
 
     def __init__(self, event_log: EventLog | None = None):
+        """建立沒有任何物件的記憶體版 S3；沒有傳入 event_log 時自己建立一份"""
         # 與 Lambda 替身共用的依序事件紀錄
         self.event_log = event_log or EventLog()
         # key 對應到目前保存的物件
@@ -437,7 +440,7 @@ class FakeLambda:
     各自帶一個可省略的 function_name：
     - 沒帶（None）：下一次同步呼叫就套用，不論呼叫的是哪個函式
     - 帶了：只有下一次呼叫「那個函式」的同步呼叫才套用，呼叫其他函式的同步呼叫照常執行處理函式，也不會用掉這個安排。
-      同步呼叫巢狀發生時（例如照片函式呼叫打包服務，打包服務再呼叫任務服務），測試才能只讓其中一段被節流
+      同一個測試裡有好幾支函式的同步呼叫時，測試才能只讓呼叫其中一支函式的那一次被節流
 
     同一次呼叫同時符合「指定函式」與「不限函式」兩種安排時，優先套用指定函式的安排，不限函式的安排留給之後的呼叫。
     每個目標（某個函式名稱，或不限函式）同時只能有一個還沒用掉的安排，重複安排同一個目標會讓測試失敗；
@@ -450,6 +453,7 @@ class FakeLambda:
     """
 
     def __init__(self, event_log: EventLog | None = None):
+        """建立還沒收到任何呼叫的 Lambda 替身；沒有傳入 event_log 時自己建立一份"""
         # 與 S3 替身共用的依序事件紀錄
         self.event_log = event_log or EventLog()
         # 收到的每一次非同步呼叫（也就是 worker 派送），依發生順序排列；不含同步呼叫。被安排成失敗的呼叫也在裡面（error 有值）
@@ -689,6 +693,7 @@ class FakeAwsClients:
     """取代 boto3.client 的工廠：依服務名稱回傳 S3 或 Lambda 替身，其他服務一律視為測試錯誤"""
 
     def __init__(self, s3: FakeS3, lambda_client: FakeLambda):
+        """建立工廠，boto3.client 要 s3 時回傳 s3、要 lambda 時回傳 lambda_client"""
         # 回傳給 boto3.client("s3") 的替身
         self.s3 = s3
         # 回傳給 boto3.client("lambda") 的替身
@@ -715,6 +720,7 @@ class FakeExtraction:
     """
 
     def __init__(self, make_result: Callable[..., Any]):
+        """建立還沒安排任何結果的擷取替身，make_result 用來建立擷取結果"""
         # 建立擷取結果的函式，參數依序是 total_images、successful_downloads、failure_downloads、image_urls、errors、elapsed_time
         self._make_result = make_result
         # 部落格網址對應到要回傳的結果或要拋出的例外
@@ -778,6 +784,7 @@ class FakeImageServer:
     """
 
     def __init__(self):
+        """建立還沒安排任何網址的圖片下載替身"""
         # 網址對應到要回傳的狀態碼與內容
         self._responses: dict[str, tuple[int, bytes, dict[str, str]]] = {}
         # 自訂的處理函式；設定後取代依網址回傳的行為
@@ -818,6 +825,7 @@ class FrozenClock:
     """固定 time.time() 的時鐘，測試中可隨時調整"""
 
     def __init__(self, now: float):
+        """建立停在 now 秒的時鐘"""
         # time.time() 目前回傳的秒數
         self.now = now
 

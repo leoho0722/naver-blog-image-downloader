@@ -10,96 +10,81 @@ from typing import Any
 
 
 class JobStatus(StrEnum):
-    """非同步任務狀態
+    """非同步任務狀態"""
 
-    Attributes:
-        PROCESSING: 任務處理中
-        COMPLETED: 任務已完成
-        FAILED: 任務失敗
-    """
-
+    # 任務處理中
     PROCESSING = "processing"
+    # 任務已完成
     COMPLETED = "completed"
+    # 任務失敗
     FAILED = "failed"
 
 
 class PackageStatus(StrEnum):
-    """圖片打包任務狀態
+    """圖片打包任務狀態"""
 
-    Attributes:
-        PROCESSING: 打包處理中
-        COMPLETED: 打包已完成
-        FAILED: 打包失敗
-    """
-
+    # 打包處理中
     PROCESSING = "processing"
+    # 打包已完成
     COMPLETED = "completed"
+    # 打包失敗
     FAILED = "failed"
 
 
 class JobServiceOperation(StrEnum):
-    """任務服務內部 API 的操作名稱：任務服務（jobs.api）辨識請求、呼叫端（jobs.client）組出請求，都用這一份
+    """任務服務內部 API 的操作名稱：任務服務（jobs.api）辨識請求、呼叫端（jobs.client）組出請求，都用這一份"""
 
-    Attributes:
-        GET_PACKAGEABLE: 取得可以打包的任務文件，任務收斂後不是已完成就回報不能打包
-        CREATE: 建立或重送提交：任務不存在就建立，已存在就依重送規則回傳下一步
-        CONFIRM_DISPATCH: 記錄背景 worker 已受理（派送已確認）
-        REJECT_DISPATCH: 派送被確定拒絕時，把任務改成失敗
-        CLAIM: worker 認領任務
-        COMPLETE: 寫回已完成的結果
-        FAIL: 寫回失敗，或回報解析到期（逾時）
-        SAVE_EXTRACTION_LOG: 替認領任務的擷取 worker 保存擷取 log（只看認領代號，不看任務狀態與期限）
-    """
-
+    # 取得可以打包的任務文件，任務收斂後不是已完成就回報不能打包
     GET_PACKAGEABLE = "get_packageable"
+    # 建立或重送提交：任務不存在就建立，已存在就依重送規則回傳下一步
     CREATE = "create"
+    # 記錄背景 worker 已受理（派送已確認）
     CONFIRM_DISPATCH = "confirm_dispatch"
+    # 派送被確定拒絕時，把任務改成失敗
     REJECT_DISPATCH = "reject_dispatch"
+    # worker 認領任務
     CLAIM = "claim"
+    # 寫回已完成的結果
     COMPLETE = "complete"
+    # 寫回失敗，或回報解析到期（逾時）
     FAIL = "fail"
+    # 替認領任務的擷取 worker 保存擷取 log（只看認領代號，不看任務狀態與期限）
     SAVE_EXTRACTION_LOG = "save_extraction_log"
 
 
 class JobServiceErrorCode(StrEnum):
-    """任務服務內部 API 回報失敗時的錯誤代號：任務服務與呼叫端共用，代號只定義在這裡
+    """任務服務內部 API 回報失敗時的錯誤代號：任務服務與呼叫端共用，代號只定義在這裡"""
 
-    Attributes:
-        NOT_FOUND: 任務不存在
-        NOT_READY: 任務尚未完成或已失敗，不能打包（只有 get_packageable）
-        MALFORMED: 任務資料格式錯誤，無法判斷是否逾期
-        UNAVAILABLE: 條件寫入連續被別人搶先，稍後重試有機會成功（唯一可以重試的代號）
-        BAD_REQUEST: 內部請求本身無法辨識
-        CONFLICT: 請求與已保存的任務不符（提交的 parser 或網址和保存的不一樣）
-        NOT_PROCESSING: 任務已經結束（已完成或已失敗），不能再認領或寫入結果
-        ALREADY_CLAIMED: 任務已被其他 worker 認領
-        CLAIM_MISMATCH: 任務不是由這個認領代號認領，不能寫回結果
-        EXPIRED: 任務已逾期，已收斂成逾時失敗
-    """
-
+    # 任務不存在
     NOT_FOUND = "not_found"
+    # 任務尚未完成或已失敗，不能打包（只有 get_packageable）
     NOT_READY = "not_ready"
+    # 任務資料格式錯誤，無法判斷是否逾期
     MALFORMED = "malformed"
+    # 條件寫入連續被別人搶先，稍後重試有機會成功（唯一可以重試的代號）
     UNAVAILABLE = "unavailable"
+    # 內部請求本身無法辨識
     BAD_REQUEST = "bad_request"
+    # 請求與已保存的任務不符（提交的 parser 或網址和保存的不一樣）
     CONFLICT = "conflict"
+    # 任務已經結束（已完成或已失敗），不能再認領或寫入結果
     NOT_PROCESSING = "not_processing"
+    # 任務已被其他 worker 認領
     ALREADY_CLAIMED = "already_claimed"
+    # 任務不是由這個認領代號認領，不能寫回結果
     CLAIM_MISMATCH = "claim_mismatch"
+    # 任務已逾期，已收斂成逾時失敗
     EXPIRED = "expired"
 
 
 class JobSubmissionNext(StrEnum):
-    """提交相關的操作（create、confirm_dispatch、reject_dispatch）成功時，告訴呼叫端下一步要做什麼
+    """提交相關的操作（create、confirm_dispatch、reject_dispatch）成功時，告訴呼叫端下一步要做什麼"""
 
-    Attributes:
-        DISPATCH: 派送背景 worker
-        ACCEPTED: 已受理，回 202，不派送
-        FAILED: 回已保存的失敗
-    """
-
+    # 派送背景 worker
     DISPATCH = "dispatch"
+    # 已受理，回 202，不派送
     ACCEPTED = "accepted"
+    # 回已保存的失敗
     FAILED = "failed"
 
 
@@ -109,50 +94,45 @@ class CallFailureKind(StrEnum):
     workers.ServiceCallFailure 以它說明失敗的原因，呼叫端依它決定要不要重試、紀錄裡的 outcome 寫什麼。
     名稱與值和 Go 的 CallFailureKind（apps/backend-go/job_service_client.go）一致；
     Go 另外有 canceled、request_not_built 兩種，Python 用到時再加，現在不先列出。
-
-    Attributes:
-        THROTTLED: Lambda 因並行名額不足拒絕這次呼叫（TooManyRequestsException，HTTP 429），被呼叫的函式沒有執行
-        FUNCTION_ERROR: 同步呼叫的回應帶 FunctionError（被呼叫的函式執行失敗）
-        NOT_JSON_OBJECT: 同步呼叫的回應內容不是 JSON 物件（空白、陣列、字串、null 或不是合法的 JSON）
-        TIMEOUT: 連線或讀取逾時，被呼叫的函式可能已經執行，也可能沒有
-        CONNECTION_ERROR: 連不上 Lambda 服務，或連線中途被中斷，被呼叫的函式可能已經執行，也可能沒有
-        INVOKE_ERROR: Lambda 服務回了其他錯誤（例如沒有呼叫權限、函式不存在、請求過大），會帶錯誤代碼與 HTTP 狀態碼
-        MALFORMED_RESPONSE: 回應的形狀不是約定的樣子，例如非同步呼叫的狀態碼不是 202，
-            或 jobs.client 讀到的任務服務回應缺少必要欄位、欄位型別不對
-        UNKNOWN_ERROR_CODE: 任務服務回了呼叫端不認得的錯誤代號；由 jobs.client 判斷，不是 Lambda 呼叫本身的失敗
-        REQUEST_TOO_LARGE: 非同步呼叫的請求內容超過上限，jobs.client 不送出它，所以完全沒有呼叫任務服務；
-            只用在 job_service_call 紀錄的 outcome，不會出現在 ServiceCallFailure 的 kind 上
     """
 
+    # Lambda 因並行名額不足拒絕這次呼叫（TooManyRequestsException，HTTP 429），被呼叫的函式沒有執行
     THROTTLED = "throttled"
+    # 同步呼叫的回應帶 FunctionError（被呼叫的函式執行失敗）
     FUNCTION_ERROR = "function_error"
+    # 同步呼叫的回應內容不是 JSON 物件（空白、陣列、字串、null 或不是合法的 JSON）
     NOT_JSON_OBJECT = "not_json_object"
+    # 連線或讀取逾時，被呼叫的函式可能已經執行，也可能沒有
     TIMEOUT = "timeout"
+    # 連不上 Lambda 服務，或連線中途被中斷，被呼叫的函式可能已經執行，也可能沒有
     CONNECTION_ERROR = "connection_error"
+    # Lambda 服務回了其他錯誤（例如沒有呼叫權限、函式不存在、請求過大），會帶錯誤代碼與 HTTP 狀態碼
     INVOKE_ERROR = "invoke_error"
+    # 回應的形狀不是約定的樣子，例如非同步呼叫的狀態碼不是 202，
+    # 或 jobs.client 讀到的任務服務回應缺少必要欄位、欄位型別不對
     MALFORMED_RESPONSE = "malformed_response"
+    # 任務服務回了呼叫端不認得的錯誤代號；由 jobs.client 判斷，不是 Lambda 呼叫本身的失敗
     UNKNOWN_ERROR_CODE = "unknown_error_code"
+    # 非同步呼叫的請求內容超過上限，jobs.client 不送出它，所以完全沒有呼叫任務服務；
+    # 只用在 job_service_call 紀錄的 outcome，不會出現在 ServiceCallFailure 的 kind 上
     REQUEST_TOO_LARGE = "request_too_large"
 
 
 @dataclass
 class DownloadResult:
-    """圖片下載結果
+    """圖片下載結果"""
 
-    Attributes:
-        total_images: 成功加失敗的張數（successful_downloads + failure_downloads）；重複的網址只算一張
-        successful_downloads: 去重後取得的圖片網址數（等於 image_urls 的長度）
-        failure_downloads: 讀不到可用網址的圖片元素數
-        image_urls: 成功擷取的圖片 URL 列表
-        errors: 錯誤訊息列表
-        elapsed_time: 執行耗時（秒）
-    """
-
+    # 成功加失敗的張數（successful_downloads + failure_downloads）；重複的網址只算一張
     total_images: int
+    # 去重後取得的圖片網址數（等於 image_urls 的長度）
     successful_downloads: int
+    # 讀不到可用網址的圖片元素數
     failure_downloads: int
+    # 成功擷取的圖片 URL 列表
     image_urls: list[str]
+    # 錯誤訊息列表
     errors: list[str]
+    # 執行耗時（秒）
     elapsed_time: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:

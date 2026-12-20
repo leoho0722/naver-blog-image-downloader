@@ -14,6 +14,8 @@ ENTRY = {"event": "image_host_blocked", "stage": "url", "scheme": "https", "host
 
 
 class LogEventTests(unittest.TestCase):
+    """helper.log_event 的行為：不論 DEBUG_MODE 都印出一行 JSON、收進 log list，非 ASCII 字元保持可讀"""
+
     def setUp(self):
         """每個測試開始與結束時都清空 log list，避免和其他測試互相影響"""
         helper.clear_logs()

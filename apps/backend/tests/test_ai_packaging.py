@@ -228,6 +228,8 @@ def zip_keys(backend: Backend) -> list[str]:
 
 
 class AIJobPackagingTests(unittest.TestCase):
+    """AI 任務的打包請求與打包 worker：選取照片、快取、拒絕與失敗的情況"""
+
     def setUp(self):
         """固定現在時間，逾期判斷與打包文件的建立時間才有確定的值"""
         freeze_time(self, NOW)
@@ -276,6 +278,7 @@ class AIJobPackagingTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / No cache match proceeds normally
     # spectra-scenario: backend-image-packaging / Download the first and third photos of a completed Go job
     def test_selected_ai_images_are_zipped_and_same_indices_in_any_order_hit_cache(self):
+        """依選取的索引只打包那些照片，沒有選取時打包全部；同一組索引換個順序再請求時命中快取，不重新打包"""
         image_names = ["first.jpg", "omitted.jpg", "third.jpg"] + [f"photo-{index + 1}.jpg" for index in range(3, 10)]
         image_urls = [
             f"https://{'postfiles.pstatic.net' if index % 2 == 0 else 'mblogthumb-phinf.pstatic.net'}/article/{name}"
@@ -356,6 +359,7 @@ class AIJobPackagingTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / Answer the package routes
     # spectra-scenario: backend-image-packaging / Answer the package routes / Package route responses
     def test_incomplete_expired_and_failed_ai_jobs_are_rejected_before_cache_or_dispatch(self):
+        """處理中、已逾期與已失敗的任務在讀快取與派送之前就被拒絕；只有已逾期的任務會被寫成失敗"""
         # 最後一欄是逾期收斂寫入任務文件的次數：只有已逾期的處理中任務會被寫成 failed
         cases = (
             ("processing", 2_000, JobStatus.PROCESSING, PROCESSING_MESSAGE, 0),
@@ -387,6 +391,7 @@ class AIJobPackagingTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job
     # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job / Rejection message by job kind and status
     def test_write_conflict_rejection_message_follows_the_reread_job_status(self):
+        """逾期收斂的寫入被搶先時重讀任務，拒絕的說明依重讀到的狀態決定"""
         cases = (
             ("reread_processing", {"status": JobStatus.PROCESSING, "expires_at": 999}, PROCESSING_MESSAGE),
             ("reread_failed", {"status": JobStatus.FAILED, "result": {"errors": ["解析失敗"]}}, FAILED_MESSAGE),
@@ -409,6 +414,7 @@ class AIJobPackagingTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / Package worker triggered by async invoke
     # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job / Rejection message by job kind and status
     def test_package_worker_does_not_download_unfinished_or_failed_ai_jobs(self):
+        """打包 worker 遇到處理中、已逾期或已失敗的任務時不下載任何照片，打包記成失敗"""
         # 最後一欄是逾期收斂寫入任務文件的次數：只有已逾期的處理中任務會被寫成 failed
         cases = (
             ("processing", 2_000, JobStatus.PROCESSING, PROCESSING_MESSAGE, 0),
@@ -439,6 +445,7 @@ class AIJobPackagingTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / Package worker triggered by async invoke
     # spectra-scenario: backend-image-packaging / Reject packaging for an incomplete job / Rejection message by job kind and status
     def test_package_worker_failure_message_follows_the_reread_job_status_after_write_conflict(self):
+        """打包 worker 的逾期收斂寫入被搶先時重讀任務，失敗說明依重讀到的狀態決定"""
         cases = (
             ("reread_processing", {"status": JobStatus.PROCESSING, "expires_at": 999}, PROCESSING_MESSAGE),
             ("reread_failed", {"status": JobStatus.FAILED, "result": {"errors": ["解析失敗"]}}, FAILED_MESSAGE),
@@ -459,6 +466,7 @@ class AIJobPackagingTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Report malformed AI job data when packaging
     def test_package_request_returns_500_with_only_error_when_expires_at_is_malformed(self):
+        """任務的 expires_at 格式錯誤時，打包請求回 500，本文只有 error"""
         for case_name, expires_fields in MALFORMED_EXPIRES_AT_CASES:
             with self.subTest(case_name=case_name):
                 backend = install_backend_fakes(self)
@@ -481,6 +489,7 @@ class AIJobPackagingTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Report malformed AI job data when packaging
     def test_package_worker_marks_failed_without_downloading_when_expires_at_is_malformed(self):
+        """任務的 expires_at 格式錯誤時，打包 worker 不下載任何照片、不改寫任務，直接把打包記成失敗"""
         for case_name, expires_fields in MALFORMED_EXPIRES_AT_CASES:
             with self.subTest(case_name=case_name):
                 backend = install_backend_fakes(self)
@@ -503,6 +512,7 @@ class AIJobPackagingTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Reject indices that are not integers
     def test_package_request_returns_400_and_creates_nothing_when_indices_are_not_integers(self):
+        """indices 不是整數清單時回 400，不留下任何打包痕跡"""
         job = completed_ai_job([f"https://postfiles.pstatic.net/article/photo-{n}.jpg" for n in range(3)])
 
         for case_name, invalid_indices in INVALID_INDICES_CASES:
@@ -518,6 +528,7 @@ class AIJobPackagingTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Skip indices outside the published range
     def test_package_worker_skips_indices_outside_the_published_range_and_packages_the_rest(self):
+        """超出已發布照片範圍的索引照常受理，打包 worker 略過它們、打包其餘的照片"""
         image_urls = [
             "https://postfiles.pstatic.net/article/first.jpg",
             "https://mblogthumb-phinf.pstatic.net/article/omitted.jpg",
@@ -553,6 +564,7 @@ class AIJobPackagingTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Skip negative indices
     def test_package_worker_skips_negative_indices_instead_of_counting_from_the_end(self):
+        """負數索引直接略過，不會像 Python 一樣從結尾倒數"""
         image_urls = [
             "https://postfiles.pstatic.net/article/first.jpg",
             # 結尾是斜線、沒有檔名：打包時改用相簿位置命名為 photo_2.jpg
@@ -582,6 +594,7 @@ class AIJobPackagingTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / Package request with missing job_id
     # spectra-scenario: backend-image-packaging / Package request with invalid job_id
     def test_missing_and_unknown_job_ids_keep_existing_responses(self):
+        """缺少 job_id 回 400、任務不存在回 404，回應和原本相同，也不留下任何打包痕跡"""
         backend = install_backend_fakes(self)
 
         missing = backend.handle_event_at(Entry.PACKAGER, package_create_event({}))

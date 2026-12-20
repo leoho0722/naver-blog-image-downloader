@@ -120,18 +120,16 @@ class _SubmitRejectedReason(StrEnum):
     """submit_rejected 紀錄的 reason 欄位值：值和 Go 後端的 submitReason* 常數相同
 
     任務服務在同一個行程裡呼叫 jobs.api，沒有「呼叫任務服務失敗」這一類原因，所以只有四種。
-
-    Attributes:
-        INVALID_REQUEST: 請求本文、文章網址或 Idempotency-Key 沒有通過檢查
-        KEY_BOUND_TO_OTHER_JOB: 同一把 Idempotency-Key 已綁定其他任務（create 回 conflict，不符的欄位是 parser）
-        KEY_USED_FOR_OTHER_ARTICLE: 同一把 Idempotency-Key 已用於另一篇文章（create 回 conflict，不符的欄位是 blog_url）
-        JOB_SERVICE_RULE_ERROR: 任務服務回了無法處理的錯誤代號（conflict 以外的代號，或 reject_dispatch 的任何錯誤）；
-            紀錄另外帶 job_service_operation 與 job_service_outcome
     """
 
+    # 請求本文、文章網址或 Idempotency-Key 沒有通過檢查
     INVALID_REQUEST = "invalid_request"
+    # 同一把 Idempotency-Key 已綁定其他任務（create 回 conflict，不符的欄位是 parser）
     KEY_BOUND_TO_OTHER_JOB = "key_bound_to_other_job"
+    # 同一把 Idempotency-Key 已用於另一篇文章（create 回 conflict，不符的欄位是 blog_url）
     KEY_USED_FOR_OTHER_ARTICLE = "key_used_for_other_article"
+    # 任務服務回了無法處理的錯誤代號（conflict 以外的代號，或 reject_dispatch 的任何錯誤）；
+    # 紀錄另外帶 job_service_operation 與 job_service_outcome
     JOB_SERVICE_RULE_ERROR = "job_service_rule_error"
 
 

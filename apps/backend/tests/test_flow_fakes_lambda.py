@@ -59,8 +59,9 @@ from jobs.errors import MalformedJobError
 
 # 測試用的函式名稱：登記在 FakeLambda 上的處理函式用它來呼叫
 FUNCTION_NAME = "fake-function"
-# 測試用的另外兩個函式名稱：「只影響指定函式」的測試用它們分辨哪一個函式被安排了結果
+# 「只影響指定函式」的測試用的第一個函式名稱：沒有被安排任何結果，呼叫照常執行
 FUNCTION_A_NAME = "function-a"
+# 「只影響指定函式」的測試用的第二個函式名稱：只有它被安排了結果（例如節流）
 FUNCTION_B_NAME = "function-b"
 # 任務服務的處理函式測試用的任務 ID
 JOB_ID = "job-1"

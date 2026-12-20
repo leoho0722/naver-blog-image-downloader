@@ -40,7 +40,9 @@ from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Backend, install_backend_fake
 from workers import ServiceCallFailure
 
 # 清理模組與擷取模組要在 flow_wiring 匯入之後才取得：flow_wiring 經由 app 載入擷取模組，擷取模組再載入清理模組，這裡只是取同一個模組
+# browser_cleanup 是擷取用的瀏覽器清理模組（extraction.browser_cleanup）
 browser_cleanup = importlib.import_module("extraction.browser_cleanup")
+# naver_module 是 Naver 文章的擷取模組（extraction.naver），擷取 worker 在這裡
 naver_module = importlib.import_module("extraction.naver")
 
 # 測試用的部落格文章網址
@@ -405,6 +407,7 @@ class TimerRecorder:
     """換在 threading.Timer 這個模組屬性上的工廠：實作建立計時器時，拿到的是記下參數的計時器替身"""
 
     def __init__(self):
+        """建立還沒建立過任何計時器替身的工廠"""
         # 建立過的計時器替身，依建立順序排列
         self.timers: list[FakeTimer] = []
         # 任何一個計時器替身 start() 之後就會 set，讓測試知道計時器已啟動

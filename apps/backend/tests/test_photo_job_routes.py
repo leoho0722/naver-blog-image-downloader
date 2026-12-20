@@ -21,11 +21,13 @@ from flow_wiring import Backend, Entry, install_backend_fakes
 CREATED_AT = 1_900_000_000
 # 任務的期限（UTC 秒）：建立時間加 480 秒
 EXPIRES_AT = 1_900_000_480
-# 範例表 submissions of both kinds：一般任務的 Idempotency-Key 與文章網址
+# 範例表 submissions of both kinds：一般任務的 Idempotency-Key
 REGULAR_KEY = "00000000-0000-4000-8000-000000000044"
+# 範例表 submissions of both kinds：一般任務的文章網址
 REGULAR_URL = "https://blog.naver.com/user/44"
-# 範例表 submissions of both kinds：AI 任務的 Idempotency-Key 與文章網址
+# 範例表 submissions of both kinds：AI 任務的 Idempotency-Key
 AI_KEY = "00000000-0000-4000-8000-000000000045"
+# 範例表 submissions of both kinds：AI 任務的文章網址
 AI_URL = "https://blog.naver.com/user/45"
 # 任務服務因為請求內容不合格（例如本文帶 action）回 400 時，回給使用者的說明：重新整理的說明後面接「（錯誤代碼：2015）」，
 # 2015 是本文有 blog_url 以外的成員（action 就是這樣的成員）
