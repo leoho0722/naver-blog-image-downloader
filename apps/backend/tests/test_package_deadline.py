@@ -1,10 +1,11 @@
-"""打包期限收斂的測試：驗證 spec backend-image-packaging 的需求「Packages settle to failed after their deadline」
+"""打包期限收斂的測試：驗證 spec backend-image-packaging 的需求「Packages settle to failed after their deadline」、
+「Each package runs its worker at most once」與「The package worker stores its outcome only while it holds the package」
 
 打包服務回答 GET /api/packages/{package_id} 時，讀到處理中、expires_at 是整數而且已到期限的打包，
 要先把它存成失敗（錯誤代碼 1004）再回答，只印一行 package_failed；寫入以讀取時的 ETag 條件寫入，
 被別人搶先就重讀重判，最多 3 次，3 次都被搶先時回答最後一次讀到的打包，不以錯誤結束。
 
-涵蓋五段：
+涵蓋七段：
 - 路由層的行為：範例表 package states at the deadline 的 8 列、只印一次、先被 worker 寫入結果、每次寫入都被搶先
   （以 FakeS3 的 before_operation 在收斂的 put_object 送出之前改動保存的文件，讓 ETag 真的改變，條件寫入才會被 S3 拒絕）
 - 補充：保留其他欄位、整數秒、重讀時打包不見了、其他 S3 錯誤不被吞掉、不論 DEBUG_MODE 都會印紀錄
@@ -13,6 +14,9 @@
   驗證認領欄位在任務服務被呼叫之前寫入、範例表 runs that do not claim 的 5 列、重試的執行留給期限收斂、
   略過的執行不蓋掉前一次的 log、自己的認領已寫入時繼續執行、認領一直被搶先時略過、認領碰到 S3 錯誤時讓 Lambda 重試
 - 認領的規則本身：packager.service.claim_package 的判斷順序、收斂被搶先時重讀重判，以及誤用參數時明確失敗
+- 打包 worker 結束時保存結果（經打包服務入口執行 worker）：範例表 outcome writes 的 5 列、結果被略過時仍保存打包 log、
+  自己已經寫入的結果視為已保存、寫入一直被搶先時略過，以及認領之後每一種失敗的結果都經條件寫入、被略過時印 package_result_ignored
+- 保存結果的規則本身：packager.service.store_worker_result 的判斷順序、寫入被搶先時重讀重判，以及誤用參數時明確失敗
 
 S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS；時間用固定時鐘。
 """
@@ -23,6 +27,7 @@ import json
 import os
 import unittest
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -39,6 +44,7 @@ from flow_wiring import (
     install_backend_fakes,
 )
 
+from data_models import PackageStatus
 from packager import repository, service
 
 # 事先保存的打包 ID（spec 範例使用 p1）
@@ -708,9 +714,23 @@ CLAIM_IMAGE_URLS = (
 CLAIM_IMAGE_CONTENTS = (b"image-a", b"image-b")
 # 沒有認領到而略過的執行，在標準輸出印出的那一行紀錄的事件名稱
 WORKER_SKIPPED_EVENT = "package_worker_skipped"
-# 打包 worker 的結果被略過（沒有寫進打包文件）時印出的那一行紀錄的事件名稱；
-# 這裡只用來確認：沒有整數期限的打包正常完成時，不會印出它
+# 打包 worker 的結果被略過（沒有寫進打包文件）時印出的那一行紀錄的事件名稱
 RESULT_IGNORED_EVENT = "package_result_ignored"
+# 範例「Keep the stored package when the outcome arrives late」只打包第一張照片（completed with 1 image）時，
+# 事件與打包文件的照片選擇
+ONE_IMAGE_INDICES = [0]
+# 範例「outcome writes」與其他結果寫入範例：這次執行認領、開始上傳 ZIP 的時間（UTC 秒），比任何範例列的現在時間都早
+RESULT_RUN_TIME = 1_900_000_100
+# 範例「outcome writes」第 2 列：狀態查詢把打包收斂成失敗的時間（UTC 秒），也是那一列的現在時間
+STATUS_ROUTE_SETTLE_TIME = 1_900_000_190
+# 結果寫入測試用的「完成」結果：1 張圖片，逐字寫出（不從後端取得）
+COMPLETED_RESULT = {
+    "file_count": 1,
+    "file_size": 10,
+    "download_url": "https://example.test/packages/p1/images.zip",
+}
+# 結果寫入測試用的「失敗」結果：所有圖片都下載失敗
+ALL_DOWNLOADS_FAILED_RESULT = {"error": ALL_DOWNLOADS_FAILED_ERROR}
 
 
 def completed_job_document() -> dict:
@@ -767,6 +787,21 @@ def claimed_by_another_run(**fields: Any) -> dict:
     )
 
 
+def claimed_by_this_run(**fields: Any) -> dict:
+    """組出已經被這次執行（認領代號 OWN_CLAIM_TOKEN）認領的處理中打包 p1：認領時間是 1900000001，request id 是 req-1
+
+    Args:
+        **fields: 交給 claimable_package 的欄位，例如 status、result、expires_at
+    """
+    return claimable_package(
+        worker_claimed_at=1_900_000_001,
+        updated_at=1_900_000_001,
+        worker_claim_token=OWN_CLAIM_TOKEN,
+        worker_request_id=CLAIM_REQUEST_ID,
+        **fields,
+    )
+
+
 def worker_event() -> dict:
     """組出 p1 的打包 worker 事件：任務是 j1，照片選擇是全部（不帶 indices 的效果）"""
     return {
@@ -775,6 +810,51 @@ def worker_event() -> dict:
         "package_id": PACKAGE_ID,
         "job_id": JOB_ID,
         "indices": None,
+    }
+
+
+def one_image_worker_event() -> dict:
+    """組出 p1 的打包 worker 事件：照片選擇是第一張（ONE_IMAGE_INDICES），打包完成時 file_count 是 1"""
+    return {**worker_event(), "indices": list(ONE_IMAGE_INDICES)}
+
+
+def request_document(params: dict) -> Any:
+    """把 put_object 這次請求的本文（Body）解析成 JSON"""
+    body = params["Body"]
+    return json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
+
+
+def printed_events(output: str, *events: str) -> list[dict]:
+    """從標準輸出的文字，依印出的順序挑出 event 欄位是指定事件之一的 JSON 行，解析成 dict 回傳（其他行一律略過）
+
+    Args:
+        output: 標準輸出的文字
+        *events: 要挑出的事件名稱
+    """
+    printed = []
+    for line in output.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("event") in events:
+            printed.append(entry)
+    return printed
+
+
+def result_ignored_line(status: str, reason: str) -> dict:
+    """組出預期的 package_result_ignored 紀錄：打包 p1、任務 j1，欄位與順序都固定
+
+    Args:
+        status: 這次執行想寫入的狀態（completed 或 failed）
+        reason: 沒有寫進去的原因，也就是保存結果的結果
+    """
+    return {
+        "event": "package_result_ignored",
+        "package_id": "p1",
+        "job_id": "j1",
+        "status": status,
+        "reason": reason,
     }
 
 
@@ -851,7 +931,7 @@ class PackageClaimTestCase(unittest.TestCase):
         etag = None if package is None else backend.s3.seed_json(PACKAGE_KEY, package)
         return backend, etag
 
-    def run_worker(self, backend: Backend, context: Any = None) -> str:
+    def run_worker(self, backend: Backend, context: Any = None, event: dict | None = None) -> str:
         """把 p1 的打包 worker 事件交給打包服務的入口，回傳這次呼叫印到標準輸出的文字
 
         入口執行 worker 不回傳值；worker 若拋出例外，這裡不攔截，測試會直接失敗。
@@ -859,10 +939,12 @@ class PackageClaimTestCase(unittest.TestCase):
         Args:
             backend: 接好替身的後端
             context: Lambda context；沒給時是 request id 為 req-1 的打包服務 context
+            event: 要交給入口的 worker 事件；沒給時是 worker_event()（打包全部照片）
         """
         lambda_context_of_the_run = claim_context() if context is None else context
+        event_of_the_run = worker_event() if event is None else event
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            result = backend.handle_event_at(Entry.PACKAGER, worker_event(), lambda_context_of_the_run)
+            result = backend.handle_event_at(Entry.PACKAGER, event_of_the_run, lambda_context_of_the_run)
         self.assertIsNone(result)
         return output.getvalue()
 
@@ -1131,9 +1213,14 @@ class PackageClaimWorkerTest(PackageClaimTestCase):
         self.assert_lowercase_uuid_version_4(claim_token)
         self.assertEqual(event_json_lines(output, WORKER_SKIPPED_EVENT), [])
         self.assertEqual(len(backend.lambda_client.sync_invocations), 1)
-        # 認領的條件寫入只送出一次（被拒絕的那一次），重讀之後沒有再寫一次
-        conditional_puts = [call for call in backend.s3.calls_to("put_object", PACKAGE_KEY) if "IfMatch" in call.params]
-        self.assertEqual(len(conditional_puts), 1)
+        # 認領的條件寫入（本文的狀態還是 processing）只送出一次（被拒絕的那一次），重讀之後沒有再寫一次；
+        # 之後保存結果的條件寫入（本文的狀態是 completed）是另一次寫入，不算在認領裡
+        claim_puts = [
+            call
+            for call in backend.s3.calls_to("put_object", PACKAGE_KEY)
+            if "IfMatch" in call.params and call.json_body()["status"] == "processing"
+        ]
+        self.assertEqual(len(claim_puts), 1)
         final = backend.s3.read_json(PACKAGE_KEY)
         self.assertEqual(final["status"], "completed")
         self.assertEqual(final["result"]["file_count"], 2)
@@ -1408,6 +1495,1117 @@ class ClaimPackageRuleTest(PackageClaimTestCase):
 
         self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.s3.read_json(PACKAGE_KEY), claimable_package())
+
+
+# ── 打包 worker 結束時保存結果（需求 The package worker stores its outcome only while it holds the package）──
+
+
+@dataclass
+class UploadObservation:
+    """worker 開始上傳 ZIP 的那一刻（保存結果之前），測試記下的打包文件"""
+
+    # 認領之後、被測試改動之前保存的打包文件；worker 還沒走到上傳時是 None
+    claimed: dict | None = None
+    # 被測試改動之後保存的打包文件；打包文件被刪掉，或 worker 還沒走到上傳時是 None
+    changed: dict | None = None
+    # 被測試改動之後保存的打包文件的 ETag；打包文件被刪掉，或 worker 還沒走到上傳時是 None
+    etag: str | None = None
+
+
+def keep_the_package(claimed: dict) -> dict:
+    """範例列「處理中、由這次執行認領」：打包文件維持認領之後的樣子"""
+    return claimed
+
+
+def settle_like_the_status_route(claimed: dict) -> dict:
+    """範例列「已失敗，錯誤代碼 1004，由狀態查詢收斂」：打包文件被改成狀態查詢收斂之後的樣子（時間是 1900000190）"""
+    return {
+        **claimed,
+        "status": "failed",
+        "result": {"error": DEADLINE_EXCEEDED_ERROR},
+        "updated_at": STATUS_ROUTE_SETTLE_TIME,
+    }
+
+
+def hand_the_claim_to_another_run(claimed: dict) -> dict:
+    """範例列「處理中、worker_claim_token 是另一次執行的」：打包文件的認領代號被換成另一次執行的"""
+    return {**claimed, "worker_claim_token": OTHER_CLAIM_TOKEN}
+
+
+def remove_the_package(claimed: dict) -> None:
+    """範例列「打包文件已被移除」：回傳 None，代表把打包文件刪掉"""
+    return None
+
+
+@dataclass(frozen=True)
+class OutcomeWriteCase:
+    """範例表 outcome writes 的一列：保存結果時打包文件是什麼狀態、現在幾點，以及保存之後的打包文件與印出的紀錄"""
+
+    # 這一列的名稱，給子測試辨認
+    name: str
+    # worker 上傳 ZIP 時，把認領之後保存的打包文件改成這一列的狀態；回傳 None 代表把打包文件刪掉
+    change: Callable[[dict], dict | None]
+    # 這一列的現在時間（UTC 秒）：worker 上傳 ZIP 時，時鐘被調到這個時間
+    now: int
+    # 預期保存之後的打包文件：completed 是寫入了 1 張圖片的完成結果、unchanged 是和改動之後完全相同、
+    # failure_at_the_deadline 是被收斂成 1004 的失敗、removed 是打包文件仍不存在
+    kept: str
+    # 預期 package_result_ignored 的 reason；None 代表沒有這一行
+    reason: str | None
+    # 預期標準輸出裡 package_failed（錯誤代碼 1004）的行數
+    failed_lines: int
+
+
+# 範例表 outcome writes 的 5 列（每列的 worker 都是在 1900000100 認領、上傳 ZIP 時才把時間調到這一列的現在時間）
+OUTCOME_WRITE_CASES = (
+    OutcomeWriteCase(
+        name="claimed_by_this_run_before_the_deadline",
+        change=keep_the_package,
+        now=1_900_000_150,
+        kept="completed",
+        reason=None,
+        failed_lines=0,
+    ),
+    OutcomeWriteCase(
+        name="failed_by_the_status_route",
+        change=settle_like_the_status_route,
+        now=1_900_000_190,
+        kept="unchanged",
+        reason="not_processing",
+        failed_lines=0,
+    ),
+    OutcomeWriteCase(
+        name="claimed_by_another_run",
+        change=hand_the_claim_to_another_run,
+        now=1_900_000_150,
+        kept="unchanged",
+        reason="claim_mismatch",
+        failed_lines=0,
+    ),
+    OutcomeWriteCase(
+        name="claimed_by_this_run_at_the_deadline",
+        change=keep_the_package,
+        now=1_900_000_180,
+        kept="failure_at_the_deadline",
+        reason="deadline_passed",
+        failed_lines=1,
+    ),
+    OutcomeWriteCase(
+        name="removed",
+        change=remove_the_package,
+        now=1_900_000_150,
+        kept="removed",
+        reason="package_not_found",
+        failed_lines=0,
+    ),
+)
+
+
+def change_nothing(backend: Backend) -> None:
+    """不改動任何東西：這一種失敗的原因在 worker 事件本身（例如照片選擇超出範圍）"""
+
+
+def remove_the_job(backend: Backend) -> None:
+    """安排失敗：任務 j1 不存在"""
+    backend.s3.delete(JOB_KEY)
+
+
+def leave_the_job_processing(backend: Backend) -> None:
+    """安排失敗：任務 j1 還在處理中（期限還沒到），不能打包"""
+    backend.s3.seed_json(JOB_KEY, {**completed_job_document(), "status": "processing", "result": None})
+
+
+def remove_the_job_deadline(backend: Backend) -> None:
+    """安排失敗：處理中的任務 j1 沒有整數的 expires_at，任務資料格式錯誤"""
+    job = {**completed_job_document(), "status": "processing", "result": None}
+    del job["expires_at"]
+    backend.s3.seed_json(JOB_KEY, job)
+
+
+def throttle_the_job_service(backend: Backend) -> None:
+    """安排失敗：打包 worker 呼叫任務服務時被 Lambda 節流"""
+    backend.lambda_client.throttle_next_call(function_name=JOB_SERVICE_FUNCTION_NAME)
+
+
+def break_the_job_service_answer(backend: Backend) -> None:
+    """安排失敗：任務服務回傳的內容不是 JSON 物件，worker 讀不懂"""
+    backend.lambda_client.respond_to_next_call_with(b"[]", function_name=JOB_SERVICE_FUNCTION_NAME)
+
+
+def remove_the_job_result(backend: Backend) -> None:
+    """安排失敗：任務 j1 已完成，但沒有保存結果"""
+    backend.s3.seed_json(JOB_KEY, {**completed_job_document(), "result": None})
+
+
+def fail_every_download(backend: Backend) -> None:
+    """安排失敗：兩張圖片的網址都回 404，所有圖片下載失敗"""
+    for image_url in CLAIM_IMAGE_URLS:
+        backend.images.serve(image_url, b"", status=404)
+
+
+def deny_the_zip_upload(backend: Backend) -> None:
+    """安排失敗：ZIP 上傳到 S3 時被拒絕（AccessDenied），假 S3 照 boto3 的做法包成 S3UploadFailedError"""
+    backend.s3.fail("upload_file", ZIP_KEY, "AccessDenied", 403)
+
+
+# ZIP 上傳被拒絕時，標準輸出 package_failed 紀錄的完整內容（錯誤代碼 1002）
+UPLOAD_FAILED_LINE = {
+    "event": "package_failed",
+    "package_id": "p1",
+    "job_id": "j1",
+    "error_type": "S3UploadFailedError",
+    "error_code": 1002,
+    "error_meaning": "ZIP 上傳到 S3 失敗",
+}
+
+
+@dataclass(frozen=True)
+class LateFailureCase:
+    """認領之後的一種失敗結果：怎麼讓 worker 走到這種失敗，以及它印不印 package_failed"""
+
+    # 這一種失敗的名稱，給子測試辨認
+    name: str
+    # 安排 worker 走到這種失敗的函式，參數是後端
+    arrange: Callable[[Backend], None]
+    # worker 事件的照片選擇；None 代表全部
+    indices: list[int] | None
+    # 預期標準輸出的 package_failed 紀錄；None 代表這種失敗不是非預期失敗，不印
+    package_failed: dict | None
+
+
+# 認領之後 worker 會保存的每一種失敗結果：取任務失敗的各種訊息（不存在、尚未完成、格式錯誤、被節流、其他失敗）、
+# 任務沒有結果、沒有可打包的圖片、所有圖片下載失敗，以及非預期的失敗
+LATE_FAILURE_CASES = (
+    LateFailureCase(
+        name="job_missing",
+        arrange=remove_the_job,
+        indices=None,
+        package_failed=None,
+    ),
+    LateFailureCase(
+        name="job_still_processing",
+        arrange=leave_the_job_processing,
+        indices=None,
+        package_failed=None,
+    ),
+    LateFailureCase(
+        name="job_malformed",
+        arrange=remove_the_job_deadline,
+        indices=None,
+        package_failed=None,
+    ),
+    LateFailureCase(
+        name="job_service_throttled",
+        arrange=throttle_the_job_service,
+        indices=None,
+        package_failed=None,
+    ),
+    LateFailureCase(
+        name="job_service_answer_broken",
+        arrange=break_the_job_service_answer,
+        indices=None,
+        package_failed=None,
+    ),
+    LateFailureCase(
+        name="job_without_a_result",
+        arrange=remove_the_job_result,
+        indices=None,
+        package_failed=None,
+    ),
+    LateFailureCase(
+        name="no_image_to_package",
+        arrange=change_nothing,
+        indices=[9],
+        package_failed=None,
+    ),
+    LateFailureCase(
+        name="every_download_failed",
+        arrange=fail_every_download,
+        indices=None,
+        package_failed=None,
+    ),
+    LateFailureCase(
+        name="zip_upload_denied",
+        arrange=deny_the_zip_upload,
+        indices=None,
+        package_failed=UPLOAD_FAILED_LINE,
+    ),
+)
+
+
+class StoreWorkerResultWorkerTest(PackageClaimTestCase):
+    """經打包服務入口執行打包 worker：結果以條件寫入保存，沒寫進去時印 package_result_ignored，打包 log 照常保存"""
+
+    def change_the_package_while_the_zip_uploads(
+        self,
+        backend: Backend,
+        change: Callable[[dict], dict | None],
+        now: int,
+    ) -> UploadObservation:
+        """安排：worker 上傳 ZIP 的那一刻（保存結果之前），打包文件被改成指定的樣子，時鐘被調到指定的時間
+
+        Args:
+            backend: 接好替身的後端
+            change: 參數是認領之後保存的打包文件，回傳要改成的打包文件；回傳 None 代表把打包文件刪掉
+            now: 改動之後的現在時間（UTC 秒）
+
+        Returns:
+            UploadObservation: 一開始是空的，worker 上傳 ZIP 時才填入認領之後與改動之後的打包文件與 ETag
+        """
+        observation = UploadObservation()
+
+        def change_when_the_zip_uploads(fake_s3, operation, key, params, call_number):
+            """worker 上傳 ZIP 的那一刻，記下認領之後的打包文件，改成指定的樣子，再把時鐘調到指定的時間"""
+            if operation != "upload_file" or key != ZIP_KEY:
+                return
+            observation.claimed = fake_s3.read_json(PACKAGE_KEY)
+            observation.changed = change(observation.claimed)
+            if observation.changed is None:
+                fake_s3.delete(PACKAGE_KEY)
+            else:
+                observation.etag = fake_s3.seed_json(PACKAGE_KEY, observation.changed)
+            self.clock.set(now)
+
+        backend.s3.before_operation = change_when_the_zip_uploads
+        return observation
+
+    def settle_before_the_failure_is_stored(self, backend: Backend) -> list[dict]:
+        """安排：worker 送出失敗結果的 put_object 之前，狀態查詢先把打包收斂成失敗（錯誤代碼 1004）
+
+        Args:
+            backend: 接好替身的後端
+
+        Returns:
+            list[dict]: 一開始是空的；收斂發生時放進收斂之後保存的打包文件（只會有一筆）
+        """
+        settled_documents: list[dict] = []
+
+        def settle_before_the_failure_write(fake_s3, operation, key, params, call_number):
+            """失敗結果的 put_object 送出之前，把保存的打包文件換成狀態查詢收斂之後的樣子，時鐘走到收斂的時間"""
+            if operation != "put_object" or key != PACKAGE_KEY or settled_documents:
+                return
+            if request_document(params)["status"] != "failed":
+                return
+            settled = settle_like_the_status_route(fake_s3.read_json(PACKAGE_KEY))
+            fake_s3.seed_json(PACKAGE_KEY, settled)
+            settled_documents.append(settled)
+            self.clock.set(STATUS_ROUTE_SETTLE_TIME)
+
+        backend.s3.before_operation = settle_before_the_failure_write
+        return settled_documents
+
+    def assert_the_run_log_is_stored(self, backend: Backend, ignored_lines: int) -> list[dict]:
+        """檢查打包 log 已經存進 S3，而且是這次執行的 log：第一筆是 worker 開始的紀錄，package_result_ignored 的筆數等於預期
+
+        Args:
+            backend: 接好替身的後端
+            ignored_lines: 預期打包 log 裡 package_result_ignored 的筆數
+
+        Returns:
+            list[dict]: 打包 log 裡的紀錄清單，給測試再檢查其他內容
+        """
+        self.assertIn(LOG_KEY, backend.s3.keys())
+        stored_log = backend.s3.read_json(LOG_KEY)
+        self.assertEqual(set(stored_log), {"package_id", "logs"})
+        self.assertEqual(stored_log["package_id"], "p1")
+        logs = stored_log["logs"]
+        self.assertTrue(logs[0]["message"].startswith("打包 Worker 開始: p1"))
+        ignored = [entry for entry in logs if entry.get("event") == RESULT_IGNORED_EVENT]
+        self.assertEqual(len(ignored), ignored_lines)
+        return logs
+
+    def finished_messages(self, logs: list[dict]) -> list[str]:
+        """列出打包 log 裡宣稱「打包完成」的 debug 紀錄文字；結果沒有寫進打包文件時，worker 不該留下這種紀錄"""
+        messages = [str(entry.get("message", "")) for entry in logs]
+        return [message for message in messages if message.startswith("打包完成: p1")]
+
+    # spectra-scenario: backend-image-packaging / Keep the stored package when the outcome arrives late
+    # spectra-scenario: backend-image-packaging / Keep the stored package when the outcome arrives late / outcome writes
+    def test_outcome_writes(self):
+        """範例表的 5 列：worker 上傳 ZIP 時，打包文件被改成這一列的狀態、時間調到這一列的現在時間，再保存 completed（1 張圖片）
+
+        保存之後的打包文件與標準輸出的紀錄都等於表中的值：被略過的列沒有任何寫入，打包文件與改動之後完全相同；
+        已到期限那一列先印一行 package_failed（1004），再印 package_result_ignored；每一列的 ZIP 都已上傳，打包 log 都有存。
+        """
+        for case in OUTCOME_WRITE_CASES:
+            with self.subTest(case_name=case.name):
+                self.clock.set(RESULT_RUN_TIME)
+                backend, _ = self.prepare(claimable_package(indices=ONE_IMAGE_INDICES))
+                observation = self.change_the_package_while_the_zip_uploads(backend, case.change, case.now)
+
+                output = self.run_worker(backend, event=one_image_worker_event())
+
+                # 標準輸出：依印出的順序，先是 package_failed（有的話），再是 package_result_ignored（有的話）
+                expected_events = [EXPECTED_PACKAGE_FAILED_LINE] * case.failed_lines
+                if case.reason is not None:
+                    expected_events.append(result_ignored_line("completed", case.reason))
+                printed = printed_events(output, PACKAGE_FAILED_EVENT, RESULT_IGNORED_EVENT)
+                self.assertEqual(printed, expected_events)
+                if case.reason is not None:
+                    self.assertEqual(list(printed[-1]), list(expected_events[-1]))
+                # 保存之後的打包文件：認領（第 1 次寫入）之後，只有完成與收斂的列多一次帶改動之後 ETag 的條件寫入
+                self.assertIsNotNone(observation.claimed)
+                puts = backend.s3.calls_to("put_object", PACKAGE_KEY)
+                if case.kept == "completed":
+                    stored = backend.s3.read_json(PACKAGE_KEY)
+                    result = stored["result"]
+                    self.assertEqual(set(result), {"file_count", "file_size", "download_url"})
+                    self.assertEqual(result["file_count"], 1)
+                    self.assertEqual(result["file_size"], len(backend.s3.read_bytes(ZIP_KEY)))
+                    self.assertIn(ZIP_KEY, result["download_url"])
+                    expected_stored = {
+                        **observation.changed,
+                        "status": "completed",
+                        "result": result,
+                        "updated_at": case.now,
+                    }
+                    self.assertEqual(stored, expected_stored)
+                    self.assertEqual(len(puts), 2)
+                    self.assertEqual(puts[1].params["IfMatch"], observation.etag)
+                elif case.kept == "unchanged":
+                    self.assertEqual(backend.s3.read_json(PACKAGE_KEY), observation.changed)
+                    self.assertEqual(len(puts), 1)
+                elif case.kept == "failure_at_the_deadline":
+                    expected_stored = {
+                        **observation.changed,
+                        "status": "failed",
+                        "result": {"error": DEADLINE_EXCEEDED_ERROR},
+                        "updated_at": case.now,
+                    }
+                    self.assertEqual(backend.s3.read_json(PACKAGE_KEY), expected_stored)
+                    self.assertEqual(len(puts), 2)
+                    self.assertEqual(puts[1].params["IfMatch"], observation.etag)
+                elif case.kept == "removed":
+                    self.assertNotIn(PACKAGE_KEY, backend.s3.keys())
+                    self.assertEqual(len(puts), 1)
+                else:
+                    self.fail(f"不認得的 kept：{case.kept}")
+                # ZIP 都已上傳（結果被略過時它不會被引用）；打包 log 都有存，只有完成的列宣稱「打包完成」
+                self.assertIn(ZIP_KEY, backend.s3.keys())
+                logs = self.assert_the_run_log_is_stored(backend, 0 if case.reason is None else 1)
+                self.assertEqual(len(self.finished_messages(logs)), 1 if case.kept == "completed" else 0)
+
+    # spectra-scenario: backend-image-packaging / Keep the package log of a run whose outcome was ignored
+    def test_keep_the_package_log_of_a_run_whose_outcome_was_ignored(self):
+        """worker 上傳 ZIP 時，狀態查詢（呼叫 get_status）把打包收斂成 1004 的失敗：保存 completed 的結果是 not_processing
+
+        打包 log 仍存進 S3，是這次執行的 log（第一筆是 worker 開始的紀錄，含 package_result_ignored）；
+        保存的打包文件仍是失敗（錯誤代碼 1004），沒有被 completed 蓋掉。
+        """
+        self.clock.set(RESULT_RUN_TIME)
+        backend, _ = self.prepare(claimable_package(indices=ONE_IMAGE_INDICES))
+        claimed_documents: list[dict] = []
+
+        def settle_while_the_zip_uploads(fake_s3, operation, key, params, call_number):
+            """worker 上傳 ZIP 的那一刻：時間走到期限，狀態查詢把打包收斂成失敗（錯誤代碼 1004）"""
+            if operation == "upload_file" and key == ZIP_KEY:
+                claimed_documents.append(fake_s3.read_json(PACKAGE_KEY))
+                self.clock.set(DEADLINE_TIME)
+                service.get_status(PACKAGE_ID)
+
+        backend.s3.before_operation = settle_while_the_zip_uploads
+
+        output = self.run_worker(backend, event=one_image_worker_event())
+
+        self.assertEqual(len(claimed_documents), 1)
+        expected_stored = {
+            **claimed_documents[0],
+            "status": "failed",
+            "result": {"error": DEADLINE_EXCEEDED_ERROR},
+            "updated_at": 1_900_000_180,
+        }
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), expected_stored)
+        # 認領與狀態查詢的收斂各寫入一次，worker 的結果沒有寫入
+        self.assertEqual(len(backend.s3.calls_to("put_object", PACKAGE_KEY)), 2)
+        # 標準輸出：狀態查詢收斂時的 package_failed 一行，接著是 worker 的 package_result_ignored 一行
+        self.assertEqual(
+            printed_events(output, PACKAGE_FAILED_EVENT, RESULT_IGNORED_EVENT),
+            [EXPECTED_PACKAGE_FAILED_LINE, result_ignored_line("completed", "not_processing")],
+        )
+        self.assert_the_run_log_is_stored(backend, 1)
+        self.assertIn(ZIP_KEY, backend.s3.keys())
+
+    # spectra-scenario: backend-image-packaging / Treat an outcome the run already stored as stored
+    def test_treat_an_outcome_the_run_already_stored_as_stored(self):
+        """保存 completed 的 put_object 送出之前，先把這次請求的本文存進 S3（寫入其實生效、回應遺失），重送被 S3 拒絕
+
+        worker 重讀後看到自己的認領代號、狀態與結果都相同：視為已保存，不再寫入，保存的打包是 completed（1 張），
+        標準輸出沒有 package_result_ignored，保存結果的條件寫入只送出一次（被拒絕的那一次）。
+        """
+        self.clock.set(1_900_000_150)
+        backend, _ = self.prepare(claimable_package(indices=ONE_IMAGE_INDICES))
+        arrived_documents: list[dict] = []
+
+        def store_the_outcome_before_the_write_arrives(fake_s3, operation, key, params, call_number):
+            """保存 completed 的 put_object 送出之前，先把這次請求的本文存進 S3，模擬寫入已生效、回應遺失"""
+            if operation != "put_object" or key != PACKAGE_KEY or arrived_documents:
+                return
+            document = request_document(params)
+            if document["status"] == "completed":
+                arrived_documents.append(document)
+                fake_s3.seed_json(PACKAGE_KEY, document)
+
+        backend.s3.before_operation = store_the_outcome_before_the_write_arrives
+
+        output = self.run_worker(backend, event=one_image_worker_event())
+
+        self.assertEqual(len(arrived_documents), 1)
+        stored = backend.s3.read_json(PACKAGE_KEY)
+        self.assertEqual(stored, arrived_documents[0])
+        self.assertEqual(stored["status"], "completed")
+        self.assertEqual(stored["result"]["file_count"], 1)
+        self.assertEqual(stored["updated_at"], 1_900_000_150)
+        self.assertEqual(printed_events(output, PACKAGE_FAILED_EVENT, RESULT_IGNORED_EVENT), [])
+        completed_puts = [
+            call for call in backend.s3.calls_to("put_object", PACKAGE_KEY) if call.json_body()["status"] == "completed"
+        ]
+        self.assertEqual(len(completed_puts), 1)
+        logs = self.assert_the_run_log_is_stored(backend, 0)
+        self.assertEqual(len(self.finished_messages(logs)), 1)
+
+    # spectra-scenario: backend-image-packaging / Ignore an outcome whose write keeps being rejected
+    def test_ignore_an_outcome_whose_write_keeps_being_rejected(self):
+        """每次保存 completed 的 put_object 送出之前，打包都被改動一次（仍是處理中、由這次執行認領）：3 次寫入都被拒絕
+
+        標準輸出剛好一行 package_result_ignored（completed、write_conflict），保存的打包仍是處理中
+        （最後一次被改動的樣子，沒有被 completed 蓋掉），打包 log 仍是這次執行的。
+        """
+        self.clock.set(1_900_000_150)
+        backend, _ = self.prepare(claimable_package(indices=ONE_IMAGE_INDICES))
+        # 依序是：認領之後保存的 ETag，以及每次被改動之後的 ETag
+        etags: list[str] = []
+        claimed_documents: list[dict] = []
+
+        def change_the_package_before_each_result_write(fake_s3, operation, key, params, call_number):
+            """保存 completed 的 put_object 送出之前，把打包改一個不影響判斷的欄位（revision），ETag 因此改變"""
+            if operation != "put_object" or key != PACKAGE_KEY:
+                return
+            if request_document(params)["status"] != "completed":
+                return
+            if not claimed_documents:
+                claimed_documents.append(fake_s3.read_json(PACKAGE_KEY))
+                etags.append(fake_s3.objects[PACKAGE_KEY].etag)
+            etags.append(fake_s3.seed_json(PACKAGE_KEY, {**claimed_documents[0], "revision": len(etags)}))
+
+        backend.s3.before_operation = change_the_package_before_each_result_write
+
+        output = self.run_worker(backend, event=one_image_worker_event())
+
+        # 剛好 3 次保存結果的條件寫入，各帶那一輪讀到的 ETag；認領讀 1 次，保存結果讀 3 次，共 4 次
+        completed_puts = [
+            call for call in backend.s3.calls_to("put_object", PACKAGE_KEY) if call.json_body()["status"] == "completed"
+        ]
+        self.assertEqual([call.params["IfMatch"] for call in completed_puts], etags[:3])
+        self.assertEqual(len(etags), 4)
+        self.assertEqual(len(backend.s3.calls_to("get_object", PACKAGE_KEY)), 4)
+        # 保存的打包仍是處理中，是最後一次被改動的樣子
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), {**claimed_documents[0], "revision": 3})
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY)["status"], "processing")
+        # 標準輸出剛好一行 package_result_ignored，沒有 package_failed
+        self.assertEqual(
+            printed_events(output, PACKAGE_FAILED_EVENT, RESULT_IGNORED_EVENT),
+            [result_ignored_line("completed", "write_conflict")],
+        )
+        self.assert_the_run_log_is_stored(backend, 1)
+        self.assertIn(ZIP_KEY, backend.s3.keys())
+
+    # spectra-scenario: backend-image-packaging / Keep the stored package when the outcome arrives late
+    def test_ignore_every_kind_of_failure_that_arrives_late(self):
+        """認領之後的每一種失敗結果（取任務失敗的各種訊息、任務沒有結果、沒有可打包的圖片、所有圖片下載失敗、非預期失敗）
+        都經保存結果的條件寫入：送出失敗結果之前，狀態查詢先把打包收斂成 1004 的失敗，結果就被略過
+
+        每一種都印剛好一行 package_result_ignored（failed、not_processing），保存的打包是收斂之後的樣子，
+        失敗結果的條件寫入只送出一次（被拒絕的那一次），打包 log 照常保存；非預期失敗在這之前先印它自己的 package_failed。
+        """
+        for case in LATE_FAILURE_CASES:
+            with self.subTest(case_name=case.name):
+                self.clock.set(CLAIM_TIME)
+                backend, _ = self.prepare(claimable_package(indices=case.indices))
+                case.arrange(backend)
+                settled_documents = self.settle_before_the_failure_is_stored(backend)
+
+                output = self.run_worker(backend, event={**worker_event(), "indices": case.indices})
+
+                self.assertEqual(len(settled_documents), 1)
+                expected_events = [] if case.package_failed is None else [case.package_failed]
+                expected_events.append(result_ignored_line("failed", "not_processing"))
+                printed = printed_events(output, PACKAGE_FAILED_EVENT, RESULT_IGNORED_EVENT)
+                self.assertEqual(printed, expected_events)
+                self.assertEqual(backend.s3.read_json(PACKAGE_KEY), settled_documents[0])
+                # 一次是認領，一次是被拒絕的失敗結果，重讀之後沒有再寫一次
+                self.assertEqual(len(backend.s3.calls_to("put_object", PACKAGE_KEY)), 2)
+                self.assert_the_run_log_is_stored(backend, 1)
+
+    # spectra-scenario: backend-image-packaging / Keep the stored package when the outcome arrives late
+    def test_print_both_failure_lines_when_an_unexpected_failure_comes_after_the_deadline(self):
+        """ZIP 上傳失敗（非預期失敗）時，時間已經走到期限：先印上傳失敗的 package_failed（1002），
+        保存結果時被收斂成 1004 的失敗，再印一行 package_failed（1004），最後是 package_result_ignored（failed、deadline_passed）
+
+        同一個打包有兩行 package_failed（先是真正的原因，再是期限），使用者看到的是 1004；兩行都存進打包 log。
+        """
+        backend, _ = self.prepare(claimable_package())
+        deny_the_zip_upload(backend)
+
+        def reach_the_deadline_while_the_zip_uploads(fake_s3, operation, key, params, call_number):
+            """worker 上傳 ZIP 的那一刻（上傳隨即失敗），時間走到期限"""
+            if operation == "upload_file" and key == ZIP_KEY:
+                self.clock.set(DEADLINE_TIME)
+
+        backend.s3.before_operation = reach_the_deadline_while_the_zip_uploads
+
+        output = self.run_worker(backend)
+
+        self.assertEqual(
+            printed_events(output, PACKAGE_FAILED_EVENT, RESULT_IGNORED_EVENT),
+            [UPLOAD_FAILED_LINE, EXPECTED_PACKAGE_FAILED_LINE, result_ignored_line("failed", "deadline_passed")],
+        )
+        stored = backend.s3.read_json(PACKAGE_KEY)
+        self.assertEqual(stored["status"], "failed")
+        self.assertEqual(stored["result"], {"error": DEADLINE_EXCEEDED_ERROR})
+        self.assertEqual(stored["updated_at"], 1_900_000_180)
+        self.assertEqual(len(backend.s3.calls_to("put_object", PACKAGE_KEY)), 2)
+        logs = self.assert_the_run_log_is_stored(backend, 1)
+        logged_failures = [entry for entry in logs if entry.get("event") == PACKAGE_FAILED_EVENT]
+        self.assertEqual(len(logged_failures), 2)
+        self.assertEqual(self.finished_messages(logs), [])
+
+
+# 保存結果的判斷順序案例所用的現在時間一律是 SKIP_TIME（1900000065）；打包文件的期限預設是 1900000180，沒到期限
+@dataclass(frozen=True)
+class ResultOrderCase:
+    """判斷順序的一個案例：事先保存的打包、這次要寫入的狀態與結果，以及預期的結果、寫入次數與保存之後的打包文件"""
+
+    # 這個案例的名稱，給子測試辨認
+    name: str
+    # 事先保存在 S3 的打包文件；None 代表沒有打包文件
+    stored: dict | None
+    # 這次執行要寫入的狀態
+    status: PackageStatus
+    # 這次執行要寫入的結果
+    result: dict
+    # 預期保存結果的結果（PackageResultOutcome 的值）
+    outcome: str
+    # 預期對打包文件的寫入次數
+    writes: int
+    # 預期保存之後的打包文件：unchanged 是和事先保存的完全相同、stored 是加上這次的狀態與結果與現在時間、
+    # settled 是被收斂成 1004 的失敗
+    kept: str
+
+
+# 判斷順序的案例（現在時間都是 1900000065；認領代號是 OWN_CLAIM_TOKEN，另一次執行的是 OTHER_CLAIM_TOKEN）：
+# 不是處理中排在代號不符之前，代號不符排在期限之前，期限是整數而且到了才收斂
+RESULT_ORDER_CASES = (
+    ResultOrderCase(
+        name="no_package_state",
+        stored=None,
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="package_not_found",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="completed_by_another_run_with_the_same_result",
+        stored=claimed_by_another_run(status="completed", result=COMPLETED_RESULT),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="not_processing",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="completed_by_this_run_with_another_result",
+        stored=claimed_by_this_run(status="completed", result={**COMPLETED_RESULT, "file_count": 2}),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="not_processing",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="failed_by_the_status_route_when_completed_is_stored",
+        stored=claimed_by_this_run(status="failed", result={"error": DEADLINE_EXCEEDED_ERROR}),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="not_processing",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="completed_by_this_run_when_a_failure_is_stored",
+        stored=claimed_by_this_run(status="completed", result=COMPLETED_RESULT),
+        status=PackageStatus.FAILED,
+        result=ALL_DOWNLOADS_FAILED_RESULT,
+        outcome="not_processing",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="not_processing_wins_over_the_other_token_and_the_deadline",
+        stored=claimed_by_another_run(
+            status="failed",
+            expires_at=1_900_000_060,
+            result=ALL_DOWNLOADS_FAILED_RESULT,
+        ),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="not_processing",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="completed_by_this_run_with_the_same_result",
+        stored=claimed_by_this_run(status="completed", result=COMPLETED_RESULT),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="stored",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="failed_by_this_run_with_the_same_failure",
+        stored=claimed_by_this_run(status="failed", result=ALL_DOWNLOADS_FAILED_RESULT),
+        status=PackageStatus.FAILED,
+        result=ALL_DOWNLOADS_FAILED_RESULT,
+        outcome="stored",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="claimed_by_another_run",
+        stored=claimed_by_another_run(),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="claim_mismatch",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="not_claimed_by_any_run",
+        stored=claimable_package(),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="claim_mismatch",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="claimed_without_a_token",
+        stored=claimable_package(worker_claimed_at=1_900_000_001),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="claim_mismatch",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="claim_mismatch_wins_over_the_deadline",
+        stored=claimed_by_another_run(expires_at=1_900_000_060),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="claim_mismatch",
+        writes=0,
+        kept="unchanged",
+    ),
+    ResultOrderCase(
+        name="past_the_deadline",
+        stored=claimed_by_this_run(expires_at=1_900_000_060),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="deadline_passed",
+        writes=1,
+        kept="settled",
+    ),
+    ResultOrderCase(
+        name="at_the_deadline",
+        stored=claimed_by_this_run(expires_at=1_900_000_065),
+        status=PackageStatus.FAILED,
+        result=ALL_DOWNLOADS_FAILED_RESULT,
+        outcome="deadline_passed",
+        writes=1,
+        kept="settled",
+    ),
+    ResultOrderCase(
+        name="one_second_before_the_deadline",
+        stored=claimed_by_this_run(expires_at=1_900_000_066),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="stored",
+        writes=1,
+        kept="stored",
+    ),
+    ResultOrderCase(
+        name="without_a_deadline",
+        stored=claimed_by_this_run(expires_at=MISSING),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="stored",
+        writes=1,
+        kept="stored",
+    ),
+    ResultOrderCase(
+        name="deadline_as_a_boolean",
+        stored=claimed_by_this_run(expires_at=True),
+        status=PackageStatus.COMPLETED,
+        result=COMPLETED_RESULT,
+        outcome="stored",
+        writes=1,
+        kept="stored",
+    ),
+    ResultOrderCase(
+        name="deadline_as_text",
+        stored=claimed_by_this_run(expires_at="1900000060"),
+        status=PackageStatus.FAILED,
+        result=ALL_DOWNLOADS_FAILED_RESULT,
+        outcome="stored",
+        writes=1,
+        kept="stored",
+    ),
+)
+
+
+class StoreWorkerResultRuleTest(PackageClaimTestCase):
+    """packager.service.store_worker_result：判斷順序、寫入被搶先時重讀重判，以及誤用參數時明確失敗"""
+
+    def setUp(self):
+        """把現在時間固定在 1900000065（打包建立之後 65 秒，比預設的期限 1900000180 早）"""
+        super().setUp()
+        self.clock.set(SKIP_TIME)
+
+    def store(self, **overrides: Any) -> Any:
+        """呼叫 store_worker_result（參數預設是 p1、OWN_CLAIM_TOKEN、完成、COMPLETED_RESULT，可以用關鍵字覆蓋），回傳結果
+
+        呼叫期間印的東西丟掉。
+        """
+        arguments = {
+            "package_id": PACKAGE_ID,
+            "claim_token": OWN_CLAIM_TOKEN,
+            "status": PackageStatus.COMPLETED,
+            "result": dict(COMPLETED_RESULT),
+        }
+        with contextlib.redirect_stdout(io.StringIO()):
+            return service.store_worker_result(**{**arguments, **overrides})
+
+    def test_name_the_six_outcomes(self):
+        """結果有六種，名稱與值固定：只有 stored 代表結果已經在打包文件裡"""
+        self.assertEqual(
+            {member.name: member.value for member in service.PackageResultOutcome},
+            {
+                "STORED": "stored",
+                "PACKAGE_NOT_FOUND": "package_not_found",
+                "NOT_PROCESSING": "not_processing",
+                "CLAIM_MISMATCH": "claim_mismatch",
+                "DEADLINE_PASSED": "deadline_passed",
+                "WRITE_CONFLICT": "write_conflict",
+            },
+        )
+
+    # spectra-scenario: backend-image-packaging / Keep the stored package when the outcome arrives late
+    def test_decide_in_the_fixed_order(self):
+        """依「不存在、不是處理中、代號不符、已到期限、寫入」的順序判斷：每個案例的結果、寫入次數與保存的打包都等於預期
+
+        有寫入的案例，寫入帶讀到的 ETag；保存結果只改 status、result、updated_at（現在時間，整數秒），其他欄位原樣保留；
+        收斂的寫入與狀態查詢收斂的內容相同，印一行 package_failed；沒有收斂的案例沒有印任何東西。
+        """
+        for case in RESULT_ORDER_CASES:
+            with self.subTest(case_name=case.name):
+                backend = install_backend_fakes(self)
+                etag = None if case.stored is None else backend.s3.seed_json(PACKAGE_KEY, case.stored)
+
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    outcome = service.store_worker_result(
+                        PACKAGE_ID,
+                        claim_token=OWN_CLAIM_TOKEN,
+                        status=case.status,
+                        result=case.result,
+                    )
+
+                self.assertIsInstance(outcome, service.PackageResultOutcome)
+                self.assertEqual(outcome, case.outcome)
+                puts = backend.s3.calls_to("put_object", PACKAGE_KEY)
+                self.assertEqual(len(puts), case.writes)
+                if case.writes:
+                    self.assertEqual(puts[0].params["IfMatch"], etag)
+                if case.kept == "unchanged":
+                    if case.stored is None:
+                        self.assertNotIn(PACKAGE_KEY, backend.s3.keys())
+                    else:
+                        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), case.stored)
+                elif case.kept == "stored":
+                    expected_stored = {
+                        **case.stored,
+                        "status": case.status,
+                        "result": case.result,
+                        "updated_at": 1_900_000_065,
+                    }
+                    self.assertEqual(backend.s3.read_json(PACKAGE_KEY), expected_stored)
+                    self.assertIs(type(backend.s3.read_json(PACKAGE_KEY)["updated_at"]), int)
+                elif case.kept == "settled":
+                    expected_stored = {
+                        **case.stored,
+                        "status": "failed",
+                        "result": {"error": DEADLINE_EXCEEDED_ERROR},
+                        "updated_at": 1_900_000_065,
+                    }
+                    self.assertEqual(backend.s3.read_json(PACKAGE_KEY), expected_stored)
+                else:
+                    self.fail(f"不認得的 kept：{case.kept}")
+                failed_lines = package_failed_lines(output.getvalue())
+                self.assertEqual(len(failed_lines), 1 if case.kept == "settled" else 0)
+                for line in failed_lines:
+                    self.assertEqual(json.loads(line), EXPECTED_PACKAGE_FAILED_LINE)
+                self.assertEqual(output.getvalue().count("\n"), len(failed_lines))
+
+    # spectra-scenario: backend-image-packaging / Keep the stored package when the outcome arrives late
+    def test_keep_every_other_field_of_the_stored_package(self):
+        """保存結果只改 status、result、updated_at：認領欄位、沒見過的欄位與巢狀內容原樣保留，舊的 updated_at 被換成現在時間"""
+        backend = install_backend_fakes(self)
+        stored = claimed_by_this_run(extra_field={"nested": ["kept", 1, None]})
+        etag = backend.s3.seed_json(PACKAGE_KEY, stored)
+
+        outcome = self.store()
+
+        self.assertEqual(outcome, "stored")
+        expected_stored = {
+            **stored,
+            "status": "completed",
+            "result": COMPLETED_RESULT,
+            "updated_at": 1_900_000_065,
+        }
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), expected_stored)
+        self.assertIs(type(backend.s3.read_json(PACKAGE_KEY)["updated_at"]), int)
+        puts = backend.s3.calls_to("put_object", PACKAGE_KEY)
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0].params["IfMatch"], etag)
+
+    # spectra-scenario: backend-image-packaging / Keep the stored package when the outcome arrives late
+    def test_decide_again_when_the_package_is_settled_before_the_write(self):
+        """保存結果的寫入被搶先（狀態查詢先把打包收斂成失敗）：重讀重判，結果是 not_processing，沒有第二次寫入，也沒有蓋掉收斂的結果"""
+        backend = install_backend_fakes(self)
+        stored = claimed_by_this_run()
+        backend.s3.seed_json(PACKAGE_KEY, stored)
+        settled = settle_like_the_status_route(stored)
+
+        def settle_before_the_write(fake_s3, operation, key, params, call_number):
+            """保存結果的 put_object 送出之前，狀態查詢先把打包收斂成失敗"""
+            if operation == "put_object" and key == PACKAGE_KEY:
+                fake_s3.seed_json(PACKAGE_KEY, settled)
+
+        backend.s3.before_operation = settle_before_the_write
+
+        outcome = self.store()
+
+        self.assertEqual(outcome, "not_processing")
+        self.assertEqual(len(backend.s3.calls_to("put_object", PACKAGE_KEY)), 1)
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), settled)
+
+    # spectra-scenario: backend-image-packaging / Keep the stored package when the outcome arrives late
+    def test_decide_again_when_another_run_claims_the_package_before_the_write(self):
+        """保存結果的寫入被搶先（別的執行把認領代號換成它的）：重讀重判，結果是 claim_mismatch，沒有第二次寫入，也沒有蓋掉別人的認領"""
+        backend = install_backend_fakes(self)
+        stored = claimed_by_this_run()
+        backend.s3.seed_json(PACKAGE_KEY, stored)
+        claimed_elsewhere = {**stored, "worker_claim_token": OTHER_CLAIM_TOKEN}
+
+        def another_run_claims_before_the_write(fake_s3, operation, key, params, call_number):
+            """保存結果的 put_object 送出之前，打包被換成別次執行的認領"""
+            if operation == "put_object" and key == PACKAGE_KEY:
+                fake_s3.seed_json(PACKAGE_KEY, claimed_elsewhere)
+
+        backend.s3.before_operation = another_run_claims_before_the_write
+
+        outcome = self.store()
+
+        self.assertEqual(outcome, "claim_mismatch")
+        self.assertEqual(len(backend.s3.calls_to("put_object", PACKAGE_KEY)), 1)
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), claimed_elsewhere)
+
+    # spectra-scenario: backend-image-packaging / Treat an outcome the run already stored as stored
+    def test_treat_the_outcome_as_stored_when_the_rejected_write_had_reached_s3(self):
+        """保存結果的 put_object 送出之前，先把這次請求的本文存進 S3（寫入其實生效、回應遺失），重送被拒絕：重讀看到自己的結果，回 stored
+
+        只送出一次寫入，沒有再寫一次，保存的打包就是那一次寫入的內容。
+        """
+        backend = install_backend_fakes(self)
+        backend.s3.seed_json(PACKAGE_KEY, claimed_by_this_run())
+        arrived_documents: list[dict] = []
+
+        def store_the_request_before_it_arrives(fake_s3, operation, key, params, call_number):
+            """保存結果的 put_object 送出之前，先把這次請求的本文存進 S3"""
+            if operation == "put_object" and key == PACKAGE_KEY and not arrived_documents:
+                arrived_documents.append(request_document(params))
+                fake_s3.seed_json(PACKAGE_KEY, arrived_documents[0])
+
+        backend.s3.before_operation = store_the_request_before_it_arrives
+
+        outcome = self.store()
+
+        self.assertEqual(outcome, "stored")
+        self.assertEqual(len(arrived_documents), 1)
+        self.assertEqual(arrived_documents[0]["status"], "completed")
+        self.assertEqual(len(backend.s3.calls_to("put_object", PACKAGE_KEY)), 1)
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), arrived_documents[0])
+
+    # spectra-scenario: backend-image-packaging / Ignore an outcome whose write keeps being rejected
+    def test_give_up_after_three_rejected_writes(self):
+        """保存結果的寫入連續 3 次被搶先（打包每次都被改動、仍是處理中且由這次執行認領）：結果是 write_conflict
+
+        剛好 3 次條件寫入（各帶那一輪讀到的 ETag）、3 次讀取，保存的打包是最後一次被改動的樣子，沒有印任何東西。
+        """
+        backend = install_backend_fakes(self)
+        stored = claimed_by_this_run()
+        # 依序是：一開始保存的 ETag，以及每次被改動之後的 ETag
+        etags = [backend.s3.seed_json(PACKAGE_KEY, stored)]
+
+        def change_the_package_while_it_stays_claimed(fake_s3, operation, key, params, call_number):
+            """保存結果的 put_object 送出之前，把打包改一個不影響判斷的欄位（revision），ETag 因此改變，打包仍是處理中、由這次執行認領"""
+            if operation == "put_object" and key == PACKAGE_KEY:
+                etags.append(fake_s3.seed_json(PACKAGE_KEY, {**stored, "revision": len(etags)}))
+
+        backend.s3.before_operation = change_the_package_while_it_stays_claimed
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            outcome = service.store_worker_result(
+                PACKAGE_ID,
+                claim_token=OWN_CLAIM_TOKEN,
+                status=PackageStatus.COMPLETED,
+                result=COMPLETED_RESULT,
+            )
+
+        self.assertEqual(outcome, "write_conflict")
+        puts = backend.s3.calls_to("put_object", PACKAGE_KEY)
+        self.assertEqual([put.params["IfMatch"] for put in puts], etags[:3])
+        self.assertEqual(len(etags), 4)
+        self.assertEqual(len(backend.s3.calls_to("get_object", PACKAGE_KEY)), 3)
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), {**stored, "revision": 3})
+        self.assertEqual(output.getvalue(), "")
+
+    # spectra-scenario: backend-image-packaging / Ignore an outcome whose write keeps being rejected
+    def test_give_up_after_three_rejected_settling_writes(self):
+        """已到期限、收斂的寫入連續 3 次被搶先（打包每次都被改動、仍然過了期限）：結果是 write_conflict，不印 package_failed"""
+        backend = install_backend_fakes(self)
+        stored = claimed_by_this_run(expires_at=1_900_000_060)
+        backend.s3.seed_json(PACKAGE_KEY, stored)
+        revisions: list[int] = []
+
+        def change_the_package_while_it_stays_expired(fake_s3, operation, key, params, call_number):
+            """收斂的 put_object 送出之前，把打包改一個不影響判斷的欄位（revision），ETag 因此改變，打包仍是過了期限的處理中"""
+            if operation == "put_object" and key == PACKAGE_KEY:
+                revisions.append(len(revisions) + 1)
+                fake_s3.seed_json(PACKAGE_KEY, {**stored, "revision": revisions[-1]})
+
+        backend.s3.before_operation = change_the_package_while_it_stays_expired
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            outcome = service.store_worker_result(
+                PACKAGE_ID,
+                claim_token=OWN_CLAIM_TOKEN,
+                status=PackageStatus.COMPLETED,
+                result=COMPLETED_RESULT,
+            )
+
+        self.assertEqual(outcome, "write_conflict")
+        self.assertEqual(len(backend.s3.calls_to("put_object", PACKAGE_KEY)), 3)
+        self.assertEqual(len(backend.s3.calls_to("get_object", PACKAGE_KEY)), 3)
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), {**stored, "revision": 3})
+        self.assertEqual(package_failed_lines(output.getvalue()), [])
+
+    # spectra-scenario: backend-image-packaging / Keep the stored package when the outcome arrives late
+    def test_decide_again_when_the_settling_write_is_taken_by_another_writer(self):
+        """已到期限、收斂的寫入被搶先（別的寫入者先把打包寫成失敗）：重讀重判，結果是 not_processing，不印 package_failed，不再寫入"""
+        backend = install_backend_fakes(self)
+        stored = claimed_by_this_run(expires_at=1_900_000_060)
+        backend.s3.seed_json(PACKAGE_KEY, stored)
+        failed = {**stored, "status": "failed", "result": ALL_DOWNLOADS_FAILED_RESULT}
+
+        def fail_before_the_settling_write(fake_s3, operation, key, params, call_number):
+            """收斂的 put_object 送出之前，別的寫入者先把打包寫成失敗"""
+            if operation == "put_object" and key == PACKAGE_KEY:
+                fake_s3.seed_json(PACKAGE_KEY, failed)
+
+        backend.s3.before_operation = fail_before_the_settling_write
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            outcome = service.store_worker_result(
+                PACKAGE_ID,
+                claim_token=OWN_CLAIM_TOKEN,
+                status=PackageStatus.COMPLETED,
+                result=COMPLETED_RESULT,
+            )
+
+        self.assertEqual(outcome, "not_processing")
+        self.assertEqual(len(backend.s3.calls_to("put_object", PACKAGE_KEY)), 1)
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), failed)
+        self.assertEqual(package_failed_lines(output.getvalue()), [])
+
+    def test_do_not_hide_other_s3_errors_while_storing_a_result(self):
+        """讀取或寫入打包文件時 S3 回 AccessDenied（不是條件衝突）：例外原樣往外拋，不重試，保存的打包不變"""
+        stored = claimed_by_this_run()
+
+        reading_backend = install_backend_fakes(self)
+        reading_backend.s3.seed_json(PACKAGE_KEY, stored)
+        reading_backend.s3.fail("get_object", PACKAGE_KEY, "AccessDenied", 403)
+        with self.assertRaises(ClientError) as read_error:
+            self.store()
+        self.assertEqual(read_error.exception.response["Error"]["Code"], "AccessDenied")
+        self.assertEqual(reading_backend.s3.calls_to("put_object"), [])
+
+        writing_backend = install_backend_fakes(self)
+        writing_backend.s3.seed_json(PACKAGE_KEY, stored)
+        writing_backend.s3.fail("put_object", PACKAGE_KEY, "AccessDenied", 403)
+        with self.assertRaises(ClientError) as write_error:
+            self.store()
+        self.assertEqual(write_error.exception.response["Error"]["Code"], "AccessDenied")
+        self.assertEqual(len(writing_backend.s3.calls_to("put_object", PACKAGE_KEY)), 1)
+        self.assertEqual(writing_backend.s3.read_json(PACKAGE_KEY), stored)
+
+    def test_take_everything_after_the_package_id_only_by_keyword(self):
+        """claim_token、status、result 只能用關鍵字傳入：和同為字串的 package_id 放反的錯誤不會默默通過，什麼都沒有讀寫"""
+        backend = install_backend_fakes(self)
+        backend.s3.seed_json(PACKAGE_KEY, claimed_by_this_run())
+
+        completed = PackageStatus.COMPLETED
+        with self.assertRaises(TypeError):
+            service.store_worker_result(PACKAGE_ID, OWN_CLAIM_TOKEN, completed, COMPLETED_RESULT)
+        with self.assertRaises(TypeError):
+            service.store_worker_result(PACKAGE_ID, OWN_CLAIM_TOKEN, status=completed, result=COMPLETED_RESULT)
+        with self.assertRaises(TypeError):
+            service.store_worker_result(PACKAGE_ID, claim_token=OWN_CLAIM_TOKEN, status=completed)
+
+        self.assertEqual(backend.s3.calls, [])
+
+    def test_reject_arguments_of_the_wrong_kind_before_reading_s3(self):
+        """package_id 或 claim_token 不是字串、status 不是 PackageStatus、result 不是 dict：TypeError；
+        package_id 或 claim_token 是空字串、status 是處理中：ValueError；一律在讀寫之前擋下
+
+        打包文件沒有認領欄位時，認領代號是 None 或空字串會和「沒有人認領」比對成相同，所以更要擋下。
+        """
+        backend = install_backend_fakes(self)
+        unclaimed = claimable_package()
+        backend.s3.seed_json(PACKAGE_KEY, unclaimed)
+        wrong_arguments = (
+            ("package_id_is_none", TypeError, {"package_id": None}),
+            ("package_id_is_a_number", TypeError, {"package_id": 1}),
+            ("package_id_is_bytes", TypeError, {"package_id": b"p1"}),
+            ("package_id_is_empty", ValueError, {"package_id": ""}),
+            ("claim_token_is_none", TypeError, {"claim_token": None}),
+            ("claim_token_is_a_number", TypeError, {"claim_token": 1}),
+            ("claim_token_is_bytes", TypeError, {"claim_token": OWN_CLAIM_TOKEN.encode()}),
+            ("claim_token_is_empty", ValueError, {"claim_token": ""}),
+            ("status_is_plain_text", TypeError, {"status": "completed"}),
+            ("status_is_none", TypeError, {"status": None}),
+            ("status_is_processing", ValueError, {"status": PackageStatus.PROCESSING}),
+            ("result_is_none", TypeError, {"result": None}),
+            ("result_is_a_list", TypeError, {"result": [("error", "x")]}),
+            ("result_is_text", TypeError, {"result": "error"}),
+        )
+        for case_name, error_type, overrides in wrong_arguments:
+            with self.subTest(case_name=case_name):
+                with self.assertRaises(error_type):
+                    self.store(**overrides)
+
+        self.assertEqual(backend.s3.calls, [])
+        self.assertEqual(backend.s3.read_json(PACKAGE_KEY), unclaimed)
 
 
 if __name__ == "__main__":

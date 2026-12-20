@@ -1,5 +1,5 @@
 """打包規則：快取能不能重用、建立並派送打包、查詢打包狀態（含把過了期限的打包收斂成失敗）、
-打包 worker 開始時認領打包、不能打包時的拒絕訊息
+打包 worker 開始時認領打包、打包 worker 結束時以條件寫入保存結果、不能打包時的拒絕訊息
 
 這個模組只管「打包該怎麼處理」，不決定 HTTP 狀態碼；規則的結果以回傳值或具名例外回報，
 由入口（routes）對應成 HTTP 回應。打包文件、快取索引與 ZIP 怎麼存、存在哪裡，都交給 packager.repository。
@@ -44,8 +44,9 @@ _DEFAULT_FAILED_MESSAGE = "打包失敗"
 # 合約測試以文字讀取下面這一行，所以它必須單獨一行、寫成整數字面值，不加型別註記與行尾註解
 PACKAGE_LIFETIME_SECONDS = 180
 
-# 把過了期限的打包收斂成失敗時，讀取、判斷、條件寫入這一輪最多嘗試的次數：
-# 寫入被別人搶先（打包在讀取之後被更新）就重讀重判，次數用完仍被搶先時不拋錯，改回答最後一次讀到的打包。
+# 把過了期限的打包收斂成失敗、worker 認領打包、worker 寫入結果時，讀取、判斷、條件寫入這一輪最多嘗試的次數：
+# 寫入被別人搶先（打包在讀取之後被更新）就重讀重判，次數用完仍被搶先時不拋錯，
+# 查詢狀態改回答最後一次讀到的打包，認領與寫入結果則各回報「寫入一直被搶先」的結果。
 # 比照 jobs.service 的 _WRITE_ATTEMPTS，兩邊各自定義，打包服務不匯入任務規則
 _WRITE_ATTEMPTS = 3
 
@@ -107,6 +108,23 @@ class PackageClaimOutcome(StrEnum):
     ALREADY_CLAIMED = "already_claimed"
     # 寫入認領連續被別人搶先，次數用完仍沒有寫入成功
     CLAIM_CONFLICT = "claim_conflict"
+
+
+class PackageResultOutcome(StrEnum):
+    """打包 worker 保存結果的結果：只有 STORED 代表結果已經在打包文件裡，其他結果都代表結果沒有寫進去（打包文件維持原狀）"""
+
+    # 結果已經保存，或這次執行先前已經把同樣的結果寫進打包文件（寫入其實成功、回應卻遺失，重送時被判成條件衝突）
+    STORED = "stored"
+    # 找不到這個打包的狀態文件（例如打包已被清掉）
+    PACKAGE_NOT_FOUND = "package_not_found"
+    # 打包已經不是處理中（已完成或已失敗，例如已被狀態查詢收斂成失敗），已經有結果的打包一律不覆蓋
+    NOT_PROCESSING = "not_processing"
+    # 打包文件記的認領代號不是這次執行的（打包被另一次執行認領）
+    CLAIM_MISMATCH = "claim_mismatch"
+    # 打包已到期限：寫入時已把它收斂成失敗（錯誤代碼 1004），這次的結果不寫入
+    DEADLINE_PASSED = "deadline_passed"
+    # 寫入結果連續被別人搶先，次數用完仍沒有寫入成功
+    WRITE_CONFLICT = "write_conflict"
 
 
 def rejection_message(status: str | None, *, is_ai: bool) -> str:
@@ -508,3 +526,108 @@ def claim_package(package_id: str, *, claim_token: str, request_id: str | None) 
 
     # 每一次寫入都被搶先：沒有認領到，worker 略過這次執行
     return PackageClaimOutcome.CLAIM_CONFLICT
+
+
+def _stored_by_this_run(package: dict, claim_token: str, status: PackageStatus, result: dict) -> bool:
+    """判斷一份已經不是處理中的打包文件，是不是這次執行先前已經寫進去的同一個結果
+
+    S3 的條件寫入可能其實已經成功、回應卻逾時或中斷，SDK 重送同一個請求時 ETag 已被自己改掉而被判成條件衝突，
+    重讀看到的就是自己剛寫入的內容。要同時符合三件事才算是自己寫的：認領代號就是這次執行的、
+    保存的狀態等於這次要寫的狀態、保存的結果整個物件（用 == 比對）等於這次要寫的結果。
+
+    Args:
+        package (dict): 讀到的打包文件，狀態已經不是處理中
+        claim_token (str): 這次執行的認領代號
+        status (PackageStatus): 這次執行要寫入的狀態
+        result (dict): 這次執行要寫入的結果
+
+    Returns:
+        bool: 三件事都符合時為 True，其餘情況為 False
+    """
+    if package.get("worker_claim_token") != claim_token:
+        return False
+    return package.get("status") == status and package.get("result") == result
+
+
+def store_worker_result(
+    package_id: str,
+    *,
+    claim_token: str,
+    status: PackageStatus,
+    result: dict,
+) -> PackageResultOutcome:
+    """打包 worker 認領打包之後，把結束結果（完成或失敗）以條件寫入保存：只有仍持有這個打包的執行寫得進去
+
+    依讀到的打包文件，照下面的順序判斷（順序固定；和 claim_package 不同：不是處理中排在代號不符之前，已到期限排在代號不符之後）：
+    1. 打包文件不存在：回 PACKAGE_NOT_FOUND（不會憑空建立打包文件）
+    2. 狀態不是處理中：認領代號就是這次的代號、而且保存的狀態與結果等於這次要寫的，代表這次執行先前已經寫入
+       （例如寫入其實成功了、回應卻遺失，S3 SDK 重送時被判成條件衝突），回 STORED、不再寫入；其餘一律回 NOT_PROCESSING
+       （已收斂或已有結果的打包不覆蓋）
+    3. worker_claim_token 不是這次的代號：回 CLAIM_MISMATCH
+    4. expires_at 是整數而且已到期限：和狀態查詢收斂逾期打包是同一段（失敗、錯誤代碼 1004、印一行 package_failed），
+       收斂成功回 DEADLINE_PASSED，所以期限之後不會出現 completed，不論期限之後有沒有人查詢過狀態
+    5. 其餘以讀取時的 ETag 條件寫入 status、result、updated_at（現在時間，整數秒），其他欄位（包括認領欄位）原樣保留，
+       成功回 STORED
+
+    條件寫入被搶先（打包在讀取之後被更新）就重讀重判，最多 _WRITE_ATTEMPTS 次，次數用完回 WRITE_CONFLICT。
+    讀取或寫入遇到條件衝突以外的 S3 錯誤（例如 SlowDown）不攔截，原樣往外拋。
+    結果不是 STORED 時，打包文件維持判斷當下的樣子，沒有被這次執行改動；要不要記紀錄由呼叫端決定。
+
+    Args:
+        package_id (str): 打包任務 ID
+        claim_token (str): 這次執行的認領代號（認領時產生的小寫 UUID 第 4 版）；
+            只能用關鍵字傳入，避免和同為字串的 package_id 放反
+        status (PackageStatus): 要寫入的狀態，只能是 COMPLETED 或 FAILED；只能用關鍵字傳入
+        result (dict): 要寫入的結果（完成時是 file_count、file_size、download_url，失敗時是 error）；只能用關鍵字傳入
+
+    Returns:
+        PackageResultOutcome: 保存的結果，只有 STORED 代表結果已經在打包文件裡
+
+    Raises:
+        TypeError: package_id、claim_token 不是字串，status 不是 PackageStatus，或 result 不是 dict 時，什麼都沒有讀寫
+        ValueError: package_id 或 claim_token 是空字串，或 status 是處理中時，什麼都沒有讀寫
+    """
+    _require_non_empty_text("package_id", package_id)
+    _require_non_empty_text("claim_token", claim_token)
+    if not isinstance(status, PackageStatus):
+        raise TypeError(f"status 必須是 PackageStatus，不能是 {type(status).__name__}")
+    if status == PackageStatus.PROCESSING:
+        raise ValueError("status 只能是已完成或失敗，不能是處理中")
+    if not isinstance(result, dict):
+        raise TypeError(f"result 必須是 dict，不能是 {type(result).__name__}")
+
+    for _ in range(_WRITE_ATTEMPTS):
+        package, etag = repository.read_package_with_etag(package_id)
+        if package is None:
+            return PackageResultOutcome.PACKAGE_NOT_FOUND
+
+        if package.get("status") != PackageStatus.PROCESSING:
+            if _stored_by_this_run(package, claim_token, status, result):
+                return PackageResultOutcome.STORED
+            return PackageResultOutcome.NOT_PROCESSING
+
+        if package.get("worker_claim_token") != claim_token:
+            return PackageResultOutcome.CLAIM_MISMATCH
+
+        now = int(time.time())
+        if _deadline_reached(package, now):
+            try:
+                _settle_expired_package(package_id, package, etag=etag, now=now)
+            except repository.ConditionalWriteConflict:
+                # 被別人搶先：這次的判斷已經過時，進下一次重讀重判
+                continue
+            return PackageResultOutcome.DEADLINE_PASSED
+
+        stored = dict(package)
+        stored["status"] = status
+        stored["result"] = result
+        stored["updated_at"] = now
+        try:
+            repository.write_package_if_match(package_id, stored, etag)
+        except repository.ConditionalWriteConflict:
+            # 被別人搶先：重讀重判，也許打包已被收斂、結果已被自己寫入，或打包已經不見
+            continue
+        return PackageResultOutcome.STORED
+
+    # 每一次寫入都被搶先：結果沒有寫進去，打包文件維持最後一次被別人更新的樣子
+    return PackageResultOutcome.WRITE_CONFLICT

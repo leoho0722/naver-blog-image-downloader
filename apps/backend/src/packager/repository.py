@@ -4,7 +4,6 @@
 packager 套件裡只有這個檔案可以匯入 storage，其他模組都要經由這裡存取。
 """
 
-import time
 import uuid
 
 from data_models import PackageStatus
@@ -107,26 +106,6 @@ def write_package_if_match(package_id: str, package: dict, etag: str):
         ConditionalWriteConflict: 打包文件在讀取之後已被別人更新時（文件保持被別人更新後的樣子，不會被覆蓋）
     """
     s3.write_json_if_match(keys.package_result_key(package_id), package, etag)
-
-
-def update_package(package_id: str, status: PackageStatus, result: dict | None = None):
-    """更新打包任務的狀態與結果：先讀出整份打包文件，改完再整份寫回
-
-    打包文件不存在時什麼都不做（不會憑空建立打包任務）。
-
-    Args:
-        package_id (str): 打包任務 ID
-        status (PackageStatus): 新的打包狀態
-        result (dict | None): 打包結果（file_count、file_size 等），None 表示不更新結果欄位
-    """
-    package = get_package(package_id)
-    if package is None:
-        return
-    package["status"] = status
-    package["updated_at"] = int(time.time())
-    if result is not None:
-        package["result"] = result
-    s3.write_json(keys.package_result_key(package_id), package)
 
 
 def read_cache_index(cache_key: str) -> dict | None:
