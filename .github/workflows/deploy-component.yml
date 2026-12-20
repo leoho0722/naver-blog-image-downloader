@@ -3,7 +3,9 @@ name: Deploy Component
 # 三條發版線（Python 後端、Go 後端、平台）共用的正式部署流程：建置映像、推送到正式 ECR、以 CloudFormation 依序更新正式 stack，
 # 全部成功後在已部署的 commit 上建立 tag 與 Release（發版的步驟在共用的 release-component.yml，由這裡的 release job 呼叫）。
 # 映像是選填的，沒有映像的發版線（例如平台）不建置也不推送映像。
-# stacks 輸入的模板只能放在 infra/ 根目錄或 infra/platform/（白名單，新增發版線的模板目錄時要明確改這個格式與它的看守測試），格式細節見 stacks 輸入的說明。
+# stacks 輸入的模板只能放在 infra/ 根目錄或 infra/platform/（白名單，新增發版線的模板目錄時要明確改這個格式與它的看守測試），
+# 而且每個 stack 的參數檔與模板檔名由 stack 名稱固定決定（infra/params/<stack 名稱>.json、<stack 名稱去掉 prod->.yaml，且兩個模板目錄不能有同名模板），
+# 有映像時 dockerfile_path 固定是 <build_context>/Dockerfile，避免呼叫端改選另一個既有檔案卻在部署內容比對裡看不到差異，細節見各輸入的說明。
 #
 # 有沒有映像由三個輸入決定：dockerfile_path、build_context、ecr_repository。
 # - 三個都填：有映像（Backend CD、Backend Go CD）。建置、存檔、上傳映像，部署時下載、載入、推送映像，再更新 stack。
@@ -93,9 +95,9 @@ on:
         type: string
       # 以下三個是映像相關的輸入，選填，三個都填（有映像）或三個都不填（沒有映像，預設值是空字串），
       # 只填一部分會在 build job 的輸入驗證失敗（見檔頭的說明）
-      # Dockerfile 的路徑，以 repo 根目錄起算
+      # Dockerfile 的路徑，以 repo 根目錄起算；有映像時必須剛好是 <build_context>/Dockerfile
       dockerfile_path:
-        description: "選填，三個映像輸入（dockerfile_path、build_context、ecr_repository）都填或都不填。Dockerfile 的路徑，以 repo 根目錄起算"
+        description: "選填，三個映像輸入（dockerfile_path、build_context、ecr_repository）都填或都不填。Dockerfile 的路徑，以 repo 根目錄起算，有映像時必須是 <build_context>/Dockerfile"
         required: false
         default: ""
         type: string
@@ -133,15 +135,16 @@ on:
       # - stack 名稱必須以 prod- 開頭。模板只能放在 infra/ 根目錄（例如 infra/photo-resources.yaml）或 infra/platform/（例如 infra/platform/api-gateway.yaml），
       #   這是白名單：其他子目錄（例如 infra/params/、infra/contract/）、兩層以上的路徑、含 .. 的路徑都不接受。
       #   新增發版線的模板目錄時，要明確改這個格式與 infra/contract/workflows 的看守測試。
-      #   參數檔是 infra/params/prod- 開頭的 .json。
+      #   命名規則：每個 stack 的參數檔必須剛好是 infra/params/<stack 名稱>.json，模板檔名必須是 stack 名稱去掉 prod- 再加 .yaml，
+      #   而且同名模板不能同時存在於 infra/ 與 infra/platform/（防止呼叫端改選另一個既有的參數檔或模板卻逃過部署內容比對）。
       # - 映像參數名稱是模板接收映像位置的參數；映像以 digest 指定，補進該 stack 參數檔的複本後才傳給 CloudFormation。
       #   不接收映像的 stack 把這個欄位留空，行尾仍要保留最後一個 |。
       # - 清單的順序就是更新順序（被匯入的 stack 要先更新）；空白行略過。
       # - 有映像時至少要有一個 stack 接收映像，否則建好的映像不會被部署；
       #   沒有映像時不能有任何 stack 接收映像，因為沒有映像位置可以傳給它。
-      # 每一行的格式在 build job 以正規表示式嚴格驗證，格式不符就在建置之前失敗。
+      # 每一行的格式在 build job 以正規表示式嚴格驗證，格式或命名規則不符就在建置之前失敗。
       stacks:
-        description: "依序更新的 stack 清單，每行一個，格式是 stack 名稱|模板|參數檔|映像參數名稱；模板只能在 infra/ 根目錄或 infra/platform/（白名單）"
+        description: "依序更新的 stack 清單，每行一個，格式是 stack 名稱|模板|參數檔|映像參數名稱；參數檔固定是 infra/params/<stack 名稱>.json，模板檔名是 stack 名稱去掉 prod- 加 .yaml 且只能在 infra/ 或 infra/platform/（兩目錄不能同名）"
         required: true
         type: string
       # Release Notes 涵蓋的路徑，每行一個，以 repo 根目錄起算；
@@ -358,12 +361,16 @@ jobs:
             fail_input "輸入 dockerfile_path、build_context、ecr_repository 必須三個都填或三個都不填，目前只填了 ${IMAGE_INPUT_COUNT} 個"
           fi
 
-          # 有映像：三個輸入的格式與檔案存在檢查，缺少時現在就失敗，不要等建好映像、甚至推送之後才發現。
+          # 有映像：三個輸入的格式、命名規則與檔案存在檢查，不符時現在就失敗，不要等建好映像、甚至推送之後才發現。
           # 沒有映像時不檢查這些（它們都是空字串，沒有東西可以檢查）。
           if [ "$IMAGE_INPUT_COUNT" -eq 3 ]; then
             require_path dockerfile_path "$DOCKERFILE_PATH"
             require_path build_context "$BUILD_CONTEXT"
             require_match ecr_repository "$IMAGE_NAME" '^[a-z0-9][a-z0-9_-]*$'
+            EXPECTED_DOCKERFILE="${BUILD_CONTEXT}/Dockerfile"
+            if [ "$DOCKERFILE_PATH" != "$EXPECTED_DOCKERFILE" ]; then
+              fail_input "輸入 dockerfile_path 必須是建置目錄底下的 ${EXPECTED_DOCKERFILE}，目前傳入的是「${DOCKERFILE_PATH}」"
+            fi
             if [ ! -f "$DOCKERFILE_PATH" ]; then
               fail_input "Dockerfile ${DOCKERFILE_PATH} 在這次部署的 commit 裡不存在"
             fi
@@ -405,6 +412,21 @@ jobs:
               fail_input "輸入 stacks 的 stack ${STACK_NAME} 重複出現"
             fi
             SEEN_STACKS="${SEEN_STACKS}${STACK_NAME} "
+            # 命名規則：每個 stack 的參數檔與模板檔名都由 stack 名稱決定，且兩個模板目錄不能有同名模板，
+            # 防止呼叫端改選另一個既有檔案卻逃過部署內容比對
+            EXPECTED_PARAMETER_FILE="infra/params/${STACK_NAME}.json"
+            if [ "$PARAMETER_FILE" != "$EXPECTED_PARAMETER_FILE" ]; then
+              fail_input "stack ${STACK_NAME} 的參數檔必須是 ${EXPECTED_PARAMETER_FILE}，目前傳入的是「${PARAMETER_FILE}」"
+            fi
+            EXPECTED_TEMPLATE_NAME="${STACK_NAME#prod-}.yaml"
+            ROOT_TEMPLATE="infra/${EXPECTED_TEMPLATE_NAME}"
+            PLATFORM_TEMPLATE="infra/platform/${EXPECTED_TEMPLATE_NAME}"
+            if [ "$TEMPLATE_FILE" != "$ROOT_TEMPLATE" ] && [ "$TEMPLATE_FILE" != "$PLATFORM_TEMPLATE" ]; then
+              fail_input "stack ${STACK_NAME} 的模板必須是 ${ROOT_TEMPLATE} 或 ${PLATFORM_TEMPLATE}，目前傳入的是「${TEMPLATE_FILE}」"
+            fi
+            if [ -f "$ROOT_TEMPLATE" ] && [ -f "$PLATFORM_TEMPLATE" ]; then
+              fail_input "stack ${STACK_NAME} 的模板檔名 ${EXPECTED_TEMPLATE_NAME} 同時存在於 ${ROOT_TEMPLATE} 與 ${PLATFORM_TEMPLATE}（不能同時存在於兩個模板目錄，目前傳入的是「${TEMPLATE_FILE}」）"
+            fi
             if [ ! -f "$TEMPLATE_FILE" ]; then
               fail_input "stack ${STACK_NAME} 的模板 ${TEMPLATE_FILE} 在這次部署的 commit 裡不存在"
             fi

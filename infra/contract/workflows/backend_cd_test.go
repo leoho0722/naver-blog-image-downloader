@@ -166,12 +166,15 @@ var backendProductionStacks = []productionStack{
 }
 
 // backendImageSourcePaths 是 Backend CD 呼叫端傳入的 image_source_paths (design 的表格)，順序固定：映像建置真正用到的來源，
-// 必須和 apps/backend/.dockerignore 放行的檔案一致 (Dockerfile、pyproject.toml、uv.lock 與 src/)，再加上 .dockerignore 本身，日後改 Dockerfile 或 .dockerignore 時要一起改。
+// 必須和 apps/backend/.dockerignore 放行的檔案一致 (Dockerfile、pyproject.toml、uv.lock 與 src/)，再加上 .dockerignore 與 Dockerfile.dockerignore
+// (後者是 Docker 依 Dockerfile 名稱決定的 ignore 檔，同時存在時優先於 .dockerignore，目前 repo 裡不存在)，日後改 Dockerfile 或 .dockerignore 時要一起改。
 var backendImageSourcePaths = []string{
 	// Dockerfile 本身
 	"apps/backend/Dockerfile",
 	// .dockerignore 本身：它決定 src 底下哪些檔案進入建置目錄，只改它也會改變映像內容，所以它也算部署內容
 	"apps/backend/.dockerignore",
+	// Dockerfile 專屬的 ignore 檔：Docker 在兩者都存在時優先讀取它，目前不存在，新增時必須被視為部署內容的差異
+	"apps/backend/Dockerfile.dockerignore",
 	// 依賴宣告 (Dockerfile 的 uv sync 依它安裝)
 	"apps/backend/pyproject.toml",
 	// 依賴的鎖定版本
@@ -1219,7 +1222,8 @@ func backendImageStepsOf(steps []stepView) []stepView {
 // requireImageSourcePaths 確認一條有映像的發版線，呼叫端傳入的 image_source_paths 依序剛好是 want (design 的表格)，而且每一行都符合規定：
 //   - 至少有一行不是排除行 (沒有 :(exclude) 前綴)；
 //   - 每一行 (去掉排除前綴之後) 是建置目錄本身，或它底下的路徑；
-//   - 沒有萬用字元的行指到的路徑真的存在 (打錯字時，比對會悄悄漏掉那個路徑，卻沒有任何失敗)。
+//   - 沒有萬用字元的行指到的路徑真的存在 (打錯字時，比對會悄悄漏掉那個路徑，卻沒有任何失敗)，
+//     唯一的例外是剛好等於 <dockerfile_path>.dockerignore 的那一行 (Docker 依 Dockerfile 名稱決定的 ignore 檔，平常可以不存在)。
 //
 // 這些規則在 reusable workflow 的驗證輸入步驟也會檢查 (見 image_inputs_behavior_test.go)，這裡確認的是呼叫端實際傳入的值；line 是發版線的名稱，只用在失敗訊息。
 func requireImageSourcePaths(t *testing.T, line string, inputs map[string]string, want []string) {
@@ -1227,6 +1231,12 @@ func requireImageSourcePaths(t *testing.T, line string, inputs map[string]string
 	got := inputLines(inputs["image_source_paths"])
 	if !slices.Equal(got, want) {
 		t.Errorf("%s 呼叫端傳入的 image_source_paths 必須依序剛好是 %q (design 的表格)，實際是 %q", line, want, got)
+	}
+
+	// optionalDockerignore 是唯一可以不存在於 repo 的映像來源：Docker 依 Dockerfile 名稱決定的 <dockerfile_path>.dockerignore
+	optionalDockerignore := ""
+	if inputs["dockerfile_path"] != "" {
+		optionalDockerignore = inputs["dockerfile_path"] + ".dockerignore"
 	}
 
 	// included 是不是排除行的行數
@@ -1239,7 +1249,7 @@ func requireImageSourcePaths(t *testing.T, line string, inputs map[string]string
 		if !pathContains(inputs["build_context"], body) {
 			t.Errorf("%s 的映像來源 %q 必須是建置目錄 %s 本身或它底下的路徑", line, path, inputs["build_context"])
 		}
-		if !strings.Contains(body, "*") {
+		if !strings.Contains(body, "*") && body != optionalDockerignore {
 			requirePathsExist(t, line+" 的映像來源", []string{body})
 		}
 	}
@@ -1248,10 +1258,10 @@ func requireImageSourcePaths(t *testing.T, line string, inputs map[string]string
 	}
 }
 
-// TestBackendCDCallerPassesImageSourcePaths 確認 Backend CD 呼叫端傳入的 image_source_paths 依序剛好是 backendImageSourcePaths (design 的表格)：
-// apps/backend/Dockerfile、apps/backend/.dockerignore、apps/backend/pyproject.toml、apps/backend/uv.lock 與 apps/backend/src，
-// 後三項和 apps/backend/.dockerignore 放行的內容一致，.dockerignore 本身也算 (只改它也會改變映像內容)；
-// 這些路徑都在建置目錄 apps/backend 底下而且真的存在 (規則見 requireImageSourcePaths)。
+// TestBackendCDCallerPassesImageSourcePaths 確認 Backend CD 呼叫端傳入的 image_source_paths 依序剛好是 backendImageSourcePaths (design 的表格，共六項)：
+// apps/backend/Dockerfile、apps/backend/.dockerignore、apps/backend/Dockerfile.dockerignore、apps/backend/pyproject.toml、apps/backend/uv.lock 與 apps/backend/src，
+// 後三項和 apps/backend/.dockerignore 放行的內容一致，.dockerignore 與 Dockerfile.dockerignore 也算 (兩者決定 src 底下哪些檔案進入映像，後者目前不存在)；
+// 這些路徑都在建置目錄 apps/backend 底下，除了 apps/backend/Dockerfile.dockerignore 之外都必須存在 (規則見 requireImageSourcePaths)。
 // 日後改 Dockerfile 或 .dockerignore 時，這份清單要一起改，否則部署內容的比對會漏掉新增的來源。
 func TestBackendCDCallerPassesImageSourcePaths(t *testing.T) {
 	requireImageSourcePaths(t, "Backend CD", backendCallerInputs(t), backendImageSourcePaths)

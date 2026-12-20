@@ -65,6 +65,8 @@ const (
 	contentChangedContent = "version 2\n"
 	// contentBackendDockerignore 是 Python 映像的 .dockerignore：它決定 src 底下哪些檔案進入建置目錄，只改它也會改變映像內容，所以算部署內容。
 	contentBackendDockerignore = "apps/backend/.dockerignore"
+	// contentBackendDockerfileDockerignore 是 Python 映像的 Dockerfile.dockerignore：Docker 在兩者都存在時優先讀取它，目前不存在，新增時算部署內容的變更。
+	contentBackendDockerfileDockerignore = "apps/backend/Dockerfile.dockerignore"
 	// contentBackendSourceFile 是 Python 程式碼的一個檔案，在部署內容裡。
 	contentBackendSourceFile = "apps/backend/src/app.py"
 	// contentGoArticleFile 是 Go 程式的一個檔案，在部署內容裡 (不是測試檔、文件或 testdata)。
@@ -482,6 +484,40 @@ func TestContentVerifyFailsWhenDockerignoreChanged(t *testing.T) {
 	}
 }
 
+// spectra-scenario: delivery-pipelines / Do not deploy content that main has replaced under the same version
+// spectra-scenario: delivery-pipelines / Do not deploy content that main has replaced under the same version / A Dockerfile.dockerignore added before the backend release
+// TestContentVerifyFailsWhenDockerfileDockerignoreAdded 確認同一個版號只新增 apps/backend/Dockerfile.dockerignore 時，
+// build 與 deploy 兩個比對步驟都失敗並只列出它 (A 的 run 失敗且不建立 tag，B 的 run 通過)：
+// 這個檔案原本不存在於 A，但列在 Backend CD 的部署內容裡，新增它就必須被當成部署內容的差異。
+func TestContentVerifyFailsWhenDockerfileDockerignoreAdded(t *testing.T) {
+	tools := requireScriptTools(t)
+	verifySteps := loadContentVerifySteps(t)
+
+	for _, verify := range verifySteps {
+		t.Run(verify.job, func(t *testing.T) {
+			f, _ := contentBackend.newRepo(t, tools, "2.1.7")
+			a := contentBackend.bump(f, "2.1.8")
+			b := f.commit("B: add Dockerfile.dockerignore under 2.1.8", map[string]string{
+				contentBackendDockerfileDockerignore: "src/ignored.py\n",
+			})
+			f.cloneAt(a)
+			mainSHA := f.git(f.clone, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+
+			// A 的 run：main 上已經有 B (新增 Dockerfile.dockerignore)，部署內容不同，步驟失敗
+			requireContentMismatch(t, f.run(verify.step, contentVerifyEnv(mainSHA, contentBackend.deployContent)), []string{contentBackendDockerfileDockerignore})
+			if tags := f.git(f.clone, "tag", "--list"); tags != "" {
+				t.Errorf("比對步驟不能建立任何 tag，實際有 %q", tags)
+			}
+
+			// B 的 run：B 就是 main 最新的 commit，部署內容相同，步驟通過
+			f.git(f.clone, "checkout", "--quiet", "--detach", b)
+			result := f.run(verify.step, contentVerifyEnv(mainSHA, contentBackend.deployContent))
+			requireExitCode(t, result, 0)
+			requireOnePlainLine(t, result)
+		})
+	}
+}
+
 // TestContentVerifyUsesMainSnapshot 單獨確認內容步驟只比對傳入的 MAIN_SHA 快照，自己不重新 fetch main：
 //   - 先在 main 指向 A 時建立 clone，把 A 的 SHA 當成 MAIN_SHA 執行內容步驟，結果通過；
 //   - 之後 B (同一個版號、改了模板) 合併進遠端 main，再以同一個 MAIN_SHA (A) 執行內容步驟，結果仍通過 (遠端 main 前進不改變同一個快照的判斷)；
@@ -693,6 +729,23 @@ func TestContentWarnListsChangedContentAfterRelease(t *testing.T) {
 		"apps/backend/tests/test_workers.py": contentChangedContent,
 	})
 	requireWarnsAbout(t, result, tag, []string{"infra/photo-resources.yaml", "apps/backend/src/app.py"})
+}
+
+// spectra-scenario: delivery-pipelines / Warn when a released version's deployed content changed
+// spectra-scenario: delivery-pipelines / Warn when a released version's deployed content changed / A Dockerfile.dockerignore added after backend-v2.1.7
+// TestContentWarnListsDockerfileDockerignoreAddedAfterRelease 實際執行 Warn if deployed content changed since the release tag 步驟，
+// 涵蓋 Example A Dockerfile.dockerignore added after backend-v2.1.7：
+// backend-v2.1.7 指向沒有 Dockerfile.dockerignore 的 A，B 維持 2.1.7 且只新增 apps/backend/Dockerfile.dockerignore；
+// 結束碼 0 (略過照常成功)、剛好一行 ::warning:: 並寫出 backend-v2.1.7，再只列出 apps/backend/Dockerfile.dockerignore。
+func TestContentWarnListsDockerfileDockerignoreAddedAfterRelease(t *testing.T) {
+	tools := requireScriptTools(t)
+	step := loadContentWarnStep(t)
+
+	const tag = "backend-v2.1.7"
+	_, result := runWarnAfterRelease(t, tools, step, contentBackend, tag, "2.1.7", map[string]string{
+		contentBackendDockerfileDockerignore: "src/ignored.py\n",
+	})
+	requireWarnsAbout(t, result, tag, []string{contentBackendDockerfileDockerignore})
 }
 
 // spectra-scenario: delivery-pipelines / Stay quiet when only content outside the deployed content changed after a release

@@ -1251,6 +1251,17 @@ func parseStackLinesWithImage(text string, hasImage bool) (stacks []productionSt
 			problems = append(problems, fmt.Sprintf("stack %s 重複出現", stack.Name))
 		}
 		seen[stack.Name] = true
+		// 命名規則：每個 stack 的參數檔與模板檔名都由 stack 名稱決定，防止呼叫端改選另一個既有檔案卻逃過部署內容比對
+		wantParameterFile := "infra/params/" + stack.Name + ".json"
+		if stack.ParameterFile != wantParameterFile {
+			problems = append(problems, fmt.Sprintf("stack %s 的參數檔必須是 %s，實際是 %q", stack.Name, wantParameterFile, redactDigits(stack.ParameterFile)))
+		}
+		wantTemplateName := strings.TrimPrefix(stack.Name, "prod-") + ".yaml"
+		wantRootTemplate := "infra/" + wantTemplateName
+		wantPlatformTemplate := "infra/platform/" + wantTemplateName
+		if stack.Template != wantRootTemplate && stack.Template != wantPlatformTemplate {
+			problems = append(problems, fmt.Sprintf("stack %s 的模板必須是 %s 或 %s，實際是 %q", stack.Name, wantRootTemplate, wantPlatformTemplate, redactDigits(stack.Template)))
+		}
 		if stack.GetsImage() {
 			imageStacks++
 		}
@@ -1406,7 +1417,9 @@ func TestParseStackLines(t *testing.T) {
 		{"行首有空白", " " + photo, 0, false},
 		{"重複的 stack", photo + "\n" + photo, 2, false},
 		{"模板在白名單子目錄 infra/platform/", photoWithTemplate("infra/platform/photo-resources.yaml"), 1, true},
-		{"模板在 infra/platform/ 底下的 x.yaml", photoWithTemplate("infra/platform/x.yaml"), 1, true},
+		{"模板在 infra/platform/ 底下的 x.yaml (stack 名稱相符)", "prod-x|infra/platform/x.yaml|infra/params/prod-x.json|PythonImageUri", 1, true},
+		{"改選另一個既有參數檔", "prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-ai-parser.json|PythonImageUri", 1, false},
+		{"模板檔名和 stack 名稱不符", photoWithTemplate("infra/platform/x.yaml"), 1, false},
 		{"子目錄 platform-2 不在白名單 (只認 platform)", photoWithTemplate("infra/platform-2/photo-resources.yaml"), 0, false},
 		{"模板在 infra/params/ 底下 (參數檔目錄)", photoWithTemplate("infra/params/x.yaml"), 0, false},
 		{"模板在 infra/contract/ 底下", photoWithTemplate("infra/contract/x.yaml"), 0, false},
@@ -1431,12 +1444,14 @@ func TestParseStackLines(t *testing.T) {
 	}
 
 	// 沒有映像的發版線 (hasImage 是 false)：沒有任何 stack 接收映像才符合規定；gateway 的模板在白名單子目錄 infra/platform/
-	// platformExtra 是另一個不接收映像的 stack (名稱與 gateway 不同)，用來組出「兩個 stack 都不接收映像」的案例。
-	const platformExtra = "prod-platform-extra|infra/platform/extra.yaml|infra/params/prod-platform-extra.json|"
+	// platformExtra 是另一個不接收映像的 stack (名稱與 gateway 不同，檔名符合命名規則)，用來組出「兩個 stack 都不接收映像」的案例。
+	const platformExtra = "prod-extra|infra/platform/extra.yaml|infra/params/prod-extra.json|"
 	noImageCases := []stackLinesCase{
 		{"沒有映像，只有一個不接收映像的 stack (模板在 infra/platform/)", gateway, 1, true},
 		{"沒有映像，模板在 infra/platform/ 底下的 x.yaml", "prod-x|infra/platform/x.yaml|infra/params/prod-x.json|", 1, true},
 		{"沒有映像，兩個都不接收映像的 stack", gateway + "\n" + platformExtra, 2, true},
+		{"沒有映像，改選另一個既有參數檔", "prod-api-gateway|infra/platform/api-gateway.yaml|infra/params/prod-photo-storage.json|", 1, false},
+		{"沒有映像，模板檔名和 stack 名稱不符", "prod-photo-storage|infra/platform/api-gateway.yaml|infra/params/prod-photo-storage.json|", 1, false},
 		{"沒有映像，卻有 stack 接收映像", photo, 1, false},
 		{"沒有映像，一個接收映像、一個不接收", photo + "\n" + gateway, 2, false},
 		{"沒有映像，沒有任何 stack", "\n\n", 0, false},
@@ -1455,6 +1470,13 @@ func TestParseStackLines(t *testing.T) {
 	// 有映像時，同樣只有不接收映像的 stack 不符合規定 (平台那一行放進有映像的發版線會被擋下)
 	if _, problems := parseStackLines(gateway); len(problems) == 0 {
 		t.Errorf("有映像時，沒有任何 stack 接收映像必須不符合規定：%q", gateway)
+	}
+	// 違反命名規則時，回報的問題必須寫出規則要求的路徑
+	if _, problems := parseStackLines("prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-ai-parser.json|PythonImageUri"); len(problems) != 1 || !strings.Contains(problems[0], "infra/params/prod-photo-resources.json") {
+		t.Errorf("參數檔違反命名規則時必須回報要求路徑 infra/params/prod-photo-resources.json，實際是 %q", problems)
+	}
+	if _, problems := parseStackLinesWithImage("prod-photo-storage|infra/platform/api-gateway.yaml|infra/params/prod-photo-storage.json|", false); len(problems) != 1 || !strings.Contains(problems[0], "infra/platform/photo-storage.yaml") {
+		t.Errorf("模板違反命名規則時必須回報要求路徑 infra/platform/photo-storage.yaml，實際是 %q", problems)
 	}
 
 	stacks, _ := parseStackLines(photo + "\n" + gateway + "\n")
