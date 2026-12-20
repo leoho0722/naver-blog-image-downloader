@@ -92,10 +92,22 @@
   - 結果：順序核對沿用任務 4.2 的做法，在同一個映像的 Chromium 裡開啟每篇的 `PostView.naver`，捲到底後依畫面位置排序照片。四篇的 `img.se-image-resource` 數量都等於回傳張數（沒有漏抓），DOM 順序等於畫面順序，回傳的順序也和畫面完全一致。舊規則會改變位置的張數：`14bogang` 12 張全部、`arium_log` 18 張全部、`cookie360` 39 張中的 38 張，`2min_love` 0 張。`cookie360` 第一次核對時，等網路閒置逾時 30 秒，改成等頁面 `load` 後成功，和順序無關。
   - 結果：以 `--profile naver-readonly` 查測試照片函式從送出起的日誌，只有四筆 `REPORT`，Duration 14.1～17.8 秒，Max Memory Used 650～773 MiB（上限 2048 MB），沒有 `Runtime.OutOfMemory`、`ERROR` 與 `Traceback`。腳本放在 scratchpad 的 `verify52/`，不在 repo。
 
-- [ ] 5.3 [after: 5.2] 擁有者同意後 squash 合併；Backend CD 部署 `backend-v3.0.7` 成功後做正式確認：在正式網站以一般任務送出 `14bogang/224508317507`，變成 `completed`、12 張（或驗收當下重新量的張數），照片順序和文章一致，並能打包下載；以 `--profile naver-readonly` 查部署之後照片函式、任務服務與打包服務的日誌，沒有 `Runtime.OutOfMemory`、`ERROR` 與 `Traceback`。結果記在這個任務下方。
+- [x] 5.3 [after: 5.2] 擁有者同意後 squash 合併；Backend CD 部署 `backend-v3.0.7` 成功後做正式確認：在正式網站以一般任務送出 `14bogang/224508317507`，變成 `completed`、12 張（或驗收當下重新量的張數），照片順序和文章一致，並能打包下載；以 `--profile naver-readonly` 查部署之後照片函式、任務服務與打包服務的日誌，沒有 `Runtime.OutOfMemory`、`ERROR` 與 `Traceback`。結果記在這個任務下方。
+  - 結果（2026-12-20）：擁有者事先授權「CI 沒問題就代為合併」；測試環境確認通過、最新 commit `7df9261` 的 CI 全部通過、LKAIKit 第三輪「🟢 沒有擋合併的問題」、沒有未解決的討論串之後，2026-12-19T18:38:35Z（UTC）squash 合併成 `1453752`。Backend CI 與 Backend CD（run `50524861274`）都成功，建立 `backend-v3.0.7` tag 與 Release；三支函式在 18:42～18:43（UTC）更新完成。
+  - 結果：Chrome 擴充功能同時連著兩個瀏覽器、無法指定，所以改用和網站相同的正式 API 步驟確認（提交、輪詢、建立打包、查詢打包）。`14bogang/224508317507` 送出後 18.7 秒 `completed`，12 張全部成功、`failure_downloads` 0、`errors` 空，擷取 10.5 秒；打包 4.7 秒完成，12 個檔案、7,255,233 bytes，以 `Range: bytes=0-3` 讀下載連結得到 `PK\x03\x04`（ZIP 格式，HTTP 206，沒有存檔）。照片順序以任務 4.2 的做法核對，回傳順序和畫面完全一致。
+  - 結果：以 `--profile naver-readonly` 統計 18:42（UTC）起三支函式的日誌：照片函式 56 行、1 筆 `REPORT`（Max Memory Used 758 MiB）；任務服務 30 行、9 筆 `REPORT`；打包服務 14 行、3 筆 `REPORT`。三者的 `OutOfMemory`、`ERROR`、`Traceback` 都是 0。
 
-- [ ] 5.4 [after: 5.3] 更新 issue 與記憶：
+- [x] 5.4 [after: 5.3] 更新 issue 與記憶：
   - 在 #125 留言說明修正範圍、PR、`backend-v3.0.7` 與兩個環境的確認結果，並關閉 #125。
   - 在 #142 留言說明 #125 的根本原因與瀏覽器無關，#142 可以獨立處理。
   - 先讀 #98（proposal 引用了它記下的文章清單），它還開著而且在追蹤這幾篇文章時，留言說明這幾篇已在 `backend-v3.0.7` 修正；已關閉或無關時不留言，並記下理由。
   - 結果（留言連結或不留言的理由）記在這個任務下方。
+  - 結果（2026-12-20）：
+    - #125：留言說明修正範圍、PR #199、`backend-v3.0.7` 與兩個環境的確認結果（issuecomment-7872768807），並以 completed 關閉。
+    - #142：留言說明 #125 的原因是瀏覽器關閉之後的 Python 計算，#142 不必再為了記憶體擋資源類型，可以只處理導覽限制、獨立起草；也指出 design 把拆開 `naver.py` 列為做 #142 時的工作（issuecomment-7872771033）。
+    - #98：不留言。它已經關閉（`backend-v2.1.6` 解決了任務停在 `processing`，內文寫明這幾篇仍會擷取失敗、要另外處理記憶體，後續由 #125 承接），#125 的結案留言已經涵蓋這幾篇的結果。
+    - 記憶：記憶檔只在 AWS profile 權限的說明裡提到 #125 的量測，內容仍然正確，不需要更新。
+  - 封存前補的測試（2026-12-20，PR #201，和封存同一個 PR）：`/spectra-verify` 建議的兩個測試補在 `apps/backend/tests/test_extraction_result.py`，程式不變。
+    - `test_read_src_when_data_lazy_src_is_empty`：`data-lazy-src` 是空字串時改讀 `src`，`src` 也沒有可用網址才算失敗。
+    - `test_return_zero_counts_when_no_image_element_is_found`：等到圖片但沒有任何圖片元素時，逐欄比對三個張數、網址與錯誤。
+    - 兩個都是需求內文的規則、沒有對應的情境範例，所以不加 `spectra-scenario` 標記；`apps/backend/CLAUDE.md` 的測試說明同步改成六個測試。devcontainer 跑 777 個測試全部通過；在暫存的程式複本把讀取規則改壞，第一個測試在四個欄位失敗，確認它不是空轉。
