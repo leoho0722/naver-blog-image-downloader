@@ -89,9 +89,9 @@ release job 在 `Verify commit is on main` 之後新增步驟 `Check existing re
 - tag 指向 `HEAD`：以 `gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}"` 查 Release，以標準輸出第一行的 HTTP 狀態碼分辨（依審查的實測，404 時結束碼是 1、第一行是 `HTTP/2.0 404 Not Found`；任務 0.2 在 runner 的 gh 版本上再確認）：
   - 404：Release 不存在，`backfill`。拒絕判斷與比對都略過（tag 已經把這個版號固定在這次的 commit，同版號較新的 run 都會因 tag 存在而略過並以 warning 列出差異），照常產生 Release Notes，再由新步驟 `Create release for existing tag` 以 `gh release create "$TAG" --verify-tag --title "<元件名稱> v<版號>" --notes-file <Release Notes>` 補建；`--verify-tag` 讓 tag 不存在時直接失敗，不會另外建立 tag。
   - 200：Release 已存在，`done`，輸出一行一般文字說明已發布，其餘步驟都略過，job 成功。
-  - 其他（網路、權限、伺服器錯誤）或讀不到狀態列：一行 `::error::`，說明排除原因後選「Re-run failed jobs」重新檢查（tag 不存在時，release 接著會在拒絕判斷要求改選「Re-run all jobs」），以 1 結束。
+  - 其他（網路、權限、伺服器錯誤）或讀不到狀態列：一行 `::error::`，說明排除原因後選「Re-run failed jobs」重新檢查（此時已確認 tag 指向這次部署的 commit），以 1 結束。
 - tag 指向其他 commit：`::error::` 寫出 tag 指向的 commit，說明不移動 tag、不建立 Release，以 1 結束。
-- 讀不到遠端 tag：和上面相同的可重跑 `::error::`，以 1 結束。
+- 讀不到遠端 tag：一行 `::error::`，說明排除原因後先確認 tag 是否存在，已存在時選「Re-run failed jobs」、不存在時改選「Re-run all jobs」，以 1 結束。
 - 步驟的 env：`TAG`、`HEAD_SHA`、`GH_TOKEN: ${{ github.token }}`。`contents: write` 已足夠讀取與建立 Release，不新增權限。
 
 後面步驟的 `if` 以 `steps.existing.outputs.state` 判斷，空值或未知值一律走嚴格的那一邊（完整路徑）：
@@ -145,7 +145,7 @@ release job 仍只有 `contents: write`，`deploy-component.yml` 與 `web-cd.yml
 
 **行為**
 
-- release 開始時先查遠端的 release tag：指向 `HEAD` 而 Release 不存在（404）時只補建 Release；Release 已存在時不做變更並成功；指向其他 commit 時失敗並寫出那個 commit；讀不到 tag 或 Release 時失敗並要求排除原因後選「Re-run failed jobs」。tag 存在時不執行拒絕判斷、內容比對與 `Create release`。
+- release 開始時先查遠端的 release tag：指向 `HEAD` 而 Release 不存在（404）時只補建 Release；Release 已存在時不做變更並成功；指向其他 commit 時失敗並寫出那個 commit；讀不到遠端 tag 時失敗並要求排除原因後先確認 tag 是否存在（已存在選「Re-run failed jobs」、不存在改選「Re-run all jobs」）；讀不到 Release 時（已確認 tag 指向 `HEAD`）失敗並要求排除原因後選「Re-run failed jobs」。tag 存在時不執行拒絕判斷、內容比對與 `Create release`。
 - tag 不存在而 `RUN_ATTEMPT` 不等於 `DEPLOY_RUN_ATTEMPT`：在撰寫 Release Notes 之前失敗，不建立 tag 與 Release，一行 `::error::` 寫出部署的 commit、run 的網址、部署是第幾次執行，要求「Re-run all jobs」，並說明 `main` 已改用新版號時舊版號不會有 tag 是預期的結果。
 - 同一次執行：拒絕步驟輸出一行一般文字；比對步驟不掃描歷史，`main` 版號不同就建立 tag，相同就比對部署內容；可重跑的錯誤要求「Re-run all jobs」。
 - Release Notes 的範圍是 `HEAD` 追溯得到、同前綴、版號最大的 tag（排除這次的 tag）到 `HEAD`。
