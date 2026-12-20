@@ -375,8 +375,8 @@ Resources:
   # 只以 ImageConfig.Command 換成打包服務自己的入口 packager_app.lambda_handler (這個入口不載入瀏覽器相關的程式)。
   # 名稱由 stack 名稱衍生 (兩個環境都一樣，不由參數檔給名稱)，以 ${AWS::StackName}- 開頭，正式執行角色才放行建立。
   # 記憶體與逾時與照片函式相同；/tmp 比照片函式大 (2048 MB，照片函式是 512 MB)，讓打包大型 ZIP 時有足夠的暫存空間。
-  # 這支函式沒有設定 EventInvokeConfig，所以非同步事件沿用 Lambda 的預設：執行失敗或被停掉 (例如撞到 120 秒的執行時限、記憶體用完) 時，再重試 2 次。
-  # 重試不會重做打包：打包 worker 開始時先認領打包文件，重試或重複送達的事件若看到打包已被認領，就直接結束 (日誌紀錄 package_worker_skipped)，不下載、不寫 ZIP。
+  # 這支函式沒有設定 EventInvokeConfig，所以非同步事件沿用 Lambda 的預設：執行失敗或被停掉 (例如撞到 120 秒的執行時限、記憶體用完) 時，最多再重試 2 次 (前一次以錯誤結束才會再試)。
+  # 重試不會重做打包：打包 worker 開始時先認領打包文件，重試或重複送達的事件若看到打包已被認領，就直接結束 (日誌紀錄 package_worker_skipped)，不下載、不寫 ZIP；這次重試正常結束，所以 Lambda 不會再重試第二次。
   # 被停掉的打包，由打包文件的期限 (建立後 180 秒) 在狀態查詢時改記為失敗。
   # 這次不先設定，還有一個原因：兩個 CloudFormation 執行角色都沒有 lambda:PutFunctionEventInvokeConfig 權限，要先改帳戶基礎模板並部署。
   # 之後由 #203 替所有會收到非同步事件的函式統一設定 EventInvokeConfig。
