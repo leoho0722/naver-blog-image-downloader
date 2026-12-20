@@ -6,7 +6,8 @@ Python 的範圍與寫法：
 - 類別的成員（enum 成員、dataclass 欄位、類別屬性）：各自在上方寫 # 註解，不能只列在類別 docstring 的 Attributes: 裡。
 - 一行宣告多個名稱（a, b = ...、a = b = ...）時，一則註解會同時說明它們，所以也算缺漏。
 - 上方連續的 # 註解裡，只有標記（例如 # spectra-scenario:、# noqa、# type: ignore）的不算說明。
-- 函式裡的區域變數與巢狀函式不檢查；__init__ 裡設定的實例屬性在類別 docstring 說明，這裡也不檢查。
+- 函式裡的區域變數與巢狀函式（和 Go 函式內指定給變數的 func 一樣算區域變數）不檢查；
+  __init__ 裡設定的實例屬性在類別 docstring 說明，這裡也不檢查。
 
 一則註解不能同時說明兩個以上的識別字，但「註解文字一次說明兩個名稱」的寫法這裡抓不到，要靠審查。
 
@@ -27,7 +28,7 @@ SCANNED_DIRECTORIES = ("src", "tests")
 # 不算說明的註解開頭：這些是給工具或追蹤用的標記，不是寫給人看的說明
 MARKER_PREFIXES = ("# spectra-scenario:", "# noqa", "# type:", "# pragma:", "# fmt:", "# ruff:")
 
-# 掃描範圍至少要有這麼多個檔案，少於它代表路徑設錯，看守等於沒有做（目前 src 與 tests 合計超過 100 個）
+# 掃描範圍至少要有這麼多個檔案，少於它代表路徑設錯，看守等於沒有做（目前 src 與 tests 合計約 80 個）
 MINIMUM_SCANNED_FILES = 50
 
 
@@ -82,13 +83,16 @@ def find_missing_comments(source: str) -> list[MissingComment]:
     found: list[MissingComment] = []
 
     def first_line(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> int:
+        """定義的第一行：有裝飾器時是第一個裝飾器那一行"""
         return node.decorator_list[0].lineno if node.decorator_list else node.lineno
 
     def check_definition(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, kind: str, name: str) -> None:
+        """函式或類別沒有 docstring、上方也沒有說明時記成缺漏"""
         if not ast.get_docstring(node) and not has_comment_above(lines, first_line(node)):
             found.append(MissingComment(node.lineno, kind, name))
 
     def check_assignment(node: ast.stmt, names: list[str], kind: str, owner: str) -> None:
+        """賦值一次宣告多個名稱，或唯一的名稱上方沒有說明時記成缺漏；owner 是所屬類別，模組層級時是空字串"""
         prefix = f"{owner}." if owner else ""
         if len(names) > 1:
             found.append(
@@ -98,6 +102,7 @@ def find_missing_comments(source: str) -> list[MissingComment]:
             found.append(MissingComment(node.lineno, kind, prefix + names[0]))
 
     def check_class(node: ast.ClassDef, qualified_name: str) -> None:
+        """檢查類別本體的方法、巢狀類別與成員；巢狀類別會再往裡面檢查"""
         for member in node.body:
             if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 check_definition(member, "方法", f"{qualified_name}.{member.name}")

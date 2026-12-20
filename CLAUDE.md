@@ -50,7 +50,7 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 每個宣告的識別字（函式內的區域變數除外）都要有自己的說明，不能用一段話同時說明兩個以上的識別字；群組上方只寫整體用途。所有程式都適用（不分是否匯出），包括測試裡的替身：
 
 - Go：每個常數、變數、函式、型別與方法，以及 struct 的每個欄位、interface 的每個 method，上方各一則註解。
-- Python：每個模組層級的常數、函式、類別，以及類別的每個方法，各自有註解或 docstring；類別的成員（enum 成員、dataclass 欄位、類別屬性）各自在上方寫 `#` 註解，不能只列在類別 docstring 的 `Attributes:` 裡。
+- Python：每個模組層級的常數、函式、類別，以及類別的每個方法，各自有註解或 docstring（函式裡定義的函式和區域變數一樣不必另外說明）；類別的成員（enum 成員、dataclass 欄位、類別屬性）各自在上方寫 `#` 註解，不能只列在類別 docstring 的 `Attributes:` 裡。
 - TypeScript：每個常數、變數、函式（含 React 元件與 hook）、型別、class，以及 class 的每個方法與屬性、enum 的每個成員、interface 與 type 的每個欄位，上方各一則 `/** */` 註解。
 
 只有 `//go:embed`、`# spectra-scenario:` 這類給工具看的標記不算說明。看守測試會列出缺漏：Go 是 `apps/backend-go` 與 `infra/contract` 的 `identifier_comments_test.go`，Python 是 `apps/backend/tests/test_identifier_comments.py`。一則註解同時說明兩個名稱的寫法測試抓不到，要靠審查。

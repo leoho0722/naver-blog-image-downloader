@@ -22,8 +22,8 @@ import httpx
 from boto3.exceptions import S3UploadFailedError
 from botocore.exceptions import ClientError, ReadTimeoutError
 
-# Lambda context 替身預設的函式 ARN（帶 alias 的照片函式）；打包服務的 context 改用 flow_wiring 的 PACKAGER_FUNCTION_ARN，
-# 因為後端以 context.invoked_function_arn 非同步呼叫自己，測試靠 ARN 分辨事件送到了哪一支函式
+# Lambda context 替身預設的函式 ARN（帶 alias 的照片函式）；任務服務與打包服務的 context 各自改用 flow_wiring 的
+# JOB_SERVICE_FUNCTION_ARN、PACKAGER_FUNCTION_ARN。後端以 context.invoked_function_arn 非同步呼叫自己，測試靠 ARN 分辨事件送到了哪一支函式
 INVOKED_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:photos:test"
 # Lambda context 替身預設的 request id（context.aws_request_id）：擷取 worker 認領任務時把它記成 request_id
 LAMBDA_REQUEST_ID = "test-request-id"
