@@ -21,7 +21,7 @@ src/
 ├── components/
 │   ├── layout/             — PublicLayout（承載 landing/privacy/404）、AppLayout（承載 Web SPA）
 │   ├── intro/              — 公開頁面共用元件（IntroNav、IntroFooter、FeatureCard）
-│   ├── blog-input、gallery、download、settings、onboarding、privacy
+│   ├── blog-input、gallery、download、onboarding、privacy
 ├── lib/
 │   ├── api/                — API client + 型別定義
 │   ├── stores/             — Zustand stores
