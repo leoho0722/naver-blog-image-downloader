@@ -84,12 +84,12 @@ backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `m
 
 ### 鐵的紀律：Spectra SDD 工作流
 
-會改變行為的改動（新功能、行為調整、bug 修正，以及 API、CloudFormation 模板與參數檔或 CI 行為的變更）都要走 `propose → apply ⇄ ingest → archive` 流程。使用者要求這類改動時，即使沒提到 Spectra，也直接以 `/spectra-propose` 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。
+會改變行為的改動都要走 `propose → apply ⇄ ingest → archive` 流程：新功能、行為調整、bug 修正，API、CloudFormation 模板與參數檔、CI 行為的變更，以及正式環境執行時用到的依賴（例如 Playwright、boto3、React）與 Dockerfile 基底映像的升級。使用者要求這類改動時，即使沒提到 Spectra，也直接以 `/spectra-propose` 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。
 
-以下改動可以不走 Spectra 直接改（建置設定或依賴版本屬於部署內容時，仍要照上面的規則 bump）：
+以下改動可以不走 Spectra 直接改（改到部署內容時，仍要照上面的規則 bump）：
 
 - 只改文件與註解（README、CLAUDE.md、程式註解）
 - 只新增或修改測試
-- 開發工具與建置設定（Dev Container、lint 規則、工具或依賴的版本）
+- 開發工具與建置工具（Dev Container、lint/format 規則、只在開發時用的依賴、uv 這類建置工具的版本）
 
 建立 change 時，若 `openspec/specs/` 已有相關 spec，須在 proposal 的 Modified Capabilities 中自動關聯，確保 archive 時 delta spec 能同步回主 spec。詳細工具用法請參考頂部 Spectra 區塊。
