@@ -7,6 +7,7 @@
 import asyncio
 import os
 import tempfile
+import uuid
 
 import helper
 from data_models import PackageStatus
@@ -26,6 +27,9 @@ _JOB_UNAVAILABLE_MESSAGE = "暫時無法讀取任務資料，請稍後再試。"
 # 打包因非預期的失敗而結束時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
 _PACKAGE_FAILED_EVENT = "package_failed"
 
+# 這次執行沒有認領到打包而直接結束時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
+_WORKER_SKIPPED_EVENT = "package_worker_skipped"
+
 
 @worker("package")
 def handle_package_worker(event, context):
@@ -42,15 +46,40 @@ def handle_package_worker(event, context):
     打包文件只放固定訊息加上錯誤代碼，標準輸出印一行 package_failed（不帶例外原文），例外的說明只寫進打包 log。
     不論結果如何，結束時都保存打包 log。
 
+    開始向任務服務取任務之前，先以這次執行新產生的認領代號認領打包（packager.service.claim_package），
+    認領在最外層的錯誤處理之外：沒有認領到（打包不存在、已經結束、已過期限、已被別次執行認領、寫入認領一直被搶先）時，
+    只印一行 package_worker_skipped 就結束，不取任務、不下載圖片、不寫 ZIP，也不保存打包 log
+    （保存的話，會把前一次執行留下的 log 換成只有「略過」一行）。認領時讀寫打包文件遇到條件衝突以外的錯誤
+    （例如 S3 的 SlowDown），例外直接往外拋，不印 package_failed、不保存打包 log，讓 Lambda 重試這個事件。
+
     Args:
         event (dict): 包含 package_id、job_id、indices 的 worker 事件
-        context: Lambda context，由 workers.dispatch 傳入；打包 worker 用不到，只是收下
+        context: Lambda context，由 workers.dispatch 傳入；打包 worker 用它的 aws_request_id 記錄這次呼叫的 request id，
+            沒有這個屬性時記成 None
     """
     package_id = event["package_id"]
     job_id = event["job_id"]
     indices = event.get("indices")
     helper.clear_logs()
     helper.debug_print(f"打包 Worker 開始: {package_id}，job: {job_id}，indices: {indices}")
+
+    # 認領代號：每次執行新產生的小寫 UUID 第 4 版，用來分辨這次執行和其他次執行，整個函式裡都用這一個變數；
+    # Lambda 重送同一個事件時 request id 可能相同，所以另外記錄 request id，不拿它當認領代號
+    claim_token = str(uuid.uuid4())
+    request_id = getattr(context, "aws_request_id", None)
+    # 認領放在最外層的 try 之外：認領時的 S3 錯誤要讓這次呼叫以錯誤結束（交給 Lambda 重試），
+    # 沒有認領到的執行也不能走到下面的 finally 去保存打包 log
+    claim_outcome = service.claim_package(package_id, claim_token=claim_token, request_id=request_id)
+    if claim_outcome != service.PackageClaimOutcome.CLAIMED:
+        helper.log_event(
+            {
+                "event": _WORKER_SKIPPED_EVENT,
+                "package_id": package_id,
+                "job_id": job_id,
+                "reason": claim_outcome.value,
+            }
+        )
+        return
 
     try:
         try:

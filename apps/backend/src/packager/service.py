@@ -1,4 +1,5 @@
-"""打包規則：快取能不能重用、建立並派送打包、查詢打包狀態（含把過了期限的打包收斂成失敗）、不能打包時的拒絕訊息
+"""打包規則：快取能不能重用、建立並派送打包、查詢打包狀態（含把過了期限的打包收斂成失敗）、
+打包 worker 開始時認領打包、不能打包時的拒絕訊息
 
 這個模組只管「打包該怎麼處理」，不決定 HTTP 狀態碼；規則的結果以回傳值或具名例外回報，
 由入口（routes）對應成 HTTP 回應。打包文件、快取索引與 ZIP 怎麼存、存在哪裡，都交給 packager.repository。
@@ -7,6 +8,7 @@
 
 import time
 from dataclasses import dataclass
+from enum import StrEnum
 
 import helper
 from data_models import JobStatus, PackageStatus
@@ -88,6 +90,23 @@ class PackageRequestResult:
     cached: bool
     # 這次請求對應的打包任務樣貌
     package: PackageView
+
+
+class PackageClaimOutcome(StrEnum):
+    """打包 worker 開始時認領打包的結果：只有 CLAIMED 代表這次執行可以繼續打包，其他結果都代表要略過、直接結束"""
+
+    # 認領成功，或這次執行先前已經把自己的認領寫進打包文件：worker 可以繼續打包
+    CLAIMED = "claimed"
+    # 找不到這個打包的狀態文件（例如打包已被清掉）
+    PACKAGE_NOT_FOUND = "package_not_found"
+    # 打包已經不是處理中（已完成或已失敗），不需要再打包一次
+    NOT_PROCESSING = "not_processing"
+    # 打包已到期限：認領時已把它收斂成失敗（錯誤代碼 1004）
+    DEADLINE_PASSED = "deadline_passed"
+    # 打包已經被另一次執行認領過（例如被停掉之後 Lambda 重試，或同一個事件重複送達）
+    ALREADY_CLAIMED = "already_claimed"
+    # 寫入認領連續被別人搶先，次數用完仍沒有寫入成功
+    CLAIM_CONFLICT = "claim_conflict"
 
 
 def rejection_message(status: str | None, *, is_ai: bool) -> str:
@@ -383,3 +402,109 @@ def get_status(package_id: str) -> PackageView:
 
     # 每一次寫入都被搶先：不拋錯，回答最後一次讀到的打包，下一次輪詢會再試
     return _answer_with_package(package_id, last_read)
+
+
+def _require_non_empty_text(name: str, value: object) -> None:
+    """確認參數是非空字串；不是就明確失敗，不讓錯誤的值默默寫進打包文件
+
+    Args:
+        name (str): 參數名稱，只用在錯誤訊息
+        value (object): 要檢查的值
+
+    Raises:
+        TypeError: value 不是字串時
+        ValueError: value 是空字串時
+    """
+    if not isinstance(value, str):
+        raise TypeError(f"{name} 必須是字串，不能是 {type(value).__name__}")
+    if not value:
+        raise ValueError(f"{name} 不能是空字串")
+
+
+def _claimed_package(package: dict, now: int, claim_token: str, request_id: str | None) -> dict:
+    """依處理中、還沒有人認領的打包文件，產生「已認領」的打包文件（不修改原本的文件）
+
+    Args:
+        package (dict): 處理中、worker_claimed_at 是 None（或沒有這個欄位）的打包文件
+        now (int): 現在時間（UTC 整數秒），同時寫進 worker_claimed_at 與 updated_at
+        claim_token (str): 這次認領的代號，worker 每次執行產生一個
+        request_id (str | None): 這次 Lambda 呼叫的 request id，另外記錄，不當成認領代號；沒有時是 None
+
+    Returns:
+        dict: 帶著四個認領欄位的新打包文件，其他欄位原樣保留
+    """
+    claimed = dict(package)
+    claimed["worker_claimed_at"] = now
+    claimed["updated_at"] = now
+    claimed["worker_claim_token"] = claim_token
+    claimed["worker_request_id"] = request_id
+    return claimed
+
+
+def claim_package(package_id: str, *, claim_token: str, request_id: str | None) -> PackageClaimOutcome:
+    """打包 worker 開始時認領打包：每個打包最多只有一次執行拿到認領，沒拿到的執行不打包
+
+    依讀到的打包文件，照下面的順序判斷（順序固定）：
+    1. 打包文件不存在：回 PACKAGE_NOT_FOUND（不會憑空建立打包文件）
+    2. 狀態不是處理中：回 NOT_PROCESSING
+    3. expires_at 是整數而且已到期限：和狀態查詢收斂逾期打包是同一段（失敗、錯誤代碼 1004、印一行 package_failed），
+       收斂成功回 DEADLINE_PASSED
+    4. worker_claimed_at 已經有值：worker_claim_token 就是這次的代號，代表這次執行先前已經把認領寫進去
+       （例如寫入其實成功了、回應卻遺失，S3 SDK 重送時被判成條件衝突），回 CLAIMED、不再寫入；不是這次的代號回 ALREADY_CLAIMED
+    5. 其餘以讀取時的 ETag 條件寫入 worker_claimed_at、updated_at（同一個現在時間）、worker_claim_token 與 worker_request_id，
+       其他欄位原樣保留，成功回 CLAIMED
+
+    條件寫入被搶先（打包在讀取之後被更新）就重讀重判，最多 _WRITE_ATTEMPTS 次，次數用完回 CLAIM_CONFLICT。
+    讀取或寫入遇到條件衝突以外的 S3 錯誤（例如 SlowDown）不攔截，原樣往外拋，讓呼叫端交給 Lambda 重試。
+
+    Args:
+        package_id (str): 打包任務 ID
+        claim_token (str): 這次執行的認領代號（新產生的小寫 UUID 第 4 版）；
+            只能用關鍵字傳入，避免和同為字串的 package_id 放反
+        request_id (str | None): 這次 Lambda 呼叫的 request id，沒有時傳 None；
+            只能用關鍵字傳入，而且沒有預設值，呼叫端不會漏傳而默默記成空值
+
+    Returns:
+        PackageClaimOutcome: 認領的結果，只有 CLAIMED 代表這次執行可以繼續打包
+
+    Raises:
+        TypeError: package_id、claim_token 不是字串，或 request_id 不是字串也不是 None 時，什麼都沒有讀寫
+        ValueError: package_id 或 claim_token 是空字串時，什麼都沒有讀寫
+    """
+    _require_non_empty_text("package_id", package_id)
+    _require_non_empty_text("claim_token", claim_token)
+    if request_id is not None and not isinstance(request_id, str):
+        raise TypeError(f"request_id 必須是字串或 None，不能是 {type(request_id).__name__}")
+
+    for _ in range(_WRITE_ATTEMPTS):
+        package, etag = repository.read_package_with_etag(package_id)
+        if package is None:
+            return PackageClaimOutcome.PACKAGE_NOT_FOUND
+
+        if package.get("status") != PackageStatus.PROCESSING:
+            return PackageClaimOutcome.NOT_PROCESSING
+
+        now = int(time.time())
+        if _deadline_reached(package, now):
+            try:
+                _settle_expired_package(package_id, package, etag=etag, now=now)
+            except repository.ConditionalWriteConflict:
+                # 被別人搶先：這次的判斷已經過時，進下一次重讀重判
+                continue
+            return PackageClaimOutcome.DEADLINE_PASSED
+
+        if package.get("worker_claimed_at") is not None:
+            if package.get("worker_claim_token") == claim_token:
+                return PackageClaimOutcome.CLAIMED
+            return PackageClaimOutcome.ALREADY_CLAIMED
+
+        claimed = _claimed_package(package, now, claim_token, request_id)
+        try:
+            repository.write_package_if_match(package_id, claimed, etag)
+        except repository.ConditionalWriteConflict:
+            # 被別人搶先：重讀重判，也許別人已經認領、或打包已被收斂
+            continue
+        return PackageClaimOutcome.CLAIMED
+
+    # 每一次寫入都被搶先：沒有認領到，worker 略過這次執行
+    return PackageClaimOutcome.CLAIM_CONFLICT

@@ -34,6 +34,7 @@ from urllib.parse import urlsplit
 
 from botocore.exceptions import ClientError, EndpointConnectionError
 from flow_fakes import (
+    LAMBDA_REQUEST_ID,
     S3Call,
     api_request,
     event_json_lines,
@@ -142,6 +143,8 @@ REGULAR_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重新提交
 BLOCKED_EVENT = "image_host_blocked"
 # 入口忽略 worker 事件時，寫進標準輸出的那一行紀錄的事件名稱
 IGNORED_EVENT = "worker_event_ignored"
+# 打包 worker 沒有認領到打包而略過這次執行時，寫進標準輸出的那一行紀錄的事件名稱
+SKIPPED_EVENT = "package_worker_skipped"
 # 打包 log 存不進 S3 時，worker 印到標準輸出的事件名稱
 LOG_NOT_SAVED_EVENT = "package_log_not_saved"
 # 打包因非預期的失敗而結束時，worker 印到標準輸出的那一行紀錄的事件名稱
@@ -345,10 +348,24 @@ def build_finished_package_document(
     cache_key: str,
     status: str,
     result: dict,
+    claim_token: str,
 ) -> dict:
-    """組出 worker 處理完之後的打包文件：和剛建立時相比，多了 worker 執行時的 updated_at"""
+    """組出 worker 處理完之後的打包文件：和剛建立時相比，多了 worker 執行時的 updated_at 與三個認領欄位
+
+    Args:
+        package_id: 打包 ID
+        job_id: 打包所屬的任務 ID
+        indices: 要打包的照片位置，None 代表全部
+        cache_key: 打包文件記的快取鍵
+        status: worker 結束時打包文件的狀態
+        result: worker 結束時打包文件的結果
+        claim_token: 這次執行的認領代號；每次執行都是新產生的 UUID，所以由呼叫端從保存的打包文件取出（見 claim_token_of）
+    """
     document = build_package_document(package_id, job_id, indices, cache_key, status, result)
     document["updated_at"] = WORKER_TIME
+    document["worker_claimed_at"] = WORKER_TIME
+    document["worker_claim_token"] = claim_token
+    document["worker_request_id"] = LAMBDA_REQUEST_ID
     return document
 
 
@@ -918,6 +935,25 @@ class PackagingFlowTestCase(unittest.TestCase):
     def assert_single_bucket(self, backend: Backend):
         """檢查所有 S3 呼叫用的都是同一個 bucket，而且符合 S3_BUCKET_NAME 的預設規則"""
         self.assertEqual(backend.s3.buckets_used(), {expected_bucket_name()})
+
+    def claim_token_of(self, backend: Backend, package_id: str) -> str:
+        """取出保存的打包文件裡 worker 的認領代號，並確認它是小寫的 UUID 第 4 版
+
+        認領代號是每次執行新產生的，測試事先不知道它的值，所以從保存的打包文件取出，再用來組出預期的打包文件。
+
+        Args:
+            backend: 接上替身的後端
+            package_id: 打包 ID
+
+        Returns:
+            保存的 worker_claim_token
+        """
+        claim_token = backend.s3.read_json(package_state_key(package_id))["worker_claim_token"]
+        self.assertIsInstance(claim_token, str)
+        # str(uuid.UUID(...)) 是小寫、帶連字號的標準寫法，等於原值就代表原值是小寫的標準 UUID
+        self.assertEqual(str(uuid.UUID(claim_token)), claim_token)
+        self.assertEqual(uuid.UUID(claim_token).version, 4)
+        return claim_token
 
     def submit_package(self, backend: Backend, indices: list[int] | None = None) -> tuple[str, str]:
         """送出打包請求並確認回 HTTP 202，回傳新打包的 package_id 與 cache key
@@ -1615,6 +1651,7 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
             cache_key,
             "completed",
             expected_result,
+            self.claim_token_of(backend, package_id),
         )
         self.assertEqual(backend.s3.read_json(state_key), expected_document)
 
@@ -1649,6 +1686,7 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
             cache_key,
             "failed",
             {"error": error},
+            self.claim_token_of(backend, package_id),
         )
         self.assertEqual(backend.s3.read_json(package_state_key(package_id)), expected_document)
         self.assertNotIn(package_zip_key(package_id), backend.s3.keys())
@@ -2049,34 +2087,36 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
 
     # spectra-scenario: backend-image-packaging / Leave a missing package state uncreated
     def test_leave_missing_package_state_uncreated(self):
-        """打包文件已經不存在時，worker 不會重新建立它，但仍然把自己的執行 log 存在 packages/ 底下"""
-        outcomes = (
-            ("images_downloaded", True),
-            ("all_downloads_failed", False),
+        """打包文件已經不存在時，worker 認領不到（package_not_found）：不建立打包文件、不保存打包 log，也不碰任務
+
+        事先放好已完成的任務與可下載的圖片，沒有任何讀取任務或圖片請求，才代表 worker 在認領之後就結束。
+        標準輸出剛好一行 package_worker_skipped，欄位剛好是 event、package_id、job_id、reason。
+        """
+        backend = install_backend_fakes(self)
+        seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
+        serve_images(backend, PACKAGE_IMAGE_URLS, PACKAGE_IMAGE_CONTENTS)
+        self.clock.set(WORKER_TIME)
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = backend.handle_event(worker_payload(GONE_PACKAGE_ID, None))
+
+        self.assertIsNone(result)
+        # 打包文件與打包 log 都沒有被建立，任務的 jobs/ 資料夾底下也沒有這個打包 ID 的任何物件，整個過程沒有任何 S3 寫入
+        self.assertNotIn(package_state_key(GONE_PACKAGE_ID), backend.s3.keys())
+        self.assertNotIn(package_log_key(GONE_PACKAGE_ID), backend.s3.keys())
+        self.assertEqual(backend.s3.keys(f"jobs/{GONE_PACKAGE_ID}/"), [])
+        self.assertEqual(backend.s3.written_keys(), [])
+        # S3 只讀過這個打包的打包文件，沒有讀任務；任務服務沒有被呼叫，也沒有請求任何圖片
+        self.assertEqual([call.key for call in backend.s3.calls_to("get_object")], [package_state_key(GONE_PACKAGE_ID)])
+        self.assertEqual(backend.lambda_client.sync_invocations, [])
+        self.assertEqual(backend.images.requested_urls, [])
+        lines = event_json_lines(output.getvalue(), SKIPPED_EVENT)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(
+            json.loads(lines[0]),
+            {"event": SKIPPED_EVENT, "package_id": GONE_PACKAGE_ID, "job_id": JOB_ID, "reason": "package_not_found"},
         )
-        for case_name, images_available in outcomes:
-            with self.subTest(case_name=case_name):
-                backend = install_backend_fakes(self)
-                seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
-                if images_available:
-                    serve_images(backend, PACKAGE_IMAGE_URLS, PACKAGE_IMAGE_CONTENTS)
-                self.clock.set(WORKER_TIME)
-
-                backend.handle_event(worker_payload(GONE_PACKAGE_ID, None))
-
-                state_key = package_state_key(GONE_PACKAGE_ID)
-                self.assertNotIn(state_key, backend.s3.keys())
-                self.assertNotIn(state_key, backend.s3.written_keys())
-                log_key = package_log_key(GONE_PACKAGE_ID)
-                self.assertIn(log_key, backend.s3.keys())
-                stored_log = backend.s3.read_json(log_key)
-                self.assertEqual(set(stored_log), {"package_id", "logs"})
-                self.assertEqual(stored_log["package_id"], GONE_PACKAGE_ID)
-                self.assertGreaterEqual(len(stored_log["logs"]), 1)
-                # 打包的東西都放在 packages/，任務的 jobs/ 資料夾底下不會出現這個打包 ID 的任何物件
-                self.assertEqual(backend.s3.keys(f"jobs/{GONE_PACKAGE_ID}/"), [])
-                self.assert_json_writes(backend)
-                self.assert_single_bucket(backend)
+        self.assert_single_bucket(backend)
 
     # spectra-scenario: backend-image-packaging / Store the package log under the package prefix
     # spectra-scenario: backend-image-packaging / Store the package log under the package prefix / completed and failed runs
