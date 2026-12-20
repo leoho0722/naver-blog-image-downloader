@@ -17,18 +17,25 @@
 body 一律以「原始字串」放進事件，不經過 api_request 的 json.dumps，這樣才送得出壞掉的 JSON；
 落單的代理字元直接寫成 6 個 ASCII 字元的跳脫文字（一個反斜線、一個 u，再加上四位十六進位數字），
 這和 API Gateway 交給函式的形式相同，測試資料裡不會出現真正的代理字元。
+
+檔案最後的 InspectRequestBodyTests 另外直接呼叫 request_body.inspect_request_body 與 read_request_body（不經過 Lambda 入口），
+驗證 spec 的情境「Report the reason a body cannot be used」：不合格的本文會得到哪一種原因、判斷的先後順序、
+兩個選項（拒絕重複的成員名稱、數字讀成精確的十進位數）各自的效果，以及 read_request_body 的結果和以前相同。
 """
 
 import base64
 import contextlib
+import decimal
 import io
 import json
+import sys
 import unittest
 from typing import NamedTuple
 
 from flow_fakes import api_request, response_body
 from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Entry, install_backend_fakes
 
+from request_body import RequestBodyInspection, RequestBodyProblem, inspect_request_body, read_request_body
 from response_builder import CORS_HEADERS
 
 # 任務服務的提交路徑：POST /api/photos，由任務服務的入口回應
@@ -417,6 +424,484 @@ class MalformedRequestBodyTests(unittest.TestCase):
             response = self._send(Entry.PACKAGER, event)
 
             self._assert_empty_body_is_treated_as_empty_object(response)
+
+
+# 換頁字元 U+000C：不是 JSON 空白，放在本文開頭是「不是合法 JSON」，放在第一個值後面是「多餘的資料」。
+# 下面幾個特殊字元都用 chr 產生，不直接寫進原始碼，編輯時才不會被誤轉成別的字元
+FORM_FEED = chr(0x000C)
+# 垂直 tab U+000B：不是 JSON 空白，Python 的 str.strip 卻會把它當成空白略過
+VERTICAL_TAB = chr(0x000B)
+# 不換行空格 U+00A0：不是 JSON 空白，Python 的 str.strip 卻會把它當成空白略過
+NO_BREAK_SPACE = chr(0x00A0)
+# 全形空格 U+3000：不是 JSON 空白，Python 的 str.strip 卻會把它當成空白略過
+IDEOGRAPHIC_SPACE = chr(0x3000)
+# 落單的高位代理字元 U+D800 本身（不是 6 個字元的跳脫文字）：只用在手動組出的事件，事件的 body 本身就是 dict 的情況
+LONE_SURROGATE_CHARACTER = chr(0xD800)
+# JSON 只認這四個空白：空格、tab、換行、歸位字元
+JSON_WHITESPACE_CHARACTERS = (" ", "\t", "\n", "\r")
+# 不是 JSON 空白的字元：放在本文開頭或結尾都不會被略過
+NOT_JSON_WHITESPACE_CHARACTERS = (VERTICAL_TAB, FORM_FEED, NO_BREAK_SPACE, IDEOGRAPHIC_SPACE)
+# 一個放得下的合法物件文字：測試空白與選項時，用它當成合格的本文
+VALID_OBJECT_BODY_TEXT = '{"a": 1}'
+# 指數大到 decimal.Decimal 也放不下的數字文字：正的與負的各一個
+UNREPRESENTABLE_NUMBER_TEXTS = ("1e9999999999999999999", "-1e-9999999999999999999")
+
+
+class ReasonCase(NamedTuple):
+    """spec 範例表「reasons by body text」的一列：本文文字、兩個選項都開啟時的原因，以及不開選項時 read_request_body 的結果"""
+
+    # 這一列的白話說明：subTest 失敗時用它辨認是哪一列
+    description: str
+    # 原樣放進事件 body 欄位的文字
+    body_text: str
+    # 開啟拒絕重複的成員名稱與數字讀成十進位數時，inspect_request_body 回報的原因；None 代表本文合格，沒有原因
+    expected_problem: RequestBodyProblem | None
+    # read_request_body 的結果：dict 代表本文能用，None 代表不能用（spec 說「nothing」）
+    expected_read_body: dict | None
+
+
+# spec 範例表「reasons by body text」的 14 列，順序與表相同
+REASON_CASES = (
+    # 缺了結尾的殘缺 JSON
+    ReasonCase("第一個值不是合法 JSON", "{", RequestBodyProblem.NOT_JSON, None),
+    # 第一個值是完整的物件，後面接了別的文字
+    ReasonCase("第一個值後面還有多餘的資料", '{"a": 1} x', RequestBodyProblem.TRAILING_DATA, None),
+    # 值是 6 個字元的 ud800 跳脫
+    ReasonCase(
+        "字串含落單代理字元",
+        '{"a": ' + QUOTED_LONE_SURROGATE + "}",
+        RequestBodyProblem.TEXT_NOT_ENCODABLE,
+        None,
+    ),
+    # 合法 JSON，但是陣列
+    ReasonCase("最外層不是物件", "[]", RequestBodyProblem.NOT_OBJECT, None),
+    # 同一個物件名稱重複：不開選項時保留後面的值
+    ReasonCase("成員名稱重複", '{"a": 1, "a": 2}', RequestBodyProblem.MEMBER_NAME_REPEATED, {"a": 2}),
+    # 重複發生在巢狀的物件裡：不開選項時，巢狀物件也保留後面的值
+    ReasonCase(
+        "巢狀物件裡的成員名稱重複",
+        '{"x": {"a": 1, "a": 2}}',
+        RequestBodyProblem.MEMBER_NAME_REPEATED,
+        {"x": {"a": 2}},
+    ),
+    # 被後面蓋掉的值是落單代理字元：編碼的原因排在重複名稱之前，而且被蓋掉的值也要檢查；不開選項時不檢查被蓋掉的值
+    ReasonCase(
+        "被蓋掉的值是落單代理字元",
+        '{"x": ' + QUOTED_LONE_SURROGATE + ', "x": 1}',
+        RequestBodyProblem.TEXT_NOT_ENCODABLE,
+        {"x": 1},
+    ),
+    # 落單代理字元在被蓋掉的陣列裡面
+    ReasonCase(
+        "被蓋掉的陣列裡有落單代理字元",
+        '{"x": [' + QUOTED_LONE_SURROGATE + '], "x": 1}',
+        RequestBodyProblem.TEXT_NOT_ENCODABLE,
+        {"x": 1},
+    ),
+    # 開啟數字讀成十進位數時 1e400 合格；不開時溢位成無限大，read_request_body 回 None
+    ReasonCase("溢位的數字讀成精確的十進位數", '{"a": 1e400}', None, None),
+    # 指數大到 Decimal 也放不下：讀成「無法表示的數字」標記物件，本文仍合格；不開選項時是無限大，read_request_body 回 None
+    ReasonCase("指數太大的數字", '{"a": 1e9999999999999999999}', None, None),
+    # 頂層數字寫到小數點就結束
+    ReasonCase("頂層數字在小數點後面被截斷", "1.", RequestBodyProblem.NOT_JSON, None),
+    # 完整的數字 1.5 後面又接了小數點
+    ReasonCase("完整的頂層數字後面接點", "1.5.", RequestBodyProblem.TRAILING_DATA, None),
+    # 換頁字元不是 JSON 空白，放在開頭不會被略過
+    ReasonCase("開頭是換頁字元", FORM_FEED + VALID_OBJECT_BODY_TEXT, RequestBodyProblem.NOT_JSON, None),
+    # 換頁字元不是 JSON 空白，放在第一個值後面是多餘的資料
+    ReasonCase("結尾是換頁字元", VALID_OBJECT_BODY_TEXT + FORM_FEED, RequestBodyProblem.TRAILING_DATA, None),
+)
+
+
+def inspect_like_job_service(body_text: str) -> RequestBodyInspection:
+    """以任務服務的 POST /api/photos 的方式檢查本文：兩個選項都開啟
+
+    Args:
+        body_text: 原樣放進事件 body 欄位的文字
+
+    Returns:
+        inspect_request_body 的檢查結果
+    """
+    return inspect_request_body({"body": body_text}, reject_duplicate_member_names=True, numbers_as_decimal=True)
+
+
+class InspectRequestBodyTests(unittest.TestCase):
+    """直接呼叫 request_body.inspect_request_body 與 read_request_body：不合格的本文得到哪一種原因、判斷順序與兩個選項的效果
+
+    不經過 Lambda 入口，所以不需要 S3 與 Lambda 的替身。本文裡的落單代理字元一律是 6 個字元的跳脫文字
+    （用檔案前面的 QUOTED_LONE_SURROGATE 組出來），只有手動組出的 dict 本文才放真正的代理字元（用 chr 產生）。
+    """
+
+    # spectra-scenario: backend-api-routes / Report the reason a body cannot be used
+    # spectra-scenario: backend-api-routes / Report the reason a body cannot be used / reasons by body text
+    def test_reason_for_each_listed_body_text(self):
+        """範例表的每一列：兩個選項都開啟時，得到表中的原因與沒有 body，或是沒有原因與解析後的 body"""
+        for case in REASON_CASES:
+            with self.subTest(case.description):
+                inspection = inspect_like_job_service(case.body_text)
+
+                self.assertIs(inspection.problem, case.expected_problem, "原因要等於範例表列出的原因")
+                if case.expected_problem is None:
+                    self.assertIsInstance(inspection.body, dict, "沒有原因時，body 要是解析後的 dict")
+                else:
+                    self.assertIsNone(inspection.body, "有原因時，body 一律是 None")
+
+    # spectra-scenario: backend-api-routes / Report the reason a body cannot be used
+    def test_read_request_body_result_for_each_listed_body_text(self):
+        """同樣的本文文字，read_request_body（不開選項）只有四列有結果，其餘一律回 None
+
+        {"a": 1, "a": 2} 與巢狀的重複名稱保留後面的值；被蓋掉的值裡有落單代理字元時，因為不檢查被蓋掉的值，
+        照樣回後面的值；1e400 與 1e9999999999999999999 溢位成無限大，回 None。
+        """
+        for case in REASON_CASES:
+            with self.subTest(case.description):
+                self.assertEqual(
+                    read_request_body({"body": case.body_text}),
+                    case.expected_read_body,
+                    "read_request_body 的結果要等於 spec 情境列出的結果",
+                )
+
+    def test_numbers_are_read_as_exact_decimals_when_asked(self):
+        """開啟 numbers_as_decimal 時，整數與小數都讀成 decimal.Decimal，1e400 與位數很多的整數都不會讓解析失敗"""
+        # 5000 位數：超過 Python 的 int 轉換上限（預設 4300 位數），Decimal 沒有位數上限
+        long_integer_text = "9" * 5000
+        fixed_members_text = '"integer": 12, "decimal": 1.5, "overflow": 1e400, "negative_zero": -0'
+        body_text = "{" + fixed_members_text + ', "long": ' + long_integer_text + "}"
+
+        inspection = inspect_like_job_service(body_text)
+
+        self.assertIsNone(inspection.problem)
+        body = inspection.body
+        self.assertEqual(body["integer"], decimal.Decimal(12))
+        self.assertIsInstance(body["integer"], decimal.Decimal, "整數也要讀成 Decimal")
+        self.assertEqual(body["decimal"], decimal.Decimal("1.5"))
+        self.assertIsInstance(body["decimal"], decimal.Decimal)
+        self.assertEqual(body["overflow"], decimal.Decimal("1e400"), "1e400 要讀成精確的 Decimal，不是無限大")
+        self.assertIsInstance(body["overflow"], decimal.Decimal)
+        self.assertIsInstance(body["negative_zero"], decimal.Decimal)
+        self.assertEqual(body["long"], decimal.Decimal(long_integer_text), "位數很多的整數也要讀成精確的 Decimal")
+
+    # spectra-scenario: backend-api-routes / Report the reason a body cannot be used
+    def test_number_with_an_exponent_too_large_for_decimal_does_not_raise_and_is_not_str_dict_or_none(self):
+        """指數大到 Decimal 放不下的數字（decimal.InvalidOperation 不是 ValueError）不會讓解析拋出例外，
+
+        而且讀成的值不是字串、不是 dict、也不是 None：路由用 isinstance(value, str) 判斷 blog_url，
+        標記物件若是字串，就會被當成網址。這個測試也守住讀數字的函式要接住 DecimalException：
+        若改成直接呼叫 decimal.Decimal，這裡會因為例外而失敗。
+        """
+        for number_text in UNREPRESENTABLE_NUMBER_TEXTS:
+            with self.subTest(number_text=number_text):
+                try:
+                    inspection = inspect_like_job_service('{"blog_url": ' + number_text + "}")
+                except ArithmeticError as error:
+                    self.fail(f"解析不應該拋出例外（decimal.DecimalException 是 ArithmeticError 的子類別）：{error!r}")
+
+                self.assertIsNone(inspection.problem, "本文仍然合格，數字由路由判成型別不對")
+                value = inspection.body["blog_url"]
+                self.assertNotIsInstance(value, str, "標記物件不能是字串，否則會被當成網址")
+                self.assertNotIsInstance(value, dict, "標記物件不能是 dict")
+                self.assertIsNotNone(value, "標記物件不能是 None，None 代表沒有帶網址")
+
+    def test_number_that_decimal_cannot_hold_is_not_an_object_at_the_top_level(self):
+        """最外層就是放不下的數字時，不拋出例外，原因是「不是物件」；最外層是 1e400 也一樣（讀成 Decimal）"""
+        for body_text in (*UNREPRESENTABLE_NUMBER_TEXTS, "1e400"):
+            with self.subTest(body_text=body_text):
+                inspection = inspect_like_job_service(body_text)
+
+                self.assertIs(inspection.problem, RequestBodyProblem.NOT_OBJECT)
+                self.assertIsNone(inspection.body)
+
+    def test_overflowing_numbers_are_rejected_without_numbers_as_decimal(self):
+        """沒有開啟 numbers_as_decimal 時：溢位成無限大的數字與超過 4300 位數的整數都是「不是合法 JSON」"""
+        digit_limit = sys.get_int_max_str_digits()
+        if digit_limit == 0 or digit_limit >= 5000:
+            self.skipTest("這個環境的整數位數上限不是 4300 位數左右，超過 4300 位數的整數不會被拒絕")
+        for description, body_text in (
+            ("溢位成無限大的小數", '{"a": 1e400}'),
+            ("超過 4300 位數的整數", '{"a": ' + "9" * 5000 + "}"),
+        ):
+            with self.subTest(description):
+                inspection = inspect_request_body({"body": body_text})
+
+                self.assertIs(inspection.problem, RequestBodyProblem.NOT_JSON)
+                self.assertIsNone(inspection.body)
+
+    def test_numbers_stay_int_and_float_without_numbers_as_decimal(self):
+        """沒有開啟 numbers_as_decimal 時，數字照舊讀成 int 與 float"""
+        inspection = inspect_request_body({"body": '{"integer": 12, "decimal": 1.5}'})
+
+        self.assertIsNone(inspection.problem)
+        self.assertEqual(inspection.body, {"integer": 12, "decimal": 1.5})
+        self.assertIsInstance(inspection.body["integer"], int)
+        self.assertIsInstance(inspection.body["decimal"], float)
+
+    def test_top_level_number_cut_off_before_its_digits_is_not_json(self):
+        """頂層數字寫到小數點、e、E 或指數的正負號就結束，是「不是合法 JSON」，排在多餘資料之前（和 Go 相同）
+
+        不論兩個選項怎麼開都一樣，read_request_body 也回 None。
+        """
+        for body_text in ("1.", "1e", "1E", "1.e5", "1e+", "1e-", "1.5e", "1.5e+", "-1.", "0.", "0e"):
+            for reject_duplicate_member_names in (False, True):
+                for numbers_as_decimal in (False, True):
+                    with self.subTest(
+                        body_text=body_text,
+                        reject_duplicate_member_names=reject_duplicate_member_names,
+                        numbers_as_decimal=numbers_as_decimal,
+                    ):
+                        inspection = inspect_request_body(
+                            {"body": body_text},
+                            reject_duplicate_member_names=reject_duplicate_member_names,
+                            numbers_as_decimal=numbers_as_decimal,
+                        )
+
+                        self.assertIs(inspection.problem, RequestBodyProblem.NOT_JSON)
+                        self.assertIsNone(inspection.body)
+            with self.subTest(body_text=body_text, function="read_request_body"):
+                self.assertIsNone(read_request_body({"body": body_text}))
+
+    def test_complete_top_level_number_followed_by_more_text_is_trailing_data(self):
+        """寫完整的頂層數字後面還有資料，是「多餘的資料」：量到的長度和讀到的相同，不會被誤判成寫到一半"""
+        for body_text in ("1.5.", "1e5.", "1e5e", "1.5e5.", "1.5e5x", "01", "1x", "1 ."):
+            with self.subTest(body_text=body_text):
+                inspection = inspect_like_job_service(body_text)
+
+                self.assertIs(inspection.problem, RequestBodyProblem.TRAILING_DATA)
+                self.assertIsNone(inspection.body)
+                self.assertIsNone(read_request_body({"body": body_text}))
+
+    def test_top_level_values_that_are_not_objects(self):
+        """合法 JSON 但最外層不是物件：null、字串、數字（包括 -0 與 1.0）、布林值與陣列都是「不是物件」"""
+        for body_text in ("null", '"text"', "123", "-0", "1.0", "true", "[]", '[{"a": 1}]'):
+            with self.subTest(body_text=body_text):
+                inspection = inspect_like_job_service(body_text)
+
+                self.assertIs(inspection.problem, RequestBodyProblem.NOT_OBJECT)
+                self.assertIsNone(inspection.body)
+                self.assertIsNone(read_request_body({"body": body_text}))
+
+    def test_only_json_whitespace_is_skipped(self):
+        """只略過 JSON 空白（空格、tab、換行、歸位字元）；垂直 tab、換頁、不換行空格與全形空格都不是空白
+
+        這些字元放在開頭是「不是合法 JSON」，放在第一個值後面是「多餘的資料」；Python 的 str.strip 會略過它們，
+        所以不能用 strip 判斷。本文只有空白時沒有第一個值，是「不是合法 JSON」（和空字串的 body 不同）。
+        """
+        for character in JSON_WHITESPACE_CHARACTERS:
+            with self.subTest(whitespace=repr(character)):
+                inspection = inspect_like_job_service(character + VALID_OBJECT_BODY_TEXT + character)
+
+                self.assertIsNone(inspection.problem)
+                self.assertEqual(inspection.body, {"a": 1})
+        for character in NOT_JSON_WHITESPACE_CHARACTERS:
+            with self.subTest(not_whitespace=repr(character), position="開頭"):
+                inspection = inspect_like_job_service(character + VALID_OBJECT_BODY_TEXT)
+
+                self.assertIs(inspection.problem, RequestBodyProblem.NOT_JSON)
+                self.assertIsNone(inspection.body)
+                self.assertIsNone(read_request_body({"body": character + VALID_OBJECT_BODY_TEXT}))
+            with self.subTest(not_whitespace=repr(character), position="結尾"):
+                inspection = inspect_like_job_service(VALID_OBJECT_BODY_TEXT + character)
+
+                self.assertIs(inspection.problem, RequestBodyProblem.TRAILING_DATA)
+                self.assertIsNone(inspection.body)
+                self.assertIsNone(read_request_body({"body": VALID_OBJECT_BODY_TEXT + character}))
+        with self.subTest("本文只有 JSON 空白"):
+            inspection = inspect_like_job_service("".join(JSON_WHITESPACE_CHARACTERS))
+
+            self.assertIs(inspection.problem, RequestBodyProblem.NOT_JSON)
+            self.assertIsNone(inspection.body)
+
+    def test_reasons_are_reported_in_the_documented_order(self):
+        """同時有兩種以上的問題時，回報順序是：不是合法 JSON、多餘的資料、落單代理字元、不是物件、重複的成員名稱"""
+        ordered_cases = (
+            ("不合法的 JSON 排在重複名稱之前", '{"a": 1, "a": 2', RequestBodyProblem.NOT_JSON),
+            (
+                "多餘的資料排在落單代理字元之前",
+                '{"a": ' + QUOTED_LONE_SURROGATE + "} x",
+                RequestBodyProblem.TRAILING_DATA,
+            ),
+            ("多餘的資料排在重複名稱之前", '{"a": 1, "a": 2} x', RequestBodyProblem.TRAILING_DATA),
+            ("落單代理字元排在不是物件之前", "[" + QUOTED_LONE_SURROGATE + "]", RequestBodyProblem.TEXT_NOT_ENCODABLE),
+            (
+                "落單代理字元排在重複名稱之前",
+                '{"a": 1, "a": 2, "b": ' + QUOTED_LONE_SURROGATE + "}",
+                RequestBodyProblem.TEXT_NOT_ENCODABLE,
+            ),
+            ("不是物件排在重複名稱之前", '[{"a": 1, "a": 2}]', RequestBodyProblem.NOT_OBJECT),
+        )
+        for description, body_text, expected_problem in ordered_cases:
+            with self.subTest(description):
+                inspection = inspect_like_job_service(body_text)
+
+                self.assertIs(inspection.problem, expected_problem)
+                self.assertIsNone(inspection.body)
+
+    def test_replaced_values_are_checked_only_when_repeated_member_names_are_rejected(self):
+        """被後面同名成員蓋掉的值：開啟 reject_duplicate_member_names 才檢查它裡面有沒有落單代理字元
+
+        開啟時，不論蓋掉的值是字串、陣列或巢狀物件、不論重複發生在哪一層，都是「落單代理字元」，不是「重複的名稱」；
+        沒開啟時不檢查被蓋掉的值，保留後面的值。重複的名稱本身若是落單代理字元，名稱留在 dict 裡，兩種情況都會被擋下。
+        """
+        replaced_cases = (
+            ("被蓋掉的字串", '{"x": ' + QUOTED_LONE_SURROGATE + ', "x": 1}', {"x": 1}),
+            ("被蓋掉的陣列", '{"x": [' + QUOTED_LONE_SURROGATE + '], "x": 1}', {"x": 1}),
+            ("被蓋掉的物件", '{"x": {"y": ' + QUOTED_LONE_SURROGATE + '}, "x": 1}', {"x": 1}),
+            (
+                "巢狀物件裡被蓋掉的字串",
+                '{"x": {"a": ' + QUOTED_LONE_SURROGATE + ', "a": 1}}',
+                {"x": {"a": 1}},
+            ),
+        )
+        for description, body_text, expected_body_without_check in replaced_cases:
+            with self.subTest(description, rejecting_repeated_names=True):
+                inspection = inspect_request_body({"body": body_text}, reject_duplicate_member_names=True)
+
+                self.assertIs(inspection.problem, RequestBodyProblem.TEXT_NOT_ENCODABLE)
+                self.assertIsNone(inspection.body)
+            with self.subTest(description, rejecting_repeated_names=False):
+                inspection = inspect_request_body({"body": body_text}, numbers_as_decimal=True)
+
+                self.assertIsNone(inspection.problem, "沒有要求拒絕重複名稱時，不檢查被蓋掉的值")
+                self.assertEqual(inspection.body, expected_body_without_check)
+        repeated_surrogate_name_text = "{" + QUOTED_LONE_SURROGATE + ": 1, " + QUOTED_LONE_SURROGATE + ": 2}"
+        for rejecting_repeated_names in (False, True):
+            with self.subTest("重複的名稱本身是落單代理字元", rejecting_repeated_names=rejecting_repeated_names):
+                inspection = inspect_request_body(
+                    {"body": repeated_surrogate_name_text},
+                    reject_duplicate_member_names=rejecting_repeated_names,
+                )
+
+                self.assertIs(inspection.problem, RequestBodyProblem.TEXT_NOT_ENCODABLE)
+                self.assertIsNone(inspection.body)
+
+    def test_member_name_checks_do_not_carry_over_between_calls(self):
+        """掛勾記下的狀態每次呼叫各自獨立：前一次看過重複的名稱或落單代理字元，不會影響下一次呼叫"""
+        calls = (
+            ('{"a": 1, "a": 2}', RequestBodyProblem.MEMBER_NAME_REPEATED),
+            (VALID_OBJECT_BODY_TEXT, None),
+            ('{"x": ' + QUOTED_LONE_SURROGATE + ', "x": 1}', RequestBodyProblem.TEXT_NOT_ENCODABLE),
+            ('{"x": 1}', None),
+            ('{"a": {"b": 1, "b": 2}}', RequestBodyProblem.MEMBER_NAME_REPEATED),
+            ('{"a": {"b": 1}}', None),
+        )
+        for body_text, expected_problem in calls:
+            with self.subTest(body_text=body_text):
+                inspection = inspect_like_job_service(body_text)
+
+                self.assertIs(inspection.problem, expected_problem)
+
+    def test_events_without_usable_body_text_are_an_empty_object(self):
+        """沒有 body、body 是 None、空字串或其他型別的事件，都視為空物件；標成 base64 的空本文也一樣
+
+        inspect_request_body 與 read_request_body 都不看 isBase64Encoded，所以標成 base64 的空本文仍是空物件，
+        不會變成不合格（任務服務的路由在呼叫之前，就會先拒絕所有標成 base64 的本文）。
+        """
+        events = (
+            ("沒有 body 欄位", {}),
+            ("body 是 None", {"body": None}),
+            ("body 是空字串", {"body": ""}),
+            ("body 是整數", {"body": 123}),
+            ("body 是清單", {"body": ["a"]}),
+            ("body 是小數", {"body": 1.5}),
+            ("標成 base64 的空字串", {"body": "", "isBase64Encoded": True}),
+            ("標成 base64 而且沒有 body 欄位", {"isBase64Encoded": True}),
+            ("標成 base64 而且 body 是 None", {"body": None, "isBase64Encoded": True}),
+        )
+        for description, event in events:
+            with self.subTest(description):
+                self.assertEqual(read_request_body(event), {}, "read_request_body 要回空物件")
+                for reject_duplicate_member_names in (False, True):
+                    inspection = inspect_request_body(
+                        event,
+                        reject_duplicate_member_names=reject_duplicate_member_names,
+                        numbers_as_decimal=reject_duplicate_member_names,
+                    )
+
+                    self.assertIsNone(inspection.problem)
+                    self.assertEqual(inspection.body, {})
+
+    def test_non_empty_text_marked_as_base64_is_still_read_as_plain_text(self):
+        """標成 base64 的非空本文不解碼，當成一般文字解析：base64 文字不是 JSON 物件，所以被拒絕
+
+        這個文字是 base64 文字（以英文字母開頭），讀不出第一個 JSON 值；若剛好是合法的 JSON 數字，則是「不是物件」。
+        """
+        event = {"body": BASE64_BODY_TEXT, "isBase64Encoded": True}
+
+        inspection = inspect_like_job_service(BASE64_BODY_TEXT)
+        self.assertIn(inspection.problem, (RequestBodyProblem.NOT_JSON, RequestBodyProblem.NOT_OBJECT))
+        self.assertIsNone(inspection.body)
+        self.assertIsNone(read_request_body(event))
+        # 不看 isBase64Encoded：標成 base64、但文字本身是合法 JSON 物件時，照樣解析
+        self.assertEqual(read_request_body({"body": VALID_OBJECT_BODY_TEXT, "isBase64Encoded": True}), {"a": 1})
+
+    def test_body_that_is_already_a_dict_is_used_as_is(self):
+        """事件的 body 本身就是 dict（只有手動組出的事件）時原樣使用，但仍檢查落單代理字元（值、鍵、陣列元素）"""
+        usable_body = {"a": [1, "text"], "b": {"c": None}}
+        usable_event = {"body": usable_body}
+        for reject_duplicate_member_names in (False, True):
+            with self.subTest("可以使用的 dict", reject_duplicate_member_names=reject_duplicate_member_names):
+                inspection = inspect_request_body(
+                    usable_event,
+                    reject_duplicate_member_names=reject_duplicate_member_names,
+                )
+
+                self.assertIsNone(inspection.problem)
+                self.assertIs(inspection.body, usable_body, "要原樣回傳同一個 dict")
+        self.assertIs(read_request_body(usable_event), usable_body, "read_request_body 也原樣回傳同一個 dict")
+
+        unusable_bodies = (
+            ("值是落單代理字元", {"a": LONE_SURROGATE_CHARACTER}),
+            ("鍵是落單代理字元", {LONE_SURROGATE_CHARACTER: 1}),
+            ("陣列元素是落單代理字元", {"a": [0, LONE_SURROGATE_CHARACTER]}),
+        )
+        for description, unusable_body in unusable_bodies:
+            with self.subTest(description):
+                inspection = inspect_request_body(
+                    {"body": unusable_body},
+                    reject_duplicate_member_names=True,
+                    numbers_as_decimal=True,
+                )
+
+                self.assertIs(inspection.problem, RequestBodyProblem.TEXT_NOT_ENCODABLE)
+                self.assertIsNone(inspection.body)
+                self.assertIsNone(read_request_body({"body": unusable_body}))
+
+    def test_nesting_that_the_parser_refuses_and_nesting_that_it_accepts(self):
+        """解析器拒絕的過深巢狀是「不是合法 JSON」（RecursionError 也接得住）；3000 層巢狀裡的落單代理字元照樣被找到"""
+        for reject_duplicate_member_names in (False, True):
+            with self.subTest("過深的巢狀", reject_duplicate_member_names=reject_duplicate_member_names):
+                inspection = inspect_request_body(
+                    {"body": DEEPLY_NESTED_BODY_TEXT},
+                    reject_duplicate_member_names=reject_duplicate_member_names,
+                    numbers_as_decimal=reject_duplicate_member_names,
+                )
+
+                self.assertIs(inspection.problem, RequestBodyProblem.NOT_JSON)
+                self.assertIsNone(inspection.body)
+            with self.subTest(
+                "3000 層巢狀裡的落單代理字元",
+                reject_duplicate_member_names=reject_duplicate_member_names,
+            ):
+                inspection = inspect_request_body(
+                    {"body": NESTED_SURROGATE_BODY_TEXT},
+                    reject_duplicate_member_names=reject_duplicate_member_names,
+                    numbers_as_decimal=reject_duplicate_member_names,
+                )
+
+                self.assertIs(inspection.problem, RequestBodyProblem.TEXT_NOT_ENCODABLE)
+                self.assertIsNone(inspection.body)
+        self.assertIsNone(read_request_body({"body": DEEPLY_NESTED_BODY_TEXT}))
+        self.assertIsNone(read_request_body({"body": NESTED_SURROGATE_BODY_TEXT}))
+
+    def test_read_request_body_keeps_returning_the_parsed_body(self):
+        """read_request_body 對能用的本文照舊回傳解析後的 dict：重複的名稱保留後面的值，數字讀成 int 與 float"""
+        self.assertEqual(
+            read_request_body({"body": '{"a": 1, "b": [1.5, "x", null, true], "c": {"d": "中文"}}'}),
+            {"a": 1, "b": [1.5, "x", None, True], "c": {"d": "中文"}},
+        )
+        repeated_names = read_request_body({"body": '{"a": 1, "a": 2, "b": {"c": 1, "c": 2}}'})
+        self.assertEqual(repeated_names, {"a": 2, "b": {"c": 2}})
+        self.assertEqual(read_request_body({"body": " \n" + VALID_OBJECT_BODY_TEXT + "\r\t"}), {"a": 1})
+        self.assertEqual(read_request_body({"body": "{}"}), {})
 
 
 if __name__ == "__main__":
