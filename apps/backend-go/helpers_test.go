@@ -1324,3 +1324,87 @@ func twoPhotoArticle(t *testing.T, blogID, logNo string) (string, map[string]par
 
 // fakeCorrectAnswer 是與 twoPhotoArticle 兩張照片相符的模型答案：兩張都是文章照片。
 const fakeCorrectAnswer = `{"photo_ids":[1,2]}`
+
+// sharedSubmissionRequestErrorCode 是共用提交錯誤代碼檔 (contracts/job/submission_request_errors.json) 的 codes 裡的一筆：代碼的數值、成員名稱與說明。
+type sharedSubmissionRequestErrorCode struct {
+	// Value 是代碼的數值，例如 2015，對應 JSON 欄位 value。
+	Value int `json:"value"`
+	// Name 是成員名稱，寫法是大寫底線，例如 MEMBER_NOT_ALLOWED，對應 JSON 欄位 name。
+	Name string `json:"name"`
+	// Meaning 是代碼的說明文字，要和正式程式的對照表逐字相同，對應 JSON 欄位 meaning。
+	Meaning string `json:"meaning"`
+}
+
+// sharedSubmissionRequestCase 是共用提交錯誤代碼檔的 cases 裡的一個案例：送進提交入口的請求，加上它該得到的錯誤代碼。
+type sharedSubmissionRequestCase struct {
+	// Name 是案例名稱，失敗時用來指出是哪一筆，對應 JSON 欄位 name。
+	Name string `json:"name"`
+	// Body 是請求本文的原文，包含空白與跳脫字元，要原樣送出，對應 JSON 欄位 body。
+	Body string `json:"body"`
+	// Headers 是請求標頭，沒有標頭的案例是空物件，對應 JSON 欄位 headers。
+	Headers map[string]string `json:"headers"`
+	// ErrorCode 是這筆請求該得到的錯誤代碼數值，必須是 codes 裡的一個數值，對應 JSON 欄位 error_code。
+	ErrorCode int `json:"error_code"`
+}
+
+// sharedSubmissionRequestErrorFile 是共用提交錯誤代碼檔的整體格式：一個物件，只有 codes 與 cases 兩個欄位。
+type sharedSubmissionRequestErrorFile struct {
+	// Codes 是所有錯誤代碼，Go 與 Python 的正式程式都必須和它逐一相同。
+	Codes []sharedSubmissionRequestErrorCode `json:"codes"`
+	// Cases 是送進提交入口的請求案例，之後會逐筆送進 Submitter.Handle 比對錯誤代碼。
+	Cases []sharedSubmissionRequestCase `json:"cases"`
+}
+
+// loadSharedSubmissionRequestErrors 讀取 Go 與 Python 共用的提交錯誤代碼檔，依檔案順序回傳代碼與案例。
+// 檔案讀不到、格式不對（含多餘的欄位或資料）、codes 或 cases 是空的、codes 的數值或名稱重複、cases 的 name 空白或重複，
+// 或 cases 的 error_code 不在 codes 裡，都讓測試失敗，確保兩邊用的是同一份資料。錯誤訊息裡的「第幾筆」從 1 起算。
+func loadSharedSubmissionRequestErrors(t testing.TB) sharedSubmissionRequestErrorFile {
+	t.Helper()
+	path := filepath.Join("..", "..", "contracts", "job", "submission_request_errors.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("讀取共用提交錯誤代碼檔失敗：%v", err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var file sharedSubmissionRequestErrorFile
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatalf("解析共用提交錯誤代碼檔失敗：%v", err)
+	}
+	// 檔案只能有一個 JSON 物件，後面不可再接其他資料。
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		t.Fatal("共用提交錯誤代碼檔在 JSON 物件之後還有多餘的資料")
+	}
+	if len(file.Codes) == 0 {
+		t.Fatal("共用提交錯誤代碼檔沒有任何 codes")
+	}
+	if len(file.Cases) == 0 {
+		t.Fatal("共用提交錯誤代碼檔沒有任何 cases")
+	}
+	codeValues := make(map[int]bool, len(file.Codes))
+	codeNames := make(map[string]bool, len(file.Codes))
+	for index, code := range file.Codes {
+		if codeValues[code.Value] {
+			t.Fatalf("共用提交錯誤代碼的數值重複（第 %d 筆，名稱 %s）：%d", index+1, code.Name, code.Value)
+		}
+		if codeNames[code.Name] {
+			t.Fatalf("共用提交錯誤代碼的名稱重複（第 %d 筆）：%s", index+1, code.Name)
+		}
+		codeValues[code.Value] = true
+		codeNames[code.Name] = true
+	}
+	caseNames := make(map[string]bool, len(file.Cases))
+	for index, item := range file.Cases {
+		if strings.TrimSpace(item.Name) == "" {
+			t.Fatalf("共用提交錯誤代碼的案例名稱是空白（第 %d 筆）", index+1)
+		}
+		if caseNames[item.Name] {
+			t.Fatalf("共用提交錯誤代碼的案例名稱重複（第 %d 筆）：%q", index+1, item.Name)
+		}
+		caseNames[item.Name] = true
+		if !codeValues[item.ErrorCode] {
+			t.Fatalf("共用提交錯誤代碼的案例 %q（第 %d 筆）的 error_code %d 不在 codes 裡", item.Name, index+1, item.ErrorCode)
+		}
+	}
+	return file
+}
