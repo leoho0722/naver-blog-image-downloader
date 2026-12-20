@@ -2,16 +2,20 @@
 「Extraction counts and orders photos by the article's image elements」（擷取依文章裡的圖片元素計算張數與排序）。
 
 做法：用 browser_fakes.py 的假 Playwright 取代擷取模組的 sync_playwright，直接呼叫 download_images_from_naver_blog，
-再比對回傳的完整結果（圖片網址清單含順序、三個張數與錯誤清單），不以有沒有拋錯來判斷。四個情境各一個測試：
+再比對回傳的完整結果（圖片網址清單含順序、三個張數與錯誤清單），不以有沒有拋錯來判斷。spec 的四個情境各一個測試：
 - 檔名帶時間戳的照片：每張照片都照文章順序回傳，張數就是圖片元素的數量
 - 保留文章裡的照片順序：檔名的數字不是遞增、或根本沒有數字，順序都不變
 - 讀不到可用網址的圖片元素算失敗：只回傳可用的網址，失敗的元素各記一筆說明它是第幾張
 - 重複的照片網址只算一次：同一張照片的兩種尺寸去重後只剩一筆
 
+另外兩個測試涵蓋需求內文裡、情境範例沒有用到的規則：
+- data-lazy-src 是空字串時改讀 src：空字串和沒有這個屬性一樣，src 也讀不到可用網址才算失敗
+- 等到圖片但一個圖片元素都沒有：三個張數都是 0、沒有網址，錯誤只有「未找到任何圖片」
+
 時間戳那個測試比較特別：舊的算法會從檔名的長數字推算「應有幾張」，並建出一個跟那個數字一樣大的集合而用完記憶體，
 所以測試在 Linux 上呼叫擷取之前，暫時把這個測試行程的位址空間上限調成「目前大小再加 256 MiB」，呼叫結束後還原；
 不是 Linux、或設不了上限時略過這個測試，而且一定不呼叫擷取，免得舊的算法吃光主機的記憶體。
-另外三個測試在測試行程裡直接執行，不調整上限。
+其他測試在測試行程裡直接執行，不調整上限。
 
 測試只動到自己的暫存目錄與環境變數：擷取的專用暫存目錄落在測試自己建立的暫存目錄裡，結束後環境變數一律還原。
 """
@@ -282,6 +286,49 @@ class ExtractionResultTest(unittest.TestCase):
             successful_downloads=1,
             failure_downloads=0,
             errors=[],
+        )
+
+    def test_read_src_when_data_lazy_src_is_empty(self):
+        """data-lazy-src 是空字串時改讀 src：src 是可用的網址就算成功，src 沒有或不是 http 開頭就算失敗
+
+        需求寫的是 data-lazy-src「沒有或是空的」都改讀 src，情境範例只用到「沒有」，這裡補上「空的」。
+        三個元素的 data-lazy-src 都是空字串，src 依序是：http 開頭的網址、沒有 src、data: 開頭的網址。
+        第三個元素確認空的 data-lazy-src 真的退回去讀 src，再由「是不是 http 開頭」判定失敗。
+        """
+        result = run_extraction(
+            PageBehavior(
+                image_elements=(
+                    {"data-lazy-src": "", "src": "https://postfiles.pstatic.net/a/empty_lazy.jpg?type=w80_blur"},
+                    {"data-lazy-src": ""},
+                    {"data-lazy-src": "", "src": "data:image/gif;base64,R0lGODlhAQABAAAAACw="},
+                ),
+            )
+        )
+
+        self.assert_extraction_result(
+            result,
+            image_urls=["https://postfiles.pstatic.net/a/empty_lazy.jpg?type=w3840"],
+            total_images=3,
+            successful_downloads=1,
+            failure_downloads=2,
+            errors=["第2張圖片無法取得 URL", "第3張圖片無法取得 URL"],
+        )
+
+    def test_return_zero_counts_when_no_image_element_is_found(self):
+        """等圖片元素成功、但頁面上一個圖片元素都沒有：三個張數都是 0、沒有網址，錯誤只有「未找到任何圖片」
+
+        這是需求內文最後一句的規則，沒有對應的情境範例；test_browser_cleanup.py 同一條路徑的測試只比對網址數與錯誤，
+        這裡逐欄比對五個值。
+        """
+        result = run_extraction(PageBehavior(image_elements=()))
+
+        self.assert_extraction_result(
+            result,
+            image_urls=[],
+            total_images=0,
+            successful_downloads=0,
+            failure_downloads=0,
+            errors=["未找到任何圖片"],
         )
 
 
