@@ -40,7 +40,7 @@ class RequestBodyProblem(Enum):
     """請求內容不能使用的原因：inspect_request_body 回報的五種原因，依這裡的順序判斷，第一個不合格的原因就是結果
 
     不看 isBase64Encoded，所以沒有「base64」這個原因：標成 base64 的非空內容照舊被拒絕，
-    因為 base64 文字不可能是 JSON 物件（結果會是 NOT_JSON 或 NOT_OBJECT）。
+    因為 base64 文字不可能是 JSON 物件（結果會是 NOT_JSON、TRAILING_DATA 或 NOT_OBJECT；例如 0123 只讀得到開頭的 0，後面是多餘資料）。
     任務服務的路由在呼叫 inspect_request_body 之前，就會先拒絕所有標成 base64 的內容。
     """
 
@@ -72,8 +72,9 @@ class _UnrepresentableNumber:
     """無法表示的數字：數字的指數大到 decimal.Decimal 也放不下時，用它的唯一實例代替那個數字
 
     它刻意不是 str 或 dict 的子類別，也不是 None：路由用 isinstance(value, str) 判斷 blog_url 是不是字串，
-    標記物件若是字串，就會被當成網址；它也不是 dict，所以放在最外層是「不是物件」，放在成員裡由路由判成型別不對。
-    它只會留在解析後的 dict 裡，路由一定會因為它的型別不對而拒絕這次請求，不會被寫進紀錄、回應或任務。
+    標記物件若是字串，就會被當成網址；它也不是 dict，所以放在最外層是「不是物件」。
+    放在 blog_url 的值裡，路由判成 blog_url 的型別不對；放在其他成員裡，路由判成多了 blog_url 以外的成員。
+    它只會留在解析後的 dict 裡，路由一定會拒絕這次請求，不會被寫進紀錄、回應或任務。
     """
 
     def __repr__(self) -> str:
