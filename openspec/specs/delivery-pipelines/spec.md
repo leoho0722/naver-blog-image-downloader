@@ -1034,7 +1034,7 @@ tests:
 ---
 ### Requirement: Releases complete an existing release tag without moving it
 
-Before it refuses a re-run of only the release, writes the release notes, or compares the deployed content, the release SHALL check the release tag on the remote, and for an annotated tag SHALL use the commit the tag points to. When the tag points to the deployed commit and its Release does not exist, the release SHALL create only the Release for that tag from the release notes, without moving or recreating the tag, refusing a re-run of only the release, or comparing the deployed content. When the tag points to the deployed commit and its Release exists, the release SHALL succeed without changing anything. When the tag points to a different commit, the release SHALL fail without changing the tag or creating a Release, and its error SHALL name that commit. Only a response that the Release was not found SHALL count as a missing Release. When the tag or the Release cannot be checked for any other reason, the release SHALL fail without creating a tag or Release, and its error SHALL tell the operator to re-run the failed jobs after fixing the cause.
+Before it refuses a re-run of only the release, writes the release notes, or compares the deployed content, the release SHALL check the release tag on the remote, and for an annotated tag SHALL use the commit the tag points to. When the tag points to the deployed commit and its Release does not exist, the release SHALL create only the Release for that tag from the release notes, without moving or recreating the tag, refusing a re-run of only the release, or comparing the deployed content. When the tag points to the deployed commit and its Release exists, the release SHALL succeed without changing anything. When the tag points to a different commit, the release SHALL fail without changing the tag or creating a Release, and its error SHALL name that commit. Only a response that the Release was not found SHALL count as a missing Release. When reading the remote release tag fails, the release SHALL fail without creating a tag or Release, and its error SHALL tell the operator to check whether the tag exists after fixing the cause, re-run the failed jobs if the tag exists, or re-run all jobs if it does not. When the tag points to the deployed commit and checking its Release fails for any reason other than the Release not being found, the release SHALL fail without creating a tag or Release, and its error SHALL tell the operator to re-run the failed jobs after fixing the cause.
 
 #### Scenario: Create the missing Release for a tag on the deployed commit
 
@@ -1068,8 +1068,8 @@ Before it refuses a re-run of only the release, writes the release notes, or com
 
 #### Scenario: Stop when the release tag or the Release cannot be checked
 
-- **WHEN** reading the remote release tag fails, or checking its Release fails for a reason other than the Release not being found
-- **THEN** the release fails without creating a tag or Release, and its error tells the operator to re-run the failed jobs after fixing the cause
+- **WHEN** reading the remote release tag fails, or the tag points to the deployed commit and checking its Release fails for a reason other than the Release not being found
+- **THEN** the release fails without creating a tag or Release; when reading the remote tag fails, its error tells the operator to check whether the tag exists after fixing the cause and choose re-run failed jobs if it exists or re-run all jobs if it does not, and when checking the Release fails, its error tells the operator to re-run the failed jobs after fixing the cause
 
 ##### Example: A Release lookup that GitHub rejects
 
