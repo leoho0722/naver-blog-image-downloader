@@ -64,7 +64,7 @@ backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Conta
 bump 幾號遵循 semver：
 
 - **Minor**（`1.5.0 → 1.6.0`）：對使用者可見的新功能或行為變更，例如新畫面、新 API、行為調整。
-- **Patch**（`1.5.0 → 1.5.1`）：Bug 修正，以及使用者看不到的改動，例如開發者工具、自動化腳本、lint/format 規則、建置設定（Dockerfile、依賴版本）。
+- **Patch**（`1.5.0 → 1.5.1`）：Bug 修正，以及沒有改變使用者可見功能的改動，例如開發者工具、自動化腳本、lint/format 規則、建置設定與依賴升級。版號層級和要不要走 Spectra 是兩回事：執行時依賴與基底映像的升級即使只 bump patch，仍要走 Spectra（見下文）。
 - **Major**：API 破壞性變更。
 
 版號的基準是 `main` 上的版號（先 `git fetch origin`，再看 `git show origin/main:<version 檔案>`）：同一個 PR 不論累積幾次改動，最多只比 `main` 多跳一次。`main` 的版號還沒有 tag 時，這次需要的層級不高於當初那次 bump 就沿用同一個版號（見下方「同一個版號的修正」）；需要更高一級時，從最新的 tag 往上跳到那一級（例如 `main` 上還沒 tag 的 1.5.1 是 bug 修正，這次是新功能，就改成 1.6.0）。
@@ -84,12 +84,12 @@ backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `m
 
 ### 鐵的紀律：Spectra SDD 工作流
 
-會改變行為的改動都要走 `propose → apply ⇄ ingest → archive` 流程：新功能、行為調整、bug 修正，API、CloudFormation 模板與參數檔、CI 行為的變更，以及正式環境執行時用到的依賴（例如 Playwright、boto3、React）與 Dockerfile 基底映像的升級。使用者要求這類改動時，即使沒提到 Spectra，也直接以 `/spectra-propose` 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。
+會改變行為的改動都要走 `propose → apply ⇄ ingest → archive` 流程：新功能、行為調整、bug 修正，API、CloudFormation 模板與參數檔的變更，CI 的觸發條件、部署或閘門行為的變更，以及正式環境執行時用到的依賴（例如 Playwright、boto3、React）與 Dockerfile 基底映像的升級。使用者要求這類改動時，即使沒提到 Spectra，也直接以 `/spectra-propose` 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。
 
 以下改動可以不走 Spectra 直接改（改到部署內容時，仍要照上面的規則 bump）：
 
 - 只改文件與註解（README、CLAUDE.md、程式註解）
 - 只新增或修改測試
-- 開發工具與建置工具（Dev Container、lint/format 規則、只在開發時用的依賴、uv 這類建置工具的版本）
+- 開發工具與建置工具（Dev Container、lint/format 規則本身、只在開發時用的依賴、uv 這類建置工具的版本）
 
 建立 change 時，若 `openspec/specs/` 已有相關 spec，須在 proposal 的 Modified Capabilities 中自動關聯，確保 archive 時 delta spec 能同步回主 spec。詳細工具用法請參考頂部 Spectra 區塊。
