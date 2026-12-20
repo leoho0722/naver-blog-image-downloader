@@ -158,7 +158,7 @@ Go 依 v1 的規則把落單代理字元的跳脫換成 U+FFFD；查詢與片段
     - `TEXT_NOT_ENCODABLE`：任何字串含落單代理字元。
     - `NOT_OBJECT`：最外層不是物件。
     - `MEMBER_NAME_REPEATED`：開啟 `reject_duplicate_member_names` 時，任何一層物件有重複的成員名稱。
-  - 不看 `isBase64Encoded`，和現在的 `read_request_body` 相同。第一次修訂的設計有 `BASE64_ENCODED`，但它會讓 `read_request_body` 對標成 base64 的空本文改回 `None`（現在是 `{}`），所以拿掉（審查 🟢6）。被標成 base64 的非空本文照舊被拒絕，因為 base64 文字不可能是 JSON 物件（結果是 `NOT_JSON` 或 `NOT_OBJECT`）；任務服務的路由在呼叫它之前，就以 2003 拒絕所有標成 base64 的本文。
+  - 不看 `isBase64Encoded`，和現在的 `read_request_body` 相同。第一次修訂的設計有 `BASE64_ENCODED`，但它會讓 `read_request_body` 對標成 base64 的空本文改回 `None`（現在是 `{}`），所以拿掉（審查 🟢6）。被標成 base64 的非空本文照舊被拒絕，因為 base64 文字不可能是 JSON 物件（結果是 `NOT_JSON`、`TRAILING_DATA` 或 `NOT_OBJECT`，例如 `0123` 只讀得到開頭的 `0`，後面是多餘資料）；任務服務的路由在呼叫它之前，就以 2003 拒絕所有標成 base64 的本文。
   - 檢查順序和「兩個後端用同一個判斷順序」相同：
     1. 以 `json.decoder.WHITESPACE` 略過開頭的 JSON 空白。JSON 空白只有空格、`\t`、`\n`、`\r`；不用 `str.strip`、`lstrip` 或 `isspace`，它們也會略過 U+000B、U+000C、U+00A0、U+3000，和 Go 不同（審查 🟢7）。
     2. 以 `json.JSONDecoder.raw_decode` 從那個位置讀第一個值，失敗是 `NOT_JSON`。
