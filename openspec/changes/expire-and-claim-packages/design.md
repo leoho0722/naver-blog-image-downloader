@@ -101,7 +101,7 @@
 
 ### worker 開始時以條件寫入認領打包
 
-`handle_package_worker` 在向任務服務取任務之前，先呼叫 `packager.service.claim_package(package_id, claim_token, request_id)`：
+`handle_package_worker` 在向任務服務取任務之前，先呼叫 `packager.service.claim_package(package_id, *, claim_token, request_id)`：
 
 - `claim_token` 是這次執行新產生的小寫 UUID 第 4 版；`request_id` 是 `context.aws_request_id`（context 沒有這個屬性時是 `None`），另外記錄，不當成認領代號。Lambda 重試同一個事件時 request id 可能相同，所以不能拿來判斷是不是同一次執行（比照 `jobs.service.claim` 的說明）。
 - 判斷順序固定，回傳 `packager.service.PackageClaimOutcome`（`StrEnum`）：
@@ -141,7 +141,7 @@
 
 ### worker 的結果以條件寫入，晚到的結果不覆蓋
 
-worker 認領之後的每一個結束結果（取任務失敗的各種訊息、`沒有可打包的圖片`、`所有圖片下載失敗`、非預期失敗的固定句加代碼、`completed`）都改經 `packager.service.store_worker_result(package_id, claim_token, status, result)` 寫入，不再呼叫 `repository.update_package`（之後沒有呼叫者，刪除）。
+worker 認領之後的每一個結束結果（取任務失敗的各種訊息、`沒有可打包的圖片`、`所有圖片下載失敗`、非預期失敗的固定句加代碼、`completed`）都改經 `packager.service.store_worker_result(package_id, *, claim_token, status, result)` 寫入，不再呼叫 `repository.update_package`（之後沒有呼叫者，刪除）。
 
 - 判斷順序固定，回傳 `packager.service.PackageResultOutcome`（`StrEnum`）：
   1. 打包文件不存在 → `package_not_found`
@@ -240,8 +240,8 @@ worker 認領之後的每一個結束結果（取任務失敗的各種訊息、`
 
 **介面**
 
-- `packager.service`：`PACKAGE_LIFETIME_SECONDS = 180`（單獨一行整數字面值，合約測試讀它）；`PackageClaimOutcome` 與 `PackageResultOutcome`（`StrEnum`，值如決策所列）；`claim_package(package_id, claim_token, request_id) -> PackageClaimOutcome`；`store_worker_result(package_id, claim_token, status, result) -> PackageResultOutcome`；`get_status(package_id)` 的簽名與 `PackageView` 不變。
-- `packager.repository`：`create_package(job_id, indices, cache_key, created_at, expires_at)`；新增 `read_package_with_etag(package_id) -> tuple[dict | None, str | None]` 與 `write_package_if_match(package_id, package, etag)`（被搶先拋 `ConditionalWriteConflict`，以 `ConditionalWriteConflict = s3.ConditionalWriteConflict` 轉出）；刪除 `update_package`。`packager` 底下仍只有 `repository` 匯入 `storage`。
+- `packager.service`：`PACKAGE_LIFETIME_SECONDS = 180`（單獨一行整數字面值，合約測試讀它）；`PackageClaimOutcome` 與 `PackageResultOutcome`（`StrEnum`，值如決策所列）；`claim_package(package_id, *, claim_token, request_id) -> PackageClaimOutcome`（`*` 之後只能以關鍵字傳入，下同）；`store_worker_result(package_id, *, claim_token, status, result) -> PackageResultOutcome`；`get_status(package_id)` 的簽名與 `PackageView` 不變。
+- `packager.repository`：`create_package(job_id, indices, cache_key, *, created_at, expires_at)`；新增 `read_package_with_etag(package_id) -> tuple[dict | None, str | None]` 與 `write_package_if_match(package_id, package, etag)`（被搶先拋 `ConditionalWriteConflict`，以 `ConditionalWriteConflict = s3.ConditionalWriteConflict` 轉出）；刪除 `update_package`。`packager` 底下仍只有 `repository` 匯入 `storage`。
 - `packager.error_codes`：`PackagingErrorCode.DEADLINE_EXCEEDED = 1004`，意思對照表多一列；`packaging_failure_message(code_value) -> str` 回 `打包時發生錯誤，請稍後再試。（錯誤代碼：<代碼>）`。
 - 紀錄（都以 `helper.log_event` 印出，不受 `DEBUG_MODE` 影響）：`package_failed`（多一種來源；同一個打包可能有兩行，見決策「worker 的結果以條件寫入，晚到的結果不覆蓋」）、`package_worker_skipped`（`package_id`、`job_id`、`reason`）、`package_result_ignored`（`package_id`、`job_id`、`status`、`reason`）。
 
