@@ -45,7 +45,9 @@ name: Release Component
 #    - tag 指向這次部署的 commit、但 Release 不存在（HTTP 404，state=backfill）：略過拒絕只重跑、內容比對與 Create release，
 #      整理 commit 並撰寫 Release Notes 後，由 Create release for existing tag 以 gh release create --verify-tag 只補建 Release（不移動 tag）；
 #    - tag 指向這次部署的 commit、且 Release 已存在（HTTP 200，state=done）：略過其餘步驟，不做任何變更並成功；
-#    - tag 指向其他 commit：失敗並寫出該 commit；讀不到遠端 tag 或 Release：失敗，排除原因後選「Re-run failed jobs」重新檢查。
+#    - tag 指向其他 commit：失敗並寫出該 commit；
+#    - 遠端 tag 讀取失敗：失敗，排除原因後先確認 tag 是否存在（已存在時選「Re-run failed jobs」，不存在時選「Re-run all jobs」）；
+#    - Release 讀取失敗（此時已確認 tag 指向這次部署的 commit）：失敗，排除原因後選「Re-run failed jobs」重新檢查。
 # 3. Refuse a re-run of only the release（state 不是 backfill 也不是 done 時執行）：排在整理 commit 與撰寫 Release Notes 之前，
 #    比較 github.run_attempt 與 inputs.deploy_run_attempt；不同時一律拒絕並要求改選「Re-run all jobs」，不花時間跑 LKAI，也不從 git 歷史推斷。
 # 4. Get commits since last release tag → Generate release notes（state 不是 done 時執行）：上一個 tag 只從 HEAD 追溯得到的同前綴 tag 選（--merged HEAD），排除這次的 tag。
@@ -251,7 +253,8 @@ jobs:
       # - tag 指向這次部署的 commit，且 Release 不存在（HTTP 404）：state=backfill，只產生 Release Notes 並以 --verify-tag 補建 Release，不移動 tag；
       # - tag 指向這次部署的 commit，且 Release 已存在（HTTP 200）：state=done，略過其餘步驟並成功；
       # - tag 指向其他 commit：失敗並寫出該 commit，不移動 tag、也不建立 Release；
-      # - 讀不到遠端 tag 或 Release：失敗，排除原因後可選「Re-run failed jobs」重新檢查。
+      # - 讀不到遠端 tag：失敗，排除原因後先確認 tag 是否存在（已存在時選「Re-run failed jobs」，不存在時選「Re-run all jobs」）；
+      # - 讀不到 Release（此時已確認 tag 指向這次部署的 commit）：失敗，排除原因後選「Re-run failed jobs」重新檢查。
       # macOS 內建 bash 是 3.2 版，只用 3.2 也有的語法；只讀第一行的 HTTP 狀態列，不使用 jq。
       - name: Check existing release tag
         id: existing
@@ -275,7 +278,7 @@ jobs:
             exit 0
           fi
           if [ "$LS_REMOTE_STATUS" -ne 0 ]; then
-            echo "::error::無法讀取遠端 tag ${TAG}（git ls-remote 的結束碼是 ${LS_REMOTE_STATUS}），不建立 tag 與 Release。請排除原因後在這個 run 頁面選「Re-run failed jobs」重新檢查"
+            echo "::error::無法讀取遠端 tag ${TAG}（git ls-remote 的結束碼是 ${LS_REMOTE_STATUS}），不建立 tag 與 Release。排除原因後請先以 git ls-remote 確認 tag 是否已存在：tag 已存在時在這個 run 頁面選「Re-run failed jobs」補建 Release；tag 不存在時改選「Re-run all jobs」重新通過關卡"
             exit 1
           fi
 
@@ -295,7 +298,7 @@ jobs:
             TAG_SHA="$DIRECT_SHA"
           fi
           if ! [[ "$TAG_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::無法解析遠端 tag ${TAG} 指向的 commit，不建立 tag 與 Release。請排除原因後在這個 run 頁面選「Re-run failed jobs」重新檢查"
+            echo "::error::無法解析遠端 tag ${TAG} 指向的 commit，不建立 tag 與 Release。排除原因後請先以 git ls-remote 確認 tag 是否已存在：tag 已存在時在這個 run 頁面選「Re-run failed jobs」補建 Release；tag 不存在時改選「Re-run all jobs」重新通過關卡"
             exit 1
           fi
 

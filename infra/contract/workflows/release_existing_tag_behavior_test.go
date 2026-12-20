@@ -352,7 +352,9 @@ func TestReleaseExistingTagRefusesTagOnAnotherCommit(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Stop when the release tag or the Release cannot be checked
 // spectra-scenario: delivery-pipelines / Stop when the release tag or the Release cannot be checked / A Release lookup that GitHub rejects
 // TestReleaseExistingTagStopsWhenCheckFails 確認讀取遠端 tag 或查詢 Release 失敗時 (任何非 404 的錯誤，包含伺服器錯誤、權限錯誤、缺少狀態列、git ls-remote 失敗)：
-// Check existing release tag 以結束碼 1 失敗、輸出一行 ::error:: 要求排除原因後選「Re-run failed jobs」，且不寫出 state (絕不誤判成 404 backfill 或 done)。
+// Check existing release tag 以結束碼 1 失敗、輸出一行 ::error::，且不寫出 state (絕不誤判成 404 backfill 或 done)：
+//   - Release 讀取失敗 (已確認 tag 指向 HEAD)：要求排除原因後選「Re-run failed jobs」；
+//   - 遠端 tag 讀取失敗 (還不確定 tag 存不存在)：同時寫出兩種情況，tag 已存在選「Re-run failed jobs」，tag 不存在改選「Re-run all jobs」。
 func TestReleaseExistingTagStopsWhenCheckFails(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadCheckExistingTagStep(t)
@@ -430,7 +432,7 @@ func TestReleaseExistingTagStopsWhenCheckFails(t *testing.T) {
 		result, outputs := f.runWithOutputAndPath(step, checkExistingTagEnv("backend-v2.1.8", a), gh.binDir)
 		requireExitCode(t, result, 1)
 		requireOutputLines(t, result, contentErrorCommand)
-		requireContains(t, result.Stdout[0], "讀取遠端 tag 失敗的錯誤訊息", "Re-run failed jobs")
+		requireContains(t, result.Stdout[0], "讀取遠端 tag 失敗的錯誤訊息", "Re-run failed jobs", "Re-run all jobs")
 		if outputs["state"] != "" {
 			t.Errorf("讀取遠端 tag 失敗時不能寫出 state，實際是 %q", outputs["state"])
 		}

@@ -24,15 +24,15 @@ name: Web CD
 # 這個檔案只剩觸發條件、來源條件、版號關卡與呼叫：建置與部署的步驟在 deploy-pages.yml，tag 與 Release 的步驟在 release-component.yml。
 # push 到 main 不會直接部署：deploy-pages.yml 只能被這裡的 pages job 呼叫，沒有手動執行的入口（手動執行會繞過版號關卡，讓沒有對應 tag 的內容上線）。
 #
-# 重新部署：到這次 Web CD 的 run 頁面一律選「Re-run all jobs」，不要選「Re-run failed jobs」。
+# 重新部署：沒有 tag 時，到這次 Web CD 的 run 頁面一律選「Re-run all jobs」，不要選「Re-run failed jobs」。
 # 原因：只重跑失敗的 job 時，已成功的 job（例如 version）不會重跑，沿用上一次執行的輸出。
 # 例如 run A 的 version 成功、pages 失敗，之後 run B 部署並發布了較新的網站；這時只重跑 A 失敗的 pages，會沿用 A 當時「要部署」的判斷，把 A 較舊的內容部署上去，蓋掉 B 的網站。
 # 所以 version job 多輸出 run_attempt（版號關卡是第幾次執行），pages job 傳給 deploy-pages.yml 的輸入 version_run_attempt；
 # deploy-pages.yml 的兩個 job 都比對它和自己這次的 github.run_attempt，不同就在建置與部署之前失敗，並要求改選「Re-run all jobs」。
 # Re-run all jobs 會重跑 version，A 的版號或部署內容已被 main 取代時，在建置之前就失敗或略過，網站與 tag 都不會被蓋掉。
-# 只重跑 release（pages 已經成功）時也建議選「Re-run all jobs」（會再部署一次相同的內容）：
-# release 要的 deploy_run_attempt 取自 pages 這個呼叫 reusable workflow 的 job 的輸出，GitHub 沒有保證重跑時一定拿得到；
-# 拿不到時 release-component.yml 的輸入檢查會失敗，不會建立 tag。
+# 只有 release 失敗而沒有 tag（pages 已經成功）時，只重跑 release 也會被 release-component.yml 拒絕（拿不到 pages 輸出時在 Validate release inputs 失敗），同樣選「Re-run all jobs」（會再部署一次相同的內容並建立 tag）。
+# tag 已存在、只缺 Release 時，選「Re-run all jobs」會在 version 關卡因 tag 已存在而略過，補不回 Release：請先選「Re-run failed jobs」讓 release-component.yml 自動補建 Release；
+# 若 Validate release inputs 因拿不到 pages 傳出的執行次數而失敗（或超過 30 天無法重跑），才照 infra/README.md 以人工 gh release create --verify-tag 補建。
 # 重跑沿用原本那次執行的 workflow 檔：暫時性的失敗（網路、GitHub Pages 暫時不可用）重跑就能過；
 # 接線錯誤（例如漏傳 secret）修好之後，重跑舊的 run 不會載入修正，要讓含修正的 commit 觸發新的 Web CD run。
 # 建置網站用的 VITE_API_BASE_URL 與 VITE_API_STAGE 是 secret，不在 repo 裡，不在部署內容的比對範圍：改了 secret 要靠重新發版才會生效。
