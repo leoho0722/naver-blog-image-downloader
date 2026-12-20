@@ -1534,7 +1534,7 @@ aws lambda get-policy --function-name "$PROD_FUNCTION" --query Policy --output t
 
 原則：**先讓模板的正式那一側與 AWS 上的現況完全一致，再匯入，再套用差異**。CloudFormation 不會檢查模板與實際設定是否一致，所以一致性要靠自己確認。
 
-**匯入的順序**依 stack 之間的依賴（見「stack 之間的介面與建立順序」）：先 `prod-photo-storage`（bucket 與它的 export），再 `prod-photo-resources`（Python 函式的 stack，匯入 bucket 名稱），接著 `prod-ai-parser`（Go 函式的 stack，只匯入 `prod-photo-resources` 的任務服務函式 ARN，所以一定在 `prod-photo-resources` 之後），最後 `prod-api-gateway`（匯入兩個函式的 ARN）。bucket 屬於 photo-storage 模板（`infra/platform/photo-storage.yaml`），所以匯入 bucket 的對象是 `prod-photo-storage`（測試是 `test-photo-storage`），不是 `prod-photo-resources`；`prod-photo-resources` 只有函式、角色、政策與日誌群組。photo-storage 有幾個和其他 stack 不同的地方，見下方「photo-storage 的匯入」。
+**匯入的順序**依 stack 之間的依賴（見「stack 之間的介面與建立順序」）：先 `prod-photo-storage`（bucket 與它的 export），再 `prod-photo-resources`（Python 函式的 stack，匯入 bucket 名稱），接著 `prod-ai-parser`（Go 函式的 stack，只匯入 `prod-photo-resources` 的任務服務函式 ARN，所以一定在 `prod-photo-resources` 之後），最後 `prod-api-gateway`（匯入任務服務、打包服務與 Go 函式三個函式的 ARN）。bucket 屬於 photo-storage 模板（`infra/platform/photo-storage.yaml`），所以匯入 bucket 的對象是 `prod-photo-storage`（測試是 `test-photo-storage`），不是 `prod-photo-resources`；`prod-photo-resources` 只有函式、角色、政策與日誌群組。photo-storage 有幾個和其他 stack 不同的地方，見下方「photo-storage 的匯入」。
 
 1. **盤點現況**（以 `naver-prod-deployer` 唯讀；HTTP API 的設定 `naver-readonly` 讀不到，其他項目也可以改用 `naver-readonly`）：HTTP API（路由、整合的 payload 版本與逾時與位址、CORS、stage、標籤）、Lambda（映像 digest、`ImageConfig`、記憶體、逾時、`EphemeralStorage`、`Architectures`、`LoggingConfig`、環境變數名稱、`EventInvokeConfig`、保留並行數、執行角色與資源政策）、執行角色與附加的所有政策、S3（生命週期、CORS、公開存取封鎖、加密、版本控制、bucket 政策）、日誌群組保留天數。**模板必須寫出所有與預設值不同的屬性**，否則漂移偵測看不到。
 2. **準備匯入用的模板**：以 repo 上目前的模板為基礎，在 **repo 外**複製一份並做機械式修改：

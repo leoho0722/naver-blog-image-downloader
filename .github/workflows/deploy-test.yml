@@ -262,7 +262,7 @@ jobs:
           fi
           echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
-      # 四個 stack 依序更新：photo-storage 最先（兩個函式的 stack 會匯入它匯出的儲存桶名稱），
+      # 四個 stack 依序更新：photo-storage 最先（Python 函式的 stack 會匯入它匯出的儲存桶名稱），
       # 接著 photo-resources，再來 ai-parser，API Gateway 最後（後面的 stack 會匯入前面 stack 匯出的值）。
       # 每次部署除了參數檔，只多傳映像參數；受保護的值（Anthropic secret、測試網頁來源與測試儲存桶的名稱）不傳，
       # 由 aws cloudformation deploy 沿用 stack 既有的值。
