@@ -6,7 +6,7 @@ AI 任務由 Go 函式收到 POST /api/photos/agent 之後送給任務服務的�
 - Follow both kinds of jobs through the same routes：兩種任務提交之後，保存的任務有指定的 parser 與期限（建立時間加 480 秒），
   再以同一條 GET /api/jobs/{job_id} 查詢都是 200 與 processing
 - Refuse a body that selects an operation：已完成的一般任務存在時，POST /api/photos 收到帶 action 的本文（不帶 key），
-  回 400 與重新整理的說明，保存的任務沒有改動
+  回 400 與重新整理的說明（後面接錯誤代碼 2015），保存的任務沒有改動
 
 這兩個情境原本由照片函式轉送一般任務的測試涵蓋，當時一般任務經照片函式轉給任務服務；
 照片函式不再服務任何路由之後，那組測試隨轉送程式一起刪除，這兩個情境改成直接送給任務服務的入口。
@@ -27,8 +27,9 @@ REGULAR_URL = "https://blog.naver.com/user/44"
 # 範例表 submissions of both kinds：AI 任務的 Idempotency-Key 與文章網址
 AI_KEY = "00000000-0000-4000-8000-000000000045"
 AI_URL = "https://blog.naver.com/user/45"
-# 任務服務因為請求內容不合格（例如本文帶 action）回 400 時，回給使用者的說明
-RELOAD_MESSAGE = "這次送出的內容無法處理，請重新整理頁面後再試一次。"
+# 任務服務因為請求內容不合格（例如本文帶 action）回 400 時，回給使用者的說明：重新整理的說明後面接「（錯誤代碼：2015）」，
+# 2015 是本文有 blog_url 以外的成員（action 就是這樣的成員）
+RELOAD_MESSAGE = "這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2015）"
 
 
 def job_key(job_id: str) -> str:
@@ -153,7 +154,8 @@ class SharedRoutesTests(unittest.TestCase):
 
     # spectra-scenario: photo-jobs / Refuse a body that selects an operation
     def test_refuse_a_body_that_selects_an_operation(self):
-        """已完成的一般任務存在時，POST /api/photos 收到帶 action 的本文（不帶 key）：回 400 與重新整理的說明，保存的任務沒有改動
+        """已完成的一般任務存在時，POST /api/photos 收到帶 action 的本文（不帶 key）：
+        回 400 與重新整理的說明加上錯誤代碼 2015（action 是 blog_url 以外的成員），保存的任務沒有改動
 
         請求在檢查階段就被拒絕：沒有讀寫任何 S3 物件，也沒有呼叫任何函式，保存的任務文件原封不動。
         """

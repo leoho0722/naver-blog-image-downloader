@@ -1,12 +1,14 @@
 """任務服務與打包服務拒絕格式錯誤請求內容的 Python 測試：只經由 Lambda 入口驗證 spec backend-api-routes
 的需求「API routes reject malformed request bodies」
 
-涵蓋四個情境（請求都直接交給對應的 Lambda 入口，S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS）：
-- 不是標準 JSON 物件的 body（殘缺文字、陣列、數字、過深巢狀、base64、NaN／Infinity 等 12 種）：
+涵蓋五個情境（請求都直接交給對應的 Lambda 入口，S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS）：
+- 不是標準 JSON 物件的 body（殘缺文字、陣列、數字、過深巢狀、base64、NaN／Infinity、寫到一半的數字等 13 種）：
   每一種都分別送給任務服務的 POST /api/photos（帶有效的 Idempotency-Key）與打包服務的 POST /api/packages，
-  任務服務回 400「這次送出的內容無法處理…」，打包服務回 400「請求內容格式錯誤…」，
+  任務服務回 400「這次送出的內容無法處理…（錯誤代碼：N）」，N 依範例表每一列各自的代碼；
+  打包服務回 400「請求內容格式錯誤…」，不帶代碼；
   而且處理過程中不碰 S3、不派送非同步 worker、不同步呼叫任何函式
-- 落單的代理字元（以 JSON 跳脫文字的形式送進來）不論藏在哪裡一律回 400：
+- 重複的成員名稱只有任務服務的路由拒絕（回 2014）：打包服務照舊接受，以最後一個為準
+- 落單的代理字元（以 JSON 跳脫文字的形式送進來）不論藏在哪裡一律回 400（任務服務的訊息帶 2017）：
   任務服務的 blog_url、打包服務的 job_id、物件的鍵、陣列元素，以及 3000 層巢狀陣列最裡面，
   各自送給 spec 範例表指定的那一條路由，而且回應本文能以 UTF-8 嚴格編碼
 - 合法的代理字元對（例如 😀 的跳脫對）通過檢查：打包服務把任務編號原樣交給任務服務的 get_packageable，
@@ -54,15 +56,16 @@ ROUTE_LABELS = {
     Entry.JOB_SERVICE: "任務服務 POST /api/photos",
     Entry.PACKAGER: "打包服務 POST /api/packages",
 }
-# 任務服務收到格式錯誤的 body 時，回應 body 的 error 文字
-JOB_SERVICE_MALFORMED_BODY_ERROR = "這次送出的內容無法處理，請重新整理頁面後再試一次。"
-# 打包服務收到格式錯誤的 body 時，回應 body 的 error 文字
+# 任務服務收到格式錯誤的 body 時，回應 body 的 error 文字（還沒有接上錯誤代碼）：回應時在後面接「（錯誤代碼：N）」
+JOB_SERVICE_MALFORMED_BODY_MESSAGE = "這次送出的內容無法處理，請重新整理頁面後再試一次。"
+# 打包服務收到格式錯誤的 body 時，回應 body 的 error 文字：沒有錯誤代碼
 PACKAGER_MALFORMED_BODY_ERROR = "請求內容格式錯誤，請檢查輸入後再試一次。"
-# 每個入口收到格式錯誤的 body 時，回應 body 的 error 文字：兩條路由各有固定的一句，都不帶請求裡的任何文字
-MALFORMED_BODY_ERRORS = {
-    Entry.JOB_SERVICE: JOB_SERVICE_MALFORMED_BODY_ERROR,
-    Entry.PACKAGER: PACKAGER_MALFORMED_BODY_ERROR,
-}
+# 重複的成員名稱情境（spec 的「Reject repeated member names only where the route asks for it」）用的文章網址
+REPEATED_ARTICLE_URL = "https://blog.naver.com/user/12345"
+# 任務服務的本文：blog_url 寫了兩次，值相同；任務服務的路由拒絕重複的名稱，不論值是否相同
+REPEATED_BLOG_URL_BODY_TEXT = f'{{"blog_url": "{REPEATED_ARTICLE_URL}", "blog_url": "{REPEATED_ARTICLE_URL}"}}'
+# 打包服務的本文：job_id 寫了兩次，值不同；打包服務照舊接受，以最後一個為準
+REPEATED_JOB_ID_BODY_TEXT = '{"job_id": "first", "job_id": "second"}'
 # 空 body 視同空物件時，打包服務回應 body 的 error 文字：沒有 job_id，不是請求內容格式錯誤
 MISSING_JOB_ID_ERROR = "缺少 job_id 參數"
 # 任務不存在時，打包服務回應 body 的 error 文字
@@ -78,42 +81,47 @@ BASE64_BODY_TEXT = base64.b64encode(JOB_ID_BODY_TEXT.encode("utf-8")).decode("as
 
 
 class RawBodyCase(NamedTuple):
-    """一種該被拒絕的原始 body：白話說明、body 文字，以及事件是否標成 base64"""
+    """一種該被拒絕的原始 body：白話說明、body 文字、任務服務回的錯誤代碼，以及事件是否標成 base64"""
 
     # 這種 body 的白話說明：subTest 失敗時用它辨認是哪一種
     description: str
     # 原樣放進事件 body 欄位的文字，不經過 json.dumps
     body_text: str
+    # 任務服務收到這種 body 時回的錯誤代碼，依 spec 範例表「rejected body texts」的「Job service code」欄；
+    # 打包服務的訊息不帶代碼，所以這個欄位只給任務服務用
+    job_service_error_code: int
     # 事件的 isBase64Encoded 是否設為 True
     is_base64: bool = False
 
 
-# 該被拒絕的 12 種 body，對應 spec 範例表「rejected body texts」的每一列
+# 該被拒絕的 13 種 body，對應 spec 範例表「rejected body texts」的每一列，每一列帶任務服務的錯誤代碼
 REJECTED_BODY_CASES = (
-    # 缺了結尾的殘缺 JSON
-    RawBodyCase("不是合法 JSON 的殘缺文字", "{"),
-    # 合法 JSON，但是陣列不是物件
-    RawBodyCase("JSON 陣列，不是物件", "[]"),
-    # 合法 JSON，但是字串不是物件
-    RawBodyCase("JSON 字串，不是物件", '"abc"'),
-    # 合法 JSON，但是數字不是物件
-    RawBodyCase("JSON 數字，不是物件", "1"),
-    # 合法 JSON，但是 null 不是物件
-    RawBodyCase("JSON null，不是物件", "null"),
-    # 巢狀深度超過 JSON 解析器能接受的上限，解析器自己就會報錯
-    RawBodyCase("巢狀深度超過解析器上限", DEEPLY_NESTED_BODY_TEXT),
-    # base64 文字：就算事件標成 base64，後端也不解碼，文字本身不是 JSON
-    RawBodyCase("事件標成 base64 的文字", BASE64_BODY_TEXT, is_base64=True),
-    # indices 裡有 NaN：標準 JSON 沒有這個常數
-    RawBodyCase("indices 含 NaN", '{"job_id": "abc", "indices": [NaN]}'),
-    # indices 裡有 Infinity：標準 JSON 沒有這個常數
-    RawBodyCase("indices 含 Infinity", '{"job_id": "abc", "indices": [Infinity]}'),
-    # indices 裡有 -Infinity：標準 JSON 沒有這個常數
-    RawBodyCase("indices 含 -Infinity", '{"job_id": "abc", "indices": [-Infinity]}'),
-    # indices 裡有 1e400：數值太大，解析後會變成無限大
-    RawBodyCase("indices 含 1e400（溢位成無限大）", '{"job_id": "abc", "indices": [1e400]}'),
-    # indices 以外的欄位也有 NaN：檢查不能只看 indices
-    RawBodyCase("blog_url 是 NaN", '{"blog_url": NaN}'),
+    # 缺了結尾的殘缺 JSON：不是合法 JSON（2011）
+    RawBodyCase("不是合法 JSON 的殘缺文字", "{", 2011),
+    # 合法 JSON，但是陣列不是物件（2013）
+    RawBodyCase("JSON 陣列，不是物件", "[]", 2013),
+    # 合法 JSON，但是字串不是物件（2013）
+    RawBodyCase("JSON 字串，不是物件", '"abc"', 2013),
+    # 合法 JSON，但是數字不是物件（2013）
+    RawBodyCase("JSON 數字，不是物件", "1", 2013),
+    # 合法 JSON，但是 null 不是物件（2013）
+    RawBodyCase("JSON null，不是物件", "null", 2013),
+    # 巢狀深度超過 JSON 解析器能接受的上限：任務服務在解析之前就先因為 20007 位元組超過 16384 而拒絕（2002）
+    RawBodyCase("巢狀深度超過解析器上限", DEEPLY_NESTED_BODY_TEXT, 2002),
+    # base64 文字：就算事件標成 base64，後端也不解碼，文字本身不是 JSON；任務服務一律拒絕標成 base64 的本文（2003）
+    RawBodyCase("事件標成 base64 的文字", BASE64_BODY_TEXT, 2003, is_base64=True),
+    # indices 裡有 NaN：標準 JSON 沒有這個常數（2011）
+    RawBodyCase("indices 含 NaN", '{"job_id": "abc", "indices": [NaN]}', 2011),
+    # indices 裡有 Infinity：標準 JSON 沒有這個常數（2011）
+    RawBodyCase("indices 含 Infinity", '{"job_id": "abc", "indices": [Infinity]}', 2011),
+    # indices 裡有 -Infinity：標準 JSON 沒有這個常數（2011）
+    RawBodyCase("indices 含 -Infinity", '{"job_id": "abc", "indices": [-Infinity]}', 2011),
+    # indices 裡有 1e400：打包服務讀成無限大而拒絕；任務服務把它讀成精確的十進位數，本文合格，改因為有 blog_url 以外的成員而拒絕（2015）
+    RawBodyCase("indices 含 1e400（溢位成無限大）", '{"job_id": "abc", "indices": [1e400]}', 2015),
+    # indices 以外的欄位也有 NaN：檢查不能只看 indices（2011）
+    RawBodyCase("blog_url 是 NaN", '{"blog_url": NaN}', 2011),
+    # 頂層數字寫到小數點就結束：兩條路由都當成不是合法 JSON（2011）
+    RawBodyCase("頂層數字在小數點後面被截斷", "1.", 2011),
 )
 
 # 落單的代理字元在 body 文字裡的樣子：反斜線加 ud800，共 6 個 ASCII 字元（Python 字面值要寫成兩條反斜線），
@@ -175,6 +183,10 @@ LONE_SURROGATE_CASES = (
     SurrogateCase("落單代理字元藏在 3000 層巢狀陣列裡", Entry.PACKAGER, NESTED_SURROGATE_BODY_TEXT),
 )
 
+# 任務服務收到重複的成員名稱時回的錯誤代碼：同一個物件裡有重複的成員名稱
+REPEATED_MEMBER_NAME_ERROR_CODE = 2014
+# 任務服務收到落單代理字元（跳脫文字）時回的錯誤代碼：無法以 UTF-8 表示的文字；打包服務的訊息不帶代碼，這個值對它沒有作用
+LONE_SURROGATE_ERROR_CODE = 2017
 # 解析後的任務編號：中文、韓文與 emoji，😀 直接寫實際的字元（一個合法字元，不是兩個落單代理字元）
 UNICODE_JOB_ID = "中文한글😀"
 # 😀 在 body 文字裡的跳脫對：兩個 6 字元的 ASCII 跳脫連在一起，合起來是一個合法字元，不該被拒絕
@@ -183,6 +195,21 @@ VALID_PAIR_ESCAPE = "\\ud83d\\ude00"
 VALID_PAIR_BODY_TEXT = '{"job_id": "中文한글' + VALID_PAIR_ESCAPE + '"}'
 # 打包服務請任務服務取得可打包任務時，同步呼叫的請求內容裡的操作名稱
 GET_PACKAGEABLE_OPERATION = "get_packageable"
+
+
+def malformed_body_error(entry: Entry, job_service_error_code: int | None) -> str:
+    """組出指定入口收到格式錯誤的 body 時，回應 body 的 error 文字
+
+    任務服務的訊息是固定的說明加上「（錯誤代碼：N）」，打包服務的訊息固定，不帶代碼。
+
+    Args:
+        entry: 送出請求的入口，只能是任務服務或打包服務
+        job_service_error_code: 任務服務預期回的錯誤代碼；入口是打包服務時不使用，可以是 None
+    """
+    if entry is Entry.PACKAGER:
+        return PACKAGER_MALFORMED_BODY_ERROR
+    assert job_service_error_code is not None, "任務服務的拒絕一定要指定預期的錯誤代碼"
+    return f"{JOB_SERVICE_MALFORMED_BODY_MESSAGE}（錯誤代碼：{job_service_error_code}）"
 
 
 def raw_body_event(entry: Entry, body_text: str | None, *, is_base64: bool = False) -> dict:
@@ -253,18 +280,19 @@ class MalformedRequestBodyTests(unittest.TestCase):
             "格式錯誤的請求不應建立任何 AWS client",
         )
 
-    def _assert_malformed_body_rejection(self, entry: Entry, response: dict):
+    def _assert_malformed_body_rejection(self, entry: Entry, response: dict, job_service_error_code: int | None = None):
         """確認回應是這條路由「請求內容格式錯誤」的 400，本文能以 UTF-8 嚴格編碼，而且後端完全沒有碰 AWS
 
         Args:
             entry: 送出請求的入口，決定預期的 error 文字
             response: 後端的回應
+            job_service_error_code: 入口是任務服務時，預期接在訊息後面的錯誤代碼；入口是打包服務時不使用
         """
         self.assertEqual(response["statusCode"], 400, "格式錯誤的 body 應回 400")
         self.assertEqual(
             response_body(response),
-            {"error": MALFORMED_BODY_ERRORS[entry]},
-            "回應只能有這條路由固定的錯誤文字，不帶請求裡的任何內容",
+            {"error": malformed_body_error(entry, job_service_error_code)},
+            "回應只能有這條路由固定的錯誤文字（任務服務另外接上錯誤代碼），不帶請求裡的任何內容",
         )
         self.assertEqual(
             response["headers"],
@@ -321,7 +349,9 @@ class MalformedRequestBodyTests(unittest.TestCase):
     # spectra-scenario: backend-api-routes / Reject a body that is not a standard JSON object
     # spectra-scenario: backend-api-routes / Reject a body that is not a standard JSON object / rejected body texts
     def test_non_standard_json_object_bodies_are_rejected_with_400_by_both_routes(self):
-        """12 種不是標準 JSON 物件的 body，分別送給任務服務與打包服務，都回各自固定的 400，且完全不碰 AWS"""
+        """13 種不是標準 JSON 物件的 body，分別送給任務服務與打包服務，都回各自固定的 400
+        （任務服務的訊息帶範例表那一列的錯誤代碼，打包服務的訊息不帶），且完全不碰 AWS
+        """
         for case in REJECTED_BODY_CASES:
             for entry in ENTRIES_UNDER_TEST:
                 with self.subTest(f"{case.description}／{ROUTE_LABELS[entry]}"):
@@ -331,12 +361,14 @@ class MalformedRequestBodyTests(unittest.TestCase):
 
                     response = self._send(entry, event)
 
-                    self._assert_malformed_body_rejection(entry, response)
+                    self._assert_malformed_body_rejection(entry, response, case.job_service_error_code)
 
     # spectra-scenario: backend-api-routes / Reject a lone surrogate anywhere in the body
     # spectra-scenario: backend-api-routes / Reject a lone surrogate anywhere in the body / where the lone surrogate sits
     def test_lone_surrogate_anywhere_in_the_body_is_rejected_with_400(self):
-        """五種落單代理字元（ud800 跳脫）的位置，各自送給 spec 指定的路由，都回 400，不寫任何東西、不呼叫任何函式"""
+        """五種落單代理字元（ud800 跳脫）的位置，各自送給 spec 指定的路由，都回 400，不寫任何東西、不呼叫任何函式；
+        任務服務的訊息帶 2017
+        """
         for case in LONE_SURROGATE_CASES:
             with self.subTest(case.description):
                 # 每一次請求都換一組全新的替身，前一次留下的紀錄才不會干擾這一次的斷言
@@ -353,7 +385,44 @@ class MalformedRequestBodyTests(unittest.TestCase):
 
                 response = self._send(case.entry, event)
 
-                self._assert_malformed_body_rejection(case.entry, response)
+                self._assert_malformed_body_rejection(case.entry, response, LONE_SURROGATE_ERROR_CODE)
+
+    # spectra-scenario: backend-api-routes / Reject repeated member names only where the route asks for it
+    def test_repeated_member_names_are_rejected_only_by_the_job_service_route(self):
+        """同一個本文裡重複的成員名稱：任務服務的路由回 400 與 2014、不呼叫任何函式；
+        打包服務的路由照舊接受，以最後一個為準（向任務服務取得 job_id 是 second 的可打包任務，任務不存在回 404）
+        """
+        # 任務服務：blog_url 寫了兩次（值相同），仍然拒絕；不碰 S3、不派送、不同步呼叫任何函式
+        job_service_event = raw_body_event(Entry.JOB_SERVICE, REPEATED_BLOG_URL_BODY_TEXT)
+
+        job_service_response = self._send(Entry.JOB_SERVICE, job_service_event)
+
+        self._assert_malformed_body_rejection(Entry.JOB_SERVICE, job_service_response, REPEATED_MEMBER_NAME_ERROR_CODE)
+
+        # 打包服務：job_id 寫了兩次（值不同），以最後一個 second 為準，向任務服務查 second，任務不存在
+        packager_event = raw_body_event(Entry.PACKAGER, REPEATED_JOB_ID_BODY_TEXT)
+
+        packager_response = self._send(Entry.PACKAGER, packager_event)
+
+        self.assertEqual(packager_response["statusCode"], 404, "打包服務不拒絕重複的名稱，任務不存在才回 404")
+        self.assertEqual(
+            response_body(packager_response),
+            {"error": JOB_NOT_FOUND_ERROR},
+            "回應應是任務不存在，不是請求內容格式錯誤",
+        )
+        sync_invocations = self.backend.lambda_client.sync_invocations
+        self.assertEqual(
+            [invocation.function_name for invocation in sync_invocations],
+            [JOB_SERVICE_FUNCTION_NAME],
+            "任務服務的路由沒有呼叫任何函式，所以同步呼叫只有打包服務向任務服務的那一次",
+        )
+        self.assertEqual(
+            sync_invocations[0].payload,
+            {"op": GET_PACKAGEABLE_OPERATION, "job_id": "second"},
+            "打包服務應向任務服務取得 second 的可打包任務，不是 first",
+        )
+        self.assertEqual(self.backend.s3.written_keys(), [], "任務不存在時不應寫入任何 S3 物件")
+        self.assertEqual(self.backend.lambda_client.invocations, [], "任務不存在時不應派送任何非同步 worker")
 
     # spectra-scenario: backend-api-routes / Accept text with a valid surrogate pair
     def test_valid_surrogate_pair_passes_the_check_and_reaches_the_job_service(self):
