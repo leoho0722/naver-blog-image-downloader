@@ -7,12 +7,16 @@ import { describe, expect, it } from "vitest";
  * TypeScript 的範圍：
  * - 頂層的常數與變數、函式（含 React 元件與 hook，以及 export default memo(function ...) 這類包起來的元件）、
  *   class、interface、type、enum，上方各一則 /** *\/ 註解；
- *   // 與 /* *\/ 註解不算，和宣告之間隔了空行的 /** *\/ 註解（通常是整個檔案的說明）也不算。
- * - class 的每個方法與屬性、enum 的每個成員、interface 與 type 的每個欄位（含欄位型別裡巢狀的物件型別）也各一則。
+ *   // 與 /* *\/ 註解、內容空白的 /** *\/，以及和宣告之間隔了空行的 /** *\/ 註解（通常是整個檔案的說明）都不算。
+ * - class 的每個方法與屬性、enum 的每個成員、interface 與 type 的每個欄位也各一則；
+ *   欄位型別裡巢狀的物件型別（包括陣列、泛型參數、tuple 與函式型別的參數裡的）也算。
  * - 一個 const／let 一次宣告多個名稱（例如 const a = 1, b = 2 或解構出兩個以上的名稱）時，一則註解會同時說明它們，所以也算缺漏。
  * - 函式裡宣告的 interface、type、class、enum 要檢查；函式裡的變數與函式（和 Go、Python 一樣算區域變數）不檢查。
  *
- * 一則註解同時說明兩個名稱的寫法這裡抓不到，要靠審查。
+ * 這裡抓不到、要靠審查的寫法：
+ * - 一則註解同時說明兩個名稱。
+ * - 頂層 if 區塊裡的宣告，以及 namespace A.B 這種用點號連寫的 namespace 裡的宣告。
+ * 另外，註解和前一個符號寫在同一行（例如 { /** a *\/ a: string }）時會被當成缺漏；Prettier 排版後的程式不會這樣寫。
  * 檔案以 Vite 的 import.meta.glob 讀成文字（不需要 Node 的 fs），再以 TypeScript 編譯器 API 解析。
  */
 
@@ -49,7 +53,10 @@ function hasJsDoc(node: ts.Node, text: string): boolean {
     const comment = text.slice(range.pos, range.end);
     return (
       comment.startsWith("/**") &&
-      comment.replace(/^\/\*\*|\*\/$|^\s*\*/gm, "").trim() !== "" &&
+      comment
+        .slice("/**".length, -"*/".length)
+        .replace(/^\s*\*/gm, "")
+        .trim() !== "" &&
       !/\n[ \t]*\r?\n/.test(text.slice(range.end, node.getStart()))
     );
   });
@@ -114,23 +121,19 @@ function findMissingComments(fileName: string, text: string): MissingComment[] {
     found.push({ line: line + 1, kind: kindName, name });
   };
 
-  /** 檢查型別裡巢狀的物件型別（陣列、聯集、交集裡的也算）的每個欄位 */
-  const checkTypeNode = (typeNode: ts.TypeNode | undefined, owner: string) => {
+  /**
+   * 檢查型別裡巢狀的物件型別的每個欄位：陣列、聯集、交集、泛型參數（例如 Record<string, {...}>）、
+   * tuple 與函式型別的參數裡的物件型別都算
+   */
+  const checkTypeNode = (typeNode: ts.Node | undefined, owner: string) => {
     if (!typeNode) {
       return;
     }
     if (ts.isTypeLiteralNode(typeNode)) {
       checkMembers(typeNode.members, "type 欄位", owner);
-    } else if (ts.isArrayTypeNode(typeNode)) {
-      checkTypeNode(typeNode.elementType, owner);
-    } else if (
-      ts.isUnionTypeNode(typeNode) ||
-      ts.isIntersectionTypeNode(typeNode)
-    ) {
-      typeNode.types.forEach((member) => checkTypeNode(member, owner));
-    } else if (ts.isParenthesizedTypeNode(typeNode)) {
-      checkTypeNode(typeNode.type, owner);
+      return;
     }
+    ts.forEachChild(typeNode, (child) => checkTypeNode(child, owner));
   };
 
   /** 檢查 class、interface、type、enum 的每個成員，以及成員型別裡巢狀的物件型別 */
@@ -235,10 +238,13 @@ function findMissingComments(fileName: string, text: string): MissingComment[] {
     }
   };
 
-  /** 走訪函式裡的宣告：型別與 class 要檢查，變數與函式不檢查 */
+  /**
+   * 走訪函式裡的宣告：型別與 class 要檢查，變數與函式不檢查。
+   * 檢查完一個型別或 class 之後仍繼續往裡面走，class 方法裡再宣告的型別也查得到
+   */
   const visitLocal = (node: ts.Node, insideFunction: boolean) => {
-    if (insideFunction && checkTypeDeclaration(node, true)) {
-      return;
+    if (insideFunction) {
+      checkTypeDeclaration(node, true);
     }
     const entersFunction = ts.isFunctionLike(node);
     ts.forEachChild(node, (child) =>
@@ -343,6 +349,34 @@ export default memo(function Wrapped() {
 /** 這段是檔案說明，和下一行的宣告隔了空行 */
 
 const afterBlankLine = 7;
+
+/**
+ */
+function multiLineEmptyJsDoc() {}
+
+/** WithGeneric 有自己的註解 */
+type WithGeneric = {
+  /** map 有自己的註解 */
+  map: Record<string, { bareInRecord: string }>;
+  /** pair 有自己的註解 */
+  pair: [{ bareInTuple: string }];
+  /** callback 有自己的註解 */
+  callback: (argument: { bareInParameter: string }) => void;
+};
+
+/** host 有自己的註解 */
+function host() {
+  /** Local 有自己的註解 */
+  class Local {
+    /** method 有自己的註解 */
+    method() {
+      interface Deep {
+        /** value 有自己的註解 */
+        value: string;
+      }
+    }
+  }
+}
 `;
     const found = findMissingComments("sample.ts", source).map(
       (missing) => `${missing.line} ${missing.kind} ${missing.name}`,
@@ -368,6 +402,11 @@ const afterBlankLine = 7;
       "59 interface 欄位 Window.bareGlobal",
       "63 函式 Wrapped",
       "69 變數 afterBlankLine",
+      "73 函式 multiLineEmptyJsDoc",
+      "78 type 欄位 WithGeneric.map.bareInRecord",
+      "80 type 欄位 WithGeneric.pair.bareInTuple",
+      "82 type 欄位 WithGeneric.callback.bareInParameter",
+      "91 函式內的 interface Deep",
     ]);
   });
 });
