@@ -44,8 +44,9 @@ complete 與 fail 通常以非同步呼叫送來，呼叫端收不到回傳值�
   沒有這行，worker 的結果為什麼沒寫進去就查不到：非同步呼叫的函式正常結束，Lambda 不會重送。
 - 以函式錯誤結束（連續 3 次被搶先的 JobConflictError，或 S3 的 AccessDenied、SlowDown 這類規則以外的例外）：
   {"event": "job_result_failed", "op": <op>, "job_id": <job_id>, "error_type": <例外的類別名稱>}，
-  印完再讓同一個例外原樣往外拋，這時不印 job_result_ignored。模板沒有設定 EventInvokeConfig，
-  Lambda 對非同步事件重試用完後直接丟棄事件，日誌原本只剩不含任務 ID 的 traceback，所以要在這裡補上任務 ID。
+  印完再讓同一個例外原樣往外拋，這時不印 job_result_ignored。模板的 JobServiceEventInvokeConfig 設定非同步事件
+  最多再重試 2 次、在佇列最多待 480 秒，重試用完或待太久的事件直接丟棄（沒有失敗時的轉送目的地），
+  日誌原本只剩不含任務 ID 的 traceback，所以要在這裡補上任務 ID。
 - job_id 兩種紀錄都只在請求的 job_id 是字串時才有（空字串也算字串）。其他操作（包括 save_extraction_log）的錯誤與例外
   都不印這兩種紀錄。save_extraction_log 的 S3 錯誤不攔截，讓這次呼叫以函式錯誤結束，由呼叫端自己記錄。
 
@@ -53,7 +54,8 @@ complete 與 fail 通常以非同步呼叫送來，呼叫端收不到回傳值�
 event = "job_result_ignored" and op = "complete" and parser = "ai"
 and (reason = "expired" or (reason = "not_processing" and status = "failed"))，
 以及 event = "job_result_failed" and op = "complete"，再加上任務服務的 Lambda 指標 Throttles、Errors、AsyncEventsDropped
-（重試用完被丟棄的事件）。status 為 completed 的 not_processing 是重複送達，不算。
+（重試用完或在佇列待滿 480 秒而被丟棄的事件；待滿 480 秒的 complete 處理的任務已逾期，不會再印 job_result_ignored）。
+status 為 completed 的 not_processing 是重複送達，不算。
 一般任務的同類紀錄（parser 是 regular；任務文件沒有 parser 欄位時記成 null）不在這個查詢裡，另外看。
 
 complete 與 fail 連續 3 次被搶先時，不轉成 unavailable，讓 JobConflictError 往外拋，這次呼叫以函式錯誤結束，

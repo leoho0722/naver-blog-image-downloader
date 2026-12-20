@@ -34,7 +34,10 @@ from jobs.errors import (
 )
 
 # 提交的新任務（create_submission）從建立到期限的秒數：建立後超過這麼久還在處理中，就視為逾期。
-# 不論 parser 是 "ai" 或 "regular" 都用這個值
+# 不論 parser 是 "ai" 或 "regular" 都用這個值。
+# 照片函式、任務服務函式與 Go 函式的非同步事件最多在佇列待這麼久（模板的 EventInvokeConfig），
+# 改這個值時要同步改 infra/photo-resources.yaml 與 infra/ai-parser.yaml，infra/contract 的合約測試會檢查兩邊相等；
+# 合約測試以文字讀取下面這一行，所以它必須單獨一行、寫成整數字面值，不加型別註記與行尾註解
 SUBMISSION_LIFETIME_SECONDS = 480
 
 # 逾期任務（AI 任務與一般任務）收斂時，條件寫入最多嘗試的次數（每次被別人搶先就重讀再試）

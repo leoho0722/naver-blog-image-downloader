@@ -140,6 +140,8 @@ Naver 部落格的 AI 照片解析服務，部署於 AWS Lambda（容器映像�
 
 被丟掉的付費結果（`complete` 送出成功，但任務服務因逾期或任務已被收斂而忽略）只看得到任務服務的日誌，見「紀錄事件」。
 
+**Lambda 重送事件的次數與期限**：上面幾處「讓 Lambda 重送」靠的是 Lambda 對非同步事件的重試，模板 `infra/ai-parser.yaml` 以 `GoEventInvokeConfig` 明確設定（Go 1.0.12 起，change `set-event-invoke-config`）：worker 回傳錯誤（含逾時被停掉）時最多再重試 2 次（和 Lambda 的預設相同），被節流時在保留時間內一直重送；事件從排進佇列起最多保留 480 秒，等於任務期限（Python `apps/backend/src/jobs/service.py` 的 `SUBMISSION_LIFETIME_SECONDS`），待滿就丟棄並算進 Go 函式的 `AsyncEventsDropped`。事件在任務建立之後才派送，所以待滿 480 秒時任務一定已經逾期，丟掉不改變結果，任務由狀態查詢收斂成逾時失敗。改任務期限時要同步改這個設定，`infra/contract/aiparser/event_invoke_config_test.go` 會檢查兩者相等。
+
 ### 派送
 
 `LambdaDispatcher.Dispatch` 用非同步 Invoke 呼叫目前這支函式自己（`invokedFunctionARN`，保留 alias），每次只呼叫一次、停用 SDK 重試。結果分三類，只看 SDK 的錯誤代碼與 HTTP 狀態碼，不看錯誤文字，無法分類一律當成「結果不明」：
@@ -213,6 +215,7 @@ Go 有自己的版號與正式部署流程（Backend Go CD），與 Python、平
 - **部署內容**是 `apps/backend-go/`（不含 `*_test.go`、`testdata` 與 `*.md`，它們不會進到執行檔）、`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json`，改了任何一個都要 bump `apps/backend-go/VERSION` 才會上線（沒 bump 時 Backend Go CD 只輸出 notice 略過）。
 - **Go 改經任務服務分兩個 PR，必須依序合併**（細節、預覽變更清單的指令與回復方式見 [`infra/README.md`](../../infra/README.md) 的「Go 改經任務服務的部署順序（兩個 PR）」）。目前的狀態：兩個 PR 都已正式部署並確認。第一個 PR（Go 1.0.7）在 2026-12-16 確認；第二個 PR（Go 1.0.8）收回 S3 權限（Sid `ReadAndWriteJobObjects` 與 `CheckJobObjectExistence`）與 `S3_BUCKET_NAME`，在 2026-12-17 確認。第一個 PR 當時給 Go 角色呼叫任務服務的權限（Sid `InvokeJobService`）與環境變數 `JOB_SERVICE_FUNCTION_NAME`，並暫時保留 S3 權限與 `S3_BUCKET_NAME`；第二個 PR 要等第一個 PR 正式部署並確認、再過至少 6 分鐘（Go 函式逾時 360 秒）才合併。原因：同一次 stack 更新裡，函式的程式與角色的權限不保證同時生效，部署當下還在執行的舊 worker 會直接寫 `jobs/`。
 - **回復的限制**（見 `infra/README.md` 的「回復的下限」）：兩個 PR 的回復順序不能反，先 revert 第二個 PR 再 revert 第一個（只 revert 第一個 PR 時，舊程式會在沒有 S3 權限的模板上讀寫 `jobs/` 而失敗）。目前的模板不能搭配早於 Go 1.0.7 的映像，那些映像直接讀寫 `jobs/`，沒有 S3 權限會失敗（推論，未實測）；要回到 1.0.7 以前，要取舊 tag 的模板，才會拿回 S3 權限。回到 1.0.7 或之後的 Go 映像，用目前的模板即可。另外，Go 1.0.7 起，**後端（Python）不能回復到 `backend-v2.3.2` 之前**：`backend-v2.3.0` 以前沒有任務服務的寫入操作，Go 的 AI 提交會全部回 503，非同步送出的 `complete`、`fail` 也會被默默丟掉；`backend-v2.3.1` 雖然有寫入操作，但不印 `job_result_failed`，`job_result_ignored` 在 `not_processing` 時也不帶 `status`，被丟掉的付費結果查不出來。
+- **非同步呼叫設定**（Go 1.0.12，change `set-event-invoke-config`，#203）：`infra/ai-parser.yaml` 新增 `GoEventInvokeConfig`（設定見「背景 worker」最後一段），正式環境的變更清單預期是 `GoEventInvokeConfig` 為 Add、`GoFunction` 為 Modify（映像），沒有 `Replacement: True`。兩個 CloudFormation 執行角色要先能管理非同步呼叫設定，也就是帳戶基礎 stack 要先部署（第一個 PR #217 合併後在本機部署），順序與確認方式見 [`infra/README.md`](../../infra/README.md) 的「非同步呼叫設定的部署」。回復照「標準回復」revert 後 bump Go patch：設定沒有刪除政策，revert 部署後就從函式上移除，回到 Lambda 的預設（重試 2 次、事件最多保留 6 小時）。
 - Go 要在後端 `backend-v2.3.2`（含六個寫入操作）之後才能上線，`prod-ai-parser` 也匯入 `prod-photo-resources` 的 `prod-JobServiceFunctionArn`，所以建立順序是 `photo-storage` → `photo-resources` → `ai-parser` → `api-gateway`。
 
 ## 測試

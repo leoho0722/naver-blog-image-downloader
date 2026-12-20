@@ -15,6 +15,9 @@
 //   - deletion.go：刪除政策分類表與檢查；photo-resources、photo-storage、API Gateway 與 AI 解析器四份模板共用同一張表，只在這裡維護。
 //   - account_ids.go：模板與參數檔不可以寫死 12 位數帳號 ID 的偵測。
 //   - retired_whats_new.go：已移除的 What's New 痕跡偵測。
+//   - python_constant.go：以文字從 Python 原始碼讀出整數常數 (ReadPythonIntegerConstant，不執行 Python)；
+//     shared 與 aiparser 用它讀 Python 後端的期限常數，和模板裡的數字對照。
+//   - event_age.go：Lambda 非同步呼叫設定的事件最長保留時間要等於工作期限的比較 (CheckEventAgeMatchesLifetime)，shared 與 aiparser 共用。
 //
 // 這些檢查邏輯都不依賴 testing：以回傳值、錯誤或問題清單提供，由各子套件的 helpers_test.go 接上 testing.T 讓測試失敗。
 // 所以修改根套件的檢查邏輯會同時影響多個子套件，Backend CI、Backend Go CI、Platform CI 與 Infra CI 的觸發路徑都包含根套件的檔案，任何一條線都會跑到。

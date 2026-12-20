@@ -3,7 +3,6 @@ package shared
 import (
 	"fmt"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,83 +20,6 @@ const (
 	// 留給 Lambda 非同步呼叫的排隊與冷啟動，讓正常完成的打包不會被狀態查詢誤判成逾期。
 	minimumLifetimeMarginSeconds = 60
 )
-
-var (
-	// packageLifetimeLinePattern 比對「寫法正確」的設定行：從行首開始 (不縮排)、等號兩邊各一個空格、值是沒有前導零的十進位整數、行尾沒有任何東西。
-	// 括號裡抓到的是整數的文字。這是 Python 打包規則與這個測試約定好的唯一寫法。
-	packageLifetimeLinePattern = regexp.MustCompile("^" + regexp.QuoteMeta(packageLifetimeConstantName) + ` = (0|[1-9][0-9]*)$`)
-	// packageLifetimeAssignmentPattern 比對「看起來在設定這個常數」的行，不論寫法對不對：
-	// 可以有縮排，接著是常數名稱，再接型別註記的冒號、等號或增量指定 (例如 +=)；兩個等號 (比較) 與名稱只是開頭相同的其他常數都不算。
-	// 它用來在讀不到正確設定行時指出是哪一行寫錯，也用來發現同一個常數被設定了不只一次。
-	packageLifetimeAssignmentPattern = regexp.MustCompile(`^\s*` + regexp.QuoteMeta(packageLifetimeConstantName) + `\s*(?::|(?:\*\*|//|<<|>>|[-+*/%@&|^])?=(?:[^=]|$))`)
-)
-
-// sourceLine 是原始碼檔案裡的一行，錯誤訊息用它指出是哪一行。
-type sourceLine struct {
-	// Number 是這一行在檔案裡的行號 (從 1 開始)。
-	Number int
-	// Text 是這一行的文字 (已去掉行尾的換行字元)。
-	Text string
-}
-
-// describeSourceLines 把幾行原始碼整理成一句話 (例如「第 3 行 `...`、第 9 行 `...`」)，只用在失敗訊息。
-func describeSourceLines(lines []sourceLine) string {
-	descriptions := make([]string, 0, len(lines))
-	for _, line := range lines {
-		descriptions = append(descriptions, fmt.Sprintf("第 %d 行 `%s`", line.Number, line.Text))
-	}
-	return strings.Join(descriptions, "、")
-}
-
-// readPackageLifetimeSeconds 逐行讀 Python 原始碼 source，取出常數 packageLifetimeConstantName 的整數值 (不執行 Python)。
-// sourceName 只用在錯誤訊息 (例如 apps/backend/src/packager/service.py)，不會去讀這個檔案。
-// 檔案裡必須剛好有一行寫成 `PACKAGE_LIFETIME_SECONDS = <整數>` (見 packageLifetimeLinePattern)，而且沒有任何其他行也在設定這個常數；
-// 這樣測試讀到的值才一定就是 Python 實際使用的值。
-// 以下情況都回傳錯誤，錯誤訊息一定寫出檔案 (sourceName) 與常數名稱，並說明要怎麼改：
-// 沒有寫法正確的那一行 (含值是運算式、字串、小數、帶底線或前導零的數字、行首有縮排、帶型別註記或行尾註解)、
-// 有不只一行在設定這個常數 (含其中一行寫法不對)，以及數字大到放不進整數。
-//
-// 這個函式不接 testing.T、也不讀檔，樣本測試可以直接用內嵌的字串檢查它。
-// 讀得到時回傳期限秒數；讀不到時回傳 0 與說明原因的錯誤。
-func readPackageLifetimeSeconds(sourceName string, source []byte) (int, error) {
-	// settingLines 是所有看起來在設定這個常數的行 (依檔案順序)，exactLines 是其中寫法正確的行。
-	var settingLines []sourceLine
-	var exactLines []sourceLine
-	for index, rawLine := range strings.Split(string(source), "\n") {
-		line := sourceLine{Number: index + 1, Text: strings.TrimSuffix(rawLine, "\r")}
-		switch {
-		case packageLifetimeLinePattern.MatchString(line.Text):
-			settingLines = append(settingLines, line)
-			exactLines = append(exactLines, line)
-		case packageLifetimeAssignmentPattern.MatchString(line.Text):
-			settingLines = append(settingLines, line)
-		}
-	}
-
-	fix := fmt.Sprintf("請在 %s 寫一行 `%s = <秒數>` (例如 `%s = 180`)，常數要獨立一行、行首不縮排、值是單純的整數 (不加型別註記與行尾註解，也不寫運算式)；"+
-		"真的要改常數名稱，請同步修改 infra/contract/shared/package_lifetime_test.go 的 packageLifetimeConstantName",
-		sourceName, packageLifetimeConstantName, packageLifetimeConstantName)
-
-	if len(exactLines) == 0 {
-		detail := ""
-		if len(settingLines) > 0 {
-			detail = "檔案裡有這些行看起來在設定它，但寫法不符：" + describeSourceLines(settingLines) + "。"
-		}
-		return 0, fmt.Errorf("%s 讀不到常數 %s：打包期限是從這個檔案裡的 %s 這一行讀出來的，卻找不到寫法正確的那一行。%s%s",
-			sourceName, packageLifetimeConstantName, packageLifetimeConstantName, detail, fix)
-	}
-	if len(settingLines) > 1 {
-		return 0, fmt.Errorf("%s 有 %d 行都在設定常數 %s：%s。無法確定哪一行才是 Python 實際使用的期限，請只留下一行設定。%s",
-			sourceName, len(settingLines), packageLifetimeConstantName, describeSourceLines(settingLines), fix)
-	}
-
-	seconds, err := strconv.Atoi(packageLifetimeLinePattern.FindStringSubmatch(exactLines[0].Text)[1])
-	if err != nil {
-		return 0, fmt.Errorf("%s 的常數 %s (第 %d 行 `%s`) 的數字太大，無法當成期限秒數讀取 (%w)。%s",
-			sourceName, packageLifetimeConstantName, exactLines[0].Number, exactLines[0].Text, err, fix)
-	}
-	return seconds, nil
-}
 
 // parsePackagerTimeoutSeconds 把打包服務函式的 Timeout (模板化簡後是字串，例如 "120") 轉成整數秒數。
 // 值不是字串、不是整數，或不是正數時回傳 0 與說明原因的錯誤 (Lambda 的 Timeout 至少 1 秒)，這樣模板被改成奇怪的寫法時測試會明確失敗，而不是拿錯的數字去比較。
@@ -154,7 +76,7 @@ func TestPackageLifetimeOutlastsPackagerTimeout(t *testing.T) {
 		t.Fatalf("讀取 %s 失敗 (要從裡面讀常數 %s)：%v；請確認檔案還在，搬位置或改名時請同步修改 infra/contract/shared/package_lifetime_test.go 的 packageLifetimeSourceFile",
 			packageLifetimeSourceFile, packageLifetimeConstantName, err)
 	}
-	lifetimeSeconds, err := readPackageLifetimeSeconds(packageLifetimeSourceFile, source)
+	lifetimeSeconds, err := contract.ReadPythonIntegerConstant(packageLifetimeSourceFile, packageLifetimeConstantName, source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,12 +180,12 @@ func TestPackageLifetimeExamples(t *testing.T) {
 			source:           pythonSource("PACKAGE_LIFETIME_SECONDS = 3 * 60"),
 			timeoutSeconds:   120,
 			wantFailure:      true,
-			wantMessageParts: []string{"apps/backend/src/packager/service.py", "PACKAGE_LIFETIME_SECONDS", "PACKAGE_LIFETIME_SECONDS = <秒數>"},
+			wantMessageParts: []string{"apps/backend/src/packager/service.py", "PACKAGE_LIFETIME_SECONDS", "`PACKAGE_LIFETIME_SECONDS = <整數>`"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			lifetimeSeconds, err := readPackageLifetimeSeconds(packageLifetimeSourceFile, []byte(tc.source))
+			lifetimeSeconds, err := contract.ReadPythonIntegerConstant(packageLifetimeSourceFile, packageLifetimeConstantName, []byte(tc.source))
 			if err == nil {
 				err = checkPackageLifetime(lifetimeSeconds, tc.timeoutSeconds)
 			}
@@ -283,233 +205,6 @@ func TestPackageLifetimeExamples(t *testing.T) {
 			}
 		})
 	}
-}
-
-// spectra-scenario: backend-image-packaging / Compare the package lifetime with the function timeout
-// spectra-scenario: backend-image-packaging / Compare the package lifetime with the function timeout / lifetime and timeout
-//
-// TestReadPackageLifetimeSeconds 以內嵌的 Python 原始碼樣本確認 readPackageLifetimeSeconds：
-// 寫法正確的那一行 (含夾在註解與其他程式之間、Windows 換行、沒有結尾換行、名稱只是開頭相同的其他常數、用兩個等號的比較) 讀得到整數值；
-// 沒有那一行、被註解掉、只有使用處、有不只一行在設定、值不是單純的整數 (運算式、字串、小數、帶底線或前導零、負數、十六進位、函式呼叫、數字太大)、
-// 行首有縮排、帶型別註記、帶行尾註解、等號旁沒有空格、增量指定都讀不到，而且失敗訊息要寫出檔案、常數名稱與改法；
-// 最後一個子測試讀真實的 apps/backend/src/packager/service.py，確認讀到的期限是正數，所以 service.py 被改壞時，這個測試會指出是哪裡壞了。
-func TestReadPackageLifetimeSeconds(t *testing.T) {
-	cases := []struct {
-		// name 是子測試的名稱，失敗時用來分辨是哪一個樣本。
-		name string
-		// source 是樣本的 Python 原始碼。
-		source string
-		// want 是預期讀到的期限秒數；預期讀取失敗時是 0 (失敗時要回傳 0)。
-		want int
-		// wantFailure 代表這個樣本預期讀取失敗。
-		wantFailure bool
-	}{
-		// 以下是讀得到的樣本。
-		{
-			name:        "單獨一行，值是 180",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 180"),
-			want:        180,
-			wantFailure: false,
-		},
-		{
-			name:        "夾在註解與其他程式之間，註解與使用處提到的常數名稱不算設定",
-			source:      pythonSource("# 打包從建立起算的期限（秒）", "PACKAGE_LIFETIME_SECONDS = 180", "", "    # PACKAGE_LIFETIME_SECONDS = 999 只是註解", "    expires_at = created_at + PACKAGE_LIFETIME_SECONDS"),
-			want:        180,
-			wantFailure: false,
-		},
-		{
-			name:        "Windows 換行 (行尾是 \\r\\n)",
-			source:      "PACKAGE_LIFETIME_SECONDS = 180\r\n",
-			want:        180,
-			wantFailure: false,
-		},
-		{
-			name:        "檔案最後一行沒有結尾換行",
-			source:      "PACKAGE_LIFETIME_SECONDS = 180",
-			want:        180,
-			wantFailure: false,
-		},
-		{
-			name:        "名稱只是開頭相同的另一個常數不算設定",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS_LIMIT = 300", "PACKAGE_LIFETIME_SECONDS = 180"),
-			want:        180,
-			wantFailure: false,
-		},
-		{
-			name:        "用兩個等號的比較不算設定",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 180", "PACKAGE_LIFETIME_SECONDS == 180"),
-			want:        180,
-			wantFailure: false,
-		},
-		{
-			name:        "值是 0 (讀得到，是不是夠長由期限的比較判斷)",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 0"),
-			want:        0,
-			wantFailure: false,
-		},
-
-		// 以下是讀不到的樣本。
-		{
-			name:        "空的原始碼",
-			source:      "",
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "沒有那一行 (範例表第四列的原始碼)",
-			source:      pythonSource("PACKAGE_BUSY_MESSAGE = \"打包服務忙碌中，請稍後再試。\"", "_DEFAULT_FAILED_MESSAGE = \"打包失敗\""),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "只有被註解掉的設定",
-			source:      pythonSource("# PACKAGE_LIFETIME_SECONDS = 180"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "只有使用處，沒有設定",
-			source:      pythonSource("expires_at = created_at + PACKAGE_LIFETIME_SECONDS"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "只有名稱開頭相同的另一個常數",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS_LIMIT = 180"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "兩行都寫法正確",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 180", "PACKAGE_LIFETIME_SECONDS = 180"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "一行寫法正確，另一行的值是運算式",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 180", "PACKAGE_LIFETIME_SECONDS = 3 * 60"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "一行寫法正確，另一行是增量指定",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 180", "PACKAGE_LIFETIME_SECONDS += 30"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "值是運算式 3 * 60",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 3 * 60"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "值是字串 \"180\"",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = \"180\""),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "值是函式呼叫",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = int(os.environ[\"PACKAGE_LIFETIME\"])"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "行首有縮排",
-			source:      pythonSource("    PACKAGE_LIFETIME_SECONDS = 180"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "帶型別註記",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS: int = 180"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "帶行尾註解",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 180  # 秒"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "等號旁沒有空格",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS=180"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "數字帶底線",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 1_80"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "數字有前導零",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 0180"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "值是小數",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 180.0"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "值是負數",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = -180"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "值是十六進位",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 0xB4"),
-			want:        0,
-			wantFailure: true,
-		},
-		{
-			name:        "數字大到放不進整數",
-			source:      pythonSource("PACKAGE_LIFETIME_SECONDS = 99999999999999999999999999"),
-			want:        0,
-			wantFailure: true,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := readPackageLifetimeSeconds(packageLifetimeSourceFile, []byte(tc.source))
-			if got != tc.want {
-				t.Errorf("讀到的期限應為 %d，實際是 %d", tc.want, got)
-			}
-			if !tc.wantFailure {
-				if err != nil {
-					t.Fatalf("應該讀到 %d，卻失敗：%v", tc.want, err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatalf("應該讀取失敗，卻讀到 %d", got)
-			}
-			// 失敗訊息要讓人知道是哪個檔案的哪個常數出了問題，以及該怎麼改。
-			for _, part := range []string{"apps/backend/src/packager/service.py", "PACKAGE_LIFETIME_SECONDS", "`PACKAGE_LIFETIME_SECONDS = <秒數>`"} {
-				if !strings.Contains(err.Error(), part) {
-					t.Errorf("失敗訊息應該寫出 %q，實際是：%v", part, err)
-				}
-			}
-		})
-	}
-
-	t.Run("真實的 apps/backend/src/packager/service.py", func(t *testing.T) {
-		source := readRepoText(t, packageLifetimeSourceFile)
-		seconds, err := readPackageLifetimeSeconds(packageLifetimeSourceFile, []byte(source))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if seconds <= 0 {
-			t.Errorf("%s 的 %s 應該是正數，實際是 %d", packageLifetimeSourceFile, packageLifetimeConstantName, seconds)
-		}
-	})
 }
 
 // spectra-scenario: backend-image-packaging / Compare the package lifetime with the function timeout

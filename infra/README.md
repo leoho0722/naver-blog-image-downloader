@@ -38,6 +38,7 @@
 | 了解照片函式怎麼把 `POST /api/photos` 轉送給任務服務、為什麼 API 不再接受 `action`（後端 3.0.0），或這次上線的合併門檻（`legacy_action_request`）、預覽變更清單與回復做法（Web 不能回到 `web-v1.9.0` 之前） | 模板與 stack 一覽（重點）、CI／CD 與一致性檢查（照片函式轉送提交的部署）、回復與緊急程序（回復的下限） |
 | 了解 API Gateway 怎麼直接把 `POST /api/photos` 交給任務服務（平台 1.3.1），或這次上線的前提（正式環境要先是後端 3.0.0 以後）、預覽變更清單、測試環境的演練與回復做法（後端 3.0.2 部署後平台不能回到 `platform-v1.3.1` 之前；平台 1.3.1 之後 Python 映像不能回到 `backend-v2.5.0` 之前） | API 路由一覽、CI／CD 與一致性檢查（API Gateway 改接任務服務的部署）、回復與緊急程序（回復的下限） |
 | 了解後端 3.0.2 怎麼刪除照片函式的轉送與路由、收回它的 S3 權限、環境變數與 `PythonFunctionArn` 匯出，或這次上線的前提（確認 `PythonFunctionArn` 沒有匯入方）、預期的變更清單與回復做法（平台不能低於 `platform-v1.3.1`、Python 映像不能低於 `backend-v2.5.0`、回到後端 3.0.0 以前的三步順序） | 模板與 stack 一覽（重點）、CI／CD 與一致性檢查（刪除照片函式轉送與路由、收回權限的部署）、回復與緊急程序（回復的下限） |
+| 了解四支函式收到非同步事件時的重試次數與事件最長保留時間（`EventInvokeConfig`），或這次上線的順序（帳戶基礎 stack 要先部署）、測試環境的演練與回復做法 | CI／CD 與一致性檢查（非同步呼叫設定的部署）、本機操作正式環境與帳戶基礎 stack（部署帳戶基礎 stack） |
 | 搞懂為什麼這樣設計 | 其他設計決策 |
 
 ## 模板與 stack 一覽
@@ -628,9 +629,9 @@ Backend CD（Python）、Backend Go CD 與 Platform CD 各自獨立、可能同�
      3. 預覽正式 stack 的變更清單（做法見下方）。
    - 合併後：Backend CD 建立正式的打包服務並更新照片函式。確認 export `prod-PackagerFunctionArn` 存在，對正式 API 各打包並下載一次一般任務與 AI 任務，打包 worker 的紀錄在打包服務的日誌群組。**記下 Backend CD 的 `deploy` job 完成的時間**，第三個 PR 的 6 小時從這一刻起算（這次是 2026-12-11 15:06:20 台北時間）。
 3. **第三個 PR（已完成，後端 2.1.2，2026-12-11 16:09:22 台北時間正式部署）**：照片函式交出 `packages/*` 權限（Python 受管政策移除 `S3PackageStorage`，測試環境另外移除 `S3PackageUploadAbort`）與 `IMAGE_HOSTS`，`app.py` 不再匯入 `packager.worker`，`WORKER_TYPES` 只剩 `{"photos"}`；之後照片函式收到 `package` 的 worker 事件會直接忽略（不寫 S3、不呼叫函式、不拋錯），邊界測試也看守照片函式的匯入鏈不含 `packager.worker` 與 `packager.service`。
-   - **原計畫要距第二個 PR 的正式部署至少 6 小時才合併**。原因：photo-resources 模板沒有設定 `EventInvokeConfig`，Lambda 預設把非同步事件保留最長 6 小時；第二個 PR 部署前已排給照片函式的打包 worker 事件，要在照片函式還有權限與打包 worker 的時候處理完。太早合併的話，這些事件會被忽略，對應的打包就一直停在 `processing`。
+   - **原計畫要距第二個 PR 的正式部署至少 6 小時才合併**。原因：當時 photo-resources 模板沒有設定 `EventInvokeConfig`（後端 3.1.3 起已明確設定，見「非同步呼叫設定的部署」），Lambda 預設把非同步事件保留最長 6 小時；第二個 PR 部署前已排給照片函式的打包 worker 事件，要在照片函式還有權限與打包 worker 的時候處理完。太早合併的話，這些事件會被忽略，對應的打包就一直停在 `processing`。
    - 實際執行：擁有者決定提早合併，16:03:39 合併（距第二個 PR 的部署 57 分 19 秒），Backend CD 於 16:09:22 部署完成。部署當下還可能留在佇列裡的，只有第三個 PR 部署前 6 小時內（10:09:22 起）、第二個 PR 部署前（15:06:20 止）排給照片函式的打包 worker 事件。每個這種事件都對應一份建立時就是 `processing` 的打包文件，所以檢查這段時間建立的打包文件就夠了。合併後檢查的是 UTC 當天（台北時間 08:00 起）寫入的打包文件，涵蓋這段時間，全部是 `completed`，沒有打包停在 `processing`。
-   - 日後交出 worker 的變更若沒等滿 6 小時就合併，照同樣的方法確認：列出 `created_at`（打包文件的建立時間，UTC 的 Unix 秒數）介於「這次部署完成時間減 6 小時」與「上一次部署完成時間」之間的打包文件，確認沒有一份停在 `processing`。範圍要用時間算，不要用日期算：往前 6 小時可能跨過午夜。交出 worker 的函式忽略事件時會印出 `worker_event_ignored`（後端 2.1.3 起），可以在它的日誌群組以 Logs Insights 查 `event = "worker_event_ignored"`，和檢查打包文件互相印證。
+   - 日後交出 worker 的變更若沒等滿事件的最長保留時間就合併，照同樣的方法確認。最長保留時間看交出 worker 的那支函式：後端 3.1.3 起照片函式、任務服務函式與 Go 函式是 480 秒，打包服務函式是 180 秒（見「非同步呼叫設定的部署」）；這次的 6 小時是當時 Lambda 的預設。列出 `created_at`（打包文件的建立時間，UTC 的 Unix 秒數）介於「這次部署完成時間減最長保留時間」與「上一次部署完成時間」之間的打包文件，確認沒有一份停在 `processing`。範圍要用時間算，不要用日期算：往前推可能跨過午夜。交出 worker 的函式忽略事件時會印出 `worker_event_ignored`（後端 2.1.3 起），可以在它的日誌群組以 Logs Insights 查 `event = "worker_event_ignored"`，和檢查打包文件互相印證。
    - 合併前（這個 PR 改了模板，Deploy Test 又固定取 `main` 的模板，所以要先暫停 Deploy Test，本機用分支模板演練）：
      1. 以 Deploy Test 部署這個 PR 的分支，建置並推送它的映像（這時模板仍取自 `main`）。
      2. `gh workflow disable deploy-test.yml` 暫停 Deploy Test。
@@ -1061,6 +1062,32 @@ aws cloudformation delete-change-set --change-set-name <變更集 ARN>
 - 第二個 PR 部署後出問題：revert 第二個 PR，並依「標準回復」bump Go 版號部署，Go 角色拿回 S3 權限與 `S3_BUCKET_NAME`；Go 程式不變，仍經任務服務。
 - 第一個 PR 部署後出問題：**要先 revert 第二個 PR（如果已經合併），再 revert 第一個 PR，順序不能反**，每次都依「標準回復」bump Go 版號部署。第一個 PR 被 revert 時，Go 回到舊程式、直接讀寫 `jobs/`，需要第二個 PR 收回的 S3 權限；順序顛倒的話，舊程式會在沒有 S3 權限的情況下讀寫任務而失敗。這兩個 PR 都沒有新增資源，所以 revert 之後不會有資源留在帳戶裡。
 - **第一個 PR 上線後，後端（Python）不能回復到 `backend-v2.3.2`（change 01 完成的版本）之前**：`backend-v2.3.0` 以前沒有寫入操作，任務服務會把 Go 呼叫的操作當成無法辨識的請求，所有 AI 提交都回 503；非同步送出的 `complete` 與 `fail` 也被當成無法辨識的請求，而這些版本不印 `job_result_ignored`，也不印 `job_result_failed`，付費解析的結果會被默默丟掉，任務在期限後變成逾時失敗，Go 的 `job_service_call` 只會記 `queued`。`backend-v2.3.1` 已有寫入操作，但不印 `job_result_failed`，`job_result_ignored` 在 `not_processing` 時也不帶 `status`，被丟掉的付費結果查不出來，所以也不用它。要退得更早，必須先把 Go 回復到沒有呼叫任務服務的版本（見上一項）。見「回復的下限」。
+
+### 非同步呼叫設定的部署（兩個 PR）
+
+change `set-event-invoke-config`（#203）替四支會收到非同步事件的函式，在模板明確設定 Lambda 的非同步呼叫設定（`AWS::Lambda::EventInvokeConfig`，套用在 `$LATEST`）。以前四支函式都沒有這個設定，沿用 Lambda 的預設：函式以錯誤結束時再重試 2 次，事件在佇列最多保留 6 小時。
+
+| 模板 | 設定 | 函式 | 收到的非同步事件 | 重試次數 | 事件最長保留時間 |
+| --- | --- | --- | --- | --- | --- |
+| `infra/photo-resources.yaml` | `PythonEventInvokeConfig` | 照片函式（擷取 worker） | 任務服務派送的擷取工作 | 2 | 480 秒（任務期限 `SUBMISSION_LIFETIME_SECONDS`） |
+| `infra/photo-resources.yaml` | `PackagerEventInvokeConfig` | 打包服務函式 | 打包服務派給自己的打包工作 | 2 | 180 秒（打包期限 `PACKAGE_LIFETIME_SECONDS`） |
+| `infra/photo-resources.yaml` | `JobServiceEventInvokeConfig` | 任務服務函式 | 兩個 worker 送來的 `complete` 與 `fail` | 2 | 480 秒（任務期限） |
+| `infra/ai-parser.yaml` | `GoEventInvokeConfig` | Go 函式 | Go 派給自己的 AI 解析工作 | 2 | 480 秒（任務期限） |
+
+- 重試次數和 Lambda 的預設相同。保留時間縮短成各自處理的工作的期限：事件在任務或打包建立之後才排進佇列，所以事件待滿期限時，工作一定已經逾期，丟掉不改變結果（狀態查詢會把逾期的工作記為失敗）。被丟掉的事件算進各函式的 `AsyncEventsDropped`；不設定失敗時的轉送目的地。
+- 兩個期限常數在 Python 原始碼（`apps/backend/src/jobs/service.py`、`apps/backend/src/packager/service.py`）。合約測試（`infra/contract/shared/event_invoke_config_test.go`、`infra/contract/aiparser/event_invoke_config_test.go`）以文字讀這兩個常數，要求保留時間相等；改了期限就要同步改兩個模板。
+- 設定沒有刪除政策：從模板移除並更新 stack 時，設定就從函式上移除，回到 Lambda 的預設。
+
+1. **第一個 PR（#217，2026-12-20 合併，不升版號）**：帳戶基礎模板的三個 statement 加 `lambda:*FunctionEventInvokeConfig`，讓兩個 CloudFormation 執行角色能管理各自環境函式的非同步呼叫設定。合併後由擁有者在本機部署帳戶基礎 stack（見「部署帳戶基礎 stack」最後一點），並在同一段時間以 `naver-prod-deployer` 查八支函式有沒有模板之外的既有設定。
+2. **第二個 PR（後端 3.1.3、Go 1.0.12）**：兩個模板新增四個設定，加上合約測試與文件。**要在帳戶基礎 stack 部署之後才部署**：順序反過來時，CloudFormation 建立設定會因執行角色沒有權限而失敗，stack 回到更新前的狀態（不影響現有資源）；部署帳戶基礎 stack 之後，在失敗的 run 選「Re-run failed jobs」。
+   - 合併前（這個 PR 改了模板，Deploy Test 又固定取 `main` 的模板，所以要先暫停 Deploy Test，本機用分支模板演練）：
+     1. 以 Deploy Test 部署這個 PR 的分支，建置並推送它的映像（這時模板仍取自 `main`）。
+     2. `gh workflow disable deploy-test.yml` 暫停 Deploy Test。
+     3. 以 `naver-test-deployer` 在本機用分支上的 `infra/photo-resources.yaml` 更新 `test-photo-resources`、用 `infra/ai-parser.yaml` 更新 `test-ai-parser`，先建立變更清單、說明後執行；映像參數沿用剛部署的值，其他受保護的值沿用 stack 既有的值（做法見「本機部署測試環境」）。變更清單預期：`test-photo-resources` 有三個設定是 Add，`test-ai-parser` 有一個設定是 Add，沒有任何資源被替換。
+     4. 以 `aws cloudformation describe-stack-resources --profile naver-readonly` 確認 `test-photo-resources` 有三個、`test-ai-parser` 有一個 `AWS::Lambda::EventInvokeConfig`，狀態都是 `CREATE_COMPLETE`；設定本身的值由合約測試保證（`naver-readonly` 沒有 `lambda:ListFunctionEventInvokeConfigs`，2026-12-20 實測）。再對測試 API 各跑通一篇一般任務、一篇 AI 任務與一次打包（任務與打包都是 `completed`）。
+   - 合併後：Backend CD 與 Backend Go CD 部署正式環境，並建立 `backend-v3.1.3` 與 `backend-go-v1.0.12`；變更集預期 `prod-photo-resources` 三個設定是 Add、三支函式是 Modify（映像），`prod-ai-parser` 一個設定是 Add、`GoFunction` 是 Modify（映像），沒有 `Replacement: True`。`gh workflow enable deploy-test.yml` 恢復 Deploy Test，再以 Deploy Test 部署 `main`。以 `describe-stack-resources --profile naver-readonly` 確認正式的 `prod-photo-resources` 有三個、`prod-ai-parser` 有一個設定是 `CREATE_COMPLETE`，經擁有者同意後，正式環境各跑通一篇一般任務、一篇 AI 任務與一次打包。
+
+**回復方式**：revert 第二個 PR，依「標準回復」bump 後端與 Go 的 patch（兩條線各自部署；revert 後檔案裡的版號比已發布的低，要明確指定新版號）。設定部署後就從函式上移除，回到 Lambda 的預設（重試 2 次、事件最多保留 6 小時）。帳戶基礎 stack 的權限不必收回；真的要收回，要先確認兩個模板都已經沒有這些設定，否則之後移除設定的 stack 更新會因權限不足失敗。
 
 ### Deploy Test：手動觸發的測試環境部署
 

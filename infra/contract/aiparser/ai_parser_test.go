@@ -211,14 +211,17 @@ func substituteStackName(name string) string {
 	return strings.ReplaceAll(name, "${AWS::StackName}", aiParserStack)
 }
 
-// TestAIParserResourceSet 確認兩個環境都建立同一組資源：日誌群組、執行角色與 Go 函式，不多也不少，
+// TestAIParserResourceSet 確認兩個環境都建立同一組資源：日誌群組、執行角色、Go 函式與它的非同步呼叫設定，不多也不少
+// (非同步呼叫設定的內容由 TestAIParserEventInvokeConfigSettings 檢查)，
 // 而且資源都不帶條件 (模板只放 Go 的運算資源，部署這份模板就是要建立它們)。
 func TestAIParserResourceSet(t *testing.T) {
 	for _, environment := range aiParserEnvironments {
 		t.Run(environment, func(t *testing.T) {
 			view := loadAIParser(t, environment)
-			wantIDs := make([]string, 0, len(aiParserResources))
-			for _, rule := range aiParserResources {
+			// 非同步呼叫設定是附屬資源，不在 aiParserResources 裡 (那份清單代表持有資料或對外識別的資源)，這裡另外加進預期的資源。
+			wantRules := append(slices.Clone(aiParserResources), resourceTypeRule{goEventInvokeConfigID, eventInvokeConfigType})
+			wantIDs := make([]string, 0, len(wantRules))
+			for _, rule := range wantRules {
 				wantIDs = append(wantIDs, rule.LogicalID)
 				resource, found := view.Active[rule.LogicalID]
 				if !found {
