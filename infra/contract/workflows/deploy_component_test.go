@@ -63,6 +63,8 @@ const (
 	backendDeployRunAttemptExpression = "${{ needs.deploy.outputs.run_attempt }}"
 	// backendTagExpression 是略過時的提醒步驟取得已發布 tag 的運算式：取自版號步驟的輸出。
 	backendTagExpression = "${{ steps.version.outputs.tag }}"
+	// backendMainSHAExpression 是內容步驟取得版號步驟記下的 main 快照 SHA 的運算式：取自同一個 job 的版號步驟輸出。
+	backendMainSHAExpression = "${{ steps.version.outputs.main_sha }}"
 )
 
 // backendDeployInputs 是 reusable workflow 的輸入介面：鍵是輸入名稱，值表示是否必填。
@@ -626,10 +628,16 @@ func TestDeployComponentWorkflowFailsWhenReleaseTagExistsInFailMode(t *testing.T
 	if version.Env["ON_TAG_EXISTS"] != "${{ inputs.on_tag_exists }}" {
 		t.Errorf("版號步驟的 ON_TAG_EXISTS 必須取自輸入 on_tag_exists，實際是 %q", version.Env["ON_TAG_EXISTS"])
 	}
-	fetchIndex := commandIndex(version.Run, "git", "fetch", "--tags")
-	checkIndex := commandIndex(version.Run, "git", "rev-parse", "--verify")
-	if fetchIndex < 0 || checkIndex < 0 || fetchIndex > checkIndex {
-		t.Errorf("版號步驟必須先 git fetch --tags 同步 remote tag (位置 %d)，再檢查 tag 是否存在 (位置 %d)", fetchIndex, checkIndex)
+	if fetches := findCommands(version.Run, "git", "fetch"); len(fetches) != 1 {
+		t.Errorf("版號步驟必須剛好只有一個 git fetch (同時取得 main 與所有 tag)，實際有 %d 個：%q", len(fetches), fetches)
+	}
+	fetchIndex := mainAndTagsFetchIndex(version.Run)
+	snapshotIndex := mainSnapshotRevParseIndex(version.Run)
+	checkIndex := tagCheckRevParseIndex(version.Run)
+	showIndex := commandIndex(version.Run, "git", "show", backendMainSnapshotVersionRef)
+	if fetchIndex < 0 || snapshotIndex < 0 || checkIndex < 0 || showIndex < 0 ||
+		fetchIndex > snapshotIndex || fetchIndex > checkIndex || snapshotIndex > showIndex {
+		t.Errorf("版號步驟必須以單一 git fetch 同時取得 main 與 tag (位置 %d)，以 git rev-parse --verify 記下 MAIN_SHA (位置 %d)，在 fetch 之後檢查 tag 是否存在 (refs/tags/ 位置 %d)，並在讀 main 版號 (git show 位置 %d) 之前記下 MAIN_SHA", fetchIndex, snapshotIndex, checkIndex, showIndex)
 	}
 
 	// 檢查 tag 的那一行之後、下一個 fi 之前，必須有「on_tag_exists 不是 skip 就 exit 1」，也就是 tag 已存在時步驟失敗
@@ -788,10 +796,10 @@ func TestBackendCDReservesSkipForExistingTag(t *testing.T) {
 	version := mustStepByID(t, steps["build"], "build", "version")
 
 	falseIndex := commandIndex(version.Run, "SKIP=false")
-	checkIndex := commandIndex(version.Run, "git", "rev-parse", "--verify")
+	checkIndex := tagCheckRevParseIndex(version.Run)
 	trueIndex := commandIndex(version.Run, "SKIP=true")
 	if falseIndex < 0 || checkIndex < 0 || trueIndex < 0 || falseIndex > checkIndex || checkIndex > trueIndex {
-		t.Errorf("版號步驟必須先 SKIP=false (位置 %d)，檢查 tag 是否存在 (位置 %d)，已存在而且 on_tag_exists 是 skip 時才 SKIP=true (位置 %d)", falseIndex, checkIndex, trueIndex)
+		t.Errorf("版號步驟必須先 SKIP=false (位置 %d)，檢查 tag 是否存在 (refs/tags/ 位置 %d)，已存在而且 on_tag_exists 是 skip 時才 SKIP=true (位置 %d)", falseIndex, checkIndex, trueIndex)
 	}
 	if !slices.ContainsFunc(findCommands(version.Run, "echo"), func(command []string) bool {
 		return slices.Contains(command, "skip=${SKIP}")
@@ -1032,18 +1040,30 @@ func TestBackendCDRejectsVersionNotDeclaredOnMain(t *testing.T) {
 		guard := mainVersionGuard(t, "deploy", steps["deploy"])
 		requireVersionMismatchFails(t, "deploy", guard)
 
+		if guard.ID != "version" {
+			t.Errorf("deploy job 比對步驟必須有 id: version (讓下一步的內容比對以 steps.version.outputs.main_sha 取得快照)，實際的 id 是 %q", guard.ID)
+		}
 		if guard.Env["VERSION"] != backendVersionOutput {
 			t.Errorf("deploy job 比對步驟的 VERSION 必須取自 build job 的輸出 %s，實際是 %q", backendVersionOutput, guard.Env["VERSION"])
 		}
-		// main 在 build 之後可能又前進了，所以同一個步驟裡要重新 fetch origin 的 main，再讀版號
+		// main 在 build 之後可能又前進了，所以同一個步驟裡要重新 fetch origin 的 main、記下 MAIN_SHA，再從同一個快照讀版號
 		fetches := findCommands(guard.Run, "git", "fetch")
 		if len(fetches) != 1 || !slices.Contains(fetches[0], "origin") || !slices.ContainsFunc(fetches[0], func(token string) bool {
 			return strings.Contains(token, "refs/heads/main")
 		}) {
 			t.Errorf("deploy job 比對步驟必須先以 git fetch 重新取得 origin 的 main，實際的 git fetch 指令是 %q", fetches)
 		}
-		if fetchIndex, showIndex := commandIndex(guard.Run, "git", "fetch"), commandIndex(guard.Run, "git", "show"); fetchIndex < 0 || fetchIndex > showIndex {
-			t.Errorf("deploy job 必須先 git fetch (位置 %d) 再 git show (位置 %d)", fetchIndex, showIndex)
+		fetchIndex := commandIndex(guard.Run, "git", "fetch")
+		snapshotIndex := mainSnapshotRevParseIndex(guard.Run)
+		showIndex := commandIndex(guard.Run, "git", "show", backendMainSnapshotVersionRef)
+		if fetchIndex < 0 || snapshotIndex < 0 || showIndex < 0 || fetchIndex > snapshotIndex || snapshotIndex > showIndex {
+			t.Errorf("deploy job 必須先 git fetch (位置 %d)，以 git rev-parse --verify 記下 MAIN_SHA (位置 %d)，再以 git show %s 讀版號 (位置 %d)", fetchIndex, snapshotIndex, backendMainSnapshotVersionRef, showIndex)
+		}
+		hasMainSHAOutput := slices.ContainsFunc(findCommands(guard.Run, "echo"), func(command []string) bool {
+			return slices.Contains(command, "main_sha=${MAIN_SHA}")
+		})
+		if !hasMainSHAOutput || !strings.Contains(guard.Run, "GITHUB_OUTPUT") {
+			t.Errorf("deploy job 比對步驟必須在通過後把 main_sha=${MAIN_SHA} 寫進 GITHUB_OUTPUT，交給下一步的內容比對")
 		}
 
 		// 不執行語言環境：pyproject 只以 sed 讀 [project] 區段的 version，不用 python3 或 tomllib
@@ -2229,11 +2249,11 @@ func requireContentCheckStep(t *testing.T, jobName string, step stepView, wantIf
 // TestDeployComponentWorkflowContentChecksPlacement 確認三個部署內容步驟的位置、條件與環境變數：
 //   - build job 的 Verify deployed content matches main 緊接在版號交叉比對步驟 (Cross-check pyproject version with tomllib) 之後 (交叉比對步驟緊接在版號步驟 Extract version and check release tag 之後，
 //     見 TestDeployComponentCrossChecksPyprojectVersion)，if 是 steps.version.outputs.skip == 'false'
-//     (只在要部署時執行)，env 只有 DEPLOY_CONTENT_PATHS，取自驗證輸入的步驟 (steps.inputs.outputs.deploy_content_paths)；
+//     (只在要部署時執行)，env 只有 DEPLOY_CONTENT_PATHS (取自驗證輸入的步驟 steps.inputs.outputs.deploy_content_paths) 與 MAIN_SHA (取自版號步驟 steps.version.outputs.main_sha)；
 //   - build job 的 Warn if deployed content changed since the release tag 緊接在 Warn if main's version is unreleased 之後，if 和略過說明相同 (steps.version.outputs.skip == 'true')，
 //     env 只有 TAG (版號步驟輸出的 tag) 與 DEPLOY_CONTENT_PATHS；
 //   - deploy job 的 Verify deployed content still matches main 緊接在 Verify version is still declared on main 之後 (取得 AWS 憑證之前)，沒有 if，
-//     env 只有 DEPLOY_CONTENT_PATHS，取自 build job 的輸出 (needs.build.outputs.deploy_content_paths)。
+//     env 只有 DEPLOY_CONTENT_PATHS (取自 build job 的輸出 needs.build.outputs.deploy_content_paths) 與 MAIN_SHA (取自同一個 job 的版號步驟 steps.version.outputs.main_sha)。
 //
 // env 的鍵與運算式固定下來，行為測試 (content_check_behavior_test.go) 給步驟的環境變數才和 workflow 宣告的剛好相同。
 func TestDeployComponentWorkflowContentChecksPlacement(t *testing.T) {
@@ -2245,7 +2265,10 @@ func TestDeployComponentWorkflowContentChecksPlacement(t *testing.T) {
 	if verify.Index != crossCheck.Index+1 {
 		t.Errorf("%s (第 %d 個步驟) 必須緊接在版號交叉比對步驟 %s (第 %d 個步驟) 之後 (交叉比對步驟緊接在版號步驟之後)", backendVerifyContentStepName, verify.Index+1, pyprojectCrossCheckStepName, crossCheck.Index+1)
 	}
-	requireContentCheckStep(t, "build", verify, backendContentCheckCondition, map[string]string{contentPathsEnvName: backendBuildContentPathsExpression})
+	requireContentCheckStep(t, "build", verify, backendContentCheckCondition, map[string]string{
+		contentPathsEnvName:   backendBuildContentPathsExpression,
+		contentMainSHAEnvName: backendMainSHAExpression,
+	})
 
 	warnMain := mustStepByName(t, build, "build", backendWarnStepName)
 	warn := mustStepByName(t, build, "build", backendWarnContentStepName)
@@ -2262,7 +2285,10 @@ func TestDeployComponentWorkflowContentChecksPlacement(t *testing.T) {
 	if again.Index != guard.Index+1 {
 		t.Errorf("%s (第 %d 個步驟) 必須緊接在 Verify version is still declared on main (第 %d 個步驟) 之後", backendVerifyContentAgainStepName, again.Index+1, guard.Index+1)
 	}
-	requireContentCheckStep(t, "deploy", again, "", map[string]string{contentPathsEnvName: backendDeployContentPathsExpression})
+	requireContentCheckStep(t, "deploy", again, "", map[string]string{
+		contentPathsEnvName:   backendDeployContentPathsExpression,
+		contentMainSHAEnvName: backendMainSHAExpression,
+	})
 	credentials, ok := findStep(deploy, func(step stepView) bool {
 		return strings.HasPrefix(step.Uses, "aws-actions/configure-aws-credentials@")
 	})
@@ -2287,51 +2313,56 @@ func TestDeployComponentWorkflowContentChecksAreIdentical(t *testing.T) {
 	}
 }
 
-// TestDeployComponentWorkflowContentVerificationFails 確認兩個比對步驟 (build 與 deploy) 的寫法會在內容不同時真的讓步驟失敗，沒有放行的寫法：
-//   - 自己以 git fetch 取得 origin 的 main (只有一個 git fetch，在比對之前)，不依賴前面步驟取得的結果；
-//   - 以 git diff --quiet origin/main HEAD -- <部署內容> 比對，只有一個；
+// TestDeployComponentWorkflowContentVerificationFails 確認三個內容比對步驟 (deploy-component.yml 的 build、deploy，以及 web-cd.yml 的 version) 都對同一個 main 快照判斷，並在內容不同或沒有收到 SHA 時真的讓步驟失敗：
+//   - 沒有任何 git fetch (不再重新取得 main，只比對版號步驟記下的快照)；
+//   - env 的 MAIN_SHA 取自同一個 job 的版號步驟輸出 (${{ steps.version.outputs.main_sha }})；
+//   - 在 git diff 之前先驗證 MAIN_SHA 的格式 ([[ "$MAIN_SHA" =~ ... ]])；
+//   - 以 git diff --quiet "$MAIN_SHA" HEAD -- <部署內容> 比對，只有一個；
 //   - 有 exit 1，沒有 || true 之類的寫法，也沒有 continue-on-error。
 //
-// 內容不同時的輸出、比對指令失敗時的處理等實際行為，由 content_check_behavior_test.go 執行腳本檢查。
+// 內容不同時的輸出、沒有收到 SHA 與比對指令失敗時的處理等實際行為，由 content_check_behavior_test.go 與 main_snapshot_behavior_test.go 執行腳本檢查。
 func TestDeployComponentWorkflowContentVerificationFails(t *testing.T) {
 	_, steps := loadBackendCD(t)
+	_, webSteps := loadWebCD(t)
 
-	// checked 是兩個比對步驟：所在的 job 與步驟名稱
+	// checked 是三個關卡的內容比對步驟：子測試名稱與步驟本身
 	checked := []struct {
-		// job 是步驟所在的 job，也是子測試名稱。
-		job string
-		// name 是步驟名稱。
-		name string
+		// label 是子測試名稱。
+		label string
+		// step 是內容比對步驟。
+		step stepView
 	}{
-		{"build", backendVerifyContentStepName},
-		{"deploy", backendVerifyContentAgainStepName},
+		{"build", mustStepByName(t, steps["build"], "build", backendVerifyContentStepName)},
+		{"deploy", mustStepByName(t, steps["deploy"], "deploy", backendVerifyContentAgainStepName)},
+		{"web_version", mustStepByName(t, webSteps[webCDVersionJob], webCDVersionJob, backendVerifyContentStepName)},
 	}
 	for _, c := range checked {
-		t.Run(c.job, func(t *testing.T) {
-			step := mustStepByName(t, steps[c.job], c.job, c.name)
+		t.Run(c.label, func(t *testing.T) {
+			step := c.step
 			if step.ContinueOnError != "" {
-				t.Errorf("%s 不能設 continue-on-error (%s)：內容不同時 job 必須失敗", c.name, step.ContinueOnError)
+				t.Errorf("%s 不能設 continue-on-error (%s)：內容不同時 job 必須失敗", step.Name, step.ContinueOnError)
 			}
 			if commandIndex(step.Run, "exit", "1") < 0 {
-				t.Errorf("%s 在內容不同時必須 exit 1", c.name)
+				t.Errorf("%s 在內容不同時必須 exit 1", step.Name)
 			}
 			if commandIndex(step.Run, "true") >= 0 || commandIndex(step.Run, ":") >= 0 {
-				t.Errorf("%s 不能以 || true 之類的寫法放行", c.name)
+				t.Errorf("%s 不能以 || true 之類的寫法放行", step.Name)
 			}
-
-			fetches := findCommands(step.Run, "git", "fetch")
-			if len(fetches) != 1 || !slices.Contains(fetches[0], "origin") || !slices.ContainsFunc(fetches[0], func(token string) bool {
-				return strings.Contains(token, "refs/heads/main")
-			}) {
-				t.Errorf("%s 必須自己以 git fetch 取得 origin 的 main (剛好一個)，實際的 git fetch 指令是 %q", c.name, fetches)
+			if got := step.Env[contentMainSHAEnvName]; got != backendMainSHAExpression {
+				t.Errorf("%s 的 env %s 必須取自同一個 job 的版號步驟輸出 %s，實際是 %q", step.Name, contentMainSHAEnvName, backendMainSHAExpression, got)
 			}
-			wantDiff := []string{"git", "diff", "--quiet", "origin/main", "HEAD", "--"}
+			if fetches := findCommands(step.Run, "git", "fetch"); len(fetches) != 0 {
+				t.Errorf("%s 不能再執行 git fetch (必須沿用版號步驟記下的 main 快照)，實際的 git fetch 指令是 %q", step.Name, fetches)
+			}
+			shaCheckIndex := commandIndex(step.Run, "[[", "$MAIN_SHA", "=~")
+			diffIndex := commandIndex(step.Run, "git", "diff", "--quiet")
+			if shaCheckIndex < 0 || diffIndex < 0 || shaCheckIndex > diffIndex {
+				t.Errorf("%s 必須在比對之前先檢查 MAIN_SHA 的格式 (位置 %d，git diff 位置 %d)", step.Name, shaCheckIndex, diffIndex)
+			}
+			wantDiff := []string{"git", "diff", "--quiet", "$MAIN_SHA", "HEAD", "--"}
 			diffs := findCommands(step.Run, "git", "diff", "--quiet")
 			if len(diffs) != 1 || len(diffs[0]) <= len(wantDiff) || !slices.Equal(diffs[0][:len(wantDiff)], wantDiff) {
-				t.Errorf("%s 必須剛好有一個 %s <部署內容> 的比對，實際的 git diff --quiet 指令是 %q", c.name, strings.Join(wantDiff, " "), diffs)
-			}
-			if fetchIndex, diffIndex := commandIndex(step.Run, "git", "fetch"), commandIndex(step.Run, "git", "diff"); fetchIndex < 0 || fetchIndex > diffIndex {
-				t.Errorf("%s 必須先 git fetch (位置 %d) 再比對 (git diff 位置 %d)", c.name, fetchIndex, diffIndex)
+				t.Errorf("%s 必須剛好有一個 %s <部署內容> 的比對，實際的 git diff --quiet 指令是 %q", step.Name, strings.Join(wantDiff, " "), diffs)
 			}
 		})
 	}

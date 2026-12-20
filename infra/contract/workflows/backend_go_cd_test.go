@@ -315,17 +315,21 @@ func TestBackendGoCDComparesVersionWithMain(t *testing.T) {
 		})
 	}
 
-	// 版號步驟裡的先後順序：同步 tag、檢查 tag 是否已存在、skip 模式下設定 SKIP=true、讀出 main 的版號、比對
+	// 版號步驟裡的先後順序：以單一 fetch 同時取得 main 與 tag、記下 MAIN_SHA、檢查 tag 是否已存在、skip 模式下設定 SKIP=true、從快照讀出 main 的版號、比對
 	version := mustStepByID(t, steps["build"], "build", "version")
-	fetchIndex := commandIndex(version.Run, "git", "fetch", "--tags")
-	checkIndex := commandIndex(version.Run, "git", "rev-parse", "--verify")
+	if fetches := findCommands(version.Run, "git", "fetch"); len(fetches) != 1 {
+		t.Errorf("版號步驟必須剛好只有一個 git fetch (同時取得 main 與所有 tag)，實際有 %d 個：%q", len(fetches), fetches)
+	}
+	fetchIndex := mainAndTagsFetchIndex(version.Run)
+	snapshotIndex := mainSnapshotRevParseIndex(version.Run)
+	checkIndex := tagCheckRevParseIndex(version.Run)
 	skipIndex := commandIndex(version.Run, "SKIP=true")
-	showIndex := commandIndex(version.Run, "git", "show", backendMainVersionRef)
+	showIndex := commandIndex(version.Run, "git", "show", backendMainSnapshotVersionRef)
 	mismatchIndex := commandIndex(version.Run, "[", "$VERSION", "!=", "$MAIN_VERSION", "]")
-	if fetchIndex < 0 || checkIndex < 0 || skipIndex < 0 || showIndex < 0 || mismatchIndex < 0 ||
-		fetchIndex > checkIndex || checkIndex > skipIndex || skipIndex > showIndex || showIndex > mismatchIndex {
-		t.Errorf("版號步驟必須先同步 tag (git fetch --tags 位置 %d)，檢查 tag 是否已存在 (git rev-parse --verify 位置 %d)，skip 模式下已存在就設定 SKIP=true (位置 %d)，之後才讀出 main 的版號 (git show 位置 %d) 並比對 (位置 %d)：略過時不會部署，不能先比對版號而讓它在略過之前失敗",
-			fetchIndex, checkIndex, skipIndex, showIndex, mismatchIndex)
+	if fetchIndex < 0 || snapshotIndex < 0 || checkIndex < 0 || skipIndex < 0 || showIndex < 0 || mismatchIndex < 0 ||
+		fetchIndex > snapshotIndex || fetchIndex > checkIndex || snapshotIndex > showIndex || checkIndex > skipIndex || skipIndex > showIndex || showIndex > mismatchIndex {
+		t.Errorf("版號步驟必須以單一 git fetch 同時取得 main 與 tag (位置 %d)，以 git rev-parse --verify 記下 MAIN_SHA (位置 %d)，檢查 tag 是否已存在 (refs/tags/ 位置 %d)，skip 模式下已存在就設定 SKIP=true (位置 %d)，之後才讀出 main 快照的版號 (git show 位置 %d) 並比對 (位置 %d)：略過時不會部署，不能先比對版號而讓它在略過之前失敗",
+			fetchIndex, snapshotIndex, checkIndex, skipIndex, showIndex, mismatchIndex)
 	}
 
 	// 沒有略過 (要部署) 時，比對仍在任何建置、推送之前：build job 的版號步驟排在建置、儲存與上傳映像的步驟之前，
@@ -377,7 +381,7 @@ func requireMainComparisonOnlyWhenNotSkipping(t *testing.T, version stepView) {
 			skipTrueLine = i
 		case guardLine < 0 && strings.HasPrefix(trimmed, `if [ "$SKIP" = "false" ]`):
 			guardLine = i
-		case showLine < 0 && strings.Contains(trimmed, "git show") && strings.Contains(trimmed, backendMainVersionRef):
+		case showLine < 0 && strings.Contains(trimmed, "git show") && strings.Contains(trimmed, backendMainSnapshotVersionRef):
 			showLine = i
 		case compareLine < 0 && strings.Contains(trimmed, `"$VERSION" != "$MAIN_VERSION"`):
 			compareLine = i

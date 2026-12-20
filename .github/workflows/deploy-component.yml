@@ -19,7 +19,8 @@ name: Deploy Component
 # - 輸入 image_source_paths：建置映像用到的來源，有映像時必填、沒有映像時必須留空，要和 Dockerfile 與 .dockerignore 一致。
 # 驗證輸入的步驟把它們依序以多行輸出 deploy_content_paths，build job 再輸出給 deploy job，deploy job 轉交給 release job，
 # release job 再以輸入 deploy_content_paths 傳給 release-component.yml。
-# 要部署時（版號的 tag 還不存在），build job、deploy job 與 release-component.yml 的 release job（建立 tag 之前）都比對部署內容和 origin/main 是否相同，
+# 要部署時（版號的 tag 還不存在），build job 與 deploy job 的版號檢查與內容檢查共用版號步驟那一次取得的 main 快照（記下它的 commit SHA main_sha，內容步驟不再取得 main；
+# Verify commit is on main 另外取得一次 main，只用來確認 commit 位於 main），release-component.yml 的 release job 在建立 tag 之前也於單一步驟內取得一次 main 並比對，
 # 不同就失敗（步驟 Verify deployed content ...）；
 # 略過時（tag 已存在），build job 比對部署內容和 tag 所在的 commit：tag 所在 commit 比較舊而內容不同時輸出 warning，
 # tag 建在較新的 commit 上時只說明已包含（步驟 Warn if deployed content changed ...），都不讓 run 失敗。
@@ -517,8 +518,12 @@ jobs:
           #   這裡在發現 tag 已存在時直接失敗，不再比對版號，讓 tag 的判斷自成一個區塊、讀起來最單純。
           # - tag 不存在：才是真的要部署，必須通過下面的版號比對。
           #
-          # 同步 remote tag，確保能偵測到已存在的 tag
-          git fetch --tags --force
+          # 一次同時取得 main 與所有 tag，並立刻記下 main 的 commit SHA（MAIN_SHA）：
+          # 這個步驟讀 main 的版號、後面 Verify deployed content matches main 比對部署內容，都對同一個快照判斷，
+          # 兩步之間 main 若改用新版號，不會出現版號步驟與內容步驟看到不同 main 的不一致結果。
+          # 後面的步驟不再 fetch，略過時的提醒步驟讀 origin/main 也是同一個快照。
+          git fetch --force origin '+refs/heads/main:refs/remotes/origin/main' '+refs/tags/*:refs/tags/*'
+          MAIN_SHA=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
           # 這次是否略過建置、部署與發版：預設不略過，只有 tag 已存在而且 on_tag_exists 是 skip 時才改成 true
           SKIP=false
           if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
@@ -531,13 +536,13 @@ jobs:
           fi
 
           # 沒有略過（要部署）時，這次的版號必須就是 main 目前宣告的版號，否則較舊的 commit 可能在較新的版本部署完成之後才輪到，
-          # 把正式環境換回舊版。origin/main 是上一個步驟剛取得的；解析方式和上面取得 VERSION 的方式相同。
+          # 把正式環境換回舊版。這裡讀的是剛才記下的同一個 main 快照（MAIN_SHA）；解析方式和上面取得 VERSION 的方式相同。
           # 這個檢查在推送映像之前（推送映像是 deploy job 的事，build 失敗時 deploy 不會執行）。
           # 略過時不比對：略過不會部署任何東西，也就不會把正式環境換回舊版。
           if [ "$SKIP" = "false" ]; then
-            MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version)
+            MAIN_VERSION=$(git show "${MAIN_SHA}:${VERSION_FILE}" | read_version)
             if ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::origin/main 的 ${VERSION_FILE} 的版號必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
+              echo "::error::origin/main（${MAIN_SHA}）的 ${VERSION_FILE} 的版號必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
               exit 1
             fi
             if [ "$VERSION" != "$MAIN_VERSION" ]; then
@@ -551,6 +556,7 @@ jobs:
             echo "tag=${TAG}"
             echo "image_tag=${IMAGE_TAG}"
             echo "skip=${SKIP}"
+            echo "main_sha=${MAIN_SHA}"
           } >> "$GITHUB_OUTPUT"
 
       # 以 Python 內建的 tomllib 再讀一次後端的版號，和上一個步驟用 sed 讀到的版號交叉比對，兩個值不同或 tomllib 讀不到就失敗，不建置映像也不部署。
@@ -594,29 +600,33 @@ jobs:
           fi
           echo "版號交叉比對通過：sed 與 tomllib 讀到的都是 ${SED_VERSION}"
 
-      # 要部署時（沒有略過，版號的 tag 還不存在，而且版號等於 main 宣告的版號），部署內容必須等於 origin/main，不同就失敗，不建置、不推送映像。
-      # 版號步驟只比對版號：上一個步驟（Verify commit is on main）已確認這次的 commit 是 origin/main 的祖先，
+      # 要部署時（沒有略過，版號的 tag 還不存在，而且版號等於版號步驟記下的 main 快照所宣告的版號），部署內容必須等於同一個 main 快照，不同就失敗，不建置、不推送映像。
+      # 版號步驟只比對版號：前面的 Verify commit is on main 已確認這次的 commit 是 main 的祖先，
       # 所以內容不同，只可能是 main 上之後的 commit 以同一個版號改了部署內容（部署內容的組成見檔頭的說明）。
-      # deploy job 取得 AWS 憑證之前還有一個逐字相同的步驟（Verify deployed content still matches main），縮小 build 到部署之間 main 又前進的時間窗。
+      # deploy job 取得 AWS 憑證之前還有一個逐字相同的步驟（Verify deployed content still matches main），搭配 deploy job 的版號步驟重新取得的 main 快照，縮小 build 到部署之間 main 又前進的時間窗。
       - name: Verify deployed content matches main
         if: steps.version.outputs.skip == 'false'
         env:
           # 部署內容：stacks 每一行的模板與參數檔，再接映像來源，每行一個 git pathspec，由驗證輸入的步驟輸出
           DEPLOY_CONTENT_PATHS: ${{ steps.inputs.outputs.deploy_content_paths }}
+          # 版號步驟記下的 main commit SHA：版號與部署內容對同一個快照判斷，這個步驟不再 fetch
+          MAIN_SHA: ${{ steps.version.outputs.main_sha }}
         run: |
           set -euo pipefail
 
-          # 比對部署內容和 main 最新的內容。build job 與 deploy job 各有一份這個步驟，GitHub Actions 的步驟之間不能共用 shell 腳本，
-          # 所以各留一份，兩份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
+          # 比對部署內容和版號步驟記下的 main 快照（MAIN_SHA）。build job、deploy job 與 Web CD 的 version job 各有一份這個步驟，
+          # GitHub Actions 的步驟之間不能共用 shell 腳本，所以各留一份，三份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
           #
           # 內容不同時讓步驟失敗，不是略過：這次的 commit 部署的是 main 上已經被取代的內容，
           # 如果照常部署並建立這個版號的 tag，正式環境就會是舊內容；之後 main 上較新的 commit 的 run 只看到版號已經有 tag 就略過，
           # 新的內容永遠不會部署。失敗就不會建立 tag，main 上較新的 commit 的 run 才會接著部署這個版號。
           # 這個失敗的紅色結果是這個 run 唯一的提醒，所以錯誤訊息直接寫出之後要怎麼確認。
 
-          # 重新取得 main，才看得到這個 run 開始之後才合併的 commit；
-          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch，取不到時步驟失敗，不會放行
-          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          # 必須收到版號步驟記下的完整 40 碼小寫十六進位 commit SHA，不退回 origin/main（退回會回到兩個快照的問題）
+          if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::沒有收到版號步驟記下的 main commit，無法比對部署內容。這次不會推送映像、不會更新任何 stack，也不會建置或部署網站"
+            exit 1
+          fi
 
           # 部署內容：每行一個 git pathspec，空白行略過
           PATHSPECS=()
@@ -633,14 +643,14 @@ jobs:
           # git diff --quiet 的結束碼：0 是沒有差異，1 是有差異，其他是比對指令本身失敗（例如路徑寫法 git 不認得）。
           # 結束碼先存下來再判斷，結束碼 1 時 set -e 才不會直接中止步驟，三種結果各自輸出自己的說明
           DIFF_STATUS=0
-          git diff --quiet origin/main HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
+          git diff --quiet "$MAIN_SHA" HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
           case "$DIFF_STATUS" in
             0)
               echo "部署內容和 main 目前的內容相同"
               ;;
             1)
               echo "::error::部署內容和 main 目前的內容不同：main 上同一個版號已經有較新的部署內容。這次不會推送映像、不會更新任何 stack，也不會建立 tag 或 Release。main 上較新的 commit 的 CD run 會部署這個版號；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不同的檔案列在下面"
-              git diff --name-only origin/main HEAD -- "${PATHSPECS[@]}"
+              git diff --name-only "$MAIN_SHA" HEAD -- "${PATHSPECS[@]}"
               exit 1
               ;;
             *)
@@ -755,7 +765,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # tag 已經由版號步驟的 git fetch --tags --force 取得，checkout 也是完整歷史（fetch-depth: 0），這裡不再 fetch。
+          # tag 已經由版號步驟一次取得 main 與所有 tag 的 git fetch 取得，checkout 也是完整歷史（fetch-depth: 0），這裡不再 fetch。
           # 比對的是被檢查的 commit（HEAD）和 tag，不是 origin/main：main 上之後的 commit 不屬於這次 run，它們各自的 run 會提醒。
           #
           # 只比對內容還不夠，還要看先後：同一個版號的較新 commit 可能已經先部署，把 tag 建在它身上
@@ -923,6 +933,7 @@ jobs:
       # 注意：這個 sed 只認雙引號，所以 pyproject.toml 的版號必須以雙引號書寫（version = "X.Y.Z"）。
       # infra/contract/workflows 的 TestBackendCDDeploySedReadsPyprojectVersion 會以這個 sed 樣式檢查 apps/backend/pyproject.toml。
       - name: Verify version is still declared on main
+        id: version
         env:
           # 這次要部署的版號，來自 build job（build 已確認它是三段版號）
           VERSION: ${{ needs.build.outputs.version }}
@@ -951,41 +962,49 @@ jobs:
             esac
           }
 
-          # 重新取得 main，才看得到 build 之後的新提交；checkout 沒有保存憑證，公開 repo 仍可匿名 fetch，取不到時步驟失敗
+          # 重新取得一次 main 並記下它的 commit SHA（MAIN_SHA），才看得到 build 之後的新提交；
+          # 這個步驟讀 main 的版號、下一步 Verify deployed content still matches main 比對部署內容，都對同一個快照判斷。
+          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch，取不到時步驟失敗
           git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
-          MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version)
+          MAIN_SHA=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+          MAIN_VERSION=$(git show "${MAIN_SHA}:${VERSION_FILE}" | read_version)
           if ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::origin/main 的 ${VERSION_FILE} 的版號必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
+            echo "::error::origin/main（${MAIN_SHA}）的 ${VERSION_FILE} 的版號必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
             exit 1
           fi
           if [ "$VERSION" != "$MAIN_VERSION" ]; then
             echo "::error::這次 commit 的版號 ${VERSION} 不是 main 目前宣告的版號 ${MAIN_VERSION}：main 上已宣告較新的版號，不能把較舊的 commit 部署到正式環境。這次不會推送映像，也不會更新任何 stack。若版號 ${MAIN_VERSION} 的 CD run 因為被取代而取消，請到 Actions 頁面重跑那個 run"
             exit 1
           fi
+          echo "main_sha=${MAIN_SHA}" >> "$GITHUB_OUTPUT"
           echo "版號 ${VERSION} 就是 main 目前宣告的版號"
 
-      # 取得 AWS 憑證與推送映像之前，再比對一次部署內容：build 的比對到現在可能已過了好幾分鐘（建置映像、等待部署），
-      # main 這段時間可能又合併了以同一個版號改了部署內容的 commit。內容和 main 不同就失敗，不推送映像，也不更新任何 stack。
+      # 取得 AWS 憑證與推送映像之前，再比對一次部署內容：對照上一步（Verify version is still declared on main）剛取得並記下的 main 快照（MAIN_SHA），
+      # 確認 build 到部署之間 main 沒有合併同一個版號的新部署內容。內容不同就失敗，不推送映像，也不更新任何 stack。
       # 這份 run 和 build job 的 Verify deployed content matches main 逐字相同（原因與說明在腳本裡），
       # 部署內容取自 build job 的輸出，這個 job 不執行任何語言環境，只用 git 比對。
       - name: Verify deployed content still matches main
         env:
           # 部署內容：stacks 每一行的模板與參數檔，再接映像來源，每行一個 git pathspec，來自 build job（build 已驗證過）
           DEPLOY_CONTENT_PATHS: ${{ needs.build.outputs.deploy_content_paths }}
+          # 版號步驟記下的 main commit SHA：版號與部署內容對同一個快照判斷，這個步驟不再 fetch
+          MAIN_SHA: ${{ steps.version.outputs.main_sha }}
         run: |
           set -euo pipefail
 
-          # 比對部署內容和 main 最新的內容。build job 與 deploy job 各有一份這個步驟，GitHub Actions 的步驟之間不能共用 shell 腳本，
-          # 所以各留一份，兩份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
+          # 比對部署內容和版號步驟記下的 main 快照（MAIN_SHA）。build job、deploy job 與 Web CD 的 version job 各有一份這個步驟，
+          # GitHub Actions 的步驟之間不能共用 shell 腳本，所以各留一份，三份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
           #
           # 內容不同時讓步驟失敗，不是略過：這次的 commit 部署的是 main 上已經被取代的內容，
           # 如果照常部署並建立這個版號的 tag，正式環境就會是舊內容；之後 main 上較新的 commit 的 run 只看到版號已經有 tag 就略過，
           # 新的內容永遠不會部署。失敗就不會建立 tag，main 上較新的 commit 的 run 才會接著部署這個版號。
           # 這個失敗的紅色結果是這個 run 唯一的提醒，所以錯誤訊息直接寫出之後要怎麼確認。
 
-          # 重新取得 main，才看得到這個 run 開始之後才合併的 commit；
-          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch，取不到時步驟失敗，不會放行
-          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          # 必須收到版號步驟記下的完整 40 碼小寫十六進位 commit SHA，不退回 origin/main（退回會回到兩個快照的問題）
+          if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::沒有收到版號步驟記下的 main commit，無法比對部署內容。這次不會推送映像、不會更新任何 stack，也不會建置或部署網站"
+            exit 1
+          fi
 
           # 部署內容：每行一個 git pathspec，空白行略過
           PATHSPECS=()
@@ -1002,14 +1021,14 @@ jobs:
           # git diff --quiet 的結束碼：0 是沒有差異，1 是有差異，其他是比對指令本身失敗（例如路徑寫法 git 不認得）。
           # 結束碼先存下來再判斷，結束碼 1 時 set -e 才不會直接中止步驟，三種結果各自輸出自己的說明
           DIFF_STATUS=0
-          git diff --quiet origin/main HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
+          git diff --quiet "$MAIN_SHA" HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
           case "$DIFF_STATUS" in
             0)
               echo "部署內容和 main 目前的內容相同"
               ;;
             1)
               echo "::error::部署內容和 main 目前的內容不同：main 上同一個版號已經有較新的部署內容。這次不會推送映像、不會更新任何 stack，也不會建立 tag 或 Release。main 上較新的 commit 的 CD run 會部署這個版號；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不同的檔案列在下面"
-              git diff --name-only origin/main HEAD -- "${PATHSPECS[@]}"
+              git diff --name-only "$MAIN_SHA" HEAD -- "${PATHSPECS[@]}"
               exit 1
               ;;
             *)

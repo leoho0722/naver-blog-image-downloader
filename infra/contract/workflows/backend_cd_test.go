@@ -52,7 +52,12 @@ const (
 	// backendImageParameter 是共用 photo-resources 模板接收映像位置的參數名稱，不在參數檔裡，部署時另外傳入。
 	backendImageParameter = "PythonImageUri"
 	// backendMainVersionRef 是 origin/main 上版號檔的位置，git show 的參數寫法是 <ref>:<路徑>，路徑來自步驟 env 的 VERSION_FILE。
+	// 保留給略過時的提醒步驟 Warn if main's version is unreleased 使用 (它繼續讀 origin/main，不讀 MAIN_SHA)；
+	// build 與 deploy 兩個 job 的版號步驟改讀單一快照，見 backendMainSnapshotVersionRef。
 	backendMainVersionRef = "origin/main:${VERSION_FILE}"
+	// backendMainSnapshotVersionRef 是版號步驟記下的 main 快照 (MAIN_SHA) 上版號檔的位置，git show 的參數寫法是 <ref>:<路徑>，路徑來自步驟 env 的 VERSION_FILE。
+	// 只給 build 與 deploy 兩個 job 的版號步驟使用，和略過時讀 origin/main 的 backendMainVersionRef 分開，兩邊不會混用。
+	backendMainSnapshotVersionRef = "${MAIN_SHA}:${VERSION_FILE}"
 	// backendSkipClause 是 deploy job 的 if 在四個來源條件之外多的一個條件：版號已發布而略過時，deploy 不執行 (release 依賴 deploy，也跟著略過)。
 	backendSkipClause = "needs.build.outputs.skip != 'true'"
 	// backendNotSkippedCondition 是「沒有略過」的條件：版號已發布而略過時為 false，build job 的映像步驟只在它成立時執行。
@@ -728,15 +733,57 @@ func TestBackendCDSplitsPermissionsByJob(t *testing.T) {
 	}
 }
 
-// mainVersionGuard 回傳 job 裡比對 origin/main 版號的步驟，也就是以 git show 讀出 origin/main 上版號檔 (路徑來自 VERSION_FILE) 的那個步驟；
-// 找不到時讓測試立刻失敗。步驟必須排在 checkout 與確認 main 兩個步驟之後 (第 3 個以後)，才讀得到已取得的 origin/main。
+// mainAndTagsFetchIndex 回傳 run 裡同時取得 origin 的 main 與所有 tag 的那一個 git fetch 指令的位置 (引數含 origin、refs/heads/main 與 refs/tags/)；找不到回傳 -1。
+func mainAndTagsFetchIndex(run string) int {
+	for index, command := range shellCommands(run) {
+		if len(command) < 2 || command[0] != "git" || command[1] != "fetch" {
+			continue
+		}
+		hasOrigin := slices.Contains(command, "origin")
+		hasMainRefspec := slices.ContainsFunc(command, func(token string) bool {
+			return strings.Contains(token, "refs/heads/main") && strings.Contains(token, "refs/remotes/origin/main")
+		})
+		hasTagsRefspec := slices.ContainsFunc(command, func(token string) bool {
+			return strings.Contains(token, "refs/tags/")
+		})
+		if hasOrigin && hasMainRefspec && hasTagsRefspec {
+			return index
+		}
+	}
+	return -1
+}
+
+// mainSnapshotRevParseIndex 回傳 run 裡以 git rev-parse --verify 記下 origin/main commit SHA (引數含 refs/remotes/origin/main) 的指令位置；找不到回傳 -1。
+func mainSnapshotRevParseIndex(run string) int {
+	for index, command := range shellCommands(run) {
+		if len(command) >= 3 && command[0] == "git" && command[1] == "rev-parse" && command[2] == "--verify" &&
+			slices.ContainsFunc(command[3:], func(token string) bool { return strings.Contains(token, "refs/remotes/origin/main") }) {
+			return index
+		}
+	}
+	return -1
+}
+
+// tagCheckRevParseIndex 回傳 run 裡以 git rev-parse --verify 檢查 tag 是否存在 (引數含 refs/tags/) 的指令位置；找不到回傳 -1。
+func tagCheckRevParseIndex(run string) int {
+	for index, command := range shellCommands(run) {
+		if len(command) >= 3 && command[0] == "git" && command[1] == "rev-parse" && command[2] == "--verify" &&
+			slices.ContainsFunc(command[3:], func(token string) bool { return strings.Contains(token, "refs/tags/") }) {
+			return index
+		}
+	}
+	return -1
+}
+
+// mainVersionGuard 回傳 job 裡比對 main 快照版號的步驟，也就是以 git show 讀出 MAIN_SHA 上版號檔 (路徑來自 VERSION_FILE) 的那個步驟；
+// 找不到時讓測試立刻失敗。步驟必須排在 checkout 與確認 main 兩個步驟之後 (第 3 個以後)。
 func mainVersionGuard(t *testing.T, jobName string, steps []stepView) stepView {
 	t.Helper()
 	guard, ok := findStep(steps, func(step stepView) bool {
-		return len(findCommands(step.Run, "git", "show", backendMainVersionRef)) > 0
+		return len(findCommands(step.Run, "git", "show", backendMainSnapshotVersionRef)) > 0
 	})
 	if !ok {
-		t.Fatalf("job %s 必須有步驟以 git show %s 讀出 main 目前宣告的版號", jobName, backendMainVersionRef)
+		t.Fatalf("job %s 必須有步驟以 git show %s 讀出 main 快照宣告的版號", jobName, backendMainSnapshotVersionRef)
 	}
 	if guard.Index < 2 {
 		t.Errorf("job %s 比對 main 版號的步驟 (第 %d 個) 必須在 checkout 與確認 main 兩個步驟之後", jobName, guard.Index+1)
@@ -745,7 +792,7 @@ func mainVersionGuard(t *testing.T, jobName string, steps []stepView) stepView {
 }
 
 // requireVersionMismatchFails 確認比對步驟在「這次的版號 $VERSION 不等於 main 的版號 $MAIN_VERSION」時會失敗：
-// 先讀出 main 的版號再比對，比對失敗的區塊 (到下一個 fi 之前) 先以 ::error:: 說明原因再 exit 1，
+// 先讀出 main 快照的版號再比對，比對失敗的區塊 (到下一個 fi 之前) 先以 ::error:: 說明原因再 exit 1，
 // 沒有 || true 之類的放行寫法，步驟也沒有設 continue-on-error。
 func requireVersionMismatchFails(t *testing.T, jobName string, guard stepView) {
 	t.Helper()
@@ -753,8 +800,8 @@ func requireVersionMismatchFails(t *testing.T, jobName string, guard stepView) {
 	if found := findCommands(guard.Run, compare...); len(found) != 1 {
 		t.Fatalf("job %s 的比對步驟必須剛好有一個 [ \"$VERSION\" != \"$MAIN_VERSION\" ] 判斷，實際有 %d 個", jobName, len(found))
 	}
-	if showIndex, compareIndex := commandIndex(guard.Run, "git", "show", backendMainVersionRef), commandIndex(guard.Run, compare...); showIndex < 0 || showIndex > compareIndex {
-		t.Errorf("job %s 必須先讀出 main 的版號 (git show 位置 %d) 再比對 (比對位置 %d)", jobName, showIndex, compareIndex)
+	if showIndex, compareIndex := commandIndex(guard.Run, "git", "show", backendMainSnapshotVersionRef), commandIndex(guard.Run, compare...); showIndex < 0 || showIndex > compareIndex {
+		t.Errorf("job %s 必須先讀出 main 快照的版號 (git show 位置 %d) 再比對 (比對位置 %d)", jobName, showIndex, compareIndex)
 	}
 
 	// 比對的那一行之後、下一個 fi 之前，必須有 ::error:: 的說明與 exit 1，也就是版號不符時步驟失敗
