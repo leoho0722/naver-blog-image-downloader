@@ -64,11 +64,11 @@ pnpm format                            # Prettier 格式化所有原始碼
 pnpm format:check                      # 檢查格式是否正確（CI 用）
 ```
 
-**工具版本只寫一處**：Node 的主版號寫在 `apps/web/.node-version`，pnpm 的版本寫在 `package.json` 的 `packageManager` 欄位；Web CI 與 Deploy Pages 都從這兩處讀，workflow 裡不寫版本。要升級 Node 或 pnpm，只改這兩處。pnpm 10 以上的本機 pnpm 看到 `packageManager` 時，會自動切換到它指定的版本（第一次需要網路下載），不必自己安裝指定版本。這兩個檔案都在 `apps/web` 底下，改了算部署內容，要 bump 版號才會上線（見下方「發版流程」）。
+**工具版本只寫一處**：Node 的主版號寫在 `apps/web/.node-version`，pnpm 的版本寫在 `package.json` 的 `packageManager` 欄位；Web CI 與 Deploy Pages 都從這兩處讀，workflow 裡不寫版本。要升級 Node 或 pnpm，只改這兩處。pnpm 10 以上的本機 pnpm 看到 `packageManager` 時，會自動切換到它指定的版本（第一次需要網路下載），不必自己安裝指定版本。這兩個檔案都在 `apps/web` 底下，改了算部署內容，要 bump 版號才會上線（見下方 CI/CD 的「沒有 bump 就不會上線」）。
 
 ## CI/CD（GitHub Actions）
 
-觸發條件、來源檢查、權限與重跑方式見 [`infra/README.md`](../../infra/README.md) 的 CI 一覽與「Web CD：部署 GitHub Pages 並建立 tag 與 Release」。開發時要記得：
+觸發條件、來源檢查、權限與重跑方式見 [`infra/README.md`](../../infra/README.md) 的「workflow 一覽」與「Web CD：部署 GitHub Pages 並建立 tag 與 Release」。開發時要記得：
 
 - **Web CI**（`web-ci.yml`）：`apps/web/**` 或 `contracts/job/**` 有變動時執行型別檢查、單元測試、Vite build 與 Prettier 格式檢查（`url-validator` 的測試會讀 `contracts/job/blog_urls.json`）。本 repo 的 PR 格式不符時，修正 job 會以 GitHub App 執行 `pnpm format` 並推回 PR 分支；fork 的 PR 與 push 格式不符時直接失敗。
 - **沒有 bump 就不會上線**：網站只由 Web CD 部署（push 到 `main` 不會直接部署）。`apps/web/package.json` 的版號已有 `web-v<version>` tag 時 Web CD 會略過，網站不更新。部署內容是 `apps/web` 扣掉 `src/__tests__`、`CLAUDE.md` 與 `.env.example`；`.node-version`、`package.json`、`vite.config.ts` 這類設定也算。

@@ -9,7 +9,7 @@
 
 | 函式 | 入口 | 職責 |
 | --- | --- | --- |
-| 照片函式 | `app.lambda_handler`（映像預設的 `CMD`） | 只執行一般任務的擷取 worker（Playwright），其他事件一律忽略並印 `event_ignored`；沒有 S3 權限 |
+| 照片函式 | `app.lambda_handler`（映像預設的 `CMD`） | 只執行一般任務的擷取 worker（Playwright）；其他類型的 worker 事件印 `worker_event_ignored`，不是 worker 的事件印 `event_ignored`，都忽略。沒有 S3 權限 |
 | 任務服務 `<stack 名稱>-python-jobs` | `job_service_app.lambda_handler` | **唯一讀寫 S3 `jobs/` 的函式**。回應 `POST /api/photos`、`GET /api/jobs/{job_id}`，以及其他函式經 Lambda Invoke 呼叫的內部 API（八個操作，見 `src/jobs/api.py`） |
 | 打包服務 `<stack 名稱>-python-packager` | `packager_app.lambda_handler` | `POST /api/packages`、`GET /api/packages/{package_id}` 與打包 worker；任務只經 `jobs.client` 向任務服務取得 |
 
@@ -28,7 +28,7 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 
 ## 改動時要一起改的地方
 
-- **新增或移除 API 路由**：在 `routes/jobs.py` 或 `routes/packages.py` 的 `_ROUTES` 加一筆（鍵和模板的 `routeKey` 逐字相同），並改 `infra/platform/api-gateway.yaml` 的路由、整合與呼叫權限。`tests/test_route_table_template.py` 與 `infra/contract/platform/route_tables_test.go` 各檢查一邊。新增時先合併後端、再合併平台；移除時相反，而且要確認 Platform CD 已部署、tag 已建立，才合併後端。新的路由不要加在照片函式。全新的路由模組要加進入口的允許清單（`test_architecture_boundaries.py` 的 `JOB_SERVICE_ALLOWED_ROUTE_MODULES` 或 `PACKAGER_ALLOWED_ROUTE_MODULES`）。
+- **新增或移除 API 路由**：在 `routes/jobs.py` 或 `routes/packages.py` 的 `_ROUTES` 加一筆（鍵和模板的 `routeKey` 逐字相同），並改 `infra/platform/api-gateway.yaml` 的路由、整合與呼叫權限。`tests/test_route_table_template.py` 與 `infra/contract/platform/route_tables_test.go` 各檢查一邊。新增時先合併後端，確認 Backend CD 成功、`backend-v<新版號>` 的 tag 已建立，再合併平台；移除時相反，確認 Platform CD 成功、tag 已建立，才合併後端（理由見 infra/README 的「三條發版線的部署順序」）。新的路由不要加在照片函式。全新的路由模組要加進入口的允許清單（`test_architecture_boundaries.py` 的 `JOB_SERVICE_ALLOWED_ROUTE_MODULES` 或 `PACKAGER_ALLOWED_ROUTE_MODULES`）。
 - **新增背景 worker**：以 `@worker("<類型>")` 註冊，在執行它的入口匯入該模組，並把類型加進那個入口的 `WORKER_TYPES`。少做一件，事件都不會執行，只會印 `worker_event_ignored`。
 - **新增 Lambda 入口**：入口開頭要呼叫 `helper.clear_logs()`，否則寫進 S3 的 log 會混到前一次呼叫的紀錄。
 - **改任務服務內部 API 的形狀**：改 `contracts/job/operations.json`，Python（`tests/test_job_operation_contracts.py`、`tests/test_job_service_client_calls.py`）與 Go（`job_service_client_test.go`）的測試都要通過；新增範例時 Go 要二選一（見 [apps/backend-go/CLAUDE.md](../backend-go/CLAUDE.md)）。
@@ -61,6 +61,7 @@ uv run --no-sync ruff check .                                         # lint（�
 uv run --no-sync ruff format --check .                                # 格式檢查（要直接排版就拿掉 --check）
 ```
 
+- 部署內容是映像的原始碼（`Dockerfile`、`.dockerignore`、`Dockerfile.dockerignore`、`pyproject.toml`、`uv.lock`、`src/`）、`infra/photo-resources.yaml` 與 `infra/params/prod-photo-resources.json`，改了要 bump `pyproject.toml` 的版號（在 `apps/backend` 執行 `uv version --bump patch` 或 `minor`）。只改測試、文件或測試環境的參數檔不必 bump。
 - 改了 `infra/photo-resources.yaml` 或它的參數檔：另外在 `infra/contract` 執行 `go test -race -count=1 ./...`，並在主機的 repo 根目錄執行 `uvx cfn-lint@<版號> infra/photo-resources.yaml`（版號寫在 `.github/actions/setup-cfn-lint/action.yml`）。
 - 流程測試經 `tests/flow_wiring.py` 從 Lambda 入口執行，替身在 `tests/flow_fakes.py` 與 `tests/browser_fakes.py`，寫新測試前先找現成的。新增看守類的測試時，要確認它真的掃得到目標、不是空轉（參考 `test_architecture_boundaries.py` 的 `ScanSanityTests`）；spec 的範例表逐列寫死成測試資料。
 
