@@ -12,6 +12,12 @@ import { useColorScheme } from "../../lib/hooks/use-color-scheme";
 import { isValid } from "../../lib/services/url-validator";
 import { useBlogInputStore } from "../../lib/stores/use-blog-input-store";
 
+/**
+ * 首頁的網址輸入表單：輸入框、「貼上」、「擷取圖片」與「使用 AI 解析」開關，以及錯誤訊息。
+ *
+ * 也可以把網址直接拖進表單；拖進來的文字是合法的 Naver 部落格網址才會填入。
+ * 送出時呼叫 store 的 fetchPhotos，請求進行中時整個表單停用。
+ */
 export default function BlogInputForm() {
   const { t } = useTranslation();
   const { blogUrl, setUrl, fetchPhotos, fetchPhase, error } =

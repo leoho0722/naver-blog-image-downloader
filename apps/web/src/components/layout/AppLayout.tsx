@@ -3,6 +3,10 @@ import { Outlet, Link } from "react-router-dom";
 
 import AppHeaderControls from "./AppHeaderControls";
 
+/**
+ * Web App 頁面（首頁與相簿頁）共用的外框：頁首有網站名稱、版號與設定按鈕，
+ * 底下的 <Outlet /> 依網址放入首頁或相簿頁。
+ */
 export default function AppLayout() {
   const { t } = useTranslation();
 

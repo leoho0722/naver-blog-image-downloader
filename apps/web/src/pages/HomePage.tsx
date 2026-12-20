@@ -9,6 +9,12 @@ import { useClipboard } from "../lib/hooks/use-clipboard";
 import { useBlogInputStore } from "../lib/stores/use-blog-input-store";
 import { useSettingsStore } from "../lib/stores/use-settings-store";
 
+/**
+ * Web App 首頁：輸入部落格網址並擷取照片。
+ *
+ * 第一次造訪時先只顯示歡迎卡；擷取完成後導到相簿頁，並把結果透過導覽的 state 帶過去。
+ * 閒置時視窗重新取得焦點會檢查剪貼簿，裡面是 Naver 部落格網址就自動填入。
+ */
 export default function HomePage() {
   const { t } = useTranslation();
   const { fetchPhase, fetchResult, jobId, setUrl, reset } = useBlogInputStore();

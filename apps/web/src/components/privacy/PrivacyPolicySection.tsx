@@ -1,9 +1,4 @@
-/**
- * PrivacyPolicySection — 渲染單一隱私政策章節。
- *
- * 每個章節包含標題（`title`）與內文（`body`）；
- * `body` 允許為字串（單段落）或字串陣列（多段落），陣列會逐項渲染為 `<p>`。
- */
+/** PrivacyPolicySection 的屬性 */
 export interface PrivacyPolicySectionProps {
   /** section 對應的穩定 id，會用於 heading 的 anchor */
   id: string;
@@ -13,6 +8,12 @@ export interface PrivacyPolicySectionProps {
   body: string | string[];
 }
 
+/**
+ * PrivacyPolicySection — 渲染單一隱私政策章節。
+ *
+ * 每個章節包含標題（`title`）與內文（`body`）；
+ * `body` 允許為字串（單段落）或字串陣列（多段落），陣列會逐項渲染為 `<p>`。
+ */
 export default function PrivacyPolicySection({
   id,
   title,

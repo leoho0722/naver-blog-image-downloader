@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 
 import { PUBLIC_FOOTER_LINKS } from "../../lib/config/public-navigation";
 
+/** 公開頁面（介紹頁、隱私權政策、404）共用的頁尾：版權文字、站內連結與 GitHub 連結 */
 export default function IntroFooter() {
   const { t } = useTranslation();
 

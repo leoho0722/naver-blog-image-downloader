@@ -2,11 +2,24 @@ import { useTranslation } from "react-i18next";
 
 import type { FetchPhase } from "../../lib/stores/use-blog-input-store";
 
+/** FetchProgress 的屬性 */
 interface FetchProgressProps {
+  /** 目前的擷取階段 */
   phase: FetchPhase;
 }
 
-const STEPS: { key: FetchPhase; labelKey: string; messageKey: string }[] = [
+/** 進度列上的一個步驟 */
+interface FetchStep {
+  /** 這個步驟對應的擷取階段 */
+  key: FetchPhase;
+  /** 步驟名稱的翻譯 key */
+  labelKey: string;
+  /** 進行到這一步時，下方說明文字的翻譯 key */
+  messageKey: string;
+}
+
+/** 進度列依序顯示的三個步驟：送出、處理中、完成 */
+const STEPS: FetchStep[] = [
   {
     key: "submitting",
     labelKey: "fetchStepSubmitting",
@@ -24,6 +37,7 @@ const STEPS: { key: FetchPhase; labelKey: string; messageKey: string }[] = [
   },
 ];
 
+/** 擷取進度：顯示目前走到哪一步與對應的說明；還沒開始或出錯時不顯示 */
 export default function FetchProgress({ phase }: FetchProgressProps) {
   const { t } = useTranslation();
 

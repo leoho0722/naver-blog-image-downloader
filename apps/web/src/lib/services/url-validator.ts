@@ -296,6 +296,7 @@ export function isValid(url: string): boolean {
   );
 }
 
+/** 把手機版網址（m.blog.naver.com）換成電腦版（blog.naver.com），讓同一篇文章只有一種寫法 */
 export function normalize(url: string): string {
   return url.replace("://m.blog.naver.com/", "://blog.naver.com/");
 }

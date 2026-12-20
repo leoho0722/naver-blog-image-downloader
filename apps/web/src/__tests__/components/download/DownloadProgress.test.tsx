@@ -13,6 +13,7 @@ import {
 } from "../../../lib/stores/use-download-store";
 import { pressEscapeOn } from "../../test-utils/dialog";
 
+/** 模擬 react-i18next 時用的設定；各測試可以直接改它 */
 const mockI18n = vi.hoisted(() => ({
   // 目前模擬的語系；null 表示直接回傳翻譯鍵名（多數測試只關心畫面用了哪個翻譯鍵）
   locale: null as "en" | "ja" | null,
@@ -33,9 +34,13 @@ vi.mock("react-i18next", () => ({
   }),
 }));
 
+/** 元件從下載 store 讀到的狀態；每個測試在渲染前設定 */
 let mockState: {
+  /** 目前的下載階段 */
   downloadPhase: DownloadPhase;
+  /** 打包失敗時的錯誤；沒有錯誤時是 null */
   error: DownloadError | null;
+  /** 打包完成時的檔案數 */
   fileCount: number;
 };
 
@@ -184,6 +189,7 @@ function staleFailureResponse(): Response {
   });
 }
 
+/** 取得畫面上的打包進度對話框 */
 function getDialog() {
   return screen.getByRole("dialog") as HTMLDialogElement;
 }

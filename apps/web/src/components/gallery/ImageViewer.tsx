@@ -19,15 +19,23 @@ import { useTranslation } from "react-i18next";
 import type { PhotoEntity } from "../../lib/api/types";
 import { useModalDialog } from "../../lib/hooks/use-modal-dialog";
 
+/** ImageViewer 的屬性 */
 interface ImageViewerProps {
+  /** 可以左右切換瀏覽的照片 */
   photos: PhotoEntity[];
+  /** 打開時先顯示第幾張照片（從 0 起算） */
   initialIndex: number;
+  /** 關閉檢視器時呼叫 */
   onClose: () => void;
+  /** 按下載按鈕時呼叫，參數是目前照片的位置；沒有傳入時不顯示下載按鈕 */
   onDownload?: (index: number) => void;
 }
 
+/** 最小縮放倍率（原始大小） */
 const MIN_SCALE = 1;
+/** 最大縮放倍率 */
 const MAX_SCALE = 5;
+/** 每次放大或縮小增減的倍率 */
 const ZOOM_STEP = 0.5;
 
 /**

@@ -12,8 +12,10 @@ import zhTW from "../../../lib/i18n/messages/zh-TW.json";
  * 任何一個語系缺 key 都會讓使用者看到 raw key 或 fallback 語系文字。
  */
 
+/** 一個語系的翻譯 JSON（巢狀物件） */
 type Locale = Record<string, unknown>;
 
+/** 把巢狀的翻譯物件攤平成「a.b.c」形式的鍵清單 */
 function flattenKeys(obj: Locale, prefix = ""): string[] {
   const keys: string[] = [];
   for (const [key, value] of Object.entries(obj)) {
@@ -27,12 +29,14 @@ function flattenKeys(obj: Locale, prefix = ""): string[] {
   return keys;
 }
 
+/** 取出某個 namespace（例如 intro）底下的所有鍵 */
 function keysUnder(obj: Locale, namespace: string): string[] {
   return flattenKeys(obj).filter(
     (k) => k === namespace || k.startsWith(`${namespace}.`),
   );
 }
 
+/** 要檢查四語系是否一致的 namespace */
 const NAMESPACES = ["intro", "notFound"] as const;
 
 describe("i18n intro / notFound 四語系 key 對齊", () => {

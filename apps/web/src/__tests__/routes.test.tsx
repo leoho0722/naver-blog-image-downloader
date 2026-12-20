@@ -49,6 +49,7 @@ vi.mock("../components/onboarding/OnboardingCard", () => ({
   default: () => null,
 }));
 
+/** 以記憶體路由器從指定路徑開始渲染整個網站的路由，回傳路由器讓測試檢查導向後的位置 */
 async function renderAt(path: string) {
   const { appRoutes } = await import("../routes");
   const router = createMemoryRouter(appRoutes, {

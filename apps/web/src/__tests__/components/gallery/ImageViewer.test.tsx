@@ -13,12 +13,14 @@ vi.mock("react-i18next", () => ({
   }),
 }));
 
+/** 檢視器測試用的 5 張照片，id 與檔名依序是 0 到 4 */
 const PHOTOS: PhotoEntity[] = Array.from({ length: 5 }, (_, i) => ({
   id: String(i),
   url: `https://blogfiles.pstatic.net/${i}.jpg`,
   filename: `${i}.jpg`,
 }));
 
+/** 從第一張照片打開檢視器，回傳關閉回呼與對話框元素 */
 function renderViewer(onClose = vi.fn()) {
   render(<ImageViewer photos={PHOTOS} initialIndex={0} onClose={onClose} />);
   return { onClose, dialog: screen.getByRole("dialog") as HTMLDialogElement };

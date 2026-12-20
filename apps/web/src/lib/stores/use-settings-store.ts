@@ -1,16 +1,25 @@
 import i18n from "i18next";
 import { create } from "zustand";
 
+/** 主題模式：跟著系統、亮色或暗色 */
 export type ThemeMode = "system" | "light" | "dark";
+/** 支援的介面語系 */
 export type AppLocale = "zh-TW" | "en" | "ja" | "ko";
 
+/** 使用者設定的狀態與動作 */
 interface SettingsState {
+  /** 目前的主題模式 */
   theme: ThemeMode;
+  /** 目前的介面語系 */
   locale: AppLocale;
+  /** 使用者是否已經關掉過新手導覽 */
   hasSeenOnboarding: boolean;
 
+  /** 切換主題：記住選擇、套用到畫面並更新狀態 */
   updateTheme: (theme: ThemeMode) => void;
+  /** 切換語系：記住選擇、切換翻譯並更新狀態 */
   updateLocale: (locale: AppLocale) => void;
+  /** 關掉新手導覽並記住，之後不再顯示 */
   dismissOnboarding: () => void;
 }
 
@@ -26,6 +35,7 @@ function toThemeMode(value: string | null): ThemeMode {
   return value === "light" || value === "dark" ? value : "system";
 }
 
+/** 讀出記住的主題偏好；沒存過或讀不到時跟著系統 */
 function readStoredTheme(): ThemeMode {
   try {
     return toThemeMode(localStorage.getItem(THEME_STORAGE_KEY));
@@ -69,6 +79,7 @@ function applyTheme(theme: ThemeMode) {
   meta.content = theme === "system" ? "light dark" : theme;
 }
 
+/** 讀出記住的語系；沒存過或不是支援的語系時用正體中文 */
 function loadLocale(): AppLocale {
   const stored = localStorage.getItem("locale");
   if (
@@ -81,6 +92,7 @@ function loadLocale(): AppLocale {
   return "zh-TW";
 }
 
+/** 頁面載入時的主題偏好 */
 const initialTheme = readStoredTheme();
 // index.html 的 inline script 已在畫面出現前套用過；這裡再套一次，確保兩邊一致
 applyTheme(initialTheme);
@@ -88,6 +100,7 @@ applyTheme(initialTheme);
 // 讓 <html lang> 從載入那一刻就反映實際語系，搭配後續 updateLocale 同步
 document.documentElement.lang = loadLocale();
 
+/** 使用者設定（主題、語系、新手導覽）的 store */
 export const useSettingsStore = create<SettingsState>((set) => ({
   theme: initialTheme,
   locale: loadLocale(),

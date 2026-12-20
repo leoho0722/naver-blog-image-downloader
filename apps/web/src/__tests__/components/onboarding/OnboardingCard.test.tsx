@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import OnboardingCard from "../../../components/onboarding/OnboardingCard";
 import { pressEscapeOn } from "../../test-utils/dialog";
 
+/** 模擬 store 的 dismissOnboarding，用來確認歡迎卡關閉時呼叫了它 */
 const mockDismissOnboarding = vi.fn();
 
 vi.mock("react-i18next", () => ({

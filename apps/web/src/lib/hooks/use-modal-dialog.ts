@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
 
+/** useModalDialog 的設定 */
 interface UseModalDialogOptions {
   /** 對話框關閉後呼叫（不論是按鈕、Esc 或手機返回手勢），用來同步 React 狀態 */
   onClose: () => void;

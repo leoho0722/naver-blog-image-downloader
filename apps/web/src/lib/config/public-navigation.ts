@@ -12,6 +12,7 @@ export interface PublicFooterLink {
   labelKey: string;
 }
 
+/** 公開頁面頁尾依序顯示的站內連結 */
 export const PUBLIC_FOOTER_LINKS: PublicFooterLink[] = [
   { to: "/privacy", labelKey: "privacy.footerLink" },
 ];

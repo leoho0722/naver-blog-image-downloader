@@ -4,7 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import AppHeaderControls from "../../../components/layout/AppHeaderControls";
 
+/** 模擬 store 的 updateLocale，用來確認按下語言選項時呼叫了它 */
 const mockUpdateLocale = vi.fn();
+/** 模擬 store 的 updateTheme，用來確認按下主題選項時呼叫了它 */
 const mockUpdateTheme = vi.fn();
 
 vi.mock("react-i18next", () => ({
@@ -34,6 +36,7 @@ function dispatchToggle(panel: HTMLElement, newState: "open" | "closed") {
   });
 }
 
+/** 渲染頁首的設定控制項，回傳設定鈕與設定浮層 */
 function renderControls() {
   render(<AppHeaderControls />);
   const trigger = screen.getByRole("button", { name: "settingsTitle" });

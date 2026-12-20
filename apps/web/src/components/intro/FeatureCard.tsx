@@ -1,8 +1,12 @@
 import type { ReactNode } from "react";
 
+/** FeatureCard 要顯示的圖示與文字 */
 interface Props {
+  /** 卡片左上方的圖示 */
   icon: ReactNode;
+  /** 卡片標題（已翻譯好的文字） */
   title: string;
+  /** 標題下方的說明文字（已翻譯好的文字） */
   desc: string;
 }
 

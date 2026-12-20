@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+/** popover polyfill 模組被載入時會呼叫它，用來確認 polyfill 有沒有被載入 */
 const polyfillLoaded = vi.hoisted(() => vi.fn());
 
 vi.mock("@oddbird/popover-polyfill", () => {

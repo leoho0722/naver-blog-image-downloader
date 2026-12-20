@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { PhotoEntity } from "../../../lib/api/types";
 import { useGalleryStore } from "../../../lib/stores/use-gallery-store";
 
+/** store 測試用的 3 張照片，id 依序是 0 到 2 */
 const PHOTOS: PhotoEntity[] = [
   { id: "0", url: "https://img/0.jpg", filename: "0.jpg" },
   { id: "1", url: "https://img/1.jpg", filename: "1.jpg" },

@@ -2,14 +2,22 @@ import { useTranslation } from "react-i18next";
 
 import { useGalleryStore } from "../../lib/stores/use-gallery-store";
 
+/** SelectionToolbar 從 GalleryPage 收到的兩個下載回呼 */
 interface SelectionToolbarProps {
+  /** 使用者按「全部下載」時呼叫 */
   onDownloadAll: () => void;
+  /** 使用者按「下載已選取」時呼叫（只有選取模式下選了照片才會出現這個按鈕） */
   onDownloadSelected: () => void;
 }
 
+/** 工具列上每個膠囊按鈕共用的 Tailwind class（形狀、大小、字型與轉場） */
 const PILL_BASE =
   "shrink-0 rounded-full px-[15px] py-2 text-[13px] font-semibold transition-all duration-200";
 
+/**
+ * 相簿上方固定住的工具列：顯示照片張數與已選取張數，
+ * 並提供「全選」、進出選取模式、「下載已選取」與「全部下載」按鈕。
+ */
 export default function SelectionToolbar({
   onDownloadAll,
   onDownloadSelected,
