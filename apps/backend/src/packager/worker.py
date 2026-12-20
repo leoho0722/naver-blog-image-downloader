@@ -23,12 +23,6 @@ _LOG_NOT_SAVED_EVENT = "package_log_not_saved"
 # 呼叫權限有問題時還會帶帳號 ID 與角色 ARN，所以只寫進打包 log，不放進打包文件
 _JOB_UNAVAILABLE_MESSAGE = "暫時無法讀取任務資料，請稍後再試。"
 
-# 打包時發生沒有其他訊息可用的非預期失敗（例如寫入 ZIP 失敗、暫存空間不足、上傳失敗、IMAGE_HOSTS 設定不能用），
-# 打包文件裡給使用者看的固定訊息的前半句。完整的訊息會在後面用全形括號附上錯誤代碼，
-# 例如「打包時發生錯誤，請稍後再試。（錯誤代碼：1001）」。例外本身的說明可能帶暫存路徑、bucket 名稱或 S3 key，
-# 所以不放進打包文件，也不印到一定會輸出的紀錄，只寫進打包 log
-_PACKAGING_FAILED_MESSAGE = "打包時發生錯誤，請稍後再試。"
-
 # 打包因非預期的失敗而結束時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
 _PACKAGE_FAILED_EVENT = "package_failed"
 
@@ -177,7 +171,7 @@ def handle_package_worker(event, context):
         repository.update_package(
             package_id,
             PackageStatus.FAILED,
-            {"error": f"{_PACKAGING_FAILED_MESSAGE}（錯誤代碼：{error_code_value}）"},
+            {"error": error_codes.packaging_failure_message(error_code_value)},
         )
     finally:
         try:
