@@ -34,8 +34,24 @@ name: Release Component
 # 不合格就在動到任何 tag 之前失敗；version_file、release_notes_paths 的格式不在這裡檢查，仍由呼叫端負責（見上面的說明）。
 # 錯誤訊息只寫是哪個輸入不合格，不印出輸入的原始值：輸入來自呼叫端，log 是公開的，不能保證裡面沒有不該出現的內容。
 #
-# 這個 job 在 macOS runner 執行，系統內建的 bash 是 3.2 版，所以所有 run 腳本都只用 3.2 也有的語法
-# （不使用 mapfile、readarray、關聯陣列、nameref 與 ${變數,,} 這類 bash 4 以後才有的寫法）。
+# 這個 job 在 GitHub 託管的 macOS 映像（xcode-27）執行，系統內建的 bash 是 3.2 版，所以所有 run 腳本都只用 3.2 也有的語法
+# （不使用 mapfile、readarray、關聯陣列、nameref 與 ${變數,,} 這類 bash 4 以後才有的寫法），新步驟也不使用 jq。
+#
+# release job 的步驟順序與處理路徑：
+# 1. Validate release inputs → Checkout code → Verify commit is on main：先驗輸入、檢出已部署 commit、確認位於 main。
+# 2. Check existing release tag（id: existing）：先查遠端是否已有這次的 tag（annotated tag 取 ^{} 指向的 commit）與 GitHub Release，
+#    早於拒絕只重跑、撰寫 Release Notes 與內容比對：
+#    - 遠端尚無 tag（state=new）：走完整路徑（拒絕只重跑 → 整理 commit → 撰寫 Release Notes → 比對部署內容 → Create release）；
+#    - tag 指向這次部署的 commit、但 Release 不存在（HTTP 404，state=backfill）：略過拒絕只重跑、內容比對與 Create release，
+#      整理 commit 並撰寫 Release Notes 後，由 Create release for existing tag 以 gh release create --verify-tag 只補建 Release（不移動 tag）；
+#    - tag 指向這次部署的 commit、且 Release 已存在（HTTP 200，state=done）：略過其餘步驟，不做任何變更並成功；
+#    - tag 指向其他 commit：失敗並寫出該 commit；讀不到遠端 tag 或 Release：失敗，排除原因後選「Re-run failed jobs」重新檢查。
+# 3. Refuse a re-run of only the release（state 不是 backfill 也不是 done 時執行）：排在整理 commit 與撰寫 Release Notes 之前，
+#    比較 github.run_attempt 與 inputs.deploy_run_attempt；不同時一律拒絕並要求改選「Re-run all jobs」，不花時間跑 LKAI，也不從 git 歷史推斷。
+# 4. Get commits since last release tag → Generate release notes（state 不是 done 時執行）：上一個 tag 只從 HEAD 追溯得到的同前綴 tag 選（--merged HEAD），排除這次的 tag。
+# 5. Create release for existing tag（只在 state=backfill 時執行）：以 --verify-tag 補建 Release。
+# 6. Verify deployed content still matches main before release → Create release（state 不是 backfill 也不是 done 時執行）：
+#    走到這裡一定是和部署同一次執行，不再掃描歷史；可重跑錯誤要求「Re-run all jobs」。
 #
 # 修改來源條件時，呼叫端的 job if 與 concurrency group、deploy-component.yml 三個 job 的 if，以及這裡 release job 的 if 必須一起改。
 on:
@@ -230,8 +246,121 @@ jobs:
           fi
           echo "commit ${HEAD_SHA} 位於 main"
 
+      # 在拒絕只重跑、撰寫 Release Notes 與內容比對之前，先確認遠端是否已有這次的 tag：
+      # - 尚無 tag：state=new，走完整發版流程；
+      # - tag 指向這次部署的 commit，且 Release 不存在（HTTP 404）：state=backfill，只產生 Release Notes 並以 --verify-tag 補建 Release，不移動 tag；
+      # - tag 指向這次部署的 commit，且 Release 已存在（HTTP 200）：state=done，略過其餘步驟並成功；
+      # - tag 指向其他 commit：失敗並寫出該 commit，不移動 tag、也不建立 Release；
+      # - 讀不到遠端 tag 或 Release：失敗，排除原因後可選「Re-run failed jobs」重新檢查。
+      # macOS 內建 bash 是 3.2 版，只用 3.2 也有的語法；只讀第一行的 HTTP 狀態列，不使用 jq。
+      - name: Check existing release tag
+        id: existing
+        env:
+          # 這次發版對應的 tag
+          TAG: ${{ inputs.tag }}
+          # 這次部署的 commit SHA
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          # 以 contents: write 權限的預設 token 查詢 GitHub Release，不新增任何權限
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          # 查詢遠端 tag 與它解開後的 commit（annotated tag 會多一行 ^{}）；結束碼 2 代表遠端沒有這個 tag
+          REMOTE_TAG_OUTPUT=""
+          LS_REMOTE_STATUS=0
+          REMOTE_TAG_OUTPUT=$(git ls-remote --exit-code origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}") || LS_REMOTE_STATUS=$?
+          if [ "$LS_REMOTE_STATUS" -eq 2 ]; then
+            echo "state=new" >> "$GITHUB_OUTPUT"
+            echo "遠端尚無 tag ${TAG}，照常進行發版"
+            exit 0
+          fi
+          if [ "$LS_REMOTE_STATUS" -ne 0 ]; then
+            echo "::error::無法讀取遠端 tag ${TAG}（git ls-remote 的結束碼是 ${LS_REMOTE_STATUS}），不建立 tag 與 Release。請排除原因後在這個 run 頁面選「Re-run failed jobs」重新檢查"
+            exit 1
+          fi
+
+          # annotated tag 有 refs/tags/<TAG>^{} 那一行指向真正的 commit，優先取它；沒有才取 lightweight tag 本身那一行
+          DIRECT_SHA=""
+          PEELED_SHA=""
+          while IFS=$'\t' read -r SHA REF; do
+            if [ "$REF" = "refs/tags/${TAG}^{}" ]; then
+              PEELED_SHA="$SHA"
+            elif [ "$REF" = "refs/tags/${TAG}" ]; then
+              DIRECT_SHA="$SHA"
+            fi
+          done <<< "$REMOTE_TAG_OUTPUT"
+
+          TAG_SHA="$PEELED_SHA"
+          if [ -z "$TAG_SHA" ]; then
+            TAG_SHA="$DIRECT_SHA"
+          fi
+          if ! [[ "$TAG_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::無法解析遠端 tag ${TAG} 指向的 commit，不建立 tag 與 Release。請排除原因後在這個 run 頁面選「Re-run failed jobs」重新檢查"
+            exit 1
+          fi
+
+          if [ "$TAG_SHA" != "$HEAD_SHA" ]; then
+            echo "::error::遠端 tag ${TAG} 已存在，但指向其他 commit ${TAG_SHA}（不是這次部署的 ${HEAD_SHA}），不移動 tag，也不建立 Release"
+            exit 1
+          fi
+
+          # tag 已指向這次部署的 commit：用 gh api --include 查詢 Release，只依標準輸出第一行的 HTTP 狀態碼判斷（不用 jq）
+          RELEASE_RESPONSE=""
+          GH_STATUS=0
+          RELEASE_RESPONSE=$(gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}") || GH_STATUS=$?
+          STATUS_LINE=$(printf '%s\n' "$RELEASE_RESPONSE" | head -n 1)
+          STATUS_LINE=${STATUS_LINE%$'\r'}
+          HTTP_STATUS=""
+          STATUS_LINE_PATTERN='^HTTP/[0-9.]+[[:space:]]+([0-9]{3})([[:space:]]|$)'
+          if [[ "$STATUS_LINE" =~ $STATUS_LINE_PATTERN ]]; then
+            HTTP_STATUS="${BASH_REMATCH[1]}"
+          fi
+
+          if [ "$GH_STATUS" -eq 0 ] && [ "$HTTP_STATUS" = "200" ]; then
+            echo "state=done" >> "$GITHUB_OUTPUT"
+            echo "tag ${TAG} 與它的 GitHub Release 都已存在於 commit ${HEAD_SHA}，不需變更"
+            exit 0
+          fi
+          if [ "$HTTP_STATUS" = "404" ]; then
+            echo "state=backfill" >> "$GITHUB_OUTPUT"
+            echo "tag ${TAG} 已指向這次部署的 commit ${HEAD_SHA}，但尚未建立 GitHub Release，接著只補建 Release"
+            exit 0
+          fi
+
+          echo "::error::無法確認 tag ${TAG} 的 GitHub Release 是否存在（gh 結束碼 ${GH_STATUS}、HTTP 狀態「${HTTP_STATUS:-無}」），不建立 tag 與 Release。請排除原因後在這個 run 頁面選「Re-run failed jobs」重新檢查"
+          exit 1
+
+      # 只重跑 release（RUN_ATTEMPT 與 DEPLOY_RUN_ATTEMPT 不同）而遠端尚無 tag 時，在撰寫 Release Notes 之前直接拒絕：
+      # release 不再從 git 歷史推斷這個版號最後部署的是哪個 commit，改要求在這個 run 頁面選「Re-run all jobs」，
+      # 讓版號與部署內容的關卡重新判斷；tag 已存在時（state 為 backfill 或 done）略過這個步驟，讓只重跑 release 仍可補建缺少的 Release。
+      # macOS 內建 bash 是 3.2 版，只用 3.2 也有的語法，不呼叫 gh、不使用 jq。
+      - name: Refuse a re-run of only the release
+        if: steps.existing.outputs.state != 'backfill' && steps.existing.outputs.state != 'done'
+        env:
+          # 這次 release 是第幾次執行（只重跑 release 時會比 DEPLOY_RUN_ATTEMPT 大）
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          # 部署那次的執行次數（deploy-component.yml 取自 deploy job，web-cd.yml 取自 pages job）
+          DEPLOY_RUN_ATTEMPT: ${{ inputs.deploy_run_attempt }}
+          # 這次部署的 commit SHA，拒絕時寫進錯誤訊息供維運者核對
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          # 這次發版對應的 tag 名稱
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [ "$RUN_ATTEMPT" = "$DEPLOY_RUN_ATTEMPT" ]; then
+            echo "這次發版與部署在同一次執行（第 ${RUN_ATTEMPT} 次），繼續發版流程"
+            exit 0
+          fi
+
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          echo "::error::這次只重跑了 release（release 是第 ${RUN_ATTEMPT} 次執行，部署是第 ${DEPLOY_RUN_ATTEMPT} 次執行），release 不自行判斷這個版號最後部署的是哪個 commit，所以不建立 ${TAG} 的 tag 與 Release。部署的 commit 是 ${HEAD_SHA}，部署的 run 是 ${RUN_URL}（第 ${DEPLOY_RUN_ATTEMPT} 次執行）。請在這個 run 頁面選「Re-run all jobs」，讓版號與部署內容的關卡重新判斷，通過時那次執行會重新部署相同的內容並建立 tag；若 main 已改用新的版號，版號關卡會失敗，舊版號不會有 tag 與 Release，這是預期的結果，請不要自行補 tag"
+          exit 1
+
       # macOS 內建的 bash 是 3.2 版，這個步驟只用 3.2 也有的語法（不使用 mapfile 與關聯陣列）
+      # 上一個 tag 只從 HEAD 追溯得到的同前綴 tag 之中選（--merged HEAD），避免較新版已發布後才補發舊版時選到 HEAD 之後的 tag
       - name: Get commits since last release tag
+        if: steps.existing.outputs.state != 'done'
         env:
           # 這次發布的 tag；找「上一個 tag」時要排除它自己
           TAG: ${{ inputs.tag }}
@@ -241,7 +370,7 @@ jobs:
           RELEASE_NOTES_PATHS: ${{ inputs.release_notes_paths }}
         run: |
           git fetch --tags --force
-          PREVIOUS_TAG=$(git tag --list "${TAG_PREFIX}*" --sort=-version:refname | grep -vxF "${TAG}" | head -n 1 || echo "")
+          PREVIOUS_TAG=$(git tag --list "${TAG_PREFIX}*" --merged HEAD --sort=-version:refname | grep -vxF "${TAG}" | head -n 1 || echo "")
           if [ -n "$PREVIOUS_TAG" ]; then
             RANGE="${PREVIOUS_TAG}..HEAD"
           else
@@ -259,6 +388,7 @@ jobs:
       # 檔頭說明過的例外：這個本地 composite action 從上面以 head_sha 檢出的目錄載入（被部署的那個 commit 版本），
       # 不是 main 最新的版本。這是沿用的做法；commit 已在前面的 Verify commit is on main 步驟確認位於 main，所以風險有限
       - name: Generate release notes
+        if: steps.existing.outputs.state != 'done'
         uses: ./.github/actions/generate-release-notes
         with:
           tag: ${{ inputs.tag }}
@@ -269,19 +399,40 @@ jobs:
           gemini_api_key: ${{ secrets.LKAI_GEMINI_API_KEY }}
           codex_access_token: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}
 
+      # tag 已指向這次部署的 commit、只缺 GitHub Release 時（state=backfill），從 main 載入的這個步驟直接補建 Release：
+      # 帶 --verify-tag 讓 tag 不存在時直接失敗，絕不另外建立或移動 tag。
+      # macOS 內建 bash 是 3.2 版，只用 3.2 也有的語法，不使用 jq。
+      - name: Create release for existing tag
+        if: steps.existing.outputs.state == 'backfill'
+        env:
+          # 已存在於這次部署 commit 的 tag
+          TAG: ${{ inputs.tag }}
+          # 元件顯示名稱，用來組成 Release 標題
+          COMPONENT_NAME: ${{ inputs.component_name }}
+          # 這次部署的版號，用來組成 Release 標題
+          VERSION: ${{ inputs.version }}
+          # 以 contents: write 權限的預設 token 補建 GitHub Release，不新增任何權限
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --verify-tag --title "${COMPONENT_NAME} v${VERSION}" --notes-file "$RUNNER_TEMP/release_notes.md"
+
       # 建立 tag 之前，最後一次比對部署內容和 main 最新的內容。
+      # 這個步驟只在通過 Refuse a re-run of only the release 之後執行（而且遠端尚無 tag），
+      # 所以此時一定是和部署同一次執行，同一條線的 run 在 concurrency group 裡依序執行，不會有別的 run 在這期間更新正式環境。
       # deploy job 的比對在取得 AWS 憑證之前，之後還有推送映像、更新 stack 與撰寫 Release Notes，可能要好幾分鐘。
       # 這段時間 main 合併了同一個版號、改了部署內容的 commit 時，若照樣把 tag 建在這次的 commit，
       # main 上較新的 commit 的 run（在 concurrency group 裡等這個 run 結束）之後看到 tag 就略過，正式環境會停在這次的舊內容。
       # 內容不同就讓步驟失敗、不建立 tag 與 Release：正式環境暫時是這次的內容，較新的 commit 的 run 接著會部署並建立 tag。
       # 放在 Create release 的前一步：Generate release notes 可能要好幾分鐘，放在它之後，剩下的時間窗只有建立 tag 與 Release 的時間
       # （這段時間合併的 commit，它的 run 會略過並以 warning 列出檔案，要再 bump 版號，見 infra/README.md）。
-      # 先比對版號再比對內容：main 改用了不同的版號時（例如部署期間合併了下一版的 bump），這次部署的內容已經在正式環境，
-      # 照常建立這個版號的 tag 與 Release；這時若讓步驟失敗，這個版號就永遠沒有 tag，較新的版號由它自己的 run 部署。
+      # 先比對版號再比對內容：main 改用了不同的版號時（例如部署期間合併了下一版的 bump），因為這次一定是和部署同一次執行，
+      # 這次部署的內容已經在正式環境，照常建立這個版號的 tag 與 Release；較新的版號由它自己的 run 部署。
       # 錯誤訊息和 build、deploy 的比對步驟不同（這時 stack 已經更新），所以不要求和它們逐字相同；
-      # 只有「同一個版號、內容已被取代」的失敗不要重跑，其他失敗（取不到 main、讀不到版號、比對失敗）排除原因後可以重跑。
+      # 只有「同一個版號、內容已被取代」的失敗不要重跑，其他失敗（取不到 main、讀不到版號、比對失敗）排除原因後選「Re-run all jobs」重跑（只重跑 release 會被前面的拒絕步驟擋下）。
       # 這個 job 在 macOS runner 執行，系統的 bash 是 3.2 版，只用 3.2 也有的語法（陣列與 +=、here-string、[[ =~ ]]；不使用 mapfile 與關聯陣列）
       - name: Verify deployed content still matches main before release
+        if: steps.existing.outputs.state != 'backfill' && steps.existing.outputs.state != 'done'
         env:
           # 部署內容：每行一個 git pathspec，由呼叫端算出並以輸入傳入（deploy-component.yml 由 build job 的驗證輸入步驟算出，經 deploy job 轉交；web-cd.yml 由它的 version job 算出）
           DEPLOY_CONTENT_PATHS: ${{ inputs.deploy_content_paths }}
@@ -290,10 +441,6 @@ jobs:
           # 版號檔的路徑與讀取方式，來自呼叫端傳入的輸入（版號檔路徑的格式由呼叫端負責：deploy-component.yml 由它的 build job 驗證，web-cd.yml 是寫死的字面值、由看守測試確認；讀取方式由 Validate release inputs 檢查）
           VERSION_FILE: ${{ inputs.version_file }}
           VERSION_FORMAT: ${{ inputs.version_format }}
-          # 這次 release 是第幾次執行（Re-run failed jobs 會加一），和下一個一起判斷 release 是不是和部署在同一次執行
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          # 部署那次的執行次數，由呼叫端以輸入傳入（deploy-component.yml 取自 deploy job 的輸出 run_attempt；web-cd.yml 取自 pages job 的輸出）；只重跑 release 時它會比 RUN_ATTEMPT 小
-          DEPLOY_RUN_ATTEMPT: ${{ inputs.deploy_run_attempt }}
         run: |
           set -euo pipefail
 
@@ -315,7 +462,7 @@ jobs:
             esac
           }
 
-          # 部署內容：每行一個 git pathspec，空白行略過；後面兩種比對都用它，所以先解析
+          # 部署內容：每行一個 git pathspec，空白行略過
           PATHSPECS=()
           while IFS= read -r LINE; do
             if [ -n "$LINE" ]; then
@@ -328,65 +475,24 @@ jobs:
           fi
 
           # 重新取得 main，才看得到部署期間才合併的 commit；這個 job 的 checkout 保留了憑證。
-          # 取不到時步驟失敗、不建立 tag，不會放行；這種失敗可以重跑，重跑時會重新取得 main 再判斷
+          # 取不到時步驟失敗、不建立 tag，不會放行；這種失敗可排除原因後選「Re-run all jobs」重跑（只重跑 release 會被前面的步驟拒絕）
           if ! git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'; then
-            echo "::error::無法取得 main 的最新內容，所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
+            echo "::error::無法取得 main 的最新內容，所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run all jobs」重新判斷"
             exit 1
           fi
 
           # 讀出 main 目前宣告的版號；讀取指令失敗（例如版號檔不在 main 上）或讀到的不是三段版號，都當成無法比對
           MAIN_VERSION=""
           if ! MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version) || ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::讀不到 origin/main 的 ${VERSION_FILE} 宣告的版號（讀到「${MAIN_VERSION}」），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
+            echo "::error::讀不到 origin/main 的 ${VERSION_FILE} 宣告的版號（讀到「${MAIN_VERSION}」），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run all jobs」重新判斷"
             exit 1
           fi
 
-          # main 已改用不同的版號：
-          # - release 和 deploy 在同一次執行：同一條線的 run 在 concurrency group 裡依序執行，這次部署到現在不會有別的 run 更新 stack，
-          #   這次就是版號 VERSION 最後一次部署，照常建立 tag 與 Release；
-          # - 只重跑了 release：上一次部署之後，同一個版號可能已經由較新的 commit 部署過。依序讀 main 上這次 commit 之後每個 commit 的版號，
-          #   找出仍宣告 VERSION 的最後一個 commit，它的部署內容和這次相同才建立 tag；不同代表無法確認，不自動建立 tag。
+          # main 已改用不同的版號：這個步驟只在和部署同一次執行時才會走到（只重跑 release 已在前面被拒絕），
+          # 同一條線的 run 在 concurrency group 裡依序執行，這次部署到現在不會有別的 run 更新正式環境，照常建立 tag 與 Release
           if [ "$MAIN_VERSION" != "$VERSION" ]; then
-            if [ "$RUN_ATTEMPT" = "$DEPLOY_RUN_ATTEMPT" ]; then
-              echo "main 目前宣告的版號是 ${MAIN_VERSION}，不是這次部署的 ${VERSION}：main 已改用新的版號，這次部署的 ${VERSION} 照常建立 tag 與 Release，${MAIN_VERSION} 由它自己的 CD run 部署"
-              exit 0
-            fi
-
-            if ! LATER_COMMITS=$(git rev-list --reverse "HEAD..origin/main"); then
-              echo "::error::無法列出 main 上這次 commit 之後的 commit，所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
-              exit 1
-            fi
-            # LAST_SAME_VERSION 是仍宣告 VERSION 的最後一個 commit，從這次的 commit 開始往後找
-            LAST_SAME_VERSION="HEAD"
-            while IFS= read -r COMMIT; do
-              if [ -z "$COMMIT" ]; then
-                continue
-              fi
-              # 讀不到版號的 commit 也當成「不是這個版號」，停在它之前
-              COMMIT_VERSION=$(git show "${COMMIT}:${VERSION_FILE}" | read_version) || COMMIT_VERSION=""
-              if [ "$COMMIT_VERSION" != "$VERSION" ]; then
-                break
-              fi
-              LAST_SAME_VERSION="$COMMIT"
-            done <<< "$LATER_COMMITS"
-
-            DIFF_STATUS=0
-            git diff --quiet "$LAST_SAME_VERSION" HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
-            case "$DIFF_STATUS" in
-              0)
-                echo "這次只重跑了 release，main 目前宣告的版號是 ${MAIN_VERSION}；main 上這次 commit 之後仍宣告 ${VERSION} 的 commit 沒有改部署內容，這次的 commit 就是 ${VERSION} 最後部署的內容，照常建立 tag 與 Release"
-                exit 0
-                ;;
-              1)
-                echo "::error::這次只重跑了 release，而 main 上這次 commit 之後、仍宣告 ${VERSION} 的 commit 改了部署內容：${VERSION} 最後部署的可能不是這次的 commit，所以不建立 tag 與 Release。請到 Actions 頁面找版號 ${VERSION} 最後成功更新 stack 的 run，改重跑那個 run 的 release。不同的檔案列在下面"
-                git diff --name-only "$LAST_SAME_VERSION" HEAD -- "${PATHSPECS[@]}"
-                exit 1
-                ;;
-              *)
-                echo "::error::無法比對這次 commit 和之後宣告 ${VERSION} 的 commit 的部署內容（git diff 的結束碼是 ${DIFF_STATUS}），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
-                exit 1
-                ;;
-            esac
+            echo "main 目前宣告的版號是 ${MAIN_VERSION}，不是這次部署的 ${VERSION}：main 已改用新的版號，這次部署的 ${VERSION} 照常建立 tag 與 Release，${MAIN_VERSION} 由它自己的 CD run 部署"
+            exit 0
           fi
 
           # 版號相同：比對部署內容。git diff --quiet 的結束碼：0 是沒有差異，1 是有差異，其他是比對指令本身失敗。
@@ -403,13 +509,14 @@ jobs:
               exit 1
               ;;
             *)
-              echo "::error::無法比對部署內容和 main 目前的內容（git diff 的結束碼是 ${DIFF_STATUS}），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run failed jobs」重新比對"
+              echo "::error::無法比對部署內容和 main 目前的內容（git diff 的結束碼是 ${DIFF_STATUS}），所以不建立 tag 與 Release。正式環境已經是這次 commit 的內容；排除原因後，在這個 run 頁面選「Re-run all jobs」重新判斷"
               exit 1
               ;;
           esac
 
       # 同上，也是從 head_sha 檢出的目錄載入的例外（見檔頭）；這個 job 沒有任何 AWS 權限，只有 contents: write，所以風險有限
       - name: Create release
+        if: steps.existing.outputs.state != 'backfill' && steps.existing.outputs.state != 'done'
         uses: ./.github/actions/create-release
         with:
           tag: ${{ inputs.tag }}
