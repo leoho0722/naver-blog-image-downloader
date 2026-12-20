@@ -31,7 +31,7 @@
 
 - **不改重試次數**：四支函式維持 2 次，理由見決策「重試次數維持 2 次」。#208 第 2 項（打包 worker 在函式內以同一個認領代號重試認領）不在這次的範圍，仍留在 #208。
 - **不設定失敗時的轉送目的地**（SQS、SNS、EventBridge、Lambda 或 S3），也不設定 dead-letter queue，理由見決策「不設定失敗時的轉送目的地」。
-- **不改任何 Python 或 Go 的執行邏輯**：只有 `apps/backend/src/jobs/api.py` 的一段 docstring 跟著改說明。
+- **不改任何 Python 或 Go 的執行邏輯**：只改 `apps/backend/src/jobs/api.py` 的一段 docstring，以及 `apps/backend/src/jobs/service.py`、`apps/backend/src/packager/service.py` 兩個期限常數旁的註解。
 - **不改 `naver-readonly` 的權限**：它是 Identity Center 的權限集，不在這個 repo 管理。
 - **不改 `naver-test-boundary`**：權限邊界只限制測試 Lambda 執行時的權限，和 CloudFormation 執行角色管理函式設定無關。
 - **不重畫 `.archify/` 的架構圖**：圖上沒有畫非同步呼叫的設定。
@@ -94,7 +94,8 @@
 
 把 `infra/contract/shared/package_lifetime_test.go` 的 `readPackageLifetimeSeconds` 一般化成 `infra/contract` 套件的 `ReadPythonIntegerConstant(sourceName, constantName string, source []byte) (int, error)`，`shared` 與 `aiparser` 兩個測試套件都用它讀期限常數。
 
-- 寫法規則與錯誤訊息沿用原本的函式：常數必須剛好有一行寫成 `<名稱> = <整數>`（行首不縮排、沒有型別註記與行尾註解、值沒有前導零），沒有這一行、有不只一行在設定它、數字太大時都回傳寫明檔案、常數名稱與改法的錯誤。
+- 寫法規則沿用原本的函式：常數必須剛好有一行寫成 `<名稱> = <整數>`（行首不縮排、沒有型別註記與行尾註解、值沒有前導零），沒有這一行、有不只一行在設定它、數字太大時都回傳寫明檔案、常數名稱與改法的錯誤。
+- 錯誤訊息裡的改法說明從打包期限專用的寫法改成通用的 `` `<名稱> = <整數>` ``；另外新增常數名稱的檢查，名稱不是合法的 Python 識別字時直接回傳錯誤。
 - `TestPackageLifetimeOutlastsPackagerTimeout` 與 `TestPackageLifetimeExamples` 改用它，判斷結果不變。
 - 替代方案：
   - 在 `aiparser` 另寫一份讀取函式。兩份規則會分歧。不採用。
@@ -140,7 +141,9 @@
 
 **合約測試**
 
-- `infra/contract/python_constant.go`：`ReadPythonIntegerConstant`，規則見決策「期限常數以共用的讀取函式從 Python 原始碼讀出」；`infra/contract/python_constant_test.go` 以內嵌樣本覆蓋讀得到、沒有那一行、寫法不對、不只一行、數字太大。
+- `infra/contract/python_constant.go`：`ReadPythonIntegerConstant`，規則見決策「期限常數以共用的讀取函式從 Python 原始碼讀出」；`infra/contract/python_constant_test.go` 以內嵌樣本覆蓋讀得到、沒有那一行、寫法不對、不只一行、數字太大與名稱不合法。
+- `infra/contract/event_age.go`：`CheckEventAgeMatchesLifetime`，比對保留時間與期限，太短或太長時以寫出 Python 檔案、常數、模板、設定與函式的訊息失敗；`shared` 與 `aiparser` 兩個套件共用它，`infra/contract/event_age_test.go` 以內嵌樣本覆蓋相等、太短、太長，以及屬性缺少或不是字串形式的整數。
+- `infra/contract/deletion.go` 的刪除政策分類表加上 `AWS::Lambda::EventInvokeConfig`（預設刪除），`infra/contract/deletion_test.go` 以樣本檢查沒有 `DeletionPolicy`、`Delete` 通過，`Retain`、`RetainExceptOnCreate` 回報不符。
 - `infra/contract/shared/event_invoke_config_test.go`：
   - 兩個環境的 photo-resources 都剛好有三個 `AWS::Lambda::EventInvokeConfig`，各自指向一支函式，值如上表。
   - 事件最長保留時間等於從 Python 原始碼讀到的常數；不相等時的訊息寫出 Python 檔案、常數、模板與函式。
