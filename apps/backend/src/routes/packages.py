@@ -194,8 +194,9 @@ def _handle_package_status(event: dict, context: Any) -> dict:
     """處理 GET /api/packages/{package_id}：從路徑參數取出打包識別碼，查詢打包狀態
 
     不讀請求內容（body 是什麼都不管）。識別碼缺少、不是字串或是空字串時回 400「缺少 package_id 參數」，
-    這時不呼叫打包規則，所以不讀寫任何 S3 物件、不呼叫任何 Lambda；其餘交給打包規則查詢，
-    查不到打包回 404。每個回應（含 400 與錯誤回應）都帶 Cache-Control: no-store。
+    這時不呼叫打包規則，所以不讀寫任何 S3 物件、不呼叫任何 Lambda；其餘交給打包規則查詢；
+    打包已過期限而仍是處理中時，打包規則會先以條件寫入把打包文件改成 1004 的失敗再回答（回 500），
+    所以這條路由可能寫入 S3；查不到打包回 404。每個回應（含 400 與錯誤回應）都帶 Cache-Control: no-store。
 
     Args:
         event (dict): API Gateway 事件，識別碼在 pathParameters.package_id
@@ -206,7 +207,7 @@ def _handle_package_status(event: dict, context: Any) -> dict:
         查不到打包回 404，只帶 error）
 
     Raises:
-        botocore.exceptions.ClientError: 讀 S3 失敗（例如 AccessDenied）
+        botocore.exceptions.ClientError: 讀寫 S3 失敗（例如 AccessDenied；收斂過了期限的打包時會寫入打包文件）
     """
     package_id = path_parameter(event, "package_id")
     if package_id is None:
