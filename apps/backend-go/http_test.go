@@ -124,6 +124,57 @@ func TestSubmitRoutesCleanAndMatchingStagePathsButRejectsOtherPrefixes(t *testin
 	}
 }
 
+// TestSubmitAcceptsAgentRouteUnderStageNamedAPI 驗證 API Gateway 的 stage 取名為 api 時的路徑處理：
+// 提交入口先拿原始路徑和 /api/photos/agent 直接比對，所以 /api/photos/agent 不會被誤當成 stage 前綴而裁掉；
+// 帶著 stage 前綴的 /api/api/photos/agent 也受理；/photos/agent 兩種都不是，回 404。
+// 受理的路徑只呼叫任務服務的 create 與 confirm_dispatch 並派送一次；404 不呼叫任務服務也不派送。
+// spectra-scenario: backend-ai-photo-parser / Accept the AI route under a stage named api
+func TestSubmitAcceptsAgentRouteUnderStageNamedAPI(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	expected := fixtures["new_pending"]
+	functionARN := "arn:aws:lambda:us-east-1:123456789012:function:agent-parser:api"
+	cases := []struct {
+		// name 是子測試名稱，說明這個案例的路徑寫法。
+		name string
+		// rawPath 是請求的 RawPath；stage 都是 api。
+		rawPath string
+		// wantStatus 是預期的 HTTP 回應狀態碼。
+		wantStatus int
+	}{
+		{name: "route without the stage prefix", rawPath: "/api/photos/agent", wantStatus: http.StatusAccepted},
+		{name: "route with the stage prefix", rawPath: "/api/api/photos/agent", wantStatus: http.StatusAccepted},
+		{name: "neither the route nor the route with the stage prefix", rawPath: "/photos/agent", wantStatus: http.StatusNotFound},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newSubmissionHarness(t)
+			harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, expected)}
+			harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
+			request := makeAPIGatewayRequest(expected.JobID, expected.BlogURL)
+			request.RawPath = testCase.rawPath
+			request.RequestContext.Stage = "api"
+
+			response := harness.submitter.Handle(makeLambdaContext(functionARN), request)
+
+			if testCase.wantStatus == http.StatusAccepted {
+				requireAcceptedBody(t, response, expected.JobID)
+				requireOperations(t, harness.jobService, JobServiceOperationCreate, JobServiceOperationConfirmDispatch)
+				if len(harness.jobService.CallsOf(JobServiceOperationCreate)) != 1 || harness.dispatcher.CallCount() != 1 {
+					t.Fatalf("路徑 %q 應受理並只呼叫一次 create、只派送一次：任務服務呼叫=%v 派送=%d", testCase.rawPath, harness.jobService.Operations(), harness.dispatcher.CallCount())
+				}
+				return
+			}
+
+			requireErrorBody(t, response, testCase.wantStatus, wantRouteNotFoundMessage)
+			requireOperations(t, harness.jobService)
+			if harness.dispatcher.CallCount() != 0 {
+				t.Fatalf("路徑 %q 回 404 時不應派送，實際派送 %d 次", testCase.rawPath, harness.dispatcher.CallCount())
+			}
+		})
+	}
+}
+
 // TestNormalizeBlogURLCanonicalizesSupportedArticleForms 驗證行動版網址 (含追蹤參數與片段) 與 PostView.naver 網址，
 // 都會正規化成共用 fixture 的文章網址。
 // spectra-scenario: backend-ai-photo-parser / Accept common Naver share URL forms

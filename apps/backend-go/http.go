@@ -138,7 +138,7 @@ func (s *Submitter) Handle(ctx context.Context, request events.APIGatewayV2HTTPR
 	if request.Version != "2.0" {
 		return s.reject(slog.LevelWarn, http.StatusBadRequest, requestFormatMessage, "", submitReasonUnsupportedEventVersion)
 	}
-	if requestPathWithoutStage(request) != agentPhotoPath {
+	if !matchesAgentPhotoPath(request) {
 		return s.reject(slog.LevelInfo, http.StatusNotFound, routeNotFoundMessage, "", submitReasonRouteNotFound)
 	}
 	if request.RequestContext.HTTP.Method != http.MethodPost {
@@ -210,6 +210,18 @@ func errorDetailAttrs(err error) []slog.Attr {
 		attrs = append(attrs, slog.Int("error_http_status", statusError.HTTPStatusCode()))
 	}
 	return attrs
+}
+
+// matchesAgentPhotoPath 判斷這個請求的路徑是不是 AI 提交的路徑 agentPhotoPath。
+// 先拿原始路徑直接和 agentPhotoPath 比對，完全相同就受理，不先移除任何 stage 前綴；
+// 不相同時才移除與 stage 名稱相符的前綴再比對一次。
+// 這樣 stage 取名為 api 時，/api/photos/agent 不會被誤當成 stage 前綴而裁成 /photos/agent，
+// 同時 /api/api/photos/agent 仍受理，/photos/agent 仍回 404。
+func matchesAgentPhotoPath(request events.APIGatewayV2HTTPRequest) bool {
+	if request.RawPath == agentPhotoPath {
+		return true
+	}
+	return requestPathWithoutStage(request) == agentPhotoPath
 }
 
 // requestPathWithoutStage 只移除與 API Gateway stage 完全相符的路徑節點前綴。
