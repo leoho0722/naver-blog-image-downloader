@@ -191,7 +191,7 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 | 日誌保留天數 | Python 7 天 | Python 與 Go 各 14 天 | 正式現況 | 可隨時改 `Mappings` |
 | 函式描述 | 空字串 | 有自訂描述 | 正式現況 | 可隨時改 `Mappings` |
 | `DEBUG_MODE` 環境變數 | `true` | 不設定 | Python 程式以「有值就開啟」判斷，連字串 `false` 都會被當成開啟，所以測試必須整個不設定 | 正式要關閉時，把 `Mappings` 的值改成空字串 |
-| 權限邊界 | 正式的 Python 與 Go 執行角色都不套用 | 測試的執行角色一律套用 `naver-test-boundary` | Python：避免改變正式現有權限；Go：沿用帳戶基礎 stack 記錄的信任假設，正式 Go 角色只有內嵌政策，只對傳入的那一個 secret 授權。**影響**：正式執行角色可以改寫 Python 角色的受管政策內容，也可以建立 `prod-ai-parser-*` 與 `prod-photo-resources-*` 角色並寫入任意內嵌政策，而且正式 Go 角色與 `prod-photo-resources-*` 角色沒有權限邊界；所以合併到 `main` 的模板變更，可以讓 Python 角色或新建的 Go 角色與 `prod-photo-resources-*` 角色取得任意權限，包括帳戶管理權限與其他專案的資源。信任來源是 `main` 的審查，加上 `production` environment 只允許 `main` 部署；這是使用者在 2026-12-03 接受的風險（見「帳戶基礎 stack 與部署身分」的信任假設） | 留給後續的基礎設施變更：為正式 Python 與 Go 角色加上不縮減現有權限的邊界（含正式 Go 角色的權限邊界）、收窄正式 Go ECR repository policy 的 `aws:sourceArn`，以及處理帳戶模板的大小（目前約 50,812 位元組、上限 51,200，需要改經 S3 上傳或拆分模板） |
+| 權限邊界 | 正式的 Python 與 Go 執行角色都不套用 | 測試的執行角色一律套用 `naver-test-boundary` | Python：避免改變正式現有權限；Go：沿用帳戶基礎 stack 記錄的信任假設，正式 Go 角色只有內嵌政策，只對傳入的那一個 secret 授權。**影響**：正式執行角色可以改寫 Python 角色的受管政策內容，也可以建立 `prod-ai-parser-*` 與 `prod-photo-resources-*` 角色並寫入任意內嵌政策，而且正式 Go 角色與 `prod-photo-resources-*` 角色沒有權限邊界；所以合併到 `main` 的模板變更，可以讓 Python 角色或新建的 Go 角色與 `prod-photo-resources-*` 角色取得任意權限，包括帳戶管理權限與其他專案的資源。信任來源是 `main` 的審查，加上 `production` environment 只允許 `main` 部署；這是使用者在 2026-12-03 接受的風險（見「帳戶基礎 stack 與部署身分」的信任假設） | 留給後續的基礎設施變更：為正式 Python 與 Go 角色加上不縮減現有權限的邊界（含正式 Go 角色的權限邊界）、收窄正式 Go ECR repository policy 的 `aws:sourceArn`，以及處理帳戶模板的大小（目前 51,025 位元組、上限 51,200，需要改經 S3 上傳或拆分模板） |
 | ECR repository 設定 | 正式 Python：標籤可變、推送時不掃描；正式 Go：標籤不可變、推送時掃描 | 標籤不可變、推送時掃描 | 正式 Python repository 是既有的，設定如實接管；正式 Go repository 是新建的，設定比照測試 | 新流程的映像標籤都是唯一的，可評估正式 Python 也改為不可變與掃描，另行決定 |
 
 ### 已經收斂的項目
@@ -266,7 +266,7 @@ aws sts get-caller-identity --query Account --output text | gh secret set AWS_AC
 - **信任假設與已接受的殘餘風險**（使用者於 2026-12-03 接受）：正式執行角色能改寫正式 Lambda 執行角色的受管政策，所以實際效果是「能把 commit 合併到 `main` 的人，等同擁有帳戶管理權限」，由 GitHub 的合併權限與 CD 的來源檢查守住。
   - **影響**：正式執行角色可以改寫 Python 角色的受管政策內容，也可以建立 `prod-ai-parser-*` 與 `prod-photo-resources-*` 角色並寫入任意內嵌政策，而且正式 Go 角色與 `prod-photo-resources-*` 角色沒有權限邊界。所以合併到 `main` 的模板變更，可以讓 Python 角色或新建的 Go 角色與 `prod-photo-resources-*` 角色取得任意權限，包括帳戶管理權限與其他專案的資源。
   - **信任來源**：`main` 的審查，加上 `production` environment 只允許 `main` 部署（見「CD 只部署 main 上由 push 觸發的 commit」）。
-  - **留給後續的基礎設施變更**：正式 Go 角色的權限邊界、正式 Go ECR repository policy 的 `aws:sourceArn` 收窄，以及帳戶模板的大小（目前約 50,812 位元組、上限 51,200，加上這些內容會超過，需要改經 S3 上傳或拆分模板）。在那之前，審查 `main` 的 IAM 變更時要把它們當成帳戶管理權限的變更看待。
+  - **留給後續的基礎設施變更**：正式 Go 角色的權限邊界、正式 Go ECR repository policy 的 `aws:sourceArn` 收窄，以及帳戶模板的大小（目前 51,025 位元組、上限 51,200，加上這些內容會超過，需要改經 S3 上傳或拆分模板）。在那之前，審查 `main` 的 IAM 變更時要把它們當成帳戶管理權限的變更看待。
 - **API Gateway 的限制**：HTTP API 的路由與整合不能加標籤，無法依標籤授權。所以 API 本身與 stage 依標籤限定（建立時要求 `Environment=test`，修改與刪除時比對 `Environment` 標籤），路由與整合等子資源則允許 `/apis/*` 底下的操作並明確拒絕正式 API ID；另由 `infra/contract/platform` 的測試確保 API Gateway 模板中每個路由、整合與 stage 的 `ApiId` 都是指向同一份模板內 API 的 `!Ref`。**已知的殘餘風險**（PR #40 審查，尚未收斂）：
   - 其他專案 HTTP API 的路由、整合、deployment 與 CORS，都在測試執行角色的 `/apis/*` 範圍內，只排除本專案的正式 API。
   - 只要其他專案的 API 也帶 `Environment=test` 標籤，它本身與它的 stage 也在範圍內。
@@ -1487,11 +1487,12 @@ aws cloudformation describe-stacks --stack-name naver-account-bootstrap \
 
 - 這個 stack **不帶 `--role-arn`**：由 `naver-prod-deployer` 自己的權限建立與修改角色。
 - 變更集中，部署角色可能出現「Modify」但 `Replacement` 是 `False`、起因是執行角色的 `Arn`：部署角色的政策以 `!GetAtt` 引用執行角色的 ARN，ARN 沒有改變，屬於正常現象。
-- **模板大小**：直接送出模板（`--template-file`）的上限是 51,200 位元組，這份模板目前約 50,812 位元組（加入正式 Go 的範圍與 `prod-photo-resources-*` 的範圍之後，都只精簡了 YAML 註解），離上限只剩約 390 位元組；`infra/contract/account` 的測試守門，超過會讓測試失敗。超過時先考慮精簡模板；不得已才改成經 S3 上傳（需要一個暫存 bucket 與對應權限）。
+- **模板大小**：直接送出模板（`--template-file`）的上限是 51,200 位元組，這份模板目前 51,025 位元組（加入正式 Go 的範圍、`prod-photo-resources-*` 的範圍與非同步呼叫設定的權限之後，都只精簡了 YAML 註解），離上限只剩 175 位元組；`infra/contract/account` 的測試守門，超過會讓測試失敗。超過時先考慮精簡模板；不得已才改成經 S3 上傳（需要一個暫存 bucket 與對應權限）。
 - stack 的 termination protection 必須維持開啟。
 - 輸出（`describe-stacks` 的 Outputs）含部署角色 ARN、執行角色 ARN 與四個 repository 網址，含帳號 ID，只在自己的終端機看。
 - **正式 Go repository 是帳戶基礎 stack 新建的**（不是匯入既有的）：部署前，`naver-prod-deployer` 的政策 `NaverProdDeployerPolicy` 要先由帳戶擁有者以 `--profile naver-root` 新增政策版本（見「本機操作身分」），否則它沒有 `ecr:CreateRepository`，變更集執行時會因權限不足而失敗。
 - **正式執行角色放行 `prod-photo-resources-*`（change `split-packaging-service`）**：Python 資源 stack 新增打包服務時，函式、角色與日誌群組的名稱由 stack 名稱組成（例如函式 `prod-photo-resources-python-packager`），所以正式執行角色比照 `prod-ai-parser-*`，只新增 `prod-photo-resources-` 這個前綴的範圍，共四處：函式管理（含帶版本或別名的 ARN）、`iam:PassRole`（只能交給 `lambda.amazonaws.com`）、角色管理（含內嵌政策的 `iam:PutRolePolicy` 與 `iam:DeleteRolePolicy`，不含受管政策與權限邊界的動作）、`/aws/lambda/prod-photo-resources-*` 的日誌群組。既有的 Python 資源仍逐一列名，部署角色、測試執行角色與 `naver-test-boundary` 都沒有改（測試執行角色本來就涵蓋 `test-*`）。**這次要在加入打包服務模板的 PR 合併前部署**，和上面「合併後部署」的一般做法不同：由帳戶擁有者以 `--profile naver-root` 暫時啟用 `naver-prod-deployer`（見「本機操作身分」），在本機以該 PR 分支上的 `infra/account-bootstrap.yaml` 照上面的指令建立變更集，審閱只新增 `prod-photo-resources-*` 的允許範圍後執行，用完立刻停用金鑰。沒有在合併前部署的話，之後任何升後端版號的部署，都會因為正式執行角色沒有 `prod-photo-resources-*` 的權限而失敗。任務服務（change `split-job-service`）的函式 `prod-photo-resources-python-jobs`、角色 `prod-photo-resources-python-jobs-role` 與日誌群組 `/aws/lambda/prod-photo-resources-python-jobs` 也在這個前綴之下，不需要再改帳戶基礎模板。
+- **兩個執行角色可以管理非同步呼叫設定（change `set-event-invoke-config`，#203）**：`ManageProdFunction`、`ManageProdPrefixedFunctions` 與 `ManageTestFunctions` 各多一個動作 `lambda:*FunctionEventInvokeConfig`，資源範圍不變。這個萬用字元只對到非同步呼叫設定的四個動作（Put、Update、Delete、Get）；用萬用字元而不逐一列出，是因為加入前模板只剩約 390 位元組，逐一列出三個動作會超過上限。CloudFormation 建立、更新與刪除 `AWS::Lambda::EventInvokeConfig` 時要用到這些動作，所以這次要在**加入這些設定的模板 PR 合併之前**部署；照一般做法，在改帳戶基礎模板的 PR 合併後部署即可。部署時趁 `naver-prod-deployer` 還啟用著，以 `aws lambda list-function-event-invoke-configs --function-name <函式名稱>` 查八支函式目前有沒有在模板之外設定的非同步呼叫設定：正式的 `naver-blog-image-downloader`、`prod-photo-resources-python-packager`、`prod-photo-resources-python-jobs`、`prod-ai-parser-go-photo-parser`，以及測試的 `test-photo-resources-python-photo-parser`、`test-photo-resources-python-packager`、`test-photo-resources-python-jobs`、`test-ai-parser-go-photo-parser`。查到既有的設定時，CloudFormation 建立同一個設定會失敗，要先記錄它的值並決定刪除或改用匯入，再合併模板 PR。`naver-readonly` 沒有這個查詢的權限（2026-12-20 實測 AccessDenied）。部署角色與 `naver-test-boundary` 都沒有改。
 
 ### 驗證與漂移偵測
 

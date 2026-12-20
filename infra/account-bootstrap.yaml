@@ -317,7 +317,7 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              # 正式函式：建立、更新、權限與讀取；Function URL 的動作只為匯入與之後移除公開入口使用。
+              # 正式函式：建立、更新、權限、非同步呼叫設定與讀取；Function URL 的動作只為匯入與之後移除公開入口使用。
               - Sid: ManageProdFunction
                 Effect: Allow
                 Action:
@@ -334,13 +334,14 @@ Resources:
                   - lambda:CreateFunctionUrlConfig
                   - lambda:UpdateFunctionUrlConfig
                   - lambda:DeleteFunctionUrlConfig
+                  - lambda:*FunctionEventInvokeConfig
                   - lambda:Get*
                   - lambda:List*
                 Resource:
                   - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProdPythonFunctionName}
                   - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProdPythonFunctionName}:*
               # 前綴 prod-ai-parser- (Go) 與 prod-photo-resources- (Python 新資源) 的函式，含帶版本或別名的 ARN；
-              # AddPermission 與 RemovePermission 讓 prod-api-gateway 設定路由的呼叫權限；沒有 Function URL 的動作。
+              # AddPermission 與 RemovePermission 讓 prod-api-gateway 設定路由的呼叫權限；含非同步呼叫設定，沒有 Function URL 的動作。
               - Sid: ManageProdPrefixedFunctions
                 Effect: Allow
                 Action:
@@ -354,6 +355,7 @@ Resources:
                   - lambda:UntagResource
                   - lambda:AddPermission
                   - lambda:RemovePermission
+                  - lambda:*FunctionEventInvokeConfig
                   - lambda:Get*
                   - lambda:List*
                 Resource:
@@ -566,6 +568,7 @@ Resources:
                   - lambda:UntagResource
                   - lambda:AddPermission
                   - lambda:RemovePermission
+                  - lambda:*FunctionEventInvokeConfig
                   - lambda:Get*
                   - lambda:List*
                 Resource:
