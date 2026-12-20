@@ -431,6 +431,7 @@ func TestParserFailsWhenArticleUrlBelongsToAnotherPost(t *testing.T) {
 // 任務直接失敗，不讀手機版、不請求圖片，也不呼叫模型。
 // 每一頁（含手機版）都是可讀的文章、都有一張正文照片：如果失敗的情況改讀了手機版，就會讀到照片而讓測試發現。
 // spectra-scenario: backend-ai-photo-parser / Follow a desktop redirect to another form of the same article
+// spectra-scenario: backend-ai-photo-parser / Follow a desktop redirect to another form of the same article / desktop final URLs after a redirect
 func TestParserFollowsDesktopRedirectToAnotherFormOfTheSameArticle(t *testing.T) {
 	const (
 		// articleURL 是要解析的文章網址（桌面版寫法）。

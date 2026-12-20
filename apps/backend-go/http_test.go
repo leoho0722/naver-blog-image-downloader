@@ -129,6 +129,7 @@ func TestSubmitRoutesCleanAndMatchingStagePathsButRejectsOtherPrefixes(t *testin
 // 帶著 stage 前綴的 /api/api/photos/agent 也受理；/photos/agent 兩種都不是，回 404。
 // 受理的路徑只呼叫任務服務的 create 與 confirm_dispatch 並派送一次；404 不呼叫任務服務也不派送。
 // spectra-scenario: backend-ai-photo-parser / Accept the AI route under a stage named api
+// spectra-scenario: backend-ai-photo-parser / Accept the AI route under a stage named api / raw paths under the stage `api`
 func TestSubmitAcceptsAgentRouteUnderStageNamedAPI(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	expected := fixtures["new_pending"]
@@ -640,6 +641,7 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 // 現在都回 400 與請使用者重新整理頁面的說明，說明後面帶各列的錯誤代碼，紀錄的 reason 是 invalid_request 並帶同一個 error_code，
 // 不呼叫任務服務 (不建立任務)，也不派送背景事件。
 // spectra-scenario: backend-ai-photo-parser / Reject a body that repeats or misspells blog_url
+// spectra-scenario: backend-ai-photo-parser / Reject a body that repeats or misspells blog_url / bodies that Go accepted before the member check
 func TestSubmitRejectsBodiesThatRepeatOrMisspellBlogURL(t *testing.T) {
 	runSubmissionBodyCases(t, []submissionBodyCase{
 		{
@@ -674,6 +676,7 @@ func TestSubmitRejectsBodiesThatRepeatOrMisspellBlogURL(t *testing.T) {
 // (少了結尾的大括號、只有開頭的大括號、只有空白、停在小數點後的數字、停在指數正負號後的數字)，一律回 400 與錯誤代碼 2011，
 // 不呼叫任務服務，也不派送背景事件。
 // spectra-scenario: backend-ai-photo-parser / Reject a body that ends before its JSON value is complete
+// spectra-scenario: backend-ai-photo-parser / Reject a body that ends before its JSON value is complete / incomplete bodies
 func TestSubmitRejectsBodiesThatEndBeforeTheirJSONValueIsComplete(t *testing.T) {
 	runSubmissionBodyCases(t, []submissionBodyCase{
 		{
@@ -708,6 +711,7 @@ func TestSubmitRejectsBodiesThatEndBeforeTheirJSONValueIsComplete(t *testing.T) 
 // 5000 位的整數)，都依它所在的位置分類，不會被誤判成 JSON 格式錯誤 (2011)：最外層是數字是 2013，blog_url 的值是數字是 2016，
 // 其他成員的值是數字是 2015。Go 讀 token 時先呼叫 UseNumber，數字才會以原文回傳；少了它，這些列都會變成 2011 而失敗。
 // spectra-scenario: backend-ai-photo-parser / Classify a number of any size by where it sits
+// spectra-scenario: backend-ai-photo-parser / Classify a number of any size by where it sits / numbers too large for a floating-point value
 func TestSubmitClassifiesNumbersOfAnySizeByWhereTheySit(t *testing.T) {
 	runSubmissionBodyCases(t, []submissionBodyCase{
 		{
@@ -800,6 +804,9 @@ func TestSubmitExplainsBodiesOfTheWrongShapeWithoutBlamingTheURL(t *testing.T) {
 // spectra-scenario: photo-jobs / Name the reason for each rejected submission
 // spectra-scenario: photo-jobs / Pick the first problem in the fixed order
 // spectra-scenario: photo-jobs / Read a number cut off before its digits as malformed JSON
+// spectra-scenario: photo-jobs / Name the reason for each rejected submission / requests and their codes
+// spectra-scenario: photo-jobs / Pick the first problem in the fixed order / requests with several problems
+// spectra-scenario: photo-jobs / Read a number cut off before its digits as malformed JSON / numbers at the top level
 func TestSubmitAgreesWithSharedSubmissionRequestCases(t *testing.T) {
 	shared := loadSharedSubmissionRequestErrors(t)
 	// meanings 是共用檔 codes 的「數值 → 說明」，紀錄的 error_meaning 要和它逐字相同。
