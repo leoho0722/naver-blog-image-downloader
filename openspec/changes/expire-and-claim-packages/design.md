@@ -166,7 +166,7 @@ worker 認領之後的每一個結束結果（取任務失敗的各種訊息、`
 - 理由二：認領已經讓重試與重複送達都不會重做，`MaximumRetryAttempts: 0` 能多省的只是一次約百毫秒、只讀一次打包文件的呼叫（估計）。
 - 理由三：兩個執行角色沒有 `lambda:PutFunctionEventInvokeConfig`，要先改帳戶基礎模板並在本機部署。這和 change `expire-and-clean-regular-extraction` 的決策「不設定 EventInvokeConfig，不調高暫存空間」的理由相同（該決策也寫了「worker 開始前的檢查已經讓重試無害」）；change `log-ignored-worker-events` 的 Non-Goals「不設定 `EventInvokeConfig`」是那個 change 的範圍限制。
 - `MaximumEventAgeInSeconds` 也不設：排隊超過期限才開始執行的事件，會在認領時以 `deadline_passed` 收斂並結束。
-- 後續：#203 實作時，以新 change 的 design 用 Supersedes 標明取代這個決策；`PackagerFunction` 的註解換成實際的設定，design 與 spec 裡「Lambda 會再重試兩次，重試在認領時結束」的說明改成「不重試，但仍可能收到重複的事件」。這次的期限、收斂與認領仍然需要（#203 的「和 #195 的關係」）。
+- 後續：#203 實作時，以新 change 的 design 用 Supersedes 標明取代這個決策；`PackagerFunction` 的註解換成實際的設定，design 與 spec 裡「被停掉之後 Lambda 會重試，重試在認領時結束」的說明改成「不重試，但仍可能收到重複的事件」。這次的期限、收斂與認領仍然需要（#203 的「和 #195 的關係」）。
 
 ### worker 不依剩餘時間提早結束
 
@@ -263,7 +263,7 @@ worker 認領之後的每一個結束結果（取任務失敗的各種訊息、`
 - [非同步事件排隊超過約 60 秒才開始，而打包又要接近 120 秒] → 期限先到，結果被略過（`package_result_ignored` 的 `deadline_passed`），使用者看到 `1004` 的失敗，重新打包即可。排隊時間平常是毫秒等級（估計），驗收記錄 `worker_claimed_at` 減 `created_at`；正式日誌常出現這個 `reason` 時再調長期限。
 - [忙碌時段節流拉長排隊時間] → 帳戶的並行上限是 10、由所有函式共用；打包 worker 的非同步事件被節流時，會留在 Lambda 的佇列裡重試，開始時間可能晚到超過 180 秒，這時認領會以 `deadline_passed` 收斂，使用者看到 `1004`。正式日誌出現 `package_worker_skipped`（`deadline_passed`）時，對照打包服務函式的 `Throttles` 指標確認是不是這個原因。
 - [認領之後、寫入結果之前被停掉] → 打包由期限收斂，使用者最晚約在建立後 183 秒看到失敗（180 秒加一次輪詢）。比原本的約 10 分鐘短，但比 worker 自己寫入慢；見決策「worker 不依剩餘時間提早結束」。
-- [被停掉的那次執行沒有打包 log] → 和現在相同（`finally` 不會執行）。原因從打包服務日誌群組的 `Task timed out`、`Runtime exited` 與 `package_failed` 的 `1004` 查。
+- [被停掉的那次執行沒有打包 log] → 和現在相同（`finally` 不會執行）。原因從打包服務日誌群組裡同一個 request id 的 `REPORT` 行查：撞到執行時限時帶 `Status: timeout`（6.3 實測沒有另外印 `Task timed out`），記憶體用完時帶 `Status: error` 與 `Error Type: Runtime.OutOfMemory`（不會印 `Runtime exited`），再對照 `package_failed` 的 `1004`。
 - [期限之後的非預期失敗印兩行 `package_failed`] → 使用者看到 1004，真正原因在較早的那一行；維運依 `package_id` 去重（見決策「worker 的結果以條件寫入，晚到的結果不覆蓋」）。
 - [Lambda 仍會送出重試] → 重試只讀一次打包文件就結束，印 `package_worker_skipped`；驗收記錄它的 Duration。#203 會替所有非同步呼叫的函式統一設定 `EventInvokeConfig`。
 - [狀態查詢多了寫入] → 只在逾期的 `processing` 打包發生，一個打包最多成功寫入一次；打包服務的角色本來就能寫 `packages/*`，不必改權限。
