@@ -41,6 +41,10 @@
     - infra/photo-resources.yaml
     - infra/ai-parser.yaml
     - infra/contract/deletion.go
+    - infra/contract/deletion_test.go
+    - infra/contract/doc.go
+    - infra/contract/shared/doc.go
+    - infra/contract/aiparser/doc.go
     - infra/contract/account/account_bootstrap_test.go
     - infra/contract/shared/package_lifetime_test.go
     - infra/contract/shared/photo_resources_test.go
@@ -48,6 +52,8 @@
     - infra/README.md
     - apps/backend/CLAUDE.md
     - apps/backend/src/jobs/api.py
+    - apps/backend/src/jobs/service.py
+    - apps/backend/src/packager/service.py
     - apps/backend/pyproject.toml
     - apps/backend/uv.lock
     - apps/backend-go/CLAUDE.md
@@ -55,6 +61,8 @@
   - New:
     - infra/contract/python_constant.go
     - infra/contract/python_constant_test.go
+    - infra/contract/event_age.go
+    - infra/contract/event_age_test.go
     - infra/contract/shared/event_invoke_config_test.go
     - infra/contract/aiparser/event_invoke_config_test.go
   - Removed: none
