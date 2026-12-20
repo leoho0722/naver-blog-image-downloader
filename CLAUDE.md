@@ -69,21 +69,6 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`）：`uv.lock` 也記錄了專案本身的版號，只改 `pyproject.toml` 會讓 CI 的 `uv sync --locked` 失敗；手動改了就接著執行 `uv lock`。
 
-### Commit 風格
-
-使用正體中文撰寫 Conventional Commits：`<type>(<scope>): <描述>`
-
-常用 type：`feat`（新功能）、`fix`（修正）、`refactor`（重構）、`docs`（文件）、`chore`（雜項）、`ci`（CI/CD）、`test`（測試）、`style`（排版）。
-
-description（body）使用列點格式，例如：
-
-```text
-refactor(web): 路由扁平化，landing 頁移至根路徑
-
-- 移除 /intro/* 中介層，/ 直接呈現產品介紹
-- SPA 入口由 /app/web 簡化為 /app
-```
-
 ### 鐵的紀律：Spectra SDD 工作流
 
 所有功能變更皆須走 `propose → apply ⇄ ingest → archive` 流程。建立 change 時，若 `openspec/specs/` 已有相關 spec，須在 proposal 的 Modified Capabilities 中自動關聯，確保 archive 時 delta spec 能同步回主 spec。詳細工具用法請參考頂部 Spectra 區塊。
