@@ -108,7 +108,7 @@
 
 - **第一個 PR**：只改 `infra/account-bootstrap.yaml`、`infra/contract/account` 的測試與 `infra/README.md` 的帳戶基礎 stack 說明。不升任何版號（帳戶基礎模板不屬於四條發版線，合約測試只在 CI 執行）。合併後由帳戶擁有者以 `--profile naver-root` 暫時啟用 `naver-prod-deployer`，照 `infra/README.md` 的「部署帳戶基礎 stack」在本機建立變更集、審閱後執行，用完立刻停用金鑰。執行前要再次徵求擁有者同意。
 - 同一段時間內，用 `naver-prod-deployer` 查四支正式函式與四支測試函式目前有沒有非同步呼叫設定（`aws lambda list-function-event-invoke-configs`）。有的話，CloudFormation 建立同一個設定時會失敗，要先記錄它的值並決定刪除或改用匯入，再開第二個 PR。
-- **第二個 PR**：改兩個模板、合約測試與文件，升後端與 Go 的版號，見決策「版號：後端與 Go 各升 patch」。合併前先以 Deploy Test 把分支部署到測試環境驗證。
+- **第二個 PR**：改兩個模板、合約測試與文件，升後端與 Go 的版號，見決策「版號：後端與 Go 各升 patch」。合併前在測試環境演練：Deploy Test 一律用 `main` 的模板，部署不到分支上的新設定，所以照 `infra/README.md` 既有的做法（打包服務拆分、Go 改經任務服務），以 Deploy Test 部署分支建置映像後暫停 Deploy Test，在本機以 `naver-test-deployer` 用分支模板更新 `test-photo-resources` 與 `test-ai-parser`，合併後恢復 Deploy Test 並部署 `main`（使用者 2026-12-20 確認）。
 - 替代方案：一個 PR，合併前以分支上的帳戶基礎模板部署（比照 `split-packaging-service`）。不採用：那次是因為不先部署就會讓之後所有後端部署失敗；這次分開不會讓任何部署失敗，照一般做法「合併後部署」就好。
 
 ### 版號：後端與 Go 各升 patch
@@ -160,7 +160,7 @@
 
 - `infra/contract` 底下 `go test ./...` 全部通過，cfn-lint 對兩個模板與帳戶基礎模板沒有錯誤。
 - 帳戶基礎 stack 的變更集只有兩個執行角色（`naver-cfn-exec-prod`、`naver-cfn-exec-test`）是 Modify，`Replacement` 是 `False`；部署角色可能因 `!GetAtt` 引用而出現 Modify（`infra/README.md` 已說明的正常現象）。
-- 測試環境以 Deploy Test 部署第二個 PR 的分支後，`test-photo-resources` 有三個、`test-ai-parser` 有一個 `AWS::Lambda::EventInvokeConfig` 是 `CREATE_COMPLETE`（`aws cloudformation describe-stack-resources`），測試環境各跑通一篇一般任務、一篇 AI 任務與一次打包。
+- 測試環境以第二個 PR 的分支模板在本機更新兩個測試 stack 後，`test-photo-resources` 有三個、`test-ai-parser` 有一個 `AWS::Lambda::EventInvokeConfig` 是 `CREATE_COMPLETE`（`aws cloudformation describe-stack-resources`），測試環境各跑通一篇一般任務、一篇 AI 任務與一次打包。
 - 正式環境合併後，Backend CD 與 Backend Go CD 成功，正式 stack 的新資源是 `CREATE_COMPLETE`，正式各跑通一篇一般任務、一篇 AI 任務與一次打包。
 
 **範圍**
