@@ -425,3 +425,329 @@ func TestParserFailsWhenArticleUrlBelongsToAnotherPost(t *testing.T) {
 		}
 	})
 }
+
+// TestParserFollowsDesktopRedirectToAnotherFormOfTheSameArticle 驗證桌面版文章頁重新導向後，最終網址若是同一篇文章的另一種寫法，
+// 就照常讀那一頁並發布照片，不會改讀手機版；最終網址若屬於其他文章（文章編號不同，或部落格不同），
+// 任務直接失敗，不讀手機版、不請求圖片，也不呼叫模型。
+// 每一頁（含手機版）都是可讀的文章、都有一張正文照片：如果失敗的情況改讀了手機版，就會讀到照片而讓測試發現。
+// spectra-scenario: backend-ai-photo-parser / Follow a desktop redirect to another form of the same article
+func TestParserFollowsDesktopRedirectToAnotherFormOfTheSameArticle(t *testing.T) {
+	const (
+		// articleURL 是要解析的文章網址（桌面版寫法）。
+		articleURL = "https://blog.naver.com/user/12345"
+		// mobileURL 是同一篇文章的手機版網址；桌面版讀得到或判定是其他文章時，都不應該請求它。
+		mobileURL = "https://m.blog.naver.com/user/12345"
+	)
+	cases := []struct {
+		// name 是這個情境的說明，也是子測試的名稱。
+		name string
+		// finalDesktopURL 是桌面版文章頁重新導向後的最終網址。
+		finalDesktopURL string
+		// wantPublished 為 true 代表預期讀得到那一頁並發布照片；為 false 代表預期任務失敗。
+		wantPublished bool
+	}{
+		{
+			name:            "轉到 PostView.nhn 的同一篇",
+			finalDesktopURL: "https://blog.naver.com/PostView.nhn?blogId=user&logNo=12345",
+			wantPublished:   true,
+		},
+		{
+			name:            "轉到帶 Redirect=Log 與 logNo 的同一篇",
+			finalDesktopURL: "https://blog.naver.com/user?Redirect=Log&logNo=12345",
+			wantPublished:   true,
+		},
+		{
+			name:            "轉到 PostView.naver 的同一篇",
+			finalDesktopURL: "https://blog.naver.com/PostView.naver?blogId=user&logNo=12345",
+			wantPublished:   true,
+		},
+		{
+			name:            "轉到 PostView.nhn 但文章編號不同",
+			finalDesktopURL: "https://blog.naver.com/PostView.nhn?blogId=user&logNo=67890",
+			wantPublished:   false,
+		},
+		{
+			name:            "轉到其他部落格的同編號文章",
+			finalDesktopURL: "https://blog.naver.com/other?logNo=12345",
+			wantPublished:   false,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			photo := parserImageURL("article/desktop-form.jpg", "w400", "desktop-form")
+			photoHigh := parserImageURL("article/desktop-form.jpg", "w3840", "desktop-form")
+			articleResponses := map[string]parserHTTPResponse{
+				articleURL:               parserRedirect(testCase.finalDesktopURL),
+				testCase.finalDesktopURL: parserResponse(http.StatusOK, "text/html; charset=utf-8", imageArticleBody(photo)),
+				mobileURL:                parserResponse(http.StatusOK, "text/html; charset=utf-8", imageArticleBody(photo)),
+			}
+			imageResponses := map[string]parserHTTPResponse{
+				photo:     parserImageResponse(2, 2),
+				photoHigh: parserImageResponse(4, 4),
+			}
+			parser, messages, articleTransport, imageTransport := newParserTestHarness(selectionAnswer(1), articleResponses, imageResponses)
+
+			result, _, err := parser.Parse(context.Background(), articleURL)
+
+			requested := articleTransport.requestedURLs()
+			if slices.Contains(requested, mobileURL) {
+				t.Fatalf("桌面版最終網址不論是不是同一篇，都不得改讀手機版：%v", requested)
+			}
+			if !testCase.wantPublished {
+				if !errors.Is(err, errArticleRead) {
+					t.Fatalf("桌面版最終網址屬於其他文章時必須直接失敗：%v", err)
+				}
+				if len(messages.calls) != 0 || len(imageTransport.requestedURLs()) != 0 {
+					t.Fatalf("失敗時不得呼叫模型或請求圖片：modelCalls=%d images=%v", len(messages.calls), imageTransport.requestedURLs())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("桌面版最終網址是同一篇文章的另一種寫法時應讀得到並完成：%v", err)
+			}
+			requireSameJobResult(t, result, JobResult{
+				TotalImages:         1,
+				SuccessfulDownloads: 1,
+				FailureDownloads:    0,
+				ImageURLs:           []string{photoHigh},
+				Errors:              []string{},
+			})
+			if !slices.Contains(requested, testCase.finalDesktopURL) || len(messages.calls) != 1 {
+				t.Fatalf("應讀取重新導向後的最終網址並呼叫模型一次：articles=%v modelCalls=%d", requested, len(messages.calls))
+			}
+		})
+	}
+}
+
+// TestParserFollowsMobileRedirectToAnotherFormOfTheSameArticle 驗證桌面版的 mainFrame 指向其他文章而改讀手機版，
+// 手機版又重新導向到同一篇文章的另一種寫法（PostView.nhn）時，照常讀那一頁並發布照片；
+// 不符的 mainFrame 不會被請求。
+// spectra-scenario: backend-ai-photo-parser / Follow a mobile redirect to another form of the same article
+func TestParserFollowsMobileRedirectToAnotherFormOfTheSameArticle(t *testing.T) {
+	const (
+		// articleURL 是要解析的文章網址（桌面版寫法）。
+		articleURL = "https://blog.naver.com/user/12345"
+		// mobileURL 是同一篇文章的手機版網址，會重新導向到 mobileFinalURL。
+		mobileURL = "https://m.blog.naver.com/user/12345"
+		// mobileFinalURL 是手機版重新導向後的最終網址，是同一篇文章的 PostView.nhn 寫法。
+		mobileFinalURL = "https://m.blog.naver.com/PostView.nhn?blogId=user&logNo=12345"
+		// otherPostFrame 是桌面版 mainFrame 指向的其他文章；它不符，所以不可被請求。
+		otherPostFrame = "https://blog.naver.com/PostView.naver?blogId=other&logNo=67890"
+	)
+	photo := parserImageURL("article/mobile-form.jpg", "w400", "mobile-form")
+	photoHigh := parserImageURL("article/mobile-form.jpg", "w3840", "mobile-form")
+	desktopBody := `<html><body><iframe id="mainFrame" src="` + stdhtml.EscapeString(otherPostFrame) + `"></iframe></body></html>`
+	articleResponses := map[string]parserHTTPResponse{
+		articleURL:     parserResponse(http.StatusOK, "text/html; charset=utf-8", desktopBody),
+		mobileURL:      parserRedirect(mobileFinalURL),
+		mobileFinalURL: parserResponse(http.StatusOK, "text/html; charset=utf-8", imageArticleBody(photo)),
+		otherPostFrame: parserResponse(http.StatusOK, "text/html; charset=utf-8", imageArticleBody("https://attacker.example/decoy.png")),
+	}
+	imageResponses := map[string]parserHTTPResponse{
+		photo:     parserImageResponse(2, 2),
+		photoHigh: parserImageResponse(4, 4),
+	}
+	parser, messages, articleTransport, _ := newParserTestHarness(selectionAnswer(1), articleResponses, imageResponses)
+
+	result, _, err := parser.Parse(context.Background(), articleURL)
+	if err != nil {
+		t.Fatalf("手機版重新導向到同一篇文章的另一種寫法時應讀得到並完成：%v", err)
+	}
+	requireSameJobResult(t, result, JobResult{
+		TotalImages:         1,
+		SuccessfulDownloads: 1,
+		FailureDownloads:    0,
+		ImageURLs:           []string{photoHigh},
+		Errors:              []string{},
+	})
+	requested := articleTransport.requestedURLs()
+	if !slices.Contains(requested, mobileURL) || !slices.Contains(requested, mobileFinalURL) || slices.Contains(requested, otherPostFrame) {
+		t.Fatalf("應讀取手機版與它重新導向後的最終網址，且不得讀取不符的 mainFrame：%v", requested)
+	}
+	if len(messages.calls) != 1 {
+		t.Fatalf("應呼叫模型一次：calls=%d", len(messages.calls))
+	}
+}
+
+// TestParserReadsOnlyPostViewNaverFrame 驗證桌面版 mainFrame 指向同一篇文章，但來源是 /PostView.nhn 而不是 /PostView.naver 時，
+// 不請求那個 frame，改讀手機版並發布手機版的照片。這是原本就有的行為：內嵌頁只認 /PostView.naver 一種寫法，
+// 讀文章的最終網址判斷放寬成認得四種寫法之後，這一點仍然要維持不變。
+// spectra-scenario: backend-ai-photo-parser / Read only a PostView.naver frame
+func TestParserReadsOnlyPostViewNaverFrame(t *testing.T) {
+	const (
+		// articleURL 是要解析的文章網址（桌面版寫法）。
+		articleURL = "https://blog.naver.com/user/12345"
+		// mobileURL 是同一篇文章的手機版網址，桌面版的 mainFrame 不被採用後改讀它。
+		mobileURL = "https://m.blog.naver.com/user/12345"
+		// nhnFrame 是桌面版 mainFrame 的來源：同一篇文章，但路徑是 /PostView.nhn；它不可被請求。
+		nhnFrame = "https://blog.naver.com/PostView.nhn?blogId=user&logNo=12345"
+	)
+	mobilePhoto := parserImageURL("article/frame-mobile.jpg", "w400", "frame-mobile")
+	mobilePhotoHigh := parserImageURL("article/frame-mobile.jpg", "w3840", "frame-mobile")
+	framePhoto := parserImageURL("article/frame-nhn.jpg", "w400", "frame-nhn")
+	framePhotoHigh := parserImageURL("article/frame-nhn.jpg", "w3840", "frame-nhn")
+	desktopBody := `<html><body><iframe id="mainFrame" src="` + stdhtml.EscapeString(nhnFrame) + `"></iframe></body></html>`
+	articleResponses := map[string]parserHTTPResponse{
+		articleURL: parserResponse(http.StatusOK, "text/html; charset=utf-8", desktopBody),
+		mobileURL:  parserResponse(http.StatusOK, "text/html; charset=utf-8", imageArticleBody(mobilePhoto)),
+		// frame 頁也是可讀的同一篇文章且照片能通過驗證：如果它真的被讀了，發布的就會是它的照片而不是手機版的照片。
+		nhnFrame: parserResponse(http.StatusOK, "text/html; charset=utf-8", imageArticleBody(framePhoto)),
+	}
+	imageResponses := map[string]parserHTTPResponse{
+		mobilePhoto:     parserImageResponse(2, 2),
+		mobilePhotoHigh: parserImageResponse(4, 4),
+		framePhoto:      parserImageResponse(3, 3),
+		framePhotoHigh:  parserImageResponse(5, 5),
+	}
+	parser, messages, articleTransport, _ := newParserTestHarness(selectionAnswer(1), articleResponses, imageResponses)
+
+	result, _, err := parser.Parse(context.Background(), articleURL)
+	if err != nil {
+		t.Fatalf("mainFrame 來源不是 /PostView.naver 時應改讀手機版並完成：%v", err)
+	}
+	requireSameJobResult(t, result, JobResult{
+		TotalImages:         1,
+		SuccessfulDownloads: 1,
+		FailureDownloads:    0,
+		ImageURLs:           []string{mobilePhotoHigh},
+		Errors:              []string{},
+	})
+	requested := articleTransport.requestedURLs()
+	if !slices.Contains(requested, mobileURL) || slices.Contains(requested, nhnFrame) {
+		t.Fatalf("應讀取手機版，且不得請求 /PostView.nhn 的 mainFrame：%v", requested)
+	}
+	if len(messages.calls) != 1 {
+		t.Fatalf("應呼叫模型一次：calls=%d", len(messages.calls))
+	}
+}
+
+// TestArticleIdentityFromURLRecognizesEveryFormOfTheSameArticle 直接驗證 articleIdentityFromURL 認得提交入口接受的四種單篇文章寫法
+// （/{blogId}/{logNo}、/PostView.naver、/PostView.nhn、/{blogId}?logNo=…，其他查詢參數忽略），桌面版與手機版主機都一樣：
+// 同一篇文章的各種寫法得到相同的識別資料、不同篇得到不同的識別資料，路徑含 %2F 或 %5C、查詢裡重複 logNo 等不是單篇文章的寫法則回傳 false。
+func TestArticleIdentityFromURLRecognizesEveryFormOfTheSameArticle(t *testing.T) {
+	cases := []struct {
+		// name 是這個情境的說明，也是子測試的名稱。
+		name string
+		// rawURL 是要判斷的最終網址。
+		rawURL string
+		// wantIdentity 是預期取得的識別資料；wantOK 為 false 時不比對。
+		wantIdentity postIdentity
+		// wantOK 是預期的第二個回傳值：這個網址是否被認成單篇文章。
+		wantOK bool
+	}{
+		{
+			name:         "桌面版 /{blogId}/{logNo}",
+			rawURL:       "https://blog.naver.com/user/12345",
+			wantIdentity: postIdentity{blogID: "user", logNo: "12345"},
+			wantOK:       true,
+		},
+		{
+			name:         "桌面版 /PostView.naver",
+			rawURL:       "https://blog.naver.com/PostView.naver?blogId=user&logNo=12345",
+			wantIdentity: postIdentity{blogID: "user", logNo: "12345"},
+			wantOK:       true,
+		},
+		{
+			name:         "桌面版 /PostView.nhn",
+			rawURL:       "https://blog.naver.com/PostView.nhn?blogId=user&logNo=12345",
+			wantIdentity: postIdentity{blogID: "user", logNo: "12345"},
+			wantOK:       true,
+		},
+		{
+			name:         "桌面版 /{blogId}?logNo=，其他查詢參數忽略",
+			rawURL:       "https://blog.naver.com/user?Redirect=Log&logNo=12345",
+			wantIdentity: postIdentity{blogID: "user", logNo: "12345"},
+			wantOK:       true,
+		},
+		{
+			name:         "手機版 /{blogId}/{logNo}",
+			rawURL:       "https://m.blog.naver.com/user/12345",
+			wantIdentity: postIdentity{blogID: "user", logNo: "12345"},
+			wantOK:       true,
+		},
+		{
+			name:         "手機版 /PostView.naver",
+			rawURL:       "https://m.blog.naver.com/PostView.naver?blogId=user&logNo=12345",
+			wantIdentity: postIdentity{blogID: "user", logNo: "12345"},
+			wantOK:       true,
+		},
+		{
+			name:         "手機版 /PostView.nhn",
+			rawURL:       "https://m.blog.naver.com/PostView.nhn?blogId=user&logNo=12345",
+			wantIdentity: postIdentity{blogID: "user", logNo: "12345"},
+			wantOK:       true,
+		},
+		{
+			name:         "手機版 /{blogId}?logNo=",
+			rawURL:       "https://m.blog.naver.com/user?logNo=12345",
+			wantIdentity: postIdentity{blogID: "user", logNo: "12345"},
+			wantOK:       true,
+		},
+		{
+			name:         "不同篇：/{blogId}/{logNo} 的文章編號不同",
+			rawURL:       "https://blog.naver.com/user/67890",
+			wantIdentity: postIdentity{blogID: "user", logNo: "67890"},
+			wantOK:       true,
+		},
+		{
+			name:         "不同篇：/PostView.nhn 的文章編號不同",
+			rawURL:       "https://blog.naver.com/PostView.nhn?blogId=user&logNo=67890",
+			wantIdentity: postIdentity{blogID: "user", logNo: "67890"},
+			wantOK:       true,
+		},
+		{
+			name:         "不同篇：/PostView.naver 的部落格不同",
+			rawURL:       "https://blog.naver.com/PostView.naver?blogId=other&logNo=12345",
+			wantIdentity: postIdentity{blogID: "other", logNo: "12345"},
+			wantOK:       true,
+		},
+		{
+			name:         "不同篇：/{blogId}?logNo= 的部落格不同",
+			rawURL:       "https://blog.naver.com/other?logNo=12345",
+			wantIdentity: postIdentity{blogID: "other", logNo: "12345"},
+			wantOK:       true,
+		},
+		{
+			name:   "路徑含 %2F",
+			rawURL: "https://blog.naver.com/user%2F12345",
+		},
+		{
+			name:   "路徑含小寫 %2f",
+			rawURL: "https://blog.naver.com/user%2f12345",
+		},
+		{
+			name:   "路徑含 %5C",
+			rawURL: "https://blog.naver.com/user%5C12345",
+		},
+		{
+			name:   "/{blogId}?logNo= 的 logNo 重複",
+			rawURL: "https://blog.naver.com/user?logNo=12345&logNo=67890",
+		},
+		{
+			name:   "/PostView.nhn 的 logNo 重複",
+			rawURL: "https://blog.naver.com/PostView.nhn?blogId=user&logNo=12345&logNo=67890",
+		},
+		{
+			name:   "部落格首頁沒有 logNo",
+			rawURL: "https://blog.naver.com/user",
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			parsed, err := url.Parse(testCase.rawURL)
+			if err != nil {
+				t.Fatalf("測試用的網址無法解析：%v", err)
+			}
+			identity, ok := articleIdentityFromURL(parsed)
+			if ok != testCase.wantOK {
+				t.Fatalf("是否認成單篇文章應為 %v，實際為 %v（identity=%+v）", testCase.wantOK, ok, identity)
+			}
+			if !ok {
+				return
+			}
+			if identity != testCase.wantIdentity {
+				t.Fatalf("識別資料不符：got=%+v want=%+v", identity, testCase.wantIdentity)
+			}
+		})
+	}
+}
