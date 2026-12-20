@@ -42,6 +42,7 @@
 - Affected code:
   - Modified:
     - .github/workflows/release-component.yml
+    - .github/workflows/web-cd.yml（只改檔頭的重跑說明註解）
     - infra/contract/workflows/release_component_test.go
     - infra/contract/workflows/content_check_behavior_test.go
     - infra/contract/workflows/skip_steps_behavior_test.go

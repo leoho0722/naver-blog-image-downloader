@@ -168,7 +168,7 @@ release job 仍只有 `contents: write`，`deploy-component.yml` 與 `web-cd.yml
 **範圍**
 
 - 在範圍內：`release-component.yml`、它的看守與行為測試、`infra/README.md`「Backend CD」「Web CD」的重跑與補發說明、`release-component.yml` 的檔頭。
-- 不在範圍內：部署前的關卡、略過時的報告、`deploy-component.yml`、`deploy-pages.yml`、`web-cd.yml`（註解也不改；PR #214 依審查意見另外改了 `web-cd.yml` 檔頭的重跑說明註解，步驟與邏輯不變，因為原本「一律選 Re-run all jobs」與更新後的 `infra/README.md` 相反）、`create-release` 與 `generate-release-notes` 兩個共用 action、CI 的觸發路徑、AWS 資源、權限。
+- 不在範圍內：部署前的關卡、略過時的報告、`deploy-component.yml`、`deploy-pages.yml`、`create-release` 與 `generate-release-notes` 兩個共用 action、CI 的觸發路徑、AWS 資源、權限；`web-cd.yml` 的步驟與介面不改，只改了檔頭的重跑說明註解（PR #214）。
 
 ## 替代方案
 
