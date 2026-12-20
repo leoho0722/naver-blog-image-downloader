@@ -96,7 +96,7 @@ Naver 部落格的 AI 照片解析服務，部署於 AWS Lambda（容器映像�
    - 最外層必須是 JSON 物件；任何一層物件的成員名稱都不能重複（不論值是否相同；不同物件之間的同名成員不算重複）；最外層只能有一個名稱逐字是小寫 `blog_url` 的成員（`BLOG_URL` 這類只差在大小寫的也不行）；`blog_url` 的值必須是字串或 null（null 視同沒有帶）。
    - 只有讀到對應的 `}` 才算物件結束；`Token` 回傳的任何錯誤（包括 `io.EOF`）都算不是合法 JSON，不能當成「讀完了」。
 4. `submissionBodyFindings.firstProblem`：全部走完之後，依固定順序挑第一個問題：重複的名稱、`blog_url` 以外的成員、`blog_url` 不是字串、沒有帶 `blog_url`（或值是 null）。這個順序和 Python 相同。
-5. `NormalizeBlogURL`：`blog_url` 的字串不合格（包括空字串）是另一個代碼。沒有帶 `blog_url` 與網址不合格，回「請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：N）」；其他問題一律回「這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：N）」（`submissionRejectionMessage`），因為使用者換網址也沒有用。
+5. `NormalizeBlogURL`：`blog_url` 的字串不合格（包括空字串）是另一個代碼。沒有帶 `blog_url` 與網址不合格，回「請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：N）」；其他問題一律回「這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：N）」（`submissionRejectionMessage`），因為使用者換網址也沒有用。`N` 是這個問題的代碼，例如沒有帶 `blog_url` 是 2021、網址不合格是 2022、有 `blog_url` 以外的成員是 2015。
 6. `uniqueHeaderValue` 與 `normalizeUUID`：`Idempotency-Key` 標頭（名稱不分大小寫）不是剛好一個，與剛好一個但值不是 UUID（含空值），各有自己的代碼。
 
 `parseSubmissionRequest` 回傳的每個錯誤都帶著代碼（`*submissionRequestFormatError` 或 `*articleURLError`），呼叫端以 `submissionRequestErrorCodeOf` 取出，只有「已定義」的代碼才算取得。取不到代碼是程式錯誤：`Handle` 不猜測代碼，改回可重試的 503，並以 error 等級寫一筆 `reason` 是 `uncoded_rejection` 的 `submit_rejected` 紀錄，讓問題在紀錄裡浮現，而不是被當成請求有問題。新增或改動代碼時，Go 與 Python 兩邊的列舉、共用檔與 spec 一起改。
