@@ -18,7 +18,8 @@
 │   ├── job_service_app.py      #   任務服務函式的 Lambda 入口點：HTTP 事件交給 routes/jobs.py（GET /api/jobs/{job_id}，以及 POST /api/photos 的一般任務提交，平台 1.3.1 起由 API Gateway 直接送來，之前由照片函式轉送過來），其餘交給 jobs/api.py 的內部 API（get_packageable 讀取，以及七個寫入操作：Go 用其中六個，照片函式的擷取 worker 用 claim／complete／fail／save_extraction_log 四個，parser 為 regular 的 create 由提交入口使用），沒有背景 worker
 │   ├── router.py               #   輕量級路由器（只給任務服務與打包服務用）：is_http_api_event 辨識 API Gateway 的 HTTP 事件，path_parameter 取路徑參數，extract_route_info 取請求路徑與方法（任何形狀的事件都不拋錯），answer_by_route_key 依 routeKey 交給路由表的處理函式、找不到回 404
 │   ├── workers.py              #   背景 worker：@worker 註冊、dispatch 依入口負責的類型分派、invoke_async 自呼叫、invoke_sync 同步呼叫另一支函式、invoke_async_by_name 以非同步呼叫指定名稱的函式（ServiceCallFailure 說明呼叫失敗的分類）
-│   ├── request_body.py         #   請求內容的嚴格檢查（read_request_body、MALFORMED_BODY_MESSAGE），任務服務的 POST /api/photos 與打包服務的 POST /api/packages 共用（照片函式不讀本文，不載入它；不記事件與請求內容，只匯入標準函式庫）
+│   ├── request_body.py         #   請求內容的嚴格檢查：任務服務的 POST /api/photos 用 inspect_request_body（可拒絕重複的成員名稱、把數字讀成精確的十進位數，不合格時回報原因），打包服務的 POST /api/packages 用 read_request_body 與 MALFORMED_BODY_MESSAGE（規則不變，不分原因）；照片函式不讀本文，不載入它；不記事件與請求內容，只匯入標準函式庫
+│   ├── submission_request_errors.py #   提交請求被拒絕（POST /api/photos 回 400）時的錯誤代碼：SubmissionRequestErrorCode 與依代碼查白話說明的 submission_request_error_meaning（只匯入標準函式庫；代碼表見 photo-jobs spec 與 contracts/job/submission_request_errors.json，不在這裡另抄一份）
 │   ├── routes/                 #   路由層：只負責請求解析、必填欄位驗證與 HTTP 回應（只有任務服務與打包服務載入，照片函式不接 API 路由）
 │   │   ├── __init__.py         #     套件說明；不匯入任何子模組，各入口自己匯入需要的路由模組
 │   │   ├── jobs.py             #     GET /api/jobs/{job_id} 與 POST /api/photos（一般任務提交，平台 1.3.1 起由 API Gateway 直接送來），依 routeKey 對照表處理（任務服務載入），任務進度的回應對照也在這個檔案
@@ -64,7 +65,7 @@
 └── uv.lock                     # 依賴的鎖定版本（以 uv lock 產生，不要手動編輯）
 ```
 
-> 共用的任務案例 `contracts/job/cases.json`、任務服務寫入操作的請求與回應範例 `contracts/job/operations.json`（兩者由 Python 與 Go 後端共用），以及文章網址案例 `contracts/job/blog_urls.json`（Python、Go 後端與 Web 共用）放在 repo 根目錄，不在這個資料夾裡；說明見 [`contracts/job/README.md`](../../../contracts/job/README.md)。
+> 共用的任務案例 `contracts/job/cases.json`、任務服務寫入操作的請求與回應範例 `contracts/job/operations.json`（兩者由 Python 與 Go 後端共用），文章網址案例 `contracts/job/blog_urls.json`（Python、Go 後端與 Web 共用），以及提交請求的錯誤代碼與案例 `contracts/job/submission_request_errors.json`（Python 與 Go 後端共用）放在 repo 根目錄，不在這個資料夾裡；說明見 [`contracts/job/README.md`](../../../contracts/job/README.md)。
 
 > 後端沒有部署腳本或 Makefile 部署目標：Lambda、S3、IAM 與 API Gateway 都由 monorepo 的 [`infra/`](../../../infra/README.md) CloudFormation 模板定義，部署流程見下方「部署」。
 
@@ -133,18 +134,24 @@ API 對外有五條路由。`POST /api/photos` 在後端 3.0.0 起不再接受 `
 
 ### 請求內容格式（`POST /api/photos` 與 `POST /api/packages`）
 
-`POST /api/photos` 與 `POST /api/packages` 的請求內容必須是標準的 JSON 物件。檢查都由真正處理請求的函式做：`POST /api/photos` 由任務服務（平台 1.3.1 之前，照片函式轉送時不讀本文），`POST /api/packages` 由打包服務，兩邊用同一套嚴格檢查（`request_body.read_request_body`）。以下任一情況一律回 HTTP 400，不會建立任務或打包，也不會呼叫任何任務操作、派送 worker 或呼叫其他 Lambda 函式：
+`POST /api/photos` 與 `POST /api/packages` 的請求內容必須是標準的 JSON 物件。檢查都由真正處理請求的函式做：`POST /api/photos` 由任務服務（平台 1.3.1 之前，照片函式轉送時不讀本文），`POST /api/packages` 由打包服務。兩條路由用的檢查函式不同（都在 `src/request_body.py`）：
+
+- **任務服務的 `POST /api/photos`** 用 `request_body.inspect_request_body`：另外拒絕重複的成員名稱，把數字讀成精確的十進位數（所以數字本身再大都不算格式錯誤），並依原因回不同的錯誤代碼（見下方的回應說明）。頂層的數字寫到一半（例如 `1.`、`1e`、`1e+`）和 Go 後端一樣是格式錯誤。
+- **打包服務的 `POST /api/packages`** 用 `request_body.read_request_body`，規則和以前相同：不分原因，不合格都回同一句訊息，沒有錯誤代碼。
+
+以下任一情況一律回 HTTP 400，不會建立任務或打包，也不會呼叫任何任務操作、派送 worker 或呼叫其他 Lambda 函式：
 
 - 不是合法的 JSON（包括巢狀太深、解析器無法處理；`isBase64Encoded` 為真的 base64 文字不會解碼，也算不合法）
-- 含 `NaN`、`Infinity`、`-Infinity`，或大到溢位成無限大的數字（例如 `1e400`）
+- 含 `NaN`、`Infinity`、`-Infinity`；或大到溢位成無限大的數字（例如 `1e400`）、位數太多的整數，這一種只有 `POST /api/packages` 拒絕，任務服務不因數字的大小拒絕
 - 不是 JSON 物件（例如陣列、字串、數字或 `null`）
 - 有字串無法以 UTF-8 編碼，也就是含落單的代理字元（例如 JSON 跳脫 `\ud800`）；成對的跳脫（例如 `\ud83d\ude00`，合起來是 😀）照常接受。物件的鍵、用不到的欄位與陣列元素也會檢查
+- 任何一層物件有重複的成員名稱，不論兩個值是否相同；只有 `POST /api/photos` 拒絕，`POST /api/packages` 同名時保留後面的值
 
-回應（HTTP 400）的本文是 `{"error": "<訊息>"}`。訊息固定，不會帶回請求裡的任何文字，兩條路由的訊息不同：
+回應（HTTP 400）的本文是 `{"error": "<訊息>"}`。訊息固定，不會帶回請求裡的任何文字，兩條路由的訊息不同；`POST /api/photos` 的訊息後面還帶這次被拒絕的原因的錯誤代碼，`POST /api/packages` 沒有：
 
 | 路由 | 訊息 | 補充 |
 |------|------|------|
-| `POST /api/photos` | `這次送出的內容無法處理，請重新整理頁面後再試一次。` | 除了上面四種，還有：沒有本文或本文是空字串、本文標成 base64、以 UTF-8 計算超過 16384 位元組、有 `blog_url` 以外的欄位（舊頁面的 `action` 就是這一種）、`blog_url` 不是字串也不是 `null`；標頭 `Idempotency-Key` 缺少或不合格也是這一句（見下方「`POST /api/photos` — 提交文章網址」） |
+| `POST /api/photos` | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：N）` | 除了上面的情況，還有：沒有本文或本文是空字串、本文標成 base64、以 UTF-8 計算超過 16384 位元組、有 `blog_url` 以外的欄位（舊頁面的 `action` 就是這一種）、`blog_url` 不是字串也不是 `null`；標頭 `Idempotency-Key` 缺少或不合格也是這一句（見下方「`POST /api/photos` — 提交文章網址」）。每一種原因有自己的錯誤代碼 `N`（例如多了 `blog_url` 以外的欄位是 `（錯誤代碼：2015）`），請求有好幾個問題時回第一個符合的；代碼表、判斷順序與每個代碼的意思見 `photo-jobs` spec 的需求「Photo job submissions name the reason for a rejected request with an error code」與 [`contracts/job/submission_request_errors.json`](../../../contracts/job/submission_request_errors.json)，這裡不另抄一份 |
 | `POST /api/packages` | `請求內容格式錯誤，請檢查輸入後再試一次。` | 沒有請求內容（HTTP 請求沒有 body，或 body 是空字串）時視同空物件 `{}`，再依 `job_id` 的規則回 `缺少 job_id 參數`；請求內容寫成 `null` 不算沒有內容，依上面第三點回 400 |
 
 ### `POST /api/photos` — 提交文章網址
@@ -167,7 +174,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 請求依序檢查，第一個不合格的項目決定回應：本文 → 文章網址 → `Idempotency-Key`；網址排在 key 之前，所以兩者都不合格時看到的是請貼上單篇文章網址的訊息。
 
-- **本文**：不可以標成 base64（這個後端不解碼，不論內容是不是合法 JSON）、以 UTF-8 計算最多 16384 位元組（剛好 16384 照常接受）、必須通過上面「請求內容格式」的嚴格檢查，而且只能有 `blog_url` 一個欄位（只有大小寫不同的 `BLOG_URL` 也算多餘的欄位，Go 後端則接受它，兩邊在這一點不同，只有直接呼叫 API 的人會碰到，Web 只送小寫的 `blog_url`）；`blog_url` 不是字串也不是 `null` 時同樣回格式錯誤。
+- **本文**：不可以標成 base64（這個後端不解碼，不論內容是不是合法 JSON）、以 UTF-8 計算最多 16384 位元組（剛好 16384 照常接受）、必須通過上面「請求內容格式」的嚴格檢查，而且只能有 `blog_url` 一個欄位（只有大小寫不同的 `BLOG_URL` 也算多餘的欄位，Go 後端的 `POST /api/photos/agent` 也一樣拒絕，Web 只送小寫的 `blog_url`）；`blog_url` 在本文裡重複出現（值相同或不同都算）時回格式錯誤；`blog_url` 不是字串也不是 `null` 時同樣回格式錯誤。
 - **文章網址**：見下面的規則，不合格（包含沒帶、`null` 與空字串）回 `請貼上單篇 Naver 部落格文章的網址。`。
 - **`Idempotency-Key`**：標頭剛好一個（名稱不分大小寫），值去掉前後空白後是標準寫法的 UUID（8-4-4-4-12，版本數字 1 到 8、變體數字 8、9、a、b，大小寫都接受），轉成小寫當成 `job_id`。
 
@@ -193,7 +200,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 | 狀態碼 | 情況 | 本文 |
 |--------|------|------|
 | 202 | 任務已受理（新建立並派送成功，或重送時任務已受理、已完成） | `{"job_id": "uuid-string", "status": "processing"}`；一般任務的期限是建立時間加 480 秒 |
-| 400 | 本文、網址或 `Idempotency-Key` 不合格 | 本文與 key 不合格是 `這次送出的內容無法處理，請重新整理頁面後再試一次。`，網址不合格（沒帶 `blog_url`、`null`、空字串、不是字串、只有空白，或不符合上面的規則，包含主機正確、但不是單篇文章的網址，例如部落格首頁）是 `請貼上單篇 Naver 部落格文章的網址。`；都不建立任務、不寫入 S3、不派送 worker、不呼叫任何任務操作 |
+| 400 | 本文、網址或 `Idempotency-Key` 不合格 | 本文與 key 不合格是 `這次送出的內容無法處理，請重新整理頁面後再試一次。`，網址不合格（沒帶 `blog_url`、`null`、空字串、只有空白，或不符合上面的規則，包含主機正確、但不是單篇文章的網址，例如部落格首頁）是 `請貼上單篇 Naver 部落格文章的網址。`；兩句後面都接 `（錯誤代碼：N）`（代碼表見上面「請求內容格式」）；都不建立任務、不寫入 S3、不派送 worker、不呼叫任何任務操作 |
 | 409 | 同一把 key 已綁定其他任務，或已用於另一篇文章 | `這次送出與先前的請求衝突，請重新送出一次。` 或 `這次送出與先前另一篇文章的請求衝突，請重新送出一次。` |
 | 500 | 重送時任務已失敗（或已逾期），或第一次提交時派送被確定拒絕而任務標成失敗 | 任務保存的失敗說明；沒有時是 `照片擷取失敗，請稍後再重新提交。` |
 | 503 | 任務服務回了其他錯誤代號；派送結果不明；或重送（同一把 key 先前已建立過任務）時派送被確定拒絕（後端 3.0.1 起）。後兩種任務都維持處理中，同一把 key 再送會重新派送 | `服務暫時忙碌，請稍後再試一次。` |
@@ -205,7 +212,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 **紀錄**（一行 JSON，不受 `DEBUG_MODE` 影響，不放網址、函式名稱、ARN 或帳號 ID）：
 
 - 後端 3.0.0 到平台 1.3.1 之前，照片函式每次轉送印一行 `submission_forward`（平台 1.3.1 起照片函式收不到 `POST /api/photos`，這筆紀錄不會再出現，05 之前的紀錄在日誌保留期內仍查得到，轉送程式已在後端 3.0.2 刪除），欄位是 `event`、`outcome`、`duration_ms`（整數毫秒），`outcome` 是 `ok` 時另帶 `http_status`（任務服務回的 HTTP 狀態碼）；`outcome` 的其他值是 `throttled`、失敗的分類（`function_error`、`not_json_object`、`timeout`、`connection_error`、`invoke_error` 等）、`malformed_response`（回傳的物件沒有整數的 `statusCode`）與 `not_configured`（`JOB_SERVICE_FUNCTION_NAME` 沒設定）。寫在照片函式的日誌群組，以 `event = "submission_forward"` 篩選。
-- 任務服務印 `submit_rejected`（400、409，以及任務服務回了錯誤代號的 503；`reason` 是 `invalid_request`、`key_bound_to_other_job`、`key_used_for_other_article` 或 `job_service_rule_error`）與 `dispatch_failure`（派送沒有被確認時；`failure_kind` 是 `rejected` 或 `outcome_unknown`，另有 `error_type`，以及 AWS 錯誤才有的 `error_code`、`error_http_status`），欄位與事件名稱和 Go 相同；`dispatch_failure` 在派送失敗的當下就印（後端 3.0.1 起，早於 `reject_dispatch`），所以 `reject_dispatch` 之後以例外結束（例如 S3 的 `AccessDenied`）時，這一行也已經在日誌裡；派送結果不明，以及重送時派送被確定拒絕（兩種都回 503）時，只印 `dispatch_failure`，不印 `submit_rejected`。寫在任務服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`。
+- 任務服務印 `submit_rejected`（400、409，以及任務服務回了錯誤代號的 503；`reason` 是 `invalid_request`、`key_bound_to_other_job`、`key_used_for_other_article` 或 `job_service_rule_error`；400 的紀錄多帶 `error_code`（錯誤代碼，整數）與 `error_meaning`（代碼的白話說明），409 與 503 的紀錄不帶）與 `dispatch_failure`（派送沒有被確認時；`failure_kind` 是 `rejected` 或 `outcome_unknown`，另有 `error_type`，以及 AWS 錯誤才有的 `error_code`、`error_http_status`），欄位與事件名稱和 Go 相同；`dispatch_failure` 在派送失敗的當下就印（後端 3.0.1 起，早於 `reject_dispatch`），所以 `reject_dispatch` 之後以例外結束（例如 S3 的 `AccessDenied`）時，這一行也已經在日誌裡；派送結果不明，以及重送時派送被確定拒絕（兩種都回 503）時，只印 `dispatch_failure`，不印 `submit_rejected`。寫在任務服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`。
 
 **API Gateway 的接法**：平台 1.3.1（change `05-point-photo-route-at-job-service`）起，`POST /api/photos` 直接接到任務服務。以前（後端 3.0.0 到平台 1.3.1 之前）API Gateway 先接照片函式，由它轉送，所以照片函式到任務服務之間多一段同步呼叫，兩支函式同時各佔一個並行名額（帳戶上限 10）；現在這一段消失，一筆提交只佔任務服務一個名額（任務服務在回應前派送擷取 worker，worker 執行時另佔一個）。
 
@@ -318,7 +325,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 ## CI/CD（GitHub Actions）
 
-- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、`contracts/job/**`（Python 與 Go 後端共用的任務案例，以及 Python、Go 與 Web 三邊共用的文章網址案例 `blog_urls.json`；Web CI 也監聽這個資料夾）、photo-resources 模板（`infra/photo-resources.yaml`）、它的兩份參數檔（正式與測試）、`infra/contract/shared/**`、`infra/contract` 根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）或 workflow 本身（`.github/workflows/backend-ci.yml`）有變動時觸發，包含五個 job；同一個 PR 有新的推送時會取消還在執行的舊 run，`push` 到 `main` 與手動執行的 run 各自獨立、不會被取消：
+- **Backend CI**（`.github/workflows/backend-ci.yml`）：`apps/backend/**`、`contracts/job/**`（Python 與 Go 後端共用的任務案例，Python、Go 與 Web 三邊共用的文章網址案例 `blog_urls.json`，以及 Python 與 Go 後端共用的提交請求錯誤代碼 `submission_request_errors.json`；Web CI 也監聽這個資料夾）、photo-resources 模板（`infra/photo-resources.yaml`）、它的兩份參數檔（正式與測試）、`infra/contract/shared/**`、`infra/contract` 根套件（`infra/contract/*.go`、`go.mod`、`go.sum`）或 workflow 本身（`.github/workflows/backend-ci.yml`）有變動時觸發，包含五個 job；同一個 PR 有新的推送時會取消還在執行的舊 run，`push` 到 `main` 與手動執行的 run 各自獨立、不會被取消：
   - `lint`：唯讀的 Ruff lint + format 檢查（以 uv 安裝 `uv.lock` 鎖定版本的 ruff，checkout 不保存憑證）。檢查的是 PR 分支最新的 commit；不會自動修正的情況（`push`、手動執行、來自 fork 的 PR）有問題就直接 fail。來自本 repo 的 PR 上有問題時這個 job 維持通過，改由 `lint-autofix` 修正並回報結果；這幾個 CI 有 paths 過濾，沒觸發的 workflow 會讓必要檢查一直停在等待，目前不建議把它們的 job 設成分支保護的必要檢查；之後要設時三個修正 job 也要計入。詳見 [`infra/README.md`](../../../infra/README.md) 的「workflow 一覽」。
   - `lint-autofix`：只在來自本 repo 的 PR 上、`lint` 發現問題時執行（fork 的 PR 拿不到 App 的私鑰，修正推不回 fork），以 GitHub App 的安裝 token checkout 並推回修正（`GITHUB_TOKEN` 只能讀取），推回的 commit 會觸發 CI，修正 commit 的作者是 App 的 bot（App 與 repo 設定見 [`infra/README.md`](../../../infra/README.md) 的「GitHub App 與 repo 設定」）；只套用 Ruff 的安全修正（`ruff check --fix`，不帶 `--unsafe-fixes`）與 `ruff format`，修正後先檢查，通過才把變更 commit 回 PR branch；仍有問題就不推回任何修正、讓 PR 失敗，由人在本機處理（先檢查再推回，修不掉的問題不會被推回 PR 分支）。和 Backend Go CI、Web CI 的 `format-autofix` 排隊執行（共用同一個 concurrency group），三邊同時有問題時不會互相讓推送被拒。
   - `test`：以 `uv sync --locked` 安裝 `uv.lock` 鎖定的依賴後執行 Python 單元測試；`uv.lock` 與 `pyproject.toml` 不一致時直接失敗。
