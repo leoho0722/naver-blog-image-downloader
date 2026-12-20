@@ -288,7 +288,6 @@ class ExtractionResultTest(unittest.TestCase):
             errors=[],
         )
 
-    # spectra-scenario: backend-photo-extraction / Count an image element without a usable URL as a failure
     def test_read_src_when_data_lazy_src_is_empty(self):
         """data-lazy-src 是空字串時改讀 src：src 是可用的網址就算成功，src 也沒有就算失敗
 
