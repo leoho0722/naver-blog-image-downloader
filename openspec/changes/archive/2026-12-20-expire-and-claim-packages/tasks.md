@@ -81,5 +81,23 @@
 
 ## 7. PR、上線與 issue
 
-- [ ] 7.1 [after: 6.2, 6.3] 開 PR（body 寫明合併門檻、測試環境驗收結果與 #194 的量測結論），依 design 的 Migration Plan 處理 Backend CI、Infra CI 與 PR AI Review，使用者同意後 squash 合併；合併後依決策「#194 只記錄量測結論，不改程式」在 #194 留言並關閉，留言要能獨立讀懂：量測方法（容器設定、替身、走的路徑、量測在 aarch64 而 Lambda 是 x86_64）、三種大小的表、頁面快取與行程用量的拆解、1 GiB 容器的對照，以及每批手動回收可把行程最高水位降到 97.7 MiB、這次不採用的理由；驗證：PR 的必要檢查全部通過且已合併，#194 是 closed，留言連結在這個任務下方。
-- [ ] 7.2 [after: 7.1] 依決策「演練與上線」做正式確認：Backend CD 部署 `backend-v<新版號>` 成功；取得使用者同意後執行 `gh workflow enable deploy-test.yml` 恢復 Deploy Test，再以 Deploy Test 部署 `main`；正式送一篇一般任務與一篇 AI 任務各打包一次（AI 任務會產生解析費用，送出前先徵求使用者同意）；之後在 #195 留言摘要「三種做法的比較」、#203 的後續與上線結果並關閉；驗證：`gh workflow view deploy-test.yml` 顯示已啟用；兩個打包 `completed`，以 `naver-readonly` 確認打包文件有 `expires_at` 與認領欄位；以這兩個 `package_id`、從部署完成到確認為止的時間範圍查打包服務的日誌群組，沒有 `package_failed`、`package_worker_skipped`、`package_result_ignored`；#195 是 closed，紀錄寫在這個任務下方。
+- [x] 7.1 [after: 6.2, 6.3] 開 PR（body 寫明合併門檻、測試環境驗收結果與 #194 的量測結論），依 design 的 Migration Plan 處理 Backend CI、Infra CI 與 PR AI Review，使用者同意後 squash 合併；合併後依決策「#194 只記錄量測結論，不改程式」在 #194 留言並關閉，留言要能獨立讀懂：量測方法（容器設定、替身、走的路徑、量測在 aarch64 而 Lambda 是 x86_64）、三種大小的表、頁面快取與行程用量的拆解、1 GiB 容器的對照，以及每批手動回收可把行程最高水位降到 97.7 MiB、這次不採用的理由；驗證：PR 的必要檢查全部通過且已合併，#194 是 closed，留言連結在這個任務下方。
+  - PR：https://github.com/leoho0722/naver-blog-image-downloader/pull/206。合併前 CI 13 項通過（3 項 auto-fix 略過）。`/code-review high` 有 3 個 nit，寫錯事實的部分已修。LKAIKit 共五輪，最後兩輪的結論都是「🟢 沒有擋合併的問題」，依門檻只修了寫錯事實的 🟢。沒有討論串。
+  - #205 先合併、後端版號變成 3.0.8，所以以 merge 併入 `main` 後從 3.0.8 重新升到 3.1.0（見 1.1）。
+  - 使用者同意後，2026-12-20 由協調者 squash 合併，merge commit 5e74bef。
+  - #194 的結案留言：https://github.com/leoho0722/naver-blog-image-downloader/issues/194#issuecomment-7881752347 。內容含量測方法（容器設定、替身、走的路徑、aarch64 與 Lambda 的 x86_64）、三種大小的表、頁面快取與行程用量的拆解、1 GiB 容器的對照，以及每批手動回收可降到 97.7 MiB 但不採用的理由。#194 已關閉（completed）。
+  - 沒修的 11 項 🟢（含合併前列給擁有者的 8 項）記在 #208。其中「認領時 S3 出錯、約 61 秒後才重試」另外在 #203 留言交叉引用：https://github.com/leoho0722/naver-blog-image-downloader/issues/203#issuecomment-7881766041 。
+- [x] 7.2 [after: 7.1] 依決策「演練與上線」做正式確認：Backend CD 部署 `backend-v<新版號>` 成功；取得使用者同意後執行 `gh workflow enable deploy-test.yml` 恢復 Deploy Test，再以 Deploy Test 部署 `main`；正式送一篇一般任務與一篇 AI 任務各打包一次（AI 任務會產生解析費用，送出前先徵求使用者同意）；之後在 #195 留言摘要「三種做法的比較」、#203 的後續與上線結果並關閉；驗證：`gh workflow view deploy-test.yml` 顯示已啟用；兩個打包 `completed`，以 `naver-readonly` 確認打包文件有 `expires_at` 與認領欄位；以這兩個 `package_id`、從部署完成到確認為止的時間範圍查打包服務的日誌群組，沒有 `package_failed`、`package_worker_skipped`、`package_result_ignored`；#195 是 closed，紀錄寫在這個任務下方。
+  - Backend CD（run 50590048859）成功，2026-12-20 用 `naver-readonly` 唯讀確認：
+    - `backend-v3.1.0` 的 tag 指向 5e74bef，GitHub Release 06:21:50Z 發布。
+    - `prod-photo-resources` 是 `UPDATE_COMPLETE`（06:18:21Z）。
+    - 正式的三支 Python 函式（照片函式、打包服務、任務服務）在 06:18–06:19Z 更新，用同一個映像 digest，和 CD 紀錄裡 `IMAGE_TAG` 3.1.0-5e74bef57c4a 的 digest 相同。三支都是 `Active`／`Successful`，打包服務的 Timeout 仍是 120。
+  - Deploy Test 已在 6.3 結束後恢復（2026-12-20 05:42:05Z，`gh workflow enable deploy-test.yml`，狀態 active）。
+  - Deploy Test（run 50591543003，使用者同意後執行）把測試環境部署回 `main` 的 eb859e6。#207 在 5e74bef 之後只改 workflow、合約測試、spec 與 `infra/README.md`，都不屬於部署內容，所以部署內容相同。測試環境的三支函式在 06:36–06:37Z 更新，打包服務的 Timeout 是 120。`gh workflow list --all` 顯示 Deploy Test 是 active。
+  - 正式確認（使用者同意，含一次 AI 解析費用）：用 Claude in Chrome 在正式網站提交兩篇文章並「全部下載」。
+    - 一般任務 `edament/224238392216`：任務 `835fbec5-…` 的 `parser` 是 `regular`。打包 `5a49e917-d66f-40f4-ab52-8bbce62c4842` 是 `completed`，23 張、82,896,875 bytes。`expires_at` 減 `created_at` 是 180，`worker_claimed_at` 減 `created_at` 是 0，`updated_at` 減 `created_at` 是 4。worker 的 REPORT 是 3463.68 ms、243 MB。
+    - AI 任務 `b_melda/224502579003`：任務 `01119201-…` 的 `parser` 是 `ai`。打包 `6adcbb39-0857-4071-bc00-1d6f1d61d395` 是 `completed`，111 張、330,026,004 bytes。`expires_at` 減 `created_at` 是 180，`worker_claimed_at` 減 `created_at` 是 0，`updated_at` 減 `created_at` 是 7。worker 的 REPORT 是 6841.92 ms、538 MB。
+    - 兩個打包文件都有 `worker_claimed_at`、`worker_claim_token`（小寫 UUID 第 4 版）與 `worker_request_id`（字串），以 `naver-readonly` 唯讀確認。
+    - 正式打包服務的日誌群組，從部署完成（06:19Z）到確認（06:40Z），以 CloudWatch Logs Insights 查 `package_failed`、`package_worker_skipped`、`package_result_ignored`：0 筆。
+    - 兩個 ZIP 的位元組數都和打包文件的 `file_size` 相同，Chrome 都已完整收到。
+  - #195 的結案留言：https://github.com/leoho0722/naver-blog-image-downloader/issues/195#issuecomment-7882037256 。內容含三種做法的比較、#203 的後續與上線結果。#195 已關閉（completed）。
