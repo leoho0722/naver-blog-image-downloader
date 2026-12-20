@@ -1228,8 +1228,9 @@ func parseStackLines(text string) (stacks []productionStack, problems []string) 
 }
 
 // parseStackLinesWithImage 把 stacks 輸入的內容 (一行一個 stack，空白行略過) 解析成 stack 清單，順序和輸入相同，
-// 同時回傳所有不符規定的地方 (空清單代表全部符合)：格式不符的行、重複的 stack、沒有任何 stack，
-// 以及接收映像參數的 stack 數量和「有沒有映像」對不上：
+// 同時回傳所有不符規定的地方 (空清單代表全部符合)：格式不符的行、重複的 stack、參數檔或模板不符命名規則
+// (參數檔不是 infra/params/<stack>.json、模板不是 infra/<去掉 prod- 的名稱>.yaml 或 infra/platform/<去掉 prod- 的名稱>.yaml；那一行仍會列進解析出的 stack)、
+// 沒有任何 stack，以及接收映像參數的 stack 數量和「有沒有映像」對不上：
 // hasImage 是 true (呼叫端傳了三個映像輸入) 時至少要有一個 stack 接收映像參數 (否則建好的映像不會被部署)，
 // hasImage 是 false (沒有映像) 時不能有任何 stack 接收映像參數 (沒有映像位置可以傳給它)。
 // 規則和 reusable workflow 驗證輸入的步驟相同。

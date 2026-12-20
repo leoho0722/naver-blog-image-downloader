@@ -569,7 +569,7 @@ func TestDeployComponentValidateInputsOutputsDeployContentPaths(t *testing.T) {
 }
 
 // requireFixedNameRejected 確認驗證輸入的步驟因為違反固定檔名規則而失敗：
-// 結束碼不是 0、標準輸出剛好一行 ::error::，而且那一行寫出 every wantPath (stack 名稱或輸入名稱、呼叫端傳入的路徑與規則要求的路徑)，不比對整句措辭。
+// 結束碼不是 0、標準輸出剛好一行 ::error::，而且那一行寫出 wantParts 的每一項 (stack 名稱或輸入名稱、呼叫端傳入的路徑與規則要求的路徑)，不比對整句措辭。
 func requireFixedNameRejected(t *testing.T, result scriptResult, wantParts ...string) {
 	t.Helper()
 	if result.ExitCode == 0 {
@@ -610,7 +610,8 @@ func TestDeployComponentValidateInputsRejectsSwitchedParameterFile(t *testing.T)
 		passedParameterFile:          "{}\n",
 	}
 	result, _ := runValidateInputsWithOutput(t, bash, script, env, extraFiles)
-	requireFixedNameRejected(t, result, stackName, passedParameterFile, wantParameterFile)
+	// stackName 前後加上空白區隔字元，避免它被 wantParameterFile (infra/params/prod-photo-resources.json) 的子字串滿足
+	requireFixedNameRejected(t, result, " "+stackName+" ", passedParameterFile, wantParameterFile)
 }
 
 // spectra-scenario: delivery-pipelines / Reject a template that does not match the stack name
@@ -696,8 +697,8 @@ func TestDeployComponentValidateInputsRejectsAlternateDockerfile(t *testing.T) {
 	const (
 		// buildContext 是測試使用的建置目錄。
 		buildContext = "apps/backend"
-		// passedDockerfile 是呼叫端改選的另一個既有 Dockerfile。
-		passedDockerfile = "apps/backend/Dockerfile.alt"
+		// passedDockerfile 是呼叫端改選的另一個既有 Dockerfile (不能以 wantDockerfile 為前綴，避免單靠傳入路徑就滿足要求路徑的斷言)。
+		passedDockerfile = "apps/backend/alt.Dockerfile"
 		// wantDockerfile 是命名規則要求 buildContext 使用的 Dockerfile。
 		wantDockerfile = "apps/backend/Dockerfile"
 	)

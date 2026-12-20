@@ -1077,7 +1077,7 @@ func TestContentReleaseVerifyPassesWhenContentMatchesMain(t *testing.T) {
 // 所以 release job 的 HEAD 是 A，origin/main 是 B；步驟必須失敗：結束碼 1、剛好一行 ::error::，再逐行列出 B 改的檔案 (只列部署內容裡的檔案，B 同時改的測試檔不列)，
 // 步驟自己不建立任何 tag；B 的 run 之後執行時 B 就是 main 最新的 commit，部署內容相同，步驟通過。
 // 第一個案例就是 Example A Go fix merged during the stack update：A 把 Go 版號改成 1.0.7，B 維持 1.0.7，只改 apps/backend-go/article.go，
-// 沒有任何 backend-go-v1.0.7 tag，列出的檔案只有 apps/backend-go/article.go；另外兩個案例確認 Python 與平台兩條發版線也照樣生效。
+// 沒有任何 backend-go-v1.0.7 tag，列出的檔案只有 apps/backend-go/article.go；其他案例確認 Python、只新增 apps/backend/Dockerfile.dockerignore 與平台發版線也照樣生效。
 func TestContentReleaseVerifyFailsWhenMainChangedDuringDeployment(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentReleaseVerifyStep(t)
@@ -1108,6 +1108,14 @@ func TestContentReleaseVerifyFailsWhenMainChangedDuringDeployment(t *testing.T) 
 				"apps/backend/tests/test_workers.py": contentChangedContent,
 			},
 			want: []string{"infra/photo-resources.yaml", contentBackendSourceFile},
+		},
+		{
+			name:    "backend_dockerfile_dockerignore_added",
+			release: contentReleaseLines[0],
+			changed: map[string]string{
+				contentBackendDockerfileDockerignore: "src/ignored.py\n",
+			},
+			want: []string{contentBackendDockerfileDockerignore},
 		},
 		{
 			name:    "platform_parameter_fix",
