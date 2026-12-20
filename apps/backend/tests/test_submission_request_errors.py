@@ -166,6 +166,9 @@ class JobServiceSharedCasesTests(unittest.TestCase):
     # spectra-scenario: photo-jobs / Name the reason for each rejected submission
     # spectra-scenario: photo-jobs / Pick the first problem in the fixed order
     # spectra-scenario: photo-jobs / Read a number cut off before its digits as malformed JSON
+    # spectra-scenario: photo-jobs / Name the reason for each rejected submission / requests and their codes
+    # spectra-scenario: photo-jobs / Pick the first problem in the fixed order / requests with several problems
+    # spectra-scenario: photo-jobs / Read a number cut off before its digits as malformed JSON / numbers at the top level
     def test_every_shared_case_gets_its_code_from_the_job_service_route(self):
         """每一筆案例：回 HTTP 400，error 是說明加上「（錯誤代碼：N）」（2021、2022 用文章網址的說明，其他用請求格式的說明），
         submit_rejected 紀錄剛好一行，帶那一筆的 error_code（整數）與它的 error_meaning，沒有呼叫任何任務服務操作或 Lambda

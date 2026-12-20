@@ -953,11 +953,11 @@ tests:
 ---
 ### Requirement: The job service accepts regular job submissions
 
-When the job service receives an HTTP API event whose `routeKey` is `POST /api/photos`, it SHALL handle a regular job submission with the request rules, messages, and response codes of the Go backend's `POST /api/photos/agent`, except where this requirement says otherwise. It SHALL check the request in this order and answer the first failure with HTTP 400 and the listed `error`, without calling any job service operation and without invoking any Lambda function:
+When the job service receives an HTTP API event whose `routeKey` is `POST /api/photos`, it SHALL handle a regular job submission with the request rules, messages, and response codes of the Go backend's `POST /api/photos/agent`, except where this requirement says otherwise. It SHALL check the request in this order and answer the first failure with HTTP 400 and the listed `error` followed by `（錯誤代碼：<value>）` for the code that the `photo-jobs` requirement "Photo job submissions name the reason for a rejected request with an error code" assigns to that failure, without calling any job service operation and without invoking any Lambda function:
 
-1. The body SHALL be present, SHALL NOT be marked `isBase64Encoded`, SHALL be at most 16384 bytes in UTF-8, SHALL pass `request_body.read_request_body`, SHALL have no field other than `blog_url`, and its `blog_url`, when present, SHALL be a string or `null`. A failure returns `這次送出的內容無法處理，請重新整理頁面後再試一次。`.
-2. `blog_url` SHALL pass `blog_url.normalize_blog_url`. A missing, `null`, or failing value returns `請貼上單篇 Naver 部落格文章的網址。`.
-3. Exactly one header whose name equals `Idempotency-Key` without regard to letter case SHALL be present, and its value with surrounding whitespace removed SHALL be a UUID in the 8-4-4-4-12 form, in either letter case, whose version digit is `1` to `8` and whose variant digit is `8`, `9`, `a`, or `b` in either letter case. A failure returns `這次送出的內容無法處理，請重新整理頁面後再試一次。`. The lower-case form of that UUID is the `job_id`.
+1. The body SHALL NOT be marked `isBase64Encoded` (2003), SHALL be present and non-empty (2001), SHALL be encodable in UTF-8 (2017), SHALL be at most 16384 bytes in UTF-8 (2002), SHALL pass `request_body.inspect_request_body` with repeated member names rejected and numbers read as exact decimals (2011, 2012, 2017, 2013, or 2014 by the reason it reports), so that a member name repeated within any JSON object fails whether or not the repeated values are equal, SHALL have no member other than `blog_url` (2015), and its `blog_url`, when present, SHALL be a string or `null` (2016). A failure returns `這次送出的內容無法處理，請重新整理頁面後再試一次。`.
+2. `blog_url` SHALL pass `blog_url.normalize_blog_url`. A missing or `null` value (2021) and a failing value (2022) return `請貼上單篇 Naver 部落格文章的網址。`.
+3. Exactly one header whose name equals `Idempotency-Key` without regard to letter case SHALL be present, and its value with surrounding whitespace removed SHALL be a UUID in the 8-4-4-4-12 form, in either letter case, whose version digit is `1` to `8` and whose variant digit is `8`, `9`, `a`, or `b` in either letter case. A failure returns `這次送出的內容無法處理，請重新整理頁面後再試一次。`, with 2031 when the number of such headers is not one and 2032 otherwise. The lower-case form of that UUID is the `job_id`.
 
 The job service SHALL then read its `EXTRACTION_FUNCTION_NAME` environment variable; a missing or empty value SHALL end the invocation as a function error before any job service operation. It SHALL call `create` through the same internal request handling that other callers use, with `{"op": "create", "job_id": <job_id>, "blog_url": <the normalized URL>, "parser": "regular"}`, and SHALL answer by the result:
 
@@ -970,7 +970,7 @@ The job service SHALL then read its `EXTRACTION_FUNCTION_NAME` environment varia
 
 To dispatch, the job service SHALL invoke the function named by `EXTRACTION_FUNCTION_NAME` exactly once, with `InvocationType: "Event"`, with the AWS SDK's own retries turned off, and with the payload `{"_async_worker": true, "_worker_type": "photos", "job_id": <job_id>}`; the worker reads the article URL from the job it claims. The outcome SHALL be classified as follows: an answer with HTTP status 202 is confirmed; an AWS error whose HTTP status is 400, 403, 404, or 413 is definitely rejected; every other outcome, including a timeout, a connection error, throttling (HTTP 429), a function update conflict (HTTP 409), a service error, an answer with a status other than 202, and any exception that the invocation itself raises, is unknown. A confirmed dispatch SHALL be answered with HTTP 202, `job_id`, and `status: "processing"`, and the job service SHALL NOT call `confirm_dispatch`: a regular job counts as accepted only when a worker claims it, and `claim` turns a repeated dispatch into `already_claimed`. When `create` answered with `created: true`, a definitely rejected dispatch SHALL be followed by `reject_dispatch` for the job and answered by its `next` in the way `create`'s `accepted` and `failed` are answered, or with HTTP 503 when it returns an error. When `create` answered with `created: false`, an earlier request with the same key already reached `next: "dispatch"` and that earlier dispatch can already be queued, so a definitely rejected dispatch proves nothing about it: the job service SHALL answer it like an unknown outcome, with HTTP 503 and `{"error": "服務暫時忙碌，請稍後再試一次。"}`, SHALL NOT call `reject_dispatch` or any other job service operation for it, and SHALL leave the job `processing`. An unknown outcome SHALL be answered with HTTP 503 and SHALL leave the job `processing`, so that the same `Idempotency-Key` sent again dispatches the job again.
 
-Each HTTP 400 and 409 response, and each HTTP 503 response other than the ones for an unknown dispatch outcome and for a definitely rejected dispatch of a repeated submission, SHALL be accompanied by exactly one `submit_rejected` line printed with `helper.log_event`, whatever the value of `DEBUG_MODE`, with `http_status`, the listed `reason`, `job_id` once the request has passed the checks, and `job_service_operation` and `job_service_outcome` when the reason is `job_service_rule_error`. Each dispatch that is not confirmed SHALL be accompanied by exactly one `dispatch_failure` line with `job_id`, `failure_kind` (`rejected` or `outcome_unknown`), `error_type`, and, when the AWS error has them, `error_code` and `error_http_status`; a definitely rejected dispatch of a repeated submission SHALL carry `failure_kind: "rejected"`. The job service SHALL print that line as soon as the dispatch fails, before it calls `reject_dispatch` or answers, so that the line is printed even when `reject_dispatch` then ends the invocation as a function error. The event names, field names, and reason values SHALL be the ones the Go backend uses for the same situation, and no line SHALL contain the submitted URL, a function name or ARN, or an account ID. Every response of this route SHALL carry the headers that `response_builder.build_response` adds to every API response and SHALL NOT carry `Cache-Control`. The route SHALL read and write S3 objects only through `create` and `reject_dispatch`. Any other error outside the dispatch, such as an S3 error, SHALL end the invocation as a function error.
+Each HTTP 400 and 409 response, and each HTTP 503 response other than the ones for an unknown dispatch outcome and for a definitely rejected dispatch of a repeated submission, SHALL be accompanied by exactly one `submit_rejected` line printed with `helper.log_event`, whatever the value of `DEBUG_MODE`, with `http_status`, the listed `reason`, `error_code` and `error_meaning` for an HTTP 400 from the request checks, `job_id` once the request has passed the checks, and `job_service_operation` and `job_service_outcome` when the reason is `job_service_rule_error`. Each dispatch that is not confirmed SHALL be accompanied by exactly one `dispatch_failure` line with `job_id`, `failure_kind` (`rejected` or `outcome_unknown`), `error_type`, and, when the AWS error has them, `error_code` and `error_http_status`; a definitely rejected dispatch of a repeated submission SHALL carry `failure_kind: "rejected"`. The job service SHALL print that line as soon as the dispatch fails, before it calls `reject_dispatch` or answers, so that the line is printed even when `reject_dispatch` then ends the invocation as a function error. The event names, field names, and reason values SHALL be the ones the Go backend uses for the same situation, and no line SHALL contain the submitted URL, a function name or ARN, or an account ID. Every response of this route SHALL carry the headers that `response_builder.build_response` adds to every API response and SHALL NOT carry `Cache-Control`. The route SHALL read and write S3 objects only through `create` and `reject_dispatch`. Any other error outside the dispatch, such as an S3 error, SHALL end the invocation as a function error.
 
 #### Scenario: Accept a new regular submission
 
@@ -982,7 +982,7 @@ Each HTTP 400 and 409 response, and each HTTP 503 response other than the ones f
 
 - **GIVEN** no stored jobs
 - **WHEN** the job service receives `POST /api/photos` with a listed body and header
-- **THEN** the response is HTTP 400 with the listed `error`, no S3 object is read or written, no Lambda function is invoked, and one `submit_rejected` line with `reason: "invalid_request"` is printed
+- **THEN** the response is HTTP 400 with the listed `error`, no S3 object is read or written, no Lambda function is invoked, and one `submit_rejected` line with `reason: "invalid_request"` and the `error_code` and `error_meaning` of the code at the end of that `error` is printed
 
 ##### Example: Rejected submission requests
 
@@ -990,19 +990,21 @@ The valid key is `00000000-0000-4000-8000-000000000011`; the article URL is `htt
 
 | Body | `Idempotency-Key` header | `error` |
 | --- | --- | --- |
-| `{"action": "download", "blog_url": <article URL>}` (a page older than Web 1.9.0) | none | `這次送出的內容無法處理，請重新整理頁面後再試一次。` |
-| `{"action": "status", "job_id": "00000000-0000-4000-8000-000000000011"}` | none | `這次送出的內容無法處理，請重新整理頁面後再試一次。` |
-| no body | the valid key | `這次送出的內容無法處理，請重新整理頁面後再試一次。` |
-| `{"blog_url": 123}` | the valid key | `這次送出的內容無法處理，請重新整理頁面後再試一次。` |
-| `{"blog_url": <article URL>}` marked `isBase64Encoded` | the valid key | `這次送出的內容無法處理，請重新整理頁面後再試一次。` |
-| `{"blog_url": <article URL>, "note": "` followed by 16400 `a` characters and `"}` | the valid key | `這次送出的內容無法處理，請重新整理頁面後再試一次。` |
-| `{}` | the valid key | `請貼上單篇 Naver 部落格文章的網址。` |
-| `{"blog_url": null}` | the valid key | `請貼上單篇 Naver 部落格文章的網址。` |
-| `{"blog_url": "https://blog.naver.com/fixture-user"}` | none | `請貼上單篇 Naver 部落格文章的網址。` |
-| `{"blog_url": <article URL>}` | none | `這次送出的內容無法處理，請重新整理頁面後再試一次。` |
-| `{"blog_url": <article URL>}` | `not-a-uuid` | `這次送出的內容無法處理，請重新整理頁面後再試一次。` |
-| `{"blog_url": <article URL>}` | `00000000-0000-0000-8000-000000000011` (version `0`) | `這次送出的內容無法處理，請重新整理頁面後再試一次。` |
-| `{"blog_url": <article URL>}` | both `Idempotency-Key` and `idempotency-key` | `這次送出的內容無法處理，請重新整理頁面後再試一次。` |
+| `{"action": "download", "blog_url": <article URL>}` (a page older than Web 1.9.0) | none | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2015）` |
+| `{"action": "status", "job_id": "00000000-0000-4000-8000-000000000011"}` | none | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2015）` |
+| no body | the valid key | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2001）` |
+| `{"blog_url": 123}` | the valid key | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2016）` |
+| `{"blog_url": <article URL>, "blog_url": "https://blog.naver.com/fixture-user/225000000099"}` | the valid key | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2014）` |
+| `{"blog_url": <article URL>, "blog_url": <article URL>}` | the valid key | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2014）` |
+| `{"blog_url": <article URL>}` marked `isBase64Encoded` | the valid key | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2003）` |
+| `{"blog_url": <article URL>, "note": "` followed by 16400 `a` characters and `"}` | the valid key | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2002）` |
+| `{}` | the valid key | `請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：2021）` |
+| `{"blog_url": null}` | the valid key | `請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：2021）` |
+| `{"blog_url": "https://blog.naver.com/fixture-user"}` | none | `請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：2022）` |
+| `{"blog_url": <article URL>}` | none | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2031）` |
+| `{"blog_url": <article URL>}` | `not-a-uuid` | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2032）` |
+| `{"blog_url": <article URL>}` | `00000000-0000-0000-8000-000000000011` (version `0`) | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2032）` |
+| `{"blog_url": <article URL>}` | both `Idempotency-Key` and `idempotency-key` | `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2031）` |
 
 #### Scenario: Answer a repeated submission from the stored job
 
@@ -1068,7 +1070,7 @@ The valid key is `00000000-0000-4000-8000-000000000011`; the article URL is `htt
 
 | Response | `reason` |
 | --- | --- |
-| HTTP 400 from the request checks | `invalid_request` |
+| HTTP 400 from the request checks | `invalid_request`, with `error_code` and `error_meaning` of the code at the end of the `error` |
 | HTTP 409 for `conflict` with `field: "parser"` | `key_bound_to_other_job` |
 | HTTP 409 for `conflict` with `field: "blog_url"` | `key_used_for_other_article` |
 | HTTP 503 for `create` returning `unavailable` | `job_service_rule_error`, with `job_service_operation: "create"` and `job_service_outcome: "unavailable"` |
@@ -1081,12 +1083,15 @@ The valid key is `00000000-0000-4000-8000-000000000011`; the article URL is `htt
 
 
 <!-- @trace
-source: fix-regular-dispatch-and-debug-logs
-updated: 2026-12-19
+source: fix-go-submission-edge-cases
+updated: 2026-12-20
 code:
   - apps/backend-go/CLAUDE.md
   - apps/backend-go/README.md
   - apps/backend-go/VERSION
+  - apps/backend-go/article.go
+  - apps/backend-go/http.go
+  - apps/backend-go/submission_error_codes.go
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
@@ -1102,14 +1107,21 @@ code:
   - apps/backend/src/jobs/submission.py
   - apps/backend/src/request_body.py
   - apps/backend/src/routes/jobs.py
+  - apps/backend/src/submission_request_errors.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - contracts/job/README.md
   - contracts/job/operations.json
+  - contracts/job/submission_request_errors.json
   - infra/README.md
   - infra/photo-resources.yaml
 tests:
+  - apps/backend-go/article_test.go
+  - apps/backend-go/helpers_test.go
+  - apps/backend-go/http_test.go
   - apps/backend-go/job_service_client_test.go
+  - apps/backend-go/main_test.go
+  - apps/backend-go/submission_error_codes_test.go
   - apps/backend/tests/flow_fakes.py
   - apps/backend/tests/flow_wiring.py
   - apps/backend/tests/test_architecture_boundaries.py
@@ -1121,8 +1133,11 @@ tests:
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_job_operation_contracts.py
   - apps/backend/tests/test_job_service_writes.py
+  - apps/backend/tests/test_malformed_request_body.py
+  - apps/backend/tests/test_photo_job_routes.py
   - apps/backend/tests/test_regular_job_submission.py
   - apps/backend/tests/test_resource_routes.py
+  - apps/backend/tests/test_submission_request_errors.py
   - apps/backend/tests/test_workers.py
   - infra/contract/shared/photo_resources_test.go
 -->

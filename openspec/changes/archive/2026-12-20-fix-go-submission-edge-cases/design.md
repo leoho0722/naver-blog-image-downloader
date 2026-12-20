@@ -158,7 +158,7 @@ Go 依 v1 的規則把落單代理字元的跳脫換成 U+FFFD；查詢與片段
     - `TEXT_NOT_ENCODABLE`：任何字串含落單代理字元。
     - `NOT_OBJECT`：最外層不是物件。
     - `MEMBER_NAME_REPEATED`：開啟 `reject_duplicate_member_names` 時，任何一層物件有重複的成員名稱。
-  - 不看 `isBase64Encoded`，和現在的 `read_request_body` 相同。第一次修訂的設計有 `BASE64_ENCODED`，但它會讓 `read_request_body` 對標成 base64 的空本文改回 `None`（現在是 `{}`），所以拿掉（審查 🟢6）。被標成 base64 的非空本文照舊被拒絕，因為 base64 文字不可能是 JSON 物件（結果是 `NOT_JSON` 或 `NOT_OBJECT`）；任務服務的路由在呼叫它之前，就以 2003 拒絕所有標成 base64 的本文。
+  - 不看 `isBase64Encoded`，和現在的 `read_request_body` 相同。第一次修訂的設計有 `BASE64_ENCODED`，但它會讓 `read_request_body` 對標成 base64 的空本文改回 `None`（現在是 `{}`），所以拿掉（審查 🟢6）。被標成 base64 的非空本文照舊被拒絕，因為 base64 文字不可能是 JSON 物件（結果是 `NOT_JSON`、`TRAILING_DATA` 或 `NOT_OBJECT`，例如 `0123` 只讀得到開頭的 `0`，後面是多餘資料）；任務服務的路由在呼叫它之前，就以 2003 拒絕所有標成 base64 的本文。
   - 檢查順序和「兩個後端用同一個判斷順序」相同：
     1. 以 `json.decoder.WHITESPACE` 略過開頭的 JSON 空白。JSON 空白只有空格、`\t`、`\n`、`\r`；不用 `str.strip`、`lstrip` 或 `isspace`，它們也會略過 U+000B、U+000C、U+00A0、U+3000，和 Go 不同（審查 🟢7）。
     2. 以 `json.JSONDecoder.raw_decode` 從那個位置讀第一個值，失敗是 `NOT_JSON`。
@@ -203,9 +203,9 @@ Go 依 v1 的規則把落單代理字元的跳脫換成 U+FFFD；查詢與片段
 
 - 理由：Go 的第 4 步開了 `UseNumber()`，數字以原文讀進來，所以 `{"blog_url": 1e400}` 在 Go 是 2016、`{"x": 1e400}` 是 2015、`1e400` 是 2013。Python 若在解析時拒絕，同一份本文會變成 2011。這條路由的本文只能有字串或 `null` 的 `blog_url`，任何數字最後都會被拒絕，所以這個讀法只影響代碼，不會讓不合格的本文通過。
 - `Decimal` 的門檻（2026-12-20 在 devcontainer 的 Python 3.12.16 實測）：指數的絕對值到 999999999999999999 都讀得進來；`1e9999999999999999999` 與 `-1e-9999999999999999999` 拋 `InvalidOperation`。`InvalidOperation` 的繼承鏈是 `DecimalException → ArithmeticError`，不是 `ValueError`；`job_service_app.lambda_handler` 與路由都沒有最外層的例外處理，沒接住就是 500（審查 🔴2）。
-- 標記物件不能是 `str` 的子類別：路由以 `isinstance(value, str)` 判斷 `blog_url` 是不是字串，標記是字串的話會被當成網址而變成 2022。它也不是 dict，所以在最外層是 2013、在 `blog_url` 是 2016、在其他成員是 2015，和 Go 相同。
+- 標記物件不能是 `str` 的子類別：路由以 `isinstance(value, str)` 判斷 `blog_url` 是不是字串，標記是字串的話會被當成網址而變成 2022。它也不是 dict，所以本文只有這一個問題時，在最外層是 2013、在 `blog_url` 是 2016、在其他成員是 2015，和 Go 相同；本文同時有其他問題時，代碼依判斷順序決定（例如 `{"blog_url": 1e9999999999999999999, "x": 1}` 是 2015）。
 - 不把 `DecimalException` 歸成 `NOT_JSON`：那會變成 2011，和 Go 不同。
-- 標記物件只留在解析後的 dict 裡，路由一定會因為它是其他成員或 `blog_url` 的型別不對而拒絕，不會寫進紀錄、回應或任務。
+- 標記物件只留在解析後的 dict 裡，這次請求一定被拒絕（代碼依判斷順序決定），不會寫進紀錄、回應或任務。
 - 打包路由照舊拒絕 `1e400`（`backend-api-routes` 的範例表不變），因為它的 `indices` 需要整數。
 
 ### 後端（Python）以開 PR 當時 main 的版號 bump patch
