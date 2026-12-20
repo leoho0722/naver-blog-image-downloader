@@ -8,7 +8,7 @@
 @jobId = 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 ### ===== 五條路由 =====
-# POST /api/photos            照片函式把請求原樣轉給任務服務，由任務服務決定怎麼回答（後端 3.0.0 起不再接受 action）
+# POST /api/photos            API Gateway 直接把請求交給任務服務，由任務服務決定怎麼回答（後端 3.0.0 起不再接受 action）
 # POST /api/photos/agent      Go 後端的 AI 解析（見檔案最下面的說明）
 # GET  /api/jobs/{job_id}     任務服務回應：查詢任務進度
 # POST /api/packages          打包服務回應：建立打包
