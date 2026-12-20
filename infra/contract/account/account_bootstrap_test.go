@@ -30,6 +30,8 @@ const (
 const (
 	// testFunctionName 是測試 Python 函式的名稱。
 	testFunctionName = "test-photo-resources-python-photo-parser"
+	// testJobServiceFunctionName 是測試任務服務函式的名稱。
+	testJobServiceFunctionName = "test-photo-resources-python-jobs"
 	// testBucketName 是測試 bucket 的名稱。
 	testBucketName = "test-photo-resources-photobucket-abc123"
 	// testRoleName 是測試 Lambda 執行角色的名稱。
@@ -1027,6 +1029,63 @@ func TestProductionExecutionRoleGrantsPhotoResourcesPrefixOnlyInFourPlaces(t *te
 				}
 			}
 		}
+	}
+}
+
+// eventInvokeConfigActions 是 CloudFormation 建立、更新與刪除非同步呼叫設定 (AWS::Lambda::EventInvokeConfig) 時用到的三個寫入動作；
+// 讀取用的 lambda:GetFunctionEventInvokeConfig 由執行角色原本的 lambda:Get* 涵蓋，不在這裡檢查。
+var eventInvokeConfigActions = []string{
+	"lambda:PutFunctionEventInvokeConfig",
+	"lambda:UpdateFunctionEventInvokeConfig",
+	"lambda:DeleteFunctionEventInvokeConfig",
+}
+
+// spectra-scenario: infrastructure-environments / Let each execution role manage the settings of its own environment
+// spectra-scenario: infrastructure-environments / Let each execution role manage the settings of its own environment / Requests per execution role
+//
+// TestExecutionRolesManageEventInvokeConfigInTheirOwnEnvironment 以政策模擬檢查兩個執行角色對非同步呼叫設定的範圍：
+// spec 範例表「Requests per execution role」的六列，每一列對 eventInvokeConfigActions 的三個動作各模擬一次。
+// 正式執行角色只能管理正式照片函式與 prod-ai-parser-、prod-photo-resources- 開頭的函式，測試執行角色只能管理 test- 開頭的函式，
+// 兩者都涵蓋帶限定詞 ($LATEST) 的 ARN，對另一個環境的函式一律預設拒絕。
+// 範例表之外另加一列：測試執行角色碰正式照片函式時，被 DenyProdResources 明確拒絕。
+func TestExecutionRolesManageEventInvokeConfigInTheirOwnEnvironment(t *testing.T) {
+	b := loadBootstrap(t)
+	prod := b.prod(t)
+	rows := []struct {
+		// name 是這一列的說明，和動作名稱一起當作子測試名稱。
+		name string
+		// roleID 是執行角色在帳戶基礎模板裡的邏輯名稱。
+		roleID string
+		// functionArn 是請求作用的函式 ARN (可以帶限定詞)。
+		functionArn string
+		// want 是三個動作預期的結果。
+		want outcome
+	}{
+		// 以下六列對應 spec 範例表 (Requests per execution role) 的六列。
+		{"正式執行角色管理正式照片函式", prodExecutionRoleID, prod.functionArn(), outcomeAllowed},
+		{"正式執行角色管理帶 $LATEST 的正式打包服務函式", prodExecutionRoleID, lambdaArn(prodPackagerFunctionName + ":$LATEST"), outcomeAllowed},
+		{"正式執行角色管理正式 Go 函式", prodExecutionRoleID, lambdaArn(prodAiParserFunctionName), outcomeAllowed},
+		{"正式執行角色管理測試任務服務函式", prodExecutionRoleID, lambdaArn(testJobServiceFunctionName), outcomeImplicitDeny},
+		{"測試執行角色管理帶 $LATEST 的測試任務服務函式", testExecutionRoleID, lambdaArn(testJobServiceFunctionName + ":$LATEST"), outcomeAllowed},
+		{"測試執行角色管理正式任務服務函式", testExecutionRoleID, lambdaArn(prodJobServiceFunctionName), outcomeImplicitDeny},
+		// 範例表之外：正式照片函式在測試執行角色的 DenyProdResources 裡，所以是明確拒絕。
+		{"測試執行角色管理正式照片函式", testExecutionRoleID, prod.functionArn(), outcomeExplicitDeny},
+	}
+
+	cases := map[string][]accessCase{}
+	for _, row := range rows {
+		for _, action := range eventInvokeConfigActions {
+			cases[row.roleID] = append(cases[row.roleID], accessCase{
+				name:    row.name + " (" + action + ")",
+				request: request{Action: action, Resource: row.functionArn, Context: requestContext()},
+				want:    row.want,
+			})
+		}
+	}
+	for _, roleID := range []string{prodExecutionRoleID, testExecutionRoleID} {
+		t.Run(roleID, func(t *testing.T) {
+			runAccessCases(t, b.inlineStatements(t, roleID), cases[roleID])
+		})
 	}
 }
 
