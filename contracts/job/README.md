@@ -1,6 +1,6 @@
-# contracts/job：共用任務案例、任務服務操作範例與文章網址案例
+# contracts/job：共用任務案例、任務服務操作範例、文章網址案例與提交請求的錯誤代碼
 
-這個資料夾放 **Python 後端、Go 後端與 Web 共用的範例**：任務文件的案例、任務服務寫入操作的請求與回應範例，以及「哪些網址算單篇 Naver 部落格文章」的判斷案例。任務文件案例與操作範例由兩個後端共用，文章網址案例由三邊共用。
+這個資料夾放 **Python 後端、Go 後端與 Web 共用的範例**：任務文件的案例、任務服務寫入操作的請求與回應範例、「哪些網址算單篇 Naver 部落格文章」的判斷案例，以及提交照片任務被拒絕時的錯誤代碼與案例。任務文件案例、操作範例與提交請求的錯誤代碼由兩個後端共用，文章網址案例由三邊共用。
 
 「任務文件」是 AI 照片解析流程存在 S3 上的任務記錄，裡面有任務編號、狀態、結果與各種時間。Python 後端（`apps/backend`）與 Go 後端（`apps/backend-go`）都要能正確讀寫同一種格式，所以案例放在 repo 根目錄，兩邊都看得到，不屬於任何一個後端。
 
@@ -11,6 +11,7 @@
 - `cases.json`：六個任務案例（任務文件本身），兩邊的測試都讀這一份。
 - `operations.json`：任務服務寫入操作（建立提交、記錄派送、認領、寫回結果、保存擷取 log）的請求與回應範例，每個範例都附上呼叫前後保存的任務文件。Python 與 Go 的範例測試都讀它：Python 以任務服務的實際行為執行每個範例，Go 以它檢查任務服務客戶端組出的請求與對回應的解讀；Go 客戶端不會送出的範例（一般任務與保存擷取 log 的範例）由 Go 的測試列名略過，見下面「讀取它的測試」。
 - `blog_urls.json`：文章網址案例，每個案例是一個提交的網址，加上它該得到的判斷結果。Python 後端、Go 後端與 Web 的測試都讀這一份，逐筆比對。
+- `submission_request_errors.json`：提交照片任務（`POST /api/photos` 與 `POST /api/photos/agent`）被拒絕時的錯誤代碼表，以及一批「請求 → 該得到的代碼」案例。Python 後端與 Go 後端的測試都讀這一份。
 
 ## cases.json 的格式
 
@@ -90,6 +91,53 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 - **只收三種語言都能表達成同一個字串的輸入**：不是字串的輸入（`None`、數字、位元組、清單），以及含落單代理字元（U+D800 到 U+DFFF 單獨出現）的字串，不放在這裡，留在各語言自己的測試。原因是 JSON 解碼時，Go 會把落單代理字元換成 U+FFFD，JavaScript 與 Python 則原樣保留，三邊收到的不是同一個字串。
 - **案例涵蓋規則的每一條邊界**：長度上限剛好與超過、通訊協定與主機的各種寫法（帳號密碼、連接埠、相似字元、編碼繞過）、`%` 的跳脫、路徑與查詢的限制、三種單篇文章寫法、部落格 ID 與文章編號的格式，每條都同時有接受與拒絕的案例。
 
+## submission_request_errors.json 的格式
+
+提交照片任務的請求有問題時，兩個後端都回 HTTP 400，並在訊息後面加上 `（錯誤代碼：2011）` 這樣的代碼，讓使用者回報或查紀錄時知道是哪一種問題。代碼表、判斷順序與每一列範例寫在 `photo-jobs` spec 的需求「Photo job submissions name the reason for a rejected request with an error code」；這份檔案只是讓兩個後端用同一批案例測試它，不是規則的來源，**檔案和 spec 不同時，以 spec 為準**。
+
+檔案是一個物件，有兩個陣列：
+
+```json
+{
+  "codes": [
+    { "value": 2001, "name": "BODY_MISSING", "meaning": "沒有請求本文，或本文是空的" }
+  ],
+  "cases": [
+    {
+      "name": "codes: an empty string",
+      "body": "",
+      "headers": { "Idempotency-Key": "00000000-0000-4000-8000-000000000011" },
+      "error_code": 2001
+    }
+  ]
+}
+```
+
+- `codes`：每個錯誤代碼一筆，共 15 個，和 spec 的代碼表逐字相同。
+  - `value`：代碼的數值（整數），例如 `2011`。數值一旦上線就不能改，使用者回報與紀錄會引用它。
+  - `name`：程式裡的成員名稱，大寫加底線，例如 `BODY_NOT_JSON`。Python 的 `SubmissionRequestErrorCode` 直接用這個名稱；Go 的常數是型別名稱加上這個名稱的大小寫駝峰寫法，例如 `SubmissionRequestErrorCodeBodyNotJSON`。
+  - `meaning`：代碼的白話說明，也就是 `submit_rejected` 紀錄的 `error_meaning`。
+- `cases`：每筆是一個提交請求和它該得到的代碼，收錄 spec 那個需求三張範例表（「requests and their codes」、「requests with several problems」、「numbers at the top level」）的每一列，目前 58 + 10 + 45 = 113 筆。
+  - `name`：案例名稱，不能空白，也不能重複。開頭是範例表的簡稱（`codes`、`order`、`numbers`），後面是 spec 表格裡對本文的描述；標頭不是有效的 `Idempotency-Key` 時，再加上 `/ key:` 與標頭的描述。
+  - `body`：請求本文的文字，一個字元都不差。
+  - `headers`：請求的標頭，是「標頭名稱 → 值」的物件。大多數案例只有一個有效的 `Idempotency-Key`（`00000000-0000-4000-8000-000000000011`）；`{}` 代表沒有帶任何標頭；同時帶 `Idempotency-Key` 與 `idempotency-key` 的案例有兩個鍵。
+  - `error_code`：該得到的代碼，一定是 `codes` 裡的某個 `value`。
+
+本文裡的跳脫要特別注意寫法：
+
+- **落單代理字元的跳脫**（本文裡是 `\ud800` 這六個字元）在檔案裡寫成 `\\ud800`，反斜線重複一次，讀進來之後本文才是六個字元的跳脫。寫成 `\ud800` 的話，讀進來的本文會帶著真正的落單代理字元，兩個後端讀檔時的處理不同，測的就不是同一件事。
+- **跳脫的反斜線後面接文字**（本文裡是 `\\ud800`，代表反斜線加上 `ud800` 這段文字，不是代理字元）在檔案裡寫成 `\\\\ud800`。
+- **JSON 空白以外看不見或像空白的字元**（例如 U+000B、U+000C、U+00A0、U+3000）與字串裡的定位字元，在檔案裡寫成 `\u000b`、`\u0009` 這種跳脫，讀進來之後本文裡就是那個字元本身。這些不是代理字元，兩個後端讀檔時的處理相同。
+
+收案例的原則：
+
+- **只收兩個後端會得到同一個代碼的請求**。下面這些已知差異不放進來，留在各自的測試：
+  - 以 base64 送來的本文（`isBase64Encoded`）：Python 一律回 2003，Go 會先解碼再處理。
+  - 事件裡本來就帶著落單代理字元（不是跳脫）的本文：Python 回 2017，Go 的執行環境收到事件時已經把它換成 U+FFFD。
+  - 只有在 Unicode 大小寫對應下才等於 `Idempotency-Key` 的標頭名稱：只有 Go 會把它算進去。
+  - API Gateway 事件版本不是 `2.0`（2041）：只有 Go 檢查。
+- **spec 的範例表多了一列，這裡就跟著多一筆**，筆數要等於三張範例表的列數總和。
+
 ## 讀取它的測試
 
 - **Python**：`apps/backend/tests/flow_wiring.py` 的 `load_shared_job_cases()` 會讀 `cases.json`，回傳「案例名稱 → 任務文件」，供 `test_ai_job_state.py` 等 AI 任務狀態測試使用。檔案位置由 `flow_wiring.py` 的 `SHARED_JOB_CASES_PATH` 指向這裡。
@@ -98,6 +146,8 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 - **Python**（文章網址案例）：`apps/backend/tests/test_blog_url.py` 讀 `blog_urls.json`，逐筆以 `subTest` 比對 `blog_url.normalize_blog_url(input)` 與 `normalized`（`normalized` 是 `null` 時要回 `None`）。
 - **Go**（文章網址案例）：`apps/backend-go/http_test.go` 讀 `blog_urls.json`（讀檔的輔助函式在 `helpers_test.go`），逐筆比對 `NormalizeBlogURL`，`normalized` 是 `null` 時要回錯誤；拒絕的案例另外抽幾筆經 `Submitter.Handle` 確認回 400。
 - **Web**（文章網址案例）：`apps/web/src/__tests__/lib/services/url-validator.test.ts` 讀 `blog_urls.json`，逐筆確認 `isValid(input)` 等於 `normalized !== null`；Web 的 `isValid` 只回答接受或拒絕，不產生正規網址。
+- **Python**（提交請求的錯誤代碼）：`apps/backend/tests/test_submission_request_errors.py` 讀 `submission_request_errors.json`，確認 `SubmissionRequestErrorCode` 的成員名稱、數值與說明和 `codes` 逐一相同、不多也不少；再把 `cases` 逐筆組成 `POST /api/photos` 的事件送進任務服務的路由，斷言 HTTP 400、訊息後面的代碼、`submit_rejected` 紀錄的 `error_code` 與 `error_meaning`，而且沒有呼叫任何任務服務操作或 Lambda。
+- **Go**（提交請求的錯誤代碼）：`apps/backend-go/submission_error_codes_test.go` 讀 `submission_request_errors.json`，確認 `SubmissionRequestErrorCode` 的常數名稱（去掉型別前綴、轉成大寫底線之後）、數值與說明和 `codes` 逐一相同、不多也不少；`apps/backend-go/http_test.go` 把 `cases` 逐筆組成 `POST /api/photos/agent` 的事件送進 `Submitter.Handle`，斷言的內容和 Python 相同。
 - **Go**（寫入操作範例）：`apps/backend-go/job_service_client_test.go` 的 `TestJobServiceClientMatchesSharedExamples` 逐一比對 `operations.json` 的範例，只有 `examplesNotSentByGoClient` 列名的八個範例不比對（Go 從 1.0.7 起經任務服務客戶端存取任務，客戶端的六個操作都以它檢查）：
   - **請求**：客戶端以範例 `request` 裡的輸入（任務 ID、文章網址、認領代號等）呼叫對應的方法，送出的請求內容必須和範例的 `request` 完全相同；同步操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`）用 `RequestResponse` 並停用 SDK 重試，非同步操作（`complete`、`fail`）用 `Event` 並沿用 SDK 的預設重試。
   - **回應**：把範例的 `response` 交給客戶端解讀，結果必須和測試裡「以範例名稱為鍵」的預期結果相同（成功時的 `next` 與任務狀態，或規則錯誤的代號，`conflict` 的 `field`，`not_processing` 的 `status`）。`complete` 與 `fail` 是非同步呼叫，客戶端看不到回應，所以測試直接把範例的 `response` 交給解讀函式確認。
@@ -133,7 +183,7 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 
 ## 和 infra/contract/ 的差別
 
-- `contracts/job/`：Python 後端、Go 後端與 Web 共用的「資料案例」（任務文件與操作範例由兩個後端共用，文章網址案例由三邊共用），是測試讀取的資料。
+- `contracts/job/`：Python 後端、Go 後端與 Web 共用的「資料案例」（任務文件、操作範例與提交請求的錯誤代碼由兩個後端共用，文章網址案例由三邊共用），是測試讀取的資料。
 - `infra/contract/`：一組 Go 測試，檢查 CloudFormation 模板與 GitHub workflow 的設定是否一致，例如 workflow 的觸發路徑與模板的字面值。它不是資料，也不被後端程式讀取。
 
 ## 修改案例時
@@ -146,4 +196,9 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
   - **`input` 不能重複**，也不能放不是字串的輸入或落單代理字元（理由見上面「blog_urls.json 的格式」）。
   - **用腳本產生檔案**，不要手打 JSON：控制字元與看起來像空白的字元（例如 U+0000、U+001F、U+00A0、U+3000）要保持 `\uXXXX` 的跳脫寫法，直接貼進編輯器容易被轉成看不見的實際字元。寫完用 `grep` 確認跳脫寫法還在。
   - 要補的是新發現的不一致時，先把案例加進這份檔案，再修實作，才不會再漏。
+- 改 `submission_request_errors.json` 時：
+  - **預期值以 spec 為準**：`codes` 與 `cases` 都照 `photo-jobs` spec 的代碼表與範例表寫，不要為了讓某一邊的測試通過而改預期代碼；兩個後端有一邊的結果和它不同，就是那一邊的實作要修。
+  - **代碼的數值不能改**；新增代碼時，Python 的 `SubmissionRequestErrorCode` 與 Go 的常數都要一起加，否則兩邊讀 `codes` 的測試會失敗。
+  - **用腳本產生檔案**，不要手打 JSON，寫完用 `grep -n 'ud800' contracts/job/submission_request_errors.json` 確認每一處都是反斜線重複過的寫法，再用 `od -c` 抽看一筆，確認工具沒有把跳脫轉成實際的字元（理由見上面「submission_request_errors.json 的格式」）。
+  - 兩個後端的測試都要通過：Python 的 `apps/backend` 單元測試，以及 Go 的 `apps/backend-go` 測試。
 - 改 `operations.json` 時，Python 的範例測試與 Go 的範例測試（`apps/backend-go/job_service_client_test.go`）都要通過；任務服務的規則改了，範例要一起改。新增範例時，Go 要二選一：在 `sharedJobExampleExpectations` 補上這個範例的預期結果（客戶端要怎麼解讀它），或確定 Go 客戶端不會送出它時，把名稱加進 `examplesNotSentByGoClient`；兩個都沒做，Go 的測試會失敗並列出範例名稱。

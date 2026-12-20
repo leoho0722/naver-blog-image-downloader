@@ -1,0 +1,980 @@
+{
+  "codes": [
+    {
+      "value": 2001,
+      "name": "BODY_MISSING",
+      "meaning": "沒有請求本文，或本文是空的"
+    },
+    {
+      "value": 2002,
+      "name": "BODY_TOO_LARGE",
+      "meaning": "請求本文超過 16384 位元組"
+    },
+    {
+      "value": 2003,
+      "name": "BODY_BASE64_UNUSABLE",
+      "meaning": "請求本文以 base64 送來，無法使用"
+    },
+    {
+      "value": 2011,
+      "name": "BODY_NOT_JSON",
+      "meaning": "請求本文不是合法的 JSON"
+    },
+    {
+      "value": 2012,
+      "name": "BODY_TRAILING_DATA",
+      "meaning": "JSON 後面還有多餘的資料"
+    },
+    {
+      "value": 2013,
+      "name": "BODY_NOT_OBJECT",
+      "meaning": "請求本文最外層不是 JSON 物件"
+    },
+    {
+      "value": 2014,
+      "name": "MEMBER_NAME_REPEATED",
+      "meaning": "同一個物件裡有重複的成員名稱"
+    },
+    {
+      "value": 2015,
+      "name": "MEMBER_NOT_ALLOWED",
+      "meaning": "有 blog_url 以外的成員"
+    },
+    {
+      "value": 2016,
+      "name": "BLOG_URL_NOT_STRING",
+      "meaning": "blog_url 不是字串也不是 null"
+    },
+    {
+      "value": 2017,
+      "name": "TEXT_NOT_ENCODABLE",
+      "meaning": "請求本文含有無法以 UTF-8 表示的文字"
+    },
+    {
+      "value": 2021,
+      "name": "BLOG_URL_MISSING",
+      "meaning": "沒有帶文章網址"
+    },
+    {
+      "value": 2022,
+      "name": "BLOG_URL_INVALID",
+      "meaning": "文章網址不是單篇 Naver 部落格文章"
+    },
+    {
+      "value": 2031,
+      "name": "IDEMPOTENCY_KEY_MISSING_OR_REPEATED",
+      "meaning": "沒有剛好一個 Idempotency-Key 標頭"
+    },
+    {
+      "value": 2032,
+      "name": "IDEMPOTENCY_KEY_NOT_UUID",
+      "meaning": "Idempotency-Key 不是標準寫法的 UUID"
+    },
+    {
+      "value": 2041,
+      "name": "EVENT_VERSION_UNSUPPORTED",
+      "meaning": "API Gateway 的事件版本不是 2.0"
+    }
+  ],
+  "cases": [
+    {
+      "name": "codes: an empty string",
+      "body": "",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2001
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\", \"note\": \" followed by 16400 a characters and \"}",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\", \"note\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2002
+    },
+    {
+      "name": "codes: {",
+      "body": "{",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "codes: three spaces",
+      "body": "   ",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\" without the closing brace",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "codes: {\"blog_url\": NaN}",
+      "body": "{\"blog_url\": NaN}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "codes: {\"blog_url\": \"a followed by a tab character (U+0009) and b\"}",
+      "body": "{\"blog_url\": \"a\u0009b\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "codes: U+000B followed by {\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "body": "\u000b{\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "codes: U+000C followed by {\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "body": "\f{\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "codes: U+00A0 followed by {\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "body": "\u00a0{\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"} x",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"} x",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"}{}",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}{}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"} followed by U+000B",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}\u000b",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"} followed by U+000C",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}\f",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"} followed by U+3000",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}\u3000",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345?x=\\ud800\"}",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345?x=\\ud800\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345#\\ud800\"}",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345#\\ud800\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "codes: {\"x\": \"\\ud800\"}",
+      "body": "{\"x\": \"\\ud800\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "codes: {\"\\ud800\": 1}",
+      "body": "{\"\\ud800\": 1}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "codes: {\"x\": \"\\uD800\"}",
+      "body": "{\"x\": \"\\uD800\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "codes: {\"x\": \"\\ud800\\ud800\"}",
+      "body": "{\"x\": \"\\ud800\\ud800\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "codes: {\"x\": \"\\ude00\\ud83d\"}",
+      "body": "{\"x\": \"\\ude00\\ud83d\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "codes: {\"x\": \"\\ud83d\\\\ude00\"}",
+      "body": "{\"x\": \"\\ud83d\\\\ude00\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "codes: {\"x\": \"\\\\\\ud800\"}",
+      "body": "{\"x\": \"\\\\\\ud800\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "codes: null",
+      "body": "null",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2013
+    },
+    {
+      "name": "codes: []",
+      "body": "[]",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2013
+    },
+    {
+      "name": "codes: \"text\"",
+      "body": "\"text\"",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2013
+    },
+    {
+      "name": "codes: 123",
+      "body": "123",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2013
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\", \"blog_url\": \"https://blog.naver.com/user/67890\"}",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\", \"blog_url\": \"https://blog.naver.com/user/67890\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2014
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\", \"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\", \"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2014
+    },
+    {
+      "name": "codes: {\"x\": {\"a\": 1, \"a\": 2}}",
+      "body": "{\"x\": {\"a\": 1, \"a\": 2}}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2014
+    },
+    {
+      "name": "codes: {\"blog_url\": {\"a\": 1, \"a\": 2}}",
+      "body": "{\"blog_url\": {\"a\": 1, \"a\": 2}}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2014
+    },
+    {
+      "name": "codes: {\"BLOG_URL\": \"https://blog.naver.com/user/12345\"}",
+      "body": "{\"BLOG_URL\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2015
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\", \"Blog_Url\": \"https://blog.naver.com/user/12345\"}",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\", \"Blog_Url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2015
+    },
+    {
+      "name": "codes: {\"action\": \"status\", \"job_id\": \"00000000-0000-4000-8000-000000000011\"} / key: none",
+      "body": "{\"action\": \"status\", \"job_id\": \"00000000-0000-4000-8000-000000000011\"}",
+      "headers": {},
+      "error_code": 2015
+    },
+    {
+      "name": "codes: {\"x\": [{\"a\": 1}, {\"a\": 1}]}",
+      "body": "{\"x\": [{\"a\": 1}, {\"a\": 1}]}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2015
+    },
+    {
+      "name": "codes: {\"x\": \"\\\\ud800\"}",
+      "body": "{\"x\": \"\\\\ud800\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2015
+    },
+    {
+      "name": "codes: {\"x\": \"\\\\\\\\ud800\"}",
+      "body": "{\"x\": \"\\\\\\\\ud800\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2015
+    },
+    {
+      "name": "codes: {\"x\": \"\\uD83D\\uDE00\"}",
+      "body": "{\"x\": \"\\uD83D\\uDE00\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2015
+    },
+    {
+      "name": "codes: {\"x\": 1e400}",
+      "body": "{\"x\": 1e400}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2015
+    },
+    {
+      "name": "codes: {\"x\": 1e9999999999999999999}",
+      "body": "{\"x\": 1e9999999999999999999}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2015
+    },
+    {
+      "name": "codes: {\"blog_url\": 123}",
+      "body": "{\"blog_url\": 123}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2016
+    },
+    {
+      "name": "codes: {\"blog_url\": true}",
+      "body": "{\"blog_url\": true}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2016
+    },
+    {
+      "name": "codes: {\"blog_url\": [\"https://blog.naver.com/user/12345\"]}",
+      "body": "{\"blog_url\": [\"https://blog.naver.com/user/12345\"]}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2016
+    },
+    {
+      "name": "codes: {\"blog_url\": {\"a\": 1}}",
+      "body": "{\"blog_url\": {\"a\": 1}}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2016
+    },
+    {
+      "name": "codes: {\"blog_url\": 1e400}",
+      "body": "{\"blog_url\": 1e400}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2016
+    },
+    {
+      "name": "codes: {\"blog_url\": 1e9999999999999999999}",
+      "body": "{\"blog_url\": 1e9999999999999999999}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2016
+    },
+    {
+      "name": "codes: {\"blog_url\": -1e-9999999999999999999}",
+      "body": "{\"blog_url\": -1e-9999999999999999999}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2016
+    },
+    {
+      "name": "codes: {\"blog_url\":  followed by 5000 9 characters and }",
+      "body": "{\"blog_url\": 99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2016
+    },
+    {
+      "name": "codes: {}",
+      "body": "{}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2021
+    },
+    {
+      "name": "codes: {\"blog_url\": null}",
+      "body": "{\"blog_url\": null}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2021
+    },
+    {
+      "name": "codes: {\"blog_url\": \"\"}",
+      "body": "{\"blog_url\": \"\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2022
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user\"}",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2022
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"} / key: none",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {},
+      "error_code": 2031
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"} / key: both Idempotency-Key and idempotency-key, each with the valid key",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011",
+        "idempotency-key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2031
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"} / key: not-a-uuid",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "not-a-uuid"
+      },
+      "error_code": 2032
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"} / key: 00000000-0000-0000-8000-000000000011 (version 0)",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-0000-8000-000000000011"
+      },
+      "error_code": 2032
+    },
+    {
+      "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"} / key: three spaces",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "   "
+      },
+      "error_code": 2032
+    },
+    {
+      "name": "order: null x",
+      "body": "null x",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "order: {\"x\": \"\\ud800\", \"x\": 1}",
+      "body": "{\"x\": \"\\ud800\", \"x\": 1}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "order: {\"x\": [\"\\ud800\"], \"x\": 1}",
+      "body": "{\"x\": [\"\\ud800\"], \"x\": 1}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "order: {\"x\": {\"a\": \"\\ud800\", \"a\": 1}}",
+      "body": "{\"x\": {\"a\": \"\\ud800\", \"a\": 1}}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "order: {\"blog_url\": \"https://blog.naver.com/user/12345?x=\\ud800\", \"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345?x=\\ud800\", \"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "order: {\"\\ud800\": 1, \"\\udc00\": 2}",
+      "body": "{\"\\ud800\": 1, \"\\udc00\": 2}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2017
+    },
+    {
+      "name": "order: {\"BLOG_URL\": 1, \"BLOG_URL\": 2}",
+      "body": "{\"BLOG_URL\": 1, \"BLOG_URL\": 2}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2014
+    },
+    {
+      "name": "order: {\"blog_url\": 123, \"x\": 1}",
+      "body": "{\"blog_url\": 123, \"x\": 1}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2015
+    },
+    {
+      "name": "order: {\"blog_url\": \"https://blog.naver.com/user\"} / key: none",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user\"}",
+      "headers": {},
+      "error_code": 2022
+    },
+    {
+      "name": "order: {\"blog_url\": null} / key: not-a-uuid",
+      "body": "{\"blog_url\": null}",
+      "headers": {
+        "Idempotency-Key": "not-a-uuid"
+      },
+      "error_code": 2021
+    },
+    {
+      "name": "numbers: 1.",
+      "body": "1.",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: one space followed by 1.",
+      "body": " 1.",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1. followed by one space",
+      "body": "1. ",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1.x",
+      "body": "1.x",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1.}",
+      "body": "1.}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1.e5",
+      "body": "1.e5",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 0.",
+      "body": "0.",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: -0.",
+      "body": "-0.",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 0.e",
+      "body": "0.e",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1e",
+      "body": "1e",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1E",
+      "body": "1E",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1e+",
+      "body": "1e+",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1e-",
+      "body": "1e-",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1ex",
+      "body": "1ex",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 0e",
+      "body": "0e",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: -1e",
+      "body": "-1e",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1.5e",
+      "body": "1.5e",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1.5E+",
+      "body": "1.5E+",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1.5.",
+      "body": "1.5.",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: 1e5.",
+      "body": "1e5.",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: 1e5e",
+      "body": "1e5e",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: 1.5e5.",
+      "body": "1.5e5.",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: 01",
+      "body": "01",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: -01",
+      "body": "-01",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: 1x",
+      "body": "1x",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: 1-",
+      "body": "1-",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: 1 .",
+      "body": "1 .",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: 1 e",
+      "body": "1 e",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: nullx",
+      "body": "nullx",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: truex",
+      "body": "truex",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: {\"blog_url\": \"https://blog.naver.com/user/12345\"} 1.",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"} 1.",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2012
+    },
+    {
+      "name": "numbers: -",
+      "body": "-",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: -.5",
+      "body": "-.5",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: .5",
+      "body": ".5",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: +1",
+      "body": "+1",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: -x",
+      "body": "-x",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: nul",
+      "body": "nul",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: NaN",
+      "body": "NaN",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: -Infinity",
+      "body": "-Infinity",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: {\"blog_url\": 1.}",
+      "body": "{\"blog_url\": 1.}",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: [1e]",
+      "body": "[1e]",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2011
+    },
+    {
+      "name": "numbers: 1e400",
+      "body": "1e400",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2013
+    },
+    {
+      "name": "numbers: 1e9999999999999999999",
+      "body": "1e9999999999999999999",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2013
+    },
+    {
+      "name": "numbers: -0",
+      "body": "-0",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2013
+    },
+    {
+      "name": "numbers: 1.0",
+      "body": "1.0",
+      "headers": {
+        "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
+      },
+      "error_code": 2013
+    }
+  ]
+}
