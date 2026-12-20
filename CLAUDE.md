@@ -51,7 +51,7 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 - Go：每個常數、變數、函式、型別與方法，以及 struct 的每個欄位、interface 的每個 method，上方各一則註解。
 - Python：每個模組層級的常數、函式、類別，以及類別的每個方法，各自有註解或 docstring；類別的成員（enum 成員、dataclass 欄位、類別屬性）在類別 docstring 的 `Attributes:` 段落逐一說明。
-- TypeScript：每個常數、函式（含 React 元件與 hook）、型別，以及 interface 與 type 的每個欄位，上方各一則 `/** */` 註解。
+- TypeScript：每個常數、變數、函式（含 React 元件與 hook）、型別、class，以及 class 的每個方法與屬性、enum 的每個成員、interface 與 type 的每個欄位，上方各一則 `/** */` 註解。
 
 ### 驗證在 Dev Container 內執行
 
@@ -59,7 +59,7 @@ backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Conta
 
 ### 版號管理與發布流程
 
-改了某個元件的**部署內容**（範圍見下文與各元件的 CLAUDE.md）就要 bump 該元件的 version 檔案，沒改到就不 bump。只改 `.github/` 底下的 workflow、action、script 或 `.github/lkai.json`、看守它們的測試，或只改不屬於部署內容的文件（例如各元件的 `CLAUDE.md`、`apps/backend/README.md`、`infra/README.md`）時，各元件都不 bump：CD 不會執行，或執行後以 notice 略過。
+改了某個元件的**部署內容**（範圍見下文與各元件的 CLAUDE.md）就要 bump 該元件的 version 檔案，沒改到就不 bump；屬於部署內容的檔案即使只改註解也算改到，要 bump patch（測試檔不在部署內容裡，只改測試的註解不必）。只改 `.github/` 底下的 workflow、action、script 或 `.github/lkai.json`、看守它們的測試，或只改不屬於部署內容的文件（例如各元件的 `CLAUDE.md`、`apps/backend/README.md`、`infra/README.md`）時，各元件都不 bump：CD 不會執行，或執行後以 notice 略過。
 
 bump 幾號遵循 semver：
 
