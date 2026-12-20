@@ -14,7 +14,7 @@
   - AI 解析：讀 secret 暫時失敗、認領被節流。
   - 打包 worker：認領時讀寫打包文件遇到 S3 錯誤（#208 第 2 項）。
   - 任務服務：`complete`／`fail` 連續被搶先或遇到 S3 錯誤，印 `job_result_failed` 後以函式錯誤結束。
-- 帳戶基礎模板 `infra/account-bootstrap.yaml` 的兩個 CloudFormation 執行角色，管理函式的三個 statement（正式的 `ManageProdFunction`、`ManageProdPrefixedFunctions`，測試的 `ManageTestFunctions`）都有 `lambda:Get*` 與 `lambda:List*`，沒有建立、更新、刪除非同步呼叫設定的動作。這份模板目前 50,812 位元組（2026-12-20 量測），直接送出的上限是 51,200 位元組，只剩 388 位元組。
+- 帳戶基礎模板 `infra/account-bootstrap.yaml` 的兩個 CloudFormation 執行角色，管理函式的三個 statement（正式的 `ManageProdFunction`、`ManageProdPrefixedFunctions`，測試的 `ManageTestFunctions`）都有 `lambda:Get*` 與 `lambda:List*`，沒有建立、更新、刪除非同步呼叫設定的動作。這份模板改動前是 50,812 位元組（2026-12-20 量測），直接送出的上限是 51,200 位元組，只剩 388 位元組。
 - `naver-readonly` 沒有 `lambda:ListFunctionEventInvokeConfigs`、`lambda:ListFunctions` 與 `cloudformation:DescribeType` 的權限（2026-12-20 實測 AccessDenied），所以目前無法確認正式函式是否已有在模板之外設定的非同步呼叫設定。
 - 使用者 2026-12-20 確認：四支函式重試次數都維持 2、事件最長保留時間設成各自的期限、不設定失敗時的轉送目的地。
 
@@ -86,7 +86,7 @@
 `ManageProdFunction`、`ManageProdPrefixedFunctions`、`ManageTestFunctions` 三個 statement 各加一個動作 `lambda:*FunctionEventInvokeConfig`，資源沿用各 statement 原本的函式 ARN（含 `:*` 的限定 ARN）。
 
 - 這個萬用字元只對到 Lambda 的四個動作：`PutFunctionEventInvokeConfig`、`UpdateFunctionEventInvokeConfig`、`DeleteFunctionEventInvokeConfig`、`GetFunctionEventInvokeConfig`（後者原本就由 `lambda:Get*` 涵蓋）。CloudFormation 建立、更新、刪除與讀取這個資源時需要的動作都在裡面，不必依賴無法用 `naver-readonly` 查詢的資源類型 handler 權限清單。
-- 模板大小：三行共約 162 位元組（估計：每行 18 個空白縮排加 `- lambda:*FunctionEventInvokeConfig` 與換行），加入後約 50,974 位元組，仍在 51,200 位元組之內。逐一列出三個明確動作要約 486 位元組，會超過上限，得另外精簡註解或改成經 S3 上傳。實際大小由 `TestTemplateFitsInlineTemplateLimit` 把關。
+- 模板大小：三行動作共 162 位元組（每行 18 個空白縮排加 `- lambda:*FunctionEventInvokeConfig` 與換行），加上兩處註解補的 51 位元組，加入後是 51,025 位元組（2026-12-20 量測），剩 175 位元組。逐一列出三個明確動作要約 486 位元組，會超過上限，得另外精簡註解或改成經 S3 上傳。實際大小由 `TestTemplateFitsInlineTemplateLimit` 把關。
 - 執行角色本來就用 `lambda:Get*`、`lambda:List*` 這類萬用字元動作；禁止萬用字元動作的測試只針對兩個部署角色（`TestDeploymentRolesGrantOnlyDeploymentActions`）與權限邊界，不影響執行角色。
 - 註解只在 statement 既有的說明後面補幾個字，避免吃掉剩下的位元組。
 
@@ -173,7 +173,7 @@
 - [正式函式已有在模板之外設定的非同步呼叫設定，CloudFormation 建立時衝突] → 第一個 PR 部署時以 `naver-prod-deployer` 預先檢查；`infra/README.md` 的匯入盤點清單本來就列了 `EventInvokeConfig`，匯入時沒有記錄非預設值，預期不存在（推論，以預先檢查確認）。
 - [被丟掉的 `complete` 不再出現在「被丟掉的付費結果」的第一個訊號] → 任務服務的 `complete` 事件在佇列待滿 480 秒才會被丟掉，這時任務一定已經逾期；原本送到時會印 `job_result_ignored`（`reason` 是 `expired`），現在改成只算進 `AsyncEventsDropped`。`apps/backend/CLAUDE.md` 的「觀察被丟掉的付費結果」第三個訊號跟著改寫，說明 `AsyncEventsDropped` 也包含這種情況。
 - [被丟掉的擷取 worker 與 AI 解析事件不再留下 `extraction_skipped`（`expired`）或 `job_summary` 的紀錄] → 這些事件原本也什麼都不做；改由 `AsyncEventsDropped` 看數量，任務的失敗由狀態查詢的收斂記錄。
-- [帳戶基礎模板只剩約 226 位元組（估計）] → 只加三行動作，註解精簡；之後要再加權限時，`infra/README.md` 的模板大小說明會提醒要先精簡或改成經 S3 上傳。
+- [帳戶基礎模板只剩 175 位元組（2026-12-20 量測，51,025／51,200）] → 只加三行動作，註解只補幾個字；之後要再加權限時，`infra/README.md` 的模板大小說明會提醒要先精簡或改成經 S3 上傳。
 - [部署帳戶基礎 stack 要暫時啟用 `naver-prod-deployer`] → 只在擁有者同意後進行，審閱變更集後才執行，用完立刻停用金鑰。
 
 ## Migration Plan

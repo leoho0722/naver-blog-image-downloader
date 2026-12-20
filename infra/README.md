@@ -1487,7 +1487,7 @@ aws cloudformation describe-stacks --stack-name naver-account-bootstrap \
 
 - 這個 stack **不帶 `--role-arn`**：由 `naver-prod-deployer` 自己的權限建立與修改角色。
 - 變更集中，部署角色可能出現「Modify」但 `Replacement` 是 `False`、起因是執行角色的 `Arn`：部署角色的政策以 `!GetAtt` 引用執行角色的 ARN，ARN 沒有改變，屬於正常現象。
-- **模板大小**：直接送出模板（`--template-file`）的上限是 51,200 位元組，這份模板目前 51,025 位元組（加入正式 Go 的範圍、`prod-photo-resources-*` 的範圍與非同步呼叫設定的權限之後，都只精簡了 YAML 註解），離上限只剩 175 位元組；`infra/contract/account` 的測試守門，超過會讓測試失敗。超過時先考慮精簡模板；不得已才改成經 S3 上傳（需要一個暫存 bucket 與對應權限）。
+- **模板大小**：直接送出模板（`--template-file`）的上限是 51,200 位元組，這份模板目前 51,025 位元組（加入正式 Go 的範圍與 `prod-photo-resources-*` 的範圍時，都只精簡了 YAML 註解；加入非同步呼叫設定的權限時沒有精簡，多了三行動作並加長兩處註解），離上限只剩 175 位元組；`infra/contract/account` 的測試守門，超過會讓測試失敗。超過時先考慮精簡模板；不得已才改成經 S3 上傳（需要一個暫存 bucket 與對應權限）。
 - stack 的 termination protection 必須維持開啟。
 - 輸出（`describe-stacks` 的 Outputs）含部署角色 ARN、執行角色 ARN 與四個 repository 網址，含帳號 ID，只在自己的終端機看。
 - **正式 Go repository 是帳戶基礎 stack 新建的**（不是匯入既有的）：部署前，`naver-prod-deployer` 的政策 `NaverProdDeployerPolicy` 要先由帳戶擁有者以 `--profile naver-root` 新增政策版本（見「本機操作身分」），否則它沒有 `ecr:CreateRepository`，變更集執行時會因權限不足而失敗。
