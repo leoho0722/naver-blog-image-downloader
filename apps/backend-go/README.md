@@ -14,7 +14,8 @@
 | 層次 | 檔案 | 說明 |
 | --- | --- | --- |
 | 入口 | `main.go` | Lambda 入口：依事件種類交給提交入口或背景 worker，並讀取環境變數（含 `JOB_SERVICE_FUNCTION_NAME`）組出正式的處理器 |
-| 入口 | `http.go` | 提交入口的 HTTP 部分：解析與檢查請求、正規化文章網址、組出回應與白話的錯誤說明 |
+| 入口 | `http.go` | 提交入口的 HTTP 部分：比對路徑與方法、解析與檢查請求本文（先讀完第一個 JSON 值，再逐一讀成員）、正規化文章網址、組出回應與白話的錯誤說明（每個 400 的說明後面都帶錯誤代碼） |
+| 入口 | `submission_error_codes.go` | 提交請求被拒絕（400）時的錯誤代碼：`SubmissionRequestErrorCode` 與它的說明對照表，代碼表以 `photo-jobs` spec 為準（見[回應碼與錯誤訊息](#回應碼與錯誤訊息)） |
 | 任務 | `job_service_client.go` | 任務服務客戶端：六個操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail`）的 Lambda 呼叫與回應解讀、規則錯誤與呼叫失敗兩種分類、`job_service_call` 紀錄（見[任務服務客戶端](#任務服務客戶端)）；任務文件的型別 `Job`、`JobResult` 也定義在這裡 |
 | 任務 | `submission.go` | 提交流程：經任務服務的 `create` 建立（或讀回）任務，依它回報的 `next` 與錯誤代號回應；派送確認或被確定拒絕時，呼叫 `confirm_dispatch` 或 `reject_dispatch` |
 | 任務 | `dispatch.go` | 把任務派送給背景 worker（非同步呼叫 Lambda），並把派送結果分成已確認、確定拒絕、結果不明三類（見[派送結果的三種分類](#派送結果的三種分類)） |
@@ -110,7 +111,16 @@ filter event = "job_result_failed" and op = "complete"
 
 ## 提交流程
 
-請求：`POST /api/photos/agent`，標頭帶 `Idempotency-Key`（UUID），本文為 `{"blog_url": "<文章網址>"}`，本文上限 16 KiB，且只能有 `blog_url` 一個欄位。
+請求：`POST /api/photos/agent`，標頭帶 `Idempotency-Key`（UUID），本文為 `{"blog_url": "<文章網址>"}`，本文上限 16 KiB，且最外層只能有一個名稱完全是小寫 `blog_url` 的欄位。
+
+請求的路徑、方法與本文這樣檢查：
+
+- **路徑**：先拿原始路徑直接和完整的 `agentPhotoPath`（`/api/photos/agent`）比對，相同就受理，不先去掉任何 stage 前綴；不相同時才去掉與 stage 同名的前綴，再比對一次。所以 API Gateway 的 stage 取名為 `api` 時，`/api/photos/agent` 與帶 stage 前綴的 `/api/api/photos/agent` 都受理，`/photos/agent` 回 404。
+- **方法**：不是 POST 就回 405，並在回應帶 `Allow: POST` 標頭，告訴呼叫端這個入口只接受 POST；只有 405 帶這個標頭。
+- **本文先讀完第一個 JSON 值，再逐一讀成員**：
+  - 先把第一個 JSON 值完整讀出來，下面三種情況在這一步就擋下：不是合法 JSON（包括只有空白、寫到一半就結束）；第一個值後面還有別的資料（空白除外）；值裡任何字串（成員名稱也算）含有「落單的代理字元」的 `\u` 跳脫，也就是沒有配對的 `\ud800` 這類文字，它無法以 UTF-8 表示。落單代理字元交給 Go 標準庫的 `IsValid` 判斷，不另外維護一份掃描程式；成對的跳脫（例如 `\ud83d\ude00`）不算問題。
+  - 再逐一讀成員。數字以原文讀入、不換成浮點數，所以 `1e400` 或再長的整數不會讓本文被當成格式錯誤，只依它所在的位置判斷。最外層必須是 JSON 物件；任何一層物件的成員名稱都不能重複（不論值是否相同）；最外層只能有一個名稱逐字是小寫 `blog_url` 的成員，`BLOG_URL` 這類只差在大小寫的名稱也不接受；`blog_url` 的值必須是字串或 null，null 視同沒有帶。
+  - 本文有好幾個問題時，只回固定順序裡的第一個；順序見下方[回應碼與錯誤訊息](#回應碼與錯誤訊息)提到的 spec。
 
 文章網址只接受 `blog.naver.com` 或 `m.blog.naver.com` 的 HTTPS 單篇文章：`/{blogId}/{logNo}`、`PostView.naver`、`PostView.nhn`，或 `/{blogId}?logNo=...`。程式會正規化成 `https://blog.naver.com/{blogId}/{logNo}` 再交給任務服務保存，追蹤參數與片段不參與同鍵比對。完整規則（含 `url.Parse` 之前的整串檢查）見下方的[文章網址規則](#文章網址規則)。
 
@@ -118,8 +128,8 @@ filter event = "job_result_failed" and op = "complete"
 
 處理順序：
 
-1. 檢查事件格式、路徑與 HTTP 方法；解析器尚未就緒時直接回 503，不建立任務也不派送。解析器尚未就緒指的是初始化時設定有誤，或讀取 Anthropic 金鑰暫時失敗、還沒恢復（見[金鑰讀取](#金鑰讀取)）。
-2. 驗證請求本文、文章網址與 `Idempotency-Key`，不合格回 400。
+1. 檢查事件格式（只收 HTTP API v2 的 2.0 版）、路徑與 HTTP 方法；解析器尚未就緒時直接回 503，不建立任務也不派送。解析器尚未就緒指的是初始化時設定有誤，或讀取 Anthropic 金鑰暫時失敗、還沒恢復（見[金鑰讀取](#金鑰讀取)）。
+2. 驗證請求本文、文章網址與 `Idempotency-Key`（檢查方式見上方「請求的路徑、方法與本文這樣檢查」），不合格回 400，說明後面帶錯誤代碼。
 3. 呼叫任務服務的 `create`（`job_id` 就是 `Idempotency-Key`，網址是正規化後的結果）建立任務。任務服務以 S3 條件寫入（`If-None-Match: *`）原子地判斷任務是否已存在，所以同一把 `Idempotency-Key` 同時送達多次，也只有一個請求能建立成功。回應的 `next` 決定下一步：`dispatch` 往下派送；`accepted` 回 202 與原任務 ID，不派送；`failed` 回 500 與任務裡保存的錯誤說明，不派送。
 4. `next` 是 `dispatch` 才派送背景事件（Lambda 非同步 Invoke，使用目前執行環境的 invoked ARN，保留呼叫時的 alias）。
 5. 派送確認後，呼叫任務服務的 `confirm_dispatch`，依它回報的 `next` 回 202 或 500。
@@ -141,7 +151,7 @@ filter event = "job_result_failed" and op = "complete"
    - 原始路徑不能有 `%2F` 或 `%5C`（大小寫都算）
    - 查詢（第一個 `?` 之後、片段之前的文字）不能有 `;`
    - 路徑（`+` 維持原樣）與查詢的每一段（以 `&` 分段、略過空段、以第一個 `=` 分成名稱與值，`+` 先當成空白）都要能解碼成合法的 UTF-8，連網址用不到的參數也一樣，例如 `?x=%FF` 整個網址不合格
-3. 通過之後才交給 `url.Parse`，再判斷是不是單篇文章（這一段的判斷沒有改變）：HTTPS、主機、沒有帳號與連接埠，以及三種文章寫法：`/{blogId}/{logNo}`（結尾可以多一個 `/`）、`/PostView.naver` 或 `/PostView.nhn` 加上 `blogId` 與 `logNo` 查詢、`/{blogId}?logNo=...`；其他查詢參數與片段不影響結果。部落格 ID 以 Unicode 的字母或數字開頭，只含字母、數字、`_`、`-`，最多 64 個字元；文章編號是 1 到 20 個 ASCII 數字，不能全是 0。
+3. 通過之後才交給 `url.Parse`，再判斷是不是單篇文章（這一段的判斷沒有改變，只是負責的程式變了）：HTTPS、主機、沒有帳號與連接埠，以及四種文章寫法：`/{blogId}/{logNo}`（結尾可以多一個 `/`）、`/PostView.naver` 與 `/PostView.nhn`（都要加上 `blogId` 與 `logNo` 查詢）、`/{blogId}?logNo=...`；其他查詢參數與片段不影響結果。部落格 ID 以 Unicode 的字母或數字開頭，只含字母、數字、`_`、`-`，最多 64 個字元；文章編號是 1 到 20 個 ASCII 數字，不能全是 0。HTTPS、主機、帳號與連接埠仍由 `NormalizeBlogURL` 檢查，其餘「這個網址是哪一篇文章」的部分改由共用函式 `postIdentityFromArticleURL` 負責；讀文章時比對最終網址的 `article.go` 也呼叫同一個函式（見[解析流程](#解析流程)的「讀文章」），所以提交入口與讀文章對「哪些寫法算同一篇」的規則一致，不會各改各的。
 4. 輸出 `https://blog.naver.com/{blogId}/{logNo}`：部落格 ID 以 UTF-8 做百分號編碼（`url.PathEscape`），文章編號原樣保留（前導零不去掉）。
 
 套用共用規則之前，下面六種寫法 Go 會受理，現在都回 400，不呼叫任務服務、不派送背景事件：空的連接埠（`https://blog.naver.com:/user/12345`）、查詢裡的 `;`（`?a=1;b=2`）、解碼後不是 UTF-8 的查詢（`?x=%FF`）、查詢裡的反斜線、片段裡的控制字元（U+0000）、非 ASCII 部落格 ID 後的 `%2F`（`https://blog.naver.com/한글%2F12345`）。
@@ -153,16 +163,23 @@ filter event = "job_result_failed" and op = "complete"
 | 狀態碼 | 意義 | 回應中的 `error` |
 | --- | --- | --- |
 | 202 | 任務已受理，回傳 `job_id` 與 `status: processing`。新建立或同一把 key 重送都可能得到 202。 | 無 |
-| 400 | 文章網址本身不是支援的單篇文章（網址規則見上方），不建立任務。 | 「請貼上單篇 Naver 部落格文章的網址。」 |
-| 400 | 請求格式有問題，不建立任務：`Idempotency-Key` 缺少或格式錯誤、本文過大、本文有未知欄位或無法解碼，或事件格式不是 HTTP API v2 的 2.0 版、事件內容無法轉成 API Gateway 請求。 | 「這次送出的內容無法處理，請重新整理頁面後再試一次。」 |
+| 400 | 文章網址本身不是支援的單篇文章（網址規則見上方），或請求沒有帶 `blog_url`（含值是 null），不建立任務。 | 「請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：N）」 |
+| 400 | 請求格式有問題，不建立任務：`Idempotency-Key` 缺少、重複或格式錯誤；本文是空的、過大或 base64 解不開；本文不是合法 JSON、後面還有多餘資料、最外層不是 JSON 物件、有重複的成員名稱、有 `blog_url` 以外的成員（含 `BLOG_URL` 這類只差在大小寫的名稱）、`blog_url` 不是字串、含有無法以 UTF-8 表示的文字（落單代理字元的跳脫）；或事件格式不是 HTTP API v2 的 2.0 版。 | 「這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：N）」 |
 | 404 | API 路徑不對。 | 「找不到要求的服務，請重新整理頁面後再試一次。」 |
-| 405 | 不是 POST。 | 「這個操作目前不支援，請重新整理頁面後再試一次。」 |
+| 405 | 不是 POST。回應帶 `Allow: POST` 標頭，告訴呼叫端這個入口只接受 POST。 | 「這個操作目前不支援，請重新整理頁面後再試一次。」 |
 | 409 | 這把 `Idempotency-Key` 已綁定其他任務，或綁定的不是 AI 任務（`create` 回 `conflict`，`field` 是 `parser`）。 | 「這次送出與先前的請求衝突，請重新送出一次。」 |
 | 409 | 這把 `Idempotency-Key` 已用於另一篇文章（`create` 回 `conflict`，`field` 是 `blog_url`）。 | 「這次送出與先前另一篇文章的請求衝突，請重新送出一次。」 |
-| 503 | 暫時無法處理。可能是解析器尚未就緒、任務服務暫時無法使用（被節流、函式錯誤、逾時、連線錯誤、回應形狀不對、不認得的錯誤代號，或寫入反覆競爭而回 `unavailable`）、整個提交的 25 秒用完，或派送結果不明。 | 「服務暫時忙碌，請稍後再試一次。」 |
+| 503 | 暫時無法處理。可能是解析器尚未就緒、任務服務暫時無法使用（被節流、函式錯誤、逾時、連線錯誤、回應形狀不對、不認得的錯誤代號，或寫入反覆競爭而回 `unavailable`）、整個提交的 25 秒用完、派送結果不明，或提交入口自己出錯（檢查請求時回了沒有錯誤代碼的錯誤，這是程式錯誤，提交入口不猜測代碼，改回可重試的 503，紀錄的 `reason` 是 `uncoded_rejection`，等級是 error）。 | 「服務暫時忙碌，請稍後再試一次。」 |
 | 500 | 任務已確定失敗（任務服務回報 `next` 是 `failed`，例如派送被確定拒絕，或重送時發現任務已逾期且從未被受理），回傳已保存的錯誤說明；任務沒有任何可顯示的說明時，回「文章解析失敗，請稍後再重新提交。」。 | 例如「服務暫時無法開始處理這篇文章，請稍後再重新提交。」 |
 
 Web 會自動重試 502、503、504，重試沿用同一次提交的 `Idempotency-Key`，所以不會建立重複任務；Web 不會自動重試 500，並會直接顯示回應中的 `error`。
+
+**每個 400 都帶錯誤代碼**：`error` 是上表的白話說明，後面接全形括號的「（錯誤代碼：N）」，`N` 是 2001 到 2041 之間的代碼，例如「這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2015）」；回應沒有 `error` 以外的欄位。同一個請求有好幾個問題時，只回固定順序裡的第一個。錯誤代碼讓使用者回報問題、或開發者查紀錄時，不必靠中文說明就知道是哪一種問題。
+
+- 代碼表、每個代碼的意思、判斷順序與範例，以 `photo-jobs` spec 的需求「Photo job submissions name the reason for a rejected request with an error code」為準，這份文件不另抄一份。Python 的任務服務（`POST /api/photos`）用同一張表，同一個請求得到同一個代碼（差別只有 spec 列出的幾種請求，例如 base64 的本文、本文裡有真正的落單代理字元、標頭名稱只在 Unicode 大小寫對應下才相同）。
+- 機器可讀的版本是 [`contracts/job/submission_request_errors.json`](../../contracts/job/submission_request_errors.json)（`codes` 是代碼表，`cases` 是「請求 → 代碼」案例，說明見 [`contracts/job/README.md`](../../contracts/job/README.md)）；Go 與 Python 的測試都讀它。檔案和 spec 不同時以 spec 為準。代碼的定義在 `submission_error_codes.go`，已發布的數值不能改。
+- `submit_rejected` 紀錄的 400 另外帶 `error_code`（JSON 整數）與 `error_meaning`（代碼的白話意思），`reason` 與 `detail` 照舊；404、405、409、503 的紀錄與回應都不帶代碼。
+- 唯一的例外：Lambda 入口收到的事件本身無法轉成 API Gateway 請求（只有直接呼叫函式時才可能發生，經 API Gateway 不會發生）時，`main.go` 直接回 400 與同一句白話說明，沒有錯誤代碼，也沒有 `submit_rejected` 紀錄。
 
 ### 派送結果的三種分類
 
@@ -247,7 +264,7 @@ worker 收到事件後（事件只帶 `_worker_type` 與 `job_id`，文章網址
 
 由 Go 讀文章、收集候選照片並驗證，Claude 只負責判斷哪些候選是正文照片，不能自行提供網址。每篇文章最多呼叫模型一次。
 
-1. **讀文章**：只連 `blog.naver.com` 與 `m.blog.naver.com`，最多跟隨 4 次重新導向，頁面上限 4 MiB，單次請求逾時 15 秒。先讀桌面版（含 `mainFrame`）；桌面版讀不到、`mainFrame` 有問題或找不到正文時，改讀手機版。最終網址必須仍是同一篇文章，桌面版最終網址屬於其他文章（例如不存在的文章被導到別頁）時直接失敗，不改讀手機版。文章讀不到就失敗，**不呼叫模型**，所以不會產生模型費用。
+1. **讀文章**：只連 `blog.naver.com` 與 `m.blog.naver.com`，最多跟隨 4 次重新導向，頁面上限 4 MiB，單次請求逾時 15 秒。先讀桌面版（含 `mainFrame`）；桌面版讀不到、`mainFrame` 有問題或找不到正文時，改讀手機版。最終網址必須仍是同一篇文章：`/{blogId}/{logNo}`、`/PostView.naver`、`/PostView.nhn`、`/{blogId}?logNo=...` 這四種單篇文章寫法，只要部落格 ID 與文章編號相同就都算同一篇（例如桌面版被導到 `PostView.nhn` 的同一篇，照常讀那一頁，不必改讀手機版），判斷和提交入口共用同一個函式（見[文章網址規則](#文章網址規則)）。桌面版最終網址屬於其他文章（例如不存在的文章被導到別頁）時直接失敗，不改讀手機版。桌面版內嵌的 `mainFrame` 例外：它的來源只接受 `/PostView.naver`，指向同一篇的 `/PostView.nhn` 等其他寫法時不會請求那個頁面，改讀手機版。文章讀不到就失敗，**不呼叫模型**，所以不會產生模型費用。
 2. **收集候選**：收集來自核准圖片主機（`IMAGE_HOSTS`）的 HTTPS 圖片，依出現順序從 1 編號，同一個網址重複引用只留第一個。頁面有 SmartEditor 的正文區（`se-main-container`）時只收正文區內的圖片，不限 `se-image-resource`；沒有正文區時（例如舊版編輯器）改收整頁的圖片。圖片來源先取 `data-lazy-src`，沒有再取 `src`；沒有來源、不是 HTTPS 或主機未核准的圖片不會成為候選，也不會被請求。
 3. **沒有候選就直接完成**：文章讀到了、正文區也確實有可讀內容，卻沒有任何候選時，以空陣列完成任務，不呼叫模型。
 4. **模型挑選**：把候選清單交給模型，請它挑出正文照片。請求使用 structured outputs，要求回答 `{"photo_ids": [...]}`（候選編號，依文章順序），不使用工具，也不送圖片。每個候選只帶文字特徵：編號、是否在正文區、所屬模組類型、class、頁面標示的寬高、圖片主機與檔名、alt、照片說明、前後最近的文字（過長會截短）。清單裡的文字只是待判斷的資料，提示明講不可當成指示。
@@ -285,7 +302,7 @@ worker、提交入口與任務服務客戶端以 JSON 格式把紀錄寫到標�
 | `model_call` | 每次模型呼叫一筆（每篇文章最多一次）。成功為 info，其他結果為 warn | `job_id`、`call_number`、`http_attempts`（實際送出的 HTTP 請求次數，含 SDK 重試）、`outcome`（`success`、`api_error`、`transport_error`、`unverifiable`）、`http_status`、`api_error_type`（兩者有值才輸出）、`input_tokens`、`output_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens` |
 | `job_summary` | 任務進入終態時一筆：worker 的 `complete` 或 `fail` 送出成功之後（狀態是送出的狀態），或 `claim` 回 `expired` 時（狀態是 `failed`）；送出失敗時不寫 | `job_id`、`terminal_status`、`photo_count`、`failed_photo_count`、`total_input_tokens`、`total_output_tokens`、`total_cache_creation_input_tokens`、`total_cache_read_input_tokens`、`elapsed_seconds`，以及挑選結果的欄位（見下表） |
 | `parser_unavailable` | 解析器無法使用時。**暫時性**（`config_error` 為 `secret_read_failed`）：warn，任務維持處理中，回傳錯誤讓 Lambda 重送背景事件。**永久性**（其他分類，包含 `secret_inaccessible`）：error，任務改為失敗，並另有一筆 `job_summary` | `job_id`、`config_error`（設定錯誤的分類） |
-| `submit_rejected` | 提交入口沒有受理請求（回 400、404、405、409 或 503）時。依情況為 info 或 warn | `job_id`（已知才有）、`http_status`、`reason`（沒有受理的原因分類；與任務服務有關的五個原因見[任務服務客戶端](#任務服務客戶端)）、`detail`（`reason` 為 `invalid_request` 時，說明哪一項驗證沒通過）、`job_service_operation` 與 `job_service_outcome`（`reason` 為 `job_service_rule_error`、`job_service_call_failed` 或 `job_service_unexpected_next` 時，呼叫的操作與錯誤代號或失敗分類） |
+| `submit_rejected` | 提交入口沒有受理請求（回 400、404、405、409 或 503）時。依情況為 info 或 warn；`reason` 為 `uncoded_rejection`（檢查請求時回了沒有錯誤代碼的錯誤，是程式錯誤，回 503）時為 error | `job_id`（已知才有）、`http_status`、`reason`（沒有受理的原因分類；與任務服務有關的五個原因見[任務服務客戶端](#任務服務客戶端)）、`error_code`（JSON 整數）與 `error_meaning`（代碼的白話意思；只有回 400 的紀錄才帶，見[回應碼與錯誤訊息](#回應碼與錯誤訊息)，404、405、409、503 不帶）、`detail`（`reason` 為 `invalid_request` 時，說明哪一項驗證沒通過）、`job_service_operation` 與 `job_service_outcome`（`reason` 為 `job_service_rule_error`、`job_service_call_failed` 或 `job_service_unexpected_next` 時，呼叫的操作與錯誤代號或失敗分類） |
 | `dispatch_failure` | 背景任務派送失敗時 | `job_id`、`failure_kind`（`rejected` 為 error，任務將保存為失敗；`outcome_unknown` 為 warn，任務維持處理中）、`error_type`、`error_code`、`error_http_status`（有才輸出） |
 | `job_service_call` | 每次呼叫任務服務結束時一筆。`ok` 與 `queued` 為 info，任務服務回規則錯誤為 warn，呼叫失敗為 error | `op`、`job_id`、`outcome`、`duration_ms`，以及選用的 `error_code`、`error_http_status`（欄位的意思見[任務服務客戶端](#任務服務客戶端)） |
 | `result_too_large` | 解析結果太大、`complete` 的請求內容超過 256 KiB，worker 改送 `fail` 時（warn） | `job_id`、`image_url_count`、`max_request_bytes`（大小上限，單位是位元組） |
@@ -357,7 +374,7 @@ go vet ./...
 go test -race -count=1 ./...
 ```
 
-測試使用任務服務替身（`helpers_test.go` 的 `fakeJobService`：測試指定每個操作要回的結果，替身記錄收到的請求）與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼（依任務服務的 `next` 與錯誤代號）、背景派送、worker 的檢查解析器、認領與寫回的順序、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。任務規則本身（受理、期限、條件寫入競爭）由 Python 任務服務的測試涵蓋（`apps/backend/tests/test_job_service_writes.py` 與共用範例），Go 不重寫一份。測試會讀取 repo 根目錄 `contracts/job/` 的三份共用檔案：任務案例 `../../contracts/job/cases.json`（Python 後端也讀取它）、任務服務操作的請求與回應範例 `../../contracts/job/operations.json`，以及文章網址案例 `../../contracts/job/blog_urls.json`（Python 後端與 Web 也讀取它）；`http_test.go` 的 `TestNormalizeBlogURLMatchesSharedCases` 逐筆比對 `NormalizeBlogURL`（接受的案例要回傳 `normalized`，`normalized` 是 `null` 的案例要回傳錯誤），`TestSubmitRejectsSpellingsThatTheWebRejects` 確認六種原本 Go 會受理的寫法（見[文章網址規則](#文章網址規則)）經提交入口回 400、不呼叫任務服務、不派送；`job_service_client_test.go` 逐一比對範例，確認客戶端組出的請求和範例的 `request` 相同，範例的 `response` 解讀成測試裡以範例名稱為鍵的預期結果（範例沒有預期結果、也不在 `examplesNotSentByGoClient` 時失敗並列出名稱，所以任務服務新增範例時，Go 一定要跟著二選一：在 `sharedJobExampleExpectations` 補上預期結果，或確定 Go 客戶端不會送出它時，把名稱加進 `examplesNotSentByGoClient`；`complete_bad_request` 這種客戶端不會送出的範例，以「無法組出請求」確認。`examplesNotSentByGoClient` 目前列了八個範例：一般任務的四個（`parser` 是 `regular`；Go 只建立與認領 `parser` 是 `ai` 的任務）與 `save_extraction_log` 的四個（Go 沒有這個操作，也沒有對應的常數），測試對清單裡的範例不檢查，也不需要預期結果。略過清單的規則：清單明確列出範例名稱，不依 `parser` 或 `op` 自動略過，所以之後真正需要 Go 處理的範例不會被悄悄漏掉；清單裡的名稱不是檔案裡的範例（範例被改名或刪除了）時，測試也會失敗並列出名稱，清單才不會留下過期的名稱；同一個範例不能同時有預期結果又在清單裡），Python 的 `tests/test_job_operation_contracts.py` 則以任務服務的實際行為確認同一份範例，兩邊的解讀因此一致（見 [`contracts/job/README.md`](../../contracts/job/README.md)）。測試也會讀取 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 只核對 Go 常數與模板字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
+測試使用任務服務替身（`helpers_test.go` 的 `fakeJobService`：測試指定每個操作要回的結果，替身記錄收到的請求）與本機伺服器，不需要真實的 Anthropic 金鑰或 AWS 帳號，涵蓋提交與回應碼（依任務服務的 `next` 與錯誤代號）、背景派送、worker 的檢查解析器、認領與寫回的順序、解析流程、模型與規則的挑選差異、結構化紀錄與金鑰讀取。任務規則本身（受理、期限、條件寫入競爭）由 Python 任務服務的測試涵蓋（`apps/backend/tests/test_job_service_writes.py` 與共用範例），Go 不重寫一份。測試會讀取 repo 根目錄 `contracts/job/` 的四份共用檔案：任務案例 `../../contracts/job/cases.json`（Python 後端也讀取它）、任務服務操作的請求與回應範例 `../../contracts/job/operations.json`、文章網址案例 `../../contracts/job/blog_urls.json`（Python 後端與 Web 也讀取它），以及提交請求的錯誤代碼表與案例 `../../contracts/job/submission_request_errors.json`（Python 後端也讀取它）；`submission_error_codes_test.go` 用 `go/parser` 讀 `submission_error_codes.go` 的常數，確認常數的名稱（去掉型別前綴、轉成大寫底線之後）、數值與說明和 `codes` 逐一相同、不多也不少；`http_test.go` 的 `TestSubmitAgreesWithSharedSubmissionRequestCases` 把 `cases` 逐筆組成請求送進提交入口，確認 400、訊息後面的錯誤代碼、`submit_rejected` 紀錄的 `error_code` 與 `error_meaning`，而且沒有呼叫任務服務也沒有派送；`http_test.go` 的 `TestNormalizeBlogURLMatchesSharedCases` 逐筆比對 `NormalizeBlogURL`（接受的案例要回傳 `normalized`，`normalized` 是 `null` 的案例要回傳錯誤），`TestSubmitRejectsSpellingsThatTheWebRejects` 確認六種原本 Go 會受理的寫法（見[文章網址規則](#文章網址規則)）經提交入口回 400、不呼叫任務服務、不派送；`job_service_client_test.go` 逐一比對範例，確認客戶端組出的請求和範例的 `request` 相同，範例的 `response` 解讀成測試裡以範例名稱為鍵的預期結果（範例沒有預期結果、也不在 `examplesNotSentByGoClient` 時失敗並列出名稱，所以任務服務新增範例時，Go 一定要跟著二選一：在 `sharedJobExampleExpectations` 補上預期結果，或確定 Go 客戶端不會送出它時，把名稱加進 `examplesNotSentByGoClient`；`complete_bad_request` 這種客戶端不會送出的範例，以「無法組出請求」確認。`examplesNotSentByGoClient` 目前列了八個範例：一般任務的四個（`parser` 是 `regular`；Go 只建立與認領 `parser` 是 `ai` 的任務）與 `save_extraction_log` 的四個（Go 沒有這個操作，也沒有對應的常數），測試對清單裡的範例不檢查，也不需要預期結果。略過清單的規則：清單明確列出範例名稱，不依 `parser` 或 `op` 自動略過，所以之後真正需要 Go 處理的範例不會被悄悄漏掉；清單裡的名稱不是檔案裡的範例（範例被改名或刪除了）時，測試也會失敗並列出名稱，清單才不會留下過期的名稱；同一個範例不能同時有預期結果又在清單裡），Python 的 `tests/test_job_operation_contracts.py` 則以任務服務的實際行為確認同一份範例，兩邊的解讀因此一致（見 [`contracts/job/README.md`](../../contracts/job/README.md)）。測試也會讀取 `../../infra/` 的 CloudFormation 模板（`infra_contract_test.go` 只核對 Go 常數與模板字面值一致）。這些檢查也由 `.github/workflows/backend-go-ci.yml` 在 CI 執行。
 
 ### 命名規則
 

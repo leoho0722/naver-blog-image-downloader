@@ -6,7 +6,8 @@ API Gateway 的 HTTP 請求（routeKey 是 POST /api/photos，帶 Idempotency-Ke
 - 受理新提交（AcceptSubmissionTests）：範例「Accept a new regular submission」、派送只呼叫一次且關閉 SDK 重試、
   派送出去的事件交給照片函式入口，以及用內部請求代替擷取 worker，確認只靠事件裡的 job_id 就能認領並完成任務
 - 沒有通過檢查的請求（RejectedRequestTests）：範例表「Rejected submission requests」的每一列，加上欄位型別、
-  標頭寫法、本文大小邊界與 base64 本文的檢查；都回 400，不讀寫 S3、不呼叫任何 Lambda，印一行 invalid_request
+  標頭寫法、本文大小邊界與 base64 本文的檢查；都回 400，不讀寫 S3、不呼叫任何 Lambda，印一行 invalid_request；
+  回應的 error 是說明加上「（錯誤代碼：N）」，紀錄帶整數的 error_code 與對應的 error_meaning
 - 重送（RepeatedSubmissionTests）：範例表「Repeated submissions」的每一列，加上逾期收斂、保存的任務沒有 parser（回 409）、
   失敗說明的挑選與資料格式錯誤
 - 派送結果（DispatchOutcomeTests）：範例表「Dispatch outcomes」的每一列，加上確定拒絕與結果不明的分類、
@@ -79,10 +80,28 @@ TOKEN = "00000000-0000-4000-8000-0000000000a1"
 # 本文大小上限（位元組）：16 KiB
 MAX_BODY_BYTES = 16384
 
-# 請求格式錯誤時回給使用者的說明：本文、Idempotency-Key 不合格
+# 請求格式錯誤時回給使用者的說明（還沒有接上錯誤代碼）：本文、Idempotency-Key 不合格；用 error_with_code 接上代碼
 REQUEST_FORMAT_MESSAGE = "這次送出的內容無法處理，請重新整理頁面後再試一次。"
-# 文章網址不合格時回給使用者的說明
+# 文章網址不合格時回給使用者的說明（還沒有接上錯誤代碼）；用 error_with_code 接上代碼
 INVALID_ARTICLE_URL_MESSAGE = "請貼上單篇 Naver 部落格文章的網址。"
+# 提交請求錯誤代碼對應的白話說明：逐字取自 spec photo-jobs 的代碼表（不從被測程式取得，說明被改錯時測試才會失敗），
+# 只列這支測試用到的代碼；回應的 400 一律帶其中一個，紀錄的 error_meaning 就是它
+ERROR_MEANINGS = {
+    2001: "沒有請求本文，或本文是空的",
+    2002: "請求本文超過 16384 位元組",
+    2003: "請求本文以 base64 送來，無法使用",
+    2011: "請求本文不是合法的 JSON",
+    2012: "JSON 後面還有多餘的資料",
+    2013: "請求本文最外層不是 JSON 物件",
+    2014: "同一個物件裡有重複的成員名稱",
+    2015: "有 blog_url 以外的成員",
+    2016: "blog_url 不是字串也不是 null",
+    2017: "請求本文含有無法以 UTF-8 表示的文字",
+    2021: "沒有帶文章網址",
+    2022: "文章網址不是單篇 Naver 部落格文章",
+    2031: "沒有剛好一個 Idempotency-Key 標頭",
+    2032: "Idempotency-Key 不是標準寫法的 UUID",
+}
 # 暫時無法處理時回給使用者的說明
 SERVICE_BUSY_MESSAGE = "服務暫時忙碌，請稍後再試一次。"
 # 同一把 key 已綁定其他任務時回給使用者的說明
@@ -104,6 +123,16 @@ DISPATCH_FAILURE_EVENT = "dispatch_failure"
 EXTRACTION_FUNCTION_NAME_ENV = "EXTRACTION_FUNCTION_NAME"
 # 紀錄裡不可以出現的文字：使用者送來的網址（含部落格 ID）、照片函式的名稱、函式 ARN 的開頭與帳號 ID
 FORBIDDEN_LOG_TEXT = ("naver", "fixture-user", EXTRACTION_FUNCTION_NAME, "arn:", "123456789012")
+
+
+def error_with_code(message: str, error_code: int) -> str:
+    """組出請求檢查失敗時回給使用者的 400 說明：原本的說明加上全形括號的「（錯誤代碼：N）」
+
+    Args:
+        message: 還沒有接上錯誤代碼的說明，例如 REQUEST_FORMAT_MESSAGE
+        error_code: 這一種失敗的錯誤代碼，例如 2015
+    """
+    return f"{message}（錯誤代碼：{error_code}）"
 
 
 def job_key(job_id: str = JOB_ID) -> str:
@@ -354,17 +383,25 @@ class SubmissionTestCase(unittest.TestCase):
         self.assertEqual(response["headers"], dict(CORS_HEADERS))
         self.assertNotIn("Cache-Control", response["headers"])
 
-    def assert_invalid_request(self, response: dict, output: str, message: str):
-        """檢查沒有通過檢查的請求：回 400 與指定的說明、什麼都沒讀寫也沒呼叫，只印一行不含 job_id 的 invalid_request
+    def assert_invalid_request(self, response: dict, output: str, message: str, error_code: int):
+        """檢查沒有通過檢查的請求：回 400 與指定的說明加上錯誤代碼、什麼都沒讀寫也沒呼叫，
+        只印一行不含 job_id 的 invalid_request，帶整數的 error_code 與它的 error_meaning
 
         Args:
             response: 任務服務入口回傳的 HTTP 回應
             output: 這次呼叫印到標準輸出的文字
-            message: 預期回給使用者的說明
+            message: 預期回給使用者的說明（還沒有接上錯誤代碼）
+            error_code: 預期的錯誤代碼；回應的說明結尾是「（錯誤代碼：N）」，紀錄的 error_code 是同一個整數
         """
-        self.assert_response(response, 400, {"error": message})
+        self.assert_response(response, 400, {"error": error_with_code(message, error_code)})
         self.assert_nothing_happened()
-        rejected = {"event": SUBMIT_REJECTED_EVENT, "http_status": 400, "reason": "invalid_request"}
+        rejected = {
+            "event": SUBMIT_REJECTED_EVENT,
+            "http_status": 400,
+            "reason": "invalid_request",
+            "error_code": error_code,
+            "error_meaning": ERROR_MEANINGS[error_code],
+        }
         self.assert_log_lines(output, submit_rejected=[rejected], dispatch_failure=[])
 
     def lose_conditional_writes(self, job: dict, *, changes: dict | None = None, times: int | None = None) -> list[str]:
@@ -535,18 +572,29 @@ OVERSIZED_BODY_TEXT = json.dumps({"blog_url": ARTICLE_URL, "note": "a" * 16400})
 
 @dataclass(frozen=True)
 class RejectedCase:
-    """範例表「Rejected submission requests」的一列：不合格的事件，以及預期回給使用者的說明"""
+    """範例表「Rejected submission requests」的一列：不合格的事件，以及預期回給使用者的說明與錯誤代碼"""
 
     # 子測試名稱
     name: str
     # 要交給任務服務入口的事件
     event: dict
-    # 預期回給使用者的 400 說明
+    # 預期回給使用者的 400 說明（還沒有接上錯誤代碼）
     message: str
+    # 預期的錯誤代碼：回應的說明結尾是「（錯誤代碼：N）」，紀錄的 error_code 是同一個整數
+    error_code: int
+
+
+def repeated_blog_url_text(second_blog_url: str) -> str:
+    """組出 blog_url 成員寫了兩次的本文原始文字：json.dumps 與一般的 dict 都會把重複的鍵合併，所以直接寫出文字
+
+    Args:
+        second_blog_url: 第二個 blog_url 成員的值；第一個一律是 ARTICLE_URL
+    """
+    return '{"blog_url": "' + ARTICLE_URL + '", "blog_url": "' + second_blog_url + '"}'
 
 
 def rejected_cases() -> list[RejectedCase]:
-    """組出範例表「Rejected submission requests」的 13 列"""
+    """組出範例表「Rejected submission requests」的 15 列，每一列帶那一種失敗的錯誤代碼"""
     base64_event = valid_event()
     base64_event["isBase64Encoded"] = True
     base64_event["body"] = base64.b64encode(json.dumps({"blog_url": ARTICLE_URL}).encode("utf-8")).decode("ascii")
@@ -555,38 +603,76 @@ def rejected_cases() -> list[RejectedCase]:
             name="older_page_with_action_download",
             event=submission_event({"action": "download", "blog_url": ARTICLE_URL}, key=None),
             message=REQUEST_FORMAT_MESSAGE,
+            error_code=2015,
         ),
         RejectedCase(
             name="older_page_with_action_status",
             event=submission_event({"action": "status", "job_id": JOB_ID}, key=None),
             message=REQUEST_FORMAT_MESSAGE,
+            error_code=2015,
         ),
-        RejectedCase(name="no_body", event=submission_event(None), message=REQUEST_FORMAT_MESSAGE),
-        RejectedCase(name="blog_url_is_a_number", event=valid_event(123), message=REQUEST_FORMAT_MESSAGE),
-        RejectedCase(name="base64_body", event=base64_event, message=REQUEST_FORMAT_MESSAGE),
+        RejectedCase(name="no_body", event=submission_event(None), message=REQUEST_FORMAT_MESSAGE, error_code=2001),
+        RejectedCase(
+            name="blog_url_is_a_number",
+            event=valid_event(123),
+            message=REQUEST_FORMAT_MESSAGE,
+            error_code=2016,
+        ),
+        RejectedCase(
+            name="blog_url_repeated_with_a_different_value",
+            event=event_with_text(repeated_blog_url_text(OTHER_ARTICLE_URL)),
+            message=REQUEST_FORMAT_MESSAGE,
+            error_code=2014,
+        ),
+        RejectedCase(
+            name="blog_url_repeated_with_the_same_value",
+            event=event_with_text(repeated_blog_url_text(ARTICLE_URL)),
+            message=REQUEST_FORMAT_MESSAGE,
+            error_code=2014,
+        ),
+        RejectedCase(name="base64_body", event=base64_event, message=REQUEST_FORMAT_MESSAGE, error_code=2003),
         RejectedCase(
             name="body_over_16384_bytes",
             event=event_with_text(OVERSIZED_BODY_TEXT),
             message=REQUEST_FORMAT_MESSAGE,
+            error_code=2002,
         ),
-        RejectedCase(name="empty_object", event=submission_event({}), message=INVALID_ARTICLE_URL_MESSAGE),
-        RejectedCase(name="blog_url_is_null", event=valid_event(None), message=INVALID_ARTICLE_URL_MESSAGE),
+        RejectedCase(
+            name="empty_object",
+            event=submission_event({}),
+            message=INVALID_ARTICLE_URL_MESSAGE,
+            error_code=2021,
+        ),
+        RejectedCase(
+            name="blog_url_is_null",
+            event=valid_event(None),
+            message=INVALID_ARTICLE_URL_MESSAGE,
+            error_code=2021,
+        ),
         RejectedCase(
             name="blog_home_without_key",
             event=valid_event(BLOG_HOME_URL, key=None),
             message=INVALID_ARTICLE_URL_MESSAGE,
+            error_code=2022,
         ),
-        RejectedCase(name="no_key", event=valid_event(key=None), message=REQUEST_FORMAT_MESSAGE),
-        RejectedCase(name="key_is_not_a_uuid", event=valid_event(key="not-a-uuid"), message=REQUEST_FORMAT_MESSAGE),
+        RejectedCase(name="no_key", event=valid_event(key=None), message=REQUEST_FORMAT_MESSAGE, error_code=2031),
+        RejectedCase(
+            name="key_is_not_a_uuid",
+            event=valid_event(key="not-a-uuid"),
+            message=REQUEST_FORMAT_MESSAGE,
+            error_code=2032,
+        ),
         RejectedCase(
             name="key_has_version_0",
             event=valid_event(key="00000000-0000-0000-8000-000000000011"),
             message=REQUEST_FORMAT_MESSAGE,
+            error_code=2032,
         ),
         RejectedCase(
             name="two_keys_that_differ_in_letter_case",
             event=event_with_headers({"Idempotency-Key": JOB_ID, "idempotency-key": JOB_ID}),
             message=REQUEST_FORMAT_MESSAGE,
+            error_code=2031,
         ),
     ]
 
@@ -634,19 +720,21 @@ class RejectedRequestTests(SubmissionTestCase):
     # spectra-scenario: backend-job-service / Reject a request that fails the checks
     # spectra-scenario: backend-job-service / Reject a request that fails the checks / Rejected submission requests
     def test_reject_a_request_that_fails_the_checks(self):
-        """範例表的 13 列：回 400 與列出的說明，沒有讀寫任何 S3 物件、沒有呼叫任何 Lambda，印一行 invalid_request"""
+        """範例表的 15 列：回 400 與列出的說明加上那一列的錯誤代碼，沒有讀寫任何 S3 物件、沒有呼叫任何 Lambda，
+        印一行 invalid_request，帶 error_code 與 error_meaning
+        """
         cases = rejected_cases()
-        self.assertEqual(len(cases), 13)
+        self.assertEqual(len(cases), 15)
         for case in cases:
             with self.subTest(case_name=case.name):
                 self.reset()
 
                 response, output = self.submit(case.event)
 
-                self.assert_invalid_request(response, output, case.message)
+                self.assert_invalid_request(response, output, case.message, case.error_code)
 
     def test_reject_a_blog_url_that_is_not_a_string_or_null(self):
-        """blog_url 是數字、布林、陣列或物件：回請求格式錯誤，不是請貼上網址的說明"""
+        """blog_url 是數字、布林、陣列或物件：回請求格式錯誤（2016），不是請貼上網址的說明"""
         values = (
             ("integer", 123),
             ("zero", 0),
@@ -663,10 +751,10 @@ class RejectedRequestTests(SubmissionTestCase):
 
                 response, output = self.submit(valid_event(value))
 
-                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE)
+                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE, 2016)
 
     def test_reject_a_blog_url_that_is_not_a_single_article(self):
-        """blog_url 是字串但不是單篇文章網址（空字串、只有空白、不是 HTTPS、別的網站、首頁）：回請貼上網址的說明"""
+        """blog_url 是字串但不是單篇文章網址（空字串、只有空白、不是 HTTPS、別的網站、首頁）：回請貼上網址的說明（2022）"""
         values = (
             ("empty_string", ""),
             ("only_white_space", "   "),
@@ -681,22 +769,22 @@ class RejectedRequestTests(SubmissionTestCase):
 
                 response, output = self.submit(valid_event(value))
 
-                self.assert_invalid_request(response, output, INVALID_ARTICLE_URL_MESSAGE)
+                self.assert_invalid_request(response, output, INVALID_ARTICLE_URL_MESSAGE, 2022)
 
     def test_check_the_article_url_before_the_key(self):
-        """網址與 key 都不合格時，回請貼上網址的說明（檢查順序：本文、網址、Idempotency-Key）"""
+        """網址與 key 都不合格時，回請貼上網址的說明（2022，檢查順序：本文、網址、Idempotency-Key）"""
         response, output = self.submit(valid_event(BLOG_HOME_URL, key="not-a-uuid"))
 
-        self.assert_invalid_request(response, output, INVALID_ARTICLE_URL_MESSAGE)
+        self.assert_invalid_request(response, output, INVALID_ARTICLE_URL_MESSAGE, 2022)
 
     def test_check_the_body_before_the_article_url(self):
-        """本文有未知欄位、網址也不合格時，回請求格式錯誤的說明（本文先檢查）"""
+        """本文有未知欄位、網址也不合格時，回請求格式錯誤的說明（2015，本文先檢查）"""
         response, output = self.submit(submission_event({"blog_url": BLOG_HOME_URL, "note": "多餘"}))
 
-        self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE)
+        self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE, 2015)
 
     def test_reject_fields_other_than_blog_url(self):
-        """本文只能有 blog_url：多出的欄位、欄位名稱只差大小寫或空白的寫法，一律回請求格式錯誤"""
+        """本文只能有 blog_url：多出的欄位、欄位名稱只差大小寫或空白的寫法，一律回請求格式錯誤（2015）"""
         bodies = (
             ("extra_field", {"blog_url": ARTICLE_URL, "extra": 1}),
             ("action_field", {"blog_url": ARTICLE_URL, "action": "download"}),
@@ -711,34 +799,38 @@ class RejectedRequestTests(SubmissionTestCase):
 
                 response, output = self.submit(submission_event(body))
 
-                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE)
+                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE, 2015)
 
     def test_reject_a_body_that_is_not_a_strict_json_object(self):
-        """本文不是嚴格的 JSON 物件：不合法的 JSON、陣列、字串、數字、null、NaN、多餘的文字、落單的代理字元，都回請求格式錯誤"""
+        """本文不是嚴格的 JSON 物件：不合法的 JSON、NaN（2011）、陣列、字串、數字、null（2013）、多餘的文字（2012）、
+        落單的代理字元（寫成 JSON 跳脫文字，或本文文字本身就含有，都是 2017），都回請求格式錯誤，各帶自己的代碼
+        """
+        # json.dumps 預設把落單的代理字元寫成六個字元的跳脫文字
         lone_surrogate_escape = json.dumps({"blog_url": chr(0xD800)})
+        # 本文文字本身就含一個落單的代理字元（不是跳脫文字）
         lone_surrogate_character = '{"blog_url": "' + chr(0xD800) + '"}'
         bodies = (
-            ("not_json", "{not json"),
-            ("empty_array", "[]"),
-            ("array_with_an_object", json.dumps([{"blog_url": ARTICLE_URL}])),
-            ("string", json.dumps("text")),
-            ("number", "123"),
-            ("null", "null"),
-            ("nan", '{"blog_url": NaN}'),
-            ("text_after_the_object", json.dumps({"blog_url": ARTICLE_URL}) + " trailing"),
-            ("lone_surrogate_escape", lone_surrogate_escape),
-            ("lone_surrogate_character", lone_surrogate_character),
+            ("not_json", "{not json", 2011),
+            ("empty_array", "[]", 2013),
+            ("array_with_an_object", json.dumps([{"blog_url": ARTICLE_URL}]), 2013),
+            ("string", json.dumps("text"), 2013),
+            ("number", "123", 2013),
+            ("null", "null", 2013),
+            ("nan", '{"blog_url": NaN}', 2011),
+            ("text_after_the_object", json.dumps({"blog_url": ARTICLE_URL}) + " trailing", 2012),
+            ("lone_surrogate_escape", lone_surrogate_escape, 2017),
+            ("lone_surrogate_character", lone_surrogate_character, 2017),
         )
-        for case_name, text in bodies:
+        for case_name, text, error_code in bodies:
             with self.subTest(case_name=case_name):
                 self.reset()
 
                 response, output = self.submit(event_with_text(text))
 
-                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE)
+                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE, error_code)
 
     def test_reject_a_body_that_is_not_text_or_is_empty(self):
-        """事件的 body 是空字串，或不是字串（物件、數字）：回請求格式錯誤，物件形式的本文也不接受"""
+        """事件的 body 是空字串，或不是字串（物件、數字）：回請求格式錯誤（2001，視同沒有本文），物件形式的本文也不接受"""
         bodies = (
             ("empty_string", ""),
             ("object", {"blog_url": ARTICLE_URL}),
@@ -754,10 +846,10 @@ class RejectedRequestTests(SubmissionTestCase):
 
                 response, output = self.submit(event)
 
-                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE)
+                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE, 2001)
 
     def test_reject_a_body_marked_as_base64_even_when_it_is_plain_json(self):
-        """isBase64Encoded 為真（布林或其他真值）的本文一律不接受，即使內容是合格的 JSON 文字"""
+        """isBase64Encoded 為真（布林或其他真值）的本文一律不接受（2003），即使內容是合格的 JSON 文字"""
         for case_name, marker in (("true", True), ("string", "true"), ("one", 1)):
             with self.subTest(case_name=case_name):
                 self.reset()
@@ -766,7 +858,7 @@ class RejectedRequestTests(SubmissionTestCase):
 
                 response, output = self.submit(event)
 
-                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE)
+                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE, 2003)
 
     def test_accept_a_body_that_is_not_marked_as_base64(self):
         """isBase64Encoded 是 false、null，或事件沒有這個欄位：照常受理"""
@@ -784,7 +876,7 @@ class RejectedRequestTests(SubmissionTestCase):
                 self.assert_response(response, 202, {"job_id": JOB_ID, "status": "processing"})
 
     def test_accept_a_body_of_exactly_16384_bytes_and_reject_one_byte_more(self):
-        """本文剛好 16384 位元組受理，多一個位元組就回請求格式錯誤；位元組數以 UTF-8 計算，不是字元數"""
+        """本文剛好 16384 位元組受理，多一個位元組就回請求格式錯誤（2002）；位元組數以 UTF-8 計算，不是字元數"""
         for case_name, blog_url in (("ascii", ARTICLE_URL), ("korean_blog_id", KOREAN_ARTICLE_URL)):
             with self.subTest(case_name=case_name, size=MAX_BODY_BYTES):
                 self.reset()
@@ -802,20 +894,20 @@ class RejectedRequestTests(SubmissionTestCase):
 
                 response, output = self.submit(event_with_text(text))
 
-                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE)
+                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE, 2002)
 
     def test_count_bytes_not_characters_for_the_body_size(self):
-        """本文的字元數沒超過 16384、位元組數超過時也要拒絕：韓文部落格 ID 讓 UTF-8 的位元組數比字元數多"""
+        """本文的字元數沒超過 16384、位元組數超過時也要拒絕（2002）：韓文部落格 ID 讓 UTF-8 的位元組數比字元數多"""
         text = body_text_of_size(KOREAN_ARTICLE_URL, MAX_BODY_BYTES + 1)
         self.assertLessEqual(len(text), MAX_BODY_BYTES, "字元數沒有超過上限，只有位元組數超過")
 
         response, output = self.submit(event_with_text(text))
 
-        self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE)
+        self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE, 2002)
 
     def test_reject_the_key_forms_that_are_not_valid_uuids(self):
         """不合格的 Idempotency-Key：空字串、只有空白、不是 UUID、兩把 key 接在一起、長短不對、版本或變體數字不對、
-        不是十六進位（含全形數字）、中間有空白或換行：一律回請求格式錯誤
+        不是十六進位（含全形數字）、中間有空白或換行：標頭剛好一個但值不合格，一律回請求格式錯誤（2032）
         """
         for case_name, key in REJECTED_KEY_CASES:
             with self.subTest(case_name=case_name):
@@ -823,7 +915,7 @@ class RejectedRequestTests(SubmissionTestCase):
 
                 response, output = self.submit(valid_event(key=key))
 
-                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE)
+                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE, 2032)
 
     def test_accept_the_key_forms_that_are_valid_uuids(self):
         """合格的 Idempotency-Key：前後有空白或換行、版本 1 到 8、變體 8、9、a、b（大小寫都可以），job_id 是小寫寫法"""
@@ -847,30 +939,32 @@ class RejectedRequestTests(SubmissionTestCase):
                 self.assert_response(response, 202, {"job_id": JOB_ID, "status": "processing"})
 
     def test_reject_headers_that_do_not_hold_exactly_one_key(self):
-        """標頭必須剛好有一個 Idempotency-Key：名稱只差大小寫的兩個（即使值相同）、名稱相近的標頭、沒有標頭、型別不對，都不接受"""
+        """標頭必須剛好有一個 Idempotency-Key：名稱只差大小寫的兩個（即使值相同）、名稱相近的標頭、沒有標頭、headers 型別不對，
+        標頭的數量不是一個，回 2031；剛好一個、但值不是字串，回 2032
+        """
         kelvin_name = "Idempotency-" + chr(0x212A) + "ey"
         headers_cases = (
-            ("two_names_that_differ_in_case", {"Idempotency-Key": JOB_ID, "IDEMPOTENCY-KEY": OTHER_KEY}),
-            ("name_with_a_suffix", {"Idempotency-Key-2": JOB_ID}),
-            ("name_with_a_prefix", {"X-Idempotency-Key": JOB_ID}),
-            ("underscore_instead_of_hyphen", {"idempotency_key": JOB_ID}),
-            ("kelvin_sign_in_the_name", {kelvin_name: JOB_ID}),
-            ("other_headers_only", {"Content-Type": "application/json"}),
-            ("empty_headers", {}),
-            ("headers_is_null", None),
-            ("headers_is_a_list", [("Idempotency-Key", JOB_ID)]),
-            ("headers_is_a_string", "Idempotency-Key"),
-            ("value_is_a_list", {"Idempotency-Key": [JOB_ID]}),
-            ("value_is_null", {"Idempotency-Key": None}),
-            ("value_is_a_number", {"Idempotency-Key": 123}),
+            ("two_names_that_differ_in_case", {"Idempotency-Key": JOB_ID, "IDEMPOTENCY-KEY": OTHER_KEY}, 2031),
+            ("name_with_a_suffix", {"Idempotency-Key-2": JOB_ID}, 2031),
+            ("name_with_a_prefix", {"X-Idempotency-Key": JOB_ID}, 2031),
+            ("underscore_instead_of_hyphen", {"idempotency_key": JOB_ID}, 2031),
+            ("kelvin_sign_in_the_name", {kelvin_name: JOB_ID}, 2031),
+            ("other_headers_only", {"Content-Type": "application/json"}, 2031),
+            ("empty_headers", {}, 2031),
+            ("headers_is_null", None, 2031),
+            ("headers_is_a_list", [("Idempotency-Key", JOB_ID)], 2031),
+            ("headers_is_a_string", "Idempotency-Key", 2031),
+            ("value_is_a_list", {"Idempotency-Key": [JOB_ID]}, 2032),
+            ("value_is_null", {"Idempotency-Key": None}, 2032),
+            ("value_is_a_number", {"Idempotency-Key": 123}, 2032),
         )
-        for case_name, headers in headers_cases:
+        for case_name, headers, error_code in headers_cases:
             with self.subTest(case_name=case_name):
                 self.reset()
 
                 response, output = self.submit(event_with_headers(headers))
 
-                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE)
+                self.assert_invalid_request(response, output, REQUEST_FORMAT_MESSAGE, error_code)
 
 
 @dataclass(frozen=True)
@@ -1470,7 +1564,7 @@ class RejectionReasonTests(SubmissionTestCase):
         with self.subTest(case_name="http_400_from_the_request_checks"):
             self.reset()
             response, output = self.submit(valid_event(BLOG_HOME_URL))
-            self.assert_invalid_request(response, output, INVALID_ARTICLE_URL_MESSAGE)
+            self.assert_invalid_request(response, output, INVALID_ARTICLE_URL_MESSAGE, 2022)
 
         with self.subTest(case_name="http_409_conflict_on_parser"):
             self.reset(REPLAY_AT)
@@ -1533,7 +1627,7 @@ class ConfigurationTests(SubmissionTestCase):
 
             response, output = self.submit(valid_event(BLOG_HOME_URL))
 
-        self.assert_invalid_request(response, output, INVALID_ARTICLE_URL_MESSAGE)
+        self.assert_invalid_request(response, output, INVALID_ARTICLE_URL_MESSAGE, 2022)
 
     def test_read_the_function_name_on_every_request(self):
         """函式名稱每次提交才讀：改了環境變數之後，下一次提交就派送給新的名稱"""
