@@ -28,8 +28,8 @@ Idempotency-Key: {{jobId}}
 }
 
 ### 示範 400：本文帶了舊的 action 欄位（只有 1.8.2 以前的舊頁面會這樣送）
-# API Gateway 直接把請求交給任務服務，由任務服務回 400：「這次送出的內容無法處理，請重新整理頁面後再試一次。」
-# 帶了 action 就是本文有 blog_url 以外的欄位；沒有 Idempotency-Key 也一樣是這個 400。
+# API Gateway 直接把請求交給任務服務，由任務服務回 400：「這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2015）」
+# 帶了 action 就是本文有 blog_url 以外的欄位（2015）；本文正確、只是沒有 Idempotency-Key 時，說明相同，錯誤代碼是 2031。
 POST {{baseUrl}}/api/photos
 Content-Type: application/json
 
