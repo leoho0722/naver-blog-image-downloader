@@ -94,8 +94,11 @@ LOG_NOT_SAVED_EVENT = "extraction_log_not_saved"
 RESOURCES_EVENT = "extraction_resources"
 # 每次呼叫任務服務時，jobs.client 在標準輸出印出的紀錄的事件名稱
 JOB_SERVICE_CALL_EVENT = "job_service_call"
-# 網址不合格時，提交入口與任務失敗結果共用的固定錯誤訊息（照規格逐字寫出，不從程式匯入，改了程式的訊息測試才會失敗）
+# 網址不合格時，提交入口與任務失敗結果共用的固定錯誤訊息（照規格逐字寫出，不從程式匯入，改了程式的訊息測試才會失敗）；
+# 擷取 worker 把任務標成失敗的結果就是這一句，不帶錯誤代碼
 BLOG_URL_REJECTED_ERROR = "請貼上單篇 Naver 部落格文章的網址。"
+# 提交入口因為文章網址不合格回 400 時的 error：固定訊息後面接「（錯誤代碼：2022）」，2022 是文章網址不是單篇 Naver 部落格文章
+SUBMISSION_BLOG_URL_REJECTED_ERROR = BLOG_URL_REJECTED_ERROR + "（錯誤代碼：2022）"
 # 2049 位元組的網址（BLOG_URL 的 29 位元組，加上 ?q= 的 3 位元組與 2017 個 a），比 2048 位元組的上限多 1 位元組
 TOO_LONG_BLOG_URL = BLOG_URL + "?q=" + "a" * 2017
 # 剛好 2048 位元組的網址（BLOG_URL 的 29 位元組，加上 ?q= 的 3 位元組與 2016 個 a），是允許的最長長度；它的正規網址就是 BLOG_URL
@@ -806,8 +809,8 @@ class ExtractionFlowTest(unittest.TestCase):
         response = self.forward_submission(backend, TOO_LONG_BLOG_URL)
 
         self.assertEqual(response["statusCode"], 400)
-        # 回應本文只有固定訊息，所以也不會帶回使用者送來的任何文字
-        self.assertEqual(response_body(response), {"error": BLOG_URL_REJECTED_ERROR})
+        # 回應本文只有固定訊息加上錯誤代碼 2022，所以也不會帶回使用者送來的任何文字
+        self.assertEqual(response_body(response), {"error": SUBMISSION_BLOG_URL_REJECTED_ERROR})
         self.assertEqual(backend.s3.calls, [])
         self.assertEqual(backend.lambda_client.invocations, [])
 

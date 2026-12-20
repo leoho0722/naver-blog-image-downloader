@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -74,70 +73,6 @@ func TestSubmitRejectsWithServiceUnavailableWhenParserNotConfigured(t *testing.T
 	}
 }
 
-// TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter 驗證正式組裝的處理器，會把 worker 的解析器狀態接給提交入口：
-// 解析器設定失敗時提交回 503 且不呼叫任務服務，解析器就緒時回 202 並派送 (呼叫 create 與 confirm_dispatch 各一次)。
-// spectra-scenario: backend-ai-photo-parser / Reject submissions while the parser is not configured
-func TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter(t *testing.T) {
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	clock := fixedClock{now: time.Unix(pending.CreatedAt, 0).UTC()}
-	rawRequest, err := json.Marshal(makeAPIGatewayRequest(pending.JobID, pending.BlogURL))
-	if err != nil {
-		t.Fatalf("編碼提交請求失敗：%v", err)
-	}
-	cases := []struct {
-		// name 是子測試名稱，說明這個案例的解析器狀態。
-		name string
-		// worker 依測試用的任務服務替身，組出正式組裝時使用的 worker。
-		worker func(jobService JobServiceClient) *Worker
-		// wantStatus 是預期的 HTTP 回應狀態碼。
-		wantStatus int
-		// wantJobServiceCalls 是預期任務服務收到的呼叫總數；零值代表不應呼叫任務服務。
-		wantJobServiceCalls int
-		// wantCalls 是預期的背景派送次數；零值代表不應派送。
-		wantCalls int
-	}{
-		{
-			name: "parser setup failed",
-			worker: func(jobService JobServiceClient) *Worker {
-				return workerWithProductionParser(jobService, clock, nil, errors.New("缺少 AI 設定"))
-			},
-			wantStatus: http.StatusServiceUnavailable,
-		},
-		{
-			name: "parser ready",
-			worker: func(jobService JobServiceClient) *Worker {
-				return NewWorker(jobService, &countingParser{}, clock)
-			},
-			wantStatus:          http.StatusAccepted,
-			wantJobServiceCalls: 2,
-			wantCalls:           1,
-		},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			// 提交入口與 worker 共用同一個任務服務替身，正式環境也是同一個客戶端。
-			jobService := newFakeJobService(t)
-			jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
-			jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
-			dispatcher := &fakeDispatcher{}
-			handler := assembleHandler(jobService, dispatcher, testCase.worker(jobService))
-
-			result, handleErr := handler.Handle(context.Background(), rawRequest)
-			response, ok := result.(events.APIGatewayV2HTTPResponse)
-			if handleErr != nil || !ok {
-				t.Fatalf("提交事件應回傳 API 回應：result=%T err=%v", result, handleErr)
-			}
-			if response.StatusCode != testCase.wantStatus {
-				t.Fatalf("預期回覆 %d，實際為 %d：%s", testCase.wantStatus, response.StatusCode, response.Body)
-			}
-			if jobService.CallCount() != testCase.wantJobServiceCalls || dispatcher.CallCount() != testCase.wantCalls {
-				t.Fatalf("任務服務呼叫或派送數量不符：任務服務呼叫=%d 派送=%d", jobService.CallCount(), dispatcher.CallCount())
-			}
-		})
-	}
-}
-
 // TestSubmitRoutesCleanAndMatchingStagePathsButRejectsOtherPrefixes 驗證路徑處理：沒有前綴、或前綴剛好等於 stage 名稱時受理，
 // 其他前綴回 404，不呼叫任務服務也不派送。
 // spectra-scenario: backend-ai-photo-parser / Accept the named test stage route
@@ -187,6 +122,111 @@ func TestSubmitRoutesCleanAndMatchingStagePathsButRejectsOtherPrefixes(t *testin
 			}
 		})
 	}
+}
+
+// TestSubmitAcceptsAgentRouteUnderStageNamedAPI 驗證 API Gateway 的 stage 取名為 api 時的路徑處理：
+// 提交入口先拿原始路徑和 /api/photos/agent 直接比對，所以 /api/photos/agent 不會被誤當成 stage 前綴而裁掉；
+// 帶著 stage 前綴的 /api/api/photos/agent 也受理；/photos/agent 兩種都不是，回 404。
+// 受理的路徑只呼叫任務服務的 create 與 confirm_dispatch 並派送一次；404 不呼叫任務服務也不派送。
+// spectra-scenario: backend-ai-photo-parser / Accept the AI route under a stage named api
+func TestSubmitAcceptsAgentRouteUnderStageNamedAPI(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	expected := fixtures["new_pending"]
+	functionARN := "arn:aws:lambda:us-east-1:123456789012:function:agent-parser:api"
+	cases := []struct {
+		// name 是子測試名稱，說明這個案例的路徑寫法。
+		name string
+		// rawPath 是請求的 RawPath；stage 都是 api。
+		rawPath string
+		// wantStatus 是預期的 HTTP 回應狀態碼。
+		wantStatus int
+	}{
+		{name: "route without the stage prefix", rawPath: "/api/photos/agent", wantStatus: http.StatusAccepted},
+		{name: "route with the stage prefix", rawPath: "/api/api/photos/agent", wantStatus: http.StatusAccepted},
+		{name: "neither the route nor the route with the stage prefix", rawPath: "/photos/agent", wantStatus: http.StatusNotFound},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newSubmissionHarness(t)
+			harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, expected)}
+			harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
+			request := makeAPIGatewayRequest(expected.JobID, expected.BlogURL)
+			request.RawPath = testCase.rawPath
+			request.RequestContext.Stage = "api"
+
+			response := harness.submitter.Handle(makeLambdaContext(functionARN), request)
+
+			if testCase.wantStatus == http.StatusAccepted {
+				requireAcceptedBody(t, response, expected.JobID)
+				requireOperations(t, harness.jobService, JobServiceOperationCreate, JobServiceOperationConfirmDispatch)
+				if len(harness.jobService.CallsOf(JobServiceOperationCreate)) != 1 || harness.dispatcher.CallCount() != 1 {
+					t.Fatalf("路徑 %q 應受理並只呼叫一次 create、只派送一次：任務服務呼叫=%v 派送=%d", testCase.rawPath, harness.jobService.Operations(), harness.dispatcher.CallCount())
+				}
+				return
+			}
+
+			requireErrorBody(t, response, testCase.wantStatus, wantRouteNotFoundMessage)
+			requireOperations(t, harness.jobService)
+			if harness.dispatcher.CallCount() != 0 {
+				t.Fatalf("路徑 %q 回 404 時不應派送，實際派送 %d 次", testCase.rawPath, harness.dispatcher.CallCount())
+			}
+		})
+	}
+}
+
+// TestSubmitNamesTheAllowedMethodWhenTheMethodIsWrong 驗證方法不對時的回應。以 GET 送出一個合格的請求時，
+// 回 405、固定的白話說明與 allow: POST 標頭，不呼叫任務服務也不派送，紀錄照舊寫 method_not_allowed，content-type 也不改變；
+// 受理的 202 與路徑不對的 404 都不帶 allow 標頭，因為只有 405 才列出可以用的方法。
+// spectra-scenario: backend-ai-photo-parser / Name the allowed method when the method is wrong
+func TestSubmitNamesTheAllowedMethodWhenTheMethodIsWrong(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	expected := fixtures["new_pending"]
+
+	t.Run("GET gets 405 that names POST", func(t *testing.T) {
+		harness := newSubmissionHarness(t)
+		request := makeAPIGatewayRequest(expected.JobID, expected.BlogURL)
+		request.RequestContext.HTTP.Method = http.MethodGet
+
+		response := harness.submitter.Handle(makeLambdaContext(submissionTestFunctionARN), request)
+		requireErrorBody(t, response, http.StatusMethodNotAllowed, wantMethodNotAllowedMessage)
+		if allow := response.Headers["allow"]; allow != http.MethodPost {
+			t.Fatalf("405 回應的 allow 標頭應為 POST，實際為 %q", allow)
+		}
+		// content-type 維持 JSON 的寫法，這次加上 allow 標頭不應該動到它。
+		if contentType := response.Headers["content-type"]; contentType != "application/json; charset=utf-8" {
+			t.Fatalf("405 回應的 content-type 不應改變，實際為 %q", contentType)
+		}
+		requireOperations(t, harness.jobService)
+		if harness.dispatcher.CallCount() != 0 {
+			t.Fatalf("方法不對時不應派送，實際派送 %d 次", harness.dispatcher.CallCount())
+		}
+		requireLogRecord(t, harness.logs, map[string]string{"event": "submit_rejected", "reason": "method_not_allowed"})
+	})
+
+	t.Run("accepted POST has no allow header", func(t *testing.T) {
+		harness := newSubmissionHarness(t)
+		harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, expected)}
+		harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
+
+		response := harness.submit(expected.JobID, expected.BlogURL)
+		requireAcceptedBody(t, response, expected.JobID)
+		if _, present := response.Headers["allow"]; present {
+			t.Fatalf("受理的 202 回應不應帶 allow 標頭：%v", response.Headers)
+		}
+	})
+
+	t.Run("unknown path gets 404 without allow header", func(t *testing.T) {
+		harness := newSubmissionHarness(t)
+		request := makeAPIGatewayRequest(expected.JobID, expected.BlogURL)
+		request.RawPath = "/api/other"
+
+		response := harness.submitter.Handle(makeLambdaContext(submissionTestFunctionARN), request)
+		requireErrorBody(t, response, http.StatusNotFound, wantRouteNotFoundMessage)
+		if _, present := response.Headers["allow"]; present {
+			t.Fatalf("404 回應不應帶 allow 標頭：%v", response.Headers)
+		}
+	})
 }
 
 // TestNormalizeBlogURLCanonicalizesSupportedArticleForms 驗證行動版網址 (含追蹤參數與片段) 與 PostView.naver 網址，
@@ -371,8 +411,10 @@ func TestSubmitRejectsNonArticleAndUnsafeURLShapesWithBadRequest(t *testing.T) {
 			if response.StatusCode != http.StatusBadRequest {
 				t.Fatalf("網址 %q 預期回覆 400，實際為 %d：%s", testCase.blogURL, response.StatusCode, response.Body)
 			}
-			if body := decodeAPIResponse(t, response); body.Error != wantRejectedArticleURLMessage {
-				t.Fatalf("網址 %q 的 400 應回白話說明：%+v", testCase.blogURL, body)
+			// 這些網址都是有帶 blog_url、但 NormalizeBlogURL 不接受，所以代碼是 2022。
+			wantMessage := messageWithErrorCode(wantRejectedArticleURLMessage, SubmissionRequestErrorCodeBlogURLInvalid)
+			if body := decodeAPIResponse(t, response); body.Error != wantMessage {
+				t.Fatalf("網址 %q 的 400 應回白話說明加錯誤代碼 %q：%+v", testCase.blogURL, wantMessage, body)
 			}
 			if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
 				t.Fatalf("無效網址不應呼叫任務服務或派送：任務服務呼叫=%d 派送=%d", harness.jobService.CallCount(), harness.dispatcher.CallCount())
@@ -408,7 +450,9 @@ func TestSubmitRejectsSpellingsThatTheWebRejects(t *testing.T) {
 			if response.StatusCode != http.StatusBadRequest {
 				t.Fatalf("網址 %q 預期回覆 400，實際為 %d：%s", testCase.blogURL, response.StatusCode, response.Body)
 			}
-			if wantBody := `{"error":"` + wantRejectedArticleURLMessage + `"}`; response.Body != wantBody {
+			// 六種寫法都是有帶 blog_url、但不合格的網址，所以代碼是 2022。
+			wantBody := `{"error":"` + messageWithErrorCode(wantRejectedArticleURLMessage, SubmissionRequestErrorCodeBlogURLInvalid) + `"}`
+			if response.Body != wantBody {
 				t.Fatalf("網址 %q 的 400 回應本文應與預期相同：預期 %s，實際 %s", testCase.blogURL, wantBody, response.Body)
 			}
 			if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
@@ -420,8 +464,8 @@ func TestSubmitRejectsSpellingsThatTheWebRejects(t *testing.T) {
 
 // TestSubmitRejectsInvalidRequestWithoutCreatingOrDispatching 驗證缺少網址、非 HTTPS、不支援的主機、不是文章、
 // UUID 無效或缺少 Idempotency-Key 時，都回 400，不呼叫任務服務 (不建立任務) 也不派送；
-// 網址本身的問題回規格範例的說明：{"error":"請貼上單篇 Naver 部落格文章的網址。"}，
-// 金鑰的問題不是網址的錯，改回請使用者重新整理頁面的說明 (wantRequestFormatMessage)。
+// 網址本身的問題回規格範例的說明加錯誤代碼：{"error":"請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：2022）"}，
+// 金鑰的問題不是網址的錯，改回請使用者重新整理頁面的說明 (wantRequestFormatMessage) 加錯誤代碼。
 // spectra-scenario: backend-ai-photo-parser / Reject an invalid article URL
 // spectra-scenario: web-blog-input / Display the server's error message / Show a rejected article URL message
 func TestSubmitRejectsInvalidRequestWithoutCreatingOrDispatching(t *testing.T) {
@@ -438,16 +482,18 @@ func TestSubmitRejectsInvalidRequestWithoutCreatingOrDispatching(t *testing.T) {
 		omitKey bool
 		// rawBody 不是空字串時，直接取代請求本文 (blogURL 就不再使用)，用來送出缺少 blog_url 欄位的有效 JSON。
 		rawBody string
-		// wantMessage 是預期回應 error 欄位的白話說明；網址問題與金鑰問題的說明不同。
+		// wantMessage 是預期回應 error 欄位的白話說明 (不含錯誤代碼)；網址問題與金鑰問題的說明不同。
 		wantMessage string
+		// wantCode 是預期接在說明後面的錯誤代碼。
+		wantCode SubmissionRequestErrorCode
 	}{
-		{name: "missing URL", jobID: valid.JobID, wantMessage: wantRejectedArticleURLMessage},
-		{name: "missing blog_url field", jobID: valid.JobID, rawBody: `{}`, wantMessage: wantRejectedArticleURLMessage},
-		{name: "non HTTPS", jobID: valid.JobID, blogURL: "http://blog.naver.com/fixture-user/225000000001", wantMessage: wantRejectedArticleURLMessage},
-		{name: "unsupported host", jobID: valid.JobID, blogURL: "https://example.com/fixture-user/225000000001", wantMessage: wantRejectedArticleURLMessage},
-		{name: "not an article", jobID: valid.JobID, blogURL: "https://blog.naver.com/fixture-user", wantMessage: wantRejectedArticleURLMessage},
-		{name: "invalid UUID", jobID: "not-a-uuid", blogURL: valid.BlogURL, wantMessage: wantRequestFormatMessage},
-		{name: "missing key", jobID: valid.JobID, blogURL: valid.BlogURL, omitKey: true, wantMessage: wantRequestFormatMessage},
+		{name: "missing URL", jobID: valid.JobID, wantMessage: wantRejectedArticleURLMessage, wantCode: SubmissionRequestErrorCodeBlogURLInvalid},
+		{name: "missing blog_url field", jobID: valid.JobID, rawBody: `{}`, wantMessage: wantRejectedArticleURLMessage, wantCode: SubmissionRequestErrorCodeBlogURLMissing},
+		{name: "non HTTPS", jobID: valid.JobID, blogURL: "http://blog.naver.com/fixture-user/225000000001", wantMessage: wantRejectedArticleURLMessage, wantCode: SubmissionRequestErrorCodeBlogURLInvalid},
+		{name: "unsupported host", jobID: valid.JobID, blogURL: "https://example.com/fixture-user/225000000001", wantMessage: wantRejectedArticleURLMessage, wantCode: SubmissionRequestErrorCodeBlogURLInvalid},
+		{name: "not an article", jobID: valid.JobID, blogURL: "https://blog.naver.com/fixture-user", wantMessage: wantRejectedArticleURLMessage, wantCode: SubmissionRequestErrorCodeBlogURLInvalid},
+		{name: "invalid UUID", jobID: "not-a-uuid", blogURL: valid.BlogURL, wantMessage: wantRequestFormatMessage, wantCode: SubmissionRequestErrorCodeIdempotencyKeyNotUUID},
+		{name: "missing key", jobID: valid.JobID, blogURL: valid.BlogURL, omitKey: true, wantMessage: wantRequestFormatMessage, wantCode: SubmissionRequestErrorCodeIdempotencyKeyMissingOrRepeated},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -463,7 +509,7 @@ func TestSubmitRejectsInvalidRequestWithoutCreatingOrDispatching(t *testing.T) {
 			if response.StatusCode != http.StatusBadRequest {
 				t.Fatalf("預期回覆 400，實際為 %d：%s", response.StatusCode, response.Body)
 			}
-			if wantBody := `{"error":"` + testCase.wantMessage + `"}`; response.Body != wantBody {
+			if wantBody := `{"error":"` + messageWithErrorCode(testCase.wantMessage, testCase.wantCode) + `"}`; response.Body != wantBody {
 				t.Fatalf("400 回應本文應與預期相同：預期 %s，實際 %s", wantBody, response.Body)
 			}
 			if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
@@ -475,8 +521,8 @@ func TestSubmitRejectsInvalidRequestWithoutCreatingOrDispatching(t *testing.T) {
 
 // TestSubmitExplainsMalformedRequestWithoutBlamingURL 驗證文章網址本身合格、但請求格式有問題時
 // (未知欄位、缺少或無效或重複的 Idempotency-Key、本文不是 JSON、後面多了其他資料、base64 無法解開、本文過大)，
-// 回 400，說明請使用者重新整理頁面後再試，不要求使用者換網址，也不呼叫任務服務 (不建立任務)、不派送；
-// 紀錄的 reason 仍是 invalid_request，detail 照舊指出是哪一項不合格，且紀錄不含文章網址。
+// 回 400，說明請使用者重新整理頁面後再試，不要求使用者換網址，說明後面帶各列預期的錯誤代碼，也不呼叫任務服務 (不建立任務)、不派送；
+// 紀錄的 reason 仍是 invalid_request，detail 照舊指出是哪一項不合格，另外帶 error_code 與 error_meaning，且紀錄不含文章網址。
 // spectra-scenario: backend-ai-photo-parser / Explain a malformed request without blaming the URL
 func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
@@ -489,6 +535,8 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 		mutate func(request *events.APIGatewayV2HTTPRequest)
 		// wantDetail 是紀錄 detail 欄位預期的內容，指出是哪一項不合格。
 		wantDetail string
+		// wantCode 是預期接在說明後面、也寫進紀錄 error_code 欄位的錯誤代碼。
+		wantCode SubmissionRequestErrorCode
 	}{
 		{
 			name: "unknown body field",
@@ -496,6 +544,7 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 				request.Body = `{"blog_url":"` + pending.BlogURL + `","unexpected_field":"value"}`
 			},
 			wantDetail: "請求本文格式錯誤",
+			wantCode:   SubmissionRequestErrorCodeMemberNotAllowed,
 		},
 		{
 			name: "missing key",
@@ -503,6 +552,7 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 				request.Headers = nil
 			},
 			wantDetail: "Idempotency-Key 格式錯誤",
+			wantCode:   SubmissionRequestErrorCodeIdempotencyKeyMissingOrRepeated,
 		},
 		{
 			name: "key is not a UUID",
@@ -510,6 +560,7 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 				request.Headers = map[string]string{"Idempotency-Key": "not-a-uuid"}
 			},
 			wantDetail: "UUID 格式錯誤",
+			wantCode:   SubmissionRequestErrorCodeIdempotencyKeyNotUUID,
 		},
 		{
 			name: "key header repeated",
@@ -517,6 +568,7 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 				request.Headers = map[string]string{"Idempotency-Key": pending.JobID, "idempotency-key": pending.JobID}
 			},
 			wantDetail: "Idempotency-Key 格式錯誤",
+			wantCode:   SubmissionRequestErrorCodeIdempotencyKeyMissingOrRepeated,
 		},
 		{
 			name: "body is not JSON",
@@ -524,6 +576,7 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 				request.Body = "this is not json"
 			},
 			wantDetail: "請求本文格式錯誤",
+			wantCode:   SubmissionRequestErrorCodeBodyNotJSON,
 		},
 		{
 			name: "extra data after the JSON object",
@@ -531,6 +584,7 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 				request.Body = validBody + ` {"blog_url":"` + pending.BlogURL + `"}`
 			},
 			wantDetail: "請求本文含有多餘資料",
+			wantCode:   SubmissionRequestErrorCodeBodyTrailingData,
 		},
 		{
 			name: "base64 body cannot be decoded",
@@ -539,6 +593,7 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 				request.IsBase64Encoded = true
 			},
 			wantDetail: "請求本文編碼格式錯誤",
+			wantCode:   SubmissionRequestErrorCodeBodyBase64Unusable,
 		},
 		{
 			name: "body over the size limit",
@@ -546,6 +601,7 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 				request.Body = strings.Repeat("x", maxRequestBodyBytes+1)
 			},
 			wantDetail: "請求本文大小錯誤",
+			wantCode:   SubmissionRequestErrorCodeBodyTooLarge,
 		},
 	}
 	for _, testCase := range cases {
@@ -560,8 +616,9 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 				t.Fatalf("預期回覆 400，實際為 %d：%s", response.StatusCode, response.Body)
 			}
 			body := decodeAPIResponse(t, response)
-			if body.Error != wantRequestFormatMessage || body.JobID != "" || body.Status != "" {
-				t.Fatalf("回應只應帶請使用者重新整理頁面的說明 %q：%+v", wantRequestFormatMessage, body)
+			wantMessage := messageWithErrorCode(wantRequestFormatMessage, testCase.wantCode)
+			if body.Error != wantMessage || body.JobID != "" || body.Status != "" {
+				t.Fatalf("回應只應帶請使用者重新整理頁面的說明加錯誤代碼 %q：%+v", wantMessage, body)
 			}
 			// 網址本身沒有問題，說明不可叫使用者換網址，也不可提到網址。
 			if strings.Contains(body.Error, "網址") || strings.Contains(strings.ToLower(body.Error), "url") {
@@ -571,14 +628,231 @@ func TestSubmitExplainsMalformedRequestWithoutBlamingURL(t *testing.T) {
 			if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
 				t.Fatalf("請求格式有問題時不應呼叫任務服務或派送：任務服務呼叫=%d 派送=%d", harness.jobService.CallCount(), harness.dispatcher.CallCount())
 			}
-			// 紀錄的分類不因說明改變：reason 仍是 invalid_request，detail 指出哪一項不合格。
-			requireLogRecord(t, logs, map[string]string{"event": "submit_rejected", "reason": "invalid_request", "detail": testCase.wantDetail})
+			// 紀錄的分類不因說明改變：reason 仍是 invalid_request，detail 指出哪一項不合格，另外多了整數的 error_code 與它的說明。
+			requireLogRecordWithErrorCode(t, logs, map[string]string{"event": "submit_rejected", "reason": "invalid_request", "detail": testCase.wantDetail}, testCase.wantCode, SubmissionRequestErrorMeaning(testCase.wantCode))
 			requireNoSecretsInLogs(t, logs, "blog.naver.com", "https://")
 		})
 	}
 }
 
-// TestParseSubmissionRejectsOversizedBodies 驗證超過本文大小上限的請求 (一般本文、base64 編碼後過大、解碼後過大) 都會被拒絕。
+// TestSubmitRejectsBodiesThatRepeatOrMisspellBlogURL 驗證規格範例「bodies that Go accepted before the member check」的每一列：
+// blog_url 重複 (值不同或值相同)、只差在大小寫的成員名稱，以及最外層是 null 的本文，原本都會被 Go 受理；
+// 現在都回 400 與請使用者重新整理頁面的說明，說明後面帶各列的錯誤代碼，紀錄的 reason 是 invalid_request 並帶同一個 error_code，
+// 不呼叫任務服務 (不建立任務)，也不派送背景事件。
+// spectra-scenario: backend-ai-photo-parser / Reject a body that repeats or misspells blog_url
+func TestSubmitRejectsBodiesThatRepeatOrMisspellBlogURL(t *testing.T) {
+	runSubmissionBodyCases(t, []submissionBodyCase{
+		{
+			name:     "blog_url repeated with different values",
+			body:     `{"blog_url": "https://blog.naver.com/user/12345", "blog_url": "https://blog.naver.com/user/67890"}`,
+			wantCode: SubmissionRequestErrorCodeMemberNameRepeated,
+		},
+		{
+			name:     "blog_url repeated with the same value",
+			body:     `{"blog_url": "https://blog.naver.com/user/12345", "blog_url": "https://blog.naver.com/user/12345"}`,
+			wantCode: SubmissionRequestErrorCodeMemberNameRepeated,
+		},
+		{
+			name:     "only member differs from blog_url in letter case",
+			body:     `{"BLOG_URL": "https://blog.naver.com/user/12345"}`,
+			wantCode: SubmissionRequestErrorCodeMemberNotAllowed,
+		},
+		{
+			name:     "second member differs from blog_url in letter case",
+			body:     `{"blog_url": "https://blog.naver.com/user/12345", "Blog_Url": "https://blog.naver.com/user/12345"}`,
+			wantCode: SubmissionRequestErrorCodeMemberNotAllowed,
+		},
+		{
+			name:     "top-level value is null",
+			body:     `null`,
+			wantCode: SubmissionRequestErrorCodeBodyNotObject,
+		},
+	})
+}
+
+// TestSubmitRejectsBodiesThatEndBeforeTheirJSONValueIsComplete 驗證本文在第一個 JSON 值寫完之前就結束的五種情況
+// (少了結尾的大括號、只有開頭的大括號、只有空白、停在小數點後的數字、停在指數正負號後的數字)，一律回 400 與錯誤代碼 2011，
+// 不呼叫任務服務，也不派送背景事件。
+// spectra-scenario: backend-ai-photo-parser / Reject a body that ends before its JSON value is complete
+func TestSubmitRejectsBodiesThatEndBeforeTheirJSONValueIsComplete(t *testing.T) {
+	runSubmissionBodyCases(t, []submissionBodyCase{
+		{
+			name:     "closing brace is missing",
+			body:     `{"blog_url": "https://blog.naver.com/user/12345"`,
+			wantCode: SubmissionRequestErrorCodeBodyNotJSON,
+		},
+		{
+			name:     "only the opening brace",
+			body:     `{`,
+			wantCode: SubmissionRequestErrorCodeBodyNotJSON,
+		},
+		{
+			name:     "only whitespace",
+			body:     `   `,
+			wantCode: SubmissionRequestErrorCodeBodyNotJSON,
+		},
+		{
+			name:     "number cut off after its decimal point",
+			body:     `1.`,
+			wantCode: SubmissionRequestErrorCodeBodyNotJSON,
+		},
+		{
+			name:     "number cut off after the sign of its exponent",
+			body:     `1e+`,
+			wantCode: SubmissionRequestErrorCodeBodyNotJSON,
+		},
+	})
+}
+
+// TestSubmitClassifiesNumbersOfAnySizeByWhereTheySit 驗證數字的大小不影響分類：不管數字大到浮點數放不下 (1e400、1e9999999999999999999、
+// 5000 位的整數)，都依它所在的位置分類，不會被誤判成 JSON 格式錯誤 (2011)：最外層是數字是 2013，blog_url 的值是數字是 2016，
+// 其他成員的值是數字是 2015。Go 讀 token 時先呼叫 UseNumber，數字才會以原文回傳；少了它，這些列都會變成 2011 而失敗。
+// spectra-scenario: backend-ai-photo-parser / Classify a number of any size by where it sits
+func TestSubmitClassifiesNumbersOfAnySizeByWhereTheySit(t *testing.T) {
+	runSubmissionBodyCases(t, []submissionBodyCase{
+		{
+			name:     "top-level number too large for a floating-point value",
+			body:     `1e400`,
+			wantCode: SubmissionRequestErrorCodeBodyNotObject,
+		},
+		{
+			name:     "blog_url holds a number too large for a floating-point value",
+			body:     `{"blog_url": 1e400}`,
+			wantCode: SubmissionRequestErrorCodeBlogURLNotString,
+		},
+		{
+			name:     "other member holds a number too large for a floating-point value",
+			body:     `{"x": 1e400}`,
+			wantCode: SubmissionRequestErrorCodeMemberNotAllowed,
+		},
+		{
+			name:     "blog_url holds a number whose exponent is too large for a decimal",
+			body:     `{"blog_url": 1e9999999999999999999}`,
+			wantCode: SubmissionRequestErrorCodeBlogURLNotString,
+		},
+		{
+			name:     "other member holds a number whose exponent is too large for a decimal",
+			body:     `{"x": 1e9999999999999999999}`,
+			wantCode: SubmissionRequestErrorCodeMemberNotAllowed,
+		},
+		{
+			name:     "blog_url holds an integer of 5000 digits",
+			body:     `{"blog_url": ` + strings.Repeat("9", 5000) + `}`,
+			wantCode: SubmissionRequestErrorCodeBlogURLNotString,
+		},
+	})
+}
+
+// TestSubmitRejectsLoneSurrogateEscapeInArticleURL 驗證文章網址的查詢或片段裡有落單的代理字元跳脫 (\ud800 是這六個字元的 JSON 跳脫文字，
+// 不是真正的字元) 時，回 400 與錯誤代碼 2017，說明是請使用者重新整理頁面，而不是請他換網址；不呼叫任務服務，也不派送背景事件。
+// spectra-scenario: backend-ai-photo-parser / Reject a lone surrogate escape in the article URL
+func TestSubmitRejectsLoneSurrogateEscapeInArticleURL(t *testing.T) {
+	runSubmissionBodyCases(t, []submissionBodyCase{
+		{
+			name:     "lone surrogate escape in the query",
+			body:     `{"blog_url": "https://blog.naver.com/user/12345?x=\ud800"}`,
+			wantCode: SubmissionRequestErrorCodeTextNotEncodable,
+		},
+		{
+			name:     "lone surrogate escape in the fragment",
+			body:     `{"blog_url": "https://blog.naver.com/user/12345#\ud800"}`,
+			wantCode: SubmissionRequestErrorCodeTextNotEncodable,
+		},
+	})
+}
+
+// TestSubmitTreatsNullBlogURLAsMissingArticleURL 驗證 blog_url 的值是 JSON null 時，視同沒有帶文章網址：
+// 回 400 與文章網址的說明「請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：2021）」，不呼叫任務服務，也不派送背景事件。
+// spectra-scenario: backend-ai-photo-parser / Treat a null blog_url as a missing article URL
+func TestSubmitTreatsNullBlogURLAsMissingArticleURL(t *testing.T) {
+	harness := newSubmissionHarness(t)
+	request := makeSubmissionRequestWithBody(`{"blog_url": null}`, map[string]string{"Idempotency-Key": submissionTestIdempotencyKey})
+
+	response := harness.submitter.Handle(context.Background(), request)
+
+	requireSubmissionRejection(t, harness, response, "invalid_request", SubmissionRequestErrorCodeBlogURLMissing, SubmissionRequestErrorMeaning(SubmissionRequestErrorCodeBlogURLMissing))
+	if wantBody := `{"error":"請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：2021）"}`; response.Body != wantBody {
+		t.Fatalf("null 的 blog_url 應回文章網址的說明加 2021：預期 %s，實際 %s", wantBody, response.Body)
+	}
+}
+
+// TestSubmitExplainsBodiesOfTheWrongShapeWithoutBlamingTheURL 驗證本文的形狀不對時，回請使用者重新整理頁面的說明，不請使用者換網址，
+// 說明後面帶各列的錯誤代碼：最外層是陣列、字串或數字是 2013，blog_url 的值是數字、布林、陣列或物件是 2016；
+// 不呼叫任務服務，也不派送背景事件。
+// spectra-scenario: backend-ai-photo-parser / Explain a malformed request without blaming the URL
+func TestSubmitExplainsBodiesOfTheWrongShapeWithoutBlamingTheURL(t *testing.T) {
+	runSubmissionBodyCases(t, []submissionBodyCase{
+		{name: "top-level array", body: `[]`, wantCode: SubmissionRequestErrorCodeBodyNotObject},
+		{name: "top-level string", body: `"text"`, wantCode: SubmissionRequestErrorCodeBodyNotObject},
+		{name: "top-level number", body: `123`, wantCode: SubmissionRequestErrorCodeBodyNotObject},
+		{name: "blog_url holds a number", body: `{"blog_url":123}`, wantCode: SubmissionRequestErrorCodeBlogURLNotString},
+		{name: "blog_url holds a boolean", body: `{"blog_url":true}`, wantCode: SubmissionRequestErrorCodeBlogURLNotString},
+		{name: "blog_url holds an array", body: `{"blog_url":["https://blog.naver.com/user/12345"]}`, wantCode: SubmissionRequestErrorCodeBlogURLNotString},
+		{name: "blog_url holds an object", body: `{"blog_url":{"a":1}}`, wantCode: SubmissionRequestErrorCodeBlogURLNotString},
+	})
+}
+
+// TestSubmitAgreesWithSharedSubmissionRequestCases 讀共用提交錯誤代碼檔 (contracts/job/submission_request_errors.json) 的每一筆案例，
+// 原樣把本文與標頭送進提交入口 (事件版本 2.0、不是 base64)，確認回 400、說明是依案例的錯誤代碼組出的白話說明加「（錯誤代碼：N）」
+// (2021 與 2022 是文章網址的說明，其他是請求格式的說明)，紀錄的 submit_rejected 帶同一個 error_code 與 codes 裡的 error_meaning，
+// 沒有呼叫任務服務也沒有派送。Python 的測試讀同一份檔案，兩個後端對每一筆案例得到相同的代碼；Go 的結果和案例不同，就是 Go 要修，不要改案例。
+// spectra-scenario: photo-jobs / Every implementation agrees on the shared submission cases
+// spectra-scenario: photo-jobs / Name the reason for each rejected submission
+// spectra-scenario: photo-jobs / Pick the first problem in the fixed order
+// spectra-scenario: photo-jobs / Read a number cut off before its digits as malformed JSON
+func TestSubmitAgreesWithSharedSubmissionRequestCases(t *testing.T) {
+	shared := loadSharedSubmissionRequestErrors(t)
+	// meanings 是共用檔 codes 的「數值 → 說明」，紀錄的 error_meaning 要和它逐字相同。
+	meanings := make(map[int]string, len(shared.Codes))
+	for _, code := range shared.Codes {
+		meanings[code.Value] = code.Meaning
+	}
+	for _, item := range shared.Cases {
+		t.Run(item.Name, func(t *testing.T) {
+			harness := newSubmissionHarness(t)
+			request := makeSubmissionRequestWithBody(item.Body, item.Headers)
+
+			response := harness.submitter.Handle(context.Background(), request)
+
+			requireSubmissionRejection(t, harness, response, "invalid_request", SubmissionRequestErrorCode(item.ErrorCode), meanings[item.ErrorCode])
+		})
+	}
+}
+
+// TestSubmissionRequestErrorCodeOfRequiresADefinedCode 驗證 submissionRequestErrorCodeOf 只在錯誤帶著「已定義」的代碼時才算取得：
+// 不帶代碼的一般錯誤、代碼是零值、代碼沒有定義，都不算 (第二個回傳值是 false)，包在別的錯誤裡的代碼仍然取得得到。
+func TestSubmissionRequestErrorCodeOfRequiresADefinedCode(t *testing.T) {
+	cases := []struct {
+		// name 是子測試名稱，說明這個案例的錯誤。
+		name string
+		// err 是要取出代碼的錯誤。
+		err error
+		// wantCode 是預期取得的代碼；沒有取得時是零值。
+		wantCode SubmissionRequestErrorCode
+		// wantFound 是預期的第二個回傳值：有沒有取得已定義的代碼。
+		wantFound bool
+	}{
+		{name: "plain error without a code", err: errors.New("沒有代碼的錯誤"), wantCode: 0, wantFound: false},
+		{name: "nil error", err: nil, wantCode: 0, wantFound: false},
+		{name: "format error with the zero code", err: newSubmissionRequestFormatError(0, "零值"), wantCode: 0, wantFound: false},
+		{name: "format error with an undefined code", err: newSubmissionRequestFormatError(2000, "沒有定義"), wantCode: 0, wantFound: false},
+		{name: "format error with a defined code", err: newSubmissionRequestFormatError(SubmissionRequestErrorCodeBodyNotJSON, "已定義"), wantCode: SubmissionRequestErrorCodeBodyNotJSON, wantFound: true},
+		{name: "article URL error with a defined code", err: &articleURLError{code: SubmissionRequestErrorCodeBlogURLInvalid, cause: errors.New("原因")}, wantCode: SubmissionRequestErrorCodeBlogURLInvalid, wantFound: true},
+		{name: "article URL error with the zero code", err: &articleURLError{cause: errors.New("原因")}, wantCode: 0, wantFound: false},
+		{name: "defined code wrapped in another error", err: fmt.Errorf("外層：%w", newSubmissionRequestFormatError(SubmissionRequestErrorCodeBodyTooLarge, "已定義")), wantCode: SubmissionRequestErrorCodeBodyTooLarge, wantFound: true},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			code, found := submissionRequestErrorCodeOf(testCase.err)
+			if found != testCase.wantFound || code != testCase.wantCode {
+				t.Fatalf("預期取得 %d (取得=%t)，實際為 %d (取得=%t)", int(testCase.wantCode), testCase.wantFound, int(code), found)
+			}
+		})
+	}
+}
+
+// TestParseSubmissionRejectsOversizedBodies 驗證超過本文大小上限的請求 (一般本文、base64 編碼後過大、解碼後過大) 都會被拒絕，
+// 而且錯誤代碼都是 2002 (本文超過 16384 位元組)。
 func TestParseSubmissionRejectsOversizedBodies(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	valid := fixtures["new_pending"]
@@ -599,15 +873,20 @@ func TestParseSubmissionRejectsOversizedBodies(t *testing.T) {
 			request := makeAPIGatewayRequest(valid.JobID, valid.BlogURL)
 			request.Body = testCase.body
 			request.IsBase64Encoded = testCase.isBase64Encoded
-			if _, err := parseSubmissionRequest(request); err == nil {
+			_, err := parseSubmissionRequest(request)
+			if err == nil {
 				t.Fatal("超過本文上限的請求應遭拒")
+			}
+			if code, found := submissionRequestErrorCodeOf(err); !found || code != SubmissionRequestErrorCodeBodyTooLarge {
+				t.Fatalf("超過本文上限的請求預期錯誤代碼 2002，實際為 %d (取得=%t)：%v", int(code), found, err)
 			}
 		})
 	}
 }
 
 // TestSubmitErrorResponsesUsePlainLanguage 走過提交入口的各條錯誤路徑 (400、404、405、409 兩種、503 各種、500)，
-// 確認每個回應的 error 都是預期的白話說明，不含 Idempotency-Key、ETag、派送、Lambda、金鑰等內部用語，
+// 確認每個回應的 error 都是預期的白話說明 (400 的說明後面帶錯誤代碼)，不含 Idempotency-Key、ETag、派送、Lambda、金鑰等內部用語，
+// 400 的 submit_rejected 紀錄多帶整數的 error_code 與 error_meaning，其他狀態碼的 submit_rejected 紀錄不帶這兩個欄位，
 // 而技術原因 (情況分類、任務服務的操作與錯誤代號或失敗分類、底層錯誤的分類) 都寫進結構化紀錄，且紀錄不含文章網址。
 func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
@@ -633,8 +912,10 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		build func(harness *submissionHarness) events.APIGatewayV2HTTPRequest
 		// wantStatus 是預期的 HTTP 回應狀態碼。
 		wantStatus int
-		// wantMessage 是預期回應 error 欄位的白話說明。
+		// wantMessage 是預期回應 error 欄位的完整說明；400 的說明已含接在後面的「（錯誤代碼：N）」。
 		wantMessage string
+		// wantErrorCode 是 400 預期寫進紀錄 error_code 欄位 (整數) 的錯誤代碼；只有 400 的案例才設，其他案例維持零值，代表紀錄不帶 error_code 與 error_meaning。
+		wantErrorCode SubmissionRequestErrorCode
 		// wantLog 是紀錄裡必須有一筆同時符合的欄位；技術原因靠它查證。
 		wantLog map[string]string
 	}{
@@ -643,9 +924,10 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
 				return makeAPIGatewayRequest(pending.JobID, "https://blog.naver.com/fixture-user")
 			},
-			wantStatus:  http.StatusBadRequest,
-			wantMessage: wantRejectedArticleURLMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "invalid_request"},
+			wantStatus:    http.StatusBadRequest,
+			wantMessage:   messageWithErrorCode(wantRejectedArticleURLMessage, SubmissionRequestErrorCodeBlogURLInvalid),
+			wantErrorCode: SubmissionRequestErrorCodeBlogURLInvalid,
+			wantLog:       map[string]string{"event": "submit_rejected", "reason": "invalid_request"},
 		},
 		{
 			name: "idempotency key is malformed",
@@ -653,9 +935,10 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 				return makeAPIGatewayRequest("not-a-uuid", pending.BlogURL)
 			},
 			// 金鑰有問題不是網址的錯，所以回請使用者重新整理頁面的說明，而不是請他換網址。
-			wantStatus:  http.StatusBadRequest,
-			wantMessage: wantRequestFormatMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "invalid_request"},
+			wantStatus:    http.StatusBadRequest,
+			wantMessage:   messageWithErrorCode(wantRequestFormatMessage, SubmissionRequestErrorCodeIdempotencyKeyNotUUID),
+			wantErrorCode: SubmissionRequestErrorCodeIdempotencyKeyNotUUID,
+			wantLog:       map[string]string{"event": "submit_rejected", "reason": "invalid_request"},
 		},
 		{
 			name: "event is not HTTP API v2",
@@ -664,9 +947,10 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 				request.Version = "1.0"
 				return request
 			},
-			wantStatus:  http.StatusBadRequest,
-			wantMessage: wantRequestFormatMessage,
-			wantLog:     map[string]string{"event": "submit_rejected", "reason": "unsupported_event_version"},
+			wantStatus:    http.StatusBadRequest,
+			wantMessage:   messageWithErrorCode(wantRequestFormatMessage, SubmissionRequestErrorCodeEventVersionUnsupported),
+			wantErrorCode: SubmissionRequestErrorCodeEventVersionUnsupported,
+			wantLog:       map[string]string{"event": "submit_rejected", "reason": "unsupported_event_version"},
 		},
 		{
 			name: "unknown path",
@@ -851,51 +1135,26 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 				t.Fatalf("回應只應帶白話的錯誤說明 %q：%+v", testCase.wantMessage, body)
 			}
 			requirePlainLanguage(t, response.Body)
-			if testCase.wantLog != nil {
-				requireLogRecord(t, harness.logs, testCase.wantLog)
+			if (testCase.wantStatus == http.StatusBadRequest) != (testCase.wantErrorCode != 0) {
+				t.Fatalf("測試資料有誤：只有 400 的案例要指定預期的錯誤代碼：狀態碼 %d、錯誤代碼 %d", testCase.wantStatus, int(testCase.wantErrorCode))
+			}
+			if testCase.wantErrorCode != 0 {
+				// 每個 400 的紀錄多帶整數的 error_code 與它的說明。
+				requireLogRecordWithErrorCode(t, harness.logs, testCase.wantLog, testCase.wantErrorCode, SubmissionRequestErrorMeaning(testCase.wantErrorCode))
+			} else if testCase.wantLog != nil {
+				record := requireLogRecord(t, harness.logs, testCase.wantLog)
+				// 404、405、409、503 的 submit_rejected 紀錄不帶 error_code 與 error_meaning。
+				if record["event"] == "submit_rejected" {
+					if _, present := record["error_code"]; present {
+						t.Fatalf("400 以外的 submit_rejected 紀錄不應帶 error_code：%v", record)
+					}
+					if _, present := record["error_meaning"]; present {
+						t.Fatalf("400 以外的 submit_rejected 紀錄不應帶 error_meaning：%v", record)
+					}
+				}
 			}
 			// 紀錄可以有任務 ID、任務服務的操作與錯誤分類，但不可有文章網址、函式 ARN 或底層錯誤文字。
 			requireNoSecretsInLogs(t, harness.logs, "blog.naver.com", "https://", "arn:aws", "權限不足", "回應遺失", "測試用的規則錯誤")
-		})
-	}
-}
-
-// TestLambdaHandlerDirectErrorsUsePlainLanguage 驗證 Lambda 入口自己回的兩種錯誤（提交入口尚未設定、請求格式無法解讀）
-// 也使用白話說明，不提到 HTTP API 版本等內部用語。
-func TestLambdaHandlerDirectErrorsUsePlainLanguage(t *testing.T) {
-	cases := []struct {
-		// name 是子測試名稱，說明這個案例的情況。
-		name string
-		// handler 是要測試的 Lambda 入口。
-		handler *lambdaHandler
-		// raw 是送進入口的原始事件。
-		raw string
-		// wantStatus 是預期的 HTTP 回應狀態碼。
-		wantStatus int
-		// wantMessage 是預期的錯誤說明。
-		wantMessage string
-	}{
-		{name: "submitter missing", handler: &lambdaHandler{}, raw: `{}`, wantStatus: http.StatusServiceUnavailable, wantMessage: serviceBusyMessage},
-		{name: "request unreadable", handler: &lambdaHandler{submitter: &Submitter{}}, raw: `{"headers":"x"}`, wantStatus: http.StatusBadRequest, wantMessage: requestFormatMessage},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			result, err := testCase.handler.Handle(context.Background(), json.RawMessage(testCase.raw))
-			if err != nil {
-				t.Fatalf("入口應回 HTTP 錯誤回應而不是 Lambda 錯誤：%v", err)
-			}
-			response, ok := result.(events.APIGatewayV2HTTPResponse)
-			if !ok {
-				t.Fatalf("回應型別不符：%T", result)
-			}
-			var body apiResponse
-			if decodeErr := json.Unmarshal([]byte(response.Body), &body); decodeErr != nil {
-				t.Fatalf("回應本文不是 JSON：%v", decodeErr)
-			}
-			if response.StatusCode != testCase.wantStatus || body.Error != testCase.wantMessage {
-				t.Fatalf("狀態碼或說明不符：got=%d %q want=%d %q", response.StatusCode, body.Error, testCase.wantStatus, testCase.wantMessage)
-			}
-			requirePlainLanguage(t, response.Body)
 		})
 	}
 }

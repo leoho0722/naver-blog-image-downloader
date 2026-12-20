@@ -1324,3 +1324,191 @@ func twoPhotoArticle(t *testing.T, blogID, logNo string) (string, map[string]par
 
 // fakeCorrectAnswer 是與 twoPhotoArticle 兩張照片相符的模型答案：兩張都是文章照片。
 const fakeCorrectAnswer = `{"photo_ids":[1,2]}`
+
+// sharedSubmissionRequestErrorCode 是共用提交錯誤代碼檔 (contracts/job/submission_request_errors.json) 的 codes 裡的一筆：代碼的數值、成員名稱與說明。
+type sharedSubmissionRequestErrorCode struct {
+	// Value 是代碼的數值，例如 2015，對應 JSON 欄位 value。
+	Value int `json:"value"`
+	// Name 是成員名稱，寫法是大寫底線，例如 MEMBER_NOT_ALLOWED，對應 JSON 欄位 name。
+	Name string `json:"name"`
+	// Meaning 是代碼的說明文字，要和正式程式的對照表逐字相同，對應 JSON 欄位 meaning。
+	Meaning string `json:"meaning"`
+}
+
+// sharedSubmissionRequestCase 是共用提交錯誤代碼檔的 cases 裡的一個案例：送進提交入口的請求，加上它該得到的錯誤代碼。
+type sharedSubmissionRequestCase struct {
+	// Name 是案例名稱，失敗時用來指出是哪一筆，對應 JSON 欄位 name。
+	Name string `json:"name"`
+	// Body 是請求本文的原文，包含空白與跳脫字元，要原樣送出，對應 JSON 欄位 body。
+	Body string `json:"body"`
+	// Headers 是請求標頭，沒有標頭的案例是空物件，對應 JSON 欄位 headers。
+	Headers map[string]string `json:"headers"`
+	// ErrorCode 是這筆請求該得到的錯誤代碼數值，必須是 codes 裡的一個數值，對應 JSON 欄位 error_code。
+	ErrorCode int `json:"error_code"`
+}
+
+// sharedSubmissionRequestErrorFile 是共用提交錯誤代碼檔的整體格式：一個物件，只有 codes 與 cases 兩個欄位。
+type sharedSubmissionRequestErrorFile struct {
+	// Codes 是所有錯誤代碼，Go 與 Python 的正式程式都必須和它逐一相同。
+	Codes []sharedSubmissionRequestErrorCode `json:"codes"`
+	// Cases 是送進提交入口的請求案例，之後會逐筆送進 Submitter.Handle 比對錯誤代碼。
+	Cases []sharedSubmissionRequestCase `json:"cases"`
+}
+
+// loadSharedSubmissionRequestErrors 讀取 Go 與 Python 共用的提交錯誤代碼檔，依檔案順序回傳代碼與案例。
+// 檔案讀不到、格式不對（含多餘的欄位或資料）、codes 或 cases 是空的、codes 的數值或名稱重複、cases 的 name 空白或重複，
+// 或 cases 的 error_code 不在 codes 裡，都讓測試失敗，確保兩邊用的是同一份資料。錯誤訊息裡的「第幾筆」從 1 起算。
+func loadSharedSubmissionRequestErrors(t testing.TB) sharedSubmissionRequestErrorFile {
+	t.Helper()
+	path := filepath.Join("..", "..", "contracts", "job", "submission_request_errors.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("讀取共用提交錯誤代碼檔失敗：%v", err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var file sharedSubmissionRequestErrorFile
+	if err := decoder.Decode(&file); err != nil {
+		t.Fatalf("解析共用提交錯誤代碼檔失敗：%v", err)
+	}
+	// 檔案只能有一個 JSON 物件，後面不可再接其他資料。
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		t.Fatal("共用提交錯誤代碼檔在 JSON 物件之後還有多餘的資料")
+	}
+	if len(file.Codes) == 0 {
+		t.Fatal("共用提交錯誤代碼檔沒有任何 codes")
+	}
+	if len(file.Cases) == 0 {
+		t.Fatal("共用提交錯誤代碼檔沒有任何 cases")
+	}
+	codeValues := make(map[int]bool, len(file.Codes))
+	codeNames := make(map[string]bool, len(file.Codes))
+	for index, code := range file.Codes {
+		if codeValues[code.Value] {
+			t.Fatalf("共用提交錯誤代碼的數值重複（第 %d 筆，名稱 %s）：%d", index+1, code.Name, code.Value)
+		}
+		if codeNames[code.Name] {
+			t.Fatalf("共用提交錯誤代碼的名稱重複（第 %d 筆）：%s", index+1, code.Name)
+		}
+		codeValues[code.Value] = true
+		codeNames[code.Name] = true
+	}
+	caseNames := make(map[string]bool, len(file.Cases))
+	for index, item := range file.Cases {
+		if strings.TrimSpace(item.Name) == "" {
+			t.Fatalf("共用提交錯誤代碼的案例名稱是空白（第 %d 筆）", index+1)
+		}
+		if caseNames[item.Name] {
+			t.Fatalf("共用提交錯誤代碼的案例名稱重複（第 %d 筆）：%q", index+1, item.Name)
+		}
+		caseNames[item.Name] = true
+		if !codeValues[item.ErrorCode] {
+			t.Fatalf("共用提交錯誤代碼的案例 %q（第 %d 筆）的 error_code %d 不在 codes 裡", item.Name, index+1, item.ErrorCode)
+		}
+	}
+	return file
+}
+
+// submissionTestIdempotencyKey 是提交測試用的合格 Idempotency-Key，和共用提交錯誤代碼檔 (contracts/job/submission_request_errors.json) 的案例用同一把。
+const submissionTestIdempotencyKey = "00000000-0000-4000-8000-000000000011"
+
+// makeSubmissionRequestWithBody 組出一個 POST 到 agentPhotoPath 的提交請求：事件版本 2.0、不是 base64，
+// 本文與標頭照指定的原樣放進去，不經過 JSON 編碼，所以可以送出壞掉的本文。
+func makeSubmissionRequestWithBody(body string, headers map[string]string) events.APIGatewayV2HTTPRequest {
+	return events.APIGatewayV2HTTPRequest{
+		Version: "2.0",
+		RawPath: agentPhotoPath,
+		Headers: headers,
+		RequestContext: events.APIGatewayV2HTTPRequestContext{
+			HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: http.MethodPost},
+		},
+		Body: body,
+	}
+}
+
+// messageWithErrorCode 組出 400 回應預期的完整說明：固定說明加上「（錯誤代碼：N）」。
+// 寫法獨立保存在測試裡，不呼叫正式程式的函式，兩邊對不上時測試才會發現。
+func messageWithErrorCode(message string, code SubmissionRequestErrorCode) string {
+	return fmt.Sprintf("%s（錯誤代碼：%d）", message, int(code))
+}
+
+// wantRejectionMessage 依錯誤代碼組出預期的 400 說明：2021 與 2022 是文章網址的說明，其他都是請求格式的說明，後面都接錯誤代碼。
+// 這個判斷獨立寫在測試裡，不呼叫正式程式的 submissionRejectionMessage。
+func wantRejectionMessage(code SubmissionRequestErrorCode) string {
+	if code == SubmissionRequestErrorCodeBlogURLMissing || code == SubmissionRequestErrorCodeBlogURLInvalid {
+		return messageWithErrorCode(wantRejectedArticleURLMessage, code)
+	}
+	return messageWithErrorCode(wantRequestFormatMessage, code)
+}
+
+// requireLogRecordWithErrorCode 確認紀錄裡至少有一筆同時符合 want 的所有字串欄位的紀錄，而且它的 error_code 是 JSON 整數 wantCode、
+// error_meaning 等於 wantMeaning，並回傳它；找不到就讓測試失敗。error_code 若被寫成字串，不算符合。
+func requireLogRecordWithErrorCode(t *testing.T, logs *capturedLogs, want map[string]string, wantCode SubmissionRequestErrorCode, wantMeaning string) map[string]any {
+	t.Helper()
+	for _, record := range logs.records(t) {
+		matched := true
+		for key, value := range want {
+			if record[key] != value {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		number, isNumber := record["error_code"].(float64)
+		if !isNumber || number != float64(wantCode) || record["error_meaning"] != wantMeaning {
+			continue
+		}
+		return record
+	}
+	t.Fatalf("紀錄中找不到符合 %v、error_code=%d、error_meaning=%q 的紀錄：\n%s", want, int(wantCode), wantMeaning, logs.text())
+	return nil
+}
+
+// requireSubmissionRejection 確認提交入口對這次請求回了帶錯誤代碼的 400：
+// 狀態碼是 400、回應本文剛好是依代碼組出的說明 (不帶任務資料)、沒有呼叫任務服務也沒有派送、
+// 紀錄剛好有一筆 submit_rejected，它的 reason 等於 wantReason、error_code 是整數 wantCode、error_meaning 等於 wantMeaning，
+// 而且整段紀錄不含文章網址的內容。
+func requireSubmissionRejection(t *testing.T, harness *submissionHarness, response events.APIGatewayV2HTTPResponse, wantReason string, wantCode SubmissionRequestErrorCode, wantMeaning string) {
+	t.Helper()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("預期回覆 400，實際為 %d：%s", response.StatusCode, response.Body)
+	}
+	if wantBody := `{"error":"` + wantRejectionMessage(wantCode) + `"}`; response.Body != wantBody {
+		t.Fatalf("400 回應本文應與預期相同：預期 %s，實際 %s", wantBody, response.Body)
+	}
+	requirePlainLanguage(t, response.Body)
+	if harness.jobService.CallCount() != 0 || harness.dispatcher.CallCount() != 0 {
+		t.Fatalf("被拒絕的請求不應呼叫任務服務或派送：任務服務呼叫=%d 派送=%d", harness.jobService.CallCount(), harness.dispatcher.CallCount())
+	}
+	requireLogRecordWithErrorCode(t, harness.logs, map[string]string{"event": "submit_rejected", "reason": wantReason}, wantCode, wantMeaning)
+	if rejected := recordsWithEvent(harness.logs.records(t), "submit_rejected"); len(rejected) != 1 {
+		t.Fatalf("每個 400 應剛好有一筆 submit_rejected 紀錄，實際有 %d 筆：\n%s", len(rejected), harness.logs.text())
+	}
+	requireNoSecretsInLogs(t, harness.logs, "blog.naver.com", "https://", "ud800")
+}
+
+// submissionBodyCase 是只改請求本文的提交測試案例：送出本文，預期回 400 加上指定的錯誤代碼。標頭是合格的 Idempotency-Key。
+type submissionBodyCase struct {
+	// name 是子測試名稱，說明這個案例的本文。
+	name string
+	// body 是請求本文的原文，原樣送出。
+	body string
+	// wantCode 是預期的錯誤代碼。
+	wantCode SubmissionRequestErrorCode
+}
+
+// runSubmissionBodyCases 逐一把案例的本文送進提交入口，每個案例都確認 400、帶代碼的說明、紀錄的 reason (invalid_request)、
+// error_code 與 error_meaning，並確認沒有呼叫任務服務也沒有派送。
+func runSubmissionBodyCases(t *testing.T, cases []submissionBodyCase) {
+	t.Helper()
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newSubmissionHarness(t)
+			request := makeSubmissionRequestWithBody(testCase.body, map[string]string{"Idempotency-Key": submissionTestIdempotencyKey})
+			response := harness.submitter.Handle(context.Background(), request)
+			requireSubmissionRejection(t, harness, response, "invalid_request", testCase.wantCode, SubmissionRequestErrorMeaning(testCase.wantCode))
+		})
+	}
+}

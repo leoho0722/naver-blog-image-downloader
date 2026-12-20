@@ -30,6 +30,11 @@ from flow_fakes import (
 
 from data_models import DownloadResult
 
+# 模組匯入時記下的原本系統暫存目錄（tempfile.gettempdir() 的結果）。
+# install_backend_fakes 會把 tempfile.tempdir 換成每個測試自己的目錄，
+# 所以要在任何替換發生之前記下原本的位置，之後每個測試的暫存目錄都建在它底下。
+SYSTEM_TEMPORARY_DIRECTORY = tempfile.gettempdir()
+
 # 流程測試用的 bucket 名稱，刻意不同於正式的預設名稱，這樣才分得出後端有沒有照環境變數去讀
 TEST_BUCKET_NAME = "naver-flow-test-bucket"
 
@@ -345,7 +350,8 @@ def install_backend_fakes(test_case) -> Backend:
     - 擷取模組（extraction.naver）的 Playwright 擷取函式換成擷取替身
     - httpx.AsyncClient 換成走替身傳輸層的用戶端
     - 系統暫存目錄（tempfile.tempdir）換成這個測試自己的暫存目錄：擷取 worker 每次執行都會清理並量測它，
-      流程測試不能碰到開發機真正的暫存目錄
+      流程測試不能碰到開發機真正的暫存目錄。這個暫存目錄一律建在模組匯入時記下的原本系統暫存目錄底下，
+      同一個測試呼叫好幾次也不會一層疊一層
     """
     events = EventLog()
     s3 = FakeS3(events)
@@ -357,9 +363,9 @@ def install_backend_fakes(test_case) -> Backend:
     # 擷取 worker 會吞掉替身的例外，所以在測試結束時再檢查一次（先註冊，會在 patcher 還原之後才執行）
     test_case.addCleanup(extraction.assert_all_arranged)
     images = FakeImageServer()
-    # 這個測試自己的暫存目錄：要在替換 tempfile.tempdir 之前先建好，否則它會建在被替換的位置；
-    # 清理先登記，會在 patcher 還原之後才執行
-    tmp_dir = tempfile.TemporaryDirectory()
+    # 這個測試自己的暫存目錄：這個暫存目錄一律建在模組匯入時記下的原本系統暫存目錄底下，
+    # 同一個測試呼叫好幾次也不會一層疊一層。清理先登記，會在 patcher 還原之後才執行
+    tmp_dir = tempfile.TemporaryDirectory(dir=SYSTEM_TEMPORARY_DIRECTORY)
     test_case.addCleanup(tmp_dir.cleanup)
 
     patchers = [mock.patch.object(_storage_s3, "_client", s3)]

@@ -8,13 +8,16 @@ API Gateway 送來的 HTTP 請求交給 handle_http_event，依事件的 routeKe
 - POST /api/photos：一般任務的提交入口，平台 1.3.1 起由 API Gateway 直接送來，
   請求規則、錯誤訊息與回應碼比照 Go 後端的 POST /api/photos/agent。
   這個模組只做請求檢查（本文、網址、Idempotency-Key）、呼叫 jobs.submission.submit_regular_job，
-  再把結果轉成 HTTP 回應與 submit_rejected 紀錄；建立任務與派送擷取 worker 的流程都在 jobs.submission
+  再把結果轉成 HTTP 回應與 submit_rejected 紀錄；請求檢查沒有通過時回 400，每一種失敗都有自己的錯誤代碼
+  （submission_request_errors.SubmissionRequestErrorCode）：回應的 error 是原本的說明加上「（錯誤代碼：N）」，
+  submit_rejected 紀錄多帶 error_code 與 error_meaning；
+  建立任務與派送擷取 worker 的流程都在 jobs.submission
   （dispatch_failure 紀錄也由它在派送失敗當下印，這裡不印），這裡不直接呼叫 jobs.api 與 workers，jobs.service 只為上面 GET 的 get 而匯入（只能用 get），
   由 tests/test_architecture_boundaries.py 看守。
   回應只帶 build_response 的標頭，不帶 Cache-Control。
 
-匯入的模組：helper、request_body、blog_url、data_models、jobs.errors、jobs.service、jobs.submission、response_builder、router
-與標準函式庫，不匯入 routes.packages，也不匯入 packager 與 extraction 底下的模組：
+匯入的模組：helper、request_body、blog_url、submission_request_errors、data_models、jobs.errors、jobs.service、
+jobs.submission、response_builder、router 與標準函式庫，不匯入 routes.packages，也不匯入 packager 與 extraction 底下的模組：
 任務服務只載入任務程式，這一點由 tests/test_architecture_boundaries.py 看守。
 """
 
@@ -34,6 +37,7 @@ from jobs import submission as job_submission
 from jobs.errors import JobConflictError, JobNotFoundError, MalformedJobError
 from response_builder import build_response
 from router import answer_by_route_key, path_parameter
+from submission_request_errors import SubmissionRequestErrorCode, submission_request_error_meaning
 
 # 任務路由的處理函式型別：接收 API Gateway 事件與 Lambda context，回傳 API Gateway 回應 dict
 _RouteHandler = Callable[[dict, Any], dict]
@@ -84,7 +88,8 @@ _WHITE_SPACE_CHARACTERS = (
 
 # 請求的整體格式無法處理時回給使用者的說明，狀態碼 400：Idempotency-Key 缺少或無效、本文缺少、過大、格式錯誤、
 # 有未知欄位、blog_url 型別不對，或本文被標成 base64。和 Go 後端的 requestFormatMessage 是同一句：
-# 使用者無法自行修正，只能重新整理頁面後再試，所以不可以要求使用者換網址
+# 使用者無法自行修正，只能重新整理頁面後再試，所以不可以要求使用者換網址。
+# 常數本身不帶錯誤代碼，回應時由路由在後面接上「（錯誤代碼：N）」
 _REQUEST_FORMAT_MESSAGE = "這次送出的內容無法處理，請重新整理頁面後再試一次。"
 
 # 暫時無法處理、稍後重試即可恢復時回給使用者的說明，狀態碼 503：Web 對 503 會自動重試，最後才顯示它。和 Go 後端的 serviceBusyMessage 是同一句
@@ -98,6 +103,17 @@ _REQUEST_CONFLICT_OTHER_ARTICLE_MESSAGE = "這次送出與先前另一篇文章�
 
 # 提交入口沒有受理請求（回 400、409 或 503）時，那一筆紀錄的事件名稱，和 Go 後端相同；欄位 reason 說明是哪一種情況
 _SUBMIT_REJECTED_EVENT = "submit_rejected"
+
+# 請求本文檢查回報的原因（request_body.RequestBodyProblem）對應的錯誤代碼：五個原因各有自己的代碼。
+# 查不到對應的原因不會被默默放行，_read_submitted_blog_url 會拋出 RuntimeError 讓這次呼叫以函式錯誤結束，
+# 所以 request_body 日後新增原因卻忘了在這裡補代碼時，會馬上被發現，不會讓有問題的本文被當成合格
+_ERROR_CODE_BY_BODY_PROBLEM: dict[request_body.RequestBodyProblem, SubmissionRequestErrorCode] = {
+    request_body.RequestBodyProblem.NOT_JSON: SubmissionRequestErrorCode.BODY_NOT_JSON,
+    request_body.RequestBodyProblem.TRAILING_DATA: SubmissionRequestErrorCode.BODY_TRAILING_DATA,
+    request_body.RequestBodyProblem.TEXT_NOT_ENCODABLE: SubmissionRequestErrorCode.TEXT_NOT_ENCODABLE,
+    request_body.RequestBodyProblem.NOT_OBJECT: SubmissionRequestErrorCode.BODY_NOT_OBJECT,
+    request_body.RequestBodyProblem.MEMBER_NAME_REPEATED: SubmissionRequestErrorCode.MEMBER_NAME_REPEATED,
+}
 
 
 class _SubmitRejectedReason(StrEnum):
@@ -120,17 +136,20 @@ class _SubmitRejectedReason(StrEnum):
 
 
 class _InvalidSubmissionRequest(Exception):
-    """提交的請求沒有通過檢查：帶著要回給使用者的 400 說明，由 POST /api/photos 的處理函式攔下並回應"""
+    """提交的請求沒有通過檢查：帶著 400 的說明與這一種失敗的錯誤代碼，由 POST /api/photos 的處理函式攔下並回應"""
 
-    def __init__(self, message: str):
-        """建立例外並記下要回給使用者的說明
+    def __init__(self, message: str, error_code: SubmissionRequestErrorCode):
+        """建立例外並記下要回給使用者的說明與錯誤代碼
 
         Args:
-            message (str): 回給使用者的白話說明，不含使用者送來的任何文字
+            message (str): 回給使用者的白話說明（不含「（錯誤代碼：N）」，那一段由處理函式接上），不含使用者送來的任何文字
+            error_code (SubmissionRequestErrorCode): 這一種失敗的錯誤代碼，回應與 submit_rejected 紀錄都會用它
         """
         super().__init__(message)
-        # 要回給使用者的白話說明
+        # 要回給使用者的白話說明，還沒有接上錯誤代碼
         self.message = message
+        # 這一種失敗的錯誤代碼
+        self.error_code = error_code
 
 
 @dataclass(frozen=True)
@@ -214,40 +233,62 @@ def _handle_job_status(event: dict, context: Any) -> dict:
 def _read_submitted_blog_url(event: dict) -> str | None:
     """檢查請求本文，取出使用者送來的 blog_url（還沒有檢查它是不是單篇文章的網址）
 
-    依序檢查，任何一項不合格就拋出 _InvalidSubmissionRequest（請求格式錯誤的說明）：
-    本文沒有標成 base64、本文存在而且是字串、以 UTF-8 計算最多 16384 位元組、
-    通過 request_body.read_request_body 的嚴格檢查（合法的 JSON 物件，沒有 NaN 與無法編碼的字元）、
-    除了 blog_url 沒有其他欄位、blog_url 有的話必須是字串或 null。
+    依序檢查，第一個不合格的項目就拋出 _InvalidSubmissionRequest，帶請求格式的說明與那一項自己的錯誤代碼
+    （SubmissionRequestErrorCode）：
+    1. 本文標成 base64（BODY_BASE64_UNUSABLE）；
+    2. 本文不是字串，或是空字串（BODY_MISSING）；
+    3. 本文文字本身含落單的代理字元，無法以 UTF-8 編碼（TEXT_NOT_ENCODABLE）；
+    4. 以 UTF-8 計算超過 16384 位元組（BODY_TOO_LARGE）；
+    5. request_body.inspect_request_body 的嚴格檢查沒有通過（重複的成員名稱也不合格、數字讀成精確的十進位數），
+       依它回報的原因對照 _ERROR_CODE_BY_BODY_PROBLEM：不是合法的 JSON（BODY_NOT_JSON）、第一個值後面還有多餘的資料
+       （BODY_TRAILING_DATA）、JSON 跳脫寫成的落單代理字元（TEXT_NOT_ENCODABLE）、最外層不是物件（BODY_NOT_OBJECT）、
+       任何一層物件有重複的成員名稱（MEMBER_NAME_REPEATED）；
+    6. 最外層有 blog_url 以外的成員（MEMBER_NOT_ALLOWED）；
+    7. blog_url 有的話必須是字串或 null，數字、布林值、陣列、物件都不合格（BLOG_URL_NOT_STRING）。
+    這個函式不產生文章網址（BLOG_URL_MISSING、BLOG_URL_INVALID）與 Idempotency-Key 的代碼，那兩種由後面的步驟負責。
 
     Args:
         event (dict): API Gateway 事件
 
     Returns:
-        str | None: 使用者送來的 blog_url；沒有這個欄位或是 null 時是 None
+        str | None: 使用者送來的 blog_url；沒有這個成員或是 null 時是 None
 
     Raises:
         _InvalidSubmissionRequest: 本文沒有通過上面任何一項檢查
+        RuntimeError: request_body 回報了 _ERROR_CODE_BY_BODY_PROBLEM 沒有對應代碼的原因，或沒有原因卻也沒有內容；
+            都是程式有誤，不猜測、不放行，讓這次呼叫以函式錯誤結束
     """
-    # 本文被標成 base64 就不解碼，直接當成格式錯誤：Web 只送小寫欄位名稱的文字本文
+    # 本文被標成 base64 就不解碼，直接拒絕：Web 只送小寫欄位名稱的文字本文
     if event.get("isBase64Encoded"):
-        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE)
+        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE, SubmissionRequestErrorCode.BODY_BASE64_UNUSABLE)
     text = event.get("body")
     if not isinstance(text, str) or text == "":
-        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE)
-    # 以 UTF-8 的位元組數計算大小；含落單的代理字元（無法以 UTF-8 編碼）的本文沒有大小可算，一樣是格式錯誤
+        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE, SubmissionRequestErrorCode.BODY_MISSING)
+    # 以 UTF-8 的位元組數計算大小；含落單的代理字元（無法以 UTF-8 編碼）的本文沒有大小可算，大小是 None，
+    # 先回無法編碼的代碼，排在大小檢查之前，所以又大又含落單代理字元的本文回的是無法編碼
     try:
         size = len(text.encode("utf-8"))
     except UnicodeEncodeError:
         size = None
-    if size is None or size > _MAX_REQUEST_BODY_BYTES:
-        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE)
+    if size is None:
+        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE, SubmissionRequestErrorCode.TEXT_NOT_ENCODABLE)
+    if size > _MAX_REQUEST_BODY_BYTES:
+        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE, SubmissionRequestErrorCode.BODY_TOO_LARGE)
 
-    body = request_body.read_request_body(event)
-    if body is None or any(name != _BLOG_URL_FIELD for name in body):
-        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE)
+    inspection = request_body.inspect_request_body(event, reject_duplicate_member_names=True, numbers_as_decimal=True)
+    if inspection.problem is not None:
+        body_error_code = _ERROR_CODE_BY_BODY_PROBLEM.get(inspection.problem)
+        if body_error_code is None:
+            raise RuntimeError(f"請求本文檢查回報了沒有對應錯誤代碼的原因：{inspection.problem!r}")
+        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE, body_error_code)
+    body = inspection.body
+    if body is None:
+        raise RuntimeError("請求本文檢查沒有回報原因，卻也沒有讀出內容")
+    if any(name != _BLOG_URL_FIELD for name in body):
+        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE, SubmissionRequestErrorCode.MEMBER_NOT_ALLOWED)
     submitted_blog_url = body.get(_BLOG_URL_FIELD)
     if submitted_blog_url is not None and not isinstance(submitted_blog_url, str):
-        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE)
+        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE, SubmissionRequestErrorCode.BLOG_URL_NOT_STRING)
     return submitted_blog_url
 
 
@@ -263,26 +304,22 @@ def _is_idempotency_key_name(header_name: Any) -> bool:
     return isinstance(header_name, str) and header_name.translate(_ASCII_LOWERCASE_TABLE) == _IDEMPOTENCY_KEY_HEADER
 
 
-def _read_job_id(event: dict) -> str | None:
-    """取出 Idempotency-Key 標頭，檢查它是 UUID，回傳小寫的 UUID，也就是任務的 job_id
+def _normalize_idempotency_key(value: Any) -> str | None:
+    """把 Idempotency-Key 標頭的值整理成小寫的 UUID；不合格時回傳 None
 
-    標頭必須剛好有一個（名稱不分大小寫，兩個名稱只差大小寫也算兩個），值去掉前後空白之後必須是標準寫法的 UUID
-    （8-4-4-4-12，十六進位字元大小寫都接受），版本數字是 1 到 8，變體數字是 8、9、a 或 b。
-    多個值（API Gateway 把重複的標頭以逗號接起來）、空字串、不是字串的值，都不合格。
+    值必須是字串，去掉前後空白之後必須是標準寫法的 UUID（8-4-4-4-12，十六進位字元大小寫都接受），
+    版本數字是 1 到 8，變體數字是 8、9、a 或 b。多個值（API Gateway 把重複的標頭以逗號接起來）、空字串、
+    只有空白、不是字串的值，都不合格。
 
     Args:
-        event (dict): API Gateway 事件；headers 不是物件（缺少或型別不對）時視同沒有標頭
+        value (Any): 標頭的值；JSON 的值可以是任何型別，不是字串的一律不合格
 
     Returns:
-        str | None: 小寫的 UUID；標頭不合格時是 None
+        str | None: 小寫的 UUID；不合格時是 None
     """
-    headers = event.get("headers")
-    if not isinstance(headers, dict):
+    if not isinstance(value, str):
         return None
-    values = [value for name, value in headers.items() if _is_idempotency_key_name(name)]
-    if len(values) != 1 or not isinstance(values[0], str):
-        return None
-    candidate = values[0].strip(_WHITE_SPACE_CHARACTERS)
+    candidate = value.strip(_WHITE_SPACE_CHARACTERS)
     if _UUID_PATTERN.fullmatch(candidate) is None:
         return None
     # 通過上面的比對之後，字串只剩 ASCII 的十六進位字元與連字號，轉小寫不會有意外
@@ -294,10 +331,44 @@ def _read_job_id(event: dict) -> str | None:
     return job_id
 
 
+def _read_job_id(event: dict) -> str:
+    """取出 Idempotency-Key 標頭，檢查它是 UUID，回傳小寫的 UUID，也就是任務的 job_id
+
+    標頭必須剛好有一個（名稱不分大小寫，兩個名稱只差大小寫也算兩個），值去掉前後空白之後必須是標準寫法的 UUID
+    （規則見 _normalize_idempotency_key）。不合格時依分界回不同的錯誤代碼：
+    標頭的數量不是剛好一個（沒有、或有兩個以上，headers 缺少或不是物件也算沒有）是 IDEMPOTENCY_KEY_MISSING_OR_REPEATED；
+    剛好一個、但它的值不合格（空值、只有空白、不是字串、不是標準寫法的 UUID、版本或變體數字不對）是 IDEMPOTENCY_KEY_NOT_UUID。
+
+    Args:
+        event (dict): API Gateway 事件；headers 不是物件（缺少或型別不對）時視同沒有標頭
+
+    Returns:
+        str: 小寫的 UUID
+
+    Raises:
+        _InvalidSubmissionRequest: 標頭不合格，說明是請求格式的說明，代碼是 2031 或 2032
+    """
+    headers = event.get("headers")
+    # 名稱是 Idempotency-Key 的標頭的值；headers 不是物件時視同沒有標頭，一個都沒有
+    values: list[Any] = []
+    if isinstance(headers, dict):
+        values = [value for name, value in headers.items() if _is_idempotency_key_name(name)]
+    if len(values) != 1:
+        raise _InvalidSubmissionRequest(
+            _REQUEST_FORMAT_MESSAGE, SubmissionRequestErrorCode.IDEMPOTENCY_KEY_MISSING_OR_REPEATED
+        )
+    job_id = _normalize_idempotency_key(values[0])
+    if job_id is None:
+        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE, SubmissionRequestErrorCode.IDEMPOTENCY_KEY_NOT_UUID)
+    return job_id
+
+
 def _parse_submission_request(event: dict) -> _SubmissionRequest:
-    """依序檢查提交的請求：本文 → 文章網址 → Idempotency-Key，第一個不合格的項目決定回給使用者的說明
+    """依序檢查提交的請求：本文 → 文章網址 → Idempotency-Key，第一個不合格的項目決定回給使用者的說明與錯誤代碼
 
     順序和 Go 後端相同：文章網址排在 Idempotency-Key 之前，所以兩者都不合格時，使用者看到的是請貼上單篇文章網址的說明。
+    文章網址的兩種失敗：沒有 blog_url 成員或它是 null 是 BLOG_URL_MISSING，字串但不是單篇 Naver 文章的網址
+    （含空字串、只有空白）是 BLOG_URL_INVALID。
 
     Args:
         event (dict): API Gateway 事件
@@ -306,29 +377,34 @@ def _parse_submission_request(event: dict) -> _SubmissionRequest:
         _SubmissionRequest: 小寫的 job_id 與正規化後的文章網址
 
     Raises:
-        _InvalidSubmissionRequest: 請求不合格；本文與 Idempotency-Key 不合格是請求格式說明，文章網址不合格是請貼上網址的說明
+        _InvalidSubmissionRequest: 請求不合格；本文與 Idempotency-Key 不合格是請求格式說明，文章網址不合格是請貼上網址的說明，
+            每一種都帶自己的錯誤代碼
     """
     submitted_blog_url = _read_submitted_blog_url(event)
+    if submitted_blog_url is None:
+        raise _InvalidSubmissionRequest(BLOG_URL_REJECTED_MESSAGE, SubmissionRequestErrorCode.BLOG_URL_MISSING)
     blog_url = normalize_blog_url(submitted_blog_url)
     if blog_url is None:
-        raise _InvalidSubmissionRequest(BLOG_URL_REJECTED_MESSAGE)
+        raise _InvalidSubmissionRequest(BLOG_URL_REJECTED_MESSAGE, SubmissionRequestErrorCode.BLOG_URL_INVALID)
     job_id = _read_job_id(event)
-    if job_id is None:
-        raise _InvalidSubmissionRequest(_REQUEST_FORMAT_MESSAGE)
     return _SubmissionRequest(job_id=job_id, blog_url=blog_url)
 
 
-def _log_submit_rejected(status_code: int, reason: _SubmitRejectedReason, job_id: str | None, **fields: str) -> None:
+def _log_submit_rejected(
+    status_code: int, reason: _SubmitRejectedReason, job_id: str | None, **fields: str | int
+) -> None:
     """印一行 submit_rejected 紀錄：提交入口沒有受理請求（400、409，或任務服務回了錯誤代號的 503）的技術原因
 
     經 helper.log_event 印成純 JSON，不受 DEBUG_MODE 控制，欄位名稱與 reason 的值都和 Go 後端相同。
-    紀錄只有狀態碼、原因分類與任務服務的操作與錯誤代號，不含使用者送來的網址、函式名稱、ARN 或帳號 ID。
+    紀錄只有狀態碼、原因分類、請求檢查失敗的錯誤代碼與說明，以及任務服務的操作與錯誤代號，
+    不含使用者送來的網址、函式名稱、ARN 或帳號 ID。
 
     Args:
         status_code (int): 回給使用者的 HTTP 狀態碼
         reason (_SubmitRejectedReason): 沒有受理的原因
         job_id (str | None): 已經通過檢查的任務 ID；請求還沒通過檢查時是 None，紀錄就沒有 job_id 欄位
-        **fields (str): 這個原因才有的額外欄位（job_service_operation 與 job_service_outcome）
+        **fields (str | int): 這個原因才有的額外欄位：任務服務出錯時是字串的 job_service_operation 與 job_service_outcome；
+            請求檢查失敗的 400 是整數的 error_code（JSON 裡是數字，不是文字）與字串的 error_meaning
     """
     entry: dict[str, Any] = {"event": _SUBMIT_REJECTED_EVENT}
     if job_id is not None:
@@ -340,16 +416,17 @@ def _log_submit_rejected(status_code: int, reason: _SubmitRejectedReason, job_id
 
 
 def _rejected_response(
-    status_code: int, message: str, reason: _SubmitRejectedReason, job_id: str | None, **fields: str
+    status_code: int, message: str, reason: _SubmitRejectedReason, job_id: str | None, **fields: str | int
 ) -> dict:
     """印一行 submit_rejected 紀錄，再回傳只帶白話說明的錯誤回應
 
     Args:
         status_code (int): HTTP 狀態碼
-        message (str): 回給使用者的白話說明
+        message (str): 回給使用者的白話說明；請求檢查失敗的 400 已經接上「（錯誤代碼：N）」
         reason (_SubmitRejectedReason): 沒有受理的原因
         job_id (str | None): 已經通過檢查的任務 ID；還沒通過檢查時是 None
-        **fields (str): 這個原因才有的額外紀錄欄位
+        **fields (str | int): 這個原因才有的額外紀錄欄位，原樣交給 _log_submit_rejected：
+            字串的 job_service_operation 與 job_service_outcome，或整數的 error_code 加字串的 error_meaning
 
     Returns:
         API Gateway 回應 dict
@@ -405,7 +482,9 @@ def _handle_regular_job_submission(event: dict, context: Any) -> dict:
     """處理 POST /api/photos：檢查請求、提交一般任務，依結果回應
 
     請求依序檢查本文、文章網址、Idempotency-Key（見 _parse_submission_request），不合格回 400，
-    這時不呼叫任何任務操作、不呼叫任何 Lambda 函式，只印一行 reason 是 invalid_request 的 submit_rejected。
+    回應的 error 是原本的說明加上「（錯誤代碼：N）」，N 是那一種失敗自己的代碼（SubmissionRequestErrorCode 的數值）。
+    這時不呼叫任何任務操作、不呼叫任何 Lambda 函式，只印一行 reason 是 invalid_request 的 submit_rejected，
+    多帶 error_code（整數）與 error_meaning（那個代碼的白話說明）。409 與 503 的紀錄不帶這兩個欄位。
     通過之後交給 jobs.submission.submit_regular_job（它先讀 EXTRACTION_FUNCTION_NAME，沒設定就拋出 RuntimeError，
     這次呼叫以函式錯誤結束），再把結果轉成回應（見 _submission_response）。
     其他錯誤（例如 S3 的 AccessDenied）不攔截，讓這次呼叫以函式錯誤結束。
@@ -420,7 +499,16 @@ def _handle_regular_job_submission(event: dict, context: Any) -> dict:
     try:
         request = _parse_submission_request(event)
     except _InvalidSubmissionRequest as invalid:
-        return _rejected_response(400, invalid.message, _SubmitRejectedReason.INVALID_REQUEST, None)
+        # 錯誤代碼的數值：回應訊息與紀錄都用整數，紀錄的 error_code 在 JSON 裡才是數字
+        error_code_value = int(invalid.error_code)
+        return _rejected_response(
+            400,
+            f"{invalid.message}（錯誤代碼：{error_code_value}）",
+            _SubmitRejectedReason.INVALID_REQUEST,
+            None,
+            error_code=error_code_value,
+            error_meaning=submission_request_error_meaning(error_code_value),
+        )
     submission = job_submission.submit_regular_job(request.job_id, request.blog_url)
     return _submission_response(request.job_id, submission)
 
