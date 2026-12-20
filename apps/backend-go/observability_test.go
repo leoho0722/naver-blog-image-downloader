@@ -246,6 +246,7 @@ func TestCountSelectionDifferences(t *testing.T) {
 // 使用固定的事件名稱、欄位名稱與紀錄層級，沒有值的欄位不會輸出。
 func TestLogRecordsUseDocumentedFieldNames(t *testing.T) {
 	logger, logs := newCapturedLogs()
+	// jobID 是這個測試寫出的每一筆紀錄共用的任務 ID。
 	const jobID = "00000000-0000-4000-8000-0000000000aa"
 	const (
 		// rejectedCallAttempts 是 API 錯誤那筆呼叫紀錄的請求次數（含重試）。

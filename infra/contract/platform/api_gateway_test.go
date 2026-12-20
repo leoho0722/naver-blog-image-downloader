@@ -454,6 +454,7 @@ func TestAPIGatewayReferenceOnlyFunctionalConditions(t *testing.T) {
 // 標頭的 idempotency-key 是加入 AI 路由時才多允許的 (見 TestAPIGatewayProductionCorsAnswersAiPreflight)，
 // 來源是限縮正式 CORS 時才從任何來源改成 GitHub Pages 網站的來源 (見 TestAPIGatewayProductionCorsRefusesOtherOrigins)，其餘都是盤點結果。
 func TestAPIGatewayProductionApi(t *testing.T) {
+	// what 是失敗訊息裡指出受檢資源的名稱。
 	const what = "正式 API"
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
 	api := view.properties(t, httpAPIID)
@@ -474,6 +475,7 @@ func TestAPIGatewayProductionApi(t *testing.T) {
 // TestAPIGatewayTestEnvironmentApi 確認測試 HTTP API：名稱由 stack 名稱衍生 (不寫死)、描述、Environment 標籤，
 // CORS 的來源取自受保護的網頁來源參數 (不寫在模板)、方法是 GET 與 POST (GET 給任務查詢與打包狀態查詢)、標頭含 idempotency-key。
 func TestAPIGatewayTestEnvironmentApi(t *testing.T) {
+	// what 是失敗訊息裡指出受檢資源的名稱。
 	const what = "測試 API"
 	view := loadAPIGateway(t, apiGatewayStackTest, map[string]string{"WebOrigin": fakeWebOrigin})
 	api := view.properties(t, httpAPIID)
@@ -503,6 +505,7 @@ func TestAPIGatewayTestEnvironmentApi(t *testing.T) {
 // 沒給網頁來源 (不傳，或傳空字串) 時，API 的屬性裡沒有 CorsConfiguration，不會送出內容是空字串的來源；
 // 給了網頁來源時，AllowOrigins 剛好只有那個來源；正式環境有固定來源，沒給網頁來源也照樣設定 CORS。
 func TestAPIGatewayOmitsCorsWithoutWebOrigin(t *testing.T) {
+	// what 是失敗訊息裡指出受檢資源的名稱。
 	const what = "測試 API"
 	withoutOrigin := []struct {
 		// name 是案例的說明，也是子測試的名稱。
@@ -580,6 +583,7 @@ func TestAPIGatewayProductionCorsAnswersAiPreflight(t *testing.T) {
 // 瀏覽器不預檢的簡單 GET 請求 (沒有自訂標頭) 是否拿到 access-control-allow-origin 是 API Gateway 的行為，需要真實部署才能觀察，
 // 這裡只檢查模板設定的來源。
 func TestAPIGatewayProductionCorsCoversPythonRoutes(t *testing.T) {
+	// what 是失敗訊息裡指出受檢設定的名稱。
 	const what = "正式 API 的 CorsConfiguration"
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
 	cors := mustObject(t, what, mustDig(t, "正式 API", view.properties(t, httpAPIID), "CorsConfiguration"))
@@ -658,6 +662,7 @@ func TestAPIGatewayProductionCorsRefusesOtherOrigins(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			caseView := loadAPIGateway(t, apiGatewayStackProd, tc.extra)
+			// what 是失敗訊息裡指出受檢設定的名稱。
 			const what = "正式 API 的 CorsConfiguration"
 			cors := mustObject(t, what, mustDig(t, "正式 API", caseView.properties(t, httpAPIID), "CorsConfiguration"))
 
@@ -964,6 +969,7 @@ func TestAPIGatewayRoutesAreSelfConsistent(t *testing.T) {
 // stage 預設設定只有開啟詳細指標 (沒有預設節流)，並帶 Environment 標籤，屬性不多也不少；
 // 多出來的只有 RouteSettings 一項，內容見 TestAPIGatewayThrottlesOnlyTheAiRoute。
 func TestAPIGatewayProductionStage(t *testing.T) {
+	// what 是失敗訊息裡指出受檢 stage 的名稱。
 	const what = "正式 stage"
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
 	stage := view.properties(t, apiStageID)
@@ -984,6 +990,7 @@ func TestAPIGatewayProductionStage(t *testing.T) {
 // 整個 stage 節流為每秒 2 個請求、突發 5 個 (寫在模板)，並帶 Environment 標籤；
 // 屬性不多也不少，所以沒有 RouteSettings (測試維持整個 stage 節流，不另外對個別路由設定)。
 func TestAPIGatewayTestEnvironmentStage(t *testing.T) {
+	// what 是失敗訊息裡指出受檢 stage 的名稱。
 	const what = "測試 stage"
 	view := loadAPIGateway(t, apiGatewayStackTest, nil)
 	stage := view.properties(t, apiStageID)
@@ -1012,6 +1019,7 @@ func TestAPIGatewayTestEnvironmentStage(t *testing.T) {
 // 兩個節流條件各自只在一個環境成立。
 // 超過限制的請求收到 HTTP 429 是 API Gateway 的行為，需要真實部署才能觀察，這裡只檢查模板。
 func TestAPIGatewayThrottlesOnlyTheAiRoute(t *testing.T) {
+	// prodWhat 是失敗訊息裡指出正式 stage 的名稱。
 	const prodWhat = "正式 stage"
 	prodView := loadAPIGateway(t, apiGatewayStackProd, nil)
 	prodStage := prodView.properties(t, apiStageID)

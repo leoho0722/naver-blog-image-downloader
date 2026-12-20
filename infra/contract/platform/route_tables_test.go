@@ -144,6 +144,7 @@ func readRouteImport(view *environmentView, environment, routeID string) (string
 // 一般寫法與帶行尾註解、空白行、註解行的寫法都要取出正確的路由鍵 (依出現順序)；
 // 找不到區塊、區塊沒有鍵、沒有結束的 }、拿常數當鍵都要回傳錯誤，錯誤訊息要寫出檔案、行號 (讀不出來的那一行)，並提醒要同步這個測試。
 func TestReadRouteTableKeys(t *testing.T) {
+	// path 是假的檔案路徑，只用在讀取結果與失敗訊息裡標示來源。
 	const path = "apps/backend/src/routes/sample.py"
 	cases := []struct {
 		// name 是案例的說明，也是子測試的名稱。

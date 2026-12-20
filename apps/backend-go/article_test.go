@@ -309,7 +309,9 @@ func TestParserReadsMobilePageWhenDesktopFrameDoesNotMatch(t *testing.T) {
 		// logNo 是這個測試使用的假文章編號。
 		logNo = "224238392240"
 	)
+	// otherPostFrame 是指向另一篇文章（other-blog）的 mainFrame 來源，用在 mainFrame 不符的情況。
 	const otherPostFrame = "https://blog.naver.com/PostView.naver?blogId=other-blog&logNo=224238399999"
+	// ownFrame 是指向同一篇文章的 mainFrame 來源，用在 mainFrame 重複與缺少來源的情況。
 	const ownFrame = "https://blog.naver.com/PostView.naver?blogId=mobile-blog&logNo=224238392240"
 	cases := []struct {
 		// name 是這個情境的說明，也是子測試的名稱。
@@ -345,6 +347,7 @@ func TestParserReadsMobilePageWhenDesktopFrameDoesNotMatch(t *testing.T) {
 			if err != nil {
 				t.Fatalf("建立測試文章網址失敗：%v", err)
 			}
+			// mobileURL 是同一篇文章的手機版網址，桌面版的 mainFrame 不符時改讀這裡。
 			const mobileURL = "https://m.blog.naver.com/mobile-blog/224238392240"
 			articleResponses := map[string]parserHTTPResponse{
 				canonicalURL:          parserResponse(http.StatusOK, "text/html; charset=utf-8", testCase.desktopBody),
@@ -382,7 +385,9 @@ func TestParserReadsMobilePageWhenDesktopFrameDoesNotMatch(t *testing.T) {
 // 桌面版的情況下不會改讀手機版，也不會請求圖片。
 // spectra-scenario: backend-ai-photo-parser / Distinguish an empty article from a failed read
 func TestParserFailsWhenArticleUrlBelongsToAnotherPost(t *testing.T) {
+	// otherPostURL 是桌面版轉址過去的另一篇文章的網址。
 	const otherPostURL = "https://blog.naver.com/other-blog/224238399999"
+	// mobileURL 是原文章的手機版網址；轉到別篇時不應改讀它。
 	const mobileURL = "https://m.blog.naver.com/redirect-blog/224238392241"
 	photo := parserImageURL("article/redirect-post.jpg", "w400", "redirect-post")
 

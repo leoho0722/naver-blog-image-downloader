@@ -171,6 +171,7 @@ func TestResolveAnthropicAPIKeyRejectsUnusableSecret(t *testing.T) {
 // TestResolveAnthropicAPIKeyReportsSecretReadFailure 驗證暫時讀不到 secret 時（沒有 AWS 錯誤代碼的一般錯誤、回應為空、
 // 建立用戶端失敗、context 已取消、沒有回應而逾時）回傳 secret_read_failed 分類，且不外洩底層錯誤細節或金鑰。
 func TestResolveAnthropicAPIKeyReportsSecretReadFailure(t *testing.T) {
+	// leakedDetail 是藏在底層錯誤裡的文字，測試要確認它不會出現在回傳的錯誤裡。
 	const leakedDetail = "leaked-api-error-detail"
 	env := envFrom(map[string]string{"ANTHROPIC_SECRET_ARN": testSecretARN})
 
@@ -226,6 +227,7 @@ func TestResolveAnthropicAPIKeyReportsSecretReadFailure(t *testing.T) {
 // 限流、服務端錯誤、無法辨識的代碼、沒有錯誤代碼的一般錯誤與逾時，維持暫時性的 secret_read_failed。
 // 錯誤被層層包起來時也要能判斷；兩種分類的錯誤文字都不含 AWS 回傳的說明。
 func TestResolveAnthropicAPIKeyClassifiesReadErrorsByAWSErrorCode(t *testing.T) {
+	// leakedDetail 是 AWS 錯誤說明裡的文字，測試要確認兩種分類的錯誤文字都不含它。
 	const leakedDetail = "leaked-aws-error-detail"
 	// awsError 建立帶指定錯誤代碼的 AWS 錯誤，說明文字內含 leakedDetail，用來確認不會外洩。
 	awsError := func(code string) error {

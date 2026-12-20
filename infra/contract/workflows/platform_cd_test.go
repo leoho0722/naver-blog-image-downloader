@@ -552,6 +552,7 @@ func TestPlatformCDConcurrencyGroupIsIndependent(t *testing.T) {
 // 合格時誤用 Backend CD 或 Backend Go CD 的 group (兩條發版線會共用同一個 group)、不合格時也用 platform-cd，或固定字串都不通過。
 func TestPlatformCDGroupProblems(t *testing.T) {
 	conditions := strings.Join(mainPushSourceClauses, " && ")
+	// skipped 是不合格的 run 使用的 concurrency group，帶 github.run_id，每次 run 都不同。
 	const skipped = "format('platform-cd-skipped-{0}', github.run_id)"
 
 	cases := []backendCDGroupCase{

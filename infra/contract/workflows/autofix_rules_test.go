@@ -273,8 +273,11 @@ type autofixFallbackCase struct {
 // 條件只排除 push (舊寫法，fork 的 PR 不會失敗)、缺少或換成別的檢查條件、多一段條件、它不是最後一個步驟、
 // 沒有 exit 1 (含 exit 0、exit 1 後面還有指令、有條件的 exit 1)、設了 continue-on-error、完全沒有步驟都不通過。
 func TestAutofixFallbackProblems(t *testing.T) {
+	// pythonFailure 是 Backend CI 判斷 Ruff 檢查有問題的條件。
 	const pythonFailure = "(steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure')"
+	// goFailure 是 Backend Go CI 判斷 gofmt 檢查有問題的條件。
 	const goFailure = "steps.gofmt_check.outcome == 'failure'"
+	// failRun 是失敗步驟正確的 run：印出錯誤後以 exit 1 結束。
 	const failRun = "echo \"::error::這次不會自動修正，請修正後重新提交\"\nexit 1"
 	pythonFallback := stepView{Name: "Fail if Ruff issues cannot be auto-fixed", If: pythonFailure + " && " + cannotAutofixClause, Run: failRun}
 	goFallback := stepView{Name: "Fail if unformatted and cannot be auto-fixed", If: goFailure + " &&\n  " + cannotAutofixClause, Run: failRun}
@@ -340,11 +343,16 @@ type needsOutputCase struct {
 // 寫成 == true、!= 'false'、== 'false'、名稱只是前綴相同、整段被括號與 || 包起來、沒有輸出這一段、沒有 if 都不通過。
 func TestNeedsOutputConditionProblems(t *testing.T) {
 	const (
+		// pythonCondition 是 Backend CI 修正 job 正確的 if 條件。
 		pythonCondition = "github.event_name == 'pull_request' &&\n  github.event.pull_request.head.repo.full_name == github.repository &&\n  needs.lint.outputs.issues_found == 'true'"
-		goCondition     = "github.event_name == 'pull_request' &&\n  github.event.pull_request.head.repo.full_name == github.repository &&\n  needs.format.outputs.format_failed == 'true'"
-		wantMissing     = "缺少剛好一段"
-		wantUndeclared  = "沒有宣告輸出"
-		wantNoIf        = "沒有 if 條件"
+		// goCondition 是 Backend Go CI 修正 job 正確的 if 條件。
+		goCondition = "github.event_name == 'pull_request' &&\n  github.event.pull_request.head.repo.full_name == github.repository &&\n  needs.format.outputs.format_failed == 'true'"
+		// wantMissing 是缺少 needs 輸出那一段條件時，說明裡必須出現的文字。
+		wantMissing = "缺少剛好一段"
+		// wantUndeclared 是引用的輸出在檢查 job 沒有宣告時，說明裡必須出現的文字。
+		wantUndeclared = "沒有宣告輸出"
+		// wantNoIf 是修正 job 沒有 if 時，說明裡必須出現的文字。
+		wantNoIf = "沒有 if 條件"
 	)
 	declared := []string{"issues_found"}
 	cases := []needsOutputCase{
@@ -397,7 +405,9 @@ func TestNeedsOutputConditionProblems(t *testing.T) {
 // 不論它接在 &&、換行、反斜線接續或 if 區塊後面，也不論是 run 的指令或 with 底下的輸入 (例如 action 的 args)；
 // 沒帶、--no-unsafe-fixes (關閉)、--config-file 這類只是開頭相同的其他選項、引號內整段說明文字 (提到 --unsafe-fixes 或 --config)、註解行、沒有任何步驟都通過。
 func TestUnsafeFixesProblems(t *testing.T) {
+	// wantUnsafe 是帶了 --unsafe-fixes 時，說明裡必須出現的文字。
 	const wantUnsafe = "--unsafe-fixes"
+	// wantConfig 是帶了 --config 時，說明裡必須出現的文字。
 	const wantConfig = "帶了 --config"
 	cases := []stepProblemCase{
 		{"沒有任何步驟", nil, ""},
@@ -491,10 +501,14 @@ type setupCacheCase struct {
 // 輸入名稱不對 (setup-go 寫 enable-cache) 都不通過。
 func TestSetupCacheProblems(t *testing.T) {
 	const (
+		// uvPrefix 是 setup-uv 的 action 名稱前綴 (含 @)。
 		uvPrefix = "astral-sh/setup-uv@"
-		uvKey    = "enable-cache"
+		// uvKey 是 setup-uv 開關快取的輸入名稱。
+		uvKey = "enable-cache"
+		// goPrefix 是 setup-go 的 action 名稱前綴 (含 @)。
 		goPrefix = "actions/setup-go@"
-		goKey    = "cache"
+		// goKey 是 setup-go 開關快取的輸入名稱。
+		goKey = "cache"
 	)
 	uvOff := stepView{Name: "Set up uv", Uses: "astral-sh/setup-uv@v10.4.2", With: map[string]string{"working-directory": "apps/backend", "enable-cache": "false"}}
 	goOff := stepView{Name: "Set up Go", Uses: "actions/setup-go@v6", With: map[string]string{"go-version-file": "apps/backend-go/go.mod", "cache": "false"}}

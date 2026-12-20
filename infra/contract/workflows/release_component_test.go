@@ -539,7 +539,9 @@ func requireBash32RunStep(t *testing.T, step stepView, forbidJQ bool) {
 	}
 	if forbidJQ {
 		forbidden = append(forbidden, struct {
+			// words 是要找的指令字詞。
 			words []string
+			// shown 是失敗訊息裡顯示的寫法。
 			shown string
 		}{[]string{"jq"}, "jq"})
 	}

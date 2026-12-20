@@ -1542,7 +1542,9 @@ func TestDeployComponentWorkflowWarnsWhenMainVersionUnreleased(t *testing.T) {
 	}
 
 	// 流程：main 的版號讀得到而且是三段版號才檢查 tag，否則走 else 輸出「無法確認」；兩個 if 的寫法固定，讓下面的分支判斷有依據
+	// mainVersionHeader 是讀取 main 的版號、確認是三段版號的 if 開頭。
 	const mainVersionHeader = `if MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version) && [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then`
+	// missingTagHeader 是確認 main 的版號還沒有 tag 的 if 開頭。
 	const missingTagHeader = `if ! git rev-parse --verify --quiet "refs/tags/${MAIN_TAG}" >/dev/null; then`
 	versionBlock, outside, found := shellIfBlock(warn.Run, mainVersionHeader)
 	if !found {

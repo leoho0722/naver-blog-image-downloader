@@ -653,15 +653,25 @@ type privateKeyCase struct {
 // 任何 job 或 workflow 層級整包取用 secrets (toJSON(secrets)、format 的參數、單獨寫、括號包起來、secrets.*、用運算式當索引的動態取用，修正 job 也一樣)、
 // 任何 job 寫 secrets: inherit 都不通過。
 func TestPrivateKeyReferenceProblems(t *testing.T) {
+	// key 是以名稱引用私鑰的寫法。
 	const key = "${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}"
+	// keyCheck 是確認私鑰不是空字串的寫法，也算以名稱引用。
 	const keyCheck = "${{ secrets.AUTOFIX_APP_PRIVATE_KEY != '' }}"
+	// autofix 是唯一可以引用私鑰的修正 job 名稱。
 	const autofix = "lint-autofix"
+	// wantWorkflowNamed 是 workflow 層級以名稱引用私鑰時，說明裡必須出現的文字。
 	const wantWorkflowNamed = "workflow 層級 (job 以外的設定，例如 env) 引用了私鑰"
+	// wantWorkflowWhole 是 workflow 層級整包或動態取用 secrets 時，說明裡必須出現的文字。
 	const wantWorkflowWhole = "workflow 層級 (job 以外的設定，例如 env) 以整包或動態"
+	// wantLintNamed 是 job lint 以名稱引用私鑰時，說明裡必須出現的文字。
 	const wantLintNamed = "job lint 引用了私鑰"
+	// wantLintWhole 是 job lint 整包或動態取用 secrets 時，說明裡必須出現的文字。
 	const wantLintWhole = "job lint 以整包或動態"
+	// wantAutofixWhole 是修正 job 整包或動態取用 secrets 時，說明裡必須出現的文字。
 	const wantAutofixWhole = "job lint-autofix 以整包或動態"
+	// wantLintInherit 是 job lint 寫了 secrets: inherit 時，說明裡必須出現的文字。
 	const wantLintInherit = "job lint 寫了 secrets: inherit"
+	// wantAutofixInherit 是修正 job 寫了 secrets: inherit 時，說明裡必須出現的文字。
 	const wantAutofixInherit = "job lint-autofix 寫了 secrets: inherit"
 
 	// job 回傳指定名稱與文字的 job 內容，讓每個案例只寫出名稱與文字
@@ -730,6 +740,7 @@ func TestPrivateKeyReferenceProblems(t *testing.T) {
 // 整包取用 (toJSON(secrets)、單獨寫 secrets、secrets.*) 與用運算式當索引的動態取用是 opaque；
 // 別的 secret、名稱只是前綴相同的 secret、說明文字提到 secrets 這個詞都不算；jobReadsPrivateKey 是 named 或 opaque 其中之一。
 func TestPrivateKeyAccess(t *testing.T) {
+	// key 是以名稱引用私鑰的標準寫法。
 	const key = "${{ secrets.AUTOFIX_APP_PRIVATE_KEY }}"
 	cases := []struct {
 		// name 是案例名稱，只用在失敗訊息。

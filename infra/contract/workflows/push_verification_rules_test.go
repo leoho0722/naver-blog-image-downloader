@@ -385,7 +385,9 @@ type verificationExitCase struct {
 // 其他步驟 (例如修正步驟) 沒有 exit 不影響，其他步驟的 exit 1 也不能代替確認步驟自己的 exit；
 // 有兩個確認步驟時每個都要有，沒有任何確認步驟也不通過。
 func TestVerificationExitProblems(t *testing.T) {
+	// wantNoExit 是確認步驟沒有以非 0 結束的指令時，說明裡必須出現的文字。
 	const wantNoExit = "沒有任何指令是 exit 加上固定的非 0 整數"
+	// wantNoCheckStep 是沒有任何確認步驟時，說明裡必須出現的文字。
 	const wantNoCheckStep = "沒有任何步驟執行推送之前的檢查"
 
 	// 以下的步驟寫法和 backend-ci.yml 的 lint-autofix 與 backend-go-ci.yml 的 format-autofix 相同
@@ -492,16 +494,26 @@ func TestPushAfterVerificationProblems(t *testing.T) {
 	}
 
 	const (
-		wantOrder         = "推送必須排在所有檢查之後"
-		wantNoPush        = "沒有任何步驟執行 git push"
-		wantNoLint        = "沒有任何步驟執行 ruff check"
-		wantNoFormat      = "沒有任何步驟執行 ruff format --check"
-		wantNoGofmt       = "沒有任何步驟執行 gofmt -l"
+		// wantOrder 是推送排在檢查之前時，說明裡必須出現的文字。
+		wantOrder = "推送必須排在所有檢查之後"
+		// wantNoPush 是沒有推送步驟時，說明裡必須出現的文字。
+		wantNoPush = "沒有任何步驟執行 git push"
+		// wantNoLint 是沒有 ruff check 步驟時，說明裡必須出現的文字。
+		wantNoLint = "沒有任何步驟執行 ruff check"
+		// wantNoFormat 是沒有 ruff format --check 步驟時，說明裡必須出現的文字。
+		wantNoFormat = "沒有任何步驟執行 ruff format --check"
+		// wantNoGofmt 是沒有 gofmt -l 步驟時，說明裡必須出現的文字。
+		wantNoGofmt = "沒有任何步驟執行 gofmt -l"
+		// wantCheckContinue 是檢查步驟設了 continue-on-error 時，說明裡必須出現的文字。
 		wantCheckContinue = "是推送之前的檢查，不能設 continue-on-error"
-		wantCheckIf       = "是推送之前的檢查，不能有 if"
-		wantPushContinue  = "執行 git push，不能設 continue-on-error"
-		wantPushIf        = "執行 git push，不能有 if"
-		wantPushIfReason  = "if: always() 或 failure()"
+		// wantCheckIf 是檢查步驟有 if 時，說明裡必須出現的文字。
+		wantCheckIf = "是推送之前的檢查，不能有 if"
+		// wantPushContinue 是推送步驟設了 continue-on-error 時，說明裡必須出現的文字。
+		wantPushContinue = "執行 git push，不能設 continue-on-error"
+		// wantPushIf 是推送步驟有 if 時，說明裡必須出現的文字。
+		wantPushIf = "執行 git push，不能有 if"
+		// wantPushIfReason 是推送步驟的 if 寫在 ${{ }} 裡時，說明裡必須出現的文字。
+		wantPushIfReason = "if: always() 或 failure()"
 	)
 
 	// Ruff 版：要求 ruff check 與 ruff format --check 兩種檢查

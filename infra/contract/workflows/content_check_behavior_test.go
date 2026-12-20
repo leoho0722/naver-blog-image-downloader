@@ -707,6 +707,7 @@ func TestContentWarnListsChangedContentAfterRelease(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 2.1.7 時建立的 release tag。
 	const tag = "backend-v2.1.7"
 	_, result := runWarnAfterRelease(t, tools, step, contentBackend, tag, "2.1.7", map[string]string{
 		"infra/photo-resources.yaml":         contentChangedContent,
@@ -726,6 +727,7 @@ func TestContentWarnListsDockerfileDockerignoreAddedAfterRelease(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 2.1.7 時建立的 release tag。
 	const tag = "backend-v2.1.7"
 	_, result := runWarnAfterRelease(t, tools, step, contentBackend, tag, "2.1.7", map[string]string{
 		contentBackendDockerfileDockerignore: "src/ignored.py\n",
@@ -757,6 +759,7 @@ func TestContentWarnForSkippedBackendVersion(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 2.0.2 時建立的 release tag。
 	const tag = "backend-v2.0.2"
 	f, result := runWarnAfterRelease(t, tools, step, contentBackend, tag, "2.0.2", map[string]string{
 		reportTemplate: contentChangedContent,
@@ -787,6 +790,7 @@ func TestContentWarnForSkippedPlatformVersion(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 1.0.0 時建立的 release tag。
 	const tag = "platform-v1.0.0"
 	f, result := runWarnAfterRelease(t, tools, step, contentPlatform, tag, "1.0.0", map[string]string{
 		platformAPIGatewayParameterFile: contentChangedContent,
@@ -803,6 +807,7 @@ func TestContentWarnForSkippedGoVersion(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 1.0.5 時建立的 release tag。
 	const tag = "backend-go-v1.0.5"
 	f, result := runWarnAfterRelease(t, tools, step, contentBackendGo, tag, "1.0.5", map[string]string{
 		backendGoTemplate: contentChangedContent,
@@ -818,6 +823,7 @@ func TestContentWarnFollowsGoContentRules(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 1.0.5 時建立的 release tag。
 	const tag = "backend-go-v1.0.5"
 	t.Run("source_change_warns", func(t *testing.T) {
 		_, result := runWarnAfterRelease(t, tools, step, contentBackendGo, tag, "1.0.5", map[string]string{
@@ -874,6 +880,7 @@ func TestContentWarnComparesVerifiedCommitNotMain(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 2.1.7 時建立的 release tag。
 	const tag = "backend-v2.1.7"
 	f, released := contentBackend.newRepo(t, tools, "2.1.7")
 	f.tag(tag, released)
@@ -929,6 +936,7 @@ func TestContentWarnStaysQuietWhenTagIsOnNewerCommit(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 2.1.8 時建立的 release tag。
 	const tag = "backend-v2.1.8"
 	f, _ := contentBackend.newRepo(t, tools, "2.1.7")
 	a := contentBackend.bump(f, "2.1.8")
@@ -948,6 +956,7 @@ func TestContentWarnReportsUndeterminableWhenTagDiverges(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 2.1.8 時建立的 release tag。
 	const tag = "backend-v2.1.8"
 	f, _ := contentBackend.newRepo(t, tools, "2.1.7")
 	f.git(f.origin, "checkout", "--quiet", "-b", "side")
@@ -981,6 +990,7 @@ func TestContentWarnReportsUndeterminableWhenComparisonFailsOnTaggedCommit(t *te
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 2.1.7 時建立的 release tag。
 	const tag = "backend-v2.1.7"
 	f, released := contentBackend.newRepo(t, tools, "2.1.7")
 	f.tag(tag, released)
@@ -1005,6 +1015,7 @@ func TestContentWarnListsFixMergedAfterLastCheckBeforeReleaseTag(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadContentWarnStep(t)
 
+	// tag 是這個情境裡發布 1.0.7 時建立的 release tag。
 	const tag = "backend-go-v1.0.7"
 	f, _ := contentBackendGo.newRepo(t, tools, "1.0.6")
 	a := contentBackendGo.bump(f, "1.0.7")

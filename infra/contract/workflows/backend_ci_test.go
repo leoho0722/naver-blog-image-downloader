@@ -198,7 +198,9 @@ func TestBackendCITriggerPaths(t *testing.T) {
 	}
 
 	for _, event := range []struct {
-		name  string
+		// name 是觸發事件的名稱。
+		name string
+		// paths 是這個事件實際設定的路徑清單。
 		paths []string
 	}{{"push", push}, {"pull_request", pullRequest}} {
 		// 恰好等於預期清單：任何一邊多出或少了路徑都會失敗

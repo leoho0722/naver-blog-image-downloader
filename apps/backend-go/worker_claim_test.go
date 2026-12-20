@@ -527,6 +527,7 @@ type oversizedResultCase struct {
 // 才看得到實際送出的請求內容。
 // spectra-scenario: backend-ai-photo-parser / Run a worker through the job service
 func TestWorkerSendsFailWhenCompleteRequestIsLargerThan256KiB(t *testing.T) {
+	// maxRequestBytes 是非同步呼叫的請求大小上限 256 KiB，以位元組計。
 	const maxRequestBytes = 262144
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
 	claimed := claimedJobOf(pending, pending.CreatedAt+30)

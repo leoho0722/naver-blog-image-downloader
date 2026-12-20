@@ -401,6 +401,7 @@ func TestPhotoStorageProductionBucket(t *testing.T) {
 	view := loadPhotoStorage(t, photoStorageStackProd, nil)
 
 	bucket := view.properties(t, photoBucketID)
+	// bucketWhat 是失敗訊息裡指出受檢儲存桶的名稱。
 	const bucketWhat = "正式儲存桶"
 	requireFieldNames(t, bucketWhat, bucket, "BucketEncryption", "BucketName", "LifecycleConfiguration", "OwnershipControls", "PublicAccessBlockConfiguration", "VersioningConfiguration")
 	requireString(t, bucketWhat+" 的 BucketName", bucket["BucketName"], prodBucketName)
@@ -423,6 +424,7 @@ func TestPhotoStorageTestEnvironmentBucket(t *testing.T) {
 	view := loadPhotoStorage(t, photoStorageStackTest, nil)
 
 	bucket := view.properties(t, photoBucketID)
+	// bucketWhat 是失敗訊息裡指出受檢儲存桶的名稱。
 	const bucketWhat = "測試儲存桶"
 	requireFieldNames(t, bucketWhat, bucket, "BucketEncryption", "LifecycleConfiguration", "OwnershipControls", "PublicAccessBlockConfiguration", "VersioningConfiguration")
 	requireString(t, bucketWhat+" 的版本控制", mustDig(t, bucketWhat, bucket, "VersioningConfiguration", "Status"), "Suspended")
