@@ -72,7 +72,7 @@ Go 依 v1 的規則把落單代理字元的跳脫換成 U+FFFD；查詢與片段
 - `router.extract_route_info` 在 stage 叫 `api` 時裁掉 `/api`（只影響 404 訊息裡的路徑文字，路由靠 `routeKey`）不在這個 change。
 - 不改打包服務 `POST /api/packages` 的本文檢查與錯誤訊息：重複的鍵照舊以最後一個為準，400 不帶錯誤代碼（理由見「Python 任務服務的 POST /api/photos 也拒絕重複的成員名稱」）。
 - 不改文章網址規則本身（`photo-jobs` 的「Photo jobs accept only single Naver blog article URLs」與 `contracts/job/blog_urls.json` 不變），也不改 `NormalizeBlogURL` 的輸出與錯誤文字；網址的細部原因不另外分代碼，都是 2022。
-- 不改 base64 本文的處理（Python 一律拒絕、Go 解得開就照常處理，兩邊都用代碼 2003）、16 KiB 上限，以及 `Idempotency-Key` 接受與拒絕的規則；這次只替它們加上代碼。
+- 不改 base64 本文的處理（Python 一律拒絕，代碼是 2003；Go 解得開就照常處理，解不開是 2003，編碼或解碼後是空的是 2001、過大是 2002，見「共用案例檔只放兩邊結果相同的請求」）、16 KiB 上限，以及 `Idempotency-Key` 接受與拒絕的規則；這次只替它們加上代碼。
 - （已被決定『共用案例檔只放兩邊結果相同的請求』取代）不建立 Go 與 Python 共用的請求案例檔。
 - 不改 Web：回應不新增欄位，Web 原樣顯示 `error`，代碼跟著訊息一起顯示；Web 不升版。
 - 擷取 worker 把網址不合格的一般任務標成失敗時，結果裡的「請貼上單篇 Naver 部落格文章的網址。」不帶代碼：那不是提交的 400。

@@ -143,7 +143,7 @@
     },
     {
       "name": "codes: U+000C followed by {\"blog_url\": \"https://blog.naver.com/user/12345\"}",
-      "body": "\f{\"blog_url\": \"https://blog.naver.com/user/12345\"}",
+      "body": "\u000c{\"blog_url\": \"https://blog.naver.com/user/12345\"}",
       "headers": {
         "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
       },
@@ -183,7 +183,7 @@
     },
     {
       "name": "codes: {\"blog_url\": \"https://blog.naver.com/user/12345\"} followed by U+000C",
-      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}\f",
+      "body": "{\"blog_url\": \"https://blog.naver.com/user/12345\"}\u000c",
       "headers": {
         "Idempotency-Key": "00000000-0000-4000-8000-000000000011"
       },
