@@ -778,7 +778,8 @@ func normalizeUUID(value string) (string, error) {
 // Web、Go 與 Python 三邊用同一套規則；共用的測試案例放在 contracts/job/blog_urls.json，三邊的測試都逐筆比對。
 // Go 先對去掉前後空白後的整串網址做 checkBlogURLSpelling，擋下 url.Parse 不會擋的寫法
 // (空的連接埠、反斜線與控制字元、不完整的百分號編碼、查詢裡的分號、解碼後不是合法 UTF-8 等)，
-// 通過後才交給 url.Parse 與下方的文章寫法判斷；那些判斷與輸出的格式都沒有改變。
+// 通過後才交給 url.Parse，再依序檢查 HTTPS、主機、帳號與連接埠，最後交給 postIdentityFromArticleURL 判斷是哪一篇文章；
+// 那些判斷、檢查的先後與輸出的格式都沒有改變。
 func NormalizeBlogURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || len(raw) > 2048 {
@@ -802,9 +803,25 @@ func NormalizeBlogURL(raw string) (string, error) {
 	if strings.HasSuffix(host, ".") || (host != desktopBlogHost && host != mobileBlogHost) {
 		return "", errors.New("文章網址主機不受支援")
 	}
+	// 主機、HTTPS、帳號與連接埠都確認過了，其餘「這個網址指的是哪一篇文章」的判斷交給 postIdentityFromArticleURL；
+	// 再由它回傳的部落格 ID 與文章編號組出正規網址。
+	identity, err := postIdentityFromArticleURL(parsed)
+	if err != nil {
+		return "", err
+	}
+	return "https://blog.naver.com/" + url.PathEscape(identity.blogID) + "/" + identity.logNo, nil
+}
+
+// postIdentityFromArticleURL 從已經解析好的文章網址，取出部落格 ID 與文章編號；網址不是單篇文章或格式不合格時回傳錯誤。
+// 提交入口 (NormalizeBlogURL) 與讀文章時比對最終網址是不是同一篇 (articleIdentityFromURL) 共用這一段判斷，
+// 兩邊對「哪些寫法算同一篇文章」的規則才不會各改各的。
+// 呼叫端必須傳入非 nil 的網址；這個函式只看路徑與查詢，HTTPS、主機、帳號與連接埠由呼叫端自己先檢查
+// (NormalizeBlogURL 在呼叫它之前檢查；讀文章時主機另外由 validateFetchURL 把關)。
+// 回傳的錯誤文字只描述哪一項不合格，不含網址內容，文字與提交入口回報的原因一致。
+func postIdentityFromArticleURL(parsed *url.URL) (postIdentity, error) {
 	escapedPath := strings.ToLower(parsed.EscapedPath())
 	if strings.Contains(escapedPath, "%2f") || strings.Contains(escapedPath, "%5c") || strings.Contains(parsed.Path, "\\") {
-		return "", errors.New("文章網址路徑格式錯誤")
+		return postIdentity{}, errors.New("文章網址路徑格式錯誤")
 	}
 
 	// 支援四種單篇文章網址，都會經過下方同一套 blogId 與 logNo 字元驗證：
@@ -821,7 +838,7 @@ func NormalizeBlogURL(raw string) (string, error) {
 	if parsed.Path == "/PostView.naver" || parsed.Path == "/PostView.nhn" {
 		values, err := url.ParseQuery(parsed.RawQuery)
 		if err != nil || len(values["blogId"]) != 1 || len(values["logNo"]) != 1 {
-			return "", errors.New("Naver 文章網址缺少文章識別資料")
+			return postIdentity{}, errors.New("Naver 文章網址缺少文章識別資料")
 		}
 		blogID, postID = values.Get("blogId"), values.Get("logNo")
 	} else {
@@ -830,7 +847,7 @@ func NormalizeBlogURL(raw string) (string, error) {
 			path = strings.TrimSuffix(path, "/")
 		}
 		if strings.Contains(path, "//") || !strings.HasPrefix(path, "/") {
-			return "", errors.New("文章網址路徑格式錯誤")
+			return postIdentity{}, errors.New("文章網址路徑格式錯誤")
 		}
 		segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
 		switch len(segments) {
@@ -841,17 +858,17 @@ func NormalizeBlogURL(raw string) (string, error) {
 			// 沒有或重複 logNo 就是部落格首頁，不是單篇文章。
 			values, err := url.ParseQuery(parsed.RawQuery)
 			if err != nil || len(values["logNo"]) != 1 {
-				return "", errors.New("網址必須指向單篇 Naver Blog 文章")
+				return postIdentity{}, errors.New("網址必須指向單篇 Naver Blog 文章")
 			}
 			blogID, postID = segments[0], values.Get("logNo")
 		default:
-			return "", errors.New("網址必須指向單篇 Naver Blog 文章")
+			return postIdentity{}, errors.New("網址必須指向單篇 Naver Blog 文章")
 		}
 	}
 	if !blogIDPattern.MatchString(blogID) || !postIDPattern.MatchString(postID) || strings.Trim(postID, "0") == "" {
-		return "", errors.New("Naver 文章識別資料格式錯誤")
+		return postIdentity{}, errors.New("Naver 文章識別資料格式錯誤")
 	}
-	return "https://blog.naver.com/" + url.PathEscape(blogID) + "/" + postID, nil
+	return postIdentity{blogID: blogID, logNo: postID}, nil
 }
 
 // checkBlogURLSpelling 對去掉前後空白後的整串文章網址，做 url.Parse 不會擋下的檢查，任何一項不合格就回傳錯誤。

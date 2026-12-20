@@ -250,40 +250,23 @@ func articleIdentityFromString(rawURL string) (postIdentity, bool) {
 	return articleIdentityFromURL(parsed)
 }
 
-// articleIdentityFromURL 從文章網址取出識別資料，支援兩種寫法：
-// /PostView.naver?blogId=...&logNo=...（桌面版內嵌頁面），以及 /<blogId>/<logNo>（一般與手機版文章網址）。
-// 欄位格式必須符合 blogIDPattern 與 postIDPattern，且文章編號不可全為 0；不符合時回傳 false。
+// articleIdentityFromURL 從文章網址取出識別資料，判斷規則與提交入口完全相同，直接呼叫 http.go 的 postIdentityFromArticleURL，
+// 支援提交入口接受的四種單篇文章寫法：
+// /<blogId>/<logNo>、/PostView.naver?blogId=...&logNo=...、/PostView.nhn?blogId=...&logNo=...，
+// 以及 /<blogId>?logNo=...（其他查詢參數忽略）。
+// 欄位格式必須符合 blogIDPattern 與 postIDPattern，且文章編號不可全為 0；路徑不得含 %2F、%5C 或反斜線。
+// 網址是 nil 或不符合任何一種寫法時回傳 false，不回報具體原因。
+// 這裡只看路徑與查詢，不檢查主機：呼叫端自己確認網址來自核准的主機
+// (讀文章時由 validateFetchURL 把關；內嵌的 mainFrame 另外要求路徑完全是 /PostView.naver，見 findMatchingMainFrame)。
 func articleIdentityFromURL(parsed *url.URL) (postIdentity, bool) {
 	if parsed == nil {
 		return postIdentity{}, false
 	}
-	var (
-		// blogID 是從網址取出的部落格 ID。
-		blogID string
-		// logNo 是從網址取出的文章編號（Naver 稱為 logNo）。
-		logNo string
-	)
-	if parsed.Path == "/PostView.naver" {
-		values, err := url.ParseQuery(parsed.RawQuery)
-		if err != nil || len(values["blogId"]) != 1 || len(values["logNo"]) != 1 {
-			return postIdentity{}, false
-		}
-		blogID, logNo = values.Get("blogId"), values.Get("logNo")
-	} else {
-		path := strings.TrimSuffix(parsed.Path, "/")
-		if strings.Contains(path, "//") || strings.Contains(path, "\\") {
-			return postIdentity{}, false
-		}
-		parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-		if len(parts) != 2 {
-			return postIdentity{}, false
-		}
-		blogID, logNo = parts[0], parts[1]
-	}
-	if !blogIDPattern.MatchString(blogID) || !postIDPattern.MatchString(logNo) || strings.Trim(logNo, "0") == "" {
+	identity, err := postIdentityFromArticleURL(parsed)
+	if err != nil {
 		return postIdentity{}, false
 	}
-	return postIdentity{blogID: blogID, logNo: logNo}, true
+	return identity, true
 }
 
 // samePostURL 判斷網址是否指向預期的那一篇文章。
