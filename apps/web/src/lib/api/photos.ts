@@ -29,7 +29,7 @@ const PACKAGES_PATH = "/api/packages";
  * 提交文章網址，建立一般任務並回傳任務編號。
  * 每次呼叫都產生一把新的 Idempotency-Key，網路錯誤、逾時或 HTTP 502、503、504 時，
  * apiPost 會用同一把鍵重送；之後使用者再次主動送出，則是另一次呼叫、另一把鍵。
- * 注意：到 #69 之前，Python 的 POST /api/photos 不看這把鍵，重送可能多建立一個一般任務（擁有者已接受）。
+ * 任務服務以這把鍵當任務編號（後端 3.0.0 起，#69），同一把鍵的重送不會再建立第二個一般任務。
  * @param blogUrl 已經檢查過、整理過的文章網址。
  */
 export async function submitJob(blogUrl: string): Promise<string> {

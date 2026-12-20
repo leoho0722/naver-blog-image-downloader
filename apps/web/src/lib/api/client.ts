@@ -83,7 +83,7 @@ const BACKOFF_BASE_MS = 1000;
  * 沒帶這個標頭的 POST 請求只送一次。
  * 重送會不會多建立東西，要看後端的路由有沒有依這把鍵去重：
  * AI 路由 POST /api/photos/agent 由 Go 依這把鍵去重，同一把鍵的重送不會再開第二個（付費）任務；
- * 到 #69 之前，Python 的 POST /api/photos 不看這把鍵，重送可能多建立一個一般任務。
+ * 一般任務的 POST /api/photos 由任務服務依這把鍵去重（後端 3.0.0 起，#69），同一把鍵的重送不會再建立第二個任務。
  */
 export const IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
 

@@ -16,11 +16,12 @@ graph TD
     S3Pkg["packages/ — ZIP 打包"]
 
     Web -- "提交 / 輪詢 / 打包" --> APIGW
-    APIGW -- "POST /api/photos<br/>(blog_url + Idempotency-Key)" --> Photos
+    APIGW -- "POST /api/photos<br/>(blog_url + Idempotency-Key)" --> Jobs
     APIGW -- "GET /api/jobs/{job_id}" --> Jobs
     APIGW -- "POST /api/packages<br/>GET /api/packages/{package_id}" --> Packager
     Packager -- "讀取任務" --> Jobs
-    Photos --> S3
+    Jobs -- "派送擷取 worker" --> Photos
+    Photos -- "認領與寫回結果" --> Jobs
     Jobs --> S3
     Packager --> S3
     S3 --- S3Jobs
