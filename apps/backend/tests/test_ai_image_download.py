@@ -110,6 +110,8 @@ def open_package_zip(backend: Backend) -> zipfile.ZipFile:
 
 
 class AIImageDownloadTests(unittest.TestCase):
+    """AI 任務打包時的圖片下載（主機限制、重新導向）與 ZIP 檔名規則"""
+
     def setUp(self):
         """先擷取標準輸出，避免直接呼叫 download_images 擋下網址時，image_host_blocked 紀錄洗版整份測試輸出
 
@@ -154,6 +156,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
     def test_direct_urls_outside_https_host_policy_are_rejected_without_requests(self):
+        """不是 https、帶帳號或連接埠、主機名稱結尾有點或不在核准清單的網址，一律不送出請求就略過"""
         requests = []
 
         def handler(request):
@@ -173,6 +176,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
     def test_external_redirect_destination_is_never_requested(self):
+        """重新導向到核准清單以外的主機時，只請求原本的網址，不會請求導向的目的地"""
         requests = []
         source = "https://postfiles.pstatic.net/photos/photo.jpg"
         destination = "https://unapproved.example/photo.jpg"
@@ -186,6 +190,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Reject an image URL or redirect outside the approved hosts
     def test_allowed_relative_redirect_is_followed_but_redirect_chain_is_bounded(self):
+        """核准主機內的相對路徑重新導向會跟隨；一直重新導向時，最多請求 IMAGE_MAX_REDIRECTS + 1 次就放棄"""
         requests = []
         source = "https://postfiles.pstatic.net/photos/photo.jpg"
         destination = "https://postfiles.pstatic.net/cdn/photo.jpg"
@@ -211,6 +216,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Preserve distinct photos with the same source file name
     def test_ai_package_keeps_same_named_photos_and_skips_non_string_url_individually(self):
+        """兩張來源檔名相同的照片都會放進 ZIP（第二張加上 _2）；網址不是字串的那一張單獨略過，不影響其他照片"""
         first_url = "https://postfiles.pstatic.net/posts/same.jpg?type=w3840"
         second_url = "https://mblogthumb-phinf.pstatic.net/gallery/same.jpg?type=w3840"
         first_content = b"first-photo-content:" + bytes(range(256)) * 12
@@ -253,6 +259,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Preserve distinct photos with the same source file name
     def test_ai_filenames_are_safe_unique_and_below_component_limit(self):
+        """ZIP 檔名不含路徑分隔與控制字元、不分大小寫也不重複、不叫 images.zip，長度不超過 MAX_FILENAME_BYTES"""
         long_name = "A" * 320 + ".jpeg"
         urls = [
             f"https://postfiles.pstatic.net/{long_name}",
@@ -313,6 +320,7 @@ class AIImageDownloadTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / Keep a Korean source file name
     # spectra-scenario: backend-image-packaging / Keep a Korean source file name / Decode a Korean file name
     def test_ai_package_keeps_percent_encoded_korean_file_name(self):
+        """百分比編碼的韓文檔名在 ZIP 裡解碼成原本的韓文"""
         image_url = "https://postfiles.pstatic.net/posts/%EC%82%AC%EC%A7%84_1.jpg?type=w3840"
 
         with self.package_single_ai_photo(image_url, b"korean-photo") as archive:
@@ -321,6 +329,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Truncate a long Unicode file name by bytes
     def test_ai_package_truncates_long_korean_file_name_by_bytes(self):
+        """很長的韓文檔名依 UTF-8 位元組截短到 255 位元組以內，保留副檔名，ZIP 標記檔名為 UTF-8"""
         image_url = f"https://postfiles.pstatic.net/posts/{quote('가' * 100)}.jpg?type=w3840"
 
         with self.package_single_ai_photo(image_url, b"long-name-photo") as archive:
@@ -336,6 +345,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Keep a Korean source file name
     def test_ai_filenames_keep_unicode_letters_and_digits_and_replace_other_characters(self):
+        """檔名保留各語言的文字與數字，表情符號、全形斜線、方向控制字元等其他字元換成底線"""
         cases = {
             "%EC%82%AC%EC%A7%84_1.jpg": "사진_1.jpg",
             "caf%C3%A9-menu.PNG": "café-menu.PNG",
@@ -353,6 +363,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Name an undecodable photo by its album position
     def test_ai_filenames_fall_back_to_photo_position_for_unsafe_or_undecodable_names(self):
+        """檔名無法解碼、含路徑分隔或空字元、清理後沒有主體時，改用 photo_<相簿位置>.jpg"""
         base = "https://postfiles.pstatic.net/"
         urls = [
             f"{base}%FFabc.jpg",
@@ -371,6 +382,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Name an undecodable photo by its album position
     def test_ai_package_names_undecodable_photo_by_album_position(self):
+        """選取部分照片時，無法解碼的檔名用它在相簿中的位置命名，不是在選取範圍內的順序"""
         base = "https://postfiles.pstatic.net/posts/"
         image_urls = [f"{base}first.jpg", f"{base}second.jpg", f"{base}%FFthird.jpg"]
 
@@ -382,6 +394,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Name an undecodable photo by its album position
     def test_ai_package_single_selection_uses_actual_album_position(self):
+        """只選一張照片時，備用檔名也用它在相簿中實際的位置"""
         base = "https://postfiles.pstatic.net/posts/"
         image_urls = [f"{base}first.jpg", f"{base}second.jpg", f"{base}%FFthird.jpg"]
 
@@ -392,6 +405,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Name an undecodable photo by its album position
     def test_ai_package_without_indices_names_photos_by_positions_one_to_n(self):
+        """沒有選取索引時打包全部照片，備用檔名的位置就是 1 到 N"""
         base = "https://postfiles.pstatic.net/posts/"
         image_urls = [f"{base}first.jpg", f"{base}%FFsecond.jpg", f"{base}third.jpg"]
 
@@ -401,6 +415,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Name an undecodable photo by its album position
     def test_ai_filenames_use_given_album_positions_for_fallback_names(self):
+        """unique_zip_filenames 的備用檔名使用傳入的相簿位置；沒有傳入時位置就是 1 到 N"""
         base = "https://postfiles.pstatic.net/"
         urls = [f"{base}first.jpg", f"{base}%FFabc.jpg", f"{base}___.jpg"]
 
@@ -416,6 +431,7 @@ class AIImageDownloadTests(unittest.TestCase):
         )
 
     def test_ai_filenames_reject_album_positions_with_different_length(self):
+        """相簿位置的數量和網址數量不同時拋出 ValueError，不去猜對應關係"""
         urls = ["https://postfiles.pstatic.net/first.jpg", "https://postfiles.pstatic.net/second.jpg"]
 
         with self.assertRaises(ValueError):
@@ -423,6 +439,7 @@ class AIImageDownloadTests(unittest.TestCase):
 
     # spectra-scenario: backend-image-packaging / Truncate a long Unicode file name by bytes
     def test_ai_filenames_truncate_by_utf8_bytes_without_splitting_characters(self):
+        """截短檔名時以 UTF-8 位元組計算，不會留下被切成一半的字元"""
         cases = [
             # 100 個韓文字：251 位元組放得下 83 個字（249 位元組）
             ("가" * 100, "가" * 83 + ".jpg"),
@@ -445,6 +462,7 @@ class AIImageDownloadTests(unittest.TestCase):
     # spectra-scenario: backend-image-packaging / Truncate a long Unicode file name by bytes
     # spectra-scenario: backend-image-packaging / Preserve distinct photos with the same source file name
     def test_ai_filenames_stay_unique_and_within_limit_after_truncation(self):
+        """截短後撞名的檔名加上 _2、_3 區分，加上後綴之後仍在 255 位元組以內"""
         base = "https://postfiles.pstatic.net/"
         urls = [
             f"{base}{quote('가' * 100)}.jpg",

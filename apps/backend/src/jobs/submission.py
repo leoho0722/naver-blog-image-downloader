@@ -59,42 +59,33 @@ _DISPATCH_FAILURE_EVENT = "dispatch_failure"
 
 
 class SubmissionOutcome(StrEnum):
-    """一般任務提交的結果種類：路由層依它決定 HTTP 回應
+    """一般任務提交的結果種類：路由層依它決定 HTTP 回應"""
 
-    Attributes:
-        ACCEPTED: 任務已受理（新建立並派送成功、重送時任務已經受理或已完成，或派送被拒絕但任務其實已受理），回 202
-        FAILED: 任務已失敗（重送時任務已失敗或已逾時，或派送被確定拒絕而任務標成失敗），回 500 與保存的失敗說明
-        CONFLICT: 同一把 Idempotency-Key 已綁定其他任務或其他文章，回 409
-        BUSY: 暫時無法處理，回可重試的 503（任務服務回了其他錯誤代號，派送結果不明，或重送時派送被確定拒絕）
-    """
-
+    # 任務已受理（新建立並派送成功、重送時任務已經受理或已完成，或派送被拒絕但任務其實已受理），回 202
     ACCEPTED = "accepted"
+    # 任務已失敗（重送時任務已失敗或已逾時，或派送被確定拒絕而任務標成失敗），回 500 與保存的失敗說明
     FAILED = "failed"
+    # 同一把 Idempotency-Key 已綁定其他任務或其他文章，回 409
     CONFLICT = "conflict"
+    # 暫時無法處理，回可重試的 503（任務服務回了其他錯誤代號，派送結果不明，或重送時派送被確定拒絕）
     BUSY = "busy"
 
 
 class ConflictField(StrEnum):
-    """create 回 conflict 時，和已保存的任務不符的欄位
+    """create 回 conflict 時，和已保存的任務不符的欄位"""
 
-    Attributes:
-        PARSER: 已保存的任務是另一種 parser（例如 AI 任務），代表這把 Idempotency-Key 已綁定其他任務
-        BLOG_URL: 已保存的任務是另一篇文章，代表這把 Idempotency-Key 已用於另一篇文章
-    """
-
+    # 已保存的任務是另一種 parser（例如 AI 任務），代表這把 Idempotency-Key 已綁定其他任務
     PARSER = "parser"
+    # 已保存的任務是另一篇文章，代表這把 Idempotency-Key 已用於另一篇文章
     BLOG_URL = "blog_url"
 
 
 class DispatchFailureKind(StrEnum):
-    """派送擷取 worker 沒有被確認時的種類，值就是 dispatch_failure 紀錄的 failure_kind 欄位
+    """派送擷取 worker 沒有被確認時的種類，值就是 dispatch_failure 紀錄的 failure_kind 欄位"""
 
-    Attributes:
-        REJECTED: Lambda 確定拒絕了這次呼叫（權限不足、函式不存在、請求無效或過大），重試也不會成功
-        OUTCOME_UNKNOWN: 無法確定事件有沒有送達（逾時、連線錯誤、節流、函式更新中、服務端錯誤、狀態碼不是 202，或任何無法分類的例外）
-    """
-
+    # Lambda 確定拒絕了這次呼叫（權限不足、函式不存在、請求無效或過大），重試也不會成功
     REJECTED = "rejected"
+    # 無法確定事件有沒有送達（逾時、連線錯誤、節流、函式更新中、服務端錯誤、狀態碼不是 202，或任何無法分類的例外）
     OUTCOME_UNKNOWN = "outcome_unknown"
 
 

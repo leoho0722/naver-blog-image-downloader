@@ -31,7 +31,10 @@ def job_status_event(job_id: str) -> dict:
 
 
 class AIJobStateTests(unittest.TestCase):
+    """經任務服務的入口查詢 AI 任務：期限、終態與條件寫入競爭時的回應"""
+
     def setUp(self):
+        """讀入共用的任務案例、裝上後端替身，並把時鐘固定在 0"""
         self.fixtures = load_shared_job_cases()
         self.backend = install_backend_fakes(self)
         self.clock = freeze_time(self, 0)
@@ -44,6 +47,7 @@ class AIJobStateTests(unittest.TestCase):
 
     # spectra-scenario: backend-ai-photo-parser / Poll an AI job through the job status route
     def test_status_reports_processing_and_published_result(self):
+        """期限前的處理中任務回 processing，已完成的任務在期限後仍回已發布的結果，兩者都不寫入 S3"""
         pending = self.fixtures["new_pending"]
         self.backend.s3.seed_json(job_key(pending["job_id"]), pending)
 
@@ -62,6 +66,7 @@ class AIJobStateTests(unittest.TestCase):
 
     # spectra-scenario: backend-ai-photo-parser / Reject a late completion after timeout
     def test_status_persists_expired_ai_job_as_failed(self):
+        """到期還在處理中的任務以條件寫入（帶原本的 ETag）改成逾時失敗，並回 500 與逾時說明"""
         pending = self.fixtures["new_pending"]
         self.backend.s3.seed_json(job_key(pending["job_id"]), pending)
         original_etag = self.backend.s3.objects[job_key(pending["job_id"])].etag
@@ -77,6 +82,7 @@ class AIJobStateTests(unittest.TestCase):
 
     # spectra-scenario: backend-ai-photo-parser / Resolve a race between polling and worker publication
     def test_last_conditional_conflict_rereads_and_returns_terminal_winner(self):
+        """最後一次條件寫入也被搶先時重讀任務，回傳搶先寫入的已完成結果"""
         pending = self.fixtures["new_pending"]
 
         def make_race_on_last_write(completed_job, conflict_code, conflict_status):
@@ -110,6 +116,7 @@ class AIJobStateTests(unittest.TestCase):
 
     # spectra-scenario: backend-ai-photo-parser / Retain a published index mapping on worker retry
     def test_completed_result_order_is_stable_across_status_reads(self):
+        """已完成任務的照片順序每次查詢都相同，查詢不會改寫任務"""
         completed = self.fixtures["completed"]
         self.backend.s3.seed_json(job_key(completed["job_id"]), completed)
 
@@ -121,6 +128,7 @@ class AIJobStateTests(unittest.TestCase):
         self.assertEqual(self.backend.s3.written_keys(), [])
 
     def test_legacy_job_keeps_existing_status_behavior(self):
+        """沒有 AI 欄位的舊任務照原本的方式回報狀態，不因期限被改寫"""
         legacy = self.fixtures["legacy_completed_without_ai_fields"]
         self.backend.s3.seed_json(job_key(legacy["job_id"]), legacy)
 
@@ -133,6 +141,7 @@ class AIJobStateTests(unittest.TestCase):
 
     # spectra-scenario: backend-ai-photo-parser / Report a retryable error when the status cannot settle
     def test_status_returns_503_when_expiry_write_keeps_conflicting(self):
+        """逾期收斂的條件寫入一直被搶先時回可重試的 503，任務文件維持原狀"""
         pending = self.fixtures["new_pending"]
         self.backend.s3.seed_json(job_key(pending["job_id"]), pending)
 
@@ -153,6 +162,7 @@ class AIJobStateTests(unittest.TestCase):
 
     # spectra-scenario: backend-ai-photo-parser / Report malformed AI job data
     def test_status_returns_500_with_only_error_when_expires_at_cannot_be_parsed(self):
+        """expires_at 缺少或不是數字時回 500，本文只有 error，也不寫入 S3"""
         for case_name, expires_at in (("missing", None), ("text", "not-a-number"), ("boolean", True)):
             with self.subTest(case_name=case_name):
                 malformed = dict(self.fixtures["new_pending"])
@@ -171,6 +181,7 @@ class AIJobStateTests(unittest.TestCase):
                 self.assertEqual(self.backend.s3.written_keys(), [])
 
     def test_non_conflict_s3_error_is_propagated(self):
+        """條件寫入遇到搶先以外的 S3 錯誤（例如權限不足）時直接拋出，不當成競爭處理"""
         pending = self.fixtures["new_pending"]
         self.backend.s3.seed_json(job_key(pending["job_id"]), pending)
 

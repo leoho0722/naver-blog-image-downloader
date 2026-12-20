@@ -1,4 +1,4 @@
-"""任務服務的 Lambda 入口點：接受任務進度查詢與一般任務提交（API Gateway 事件），以及其他函式以同步呼叫送來的任務請求，沒有背景 worker
+"""任務服務的 Lambda 入口點：接受任務進度查詢與一般任務提交（API Gateway 事件），以及其他函式以 Lambda 呼叫送來的任務請求（多半是同步呼叫，complete 與 fail 是非同步的 Event），沒有背景 worker
 
 任務服務與照片函式共用同一個映像，由 CloudFormation 的 ImageConfig.Command 把入口換成 job_service_app.lambda_handler。
 這個入口只匯入任務需要的模組：helper、jobs.api（間接是 jobs.service、jobs.repository、storage），
@@ -36,7 +36,8 @@ def lambda_handler(event, context):
        不是任務操作的事件一律回 bad_request，包括帶 `_async_worker` 的背景 worker 事件（任務服務沒有背景 worker）
 
     Args:
-        event: Lambda event，API Gateway 的 HTTP 請求，或其他函式以同步呼叫（RequestResponse）送來的內部請求
+        event: Lambda event，API Gateway 的 HTTP 請求，或其他函式送來的內部請求（同步的 RequestResponse；
+            complete 與 fail 是非同步的 Event，回傳值不會交給呼叫端）
         context: Lambda context，原樣交給任務路由或內部 API（任務服務不使用它）
 
     Returns:

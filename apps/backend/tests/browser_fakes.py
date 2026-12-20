@@ -25,6 +25,7 @@ class FakeElement:
     """假的圖片元素：依屬性名稱回傳預先設定的值"""
 
     def __init__(self, attributes: dict[str, str]):
+        """建立假的圖片元素，attributes 是它的屬性名稱與屬性值"""
         # 屬性名稱對應到屬性值，例如 data-lazy-src
         self.attributes = attributes
 
@@ -37,6 +38,7 @@ class FakeFrame:
     """假的頁面框架（mainFrame）：圖片相關的等待與查詢都在這裡"""
 
     def __init__(self, behavior: PageBehavior):
+        """建立依 behavior 做出反應的假框架"""
         # 這個框架要做出的反應
         self.behavior = behavior
 
@@ -54,6 +56,7 @@ class FakePage:
     """假的頁面：載入網址、等待與取得框架都不做真正的事"""
 
     def __init__(self, behavior: PageBehavior):
+        """建立依 behavior 做出反應的假頁面，以及頁面裡唯一的框架"""
         # 這個頁面要做出的反應
         self.behavior = behavior
         # 頁面裡唯一的框架，不論用什麼名稱查都回傳它
@@ -79,6 +82,7 @@ class FakeBrowserContext:
     """假的瀏覽器環境（browser.new_context 的回傳值）：只負責開出假頁面"""
 
     def __init__(self, behavior: PageBehavior):
+        """建立假的瀏覽器環境，開出的假頁面都依 behavior 做出反應"""
         # 要交給假頁面的反應
         self.behavior = behavior
 
@@ -91,6 +95,7 @@ class FakeBrowser:
     """假的瀏覽器：記錄 close 被呼叫的次數"""
 
     def __init__(self, behavior: PageBehavior):
+        """建立還沒被關閉過的假瀏覽器"""
         # 要交給假瀏覽器環境的反應
         self.behavior = behavior
         # browser.close() 被呼叫的次數
@@ -109,6 +114,7 @@ class FakeChromium:
     """假的 playwright.chromium：每次 launch 都產生一個假瀏覽器並記下來"""
 
     def __init__(self, behavior: PageBehavior, browsers: list[FakeBrowser]):
+        """建立假的 chromium，之後啟動的每個假瀏覽器都記進 browsers"""
         # 要交給假瀏覽器的反應
         self.behavior = behavior
         # 與假 sync_playwright 共用的清單：每啟動一個瀏覽器就加進去，測試靠它檢查每個瀏覽器的關閉次數
@@ -125,6 +131,7 @@ class FakePlaywright:
     """假的 playwright 物件（with sync_playwright() as p 的 p）：只提供 chromium"""
 
     def __init__(self, behavior: PageBehavior, browsers: list[FakeBrowser]):
+        """建立只帶假 chromium 的 playwright 物件，啟動的假瀏覽器都記進 browsers"""
         # 假的 chromium，啟動的瀏覽器都記在 browsers 裡
         self.chromium = FakeChromium(behavior, browsers)
 
@@ -137,6 +144,7 @@ class FakeSyncPlaywright:
     """
 
     def __init__(self, behavior: PageBehavior):
+        """建立假的 sync_playwright，各項啟動當下的紀錄一開始都是空的"""
         # 假頁面要做出的反應
         self.behavior = behavior
         # 依序記下每次進入（driver 啟動）當下的 TMPDIR 環境變數；沒有設定時是 None
