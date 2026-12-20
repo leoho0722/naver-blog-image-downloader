@@ -32,18 +32,18 @@ node_modules/
 # 寫法：先放行資料夾、再忽略資料夾內全部、最後放行最終 HTML。
 # 第 6 張「API 完整呼叫流程」（sequence-naver-api-flow-*）只放在 artifact，不放行。
 .archify/*
-!.archify/architecture-naver-overview-20261204-082039/
-.archify/architecture-naver-overview-20261204-082039/*
-!.archify/architecture-naver-overview-20261204-082039/naver-overview.html
+!.archify/architecture-naver-overview-20261220-114300/
+.archify/architecture-naver-overview-20261220-114300/*
+!.archify/architecture-naver-overview-20261220-114300/naver-overview.html
 !.archify/architecture-naver-web-20261204-074316/
 .archify/architecture-naver-web-20261204-074316/*
 !.archify/architecture-naver-web-20261204-074316/naver-web.html
-!.archify/architecture-naver-backend-20261204-074316/
-.archify/architecture-naver-backend-20261204-074316/*
-!.archify/architecture-naver-backend-20261204-074316/naver-backend.html
-!.archify/architecture-naver-backend-go-20261204-074418/
-.archify/architecture-naver-backend-go-20261204-074418/*
-!.archify/architecture-naver-backend-go-20261204-074418/naver-backend-go.html
+!.archify/architecture-naver-backend-20261220-110258/
+.archify/architecture-naver-backend-20261220-110258/*
+!.archify/architecture-naver-backend-20261220-110258/naver-backend.html
+!.archify/architecture-naver-backend-go-20261220-110258/
+.archify/architecture-naver-backend-go-20261220-110258/*
+!.archify/architecture-naver-backend-go-20261220-110258/naver-backend-go.html
 !.archify/workflow-naver-github-workflows-20261204-075349/
 .archify/workflow-naver-github-workflows-20261204-075349/*
 !.archify/workflow-naver-github-workflows-20261204-075349/naver-github-workflows.html
