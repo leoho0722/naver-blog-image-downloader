@@ -254,28 +254,50 @@ func TestReleaseExistingTagBackfillsMissingRelease(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Succeed without changes when the Release already exists
 // TestReleaseExistingTagSucceedsWhenReleaseExists 確認 tag 指向這次部署的 commit 且 Release 已存在 (HTTP 200) 時，
-// Check existing release tag 輸出 state=done、結束碼 0、沒有 workflow 命令，且不改動 tag。
+// Check existing release tag 輸出 state=done、結束碼 0、沒有 workflow 命令，且不改動 tag；
+// 另含超過 pipe 緩衝區 (>128 KiB) 的大型 200 回應，確認取第一行狀態列不會在 pipefail 下因 SIGPIPE 中止。
 func TestReleaseExistingTagSucceedsWhenReleaseExists(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadCheckExistingTagStep(t)
 
-	f, a := contentBackend.newRepo(t, tools, "2.1.8")
-	f.tag("backend-v2.1.8", a)
-	tagBefore := f.git(f.origin, "rev-parse", "refs/tags/backend-v2.1.8")
-	f.cloneAt(a)
-
-	gh := newFakeGH(t, fakeGHConfig{
-		stdout:   "HTTP/2.0 200 OK\r\ncontent-type: application/json\r\n\r\n{\"tag_name\":\"backend-v2.1.8\"}\n",
-		exitCode: 0,
-	})
-	result, outputs := f.runWithOutputAndPath(step, checkExistingTagEnv("backend-v2.1.8", a), gh.binDir)
-	requireExitCode(t, result, 0)
-	requireOnePlainLine(t, result)
-	if outputs["state"] != "done" {
-		t.Errorf("Release 已存在時 state 必須是 done，實際是 %q", outputs["state"])
+	// cases 是短回應與超過 pipe 緩衝區的大型回應兩種情況
+	cases := []struct {
+		// name 是子測試名稱。
+		name string
+		// body 是 HTTP 200 回應的 JSON 本文。
+		body string
+	}{
+		{
+			name: "short_response",
+			body: "{\"tag_name\":\"backend-v2.1.8\"}\n",
+		},
+		{
+			name: "large_response_over_pipe_buffer",
+			body: "{\"tag_name\":\"backend-v2.1.8\",\"body\":\"" + strings.Repeat("a", 150*1024) + "\"}\n",
+		},
 	}
-	if tagAfter := f.git(f.origin, "rev-parse", "refs/tags/backend-v2.1.8"); tagAfter != tagBefore {
-		t.Errorf("Release 已存在時不能改動 tag：原本 %s，之後 %s", tagBefore, tagAfter)
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, a := contentBackend.newRepo(t, tools, "2.1.8")
+			f.tag("backend-v2.1.8", a)
+			tagBefore := f.git(f.origin, "rev-parse", "refs/tags/backend-v2.1.8")
+			f.cloneAt(a)
+
+			gh := newFakeGH(t, fakeGHConfig{
+				stdout:   "HTTP/2.0 200 OK\r\ncontent-type: application/json\r\n\r\n" + c.body,
+				exitCode: 0,
+			})
+			result, outputs := f.runWithOutputAndPath(step, checkExistingTagEnv("backend-v2.1.8", a), gh.binDir)
+			requireExitCode(t, result, 0)
+			requireOnePlainLine(t, result)
+			if outputs["state"] != "done" {
+				t.Errorf("Release 已存在時 state 必須是 done，實際是 %q", outputs["state"])
+			}
+			if tagAfter := f.git(f.origin, "rev-parse", "refs/tags/backend-v2.1.8"); tagAfter != tagBefore {
+				t.Errorf("Release 已存在時不能改動 tag：原本 %s，之後 %s", tagBefore, tagAfter)
+			}
+		})
 	}
 }
 

@@ -305,10 +305,11 @@ jobs:
           fi
 
           # tag 已指向這次部署的 commit：用 gh api --include 查詢 Release，只依標準輸出第一行的 HTTP 狀態碼判斷（不用 jq）
+          # 用參數展開取第一行、不經過 pipe，避免回應本文超過 pipe 緩衝區時在 pipefail 下觸發 SIGPIPE（結束碼 141）
           RELEASE_RESPONSE=""
           GH_STATUS=0
           RELEASE_RESPONSE=$(gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}") || GH_STATUS=$?
-          STATUS_LINE=$(printf '%s\n' "$RELEASE_RESPONSE" | head -n 1)
+          STATUS_LINE=${RELEASE_RESPONSE%%$'\n'*}
           STATUS_LINE=${STATUS_LINE%$'\r'}
           HTTP_STATUS=""
           STATUS_LINE_PATTERN='^HTTP/[0-9.]+[[:space:]]+([0-9]{3})([[:space:]]|$)'
