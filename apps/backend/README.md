@@ -233,7 +233,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 4. **寫回**：以非同步呼叫送出 `complete` 或 `fail`（最多試 2 次，每次最多等 1 秒）；結果超過 256 KiB 時改送內容很小的失敗，並印一行 `result_too_large`。送不出時先保存 log，再以錯誤結束。
 5. **保存 log**：認領成功之後，一定經任務服務保存擷取 log（連線最多等 1 秒、回應最多等 3 秒，只送一次）；保存失敗只印一行 `extraction_log_not_saved`，不影響結果。
 
-這些紀錄與每次呼叫任務服務的 `job_service_call` 都寫在照片函式的日誌群組，說明見下方「Lambda 函式設定」；程式細節見 [`CLAUDE.md`](CLAUDE.md) 的「擷取 `extraction/`」。
+這些紀錄與每次呼叫任務服務的 `job_service_call` 都寫在照片函式的日誌群組，說明見下方「Lambda 函式設定」；程式細節見 [`src/extraction/naver.py`](src/extraction/naver.py) 的 `handle_extraction_worker` 說明。
 
 ### `GET /api/jobs/{job_id}` — 查詢任務進度
 

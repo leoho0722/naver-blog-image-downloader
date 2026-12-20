@@ -20,6 +20,7 @@
 | 在測試環境試我的分支 | CI／CD 與一致性檢查（Deploy Test）、本機部署測試環境 |
 | 從零建立測試環境，或重新給定測試的受保護值 | 本機部署測試環境 |
 | 發版前確認該做哪些事 | 發版檢查清單 |
+| 查被丟掉的付費結果、打包為什麼失敗，或呼叫任務服務花多久 | 日常觀察 |
 | 正式環境部署成功但功能壞了，或想知道最早能退回到哪個版本 | 回復與緊急程序（含「回復的下限」） |
 | 正式的 AI 解析讓模型費用失控，要立刻或長期關掉 | 回復與緊急程序（AI 費用的緊急關閉） |
 | 第一次建立正式的 `prod-ai-parser`，或了解 Go 怎麼發版 | 本機操作正式環境與帳戶基礎 stack（首次建立 `prod-ai-parser`）、CI／CD 與一致性檢查（Backend Go CD、三條發版線的部署順序） |
@@ -2173,18 +2174,9 @@ repo:<owner>@<ownerId>/<repo>@<repoId>:environment:<production 或 test>
 3. 以 `naver-prod-deployer` 在本機重新部署 `naver-account-bootstrap`（見「部署帳戶基礎 stack」；這一步完成之前 CD 無法登入）。
 4. 轉移後重新確認 GitHub 設定（見「帳戶基礎 stack 與部署身分」的 `gh` 指令）：兩個 environment 的部署分支規則、secret `AWS_ACCOUNT_ID`、`test` environment 的變數 `AWS_REGION`，以及 `use_immutable_subject` 仍為 `true`。
 
-## 其他設計決策
+## 日常觀察
 
-### 不設定保留並行數
-
-Go 函式（測試與正式）與 Python 函式（含打包服務函式與任務服務函式）都沒有設定 Lambda 的「保留並行數」（`ReservedConcurrentExecutions`）：
-
-- 帳戶的 Lambda 並行上限只有 10，由帳戶內所有函式共用；Lambda 一律保留 100 個未保留並行數，所以上限 10 的帳戶無法替任何函式設定大於 0 的保留並行數。這條限制只針對大於 0 的值：保留並行數會從未保留的並行數池扣除，而未保留的部分必須至少留下上面說的 100 個，上限 10 做不到；設為 0 不會占用任何並行數，不受這條限制，所以可以用於緊急止血（2026-12-03 已演練，見「AI 費用的緊急關閉」）。
-- AI 費用改由 API stage 的節流限制：**測試環境整個 stage 節流**（每秒 2 個請求、突發 5 個），因為測試 stage 只有測試用的路由；**正式環境只對 AI 路由節流**（同樣每秒 2 個請求、突發 5 個），因為正式 stage 還承載既有的 Python 路由，不能整個 stage 節流（HTTP API 不支援 AWS WAF，路由層級的節流只能以 stage 的 `RouteSettings` 設定）。
-- 代價：10 個並行數是共用的，Go 函式（測試或正式）大量執行時，可能讓正式的 Python 函式或其他專案的函式被節流。
-- 要立刻停掉正式的 AI 解析時，保留並行數是「緊急止血」才用的手動設定，不由模板管理（見「AI 費用的緊急關閉」）；2026-12-03 的演練確認這個帳戶允許把正式 Go 函式的保留並行數設為 0。
-- 日後在 Service Quotas 把帳戶的並行上限調高之後，可以用模板加回保留並行數。
-- **任務服務的並行名額會被擠掉**：任務服務同時承接沒有節流的 `GET /api/jobs/{job_id}` 輪詢、一般任務的提交，以及 Go 函式與擷取 worker 的內部呼叫，又不能保留並行數。輪詢量大時會擠掉 `create` 與 `claim`（回 503，可以恢復）和 `complete`（結果可能被丟掉，見「期限之後送到的結果會被丟掉」）。那一節的三個訊號持續出現時，再評估兩個對策：對 `GET /api/jobs/{job_id}` 加節流（平台 patch），或用同一個映像拆出只收內部呼叫的函式。
+這一節的查詢都用 CloudWatch Logs Insights，要先選對日誌群組：照片函式 `/aws/lambda/<stack 名稱>-python-photo-parser`、任務服務 `/aws/lambda/<stack 名稱>-python-jobs`、打包服務 `/aws/lambda/<stack 名稱>-python-packager`、Go 函式 `/aws/lambda/<stack 名稱>-go-photo-parser`。各紀錄的欄位以印出它的模組說明為準。Go 函式的查詢見 [`apps/backend-go/README.md`](../apps/backend-go/README.md) 的「任務服務客戶端」與「結構化紀錄與用量」。
 
 ### 期限之後送到的結果會被丟掉
 
@@ -2215,7 +2207,59 @@ Go 函式（測試與正式）與 Python 函式（含打包服務函式與任務
 
 3. 任務服務函式的 Lambda 指標 `Throttles`、`Errors`、`AsyncEventsDropped`（`AWS/Lambda` 命名空間）。`AsyncEventsDropped` 是重試用完，或在佇列待滿 480 秒而被丟棄的事件；待滿 480 秒的 `complete` 處理的任務已經逾期，不會再印第 1 項的紀錄，只算進這個指標。
 
-三個訊號持續出現時，先看上一節的「任務服務的並行名額會被擠掉」。
+三個訊號持續出現時，先看「其他設計決策」的「不設定保留並行數」裡「任務服務的並行名額會被擠掉」那一項。
+
+### 呼叫任務服務的往返時間
+
+照片函式（擷取 worker）與打包服務每次呼叫任務服務，都在自己的日誌群組印一行 `job_service_call`（欄位見 `apps/backend/src/jobs/client.py`）。看每個操作的筆數與往返時間：
+
+```text
+filter event = "job_service_call"
+| stats count(), avg(duration_ms), max(duration_ms) by op, outcome
+```
+
+### 打包為什麼失敗或被略過
+
+在打包服務的日誌群組查。紀錄的意思與 `reason` 的值見 `apps/backend/src/packager/worker.py` 與 `apps/backend/src/packager/service.py` 的 `PackageClaimOutcome`、`PackageResultOutcome`。
+
+- **失敗的打包數與原因**：期限之後才發生的非預期失敗，會先印一行真正原因的 `package_failed`，寫入結果時發現已過期限、收斂成 1004 後再印第二行，所以要依 `package_id` 去重，原因看較早那一行：
+
+  ```text
+  filter event = "package_failed"
+  | stats earliest(error_code) as cause_code by package_id
+  | stats count() by cause_code
+  ```
+
+- **沒有認領到打包的執行**（例如 Lambda 重試或同一個事件重複送達，得到 `already_claimed`）：
+
+  ```text
+  filter event = "package_worker_skipped"
+  | stats count() by reason
+  ```
+
+- **已經認領、結果卻沒寫進打包文件的執行**：
+
+  ```text
+  filter event = "package_result_ignored"
+  | stats count() by status, reason
+  ```
+
+  這兩種紀錄的 `reason` 常是 `deadline_passed` 時，對照打包服務函式的 `Throttles` 指標，確認是不是並行名額被節流、拉長了事件排隊；必要時調長 `PACKAGE_LIFETIME_SECONDS`（合約測試要求它至少比函式的 `Timeout` 長 60 秒）。
+
+- **被 Lambda 強制結束的執行**沒有打包 log，原因要看同一個 request id 的 `REPORT` 行：撞到執行時限時帶 `Status: timeout`（不會另外印 `Task timed out`），記憶體用完時帶 `Status: error` 與 `Error Type: Runtime.OutOfMemory`。之後這個打包會由期限收斂，印一行 1004 的 `package_failed`。
+
+## 其他設計決策
+
+### 不設定保留並行數
+
+Go 函式（測試與正式）與 Python 函式（含打包服務函式與任務服務函式）都沒有設定 Lambda 的「保留並行數」（`ReservedConcurrentExecutions`）：
+
+- 帳戶的 Lambda 並行上限只有 10，由帳戶內所有函式共用；Lambda 一律保留 100 個未保留並行數，所以上限 10 的帳戶無法替任何函式設定大於 0 的保留並行數。這條限制只針對大於 0 的值：保留並行數會從未保留的並行數池扣除，而未保留的部分必須至少留下上面說的 100 個，上限 10 做不到；設為 0 不會占用任何並行數，不受這條限制，所以可以用於緊急止血（2026-12-03 已演練，見「AI 費用的緊急關閉」）。
+- AI 費用改由 API stage 的節流限制：**測試環境整個 stage 節流**（每秒 2 個請求、突發 5 個），因為測試 stage 只有測試用的路由；**正式環境只對 AI 路由節流**（同樣每秒 2 個請求、突發 5 個），因為正式 stage 還承載既有的 Python 路由，不能整個 stage 節流（HTTP API 不支援 AWS WAF，路由層級的節流只能以 stage 的 `RouteSettings` 設定）。
+- 代價：10 個並行數是共用的，Go 函式（測試或正式）大量執行時，可能讓正式的 Python 函式或其他專案的函式被節流。
+- 要立刻停掉正式的 AI 解析時，保留並行數是「緊急止血」才用的手動設定，不由模板管理（見「AI 費用的緊急關閉」）；2026-12-03 的演練確認這個帳戶允許把正式 Go 函式的保留並行數設為 0。
+- 日後在 Service Quotas 把帳戶的並行上限調高之後，可以用模板加回保留並行數。
+- **任務服務的並行名額會被擠掉**：任務服務同時承接沒有節流的 `GET /api/jobs/{job_id}` 輪詢、一般任務的提交，以及 Go 函式與擷取 worker 的內部呼叫，又不能保留並行數。輪詢量大時會擠掉 `create` 與 `claim`（回 503，可以恢復）和 `complete`（結果可能被丟掉，見「期限之後送到的結果會被丟掉」）。那一節的三個訊號持續出現時，再評估兩個對策：對 `GET /api/jobs/{job_id}` 加節流（平台 patch），或用同一個映像拆出只收內部呼叫的函式。
 
 ### Python 自呼叫權限涵蓋帶版本的函式 ARN
 

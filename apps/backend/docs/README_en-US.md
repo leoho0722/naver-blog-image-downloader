@@ -230,7 +230,7 @@ After a submission, the job service invokes the photo function asynchronously to
 4. **Publish**: sends `complete` or `fail` with an asynchronous invocation (at most 2 attempts, each waiting at most 1 second); a result larger than 256 KiB is replaced by a small failure and one `result_too_large` line is printed. When Lambda does not accept the invocation, the worker stores its log first and then ends with an error.
 5. **Store the log**: once the job is claimed, the worker always stores its extraction log through the job service (one attempt, at most 1 second to connect and 3 seconds for the answer); when storing fails, it only prints one `extraction_log_not_saved` line and the outcome is not affected.
 
-These records, and the `job_service_call` line printed for every call to the job service, are written to the photo function's log group; see "Lambda Function Configuration" below. For the code-level details, see the section "擷取 `extraction/`" (extraction) in [`CLAUDE.md`](../CLAUDE.md).
+These records, and the `job_service_call` line printed for every call to the job service, are written to the photo function's log group; see "Lambda Function Configuration" below. For the code-level details, see the docstring of `handle_extraction_worker` in [`src/extraction/naver.py`](../src/extraction/naver.py).
 
 ### `GET /api/jobs/{job_id}` — Query Job Progress
 
