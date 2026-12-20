@@ -482,13 +482,12 @@ func TestContentVerifyFailsWhenDockerignoreChanged(t *testing.T) {
 	}
 }
 
-// spectra-scenario: delivery-pipelines / Check the content again before deploying
-// TestContentVerifyUsesMainSnapshot 確認內容步驟只比對傳入的 MAIN_SHA 快照，自己不重新 fetch main：
+// TestContentVerifyUsesMainSnapshot 單獨確認內容步驟只比對傳入的 MAIN_SHA 快照，自己不重新 fetch main：
 //   - 先在 main 指向 A 時建立 clone，把 A 的 SHA 當成 MAIN_SHA 執行內容步驟，結果通過；
 //   - 之後 B (同一個版號、改了模板) 合併進遠端 main，再以同一個 MAIN_SHA (A) 執行內容步驟，結果仍通過 (遠端 main 前進不改變同一個快照的判斷)；
-//   - 模擬 deploy job 的版號步驟重新取得 main (把 B 抓進 clone 並取出 B 的 SHA 當成新的 MAIN_SHA) 後再執行內容步驟，必須失敗並列出 B 改的檔案。
+//   - 把 clone 更新到包含 B 並傳入 B 的 SHA 當成新的 MAIN_SHA 時，內容步驟失敗並列出 B 改的檔案。
 //
-// 兩個比對步驟 (build 與 deploy) 各跑一次；deploy 的步驟搭配 deploy 版號步驟重新取得的新快照，就是情境 Check the content again before deploying 的複查。
+// 兩個比對步驟 (build 與 deploy) 各跑一次；由 deploy job 的版號步驟實際重新取得 main 並交給內容步驟的端對端檢查 (情境 Check the content again before deploying)，見 main_snapshot_behavior_test.go 的 TestMainSnapshotDeployGateChecksContentAgainBeforeDeploying。
 func TestContentVerifyUsesMainSnapshot(t *testing.T) {
 	tools := requireScriptTools(t)
 	verifySteps := loadContentVerifySteps(t)

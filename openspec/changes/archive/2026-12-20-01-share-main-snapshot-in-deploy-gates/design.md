@@ -24,7 +24,7 @@
 
 **Goals:**
 
-- build job、deploy job、Web CD 的 version job 各自只取得一次 `main`，版號與部署內容都對同一個 commit SHA 判斷。
+- build job、deploy job、Web CD 的 version job 裡，版號步驟是版號檢查與內容檢查共同依據的唯一一次取得 `main`，兩者都對同一個 commit SHA 判斷（`Verify commit is on main` 另外取得一次 `main`，只用來確認 commit 位於 `main`）。
 - 內容步驟不再取得 `main`；`main` 在兩步之間前進時，判斷依據和錯誤訊息都和版號步驟一致。
 - 逐字相同的約定不變：build 與 deploy 的內容步驟、build 與 Web 的版號步驟和內容步驟。
 
@@ -107,7 +107,7 @@ deploy job 的 `Verify version is still declared on main` 加上 `id: version`�
 
 **行為**
 
-- build job、deploy job、Web CD 的 version job 各自只有版號步驟取得 `main`；內容步驟沒有任何 `git fetch`。
+- build job、deploy job、Web CD 的 version job 裡，版號步驟是版號檢查與內容檢查共同依據的唯一一次取得 `main`（`Verify commit is on main` 另外取得一次 `main`，只用來確認 commit 位於 `main`）；內容步驟沒有任何 `git fetch`。
 - 版號步驟讀 `main` 的版號一律讀 `${MAIN_SHA}:<版號檔>`；內容步驟一律和 `$MAIN_SHA` 比對。
 - `main` 在版號步驟與內容步驟之間前進時：
   - 只改版號檔：內容步驟和快照比對，結果和快照一致；deploy job 若在取得 AWS 憑證前看到新版號，以既有的「版號不是 `main` 目前宣告的版號」失敗。

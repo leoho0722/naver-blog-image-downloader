@@ -19,7 +19,7 @@
 
 ## Proposed Solution
 
-每個關卡只取得一次 `main`，記下取得的 commit SHA，版號與部署內容都對這個 SHA 驗證：
+每個關卡的版號檢查與內容檢查共用版號步驟那一次取得的 `main` 快照（`Verify commit is on main` 另外取得一次 `main`，只用來確認 commit 位於 `main`），記下取得的 commit SHA，版號與部署內容都對這個 SHA 驗證：
 
 - build job 與 Web CD 的 version job：版號步驟以一次 `git fetch` 同時取得 `main` 與所有 tag，以 `git rev-parse` 記下 `main` 的 SHA，從這個 SHA 讀版號，並以步驟輸出 `main_sha` 交給內容步驟；內容步驟不再 fetch，改和這個 SHA 比對。
 - deploy job：版號步驟比照辦理（只取得 `main`），加上 `id: version` 並輸出 `main_sha`；內容步驟改用它。build job 與 deploy job 的內容步驟維持逐字相同，Web CD 的 version job 與 build job 也維持逐字相同。
@@ -32,7 +32,7 @@
 
 - `infra/contract/workflows` 的行為測試：版號步驟與內容步驟之間 `main` 只改版號檔時，內容步驟以版號步驟記下的 SHA 比對並通過，不讀新的 `main`；`main` 同時改用新版號與新內容時，內容步驟不輸出「同一個版號已經有較新的部署內容」的錯誤。
 - Web CD 的 version job 在兩步之間 `main` 改用新版號又改了部署內容時，內容步驟以記下的 SHA 比對並通過。
-- 看守測試（guard test，以解析 workflow 檢查寫法的合約測試）：build job、deploy job、Web CD 的 version job 各自只有版號步驟取得 `main`，內容步驟沒有任何 `git fetch`，`MAIN_SHA` 取自同一個 job 的版號步驟輸出；三份內容步驟與兩份版號步驟維持逐字相同。
+- 看守測試（guard test，以解析 workflow 檢查寫法的合約測試）：build job、deploy job、Web CD 的 version job 的版號與內容檢查共用版號步驟那一次取得 `main`，內容步驟沒有任何 `git fetch`，`MAIN_SHA` 取自同一個 job 的版號步驟輸出；三份內容步驟與兩份版號步驟維持逐字相同。
 - 在容器內執行 `(cd infra/contract && go vet ./... && go test -race -count=1 ./...)` 全部通過，`gofmt -l .` 沒有輸出。
 
 ## Impact
@@ -47,9 +47,10 @@
     - infra/contract/workflows/backend_cd_test.go
     - infra/contract/workflows/backend_go_cd_test.go
     - infra/contract/workflows/platform_cd_test.go
-    - infra/contract/workflows/web_cd_test.go
     - infra/contract/workflows/skip_steps_behavior_test.go
     - infra/README.md
+  - Unchanged（既有的 `TestWebCDVersionStepsAreIdentical` 不改即通過）:
+    - infra/contract/workflows/web_cd_test.go
   - New:
     - infra/contract/workflows/main_snapshot_behavior_test.go
   - Removed: none

@@ -19,8 +19,8 @@ name: Deploy Component
 # - 輸入 image_source_paths：建置映像用到的來源，有映像時必填、沒有映像時必須留空，要和 Dockerfile 與 .dockerignore 一致。
 # 驗證輸入的步驟把它們依序以多行輸出 deploy_content_paths，build job 再輸出給 deploy job，deploy job 轉交給 release job，
 # release job 再以輸入 deploy_content_paths 傳給 release-component.yml。
-# 要部署時（版號的 tag 還不存在），build job 與 deploy job 各自只由版號步驟取得一次 main 並記下它的 commit SHA（main_sha），
-# 版號與部署內容都對同一個快照判斷（內容步驟不再取得 main），release-component.yml 的 release job 在建立 tag 之前也於單一步驟內取得一次 main 並比對，
+# 要部署時（版號的 tag 還不存在），build job 與 deploy job 的版號檢查與內容檢查共用版號步驟那一次取得的 main 快照（記下它的 commit SHA main_sha，內容步驟不再取得 main；
+# Verify commit is on main 另外取得一次 main，只用來確認 commit 位於 main），release-component.yml 的 release job 在建立 tag 之前也於單一步驟內取得一次 main 並比對，
 # 不同就失敗（步驟 Verify deployed content ...）；
 # 略過時（tag 已存在），build job 比對部署內容和 tag 所在的 commit：tag 所在 commit 比較舊而內容不同時輸出 warning，
 # tag 建在較新的 commit 上時只說明已包含（步驟 Warn if deployed content changed ...），都不讓 run 失敗。

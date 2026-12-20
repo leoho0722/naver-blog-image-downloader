@@ -859,7 +859,7 @@ tests:
 ---
 ### Requirement: Deployment gates decide on one snapshot of main
 
-The build and the deployment of the shared deployment workflow used by Backend CD, Backend Go CD, and Platform CD, and the version job of Web CD, are deployment gates. Each deployment gate SHALL fetch `main` once, record the commit that `main` pointed to, and check both the version and the deployed content of the verified commit against that recorded commit. The content check of a gate SHALL NOT fetch `main` again. When the content check receives no recorded commit, or a value that is not a full commit SHA, it SHALL fail without building or pushing an image, updating a stack, or building or deploying GitHub Pages, and its error SHALL state that the content could not be compared. A commit that reaches `main` after a gate fetched it SHALL be checked by the next gate or by the release before the release tag is created, as defined by the requirement "Release workflows deploy only the latest content of a version". The release of `release-component.yml` already reads the version and the deployed content from one fetch of `main` and SHALL keep doing so.
+The build and the deployment of the shared deployment workflow used by Backend CD, Backend Go CD, and Platform CD, and the version job of Web CD, are deployment gates. In each deployment gate, the version check SHALL perform the single fetch of `main` shared by the version check and the content check, record the commit that `main` pointed to, and check the version of the verified commit against that recorded commit, while the content check SHALL compare the deployed content against the same recorded commit (`Verify commit is on main` fetches `main` separately solely to verify that the commit is contained in `main`). The content check of a gate SHALL NOT fetch `main` again. When the content check receives no recorded commit, or a value that is not a full commit SHA, it SHALL fail without building or pushing an image, updating a stack, or building or deploying GitHub Pages, and its error SHALL state that the content could not be compared. A commit that reaches `main` after a gate fetched it SHALL be checked by the next gate or by the release before the release tag is created, as defined by the requirement "Release workflows deploy only the latest content of a version". The release of `release-component.yml` already reads the version and the deployed content from one fetch of `main` and SHALL keep doing so.
 
 #### Scenario: Keep the gate on its snapshot when main bumps only the version file
 
@@ -901,3 +901,20 @@ The build and the deployment of the shared deployment workflow used by Backend C
 
 - **WHEN** the content check of a deployment gate runs without a recorded commit of `main`, or with a value that is not a full commit SHA
 - **THEN** it fails without building or pushing an image, updating a stack, or building or deploying GitHub Pages, and its error states that the deployed content could not be compared
+
+<!-- @trace
+source: 01-share-main-snapshot-in-deploy-gates
+updated: 2026-12-20
+code:
+  - .github/workflows/deploy-component.yml
+  - .github/workflows/web-cd.yml
+  - infra/README.md
+tests:
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/backend_go_cd_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
+  - infra/contract/workflows/deploy_component_test.go
+  - infra/contract/workflows/main_snapshot_behavior_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+-->

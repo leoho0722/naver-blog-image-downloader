@@ -1,6 +1,7 @@
 package workflows
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -297,6 +298,118 @@ func TestMainSnapshotVersionStepOutputsMainSHAWhenSkipped(t *testing.T) {
 			}
 			if outputs[mainSnapshotOutputName] != a {
 				t.Errorf("略過時版號步驟仍必須輸出 %s=%s，實際是 %q", mainSnapshotOutputName, a, outputs[mainSnapshotOutputName])
+			}
+		})
+	}
+}
+
+// spectra-scenario: delivery-pipelines / Check the content again before deploying
+// TestMainSnapshotDeployGateChecksContentAgainBeforeDeploying 端對端驗證 deploy job 在取得 AWS 憑證前的複查：
+//   - build 通過時 main 指向 A (後端 2.1.8)，build 的版號步驟與內容步驟都通過；
+//   - 在 deploy 取得 AWS 憑證之前，同一個版號 (2.1.8) 但改了 infra/photo-resources.yaml 的 commit B 合併進遠端 main；
+//   - deploy job 真正的版號步驟 (Verify version is still declared on main) 重新取得 main，看到版號仍是 2.1.8 而通過並輸出 main_sha=B；
+//   - deploy job 的內容步驟 (Verify deployed content still matches main) 接下這個 main_sha=B 比對 A，失敗並列出 infra/photo-resources.yaml，不建立任何 tag。
+func TestMainSnapshotDeployGateChecksContentAgainBeforeDeploying(t *testing.T) {
+	tools := requireScriptTools(t)
+	_, steps := loadBackendCD(t)
+	buildVersion := mustStepByID(t, steps["build"], "build", "version")
+	buildContent := mustStepByName(t, steps["build"], "build", backendVerifyContentStepName)
+	deployVersion := mustStepByID(t, steps["deploy"], "deploy", "version")
+	deployContent := mustStepByName(t, steps["deploy"], "deploy", backendVerifyContentAgainStepName)
+
+	f, _ := contentBackend.newRepo(t, tools, "2.1.7")
+	a := contentBackend.bump(f, "2.1.8")
+	f.cloneAt(a)
+
+	// build 關卡：main 指向 A，版號與內容都通過
+	buildVersionResult, buildVersionOutputs := f.runWithOutput(buildVersion, buildVersionStepEnv(a, contentBackend, "backend-v", "skip"))
+	requireExitCode(t, buildVersionResult, 0)
+	requireNoWorkflowCommands(t, buildVersionResult)
+	if buildVersionOutputs["skip"] != "false" || buildVersionOutputs["version"] != "2.1.8" || buildVersionOutputs[mainSnapshotOutputName] != a {
+		t.Fatalf("build 版號步驟必須輸出 skip=false、version=2.1.8 與 main_sha=%s，實際輸出：%v", a, buildVersionOutputs)
+	}
+	buildContentResult := f.run(buildContent, contentVerifyEnv(buildVersionOutputs[mainSnapshotOutputName], contentBackend.deployContent))
+	requireExitCode(t, buildContentResult, 0)
+	requireOnePlainLine(t, buildContentResult)
+
+	// deploy 取得 AWS 憑證之前：同版號、改了模板的 commit B 合併進遠端 main
+	b := f.commit("B: fix photo-resources template under 2.1.8", map[string]string{
+		"infra/photo-resources.yaml": contentChangedContent,
+	})
+
+	// deploy 版號步驟重新取得 main (看到 B，仍是 2.1.8) 並輸出 main_sha=B，再交給 deploy 內容步驟比對失敗
+	deployVersionResult, deployVersionOutputs := f.runWithOutput(deployVersion, deployVersionStepEnv(buildVersionOutputs["version"], contentBackend))
+	requireExitCode(t, deployVersionResult, 0)
+	requireOnePlainLine(t, deployVersionResult)
+	if deployVersionOutputs[mainSnapshotOutputName] != b {
+		t.Fatalf("deploy 版號步驟重新取得 main 後必須輸出新的 %s=%s，實際是 %q", mainSnapshotOutputName, b, deployVersionOutputs[mainSnapshotOutputName])
+	}
+	deployContentResult := f.run(deployContent, contentVerifyEnv(deployVersionOutputs[mainSnapshotOutputName], contentBackend.deployContent))
+	requireContentMismatch(t, deployContentResult, []string{"infra/photo-resources.yaml"})
+	if tags := f.git(f.clone, "tag", "--list"); tags != "" {
+		t.Errorf("deploy 複查失敗時不能建立任何 tag，實際有 %q", tags)
+	}
+}
+
+// TestMainSnapshotVersionStepFailsWhenFetchFails 確認三個版號步驟 (deploy-component.yml 的 build、deploy 與 web-cd.yml 的 version)
+// 在連不到 origin、無法取得最新 main 時都必須失敗 (結束碼非 0)，而且不能寫出 main_sha 放行後續部署。
+func TestMainSnapshotVersionStepFailsWhenFetchFails(t *testing.T) {
+	tools := requireScriptTools(t)
+	_, steps := loadBackendCD(t)
+	_, webSteps := loadWebCD(t)
+
+	// cases 是三個負責取得 main 的版號步驟與各自的執行設定
+	cases := []struct {
+		// name 是子測試名稱。
+		name string
+		// step 是版號步驟。
+		step stepView
+		// line 是使用的發版線。
+		line contentLine
+		// makeEnv 依被檢查的 commit SHA 與版號組出這個步驟需要的 env。
+		makeEnv func(headSHA, version string) map[string]string
+	}{
+		{
+			name: "build",
+			step: mustStepByID(t, steps["build"], "build", "version"),
+			line: contentBackend,
+			makeEnv: func(headSHA, _ string) map[string]string {
+				return buildVersionStepEnv(headSHA, contentBackend, "backend-v", "skip")
+			},
+		},
+		{
+			name: "deploy",
+			step: mustStepByID(t, steps["deploy"], "deploy", "version"),
+			line: contentBackend,
+			makeEnv: func(_, version string) map[string]string {
+				return deployVersionStepEnv(version, contentBackend)
+			},
+		},
+		{
+			name: "web_version",
+			step: mustStepByID(t, webSteps[webCDVersionJob], webCDVersionJob, webCDVersionStepID),
+			line: contentWeb,
+			makeEnv: func(headSHA, _ string) map[string]string {
+				return buildVersionStepEnv(headSHA, contentWeb, webTagPrefix, "skip")
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, a := c.line.newRepo(t, tools, "2.1.8")
+			f.cloneAt(a)
+			f.git(f.clone, "remote", "set-url", "origin", filepath.Join(f.root, "no-such-origin"))
+
+			result, outputs := f.runWithOutput(c.step, c.makeEnv(a, "2.1.8"))
+			if result.ExitCode == 0 {
+				t.Fatalf("連不到 origin、無法取得 main 時步驟必須失敗 (結束碼不是 0)，實際卻以結束碼 0 結束：%v", result)
+			}
+			if got := outputs[mainSnapshotOutputName]; got != "" {
+				t.Errorf("取得 main 失敗時不能輸出 %s，實際是 %q", mainSnapshotOutputName, got)
+			}
+			if tags := f.git(f.clone, "tag", "--list"); tags != "" {
+				t.Errorf("取得 main 失敗時不能建立任何 tag，實際有 %q", tags)
 			}
 		})
 	}
