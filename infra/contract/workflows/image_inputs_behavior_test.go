@@ -568,6 +568,157 @@ func TestDeployComponentValidateInputsOutputsDeployContentPaths(t *testing.T) {
 	}
 }
 
+// requireFixedNameRejected 確認驗證輸入的步驟因為違反固定檔名規則而失敗：
+// 結束碼不是 0、標準輸出剛好一行 ::error::，而且那一行寫出 wantParts 的每一項 (stack 名稱或輸入名稱、呼叫端傳入的路徑與規則要求的路徑)，不比對整句措辭。
+func requireFixedNameRejected(t *testing.T, result scriptResult, wantParts ...string) {
+	t.Helper()
+	if result.ExitCode == 0 {
+		t.Fatalf("違反固定檔名規則時，驗證輸入的步驟必須失敗，實際卻以結束碼 0 結束：%v", result)
+	}
+	requireOutputLines(t, result, validateErrorCommand)
+	requireContains(t, result.Stdout[0], "失敗訊息", wantParts...)
+}
+
+// spectra-scenario: delivery-pipelines / Reject a stack that switches to another existing parameter file
+// TestDeployComponentValidateInputsRejectsSwitchedParameterFile 確認 stack 改選另一個既有的正式參數檔時，Validate inputs 在建置之前失敗，
+// 錯誤是一行 ::error::，寫出 stack 名稱、呼叫端傳入的參數檔與規則要求的參數檔路徑。
+func TestDeployComponentValidateInputsRejectsSwitchedParameterFile(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("找不到 bash，無法執行 workflow 步驟的腳本，略過這個行為測試：%v", err)
+	}
+	script := loadValidateInputsStep(t)
+
+	const (
+		// stackName 是測試使用的正式 stack 名稱。
+		stackName = "prod-photo-resources"
+		// passedParameterFile 是呼叫端改選的另一個既有正式參數檔。
+		passedParameterFile = "infra/params/prod-ai-parser.json"
+		// wantParameterFile 是命名規則要求 stackName 使用的正式參數檔。
+		wantParameterFile = "infra/params/prod-photo-resources.json"
+	)
+	env := validateInputsStepEnv(stackName + "|infra/photo-resources.yaml|" + passedParameterFile + "|PythonImageUri")
+	maps.Copy(env, map[string]string{
+		dockerfileEnvName:       validDockerfile,
+		buildContextEnvName:     validBuildContext,
+		imageNameEnvName:        validImageName,
+		imageSourcePathsEnvName: validImageSourcePaths,
+	})
+	extraFiles := map[string]string{
+		"infra/photo-resources.yaml": "Resources: {}\n",
+		wantParameterFile:            "{}\n",
+		passedParameterFile:          "{}\n",
+	}
+	result, _ := runValidateInputsWithOutput(t, bash, script, env, extraFiles)
+	// stackName 前後加上空白區隔字元，避免它被 wantParameterFile (infra/params/prod-photo-resources.json) 的子字串滿足
+	requireFixedNameRejected(t, result, " "+stackName+" ", passedParameterFile, wantParameterFile)
+}
+
+// spectra-scenario: delivery-pipelines / Reject a template that does not match the stack name
+// TestDeployComponentValidateInputsRejectsMismatchedTemplate 確認 stack 改選另一個與 stack 名稱不符的既有模板時，Validate inputs 在建置與取得 AWS 憑證之前失敗，
+// 錯誤是一行 ::error::，寫出 stack 名稱、呼叫端傳入的模板與規則要求的模板路徑。
+func TestDeployComponentValidateInputsRejectsMismatchedTemplate(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("找不到 bash，無法執行 workflow 步驟的腳本，略過這個行為測試：%v", err)
+	}
+	script := loadValidateInputsStep(t)
+
+	const (
+		// stackName 是測試使用的平台正式 stack 名稱。
+		stackName = "prod-photo-storage"
+		// passedTemplate 是呼叫端改選、檔名和 stackName 不符的既有模板。
+		passedTemplate = "infra/platform/api-gateway.yaml"
+		// wantTemplate 是命名規則要求 stackName 在 infra/platform/ 使用的模板。
+		wantTemplate = "infra/platform/photo-storage.yaml"
+		// parameterFile 是 stackName 對應的正式參數檔。
+		parameterFile = "infra/params/prod-photo-storage.json"
+	)
+	env := validateInputsStepEnv(stackName + "|" + passedTemplate + "|" + parameterFile + "|")
+	maps.Copy(env, map[string]string{
+		dockerfileEnvName:   "",
+		buildContextEnvName: "",
+		imageNameEnvName:    "",
+	})
+	extraFiles := map[string]string{
+		passedTemplate: "Resources: {}\n",
+		wantTemplate:   "Resources: {}\n",
+		parameterFile:  "{}\n",
+	}
+	result, _ := runValidateInputsWithOutput(t, bash, script, env, extraFiles)
+	requireFixedNameRejected(t, result, stackName, passedTemplate, wantTemplate)
+}
+
+// spectra-scenario: delivery-pipelines / Reject a template name found in both template directories
+// TestDeployComponentValidateInputsRejectsDuplicateTemplateName 確認同一個模板檔名同時存在於 infra/ 與 infra/platform/ 時，
+// Validate inputs 在建置與取得 AWS 憑證之前失敗，錯誤是一行 ::error::，同時寫出兩個目錄的模板路徑。
+func TestDeployComponentValidateInputsRejectsDuplicateTemplateName(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("找不到 bash，無法執行 workflow 步驟的腳本，略過這個行為測試：%v", err)
+	}
+	script := loadValidateInputsStep(t)
+
+	const (
+		// stackName 是測試使用的平台正式 stack 名稱。
+		stackName = "prod-photo-storage"
+		// rootTemplate 是放在 infra/ 根目錄的同名模板。
+		rootTemplate = "infra/photo-storage.yaml"
+		// platformTemplate 是放在 infra/platform/ 的同名模板。
+		platformTemplate = "infra/platform/photo-storage.yaml"
+		// parameterFile 是 stackName 對應的正式參數檔。
+		parameterFile = "infra/params/prod-photo-storage.json"
+	)
+	env := validateInputsStepEnv(stackName + "|" + platformTemplate + "|" + parameterFile + "|")
+	maps.Copy(env, map[string]string{
+		dockerfileEnvName:   "",
+		buildContextEnvName: "",
+		imageNameEnvName:    "",
+	})
+	extraFiles := map[string]string{
+		rootTemplate:     "Resources: {}\n",
+		platformTemplate: "Resources: {}\n",
+		parameterFile:    "{}\n",
+	}
+	result, _ := runValidateInputsWithOutput(t, bash, script, env, extraFiles)
+	requireFixedNameRejected(t, result, stackName, rootTemplate, platformTemplate)
+}
+
+// spectra-scenario: delivery-pipelines / Reject another Dockerfile in the build context
+// TestDeployComponentValidateInputsRejectsAlternateDockerfile 確認有映像的發版線把 dockerfile_path 改指到建置目錄裡另一個既有的 Dockerfile 時，
+// Validate inputs 在建置之前失敗，錯誤是一行 ::error::，寫出輸入名稱 dockerfile_path、呼叫端傳入的路徑與規則要求的 <build_context>/Dockerfile。
+func TestDeployComponentValidateInputsRejectsAlternateDockerfile(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("找不到 bash，無法執行 workflow 步驟的腳本，略過這個行為測試：%v", err)
+	}
+	script := loadValidateInputsStep(t)
+
+	const (
+		// buildContext 是測試使用的建置目錄。
+		buildContext = "apps/backend"
+		// passedDockerfile 是呼叫端改選的另一個既有 Dockerfile (不能以 wantDockerfile 為前綴，避免單靠傳入路徑就滿足要求路徑的斷言)。
+		passedDockerfile = "apps/backend/alt.Dockerfile"
+		// wantDockerfile 是命名規則要求 buildContext 使用的 Dockerfile。
+		wantDockerfile = "apps/backend/Dockerfile"
+	)
+	env := validateInputsStepEnv("prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-photo-resources.json|PythonImageUri")
+	maps.Copy(env, map[string]string{
+		dockerfileEnvName:       passedDockerfile,
+		buildContextEnvName:     buildContext,
+		imageNameEnvName:        validImageName,
+		imageSourcePathsEnvName: wantDockerfile + "\n" + buildContext + "/src",
+	})
+	extraFiles := map[string]string{
+		wantDockerfile:                           "FROM scratch\n",
+		passedDockerfile:                         "FROM scratch\n",
+		"infra/photo-resources.yaml":             "Resources: {}\n",
+		"infra/params/prod-photo-resources.json": "{}\n",
+	}
+	result, _ := runValidateInputsWithOutput(t, bash, script, env, extraFiles)
+	requireFixedNameRejected(t, result, "dockerfile_path", passedDockerfile, wantDockerfile)
+}
+
 // callerInputEnvNames 是 reusable workflow 的輸入名稱對應到驗證輸入的步驟讀取的環境變數名稱：
 // 九個輸入在步驟自己的 env，三個映像輸入在 workflow 層級的 env，映像來源也在步驟自己的 env。
 var callerInputEnvNames = map[string]string{
@@ -615,9 +766,8 @@ func callerValidateFiles(t *testing.T, inputs map[string]string) map[string]stri
 	t.Helper()
 	files := map[string]string{inputs["version_file"]: "1.0.0\n"}
 	if inputs["dockerfile_path"] != "" {
+		// Dockerfile 固定是建置目錄底下的 Dockerfile，寫出它時建置目錄會一併建立
 		files[inputs["dockerfile_path"]] = "FROM scratch\n"
-		// 建置目錄必須是目錄：Dockerfile 不一定在它底下，所以另外放一個佔位檔
-		files[inputs["build_context"]+"/.keep"] = "\n"
 	}
 	stacks, problems := parseStackLinesWithImage(inputs["stacks"], inputs["ecr_repository"] != "")
 	for _, problem := range problems {
@@ -630,9 +780,10 @@ func callerValidateFiles(t *testing.T, inputs map[string]string) map[string]stri
 	return files
 }
 
+// spectra-scenario: delivery-pipelines / Accept the current release lines
 // TestDeployComponentValidateInputsPassesReleaseLineSettings 實際執行驗證輸入的步驟，確認三條發版線實際傳入的設定 (取自三個呼叫端 workflow 的 with) 都能通過，
 // 而且輸出的 deploy_content_paths 依序剛好是 design 表格列出的部署內容：
-//   - Backend CD：photo-resources 的模板與正式參數檔，再接 apps/backend 的 Dockerfile、.dockerignore、pyproject.toml、uv.lock 與 src；
+//   - Backend CD：photo-resources 的模板與正式參數檔，再接 apps/backend 的 Dockerfile、.dockerignore、Dockerfile.dockerignore、pyproject.toml、uv.lock 與 src；
 //   - Backend Go CD：AI 解析器的模板與正式參數檔，再接 apps/backend-go 與三個排除行 (*_test.go、testdata、*.md)；
 //   - Platform CD：沒有映像，只有 photo-storage 與 API Gateway 的模板與正式參數檔 (依 stacks 的順序，photo-storage 在前)。
 //

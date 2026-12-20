@@ -2114,6 +2114,40 @@ func TestDeployComponentWorkflowStackTemplatePath(t *testing.T) {
 	}
 }
 
+// TestStackTemplatesHaveUniqueNamesAcrossDirectories 確認 repo 的兩個模板目錄 (infra/ 與 infra/platform/) 沒有同名的 .yaml 模板：
+// 每個 stack 的模板檔名固定是 stack 名稱去掉 prod- 再加 .yaml，若兩個目錄都有同名模板，Validate inputs 會拒絕部署，這裡在 PR 階段就先擋下。
+func TestStackTemplatesHaveUniqueNamesAcrossDirectories(t *testing.T) {
+	// readYAMLNames 列出指定資料夾下所有直接子檔案裡以 .yaml 結尾的檔名集合。
+	readYAMLNames := func(relativeDirectory string) map[string]bool {
+		fullDirectory, err := contract.RepoPath(relativeDirectory)
+		if err != nil {
+			t.Fatalf("找不到 repo 根目錄：%v", err)
+		}
+		entries, err := os.ReadDir(fullDirectory)
+		if err != nil {
+			t.Fatalf("讀取資料夾 %s 失敗：%v", relativeDirectory, err)
+		}
+		names := map[string]bool{}
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".yaml") {
+				names[entry.Name()] = true
+			}
+		}
+		if len(names) == 0 {
+			t.Fatalf("資料夾 %s 裡沒有任何 .yaml 模板，這項檢查等於沒有做", relativeDirectory)
+		}
+		return names
+	}
+
+	rootTemplates := readYAMLNames("infra")
+	platformTemplates := readYAMLNames("infra/platform")
+	for _, name := range slices.Sorted(maps.Keys(rootTemplates)) {
+		if platformTemplates[name] {
+			t.Errorf("模板檔名 %s 同時存在於 infra/%s 與 infra/platform/%s：兩個模板目錄不能有同名模板", name, name, name)
+		}
+	}
+}
+
 // backendJobNames 是 reusable workflow 三個 job 的 name：job 的 id 與名稱固定不變，沒有映像時兩個後端與其他呼叫端看到的 run 都和現在相同。
 var backendJobNames = map[string]string{
 	"build":   "Build image",

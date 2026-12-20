@@ -407,7 +407,7 @@ tests:
 ---
 ### Requirement: Release workflows deploy only the latest content of a version
 
-Backend CD, Backend Go CD, and Platform CD through their shared deployment workflow, and Web CD, SHALL compare the deployed content of the verified commit, not only its version. The deployed content of a release line SHALL consist of the template and the production parameter file of every stack the line updates and, for a release line that builds an image, the image sources the line declares: for Backend CD `apps/backend/Dockerfile`, `apps/backend/.dockerignore`, `apps/backend/pyproject.toml`, `apps/backend/uv.lock`, and `apps/backend/src`; for Backend Go CD everything under `apps/backend-go` except files ending in `_test.go`, the `testdata` directory, and files ending in `.md`. The deployed content of Web CD, which updates no stack, SHALL be everything under `apps/web` except the `apps/web/src/__tests__` directory, `apps/web/CLAUDE.md`, and `apps/web/.env.example`. When the version of the verified commit has no release tag and equals the version declared on the latest `main`, the build SHALL fail before building or pushing an image, or before building the GitHub Pages artifact, when the deployed content of the verified commit differs from that of the latest `main`. For a release line that updates stacks, the deployment SHALL check again before obtaining AWS credentials and SHALL fail without pushing an image or updating a stack when it differs. Web CD SHALL NOT check again before deploying GitHub Pages, because its deployment job checks out no repository content. A failed run SHALL create no tag or Release, and its error SHALL list the differing files and tell the operator that the CD run of the latest `main` commit deploys that version. After the stacks are updated or GitHub Pages is deployed, and before the release tag is created, the release SHALL fetch the latest `main` once more. When that `main` declares a different version and the release runs in the same attempt as the deployment, the release SHALL create the release tag and Release of the deployed version. When only the release is re-run and that `main` declares a different version, the release SHALL compare the deployed content with that of the last later commit on `main` that still declares the deployed version, create the release tag and Release when it is the same, and fail without creating them when it differs, with an error that lists the differing files and tells the operator to confirm which run last updated the stacks for that version. When it declares the same version, the release SHALL compare the deployed content with that of that `main` and, when it differs, SHALL fail without creating the release tag or Release; its error SHALL state that production already runs the content of the verified commit and that the CD run of a later commit on `main` deploys that version and creates the release tag, and SHALL list the differing files. When `main` cannot be fetched, its version cannot be read, or the content cannot be compared, the release SHALL fail without creating the release tag or Release, and its error SHALL tell the operator to re-run the release after fixing the cause. A commit with the same version and different deployed content that reaches `main` after that last fetch is not part of the comparison; its CD run skips and reports the warning described below. When the version of the verified commit already has a release tag, the run SHALL still skip and succeed. It SHALL report one warning that names the release tag, states that the listed files differ from the released content and need another version bump to be deployed, and lists those files, when the commit the release tag points to is an ancestor of the verified commit and the deployed content of the two commits differs. It SHALL NOT report that warning when the deployed content is the same, or when the verified commit is an ancestor of the commit the release tag points to; in the latter case it SHALL state that the release tag already contains the content of the verified commit. A release line that declares image sources outside its build context, declares image sources without building an image, or builds an image without declaring image sources SHALL fail before building.
+Backend CD, Backend Go CD, and Platform CD through their shared deployment workflow, and Web CD, SHALL compare the deployed content of the verified commit, not only its version. The deployed content of a release line SHALL consist of the template and the production parameter file of every stack the line updates and, for a release line that builds an image, the image sources the line declares: for Backend CD `apps/backend/Dockerfile`, `apps/backend/.dockerignore`, `apps/backend/Dockerfile.dockerignore`, `apps/backend/pyproject.toml`, `apps/backend/uv.lock`, and `apps/backend/src`; for Backend Go CD everything under `apps/backend-go` except files ending in `_test.go`, the `testdata` directory, and files ending in `.md`. An image source that exists in neither compared commit SHALL count as unchanged, and adding it SHALL count as a change of the deployed content. The deployed content of Web CD, which updates no stack, SHALL be everything under `apps/web` except the `apps/web/src/__tests__` directory, `apps/web/CLAUDE.md`, and `apps/web/.env.example`. When the version of the verified commit has no release tag and equals the version declared on the latest `main`, the build SHALL fail before building or pushing an image, or before building the GitHub Pages artifact, when the deployed content of the verified commit differs from that of the latest `main`. For a release line that updates stacks, the deployment SHALL check again before obtaining AWS credentials and SHALL fail without pushing an image or updating a stack when it differs. Web CD SHALL NOT check again before deploying GitHub Pages, because its deployment job checks out no repository content. A failed run SHALL create no tag or Release, and its error SHALL list the differing files and tell the operator that the CD run of the latest `main` commit deploys that version. After the stacks are updated or GitHub Pages is deployed, and before the release tag is created, the release SHALL fetch the latest `main` once more. When that `main` declares a different version and the release runs in the same attempt as the deployment, the release SHALL create the release tag and Release of the deployed version. When only the release is re-run and that `main` declares a different version, the release SHALL compare the deployed content with that of the last later commit on `main` that still declares the deployed version, create the release tag and Release when it is the same, and fail without creating them when it differs, with an error that lists the differing files and tells the operator to confirm which run last updated the stacks for that version. When it declares the same version, the release SHALL compare the deployed content with that of that `main` and, when it differs, SHALL fail without creating the release tag or Release; its error SHALL state that production already runs the content of the verified commit and that the CD run of a later commit on `main` deploys that version and creates the release tag, and SHALL list the differing files. When `main` cannot be fetched, its version cannot be read, or the content cannot be compared, the release SHALL fail without creating the release tag or Release, and its error SHALL tell the operator to re-run the release after fixing the cause. A commit with the same version and different deployed content that reaches `main` after that last fetch is not part of the comparison; its CD run skips and reports the warning described below. When the version of the verified commit already has a release tag, the run SHALL still skip and succeed. It SHALL report one warning that names the release tag, states that the listed files differ from the released content and need another version bump to be deployed, and lists those files, when the commit the release tag points to is an ancestor of the verified commit and the deployed content of the two commits differs. It SHALL NOT report that warning when the deployed content is the same, or when the verified commit is an ancestor of the commit the release tag points to; in the latter case it SHALL state that the release tag already contains the content of the verified commit. A release line that declares image sources outside its build context, declares image sources without building an image, or builds an image without declaring image sources SHALL fail before building.
 
 #### Scenario: Do not deploy content that main has replaced under the same version
 
@@ -426,6 +426,12 @@ Backend CD, Backend Go CD, and Platform CD through their shared deployment workf
 - **GIVEN** commit A bumps `apps/backend/pyproject.toml` to `2.1.8`, commit B keeps `2.1.8` and changes only `apps/backend/.dockerignore`, both are on `main`, and no `backend-v2.1.8` tag exists
 - **WHEN** Backend CD runs for commit A
 - **THEN** it fails before building an image, creates no `backend-v2.1.8` tag, and its error lists `apps/backend/.dockerignore`
+
+##### Example: A Dockerfile.dockerignore added before the backend release
+
+- **GIVEN** commit A bumps `apps/backend/pyproject.toml` to `2.1.8`, commit B keeps `2.1.8` and only adds `apps/backend/Dockerfile.dockerignore`, both are on `main`, and no `backend-v2.1.8` tag exists
+- **WHEN** Backend CD runs for commit A
+- **THEN** it fails before building an image, creates no `backend-v2.1.8` tag, and its error lists `apps/backend/Dockerfile.dockerignore`
 
 ##### Example: A page fix merged before the web release
 
@@ -511,6 +517,12 @@ Backend CD, Backend Go CD, and Platform CD through their shared deployment workf
 - **WHEN** Backend CD runs for commit B
 - **THEN** the run succeeds, builds no image, and reports a warning that names `backend-v2.1.7` and lists `infra/photo-resources.yaml` and `apps/backend/src/app.py`
 
+##### Example: A Dockerfile.dockerignore added after backend-v2.1.7
+
+- **GIVEN** the tag `backend-v2.1.7` points to commit A and commit B keeps `2.1.7` and only adds `apps/backend/Dockerfile.dockerignore`
+- **WHEN** Backend CD runs for commit B
+- **THEN** the run succeeds, builds no image, and reports a warning that names `backend-v2.1.7` and lists `apps/backend/Dockerfile.dockerignore`
+
 ##### Example: A fix merged after the last check before the release tag
 
 - **GIVEN** the release of commit A for `1.0.7` fetched `main` before commit B was merged, commit B keeps `1.0.7` and changes `apps/backend-go/article.go`, and `backend-go-v1.0.7` was created on A
@@ -552,10 +564,9 @@ Backend CD, Backend Go CD, and Platform CD through their shared deployment workf
 - **WHEN** a release line that builds an image from `apps/backend` declares `apps/web/src` as an image source
 - **THEN** the build fails before building an image
 
-
 <!-- @trace
-source: 02-align-web-delivery-pipeline
-updated: 2026-12-14
+source: 02-cover-missed-deploy-inputs
+updated: 2026-12-20
 code:
   - .github/workflows/backend-cd.yml
   - .github/workflows/backend-go-cd.yml
@@ -577,6 +588,7 @@ tests:
   - infra/contract/workflows/content_check_behavior_test.go
   - infra/contract/workflows/deploy_component_test.go
   - infra/contract/workflows/deploy_pages_test.go
+  - infra/contract/workflows/helpers_test.go
   - infra/contract/workflows/image_inputs_behavior_test.go
   - infra/contract/workflows/platform_cd_test.go
   - infra/contract/workflows/release_component_test.go
@@ -917,4 +929,53 @@ tests:
   - infra/contract/workflows/main_snapshot_behavior_test.go
   - infra/contract/workflows/platform_cd_test.go
   - infra/contract/workflows/skip_steps_behavior_test.go
+-->
+
+---
+### Requirement: Release lines take stack files and the Dockerfile from fixed names
+
+The shared deployment workflow SHALL accept, for each stack, only the production parameter file `infra/params/<stack name>.json` and only the template whose file name is the stack name without its `prod-` prefix followed by `.yaml`, located in `infra/` or `infra/platform/`. It SHALL fail before building an image or obtaining AWS credentials when a stack names any other parameter file or template, or when a template with that file name exists in both `infra/` and `infra/platform/`. For a release line that builds an image, it SHALL accept only the file named `Dockerfile` directly in the build context as the Dockerfile and SHALL fail before building otherwise. Each of these failures SHALL name the stack or input, the path the caller passed, and the path the rule requires. The contract checks SHALL reject a caller whose stacks break these rules, and the current stacks and Dockerfiles of Backend CD, Backend Go CD, and Platform CD SHALL pass them.
+
+#### Scenario: Reject a stack that switches to another existing parameter file
+
+- **GIVEN** `infra/params/prod-photo-resources.json` and `infra/params/prod-ai-parser.json` both exist
+- **WHEN** a deployment passes the stack line `prod-photo-resources|infra/photo-resources.yaml|infra/params/prod-ai-parser.json|PythonImageUri`
+- **THEN** the build fails before building an image, and its error names `prod-photo-resources`, `infra/params/prod-ai-parser.json`, and `infra/params/prod-photo-resources.json`
+
+#### Scenario: Reject a template that does not match the stack name
+
+- **GIVEN** `infra/platform/photo-storage.yaml` and `infra/platform/api-gateway.yaml` both exist
+- **WHEN** a deployment passes the stack line `prod-photo-storage|infra/platform/api-gateway.yaml|infra/params/prod-photo-storage.json|`
+- **THEN** the build fails before obtaining AWS credentials, and its error names `infra/platform/api-gateway.yaml` and `infra/platform/photo-storage.yaml`
+
+#### Scenario: Reject a template name found in both template directories
+
+- **GIVEN** both `infra/photo-storage.yaml` and `infra/platform/photo-storage.yaml` exist
+- **WHEN** a deployment passes the stack line `prod-photo-storage|infra/platform/photo-storage.yaml|infra/params/prod-photo-storage.json|`
+- **THEN** the build fails before obtaining AWS credentials, and its error names both `infra/photo-storage.yaml` and `infra/platform/photo-storage.yaml`
+
+#### Scenario: Reject another Dockerfile in the build context
+
+- **GIVEN** `apps/backend/Dockerfile` and `apps/backend/Dockerfile.alt` both exist
+- **WHEN** a deployment that builds an image from `apps/backend` passes `apps/backend/Dockerfile.alt` as its Dockerfile
+- **THEN** the build fails before building an image, and its error names `apps/backend/Dockerfile.alt` and `apps/backend/Dockerfile`
+
+#### Scenario: Accept the current release lines
+
+- **WHEN** Backend CD, Backend Go CD, and Platform CD pass their current stacks and image inputs
+- **THEN** the input validation passes, and the deployed content of Backend CD lists `apps/backend/Dockerfile.dockerignore` right after `apps/backend/.dockerignore`
+
+<!-- @trace
+source: 02-cover-missed-deploy-inputs
+updated: 2026-12-20
+code:
+  - .github/workflows/backend-cd.yml
+  - .github/workflows/deploy-component.yml
+  - infra/README.md
+tests:
+  - infra/contract/workflows/backend_cd_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
+  - infra/contract/workflows/deploy_component_test.go
+  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
 -->

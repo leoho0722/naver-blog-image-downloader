@@ -74,12 +74,15 @@ jobs:
       # 正式 ECR repository 的名稱（由 account-bootstrap stack 管理）
       ecr_repository: naver-blog-image-downloader-lambda
       # 映像的來源：部署前用來判斷「部署內容」有沒有變更，要和 apps/backend/Dockerfile 實際複製的檔案、apps/backend/.dockerignore 放行的檔案一致
-      # （Dockerfile、pyproject.toml、uv.lock 與 src/），再加上 .dockerignore 本身：它決定 src/ 底下哪些檔案進入映像，只改它也會改變映像內容。
+      # （Dockerfile、pyproject.toml、uv.lock 與 src/），再加上 .dockerignore 與 Dockerfile.dockerignore：
+      # 兩者決定 src/ 底下哪些檔案進入映像，其中 Dockerfile.dockerignore 是 Docker 依 Dockerfile 名稱決定的 ignore 檔（同時存在時優先於 .dockerignore），
+      # 目前 repo 裡沒有這個檔案（平常不存在不影響比對，日後新增它就會被當成部署內容的差異）。
       # 改 Dockerfile 或 .dockerignore 時要一起改這裡，
       # 由 infra/contract/workflows 的 TestBackendCDCallerPassesImageSourcePaths 檢查內容
       image_source_paths: |
         apps/backend/Dockerfile
         apps/backend/.dockerignore
+        apps/backend/Dockerfile.dockerignore
         apps/backend/pyproject.toml
         apps/backend/uv.lock
         apps/backend/src
