@@ -558,6 +558,42 @@ func (f *repoFixture) run(step stepView, env map[string]string) scriptResult {
 	return scriptResult{ExitCode: output.ExitCode, Stdout: splitLines(output.Stdout), Stderr: output.Stderr}
 }
 
+// runWithOutput 和 run 一樣在 clone 裡執行步驟的 run 腳本，另外在步驟開始前建立空的 GITHUB_OUTPUT 檔案並加進基本環境
+// (不放進步驟 env，所以「env 鍵和步驟宣告的剛好相同」的檢查不變)，執行後以 parseGitHubOutput 回傳步驟寫進 GITHUB_OUTPUT 的輸出。
+func (f *repoFixture) runWithOutput(step stepView, env map[string]string) (scriptResult, map[string]string) {
+	f.t.Helper()
+	if step.Run == "" {
+		f.t.Fatalf("步驟 %q 必須是 run 步驟 (這個測試要執行它的腳本)，實際沒有 run 腳本", step.Name)
+	}
+	if given, declared := slices.Sorted(maps.Keys(env)), slices.Sorted(maps.Keys(step.Env)); !slices.Equal(given, declared) {
+		f.t.Fatalf("步驟 %q 在 workflow 宣告的 env 是 %q，測試給定的是 %q：兩邊必須剛好相同，否則測試會拿缺值的環境變數執行腳本 (或漏給新增的變數)", step.Name, declared, given)
+	}
+
+	scriptPath := filepath.Join(f.root, "step.sh")
+	if err := os.WriteFile(scriptPath, []byte(step.Run), 0o600); err != nil {
+		f.t.Fatalf("寫出步驟腳本失敗：%v", err)
+	}
+	// outputPath 是 GITHUB_OUTPUT 指到的檔案：和 GitHub 的 runner 一樣，每次執行前先建立一個空檔案
+	outputPath := filepath.Join(f.root, "github_output")
+	if err := os.WriteFile(outputPath, nil, 0o600); err != nil {
+		f.t.Fatalf("建立 GITHUB_OUTPUT 的檔案失敗：%v", err)
+	}
+	// scriptEnv 是這次執行腳本的完整環境變數：基本環境、GITHUB_OUTPUT，加上步驟自己的 env
+	scriptEnv := append(slices.Clone(f.env), githubOutputEnvName+"="+outputPath)
+	for _, name := range slices.Sorted(maps.Keys(env)) {
+		scriptEnv = append(scriptEnv, name+"="+env[name])
+	}
+	output, err := runCommand(f.t.Context(), defaultCommandLimits, f.clone, scriptEnv, f.tools.bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+	if err != nil {
+		f.t.Fatalf("執行 %s 來跑步驟 %q 失敗：%v\n標準輸出：%s\n標準錯誤：%s", f.tools.bash, step.Name, err, output.Stdout, output.Stderr)
+	}
+	written, err := os.ReadFile(outputPath)
+	if err != nil {
+		f.t.Fatalf("讀取 GITHUB_OUTPUT 的檔案失敗：%v", err)
+	}
+	return scriptResult{ExitCode: output.ExitCode, Stdout: splitLines(output.Stdout), Stderr: output.Stderr}, parseGitHubOutput(f.t, string(written))
+}
+
 // loadSkipStep 從 Backend CD 的 reusable workflow 的 build job，依名稱取出一個略過步驟，找不到時讓測試立刻失敗；
 // 步驟是不是 run 步驟 (有沒有腳本可以執行) 由 run 檢查。
 func loadSkipStep(t *testing.T, name string) stepView {

@@ -41,6 +41,8 @@ import (
 const (
 	// contentPathsEnvName 是三個步驟共同的環境變數：部署內容，多行，每行一個 git pathspec。
 	contentPathsEnvName = "DEPLOY_CONTENT_PATHS"
+	// contentMainSHAEnvName 是 build 與 deploy 比對步驟的環境變數：版號步驟記下的 main commit SHA。
+	contentMainSHAEnvName = "MAIN_SHA"
 	// contentTagEnvName 是略過時的提醒步驟的環境變數：已經發布的 tag 名稱 (版號步驟的輸出)。
 	contentTagEnvName = "TAG"
 	// contentVersionEnvName 是 release 比對步驟的環境變數：這次部署的版號 (deploy job 的輸出 version)。
@@ -180,9 +182,16 @@ func (l contentLine) bump(f *repoFixture, version string) string {
 	return f.commit("bump to "+version, map[string]string{l.versionFile: l.renderVersion(version)})
 }
 
-// contentPathsEnv 回傳比對步驟的 env：只有 DEPLOY_CONTENT_PATHS，每個 pathspec 一行 (沒有結尾的換行，和 GitHub 把多行輸出展開成環境變數的結果相同)。
+// contentPathsEnv 回傳只帶 DEPLOY_CONTENT_PATHS 的 env：每個 pathspec 一行 (沒有結尾的換行，和 GitHub 把多行輸出展開成環境變數的結果相同)。
 func contentPathsEnv(paths []string) map[string]string {
 	return map[string]string{contentPathsEnvName: strings.Join(paths, "\n")}
+}
+
+// contentVerifyEnv 回傳 build 與 deploy 比對步驟的 env：DEPLOY_CONTENT_PATHS 加上版號步驟記下的 main commit SHA (MAIN_SHA)。
+func contentVerifyEnv(mainSHA string, paths []string) map[string]string {
+	env := contentPathsEnv(paths)
+	env[contentMainSHAEnvName] = mainSHA
+	return env
 }
 
 // contentWarnEnv 回傳略過時的提醒步驟的 env：已經發布的 tag 加上 DEPLOY_CONTENT_PATHS。
@@ -419,16 +428,17 @@ func TestContentVerifyFailsWhenMainReplacedContent(t *testing.T) {
 					a := c.line.bump(f, c.bumped)
 					b := f.commit("B: change the deployed content under the same version", c.changed)
 					f.cloneAt(a)
+					mainSHA := f.git(f.clone, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
 
 					// A 的 run：main 上已經有 B，部署內容不同，步驟失敗
-					requireContentMismatch(t, f.run(verify.step, contentPathsEnv(c.line.deployContent)), c.want)
+					requireContentMismatch(t, f.run(verify.step, contentVerifyEnv(mainSHA, c.line.deployContent)), c.want)
 					if tags := f.git(f.clone, "tag", "--list"); tags != "" {
 						t.Errorf("比對步驟不能建立任何 tag，實際有 %q", tags)
 					}
 
 					// B 的 run：B 就是 main 最新的 commit，部署內容相同，步驟通過
 					f.git(f.clone, "checkout", "--quiet", "--detach", b)
-					result := f.run(verify.step, contentPathsEnv(c.line.deployContent))
+					result := f.run(verify.step, contentVerifyEnv(mainSHA, c.line.deployContent))
 					requireExitCode(t, result, 0)
 					requireOnePlainLine(t, result)
 				})
@@ -455,16 +465,17 @@ func TestContentVerifyFailsWhenDockerignoreChanged(t *testing.T) {
 			a := contentBackend.bump(f, "2.1.8")
 			b := f.commit("B: fix the .dockerignore under the same version", map[string]string{contentBackendDockerignore: contentChangedContent})
 			f.cloneAt(a)
+			mainSHA := f.git(f.clone, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
 
 			// A 的 run：main 上已經有 B，部署內容不同，步驟失敗
-			requireContentMismatch(t, f.run(verify.step, contentPathsEnv(contentBackend.deployContent)), []string{contentBackendDockerignore})
+			requireContentMismatch(t, f.run(verify.step, contentVerifyEnv(mainSHA, contentBackend.deployContent)), []string{contentBackendDockerignore})
 			if tags := f.git(f.clone, "tag", "--list"); tags != "" {
 				t.Errorf("比對步驟不能建立任何 tag，實際有 %q", tags)
 			}
 
 			// B 的 run：B 就是 main 最新的 commit，部署內容相同，步驟通過
 			f.git(f.clone, "checkout", "--quiet", "--detach", b)
-			result := f.run(verify.step, contentPathsEnv(contentBackend.deployContent))
+			result := f.run(verify.step, contentVerifyEnv(mainSHA, contentBackend.deployContent))
 			requireExitCode(t, result, 0)
 			requireOnePlainLine(t, result)
 		})
@@ -472,12 +483,13 @@ func TestContentVerifyFailsWhenDockerignoreChanged(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Check the content again before deploying
-// TestContentVerifyFetchesMainItself 確認比對步驟自己重新取得 origin/main，不依賴前面的步驟取得的結果：
-// 臨時 repo 的 clone 是在 B 合併進 main 之前建立的 (build 通過的那個時間點，A 的部署內容和 main 相同，步驟通過)，
-// 之後 B (同一個版號、不同的部署內容) 才合併進 main，clone 裡的 origin/main 還是舊的；同一個步驟再跑一次必須失敗：
-// 結束碼 1、剛好一行 ::error::，列出 B 改的檔案。沒有重新 fetch 的腳本會拿舊的 origin/main 比對，結果仍然是通過，這個測試會失敗。
-// 兩個比對步驟 (build 與 deploy) 各跑一次；deploy 的步驟就是情境 Check the content again before deploying 的那個複查。
-func TestContentVerifyFetchesMainItself(t *testing.T) {
+// TestContentVerifyUsesMainSnapshot 確認內容步驟只比對傳入的 MAIN_SHA 快照，自己不重新 fetch main：
+//   - 先在 main 指向 A 時建立 clone，把 A 的 SHA 當成 MAIN_SHA 執行內容步驟，結果通過；
+//   - 之後 B (同一個版號、改了模板) 合併進遠端 main，再以同一個 MAIN_SHA (A) 執行內容步驟，結果仍通過 (遠端 main 前進不改變同一個快照的判斷)；
+//   - 模擬 deploy job 的版號步驟重新取得 main (把 B 抓進 clone 並取出 B 的 SHA 當成新的 MAIN_SHA) 後再執行內容步驟，必須失敗並列出 B 改的檔案。
+//
+// 兩個比對步驟 (build 與 deploy) 各跑一次；deploy 的步驟搭配 deploy 版號步驟重新取得的新快照，就是情境 Check the content again before deploying 的複查。
+func TestContentVerifyUsesMainSnapshot(t *testing.T) {
 	tools := requireScriptTools(t)
 	verifySteps := loadContentVerifySteps(t)
 
@@ -486,15 +498,23 @@ func TestContentVerifyFetchesMainItself(t *testing.T) {
 			f, _ := contentBackend.newRepo(t, tools, "2.1.7")
 			a := contentBackend.bump(f, "2.1.8")
 			f.cloneAt(a)
+			snapshotA := f.git(f.clone, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
 
 			// build 通過的時間點：main 就是 A，部署內容相同
-			before := f.run(verify.step, contentPathsEnv(contentBackend.deployContent))
+			before := f.run(verify.step, contentVerifyEnv(snapshotA, contentBackend.deployContent))
 			requireExitCode(t, before, 0)
 			requireOnePlainLine(t, before)
 
-			// 之後 B 合併進 main：clone 還沒有取得它
+			// 之後 B 合併進遠端 main：以同一個 MAIN_SHA (A) 執行，內容步驟不 fetch，結果仍是通過
 			f.commit("B: fix the template under the same version", map[string]string{"infra/photo-resources.yaml": contentChangedContent})
-			after := f.run(verify.step, contentPathsEnv(contentBackend.deployContent))
+			stillOnSnapshot := f.run(verify.step, contentVerifyEnv(snapshotA, contentBackend.deployContent))
+			requireExitCode(t, stillOnSnapshot, 0)
+			requireOnePlainLine(t, stillOnSnapshot)
+
+			// 下一個關卡 (例如 deploy job 的版號步驟) 重新取得 main 後記下新的 MAIN_SHA (B)，內容步驟比對它時失敗並列出 B 改的檔案
+			f.git(f.clone, "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
+			snapshotB := f.git(f.clone, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+			after := f.run(verify.step, contentVerifyEnv(snapshotB, contentBackend.deployContent))
 			requireContentMismatch(t, after, []string{"infra/photo-resources.yaml"})
 		})
 	}
@@ -575,8 +595,9 @@ func TestContentVerifyIgnoresFilesOutsideDeployedContent(t *testing.T) {
 					a := c.line.bump(f, c.bumped)
 					f.commit("B: change only files outside the deployed content", c.changed)
 					f.cloneAt(a)
+					mainSHA := f.git(f.clone, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
 
-					result := f.run(verify.step, contentPathsEnv(c.line.deployContent))
+					result := f.run(verify.step, contentVerifyEnv(mainSHA, c.line.deployContent))
 					requireExitCode(t, result, 0)
 					requireOnePlainLine(t, result)
 				})
@@ -585,10 +606,11 @@ func TestContentVerifyIgnoresFilesOutsideDeployedContent(t *testing.T) {
 	}
 }
 
-// TestContentVerifyFailsWhenComparisonFails 確認比對本身失敗時，比對步驟也失敗，不會放行 (這一項沒有對應的 spec 情境，是 design 的 Behavior)：
+// TestContentVerifyFailsWhenComparisonFails 確認比對本身失敗或沒有收到合法的 MAIN_SHA 時，比對步驟也失敗，不會放行：
 //   - 比對指令失敗 (結束碼不是 0 或 1)：部署內容裡有 git 不認得的 pathspec 寫法 (:(bogus)…，git 結束碼 128)，
 //     步驟必須以結束碼 1 結束，標準輸出剛好一行 ::error::，不列檔案 (沒有檔案可列)；
-//   - 取得 origin/main 失敗：clone 的 origin 指向不存在的位置，步驟必須以非 0 結束碼結束，不能拿 clone 裡舊的 origin/main 比對之後放行。
+//   - MAIN_SHA 是空的或不是 40 碼小寫十六進位 commit SHA (縮短的 SHA、大寫十六進位、分支名稱 origin/main)：
+//     步驟必須以結束碼 1 結束，標準輸出剛好一行 ::error::，不能退回 origin/main 放行。
 //
 // 兩個比對步驟 (build 與 deploy) 各跑一次。
 func TestContentVerifyFailsWhenComparisonFails(t *testing.T) {
@@ -600,19 +622,35 @@ func TestContentVerifyFailsWhenComparisonFails(t *testing.T) {
 			t.Run("invalid_pathspec", func(t *testing.T) {
 				f, a := contentBackend.newRepo(t, tools, "2.1.7")
 				f.cloneAt(a)
+				mainSHA := f.git(f.clone, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
 
-				result := f.run(verify.step, contentPathsEnv([]string{":(bogus)apps/backend/src"}))
+				result := f.run(verify.step, contentVerifyEnv(mainSHA, []string{":(bogus)apps/backend/src"}))
 				requireExitCode(t, result, 1)
 				requireOutputLines(t, result, contentErrorCommand)
 			})
-			t.Run("fetch_fails", func(t *testing.T) {
+			t.Run("missing_or_invalid_main_sha", func(t *testing.T) {
 				f, a := contentBackend.newRepo(t, tools, "2.1.7")
 				f.cloneAt(a)
-				f.git(f.clone, "remote", "set-url", "origin", filepath.Join(f.root, "no-such-origin"))
+				mainSHA := f.git(f.clone, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
 
-				result := f.run(verify.step, contentPathsEnv(contentBackend.deployContent))
-				if result.ExitCode == 0 {
-					t.Fatalf("取得 origin/main 失敗時步驟必須失敗 (結束碼不是 0)，實際卻以結束碼 0 結束：%v", result)
+				// invalidSHAs 是幾種不合法的 MAIN_SHA：空字串、縮短的 SHA、大寫十六進位與 ref 名稱
+				invalidSHAs := []struct {
+					// name 是子測試名稱。
+					name string
+					// value 是傳進 MAIN_SHA 的值。
+					value string
+				}{
+					{"empty", ""},
+					{"short_sha", mainSHA[:12]},
+					{"uppercase_sha", strings.ToUpper(mainSHA)},
+					{"ref_name", "origin/main"},
+				}
+				for _, c := range invalidSHAs {
+					t.Run(c.name, func(t *testing.T) {
+						result := f.run(verify.step, contentVerifyEnv(c.value, contentBackend.deployContent))
+						requireExitCode(t, result, 1)
+						requireOutputLines(t, result, contentErrorCommand)
+					})
 				}
 			})
 		})

@@ -151,7 +151,7 @@ jobs:
             echo "${DEPLOY_CONTENT_DELIMITER}"
           } >> "$GITHUB_OUTPUT"
 
-      # 讀版號並判斷這個版號的 tag 是否已經存在，輸出 skip、tag、version 三個值。
+      # 讀版號並判斷這個版號的 tag 是否已經存在，輸出 skip、tag、version 與 main_sha。
       # 這個步驟和 deploy-component.yml 的 build job 的同名步驟逐字相同（run 腳本連註解也一樣，看守測試確認）；
       # 差別只在 env：build job 的值取自呼叫端傳入的輸入，這裡沒有輸入可以取，所以寫成字面值。
       # tag 已存在（版號沒有 bump）時，skip 是 true，不是失敗：pages 與 release 都會略過，Web CD 成功結束。
@@ -210,8 +210,12 @@ jobs:
           #   這裡在發現 tag 已存在時直接失敗，不再比對版號，讓 tag 的判斷自成一個區塊、讀起來最單純。
           # - tag 不存在：才是真的要部署，必須通過下面的版號比對。
           #
-          # 同步 remote tag，確保能偵測到已存在的 tag
-          git fetch --tags --force
+          # 一次同時取得 main 與所有 tag，並立刻記下 main 的 commit SHA（MAIN_SHA）：
+          # 這個步驟讀 main 的版號、後面 Verify deployed content matches main 比對部署內容，都對同一個快照判斷，
+          # 兩步之間 main 若改用新版號，不會出現版號步驟與內容步驟看到不同 main 的不一致結果。
+          # 後面的步驟不再 fetch，略過時的提醒步驟讀 origin/main 也是同一個快照。
+          git fetch --force origin '+refs/heads/main:refs/remotes/origin/main' '+refs/tags/*:refs/tags/*'
+          MAIN_SHA=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
           # 這次是否略過建置、部署與發版：預設不略過，只有 tag 已存在而且 on_tag_exists 是 skip 時才改成 true
           SKIP=false
           if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
@@ -224,13 +228,13 @@ jobs:
           fi
 
           # 沒有略過（要部署）時，這次的版號必須就是 main 目前宣告的版號，否則較舊的 commit 可能在較新的版本部署完成之後才輪到，
-          # 把正式環境換回舊版。origin/main 是上一個步驟剛取得的；解析方式和上面取得 VERSION 的方式相同。
+          # 把正式環境換回舊版。這裡讀的是剛才記下的同一個 main 快照（MAIN_SHA）；解析方式和上面取得 VERSION 的方式相同。
           # 這個檢查在推送映像之前（推送映像是 deploy job 的事，build 失敗時 deploy 不會執行）。
           # 略過時不比對：略過不會部署任何東西，也就不會把正式環境換回舊版。
           if [ "$SKIP" = "false" ]; then
-            MAIN_VERSION=$(git show "origin/main:${VERSION_FILE}" | read_version)
+            MAIN_VERSION=$(git show "${MAIN_SHA}:${VERSION_FILE}" | read_version)
             if ! [[ "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::origin/main 的 ${VERSION_FILE} 的版號必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
+              echo "::error::origin/main（${MAIN_SHA}）的 ${VERSION_FILE} 的版號必須是 X.Y.Z 三段版號，目前讀到「${MAIN_VERSION}」"
               exit 1
             fi
             if [ "$VERSION" != "$MAIN_VERSION" ]; then
@@ -244,6 +248,7 @@ jobs:
             echo "tag=${TAG}"
             echo "image_tag=${IMAGE_TAG}"
             echo "skip=${SKIP}"
+            echo "main_sha=${MAIN_SHA}"
           } >> "$GITHUB_OUTPUT"
 
       # 以 Node.js 再讀一次版號，和上一個步驟用 sed 讀到的版號交叉比對，兩個值不同就失敗，不建置也不部署網站。
@@ -271,8 +276,8 @@ jobs:
           fi
           echo "版號交叉比對通過：sed 與 Node.js 讀到的都是 ${SED_VERSION}"
 
-      # 要部署時（沒有略過，版號的 tag 還不存在，而且版號等於 main 宣告的版號），部署內容必須等於 origin/main，不同就失敗，不建置、不部署。
-      # 版號步驟只比對版號：前面的 Verify commit is on main 已確認這次的 commit 是 origin/main 的祖先，
+      # 要部署時（沒有略過，版號的 tag 還不存在，而且版號等於版號步驟記下的 main 快照所宣告的版號），部署內容必須等於同一個 main 快照，不同就失敗，不建置、不部署。
+      # 版號步驟只比對版號：前面的 Verify commit is on main 已確認這次的 commit 是 main 的祖先，
       # 所以內容不同，只可能是 main 上之後的 commit 以同一個版號改了部署內容（部署內容見 Declare deployed content 步驟）。
       # 這個步驟和 deploy-component.yml 的 build job 的同名步驟逐字相同（看守測試確認）。
       # deploy-pages.yml 在建置前只確認 commit 位於 main，不再比對部署內容；release-component.yml 在建立 tag 之前會再比對一次，縮小建置與部署期間 main 又前進的時間窗。
@@ -281,20 +286,24 @@ jobs:
         env:
           # 部署內容：每行一個 git pathspec，由 Declare deployed content 步驟輸出
           DEPLOY_CONTENT_PATHS: ${{ steps.inputs.outputs.deploy_content_paths }}
+          # 版號步驟記下的 main commit SHA：版號與部署內容對同一個快照判斷，這個步驟不再 fetch
+          MAIN_SHA: ${{ steps.version.outputs.main_sha }}
         run: |
           set -euo pipefail
 
-          # 比對部署內容和 main 最新的內容。build job 與 deploy job 各有一份這個步驟，GitHub Actions 的步驟之間不能共用 shell 腳本，
-          # 所以各留一份，兩份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
+          # 比對部署內容和版號步驟記下的 main 快照（MAIN_SHA）。build job、deploy job 與 Web CD 的 version job 各有一份這個步驟，
+          # GitHub Actions 的步驟之間不能共用 shell 腳本，所以各留一份，三份 run 必須逐字相同，由 infra/contract/workflows 的看守測試確認。
           #
           # 內容不同時讓步驟失敗，不是略過：這次的 commit 部署的是 main 上已經被取代的內容，
           # 如果照常部署並建立這個版號的 tag，正式環境就會是舊內容；之後 main 上較新的 commit 的 run 只看到版號已經有 tag 就略過，
           # 新的內容永遠不會部署。失敗就不會建立 tag，main 上較新的 commit 的 run 才會接著部署這個版號。
           # 這個失敗的紅色結果是這個 run 唯一的提醒，所以錯誤訊息直接寫出之後要怎麼確認。
 
-          # 重新取得 main，才看得到這個 run 開始之後才合併的 commit；
-          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch，取不到時步驟失敗，不會放行
-          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          # 必須收到版號步驟記下的完整 40 碼小寫十六進位 commit SHA，不退回 origin/main（退回會回到兩個快照的問題）
+          if ! [[ "$MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::沒有收到版號步驟記下的 main commit，無法比對部署內容。這次不會推送映像、不會更新任何 stack，也不會建置或部署網站"
+            exit 1
+          fi
 
           # 部署內容：每行一個 git pathspec，空白行略過
           PATHSPECS=()
@@ -311,14 +320,14 @@ jobs:
           # git diff --quiet 的結束碼：0 是沒有差異，1 是有差異，其他是比對指令本身失敗（例如路徑寫法 git 不認得）。
           # 結束碼先存下來再判斷，結束碼 1 時 set -e 才不會直接中止步驟，三種結果各自輸出自己的說明
           DIFF_STATUS=0
-          git diff --quiet origin/main HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
+          git diff --quiet "$MAIN_SHA" HEAD -- "${PATHSPECS[@]}" || DIFF_STATUS=$?
           case "$DIFF_STATUS" in
             0)
               echo "部署內容和 main 目前的內容相同"
               ;;
             1)
               echo "::error::部署內容和 main 目前的內容不同：main 上同一個版號已經有較新的部署內容。這次不會推送映像、不會更新任何 stack，也不會建立 tag 或 Release。main 上較新的 commit 的 CD run 會部署這個版號；若那個 run 被取消或失敗，請到 Actions 頁面重跑它。不同的檔案列在下面"
-              git diff --name-only origin/main HEAD -- "${PATHSPECS[@]}"
+              git diff --name-only "$MAIN_SHA" HEAD -- "${PATHSPECS[@]}"
               exit 1
               ;;
             *)
@@ -425,7 +434,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # tag 已經由版號步驟的 git fetch --tags --force 取得，checkout 也是完整歷史（fetch-depth: 0），這裡不再 fetch。
+          # tag 已經由版號步驟一次取得 main 與所有 tag 的 git fetch 取得，checkout 也是完整歷史（fetch-depth: 0），這裡不再 fetch。
           # 比對的是被檢查的 commit（HEAD）和 tag，不是 origin/main：main 上之後的 commit 不屬於這次 run，它們各自的 run 會提醒。
           #
           # 只比對內容還不夠，還要看先後：同一個版號的較新 commit 可能已經先部署，把 tag 建在它身上
