@@ -1,7 +1,7 @@
 /**
  * 擷取照片與打包下載用的五個請求函式。每個函式對應的路由與負責回應的服務如下：
  *
- * - submitJob：POST /api/photos，由照片函式（Python）建立一般任務。
+ * - submitJob：POST /api/photos，由任務服務建立一般任務。
  * - submitAiPhotoJob：POST /api/photos/agent，由 Go 函式建立 AI 任務。
  * - checkJobStatus：GET /api/jobs/{job_id}，由任務服務回報任務進度。
  * - requestPackage：POST /api/packages，由打包服務建立打包工作。
@@ -13,7 +13,7 @@
 import { apiGet, apiPost, IDEMPOTENCY_KEY_HEADER } from "./client";
 import type { JobStatusResponse, PackageResponse } from "./types";
 
-/** 提交一般任務的路徑，由照片函式（Python）處理。 */
+/** 提交一般任務的路徑，由任務服務處理。 */
 const PHOTOS_PATH = "/api/photos";
 
 /** 提交 AI 任務的路徑，由 Go 函式處理。 */
