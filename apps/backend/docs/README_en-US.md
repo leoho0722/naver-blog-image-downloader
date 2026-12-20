@@ -352,11 +352,11 @@ The same template creates three Lambda functions in each environment. They share
 | Packaging service function `<stack name>-python-packager` (`prod-photo-resources-python-packager` in production) | `packager_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | The entry logic of packaging and the package worker; reads jobs through the job service function; answers API Gateway's `POST /api/packages` and `GET /api/packages/{package_id}` (since platform 1.3.0); has the S3 permission on `packages/*`, `IMAGE_HOSTS` and `JOB_SERVICE_FUNCTION_NAME` | `/aws/lambda/<stack name>-python-packager` |
 | Job service function `<stack name>-python-jobs` (`prod-photo-resources-python-jobs` in production) | `job_service_app.lambda_handler` (the template swaps the entry point with `ImageConfig.Command`) | Reads jobs and settles expired jobs, answering `get_packageable` and five write operations (`create`, `confirm_dispatch`, `reject_dispatch`, `claim`, `save_extraction_log`) over synchronous invocations and receiving `complete` and `fail` over asynchronous invocations (Go has used six of them since 1.0.7; the photo function's extraction worker has used `claim`, `complete`, `fail` and `save_extraction_log` since backend 2.5.0; `create` with `parser: "regular"` is used by the `POST /api/photos` submission entry), and also API Gateway's `GET /api/jobs/{job_id}` (since platform 1.3.0); it also has the `POST /api/photos` regular-job submission entry (the code exists since backend 2.4.1, and since backend 3.0.0 the photo function forwarded requests to it, and since platform 1.3.1 (change `05-point-photo-route-at-job-service`) API Gateway sends them straight to it and the photo function no longer forwards); has no background worker; the only function it invokes is the photo function of the same stack (Sid `LambdaExtractionInvoke`; only `POST /api/photos` uses it, to dispatch the extraction worker with an asynchronous invocation), and it cannot invoke the packaging service or the Go function; has only the S3 read and write permission on `jobs/*`, no permission on `packages/*`, and no `IMAGE_HOSTS` | `/aws/lambda/<stack name>-python-jobs` |
 
-The photo function and the packaging service function use the same settings:
+The photo function and the packaging service function use the same memory and timeout, but different ephemeral storage:
 
 - **Memory**: 2048 MB
 - **Timeout**: 120 seconds
-- **Ephemeral storage**: 512 MB
+- **Ephemeral storage**: 512 MB for the photo function, 2048 MB for the packaging service function
 - **Runtime**: Container Image
 
 The job service function's settings:

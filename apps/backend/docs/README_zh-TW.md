@@ -352,11 +352,11 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 | 打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`） | `packager_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 打包的入口邏輯與打包 worker；經任務服務函式讀任務；回應 API Gateway 的 `POST /api/packages` 與 `GET /api/packages/{package_id}`（平台 1.3.0 起）；有 `packages/*` 的 S3 權限、`IMAGE_HOSTS` 與 `JOB_SERVICE_FUNCTION_NAME` | `/aws/lambda/<stack 名稱>-python-packager` |
 | 任務服務函式 `<stack 名稱>-python-jobs`（正式是 `prod-photo-resources-python-jobs`） | `job_service_app.lambda_handler`（模板以 `ImageConfig.Command` 換入口） | 讀取任務並收斂逾期任務，以同步呼叫回應 `get_packageable` 與五個寫入操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`save_extraction_log`），以非同步呼叫接收 `complete` 與 `fail`（Go 從 1.0.7 起用其中六個；照片函式的擷取 worker 從後端 2.5.0 起用 `claim`、`complete`、`fail`、`save_extraction_log`；`parser: "regular"` 的 `create` 由 `POST /api/photos` 提交入口使用），也回應 API Gateway 的 `GET /api/jobs/{job_id}`（平台 1.3.0 起）；另有 `POST /api/photos` 一般任務提交入口（後端 2.4.1 起有程式，後端 3.0.0 起由照片函式把請求轉送過來；平台 1.3.1（change `05-point-photo-route-at-job-service`）起由 API Gateway 直接送來，照片函式不再轉送）；沒有背景 worker；唯一會呼叫的函式是同一個 stack 的照片函式（Sid `LambdaExtractionInvoke`，只有 `POST /api/photos` 會以非同步呼叫派送擷取 worker），不能呼叫打包服務或 Go 函式；S3 只有 `jobs/*` 的讀寫權限，沒有 `packages/*` 的權限，也沒有 `IMAGE_HOSTS` | `/aws/lambda/<stack 名稱>-python-jobs` |
 
-照片函式與打包服務函式的設定相同：
+照片函式與打包服務函式的記憶體與逾時相同，暫存空間不同：
 
 - **Memory**: 2048 MB
 - **Timeout**: 120 秒
-- **Ephemeral storage**: 512 MB
+- **Ephemeral storage**: 照片函式 512 MB，打包服務函式 2048 MB
 - **Runtime**: Container Image
 
 任務服務函式的設定：

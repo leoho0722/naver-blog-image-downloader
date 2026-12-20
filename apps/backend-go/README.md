@@ -34,7 +34,7 @@
 
 ## 任務服務客戶端
 
-Go 存取任務的唯一方式，是用 Lambda Invoke 呼叫 Python 的任務服務函式（內部 API 的規則見 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「任務服務 `jobs/`」）。`job_service_client.go` 的 `JobServiceClient` 介面有六個方法，各對應一個操作；函式由環境變數 `JOB_SERVICE_FUNCTION_NAME` 指定（部署的值是任務服務函式的 ARN）。提交入口與背景 worker 都只依賴這個介面，測試可以換成替身。
+Go 存取任務的唯一方式，是用 Lambda Invoke 呼叫 Python 的任務服務函式（內部 API 的規則見 [`apps/backend/src/jobs/api.py`](../backend/src/jobs/api.py) 的模組說明，請求與回應範例在 [`contracts/job/operations.json`](../../contracts/job/operations.json)）。`job_service_client.go` 的 `JobServiceClient` 介面有六個方法，各對應一個操作；函式由環境變數 `JOB_SERVICE_FUNCTION_NAME` 指定（部署的值是任務服務函式的 ARN）。提交入口與背景 worker 都只依賴這個介面，測試可以換成替身。
 
 | 操作 | 方法 | 呼叫方式 | 誰在什麼時候呼叫 |
 | --- | --- | --- | --- |
@@ -107,7 +107,7 @@ filter event = "job_result_failed" and op = "complete"
 | stats count()
 ```
 
-另外看任務服務函式的 Lambda 指標 `Throttles`、`Errors`、`AsyncEventsDropped`。三個訊號的意義與日常檢查見 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「觀察被丟掉的付費結果」。
+另外看任務服務函式的 Lambda 指標 `Throttles`、`Errors`、`AsyncEventsDropped`。三個訊號的意義與日常檢查見 [`infra/README.md`](../../infra/README.md) 的「期限之後送到的結果會被丟掉」。
 
 ## 提交流程
 
@@ -207,6 +207,8 @@ Web 會自動重試 502、503、504，重試沿用同一次提交的 `Idempotenc
 
 任務期限是**提交後 8 分鐘**：6 分鐘給解析視窗，2 分鐘給非同步事件排隊，總長須小於 Web 的 10 分鐘輪詢上限。期限以 UTC Unix 秒保存在 `expires_at`，由任務服務在 `create` 建立任務時寫入。
 
+背景事件在 Lambda 的非同步佇列裡最多保留 480 秒，等於任務期限（`infra/ai-parser.yaml` 的 `GoEventInvokeConfig`；worker 回傳錯誤時最多再重試 2 次，被節流時在保留時間內一直重送）。待滿就丟棄，並算進 Go 函式的 `AsyncEventsDropped`：事件在任務建立之後才派送，所以這時任務一定已經逾期，丟掉不改變結果，任務由狀態查詢收斂成逾時失敗。改任務期限時要一起改這個設定，`infra/contract/aiparser/event_invoke_config_test.go` 會檢查兩者相等。
+
 逾期的任務會收斂成 `failed`，說明為「AI 解析逾時，請重新提交文章。」。判斷期限與寫入都由任務服務負責，Go 不比對期限，也不保留逾時說明的副本。收斂可能發生在：
 
 - worker 認領時任務已逾期：任務服務回 `expired`（它已把任務改為逾時失敗），worker 不啟動解析，記一筆 `terminal_status` 為 `failed` 的 `job_summary`。
@@ -215,7 +217,7 @@ Web 會自動重試 502、503、504，重試沿用同一次提交的 `Idempotenc
 - Python 後端狀態查詢發現逾期：同樣由條件寫入收斂。
 - 用同一把 `Idempotency-Key` 重送時，`create` 發現任務已逾期且從未被受理：任務服務同樣收斂，回報 `next` 是 `failed`，提交入口直接回 500。
 
-任務服務對任務的所有寫入都使用 ETag 條件，競爭時會重讀任務，保留別人先寫入的終態，不會互相覆蓋；規則見 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「任務服務 `jobs/`」。
+任務服務對任務的所有寫入都使用 ETag 條件，競爭時會重讀任務，保留別人先寫入的終態，不會互相覆蓋；規則見 [`apps/backend/src/jobs/service.py`](../backend/src/jobs/service.py) 的模組說明。
 
 **解析期限**：worker 認領任務後，會把解析必須結束的時間定為下面三者中最早的一個，其中「保留時間」是留給保存結果的 20 秒：
 
@@ -302,6 +304,7 @@ worker、提交入口與任務服務客戶端以 JSON 格式把紀錄寫到標�
 | `model_call` | 每次模型呼叫一筆（每篇文章最多一次）。成功為 info，其他結果為 warn | `job_id`、`call_number`、`http_attempts`（實際送出的 HTTP 請求次數，含 SDK 重試）、`outcome`（`success`、`api_error`、`transport_error`、`unverifiable`）、`http_status`、`api_error_type`（兩者有值才輸出）、`input_tokens`、`output_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens` |
 | `job_summary` | 任務進入終態時一筆：worker 的 `complete` 或 `fail` 送出成功之後（狀態是送出的狀態），或 `claim` 回 `expired` 時（狀態是 `failed`）；送出失敗時不寫 | `job_id`、`terminal_status`、`photo_count`、`failed_photo_count`、`total_input_tokens`、`total_output_tokens`、`total_cache_creation_input_tokens`、`total_cache_read_input_tokens`、`elapsed_seconds`，以及挑選結果的欄位（見下表） |
 | `parser_unavailable` | 解析器無法使用時。**暫時性**（`config_error` 為 `secret_read_failed`）：warn，任務維持處理中，回傳錯誤讓 Lambda 重送背景事件。**永久性**（其他分類，包含 `secret_inaccessible`）：error，任務改為失敗，並另有一筆 `job_summary` | `job_id`、`config_error`（設定錯誤的分類） |
+| `parse_failed` | 解析失敗、任務即將改存為失敗時（包含解析期限已到）。分類 `other` 為 error，其他分類為 warn | `job_id`、`failure_category`（失敗分類：`article_unreadable`、`no_body_photo`、`photos_unverifiable`、`model_unavailable`、`extraction_deadline`、`other`，意思見[背景 worker](#背景-worker)） |
 | `submit_rejected` | 提交入口沒有受理請求（回 400、404、405、409 或 503）時。依情況為 info 或 warn；`reason` 為 `uncoded_rejection`（檢查請求時回了沒有錯誤代碼的錯誤，是程式錯誤，回 503）時為 error | `job_id`（已知才有）、`http_status`、`reason`（沒有受理的原因分類；與任務服務有關的五個原因見[任務服務客戶端](#任務服務客戶端)）、`error_code`（JSON 整數）與 `error_meaning`（代碼的白話意思；只有回 400 的紀錄才帶，見[回應碼與錯誤訊息](#回應碼與錯誤訊息)，404、405、409、503 不帶）、`detail`（`reason` 為 `invalid_request` 時，說明哪一項驗證沒通過）、`job_service_operation` 與 `job_service_outcome`（`reason` 為 `job_service_rule_error`、`job_service_call_failed` 或 `job_service_unexpected_next` 時，呼叫的操作與錯誤代號或失敗分類） |
 | `dispatch_failure` | 背景任務派送失敗時 | `job_id`、`failure_kind`（`rejected` 為 error，任務將保存為失敗；`outcome_unknown` 為 warn，任務維持處理中）、`error_type`、`error_code`、`error_http_status`（有才輸出） |
 | `job_service_call` | 每次呼叫任務服務結束時一筆。`ok` 與 `queued` 為 info，任務服務回規則錯誤為 warn，呼叫失敗為 error | `op`、`job_id`、`outcome`、`duration_ms`，以及選用的 `error_code`、`error_http_status`（欄位的意思見[任務服務客戶端](#任務服務客戶端)） |
@@ -328,7 +331,7 @@ worker、提交入口與任務服務客戶端以 JSON 格式把紀錄寫到標�
 `job_id` 就是提交時的 `Idempotency-Key`。要查某個任務的 token 用量與挑選結果，可在 CloudWatch Logs Insights 依 `job_id` 查詢（同一個任務的 `job_service_call` 紀錄也會出現，`op` 與 `duration_ms` 是它的欄位，可以看到每次呼叫任務服務的操作與往返時間）：
 
 ```text
-fields @timestamp, event, op, duration_ms, call_number, http_attempts, outcome, input_tokens, output_tokens, total_input_tokens, total_output_tokens, selection_source, model_selected_count, rule_selected_count, model_only_count, rule_only_count
+fields @timestamp, event, op, duration_ms, reason, failure_kind, failure_category, terminal_status, call_number, http_attempts, outcome, input_tokens, output_tokens, total_input_tokens, total_output_tokens, selection_source, model_selected_count, rule_selected_count, model_only_count, rule_only_count
 | filter job_id = "<job_id>"
 | sort @timestamp asc
 ```
@@ -378,7 +381,7 @@ go test -race -count=1 ./...
 
 ### 命名規則
 
-型別、常數、變數、欄位與函式的名稱**不縮寫**：不用 `Op`、`Req`、`Resp`、`Cfg` 這類，改用完整單字（例如 `Operation`、`Request`、`Response`、`Config`）；Go 慣例的哨兵錯誤 `ErrXxx` 可以保留。同一個概念在 Python 已經有名稱時，沿用同一個名稱，兩邊對照閱讀與搜尋才找得到同一個詞：任務服務的操作名稱、錯誤代號與下一步，Go 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext` 對應 `apps/backend/src/data_models.py` 的同名型別；常數以完整的型別名稱為前綴，例如 `JobServiceOperationCreate`、`JobServiceErrorCodeNotFound`、`JobSubmissionNextDispatch`。Python 沒有對應名稱的概念（例如呼叫失敗的分類 `CallFailureKind`）也用完整單字。新增或改名時，Python 與 Go 兩邊一起改。任務服務請求的 `op` 欄位是既有的介面名稱，不受這條規則影響（Go 紀錄的 `op` 欄位也是同一個名稱）。寫法和 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「開發慣例」一致。
+型別、常數、變數、欄位與函式的名稱**不縮寫**：不用 `Op`、`Req`、`Resp`、`Cfg` 這類，改用完整單字（例如 `Operation`、`Request`、`Response`、`Config`）；Go 慣例的哨兵錯誤 `ErrXxx` 可以保留。同一個概念在 Python 已經有名稱時，沿用同一個名稱，兩邊對照閱讀與搜尋才找得到同一個詞：任務服務的操作名稱、錯誤代號與下一步，Go 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext` 對應 `apps/backend/src/data_models.py` 的同名型別；常數以完整的型別名稱為前綴，例如 `JobServiceOperationCreate`、`JobServiceErrorCodeNotFound`、`JobSubmissionNextDispatch`。Python 沒有對應名稱的概念（例如呼叫失敗的分類 `CallFailureKind`）也用完整單字。新增或改名時，Python 與 Go 兩邊一起改。任務服務請求的 `op` 欄位是既有的介面名稱，不受這條規則影響（Go 紀錄的 `op` 欄位也是同一個名稱）。寫法和 [`apps/backend/CLAUDE.md`](../backend/CLAUDE.md) 的「命名」一致。
 
 ### 測試範圍與 `infra/contract` 的分工
 
