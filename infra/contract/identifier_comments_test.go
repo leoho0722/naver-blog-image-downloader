@@ -15,7 +15,10 @@ import (
 
 // 這個檔案看守根目錄 CLAUDE.md 的註解規則：每個宣告的識別字（函式內的區域變數除外）都要有自己的上方註解，
 // 一則註解不能同時說明兩個以上的識別字（看守只抓得到一行宣告多個名稱；註解文字一次說明兩個名稱的寫法要靠審查）。
-// apps/backend-go 的 identifier_comments_test.go 以同樣的規則看守那個模組；規則改了，兩份要一起改。
+// apps/backend-go 的 identifier_comments_test.go 是同一份看守：從 missingComment 的說明開始到檔案結尾必須逐字相同，
+// 由 identifier_comments_sync_test.go 的 TestIdentifierCommentGuardsMatch 核對；規則改了，兩份要一起改。
+// 看守放在根套件並走訪整個模組，所以只跑根套件的 CI（Backend CI、Backend Go CI、Platform CI）也會檢查子套件的檔案；
+// infra/ 底下的改動都會觸發跑整個模組的 Infra CI，缺漏在合併前就會被擋下，不會留到之後讓不相關的 CI 失敗。
 
 // missingComment 是一個沒有自己上方註解的識別字。
 type missingComment struct {
@@ -30,6 +33,12 @@ type missingComment struct {
 // String 把一筆缺漏寫成「檔案:行號 種類 名稱」，方便在失敗訊息裡直接點過去。
 func (missing missingComment) String() string {
 	return fmt.Sprintf("%s:%d %s %s", missing.position.Filename, missing.position.Line, missing.kind, missing.name)
+}
+
+// hasOwnComment 回報一則上方註解有沒有說明文字。只有編譯指示（例如 //go:embed、//nolint:unused）的註解不算：
+// Text 會拿掉這類指示，剩下空字串就代表沒有任何說明。
+func hasOwnComment(group *ast.CommentGroup) bool {
+	return group != nil && strings.TrimSpace(group.Text()) != ""
 }
 
 // findMissingComments 列出一個檔案裡沒有自己上方註解的識別字，依出現順序排列。
@@ -53,14 +62,14 @@ func findMissingComments(fileSet *token.FileSet, file *ast.File) []missingCommen
 		for _, spec := range declaration.Specs {
 			switch typed := spec.(type) {
 			case *ast.TypeSpec:
-				if typed.Doc == nil && (grouped || declaration.Doc == nil) {
+				if !hasOwnComment(typed.Doc) && (grouped || !hasOwnComment(declaration.Doc)) {
 					report(typed.Pos(), prefix+"型別", typed.Name.Name)
 				}
 			case *ast.ValueSpec:
 				kind := prefix + map[token.Token]string{token.CONST: "常數", token.VAR: "變數"}[declaration.Tok]
 				if len(typed.Names) > 1 {
 					report(typed.Pos(), kind+"（一行宣告多個名稱）", joinNames(typed.Names))
-				} else if typed.Doc == nil && (grouped || declaration.Doc == nil) {
+				} else if !hasOwnComment(typed.Doc) && (grouped || !hasOwnComment(declaration.Doc)) {
 					report(typed.Pos(), kind, typed.Names[0].Name)
 				}
 			}
@@ -69,7 +78,7 @@ func findMissingComments(fileSet *token.FileSet, file *ast.File) []missingCommen
 	for _, declaration := range file.Decls {
 		switch typed := declaration.(type) {
 		case *ast.FuncDecl:
-			if typed.Doc == nil {
+			if !hasOwnComment(typed.Doc) {
 				kind := "函式"
 				if typed.Recv != nil {
 					kind = "方法"
@@ -92,7 +101,7 @@ func findMissingComments(fileSet *token.FileSet, file *ast.File) []missingCommen
 				switch {
 				case len(field.Names) > 1:
 					report(field.Pos(), "struct 欄位（一行宣告多個名稱）", joinNames(field.Names))
-				case field.Doc != nil:
+				case hasOwnComment(field.Doc):
 				case len(field.Names) == 1:
 					report(field.Pos(), "struct 欄位", field.Names[0].Name)
 				default:
@@ -102,7 +111,7 @@ func findMissingComments(fileSet *token.FileSet, file *ast.File) []missingCommen
 		case *ast.InterfaceType:
 			for _, method := range typed.Methods.List {
 				// 沒有名稱的是嵌入的介面或型別集合（例如 error、~int），不是方法，不檢查
-				if len(method.Names) > 0 && method.Doc == nil {
+				if len(method.Names) > 0 && !hasOwnComment(method.Doc) {
 					report(method.Pos(), "interface 方法", method.Names[0].Name)
 				}
 			}
@@ -122,7 +131,7 @@ func joinNames(names []*ast.Ident) string {
 	return strings.Join(texts, ", ")
 }
 
-// TestEveryIdentifierHasItsOwnComment 確認 infra/contract 模組（含子套件與測試，不含 testdata）的每個 Go 檔案都遵守註解規則，
+// TestEveryIdentifierHasItsOwnComment 確認這個模組（含子套件與測試，不含 testdata）的每個 Go 檔案都遵守註解規則，
 // 失敗時列出每個缺漏的檔案、行號、種類與名稱。
 func TestEveryIdentifierHasItsOwnComment(t *testing.T) {
 	var paths []string
@@ -180,17 +189,36 @@ const (
 
 var first, second = 5, 6
 
+// documentedVariable 有自己的註解。
+var documentedVariable = 7
+
+var bareVariable = 8
+
+//go:embed sample.txt
+var directiveOnlyVariable string
+
 // documentedType 有自己的註解。
 type documentedType struct {
 	// documentedField 有自己的註解。
 	documentedField int
 	bareField int
 	left, right int
+	//nolint:unused
+	directiveOnlyField int
 	documentedEmbedded
 }
 
 // documentedEmbedded 有自己的註解。
 type documentedEmbedded struct{}
+
+type bareType int
+
+// 群組上方的整體說明不算個別的註解。
+type (
+	// groupedDocumentedType 有自己的註解。
+	groupedDocumentedType int
+	groupedBareType int
+)
 
 // documentedInterface 有自己的註解。
 type documentedInterface interface {
@@ -201,10 +229,13 @@ type documentedInterface interface {
 }
 
 func bareFunction() {
-	const localBare = 7
+	const localBare = 9
 	// localDocumented 有自己的註解。
-	const localDocumented = 8
-	var localVariable = 9
+	const localDocumented = 10
+	type localBareType int
+	// localDocumentedType 有自己的註解。
+	type localDocumentedType int
+	var localVariable = 11
 	_ = localVariable
 	cases := []struct {
 		// input 有自己的註解。
@@ -213,6 +244,9 @@ func bareFunction() {
 	}{}
 	_ = cases
 }
+
+//go:noinline
+func directiveOnlyFunction() {}
 
 // documentedMethod 有自己的註解。
 func (documentedType) documentedMethod() {}
@@ -232,13 +266,20 @@ func (documentedType) bareMethod() {}
 		"常數 bareConstant",
 		"常數 groupedBare",
 		"變數（一行宣告多個名稱） first, second",
+		"變數 bareVariable",
+		"變數 directiveOnlyVariable",
 		"struct 欄位 bareField",
 		"struct 欄位（一行宣告多個名稱） left, right",
+		"struct 欄位 directiveOnlyField",
 		"嵌入的 struct 欄位 documentedEmbedded",
+		"型別 bareType",
+		"型別 groupedBareType",
 		"interface 方法 BareMethod",
 		"函式 bareFunction",
 		"函式內的常數 localBare",
+		"函式內的型別 localBareType",
 		"struct 欄位 want",
+		"函式 directiveOnlyFunction",
 		"方法 bareMethod",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
