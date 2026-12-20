@@ -138,7 +138,7 @@ filter event = "job_result_failed" and op = "complete"
 
 ### 文章網址規則
 
-提交的 `blog_url` 由 `NormalizeBlogURL`（`http.go`）檢查並正規化；不合格就回 400「請貼上單篇 Naver 部落格文章的網址。」（Python 後端用同一句）。規則的依據是 `photo-jobs` spec 的「Photo jobs accept only single Naver blog article URLs」，Web、Go 後端與 Python 後端用同一套規則，並以同一份案例檔 [`contracts/job/blog_urls.json`](../../contracts/job/blog_urls.json) 測試（案例檔的格式與用法見 [`contracts/job/README.md`](../../contracts/job/README.md)）。
+提交的 `blog_url` 由 `NormalizeBlogURL`（`http.go`）檢查並正規化；不合格就回 400「請貼上單篇 Naver 部落格文章的網址。（錯誤代碼：2022）」（Python 後端用同一句）。規則的依據是 `photo-jobs` spec 的「Photo jobs accept only single Naver blog article URLs」，Web、Go 後端與 Python 後端用同一套規則，並以同一份案例檔 [`contracts/job/blog_urls.json`](../../contracts/job/blog_urls.json) 測試（案例檔的格式與用法見 [`contracts/job/README.md`](../../contracts/job/README.md)）。
 
 `NormalizeBlogURL` 依序做下面幾件事：
 
