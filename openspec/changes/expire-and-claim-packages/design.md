@@ -212,8 +212,8 @@ worker 認領之後的每一個結束結果（取任務失敗的各種訊息、`
 
 - **部署**：以 Deploy Test 部署分支的映像（Deploy Test 只能從 `main` 執行，以 `main` 上的 workflow 建置指定的 commit，見 change `stream-package-zip-and-ci-followups` 的 tasks 5.2），部署完成後以 `gh workflow disable deploy-test.yml` 暫停 Deploy Test，避免演練到一半被別的部署蓋掉（`infra/README.md` 的慣例）。模板只改註解，不需要另外建立變更集。
 - **正常打包**：用 Claude in Chrome 從本機 Web 開發伺服器（指向測試 API）完成一般任務 `edament/224238392216`（23 張）與 AI 任務 `b_melda/224502579003`（111 張）的「全部下載」。以 `naver-readonly` 讀打包文件，確認 `expires_at` 等於 `created_at` 加 180、有三個認領欄位，記錄 `worker_claimed_at` 減 `created_at`。
-- **收斂**：以 `naver-test-deployer` 在測試儲存桶放一份 `processing`、`expires_at` 已過的合成打包文件，`GET /api/packages/{package_id}` 回 HTTP 500 與 `打包時發生錯誤，請稍後再試。（錯誤代碼：1004）`，打包服務的日誌群組有剛好一行 `error_code` 1004 的 `package_failed`。
-- **被停掉與重試**：先打包一個小任務（例如 23 張的一般任務）讓打包服務函式暖機，再以 `naver-test-deployer` 暫時把測試環境打包服務函式的執行時限調短（例如 3 秒，以變更集或函式設定，做法在驗收前和使用者確認），然後打包 111 張的 AI 任務。先暖機的原因：`POST /api/packages` 也在同一支函式執行，而且會同步呼叫任務服務（最多等 15 秒），冷啟動時 3 秒的時限可能讓 POST 本身就逾時。預期：日誌有 `Task timed out`；約 1 分鐘後的重試印 `package_worker_skipped`（`already_claimed`），那次呼叫的 Duration 遠小於 3 秒、沒有下載；建立後 180 秒之後查詢得到 `1004` 的失敗。結束後把執行時限改回 120 秒，並以 `naver-readonly` 確認。
+- **收斂**：以 `naver-test-deployer` 在測試儲存桶放一份 `processing`、`expires_at` 已過的合成打包文件，`GET /api/packages/{package_id}` 回 HTTP 500 與 `打包時發生錯誤，請稍後再試。（錯誤代碼：1004）`，打包服務的日誌群組有剛好一行 `error_code` 1004 的 `package_failed`。實際驗收時使用者改選不放合成文件，改用「被停掉與重試」產生的真實逾期打包驗證這三點（見 tasks 的 6.2）。
+- **被停掉與重試**：先打包一個小任務（例如 23 張的一般任務）讓打包服務函式暖機，再以 `naver-test-deployer` 暫時把測試環境打包服務函式的執行時限調短（例如 3 秒，以變更集或函式設定，做法在驗收前和使用者確認），然後打包 111 張的 AI 任務。先暖機的原因：`POST /api/packages` 也在同一支函式執行，而且會同步呼叫任務服務（最多等 15 秒），冷啟動時 3 秒的時限可能讓 POST 本身就逾時。預期：被停掉的那次呼叫在日誌群組的 `REPORT` 行帶 `Status: timeout`（6.3 實測沒有另外印 `Task timed out`）；約 1 分鐘後的重試印 `package_worker_skipped`（`already_claimed`），那次呼叫的 Duration 遠小於 3 秒、沒有下載；建立後 180 秒之後查詢得到 `1004` 的失敗。結束後把執行時限改回 120 秒，並以 `naver-readonly` 確認。
 - **紀錄**：每項的結果寫在 tasks 對應任務的下方；帳號 ID、API ID、ARN、預先簽名網址一律遮蔽。
 
 **上線後**（正式確認）：
