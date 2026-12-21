@@ -656,7 +656,7 @@ IMAGE_PARAMETER=PythonImageUri
   git fetch --quiet origin
   # 先確認本機有這個 commit：不在本機時 merge-base 也會失敗，訊息會誤報成「沒有包含 main」
   git cat-file -e "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}^{commit}" 2>/dev/null \
-    || { echo "本機沒有 commit $PREVIEW_COMMIT：fork 的 PR 先執行 git fetch origin pull/<PR 編號>/head" >&2; exit 1; }
+    || { echo "本機沒有 commit ${PREVIEW_COMMIT}：fork 的 PR 先執行 git fetch origin pull/<PR 編號>/head" >&2; exit 1; }
   git merge-base --is-ancestor origin/main "$PREVIEW_COMMIT" \
     || { echo "PR 分支還沒包含最新的 main：先把 main 合併進 PR 分支（或 rebase），等 CI 重跑通過再預覽" >&2; exit 1; }
 
@@ -1426,7 +1426,7 @@ ORPHAN_NAME=<函式的完整名稱>
     --query 'StackResources[].[PhysicalResourceId]' --output text)"
   for resource in "$ORPHAN_NAME" "${ORPHAN_NAME}-role" "/aws/lambda/${ORPHAN_NAME}"; do
     if grep -qxF -- "$resource" <<< "$STACK_RESOURCES"; then
-      echo "$resource 仍屬於 $STACK_NAME，停止，沒有刪除任何資源" >&2
+      echo "$resource 仍屬於 ${STACK_NAME}，停止，沒有刪除任何資源" >&2
       exit 1
     fi
   done
