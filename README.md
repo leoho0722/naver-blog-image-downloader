@@ -210,4 +210,4 @@ pnpm dev --port 4173 --strictPort   # 開發伺服器 http://localhost:4173（�
 
 ## 開發規範與共用準則
 
-所有跨元件的開發準則（正體中文註解、Conventional Commits、Spectra SDD 流程）集中於 [CLAUDE.md](CLAUDE.md)。各元件專屬規則在各自 `apps/<name>/CLAUDE.md`。
+所有跨元件的開發準則（正體中文註解、Conventional Commits、Spectra SDD 流程）集中於 [AGENTS.md](AGENTS.md)。各元件專屬規則在各自 `apps/<name>/CLAUDE.md`。

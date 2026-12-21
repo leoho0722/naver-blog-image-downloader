@@ -1,4 +1,4 @@
-"""看守根目錄 CLAUDE.md 的註解規則：每個宣告的識別字（函式內的區域變數除外）都要有自己的說明。
+"""看守根目錄 AGENTS.md 的註解規則：每個宣告的識別字（函式內的區域變數除外）都要有自己的說明。
 
 Python 的範圍與寫法：
 - 模組層級的常數與變數：上方寫 # 註解。
@@ -148,7 +148,7 @@ class IdentifierCommentTests(unittest.TestCase):
         self.assertEqual(
             problems,
             [],
-            "下列識別字沒有自己的說明（規則見根目錄 CLAUDE.md 的「程式碼註解與 log 語言」）：\n" + "\n".join(problems),
+            "下列識別字沒有自己的說明（規則見根目錄 AGENTS.md 的「程式碼註解與 log 語言」）：\n" + "\n".join(problems),
         )
 
 

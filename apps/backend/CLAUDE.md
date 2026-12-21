@@ -1,6 +1,6 @@
 # Backend 開發指引
 
-> 共用規範（註解、版號、Spectra、Dev Container）見根目錄 [CLAUDE.md](../../CLAUDE.md)。
+> 共用規範（註解、版號、Spectra、Dev Container）見根目錄 [AGENTS.md](../../AGENTS.md)。
 > API 的請求、回應碼、訊息、環境變數與函式設定見 [README.md](README.md)；部署程序、上線順序、回復的下限與日常觀察見 [infra/README.md](../../infra/README.md)。行為的規格以 `openspec/specs/` 為準（`photo-jobs`、`backend-job-service`、`backend-photo-extraction`、`backend-image-packaging`、`backend-api-routes`）。各模組的規則寫在自己的模組說明（docstring），改程式前先讀那裡。
 
 ## 三支函式
@@ -52,7 +52,7 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 
 ## 驗證
 
-在 Dev Container 內的 `apps/backend` 執行（容器內的 Python 環境見根目錄 CLAUDE.md）：
+在 Dev Container 內的 `apps/backend` 執行（容器內的 Python 環境見根目錄 AGENTS.md）：
 
 ```bash
 uv sync --locked                                                      # 安裝鎖定的依賴與 dev 群組（含 ruff）

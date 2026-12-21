@@ -1,6 +1,6 @@
 # Web 開發指引
 
-> 共用規範（正體中文註解、Conventional Commits、版號管理、Spectra SDD）請參閱 monorepo root [CLAUDE.md](../../CLAUDE.md)。
+> 共用規範（正體中文註解、Conventional Commits、版號管理、Spectra SDD）請參閱 monorepo root [AGENTS.md](../../AGENTS.md)。
 
 ## 技術棧
 
