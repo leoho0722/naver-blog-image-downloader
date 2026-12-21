@@ -1421,6 +1421,10 @@ ORPHAN_NAME=<函式的完整名稱>
 
 (
   set -euo pipefail
+  # 身分與區域只在這個子 shell 裡生效，執行完不會留在終端機
+  export AWS_PROFILE="<管理身分的 profile>"
+  export AWS_REGION=ap-northeast-1
+
   # 函式、角色與日誌群組只要有一項還屬於這個 stack，就停下來，什麼都不刪
   STACK_RESOURCES="$(aws cloudformation describe-stack-resources --stack-name "$STACK_NAME" \
     --query 'StackResources[].[PhysicalResourceId]' --output text)"
