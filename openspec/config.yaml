@@ -5,5 +5,15 @@ context: |
   專案規則（註解與 log 的語言、版號與發布、哪些改動要走 Spectra）以根目錄 AGENTS.md 為準，單一元件的規則見該元件的 CLAUDE.md；這裡不重複。
 
 rules:
+  language: traditional-chinese
+  design:
+    - 請使用正體中文進行撰寫
+  proposal:
+    - 請使用正體中文進行撰寫
   specs:
+    - 請使用正體中文進行撰寫；Spectra skill 寫的「specs are always English」不適用於這個專案，也不必再產生 review translation
     - 使用 Given/When/Then 格式
+    - '格式標記與關鍵字保留英文，例如 `## ADDED Requirements`、`### Requirement:`、`#### Scenario:`、`**WHEN**`、`SHALL`'
+    - '修改既有需求時，需求與情境的名稱照抄主 spec，不翻譯：需求名稱不同時 `spectra archive` 會拒絕，測試的 `spectra-scenario` 標記也以情境名稱對應'
+  tasks:
+    - 請使用正體中文進行撰寫

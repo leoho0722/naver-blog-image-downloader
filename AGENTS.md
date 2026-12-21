@@ -110,4 +110,6 @@ backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `m
 - 只新增或修改測試
 - 開發工具與建置工具（Dev Container、lint/format 規則本身、只在開發時用的依賴、uv 這類建置工具的版本）
 
+proposal、design、spec 與 tasks 一律以正體中文撰寫。Spectra skill 寫的「specs are always English」不適用於這個專案，spec 的寫法見 `openspec/config.yaml` 的 `rules`。
+
 建立 change 時，若 `openspec/specs/` 已有相關 spec，須在 proposal 的 Modified Capabilities 中自動關聯，確保 archive 時 delta spec 能同步回主 spec。詳細工具用法請參考頂部 Spectra 區塊。
