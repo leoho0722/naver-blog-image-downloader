@@ -96,7 +96,7 @@
   - 另外跑了 `infra/contract` 的 `gofmt`、`go vet` 與 `go test -race -count=1 ./...`，全部通過（這次沒有改模板）。
   - `spectra validate restrict-extraction-browser-hosts` 通過，`spectra analyze` 沒有發現問題。
 
-- [ ] 6.2 [after: 6.1] 測試環境驗收：開 PR、CI 通過後，以 Deploy Test 部署 PR 分支，經測試 API 送出下列文章，每個任務的狀態碼、張數、`elapsed_time` 與日誌查詢結果記在這個任務下方：
+- [x] 6.2 [after: 6.1] 測試環境驗收：開 PR、CI 通過後，以 Deploy Test 部署 PR 分支，經測試 API 送出下列文章，每個任務的狀態碼、張數、`elapsed_time` 與日誌查詢結果記在這個任務下方：
   - 正常文章（一般任務）`14bogang/224508317507`、`edament/224238392216`、`danharutravel/224192039897`、`b_melda/224502579003`、`agrippa0603/224502345639`：都是 `completed`，照片數和設計「量測：主機限制（2026-12-21）」相同，依序是 12、23、14、111、4。數字不同時，先在本機映像以修改前的程式重新量測當下的張數，再判斷是文章改過還是這次的改動造成的。
   - 不存在的文章（一般任務與 AI 任務各一次）`ecopiagp/221501832866`、`dangjin_fc/222208540065`、`afreecatvblog/222091129181`，依序是設計「量測：看不到的文章（2026-12-21）」的三種不存在：查詢都回 404 與「找不到這篇文章，可能已被刪除，或網址有誤。」；一般任務的 `elapsed_time` 不超過 5 秒；AI 任務沒有 `model_call` 紀錄。
   - 不公開的文章（一般任務）`korailblog/10147348429`、`savethechildrenkr/222008694535`：查詢都回 500 與「無法讀取這篇文章，請確認網址是否正確，或稍後再試。」，沒有照片。
@@ -122,7 +122,8 @@
 
     - 照片函式的日誌：`main_frame` 是 `true` 的 `extraction_navigation_blocked` 是 0 筆，`false` 的有 3 筆，主機都是側欄小工具的 `blog.naverblogwidget.com`；沒有錯誤紀錄。
     - 以同一把 `Idempotency-Key` 重送 6 個文章不存在的任務，都回 202、接著查詢仍是 404。和 spec 原本寫的「回 500」不同，原因與更正見「變更紀錄」。
-    - 尚未確認：AI 任務沒有 `model_call` 紀錄。部署用的測試身分沒有讀取 `test-ai-parser-go-photo-parser` 日誌的權限，要改用唯讀身分查詢。
+    - AI 函式的日誌（唯讀身分查詢）：三個不存在的文章都有 `parse_failed`，沒有 `model_call`；只有正常文章那個任務有 1 筆 `model_call`。
+  - `infra/README.md` 的查詢改用 `main_frame = 1`，不依賴 JSON 的空白格式。以測試環境的 3 筆紀錄確認：`main_frame = 0` 和原本比對文字的寫法查到相同的 3 筆；把同一批紀錄的 `false` 換成 `true` 再解析，值是 `1`，`= 1` 查到 3 筆。
 
 - [ ] 6.3 [after: 6.2] 正式環境確認：PR 合併後，Backend CD 與 Backend Go CD 都成功並建立 `backend-v3.2.0` 與 `backend-go-v1.1.0` tag；以一般任務送出 6.2 的兩篇正常文章與一篇不存在的文章，結果和測試環境相同；再以 Claude in Chrome 在正式網站送出那篇不存在的文章，確認畫面顯示「找不到這篇文章，可能已被刪除，或網址有誤。」。驗證：兩個 CD 的 run、tag、三個任務的結果與畫面截圖記在這個任務下方。
 
@@ -138,3 +139,4 @@
 - 2026-12-21：測試環境驗收（6.2）發現情境「重送不存在的文章的任務」寫錯，已更正 spec、設計、測試、三份後端 README 與 Go 的 README，程式的行為沒有改：
   - 原本寫「兩條提交路由照舊回 500」，實際一直是 202。文章不存在的任務一定被 worker 認領過，`create` 既有的規則先看受理欄位再看狀態，所以算已受理，用戶端接著查詢才得到 404（`backend-job-service` 需求裡 `create` 的判斷順序）。
   - 原本的測試直接準備一個「失敗但從未被認領」的任務，正式環境不會出現這種狀態，所以沒有抓到。一般任務改成 `test_unavailable_article_flow.py` 從提交走到重送與查詢，AI 任務改成任務服務回報已受理。3.2 與 3.4 的描述維持原樣，其中「回 500」以這裡為準。
+- 2026-12-21：使用者同意把審查的兩項可選建議直接在這個 PR 做完：`first_error_message` 從 `jobs/submission.py` 搬到 `data_models.py`，查詢路由不再為它匯入提交流程，行為不變；日常觀察的查詢改用 `main_frame = 1`。

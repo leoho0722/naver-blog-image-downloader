@@ -26,7 +26,7 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 - **匯入方向由上往下**：routes／worker → service → repository → storage。只有 `storage/s3.py` 建立 S3 client，只有它和 `workers.py` 能匯入 boto3；S3 路徑只在 `storage/keys.py` 定義。每支函式的入口只載入自己需要的模組（例如打包服務不載入 Playwright、照片函式不載入 `routes` 與 `storage`）。完整規則與理由在 `tests/test_architecture_boundaries.py` 的模組說明，它會擋下違規。
 - **擷取用的瀏覽器只連得到核准網域**：`extraction/browser_hosts.py` 的 `APPROVED_DOMAINS`（`naver.com`、`pstatic.net`）經 `LAUNCH_ARGUMENTS` 的兩個啟動參數生效，不能做成環境變數，也不能只留一個：`--host-resolver-rules` 管所有主機名稱，WebRTC 送往 IP 位址的 UDP 要靠另一個。不要換成 Playwright 的 `route`：它擋不住 HTTP 重新導向與 WebSocket。
 - **照片只從這篇文章的框架讀取**：Naver 會把看不到的文章帶到文章列表，所以查完圖片元素、讀出網址之前，一定要以 `extraction/article_page.py` 的 `is_article_url` 確認框架仍停在這篇文章。
-- **路由呼叫規則**：路由模組直接呼叫規則層；唯一的例外是任務服務的 `POST /api/photos` 經 `jobs.submission` → `jobs.api` 呼叫 `create`，因為 `create` 的欄位檢查只寫在 `jobs/api.py`，Go 也經同一段檢查（`GET /api/jobs/{job_id}` 只借用 `jobs.submission` 取出說明文字的 `first_error_message`，任務仍直接向 `jobs.service` 讀取）。等 Go 不再呼叫 `create`，或欄位檢查搬進規則層，就改成直接呼叫 `jobs.service`。
+- **路由呼叫規則**：路由模組直接呼叫規則層；唯一的例外是任務服務的 `POST /api/photos` 經 `jobs.submission` → `jobs.api` 呼叫 `create`，因為 `create` 的欄位檢查只寫在 `jobs/api.py`，Go 也經同一段檢查。等 Go 不再呼叫 `create`，或欄位檢查搬進規則層，就改成直接呼叫 `jobs.service`。
 
 ## 改動時要一起改的地方
 

@@ -1892,12 +1892,12 @@ filter event = "job_service_call"
 - **整個文章頁面要離開 Naver 的次數**：
 
   ```text
-  filter event = "extraction_navigation_blocked" and @message like /"main_frame": true/
+  filter event = "extraction_navigation_blocked" and main_frame = 1
   | fields @timestamp, job_id, hosts.0, hosts.1
   | sort @timestamp desc
   ```
 
-  偶爾一筆是那篇文章自己把讀者帶到別的網站，使用者看到「文章頁面轉往 Naver 以外的網站，無法擷取照片。」。`main_frame` 是 `false` 的紀錄是側欄小工具（例如 `blog.naverblogwidget.com`）載入不了，是正常的，照片不受影響。
+  Logs Insights 把 JSON 的 `true`、`false` 讀成 `1`、`0`。偶爾一筆是那篇文章自己把讀者帶到別的網站，使用者看到「文章頁面轉往 Naver 以外的網站，無法擷取照片。」。`main_frame` 是 `false` 的紀錄是側欄小工具（例如 `blog.naverblogwidget.com`）載入不了，是正常的，照片不受影響。
 
 - **Naver 換了網域或文章網址的形式**：徵兆是原本正常的多篇文章同時以「等待圖片元素超時」或「無法讀取這篇文章，請確認網址是否正確，或稍後再試。」失敗，或上面的查詢突然多出很多筆、`hosts` 是同一個看起來屬於 Naver 的主機。處理方式：在瀏覽器打開其中一篇，從開發者工具的 Network 看文章頁與照片用了哪些主機、`iframe#mainFrame` 的網址長什麼樣子。
 
