@@ -54,7 +54,7 @@ from browser_fakes import (
 from flow_fakes import event_json_lines
 
 from data_models import DownloadResult, JobFailureCategory
-from extraction.browser_hosts import HOST_RULES_ARGUMENT
+from extraction.browser_hosts import LAUNCH_ARGUMENTS
 
 # 擷取模組要在 flow_wiring 匯入之後才取得：flow_wiring 經由 app 載入它，這裡只是取同一個模組，不會重複註冊 worker；
 # 測試再用 mock 把它的 sync_playwright 換成假的
@@ -612,14 +612,20 @@ class ArticlePageResultTest(unittest.TestCase):
     # spectra-scenario: backend-photo-extraction / 文章頁面本身就是不存在的證據 / 文章頁面的回應
     def test_stop_waiting_once_the_article_is_known_to_be_missing(self):
         """開啟頁面時就有不存在的證據：不等待圖片元素，直接以文章不存在結束"""
+        deleted_notice_events = (PageResponse(BLOG_URL, 200), PageDialog(DELETED_NOTICE))
         cases = {
-            "部落格不存在，回 404": (PageResponse(BLOG_URL, 404),),
-            "回 200 並跳出刪除說明": (PageResponse(BLOG_URL, 200), PageDialog(DELETED_NOTICE)),
-            "內嵌的文章頁回 404": (PageResponse(BLOG_URL, 200), POST_VIEW_NOT_FOUND),
+            "部落格不存在，回 404": PageBehavior(events_on_goto=(PageResponse(BLOG_URL, 404),)),
+            "回 200 並跳出刪除說明，已經前往部落格首頁": PageBehavior(
+                events_on_goto=deleted_notice_events, frame_url="https://section.blog.naver.com/"
+            ),
+            "回 200 並跳出刪除說明，還沒離開": PageBehavior(
+                events_on_goto=deleted_notice_events, frame_content=f'<script>alert("{DELETED_NOTICE}")</script>'
+            ),
+            "內嵌的文章頁回 404": PageBehavior(events_on_goto=(PageResponse(BLOG_URL, 200), POST_VIEW_NOT_FOUND)),
         }
-        for name, events in cases.items():
+        for name, behavior in cases.items():
             with self.subTest(name=name):
-                fake = FakeSyncPlaywright(PageBehavior(events_on_goto=events, image_elements=TWO_IMAGE_ELEMENTS))
+                fake = FakeSyncPlaywright(behavior)
 
                 result = run_extraction_with(fake)
 
@@ -678,6 +684,16 @@ class ArticlePageResultTest(unittest.TestCase):
                 None,
             ),
             (
+                "跳出刪除說明，而且框架離開文章時查詢圖片出錯",
+                PageBehavior(
+                    image_query_error=Exception("Execution context was destroyed"),
+                    events_on_image_wait=(PageDialog(DELETED_NOTICE),),
+                    frame_url=POST_LIST_URL,
+                ),
+                ARTICLE_NOT_FOUND_MESSAGE,
+                "article_not_found",
+            ),
+            (
                 "框架不是這篇文章，也沒有圖片元素",
                 PageBehavior(frame_url=POST_LIST_URL),
                 ARTICLE_UNREADABLE_MESSAGE,
@@ -709,6 +725,30 @@ class ArticlePageResultTest(unittest.TestCase):
 
         self.assertEqual(result.image_urls, TWO_IMAGE_URLS)
 
+    # spectra-scenario: backend-photo-extraction / 嵌入的另一篇文章已刪除時照常讀取
+    def test_ignore_the_notice_of_an_embedded_article(self):
+        """文章裡嵌入的另一篇已刪除而跳出刪除說明，這篇文章仍讀得到：照片照常取得；沒有照片時也不說成文章不存在"""
+        embedded_notice = (PageResponse(POST_VIEW_URL, 200, frame=FrameKind.CHILD), PageDialog(DELETED_NOTICE))
+        with_photos = PageBehavior(
+            image_elements=TWO_IMAGE_ELEMENTS,
+            events_on_goto=embedded_notice,
+            frame_url=POST_VIEW_URL,
+            frame_content="<p>正文</p>",
+        )
+        without_photos = PageBehavior(
+            image_wait_error=naver_module.PlaywrightTimeoutError("Timeout 10000ms exceeded"),
+            events_on_goto=embedded_notice,
+            frame_url=POST_VIEW_URL,
+            frame_content="<p>正文</p>",
+        )
+
+        result = run_extraction(with_photos)
+        self.assertEqual(result.image_urls, TWO_IMAGE_URLS)
+        self.assertEqual(result.errors, [])
+        self.assertNotIn("failure_category", result.to_dict())
+
+        self.assert_failed_without_photos(run_extraction(without_photos), "等待圖片元素超時", None)
+
 
 class FailureCategoryTest(unittest.TestCase):
     """擷取結果寫進任務時，失敗種類只在有值的時候出現"""
@@ -734,19 +774,18 @@ class BrowserLaunchTest(unittest.TestCase):
     """用假的 sync_playwright 執行擷取，驗證瀏覽器啟動時就帶著主機限制"""
 
     def test_launch_the_browser_with_the_host_rules(self):
-        """啟動參數裡剛好有一個 --host-resolver-rules，內容就是 extraction.browser_hosts 組出的那一個
+        """啟動參數裡主機限制與 WebRTC 限制各剛好有一個，內容就是 extraction.browser_hosts 組出的那兩個
 
-        少了它，瀏覽器就沒有任何主機限制；多出另一個時 Chromium 只會用其中一個，也可能讓限制失效。
+        少了任何一個，瀏覽器就連得到外部主機；同名的多出另一個時 Chromium 只會用其中一個，也可能讓限制失效。
         """
         fake = FakeSyncPlaywright(PageBehavior())
 
         run_extraction_with(fake)
 
         self.assertEqual(len(fake.launch_options), 1, "一次擷取應該剛好啟動一個瀏覽器")
-        host_rules = [
-            argument for argument in fake.launch_options[0]["args"] if argument.startswith("--host-resolver-rules")
-        ]
-        self.assertEqual(host_rules, [HOST_RULES_ARGUMENT])
+        names = tuple(argument.split("=")[0] for argument in LAUNCH_ARGUMENTS)
+        restrictions = [argument for argument in fake.launch_options[0]["args"] if argument.startswith(names)]
+        self.assertEqual(sorted(restrictions), sorted(LAUNCH_ARGUMENTS))
 
 
 if __name__ == "__main__":

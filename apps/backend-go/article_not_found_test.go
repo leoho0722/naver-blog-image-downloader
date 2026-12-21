@@ -102,6 +102,26 @@ func TestWorkerTellsMissingArticleFromUnreadableOne(t *testing.T) {
 			wantMissing:  true,
 		},
 		{
+			name: "桌面版有 mainFrame，mainFrame 回 200 但只有刪除說明",
+			articleResponses: map[string]parserHTTPResponse{
+				missingArticleURL:            page(http.StatusOK, missingArticleDesktopWithFrame),
+				missingArticleFrameURL:       page(http.StatusOK, missingArticleDeletedNotice),
+				missingArticleMobileURL:      parserRedirect(missingArticleMobileErrorURL),
+				missingArticleMobileErrorURL: page(http.StatusOK, missingArticleWithoutBody),
+			},
+			wantRequests: []string{missingArticleURL, missingArticleFrameURL, missingArticleMobileURL, missingArticleMobileErrorURL},
+			wantMissing:  true,
+		},
+		{
+			name: "桌面版回 503，手機版回 200 但只有刪除說明",
+			articleResponses: map[string]parserHTTPResponse{
+				missingArticleURL:       page(http.StatusServiceUnavailable, ""),
+				missingArticleMobileURL: page(http.StatusOK, missingArticleDeletedNotice),
+			},
+			wantRequests: []string{missingArticleURL, missingArticleMobileURL},
+			wantMissing:  true,
+		},
+		{
 			name: "桌面版回 503，手機版回 404",
 			articleResponses: map[string]parserHTTPResponse{
 				missingArticleURL:       page(http.StatusServiceUnavailable, ""),

@@ -5,7 +5,8 @@
 升級 Playwright 或改動 extraction.browser_hosts、extraction.article_page 之後都要跑一次，指令寫在 apps/backend/CLAUDE.md。
 
 測試在本機的 443 埠起一個 HTTPS 伺服器，扮演 blog.naver.com、section.blog.naver.com 與外部主機 external.test。
-執行的容器要斷網（--network none），並以 --add-host 把這三個名稱指到 127.0.0.1，所以不會連到真正的 Naver。
+執行的容器要用連不到外網的 Docker 內部網路（docker network create --internal），並以 --add-host 把這三個名稱指到 127.0.0.1，
+所以不會連到真正的 Naver。不能用 --network none：容器沒有網卡時 WebRTC 本來就不送封包，測不出限制有沒有效。
 """
 
 import contextlib
@@ -13,6 +14,7 @@ import http.server
 import io
 import json
 import os
+import socket
 import ssl
 import subprocess
 import sys
@@ -55,6 +57,12 @@ ARTICLE_PHOTO_URLS = [
     "https://postfiles.pstatic.net/a.jpg?type=w3840",
     "https://postfiles.pstatic.net/b.jpg?type=w3840",
 ]
+
+# 文章裡嵌入的另一篇已刪除的文章，在 blog.naver.com 上的路徑
+OTHER_POST_VIEW_PATH = "/PostView.naver?blogId=user&logNo=2"
+
+# 外部主機監聽 UDP 的埠，是 WebRTC 查詢自己位址（STUN）慣用的埠
+STUN_PORT = 3478
 
 # 擷取函式不等圖片元素時，整次擷取最多該花的秒數：光是等 iframe#mainFrame 就要 5 秒，等圖片元素還要再 10 秒
 NO_WAIT_SECONDS = 5
@@ -189,6 +197,32 @@ class PretendHostsHandler(http.server.BaseHTTPRequestHandler):
         """不印請求紀錄，測試的輸出只留結果"""
 
 
+class UdpListener:
+    """在容器自己的網卡位址上監聽 UDP，扮演以 IP 位址指定的外部主機，並計算收到的封包數"""
+
+    def __init__(self):
+        """開始監聽；容器沒有網卡（--network none）時查不到位址，直接拋出例外"""
+        # 這個容器的網卡位址；不能用 127.0.0.1，WebRTC 不使用它
+        self.address = socket.gethostbyname(socket.gethostname())
+        # 收到的封包數
+        self.packet_count = 0
+        # 監聽用的 socket，關閉之後收封包的執行緒就會結束
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._socket.bind((self.address, STUN_PORT))
+        threading.Thread(target=self._count_packets, daemon=True).start()
+
+    def _count_packets(self):
+        """一直收封包，直到 socket 關閉"""
+        with contextlib.suppress(OSError):
+            while True:
+                self._socket.recvfrom(2048)
+                self.packet_count += 1
+
+    def close(self):
+        """停止監聽"""
+        self._socket.close()
+
+
 def setUpModule():
     """沒有要求執行時整支略過；要執行才起伺服器並匯入擷取模組
 
@@ -282,6 +316,35 @@ class ExternalHostInChromiumTest(unittest.TestCase):
                 self.assertEqual(server.request_counts[EXTERNAL_HOST], 0)
                 self.assertNotIn(EXTERNAL_HOST, server.connected_hosts)
 
+    # spectra-scenario: backend-photo-extraction / 外部主機收不到瀏覽器的請求
+    # spectra-scenario: backend-photo-extraction / 外部主機收不到瀏覽器的請求 / 前往外部主機的方式
+    def test_webrtc_sends_nothing_to_an_ip_address(self):
+        """頁面以 WebRTC 指定外部主機的 IP 位址時，那個位址一個封包都沒有收到
+
+        WebRTC 送的是 UDP，不經過主機名稱的限制，要靠另一個啟動參數。先拿掉那個參數跑一次，確認封包真的送得到。
+        """
+        from extraction import browser_hosts
+
+        listener = UdpListener()
+        self.addCleanup(listener.close)
+        script = (
+            f'const peer = new RTCPeerConnection({{iceServers: [{{urls: "stun:{listener.address}:{STUN_PORT}"}}]}});'
+            'peer.createDataChannel("x"); peer.createOffer().then((offer) => peer.setLocalDescription(offer));'
+        )
+        pages = {
+            ARTICLE_PATH: Page(f"{MAIN_FRAME}<script>{script}</script>"),
+            POST_VIEW_PATH: Page(photo_elements("a", "b")),
+        }
+
+        with mock.patch.object(browser_hosts, "LAUNCH_ARGUMENTS", browser_hosts.LAUNCH_ARGUMENTS[:1]):
+            extract(pages)
+        self.assertGreater(listener.packet_count, 0, "測試環境有誤：沒有限制時封包也送不到，測不出限制有沒有效")
+
+        listener.packet_count = 0
+        result, _events = extract(pages)
+        self.assertEqual(listener.packet_count, 0)
+        self.assertEqual(result.image_urls, ARTICLE_PHOTO_URLS)
+
     # spectra-scenario: backend-photo-extraction / 外部小工具被擋時照常取得照片
     def test_blocked_widget_keeps_the_photos(self):
         """文章旁邊的外部小工具被擋下時，照片網址、順序、張數與錯誤清單都和正常文章相同"""
@@ -371,6 +434,24 @@ class UnavailableArticleInChromiumTest(unittest.TestCase):
                 self.assertEqual(result.failure_category, "article_not_found")
                 self.assertEqual(result.errors, ["找不到這篇文章，可能已被刪除，或網址有誤。"])
                 self.assertLess(result.elapsed_time, NO_WAIT_SECONDS)
+
+    # spectra-scenario: backend-photo-extraction / 嵌入的另一篇文章已刪除時照常讀取
+    def test_notice_of_an_embedded_article_keeps_the_photos(self):
+        """文章裡嵌入另一篇已刪除的文章，它跳出刪除說明時，這篇文章的照片照常取得"""
+        embedded_article = f'<iframe src="{OTHER_POST_VIEW_PATH}"></iframe>'
+        result, _events = extract(
+            {
+                ARTICLE_PATH: Page(MAIN_FRAME),
+                POST_VIEW_PATH: Page(photo_elements("a") + embedded_article + photo_elements("b")),
+                OTHER_POST_VIEW_PATH: Page(notice_then_leave(DELETED_NOTICE, POST_LIST_PATH)),
+                POST_LIST_PATH: Page(photo_elements("x")),
+            }
+        )
+
+        self.assertEqual(server.request_counts["blog.naver.com"], 4, "嵌入的文章沒有跳出說明並離開，測不出影響")
+        self.assertEqual(result.image_urls, ARTICLE_PHOTO_URLS)
+        self.assertEqual(result.errors, [])
+        self.assertIsNone(result.failure_category)
 
 
 if __name__ == "__main__":

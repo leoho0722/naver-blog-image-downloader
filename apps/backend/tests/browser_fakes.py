@@ -84,6 +84,8 @@ class PageBehavior:
     events_on_image_wait: tuple[PageEvent, ...] = ()
     # 讀圖片的框架停在哪個網址；None 代表 goto 收到的網址，也就是仍在這篇文章
     frame_url: str | None = None
+    # 讀圖片的框架的頁面內容（HTML），frame.content() 會回傳它
+    frame_content: str = ""
 
 
 class FakeRequest:
@@ -195,6 +197,10 @@ class FakeFrame:
         if self.behavior.image_query_error is not None:
             raise self.behavior.image_query_error
         return [FakeElement(attributes) for attributes in self.behavior.image_elements]
+
+    def content(self) -> str:
+        """模擬讀取框架的頁面內容：回傳設定好的 HTML"""
+        return self.behavior.frame_content
 
 
 class FakePage(FakeEventTarget):

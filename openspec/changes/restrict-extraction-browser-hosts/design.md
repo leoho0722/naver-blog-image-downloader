@@ -26,6 +26,15 @@
 | meta refresh、JS 導覽、`window.open` | 收到 | 擋下 | 擋下 |
 | iframe、圖片、`fetch` 直接指向外部主機 | 收到 | 擋下 | 擋下 |
 
+**WebRTC 另外量**（審查 PR 時發現，2026-12-21）：在有網卡的容器裡監聽 UDP 與 TCP，讓頁面的程式以 WebRTC 指定那個 IP 位址。
+
+| 方式 | 只有 `--host-resolver-rules` | 再加 `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` |
+| --- | --- | --- |
+| STUN（UDP） | **收到** 4 個封包 | 擋下 |
+| TURN（UDP） | **收到** 8 個封包 | 擋下 |
+| 指定對方的位址（UDP） | **收到** 41 個封包 | 擋下 |
+| TURN、TURNS（TCP）、WebTransport、`fetch` | 擋下 | 擋下 |
+
 `page.route` 漏掉重新導向是 Playwright 寫明的行為，安裝的 1.65.3 版說明是「The handler will only be called for the first url if the response is a redirect.」。
 
 **正常文章受不受影響**：比較不限制與限制在 `naver.com`、`pstatic.net` 的結果。`14bogang/224508317507`、`edament/224238392216`、`danharutravel/224192039897`、`b_melda/224502579003`、`agrippa0603/224502345639` 兩邊都是 12、23、14、111、4 張；`naver_search/224242858950` 兩邊都是等待圖片逾時。
@@ -87,13 +96,16 @@
 
 ### 以 host-resolver-rules 在瀏覽器的網路層限制主機
 
-啟動 Chromium 時多帶一個參數，讓核准網域以外的主機名稱一律解析失敗：
+啟動 Chromium 時多帶兩個參數。第一個讓核准網域以外的主機名稱一律解析失敗，第二個不讓 WebRTC 直接送 UDP：
 
 ```text
 --host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE naver.com, EXCLUDE *.naver.com, EXCLUDE pstatic.net, EXCLUDE *.pstatic.net
+--force-webrtc-ip-handling-policy=disable_non_proxied_udp
 ```
 
-理由：所有請求在建立連線之前都要經過主機解析，所以不必逐一列舉「前往外部主機的方式」，上面量測的每一種都擋得住。IP 位址也會經過同一套規則，`169.254.169.254`、`127.0.0.1` 與 `[::1]` 都實測擋下。
+理由：TCP 的連線在建立之前都要經過主機解析，所以不必逐一列舉「前往外部主機的方式」，上面量測的每一種都擋得住。IP 位址也會經過同一套規則，`169.254.169.254`、`127.0.0.1` 與 `[::1]` 都實測擋下。WebRTC 是例外：它對 IP 位址送 UDP 時不經過主機解析，所以要第二個參數。Naver 的文章不需要 WebRTC，量測的文章張數不變。
+
+兩個參數放在同一個常數 `LAUNCH_ARGUMENTS`，呼叫端不會只帶其中一個。
 
 替代方案：
 
@@ -155,9 +167,10 @@ iframe 被擋時不改結果。文章內容所在的 `iframe#mainFrame` 若被�
 
 ### 文章不存在的依據是 404 或 Naver 的刪除說明
 
-一般任務在瀏覽器環境監聽 `response` 事件與頁面的 `dialog` 事件：文章文件（網址整理後等於正規網址的導覽回應）的狀態碼是 404，或提示視窗的文字含有刪除說明，就記成不存在。放在新模組 `extraction/article_page.py`，和 `browser_hosts.py` 一樣不匯入 `playwright`。
+一般任務在瀏覽器環境監聽 `response` 事件與頁面的 `dialog` 事件：文章文件（網址整理後等於正規網址的導覽回應）的狀態碼是 404，或跳出過含有刪除說明的提示視窗、而且要讀的框架已經離開這篇文章或內容就是刪除說明，就記成不存在。放在新模組 `extraction/article_page.py`，和 `browser_hosts.py` 一樣不匯入 `playwright`。
 
 - 頁面載入之後、等到 `mainFrame` 之後各看一次，已經確定不存在就不再等待。擷取應該約 2 秒就結束（推估，驗收時以結果的 `elapsed_time` 確認），現在要 10 到 16 秒。
+- 提示視窗不能單獨當成證據：Playwright 分不出它是哪個框架跳的。文章裡嵌入另一篇已刪除的文章時，那一篇也會跳出同一句說明，只看提示視窗會把讀得到的文章說成不存在（審查 PR 時發現，在真實的 Chromium 重現過）。
 - 監聽 `dialog` 之後，Playwright 不再自動關閉提示視窗，所以處理函式一定要關閉每一個視窗，否則頁面會停住。
 
 理由：只看 404 會漏掉 50 篇裡的 24 篇。刪除說明是 Naver 的固定句子；以後 Naver 改了文字，那一類文章會變成「無法讀取這篇文章」與 500，不會回傳錯的照片，也不會把存在的文章說成不存在。
@@ -166,7 +179,7 @@ iframe 被擋時不改結果。文章內容所在的 `iframe#mainFrame` 若被�
 
 ### Go 在讀不到正文之後才看不存在的證據
 
-`readArticleCandidates` 的讀取順序不變（桌面版、`mainFrame`、手機版），途中只記下有沒有證據：核准主機的文章頁回 404 而且最終網址仍是這篇文章，或桌面版頁面含有刪除說明。走到原本要回 `errArticleRead` 的地方時，有證據就改回新的 `errArticleNotFound`；讀到正文時證據不影響結果。
+`readArticleCandidates` 的讀取順序不變（桌面版、`mainFrame`、手機版），途中只記下有沒有證據：核准主機的文章頁回 404，或頁面含有刪除說明，而且最終網址仍是這篇文章。桌面版、`mainFrame` 與手機版都看。走到原本要回 `errArticleRead` 的地方時，有證據就改回新的 `errArticleNotFound`；讀到正文時證據不影響結果。
 
 理由：既有需求規定桌面版沒有合用的 `mainFrame` 時要讀手機版，保留順序就不必改那個需求；偶發的 404 若手機版讀得到，照樣能完成。代價是不存在的文章會多讀一次手機版。
 
@@ -202,7 +215,7 @@ worker 以 `fail` 送出的 `result` 多一個欄位 `failure_category: "article
 
 假的 Playwright 只能證明「有帶參數」與「事件有處理」，證明不了瀏覽器真的這樣運作。新的測試 `apps/backend/tests/test_extraction_in_chromium.py` 直接呼叫 `download_images_from_naver_blog`，用真實的 Chromium 開啟本機伺服器上的文章：
 
-- 以 `docker run --rm --network none` 執行，用 `--add-host` 把 `blog.naver.com`、`section.blog.naver.com` 與 `external.test` 都指到 `127.0.0.1`。正式的啟動參數原封不動，外部主機在沒有限制時是連得到的，所以拿掉限制測試就會失敗。
+- 以 `docker run --rm` 在連不到外網的 Docker 內部網路（`docker network create --internal`）執行，用 `--add-host` 把 `blog.naver.com`、`section.blog.naver.com` 與 `external.test` 都指到 `127.0.0.1`。正式的啟動參數原封不動，外部主機在沒有限制時是連得到的，所以拿掉限制測試就會失敗。
 - 文章網址規則只接受 HTTPS，所以本機伺服器在 443 埠以當場產生的自簽憑證提供服務，測試只替 `new_context` 多加 `ignore_https_errors`。2026-12-21 在映像裡試過，每篇約 1.5 秒，並重現了「不存在的文章回傳文章列表的照片」。
 - 只有環境變數 `REAL_BROWSER_TESTS` 是 `1` 才執行，否則略過：devcontainer 與 CI 的 `test` job 都沒有 Chromium。
 
@@ -214,7 +227,7 @@ worker 以 `fail` 送出的 `result` 多一個欄位 `failure_category: "article
 
 **行為**
 
-- 擷取 worker 啟動的 Chromium 帶有上面那一行 `--host-resolver-rules`，其他啟動參數不變；核准網域以外的主機收不到這個瀏覽器的任何請求。
+- 擷取 worker 啟動的 Chromium 帶有上面那兩個參數，其他啟動參數不變；核准網域以外的主機收不到這個瀏覽器的任何請求。
 - 文章不存在：任務 `failed`，`errors` 是「找不到這篇文章，可能已被刪除，或網址有誤。」，查詢回 404。一般任務與 AI 任務相同。
 - 不公開的文章：一般任務 `failed`，`errors` 是「無法讀取這篇文章，請確認網址是否正確，或稍後再試。」，查詢回 500。AI 任務原本就是這樣。
 - 正常文章的 `image_urls`、順序與三個張數和修改前相同。

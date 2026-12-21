@@ -9,8 +9,8 @@
 
 **瀏覽器只連得到 Naver**
 
-- 擷取用的瀏覽器只連得到 `naver.com` 與 `pstatic.net`（含所有子網域）。其他主機與任何 IP 位址都收不到請求，不論是用哪一種方式前往：重新導向的每一跳、meta refresh、JS 導覽、iframe、圖片與 script 這類子資源、WebSocket。
-- 限制做在 Chromium 的網路層（啟動參數 `--host-resolver-rules`）。#142 原本建議的 `page.route` 擋不住 HTTP 重新導向，2026-12-21 已實測確認，比較結果寫在 design.md。
+- 擷取用的瀏覽器只連得到 `naver.com` 與 `pstatic.net`（含所有子網域）。其他主機與任何 IP 位址都收不到請求，不論是用哪一種方式前往：重新導向的每一跳、meta refresh、JS 導覽、iframe、圖片與 script 這類子資源、WebSocket、WebRTC。
+- 限制做在 Chromium 的網路層（啟動參數 `--host-resolver-rules`，以及不讓 WebRTC 直接送 UDP 的 `--force-webrtc-ip-handling-policy`）。#142 原本建議的 `page.route` 擋不住 HTTP 重新導向，2026-12-21 已實測確認，比較結果寫在 design.md。
 - 文章頁面本身被帶離 Naver、因此沒有取得照片時，任務以固定的白話說明失敗：「文章頁面轉往 Naver 以外的網站，無法擷取照片。」。
 - 有導覽被擋下時，每次擷取最多印一行 `extraction_navigation_blocked` 紀錄，只記主機名稱，不記路徑與查詢字串。
 

@@ -6,8 +6,9 @@
 
 文章不存在的證據有兩種，抽樣中各佔約一半，所以兩種都要看：
 - 這篇文章的頁面（桌面版文章頁，或它內嵌的 /PostView.naver）回 HTTP 404。
-- 頁面回 HTTP 200，但跳出 Naver 的刪除說明。
+- 頁面回 HTTP 200，但跳出 Naver 的刪除說明，而且讀圖片的框架已經離開這篇文章，或內容就是刪除說明。
 只憑「被帶到哪一頁」不算證據：登入頁、年齡確認頁這類導向也會離開文章，文章其實存在。
+只憑「跳出刪除說明」也不算：Playwright 分不出提示視窗是哪個框架跳的，可能是文章裡嵌入的另一篇已刪除的文章。
 
 只匯入標準函式庫與 blog_url，不匯入 playwright，測試可以直接用表格驗證。
 """
@@ -45,6 +46,8 @@ class MissingArticleDetector:
         """
         # 這篇文章的正規網址，用來分辨回應屬於這篇文章，還是頁面裡的其他東西
         self._blog_url = blog_url
+        # 有沒有跳出過刪除說明；還不知道說的是不是這篇文章，由 examine 判斷
+        self._deleted_notice_shown = False
         # 有沒有文章不存在的證據；一旦有了就不會再變回 False
         self.article_missing = False
 
@@ -74,10 +77,10 @@ class MissingArticleDetector:
             return
 
     def _read_and_close_dialog(self, dialog: Any):
-        """提示視窗的文字含有刪除說明時記下證據，並且不論內容都關閉視窗；一律不拋出例外"""
+        """記下提示視窗的文字是不是刪除說明，並且不論內容都關閉視窗；一律不拋出例外"""
         try:
             if _DELETED_ARTICLE_NOTICE in dialog.message:
-                self.article_missing = True
+                self._deleted_notice_shown = True
         except Exception:
             # 讀不到文字就當成沒有證據，下面仍要關閉視窗
             pass
@@ -85,4 +88,24 @@ class MissingArticleDetector:
             dialog.dismiss()
         except Exception:
             # 頁面或瀏覽器已經關閉，視窗也就不在了
+            return
+
+    def examine(self, frame: Any):
+        """跳出過刪除說明時，看讀圖片的框架來判斷它說的是不是這篇文章，是就記下證據；讀 article_missing 之前呼叫，不拋出例外
+
+        Naver 關閉說明之後會把框架帶走，所以框架已經離開這篇文章就算；還沒帶走時，框架的內容就是那段說明，也算。
+        框架仍是這篇文章的正文時不算，那段說明來自別的框架。
+
+        Args:
+            frame: 讀圖片的 Playwright 框架（Frame），沒有 mainFrame 時是頁面本身（Page）
+        """
+        if not self._deleted_notice_shown:
+            return
+        try:
+            # 還沒載入任何頁面的框架（about:blank）不算離開
+            left_article = frame.url.startswith("http") and not is_article_url(frame.url, self._blog_url)
+            if left_article or _DELETED_ARTICLE_NOTICE in frame.content():
+                self.article_missing = True
+        except Exception:
+            # 框架正在換頁，讀不到內容：先當成沒有證據，擷取的下一步會再看一次
             return

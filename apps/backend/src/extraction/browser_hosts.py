@@ -6,9 +6,11 @@
 
 為什麼用瀏覽器的啟動參數，不用 Playwright 的 page.route 或 context.route：
 那兩個只會攔到每個請求的第一個網址，擋不住 HTTP 重新導向，也擋不住 WebSocket（在真實的 Chromium 實測過）。
-啟動參數 --host-resolver-rules 讓核准網域以外的主機名稱（含 IP 位址）一律解析失敗，瀏覽器在建立連線之前就停下，
-不論用哪一種方式前往都一樣。這個效果只有真實的 Chromium 才驗證得到，測試在 tests/test_extraction_in_chromium.py，
-升級 Playwright 之後要在新的映像裡跑一次。
+需要兩個啟動參數，少一個就有漏洞：
+- --host-resolver-rules 讓核准網域以外的主機名稱（含 IP 位址）一律解析失敗，瀏覽器在建立連線之前就停下。
+- --force-webrtc-ip-handling-policy=disable_non_proxied_udp 不讓 WebRTC 直接送 UDP。WebRTC 對 IP 位址送封包時不經過
+  名稱解析，前一個參數擋不到（實測頁面的程式能對任何 IP 位址送出封包）。
+這個效果只有真實的 Chromium 才驗證得到，測試在 tests/test_extraction_in_chromium.py，升級 Playwright 之後要在新的映像裡跑一次。
 
 核准網域是寫死的常數，不做成環境變數：它是安全邊界，要改就要經過審查與發版。
 只匯入標準函式庫與 helper，不匯入 playwright，測試可以直接用表格驗證。
@@ -43,12 +45,15 @@ def _build_host_rules_argument(domains: tuple[str, ...]) -> str:
     return "--host-resolver-rules=" + ", ".join(["MAP * ~NOTFOUND", *exclusions])
 
 
-# 啟動 Chromium 時要帶的參數，少了它就沒有任何主機限制
-HOST_RULES_ARGUMENT = _build_host_rules_argument(APPROVED_DOMAINS)
+# 啟動 Chromium 時要帶的參數，兩個都要帶，理由見模組說明；放在同一個常數，呼叫端不會只帶其中一個
+LAUNCH_ARGUMENTS = (
+    _build_host_rules_argument(APPROVED_DOMAINS),
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+)
 
 
 def is_approved_host(host: str) -> bool:
-    """判斷主機是不是核准網域或它的子網域，結果和瀏覽器對 HOST_RULES_ARGUMENT 的解讀相同
+    """判斷主機是不是核准網域或它的子網域，結果和瀏覽器對 --host-resolver-rules 的解讀相同
 
     不分大小寫，整個主機名稱要等於核准網域，或以「.」加核准網域結尾。只有一部分相同的名稱（evilnaver.com、
     naver.com.evil.test）、結尾帶句點的名稱、IP 位址與空字串都不算。
@@ -67,7 +72,7 @@ class BlockedNavigationRecorder:
     """記下一次擷取裡，瀏覽器想載入哪些外部網站的文件而被擋下
 
     「導覽」是載入一份文件的請求（文章頁面、iframe 或另開的視窗）；圖片與程式這類子資源被擋下時不記，
-    因為幾乎每篇文章都有。實際擋下連線的是 HOST_RULES_ARGUMENT，這裡只做記錄，記錄出錯不影響擷取。
+    因為幾乎每篇文章都有。實際擋下連線的是 LAUNCH_ARGUMENTS，這裡只做記錄，記錄出錯不影響擷取。
     """
 
     def __init__(self):

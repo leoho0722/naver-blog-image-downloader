@@ -45,6 +45,16 @@ RESPONSE_CASES = (
 )
 
 
+# 跳出刪除說明之後，框架的樣子算不算文章不存在的證據：說明、框架的網址、框架的內容、預期結果
+NOTICE_FRAME_CASES = (
+    ("框架已經被帶到文章列表", "https://blog.naver.com/PostList.naver?blogId=user", "", True),
+    ("框架已經被帶到部落格首頁", "https://section.blog.naver.com/", "", True),
+    ("框架還在這篇文章，內容就是刪除說明", BLOG_URL, f'<script>alert("{DELETED_NOTICE}")</script>', True),
+    ("框架還在這篇文章，內容是正文：說明來自文章裡嵌入的另一篇", BLOG_URL, "<p>正文</p>", False),
+    ("框架還沒載入任何頁面", "about:blank", "", False),
+)
+
+
 def watched_detector() -> tuple[MissingArticleDetector, Any, Any]:
     """建立已經開始觀察的判斷物件，回傳它與兩個處理函式（收到回應、跳出提示視窗）"""
     handlers = {}
@@ -58,6 +68,11 @@ def page_response(url: str, status: int, is_navigation: bool = True) -> Any:
     """組出假的頁面回應"""
     request = types.SimpleNamespace(is_navigation_request=lambda: is_navigation)
     return types.SimpleNamespace(url=url, status=status, request=request)
+
+
+def article_frame(url: str, content: str = "") -> Any:
+    """組出假的框架：目前的網址與頁面內容"""
+    return types.SimpleNamespace(url=url, content=lambda: content)
 
 
 class BrokenDialog:
@@ -99,16 +114,37 @@ class ArticlePageTest(unittest.TestCase):
                 self.assertIs(detector.article_missing, expected)
 
     def test_close_every_dialog_and_read_the_deleted_notice(self):
-        """每個提示視窗都關閉一次；只有刪除說明算證據，不公開的說明與其他文字不算"""
+        """每個提示視窗都關閉一次；框架離開文章時，只有刪除說明算證據，不公開的說明與其他文字不算"""
         for message, expected in ((DELETED_NOTICE, True), ("비공개 글 입니다.", False), ("", False)):
             with self.subTest(message=message):
                 detector, _, handle_dialog = watched_detector()
                 dialog = FakeDialog(message)
 
                 handle_dialog(dialog)
+                self.assertFalse(detector.article_missing, "還沒看過框架之前，提示視窗不能單獨當成證據")
+                detector.examine(article_frame("https://blog.naver.com/PostList.naver?blogId=user"))
 
                 self.assertEqual(dialog.dismiss_count, 1)
                 self.assertIs(detector.article_missing, expected)
+
+    def test_count_the_notice_only_when_it_is_about_this_article(self):
+        """提示視窗分不出是哪個框架跳的，所以要看讀圖片的框架：已經離開文章，或內容就是刪除說明，才算這篇文章的證據"""
+        for name, url, content, expected in NOTICE_FRAME_CASES:
+            with self.subTest(name=name):
+                detector, _, handle_dialog = watched_detector()
+                handle_dialog(FakeDialog(DELETED_NOTICE))
+
+                detector.examine(article_frame(url, content))
+
+                self.assertIs(detector.article_missing, expected)
+
+    def test_ignore_the_frame_when_no_notice_was_shown(self):
+        """沒有跳出過刪除說明時，框架離開文章不算證據：登入頁、年齡確認頁也會離開文章"""
+        detector, _, _ = watched_detector()
+
+        detector.examine(article_frame("https://nid.naver.com/nidlogin.login", DELETED_NOTICE))
+
+        self.assertFalse(detector.article_missing)
 
     def test_keep_the_evidence_when_later_signals_are_normal(self):
         """已經有證據之後，再收到正常的回應或其他提示視窗，不會把判斷改回來"""
@@ -127,8 +163,14 @@ class ArticlePageTest(unittest.TestCase):
 
         handle_response(types.SimpleNamespace())
         handle_dialog(dialog)
-
         self.assertEqual(dialog.dismiss_count, 1)
+
+        def broken_content() -> str:
+            """模擬框架正在換頁，讀不到內容"""
+            raise RuntimeError("Unable to retrieve content because the page is navigating")
+
+        handle_dialog(FakeDialog(DELETED_NOTICE))
+        detector.examine(types.SimpleNamespace(url=BLOG_URL, content=broken_content))
         self.assertFalse(detector.article_missing)
 
 

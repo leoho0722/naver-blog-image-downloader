@@ -56,7 +56,7 @@ type articleCandidates struct {
 // 每一份頁面（含重新導向後的最終網址）都必須屬於同一篇文章（expected），否則不採用，
 // 避免把別篇文章當成這一篇；桌面版最終網址屬於其他文章時直接失敗，不再改讀手機版。
 // 讀不到文章正文時回傳 errArticleRead；途中看到文章不存在的證據時改回 errArticleNotFound。
-// 證據是桌面版、mainFrame 或手機版回 404，或桌面版頁面含有刪除說明，只在讀不到正文時才有作用，不改變讀取的順序與次數。
+// 證據是桌面版、mainFrame 或手機版對這篇文章回 404，或頁面含有刪除說明，只在讀不到正文時才有作用，不改變讀取的順序與次數。
 // 頁面已讀到但無法解析時回傳 errImageVerification。
 func (p *NaverPhotoParser) readArticleCandidates(ctx context.Context, canonicalURL string, expected postIdentity) (articleCandidates, error) {
 	desktop, desktopErr := p.fetchDocument(ctx, p.articleClient, approvedArticleHosts, canonicalURL)
@@ -79,13 +79,14 @@ func (p *NaverPhotoParser) readArticleCandidates(ctx context.Context, canonicalU
 					frame, frameFetchErr := p.fetchDocument(ctx, p.articleClient, approvedArticleHosts, frameURL.String())
 					articleMissing = articleMissing || isMissingArticleResponse(frameFetchErr, expected)
 					if frameFetchErr == nil && samePostURL(frame.finalURL, expected) {
-						article, readable, parseErr := p.candidatesFromPage(frame)
+						article, readable, hasDeletedNotice, parseErr := p.candidatesFromPage(frame)
 						if parseErr != nil {
 							return articleCandidates{}, errImageVerification
 						}
 						if readable {
 							return article, nil
 						}
+						articleMissing = articleMissing || hasDeletedNotice
 					}
 				} else {
 					// 桌面版頁面剛才已經解析成功，直接沿用同一份解析結果，不再解析一次。
@@ -107,12 +108,12 @@ func (p *NaverPhotoParser) readArticleCandidates(ctx context.Context, canonicalU
 	if err != nil || !samePostURL(mobile.finalURL, expected) {
 		return articleCandidates{}, unreadableArticleError(articleMissing)
 	}
-	article, readable, err := p.candidatesFromPage(mobile)
+	article, readable, hasDeletedNotice, err := p.candidatesFromPage(mobile)
 	if err != nil {
 		return articleCandidates{}, errImageVerification
 	}
 	if !readable {
-		return articleCandidates{}, unreadableArticleError(articleMissing)
+		return articleCandidates{}, unreadableArticleError(articleMissing || hasDeletedNotice)
 	}
 	return article, nil
 }
@@ -147,15 +148,15 @@ func hasDeletedArticleNotice(node *html.Node) bool {
 	return false
 }
 
-// candidatesFromPage 從一份文章頁面收集候選照片，第二個回傳值表示這份頁面是否讀到了文章正文。
+// candidatesFromPage 從一份文章頁面收集候選照片，第二個回傳值表示這份頁面是否讀到了文章正文，第三個表示有沒有 Naver 的刪除說明。
 // 頁面只解析一次，之後的收集與判斷由 candidatesFromDocument 沿用同一份解析結果。頁面無法解析時回傳錯誤。
-func (p *NaverPhotoParser) candidatesFromPage(page fetchedDocument) (articleCandidates, bool, error) {
+func (p *NaverPhotoParser) candidatesFromPage(page fetchedDocument) (articleCandidates, bool, bool, error) {
 	doc, err := parseHTMLDocument(page.body, page.contentType)
 	if err != nil {
-		return articleCandidates{}, false, err
+		return articleCandidates{}, false, false, err
 	}
 	article, readable := candidatesFromDocument(doc, page.finalURL, p.imageHosts)
-	return article, readable, nil
+	return article, readable, hasDeletedArticleNotice(doc), nil
 }
 
 // candidatesFromDocument 從已解析好的文章頁面（finalURL 是它跟隨重新導向後的最終網址）收集候選照片，

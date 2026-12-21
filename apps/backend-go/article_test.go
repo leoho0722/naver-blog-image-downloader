@@ -309,7 +309,7 @@ func TestCandidatesFromPageJudgesLimitAndReadabilityFromOneParse(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			article, readable, err := parser.candidatesFromPage(fetchedDocument{
+			article, readable, _, err := parser.candidatesFromPage(fetchedDocument{
 				body:        []byte(testCase.body),
 				contentType: "text/html; charset=utf-8",
 				finalURL:    finalURL,

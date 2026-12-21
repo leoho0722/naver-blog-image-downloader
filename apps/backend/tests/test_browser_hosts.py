@@ -13,7 +13,7 @@ import unittest
 
 import flow_wiring  # noqa: F401 — 先讓 flow_wiring 設好測試用的環境變數並載入後端，再匯入要測的模組
 
-from extraction.browser_hosts import HOST_RULES_ARGUMENT, BlockedNavigationRecorder, is_approved_host
+from extraction.browser_hosts import LAUNCH_ARGUMENTS, BlockedNavigationRecorder, is_approved_host
 
 # spec 範例表「主機與判斷結果」的每一列：主機、是否核准
 HOST_CASES = (
@@ -46,12 +46,18 @@ class ApprovedHostTest(unittest.TestCase):
             with self.subTest(host=host):
                 self.assertIs(is_approved_host(host), expected)
 
-    def test_host_rules_argument_is_the_measured_one(self):
-        """啟動參數和量測時驗證過的那一行逐字相同：先擋下所有主機，再排除兩個核准網域與它們的子網域"""
+    def test_launch_arguments_are_the_measured_ones(self):
+        """啟動參數和量測時驗證過的兩行逐字相同
+
+        第一個先擋下所有主機，再排除兩個核准網域與它們的子網域；第二個不讓 WebRTC 直接送 UDP，它不經過第一個的限制。
+        """
         self.assertEqual(
-            HOST_RULES_ARGUMENT,
-            "--host-resolver-rules=MAP * ~NOTFOUND, "
-            "EXCLUDE naver.com, EXCLUDE *.naver.com, EXCLUDE pstatic.net, EXCLUDE *.pstatic.net",
+            LAUNCH_ARGUMENTS,
+            (
+                "--host-resolver-rules=MAP * ~NOTFOUND, "
+                "EXCLUDE naver.com, EXCLUDE *.naver.com, EXCLUDE pstatic.net, EXCLUDE *.pstatic.net",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            ),
         )
 
 

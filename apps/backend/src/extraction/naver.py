@@ -295,7 +295,7 @@ def _read_article_photos(
                     "--disable-gpu",
                     "--disable-software-rasterizer",
                     "--disable-blink-features=AutomationControlled",
-                    browser_hosts.HOST_RULES_ARGUMENT,  # 安全邊界：瀏覽器只連得到 Naver 的主機
+                    *browser_hosts.LAUNCH_ARGUMENTS,  # 安全邊界：瀏覽器只連得到 Naver 的主機
                 ],
                 chromium_sandbox=False,  # 關鍵:完全禁用 sandbox
             )
@@ -315,6 +315,7 @@ def _read_article_photos(
                 helper.debug_print("正在開啟文章頁面")
                 page.goto(blog_url, wait_until="domcontentloaded", timeout=30000)
                 page.wait_for_timeout(500)  # 等待頁面穩定
+                missing_article.examine(page.frame(name="mainFrame") or page)
                 if missing_article.article_missing:
                     return _stop_for_missing_article(start_time)
 
@@ -323,10 +324,11 @@ def _read_article_photos(
                     page.wait_for_selector("iframe#mainFrame", timeout=5000)
                 except Exception:
                     pass
+                frame = page.frame(name="mainFrame") or page
+                missing_article.examine(frame)
                 if missing_article.article_missing:
                     return _stop_for_missing_article(start_time)
 
-                frame = page.frame(name="mainFrame") or page
                 helper.debug_print(f"使用 frame: {'mainFrame' if page.frame(name='mainFrame') else 'page'}")
 
                 # 等待圖片載入；等不到時先記下原因，下面還要看框架是不是仍停在這篇文章
@@ -352,6 +354,7 @@ def _read_article_photos(
                     img_elements = frame.query_selector_all("img.se-image-resource.egjs-visible")
                     helper.debug_print(f"找到 {len(img_elements)} 張圖片")
 
+                missing_article.examine(frame)
                 # 查完圖片元素、讀出網址之前才確認：在查詢之前確認的話，框架可能在兩者之間被帶走，查到的就是別頁的圖片
                 if not is_article_url(frame.url, blog_url):
                     return _stop_for_unreadable_article(start_time)
@@ -409,6 +412,7 @@ def _read_article_photos(
     except Exception as e:
         # 框架換頁的當下讀取圖片元素會拋出例外，這時要說明的是讀不到這篇文章，不是瀏覽器的英文訊息
         if frame is not None and not is_article_url(frame.url, blog_url):
+            missing_article.examine(frame)
             return _stop_for_unreadable_article(start_time)
         elapsed = helper.calculate_elapsed_time(start_time)
         return DownloadResult(0, 0, 0, [], [str(e)], elapsed)
