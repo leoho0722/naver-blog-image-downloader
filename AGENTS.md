@@ -67,6 +67,10 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 只有 `//go:embed`、`# spectra-scenario:` 這類給工具看的標記不算說明。看守測試會列出缺漏：Go 是 `apps/backend-go` 與 `infra/contract` 的 `identifier_comments_test.go`，Python 是 `apps/backend/tests/test_identifier_comments.py`，Web 是 `apps/web/src/__tests__/identifier-comments.test.ts`。一則註解同時說明兩個名稱的寫法測試抓不到，要靠審查。
 
+### Commit 與 PR 標題
+
+使用正體中文撰寫 Conventional Commits：`<type>(<scope>): <描述>`，body 使用列點格式。
+
 ### 驗證在 Dev Container 內執行
 
 backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Container（`.devcontainer/`）裡執行，不在 macOS 本機直接跑，指令見各元件的 CLAUDE.md。例外是 `cfn-lint` 與 Docker 指令：Dev Container 不保證提供，在主機執行（見 `infra/README.md`）。Python 在容器內使用 `containerEnv` 的 `UV_PROJECT_ENVIRONMENT` 指定的環境，不能用到 `apps/backend/.venv`：那是本機 macOS 建立、經掛載共用的，容器內的 uv 用到它會換成 Linux 版，本機就不能再用。
@@ -98,12 +102,14 @@ backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `m
 
 ### 鐵的紀律：Spectra SDD 工作流
 
-會改變行為的改動都要走 `propose → apply ⇄ ingest → archive` 流程：新功能、行為調整、bug 修正，API、CloudFormation 模板與參數檔的變更，CI 的觸發條件、部署或閘門行為的變更，以及正式環境執行時用到的依賴（例如 Playwright、boto3、React）與 Dockerfile 基底映像的升級。使用者要求這類改動時，即使沒提到 Spectra，也直接用 `spectra-propose` 這個 skill 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。
+會改變行為的改動都要走 `propose → apply ⇄ ingest → archive` 流程：新功能、行為調整、bug 修正，API、CloudFormation 模板與參數檔的變更，CI 的觸發條件、部署或閘門行為的變更，以及正式環境執行時用到的依賴（例如 Playwright、boto3、React）與 Dockerfile 基底映像的升級。使用者要求這類改動時，即使沒提到 Spectra，也直接用 `spectra-propose` 這個 skill 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。開頭的 Spectra 區塊與 skill 說明寫的是「使用者明確要求時才用」，和本節不同時以本節為準。
 
 以下改動可以不走 Spectra 直接改（改到部署內容時，仍要照上面的規則 bump）：
 
 - 只改文件與註解（README、AGENTS.md、CLAUDE.md、程式註解）
 - 只新增或修改測試
 - 開發工具與建置工具（Dev Container、lint/format 規則本身、只在開發時用的依賴、uv 這類建置工具的版本）
+
+proposal、design、spec 與 tasks 一律以正體中文撰寫。Spectra skill 寫的「specs are always English」不適用於這個專案，spec 的寫法見 `openspec/config.yaml` 的 `rules`。
 
 建立 change 時，若 `openspec/specs/` 已有相關 spec，須在 proposal 的 Modified Capabilities 中自動關聯，確保 archive 時 delta spec 能同步回主 spec。詳細工具用法請參考頂部 Spectra 區塊。

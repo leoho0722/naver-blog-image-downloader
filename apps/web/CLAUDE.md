@@ -1,56 +1,7 @@
 # Web 開發指引
 
-> 共用規範（正體中文註解、Conventional Commits、版號管理、Spectra SDD）請參閱 monorepo root [AGENTS.md](../../AGENTS.md)。
-
-## 技術棧
-
-- **框架**：Vite + React 19 + TypeScript
-- **路由**：React Router v7（`createBrowserRouter`，手動定義）
-- **狀態管理**：Zustand（store + actions 模式）
-- **樣式**：Tailwind CSS 4 + CSS custom properties（M3 色彩系統，`light-dark()` 定義亮暗兩組色值，主題由 `<meta name="color-scheme">` 控制）
-- **i18n**：react-i18next（4 語系：zh-TW / en / ja / ko）
-- **測試**：Vitest + React Testing Library + MSW
-- **格式化**：Prettier
-
-## 專案結構
-
-```text
-src/
-├── pages/
-│   └── LandingPage / HomePage / GalleryPage / PrivacyPolicyPage / NotFoundPage
-├── components/
-│   ├── layout/             — PublicLayout（承載 landing/privacy/404）、AppLayout（承載 Web SPA）
-│   ├── intro/              — 公開頁面共用元件（IntroNav、IntroFooter、FeatureCard）
-│   ├── blog-input、gallery、download、onboarding、privacy
-├── lib/
-│   ├── api/                — API client + 型別定義
-│   ├── stores/             — Zustand stores
-│   ├── services/           — 純函式服務（url-validator、blog-id）
-│   ├── hooks/              — React hooks（use-polling、use-clipboard、use-page-meta、use-modal-dialog、use-color-scheme）
-│   ├── polyfills/          — 依功能偵測按需載入的 polyfill（popover）
-│   ├── i18n/               — react-i18next 設定 + 四語系 JSON（含 intro.*、notFound.*、privacy.* namespace）
-│   └── config/             — 環境設定（API URL、隱私政策、footer 連結）
-└── __tests__/              — 單元測試（鏡射 src/ 結構）
-public/                     — favicon、PWA icon 與 manifest
-```
-
-## 路由（React Router v7）
-
-單一 `createBrowserRouter` tree，`basename` 讀 `import.meta.env.BASE_URL`：
-
-- `/` → `LandingPage`（PublicLayout）
-- `/privacy` → `PrivacyPolicyPage`（PublicLayout）
-- `/app` → `HomePage`（AppLayout）
-- `/app/gallery/:blogId` → `GalleryPage`（AppLayout）
-- `*` → `NotFoundPage`（PublicLayout）
-
-**舊 URL redirect（`<Navigate replace>`）**：
-
-| 舊路徑 | 導向 |
-|--------|------|
-| `/web`、`/intro/web`、`/intro/mobile` | `/` |
-| `/web/app`、`/app/web` | `/app` |
-| `/web/app/gallery/:blogId`、`/app/web/gallery/:blogId` | `/app`（不帶 blogId，冷啟無法還原 gallery 狀態） |
+> 共用規範（註解、版號、Spectra、Dev Container）見根目錄 [AGENTS.md](../../AGENTS.md)。
+> 路由與舊網址的轉址見 `src/routes.tsx`，五個 API 函式對應的路由與重送規則見 `src/lib/api/photos.ts` 的檔案說明。行為的規格以 `openspec/specs/` 的 `web-*` 為準。
 
 ## 常用指令
 
@@ -88,13 +39,12 @@ pnpm format:check                      # 檢查格式是否正確（CI 用）
 2. **API 整合**：所有 API 呼叫透過 `lib/api/client.ts` 的 `apiGet()` 與 `apiPost()` 封裝，內建 timeout（30 秒）、retry、雙層 JSON 解析。「唯讀」由 HTTP 方法表達，`apiPost` 沒有 `readOnly` 選項：
    - `apiGet<T>(path)`：唯讀查詢。不帶請求內容、不設定任何請求標頭（包括 `Content-Type`），瀏覽器把它當成簡單請求，不送 CORS 預檢（`OPTIONS`）。遇到網路錯誤、逾時或 HTTP 502、503、504 時自動重送，最多嘗試 3 次（含第一次，退避 1 秒、2 秒），仍失敗就丟出 `ApiError`。
    - `apiPost<T>(path, body, options?: { headers })`：只有帶 `Idempotency-Key` 標頭的請求，才會在網路錯誤、逾時或 HTTP 502、503、504 時以同一把鍵自動重送（上限同上）；沒帶鍵的請求只送一次，避免重複建立任務或打包。任務服務與 Go 函式都依這把鍵去重，同一把鍵重送不會多建立一個任務。
-   - `lib/api/photos.ts` 的五個函式各自對應的路由與重送規則：
-     - `submitJob` → `POST /api/photos`（任務服務），內容只有 `{"blog_url"}`、不帶 `action`，帶新的 `Idempotency-Key`，網路錯誤、逾時或 502–504 時用同一把鍵重送。
-     - `submitAiPhotoJob` → `POST /api/photos/agent`（Go 函式），帶新的 `Idempotency-Key`，重送規則同上。
-     - `checkJobStatus` → `GET /api/jobs/{job_id}`（任務服務），用 `apiGet`，會重送。
-     - `requestPackage` → `POST /api/packages`（打包服務），內容 `{"job_id"}`、選了照片時加 `"indices"`，不帶鍵，只送一次。
-     - `checkPackageStatus` → `GET /api/packages/{package_id}`（打包服務），用 `apiGet`，會重送。
 3. **CORS 注意**：Naver 圖片 URL 僅可用 `<img>` 顯示，不可用 `fetch()` 下載。圖片下載一律透過後端打包服務（`POST /api/packages`）。
 4. **測試檔案**：放在 `src/__tests__/` 下，鏡射 `src/` 目錄結構，命名 `{module}.test.ts` / `{Component}.test.tsx`。
 5. **浮層**：阻擋式對話框一律用原生 `<dialog>` + `useModalDialog()`（`showModal()` 開啟、關閉按鈕呼叫回傳的 `close()`），不要再用 `createPortal` + `role="dialog"` 手刻焦點與 Esc；非阻擋式下拉面板用原生 `popover`。
-6. **主題**：不要在 `<html>` 加 `.dark` class；需要分亮暗的非色彩樣式用 Tailwind `dark:` 變體（已改為以 `--color-scheme` style query 判斷）。
+6. **主題**：亮暗由 `<meta name="color-scheme">` 控制，不要在 `<html>` 加 `.dark` class。顏色在 `src/index.css` 以 `light-dark()` 一行定義兩個值；需要分亮暗的非色彩樣式用 Tailwind 的 `dark:` 變體，它依 `--color-scheme` 判斷。
+7. **多語系文字**：`src/lib/i18n/messages/` 的 zh-TW、en、ja、ko 四個檔案要一起改。看守測試只比對 `intro.*`、`notFound.*` 與 `privacy.*` 的鍵，其他文字漏改不會被擋下。
+8. **LeoKit**（`@leoho0722/leokit`，GitHub Packages 的私有套件）：
+   - 只有網址輸入區塊使用，都包在 `src/components/blog-input/LeoKitBlogControls.tsx`。它的元件是原生 DOM 元素，不是 React 元件，由 effect 放進容器並同步狀態。
+   - LeoKit 的樣式原本是給整個頁面用的，`leokit-scope-plugin.ts` 在建置時把每條規則限定在 `.leokit-blog-controls` 容器內。要在別的區塊使用 LeoKit，要先調整這個範圍，否則元件不會有樣式。
+   - 安裝需要 `NODE_AUTH_TOKEN`，做法見根目錄 [README.md](../../README.md) 的「安裝 GitHub Packages 的 LeoKit」。沒有安裝時，`pnpm build` 與 `BlogInputForm.test.tsx` 會因為找不到套件而失敗，`pnpm dev` 啟動得了但每個頁面都載入失敗，無法在本機用瀏覽器驗證；不要自行拿其他憑證代替。
