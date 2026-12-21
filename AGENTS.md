@@ -98,7 +98,7 @@ backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `m
 
 ### 鐵的紀律：Spectra SDD 工作流
 
-會改變行為的改動都要走 `propose → apply ⇄ ingest → archive` 流程：新功能、行為調整、bug 修正，API、CloudFormation 模板與參數檔的變更，CI 的觸發條件、部署或閘門行為的變更，以及正式環境執行時用到的依賴（例如 Playwright、boto3、React）與 Dockerfile 基底映像的升級。使用者要求這類改動時，即使沒提到 Spectra，也直接用 `spectra-propose` 這個 skill 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。
+會改變行為的改動都要走 `propose → apply ⇄ ingest → archive` 流程：新功能、行為調整、bug 修正，API、CloudFormation 模板與參數檔的變更，CI 的觸發條件、部署或閘門行為的變更，以及正式環境執行時用到的依賴（例如 Playwright、boto3、React）與 Dockerfile 基底映像的升級。使用者要求這類改動時，即使沒提到 Spectra，也直接用 `spectra-propose` 這個 skill 起草 proposal，給使用者看過之後才 apply；使用者明確說不用走 Spectra 時照辦。開頭的 Spectra 區塊與 skill 說明寫的是「使用者明確要求時才用」，和本節不同時以本節為準。
 
 以下改動可以不走 Spectra 直接改（改到部署內容時，仍要照上面的規則 bump）：
 

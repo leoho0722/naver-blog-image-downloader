@@ -11,7 +11,6 @@ locale: tw
 # Workflow toggles
 # tdd: true
 audit: true
-parallel_tasks: true
 
 # Claude slash commands (set false to use skills only)
 # claude_slash_commands: false
@@ -21,17 +20,6 @@ worktree: true
 
 # Custom git worktrees directory
 # worktrees_dir: .spectra/worktrees
-
-# Claude Code skill effort levels (low/medium/high/max)
-claude_effort:
-  apply: max
-  archive: low
-  ask: low
-  audit: high
-  debug: max
-  discuss: medium
-  ingest: max
-  propose: max
 
 # AI tools to generate instruction files for
 # tools:

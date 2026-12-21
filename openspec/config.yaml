@@ -1,39 +1,9 @@
 schema: spec-driven
 
 context: |
-  專案架構：Monorepo，包含四個元件，各有自己的發版線
-    - apps/backend/    — Python AWS Lambda，同一個映像部署成三支函式：照片函式（只執行 Playwright 擷取 worker）、任務服務（擁有任務與任務規則）、打包服務（ZIP 打包）
-    - apps/backend-go/ — Go AWS Lambda，AI 照片解析器，經任務服務存取任務
-    - apps/web/        — Vite + React 19 + TypeScript Web app（React Router v7、Zustand、Tailwind CSS 4、react-i18next、Vitest），部署在 GitHub Pages
-    - infra/platform/  — 照片 bucket 與 API Gateway 的 CloudFormation 模板（platform）；其他元件的模板也在 infra/
-  行動版 App（Flutter iOS/Android）已停止維護並自 repo 移除，最後一版保存在 mobile-v1.6.1 tag
-  程式碼註解與 log 語言：所有註解、docstring、log 訊息、錯誤訊息一律以正體中文撰寫，白話說明、避免過度技術術語；每個識別字各自說明，不合寫
-  版號管理：改了元件的部署內容才 bump 該元件的 version 檔案（backend: apps/backend/pyproject.toml；backend-go: apps/backend-go/VERSION；platform: infra/platform/VERSION；web: apps/web/package.json），遵循 semver；Git Tag 格式為 <元件>-v<semver>（backend-v、backend-go-v、platform-v、web-v）；細節見根目錄 AGENTS.md
-  Git Commit 風格：使用正體中文撰寫 Conventional Commits（<type>(<scope>): <描述>），body 使用列點格式
-  開發流程：會改變行為的改動（新功能、bug 修正、API、CloudFormation 模板與參數檔、CI 的觸發條件／部署／閘門、執行時依賴與基底映像的升級）都走 Spectra SDD 流程（propose → apply ⇄ ingest → archive），使用者沒提到 Spectra 也主動起草 proposal，給使用者看過之後才 apply，使用者明確說不用時照辦；只改文件與註解、只改測試、只改開發工具與建置工具（Dev Container、lint/format、開發用依賴、uv 版本）時不必
-  Domain: Naver Blog 圖片下載工具，Web 前端 + 後端 Lambda 服務
+  Naver Blog 圖片下載工具：Web 前端（apps/web）加上 AWS Lambda 後端（apps/backend 是 Python，apps/backend-go 是 Go 的 AI 照片解析器），照片 bucket 與 API Gateway 的模板在 infra/platform。
+  專案規則（註解與 log 的語言、版號與發布、哪些改動要走 Spectra）以根目錄 AGENTS.md 為準，單一元件的規則見該元件的 CLAUDE.md；這裡不重複。
 
 rules:
-  language: traditional-chinese
-  design:
-    - 請使用正體中文進行撰寫
-  proposal:
-    - 請使用正體中文進行撰寫
   specs:
-    - 請使用正體中文進行撰寫
     - 使用 Given/When/Then 格式
-  tasks:
-    - 請使用正體中文進行撰寫
-
-# Project context (optional)
-# This is shown to AI when creating artifacts.
-# Add your tech stack, conventions, style guides, domain knowledge, etc.
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always include a "Non-goals" section
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
