@@ -47,4 +47,4 @@ pnpm format:check                      # 檢查格式是否正確（CI 用）
 8. **LeoKit**（`@leoho0722/leokit`，GitHub Packages 的私有套件）：
    - 只有網址輸入區塊使用，都包在 `src/components/blog-input/LeoKitBlogControls.tsx`。它的元件是原生 DOM 元素，不是 React 元件，由 effect 放進容器並同步狀態。
    - LeoKit 的樣式原本是給整個頁面用的，`leokit-scope-plugin.ts` 在建置時把每條規則限定在 `.leokit-blog-controls` 容器內。要在別的區塊使用 LeoKit，要先調整這個範圍，否則元件不會有樣式。
-   - 安裝需要 `NODE_AUTH_TOKEN`，做法見根目錄 [README.md](../../README.md) 的「安裝 GitHub Packages 的 LeoKit」。沒有安裝時，`pnpm build` 與 `BlogInputForm.test.tsx` 會因為找不到套件而失敗；不要自行拿其他憑證代替，交給 CI 驗證。
+   - 安裝需要 `NODE_AUTH_TOKEN`，做法見根目錄 [README.md](../../README.md) 的「安裝 GitHub Packages 的 LeoKit」。沒有安裝時，`pnpm build` 與 `BlogInputForm.test.tsx` 會因為找不到套件而失敗，`pnpm dev` 啟動得了但每個頁面都載入失敗，無法在本機用瀏覽器驗證；不要自行拿其他憑證代替。

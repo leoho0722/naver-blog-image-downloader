@@ -12,9 +12,6 @@ locale: tw
 # tdd: true
 audit: true
 
-# Claude slash commands (set false to use skills only)
-# claude_slash_commands: false
-
 # Enable git worktree support for isolated change branches
 worktree: true
 

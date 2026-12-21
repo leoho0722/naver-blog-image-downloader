@@ -67,6 +67,10 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 只有 `//go:embed`、`# spectra-scenario:` 這類給工具看的標記不算說明。看守測試會列出缺漏：Go 是 `apps/backend-go` 與 `infra/contract` 的 `identifier_comments_test.go`，Python 是 `apps/backend/tests/test_identifier_comments.py`，Web 是 `apps/web/src/__tests__/identifier-comments.test.ts`。一則註解同時說明兩個名稱的寫法測試抓不到，要靠審查。
 
+### Commit 與 PR 標題
+
+使用正體中文撰寫 Conventional Commits：`<type>(<scope>): <描述>`，body 使用列點格式。
+
 ### 驗證在 Dev Container 內執行
 
 backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Container（`.devcontainer/`）裡執行，不在 macOS 本機直接跑，指令見各元件的 CLAUDE.md。例外是 `cfn-lint` 與 Docker 指令：Dev Container 不保證提供，在主機執行（見 `infra/README.md`）。Python 在容器內使用 `containerEnv` 的 `UV_PROJECT_ENVIRONMENT` 指定的環境，不能用到 `apps/backend/.venv`：那是本機 macOS 建立、經掛載共用的，容器內的 uv 用到它會換成 Linux 版，本機就不能再用。
