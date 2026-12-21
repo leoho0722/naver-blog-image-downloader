@@ -9,7 +9,7 @@
 此前的背景：後端 2.4.1 起，任務服務函式的程式能接收一般任務（`POST /api/photos`、`create` 與 `claim` 的 `parser: "regular"`、`save_extraction_log`，並能派送照片函式的擷取 worker）；後端 2.5.0 起，照片函式的擷取 worker 改經任務服務認領任務、寫回結果與保存擷取 log（不再自己讀寫 S3 的 `jobs/`），每個任務最多擷取一次，見下方「背景擷取（擷取 worker）」。**平台 1.3.1（change `05-point-photo-route-at-job-service`，平台 patch）起，API Gateway 直接把 `POST /api/photos` 交給任務服務**：任務服務收到的事件和以前照片函式轉送來的完全相同，回應也相同，照片函式不再接任何 API 路由、只執行擷取 worker；後端 3.0.2（change `06-retire-photo-function-routes`）刪除了照片函式裡的轉送程式（`routes/photos.py`、`submission_forward` 紀錄），並收回它不再使用的權限、環境變數與 `PythonFunctionArn` 匯出。
 
 > 產品定位、系統架構、非同步 Polling 設計脈絡請參閱 monorepo root [README.md](../../README.md)。
-> 共用規範（正體中文註解、Conventional Commits、版號管理）請參閱 monorepo root [CLAUDE.md](../../CLAUDE.md)。
+> 共用規範（正體中文註解、Conventional Commits、版號管理）請參閱 monorepo root [AGENTS.md](../../AGENTS.md)。
 
 ## 專案架構
 

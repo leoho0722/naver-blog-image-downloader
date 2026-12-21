@@ -13,7 +13,7 @@ import (
 	"testing"
 )
 
-// 這個檔案看守根目錄 CLAUDE.md 的註解規則：每個宣告的識別字（函式內的區域變數除外）都要有自己的上方註解，
+// 這個檔案看守根目錄 AGENTS.md 的註解規則：每個宣告的識別字（函式內的區域變數除外）都要有自己的上方註解，
 // 一則註解不能同時說明兩個以上的識別字（看守只抓得到一行宣告多個名稱；註解文字一次說明兩個名稱的寫法要靠審查）。
 // apps/backend-go 的 identifier_comments_test.go 是同一份看守：從 missingComment 的說明開始到檔案結尾必須逐字相同，
 // 由 identifier_comments_sync_test.go 的 TestIdentifierCommentGuardsMatch 核對；規則改了，兩份要一起改。
@@ -165,7 +165,7 @@ func TestEveryIdentifierHasItsOwnComment(t *testing.T) {
 		}
 	}
 	if len(found) > 0 {
-		t.Errorf("下列識別字沒有自己的上方註解（規則見根目錄 CLAUDE.md 的「程式碼註解與 log 語言」）：\n%s", strings.Join(found, "\n"))
+		t.Errorf("下列識別字沒有自己的上方註解（規則見根目錄 AGENTS.md 的「程式碼註解與 log 語言」）：\n%s", strings.Join(found, "\n"))
 	}
 }
 

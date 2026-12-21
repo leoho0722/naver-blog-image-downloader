@@ -2,7 +2,7 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 /*
- * 看守根目錄 CLAUDE.md 的註解規則：每個宣告的識別字（函式內的區域變數除外）都要有自己的 /** *\/ 註解。
+ * 看守根目錄 AGENTS.md 的註解規則：每個宣告的識別字（函式內的區域變數除外）都要有自己的 /** *\/ 註解。
  *
  * TypeScript 的範圍：
  * - 頂層的常數與變數、函式（含 React 元件與 hook，以及 export default memo(function ...) 這類包起來的元件）、
@@ -267,7 +267,7 @@ describe("每個識別字都有自己的 /** */ 註解", () => {
     );
     expect(
       problems,
-      `下列識別字沒有自己的 /** */ 註解（規則見根目錄 CLAUDE.md 的「程式碼註解與 log 語言」）：\n${problems.join("\n")}`,
+      `下列識別字沒有自己的 /** */ 註解（規則見根目錄 AGENTS.md 的「程式碼註解與 log 語言」）：\n${problems.join("\n")}`,
     ).toEqual([]);
   });
 

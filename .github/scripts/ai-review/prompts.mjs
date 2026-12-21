@@ -39,7 +39,7 @@ const REVIEW_INSTRUCTIONS = `你是本 monorepo 的資深 code reviewer。請審
 1. 正確性：邏輯錯誤、邊界條件、race condition、資料一致性
 2. 安全性：OWASP top 10、敏感資料處理、權限邊界
 3. 可維護性：命名、模組邊界、重複程式碼、測試覆蓋
-4. 專案規範：是否違反 root CLAUDE.md 與 apps/<component>/CLAUDE.md 裡的規則（註解正體中文、Conventional Commits、架構分層、版號管理）
+4. 專案規範：是否違反 root AGENTS.md 與 apps/<component>/CLAUDE.md 裡的規則（註解正體中文、Conventional Commits、架構分層、版號管理）
 5. 效能：明顯的 N+1、不必要的 allocation、阻塞主執行緒
 
 審查範圍：

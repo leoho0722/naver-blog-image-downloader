@@ -1,6 +1,6 @@
 # Backend Go 開發指引
 
-> 共用規範（註解、版號、Spectra、Dev Container）見根目錄 [CLAUDE.md](../../CLAUDE.md)。
+> 共用規範（註解、版號、Spectra、Dev Container）見根目錄 [AGENTS.md](../../AGENTS.md)。
 > 行為的完整說明（提交流程、回應碼、背景 worker、紀錄事件與查詢、環境變數、發版）見 [README.md](README.md)；部署程序、上線順序與回復的下限見 [infra/README.md](../../infra/README.md)。行為的規格以 `openspec/specs/` 為準：任務與提交看 `photo-jobs`，AI 解析看 `backend-ai-photo-parser`。
 
 ## 架構上不能改變的事
