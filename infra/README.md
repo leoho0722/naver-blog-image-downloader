@@ -645,6 +645,8 @@ PREVIEW_COMMIT="$(gh pr view <PR 編號> --json headRefOid --jq .headRefOid)"
 STACK_NAME=prod-photo-resources
 TEMPLATE_PATH=infra/photo-resources.yaml
 IMAGE_PARAMETER=PythonImageUri
+# 留空就沿用正式函式目前的映像；想在清單裡一起看到映像的變更，才填和現值不同的映像位址（帶 digest）
+PREVIEW_IMAGE_URI=""
 
 (
   set -euo pipefail
@@ -668,10 +670,12 @@ IMAGE_PARAMETER=PythonImageUri
 
   cp "$PREVIEW_DIR/infra/params/${STACK_NAME}.json" "$WORK_DIR/base.params.json"
   if [ -n "$IMAGE_PARAMETER" ]; then
-    # 沿用正式函式目前使用的映像（帶 digest），映像的更新才不會混進變更清單
-    CURRENT_IMAGE_URI="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
-      --query "Stacks[0].Parameters[?ParameterKey=='${IMAGE_PARAMETER}'].ParameterValue | [0]" --output text)"
-    jq --arg key "$IMAGE_PARAMETER" --arg image "$CURRENT_IMAGE_URI" \
+    # 沒有指定映像時，沿用正式函式目前使用的映像（帶 digest），映像的更新才不會混進變更清單
+    if [ -z "$PREVIEW_IMAGE_URI" ]; then
+      PREVIEW_IMAGE_URI="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+        --query "Stacks[0].Parameters[?ParameterKey=='${IMAGE_PARAMETER}'].ParameterValue | [0]" --output text)"
+    fi
+    jq --arg key "$IMAGE_PARAMETER" --arg image "$PREVIEW_IMAGE_URI" \
       '. + [{ParameterKey: $key, ParameterValue: $image}]' \
       "$WORK_DIR/base.params.json" > "$WORK_DIR/preview.params.json"
   else
@@ -695,7 +699,7 @@ aws cloudformation delete-change-set --change-set-name <變更集 ARN>
 讀變更清單時要知道：
 
 - 出現預期以外的資源，或 `Replacement` 欄出現不在預期內的 `True` 或 `Conditional` 時，不要合併，先找出原因。改 `AWS::Lambda::Permission` 的 `FunctionName` 是預期會取代的例子（見「要分多個 PR 上線的變更」的「改一條路由接到的函式」）。
-- 指令沿用目前的映像，所以清單不會有映像的變更。合併後實際部署時，同一個模板裡每支函式的映像也會是 Modify。想在預覽時一起看到，把 `CURRENT_IMAGE_URI` 換成和現值不同的映像位址（帶 digest，例如演練時 Deploy Test 建置的）；變更集不執行，不會真的換掉正式的映像。
+- `PREVIEW_IMAGE_URI` 留空時沿用目前的映像，所以清單不會有映像的變更。合併後實際部署時，同一個模板裡每支函式的映像也會是 Modify。想在預覽時一起看到，把 `PREVIEW_IMAGE_URI` 填成和現值不同的映像位址（帶 digest，例如演練時 Deploy Test 建置的）；變更集不執行，不會真的換掉正式的映像。
 - 變更集只列資源，不列輸出：新增或移除 export，要在部署之後以 `describe-stacks`（看 Outputs）與 `list-exports` 確認。
 - Platform CD 每次都更新 `prod-photo-storage` 與 `prod-api-gateway` 兩個 stack，只為其中一個 bump 平台版號之前，也要確認另一份模板沒有不該一起發布的變更（見「Platform CI 與 Platform CD」的 #197 限制）。
 
@@ -1460,7 +1464,7 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 
 | 回復的對象 | 最早可用的版本 | 原因 |
 | --- | --- | --- |
-| Python（`prod-photo-resources`），取舊 tag 的模板，或用目前的模板搭配舊映像 | `backend-v2.5.0` | 更早的映像和現在的其他元件對不上，三個理由各自成立：（1）API Gateway 直接把 `POST /api/photos` 交給任務服務，但 `backend-v2.4.1` 的任務服務派送的事件只帶 `job_id`，同一個映像的擷取 worker 卻要讀事件裡的 `blog_url`；`backend-v2.4.1` 之前的任務服務沒有這條路由，提交全部回 404。（2）目前模板的照片函式沒有任何 `jobs/*` 權限，更早的擷取 worker 直接讀寫 `jobs/`，會被 S3 以 `AccessDenied` 擋下。（3）`backend-v2.3.2` 之前的任務服務沒有 Go 需要的寫入操作，或不印結果被丟掉的紀錄：AI 提交全部回 503，或付費解析的結果不見了卻查不出來。`backend-v2.5.0` 到 `backend-v3.0.1` 的映像搭配目前的模板（後端 3.1.4）也能執行（讀這幾個 tag 的原始碼與模板的差異確認，沒有實測）。要注意後端 3.1.0 之前的映像沒有打包期限：打包事件在佇列待滿 180 秒被丟掉時（見「非同步呼叫設定」），那個打包會一直停在處理中 |
+| Python（`prod-photo-resources`），取舊 tag 的模板，或用目前的模板搭配舊映像 | `backend-v2.5.0` | 更早的映像和現在的其他元件對不上，三個理由各自成立：（1）API Gateway 直接把 `POST /api/photos` 交給任務服務，但 `backend-v2.4.1` 的任務服務派送的事件只帶 `job_id`，同一個映像的擷取 worker 卻要讀事件裡的 `blog_url`；`backend-v2.4.1` 之前的任務服務沒有這條路由，提交全部回 404。（2）目前模板的照片函式沒有任何 `jobs/*` 權限，更早的擷取 worker 直接讀寫 `jobs/`，會被 S3 以 `AccessDenied` 擋下。（3）`backend-v2.3.2` 之前的任務服務沒有 Go 需要的寫入操作，或不印結果被丟掉的紀錄：AI 提交全部回 503，或付費解析的結果不見了卻查不出來。`backend-v2.5.0` 到 `backend-v3.0.1` 的映像搭配目前的模板也能執行（2026-12-21 以 `backend-v3.1.4` 的模板，比對這幾個 tag 的原始碼與模板差異確認，沒有實測；之後模板有改動時要重新確認）。要注意後端 3.1.0 之前的映像沒有打包期限：打包事件在佇列待滿 180 秒被丟掉時（見「非同步呼叫設定」），那個打包會一直停在處理中 |
 | Go（`prod-ai-parser`），取舊 tag 的模板 | `backend-go-v1.0.1`（每個 tag 的模板都可用） | `backend-go-v1.0.7` 與更早的模板匯入 `<環境>-PhotoBucketName`（由 `prod-photo-storage` 提供），或以參數取得 bucket 名稱（`backend-go-v1.0.2`，它的正式參數檔有值），都仍然成立 |
 | Go（`prod-ai-parser`），用目前的模板搭配舊映像 | `backend-go-v1.0.7` | 更早的映像直接讀寫 `jobs/`，目前的模板已沒有 S3 權限，會因為權限不足而失敗（推論，未實測）。要用更早的映像，必須取那個 tag 的模板，S3 權限才會回來 |
 | 平台的 `prod-api-gateway` | `platform-v1.3.1` | 更早的模板把 `POST /api/photos` 接到照片函式，並匯入 `<環境>-PythonFunctionArn`。後端 3.0.2 起照片函式不處理這條路由，這個 export 也已不存在：部署會因為匯入不到而失敗，就算改成不匯入的寫法，提交也會全部失敗。`platform-v1.3.0` 之前的模板另外還沒有 Web 呼叫的三條路由（查詢任務、送出打包、查詢打包） |
