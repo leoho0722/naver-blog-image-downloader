@@ -1419,15 +1419,24 @@ STACK_NAME=<stack 名稱>
 # 只填被移出 stack 的那一支：<stack 名稱>-python-packager 或 <stack 名稱>-python-jobs
 ORPHAN_NAME=<函式的完整名稱>
 
-# 先確認它已經不屬於這個 stack：沒有任何輸出才繼續
-aws cloudformation describe-stack-resources --stack-name "$STACK_NAME" \
-  --query "StackResources[?PhysicalResourceId=='${ORPHAN_NAME}'].LogicalResourceId" --output text
+(
+  set -euo pipefail
+  # 函式、角色與日誌群組只要有一項還屬於這個 stack，就停下來，什麼都不刪
+  STACK_RESOURCES="$(aws cloudformation describe-stack-resources --stack-name "$STACK_NAME" \
+    --query 'StackResources[].[PhysicalResourceId]' --output text)"
+  for resource in "$ORPHAN_NAME" "${ORPHAN_NAME}-role" "/aws/lambda/${ORPHAN_NAME}"; do
+    if grep -qxF -- "$resource" <<< "$STACK_RESOURCES"; then
+      echo "$resource 仍屬於 $STACK_NAME，停止，沒有刪除任何資源" >&2
+      exit 1
+    fi
+  done
 
-aws lambda delete-function --function-name "$ORPHAN_NAME"
-# 角色要先刪除內嵌政策才能刪除
-aws iam delete-role-policy --role-name "${ORPHAN_NAME}-role" --policy-name "${ORPHAN_NAME}-policy"
-aws iam delete-role --role-name "${ORPHAN_NAME}-role"
-aws logs delete-log-group --log-group-name "/aws/lambda/${ORPHAN_NAME}"
+  aws lambda delete-function --function-name "$ORPHAN_NAME"
+  # 角色要先刪除內嵌政策才能刪除
+  aws iam delete-role-policy --role-name "${ORPHAN_NAME}-role" --policy-name "${ORPHAN_NAME}-policy"
+  aws iam delete-role --role-name "${ORPHAN_NAME}-role"
+  aws logs delete-log-group --log-group-name "/aws/lambda/${ORPHAN_NAME}"
+)
 ```
 
 ### 建立失敗的 stack
