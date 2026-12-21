@@ -8,9 +8,15 @@
 - 讀不到可用網址的圖片元素算失敗：只回傳可用的網址，失敗的元素各記一筆說明它是第幾張
 - 重複的照片網址只算一次：同一張照片的兩種尺寸去重後只剩一筆
 
-另外兩個測試涵蓋需求內文裡、情境範例沒有用到的規則：
+同一個需求另有兩個測試，涵蓋需求內文裡、情境範例沒有用到的規則：
 - data-lazy-src 是空字串時改讀 src：空字串和沒有這個屬性一樣，src 也讀不到可用網址才算失敗
 - 等到圖片但一個圖片元素都沒有：三個張數都是 0、沒有網址，錯誤只有「未找到任何圖片」
+
+瀏覽器的主機限制與離開 Naver 的處理也在這裡驗證，用的是同一個假 Playwright：
+- 瀏覽器啟動時帶著主機限制（BrowserLaunchTest）
+- 被擋下的導覽留下紀錄，文章頁面離開 Naver 時以固定說明失敗（BlockedNavigationTest）
+- 只從這篇文章的頁面讀取照片，不存在的文章以固定說明與失敗種類結束（ArticlePageResultTest）
+真實的 Chromium 會不會真的擋下、會不會送出這些事件，由 test_extraction_in_chromium.py 驗證。
 
 時間戳那個測試比較特別：舊的算法會從檔名的長數字推算「應有幾張」，並建出一個跟那個數字一樣大的集合而用完記憶體，
 所以測試在 Linux 上呼叫擷取之前，暫時把這個測試行程的位址空間上限調成「目前大小再加 256 MiB」，呼叫結束後還原；
@@ -20,20 +26,35 @@
 測試只動到自己的暫存目錄與環境變數：擷取的專用暫存目錄落在測試自己建立的暫存目錄裡，結束後環境變數一律還原。
 """
 
+import contextlib
 import importlib
+import io
+import json
 import os
 import re
 import resource
 import sys
 import tempfile
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import flow_wiring  # noqa: F401 — 先讓 flow_wiring 設好測試用的環境變數並經由 app 載入擷取模組，這支測試只取同一個模組
-from browser_fakes import FakeSyncPlaywright, PageBehavior
+from browser_fakes import (
+    FailedRequest,
+    FakeSyncPlaywright,
+    FrameKind,
+    PageBehavior,
+    PageDialog,
+    PageEvent,
+    PageResponse,
+)
+from flow_fakes import event_json_lines
 
-from data_models import DownloadResult
+from data_models import DownloadResult, JobFailureCategory
+from extraction.browser_hosts import HOST_RULES_ARGUMENT
 
 # 擷取模組要在 flow_wiring 匯入之後才取得：flow_wiring 經由 app 載入它，這裡只是取同一個模組，不會重複註冊 worker；
 # 測試再用 mock 把它的 sync_playwright 換成假的
@@ -41,6 +62,36 @@ naver_module = importlib.import_module("extraction.naver")
 
 # 測試用的部落格文章網址：任何合格的單篇文章網址都可以，假的頁面不會真的連線
 BLOG_URL = "https://blog.naver.com/user/1"
+# 測試用的任務 ID，只會出現在被擋下的導覽那行紀錄裡
+JOB_ID = "00000000-0000-4000-8000-000000000011"
+# 被擋下的導覽那行紀錄的事件名稱
+BLOCKED_NAVIGATION_EVENT = "extraction_navigation_blocked"
+# 文章頁面被帶離 Naver、沒有取得照片時，給使用者看的固定說明
+LEFT_NAVER_MESSAGE = "文章頁面轉往 Naver 以外的網站，無法擷取照片。"
+# 文章不存在時，給使用者看的固定說明
+ARTICLE_NOT_FOUND_MESSAGE = "找不到這篇文章，可能已被刪除，或網址有誤。"
+# 要讀取的框架已經不是這篇文章時，給使用者看的固定說明
+ARTICLE_UNREADABLE_MESSAGE = "無法讀取這篇文章，請確認網址是否正確，或稍後再試。"
+# 文章內容所在的 iframe 載入的網址（帶著 Naver 自己加的參數），仍是這篇文章
+POST_VIEW_URL = "https://blog.naver.com/PostView.naver?blogId=user&logNo=1&redirect=Dlog"
+# 同一個部落格的文章列表：看不到的文章會被 Naver 帶到這裡
+POST_LIST_URL = "https://blog.naver.com/PostList.naver?blogId=user"
+# Naver 對已刪除的文章跳出的說明
+DELETED_NOTICE = "게시물이 삭제되었거나 다른 페이지로 변경되었습니다."
+# Naver 對不公開的文章跳出的說明（意思是「不公開的文章」）
+PRIVATE_NOTICE = "비공개 글 입니다."
+# 內嵌的文章頁回 404
+POST_VIEW_NOT_FOUND = PageResponse(POST_VIEW_URL, 404, frame=FrameKind.CHILD)
+# 頁面上兩個帶網址的圖片元素
+TWO_IMAGE_ELEMENTS = (
+    {"data-lazy-src": "https://postfiles.pstatic.net/a/1.jpg?type=w80_blur"},
+    {"data-lazy-src": "https://postfiles.pstatic.net/a/2.jpg?type=w80_blur"},
+)
+# 上面兩個圖片元素擷取之後的照片網址，依文章順序
+TWO_IMAGE_URLS = [
+    "https://postfiles.pstatic.net/a/1.jpg?type=w3840",
+    "https://postfiles.pstatic.net/a/2.jpg?type=w3840",
+]
 # 調低位址空間上限時，在測試行程「目前的位址空間」之上多留的位元組數：256 MiB。
 # 正確的程式處理幾個圖片元素只多用極少的記憶體，離這個上限很遠；舊的算法在多用掉這麼多之前就會因記憶體不足而中止
 ADDRESS_SPACE_MARGIN_BYTES = 256 * 1024 * 1024
@@ -51,13 +102,25 @@ VIRTUAL_MEMORY_SIZE_PATTERN = re.compile(r"^VmSize:\s+(\d+)\s*kB", re.MULTILINE)
 
 
 def run_extraction(behavior: PageBehavior) -> DownloadResult:
-    """在隔離的環境裡，用假的 Playwright 直接呼叫一次擷取，回傳擷取結果
+    """依 behavior 建立假的 Playwright 並執行一次擷取，回傳擷取結果；只在乎結果的測試用這個
+
+    Args:
+        behavior: 假頁面要做出的反應，主要是頁面上有哪些圖片元素
+
+    Returns:
+        擷取函式回傳的完整結果
+    """
+    return run_extraction_with(FakeSyncPlaywright(behavior))
+
+
+def run_extraction_with(fake: FakeSyncPlaywright) -> DownloadResult:
+    """在隔離的環境裡，用傳進來的假 Playwright 直接呼叫一次擷取，回傳擷取結果；擷取之後還要檢查假瀏覽器的測試用這個
 
     隔離的做法比照 test_browser_cleanup.py：擷取的專用暫存目錄落在測試自己建立的暫存目錄裡，
     環境變數在離開前一律還原，不碰真的 /tmp，也不啟動真的瀏覽器。
 
     Args:
-        behavior: 假頁面要做出的反應，主要是頁面上有哪些圖片元素
+        fake: 取代 sync_playwright 的假物件，擷取之後可以從它檢查啟動參數與頁面的紀錄
 
     Returns:
         擷取函式回傳的完整結果
@@ -67,9 +130,9 @@ def run_extraction(behavior: PageBehavior) -> DownloadResult:
         with (
             mock.patch.object(tempfile, "tempdir", temporary_root),
             mock.patch.dict(os.environ),
-            mock.patch.object(naver_module, "sync_playwright", FakeSyncPlaywright(behavior)),
+            mock.patch.object(naver_module, "sync_playwright", fake),
         ):
-            return naver_module.download_images_from_naver_blog(BLOG_URL)
+            return naver_module.download_images_from_naver_blog(BLOG_URL, JOB_ID)
 
 
 class ExtractionResultTest(unittest.TestCase):
@@ -330,6 +393,360 @@ class ExtractionResultTest(unittest.TestCase):
             failure_downloads=0,
             errors=["未找到任何圖片"],
         )
+
+
+def run_extraction_and_collect_blocked_navigations(
+    behavior: PageBehavior,
+) -> tuple[DownloadResult, list[dict[str, Any]], str]:
+    """在沒開 DEBUG_MODE 的情況下執行一次擷取，另外收集標準輸出裡被擋下的導覽的紀錄
+
+    Args:
+        behavior: 假頁面要做出的反應
+
+    Returns:
+        擷取結果、每一行 extraction_navigation_blocked 紀錄解析後的內容，以及標準輸出的全文
+    """
+    output = io.StringIO()
+    with mock.patch.dict(os.environ), contextlib.redirect_stdout(output):
+        # 這行紀錄不受 DEBUG_MODE 影響，所以在沒開的時候驗證
+        os.environ.pop("DEBUG_MODE", None)
+        result = run_extraction(behavior)
+    records = [json.loads(line) for line in event_json_lines(output.getvalue(), BLOCKED_NAVIGATION_EVENT)]
+    return result, records, output.getvalue()
+
+
+@dataclass(frozen=True)
+class BlockedNavigationCase:
+    """spec 範例表「被擋下的請求與紀錄」的一列：失敗的請求，以及應該印出的紀錄"""
+
+    # 子測試名稱
+    name: str
+    # 等圖片時依序失敗的請求
+    events: tuple[PageEvent, ...]
+    # 應該印出的紀錄的 main_frame 與 hosts；None 代表不該印出紀錄
+    expected: tuple[bool, list[str]] | None
+
+
+# spec 範例表「被擋下的請求與紀錄」的每一列
+BLOCKED_NAVIGATION_CASES = (
+    BlockedNavigationCase(name="沒有", events=(), expected=None),
+    BlockedNavigationCase(
+        name="只有圖片",
+        events=(FailedRequest("https://external.test/a.jpg", is_navigation=False),),
+        expected=None,
+    ),
+    BlockedNavigationCase(
+        name="iframe 前往同一個小工具共 5 次",
+        events=(FailedRequest("https://widget.test/w?id=1", frame=FrameKind.CHILD),) * 5,
+        expected=(False, ["widget.test"]),
+    ),
+    BlockedNavigationCase(
+        name="iframe 依序前往 7 個主機",
+        events=tuple(FailedRequest(f"https://h{number}.test/", frame=FrameKind.CHILD) for number in range(1, 8)),
+        expected=(False, ["h1.test", "h2.test", "h3.test", "h4.test", "h5.test"]),
+    ),
+    BlockedNavigationCase(
+        name="讀不到所屬的框架",
+        events=(FailedRequest("https://external.test/", frame=FrameKind.UNREADABLE),),
+        expected=(False, ["external.test"]),
+    ),
+)
+
+
+class BlockedNavigationTest(unittest.TestCase):
+    """用假的 sync_playwright 送出失敗的請求，驗證被擋下的導覽怎麼影響擷取結果與紀錄"""
+
+    # spectra-scenario: backend-photo-extraction / 文章頁面離開 Naver 而沒有照片
+    # spectra-scenario: backend-photo-extraction / 文章頁面離開 Naver 而沒有照片 / 離開 Naver 的時機
+    def test_fail_with_a_fixed_message_when_the_article_page_leaves_naver(self):
+        """最上層框架前往外部主機而沒有照片：錯誤只有固定說明，沒有瀏覽器的英文訊息，並印出一行紀錄"""
+        blocked = (FailedRequest("https://external.test/landing"),)
+        cases = {
+            "開啟文章時就被帶走": PageBehavior(
+                events_on_goto=blocked,
+                goto_error=Exception(f"Page.goto: net::ERR_NAME_NOT_RESOLVED at {BLOG_URL}"),
+            ),
+            "圖片出現之前被帶走": PageBehavior(
+                events_on_image_wait=blocked,
+                image_wait_error=naver_module.PlaywrightTimeoutError("Timeout 10000ms exceeded"),
+            ),
+        }
+        for name, behavior in cases.items():
+            with self.subTest(name=name):
+                result, records, _ = run_extraction_and_collect_blocked_navigations(behavior)
+
+                self.assertEqual(result.errors, [LEFT_NAVER_MESSAGE])
+                self.assertEqual(result.image_urls, [])
+                self.assertEqual(
+                    (result.total_images, result.successful_downloads, result.failure_downloads), (0, 0, 0)
+                )
+                self.assertEqual(
+                    records,
+                    [
+                        {
+                            "event": BLOCKED_NAVIGATION_EVENT,
+                            "job_id": JOB_ID,
+                            "main_frame": True,
+                            "hosts": ["external.test"],
+                        }
+                    ],
+                )
+
+    def test_reset_the_counts_when_the_page_left_naver_without_a_usable_url(self):
+        """有圖片元素、但都讀不到網址時，離開 Naver 的結果一樣是三個 0 與固定說明，不混入逐張的錯誤"""
+        result, _, _ = run_extraction_and_collect_blocked_navigations(
+            PageBehavior(image_elements=({},), events_on_image_wait=(FailedRequest("https://external.test/"),))
+        )
+
+        self.assertEqual(result.errors, [LEFT_NAVER_MESSAGE])
+        self.assertEqual((result.total_images, result.successful_downloads, result.failure_downloads), (0, 0, 0))
+
+    # spectra-scenario: backend-photo-extraction / 已取得照片時結果不變
+    def test_keep_the_photos_when_the_page_leaves_naver_after_they_were_read(self):
+        """已經讀到照片時，最上層框架被擋下的導覽不改變結果，只多一行紀錄"""
+        result, records, _ = run_extraction_and_collect_blocked_navigations(
+            PageBehavior(
+                image_elements=TWO_IMAGE_ELEMENTS, events_on_image_wait=(FailedRequest("https://external.test/"),)
+            )
+        )
+
+        self.assertEqual(result.image_urls, TWO_IMAGE_URLS)
+        self.assertEqual(result.errors, [])
+        self.assertEqual([record["main_frame"] for record in records], [True])
+
+    # spectra-scenario: backend-photo-extraction / 每次擷取最多一行紀錄
+    # spectra-scenario: backend-photo-extraction / 每次擷取最多一行紀錄 / 被擋下的請求與紀錄
+    def test_print_at_most_one_record_per_extraction(self):
+        """範例表每一列：照片照常取得，紀錄最多一行，而且剛好只有四個欄位"""
+        for case in BLOCKED_NAVIGATION_CASES:
+            with self.subTest(case_name=case.name):
+                result, records, _ = run_extraction_and_collect_blocked_navigations(
+                    PageBehavior(image_elements=TWO_IMAGE_ELEMENTS, events_on_image_wait=case.events)
+                )
+
+                self.assertEqual(result.image_urls, TWO_IMAGE_URLS)
+                self.assertEqual(result.errors, [])
+                expected_records = []
+                if case.expected is not None:
+                    main_frame, hosts = case.expected
+                    expected_records.append(
+                        {
+                            "event": BLOCKED_NAVIGATION_EVENT,
+                            "job_id": JOB_ID,
+                            "main_frame": main_frame,
+                            "hosts": hosts,
+                        }
+                    )
+                self.assertEqual(records, expected_records)
+
+    def test_record_only_the_host_of_a_blocked_navigation(self):
+        """紀錄只有主機名稱：網址裡的帳密、連接埠、路徑、查詢字串與片段都不出現在標準輸出"""
+        _, records, output = run_extraction_and_collect_blocked_navigations(
+            PageBehavior(
+                image_elements=TWO_IMAGE_ELEMENTS,
+                events_on_image_wait=(
+                    FailedRequest(
+                        "https://name-marker:pass-marker@external.test:8443/path-marker?q=query-marker#end-marker"
+                    ),
+                ),
+            )
+        )
+
+        self.assertEqual([record["hosts"] for record in records], [["external.test"]])
+        self.assertNotIn("marker", output)
+        self.assertNotIn("8443", output)
+
+    def test_ignore_a_failed_navigation_to_an_approved_host(self):
+        """連到 Naver 失敗（例如連線中斷）不是被擋下：沒有紀錄，也保留原本的錯誤"""
+        result, records, _ = run_extraction_and_collect_blocked_navigations(
+            PageBehavior(events_on_goto=(FailedRequest(BLOG_URL),), goto_error=Exception("net::ERR_CONNECTION_RESET"))
+        )
+
+        self.assertEqual(result.errors, ["net::ERR_CONNECTION_RESET"])
+        self.assertEqual(records, [])
+
+
+class ArticlePageResultTest(unittest.TestCase):
+    """用假的 sync_playwright 模擬 Naver 的各種回應，驗證照片只從這篇文章讀取，以及沒有照片時的說明"""
+
+    def assert_failed_without_photos(self, result: DownloadResult, message: str, failure_category: str | None):
+        """檢查擷取沒有照片、三個張數都是 0，錯誤只有一句說明，失敗種類如預期
+
+        Args:
+            result: 擷取函式回傳的完整結果
+            message: 預期的唯一一句說明
+            failure_category: 預期的失敗種類；None 代表沒有
+        """
+        self.assertEqual(result.image_urls, [])
+        self.assertEqual((result.total_images, result.successful_downloads, result.failure_downloads), (0, 0, 0))
+        self.assertEqual(result.errors, [message])
+        self.assertEqual(result.to_dict().get("failure_category"), failure_category)
+
+    # spectra-scenario: backend-photo-extraction / 不採用文章列表的照片
+    # spectra-scenario: backend-photo-extraction / 不採用文章列表的照片 / 框架離開這篇文章的原因
+    def test_reject_the_photos_of_the_article_list(self):
+        """框架被帶到文章列表、那裡有照片：一張都不採用，依 Naver 的回應決定說明；提示視窗都關閉"""
+        cases = (
+            ("文章不存在", 404, DELETED_NOTICE, ARTICLE_NOT_FOUND_MESSAGE, "article_not_found"),
+            ("不公開", 200, PRIVATE_NOTICE, ARTICLE_UNREADABLE_MESSAGE, None),
+        )
+        for name, status, notice, message, failure_category in cases:
+            with self.subTest(name=name):
+                fake = FakeSyncPlaywright(
+                    PageBehavior(
+                        image_elements=TWO_IMAGE_ELEMENTS,
+                        events_on_image_wait=(
+                            PageResponse(POST_VIEW_URL, status, frame=FrameKind.CHILD),
+                            PageDialog(notice),
+                        ),
+                        frame_url=POST_LIST_URL,
+                    )
+                )
+
+                result = run_extraction_with(fake)
+
+                self.assert_failed_without_photos(result, message, failure_category)
+                self.assertEqual([dialog.dismiss_count for dialog in fake.only_page.dialogs], [1])
+
+    # spectra-scenario: backend-photo-extraction / 文章頁面本身就是不存在的證據
+    # spectra-scenario: backend-photo-extraction / 文章頁面本身就是不存在的證據 / 文章頁面的回應
+    def test_stop_waiting_once_the_article_is_known_to_be_missing(self):
+        """開啟頁面時就有不存在的證據：不等待圖片元素，直接以文章不存在結束"""
+        cases = {
+            "部落格不存在，回 404": (PageResponse(BLOG_URL, 404),),
+            "回 200 並跳出刪除說明": (PageResponse(BLOG_URL, 200), PageDialog(DELETED_NOTICE)),
+            "內嵌的文章頁回 404": (PageResponse(BLOG_URL, 200), POST_VIEW_NOT_FOUND),
+        }
+        for name, events in cases.items():
+            with self.subTest(name=name):
+                fake = FakeSyncPlaywright(PageBehavior(events_on_goto=events, image_elements=TWO_IMAGE_ELEMENTS))
+
+                result = run_extraction_with(fake)
+
+                self.assert_failed_without_photos(result, ARTICLE_NOT_FOUND_MESSAGE, "article_not_found")
+                self.assertEqual(fake.only_page.article_frame.image_wait_count, 0, "不該再等待圖片元素")
+
+    # spectra-scenario: backend-photo-extraction / 正常文章照常讀取
+    def test_read_the_photos_of_the_article(self):
+        """框架停在帶著額外參數的 PostView：仍是這篇文章，照片照常取得，結果沒有失敗種類"""
+        result = run_extraction(
+            PageBehavior(
+                image_elements=TWO_IMAGE_ELEMENTS,
+                events_on_goto=(
+                    PageResponse(BLOG_URL, 200),
+                    PageResponse(POST_VIEW_URL, 200, frame=FrameKind.CHILD),
+                ),
+                frame_url=POST_VIEW_URL,
+            )
+        )
+
+        self.assertEqual(result.image_urls, TWO_IMAGE_URLS)
+        self.assertEqual(result.errors, [])
+        self.assertNotIn("failure_category", result.to_dict())
+
+    def test_decide_the_reason_in_the_documented_order(self):
+        """沒有照片時依序取第一個符合的原因：文章不存在、離開 Naver、框架不是這篇文章、既有的錯誤"""
+        timeout = naver_module.PlaywrightTimeoutError("Timeout 10000ms exceeded")
+        left_naver = FailedRequest("https://external.test/")
+        cases = (
+            (
+                "三個原因都符合",
+                PageBehavior(
+                    image_wait_error=timeout,
+                    events_on_image_wait=(POST_VIEW_NOT_FOUND, left_naver),
+                    frame_url=POST_LIST_URL,
+                ),
+                ARTICLE_NOT_FOUND_MESSAGE,
+                "article_not_found",
+            ),
+            (
+                "離開 Naver，而且框架不是這篇文章",
+                PageBehavior(image_wait_error=timeout, events_on_image_wait=(left_naver,), frame_url=POST_LIST_URL),
+                LEFT_NAVER_MESSAGE,
+                None,
+            ),
+            (
+                "框架不是這篇文章，而且等不到圖片",
+                PageBehavior(image_wait_error=timeout, frame_url=POST_LIST_URL),
+                ARTICLE_UNREADABLE_MESSAGE,
+                None,
+            ),
+            (
+                "框架不是這篇文章，而且查詢圖片時出錯",
+                PageBehavior(image_query_error=Exception("Execution context was destroyed"), frame_url=POST_LIST_URL),
+                ARTICLE_UNREADABLE_MESSAGE,
+                None,
+            ),
+            (
+                "框架不是這篇文章，也沒有圖片元素",
+                PageBehavior(frame_url=POST_LIST_URL),
+                ARTICLE_UNREADABLE_MESSAGE,
+                None,
+            ),
+            ("仍是這篇文章，等不到圖片", PageBehavior(image_wait_error=timeout), "等待圖片元素超時", None),
+            (
+                "仍是這篇文章，查詢圖片時出錯",
+                PageBehavior(image_query_error=Exception("Execution context was destroyed")),
+                "Execution context was destroyed",
+                None,
+            ),
+        )
+        for name, behavior, message, failure_category in cases:
+            with self.subTest(name=name):
+                self.assert_failed_without_photos(run_extraction(behavior), message, failure_category)
+
+    def test_ignore_the_404_of_another_article(self):
+        """頁面裡其他文章或其他部落格回 404，不影響這篇文章的照片"""
+        result = run_extraction(
+            PageBehavior(
+                image_elements=TWO_IMAGE_ELEMENTS,
+                events_on_goto=(
+                    PageResponse("https://blog.naver.com/user/2", 404, frame=FrameKind.CHILD),
+                    PageResponse("https://blog.naver.com/other/1", 404, frame=FrameKind.CHILD),
+                ),
+            )
+        )
+
+        self.assertEqual(result.image_urls, TWO_IMAGE_URLS)
+
+
+class FailureCategoryTest(unittest.TestCase):
+    """擷取結果寫進任務時，失敗種類只在有值的時候出現"""
+
+    def test_write_the_failure_category_only_when_it_is_set(self):
+        """文章不存在的結果帶 failure_category；其他結果沒有這個欄位，和加入它之前的形狀相同"""
+        base_fields = {
+            "total_images": 0,
+            "successful_downloads": 0,
+            "failure_downloads": 0,
+            "image_urls": [],
+            "errors": ["說明"],
+            "elapsed_time": 1.23,
+        }
+        plain = DownloadResult(0, 0, 0, [], ["說明"], 1.234)
+        not_found = DownloadResult(0, 0, 0, [], ["說明"], 1.234, failure_category=JobFailureCategory.ARTICLE_NOT_FOUND)
+
+        self.assertEqual(plain.to_dict(), base_fields)
+        self.assertEqual(not_found.to_dict(), base_fields | {"failure_category": "article_not_found"})
+
+
+class BrowserLaunchTest(unittest.TestCase):
+    """用假的 sync_playwright 執行擷取，驗證瀏覽器啟動時就帶著主機限制"""
+
+    def test_launch_the_browser_with_the_host_rules(self):
+        """啟動參數裡剛好有一個 --host-resolver-rules，內容就是 extraction.browser_hosts 組出的那一個
+
+        少了它，瀏覽器就沒有任何主機限制；多出另一個時 Chromium 只會用其中一個，也可能讓限制失效。
+        """
+        fake = FakeSyncPlaywright(PageBehavior())
+
+        run_extraction_with(fake)
+
+        self.assertEqual(len(fake.launch_options), 1, "一次擷取應該剛好啟動一個瀏覽器")
+        host_rules = [
+            argument for argument in fake.launch_options[0]["args"] if argument.startswith("--host-resolver-rules")
+        ]
+        self.assertEqual(host_rules, [HOST_RULES_ARGUMENT])
 
 
 if __name__ == "__main__":

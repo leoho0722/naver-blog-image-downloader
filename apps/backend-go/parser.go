@@ -489,8 +489,22 @@ func newRestrictedHTTPClient(allowed hostSet, timeout time.Duration, transport h
 	}
 }
 
+// remoteStatusError 代表核准主機回了 HTTP 200 以外的狀態碼。呼叫端用它分辨「不存在」（404）與其他讀不到的情況。
+type remoteStatusError struct {
+	// statusCode 是回應的 HTTP 狀態碼。
+	statusCode int
+	// finalURL 是跟隨重新導向後的最終網址，已確認屬於核准主機。
+	finalURL *url.URL
+}
+
+// Error 回傳固定說明，不帶入網址，避免網址隨錯誤文字流進紀錄或任務結果。
+func (e *remoteStatusError) Error() string {
+	return "遠端內容無法讀取"
+}
+
 // fetchBoundedResponse 以 GET 讀取一個核准主機上的網址，並限制大小。請求前與最終網址都要通過主機檢查；
-// 只接受 HTTP 200，宣告或實際內容超過 maxBytes 時失敗。回傳本文、最終網址與 Content-Type。
+// 只接受 HTTP 200，其他狀態碼回傳 *remoteStatusError（帶狀態碼與最終網址）；宣告或實際內容超過 maxBytes 時失敗。
+// 回傳本文、最終網址與 Content-Type。
 // htmlRequest 為 true 時會帶 HTML 的 Accept 標頭。
 func fetchBoundedResponse(ctx context.Context, client *http.Client, allowed hostSet, rawURL string, maxBytes int64, htmlRequest bool) ([]byte, *url.URL, string, error) {
 	if client == nil || validateRawURL(rawURL, allowed) != nil {
@@ -519,7 +533,10 @@ func fetchBoundedResponse(ctx context.Context, client *http.Client, allowed host
 	if validateFetchURL(finalURL, allowed) != nil {
 		return nil, nil, "", errUnsafeDestination
 	}
-	if response.StatusCode != http.StatusOK || response.ContentLength > maxBytes {
+	if response.StatusCode != http.StatusOK {
+		return nil, nil, "", &remoteStatusError{statusCode: response.StatusCode, finalURL: cloneURL(finalURL)}
+	}
+	if response.ContentLength > maxBytes {
 		return nil, nil, "", errors.New("遠端內容無法讀取")
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))

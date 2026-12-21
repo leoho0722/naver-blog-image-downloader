@@ -24,6 +24,8 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 - **回 503 代表重送是安全的**：提交用同一把 `Idempotency-Key` 重送不會多建立任務，Web 也會自動重送；重送可能重複建立任務或打包的情況，不能回 503。
 - **HTTP 的狀態碼與回應形狀只在 `routes/` 決定**：`jobs/`、`packager/`、`storage/` 不碰 HTTP，規則的結果以具名例外回報。
 - **匯入方向由上往下**：routes／worker → service → repository → storage。只有 `storage/s3.py` 建立 S3 client，只有它和 `workers.py` 能匯入 boto3；S3 路徑只在 `storage/keys.py` 定義。每支函式的入口只載入自己需要的模組（例如打包服務不載入 Playwright、照片函式不載入 `routes` 與 `storage`）。完整規則與理由在 `tests/test_architecture_boundaries.py` 的模組說明，它會擋下違規。
+- **擷取用的瀏覽器只連得到核准網域**：`extraction/browser_hosts.py` 的 `APPROVED_DOMAINS`（`naver.com`、`pstatic.net`）經啟動參數 `--host-resolver-rules` 生效，不能做成環境變數。不要換成 Playwright 的 `route`：它擋不住 HTTP 重新導向與 WebSocket。
+- **照片只從這篇文章的框架讀取**：Naver 會把看不到的文章帶到文章列表，所以查完圖片元素、讀出網址之前，一定要以 `extraction/article_page.py` 的 `is_article_url` 確認框架仍停在這篇文章。
 - **路由呼叫規則**：路由模組直接呼叫規則層；唯一的例外是任務服務的 `POST /api/photos` 經 `jobs.submission` → `jobs.api` 呼叫 `create`，因為 `create` 的欄位檢查只寫在 `jobs/api.py`，Go 也經同一段檢查。等 Go 不再呼叫 `create`，或欄位檢查搬進規則層，就改成直接呼叫 `jobs.service`。
 
 ## 改動時要一起改的地方
@@ -32,7 +34,17 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 - **新增背景 worker**：以 `@worker("<類型>")` 註冊，在執行它的入口匯入該模組，並把類型加進那個入口的 `WORKER_TYPES`。少做一件，事件都不會執行，只會印 `worker_event_ignored`。
 - **新增 Lambda 入口**：入口開頭要呼叫 `helper.clear_logs()`，否則寫進 S3 的 log 會混到前一次呼叫的紀錄。
 - **改任務服務內部 API 的形狀**：改 `contracts/job/operations.json`，Python（`tests/test_job_operation_contracts.py`、`tests/test_job_service_client_calls.py`）與 Go（`job_service_client_test.go`）的測試都要通過；新增範例時 Go 要二選一（見 [apps/backend-go/CLAUDE.md](../backend-go/CLAUDE.md)）。
-- **Python 與 Go 共用的名稱**：`src/data_models.py` 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext` 新增或改名時，Go 的同名常數一起改。
+- **Python 與 Go 共用的名稱**：`src/data_models.py` 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext` 新增或改名時，Go 的同名常數一起改。文章不存在的失敗也是兩邊共用：`JobFailureCategory.ARTICLE_NOT_FOUND`、`ARTICLE_NOT_FOUND_MESSAGE` 與 `extraction/article_page.py` 的刪除說明，對應 Go 的 `failureCategoryArticleNotFound`、`failureMessageArticleNotFound` 與 `deletedArticleNotice`。
+- **升級 Playwright，或修改瀏覽器的啟動參數與設定、導覽、等待步驟、核准網域、文章頁的判斷**：在新的映像裡跑 `tests/test_extraction_in_chromium.py`。CI 不會跑它，漏跑時主機限制可能已經失效卻沒有人發現。在主機的 `apps/backend` 執行，約 1 分鐘，要看到 `OK` 而且沒有 `skipped`：
+
+  ```bash
+  docker build -t naver-backend-chromium-test:local .
+  docker run --rm --network none \
+    --add-host blog.naver.com:127.0.0.1 --add-host section.blog.naver.com:127.0.0.1 --add-host external.test:127.0.0.1 \
+    -e REAL_BROWSER_TESTS=1 -v "$PWD/tests:/tests:ro" \
+    --entrypoint /opt/venv/bin/python naver-backend-chromium-test:local \
+    -m unittest discover -v -s /tests -p test_extraction_in_chromium.py
+  ```
 - **文章網址規則或提交請求的錯誤代碼**：先改 `photo-jobs` spec 與 `contracts/job/` 的案例檔，再改 Web、Python（`src/blog_url.py`、`src/submission_request_errors.py`）與 Go 的實作。
 - **期限常數**（例如 `jobs/service.py` 的 `SUBMISSION_LIFETIME_SECONDS`）：和模板的 `EventInvokeConfig` 綁在一起，`infra/contract` 以文字讀取那一行，所以它要單獨一行、寫成整數字面值。
 - **函式設定**（記憶體、逾時、環境變數、權限）只在 `infra/photo-resources.yaml` 改，並跑 `infra/contract`。收回權限和移除用到它的程式要分兩個 PR，先部署程式（理由、等待時間與其他要分 PR 的變更見 infra/README 的「要分多個 PR 上線的變更」）。

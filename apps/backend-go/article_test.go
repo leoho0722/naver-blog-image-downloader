@@ -75,7 +75,7 @@ func TestParserReadsArticleWithoutSmartEditorBody(t *testing.T) {
 	}
 }
 
-// TestParserSkipsModelForUnreadableArticle 驗證文章讀不到時（頁面讀取失敗、桌面版最終網址屬於其他文章、
+// TestParserSkipsModelForUnreadableArticle 驗證文章讀不到時（頁面讀取失敗、文章不存在、桌面版最終網址屬於其他文章、
 // 正文區沒有任何可讀內容）任務失敗，而且沒有任何模型呼叫、模型呼叫紀錄、挑選來源或圖片請求，所以不會產生模型費用。
 // spectra-scenario: backend-ai-photo-parser / Skip the model for an unreadable article
 func TestParserSkipsModelForUnreadableArticle(t *testing.T) {
@@ -87,9 +87,23 @@ func TestParserSkipsModelForUnreadableArticle(t *testing.T) {
 		name string
 		// articleResponses 依要解析的文章網址（canonicalURL）產生文章頁面的假回應。
 		articleResponses func(canonicalURL string) map[string]parserHTTPResponse
+		// wantErr 是預期的解析錯誤。
+		wantErr error
 	}{
 		{
-			name: "頁面讀取失敗",
+			name:    "頁面讀取失敗",
+			wantErr: errArticleRead,
+			articleResponses: func(canonicalURL string) map[string]parserHTTPResponse {
+				mobileURL, _ := mobileArticleURL(canonicalURL)
+				return map[string]parserHTTPResponse{
+					canonicalURL: parserResponse(http.StatusServiceUnavailable, "text/html; charset=utf-8", ""),
+					mobileURL:    parserResponse(http.StatusServiceUnavailable, "text/html; charset=utf-8", ""),
+				}
+			},
+		},
+		{
+			name:    "文章不存在",
+			wantErr: errArticleNotFound,
 			articleResponses: func(canonicalURL string) map[string]parserHTTPResponse {
 				mobileURL, _ := mobileArticleURL(canonicalURL)
 				return map[string]parserHTTPResponse{
@@ -99,7 +113,8 @@ func TestParserSkipsModelForUnreadableArticle(t *testing.T) {
 			},
 		},
 		{
-			name: "桌面版最終網址屬於其他文章",
+			name:    "桌面版最終網址屬於其他文章",
+			wantErr: errArticleRead,
 			articleResponses: func(canonicalURL string) map[string]parserHTTPResponse {
 				return map[string]parserHTTPResponse{
 					canonicalURL: parserRedirect(otherPostURL),
@@ -108,7 +123,8 @@ func TestParserSkipsModelForUnreadableArticle(t *testing.T) {
 			},
 		},
 		{
-			name: "正文區沒有任何可讀內容",
+			name:    "正文區沒有任何可讀內容",
+			wantErr: errArticleRead,
 			articleResponses: func(canonicalURL string) map[string]parserHTTPResponse {
 				body := `<html><div class="se-main-container"></div><div class="se-main-container" hidden><p>隱藏內容</p></div></html>`
 				mobileURL, _ := mobileArticleURL(canonicalURL)
@@ -128,8 +144,8 @@ func TestParserSkipsModelForUnreadableArticle(t *testing.T) {
 			parser, messages, _, imageTransport := newParserTestHarness(selectionAnswer(1), testCase.articleResponses(canonicalURL), map[string]parserHTTPResponse{photo: parserImageResponse(2, 2)})
 
 			_, diagnostics, err := parser.Parse(context.Background(), canonicalURL)
-			if !errors.Is(err, errArticleRead) {
-				t.Fatalf("文章讀不到時應失敗：%v", err)
+			if !errors.Is(err, testCase.wantErr) {
+				t.Fatalf("文章讀不到時應失敗，預期 %v，實際 %v", testCase.wantErr, err)
 			}
 			if len(messages.calls) != 0 || len(diagnostics.Calls) != 0 || diagnostics.SelectionSource != "" || len(imageTransport.requestedURLs()) != 0 {
 				t.Fatalf("文章讀不到時不得呼叫模型或請求圖片：calls=%d diagnostics=%+v requests=%v", len(messages.calls), diagnostics, imageTransport.requestedURLs())
@@ -139,7 +155,7 @@ func TestParserSkipsModelForUnreadableArticle(t *testing.T) {
 }
 
 // TestParserDistinguishesReadableEmptyBodyFromUnreadableArticle 驗證「可讀正文但沒有照片」得到空清單，
-// 而空容器、隱藏內容或頁面讀取失敗不能當成沒有照片，必須失敗；兩種情況都不呼叫模型。
+// 而空容器、隱藏內容、頁面讀取失敗或文章不存在不能當成沒有照片，必須失敗；兩種情況都不呼叫模型。
 // 正文裡的圖片都不是核准主機的 HTTPS 圖片時，它們不成為候選，同樣視為沒有正文照片，不會被請求。
 // spectra-scenario: backend-ai-photo-parser / Distinguish an empty article from a failed read
 func TestParserDistinguishesReadableEmptyBodyFromUnreadableArticle(t *testing.T) {
@@ -211,12 +227,28 @@ func TestParserDistinguishesReadableEmptyBodyFromUnreadableArticle(t *testing.T)
 			// logNo 是這個子測試使用的假文章編號。
 			logNo = "224238392219"
 		)
-		canonicalURL, articleResponses := articleWithoutFrame(t, blogID, logNo, "", http.StatusNotFound)
+		canonicalURL, articleResponses := articleWithoutFrame(t, blogID, logNo, "", http.StatusServiceUnavailable)
 		parser, messages, _, _ := newParserTestHarness(selectionAnswer(), articleResponses, map[string]parserHTTPResponse{})
 
 		_, _, err := parser.Parse(context.Background(), canonicalURL)
 		if !errors.Is(err, errArticleRead) || len(messages.calls) != 0 {
 			t.Fatalf("無法讀取文章時不得回空相簿，也不得呼叫模型：err=%v calls=%d", err, len(messages.calls))
+		}
+	})
+
+	t.Run("article does not exist", func(t *testing.T) {
+		const (
+			// blogID 是這個子測試使用的假部落格 ID。
+			blogID = "missing-blog"
+			// logNo 是這個子測試使用的假文章編號。
+			logNo = "224238392219"
+		)
+		canonicalURL, articleResponses := articleWithoutFrame(t, blogID, logNo, "", http.StatusNotFound)
+		parser, messages, _, _ := newParserTestHarness(selectionAnswer(), articleResponses, map[string]parserHTTPResponse{})
+
+		_, _, err := parser.Parse(context.Background(), canonicalURL)
+		if !errors.Is(err, errArticleNotFound) || len(messages.calls) != 0 {
+			t.Fatalf("文章不存在時不得回空相簿，也不得呼叫模型：err=%v calls=%d", err, len(messages.calls))
 		}
 	})
 }

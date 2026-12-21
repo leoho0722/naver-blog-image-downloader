@@ -1099,6 +1099,22 @@ class RepeatedSubmissionTests(SubmissionTestCase):
                 expected_rejected = [] if case.reason is None else [rejected_entry(409, case.reason)]
                 self.assert_log_lines(output, submit_rejected=expected_rejected, dispatch_failure=[])
 
+    # spectra-scenario: photo-jobs / 重送不存在的文章的任務
+    # spectra-scenario: photo-jobs / 重送不存在的文章的任務 / 重送的路由
+    def test_answer_500_when_resubmitting_a_job_whose_article_does_not_exist(self):
+        """文章不存在的任務重送：查詢會回 404，但提交照舊回 500 與保存的說明，不派送（AI 任務那一列由 Go 的測試涵蓋）"""
+        message = "找不到這篇文章，可能已被刪除，或網址有誤。"
+        self.reset(REPLAY_AT)
+        stored_job = new_job(status="failed", result=failed_result(message) | {"failure_category": "article_not_found"})
+        self.backend.s3.seed_json(job_key(), stored_job)
+
+        response, output = self.submit(valid_event())
+
+        self.assert_response(response, 500, {"error": message})
+        self.assertEqual(self.backend.lambda_client.invocations, [])
+        self.assertEqual(self.backend.s3.read_json(job_key()), stored_job)
+        self.assert_log_lines(output, submit_rejected=[], dispatch_failure=[])
+
     def test_dispatch_again_without_confirming_the_earlier_dispatch(self):
         """還沒被認領的任務再送一次，就再派送一次，任務文件不變：派送從來不呼叫 confirm_dispatch"""
         self.submit(valid_event())

@@ -727,6 +727,8 @@ class FakeExtraction:
         self._outcomes: dict[str, Any] = {}
         # 依序記下每次被要求擷取的部落格網址
         self.calls: list[str] = []
+        # 依序記下每次被要求擷取時收到的任務 ID，順序和 calls 相同
+        self.job_ids: list[str] = []
         # 沒有安排結果卻被要求擷取的網址
         self.unexpected_urls: list[str] = []
         # 每次被要求擷取、記下網址之後立刻呼叫的函式，參數是部落格網址；沒有設定時為 None。
@@ -754,9 +756,10 @@ class FakeExtraction:
         """安排擷取這個網址時拋出的例外"""
         self._outcomes[blog_url] = error
 
-    def __call__(self, blog_url: str):
-        """模擬擷取函式：回傳安排好的結果，或拋出安排好的例外；設定了 before_call 時，記下網址後先呼叫它"""
+    def __call__(self, blog_url: str, job_id: str):
+        """模擬擷取函式：回傳安排好的結果，或拋出安排好的例外；設定了 before_call 時，記下網址與任務 ID 後先呼叫它"""
         self.calls.append(blog_url)
+        self.job_ids.append(job_id)
         if self.before_call is not None:
             self.before_call(blog_url)
         if blog_url not in self._outcomes:

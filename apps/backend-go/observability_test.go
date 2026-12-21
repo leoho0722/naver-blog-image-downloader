@@ -550,7 +550,7 @@ func TestWorkerRecordsHTTPAttemptsIncludingSDKRetries(t *testing.T) {
 // spectra-scenario: backend-ai-photo-parser / Skip the model for an unreadable article
 func TestWorkerWritesNoModelCallRecordWhenArticleCannotBeRead(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
-	canonicalURL, articleResponses := articleWithoutFrame(t, "fixture-user", "225000000001", "", http.StatusNotFound)
+	canonicalURL, articleResponses := articleWithoutFrame(t, "fixture-user", "225000000001", "", http.StatusServiceUnavailable)
 	if canonicalURL != pending.BlogURL {
 		t.Fatalf("測試文章網址應與任務 fixture 相同：%s vs %s", canonicalURL, pending.BlogURL)
 	}

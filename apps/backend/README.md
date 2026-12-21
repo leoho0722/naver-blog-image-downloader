@@ -35,6 +35,8 @@
 │   │   └── submission.py       #     一般任務的提交流程：建立任務、派送擷取 worker、派送沒有被確認時印 dispatch_failure（任務服務的 POST /api/photos 呼叫）
 │   ├── extraction/             #   圖片擷取
 │   │   ├── __init__.py         #     套件說明
+│   │   ├── article_page.py     #     判斷框架是不是仍停在這篇文章，以及 Naver 有沒有回報文章不存在
+│   │   ├── browser_hosts.py    #     瀏覽器只連得到的核准網域（naver.com、pstatic.net）與啟動參數、被擋下的導覽的紀錄
 │   │   └── naver.py            #     Naver Blog 擷取（Playwright、依文章順序去重）與 photos worker（經任務服務認領任務、寫回結果與保存 log）
 │   ├── packager/               #   打包服務
 │   │   ├── __init__.py         #     套件標記（空檔）
@@ -50,7 +52,7 @@
 │   │   ├── s3.py               #     唯一的 S3 出口（client、bucket、讀寫、預先簽名網址）
 │   │   └── keys.py             #     所有 S3 存放位置的唯一定義
 │   ├── blog_url.py             #   Naver 部落格單篇文章網址的檢查與正規化（提交入口與擷取 worker 共用）
-│   ├── data_models.py          #   JobStatus / PackageStatus enum、任務服務內部 API 的 JobServiceOperation（八個操作）/ JobServiceErrorCode / JobSubmissionNext enum、呼叫失敗分類 CallFailureKind enum、DownloadResult dataclass
+│   ├── data_models.py          #   JobStatus / PackageStatus enum、任務服務內部 API 的 JobServiceOperation（八個操作）/ JobServiceErrorCode / JobSubmissionNext enum、呼叫失敗分類 CallFailureKind enum、任務失敗種類 JobFailureCategory enum、DownloadResult dataclass
 │   ├── helper.py               #   輔助函數（時間計算、除錯輸出、log 收集）
 │   └── response_builder.py     #   HTTP Response Builder（含 CORS headers；build_response 的 extra_headers 讓路由加上只屬於這一次回應的標頭，例如 Cache-Control）
 ├── tests/                      # 測試
@@ -59,6 +61,7 @@
 │   ├── flow_fakes.py           #   流程測試用的替身（記憶體 S3、Lambda（含同步呼叫）、擷取與圖片下載）
 │   ├── flow_wiring.py          #   流程測試的接線（把替身接到後端模組，並依函式分派到照片函式、打包服務與任務服務三個入口）
 │   ├── test_*.py               #   unittest 測試（含 test_architecture_boundaries.py 模組邊界看守）
+│   ├── test_extraction_in_chromium.py # 以真實 Chromium 驗證擷取，只在正式映像裡手動執行，平常略過（指令見 CLAUDE.md）
 │   └── api.http                #   REST Client API 測試檔（五條路由的範例：POST /api/photos 與 POST /api/photos/agent 的說明、GET /api/jobs/{job_id}、POST /api/packages、GET /api/packages/{package_id}）
 ├── Dockerfile                  # 容器映像定義（基底 mcr.microsoft.com/playwright/python:v1.65.3-noble，Python 3.12）
 ├── .python-version             # Python 版本（3.12），本機、CI 與映像共用
@@ -210,7 +213,10 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 1. **認領**：以新產生的認領代號（UUID）呼叫任務服務的 `claim`。拿到任務才繼續；任務不存在、已結束、已被別的認領代號認領、已逾期，或任務服務依規則拒絕時，只印一行 `extraction_skipped`（`reason` 依序是 `job_not_processing`、`already_claimed`、`job_expired`、`claim_refused`），不擷取就正常結束。任務服務沒有並行名額時，worker 以錯誤結束，由 Lambda 重送事件；結果不明（例如函式錯誤、逾時）時，以同一個認領代號再認領一次。Lambda 重送同一個事件時得到 `already_claimed`，所以每個任務最多擷取一次：記憶體用完的文章不再有第二次機會，要等任務期限才變成失敗（#125）。
 2. **完成期限**：呼叫結束時間與任務期限較早的那個，再提早 20 秒。認領之後已經過了就不擷取，印一行 `extraction_skipped`（`finishing_deadline_passed`）並回報逾時失敗。
-3. **擷取**：檢查網址、啟動瀏覽器擷取圖片；擷取卡住時，到完成期限由背景計時器回報逾時失敗、停止瀏覽器、保存 log。
+3. **擷取**：檢查網址、啟動瀏覽器擷取圖片；擷取卡住時，到完成期限由背景計時器回報逾時失敗、停止瀏覽器、保存 log。後端 3.2.0 起：
+   - 瀏覽器只連得到 `naver.com`、`pstatic.net` 與它們的子網域。頁面要前往其他主機時（重新導向、程式、iframe、圖片或 WebSocket 都一樣），瀏覽器在建立連線之前就停下。文章旁邊的外部小工具因此不會載入，不影響照片。
+   - 只採用這篇文章的照片。Naver 會把看不到的文章帶到文章列表，那裡的照片不算。
+   - 沒有取得照片時，`errors` 依序是第一個符合的說明：文章不存在是 `找不到這篇文章，可能已被刪除，或網址有誤。`（查詢時回 HTTP 404）；文章頁面被帶離 Naver 是 `文章頁面轉往 Naver 以外的網站，無法擷取照片。`；頁面已經不是這篇文章（例如不公開的文章）是 `無法讀取這篇文章，請確認網址是否正確，或稍後再試。`；其他情況和以前相同，例如 `等待圖片元素超時`。
 4. **寫回**：以非同步呼叫送出 `complete` 或 `fail`（最多試 2 次，每次最多等 1 秒）；結果超過 256 KiB 時改送內容很小的失敗，並印一行 `result_too_large`。送不出時先保存 log，再以錯誤結束。
 5. **保存 log**：認領成功之後，一定經任務服務保存擷取 log（連線最多等 1 秒、回應最多等 3 秒，只送一次）；保存失敗只印一行 `extraction_log_not_saved`，不影響結果。
 
@@ -218,7 +224,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 ### `GET /api/jobs/{job_id}` — 查詢任務進度
 
-由任務服務函式（`<stack 名稱>-python-jobs`，入口 `job_service_app.lambda_handler`）直接回應，不經照片函式。不帶請求內容；`job_id` 就是提交時的 `Idempotency-Key`（`POST /api/photos` 與 `POST /api/photos/agent` 都是），缺少回 HTTP 400（`缺少 job_id 參數`），這時不讀任何 S3 物件。逾期的處理中任務會先收斂成 `failed`。回應的狀態碼：200（處理中與已完成，已完成時帶 `result`）、404（任務不存在）、500（任務已失敗，`result` 帶失敗說明；或任務資料格式錯誤，AI 任務與一般任務都會，回應只帶 `error`：「任務資料格式錯誤，無法查詢狀態。」）、503（逾期任務的收斂持續競爭，稍後重試）。每個回應（含 400 與錯誤回應，未知路由的 404 除外）都帶 `Cache-Control: no-store`，進度不會被瀏覽器或中間的快取重用。
+由任務服務函式（`<stack 名稱>-python-jobs`，入口 `job_service_app.lambda_handler`）直接回應，不經照片函式。不帶請求內容；`job_id` 就是提交時的 `Idempotency-Key`（`POST /api/photos` 與 `POST /api/photos/agent` 都是），缺少回 HTTP 400（`缺少 job_id 參數`），這時不讀任何 S3 物件。逾期的處理中任務會先收斂成 `failed`。回應的狀態碼：200（處理中與已完成，已完成時帶 `result`）、404（任務不存在；或任務已失敗，原因是文章不存在，見下方）、500（任務因其他原因失敗，`result` 帶失敗說明；或任務資料格式錯誤，AI 任務與一般任務都會，回應只帶 `error`：「任務資料格式錯誤，無法查詢狀態。」）、503（逾期任務的收斂持續競爭，稍後重試）。每個回應（含 400 與錯誤回應，未知路由的 404 除外）都帶 `Cache-Control: no-store`，進度不會被瀏覽器或中間的快取重用。
 
 回應（完成，HTTP 200）：
 
@@ -239,6 +245,27 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
   }
 }
 ```
+
+回應（文章不存在，HTTP 404，後端 3.2.0 起；一般任務與 AI 任務都一樣）：
+
+```json
+{
+  "job_id": "uuid-string",
+  "status": "failed",
+  "result": {
+    "total_images": 0,
+    "successful_downloads": 0,
+    "failure_downloads": 0,
+    "image_urls": [],
+    "errors": ["找不到這篇文章，可能已被刪除，或網址有誤。"],
+    "failure_category": "article_not_found",
+    "elapsed_time": 0.92
+  },
+  "error": "找不到這篇文章，可能已被刪除，或網址有誤。"
+}
+```
+
+兩種 404 以 `status` 分辨：文章不存在時有 `status: "failed"` 與 `result`，任務已經結束，再查也一樣；任務不存在時本文只有 `{"error": "任務不存在"}`。以同一把 `Idempotency-Key` 重送文章不存在的任務時，`POST /api/photos` 仍回 HTTP 500 與同一句說明。
 
 ### 圖片打包（Web 端下載用）：`POST /api/packages` 與 `GET /api/packages/{package_id}`
 
@@ -323,6 +350,8 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 | `result.failure_downloads` | 沒有成功取得的照片數，兩種任務的算法不同，見表格下方 |
 | `result.image_urls` | 照片網址清單，依文章順序排列，同一個網址只出現一次 |
 | `result.errors` | 錯誤訊息清單 |
+| `result.failure_category` | 失敗的種類，只有文章不存在時才有，值是 `article_not_found` |
+| `error` | 給使用者看的說明，只有文章不存在（HTTP 404）時才有，和 `result.errors` 是同一句 |
 | `result.elapsed_time` | 處理時間（秒） |
 
 `failure_downloads` 的算法：
@@ -386,7 +415,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 - **被忽略的事件的紀錄 `event_ignored`**（後端 3.0.2 起）：照片函式收到不是擷取 worker 的事件（API Gateway 的 HTTP 事件、不是 JSON 物件的事件、直接呼叫或設定錯誤送來的事件），打包服務收到不屬於它的事件（不是 worker 事件，也不是 API Gateway 的 HTTP 事件，例如帶 `op` 的內部請求）時，不處理也不回應（回傳 `None`），只印一行 JSON 紀錄 `{"event": "event_ignored", "reason": ...}`：照片函式的 `reason` 是 `not_a_worker_event`，打包服務是 `unsupported_event`。紀錄不含事件的任何內容（事件可能帶使用者的網址），不受 `DEBUG_MODE` 影響，各寫在自己的日誌群組，用 CloudWatch Logs Insights 以 `event = "event_ignored"` 篩選。API Gateway 不會把任何路由送到照片函式，所以照片函式的日誌群組出現這筆紀錄，代表有人直接呼叫或設定錯誤。
 - **未知路由的紀錄**：任務服務函式與打包服務函式收到 API Gateway 的請求，但事件的 `routeKey` 不在程式的路由對照表裡時，回 HTTP 404，並印出一行 JSON 紀錄 `{"event": "http_route_unknown", "route_key": ...}`。API Gateway 只會送出模板設定的路由，所以這筆紀錄代表模板與程式的路由名稱對不上；404 不進錯誤監控，這筆紀錄是唯一的線索。紀錄寫在回應那個請求的函式自己的日誌群組（任務服務是 `/aws/lambda/<stack 名稱>-python-jobs`，打包服務是 `/aws/lambda/<stack 名稱>-python-packager`），用 CloudWatch Logs Insights 查詢時以 `event = "http_route_unknown"` 篩選。這筆紀錄不受 `DEBUG_MODE` 影響。
 - **`job_service_call` 紀錄**：打包服務與照片函式的擷取 worker 每次呼叫任務服務，都印一行 JSON 紀錄 `{"event": "job_service_call", "op": ..., "job_id": ..., "outcome": ..., "duration_ms": ...}`（呼叫失敗帶 AWS 錯誤代碼時另有 `error_code` 與 `error_http_status`），欄位與 `outcome` 的值和 Go 客戶端相同；`outcome` 是 `ok`、`queued`（非同步呼叫已排進佇列）、任務服務回報的錯誤代號，或呼叫失敗的分類（例如 `throttled`、`timeout`、`unknown_error_code`、`request_too_large`）。這筆紀錄不受 `DEBUG_MODE` 影響，寫在呼叫端函式自己的日誌群組（照片函式或打包服務函式），不含網址、認領代號、結果內容或函式名稱；用 CloudWatch Logs Insights 以 `event = "job_service_call"` 篩選，可以量測每個操作的往返時間。
-- **擷取 worker 的紀錄**（後端 2.5.0 起，寫在照片函式的日誌群組，不受 `DEBUG_MODE` 影響）：`extraction_skipped`（沒有擷取，`reason` 是 `job_not_processing`、`already_claimed`、`job_expired`、`claim_refused`（另帶 `error_code`）或 `finishing_deadline_passed`）、`extraction_rejected`（任務裡的網址不合格）、`result_too_large`（結果超過 256 KiB，改送內容很小的失敗）、`extraction_log_not_saved`（擷取 log 存不進任務服務，只記錄、不影響結果，欄位有 `error_type`），都用 `event` 篩選。
+- **擷取 worker 的紀錄**（後端 2.5.0 起，寫在照片函式的日誌群組，不受 `DEBUG_MODE` 影響）：`extraction_skipped`（沒有擷取，`reason` 是 `job_not_processing`、`already_claimed`、`job_expired`、`claim_refused`（另帶 `error_code`）或 `finishing_deadline_passed`）、`extraction_rejected`（任務裡的網址不合格）、`result_too_large`（結果超過 256 KiB，改送內容很小的失敗）、`extraction_log_not_saved`（擷取 log 存不進任務服務，只記錄、不影響結果，欄位有 `error_type`）、`extraction_navigation_blocked`（後端 3.2.0 起；瀏覽器要開啟核准網域以外的頁面而被擋下，每次擷取最多一行，只有圖片或程式被擋下時不印；`main_frame` 是 `true` 代表整個文章頁面要離開 Naver，是 `false` 代表只有頁面裡的 iframe，例如側欄小工具；`hosts` 是被擋下的主機名稱，最多 5 個，不含網址的其他部分），都用 `event` 篩選。
 - **`DEBUG_MODE` 的輸出**（後端 3.0.1 起）：環境變數 `DEBUG_MODE` 有值時，debug 訊息（以 `[DEBUG]` 開頭）會印到標準輸出，也就是 CloudWatch；正式環境三支 Python 函式都開著它，所以 debug 訊息不記請求內容（本文、標頭、帳號 ID、使用者的 IP、使用者送來的網址）。照片函式每次呼叫只記一行事件摘要（以「事件摘要：」開頭）：背景 worker 事件記類型與 `job_id`、`package_id`（是文字才記），API Gateway 請求只記 HTTP 方法與路徑，其他事件只記型別名稱；任務服務與打包服務檢查請求內容時不印事件與本文；擷取開啟文章頁面時只寫「正在開啟文章頁面」，不記文章網址（照片網址照常記）。`DEBUG_MODE` 本身的意思沒有變，改的是記什麼；上面各種 JSON 紀錄一樣不受它影響。
 - **並行名額**：帳戶的 Lambda 並行上限由所有函式共用。一次提交 `POST /api/photos` 佔任務服務 1 個名額（worker 執行時另佔 1 個）；任務服務自己沒有名額時，錯誤由 API Gateway 回 HTTP 503，不是任務服務自己回的「服務暫時忙碌，請稍後再試一次。」（細節見 `infra/README.md` 的「API 路由一覽」）。一次 `POST /api/packages` 在呼叫任務服務的期間，打包服務在等任務服務回應、任務服務在執行，同時佔 2 個名額；打包 worker 開始時也會再呼叫一次任務服務。任務服務沒有名額而被拒絕時，打包服務回報可以重試的 `unavailable`，`POST /api/packages` 回 HTTP 503「打包服務忙碌中，請稍後再試。」；打包 worker 遇到時，把打包標成失敗（錯誤是同一句訊息），不下載圖片，使用者重新打包即可。照片函式的擷取 worker 每個任務也會呼叫任務服務：`claim` 與 `save_extraction_log` 各一次同步呼叫，加上一次非同步的 `complete` 或 `fail`，和 `GET /api/jobs/{job_id}` 的輪詢共用任務服務的並行名額；`claim` 被節流時，worker 以錯誤結束，由 Lambda 重送事件。
 

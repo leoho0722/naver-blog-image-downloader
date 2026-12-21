@@ -512,11 +512,11 @@ class StuckWorkerRun:
         except Exception as error:
             self.worker_errors.append(error)
 
-    def _stuck_extraction(self, blog_url: str):
+    def _stuck_extraction(self, blog_url: str, job_id: str):
         """取代擷取函式：先通知已開始擷取，卡到測試放行（最多 WAIT_SECONDS 秒），才回傳事先安排的擷取結果"""
         self.extraction_started.set()
         self.release.wait(WAIT_SECONDS)
-        return self._backend.extraction(blog_url)
+        return self._backend.extraction(blog_url, job_id)
 
 
 class ReturnsAfterTimeoutWorkerRun(StuckWorkerRun):
@@ -537,7 +537,7 @@ class ReturnsAfterTimeoutWorkerRun(StuckWorkerRun):
         self.extraction_returned = threading.Event()
         super().__init__(test_case, backend, remaining_time_ms)
 
-    def _stuck_extraction(self, blog_url: str):
+    def _stuck_extraction(self, blog_url: str, job_id: str):
         """取代擷取函式：通知已開始擷取，等到任務服務收到 fail（最多 WAIT_SECONDS 秒）才回傳事先安排的擷取結果"""
         self.extraction_started.set()
         pause = threading.Event()
@@ -545,7 +545,7 @@ class ReturnsAfterTimeoutWorkerRun(StuckWorkerRun):
             if job_service_event_calls(self._backend, "fail"):
                 break
             pause.wait(POLL_INTERVAL_SECONDS)
-        result = self._backend.extraction(blog_url)
+        result = self._backend.extraction(blog_url, job_id)
         self.extraction_returned.set()
         return result
 

@@ -13,8 +13,15 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 import helper
 from blog_url import BLOG_URL_REJECTED_MESSAGE, normalize_blog_url
-from data_models import DownloadResult, JobServiceErrorCode, JobStatus
-from extraction import browser_cleanup
+from data_models import (
+    ARTICLE_NOT_FOUND_MESSAGE,
+    DownloadResult,
+    JobFailureCategory,
+    JobServiceErrorCode,
+    JobStatus,
+)
+from extraction import browser_cleanup, browser_hosts
+from extraction.article_page import MissingArticleDetector, is_article_url
 from jobs import client as job_client
 from jobs.errors import (
     ClaimMismatchError,
@@ -67,6 +74,13 @@ _REJECT_REASON_BLOG_URL_NOT_ALLOWED = "blog_url_not_allowed"
 # 結果太大、請求超過 jobs.client.MAX_ASYNC_REQUEST_BYTES 而改送失敗時，在標準輸出印出的那一行紀錄的事件名稱，
 # CloudWatch Logs Insights 可以用 event 欄位篩選；欄位比照 Go 的 result_too_large
 _RESULT_TOO_LARGE_EVENT = "result_too_large"
+
+# 文章頁面被帶離 Naver、沒有取得照片時，寫進錯誤清單給使用者看的固定說明
+_LEFT_NAVER_MESSAGE = "文章頁面轉往 Naver 以外的網站，無法擷取照片。"
+
+# 要讀取的框架已經不是這篇文章（例如不公開的文章被 Naver 帶到文章列表）時，寫進錯誤清單給使用者看的固定說明；
+# 和 Go 的 failureMessageArticleUnreadable 是同一句
+_ARTICLE_UNREADABLE_MESSAGE = "無法讀取這篇文章，請確認網址是否正確，或稍後再試。"
 
 # 取代太大的 complete 請求時，改送的失敗結果裡的說明（和 Go 的 resultTooLargeMessage 是同一句）
 _RESULT_TOO_LARGE_MESSAGE = "解析出來的照片資料太多，無法保存，請改用照片較少的文章。"
@@ -157,7 +171,7 @@ def _started_playwright(dedicated_dir: str) -> Iterator[Playwright]:
         yield playwright_instance
 
 
-def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
+def download_images_from_naver_blog(blog_url: str, job_id: str) -> DownloadResult:
     """從 Naver Blog 文章擷取所有原始圖片 URL
 
     透過 Playwright Chromium 訪問文章頁面，直接從 img 元素的
@@ -168,6 +182,77 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
     張數只依圖片元素計算，不從檔名推算：成功張數是去重後的網址數，
     失敗張數是讀不到可用網址的圖片元素數，總張數是兩者相加。
 
+    只採用這篇文章的照片：Naver 會把看不到的文章帶到文章列表，那裡的照片不算（見 extraction.article_page）。
+    瀏覽器只連得到 Naver 的主機（見 extraction.browser_hosts）；有任何導覽被擋下時，在瀏覽器關閉之後印一行
+    extraction_navigation_blocked。
+
+    沒有取得照片時，依序取第一個符合的原因，前三個都是三個張數 0、一句固定說明：
+    1. 文章不存在：結果另外帶 failure_category，查詢路由依它回 HTTP 404
+    2. 文章頁面被帶離 Naver
+    3. 要讀取的框架已經不是這篇文章，例如不公開的文章
+    4. 其他既有的錯誤，例如等不到圖片元素
+
+    Args:
+        blog_url (str): 單篇文章的正規網址，由 normalize_blog_url 回傳
+        job_id (str): 任務 ID，只用在被擋下的導覽那行紀錄
+
+    Returns:
+        DownloadResult 包含擷取到的圖片 URL、錯誤訊息與統計資訊
+    """
+    blocked_navigations = browser_hosts.BlockedNavigationRecorder()
+    missing_article = MissingArticleDetector(blog_url)
+    result = _read_article_photos(blog_url, blocked_navigations, missing_article)
+    blocked_navigations.log(job_id)
+    if result.image_urls:
+        return result
+    if missing_article.article_missing:
+        return DownloadResult(
+            0,
+            0,
+            0,
+            [],
+            [ARTICLE_NOT_FOUND_MESSAGE],
+            result.elapsed_time,
+            failure_category=JobFailureCategory.ARTICLE_NOT_FOUND,
+        )
+    if blocked_navigations.main_frame_blocked:
+        return DownloadResult(0, 0, 0, [], [_LEFT_NAVER_MESSAGE], result.elapsed_time)
+    return result
+
+
+def _stop_for_missing_article(start_time: float) -> DownloadResult:
+    """已經確定文章不存在，不再等待圖片元素：組出沒有照片的結果，失敗種類由 download_images_from_naver_blog 加上
+
+    Args:
+        start_time (float): 擷取開始的時間，用來算耗時
+
+    Returns:
+        DownloadResult: 三個張數都是 0，錯誤只有文章不存在的固定說明
+    """
+    helper.debug_print("Naver 回報文章不存在，不等待圖片元素")
+    return DownloadResult(0, 0, 0, [], [ARTICLE_NOT_FOUND_MESSAGE], helper.calculate_elapsed_time(start_time))
+
+
+def _stop_for_unreadable_article(start_time: float) -> DownloadResult:
+    """要讀取的框架已經不是這篇文章，不採用裡面的照片：組出沒有照片的結果
+
+    Args:
+        start_time (float): 擷取開始的時間，用來算耗時
+
+    Returns:
+        DownloadResult: 三個張數都是 0，錯誤只有讀不到文章的固定說明
+    """
+    helper.debug_print("框架已經不是這篇文章，不採用裡面的照片")
+    return DownloadResult(0, 0, 0, [], [_ARTICLE_UNREADABLE_MESSAGE], helper.calculate_elapsed_time(start_time))
+
+
+def _read_article_photos(
+    blog_url: str,
+    blocked_navigations: browser_hosts.BlockedNavigationRecorder,
+    missing_article: MissingArticleDetector,
+) -> DownloadResult:
+    """開啟瀏覽器讀取一篇文章的照片網址，離開之前關閉瀏覽器並清掉暫存檔；任何錯誤都寫進結果，不往外拋
+
     瀏覽器的暫存檔集中放在系統暫存目錄底下的專用目錄（browser_cleanup.DEDICATED_DIR_NAME）：
     driver 啟動的當下 TMPDIR 指向它（同一段時間 core 檔案大小的 soft limit 也是 0，瀏覽器當掉不寫 core dump），
     啟動後都還原。瀏覽器啟動後，不論從哪條路徑離開（正常結束、提早 return、拋出例外）都會關閉，而且只關一次；
@@ -177,16 +262,21 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
     整理成正規網址（https://blog.naver.com/<部落格 ID>/<文章編號>，一律是桌面版主機）。
 
     Args:
-        blog_url (str): 單篇文章的正規網址，由 normalize_blog_url 回傳
+        blog_url (str): 單篇文章的正規網址
+        blocked_navigations (browser_hosts.BlockedNavigationRecorder): 記下被擋下的導覽，由呼叫端決定怎麼影響結果
+        missing_article (MissingArticleDetector): 記下文章不存在的證據；開始等圖片之前已經有證據就提早結束，
+            結果的說明與失敗種類由呼叫端決定
 
     Returns:
-        DownloadResult 包含擷取到的圖片 URL、錯誤訊息與統計資訊
+        DownloadResult: 從頁面讀到的結果，還沒有依上面兩個物件記下的事調整
     """
     start_time = helper.get_current_time()
     errors = []
     img_urls = []
     # 讀不到可用網址的圖片元素數（沒有 data-lazy-src 與 src，或值不是以 http 開頭）
     unusable_element_count = 0
+    # 讀取圖片的框架；還沒開啟文章時是 None
+    frame = None
 
     try:
         # 專用暫存目錄要在 driver 啟動之前就建好；它的路徑也要在改 TMPDIR 之前就算好
@@ -205,6 +295,7 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
                     "--disable-gpu",
                     "--disable-software-rasterizer",
                     "--disable-blink-features=AutomationControlled",
+                    browser_hosts.HOST_RULES_ARGUMENT,  # 安全邊界：瀏覽器只連得到 Naver 的主機
                 ],
                 chromium_sandbox=False,  # 關鍵:完全禁用 sandbox
             )
@@ -215,6 +306,8 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
                     user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 )
                 page = context.new_page()
+                blocked_navigations.watch(context, page)
+                missing_article.watch(context, page)
 
                 # 這裡開啟的就是呼叫端交來的正規網址（一律是桌面版主機，頁面結構是桌面版），不再改寫網址：
                 # 手機版與大小寫不同的寫法，都已在 normalize_blog_url 整理成正規網址
@@ -222,40 +315,50 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
                 helper.debug_print("正在開啟文章頁面")
                 page.goto(blog_url, wait_until="domcontentloaded", timeout=30000)
                 page.wait_for_timeout(500)  # 等待頁面穩定
+                if missing_article.article_missing:
+                    return _stop_for_missing_article(start_time)
 
                 # 等待 mainFrame 載入
                 try:
                     page.wait_for_selector("iframe#mainFrame", timeout=5000)
                 except Exception:
                     pass
+                if missing_article.article_missing:
+                    return _stop_for_missing_article(start_time)
 
                 frame = page.frame(name="mainFrame") or page
                 helper.debug_print(f"使用 frame: {'mainFrame' if page.frame(name='mainFrame') else 'page'}")
 
-                # 等待圖片載入
+                # 等待圖片載入；等不到時先記下原因，下面還要看框架是不是仍停在這篇文章
+                wait_error = None
                 try:
                     helper.debug_print("等待圖片元素載入...")
                     frame.wait_for_selector("img.se-image-resource.egjs-visible", timeout=10000)
                     helper.debug_print("圖片元素已載入")
                 except PlaywrightTimeoutError:
-                    errors.append("等待圖片元素超時")
-                    elapsed = helper.calculate_elapsed_time(start_time)
-                    return DownloadResult(0, 0, 0, [], errors, elapsed)
+                    wait_error = "等待圖片元素超時"
                 except Exception as e:
                     error_msg = str(e)
-                    elapsed = helper.calculate_elapsed_time(start_time)
                     if "closed" in error_msg.lower():
-                        errors.append(f"瀏覽器/頁面被關閉: {error_msg}")
-                        return DownloadResult(0, 0, 0, [], errors, elapsed)
+                        wait_error = f"瀏覽器/頁面被關閉: {error_msg}"
                     else:
-                        errors.append(f"載入圖片時發生錯誤: {error_msg}")
-                        return DownloadResult(0, 0, 0, [], errors, elapsed)
+                        wait_error = f"載入圖片時發生錯誤: {error_msg}"
 
-                # 額外等待確保所有圖片都載入
-                page.wait_for_timeout(500)
+                img_elements = []
+                if wait_error is None:
+                    # 額外等待確保所有圖片都載入
+                    page.wait_for_timeout(500)
 
-                img_elements = frame.query_selector_all("img.se-image-resource.egjs-visible")
-                helper.debug_print(f"找到 {len(img_elements)} 張圖片")
+                    img_elements = frame.query_selector_all("img.se-image-resource.egjs-visible")
+                    helper.debug_print(f"找到 {len(img_elements)} 張圖片")
+
+                # 查完圖片元素、讀出網址之前才確認：在查詢之前確認的話，框架可能在兩者之間被帶走，查到的就是別頁的圖片
+                if not is_article_url(frame.url, blog_url):
+                    return _stop_for_unreadable_article(start_time)
+
+                if wait_error is not None:
+                    elapsed = helper.calculate_elapsed_time(start_time)
+                    return DownloadResult(0, 0, 0, [], [wait_error], elapsed)
 
                 if not img_elements:
                     elapsed = helper.calculate_elapsed_time(start_time)
@@ -304,6 +407,9 @@ def download_images_from_naver_blog(blog_url: str) -> DownloadResult:
         )
 
     except Exception as e:
+        # 框架換頁的當下讀取圖片元素會拋出例外，這時要說明的是讀不到這篇文章，不是瀏覽器的英文訊息
+        if frame is not None and not is_article_url(frame.url, blog_url):
+            return _stop_for_unreadable_article(start_time)
         elapsed = helper.calculate_elapsed_time(start_time)
         return DownloadResult(0, 0, 0, [], [str(e)], elapsed)
     finally:
@@ -399,14 +505,14 @@ def _run_extraction(job_id: str, blog_url: str) -> tuple[JobStatus, dict]:
     擷取拋出例外時，任務標成失敗，內容只有 error 欄位。
 
     Args:
-        job_id (str): 任務 ID，只用在 log 訊息
+        job_id (str): 任務 ID，只用在紀錄
         blog_url (str): 單篇文章的正規網址，原樣交給瀏覽器開啟
 
     Returns:
         tuple[JobStatus, dict]: 任務要標成的狀態，以及要寫進任務的結果內容
     """
     try:
-        result = download_images_from_naver_blog(blog_url)
+        result = download_images_from_naver_blog(blog_url, job_id)
         if result.image_urls:
             status = JobStatus.COMPLETED
         elif result.errors:

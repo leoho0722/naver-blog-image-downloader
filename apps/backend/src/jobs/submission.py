@@ -3,6 +3,7 @@
 路由層（routes/jobs.py 的 POST /api/photos）檢查完請求之後，只呼叫這個模組的 submit_regular_job，
 再把回傳的結果轉成 HTTP 回應與 submit_rejected 紀錄；路由層不解讀內部 API 的 dict，也不直接呼叫 jobs.api、jobs.service 與 workers。
 之後若有第二個入口要建立一般任務（例如重新派送），可以直接重用這裡的流程。
+查詢路由（GET /api/jobs/{job_id}）另外用 first_error_message 取出已失敗任務的說明，和重送時看到的是同一句。
 
 流程（比照 Go 後端的提交入口）：
 1. 讀環境變數 EXTRACTION_FUNCTION_NAME（照片函式的名稱，擷取 worker 在那裡執行）。沒設定或是空字串時拋出 RuntimeError，
@@ -150,6 +151,25 @@ def _extraction_function_name() -> str:
     return function_name
 
 
+def first_error_message(result: dict) -> str | None:
+    """取出任務結果的 errors（陣列）裡第一個非空白的字串；errors 不是陣列、元素不是字串時略過，不拋出例外
+
+    提交的回應（已失敗的任務）與查詢路由（文章不存在的任務）共用，同一個任務在兩邊看到的說明才會相同。
+
+    Args:
+        result (dict): 任務保存的結果
+
+    Returns:
+        str | None: 第一則說明，原樣回傳；沒有時是 None
+    """
+    errors = result.get("errors")
+    if isinstance(errors, list):
+        for message in errors:
+            if isinstance(message, str) and message.strip():
+                return message
+    return None
+
+
 def _first_displayable_message(job: dict) -> str | None:
     """取出已失敗任務保存的第一則可顯示的說明
 
@@ -165,11 +185,9 @@ def _first_displayable_message(job: dict) -> str | None:
     result = job.get("result")
     if not isinstance(result, dict):
         return None
-    errors = result.get("errors")
-    if isinstance(errors, list):
-        for message in errors:
-            if isinstance(message, str) and message.strip():
-                return message
+    message = first_error_message(result)
+    if message is not None:
+        return message
     error = result.get("error")
     if isinstance(error, str) and error.strip():
         return error

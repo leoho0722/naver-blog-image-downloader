@@ -23,8 +23,12 @@ const logEventResultTooLarge = "result_too_large"
 // 紀錄只帶失敗分類代號，不帶底層錯誤文字，因為錯誤文字可能含網址或遠端回應內容。
 const logEventParseFailed = "parse_failed"
 
-// 解析失敗的分類代號，只寫進 parse_failed 紀錄的 failure_category 欄位，方便在 CloudWatch Logs Insights 依原因篩選，不會顯示給使用者。
+// 解析失敗的分類代號，寫進 parse_failed 紀錄的 failure_category 欄位，方便在 CloudWatch Logs Insights 依原因篩選，不會顯示給使用者。
+// 只有 failureCategoryArticleNotFound 也寫進任務結果。
 const (
+	// failureCategoryArticleNotFound 代表文章不存在 (已被刪除、網址已變更，或部落格不存在)。
+	// 它也寫進任務結果的 failure_category，查詢路由依它回 HTTP 404；值和 Python 的 JobFailureCategory.ARTICLE_NOT_FOUND 相同，要一起改。
+	failureCategoryArticleNotFound = "article_not_found"
 	// failureCategoryArticleUnreadable 代表讀不到文章，或讀到的頁面不是預期的那一篇文章。
 	failureCategoryArticleUnreadable = "article_unreadable"
 	// failureCategoryNoBodyPhoto 代表文章有候選圖片，卻判斷不出哪些是正文照片。
@@ -42,6 +46,8 @@ const (
 // 解析失敗時保存在任務結果 (errors)、會直接顯示給使用者看的固定說明，依失敗分類各一句。
 // 一律是固定的白話句子，不帶入底層錯誤文字、網址、金鑰或任何內部用語，並且告訴使用者下一步可以怎麼做。
 const (
+	// failureMessageArticleNotFound 是文章不存在時的說明；和 Python 的 ARTICLE_NOT_FOUND_MESSAGE 是同一句，要一起改。
+	failureMessageArticleNotFound = "找不到這篇文章，可能已被刪除，或網址有誤。"
 	// failureMessageArticleUnreadable 是讀不到文章時的說明。
 	failureMessageArticleUnreadable = "無法讀取這篇文章，請確認網址是否正確，或稍後再試。"
 	// failureMessageNoBodyPhoto 是找不到正文照片時的說明。
@@ -408,6 +414,7 @@ func (w *Worker) extractionDeadline(ctx context.Context, job Job) time.Time {
 //     送 fail 加 timed_out，逾時結果由任務服務寫入；解析器隨期限一起回傳的結果一律捨棄。
 //   - 解析失敗：寫一筆 parse_failed 紀錄，送 fail，結果只含該分類固定說明的新結果 (見 classifyParseFailure)，
 //     完全取代解析器回傳的結果：不含底層錯誤文字、照片網址與計數，不論解析器出錯時回傳的是不是空結果。
+//     只有文章不存在時，結果另外帶 failure_category，查詢路由依它回 HTTP 404。
 //   - 解析成功：送 complete。
 //   - complete 的請求內容超過非同步呼叫的大小上限 (maxAsyncRequestBytes，剛好等於上限仍照送) 時，客戶端不會送出它，
 //     這裡改送 fail，說明是 resultTooLargeMessage，並寫一筆 result_too_large 紀錄。
@@ -421,7 +428,11 @@ func (w *Worker) publishResult(ctx context.Context, claimedJob Job, claimToken s
 	case parseErr != nil:
 		category, message := classifyParseFailure(parseErr)
 		logParseFailure(w.logger, claimedJob.JobID, category)
-		return w.sendFailure(ctx, claimedJob, claimToken, FailureWithResult(JobResult{Errors: []string{message}}), diagnostics)
+		failedResult := JobResult{Errors: []string{message}}
+		if category == failureCategoryArticleNotFound {
+			failedResult.FailureCategory = category
+		}
+		return w.sendFailure(ctx, claimedJob, claimToken, FailureWithResult(failedResult), diagnostics)
 	}
 
 	result = normalizeJobResult(result)
@@ -448,6 +459,7 @@ func (w *Worker) sendFailure(ctx context.Context, claimedJob Job, claimToken str
 }
 
 // classifyParseFailure 依解析錯誤的類型 (以 errors.Is 判斷，錯誤被包裝過也能辨識)，回傳失敗分類代號與要保存給使用者看的固定說明：
+//   - 文章不存在 (errArticleNotFound)：告訴使用者文章可能已被刪除，或網址有誤。
 //   - 讀不到文章 (errArticleRead)：請使用者確認網址或稍後再試。
 //   - 找不到正文照片 (errNoBodyPhotoSelected)：請使用者確認網址。
 //   - 照片全部無法驗證 (errNoVerifiedPhotos、errImageVerification、errVerifyTimeout、errUnsafeDestination、errRedirectLimit)：請使用者稍後再試。
@@ -459,6 +471,8 @@ func (w *Worker) sendFailure(ctx context.Context, claimedJob Job, claimToken str
 // 回傳的說明一律是固定的常數字串，不含 parseErr 的文字，所以任何底層錯誤 (含網址、金鑰或遠端回應內容) 都不會寫進任務結果，預設分支也一樣。
 func classifyParseFailure(parseErr error) (category, message string) {
 	switch {
+	case errors.Is(parseErr, errArticleNotFound):
+		return failureCategoryArticleNotFound, failureMessageArticleNotFound
 	case errors.Is(parseErr, errArticleRead):
 		return failureCategoryArticleUnreadable, failureMessageArticleUnreadable
 	case errors.Is(parseErr, errNoBodyPhotoSelected):

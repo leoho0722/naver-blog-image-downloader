@@ -1304,6 +1304,8 @@ func TestWorkerStoresFixedExplanationForEachFailureCategory(t *testing.T) {
 		wantMessage string
 		// wantTimedOut 為 true 時，預期送出的是 fail 加 timed_out (沒有說明)。
 		wantTimedOut bool
+		// wantResultCategory 是預期寫進任務結果的 failure_category；只有文章不存在時有值。
+		wantResultCategory string
 		// wantCategory 是預期寫進紀錄 failure_category 欄位的分類代號。
 		wantCategory string
 		// wantLevel 是預期的紀錄等級。
@@ -1311,6 +1313,8 @@ func TestWorkerStoresFixedExplanationForEachFailureCategory(t *testing.T) {
 	}{
 		{name: "讀不到文章", parseErr: errArticleRead, wantMessage: failureTestArticleUnreadableMessage, wantCategory: failureTestCategoryArticleUnreadable, wantLevel: "WARN"},
 		{name: "讀不到文章且錯誤被包裝", parseErr: fmt.Errorf("讀取 %s 失敗：%w", failureTestInternalAddress, errArticleRead), wantMessage: failureTestArticleUnreadableMessage, wantCategory: failureTestCategoryArticleUnreadable, wantLevel: "WARN"},
+		{name: "文章不存在", parseErr: errArticleNotFound, wantMessage: missingArticleMessage, wantResultCategory: missingArticleCategory, wantCategory: missingArticleCategory, wantLevel: "WARN"},
+		{name: "文章不存在且錯誤被包裝", parseErr: fmt.Errorf("讀取 %s 失敗：%w", failureTestInternalAddress, errArticleNotFound), wantMessage: missingArticleMessage, wantResultCategory: missingArticleCategory, wantCategory: missingArticleCategory, wantLevel: "WARN"},
 		{name: "找不到正文照片", parseErr: errNoBodyPhotoSelected, wantMessage: failureTestNoBodyPhotoMessage, wantCategory: failureTestCategoryNoBodyPhoto, wantLevel: "WARN"},
 		{name: "找不到正文照片且錯誤被包裝", parseErr: fmt.Errorf("挑選 %s 失敗：%w", failureTestInternalAddress, errNoBodyPhotoSelected), wantMessage: failureTestNoBodyPhotoMessage, wantCategory: failureTestCategoryNoBodyPhoto, wantLevel: "WARN"},
 		{name: "照片全部無法驗證", parseErr: errNoVerifiedPhotos, wantMessage: failureTestPhotosUnverifiableMessage, wantCategory: failureTestCategoryPhotosUnverifiable, wantLevel: "WARN"},
@@ -1340,6 +1344,9 @@ func TestWorkerStoresFixedExplanationForEachFailureCategory(t *testing.T) {
 				wantErrors := []string{testCase.wantMessage}
 				if fail.timedOut || fail.result == nil || !reflect.DeepEqual(fail.result.Errors, wantErrors) || len(fail.result.ImageURLs) != 0 {
 					t.Fatalf("送出的說明應只有該類的固定句子且不含照片：預期 %q，實際 %+v", wantErrors, fail)
+				}
+				if fail.result.FailureCategory != testCase.wantResultCategory {
+					t.Fatalf("任務結果的 failure_category 不符：預期 %q，實際 %q", testCase.wantResultCategory, fail.result.FailureCategory)
 				}
 				requirePlainLanguage(t, fail.result.Errors[0])
 				requireNoTechnicalTerms(t, fail.result.Errors[0])

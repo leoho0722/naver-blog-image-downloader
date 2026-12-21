@@ -42,7 +42,7 @@ naver_module = importlib.import_module("extraction.naver")
 BLOG_URL = "https://blog.naver.com/user/1"
 # 擷取替身回報的圖片網址：只放一個，worker 的流程測試不在乎內容
 IMAGE_URL = "https://postfiles.pstatic.net/blog/1.jpg?type=w3840"
-# 清理測試使用的任務 ID
+# 這支測試使用的任務 ID
 JOB_ID = "cleanup-job"
 # 固定時鐘的時間（UTC 秒），也是任務文件的 created_at
 NOW = 1_700_000_000
@@ -229,7 +229,7 @@ class CloseBrowserOnEveryPathTest(unittest.TestCase):
                 else:
                     os.environ["TMPDIR"] = original_tmpdir
 
-                result = naver_module.download_images_from_naver_blog(BLOG_URL)
+                result = naver_module.download_images_from_naver_blog(BLOG_URL, JOB_ID)
 
                 # 要在環境變數還沒被 mock.patch.dict 還原之前讀，否則程式沒有還原 TMPDIR 的錯誤會被蓋掉
                 tmpdir_after = os.environ.get("TMPDIR")
@@ -295,7 +295,7 @@ class CloseBrowserOnEveryPathTest(unittest.TestCase):
                 mock.patch.dict(os.environ),
                 mock.patch.object(naver_module, "sync_playwright", fake),
             ):
-                result = naver_module.download_images_from_naver_blog(BLOG_URL)
+                result = naver_module.download_images_from_naver_blog(BLOG_URL, JOB_ID)
         limit_after = resource.getrlimit(resource.RLIMIT_CORE)
 
         self.assertEqual(len(result.image_urls), 2, f"應該擷取到 2 個圖片網址，結果：{result}")
@@ -354,7 +354,7 @@ class OpenArticleWithoutRecordingUrlTest(unittest.TestCase):
                 mock.patch.object(naver_module, "sync_playwright", fake),
                 contextlib.redirect_stdout(output),
             ):
-                result = naver_module.download_images_from_naver_blog(MARKED_BLOG_URL)
+                result = naver_module.download_images_from_naver_blog(MARKED_BLOG_URL, JOB_ID)
 
         # 擷取確實開啟了頁面並取得兩張照片，後面的檢查才不是對一個空的 log 在確認「沒有網址」
         self.assertEqual(result.errors, [])

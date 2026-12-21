@@ -6,6 +6,7 @@ API Gateway 的 HTTP 請求（事件裡有 requestContext.http）送進服務的
 任務服務（routes.jobs）的測試直接把事件交給任務服務的入口（Backend.handle_event_at(Entry.JOB_SERVICE, ...)），涵蓋：
 - 任務進度：範例表 Job status responses 的九列（含三列沒有 parser 的任務），狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store，
   逾期的處理中任務被收斂成失敗並寫回，其餘列沒有任何 S3 寫入
+- 文章不存在：失敗種類是 article_not_found 的任務回 404 並帶 error，其他失敗種類與形狀不對的結果照舊回 500
 - 缺少任務識別碼：pathParameters 缺少、是空物件、job_id 是空字串（以及其他不能用的形狀）都回 400，而且完全沒有讀 S3
 - 不讀請求內容：body 不是合法 JSON 也照常回應
 - 未知路由：routeKey 不認得（或不是字串）回 404，沒有讀 S3，並留下一筆 http_route_unknown 紀錄
@@ -81,6 +82,8 @@ IMAGE_URLS = [
 TIMEOUT_ERROR = "照片擷取逾時，請重新提交文章。"
 # 錯誤訊息：找不到指定的任務
 NOT_FOUND_MESSAGE = "任務不存在"
+# 文章不存在的任務回給使用者的說明
+ARTICLE_NOT_FOUND_MESSAGE = "找不到這篇文章，可能已被刪除，或網址有誤。"
 # 錯誤訊息：任務資料格式錯誤，無法查詢狀態
 MALFORMED_MESSAGE = "任務資料格式錯誤，無法查詢狀態。"
 # 錯誤訊息：請求沒有帶可用的任務識別碼
@@ -335,6 +338,83 @@ STATUS_CASES = (
     ),
 )
 
+
+@dataclass(frozen=True)
+class FailureCategoryCase:
+    """範例表「失敗種類與狀態碼」的一列：已失敗任務的種類與保存的結果，以及預期的狀態碼與 error"""
+
+    # 子測試名稱
+    name: str
+    # 任務的 parser
+    parser: str
+    # 保存的結果
+    result: Any
+    # 預期的 HTTP 狀態碼
+    status_code: int
+    # 預期回應最上層的 error；None 代表回應沒有這個欄位
+    error: str | None
+
+
+# 範例表「失敗種類與狀態碼」的六列，再加上兩列 errors 形狀不對的結果：說明改用固定的那一句，不拋出例外
+FAILURE_CATEGORY_CASES = (
+    FailureCategoryCase(
+        name="regular_article_not_found",
+        parser="regular",
+        result={"failure_category": "article_not_found", "errors": [ARTICLE_NOT_FOUND_MESSAGE]},
+        status_code=404,
+        error=ARTICLE_NOT_FOUND_MESSAGE,
+    ),
+    FailureCategoryCase(
+        name="ai_article_not_found",
+        parser="ai",
+        result={"failure_category": "article_not_found", "errors": [ARTICLE_NOT_FOUND_MESSAGE]},
+        status_code=404,
+        error=ARTICLE_NOT_FOUND_MESSAGE,
+    ),
+    FailureCategoryCase(
+        name="article_not_found_without_errors",
+        parser="regular",
+        result={"failure_category": "article_not_found", "errors": []},
+        status_code=404,
+        error=ARTICLE_NOT_FOUND_MESSAGE,
+    ),
+    FailureCategoryCase(
+        name="other_category",
+        parser="regular",
+        result={"failure_category": "other", "errors": ["失敗"]},
+        status_code=500,
+        error=None,
+    ),
+    FailureCategoryCase(
+        name="category_is_a_list",
+        parser="regular",
+        result={"failure_category": ["article_not_found"], "errors": ["失敗"]},
+        status_code=500,
+        error=None,
+    ),
+    FailureCategoryCase(
+        name="result_is_a_list",
+        parser="regular",
+        result=["article_not_found"],
+        status_code=500,
+        error=None,
+    ),
+    FailureCategoryCase(
+        name="errors_is_not_a_list",
+        parser="regular",
+        result={"failure_category": "article_not_found", "errors": 5},
+        status_code=404,
+        error=ARTICLE_NOT_FOUND_MESSAGE,
+    ),
+    FailureCategoryCase(
+        name="errors_are_blank_or_not_strings",
+        parser="regular",
+        result={"failure_category": "article_not_found", "errors": [None, "  ", "第三則"]},
+        status_code=404,
+        error="第三則",
+    ),
+)
+
 # 範例表「Missing job identifiers」的三列：子測試名稱與事件的 pathParameters（None 代表事件沒有這個欄位）
 MISSING_IDENTIFIER_CASES = (
     ("path_parameters_absent", None),
@@ -445,6 +525,26 @@ class JobStatusRouteTests(unittest.TestCase):
         stored = backend.s3.read_json(job_key(JOB_ID))
         self.assertEqual(stored["status"], "failed")
         self.assertEqual(backend.s3.written_keys(), [job_key(JOB_ID)])
+
+    # spectra-scenario: backend-job-service / 文章不存在的任務回 404
+    # spectra-scenario: backend-job-service / 文章不存在的任務回 404 / 失敗種類與狀態碼
+    def test_answer_404_only_for_a_job_whose_article_does_not_exist(self):
+        """文章不存在的任務回 404 並在最上層帶 error；其他失敗照舊回 500、沒有 error。結果都原樣回傳，不寫入 S3"""
+        for case in FAILURE_CATEGORY_CASES:
+            with self.subTest(case_name=case.name):
+                backend = install_backend_fakes(self)
+                stored_job = build_regular_job(status="failed", result=case.result) | {"parser": case.parser}
+                backend.s3.seed_json(job_key(JOB_ID), stored_job)
+
+                response = backend.handle_event_at(Entry.JOB_SERVICE, existing_job_event(JOB_ID))
+
+                self.assertEqual(response["statusCode"], case.status_code)
+                expected_body = {"job_id": JOB_ID, "status": "failed", "result": case.result}
+                if case.error is not None:
+                    expected_body["error"] = case.error
+                self.assertEqual(response_body(response), expected_body)
+                self.assertEqual(response["headers"][CACHE_CONTROL], NO_STORE)
+                self.assertEqual(backend.s3.written_keys(), [])
 
     # spectra-scenario: backend-job-service / Reject a job status request without a job identifier
     # spectra-scenario: backend-job-service / Reject a job status request without a job identifier / Missing job identifiers

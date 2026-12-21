@@ -259,6 +259,9 @@ func TestReplayOfExpiredUnacceptedJobReportsTimeout(t *testing.T) {
 
 // TestReplayOfFailedJobReturnsPersistedErrorWithoutRedispatch 驗證重送遇到已失敗的任務：回 500 與任務裡第一則可顯示的錯誤；
 // 沒有可顯示錯誤時用通用說明；不派送，也不呼叫 create 以外的操作。
+// 文章不存在的任務也一樣回 500：只有查詢任務的路由回 404。
+// spectra-scenario: photo-jobs / 重送不存在的文章的任務
+// spectra-scenario: photo-jobs / 重送不存在的文章的任務 / 重送的路由
 func TestReplayOfFailedJobReturnsPersistedErrorWithoutRedispatch(t *testing.T) {
 	// firstDisplayableError 是任務結果裡第一則可顯示的錯誤說明，預期回應會帶這一則。
 	const firstDisplayableError = "文章內容無法解析，請改用其他文章。"
@@ -272,6 +275,7 @@ func TestReplayOfFailedJobReturnsPersistedErrorWithoutRedispatch(t *testing.T) {
 		wantError string
 	}{
 		{name: "first displayable error", result: &JobResult{ImageURLs: []string{}, Errors: []string{"", "   ", firstDisplayableError, "第二則錯誤說明"}}, wantError: firstDisplayableError},
+		{name: "article not found", result: &JobResult{ImageURLs: []string{}, Errors: []string{missingArticleMessage}, FailureCategory: missingArticleCategory}, wantError: missingArticleMessage},
 		{name: "no errors recorded", result: &JobResult{ImageURLs: []string{}, Errors: []string{}}, wantError: wantFailedFallbackMessage},
 		{name: "blank errors only", result: &JobResult{ImageURLs: []string{}, Errors: []string{"", "  "}}, wantError: wantFailedFallbackMessage},
 		{name: "no result recorded", result: nil, wantError: wantFailedFallbackMessage},
