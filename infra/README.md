@@ -1452,7 +1452,7 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 
 ### 回復的下限
 
-回復不能早於下表的版本，標準回復與緊急回復都一樣。ECR 只保留最近 10 個映像，所以緊急回復（直接用舊映像）最多只能退到最近 10 版；要退得更早，走標準回復，由 CD 重新建置映像。
+回復不能早於下表的版本，標準回復與緊急回復都一樣。唯一的例外是照表格後面的三步回到後端 3.0.0 以前：第 2 步的 `prod-api-gateway` 用 `platform-v1.3.0`，第 3 步的 Python 最早可以到 `backend-v2.3.2`。ECR 只保留最近 10 個映像，所以緊急回復（直接用舊映像）最多只能退到最近 10 版；要退得更早，走標準回復，由 CD 重新建置映像。
 
 | 回復的對象 | 最早可用的版本 | 原因 |
 | --- | --- | --- |
@@ -1469,9 +1469,13 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 
 **真的要回到後端 3.0.0 以前**（由照片函式處理 `POST /api/photos` 與舊的 `action`）時，要依序三步，每一步都確認部署成功才做下一步。這條路徑沒有實測過：
 
-1. 讓照片函式的程式、權限與 `PythonFunctionArn` export 回到 `backend-v3.0.1` 的狀態，bump 比最新 tag 更新的 patch 後部署。這是後端 3.0.2 的 PR（#184）改掉的內容，但之後的改動和它重疊，不能直接 revert（2026-12-21 試過，`routes/`、`router.py`、`packager/service.py`、`uv.lock` 等檔案會衝突），要手動處理。
+1. 讓照片函式的程式、權限與 `PythonFunctionArn` export 回到 `backend-v3.0.1` 的狀態，bump 比最新 tag 更新的 patch 後部署。這是後端 3.0.2 的 PR（#184）改掉的內容，但之後的改動和它重疊，不能直接 revert（2026-12-21 試過，`routes/`、`router.py`、`packager/service.py`、`uv.lock` 等檔案會衝突），要手動處理。部署前這樣確認改齊了：
+   - 模板：執行 `git diff backend-v3.0.1 -- infra/photo-resources.yaml`，註解以外只能剩下後端 3.0.2 之後才加的三個 `AWS::Lambda::EventInvokeConfig` 與打包服務 2048 MB 的 `/tmp`。多出其他差異，就是還有權限、環境變數或 export 沒有改回來。
+   - 程式：把 #184 刪掉的 `apps/backend/tests/test_photo_submission_forward.py` 加回來並通過（它用到的 `flow_wiring.py` 也是 #184 改的，要一起處理），它驗證照片函式會把 `POST /api/photos` 轉送給任務服務。
+   - 合約測試：`infra/contract/shared/photo_resources_test.go` 也要跟著改回。現在的測試不允許照片函式有 S3 權限、呼叫自己或打包服務，也不允許 `PythonFunctionArn` 輸出，只改模板 CI 不會通過。
+   - 合併前先在測試環境演練（做法見「改模板的 PR：演練與預覽」）。
 2. 把 `prod-api-gateway` 回復到 `platform-v1.3.0`，並在它的模板加上 `DependsOn`（做法見「平台的緊急回復」），提交才會回到照片函式。第 1 步還沒做就回復平台，會因為匯入不到 `PythonFunctionArn` 而失敗。`main` 也要跟著回到同樣的狀態，否則下一次平台發版會把 `POST /api/photos` 接回任務服務：這要把平台 1.3.1 的 PR（#182）改掉的模板和路由的合約測試一起改回去（合約測試只認得任務服務、打包服務與 Go 三個 export，只改模板 CI 不會通過），但保留 `DependsOn` 與它的測試；它同樣不能直接 revert（2026-12-21 試過，`api_gateway_test.go`、`exports_test.go` 與 `VERSION` 會衝突）。
-3. 最後才回復 Python，仍不能早於 `backend-v2.3.2`（上表 Python 的第 3 個理由）。
+3. 最後才回復 Python。前兩步做完後，上表 Python 的第 1、2 個理由不再成立，但第 3 個仍然成立，所以不能早於 `backend-v2.3.2`。
 
 ### 標準回復
 
@@ -1578,7 +1582,7 @@ PROD_EXEC_ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/naver-cfn-exec-prod"
 
 | stack | 取自前一個 `platform-v*` tag 的檔案 | 最早可用的 tag（原因見「回復的下限」） |
 | --- | --- | --- |
-| `prod-api-gateway` | `infra/platform/api-gateway.yaml`、`infra/params/prod-api-gateway.json` | `platform-v1.3.1` |
+| `prod-api-gateway` | `infra/platform/api-gateway.yaml`、`infra/params/prod-api-gateway.json` | `platform-v1.3.1`；只有照「回復的下限」的三步回到後端 3.0.0 以前時，才用 `platform-v1.3.0` |
 | `prod-photo-storage` | `infra/platform/photo-storage.yaml`、`infra/params/prod-photo-storage.json` | `platform-v1.1.1` |
 
 photo-storage 的問題出在到期規則時，回復模板也找不回已經過期被刪除的物件。
@@ -1596,7 +1600,7 @@ photo-storage 的問題出在到期規則時，回復模板也找不回已經過
   # 1. 找前一個平台發版 tag，取出該版的模板與參數檔（放在 repo 外）
   git fetch --tags
   git tag --list 'platform-v*' --sort=-version:refname | head
-  PLATFORM_TAG="<前一個 platform-v tag，不早於 platform-v1.3.1>"
+  PLATFORM_TAG="<前一個 platform-v tag，不早於 platform-v1.3.1；只有照「回復的下限」的三步回到後端 3.0.0 以前時，才填 platform-v1.3.0>"
   git show "${PLATFORM_TAG}:infra/platform/api-gateway.yaml" > "$WORK_DIR/api-gateway.yaml"
   git show "${PLATFORM_TAG}:infra/params/prod-api-gateway.json" > "$WORK_DIR/prod-api-gateway.json"
 
