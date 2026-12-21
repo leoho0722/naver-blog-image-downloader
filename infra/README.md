@@ -20,7 +20,7 @@
 | 在測試環境試我的分支 | CI／CD 與一致性檢查（Deploy Test）、本機部署測試環境 |
 | 從零建立測試環境，或重新給定測試的受保護值 | 本機部署測試環境 |
 | 發版前確認該做哪些事 | 發版檢查清單 |
-| 查被丟掉的付費結果、打包為什麼失敗，或呼叫任務服務花多久 | 日常觀察 |
+| 查被丟掉的付費結果、打包為什麼失敗、呼叫任務服務花多久，或很多文章同時讀不到 | 日常觀察 |
 | 正式環境部署成功但功能壞了，或想知道最早能退回到哪個版本 | 回復與緊急程序（含「回復的下限」） |
 | 正式的 AI 解析讓模型費用失控，要立刻或長期關掉 | 回復與緊急程序（AI 費用的緊急關閉） |
 | 第一次建立正式的 `prod-ai-parser`，或了解 Go 怎麼發版 | 本機操作正式環境與帳戶基礎 stack（首次建立 `prod-ai-parser`）、CI／CD 與一致性檢查（Backend Go CD、三條發版線的部署順序） |
@@ -1884,6 +1884,27 @@ repo:<owner>@<ownerId>/<repo>@<repoId>:environment:<production 或 test>
 filter event = "job_service_call"
 | stats count(), avg(duration_ms), max(duration_ms) by op, outcome
 ```
+
+### 文章頁面離開 Naver，或很多文章同時讀不到
+
+擷取用的瀏覽器只連得到 `naver.com`、`pstatic.net` 與它們的子網域（後端 3.2.0 起），只採用這篇文章的照片。這兩條規則寫死在 `apps/backend/src/extraction/browser_hosts.py` 與 `article_page.py`。在照片函式的日誌群組查：
+
+- **整個文章頁面要離開 Naver 的次數**：
+
+  ```text
+  filter event = "extraction_navigation_blocked" and main_frame = 1
+  | fields @timestamp, job_id, hosts.0, hosts.1
+  | sort @timestamp desc
+  ```
+
+  Logs Insights 把 JSON 的 `true`、`false` 讀成 `1`、`0`。偶爾一筆是那篇文章自己把讀者帶到別的網站，使用者看到「文章頁面轉往 Naver 以外的網站，無法擷取照片。」。`main_frame` 是 `false` 的紀錄是側欄小工具（例如 `blog.naverblogwidget.com`）載入不了，是正常的，照片不受影響。
+
+- **Naver 換了網域或文章網址的形式**：徵兆是原本正常的多篇文章同時以「等待圖片元素超時」或「無法讀取這篇文章，請確認網址是否正確，或稍後再試。」失敗，或上面的查詢突然多出很多筆、`hosts` 是同一個看起來屬於 Naver 的主機。處理方式：在瀏覽器打開其中一篇，從開發者工具的 Network 看文章頁與照片用了哪些主機、`iframe#mainFrame` 的網址長什麼樣子。
+
+  - 換了網域：確認新主機確實屬於 Naver，再把網域加進 `browser_hosts.py` 的 `APPROVED_DOMAINS`。
+  - 換了文章網址的形式：照 `apps/backend/CLAUDE.md` 的「文章網址規則」更新共用的規則。
+
+  兩種都要在映像裡跑過真實瀏覽器的測試（指令見 `apps/backend/CLAUDE.md`）再發版。要先恢復服務時，照「緊急回復（Python）」退回 3.2.0 以前的映像；那一版沒有主機限制，看不到的文章也會回傳文章列表的照片，只當作暫時的措施。
 
 ### 打包為什麼失敗或被略過
 

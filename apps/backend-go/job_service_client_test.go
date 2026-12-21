@@ -410,6 +410,7 @@ func sharedJobExampleExpectations() []jobServiceExpectation {
 		expectRuleError("complete_not_found", JobServiceErrorCodeNotFound),
 		expectRuleError("complete_bad_request", JobServiceErrorCodeBadRequest).neverSentBecause("客戶端的 Complete 只接受 JobResult，result 是陣列的請求組不出來；這個範例只在確認任務服務對壞請求回 bad_request"),
 		expectJob("fail_stores_result", "failed"),
+		expectJob("fail_stores_article_not_found", "failed"),
 		expectJob("fail_timed_out", "failed"),
 	}
 }

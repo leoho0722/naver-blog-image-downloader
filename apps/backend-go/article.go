@@ -18,6 +18,9 @@ import (
 const (
 	// articleHTMLMaxBytes 是單一文章頁面可讀取的大小上限（4 MiB）。
 	articleHTMLMaxBytes = 4 << 20
+	// deletedArticleNotice 是 Naver 在文章已刪除或網址已變更時，用來取代文章內容的刪除說明（意思是「文章已刪除或變更為其他頁面」）。
+	// 這種頁面的狀態碼是 200，只能靠這句話辨認；不含句點，因為句點不影響意思。和 Python 的 article_page.py 是同一句，要一起改。
+	deletedArticleNotice = "게시물이 삭제되었거나 다른 페이지로 변경되었습니다"
 )
 
 // 解析流程的固定錯誤與格式規則。錯誤文字可能會顯示給使用者（寫進任務結果），
@@ -25,6 +28,8 @@ const (
 var (
 	// errArticleRead 代表讀不到文章正文，或讀到的頁面不是預期的那一篇文章。
 	errArticleRead = errors.New("無法讀取 Naver 文章正文，請稍後重試。")
+	// errArticleNotFound 代表文章不存在：讀不到正文，而且 Naver 的回應說明這篇文章已被刪除、網址已變更，或部落格不存在。
+	errArticleNotFound = errors.New("找不到這篇 Naver 文章，可能已被刪除，或網址有誤。")
 )
 
 // fetchedDocument 是讀回來的一份網頁：本文、Content-Type 標頭，以及跟隨重新導向後的最終網址。
@@ -50,31 +55,38 @@ type articleCandidates struct {
 // 桌面版讀不到、mainFrame 有問題或找不到正文時，再改讀手機版。
 // 每一份頁面（含重新導向後的最終網址）都必須屬於同一篇文章（expected），否則不採用，
 // 避免把別篇文章當成這一篇；桌面版最終網址屬於其他文章時直接失敗，不再改讀手機版。
-// 讀不到文章正文時回傳 errArticleRead，頁面已讀到但無法解析時回傳 errImageVerification。
+// 讀不到文章正文時回傳 errArticleRead；途中看到文章不存在的證據時改回 errArticleNotFound。
+// 證據是桌面版、mainFrame 或手機版對這篇文章回 404，或頁面含有刪除說明，只在讀不到正文時才有作用，不改變讀取的順序與次數。
+// 頁面已讀到但無法解析時回傳 errImageVerification。
 func (p *NaverPhotoParser) readArticleCandidates(ctx context.Context, canonicalURL string, expected postIdentity) (articleCandidates, error) {
 	desktop, desktopErr := p.fetchDocument(ctx, p.articleClient, approvedArticleHosts, canonicalURL)
+	// articleMissing 記下途中有沒有看到文章不存在的證據，讀不到正文時才使用。
+	articleMissing := isMissingArticleResponse(desktopErr, expected)
 	if desktopErr == nil {
-		// 桌面版最終網址不是同一篇文章（例如不存在的文章被導到其他頁面）時直接失敗，
+		// 桌面版最終網址不是同一篇文章時直接失敗，
 		// 不改讀手機版，避免把別的頁面當成這篇文章。
 		if !samePostURL(desktop.finalURL, expected) {
 			return articleCandidates{}, errArticleRead
 		}
 		doc, err := parseHTMLDocument(desktop.body, desktop.contentType)
 		if err == nil {
+			articleMissing = articleMissing || hasDeletedArticleNotice(doc)
 			frameURL, hasFrame, frameErr := findMatchingMainFrame(doc, desktop.finalURL, expected)
 			// mainFrame 缺少來源、重複或指向其他文章時，不信任這份桌面版頁面，
 			// 直接往下改讀手機版；手機版仍須通過同一篇文章的檢查。
 			if frameErr == nil {
 				if hasFrame {
 					frame, frameFetchErr := p.fetchDocument(ctx, p.articleClient, approvedArticleHosts, frameURL.String())
+					articleMissing = articleMissing || isMissingArticleResponse(frameFetchErr, expected)
 					if frameFetchErr == nil && samePostURL(frame.finalURL, expected) {
-						article, readable, parseErr := p.candidatesFromPage(frame)
+						article, readable, hasDeletedNotice, parseErr := p.candidatesFromPage(frame)
 						if parseErr != nil {
 							return articleCandidates{}, errImageVerification
 						}
 						if readable {
 							return article, nil
 						}
+						articleMissing = articleMissing || hasDeletedNotice
 					}
 				} else {
 					// 桌面版頁面剛才已經解析成功，直接沿用同一份解析結果，不再解析一次。
@@ -92,28 +104,59 @@ func (p *NaverPhotoParser) readArticleCandidates(ctx context.Context, canonicalU
 		return articleCandidates{}, errArticleRead
 	}
 	mobile, err := p.fetchDocument(ctx, p.articleClient, approvedArticleHosts, mobileURL)
+	articleMissing = articleMissing || isMissingArticleResponse(err, expected)
 	if err != nil || !samePostURL(mobile.finalURL, expected) {
-		return articleCandidates{}, errArticleRead
+		return articleCandidates{}, unreadableArticleError(articleMissing)
 	}
-	article, readable, err := p.candidatesFromPage(mobile)
+	article, readable, hasDeletedNotice, err := p.candidatesFromPage(mobile)
 	if err != nil {
 		return articleCandidates{}, errImageVerification
 	}
 	if !readable {
-		return articleCandidates{}, errArticleRead
+		return articleCandidates{}, unreadableArticleError(articleMissing || hasDeletedNotice)
 	}
 	return article, nil
 }
 
-// candidatesFromPage 從一份文章頁面收集候選照片，第二個回傳值表示這份頁面是否讀到了文章正文。
+// unreadableArticleError 回傳讀不到正文時的錯誤：途中看到文章不存在的證據時是 errArticleNotFound，否則是 errArticleRead。
+func unreadableArticleError(articleMissing bool) error {
+	if articleMissing {
+		return errArticleNotFound
+	}
+	return errArticleRead
+}
+
+// isMissingArticleResponse 判斷讀取文章頁的錯誤是不是「這篇文章回 404」：狀態碼是 404，而且最終網址仍是預期的那一篇。
+// 轉到別篇文章或其他頁面之後的 404，說的不是這篇文章，不算。
+func isMissingArticleResponse(fetchErr error, expected postIdentity) bool {
+	var statusError *remoteStatusError
+	return errors.As(fetchErr, &statusError) &&
+		statusError.statusCode == http.StatusNotFound &&
+		samePostURL(statusError.finalURL, expected)
+}
+
+// hasDeletedArticleNotice 判斷已解析的頁面有沒有 Naver 的刪除說明。Naver 把它放在 script 的 alert 裡，所以連 script 的文字也要看。
+func hasDeletedArticleNotice(node *html.Node) bool {
+	if node.Type == html.TextNode && strings.Contains(node.Data, deletedArticleNotice) {
+		return true
+	}
+	for child := node.FirstChild; child != nil; child = child.NextSibling {
+		if hasDeletedArticleNotice(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// candidatesFromPage 從一份文章頁面收集候選照片，第二個回傳值表示這份頁面是否讀到了文章正文，第三個表示有沒有 Naver 的刪除說明。
 // 頁面只解析一次，之後的收集與判斷由 candidatesFromDocument 沿用同一份解析結果。頁面無法解析時回傳錯誤。
-func (p *NaverPhotoParser) candidatesFromPage(page fetchedDocument) (articleCandidates, bool, error) {
+func (p *NaverPhotoParser) candidatesFromPage(page fetchedDocument) (articleCandidates, bool, bool, error) {
 	doc, err := parseHTMLDocument(page.body, page.contentType)
 	if err != nil {
-		return articleCandidates{}, false, err
+		return articleCandidates{}, false, false, err
 	}
 	article, readable := candidatesFromDocument(doc, page.finalURL, p.imageHosts)
-	return article, readable, nil
+	return article, readable, hasDeletedArticleNotice(doc), nil
 }
 
 // candidatesFromDocument 從已解析好的文章頁面（finalURL 是它跟隨重新導向後的最終網址）收集候選照片，

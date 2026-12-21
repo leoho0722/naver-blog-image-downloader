@@ -255,6 +255,7 @@ worker 收到事件後（事件只帶 `_worker_type` 與 `job_id`，文章網址
 
 | 分類代號 | 情況 | 使用者看到的說明 |
 |---|---|---|
+| `article_not_found` | 文章不存在：讀不到正文，而且桌面版、`mainFrame` 或手機版對這篇文章回 404，或頁面含有 Naver 的刪除說明 | 找不到這篇文章，可能已被刪除，或網址有誤。 |
 | `article_unreadable` | 讀不到文章，或讀到的不是同一篇文章 | 無法讀取這篇文章，請確認網址是否正確，或稍後再試。 |
 | `no_body_photo` | 判斷不出哪些候選是正文照片 | 這篇文章找不到可下載的照片，請確認網址是否正確。 |
 | `photos_unverifiable` | 選中的照片全部無法驗證 | 文章中的照片暫時無法下載，請稍後再試。 |
@@ -262,11 +263,13 @@ worker 收到事件後（事件只帶 `_worker_type` 與 `job_id`，文章網址
 | `extraction_deadline` | 解析期限已到 | AI 解析逾時，請重新提交文章。 |
 | `other` | 其他尚未歸類的失敗（紀錄等級為 ERROR，值得留意） | AI 解析失敗，請稍後重新提交文章。 |
 
+`article_not_found` 是唯一也寫進任務結果的分類：送出的 `result` 多一個 `failure_category: "article_not_found"`，`GET /api/jobs/{job_id}` 依它回 HTTP 404；其他分類的結果沒有這個欄位，查詢回 HTTP 500。這些失敗都發生在 worker 認領之後，所以以同一把 `Idempotency-Key` 重送時，不論哪一種分類，`POST /api/photos/agent` 都回 HTTP 202，不重新解析；結果要查詢任務才知道。
+
 ## 解析流程
 
 由 Go 讀文章、收集候選照片並驗證，Claude 只負責判斷哪些候選是正文照片，不能自行提供網址。每篇文章最多呼叫模型一次。
 
-1. **讀文章**：只連 `blog.naver.com` 與 `m.blog.naver.com`，最多跟隨 4 次重新導向，頁面上限 4 MiB，單次請求逾時 15 秒。先讀桌面版（含 `mainFrame`）；桌面版讀不到、`mainFrame` 有問題或找不到正文時，改讀手機版。最終網址必須仍是同一篇文章：`/{blogId}/{logNo}`、`/PostView.naver`、`/PostView.nhn`、`/{blogId}?logNo=...` 這四種單篇文章寫法，只要部落格 ID 與文章編號相同就都算同一篇（例如桌面版被導到 `PostView.nhn` 的同一篇，照常讀那一頁，不必改讀手機版），判斷和提交入口共用同一個函式（見[文章網址規則](#文章網址規則)）。桌面版最終網址屬於其他文章（例如不存在的文章被導到別頁）時直接失敗，不改讀手機版。桌面版內嵌的 `mainFrame` 例外：它的來源只接受 `/PostView.naver`，指向同一篇的 `/PostView.nhn` 等其他寫法時不會請求那個頁面，改讀手機版。文章讀不到就失敗，**不呼叫模型**，所以不會產生模型費用。
+1. **讀文章**：只連 `blog.naver.com` 與 `m.blog.naver.com`，最多跟隨 4 次重新導向，頁面上限 4 MiB，單次請求逾時 15 秒。先讀桌面版（含 `mainFrame`）；桌面版讀不到、`mainFrame` 有問題或找不到正文時，改讀手機版。最終網址必須仍是同一篇文章：`/{blogId}/{logNo}`、`/PostView.naver`、`/PostView.nhn`、`/{blogId}?logNo=...` 這四種單篇文章寫法，只要部落格 ID 與文章編號相同就都算同一篇（例如桌面版被導到 `PostView.nhn` 的同一篇，照常讀那一頁，不必改讀手機版），判斷和提交入口共用同一個函式（見[文章網址規則](#文章網址規則)）。桌面版最終網址屬於其他文章時直接失敗，不改讀手機版。桌面版內嵌的 `mainFrame` 例外：它的來源只接受 `/PostView.naver`，指向同一篇的 `/PostView.nhn` 等其他寫法時不會請求那個頁面，改讀手機版。途中看到文章不存在的證據（見上表的 `article_not_found`）時照樣讀完，讀得到正文就照常完成；讀不到正文才以文章不存在失敗。文章讀不到就失敗，**不呼叫模型**，所以不會產生模型費用。
 2. **收集候選**：收集來自核准圖片主機（`IMAGE_HOSTS`）的 HTTPS 圖片，依出現順序從 1 編號，同一個網址重複引用只留第一個。頁面有 SmartEditor 的正文區（`se-main-container`）時只收正文區內的圖片，不限 `se-image-resource`；沒有正文區時（例如舊版編輯器）改收整頁的圖片。圖片來源先取 `data-lazy-src`，沒有再取 `src`；沒有來源、不是 HTTPS 或主機未核准的圖片不會成為候選，也不會被請求。
 3. **沒有候選就直接完成**：文章讀到了、正文區也確實有可讀內容，卻沒有任何候選時，以空陣列完成任務，不呼叫模型。
 4. **模型挑選**：把候選清單交給模型，請它挑出正文照片。請求使用 structured outputs，要求回答 `{"photo_ids": [...]}`（候選編號，依文章順序），不使用工具，也不送圖片。每個候選只帶文字特徵：編號、是否在正文區、所屬模組類型、class、頁面標示的寬高、圖片主機與檔名、alt、照片說明、前後最近的文字（過長會截短）。清單裡的文字只是待判斷的資料，提示明講不可當成指示。
@@ -304,7 +307,7 @@ worker、提交入口與任務服務客戶端以 JSON 格式把紀錄寫到標�
 | `model_call` | 每次模型呼叫一筆（每篇文章最多一次）。成功為 info，其他結果為 warn | `job_id`、`call_number`、`http_attempts`（實際送出的 HTTP 請求次數，含 SDK 重試）、`outcome`（`success`、`api_error`、`transport_error`、`unverifiable`）、`http_status`、`api_error_type`（兩者有值才輸出）、`input_tokens`、`output_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens` |
 | `job_summary` | 任務進入終態時一筆：worker 的 `complete` 或 `fail` 送出成功之後（狀態是送出的狀態），或 `claim` 回 `expired` 時（狀態是 `failed`）；送出失敗時不寫 | `job_id`、`terminal_status`、`photo_count`、`failed_photo_count`、`total_input_tokens`、`total_output_tokens`、`total_cache_creation_input_tokens`、`total_cache_read_input_tokens`、`elapsed_seconds`，以及挑選結果的欄位（見下表） |
 | `parser_unavailable` | 解析器無法使用時。**暫時性**（`config_error` 為 `secret_read_failed`）：warn，任務維持處理中，回傳錯誤讓 Lambda 重送背景事件。**永久性**（其他分類，包含 `secret_inaccessible`）：error，任務改為失敗，並另有一筆 `job_summary` | `job_id`、`config_error`（設定錯誤的分類） |
-| `parse_failed` | 解析失敗、任務即將改存為失敗時（包含解析期限已到）。分類 `other` 為 error，其他分類為 warn | `job_id`、`failure_category`（失敗分類：`article_unreadable`、`no_body_photo`、`photos_unverifiable`、`model_unavailable`、`extraction_deadline`、`other`，意思見[背景 worker](#背景-worker)） |
+| `parse_failed` | 解析失敗、任務即將改存為失敗時（包含解析期限已到）。分類 `other` 為 error，其他分類為 warn | `job_id`、`failure_category`（失敗分類：`article_not_found`、`article_unreadable`、`no_body_photo`、`photos_unverifiable`、`model_unavailable`、`extraction_deadline`、`other`，意思見[背景 worker](#背景-worker)） |
 | `submit_rejected` | 提交入口沒有受理請求（回 400、404、405、409 或 503）時。依情況為 info 或 warn；`reason` 為 `uncoded_rejection`（檢查請求時回了沒有錯誤代碼的錯誤，是程式錯誤，回 503）時為 error | `job_id`（已知才有）、`http_status`、`reason`（沒有受理的原因分類；與任務服務有關的五個原因見[任務服務客戶端](#任務服務客戶端)）、`error_code`（JSON 整數）與 `error_meaning`（代碼的白話意思；只有回 400 的紀錄才帶，見[回應碼與錯誤訊息](#回應碼與錯誤訊息)，404、405、409、503 不帶）、`detail`（`reason` 為 `invalid_request` 時，說明哪一項驗證沒通過）、`job_service_operation` 與 `job_service_outcome`（`reason` 為 `job_service_rule_error`、`job_service_call_failed` 或 `job_service_unexpected_next` 時，呼叫的操作與錯誤代號或失敗分類） |
 | `dispatch_failure` | 背景任務派送失敗時 | `job_id`、`failure_kind`（`rejected` 為 error，任務將保存為失敗；`outcome_unknown` 為 warn，任務維持處理中）、`error_type`、`error_code`、`error_http_status`（有才輸出） |
 | `job_service_call` | 每次呼叫任務服務結束時一筆。`ok` 與 `queued` 為 info，任務服務回規則錯誤為 warn，呼叫失敗為 error | `op`、`job_id`、`outcome`、`duration_ms`，以及選用的 `error_code`、`error_http_status`（欄位的意思見[任務服務客戶端](#任務服務客戶端)） |

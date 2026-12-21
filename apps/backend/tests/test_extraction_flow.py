@@ -522,7 +522,12 @@ ACCEPTED_BLOG_URL_CASES = (
 )
 # 擷取結果範例表的全部四列
 EXTRACTION_CASES = (TWO_URLS_CASE, NO_URLS_WITH_ERRORS_CASE, NO_URLS_NO_ERRORS_CASE, EXCEPTION_CASE)
-# 狀態查詢範例表的全部三列
+# 文章不存在的一般任務保存的結果
+ARTICLE_NOT_FOUND_STORED_RESULT = {
+    "failure_category": "article_not_found",
+    "errors": ["找不到這篇文章，可能已被刪除，或網址有誤。"],
+}
+# 狀態查詢範例表的全部四列
 STORED_STATE_CASES = (
     StoredStateCase(
         name="processing",
@@ -544,6 +549,18 @@ STORED_STATE_CASES = (
         result=FAILED_STORED_RESULT,
         http_status=500,
         body={"job_id": STORED_JOB_ID, "status": "failed", "result": FAILED_STORED_RESULT},
+    ),
+    StoredStateCase(
+        name="failed_because_the_article_does_not_exist",
+        status="failed",
+        result=ARTICLE_NOT_FOUND_STORED_RESULT,
+        http_status=404,
+        body={
+            "job_id": STORED_JOB_ID,
+            "status": "failed",
+            "result": ARTICLE_NOT_FOUND_STORED_RESULT,
+            "error": "找不到這篇文章，可能已被刪除，或網址有誤。",
+        },
     ),
 )
 # 範例表「worker events」的全部三列：任務服務提交派送的事件、舊提交派送的事件、沒有 worker 類型的事件
@@ -1046,6 +1063,7 @@ class ExtractionFlowTest(unittest.TestCase):
         claim_token = self.assert_claim_request(claims[0].payload, STORED_JOB_ID)
         self.assertEqual(claims[1].payload, claims[0].payload)
         self.assertEqual(backend.extraction.calls, [BLOG_URL])
+        self.assertEqual(backend.extraction.job_ids, [STORED_JOB_ID])
         self.assertEqual(logged_events(output, SKIPPED_EVENT), [])
         self.assertEqual(
             job_service_calls_logged(output),

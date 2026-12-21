@@ -31,7 +31,7 @@ from typing import Any
 import helper
 import request_body
 from blog_url import BLOG_URL_REJECTED_MESSAGE, normalize_blog_url
-from data_models import JobStatus
+from data_models import ARTICLE_NOT_FOUND_MESSAGE, JobFailureCategory, JobStatus, first_error_message
 from jobs import service as job_service
 from jobs import submission as job_submission
 from jobs.errors import JobConflictError, JobNotFoundError, MalformedJobError
@@ -179,7 +179,7 @@ def _job_status_response(job_id: str, *, extra_headers: dict[str, str] | None = 
 
     Returns:
         API Gateway 回應 dict（HTTP 200/404/500 含任務狀態；逾期收斂持續競爭回 503，
-        任務資料格式錯誤回 500 且只帶 error）
+        任務資料格式錯誤回 500 且只帶 error）。404 有兩種：任務不存在時只有 error，文章不存在時另外帶 status
     """
     try:
         job = job_service.get(job_id)
@@ -200,10 +200,18 @@ def _job_status_response(job_id: str, *, extra_headers: dict[str, str] | None = 
         helper.debug_print(f"Response: {response}")
         return response
 
+    result = job.get("result")
     response_body = {"job_id": job_id, "status": job["status"]}
-    if job.get("result"):
-        response_body["result"] = job["result"]
-    status_code = 500 if job["status"] == JobStatus.FAILED else 200
+    if result:
+        response_body["result"] = result
+    if job["status"] != JobStatus.FAILED:
+        status_code = 200
+    elif isinstance(result, dict) and result.get("failure_category") == JobFailureCategory.ARTICLE_NOT_FOUND:
+        # 文章不存在是請求的對象有問題，不是伺服器出錯，重試也不會成功；Web 對 404 只讀最上層的 error，所以要帶
+        status_code = 404
+        response_body["error"] = first_error_message(result) or ARTICLE_NOT_FOUND_MESSAGE
+    else:
+        status_code = 500
     response = build_response(status_code, response_body, extra_headers=extra_headers)
     helper.debug_print(f"Response: {response}")
     return response

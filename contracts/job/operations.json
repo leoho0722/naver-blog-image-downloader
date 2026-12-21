@@ -1371,6 +1371,86 @@
       }
     },
     {
+      "name": "fail_stores_article_not_found",
+      "op": "fail",
+      "now": 1900000300,
+      "stored": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "processing",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": null,
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": 1900000010,
+        "updated_at": 1900000010,
+        "worker_claim_token": "00000000-0000-4000-8000-0000000000a1",
+        "worker_request_id": "r-2"
+      },
+      "request": {
+        "op": "fail",
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "claim_token": "00000000-0000-4000-8000-0000000000a1",
+        "result": {
+          "total_images": 0,
+          "successful_downloads": 0,
+          "failure_downloads": 0,
+          "image_urls": [],
+          "errors": ["找不到這篇文章，可能已被刪除，或網址有誤。"],
+          "failure_category": "article_not_found",
+          "elapsed_time": 3.0
+        }
+      },
+      "response": {
+        "ok": true,
+        "job": {
+          "job_id": "00000000-0000-4000-8000-000000000010",
+          "status": "failed",
+          "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+          "result": {
+            "total_images": 0,
+            "successful_downloads": 0,
+            "failure_downloads": 0,
+            "image_urls": [],
+            "errors": ["找不到這篇文章，可能已被刪除，或網址有誤。"],
+            "failure_category": "article_not_found",
+            "elapsed_time": 3.0
+          },
+          "created_at": 1900000000,
+          "parser": "ai",
+          "expires_at": 1900000480,
+          "dispatch_confirmed_at": null,
+          "worker_claimed_at": 1900000010,
+          "updated_at": 1900000300,
+          "worker_claim_token": "00000000-0000-4000-8000-0000000000a1",
+          "worker_request_id": "r-2"
+        }
+      },
+      "stored_after": {
+        "job_id": "00000000-0000-4000-8000-000000000010",
+        "status": "failed",
+        "blog_url": "https://blog.naver.com/fixture-user/225000000010",
+        "result": {
+          "total_images": 0,
+          "successful_downloads": 0,
+          "failure_downloads": 0,
+          "image_urls": [],
+          "errors": ["找不到這篇文章，可能已被刪除，或網址有誤。"],
+          "failure_category": "article_not_found",
+          "elapsed_time": 3.0
+        },
+        "created_at": 1900000000,
+        "parser": "ai",
+        "expires_at": 1900000480,
+        "dispatch_confirmed_at": null,
+        "worker_claimed_at": 1900000010,
+        "updated_at": 1900000300,
+        "worker_claim_token": "00000000-0000-4000-8000-0000000000a1",
+        "worker_request_id": "r-2"
+      }
+    },
+    {
       "name": "fail_timed_out",
       "op": "fail",
       "now": 1900000460,

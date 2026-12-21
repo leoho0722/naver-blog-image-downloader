@@ -40,7 +40,7 @@ Content-Type: application/json
 
 ### ===== GET /api/jobs/{job_id} — 查詢任務進度 =====
 # 不帶請求內容。處理中回 200 與 status 是 processing；完成回 200 並帶 result；
-# 失敗回 500；任務不存在回 404。回應帶 Cache-Control: no-store。
+# 失敗回 500；文章不存在而失敗回 404，帶 status、result 與 error；任務不存在也回 404，只帶 error。回應帶 Cache-Control: no-store。
 
 ### 查詢任務進度（job_id 就是提交時的 Idempotency-Key）
 GET {{baseUrl}}/api/jobs/{{jobId}}

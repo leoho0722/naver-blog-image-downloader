@@ -61,6 +61,8 @@ type JobResult struct {
 	ImageURLs []string `json:"image_urls"`
 	// Errors 是給使用者看的白話錯誤說明 (例如被略過的照片、解析失敗、逾時)；沒有錯誤時固定是空清單，不會是 nil。
 	Errors []string `json:"errors"`
+	// FailureCategory 是失敗的種類，只有文章不存在時才有值 (failureCategoryArticleNotFound)，查詢路由依它回 HTTP 404；空值時 JSON 省略這個欄位。
+	FailureCategory string `json:"failure_category,omitempty"`
 	// ElapsedTime 是這次解析花費的時間，單位是秒。
 	ElapsedTime float64 `json:"elapsed_time"`
 }

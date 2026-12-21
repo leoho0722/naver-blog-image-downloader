@@ -310,6 +310,25 @@ func TestReplayOfAcceptedJobReturnsOriginalJobWithoutDispatch(t *testing.T) {
 	}
 }
 
+// TestReplayOfMissingArticleJobReturnsAcceptedWithoutDispatch 驗證重送文章不存在的任務：worker 認領過，任務服務回報已受理 (next 是 accepted)，
+// 就算任務是 failed，提交入口也回 202 與原任務 ID，不派送，也不呼叫 create 以外的操作；用戶端要查詢任務才會得到 404。
+// spectra-scenario: photo-jobs / 重送不存在的文章的任務
+// spectra-scenario: photo-jobs / 重送不存在的文章的任務 / 重送的路由
+func TestReplayOfMissingArticleJobReturnsAcceptedWithoutDispatch(t *testing.T) {
+	missing := cloneJob(loadAIPhotoJobFixtures(t)["claimed"])
+	missing.Status = jobStatusFailed
+	missing.Result = &JobResult{ImageURLs: []string{}, Errors: []string{missingArticleMessage}, FailureCategory: missingArticleCategory}
+	harness := newSubmissionHarness(t)
+	harness.jobService.createReplies = []createReply{createdReply(false, JobSubmissionNextAccepted, missing)}
+
+	response := harness.submit(missing.JobID, missing.BlogURL)
+	requireAcceptedBody(t, response, missing.JobID)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate)
+	if harness.dispatcher.CallCount() != 0 {
+		t.Fatalf("文章不存在的任務重送不可派送：%d", harness.dispatcher.CallCount())
+	}
+}
+
 // TestRetryAfterLostResponseReturnsOriginalJobWithoutRedispatch 驗證客戶端沒收到第一次回應、改以等價的行動版網址重送時，
 // create 收到同一個正規化網址，任務服務回報已受理，提交入口回 202 與原任務 ID，不重複派送。
 // spectra-scenario: backend-ai-photo-parser / Retry after the acceptance response is lost

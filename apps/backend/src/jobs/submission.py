@@ -39,7 +39,7 @@ from typing import Any
 
 import helper
 import workers
-from data_models import JobServiceErrorCode, JobServiceOperation, JobSubmissionNext
+from data_models import JobServiceErrorCode, JobServiceOperation, JobSubmissionNext, first_error_message
 from jobs import api as job_api
 
 # 環境變數名稱：照片函式的名稱，擷取 worker 在那裡執行，值由 CloudFormation 模板提供
@@ -165,11 +165,9 @@ def _first_displayable_message(job: dict) -> str | None:
     result = job.get("result")
     if not isinstance(result, dict):
         return None
-    errors = result.get("errors")
-    if isinstance(errors, list):
-        for message in errors:
-            if isinstance(message, str) and message.strip():
-                return message
+    message = first_error_message(result)
+    if message is not None:
+        return message
     error = result.get("error")
     if isinstance(error, str) and error.strip():
         return error

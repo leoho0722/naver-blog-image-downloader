@@ -1,4 +1,4 @@
-"""資料模型定義：任務與打包的狀態列舉、任務服務內部 API 的操作與錯誤代號列舉、呼叫另一支函式失敗的分類，以及下載結果資料類別
+"""資料模型定義：任務與打包的狀態列舉、任務服務內部 API 的操作與錯誤代號列舉、呼叫另一支函式失敗的分類、下載結果資料類別，以及從任務結果取出說明的函式
 
 狀態與操作類型都繼承 StrEnum：放進 JSON、f-string 或 log 時輸出的是值本身（例如 completed），
 而不是 JobStatus.COMPLETED，和字串比較的結果也和一般字串相同。
@@ -118,6 +118,21 @@ class CallFailureKind(StrEnum):
     REQUEST_TOO_LARGE = "request_too_large"
 
 
+class JobFailureCategory(StrEnum):
+    """失敗任務的 result.failure_category 可能的值：查詢路由依它決定狀態碼，值和 Go 的 failureCategoryArticleNotFound 相同
+
+    只有需要用不同狀態碼回應的失敗才有種類，其他失敗的 result 沒有這個欄位。
+    """
+
+    # 文章不存在：已被刪除、網址已變更，或部落格不存在；查詢這種任務會得到 HTTP 404
+    ARTICLE_NOT_FOUND = "article_not_found"
+
+
+# 文章不存在時給使用者看的固定說明，擷取 worker 寫進任務結果，查詢路由在結果沒有說明時也用它；
+# 和 Go 的 failureMessageArticleNotFound 是同一句，要一起改
+ARTICLE_NOT_FOUND_MESSAGE = "找不到這篇文章，可能已被刪除，或網址有誤。"
+
+
 @dataclass
 class DownloadResult:
     """圖片下載結果"""
@@ -134,13 +149,36 @@ class DownloadResult:
     errors: list[str]
     # 執行耗時（秒）
     elapsed_time: float = 0.0
+    # 失敗的種類；None 代表沒有種類，寫進任務時不帶這個欄位
+    failure_category: JobFailureCategory | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """轉換為 dict，elapsed_time 四捨五入至小數第二位
+        """轉換為 dict，elapsed_time 四捨五入至小數第二位；沒有失敗種類時不帶 failure_category
 
         Returns:
             包含所有欄位的 dict
         """
-        result = {k: v for k, v in vars(self).items() if k != "elapsed_time"}
+        result = {k: v for k, v in vars(self).items() if k not in ("elapsed_time", "failure_category")}
+        if self.failure_category is not None:
+            result["failure_category"] = self.failure_category
         result["elapsed_time"] = round(self.elapsed_time, 2)
         return result
+
+
+def first_error_message(result: dict) -> str | None:
+    """取出任務結果的 errors（陣列）裡第一個非空白的字串；errors 不是陣列、元素不是字串時略過，不拋出例外
+
+    提交的回應（已失敗而且從未被受理的任務）與查詢路由（文章不存在的任務）共用，挑選說明的方式才會相同。
+
+    Args:
+        result (dict): 任務保存的結果
+
+    Returns:
+        str | None: 第一則說明，原樣回傳；沒有時是 None
+    """
+    errors = result.get("errors")
+    if isinstance(errors, list):
+        for message in errors:
+            if isinstance(message, str) and message.strip():
+                return message
+    return None
