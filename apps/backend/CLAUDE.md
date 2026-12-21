@@ -35,7 +35,7 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 - **Python 與 Go 共用的名稱**：`src/data_models.py` 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext` 新增或改名時，Go 的同名常數一起改。
 - **文章網址規則或提交請求的錯誤代碼**：先改 `photo-jobs` spec 與 `contracts/job/` 的案例檔，再改 Web、Python（`src/blog_url.py`、`src/submission_request_errors.py`）與 Go 的實作。
 - **期限常數**（例如 `jobs/service.py` 的 `SUBMISSION_LIFETIME_SECONDS`）：和模板的 `EventInvokeConfig` 綁在一起，`infra/contract` 以文字讀取那一行，所以它要單獨一行、寫成整數字面值。
-- **函式設定**（記憶體、逾時、環境變數、權限）只在 `infra/photo-resources.yaml` 改，並跑 `infra/contract`。收回權限和移除用到它的程式要分兩個 PR，先部署程式（理由與做法見 infra/README 的各次部署段落）。
+- **函式設定**（記憶體、逾時、環境變數、權限）只在 `infra/photo-resources.yaml` 改，並跑 `infra/contract`。收回權限和移除用到它的程式要分兩個 PR，先部署程式（理由、等待時間與其他要分 PR 的變更見 infra/README 的「要分多個 PR 上線的變更」）。
 - **改 API 行為**（路由、回應碼、訊息、紀錄欄位）或網址規則：`README.md`、`docs/README_zh-TW.md`（和 `README.md` 同內容）與 `docs/README_en-US.md`（英文版）三份要一起改，送 PR 前用 `grep` 搜尋改動的關鍵字確認三份都改到。測試擋不下漏改。
 
 ## 紀錄與隱私
