@@ -423,7 +423,7 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 - **與 Python、平台互相獨立**：Backend Go CD 只更新 `prod-ai-parser`，不更新 `prod-photo-resources`（由 Backend CD 負責）與 `prod-api-gateway`（由 Platform CD 負責）；Python 發版（Backend CD）與平台發版（Platform CD）也不會重新部署 Go。三條發版線（Python、Go、平台）共用同一個可重複使用的部署 workflow（`.github/workflows/deploy-component.yml`），保護措施相同（只部署 `main` 上由 push 觸發的 commit、版號必須等於 `main` 宣告的版號、部署 job 不執行該 commit 的腳本等）。同一次合併同時改到發版線之間互相依賴的檔案時，先發提供 export 或讀取資料的一方（規則見 [`infra/README.md`](../../infra/README.md) 的「三條發版線的部署順序」）。
 - **正式 secret**：Anthropic 金鑰放在使用者在 Secrets Manager 建立的正式 secret，名稱在 `prod/` 之下，內容是 JSON，頂層欄位是 `ANTHROPIC_API_KEY`（與測試 secret 相同）。secret 的 ARN 含帳號 ID，不寫進 repo 或 GitHub：只在本機第一次建立 `prod-ai-parser` 時給定，之後 Backend Go CD 的更新不傳它，沿用 stack 上的現值。
 - **首次建立 `prod-ai-parser`** 與其他正式操作（緊急回復、金鑰輪替）見 [`infra/README.md`](../../infra/README.md)。`prod-ai-parser` 只匯入 `prod-photo-resources` 的 `prod-JobServiceFunctionArn`，所以 `prod-photo-resources` 要先存在。
-- **Go 依賴後端的任務服務**：新增或改變任務服務的操作時，先部署 Python 再部署 Go。Go 角色只有寫日誌、呼叫自己、呼叫任務服務與讀取 Anthropic secret 的權限，沒有 S3 權限，所以目前的模板不能搭配 Go 1.0.7 以前的映像。回復的下限見 [`infra/README.md`](../../infra/README.md) 的「回復的下限」。
+- **Go 依賴後端的任務服務**：新增任務服務的操作時，先部署 Python 再部署 Go；要移除操作或舊的寫法時相反（見 [`infra/README.md`](../../infra/README.md) 的「三條發版線的部署順序」）。Go 角色只有寫日誌、呼叫自己、呼叫任務服務與讀取 Anthropic secret 的權限，沒有 S3 權限，所以目前的模板不能搭配早於 Go 1.0.7 的映像（見同一份文件的「回復的下限」）。
 
 ### AI 費用的緊急關閉
 

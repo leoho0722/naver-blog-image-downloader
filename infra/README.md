@@ -69,7 +69,7 @@
   - **並行名額**：任務服務函式和其他函式一樣沒有設保留並行數，帳戶的 10 個名額由所有函式共用。各種操作佔用的名額：
     - 一次一般任務的提交（`POST /api/photos`）佔任務服務 1 個；任務服務在回應之前派送擷取 worker，worker 執行時另佔照片函式 1 個。
     - 一次 AI 提交同時佔 Go 與任務服務各 1 個（`create` 與 `confirm_dispatch` 各呼叫一次，都很短）。
-    - 背景 worker 的 `claim` 與非同步的 `complete`、`fail` 各佔任務服務 1 個。
+    - 背景 worker 的 `claim`、擷取 worker 的 `save_extraction_log`，以及非同步的 `complete`、`fail`，每次呼叫各佔任務服務 1 個。
     - 一次 `POST /api/packages` 在呼叫任務服務的期間佔 2 個（打包服務在等、任務服務在執行），打包 worker 開始時也會再呼叫一次任務服務。
 
     任務服務沒有名額時：API 路由的請求由 API Gateway 回應（見「API 路由一覽」）；打包服務回報可以重試的 `unavailable`，`POST /api/packages` 回 HTTP 503「打包服務忙碌中，請稍後再試。」（要使用者自行重試）；已排入的打包 worker 把打包標成 `failed`，錯誤是同一句訊息，不下載圖片，使用者重新打包即可。
@@ -596,7 +596,7 @@ Backend CD（Python）、Backend Go CD 與 Platform CD 各自獨立、可能同�
   - **移除時順序反過來**：先發 Backend CD 讓 `photo-resources` 停止匯入，確認它的 CD 成功，再發平台線移除 export（export 被匯入時不能移除或改名）。
   - **一次合併同時需要兩個方向時**（例如函式線要改匯入新的 export，同時要移除舊的），拆成「平台 → 函式線 → 平台」三個 PR：先新增新的 export，再讓函式線改匯入，最後移除舊的 export。
   - **export 的「值」要改**（換 bucket、拆成兩個 bucket）不在上面的規則內：export 被匯入時不能修改，而一個 bucket 同時只能屬於一個 stack，所以要重走 2026-12-09 搬移 bucket 時的過渡參數流程：先讓匯入方（現在只有 `photo-resources`）改用參數取得 bucket 名稱，再讓提供方放手（bucket 因刪除政策留在 AWS 上），接著把 bucket 匯入新的 stack 並補上 export，最後讓匯入方改回 `Fn::ImportValue` 並移除過渡用的參數。詳細的步驟與理由見 `openspec/changes/archive/2026-12-09-move-photo-bucket-to-storage-stack/design.md`（實際操作紀錄在同一個資料夾的 `tasks.md`）。
-- **Go 呼叫任務服務的操作：Python 要先於 Go**。`prod-ai-parser` 匯入 `prod-photo-resources` 的 `prod-JobServiceFunctionArn`，Go 也呼叫任務服務的內部操作，所以新增或改變操作時先發 Python，確認 Backend CD 成功後再發 Go。
+- **Go 呼叫任務服務的操作：Python 要先於 Go**。`prod-ai-parser` 匯入 `prod-photo-resources` 的 `prod-JobServiceFunctionArn`，Go 也呼叫任務服務的內部操作，所以新增操作，或讓操作多接受一種寫法時，先發 Python，確認 Backend CD 成功後再發 Go。要移除操作或舊的寫法時相反：Python 先同時接受新舊兩種，等 Go 改用新的並部署成功，再以另一個 PR 從 Python 移除舊的；否則還在執行的 Go 會被任務服務拒絕，AI 提交會失敗。
 - **Python 與 Go 的路由都照這條規則**：路由、整合與 CORS 屬於平台線，處理請求的程式屬於 Python 線或 Go 線。API Gateway 拆成平台線之前，Backend CD 在同一個 run 先更新 `prod-photo-resources`、再更新 `prod-api-gateway`，新增 Python 路由時程式一定先上線；現在不再有這個自動保證：對既有函式新增路由、改整合屬性（payload 格式、逾時）或 CORS 標頭時，匯入的函式 ARN 沒有變，CloudFormation 不會失敗，路由可能比程式先上線（Platform CD 不建置映像，通常會比 Backend CD 先跑完，這是推論，沒有量測）。
   - **新增 Python 路由的做法**：先以一個 PR 加上 handler，並 bump 後端版號（在 `apps/backend` 執行 `uv version --bump minor`，同時更新 `pyproject.toml` 與 `uv.lock`）；合併後確認 Backend CD 成功、`backend-v<新版號>` 的 tag 與 Release 已建立（新程式已經上線）。再以另一個 PR 在 `infra/platform/api-gateway.yaml` 加上路由、整合與呼叫權限，並 bump `infra/platform/VERSION`；合併後確認 Platform CD 成功、`platform-v<新版號>` 的 tag 已建立。Go 的路由一樣，只是第一個 PR bump 的是 `apps/backend-go/VERSION`，確認的是 Backend Go CD。任務服務與打包服務的路由還多一道檢查：模板的路由鍵必須已經在後端的 `_ROUTES` 裡，所以平台 PR 先合併會被合約測試（`route_tables_test.go`）擋下。移除這類路由時，先以平台 PR 拿掉路由並 bump `infra/platform/VERSION`，合併後確認 Platform CD 成功、`platform-v<新版號>` 的 tag 已建立，再以後端 PR 移除對照表的鍵；後端 PR 先合併會被 `test_route_table_template.py` 擋下。兩個比對測試只檢查 main 上的檔案，擋得住合併順序，擋不住部署順序：平台 PR 沒有 bump 版號、或 Platform CD 失敗時，正式環境的 API Gateway 仍有這條路由，這時合併後端 PR，這條路由的每個請求都會回 404「未知的路徑」（只看得到 `http_route_unknown` 紀錄），所以要自己確認平台已部署。
   - **順序錯了的後果**：新增路由時，路由比程式先上線，只是短暫由舊程式回 404；改整合屬性而且需要程式配合時，順序錯的那段時間正式路由會出錯，所以後者更要照順序。
@@ -707,6 +707,8 @@ aws cloudformation delete-change-set --change-set-name <變更集 ARN>
 - **把一種背景工作交給另一支函式**：第一個 PR 讓新的函式處理、把事件改派給它，原本的函式仍保留這種 worker 與需要的權限，用來處理部署當下已經排給它的事件；第二個 PR 才讓原本的函式不再處理，並收回權限。從第一個 PR 的 CD 部署完成起，要等滿原本那支函式的事件最長保留時間（見「非同步呼叫設定」）才合併第二個 PR。太早合併，排隊中的事件會被忽略，只印 `worker_event_ignored`，對應的任務或打包停在 `processing`，到期限才變成失敗。沒有等滿就合併時，事後這樣確認：
   - 列出 `created_at`（UTC 的 Unix 秒數）介於「第二次部署完成的時間減最長保留時間」與「第一次部署完成的時間」之間的任務或打包文件，確認沒有停在 `processing` 或逾時失敗的。範圍用時間算，不要用日期算：往前推可能跨過午夜。
   - 在原本那支函式的日誌群組以 Logs Insights 查 `filter event = "worker_event_ignored"`。
+
+  第一個 PR 部署後又 revert 時也有同樣的損失：已經排給新函式的事件，revert 之後沒有程式處理，對應的任務或打包停在 `processing` 到期限為止，使用者要重新送出。
 - **移除 export**：先讓每個匯入方停止匯入並部署成功，再移除 export。CloudFormation 不允許移除仍被匯入的 export，順序錯了，更新會失敗並回滾。合併前先確認兩個環境都沒有匯入方。`naver-readonly` 沒有 `cloudformation:ListImports` 權限（2026-12-19 實測回 `AccessDenied`），所以兩個環境的做法不同：測試環境直接查；正式環境讀每個 stack 目前部署的模板，export 的名稱只能出現在註解與提供方自己的輸出，不能出現在 `Fn::ImportValue`。
 
   ```bash
@@ -1410,7 +1412,23 @@ aws apigatewayv2 delete-api --api-id "$TEST_API_ID"
 
 測試的 Anthropic secret（`test/` 底下）與 ECR 測試 repository 不屬於這些 stack，不會被刪除，也不需要清除。
 
-這些資源也可能在 stack 沒有被刪除時留下來：用沒有某支函式的舊模板更新 stack，那支函式、角色與日誌群組會被移出 stack 但留在帳戶裡，之後再部署有它的模板會因為名稱重複而失敗。正式環境（`prod-photo-resources-python-packager`、`prod-photo-resources-python-jobs` 開頭的資源）也一樣，用相同的指令換成正式的名稱，由帳戶擁有者以管理身分刪除，先確認每一項都是要清掉的那一個。
+**stack 還在、只有某支函式被移出時，不要用上面整段指令**，它會連還在使用的資源一起刪掉。用沒有打包服務或任務服務的舊模板更新 `<環境>-photo-resources`，那支函式、角色與日誌群組會被移出 stack 但留在帳戶裡，之後再部署有它的模板會因為名稱重複而失敗。這時只刪那一支，正式環境也一樣，由帳戶擁有者以管理身分執行：
+
+```bash
+STACK_NAME=<stack 名稱>
+# 只填被移出 stack 的那一支：<stack 名稱>-python-packager 或 <stack 名稱>-python-jobs
+ORPHAN_NAME=<函式的完整名稱>
+
+# 先確認它已經不屬於這個 stack：沒有任何輸出才繼續
+aws cloudformation describe-stack-resources --stack-name "$STACK_NAME" \
+  --query "StackResources[?PhysicalResourceId=='${ORPHAN_NAME}'].LogicalResourceId" --output text
+
+aws lambda delete-function --function-name "$ORPHAN_NAME"
+# 角色要先刪除內嵌政策才能刪除
+aws iam delete-role-policy --role-name "${ORPHAN_NAME}-role" --policy-name "${ORPHAN_NAME}-policy"
+aws iam delete-role --role-name "${ORPHAN_NAME}-role"
+aws logs delete-log-group --log-group-name "/aws/lambda/${ORPHAN_NAME}"
+```
 
 ### 建立失敗的 stack
 
@@ -1430,7 +1448,7 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 | 回復的對象 | 最早可用的版本 | 原因 |
 | --- | --- | --- |
 | Python（`prod-photo-resources`），取舊 tag 的模板，或用目前的模板搭配舊映像 | `backend-v2.5.0` | 更早的映像和現在的其他元件對不上，三個理由各自成立：（1）API Gateway 直接把 `POST /api/photos` 交給任務服務，但 `backend-v2.4.1` 的任務服務派送的事件只帶 `job_id`，同一個映像的擷取 worker 卻要讀事件裡的 `blog_url`；`backend-v2.4.1` 之前的任務服務沒有這條路由，提交全部回 404。（2）目前模板的照片函式沒有任何 `jobs/*` 權限，更早的擷取 worker 直接讀寫 `jobs/`，會被 S3 以 `AccessDenied` 擋下。（3）`backend-v2.3.2` 之前的任務服務沒有 Go 需要的寫入操作，或不印結果被丟掉的紀錄：AI 提交全部回 503，或付費解析的結果不見了卻查不出來。`backend-v2.5.0` 到 `backend-v3.0.1` 的映像搭配後端 3.0.2 的模板也能執行（讀這幾個 tag 的原始碼確認，沒有實測） |
-| Go（`prod-ai-parser`），取舊 tag 的模板 | `backend-go-v1.0.1`（每個 tag 都可用） | `backend-go-v1.0.7` 以前的模板匯入 `<環境>-PhotoBucketName`（由 `prod-photo-storage` 提供），或以參數取得 bucket 名稱（`backend-go-v1.0.2`，它的正式參數檔有值），都仍然成立 |
+| Go（`prod-ai-parser`），取舊 tag 的模板 | `backend-go-v1.0.1`（每個 tag 的模板都可用） | `backend-go-v1.0.7` 與更早的模板匯入 `<環境>-PhotoBucketName`（由 `prod-photo-storage` 提供），或以參數取得 bucket 名稱（`backend-go-v1.0.2`，它的正式參數檔有值），都仍然成立 |
 | Go（`prod-ai-parser`），用目前的模板搭配舊映像 | `backend-go-v1.0.7` | 更早的映像直接讀寫 `jobs/`，目前的模板已沒有 S3 權限，會因為權限不足而失敗（推論，未實測）。要用更早的映像，必須取那個 tag 的模板，S3 權限才會回來 |
 | 平台的 `prod-api-gateway` | `platform-v1.3.1` | 更早的模板把 `POST /api/photos` 接到照片函式，並匯入 `<環境>-PythonFunctionArn`。後端 3.0.2 起照片函式不處理這條路由，這個 export 也已不存在：部署會因為匯入不到而失敗，就算改成不匯入的寫法，提交也會全部失敗。`platform-v1.3.0` 之前的模板另外還沒有 Web 呼叫的三條路由（查詢任務、送出打包、查詢打包） |
 | 平台的 `prod-photo-storage` | `platform-v1.1.1` | photo-storage 的模板與參數檔從這一版才存在 |
@@ -1443,7 +1461,7 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 **真的要回到後端 3.0.0 以前**（由照片函式處理 `POST /api/photos` 與舊的 `action`）時，要依序三步，每一步都確認部署成功才做下一步。這條路徑沒有實測過：
 
 1. 讓照片函式的程式、權限與 `PythonFunctionArn` export 回到 `backend-v3.0.1` 的狀態，bump 比最新 tag 更新的 patch 後部署。這是後端 3.0.2 的 PR（#184）改掉的內容，但之後的改動和它重疊，不能直接 revert（2026-12-21 試過，`routes/`、`router.py`、`packager/service.py`、`uv.lock` 等檔案會衝突），要手動處理。
-2. 把 `prod-api-gateway` 回復到 `platform-v1.3.0`，並在它的模板加上 `DependsOn`（做法見「平台的緊急回復」），提交才會回到照片函式。第 1 步還沒做就回復平台，會因為匯入不到 `PythonFunctionArn` 而失敗。
+2. 把 `prod-api-gateway` 回復到 `platform-v1.3.0`，並在它的模板加上 `DependsOn`（做法見「平台的緊急回復」），提交才會回到照片函式。第 1 步還沒做就回復平台，會因為匯入不到 `PythonFunctionArn` 而失敗。`main` 也要跟著回到同樣的狀態，否則下一次平台發版會把 `POST /api/photos` 接回任務服務：這要把平台 1.3.1 的 PR（#182）改掉的模板和路由的合約測試一起改回去（合約測試只認得任務服務、打包服務與 Go 三個 export，只改模板 CI 不會通過），但保留 `DependsOn` 與它的測試；它同樣不能直接 revert（2026-12-21 試過，`api_gateway_test.go`、`exports_test.go` 與 `VERSION` 會衝突）。
 3. 最後才回復 Python，仍不能早於 `backend-v2.3.2`（上表 Python 的第 3 個理由）。
 
 ### 標準回復
@@ -1513,7 +1531,7 @@ PROD_EXEC_ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/naver-cfn-exec-prod"
 
 做法與 Python 的緊急回復相同，只是對象換成 `prod-ai-parser`：在使用者同意後，以暫時啟用的 `naver-prod-deployer`，取前一個 `backend-go-v*` tag 的模板與參數檔，用該版映像的 digest（標籤是 `<版號>-<commit 前 12 碼>`，正式 Go repository 保留最近 10 個映像），經正式執行角色更新 `prod-ai-parser`。**不傳 `AnthropicSecretArn`**，沿用 stack 上的現值。`prod-ai-parser` 開啟了 termination protection，它只擋刪除，不影響這裡的更新。Go 依賴後端的任務服務，回復 Go 不需要動後端。
 
-**每個 `backend-go-v*` tag 都可用**（見「回復的下限」），下面的指令取出整個 tag 的 `infra`，可以直接用。也可以用**目前的模板搭配舊映像**，但映像不能早於 `backend-go-v1.0.7`：把指令的模板與參數檔換成目前 `main` 的 `infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json`，`GoImageUri` 用舊映像的 digest。
+**每個 `backend-go-v*` tag 的模板都可用**（見「回復的下限」），下面的指令取出整個 tag 的 `infra`，可以直接用；但那一版的映像要還在 ECR（最近 10 個），已經被清除的版本要走標準回復，由 CD 重新建置。也可以用**目前的模板搭配舊映像**，但映像不能早於 `backend-go-v1.0.7`：把指令的模板與參數檔換成目前 `main` 的 `infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json`，`GoImageUri` 用舊映像的 digest。
 
 ```bash
 # 假設已設定 AWS_PROFILE、AWS_REGION、AWS_ACCOUNT_ID、ECR_REGISTRY、PROD_EXEC_ROLE_ARN、GO_REPOSITORY（見「首次建立 prod-ai-parser」）
@@ -1804,7 +1822,7 @@ repo:<owner>@<ownerId>/<repo>@<repoId>:environment:<production 或 test>
 
 ## 日常觀察
 
-這一節的查詢都用 CloudWatch Logs Insights，要先選對日誌群組：照片函式 `/aws/lambda/<stack 名稱>-python-photo-parser`、任務服務 `/aws/lambda/<stack 名稱>-python-jobs`、打包服務 `/aws/lambda/<stack 名稱>-python-packager`、Go 函式 `/aws/lambda/<stack 名稱>-go-photo-parser`。各紀錄的欄位以印出它的模組說明為準。Go 函式的查詢見 [`apps/backend-go/README.md`](../apps/backend-go/README.md) 的「任務服務客戶端」與「結構化紀錄與用量」。
+這一節的查詢都用 CloudWatch Logs Insights，要先選對日誌群組：照片函式 `/aws/lambda/<stack 名稱>-python-photo-parser`（正式環境是 `/aws/lambda/naver-blog-image-downloader`）、任務服務 `/aws/lambda/<stack 名稱>-python-jobs`、打包服務 `/aws/lambda/<stack 名稱>-python-packager`、Go 函式 `/aws/lambda/<stack 名稱>-go-photo-parser`。各紀錄的欄位以印出它的模組說明為準。Go 函式的查詢見 [`apps/backend-go/README.md`](../apps/backend-go/README.md) 的「任務服務客戶端」與「結構化紀錄與用量」。
 
 ### 期限之後送到的結果會被丟掉
 
