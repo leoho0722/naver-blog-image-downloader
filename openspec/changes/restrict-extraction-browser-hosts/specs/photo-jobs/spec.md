@@ -13,7 +13,7 @@
 
 文章不存在時，擷取任務的 worker SHALL 以 `fail` 結束任務，`result` 的 `failure_category` SHALL 是字串 `article_not_found`，`errors` SHALL 剛好是 `["找不到這篇文章，可能已被刪除，或網址有誤。"]`，`total_images`、`successful_downloads` 與 `failure_downloads` SHALL 是 0，`image_urls` SHALL 是空的。其他任務的 `result` SHALL NOT 帶 `failure_category`。
 
-`GET /api/jobs/{job_id}` 對這種任務的回應，依 `backend-job-service` 需求「The job service answers the job status route」。以同一把 `Idempotency-Key` 重送已經這樣失敗的任務時，兩條提交路由 SHALL 照舊回 HTTP 500 與保存的說明。
+`GET /api/jobs/{job_id}` 對這種任務的回應，依 `backend-job-service` 需求「The job service answers the job status route」。這種任務都已經被 worker 認領，所以以同一把 `Idempotency-Key` 重送時，依 `create` 既有的規則算已受理：兩條提交路由 SHALL 照舊回 HTTP 202 與 `status` `processing`，不再派送 worker，用戶端接著查詢才得到 HTTP 404。
 
 #### Scenario: 兩種任務對不存在的文章有相同的結果
 
@@ -49,9 +49,9 @@
 
 #### Scenario: 重送不存在的文章的任務
 
-- **GIVEN** 一個 `failed` 的任務，`result.failure_category` 是 `article_not_found`
-- **WHEN** 用戶端以同一把 `Idempotency-Key` 與同一篇文章再送一次表列的路由
-- **THEN** 回應是 HTTP 500 與 `{"error": "找不到這篇文章，可能已被刪除，或網址有誤。"}`，沒有派送 worker
+- **GIVEN** worker 認領之後以文章不存在結束的任務：`status` 是 `failed`，`worker_claimed_at` 不是 `null`，`result.failure_category` 是 `article_not_found`
+- **WHEN** 用戶端以同一把 `Idempotency-Key` 與同一篇文章再送一次表列的路由，之後送出 `GET /api/jobs/{job_id}`
+- **THEN** 提交的回應是 HTTP 202，`job_id` 是同一個任務，`status` 是 `processing`；沒有派送 worker，保存的任務不變；查詢的回應是 HTTP 404 與 `找不到這篇文章，可能已被刪除，或網址有誤。`
 
 ##### Example: 重送的路由
 

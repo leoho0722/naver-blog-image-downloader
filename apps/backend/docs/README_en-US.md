@@ -33,7 +33,7 @@ Submitting, querying and packaging each have their own routes. For `POST /api/ph
 │   ├── extraction/             #   Image extraction
 │   │   ├── __init__.py         #     Package description
 │   │   ├── article_page.py     #     Decides whether a frame still shows this article, and whether Naver reported that the article does not exist
-│   │   ├── browser_hosts.py    #     The only domains the browser can reach (naver.com, pstatic.net), the launch argument, and the record of blocked navigations
+│   │   ├── browser_hosts.py    #     The only domains the browser can reach (naver.com, pstatic.net), the launch arguments, and the record of blocked navigations
 │   │   └── naver.py            #     Naver Blog extraction (Playwright, dedup in article order) and the photos worker (claims jobs, publishes results and stores its log through the job service)
 │   ├── packager/               #   Packaging service
 │   │   ├── __init__.py         #     Package marker (empty file)
@@ -184,10 +184,10 @@ Responses:
 
 | Status | Case | Body |
 |--------|------|------|
-| 202 | The job is accepted (newly created and dispatched, or, on a resend, already accepted or already completed) | `{"job_id": "uuid-string", "status": "processing"}`; the deadline of a regular job is the creation time plus 480 seconds |
+| 202 | The job is accepted (newly created and dispatched, or, on a resend, already accepted or already completed; a job that a worker has claimed counts as accepted even if it failed afterwards, so query the job for its result) | `{"job_id": "uuid-string", "status": "processing"}`; the deadline of a regular job is the creation time plus 480 seconds |
 | 400 | The body, the URL or `Idempotency-Key` is invalid | For an invalid body or key: `這次送出的內容無法處理，請重新整理頁面後再試一次。`; for an invalid URL (no `blog_url`, `null`, an empty string, only whitespace, or not meeting the rules above, including a URL with the right host that is not a single article, such as a blog home page): `請貼上單篇 Naver 部落格文章的網址。`; both messages are followed by `（錯誤代碼：N）` (the code table is described in "Request Body Format" above); in none of these cases is a job created, anything written to S3, a worker dispatched or any job operation called |
 | 409 | The same key is already bound to a different job, or has already been used for another article | `這次送出與先前的請求衝突，請重新送出一次。` or `這次送出與先前另一篇文章的請求衝突，請重新送出一次。` |
-| 500 | On a resend, the job has already failed (or expired), or, on a first submission, the dispatch was definitely rejected and the job was marked failed | The failure message stored with the job; if there is none, `照片擷取失敗，請稍後再重新提交。` |
+| 500 | On a resend, the job has already failed (or expired) and no worker ever claimed it, or, on a first submission, the dispatch was definitely rejected and the job was marked failed | The failure message stored with the job; if there is none, `照片擷取失敗，請稍後再重新提交。` |
 | 503 | The job service returned another error code; the dispatch outcome is unknown; or, on a resend (the same key already created a job earlier), the dispatch was definitely rejected (since backend 3.0.1). In the last two cases the job stays in processing, and sending the same key again dispatches it again | `服務暫時忙碌，請稍後再試一次。` |
 
 Every body except the 202 is `{"error": "<message>"}`. If the job service itself ends with a function error (for example `EXTRACTION_FUNCTION_NAME` is not set), API Gateway returns 500; if the job service itself has no concurrency available (Lambda rejects the invocation), the code never runs and API Gateway returns 503 instead, not the busy message in the table above (see "`POST /api/photos` — Submit an Article URL" above). If the job service had already created a job before it failed, resending the same key returns the result of the original job and never creates a duplicate; the Web app does not resend automatically after a 500 (it resends with the same key only after a network error, a timeout, or a 502, 503 or 504), and a manual resubmission generates a new key, so a second job is created and the article is extracted again (an accepted trade-off).
@@ -262,7 +262,7 @@ Response (the article does not exist, HTTP 404, since backend 3.2.0; the same fo
 }
 ```
 
-Tell the two kinds of 404 apart by `status`: when the article does not exist, the body has `status: "failed"` and `result`; the job has ended, and querying again gives the same answer. When the job does not exist, the body is only `{"error": "任務不存在"}` ("the job does not exist"). Resending such a job with the same `Idempotency-Key` to `POST /api/photos` still returns HTTP 500 with the same message.
+Tell the two kinds of 404 apart by `status`: when the article does not exist, the body has `status: "failed"` and `result`; the job has ended, and querying again gives the same answer. When the job does not exist, the body is only `{"error": "任務不存在"}` ("the job does not exist"). Resending such a job to `POST /api/photos` with the same `Idempotency-Key` returns HTTP 202, because a worker has already claimed the job, and does not extract the article again; querying the job afterwards still returns 404.
 
 ### Image Packaging: `POST /api/packages` and `GET /api/packages/{package_id}`
 

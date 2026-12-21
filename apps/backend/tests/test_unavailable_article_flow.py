@@ -10,6 +10,7 @@ import importlib
 import io
 import os
 import unittest
+from collections.abc import Iterator
 from unittest import mock
 
 from browser_fakes import FakeSyncPlaywright, FrameKind, PageBehavior, PageDialog, PageResponse
@@ -23,6 +24,8 @@ REAL_EXTRACTION = naver_module.download_images_from_naver_blog
 
 # 測試用的任務 ID
 JOB_ID = "00000000-0000-4000-8000-000000000011"
+# 任務文件在 S3 的位置
+JOB_KEY = f"jobs/{JOB_ID}/{JOB_ID}_results.json"
 # 測試用的文章網址
 BLOG_URL = "https://blog.naver.com/user/1"
 # 文章內容所在的 iframe 載入的網址
@@ -76,6 +79,43 @@ OTHER_FAILURE_CASES = {
 }
 
 
+@contextlib.contextmanager
+def real_extraction_in(behavior: PageBehavior) -> Iterator[None]:
+    """這段期間執行真正的擷取函式，瀏覽器換成依 behavior 反應的假 Playwright；印出的紀錄丟掉
+
+    Args:
+        behavior: 假頁面要做出的反應
+    """
+    with (
+        mock.patch.object(naver_module, "download_images_from_naver_blog", REAL_EXTRACTION),
+        mock.patch.object(naver_module, "sync_playwright", FakeSyncPlaywright(behavior)),
+        mock.patch.dict(os.environ),
+        contextlib.redirect_stdout(io.StringIO()),
+    ):
+        yield
+
+
+def query_job(backend: Backend) -> dict:
+    """送出 GET /api/jobs/{job_id}，查詢測試用的任務
+
+    Args:
+        backend: 接上替身的後端
+
+    Returns:
+        API Gateway 回應
+    """
+    return backend.handle_event_at(
+        Entry.JOB_SERVICE,
+        api_request(
+            None,
+            path=f"/api/jobs/{JOB_ID}",
+            method="GET",
+            route_key="GET /api/jobs/{job_id}",
+            path_parameters={"job_id": JOB_ID},
+        ),
+    )
+
+
 class UnavailableArticleFlowTest(unittest.TestCase):
     """擷取 worker 處理看不到的文章之後，任務怎麼保存、查詢怎麼回應"""
 
@@ -94,7 +134,7 @@ class UnavailableArticleFlowTest(unittest.TestCase):
         """
         backend: Backend = install_backend_fakes(self)
         backend.s3.seed_json(
-            f"jobs/{JOB_ID}/{JOB_ID}_results.json",
+            JOB_KEY,
             {
                 "job_id": JOB_ID,
                 "status": "processing",
@@ -105,26 +145,12 @@ class UnavailableArticleFlowTest(unittest.TestCase):
                 "expires_at": NOW + 480,
             },
         )
-        with (
-            mock.patch.object(naver_module, "download_images_from_naver_blog", REAL_EXTRACTION),
-            mock.patch.object(naver_module, "sync_playwright", FakeSyncPlaywright(behavior)),
-            mock.patch.dict(os.environ),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
+        with real_extraction_in(behavior):
             backend.handle_event({"_async_worker": True, "_worker_type": "photos", "job_id": JOB_ID}, lambda_context())
             # fail 是非同步呼叫，要交給任務服務的入口，任務才會真的被寫成 failed
             backend.run_dispatched_workers()
-            response = backend.handle_event_at(
-                Entry.JOB_SERVICE,
-                api_request(
-                    None,
-                    path=f"/api/jobs/{JOB_ID}",
-                    method="GET",
-                    route_key="GET /api/jobs/{job_id}",
-                    path_parameters={"job_id": JOB_ID},
-                ),
-            )
-        return backend.s3.read_json(f"jobs/{JOB_ID}/{JOB_ID}_results.json"), response
+            response = query_job(backend)
+        return backend.s3.read_json(JOB_KEY), response
 
     # spectra-scenario: photo-jobs / 兩種任務對不存在的文章有相同的結果
     # spectra-scenario: photo-jobs / 兩種任務對不存在的文章有相同的結果 / 不存在的文章
@@ -157,6 +183,35 @@ class UnavailableArticleFlowTest(unittest.TestCase):
                         "error": ARTICLE_NOT_FOUND_MESSAGE,
                     },
                 )
+
+    # spectra-scenario: photo-jobs / 重送不存在的文章的任務
+    # spectra-scenario: photo-jobs / 重送不存在的文章的任務 / 重送的路由
+    def test_answer_202_when_resubmitting_a_job_whose_article_does_not_exist(self):
+        """文章不存在的任務重送：worker 認領過就算已受理，提交回 202，不再派送也不改寫任務，接著查詢才是 404
+
+        從提交開始走完整條路，任務的狀態由程式自己寫出來，不手工準備（AI 任務那一列由 Go 的測試涵蓋）。
+        """
+        backend: Backend = install_backend_fakes(self)
+        submission = {"blog_url": BLOG_URL}
+        headers = {"Idempotency-Key": JOB_ID}
+        with real_extraction_in(MISSING_ARTICLE_CASES["部落格不存在，文章頁回 404"]):
+            backend.request(submission, headers=headers)
+            backend.run_dispatched_workers()
+            stored_job = backend.s3.read_json(JOB_KEY)
+            invocation_count = len(backend.lambda_client.invocations)
+
+            resubmitted = backend.request(submission, headers=headers)
+            queried = query_job(backend)
+
+        self.assertEqual(stored_job["status"], "failed")
+        self.assertEqual(stored_job["result"]["failure_category"], "article_not_found")
+        self.assertIsNotNone(stored_job["worker_claimed_at"])
+        self.assertEqual(resubmitted["statusCode"], 202)
+        self.assertEqual(response_body(resubmitted), {"job_id": JOB_ID, "status": "processing"})
+        self.assertEqual(len(backend.lambda_client.invocations), invocation_count, "重送不該再派送 worker")
+        self.assertEqual(backend.s3.read_json(JOB_KEY), stored_job, "保存的任務不該被改寫")
+        self.assertEqual(queried["statusCode"], 404)
+        self.assertEqual(response_body(queried)["error"], ARTICLE_NOT_FOUND_MESSAGE)
 
     # spectra-scenario: photo-jobs / 其他失敗不當成文章不存在
     # spectra-scenario: photo-jobs / 其他失敗不當成文章不存在 / 不算不存在的情況

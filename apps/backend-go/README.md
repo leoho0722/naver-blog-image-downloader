@@ -263,7 +263,7 @@ worker 收到事件後（事件只帶 `_worker_type` 與 `job_id`，文章網址
 | `extraction_deadline` | 解析期限已到 | AI 解析逾時，請重新提交文章。 |
 | `other` | 其他尚未歸類的失敗（紀錄等級為 ERROR，值得留意） | AI 解析失敗，請稍後重新提交文章。 |
 
-`article_not_found` 是唯一也寫進任務結果的分類：送出的 `result` 多一個 `failure_category: "article_not_found"`，`GET /api/jobs/{job_id}` 依它回 HTTP 404；其他分類的結果沒有這個欄位，查詢回 HTTP 500。以同一把 `Idempotency-Key` 重送已經失敗的任務時，不論哪一種分類，`POST /api/photos/agent` 都回 HTTP 500 與保存的說明。
+`article_not_found` 是唯一也寫進任務結果的分類：送出的 `result` 多一個 `failure_category: "article_not_found"`，`GET /api/jobs/{job_id}` 依它回 HTTP 404；其他分類的結果沒有這個欄位，查詢回 HTTP 500。這些失敗都發生在 worker 認領之後，所以以同一把 `Idempotency-Key` 重送時，不論哪一種分類，`POST /api/photos/agent` 都回 HTTP 202，不重新解析；結果要查詢任務才知道。
 
 ## 解析流程
 
