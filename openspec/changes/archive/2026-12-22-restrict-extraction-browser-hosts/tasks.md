@@ -124,8 +124,12 @@
     - 以同一把 `Idempotency-Key` 重送 6 個文章不存在的任務，都回 202、接著查詢仍是 404。和 spec 原本寫的「回 500」不同，原因與更正見「變更紀錄」。
     - AI 函式的日誌（唯讀身分查詢）：三個不存在的文章都有 `parse_failed`，沒有 `model_call`；只有正常文章那個任務有 1 筆 `model_call`。
   - `infra/README.md` 的查詢改用 `main_frame = 1`，不依賴 JSON 的空白格式。以測試環境的 3 筆紀錄確認：`main_frame = 0` 和原本比對文字的寫法查到相同的 3 筆；把同一批紀錄的 `false` 換成 `true` 再解析，值是 `1`，`= 1` 查到 3 筆。
+    - 最後一版（commit `905671d`，搬動 `first_error_message`）以 Deploy Test（run 50836295876）重新部署後複驗 4 個任務：`edament/224238392216` 23 張、`ecopiagp/221501832866` 404（4.27 秒）、`korailblog/10147348429` 500、AI 任務 `afreecatvblog/222091129181` 404，說明都和上表相同。
 
-- [ ] 6.3 [after: 6.2] 正式環境確認：PR 合併後，Backend CD 與 Backend Go CD 都成功並建立 `backend-v3.2.0` 與 `backend-go-v1.1.0` tag；以一般任務送出 6.2 的兩篇正常文章與一篇不存在的文章，結果和測試環境相同；再以 Claude in Chrome 在正式網站送出那篇不存在的文章，確認畫面顯示「找不到這篇文章，可能已被刪除，或網址有誤。」。驗證：兩個 CD 的 run、tag、三個任務的結果與畫面截圖記在這個任務下方。
+- [x] 6.3 [after: 6.2] 正式環境確認：PR 合併後，Backend CD 與 Backend Go CD 都成功並建立 `backend-v3.2.0` 與 `backend-go-v1.1.0` tag；以一般任務送出 6.2 的兩篇正常文章與一篇不存在的文章，結果和測試環境相同；再以 Claude in Chrome 在正式網站送出那篇不存在的文章，確認畫面顯示「找不到這篇文章，可能已被刪除，或網址有誤。」。驗證：兩個 CD 的 run、tag、三個任務的結果與畫面截圖記在這個任務下方。
+    - PR #230 於 2026-12-22 合併（`ebaf8f8`）。Backend CD（run 50841175252）與 Backend Go CD（run 50841252626）都成功，`backend-v3.2.0` 與 `backend-go-v1.1.0` tag 已建立。
+    - 正式環境的一般任務：`14bogang/224508317507` 200 `completed`、12 張、10.91 秒；`edament/224238392216` 200 `completed`、23 張、7.69 秒；`ecopiagp/221501832866` 404 與文章不存在的說明、4.22 秒。結果和測試環境相同。照片函式的日誌沒有錯誤，也沒有 `extraction_navigation_blocked`。
+    - 以 Claude in Chrome 在正式網站（Web 1.9.3）送出 `ecopiagp/221501832866`：畫面顯示「找不到這篇文章，可能已被刪除，或網址有誤。」，可以直接再送出其他網址。截圖附在對話裡，沒有放進 repo。
 
 ## 變更紀錄
 
