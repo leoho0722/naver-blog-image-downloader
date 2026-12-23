@@ -92,7 +92,7 @@ type sharedBlogURLCaseFile struct {
 }
 
 // loadSharedBlogURLCases 讀取 Python、Go 與 Web 共用的文章網址案例，依檔案順序回傳。
-// 檔案讀不到、格式不對 (含多餘的欄位或資料)、沒有任何案例或 input 重複時都讓測試失敗，確保三邊用的是同一份資料。
+// 檔案讀不到、格式不對 (含多餘的欄位或資料)、沒有任何案例、input 或 note 重複，或 note 不是英文短句時都讓測試失敗，確保三邊用的是同一份資料。
 func loadSharedBlogURLCases(t testing.TB) []sharedBlogURLCase {
 	t.Helper()
 	path := filepath.Join("..", "..", "contracts", "job", "blog_urls.json")
@@ -114,11 +114,20 @@ func loadSharedBlogURLCases(t testing.TB) []sharedBlogURLCase {
 		t.Fatal("共用文章網址案例檔沒有任何案例")
 	}
 	seen := make(map[string]bool, len(file.Cases))
+	seenNotes := make(map[string]bool, len(file.Cases))
 	for index, item := range file.Cases {
 		if seen[item.Input] {
 			t.Fatalf("共用文章網址案例的 input 重複 (第 %d 筆)：%q", index, item.Input)
 		}
 		seen[item.Input] = true
+		// note 是 Web 測試的子測試名稱，重複或空白時看不出是哪一筆失敗；規定用英文短句，所以只能有可顯示的 ASCII 字元。
+		if seenNotes[item.Note] {
+			t.Fatalf("共用文章網址案例的 note 重複 (第 %d 筆)：%q", index, item.Note)
+		}
+		seenNotes[item.Note] = true
+		if strings.TrimSpace(item.Note) == "" || strings.ContainsFunc(item.Note, func(char rune) bool { return char < ' ' || char > '~' }) {
+			t.Fatalf("共用文章網址案例的 note 必須是英文短句 (第 %d 筆)：%q", index, item.Note)
+		}
 	}
 	return file.Cases
 }

@@ -12,10 +12,12 @@ S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS；斷言回應�
 """
 
 import contextlib
+import importlib.util
 import io
 import json
 import unittest
 from pathlib import Path
+from types import ModuleType
 from unittest import mock
 
 from flow_fakes import api_request, event_json_lines, response_body
@@ -32,6 +34,9 @@ from submission_request_errors import (
 SHARED_SUBMISSION_REQUEST_ERRORS_PATH = (
     Path(__file__).resolve().parents[3] / "contracts" / "job" / "submission_request_errors.json"
 )
+
+# 產生共用檔的腳本；contracts/ 不是 Python 套件，所以依路徑載入
+GENERATOR_PATH = SHARED_SUBMISSION_REQUEST_ERRORS_PATH.parent / "scripts" / "generate_submission_request_errors.py"
 
 # 查不到代碼時，應該回傳的說明文字：逐字寫出，不從被測模組取得
 UNKNOWN_CODE_MEANING = "未知的錯誤代碼"
@@ -69,6 +74,39 @@ def load_shared_cases() -> list[dict]:
     """
     shared_file = json.loads(SHARED_SUBMISSION_REQUEST_ERRORS_PATH.read_text(encoding="utf-8"))
     return shared_file["cases"]
+
+
+def load_generator() -> ModuleType:
+    """依路徑載入產生共用檔的腳本，回傳模組物件"""
+    module_spec = importlib.util.spec_from_file_location("generate_submission_request_errors", GENERATOR_PATH)
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    return module
+
+
+def source_spec_path(generator: ModuleType) -> Path:
+    """找出這個需求目前以哪份 spec 為準：還沒封存的 change 改了它就用那份 delta spec，否則用主 spec"""
+    changes = generator.REPOSITORY_ROOT / "openspec" / "changes"
+    for path in sorted(changes.glob("*/specs/photo-jobs/spec.md")):
+        if generator.REQUIREMENT_HEADING in path.read_text(encoding="utf-8").splitlines():
+            return path
+    return generator.DEFAULT_SPEC_PATH
+
+
+class SharedFileMatchesSpecTests(unittest.TestCase):
+    """共用檔和 spec 一致：檔案等於產生器從 spec 產生的內容，本文裡也沒有真正的代理字元"""
+
+    def test_the_shared_file_is_what_the_generator_produces(self):
+        """逐字元比對；不同時照 contracts/job/README.md 的指令重新產生，不要手改 JSON"""
+        generator = load_generator()
+        expected = generator.generate(source_spec_path(generator))
+        self.assertEqual(SHARED_SUBMISSION_REQUEST_ERRORS_PATH.read_text(encoding="utf-8"), expected)
+
+    def test_no_body_holds_a_real_surrogate(self):
+        """本文只能有代理字元的跳脫寫法，不能有真正的代理字元，否則兩個後端讀到的不是同一段文字"""
+        for case in load_shared_cases():
+            with self.subTest(name=case["name"]):
+                self.assertFalse(any("\ud800" <= character <= "\udfff" for character in case["body"]))
 
 
 class SubmissionRequestErrorCodeTableTests(unittest.TestCase):

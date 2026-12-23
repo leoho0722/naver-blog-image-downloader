@@ -3,8 +3,9 @@
 範例檔之後也給 Go 的客戶端測試共用，這個檔案確認任務服務的實際行為與範例相符：
 - 每個範例都用全新的替身後端執行：先保存 stored（null 代表不保存），把現在時間固定在 now，再呼叫任務服務的入口；
   回應經過 JSON 來回後要等於 response，保存的任務要等於 stored_after（null 代表 S3 裡沒有這個任務）
-- 每個寫入操作（包括 save_extraction_log）、必須出現的錯誤代號，以及帶 parser 為 regular 的 create 與 claim，
+- 每個寫入操作（包括 save_extraction_log）、必須出現的錯誤代號、提交的每一種下一步（next），以及帶 parser 為 regular 的 create 與 claim，
   都至少要有一個範例；少了就失敗，並列出缺少的名稱
+- 提交、確認派送、認領與寫回四個範例能在同一個任務上依序執行，最後得到完成的任務
 """
 
 import contextlib
@@ -16,25 +17,13 @@ from flow_fakes import freeze_time
 from flow_wiring import SHARED_JOB_OPERATIONS_PATH, install_backend_fakes, job_service_context, load_shared_job_cases
 
 import job_service_app
-from data_models import JobServiceErrorCode, JobServiceOperation
+from data_models import JobServiceErrorCode, JobServiceOperation, JobSubmissionNext
 
-# 任務服務的七個寫入操作（data_models.JobServiceOperation 的成員）：每一個都必須至少有一個範例
-WRITE_OPERATIONS = (
-    # 提交：任務不存在就建立，已存在就依重送規則回傳下一步
-    JobServiceOperation.CREATE,
-    # 記錄背景 worker 已受理派送
-    JobServiceOperation.CONFIRM_DISPATCH,
-    # 派送被確定拒絕，任務改成失敗
-    JobServiceOperation.REJECT_DISPATCH,
-    # worker 認領任務，同一個任務只能認領一次
-    JobServiceOperation.CLAIM,
-    # worker 寫回解析完成的結果
-    JobServiceOperation.COMPLETE,
-    # worker 寫回失敗的結果，或回報解析逾時
-    JobServiceOperation.FAIL,
-    # 替認領任務的擷取 worker 保存擷取 log
-    JobServiceOperation.SAVE_EXTRACTION_LOG,
-)
+# 不放進共用範例的操作：get_packageable 只讀任務、不寫入，只有打包服務會呼叫
+OPERATIONS_WITHOUT_EXAMPLES = frozenset({JobServiceOperation.GET_PACKAGEABLE})
+
+# 每一個寫入操作都必須至少有一個範例；由列舉推導，之後新增操作時會自動要求範例
+WRITE_OPERATIONS = tuple(operation for operation in JobServiceOperation if operation not in OPERATIONS_WITHOUT_EXAMPLES)
 
 # 必須帶 parser 為 regular 的 create 與 claim 範例：一般任務也要經共用範例，Python 的任務服務與 Go 的測試才會一起決定怎麼處理
 REGULAR_PARSER_OPERATIONS = (
@@ -44,25 +33,19 @@ REGULAR_PARSER_OPERATIONS = (
     JobServiceOperation.CLAIM,
 )
 
-# 每個寫入操作與這些錯誤代號（data_models.JobServiceErrorCode 的成員）都要有範例；unavailable 除外，
-# 它要讓同一個任務連續被搶先寫入才會出現，依 spec 不放範例，由 test_job_service_writes.py 涵蓋
-REQUIRED_ERROR_CODES = (
-    # 請求與已保存的任務不符
-    JobServiceErrorCode.CONFLICT,
-    # 任務已經結束（已完成或已失敗），不能再認領或寫入結果
-    JobServiceErrorCode.NOT_PROCESSING,
-    # 任務已被其他 worker 認領
-    JobServiceErrorCode.ALREADY_CLAIMED,
-    # 任務不是由這個認領代號認領，不能寫回結果
-    JobServiceErrorCode.CLAIM_MISMATCH,
-    # 任務已逾期，已收斂成逾時失敗
-    JobServiceErrorCode.EXPIRED,
-    # 任務不存在
-    JobServiceErrorCode.NOT_FOUND,
-    # 任務資料格式錯誤，無法判斷是否逾期
-    JobServiceErrorCode.MALFORMED,
-    # 內部請求無法辨識（欄位缺少或格式不對）
-    JobServiceErrorCode.BAD_REQUEST,
+# 不放進共用範例的錯誤代號：unavailable 要讓同一個任務連續被搶先寫入才會出現，依 spec 不放範例，由 test_job_service_writes.py 涵蓋；
+# not_ready 只有 get_packageable 會回
+ERROR_CODES_WITHOUT_EXAMPLES = frozenset({JobServiceErrorCode.UNAVAILABLE, JobServiceErrorCode.NOT_READY})
+
+# 必須出現在範例裡的錯誤代號；由列舉推導，之後新增代號時會自動要求範例
+REQUIRED_ERROR_CODES = tuple(code for code in JobServiceErrorCode if code not in ERROR_CODES_WITHOUT_EXAMPLES)
+
+# 一個任務從提交到完成會經過的範例，依序執行；四個範例用同一個任務 ID，now 由早到晚
+COMPLETE_JOB_FLOW = (
+    "create_new_job",
+    "confirm_dispatch_records_acceptance",
+    "claim_new_job",
+    "complete_stores_result",
 )
 
 
@@ -72,25 +55,32 @@ def load_examples() -> list[dict]:
 
 
 def missing_coverage(examples: list[dict]) -> list[str]:
-    """找出範例裡缺少的寫入操作、必須出現的錯誤代號與一般任務的範例，回傳排序後的名稱清單；沒有缺少時是空清單
+    """找出範例裡缺少的寫入操作、必須出現的錯誤代號、提交的下一步與一般任務的範例，回傳排序後的名稱清單；沒有缺少時是空清單
 
-    寫入操作看每個範例的 op；錯誤代號只看回應的 ok 是 false 時 error.code；
+    寫入操作看每個範例的 op；錯誤代號只看回應的 ok 是 false 時 error.code；提交的下一步只看回應的 ok 是 true 時的 next；
     一般任務的範例看 create 與 claim 的請求，parser 是不是 "regular"。
-    名稱用字串值，例如少了 claim 的範例時回傳 ["claim"]；少了帶 regular 的 create 範例時回傳 ["create:regular"]。
+    名稱用字串值，例如少了 claim 的範例時回傳 ["claim"]；少了帶 regular 的 create 範例時回傳 ["create:regular"]；
+    少了下一步是 failed 的範例時回傳 ["next:failed"]。
 
     Args:
         examples (list[dict]): 範例清單，每筆至少有 op、request 與 response
 
     Returns:
-        list[str]: 缺少的操作、錯誤代號與一般任務範例的名稱，已排序
+        list[str]: 缺少的操作、錯誤代號、下一步與一般任務範例的名稱，已排序
     """
     covered_operations = {example["op"] for example in examples}
     covered_codes = {
         example["response"]["error"]["code"] for example in examples if example["response"].get("ok") is False
     }
+    covered_next = {
+        example["response"]["next"]
+        for example in examples
+        if example["response"].get("ok") is True and "next" in example["response"]
+    }
     regular_operations = {example["op"] for example in examples if example["request"].get("parser") == "regular"}
     missing = [operation.value for operation in WRITE_OPERATIONS if operation.value not in covered_operations]
     missing += [code.value for code in REQUIRED_ERROR_CODES if code.value not in covered_codes]
+    missing += [f"next:{step.value}" for step in JobSubmissionNext if step.value not in covered_next]
     missing += [
         f"{operation.value}:regular"
         for operation in REGULAR_PARSER_OPERATIONS
@@ -125,6 +115,35 @@ class JobOperationContractsTest(unittest.TestCase):
                     self.assertNotIn(key, backend.s3.objects)
                 else:
                     self.assertEqual(backend.s3.read_json(key), example["stored_after"])
+
+    def test_run_one_job_through_the_examples_in_order(self):
+        """依序執行提交、確認派送、認領與寫回：每一步都接著前一步保存的任務，最後得到完成的任務"""
+        examples = {example["name"]: example for example in load_examples()}
+        backend = install_backend_fakes(self)
+        job_id = examples[COMPLETE_JOB_FLOW[0]]["request"]["job_id"]
+        for name in COMPLETE_JOB_FLOW:
+            example = examples[name]
+            with self.subTest(name=name):
+                self.assertEqual(example["request"]["job_id"], job_id)
+                freeze_time(self, example["now"])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    response = job_service_app.lambda_handler(example["request"], job_service_context())
+                self.assertIs(response["ok"], True)
+                self.assertEqual(response.get("next"), example["response"].get("next"))
+                self.assertEqual(response["job"]["status"], example["response"]["job"]["status"])
+        # complete_stores_result 的起點沒有派送確認時間，這裡真的確認過，所以只差這一個欄位
+        confirmed_at = examples["confirm_dispatch_records_acceptance"]["now"]
+        self.assertEqual(
+            backend.s3.read_json(f"jobs/{job_id}/{job_id}_results.json"),
+            examples["complete_stores_result"]["stored_after"] | {"dispatch_confirmed_at": confirmed_at},
+        )
+
+    def test_report_a_missing_next_value(self):
+        """拿掉回某個下一步的所有範例時，缺少清單要列出它；每一種下一步都試一次"""
+        for step in JobSubmissionNext:
+            with self.subTest(next=step.value):
+                remaining = [example for example in load_examples() if example["response"].get("next") != step.value]
+                self.assertIn(f"next:{step.value}", missing_coverage(remaining))
 
     def test_name_every_example_uniquely(self):
         """每個範例的 name 都是非空字串，而且彼此不重複；名稱重複時，失敗訊息就分不出是哪一個範例"""
