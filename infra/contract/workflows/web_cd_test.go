@@ -658,7 +658,7 @@ func webCDRunDeclareScript(t *testing.T, bash, script string) (scriptResult, str
 		t.Fatalf("建立 GITHUB_OUTPUT 的檔案失敗：%v", err)
 	}
 	env := append(isolatedEnv(root, home), "GITHUB_OUTPUT="+outputPath)
-	output, err := runCommand(t.Context(), defaultCommandLimits, work, env, bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+	output, err := runCommand(t.Context(), defaultCommandLimits, work, env, bash, githubDefaultShellFlag, scriptPath)
 	if err != nil {
 		t.Fatalf("執行 %s 來跑步驟 %q 失敗：%v\n標準輸出：%s\n標準錯誤：%s", bash, webCDDeclareStepName, err, output.Stdout, output.Stderr)
 	}

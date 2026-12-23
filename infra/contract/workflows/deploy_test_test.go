@@ -803,6 +803,10 @@ func TestDeployTestValidatedStackVariables(t *testing.T) {
 			t.Errorf("%s 可用來指定 --stack-name 的變數必須是 $STACK_NAME，實際是 %q", backendDeployWorkflowFile, variable)
 		}
 		for _, command := range findCommands(script, "aws", "cloudformation") {
+			if len(command) < 3 {
+				t.Errorf("%s 有一行 aws cloudformation 沒有寫子指令：%q", backendDeployWorkflowFile, command)
+				continue
+			}
 			subcommands = append(subcommands, command[2])
 		}
 	}

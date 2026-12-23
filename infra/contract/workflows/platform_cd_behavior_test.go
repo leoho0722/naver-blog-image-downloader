@@ -20,7 +20,7 @@ import (
 //
 // 做法 (和 image_inputs_behavior_test.go 一樣，用同一個 runCommand 與 isolatedEnv)：
 //   - 從 deploy-component.yml 的 deploy job 取出更新 stack 的步驟 (含唯一一個 aws cloudformation deploy 的步驟)，寫成檔案，
-//     以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行；
+//     以 GitHub 在步驟沒有寫 shell 時使用的 bash -e 執行；
 //   - stacks 輸入使用 Platform CD 呼叫端真正傳入的清單；
 //   - 不連 AWS：在暫存目錄放一個假的 aws 指令並排在 PATH 最前面，它只把每次呼叫的 --stack-name 記錄到檔案，
 //     指定的 stack 就以結束碼 1 結束，其他 stack 以結束碼 0 結束；
@@ -108,7 +108,7 @@ func runPlatformStackUpdate(t *testing.T, bash string, step stepView, stacks, fa
 		fakeAWSCallLogEnv+"="+logPath,
 		fakeAWSFailStackEnv+"="+failStack,
 	)
-	output, err := runCommand(t.Context(), defaultCommandLimits, work, scriptEnv, bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+	output, err := runCommand(t.Context(), defaultCommandLimits, work, scriptEnv, bash, githubDefaultShellFlag, scriptPath)
 	if err != nil {
 		t.Fatalf("執行 %s 來跑步驟 %q 失敗：%v\n標準輸出：%s\n標準錯誤：%s", bash, step.Name, err, output.Stdout, output.Stderr)
 	}

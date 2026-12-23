@@ -34,7 +34,7 @@ import (
 //     在 GitHub 上會失敗或算出不同的數字，在這個臨時 repo 裡也一樣，測試才抓得到；
 //   - 步驟 env 的值由測試直接給定 (${{ }} 運算式只有 GitHub 會展開)，而且 env 的鍵必須和 workflow 步驟宣告的剛好相同，
 //     之後有人替步驟新增環境變數時，測試會立刻失敗，不會拿缺值的環境變數跑過；
-//   - 以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行腳本檔；
+//   - 以 GitHub 在步驟沒有寫 shell 時使用的 bash -e 執行腳本檔；
 //   - 逾時與卡住的處理 (見 runCommand)：每個指令 (git 與 bash) 都加入一個由測試先啟動、不會自己結束的「監督行程」所在的行程群組 (見 process_group_unix_test.go 的 processGroup)，
 //     逾時 (scriptTimeout) 時殺掉整個群組，不只殺掉直接啟動的那一個，
 //     並限制等待輸出管線的時間 (pipeCloseDelay)，所以子行程留在背景佔住輸出管線時，測試不會一直等到它自己結束；
@@ -601,7 +601,7 @@ func (f *repoFixture) runStep(step stepView, env map[string]string, pathPrefix s
 	for _, name := range slices.Sorted(maps.Keys(env)) {
 		scriptEnv = append(scriptEnv, name+"="+env[name])
 	}
-	output, err := runCommand(f.t.Context(), defaultCommandLimits, f.clone, scriptEnv, f.tools.bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+	output, err := runCommand(f.t.Context(), defaultCommandLimits, f.clone, scriptEnv, f.tools.bash, githubDefaultShellFlag, scriptPath)
 	if err != nil {
 		f.t.Fatalf("執行 %s 來跑步驟 %q 失敗：%v\n標準輸出：%s\n標準錯誤：%s", f.tools.bash, step.Name, err, output.Stdout, output.Stderr)
 	}

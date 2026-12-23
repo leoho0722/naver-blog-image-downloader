@@ -79,7 +79,7 @@ func runStackExistsStep(t *testing.T, bash string, step stepView, stepEnv, statu
 	for name, value := range stepEnv {
 		scriptEnv = append(scriptEnv, name+"="+value)
 	}
-	output, err := runCommand(t.Context(), defaultCommandLimits, work, scriptEnv, bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+	output, err := runCommand(t.Context(), defaultCommandLimits, work, scriptEnv, bash, githubDefaultShellFlag, scriptPath)
 	if err != nil {
 		t.Fatalf("執行 %s 來跑步驟 %q 失敗：%v", bash, step.Name, err)
 	}

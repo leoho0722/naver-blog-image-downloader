@@ -19,7 +19,7 @@ import (
 // 看不出腳本實際跑起來，版號檔被 sed 誤讀時是不是真的失敗，工作目錄裡的 tomllib.py 是不是真的不會被載入，其他格式是不是真的不執行 python3。
 //
 // 做法 (和 platform_cd_behavior_test.go 一樣，用同一個 runCommand 與 isolatedEnv)：
-//   - 從 deploy-component.yml 的 build job 依步驟名稱取出 run 腳本，寫成檔案，以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行；
+//   - 從 deploy-component.yml 的 build job 依步驟名稱取出 run 腳本，寫成檔案，以 GitHub 在步驟沒有寫 shell 時使用的 bash -e 執行；
 //   - 在全新的暫存目錄裡建立版號檔，腳本以這個暫存目錄當工作目錄 (和 GitHub 在 repo 根目錄執行相同)，不會碰到真正的 repo；
 //   - 步驟的 env 鍵必須和 workflow 宣告的剛好相同 (見 pyprojectCrossCheckEnv)，之後有人替步驟新增環境變數時，測試會立刻失敗，不會拿缺值的環境變數跑過；
 //   - 步驟拿到的 SED_VERSION 不是測試自己寫的字串：先從版號步驟 (Extract version and check release tag) 取出真正的 read_version 函式，
@@ -126,7 +126,7 @@ func runCrossCheck(t *testing.T, bash string, run crossCheckRun) crossCheckOutco
 		scriptEnv = append(scriptEnv, name+"="+run.env[name])
 	}
 
-	output, err := runCommand(t.Context(), defaultCommandLimits, work, scriptEnv, bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+	output, err := runCommand(t.Context(), defaultCommandLimits, work, scriptEnv, bash, githubDefaultShellFlag, scriptPath)
 	if err != nil {
 		t.Fatalf("執行 %s 失敗：%v\n標準輸出：%s\n標準錯誤：%s", bash, err, output.Stdout, output.Stderr)
 	}
