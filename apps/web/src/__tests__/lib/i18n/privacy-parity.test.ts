@@ -134,3 +134,160 @@ describe("i18n privacy 四語系 key 對齊", () => {
     }
   });
 });
+
+/** 檢查隱私政策內容時，一個語系需要的資料。 */
+interface PrivacyContentCase {
+  /** 語系代碼，用來當測試名稱。 */
+  locale: string;
+  /** 這個語系的翻譯。 */
+  messages: Locale;
+  /** 這個語系「使用 AI 解析」開關的文字；政策裡要用同一句，使用者才對得起來。 */
+  aiParserLabel: string;
+  /** 只存在於已停止維護的行動版 App 的說法（匿名裝置識別碼、解除安裝 App），政策裡不能出現。 */
+  mobileOnlyPhrases: string[];
+}
+
+/** 四個語系的檢查資料；行動版的說法用完整的片語，避免誤擋現有內容裡正常的字詞。 */
+const PRIVACY_CONTENT_CASES: PrivacyContentCase[] = [
+  {
+    locale: "zh-TW",
+    messages: zhTW as unknown as Locale,
+    aiParserLabel: zhTW.blogInputAiPhotoParser,
+    mobileOnlyPhrases: ["裝置識別碼", "解除安裝", "App 設定"],
+  },
+  {
+    locale: "en",
+    messages: en as unknown as Locale,
+    aiParserLabel: en.blogInputAiPhotoParser,
+    mobileOnlyPhrases: [
+      "device identifier",
+      "device ID",
+      "uninstall",
+      "app settings",
+    ],
+  },
+  {
+    locale: "ja",
+    messages: ja as unknown as Locale,
+    aiParserLabel: ja.blogInputAiPhotoParser,
+    mobileOnlyPhrases: [
+      "デバイス識別子",
+      "端末識別子",
+      "アンインストール",
+      "アプリの設定",
+    ],
+  },
+  {
+    locale: "ko",
+    messages: ko as unknown as Locale,
+    aiParserLabel: ko.blogInputAiPhotoParser,
+    mobileOnlyPhrases: ["기기 식별자", "앱을 삭제", "앱 삭제", "앱 설정"],
+  },
+];
+
+/** 規格列出的必要章節。 */
+const REQUIRED_SECTION_IDS = [
+  "dataCollection",
+  "dataUsage",
+  "thirdParty",
+  "dataTransfer",
+  "retention",
+  "security",
+  "userRights",
+  "children",
+  "legalBasis",
+  "changes",
+];
+
+/** Anthropic 資料處理附約全文的網址。 */
+const DATA_PROCESSING_ADDENDUM_URL =
+  "https://www.anthropic.com/legal/data-processing-addendum";
+
+/** 取出某個語系裡指定章節的內文，一律整理成段落清單。 */
+function paragraphsOf(messages: Locale, sectionId: string): string[] {
+  const section = getSections(messages).find(({ id }) => id === sectionId);
+  if (!section) throw new Error(`找不到章節 ${sectionId}`);
+  return Array.isArray(section.body) ? section.body : [section.body];
+}
+
+describe("隱私政策的必要內容", () => {
+  // spectra-scenario: web-privacy-policy / All required section ids present
+  it("zh-TW 的章節涵蓋規格列出的每一項", () => {
+    const ids = getSections(zhTW as unknown as Locale).map(({ id }) => id);
+
+    expect(ids).toEqual(expect.arrayContaining(REQUIRED_SECTION_IDS));
+  });
+
+  // spectra-scenario: web-privacy-policy / No mobile-only data practice is claimed
+  it.each(PRIVACY_CONTENT_CASES)(
+    "$locale 沒有宣稱只存在於行動版 App 的資料蒐集",
+    ({ messages, mobileOnlyPhrases }) => {
+      const text = getSections(messages)
+        .flatMap(({ id }) => paragraphsOf(messages, id))
+        .join("\n")
+        .toLowerCase();
+
+      const forbidden = [
+        "Firebase",
+        "Crashlytics",
+        "Firestore",
+        ...mobileOnlyPhrases,
+      ];
+      expect(
+        forbidden.filter((phrase) => text.includes(phrase.toLowerCase())),
+      ).toEqual([]);
+    },
+  );
+
+  // spectra-scenario: web-privacy-policy / Third-party list matches the surviving stack
+  it.each(PRIVACY_CONTENT_CASES)(
+    "$locale 的第三方服務列出 AWS、Naver 與 Anthropic，並寫明 Anthropic 依哪些條款處理資料",
+    ({ messages, aiParserLabel }) => {
+      const text = paragraphsOf(messages, "thirdParty").join("\n");
+
+      for (const expected of [
+        "AWS Lambda",
+        "S3",
+        "Naver",
+        "Anthropic",
+        aiParserLabel,
+        "Commercial Terms of Service",
+        "Data Processing Addendum",
+      ]) {
+        expect(text).toContain(expected);
+      }
+      expect(text).not.toContain("Google LLC");
+      expect(text).not.toContain("Firebase");
+    },
+  );
+
+  // spectra-scenario: web-privacy-policy / 寫出傳送到 Anthropic 的保障措施
+  it.each(PRIVACY_CONTENT_CASES)(
+    "$locale 的跨境資料傳輸分別寫出 Anthropic 與 AWS 的保障措施，各剛好一段",
+    ({ messages, aiParserLabel }) => {
+      const paragraphs = paragraphsOf(messages, "dataTransfer");
+
+      const anthropicParagraphs = paragraphs.filter((paragraph) =>
+        paragraph.includes(DATA_PROCESSING_ADDENDUM_URL),
+      );
+      expect(anthropicParagraphs).toHaveLength(1);
+      for (const expected of [
+        "Anthropic",
+        "Data Processing Addendum",
+        "Standard Contractual Clauses",
+        "SCC",
+        "EU/EEA",
+        aiParserLabel,
+      ]) {
+        expect(anthropicParagraphs[0]).toContain(expected);
+      }
+
+      const awsParagraphs = paragraphs.filter((paragraph) =>
+        paragraph.includes("Amazon Web Services"),
+      );
+      expect(awsParagraphs).toHaveLength(1);
+      expect(awsParagraphs[0]).toContain("SCC");
+      expect(awsParagraphs[0]).not.toContain("Anthropic");
+    },
+  );
+});
