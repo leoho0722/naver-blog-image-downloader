@@ -88,6 +88,8 @@ def source_spec_paths(generator: ModuleType) -> list[Path]:
     """列出共用檔可以依據的 spec：主 spec，加上還沒封存、改了這個需求的 delta spec
 
     change 實作完到封存之前，共用檔依 delta spec 產生；change 還沒實作時，共用檔仍依主 spec 產生。兩種都算一致。
+    限制：只要和其中一份相同就算一致，分不出是不是正要上線的那一份。擱置的 change 留在 openspec/changes/ 時，
+    共用檔照它產生也會通過；不打算實作的 change 要移走。
     """
     changes = generator.REPOSITORY_ROOT / "openspec" / "changes"
     return [generator.DEFAULT_SPEC_PATH] + [
@@ -114,6 +116,53 @@ class SharedFileMatchesSpecTests(unittest.TestCase):
         for case in load_shared_cases():
             with self.subTest(name=case["name"]):
                 self.assertFalse(any("\ud800" <= character <= "\udfff" for character in case["body"]))
+
+
+class GeneratorRejectsUnknownSpecTests(unittest.TestCase):
+    """產生器遇到不認得的 spec 寫法時明確失敗，不猜測，也不默默產生錯的共用檔"""
+
+    def setUp(self):
+        """載入產生器，並讀出主 spec 的內容，讓每個測試各改一處"""
+        self.generator = load_generator()
+        self.spec_text = self.generator.DEFAULT_SPEC_PATH.read_text(encoding="utf-8")
+
+    def assert_changed_spec_is_rejected(self, old: str, new: str, message: str):
+        """把 spec 裡的 old 換成 new，產生器要以帶說明的訊息結束
+
+        Args:
+            old: 要換掉的文字，主 spec 裡一定要有
+            new: 換上去的文字
+            message: 失敗訊息要包含的文字
+        """
+        self.assertIn(old, self.spec_text, "主 spec 裡找不到要換掉的文字，這個案例等於沒有測")
+        with self.assertRaises(SystemExit) as raised:
+            self.generator.shared_file(self.spec_text.replace(old, new))
+        self.assertIn(message, str(raised.exception))
+
+    def test_reject_text_descriptions_that_are_not_defined(self):
+        """括號不成對的碼位，以及說是 Tab 但碼位不是 U+0009 的寫法，都不接受"""
+        for description in ("U+000B)", "a tab character (U+0009", "a tab character (U+0041)"):
+            with self.subTest(description=description):
+                with self.assertRaises(SystemExit) as raised:
+                    self.generator.text_of(description)
+                self.assertIn("不認得的寫法", str(raised.exception))
+
+    def test_reject_a_spec_whose_tables_changed_shape(self):
+        """代碼表的標題列、範例表的標題或某一列的欄數改變時，訊息要指出是哪一張表"""
+        cases = (
+            ("代碼表的欄位改名", "| Value | Member | Meaning (", "| Code | Member | Meaning (", "找不到標題列"),
+            ("範例表的標題改名", "##### Example: requests and their codes", "##### Example: renamed", "找不到範例表"),
+            ("某一列多一欄", "| cut off after the decimal point |", "| cut off | after the point |", "應該每列"),
+        )
+        for name, old, new, message in cases:
+            with self.subTest(name=name):
+                self.assert_changed_spec_is_rejected(old, new, message)
+
+    def test_reject_values_that_would_not_be_valid_json(self):
+        """布林值與 None 照 str() 寫出來不是合法的 JSON，所以直接失敗；小數也不在產生的內容裡"""
+        for value in (True, None, 1.5):
+            with self.subTest(value=value), self.assertRaises(TypeError):
+                self.generator.json_text({"value": value})
 
 
 class SubmissionRequestErrorCodeTableTests(unittest.TestCase):

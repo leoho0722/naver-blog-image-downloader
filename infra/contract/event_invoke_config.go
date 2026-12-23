@@ -57,8 +57,12 @@ func CheckEventInvokeConfigs(view *EnvironmentView, wants []EventInvokeConfigExp
 	for _, want := range wants {
 		what := view.Name + "：" + want.Lifetime.describeConfig()
 		resource, active := view.Active[want.Lifetime.ConfigID]
-		if !active || resource.Type != EventInvokeConfigType {
+		if !active {
 			problems = append(problems, fmt.Sprintf("%s 應該會建立，類型是 %s，實際沒有", what, EventInvokeConfigType))
+			continue
+		}
+		if resource.Type != EventInvokeConfigType {
+			problems = append(problems, fmt.Sprintf("%s 的類型應該是 %s，實際是 %s", what, EventInvokeConfigType, resource.Type))
 			continue
 		}
 		if resource.Condition != "" {

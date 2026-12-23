@@ -38,6 +38,8 @@ CASE_PREFIXES = {
 }
 # spec 說的 the valid key
 VALID_KEY = "00000000-0000-4000-8000-000000000011"
+# 代碼表標題列的前三欄，也是產生 codes 用到的三欄；後面的欄位（訊息、由哪一邊產生）不寫進共用檔
+CODE_TABLE_COLUMNS = ["Value", "Member", "Meaning (`error_meaning`)"]
 # 標準寫法的標頭名稱
 KEY_HEADER = "Idempotency-Key"
 # 以文字描述的本文與標頭值
@@ -46,7 +48,8 @@ NAMED_TEXTS = {"an empty string": "", "one space": " ", "three spaces": "   "}
 PART_PATTERN = re.compile(
     r"(?P<count>\d+) `(?P<repeated>[^`]+)` characters"
     r"|`(?P<literal>[^`]+)`"
-    r"|(?:a tab character \()?U\+(?P<code_point>[0-9A-F]{4,6})\)?"
+    r"|(?P<tab>a tab character \(U\+0009\))"
+    r"|U\+(?P<code_point>[0-9A-F]{4,6})(?!\))"
     r"|(?P<named>an empty string|one space|three spaces)"
 )
 # 連接兩段的文字
@@ -65,15 +68,45 @@ def requirement_lines(spec_text: str) -> list[str]:
     return lines[start:end]
 
 
-def table_rows(lines: list[str], start: int) -> list[list[str]]:
-    """從第 start 行之後的第一張表格取出每一列的欄位（不含標題列與分隔列）；本文欄沒有直線字元，所以直接以 | 分欄"""
-    index = next(index for index in range(start, len(lines)) if lines[index].startswith("|"))
+def table_cells(line: str) -> list[str]:
+    """把表格的一行拆成欄位；本文欄沒有直線字元，所以直接以 | 分欄"""
+    return [cell.strip() for cell in line.strip().strip("|").split(" | ")]
+
+
+def table_rows(lines: list[str], start: int, title: str) -> list[list[str]]:
+    """從第 start 行之後的第一張表格取出每一列的欄位（不含標題列與分隔列）
+
+    找不到表格，或某一列的欄數和標題列不同時失敗；title 只用在失敗訊息。
+    """
+    index = next((index for index in range(start, len(lines)) if lines[index].startswith("|")), None)
+    if index is None:
+        raise SystemExit(f"spec 裡找不到「{title}」的表格")
+    column_count = len(table_cells(lines[index]))
     rows = []
     for line in lines[index + 2 :]:
         if not line.startswith("|"):
             break
-        rows.append([cell.strip() for cell in line.strip().strip("|").split(" | ")])
+        cells = table_cells(line)
+        if len(cells) != column_count:
+            raise SystemExit(f"「{title}」的表格應該每列 {column_count} 欄，這一列有 {len(cells)} 欄：{line}")
+        rows.append(cells)
     return rows
+
+
+def code_table_start(lines: list[str]) -> int:
+    """找出代碼表標題列的位置：以標題列的前三欄辨認，前面多了別的表格也不會讀錯；找不到時失敗"""
+    for index, line in enumerate(lines):
+        if line.startswith("|") and table_cells(line)[: len(CODE_TABLE_COLUMNS)] == CODE_TABLE_COLUMNS:
+            return index
+    raise SystemExit(f"spec 裡找不到標題列以 {'、'.join(CODE_TABLE_COLUMNS)} 開頭的代碼表")
+
+
+def example_start(lines: list[str], title: str) -> int:
+    """找出範例表標題的位置；找不到時失敗"""
+    heading = f"##### Example: {title}"
+    if heading not in lines:
+        raise SystemExit(f"spec 裡找不到範例表：{heading}")
+    return lines.index(heading)
 
 
 def text_of(description: str) -> str:
@@ -88,6 +121,8 @@ def text_of(description: str) -> str:
             text += match["repeated"] * int(match["count"])
         elif match["literal"] is not None:
             text += match["literal"]
+        elif match["tab"] is not None:
+            text += "\t"
         elif match["code_point"] is not None:
             text += chr(int(match["code_point"], 16))
         else:
@@ -122,11 +157,11 @@ def shared_file(spec_text: str) -> dict:
     lines = requirement_lines(spec_text)
     codes = [
         {"value": int(value), "name": name.strip("`"), "meaning": meaning.strip("`")}
-        for value, name, meaning, *_ in table_rows(lines, 0)
+        for value, name, meaning, *_ in table_rows(lines, code_table_start(lines), "代碼表")
     ]
     cases = []
     for title, prefix in CASE_PREFIXES.items():
-        for body, *others in table_rows(lines, lines.index(f"##### Example: {title}")):
+        for body, *others in table_rows(lines, example_start(lines, title), title):
             # 「numbers at the top level」沒有標頭欄，情境的 GIVEN 寫明都帶有效的鍵
             key = "the valid key" if prefix == "numbers" else others.pop(0)
             cases.append(
@@ -160,7 +195,10 @@ def utf16_units(character: str) -> list[int]:
 
 
 def json_text(value: object, indent: str = "") -> str:
-    """把內容寫成縮排兩格的 JSON 文字：和 json.dumps(indent=2) 的版面相同，只有字串的跳脫照 json_string"""
+    """把內容寫成縮排兩格的 JSON 文字：和 json.dumps(indent=2) 的版面相同，只有字串的跳脫照 json_string
+
+    只認得物件、清單、字串與整數；其他型別（包括布林值與 None）直接失敗，不寫出不合法的 JSON。
+    """
     inner = indent + "  "
     if isinstance(value, dict):
         if not value:
@@ -171,7 +209,11 @@ def json_text(value: object, indent: str = "") -> str:
         if not value:
             return "[]"
         return "[\n" + ",\n".join(inner + json_text(item, inner) for item in value) + "\n" + indent + "]"
-    return json_string(value) if isinstance(value, str) else str(value)
+    if isinstance(value, str):
+        return json_string(value)
+    if type(value) is int:
+        return str(value)
+    raise TypeError(f"產生的內容只能有物件、清單、字串與整數，不能有 {type(value).__name__}")
 
 
 def generate(spec_path: Path) -> str:

@@ -29,7 +29,7 @@ Resources:
 // spectra-scenario: infrastructure-environments / Delete the settings with their template definition
 //
 // TestCheckEventInvokeConfigs 以內嵌的小模板確認 CheckEventInvokeConfigs：完全符合時沒有問題；
-// 少了設定、多了設定、有條件 (不論成不成立)、有刪除政策或取代政策、寫死函式名稱、版本、重試次數或保留時間不對、多了轉送目的地時都要回報，說明要指出是哪裡不符。
+// 設定換成別的資源類型、多了設定、有條件 (不論成不成立)、有刪除政策或取代政策、寫死函式名稱、版本、重試次數或保留時間不對、多了轉送目的地時都要回報，說明要指出是哪裡不符。
 func TestCheckEventInvokeConfigs(t *testing.T) {
 	// configHeader 是樣本模板裡設定的類型那一行；條件與刪除政策的樣本都接在它後面。
 	const configHeader = "    Type: AWS::Lambda::EventInvokeConfig\n"
@@ -44,7 +44,7 @@ func TestCheckEventInvokeConfigs(t *testing.T) {
 		wantProblems []string
 	}{
 		{name: "完全符合", old: "", new: "", wantProblems: nil},
-		{name: "少了設定", old: configHeader, new: "    Type: AWS::Lambda::Permission\n", wantProblems: []string{`應剛好是 ["SampleEventInvokeConfig"]，實際是 []`, "應該會建立"}},
+		{name: "換成別的資源類型", old: configHeader, new: "    Type: AWS::Lambda::Permission\n", wantProblems: []string{`應剛好是 ["SampleEventInvokeConfig"]，實際是 []`, "的類型應該是 AWS::Lambda::EventInvokeConfig，實際是 AWS::Lambda::Permission"}},
 		{name: "多了設定", old: "  SampleFunction:\n", new: "  ExtraEventInvokeConfig:\n" + configHeader + "  SampleFunction:\n", wantProblems: []string{`實際是 ["ExtraEventInvokeConfig" "SampleEventInvokeConfig"]`}},
 		{name: "有成立的條件", old: configHeader, new: configHeader + "    Condition: Always\n", wantProblems: []string{`不應該有條件 (兩個環境都要建立)，實際是 "Always"`}},
 		{name: "條件不成立，沒有建立", old: configHeader, new: configHeader + "    Condition: Never\n", wantProblems: []string{"應該會建立"}},

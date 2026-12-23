@@ -589,7 +589,7 @@ Backend CD（Python）、Backend Go CD 與 Platform CD 各自獨立、可能同�
 
 **預覽正式 stack 的變更清單**。確定「只改了預期的資源」才合併。預覽的內容必須是 CI 已通過的那個 commit，不是工作目錄裡的檔案：工作目錄可能有還沒提交、還沒通過 CI 的改動，預覽的清單就和之後部署的內容對不上。
 
-1. 確認這個 PR 的 CI 全部通過（`gh pr checks <PR 編號>`）。下面的指令會在同一次查詢再確認一次，檢查沒有全部通過時不會取得 commit。PR 分支要已包含最新的 `main`：`pull_request` 觸發的 CI 測的是 PR 合併進 `main` 的結果，分支已包含 `main` 時，head commit 的內容才等於那個結果。預覽之後、合併之前，`main` 又合併了別的 PR，或 PR 又有新的 commit 時，重做一次。
+1. 確認這個 PR 的 CI 全部通過（`gh pr checks <PR 編號>`）。下面的指令會在同一次查詢再確認一次，檢查沒有全部通過時不會取得 commit；它只看得到已經出現的檢查，剛推新 commit 時，先等這個 PR 該跑的 workflow 都出現在 `gh pr checks` 而且跑完，再執行指令。PR 分支要已包含最新的 `main`：`pull_request` 觸發的 CI 測的是 PR 合併進 `main` 的結果，分支已包含 `main` 時，head commit 的內容才等於那個結果。預覽之後、合併之前，`main` 又合併了別的 PR，或 PR 又有新的 commit 時，重做一次。
 2. 經擁有者同意後，暫時啟用 `naver-prod-deployer`（見「本機操作身分」）。
 3. 執行下面的指令：以 head commit 建立乾淨的 worktree（`--detach`，不建立也不移動分支），從裡面取模板與正式參數檔，建立一份**不執行**的變更集。把印出的 commit 記進 PR 說明或 change 的 `tasks.md`，之後才對得上「預覽的是哪一版」。
 4. 逐項向擁有者說明變更集後刪除它，停用 `naver-prod-deployer` 並確認金鑰狀態是 `Inactive`，最後才合併。合併時帶上預覽的 commit：`gh pr merge <PR 編號> --squash --match-head-commit <預覽的 commit>`，PR 在預覽之後有新的 commit 時會拒絕合併。
@@ -1504,6 +1504,9 @@ ROLLBACK_TAG="<前一個 backend-v tag>"
 
 (
   set -euo pipefail
+  # 還沒填 tag、填到別條發版線的 tag，或版本太舊時，在這裡就停下
+  { [[ "$ROLLBACK_TAG" == backend-v* ]] && git merge-base --is-ancestor backend-v2.5.0 "$ROLLBACK_TAG"; } \
+    || { echo "ROLLBACK_TAG 要填 backend-v2.5.0 或之後的 tag，目前是：$ROLLBACK_TAG" >&2; exit 1; }
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "$WORK_DIR"' EXIT
 
@@ -1560,6 +1563,9 @@ ROLLBACK_TAG="<前一個 backend-go-v tag>"
 
 (
   set -euo pipefail
+  # 還沒填 tag，或填到別條發版線的 tag 時，在這裡就停下
+  { [[ "$ROLLBACK_TAG" == backend-go-v* ]] && git rev-parse --quiet --verify "refs/tags/$ROLLBACK_TAG" >/dev/null; } \
+    || { echo "ROLLBACK_TAG 要填現有的 backend-go-v tag，目前是：$ROLLBACK_TAG" >&2; exit 1; }
   : "${ECR_REGISTRY:?請先在同一個終端機執行「首次建立 prod-ai-parser」開頭的環境設定（只要設定段，不要執行整個區塊）}"
   : "${PROD_EXEC_ROLE_ARN:?請先在同一個終端機執行「首次建立 prod-ai-parser」開頭的環境設定（只要設定段，不要執行整個區塊）}"
   : "${GO_REPOSITORY:?請先在同一個終端機執行「首次建立 prod-ai-parser」開頭的環境設定（只要設定段，不要執行整個區塊）}"
@@ -1619,6 +1625,9 @@ PLATFORM_TAG="<前一個 platform-v tag>"
 
 (
   set -euo pipefail
+  # 還沒填 tag、填到別條發版線的 tag，或版本太舊時，在這裡就停下
+  { [[ "$PLATFORM_TAG" == platform-v* ]] && git merge-base --is-ancestor platform-v1.3.0 "$PLATFORM_TAG"; } \
+    || { echo "PLATFORM_TAG 要填 platform-v1.3.0 或之後的 tag，目前是：$PLATFORM_TAG" >&2; exit 1; }
   : "${PROD_EXEC_ROLE_ARN:?請先在同一個終端機執行「緊急回復（Python）」的第一個區塊}"
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "$WORK_DIR"' EXIT
@@ -1649,6 +1658,9 @@ PLATFORM_TAG="<前一個 platform-v tag>"
 
 (
   set -euo pipefail
+  # 還沒填 tag、填到別條發版線的 tag，或版本太舊時，在這裡就停下
+  { [[ "$PLATFORM_TAG" == platform-v* ]] && git merge-base --is-ancestor platform-v1.1.1 "$PLATFORM_TAG"; } \
+    || { echo "PLATFORM_TAG 要填 platform-v1.1.1 或之後的 tag，目前是：$PLATFORM_TAG" >&2; exit 1; }
   : "${PROD_EXEC_ROLE_ARN:?請先在同一個終端機執行「緊急回復（Python）」的第一個區塊}"
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "$WORK_DIR"' EXIT

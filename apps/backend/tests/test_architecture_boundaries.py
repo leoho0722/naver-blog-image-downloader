@@ -48,6 +48,7 @@
 import ast
 import functools
 import pathlib
+import re
 import sys
 import unittest
 from collections import deque
@@ -1138,7 +1139,8 @@ class ScanSanityTests(unittest.TestCase):
         found = "\n".join(imports_outside_allowed(get_source(JOB_CLIENT_FILE), allowed_modules=()))
         for module in JOB_CLIENT_ALLOWED_MODULES:
             with self.subTest(module=module):
-                self.assertIn(f"匯入 {module}", found)
+                # 模組名稱後面要接「.」或「）」，名稱只有開頭相同的模組（例如 helper_x）不算
+                self.assertRegex(found, rf"匯入 {re.escape(module)}[.）]")
 
     def test_import_rules_find_real_importers(self):
         """各匯入規則要實際看得到目前程式裡的匯入，確認匯入解析沒有漏掉 from x import y 這種寫法。

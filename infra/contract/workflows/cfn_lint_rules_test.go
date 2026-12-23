@@ -51,6 +51,7 @@ var pipProgram = regexp.MustCompile(`^pip[0-9.]*$`)
 
 // acquiringSubcommands 是安裝或取得套件的子命令：pip 的 install、download、wheel，pipx 的 install、run、inject、upgrade，
 // uv 的 tool install、tool run、tool upgrade、pip install、add、run，以及 brew、apt-get 等工具的 install。
+// 其中 run 只有 pipx 與 uv 會順便取得套件，別的程式 (npm run、make run、docker run) 只是執行，見 acquiresCfnLint。
 // 查詢用的 show、list、freeze 與移除用的 uninstall 不在裡面。
 var acquiringSubcommands = []string{"install", "download", "wheel", "inject", "upgrade", "add", "run"}
 
@@ -62,15 +63,22 @@ func isCfnLintRequirement(token string) bool {
 }
 
 // acquiresCfnLint 判斷一個指令是不是安裝或取得 cfn-lint：先有安裝或取得套件的子命令 (acquiringSubcommands，或程式就是 uvx)，後面才有指向 cfn-lint 的參數。
+// 子命令 run 前面要有 pipx 或 uv 才算；其他子命令不分程式，寧可多報也不漏掉沒列到的安裝工具。
 // 查詢 (pip show cfn-lint、command -v cfn-lint) 與執行 cfn-lint 本身都不算。
 func acquiresCfnLint(command []string) bool {
 	acquiring := false
+	// runAcquires 表示前面出現過 pipx 或 uv，後面的 run 會取得套件
+	runAcquires := false
 	for index, token := range command {
 		if acquiring && isCfnLintRequirement(token) {
 			return true
 		}
-		if programName(token) == "uvx" || (index > 0 && slices.Contains(acquiringSubcommands, token)) {
+		program := programName(token)
+		if program == "uvx" || (index > 0 && slices.Contains(acquiringSubcommands, token) && (token != "run" || runAcquires)) {
 			acquiring = true
+		}
+		if program == "pipx" || program == "uv" {
+			runAcquires = true
 		}
 	}
 	return false
@@ -140,9 +148,9 @@ func cfnLintActionProblems(using string, steps []stepView) []string {
 		problems = append(problems, fmt.Sprintf("runs.using 必須是 %s (安裝步驟直接寫在 action 裡)", cfnLintCompositeUsing))
 	}
 
-	// installSteps 是含有 pip install 指令的步驟，順序和 action 裡寫的相同
+	// installSteps 是含有安裝套件指令的步驟，順序和 action 裡寫的相同
 	var installSteps []stepView
-	// installCommands 是 action 所有步驟裡的 pip install 指令，順序和 action 裡寫的相同 (同一個步驟可以有好幾個)
+	// installCommands 是 action 所有步驟裡安裝套件的指令，順序和 action 裡寫的相同 (同一個步驟可以有好幾個)
 	var installCommands [][]string
 	for _, step := range steps {
 		// commands 是這個步驟裡安裝或取得套件的指令，辨識方式和 workflow 端的 cfnLintInstallProblems 相同，python -m pip install 這類寫法也算
@@ -158,9 +166,9 @@ func cfnLintActionProblems(using string, steps []stepView) []string {
 		}
 	}
 	if len(installCommands) != 1 {
-		problems = append(problems, fmt.Sprintf("必須剛好有一個 pip install 指令，實際有 %d 個 (cfn-lint 只在這個 action 安裝一次)", len(installCommands)))
+		problems = append(problems, fmt.Sprintf("必須剛好有一個安裝套件的指令，實際有 %d 個 (cfn-lint 只在這個 action 安裝一次)", len(installCommands)))
 	} else {
-		// packageArguments 是這個 pip install 指令裡指向 cfn-lint 套件的參數個數
+		// packageArguments 是這個安裝指令裡指向 cfn-lint 套件的參數個數
 		packageArguments := 0
 		// pinnedArguments 是其中寫成 cfn-lint==X.Y.Z 的個數
 		pinnedArguments := 0
@@ -173,7 +181,7 @@ func cfnLintActionProblems(using string, steps []stepView) []string {
 			}
 		}
 		if packageArguments != 1 || pinnedArguments != 1 {
-			problems = append(problems, fmt.Sprintf("pip install 必須剛好鎖定一個 cfn-lint==X.Y.Z 版本，實際有 %d 個 cfn-lint 參數，其中 %d 個鎖定了版本", packageArguments, pinnedArguments))
+			problems = append(problems, fmt.Sprintf("安裝指令必須剛好鎖定一個 cfn-lint==X.Y.Z 版本，實際有 %d 個 cfn-lint 參數，其中 %d 個鎖定了版本", packageArguments, pinnedArguments))
 		}
 	}
 
@@ -366,7 +374,7 @@ func loadSetupCfnLintAction(t *testing.T) (using string, steps []stepView) {
 }
 
 // TestSetupCfnLintActionPinsOneVersion 確認 .github/actions/setup-cfn-lint/action.yml 是 cfn-lint 版號與 Python 版本唯一寫的地方：
-// 它是 composite action；所有步驟合起來剛好有一個 pip install 指令，參數剛好有一個 cfn-lint==X.Y.Z (鎖定版本)；
+// 它是 composite action；所有步驟合起來剛好有一個安裝套件的指令，參數剛好有一個 cfn-lint==X.Y.Z (鎖定版本)；
 // 剛好有一個 actions/setup-python 步驟，以 python-version 指定版本，而且排在 pip install 之前 (規則見 cfnLintActionProblems)。
 func TestSetupCfnLintActionPinsOneVersion(t *testing.T) {
 	using, steps := loadSetupCfnLintAction(t)
@@ -448,8 +456,8 @@ type cfnLintActionCase struct {
 }
 
 // TestCfnLintActionProblems 確認 setup-cfn-lint action 的規則：
-// composite、剛好一個 pip install 指令、參數剛好一個 cfn-lint==X.Y.Z、剛好一個有 python-version 的 actions/setup-python 且排在 pip install 之前才通過；
-// runs.using 不是 composite、沒有或有多個 pip install 指令 (含同一個步驟裡寫兩個)、沒有鎖定版本 (沒寫版本、>=、~=、v 開頭的版本、少一段)、
+// composite、剛好一個安裝套件的指令、參數剛好一個 cfn-lint==X.Y.Z、剛好一個有 python-version 的 actions/setup-python 且排在 pip install 之前才通過；
+// runs.using 不是 composite、沒有或有多個安裝套件的指令 (含同一個步驟裡寫兩個)、沒有鎖定版本 (沒寫版本、>=、~=、v 開頭的版本、少一段)、
 // 鎖定了兩個版本、沒有或有多個 actions/setup-python、沒有指定 python-version、setup-python 排在 pip install 之後都不通過。
 // 失敗訊息不能印出步驟的原始指令，步驟名稱裡 6 位以上的連續數字也要遮蔽。
 func TestCfnLintActionProblems(t *testing.T) {
@@ -462,11 +470,11 @@ func TestCfnLintActionProblems(t *testing.T) {
 		{"先安裝 Python 再 pip install 鎖定版本的 cfn-lint", "composite", numberedSteps(python, install), ""},
 
 		{"runs.using 不是 composite", "node20", numberedSteps(python, install), "runs.using 必須是 composite"},
-		{"沒有 pip install", "composite", numberedSteps(python), "必須剛好有一個 pip install 指令，實際有 0 個"},
-		{"兩個步驟各有一個 pip install", "composite", numberedSteps(python, install, install), "必須剛好有一個 pip install 指令，實際有 2 個"},
-		{"同一個步驟寫了兩個 pip install", "composite", numberedSteps(python, stepView{Name: "Install", Run: "pip install \"cfn-lint==1.61.0\"\npip install yamllint"}), "必須剛好有一個 pip install 指令，實際有 2 個"},
-		{"再以 python -m pip install 升級一次", "composite", numberedSteps(python, install, stepView{Name: "Upgrade", Run: "python -m pip install --upgrade cfn-lint"}), "必須剛好有一個 pip install 指令，實際有 2 個"},
-		{"再以 uv tool install 裝一次", "composite", numberedSteps(python, install, stepView{Name: "Other", Run: "uv tool install cfn_lint"}), "必須剛好有一個 pip install 指令，實際有 2 個"},
+		{"沒有 pip install", "composite", numberedSteps(python), "必須剛好有一個安裝套件的指令，實際有 0 個"},
+		{"兩個步驟各有一個 pip install", "composite", numberedSteps(python, install, install), "必須剛好有一個安裝套件的指令，實際有 2 個"},
+		{"同一個步驟寫了兩個 pip install", "composite", numberedSteps(python, stepView{Name: "Install", Run: "pip install \"cfn-lint==1.61.0\"\npip install yamllint"}), "必須剛好有一個安裝套件的指令，實際有 2 個"},
+		{"再以 python -m pip install 升級一次", "composite", numberedSteps(python, install, stepView{Name: "Upgrade", Run: "python -m pip install --upgrade cfn-lint"}), "必須剛好有一個安裝套件的指令，實際有 2 個"},
+		{"再以 uv tool install 裝一次", "composite", numberedSteps(python, install, stepView{Name: "Other", Run: "uv tool install cfn_lint"}), "必須剛好有一個安裝套件的指令，實際有 2 個"},
 		{"沒有寫版本", "composite", numberedSteps(python, stepView{Name: "Install", Run: "pip install cfn-lint"}), "必須剛好鎖定一個 cfn-lint==X.Y.Z 版本，實際有 1 個 cfn-lint 參數，其中 0 個鎖定了版本"},
 		{"用 >= 而不是 ==", "composite", numberedSteps(python, stepView{Name: "Install", Run: `pip install "cfn-lint>=1.61.0"`}), "必須剛好鎖定一個 cfn-lint==X.Y.Z 版本"},
 		{"用 ~= 而不是 ==", "composite", numberedSteps(python, stepView{Name: "Install", Run: `pip install "cfn-lint~=1.61.0"`}), "必須剛好鎖定一個 cfn-lint==X.Y.Z 版本"},
@@ -549,7 +557,7 @@ func TestCfnLintActionUseProblems(t *testing.T) {
 }
 
 // TestCfnLintInstallProblems 確認 job 不能自己安裝 cfn-lint 的規則：
-// 只執行 cfn-lint、使用本地 action、pip install 其他套件，以及沒有執行 cfn-lint 的 job 裡有 actions/setup-python 都通過；
+// 只執行 cfn-lint (含 npm run、docker run 這類只是執行的 run)、使用本地 action、pip install 其他套件，以及沒有執行 cfn-lint 的 job 裡有 actions/setup-python 都通過；
 // pip install、pip3 install、python -m pip install、pipx install、uv tool install 安裝 cfn-lint (含沒鎖定版本、反斜線續行、接在 && 後面)，
 // 以及執行 cfn-lint 的 job 裡有 actions/setup-python 都不通過。
 // 失敗訊息不能印出步驟的原始指令，步驟名稱裡 6 位以上的連續數字也要遮蔽。
@@ -582,6 +590,8 @@ func TestCfnLintInstallProblems(t *testing.T) {
 		{"查詢 command -v 不算安裝", numberedSteps(checkout, useAction, stepView{Name: "Show", Run: "command -v cfn-lint && cfn-lint --version"}, lint), ""},
 		{"pip uninstall 不算安裝", numberedSteps(checkout, useAction, stepView{Name: "Remove", Run: "pip uninstall -y cfn-lint"}), ""},
 		{"名稱只是前綴相同的套件", numberedSteps(checkout, installStep("pip install cfn-lint-extra"), useAction, lint), ""},
+		{"npm run 只是執行，不算安裝", numberedSteps(checkout, useAction, stepView{Name: "Lint", Run: "npm run cfn-lint"}), ""},
+		{"docker run 只是執行，不算安裝", numberedSteps(checkout, useAction, stepView{Name: "Lint", Run: "docker run --rm tools cfn-lint infra/*.yaml"}), ""},
 		{"沒有執行 cfn-lint 的 job 可以有 actions/setup-python", numberedSteps(checkout, python, stepView{Name: "Run script", Run: "python script.py"}), ""},
 
 		{"pip install 鎖定版本", numberedSteps(checkout, installStep(`pip install "cfn-lint==1.61.0"`), lint), wantInstall},
