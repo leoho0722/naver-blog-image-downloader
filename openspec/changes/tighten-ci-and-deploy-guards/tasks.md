@@ -48,13 +48,17 @@
   - 最後一條對照 `infra/README.md` 的排查說明、`apps/backend/README.md` 與 `apps/backend/docs/README_en-US.md`。AI 路由只實測過狀態碼 503，標頭與本文沒有記錄，所以不在這條需求的範圍。
   - `main_snapshot_behavior_test.go` 說明裡的「取得 AWS 憑證之前」改成「重新取得 `main` 之前」。
   - 驗證：`spectra validate tighten-ci-and-deploy-guards` 通過；`infra/contract` 的 `go test -race -count=1 ./...` 通過。
-- [ ] 4.3 [after: 4.2] 在 PR 上實測修正流程，取得設計「格式不符時檢查 job 一律失敗，修正 job 以 !cancelled() 接續」沒有在 GitHub 上驗證過的部分：
+- [x] 4.3 [after: 4.2] 在 PR 上實測修正流程，取得設計「格式不符時檢查 job 一律失敗，修正 job 以 !cancelled() 接續」沒有在 GitHub 上驗證過的部分：
   - 在這個 change 的 PR 分支推一個只有格式不符的 commit，把推送觸發的 run 與推回之後的新 run 的編號，以及第一個 run 裡檢查 job、修正 job 各自的結果記在這個任務下方。三項都符合才算通過：
     1. 第一個 run 的檢查 job 失敗。
     2. 修正 job 在檢查失敗之後確實啟動，PR 分支出現由 App 推回的修正 commit。
     3. 新的 run 檢查 job 通過。
   - 第一個 run 的整體結論是「已取消」，或修正 job 在推回之後才被取消，都算正常。
   - 只有修正 job 被略過，或讀不到檢查 job 的 output 時，才依設計的 Risks 採用備案：先以 `/spectra-ingest` 修改 spec 裡「檢查 job 因其他原因失敗時修正 job 不執行」的規定，一起改 `autofix_rules_test.go`，再重做這個任務。
+  - 結果（2026-12-24，PR #234 的 Infra CI；格式不符的 commit 是 a7ff7ce，只在 `web_release_gate_behavior_test.go` 一行的縮排多加兩個空格）：
+    - 第一個 run 51395522948：檢查 job（Infra Format Check）失敗，修正 job（Auto-fix infra gofmt）接著啟動並成功推回 96eef96；整體結論是「已取消」，因為推回之後的新 run 取消了還在跑的 Infra Contract Tests，屬於上面列的正常情況。
+    - 推回之後的新 run 51395728177：檢查 job 通過，修正 job 被略過，整體結論是成功。96eef96 和加入格式不符之前的 dba7e3f 內容完全相同。
+    - 三項都符合，不需要採用備案；其他三個 CI 的修正 job 用相同的條件，由 `autofix_rules_test.go` 看守，沒有各自在 GitHub 上實測。
 
 ## 不寫自動化測試的情境
 
