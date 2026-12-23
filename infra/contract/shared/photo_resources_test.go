@@ -1587,7 +1587,8 @@ func invokeAccessBySid(t *testing.T, what string, statements []policyStatement) 
 // spectra-scenario: infrastructure-environments / Call the job service from the packaging service
 // spectra-scenario: infrastructure-environments / Let the job service invoke only the extraction worker
 //
-// TestPackagerInvokePermissions 逐項比對三個執行角色可以呼叫的函式 (每一項都含不帶版本的 ARN 與帶版本或別名的 :* ARN)：
+// TestPackagerInvokePermissions 逐項比對三個執行角色可以呼叫的函式 (每一項都含不帶版本的 ARN 與帶版本或別名的 :* ARN；
+// 打包服務角色的自呼叫也只在這裡檢查，動作寫成萬用動作時 invokeAccessBySid 會失敗)：
 // 打包服務角色只能呼叫自己 (自呼叫，打包 worker 用) 與同一個 stack 的任務服務函式 (Sid 是 LambdaJobServiceInvoke)，不能呼叫照片函式或 Go 函式；
 // 照片函式角色只能呼叫同一個 stack 的任務服務函式 (Sid 是 LambdaJobServiceInvoke)，不能呼叫自己、打包服務函式或其他函式 (例如 Go 函式)，完整的逐項檢查見 TestPhotoFunctionRoleAllowsOnlyJobServiceInvoke；
 // 任務服務角色只能呼叫同一個 stack 的照片函式 (Sid 是 LambdaExtractionInvoke，更完整的檢查見 TestJobServiceRoleInvokesOnlyExtractionFunction)；

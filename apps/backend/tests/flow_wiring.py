@@ -286,9 +286,13 @@ def _invoke_photo_function(event: Any, context: Any) -> Any:
     Returns:
         照片函式入口的回傳值
     """
-    with mock.patch.dict(os.environ):
-        os.environ.pop("IMAGE_HOSTS", None)
+    # 只移除並還原 IMAGE_HOSTS，不還原整個環境：照片函式改了別的環境變數卻沒有還原時，後面的檢查才看得到。
+    saved_image_hosts = os.environ.pop("IMAGE_HOSTS", None)
+    try:
         return app.lambda_handler(event, context)
+    finally:
+        if saved_image_hosts is not None:
+            os.environ["IMAGE_HOSTS"] = saved_image_hosts
 
 
 def _invoke_packager(event: Any) -> Any:
