@@ -219,7 +219,7 @@ func TestAIParserResourceSet(t *testing.T) {
 		t.Run(environment, func(t *testing.T) {
 			view := loadAIParser(t, environment)
 			// 非同步呼叫設定是附屬資源，不在 aiParserResources 裡 (那份清單代表持有資料或對外識別的資源)，這裡另外加進預期的資源。
-			wantRules := append(slices.Clone(aiParserResources), resourceTypeRule{goEventInvokeConfigID, eventInvokeConfigType})
+			wantRules := append(slices.Clone(aiParserResources), resourceTypeRule{goEventInvokeConfigID, contract.EventInvokeConfigType})
 			wantIDs := make([]string, 0, len(wantRules))
 			for _, rule := range wantRules {
 				wantIDs = append(wantIDs, rule.LogicalID)

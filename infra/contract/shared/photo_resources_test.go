@@ -227,7 +227,7 @@ func TestPhotoResourcesResourceSet(t *testing.T) {
 			// 非同步呼叫設定是附屬資源，不在 photoResourceTypes 裡 (那份清單也被保留正式資料的檢查使用)，這裡另外加進預期的資源。
 			wantRules := slices.Clone(photoResourceTypes)
 			for _, config := range photoEventInvokeConfigs {
-				wantRules = append(wantRules, resourceTypeRule{config.Lifetime.ConfigID, eventInvokeConfigType})
+				wantRules = append(wantRules, resourceTypeRule{config.Lifetime.ConfigID, contract.EventInvokeConfigType})
 			}
 			wantIDs := make([]string, 0, len(wantRules))
 			for _, rule := range wantRules {
