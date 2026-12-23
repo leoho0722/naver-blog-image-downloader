@@ -194,7 +194,7 @@ func requireNoS3Permission(t *testing.T, view *environmentView) {
 	t.Helper()
 	for _, statement := range view.inlinePolicyStatements(t, goRoleID, goRolePolicyName) {
 		for _, action := range statement.Actions {
-			if strings.HasPrefix(action, "s3:") {
+			if contract.ActionMatchesService(action, "s3") {
 				t.Errorf("%s：statement %s 含有 S3 動作 %q，Go 角色不能有任何 S3 動作", view.Name, statement.Sid, action)
 			}
 		}
@@ -747,7 +747,7 @@ func TestAIParserRoleReadsOnlyTheSingleSecret(t *testing.T) {
 				if slices.Contains(statement.Resources, "*") {
 					t.Errorf("%s：statement %s 的資源含有萬用字元 *，權限範圍必須限定", view.Name, statement.Sid)
 				}
-				if slices.ContainsFunc(statement.Actions, func(action string) bool { return strings.HasPrefix(action, "secretsmanager:") }) {
+				if slices.ContainsFunc(statement.Actions, func(action string) bool { return contract.ActionMatchesService(action, "secretsmanager") }) {
 					secretStatements = append(secretStatements, statement)
 				}
 			}

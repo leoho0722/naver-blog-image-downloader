@@ -107,13 +107,17 @@ IMPORT_VALUE_PATTERN = re.compile(r"""!Sub\s+(["'])\$\{Environment\}-(?P<name>[A
 
 # 路由對照表開頭的那一行（和 infra/contract/platform/route_tables_test.go 的 routeTableStartPattern 同一個規則）：
 # 第 0 欄就是 _ROUTES（後面不能再接識別字的字元，所以 _ROUTES_OTHER 不算），而且以左大括號結尾（結尾可以有空白）。
-# 型別標註與等號怎麼寫都可以，例如「_ROUTES: dict[str, _RouteHandler] = {」
-ROUTE_TABLE_START_PATTERN = re.compile(r"^_ROUTES\b.*\{\s*$")
+# 型別標註與等號怎麼寫都可以，例如「_ROUTES: dict[str, _RouteHandler] = {」。
+# 加 re.ASCII，空白與字元邊界才和 Go 的規則一樣只看 ASCII：全形空白不算空白，_ROUTES 後面接中文字也還是邊界
+ROUTE_TABLE_START_PATTERN = re.compile(r"^_ROUTES\b.*\{\s*$", re.ASCII)
 
 # 路由對照表裡一個項目的那一行（和 route_tables_test.go 的 routeTableEntryPattern 同一個規則）：
 # 前面可以有縮排，路由鍵放在雙引號裡（不含雙引號與反斜線），處理函式是單純的識別字，後面一定要有逗號，
-# 行尾可以再接 # 開頭的註解。括號捕捉到的是路由鍵
-ROUTE_TABLE_ENTRY_PATTERN = re.compile(r'^\s*"([^"\\]+)"\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*(#.*)?$')
+# 行尾可以再接 # 開頭的註解。括號捕捉到的是路由鍵。加 re.ASCII 的原因和 ROUTE_TABLE_START_PATTERN 相同
+ROUTE_TABLE_ENTRY_PATTERN = re.compile(r'^\s*"([^"\\]+)"\s*:\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*(#.*)?$', re.ASCII)
+
+# 平台合約測試記錄兩支路由檔路徑的 Go 檔案：它的常數值就是平台合約測試逐行讀的檔案
+CONTRACT_PATHS_FILE = Path(__file__).resolve().parents[3] / "infra" / "contract" / "platform" / "paths.go"
 
 # 路由鍵裡大括號包起來的路徑參數名，括號捕捉到的是名稱；
 # API Gateway 的貪婪參數 {proxy+} 在事件的 pathParameters 裡的名稱是 proxy，所以結尾的加號不算名稱
@@ -169,6 +173,8 @@ class ServiceRouteTable:
     route_table: Mapping[str, Any]
     # 這個服務的路由對照表所在的原始碼檔案（routes 模組的 __file__）：平台合約測試逐行讀的就是這個檔案
     source_file: Path
+    # 平台合約測試的 paths.go 裡，記錄這支路由檔路徑的常數名稱
+    contract_path_constant: str
 
 
 # 以 routeKey 分派請求的兩個服務，以及各自的公開入口、路由對照表與原始碼檔案
@@ -179,6 +185,7 @@ SERVICE_ROUTE_TABLES = (
         entry=Entry.JOB_SERVICE,
         route_table=job_routes._ROUTES,
         source_file=Path(job_routes.__file__),
+        contract_path_constant="JobServiceRoutesFile",
     ),
     ServiceRouteTable(
         name="打包服務",
@@ -186,6 +193,7 @@ SERVICE_ROUTE_TABLES = (
         entry=Entry.PACKAGER,
         route_table=package_routes._ROUTES,
         source_file=Path(package_routes.__file__),
+        contract_path_constant="PackagerRoutesFile",
     ),
 )
 
@@ -520,11 +528,16 @@ def _parse_route(name: str, fields: list[_Entry], resources: Mapping[str, list[_
             f"路由 {name} 的整合 {integration_name} 讀不出匯入的函式：",
             'IntegrationUri 底下要有一行「Fn::ImportValue: !Sub "${Environment}-<匯出名稱>"」。',
         )
+    if export_name == PHOTO_EXPORT:
+        raise _parse_error(
+            f"路由 {name} 的整合 {integration_name} 匯入了照片函式的 {PHOTO_EXPORT}：",
+            "照片函式不接任何 API 路由，路由不能匯入它。",
+        )
     if export_name not in KNOWN_EXPORTS:
         known_names = "、".join(sorted(KNOWN_EXPORTS))
         raise _parse_error(
             f"路由 {name} 的整合 {integration_name} 匯入了這個測試不認得的函式匯出 {export_name}，",
-            f"目前只認得 {known_names}（照片函式的 {PHOTO_EXPORT} 不接任何 API 路由，路由不能匯入它）。",
+            f"目前只認得 {known_names}。",
             "請決定這個新函式要不要納入路由鍵的比對，再更新這個測試的已知名稱。",
         )
     return TemplateRoute(name, route_key, export_name)
@@ -703,6 +716,7 @@ def send_route_event(
 
     事件的 routeKey 是這個路由鍵，請求內容是 None；pathParameters 是記錄用的 dict，鍵與值都是路由鍵大括號裡的名稱。
     後端接上記憶體替身（S3 與 Lambda），不連真的 AWS。只有交給入口的這一次呼叫，標準輸出會被擷取下來。
+    每次呼叫都重新接上替身是刻意的：同一個測試逐列送多個路由鍵，全新的替身讓前一列寫入的任務或呼叫紀錄不會影響下一列。
 
     Args:
         test_case: 目前執行的測試，替身接上後端時用它在測試結束時還原
@@ -1152,6 +1166,13 @@ _ROUTES = {
     }
 """
 
+# 開頭那一行的左大括號後面接了全形空白：Go 的規則只認 ASCII 空白，所以找不到對照表
+ROUTE_TABLE_FULLWIDTH_SPACE_SOURCE = """\
+_ROUTES = {\u3000
+    "GET /api/jobs/{job_id}": _handle_job_status,
+}
+"""
+
 # 對照表沒有以單獨一行右大括號結束
 ROUTE_TABLE_UNCLOSED_SOURCE = """\
 _ROUTES = {
@@ -1168,18 +1189,22 @@ _ROUTES = {
 class ParseTemplateRoutesTests(unittest.TestCase):
     """parse_template_routes 的固定字串案例：成功時結果正確，每一種讀不出來的寫法都拋出說明原因的例外"""
 
-    def assert_parse_error(self, template: str, *keywords: str) -> None:
+    def assert_parse_error(self, template: str, *keywords: str) -> str:
         """確認解析會拋出 TemplateParseError，訊息含有每個關鍵字，並提醒要同步這個測試
 
         Args:
             template: 要解析的模板文字
             *keywords: 訊息裡必須出現的關鍵字，例如資源名稱或匯入名稱
+
+        Returns:
+            例外的完整訊息，呼叫端可以再確認它沒有寫某段文字
         """
         with self.assertRaises(TemplateParseError) as context:
             parse_template_routes(template)
         message = str(context.exception)
         for keyword in (*keywords, "要同步這個測試"):
             self.assertIn(keyword, message)
+        return message
 
     def test_read_name_route_key_and_imported_export_of_every_route(self):
         """每條路由都讀出邏輯名稱、路由鍵與整合匯入的名稱；呼叫權限、階段與註解都不影響結果"""
@@ -1246,8 +1271,10 @@ class ParseTemplateRoutesTests(unittest.TestCase):
         self.assert_parse_error(NO_IMPORT_TEMPLATE, "BrokenRoute", "BrokenIntegration", "IntegrationUri")
 
     def test_reject_unknown_export_name(self):
-        """(d) 匯入名稱不是三個已知名稱之一時失敗，訊息寫出路由與匯入名稱，並說要決定新函式要不要納入比對"""
-        self.assert_parse_error(UNKNOWN_EXPORT_TEMPLATE, "NewFunctionRoute", "NewFunctionArn", "納入")
+        """(d) 匯入名稱不是三個已知名稱之一時失敗，訊息寫出路由與匯入名稱，並說要決定新函式要不要納入比對，不附照片函式的說明"""
+        message = self.assert_parse_error(UNKNOWN_EXPORT_TEMPLATE, "NewFunctionRoute", "NewFunctionArn", "納入")
+
+        self.assertNotIn("不接任何 API 路由", message)
 
     # spectra-scenario: infrastructure-environments / Reject a template route that imports an unknown function export
     def test_reject_route_that_imports_the_photo_function_export(self):
@@ -1535,6 +1562,10 @@ class RouteTableSourceLayoutTests(unittest.TestCase):
         """結尾的右大括號有縮排時失敗：只認第 0 欄的單獨一行右大括號"""
         self.assert_layout_error(ROUTE_TABLE_INDENTED_CLOSING_SOURCE, "第 3 行")
 
+    def test_reject_fullwidth_space_after_opening_brace(self):
+        """左大括號後面接全形空白時失敗：和 Go 端一樣只認 ASCII 空白"""
+        self.assert_layout_error(ROUTE_TABLE_FULLWIDTH_SPACE_SOURCE, "找不到 _ROUTES")
+
     def test_reject_route_table_that_is_not_closed(self):
         """沒有以單獨一行右大括號結束時失敗"""
         self.assert_layout_error(ROUTE_TABLE_UNCLOSED_SOURCE, "沒有以單獨一行右大括號結束")
@@ -1552,6 +1583,21 @@ class RouteTableSourceLayoutTests(unittest.TestCase):
         self.assertIn("GET /b", message)
         self.assertIn(ROUTE_TABLES_CONTRACT_TEST, message)
         self.assertIn("要兩邊一起同步", message)
+
+    def test_contract_test_reads_the_same_route_files(self):
+        """平台合約測試 paths.go 記錄的兩支路由檔，就是執行時載入 _ROUTES 的那兩支檔案
+
+        搬動或改名路由檔卻沒有改 paths.go 時，Backend CI 就會失敗，不必等到下一個 Platform CI。
+        """
+        repo_root = CONTRACT_PATHS_FILE.parents[3]
+        contract_paths = CONTRACT_PATHS_FILE.read_text(encoding="utf-8")
+        for service in SERVICE_ROUTE_TABLES:
+            with self.subTest(service=service.name):
+                match = re.search(
+                    rf'^\s*{service.contract_path_constant}\s*=\s*"([^"]+)"', contract_paths, re.MULTILINE
+                )
+                self.assertIsNotNone(match, f"paths.go 裡找不到常數 {service.contract_path_constant}")
+                self.assertEqual(match.group(1), service.source_file.resolve().relative_to(repo_root).as_posix())
 
     def test_route_table_source_can_be_read_line_by_line_and_matches_runtime_keys(self):
         """兩支真實的路由檔都能用平台合約測試的規則逐行讀出 _ROUTES，讀到的鍵和執行時的對照表鍵依序相同

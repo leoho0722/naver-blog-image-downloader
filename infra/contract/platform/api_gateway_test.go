@@ -737,34 +737,40 @@ func TestBrowserOriginProblem(t *testing.T) {
 		name string
 		// origin 是要檢查的來源字串。
 		origin string
-		// wantOK 為 true 代表這個來源應該合格 (回傳空字串)，false 代表應該被判定不合格。
-		wantOK bool
+		// wantReason 是不合格的原因要含有的文字；空字串代表這個來源應該合格 (回傳空字串)。
+		wantReason string
 	}{
-		{"GitHub Pages 的來源", "https://leoho0722.github.io", true},
-		{"任何來源", "*", false},
-		{"空字串", "", false},
-		{"只有協定沒有主機", "https://", false},
-		{"不是 HTTPS", "http://leoho0722.github.io", false},
-		{"結尾斜線", "https://leoho0722.github.io/", false},
-		{"帶路徑", "https://leoho0722.github.io/naver-blog-image-downloader", false},
-		{"帶查詢字串", "https://leoho0722.github.io?x", false},
-		{"只有問號", "https://leoho0722.github.io?", false},
-		{"只有井號", "https://leoho0722.github.io#", false},
-		{"主機有大寫", "https://LeoHo0722.github.io", false},
-		{"協定是大寫", "HTTPS://leoho0722.github.io", false},
-		{"帶帳號", "https://user@leoho0722.github.io", false},
-		{"帶預設連接埠", "https://leoho0722.github.io:443", false},
-		{"空連接埠", "https://leoho0722.github.io:", false},
-		{"只有連接埠沒有主機", "https://:443", false},
+		{"GitHub Pages 的來源", "https://leoho0722.github.io", ""},
+		{"任何來源", "*", "不能含有 *"},
+		{"空字串", "", "必須以小寫的 https:// 開頭"},
+		{"只有協定沒有主機", "https://", "缺少主機名稱"},
+		{"不是 HTTPS", "http://leoho0722.github.io", "必須以小寫的 https:// 開頭"},
+		{"結尾斜線", "https://leoho0722.github.io/", "不能有路徑或結尾斜線"},
+		{"帶路徑", "https://leoho0722.github.io/naver-blog-image-downloader", "不能有路徑或結尾斜線"},
+		{"帶查詢字串", "https://leoho0722.github.io?x", "不能有問號或查詢字串"},
+		{"只有問號", "https://leoho0722.github.io?", "不能有問號或查詢字串"},
+		{"只有井號", "https://leoho0722.github.io#", "後面不能再接任何字元"},
+		{"帶片段", "https://leoho0722.github.io#top", "不能有井號或片段"},
+		{"不是合法的網址", "https://leoho0722.github.io:abc", "不是合法的網址"},
+		{"主機有大寫", "https://LeoHo0722.github.io", "主機名稱必須全小寫"},
+		{"協定是大寫", "HTTPS://leoho0722.github.io", "必須以小寫的 https:// 開頭"},
+		{"帶帳號", "https://user@leoho0722.github.io", "不能帶帳號密碼"},
+		{"帶預設連接埠", "https://leoho0722.github.io:443", "不能帶連接埠"},
+		{"空連接埠", "https://leoho0722.github.io:", "不能帶連接埠"},
+		{"只有連接埠沒有主機", "https://:443", "缺少主機名稱"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			problem := browserOriginProblem(tc.origin)
-			if tc.wantOK && problem != "" {
+			if tc.wantReason == "" && problem != "" {
 				t.Errorf("%q 應該是合格的來源，卻被判定不合格：%s", tc.origin, problem)
 			}
-			if !tc.wantOK && problem == "" {
+			if tc.wantReason != "" && problem == "" {
 				t.Errorf("%q 不是瀏覽器會送出的來源，應該被判定不合格，卻通過了檢查", tc.origin)
+			}
+			// 原因也要對：確認擋下它的是預期的那一條規則，不是別條規則剛好也擋得到
+			if problem != "" && !strings.Contains(problem, tc.wantReason) {
+				t.Errorf("%q 被判定不合格的原因應該含有「%s」，實際是：%s", tc.origin, tc.wantReason, problem)
 			}
 		})
 	}

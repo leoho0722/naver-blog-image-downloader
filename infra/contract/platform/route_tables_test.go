@@ -98,6 +98,33 @@ var routeTableServices = []routeTableService{
 	{"打包服務", packagerArnExport, PackagerRoutesFile},
 }
 
+// integrationIDFromTarget 從路由化簡後的 Target 取出整合的邏輯名稱；Target 不是剛好「integrations/${整合名稱}」時回傳錯誤。
+func integrationIDFromTarget(target string) (string, error) {
+	integrationID, ok := strings.CutPrefix(target, "integrations/${")
+	if ok {
+		integrationID, ok = strings.CutSuffix(integrationID, "}")
+	}
+	if !ok || integrationID == "" {
+		return "", fmt.Errorf("Target %q 不是「integrations/${整合名稱}」的寫法", target)
+	}
+	return integrationID, nil
+}
+
+// exportFromIntegrationURI 從整合化簡後的 IntegrationUri 取出匯入的函式 ARN 匯出名稱 (已去掉「<環境>-」前綴)；
+// 不是剛好「Fn::ImportValue 加上 <環境>-<名稱>」的寫法時回傳錯誤。environment 是這個環境的名稱。
+func exportFromIntegrationURI(value any, environment string) (string, error) {
+	uri, isObject := value.(map[string]any)
+	imported, isString := uri["Fn::ImportValue"].(string)
+	if !isObject || len(uri) != 1 || !isString {
+		return "", errors.New("IntegrationUri 不是「Fn::ImportValue 加上字串」的寫法")
+	}
+	exportName, hasEnvironment := strings.CutPrefix(imported, environment+"-")
+	if !hasEnvironment || exportName == "" {
+		return "", fmt.Errorf("IntegrationUri 匯入的名稱 %q 不是「%s-<名稱>」的寫法", imported, environment)
+	}
+	return exportName, nil
+}
+
 // readRouteImport 讀出路由 routeID 的路由鍵，以及它的整合匯入的函式 ARN 匯出名稱 (已去掉「<環境>-」前綴)，依序回傳這兩個字串與錯誤。
 // environment 是這個環境的名稱 (Environment 參數的值)。
 // 任何一步讀不出來都回傳錯誤，並說明是哪一步：路由的 RouteKey 不是字串、Target 不是「integrations/${整合名稱}」、
@@ -113,12 +140,9 @@ func readRouteImport(view *environmentView, environment, routeID string) (string
 	}
 
 	target, _ := route["Target"].(string)
-	integrationID, ok := strings.CutPrefix(target, "integrations/${")
-	if ok {
-		integrationID, ok = strings.CutSuffix(integrationID, "}")
-	}
-	if !ok {
-		return "", "", fmt.Errorf("Target %q 不是「integrations/${整合名稱}」的寫法", target)
+	integrationID, err := integrationIDFromTarget(target)
+	if err != nil {
+		return "", "", err
 	}
 	if integration, found := view.Active[integrationID]; !found || integration.Type != integrationResourceType {
 		return "", "", fmt.Errorf("Target %q 指向的 %s 不是這個環境實際建立的整合", target, integrationID)
@@ -128,14 +152,9 @@ func readRouteImport(view *environmentView, environment, routeID string) (string
 	if err != nil {
 		return "", "", err
 	}
-	uri, isObject := integration["IntegrationUri"].(map[string]any)
-	imported, isString := uri["Fn::ImportValue"].(string)
-	if !isObject || len(uri) != 1 || !isString {
-		return "", "", fmt.Errorf("整合 %s 的 IntegrationUri 不是「Fn::ImportValue 加上字串」的寫法", integrationID)
-	}
-	exportName, hasEnvironment := strings.CutPrefix(imported, environment+"-")
-	if !hasEnvironment || exportName == "" {
-		return "", "", fmt.Errorf("整合 %s 匯入的名稱 %q 不是「%s-<名稱>」的寫法", integrationID, imported, environment)
+	exportName, err := exportFromIntegrationURI(integration["IntegrationUri"], environment)
+	if err != nil {
+		return "", "", fmt.Errorf("整合 %s 的 %w", integrationID, err)
 	}
 	return routeKey, exportName, nil
 }
@@ -225,6 +244,62 @@ def handle_http_event(event: dict, context: Any) -> dict:
 			"第 3 行讀不出對照表的鍵",
 		},
 		{
+			"項目拆成多行",
+			`_ROUTES = {
+    "GET /api/jobs/{job_id}": partial(
+        _handle_job_status,
+    ),
+}
+`,
+			nil,
+			"第 2 行讀不出對照表的鍵",
+		},
+		{
+			"值是呼叫，不是單純的名稱",
+			`_ROUTES = {
+    "GET /api/jobs/{job_id}": functools.partial(_handle_job_status, name="job_id"),
+}
+`,
+			nil,
+			"第 2 行讀不出對照表的鍵",
+		},
+		{
+			"結尾的 } 有縮排",
+			`_ROUTES = {
+    "GET /api/jobs/{job_id}": _handle_job_status,
+    }
+`,
+			nil,
+			"第 3 行讀不出對照表的鍵",
+		},
+		{
+			"只有名稱相近的 _ROUTES_OTHER",
+			`_ROUTES_OTHER = {
+    "GET /api/other": _handle_other,
+}
+`,
+			nil,
+			"找不到 _ROUTES 對照表",
+		},
+		{
+			"前面有名稱相近的 _ROUTES_OTHER，只讀 _ROUTES",
+			`_ROUTES_OTHER = {
+    "GET /api/other": _handle_other,
+}
+_ROUTES = {
+    "GET /api/jobs/{job_id}": _handle_job_status,
+}
+`,
+			[]string{"GET /api/jobs/{job_id}"},
+			"",
+		},
+		{
+			"開頭那一行的結尾是全形空白，不算空白",
+			"_ROUTES = {\u3000\n    \"GET /api/jobs/{job_id}\": _handle_job_status,\n}\n",
+			nil,
+			"找不到 _ROUTES 對照表",
+		},
+		{
 			"沒有以單獨一行 } 結束",
 			`_ROUTES: dict[str, _RouteHandler] = {
     "GET /api/jobs/{job_id}": _handle_job_status,
@@ -257,6 +332,152 @@ def handle_http_event(event: dict, context: Any) -> dict:
 	}
 }
 
+// templateRoute 是模板在某個環境實際建立的一條路由，已讀出它接到哪個函式。
+type templateRoute struct {
+	// ID 是路由資源的邏輯名稱，只用在失敗訊息。
+	ID string
+	// RouteKey 是路由鍵，例如 GET /api/jobs/{job_id}。
+	RouteKey string
+	// Export 是整合匯入的函式 ARN 匯出名稱，已去掉「<環境>-」前綴。
+	Export string
+}
+
+// routeTableProblems 比對模板的路由 routes 與各服務的路由對照表 tableKeys (鍵是函式 ARN 的匯出名稱，值是對照表的路由鍵)，
+// 回傳找到的所有問題，每一則都是完整的失敗訊息；沒有問題時回傳空清單。environment 是環境名稱，只用在訊息。
+// 檢查三件事：匯入的名稱必須是已知的三個函式 ARN 匯出之一、每個要比對的服務至少有一條路由 (否則比對會空轉)、
+// 接到服務的每個路由鍵都在它的對照表裡 (對照表多出來的鍵允許)。
+func routeTableProblems(environment string, routes []templateRoute, tableKeys map[string][]string) []string {
+	var problems []string
+	routeKeysByExport := make(map[string][]string)
+	for _, route := range routes {
+		known := slices.ContainsFunc(routeTableServices, func(service routeTableService) bool { return service.Export == route.Export })
+		switch {
+		case route.Export == goArnExport:
+			// AI 解析器 (Go 函式) 的路由由 apps/backend-go/infra_contract_test.go 比對，這裡不重複檢查。
+		case route.Export == pythonArnExport:
+			problems = append(problems, fmt.Sprintf("環境 %s：路由 %s 匯入了照片函式的 %s：照片函式不接任何 API 路由，路由不能匯入它", environment, route.ID, pythonArnExport))
+		case !known:
+			problems = append(problems, fmt.Sprintf("環境 %s：路由 %s 匯入的名稱是 %s，不是已知的三個函式 ARN 匯出 (%s、%s、%s) 之一：新函式的路由要決定納不納入對照表比對，納入就在 routeTableServices 加一筆，不納入就在 routeTableProblems 的 switch 寫明原因", environment, route.ID, route.Export, goArnExport, jobServiceArnExport, packagerArnExport))
+		default:
+			routeKeysByExport[route.Export] = append(routeKeysByExport[route.Export], route.RouteKey)
+		}
+	}
+
+	for _, service := range routeTableServices {
+		// 不是空轉的檢查：每個要比對的服務在這個環境都至少要有一條路由，否則整合的寫法一變、某個服務的路由全部被歸到別的類別時，比對會直接通過而看不出來；
+		// 若某個服務的路由真的全部從模板移除了，要一併更新 routeTableServices。
+		if len(routeKeysByExport[service.Export]) == 0 {
+			problems = append(problems, fmt.Sprintf("環境 %s：模板裡沒有任何一條路由接到%s (匯入 %s-%s)，比對會空轉：若這個服務的路由真的全部移除了，要一併更新 routeTableServices", environment, service.Name, environment, service.Export))
+			continue
+		}
+		var missing []string
+		for _, routeKey := range routeKeysByExport[service.Export] {
+			if !slices.Contains(tableKeys[service.Export], routeKey) {
+				missing = append(missing, routeKey)
+			}
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		slices.Sort(missing)
+		missing = slices.Compact(missing)
+		problems = append(problems, fmt.Sprintf("環境 %s：%s 的路由對照表 (%s 的 _ROUTES) 缺少模板已經接過來的路由鍵 %q：新增路由要先合併後端 (在對照表加上路由鍵與處理函式)、再合併平台 (在模板加上路由)，移除路由則是先合併平台、再合併後端", environment, service.Name, service.Source, missing))
+	}
+	return problems
+}
+
+// TestRouteTableProblems 以固定的路由與對照表確認 routeTableProblems 抓得到每一種問題，沒有問題時不回報。
+// 真實模板與對照表都正確時，這些分支不會執行到，所以要用固定案例確認。
+func TestRouteTableProblems(t *testing.T) {
+	// 兩個服務的對照表：任務服務多一個模板還沒接的鍵，允許
+	tableKeys := map[string][]string{
+		jobServiceArnExport: {"GET /api/jobs/{job_id}", "GET /api/new"},
+		packagerArnExport:   {"POST /api/packages"},
+	}
+	// 三條正確的路由：任務服務、打包服務與 AI 解析器各一條
+	job := templateRoute{"JobRoute", "GET /api/jobs/{job_id}", jobServiceArnExport}
+	packager := templateRoute{"PackageRoute", "POST /api/packages", packagerArnExport}
+	ai := templateRoute{"AiRoute", "POST /api/ai", goArnExport}
+	cases := []struct {
+		// name 是案例的說明，也是子測試的名稱。
+		name string
+		// routes 是模板實際建立的路由。
+		routes []templateRoute
+		// want 是每一則問題依序要含有的文字，外層一項對一則；nil 代表沒有問題。
+		want [][]string
+	}{
+		{"全部正確，對照表多的鍵允許", []templateRoute{job, packager, ai}, nil},
+		{
+			"對照表缺少路由鍵",
+			[]templateRoute{job, packager, {"RenamedRoute", "POST /api/packs", packagerArnExport}},
+			[][]string{{"打包服務", PackagerRoutesFile, `["POST /api/packs"]`}},
+		},
+		{
+			"匯入不認得的名稱",
+			[]templateRoute{job, packager, {"NewRoute", "GET /api/x", "NewFunctionArn"}},
+			[][]string{{"NewRoute", "NewFunctionArn", "不是已知的三個函式 ARN 匯出"}},
+		},
+		{
+			"匯入照片函式",
+			[]templateRoute{job, packager, {"PhotoRoute", "GET /api/x", pythonArnExport}},
+			[][]string{{"PhotoRoute", pythonArnExport, "不接任何 API 路由"}},
+		},
+		{"打包服務沒有任何路由", []templateRoute{job, ai}, [][]string{{"打包服務", "比對會空轉"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			problems := routeTableProblems("test", tc.routes, tableKeys)
+			if len(problems) != len(tc.want) {
+				t.Fatalf("應該回報 %d 個問題，實際是 %d 個：%q", len(tc.want), len(problems), problems)
+			}
+			for index, keywords := range tc.want {
+				for _, keyword := range keywords {
+					if !strings.Contains(problems[index], keyword) {
+						t.Errorf("第 %d 個問題應該含有 %q，實際是：%s", index+1, keyword, problems[index])
+					}
+				}
+			}
+			// 只有照片函式的訊息才附「不接任何 API 路由」，其他名稱的訊息不能附，才不會讓人以為新函式就是照片函式
+			if tc.name == "匯入不認得的名稱" && strings.Contains(problems[0], "不接任何 API 路由") {
+				t.Errorf("不認得的名稱的訊息不能附照片函式的說明，實際是：%s", problems[0])
+			}
+		})
+	}
+}
+
+// TestIntegrationIDFromTarget 確認只有「integrations/${整合名稱}」讀得出整合名稱，其他寫法都回傳錯誤。
+func TestIntegrationIDFromTarget(t *testing.T) {
+	if got, err := integrationIDFromTarget("integrations/${JobIntegration}"); err != nil || got != "JobIntegration" {
+		t.Errorf("應該讀出 JobIntegration，實際是 %q (錯誤：%v)", got, err)
+	}
+	for _, target := range []string{"", "JobIntegration", "integrations/JobIntegration", "integrations/${JobIntegration", "integrations/${}", "authorizers/${JobIntegration}"} {
+		if got, err := integrationIDFromTarget(target); err == nil {
+			t.Errorf("Target %q 應該讀不出整合名稱，實際讀出 %q", target, got)
+		}
+	}
+}
+
+// TestExportFromIntegrationURI 確認只有「Fn::ImportValue 加上 <環境>-<名稱>」讀得出匯出名稱，其他寫法都回傳錯誤。
+func TestExportFromIntegrationURI(t *testing.T) {
+	valid := map[string]any{"Fn::ImportValue": "test-" + jobServiceArnExport}
+	if got, err := exportFromIntegrationURI(valid, "test"); err != nil || got != jobServiceArnExport {
+		t.Errorf("應該讀出 %s，實際是 %q (錯誤：%v)", jobServiceArnExport, got, err)
+	}
+	invalid := map[string]any{
+		"直接寫 ARN": "arn:aws:lambda:ap-northeast-1::function:job-service",
+		"別的環境":    map[string]any{"Fn::ImportValue": "prod-" + jobServiceArnExport},
+		"沒有名稱":    map[string]any{"Fn::ImportValue": "test-"},
+		"匯入的不是字串": map[string]any{"Fn::ImportValue": 1},
+		"多了別的鍵":   map[string]any{"Fn::ImportValue": "test-" + jobServiceArnExport, "Extra": "x"},
+		"沒有給任何值":  nil,
+	}
+	for name, value := range invalid {
+		if got, err := exportFromIntegrationURI(value, "test"); err == nil {
+			t.Errorf("案例「%s」應該讀不出匯出名稱，實際讀出 %q", name, got)
+		}
+	}
+}
+
 // spectra-scenario: infrastructure-environments / Reject a template route that the service route table does not handle
 // spectra-scenario: infrastructure-environments / Accept matching templates and route tables / Route tables compared per service
 // spectra-scenario: infrastructure-environments / Reject a template route that imports an unknown function export
@@ -281,7 +502,7 @@ func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 				t.Fatalf("%s 的參數檔與模板預設值都沒有給 Environment 參數的值，無法判斷整合匯入的名稱帶哪個環境前綴", stack)
 			}
 
-			routeKeysByExport := make(map[string][]string)
+			var routes []templateRoute
 			for _, routeID := range slices.Sorted(maps.Keys(view.Active)) {
 				if view.Active[routeID].Type != routeResourceType {
 					continue
@@ -291,40 +512,10 @@ func TestAPIGatewayRoutesMatchServiceRouteTables(t *testing.T) {
 					t.Errorf("環境 %s：路由 %s 讀不出它接到哪個函式 (%v)：新函式的路由要決定納不納入對照表比對，路由要照既有寫法 (RouteKey、Target 指向整合、IntegrationUri 匯入「%s-<名稱>」)", environment, routeID, err, environment)
 					continue
 				}
-				switch exportName {
-				case goArnExport:
-					// AI 解析器 (Go 函式) 的路由由 apps/backend-go/infra_contract_test.go 比對，這裡不重複檢查。
-				default:
-					known := slices.ContainsFunc(routeTableServices, func(service routeTableService) bool {
-						return service.Export == exportName
-					})
-					if !known {
-						t.Errorf("環境 %s：路由 %s 匯入的名稱是 %s，不是已知的三個函式 ARN 匯出 (%s、%s、%s) 之一 (照片函式的 %s 不接任何 API 路由，路由不能匯入它)：新函式的路由要決定納不納入對照表比對，納入就在 routeTableServices 加一筆，不納入就在這個測試的 switch 寫明原因", environment, routeID, exportName, goArnExport, jobServiceArnExport, packagerArnExport, pythonArnExport)
-						continue
-					}
-					routeKeysByExport[exportName] = append(routeKeysByExport[exportName], routeKey)
-				}
+				routes = append(routes, templateRoute{routeID, routeKey, exportName})
 			}
-
-			for _, service := range routeTableServices {
-				// 不是空轉的檢查：每個要比對的服務在這個環境都至少要有一條路由，否則整合的寫法一變、某個服務的路由全部被歸到別的類別時，比對會直接通過而看不出來；
-				// 若某個服務的路由真的全部從模板移除了，要一併更新 routeTableServices。
-				if len(routeKeysByExport[service.Export]) == 0 {
-					t.Errorf("環境 %s：模板裡沒有任何一條路由接到%s (匯入 %s-%s)，比對會空轉：若這個服務的路由真的全部移除了，要一併更新 routeTableServices", environment, service.Name, environment, service.Export)
-					continue
-				}
-				var missing []string
-				for _, routeKey := range routeKeysByExport[service.Export] {
-					if !slices.Contains(tableKeys[service.Export], routeKey) {
-						missing = append(missing, routeKey)
-					}
-				}
-				if len(missing) == 0 {
-					continue
-				}
-				slices.Sort(missing)
-				missing = slices.Compact(missing)
-				t.Errorf("環境 %s：%s 的路由對照表 (%s 的 _ROUTES) 缺少模板已經接過來的路由鍵 %q：新增路由要先合併後端 (在對照表加上路由鍵與處理函式)、再合併平台 (在模板加上路由)，移除路由則是先合併平台、再合併後端", environment, service.Name, service.Source, missing)
+			for _, problem := range routeTableProblems(environment, routes, tableKeys) {
+				t.Error(problem)
 			}
 		})
 	}
