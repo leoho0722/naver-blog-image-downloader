@@ -43,6 +43,7 @@ from flow_fakes import (
     freeze_time,
     response_body,
     s3_client_error,
+    stored_claim_token,
 )
 from flow_wiring import (
     PACKAGER_FUNCTION_ARN,
@@ -363,7 +364,7 @@ def build_finished_package_document(
         cache_key: 打包文件記的快取鍵
         status: worker 結束時打包文件的狀態
         result: worker 結束時打包文件的結果
-        claim_token: 這次執行的認領代號；每次執行都是新產生的 UUID，所以由呼叫端從保存的打包文件取出（見 claim_token_of）
+        claim_token: 這次執行的認領代號；每次執行都是新產生的 UUID，所以由呼叫端從保存的打包文件取出（見 flow_fakes.stored_claim_token）
     """
     document = build_package_document(package_id, job_id, indices, cache_key, status, result)
     document["updated_at"] = WORKER_TIME
@@ -939,25 +940,6 @@ class PackagingFlowTestCase(unittest.TestCase):
     def assert_single_bucket(self, backend: Backend):
         """檢查所有 S3 呼叫用的都是同一個 bucket，而且符合 S3_BUCKET_NAME 的預設規則"""
         self.assertEqual(backend.s3.buckets_used(), {expected_bucket_name()})
-
-    def claim_token_of(self, backend: Backend, package_id: str) -> str:
-        """取出保存的打包文件裡 worker 的認領代號，並確認它是小寫的 UUID 第 4 版
-
-        認領代號是每次執行新產生的，測試事先不知道它的值，所以從保存的打包文件取出，再用來組出預期的打包文件。
-
-        Args:
-            backend: 接上替身的後端
-            package_id: 打包 ID
-
-        Returns:
-            保存的 worker_claim_token
-        """
-        claim_token = backend.s3.read_json(package_state_key(package_id))["worker_claim_token"]
-        self.assertIsInstance(claim_token, str)
-        # str(uuid.UUID(...)) 是小寫、帶連字號的標準寫法，等於原值就代表原值是小寫的標準 UUID
-        self.assertEqual(str(uuid.UUID(claim_token)), claim_token)
-        self.assertEqual(uuid.UUID(claim_token).version, 4)
-        return claim_token
 
     def submit_package(self, backend: Backend, indices: list[int] | None = None) -> tuple[str, str]:
         """送出打包請求並確認回 HTTP 202，回傳新打包的 package_id 與 cache key
@@ -1655,7 +1637,7 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
             cache_key,
             "completed",
             expected_result,
-            self.claim_token_of(backend, package_id),
+            stored_claim_token(self, backend.s3, package_state_key(package_id)),
         )
         self.assertEqual(backend.s3.read_json(state_key), expected_document)
 
@@ -1690,7 +1672,7 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
             cache_key,
             "failed",
             {"error": error},
-            self.claim_token_of(backend, package_id),
+            stored_claim_token(self, backend.s3, package_state_key(package_id)),
         )
         self.assertEqual(backend.s3.read_json(package_state_key(package_id)), expected_document)
         self.assertNotIn(package_zip_key(package_id), backend.s3.keys())

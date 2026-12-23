@@ -26,7 +26,6 @@ import io
 import json
 import os
 import unittest
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -34,7 +33,14 @@ from typing import Any
 from unittest import mock
 
 from botocore.exceptions import ClientError
-from flow_fakes import api_request, event_json_lines, freeze_time, lambda_context, response_body
+from flow_fakes import (
+    api_request,
+    assert_lowercase_uuid_version_4,
+    event_json_lines,
+    freeze_time,
+    lambda_context,
+    response_body,
+)
 from flow_wiring import (
     JOB_SERVICE_FUNCTION_NAME,
     PACKAGER_FUNCTION_ARN,
@@ -948,13 +954,6 @@ class PackageClaimTestCase(unittest.TestCase):
         self.assertIsNone(result)
         return output.getvalue()
 
-    def assert_lowercase_uuid_version_4(self, value: Any):
-        """檢查值是小寫、標準寫法的 UUID 第 4 版"""
-        self.assertIsInstance(value, str)
-        # str(uuid.UUID(...)) 是小寫、帶連字號的標準寫法，等於原值就代表原值是小寫的標準 UUID
-        self.assertEqual(str(uuid.UUID(value)), value)
-        self.assertEqual(uuid.UUID(value).version, 4)
-
     def assert_skipped_once(self, output: str, reason: str):
         """檢查標準輸出剛好一行 package_worker_skipped，欄位剛好是 event、package_id、job_id、reason（依這個順序）
 
@@ -1012,7 +1011,7 @@ class PackageClaimWorkerTest(PackageClaimTestCase):
         self.assertEqual(len(stored_when_the_job_is_read), 1)
         claimed = stored_when_the_job_is_read[0]
         claim_token = claimed["worker_claim_token"]
-        self.assert_lowercase_uuid_version_4(claim_token)
+        assert_lowercase_uuid_version_4(self, claim_token)
         self.assertEqual(
             claimed,
             {
@@ -1051,7 +1050,7 @@ class PackageClaimWorkerTest(PackageClaimTestCase):
 
                 final = backend.s3.read_json(PACKAGE_KEY)
                 self.assertEqual(final["status"], "completed")
-                self.assert_lowercase_uuid_version_4(final["worker_claim_token"])
+                assert_lowercase_uuid_version_4(self, final["worker_claim_token"])
                 tokens.append(final["worker_claim_token"])
                 self.assertIn("worker_request_id", final)
                 if case_name == "with_a_request_id":
@@ -1074,7 +1073,7 @@ class PackageClaimWorkerTest(PackageClaimTestCase):
         self.assertEqual(final["result"]["file_count"], 2)
         self.assertNotIn("expires_at", final)
         self.assertEqual(final["worker_claimed_at"], 1_900_000_000)
-        self.assert_lowercase_uuid_version_4(final["worker_claim_token"])
+        assert_lowercase_uuid_version_4(self, final["worker_claim_token"])
         self.assertEqual(package_failed_lines(output), [])
         self.assertEqual(event_json_lines(output, RESULT_IGNORED_EVENT), [])
         self.assertEqual(event_json_lines(output, WORKER_SKIPPED_EVENT), [])
@@ -1210,7 +1209,7 @@ class PackageClaimWorkerTest(PackageClaimTestCase):
 
         self.assertEqual(len(claim_bodies), 1)
         claim_token = claim_bodies[0]["worker_claim_token"]
-        self.assert_lowercase_uuid_version_4(claim_token)
+        assert_lowercase_uuid_version_4(self, claim_token)
         self.assertEqual(event_json_lines(output, WORKER_SKIPPED_EVENT), [])
         self.assertEqual(len(backend.lambda_client.sync_invocations), 1)
         # 認領的條件寫入（本文的狀態還是 processing）只送出一次（被拒絕的那一次），重讀之後沒有再寫一次；
@@ -1306,7 +1305,7 @@ CLAIM_ORDER_CASES = (
         "already_claimed",
         0,
     ),
-    ("claimed_by_this_run", claimed_by_another_run(), OTHER_CLAIM_TOKEN, "claimed", 0),
+    ("claimed_by_this_run", claimed_by_this_run(), OWN_CLAIM_TOKEN, "claimed", 0),
     ("claim_time_is_null", claimable_package(worker_claimed_at=None), OWN_CLAIM_TOKEN, "claimed", 1),
     ("deadline_is_a_boolean", claimable_package(expires_at=True), OWN_CLAIM_TOKEN, "claimed", 1),
     ("deadline_is_text", claimable_package(expires_at="1900000060"), OWN_CLAIM_TOKEN, "claimed", 1),

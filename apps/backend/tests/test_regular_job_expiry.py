@@ -15,10 +15,9 @@
 """
 
 import unittest
-import uuid
 from dataclasses import dataclass
 
-from flow_fakes import LAMBDA_REQUEST_ID, S3Call, api_request, freeze_time, response_body
+from flow_fakes import LAMBDA_REQUEST_ID, S3Call, api_request, freeze_time, response_body, stored_claim_token
 from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Backend, Entry, install_backend_fakes
 
 # 測試用的部落格文章網址
@@ -306,25 +305,6 @@ class RegularJobExpiryTestCase(unittest.TestCase):
         """固定時間在任務建立的時間；需要調整現在時間時，用 self.clock"""
         self.clock = freeze_time(self, CREATED_AT)
 
-    def claim_token_of(self, backend: Backend, package_id: str) -> str:
-        """取出保存的打包文件裡 worker 的認領代號，並確認它是小寫的 UUID 第 4 版
-
-        認領代號是打包 worker 每次執行新產生的，測試事先不知道它的值，所以從保存的打包文件取出，再用來組出預期的打包文件。
-
-        Args:
-            backend: 接上替身的後端
-            package_id: 打包 ID
-
-        Returns:
-            保存的 worker_claim_token
-        """
-        claim_token = backend.s3.read_json(package_state_key(package_id))["worker_claim_token"]
-        self.assertIsInstance(claim_token, str)
-        # str(uuid.UUID(...)) 是小寫、帶連字號的標準寫法，等於原值就代表原值是小寫的標準 UUID
-        self.assertEqual(str(uuid.UUID(claim_token)), claim_token)
-        self.assertEqual(uuid.UUID(claim_token).version, 4)
-        return claim_token
-
     def assert_job_settled(self, backend: Backend, job: dict, etag: str, now: int, elapsed_time: int):
         """檢查逾期的任務已被收斂：保存的文件是失敗並帶逾時結果，而且只寫了一次、寫入時帶讀取時的 ETag
 
@@ -580,7 +560,7 @@ class PackagingExpiryTest(RegularJobExpiryTestCase):
             "updated_at": PAST_DEADLINE,
             "result": {"error": PACKAGE_FAILED_MESSAGE},
             "worker_claimed_at": PAST_DEADLINE,
-            "worker_claim_token": self.claim_token_of(backend, PACKAGE_ID),
+            "worker_claim_token": stored_claim_token(self, backend.s3, package_state_key(PACKAGE_ID)),
             "worker_request_id": LAMBDA_REQUEST_ID,
         }
         self.assertEqual(backend.s3.read_json(package_state_key(PACKAGE_ID)), expected_package)
@@ -650,7 +630,7 @@ class PackagingExpiryTest(RegularJobExpiryTestCase):
                     "updated_at": PAST_DEADLINE,
                     "result": {"error": PACKAGE_MALFORMED_MESSAGE},
                     "worker_claimed_at": PAST_DEADLINE,
-                    "worker_claim_token": self.claim_token_of(backend, PACKAGE_ID),
+                    "worker_claim_token": stored_claim_token(self, backend.s3, package_state_key(PACKAGE_ID)),
                     "worker_request_id": LAMBDA_REQUEST_ID,
                 }
                 self.assertEqual(backend.s3.read_json(package_state_key(PACKAGE_ID)), expected_package)

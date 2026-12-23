@@ -13,6 +13,7 @@ import functools
 import io
 import json
 import os
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -864,6 +865,37 @@ def freeze_time(test_case, now: float) -> FrozenClock:
     patcher.start()
     test_case.addCleanup(patcher.stop)
     return clock
+
+
+def assert_lowercase_uuid_version_4(test_case, value: Any) -> None:
+    """檢查值是小寫、標準寫法的 UUID 第 4 版；worker 的認領代號都是這個格式，格式要改時只改這裡
+
+    Args:
+        test_case: 執行中的測試案例
+        value: 要檢查的值
+    """
+    test_case.assertIsInstance(value, str)
+    # str(uuid.UUID(...)) 是小寫、帶連字號的標準寫法，等於原值就代表原值是小寫的標準 UUID
+    test_case.assertEqual(str(uuid.UUID(value)), value)
+    test_case.assertEqual(uuid.UUID(value).version, 4)
+
+
+def stored_claim_token(test_case, fake_s3: FakeS3, package_key: str) -> str:
+    """取出保存的打包文件裡 worker 的認領代號，並確認它是小寫的 UUID 第 4 版
+
+    認領代號是打包 worker 每次執行新產生的，測試事先不知道它的值，所以從保存的打包文件取出，再用來組出預期的打包文件。
+
+    Args:
+        test_case: 執行中的測試案例
+        fake_s3: 保存打包文件的 S3 替身
+        package_key: 打包文件在 S3 的位置
+
+    Returns:
+        保存的 worker_claim_token
+    """
+    claim_token = fake_s3.read_json(package_key)["worker_claim_token"]
+    assert_lowercase_uuid_version_4(test_case, claim_token)
+    return claim_token
 
 
 def api_request(
