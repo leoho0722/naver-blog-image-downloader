@@ -37,6 +37,8 @@ const (
 	failureCategoryPhotosUnverifiable = "photos_unverifiable"
 	// failureCategoryModelUnavailable 代表 AI 解析服務暫時無法完成，例如解析器缺少必要依賴，或模型的回應無法使用。
 	failureCategoryModelUnavailable = "model_unavailable"
+	// failureCategoryArticleURLInvalid 代表認領回來的任務，文章網址不是正規化的結果，只有任務資料被改壞時才會發生；沒有開始解析。
+	failureCategoryArticleURLInvalid = "article_url_invalid"
 	// failureCategoryExtractionDeadline 代表解析期限已到，任務以逾時失敗收斂。
 	failureCategoryExtractionDeadline = "extraction_deadline"
 	// failureCategoryOther 代表其餘沒有對應分類的失敗；這類失敗的原因尚未歸類，值得開發者留意。
@@ -326,6 +328,8 @@ func (w *Worker) Handle(ctx context.Context, event WorkerEvent) error {
 	}
 	normalizedURL, normalizeErr := NormalizeBlogURL(claimedJob.BlogURL)
 	if normalizeErr != nil || normalizedURL != claimedJob.BlogURL {
+		// 提交入口只會保存正規化的網址，走到這裡代表任務資料被改壞：不解析，記下分類 (不含網址) 再寫回失敗。
+		logParseFailure(w.logger, jobID, failureCategoryArticleURLInvalid)
 		return w.sendFailure(ctx, claimedJob, claimToken, FailureWithResult(JobResult{Errors: []string{failedJobFallbackMessage}}), ParseDiagnostics{})
 	}
 
@@ -493,13 +497,13 @@ func classifyParseFailure(parseErr error) (category, message string) {
 
 // logParseFailure 在解析失敗、任務即將改存為失敗時寫入一筆紀錄，帶任務 ID 與失敗分類代號 (failure_category)。
 // 只記錄分類代號，不記錄底層錯誤文字，避免網址、金鑰或遠端回應內容出現在紀錄裡。
-// 分類為 other (原因尚未歸類) 時等級為 error，其餘已知原因為 warn。沒有 logger 時不寫紀錄。
+// 分類為 other (原因尚未歸類) 或 article_url_invalid (任務資料被改壞) 時等級為 error，都需要開發者查；其餘已知原因為 warn。沒有 logger 時不寫紀錄。
 func logParseFailure(logger *slog.Logger, jobID, category string) {
 	if logger == nil {
 		return
 	}
 	level := slog.LevelWarn
-	if category == failureCategoryOther {
+	if category == failureCategoryOther || category == failureCategoryArticleURLInvalid {
 		level = slog.LevelError
 	}
 	logger.LogAttrs(context.Background(), level, "AI 解析未能完成，任務將保存為失敗",

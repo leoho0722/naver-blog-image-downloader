@@ -40,7 +40,8 @@ type DispatchFailureKind uint8
 
 // 派送失敗的兩種種類。派送「已確認」不是失敗，所以沒有對應的種類。
 const (
-	// DispatchFailureKindRejected 代表 Lambda 確定拒絕了這次呼叫 (權限不足、函式不存在、請求無效等)，重試也不會成功，任務會被標為失敗。
+	// DispatchFailureKindRejected 代表 Lambda 確定拒絕了這次呼叫 (權限不足、函式不存在、請求無效等)，重試也不會成功：
+	// 第一次提交時任務會被標為失敗，重送時任務維持處理中 (先前的派送可能已經送達)。
 	DispatchFailureKindRejected DispatchFailureKind = iota + 1
 	// DispatchFailureKindOutcomeUnknown 代表無法確定事件有沒有送達 (逾時、限流、服務端錯誤等)，任務維持處理中，等同一把 Idempotency-Key 重送時再派送。
 	DispatchFailureKindOutcomeUnknown

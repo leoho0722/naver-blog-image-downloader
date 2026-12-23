@@ -60,6 +60,8 @@ class SubmissionRequestErrorCode(IntEnum):
     IDEMPOTENCY_KEY_NOT_UUID = 2032
     # API Gateway 的事件版本不是 2.0：只有 Go 會產生，Python 不檢查事件版本（照樣定義它，兩邊的代碼表才逐項相同）
     EVENT_VERSION_UNSUPPORTED = 2041
+    # 事件讀不成 API Gateway 的請求格式：只有 Go 會產生，Python 收到的事件已經是 dict，不會遇到（照樣定義它，兩邊的代碼表才逐項相同）
+    EVENT_UNREADABLE = 2042
 
 
 # 代碼的意思對照表：以代碼的數值為鍵，值是給使用者與客服看的白話說明；說明要和共用檔的 codes 逐字相同
@@ -79,6 +81,7 @@ SUBMISSION_REQUEST_ERROR_MEANINGS: dict[int, str] = {
     SubmissionRequestErrorCode.IDEMPOTENCY_KEY_MISSING_OR_REPEATED.value: "沒有剛好一個 Idempotency-Key 標頭",
     SubmissionRequestErrorCode.IDEMPOTENCY_KEY_NOT_UUID.value: "Idempotency-Key 不是標準寫法的 UUID",
     SubmissionRequestErrorCode.EVENT_VERSION_UNSUPPORTED.value: "API Gateway 的事件版本不是 2.0",
+    SubmissionRequestErrorCode.EVENT_UNREADABLE.value: "事件不是 API Gateway 的請求格式",
 }
 
 

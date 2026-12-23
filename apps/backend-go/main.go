@@ -42,7 +42,7 @@ func (h *lambdaHandler) Handle(ctx context.Context, raw json.RawMessage) (any, e
 	}
 	var request events.APIGatewayV2HTTPRequest
 	if err := json.Unmarshal(raw, &request); err != nil {
-		return errorResponse(400, requestFormatMessage), nil
+		return h.submitter.rejectUnreadableEvent(), nil
 	}
 	return h.submitter.Handle(ctx, request), nil
 }

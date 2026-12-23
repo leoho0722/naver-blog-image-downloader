@@ -1076,7 +1076,6 @@ func wrongShapeCases() []jobServiceShapeCase {
 		shapeCase("error.retryable 不存在", JobServiceOperationClaim, `{"ok":false,"error":{"code":"expired","message":"m"}}`),
 		shapeCase("error.retryable 不是布林", JobServiceOperationClaim, `{"ok":false,"error":{"code":"expired","message":"m","retryable":"false"}}`),
 		shapeCase("conflict 沒有 field", JobServiceOperationCreate, failure("conflict", "")),
-		shapeCase("conflict 的 field 不認得", JobServiceOperationCreate, failure("conflict", `,"field":"expires_at"`)),
 		shapeCase("conflict 的 field 不是字串", JobServiceOperationCreate, failure("conflict", `,"field":1`)),
 		shapeCase("not_processing 沒有 status", JobServiceOperationClaim, failure("not_processing", "")),
 		shapeCase("not_processing 的 status 是數字", JobServiceOperationClaim, failure("not_processing", `,"status":1`)),
@@ -1352,7 +1351,7 @@ func TestJobServiceClientLimitsAsyncRequestsTo256KiB(t *testing.T) {
 			if len(fake.records) != 0 {
 				t.Fatalf("超過上限不應該送出呼叫：got=%d", len(fake.records))
 			}
-			requireCallRecord(t, requireOneCallRecord(t, logs), scenario.operation, string(CallFailureKindRequestTooLarge), "ERROR")
+			requireCallRecord(t, requireOneCallRecord(t, logs), scenario.operation, string(CallFailureKindRequestTooLarge), "WARN")
 		})
 	}
 
@@ -1427,8 +1426,51 @@ func requireCallRecord(t *testing.T, record map[string]any, operation JobService
 	}
 }
 
+// TestJobServiceClientRecordsTheReportedNextStep 逐列驗證「Reported next steps」表：create、confirm_dispatch 與 reject_dispatch 成功時，
+// 那次呼叫的 job_service_call 帶任務服務回報的 next；claim 沒有下一步，紀錄就沒有這個欄位。
+// spectra-scenario: backend-ai-photo-parser / Record the next step the job service reported
+// spectra-scenario: backend-ai-photo-parser / Record the next step the job service reported / Reported next steps
+func TestJobServiceClientRecordsTheReportedNextStep(t *testing.T) {
+	job := testJobServiceJobJSON("processing")
+	cases := []struct {
+		// operation 是這一列呼叫的操作，也是子測試名稱的開頭。
+		operation JobServiceOperation
+		// response 是任務服務的成功回應。
+		response string
+		// wantNext 是預期紀錄帶的 next；空字串代表紀錄不能有這個欄位。
+		wantNext string
+	}{
+		{operation: JobServiceOperationCreate, response: fmt.Sprintf(`{"ok":true,"created":true,"next":"dispatch","job":%s}`, job), wantNext: "dispatch"},
+		{operation: JobServiceOperationCreate, response: fmt.Sprintf(`{"ok":true,"created":false,"next":"failed","job":%s}`, job), wantNext: "failed"},
+		{operation: JobServiceOperationConfirmDispatch, response: fmt.Sprintf(`{"ok":true,"next":"accepted","job":%s}`, job), wantNext: "accepted"},
+		{operation: JobServiceOperationRejectDispatch, response: fmt.Sprintf(`{"ok":true,"next":"failed","job":%s}`, job), wantNext: "failed"},
+		{operation: JobServiceOperationClaim, response: fmt.Sprintf(`{"ok":true,"job":%s}`, job)},
+	}
+	calls := make(map[JobServiceOperation]jobServiceCall)
+	for _, call := range allJobServiceCalls() {
+		calls[call.operation] = call
+	}
+	for _, testCase := range cases {
+		t.Run(string(testCase.operation)+" "+testCase.wantNext, func(t *testing.T) {
+			client, logs := newTestJobServiceClient(t, newFakeJobServiceLambda(replyWithPayload(http.StatusOK, testCase.response)))
+			if err := calls[testCase.operation].call(context.Background(), client); err != nil {
+				t.Fatalf("呼叫應該成功：%v", err)
+			}
+			record := requireOneCallRecord(t, logs)
+			if testCase.wantNext == "" {
+				requireCallRecord(t, record, testCase.operation, "ok", "INFO")
+				return
+			}
+			requireCallRecord(t, record, testCase.operation, "ok", "INFO", "next")
+			if record["next"] != testCase.wantNext {
+				t.Fatalf("紀錄應帶任務服務回報的 next：got=%v want=%s", record["next"], testCase.wantNext)
+			}
+		})
+	}
+}
+
 // TestJobServiceClientWritesOneCallRecord 確認每次呼叫剛好印一行 job_service_call：
-// 同步成功記 ok、非同步記 queued、規則錯誤記錯誤代號、呼叫失敗記分類名稱；
+// 同步成功記 ok、非同步記 queued、規則錯誤記錯誤代號、呼叫失敗記分類名稱 (成功時的 next 由 TestJobServiceClientRecordsTheReportedNextStep 檢查)；
 // 呼叫失敗帶有 AWS 錯誤代碼與 HTTP 狀態碼時另加兩個欄位；紀錄不含回應內容、認領代號、文章網址、函式 ARN 與帳號 ID。
 func TestJobServiceClientWritesOneCallRecord(t *testing.T) {
 	forbidden := []string{testJobServiceBlogURL, testJobServiceClaimToken, testJobServiceFunctionARN, testJobServiceAccountID, "請求與已保存的任務不符"}
@@ -1494,6 +1536,20 @@ type jobServiceReplyCase struct {
 // newReplyCase 建立一筆有名字的替身回應。
 func newReplyCase(name string, reply jobServiceReplyFunction) jobServiceReplyCase {
 	return jobServiceReplyCase{name: name, reply: reply}
+}
+
+// TestJobServiceClientKeepsUnknownConflictField 確認 conflict 的 field 是 Go 還不認得的值時，仍然是規則錯誤 (不是呼叫失敗)，
+// 欄位原樣保留，由提交入口決定怎麼回答；conflict 重送也不會成功，不能當成可以重試的呼叫失敗。
+// spectra-scenario: backend-ai-photo-parser / Answer a conflict that names an unknown field
+func TestJobServiceClientKeepsUnknownConflictField(t *testing.T) {
+	payload := `{"ok":false,"error":{"code":"conflict","message":"請求與已保存的任務不符","retryable":false,"field":"expires_at"}}`
+	client, logs := newTestJobServiceClient(t, newFakeJobServiceLambda(replyWithPayload(http.StatusOK, payload)))
+	_, err := client.Create(context.Background(), testJobServiceJobID, testJobServiceBlogURL)
+	ruleError := requireRuleError(t, err, JobServiceOperationCreate, JobServiceErrorCodeConflict)
+	if ruleError.Field != "expires_at" {
+		t.Fatalf("不認得的欄位應原樣保留：%q", ruleError.Field)
+	}
+	requireCallRecord(t, requireOneCallRecord(t, logs), JobServiceOperationCreate, "conflict", "WARN")
 }
 
 // TestJobServiceClientKeepsSensitiveTextOutOfErrorsAndLogs 確認任務服務或 Lambda 回傳的內容 (含函式 ARN、帳號 ID 與其他回應文字) 不會出現在

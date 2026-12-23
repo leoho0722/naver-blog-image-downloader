@@ -16,7 +16,7 @@ API Gateway 的 HTTP 請求（routeKey 是 POST /api/photos，帶 Idempotency-Ke
   回 503、任務維持處理中、沒有呼叫 reject_dispatch；加上 create 回的 created 不是布林時當成程式有誤
 - dispatch_failure 的印出時機（DispatchFailureLogTimingTests）：派送被確定拒絕、reject_dispatch 之後以例外結束時，
   dispatch_failure 已經印在例外之前
-- 拒絕的原因（RejectionReasonTests）：範例表「Rejection reasons」的每一列
+- 拒絕的原因（RejectionReasonTests）：範例表「Rejection reasons」的每一列，加上 conflict 沒有帶認得的 field 時照舊回 503
 - 設定與範圍（ConfigurationTests、RouteScopeTests）：沒設定 EXTRACTION_FUNCTION_NAME 時在建立任務之前結束、
   Cache-Control 不外漏、內部請求不派送、其他錯誤不攔截
 
@@ -1603,6 +1603,31 @@ class RejectionReasonTests(SubmissionTestCase):
                 503, "job_service_rule_error", job_service_operation="create", job_service_outcome="unavailable"
             )
             self.assert_log_lines(output, submit_rejected=[rejected], dispatch_failure=[])
+
+    def test_answer_busy_when_the_conflict_names_no_known_field(self):
+        """create 回 conflict，但 field 是不認得的值、沒帶或不是字串：回可重試的 503 與 job_service_rule_error，不派送
+
+        Go 端點遇到不認得的欄位時回 409，這裡不同：提交入口與 create 在同一個映像裡，不會遇到比自己新的 field，
+        所以出現時當成程式有誤，不猜測說明。
+        """
+        cases = (
+            ("unknown_field", {"field": "article_revision"}),
+            ("missing_field", {}),
+            ("field_not_a_string", {"field": 7}),
+        )
+        for case_name, extra in cases:
+            with self.subTest(case_name=case_name):
+                self.reset(REPLAY_AT)
+                error = {"code": "conflict", "message": "請求與已保存的任務不符", "retryable": False, **extra}
+                with mock.patch("jobs.api.handle_request", return_value={"ok": False, "error": error}):
+                    response, output = self.submit(valid_event())
+
+                self.assert_response(response, 503, {"error": SERVICE_BUSY_MESSAGE})
+                self.assertEqual(self.backend.lambda_client.invocations, [])
+                rejected = rejected_entry(
+                    503, "job_service_rule_error", job_service_operation="create", job_service_outcome="conflict"
+                )
+                self.assert_log_lines(output, submit_rejected=[rejected], dispatch_failure=[])
 
 
 class ConfigurationTests(SubmissionTestCase):

@@ -74,6 +74,11 @@
       "value": 2041,
       "name": "EVENT_VERSION_UNSUPPORTED",
       "meaning": "API Gateway 的事件版本不是 2.0"
+    },
+    {
+      "value": 2042,
+      "name": "EVENT_UNREADABLE",
+      "meaning": "事件不是 API Gateway 的請求格式"
     }
   ],
   "cases": [

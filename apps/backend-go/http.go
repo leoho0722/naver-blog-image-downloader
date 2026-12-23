@@ -127,6 +127,8 @@ const (
 const (
 	// submitReasonUnsupportedEventVersion 代表事件不是 HTTP API v2 的 2.0 格式。
 	submitReasonUnsupportedEventVersion = "unsupported_event_version"
+	// submitReasonUnreadableEvent 代表事件的欄位型別不對，讀不成 HTTP API v2 的請求；經 API Gateway 不會發生，只有直接呼叫函式才會。
+	submitReasonUnreadableEvent = "unreadable_event"
 	// submitReasonRouteNotFound 代表請求路徑不是 agentPhotoPath。
 	submitReasonRouteNotFound = "route_not_found"
 	// submitReasonMethodNotAllowed 代表請求方法不是 POST。
@@ -145,6 +147,9 @@ const (
 	submitReasonKeyBoundToOtherJob = "key_bound_to_other_job"
 	// submitReasonKeyUsedForOtherArticle 代表同一把 Idempotency-Key 已用於另一篇文章 (任務服務回 conflict，不符的欄位是 blog_url)。
 	submitReasonKeyUsedForOtherArticle = "key_used_for_other_article"
+	// submitReasonKeyConflictUnknownField 代表同一把 Idempotency-Key 和已保存的任務不符，但不符的欄位是 Go 還不認得的值
+	// (任務服務比 Go 先上線新的 field)；回 409，不回可重試的 503。
+	submitReasonKeyConflictUnknownField = "key_conflict_unknown_field"
 	// submitReasonJobServiceRuleError 代表任務服務回了提交入口無法處理的規則錯誤 (conflict 以外的代號，例如 unavailable、
 	// not_found、bad_request)；欄位 job_service_operation 是呼叫的操作，job_service_outcome 是錯誤代號。
 	submitReasonJobServiceRuleError = "job_service_rule_error"
@@ -172,8 +177,8 @@ type apiResponse struct {
 //     每個 400 的 error 都是白話說明加上「（錯誤代碼：N）」，紀錄多帶 error_code 與 error_meaning，代碼定義見 SubmissionRequestErrorCode。
 //   - 404、405：API 路徑或 HTTP 方法不對 (不帶錯誤代碼)；405 另外帶 allow 標頭，值是 POST，告訴呼叫端可以用的方法。
 //   - 409：同一把 Idempotency-Key 已綁定其他文章或其他任務。
-//   - 503：解析器尚未就緒、暫時無法呼叫任務服務、整體時間用完，或派送結果不明；可用同一把 Idempotency-Key 重試。
-//   - 500：任務已確定失敗 (例如派送被確定拒絕)，回傳已保存的錯誤說明。
+//   - 503：解析器尚未就緒、暫時無法呼叫任務服務、整體時間用完、派送結果不明，或重送時派送被確定拒絕；可用同一把 Idempotency-Key 重試。
+//   - 500：任務已確定失敗 (例如第一次提交的派送被確定拒絕)，回傳已保存的錯誤說明。
 //
 // 所有回應的 error 都是一般使用者看得懂、能照做的白話說明，不提內部用語；
 // 沒有受理的技術原因 (哪一種情況、底層錯誤的分類) 另外寫進結構化紀錄。
@@ -210,6 +215,12 @@ func (s *Submitter) Handle(ctx context.Context, request events.APIGatewayV2HTTPR
 		return s.rejectInvalidRequest(slog.LevelInfo, submitReasonInvalidRequest, code, slog.String("detail", err.Error()))
 	}
 	return s.submit(ctx, input, invokedFunctionARN(ctx))
+}
+
+// rejectUnreadableEvent 是事件讀不成 HTTP API v2 請求時的 400 回應，由 main.go 的 Lambda 入口呼叫：
+// 和其他 400 一樣帶錯誤代碼，並寫一筆 submit_rejected 紀錄；紀錄不含事件內容，也不含解析錯誤的文字。
+func (s *Submitter) rejectUnreadableEvent() events.APIGatewayV2HTTPResponse {
+	return s.rejectInvalidRequest(slog.LevelWarn, submitReasonUnreadableEvent, SubmissionRequestErrorCodeEventUnreadable)
 }
 
 // reject 記錄沒有受理的技術原因，再回傳只帶白話說明的錯誤回應。

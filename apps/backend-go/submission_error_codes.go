@@ -42,6 +42,8 @@ const (
 	SubmissionRequestErrorCodeIdempotencyKeyNotUUID SubmissionRequestErrorCode = 2032
 	// SubmissionRequestErrorCodeEventVersionUnsupported 代表 API Gateway 傳來的事件版本不是 2.0。只有 Go 會產生，Python 不檢查事件版本。
 	SubmissionRequestErrorCodeEventVersionUnsupported SubmissionRequestErrorCode = 2041
+	// SubmissionRequestErrorCodeEventUnreadable 代表事件讀不成 API Gateway 的請求格式，例如標頭不是物件；經 API Gateway 不會發生，只有直接呼叫函式才會。只有 Go 會產生。
+	SubmissionRequestErrorCodeEventUnreadable SubmissionRequestErrorCode = 2042
 )
 
 // unknownSubmissionRequestErrorMeaning 是查不到代碼時回傳的說明，例如數值沒有定義（像 2000 或 1001），或是零值。
@@ -64,6 +66,7 @@ var submissionRequestErrorMeanings = map[SubmissionRequestErrorCode]string{
 	SubmissionRequestErrorCodeIdempotencyKeyMissingOrRepeated: "沒有剛好一個 Idempotency-Key 標頭",
 	SubmissionRequestErrorCodeIdempotencyKeyNotUUID:           "Idempotency-Key 不是標準寫法的 UUID",
 	SubmissionRequestErrorCodeEventVersionUnsupported:         "API Gateway 的事件版本不是 2.0",
+	SubmissionRequestErrorCodeEventUnreadable:                 "事件不是 API Gateway 的請求格式",
 }
 
 // SubmissionRequestErrorMeaning 回傳代碼的白話說明。查不到的數值（包括零值）回傳「未知的錯誤代碼」，不會當機。

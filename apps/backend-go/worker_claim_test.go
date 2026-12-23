@@ -479,8 +479,9 @@ func TestWorkerReturnsErrorAndNoSummaryWhenResultCannotBeSent(t *testing.T) {
 }
 
 // TestWorkerFailsJobWhenClaimedArticleURLIsNotNormalized 驗證認領回來的文章網址不是 NormalizeBlogURL 的結果 (只有資料被改壞時才會發生) 時，
-// worker 不解析，送 fail，結果只有通用的失敗說明，不含網址。
+// worker 不解析，送 fail，結果只有通用的失敗說明，不含網址；另寫一筆 error 等級的 parse_failed，分類是 article_url_invalid，紀錄也不含網址。
 // spectra-scenario: backend-ai-photo-parser / Run a worker through the job service
+// spectra-scenario: backend-ai-photo-parser / Record a claimed job whose article URL is not normalized
 func TestWorkerFailsJobWhenClaimedArticleURLIsNotNormalized(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
 	for _, blogURL := range []string{"https://m.blog.naver.com/fixture-user/225000000001", "https://example.com/not-a-naver-article", ""} {
@@ -498,7 +499,11 @@ func TestWorkerFailsJobWhenClaimedArticleURLIsNotNormalized(t *testing.T) {
 			if parser.calls.Load() != 0 || fail.timedOut || fail.result == nil || !reflect.DeepEqual(fail.result.Errors, []string{wantFailedFallbackMessage}) {
 				t.Fatalf("應不解析並送出通用的失敗說明：parser=%d fail=%+v", parser.calls.Load(), fail)
 			}
+			requireOneParseFailureRecord(t, harness.logs, pending.JobID, "article_url_invalid", "ERROR")
 			requireOneSummary(t, harness.logs, pending.JobID, "failed")
+			if blogURL != "" {
+				requireNoSecretsInLogs(t, harness.logs, blogURL)
+			}
 		})
 	}
 }
@@ -524,8 +529,9 @@ type oversizedResultCase struct {
 // TestWorkerSendsFailWhenCompleteRequestIsLargerThan256KiB 驗證 complete 的請求內容 (實際送出的 JSON) 剛好 256 KiB 時仍送 complete，
 // 多 1 個位元組就改送 fail，說明是 resultTooLargeMessage，並寫一筆 result_too_large 紀錄 (帶任務 ID、照片數量與大小上限)；
 // 兩種情況事件都正常結束，任務合計紀錄的狀態分別是 completed 與 failed。這個測試用真正的任務服務客戶端接 Lambda 用戶端替身，
-// 才看得到實際送出的請求內容。
+// 才看得到實際送出的請求內容；沒有送出的 complete 記一筆 warn 的 job_service_call，改送的 fail 記一筆 info。
 // spectra-scenario: backend-ai-photo-parser / Run a worker through the job service
+// spectra-scenario: backend-ai-photo-parser / Record a result too large to send as a warning
 func TestWorkerSendsFailWhenCompleteRequestIsLargerThan256KiB(t *testing.T) {
 	// maxRequestBytes 是非同步呼叫的請求大小上限 256 KiB，以位元組計。
 	const maxRequestBytes = 262144
@@ -617,6 +623,14 @@ func TestWorkerSendsFailWhenCompleteRequestIsLargerThan256KiB(t *testing.T) {
 			if len(tooLarge) != 1 || tooLarge[0]["job_id"] != pending.JobID || tooLarge[0]["level"] != "WARN" ||
 				numberField(t, tooLarge[0], "image_url_count") != 1 || numberField(t, tooLarge[0], "max_request_bytes") != maxRequestBytes {
 				t.Fatalf("應記錄一筆帶任務 ID、照片數量與大小上限的 warn 紀錄：%s", logs.text())
+			}
+			// 依呼叫順序：認領成功、沒有送出的 complete、改送的 fail
+			calls := make([]string, 0)
+			for _, record := range recordsWithEvent(logs.records(t), "job_service_call") {
+				calls = append(calls, fmt.Sprintf("%v %v %v", record["op"], record["outcome"], record["level"]))
+			}
+			if want := []string{"claim ok INFO", "complete request_too_large WARN", "fail queued INFO"}; !reflect.DeepEqual(calls, want) {
+				t.Fatalf("任務服務呼叫的紀錄不符：got=%v want=%v", calls, want)
 			}
 			requireNoSecretsInLogs(t, logs, strings.Repeat("a", 64))
 		})

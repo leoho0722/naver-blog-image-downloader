@@ -115,15 +115,11 @@ func NewSubmitter(jobService JobServiceClient, dispatcher BackgroundDispatcher, 
 	return submitter
 }
 
-// logDispatchFailure 寫入一筆背景任務派送失敗的紀錄：確定被拒絕是 error，結果不明是 warn。
+// logDispatchFailure 寫入一筆背景任務派送失敗的紀錄：確定被拒絕是 error，結果不明是 warn；message 說明任務接下來會怎樣。
 // cause 是底層的原始錯誤，只取分類寫進紀錄 (見 errorDetailAttrs)。
-func (s *Submitter) logDispatchFailure(level slog.Level, jobID, failureKind string, cause error) {
+func (s *Submitter) logDispatchFailure(level slog.Level, message, jobID, failureKind string, cause error) {
 	if s == nil || s.logger == nil {
 		return
-	}
-	message := "背景任務派送結果不明，任務維持處理中並請呼叫端稍後重試"
-	if failureKind == dispatchKindRejected {
-		message = "背景任務派送被確定拒絕，任務將保存為失敗"
 	}
 	fields := []slog.Attr{
 		slog.String("event", logEventDispatchFailure),
@@ -151,7 +147,7 @@ func (s *Submitter) submit(ctx context.Context, input submissionInput, invokedAR
 	}
 	switch created.Next {
 	case JobSubmissionNextDispatch:
-		return s.dispatchJob(submitContext, input.IdempotencyKey, invokedARN)
+		return s.dispatchJob(submitContext, input.IdempotencyKey, invokedARN, created.Created)
 	case JobSubmissionNextAccepted:
 		return acceptedResponse(input.IdempotencyKey)
 	case JobSubmissionNextFailed:
@@ -162,7 +158,8 @@ func (s *Submitter) submit(ctx context.Context, input submissionInput, invokedAR
 }
 
 // answerCreateError 把 create 回報的錯誤整理成回應：
-// conflict 依 field 回兩種 409 說明 (parser 不同是綁定了其他任務，blog_url 不同是用於另一篇文章)，
+// conflict 依 field 回 409 說明 (parser 不同是綁定了其他任務，blog_url 不同是用於另一篇文章，不認得的欄位用通用的說明)；
+// conflict 用同一把 key 重送也不會成功，所以一律不回可重試的 503。
 // 其他代號、被節流、函式錯誤、逾時、連線錯誤與回應形狀不對，一律回可重試的 503。
 func (s *Submitter) answerCreateError(jobID string, err error) events.APIGatewayV2HTTPResponse {
 	var ruleError *JobServiceRuleError
@@ -172,6 +169,9 @@ func (s *Submitter) answerCreateError(jobID string, err error) events.APIGateway
 			return s.reject(slog.LevelInfo, http.StatusConflict, requestConflictOtherJobMessage, jobID, submitReasonKeyBoundToOtherJob)
 		case ConflictFieldBlogURL:
 			return s.reject(slog.LevelInfo, http.StatusConflict, requestConflictOtherArticleMessage, jobID, submitReasonKeyUsedForOtherArticle)
+		default:
+			// 任務服務比 Go 先上線新的 field 時才會走到這裡，以 warn 記下來，提醒 Go 要跟上
+			return s.reject(slog.LevelWarn, http.StatusConflict, requestConflictOtherJobMessage, jobID, submitReasonKeyConflictUnknownField)
 		}
 	}
 	return s.busyFromJobServiceError(JobServiceOperationCreate, jobID, err)
@@ -181,8 +181,12 @@ func (s *Submitter) answerCreateError(jobID string, err error) events.APIGateway
 //   - 已確認：呼叫任務服務的 confirm_dispatch，依它回報的 next 回 202 或 500。
 //   - 結果不明 (逾時、沒有回應、限流、函式更新中、服務端錯誤，以及任何無法分類的錯誤)：
 //     不呼叫任務服務，任務維持處理中，回可重試的 503。
-//   - 確定拒絕 (權限不足、函式不存在、請求無效)：呼叫任務服務的 reject_dispatch，依它回報的 next 回 500 或 202。
-func (s *Submitter) dispatchJob(ctx context.Context, jobID, invokedARN string) events.APIGatewayV2HTTPResponse {
+//   - 確定拒絕 (權限不足、函式不存在、請求無效)：這次才建立的任務呼叫任務服務的 reject_dispatch，依它回報的 next 回 500 或 202；
+//     重送 (created 是 false) 比照結果不明，不呼叫任務服務，任務維持處理中，回可重試的 503。
+//     重送代表先前至少有一次請求派送過，那次的事件可能已經送達 (只是沒記錄到)，這次的拒絕不能證明先前的也沒送達，和 Python 的一般任務相同。
+//
+// created 是 create 回報的「這次才建立任務」。
+func (s *Submitter) dispatchJob(ctx context.Context, jobID, invokedARN string, created bool) events.APIGatewayV2HTTPResponse {
 	err := s.dispatcher.Dispatch(ctx, invokedARN, WorkerEvent{WorkerType: workerTypeAgentPhoto, JobID: jobID})
 	if err == nil {
 		confirmed, confirmErr := s.jobService.ConfirmDispatch(ctx, jobID)
@@ -198,12 +202,16 @@ func (s *Submitter) dispatchJob(ctx context.Context, jobID, invokedARN string) e
 			cause = failure.Cause
 		}
 	}
+	if rejected && !created {
+		s.logDispatchFailure(slog.LevelError, "重送時背景任務派送被確定拒絕，先前的派送可能已經送達，任務維持處理中並請呼叫端稍後重試", jobID, dispatchKindRejected, cause)
+		return serviceBusyResponse()
+	}
 	if rejected {
-		s.logDispatchFailure(slog.LevelError, jobID, dispatchKindRejected, cause)
+		s.logDispatchFailure(slog.LevelError, "背景任務派送被確定拒絕，任務將保存為失敗", jobID, dispatchKindRejected, cause)
 		rejectedOutcome, rejectErr := s.jobService.RejectDispatch(ctx, jobID)
 		return s.answerDispatchOutcome(JobServiceOperationRejectDispatch, jobID, rejectedOutcome, rejectErr)
 	}
-	s.logDispatchFailure(slog.LevelWarn, jobID, dispatchKindOutcomeUnknown, cause)
+	s.logDispatchFailure(slog.LevelWarn, "背景任務派送結果不明，任務維持處理中並請呼叫端稍後重試", jobID, dispatchKindOutcomeUnknown, cause)
 	return serviceBusyResponse()
 }
 

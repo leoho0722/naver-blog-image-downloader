@@ -45,7 +45,7 @@ const (
 	jobStatusProcessing = "processing"
 	// jobStatusCompleted 是任務的「已完成」狀態，代表解析成功，照片清單已保存在結果裡。
 	jobStatusCompleted = "completed"
-	// jobStatusFailed 是任務的「已失敗」狀態，代表解析失敗、派送被確定拒絕，或任務逾期，原因寫在結果的錯誤說明裡。
+	// jobStatusFailed 是任務的「已失敗」狀態，代表解析失敗、第一次提交的派送被確定拒絕，或任務逾期，原因寫在結果的錯誤說明裡。
 	jobStatusFailed = "failed"
 )
 
@@ -173,7 +173,7 @@ const (
 )
 
 // ConflictField 是 conflict 規則錯誤指出「請求和已保存的任務哪個欄位不符」的值。
-// 提交入口依它選擇 409 的說明文字，所以不認得的值一律當成呼叫失敗。
+// 提交入口依它選擇 409 的說明文字；任務服務之後多回了這裡沒有列出的值時，客戶端原樣保留，提交入口改用通用的 409 說明。
 type ConflictField string
 
 // conflict 錯誤會指出的兩個欄位，與任務服務回應裡 error.field 相同。
@@ -205,7 +205,7 @@ const (
 	// CallFailureKindNotJSONObject 代表任務服務的回應內容不是 JSON 物件 (空白、陣列、字串、null 或不是合法的 JSON)。
 	CallFailureKindNotJSONObject CallFailureKind = "not_json_object"
 	// CallFailureKindMalformedResponse 代表回應是 JSON 物件，但形狀不是約定的樣子，例如缺少必要欄位、欄位型別不對、
-	// next 或 field 不認得，或非同步呼叫的狀態碼不是 202。客戶端不猜測，一律當成失敗。
+	// next 不認得，或非同步呼叫的狀態碼不是 202。客戶端不猜測，一律當成失敗。
 	CallFailureKindMalformedResponse CallFailureKind = "malformed_response"
 	// CallFailureKindUnknownErrorCode 代表任務服務回的錯誤代號不在 JobServiceErrorCode 列出的範圍內。
 	CallFailureKindUnknownErrorCode CallFailureKind = "unknown_error_code"
@@ -246,7 +246,7 @@ type JobServiceRuleError struct {
 	Message string
 	// Retryable 是任務服務標示「稍後重送同一個請求有沒有機會成功」，目前只有 unavailable 是 true。
 	Retryable bool
-	// Field 是 conflict 錯誤指出不符的欄位；其他代號是空字串。
+	// Field 是 conflict 錯誤指出不符的欄位，可能是 ConflictField 沒有列出的值；其他代號是空字串。
 	Field ConflictField
 	// Status 是 not_processing 錯誤帶回的已保存任務狀態；任務服務回 null (保存的狀態不是字串) 時為 nil，其他代號也是 nil。
 	Status *string
@@ -498,7 +498,7 @@ func (c *LambdaJobServiceClient) Fail(ctx context.Context, jobID, claimToken str
 		request.TimedOut = true
 	default:
 		notBuilt := &JobServiceCallFailure{Operation: JobServiceOperationFail, Kind: CallFailureKindRequestNotBuilt}
-		c.logCall(JobServiceOperationFail, jobID, jobServiceOutcomeQueued, notBuilt, 0)
+		c.logCall(JobServiceOperationFail, jobID, jobServiceOutcomeQueued, "", notBuilt, 0)
 		return notBuilt
 	}
 	return c.callAsync(ctx, JobServiceOperationFail, jobID, request)
@@ -508,7 +508,7 @@ func (c *LambdaJobServiceClient) Fail(ctx context.Context, jobID, claimToken str
 func (c *LambdaJobServiceClient) callSync(ctx context.Context, operation JobServiceOperation, jobID string, request any) (jobServiceResult, error) {
 	started := time.Now()
 	result, err := c.invokeSync(ctx, operation, jobID, request)
-	c.logCall(operation, jobID, jobServiceOutcomeOK, err, time.Since(started))
+	c.logCall(operation, jobID, jobServiceOutcomeOK, result.next, err, time.Since(started))
 	return result, err
 }
 
@@ -516,7 +516,7 @@ func (c *LambdaJobServiceClient) callSync(ctx context.Context, operation JobServ
 func (c *LambdaJobServiceClient) callAsync(ctx context.Context, operation JobServiceOperation, jobID string, request any) error {
 	started := time.Now()
 	err := c.invokeAsync(ctx, operation, request)
-	c.logCall(operation, jobID, jobServiceOutcomeQueued, err, time.Since(started))
+	c.logCall(operation, jobID, jobServiceOutcomeQueued, "", err, time.Since(started))
 	return err
 }
 
@@ -579,9 +579,11 @@ func (c *LambdaJobServiceClient) invokeAsync(ctx context.Context, operation JobS
 
 // logCall 寫入一筆 job_service_call 紀錄，每次呼叫剛好一筆。
 // 欄位：event、op、job_id、outcome、duration_ms。outcome 在成功時是 successOutcome (同步為 ok，非同步為 queued)，
-// 規則錯誤時是錯誤代號，呼叫失敗時是分類名稱。呼叫失敗帶有 AWS 錯誤代碼或 HTTP 狀態碼時，另加 error_code 與 error_http_status 兩個欄位。
-// 規則錯誤的紀錄等級是 warn，呼叫失敗是 error。紀錄不含回應內容、函式 ARN 或帳號 ID。
-func (c *LambdaJobServiceClient) logCall(operation JobServiceOperation, jobID, successOutcome string, err error, elapsed time.Duration) {
+// 規則錯誤時是錯誤代號，呼叫失敗時是分類名稱。create、confirm_dispatch、reject_dispatch 成功時另加 next (任務服務回報的下一步)，
+// next 是空字串時不寫這個欄位。呼叫失敗帶有 AWS 錯誤代碼或 HTTP 狀態碼時，另加 error_code 與 error_http_status 兩個欄位。
+// 規則錯誤的紀錄等級是 warn，呼叫失敗是 error；只有請求太大而沒有送出 (request_too_large) 是 warn，
+// 因為那是客戶端照規則不送出，worker 會改送較小的 fail，不是呼叫出了問題。紀錄不含回應內容、函式 ARN 或帳號 ID。
+func (c *LambdaJobServiceClient) logCall(operation JobServiceOperation, jobID, successOutcome string, next JobSubmissionNext, err error, elapsed time.Duration) {
 	if c == nil || c.logger == nil {
 		return
 	}
@@ -593,6 +595,9 @@ func (c *LambdaJobServiceClient) logCall(operation JobServiceOperation, jobID, s
 	var callFailure *JobServiceCallFailure
 	switch {
 	case err == nil:
+		if next != "" {
+			extra = append(extra, slog.String("next", string(next)))
+		}
 	case errors.As(err, &ruleError):
 		level = slog.LevelWarn
 		message = "任務服務回報規則錯誤"
@@ -601,6 +606,10 @@ func (c *LambdaJobServiceClient) logCall(operation JobServiceOperation, jobID, s
 		level = slog.LevelError
 		message = "任務服務呼叫失敗"
 		outcome = string(callFailure.Kind)
+		if callFailure.Kind == CallFailureKindRequestTooLarge {
+			level = slog.LevelWarn
+			message = "請求內容太大，沒有送出這次任務服務呼叫"
+		}
 		if callFailure.ErrorCode != "" {
 			extra = append(extra, slog.String("error_code", callFailure.ErrorCode))
 		}
@@ -742,7 +751,7 @@ func interpretResponse(operation JobServiceOperation, jobID string, payload []by
 }
 
 // interpretRuleError 解讀 ok 為 false 的回應：error 必須是物件，code 與 message 必須是字串，retryable 必須是布林，
-// 代號必須是 JobServiceErrorCode 列出的其中一個；conflict 還必須帶認得的 field，not_processing 還必須帶 status (字串或 null)。
+// 代號必須是 JobServiceErrorCode 列出的其中一個；conflict 還必須帶字串的 field (不認得的值原樣保留)，not_processing 還必須帶 status (字串或 null)。
 func interpretRuleError(operation JobServiceOperation, object jsonObject) error {
 	detail, hasError := object.objectField("error")
 	if !hasError {
@@ -761,12 +770,11 @@ func interpretRuleError(operation JobServiceOperation, object jsonObject) error 
 	ruleError := &JobServiceRuleError{Operation: operation, Code: code, Message: message, Retryable: retryable}
 	switch code {
 	case JobServiceErrorCodeConflict:
-		fieldText, hasField := detail.stringField("field")
-		field, knownField := parseConflictField(fieldText)
-		if !hasField || !knownField {
+		field, hasField := detail.stringField("field")
+		if !hasField {
 			return malformedResponse(operation)
 		}
-		ruleError.Field = field
+		ruleError.Field = ConflictField(field)
 	case JobServiceErrorCodeNotProcessing:
 		status, hasStatus := detail.nullableStringField("status")
 		if !hasStatus {
@@ -814,17 +822,6 @@ func parseJobServiceErrorCode(text string) (JobServiceErrorCode, bool) {
 	case JobServiceErrorCodeNotFound, JobServiceErrorCodeMalformed, JobServiceErrorCodeUnavailable, JobServiceErrorCodeBadRequest, JobServiceErrorCodeConflict,
 		JobServiceErrorCodeNotProcessing, JobServiceErrorCodeAlreadyClaimed, JobServiceErrorCodeClaimMismatch, JobServiceErrorCodeExpired:
 		return code, true
-	default:
-		return "", false
-	}
-}
-
-// parseConflictField 把回應裡的 field 文字對應到 ConflictField；不認得時第二個回傳值為 false。
-func parseConflictField(text string) (ConflictField, bool) {
-	field := ConflictField(text)
-	switch field {
-	case ConflictFieldParser, ConflictFieldBlogURL:
-		return field, true
 	default:
 		return "", false
 	}

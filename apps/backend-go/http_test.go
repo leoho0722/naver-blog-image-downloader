@@ -427,7 +427,7 @@ func TestSubmitRejectsNonArticleAndUnsafeURLShapesWithBadRequest(t *testing.T) {
 }
 
 // TestSubmitRejectsSpellingsThatTheWebRejects 驗證規格範例「spellings that Go accepted before the rule was shared」的每一列：
-// 這六種寫法在套用共用規則之前，會通過 url.Parse 而被受理；現在經提交入口都回 400 與白話說明 (請貼上單篇文章的網址)，
+// 這七種寫法在套用共用規則之前，會通過 url.Parse 而被受理；現在經提交入口都回 400 與白話說明 (請貼上單篇文章的網址)，
 // 不呼叫任務服務 (不建立任務)，也不派送背景事件。
 // spectra-scenario: backend-ai-photo-parser / Reject the spellings that the Web rejects
 // spectra-scenario: backend-ai-photo-parser / Reject the spellings that the Web rejects / spellings that Go accepted before the rule was shared
@@ -442,6 +442,7 @@ func TestSubmitRejectsSpellingsThatTheWebRejects(t *testing.T) {
 	}{
 		{name: "empty port", blogURL: "https://blog.naver.com:/user/12345"},
 		{name: "semicolon in the query", blogURL: "https://blog.naver.com/user/12345?a=1;b=2"},
+		{name: "malformed percent escape in the query", blogURL: "https://blog.naver.com/user/12345?x=%zz"},
 		{name: "query part that does not decode to UTF-8", blogURL: "https://blog.naver.com/user/12345?x=%FF"},
 		{name: "backslash in the query", blogURL: "https://blog.naver.com/user/12345?q=a\\"},
 		{name: "control character in the fragment", blogURL: "https://blog.naver.com/user/12345#a\x00"},
@@ -454,7 +455,7 @@ func TestSubmitRejectsSpellingsThatTheWebRejects(t *testing.T) {
 			if response.StatusCode != http.StatusBadRequest {
 				t.Fatalf("網址 %q 預期回覆 400，實際為 %d：%s", testCase.blogURL, response.StatusCode, response.Body)
 			}
-			// 六種寫法都是有帶 blog_url、但不合格的網址，所以代碼是 2022。
+			// 七種寫法都是有帶 blog_url、但不合格的網址，所以代碼是 2022。
 			wantBody := `{"error":"` + messageWithErrorCode(wantRejectedArticleURLMessage, SubmissionRequestErrorCodeBlogURLInvalid) + `"}`
 			if response.Body != wantBody {
 				t.Fatalf("網址 %q 的 400 回應本文應與預期相同：預期 %s，實際 %s", testCase.blogURL, wantBody, response.Body)
