@@ -556,7 +556,7 @@ def _finishing_deadline(claimed_job: dict, invocation_end: float) -> float:
     """算出 worker 的完成期限：呼叫結束時間與認領回來的任務期限較早的那個，再提早 _FINISH_RESERVE_SECONDS 秒
 
     任務期限取自認領回來的任務的 expires_at：任務服務的 claim 保證處理中任務的 expires_at 是整數
-    （不是整數時認領就回 malformed，worker 不會走到這裡），所以不需要再推算期限。
+    （不是整數時認領就回 malformed），jobs.client 收到回應時也會再檢查一次，worker 都不會走到這裡，所以不需要再推算期限。
 
     Args:
         claimed_job (dict): 認領回來的任務文件

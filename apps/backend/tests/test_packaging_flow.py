@@ -2434,6 +2434,65 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
                     self.assertIn("PermissionError", message)
                     self.assertNotIn("Permission denied", message)
 
+    # 規格內文的補充：刪不掉其中一個時接著處理其他目錄；規格的範例表沒有列這一種，所以不標 spectra-scenario
+    def test_continue_with_the_other_leftover_directories(self):
+        """有兩個留下的目錄、其中一個刪不掉：另一個照樣刪掉，打包照常完成；兩個目錄輪流刪不掉，不受列出的順序影響"""
+        # 替換之前的原本函式：只有指定的那個目錄刪不掉
+        real_rmtree = shutil.rmtree
+        for stuck in ("pkg_first", "pkg_second"):
+            with self.subTest(stuck=stuck), contextlib.ExitStack() as stack:
+                backend = install_backend_fakes(self)
+                system_directory = tempfile.gettempdir()
+                for directory in ("pkg_first", "pkg_second"):
+                    os.mkdir(os.path.join(system_directory, directory))
+
+                def refuse_one_directory(path, *args, stuck=stuck, **kwargs):
+                    """刪除 stuck 這個目錄時沒有權限，其他目錄照常刪除"""
+                    if os.path.basename(path) == stuck:
+                        raise PermissionError(errno.EACCES, "Permission denied")
+                    return real_rmtree(path, *args, **kwargs)
+
+                stack.enter_context(mock.patch.dict(os.environ, {"AWS_LAMBDA_FUNCTION_NAME": "photo-python-packager"}))
+                stack.enter_context(mock.patch.object(shutil, "rmtree", new=refuse_one_directory))
+                seed_job_with_images(backend, PACKAGE_IMAGE_URLS[:2])
+                serve_images(backend, PACKAGE_IMAGE_URLS[:2], PACKAGE_IMAGE_CONTENTS[:2])
+
+                package_id, _cache_key, _output = self.submit_and_run_worker_with_output(backend)
+
+                self.assertEqual(backend.s3.read_json(package_state_key(package_id))["status"], "completed")
+                self.assertEqual(os.listdir(system_directory), [stuck])
+
+    # 規格內文的補充：列不出系統暫存目錄；規格的範例表沒有列這一種，所以不標 spectra-scenario
+    def test_package_when_the_system_directory_cannot_be_listed(self):
+        """列不出系統暫存目錄：不清理，只把例外的類別名稱記進打包 log，打包照常完成"""
+        # 替換之前的原本函式：只有系統暫存目錄列不出來
+        real_listdir = os.listdir
+        backend = install_backend_fakes(self)
+        system_directory = tempfile.gettempdir()
+        os.mkdir(os.path.join(system_directory, "pkg_old"))
+
+        def refuse_the_system_directory(path="."):
+            """列出系統暫存目錄時沒有權限，其他目錄照常列出"""
+            if path == system_directory:
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_listdir(path)
+
+        seed_job_with_images(backend, PACKAGE_IMAGE_URLS[:2])
+        serve_images(backend, PACKAGE_IMAGE_URLS[:2], PACKAGE_IMAGE_CONTENTS[:2])
+        with (
+            mock.patch.dict(os.environ, {"AWS_LAMBDA_FUNCTION_NAME": "photo-python-packager"}),
+            mock.patch.object(os, "listdir", new=refuse_the_system_directory),
+        ):
+            package_id, _cache_key, _output = self.submit_and_run_worker_with_output(backend)
+
+        self.assertEqual(backend.s3.read_json(package_state_key(package_id))["status"], "completed")
+        self.assertEqual(os.listdir(system_directory), ["pkg_old"])
+        messages = [entry.get("message", "") for entry in backend.s3.read_json(package_log_key(package_id))["logs"]]
+        listing_messages = [message for message in messages if "列不出暫存目錄" in message]
+        self.assertEqual(len(listing_messages), 1)
+        self.assertIn("PermissionError", listing_messages[0])
+        self.assertNotIn("Permission denied", listing_messages[0])
+
 
 if __name__ == "__main__":
     unittest.main()

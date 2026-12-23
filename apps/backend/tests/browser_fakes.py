@@ -252,6 +252,8 @@ class FakePage(FakeEventTarget):
         self.article_frame_removed = False
         # 等待或查詢圖片元素是不是已經出過錯，用來決定頁面何時離開（DepartureMoment.AFTER_IMAGE_ERROR）
         self.image_error_raised = False
+        # 圖片出過錯之後，每次固定等待要求的毫秒數，依呼叫的順序
+        self.waits_after_image_error: list[float] = []
         # 瀏覽器是不是已經關閉：關閉之後網址不會再更新
         self.closed = False
         # 依序跳出過的提示視窗，測試用它檢查每一個都有關閉
@@ -310,11 +312,16 @@ class FakePage(FakeEventTarget):
         if self.behavior.frame_removed_on_close:
             self.article_frame_removed = True
 
-    def wait_for_timeout(self, *args: Any, **kwargs: Any) -> None:
-        """模擬固定等待：不真的等；圖片出過錯之後的等待，會讓延後離開的頁面更新網址；瀏覽器關閉之後呼叫會拋出例外"""
+    def wait_for_timeout(self, timeout: float) -> None:
+        """模擬固定等待：不真的等；圖片出過錯之後的等待會記下毫秒數，並讓延後離開的頁面更新網址；瀏覽器關閉之後呼叫會拋出例外
+
+        Args:
+            timeout: 要等的毫秒數
+        """
         if self.closed:
             raise RuntimeError("Target page, context or browser has been closed")
         if self.image_error_raised:
+            self.waits_after_image_error.append(timeout)
             self.leave_at(DepartureMoment.AFTER_IMAGE_ERROR)
 
     def wait_for_selector(self, *args: Any, **kwargs: Any) -> None:

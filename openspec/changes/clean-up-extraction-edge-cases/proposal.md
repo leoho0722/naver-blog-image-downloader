@@ -45,7 +45,7 @@
 
 - Affected specs: backend-photo-extraction
 - Affected code:
-  - Modified: apps/backend/src/extraction/naver.py, apps/backend/src/extraction/browser_cleanup.py, apps/backend/src/jobs/client.py, apps/backend/src/data_models.py, apps/backend/tests/browser_fakes.py, apps/backend/tests/test_browser_cleanup.py, apps/backend/tests/test_extraction_deadline.py, apps/backend/tests/test_extraction_flow.py, apps/backend/tests/test_extraction_result.py, apps/backend/tests/test_extraction_in_chromium.py, apps/backend/README.md, apps/backend/docs/README_en-US.md, apps/backend/CLAUDE.md, infra/README.md, apps/backend/pyproject.toml, apps/backend/uv.lock
+  - Modified: apps/backend/src/extraction/naver.py, apps/backend/src/extraction/browser_cleanup.py, apps/backend/src/jobs/client.py, apps/backend/src/data_models.py, apps/backend/tests/browser_fakes.py, apps/backend/tests/flow_fakes.py, apps/backend/tests/test_browser_cleanup.py, apps/backend/tests/test_extraction_deadline.py, apps/backend/tests/test_extraction_flow.py, apps/backend/tests/test_extraction_result.py, apps/backend/tests/test_extraction_in_chromium.py, apps/backend/README.md, apps/backend/docs/README_en-US.md, apps/backend/CLAUDE.md, infra/README.md, apps/backend/pyproject.toml, apps/backend/uv.lock
   - New: none
   - Removed: none
 - 部署：Backend CD（`backend-v3.2.1`）。CloudFormation 模板與其他元件不變。

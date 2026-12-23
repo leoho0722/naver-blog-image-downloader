@@ -794,7 +794,12 @@ class ArticlePageResultTest(unittest.TestCase):
         }
         for name, behavior in cases.items():
             with self.subTest(name=name):
-                self.assert_failed_without_photos(run_extraction(behavior), ARTICLE_UNREADABLE_MESSAGE, None)
+                fake = FakeSyncPlaywright(behavior)
+
+                self.assert_failed_without_photos(run_extraction_with(fake), ARTICLE_UNREADABLE_MESSAGE, None)
+
+                # 出錯之後只等一次，等規格寫的 0.1 秒
+                self.assertEqual(fake.only_page.waits_after_image_error, [100])
 
     def test_do_not_read_the_content_after_an_error_in_the_same_article(self):
         """出錯之後仍停在這篇文章：回原本的錯誤，不讀框架的內容；讀內容沒有逾時，頁面卡住時會一直等

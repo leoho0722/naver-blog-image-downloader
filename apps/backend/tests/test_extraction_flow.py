@@ -104,9 +104,9 @@ TOO_LONG_BLOG_URL = BLOG_URL + "?q=" + "a" * 2017
 # 剛好 2048 位元組的網址（BLOG_URL 的 29 位元組，加上 ?q= 的 3 位元組與 2016 個 a），是允許的最長長度；它的正規網址就是 BLOG_URL
 LONGEST_ACCEPTED_BLOG_URL = BLOG_URL + "?q=" + "a" * 2016
 # 狀態查詢時 S3 沒有文件的任務 job_id
-MISSING_JOB_ID = "00000000-0000-4000-8000-000000000022"
+MISSING_JOB_ID = "missing-job"
 # 狀態查詢時 S3 讀取文件會回報 AccessDenied 的任務 job_id
-LOCKED_JOB_ID = "00000000-0000-4000-8000-000000000023"
+LOCKED_JOB_ID = "locked-job"
 # 狀態查詢範例表裡「已完成」那一列保存的結果：1 個圖片網址
 COMPLETED_STORED_RESULT = {
     "total_images": 1,
