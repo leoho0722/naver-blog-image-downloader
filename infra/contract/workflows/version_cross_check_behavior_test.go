@@ -57,6 +57,9 @@ const (
 	// crossCheckLineBreakPyproject 是 sed 讀到 3.0.6 (在多行字串裡)、tomllib 讀到的版號卻含有換行與一段像 workflow 命令的文字的內容：
 	// 步驟必須失敗，而且錯誤訊息只能是一行 workflow 命令，不能讓版號裡的換行多出一行 ::notice:: 命令。TOML 裡的 \n 是跳脫寫法，tomllib 會把它還原成真正的換行。
 	crossCheckLineBreakPyproject = "[project]\ndescription = \"\"\"\nversion = \"3.0.6\"\n\"\"\"\nversion\t= \"9.9.9\\n::notice::injected\"\n"
+	// crossCheckTrailingLineBreakPyproject 是 sed 讀到 3.0.6 (在多行字串裡)、tomllib 讀到的版號是 3.0.6 加上結尾換行的內容：兩個值不同，步驟必須失敗。
+	// shell 的 $(...) 會去掉輸出結尾的換行，腳本沒有另外保留的話，兩個值看起來相同而放行。
+	crossCheckTrailingLineBreakPyproject = "[project]\ndescription = \"\"\"\nversion = \"3.0.6\"\n\"\"\"\nversion\t= \"3.0.6\\n\"\n"
 )
 
 // crossCheckRun 是執行一次腳本需要的設定。
@@ -245,13 +248,14 @@ type crossCheckPyprojectCase struct {
 }
 
 // crossCheckPyprojectCases 是步驟的 pyproject 案例：spec 範例表的兩列 (相同版號通過，sed 誤讀時失敗並寫出檔名與兩個版號)，
-// 加上三個延伸案例 (tomllib 解析不了、tomllib 看不到 project.version、tomllib 讀到的版號含換行時錯誤訊息仍只有一行 workflow 命令)。
+// 加上延伸案例 (tomllib 解析不了、tomllib 看不到 project.version、tomllib 讀到的版號中間含換行時錯誤訊息仍只有一行 workflow 命令、版號只有結尾多一個換行)。
 var crossCheckPyprojectCases = []crossCheckPyprojectCase{
 	{"same_version", crossCheckSamePyproject, "3.0.6", true, nil},
 	{"sed_misreads_a_version_inside_a_multiline_string", crossCheckMisreadPyproject, "9.9.9", false, []string{"9.9.9", "3.0.6"}},
 	{"tomllib_cannot_parse_the_file", crossCheckUnparsablePyproject, "3.0.6", false, []string{"3.0.6"}},
 	{"tomllib_finds_no_project_version", crossCheckNoVersionPyproject, "3.0.6", false, []string{"3.0.6"}},
 	{"tomllib_version_contains_a_line_break", crossCheckLineBreakPyproject, "3.0.6", false, []string{"3.0.6", "9.9.9"}},
+	{"tomllib_version_ends_with_a_line_break", crossCheckTrailingLineBreakPyproject, "3.0.6", false, []string{"「3.0.6」", "「3.0.6?」"}},
 }
 
 // spectra-scenario: delivery-pipelines / Refuse a backend version that cannot be read consistently

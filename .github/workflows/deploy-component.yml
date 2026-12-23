@@ -60,6 +60,7 @@ name: Deploy Component
 # - build：只讀取 repo 內容、建置映像（沒有映像時不建置），沒有任何 AWS 權限。映像裡的套件安裝都在 Docker 建置容器內執行。
 # - deploy：唯一能申請 OIDC token 的 job（environment: production）。有映像時只載入 build 建好的映像、推送到正式 ECR，
 #   再依序更新正式 stack（沒有映像時直接更新 stack），不安裝任何套件，也不執行該 commit 裡的腳本（checkout 只為了取得模板與參數檔）。
+#   推送與更新之前先確認清單裡的每個 stack 都已經存在：這個流程只更新既有的 stack，不建立新的。
 # - release：只呼叫 release-component.yml（needs: deploy），把 deploy job 的輸出與這個 workflow 的輸入傳給它，
 #   並以指名方式傳入四個 LKAI_* secret（不使用 secrets: inherit，不把 AWS_ACCOUNT_ID 交給 release）。
 #   實際的步驟在 release-component.yml：只有 contents: write，只負責在已部署的 commit 上建立 tag 與 Release。
@@ -610,10 +611,12 @@ jobs:
           # tomllib 讀到的版號：以 TOML 解析 $VERSION_FILE，取 [project] 的 version。
           # python3 -I -c 只執行引號裡這一小段程式文字，不執行 repo 裡的檔案；檔名以第一個命令列參數傳入（程式裡的 sys.argv[1]），不拼進程式文字。
           # 找不到 python3、檔案讀取失敗、不是合法的 TOML 或沒有 project.version 時，這個指令會以非零的結束碼結束（原因在上方的錯誤訊息），這裡再補上說明並讓步驟失敗
-          if ! TOMLLIB_VERSION=$(python3 -I -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "$VERSION_FILE"); then
+          # $(...) 會去掉輸出結尾的換行，所以先在版號後面加一個句點再拿掉，版號結尾若有換行才會留下來、被下面的比對擋下
+          if ! TOMLLIB_VERSION=$(python3 -I -c 'import sys, tomllib; sys.stdout.write(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"] + ".")' "$VERSION_FILE"); then
             echo "::error::tomllib 無法讀取 ${VERSION_FILE} 的 project.version（找不到 python3、檔案讀取失敗、不是合法的 TOML，或沒有 project.version），sed 讀到「${SED_VERSION}」。這次不會建置映像、不會部署，也不會建立 tag 與 Release"
             exit 1
           fi
+          TOMLLIB_VERSION=${TOMLLIB_VERSION%.}
 
           # 兩個值不同時失敗。訊息裡 tomllib 讀到的值取自版號檔，先把不能印出的字元（例如換行）換成問號，不讓值裡的換行變成另一行 workflow 命令
           if [ "$SED_VERSION" != "$TOMLLIB_VERSION" ]; then
@@ -1079,6 +1082,41 @@ jobs:
           aws-region: ${{ inputs.aws_region }}
           # 遮蔽 log 裡的帳號 ID
           mask-aws-account-id: true
+
+      # 登入 ECR、推送映像與更新任何 stack 之前，先確認清單裡的每個正式 stack 都已經存在。
+      # aws cloudformation deploy 遇到不存在的 stack 會直接建立一個新的（空的 bucket、新的 API ID），
+      # 正式 stack 只能由人在本機匯入或第一次建立，不能由 CD 建立。
+      # 「只有變更集、還沒真正建立」（REVIEW_IN_PROGRESS）也當成不存在：這時 deploy 一樣會走建立。
+      - name: Check production stacks exist
+        env:
+          # 和 Update production stacks 相同的清單（格式已在 build job 驗證過）
+          STACKS: ${{ inputs.stacks }}
+        run: |
+          set -euo pipefail
+
+          # 清單從檔案描述元 3 讀取，不佔用標準輸入；這一步只用到 stack 名稱，其餘欄位讀進 _ 不使用，空白行略過
+          while IFS='|' read -r -u 3 STACK_NAME _; do
+            if [ -z "$STACK_NAME" ]; then
+              continue
+            fi
+            if ! STATUS=$(aws cloudformation describe-stacks \
+              --stack-name "$STACK_NAME" \
+              --query 'Stacks[0].StackStatus' \
+              --output text); then
+              echo "::error::讀不到 ${STACK_NAME} 的狀態，原因寫在上面：stack 不存在、沒有權限或連線失敗。這次不會推送映像，也不會更新任何 stack。stack 不存在時照 infra/README.md 的說明在本機匯入或建立，不要讓 CD 建立它"
+              exit 1
+            fi
+            # 沒有狀態時 aws 印出的是空白或 None
+            if [ -z "$STATUS" ] || [ "$STATUS" = "None" ]; then
+              echo "::error::查詢 ${STACK_NAME} 成功，卻沒有讀到狀態，無法確認它已經存在。這次不會推送映像，也不會更新任何 stack"
+              exit 1
+            fi
+            if [ "$STATUS" = "REVIEW_IN_PROGRESS" ]; then
+              echo "::error::${STACK_NAME} 只有變更集，還沒有建立（REVIEW_IN_PROGRESS），現在部署會建立新的 stack。這次不會推送映像，也不會更新任何 stack。先照 infra/README.md 的說明在本機完成匯入或建立"
+              exit 1
+            fi
+            echo "${STACK_NAME} 已存在（${STATUS}）"
+          done 3<<< "$STACKS"
 
       - name: Login to Amazon ECR
         if: inputs.ecr_repository != ''

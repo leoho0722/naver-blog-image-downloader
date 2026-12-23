@@ -34,7 +34,7 @@ const (
 	// webCIFormatCheckStepID 是 build-and-test 執行 pnpm format:check (只檢查) 的步驟 id，
 	// 設了 continue-on-error，job 的輸出與最後的失敗步驟靠它的 outcome 判斷。
 	webCIFormatCheckStepID = "format_check"
-	// webCIFormatFailureClause 是 build-and-test 最後一個「不會自動修正時失敗」的步驟，if 必須有的「格式檢查有問題」條件：
+	// webCIFormatFailureClause 是 build-and-test 最後那個讓 job 失敗的步驟，if 必須剛好是的「格式檢查有問題」條件：
 	// 格式檢查的步驟 (id 是 format_check，設了 continue-on-error) 失敗時只留下 outcome。
 	webCIFormatFailureClause = "steps.format_check.outcome == 'failure'"
 	// webCIFormatOutputName 是 build-and-test 宣告、交給 format-autofix 判斷要不要自動修正的輸出名稱：格式檢查有沒有失敗。
@@ -106,6 +106,8 @@ func TestWebCIPrivateKeyOnlyInAutofix(t *testing.T) {
 	requirePrivateKeyOnlyIn(t, workflow, webCIFormatAutofixJob)
 }
 
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過 / 四個有自動修正的 CI
 // TestWebCIAutofixRunsOnlyForSameRepositoryPullRequests 確認 format-autofix 的 if 限定 pull_request 與「PR 來自本 repo」：
 // 以 && 切開後有 github.event_name == 'pull_request' 與 github.event.pull_request.head.repo.full_name == github.repository 兩段，
 // 沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit，
@@ -131,6 +133,28 @@ func TestWebCIFormatAutofixUsesBuildAndTestOutput(t *testing.T) {
 func TestWebCIAutofixQueue(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCIFile)
 	requireAutofixQueue(t, workflow, webCIFormatAutofixJob)
+}
+
+// spectra-scenario: delivery-pipelines / PR 有新的推送時取消舊的 run
+// spectra-scenario: delivery-pipelines / 推送到 main 的 run 不會被取消
+// TestWebCIConcurrency 確認 workflow 層級的 concurrency：pull_request 以 PR 編號共用 group 並取消還在執行的舊 run，
+// push 與手動執行以 run_id 各自分組，不會被取消 (Web CD 只接在成功的 Web CI 之後，main 上的 run 被取消會讓那個 commit 不部署)。
+func TestWebCIConcurrency(t *testing.T) {
+	workflow := loadWorkflowFile(t, webCIFile)
+	requirePullRequestConcurrency(t, workflow)
+}
+
+// TestWebCIFormatAutofixPushesAfterVerification 確認 format-autofix 推送之前先確認只改到預期的檔案 (見 autofixScopeVerification)：
+// pnpm format 遇到語法錯誤會直接以非零結束，所以不另外要求再檢查一次格式。
+func TestWebCIFormatAutofixPushesAfterVerification(t *testing.T) {
+	workflow := loadWorkflowFile(t, webCIFile)
+	requirePushAfterVerification(t, workflow, webCIFormatAutofixJob, []pushVerification{autofixScopeVerification})
+}
+
+// TestWebCIFormatAutofixAddScope 確認 format-autofix 只把 apps/web/src 底下已在版控裡的檔案加入修正 commit (pnpm format 只改 src)。
+func TestWebCIFormatAutofixAddScope(t *testing.T) {
+	workflow := loadWorkflowFile(t, webCIFile)
+	requireAutofixAddScope(t, workflow, webCIFormatAutofixJob, "apps/web", "src")
 }
 
 // TestWebCIFormatAutofixUsesAppToken 確認 format-autofix 以 GitHub App 的安裝 token 推送：
@@ -191,11 +215,12 @@ func TestWebCIBuildAndTestFormatCheck(t *testing.T) {
 	}
 }
 
-// TestWebCIBuildAndTestFallback 確認 build-and-test 最後一個步驟是「不會自動修正時失敗」的步驟：
-// if 剛好兩段，一段是格式檢查有問題 (steps.format_check.outcome == 'failure')，另一段是「不是 pull_request 觸發，或 PR 來自 fork」，
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過 / 四個有自動修正的 CI
+// TestWebCIBuildAndTestFallback 確認 build-and-test 最後一個步驟在格式不符時讓 job 失敗：
+// if 剛好只有格式檢查有問題 (steps.format_check.outcome == 'failure') 這個條件，不看觸發方式，
 // run 最後單獨一行 exit 1，而且沒有 continue-on-error。
-// 這兩種情況都不會自動修正：push 與手動執行的 workflow_dispatch 沒有修正 job (若只看 push，手動執行時的問題會被悄悄放過)，
-// 來自 fork 的 PR 拿不到 App 的私鑰、修正推不回 fork。
+// 不看觸發方式的原因：來自本 repo 的 PR 雖然會自動修正，但修正可能沒有推回，檢查若顯示通過，PR 上就看不出還有格式問題。
 func TestWebCIBuildAndTestFallback(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCIFile)
 	requireAutofixFallback(t, workflow, webCIBuildAndTestJob, webCIFormatFailureClause)

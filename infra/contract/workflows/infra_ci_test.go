@@ -35,7 +35,7 @@ const (
 	// infraCIFormatCheckStepID 是 format job 執行 gofmt -l . 的步驟 id，設了 continue-on-error，
 	// job 的輸出與最後的失敗步驟靠它的 outcome 判斷。
 	infraCIFormatCheckStepID = "gofmt_check"
-	// infraCIFormatFailureClause 是 format job 最後一個「不會自動修正時失敗」的步驟，if 必須有的「gofmt 檢查有問題」條件：
+	// infraCIFormatFailureClause 是 format job 最後那個讓 job 失敗的步驟，if 必須剛好是的「gofmt 檢查有問題」條件：
 	// gofmt 檢查的步驟 (id 是 gofmt_check，設了 continue-on-error) 失敗時只留下 outcome。
 	infraCIFormatFailureClause = "steps." + infraCIFormatCheckStepID + ".outcome == 'failure'"
 	// infraCIFormatOutputName 是 format job 宣告、交給 format-autofix 判斷要不要自動修正的輸出名稱：gofmt 檢查有沒有失敗。
@@ -172,26 +172,6 @@ func infraCIWorkflowRunFilter(t *testing.T, workflow *contract.Workflow) (listen
 // gofmt -l . 與引號內的 unformatted="$(gofmt -l .)" 寫法都認得 (見 isGofmtListCheck)。
 func infraCIRunsGofmtList(step stepView) bool {
 	return slices.ContainsFunc(shellCommands(step.Run), isGofmtListCheck)
-}
-
-// infraCIAddPathspecs 回傳 git add 指令的路徑參數：略過以 - 開頭的選項 (例如 -A)，-- 之後的一律當成路徑。
-// command 必須以 git add 開頭 (由 findCommands 取得)。
-func infraCIAddPathspecs(command []string) []string {
-	var pathspecs []string
-	afterDashes := false
-	for _, token := range command[2:] {
-		switch {
-		case afterDashes:
-			pathspecs = append(pathspecs, token)
-		case token == "--":
-			afterDashes = true
-		case strings.HasPrefix(token, "-"):
-			// 選項不是路徑，略過
-		default:
-			pathspecs = append(pathspecs, token)
-		}
-	}
-	return pathspecs
 }
 
 // requireInfraCIFormatSetupGo 確認 workflow 裡 jobName 這個 job (format 或 format-autofix) 有 actions/setup-go 步驟：
@@ -597,7 +577,7 @@ func TestInfraCINoWorkflowListensToInfraCI(t *testing.T) {
 // Go 版本取自 infra/contract/go.mod 而且安裝在 gofmt 之前；
 // id 是 gofmt_check 的步驟在 infra/contract 執行 gofmt -l . 並設 continue-on-error: true (格式不符時先不讓 job 失敗)，格式不符時仍會以 exit 1 結束 (見 requireInfraCIGofmtCheckStep)；
 // job 的 outputs.format_failed 是這個步驟有沒有失敗，交給 format-autofix 決定要不要修正。
-// 「不會自動修正時失敗」的最後一步由 TestInfraCIFormatFallback 檢查。
+// 格式不符時讓 job 失敗的最後一步由 TestInfraCIFormatFallback 檢查。
 func TestInfraCIFormatJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	job := mustJob(t, workflow, infraCIFormatJob)
@@ -624,11 +604,12 @@ func TestInfraCIFormatJob(t *testing.T) {
 	}
 }
 
-// TestInfraCIFormatFallback 確認 format job 最後一個步驟是「不會自動修正時失敗」的步驟：
-// if 剛好兩段，一段是 gofmt 檢查有問題 (steps.gofmt_check.outcome == 'failure')，另一段是「不是 pull_request 觸發，或 PR 來自 fork」，
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過 / 四個有自動修正的 CI
+// TestInfraCIFormatFallback 確認 format job 最後一個步驟在格式不符時讓 job 失敗：
+// if 剛好只有 gofmt 檢查有問題 (steps.gofmt_check.outcome == 'failure') 這個條件，不看觸發方式，
 // run 最後單獨一行 exit 1，而且沒有 continue-on-error。
-// 這兩種情況都不會自動修正：push 與手動執行的 workflow_dispatch 沒有修正 job (若只看 push，手動執行時的問題會被悄悄放過)，
-// 來自 fork 的 PR 拿不到 App 的私鑰、修正推不回 fork。
+// 不看觸發方式的原因：來自本 repo 的 PR 雖然會自動修正，但修正可能沒有推回，檢查若顯示通過，PR 上就看不出還有格式問題。
 func TestInfraCIFormatFallback(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	requireAutofixFallback(t, workflow, infraCIFormatJob, infraCIFormatFailureClause)
@@ -652,6 +633,8 @@ func TestInfraCIFormatAutofixNeedsFormat(t *testing.T) {
 	}
 }
 
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過 / 四個有自動修正的 CI
 // TestInfraCIAutofixRunsOnlyForSameRepositoryPullRequests 確認 format-autofix 的 if 限定 pull_request 與「PR 來自本 repo」
 // (沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit；
 // fork 的 PR 拿不到 App 的私鑰，GitHub 不把 secret 交給 fork 的 PR，修正推不回 fork，所以也不會執行、誤報「沒有設定 secret」)。
@@ -686,7 +669,7 @@ func TestInfraCIFormatAutofixPreCheckoutWorkingDirectory(t *testing.T) {
 // 先確認再推回，沒修好的結果就不會被推回 PR 分支；gofmt -l 列出不符的檔案時結束碼也是 0，只靠 exit 1 才會讓確認失敗的步驟失敗、擋下後面的推送。
 func TestInfraCIFormatAutofixPushesAfterVerification(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
-	requirePushAfterVerification(t, workflow, infraCIFormatAutofixJob, gofmtPushVerifications)
+	requirePushAfterVerification(t, workflow, infraCIFormatAutofixJob, append(slices.Clone(gofmtPushVerifications), autofixScopeVerification))
 }
 
 // TestInfraCIFormatAutofixRunsGofmtInContract 確認 format-autofix 只用 gofmt 修正 infra/contract 的格式：
@@ -728,8 +711,7 @@ func TestInfraCIFormatAutofixRunsGofmtInContract(t *testing.T) {
 // TestInfraCIFormatAutofixCommit 確認 format-autofix 推回 PR 分支的修正 commit：
 // 每個 checkout 都以 ${{ github.head_ref }} 取 PR 的分支本身 (預設會取到 PR 合併後的暫時 commit，沒有分支可以推)；
 // 整個 job 剛好一個 git commit，訊息是 style(infra): 自動修正程式碼格式 (gofmt)；
-// 每個 git add 的範圍都只有 infra/contract (步驟的工作目錄加上路徑參數之後剛好是 infra/contract，不會把別處的變更一起 commit)，而且至少有一個 git add。
-// 修正 commit 只改 infra/contract 底下的 Go 檔、不含 workflow 檔，GitHub App 沒有 Workflows 權限也推得動。
+// 加入 commit 的檔案範圍由 TestInfraCIFormatAutofixAddScope 確認。
 func TestInfraCIFormatAutofixCommit(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	job := mustJob(t, workflow, infraCIFormatAutofixJob)
@@ -745,20 +727,8 @@ func TestInfraCIFormatAutofixCommit(t *testing.T) {
 	}
 
 	var commits [][]string
-	adds := 0
 	for _, step := range steps {
 		commits = append(commits, findCommands(step.Run, "git", "commit")...)
-		for _, add := range findCommands(step.Run, "git", "add") {
-			adds++
-			directory := workflowStepWorkingDirectory(t, workflow, infraCIFormatAutofixJob, step)
-			pathspecs := infraCIAddPathspecs(add)
-			if len(pathspecs) != 1 || path.Clean(path.Join(directory, pathspecs[0])) != infraCIContractDirectory {
-				t.Errorf("job %s 的步驟 %q 的 git add 範圍必須剛好是 %s (工作目錄 %s 加上路徑參數 %q)，才不會把別處的變更一起 commit", infraCIFormatAutofixJob, redactDigits(step.Name), infraCIContractDirectory, directoryText(directory), redactAll(pathspecs))
-			}
-		}
-	}
-	if adds == 0 {
-		t.Errorf("job %s 必須有 git add 把 %s 底下的修正加入 commit，沒有的話修正不會被 commit", infraCIFormatAutofixJob, infraCIContractDirectory)
 	}
 	if len(commits) != 1 {
 		t.Errorf("job %s 必須剛好有一個 git commit，實際有 %d 個", infraCIFormatAutofixJob, len(commits))
@@ -786,6 +756,22 @@ func TestInfraCIFormatCacheDisabled(t *testing.T) {
 func TestInfraCIAutofixQueue(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	requireAutofixQueue(t, workflow, infraCIFormatAutofixJob)
+}
+
+// spectra-scenario: delivery-pipelines / PR 有新的推送時取消舊的 run
+// spectra-scenario: delivery-pipelines / 推送到 main 的 run 不會被取消
+// TestInfraCIConcurrency 確認 workflow 層級的 concurrency：pull_request 以 PR 編號共用 group 並取消還在執行的舊 run，
+// push 與手動執行以 run_id 各自分組，不會被取消 (main 上每個 commit 都要有檢查結果)。
+func TestInfraCIConcurrency(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requirePullRequestConcurrency(t, workflow)
+}
+
+// TestInfraCIFormatAutofixAddScope 確認 format-autofix 只把 infra/contract 底下已在版控裡的 .go 檔加入修正 commit：
+// 不含 workflow 檔，GitHub App 沒有 Workflows 權限也推得動。
+func TestInfraCIFormatAutofixAddScope(t *testing.T) {
+	workflow := loadWorkflowFile(t, infraCIFile)
+	requireAutofixAddScope(t, workflow, infraCIFormatAutofixJob, infraCIContractDirectory, "*.go")
 }
 
 // TestInfraCIPrivateKeyOnlyInAutofix 確認整份 Infra CI 只有 format-autofix 引用 GitHub App 的私鑰 secret (AUTOFIX_APP_PRIVATE_KEY)：

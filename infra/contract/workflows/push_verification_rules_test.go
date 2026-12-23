@@ -124,6 +124,48 @@ var gofmtPushVerifications = []pushVerification{
 	{Name: "gofmt -l (只列出格式不符的檔案：不帶 -w)", Matches: isGofmtListCheck, MissingReason: "推送之前必須先確認沒有剩下的 gofmt 格式問題"},
 }
 
+// autofixScopeVerification 是四個自動修正 job 推送之前都必須出現的檢查：git status --porcelain --untracked-files=all 列出整個 repo 的改動
+// (含沒有加入版控的檔案)，步驟再以 exit 1 擋下預期以外的檔案。腳本實際擋不擋得下，由 autofix_scope_behavior_test.go 執行確認。
+var autofixScopeVerification = pushVerification{
+	Name:          "git status --porcelain --untracked-files=all (確認只改到預期的檔案)",
+	Matches:       isAutofixScopeCheck,
+	MissingReason: "推送之前必須先確認沒有改到預期以外的檔案，修正 commit 推回之前沒有人審查",
+}
+
+// isAutofixScopeCheck 判斷一個指令是不是列出整個 repo 改動的 git status：指令本身，或引號內的命令替換 (changes="$(git status ...)")，
+// 必須有 --porcelain (格式固定) 與 --untracked-files=all (列出每一個沒有加入版控的檔案)。
+func isAutofixScopeCheck(command []string) bool {
+	// listsChanges 判斷一串 token 是不是符合條件的 git status
+	listsChanges := func(tokens []string) bool {
+		return len(tokens) > 2 && programName(tokens[0]) == "git" && tokens[1] == "status" && slices.Contains(tokens, "--porcelain") && slices.Contains(tokens, "--untracked-files=all")
+	}
+	return listsChanges(command) || slices.ContainsFunc(command, func(token string) bool { return listsChanges(quotedSubstitutionCommand(token)) })
+}
+
+// requireAutofixAddScope 確認 workflow 裡 jobName 這個自動修正 job 剛好有一個 git add，而且逐字是 git add -u -- 加上 pathspecs：
+// -u 只加入已經在版控裡的檔案，pathspecs 限定種類與資料夾 (相對於 job 的工作目錄)；它必須和 autofixScopeVerification 在同一個步驟，
+// 先加入預期的檔案，再看有沒有剩下別的改動。
+func requireAutofixAddScope(t *testing.T, workflow *contract.Workflow, jobName, wantDirectory string, pathspecs ...string) {
+	t.Helper()
+	want := slices.Concat([]string{"git", "add", "-u", "--"}, pathspecs)
+	// adds 是整個 job 的 git add 指令
+	var adds [][]string
+	for _, step := range jobSteps(t, mustJob(t, workflow, jobName), jobName) {
+		commands := findCommands(step.Run, "git", "add")
+		adds = append(adds, commands...)
+		if len(commands) == 0 {
+			continue
+		}
+		requireStepWorkingDirectory(t, workflow, jobName, step, "git add", wantDirectory)
+		if !slices.ContainsFunc(shellCommands(step.Run), isAutofixScopeCheck) {
+			t.Errorf("job %s 的步驟 %q 執行了 git add，卻沒有在同一個步驟以 %s", jobName, redactDigits(step.Name), autofixScopeVerification.Name)
+		}
+	}
+	if len(adds) != 1 || !slices.Equal(adds[0], want) {
+		t.Errorf("job %s 必須剛好有一個 %s，實際是 %s", jobName, redactCommand(want), redactCommands(adds))
+	}
+}
+
 // pushAfterVerificationProblems 檢查自動修正 job 的步驟，回傳所有不符之處 (全部符合時是空清單)：「先檢查、通過才推送」。
 // verifications 是這個 job 推送之前必須出現的檢查 (Python 版是 ruffPushVerifications，Go 版是 gofmtPushVerifications)。
 // 先確認再推回，修不掉的問題才不會被推回 PR 分支：推回的 commit 雖然會觸發 CI，但把沒修好的結果推回去，

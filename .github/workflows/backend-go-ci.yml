@@ -2,7 +2,7 @@ name: Backend Go CI
 
 # 檢查 Go 版 AI 照片解析器：格式、靜態檢查與測試；格式檢查是獨立的 format job。
 # 在來自本 repo 的 PR 上若 gofmt 格式不符，由 format-autofix job 自動修正，並以 GitHub App 的安裝 token 推回 PR 分支（推回的 commit 會像一般推送一樣觸發 CI）；
-# 其他情況（push 到 main、手動執行、來自 fork 的 PR）格式不符會直接讓 format job 失敗。
+# 格式不符時 format job 一律失敗，不分觸發方式；push 到 main、手動執行與來自 fork 的 PR 不會自動修正。
 # 只有 Go 程式（含版號檔 apps/backend-go/VERSION）、Python 與 Go 共用的任務案例（contracts/job/）、AI 解析器相關的模板與參數檔（測試與正式）、
 # infra/contract 的測試，以及 Go 測試會讀取的 infra/ 檔案變動時才會執行。
 # push 到 main 成功之後，會接著觸發 Backend Go CD（.github/workflows/backend-go-cd.yml）：
@@ -85,7 +85,7 @@ jobs:
           go-version-file: apps/backend-go/go.mod
           cache: false
 
-      # 格式不符時先不讓 job 失敗；是否失敗改由 job output 與最後一步決定
+      # 格式不符時先不讓 job 失敗，由最後一步失敗；結果也經由 job 的輸出交給 format-autofix
       - name: Check gofmt
         id: gofmt_check
         continue-on-error: true
@@ -97,14 +97,12 @@ jobs:
             exit 1
           fi
 
-      # 不會自動修正的情況格式不符就失敗：PR 以外（push 與手動執行的 workflow_dispatch 都沒有自動修正，
-      # 若只看 push，手動執行時的問題會被悄悄放過），以及來自 fork 的 PR（修正推不回 fork）。Backend CI 也是同樣寫法
-      - name: Fail if unformatted and cannot be auto-fixed
-        if: >-
-          steps.gofmt_check.outcome == 'failure' &&
-          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
+      # 格式不符就失敗，不分觸發方式：來自本 repo 的 PR 雖然會由 format-autofix 修正，但修正可能沒有推回（修不掉、被取消、設定檢查失敗），
+      # 這個 job 若先顯示通過，PR 上就看不出還有格式問題。修正推回後，新的 commit 會重新執行 CI。Backend CI、Web CI 與 Infra CI 也是同樣寫法
+      - name: Fail if unformatted
+        if: steps.gofmt_check.outcome == 'failure'
         run: |
-          echo "::error::這次不會自動修正（不是 PR 觸發，或 PR 來自 fork），但有 Go 檔案未通過 gofmt 格式檢查，請在 apps/backend-go 執行 gofmt -w . 後重新提交"
+          echo "::error::有 Go 檔案未通過 gofmt 格式檢查。來自本 repo 的 PR 會由 format-autofix 自動修正並推回，推回的 commit 會重新執行 CI；其他情況請在 apps/backend-go 執行 gofmt -w . 後重新提交"
           exit 1
 
   test:
@@ -142,9 +140,11 @@ jobs:
   format-autofix:
     name: Auto-fix gofmt (PR only)
     needs: format
-    # 只有來自本 repo 的 PR、且 gofmt 檢查失敗時才執行；fork 的 PR 拿不到 App 的私鑰（GitHub 不把 secret 交給 fork 的 PR），修正推不回 fork，改由 format job 直接失敗。
+    # 只有來自本 repo 的 PR、且 gofmt 檢查失敗時才執行；fork 的 PR 拿不到 App 的私鑰（GitHub 不把 secret 交給 fork 的 PR），修正推不回 fork，只由 format job 回報失敗。
     # 沒有格式問題時這個 job 會被略過
+    # 檢查 job 有格式問題時會失敗，而沒有寫狀態函式的 if 只在前面的 job 成功時才成立，所以要寫 !cancelled()：檢查 job 失敗時照樣修正，整個 run 被取消時不修正
     if: >-
+      !cancelled() &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       needs.format.outputs.format_failed == 'true'
@@ -154,7 +154,7 @@ jobs:
     # GitHub 同一個 group 預設只保留一個等待中的 job，第三個、第四個排進來時，前一個等待中的會被取消。
     # 被取消的那個能不能補上，要看執行中的那個修正 job 有沒有把 commit 推回：推回的 commit 會觸發新的 run，由新的 run 重新判斷還有沒有東西要修，這時才補得上；
     # 執行中的那個若沒有推回（例如後端的 Ruff 或 gofmt 修不掉、推回前確認失敗，Web 的 Prettier 遇到語法錯誤，或設定檢查、產生 App token 失敗），就不會有新的 run，被取消的那個沒有人補：
-    # 它所屬 workflow 的檢查 job 在同 repo 的 PR 上維持通過，只留下一個顯示為已取消（cancelled）的修正 job，格式問題要等下一次推送（觸發新的 run 重新判斷）或手動重新執行那個 run 才會處理，做法見 infra/README.md
+    # 它所屬 workflow 的檢查 job 仍是失敗，並留下一個顯示為已取消（cancelled）的修正 job，格式問題要等下一次推送（觸發新的 run 重新判斷）或手動重新執行那個 run 才會處理，做法見 infra/README.md
     # （actionlint 1.7.12 不認得 queue: max，所以不用）
     concurrency:
       group: autofix-pr-${{ github.event.pull_request.number }}
@@ -236,7 +236,21 @@ jobs:
             exit 1
           fi
 
-      # 確認通過才推回；git add 只加入 apps/backend-go 底下的變更，沒有變更就不 commit。
+      # 推回之前先確認改動的範圍：只把這裡列出的檔案加入 commit，其餘的改動（其他種類的檔案、新增或刪除的檔案、別的資料夾）一律不推回，並讓 job 失敗。
+      # 修正 commit 推回之前沒有人審查，安裝工具或格式工具若多改了別的檔案，不能跟著進到 PR 分支。
+      # git add -u 只加入已經在版控裡的檔案；git status 列出整個 repo 的改動，開頭是「M」加兩個空白的，才是已加入 commit、之後沒有再被改的修改
+      - name: Verify only expected files changed
+        run: |
+          git add -u -- '*.go'
+          changes="$(git status --porcelain --untracked-files=all)"
+          unexpected="$(grep -v '^M  ' <<<"$changes" || true)"
+          if [ -n "$unexpected" ]; then
+            echo "$unexpected"
+            echo "::error::gofmt 改到了預期以外的檔案（只能修改 apps/backend-go 底下已在版控裡的 .go 檔），這次不推回任何修正；請在本機的 apps/backend-go 執行 gofmt -w .，確認多出來的改動從哪裡來"
+            exit 1
+          fi
+
+      # 兩項確認都通過才推回；要 commit 的檔案已由上一步加入，沒有變更就不 commit。
       # commit 以 App 的 bot 身分署名，和實際推送的身分一致（做法來自 actions/create-github-app-token 的 README）：
       # App 的 slug 取自上面步驟的輸出，bot 的 user id 用 App token 向 GitHub 查詢，兩者都不寫死，App 更名或重建時不必改 workflow。
       # 值一律經由 env 傳入，不直接把運算式展開在 run 裡；查不到 user id 時步驟會失敗，不會用錯的身分 commit
@@ -250,7 +264,6 @@ jobs:
           bot_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git add -A -- .
           git diff --cached --quiet || git commit -m "style: 自動修正程式碼風格 (gofmt)"
           git push
 

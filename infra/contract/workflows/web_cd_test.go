@@ -516,7 +516,8 @@ func TestWebCDOnlyRunsForMainPushes(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Refuse to deploy GitHub Pages with a version check from an earlier attempt
 // TestWebCDVersionJobSettings 確認 version job 的設定：在 ubuntu-latest 執行 (不必開 macOS runner)，permissions 只有 contents: read，不使用 environment，
 // 輸出剛好是 webCDVersionOutputs 的五個 (skip、tag、version 取自版號步驟，deploy_content_paths 取自 Declare deployed content 步驟，run_attempt 取自 github.run_attempt)；
-// 這個 job 只讀 repo：不引用任何 secret，不安裝套件 (不呼叫 checkout 以外的 action，也不執行套件管理工具)，不執行 repo 裡的程式。
+// 這個 job 只讀 repo：不引用任何 secret，不安裝套件 (不呼叫 checkout 以外的 action，也不執行套件管理工具)，不執行 repo 裡的程式；
+// 唯一的例外是交叉比對步驟的那一個 python3 -I -c，它只執行引號裡的一小段程式文字 (見 TestWebCDCrossChecksVersionWithNode)。
 func TestWebCDVersionJobSettings(t *testing.T) {
 	workflow, steps := loadWebCD(t)
 	job := mustJob(t, workflow, webCDVersionJob)
@@ -547,6 +548,9 @@ func TestWebCDVersionJobSettings(t *testing.T) {
 			t.Errorf("version job 的步驟 %q 呼叫了 %s：version job 只能呼叫 actions/checkout，不安裝套件也不執行 repo 的程式", step.Name, step.Uses)
 		}
 		for _, tool := range webCDInstallTools {
+			if tool == "python3" && step.Name == webCDCrossCheckStepName {
+				continue
+			}
 			if commandIndex(step.Run, tool) >= 0 {
 				t.Errorf("version job 的步驟 %q 執行了 %s：version job 不安裝任何套件，也不執行 repo 裡的程式", step.Name, tool)
 			}
@@ -748,6 +752,10 @@ func TestWebCDCrossChecksVersionWithNode(t *testing.T) {
 
 	if nodes, evals := findCommands(cross.Run, "node"), webCDNodeEvalCommands(cross.Run); len(nodes) != 1 || len(evals) != 1 {
 		t.Errorf("步驟 %q 必須剛好有一個 node -e 指令 (直接執行一段程式文字，不執行 repo 裡的檔案)，實際的 node 指令是 %q，其中 node -e 是 %q", cross.Name, nodes, evals)
+	}
+	// 數頂層的 version 有幾個時，唯一可以執行的是 python3 -I -c (-I 讓 Python 不從工作目錄載入模組)，檔名以參數傳入
+	if pythons := findCommands(cross.Run, "python3"); len(pythons) != 1 || len(findCommands(cross.Run, "python3", "-I", "-c")) != 1 || pythons[0][len(pythons[0])-1] != webCDVersionFile {
+		t.Errorf("步驟 %q 必須剛好有一個 python3 -I -c <程式文字> %s (數頂層的 version 有幾個)，實際的 python3 指令是 %q", cross.Name, webCDVersionFile, pythons)
 	}
 	if mentionsFile := strings.Contains(cross.Run, webCDVersionFile) || slices.Contains(slices.Collect(maps.Values(cross.Env)), webCDVersionFile); !mentionsFile {
 		t.Errorf("步驟 %q 必須讀 %s 的 version (run 或 env 要寫出這個檔名)", cross.Name, webCDVersionFile)

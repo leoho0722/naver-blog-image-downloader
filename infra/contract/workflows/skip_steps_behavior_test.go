@@ -906,9 +906,9 @@ var backendReportLine = reportLine{
 	},
 }
 
-// platformReportLine 是 Platform 發版線的 reportLine：tag 是 platformReportTag，要留意的路徑是 platformCDSkipNoticePaths 的三個路徑
-// (平台模板資料夾、photo-storage 的正式參數檔與 API Gateway 的正式參數檔)；它們的內容與順序由 TestPlatformCDSkipsPublishedVersion 檢查，這裡不另外再寫一份。
-// 發布當時有版號檔 infra/platform/VERSION (宣告 1.0.0，在平台模板資料夾底下)、兩個平台模板，以及兩個正式參數檔。
+// platformReportLine 是 Platform 發版線的 reportLine：tag 是 platformReportTag，要留意的路徑是 platformCDSkipNoticePaths 的四個路徑
+// (photo-storage 的模板與正式參數檔、API Gateway 的模板與正式參數檔)；它們的內容與順序由 TestPlatformCDSkipsPublishedVersion 檢查，這裡不另外再寫一份。
+// 發布當時有版號檔 infra/platform/VERSION (宣告 1.0.0)、兩個平台模板，以及兩個正式參數檔。
 var platformReportLine = reportLine{
 	tag:         platformReportTag,
 	noticePaths: platformCDSkipNoticePaths,
@@ -1087,40 +1087,35 @@ func TestSkipStepReportCountsParameterFileChange(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Skip an unchanged platform version
-// TestSkipStepReportPlatformParameterFileChange 實際執行 Report skipped release 步驟，涵蓋 Skip an unchanged platform version 的 notice 部分：
-// platformReportTag (platform-v1.0.0) 之後只有一個 commit 改了 API Gateway 的正式參數檔 infra/params/prod-api-gateway.json (platformAPIGatewayParameterFile)，
-// SKIP_NOTICE_PATHS 取自 Platform CD 呼叫端真正傳入的 skip_notice_paths 輸入 (三個路徑)，結束碼 0；
-// 依序輸出一行含 platform-v1.0.0 的 ::notice::，接著三個路徑各一行 ::notice::，
-// 只有 infra/params/prod-api-gateway.json 那一行寫出 1 個 commit，infra/platform 與 infra/params/prod-photo-storage.json 沒有變更 (0 個 commit)。
-// 既有的 Backend 測試只涵蓋 Backend 的三個路徑，這個測試補上 Platform 的路徑與 tag 前綴，所以 newReportFixture 才參數化 (見 reportLine)。
-// 抓得到的改壞：步驟查詢的路徑錯了 (每個路徑都查同一個不存在的路徑)，或 Platform CD 傳入的 skip_notice_paths 少了、多了、順序不同。
-func TestSkipStepReportPlatformParameterFileChange(t *testing.T) {
+// spectra-scenario: delivery-pipelines / Skip an unchanged platform version / 逐份說明 platform-v1.0.0 之後哪個檔案有變更
+// TestSkipStepReportTellsPlatformFilesApart 實際執行 Report skipped release 步驟，涵蓋 Skip an unchanged platform version 的 notice 部分：
+// platformReportTag (platform-v1.0.0) 之後只有一個 commit 改了一個檔案，四個路徑 (兩份平台模板與兩個正式參數檔) 各試一次。
+// SKIP_NOTICE_PATHS 取自 Platform CD 呼叫端真正傳入的 skip_notice_paths 輸入，結束碼 0；
+// 依序輸出一行含 platform-v1.0.0 的 ::notice::，接著四個路徑各一行 ::notice::，只有被改的那個路徑寫出 1 個 commit，其他三個都沒有變更：
+// 看 notice 就分得出是哪一份模板或參數檔有還沒部署的變更。
+// 抓得到的改壞：步驟查詢的路徑錯了，或 Platform CD 傳入的 skip_notice_paths 少了、多了、順序不同，或改回整個 infra/platform 資料夾。
+func TestSkipStepReportTellsPlatformFilesApart(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadSkipStep(t, backendReportStepName)
 
-	// noticePaths 是呼叫端真正傳入的 skip_notice_paths；測試 repo 的檔案取自 platformCDSkipNoticePaths 的三個路徑，
+	// noticePaths 是呼叫端真正傳入的 skip_notice_paths；測試 repo 的檔案取自 platformCDSkipNoticePaths 的四個路徑，
 	// 所以呼叫端傳入的內容與順序必須和它相同，否則步驟檢查的路徑和測試 repo 對不起來 (這裡先失敗，免得後面的失敗訊息讓人看不懂)
 	noticePaths := platformCallerInputs(t)["skip_notice_paths"]
 	if got := inputLines(noticePaths); !slices.Equal(got, platformCDSkipNoticePaths) {
 		t.Fatalf("Platform CD 呼叫端傳入的 skip_notice_paths 是 %q，這個測試的 repo 是依 platformCDSkipNoticePaths (%q) 建立的，兩邊必須相同", got, platformCDSkipNoticePaths)
 	}
 
-	f := newReportFixture(t, tools, platformReportLine, reportHistory{
-		commitsAfterTag: []map[string]string{
-			{platformAPIGatewayParameterFile: "{\"changed\": \"after the tag\"}\n"},
-		},
-	})
-	result := f.run(step, map[string]string{"TAG": platformReportTag, "SKIP_NOTICE_PATHS": noticePaths})
+	for _, changed := range platformCDSkipNoticePaths {
+		t.Run(changed, func(t *testing.T) {
+			f := newReportFixture(t, tools, platformReportLine, reportHistory{
+				commitsAfterTag: []map[string]string{{changed: "changed after the tag\n"}},
+			})
+			result := f.run(step, map[string]string{"TAG": platformReportTag, "SKIP_NOTICE_PATHS": noticePaths})
 
-	result.requireSuccess(t)
-	requireSkipReport(t, result, platformReportTag, inputLines(noticePaths), map[string]int{
-		// 唯一有變更的路徑：tag 之後剛好 1 個 commit 改了它
-		platformAPIGatewayParameterFile: 1,
-		// 平台模板資料夾沒有變更：明列 0，讓預期一目了然 (沒列出的路徑也預期沒有變更，見 requireSkipReport)
-		platformTemplateDirectory: 0,
-		// photo-storage 的正式參數檔沒有變更
-		platformPhotoStorageParameterFile: 0,
-	})
+			result.requireSuccess(t)
+			requireSkipReport(t, result, platformReportTag, inputLines(noticePaths), map[string]int{changed: 1})
+		})
+	}
 }
 
 // TestSkipStepReportWithoutPaths 實際執行 Report skipped release 步驟，確認呼叫端沒有指定要留意的路徑 (SKIP_NOTICE_PATHS 是空白) 時：

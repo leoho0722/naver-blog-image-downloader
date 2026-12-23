@@ -18,7 +18,7 @@ name: Web CD
 # version job 的版號關卡逐字沿用 deploy-component.yml 的 build job 的步驟，和 Backend CD、Backend Go CD、Platform CD 用同一套判斷，
 # 例如 main 上同一個版號已經有較新的部署內容時，較舊 commit 的 run 在建置前就失敗，不會把網站換回舊內容，也不會建立 tag；由較新 commit 的 run 部署並建立 tag。
 # GitHub Actions 的步驟之間不能共用腳本，兩個檔案各留一份，由 infra/contract/workflows/web_cd_test.go 的看守測試確認逐字相同（run 腳本連註解也一樣），改一邊要兩邊一起改。
-# 另外多了兩個步驟：Declare deployed content（寫出 Web 的部署內容）與 Cross-check web version with Node.js（用 Node.js 再讀一次版號交叉比對）。
+# 另外多了兩個步驟：Declare deployed content（寫出 Web 的部署內容）與 Cross-check web version with Node.js（先用 python3 確認頂層剛好有一個 version，再用 Node.js 讀一次版號交叉比對）。
 # 反過來，build job 的 Cross-check pyproject version with tomllib（用 tomllib 再讀一次 Python 的版號）只比對 pyproject.toml，這裡沒有。
 #
 # 這個檔案只剩觸發條件、來源條件、版號關卡與呼叫：建置與部署的步驟在 deploy-pages.yml，tag 與 Release 的步驟在 release-component.yml。
@@ -254,7 +254,9 @@ jobs:
       # 以 Node.js 再讀一次版號，和上一個步驟用 sed 讀到的版號交叉比對，兩個值不同就失敗，不建置也不部署網站。
       # 為什麼要比對：共用的版號讀法（read_version）用 sed，因為 release 在 macOS runner 執行，沒有保證可用的 Node.js；
       # 但 sed 讀 JSON 仍有誤讀的可能（例如 package.json 的排版改變），所以在有 Node.js 的地方（這個 ubuntu job）再用 JSON 解析器讀一次。
-      # 這個步驟不安裝任何套件，也不執行 repo 裡的程式：node -p 只執行下面這一小段程式文字，讀 apps/web/package.json 頂層的 version。
+      # 比對之前先用 python3 -I -c 數頂層有幾個 version：Node.js 遇到重複的欄位只留最後一個，不會回報。
+      # 這個步驟不安裝任何套件，也不執行 repo 裡的程式：python3 -I -c 與 node -p 都只執行下面這一小段程式文字，讀的是 apps/web/package.json；
+      # python3 加 -I 是不從工作目錄載入模組，repo 裡就算有同名的檔案也不會被執行。
       # 版號步驟不論略過與否都會輸出 version，所以這個步驟沒有 if，每次都執行。
       - name: Cross-check web version with Node.js
         env:
@@ -263,15 +265,30 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Node.js 讀到的版號：以 JSON 解析 apps/web/package.json，取頂層的 version 欄位。
-          # 檔案不是合法的 JSON 或讀取失敗時，node 會以非零的結束碼結束，這裡改輸出說明並讓步驟失敗
-          if ! NODE_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('apps/web/package.json', 'utf8')).version"); then
-            echo "::error::Node.js 無法讀取 apps/web/package.json 的版號（檔案不是合法的 JSON，或讀取失敗）。這次不會建置網站、不會部署，也不會建立 tag 與 Release"
+          # 頂層的 version 必須剛好有一個：JSON 允許同名的欄位重複，解析器只留最後一個，sed 則讀第一個排版相符的，
+          # 兩邊剛好讀到同一個值時，下面的比對看不出檔案裡還有另一個版號。Node.js 的 JSON.parse 不會回報重複，所以用 Python 標準函式庫數。
+          # object_pairs_hook=list 讓每一層物件都保留成「欄位名稱與值」的清單，不合併重複的欄位；最外層的清單就是頂層的欄位
+          if ! VERSION_KEYS=$(python3 -I -c 'import json, sys; print(sum(key == "version" for key, _ in json.load(open(sys.argv[1], encoding="utf-8"), object_pairs_hook=list)))' apps/web/package.json); then
+            echo "::error::無法數出 apps/web/package.json 頂層有幾個 version（找不到 python3、讀取失敗，或檔案不是合法的 JSON）。這次不會建置網站、不會部署，也不會建立 tag 與 Release"
+            exit 1
+          fi
+          if [ "$VERSION_KEYS" != "1" ]; then
+            echo "::error::apps/web/package.json 頂層的 version 必須剛好有一個，實際有 ${VERSION_KEYS} 個，無法確認要用哪一個版號。這次不會建置網站、不會部署，也不會建立 tag 與 Release"
             exit 1
           fi
 
+          # Node.js 讀到的版號：以 JSON 解析 apps/web/package.json，取頂層的 version 欄位。
+          # 檔案不是合法的 JSON 或讀取失敗時，node 會以非零的結束碼結束，這裡改輸出說明並讓步驟失敗。
+          # $(...) 會去掉輸出結尾的換行，所以先在版號後面加一個句點再拿掉，版號結尾若有換行才會留下來、被下面的比對擋下
+          if ! NODE_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('apps/web/package.json', 'utf8')).version + '.'"); then
+            echo "::error::Node.js 無法讀取 apps/web/package.json 的版號（檔案不是合法的 JSON，或讀取失敗）。這次不會建置網站、不會部署，也不會建立 tag 與 Release"
+            exit 1
+          fi
+          NODE_VERSION=${NODE_VERSION%.}
+
+          # 訊息裡 Node.js 讀到的值取自版號檔，先把不能印出的字元（例如換行）換成問號，不讓值裡的換行變成另一行 workflow 命令
           if [ "$SED_VERSION" != "$NODE_VERSION" ]; then
-            echo "::error::apps/web/package.json 的版號有兩種讀法，結果不同：sed 讀到「${SED_VERSION}」，Node.js 讀到「${NODE_VERSION}」。請確認頂層的 version 欄位。這次不會建置網站、不會部署，也不會建立 tag 與 Release"
+            echo "::error::apps/web/package.json 的版號有兩種讀法，結果不同：sed 讀到「${SED_VERSION}」，Node.js 讀到「${NODE_VERSION//[^[:print:]]/?}」。請確認頂層的 version 欄位。這次不會建置網站、不會部署，也不會建立 tag 與 Release"
             exit 1
           fi
           echo "版號交叉比對通過：sed 與 Node.js 讀到的都是 ${SED_VERSION}"

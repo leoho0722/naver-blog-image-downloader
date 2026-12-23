@@ -21,7 +21,7 @@ pnpm format:check                      # 檢查格式是否正確（CI 用）
 
 觸發條件、來源檢查、權限與重跑方式見 [`infra/README.md`](../../infra/README.md) 的「workflow 一覽」與「Web CD：部署 GitHub Pages 並建立 tag 與 Release」。開發時要記得：
 
-- **Web CI**（`web-ci.yml`）：`apps/web/**` 或 `contracts/job/**` 有變動時執行型別檢查、單元測試、Vite build 與 Prettier 格式檢查（`url-validator` 的測試會讀 `contracts/job/blog_urls.json`）。本 repo 的 PR 格式不符時，修正 job 會以 GitHub App 執行 `pnpm format` 並推回 PR 分支；fork 的 PR 與 push 格式不符時直接失敗。
+- **Web CI**（`web-ci.yml`）：`apps/web/**` 或 `contracts/job/**` 有變動時執行型別檢查、單元測試、Vite build 與 Prettier 格式檢查（`url-validator` 的測試會讀 `contracts/job/blog_urls.json`）。檢查的是 PR 和 `main` 合併後的內容。格式不符時一律失敗；來自本 repo 的 PR 會接著由修正 job 執行 `pnpm format`，以 GitHub App 推回 `src/` 的修正，推回的 commit 會重新執行 CI。修正 job 沒有推回任何修正時，先把 `main` 合併到 PR 分支。
 - **沒有 bump 就不會上線**：網站只由 Web CD 部署（push 到 `main` 不會直接部署）。`apps/web/package.json` 的版號已有 `web-v<version>` tag 時 Web CD 會略過，網站不更新。部署內容是 `apps/web` 扣掉 `src/__tests__`、`CLAUDE.md` 與 `.env.example`；`.node-version`、`package.json`、`vite.config.ts` 這類設定也算。
 - **建置用的 `VITE_API_BASE_URL`、`VITE_API_STAGE` 來自 GitHub secret**，不在 repo 裡；改了 secret 要再發一版才會生效。
 - **重新部署**：在 Web CD 那次 run 選「Re-run all jobs」（「Re-run failed jobs」會沿用第一次的版號判斷而被拒絕），只適用版號還沒有 tag 的 run；已發布的版號要再修正就再 bump。

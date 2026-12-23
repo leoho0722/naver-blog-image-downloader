@@ -10,7 +10,7 @@ name: Deploy Test
 # 拆成兩個 job，權限逐層縮小：
 # - build：只讀取 repo 內容、建置映像，沒有任何 AWS 權限。輸入的 commit 只被 checkout 到獨立資料夾，
 #   只用來 docker build（uv 與 go 的安裝都在 Docker 建置容器內執行），不執行它裡面的任何本地 action 或腳本。
-# - deploy：唯一能申請 OIDC token 的 job。只載入 build 建好的映像、推送到測試 ECR、更新四個測試 stack，
+# - deploy：唯一能申請 OIDC token 的 job。只載入 build 建好的映像、確認四個測試 stack 都存在、推送到測試 ECR、更新四個測試 stack，
 #   不安裝任何套件，也不執行輸入 commit 裡的腳本（checkout main 只為了取得模板與參數檔）。
 #
 # 測試部署角色只信任使用 test environment 的 job，而 test environment 只允許 main 部署：
@@ -203,6 +203,34 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
           # 遮蔽 log 裡的帳號 ID
           mask-aws-account-id: true
+
+      # 登入 ECR、推送映像與更新任何 stack 之前，先確認四個測試 stack 都已經存在。
+      # aws cloudformation deploy 遇到不存在的 stack 會直接建立一個新的，但這裡不傳受保護的值：
+      # 建出來的會是沒有 CORS 的空 bucket，或網址不同的新 API。
+      # 測試環境要重建時，由人在本機建立或匯入（見 infra/README.md 的「本機部署測試環境」與「刪除測試 stack」）。
+      # 「只有變更集、還沒真正建立」（REVIEW_IN_PROGRESS）也當成不存在：這時 deploy 一樣會走建立。
+      - name: Check test stacks exist
+        run: |
+          set -euo pipefail
+          for STACK in test-photo-storage test-photo-resources test-ai-parser test-api-gateway; do
+            if ! STATUS=$(aws cloudformation describe-stacks \
+              --stack-name "$STACK" \
+              --query 'Stacks[0].StackStatus' \
+              --output text); then
+              echo "::error::讀不到 ${STACK} 的狀態，原因寫在上面：stack 不存在、沒有權限或連線失敗。這次不會推送映像，也不會更新任何 stack。stack 不存在時照 infra/README.md 的「本機部署測試環境」在本機建立（test-photo-storage 的 bucket 還在時改用匯入，見「刪除測試 stack」），不要讓 Deploy Test 建立它"
+              exit 1
+            fi
+            # 沒有狀態時 aws 印出的是空白或 None
+            if [ -z "$STATUS" ] || [ "$STATUS" = "None" ]; then
+              echo "::error::查詢 ${STACK} 成功，卻沒有讀到狀態，無法確認它已經存在。這次不會推送映像，也不會更新任何 stack"
+              exit 1
+            fi
+            if [ "$STATUS" = "REVIEW_IN_PROGRESS" ]; then
+              echo "::error::${STACK} 只有變更集，還沒有建立（REVIEW_IN_PROGRESS），現在部署會建立新的 stack。這次不會推送映像，也不會更新任何 stack。先照 infra/README.md 的說明在本機完成建立或匯入"
+              exit 1
+            fi
+            echo "${STACK} 已存在（${STATUS}）"
+          done
 
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
