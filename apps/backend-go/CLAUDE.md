@@ -7,14 +7,18 @@
 
 - **一支 Lambda 兩個角色**：事件沒有 `_worker_type` 就是 `POST /api/photos/agent` 的提交（`http.go`、`submission.go`），有就是背景 worker（`worker.go`）；入口與組裝在 `main.go`。所有程式都在同一個 `main` 套件，沒有子套件。
 - **任務只經任務服務**：Go 沒有 S3 用戶端，也沒有 S3 權限。任務的建立、認領、派送紀錄與結果寫回，都呼叫 Python 任務服務函式（`<stack 名稱>-python-jobs`）的六個操作，介面是 `job_service_client.go` 的 `JobServiceClient`。受理、期限、條件寫入與競爭時重讀只在任務服務實作；Go 只依它回的 `next` 與錯誤代號回應或採取下一步，不自己判斷，也不要加回 S3 存取。
-- **任務服務的錯誤只有兩種**：`JobServiceRuleError` 是任務服務依規則回答，`JobServiceCallFailure` 是呼叫本身失敗、不知道有沒有處理。不認得的代號與形狀不對的回應都算呼叫失敗，客戶端不猜、不補預設值。Go 目前不看 `Retryable`：提交入口對 `conflict` 以外的規則錯誤一律回 503，worker 的 `claim` 只認 `already_claimed`、`not_processing`、`not_found`、`expired`。
+- **任務服務的錯誤只有兩種**：`JobServiceRuleError` 是任務服務依規則回答，`JobServiceCallFailure` 是呼叫本身失敗、不知道有沒有處理。不認得的代號與形狀不對的回應都算呼叫失敗，客戶端不猜、不補預設值；唯一的例外是 `conflict` 的 `field`：不認得的字串原樣保留，提交入口回 409 與通用說明，因為同一把 key 重送不會成功，不能回可重試的 503。Go 目前不看 `Retryable`：提交入口對 `conflict` 以外的規則錯誤一律回 503，worker 的 `claim` 只認 `already_claimed`、`not_processing`、`not_found`、`expired`。
 - **worker 的順序各有理由，不要調換**：
   - 先檢查解析器再認領：認領之後重送的事件會用新的認領代號，認領不到同一個任務。
   - `claim` 結果不明、但不是被節流時，用同一個認領代號再呼叫一次：任務服務可能已經寫入才逾時。
   - `job_summary` 在 `complete` 或 `fail` 送出成功之後才寫。
-- **派送失敗只看 SDK 的錯誤代碼與 HTTP 狀態碼**，不看錯誤文字；無法分類一律算「結果不明」（任務維持處理中、回 503），只有確定被拒絕才呼叫 `reject_dispatch`。
+- **派送失敗只看 SDK 的錯誤代碼與 HTTP 狀態碼**，不看錯誤文字；無法分類一律算「結果不明」（任務維持處理中、回 503）。只有第一次提交（`create` 回 `created` 是 true）確定被拒絕才呼叫 `reject_dispatch`；重送時確定被拒絕比照結果不明，因為先前的派送可能已經送達。
 - **提交有 25 秒的整體上限**（短於 API Gateway 的 30 秒），派送與每次任務服務呼叫共用它；`create`、`confirm_dispatch`、`reject_dispatch` 用同一把 `Idempotency-Key` 重送都要維持安全。
 - **提交入口回的每個 400 都帶錯誤代碼**（經 `rejectInvalidRequest`）。取不到已定義的代碼是程式錯誤：回 503 並記 `uncoded_rejection`，不猜代碼。已發布的代碼數值不能改，也不能換成別的意思。
+
+## 已知的取捨
+
+- **並行重送時，第一次提交被確定拒絕可能把已排隊的任務標成失敗**：要同一把 `Idempotency-Key` 的兩個請求同時進行（例如斷線後自動重送），重送的派送成功，第一次的派送又剛好遇到權限或函式變更。窗口只到重送寫入 `confirm_dispatch` 或 worker 認領為止，之後 `reject_dispatch` 只會回已受理。後果是使用者要重新提交一次；worker 認領不到失敗的任務，不會呼叫模型，也不會產生費用，所以接受。一般任務（Python）接受同一個取捨。
 
 ## 要一起改的地方
 

@@ -137,7 +137,7 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
   - 以 base64 送來的本文（`isBase64Encoded`）：Python 一律回 2003，Go 會先解碼再處理。
   - 事件裡本來就帶著落單代理字元（不是跳脫）的本文：Python 回 2017，Go 的執行環境收到事件時已經把它換成 U+FFFD。
   - 只有在 Unicode 大小寫對應下才等於 `Idempotency-Key` 的標頭名稱：只有 Go 會把它算進去。
-  - API Gateway 事件版本不是 `2.0`（2041）：只有 Go 檢查。
+  - API Gateway 事件版本不是 `2.0`（2041），以及事件讀不成 API Gateway 的請求格式（2042）：只有 Go 檢查。
 - **spec 的範例表多了一列，這裡就跟著多一筆**：重新執行產生器就會補上。
 
 ## 讀取它的測試
@@ -166,10 +166,11 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 - **約束的對象**：跨發版線的呼叫者，目前只有 Go。Go 與任務服務各自部署（Go 由 Backend Go CD，任務服務由 Backend CD），部署當下兩邊的版本可能不同。Python 的 `jobs.client` 和任務服務用同一個映像、一起部署，不受這組規則限制。
 - **對 Go 是破壞性變更**（要先讓 Go 認得，再讓任務服務送出）：
   - **新的錯誤代號**：Go 把它當成 `unknown_error_code`（呼叫失敗，不是規則錯誤）。
-  - **新的 `next` 值，或 `conflict` 的 `field` 出現新的值**：Go 把它當成 `malformed_response`。
+  - **新的 `next` 值**：Go 把它當成 `malformed_response`。
   - **任務文件的 `status` 出現新的值**；以及 `job_id`、`status`、`blog_url`、`created_at`、`parser`、`expires_at` 缺少、是 `null` 或改了型別：Go 把它當成 `malformed_response`。
   - **既有操作新增必填的請求欄位**：Go 不會送，任務服務就會回 `bad_request`。
 - **不是破壞性變更**：
+  - `conflict` 的 `field` 出現新的字串：Go 原樣保留，提交入口回 409 與通用說明，並記一筆 `reason` 是 `key_conflict_unknown_field` 的紀錄。使用者看不到是哪個欄位不符，所以仍要讓 Go 跟著加上，只是不必排在前面。`field` 沒有帶或不是字串，Go 仍當成 `malformed_response`。
   - 回應多出 Go 不讀的欄位（Go 忽略）。
   - 新增操作（Go 不送它）。
   - 任務服務接受更多請求欄位值，例如 `create` 與 `claim` 的 `parser: "regular"`（Go 仍然只送 `ai`）。
