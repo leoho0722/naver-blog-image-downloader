@@ -1073,7 +1073,7 @@ jobs:
           fi
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-deploy-prod
           aws-region: ${{ inputs.aws_region }}
@@ -1082,7 +1082,7 @@ jobs:
 
       - name: Login to Amazon ECR
         if: inputs.ecr_repository != ''
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
 
       - name: Push image to ECR
         if: inputs.ecr_repository != ''
