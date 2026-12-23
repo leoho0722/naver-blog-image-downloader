@@ -532,6 +532,35 @@ class PackagingExpiryTest(RegularJobExpiryTestCase):
         self.assert_nothing_packaged(backend)
         self.assert_only_job_service_called(backend)
 
+    def test_ask_client_to_retry_packaging_when_settlement_keeps_conflicting(self):
+        """逾期的一般任務每次收斂寫入之前都被別人先改過（內容仍是處理中）：
+        任務服務嘗試 3 次後放棄，打包回 HTTP 409 與尚未完成的訊息，沒有留下任何打包的痕跡
+        """
+        backend = install_backend_fakes(self)
+        key = job_key(JOB_ID)
+        expired_job = build_regular_job()
+        backend.s3.seed_json(key, expired_job)
+        attempted_etags = []
+
+        def change_job_before_each_conditional_write(s3, operation, target_key, params, _call_number):
+            """每次對任務文件的條件寫入之前，先把文件改寫一次，條件寫入就因為 ETag 不符而失敗"""
+            if target_key != key or operation != "put_object" or params.get("IfMatch") is None:
+                return
+            attempted_etags.append(params["IfMatch"])
+            s3.seed_json(key, {**expired_job, "updated_at": CREATED_AT + len(attempted_etags)})
+
+        backend.s3.before_operation = change_job_before_each_conditional_write
+        self.clock.set(PAST_DEADLINE)
+
+        response = backend.handle_event_at(Entry.PACKAGER, package_create_event(JOB_ID))
+
+        self.assertEqual(response["statusCode"], 409)
+        self.assertEqual(response_body(response), {"error": PACKAGE_PROCESSING_MESSAGE})
+        self.assertEqual(len(attempted_etags), CONFLICT_WRITE_ATTEMPTS)
+        self.assertEqual(backend.s3.read_json(key)["status"], "processing")
+        self.assert_nothing_packaged(backend)
+        self.assert_only_job_service_called(backend)
+
     # spectra-scenario: backend-image-packaging / Fail a package whose regular job expired after the request
     def test_fail_package_whose_regular_job_expired_after_the_request(self):
         """打包要求之後任務才逾期：package worker 先把任務收斂成失敗，再把打包標成失敗，不下載任何圖片"""

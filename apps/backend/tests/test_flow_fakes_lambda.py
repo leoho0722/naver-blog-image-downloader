@@ -11,6 +11,7 @@
 - 任務服務的處理函式用自己的 log 清單：呼叫端在同一個行程裡收集的紀錄，不會被任務服務入口的清空動作清掉
 - flow_wiring 的入口分派：run_dispatched_workers 依函式 ARN 或名稱選入口（跳過失敗的呼叫），
   任務服務的非同步呼叫也交給它的入口；handle_event 依 worker 事件類型選入口
+- 擷取清理的隔離：接好替身之後，就算環境有 AWS_LAMBDA_FUNCTION_NAME，清理也不會讀真的 /proc、不會停止真的行程
 """
 
 import json
@@ -53,6 +54,7 @@ from flow_wiring import (
 import helper
 import workers
 from data_models import CallFailureKind
+from extraction import browser_cleanup
 from jobs import client as job_client
 from jobs.errors import MalformedJobError
 
@@ -1263,6 +1265,26 @@ class HandleEventRoutingTest(unittest.TestCase):
         self.assertIs(contexts[1], given_context)
         photo_entry.assert_not_called()
         packager_entry.assert_not_called()
+
+
+class BrowserCleanupIsolationTest(unittest.TestCase):
+    """接好替身之後，擷取 worker 的清理碰不到這台機器真正的行程"""
+
+    def test_cleanup_reads_no_real_process_and_stops_none(self):
+        """環境有 AWS_LAMBDA_FUNCTION_NAME（清理會當成在 Lambda 裡）時：
+
+        行程資訊目錄是空的替代目錄，不是真的 /proc；停止行程的函式是替身，不會真的送出停止訊號。
+        """
+        self.enterContext(mock.patch.dict(os.environ, {"AWS_LAMBDA_FUNCTION_NAME": "photos"}))
+        kill = self.enterContext(mock.patch.object(os, "kill"))
+
+        install_backend_fakes(self)
+        browser_cleanup.stop_process(os.getpid())
+
+        self.assertNotEqual(browser_cleanup.PROC_ROOT, "/proc")
+        self.assertEqual(os.listdir(browser_cleanup.PROC_ROOT), [])
+        self.assertEqual(browser_cleanup.stop_leftover_browsers(), 0)
+        kill.assert_not_called()
 
 
 if __name__ == "__main__":

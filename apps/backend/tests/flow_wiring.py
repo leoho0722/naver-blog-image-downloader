@@ -104,6 +104,9 @@ with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入
 # 這樣寫的話，app.py 沒有匯入它時，這裡就會出現 KeyError，所有流程測試都跑不起來。
 _extraction_naver = sys.modules["extraction.naver"]
 
+# 擷取的清理模組，同樣從 app 已載入的模組裡取：要換掉它讀的行程資訊目錄與停止行程的函式
+_browser_cleanup = sys.modules["extraction.browser_cleanup"]
+
 # Python 與 Go 共用的任務案例檔，放在 repo 根目錄的 contracts/job/cases.json（不屬於任何一個後端）。
 # 這個檔案位於 apps/backend/tests 底下，往上數三層（依序經過 backend、apps）就是 repo 根目錄，所以用 parents[3]。
 SHARED_JOB_CASES_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "cases.json"
@@ -350,6 +353,8 @@ def install_backend_fakes(test_case) -> Backend:
     - 系統暫存目錄（tempfile.tempdir）換成這個測試自己的暫存目錄：擷取 worker 每次執行都會清理並量測它，
       流程測試不能碰到開發機真正的暫存目錄。這個暫存目錄一律建在模組匯入時記下的原本系統暫存目錄底下，
       同一個測試呼叫好幾次也不會一層疊一層
+    - 擷取清理模組讀的行程資訊目錄（PROC_ROOT）換成空目錄，停止行程的函式（stop_process）換成替身：
+      在 Lambda 裡（或環境剛好有 AWS_LAMBDA_FUNCTION_NAME）執行擷取 worker 時，不會讀真的 /proc，也不會停止真的行程
     """
     events = EventLog()
     s3 = FakeS3(events)
@@ -365,12 +370,17 @@ def install_backend_fakes(test_case) -> Backend:
     # 同一個測試呼叫好幾次也不會一層疊一層。清理先登記，會在 patcher 還原之後才執行
     tmp_dir = tempfile.TemporaryDirectory(dir=SYSTEM_TEMPORARY_DIRECTORY)
     test_case.addCleanup(tmp_dir.cleanup)
+    # 空的行程資訊目錄：不放在上面那個暫存目錄裡，否則會被算進暫存空間的量測
+    proc_dir = tempfile.TemporaryDirectory(dir=SYSTEM_TEMPORARY_DIRECTORY)
+    test_case.addCleanup(proc_dir.cleanup)
 
     patchers = [mock.patch.object(_storage_s3, "_client", s3)]
     patchers.append(mock.patch.object(boto3, "client", new=aws.client))
     patchers.append(mock.patch.object(_extraction_naver, "download_images_from_naver_blog", new=extraction))
     patchers.append(mock.patch.object(httpx, "AsyncClient", new=images.client_factory))
     patchers.append(mock.patch.object(tempfile, "tempdir", new=tmp_dir.name))
+    patchers.append(mock.patch.object(_browser_cleanup, "PROC_ROOT", new=proc_dir.name))
+    patchers.append(mock.patch.object(_browser_cleanup, "stop_process", new=mock.Mock(name="stop_process")))
     for patcher in patchers:
         patcher.start()
         test_case.addCleanup(patcher.stop)
