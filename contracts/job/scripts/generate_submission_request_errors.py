@@ -168,6 +168,8 @@ def json_text(value: object, indent: str = "") -> str:
         members = [f"{inner}{json_string(key)}: {json_text(item, inner)}" for key, item in value.items()]
         return "{\n" + ",\n".join(members) + "\n" + indent + "}"
     if isinstance(value, list):
+        if not value:
+            return "[]"
         return "[\n" + ",\n".join(inner + json_text(item, inner) for item in value) + "\n" + indent + "]"
     return json_string(value) if isinstance(value, str) else str(value)
 
