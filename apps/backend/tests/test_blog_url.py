@@ -122,11 +122,13 @@ class NormalizeBlogUrlWithoutRaisingTests(unittest.TestCase):
             with self.subTest(case_name=case_name):
                 self.assertIsNone(normalize_blog_url(value))
 
+    # spectra-scenario: backend-photo-extraction / Check a blog URL without raising
     # spectra-scenario: backend-photo-extraction / Check a blog URL without raising / check results
     def test_values_that_are_not_strings_are_rejected(self):
         """規格範例中不是字串的列（None、清單、位元組字串、數字）與其他型別：回傳 None，不拋出例外"""
         self.assert_all_rejected(NON_STRING_CASES)
 
+    # spectra-scenario: backend-photo-extraction / Check a blog URL without raising
     # spectra-scenario: backend-photo-extraction / Check a blog URL without raising / check results
     def test_strings_with_lone_surrogates_are_rejected(self):
         """規格範例中含落單代理字元的列與其他位置、寫法：無法編碼成 UTF-8，回傳 None，不拋出例外"""

@@ -584,12 +584,12 @@ func TestSharedExampleListingNamesEveryProblem(t *testing.T) {
 		expectJob("listed_twice_example", "processing"),
 	})
 	notSent := notSentExampleNames(t, []string{"create_regular_new", "claim_regular", "removed_example", "listed_twice_example"})
-	exampleNames := []string{"claim_new_job", "create_regular_new", "claim_regular", "brand_new_example", "listed_twice_example"}
+	exampleNames := []string{"claim_new_job", "create_regular_new", "claim_regular", "save_extraction_log_saved", "listed_twice_example"}
 
 	listing := compareSharedExampleListing(exampleNames, expectations, notSent)
 
 	want := sharedExampleListing{}
-	want.unlisted = []string{"brand_new_example"}
+	want.unlisted = []string{"save_extraction_log_saved"}
 	want.staleExpectations = []string{"renamed_example"}
 	want.staleNotSent = []string{"removed_example"}
 	want.listedTwice = []string{"listed_twice_example"}

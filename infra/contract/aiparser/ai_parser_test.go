@@ -485,6 +485,7 @@ func TestAIParserFunctionProperties(t *testing.T) {
 
 // spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
 // spectra-scenario: backend-ai-photo-parser / Keep the Go template away from the photo bucket
+// spectra-scenario: backend-ai-photo-parser / Reach jobs through the production job service
 //
 // TestAIParserFunctionEnvironment 確認 Go 函式的環境變數剛好是四個：
 // 任務服務函式的 ARN (JOB_SERVICE_FUNCTION_NAME，匯入 <環境>-JobServiceFunctionArn，Go 經它存取任務)、
@@ -687,6 +688,7 @@ func TestAIParserProductionFunctionConfigHasNoAPIKey(t *testing.T) {
 
 // spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
 // spectra-scenario: backend-ai-photo-parser / Keep the Go template away from the photo bucket
+// spectra-scenario: backend-ai-photo-parser / Reach jobs through the production job service
 //
 // TestAIParserRole 確認兩個環境的 Go 執行角色：只信任 Lambda、只有一份內嵌政策且內容與預期的 statement 完全相同、
 // 沒有附加受管政策；測試環境另外帶權限邊界，正式環境不帶。
