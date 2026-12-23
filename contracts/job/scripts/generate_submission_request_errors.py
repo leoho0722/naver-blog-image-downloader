@@ -156,7 +156,7 @@ def json_string(text: str) -> str:
 def utf16_units(character: str) -> list[int]:
     """把一個字元拆成 UTF-16 的編碼單位：基本平面一個，其他兩個（JSON 的 \\uXXXX 以編碼單位為準）"""
     data = character.encode("utf-16-be", "surrogatepass")
-    return [int.from_bytes(data[index : index + 2]) for index in range(0, len(data), 2)]
+    return [int.from_bytes(data[index : index + 2], "big") for index in range(0, len(data), 2)]
 
 
 def json_text(value: object, indent: str = "") -> str:

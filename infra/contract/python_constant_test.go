@@ -24,7 +24,6 @@ func samplePythonSource(lines ...string) string {
 // 寫法正確的那一行 (含夾在註解與其他程式之間、Windows 換行、沒有結尾換行、名稱只是開頭相同的其他常數、用兩個等號的比較、docstring 等多行字串裡的同名行) 讀得到整數值；
 // 沒有那一行、被註解掉、只有使用處、只寫在 docstring 裡、有不只一行在設定、多行字串沒有關閉、值不是單純的整數 (運算式、字串、小數、帶底線或前導零、負數、十六進位、函式呼叫、數字太大)、
 // 行首有縮排、帶型別註記、帶行尾註解、等號旁沒有空格、增量指定都讀不到，而且失敗訊息要寫出檔案、常數名稱與改法。
-// 樣本原本在 shared 套件檢查打包期限的讀取，搬到這裡後改用任務期限的常數名稱，規則與結果不變。
 func TestReadPythonIntegerConstant(t *testing.T) {
 	cases := []struct {
 		// name 是子測試的名稱，失敗時用來分辨是哪一個樣本。
@@ -308,6 +307,7 @@ func TestReadPythonIntegerConstantRejectsInvalidNames(t *testing.T) {
 	}
 }
 
+// spectra-scenario: infrastructure-environments / Keep the maximum event age equal to the work lifetime
 // spectra-scenario: backend-image-packaging / Compare the package lifetime with the function timeout
 //
 // TestReadRepoPythonIntegerConstant 確認 ReadRepoPythonIntegerConstant 讀得到真實檔案裡的任務期限；

@@ -84,13 +84,17 @@ def load_generator() -> ModuleType:
     return module
 
 
-def source_spec_path(generator: ModuleType) -> Path:
-    """找出這個需求目前以哪份 spec 為準：還沒封存的 change 改了它就用那份 delta spec，否則用主 spec"""
+def source_spec_paths(generator: ModuleType) -> list[Path]:
+    """列出共用檔可以依據的 spec：主 spec，加上還沒封存、改了這個需求的 delta spec
+
+    change 實作完到封存之前，共用檔依 delta spec 產生；change 還沒實作時，共用檔仍依主 spec 產生。兩種都算一致。
+    """
     changes = generator.REPOSITORY_ROOT / "openspec" / "changes"
-    for path in sorted(changes.glob("*/specs/photo-jobs/spec.md")):
-        if generator.REQUIREMENT_HEADING in path.read_text(encoding="utf-8").splitlines():
-            return path
-    return generator.DEFAULT_SPEC_PATH
+    return [generator.DEFAULT_SPEC_PATH] + [
+        path
+        for path in sorted(changes.glob("*/specs/photo-jobs/spec.md"))
+        if generator.REQUIREMENT_HEADING in path.read_text(encoding="utf-8").splitlines()
+    ]
 
 
 class SharedFileMatchesSpecTests(unittest.TestCase):
@@ -99,8 +103,11 @@ class SharedFileMatchesSpecTests(unittest.TestCase):
     def test_the_shared_file_is_what_the_generator_produces(self):
         """逐字元比對；不同時照 contracts/job/README.md 的指令重新產生，不要手改 JSON"""
         generator = load_generator()
-        expected = generator.generate(source_spec_path(generator))
-        self.assertEqual(SHARED_SUBMISSION_REQUEST_ERRORS_PATH.read_text(encoding="utf-8"), expected)
+        shared_file = SHARED_SUBMISSION_REQUEST_ERRORS_PATH.read_text(encoding="utf-8")
+        main_spec, *delta_specs = source_spec_paths(generator)
+        if any(shared_file == generator.generate(path) for path in delta_specs):
+            return
+        self.assertEqual(shared_file, generator.generate(main_spec))
 
     def test_no_body_holds_a_real_surrogate(self):
         """本文只能有代理字元的跳脫寫法，不能有真正的代理字元，否則兩個後端讀到的不是同一段文字"""

@@ -121,10 +121,11 @@ func requireWriteJobsPinThirdPartyActions(t *testing.T, workflow *contract.Workf
 	}
 }
 
-// deploymentWorkflowFiles 是持有部署或發版權限的 workflow：可寫入的 job (id-token、contents 或 pages 是 write) 都在這幾個檔案。
-var deploymentWorkflowFiles = []string{backendDeployWorkflowFile, deployTestFile, releaseComponentFile, deployPagesFile}
+// deploymentWorkflowFiles 是直接引用 action、而且持有部署、發版或寫入 repo 權限的 workflow；
+// 四份會推回修正的 CI 由各自的測試檢查，各 CD 只呼叫這裡的 deploy-component.yml 與 release-component.yml。
+var deploymentWorkflowFiles = []string{backendDeployWorkflowFile, deployTestFile, releaseComponentFile, deployPagesFile, "pr-ai-review.yml"}
 
-// TestDeploymentWorkflowsPinThirdPartyActions 確認持有部署或發版權限的 job，第三方 action 都以 commit SHA 固定：
+// TestDeploymentWorkflowsPinThirdPartyActions 確認持有部署、發版或寫入 repo 權限的 job，第三方 action 都以 commit SHA 固定：
 // aws-actions/configure-aws-credentials 與 aws-actions/amazon-ecr-login 所在的 deploy job 拿得到 AWS 的部署權限，tag 被移動時，換掉的程式也拿得到。
 func TestDeploymentWorkflowsPinThirdPartyActions(t *testing.T) {
 	for _, file := range deploymentWorkflowFiles {
