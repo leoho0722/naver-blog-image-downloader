@@ -696,7 +696,7 @@ func uniqueHeaderValue(headers map[string]string, headerName string) (string, er
 }
 
 // serviceBusyResponse 是「暫時無法處理，請稍後再試」的 503 回應，不寫紀錄 (呼叫端已另外記錄原因)。
-// 派送結果不明時用它回應：任務維持處理中，不寫入任何狀態。
+// 派送結果不明，或重送時派送被確定拒絕，都用它回應：任務維持處理中，不寫入任何狀態。
 // 503 是 Web 會自動重試的狀態；同一把 Idempotency-Key 再次送達時，會重新派送同一個任務。
 func serviceBusyResponse() events.APIGatewayV2HTTPResponse {
 	return errorResponse(http.StatusServiceUnavailable, serviceBusyMessage)
