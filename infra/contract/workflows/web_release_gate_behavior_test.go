@@ -58,7 +58,7 @@ func TestWebReleaseGateAcceptsNewVersion(t *testing.T) {
 
 	outputs := runWebVersionStep(t, f, gate.version, checked)
 	for name, want := range map[string]string{"skip": "false", "version": "1.8.2", "tag": webTagPrefix + "1.8.2"} {
-		  if outputs[name] != want {
+		if outputs[name] != want {
 			t.Errorf("版號步驟的輸出 %s 必須是 %q，實際是 %q", name, want, outputs[name])
 		}
 	}
