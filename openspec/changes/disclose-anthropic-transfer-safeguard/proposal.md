@@ -4,12 +4,13 @@
 
 查證 Anthropic 公開的條款後（2026-12-23），保障措施已經存在：Anthropic 的資料處理附約（DPA）納入了歐盟的標準契約條款（SCC），而附約是商業服務條款的一部分，用 API 金鑰呼叫就適用，不必另外簽署。所以只需要如實寫出來。
 
-同一頁的「第三方服務」章節另有一句指錯文件：它請使用者參閱 Anthropic 的隱私政策，但那份政策（2026-12-10 生效）寫明不適用於代客戶處理的內容，那些內容依客戶合約處理。
+同一頁另有兩句指錯文件：「第三方服務」章節請使用者參閱 Anthropic 的隱私政策，「資料用途」章節也請使用者看各個第三方服務的隱私政策。但 Anthropic 那份政策（2026-12-10 生效）寫明不適用於代客戶處理的內容，那些內容依客戶合約處理。
 
 ## What Changes
 
 - 四個語系的「跨境資料傳輸」章節各加一段，並刪掉 AWS 那一段裡「不涵蓋 Anthropic」的括號說明。
 - 四個語系的「第三方服務」章節，Anthropic 那一段的最後一句改成依商業服務條款與資料處理附約處理，並指到「跨境資料傳輸」。
+- 四個語系的「資料用途」章節，最後一句把 Anthropic 指到「第三方服務」章節，其他服務仍請使用者參閱它們的隱私政策。
 - 頁面的「最後更新」日期改成四個語系文案定稿（最後一次修改內容）當天，以台北時間為準。
 - 內文的長網址在窄螢幕自動換行。
 
@@ -46,6 +47,17 @@
 | 日文 | Anthropic 自身によるデータの取り扱いについては、同社のプライバシーポリシーをご参照ください。 | Anthropic は、受け取ったデータを同社の商用サービス利用規約（Commercial Terms of Service）とデータ処理補遺書（Data Processing Addendum）に基づいて取り扱います。詳しくは「越境データ移転」をご参照ください。 |
 | 韓文 | Anthropic 자체의 데이터 처리 방식은 해당 회사의 개인정보 처리방침을 참조하시기 바랍니다. | Anthropic은 전달받은 데이터를 상용 서비스 약관(Commercial Terms of Service)과 데이터 처리 부록(Data Processing Addendum)에 따라 처리합니다. 자세한 내용은 "개인정보의 국외 이전"을 참조하시기 바랍니다. |
 
+### 「資料用途」章節修改的句子（請審閱）
+
+取代最後一段的後半句；前半句「不將任何蒐集資料用於 AI 模型訓練」不變。
+
+| 語系 | 原本 | 改成 |
+| --- | --- | --- |
+| 正體中文 | 第三方服務自身的資料處理另請參閱其隱私政策。 | 第三方服務自身的資料處理，Anthropic 的部分詳見「第三方服務」，其他服務另請參閱其隱私政策。 |
+| 英文 | How third-party services may process data on their own side is subject to their respective privacy policies. | How third-party services may process data on their own side is subject to their respective privacy policies, except for Anthropic, which is covered under "Third-party services". |
+| 日文 | 第三者サービス側でのデータ処理については、それぞれのプライバシーポリシーをご参照ください。 | 第三者サービス側でのデータ処理については、Anthropic は「第三者サービス」を、その他のサービスはそれぞれのプライバシーポリシーをご参照ください。 |
+| 韓文 | 제3자 서비스 측의 데이터 처리는 각 서비스의 개인정보 처리방침을 참조하시기 바랍니다. | 제3자 서비스 측의 데이터 처리에 대해서는 Anthropic의 경우 "제3자 서비스"를, 그 외 서비스는 각 서비스의 개인정보 처리방침을 참조하시기 바랍니다. |
+
 **版號**：Web minor。和 change `harden-web-client-edge-cases` 一起上線時，合併成一次 `1.10.0`。
 
 ## Capabilities
@@ -56,7 +68,7 @@
 
 ### Modified Capabilities
 
-- `web-privacy-policy`：`dataTransfer` 章節要分別寫出 AWS 與 Anthropic 的傳輸保障措施；第三方清單補上 Anthropic。
+- `web-privacy-policy`：`dataTransfer` 章節要分別寫出 AWS 與 Anthropic 的傳輸保障措施；第三方清單補上 Anthropic；`dataUsage` 章節把 Anthropic 的資料處理指到第三方清單。
 
 ## Impact
 

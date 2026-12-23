@@ -143,8 +143,12 @@ interface PrivacyContentCase {
   messages: Locale;
   /** 這個語系「使用 AI 解析」開關的文字；政策裡要用同一句，使用者才對得起來。 */
   aiParserLabel: string;
-  /** 只存在於已停止維護的行動版 App 的說法（匿名裝置識別碼、解除安裝 App），政策裡不能出現。 */
+  /** 只存在於已停止維護的行動版 App 的說法（匿名裝置識別碼、解除安裝 App、App 設定），政策裡不能出現。 */
   mobileOnlyPhrases: string[];
+  /** 這個語系寫明「內容可能在 EU/EEA 以外的地區處理」的片語。 */
+  outsideRegionPhrase: string;
+  /** 這個語系寫明「沒有開啟 AI 解析就不會傳送」的片語。 */
+  notSentWhenOffPhrase: string;
 }
 
 /** 四個語系的檢查資料；行動版的說法用完整的片語，避免誤擋現有內容裡正常的字詞。 */
@@ -154,6 +158,8 @@ const PRIVACY_CONTENT_CASES: PrivacyContentCase[] = [
     messages: zhTW as unknown as Locale,
     aiParserLabel: zhTW.blogInputAiPhotoParser,
     mobileOnlyPhrases: ["裝置識別碼", "解除安裝", "App 設定"],
+    outsideRegionPhrase: "可能在 EU/EEA 以外的地區",
+    notSentWhenOffPhrase: "未開啟時不會傳送",
   },
   {
     locale: "en",
@@ -165,6 +171,8 @@ const PRIVACY_CONTENT_CASES: PrivacyContentCase[] = [
       "uninstall",
       "app settings",
     ],
+    outsideRegionPhrase: "may be processed outside the EU/EEA",
+    notSentWhenOffPhrase: "nothing is sent when the option is off",
   },
   {
     locale: "ja",
@@ -176,12 +184,16 @@ const PRIVACY_CONTENT_CASES: PrivacyContentCase[] = [
       "アンインストール",
       "アプリの設定",
     ],
+    outsideRegionPhrase: "EU/EEA 域外（米国を含む）で処理されることがあります",
+    notSentWhenOffPhrase: "オフのときは送信されません",
   },
   {
     locale: "ko",
     messages: ko as unknown as Locale,
     aiParserLabel: ko.blogInputAiPhotoParser,
     mobileOnlyPhrases: ["기기 식별자", "앱을 삭제", "앱 삭제", "앱 설정"],
+    outsideRegionPhrase: "EU/EEA 이외의 지역(미국 포함)에서 처리될 수 있습니다",
+    notSentWhenOffPhrase: "옵션을 끄면 전송되지 않습니다",
   },
 ];
 
@@ -203,10 +215,16 @@ const REQUIRED_SECTION_IDS = [
 const DATA_PROCESSING_ADDENDUM_URL =
   "https://www.anthropic.com/legal/data-processing-addendum";
 
-/** 取出某個語系裡指定章節的內文，一律整理成段落清單。 */
-function paragraphsOf(messages: Locale, sectionId: string): string[] {
+/** 取出某個語系裡指定的章節；找不到就讓測試直接失敗。 */
+function sectionOf(messages: Locale, sectionId: string): PrivacySection {
   const section = getSections(messages).find(({ id }) => id === sectionId);
   if (!section) throw new Error(`找不到章節 ${sectionId}`);
+  return section;
+}
+
+/** 取出某個語系裡指定章節的內文，一律整理成段落清單。 */
+function paragraphsOf(messages: Locale, sectionId: string): string[] {
+  const section = sectionOf(messages, sectionId);
   return Array.isArray(section.body) ? section.body : [section.body];
 }
 
@@ -261,10 +279,32 @@ describe("隱私政策的必要內容", () => {
     },
   );
 
+  // spectra-scenario: web-privacy-policy / 資料用途把 Anthropic 的資料處理指到第三方服務章節
+  it.each(PRIVACY_CONTENT_CASES)(
+    "$locale 的資料用途把 Anthropic 指到第三方服務章節，不讓人以為要看它的隱私政策",
+    ({ messages }) => {
+      const anthropicParagraphs = paragraphsOf(messages, "dataUsage").filter(
+        (paragraph) => paragraph.includes("Anthropic"),
+      );
+
+      expect(anthropicParagraphs).toHaveLength(1);
+      // 標題要連同引號一起找：這句話的主詞也是「第三方服務」，只找標題文字一定找得到
+      const { title } = sectionOf(messages, "thirdParty");
+      expect(anthropicParagraphs[0]).toMatch(
+        new RegExp(`「${title}」|"${title}"`),
+      );
+    },
+  );
+
   // spectra-scenario: web-privacy-policy / 寫出傳送到 Anthropic 的保障措施
   it.each(PRIVACY_CONTENT_CASES)(
     "$locale 的跨境資料傳輸分別寫出 Anthropic 與 AWS 的保障措施，各剛好一段",
-    ({ messages, aiParserLabel }) => {
+    ({
+      messages,
+      aiParserLabel,
+      outsideRegionPhrase,
+      notSentWhenOffPhrase,
+    }) => {
       const paragraphs = paragraphsOf(messages, "dataTransfer");
 
       const anthropicParagraphs = paragraphs.filter((paragraph) =>
@@ -276,11 +316,12 @@ describe("隱私政策的必要內容", () => {
         "Data Processing Addendum",
         "Standard Contractual Clauses",
         "SCC",
-        "EU/EEA",
         aiParserLabel,
+        outsideRegionPhrase,
       ]) {
         expect(anthropicParagraphs[0]).toContain(expected);
       }
+      expect(paragraphs.join("\n")).toContain(notSentWhenOffPhrase);
 
       const awsParagraphs = paragraphs.filter((paragraph) =>
         paragraph.includes("Amazon Web Services"),

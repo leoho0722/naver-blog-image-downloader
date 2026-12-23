@@ -122,7 +122,7 @@
         "body": [
           "To deliver the core feature — fetching, packaging, and downloading Naver Blog images.",
           "The project explicitly does not: profile users, serve ads, sell data, or track users across websites.",
-          "The project does not use any collected data for AI model training. How third-party services may process data on their own side is subject to their respective privacy policies."
+          "The project does not use any collected data for AI model training. How third-party services may process data on their own side is subject to their respective privacy policies, except for Anthropic, which is covered under \"Third-party services\"."
         ]
       },
       {
