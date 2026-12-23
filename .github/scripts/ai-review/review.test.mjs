@@ -411,7 +411,7 @@ test('標題的換行換成空白，內文未閉合的 code fence 會補上，�
 
 // spectra-scenario: pr-ai-review / Confirmed fix resolves the thread with a reply
 // spectra-scenario: pr-ai-review / Unfixed issue keeps the thread open
-// spectra-scenario: pr-ai-review / Unfixed issue keeps the thread open / which threads are resolved
+// spectra-scenario: pr-ai-review / Thread on a renamed file follows the file / which threads are resolved
 test('上一輪的討論串：只有確認已修正與檔案已沒有變更的會收掉，並附上回覆', () => {
   const plan = makePlan([['a.ts'], ['b.ts']]);
   const thread = (ref, path, disposition, chunk = null, line = 3) => ({ ref, id: `T-${ref}`, path, filePath: path, line, comment: 'x', chunk, disposition });
@@ -537,7 +537,7 @@ test('只有 🟢 意見時沒有檔案層級留言，本文只說明 🟢 不�
 });
 
 // spectra-scenario: pr-ai-review / Earlier optional suggestion is resolved without a judgement
-// spectra-scenario: pr-ai-review / Synthesis failure falls back to chunk summaries / overall verdict
+// spectra-scenario: pr-ai-review / Optional suggestions alone keep the verdict clear / overall verdict
 test('上一輪的 🟢 討論串直接回覆並收掉；這一輪沒有收掉的 🔴／🟡 討論串計入整體結論', () => {
   const thread = (ref, severity, disposition, chunk = null) => ({
     ref, id: `T-${ref}`, path: 'a.ts', filePath: 'a.ts', line: 3, comment: 'x', severity, chunk, disposition,

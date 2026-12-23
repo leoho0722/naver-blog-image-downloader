@@ -376,7 +376,7 @@ test('精簡總覽：本段全部列出，其他檔案最多 100 筆並附上沒
 });
 
 // spectra-scenario: pr-ai-review / Thread about a deletion stays open
-// spectra-scenario: pr-ai-review / Unfixed issue keeps the thread open / which threads are resolved
+// spectra-scenario: pr-ai-review / Thread on a renamed file follows the file / which threads are resolved
 test('刪除檔案上的討論串：留言建立時檔案還存在才分類為 deleted，否則與 commit 取不到時一樣保留', () => {
   withRepo(({ write, remove, commit, dir }) => {
     write('code.ts', 'export const c = 1;\n');
