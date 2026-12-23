@@ -137,7 +137,7 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
   - 以 base64 送來的本文（`isBase64Encoded`）：Python 一律回 2003，Go 會先解碼再處理。
   - 事件裡本來就帶著落單代理字元（不是跳脫）的本文：Python 回 2017，Go 的執行環境收到事件時已經把它換成 U+FFFD。
   - 只有在 Unicode 大小寫對應下才等於 `Idempotency-Key` 的標頭名稱：只有 Go 會把它算進去。
-  - API Gateway 事件版本不是 `2.0`（2041），以及事件讀不成 API Gateway 的請求格式（2042）：只有 Go 檢查。
+  - API Gateway 事件版本不是 `2.0`（2041），以及事件是 JSON 物件、不是背景 worker 的事件，卻讀不成 API Gateway 的請求格式（2042）：只有 Go 檢查。
 - **spec 的範例表多了一列，這裡就跟著多一筆**：重新執行產生器就會補上。
 
 ## 讀取它的測試
