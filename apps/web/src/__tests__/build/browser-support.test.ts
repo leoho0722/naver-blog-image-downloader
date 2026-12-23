@@ -1,13 +1,8 @@
-import { readFileSync } from "node:fs";
-
 import { build, resolveConfig, type Rolldown } from "vite";
 import { describe, expect, it } from "vitest";
 
 /** 網站自己的建置設定檔，路徑從 apps/web 起算。 */
 const CONFIG_FILE = "./vite.config.ts";
-
-/** 定義色彩 token 的樣式檔，路徑從 apps/web 起算。 */
-const STYLESHEET_FILE = "./src/index.css";
 
 /** 規格寫明的最低瀏覽器版本；要調整時，spec 與 browser-targets.ts 一起改。 */
 const SPECIFIED_BROWSERS = [
@@ -18,30 +13,42 @@ const SPECIFIED_BROWSERS = [
   "ios16.4",
 ];
 
+/** 打包一次 index.css 得到的兩份文字。 */
+interface StylesheetBuild {
+  /** 建置工具讀進來的 CSS，還沒依瀏覽器版本改寫。 */
+  source: string;
+  /** 網站實際送給瀏覽器的 CSS。 */
+  output: string;
+}
+
 /**
- * 以網站自己的建置設定檔打包 index.css，回傳輸出的 CSS 文字。
- * 只改兩件事：指定輸入檔，以及只在記憶體裡產生、不寫檔。
+ * 以網站自己的建置設定檔打包 index.css，回傳改寫前後的 CSS 文字。
+ * 只改三件事：指定輸入檔、只在記憶體裡產生而不寫檔，以及加一個只記下原始碼的外掛。
  * 其他設定都照網站的，之後有人改了會影響輸出的設定（例如 cssTarget、cssMinify），這裡也看得到。
  */
-async function buildStylesheet(): Promise<string> {
+async function buildStylesheet(): Promise<StylesheetBuild> {
+  let source = "";
   const result = (await build({
     configFile: CONFIG_FILE,
     logLevel: "silent",
-    build: { write: false, rolldownOptions: { input: STYLESHEET_FILE } },
+    build: { write: false, rolldownOptions: { input: "./src/index.css" } },
+    plugins: [
+      {
+        name: "record-stylesheet-source",
+        transform: {
+          order: "pre",
+          handler(code, id) {
+            if (id.endsWith("/src/index.css")) source = code;
+          },
+        },
+      },
+    ],
   })) as Rolldown.RolldownOutput;
   const stylesheet = result.output.find((file) =>
     file.fileName.endsWith(".css"),
   );
   if (stylesheet?.type !== "asset") throw new Error("建置結果沒有 CSS");
-  return String(stylesheet.source);
-}
-
-/** 從樣式檔的原始碼找出所有以 light-dark() 定義的色彩 token 名稱。 */
-function colorTokensInSource(): string[] {
-  const source = readFileSync(STYLESHEET_FILE, "utf8");
-  return [...source.matchAll(/(--color-[\w-]+):\s*light-dark\(/g)].map(
-    ([, name]) => name,
-  );
+  return { source, output: String(stylesheet.source) };
 }
 
 describe("最低瀏覽器版本", () => {
@@ -56,15 +63,17 @@ describe("最低瀏覽器版本", () => {
 
   // spectra-scenario: web-app-foundation / 瀏覽器不支援 light-dark() 時仍有顏色
   it("以網站的建置設定打包出的 CSS 裡，每個色彩 token 都有值，而且不含 light-dark()", async () => {
-    const tokens = colorTokensInSource();
-    const css = await buildStylesheet();
+    const { source, output } = await buildStylesheet();
+    const tokens = [
+      ...source.matchAll(/(--color-[\w-]+):\s*light-dark\(/g),
+    ].map(([, name]) => name);
 
     // 先確認真的找到 token，避免樣式檔改了寫法之後，這個測試什麼都沒檢查
     expect(tokens).toContain("--color-surface");
     expect(tokens).toContain("--color-primary-glow");
     expect(
-      tokens.filter((token) => !new RegExp(`${token}:[^;}\\s]`).test(css)),
+      tokens.filter((token) => !new RegExp(`${token}:[^;}\\s]`).test(output)),
     ).toEqual([]);
-    expect(css).not.toContain("light-dark(");
+    expect(output).not.toContain("light-dark(");
   });
 });

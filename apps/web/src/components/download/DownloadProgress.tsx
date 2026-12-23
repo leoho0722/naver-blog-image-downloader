@@ -16,7 +16,8 @@ interface DownloadProgressProps {
  *
  * 由 GalleryPage 在下載狀態不是 idle 時才掛載，掛載當下就會打開。
  * - 打包中：顯示「處理中」進度條，按 Esc 關不掉，避免打包到一半被中斷；
- *   返回手勢可能離開相簿頁，但打包會繼續，完成時仍會下載
+ *   返回手勢可能離開相簿頁，但打包會繼續，完成時仍會下載；
+ *   只有在那之前又擷取了另一篇文章時，前一次打包才會作廢
  * - 完成／失敗：顯示結果，按鈕或 Esc 都能關閉
  */
 export default function DownloadProgress({ onClose }: DownloadProgressProps) {
