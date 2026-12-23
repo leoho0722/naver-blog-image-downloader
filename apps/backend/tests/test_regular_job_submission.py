@@ -1243,7 +1243,7 @@ DISPATCH_CASES = (
         stored_job=new_job(),
         writes=1,
         dispatch_failure=dispatch_failure_entry(
-            "outcome_unknown", "ClientError", error_code="TooManyRequestsException", error_http_status=429
+            "outcome_unknown", "TooManyRequestsException", error_code="TooManyRequestsException", error_http_status=429
         ),
     ),
     DispatchCase(
@@ -1254,7 +1254,10 @@ DISPATCH_CASES = (
         stored_job=new_job(),
         writes=1,
         dispatch_failure=dispatch_failure_entry(
-            "outcome_unknown", "ClientError", error_code="ResourceConflictException", error_http_status=409
+            "outcome_unknown",
+            "ResourceConflictException",
+            error_code="ResourceConflictException",
+            error_http_status=409,
         ),
     ),
     DispatchCase(
@@ -1311,22 +1314,24 @@ class DispatchOutcomeTests(SubmissionTestCase):
     def test_reject_the_dispatch_only_for_the_four_definite_status_codes(self):
         """AWS 錯誤的 HTTP 狀態碼是 400、403、404、413 才是確定拒絕（任務標成失敗，回 500）；
         其他狀態碼（含 401、408、429、409、5xx）都是結果不明（任務維持處理中，回 503）
+
+        每列最後是紀錄的 error_type：Lambda 服務定義裡有的錯誤代碼是同名的例外類別，沒有的就是 ClientError。
         """
         status_cases = (
-            (400, "InvalidParameterValueException", True),
-            (403, "AccessDeniedException", True),
-            (404, "ResourceNotFoundException", True),
-            (413, "RequestTooLargeException", True),
-            (401, "UnrecognizedClientException", False),
-            (408, "RequestTimeoutException", False),
-            (409, "ResourceConflictException", False),
-            (429, "TooManyRequestsException", False),
-            (500, "ServiceException", False),
-            (502, "BadGatewayException", False),
-            (503, "ServiceUnavailableException", False),
-            (504, "GatewayTimeoutException", False),
+            (400, "InvalidParameterValueException", True, "InvalidParameterValueException"),
+            (403, "AccessDeniedException", True, "ClientError"),
+            (404, "ResourceNotFoundException", True, "ResourceNotFoundException"),
+            (413, "RequestTooLargeException", True, "RequestTooLargeException"),
+            (401, "UnrecognizedClientException", False, "ClientError"),
+            (408, "RequestTimeoutException", False, "ClientError"),
+            (409, "ResourceConflictException", False, "ResourceConflictException"),
+            (429, "TooManyRequestsException", False, "TooManyRequestsException"),
+            (500, "ServiceException", False, "ServiceException"),
+            (502, "BadGatewayException", False, "ClientError"),
+            (503, "ServiceUnavailableException", False, "ClientError"),
+            (504, "GatewayTimeoutException", False, "ClientError"),
         )
-        for http_status, code, definite in status_cases:
+        for http_status, code, definite, error_type in status_cases:
             with self.subTest(http_status=http_status):
                 self.reset()
                 self.backend.lambda_client.fail_next_event_call_with_aws_error(code, http_status)
@@ -1334,7 +1339,7 @@ class DispatchOutcomeTests(SubmissionTestCase):
                 response, output = self.submit(valid_event())
 
                 kind = "rejected" if definite else "outcome_unknown"
-                failure = dispatch_failure_entry(kind, "ClientError", error_code=code, error_http_status=http_status)
+                failure = dispatch_failure_entry(kind, error_type, error_code=code, error_http_status=http_status)
                 self.assertEqual(response["statusCode"], 500 if definite else 503)
                 self.assertEqual(self.backend.s3.read_json(job_key())["status"], "failed" if definite else "processing")
                 self.assert_log_lines(output, submit_rejected=[], dispatch_failure=[failure])
@@ -1421,14 +1426,18 @@ class RepeatedRejectionCase:
     error_code: str
     # 派送時 AWS 回的 HTTP 狀態碼，也是預期 dispatch_failure 紀錄的 error_http_status
     http_status: int
+    # 預期 dispatch_failure 紀錄的 error_type：Lambda 服務定義裡有的錯誤代碼是同名的例外類別，沒有的就是 ClientError
+    error_type: str
 
 
 # 範例表「Definite rejections of a repeated dispatch」的四列：四種確定拒絕的狀態碼
 REPEATED_REJECTION_CASES = (
-    RepeatedRejectionCase("invalid_request_content_400", "InvalidRequestContentException", 400),
-    RepeatedRejectionCase("access_denied_403", "AccessDeniedException", 403),
-    RepeatedRejectionCase("resource_not_found_404", "ResourceNotFoundException", 404),
-    RepeatedRejectionCase("request_too_large_413", "RequestTooLargeException", 413),
+    RepeatedRejectionCase(
+        "invalid_request_content_400", "InvalidRequestContentException", 400, "InvalidRequestContentException"
+    ),
+    RepeatedRejectionCase("access_denied_403", "AccessDeniedException", 403, "ClientError"),
+    RepeatedRejectionCase("resource_not_found_404", "ResourceNotFoundException", 404, "ResourceNotFoundException"),
+    RepeatedRejectionCase("request_too_large_413", "RequestTooLargeException", 413, "RequestTooLargeException"),
 )
 
 
@@ -1458,7 +1467,7 @@ class RepeatedDispatchRejectionTests(SubmissionTestCase):
                 self.assertEqual([item.payload for item in invocations], [dispatch_event()], "只該派送一次")
                 self.assertEqual([item.invocation_type for item in invocations], ["Event"])
                 failure = dispatch_failure_entry(
-                    "rejected", "ClientError", error_code=case.error_code, error_http_status=case.http_status
+                    "rejected", case.error_type, error_code=case.error_code, error_http_status=case.http_status
                 )
                 self.assert_log_lines(output, submit_rejected=[], dispatch_failure=[failure])
                 self.assertEqual(self.printed_log_entries(output), [failure], "標準輸出只該有這一行紀錄")

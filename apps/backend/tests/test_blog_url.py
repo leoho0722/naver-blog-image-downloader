@@ -16,12 +16,14 @@ import re
 import sys
 import unittest
 
-from flow_wiring import SHARED_BLOG_URL_CASES_PATH
-
 from blog_url import BLOG_URL_REJECTED_MESSAGE, normalize_blog_url
 
 # BLOG_URL_MODULE_PATH 是 src/blog_url.py 的路徑，用來檢查這個模組只匯入標準函式庫
 BLOG_URL_MODULE_PATH = pathlib.Path(__file__).resolve().parent.parent / "src" / "blog_url.py"
+
+# SHARED_BLOG_URL_CASES_PATH 是單篇文章網址的共用案例檔：repo 根目錄的 contracts/job/blog_urls.json，
+# Python、Go 與 Web 三邊的測試都讀這一份。這個檔案位於 apps/backend/tests 底下，往上數三層就是 repo 根目錄
+SHARED_BLOG_URL_CASES_PATH = pathlib.Path(__file__).resolve().parents[3] / "contracts" / "job" / "blog_urls.json"
 
 # VALID_ARTICLE_URL 是一個合格的單篇文章網址，它的正規網址就是它自己
 VALID_ARTICLE_URL = "https://blog.naver.com/user/1"
@@ -162,7 +164,11 @@ class NormalizeBlogUrlWithoutRaisingTests(unittest.TestCase):
 
     def test_every_code_point_never_raises_and_accepted_results_are_safe(self):
         """每個 Unicode 字元（落單的代理字元另外測；BMP 以外每隔一段取一個）放進網址的各個位置：
-        都不拋出例外，而且回傳不是 None 時，只會是正規網址的樣子，不會夾帶任何其他字元"""
+        都不拋出例外，而且回傳不是 None 時，只會是正規網址的樣子，不會夾帶任何其他字元
+
+        這個測試在 Dev Container 約 1.6 秒（2026-12-23 量測），是這個檔案最慢的一個。之後在 CI 明顯變慢時，
+        先把 BMP 以外的間隔加大，再考慮減少放置的位置；BMP 要逐一檢查，特殊的空白與控制字元大多在那裡。
+        """
         # 要檢查的字元：整個 BMP，加上 BMP 以外每隔 0x100 取一個
         code_points = [*range(0x10000), *range(0x10000, 0x110000, 0x100)]
         for code_point in code_points:

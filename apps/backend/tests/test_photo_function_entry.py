@@ -339,6 +339,12 @@ class PhotoFunctionEntryTests(unittest.TestCase):
         """_async_worker 是 False：照片函式只看鍵是否存在，所以照常認領、擷取、寫回，不因為值是 False 而忽略"""
         self.assert_extraction_worker_runs({"_async_worker": False, "_worker_type": "photos", "job_id": WORKER_JOB_ID})
 
+    # spectra-scenario: backend-photo-extraction / Keep running the extraction worker
+    # spectra-scenario: backend-photo-extraction / Keep running the extraction worker / worker events whatever the marker value
+    def test_keep_running_the_extraction_worker_when_the_marker_is_null(self):
+        """_async_worker 是 null（Python 的 None）：照片函式只看鍵是否存在，所以照常認領、擷取、寫回，不當成沒有這個鍵"""
+        self.assert_extraction_worker_runs({"_async_worker": None, "_worker_type": "photos", "job_id": WORKER_JOB_ID})
+
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run / Ignored worker events
     def test_ignore_a_worker_event_that_the_photo_function_does_not_run(self):

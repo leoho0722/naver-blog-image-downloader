@@ -85,6 +85,20 @@ COOKIE_MARKER = "cookie-marker-3c4d"
 PATH_PARAMETER_MARKER = "path-marker-5e6f"
 
 
+def add_request_markers(event: dict) -> dict:
+    """替 API Gateway 事件加上請求內容的標記：標頭有使用者的 IP 與標記，requestContext 有帳號 ID 與來源 IP
+
+    直接改動並回傳傳入的事件；事件原本的標頭（例如 Idempotency-Key）會保留。
+
+    Args:
+        event: api_request 組出的事件
+    """
+    event["headers"] = {"x-forwarded-for": SOURCE_IP, "x-debug-marker": HEADER_MARKER, **event.get("headers", {})}
+    event["requestContext"]["accountId"] = ACCOUNT_ID
+    event["requestContext"]["http"]["sourceIp"] = SOURCE_IP
+    return event
+
+
 def build_request_event(
     body: dict[str, Any],
     *,
@@ -92,7 +106,7 @@ def build_request_event(
     stage: str = "$default",
     extra_headers: dict[str, str] | None = None,
 ) -> dict:
-    """組出一個帶著請求內容的 POST 事件：標頭有使用者的 IP 與標記，requestContext 有帳號 ID 與來源 IP
+    """組出一個帶著請求內容的 POST 事件，標記見 add_request_markers
 
     Args:
         body: 請求本文，以 JSON 字串放進事件
@@ -103,11 +117,7 @@ def build_request_event(
     Returns:
         API Gateway v2（HTTP API）格式的事件 dict
     """
-    headers = {"x-forwarded-for": SOURCE_IP, "x-debug-marker": HEADER_MARKER, **(extra_headers or {})}
-    event = api_request(body, path=path, method="POST", stage=stage, headers=headers)
-    event["requestContext"]["accountId"] = ACCOUNT_ID
-    event["requestContext"]["http"]["sourceIp"] = SOURCE_IP
-    return event
+    return add_request_markers(api_request(body, path=path, method="POST", stage=stage, headers=extra_headers))
 
 
 def build_summary_http_event() -> dict:
@@ -358,8 +368,9 @@ class RequestContentsTest(DebugOutputTestCase):
         API Gateway 的 POST /api/photos 直接交給任務服務。事件帶帳號 ID、x-forwarded-for 的 IP、標頭標記，
         本文是帶標記的文章網址與有效的 Idempotency-Key。
         先確認請求真的被處理（回 202、任務建立且保存的網址帶著本文標記、擷取 worker 派送一次、沒有同步呼叫任何函式），
-        再檢查標記，測試才不會因為請求根本沒被處理而空過。任務服務處理成功的提交不印 debug 訊息，所以標準輸出與 log list
-        可能是空的；這是允許的，需求只要求標記不出現。
+        再檢查標記，測試才不會因為請求根本沒被處理而空過。任務服務處理成功的提交不印 debug 訊息，標準輸出與 log list
+        可能是空的，所以接著以同樣的標頭標記查詢這個任務的進度：這個請求會印 [DEBUG] 的回應內容，
+        證明 DEBUG_MODE 真的開著，也確認任務服務印出來的 debug 行不含請求內容。
         """
         backend = install_backend_fakes(self)
         helper.clear_logs()
@@ -378,7 +389,27 @@ class RequestContentsTest(DebugOutputTestCase):
         self.assertEqual(dispatches[0].payload["job_id"], IDEMPOTENCY_KEY)
         self.assertEqual(backend.lambda_client.sync_invocations, [])
 
-        self.assert_no_request_contents(printed, {"任務服務": job_service_logs}, PHOTO_BODY_MARKER)
+        status_event = add_request_markers(
+            api_request(
+                None,
+                path=f"/api/jobs/{IDEMPOTENCY_KEY}",
+                method="GET",
+                route_key="GET /api/jobs/{job_id}",
+                path_parameters={"job_id": IDEMPOTENCY_KEY},
+            )
+        )
+        status_response, status_printed = self.call_with_debug_mode(backend, Entry.JOB_SERVICE, status_event)
+        status_logs = helper.get_logs()
+        self.assertEqual(status_response["statusCode"], 200)
+        # DEBUG_MODE 真的開著：查詢進度的回應內容以 [DEBUG] 開頭印到標準輸出，也收進 log list
+        self.assertIn("[DEBUG] Response: ", status_printed)
+        self.assertGreaterEqual(len(status_logs), 1)
+
+        self.assert_no_request_contents(
+            printed + status_printed,
+            {"任務服務（提交）": job_service_logs, "任務服務（查詢進度）": status_logs},
+            PHOTO_BODY_MARKER,
+        )
 
     # spectra-scenario: backend-api-routes / Keep request contents out of debug output
     # spectra-scenario: backend-api-routes / Keep request contents out of debug output / Events that carry request contents

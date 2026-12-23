@@ -356,6 +356,8 @@ class OpenArticleWithoutRecordingUrlTest(unittest.TestCase):
             ):
                 result = naver_module.download_images_from_naver_blog(MARKED_BLOG_URL, JOB_ID)
 
+        # 瀏覽器只開啟過交給擷取函式的那個網址，沒有改寫、也沒有另外開啟其他網址
+        self.assertEqual(fake.only_page.opened_urls, [MARKED_BLOG_URL])
         # 擷取確實開啟了頁面並取得兩張照片，後面的檢查才不是對一個空的 log 在確認「沒有網址」
         self.assertEqual(result.errors, [])
         self.assertEqual(result.image_urls, list(MARKED_IMAGE_URLS))

@@ -32,6 +32,9 @@
   自己不匯入 jobs.api、jobs.repository、workers 與 storage，從 jobs.service 只能用 get（見 JOB_ROUTES_ALLOWED_JOB_SERVICE_NAMES），違反時列出違規的檔案與行號。
 - 擷取套件只經 jobs.client 讀寫任務：extraction/ 底下的檔案不能匯入 jobs.service、jobs.repository 與 storage，
   擷取 worker 保存 log 與讀寫任務都經任務服務，違反時列出違規的檔案與行號。
+- jobs.client 的匯入允許清單：src/jobs/client.py 只能匯入 workers、helper、jobs.errors、data_models 與標準函式庫
+  （JOB_CLIENT_ALLOWED_MODULES）。照片函式與打包服務都載入它，多匯入一個模組，兩支函式就跟著多載入一份；
+  以允許清單看守，之後新增的模組預設不能匯入，違反時列出檔案、行號與匯入的模組。
 - 路由的匯入方向：只有 routes/ 底下的模組與兩個服務入口（job_service_app.py、packager_app.py）可以匯入 routes 套件；
   只有 routes/ 底下的模組與 router.py 可以匯入 response_builder。jobs/、packager/、storage/ 這些規則層與儲存層不碰 HTTP，
   HTTP 狀態碼與回應形狀只在路由層決定。照片函式入口（app.py）兩者都不匯入。光看入口的匯入鏈擋不住這件事：
@@ -45,6 +48,7 @@
 import ast
 import functools
 import pathlib
+import sys
 import unittest
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Sequence
@@ -170,6 +174,13 @@ EXTRACTION_PREFIX = "extraction/"
 # EXTRACTION_FORBIDDEN_MODULES 是擷取套件的檔案不能直接匯入的模組：任務規則（jobs.service）、任務儲存（jobs.repository）與 S3（storage）。
 # 擷取 worker 只經 jobs.client 讀寫任務與保存 log，所以這三個模組都不該出現在擷取套件裡
 EXTRACTION_FORBIDDEN_MODULES = ("jobs.service", "jobs.repository", "storage")
+
+# JOB_CLIENT_FILE 是任務服務的呼叫端（相對於 src 的路徑）：照片函式與打包服務都經它呼叫任務服務
+JOB_CLIENT_FILE = "jobs/client.py"
+
+# JOB_CLIENT_ALLOWED_MODULES 是 JOB_CLIENT_FILE 除了標準函式庫以外可以匯入的模組，和 src/jobs/client.py 開頭的說明一致。
+# 以允許清單看守，而不是列出禁止的模組：之後新增的模組預設不能匯入，要放行得先來改這份清單，改動會在審查時被看見
+JOB_CLIENT_ALLOWED_MODULES = ("workers", "helper", "jobs.errors", "data_models")
 
 # _DOCSTRING_OWNERS 是可以有 docstring 的語法節點類型：模組、類別與函式（含 async 函式）
 _DOCSTRING_OWNERS = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
@@ -332,6 +343,26 @@ def disallowed_importers(module: str, is_allowed: Callable[[str], bool]) -> list
     for path, line in importers_of(module):
         if not is_allowed(path):
             violations.append(format_location(path, line))
+    return violations
+
+
+def imports_outside_allowed(source: SourceFile, allowed_modules: Collection[str]) -> list[str]:
+    """找出檔案匯入的模組裡，既不在 allowed_modules、也不是標準函式庫的，回傳「檔案:行號（匯入 模組）」清單。
+
+    from a import b 的候選名稱同時有 a 與 a.b，只看比較明確的 a.b：從允許的 a.b 匯入時，不會因為 a 不在清單裡而誤報。
+    from a import *（星號匯入）沒有 a.b，看的是 a 本身。
+    以 importlib 等方式在執行時才匯入的模組看不出來，這是這個看守的限制。
+    """
+    violations = []
+    for statement in find_imports(source):
+        for candidate in statement.candidates:
+            if any(other.startswith(f"{candidate}.") for other in statement.candidates):
+                continue
+            if candidate.split(".")[0] in sys.stdlib_module_names:
+                continue
+            if any(_matches_module(candidate, module) for module in allowed_modules):
+                continue
+            violations.append(f"{format_location(source.path, statement.line)}（匯入 {candidate}）")
     return violations
 
 
@@ -515,8 +546,9 @@ def job_service_names_used(source: str) -> list[tuple[str, int]]:
     - from jobs.service import X（含 as 別名）：記下 X，行號是 import 敘述的行號
     - from jobs import service（含 as 別名）之後的 alias.X：記下 X，行號是那個屬性存取的行號
     - import jobs.service（含 as 別名）之後的 jobs.service.X 或 alias.X：記下 X，行號同上
-    另外，import jobs 之後的 jobs.service.X，以及 from jobs import * 之後的 service.X 也算；
-    from jobs.service import *（星號匯入）會把整個模組的名稱帶進來，所以記下 *。
+    另外，import jobs 之後的 jobs.service.X 也算。
+    from jobs.service import * 與 from jobs import *（星號匯入）看不出帶進了哪些名稱，所以直接記下 *，行號是 import 敘述的行號；
+    不把 from jobs import * 當成綁定了 service，檔案裡同名的區域變數才不會被誤認成 jobs.service。
     把模組指定給其他變數、或用 getattr 取用的寫法認不出來，這是這個看守的限制。
 
     Args:
@@ -537,7 +569,9 @@ def job_service_names_used(source: str) -> list[tuple[str, int]]:
             names.extend((alias.name, node.lineno) for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module == "jobs":
             for alias in node.names:
-                if alias.name in ("service", "*"):
+                if alias.name == "*":
+                    names.append(("*", node.lineno))
+                elif alias.name == "service":
                     service_module_names.add(alias.asname or "service")
         elif isinstance(node, ast.Import):
             for alias in node.names:
@@ -882,6 +916,18 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             reason="擷取 worker 只經 jobs.client 讀寫任務與保存 log，不能直接碰任務規則與 S3，否則會繞過任務服務",
         )
 
+    def test_job_client_imports_only_its_allowed_modules(self):
+        """jobs/client.py 只能匯入 workers、helper、jobs.errors、data_models 與標準函式庫，包括寫在函式裡的匯入。
+
+        照片函式與打包服務都載入這個檔案。兩個入口的匯入鏈看守只列出禁止的模組，匯入清單以外的模組
+        （例如 blog_url 或之後新增的模組）抓不到，所以這裡以允許清單看守。
+        """
+        self.assert_no_violations(
+            imports_outside_allowed(get_source(JOB_CLIENT_FILE), JOB_CLIENT_ALLOWED_MODULES),
+            rule="jobs/client.py 只能匯入 workers、helper、jobs.errors、data_models 與標準函式庫",
+            reason="照片函式與打包服務都載入 jobs.client，多匯入的模組會跟著進到兩支函式",
+        )
+
     def test_job_store_package_has_no_python_files(self):
         """src 底下的 job_store 資料夾不能再有任何 .py 檔。
 
@@ -1083,6 +1129,16 @@ class ScanSanityTests(unittest.TestCase):
             candidates,
             "extraction/naver.py 應該匯入 jobs.client，沒找到代表匯入解析寫錯了，擷取套件的看守會因此空轉通過",
         )
+
+    def test_job_client_scan_finds_its_real_imports(self):
+        """jobs/client.py 掃得到，而且允許清單裡的四個模組都真的被它匯入。
+
+        把允許清單換成空的，每個模組都要被列出來；列不出來代表匯入解析寫錯，或清單留著已經用不到的模組。
+        """
+        found = "\n".join(imports_outside_allowed(get_source(JOB_CLIENT_FILE), allowed_modules=()))
+        for module in JOB_CLIENT_ALLOWED_MODULES:
+            with self.subTest(module=module):
+                self.assertIn(f"匯入 {module}", found)
 
     def test_import_rules_find_real_importers(self):
         """各匯入規則要實際看得到目前程式裡的匯入，確認匯入解析沒有漏掉 from x import y 這種寫法。
@@ -1432,6 +1488,28 @@ class ScanHelperTests(unittest.TestCase):
             with self.subTest(candidate=candidate, module=module):
                 self.assertEqual(_matches_module(candidate, module), expected)
 
+    def test_allowed_import_scan_reports_only_modules_outside_the_list(self):
+        """允許清單以外的模組每種匯入寫法都抓得到；清單裡的模組、它的子模組與標準函式庫不算違規。"""
+        cases = [
+            ("from jobs import service", ["jobs/client.py:1（匯入 jobs.service）"]),
+            ("from . import service", ["jobs/client.py:1（匯入 jobs.service）"]),
+            ("from jobs import *", ["jobs/client.py:1（匯入 jobs）"]),
+            ("import storage.s3", ["jobs/client.py:1（匯入 storage.s3）"]),
+            ("def run():\n    import boto3", ["jobs/client.py:2（匯入 boto3）"]),
+            ("import json, blog_url", ["jobs/client.py:1（匯入 blog_url）"]),
+            ("import workers_extra", ["jobs/client.py:1（匯入 workers_extra）"]),
+            ("from jobs import errors", []),
+            ("from .errors import JobNotFoundError", []),
+            ("from workers import invoke_sync", []),
+            ("import helper", []),
+            ("from collections.abc import Callable", []),
+            ("from json import *", []),
+        ]
+        for code, expected in cases:
+            with self.subTest(code=code):
+                source = build_source(JOB_CLIENT_FILE, code)
+                self.assertEqual(imports_outside_allowed(source, JOB_CLIENT_ALLOWED_MODULES), expected)
+
     def test_string_scan_skips_docstrings_but_keeps_fstring_parts(self):
         """字串掃描要排除模組、類別、函式（含 async）的 docstring，但保留一般字串與 f-string 的固定片段。"""
         lines = [
@@ -1500,7 +1578,9 @@ class ScanHelperTests(unittest.TestCase):
             ("import jobs.service\njobs.service.reject_dispatch()", [("reject_dispatch", 2)]),
             ("import jobs.service as rules\nrules.claim()", [("claim", 2)]),
             ("import jobs\njobs.service.fail_claimed(job_id)", [("fail_claimed", 2)]),
-            ("from jobs import *\nservice.claim()", [("claim", 2)]),
+            ("from jobs import *", [("*", 1)]),
+            # 星號匯入本身就是違規，之後同名的區域變數不再另外算一筆
+            ("from jobs import *\nservice = build()\nservice.claim()", [("*", 1)]),
             ("from jobs.service import *", [("*", 1)]),
         ]
         for source, expected in cases:

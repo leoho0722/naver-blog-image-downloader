@@ -182,6 +182,15 @@ def get_packageable_call_line(outcome: str) -> dict:
     return {"event": JOB_SERVICE_CALL_EVENT, "op": "get_packageable", "job_id": JOB_ID, "outcome": outcome}
 
 
+def throttled_call_line() -> dict:
+    """組出 get_packageable 被 Lambda 節流時，預期印出的 job_service_call 紀錄（不含 duration_ms）：另外帶錯誤代碼與狀態碼"""
+    return {
+        **get_packageable_call_line("throttled"),
+        "error_code": "TooManyRequestsException",
+        "error_http_status": 429,
+    }
+
+
 def sync_calls_to(backend: Backend, function_name: str) -> list[SyncInvocation]:
     """列出 Lambda 替身收到的同步呼叫裡，呼叫指定函式的那幾次，依發生順序排列
 
@@ -296,9 +305,8 @@ class BusyJobServiceTest(unittest.TestCase):
         self.assertEqual(backend.lambda_client.invocations, [])
 
     def test_log_a_throttled_call_during_the_package_request(self):
-        """打包請求呼叫任務服務被節流：印剛好一行 job_service_call，outcome 是 throttled
+        """打包請求呼叫任務服務被節流：印剛好一行 job_service_call，outcome 是 throttled，帶錯誤代碼與狀態碼 429
 
-        替身的節流例外沒有 AWS 的錯誤回應，所以沒有 error_code 與 error_http_status。
         這是 Requirement「Python callers log every job service call」本文的規則，沒有對應的獨立 Scenario，所以沒有標記。
         """
         backend = install_backend_fakes(self)
@@ -309,7 +317,7 @@ class BusyJobServiceTest(unittest.TestCase):
             response = request_package(backend)
 
         self.assertEqual(response["statusCode"], 503)
-        self.assertEqual(job_service_call_lines(output), [get_packageable_call_line("throttled")])
+        self.assertEqual(job_service_call_lines(output), [throttled_call_line()])
 
     def test_log_a_throttled_call_during_the_worker(self):
         """打包 worker 呼叫任務服務被節流：印剛好一行 job_service_call，outcome 是 throttled，沒有其他的呼叫紀錄"""
@@ -322,7 +330,7 @@ class BusyJobServiceTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             backend.handle_event(worker_event(WORKER_PACKAGE_ID, JOB_ID, [0]))
 
-        self.assertEqual(job_service_call_lines(output), [get_packageable_call_line("throttled")])
+        self.assertEqual(job_service_call_lines(output), [throttled_call_line()])
 
     # spectra-scenario: backend-image-packaging / Handle a busy job service
     # spectra-scenario: backend-image-packaging / Handle a busy job service / Busy job service outcomes

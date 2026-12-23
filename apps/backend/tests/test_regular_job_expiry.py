@@ -666,7 +666,8 @@ class StoppedRunExpiryTest(RegularJobExpiryTestCase):
         expected_result = timeout_result(STOPPED_RUN_ELAPSED)
         self.assertEqual(response["statusCode"], 500)
         self.assertEqual(response_body(response), {"job_id": JOB_ID, "status": "failed", "result": expected_result})
-        self.assertEqual(expected_result["errors"], [TIMEOUT_ERROR])
+        # 錯誤訊息逐字寫出來比對，不用常數：spec photo-jobs 指定了這句話，常數被改錯時這裡才會失敗
+        self.assertEqual(response_body(response)["result"]["errors"], ["照片擷取逾時，請重新提交文章。"])
         # 收斂只改狀態、結果與 updated_at，認領欄位原樣保留
         expected_job = settled_job(claimed_job, STOPPED_RUN_EXPIRES_AT, STOPPED_RUN_ELAPSED)
         self.assertEqual(backend.s3.read_json(job_key(JOB_ID)), expected_job)

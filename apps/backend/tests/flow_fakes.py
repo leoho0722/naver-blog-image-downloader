@@ -9,6 +9,7 @@ Lambda 替身分兩種呼叫：非同步呼叫（Event）只記錄、不執行�
 兩種呼叫都可以安排下一次呼叫失敗：同步呼叫可以被節流、逾時或回傳指定內容，非同步呼叫可以拋出指定的 AWS 錯誤或逾時。
 """
 
+import functools
 import io
 import json
 import os
@@ -20,7 +21,10 @@ from unittest import mock
 
 import httpx
 from boto3.exceptions import S3UploadFailedError
+from botocore.errorfactory import ClientExceptionsFactory
 from botocore.exceptions import ClientError, ReadTimeoutError
+from botocore.loaders import Loader
+from botocore.model import ServiceModel
 
 # Lambda context 替身預設的函式 ARN（帶 alias 的照片函式）；任務服務與打包服務的 context 各自改用 flow_wiring 的
 # JOB_SERVICE_FUNCTION_ARN、PACKAGER_FUNCTION_ARN。後端以 context.invoked_function_arn 非同步呼叫自己，測試靠 ARN 分辨事件送到了哪一支函式
@@ -79,14 +83,30 @@ def s3_client_error(code: str, http_status: int, operation: str = "get_object") 
     )
 
 
+@functools.cache
+def lambda_client_exceptions() -> Any:
+    """回傳真正 Lambda client 的 exceptions 物件：每個 Lambda 服務定義裡有的錯誤代碼，各有一個同名的 ClientError 子類別
+
+    直接用 botocore 依它自帶的 Lambda 服務定義產生，不必自己維護一份代碼清單；
+    不建立 client 也不建立 session，所以不需要憑證，也不受 AWS_PROFILE 這類環境設定影響。
+    結果只產生一次，之後都用同一份，替身拋出的類別和 FakeLambda.exceptions 上的才會是同一個。
+    """
+    service_model = ServiceModel(Loader().load_service_model("lambda", "service-2"), service_name="lambda")
+    return ClientExceptionsFactory().create_client_exceptions(service_model)
+
+
 def lambda_client_error(code: str, http_status: int) -> ClientError:
-    """建立與真實 Lambda Invoke 相同格式的 ClientError，用來安排非同步呼叫被 AWS 拒絕或失敗
+    """建立與真實 Lambda Invoke 相同格式與類別的 ClientError，用來安排呼叫被 AWS 拒絕、節流或失敗
+
+    類別和正式環境相同：服務定義裡有的代碼（例如 TooManyRequestsException、ResourceNotFoundException）是同名的子類別，
+    沒有的（例如 AccessDeniedException）就是 ClientError 本身。
 
     Args:
         code: AWS 錯誤代碼，例如 AccessDeniedException、TooManyRequestsException、ResourceConflictException
         http_status: HTTP 狀態碼，例如 403、429、409
     """
-    return ClientError(
+    error_class = lambda_client_exceptions().from_code(code)
+    return error_class(
         {
             "Error": {"Code": code, "Message": code},
             "ResponseMetadata": {"HTTPStatusCode": http_status},
@@ -420,13 +440,6 @@ class SyncInvocation:
     response_content: bytes | None = None
 
 
-class FakeTooManyRequestsException(Exception):
-    """Lambda 替身自己的節流例外：代替真正 Lambda client 的 client.exceptions.TooManyRequestsException
-
-    這個檔案不匯入 botocore 的錯誤型別，後端也只透過 client.exceptions 辨識節流，所以替身自備一個類別即可。
-    """
-
-
 class FakeLambda:
     """Lambda client 替身：非同步呼叫只記錄；同步呼叫依函式名稱執行登記的處理函式
 
@@ -460,8 +473,8 @@ class FakeLambda:
         self.invocations: list[LambdaInvocation] = []
         # 收到的每一次同步呼叫，依發生順序排列
         self.sync_invocations: list[SyncInvocation] = []
-        # 模擬 boto3 Lambda client 的 exceptions 屬性：後端用 client.exceptions.TooManyRequestsException 辨識節流
-        self.exceptions = SimpleNamespace(TooManyRequestsException=FakeTooManyRequestsException)
+        # 和 boto3 Lambda client 的 exceptions 屬性相同：後端用 client.exceptions.TooManyRequestsException 辨識節流
+        self.exceptions = lambda_client_exceptions()
         # 函式名稱對應到處理函式；處理函式接收解析後的事件，回傳要序列化成 JSON 的值
         self._handlers: dict[str, Callable[[Any], Any]] = {}
         # 還沒用掉的同步呼叫安排：鍵是要套用的函式名稱，None 代表不限函式；值是產生這次回應的函式。
@@ -498,7 +511,7 @@ class FakeLambda:
 
         def throttle(record: SyncInvocation) -> dict[str, Any]:
             record.outcome = SYNC_THROTTLED
-            raise FakeTooManyRequestsException(f"函式「{record.function_name}」被節流（測試替身安排）")
+            raise lambda_client_error("TooManyRequestsException", 429)
 
         self._arrange_next_call(function_name, throttle)
 
