@@ -321,7 +321,7 @@ func TestPlatformCDCallerPassesPlatformInputs(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Release a platform version
 // TestPlatformCDPassesNoImageInputs 確認 Platform CD 沒有映像，也就不建置、不載入、不推送任何映像：
-// 呼叫端沒有傳 dockerfile_path、build_context、ecr_repository 三個輸入；
+// 呼叫端沒有傳 dockerfile_path、build_context、ecr_repository 三個輸入，也沒有傳 image_source_paths (沒有映像時它必須留空)；
 // reusable workflow 的這三個輸入預設值都是空字串，空字串就是「沒有填」，
 // 而 build job 建置、儲存、上傳映像的步驟，與 deploy job 下載、載入映像、登入 ECR、推送映像的步驟，if 都要求 ecr_repository 不是空字串
 // (其他步驟的細節由 TestDeployComponentWorkflowImageStepsNeedImage 檢查，這裡確認 Platform CD 走的是那條「沒有映像」的路)。
@@ -354,15 +354,11 @@ func TestPlatformCDPassesNoImageInputs(t *testing.T) {
 	}
 }
 
-// TestPlatformCDPassesNoImageSourcePaths 確認 Platform CD 沒有映像，所以不傳 image_source_paths (沒有映像時它必須留空)：
-// 呼叫端的輸入沒有 image_source_paths，部署內容就只有 stacks 每一行的模板與正式參數檔 (platformDeployContentPaths，由驗證輸入的步驟輸出，
+// TestPlatformCDDeployContentIsStackFiles 確認 Platform CD 的部署內容只有 stack 的檔案：
+// 呼叫端沒有傳 image_source_paths (由 TestPlatformCDPassesNoImageInputs 檢查，這裡不重複回報)，部署內容就只有 stacks 每一行的模板與正式參數檔 (platformDeployContentPaths，由驗證輸入的步驟輸出，
 // 實際輸出由 image_inputs_behavior_test.go 執行腳本檢查)；而且 stacks 的模板與正式參數檔剛好就是 platformDeployContentPaths 的內容 (依序)。
-func TestPlatformCDPassesNoImageSourcePaths(t *testing.T) {
+func TestPlatformCDDeployContentIsStackFiles(t *testing.T) {
 	inputs := platformCallerInputs(t)
-	for _, problem := range platformImageInputProblems(inputs) {
-		t.Error(problem)
-	}
-
 	stacks, problems := parseStackLinesWithImage(inputs["stacks"], false)
 	for _, problem := range problems {
 		t.Errorf("呼叫端傳入的 stacks 不符規定：%s", problem)

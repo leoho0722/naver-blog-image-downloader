@@ -30,19 +30,19 @@ type goHandlerPathResult struct {
 	Err error
 }
 
-// goHandlerAgentPathResult 是 AI 路由的路徑 (取自 Go 處理器)，在這個套件載入時讀一次，其他測試與 TestMain 都用它。
+// goHandlerAgentPathResult 是 AI 路由的路徑 (取自 Go 處理器)，在這個套件載入時讀一次，用到 AI 路由的測試都用它。
 // 讀成功時，api_gateway_test.go 的 aiRouteKey、apiAgentRoute 與依它們組出的 apiRoutes、apiGatewayCases 都以它的 Path 為準 (Go 會依相依順序先算它，再算那些變數)；
-// 讀失敗時 Path 是空字串，但 TestMain 會在任何測試開始之前印出 Err 並以非零狀態結束，所以不會有測試拿空字串組出的路由來比對。
+// 讀失敗時 Path 是空字串，所以用到這些變數的測試都要先呼叫 requireGoHandlerPath，不會拿空字串組出的路由來比對。
 var goHandlerAgentPathResult = readGoHandlerPath()
 
-// TestMain 在所有測試開始之前，先確認 Go 處理器的路徑讀得到：讀不到就印出原因並以非零狀態結束 (整個套件失敗)，不 panic、不略過，
-// 也不讓其他測試拿一個讀失敗的空路徑去比對模板，免得失敗訊息指向錯誤的原因。
-func TestMain(m *testing.M) {
+// requireGoHandlerPath 確認 Go 處理器的路徑讀得到，讀不到就讓呼叫它的測試立刻失敗並印出原因，不 panic、不略過。
+// 用到 aiRouteKey、apiAgentRoute、apiRoutes 或 apiGatewayCases 的測試，第一行都要呼叫它：路徑讀失敗時這些變數是用空字串組出來的，
+// 拿去比對模板，失敗訊息會指向錯誤的原因。和 AI 路由無關的測試不呼叫，照常執行，一次就看得到所有結果。
+func requireGoHandlerPath(t *testing.T) {
+	t.Helper()
 	if goHandlerAgentPathResult.Err != nil {
-		fmt.Fprintln(os.Stderr, goHandlerAgentPathResult.Err)
-		os.Exit(1)
+		t.Fatal(goHandlerAgentPathResult.Err)
 	}
-	os.Exit(m.Run())
 }
 
 // readGoHandlerPath 讀 repo 裡 Go 處理器的原始碼 (GoHandlerSourceFile)，取出常數 goHandlerPathConstantName 的字串值。

@@ -271,6 +271,7 @@ func checkTagPrefixesNotNested(lines []releaseLine) []string {
 // checkConcurrencyGroupsDiffer 檢查規則 3：每兩條線合格的 run 使用的 concurrency group 互不相同，
 // 而且任何一條線的 concurrency.group 運算式 (含不合格的 run 使用的那一段) 都沒有用到另一條線的 group 字面值，
 // 否則兩條線會共用同一個 group，互相等待或取代部署。任一邊的 group 是空字串就略過。
+// 兩項比對都不分大小寫：GitHub 比對 concurrency group 時不分大小寫，backend-cd 與 Backend-CD 是同一個 group。
 // 回傳所有問題，空清單代表沒有問題。
 func checkConcurrencyGroupsDiffer(lines []releaseLine) []string {
 	var problems []string
@@ -278,13 +279,14 @@ func checkConcurrencyGroupsDiffer(lines []releaseLine) []string {
 		if left.ConcurrencyGroup == "" || right.ConcurrencyGroup == "" {
 			return
 		}
-		if left.ConcurrencyGroup == right.ConcurrencyGroup {
-			problems = append(problems, duplicateProblem(releaseLineRuleConcurrency, left, right, "concurrency group", left.ConcurrencyGroup))
+		if strings.EqualFold(left.ConcurrencyGroup, right.ConcurrencyGroup) {
+			problems = append(problems, fmt.Sprintf("%s：%s 的 concurrency group %q 與 %s 的 %q 相同，不能相同 (GitHub 比對 group 名稱不分大小寫，只差大小寫也是同一個 group)",
+				releaseLineRuleConcurrency, nameLabel(left.Name), left.ConcurrencyGroup, nameLabel(right.Name), right.ConcurrencyGroup))
 		}
 		for _, pair := range [][2]releaseLine{{left, right}, {right, left}} {
 			owner, other := pair[0], pair[1]
 			literal := "'" + other.ConcurrencyGroup + "'"
-			if strings.Contains(owner.ConcurrencyExpression, literal) {
+			if strings.Contains(strings.ToLower(owner.ConcurrencyExpression), strings.ToLower(literal)) {
 				problems = append(problems, fmt.Sprintf("%s：%s 的 concurrency.group 不能使用 %s 的 group %s，實際是 %q", releaseLineRuleConcurrency, nameLabel(owner.Name), nameLabel(other.Name), literal, owner.ConcurrencyExpression))
 			}
 		}
@@ -625,6 +627,13 @@ func TestReleaseLineRulesReportDuplicates(t *testing.T) {
 		{"規則 3：合格的 group 相同", releaseLineRuleConcurrency, checkConcurrencyGroupsDiffer, func(t *testing.T, lines []releaseLine) {
 			lineNamed(t, lines, "Platform").ConcurrencyGroup = lineNamed(t, lines, "Backend").ConcurrencyGroup
 		}, "Backend", "Platform"},
+		{"規則 3：合格的 group 只差大小寫", releaseLineRuleConcurrency, checkConcurrencyGroupsDiffer, func(t *testing.T, lines []releaseLine) {
+			lineNamed(t, lines, "Platform").ConcurrencyGroup = strings.ToUpper(lineNamed(t, lines, "Backend").ConcurrencyGroup)
+		}, "Backend", "Platform"},
+		{"規則 3：運算式借用別條線的 group，只差大小寫", releaseLineRuleConcurrency, checkConcurrencyGroupsDiffer, func(t *testing.T, lines []releaseLine) {
+			goLine := lineNamed(t, lines, "Backend Go")
+			goLine.ConcurrencyExpression += " '" + strings.ToUpper(lineNamed(t, lines, "Backend").ConcurrencyGroup) + "'"
+		}, "Backend", "Backend Go"},
 		{"規則 3：運算式借用別條線的 group", releaseLineRuleConcurrency, checkConcurrencyGroupsDiffer, func(t *testing.T, lines []releaseLine) {
 			borrowed := "'" + lineNamed(t, lines, "Backend").ConcurrencyGroup + "'"
 			goLine := lineNamed(t, lines, "Backend Go")

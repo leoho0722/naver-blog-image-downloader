@@ -178,6 +178,9 @@ func TestWebCIBuildAndTestFormatCheck(t *testing.T) {
 	case check.ContinueOnError != "true":
 		t.Errorf("job %s 的 %s 步驟必須設 continue-on-error: true (格式不符時先不讓 job 失敗，是否失敗由 outputs 與最後一步決定)，實際是 %q", webCIBuildAndTestJob, webCIFormatCheckStepID, redactDigits(check.ContinueOnError))
 	}
+	for _, problem := range skippableCheckProblems(check) {
+		t.Errorf("job %s 的 %s", webCIBuildAndTestJob, problem)
+	}
 	if ok && !strings.Contains(check.Run, "pnpm format:check") {
 		t.Errorf("job %s 的 %s 步驟必須執行 pnpm format:check 列出格式不符的檔案，實際的 run 是 %q", webCIBuildAndTestJob, webCIFormatCheckStepID, redactDigits(check.Run))
 	}

@@ -252,12 +252,10 @@ func TestBackendCITriggerPaths(t *testing.T) {
 // (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；run 也不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)，Go 版本取自 infra/contract/go.mod；
 // go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)。
 // 兩個步驟的工作目錄都以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)；
-// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
+// checkout 只取觸發這次 CI 的 commit、不保存憑證，由 required_checks_rules_test.go 的單一清單套用。
 func TestBackendCITemplateChecksJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendCIFile)
 	job := mustJob(t, workflow, backendCITemplatesJob)
-	// 模板檢查與契約測試是 Backend CD 部署前的必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
-	requireCheckoutsUseTriggeringCommit(t, workflow, backendCITemplatesJob)
 
 	grants, present := permissionsOf(t, job, backendCITemplatesJob)
 	if !present || !maps.Equal(grants, map[string]string{"contents": "read"}) {
@@ -433,6 +431,9 @@ func TestBackendCILintJob(t *testing.T) {
 			return
 		case check.ContinueOnError != "true":
 			t.Errorf("job %s 的 %s 步驟必須設 continue-on-error: true (有問題時先不讓 job 失敗，是否失敗由 outputs 與最後一步決定)，實際是 %q", backendCILintJob, id, redactDigits(check.ContinueOnError))
+		}
+		for _, problem := range skippableCheckProblems(check) {
+			t.Errorf("job %s 的 %s", backendCILintJob, problem)
 		}
 		if !slices.ContainsFunc(shellCommands(check.Run), matches) {
 			t.Errorf("job %s 的 %s 步驟必須執行 %s，實際的 run 是 %q", backendCILintJob, id, description, redactDigits(check.Run))

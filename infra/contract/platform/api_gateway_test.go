@@ -275,6 +275,7 @@ func requireAPIConditions(t *testing.T, view *environmentView, trueNames []strin
 // TestAPIGatewayResourceSet 確認各環境下建立的資源：API、stage 與每條路由的路由、整合、呼叫權限，不多也不少，
 // 每個資源的類型符合預期，而且路由、整合與呼叫權限都沒有 Condition。
 func TestAPIGatewayResourceSet(t *testing.T) {
+	requireGoHandlerPath(t)
 	for _, tc := range apiGatewayCases {
 		t.Run(tc.Name, func(t *testing.T) {
 			view := loadAPIGateway(t, tc.Stack, tc.Extra)
@@ -546,6 +547,7 @@ func TestAPIGatewayOmitsCorsWithoutWebOrigin(t *testing.T) {
 // Go 也不需要輸出 CORS 標頭。預檢實際回傳 HTTP 204 與標頭是 API Gateway 的行為，需要真實部署才能觀察，
 // 這裡只檢查模板設定的來源、方法與標頭。
 func TestAPIGatewayProductionCorsAnswersAiPreflight(t *testing.T) {
+	requireGoHandlerPath(t)
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
 	requireCors(t, view, []string{prodCorsOrigin}, prodCorsMethods, []string{prodCorsContentType, prodCorsIdempotencyKey})
 
@@ -583,6 +585,7 @@ func TestAPIGatewayProductionCorsAnswersAiPreflight(t *testing.T) {
 // 瀏覽器不預檢的簡單 GET 請求 (沒有自訂標頭) 是否拿到 access-control-allow-origin 是 API Gateway 的行為，需要真實部署才能觀察，
 // 這裡只檢查模板設定的來源。
 func TestAPIGatewayProductionCorsCoversPythonRoutes(t *testing.T) {
+	requireGoHandlerPath(t)
 	// what 是失敗訊息裡指出受檢設定的名稱。
 	const what = "正式 API 的 CorsConfiguration"
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
@@ -786,6 +789,7 @@ func TestBrowserOriginProblem(t *testing.T) {
 // AI 路由的路由鍵 (POST 加路徑) 與呼叫權限的路徑用的是 Go 處理器原始碼裡 agentPhotoPath 的值 (見 go_handler_path_test.go)，不是寫死的字串：
 // 所以只改模板的 AI 路由 (平台發版線)，或只改 Go 的 agentPhotoPath (Go 發版線)，兩邊對不上時這個測試都會失敗，擋在部署之前。
 func TestAPIGatewayRoutesIntegrationsAndPermissions(t *testing.T) {
+	requireGoHandlerPath(t)
 	for _, tc := range apiGatewayCases {
 		t.Run(tc.Name, func(t *testing.T) {
 			view := loadAPIGateway(t, tc.Stack, tc.Extra)
@@ -828,6 +832,7 @@ func TestAPIGatewayRoutesIntegrationsAndPermissions(t *testing.T) {
 // 呼叫權限的 FunctionName 改成任務服務後會被取代，新的權限先建立、舊的權限在 stack 更新完成後的清理階段才刪除，
 // 所以整合必須等新權限建好才切換；少了這個依賴，兩者沒有先後順序，整合可能先指向還沒有呼叫權限的任務服務，請求會失敗幾秒。
 func TestAPIGatewayPhotosIntegrationWaitsForInvokePermission(t *testing.T) {
+	requireGoHandlerPath(t)
 	for _, tc := range apiGatewayCases {
 		t.Run(tc.Name, func(t *testing.T) {
 			view := loadAPIGateway(t, tc.Stack, tc.Extra)
@@ -901,6 +906,7 @@ func TestAPIGatewayResourceRoutesPerEnvironment(t *testing.T) {
 // 呼叫權限的 SourceArn 以路由的路徑結尾 (stage 與方法用萬用字元，路徑裡的 {...} 路徑參數要換成 *，字面寫 {job_id} 會讓 API Gateway 沒有權限呼叫函式)、被授權的函式就是整合指向的函式；
 // 每個整合與呼叫權限都只屬於一條路由，不共用，也沒有沒人使用的整合或權限。
 func TestAPIGatewayRoutesAreSelfConsistent(t *testing.T) {
+	requireGoHandlerPath(t)
 	for _, tc := range apiGatewayCases {
 		t.Run(tc.Name, func(t *testing.T) {
 			view := loadAPIGateway(t, tc.Stack, tc.Extra)
@@ -1025,6 +1031,7 @@ func TestAPIGatewayTestEnvironmentStage(t *testing.T) {
 // 兩個節流條件各自只在一個環境成立。
 // 超過限制的請求收到 HTTP 429 是 API Gateway 的行為，需要真實部署才能觀察，這裡只檢查模板。
 func TestAPIGatewayThrottlesOnlyTheAiRoute(t *testing.T) {
+	requireGoHandlerPath(t)
 	// prodWhat 是失敗訊息裡指出正式 stage 的名稱。
 	const prodWhat = "正式 stage"
 	prodView := loadAPIGateway(t, apiGatewayStackProd, nil)
@@ -1089,6 +1096,7 @@ func TestAPIGatewayThrottlesOnlyTheAiRoute(t *testing.T) {
 // 依賴 AI 路由，是因為正式 stage 要對它設定節流 (RouteSettings)，路由必須先建立。
 // AI 路由、任務查詢路由與兩條打包路由都沒有條件 (沒有關閉它們的開關)，所以 stage 可以直接依賴它們。
 func TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes(t *testing.T) {
+	requireGoHandlerPath(t)
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 	stage := tpl.Resources[apiStageID]
 
@@ -1128,6 +1136,7 @@ func TestAPIGatewayStageDependsOnlyOnUnconditionalRoutes(t *testing.T) {
 // 所以兩個環境 (含額外給了網頁來源的組合) 實際建立的資源都有這三個，不再有「把開關反過來就沒有 AI 路由」的組合。
 // 「Backend CD 的任何步驟都不部署 AI 解析器模板」由 infra/contract/workflows 檢查，不在這份模板的範圍。
 func TestAPIGatewayAiResourcesExistInBothEnvironments(t *testing.T) {
+	requireGoHandlerPath(t)
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 
 	// 模板本身不含任何 Go 函式、角色、日誌群組或 Anthropic secret 權限：這些屬於 AI 解析器模板。
@@ -1197,6 +1206,7 @@ func collectImportValues(node *yaml.Node, found *[]contract.Intrinsic) {
 // TestAPIGatewayImportsFollowNamingRule 確認模板匯入的名稱：每個 Fn::ImportValue 都寫成 !Sub "${Environment}-<函式 ARN 的 export 名稱>"，
 // 只匯入任務服務函式、打包函式與 Go 函式三個函式的 ARN (不再匯入 Python 照片函式)，次數剛好是每條路由的整合與呼叫權限各一次，不自己重新推導函式 ARN。
 func TestAPIGatewayImportsFollowNamingRule(t *testing.T) {
+	requireGoHandlerPath(t)
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 
 	var imports []contract.Intrinsic
@@ -1222,6 +1232,7 @@ func TestAPIGatewayImportsFollowNamingRule(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Attach API resources only to the template's own API
 func TestAPIGatewayAttachesOnlyToOwnApi(t *testing.T) {
+	requireGoHandlerPath(t)
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 
 	apiIDs := resourceIDsOfType(tpl, apiResourceType)
@@ -1309,6 +1320,7 @@ func TestAPIGatewayDeletionPolicyClassification(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / Remove a route with its template definition
 func TestAPIGatewayRouteRemovedWithItsDefinition(t *testing.T) {
+	requireGoHandlerPath(t)
 	tpl := loadAPIGateway(t, apiGatewayStackTest, nil).Template
 
 	seen := make(map[string]bool)

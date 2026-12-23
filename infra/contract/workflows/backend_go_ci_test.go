@@ -205,7 +205,7 @@ func TestBackendGoCIGoTestJobs(t *testing.T) {
 // (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；
 // run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
 // go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)；
-// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
+// checkout 只取觸發這次 CI 的 commit、不保存憑證，由 required_checks_rules_test.go 的單一清單套用。
 func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	_, steps := backendGoCIJobSteps(t, workflow)
@@ -213,8 +213,6 @@ func TestBackendGoCIAIParserContractJob(t *testing.T) {
 	jobName := backendGoCIAIParserContractJob
 	job := mustJob(t, workflow, jobName)
 	own := steps[jobName]
-	// 契約測試是 Backend Go CD 部署前的必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
-	requireCheckoutsUseTriggeringCommit(t, workflow, jobName)
 
 	grants, present := permissionsOf(t, job, "job "+jobName)
 	if !present || !maps.Equal(grants, backendGoCIReadOnly) {
@@ -272,13 +270,11 @@ func TestBackendGoCIAIParserContractJob(t *testing.T) {
 // 也不能多加 -run、-short 等選項，或改列別的套件；
 // run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
 // go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)；
-// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
+// checkout 只取觸發這次 CI 的 commit、不保存憑證，由 required_checks_rules_test.go 的單一清單套用。
 func TestBackendGoCITestJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	_, steps := backendGoCIJobSteps(t, workflow)
 	own := steps[backendGoCITestJob]
-	// Go 後端測試是 Backend Go CD 部署前的必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
-	requireCheckoutsUseTriggeringCommit(t, workflow, backendGoCITestJob)
 
 	setupGo, ok := findStep(own, func(step stepView) bool {
 		return strings.HasPrefix(step.Uses, backendGoCISetupGoActionPrefix)
@@ -401,6 +397,9 @@ func TestBackendGoCIFormatJob(t *testing.T) {
 	case check.ContinueOnError != "true":
 		t.Errorf("job %s 的 gofmt_check 步驟必須設 continue-on-error: true (格式不符時先不讓 job 失敗，是否失敗由 outputs 與最後一步決定)，實際是 %q", backendGoCIFormatJob, check.ContinueOnError)
 	}
+	for _, problem := range skippableCheckProblems(check) {
+		t.Errorf("job %s 的 %s", backendGoCIFormatJob, problem)
+	}
 	// gofmt -l . 寫在引號內的 $(...) 裡，shellCommands 不處理，所以直接比對步驟的文字
 	if ok && !strings.Contains(check.Run, "gofmt -l .") {
 		t.Errorf("job %s 的 gofmt_check 步驟必須執行 gofmt -l . 列出格式不符的檔案，實際的 run 是 %q", backendGoCIFormatJob, check.Run)
@@ -443,6 +442,19 @@ func TestBackendGoCIFormatAutofixNeedsFormat(t *testing.T) {
 func TestBackendGoCIFormatAutofixPushesAfterVerification(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
 	requirePushAfterVerification(t, workflow, backendGoCIFormatAutofixJob, gofmtPushVerifications)
+}
+
+// TestBackendGoCIFormatAutofixWritesOnce 確認 format-autofix 整個 job 剛好以一個 gofmt -w . 修正格式，而且在 apps/backend-go 執行：
+// 帶 -s、-r 或在別的步驟再寫一次，都可能改到程式內容，而修正 commit 推回之前沒有人審查。
+func TestBackendGoCIFormatAutofixWritesOnce(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requireSingleGofmtWrite(t, workflow, backendGoCIFormatAutofixJob)
+	fix, ok := findStep(jobSteps(t, mustJob(t, workflow, backendGoCIFormatAutofixJob), backendGoCIFormatAutofixJob), func(step stepView) bool {
+		return len(findCommands(step.Run, "gofmt", "-w")) > 0
+	})
+	if ok {
+		requireStepWorkingDirectory(t, workflow, backendGoCIFormatAutofixJob, fix, "gofmt -w", backendGoCIModuleDirectory)
+	}
 }
 
 // TestBackendGoCITestJobSkipsGofmt 確認 test job 只執行 go vet 與測試，不再檢查 gofmt (改由 format job 檢查)：
