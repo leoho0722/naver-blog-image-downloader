@@ -1916,7 +1916,7 @@ filter event = "dispatch_failure"
 | stats count() by failure_kind, error_type, error_code
 ```
 
-- **`failure_kind` 是 `rejected`**：AWS 以 400、403、404 或 413 確定拒絕，任務標成失敗、使用者看到 500。看 `error_code`：`AccessDeniedException` 查權限，`ResourceNotFoundException` 查函式名稱，其他查送出的內容。
+- **`failure_kind` 是 `rejected`**：AWS 以 400、403、404 或 413 確定拒絕。第一次提交時任務標成失敗、使用者看到 500；同一把 `Idempotency-Key` 重送時任務維持處理中、使用者看到 503。看 `error_code`：`AccessDeniedException` 查權限，`ResourceNotFoundException` 查函式名稱，其他查送出的內容。
 - **`failure_kind` 是 `outcome_unknown`**：不確定有沒有送到，任務維持處理中、使用者看到 503。再分成三種：
   - 有 `error_code`：AWS 回的其他錯誤。`TooManyRequestsException` 是節流，`ResourceConflictException` 是函式正在更新。
   - 沒有 `error_code`，`error_type` 是逾時或連線類（`ReadTimeoutError`、`ConnectTimeoutError`、`EndpointConnectionError`、`ConnectionClosedError`、`SSLError` 等）：網路問題。`ServiceCallFailure` 是回應的狀態碼不是 202。
