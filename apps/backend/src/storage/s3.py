@@ -21,11 +21,15 @@ _CONDITIONAL_WRITE_CONFLICT_CODES = frozenset({"PreconditionFailed", "Conditiona
 # 條件寫入被判定為「物件已被別人更新」的 HTTP 狀態碼
 _CONDITIONAL_WRITE_CONFLICT_STATUSES = frozenset({409, 412})
 
+# S3 回報「這個 key 沒有物件」的錯誤代碼；不看 HTTP 404，因為儲存桶不存在（NoSuchBucket）也是 404，那是設定錯誤
+_MISSING_OBJECT_CODE = "NoSuchKey"
+
 
 class ConditionalWriteConflict(Exception):
-    """條件寫入被 S3 拒絕，原因是物件已被別人更動過，有兩種情況都會拋出這個例外：
+    """條件寫入被 S3 拒絕，原因是物件已被別人更動過，有三種情況都會拋出這個例外：
 
     - 帶 IfMatch 的寫入：讀取之後物件已被別人更新（ETag 不符）
+    - 帶 IfMatch 的寫入：讀取之後物件已被刪除（S3 回 NoSuchKey），呼叫端重讀就會得到「不存在」
     - 帶 IfNoneMatch="*" 的寫入：物件已經存在，只在不存在時才寫入的建立操作不能覆蓋它
 
     原本的 S3 錯誤會保留在 __cause__，呼叫端只需要接這個例外，不必認得 botocore 的錯誤。
@@ -78,7 +82,7 @@ def read_json_with_etag(key: str) -> tuple[dict | None, str | None]:
         data = json.loads(resp["Body"].read().decode("utf-8"))
         return data, resp.get("ETag")
     except ClientError as e:
-        if e.response["Error"]["Code"] == "NoSuchKey":
+        if e.response["Error"]["Code"] == _MISSING_OBJECT_CODE:
             return None, None
         raise
 
@@ -128,7 +132,7 @@ def write_json_if_match(key: str, data: dict, etag: str):
 
     Raises:
         ValueError: 沒有提供 ETag 時
-        ConditionalWriteConflict: 物件在讀取之後已被別人更新時
+        ConditionalWriteConflict: 物件在讀取之後已被別人更新，或已被刪除時
     """
     if not etag:
         raise ValueError("S3 條件更新缺少 ETag")
@@ -141,7 +145,9 @@ def write_json_if_match(key: str, data: dict, etag: str):
             IfMatch=etag,
         )
     except ClientError as error:
-        if _is_conditional_write_conflict(error):
+        # 讀取之後物件被刪除（例如生命週期規則清掉）時 S3 回 NoSuchKey，同樣代表讀到的內容已經過時，交給呼叫端重讀重判
+        missing = error.response.get("Error", {}).get("Code") == _MISSING_OBJECT_CODE
+        if missing or _is_conditional_write_conflict(error):
             raise ConditionalWriteConflict(f"S3 條件寫入衝突：{key}") from error
         raise
 

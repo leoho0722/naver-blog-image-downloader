@@ -5,6 +5,8 @@ import stat
 import time
 import zipfile
 
+import helper
+
 # 項目的檔案類型與權限（一般檔案、rw-r--r--）：以前圖片先存成一般檔案再打包，項目記下的就是這個值，維持不變
 _ENTRY_FILE_MODE = stat.S_IFREG | 0o644
 # ZIP 項目的 external_attr 把 Unix 權限放在高 16 位元，權限要左移這麼多位元才放得進去
@@ -39,8 +41,23 @@ class StoredZipWriter:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
-        """離開 with 區塊時關閉 ZIP 檔；區塊內拋出的例外不會被吞掉"""
-        self.close()
+        """離開 with 區塊時關閉 ZIP 檔；區塊內拋出的例外不會被吞掉，也不會被關閉時的錯誤取代
+
+        區塊內沒有例外時，關閉失敗代表 ZIP 不完整，錯誤照常往外拋。
+        區塊內已經有例外時，那個例外才是失敗的原因，關閉又失敗就只把例外的類別名稱記進 log。
+
+        Args:
+            exc_type: 區塊內拋出的例外類別，沒有例外時是 None
+            exc_value: 區塊內拋出的例外，沒有例外時是 None
+            traceback: 例外發生的位置，沒有例外時是 None
+        """
+        if exc_type is None:
+            self.close()
+            return
+        try:
+            self.close()
+        except Exception as error:
+            helper.debug_print(f"寫入 ZIP 失敗之後，關閉 ZIP 也失敗（{type(error).__name__}），以先發生的錯誤為準")
 
     def add(self, filename: str, content: bytes) -> None:
         """把一張圖片的內容寫成 ZIP 內的一個項目

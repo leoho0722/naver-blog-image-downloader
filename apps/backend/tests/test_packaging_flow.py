@@ -21,6 +21,7 @@ import errno
 import io
 import json
 import os
+import shutil
 import stat
 import tempfile
 import unittest
@@ -824,6 +825,25 @@ def raise_on_second_zip_write(error_factory: Callable[[], BaseException]) -> Cal
         stack.enter_context(mock.patch.object(zipfile.ZipFile, "writestr", new=writestr_failing_on_second_call))
 
     return install
+
+
+def fail_zip_close(stack: contextlib.ExitStack) -> None:
+    """安裝失敗：關閉 ZIP 檔時暫存空間不足（errno 28）；底層的檔案仍然會關閉，不留下沒關閉的檔案
+
+    Args:
+        stack: 放進替換的 ExitStack，離開時自動還原
+    """
+    # 替換之前的原本方法：先照常關閉，再拋出錯誤
+    real_close = zipfile.ZipFile.close
+
+    def close_then_fail(zip_file):
+        """照常關閉底層檔案之後拋出空間不足；ZipFile 被回收時還會再呼叫一次 close，那時檔案已關閉，不再拋錯"""
+        if zip_file.fp is None:
+            return
+        real_close(zip_file)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    stack.enter_context(mock.patch.object(zipfile.ZipFile, "close", new=close_then_fail))
 
 
 def deny_zip_upload(backend: Backend, package_id: str, stack: contextlib.ExitStack) -> None:
@@ -2312,6 +2332,107 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
                 self.assertEqual(len(debug_failures), 1)
                 for exception_text in case.exception_texts:
                     self.assertIn(exception_text, debug_failures[0])
+
+    # spectra-scenario: backend-image-packaging / 寫入與關閉都失敗
+    # spectra-scenario: backend-image-packaging / 寫入與關閉都失敗 / 錯誤的先後
+    def test_the_first_error_decides_the_error_code(self):
+        """範例表的 3 列：寫入第二張圖片失敗、寫入與關閉都失敗、只有關閉失敗；錯誤代碼與 error_type 依先發生的錯誤決定
+
+        寫入與關閉都失敗時，關閉的錯誤只在打包 log 留下類別名稱。
+        """
+        deny_second_write = raise_on_second_zip_write(lambda: PermissionError(errno.EACCES, "Permission denied"))
+        # 每一列：名稱、寫入第二張圖片是否失敗、關閉是否失敗、預期的錯誤訊息、錯誤代碼與 error_type
+        cases = (
+            ("write_fails", True, False, UNEXPECTED_FAILURE_ERROR, 1000, "PermissionError"),
+            ("write_and_close_fail", True, True, UNEXPECTED_FAILURE_ERROR, 1000, "PermissionError"),
+            ("close_fails", False, True, STORAGE_FULL_FAILURE_ERROR, 1001, "OSError"),
+        )
+        for case_name, write_fails, close_fails, error, error_code, error_type in cases:
+            with self.subTest(case_name=case_name), contextlib.ExitStack() as stack:
+                backend = install_backend_fakes(self)
+                seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
+                serve_images(backend, PACKAGE_IMAGE_URLS, PACKAGE_IMAGE_CONTENTS)
+                self.clock.set(SUBMIT_TIME)
+                package_id, cache_key = self.submit_package(backend)
+                self.clock.set(WORKER_TIME)
+                if write_fails:
+                    deny_second_write(backend, package_id, stack)
+                if close_fails:
+                    fail_zip_close(stack)
+
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    backend.run_dispatched_workers()
+
+                self.assert_package_failed(backend, package_id, JOB_ID, None, cache_key, error)
+                lines = [json.loads(line) for line in event_json_lines(output.getvalue(), PACKAGE_FAILED_EVENT)]
+                self.assertEqual(
+                    [(line["error_code"], line["error_type"]) for line in lines], [(error_code, error_type)]
+                )
+                messages = [
+                    entry.get("message", "") for entry in backend.s3.read_json(package_log_key(package_id))["logs"]
+                ]
+                close_messages = [message for message in messages if "關閉 ZIP" in message]
+                self.assertEqual(len(close_messages), 1 if write_fails and close_fails else 0)
+                for message in close_messages:
+                    self.assertIn("OSError", message)
+                    self.assertNotIn("No space left", message)
+
+    # spectra-scenario: backend-image-packaging / 清掉被中止的打包留下的檔案
+    # spectra-scenario: backend-image-packaging / 清掉被中止的打包留下的檔案 / 執行環境
+    def test_remove_the_directories_an_earlier_run_left_behind(self):
+        """範例表的 3 列：在 Lambda 裡刪掉 pkg_old、刪不掉時留著並照常打包、不是 Lambda 時什麼都不刪；other 一律留著
+
+        install_backend_fakes 已把系統暫存目錄換成測試自己的目錄，不會碰到真正的暫存目錄。每一列都確認打包完成，而且這次的暫存目錄也收掉了。
+        """
+        # 替換之前的原本函式：只有 pkg_old 刪不掉，這次打包自己的暫存目錄照常刪除
+        real_rmtree = shutil.rmtree
+
+        def refuse_to_remove_the_old_directory(path, *args, **kwargs):
+            """刪除 pkg_old 時沒有權限，其他目錄照常刪除"""
+            if os.path.basename(path) == "pkg_old":
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real_rmtree(path, *args, **kwargs)
+
+        # 每一列：名稱、是不是在 Lambda 裡、刪除 pkg_old 會不會失敗、打包之後暫存目錄裡應該剩下的名稱
+        cases = (
+            ("in_lambda", True, False, ["other", "pkg_file"]),
+            ("in_lambda_but_not_removable", True, True, ["other", "pkg_file", "pkg_old"]),
+            ("not_in_lambda", False, False, ["other", "pkg_file", "pkg_old"]),
+        )
+        for case_name, in_lambda, removal_fails, remaining in cases:
+            with self.subTest(case_name=case_name), contextlib.ExitStack() as stack:
+                backend = install_backend_fakes(self)
+                system_directory = tempfile.gettempdir()
+                for directory, file_name in (("pkg_old", "images.zip"), ("other", "file")):
+                    os.mkdir(os.path.join(system_directory, directory))
+                    with open(os.path.join(system_directory, directory, file_name), "wb") as leftover:
+                        leftover.write(ZIP_BYTES)
+                # 名稱開頭相同但不是目錄的檔案：不是打包留下的，也要留著
+                with open(os.path.join(system_directory, "pkg_file"), "wb") as unrelated:
+                    unrelated.write(ZIP_BYTES)
+                stack.enter_context(mock.patch.dict(os.environ))
+                os.environ.pop("AWS_LAMBDA_FUNCTION_NAME", None)
+                if in_lambda:
+                    os.environ["AWS_LAMBDA_FUNCTION_NAME"] = "photo-python-packager"
+                if removal_fails:
+                    stack.enter_context(mock.patch.object(shutil, "rmtree", new=refuse_to_remove_the_old_directory))
+                seed_job_with_images(backend, PACKAGE_IMAGE_URLS[:2])
+                serve_images(backend, PACKAGE_IMAGE_URLS[:2], PACKAGE_IMAGE_CONTENTS[:2])
+
+                package_id, _cache_key, _output = self.submit_and_run_worker_with_output(backend)
+
+                stored = backend.s3.read_json(package_state_key(package_id))
+                self.assertEqual((stored["status"], stored["result"]["file_count"]), ("completed", 2))
+                self.assertEqual(sorted(os.listdir(system_directory)), remaining)
+                self.assertTrue(os.path.exists(os.path.join(system_directory, "other", "file")))
+                messages = [
+                    entry.get("message", "") for entry in backend.s3.read_json(package_log_key(package_id))["logs"]
+                ]
+                removal_messages = [message for message in messages if "刪不掉之前留下的打包暫存目錄" in message]
+                self.assertEqual(len(removal_messages), 1 if removal_fails else 0)
+                for message in removal_messages:
+                    self.assertIn("PermissionError", message)
+                    self.assertNotIn("Permission denied", message)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ import uuid
 from data_models import PackageStatus
 from storage import keys, s3
 
-# 條件寫入時「物件已被別人更新」的例外，從 storage.s3 原樣轉出，
+# 條件寫入時「物件在讀取之後已被別人更新或刪除」的例外，從 storage.s3 原樣轉出，
 # 讓 packager.service 接得到這個例外，卻不必直接匯入 storage
 ConditionalWriteConflict = s3.ConditionalWriteConflict
 
@@ -103,7 +103,8 @@ def write_package_if_match(package_id: str, package: dict, etag: str):
         etag (str): 讀取打包文件時取得的 ETag
 
     Raises:
-        ConditionalWriteConflict: 打包文件在讀取之後已被別人更新時（文件保持被別人更新後的樣子，不會被覆蓋）
+        ConditionalWriteConflict: 打包文件在讀取之後已被別人更新，或已被刪除時
+            （文件保持被別人更新後的樣子，不會被覆蓋；已被刪除的也不會重新建立）
     """
     s3.write_json_if_match(keys.package_result_key(package_id), package, etag)
 

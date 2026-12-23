@@ -7,6 +7,7 @@
 
 import asyncio
 import os
+import shutil
 import tempfile
 import uuid
 
@@ -35,6 +36,9 @@ _WORKER_SKIPPED_EVENT = "package_worker_skipped"
 # 在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
 _RESULT_IGNORED_EVENT = "package_result_ignored"
 
+# 打包用的暫存目錄名稱的開頭；清掉之前留下的目錄時也以它辨認，兩處必須相同
+_TEMP_DIR_PREFIX = "pkg_"
+
 
 def _store_outcome(
     package_id: str,
@@ -48,9 +52,13 @@ def _store_outcome(
 
     沒有寫進去不是錯誤：打包可能已被收斂成失敗、已過期限、被別次執行認領、打包文件已經不見，或寫入一直被搶先。
     已過期限時，store_worker_result 這次已把打包收斂成 1004 的失敗；其他情況下打包文件維持判斷當下的樣子
-    （收斂的寫入成功、回應卻遺失的極少數情況除外，見 store_worker_result）。
+    （第三次嘗試的寫入其實成功、卻沒收到回應時除外，見 store_worker_result）。
     不論哪一種，這次執行都不拋錯、不重做，由呼叫端照常往下走（最後仍會保存打包 log）。
-    讀寫 S3 遇到條件衝突以外的錯誤（例如 SlowDown）不攔截，原樣往外拋。
+
+    讀寫 S3 遇到條件衝突以外的錯誤（例如 SlowDown，或連線中斷）時，在這裡以同一組內容再保存一次，第二次又出錯才往外拋：
+    store_worker_result 自己不重試這種錯誤，外層也只會把打包改存成失敗，已經上傳好的 ZIP 就白做了。
+    再保存一次是安全的：第一次其實已經寫入時，store_worker_result 認得出是自己寫的，不會再寫，也不會重複印紀錄。
+    不另外等待：S3 SDK 自己的重試已經有間隔。
 
     Args:
         package_id (str): 打包任務 ID
@@ -61,8 +69,16 @@ def _store_outcome(
 
     Returns:
         bool: 結果已經在打包文件裡時為 True；沒有寫進去時為 False
+
+    Raises:
+        Exception: 兩次保存都遇到條件衝突以外的錯誤時，第二次的錯誤原樣往外拋
     """
-    outcome = service.store_worker_result(package_id, claim_token=claim_token, status=status, result=result)
+    try:
+        outcome = service.store_worker_result(package_id, claim_token=claim_token, status=status, result=result)
+    except Exception as error:
+        # 只記例外的類別名稱：例外的說明可能帶 bucket 或 key
+        helper.debug_print(f"打包 {package_id} 保存結果時出錯（{type(error).__name__}），以同一組內容再保存一次")
+        outcome = service.store_worker_result(package_id, claim_token=claim_token, status=status, result=result)
     if outcome == service.PackageResultOutcome.STORED:
         return True
     # status 印這次想寫入的狀態（例如 completed），reason 印沒有寫進去的原因；不受 DEBUG_MODE 影響，一定會印出
@@ -78,6 +94,60 @@ def _store_outcome(
     return False
 
 
+def _claim_package(package_id: str, *, claim_token: str, request_id: str | None) -> service.PackageClaimOutcome:
+    """認領打包；讀寫打包文件出錯時，以同一個認領代號再認領一次，第二次又出錯才讓例外往外拋（交給 Lambda 重試）
+
+    出錯時不知道認領有沒有寫進 S3。Lambda 的重試約 1 分鐘後才開始，而且會產生新的認領代號，已經寫進去的認領會讓它得到
+    already_claimed；在這裡以同一個代號再試，認領其實已寫入時會得到 CLAIMED，沒寫入時也不必白等 1 分鐘。
+    不另外等待：S3 SDK 自己的重試已經有間隔。條件衝突由 packager.service.claim_package 自己重讀重判，不會走到這裡的重試。
+
+    Args:
+        package_id (str): 打包任務 ID
+        claim_token (str): 這次執行的認領代號，兩次認領用同一個；只能用關鍵字傳入
+        request_id (str | None): 這次 Lambda 呼叫的 request id，沒有時是 None；只能用關鍵字傳入
+
+    Returns:
+        service.PackageClaimOutcome: 認領的結果
+
+    Raises:
+        Exception: 兩次認領都遇到條件衝突以外的錯誤時，第二次的錯誤原樣往外拋
+    """
+    try:
+        return service.claim_package(package_id, claim_token=claim_token, request_id=request_id)
+    except Exception as error:
+        # 只記例外的類別名稱：例外的說明可能帶 bucket 或 key
+        helper.debug_print(f"打包 {package_id} 認領時出錯（{type(error).__name__}），以同一個認領代號再認領一次")
+        return service.claim_package(package_id, claim_token=claim_token, request_id=request_id)
+
+
+def _remove_leftover_directories() -> None:
+    """在 Lambda 裡，刪掉之前的打包留在系統暫存目錄的 pkg_ 目錄；其他名稱的檔案與目錄都不動
+
+    函式逾時或執行環境當掉時，暫存目錄來不及刪；Lambda 重用同一個執行環境時不會清空 /tmp，留下的 ZIP 會佔掉這次打包的空間。
+    同一個執行環境一次只處理一個呼叫，所以這時找到的一定是之前留下的。不在 Lambda 裡時什麼都不刪：
+    開發機與 CI 的暫存目錄可能有別的程式正在用。
+
+    列不出目錄或刪不掉其中一個時，只把例外的類別名稱記進 log，繼續處理其他目錄，不影響這次打包。
+    """
+    # 環境變數 AWS_LAMBDA_FUNCTION_NAME 由 Lambda 設定，有值就代表在 Lambda 裡執行
+    if not os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        return
+    tmp_root = tempfile.gettempdir()
+    try:
+        names = os.listdir(tmp_root)
+    except OSError as error:
+        helper.debug_print(f"列不出暫存目錄（{type(error).__name__}），不清理之前留下的打包檔案")
+        return
+    for name in names:
+        path = os.path.join(tmp_root, name)
+        if not name.startswith(_TEMP_DIR_PREFIX) or not os.path.isdir(path):
+            continue
+        try:
+            shutil.rmtree(path)
+        except OSError as error:
+            helper.debug_print(f"刪不掉之前留下的打包暫存目錄 {name}（{type(error).__name__}）")
+
+
 @worker("package")
 def handle_package_worker(event, context):
     """背景 worker：下載圖片、打包為 ZIP、上傳至 S3
@@ -88,14 +158,17 @@ def handle_package_worker(event, context):
     認領在最外層的錯誤處理之外：沒有認領到（打包不存在、已經結束、已過期限、已被別次執行認領、寫入認領一直被搶先）時，
     只印一行 package_worker_skipped 就結束，不取任務、不下載圖片、不寫 ZIP，也不保存打包 log
     （保存的話，會把前一次執行留下的 log 換成只有「略過」一行）。認領時讀寫打包文件遇到條件衝突以外的錯誤
-    （例如 S3 的 SlowDown），例外直接往外拋，不印 package_failed、不保存打包 log，讓 Lambda 重試這個事件。
+    （例如 S3 的 SlowDown），以同一個認領代號再認領一次；第二次又出錯，例外才往外拋，不印 package_failed、
+    不保存打包 log，由 Lambda 重試這個事件。
 
     認領之後，打包的每一個結束結果（完成，以及下面每一種失敗）都經 packager.service.store_worker_result
     以條件寫入保存，只有這次執行仍持有這個打包、打包還在處理中而且沒過期限時才寫得進去。
     沒有寫進去時，只印一行 package_result_ignored（帶打包、任務、這次想寫入的狀態與沒寫進去的原因），
     不拋錯、不重做，之後照常保存打包 log（這次執行已經認領，log 屬於它）。沒寫進去的原因是已過期限時，
     寫入時已把打包收斂成 1004 的失敗；其他原因的打包文件維持判斷當下的樣子
-    （收斂的寫入成功、回應卻遺失的極少數情況除外，見 store_worker_result）。
+    （第三次嘗試的寫入其實成功、卻沒收到回應時除外，見 store_worker_result）。
+    保存結果時讀寫 S3 出錯會再保存一次；兩次都出錯時當成非預期的失敗（錯誤代碼 1000），改存成失敗，
+    這次保存也同樣最多兩次，都出錯才讓例外往外拋。
     上傳到 S3 的 ZIP 在結果被略過時不會被引用，由 packages/ 的生命週期規則刪除。
 
     取任務經 jobs.client 向任務服務詢問。任務服務被節流時，打包標成失敗、不下載圖片：
@@ -112,7 +185,7 @@ def handle_package_worker(event, context):
     Args:
         event (dict): 包含 package_id、job_id、indices 的 worker 事件
         context: Lambda context，由 workers.dispatch 傳入；打包 worker 用它的 aws_request_id 記錄這次呼叫的 request id，
-            沒有這個屬性時記成 None
+            沒有這個屬性或不是字串時記成 None
     """
     package_id = event["package_id"]
     job_id = event["job_id"]
@@ -123,10 +196,13 @@ def handle_package_worker(event, context):
     # 認領代號：每次執行新產生的小寫 UUID 第 4 版，用來分辨這次執行和其他次執行，整個函式裡都用這一個變數；
     # Lambda 重送同一個事件時 request id 可能相同，所以另外記錄 request id，不拿它當認領代號
     claim_token = str(uuid.uuid4())
+    # request id 只是紀錄：沒有這個屬性或不是字串時記成 None，不讓格式問題擋下打包
     request_id = getattr(context, "aws_request_id", None)
-    # 認領放在最外層的 try 之外：認領時的 S3 錯誤要讓這次呼叫以錯誤結束（交給 Lambda 重試），
+    if not isinstance(request_id, str):
+        request_id = None
+    # 認領放在最外層的 try 之外：兩次認領都出錯時，S3 錯誤要讓這次呼叫以錯誤結束（交給 Lambda 重試），
     # 沒有認領到的執行也不能走到下面的 finally 去保存打包 log
-    claim_outcome = service.claim_package(package_id, claim_token=claim_token, request_id=request_id)
+    claim_outcome = _claim_package(package_id, claim_token=claim_token, request_id=request_id)
     if claim_outcome != service.PackageClaimOutcome.CLAIMED:
         helper.log_event(
             {
@@ -230,7 +306,9 @@ def handle_package_worker(event, context):
             )
             return
 
-        with tempfile.TemporaryDirectory(prefix="pkg_") as tmp_dir:
+        # 先清掉之前被中止的打包留下的檔案，這次的 ZIP 才有完整的空間可用
+        _remove_leftover_directories()
+        with tempfile.TemporaryDirectory(prefix=_TEMP_DIR_PREFIX) as tmp_dir:
             zip_path = os.path.join(tmp_dir, "images.zip")
             # 先開好 ZIP 再下載：每一批下載完就直接寫進 ZIP，暫存目錄裡不會有獨立的圖片檔，只有這一個 ZIP；
             # 離開 with 區塊時 ZIP 才會關閉，之後才讀得到它的大小

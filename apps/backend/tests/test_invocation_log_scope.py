@@ -7,16 +7,16 @@ Lambda 的執行環境會被重複使用，所以三支函式（照片函式、�
 測試在同一個測試行程裡，對同一個入口連續送出多個呼叫，用來代表「同一個執行環境被重複使用」。
 「只剩最後一次呼叫的紀錄」以兩點判斷，而不是寫死每個請求記幾筆：
 - 沒有任何一筆紀錄提到前面呼叫用到的識別碼
-- 筆數和「只送最後那個呼叫」時相同（照片函式才需要；打包服務的最後一個呼叫本來就不留紀錄）
+- 筆數和「只送最後那個呼叫」時相同，而且大於 0：最後的呼叫自己會留下紀錄，比較筆數才有意義
 
-任務服務的情境更單純：前面的紀錄是測試在呼叫入口之前自己記下的，所以只確認呼叫之後那筆紀錄已經不在 log list 裡，
-不管入口收到的是什麼事件，也不管它返回或拋出例外。
+任務服務與打包服務另外有更單純的情境：前面的紀錄是測試在呼叫入口之前自己記下的，所以只確認呼叫之後那筆紀錄已經不在 log list 裡，
+不管入口收到的是什麼事件；任務服務也驗證入口拋出例外的情況。
 
-涵蓋五個情境：
+涵蓋六個情境：
 - backend-api-routes：照片函式的紀錄不跨呼叫累積（範例表三種前面的呼叫：三個 package 的 worker 事件、一個 thumbnail 的 worker 事件、
   一個 POST /api/photos 的 HTTP 事件），以及擷取 worker 的 log 只有 worker 自己的紀錄
 - backend-image-packaging：打包服務的紀錄不跨呼叫累積（範例表三種前面的呼叫：被忽略的內部請求、被忽略的 photos worker 事件、
-  POST /api/packages），以及打包 worker 的 log 只有 worker 自己的紀錄
+  POST /api/packages）、入口一開始就清掉呼叫之前已經記下的紀錄（範例表五種事件），以及打包 worker 的 log 只有 worker 自己的紀錄
 - backend-job-service：任務服務的入口一開始就清掉呼叫之前已經記下的紀錄（任務服務沒有背景 worker，所以沒有 worker log 的情境）
 
 照片函式不服務任何 API 路由：HTTP 事件送給它只會被忽略，不會呼叫任務服務，所以照片函式的紀錄只取決於它自己，
@@ -63,7 +63,9 @@ UUID_JOB_A_ID = "00000000-0000-4000-8000-0000000000a1"
 UUID_JOB_B_ID = "00000000-0000-4000-8000-0000000000b2"
 # 打包服務忽略事件的測試所用的另一個任務 ID：事件只帶它，S3 裡沒有這個任務
 OTHER_JOB_ID = "other-job"
-# 不存在的打包 ID：打包服務的最後一個呼叫查詢它，S3 裡沒有這個打包
+# 任務 B 的 job_id：打包服務的最後一個呼叫重用它已完成的打包；和 JOB_A_ID 沒有共同的文字，避免誤判
+JOB_B_ID = "bravo-job-5e1d8b"
+# 不存在的打包 ID：S3 裡沒有這個打包
 MISSING_PACKAGE_ID = "unknown-package"
 # 事先保存或提交的任務所屬的部落格文章網址，也是擷取替身要回傳結果的網址
 BLOG_URL = "https://blog.naver.com/user/1"
@@ -85,7 +87,7 @@ EVENT_IGNORED = "event_ignored"
 REPEATED_EVENT_COUNT = 3
 # 不存在的任務 ID：任務服務的測試要它的 get_packageable 回「任務不存在」，S3 裡沒有這個任務
 MISSING_JOB_ID = "missing"
-# 任務服務的測試在呼叫入口之前先記下的那筆紀錄的訊息：呼叫之後，log list 裡不該再有它
+# 任務服務與打包服務的測試在呼叫入口之前先記下的那筆紀錄的訊息：呼叫之後，log list 裡不該再有它
 EARLIER_ENTRY_MESSAGE = "earlier-entry"
 
 
@@ -141,6 +143,11 @@ def call_job_service(event: Any) -> Any:
     return job_service_app.lambda_handler(event, job_service_context())
 
 
+def create_package_event(job_id: str) -> dict:
+    """組出打包第一張照片的 API Gateway 事件（POST /api/packages），本文是 job_id 與 indices 為 [0]"""
+    return api_request({"job_id": job_id, "indices": [0]}, path="/api/packages", method="POST")
+
+
 def query_package_event(package_id: str) -> dict:
     """組出查詢打包狀態的 API Gateway 事件（GET /api/packages/{package_id}），識別碼放在 pathParameters"""
     return api_request(
@@ -185,6 +192,23 @@ class LogScopeTestCase(unittest.TestCase):
             meaning: 這個識別碼代表什麼（例如「任務 A 的 job_id」），寫進失敗訊息
         """
         self.assertEqual(entries_mentioning(logs, identifier), [], f"紀錄裡不該出現{meaning}「{identifier}」")
+
+    def record_earlier_entry(self):
+        """在呼叫入口之前，先記下一筆訊息是 earlier-entry 的紀錄，並確認它真的在 log list 裡
+
+        紀錄的訊息放在 message 欄位（debug_print 記下的是 timestamp 與 message）。
+        先確認它在，呼叫之後「它不在了」才有意義，不會因為一開始就沒記進去而空過。
+        """
+        helper.debug_print(EARLIER_ENTRY_MESSAGE)
+        messages = [entry.get("message") for entry in helper.get_logs()]
+        self.assertIn(EARLIER_ENTRY_MESSAGE, messages, "呼叫入口之前，那筆紀錄應該已經在 log list 裡")
+
+    def assert_earlier_entry_dropped(self):
+        """檢查 log list 裡沒有訊息是 earlier-entry 的紀錄，而且任何欄位都沒有提到它"""
+        logs = helper.get_logs()
+        messages = [entry.get("message") for entry in logs]
+        self.assertNotIn(EARLIER_ENTRY_MESSAGE, messages, "呼叫之前記下的紀錄應該已被清掉")
+        self.assert_no_entry_mentions(logs, EARLIER_ENTRY_MESSAGE, "呼叫之前記下的紀錄訊息")
 
     def assert_stored_log(self, backend: Backend, key: str, id_field: str, owner_id: str) -> list[dict]:
         """檢查 S3 上的 worker log 文件格式正確，回傳裡面的紀錄列表
@@ -411,21 +435,35 @@ class PackagingServiceLogScopeTest(LogScopeTestCase):
         Returns:
             這個呼叫建立的打包 ID 列表，只有打包 P 一個
         """
-        event = api_request({"job_id": JOB_A_ID, "indices": [0]}, path="/api/packages", method="POST")
-        response = backend.handle_event_at(Entry.PACKAGER, event)
+        response = call_packager(create_package_event(JOB_A_ID))
         self.assertEqual(response["statusCode"], 202)
         package_id = response_body(response)["package_id"]
         self.assertNotEqual(entries_mentioning(helper.get_logs(), package_id), [], "這次呼叫應該記下提到打包 P 的訊息")
         return [package_id]
 
+    def complete_package_of_job_b(self, backend: Backend):
+        """事先放入任務 B，並真的打包完成：之後相同的請求會重用這個打包，不建立新的打包"""
+        seed_completed_job(backend, JOB_B_ID)
+        serve_images(backend)
+        self.assertEqual(call_packager(create_package_event(JOB_B_ID))["statusCode"], 202)
+        backend.run_dispatched_workers()
+
+    def reuse_package_of_job_b(self):
+        """情境的最後一個呼叫，也是取得基準筆數的呼叫：POST /api/packages 重用任務 B 已完成的打包，回 200
+
+        它會留下紀錄（向任務服務確認任務的 job_service_call，以及命中快取的訊息），所以筆數可以拿來比較。
+        """
+        self.assertEqual(call_packager(create_package_event(JOB_B_ID))["statusCode"], 200)
+
     # spectra-scenario: backend-image-packaging / Do not carry entries across invocations
     # spectra-scenario: backend-image-packaging / Do not carry entries across invocations / earlier invocations
     def test_do_not_carry_entries_across_invocations(self):
-        """前面的呼叫之後再查詢不存在的打包：紀錄沒有提到任務 A 的 job_id 與先前建立的 package_id，也沒有忽略事件的紀錄
+        """前面的呼叫之後再重用任務 B 的打包：紀錄沒有提到任務 A 與先前建立的 package_id，也沒有忽略事件的紀錄，
+        筆數和只處理最後這個請求時相同
 
-        範例表三種前面的呼叫各跑一個子測試，每個子測試都重新安裝替身、重新放入任務 A、重新清空 log。
-        最後的呼叫是 GET /api/packages/unknown-package，回 404；它本身不留下紀錄。
-        前面的呼叫若是被忽略的事件，留下的 event_ignored 或 worker_event_ignored 紀錄，在最後的呼叫之後都已經不在。
+        範例表三種前面的呼叫各跑一個子測試，每個子測試都重新安裝替身、重新放入任務 A、重新完成任務 B 的打包。
+        先清空 log 再只送最後的請求，取得基準筆數；再清空一次，送出前面的呼叫與同一個請求，和基準比較。
+        筆數抓得到不帶任何識別碼的殘留紀錄，前面三個檢查抓不到。
         """
         earlier_invocations = (
             ("ignored_get_package_request", self.send_ignored_get_package_request),
@@ -436,20 +474,53 @@ class PackagingServiceLogScopeTest(LogScopeTestCase):
             with self.subTest(earlier=earlier_name):
                 backend = install_backend_fakes(self)
                 seed_completed_job(backend, JOB_A_ID)
-                helper.clear_logs()
 
                 with quiet_stdout():
+                    self.complete_package_of_job_b(backend)
+                    helper.clear_logs()
+                    self.reuse_package_of_job_b()
+                baseline_count = len(helper.get_logs())
+                # 基準筆數一定要大於 0，否則「筆數相同」的比較什麼都證明不了
+                self.assertGreater(baseline_count, 0)
+
+                helper.clear_logs()
+                with quiet_stdout():
                     created_package_ids = send_earlier_invocation(backend)
-                    last_response = call_packager(query_package_event(MISSING_PACKAGE_ID))
+                    self.reuse_package_of_job_b()
                 logs = helper.get_logs()
 
-                self.assertEqual(last_response["statusCode"], 404)
-                self.assertEqual(response_body(last_response), {"error": "打包任務不存在"})
                 self.assert_no_entry_mentions(logs, JOB_A_ID, "任務 A 的 job_id")
                 for package_id in created_package_ids:
                     self.assert_no_entry_mentions(logs, package_id, "先前建立的 package_id")
                 for event_name in (WORKER_EVENT_IGNORED, EVENT_IGNORED):
                     self.assertEqual(entries_with_event(logs, event_name), [], f"紀錄裡不該有 {event_name}")
+                self.assertEqual(len(logs), baseline_count, "筆數應該和只處理最後這個請求時相同")
+
+    # spectra-scenario: backend-image-packaging / Drop entries recorded before the invocation
+    # spectra-scenario: backend-image-packaging / Drop entries recorded before the invocation / events
+    def test_drop_entries_whatever_the_event_is(self):
+        """不管事件是什麼（HTTP 路由、不認得的路由、worker 事件、不屬於打包服務的事件），入口一開始都先清掉先前記下的紀錄
+
+        範例表五種事件各跑一個子測試，都重新安裝替身、重新清空 log；這些事件都不會讓入口拋出例外。
+        打包 worker 自己開始時也會清空 log，看不出入口有沒有清，所以 worker 事件用打包服務不執行的 photos。
+        """
+        events = (
+            ("status_route", query_package_event(MISSING_PACKAGE_ID)),
+            ("unknown_route", api_request(None, path="/api/jobs", method="GET", route_key="GET /api/jobs")),
+            ("ignored_worker_event", {"_async_worker": True, "_worker_type": "photos", "job_id": OTHER_JOB_ID}),
+            ("internal_request", {"op": "get_package", "package_id": MISSING_PACKAGE_ID}),
+            ("string_instead_of_object", "get_package"),
+        )
+        for case_name, event in events:
+            with self.subTest(case_name=case_name):
+                install_backend_fakes(self)
+                helper.clear_logs()
+                self.record_earlier_entry()
+
+                with quiet_stdout():
+                    call_packager(event)
+
+                self.assert_earlier_entry_dropped()
 
     # spectra-scenario: backend-image-packaging / Store only the worker's own entries in the package log
     def test_store_only_the_workers_own_entries_in_the_package_log(self):
@@ -464,8 +535,7 @@ class PackagingServiceLogScopeTest(LogScopeTestCase):
         helper.clear_logs()
 
         with quiet_stdout():
-            create_event = api_request({"job_id": JOB_A_ID, "indices": [0]}, path="/api/packages", method="POST")
-            created = backend.handle_event_at(Entry.PACKAGER, create_event)
+            created = call_packager(create_package_event(JOB_A_ID))
             ignored = call_packager({"_async_worker": True, "_worker_type": "photos", "job_id": OTHER_JOB_ID})
             executed = backend.run_dispatched_workers()
 
@@ -484,23 +554,6 @@ class PackagingServiceLogScopeTest(LogScopeTestCase):
 
 class JobServiceLogScopeTest(LogScopeTestCase):
     """任務服務（job_service_app.lambda_handler）：呼叫之前記下的紀錄，不會留到呼叫之後"""
-
-    def record_earlier_entry(self):
-        """在呼叫入口之前，先記下一筆訊息是 earlier-entry 的紀錄，並確認它真的在 log list 裡
-
-        紀錄的訊息放在 message 欄位（debug_print 記下的是 timestamp 與 message）。
-        先確認它在，呼叫之後「它不在了」才有意義，不會因為一開始就沒記進去而空過。
-        """
-        helper.debug_print(EARLIER_ENTRY_MESSAGE)
-        messages = [entry.get("message") for entry in helper.get_logs()]
-        self.assertIn(EARLIER_ENTRY_MESSAGE, messages, "呼叫入口之前，那筆紀錄應該已經在 log list 裡")
-
-    def assert_earlier_entry_dropped(self):
-        """檢查 log list 裡沒有訊息是 earlier-entry 的紀錄，而且任何欄位都沒有提到它"""
-        logs = helper.get_logs()
-        messages = [entry.get("message") for entry in logs]
-        self.assertNotIn(EARLIER_ENTRY_MESSAGE, messages, "呼叫之前記下的紀錄應該已被清掉")
-        self.assert_no_entry_mentions(logs, EARLIER_ENTRY_MESSAGE, "呼叫之前記下的紀錄訊息")
 
     # spectra-scenario: backend-job-service / Drop entries recorded before the invocation
     def test_drop_entries_recorded_before_the_invocation(self):

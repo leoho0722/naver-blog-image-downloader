@@ -1893,7 +1893,7 @@ repo:<owner>@<ownerId>/<repo>@<repoId>:environment:<production 或 test>
 
 ### 期限之後送到的結果會被丟掉
 
-任務服務被節流或執行失敗時，`complete` 的非同步重試可能拖過任務期限：任務改成逾時失敗，已付費的 AI 解析結果被丟掉。這是「期限之後不會出現 `completed`」的取捨，接受。
+任務服務被節流或執行失敗時，`complete` 的非同步重試可能拖過任務期限：任務改成逾時失敗，已付費的 AI 解析結果被丟掉。這是「期限之後不會把結果存成 `completed`」的取捨，接受。
 
 - 任務服務的非同步呼叫設定（`JobServiceEventInvokeConfig`）是重試 2 次、事件最多保留 480 秒。被節流時 Lambda 會在之後重送，直到事件待滿 480 秒；函式錯誤之後的重試要等更久（AWS 文件寫第一次重試約在 1 分鐘後，沒有實測），所以期限前最後一分多鐘送出的結果只要失敗一次就會逾期。
 - 結果拖過期限才送到時，任務多半已經被輪詢收斂成 `failed`，任務服務回的是 `not_processing`，不是 `expired`；只查 `expired` 會漏掉最擔心的情況。
@@ -1985,6 +1985,11 @@ filter event = "dispatch_failure"
   | stats earliest(error_code) as cause_code by package_id
   | stats count() by cause_code
   ```
+
+  日誌算出來的數量可能偏多，也可能偏少；某一個打包到底有沒有失敗，以 S3 的打包文件（`packages/{package_id}/{package_id}_results.json`）的 `status` 為準：
+
+  - 少印一行 1004：打包文件已收斂成失敗，但沒有印紀錄。只有兩種情況：收斂時連續被別的寫入搶先，第三次（最後一次）寫入其實成功、卻沒收到回應；或寫入成功後連線中斷，讓那次呼叫以錯誤結束（worker 會再試一次，兩次都出錯才會漏）。
+  - 多印一行 1000：打包其實已完成。保存 `completed` 的寫入成功，但兩次都沒收到回應，worker 只好當成非預期的失敗。
 
 - **沒有認領到打包的執行**（例如 Lambda 重試或同一個事件重複送達，得到 `already_claimed`）：
 

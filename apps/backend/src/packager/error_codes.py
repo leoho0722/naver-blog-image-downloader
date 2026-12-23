@@ -25,7 +25,8 @@ class PackagingErrorCode(IntEnum):
     UPLOAD_FAILED = 1002
     # 圖片主機設定（環境變數 IMAGE_HOSTS）無法使用：缺少、格式錯誤，或列出了未核准的主機
     IMAGE_HOSTS_INVALID = 1003
-    # 打包沒有在期限內完成：worker 拋出的例外不會歸到這個代碼（classify_packaging_error 不回傳它），只有打包服務在打包過了期限還在處理中時，把打包收斂成失敗才用它
+    # 打包沒有在期限內完成：打包過了期限還在處理中，由打包服務收斂成失敗時才用它；
+    # worker 拋出的例外不會歸到這個代碼（classify_packaging_error 不回傳它）
     DEADLINE_EXCEEDED = 1004
 
 

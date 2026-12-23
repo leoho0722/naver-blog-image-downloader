@@ -329,7 +329,7 @@ def _retry_on_conflict[T](attempt: Callable[[], T]) -> T:
     """執行「讀任務、判斷、條件寫入」的一次嘗試；條件寫入被別人搶先就重來，最多 _WRITE_ATTEMPTS 次
 
     每次嘗試都由 attempt 自己重新讀任務、重新判斷，這個函式只管次數：
-    attempt 拋出 ConditionalWriteConflict（任務在讀取之後被別人更新、或建立時別人已先建立）才會重來，
+    attempt 拋出 ConditionalWriteConflict（任務在讀取之後被別人更新或刪除、或建立時別人已先建立）才會重來，
     其他例外（包含任務規則的例外）原樣往外拋，不重來。建立、確認派送、拒絕派送、認領與寫回結果都共用它。
 
     Args:
@@ -345,7 +345,7 @@ def _retry_on_conflict[T](attempt: Callable[[], T]) -> T:
         try:
             return attempt()
         except repository.ConditionalWriteConflict:
-            # 被別人搶先：這次的判斷已經過時，進下一次嘗試重讀任務
+            # 被別人搶先，或任務在讀取之後被刪除：這次的判斷已經過時，進下一次嘗試重讀任務
             continue
     raise JobConflictError("任務狀態持續競爭，請稍後重試")
 
@@ -432,7 +432,7 @@ def _replay_submission(
     Raises:
         JobRequestMismatchError: 保存的 parser 或網址和這次請求不同（field 是不同的那一個欄位）
         MalformedJobError: 保存的狀態不認得，或處理中任務的 expires_at 不是整數
-        repository.ConditionalWriteConflict: 逾時收斂的條件寫入被別人搶先（由呼叫端重試）
+        repository.ConditionalWriteConflict: 逾時收斂的條件寫入被別人搶先，或任務在讀取之後被刪除（由呼叫端重試）
     """
     if job.get("parser") != parser:
         raise JobRequestMismatchError("parser")

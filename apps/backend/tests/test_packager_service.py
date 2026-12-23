@@ -1035,20 +1035,38 @@ class PackageRepositoryTest(unittest.TestCase):
         self.assertEqual(backend.s3.read_json(key), updated_by_other)
         self.assertEqual(backend.s3.objects[key].etag, other_etag)
 
-    def test_write_a_package_does_not_turn_other_s3_errors_into_a_conflict(self):
-        """條件寫入時 S3 回 AccessDenied 這類不是衝突的錯誤：照常往外拋，不會被當成 ConditionalWriteConflict"""
+    def test_refuse_to_write_a_package_that_was_deleted_after_it_was_read(self):
+        """文件在讀取之後被刪除：S3 回 NoSuchKey，和被別人改過一樣拋出 ConditionalWriteConflict，不會重新建立文件"""
         backend = install_backend_fakes(self)
         key = package_state_key(WORKER_PACKAGE_ID)
-        stored = package_document(WORKER_PACKAGE_ID, JOB_ID, [0], "processing", None)
-        backend.s3.seed_json(key, stored)
+        backend.s3.seed_json(key, package_document(WORKER_PACKAGE_ID, JOB_ID, [0], "processing", None))
         package, etag = repository.read_package_with_etag(WORKER_PACKAGE_ID)
-        backend.s3.fail("put_object", key, "AccessDenied", 403)
+        backend.s3.delete(key)
 
-        with self.assertRaises(ClientError) as raised:
+        with self.assertRaises(repository.ConditionalWriteConflict):
             repository.write_package_if_match(WORKER_PACKAGE_ID, package, etag)
 
-        self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
-        self.assertEqual(backend.s3.read_json(key), stored)
+        self.assertNotIn(key, backend.s3.keys())
+
+    def test_write_a_package_does_not_turn_other_s3_errors_into_a_conflict(self):
+        """條件寫入時 S3 回的錯誤不是衝突：照常往外拋，不會被當成 ConditionalWriteConflict
+
+        兩種都試：沒有權限（AccessDenied），以及儲存桶不存在（NoSuchBucket）；後者和物件不存在一樣是 HTTP 404，但它是設定錯誤。
+        """
+        for code, http_status in (("AccessDenied", 403), ("NoSuchBucket", 404)):
+            with self.subTest(code=code):
+                backend = install_backend_fakes(self)
+                key = package_state_key(WORKER_PACKAGE_ID)
+                stored = package_document(WORKER_PACKAGE_ID, JOB_ID, [0], "processing", None)
+                backend.s3.seed_json(key, stored)
+                package, etag = repository.read_package_with_etag(WORKER_PACKAGE_ID)
+                backend.s3.fail("put_object", key, code, http_status)
+
+                with self.assertRaises(ClientError) as raised:
+                    repository.write_package_if_match(WORKER_PACKAGE_ID, package, etag)
+
+                self.assertEqual(raised.exception.response["Error"]["Code"], code)
+                self.assertEqual(backend.s3.read_json(key), stored)
 
 
 class EntrySelectionTest(unittest.TestCase):

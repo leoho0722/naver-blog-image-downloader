@@ -46,7 +46,7 @@ def write_job_if_match(job_id: str, job: dict, etag: str):
         etag (str): 讀取任務時取得的 ETag
 
     Raises:
-        ConditionalWriteConflict: 任務文件在讀取之後已被別人更新時
+        ConditionalWriteConflict: 任務文件在讀取之後已被別人更新，或已被刪除時（已被刪除的不會重新建立）
     """
     s3.write_json_if_match(keys.job_result_key(job_id), job, etag)
 

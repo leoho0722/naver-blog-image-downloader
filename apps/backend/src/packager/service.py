@@ -7,6 +7,7 @@
 """
 
 import time
+import uuid
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -114,8 +115,8 @@ class PackageClaimOutcome(StrEnum):
 class PackageResultOutcome(StrEnum):
     """打包 worker 保存結果的結果：只有 STORED 代表結果已經在打包文件裡，其他結果都代表結果沒有寫進去
 
-    DEADLINE_PASSED 時，這次呼叫已把打包收斂成失敗（錯誤代碼 1004）；其餘沒有寫進去的結果，打包文件維持判斷當下的樣子。
-    例外：收斂的寫入其實已寫進 S3、回應卻遺失時，會得到 NOT_PROCESSING，但打包是這次呼叫收斂的（見 store_worker_result）。
+    DEADLINE_PASSED 時，這次執行已把打包收斂成失敗（錯誤代碼 1004）；其餘沒有寫進去的結果，打包文件維持判斷當下的樣子。
+    例外：收斂在第三次嘗試才寫進 S3、回應卻遺失時，沒有機會再讀到它，會得到 WRITE_CONFLICT（見 store_worker_result）。
     """
 
     # 結果已經保存，或這次執行先前已經把同樣的結果寫進打包文件（寫入其實成功、回應卻遺失，重送時被判成條件衝突）
@@ -323,40 +324,14 @@ def _deadline_reached(package: dict, now: int) -> bool:
     return now >= expires_at
 
 
-def _settle_expired_package(package_id: str, package: dict, *, etag: str, now: int) -> dict:
-    """把讀到的、已到期限的處理中打包收斂成失敗：以讀取時的 ETag 條件寫入，成功後才印一行 package_failed
-
-    寫入的文件是讀到的打包文件複製一份，只改三個欄位：狀態改成失敗、結果改成逾時的固定訊息（錯誤代碼 1004）、
-    updated_at 改成現在時間；其他欄位（包括之後加進打包文件的欄位）原樣保留。寫入被別人搶先時（打包在讀取之後已被更新，
-    例如 worker 已經寫入結果）不寫、不印紀錄，讓 ConditionalWriteConflict 往外拋，由呼叫端的重試迴圈重讀重判。
-    打包還沒到期限就呼叫它是呼叫端寫錯，會直接拋出 ValueError，不會把還在處理中的打包寫成失敗。
+def _log_deadline_exceeded(package_id: str, package: dict) -> None:
+    """打包過了期限、已被這次呼叫收斂成失敗之後，印一行 package_failed（錯誤代碼 1004）；不受 DEBUG_MODE 影響，一定會印出
 
     Args:
         package_id (str): 打包任務 ID
-        package (dict): 讀到的打包文件，必須是處理中而且已到期限（_deadline_reached 為真）
-        etag (str): 讀取這份打包文件時取得的 ETag；只能用關鍵字傳入，避免和同為字串的 package_id 放反
-        now (int): 現在時間（UTC 整數秒），同時是到期判斷與 updated_at 用的時間；只能用關鍵字傳入
-
-    Returns:
-        dict: 已寫入 S3 的失敗打包文件
-
-    Raises:
-        TypeError: package 不是 dict，或 now 不是整數（布林值不算整數）時，什麼都沒有寫入
-        ValueError: 打包不是「處理中而且已到期限」時，什麼都沒有寫入；etag 是空的時也會拋出（由儲存層檢查），同樣什麼都沒有寫入
-        repository.ConditionalWriteConflict: 打包在讀取之後已被別人更新，文件保持別人更新後的樣子，不會被覆蓋，也沒有印紀錄
+        package (dict): 打包文件，只取它的 job_id
     """
-    if not _deadline_reached(package, now):
-        raise ValueError("打包還沒到期限，或已不是處理中，不能收斂成失敗")
-
     deadline_code = int(error_codes.PackagingErrorCode.DEADLINE_EXCEEDED)
-
-    settled = dict(package)
-    settled["status"] = PackageStatus.FAILED
-    settled["result"] = {"error": error_codes.packaging_failure_message(deadline_code)}
-    settled["updated_at"] = now
-    repository.write_package_if_match(package_id, settled, etag)
-
-    # 寫入成功才印紀錄：被搶先的那一次沒有把打包收斂成失敗，不能先宣告失敗。不受 DEBUG_MODE 影響，一定會印出
     helper.log_event(
         {
             "event": _PACKAGE_FAILED_EVENT,
@@ -367,6 +342,66 @@ def _settle_expired_package(package_id: str, package: dict, *, etag: str, now: i
             "error_meaning": error_codes.packaging_error_meaning(deadline_code),
         }
     )
+
+
+def _settled_by_this_caller(package: dict, settlement_token: str) -> bool:
+    """判斷一份打包文件是不是這個呼叫端先前已經收斂的
+
+    收斂的條件寫入可能其實已經成功、回應卻逾時或中斷，SDK 重送同一個請求時 ETag 已被自己改掉而被判成條件衝突，
+    重讀看到的就是自己剛寫入的失敗。只看收斂代號，不比對內容：同一秒收斂的兩個呼叫端，其他欄位會逐字相同。
+
+    Args:
+        package (dict): 讀到的打包文件
+        settlement_token (str): 這個呼叫端的收斂代號
+
+    Returns:
+        bool: 狀態是失敗而且收斂代號相同時為 True
+    """
+    return package.get("status") == PackageStatus.FAILED and package.get("settlement_token") == settlement_token
+
+
+def _settle_expired_package(package_id: str, package: dict, *, etag: str, now: int, settlement_token: str) -> dict:
+    """把讀到的、已到期限的處理中打包收斂成失敗：以讀取時的 ETag 條件寫入，成功後才印一行 package_failed
+
+    寫入的文件是讀到的打包文件複製一份，只改四個欄位：狀態改成失敗、結果改成逾時的固定訊息（錯誤代碼 1004）、
+    updated_at 改成現在時間、settlement_token 寫成呼叫端的收斂代號；其他欄位（包括之後加進打包文件的欄位）原樣保留。
+    條件寫入被拒絕時（打包在讀取之後已被更新，例如 worker 已經寫入結果，或已被刪除）不印紀錄，
+    讓 ConditionalWriteConflict 往外拋，由呼叫端的重試迴圈重讀重判。寫入其實成功、只是沒收到回應時也會走到這裡，
+    呼叫端重讀後以 _settled_by_this_caller 認出來，再補印那一行。
+
+    仍會漏印的情況有兩種：第三次嘗試的寫入其實成功、卻沒收到回應，迴圈已經用完，不會再讀；
+    或寫入其實成功，但連線中斷讓這次呼叫以錯誤結束（worker 會再認領或再保存一次，兩次都出錯才會漏）。
+    打包還沒到期限就呼叫它是呼叫端寫錯，會直接拋出 ValueError，不會把還在處理中的打包寫成失敗。
+
+    Args:
+        package_id (str): 打包任務 ID
+        package (dict): 讀到的打包文件，必須是處理中而且已到期限（_deadline_reached 為真）
+        etag (str): 讀取這份打包文件時取得的 ETag；只能用關鍵字傳入，避免和同為字串的 package_id 放反
+        now (int): 現在時間（UTC 整數秒），同時是到期判斷與 updated_at 用的時間；只能用關鍵字傳入
+        settlement_token (str): 呼叫端的收斂代號，寫進打包文件，讓呼叫端之後認得出是自己收斂的；只能用關鍵字傳入
+
+    Returns:
+        dict: 已寫入 S3 的失敗打包文件
+
+    Raises:
+        TypeError: package 不是 dict，或 now 不是整數（布林值不算整數）時，什麼都沒有寫入
+        ValueError: 打包不是「處理中而且已到期限」時，什麼都沒有寫入；etag 是空的時也會拋出（由儲存層檢查），同樣什麼都沒有寫入
+        repository.ConditionalWriteConflict: 打包在讀取之後已被更新或刪除，文件保持更新後的樣子，不會被覆蓋，也沒有印紀錄
+    """
+    if not _deadline_reached(package, now):
+        raise ValueError("打包還沒到期限，或已不是處理中，不能收斂成失敗")
+
+    deadline_code = int(error_codes.PackagingErrorCode.DEADLINE_EXCEEDED)
+
+    settled = dict(package)
+    settled["status"] = PackageStatus.FAILED
+    settled["result"] = {"error": error_codes.packaging_failure_message(deadline_code)}
+    settled["updated_at"] = now
+    settled["settlement_token"] = settlement_token
+    repository.write_package_if_match(package_id, settled, etag)
+
+    # 寫入成功才印紀錄，不先宣告失敗；寫入其實成功、回應卻遺失時會先得到條件衝突，由呼叫端重讀後以收斂代號認出來再印
+    _log_deadline_exceeded(package_id, settled)
     return settled
 
 
@@ -392,6 +427,8 @@ def get_status(package_id: str) -> PackageView:
     讀到處理中、expires_at 是整數而且已到期限的打包時，先把它收斂成失敗（錯誤代碼 1004）再回答，
     這樣 worker 沒有結束打包（例如被系統停掉）時，使用者也不會一直看到處理中。收斂的寫入以讀取時的 ETag 條件寫入：
     被別人搶先（通常是 worker 剛寫入結果）就重讀重判，最多 _WRITE_ATTEMPTS 次，重讀到的通常已是 worker 的結果，照它回答。
+    每次查詢產生一個新的收斂代號，每次嘗試都用同一個：重讀到帶著自己代號的失敗打包，代表收斂其實已經寫入、只是沒收到回應，
+    補印那一行 package_failed 再回答；代號只用在這個判斷，不放進回應。
     次數用完仍被搶先時不拋錯，回答最後一次讀到的打包，下一次輪詢會再試；這和任務狀態查詢（回 503）不同，
     因為打包狀態由 Web 每 3 秒輪詢，回答處理中不會造成錯誤的結果，不必讓使用者看到錯誤。
     沒有整數 expires_at 的打包、狀態不是處理中的打包，都照存放的內容回答，不收斂。
@@ -405,19 +442,27 @@ def get_status(package_id: str) -> PackageView:
     Raises:
         PackageNotFoundError: 查不到這個打包任務時（包括收斂被搶先、重讀時打包已經不見）
     """
+    # 這次查詢的收斂代號：新產生的小寫 UUID 第 4 版，每次嘗試共用
+    settlement_token = str(uuid.uuid4())
     last_read = None
     for _ in range(_WRITE_ATTEMPTS):
         package, etag = repository.read_package_with_etag(package_id)
-        if not package:
+        if package is None:
             raise PackageNotFoundError(f"打包任務不存在: {package_id}")
         last_read = package
+
+        if _settled_by_this_caller(package, settlement_token):
+            _log_deadline_exceeded(package_id, package)
+            return _answer_with_package(package_id, package)
 
         now = int(time.time())
         if not _deadline_reached(package, now):
             return _answer_with_package(package_id, package)
 
         try:
-            settled = _settle_expired_package(package_id, package, etag=etag, now=now)
+            settled = _settle_expired_package(
+                package_id, package, etag=etag, now=now, settlement_token=settlement_token
+            )
         except repository.ConditionalWriteConflict:
             # 被別人搶先：這次的判斷已經過時，進下一次重讀重判
             continue
@@ -469,16 +514,19 @@ def claim_package(package_id: str, *, claim_token: str, request_id: str | None) 
 
     依讀到的打包文件，照下面的順序判斷（順序固定）：
     1. 打包文件不存在：回 PACKAGE_NOT_FOUND（不會憑空建立打包文件）
-    2. 狀態不是處理中：回 NOT_PROCESSING
-    3. expires_at 是整數而且已到期限：和狀態查詢收斂逾期打包是同一段（失敗、錯誤代碼 1004、印一行 package_failed），
-       收斂成功回 DEADLINE_PASSED
-    4. worker_claimed_at 已經有值：worker_claim_token 就是這次的代號，代表這次執行先前已經把認領寫進去
-       （例如寫入其實成功了、回應卻遺失，S3 SDK 重送時被判成條件衝突），回 CLAIMED、不再寫入；不是這次的代號回 ALREADY_CLAIMED
-    5. 其餘以讀取時的 ETag 條件寫入 worker_claimed_at、updated_at（同一個現在時間）、worker_claim_token 與 worker_request_id，
+    2. 狀態是失敗，而且 settlement_token 就是這次的代號：這次執行先前已經把它收斂，只是沒收到回應，
+       補印一行 package_failed，回 DEADLINE_PASSED
+    3. 狀態不是處理中：回 NOT_PROCESSING
+    4. expires_at 是整數而且已到期限：和狀態查詢收斂逾期打包是同一段（失敗、錯誤代碼 1004、印一行 package_failed），
+       收斂代號就是這次的認領代號，收斂成功回 DEADLINE_PASSED
+    5. worker_claimed_at 已經有值：worker_claim_token 就是這次的代號，代表這次執行先前已經把認領寫進去
+       （例如寫入其實成功了、回應卻遺失），回 CLAIMED、不再寫入；不是這次的代號回 ALREADY_CLAIMED
+    6. 其餘以讀取時的 ETag 條件寫入 worker_claimed_at、updated_at（同一個現在時間）、worker_claim_token 與 worker_request_id，
        其他欄位原樣保留，成功回 CLAIMED
 
-    條件寫入被搶先（打包在讀取之後被更新）就重讀重判，最多 _WRITE_ATTEMPTS 次，次數用完回 CLAIM_CONFLICT。
-    讀取或寫入遇到條件衝突以外的 S3 錯誤（例如 SlowDown）不攔截，原樣往外拋，讓呼叫端交給 Lambda 重試。
+    條件寫入被拒絕（打包在讀取之後被更新或刪除）就重讀重判，最多 _WRITE_ATTEMPTS 次，次數用完回 CLAIM_CONFLICT。
+    讀取或寫入遇到條件衝突以外的 S3 錯誤（例如 SlowDown）不攔截，原樣往外拋；呼叫端可以用同一個代號再認領一次，
+    第一次其實已經寫入時，第 2 點與第 5 點會認出來。
 
     Args:
         package_id (str): 打包任務 ID
@@ -504,13 +552,17 @@ def claim_package(package_id: str, *, claim_token: str, request_id: str | None) 
         if package is None:
             return PackageClaimOutcome.PACKAGE_NOT_FOUND
 
+        if _settled_by_this_caller(package, claim_token):
+            _log_deadline_exceeded(package_id, package)
+            return PackageClaimOutcome.DEADLINE_PASSED
+
         if package.get("status") != PackageStatus.PROCESSING:
             return PackageClaimOutcome.NOT_PROCESSING
 
         now = int(time.time())
         if _deadline_reached(package, now):
             try:
-                _settle_expired_package(package_id, package, etag=etag, now=now)
+                _settle_expired_package(package_id, package, etag=etag, now=now, settlement_token=claim_token)
             except repository.ConditionalWriteConflict:
                 # 被別人搶先：這次的判斷已經過時，進下一次重讀重判
                 continue
@@ -565,21 +617,24 @@ def store_worker_result(
 
     依讀到的打包文件，照下面的順序判斷（順序固定；和 claim_package 不同：不是處理中排在代號不符之前，已到期限排在代號不符之後）：
     1. 打包文件不存在：回 PACKAGE_NOT_FOUND（不會憑空建立打包文件）
-    2. 狀態不是處理中：認領代號就是這次的代號、而且保存的狀態與結果等於這次要寫的，代表這次執行先前已經寫入
-       （例如寫入其實成功了、回應卻遺失，S3 SDK 重送時被判成條件衝突），回 STORED、不再寫入；其餘一律回 NOT_PROCESSING
-       （已收斂或已有結果的打包不覆蓋）
-    3. worker_claim_token 不是這次的代號：回 CLAIM_MISMATCH
-    4. expires_at 是整數而且已到期限：和狀態查詢收斂逾期打包是同一段（失敗、錯誤代碼 1004、印一行 package_failed），
-       收斂成功回 DEADLINE_PASSED，所以期限之後不會出現 completed，不論期限之後有沒有人查詢過狀態
-    5. 其餘以讀取時的 ETag 條件寫入 status、result、updated_at（現在時間，整數秒），其他欄位（包括認領欄位）原樣保留，
+    2. 狀態是失敗，而且 settlement_token 就是這次的代號：這次執行先前已經把它收斂，只是沒收到回應，
+       補印一行 package_failed，回 DEADLINE_PASSED
+    3. 狀態不是處理中：認領代號就是這次的代號、而且保存的狀態與結果等於這次要寫的，代表這次執行先前已經寫入
+       （例如寫入其實成功了、回應卻遺失），回 STORED、不再寫入；其餘一律回 NOT_PROCESSING（已收斂或已有結果的打包不覆蓋）
+    4. worker_claim_token 不是這次的代號：回 CLAIM_MISMATCH
+    5. expires_at 是整數而且已到期限：和狀態查詢收斂逾期打包是同一段（失敗、錯誤代碼 1004、印一行 package_failed），
+       收斂代號就是這次的認領代號，收斂成功回 DEADLINE_PASSED。以判斷當下的時間為準：判斷時已到期限就不會存成 completed，
+       不論期限之後有沒有人查詢過狀態；判斷時還沒到、寫入在期限後一瞬間才到 S3 的，仍會存成 completed
+    6. 其餘以讀取時的 ETag 條件寫入 status、result、updated_at（現在時間，整數秒），其他欄位（包括認領欄位）原樣保留，
        成功回 STORED
 
-    條件寫入被搶先（打包在讀取之後被更新）就重讀重判，最多 _WRITE_ATTEMPTS 次，次數用完回 WRITE_CONFLICT。
-    讀取或寫入遇到條件衝突以外的 S3 錯誤（例如 SlowDown）不攔截，原樣往外拋。
-    結果是 DEADLINE_PASSED 時，這次呼叫已在第 4 步把打包收斂成 1004 的失敗；其餘不是 STORED 的結果，
-    打包文件維持判斷當下的樣子，沒有被這次執行改動。例外：第 4 步的條件寫入其實已寫進 S3、回應卻遺失時，
-    S3 SDK 重送會被判成條件衝突，重讀後回 NOT_PROCESSING，打包卻是這次呼叫收斂成 1004 的，而且沒有印 package_failed
-    （機率極低，記在 issue #208）。要不要記紀錄由呼叫端決定。
+    條件寫入被拒絕（打包在讀取之後被更新或刪除）就重讀重判，最多 _WRITE_ATTEMPTS 次，次數用完回 WRITE_CONFLICT。
+    讀取或寫入遇到條件衝突以外的 S3 錯誤（例如 SlowDown）不攔截，原樣往外拋；呼叫端可以用同一組內容再保存一次，
+    第一次其實已經寫入時，第 2 點與第 3 點會認出來。
+    結果是 DEADLINE_PASSED 時，這次執行已把打包收斂成 1004 的失敗；其餘不是 STORED 的結果，
+    打包文件維持判斷當下的樣子，沒有被這次執行改動。例外：第三次嘗試的寫入其實成功、卻沒收到回應時回 WRITE_CONFLICT，
+    打包卻是這次執行寫入的；寫入的若是收斂，也不會有那一行 package_failed（見 _settle_expired_package）。
+    要不要記紀錄由呼叫端決定。
 
     Args:
         package_id (str): 打包任務 ID
@@ -609,6 +664,10 @@ def store_worker_result(
         if package is None:
             return PackageResultOutcome.PACKAGE_NOT_FOUND
 
+        if _settled_by_this_caller(package, claim_token):
+            _log_deadline_exceeded(package_id, package)
+            return PackageResultOutcome.DEADLINE_PASSED
+
         if package.get("status") != PackageStatus.PROCESSING:
             if _stored_by_this_run(package, claim_token, status, result):
                 return PackageResultOutcome.STORED
@@ -620,7 +679,7 @@ def store_worker_result(
         now = int(time.time())
         if _deadline_reached(package, now):
             try:
-                _settle_expired_package(package_id, package, etag=etag, now=now)
+                _settle_expired_package(package_id, package, etag=etag, now=now, settlement_token=claim_token)
             except repository.ConditionalWriteConflict:
                 # 被別人搶先：這次的判斷已經過時，進下一次重讀重判
                 continue

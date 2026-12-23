@@ -92,6 +92,22 @@ class LogEventTests(unittest.TestCase):
         self.assertEqual(json.loads(output), entry)
         self.assertEqual(helper.get_logs()[-1]["job_id"], "\ud800")
 
+    def test_a_high_surrogate_followed_by_a_low_one_is_read_back_as_one_character(self):
+        """高位代理字元緊接著低位代理字元（兩個各自無法編碼的字元）：照樣印出剛好一行、不拋錯，但解析後會合成一個字元
+
+        這是「解析後等於原本的值」唯一的例外：JSON 以 \\ud83d\\ude00 表示一個表情符號，兩種寫法的文字完全相同。
+        收進 log list 的仍是原本的兩個字元。
+        """
+        pair = "\ud83d" + "\ude00"
+        self.assertEqual(len(pair), 2)
+
+        output = self.log_event_on_strict_utf8_stdout({"event": "sample", "job_id": pair})
+
+        self.assertEqual(output.count("\n"), 1)
+        self.assertIn("\\ud83d\\ude00", output)
+        self.assertEqual(json.loads(output)["job_id"], "\U0001f600")
+        self.assertEqual(helper.get_logs()[-1]["job_id"], pair)
+
     def test_keeps_chinese_and_korean_unescaped_next_to_an_escaped_surrogate(self):
         """同一行裡有中文、韓文時原樣保留，只有落單的代理字元被跳脫成 \\ud800"""
         entry = {"event": "sample", "host": "한글.example", "note": "中文", "job_id": "\ud800"}

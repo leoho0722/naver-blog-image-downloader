@@ -20,6 +20,8 @@ save_extraction_log
   取代舊的 log、代號不符與任務不存在時不寫入，S3 錯誤不攔截，而且這個操作的錯誤不印 job_result_ignored、job_result_failed
 - 無法辨識的寫入請求（UnrecognizedWriteRequestsTest）：欄位缺少或格式不對，回 bad_request，沒有任何 S3 與 Lambda 呼叫；
   op 是 complete 或 fail 時另外印一行 reason 為 bad_request 的 job_result_ignored
+- 讀取之後任務文件消失（MissingJobAfterReadTest）：寫入之前任務文件被刪除（S3 回 NoSuchKey）時重新判斷，
+  認領回 not_found、狀態查詢回 404、重送會重新建立任務；儲存桶不存在（NoSuchBucket）仍以函式錯誤結束
 - 其他例外（UnexpectedErrorTest）：S3 的 AccessDenied 這類規則以外的錯誤不攔截，讓這次呼叫以函式錯誤結束；
   只有 complete 與 fail 在例外往外拋之前印一行 job_result_failed，其他操作不印
 
@@ -3736,6 +3738,92 @@ class UnrecognizedWriteRequestsTest(WriteOperationTestCase):
         for case_name, event, logged in EXTRA_RESULT_UNRECOGNIZED_EVENTS:
             with self.subTest(case_name=case_name):
                 self.assert_bad_request(event, logged)
+
+
+class MissingJobAfterReadTest(WriteOperationTestCase):
+    """讀取之後、寫入之前任務文件被刪除：和條件衝突一樣重新判斷，得到和任務從來不存在時相同的結果"""
+
+    def arrange_deletion_before_the_write(self, stored_job: dict, now: int) -> Backend:
+        """保存一個任務並固定時間；第一次條件寫入送出之前刪除任務文件，所以那次寫入得到 NoSuchKey
+
+        Args:
+            stored_job: 事先保存的任務文件
+            now: 現在時間（UTC 秒）
+        """
+        backend, _ = self.arrange(stored_job, now)
+        deleted: list[bool] = []
+
+        def delete_the_job(fake_s3, operation, key, params, call_number):
+            """只在第一次帶 IfMatch 的寫入之前刪除任務文件"""
+            if operation == "put_object" and "IfMatch" in params and not deleted:
+                deleted.append(True)
+                fake_s3.delete(key)
+
+        backend.s3.before_operation = delete_the_job
+        return backend
+
+    def assert_the_first_write_met_a_deleted_job(self, backend: Backend) -> None:
+        """確認第一次寫入真的帶著讀到的 ETag，也就是這次測試走到了「讀取之後才被刪除」這條路"""
+        self.assertIn("IfMatch", backend.s3.calls_to("put_object", job_key(AI_JOB_ID))[0].params)
+
+    # spectra-scenario: backend-job-service / 寫入時任務文件已被刪除
+    # spectra-scenario: backend-job-service / 寫入時任務文件已被刪除 / 各請求的結果
+    def test_claim_reports_not_found(self):
+        """認領一個還沒有到期限的任務：回 not_found，和任務從來不存在時相同，任務文件沒有被重新建立"""
+        backend = self.arrange_deletion_before_the_write(build_ai_job(), DISPATCH_NOW)
+
+        result = self.call_job_service(claim_event())
+
+        self.assert_error_result(result, error_result("not_found", NOT_FOUND_MESSAGE))
+        self.assert_the_first_write_met_a_deleted_job(backend)
+        self.assertEqual(backend.s3.keys(), [])
+
+    # spectra-scenario: backend-job-service / 寫入時任務文件已被刪除
+    # spectra-scenario: backend-job-service / 寫入時任務文件已被刪除 / 各請求的結果
+    def test_status_query_answers_404(self):
+        """狀態查詢要收斂已過期限的任務：回 HTTP 404 與任務不存在的訊息，任務文件沒有被重新建立"""
+        backend = self.arrange_deletion_before_the_write(build_ai_job(), PAST_DEADLINE)
+        event = api_request(
+            None,
+            path=f"/api/jobs/{AI_JOB_ID}",
+            method="GET",
+            route_key="GET /api/jobs/{job_id}",
+            path_parameters={"job_id": AI_JOB_ID},
+        )
+
+        response = self.call_job_service(event)
+
+        self.assertEqual(response["statusCode"], 404)
+        self.assertEqual(response_body(response), {"error": NOT_FOUND_MESSAGE})
+        self.assert_the_first_write_met_a_deleted_job(backend)
+        self.assertEqual(backend.s3.keys(), [])
+
+    # spectra-scenario: backend-job-service / 寫入時任務文件已被刪除
+    # spectra-scenario: backend-job-service / 寫入時任務文件已被刪除 / 各請求的結果
+    def test_replay_creates_the_job_again(self):
+        """重送同一個提交，保存的任務已過期限、沒有受理：重新建立一個處理中的任務，並請呼叫端派送 worker"""
+        backend = self.arrange_deletion_before_the_write(build_ai_job(), PAST_DEADLINE)
+
+        result = self.call_job_service(create_event())
+
+        self.assertEqual((result["ok"], result["created"], result["next"]), (True, True, "dispatch"))
+        self.assert_the_first_write_met_a_deleted_job(backend)
+        self.assertEqual(
+            backend.s3.read_json(job_key(AI_JOB_ID)),
+            build_ai_job(created_at=PAST_DEADLINE, expires_at=PAST_DEADLINE + 480),
+        )
+
+    # spectra-scenario: backend-job-service / 儲存桶不存在時照舊以錯誤結束
+    def test_a_missing_bucket_is_still_an_error(self):
+        """寫入認領時 S3 回 NoSuchBucket：代表設定有問題，不當成任務不存在，這次呼叫以那個錯誤結束，也不重試"""
+        backend, _ = self.arrange(build_ai_job(), DISPATCH_NOW)
+        backend.s3.fail("put_object", job_key(AI_JOB_ID), "NoSuchBucket", 404)
+
+        with self.assertRaises(ClientError) as raised:
+            self.call_job_service(claim_event())
+
+        self.assertEqual(raised.exception.response["Error"]["Code"], "NoSuchBucket")
+        self.assertEqual(len(backend.s3.calls_to("put_object", job_key(AI_JOB_ID))), 1)
 
 
 class UnexpectedErrorTest(WriteOperationTestCase):
