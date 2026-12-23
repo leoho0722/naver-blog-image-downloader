@@ -384,6 +384,7 @@ def _read_article_photos(
                     return DownloadResult(0, 0, 0, [], [wait_error], elapsed)
 
                 img_elements = []
+                skipped_elements = []
                 if not timed_out:
                     # 額外等待確保所有圖片都載入
                     page.wait_for_timeout(500)
@@ -391,9 +392,6 @@ def _read_article_photos(
                     img_elements = frame.query_selector_all("img.se-image-resource.egjs-visible")
                     # 沒有 egjs-visible 標記的圖片不擷取，只記下數量，才看得出有沒有漏抓照片
                     skipped_elements = frame.query_selector_all("img.se-image-resource:not(.egjs-visible)")
-                    helper.debug_print(
-                        f"找到 {len(img_elements)} 張圖片，另有 {len(skipped_elements)} 張沒有 egjs-visible 標記、不擷取"
-                    )
 
                 # 等待期間整個頁面可能被帶到別頁，mainFrame 因此被移除、網址停在舊值，所以判斷之前要重新取得
                 frame = page.frame(name="mainFrame") or page
@@ -405,6 +403,11 @@ def _read_article_photos(
                 if timed_out:
                     elapsed = helper.calculate_elapsed_time(start_time)
                     return DownloadResult(0, 0, 0, [], ["等待圖片元素超時"], elapsed)
+
+                # 確認框架仍停在這篇文章之後才記：已經離開的話，數到的是別頁的圖片，查日誌時會誤以為這篇文章漏抓照片
+                helper.debug_print(
+                    f"找到 {len(img_elements)} 張圖片，另有 {len(skipped_elements)} 張沒有 egjs-visible 標記、不擷取"
+                )
 
                 if not img_elements:
                     elapsed = helper.calculate_elapsed_time(start_time)

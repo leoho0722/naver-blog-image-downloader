@@ -37,7 +37,7 @@ _WORKER_SKIPPED_EVENT = "package_worker_skipped"
 _RESULT_IGNORED_EVENT = "package_result_ignored"
 
 # 打包用的暫存目錄名稱的開頭；清掉之前留下的目錄時也以它辨認，兩處必須相同
-_TEMP_DIR_PREFIX = "pkg_"
+_TEMPORARY_DIRECTORY_PREFIX = "pkg_"
 
 
 def _store_outcome(
@@ -132,15 +132,15 @@ def _remove_leftover_directories() -> None:
     # 環境變數 AWS_LAMBDA_FUNCTION_NAME 由 Lambda 設定，有值就代表在 Lambda 裡執行
     if not os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
         return
-    tmp_root = tempfile.gettempdir()
+    system_directory = tempfile.gettempdir()
     try:
-        names = os.listdir(tmp_root)
+        names = os.listdir(system_directory)
     except OSError as error:
         helper.debug_print(f"列不出暫存目錄（{type(error).__name__}），不清理之前留下的打包檔案")
         return
     for name in names:
-        path = os.path.join(tmp_root, name)
-        if not name.startswith(_TEMP_DIR_PREFIX) or not os.path.isdir(path):
+        path = os.path.join(system_directory, name)
+        if not name.startswith(_TEMPORARY_DIRECTORY_PREFIX) or not os.path.isdir(path):
             continue
         try:
             shutil.rmtree(path)
@@ -308,7 +308,7 @@ def handle_package_worker(event, context):
 
         # 先清掉之前被中止的打包留下的檔案，這次的 ZIP 才有完整的空間可用
         _remove_leftover_directories()
-        with tempfile.TemporaryDirectory(prefix=_TEMP_DIR_PREFIX) as tmp_dir:
+        with tempfile.TemporaryDirectory(prefix=_TEMPORARY_DIRECTORY_PREFIX) as tmp_dir:
             zip_path = os.path.join(tmp_dir, "images.zip")
             # 先開好 ZIP 再下載：每一批下載完就直接寫進 ZIP，暫存目錄裡不會有獨立的圖片檔，只有這一個 ZIP；
             # 離開 with 區塊時 ZIP 才會關閉，之後才讀得到它的大小

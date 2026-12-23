@@ -875,6 +875,20 @@ class UnmarkedPhotoLogTest(unittest.TestCase):
         messages = [entry.get("message") for entry in helper.get_logs()]
         self.assertEqual(messages.count("找到 2 張圖片，另有 3 張沒有 egjs-visible 標記、不擷取"), 1, messages)
 
+    # spectra-scenario: backend-photo-extraction / 離開這篇文章時不記照片數量
+    def test_do_not_record_the_counts_of_another_page(self):
+        """框架被帶到文章列表：查到的是列表的圖片，log 不寫數量，日誌查詢才不會誤以為這篇文章漏抓照片"""
+        helper.clear_logs()
+        self.addCleanup(helper.clear_logs)
+
+        result = run_extraction(
+            PageBehavior(image_elements=TWO_IMAGE_ELEMENTS, unmarked_image_count=3, frame_url=POST_LIST_URL)
+        )
+
+        self.assertEqual(result.errors, [ARTICLE_UNREADABLE_MESSAGE])
+        messages = [entry.get("message", "") for entry in helper.get_logs()]
+        self.assertEqual([message for message in messages if "egjs-visible" in message], [])
+
 
 class FailureCategoryTest(unittest.TestCase):
     """擷取結果寫進任務時，失敗種類只在有值的時候出現"""

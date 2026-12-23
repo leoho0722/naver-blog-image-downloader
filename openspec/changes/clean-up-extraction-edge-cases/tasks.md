@@ -35,7 +35,7 @@
   - `apps/backend/CLAUDE.md` 說明判斷之前要重新取得框架。
   - 驗證：新測試在修改之前失敗、之後通過；`test_extraction_result` 通過。
 - [x] 3.2 [after: 3.1] 實作需求「擷取記下沒有被選到的照片數量」，依設計「沒有被選到的照片寫進既有的 debug log」：
-  - 測試涵蓋「記下沒有被選到的照片」。
+  - 測試涵蓋「記下沒有被選到的照片」與「離開這篇文章時不記照片數量」。
   - `DownloadResult.image_urls` 的註解寫明依文章順序、已去重；失敗不去重的註解補上理由。
   - 驗證：同 3.1。
 - [x] 3.3 修改既有需求「The photo function runs only the extraction worker」的範例，`_async_worker` 是 `null` 時也會執行 worker。程式行為不變，測試已由 PR #232 加入：

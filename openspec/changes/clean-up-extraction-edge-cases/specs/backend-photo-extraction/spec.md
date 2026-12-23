@@ -434,10 +434,16 @@ Python 照片函式（`app.lambda_handler`）SHALL NOT 服務任何 API 路由�
 
 ### Requirement: 擷取記下沒有被選到的照片數量
 
-等到圖片元素之後，擷取函式 SHALL 以 `helper.debug_print` 記下一筆訊息，說明讀到的圖片元素數，以及同一個框架裡符合 `img.se-image-resource`、但沒有 class `egjs-visible` 的圖片元素數。後者不會被讀取，SHALL NOT 算進 `total_images`、`successful_downloads` 與 `failure_downloads`，也 SHALL NOT 加進 `errors`。
+等到圖片元素，而且確認框架仍停在這篇文章之後，擷取函式 SHALL 以 `helper.debug_print` 記下一筆訊息，說明讀到的圖片元素數，以及同一個框架裡符合 `img.se-image-resource`、但沒有 class `egjs-visible` 的圖片元素數。後者不會被讀取，SHALL NOT 算進 `total_images`、`successful_downloads` 與 `failure_downloads`，也 SHALL NOT 加進 `errors`。框架已經離開這篇文章時 SHALL NOT 記這筆訊息，因為數到的是別頁的圖片。
 
 #### Scenario: 記下沒有被選到的照片
 
 - **GIVEN** 框架裡有 2 個帶網址、有 `egjs-visible` 的圖片元素，另有 3 個沒有 `egjs-visible` 的 `img.se-image-resource`
 - **WHEN** 擷取函式讀取這篇文章
 - **THEN** `image_urls` 有 2 個照片網址、`total_images` 是 2、`errors` 是空的，收集的 log 有一筆訊息 `找到 2 張圖片，另有 3 張沒有 egjs-visible 標記、不擷取`
+
+#### Scenario: 離開這篇文章時不記照片數量
+
+- **GIVEN** 讀取照片的框架已經停在部落格的文章列表，裡面有 2 個有 `egjs-visible` 的圖片元素，另有 3 個沒有
+- **WHEN** 擷取函式讀取這篇文章
+- **THEN** `errors` 是 `["無法讀取這篇文章，請確認網址是否正確，或稍後再試。"]`，收集的 log 沒有寫出圖片數量的訊息

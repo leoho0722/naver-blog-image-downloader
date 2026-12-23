@@ -225,7 +225,7 @@ def remove_dedicated_dir(path: str) -> int:
     return removed_bytes
 
 
-def remove_leftover_dedicated_dir() -> int:
+def remove_leftover_dedicated_directory() -> int:
     """刪除前一次呼叫留下的專用暫存目錄，只在 Lambda 裡做；Lambda 以外的目錄是別的擷取正在用的，不刪
 
     Returns:
@@ -472,7 +472,7 @@ def clean_up_and_report(job_id: str, phase: str) -> dict[str, Any]:
             stopped_processes、tmp_used_bytes、tmp_free_bytes、largest_tmp_entries
     """
     stopped_processes = _attempt("停止留下的瀏覽器行程", phase, stop_leftover_browsers)
-    removed_dir_bytes = _attempt("刪除專用暫存目錄", phase, remove_leftover_dedicated_dir)
+    removed_dir_bytes = _attempt("刪除專用暫存目錄", phase, remove_leftover_dedicated_directory)
     removed_cores = _attempt("刪除 core dump 檔案", phase, remove_core_dumps)
     removed_core_bytes, removed_core_count = removed_cores if removed_cores is not None else (None, None)
     # 兩步各自刪掉的大小；失敗（None）的那一步不計入，兩步都失敗才讓 removed_bytes 是 None

@@ -838,7 +838,7 @@ class CleanupFlowTest(unittest.TestCase):
         core_dump = Path(self.tmp_root, CORE_DUMP_NAME)
         core_dump.write_bytes(b"c" * CORE_DUMP_BYTES)
         failure = OSError("測試用的失敗")
-        with mock.patch.object(self.browser_cleanup, "remove_leftover_dedicated_dir", side_effect=failure):
+        with mock.patch.object(self.browser_cleanup, "remove_leftover_dedicated_directory", side_effect=failure):
             output = self.run_worker()
 
         records = self.resource_records(output)
