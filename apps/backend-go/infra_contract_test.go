@@ -327,14 +327,14 @@ func invokePermissionPath(t *testing.T, template yamlNode, permissionID string) 
 	return "/" + strings.Join(segments[3:], "/")
 }
 
-// imageHostsValue 取出函式環境變數 envName (圖片主機清單的環境變數名稱，也就是 imageHostsEnvironmentName) 在模板裡寫的圖片主機清單 (逗號分隔的字面值)。
+// imageHostsValue 取出函式環境變數 environmentName (圖片主機清單的環境變數名稱，也就是 imageHostsEnvironmentName) 在模板裡寫的圖片主機清單 (逗號分隔的字面值)。
 // Go 函式與打包服務函式都沒有開關，兩個環境一律設定，所以值必須直接寫在同一行；
 // 寫成「!If」或其他內建函式 (代表又有條件才設定) 時讓測試失敗；找不到這個名稱 (被刪掉或只有名稱沒有值) 也讓測試失敗。
-func imageHostsValue(t *testing.T, variables yamlNode, envName string) string {
+func imageHostsValue(t *testing.T, variables yamlNode, environmentName string) string {
 	t.Helper()
-	value := variables.scalar(t, envName)
+	value := variables.scalar(t, environmentName)
 	if strings.HasPrefix(value, "!") {
-		t.Fatalf("%s 的 %s 寫成 %q，必須直接寫成圖片主機清單的字面值：兩個函式都沒有開關，不能用 !If 或其他內建函式", variables.path, envName, value)
+		t.Fatalf("%s 的 %s 寫成 %q，必須直接寫成圖片主機清單的字面值：兩個函式都沒有開關，不能用 !If 或其他內建函式", variables.path, environmentName, value)
 	}
 	return unquoteYAMLScalar(value)
 }

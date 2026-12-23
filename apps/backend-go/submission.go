@@ -183,7 +183,8 @@ func (s *Submitter) answerCreateError(jobID string, err error) events.APIGateway
 //     不呼叫任務服務，任務維持處理中，回可重試的 503。
 //   - 確定拒絕 (權限不足、函式不存在、請求無效)：這次才建立的任務呼叫任務服務的 reject_dispatch，依它回報的 next 回 500 或 202；
 //     重送 (created 是 false) 比照結果不明，不呼叫任務服務，任務維持處理中，回可重試的 503。
-//     重送代表先前至少有一次請求派送過，那次的事件可能已經送達 (只是沒記錄到)，這次的拒絕不能證明先前的也沒送達，和 Python 的一般任務相同。
+//     重送時先前可能已經派送過，那次的事件可能已經送達 (只是沒記錄到)，這次的拒絕不能證明先前的也沒送達，和 Python 的一般任務相同。
+//     第一次的 create 已寫入、但 Go 沒收到回應時，其實還沒派送過，這裡分不出來，也照這個規則處理。
 //
 // created 是 create 回報的「這次才建立任務」。
 func (s *Submitter) dispatchJob(ctx context.Context, jobID, invokedARN string, created bool) events.APIGatewayV2HTTPResponse {

@@ -176,7 +176,7 @@ type apiResponse struct {
 //   - 400：文章網址不合格 (請使用者換網址)，或事件版本、請求格式、Idempotency-Key 無效 (請使用者重新整理後再試)；
 //     每個 400 的 error 都是白話說明加上「（錯誤代碼：N）」，紀錄多帶 error_code 與 error_meaning，代碼定義見 SubmissionRequestErrorCode。
 //   - 404、405：API 路徑或 HTTP 方法不對 (不帶錯誤代碼)；405 另外帶 allow 標頭，值是 POST，告訴呼叫端可以用的方法。
-//   - 409：同一把 Idempotency-Key 已綁定其他文章或其他任務。
+//   - 409：同一把 Idempotency-Key 已綁定其他文章或其他任務，或任務服務回報的不符欄位是 Go 還不認得的值。
 //   - 503：解析器尚未就緒、暫時無法呼叫任務服務、整體時間用完、派送結果不明，或重送時派送被確定拒絕；可用同一把 Idempotency-Key 重試。
 //   - 500：任務已確定失敗 (例如第一次提交的派送被確定拒絕)，回傳已保存的錯誤說明。
 //
