@@ -10,7 +10,7 @@
  * 兩個 POST 提交與打包請求都會建立東西：提交帶 Idempotency-Key，結果不確定時以同一把鍵重送；
  * 打包請求不帶鍵，只送一次。兩個 GET 查詢不會改變伺服器狀態，結果不確定時一律自動重送。
  */
-import { apiGet, apiPost, IDEMPOTENCY_KEY_HEADER } from "./client";
+import { ApiError, apiGet, apiPost, IDEMPOTENCY_KEY_HEADER } from "./client";
 import type { JobStatusResponse, PackageResponse } from "./types";
 
 /** 提交一般任務的路徑，由任務服務處理。 */
@@ -24,6 +24,22 @@ const JOBS_PATH = "/api/jobs";
 
 /** 建立打包的路徑，同時是查詢打包進度的路徑前綴（後面接上編碼過的打包編號），由打包服務處理。 */
 const PACKAGES_PATH = "/api/packages";
+
+/**
+ * 把識別碼編碼成網址路徑的一段。
+ *
+ * 空字串、`.` 與 `..` 要直接丟錯，不能靠編碼處理，因為放進路徑之後會指到別的路徑：
+ * 空字串讓那一段路徑空白；encodeURIComponent 不會動 `.`，而瀏覽器把 `.` 與 `..`
+ * （包括編碼後的 `%2E`）當成同一層或上一層路徑。
+ * 識別碼都由後端產生（UUID），正常不會遇到。
+ * @param identifier 任務編號或打包編號。
+ */
+function encodePathSegment(identifier: string): string {
+  if (identifier === "" || identifier === "." || identifier === "..") {
+    throw new ApiError("識別碼不能是空字串、. 或 ..", "other");
+  }
+  return encodeURIComponent(identifier);
+}
 
 /**
  * 提交文章網址，建立一般任務並回傳任務編號。
@@ -67,7 +83,7 @@ export async function submitAiPhotoJob(blogUrl: string): Promise<string> {
 export async function checkJobStatus(
   jobId: string,
 ): Promise<JobStatusResponse> {
-  return apiGet<JobStatusResponse>(`${JOBS_PATH}/${encodeURIComponent(jobId)}`);
+  return apiGet<JobStatusResponse>(`${JOBS_PATH}/${encodePathSegment(jobId)}`);
 }
 
 /**
@@ -96,6 +112,6 @@ export async function checkPackageStatus(
   packageId: string,
 ): Promise<PackageResponse> {
   return apiGet<PackageResponse>(
-    `${PACKAGES_PATH}/${encodeURIComponent(packageId)}`,
+    `${PACKAGES_PATH}/${encodePathSegment(packageId)}`,
   );
 }
