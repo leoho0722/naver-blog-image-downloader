@@ -103,13 +103,26 @@ class SharedFileMatchesSpecTests(unittest.TestCase):
     """共用檔和 spec 一致：檔案等於產生器從 spec 產生的內容，本文裡也沒有真正的代理字元"""
 
     def test_the_shared_file_is_what_the_generator_produces(self):
-        """逐字元比對；不同時照 contracts/job/README.md 的指令重新產生，不要手改 JSON"""
+        """逐字元比對；不同時照 contracts/job/README.md 的指令重新產生，不要手改 JSON
+
+        先比主 spec，一致就通過，進行中的 change 寫到一半也不影響別的 PR；
+        不一致時才看 delta spec，解析不了的只列在失敗訊息裡。
+        """
         generator = load_generator()
         shared_file = SHARED_SUBMISSION_REQUEST_ERRORS_PATH.read_text(encoding="utf-8")
         main_spec, *delta_specs = source_spec_paths(generator)
-        if any(shared_file == generator.generate(path) for path in delta_specs):
+        main_content = generator.generate(main_spec)
+        if shared_file == main_content:
             return
-        self.assertEqual(shared_file, generator.generate(main_spec))
+        checked = []
+        for path in delta_specs:
+            try:
+                if shared_file == generator.generate(path):
+                    return
+                checked.append(f"{path}：內容不同")
+            except SystemExit as error:
+                checked.append(f"{path}：無法解析（{error}）")
+        self.assertEqual(shared_file, main_content, f"也和這些 delta spec 不一致：{checked}")
 
     def test_no_body_holds_a_real_surrogate(self):
         """本文只能有代理字元的跳脫寫法，不能有真正的代理字元，否則兩個後端讀到的不是同一段文字"""

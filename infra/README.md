@@ -1518,7 +1518,7 @@ ROLLBACK_TAG="<前一個 backend-v tag>"
   git archive "$ROLLBACK_TAG" infra | tar -x -C "$WORK_DIR"
 
   # 2. 找該版的映像：標籤是 <版號>-<commit 前 12 碼>
-  SHA12="$(git rev-parse --short=12 "${ROLLBACK_TAG}^{commit}")"
+  SHA12="$(git rev-parse "${ROLLBACK_TAG}^{commit}" | cut -c1-12)"
   DIGEST="$(aws ecr describe-images --repository-name "$PROD_REPOSITORY" \
     --image-ids "imageTag=${ROLLBACK_TAG#backend-v}-${SHA12}" --query 'imageDetails[0].imageDigest' --output text)"
 
@@ -1574,7 +1574,7 @@ ROLLBACK_TAG="<前一個 backend-go-v tag>"
 
   git archive "$ROLLBACK_TAG" infra | tar -x -C "$WORK_DIR"
 
-  SHA12="$(git rev-parse --short=12 "${ROLLBACK_TAG}^{commit}")"
+  SHA12="$(git rev-parse "${ROLLBACK_TAG}^{commit}" | cut -c1-12)"
   DIGEST="$(aws ecr describe-images --repository-name "$GO_REPOSITORY" \
     --image-ids "imageTag=${ROLLBACK_TAG#backend-go-v}-${SHA12}" --query 'imageDetails[0].imageDigest' --output text)"
 
