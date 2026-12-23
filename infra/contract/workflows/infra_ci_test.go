@@ -636,7 +636,7 @@ func TestInfraCIFormatAutofixNeedsFormat(t *testing.T) {
 // spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過
 // spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過 / 四個有自動修正的 CI
 // TestInfraCIAutofixRunsOnlyForSameRepositoryPullRequests 確認 format-autofix 的 if 限定 pull_request 與「PR 來自本 repo」
-// (沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit；
+// (沒有 ||，狀態函式只有一段 !cancelled() (檢查 job 失敗後仍會執行，run 被取消時不執行)，所以 push 到 main 與手動執行時不會推送修正 commit；
 // fork 的 PR 拿不到 App 的私鑰，GitHub 不把 secret 交給 fork 的 PR，修正推不回 fork，所以也不會執行、誤報「沒有設定 secret」)。
 func TestInfraCIAutofixRunsOnlyForSameRepositoryPullRequests(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)

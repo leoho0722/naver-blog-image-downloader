@@ -110,7 +110,7 @@ func TestWebCIPrivateKeyOnlyInAutofix(t *testing.T) {
 // spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過 / 四個有自動修正的 CI
 // TestWebCIAutofixRunsOnlyForSameRepositoryPullRequests 確認 format-autofix 的 if 限定 pull_request 與「PR 來自本 repo」：
 // 以 && 切開後有 github.event_name == 'pull_request' 與 github.event.pull_request.head.repo.full_name == github.repository 兩段，
-// 沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit，
+// 沒有 ||，狀態函式只有一段 !cancelled() (檢查 job 失敗後仍會執行，run 被取消時不執行)，所以 push 到 main 與手動執行時不會推送修正 commit，
 // fork 的 PR 拿不到 App 的私鑰 (GitHub 不會把 secret 交給 fork 的 PR)，也不會執行這個 job、誤報「沒有設定 secret」。
 func TestWebCIAutofixRunsOnlyForSameRepositoryPullRequests(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCIFile)

@@ -667,7 +667,7 @@ func TestPlatformCDSkipsPublishedVersion(t *testing.T) {
 	requireMainComparisonOnlyWhenNotSkipping(t, mustStepByID(t, steps["build"], "build", "version"))
 }
 
-// TestPlatformCDPathsCoverPlatformDirectory 確認 infra/platform 底下的每個檔案都列在 Release Notes 的路徑裡，版號檔以外的也都列在略過說明的路徑裡：
+// TestPlatformCDPathsCoverPlatformDirectory 確認 infra/platform 底下的每個檔案 (「.」開頭的除外) 都列在 Release Notes 的路徑裡，版號檔以外的也都列在略過說明的路徑裡：
 // 兩份清單逐一列出檔案，不列整個資料夾，新增模板卻忘了加進清單時，這個測試會失敗。
 func TestPlatformCDPathsCoverPlatformDirectory(t *testing.T) {
 	directory, err := contract.RepoPath(platformTemplateDirectory)
@@ -684,6 +684,10 @@ func TestPlatformCDPathsCoverPlatformDirectory(t *testing.T) {
 		t.Fatalf("%s 底下沒有任何檔案，檢查會空轉", platformTemplateDirectory)
 	}
 	for _, entry := range entries {
+		// 「.」開頭的檔案不算：macOS 的 Finder 會留下沒有進版控的 .DS_Store，不應該讓本機的測試失敗
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
 		path := platformTemplateDirectory + "/" + entry.Name()
 		if !slices.Contains(notes, path) {
 			t.Errorf("%s 沒有列在 release_notes_paths：它的變更不會進入 Release Notes", path)
