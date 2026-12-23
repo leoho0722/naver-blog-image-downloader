@@ -20,7 +20,7 @@
 | 在測試環境試我的分支 | CI／CD 與一致性檢查（Deploy Test）、本機部署測試環境 |
 | 從零建立測試環境，或重新給定測試的受保護值 | 本機部署測試環境 |
 | 發版前確認該做哪些事 | 發版檢查清單 |
-| 查被丟掉的付費結果、打包為什麼失敗、呼叫任務服務花多久，或很多文章同時讀不到 | 日常觀察 |
+| 查被丟掉的付費結果、打包為什麼失敗、呼叫任務服務花多久、有沒有漏抓照片，或很多文章同時讀不到 | 日常觀察 |
 | 正式環境部署成功但功能壞了，或想知道最早能退回到哪個版本 | 回復與緊急程序（含「回復的下限」） |
 | 正式的 AI 解析讓模型費用失控，要立刻或長期關掉 | 回復與緊急程序（AI 費用的緊急關閉） |
 | 第一次建立正式的 `prod-ai-parser`，或了解 Go 怎麼發版 | 本機操作正式環境與帳戶基礎 stack（首次建立 `prod-ai-parser`）、CI／CD 與一致性檢查（Backend Go CD、三條發版線的部署順序） |
@@ -1973,6 +1973,32 @@ filter event = "dispatch_failure"
   - 換了文章網址的形式：照 `apps/backend/CLAUDE.md` 的「文章網址規則」更新共用的規則。
 
   兩種都要在映像裡跑過真實瀏覽器的測試（指令見 `apps/backend/CLAUDE.md`）再發版。要先恢復服務時，照「緊急回復（Python）」退回 3.2.0 以前的映像；那一版沒有主機限制，看不到的文章也會回傳文章列表的照片，只當作暫時的措施。
+
+### 漏抓照片，或擷取仍寫出 core dump
+
+後端 3.2.1 起，在照片函式的日誌群組查：
+
+- **有照片沒有被擷取的任務**：擷取只讀有可見標記（`egjs-visible`）的圖片，沒有標記的只記下數量。查詢列出有這種圖片的擷取：
+
+  ```text
+  filter @message like /張沒有 egjs-visible 標記、不擷取/
+  | parse @message "找到 * 張圖片，另有 * 張沒有" as found_photos, skipped_photos
+  | filter skipped_photos > 0
+  | fields @timestamp, @logStream, found_photos, skipped_photos
+  | sort @timestamp desc
+  ```
+
+  這一行是 debug 訊息，沒有任務 ID：在同一個 log stream 往前找最近的「Worker 開始處理任務」，就是這個任務。整篇文章的圖片都沒有標記時不會有這一行，任務會以「等待圖片元素超時」失敗。偶爾一兩張可能是文章裡的裝飾圖；很多文章都有、張數又多時，代表 Naver 改了頁面，要更新 `apps/backend/src/extraction/naver.py` 的選擇器。
+
+- **擷取之後仍寫出 core dump 的任務**：瀏覽器啟動時已經關掉 core dump，正常不會有任何結果。有結果代表瀏覽器當掉，而且關閉的設定沒有生效；一個檔案實測佔約 260 MB，會佔用 `/tmp`：
+
+  ```text
+  filter event = "extraction_resources" and phase = "end" and removed_core_dumps > 0
+  | fields @timestamp, job_id, removed_core_dumps, removed_bytes
+  | sort @timestamp desc
+  ```
+
+  只看 `phase` 是 `end` 的紀錄：`start` 那一行刪掉的，是更早的呼叫留下的檔案。
 
 ### 打包為什麼失敗或被略過
 

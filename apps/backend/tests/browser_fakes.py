@@ -1,10 +1,13 @@
 """擷取測試共用的假 Playwright（Playwright 是擷取時用來開瀏覽器的工具）：取代 extraction.naver 的 sync_playwright，讓測試能直接呼叫 download_images_from_naver_blog，不必真的開瀏覽器。
 
-這個檔案只用標準函式庫，刻意不匯入後端的任何模組；把假的 sync_playwright 換進 extraction.naver 的工作，由各個測試自己用 mock 完成。目前由 test_browser_cleanup.py 與 test_extraction_result.py 使用。
+這個檔案只用標準函式庫，刻意不匯入後端的任何模組；把假的 sync_playwright 換進 extraction.naver 的工作，由各個測試自己用 mock 完成。目前由 test_browser_cleanup.py、test_extraction_result.py 與 test_unavailable_article_flow.py 使用。
 
 頁面上發生的事（請求失敗、收到回應、跳出提示視窗）在 PageBehavior 裡以 FailedRequest、PageResponse 與 PageDialog 描述；
 假頁面在「開啟頁面時」或「等待圖片時」把它們換成假的請求、回應或提示視窗，交給擷取程式以 on(...) 登記的處理函式。
 和真正的 Playwright 一樣，處理函式拋出的例外會從當下的呼叫（goto 或等待圖片）往外拋。
+
+讀取照片的途中，整個頁面可能被帶到別頁（PageBehavior.page_leaves_to）：讀圖片的框架會被移除，page.frame() 之後找不到它，
+而先前拿到的框架物件停在舊網址。離開的時機見 DepartureMoment。
 
 擷取之後要檢查的東西，從 FakeSyncPlaywright 一路往下找：launch_options（啟動參數）、browsers、contexts、pages、dialogs。
 """
@@ -26,6 +29,15 @@ class FrameKind(enum.Enum):
     CHILD = "child"
     # 讀取所屬框架時會拋出例外；真正的 Playwright 在框架還沒建立時就是這樣（例如另開視窗的第一個請求）
     UNREADABLE = "unreadable"
+
+
+class DepartureMoment(enum.Enum):
+    """整個頁面被帶到別頁的時機"""
+
+    # 等圖片元素的期間就離開：等待結束時（不論成功、逾時或出錯），網址已經更新
+    DURING_IMAGE_WAIT = "during_image_wait"
+    # 等待或查詢圖片元素先出錯，之後的固定等待（page.wait_for_timeout）期間網址才更新；瀏覽器先關閉的話就不會更新
+    AFTER_IMAGE_ERROR = "after_image_error"
 
 
 @dataclass(frozen=True)
@@ -86,6 +98,14 @@ class PageBehavior:
     frame_url: str | None = None
     # 讀圖片的框架的頁面內容（HTML），frame.content() 會回傳它
     frame_content: str = ""
+    # 框架裡符合 img.se-image-resource、但沒有 egjs-visible 標記的圖片元素有幾個
+    unmarked_image_count: int = 0
+    # 讀取照片的途中，整個頁面被帶到哪個網址；None 代表沒有離開
+    page_leaves_to: str | None = None
+    # 整個頁面離開的時機，page_leaves_to 有設定時才有作用
+    page_leaves_at: DepartureMoment = DepartureMoment.DURING_IMAGE_WAIT
+    # 關閉瀏覽器時，讀圖片的框架會不會被移除；移除之後 page.frame() 找不到它，page.url 仍是最上層頁面的網址
+    frame_removed_on_close: bool = False
 
 
 class FakeRequest:
@@ -184,22 +204,33 @@ class FakeFrame:
         self.url = "about:blank"
         # 等待圖片元素的次數，測試用它確認擷取有沒有開始等圖片
         self.image_wait_count = 0
+        # 讀取框架內容（content()）的次數：真正的瀏覽器讀內容沒有逾時，測試用它確認擷取沒有在不該讀的時候讀
+        self.content_read_count = 0
 
     def wait_for_selector(self, *args: Any, **kwargs: Any) -> None:
         """模擬等待圖片元素出現：先送出安排好的事件，設定了錯誤就拋出，沒有設定就直接回傳；多餘的參數一律接受"""
         self.image_wait_count += 1
         self._page.emit_page_events(self.behavior.events_on_image_wait)
+        self._page.leave_at(DepartureMoment.DURING_IMAGE_WAIT)
         if self.behavior.image_wait_error is not None:
+            self._page.image_error_raised = True
             raise self.behavior.image_wait_error
 
-    def query_selector_all(self, *args: Any, **kwargs: Any) -> list[FakeElement]:
-        """模擬查詢所有圖片元素：設定了錯誤就拋出，否則回傳設定好的元素，沒設定時是空清單；多餘的參數一律接受"""
+    def query_selector_all(self, selector: str, *args: Any, **kwargs: Any) -> list[FakeElement]:
+        """模擬查詢圖片元素：設定了錯誤就拋出，否則回傳設定好的元素，沒設定時是空清單；多餘的參數一律接受
+
+        選擇器排除 egjs-visible 標記時，回傳的是沒有標記的圖片元素（數量由 unmarked_image_count 決定）。
+        """
         if self.behavior.image_query_error is not None:
+            self._page.image_error_raised = True
             raise self.behavior.image_query_error
+        if ":not(.egjs-visible)" in selector:
+            return [FakeElement({}) for _ in range(self.behavior.unmarked_image_count)]
         return [FakeElement(attributes) for attributes in self.behavior.image_elements]
 
     def content(self) -> str:
-        """模擬讀取框架的頁面內容：回傳設定好的 HTML"""
+        """模擬讀取框架的頁面內容：記下次數，回傳設定好的 HTML"""
+        self.content_read_count += 1
         return self.behavior.frame_content
 
 
@@ -215,8 +246,14 @@ class FakePage(FakeEventTarget):
         self._context = context
         # 最上層框架，和真正的 page.main_frame 相同；事件用它標示「請求來自最上層框架」
         self.main_frame = FakeFrame(behavior, self)
-        # 文章內容所在的 iframe（名稱是 mainFrame），不論用什麼名稱查都回傳它
+        # 文章內容所在的 iframe（名稱是 mainFrame），不論用什麼名稱查都回傳它；被移除之後這個物件還在，網址停在舊值
         self.article_frame = FakeFrame(behavior, self)
+        # 上面那個 iframe 是不是已經從頁面移除；移除之後 frame() 找不到它
+        self.article_frame_removed = False
+        # 等待或查詢圖片元素是不是已經出過錯，用來決定頁面何時離開（DepartureMoment.AFTER_IMAGE_ERROR）
+        self.image_error_raised = False
+        # 瀏覽器是不是已經關閉：關閉之後網址不會再更新
+        self.closed = False
         # 依序跳出過的提示視窗，測試用它檢查每一個都有關閉
         self.dialogs: list[FakeDialog] = []
         # 依序開啟過的網址，測試用它確認瀏覽器開啟的就是呼叫端交來的網址
@@ -248,15 +285,44 @@ class FakePage(FakeEventTarget):
         if self.behavior.goto_error is not None:
             raise self.behavior.goto_error
 
+    @property
+    def url(self) -> str:
+        """模擬 page.url：最上層框架目前的網址"""
+        return self.main_frame.url
+
+    def content(self) -> str:
+        """模擬 page.content()：文章都在 iframe 裡，最上層頁面沒有可以判斷的內容，所以是空的"""
+        return ""
+
+    def leave_at(self, moment: DepartureMoment) -> None:
+        """到了這個時機，而且設定的就是在這時離開：最上層頁面換成新的網址，讀圖片的框架被移除
+
+        Args:
+            moment: 目前是哪一個時機
+        """
+        if self.behavior.page_leaves_to is not None and self.behavior.page_leaves_at is moment:
+            self.main_frame.url = self.behavior.page_leaves_to
+            self.article_frame_removed = True
+
+    def close_with_browser(self) -> None:
+        """瀏覽器關閉時由它呼叫：頁面跟著關閉，設定了 frame_removed_on_close 時移除讀圖片的框架"""
+        self.closed = True
+        if self.behavior.frame_removed_on_close:
+            self.article_frame_removed = True
+
     def wait_for_timeout(self, *args: Any, **kwargs: Any) -> None:
-        """模擬固定等待：不真的等；多餘的參數一律接受"""
+        """模擬固定等待：不真的等；圖片出過錯之後的等待，會讓延後離開的頁面更新網址；瀏覽器關閉之後呼叫會拋出例外"""
+        if self.closed:
+            raise RuntimeError("Target page, context or browser has been closed")
+        if self.image_error_raised:
+            self.leave_at(DepartureMoment.AFTER_IMAGE_ERROR)
 
     def wait_for_selector(self, *args: Any, **kwargs: Any) -> None:
         """模擬等待頁面上的元素（例如 mainFrame 的 iframe）：一律成功；多餘的參數一律接受"""
 
-    def frame(self, *args: Any, **kwargs: Any) -> FakeFrame:
-        """模擬依名稱取得框架：一律回傳文章內容所在的假框架；多餘的參數一律接受"""
-        return self.article_frame
+    def frame(self, *args: Any, **kwargs: Any) -> FakeFrame | None:
+        """模擬依名稱取得框架：回傳文章內容所在的假框架，已經被移除時是 None；多餘的參數一律接受"""
+        return None if self.article_frame_removed else self.article_frame
 
 
 class FakeBrowserContext(FakeEventTarget):
@@ -296,8 +362,11 @@ class FakeBrowser:
         return context
 
     def close(self, *args: Any, **kwargs: Any) -> None:
-        """模擬關閉瀏覽器：只記下呼叫次數；多餘的參數一律接受"""
+        """模擬關閉瀏覽器：記下呼叫次數，並讓開出的頁面跟著關閉；多餘的參數一律接受"""
         self.close_count += 1
+        for context in self.contexts:
+            for page in context.pages:
+                page.close_with_browser()
 
 
 class FakeChromium:

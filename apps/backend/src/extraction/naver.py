@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Iterator
 
-from playwright.sync_api import Playwright, sync_playwright
+from playwright.sync_api import Page, Playwright, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 import helper
@@ -38,9 +38,14 @@ from workers import ServiceCallFailure, ServiceThrottledError, worker
 # 和 Go 的 parserPublishReserve 相同，留這段時間把任務結果送給任務服務，並保存 log。
 _FINISH_RESERVE_SECONDS = 20
 
-# 主執行緒離開前，最多等已經開始的逾時處理幾秒（單位：秒）。
-# 完成期限比呼叫結束早 20 秒（_FINISH_RESERVE_SECONDS），等 10 秒之後還留 10 秒做結束後的清理與保存 log。
-_TIMEOUT_HANDLER_WAIT_SECONDS = 10
+# 主執行緒離開前，最多等已經開始的逾時處理到完成期限之後幾秒（單位：秒）；等不到就要它放棄剩下的步驟。
+# 逾時處理各步驟的上限合計約 10 秒，這裡多留 2 秒。完成期限比呼叫結束早 20 秒（_FINISH_RESERVE_SECONDS），
+# 所以等完之後還有 8 秒做結束後的清理與保存 log（最多 4 秒）；tests/test_extraction_deadline.py 會檢查這兩個關係。
+_TIMEOUT_HANDLER_WAIT_SECONDS = 12
+
+# 讀取照片途中出錯之後，等頁面的網址更新的毫秒數：換頁的錯誤可能比新的網址早到，
+# 而瀏覽器關閉之後網址就不會再更新，所以要先等一下，再判斷框架還在不在這篇文章
+_NAVIGATION_SETTLE_MILLISECONDS = 100
 
 # 略過任務時，在標準輸出印出的那一行紀錄的事件名稱，CloudWatch Logs Insights 可以用 event 欄位篩選
 _SKIPPED_EVENT = "extraction_skipped"
@@ -246,6 +251,30 @@ def _stop_for_unreadable_article(start_time: float) -> DownloadResult:
     return DownloadResult(0, 0, 0, [], [_ARTICLE_UNREADABLE_MESSAGE], helper.calculate_elapsed_time(start_time))
 
 
+def _left_article_after_error(page: Page, blog_url: str, missing_article: MissingArticleDetector) -> bool:
+    """讀取照片途中出錯之後，判斷是不是因為頁面或框架被帶離這篇文章；要在關閉瀏覽器之前呼叫
+
+    先等一小段時間讓網址更新，再重新取得讀圖片的框架：整個頁面離開時 mainFrame 會被移除，原本拿到的框架停在舊網址。
+    只有已經離開時，才判斷文章是不是不存在；還在這篇文章時不讀框架的內容，因為讀內容沒有逾時，頁面卡住時會一直等。
+
+    Args:
+        page (Page): 用來開啟文章的頁面
+        blog_url (str): 單篇文章的正規網址
+        missing_article (MissingArticleDetector): 已經離開時，讓它記下文章不存在的證據
+
+    Returns:
+        bool: 要讀取的框架已經不是這篇文章時為 True
+    """
+    # 頁面或瀏覽器已經關閉時等待會失敗，直接用現在的網址判斷
+    with contextlib.suppress(Exception):
+        page.wait_for_timeout(_NAVIGATION_SETTLE_MILLISECONDS)
+    current_frame = page.frame(name="mainFrame") or page
+    if is_article_url(current_frame.url, blog_url):
+        return False
+    missing_article.examine(current_frame)
+    return True
+
+
 def _read_article_photos(
     blog_url: str,
     blocked_navigations: browser_hosts.BlockedNavigationRecorder,
@@ -253,7 +282,7 @@ def _read_article_photos(
 ) -> DownloadResult:
     """開啟瀏覽器讀取一篇文章的照片網址，離開之前關閉瀏覽器並清掉暫存檔；任何錯誤都寫進結果，不往外拋
 
-    瀏覽器的暫存檔集中放在系統暫存目錄底下的專用目錄（browser_cleanup.DEDICATED_DIR_NAME）：
+    瀏覽器的暫存檔集中放在系統暫存目錄底下的專用目錄（browser_cleanup.prepare_dedicated_dir）：
     driver 啟動的當下 TMPDIR 指向它（同一段時間 core 檔案大小的 soft limit 也是 0，瀏覽器當掉不寫 core dump），
     啟動後都還原。瀏覽器啟動後，不論從哪條路徑離開（正常結束、提早 return、拋出例外）都會關閉，而且只關一次；
     離開 Playwright 之後，專用暫存目錄一定會被刪除。關閉與刪除失敗都只記 log，不影響擷取結果。
@@ -273,10 +302,14 @@ def _read_article_photos(
     start_time = helper.get_current_time()
     errors = []
     img_urls = []
-    # 讀不到可用網址的圖片元素數（沒有 data-lazy-src 與 src，或值不是以 http 開頭）
+    # 讀不到可用網址的圖片元素數（沒有 data-lazy-src 與 src，或值不是以 http 開頭）；沒有網址可以比對是不是同一張，所以不去重
     unusable_element_count = 0
     # 讀取圖片的框架；還沒開啟文章時是 None
     frame = None
+    # 這次擷取的專用暫存目錄；還沒建立時是 None
+    dedicated_dir = None
+    # 讀取途中出錯，而且在關閉瀏覽器之前確認過框架已經離開這篇文章
+    left_article = False
 
     try:
         # 專用暫存目錄要在 driver 啟動之前就建好；它的路徑也要在改 TMPDIR 之前就算好
@@ -331,37 +364,47 @@ def _read_article_photos(
 
                 helper.debug_print(f"使用 frame: {'mainFrame' if page.frame(name='mainFrame') else 'page'}")
 
-                # 等待圖片載入；等不到時先記下原因，下面還要看框架是不是仍停在這篇文章
-                wait_error = None
+                # 等待圖片載入；逾時的話先記下來，下面還要看框架是不是仍停在這篇文章
+                timed_out = False
                 try:
                     helper.debug_print("等待圖片元素載入...")
                     frame.wait_for_selector("img.se-image-resource.egjs-visible", timeout=10000)
                     helper.debug_print("圖片元素已載入")
                 except PlaywrightTimeoutError:
-                    wait_error = "等待圖片元素超時"
+                    timed_out = True
                 except Exception as e:
+                    if _left_article_after_error(page, blog_url, missing_article):
+                        return _stop_for_unreadable_article(start_time)
                     error_msg = str(e)
                     if "closed" in error_msg.lower():
                         wait_error = f"瀏覽器/頁面被關閉: {error_msg}"
                     else:
                         wait_error = f"載入圖片時發生錯誤: {error_msg}"
+                    elapsed = helper.calculate_elapsed_time(start_time)
+                    return DownloadResult(0, 0, 0, [], [wait_error], elapsed)
 
                 img_elements = []
-                if wait_error is None:
+                if not timed_out:
                     # 額外等待確保所有圖片都載入
                     page.wait_for_timeout(500)
 
                     img_elements = frame.query_selector_all("img.se-image-resource.egjs-visible")
-                    helper.debug_print(f"找到 {len(img_elements)} 張圖片")
+                    # 沒有 egjs-visible 標記的圖片不擷取，只記下數量，才看得出有沒有漏抓照片
+                    skipped_elements = frame.query_selector_all("img.se-image-resource:not(.egjs-visible)")
+                    helper.debug_print(
+                        f"找到 {len(img_elements)} 張圖片，另有 {len(skipped_elements)} 張沒有 egjs-visible 標記、不擷取"
+                    )
 
+                # 等待期間整個頁面可能被帶到別頁，mainFrame 因此被移除、網址停在舊值，所以判斷之前要重新取得
+                frame = page.frame(name="mainFrame") or page
                 missing_article.examine(frame)
                 # 查完圖片元素、讀出網址之前才確認：在查詢之前確認的話，框架可能在兩者之間被帶走，查到的就是別頁的圖片
                 if not is_article_url(frame.url, blog_url):
                     return _stop_for_unreadable_article(start_time)
 
-                if wait_error is not None:
+                if timed_out:
                     elapsed = helper.calculate_elapsed_time(start_time)
-                    return DownloadResult(0, 0, 0, [], [wait_error], elapsed)
+                    return DownloadResult(0, 0, 0, [], ["等待圖片元素超時"], elapsed)
 
                 if not img_elements:
                     elapsed = helper.calculate_elapsed_time(start_time)
@@ -386,6 +429,11 @@ def _read_article_photos(
 
                 # 依文章順序去重，保留每個網址第一次出現的位置（不依檔名重新排序）
                 img_urls = _dedup_urls(img_urls)
+            except Exception:
+                # 開啟文章之前就失敗（例如 goto）時照舊回原本的錯誤；之後的失敗可能是頁面被帶走，要在關閉瀏覽器之前判斷
+                if frame is not None:
+                    left_article = _left_article_after_error(page, blog_url, missing_article)
+                raise
             finally:
                 # 不論正常結束、提早 return 或拋出例外，都在這裡關閉瀏覽器，而且只關一次；
                 # 關閉本身失敗只記 log，不改變擷取結果
@@ -410,9 +458,9 @@ def _read_article_photos(
         )
 
     except Exception as e:
-        # 框架換頁的當下讀取圖片元素會拋出例外，這時要說明的是讀不到這篇文章，不是瀏覽器的英文訊息
-        if frame is not None and not is_article_url(frame.url, blog_url):
-            missing_article.examine(frame)
+        # 框架換頁的當下讀取圖片元素會拋出例外，這時要說明的是讀不到這篇文章，不是瀏覽器的英文訊息。
+        # 只用關閉瀏覽器之前的結論：關閉的過程可能把框架移除，這時再取得的會是最上層頁面
+        if left_article:
             return _stop_for_unreadable_article(start_time)
         elapsed = helper.calculate_elapsed_time(start_time)
         return DownloadResult(0, 0, 0, [], [str(e)], elapsed)
@@ -420,8 +468,9 @@ def _read_article_photos(
         # 瀏覽器與 driver 都已經結束（或根本沒啟動），把專用暫存目錄整個刪掉；
         # 刪除失敗只記 log，不改變擷取結果
         try:
-            removed_bytes = browser_cleanup.remove_dedicated_dir()
-            helper.debug_print(f"已刪除專用暫存目錄，共 {removed_bytes} 位元組")
+            if dedicated_dir is not None:
+                removed_bytes = browser_cleanup.remove_dedicated_dir(dedicated_dir)
+                helper.debug_print(f"已刪除專用暫存目錄，共 {removed_bytes} 位元組")
         except Exception as cleanup_error:
             helper.debug_print(f"刪除專用暫存目錄時發生錯誤: {cleanup_error}")
 
@@ -431,7 +480,7 @@ class _WriteClaim:
 
     鎖只用來保護「檢查並設定旗標」這一小段；取得之後向任務服務送出結果都不在鎖裡進行，
     所以主執行緒卡在擷取裡的時候，計時器仍然拿得到寫回權。
-    另外記下取得的是不是逾時處理，並讓主執行緒在離開前能等逾時處理做完。
+    另外記下取得的是不是逾時處理，讓主執行緒在離開前能等逾時處理做完；等不到時，讓逾時處理知道要放棄剩下的步驟。
     """
 
     def __init__(self):
@@ -444,6 +493,8 @@ class _WriteClaim:
         self._claimed_by_timeout = False
         # 逾時處理做完時 set（成功或失敗都會）；主執行緒離開前用它等逾時處理做完
         self._timeout_handling_done = threading.Event()
+        # 主執行緒等不到逾時處理做完、決定返回時 set；逾時處理看到它就不再做任何事
+        self._timeout_handling_abandoned = threading.Event()
 
     def claim(self, for_timeout: bool = False) -> bool:
         """嘗試取得寫回權，只有第一個呼叫的人拿得到
@@ -465,25 +516,40 @@ class _WriteClaim:
         """逾時處理做完時呼叫（不論成功或失敗），通知正在等它的主執行緒"""
         self._timeout_handling_done.set()
 
+    def timeout_handling_abandoned(self) -> bool:
+        """逾時處理在每一步之前，以及寫 debug 訊息之前呼叫：主執行緒是不是已經不再等它
+
+        為 True 時主執行緒可能已經返回，同一個執行環境可能正在處理下一次呼叫；
+        這時再停止行程，停掉的會是新任務的瀏覽器，再寫 log，會混進新任務的 log。
+
+        Returns:
+            bool: 主執行緒已經放棄等待時為 True，逾時處理要立刻結束
+        """
+        return self._timeout_handling_abandoned.is_set()
+
     def wait_for_timeout_handling(self, seconds: float) -> bool:
         """主執行緒離開前呼叫：確保逾時處理之後不會再開始，並等已經開始的逾時處理做完
 
         先把還沒有人取得的寫回權收起來（由主執行緒取得），逾時處理就不可能在主執行緒返回之後才開始；
-        如果逾時處理已經取得寫回權，最多等 seconds 秒讓它做完，否則它剩下的工作會延續到下一次呼叫。
+        如果逾時處理已經取得寫回權，最多等 seconds 秒讓它做完；等不到就宣告放棄（見 timeout_handling_abandoned），
+        它剩下的步驟才不會延續到下一次呼叫。
         不是由逾時處理取得寫回權時，什麼都不用等。
 
         Args:
             seconds (float): 最多等幾秒
 
         Returns:
-            bool: 沒有逾時處理要等，或它已經做完時為 True；等了 seconds 秒它還沒做完為 False
+            bool: 沒有逾時處理要等，或它已經做完時為 True；等了 seconds 秒它還沒做完、已宣告放棄時為 False
         """
         with self._lock:
             self._claimed = True
             timeout_handling_started = self._claimed_by_timeout
         if not timeout_handling_started:
             return True
-        return self._timeout_handling_done.wait(seconds)
+        finished = self._timeout_handling_done.wait(seconds)
+        if not finished:
+            self._timeout_handling_abandoned.set()
+        return finished
 
 
 def _finishing_deadline(claimed_job: dict, invocation_end: float) -> float:
@@ -554,12 +620,15 @@ def _mark_job_timed_out(job_id: str, claim_token: str, write_claim: _WriteClaim)
     沒有取得寫回權（主執行緒已經在送結果）就什麼都不做。取得之後依序做三件事（時間預算見設計「計時到期改送 timed_out」）：
     1. 送出帶 timed_out 的 fail：逾時結果由任務服務寫入，worker 不自己算；非同步呼叫，最多約 5 秒
     2. 停止瀏覽器行程（只在 Lambda 裡動作）：讓主執行緒卡住的 Playwright 呼叫，因為跟瀏覽器的連線中斷而結束；
-       只掃描行程表並送出停止訊號，估計不到 1 秒
+       只掃描行程表並送出停止訊號，以正式映像、1.2 個核心實測 20 次，最長 0.003 秒
     3. 保存目前收集到的 log：同步呼叫、只送一次，最多 4 秒。排在最後，保存的 log 才含有前兩步的紀錄
     第 1 步與第 2 步各自攔截例外、只記進 log（只記例外的類別名稱，不記訊息，因為訊息可能帶函式名稱），因為計時器執行緒裡拋出的例外沒有人接得到；
     其中一步失敗，仍會繼續做後面的步驟。第 1 步送出失敗時，主執行緒之後也不會再送結果，任務等期限收斂成逾時失敗。
     第 3 步失敗只印一行 extraction_log_not_saved（見 _save_extraction_log）。
-    做完（或三步都失敗）之後一定會通知寫回權，主執行緒離開前會等這個通知，最多等 _TIMEOUT_HANDLER_WAIT_SECONDS 秒。
+    做完（或三步都失敗）之後一定會通知寫回權，主執行緒離開前會等這個通知，最多等到完成期限之後 _TIMEOUT_HANDLER_WAIT_SECONDS 秒。
+    主執行緒等不下去而返回之後，同一個執行環境可能已經在處理下一次呼叫，所以每一步之前、停止每一個行程之前，
+    以及每一步結束之後寫 debug 訊息之前，都先確認有沒有被放棄，被放棄就立刻結束。已經送出的那個請求收不回來，
+    但它帶的是這個任務的 ID 與認領代號，不會改到別的任務。
 
     Args:
         job_id (str): 任務 ID
@@ -571,16 +640,27 @@ def _mark_job_timed_out(job_id: str, claim_token: str, write_claim: _WriteClaim)
 
     try:
         helper.debug_print(f"任務 {job_id} 擷取超過完成期限，任務標成失敗")
+        # 這一步結束之後要記的 debug 訊息；None 代表沒有要記的
+        message = None
         try:
             job_client.fail(job_id, claim_token, timed_out=True)
         except Exception as e:
-            helper.debug_print(f"任務 {job_id} 逾時後送出失敗狀態時發生錯誤: {type(e).__name__}")
+            message = f"任務 {job_id} 逾時後送出失敗狀態時發生錯誤: {type(e).__name__}"
+        if write_claim.timeout_handling_abandoned():
+            return
+        if message is not None:
+            helper.debug_print(message)
 
         try:
-            stopped_count = browser_cleanup.stop_leftover_browsers()
-            helper.debug_print(f"任務 {job_id} 逾時，已停止 {stopped_count} 個瀏覽器行程")
+            stopped_count = browser_cleanup.stop_leftover_browsers(
+                should_continue=lambda: not write_claim.timeout_handling_abandoned()
+            )
+            message = f"任務 {job_id} 逾時，已停止 {stopped_count} 個瀏覽器行程"
         except Exception as e:
-            helper.debug_print(f"任務 {job_id} 逾時後停止瀏覽器行程時發生錯誤: {type(e).__name__}")
+            message = f"任務 {job_id} 逾時後停止瀏覽器行程時發生錯誤: {type(e).__name__}"
+        if write_claim.timeout_handling_abandoned():
+            return
+        helper.debug_print(message)
 
         _save_extraction_log(job_id, claim_token)
     finally:
@@ -626,6 +706,31 @@ def _log_skipped(job_id: str, reason: str, error_code: str | None = None):
     helper.log_event(entry)
 
 
+def _stop_after_finishing_deadline(job_id: str, claim_token: str, finish_by: float) -> bool:
+    """完成期限已經過了的話，不擷取，把任務標成逾時失敗；開始擷取之前呼叫兩次：認領之後，以及啟動瀏覽器之前的清理做完之後
+
+    期限已過時依序印一行 extraction_skipped（finishing_deadline_passed）、送出帶 timed_out 的 fail，逾時結果由任務服務寫入。
+
+    Args:
+        job_id (str): 任務 ID
+        claim_token (str): 這次執行認領任務時用的認領代號
+        finish_by (float): 完成期限（UTC 秒），由 _finishing_deadline 算出
+
+    Returns:
+        bool: 期限已過、已經處理好時為 True，呼叫端不能再啟動瀏覽器；還沒過時為 False
+
+    Raises:
+        workers.ServiceCallFailure: Lambda 不接受這筆 fail；呼叫端會先保存 log 再讓例外往外拋
+    """
+    now = time.time()
+    if now < finish_by:
+        return False
+    helper.debug_print(f"任務 {job_id} 已超過完成期限（完成期限 {finish_by}，現在 {now}），不擷取，任務標成逾時失敗")
+    _log_skipped(job_id, _SKIP_REASON_FINISHING_DEADLINE_PASSED)
+    job_client.fail(job_id, claim_token, timed_out=True)
+    return True
+
+
 def _claim_job(job_id: str, claim_token: str, request_id: str) -> dict | None:
     """向任務服務認領任務，並依結果決定這次執行要不要繼續；比照 Go 的 claimJob
 
@@ -637,6 +742,8 @@ def _claim_job(job_id: str, claim_token: str, request_id: str) -> dict | None:
       reason 是 claim_refused 並帶 error_code，回傳 None，這次執行正常結束；不讓 Lambda 白白重送
     - 任務服務忙碌（unavailable，條件寫入連續被搶先），或被 Lambda 節流（這次呼叫沒有執行）：讓例外往外拋，不印 extraction_skipped，
       這次執行以錯誤結束，Lambda 重送事件是安全的
+    - 呼叫被確定拒絕（HTTP 400、403、404、413，例如沒有權限、函式不存在，見 ServiceCallFailure.is_definite_rejection）：
+      認領一定沒有執行，再認領一次結果也相同，所以直接讓例外往外拋，這次執行以錯誤結束，由 Lambda 重送事件
     - 其他呼叫失敗（函式錯誤、逾時、回應不是 JSON 物件或形狀不對、不認得的錯誤代號）：結果不明，任務服務可能已經寫入認領才失敗，
       所以以同一個認領代號與 request id 再認領一次（任務服務對同一個代號回已保存的任務，不會把自己擋成 already_claimed），
       再依第二次的結果照上面的規則處理；第二次又是這一類失敗就讓例外往外拋
@@ -655,7 +762,7 @@ def _claim_job(job_id: str, claim_token: str, request_id: str) -> dict | None:
     Raises:
         jobs.errors.JobConflictError: 任務服務回報 unavailable
         workers.ServiceThrottledError: 任務服務被節流
-        workers.ServiceCallFailure: 第二次認領也是結果不明的呼叫失敗
+        workers.ServiceCallFailure: 呼叫被確定拒絕，或第二次認領也是結果不明的呼叫失敗
     """
     try:
         try:
@@ -664,6 +771,8 @@ def _claim_job(job_id: str, claim_token: str, request_id: str) -> dict | None:
             # 被節流時這次呼叫沒有執行，任務服務沒有寫入任何東西，不必再試，交給 Lambda 重送
             raise
         except ServiceCallFailure as failure:
+            if failure.is_definite_rejection:
+                raise
             helper.debug_print(f"任務 {job_id} 認領的結果不明（{type(failure).__name__}），以同一個認領代號再認領一次")
             return job_client.claim(job_id, claim_token, request_id)
     except (JobNotFoundError, JobNotProcessingError):
@@ -755,12 +864,13 @@ def _extract_claimed_job(job_id: str, claim_token: str, claimed_job: dict, invoc
     2. 網址檢查：認領回來的任務的 blog_url（事件帶的網址一律不看）經 normalize_blog_url，不合格就不清理、不啟動瀏覽器、不擷取，
        印一行 extraction_rejected 並送出 fail（見 _reject_job_for_blog_url）；合格時交給擷取、也是瀏覽器第一個開啟的，
        是 normalize_blog_url 回傳的正規網址（一律是桌面版主機），不再用別的方式改寫
-    3. 清理並印出 start 資源紀錄，啟動背景計時器（到完成期限時，如果擷取還沒結束，由 _mark_job_timed_out
+    3. 清理並印出 start 資源紀錄；清理花掉的時間可能讓完成期限已經過了，所以再檢查一次，已過就照第 1 項處理、不啟動瀏覽器。
+       還沒過才啟動背景計時器（到完成期限時，如果擷取還沒結束，由 _mark_job_timed_out
        依序送 timed_out 的 fail、停止瀏覽器行程、保存 log）
     4. 擷取，並依結果送出 complete 或 fail（請求太大送不出時，改送內容很小的 fail，見 _publish_outcome）；
        主執行緒與計時器靠同一份寫回權決定誰送：先取得的一方送，另一方不送
-    5. 取消計時器；逾時處理如果已經開始，最多等 _TIMEOUT_HANDLER_WAIT_SECONDS 秒讓它做完，
-       免得它剩下的工作延續到同一個執行環境的下一次呼叫；再清理一次並印出 end 資源紀錄。
+    5. 取消計時器；逾時處理如果已經開始，最多等到完成期限之後 _TIMEOUT_HANDLER_WAIT_SECONDS 秒讓它做完，
+       等不到就要它放棄剩下的步驟，免得延續到同一個執行環境的下一次呼叫；再清理一次並印出 end 資源紀錄。
        只要做過第 3 步，這一步就一定會做
 
     網址通過檢查之前，worker 自己記的 log 都不放網址（它可能帶換行或其他控制字元，寫進 log 會偽造出多行紀錄）；
@@ -776,13 +886,7 @@ def _extract_claimed_job(job_id: str, claim_token: str, claimed_job: dict, invoc
         workers.ServiceCallFailure: Lambda 不接受 complete 或 fail（含請求太大時改送的 fail）
     """
     finish_by = _finishing_deadline(claimed_job, invocation_end)
-    now = time.time()
-    if now >= finish_by:
-        helper.debug_print(
-            f"任務 {job_id} 已超過完成期限（完成期限 {finish_by}，現在 {now}），不擷取，任務標成逾時失敗"
-        )
-        _log_skipped(job_id, _SKIP_REASON_FINISHING_DEADLINE_PASSED)
-        job_client.fail(job_id, claim_token, timed_out=True)
+    if _stop_after_finishing_deadline(job_id, claim_token, finish_by):
         return
 
     # 檢查認領回來的任務的網址：合格時是正規網址（https://blog.naver.com/<部落格 ID>/<文章編號>），之後交給擷取、讓瀏覽器開啟的就是這個值；
@@ -803,7 +907,10 @@ def _extract_claimed_job(job_id: str, claim_token: str, claimed_job: dict, invoc
     # 背景計時器；建立之前先維持 None，finally 才知道要不要取消
     timer = None
     try:
-        # 計時器要等的秒數：完成期限減去現在（清理花掉的時間也要扣）；完成期限已經過了的話就是 0，立刻觸發
+        if _stop_after_finishing_deadline(job_id, claim_token, finish_by):
+            return
+
+        # 計時器要等的秒數：完成期限減去現在（清理花掉的時間也要扣）；剛檢查完期限才到的話就是 0，立刻觸發
         wait_seconds = max(0.0, finish_by - time.time())
         timer = threading.Timer(wait_seconds, _mark_job_timed_out, args=(job_id, claim_token, write_claim))
         # 設成 daemon，行程結束時不必等它
@@ -823,9 +930,12 @@ def _extract_claimed_job(job_id: str, claim_token: str, claimed_job: dict, invoc
         # 放在 finally 裡，只要做過 start 清理，任何路徑都會做這一次
         if timer is not None:
             timer.cancel()
-        if not write_claim.wait_for_timeout_handling(_TIMEOUT_HANDLER_WAIT_SECONDS):
+        # 從完成期限起算，不從現在起算：擷取卡住時要等瀏覽器被停止才走到這裡，那時可能已經過了好幾秒
+        wait_until = finish_by + _TIMEOUT_HANDLER_WAIT_SECONDS
+        if not write_claim.wait_for_timeout_handling(max(0.0, wait_until - time.time())):
             helper.debug_print(
-                f"任務 {job_id} 的逾時處理超過 {_TIMEOUT_HANDLER_WAIT_SECONDS} 秒仍未結束，照常清理並保存 log"
+                f"任務 {job_id} 的逾時處理到完成期限之後 {_TIMEOUT_HANDLER_WAIT_SECONDS} 秒仍未結束，"
+                "放棄剩下的步驟，照常清理並保存 log"
             )
         browser_cleanup.clean_up_and_report(job_id, browser_cleanup.PHASE_END)
 

@@ -80,7 +80,8 @@ _READ_TIMEOUT_SECONDS = 15
 # 保存擷取 log 時，連上 Lambda 服務的逾時秒數：連不上就趕快放棄，保存 log 只是除錯資料，不能拖慢逾時處理
 _SAVE_LOG_CONNECT_TIMEOUT_SECONDS = 1
 
-# 保存擷取 log 時，等待任務服務回應的秒數：和連線逾時加起來最多 4 秒，逾時處理的三個步驟合計仍在主執行緒等候的 10 秒內
+# 保存擷取 log 時，等待任務服務回應的秒數：和連線逾時加起來最多 4 秒，逾時處理的三個步驟合計約 10 秒，
+# 比主執行緒最多等的 12 秒短（見 extraction.naver 的 _TIMEOUT_HANDLER_WAIT_SECONDS）
 _SAVE_LOG_READ_TIMEOUT_SECONDS = 3
 
 # 寫回結果（complete 與 fail）的總嘗試次數（第一次加上重試）：只送一次的話，偶發的連線逾時或節流就會丟掉已經擷取好的結果；

@@ -4,13 +4,15 @@ worker 只經任務服務讀寫任務。任務服務在替身 Lambda 裡執行�
 送出時就會執行；complete 與 fail 是非同步呼叫，只記錄，要呼叫 Backend.run_dispatched_workers() 才會交給任務服務的入口，
 任務才會真的被寫入（逾時結果也是由任務服務寫入）。
 
-涵蓋六件事：
+涵蓋八件事：
 - 認領後完成期限已過：不論網址是什麼，都不清理、不啟動瀏覽器、不擷取，印一行 extraction_skipped
   （finishing_deadline_passed），送帶 timed_out 的 fail，再保存 log
+- 開始前的清理用完時間：清理做完時已經到完成期限，同樣不啟動瀏覽器，照上一項處理
 - 背景計時：擷取卡住時，到了完成期限（呼叫結束時間與認領回來的任務期限較早的那個，再提早 20 秒），計時器依序送帶 timed_out 的
   fail、停止瀏覽器行程、保存 log，之後擷取才回傳的結果不送；送 fail 失敗時，計時器仍繼續停止瀏覽器與保存 log，不往外拋
 - 計時的長度：以替身攔截 threading.Timer 收到的秒數，不真的等待；另外用剩餘 20.2 秒的 context 跑真的計時
 - 等逾時處理：擷取回傳時逾時處理還在停止瀏覽器行程，worker 要等它做完才返回，最後保存的 log 才含有它的紀錄
+- 等不到逾時處理：最多等到完成期限之後 12 秒，之後 worker 照常返回，逾時處理放棄剩下的步驟，不影響同一個執行環境的下一個任務
 - 請求大小：complete 或 fail 的請求超過 262144 位元組時不送，改送內容很小的 fail 並印一行 result_too_large；
   剛好 262144 位元組照送
 - 網址：被拒絕或前後帶空白的網址，只有正規網址（或固定訊息）會出現在擷取與保存的 log 裡；
@@ -37,6 +39,8 @@ from unittest import mock
 from flow_fakes import LAMBDA_REQUEST_ID, EventLog, event_json_lines, freeze_time, lambda_context
 from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Backend, install_backend_fakes
 
+import helper
+from jobs import client as job_client
 from workers import ServiceCallFailure
 
 # 清理模組與擷取模組要在 flow_wiring 匯入之後才取得：flow_wiring 經由 app 載入擷取模組，擷取模組再載入清理模組，這裡只是取同一個模組
@@ -49,6 +53,8 @@ naver_module = importlib.import_module("extraction.naver")
 BLOG_URL = "https://blog.naver.com/user/1"
 # 事先保存在 S3 的一般任務 job_id
 JOB_ID = "deadline-job"
+# 同一個執行環境接著處理的下一個任務的 job_id
+NEXT_JOB_ID = "next-job"
 # 任務的建立時間（UTC 秒），也是多數測試固定時鐘的起點
 CREATED_AT = 1_000
 # 任務文件的 expires_at（UTC 秒）：建立時間再加 300 秒
@@ -61,6 +67,14 @@ DEADLINE_PASSED_NOW = 1_281
 REAL_TIMER_CREATED_AT = 995
 # 一般的呼叫剩餘時間（毫秒）：120 秒，與照片函式的逾時相同
 INVOCATION_REMAINING_MS = 120_000
+# 期限與呼叫剩餘時間都用預設值時的完成期限（UTC 秒）：min(1000 + 120, 1300) - 20
+FINISHING_DEADLINE = 1_100
+# worker 最多等逾時處理到完成期限之後幾秒，逐字照 spec，不從後端程式匯入，後端改了上限測試才會失敗
+TIMEOUT_HANDLING_LIMIT_SECONDS = 12
+# 計算逾時處理的時間預算時，替 fail 兩次嘗試之間的等待預留的秒數：botocore 重試的退避上限
+RETRY_BACKOFF_ALLOWANCE_SECONDS = 1
+# 計算逾時處理的時間預算時，替停止瀏覽器行程預留的秒數：只掃描行程表並送出停止訊號，實測最長 0.003 秒，預留得很寬
+STOP_BROWSERS_ALLOWANCE_SECONDS = 1
 # 真的計時的測試所用的呼叫剩餘時間（毫秒）：20.2 秒，完成期限（先扣 20 秒）約在 0.2 秒後
 SHORT_REMAINING_MS = 20_200
 # 等待背景執行緒、計時器或任務狀態時最多等幾秒，避免修改前的程式讓測試永遠卡住
@@ -504,6 +518,12 @@ class StuckWorkerRun:
             self._test_case.assertFalse(thread.is_alive(), "實作另外開的執行緒沒有在時限內結束")
         self._test_case.assertEqual(self.worker_errors, [], "worker 在背景執行緒裡拋出了例外")
 
+    def let_worker_return(self):
+        """放行卡住的擷取，只等 worker 自己的執行緒結束；不等計時器的執行緒，讓測試檢查「worker 已返回、逾時處理還在執行」"""
+        self.release.set()
+        self._thread.join(WAIT_SECONDS)
+        self._test_case.assertFalse(self._thread.is_alive(), "worker 的背景執行緒沒有在時限內結束")
+
     def _run_worker(self):
         """背景執行緒的內容：以指定的剩餘時間呼叫 Lambda 入口，拋出的例外記下來，交給 finish 檢查"""
         context = lambda_context(remaining_time_ms=self._remaining_time_ms)
@@ -566,8 +586,8 @@ class BrowserStopRecorder:
             events: S3 與 Lambda 替身共用的依序事件紀錄，逾時處理的呼叫記進去，才能和 fail、save_extraction_log 比先後
             block: True 代表逾時處理的呼叫要卡住，直到測試 set release；False 代表記下之後直接回傳
         """
-        # 執行 worker 的背景執行緒；從它發出的呼叫直接回傳 0
-        self._worker_thread = worker_thread
+        # 執行 worker 的執行緒；從它們發出的呼叫直接回傳 0
+        self._worker_threads = {worker_thread}
         # S3 與 Lambda 替身共用的依序事件紀錄
         self._events = events
         # 逾時處理的呼叫要不要卡住
@@ -578,15 +598,26 @@ class BrowserStopRecorder:
         self.entered = threading.Event()
         # 測試 set 它，卡住的逾時處理才會繼續往下走；最多等 WAIT_SECONDS 秒，避免測試失敗時永遠卡住
         self.release = threading.Event()
+        # 逾時處理每次呼叫返回之前，詢問「還要不要繼續停止下一個行程」得到的回答，依發生順序排列
+        self.should_continue_answers: list[bool] = []
 
-    def __call__(self) -> int:
-        """模擬停止瀏覽器行程：worker 的執行緒直接回傳 0；其他執行緒（逾時處理）記下位置、通知已進入，需要時再等測試放行"""
-        if threading.current_thread() is self._worker_thread:
+    def treat_as_worker(self, thread: threading.Thread):
+        """把另一個執行緒也當成 worker：測試在自己的執行緒處理下一次呼叫時，那次呼叫的清理才不會被當成逾時處理"""
+        self._worker_threads.add(thread)
+
+    def __call__(self, should_continue: Callable[[], bool] = lambda: True) -> int:
+        """模擬停止瀏覽器行程：worker 的執行緒直接回傳 0；其他執行緒（逾時處理）記下位置、通知已進入，需要時再等測試放行
+
+        Args:
+            should_continue: 逾時處理交來的函式，回傳 False 代表已經被放棄、不能再停止下一個行程；返回之前問一次並記下回答
+        """
+        if threading.current_thread() in self._worker_threads:
             return 0
         self.timeout_handling_calls.append(self._events.record("browser", "stop_leftover_browsers", None))
         self.entered.set()
         if self._block:
             self.release.wait(WAIT_SECONDS)
+        self.should_continue_answers.append(should_continue())
         return 0
 
 
@@ -800,6 +831,44 @@ class ExtractionDeadlineTest(unittest.TestCase):
 
                 self.assert_failed_for_passed_deadline(backend, job, timers, output)
 
+    # spectra-scenario: backend-photo-extraction / 開始前的清理用完時間時不啟動瀏覽器
+    def test_do_not_start_the_browser_when_the_first_cleanup_uses_up_the_time(self):
+        """認領時還沒到完成期限，但開始前的清理做完時剛好到了：不啟動瀏覽器與計時器，送帶 timed_out 的 fail，最後清理一次並保存 log"""
+        job = build_regular_job()
+        backend = self.prepare_backend(job)
+        timers = install_fake_timer(self)
+        clean_up_and_report = browser_cleanup.clean_up_and_report
+
+        def clean_up_slowly(job_id: str, phase: str) -> dict[str, Any]:
+            """照常清理；開始前的那一次做完時，時間剛好到完成期限"""
+            record = clean_up_and_report(job_id, phase)
+            if phase == browser_cleanup.PHASE_START:
+                self.clock.set(FINISHING_DEADLINE)
+            return record
+
+        with mock.patch.object(browser_cleanup, "clean_up_and_report", new=clean_up_slowly):
+            output = self.run_worker(backend)
+
+        claim_token = claim_token_of(backend)
+        self.assertEqual(backend.extraction.calls, [])
+        self.assertEqual(timers.timers, [])
+        self.assertEqual([entry["phase"] for entry in logged_events(output, RESOURCES_EVENT)], ["start", "end"])
+        self.assertEqual(
+            logged_events(output, SKIPPED_EVENT),
+            [{"event": SKIPPED_EVENT, "job_id": JOB_ID, "reason": SKIPPED_REASON_FINISHING_DEADLINE_PASSED}],
+        )
+        fail_calls = job_service_event_calls(backend)
+        self.assertEqual([call.payload for call in fail_calls], [timed_out_fail_request(claim_token)])
+        save_calls = job_service_sync_calls(backend, "save_extraction_log")
+        self.assertEqual(len(save_calls), 1)
+        self.assertLess(fail_calls[0].sequence, save_calls[0].sequence)
+        self.assert_log_stored(backend)
+        backend.run_dispatched_workers()
+        self.assertEqual(
+            backend.s3.read_json(results_key(JOB_ID)),
+            timed_out_job(job, claim_token, CREATED_AT, FINISHING_DEADLINE),
+        )
+
     # spectra-scenario: backend-photo-extraction / Mark the job failed before Lambda stops the extraction
     def test_mark_job_failed_before_lambda_stops_extraction(self):
         """任務期限在 300 秒後、呼叫剩 120 秒：100 秒後計時器依序送 fail、停止瀏覽器、保存 log，之後擷取回傳的結果不送"""
@@ -1012,6 +1081,134 @@ class ExtractionDeadlineTest(unittest.TestCase):
             backend.s3.read_json(results_key(JOB_ID)),
             timed_out_job(job, claim_token, CREATED_AT, CREATED_AT),
         )
+
+    def fire_in_background(self, timer: FakeTimer) -> threading.Thread:
+        """在另一條執行緒觸發計時器替身，和真的計時器一樣；回傳那條執行緒，測試用它確認逾時處理結束了沒有"""
+        thread = threading.Thread(target=timer.fire, name="timeout-handling-under-test")
+        thread.start()
+        self.addCleanup(thread.join, WAIT_SECONDS)
+        return thread
+
+    # spectra-scenario: backend-photo-extraction / 等不到逾時處理時放棄剩下的步驟
+    def test_give_up_the_remaining_timeout_steps_after_the_limit(self):
+        """停止行程那一步超過上限還沒做完：worker 照常返回，下一個任務執行時那一步才結束，逾時處理不再做任何事
+
+        下一個任務在測試自己的執行緒執行，等它開始擷取，才放行上一個任務卡住的逾時處理，並等它整個結束。
+        """
+        started = self.start_worker(build_regular_job(), block_timeout_stop=True)
+        backend, run, stopper = started.backend, started.run, started.stopper
+        self.clock.set(FINISHING_DEADLINE)
+        timeout_handling = self.fire_in_background(started.timers.timers[0])
+        self.assertTrue(stopper.entered.wait(WAIT_SECONDS), "逾時處理沒有在時限內走到停止瀏覽器行程那一步")
+
+        # 擷取回傳時，離「完成期限之後 12 秒」只剩 0.2 秒：worker 只再等這麼久
+        self.clock.set(FINISHING_DEADLINE + TIMEOUT_HANDLING_LIMIT_SECONDS - 0.2)
+        run.let_worker_return()
+
+        self.assertTrue(timeout_handling.is_alive(), "逾時處理應該還卡在停止瀏覽器行程")
+        self.assertEqual([call.payload["op"] for call in job_service_event_calls(backend)], ["fail"])
+        self.assertEqual(len(job_service_sync_calls(backend, "save_extraction_log")), 1)
+        stored_messages = [entry.get("message", "") for entry in backend.s3.read_json(logs_key(JOB_ID))["logs"]]
+        self.assertTrue(any("放棄剩下的步驟" in message for message in stored_messages), stored_messages)
+
+        def finish_the_abandoned_timeout_handling(blog_url: str):
+            """下一個任務擷取到一半時，上一個任務卡住的那一步才結束；等到逾時處理的執行緒整個結束"""
+            stopper.release.set()
+            timeout_handling.join(WAIT_SECONDS)
+
+        next_job = {**build_regular_job(), "job_id": NEXT_JOB_ID}
+        backend.s3.seed_json(results_key(NEXT_JOB_ID), next_job)
+        backend.extraction.before_call = finish_the_abandoned_timeout_handling
+        stopper.treat_as_worker(threading.current_thread())
+        self.clock.set(FINISHING_DEADLINE + TIMEOUT_HANDLING_LIMIT_SECONDS + 1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            backend.handle_event(
+                {**WORKER_EVENT, "job_id": NEXT_JOB_ID},
+                context=lambda_context(remaining_time_ms=INVOCATION_REMAINING_MS),
+            )
+
+        self.assertFalse(timeout_handling.is_alive())
+        # 沒有再停止其他行程：只進入過那一次，而且回來時得到「不要繼續」
+        self.assertEqual(len(stopper.timeout_handling_calls), 1)
+        self.assertEqual(stopper.should_continue_answers, [False])
+        # 上一個任務沒有再保存 log，下一個任務的 log 也沒有上一個任務的任何紀錄
+        saved_job_ids = [call.payload["job_id"] for call in job_service_sync_calls(backend, "save_extraction_log")]
+        self.assertEqual(saved_job_ids, [JOB_ID, NEXT_JOB_ID])
+        self.assertNotIn(JOB_ID, backend.s3.read_bytes(logs_key(NEXT_JOB_ID)).decode("utf-8"))
+        backend.run_dispatched_workers()
+        self.assertEqual(backend.s3.read_json(results_key(NEXT_JOB_ID))["status"], "completed")
+
+    def test_give_up_before_stopping_the_browsers_when_the_request_hangs(self):
+        """送出 fail 那一步就卡到超過上限：之後不停止任何行程、不保存 log，連那一步的失敗也不寫進 log
+
+        這是情境「等不到逾時處理時放棄剩下的步驟」的補充：情境寫的是卡在停止行程那一步，這裡卡在更早的一步，所以不標 spectra-scenario。
+        """
+        request_started = threading.Event()
+        release_request = threading.Event()
+
+        def fail_slowly(*args: Any, **kwargs: Any):
+            """模擬送出 fail 卡住：等測試放行（最多 WAIT_SECONDS 秒）之後才失敗"""
+            request_started.set()
+            release_request.wait(WAIT_SECONDS)
+            raise ServiceCallFailure("測試用的失敗", kind="timeout")
+
+        started = self.start_worker(build_regular_job())
+        backend, run, stopper = started.backend, started.run, started.stopper
+        self.addCleanup(release_request.set)
+        self.clock.set(FINISHING_DEADLINE)
+        with mock.patch.object(job_client, "fail", new=fail_slowly):
+            timeout_handling = self.fire_in_background(started.timers.timers[0])
+            self.assertTrue(request_started.wait(WAIT_SECONDS), "逾時處理沒有在時限內開始送出 fail")
+            self.clock.set(FINISHING_DEADLINE + TIMEOUT_HANDLING_LIMIT_SECONDS)
+            run.let_worker_return()
+            self.assertTrue(timeout_handling.is_alive(), "逾時處理應該還卡在送出 fail")
+            # 下一次呼叫開始時，入口會先清空收集的 log
+            helper.clear_logs()
+            release_request.set()
+            timeout_handling.join(WAIT_SECONDS)
+
+        self.assertFalse(timeout_handling.is_alive())
+        self.assertEqual(stopper.timeout_handling_calls, [])
+        self.assertEqual(len(job_service_sync_calls(backend, "save_extraction_log")), 1)
+        self.assertEqual(helper.get_logs(), [])
+
+    def test_count_the_waiting_limit_from_the_finishing_deadline(self):
+        """擷取卡住時，worker 要等瀏覽器被停止才開始等逾時處理：等候上限從完成期限起算，晚幾秒開始就少等幾秒
+
+        這是需求「Extraction worker publishes the job result」內文的補充（最多等到完成期限之後 12 秒），沒有對應的情境，
+        所以不標 spectra-scenario。
+        """
+        wait_for_timeout_handling = naver_module._WriteClaim.wait_for_timeout_handling
+        for seconds_late, expected_wait in ((0, 12), (6, 6), (13, 0)):
+            with self.subTest(seconds_late=seconds_late):
+                self.clock.set(CREATED_AT)
+                started = self.start_worker(build_regular_job())
+                with mock.patch.object(
+                    naver_module._WriteClaim, "wait_for_timeout_handling", autospec=True
+                ) as recorded_wait:
+                    recorded_wait.side_effect = wait_for_timeout_handling
+                    self.clock.set(FINISHING_DEADLINE + seconds_late)
+                    started.timers.timers[0].fire()
+                    started.run.finish()
+
+                self.assertEqual([call.args[1] for call in recorded_wait.call_args_list], [expected_wait])
+
+    def test_the_waiting_limit_covers_every_timeout_step(self):
+        """等候上限要比逾時處理各步驟的上限合計長，等完之後也還放得下 worker 最後保存 log 的時間
+
+        步驟的上限取自 jobs/client.py 的常數，改了那裡的逾時或嘗試次數，合計超過上限時這裡就會失敗。
+        """
+        send_fail_seconds = (
+            job_client._ASYNC_MAX_ATTEMPTS
+            * (job_client._ASYNC_CONNECT_TIMEOUT_SECONDS + job_client._ASYNC_READ_TIMEOUT_SECONDS)
+            + RETRY_BACKOFF_ALLOWANCE_SECONDS
+        )
+        save_log_seconds = job_client._SAVE_LOG_CONNECT_TIMEOUT_SECONDS + job_client._SAVE_LOG_READ_TIMEOUT_SECONDS
+        timeout_handling_seconds = send_fail_seconds + STOP_BROWSERS_ALLOWANCE_SECONDS + save_log_seconds
+
+        self.assertEqual(naver_module._TIMEOUT_HANDLER_WAIT_SECONDS, TIMEOUT_HANDLING_LIMIT_SECONDS)
+        self.assertLess(timeout_handling_seconds, TIMEOUT_HANDLING_LIMIT_SECONDS)
+        self.assertLess(TIMEOUT_HANDLING_LIMIT_SECONDS + save_log_seconds, naver_module._FINISH_RESERVE_SECONDS)
 
     # spectra-scenario: backend-photo-extraction / Replace a request that is too large
     # spectra-scenario: backend-photo-extraction / Replace a request that is too large / request size

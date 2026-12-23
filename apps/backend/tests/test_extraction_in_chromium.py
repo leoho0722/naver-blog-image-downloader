@@ -2,7 +2,8 @@
 
 這些行為由瀏覽器決定（啟動參數有沒有效、框架被帶到哪裡、提示視窗何時跳出），用假的瀏覽器驗證不到，
 所以這支測試要在正式映像裡手動執行，不放進 CI；環境變數 REAL_BROWSER_TESTS 不是 1 時整支略過。
-升級 Playwright 或改動 extraction.browser_hosts、extraction.article_page 之後都要跑一次，指令寫在 apps/backend/CLAUDE.md。
+升級 Playwright 或改動 extraction.browser_hosts、extraction.article_page 之後都要跑，指令寫在 apps/backend/CLAUDE.md；
+同一支測試要跑兩次，第二次帶環境變數 AWS_LAMBDA_FUNCTION_NAME，因為 Lambda 裡外用的暫存目錄不同。
 
 測試在本機的 443 埠起一個 HTTPS 伺服器，扮演 blog.naver.com、section.blog.naver.com 與外部主機 external.test。
 執行的容器要用連不到外網的 Docker 內部網路（docker network create --internal），並以 --add-host 把這三個名稱指到 127.0.0.1，
@@ -39,6 +40,9 @@ POST_VIEW_PATH = "/PostView.naver?blogId=user&logNo=1"
 
 # 同一個部落格的文章列表：Naver 會把看不到的文章帶到這裡
 POST_LIST_PATH = "/PostList.naver?blogId=user"
+
+# Naver 部落格的首頁：文章不存在時，Naver 會把整個頁面帶到這裡
+SECTION_HOME_URL = "https://section.blog.naver.com/"
 
 # 核准網域以外的主機，不應該收到瀏覽器的任何請求
 EXTERNAL_HOST = "external.test"
@@ -112,6 +116,19 @@ def photo_elements(*names: str) -> str:
         f'src="https://postfiles.pstatic.net/{name}.jpg?type=w80">'
         for name in names
     )
+
+
+def leave_the_whole_page_later(notice: str | None) -> str:
+    """組出內嵌的文章頁：2 秒後把整個頁面（不只是框架）帶到 Naver 部落格的首頁，在這之前沒有圖片元素
+
+    Args:
+        notice (str | None): 離開之前跳出的提示視窗文字；None 代表不跳出
+
+    Returns:
+        str: 頁面的 HTML
+    """
+    show_notice = "" if notice is None else f'alert("{notice}");'
+    return f'<script>setTimeout(() => {{ {show_notice} top.location.href = "{SECTION_HOME_URL}"; }}, 2000);</script>'
 
 
 def notice_then_leave(notice: str, url: str) -> str:
@@ -434,6 +451,46 @@ class UnavailableArticleInChromiumTest(unittest.TestCase):
                 self.assertEqual(result.failure_category, "article_not_found")
                 self.assertEqual(result.errors, ["找不到這篇文章，可能已被刪除，或網址有誤。"])
                 self.assertLess(result.elapsed_time, NO_WAIT_SECONDS)
+
+    # spectra-scenario: backend-photo-extraction / 等圖片時整個頁面離開這篇文章
+    # spectra-scenario: backend-photo-extraction / 等圖片時整個頁面離開這篇文章 / 離開之前的提示視窗
+    def test_whole_page_leaves_while_waiting_for_photos(self):
+        """等圖片元素的途中整個頁面被帶到部落格首頁：說明是讀不到或找不到文章，不是瀏覽器的英文訊息"""
+        cases = (
+            (None, ["無法讀取這篇文章，請確認網址是否正確，或稍後再試。"], None),
+            (DELETED_NOTICE, ["找不到這篇文章，可能已被刪除，或網址有誤。"], "article_not_found"),
+        )
+        for notice, errors, failure_category in cases:
+            with self.subTest(notice=notice):
+                result, _events = extract(
+                    {ARTICLE_PATH: Page(MAIN_FRAME), POST_VIEW_PATH: Page(leave_the_whole_page_later(notice))}
+                )
+
+                self.assertEqual(server.request_counts["section.blog.naver.com"], 1, "整個頁面沒有離開，測不出影響")
+                self.assertEqual(result.image_urls, [])
+                self.assertEqual(
+                    (result.total_images, result.successful_downloads, result.failure_downloads), (0, 0, 0)
+                )
+                self.assertEqual(result.errors, errors)
+                self.assertEqual(result.failure_category, failure_category)
+
+    # spectra-scenario: backend-photo-extraction / 記下沒有被選到的照片
+    def test_record_how_many_photos_were_not_selected(self):
+        """沒有 egjs-visible 標記的 3 張照片不擷取，只在擷取 log 記下數量，確認選擇器在真實的瀏覽器裡選得到它們"""
+        import helper
+
+        unmarked_photos = '<img class="se-image-resource" width="9" height="9">' * 3
+        helper.clear_logs()
+        self.addCleanup(helper.clear_logs)
+
+        result, _events = extract(
+            {ARTICLE_PATH: Page(MAIN_FRAME), POST_VIEW_PATH: Page(photo_elements("a", "b") + unmarked_photos)}
+        )
+
+        self.assertEqual(result.image_urls, ARTICLE_PHOTO_URLS)
+        self.assertEqual((result.total_images, result.errors), (2, []))
+        messages = [entry.get("message") for entry in helper.get_logs()]
+        self.assertIn("找到 2 張圖片，另有 3 張沒有 egjs-visible 標記、不擷取", messages)
 
     # spectra-scenario: backend-photo-extraction / 嵌入的另一篇文章已刪除時照常讀取
     def test_notice_of_an_embedded_article_keeps_the_photos(self):

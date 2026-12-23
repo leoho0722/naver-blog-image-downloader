@@ -15,7 +15,9 @@
 瀏覽器的主機限制與離開 Naver 的處理也在這裡驗證，用的是同一個假 Playwright：
 - 瀏覽器啟動時帶著主機限制（BrowserLaunchTest）
 - 被擋下的導覽留下紀錄，文章頁面離開 Naver 時以固定說明失敗（BlockedNavigationTest）
-- 只從這篇文章的頁面讀取照片，不存在的文章以固定說明與失敗種類結束（ArticlePageResultTest）
+- 只從這篇文章的頁面讀取照片，不存在的文章以固定說明與失敗種類結束（ArticlePageResultTest）；
+  讀取照片的途中整個頁面被帶走，或錯誤比新的網址早到時，也說明讀不到這篇文章，不顯示瀏覽器的英文訊息
+- 沒有 egjs-visible 標記的圖片不擷取，只在擷取 log 記下數量（UnmarkedPhotoLogTest）
 真實的 Chromium 會不會真的擋下、會不會送出這些事件，由 test_extraction_in_chromium.py 驗證。
 
 時間戳那個測試比較特別：舊的算法會從檔名的長數字推算「應有幾張」，並建出一個跟那個數字一樣大的集合而用完記憶體，
@@ -44,6 +46,7 @@ from unittest import mock
 
 import flow_wiring  # noqa: F401 — 先讓 flow_wiring 設好測試用的環境變數並經由 app 載入擷取模組，這支測試只取同一個模組
 from browser_fakes import (
+    DepartureMoment,
     FailedRequest,
     FakeSyncPlaywright,
     FrameKind,
@@ -54,6 +57,7 @@ from browser_fakes import (
 )
 from flow_fakes import event_json_lines
 
+import helper
 from data_models import DownloadResult, JobFailureCategory
 from extraction.browser_hosts import LAUNCH_ARGUMENTS
 
@@ -77,6 +81,8 @@ ARTICLE_UNREADABLE_MESSAGE = "無法讀取這篇文章，請確認網址是否�
 POST_VIEW_URL = "https://blog.naver.com/PostView.naver?blogId=user&logNo=1&redirect=Dlog"
 # 同一個部落格的文章列表：看不到的文章會被 Naver 帶到這裡
 POST_LIST_URL = "https://blog.naver.com/PostList.naver?blogId=user"
+# Naver 部落格的首頁：文章不存在時，Naver 會把整個頁面帶到這裡
+SECTION_HOME_URL = "https://section.blog.naver.com/"
 # Naver 對已刪除的文章跳出的說明
 DELETED_NOTICE = "게시물이 삭제되었거나 다른 페이지로 변경되었습니다."
 # Naver 對不公開的文章跳出的說明（意思是「不公開的文章」）
@@ -713,6 +719,12 @@ class ArticlePageResultTest(unittest.TestCase):
                 ARTICLE_UNREADABLE_MESSAGE,
                 None,
             ),
+            (
+                "開啟文章就失敗，即使框架停在別頁也照舊回原本的錯誤",
+                PageBehavior(goto_error=Exception("net::ERR_CONNECTION_RESET"), frame_url=POST_LIST_URL),
+                "net::ERR_CONNECTION_RESET",
+                None,
+            ),
             ("仍是這篇文章，等不到圖片", PageBehavior(image_wait_error=timeout), "等待圖片元素超時", None),
             (
                 "仍是這篇文章，查詢圖片時出錯",
@@ -724,6 +736,83 @@ class ArticlePageResultTest(unittest.TestCase):
         for name, behavior, message, failure_category in cases:
             with self.subTest(name=name):
                 self.assert_failed_without_photos(run_extraction(behavior), message, failure_category)
+
+    # spectra-scenario: backend-photo-extraction / 等圖片時整個頁面離開這篇文章
+    # spectra-scenario: backend-photo-extraction / 等圖片時整個頁面離開這篇文章 / 離開之前的提示視窗
+    def test_judge_by_the_page_that_replaced_the_article(self):
+        """等圖片時整個頁面被帶到部落格首頁：讀圖片的框架已經移除，要以離開之後的頁面判斷，不看框架停留的舊網址
+
+        等待的結果有兩種可能，範例表的每一列都各驗證一次：等到逾時，或框架移除時瀏覽器立刻回報錯誤。
+        """
+        waiting_results = {
+            "等到逾時": naver_module.PlaywrightTimeoutError("Timeout 10000ms exceeded"),
+            "框架移除時立刻出錯": Exception("Frame.wait_for_selector: Frame was detached"),
+        }
+        notices = (
+            ("沒有提示視窗", (), ARTICLE_UNREADABLE_MESSAGE, None),
+            ("刪除說明", (PageDialog(DELETED_NOTICE),), ARTICLE_NOT_FOUND_MESSAGE, "article_not_found"),
+        )
+        for result_name, wait_error in waiting_results.items():
+            for notice_name, events, message, failure_category in notices:
+                with self.subTest(waiting_result=result_name, notice=notice_name):
+                    result = run_extraction(
+                        PageBehavior(
+                            image_wait_error=wait_error,
+                            events_on_image_wait=events,
+                            frame_url=POST_VIEW_URL,
+                            page_leaves_to=SECTION_HOME_URL,
+                        )
+                    )
+
+                    self.assert_failed_without_photos(result, message, failure_category)
+
+    # spectra-scenario: backend-photo-extraction / 換頁的錯誤比新的網址早到
+    # spectra-scenario: backend-photo-extraction / 換頁的錯誤比新的網址早到 / 錯誤與網址的先後
+    def test_wait_for_the_new_address_after_an_error(self):
+        """讀取照片出錯之後，先等網址更新，並在關閉瀏覽器之前判斷：說明是讀不到這篇文章，不是瀏覽器的英文訊息"""
+        context_destroyed = Exception("Execution context was destroyed, most likely because of a navigation")
+        cases = {
+            "查詢圖片時出錯，之後整個頁面才離開": PageBehavior(
+                image_elements=TWO_IMAGE_ELEMENTS,
+                image_query_error=context_destroyed,
+                frame_url=POST_VIEW_URL,
+                page_leaves_to=SECTION_HOME_URL,
+                page_leaves_at=DepartureMoment.AFTER_IMAGE_ERROR,
+            ),
+            "等待圖片時出錯，之後整個頁面才離開": PageBehavior(
+                image_wait_error=Exception("Frame.wait_for_selector: Frame was detached"),
+                frame_url=POST_VIEW_URL,
+                page_leaves_to=SECTION_HOME_URL,
+                page_leaves_at=DepartureMoment.AFTER_IMAGE_ERROR,
+            ),
+            "查詢圖片時出錯，只有框架離開，關閉瀏覽器時框架被移除": PageBehavior(
+                image_elements=TWO_IMAGE_ELEMENTS,
+                image_query_error=context_destroyed,
+                frame_url=POST_LIST_URL,
+                frame_removed_on_close=True,
+            ),
+        }
+        for name, behavior in cases.items():
+            with self.subTest(name=name):
+                self.assert_failed_without_photos(run_extraction(behavior), ARTICLE_UNREADABLE_MESSAGE, None)
+
+    def test_do_not_read_the_content_after_an_error_in_the_same_article(self):
+        """出錯之後仍停在這篇文章：回原本的錯誤，不讀框架的內容；讀內容沒有逾時，頁面卡住時會一直等
+
+        這是需求「一般任務只從這篇文章的頁面讀取照片」的補充，沒有對應的情境，所以不標 spectra-scenario。
+        """
+        fake = FakeSyncPlaywright(
+            PageBehavior(
+                image_wait_error=Exception("Protocol error"),
+                events_on_image_wait=(PageDialog(DELETED_NOTICE),),
+                frame_url=POST_VIEW_URL,
+            )
+        )
+
+        result = run_extraction_with(fake)
+
+        self.assert_failed_without_photos(result, "載入圖片時發生錯誤: Protocol error", None)
+        self.assertEqual(fake.only_page.article_frame.content_read_count, 0)
 
     def test_ignore_the_404_of_another_article(self):
         """頁面裡其他文章或其他部落格回 404，不影響這篇文章的照片"""
@@ -762,6 +851,24 @@ class ArticlePageResultTest(unittest.TestCase):
         self.assertNotIn("failure_category", result.to_dict())
 
         self.assert_failed_without_photos(run_extraction(without_photos), "等待圖片元素超時", None)
+
+
+class UnmarkedPhotoLogTest(unittest.TestCase):
+    """沒有 egjs-visible 標記的圖片不擷取，只在擷取 log 記下數量，維運人員才看得出有沒有漏抓照片"""
+
+    # spectra-scenario: backend-photo-extraction / 記下沒有被選到的照片
+    def test_record_how_many_photos_were_not_selected(self):
+        """2 張有標記、3 張沒有標記：結果只有 2 張、沒有錯誤，log 有剛好一筆訊息寫出兩個數量"""
+        helper.clear_logs()
+        self.addCleanup(helper.clear_logs)
+
+        result = run_extraction(PageBehavior(image_elements=TWO_IMAGE_ELEMENTS, unmarked_image_count=3))
+
+        self.assertEqual(result.image_urls, TWO_IMAGE_URLS)
+        self.assertEqual((result.total_images, result.successful_downloads, result.failure_downloads), (2, 2, 0))
+        self.assertEqual(result.errors, [])
+        messages = [entry.get("message") for entry in helper.get_logs()]
+        self.assertEqual(messages.count("找到 2 張圖片，另有 3 張沒有 egjs-visible 標記、不擷取"), 1, messages)
 
 
 class FailureCategoryTest(unittest.TestCase):

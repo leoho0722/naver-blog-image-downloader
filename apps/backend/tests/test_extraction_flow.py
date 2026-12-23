@@ -253,6 +253,16 @@ class BusyJobServiceCase:
 
 
 @dataclass(frozen=True)
+class DefiniteRejectionCase:
+    """範例表「確定拒絕」的一列：Lambda 拒絕認領時回的錯誤，這種錯誤代表認領一定沒有執行"""
+
+    # AWS 錯誤代碼，也是子測試名稱
+    error_code: str
+    # HTTP 狀態碼
+    http_status: int
+
+
+@dataclass(frozen=True)
 class CheckResultCase:
     """範例表「check results」的一列：交給 normalize_blog_url 的值，以及它回傳的結果"""
 
@@ -665,6 +675,11 @@ BUSY_JOB_SERVICE_CASES = (
     BusyJobServiceCase("節流", throttle_job_service, ServiceThrottledError, "throttled"),
     BusyJobServiceCase("unavailable", answer_job_service_unavailable, JobConflictError, "unavailable"),
 )
+# 範例表「確定拒絕」的全部兩列：沒有呼叫權限，以及函式不存在
+DEFINITE_REJECTION_CASES = (
+    DefiniteRejectionCase("AccessDeniedException", 403),
+    DefiniteRejectionCase("ResourceNotFoundException", 404),
+)
 # 範例表「blog URLs the worker refuses」的兩列：任務保存的網址不是單篇 Naver 部落格文章
 WORKER_REFUSED_BLOG_URL_CASES = (
     RejectedBlogUrlCase("主機不是 Naver 部落格", "https://example.com/"),
@@ -1033,6 +1048,30 @@ class ExtractionFlowTest(unittest.TestCase):
                 self.assertEqual([call.payload["op"] for call in sync_calls], ["claim"])
                 self.assertEqual(backend.lambda_client.invocations, [])
                 self.assertEqual(job_service_calls_logged(output), [("claim", case.claim_outcome)])
+                self.assertEqual(backend.s3.read_json(results_key(STORED_JOB_ID)), stored_job)
+                self.assertEqual(backend.s3.written_keys(), [])
+
+    # spectra-scenario: backend-photo-extraction / 認領被確定拒絕時不再認領一次
+    # spectra-scenario: backend-photo-extraction / 認領被確定拒絕時不再認領一次 / 確定拒絕
+    def test_do_not_claim_again_after_a_definite_rejection(self):
+        """Lambda 確定拒絕認領（沒有權限、函式不存在）：再認領一次結果也相同，所以只送一次，入口以錯誤結束，任務不變"""
+        for case in DEFINITE_REJECTION_CASES:
+            with self.subTest(error_code=case.error_code):
+                backend = install_backend_fakes(self)
+                stored_job = self.seed_processing_job(backend)
+                backend.lambda_client.fail_next_call_with_aws_error(
+                    case.error_code, case.http_status, function_name=JOB_SERVICE_FUNCTION_NAME
+                )
+
+                output, error = self.run_worker_that_fails(ServiceCallFailure, backend, worker_event(STORED_JOB_ID))
+
+                self.assertEqual((error.error_code, error.error_http_status), (case.error_code, case.http_status))
+                self.assertEqual([call.payload["op"] for call in job_service_sync_calls(backend)], ["claim"])
+                self.assertEqual(job_service_calls_logged(output), [("claim", "invoke_error")])
+                self.assertEqual(backend.extraction.calls, [])
+                self.assertEqual(logged_events(output, SKIPPED_EVENT), [])
+                self.assertEqual(logged_events(output, RESOURCES_EVENT), [])
+                self.assertEqual(backend.lambda_client.invocations, [])
                 self.assertEqual(backend.s3.read_json(results_key(STORED_JOB_ID)), stored_job)
                 self.assertEqual(backend.s3.written_keys(), [])
 

@@ -141,9 +141,9 @@ class DownloadResult:
     total_images: int
     # 去重後取得的圖片網址數（等於 image_urls 的長度）
     successful_downloads: int
-    # 讀不到可用網址的圖片元素數
+    # 讀不到可用網址的圖片元素數；不去重，因為沒有網址可以比對是不是同一張
     failure_downloads: int
-    # 成功擷取的圖片 URL 列表
+    # 成功擷取的圖片網址，依文章裡的順序排列，重複的只留第一次出現的那個
     image_urls: list[str]
     # 錯誤訊息列表
     errors: list[str]
