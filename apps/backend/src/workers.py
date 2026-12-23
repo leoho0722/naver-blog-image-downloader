@@ -83,12 +83,6 @@ class ServiceCallFailure(Exception):
     保留底層例外：從 botocore 的例外包裝而來時，以 raise ... from error 保留它，
     取得方式是 error.__cause__（沒有底層例外時是 None）；只想要它的類別名稱（例如寫進紀錄的 error_type）
     直接讀 error_type。
-
-    Attributes:
-        kind (CallFailureKind): 失敗的分類，用來決定要不要重試與紀錄裡的 outcome
-        error_code (str | None): Lambda 服務回的 AWS 錯誤代碼（例如 AccessDeniedException），
-            只有失敗來自 AWS 的錯誤、而且代碼通過字元與長度檢查時才有，其他情況是 None
-        error_http_status (int | None): Lambda 服務回的 HTTP 狀態碼，只有失敗帶有狀態碼時才有，其他情況是 None
     """
 
     def __init__(
@@ -108,8 +102,11 @@ class ServiceCallFailure(Exception):
             error_http_status (int | None): HTTP 狀態碼，沒有時是 None
         """
         super().__init__(message)
+        # 失敗的分類，用來決定要不要重試與紀錄裡的 outcome
         self.kind = kind
+        # AWS 錯誤帶的錯誤代碼（例如 AccessDeniedException）；不是 AWS 錯誤，或代碼沒通過字元與長度檢查時是 None
         self.error_code = error_code
+        # AWS 錯誤帶的 HTTP 狀態碼；不是 AWS 錯誤時是 None，包括 Lambda 以 202 以外的狀態碼回應非同步呼叫
         self.error_http_status = error_http_status
 
     @property
@@ -423,6 +420,22 @@ def _failure_from_aws_error(function_name: str, error: Exception) -> ServiceCall
     )
 
 
+def _require_positive_integer(name: str, value: object) -> None:
+    """檢查呼叫設定（逾時秒數、嘗試次數）是不小於 1 的整數；不是就是呼叫端寫錯，在建立 Lambda client 之前就讓它失敗
+
+    布林值在 Python 是整數的子類別，也要擋掉，否則 True 會悄悄變成 1。
+
+    Args:
+        name (str): 參數名稱，放進錯誤訊息
+        value (object): 呼叫端傳入的值
+
+    Raises:
+        ValueError: 不是不小於 1 的整數
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} 必須是不小於 1 的整數，收到 {value!r}")
+
+
 def _serialize_sync_payload(payload: dict) -> str:
     """把同步呼叫的事件內容序列化成要送給 Lambda 的 JSON 文字
 
@@ -471,7 +484,7 @@ def invoke_sync(
     Args:
         function_name (str): 要呼叫的函式名稱或 ARN
         payload (dict): 交給被呼叫函式的事件內容，以 _serialize_sync_payload 序列化成 JSON（非 ASCII 字元不跳脫）
-        read_timeout_seconds (int): 等待被呼叫函式回應的秒數，只能用關鍵字傳入；預設 25 秒。
+        read_timeout_seconds (int): 等待被呼叫函式回應的秒數，只能用關鍵字傳入；預設 25 秒，必須是不小於 1 的整數。
             被呼叫端自己又會同步呼叫別的函式時（打包服務呼叫任務服務），內層要傳比外層短的值，
             內層才會在外層放棄等待之前先結束
         connect_timeout_seconds (int): 連上 Lambda 服務的逾時秒數，只能用關鍵字傳入；預設 5 秒，必須是不小於 1 的整數。
@@ -481,20 +494,15 @@ def invoke_sync(
         被呼叫函式回傳的 JSON 物件（dict）
 
     Raises:
-        ValueError: connect_timeout_seconds 不是不小於 1 的整數（呼叫端寫錯，不會呼叫 Lambda）
+        ValueError: 兩個逾時秒數其中一個不是不小於 1 的整數（呼叫端寫錯，不會呼叫 Lambda）
         ServiceThrottledError: 被呼叫的函式被 Lambda 節流，這次呼叫沒有執行（kind 是 throttled）
         ServiceInvocationError: 被呼叫的函式執行失敗（回應帶 FunctionError，kind 是 function_error），
             或回傳的內容不是 JSON 物件（kind 是 not_json_object）
         ServiceCallFailure: 讀取或連線逾時（timeout）、連不上 Lambda 服務（connection_error），
             或其他 AWS 錯誤（invoke_error，帶錯誤代碼與 HTTP 狀態碼）
     """
-    # 先檢查：不合法的逾時是呼叫端寫錯，不必建立 client 就讓它失敗（布林是整數的子類別，也要擋掉）
-    if (
-        isinstance(connect_timeout_seconds, bool)
-        or not isinstance(connect_timeout_seconds, int)
-        or connect_timeout_seconds < 1
-    ):
-        raise ValueError(f"connect_timeout_seconds 必須是不小於 1 的整數，收到 {connect_timeout_seconds!r}")
+    _require_positive_integer("connect_timeout_seconds", connect_timeout_seconds)
+    _require_positive_integer("read_timeout_seconds", read_timeout_seconds)
     client = boto3.client(
         "lambda",
         config=Config(
@@ -562,6 +570,7 @@ def invoke_async_by_name(
     加上連線與讀取逾時；每次呼叫才建立 Lambda client，不在模組載入時建立。
 
     狀態碼是 202 才算成功；其他狀態碼不是約定的回應，視為 malformed_response（這時不知道事件有沒有排進佇列）。
+    收到的狀態碼只寫在例外的說明裡，不放進 error_http_status：那個欄位只代表 AWS 錯誤帶的狀態碼，和 Go 相同。
     其他失敗的分類同 invoke_sync：節流是 ServiceThrottledError，逾時、連線錯誤與其他 AWS 錯誤是 ServiceCallFailure。
     不是 botocore 的例外（程式寫錯、不認得的例外）不攔截，原樣往外拋。
 
@@ -569,17 +578,18 @@ def invoke_async_by_name(
         function_name (str): 要呼叫的函式名稱或 ARN
         payload (dict): 交給被呼叫函式的事件內容，會序列化成 JSON
         max_attempts (int): 總嘗試次數（第一次加上重試），只能用關鍵字傳入；預設 1，只呼叫一次。必須是不小於 1 的整數
-        connect_timeout_seconds (int): 連上 Lambda 服務的逾時秒數，只能用關鍵字傳入；預設 2 秒
-        read_timeout_seconds (int): 等待 Lambda 服務回應的逾時秒數，只能用關鍵字傳入；預設 3 秒
+        connect_timeout_seconds (int): 連上 Lambda 服務的逾時秒數，只能用關鍵字傳入；預設 2 秒，必須是不小於 1 的整數
+        read_timeout_seconds (int): 等待 Lambda 服務回應的逾時秒數，只能用關鍵字傳入；預設 3 秒，必須是不小於 1 的整數
 
     Raises:
-        ValueError: max_attempts 不是不小於 1 的整數（呼叫端寫錯，不會呼叫 Lambda）
+        ValueError: max_attempts 或兩個逾時秒數其中一個不是不小於 1 的整數（呼叫端寫錯，不會呼叫 Lambda）
         ServiceThrottledError: 被呼叫的函式被 Lambda 節流，這次呼叫沒有執行（kind 是 throttled）
         ServiceCallFailure: 讀取或連線逾時（timeout）、連不上 Lambda 服務（connection_error）、
             其他 AWS 錯誤（invoke_error，帶錯誤代碼與 HTTP 狀態碼），或狀態碼不是 202（malformed_response）
     """
-    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
-        raise ValueError(f"max_attempts 必須是不小於 1 的整數，收到 {max_attempts!r}")
+    _require_positive_integer("max_attempts", max_attempts)
+    _require_positive_integer("connect_timeout_seconds", connect_timeout_seconds)
+    _require_positive_integer("read_timeout_seconds", read_timeout_seconds)
     # 先序列化：事件內容無法轉成 JSON 是呼叫端寫錯，不必建立 client 就讓它失敗
     body = json.dumps(payload)
     client = boto3.client(
@@ -607,5 +617,4 @@ def invoke_async_by_name(
         raise ServiceCallFailure(
             f"函式「{function_name}」的非同步呼叫回了非預期的狀態碼（{status_code!r}），不確定事件有沒有排進佇列",
             kind=CallFailureKind.MALFORMED_RESPONSE,
-            error_http_status=_safe_http_status(status_code),
         )

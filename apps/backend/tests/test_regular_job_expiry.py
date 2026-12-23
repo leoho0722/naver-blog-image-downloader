@@ -22,8 +22,8 @@ from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Backend, Entry, install_backe
 
 # 測試用的部落格文章網址
 BLOG_URL = "https://blog.naver.com/user/1"
-# 事先保存在 S3 的一般任務 job_id
-JOB_ID = "regular-job"
+# 事先保存在 S3 的一般任務 job_id；認領只接受小寫 UUID
+JOB_ID = "00000000-0000-4000-8000-000000000051"
 # 直接送 worker 事件的測試所使用的打包 ID：事先在 S3 放好它的 processing 打包文件
 PACKAGE_ID = "expiry-package"
 # 事先放進 S3 的打包文件所保存的快取鍵，格式與後端產生的相同（16 個小寫十六進位字元）

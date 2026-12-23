@@ -793,7 +793,7 @@ def _claim_job(job_id: str, claim_token: str, request_id: str) -> dict | None:
     except ClaimMismatchError:
         helper.debug_print(f"任務 {job_id} 的認領代號不符，任務服務拒絕認領，不擷取")
         _log_skipped(job_id, _SKIP_REASON_CLAIM_REFUSED, JobServiceErrorCode.CLAIM_MISMATCH.value)
-    except job_client.JobServiceRuleError as error:
+    except job_client.UnmappedJobServiceRuleError as error:
         helper.debug_print(f"任務 {job_id} 被任務服務依規則拒絕認領，不擷取")
         _log_skipped(job_id, _SKIP_REASON_CLAIM_REFUSED, error.code.value)
     return None

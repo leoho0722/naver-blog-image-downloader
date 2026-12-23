@@ -40,6 +40,7 @@ from flow_fakes import LAMBDA_REQUEST_ID, EventLog, event_json_lines, freeze_tim
 from flow_wiring import JOB_SERVICE_FUNCTION_NAME, Backend, install_backend_fakes
 
 import helper
+from data_models import CallFailureKind
 from jobs import client as job_client
 from workers import ServiceCallFailure
 
@@ -51,10 +52,10 @@ naver_module = importlib.import_module("extraction.naver")
 
 # 測試用的部落格文章網址
 BLOG_URL = "https://blog.naver.com/user/1"
-# 事先保存在 S3 的一般任務 job_id
-JOB_ID = "deadline-job"
+# 事先保存在 S3 的一般任務 job_id；認領與寫回結果只接受小寫 UUID
+JOB_ID = "00000000-0000-4000-8000-000000000031"
 # 同一個執行環境接著處理的下一個任務的 job_id
-NEXT_JOB_ID = "next-job"
+NEXT_JOB_ID = "00000000-0000-4000-8000-000000000032"
 # 任務的建立時間（UTC 秒），也是多數測試固定時鐘的起點
 CREATED_AT = 1_000
 # 任務文件的 expires_at（UTC 秒）：建立時間再加 300 秒
@@ -1150,7 +1151,7 @@ class ExtractionDeadlineTest(unittest.TestCase):
             """模擬送出 fail 卡住：等測試放行（最多 WAIT_SECONDS 秒）之後才失敗"""
             request_started.set()
             release_request.wait(WAIT_SECONDS)
-            raise ServiceCallFailure("測試用的失敗", kind="timeout")
+            raise ServiceCallFailure("測試用的失敗", kind=CallFailureKind.TIMEOUT)
 
         started = self.start_worker(build_regular_job())
         backend, run, stopper = started.backend, started.run, started.stopper

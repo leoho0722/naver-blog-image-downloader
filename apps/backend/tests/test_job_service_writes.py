@@ -75,6 +75,8 @@ STORED_JOB = {
 AI_JOB_ID = "00000000-0000-4000-8000-000000000010"
 # 「任務不存在」的測試使用的任務 ID：S3 裡沒有這個任務，值也和這個檔案的其他任務 ID 都不同
 MISSING_AI_JOB_ID = "00000000-0000-4000-8000-000000000099"
+# 大寫字母的任務 ID：格式像 UUID，但寫入操作只接受小寫的寫法
+UPPERCASE_JOB_ID = "00000000-0000-4000-8000-00000000001A"
 # spec 範例使用的一般任務 ID（小寫 UUID）
 REGULAR_JOB_ID = "00000000-0000-4000-8000-000000000011"
 # spec 範例使用的一般任務所屬的文章網址
@@ -149,6 +151,10 @@ IGNORED_EVENT = "job_result_ignored"
 FAILED_EVENT = "job_result_failed"
 # job_result_ignored 紀錄會另外帶 parser 的 reason：任務已經結束、認領代號不符、任務已逾期；其他 reason 不帶
 PARSER_LOGGED_REASONS = ("not_processing", "claim_mismatch", "expired")
+# job_result_ignored 與 job_result_failed 的 job_id 最多寫幾個字元
+LOGGED_JOB_ID_LENGTH = 64
+# 5000 個字元的任務 ID：每 16 個字元重複一次，而 5000 不是 16 的倍數，所以留下開頭或結尾的 64 個字元，內容不一樣
+VERY_LONG_JOB_ID = ("0123456789abcdef" * 313)[:5000]
 
 
 def job_key(job_id: str) -> str:
@@ -1425,7 +1431,7 @@ class DispatchCase:
     written_job: dict | None
 
 
-# 範例表「Dispatch outcomes」的全部七列，順序與 spec 相同
+# 範例表「Dispatch outcomes」的全部八列，順序與 spec 相同；最後一列確認受理欄位優先於狀態
 DISPATCH_CASES = (
     DispatchCase(
         name="confirm_processing_without_acceptance",
@@ -1483,10 +1489,18 @@ DISPATCH_CASES = (
         expected_next="accepted",
         written_job=None,
     ),
+    DispatchCase(
+        name="reject_failed_with_worker_claimed",
+        stored_job=build_ai_job(status="failed", worker_claimed_at=1_900_000_004, result=failed_parse_result()),
+        op="reject_dispatch",
+        now=DISPATCH_NOW,
+        expected_next="accepted",
+        written_job=None,
+    ),
 )
 
 # 補充的派送結果：兩個操作都不看期限（逾期很久也照樣寫入，拒絕寫的是派送被拒絕的結果，不是逾時結果）、
-# 已失敗的任務原樣回 failed、已完成的任務即使沒有受理欄位也回 accepted、受理欄位優先於狀態
+# 沒有受理的已失敗任務原樣回 failed、已完成的任務即使沒有受理欄位也回 accepted
 EXTRA_DISPATCH_CASES = (
     DispatchCase(
         name="reject_processing_long_after_the_deadline",
@@ -1516,14 +1530,6 @@ EXTRA_DISPATCH_CASES = (
         name="confirm_completed_without_acceptance",
         stored_job=build_ai_job(status="completed", result=completed_result()),
         op="confirm_dispatch",
-        now=DISPATCH_NOW,
-        expected_next="accepted",
-        written_job=None,
-    ),
-    DispatchCase(
-        name="reject_failed_with_worker_claimed",
-        stored_job=build_ai_job(status="failed", worker_claimed_at=CLAIMED_AT, result=rejected_result()),
-        op="reject_dispatch",
         now=DISPATCH_NOW,
         expected_next="accepted",
         written_job=None,
@@ -1572,7 +1578,7 @@ class DispatchOutcomeTest(WriteOperationTestCase):
                 self.assert_dispatch_outcome(case)
 
     def test_record_the_other_dispatch_outcomes(self):
-        """補充的派送結果：兩個操作都不看期限、已失敗與已完成的任務不寫入、受理欄位優先於狀態、不看 parser"""
+        """補充的派送結果：兩個操作都不看期限、已失敗與已完成的任務不寫入、不看 parser"""
         for case in EXTRA_DISPATCH_CASES:
             with self.subTest(case_name=case.name):
                 self.assert_dispatch_outcome(case)
@@ -2985,9 +2991,10 @@ class ResultTest(WriteOperationTestCase):
                 self.assert_no_lambda_calls(backend)
 
     def test_leave_out_the_job_id_that_is_not_a_string_in_the_failed_line(self):
-        """job_result_failed 的 job_id 只在請求的 job_id 是字串時才帶；空字串仍是字串，照樣帶 ""；其他操作與不是物件的事件不印
+        """job_result_failed 的 job_id 只在請求的 job_id 是字串時才帶；空字串仍是字串，照樣帶 ""，太長時只留開頭；
+        其他操作與不是物件的事件不印
 
-        job_id 是數字或 null 的 complete 與 fail 會先回 bad_request，走不到例外，所以把 _answer 換成直接拋出例外的替身，
+        job_id 不是小寫 UUID 的 complete 與 fail 會先回 bad_request，走不到例外，所以把 _answer 換成直接拋出例外的替身，
         再經 handle_request 送進去：這樣也確認原本的例外照樣往外拋。
         """
         error = RuntimeError("測試用的例外")
@@ -2997,6 +3004,11 @@ class ResultTest(WriteOperationTestCase):
             ("missing_job_id", {"op": "complete"}, [failed_entry("complete", "RuntimeError", None)]),
             ("empty_job_id", {"op": "fail", "job_id": ""}, [failed_entry("fail", "RuntimeError", "")]),
             ("string_job_id", {"op": "complete", "job_id": "j1"}, [failed_entry("complete", "RuntimeError", "j1")]),
+            (
+                "very_long_job_id",
+                {"op": "complete", "job_id": VERY_LONG_JOB_ID},
+                [failed_entry("complete", "RuntimeError", VERY_LONG_JOB_ID[:LOGGED_JOB_ID_LENGTH])],
+            ),
             ("other_operation", {"op": "claim", "job_id": "j1"}, []),
             ("op_that_is_not_a_string", {"op": ["complete"], "job_id": "j1"}, []),
             ("event_that_is_not_an_object", "complete", []),
@@ -3015,6 +3027,83 @@ class ResultTest(WriteOperationTestCase):
                 self.assertIs(raised.exception, error)
                 self.assertEqual(failed_entries(output.getvalue()), expected)
                 self.assertEqual(ignored_entries(output.getvalue()), [])
+
+    # spectra-scenario: backend-job-service / 紀錄裡過長的任務 ID 只留前 64 個字元
+    # spectra-scenario: backend-job-service / 紀錄裡過長的任務 ID 只留前 64 個字元 / 紀錄裡任務 ID 的長度
+    def test_keep_only_the_first_64_characters_of_the_job_id_in_the_lines(self):
+        """紀錄的 job_id 最多 64 個字元，留下的是開頭：5000 與 65 個字元截短，64 個字元與正常的 36 個字元原樣寫出"""
+        # (名稱, 事件的 job_id, 預期的 job_result_ignored, 預期的 job_result_failed)
+        rows = (
+            (
+                "5000_characters",
+                VERY_LONG_JOB_ID,
+                [ignored_entry("complete", "bad_request", VERY_LONG_JOB_ID[:64])],
+                [],
+            ),
+            (
+                "65_characters",
+                VERY_LONG_JOB_ID[:65],
+                [ignored_entry("complete", "bad_request", VERY_LONG_JOB_ID[:64])],
+                [],
+            ),
+            (
+                "64_characters",
+                VERY_LONG_JOB_ID[:64],
+                [ignored_entry("complete", "bad_request", VERY_LONG_JOB_ID[:64])],
+                [],
+            ),
+            ("lowercase_uuid", AI_JOB_ID, [], [failed_entry("complete", "ClientError", AI_JOB_ID)]),
+        )
+        for name, job_id, expected_ignored, expected_failed in rows:
+            with self.subTest(case_name=name):
+                backend, _ = self.arrange(CLAIMED_BY_A, RESULT_NOW)
+                backend.s3.fail("get_object", job_key(AI_JOB_ID), "AccessDenied", 403)
+                output = io.StringIO()
+                expects_function_error = self.assertRaises(ClientError) if expected_failed else contextlib.nullcontext()
+
+                with contextlib.redirect_stdout(output), expects_function_error:
+                    result = job_service_app.lambda_handler(complete_event(job_id=job_id), self.context)
+                    self.assert_error_result(result, error_result("bad_request", BAD_REQUEST_MESSAGE))
+
+                self.assertEqual(ignored_entries(output.getvalue()), expected_ignored)
+                self.assertEqual(failed_entries(output.getvalue()), expected_failed)
+
+    # spectra-scenario: backend-job-service / 印紀錄失敗時仍拋出原本的例外
+    def test_raise_the_original_error_when_the_failed_line_cannot_be_printed(self):
+        """complete 與 fail 讀任務時遇到 AccessDenied，印 job_result_failed 也出錯：往外拋的仍是 S3 的 AccessDenied"""
+        for name, event in (("complete", complete_event()), ("fail", fail_timeout_event())):
+            with self.subTest(case_name=name):
+                backend, _ = self.arrange(CLAIMED_BY_A, RESULT_NOW)
+                backend.s3.fail("get_object", job_key(AI_JOB_ID), "AccessDenied", 403)
+
+                with (
+                    mock.patch.object(job_api.helper, "log_event", side_effect=OSError("寫不進標準輸出")) as log_event,
+                    self.assertRaises(ClientError) as raised,
+                ):
+                    job_service_app.lambda_handler(event, self.context)
+
+                self.assertEqual(raised.exception.response["Error"]["Code"], "AccessDenied")
+                log_event.assert_called_once()
+                self.assertEqual(log_event.call_args.args[0]["event"], FAILED_EVENT)
+
+    def test_print_a_null_status_when_the_answer_has_no_status(self):
+        """回應是 not_processing 卻缺少 status：紀錄的 status 是 null，回答原樣回給呼叫端，不會變成函式錯誤
+
+        任務規則的回應一定有 status，所以把 _answer 換成替身，再經 handle_request 送進去。
+        """
+        response = {"ok": False, "error": {"code": "not_processing", "message": NOT_PROCESSING_MESSAGE}}
+        output = io.StringIO()
+
+        with (
+            mock.patch.object(job_api, "_answer", return_value=job_api._RequestAnswer(response)),
+            contextlib.redirect_stdout(output),
+        ):
+            result = job_api.handle_request(complete_event(), None)
+
+        self.assertIs(result, response)
+        [entry] = ignored_entries(output.getvalue())
+        self.assertEqual(entry["reason"], "not_processing")
+        self.assertIsNone(entry["status"])
 
     def test_print_nothing_for_the_errors_of_the_other_operations(self):
         """其他操作（get_packageable、create、claim、confirm_dispatch、save_extraction_log）的錯誤
@@ -3412,9 +3501,9 @@ class SaveExtractionLogTest(WriteOperationTestCase):
                 self.assert_no_lambda_calls(backend)
 
 
-# 範例表「Unrecognized requests」的全表 22 列，順序與 spec 相同。
-# 每列最後一個欄位是預期印出的 job_result_ignored 紀錄：只有 op 是 complete 或 fail 的四列各印一行，
-# reason 是 bad_request，job_id 是字串才帶；其他 18 列（包括最後三列 save_extraction_log）都不印
+# 範例表「Unrecognized requests」的全表 29 列，順序與 spec 相同。
+# 每列最後一個欄位是預期印出的 job_result_ignored 紀錄：只有 op 是 complete 或 fail 的六列各印一行，
+# reason 是 bad_request，job_id 是字串才帶；其他 23 列（包括最後四列 save_extraction_log）都不印
 SPEC_UNRECOGNIZED_EVENTS = (
     ("empty_object", {}, []),
     ("string_instead_of_object", "get_packageable", []),
@@ -3425,67 +3514,78 @@ SPEC_UNRECOGNIZED_EVENTS = (
     ("get_job", {"op": "get", "job_id": "j1"}, []),
     ("worker_event", {"_async_worker": True, "_worker_type": "photos", "job_id": "j1"}, []),
     ("unknown_op", {"op": "delete", "job_id": "j1"}, []),
-    (
-        "create_with_an_uppercase_job_id",
-        {
-            "op": "create",
-            "job_id": "00000000-0000-4000-8000-00000000001A",
-            "blog_url": AI_BLOG_URL,
-            "parser": "ai",
-        },
-        [],
-    ),
+    ("create_with_an_uppercase_job_id", create_event(job_id=UPPERCASE_JOB_ID), []),
     ("create_with_an_empty_blog_url", create_event(blog_url=""), []),
     ("create_with_an_uppercase_regular_parser", create_event(parser="Regular"), []),
     ("confirm_dispatch_with_an_empty_job_id", {"op": "confirm_dispatch", "job_id": ""}, []),
+    ("confirm_dispatch_with_a_short_job_id", {"op": "confirm_dispatch", "job_id": "j1"}, []),
+    ("reject_dispatch_with_a_short_job_id", {"op": "reject_dispatch", "job_id": "j1"}, []),
+    ("claim_with_a_short_job_id", claim_event(job_id="j1", request_id="r-1"), []),
+    ("claim_with_an_uppercase_job_id", claim_event(job_id=UPPERCASE_JOB_ID, request_id="r-1"), []),
+    ("claim_with_a_token_that_is_not_a_uuid", claim_event(claim_token="not-a-uuid", request_id="r-1"), []),
+    ("claim_without_a_request_id", without_field(claim_event(), "request_id"), []),
     (
-        "claim_with_a_token_that_is_not_a_uuid",
-        {"op": "claim", "job_id": "j1", "claim_token": "not-a-uuid", "request_id": "r-1", "parser": "ai"},
-        [],
-    ),
-    ("claim_without_a_request_id", {"op": "claim", "job_id": "j1", "claim_token": TOKEN_A, "parser": "ai"}, []),
-    (
-        "complete_with_a_result_that_is_a_list",
-        {"op": "complete", "job_id": "j1", "claim_token": TOKEN_A, "result": []},
+        "complete_with_a_short_job_id",
+        complete_event(job_id="j1", result={}),
         [ignored_entry("complete", "bad_request", "j1")],
     ),
     (
+        "complete_with_a_result_that_is_a_list",
+        complete_event(result=[]),
+        [ignored_entry("complete", "bad_request")],
+    ),
+    ("fail_with_a_short_job_id", fail_timeout_event(job_id="j1"), [ignored_entry("fail", "bad_request", "j1")]),
+    (
         "fail_without_a_result_or_timed_out",
-        {"op": "fail", "job_id": "j1", "claim_token": TOKEN_A},
-        [ignored_entry("fail", "bad_request", "j1")],
+        without_field(fail_timeout_event(), "timed_out"),
+        [ignored_entry("fail", "bad_request")],
     ),
     (
         "fail_with_both_a_result_and_timed_out",
-        {"op": "fail", "job_id": "j1", "claim_token": TOKEN_A, "result": {"errors": ["x"]}, "timed_out": True},
-        [ignored_entry("fail", "bad_request", "j1")],
+        fail_result_event({"errors": ["x"]}, timed_out=True),
+        [ignored_entry("fail", "bad_request")],
     ),
+    ("fail_with_timed_out_false", fail_timeout_event(timed_out=False), [ignored_entry("fail", "bad_request")]),
     (
-        "fail_with_timed_out_false",
-        {"op": "fail", "job_id": "j1", "claim_token": TOKEN_A, "timed_out": False},
-        [ignored_entry("fail", "bad_request", "j1")],
+        "save_extraction_log_with_a_short_job_id",
+        save_extraction_log_event(job_id="j1", logs=[]),
+        [],
     ),
     (
         "save_extraction_log_without_logs",
-        {"op": "save_extraction_log", "job_id": "j1", "claim_token": TOKEN_A},
+        without_field(save_extraction_log_event(job_id=AI_JOB_ID), "logs"),
         [],
     ),
     (
         "save_extraction_log_with_logs_that_is_an_object",
-        {"op": "save_extraction_log", "job_id": "j1", "claim_token": TOKEN_A, "logs": {}},
+        save_extraction_log_event(job_id=AI_JOB_ID, logs={}),
         [],
     ),
     (
         "save_extraction_log_with_a_token_that_is_not_a_uuid",
-        {"op": "save_extraction_log", "job_id": "j1", "claim_token": "not-a-uuid", "logs": []},
+        save_extraction_log_event(job_id=AI_JOB_ID, claim_token="not-a-uuid", logs=[]),
         [],
     ),
+)
+
+# 不是小寫 UUID 的任務 ID，每個寫入操作都要拒絕：結尾多一個換行、前面有空白、大寫字母、缺少連字號、太短、太長、
+# 其他文字的 UUID 寫法，以及會跑出任務資料夾的路徑。每一項是子測試名稱與任務 ID
+MALFORMED_JOB_IDS = (
+    ("trailing_newline", AI_JOB_ID + "\n"),
+    ("leading_space", " " + AI_JOB_ID),
+    ("uppercase", UPPERCASE_JOB_ID),
+    ("without_hyphens", AI_JOB_ID.replace("-", "")),
+    ("too_short", AI_JOB_ID[:-1]),
+    ("too_long", AI_JOB_ID + "0"),
+    ("urn", "urn:uuid:" + AI_JOB_ID),
+    ("path", "../" + AI_JOB_ID),
 )
 
 # 補充的無法辨識的寫入請求，任務 ID、網址與 parser 都帶著剛好會讀到已保存任務的值，所以誤判成可辨識就會讀到它
 # （parser 是 regular 的各種寫法：大小寫不同、前後有空白、放進清單或物件，都不是剛好的 "regular"）：
 # create 的任務 ID 格式不對（結尾多一個換行、前後有空白、大小寫混用、缺少或多出連字號、長度不對、其他文字的 UUID 寫法、
 # 阿拉伯數字以外的數字字元、不是字串）、網址缺少或不是非空字串、parser 缺少或不是剛好的 "ai"，
-# 以及 confirm_dispatch 與 reject_dispatch 的任務 ID 缺少或不是非空字串，
+# 以及 confirm_dispatch 與 reject_dispatch 的任務 ID 缺少、是空字串或不是字串，
 # claim 的任務 ID、認領代號（小寫 UUID）、request id（非空字串）與 parser 缺少或格式不對，
 # 以及 save_extraction_log 的任務 ID、認領代號（小寫 UUID）與 logs（JSON 陣列）缺少或格式不對
 EXTRA_UNRECOGNIZED_EVENTS = (
@@ -3592,7 +3692,7 @@ EXTRA_UNRECOGNIZED_EVENTS = (
 )
 
 # 補充的無法辨識的 complete 與 fail 請求（每列最後一個欄位是預期印出的紀錄，都是 reason 為 bad_request 的一行）：
-# 任務 ID 缺少或不是非空字串（不是字串時，紀錄沒有 job_id；空字串仍是字串，紀錄帶 ""）、
+# 任務 ID 缺少、是空字串或不是字串（不是字串時，紀錄沒有 job_id；空字串仍是字串，紀錄帶 ""）、
 # 認領代號缺少或不是小寫 UUID、complete 的 result 缺少或不是 JSON 物件、
 # fail 的 result 不是 JSON 物件、timed_out 不是剛好的 true、result 與 timed_out 兩個都有或兩個都沒有
 EXTRA_RESULT_UNRECOGNIZED_EVENTS = (
@@ -3718,12 +3818,34 @@ class UnrecognizedWriteRequestsTest(WriteOperationTestCase):
     # spectra-scenario: backend-job-service / Reject an unrecognized request
     # spectra-scenario: backend-job-service / Reject an unrecognized request / Unrecognized requests
     def test_reject_the_unrecognized_requests_in_the_spec(self):
-        """spec 範例表的全部 22 種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫；
-        op 是 complete 或 fail 的 4 列各印一行 reason 為 bad_request 的 job_result_ignored，其他 18 列不印
+        """spec 範例表的全部 29 種請求都回 bad_request，沒有任何 S3 呼叫，也沒有 Lambda 呼叫；
+        op 是 complete 或 fail 的 6 列各印一行 reason 為 bad_request 的 job_result_ignored，其他 23 列不印
         """
         for case_name, event, logged in SPEC_UNRECOGNIZED_EVENTS:
             with self.subTest(case_name=case_name):
                 self.assert_bad_request(event, logged)
+
+    def test_require_a_lowercase_uuid_from_every_write_operation(self):
+        """七個寫入操作的任務 ID 都要是小寫 UUID：其他欄位都合格，只有任務 ID 的寫法不對時，回 bad_request 而且不碰 S3
+
+        get_packageable 不在這裡：它的任務 ID 來自使用者，格式不對時照舊是 not_found（見 test_job_service）。
+        """
+        for name, job_id in MALFORMED_JOB_IDS:
+            for event in (
+                create_event(job_id=job_id),
+                dispatch_event("confirm_dispatch", job_id),
+                dispatch_event("reject_dispatch", job_id),
+                claim_event(job_id=job_id),
+                complete_event(job_id=job_id),
+                fail_timeout_event(job_id=job_id),
+                save_extraction_log_event(job_id=job_id),
+            ):
+                op = event["op"]
+                with self.subTest(case_name=name, op=op):
+                    is_result_operation = op in ("complete", "fail")
+                    self.assert_bad_request(
+                        event, [ignored_entry(op, "bad_request", job_id)] if is_result_operation else None
+                    )
 
     def test_reject_other_malformed_write_requests(self):
         """補充的格式錯誤寫入請求（任務 ID、網址、parser、認領代號、logs 的型別與內容不對）一律回 bad_request，不拋出例外，也不印紀錄"""

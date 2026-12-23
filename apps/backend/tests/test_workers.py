@@ -315,7 +315,10 @@ class CallFailureKindTests(unittest.TestCase):
     """data_models.CallFailureKind：成員名稱與值要和 Go 的 CallFailureKind（job_service_client.go）一致"""
 
     def test_members_and_values_match_go(self):
-        """九個分類的名稱與值固定；Python 沒有用到的 Go 分類（canceled、request_not_built）不先列出"""
+        """八個分類的名稱與值固定；Python 沒有用到的 Go 分類（canceled、request_not_built）不先列出
+
+        Go 的分類另外有 request_too_large：請求沒有送出，不算呼叫失敗，Python 由 jobs.client 直接寫進紀錄的 outcome。
+        """
         expected = {
             "THROTTLED": "throttled",
             "FUNCTION_ERROR": "function_error",
@@ -325,7 +328,6 @@ class CallFailureKindTests(unittest.TestCase):
             "INVOKE_ERROR": "invoke_error",
             "MALFORMED_RESPONSE": "malformed_response",
             "UNKNOWN_ERROR_CODE": "unknown_error_code",
-            "REQUEST_TOO_LARGE": "request_too_large",
         }
         self.assertEqual({kind.name: kind.value for kind in CallFailureKind}, expected)
 
@@ -918,6 +920,17 @@ class InvokeAsyncByNameTests(AwsErrorClassificationMixin, unittest.TestCase):
                 self.boto3_client.assert_not_called()
                 self.client.invoke.assert_not_called()
 
+    def test_invalid_timeouts_are_rejected_before_calling_lambda(self):
+        """兩個逾時秒數不是不小於 1 的整數（0、負數、布林、字串、小數、None）是呼叫端寫錯：ValueError，不建立 client、不呼叫"""
+        for name in ("connect_timeout_seconds", "read_timeout_seconds"):
+            for timeout in (0, -1, True, False, "2", 1.5, None):
+                with self.subTest(name=name, timeout=timeout):
+                    with self.assertRaisesRegex(ValueError, name):
+                        workers.invoke_async_by_name(FUNCTION_NAME, PAYLOAD, **{name: timeout})
+
+                    self.boto3_client.assert_not_called()
+                    self.client.invoke.assert_not_called()
+
     def test_payload_that_cannot_be_serialized_fails_before_calling_lambda(self):
         """事件內容無法轉成 JSON 是呼叫端寫錯：原樣拋出 TypeError，不建立 client、不呼叫，也不會被當成呼叫失敗"""
         with self.assertRaises(TypeError):
@@ -927,7 +940,10 @@ class InvokeAsyncByNameTests(AwsErrorClassificationMixin, unittest.TestCase):
         self.client.invoke.assert_not_called()
 
     def test_status_code_other_than_202_is_a_malformed_response(self):
-        """狀態碼不是 202 時拋出分類 malformed_response 的 ServiceCallFailure，帶著收到的狀態碼；就算是 400 這類拒絕狀態碼也不算確定拒絕"""
+        """狀態碼不是 202 時拋出分類 malformed_response 的 ServiceCallFailure；就算是 400 這類拒絕狀態碼也不算確定拒絕
+
+        收到的狀態碼只寫在說明裡，error_http_status 是 None：那個欄位只代表 AWS 錯誤帶的狀態碼。
+        """
         for status_code in (200, 201, 204, 400, 403, 404, 413, 429, 500):
             with self.subTest(status_code=status_code):
                 self.client.invoke.reset_mock()
@@ -938,7 +954,8 @@ class InvokeAsyncByNameTests(AwsErrorClassificationMixin, unittest.TestCase):
 
                 self.assertIs(type(caught.exception), workers.ServiceCallFailure)
                 self.assertEqual(caught.exception.kind, CallFailureKind.MALFORMED_RESPONSE)
-                self.assertEqual(caught.exception.error_http_status, status_code)
+                self.assertIsNone(caught.exception.error_http_status)
+                self.assertIn(str(status_code), str(caught.exception))
                 self.assertIsNone(caught.exception.error_code)
                 self.assertFalse(caught.exception.is_definite_rejection)
                 self.assertIsNone(caught.exception.__cause__)

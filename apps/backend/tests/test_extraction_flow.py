@@ -72,8 +72,8 @@ STORED_ELAPSED_TIME = 1.23
 TIMEOUT_ERROR = "等待圖片元素超時"
 # 擷取拋出例外時帶的訊息，也會原樣出現在任務結果的 error 欄位
 EXCEPTION_MESSAGE = "boom"
-# 事先保存在 S3 的一般任務 job_id
-STORED_JOB_ID = "stored-job"
+# 事先保存在 S3 的一般任務 job_id；認領與寫回結果只接受小寫 UUID
+STORED_JOB_ID = "00000000-0000-4000-8000-000000000021"
 # worker 略過任務時，在標準輸出印出的那一行紀錄的事件名稱
 SKIPPED_EVENT = "extraction_skipped"
 # 略過紀錄的 reason：任務不存在，或狀態不是處理中
@@ -104,9 +104,9 @@ TOO_LONG_BLOG_URL = BLOG_URL + "?q=" + "a" * 2017
 # 剛好 2048 位元組的網址（BLOG_URL 的 29 位元組，加上 ?q= 的 3 位元組與 2016 個 a），是允許的最長長度；它的正規網址就是 BLOG_URL
 LONGEST_ACCEPTED_BLOG_URL = BLOG_URL + "?q=" + "a" * 2016
 # 狀態查詢時 S3 沒有文件的任務 job_id
-MISSING_JOB_ID = "missing-job"
+MISSING_JOB_ID = "00000000-0000-4000-8000-000000000022"
 # 狀態查詢時 S3 讀取文件會回報 AccessDenied 的任務 job_id
-LOCKED_JOB_ID = "locked-job"
+LOCKED_JOB_ID = "00000000-0000-4000-8000-000000000023"
 # 狀態查詢範例表裡「已完成」那一列保存的結果：1 個圖片網址
 COMPLETED_STORED_RESULT = {
     "total_images": 1,
@@ -1146,6 +1146,35 @@ class ExtractionFlowTest(unittest.TestCase):
         )
         self.assertEqual(backend.s3.read_json(results_key(STORED_JOB_ID)), claimed_document(stored_job, claim_token))
 
+    # 規格內文的補充：認領回來的任務沒有期限時，回應的形狀不對，也是結果不明；規格的情境沒有列這一種，所以不標 spectra-scenario
+    def test_claim_again_when_the_claimed_job_has_no_deadline(self):
+        """第一次 claim 的回應少了 expires_at：不拿它計算期限，以同一個認領代號再認領，拿到完整的任務之後照常擷取"""
+        backend = install_backend_fakes(self)
+        stored_job = self.seed_processing_job(backend)
+        backend.extraction.returns(BLOG_URL, image_urls=IMAGE_URLS, elapsed_time=RAW_ELAPSED_TIME)
+        incomplete_job = {name: value for name, value in stored_job.items() if name != "expires_at"}
+        backend.lambda_client.respond_to_next_call_with(
+            json.dumps({"ok": True, "job": incomplete_job}).encode("utf-8"), function_name=JOB_SERVICE_FUNCTION_NAME
+        )
+
+        output = self.run_worker(backend, worker_event(STORED_JOB_ID))
+
+        claims = job_service_sync_calls(backend, "claim")
+        self.assertEqual(len(claims), 2)
+        claim_token = self.assert_claim_request(claims[0].payload, STORED_JOB_ID)
+        self.assertEqual(claims[1].payload, claims[0].payload)
+        self.assertEqual(backend.extraction.calls, [BLOG_URL])
+        self.assertEqual(
+            job_service_calls_logged(output),
+            [
+                ("claim", "malformed_response"),
+                ("claim", "ok"),
+                ("complete", "queued"),
+                ("save_extraction_log", "ok"),
+            ],
+        )
+        self.assertEqual(backend.s3.read_json(results_key(STORED_JOB_ID)), claimed_document(stored_job, claim_token))
+
     # 規格內文的補充：第二次認領又是結果不明的呼叫失敗時，入口以錯誤結束；規格的情境沒有列這一種，所以不標 spectra-scenario
     def test_end_with_an_error_when_the_second_claim_is_also_unknown(self):
         """兩次 claim 都以函式錯誤結束：入口以錯誤結束，只認領兩次，不擷取、不印略過紀錄、不保存 log"""
@@ -1459,7 +1488,7 @@ class ExtractionFlowTest(unittest.TestCase):
 
     # spectra-scenario: backend-photo-extraction / Report an unknown job
     def test_report_unknown_job(self):
-        """S3 回報任務文件不存在（NoSuchKey）時，GET /api/jobs/missing-job 回 HTTP 404"""
+        """S3 回報任務文件不存在（NoSuchKey）時，這個任務的 GET /api/jobs/{job_id} 回 HTTP 404"""
         backend = install_backend_fakes(self)
         self.assertEqual(backend.s3.keys(), [])
 

@@ -47,8 +47,8 @@ REAL_EXTRACTION = naver_module.download_images_from_naver_blog
 BLOG_URL = "https://blog.naver.com/user/1"
 # 擷取替身回報的圖片網址：只放一個，worker 的流程測試不在乎內容
 IMAGE_URL = "https://postfiles.pstatic.net/blog/1.jpg?type=w3840"
-# 這支測試使用的任務 ID
-JOB_ID = "cleanup-job"
+# 這支測試使用的任務 ID；認領與寫回結果只接受小寫 UUID
+JOB_ID = "00000000-0000-4000-8000-000000000041"
 # 固定時鐘的時間（UTC 秒），也是任務文件的 created_at
 NOW = 1_700_000_000
 # 一般任務的有效秒數：任務文件的 expires_at 是 created_at 再加這麼多秒

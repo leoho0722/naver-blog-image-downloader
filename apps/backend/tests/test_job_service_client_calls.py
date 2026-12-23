@@ -9,7 +9,7 @@
   放在 PackagingServiceCallLogTest），加上五個函式各自成功與失敗時的紀錄、整數毫秒、紀錄不含請求與回答的內容、
   函式名稱沒設定時不呼叫也不印
 - 錯誤還原（RuleErrorRestoreTest）：claim 與 save_extraction_log 的規則錯誤還原成 jobs.errors 的具名例外，
-  bad_request 拋 JobServiceRuleError，不認得的代號與形狀不對拋 ServiceInvocationError；既有 get_packageable 的行為不變；
+  bad_request 拋 UnmappedJobServiceRuleError，不認得的代號與形狀不對拋 ServiceInvocationError；既有 get_packageable 的行為不變；
   共用範例裡這兩個操作的回答也照同樣的規則解讀
 - 請求（RequestShapeTest）：每個新操作組出的請求等於 contracts/job/operations.json 同操作範例的 request
 - 時間限制（CallLimitTest）：範例表「Call limits」的每一列，加上 claim 的設定；invoke_sync 新增的連線逾時參數
@@ -394,6 +394,21 @@ def arrange_success_without_job(test: MockedLambdaTestCase):
     test.answer_with({"ok": True})
 
 
+def arrange_claimed_job_without_expires_at(test: MockedLambdaTestCase):
+    """認領成功，但回應的 job 沒有 expires_at"""
+    test.answer_with({"ok": True, "job": {name: value for name, value in CLAIMED_JOB.items() if name != "expires_at"}})
+
+
+def arrange_claimed_job_with_a_boolean_expires_at(test: MockedLambdaTestCase):
+    """認領成功，但回應的 job.expires_at 是布林值 true"""
+    test.answer_with({"ok": True, "job": {**CLAIMED_JOB, "expires_at": True}})
+
+
+def arrange_event_answered_with_200(test: MockedLambdaTestCase):
+    """Lambda 以狀態碼 200 回應非同步呼叫，而不是約定的 202"""
+    test.client.invoke.side_effect = lambda **kwargs: {"StatusCode": 200}
+
+
 def arrange_teapot(test: MockedLambdaTestCase):
     """回應帶了呼叫端不認得的錯誤代號 teapot"""
     test.answer_with(rule_error_answer("teapot", "我是茶壺"))
@@ -420,7 +435,8 @@ def call_complete_with_a_request_one_byte_too_long() -> Any:
     return job_client.complete(JOB_ID, CLAIM_TOKEN, result)
 
 
-# 範例表「Call outcomes」除了 get_packageable 回 not_ready 以外的九列；用 claim 呼叫，請求太大那一列用 complete
+# 範例表「Call outcomes」除了 get_packageable 回 not_ready 以外的十二列，順序與 spec 相同；
+# 用 claim 呼叫，請求太大與狀態碼 200 那兩列用 complete
 OUTCOME_CASES = (
     OutcomeCase(
         "already_claimed",
@@ -465,8 +481,26 @@ OUTCOME_CASES = (
         True,
     ),
     OutcomeCase(
-        "malformed_response",
+        "claimed_without_a_job",
         arrange_success_without_job,
+        call_claim,
+        workers.ServiceInvocationError,
+        CallFailureKind.MALFORMED_RESPONSE,
+        {"op": "claim", "job_id": JOB_ID, "outcome": "malformed_response"},
+        True,
+    ),
+    OutcomeCase(
+        "claimed_without_expires_at",
+        arrange_claimed_job_without_expires_at,
+        call_claim,
+        workers.ServiceInvocationError,
+        CallFailureKind.MALFORMED_RESPONSE,
+        {"op": "claim", "job_id": JOB_ID, "outcome": "malformed_response"},
+        True,
+    ),
+    OutcomeCase(
+        "claimed_with_a_boolean_expires_at",
+        arrange_claimed_job_with_a_boolean_expires_at,
         call_claim,
         workers.ServiceInvocationError,
         CallFailureKind.MALFORMED_RESPONSE,
@@ -490,6 +524,15 @@ OUTCOME_CASES = (
         None,
         {"op": "complete", "job_id": JOB_ID, "outcome": "request_too_large"},
         False,
+    ),
+    OutcomeCase(
+        "event_answered_with_200",
+        arrange_event_answered_with_200,
+        call_complete,
+        workers.ServiceCallFailure,
+        CallFailureKind.MALFORMED_RESPONSE,
+        {"op": "complete", "job_id": JOB_ID, "outcome": "malformed_response"},
+        True,
     ),
     OutcomeCase(
         "timeout",
@@ -527,7 +570,8 @@ class CallOutcomeLogTest(MockedLambdaTestCase):
         """範例表的每一列（get_packageable 回 not_ready 那一列由打包服務呼叫，見 PackagingServiceCallLogTest）
 
         每列呼叫都拋出預期的例外（kind 也對），標準輸出剛好一行紀錄，欄位剛好是預期的（含節流與 AccessDenied 帶的
-        error_code 與 error_http_status，其他列沒有這兩個欄位）；請求太大那一列完全沒有呼叫 Lambda。
+        error_code 與 error_http_status，其他列沒有這兩個欄位，包括狀態碼 200 那一列：它不是 AWS 錯誤）；
+        請求太大那一列完全沒有呼叫 Lambda。
         """
         for case in OUTCOME_CASES:
             with self.subTest(case_name=case.name):
@@ -746,7 +790,7 @@ RULE_CASES = (
         "bad_request",
         "bad_request",
         {},
-        job_client.JobServiceRuleError,
+        job_client.UnmappedJobServiceRuleError,
         {"code": JobServiceErrorCode.BAD_REQUEST},
         True,
     ),
@@ -769,11 +813,14 @@ MALFORMED_ANSWERS = (
     ("conflict_with_an_unknown_field", rule_error_answer("conflict", "請求與已保存的任務不符", field="other")),
 )
 
-# 回答的形狀不對（成功的那一側，只有 claim 要有 job）：每一列是子測試名稱與任務服務的回答
+# 回答的形狀不對（成功的那一側，只有 claim 要有帶整數 expires_at 的 job）：每一列是子測試名稱與任務服務的回答
 MALFORMED_SUCCESS_ANSWERS = (
     ("success_without_job", {"ok": True}),
     ("job_is_a_list", {"ok": True, "job": [JOB_ID]}),
     ("job_is_null", {"ok": True, "job": None}),
+    ("expires_at_is_null", {"ok": True, "job": {**CLAIMED_JOB, "expires_at": None}}),
+    ("expires_at_is_a_string", {"ok": True, "job": {**CLAIMED_JOB, "expires_at": "1900000480"}}),
+    ("expires_at_is_a_decimal", {"ok": True, "job": {**CLAIMED_JOB, "expires_at": 1900000480.5}}),
 )
 
 # 這兩個同步操作不認得的錯誤代號：不在列舉裡的、大小寫不同的、空字串，以及只有打包才會用到的 not_ready
@@ -814,12 +861,12 @@ class RuleErrorRestoreTest(MockedLambdaTestCase):
                     self.assertEqual(call_log_lines(output)[0]["outcome"], case.code)
 
     def test_raise_a_rule_error_for_bad_request(self):
-        """bad_request 是認得、但沒有具名例外的代號：拋出 JobServiceRuleError，帶 code，不是 ServiceInvocationError"""
+        """bad_request 是認得、但沒有具名例外的代號：拋出 UnmappedJobServiceRuleError，帶 code，不是 ServiceInvocationError"""
         for call in (call_claim, call_save_extraction_log):
             with self.subTest(function=call.__name__):
                 self.answer_with(rule_error_answer("bad_request", "無法辨識的任務服務請求"))
 
-                with self.assertRaises(job_client.JobServiceRuleError) as raised:
+                with self.assertRaises(job_client.UnmappedJobServiceRuleError) as raised:
                     call()
 
                 self.assertEqual(raised.exception.code, "bad_request")
@@ -841,7 +888,7 @@ class RuleErrorRestoreTest(MockedLambdaTestCase):
                         call()
 
                     self.assertEqual(raised.exception.kind, CallFailureKind.UNKNOWN_ERROR_CODE)
-                    self.assertNotIsInstance(raised.exception, job_client.JobServiceRuleError)
+                    self.assertNotIsInstance(raised.exception, job_client.UnmappedJobServiceRuleError)
                     line = call_log_lines(output)[0]
                     self.assertEqual(line["outcome"], "unknown_error_code")
                     # 任務服務回的代號文字不放進紀錄：紀錄的每個欄位值都不是它
@@ -850,7 +897,8 @@ class RuleErrorRestoreTest(MockedLambdaTestCase):
     def test_raise_an_invocation_error_for_an_answer_with_the_wrong_shape(self):
         """回答的形狀不對：ServiceInvocationError，kind 是 malformed_response，紀錄的 outcome 也是；不猜測欄位、不當成成功
 
-        失敗的那一側的各種寫法，claim 與 save_extraction_log 都一樣；成功卻沒有 job（或 job 不是物件）只有 claim 會失敗。
+        失敗的那一側的各種寫法，claim 與 save_extraction_log 都一樣；成功卻沒有 job、job 不是物件或 expires_at 不是整數，
+        只有 claim 會失敗。
         """
         for call in (call_claim, call_save_extraction_log):
             for case_name, answer in MALFORMED_ANSWERS:
@@ -861,6 +909,30 @@ class RuleErrorRestoreTest(MockedLambdaTestCase):
             with self.subTest(function="call_claim", case_name=case_name):
                 self.answer_with(answer)
                 self.assert_malformed_response(call_claim)
+
+    def test_leave_the_received_expires_at_out_of_the_error(self):
+        """認領回來的 expires_at 不是整數：例外的說明只說缺什麼，不寫出收到的值"""
+        self.answer_with({"ok": True, "job": {**CLAIMED_JOB, "expires_at": "unexpected-text"}})
+
+        with captured_stdout() as output, self.assertRaises(workers.ServiceInvocationError) as raised:
+            call_claim()
+
+        self.assertIn("expires_at", str(raised.exception))
+        self.assertNotIn("unexpected-text", str(raised.exception))
+        self.assertNotIn("unexpected-text", output.getvalue())
+
+    def test_do_not_require_expires_at_from_get_packageable(self):
+        """get_packageable 不檢查 expires_at：已完成的任務沒有它，或它不是整數，照樣能打包"""
+        completed_job = {**CLAIMED_JOB, "status": "completed", "result": RESULT}
+        without_expires_at = {name: value for name, value in completed_job.items() if name != "expires_at"}
+        for case_name, job in (("missing", without_expires_at), ("text", {**completed_job, "expires_at": "soon"})):
+            with self.subTest(case_name=case_name):
+                self.answer_with({"ok": True, "job": job})
+
+                with captured_stdout() as output:
+                    self.assertEqual(call_get_packageable(), job)
+
+                self.assert_one_call_line(output, {"op": "get_packageable", "job_id": JOB_ID, "outcome": "ok"})
 
     def test_return_the_stored_job_of_a_claim(self):
         """claim 成功：回傳任務服務保存的任務文件，原樣，剛好呼叫一次"""
@@ -882,7 +954,7 @@ class RuleErrorRestoreTest(MockedLambdaTestCase):
     def test_keep_the_behavior_of_get_packageable(self):
         """既有的 get_packageable 不變：not_found、malformed、not_ready 還原成具名例外；其他代號拋 ServiceInvocationError
 
-        bad_request 與 unavailable 在這裡不是規則失敗，拋的不是 JobServiceRuleError，也不是 JobConflictError；
+        bad_request 與 unavailable 在這裡不是規則失敗，拋的不是 UnmappedJobServiceRuleError，也不是 JobConflictError；
         紀錄的 outcome 是任務服務回報的代號，不認得的代號是 unknown_error_code。
         """
         with self.subTest(case_name="not_ready"):
@@ -905,7 +977,7 @@ class RuleErrorRestoreTest(MockedLambdaTestCase):
                 self.answer_with(rule_error_answer(code, RULE_MESSAGE))
                 with captured_stdout() as output, self.assertRaises(workers.ServiceInvocationError) as raised:
                     call_get_packageable()
-                self.assertNotIsInstance(raised.exception, job_client.JobServiceRuleError)
+                self.assertNotIsInstance(raised.exception, job_client.UnmappedJobServiceRuleError)
                 self.assertNotIsInstance(raised.exception, JobConflictError)
                 self.assertEqual(call_log_lines(output)[0]["outcome"], code)
 
@@ -1161,6 +1233,20 @@ class CallLimitTest(MockedLambdaTestCase):
                         "test-function",
                         {"op": "get_packageable", "job_id": "j1"},
                         connect_timeout_seconds=connect_timeout,
+                    )
+
+                self.boto3_client.assert_not_called()
+                self.client.invoke.assert_not_called()
+
+    def test_invoke_sync_rejects_an_invalid_read_timeout(self):
+        """讀取逾時不是不小於 1 的整數，和連線逾時一樣是呼叫端寫錯：ValueError，不建立 client、不呼叫"""
+        for read_timeout in (0, -1, True, False, "1", 1.5, None):
+            with self.subTest(read_timeout=read_timeout):
+                with self.assertRaisesRegex(ValueError, "read_timeout_seconds"):
+                    workers.invoke_sync(
+                        "test-function",
+                        {"op": "get_packageable", "job_id": "j1"},
+                        read_timeout_seconds=read_timeout,
                     )
 
                 self.boto3_client.assert_not_called()
