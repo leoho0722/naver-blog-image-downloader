@@ -3840,11 +3840,11 @@ class UnrecognizedWriteRequestsTest(WriteOperationTestCase):
                 fail_timeout_event(job_id=job_id),
                 save_extraction_log_event(job_id=job_id),
             ):
-                op = event["op"]
-                with self.subTest(case_name=name, op=op):
-                    is_result_operation = op in ("complete", "fail")
+                operation = event["op"]
+                with self.subTest(case_name=name, operation=operation):
+                    is_result_operation = operation in ("complete", "fail")
                     self.assert_bad_request(
-                        event, [ignored_entry(op, "bad_request", job_id)] if is_result_operation else None
+                        event, [ignored_entry(operation, "bad_request", job_id)] if is_result_operation else None
                     )
 
     def test_reject_other_malformed_write_requests(self):

@@ -53,7 +53,7 @@
 
 - Affected specs: backend-image-packaging, backend-job-service
 - Affected code:
-  - Modified: apps/backend/src/storage/s3.py, apps/backend/src/packager/worker.py, apps/backend/src/packager/service.py, apps/backend/src/packager/repository.py, apps/backend/src/packager/archive.py, apps/backend/src/packager/error_codes.py, apps/backend/src/jobs/repository.py, apps/backend/src/jobs/service.py, apps/backend/src/helper.py, apps/backend/tests/test_package_deadline.py, apps/backend/tests/test_packager_service.py, apps/backend/tests/test_packaging_flow.py, apps/backend/tests/test_job_service_writes.py, apps/backend/tests/test_archive.py, apps/backend/tests/test_invocation_log_scope.py, apps/backend/tests/test_helper_log_event.py, apps/backend/CLAUDE.md, infra/README.md, apps/backend/pyproject.toml, apps/backend/uv.lock
+  - Modified: apps/backend/src/storage/s3.py, apps/backend/src/packager/worker.py, apps/backend/src/packager/service.py, apps/backend/src/packager/repository.py, apps/backend/src/packager/archive.py, apps/backend/src/packager/error_codes.py, apps/backend/src/jobs/repository.py, apps/backend/src/jobs/service.py, apps/backend/src/helper.py, apps/backend/tests/test_package_deadline.py, apps/backend/tests/test_packager_service.py, apps/backend/tests/test_packaging_flow.py, apps/backend/tests/test_job_service_writes.py, apps/backend/tests/test_job_service_packaging.py, apps/backend/tests/test_archive.py, apps/backend/tests/test_invocation_log_scope.py, apps/backend/tests/test_helper_log_event.py, apps/backend/CLAUDE.md, infra/README.md, apps/backend/pyproject.toml, apps/backend/uv.lock
   - New: none
   - Removed: none
 - 部署：Backend CD（`backend-v3.2.1`）。CloudFormation 模板與其他元件不變。

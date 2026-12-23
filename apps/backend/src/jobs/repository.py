@@ -6,7 +6,7 @@ jobs 套件裡只有這個檔案可以匯入 storage，其他模組都要經由�
 
 from storage import keys, s3
 
-# 條件寫入時「物件已被別人更新」的例外，從 storage.s3 原樣轉出，
+# 條件寫入時「物件在讀取之後已被別人更新或刪除」的例外，從 storage.s3 原樣轉出，
 # 讓 jobs.service 接得到這個例外，卻不必直接匯入 storage
 ConditionalWriteConflict = s3.ConditionalWriteConflict
 

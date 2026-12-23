@@ -2031,6 +2031,8 @@ filter event = "dispatch_failure"
   | stats count() by status, reason
   ```
 
+  `reason` 是 `write_conflict` 時，結果可能其實已經寫入：第三次（最後一次）寫入成功、卻沒收到回應時也會印這一行。以 S3 的打包文件的 `status` 為準。
+
   這兩種紀錄的 `reason` 常是 `deadline_passed` 時，對照打包服務函式的 `Throttles` 指標，確認是不是並行名額被節流、拉長了事件排隊；必要時調長 `PACKAGE_LIFETIME_SECONDS`（合約測試要求它至少比函式的 `Timeout` 長 60 秒）。
 
 - **打包 log 存不進 S3 的次數**：打包本身不受影響，只少一份除錯用的 log。照片函式的日誌群組以 `extraction_log_not_saved` 查同樣的情況。

@@ -591,6 +591,18 @@ class PackageDeadlineStatusTest(unittest.TestCase):
         self.assertEqual(len(backend.s3.calls_to("put_object", PACKAGE_KEY)), 1)
         self.assertEqual(package_failed_lines(output), [])
 
+    def test_settle_with_a_new_token_every_query(self):
+        """每次狀態查詢都產生新的收斂代號：同樣逾期的打包各查詢一次，保存的代號不同，才分得出是不是自己收斂的"""
+        tokens = []
+        for _ in range(2):
+            backend = install_backend_fakes(self)
+            backend.s3.seed_json(PACKAGE_KEY, package_document("processing", 1_900_000_180))
+
+            query_status(backend)
+
+            tokens.append(stored_settlement_token(self, backend))
+        self.assertEqual(len(set(tokens)), 2)
+
     # spectra-scenario: backend-image-packaging / 收斂的回應遺失時仍印一行
     def test_print_one_line_when_the_answer_to_the_settling_write_is_lost(self):
         """收斂已寫進 S3、回應遺失，重送被拒絕：重讀認出自己的收斂代號，補印剛好一行 package_failed，不再寫入
@@ -1409,6 +1421,7 @@ class PackageClaimWorkerTest(PackageClaimTestCase):
         puts = backend.s3.calls_to("put_object", PACKAGE_KEY)
         self.assertEqual(len(puts), 2)
         self.assertEqual(len({put.json_body()["worker_claim_token"] for put in puts}), 1)
+        self.assertEqual({put.json_body()["worker_request_id"] for put in puts}, {"req-1"})
         self.assert_nothing_done_for_the_job(backend)
         self.assertEqual(package_failed_lines(output.getvalue()), [])
         self.assertEqual(event_json_lines(output.getvalue(), WORKER_SKIPPED_EVENT), [])
@@ -1458,6 +1471,9 @@ class PackageClaimWorkerTest(PackageClaimTestCase):
                 ]
                 self.assertEqual(len(claims), claim_writes)
                 self.assertEqual({claim["worker_claim_token"] for claim in claims}, {final["worker_claim_token"]})
+                # 再認領一次時也帶同一個 request id，才能從打包文件對到這次執行的 REPORT 行
+                self.assertEqual({claim["worker_request_id"] for claim in claims}, {"req-1"})
+                self.assertEqual(final["worker_request_id"], "req-1")
 
     # spectra-scenario: backend-image-packaging / 認領時收斂的回應遺失仍印一行
     # spectra-scenario: backend-image-packaging / 認領時收斂的回應遺失仍印一行 / 沒有收到回應之後
