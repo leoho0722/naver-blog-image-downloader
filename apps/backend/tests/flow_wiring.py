@@ -228,7 +228,7 @@ class Backend:
             valid_entries = [member.value for member in Entry]
             raise ValueError(f"不認得的入口 {entry!r}，只能是 {valid_entries}") from None
         if target is Entry.PHOTO:
-            return app.lambda_handler(event, context or lambda_context())
+            return _invoke_photo_function(event, context or lambda_context())
         if target is Entry.PACKAGER:
             return packager_app.lambda_handler(event, context or packager_context())
         return job_service_app.lambda_handler(event, context or job_service_context())
@@ -258,7 +258,7 @@ class Backend:
             if invocation.error is not None:
                 continue
             if invocation.function_name == EXTRACTION_FUNCTION_NAME:
-                app.lambda_handler(invocation.payload, lambda_context())
+                _invoke_photo_function(invocation.payload, lambda_context())
             elif invocation.function_name == PACKAGER_FUNCTION_ARN:
                 packager_app.lambda_handler(invocation.payload, packager_context())
             elif invocation.function_name in (JOB_SERVICE_FUNCTION_NAME, JOB_SERVICE_FUNCTION_ARN):
@@ -272,6 +272,23 @@ class Backend:
 def _make_extraction_result(total_images, successful_downloads, failure_downloads, image_urls, errors, elapsed_time):
     """以後端的擷取結果類別建立擷取替身要回傳的結果"""
     return DownloadResult(total_images, successful_downloads, failure_downloads, image_urls, errors, elapsed_time)
+
+
+def _invoke_photo_function(event: Any, context: Any) -> Any:
+    """執行照片函式的入口，期間移除 IMAGE_HOSTS：正式環境只有打包服務有它，照片函式的程式又讀到它時測試才會失敗
+
+    所有經這裡執行照片函式的測試都適用，包括擷取失敗與逾時處理。
+
+    Args:
+        event: 照片函式收到的事件
+        context: 照片函式的 Lambda context
+
+    Returns:
+        照片函式入口的回傳值
+    """
+    with mock.patch.dict(os.environ):
+        os.environ.pop("IMAGE_HOSTS", None)
+        return app.lambda_handler(event, context)
 
 
 def _invoke_packager(event: Any) -> Any:

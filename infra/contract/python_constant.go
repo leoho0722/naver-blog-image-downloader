@@ -54,6 +54,7 @@ func scanPythonLine(openQuote, text string) string {
 
 // pythonCodeLines 把 Python 原始碼拆成一行一行 (依檔案順序，去掉行尾的換行字元)，略過從多行字串裡面開始的行：
 // docstring 與其他多行字串的內容只是文字，寫得再像設定也不會改變常數的值。多行字串開始的那一行本身要留下，它前面可能是程式。
+// 多行字串結束的那一行也略過，所以寫在結尾引號後面的程式不會被檢查到 (目前的 Python 檔案沒有這種寫法，ruff format 也不會排成這樣)。
 // 檔案結束時多行字串還沒關閉就回傳錯誤，寫出它從第幾行開始：後面的行都被略過了，不能當成檢查過。
 func pythonCodeLines(source string) ([]pythonSourceLine, error) {
 	var lines []pythonSourceLine

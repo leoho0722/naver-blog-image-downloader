@@ -195,10 +195,9 @@ class PhotoFunctionEntryTests(unittest.TestCase):
     def call_photo_function(self, backend: Backend, event: Any, *, debug_mode: bool = False) -> tuple[Any, str]:
         """把事件交給照片函式的入口，回傳入口的回傳值與這次呼叫印到標準輸出的全文
 
-        呼叫期間的環境變數比照正式環境的照片函式，不受開發者本機環境的影響，呼叫結束後還原：
-        - DEBUG_MODE：debug_mode 是 False 時移除（標準輸出才只有 helper.log_event 印的純 JSON 行），是 True 時設成 1
-        - IMAGE_HOSTS：一律移除。正式環境只有打包服務有它（flow_wiring 替整個測試行程設好），
-          照片函式的程式又讀到它時，這裡才會失敗
+        呼叫期間的環境變數 DEBUG_MODE 由這個函式決定，不受開發者本機環境的影響，呼叫結束後還原：
+        debug_mode 是 False 時移除（標準輸出才只有 helper.log_event 印的純 JSON 行），是 True 時設成 1。
+        IMAGE_HOSTS 由 flow_wiring 在執行照片函式的入口時移除。
         標準輸出換成嚴格的 UTF-8 串流，和 Lambda 一樣：印出無法編碼的字元會拋出錯誤，io.StringIO 測不出來。
         入口拋出例外時，測試直接失敗。
 
@@ -210,7 +209,6 @@ class PhotoFunctionEntryTests(unittest.TestCase):
         buffer = io.BytesIO()
         output = io.TextIOWrapper(buffer, encoding="utf-8")
         with mock.patch.dict(os.environ):
-            os.environ.pop("IMAGE_HOSTS", None)
             if debug_mode:
                 os.environ["DEBUG_MODE"] = "1"
             else:
