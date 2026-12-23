@@ -370,7 +370,7 @@ func (w *Worker) claimJob(ctx context.Context, jobID, claimToken, requestID stri
 // 要以同一個認領代號再呼叫一次。沒有錯誤、任務服務依規則回的錯誤與被節流 (這次呼叫沒有執行) 都不用再呼叫。
 func isRepeatableClaimFailure(err error) bool {
 	var callFailure *JobServiceCallFailure
-	return errors.As(err, &callFailure) && callFailure.Kind != CallFailureThrottled
+	return errors.As(err, &callFailure) && callFailure.Kind != CallFailureKindThrottled
 }
 
 // parseBeforeDeadline 在解析期限內呼叫解析器：
@@ -438,7 +438,7 @@ func (w *Worker) publishResult(ctx context.Context, claimedJob Job, claimToken s
 	result = normalizeJobResult(result)
 	err := w.jobService.Complete(ctx, claimedJob.JobID, claimToken, result)
 	var callFailure *JobServiceCallFailure
-	if errors.As(err, &callFailure) && callFailure.Kind == CallFailureRequestTooLarge {
+	if errors.As(err, &callFailure) && callFailure.Kind == CallFailureKindRequestTooLarge {
 		logResultTooLarge(w.logger, claimedJob.JobID, len(result.ImageURLs))
 		return w.sendFailure(ctx, claimedJob, claimToken, FailureWithResult(JobResult{Errors: []string{resultTooLargeMessage}}), diagnostics)
 	}
@@ -521,18 +521,6 @@ func logResultTooLarge(logger *slog.Logger, jobID string, imageCount int) {
 		slog.Int("image_url_count", imageCount),
 		slog.Int("max_request_bytes", maxAsyncRequestBytes),
 	)
-}
-
-// normalizeJobResult 確保結果裡的照片清單與錯誤清單不是 nil，寫成 JSON 時固定是 [] 而不是 null，
-// Python 與 Web 讀取時才不必特別處理。
-func normalizeJobResult(result JobResult) JobResult {
-	if result.ImageURLs == nil {
-		result.ImageURLs = []string{}
-	}
-	if result.Errors == nil {
-		result.Errors = []string{}
-	}
-	return result
 }
 
 // workerEventFromJSON 判斷 Lambda 收到的原始事件是不是背景 worker 事件：有 _worker_type 欄位就是，並回傳解析出的事件；

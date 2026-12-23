@@ -877,17 +877,18 @@ func failureCase(name string, err error, kind CallFailureKind, errorCode string,
 // 在六個操作都歸成對應的呼叫失敗分類，保留 AWS 錯誤代碼與 HTTP 狀態碼，而且只呼叫一次 (客戶端自己不重試)。
 func TestJobServiceClientClassifiesInvokeErrors(t *testing.T) {
 	cases := []jobServiceFailureCase{
-		failureCase("節流：TooManyRequestsException", lambdaTypedResponseError(http.StatusTooManyRequests, &lambdatypes.TooManyRequestsException{Message: aws.String("Rate Exceeded.")}), CallFailureThrottled, "TooManyRequestsException", http.StatusTooManyRequests),
-		failureCase("節流：只有 HTTP 狀態碼 429", lambdaHTTPResponseError(http.StatusTooManyRequests, "SomeNewThrottleCode", smithy.FaultClient), CallFailureThrottled, "SomeNewThrottleCode", http.StatusTooManyRequests),
-		failureCase("逾時：context 到期", fmt.Errorf("send request failed: %w", context.DeadlineExceeded), CallFailureTimeout, "", 0),
-		failureCase("逾時：SDK 的讀取逾時", &awshttp.ResponseTimeoutError{TimeoutDur: time.Second}, CallFailureTimeout, "", 0),
-		failureCase("逾時：服務端回報 RequestTimeoutException", lambdaHTTPResponseError(http.StatusRequestTimeout, "RequestTimeoutException", smithy.FaultClient), CallFailureTimeout, "RequestTimeoutException", http.StatusRequestTimeout),
-		failureCase("取消：context 被取消", fmt.Errorf("send request failed: %w", context.Canceled), CallFailureCanceled, "", 0),
-		failureCase("取消：SDK 的 CanceledError", &smithy.CanceledError{Err: errors.New("request canceled")}, CallFailureCanceled, "", 0),
-		failureCase("Lambda 服務錯誤：沒有呼叫權限", lambdaHTTPResponseError(http.StatusForbidden, "AccessDeniedException", smithy.FaultClient), CallFailureInvokeError, "AccessDeniedException", http.StatusForbidden),
-		failureCase("Lambda 服務錯誤：函式不存在", lambdaHTTPResponseError(http.StatusNotFound, "ResourceNotFoundException", smithy.FaultClient), CallFailureInvokeError, "ResourceNotFoundException", http.StatusNotFound),
-		failureCase("Lambda 服務錯誤：服務端錯誤", lambdaHTTPResponseError(http.StatusInternalServerError, "ServiceException", smithy.FaultServer), CallFailureInvokeError, "ServiceException", http.StatusInternalServerError),
-		failureCase("連線錯誤", errors.New("dial tcp 10.0.0.1:443: connect: connection refused"), CallFailureConnection, "", 0),
+		failureCase("節流：TooManyRequestsException", lambdaTypedResponseError(http.StatusTooManyRequests, &lambdatypes.TooManyRequestsException{Message: aws.String("Rate Exceeded.")}), CallFailureKindThrottled, "TooManyRequestsException", http.StatusTooManyRequests),
+		failureCase("節流：只有 HTTP 狀態碼 429", lambdaHTTPResponseError(http.StatusTooManyRequests, "SomeNewThrottleCode", smithy.FaultClient), CallFailureKindThrottled, "SomeNewThrottleCode", http.StatusTooManyRequests),
+		failureCase("逾時：context 到期", fmt.Errorf("send request failed: %w", context.DeadlineExceeded), CallFailureKindTimeout, "", 0),
+		failureCase("逾時：SDK 的讀取逾時", &awshttp.ResponseTimeoutError{TimeoutDur: time.Second}, CallFailureKindTimeout, "", 0),
+		failureCase("逾時：服務端回報 RequestTimeout", lambdaHTTPResponseError(http.StatusRequestTimeout, "RequestTimeout", smithy.FaultClient), CallFailureKindTimeout, "RequestTimeout", http.StatusRequestTimeout),
+		failureCase("逾時：服務端回報 RequestTimeoutException", lambdaHTTPResponseError(http.StatusRequestTimeout, "RequestTimeoutException", smithy.FaultClient), CallFailureKindTimeout, "RequestTimeoutException", http.StatusRequestTimeout),
+		failureCase("取消：context 被取消", fmt.Errorf("send request failed: %w", context.Canceled), CallFailureKindCanceled, "", 0),
+		failureCase("取消：SDK 的 CanceledError", &smithy.CanceledError{Err: errors.New("request canceled")}, CallFailureKindCanceled, "", 0),
+		failureCase("Lambda 服務錯誤：沒有呼叫權限", lambdaHTTPResponseError(http.StatusForbidden, "AccessDeniedException", smithy.FaultClient), CallFailureKindInvokeError, "AccessDeniedException", http.StatusForbidden),
+		failureCase("Lambda 服務錯誤：函式不存在", lambdaHTTPResponseError(http.StatusNotFound, "ResourceNotFoundException", smithy.FaultClient), CallFailureKindInvokeError, "ResourceNotFoundException", http.StatusNotFound),
+		failureCase("Lambda 服務錯誤：服務端錯誤", lambdaHTTPResponseError(http.StatusInternalServerError, "ServiceException", smithy.FaultServer), CallFailureKindInvokeError, "ServiceException", http.StatusInternalServerError),
+		failureCase("連線錯誤", errors.New("dial tcp 10.0.0.1:443: connect: connection refused"), CallFailureKindConnection, "", 0),
 	}
 	for _, failure := range cases {
 		for _, call := range allJobServiceCalls() {
@@ -928,9 +929,9 @@ func TestJobServiceClientTimesOutWhenContextExpires(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 				defer cancel()
 				err := call.call(ctx, client)
-				requireCallFailure(t, err, call.operation, CallFailureTimeout)
+				requireCallFailure(t, err, call.operation, CallFailureKindTimeout)
 				record := requireOneCallRecord(t, logs)
-				if record["outcome"] != string(CallFailureTimeout) {
+				if record["outcome"] != string(CallFailureKindTimeout) {
 					t.Fatalf("紀錄的 outcome 應該是 timeout：%v", record)
 				}
 			})
@@ -957,8 +958,8 @@ func TestJobServiceClientDoesNotCallWhenContextIsDone(t *testing.T) {
 	cancelCanceled()
 
 	cases := []jobServiceDoneContextCase{
-		{name: "已到期", ctx: expired, kind: CallFailureTimeout},
-		{name: "已取消", ctx: canceled, kind: CallFailureCanceled},
+		{name: "已到期", ctx: expired, kind: CallFailureKindTimeout},
+		{name: "已取消", ctx: canceled, kind: CallFailureKindCanceled},
 	}
 	for _, scenario := range cases {
 		for _, call := range allJobServiceCalls() {
@@ -985,7 +986,7 @@ func TestJobServiceClientReportsFunctionError(t *testing.T) {
 			fake := newFakeJobServiceLambda(replyWithOutput(output))
 			client, logs := newTestJobServiceClient(t, fake)
 			err := call.call(context.Background(), client)
-			requireCallFailure(t, err, call.operation, CallFailureFunctionError)
+			requireCallFailure(t, err, call.operation, CallFailureKindFunctionError)
 			requireNoSecretsInLogs(t, logs, testJobServiceSecretText, "Task timed out")
 			if strings.Contains(err.Error(), testJobServiceSecretText) {
 				t.Fatalf("錯誤文字不可含回應內容：%v", err)
@@ -1013,7 +1014,7 @@ func TestJobServiceClientRejectsResponsesThatAreNotJSONObjects(t *testing.T) {
 				fake := newFakeJobServiceLambda(replyWithPayload(http.StatusOK, payload))
 				client, logs := newTestJobServiceClient(t, fake)
 				err := call.call(context.Background(), client)
-				requireCallFailure(t, err, call.operation, CallFailureNotJSONObject)
+				requireCallFailure(t, err, call.operation, CallFailureKindNotJSONObject)
 				requireNoSecretsInLogs(t, logs, testJobServiceSecretText)
 				if strings.Contains(err.Error(), testJobServiceSecretText) {
 					t.Fatalf("錯誤文字不可含回應內容：%v", err)
@@ -1115,7 +1116,7 @@ func TestJobServiceClientRejectsWrongShapes(t *testing.T) {
 	for _, shape := range wrongShapeCases() {
 		t.Run(shape.name, func(t *testing.T) {
 			_, err := interpretResponse(shape.operation, testJobServiceJobID, []byte(shape.payload))
-			requireCallFailure(t, err, shape.operation, CallFailureMalformedResponse)
+			requireCallFailure(t, err, shape.operation, CallFailureKindMalformedResponse)
 		})
 	}
 	t.Run("經客戶端呼叫", func(t *testing.T) {
@@ -1123,9 +1124,9 @@ func TestJobServiceClientRejectsWrongShapes(t *testing.T) {
 			fake := newFakeJobServiceLambda(replyWithPayload(http.StatusOK, `{"ok":true}`))
 			client, logs := newTestJobServiceClient(t, fake)
 			err := call.call(context.Background(), client)
-			requireCallFailure(t, err, call.operation, CallFailureMalformedResponse)
+			requireCallFailure(t, err, call.operation, CallFailureKindMalformedResponse)
 			record := requireOneCallRecord(t, logs)
-			if record["outcome"] != string(CallFailureMalformedResponse) {
+			if record["outcome"] != string(CallFailureKindMalformedResponse) {
 				t.Fatalf("紀錄的 outcome 應該是 malformed_response：%v", record)
 			}
 		}
@@ -1134,7 +1135,7 @@ func TestJobServiceClientRejectsWrongShapes(t *testing.T) {
 		fake := newFakeJobServiceLambda(replyWithOutput(nil))
 		client, _ := newTestJobServiceClient(t, fake)
 		_, err := client.Claim(context.Background(), testJobServiceJobID, testJobServiceClaimToken, testJobServiceRequestID)
-		requireCallFailure(t, err, JobServiceOperationClaim, CallFailureMalformedResponse)
+		requireCallFailure(t, err, JobServiceOperationClaim, CallFailureKindMalformedResponse)
 	})
 }
 
@@ -1147,9 +1148,9 @@ func TestJobServiceClientRejectsUnknownErrorCodes(t *testing.T) {
 			fake := newFakeJobServiceLambda(replyWithPayload(http.StatusOK, payload))
 			client, logs := newTestJobServiceClient(t, fake)
 			_, err := client.Claim(context.Background(), testJobServiceJobID, testJobServiceClaimToken, testJobServiceRequestID)
-			requireCallFailure(t, err, JobServiceOperationClaim, CallFailureUnknownErrorCode)
+			requireCallFailure(t, err, JobServiceOperationClaim, CallFailureKindUnknownErrorCode)
 			record := requireOneCallRecord(t, logs)
-			if record["outcome"] != string(CallFailureUnknownErrorCode) {
+			if record["outcome"] != string(CallFailureKindUnknownErrorCode) {
 				t.Fatalf("紀錄的 outcome 應該是 unknown_error_code：%v", record)
 			}
 			requireNoSecretsInLogs(t, logs, code)
@@ -1249,12 +1250,12 @@ func TestJobServiceClientBuildsAsyncRequests(t *testing.T) {
 			fake := newFakeJobServiceLambda(replyWithPayload(http.StatusAccepted, ""))
 			client, logs := newTestJobServiceClient(t, fake)
 			err := scenario.call(context.Background(), client)
-			requireCallFailure(t, err, scenario.operation, CallFailureRequestNotBuilt)
+			requireCallFailure(t, err, scenario.operation, CallFailureKindRequestNotBuilt)
 			if len(fake.records) != 0 {
 				t.Fatalf("組不出請求時不應該送出呼叫：got=%d", len(fake.records))
 			}
 			record := requireOneCallRecord(t, logs)
-			if record["outcome"] != string(CallFailureRequestNotBuilt) {
+			if record["outcome"] != string(CallFailureKindRequestNotBuilt) {
 				t.Fatalf("紀錄的 outcome 應該是 request_not_built：%v", record)
 			}
 		})
@@ -1347,26 +1348,23 @@ func TestJobServiceClientLimitsAsyncRequestsTo256KiB(t *testing.T) {
 			fake := newFakeJobServiceLambda(replyWithPayload(http.StatusAccepted, ""))
 			client, logs := newTestJobServiceClient(t, fake)
 			err := scenario.call(client, scenario.exactPadding+1)
-			requireCallFailure(t, err, scenario.operation, CallFailureRequestTooLarge)
+			requireCallFailure(t, err, scenario.operation, CallFailureKindRequestTooLarge)
 			if len(fake.records) != 0 {
 				t.Fatalf("超過上限不應該送出呼叫：got=%d", len(fake.records))
 			}
-			requireCallRecord(t, requireOneCallRecord(t, logs), scenario.operation, string(CallFailureRequestTooLarge), "ERROR")
+			requireCallRecord(t, requireOneCallRecord(t, logs), scenario.operation, string(CallFailureKindRequestTooLarge), "ERROR")
 		})
 	}
 
 	t.Run("同步呼叫不受這個上限影響", func(t *testing.T) {
-		claim := fmt.Sprintf(`{"ok":true,"job":%s}`, testJobServiceJobJSON("processing"))
-		fake := newFakeJobServiceLambda(replyWithPayload(http.StatusOK, claim))
+		created := fmt.Sprintf(`{"ok":true,"created":true,"next":"dispatch","job":%s}`, testJobServiceJobJSON("processing"))
+		fake := newFakeJobServiceLambda(replyWithPayload(http.StatusOK, created))
 		client, _ := newTestJobServiceClient(t, fake)
 		if _, err := client.Create(context.Background(), testJobServiceJobID, "https://blog.naver.com/"+strings.Repeat("a", maxRequestBytes)); err != nil {
-			var callFailure *JobServiceCallFailure
-			if errors.As(err, &callFailure) && callFailure.Kind == CallFailureRequestTooLarge {
-				t.Fatalf("同步呼叫不應該因請求太大而被拒絕：%v", err)
-			}
+			t.Fatalf("同步呼叫不受非同步的大小上限影響，應該成功：%v", err)
 		}
-		if len(fake.records) != 1 {
-			t.Fatalf("同步呼叫應該送出：got=%d", len(fake.records))
+		if len(fake.records) != 1 || len(fake.records[0].input.Payload) <= maxRequestBytes {
+			t.Fatalf("同步呼叫應該送出一次，而且請求內容真的超過非同步的上限：records=%d", len(fake.records))
 		}
 	})
 }
@@ -1383,7 +1381,7 @@ func TestJobServiceClientRejectsUnexpectedAsyncStatus(t *testing.T) {
 			fake := newFakeJobServiceLambda(replyWithOutput(scenario.output))
 			client, _ := newTestJobServiceClient(t, fake)
 			err := client.Complete(context.Background(), testJobServiceJobID, testJobServiceClaimToken, JobResult{})
-			requireCallFailure(t, err, JobServiceOperationComplete, CallFailureMalformedResponse)
+			requireCallFailure(t, err, JobServiceOperationComplete, CallFailureKindMalformedResponse)
 		})
 	}
 }
@@ -1468,7 +1466,7 @@ func TestJobServiceClientWritesOneCallRecord(t *testing.T) {
 		fake := newFakeJobServiceLambda(replyWithError(throttled))
 		client, logs := newTestJobServiceClient(t, fake)
 		_, err := client.ConfirmDispatch(context.Background(), testJobServiceJobID)
-		requireCallFailure(t, err, JobServiceOperationConfirmDispatch, CallFailureThrottled)
+		requireCallFailure(t, err, JobServiceOperationConfirmDispatch, CallFailureKindThrottled)
 		record := requireOneCallRecord(t, logs)
 		requireCallRecord(t, record, JobServiceOperationConfirmDispatch, "throttled", "ERROR", "error_code", "error_http_status")
 		if record["error_code"] != "TooManyRequestsException" || numberField(t, record, "error_http_status") != http.StatusTooManyRequests {
@@ -1480,7 +1478,7 @@ func TestJobServiceClientWritesOneCallRecord(t *testing.T) {
 		fake := newFakeJobServiceLambda(replyWithError(errors.New("dial tcp: connection refused")))
 		client, logs := newTestJobServiceClient(t, fake)
 		_, err := client.RejectDispatch(context.Background(), testJobServiceJobID)
-		requireCallFailure(t, err, JobServiceOperationRejectDispatch, CallFailureConnection)
+		requireCallFailure(t, err, JobServiceOperationRejectDispatch, CallFailureKindConnection)
 		requireCallRecord(t, requireOneCallRecord(t, logs), JobServiceOperationRejectDispatch, "connection_error", "ERROR")
 	})
 }

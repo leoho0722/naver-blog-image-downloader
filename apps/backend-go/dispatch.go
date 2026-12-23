@@ -40,15 +40,15 @@ type DispatchFailureKind uint8
 
 // 派送失敗的兩種種類。派送「已確認」不是失敗，所以沒有對應的種類。
 const (
-	// DispatchRejected 代表 Lambda 確定拒絕了這次呼叫 (權限不足、函式不存在、請求無效等)，重試也不會成功，任務會被標為失敗。
-	DispatchRejected DispatchFailureKind = iota + 1
-	// DispatchOutcomeUnknown 代表無法確定事件有沒有送達 (逾時、限流、服務端錯誤等)，任務維持處理中，等同一把 Idempotency-Key 重送時再派送。
-	DispatchOutcomeUnknown
+	// DispatchFailureKindRejected 代表 Lambda 確定拒絕了這次呼叫 (權限不足、函式不存在、請求無效等)，重試也不會成功，任務會被標為失敗。
+	DispatchFailureKindRejected DispatchFailureKind = iota + 1
+	// DispatchFailureKindOutcomeUnknown 代表無法確定事件有沒有送達 (逾時、限流、服務端錯誤等)，任務維持處理中，等同一把 Idempotency-Key 重送時再派送。
+	DispatchFailureKindOutcomeUnknown
 )
 
 // DispatchFailure 用型別區分明確拒絕與呼叫結果不明。
 type DispatchFailure struct {
-	// Kind 是派送失敗的種類：DispatchRejected 是確定被拒絕，DispatchOutcomeUnknown 是結果不明。
+	// Kind 是派送失敗的種類：DispatchFailureKindRejected 是確定被拒絕，DispatchFailureKindOutcomeUnknown 是結果不明。
 	Kind DispatchFailureKind
 	// Cause 是造成派送失敗的底層原始錯誤，可用 errors.Is 與 errors.As 穿過 DispatchFailure 取得；
 	// 為 nil 時，Error 會回報「結果不明」。
@@ -60,7 +60,7 @@ func (e *DispatchFailure) Error() string {
 	if e == nil || e.Cause == nil {
 		return "背景任務派送結果不明"
 	}
-	if e.Kind == DispatchRejected {
+	if e.Kind == DispatchFailureKindRejected {
 		return "背景任務派送遭拒：" + e.Cause.Error()
 	}
 	return "背景任務派送結果不明：" + e.Cause.Error()
@@ -120,17 +120,17 @@ func NewLambdaDispatcher(client lambdaInvokeAPI) *LambdaDispatcher {
 // 每次提交只呼叫一次，刻意停用 SDK 的自動重試：要不要重送，交給客戶端以同一把 Idempotency-Key 再提交時決定。
 func (d *LambdaDispatcher) Dispatch(ctx context.Context, invokedFunctionARN string, event WorkerEvent) error {
 	if d == nil || d.client == nil {
-		return &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("Lambda 用戶端未設定")}
+		return &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: errors.New("Lambda 用戶端未設定")}
 	}
 	if strings.TrimSpace(invokedFunctionARN) == "" {
-		return &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("Lambda invoked ARN 不存在")}
+		return &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: errors.New("Lambda invoked ARN 不存在")}
 	}
 	if event.WorkerType != workerTypeAgentPhoto {
-		return &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("背景事件類型錯誤")}
+		return &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: errors.New("背景事件類型錯誤")}
 	}
 	payload, err := json.Marshal(event)
 	if err != nil {
-		return &DispatchFailure{Kind: DispatchRejected, Cause: fmt.Errorf("編碼背景事件失敗：%w", err)}
+		return &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: fmt.Errorf("編碼背景事件失敗：%w", err)}
 	}
 	output, err := d.client.Invoke(ctx, &lambdaapi.InvokeInput{
 		FunctionName:   aws.String(invokedFunctionARN),
@@ -141,17 +141,17 @@ func (d *LambdaDispatcher) Dispatch(ctx context.Context, invokedFunctionARN stri
 	})
 	if err != nil {
 		if isExplicitLambdaRejection(err) {
-			return &DispatchFailure{Kind: DispatchRejected, Cause: err}
+			return &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: err}
 		}
-		return &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: err}
+		return &DispatchFailure{Kind: DispatchFailureKindOutcomeUnknown, Cause: err}
 	}
 	if output == nil {
-		return &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("Lambda 沒有回傳派送結果")}
+		return &DispatchFailure{Kind: DispatchFailureKindOutcomeUnknown, Cause: errors.New("Lambda 沒有回傳派送結果")}
 	}
 	if output.StatusCode != http.StatusAccepted {
-		kind := DispatchOutcomeUnknown
+		kind := DispatchFailureKindOutcomeUnknown
 		if isDefiniteRejectionStatus(int(output.StatusCode)) {
-			kind = DispatchRejected
+			kind = DispatchFailureKindRejected
 		}
 		return &DispatchFailure{Kind: kind, Cause: fmt.Errorf("Lambda 回傳非接受狀態 %d", output.StatusCode)}
 	}

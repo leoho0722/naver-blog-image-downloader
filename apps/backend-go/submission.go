@@ -193,7 +193,7 @@ func (s *Submitter) dispatchJob(ctx context.Context, jobID, invokedARN string) e
 	rejected := false
 	var failure *DispatchFailure
 	if errors.As(err, &failure) && failure != nil {
-		rejected = failure.Kind == DispatchRejected
+		rejected = failure.Kind == DispatchFailureKindRejected
 		if failure.Cause != nil {
 			cause = failure.Cause
 		}

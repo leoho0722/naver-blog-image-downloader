@@ -188,15 +188,15 @@ func TestLambdaDispatcherClassifiesNonAcceptedStatusCodes(t *testing.T) {
 		// want 是預期的派送失敗種類。
 		want DispatchFailureKind
 	}{
-		{statusCode: http.StatusBadRequest, want: DispatchRejected},
-		{statusCode: http.StatusForbidden, want: DispatchRejected},
-		{statusCode: http.StatusNotFound, want: DispatchRejected},
-		{statusCode: http.StatusRequestEntityTooLarge, want: DispatchRejected},
-		{statusCode: http.StatusConflict, want: DispatchOutcomeUnknown},
-		{statusCode: http.StatusTooManyRequests, want: DispatchOutcomeUnknown},
-		{statusCode: http.StatusInternalServerError, want: DispatchOutcomeUnknown},
-		{statusCode: http.StatusBadGateway, want: DispatchOutcomeUnknown},
-		{statusCode: http.StatusOK, want: DispatchOutcomeUnknown},
+		{statusCode: http.StatusBadRequest, want: DispatchFailureKindRejected},
+		{statusCode: http.StatusForbidden, want: DispatchFailureKindRejected},
+		{statusCode: http.StatusNotFound, want: DispatchFailureKindRejected},
+		{statusCode: http.StatusRequestEntityTooLarge, want: DispatchFailureKindRejected},
+		{statusCode: http.StatusConflict, want: DispatchFailureKindOutcomeUnknown},
+		{statusCode: http.StatusTooManyRequests, want: DispatchFailureKindOutcomeUnknown},
+		{statusCode: http.StatusInternalServerError, want: DispatchFailureKindOutcomeUnknown},
+		{statusCode: http.StatusBadGateway, want: DispatchFailureKindOutcomeUnknown},
+		{statusCode: http.StatusOK, want: DispatchFailureKindOutcomeUnknown},
 	}
 	for _, testCase := range cases {
 		t.Run(fmt.Sprintf("status %d", testCase.statusCode), func(t *testing.T) {

@@ -156,14 +156,6 @@ const (
 	submitReasonJobServiceUnexpectedNext = "job_service_unexpected_next"
 )
 
-// submissionRequest 是請求本文的 JSON 格式，只允許 blog_url 一個欄位。
-// parseSubmissionRequest 不再用 Decode 一次解進這個型別，而是逐一讀取本文的成員，確認只有一個小寫的 blog_url 之後才填入 BlogURL；
-// 測試也用它組出請求本文。
-type submissionRequest struct {
-	// BlogURL 是呼叫端要解析的文章網址，尚未正規化，之後由 NormalizeBlogURL 處理。
-	BlogURL string `json:"blog_url"`
-}
-
 // apiResponse 是回給呼叫端的 JSON 本文：成功時帶 job_id 與 status，失敗時只帶 error 說明。
 type apiResponse struct {
 	// JobID 是受理的任務 ID，只在成功 (202) 時有值；空字串時 JSON 會省略這個欄位。
@@ -331,9 +323,8 @@ func parseSubmissionRequest(request events.APIGatewayV2HTTPRequest) (submissionI
 		return submissionInput{}, err
 	}
 
-	// 逐一讀取確認過只有一個小寫的 blog_url 之後，才把網址填進 submissionRequest，再交給 NormalizeBlogURL。
-	input := submissionRequest{BlogURL: findings.blogURL}
-	blogURL, err := NormalizeBlogURL(input.BlogURL)
+	// 走到這裡，本文已確認只有一個小寫的 blog_url，它的值直接交給 NormalizeBlogURL。
+	blogURL, err := NormalizeBlogURL(findings.blogURL)
 	if err != nil {
 		return submissionInput{}, &articleURLError{code: SubmissionRequestErrorCodeBlogURLInvalid, cause: err}
 	}

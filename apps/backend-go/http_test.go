@@ -907,8 +907,8 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 	create := JobServiceOperationCreate
 	confirm := JobServiceOperationConfirmDispatch
 	reject := JobServiceOperationRejectDispatch
-	rejectedDispatch := &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("權限不足")}
-	unknownDispatch := &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("回應遺失")}
+	rejectedDispatch := &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: errors.New("權限不足")}
+	unknownDispatch := &DispatchFailure{Kind: DispatchFailureKindOutcomeUnknown, Cause: errors.New("回應遺失")}
 	// withCreate 讓任務服務替身對 create 回指定的回應，並回傳一般的提交請求。
 	withCreate := func(harness *submissionHarness, reply createReply) events.APIGatewayV2HTTPRequest {
 		harness.jobService.createReplies = []createReply{reply}
@@ -1036,7 +1036,7 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		{
 			name: "job service call is throttled on create",
 			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
-				return withCreate(harness, createErrorReply(stubCallFailure(create, CallFailureThrottled)))
+				return withCreate(harness, createErrorReply(stubCallFailure(create, CallFailureKindThrottled)))
 			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
@@ -1045,7 +1045,7 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		{
 			name: "job service response has the wrong shape",
 			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
-				return withCreate(harness, createErrorReply(stubCallFailure(create, CallFailureMalformedResponse)))
+				return withCreate(harness, createErrorReply(stubCallFailure(create, CallFailureKindMalformedResponse)))
 			},
 			wantStatus:  http.StatusServiceUnavailable,
 			wantMessage: wantServiceBusyMessage,
@@ -1081,7 +1081,7 @@ func TestSubmitErrorResponsesUsePlainLanguage(t *testing.T) {
 		{
 			name: "dispatch confirmed but the job service cannot record it",
 			build: func(harness *submissionHarness) events.APIGatewayV2HTTPRequest {
-				harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchErrorReply(stubCallFailure(confirm, CallFailureTimeout))}
+				harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchErrorReply(stubCallFailure(confirm, CallFailureKindTimeout))}
 				return withCreate(harness, createdReply(true, JobSubmissionNextDispatch, pending))
 			},
 			wantStatus:  http.StatusServiceUnavailable,

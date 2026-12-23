@@ -236,6 +236,12 @@ func (c *advancingClock) Advance(duration time.Duration) {
 	c.now = c.now.Add(duration)
 }
 
+// submissionRequest 是測試送出的提交請求本文，只有 blog_url 一個欄位。
+type submissionRequest struct {
+	// BlogURL 是要提交的文章網址，原樣送出。
+	BlogURL string `json:"blog_url"`
+}
+
 // makeAPIGatewayRequest 組出一個合法的 API Gateway HTTP API v2 提交請求：
 // 以 POST 送到 agentPhotoPath，帶指定的 Idempotency-Key 與文章網址。
 func makeAPIGatewayRequest(jobID, blogURL string) events.APIGatewayV2HTTPRequest {
@@ -462,7 +468,7 @@ func (f *fakeJobService) Create(ctx context.Context, jobID, blogURL string) (Cre
 	index := f.recordCall(ctx, jobServiceRequestRecord{operation: JobServiceOperationCreate, jobID: jobID, blogURL: blogURL})
 	reply, ok := pickReply(f.reporter, JobServiceOperationCreate, f.createReplies, index)
 	if !ok {
-		return CreateResult{}, &JobServiceCallFailure{Operation: JobServiceOperationCreate, Kind: CallFailureMalformedResponse}
+		return CreateResult{}, &JobServiceCallFailure{Operation: JobServiceOperationCreate, Kind: CallFailureKindMalformedResponse}
 	}
 	return reply.result, reply.err
 }
@@ -472,7 +478,7 @@ func (f *fakeJobService) ConfirmDispatch(ctx context.Context, jobID string) (Dis
 	index := f.recordCall(ctx, jobServiceRequestRecord{operation: JobServiceOperationConfirmDispatch, jobID: jobID})
 	reply, ok := pickReply(f.reporter, JobServiceOperationConfirmDispatch, f.confirmDispatchReplies, index)
 	if !ok {
-		return DispatchResult{}, &JobServiceCallFailure{Operation: JobServiceOperationConfirmDispatch, Kind: CallFailureMalformedResponse}
+		return DispatchResult{}, &JobServiceCallFailure{Operation: JobServiceOperationConfirmDispatch, Kind: CallFailureKindMalformedResponse}
 	}
 	return reply.result, reply.err
 }
@@ -482,7 +488,7 @@ func (f *fakeJobService) RejectDispatch(ctx context.Context, jobID string) (Disp
 	index := f.recordCall(ctx, jobServiceRequestRecord{operation: JobServiceOperationRejectDispatch, jobID: jobID})
 	reply, ok := pickReply(f.reporter, JobServiceOperationRejectDispatch, f.rejectDispatchReplies, index)
 	if !ok {
-		return DispatchResult{}, &JobServiceCallFailure{Operation: JobServiceOperationRejectDispatch, Kind: CallFailureMalformedResponse}
+		return DispatchResult{}, &JobServiceCallFailure{Operation: JobServiceOperationRejectDispatch, Kind: CallFailureKindMalformedResponse}
 	}
 	return reply.result, reply.err
 }
@@ -492,7 +498,7 @@ func (f *fakeJobService) Claim(ctx context.Context, jobID, claimToken, requestID
 	index := f.recordCall(ctx, jobServiceRequestRecord{operation: JobServiceOperationClaim, jobID: jobID, claimToken: claimToken, requestID: requestID})
 	reply, ok := pickReply(f.reporter, JobServiceOperationClaim, f.claimReplies, index)
 	if !ok {
-		return Job{}, &JobServiceCallFailure{Operation: JobServiceOperationClaim, Kind: CallFailureMalformedResponse}
+		return Job{}, &JobServiceCallFailure{Operation: JobServiceOperationClaim, Kind: CallFailureKindMalformedResponse}
 	}
 	return reply.job, reply.err
 }

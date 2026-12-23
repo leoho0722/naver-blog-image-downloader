@@ -21,8 +21,8 @@ import (
 
 // 任務服務客戶端的基本設定。
 const (
-	// jobServiceFunctionEnvName 是放任務服務 Lambda 函式 ARN 的環境變數名稱，值由 AI 解析器模板從任務服務的匯出值提供。
-	jobServiceFunctionEnvName = "JOB_SERVICE_FUNCTION_NAME"
+	// jobServiceFunctionEnvironmentName 是放任務服務 Lambda 函式 ARN 的環境變數名稱，值由 AI 解析器模板從任務服務的匯出值提供。
+	jobServiceFunctionEnvironmentName = "JOB_SERVICE_FUNCTION_NAME"
 	// jobServiceCallTimeout 是呼叫任務服務時，每次呼叫最多等待的時間，同步與非同步呼叫共用：
 	// 同步呼叫要等任務服務執行完，它自己的執行上限是 10 秒，再留 5 秒給冷啟動，和 Python 的 jobs/client.py 相同；
 	// 非同步呼叫只要把事件送進佇列，用同一個上限，連線卡住時才不會一路等到 Lambda 逾時 (worker 只在期限前保留 20 秒寫回結果)。
@@ -65,6 +65,18 @@ type JobResult struct {
 	FailureCategory string `json:"failure_category,omitempty"`
 	// ElapsedTime 是這次解析花費的時間，單位是秒。
 	ElapsedTime float64 `json:"elapsed_time"`
+}
+
+// normalizeJobResult 確保結果裡的照片清單與錯誤清單不是 nil，寫成 JSON 時固定是 [] 而不是 null，
+// Python 與 Web 讀取時才不必特別處理。
+func normalizeJobResult(result JobResult) JobResult {
+	if result.ImageURLs == nil {
+		result.ImageURLs = []string{}
+	}
+	if result.Errors == nil {
+		result.Errors = []string{}
+	}
+	return result
 }
 
 // Job 是 Go 與 Python 共用的任務文件，Go 從任務服務的回應取得，形狀由 contracts/job 固定。
@@ -178,31 +190,31 @@ type CallFailureKind string
 
 // 呼叫失敗的分類，每一種都代表「沒有拿到任務服務可以採信的回答」。
 const (
-	// CallFailureThrottled 代表 Lambda 節流了這次呼叫 (HTTP 429)，任務服務沒有執行這個請求。
-	CallFailureThrottled CallFailureKind = "throttled"
-	// CallFailureFunctionError 代表任務服務執行失敗 (回應帶 FunctionError，例如函式例外或執行逾時)。
-	CallFailureFunctionError CallFailureKind = "function_error"
-	// CallFailureTimeout 代表等不到回應：呼叫端的 context 到期，或網路逾時。任務服務可能已經執行，也可能沒有。
-	CallFailureTimeout CallFailureKind = "timeout"
-	// CallFailureCanceled 代表呼叫端的 context 被取消，呼叫沒有完成。任務服務可能已經執行，也可能沒有。
-	CallFailureCanceled CallFailureKind = "canceled"
-	// CallFailureConnection 代表沒有收到 Lambda 服務的任何回應，例如連線被拒絕或中斷。任務服務可能已經執行，也可能沒有。
-	CallFailureConnection CallFailureKind = "connection_error"
-	// CallFailureInvokeError 代表 Lambda 服務回了其他錯誤，例如沒有呼叫權限、函式不存在或服務暫時錯誤。
-	CallFailureInvokeError CallFailureKind = "invoke_error"
-	// CallFailureNotJSONObject 代表任務服務的回應內容不是 JSON 物件 (空白、陣列、字串、null 或不是合法的 JSON)。
-	CallFailureNotJSONObject CallFailureKind = "not_json_object"
-	// CallFailureMalformedResponse 代表回應是 JSON 物件，但形狀不是約定的樣子，例如缺少必要欄位、欄位型別不對、
+	// CallFailureKindThrottled 代表 Lambda 節流了這次呼叫 (HTTP 429)，任務服務沒有執行這個請求。
+	CallFailureKindThrottled CallFailureKind = "throttled"
+	// CallFailureKindFunctionError 代表任務服務執行失敗 (回應帶 FunctionError，例如函式例外或執行逾時)。
+	CallFailureKindFunctionError CallFailureKind = "function_error"
+	// CallFailureKindTimeout 代表等不到回應：呼叫端的 context 到期，或網路逾時。任務服務可能已經執行，也可能沒有。
+	CallFailureKindTimeout CallFailureKind = "timeout"
+	// CallFailureKindCanceled 代表呼叫端的 context 被取消，呼叫沒有完成。任務服務可能已經執行，也可能沒有。
+	CallFailureKindCanceled CallFailureKind = "canceled"
+	// CallFailureKindConnection 代表沒有收到 Lambda 服務的任何回應，例如連線被拒絕或中斷。任務服務可能已經執行，也可能沒有。
+	CallFailureKindConnection CallFailureKind = "connection_error"
+	// CallFailureKindInvokeError 代表 Lambda 服務回了其他錯誤，例如沒有呼叫權限、函式不存在或服務暫時錯誤。
+	CallFailureKindInvokeError CallFailureKind = "invoke_error"
+	// CallFailureKindNotJSONObject 代表任務服務的回應內容不是 JSON 物件 (空白、陣列、字串、null 或不是合法的 JSON)。
+	CallFailureKindNotJSONObject CallFailureKind = "not_json_object"
+	// CallFailureKindMalformedResponse 代表回應是 JSON 物件，但形狀不是約定的樣子，例如缺少必要欄位、欄位型別不對、
 	// next 或 field 不認得，或非同步呼叫的狀態碼不是 202。客戶端不猜測，一律當成失敗。
-	CallFailureMalformedResponse CallFailureKind = "malformed_response"
-	// CallFailureUnknownErrorCode 代表任務服務回的錯誤代號不在 JobServiceErrorCode 列出的範圍內。
-	CallFailureUnknownErrorCode CallFailureKind = "unknown_error_code"
-	// CallFailureRequestNotBuilt 代表客戶端自己組不出請求 (例如結果裡有無法編成 JSON 的數字，或失敗內容沒有指定)，
+	CallFailureKindMalformedResponse CallFailureKind = "malformed_response"
+	// CallFailureKindUnknownErrorCode 代表任務服務回的錯誤代號不在 JobServiceErrorCode 列出的範圍內。
+	CallFailureKindUnknownErrorCode CallFailureKind = "unknown_error_code"
+	// CallFailureKindRequestNotBuilt 代表客戶端自己組不出請求 (例如結果裡有無法編成 JSON 的數字，或失敗內容沒有指定)，
 	// 所以完全沒有呼叫任務服務。
-	CallFailureRequestNotBuilt CallFailureKind = "request_not_built"
-	// CallFailureRequestTooLarge 代表非同步呼叫的請求內容超過 maxAsyncRequestBytes (256 KiB)，客戶端不送出它，
+	CallFailureKindRequestNotBuilt CallFailureKind = "request_not_built"
+	// CallFailureKindRequestTooLarge 代表非同步呼叫的請求內容超過 maxAsyncRequestBytes (256 KiB)，客戶端不送出它，
 	// 所以完全沒有呼叫任務服務；呼叫端 (worker) 看到它要改送內容較小的 fail。
-	CallFailureRequestTooLarge CallFailureKind = "request_too_large"
+	CallFailureKindRequestTooLarge CallFailureKind = "request_too_large"
 )
 
 // 紀錄 outcome 欄位在呼叫成功時的兩個值，以及客戶端無法分類時的一個值；規則錯誤與呼叫失敗則記錄錯誤代號或分類名稱。
@@ -468,7 +480,7 @@ func (c *LambdaJobServiceClient) Claim(ctx context.Context, jobID, claimToken, r
 	return result.job, nil
 }
 
-// Complete 以非同步呼叫寫回解析成功的結果。結果裡的 nil 清單會先以 worker.go 的 normalizeJobResult 換成空清單，任務裡才不會保存 null。
+// Complete 以非同步呼叫寫回解析成功的結果。結果裡的 nil 清單會先以 normalizeJobResult 換成空清單，任務裡才不會保存 null。
 func (c *LambdaJobServiceClient) Complete(ctx context.Context, jobID, claimToken string, result JobResult) error {
 	request := jobServiceCompleteRequest{Operation: JobServiceOperationComplete, JobID: jobID, ClaimToken: claimToken, Result: normalizeJobResult(result)}
 	return c.callAsync(ctx, JobServiceOperationComplete, jobID, request)
@@ -485,7 +497,7 @@ func (c *LambdaJobServiceClient) Fail(ctx context.Context, jobID, claimToken str
 	case failure.result == nil && failure.timedOut:
 		request.TimedOut = true
 	default:
-		notBuilt := &JobServiceCallFailure{Operation: JobServiceOperationFail, Kind: CallFailureRequestNotBuilt}
+		notBuilt := &JobServiceCallFailure{Operation: JobServiceOperationFail, Kind: CallFailureKindRequestNotBuilt}
 		c.logCall(JobServiceOperationFail, jobID, jobServiceOutcomeQueued, notBuilt, 0)
 		return notBuilt
 	}
@@ -514,7 +526,7 @@ func (c *LambdaJobServiceClient) callAsync(ctx context.Context, operation JobSer
 func (c *LambdaJobServiceClient) invokeSync(ctx context.Context, operation JobServiceOperation, jobID string, request any) (jobServiceResult, error) {
 	payload, err := json.Marshal(request)
 	if err != nil {
-		return jobServiceResult{}, &JobServiceCallFailure{Operation: operation, Kind: CallFailureRequestNotBuilt}
+		return jobServiceResult{}, &JobServiceCallFailure{Operation: operation, Kind: CallFailureKindRequestNotBuilt}
 	}
 	if contextError := ctx.Err(); contextError != nil {
 		return jobServiceResult{}, classifyInvokeError(operation, contextError, contextError)
@@ -532,7 +544,7 @@ func (c *LambdaJobServiceClient) invokeSync(ctx context.Context, operation JobSe
 		return jobServiceResult{}, malformedResponse(operation)
 	}
 	if aws.ToString(output.FunctionError) != "" {
-		return jobServiceResult{}, &JobServiceCallFailure{Operation: operation, Kind: CallFailureFunctionError}
+		return jobServiceResult{}, &JobServiceCallFailure{Operation: operation, Kind: CallFailureKindFunctionError}
 	}
 	return interpretResponse(operation, jobID, output.Payload)
 }
@@ -544,10 +556,10 @@ func (c *LambdaJobServiceClient) invokeSync(ctx context.Context, operation JobSe
 func (c *LambdaJobServiceClient) invokeAsync(ctx context.Context, operation JobServiceOperation, request any) error {
 	payload, err := json.Marshal(request)
 	if err != nil {
-		return &JobServiceCallFailure{Operation: operation, Kind: CallFailureRequestNotBuilt}
+		return &JobServiceCallFailure{Operation: operation, Kind: CallFailureKindRequestNotBuilt}
 	}
 	if len(payload) > maxAsyncRequestBytes {
-		return &JobServiceCallFailure{Operation: operation, Kind: CallFailureRequestTooLarge}
+		return &JobServiceCallFailure{Operation: operation, Kind: CallFailureKindRequestTooLarge}
 	}
 	if contextError := ctx.Err(); contextError != nil {
 		return classifyInvokeError(operation, contextError, contextError)
@@ -630,15 +642,15 @@ func classifyInvokeError(operation JobServiceOperation, err, callContextError er
 	}
 	switch {
 	case isThrottleFailure(rawErrorCode, failure.HTTPStatus):
-		failure.Kind = CallFailureThrottled
+		failure.Kind = CallFailureKindThrottled
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(callContextError, context.DeadlineExceeded) || isTimeoutError(err) || isTimeoutErrorCode(rawErrorCode):
-		failure.Kind = CallFailureTimeout
+		failure.Kind = CallFailureKindTimeout
 	case errors.Is(err, context.Canceled) || errors.Is(callContextError, context.Canceled) || isCanceledError(err):
-		failure.Kind = CallFailureCanceled
+		failure.Kind = CallFailureKindCanceled
 	case hasAPIError:
-		failure.Kind = CallFailureInvokeError
+		failure.Kind = CallFailureKindInvokeError
 	default:
-		failure.Kind = CallFailureConnection
+		failure.Kind = CallFailureKindConnection
 	}
 	return failure
 }
@@ -651,10 +663,15 @@ func isThrottleFailure(errorCode string, httpStatus int) bool {
 	return httpStatus == http.StatusTooManyRequests
 }
 
-// isTimeoutErrorCode 判斷 AWS 錯誤代碼是不是服務端回報的逾時 (RequestTimeout、RequestTimeoutException)。
+// isTimeoutErrorCode 判斷 AWS 錯誤代碼是不是服務端回報的逾時，只有 RequestTimeout 與 RequestTimeoutException 兩個。
+// 代碼直接列在這裡，不借用 SDK 的 retry.DefaultRetryableErrorCodes：那份清單的意思是「可以重試」，SDK 之後加入別的代碼時，不能跟著被當成逾時。
 func isTimeoutErrorCode(errorCode string) bool {
-	_, timedOut := retry.DefaultRetryableErrorCodes[errorCode]
-	return timedOut
+	switch errorCode {
+	case "RequestTimeout", "RequestTimeoutException":
+		return true
+	default:
+		return false
+	}
 }
 
 // isTimeoutError 判斷錯誤鏈裡有沒有「回報自己是逾時」的錯誤，例如網路逾時與 SDK 的讀取逾時。
@@ -693,7 +710,7 @@ func safeErrorCode(code string) string {
 
 // malformedResponse 建立「回應形狀不對」的呼叫失敗。
 func malformedResponse(operation JobServiceOperation) *JobServiceCallFailure {
-	return &JobServiceCallFailure{Operation: operation, Kind: CallFailureMalformedResponse}
+	return &JobServiceCallFailure{Operation: operation, Kind: CallFailureKindMalformedResponse}
 }
 
 // jobServiceResult 是成功回應解讀後的內容，由各操作的方法取出自己需要的欄位。
@@ -712,7 +729,7 @@ type jobServiceResult struct {
 func interpretResponse(operation JobServiceOperation, jobID string, payload []byte) (jobServiceResult, error) {
 	object, isObject := parseJSONObject(payload)
 	if !isObject {
-		return jobServiceResult{}, &JobServiceCallFailure{Operation: operation, Kind: CallFailureNotJSONObject}
+		return jobServiceResult{}, &JobServiceCallFailure{Operation: operation, Kind: CallFailureKindNotJSONObject}
 	}
 	succeeded, hasOK := object.boolField("ok")
 	if !hasOK {
@@ -739,7 +756,7 @@ func interpretRuleError(operation JobServiceOperation, object jsonObject) error 
 	}
 	code, known := parseJobServiceErrorCode(codeText)
 	if !known {
-		return &JobServiceCallFailure{Operation: operation, Kind: CallFailureUnknownErrorCode}
+		return &JobServiceCallFailure{Operation: operation, Kind: CallFailureKindUnknownErrorCode}
 	}
 	ruleError := &JobServiceRuleError{Operation: operation, Code: code, Message: message, Retryable: retryable}
 	switch code {

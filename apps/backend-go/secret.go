@@ -15,12 +15,12 @@ import (
 
 // 讀取 Anthropic 金鑰所需的環境變數名稱、secret 欄位名稱、時間上限、重讀冷卻時間與固定錯誤文字。
 const (
-	// anthropicSecretARNEnv 是存放 secret ARN 的環境變數名稱。
+	// anthropicSecretARNEnvironmentName 是存放 secret ARN 的環境變數名稱。
 	// 正式部署的函式設定只有這個 ARN，金鑰本身不放進函式設定。
-	anthropicSecretARNEnv = "ANTHROPIC_SECRET_ARN"
-	// anthropicAPIKeyEnv 是直接存放金鑰的環境變數，只供本機替身測試使用。
-	// 只要設有 anthropicSecretARNEnv，就一律不讀它，讀取 secret 失敗時也不會退回使用它。
-	anthropicAPIKeyEnv = "ANTHROPIC_API_KEY"
+	anthropicSecretARNEnvironmentName = "ANTHROPIC_SECRET_ARN"
+	// anthropicAPIKeyEnvironmentName 是直接存放金鑰的環境變數，只供本機替身測試使用。
+	// 只要設有 anthropicSecretARNEnvironmentName，就一律不讀它，讀取 secret 失敗時也不會退回使用它。
+	anthropicAPIKeyEnvironmentName = "ANTHROPIC_API_KEY"
 	// anthropicAPIKeyField 是 secret 的 JSON 物件裡，存放金鑰的欄位名稱。
 	anthropicAPIKeyField = "ANTHROPIC_API_KEY"
 	// secretReadTimeout 是每次讀取 secret（初始化與之後的重讀都一樣）的時間上限，避免 Lambda 初始化或請求卡住。
@@ -84,9 +84,9 @@ func newAWSSecretClient(ctx context.Context) (secretValueGetter, error) {
 //
 // 讀到的金鑰只存在記憶體中，這裡不會把它寫進任何紀錄或錯誤文字。
 func resolveAnthropicAPIKey(ctx context.Context, getenv func(string) string, newClient secretClientFactory) (string, error) {
-	secretARN := strings.TrimSpace(getenv(anthropicSecretARNEnv))
+	secretARN := strings.TrimSpace(getenv(anthropicSecretARNEnvironmentName))
 	if secretARN == "" {
-		return getenv(anthropicAPIKeyEnv), nil
+		return getenv(anthropicAPIKeyEnvironmentName), nil
 	}
 
 	// 建立用戶端與讀取 secret 共用同一個時間上限，避免初始化卡住。
