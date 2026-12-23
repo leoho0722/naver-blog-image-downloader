@@ -1,6 +1,6 @@
 # Backend (AWS Lambda)
 
-[繁體中文](docs/README_zh-TW.md) | [English](docs/README_en-US.md)
+繁體中文 | [English](docs/README_en-US.md)
 
 部署於 AWS Lambda（容器映像模式）的工具 API，透過模組化路由架構提供 Naver Blog 圖片擷取與圖片打包下載（採非同步 Polling）。API 對外有五條路由：`POST /api/photos`（提交文章網址，任務服務回應）、`POST /api/photos/agent`（AI 解析，由 Go 函式回應，不在這個後端）、`GET /api/jobs/{job_id}`（查詢任務進度，任務服務回應）、`POST /api/packages` 與 `GET /api/packages/{package_id}`（圖片打包與查詢打包進度，打包服務回應），見下方「API 使用方式」與「部署」。
 
@@ -144,7 +144,7 @@ API 對外有五條路由，下面各節依序說明每條路由的請求與回�
 
 ### `POST /api/photos` — 提交文章網址
 
-API Gateway 直接把請求交給任務服務。檢查請求、建立任務、派送擷取 worker 與所有回應碼的規則都只有一份，在任務服務；帶 `action` 的本文（`download`、`status`、`package`、`package_status`，也就是 Web 1.8.2 以前的舊頁面）一律得到 400「這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2015）」。任務服務自己沒有並行名額（被 Lambda 拒絕）時，函式不會執行，改由 API Gateway 回 HTTP 503，本文不是下面表中的忙碌說明；Web 的提交遇到 503 會以同一把 `Idempotency-Key` 自動重送（安全），重送後仍失敗才顯示「伺服器暫時無法使用，請稍後再試」，細節見 `infra/README.md` 的「API 路由一覽」。
+API Gateway 直接把請求交給任務服務。檢查請求、建立任務、派送擷取 worker 與所有回應碼的規則都只有一份，在任務服務；帶 `action` 的本文（`download`、`status`、`package`、`package_status`，也就是 Web 1.8.2 以前的舊頁面）一律得到 400「這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2015）」。任務服務自己沒有並行名額（被 Lambda 拒絕）時，函式不會執行，改由 API Gateway 回 HTTP 503，本文不是下面表中的忙碌說明；Web 的提交遇到 503 會以同一把 `Idempotency-Key` 自動重送（安全），重送後仍失敗才顯示「伺服器暫時無法使用，請稍後再試」，細節見 [`infra/README.md`](../../infra/README.md) 的「API 路由一覽」。
 
 #### 提交文章網址
 
@@ -224,7 +224,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 ### `GET /api/jobs/{job_id}` — 查詢任務進度
 
-由任務服務函式（`<stack 名稱>-python-jobs`，入口 `job_service_app.lambda_handler`）直接回應，不經照片函式。不帶請求內容；`job_id` 就是提交時的 `Idempotency-Key`（`POST /api/photos` 與 `POST /api/photos/agent` 都是），缺少回 HTTP 400（`缺少 job_id 參數`），這時不讀任何 S3 物件。逾期的處理中任務會先收斂成 `failed`。回應的狀態碼：200（處理中與已完成，已完成時帶 `result`）、404（任務不存在；或任務已失敗，原因是文章不存在，見下方）、500（任務因其他原因失敗，`result` 帶失敗說明；或任務資料格式錯誤，AI 任務與一般任務都會，回應只帶 `error`：「任務資料格式錯誤，無法查詢狀態。」）、503（逾期任務的收斂持續競爭，稍後重試）。每個回應（含 400 與錯誤回應，未知路由的 404 除外）都帶 `Cache-Control: no-store`，進度不會被瀏覽器或中間的快取重用。
+由任務服務函式（`<stack 名稱>-python-jobs`，入口 `job_service_app.lambda_handler`）直接回應，不經照片函式。不帶請求內容；`job_id` 就是提交時的 `Idempotency-Key`（`POST /api/photos` 與 `POST /api/photos/agent` 都是），缺少回 HTTP 400（`缺少 job_id 參數`），這時不讀任何 S3 物件。逾期的處理中任務會先收斂成 `failed`。回應的狀態碼：200（處理中與已完成，已完成時帶 `result`）、404（任務不存在；或任務已失敗，原因是文章不存在，見下方）、500（任務因其他原因失敗，`result` 帶失敗說明；或任務資料格式錯誤，AI 任務與一般任務都會，回應只帶 `error`：「任務資料格式錯誤，無法查詢狀態。」）、503（逾期任務的收斂持續競爭，稍後重試）。快取標頭見下方「共通規則」。
 
 回應（完成，HTTP 200）：
 
@@ -305,7 +305,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 #### 查詢打包進度：`GET /api/packages/{package_id}`
 
-不帶請求內容。`package_id` 必須是非空字串，缺少回 HTTP 400（`缺少 package_id 參數`）。每個回應（含 400 與錯誤回應，未知路由的 404 除外）都帶 `Cache-Control: no-store`，進度與下載連結不會被瀏覽器或中間的快取重用。處理中只帶 `package_id` 與 `status`；打包失敗回 HTTP 500，帶 `package_id`、`status` 與 `error`；打包不存在回 404。
+不帶請求內容。`package_id` 必須是非空字串，缺少回 HTTP 400（`缺少 package_id 參數`）。快取標頭見下方「共通規則」。處理中只帶 `package_id` 與 `status`；打包失敗回 HTTP 500，帶 `package_id`、`status` 與 `error`；打包不存在回 404。
 
 回應（完成，HTTP 200）：
 
@@ -334,8 +334,8 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 #### 共通規則
 
 - **`Cache-Control`**：兩條 `GET` 路由（`GET /api/jobs/{job_id}`、`GET /api/packages/{package_id}`）的每個回應（含 400 與錯誤回應，未知路由的 404 除外）都帶 `Cache-Control: no-store`，進度與下載連結不會被瀏覽器或中間的快取重用；`POST /api/packages` 與 `POST /api/photos` 不帶。
-- **未知路由**：函式收到模板設定了、程式卻不認得的路由時（兩邊的路由名稱對不上），回 HTTP 404（`未知的路徑: <path>`），並印出一行 JSON 紀錄 `{"event": "http_route_unknown", "route_key": ...}`。API Gateway 只會送出模板設定的路由，所以出現這筆紀錄代表模板與程式的路由名稱不一致；404 不進錯誤監控，這筆紀錄是唯一的線索，要用 CloudWatch Logs Insights 在任務服務或打包服務的日誌群組以 `event = "http_route_unknown"` 查詢。
-- **並行名額**：`POST /api/packages` 在呼叫任務服務的期間佔 2 個並行名額（打包服務、任務服務）。任務服務沒有名額時回 HTTP 503「打包服務忙碌中，請稍後再試。」。函式本身沒有並行名額（被 Lambda 拒絕）時，是 API Gateway 自己回錯誤，不是這支程式回的。2026-12-16 在測試環境把任務服務與打包服務的保留並行數暫時設成 0 實測：三條路由（`GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}`）都回 HTTP 503 `{"message":"Service Unavailable"}`，並帶 `access-control-allow-origin`，瀏覽器讀得到狀態碼；Web 1.9.0 的 GET 查詢最多送 3 次（兩條 GET 共用同一段重送，實測任務輪詢送了 3 次）、`POST /api/packages` 只送一次，之後都顯示「伺服器暫時無法使用，請稍後再試」（`errorServerUnavailable`），不是打包服務自己回的「打包服務忙碌中，請稍後再試。」。
+- **未知路由**：函式收到程式不認得的路由時回 HTTP 404（`未知的路徑: <path>`），並印出 `http_route_unknown` 紀錄，意思與查法見下方「Lambda 函式設定」的「未知路由的紀錄」。
+- **並行名額**：`POST /api/packages` 在呼叫任務服務的期間佔 2 個並行名額（打包服務、任務服務）。任務服務沒有名額時回 HTTP 503「打包服務忙碌中，請稍後再試。」。打包服務或任務服務自己沒有名額、接不到 API Gateway 的請求時，函式不會執行，由 API Gateway 回 503，本文與 Web 的處理見 [`infra/README.md`](../../infra/README.md) 的「API 路由一覽」。
 
 ### 回應欄位說明（photos）
 
@@ -417,7 +417,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 - **`job_service_call` 紀錄**：打包服務與照片函式的擷取 worker 每次呼叫任務服務，都印一行 JSON 紀錄 `{"event": "job_service_call", "op": ..., "job_id": ..., "outcome": ..., "duration_ms": ...}`（呼叫失敗帶 AWS 錯誤代碼時另有 `error_code` 與 `error_http_status`），欄位與 `outcome` 的值和 Go 客戶端相同；`outcome` 是 `ok`、`queued`（非同步呼叫已排進佇列）、任務服務回報的錯誤代號，或呼叫失敗的分類（例如 `throttled`、`timeout`、`unknown_error_code`、`request_too_large`）。這筆紀錄不受 `DEBUG_MODE` 影響，寫在呼叫端函式自己的日誌群組（照片函式或打包服務函式），不含網址、認領代號、結果內容或函式名稱；用 CloudWatch Logs Insights 以 `event = "job_service_call"` 篩選，可以量測每個操作的往返時間。
 - **擷取 worker 的紀錄**（後端 2.5.0 起，寫在照片函式的日誌群組，不受 `DEBUG_MODE` 影響）：`extraction_skipped`（沒有擷取，`reason` 是 `job_not_processing`、`already_claimed`、`job_expired`、`claim_refused`（另帶 `error_code`）或 `finishing_deadline_passed`）、`extraction_rejected`（任務裡的網址不合格）、`result_too_large`（結果超過 256 KiB，改送內容很小的失敗）、`extraction_log_not_saved`（擷取 log 存不進任務服務，只記錄、不影響結果，欄位有 `error_type`）、`extraction_navigation_blocked`（後端 3.2.0 起；瀏覽器要開啟核准網域以外的頁面而被擋下，每次擷取最多一行，只有圖片或程式被擋下時不印；`main_frame` 是 `true` 代表整個文章頁面要離開 Naver，是 `false` 代表只有頁面裡的 iframe，例如側欄小工具；`hosts` 是被擋下的主機名稱，最多 5 個，不含網址的其他部分），都用 `event` 篩選。
 - **`DEBUG_MODE` 的輸出**（後端 3.0.1 起）：環境變數 `DEBUG_MODE` 有值時，debug 訊息（以 `[DEBUG]` 開頭）會印到標準輸出，也就是 CloudWatch；正式環境三支 Python 函式都開著它，所以 debug 訊息不記請求內容（本文、標頭、帳號 ID、使用者的 IP、使用者送來的網址）。照片函式每次呼叫只記一行事件摘要（以「事件摘要：」開頭）：背景 worker 事件記類型與 `job_id`、`package_id`（是文字才記），API Gateway 請求只記 HTTP 方法與路徑，其他事件只記型別名稱；任務服務與打包服務檢查請求內容時不印事件與本文；擷取開啟文章頁面時只寫「正在開啟文章頁面」，不記文章網址（照片網址照常記）。`DEBUG_MODE` 本身的意思沒有變，改的是記什麼；上面各種 JSON 紀錄一樣不受它影響。
-- **並行名額**：帳戶的 Lambda 並行上限由所有函式共用。一次提交 `POST /api/photos` 佔任務服務 1 個名額（worker 執行時另佔 1 個）；任務服務自己沒有名額時，錯誤由 API Gateway 回 HTTP 503，不是任務服務自己回的「服務暫時忙碌，請稍後再試一次。」（細節見 `infra/README.md` 的「API 路由一覽」）。一次 `POST /api/packages` 在呼叫任務服務的期間，打包服務在等任務服務回應、任務服務在執行，同時佔 2 個名額；打包 worker 開始時也會再呼叫一次任務服務。任務服務沒有名額而被拒絕時，打包服務回報可以重試的 `unavailable`，`POST /api/packages` 回 HTTP 503「打包服務忙碌中，請稍後再試。」；打包 worker 遇到時，把打包標成失敗（錯誤是同一句訊息），不下載圖片，使用者重新打包即可。照片函式的擷取 worker 每個任務也會呼叫任務服務：`claim` 與 `save_extraction_log` 各一次同步呼叫，加上一次非同步的 `complete` 或 `fail`，和 `GET /api/jobs/{job_id}` 的輪詢共用任務服務的並行名額；`claim` 被節流時，worker 以錯誤結束，由 Lambda 重送事件。
+- **並行名額**：帳戶的 Lambda 並行上限由所有函式共用。一次提交 `POST /api/photos` 佔任務服務 1 個名額（worker 執行時另佔 1 個）；任務服務自己沒有名額時，錯誤由 API Gateway 回 HTTP 503，不是任務服務自己回的「服務暫時忙碌，請稍後再試一次。」（細節見 [`infra/README.md`](../../infra/README.md) 的「API 路由一覽」）。一次 `POST /api/packages` 在呼叫任務服務的期間，打包服務在等任務服務回應、任務服務在執行，同時佔 2 個名額；打包 worker 開始時也會再呼叫一次任務服務。任務服務沒有名額而被拒絕時，打包服務回報可以重試的 `unavailable`，`POST /api/packages` 回 HTTP 503「打包服務忙碌中，請稍後再試。」；打包 worker 遇到時，把打包標成失敗（錯誤是同一句訊息），不下載圖片，使用者重新打包即可。照片函式的擷取 worker 每個任務也會呼叫任務服務：`claim` 與 `save_extraction_log` 各一次同步呼叫，加上一次非同步的 `complete` 或 `fail`，和 `GET /api/jobs/{job_id}` 的輪詢共用任務服務的並行名額；`claim` 被節流時，worker 以錯誤結束，由 Lambda 重送事件。
 
 ## 注意事項
 

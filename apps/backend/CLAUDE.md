@@ -50,7 +50,7 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 - **文章網址規則或提交請求的錯誤代碼**：先改 `photo-jobs` spec 與 `contracts/job/` 的案例檔，再改 Web、Python（`src/blog_url.py`、`src/submission_request_errors.py`）與 Go 的實作。
 - **期限常數**（例如 `jobs/service.py` 的 `SUBMISSION_LIFETIME_SECONDS`）：和模板的 `EventInvokeConfig` 綁在一起，`infra/contract` 以文字讀取那一行，所以它要單獨一行、寫成整數字面值。
 - **函式設定**（記憶體、逾時、環境變數、權限）只在 `infra/photo-resources.yaml` 改，並跑 `infra/contract`。收回權限和移除用到它的程式要分兩個 PR，先部署程式（理由、等待時間與其他要分 PR 的變更見 infra/README 的「要分多個 PR 上線的變更」）。
-- **改 API 行為**（路由、回應碼、訊息、紀錄欄位）或網址規則：`README.md`、`docs/README_zh-TW.md`（和 `README.md` 同內容）與 `docs/README_en-US.md`（英文版）三份要一起改，送 PR 前用 `grep` 搜尋改動的關鍵字確認三份都改到。測試擋不下漏改。
+- **改 API 行為**（路由、回應碼、訊息、紀錄欄位）或網址規則：`README.md` 與英文版 `docs/README_en-US.md` 要一起改，送 PR 前用 `grep` 搜尋改動的關鍵字確認兩份都改到。測試擋不下漏改。
 
 ## 紀錄與隱私
 
@@ -63,6 +63,8 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 - **任務服務的並行名額會被擠掉**：輪詢的 `GET /api/jobs/{job_id}` 沒有節流，帳戶並行上限只有 10、又不能保留並行數，輪詢量大時會擠掉內部寫入。對策與觀察方式見 infra/README 的「不設定保留並行數」。
 - **打包 worker 不依 Lambda 剩餘時間提早寫回失敗**：那只涵蓋執行時限，上傳是阻塞的 boto3 呼叫，要另開計時執行緒；約 2 GB 的打包實測 49.4 秒就完成。不要照擷取 worker 的做法補上計時器。
 - **同一個打包可能有兩行 `package_failed`**：期限之後才發生的失敗會先印真正原因、再印 1004。計算失敗的打包數要依 `package_id` 去重，查詢見 infra/README 的「日常觀察」。
+- **打包的寫入 ZIP 與下一批下載不重疊**：寫入本機磁碟、不壓縮，只佔打包時間的一小部分（Dev Container 實測 660 MB 約 0.4 到 1.7 秒，Lambda 上沒有單獨量過），重疊要另開執行緒，不值得。這和記憶體無關：Lambda 回報的 2037 MB 大多是 `/tmp` 的頁面快取，Python 行程本身約 363 MiB（#194）。
+- **並行重送時，第一次提交被確定拒絕可能把已排隊的任務標成失敗**：要同一把 `Idempotency-Key` 的兩個請求同時進行，重送的派送成功、原本的派送剛好遇到權限或函式變更，而且 worker 還沒認領。後果只有使用者要重新提交，所以接受。
 
 ## 驗證
 

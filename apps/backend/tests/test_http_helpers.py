@@ -4,7 +4,7 @@
 這些函式不需要 AWS 設定、Lambda 替身或瀏覽器，直接呼叫即可（answer_by_route_key 會印出與記錄未知路由，測試時會收起
 標準輸出並清空紀錄）。涵蓋五件事：
 - is_http_api_event 只對 API Gateway 送來的 HTTP 請求回傳 True；內部請求、worker 事件與其他型別一律回傳 False，
-  而且不拋出例外
+  而且不拋出例外；照片函式入口自己那一份（經 flow_wiring 載入 app）的判斷也要相同
 - extract_route_info 不論事件是什麼形狀都不拋出例外：不是 HTTP 請求時回傳 ("", "")，路徑或方法的型別不對時只有那一項是空字串，
   正常事件會去掉 stage 前綴
 - answer_by_route_key 的 routeKey 找得到就交給處理函式、原樣回傳結果；找不到或不是字串時回 404，並印出與記錄一筆 http_route_unknown
@@ -19,6 +19,7 @@ import json
 import unittest
 from typing import Any
 
+import flow_wiring
 from flow_fakes import api_request, event_json_lines, response_body
 
 import helper
@@ -131,6 +132,28 @@ class IsHttpApiEventTests(unittest.TestCase):
         for event in NON_DICT_EVENTS:
             with self.subTest(event=event):
                 self.assertFalse(is_http_api_event(event))
+
+    def test_photo_function_copy_gives_the_same_answers(self):
+        """照片函式自己的 _is_http_api_event（不能匯入 router，所以另寫一份）對同一批事件的判斷和這裡相同
+
+        兩份都對照寫死的期望值，才不會兩份一起錯還通過。
+        """
+        cases = [
+            (api_request({}), True),
+            ({"requestContext": {"http": {}}}, True),
+            ({"op": "get_packageable", "job_id": "j1"}, False),
+            ({"_async_worker": True, "_worker_type": "package"}, False),
+            ({}, False),
+            ({"requestContext": "x"}, False),
+            ({"requestContext": None}, False),
+            ({"requestContext": {}}, False),
+            ({"requestContext": {"http": "x"}}, False),
+            *((event, False) for event in NON_DICT_EVENTS),
+        ]
+        for event, expected in cases:
+            with self.subTest(event=event):
+                self.assertIs(is_http_api_event(event), expected)
+                self.assertIs(flow_wiring.app._is_http_api_event(event), expected)
 
 
 class BuildResponseHeadersTests(unittest.TestCase):
