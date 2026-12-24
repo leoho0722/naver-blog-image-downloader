@@ -54,9 +54,8 @@
   "viewerThumbnail": "{{index}} 枚目の写真",
   "notFound": {
     "title": "ページが見つかりません",
-    "desc": "お探しの URL は存在しないか、移動されました。下記から続行先をお選びください。",
-    "ctaHome": "ホームへ戻る",
-    "ctaWebApp": "ダウンローダーを開く"
+    "desc": "お探しの URL は存在しないか、移動されました。ホームに戻ってご利用ください。",
+    "ctaHome": "ホームへ戻る"
   },
   "onboardingTitle": "ようこそ！3ステップで開始",
   "onboardingDesc": "1. Naver Blogの記事URLを貼り付けまたは入力\n2.「写真を取得」をクリックして、すべての画像を抽出\n3. ギャラリーで写真を閲覧・選択・ダウンロード",
@@ -92,7 +91,6 @@
         "title": "多言語対応",
         "desc": "繁體中文 / English / 日本語 / 한국어、ライトとダークのテーマを備える"
       },
-      "cta": "今すぐ使う",
       "tech": "技術スタック：Vite · React 19 · TypeScript · React Router v7 · Zustand · Tailwind CSS 4 · react-i18next"
     },
     "footer": {

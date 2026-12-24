@@ -1,19 +1,18 @@
-import { Home, MapPinOff, Monitor } from "lucide-react";
-import { useEffect } from "react";
+import { Home, MapPinOff } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 
+import { usePageMeta } from "../lib/hooks/use-page-meta";
+
 /**
  * NotFoundPage——一等 404 頁面，套用 PublicLayout 視覺：
- * hero 大號 404 + icon + 主副標 + 兩個 CTA（回首頁、前往 Web App）。
- * 響應式：行動版 CTA 堆疊、桌面並排。
+ * hero 大號 404 + icon + 主副標 + 「回首頁」按鈕。
  */
 export default function NotFoundPage() {
   const { t } = useTranslation();
 
-  useEffect(() => {
-    document.title = `404 — ${t("intro.root.title")}`;
-  }, [t]);
+  // 離開時會還原分頁標題，回到首頁就不會還顯示 404
+  usePageMeta(`404 — ${t("intro.root.title")}`);
 
   return (
     <div className="mx-auto flex min-h-[70vh] max-w-3xl flex-col items-center justify-center px-5 py-16 text-center">
@@ -42,22 +41,13 @@ export default function NotFoundPage() {
         {t("notFound.desc")}
       </p>
 
-      <div className="flex w-full flex-col items-stretch gap-3 sm:w-auto sm:flex-row sm:items-center">
-        <Link
-          to="/"
-          className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[var(--color-primary)] px-6 py-3 text-sm font-semibold text-[var(--color-on-primary)] shadow-[var(--shadow-soft)] transition-transform duration-200 hover:-translate-y-0.5"
-        >
-          <Home size={18} />
-          {t("notFound.ctaHome")}
-        </Link>
-        <Link
-          to="/app"
-          className="inline-flex items-center justify-center gap-2 rounded-2xl border border-[var(--color-outline-variant)] px-6 py-3 text-sm font-semibold text-[var(--color-on-surface)] transition-colors hover:bg-[var(--color-surface-container)]"
-        >
-          <Monitor size={18} />
-          {t("notFound.ctaWebApp")}
-        </Link>
-      </div>
+      <Link
+        to="/"
+        className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--color-primary)] px-6 py-3 text-sm font-semibold text-[var(--color-on-primary)] shadow-[var(--shadow-soft)] transition-transform duration-200 hover:-translate-y-0.5 sm:w-auto"
+      >
+        <Home size={18} />
+        {t("notFound.ctaHome")}
+      </Link>
     </div>
   );
 }

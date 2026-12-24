@@ -66,7 +66,7 @@ function RouteSwitchControls() {
       <button
         type="button"
         onClick={() =>
-          navigate("/app/gallery/photo-post", {
+          navigate("/gallery/photo-post", {
             state: { fetchResult: PHOTO_RESULT, jobId: "photo-job-001" },
           })
         }
@@ -76,7 +76,7 @@ function RouteSwitchControls() {
       <button
         type="button"
         onClick={() =>
-          navigate("/app/gallery/photo-post", {
+          navigate("/gallery/photo-post", {
             state: {
               fetchResult: UPDATED_PHOTO_RESULT,
               jobId: "photo-job-002",
@@ -93,7 +93,7 @@ function RouteSwitchControls() {
   );
 }
 
-/** 以指定的路徑與導覽 state 渲染相簿頁（也可以換成別的元件），/app 渲染成代表首頁的佔位元素 */
+/** 以指定的路徑與導覽 state 渲染相簿頁（也可以換成別的元件），/ 渲染成代表首頁的佔位元素 */
 function renderGallery(path: string, state?: unknown, page = <GalleryPage />) {
   const entry = state === undefined ? path : { pathname: path, state };
 
@@ -102,10 +102,10 @@ function renderGallery(path: string, state?: unknown, page = <GalleryPage />) {
       <CurrentPath />
       <Routes>
         <Route
-          path="/app"
+          path="/"
           element={<div data-testid="input-page">blog input</div>}
         />
-        <Route path="/app/gallery/:blogId" element={page} />
+        <Route path="/gallery/:blogId" element={page} />
       </Routes>
     </MemoryRouter>,
   );
@@ -123,7 +123,7 @@ describe("GalleryPage", () => {
 
   // spectra-scenario: web-photo-gallery / No photos returned from fetch
   it("shows an empty gallery without download or selection actions", async () => {
-    renderGallery("/app/gallery/sample-post", {
+    renderGallery("/gallery/sample-post", {
       fetchResult: EMPTY_RESULT,
       jobId: "empty-job-001",
     });
@@ -149,17 +149,18 @@ describe("GalleryPage", () => {
       screen.getByRole("button", { name: "galleryChangeArticle →" }),
     );
     await waitFor(() =>
-      expect(screen.getByTestId("current-path")).toHaveTextContent("/app"),
+      expect(screen.getByTestId("current-path")).toHaveTextContent(/^\/$/),
     );
   });
 
+  // spectra-scenario: web-app-foundation / Direct deep-link to gallery without state
   // spectra-scenario: web-photo-gallery / Open the gallery without a result
   // spectra-scenario: web-photo-gallery / Open the gallery without a result / Open a gallery URL in a fresh tab
   it("returns to the input page when a fresh gallery URL has no result", async () => {
-    renderGallery("/app/gallery/sample-post");
+    renderGallery("/gallery/sample-post");
 
     expect(await screen.findByTestId("input-page")).toBeInTheDocument();
-    expect(screen.getByTestId("current-path")).toHaveTextContent("/app");
+    expect(screen.getByTestId("current-path")).toHaveTextContent(/^\/$/);
   });
 
   it("does not show a retained result on a different article path", async () => {
@@ -172,7 +173,7 @@ describe("GalleryPage", () => {
         PHOTO_RESULT.blogUrl,
       );
 
-    renderGallery("/app/gallery/sample-post");
+    renderGallery("/gallery/sample-post");
 
     expect(await screen.findByTestId("input-page")).toBeInTheDocument();
     expect(
@@ -185,7 +186,7 @@ describe("GalleryPage", () => {
       .getState()
       .load([], "sample-post", "empty-job-001", EMPTY_RESULT.blogUrl);
 
-    renderGallery("/app/gallery/sample-post", {
+    renderGallery("/gallery/sample-post", {
       fetchResult: PHOTO_RESULT,
       jobId: "photo-job-001",
     });
@@ -198,7 +199,7 @@ describe("GalleryPage", () => {
 
   it("loads the matching navigation result when the mounted route changes and returns", async () => {
     renderGallery(
-      "/app/gallery/sample-post",
+      "/gallery/sample-post",
       { fetchResult: EMPTY_RESULT, jobId: "empty-job-001" },
       <RouteSwitchControls />,
     );
@@ -244,7 +245,7 @@ describe("GalleryPage", () => {
       .spyOn(useDownloadStore.getState(), "startPackaging")
       .mockResolvedValue(undefined);
 
-    renderGallery("/app/gallery/photo-post", {
+    renderGallery("/gallery/photo-post", {
       fetchResult: PHOTO_RESULT,
       jobId: "photo-job-001",
     });

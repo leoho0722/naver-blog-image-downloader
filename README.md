@@ -43,7 +43,7 @@ Lambda 執行 Playwright 爬蟲時間常超過 API Gateway 29 秒硬限制，因
 ```text
 apps/backend/     — Python AWS Lambda backend（詳見 apps/backend/README.md）
 apps/backend-go/  — Go AI 照片解析服務（測試與正式環境都有部署，有自己的版號與 Backend Go CD，詳見 apps/backend-go/README.md）
-apps/web/         — Vite + React 19 + TypeScript Web app（含 landing 頁與 Web SPA，詳見 apps/web/CLAUDE.md）
+apps/web/         — Vite + React 19 + TypeScript Web app（首頁是下載器與產品介紹，詳見 apps/web/CLAUDE.md）
 infra/            — CloudFormation 模板、各環境參數檔與一致性測試（詳見 infra/README.md）
 openspec/         — Spectra SDD specs 與 change proposals
 ```
@@ -172,7 +172,7 @@ pnpm dev --port 4173 --strictPort   # 開發伺服器 http://localhost:4173（�
 | Web CI | `apps/web/**` 變動 | TypeScript 檢查 + Vitest 測試 + Vite build + Prettier 格式檢查 |
 | Web CD | Web CI 成功（限本 repo 推送到 `main` 的 commit） | 版號檢查 → 呼叫 Deploy Pages 建置並部署 GitHub Pages → git tag（`web-v<version>`）+ Release；Pages 部署失敗時不建立 tag；版號已發布時略過、不部署網站，並輸出 notice，註明 `apps/web` 有沒有尚未部署的變更，所以任何 Web 修改都要 bump `apps/web/package.json` 的版號才會上線 |
 | PR AI Review | PR 開啟／更新 | 以 LKAIKit 審查 PR diff，以一次 PR review 發布正體中文審查意見：總評放在本文，問題以 inline comment 標在程式碼行上（詳見下方說明） |
-| Deploy Pages | 只由 Web CD 呼叫（版號沒有 tag 時）；push 與手動執行都不會直接部署 | Build web app（含 landing 頁與 SPA） → 產出 `apps/web/dist/` → 複製為 Pages artifact（附 404.html SPA fallback）→ 部署至 GitHub Pages |
+| Deploy Pages | 只由 Web CD 呼叫（版號沒有 tag 時）；push 與手動執行都不會直接部署 | Build web app → 產出 `apps/web/dist/` → 複製為 Pages artifact（附 404.html SPA fallback）→ 部署至 GitHub Pages |
 
 ### PR AI Review 的運作方式
 

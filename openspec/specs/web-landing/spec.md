@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Web 產品介紹頁（`/`）—— 專案唯一的對外入口，位於 PublicLayout 下。由原本的 `web-intro-root`（Mobile / Web 雙卡選擇頁）與 `web-intro-web`（`/intro/web` 介紹頁）在行動版下架後合併而成：hero icon + 產品標題 + 雙行 tagline，接四張 feature card（貼上網址即擷取、照片牆瀏覽、批次下載、多語系），主 CTA 以 React Router `<Link>` 同站導向 `/app`，末段標示技術棧。不含返回連結、平台選擇卡與任何 App 下載徽章。支援 zh-TW/en/ja/ko 四語系與 system/light/dark 三主題，所有色彩透過 M3 CSS 變數。
+首頁 `/` 下載器下方的產品介紹區塊，是專案唯一的產品介紹，沒有自己的路徑。內容依序是主視覺圖示、標題、兩行說明、四張功能卡（貼上網址、照片牆、批次下載、多語系）與技術說明，之後接 `IntroFooter`。區塊裡沒有連結按鈕、平台選擇卡，也不提到行動版 App。支援 zh-TW、en、ja、ko 四個語系與 system、light、dark 三種主題，顏色都來自 M3 CSS 變數。
 
 ## Requirements
 

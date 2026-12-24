@@ -54,9 +54,8 @@
   "viewerThumbnail": "第 {{index}} 張照片",
   "notFound": {
     "title": "找不到這個頁面",
-    "desc": "您造訪的網址不存在或已被移除，請從下方選擇繼續的方向。",
-    "ctaHome": "回首頁",
-    "ctaWebApp": "前往下載器"
+    "desc": "您造訪的網址不存在或已被移除，請回首頁繼續使用。",
+    "ctaHome": "回首頁"
   },
   "onboardingTitle": "歡迎！三步驟開始",
   "onboardingDesc": "1. 貼上或輸入 Naver Blog 文章網址\n2. 點擊「擷取圖片」，系統會自動抓取所有照片\n3. 在相簿頁瀏覽、選取並下載照片",
@@ -92,7 +91,6 @@
         "title": "多語系支援",
         "desc": "繁體中文 / English / 日本語 / 한국어，附亮色與暗色主題"
       },
-      "cta": "立即開始使用",
       "tech": "技術棧：Vite · React 19 · TypeScript · React Router v7 · Zustand · Tailwind CSS 4 · react-i18next"
     },
     "footer": {

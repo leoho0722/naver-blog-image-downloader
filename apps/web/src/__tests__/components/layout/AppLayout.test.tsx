@@ -34,6 +34,7 @@ vi.mock("../../../lib/stores/use-settings-store", () => ({
 }));
 
 describe("AppLayout", () => {
+  // spectra-scenario: web-app-foundation / Version displayed in AppLayout header
   it("顯示版本字串為 v<semver>", async () => {
     const { default: AppLayout } =
       await import("../../../components/layout/AppLayout");
@@ -43,14 +44,16 @@ describe("AppLayout", () => {
     expect(versionText).toBeInTheDocument();
   });
 
-  it("header brand link 指向 /app 而非 /", async () => {
+  // spectra-scenario: web-app-foundation / AppLayout header brand links to app root
+  it("頁首的網站名稱連到 /", async () => {
     const { default: AppLayout } =
       await import("../../../components/layout/AppLayout");
     render(<AppLayout />);
 
-    const links = screen.getAllByRole("link");
-    const brand = links.find((a) => a.getAttribute("href") === "/app");
-    expect(brand, "brand link 必須指向 /app").toBeDefined();
+    expect(screen.getByRole("link", { name: "appTitle" })).toHaveAttribute(
+      "href",
+      "/",
+    );
   });
 
   // spectra-scenario: web-settings / Accessible name describes the action
