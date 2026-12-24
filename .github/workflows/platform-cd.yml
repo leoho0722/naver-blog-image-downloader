@@ -17,9 +17,9 @@ name: Platform CD
 #   photo-storage 排在前面：Python 函式的 stack 會匯入它匯出的儲存桶名稱。deploy-component.yml 依 stacks 清單的順序逐一更新，
 #   任何一個失敗整個步驟就失敗：photo-storage 更新失敗時不會更新 API Gateway，也不會建立 tag 與 Release。
 # - 版號已經發布時是「略過」而不是「失敗」：Platform CI 的觸發路徑涵蓋平台模板與版號檔（infra/platform）、
-#   photo-storage 與 API Gateway 的四個參數檔（正式與測試各兩個），
+#   photo-storage 與 API Gateway 的四個參數檔（正式與測試各兩個），以及網站主機的正式參數檔，
 #   只改它們卻沒有 bump 版號的合併會讓這個 workflow 跑起來，這時不部署，只輸出 notice，
-#   逐一說明自上一個 platform-v tag 以來，兩份平台模板與兩個正式參數檔各自有沒有尚未部署的變更。
+#   逐一說明自上一個 platform-v tag 以來，三份平台模板與三個正式參數檔各自有沒有尚未部署的變更。
 #
 # 部署順序：平台發版線同時在函式發版線的上游與下游：上游是 photo-storage 提供儲存桶名稱（只有 Python 函式的 stack 匯入它），下游是 API Gateway 匯入兩條函式發版線的函式 ARN。
 # stack 之間的依賴仍是單向：photo-storage -> Python 函式的 stack -> API Gateway（Go 函式的 stack 不匯入 photo-storage，只匯入 Python 函式的 stack 匯出的任務服務函式 ARN）。
@@ -120,7 +120,7 @@ jobs:
       # 版號對應的 tag 已存在時略過（不是失敗）：只改模板或正式參數檔、沒有 bump 版號的合併不會被擋下，也不會部署
       on_tag_exists: skip
       # 略過時，notice 會逐一註明自該 tag 以來這六個路徑各自有沒有變更（三份平台模板與各自的正式參數檔，逐份列出才看得出是哪個 stack），
-      # 有變更代表要 bump 版號才會部署。刻意不列 release_notes_paths 裡的測試環境參數檔，因為它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它
+      # 有變更代表要 bump 版號才會部署；例外是網站主機的兩個檔案，它的 stack 加入上面的 stacks 之前，bump 版號也不會部署。刻意不列 release_notes_paths 裡的測試環境參數檔，因為它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它
       skip_notice_paths: |
         infra/platform/photo-storage.yaml
         infra/params/prod-photo-storage.json

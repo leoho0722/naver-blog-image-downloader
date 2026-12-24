@@ -1,9 +1,9 @@
 package account
 
 import (
-	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -92,32 +92,31 @@ func TestWebCertificateIsNotDeployedByWorkflows(t *testing.T) {
 
 // spectra-scenario: infrastructure-environments / 憑證模板與 CD 分開
 //
-// TestNoCertificateArnInRepository 確認 infra、.github 與 openspec 底下沒有真正的憑證 ARN (它含帳號 ID)；
+// TestNoCertificateArnInRepository 確認 repo 的檔案 (已提交與尚未提交的都算，不含被 .gitignore 忽略的) 沒有真正的憑證 ARN，它含帳號 ID；
 // 失敗訊息只寫檔案，不寫出 ARN。
 func TestNoCertificateArnInRepository(t *testing.T) {
 	root, err := contract.RepoRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
+	listed, err := exec.Command("git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output()
+	if err != nil {
+		t.Fatalf("以 git 列出 repo 的檔案失敗：%v", err)
+	}
 	scanned := 0
-	for _, directory := range []string{"infra", ".github", "openspec"} {
-		err := filepath.WalkDir(filepath.Join(root, directory), func(path string, entry fs.DirEntry, err error) error {
-			if err != nil || !entry.Type().IsRegular() {
-				return err
-			}
-			content, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			scanned++
-			if certificateArnPattern.Match(content) {
-				relative, _ := filepath.Rel(root, path)
-				t.Errorf("%s 含有憑證 ARN：它含帳號 ID，只能存在 stack 上", relative)
-			}
-			return nil
-		})
+	for _, name := range strings.Split(strings.TrimRight(string(listed), "\x00"), "\x00") {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		// 已刪除但還沒提交的檔案，以及指向資料夾的符號連結，沒有內容可以檢查
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		content, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
+		}
+		scanned++
+		if certificateArnPattern.Match(content) {
+			t.Errorf("%s 含有憑證 ARN：它含帳號 ID，只能存在 stack 上", name)
 		}
 	}
 	if scanned == 0 {

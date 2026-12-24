@@ -568,7 +568,7 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 
 重點：
 
-- **版號已發布時略過，不是失敗**：Platform CI 的觸發路徑涵蓋平台模板資料夾、兩個 API Gateway 參數檔、兩個 photo-storage 參數檔與網站主機的正式參數檔，只改它們卻沒有 bump `infra/platform/VERSION` 的合併也會讓 Platform CD 跑起來。這時它不更新 stack，只輸出 notice，逐一註明自上一個 `platform-v*` tag 以來，三份模板與它們的正式參數檔（共六個檔案）各自有沒有變更，每個檔案一行，看得出是哪個 stack 改了。**看到某個檔案「有 N 個 commit 的變更」的 notice，代表那些變更還沒部署，要 bump `infra/platform/VERSION` 才會套用**；測試環境參數檔不列在 notice 裡，因為它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它。
+- **版號已發布時略過，不是失敗**：Platform CI 的觸發路徑涵蓋平台模板資料夾、兩個 API Gateway 參數檔、兩個 photo-storage 參數檔與網站主機的正式參數檔，只改它們卻沒有 bump `infra/platform/VERSION` 的合併也會讓 Platform CD 跑起來。這時它不更新 stack，只輸出 notice，逐一註明自上一個 `platform-v*` tag 以來，三份模板與它們的正式參數檔（共六個檔案）各自有沒有變更，每個檔案一行，看得出是哪個 stack 改了。**看到某個檔案「有 N 個 commit 的變更」的 notice，代表那些變更還沒部署，要 bump `infra/platform/VERSION` 才會套用**；例外是網站主機的兩個檔案：`prod-web-hosting` 還不在 Platform CD 更新的 stack 裡，bump 版號也不會部署它們；測試環境參數檔不列在 notice 裡，因為它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它。
 - **一次 bump 會同時部署兩份平台模板**：兩個 stack 共用一個版號，所以只為 API Gateway bump 版號，也會把 `photo-storage.yaml` 裡還沒發布的 bucket 變更一起部署出去（背景見「其他設計決策」的「照片 bucket 放在平台線」）。bump 平台版號之前，先看最近一次略過的 Platform CD 的 notice，或用 `git log <最新的 platform-v* tag>..main -- infra/platform/photo-storage.yaml infra/params/prod-photo-storage.json` 確認 bucket 有沒有未發布的變更，有的話確認那是要一起發布的。
 - **只更新 `prod-photo-storage` 與 `prod-api-gateway`，而且 photo-storage 在前**：`prod-photo-resources`（Python）匯入 photo-storage 匯出的 `<環境>-PhotoBucketName`，`prod-api-gateway` 匯入 `prod-GoFunctionArn`、`prod-PackagerFunctionArn` 與 `prod-JobServiceFunctionArn`，匯入不到時更新失敗並回滾（見「stack 之間的介面與建立順序」）。Python 或 Go 換映像不改變函式 ARN，不需要重新部署 API Gateway。**這兩個 stack 必須已經存在**：任何一個不存在時，Platform CD 在更新之前就失敗，兩個都不更新，也不會代為建立（見「Backend CD」的「失敗時」）。`prod-photo-storage` 要以匯入接回，做法見「重新匯入正式資源」的「photo-storage 的匯入」。
 - **更新失敗不發版**：CloudFormation 更新開始後失敗會自動回滾，回滾完成（`UPDATE_ROLLBACK_COMPLETE`）時失敗的那個 stack 會回到更新前的狀態，Platform CD 失敗，不建立 tag 與 Release。兩個 stack 依序更新：`prod-photo-storage` 失敗時，`prod-api-gateway` 完全沒有被更新；`prod-photo-storage` 成功、`prod-api-gateway` 失敗時，bucket 的變更已經生效但沒有 tag（重跑時 photo-storage 的變更集為空）。下面的指令以 `prod-api-gateway` 為例，失敗的是 `prod-photo-storage` 時，把指令裡的 stack 名稱換成它，判讀與 `continue-update-rollback` 的做法都相同。**重試或提交修正之前，先確認 stack 狀態**：以 `naver-readonly` 執行 `AWS_PROFILE=naver-readonly aws cloudformation describe-stacks --stack-name prod-api-gateway --region ap-northeast-1 --query 'Stacks[0].StackStatus' --output text`。失敗發生在更新開始之前（例如取得憑證或建立變更集時），stack 沒有被改動，會維持原本的穩定狀態：更新過的是 `UPDATE_COMPLETE`，建立或匯入後沒更新過的是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`；更新開始後失敗會回滾到 `UPDATE_ROLLBACK_COMPLETE`（已回到更新前的狀態）。`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗、不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS`（或其他 `_IN_PROGRESS`）要等它結束，再看一次；`UPDATE_ROLLBACK_FAILED` 代表回滾也失敗，要先以 `AWS_PROFILE=naver-readonly aws cloudformation describe-stack-events --stack-name prod-api-gateway --region ap-northeast-1` 找出失敗事件（`UPDATE_FAILED` 或 `UPDATE_ROLLBACK_FAILED`）的原因並排除，再以暫時啟用的 `naver-prod-deployer` 執行 `AWS_PROFILE=naver-prod-deployer aws cloudformation continue-update-rollback --stack-name prod-api-gateway --region ap-northeast-1 --role-arn arn:aws:iam::<帳號 ID>:role/naver-cfn-exec-prod` 繼續回滾（`--role-arn` 要用 CD 相同的 `naver-cfn-exec-prod`，之後的操作都會沿用它；不要加 `--resources-to-skip`，跳過的資源會被標成 `UPDATE_COMPLETE`，與模板不一致）。確認狀態是上面列出可以再更新的狀態之一（處理過回滾失敗的話會是 `UPDATE_ROLLBACK_COMPLETE`）且正式 API 可用之後，才依下面的處理方式重跑或提交修正。處理方式分兩種：
@@ -1174,8 +1174,7 @@ aws cloudformation update-termination-protection --enable-termination-protection
 aws cloudformation create-stack --region us-east-1 \
   --stack-name prod-web-certificate \
   --template-body file://infra/web-certificate.yaml \
-  --parameters file://infra/params/prod-web-certificate.json \
-  --enable-termination-protection
+  --parameters file://infra/params/prod-web-certificate.json
 
 # 等一兩分鐘再查驗證記錄；結果只有名稱與值，不含帳號 ID
 CERTIFICATE_ARN="$(aws cloudformation describe-stack-resource --region us-east-1 \
@@ -1185,12 +1184,14 @@ aws acm describe-certificate --region us-east-1 --certificate-arn "$CERTIFICATE_
   --query 'Certificate.DomainValidationOptions[0].ResourceRecord' --output table
 ```
 
-由網域擁有者在 Cloudflare 新增這筆 CNAME，**Proxy status 選 DNS only**。驗證通過後確認憑證狀態是 `ISSUED`：
+由網域擁有者在 Cloudflare 新增這筆 CNAME，**Proxy status 選 DNS only**。驗證通過後確認憑證狀態是 `ISSUED`，再開啟 termination protection：
 
 ```bash
 aws cloudformation wait stack-create-complete --region us-east-1 --stack-name prod-web-certificate
 aws acm describe-certificate --region us-east-1 --certificate-arn "$CERTIFICATE_ARN" \
   --query Certificate.Status --output text
+aws cloudformation update-termination-protection --region us-east-1 --enable-termination-protection \
+  --stack-name prod-web-certificate
 ```
 
 **這筆驗證記錄要一直留在 Cloudflare**：ACM 每次自動續簽都會再檢查，刪掉的話憑證會在到期後失效，網站就打不開。
@@ -1226,7 +1227,9 @@ curl -sS -i --connect-to "naver-blog.leoho.app:443:${DISTRIBUTION_DOMAIN}:443" \
   https://naver-blog.leoho.app/api/not-a-route
 ```
 
-建立失敗時，新建的資源會回滾刪除；補上原因後，先刪除停在 `ROLLBACK_COMPLETE` 的 stack 再重試（見「建立失敗的 stack」，`--role-arn` 換成 `$PROD_EXEC_ROLE_ARN`；憑證與權限的 stack 不帶 `--role-arn`）。
+放測試用的 `index.html` 時要加 `--cache-control no-cache`（`aws s3 cp index.html "s3://<bucket 名稱>/index.html" --cache-control no-cache`）：沒有這個標頭的檔案，CloudFront 會快取一天，之後發布的正式網站會被測試頁蓋住。
+
+建立失敗時，新建的資源會回滾刪除；補上原因後，先刪除停在 `ROLLBACK_COMPLETE` 的 stack 再重試（見「建立失敗的 stack」，`--role-arn` 換成 `$PROD_EXEC_ROLE_ARN`；憑證與權限的 stack 不帶 `--role-arn`，憑證的刪除與等待指令都要加 `--region us-east-1`）。
 
 ### 部署帳戶基礎 stack
 

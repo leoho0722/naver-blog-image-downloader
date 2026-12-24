@@ -12,7 +12,7 @@
 - [ ] 2.2 [after: 2.1] 取得使用者同意後，在本機建立 `naver-web-account-bootstrap`；驗證：變更集只有新增一個政策與一個角色，stack 是 `CREATE_COMPLETE` 並已開啟 termination protection。
 - [ ] 2.3 [after: 2.1] 取得使用者同意後，在本機建立 `prod-web-certificate`，擁有者在 Cloudflare 新增 ACM 給的驗證 CNAME（Proxy status 是 DNS only）；驗證：憑證狀態是 `ISSUED`，這時 `dig +short CNAME naver-blog.leoho.app` 仍是 `leoho0722.github.io.`。
   - spectra-exclude: infrastructure-environments / 網域仍指向 GitHub Pages 時簽發憑證 | 只能在真實環境觀察
-- [ ] 2.4 [after: 2.2, 2.3] 取得使用者同意後，在本機以正式執行角色建立 `prod-web-hosting`，並放一個測試用的 `index.html`；驗證：以 `curl --connect-to` 逐項確認 spec 範例表的回應，另外在 10 秒內連續送兩次 `GET /api/not-a-route`，兩次回應的 `apigw-requestid` 標頭不同，代表錯誤沒有被快取；目前的網站與 API 仍正常。
+- [ ] 2.4 [after: 2.2, 2.3] 取得使用者同意後，在本機以正式執行角色建立 `prod-web-hosting`，並放一個測試用的 `index.html`（`Cache-Control: no-cache`）；驗證：以 `curl --connect-to` 逐項確認 spec 範例表的回應，另外在 10 秒內連續送兩次 `GET /api/not-a-route`，兩次回應的 `apigw-requestid` 標頭不同，代表錯誤沒有被快取；目前的網站與 API 仍正常。
   - spectra-exclude: infrastructure-environments / 切換網域之前的實際回應 | 只能在真實環境觀察
   - spectra-exclude: infrastructure-environments / 切換網域之前的實際回應 / 各種路徑的回應 | 只能在真實環境觀察
 
