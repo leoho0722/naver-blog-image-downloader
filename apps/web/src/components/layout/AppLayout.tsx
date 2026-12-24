@@ -4,7 +4,7 @@ import { Outlet, Link } from "react-router-dom";
 import AppHeaderControls from "./AppHeaderControls";
 
 /**
- * Web App 頁面（首頁與相簿頁）共用的外框：頁首有網站名稱、版號與設定按鈕，
+ * 首頁與相簿頁共用的外框：頁首有網站名稱、版號與設定按鈕，
  * 底下的 <Outlet /> 依網址放入首頁或相簿頁。
  */
 export default function AppLayout() {
@@ -14,7 +14,7 @@ export default function AppLayout() {
     <div className="bg-noise min-h-screen">
       <header className="animate-fade-in relative z-8 flex h-16 items-center gap-3 border-b border-[var(--color-outline-variant)]/60 px-5 sm:px-8">
         <Link
-          to="/app"
+          to="/"
           className="mr-auto flex items-center gap-2.5"
           aria-label={t("appTitle")}
         >

@@ -4,7 +4,7 @@ import IntroFooter from "../intro/IntroFooter";
 import IntroNav from "../intro/IntroNav";
 
 /**
- * PublicLayout——landing、privacy、NotFoundPage 共用的外層 layout。
+ * PublicLayout——隱私權政策與 404 頁面共用的外層 layout。
  * 結構：IntroNav（sticky）+ 主內容 Outlet + IntroFooter。
  * Theme／locale 由 useSettingsStore 管理，不在 layout 內重覆處理。
  */

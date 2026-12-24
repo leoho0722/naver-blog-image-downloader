@@ -49,7 +49,7 @@ export default function GalleryPage() {
     const current = useGalleryStore.getState();
     if (fetchResult) {
       if (!resultMatchesRoute) {
-        navigate("/app", { replace: true });
+        navigate("/", { replace: true });
         return;
       }
 
@@ -72,7 +72,7 @@ export default function GalleryPage() {
     }
 
     if (current.blogId !== routeBlogId) {
-      navigate("/app", { replace: true });
+      navigate("/", { replace: true });
     }
   }, [
     fetchResult,
@@ -136,7 +136,7 @@ export default function GalleryPage() {
         )}
         <button
           type="button"
-          onClick={() => navigate("/app")}
+          onClick={() => navigate("/")}
           className="ml-auto shrink-0 rounded-full px-2.5 py-1.5 text-[12.5px] font-semibold text-[var(--color-on-surface-variant)] transition-colors hover:bg-[var(--color-surface-container-high)] hover:text-[var(--color-on-surface)]"
         >
           {t("galleryChangeArticle")} →

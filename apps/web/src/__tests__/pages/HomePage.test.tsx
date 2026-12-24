@@ -10,6 +10,9 @@ const mockNavigate = vi.fn();
 
 vi.mock("react-router-dom", () => ({
   useNavigate: () => mockNavigate,
+  Link: ({ children, to }: { children: React.ReactNode; to: string }) => (
+    <a href={to}>{children}</a>
+  ),
 }));
 
 vi.mock("react-i18next", () => ({
@@ -75,6 +78,7 @@ describe("HomePage", () => {
     });
   });
 
+  // spectra-scenario: web-app-foundation / Navigate to gallery with blogId after in-app fetch
   // spectra-scenario: web-blog-input / Successful fetch with navigation
   it("fetchPhase 為 completed 且 fetchResult 存在時，導航到 gallery 並傳入正確 state", () => {
     render(<HomePage />);
@@ -89,7 +93,7 @@ describe("HomePage", () => {
     });
 
     expect(mockNavigate).toHaveBeenCalledTimes(1);
-    expect(mockNavigate).toHaveBeenCalledWith("/app/gallery/abc123", {
+    expect(mockNavigate).toHaveBeenCalledWith("/gallery/abc123", {
       state: { fetchResult: FETCH_RESULT, jobId: "job-001" },
     });
   });
@@ -106,7 +110,7 @@ describe("HomePage", () => {
       });
     });
 
-    expect(mockNavigate).toHaveBeenCalledWith("/app/gallery/empty-post", {
+    expect(mockNavigate).toHaveBeenCalledWith("/gallery/empty-post", {
       state: { fetchResult: EMPTY_FETCH_RESULT, jobId: "empty-job-001" },
     });
   });
@@ -153,6 +157,25 @@ describe("HomePage", () => {
     expect(useBlogInputStore.getState().fetchPhase).toBe("idle");
   });
 
+  it("擷取中離開首頁，完成後回到首頁仍進到相簿", () => {
+    useBlogInputStore.setState({ fetchPhase: "processing" });
+    const { unmount } = render(<HomePage />);
+    unmount();
+
+    useBlogInputStore.setState({
+      fetchPhase: "completed",
+      fetchResult: FETCH_RESULT,
+      jobId: "job-001",
+    });
+    expect(mockNavigate).not.toHaveBeenCalled();
+
+    render(<HomePage />);
+
+    expect(mockNavigate).toHaveBeenCalledWith("/gallery/abc123", {
+      state: { fetchResult: FETCH_RESULT, jobId: "job-001" },
+    });
+  });
+
   it("fetchPhase 非 completed 時不導航", () => {
     render(<HomePage />);
 
@@ -181,6 +204,53 @@ describe("HomePage", () => {
     );
   });
 
+  // spectra-scenario: web-landing / Navigate to root renders the landing page
+  // spectra-scenario: web-privacy-policy / Footer shows privacy link on landing page
+  it("由上到下依序是下載器、介紹區塊與有隱私政策連結的頁尾", () => {
+    render(<HomePage />);
+
+    const form = screen.getByTestId("blog-input-form");
+    const introTitle = screen.getByText("intro.root.title");
+    const privacyLink = screen.getByRole("link", {
+      name: "privacy.footerLink",
+    });
+    expect(
+      form.compareDocumentPosition(introTitle) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      introTitle.compareDocumentPosition(privacyLink) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(privacyLink).toHaveAttribute("href", "/privacy");
+  });
+
+  it.each([true, false])(
+    "分頁標題使用目前語系的網站名稱（看過歡迎卡：%s）",
+    (seen) => {
+      mockHasSeenOnboarding = seen;
+      document.title = "STATIC_TITLE";
+      render(<HomePage />);
+
+      expect(document.title).toBe("appTitle");
+    },
+  );
+
+  it("下載器標題是頁面唯一的第一層標題", () => {
+    render(<HomePage />);
+
+    expect(
+      screen.getAllByRole("heading", { level: 1 }).map((h) => h.textContent),
+    ).toEqual(["blogInputTitle"]);
+  });
+
+  it("擷取進行中仍顯示介紹區塊", () => {
+    useBlogInputStore.setState({ fetchPhase: "processing" });
+    render(<HomePage />);
+
+    expect(screen.getByText("intro.root.title")).toBeInTheDocument();
+  });
+
   it("首次造訪時顯示 onboarding card", () => {
     mockHasSeenOnboarding = false;
     render(<HomePage />);
@@ -188,12 +258,22 @@ describe("HomePage", () => {
     expect(screen.getByTestId("onboarding-card")).toBeInTheDocument();
   });
 
-  it("首次造訪時不 render 首頁內容，避免標題在遮罩底下透出", () => {
+  // spectra-scenario: web-landing / 首次造訪先顯示歡迎卡
+  it("首次造訪時不 render 首頁內容，關閉歡迎卡後才出現", () => {
     mockHasSeenOnboarding = false;
-    render(<HomePage />);
+    const { rerender } = render(<HomePage />);
 
     // 歡迎卡出現期間，首頁輸入表單不應存在（底下維持乾淨底色）
     expect(screen.queryByTestId("blog-input-form")).not.toBeInTheDocument();
+    expect(screen.queryByText("intro.root.title")).not.toBeInTheDocument();
+    expect(screen.queryByText("privacy.footerLink")).not.toBeInTheDocument();
+
+    mockHasSeenOnboarding = true;
+    rerender(<HomePage />);
+
+    expect(screen.getByTestId("blog-input-form")).toBeInTheDocument();
+    expect(screen.getByText("intro.root.title")).toBeInTheDocument();
+    expect(screen.getByText("privacy.footerLink")).toBeInTheDocument();
   });
 
   it("已看過教學時不顯示 onboarding card", () => {

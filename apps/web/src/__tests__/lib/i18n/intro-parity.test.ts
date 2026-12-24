@@ -8,7 +8,7 @@ import zhTW from "../../../lib/i18n/messages/zh-TW.json";
 /**
  * Intro 與 NotFound 多語系 key 對齊檢查
  *
- * 目的：landing 頁在四語系之間必須 key 結構一致，
+ * 目的：首頁的介紹區塊與 404 頁面在四語系之間必須 key 結構一致，
  * 任何一個語系缺 key 都會讓使用者看到 raw key 或 fallback 語系文字。
  */
 
@@ -39,6 +39,20 @@ function keysUnder(obj: Locale, namespace: string): string[] {
 /** 要檢查四語系是否一致的 namespace */
 const NAMESPACES = ["intro", "notFound"] as const;
 
+/** 已移除、任何語系都不能再出現的鍵或 namespace */
+const REMOVED_KEYS = [
+  "intro.root.cta",
+  "intro.root.cardAppTitle",
+  "intro.root.cardAppDesc",
+  "intro.root.cardWebTitle",
+  "intro.root.cardWebDesc",
+  "intro.root.cardLearnMore",
+  "intro.web",
+  "intro.mobile",
+  "notFound.ctaWebApp",
+  "notFound.ctaMobileIntro",
+];
+
 describe("i18n intro / notFound 四語系 key 對齊", () => {
   const locales = {
     "zh-TW": zhTW as Locale,
@@ -47,7 +61,18 @@ describe("i18n intro / notFound 四語系 key 對齊", () => {
     ko: ko as Locale,
   };
 
+  // spectra-scenario: web-landing / All four locales carry identical intro key structure / keys removed from every locale
+  it.each(REMOVED_KEYS)("四個語系都沒有已移除的 %s", (key) => {
+    for (const [locale, content] of Object.entries(locales)) {
+      expect(keysUnder(content, key), `locale "${locale}"`).toEqual([]);
+      expect(keysUnder(content, "intro.root.title")).toEqual([
+        "intro.root.title",
+      ]);
+    }
+  });
+
   for (const ns of NAMESPACES) {
+    // spectra-scenario: web-landing / All four locales carry identical intro key structure
     it(`"${ns}" namespace 在四語系之間完全一致`, () => {
       const reference = new Set(keysUnder(locales["zh-TW"], ns));
       expect(reference.size).toBeGreaterThan(0);

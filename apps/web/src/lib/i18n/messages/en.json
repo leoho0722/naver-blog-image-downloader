@@ -54,9 +54,8 @@
   "viewerThumbnail": "Photo {{index}}",
   "notFound": {
     "title": "Page not found",
-    "desc": "The URL you requested doesn't exist or has moved. Pick somewhere to continue.",
-    "ctaHome": "Go home",
-    "ctaWebApp": "Open the downloader"
+    "desc": "The URL you requested doesn't exist or has moved. Go back to the home page to continue.",
+    "ctaHome": "Go home"
   },
   "onboardingTitle": "Welcome! Start in 3 steps",
   "onboardingDesc": "1. Paste or enter a Naver Blog post URL\n2. Click \"Fetch Photos\" to extract all images\n3. Browse, select and download photos in the gallery",
@@ -92,7 +91,6 @@
         "title": "Multi-language support",
         "desc": "Traditional Chinese / English / 日本語 / 한국어 with light and dark themes"
       },
-      "cta": "Get started",
       "tech": "Tech stack: Vite · React 19 · TypeScript · React Router v7 · Zustand · Tailwind CSS 4 · react-i18next"
     },
     "footer": {
