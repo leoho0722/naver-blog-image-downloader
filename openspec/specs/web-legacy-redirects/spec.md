@@ -2,7 +2,7 @@
 
 ## Purpose
 
-舊 URL 相容規則 —— Web SPA 從 `/web/app/` 遷移至 `/app/web` 後，對使用者可能書籤或外部引用的舊路徑以 React Router `<Navigate replace>` 做相容；依「冷啟是否可獨立運作」分類：可冷啟入口（`/web` → `/intro/web`、`/web/app` → `/app/web`）直接對應新路徑；依賴 SPA in-memory state 的舊深連結（`/web/app/gallery/:blogId`）redirect 到最近可冷啟父層 `/app/web`，不接 blogId。並定義 GitHub Pages 所需的 `404.html` SPA fallback。
+舊 URL 相容規則：對使用者可能存成書籤或被外部引用的舊路徑，以 React Router `<Navigate replace>` 轉到現在的路徑。舊的首頁與介紹頁（`/web`、`/intro/web`、`/intro/mobile`）轉到 `/`，舊的下載器入口（`/web/app`、`/app/web`）轉到 `/app`；依賴 SPA 記憶體狀態的舊深連結（`/web/app/gallery/:blogId`、`/app/web/gallery/:blogId`）也轉到 `/app`，不帶 blogId。並定義 GitHub Pages 所需的 `404.html` SPA fallback。
 
 ## Requirements
 
@@ -693,15 +693,21 @@ tests:
 
 #### Scenario: Direct URL for a legacy intro path triggers redirect
 
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
 - **WHEN** 使用者直接開啟 `https://naver-blog.leoho.app/intro/mobile`（不是在網站內點選）
 - **THEN** GitHub Pages 回傳 `404.html`，SPA 載入，React Router 對應到 `/intro/mobile` 的轉址路由，網址換成 `/` 並顯示 `LandingPage`；使用者不會看到 GitHub 預設的 404 頁面
 
 #### Scenario: Direct URL for legacy /web/app triggers redirect
 
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
 - **WHEN** 使用者直接開啟 `https://naver-blog.leoho.app/web/app`
 - **THEN** GitHub Pages 回傳 `404.html`，SPA 載入，React Router 對應到 `/web/app` 路由，`<Navigate replace to="/app" />` 把網址換成 `/app`，並顯示 `HomePage`
 
 #### Scenario: Unknown path renders custom NotFoundPage
+
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **WHEN** 使用者直接開啟 `https://naver-blog.leoho.app/nonexistent`
 - **THEN** GitHub Pages 回傳 `404.html`，SPA 載入，React Router 對應到 `*` 路由，並在 `PublicLayout` 裡顯示自訂的 `NotFoundPage`；使用者不會看到 GitHub 預設的 404 頁面

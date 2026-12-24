@@ -6,7 +6,7 @@
 
 #### Scenario: 從自訂網域載入網站
 
-<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 3.2、3.3、3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **WHEN** 使用者開啟 `https://naver-blog.leoho.app/`
 - **THEN** 瀏覽器顯示 `LandingPage`，憑證對這個網域有效，網站自己的 JS 與 CSS 都從 `https://naver-blog.leoho.app/assets/` 成功載入

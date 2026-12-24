@@ -1410,10 +1410,14 @@ tests:
 
 #### Scenario: Refuse other origins without a preflight
 
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 4.3。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
 - **WHEN** `https://naver-blog.leoho.app` 以外來源的網頁送出瀏覽器不預檢的 `POST /api/photos` 請求，例如 `Content-Type: text/plain`
 - **THEN** 正式 API 的回應沒有 `access-control-allow-origin` 標頭，即使 Python 函式回傳 `Access-Control-Allow-Origin: *`，所以網頁讀不到回應
 
 ##### Example: Simple POST from a third-party website
+
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 4.3。delta spec 帶到這個範例時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **GIVEN** 一個 `POST /api/photos` 請求，帶 `Origin: https://other.example`、`Content-Type: text/plain` 與內容 `{}`
 - **WHEN** 正式 API 回應
@@ -1425,6 +1429,8 @@ tests:
 - **THEN** 回應的 `access-control-allow-origin` 是下表列出的值
 
 ##### Example: Origins of a simple GET
+
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 4.3。delta spec 帶到這個範例時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 | 來源 | `access-control-allow-origin` |
 | --- | --- |
