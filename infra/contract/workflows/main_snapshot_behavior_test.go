@@ -306,7 +306,7 @@ func TestMainSnapshotVersionStepOutputsMainSHAWhenSkipped(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Check the content again before deploying
 // TestMainSnapshotDeployGateChecksContentAgainBeforeDeploying 端對端驗證 deploy job 在取得 AWS 憑證前的複查：
 //   - build 通過時 main 指向 A (後端 2.1.8)，build 的版號步驟與內容步驟都通過；
-//   - 在 deploy 取得 AWS 憑證之前，同一個版號 (2.1.8) 但改了 infra/photo-resources.yaml 的 commit B 合併進遠端 main；
+//   - 在 deploy 重新取得 main 之前，同一個版號 (2.1.8) 但改了 infra/photo-resources.yaml 的 commit B 合併進遠端 main；
 //   - deploy job 真正的版號步驟 (Verify version is still declared on main) 重新取得 main，看到版號仍是 2.1.8 而通過並輸出 main_sha=B；
 //   - deploy job 的內容步驟 (Verify deployed content still matches main) 接下這個 main_sha=B 比對 A，失敗並列出 infra/photo-resources.yaml，不建立任何 tag。
 func TestMainSnapshotDeployGateChecksContentAgainBeforeDeploying(t *testing.T) {
@@ -332,7 +332,7 @@ func TestMainSnapshotDeployGateChecksContentAgainBeforeDeploying(t *testing.T) {
 	requireExitCode(t, buildContentResult, 0)
 	requireOnePlainLine(t, buildContentResult)
 
-	// deploy 取得 AWS 憑證之前：同版號、改了模板的 commit B 合併進遠端 main
+	// deploy 重新取得 main 之前：同版號、改了模板的 commit B 合併進遠端 main
 	b := f.commit("B: fix photo-resources template under 2.1.8", map[string]string{
 		"infra/photo-resources.yaml": contentChangedContent,
 	})

@@ -788,7 +788,7 @@ func TestDeployTestPatternRequiresProdStacks(t *testing.T) {
 }
 
 // TestDeployTestValidatedStackVariables 確認哪些 workflow 可以用變數指定 --stack-name：
-// 真正的 reusable workflow (deploy-component.yml) 只有一個可用的變數 $STACK_NAME，而且只限更新 stack 的那個步驟；
+// 真正的 reusable workflow (deploy-component.yml) 只有一個可用的變數 $STACK_NAME，而且只限確認 stack 存在與更新 stack 的兩個步驟；
 // 三個呼叫端 (backend-cd.yml、backend-go-cd.yml、platform-cd.yml) 與 Deploy Test 沒有例外；
 // 合成的 workflow 只有「只以 workflow_call 觸發」、「驗證輸入的格式只接受正式 stack」、「那個步驟真的用格式逐行比對 stacks 輸入，不符就 exit 1」、
 // 「變數由 stacks 輸入讀出」四者都成立才有例外：格式放寬成可接受測試 stack、多了 workflow_dispatch 觸發、沒有驗證輸入的步驟，
@@ -796,16 +796,23 @@ func TestDeployTestPatternRequiresProdStacks(t *testing.T) {
 // 格式被改寫或被引號包住)，都不給例外；不符時呼叫會 exit 1 的函式 (例如 fail_input) 與 || exit 1 的寫法則和直接 exit 1 一樣給例外。
 func TestDeployTestValidatedStackVariables(t *testing.T) {
 	reusable := deployTestValidatedStackVariables(t, loadWorkflowFile(t, backendDeployWorkflowFile))
-	if len(reusable) != 1 {
-		t.Errorf("%s 必須剛好有一個可用變數指定 --stack-name 的步驟，實際有 %d 個：%q", backendDeployWorkflowFile, len(reusable), slices.Sorted(maps.Values(reusable)))
-	}
+	// 每個可用變數的步驟裡，aws cloudformation 的子指令 (deploy 或 describe-stacks)，排序後比對
+	var subcommands []string
 	for script, variable := range reusable {
 		if variable != "$STACK_NAME" {
 			t.Errorf("%s 可用來指定 --stack-name 的變數必須是 $STACK_NAME，實際是 %q", backendDeployWorkflowFile, variable)
 		}
-		if len(findCommands(script, "aws", "cloudformation", "deploy")) != 1 {
-			t.Errorf("可用變數指定 --stack-name 的步驟必須是更新 stack 的那個步驟 (剛好一個 aws cloudformation deploy)")
+		for _, command := range findCommands(script, "aws", "cloudformation") {
+			if len(command) < 3 {
+				t.Errorf("%s 有一行 aws cloudformation 沒有寫子指令：%q", backendDeployWorkflowFile, command)
+				continue
+			}
+			subcommands = append(subcommands, command[2])
 		}
+	}
+	slices.Sort(subcommands)
+	if want := []string{"deploy", "describe-stacks"}; len(reusable) != 2 || !slices.Equal(subcommands, want) {
+		t.Errorf("%s 可用變數指定 --stack-name 的步驟必須剛好兩個：確認 stack 存在的 (describe-stacks) 與更新 stack 的 (deploy)，實際有 %d 個步驟，子指令是 %q", backendDeployWorkflowFile, len(reusable), subcommands)
 	}
 	for _, file := range []string{backendCDFile, backendGoCDFile, platformCDFile, deployTestFile} {
 		if got := deployTestValidatedStackVariables(t, loadWorkflowFile(t, file)); len(got) != 0 {
@@ -1762,8 +1769,8 @@ func TestDeployTestDoesNotReadTestAPIID(t *testing.T) {
 		t.Errorf("GITHUB_OUTPUT 只能出現在步驟的 run 裡 (共 %d 個步驟)，整份 workflow 卻有 %d 處文字含有它", runMentions, documentMentions)
 	}
 
-	if describeCount != 1 {
-		t.Errorf("workflow 必須剛好有一個 aws cloudformation describe-stacks (執行摘要讀取 stack 狀態)，實際有 %d 個", describeCount)
+	if describeCount != 2 {
+		t.Errorf("workflow 必須剛好有兩個 aws cloudformation describe-stacks (部署前確認四個測試 stack 存在、執行摘要讀取 stack 狀態)，實際有 %d 個", describeCount)
 	}
 	if outputs, has := contract.Lookup(mustJob(t, workflow, "deploy"), "outputs"); has {
 		t.Errorf("deploy job 不能有 job 輸出，實際的輸出是 %q", mappingKeys(outputs))

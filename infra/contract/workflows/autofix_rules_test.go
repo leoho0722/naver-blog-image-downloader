@@ -11,21 +11,17 @@ import (
 )
 
 // 這個檔案放「自動修正 job 的安全規則」這一類的 CI workflow 檢查規則：
-// 檢查 job 最後要有「不會自動修正時失敗」的保險步驟，自動修正 job 的 if 要對得上檢查 job 的輸出，
+// 檢查 job 最後要有「有問題就失敗」的步驟，自動修正 job 的 if 要對得上檢查 job 的輸出，
 // 任何步驟都不能帶不安全的修正 (--unsafe-fixes) 與 --config，安裝工具的 action 要明確關閉快取。
 // 「先檢查、通過才推送」的規則放在 push_verification_rules_test.go。
 // Backend CI、Backend Go CI、Web CI 與 Infra CI 共用，每條規則都有對應的表格測試：
-// 「不會自動修正時失敗」的保險步驟、自動修正 job 的 if 對得上檢查 job 的輸出、安裝工具的 action 關閉快取，四個 workflow 都會用到；
+// 「有問題就失敗」的步驟、自動修正 job 的 if 對得上檢查 job 的輸出、安裝工具的 action 關閉快取，四個 workflow 都會用到；
 // 不帶不安全的修正與 --config 的規則 (requireNoUnsafeFixes) 目前只有 Backend CI 呼叫。
 
 // 以下是「會把修正推回 repo 的自動修正 job」共用的安全規則：先檢查、通過才推送，不帶不安全的修正，不還原快取，
 // 第三方 action 以 commit SHA 固定 (另外還有「同一個 action 在各處的版本一致」的檢查)。
 // 判斷的部分同樣寫成不需要 *testing.T 的純函式 (回傳問題清單，空清單代表通過)，
 // 名稱以 require 開頭的函式負責載入 workflow 並把問題轉成測試失敗。命名不帶特定 workflow，Backend CI、Backend Go CI、Web CI 與 Infra CI 共用。
-
-// cannotAutofixClause 是「這次不會自動修正」的 if 條件：不是 pull_request 觸發 (push 與手動執行都沒有自動修正)，
-// 或是 PR 來自 fork (修正推不回 fork)。檢查 job 最後一個「不會自動修正時失敗」的步驟，if 必須有這一段。
-const cannotAutofixClause = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)"
 
 // endsWithExitOne 判斷 run 最後一行 (略過空白行與註解行，反斜線接續的行先接成一行) 是不是單獨一行 exit 1。
 // 要求單獨一行是為了排除有條件的寫法 (cmd || exit 1、if 區塊裡的 exit 1) 與 exit 1 後面又接別的指令 (exit 1 || true)，
@@ -42,31 +38,24 @@ func endsWithExitOne(run string) bool {
 	return false
 }
 
-// autofixFallbackProblems 檢查檢查 job 最後一個步驟是不是「不會自動修正時失敗」的步驟，回傳所有不符之處 (全部符合時是空清單)：
-// 沒有任何步驟就無從檢查；最後一個步驟的 if 以 && 切開後必須剛好兩段，一段等於 failureClause (檢查有問題，壓空白之後比對)，
-// 另一段等於 cannotAutofixClause (PR 以外與 fork 的 PR)；
+// autofixFallbackProblems 檢查檢查 job 最後一個步驟是不是「有問題就失敗」的步驟，回傳所有不符之處 (全部符合時是空清單)：
+// 沒有任何步驟就無從檢查；最後一個步驟的 if 必須只有 failureClause (檢查有問題，壓空白之後比對) 這一個條件，
+// 不能再以 && 接上觸發方式或 PR 來源：修正 job 不一定推得回修正 (修不掉、被取消、設定檢查失敗)，檢查 job 先顯示通過，問題就會被悄悄放過；
 // run 的最後必須單獨一行 exit 1 (見 endsWithExitOne)，而且不能設 continue-on-error，否則步驟失敗時 job 不會失敗。
 func autofixFallbackProblems(steps []stepView, failureClause string) []string {
 	if len(steps) == 0 {
-		return []string{"沒有任何步驟，找不到最後一個「不會自動修正時失敗」的步驟"}
+		return []string{"沒有任何步驟，找不到最後一個「有問題就失敗」的步驟"}
 	}
 	last := steps[len(steps)-1]
 	var problems []string
 
-	clauses := conditionClauses(last.If)
 	wantFailure := strings.Join(strings.Fields(failureClause), " ")
-	if !slices.Contains(clauses, wantFailure) {
-		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 的 if 缺少條件 %q (檢查有問題才需要失敗)，實際的條件是 %q", last.Name, wantFailure, redactAll(clauses)))
-	}
-	if !slices.Contains(clauses, cannotAutofixClause) {
-		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 的 if 缺少條件 %q (PR 以外與來自 fork 的 PR 都不會自動修正，兩種情況都要失敗；只排除 push 會讓 fork 的 PR 與手動執行的問題被悄悄放過)，實際的條件是 %q", last.Name, cannotAutofixClause, redactAll(clauses)))
-	}
-	if len(clauses) != 2 {
-		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 的 if 必須剛好是兩段以 && 串起來的條件 (檢查有問題，以及不會自動修正)，實際有 %d 段：%q", last.Name, len(clauses), redactAll(clauses)))
+	if clauses := conditionClauses(last.If); !slices.Equal(clauses, []string{wantFailure}) {
+		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 的 if 必須只有 %q (檢查有問題就失敗，不分觸發方式與 PR 來源；多加條件會讓某些情況的問題被悄悄放過)，實際的條件是 %q", last.Name, wantFailure, redactAll(clauses)))
 	}
 
 	if !endsWithExitOne(last.Run) {
-		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 的 run 最後必須單獨一行 exit 1，條件成立時它才會讓 job 失敗；沒有的話，不會自動修正的問題會被悄悄放過", last.Name))
+		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 的 run 最後必須單獨一行 exit 1，條件成立時它才會讓 job 失敗；沒有的話，問題會被悄悄放過", last.Name))
 	}
 	if last.ContinueOnError != "" && last.ContinueOnError != "false" {
 		problems = append(problems, fmt.Sprintf("最後一個步驟 (%s) 不能設 continue-on-error (實際是 %q)，否則這個步驟失敗時 job 仍然成功", last.Name, redactDigits(last.ContinueOnError)))
@@ -74,7 +63,7 @@ func autofixFallbackProblems(steps []stepView, failureClause string) []string {
 	return problems
 }
 
-// requireAutofixFallback 確認 workflow 裡 jobName 這個 job 的最後一個步驟是「不會自動修正時失敗」的步驟 (見 autofixFallbackProblems)；
+// requireAutofixFallback 確認 workflow 裡 jobName 這個 job 的最後一個步驟是「有問題就失敗」的步驟 (見 autofixFallbackProblems)；
 // failureClause 是檢查有問題的條件，Backend CI 與 Backend Go CI 各自不同。
 func requireAutofixFallback(t *testing.T, workflow *contract.Workflow, jobName, failureClause string) {
 	t.Helper()
@@ -370,20 +359,24 @@ type autofixFallbackCase struct {
 	wantProblem string
 }
 
-// TestAutofixFallbackProblems 確認檢查 job 最後一個「不會自動修正時失敗」的步驟的規則：
-// if 剛好兩段，一段是檢查有問題的條件 (Backend CI 是 Ruff 的兩個步驟，Backend Go CI 是 gofmt)，另一段是 cannotAutofixClause
-// (順序、外層的 ${{ }}、多餘的空白與換行不影響)，run 最後單獨一行 exit 1，而且沒有 continue-on-error 才通過；
-// 條件只排除 push (舊寫法，fork 的 PR 不會失敗)、缺少或換成別的檢查條件、多一段條件、它不是最後一個步驟、
+// TestAutofixFallbackProblems 確認檢查 job 最後一個「有問題就失敗」的步驟的規則：
+// if 只有檢查有問題的條件 (Backend CI 是 Ruff 的兩個步驟，其他是一個格式檢查；外層的 ${{ }}、多餘的空白與換行不影響)，
+// run 最後單獨一行 exit 1，而且沒有 continue-on-error 才通過；
+// 條件多接了觸發方式或 PR 來源 (舊寫法，來自本 repo 的 PR 不會失敗)、換成別的檢查條件、沒有 if、它不是最後一個步驟、
 // 沒有 exit 1 (含 exit 0、exit 1 後面還有指令、有條件的 exit 1)、設了 continue-on-error、完全沒有步驟都不通過。
 func TestAutofixFallbackProblems(t *testing.T) {
 	// pythonFailure 是 Backend CI 判斷 Ruff 檢查有問題的條件。
-	const pythonFailure = "(steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure')"
+	const pythonFailure = "steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure'"
 	// goFailure 是 Backend Go CI 判斷 gofmt 檢查有問題的條件。
 	const goFailure = "steps.gofmt_check.outcome == 'failure'"
+	// cannotAutofix 是舊寫法多接的條件：不是 pull_request 觸發，或 PR 來自 fork 時才失敗。
+	const cannotAutofix = "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)"
 	// failRun 是失敗步驟正確的 run：印出錯誤後以 exit 1 結束。
-	const failRun = "echo \"::error::這次不會自動修正，請修正後重新提交\"\nexit 1"
-	pythonFallback := stepView{Name: "Fail if Ruff issues cannot be auto-fixed", If: pythonFailure + " && " + cannotAutofixClause, Run: failRun}
-	goFallback := stepView{Name: "Fail if unformatted and cannot be auto-fixed", If: goFailure + " &&\n  " + cannotAutofixClause, Run: failRun}
+	const failRun = "echo \"::error::有檔案未通過格式檢查\"\nexit 1"
+	// wantOnlyFailure 是條件不對時訊息裡必須有的文字。
+	const wantOnlyFailure = "不分觸發方式與 PR 來源"
+	pythonFallback := stepView{Name: "Fail if Ruff issues were found", If: pythonFailure, Run: failRun}
+	goFallback := stepView{Name: "Fail if unformatted", If: goFailure, Run: failRun}
 	check := stepView{Name: "Check gofmt", ID: "gofmt_check", Run: "gofmt -l .", ContinueOnError: "true"}
 
 	// withIf 與 withRun 回傳只改 if 或 run 的失敗步驟複本，讓每個案例只寫出和正確寫法不同的地方
@@ -398,19 +391,18 @@ func TestAutofixFallbackProblems(t *testing.T) {
 
 	cases := []autofixFallbackCase{
 		{"Python：Ruff 檢查失敗的條件", []stepView{check, pythonFallback}, pythonFailure, ""},
-		{"Go：gofmt 檢查失敗的條件 (換行與多餘的空白)", []stepView{check, goFallback}, goFailure, ""},
-		{"兩段條件順序相反", []stepView{check, withIf(goFallback, cannotAutofixClause+" && "+goFailure)}, goFailure, ""},
-		{"外層包著 ${{ }}", []stepView{check, withIf(goFallback, "${{ "+goFailure+" && "+cannotAutofixClause+" }}")}, goFailure, ""},
+		{"Go：gofmt 檢查失敗的條件", []stepView{check, goFallback}, goFailure, ""},
+		{"換行與多餘的空白", []stepView{check, withIf(goFallback, "steps.gofmt_check.outcome  ==\n  'failure'")}, goFailure, ""},
+		{"外層包著 ${{ }}", []stepView{check, withIf(goFallback, "${{ "+goFailure+" }}")}, goFailure, ""},
 		{"run 最後有空白行與註解行", []stepView{check, withRun(goFallback, failRun+"\n\n# 以上就是整個步驟\n")}, goFailure, ""},
-		{"條件只排除 push (舊寫法)", []stepView{check, withIf(goFallback, goFailure+" && github.event_name != 'pull_request'")}, goFailure, "來自 fork 的 PR 都不會自動修正"},
-		{"條件只剩下檢查有問題", []stepView{check, withIf(goFallback, goFailure)}, goFailure, "來自 fork 的 PR 都不會自動修正"},
-		{"缺少檢查有問題的條件", []stepView{check, withIf(goFallback, cannotAutofixClause)}, goFailure, "檢查有問題才需要失敗"},
-		{"檢查有問題的條件換成別的檢查", []stepView{check, pythonFallback}, goFailure, "檢查有問題才需要失敗"},
-		{"沒有 if", []stepView{check, withIf(goFallback, "")}, goFailure, "檢查有問題才需要失敗"},
-		{"條件多了一段", []stepView{check, withIf(goFallback, goFailure+" && "+cannotAutofixClause+" && github.run_attempt == '1'")}, goFailure, "剛好是兩段"},
+		{"多接了不會自動修正才失敗的條件 (舊寫法)", []stepView{check, withIf(goFallback, goFailure+" && "+cannotAutofix)}, goFailure, wantOnlyFailure},
+		{"條件排除 pull_request", []stepView{check, withIf(goFallback, goFailure+" && github.event_name != 'pull_request'")}, goFailure, wantOnlyFailure},
+		{"缺少檢查有問題的條件", []stepView{check, withIf(goFallback, cannotAutofix)}, goFailure, wantOnlyFailure},
+		{"檢查有問題的條件換成別的檢查", []stepView{check, pythonFallback}, goFailure, wantOnlyFailure},
+		{"沒有 if", []stepView{check, withIf(goFallback, "")}, goFailure, wantOnlyFailure},
 		{"失敗步驟後面還有別的步驟", []stepView{check, goFallback, {Name: "Upload report", Run: "echo done"}}, goFailure, "最後一個步驟 (Upload report)"},
-		{"沒有 exit 1", []stepView{check, withRun(goFallback, "echo \"::error::這次不會自動修正\"")}, goFailure, "單獨一行 exit 1"},
-		{"exit 0", []stepView{check, withRun(goFallback, "echo \"::error::這次不會自動修正\"\nexit 0")}, goFailure, "單獨一行 exit 1"},
+		{"沒有 exit 1", []stepView{check, withRun(goFallback, "echo \"::error::有檔案未通過格式檢查\"")}, goFailure, "單獨一行 exit 1"},
+		{"exit 0", []stepView{check, withRun(goFallback, "echo \"::error::有檔案未通過格式檢查\"\nexit 0")}, goFailure, "單獨一行 exit 1"},
 		{"exit 1 後面還有指令", []stepView{check, withRun(goFallback, "exit 1\necho done")}, goFailure, "單獨一行 exit 1"},
 		{"exit 1 之後接 || true", []stepView{check, withRun(goFallback, "exit 1 || true")}, goFailure, "單獨一行 exit 1"},
 		{"有條件的 exit 1", []stepView{check, withRun(goFallback, "test -f missing || exit 1")}, goFailure, "單獨一行 exit 1"},

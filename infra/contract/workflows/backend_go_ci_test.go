@@ -23,7 +23,7 @@ const (
 	backendGoCIModuleDirectory = "apps/backend-go"
 	// backendGoCIFormatJob 是 Backend Go CI 以 gofmt 檢查格式的 job 名稱，唯讀、不寫入；格式不符時由 format-autofix 修正。
 	backendGoCIFormatJob = "format"
-	// backendGoCIFormatFailureClause 是 format job 最後一個「不會自動修正時失敗」的步驟，if 必須有的「gofmt 檢查有問題」條件：
+	// backendGoCIFormatFailureClause 是 format job 最後那個讓 job 失敗的步驟，if 必須剛好是的「gofmt 檢查有問題」條件：
 	// gofmt 檢查的步驟 (id 是 gofmt_check，設了 continue-on-error) 失敗時只留下 outcome。
 	backendGoCIFormatFailureClause = "steps.gofmt_check.outcome == 'failure'"
 	// backendGoCIFormatOutputName 是 format job 宣告、交給 format-autofix 判斷要不要自動修正的輸出名稱：gofmt 檢查有沒有失敗。
@@ -329,8 +329,10 @@ func TestBackendGoCIPrivateKeyOnlyInAutofix(t *testing.T) {
 	requirePrivateKeyOnlyIn(t, workflow, backendGoCIFormatAutofixJob)
 }
 
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過 / 四個有自動修正的 CI
 // TestBackendGoCIAutofixRunsOnlyForSameRepositoryPullRequests 確認 format-autofix 的 if 限定 pull_request 與「PR 來自本 repo」
-// (沒有 ||，也沒有 always()、failure()、cancelled()，所以 push 到 main 與手動執行時不會推送修正 commit；
+// (沒有 ||，狀態函式只有一段 !cancelled() (檢查 job 失敗後仍會執行，run 被取消時不執行)，所以 push 到 main 與手動執行時不會推送修正 commit；
 // fork 的 PR 拿不到 App 的私鑰，GitHub 不把 secret 交給 fork 的 PR，修正推不回 fork，所以也不會執行)。
 func TestBackendGoCIAutofixRunsOnlyForSameRepositoryPullRequests(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
@@ -364,6 +366,12 @@ func TestBackendGoCIConcurrency(t *testing.T) {
 	requirePullRequestConcurrency(t, workflow)
 }
 
+// TestBackendGoCIFormatAutofixAddScope 確認 format-autofix 只把 apps/backend-go 底下已在版控裡的 .go 檔加入修正 commit。
+func TestBackendGoCIFormatAutofixAddScope(t *testing.T) {
+	workflow := loadWorkflowFile(t, backendGoCIFile)
+	requireAutofixAddScope(t, workflow, backendGoCIFormatAutofixJob, "apps/backend-go", "*.go")
+}
+
 // TestBackendGoCIAutofixQueue 確認 format-autofix 的 job 層級 concurrency：group 是 autofix-pr-${{ github.event.pull_request.number }}，
 // 和 Backend CI 的 lint-autofix、Web CI 的 format-autofix 完全相同 (不含 github.workflow)，cancel-in-progress 明確寫 false。
 // 四個修正 job 分屬四個 workflow、卻推到同一個 PR 分支，用同一個 group 排隊：後執行的等前一個結束才 checkout，已包含前一個的修正，推送才不會被拒絕；
@@ -373,6 +381,8 @@ func TestBackendGoCIAutofixQueue(t *testing.T) {
 	requireAutofixQueue(t, workflow, backendGoCIFormatAutofixJob)
 }
 
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過
+// spectra-scenario: delivery-pipelines / 本 repo 的 PR 格式不符時檢查失敗，修正推回後通過 / 四個有自動修正的 CI
 // TestBackendGoCIFormatJob 確認 format job 是唯讀的 gofmt 檢查：
 // permissions 剛好是 contents: read、checkout 不保存憑證、取 PR 分支最新的 commit (不設 repository)；
 // id 是 gofmt_check 的步驟執行 gofmt -l . 並設 continue-on-error: true (格式不符時先不讓 job 失敗)，
@@ -441,7 +451,7 @@ func TestBackendGoCIFormatAutofixNeedsFormat(t *testing.T) {
 // 另外確認步驟必須有 exit 加上固定的非 0 整數 (例如 exit 1)：gofmt -l 列出不符的檔案時結束碼也是 0，只靠 exit 1 才會讓確認失敗的步驟失敗、擋下後面的推送。
 func TestBackendGoCIFormatAutofixPushesAfterVerification(t *testing.T) {
 	workflow := loadWorkflowFile(t, backendGoCIFile)
-	requirePushAfterVerification(t, workflow, backendGoCIFormatAutofixJob, gofmtPushVerifications)
+	requirePushAfterVerification(t, workflow, backendGoCIFormatAutofixJob, append(slices.Clone(gofmtPushVerifications), autofixScopeVerification))
 }
 
 // TestBackendGoCIFormatAutofixWritesOnce 確認 format-autofix 整個 job 剛好以一個 gofmt -w . 修正格式，而且在 apps/backend-go 執行：

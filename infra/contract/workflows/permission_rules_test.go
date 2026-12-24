@@ -75,9 +75,15 @@ func writeGrants(grants map[string]string) []string {
 	return names
 }
 
-// pullRequestOnlyConditionProblems 檢查可寫入的 job 的 if 條件原文，回傳所有不符之處 (全部符合時是空清單)：
-// 必須有 if；以 && 切開後必須有 pullRequestClause 這一段；不能含 || (條件不成立時仍可能執行)；
-// 也不能使用 statusFunctions 的 always()、failure()、cancelled() (它們會讓條件被繞過)。
+// notCancelledClause 是「整個 run 沒有被取消」的 if 條件。自動修正 job 的 if 必須有剛好一段：
+// 檢查 job 有格式問題時會失敗，而沒有寫狀態函式的 if 會隱含 success()，前面的 job 失敗就略過，修正 job 永遠不會執行；
+// 寫了 !cancelled() 之後，檢查 job 失敗時照樣判斷其他條件，run 被取消時仍不執行。
+const notCancelledClause = "!cancelled()"
+
+// pullRequestOnlyConditionProblems 檢查自動修正 job 的 if 條件原文，回傳所有不符之處 (全部符合時是空清單)：
+// 必須有 if；以 && 切開後必須有 pullRequestClause 這一段，以及剛好一段 notCancelledClause；不能含 || (條件不成立時仍可能執行)；
+// 除了那一段 notCancelledClause，不能使用 statusFunctions 的 always()、failure()、cancelled()
+// (always() 在 run 被取消時也會執行；failure() 在檢查 job 成功時不執行；cancelled() 只在被取消時執行)。
 func pullRequestOnlyConditionProblems(expression string) []string {
 	if strings.TrimSpace(expression) == "" {
 		return []string{"沒有 if 條件，push 到 main 與手動執行時也會執行這個可寫入的 job；它只能在 pull_request 觸發時執行"}
@@ -89,9 +95,22 @@ func pullRequestOnlyConditionProblems(expression string) []string {
 	if clauses := conditionClauses(expression); !slices.Contains(clauses, pullRequestClause) {
 		problems = append(problems, fmt.Sprintf("if 缺少條件 %q (只有 pull_request 觸發時才能執行可寫入的 job)，實際的條件是 %q", pullRequestClause, redactAll(clauses)))
 	}
+	// notCancelled 是 !cancelled() 出現的段數，others 是其餘各段接回來的文字，用來找其他狀態函式
+	notCancelled := 0
+	var others []string
+	for _, clause := range conditionClauses(expression) {
+		if clause == notCancelledClause {
+			notCancelled++
+			continue
+		}
+		others = append(others, clause)
+	}
+	if notCancelled != 1 {
+		problems = append(problems, fmt.Sprintf("if 必須剛好有一段 %s，實際有 %d 段：檢查 job 有格式問題時會失敗，沒有這一段，if 會隱含 success()，修正 job 永遠被略過", notCancelledClause, notCancelled))
+	}
 	for _, function := range statusFunctions {
-		if strings.Contains(expression, function) {
-			problems = append(problems, fmt.Sprintf("if 使用了 %s，它會讓 pull_request 的條件被繞過，這個可寫入的 job 在不是 pull_request 時也可能執行", function))
+		if strings.Contains(strings.Join(others, " && "), function) {
+			problems = append(problems, fmt.Sprintf("if 使用了 %s，自動修正 job 只能使用 %s：其他狀態函式會改變它在 run 被取消或檢查成功時要不要執行", function, notCancelledClause))
 		}
 	}
 	return problems
@@ -364,7 +383,7 @@ func concurrencyProblems(group, cancelInProgress string, present bool) []string 
 	}
 	var problems []string
 	if normalized := strings.Join(strings.Fields(group), " "); normalized != pullRequestConcurrencyGroup {
-		problems = append(problems, fmt.Sprintf("concurrency.group 必須是 %s：pull_request 以 PR 編號共用 group，新的推送才能取消同一個 PR 的舊 run；push 與手動執行必須以 run_id 各自分組，否則 main 上的 run 可能被取消或被別的 run 取代，Backend CD、Backend Go CD 與 Platform CD 就不會部署那個 commit，實際是 %q", pullRequestConcurrencyGroup, redactDigits(normalized)))
+		problems = append(problems, fmt.Sprintf("concurrency.group 必須是 %s：pull_request 以 PR 編號共用 group，新的推送才能取消同一個 PR 的舊 run；push 與手動執行必須以 run_id 各自分組，否則 main 上的 run 可能被取消或被別的 run 取代，Backend CD、Backend Go CD、Platform CD 與 Web CD 就不會部署那個 commit，實際是 %q", pullRequestConcurrencyGroup, redactDigits(normalized)))
 	}
 	if cancelInProgress != "true" {
 		problems = append(problems, fmt.Sprintf("concurrency.cancel-in-progress 必須是 true (同一個 PR 有新的推送時取消還在執行的舊 run；push 與手動執行各自一個 group，不會被取消)，實際是 %q", redactDigits(cancelInProgress)))
@@ -436,23 +455,26 @@ type pullRequestConditionCase struct {
 }
 
 // TestPullRequestOnlyConditionProblems 確認可寫入的 job 的 if 條件規則：以 && 串起來而且有 github.event_name == 'pull_request' 這一段才通過
-// (外層的 ${{ }}、多餘的空白與換行不影響)；沒有 if、缺少這一段 (包含寫成 != 或 == 'push')、含有 ||、
+// (外層的 ${{ }}、多餘的空白與換行不影響)，而且剛好有一段 !cancelled()；沒有 if、缺少任何一段 (包含寫成 != 或 == 'push')、含有 ||、
 // 使用 always()、failure()、cancelled() 都不通過。
 func TestPullRequestOnlyConditionProblems(t *testing.T) {
 	cases := []pullRequestConditionCase{
-		{"PR 加上前一個 job 的輸出", "github.event_name == 'pull_request' && needs.lint.outputs.issues_found == 'true'", ""},
-		{"外層包著 ${{ }}", "${{ github.event_name == 'pull_request' && needs.format.outputs.format_failed == 'true' }}", ""},
-		{"換行與多餘的空白", "github.event_name  ==  'pull_request' &&\n  needs.lint.outputs.issues_found == 'true'", ""},
-		{"只有 PR 條件", "github.event_name == 'pull_request'", ""},
+		{"PR 加上前一個 job 的輸出", "!cancelled() && github.event_name == 'pull_request' && needs.lint.outputs.issues_found == 'true'", ""},
+		{"外層包著 ${{ }}", "${{ !cancelled() && github.event_name == 'pull_request' && needs.format.outputs.format_failed == 'true' }}", ""},
+		{"換行與多餘的空白", "!cancelled() &&\n  github.event_name  ==  'pull_request' &&\n  needs.lint.outputs.issues_found == 'true'", ""},
+		{"順序不拘", "github.event_name == 'pull_request' && !cancelled()", ""},
 		{"沒有 if", "", "沒有 if 條件"},
 		{"只有空白", "   ", "沒有 if 條件"},
-		{"限定 push", "github.event_name == 'push' && needs.lint.outputs.issues_found == 'true'", "缺少條件"},
-		{"寫成不是 PR", "github.event_name != 'pull_request' && needs.lint.outputs.issues_found == 'true'", "缺少條件"},
-		{"完全沒有事件條件", "needs.lint.outputs.issues_found == 'true'", "缺少條件"},
-		{"以 || 接上別的條件", "github.event_name == 'pull_request' || needs.lint.outputs.issues_found == 'true'", "含有 ||"},
+		{"缺少 !cancelled()", "github.event_name == 'pull_request' && needs.lint.outputs.issues_found == 'true'", "剛好有一段 !cancelled()"},
+		{"!cancelled() 寫了兩次", "!cancelled() && github.event_name == 'pull_request' && !cancelled()", "剛好有一段 !cancelled()"},
+		{"限定 push", "!cancelled() && github.event_name == 'push' && needs.lint.outputs.issues_found == 'true'", "缺少條件"},
+		{"寫成不是 PR", "!cancelled() && github.event_name != 'pull_request' && needs.lint.outputs.issues_found == 'true'", "缺少條件"},
+		{"完全沒有事件條件", "!cancelled() && needs.lint.outputs.issues_found == 'true'", "缺少條件"},
+		{"以 || 接上別的條件", "!cancelled() && github.event_name == 'pull_request' || needs.lint.outputs.issues_found == 'true'", "含有 ||"},
 		{"PR 只是 || 的其中一邊", "github.event_name == 'push' || github.event_name == 'pull_request'", "含有 ||"},
+		{"!cancelled() 只是 || 的其中一邊", "!cancelled() || always() && github.event_name == 'pull_request'", "使用了 always()"},
 		{"加上 always()", "always() && github.event_name == 'pull_request'", "使用了 always()"},
-		{"加上 failure()", "failure() && github.event_name == 'pull_request'", "使用了 failure()"},
+		{"同時有 !cancelled() 與 failure()", "!cancelled() && failure() && github.event_name == 'pull_request'", "使用了 failure()"},
 		{"加上 cancelled()", "github.event_name == 'pull_request' && cancelled()", "使用了 cancelled()"},
 	}
 	for _, c := range cases {

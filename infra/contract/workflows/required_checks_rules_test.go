@@ -40,6 +40,7 @@ var requiredCheckJobs = []ciJob{
 	{backendGoCIFile, backendGoCIImageJob},
 	{platformCIFile, platformCITemplateLintJob},
 	{platformCIFile, platformCIContractTestsJob},
+	{webCIFile, webCIBuildAndTestJob},
 	{infraCIFile, "cfn-lint"},
 	{infraCIFile, "actionlint"},
 	{infraCIFile, "contract-tests"},
@@ -47,7 +48,6 @@ var requiredCheckJobs = []ciJob{
 
 // exemptCIJobs 是不套用必要檢查看守的 job，各附理由：格式檢查要看 PR 分支自己的 commit，修正 job 要取分支本身並保留推送用的憑證。
 var exemptCIJobs = []exemptCIJob{
-	{ciJob{webCIFile, webCIBuildAndTestJob}, "checkout 仍指定 PR 分支的 ref，還不是觸發這次 CI 的 commit (issue #196)；改掉之後要移到 requiredCheckJobs"},
 	{ciJob{backendCIFile, backendCILintJob}, "檢查的是 lint-autofix 會修改的版本 (PR 分支最新的 commit)，checkout 由 requireCheckoutsPullRequestHead 看守"},
 	{ciJob{backendGoCIFile, backendGoCIFormatJob}, "檢查的是 format-autofix 會修改的版本 (PR 分支最新的 commit)，checkout 由 requireCheckoutsPullRequestHead 看守"},
 	{ciJob{infraCIFile, infraCIFormatJob}, "檢查的是 format-autofix 會修改的版本 (PR 分支最新的 commit)，checkout 由 requireCheckoutsPullRequestHead 看守"},

@@ -19,7 +19,7 @@ import (
 // 看不出腳本實際跑起來，版號檔被 sed 誤讀時是不是真的失敗，工作目錄裡的 tomllib.py 是不是真的不會被載入，其他格式是不是真的不執行 python3。
 //
 // 做法 (和 platform_cd_behavior_test.go 一樣，用同一個 runCommand 與 isolatedEnv)：
-//   - 從 deploy-component.yml 的 build job 依步驟名稱取出 run 腳本，寫成檔案，以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行；
+//   - 從 deploy-component.yml 的 build job 依步驟名稱取出 run 腳本，寫成檔案，以 GitHub 在步驟沒有寫 shell 時使用的 bash -e 執行；
 //   - 在全新的暫存目錄裡建立版號檔，腳本以這個暫存目錄當工作目錄 (和 GitHub 在 repo 根目錄執行相同)，不會碰到真正的 repo；
 //   - 步驟的 env 鍵必須和 workflow 宣告的剛好相同 (見 pyprojectCrossCheckEnv)，之後有人替步驟新增環境變數時，測試會立刻失敗，不會拿缺值的環境變數跑過；
 //   - 步驟拿到的 SED_VERSION 不是測試自己寫的字串：先從版號步驟 (Extract version and check release tag) 取出真正的 read_version 函式，
@@ -57,6 +57,9 @@ const (
 	// crossCheckLineBreakPyproject 是 sed 讀到 3.0.6 (在多行字串裡)、tomllib 讀到的版號卻含有換行與一段像 workflow 命令的文字的內容：
 	// 步驟必須失敗，而且錯誤訊息只能是一行 workflow 命令，不能讓版號裡的換行多出一行 ::notice:: 命令。TOML 裡的 \n 是跳脫寫法，tomllib 會把它還原成真正的換行。
 	crossCheckLineBreakPyproject = "[project]\ndescription = \"\"\"\nversion = \"3.0.6\"\n\"\"\"\nversion\t= \"9.9.9\\n::notice::injected\"\n"
+	// crossCheckTrailingLineBreakPyproject 是 sed 讀到 3.0.6 (在多行字串裡)、tomllib 讀到的版號是 3.0.6 加上結尾換行的內容：兩個值不同，步驟必須失敗。
+	// shell 的 $(...) 會去掉輸出結尾的換行，腳本沒有另外保留的話，兩個值看起來相同而放行。
+	crossCheckTrailingLineBreakPyproject = "[project]\ndescription = \"\"\"\nversion = \"3.0.6\"\n\"\"\"\nversion\t= \"3.0.6\\n\"\n"
 )
 
 // crossCheckRun 是執行一次腳本需要的設定。
@@ -123,7 +126,7 @@ func runCrossCheck(t *testing.T, bash string, run crossCheckRun) crossCheckOutco
 		scriptEnv = append(scriptEnv, name+"="+run.env[name])
 	}
 
-	output, err := runCommand(t.Context(), defaultCommandLimits, work, scriptEnv, bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+	output, err := runCommand(t.Context(), defaultCommandLimits, work, scriptEnv, bash, githubDefaultShellFlag, scriptPath)
 	if err != nil {
 		t.Fatalf("執行 %s 失敗：%v\n標準輸出：%s\n標準錯誤：%s", bash, err, output.Stdout, output.Stderr)
 	}
@@ -245,13 +248,14 @@ type crossCheckPyprojectCase struct {
 }
 
 // crossCheckPyprojectCases 是步驟的 pyproject 案例：spec 範例表的兩列 (相同版號通過，sed 誤讀時失敗並寫出檔名與兩個版號)，
-// 加上三個延伸案例 (tomllib 解析不了、tomllib 看不到 project.version、tomllib 讀到的版號含換行時錯誤訊息仍只有一行 workflow 命令)。
+// 加上延伸案例 (tomllib 解析不了、tomllib 看不到 project.version、tomllib 讀到的版號中間含換行時錯誤訊息仍只有一行 workflow 命令、版號只有結尾多一個換行)。
 var crossCheckPyprojectCases = []crossCheckPyprojectCase{
 	{"same_version", crossCheckSamePyproject, "3.0.6", true, nil},
 	{"sed_misreads_a_version_inside_a_multiline_string", crossCheckMisreadPyproject, "9.9.9", false, []string{"9.9.9", "3.0.6"}},
 	{"tomllib_cannot_parse_the_file", crossCheckUnparsablePyproject, "3.0.6", false, []string{"3.0.6"}},
 	{"tomllib_finds_no_project_version", crossCheckNoVersionPyproject, "3.0.6", false, []string{"3.0.6"}},
 	{"tomllib_version_contains_a_line_break", crossCheckLineBreakPyproject, "3.0.6", false, []string{"3.0.6", "9.9.9"}},
+	{"tomllib_version_ends_with_a_line_break", crossCheckTrailingLineBreakPyproject, "3.0.6", false, []string{"「3.0.6」", "「3.0.6?」"}},
 }
 
 // spectra-scenario: delivery-pipelines / Refuse a backend version that cannot be read consistently

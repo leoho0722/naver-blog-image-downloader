@@ -23,7 +23,7 @@ import (
 // 只填一部分的設定錯誤則會直接放行。所以這裡實際在暫存目錄執行腳本，看結束碼與輸出。
 //
 // 做法 (和 skip_steps_behavior_test.go 一樣，用同一個 runCommand 與 isolatedEnv)：
-//   - 從 deploy-component.yml 的 build job 依步驟名稱取出 run 腳本，寫成檔案，以 GitHub 對 shell: bash 使用的 bash --noprofile --norc -eo pipefail 執行；
+//   - 從 deploy-component.yml 的 build job 依步驟名稱取出 run 腳本，寫成檔案，以 GitHub 在步驟沒有寫 shell 時使用的 bash -e 執行；
 //   - 在暫存目錄建立腳本會檢查的檔案 (版號檔、Dockerfile、建置目錄、stack 的模板與參數檔)，腳本以它當工作目錄，不會碰到真正的 repo；
 //   - 這個步驟需要的環境變數有兩個來源：步驟自己的 env，以及 workflow 層級的 env (三個映像輸入 DOCKERFILE_PATH、BUILD_CONTEXT、IMAGE_NAME 在這裡，
 //     沒有映像時是空字串)。${{ }} 運算式只有 GitHub 會展開，所以測試直接給定值；步驟的 env 鍵必須和 workflow 宣告的剛好相同，
@@ -192,7 +192,7 @@ func runValidateInputsWithOutput(t *testing.T, bash, script string, env map[stri
 	for _, name := range slices.Sorted(maps.Keys(env)) {
 		scriptEnv = append(scriptEnv, name+"="+env[name])
 	}
-	output, err := runCommand(t.Context(), defaultCommandLimits, work, scriptEnv, bash, "--noprofile", "--norc", "-eo", "pipefail", scriptPath)
+	output, err := runCommand(t.Context(), defaultCommandLimits, work, scriptEnv, bash, githubDefaultShellFlag, scriptPath)
 	if err != nil {
 		t.Fatalf("執行 %s 來跑步驟 %q 失敗：%v\n標準輸出：%s\n標準錯誤：%s", bash, validateInputsStepName, err, output.Stdout, output.Stderr)
 	}

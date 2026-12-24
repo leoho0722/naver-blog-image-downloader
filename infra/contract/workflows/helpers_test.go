@@ -840,6 +840,10 @@ func unconditionalCheckProblems(jobName string, gate jobGate, workflowDefaultShe
 	return problems
 }
 
+// githubDefaultShellFlag 是步驟沒有寫 shell 時，GitHub 在 Linux 上執行腳本的 bash 旗標 (bash -e {0})。
+// 真的執行步驟腳本的測試都用它，不另外開 pipefail：步驟漏寫 set -o pipefail、管線前段的失敗被吞掉時，測試的結果才會和 GitHub 上相同。
+const githubDefaultShellFlag = "-e"
+
 // requiredStepShell 是必要檢查的步驟除了「不寫 shell」(GitHub 的預設，等於 bash -e {0}) 以外，唯一接受的 shell。
 const requiredStepShell = "bash"
 

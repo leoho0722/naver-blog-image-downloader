@@ -108,7 +108,7 @@ jobs:
       - name: Install Ruff
         run: uv sync --locked --only-dev
 
-      # 檢查有問題時先不讓整個 job 失敗；是否失敗改由 job output 與最後一步決定
+      # 檢查有問題時先不停下來，兩項檢查都執行完，最後一步再讓 job 失敗
       - name: Ruff lint check
         id: lint_check
         run: uv run --no-sync ruff check .
@@ -119,22 +119,22 @@ jobs:
         run: uv run --no-sync ruff format --check .
         continue-on-error: true
 
-      # 不會自動修正的情況有問題就失敗：PR 以外（push 與手動執行的 workflow_dispatch 都沒有自動修正，
-      # 若只看 push，手動執行時的問題會被悄悄放過），以及來自 fork 的 PR（修正推不回 fork）。Backend Go CI 也是同樣寫法
-      - name: Fail if Ruff issues cannot be auto-fixed
-        if: >-
-          (steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure') &&
-          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
+      # 有問題就失敗，不分觸發方式：來自本 repo 的 PR 雖然會由 lint-autofix 修正，但修正可能沒有推回（修不掉、被取消、設定檢查失敗），
+      # 這個 job 若先顯示通過，PR 上就看不出還有問題。修正推回後，新的 commit 會重新執行 CI。Backend Go CI、Web CI 與 Infra CI 也是同樣寫法
+      - name: Fail if Ruff issues were found
+        if: steps.lint_check.outcome == 'failure' || steps.format_check.outcome == 'failure'
         run: |
-          echo "::error::這次不會自動修正（不是 PR 觸發，或 PR 來自 fork），但有程式碼未通過 Ruff 檢查，請在 apps/backend 修正後重新提交"
+          echo "::error::有程式碼未通過 Ruff 檢查。來自本 repo 的 PR 會由 lint-autofix 自動修正並推回，推回的 commit 會重新執行 CI；其他情況請在 apps/backend 修正後重新提交"
           exit 1
 
   lint-autofix:
     name: Auto-fix Ruff (PR only)
     needs: lint
-    # 只有來自本 repo 的 PR、且 Ruff 檢查有問題時才執行；fork 的 PR 拿不到 App 的私鑰（GitHub 不把 secret 交給 fork 的 PR），修正推不回 fork，改由 lint job 直接失敗。
+    # 只有來自本 repo 的 PR、且 Ruff 檢查有問題時才執行；fork 的 PR 拿不到 App 的私鑰（GitHub 不把 secret 交給 fork 的 PR），修正推不回 fork，只由 lint job 回報失敗。
     # 沒有問題時這個 job 會被略過
+    # 檢查 job 有格式問題時會失敗，而沒有寫狀態函式的 if 只在前面的 job 成功時才成立，所以要寫 !cancelled()：檢查 job 失敗時照樣修正，整個 run 被取消時不修正
     if: >-
+      !cancelled() &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       needs.lint.outputs.issues_found == 'true'
@@ -144,7 +144,7 @@ jobs:
     # GitHub 同一個 group 預設只保留一個等待中的 job，第三個、第四個排進來時，前一個等待中的會被取消。
     # 被取消的那個能不能補上，要看執行中的那個修正 job 有沒有把 commit 推回：推回的 commit 會觸發新的 run，由新的 run 重新判斷還有沒有東西要修，這時才補得上；
     # 執行中的那個若沒有推回（例如後端的 Ruff 或 gofmt 修不掉、推回前確認失敗，Web 的 Prettier 遇到語法錯誤，或設定檢查、產生 App token 失敗），就不會有新的 run，被取消的那個沒有人補：
-    # 它所屬 workflow 的檢查 job 在同 repo 的 PR 上維持通過，只留下一個顯示為已取消（cancelled）的修正 job，格式問題要等下一次推送（觸發新的 run 重新判斷）或手動重新執行那個 run 才會處理，做法見 infra/README.md
+    # 它所屬 workflow 的檢查 job 仍是失敗，並留下一個顯示為已取消（cancelled）的修正 job，格式問題要等下一次推送（觸發新的 run 重新判斷）或手動重新執行那個 run 才會處理，做法見 infra/README.md
     # （actionlint 1.7.12 不認得 queue: max，所以不用它讓多個 job 同時排隊）。
     # cancel-in-progress 必須是 false：排隊時不取消執行中的修正 job，避免不同 workflow 的修正 job 互相取消，導致其中一邊的修正沒有推回（git push 在遠端是原子更新，被取消也不會停在一半）
     concurrency:
@@ -237,7 +237,21 @@ jobs:
             exit 1
           fi
 
-      # 檢查通過才推回；git add 只加入 apps/backend 底下的變更，沒有變更就不 commit。
+      # 推回之前先確認改動的範圍：只把這裡列出的檔案加入 commit，其餘的改動（其他種類的檔案、新增或刪除的檔案、別的資料夾）一律不推回，並讓 job 失敗。
+      # 修正 commit 推回之前沒有人審查，安裝工具或格式工具若多改了別的檔案，不能跟著進到 PR 分支。
+      # git add -u 只加入已經在版控裡的檔案；git status 列出整個 repo 的改動，開頭是「M」加兩個空白的，才是已加入 commit、之後沒有再被改的修改
+      - name: Verify only expected files changed
+        run: |
+          git add -u -- '*.py'
+          changes="$(git status --porcelain --untracked-files=all)"
+          unexpected="$(grep -v '^M  ' <<<"$changes" || true)"
+          if [ -n "$unexpected" ]; then
+            echo "$unexpected"
+            echo "::error::Ruff 改到了預期以外的檔案（只能修改 apps/backend 底下已在版控裡的 .py 檔），這次不推回任何修正；請在本機的 apps/backend 執行 uv run ruff check --fix . 與 uv run ruff format .，確認多出來的改動從哪裡來"
+            exit 1
+          fi
+
+      # 兩項確認都通過才推回；要 commit 的檔案已由上一步加入，沒有變更就不 commit。
       # 以 GitHub App 的 bot 身分 commit，和實際推送的身分一致，PR 的時間軸上看得出是哪個 App 推回的（做法來自 actions/create-github-app-token 的說明）；
       # App 的 slug 取自產生 token 那一步的輸出，bot 的 user id 用 App token 向 GitHub 查詢，兩者都不寫死，App 更名或重建時不必改這個 workflow。
       # 查不到 user id 時指令會失敗、步驟跟著失敗（shell 預設遇到錯誤就停止），不會用錯的身分 commit。
@@ -250,7 +264,6 @@ jobs:
           bot_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git add -A -- .
           git diff --cached --quiet || git commit -m "style: 自動修正程式碼風格 (Ruff)"
           git push
 

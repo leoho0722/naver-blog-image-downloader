@@ -1736,10 +1736,10 @@ func TestBackendCDUpdatesProductionStacksInOrder(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Release a new backend version / Function settings come from the template
 // TestBackendCDChangesNoFunctionSettings 確認 workflow 沒有任何 Lambda 或 IAM 指令：
 // 函式的記憶體、逾時與環境變數、執行角色的政策都來自模板，不由 workflow 另外修改。
-// workflow 裡唯一的 aws 指令只有 cloudformation deploy 與 ecr describe-images。
+// workflow 裡的 aws 指令只有 cloudformation deploy、cloudformation describe-stacks (部署前確認 stack 存在) 與 ecr describe-images。
 func TestBackendCDChangesNoFunctionSettings(t *testing.T) {
 	_, steps := loadBackendCD(t)
-	allowed := []string{"cloudformation deploy", "ecr describe-images"}
+	allowed := []string{"cloudformation deploy", "cloudformation describe-stacks", "ecr describe-images"}
 	forbiddenWords := []string{
 		"update-function-code", "update-function-configuration",
 		"create-policy", "create-policy-version", "attach-role-policy", "put-role-policy",
