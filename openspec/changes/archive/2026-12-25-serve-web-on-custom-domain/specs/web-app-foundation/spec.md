@@ -6,10 +6,14 @@
 
 #### Scenario: 從自訂網域載入網站
 
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 3.2、3.3、3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
 - **WHEN** 使用者開啟 `https://naver-blog.leoho.app/`
 - **THEN** 瀏覽器顯示 `LandingPage`，憑證對這個網域有效，網站自己的 JS 與 CSS 都從 `https://naver-blog.leoho.app/assets/` 成功載入
 
 #### Scenario: 舊網址轉到自訂網域
+
+<!-- 只能在真實環境驗證，沒有自動化測試；範例表的組合也是。證據：change serve-web-on-custom-domain 任務 3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **WHEN** 使用者開啟舊網址底下的路徑
 - **THEN** 瀏覽器最後停在自訂網域的相同路徑，並顯示對應的頁面
@@ -74,6 +78,8 @@
 | `start_url` | `.` | `/naver-blog-image-downloader/` |
 
 #### Scenario: 正式網站的 manifest 網址解析到根目錄
+
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **GIVEN** 網站部署在 `https://naver-blog.leoho.app/`
 - **WHEN** 瀏覽器讀取 `manifest.webmanifest`，並解析 `icons[].src` 與 `start_url`
