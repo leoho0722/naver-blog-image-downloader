@@ -1,5 +1,6 @@
-// Package platform 檢查「平台發版線」的 CloudFormation 模板：目前是 infra/platform/api-gateway.yaml (API Gateway：HTTP API、路由、整合、呼叫權限與 stage)
-// 與 infra/platform/photo-storage.yaml (照片儲存：照片服務使用的 S3 儲存桶，photo_storage_test.go)。
+// Package platform 檢查「平台發版線」的 CloudFormation 模板：目前是 infra/platform/api-gateway.yaml (API Gateway：HTTP API、路由、整合、呼叫權限與 stage)、
+// infra/platform/photo-storage.yaml (照片儲存：照片服務使用的 S3 儲存桶，photo_storage_test.go)
+// 與 infra/platform/web-hosting.yaml (網站主機：放網站檔案的 S3 儲存桶與 CloudFront distribution，web_hosting_test.go)。
 //
 // 這個套件由 Platform CI、Backend CI 與 Backend Go CI 各自完整執行，作為各發版線部署前的關卡
 // (跨發版線的檢查放在對應的 CI：只改 photo-resources 的 export 時 Backend CD 部署前就會跑到，只改 ai-parser 的 export 或 Go 的路徑時 Backend Go CD 部署前就會被擋下)。

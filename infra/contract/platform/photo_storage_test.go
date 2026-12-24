@@ -550,7 +550,7 @@ func TestPhotoStorageCleanUpAfterFailedCreation(t *testing.T) {
 //
 // TestPhotoStorageDeletionPolicyClassification 確認模板裡每個資源的刪除政策都符合根套件的分類表 (見 contract.CheckDeletionPolicies)：
 // 儲存桶是 RetainExceptOnCreate 加上 UpdateReplacePolicy 的 Retain，沒有列在分類表裡的資源類型也算失敗。
-// 分類表本身的檢查 (TestDeletionClassificationTable) 四份模板共用，只在根套件做一次。
+// 分類表本身的檢查 (TestDeletionClassificationTable) 各模板共用，只在根套件做一次。
 func TestPhotoStorageDeletionPolicyClassification(t *testing.T) {
 	requireDeletionPolicyClassification(t, loadPhotoStorage(t, photoStorageStackTest, nil).Template)
 }

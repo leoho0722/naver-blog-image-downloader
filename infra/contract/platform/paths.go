@@ -6,6 +6,8 @@ const (
 	APIGatewayTemplate = "infra/platform/api-gateway.yaml"
 	// PhotoStorageTemplate 是照片儲存模板 (照片服務使用的 S3 儲存桶) 的路徑，由平台發版線負責。
 	PhotoStorageTemplate = "infra/platform/photo-storage.yaml"
+	// WebHostingTemplate 是網站主機模板 (放網站檔案的 S3 儲存桶與 CloudFront distribution) 的路徑，由平台發版線負責。
+	WebHostingTemplate = "infra/platform/web-hosting.yaml"
 	// PhotoResourcesTemplate 是照片服務資源模板 (Python Lambda 函式與其角色、日誌群組等) 的路徑，
 	// 屬於後端發版線，不在這個套件的檢查範圍；對照測試只讀它的輸出 (確認 API Gateway 匯入的任務服務與打包函式 ARN 有人 export，
 	// 以及它和其他模板的 export 名稱不重複) 與它匯入的名稱 (確認 photo-storage 有匯出它匯入的儲存桶名稱)。

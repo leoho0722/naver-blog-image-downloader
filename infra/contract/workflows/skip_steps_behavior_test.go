@@ -906,9 +906,9 @@ var backendReportLine = reportLine{
 	},
 }
 
-// platformReportLine 是 Platform 發版線的 reportLine：tag 是 platformReportTag，要留意的路徑是 platformCDSkipNoticePaths 的四個路徑
-// (photo-storage 的模板與正式參數檔、API Gateway 的模板與正式參數檔)；它們的內容與順序由 TestPlatformCDSkipsPublishedVersion 檢查，這裡不另外再寫一份。
-// 發布當時有版號檔 infra/platform/VERSION (宣告 1.0.0)、兩個平台模板，以及兩個正式參數檔。
+// platformReportLine 是 Platform 發版線的 reportLine：tag 是 platformReportTag，要留意的路徑是 platformCDSkipNoticePaths 的六個路徑
+// (photo-storage、API Gateway 與網站主機各自的模板與正式參數檔)；它們的內容與順序由 TestPlatformCDSkipsPublishedVersion 檢查，這裡不另外再寫一份。
+// 發布當時有版號檔 infra/platform/VERSION (宣告 1.0.0)、三個平台模板，以及三個正式參數檔。
 var platformReportLine = reportLine{
 	tag:         platformReportTag,
 	noticePaths: platformCDSkipNoticePaths,
@@ -918,6 +918,8 @@ var platformReportLine = reportLine{
 		platformAPIGatewayTemplate:        "version 1\n",
 		platformPhotoStorageParameterFile: "{}\n",
 		platformAPIGatewayParameterFile:   "{}\n",
+		platformWebHostingTemplate:        "version 1\n",
+		platformWebHostingParameterFile:   "{}\n",
 	},
 }
 
@@ -1089,16 +1091,16 @@ func TestSkipStepReportCountsParameterFileChange(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Skip an unchanged platform version
 // spectra-scenario: delivery-pipelines / Skip an unchanged platform version / 逐份說明 platform-v1.0.0 之後哪個檔案有變更
 // TestSkipStepReportTellsPlatformFilesApart 實際執行 Report skipped release 步驟，涵蓋 Skip an unchanged platform version 的 notice 部分：
-// platformReportTag (platform-v1.0.0) 之後只有一個 commit 改了一個檔案，四個路徑 (兩份平台模板與兩個正式參數檔) 各試一次。
+// platformReportTag (platform-v1.0.0) 之後只有一個 commit 改了一個檔案，六個路徑 (三份平台模板與三個正式參數檔) 各試一次。
 // SKIP_NOTICE_PATHS 取自 Platform CD 呼叫端真正傳入的 skip_notice_paths 輸入，結束碼 0；
-// 依序輸出一行含 platform-v1.0.0 的 ::notice::，接著四個路徑各一行 ::notice::，只有被改的那個路徑寫出 1 個 commit，其他三個都沒有變更：
+// 依序輸出一行含 platform-v1.0.0 的 ::notice::，接著六個路徑各一行 ::notice::，只有被改的那個路徑寫出 1 個 commit，其他五個都沒有變更：
 // 看 notice 就分得出是哪一份模板或參數檔有還沒部署的變更。
 // 抓得到的改壞：步驟查詢的路徑錯了，或 Platform CD 傳入的 skip_notice_paths 少了、多了、順序不同，或改回整個 infra/platform 資料夾。
 func TestSkipStepReportTellsPlatformFilesApart(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadSkipStep(t, backendReportStepName)
 
-	// noticePaths 是呼叫端真正傳入的 skip_notice_paths；測試 repo 的檔案取自 platformCDSkipNoticePaths 的四個路徑，
+	// noticePaths 是呼叫端真正傳入的 skip_notice_paths；測試 repo 的檔案取自 platformCDSkipNoticePaths 的六個路徑，
 	// 所以呼叫端傳入的內容與順序必須和它相同，否則步驟檢查的路徑和測試 repo 對不起來 (這裡先失敗，免得後面的失敗訊息讓人看不懂)
 	noticePaths := platformCallerInputs(t)["skip_notice_paths"]
 	if got := inputLines(noticePaths); !slices.Equal(got, platformCDSkipNoticePaths) {

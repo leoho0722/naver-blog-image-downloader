@@ -1,10 +1,10 @@
 name: Platform CI
 
-# 檢查平台發版線：infra/platform 底下的模板（API Gateway 的 api-gateway.yaml 與照片儲存的 photo-storage.yaml），以及它們各自的兩個參數檔（測試與正式）。
+# 檢查平台發版線：infra/platform 底下的模板（API Gateway 的 api-gateway.yaml、照片儲存的 photo-storage.yaml 與網站主機的 web-hosting.yaml），以及它們的參數檔（網站主機只有正式環境）。
 # infra/platform 底下的檔案（含版號檔 infra/platform/VERSION）變動時都會觸發。
 # push 到 main 成功之後，會接著觸發 Platform CD（.github/workflows/platform-cd.yml），它依 infra/platform/VERSION 決定要部署還是略過，
 # 所以這裡的檢查要先通過，通過的 commit 才會被部署。
-# API Gateway 與 photo-storage 的參數檔也要觸發：參數檔和模板一起部署，參數的變更要先經過 cfn-lint 與一致性檢查。
+# 三份模板的參數檔也要觸發：參數檔和模板一起部署，參數的變更要先經過 cfn-lint 與一致性檢查。
 # 根套件的 Go 檔案（infra/contract/*.go）與 go.mod、go.sum 也要觸發：平台的一致性檢查（infra/contract/platform）依賴根套件，根套件的變更也可能改變它的結果；contract-tests 也會執行根套件本身的測試。
 # cfn-lint 的版號寫在 .github/actions/setup-cfn-lint/action.yml，只升級 cfn-lint 的 PR 也要觸發檢查。
 # push 與 pull_request 監聽同一組路徑，兩邊的清單必須完全相同（元素與順序都一樣），改其中一邊時另一邊要一起改；infra/contract/workflows 的 TestPlatformCITriggerPaths 會檢查。
@@ -19,6 +19,7 @@ on:
       - 'infra/params/test-api-gateway.json'
       - 'infra/params/prod-photo-storage.json'
       - 'infra/params/test-photo-storage.json'
+      - 'infra/params/prod-web-hosting.json'
       - 'infra/contract/platform/**'
       - 'infra/contract/*.go'
       - 'infra/contract/go.mod'
@@ -33,6 +34,7 @@ on:
       - 'infra/params/test-api-gateway.json'
       - 'infra/params/prod-photo-storage.json'
       - 'infra/params/test-photo-storage.json'
+      - 'infra/params/prod-web-hosting.json'
       - 'infra/contract/platform/**'
       - 'infra/contract/*.go'
       - 'infra/contract/go.mod'

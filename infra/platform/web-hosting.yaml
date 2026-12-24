@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: 正式網站主機 (放網站檔案的 S3 儲存桶，以及同時提供網站與 /api 的 CloudFront distribution)，只有正式環境。
+
+# 使用者開 https://<網域>/ 時，CloudFront 依路徑分流：
+#   - /api/*：轉到正式 API Gateway 的相同路徑，不快取。
+#   - 其他路徑：讀網站儲存桶的檔案；沒有副檔名的路徑 (頁面) 一律讀 index.html，由網站程式自己決定顯示哪一頁。
+# 網站與 API 在同一個網域，瀏覽器呼叫 API 就不是跨網域請求。
+#
+# 只有正式環境，所以沒有 Conditions，也沒有測試參數檔；本機預覽網站時仍直接連測試 API。
+# 這份模板只定義主機，不上傳網站檔案。第一次建立 stack 在本機進行，做法見 infra/README.md 的「首次建立網站主機」。
+#
+# 憑證在另一份模板 (infra/web-certificate.yaml)，因為 CloudFront 只接受 us-east-1 的憑證；憑證 ARN 含帳號 ID，只存在 stack 上，不寫進 repo。
+# 不匯出也不匯入任何名稱：API ID 由參數檔傳入，測試會確認它和 infra/params/naver-account-bootstrap.json 的 ProdApiId 相同。
+
+Parameters:
+  # 環境名稱。沒有預設值，每次部署都由參數檔明確傳入；也是函式與存取控制名稱的前綴。
+  Environment:
+    Type: String
+    AllowedValues:
+      - prod
+    Description: 部署的環境名稱，網站主機只有正式環境。
+
+  # 正式 HTTP API 的 ID，用來組出 /api/* 的來源網域。
+  ApiId:
+    Type: String
+    AllowedPattern: '^[a-z0-9]{10}$'
+    ConstraintDescription: HTTP API ID 是 10 個小寫英數字。
+    Description: 正式 HTTP API 的 ID，/api/* 轉送到它。
+
+  # API 的 stage 名稱，CloudFront 會把它加在路徑最前面：/api/photos 送到 API Gateway 時是 /default/api/photos。
+  ApiStageName:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9_-]{1,128}$'
+    ConstraintDescription: stage 名稱只能含英數字、底線與連字號。
+    Description: 正式 HTTP API 的 stage 名稱。
+
+  # 網站的網域名稱，必須在憑證涵蓋的範圍內 (*.leoho.app)。
+  DomainName:
+    Type: String
+    AllowedPattern: '^[a-z0-9-]+(\.[a-z0-9-]+)+$'
+    ConstraintDescription: 請填入完整的網域名稱，不含通訊協定與路徑。
+    Description: 網站的網域名稱，distribution 唯一的別名。
+
+  # CloudFront 使用的憑證：只在本機第一次建立 stack 時給定，之後的部署不傳入，由 aws cloudformation deploy 沿用 stack 既有的值。
+  CertificateArn:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '^arn:aws:acm:us-east-1:[0-9]{12}:certificate/[A-Za-z0-9-]+$'
+    ConstraintDescription: 必須是 us-east-1 的 ACM 憑證 ARN (CloudFront 不接受其他區域的憑證)。
+    Description: us-east-1 的 ACM 憑證 ARN，來自 prod-web-certificate stack 的輸出。
+
+# 所有資源都是 RetainExceptOnCreate 加上 UpdateReplacePolicy 的 Retain：stack 被刪除或資源被取代時保留，建立失敗回滾時刪除。
+# 儲存桶與 distribution 保留，網站才不會因為誤刪 stack 而消失；存取控制、函式與儲存桶政策也要一起保留，
+# 因為保留下來的 distribution 還在使用它們 (CloudFront 會拒絕刪除使用中的存取控制與函式，stack 的刪除會因此失敗)。
+Resources:
+  # ------------
+  # 網站檔案
+  # ------------
+  # 放網站檔案的儲存桶。不指定名稱，由 CloudFormation 以 stack 名稱自動產生 (prod-web-hosting-sitebucket-…)，部署權限以這個前綴限定。
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # 網站檔案每次發布都會覆寫；舊版本保留 30 天，發布錯誤時可以找回前一版。
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: clean-up-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      # 不使用 S3 的網站功能，也不公開：使用者只能經由 CloudFront 讀取。
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # 只允許下面這一個 distribution 讀取。
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowDistributionToReadFiles
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${SiteBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+          # 讀取者能列出儲存桶時，S3 對不存在的檔案回 404；不能列出時回 403，看不出是檔案不存在還是權限設錯。
+          # 使用者看不到檔案清單：網站的路徑只會變成讀取某個檔案，不會變成列出儲存桶。
+          - Sid: AllowDistributionToSeeMissingFiles
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:ListBucket
+            Resource: !GetAtt SiteBucket.Arn
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+
+  # ------------
+  # CloudFront
+  # ------------
+  # CloudFront 讀取儲存桶時，每個請求都以自己的身分簽章，儲存桶政策才能認出是哪個 distribution。
+  SiteOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${Environment}-web-hosting-site"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # 把頁面路徑 (最後一段沒有副檔名，例如 /privacy、/gallery/abc123) 改成讀取 /index.html；有副檔名的檔案不變，不存在時才會是 404。
+  # 不用 distribution 的「錯誤時改回 index.html」：那個設定也會套用到 /api/*，把 API 的錯誤換成網頁。
+  PageRouterFunction:
+    Type: AWS::CloudFront::Function
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      # 名稱的前綴必須是 prod-web-hosting-，執行角色只能管理這個前綴的函式。
+      Name: !Sub "${Environment}-web-hosting-page-router"
+      AutoPublish: true
+      FunctionConfig:
+        # 只接受 Latin-1 字元，所以用英文；中文：把頁面路徑對應到 index.html。
+        Comment: Serve index.html for page paths without a file extension
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          var lastSegment = request.uri.split('/').pop();
+          if (!lastSegment.includes('.')) {
+            request.uri = '/index.html';
+          }
+          return request;
+        }
+      # 部署權限以這個標籤辨認網站的 CloudFront 資源，不能移除或改名。
+      Tags:
+        - Key: Component
+          Value: !Sub "${Environment}-web-hosting"
+
+  # 網站與 API 共用的入口。
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Aliases:
+          - !Ref DomainName
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          MinimumProtocolVersion: TLSv1.2_2021
+          SslSupportMethod: sni-only
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOriginAccessControl.Id
+            # 使用存取控制 (OAC) 時，這個舊式的身分設定必須是空字串。
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+          - Id: api
+            DomainName: !Sub "${ApiId}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+            OriginPath: !Sub "/${ApiStageName}"
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+              # 比 API Gateway 的 30 秒上限長，逾時由 API Gateway 回應，使用者才會收到 API 的錯誤內容。
+              OriginReadTimeout: 60
+        # 網站：沒有列在 CacheBehaviors 的路徑都走這裡。
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+          # AWS 受管政策 CachingOptimized (ID 在所有帳戶都相同)：依檔案的 Cache-Control 快取，並快取壓縮後的版本。
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          Compress: true
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt PageRouterFunction.FunctionMetadata.FunctionARN
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+              - PUT
+              - PATCH
+              - POST
+              - DELETE
+            # AWS 受管政策 CachingDisabled：完全不快取。
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            # AWS 受管政策 AllViewerExceptHostHeader：標頭、查詢字串與 cookie 全部轉送，只有 Host 換成 API Gateway 的網域，
+            # 照轉的話 API Gateway 不認得這個網域，會拒絕請求。
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+        # CloudFront 預設會把錯誤回應快取 10 秒，查詢任務狀態遇到一次 500 就會在這段時間一直重複。
+        # 這裡列出 CloudFront 能設定的所有錯誤狀態碼，快取時間都是 0；不設替代頁面，API 的錯誤內容才會原樣送回。
+        CustomErrorResponses:
+          - ErrorCode: 400
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 403
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 404
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 405
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 414
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 416
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 500
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 501
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 502
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 503
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 504
+            ErrorCachingMinTTL: 0
+      # 部署權限以這個標籤辨認網站的 CloudFront 資源，不能移除或改名。
+      Tags:
+        - Key: Component
+          Value: !Sub "${Environment}-web-hosting"
+
+# 只供人查詢與發布網站時讀取，都不 export：沒有其他 stack 需要匯入。
+Outputs:
+  SiteBucketName:
+    Description: 網站儲存桶的名稱，發布網站時上傳到這裡。
+    Value: !Ref SiteBucket
+  DistributionDomainName:
+    Description: distribution 的網域 (….cloudfront.net)，切換網域時 DNS 記錄指向它。
+    Value: !GetAtt Distribution.DomainName

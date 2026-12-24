@@ -64,6 +64,10 @@ const (
 	platformAPIGatewayParameterFile = "infra/params/prod-api-gateway.json"
 	// platformAPIGatewayTestParameterFile 是測試環境 API Gateway 的參數檔：它在 Release Notes 的路徑內，但不會由 Platform CD 部署，也不在略過說明裡。
 	platformAPIGatewayTestParameterFile = "infra/params/test-api-gateway.json"
+	// platformWebHostingTemplate 是網站主機 stack (prod-web-hosting) 使用的模板。
+	platformWebHostingTemplate = "infra/platform/web-hosting.yaml"
+	// platformWebHostingParameterFile 是網站主機 stack 的正式參數檔；網站主機沒有測試環境。
+	platformWebHostingParameterFile = "infra/params/prod-web-hosting.json"
 )
 
 // platformCDProductionStacks 是 Platform CD 更新的 stack 清單，順序就是更新順序：恰好兩個，第一個是 prod-photo-storage，第二個是 prod-api-gateway，
@@ -73,7 +77,7 @@ var platformCDProductionStacks = []productionStack{
 	{platformAPIGatewayStackName, platformAPIGatewayTemplate, platformAPIGatewayParameterFile, ""},
 }
 
-// platformCDReleaseNotesPaths 是平台版本涵蓋的路徑：版號檔、兩份平台模板，以及 photo-storage 與 API Gateway 的正式與測試參數檔。
+// platformCDReleaseNotesPaths 是平台版本涵蓋的路徑：版號檔、三份平台模板、photo-storage 與 API Gateway 的正式與測試參數檔，以及網站主機的正式參數檔。
 var platformCDReleaseNotesPaths = []string{
 	platformVersionFile,
 	platformPhotoStorageTemplate,
@@ -82,16 +86,20 @@ var platformCDReleaseNotesPaths = []string{
 	platformAPIGatewayTemplate,
 	platformAPIGatewayParameterFile,
 	platformAPIGatewayTestParameterFile,
+	platformWebHostingTemplate,
+	platformWebHostingParameterFile,
 }
 
 // platformCDSkipNoticePaths 是版號已發布而略過時，notice 要逐一註明有沒有變更的路徑，順序就是 notice 的順序：
-// photo-storage 的模板與正式參數檔、API Gateway 的模板與正式參數檔，也就是 Platform CD 實際部署的內容；逐份列出才看得出是哪個 stack 有變更。
+// photo-storage 的模板與正式參數檔、API Gateway 的模板與正式參數檔、網站主機的模板與正式參數檔；逐份列出才看得出是哪個 stack 有變更。
 // 刻意不含測試環境的參數檔，它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它。
 var platformCDSkipNoticePaths = []string{
 	platformPhotoStorageTemplate,
 	platformPhotoStorageParameterFile,
 	platformAPIGatewayTemplate,
 	platformAPIGatewayParameterFile,
+	platformWebHostingTemplate,
+	platformWebHostingParameterFile,
 }
 
 // platformDeployContentPaths 是 Platform CD 的部署內容 (design 的表格)，也就是驗證輸入的步驟輸出的 deploy_content_paths：
@@ -131,6 +139,8 @@ var platformFileSamples = []string{
 	platformPhotoStorageTemplate,
 	platformPhotoStorageParameterFile,
 	platformPhotoStorageTestParameterFile,
+	platformWebHostingTemplate,
+	platformWebHostingParameterFile,
 }
 
 // platformVersionPattern 比對三段的 semver 版號 (X.Y.Z)，和 reusable workflow 檢查版號的格式相同。
@@ -283,7 +293,7 @@ func TestPlatformCDCallsReusableWorkflow(t *testing.T) {
 // TestPlatformCDCallerPassesPlatformInputs 確認呼叫端傳給 reusable workflow 的平台元件輸入，輸入的名稱剛好是 platformCDInputNames (不多也不少)：
 // 元件名稱 Platform (Release 標題是 Platform v<版號>)、版號檔 infra/platform/VERSION 以純文字方式讀取、tag 前綴 platform-v、區域、
 // 版號已發布時略過 (不是失敗)，依序更新 prod-photo-storage 與 prod-api-gateway 兩個 stack (各自的模板與正式參數檔，都不接收映像)，
-// Release Notes 涵蓋版號檔、兩份平台模板與 photo-storage、API Gateway 的正式與測試參數檔 (共七個)；而且這些檔案都真的存在。
+// Release Notes 涵蓋版號檔、三份平台模板、photo-storage 與 API Gateway 的正式與測試參數檔，以及網站主機的正式參數檔 (共九個)；而且這些檔案都真的存在。
 // 沒有 dockerfile_path、build_context、ecr_repository 三個映像輸入 (沒有映像，由 TestPlatformCDPassesNoImageInputs 檢查影響)。
 func TestPlatformCDCallerPassesPlatformInputs(t *testing.T) {
 	inputs := platformCallerInputs(t)
@@ -316,7 +326,7 @@ func TestPlatformCDCallerPassesPlatformInputs(t *testing.T) {
 
 	notes := inputLines(inputs["release_notes_paths"])
 	if !slices.Equal(slices.Sorted(slices.Values(notes)), slices.Sorted(slices.Values(platformCDReleaseNotesPaths))) {
-		t.Errorf("Release Notes 的路徑必須是 %q (版號檔、兩份平台模板與 photo-storage、API Gateway 的正式與測試參數檔)，實際是 %q", platformCDReleaseNotesPaths, notes)
+		t.Errorf("Release Notes 的路徑必須是 %q (版號檔、三份平台模板、photo-storage 與 API Gateway 的正式與測試參數檔、網站主機的正式參數檔)，實際是 %q", platformCDReleaseNotesPaths, notes)
 	}
 
 	requirePathsExist(t, "呼叫端傳入的路徑", []string{want["version_file"]})
@@ -611,8 +621,8 @@ func TestPlatformCDGrantsReusableJobPermissions(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Skip an unchanged platform version
-// TestPlatformCDSkipsPublishedVersion 確認 Platform CD 在版號對應的 tag 已存在時略過 (不是失敗)，並註明兩份平台模板與兩個正式參數檔各自有沒有變更：
-// 呼叫端傳入 on_tag_exists: skip 與 skip_notice_paths (依序是 photo-storage 的模板與正式參數檔、API Gateway 的模板與正式參數檔，四者也都在 Release Notes 的路徑內，路徑包含關係以 pathContains 判斷)，
+// TestPlatformCDSkipsPublishedVersion 確認 Platform CD 在版號對應的 tag 已存在時略過 (不是失敗)，並註明三份平台模板與三個正式參數檔各自有沒有變更：
+// 呼叫端傳入 on_tag_exists: skip 與 skip_notice_paths (依序是 photo-storage 的模板與正式參數檔、API Gateway 的模板與正式參數檔、網站主機的模板與正式參數檔，六者也都在 Release Notes 的路徑內，路徑包含關係以 pathContains 判斷)，
 // 而且不含兩個測試環境的參數檔；
 // reusable workflow 在 skip 時 deploy 的 if 多一個「skip 不是 true」的條件 (不推送映像、不更新 stack)，
 // release 依賴 deploy (也跟著略過)，輸出略過說明的步驟取用呼叫端傳入的路徑 (逐一列出每個路徑的結果，見 TestBackendGoCDReportsEachNoticePath)，
@@ -628,7 +638,7 @@ func TestPlatformCDSkipsPublishedVersion(t *testing.T) {
 
 	noticePaths := inputLines(inputs["skip_notice_paths"])
 	if !slices.Equal(noticePaths, platformCDSkipNoticePaths) {
-		t.Errorf("skip_notice_paths 必須依序是 %q (photo-storage 的模板與正式參數檔、API Gateway 的模板與正式參數檔)，實際是 %q", platformCDSkipNoticePaths, noticePaths)
+		t.Errorf("skip_notice_paths 必須依序是 %q (photo-storage、API Gateway 與網站主機各自的模板與正式參數檔)，實際是 %q", platformCDSkipNoticePaths, noticePaths)
 	}
 	for _, testParameterFile := range []string{platformPhotoStorageTestParameterFile, platformAPIGatewayTestParameterFile} {
 		if slices.Contains(noticePaths, testParameterFile) {

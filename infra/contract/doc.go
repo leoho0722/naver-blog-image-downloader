@@ -12,7 +12,7 @@
 //   - environment_view.go：模板套上某個環境的參數檔之後的檢視 (EnvironmentView)，含各種內建函式的化簡 (Render、Fn::Sub 等)。
 //   - values.go 與 collect.go：化簡後的取值輔助，以及走訪節點收集文字、內建函式名稱與 Fn::If 條件名稱的函式。
 //   - public_entry.go：公開入口偵測 (Function URL、Principal 為 * 的呼叫權限、ANY 路由與 $default 路由)。
-//   - deletion.go：刪除政策分類表與檢查；photo-resources、photo-storage、API Gateway 與 AI 解析器四份模板共用同一張表，只在這裡維護。
+//   - deletion.go：刪除政策分類表與檢查；photo-resources、photo-storage、API Gateway、AI 解析器、網站主機、憑證與網站部署權限模板共用同一張表，只在這裡維護。
 //   - account_ids.go：模板與參數檔不可以寫死 12 位數帳號 ID 的偵測。
 //   - retired_whats_new.go：已移除的 What's New 痕跡偵測。
 //   - python_constant.go：以文字從 Python 原始碼讀出整數常數 (ReadPythonIntegerConstant 與讀真實檔案的 ReadRepoPythonIntegerConstant，不執行 Python，略過 docstring 等多行字串)；

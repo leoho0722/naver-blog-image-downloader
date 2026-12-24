@@ -1,0 +1,31 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: 網站主機 (CloudFront) 使用的萬用字元憑證，部署在 us-east-1；由本機部署，不由 CD 部署。
+
+# 單獨一份模板，是因為 CloudFront 只接受 us-east-1 的 ACM 憑證，而其他正式 stack 都在 ap-northeast-1。
+# 建立時 CloudFormation 會等到憑證驗證完成才結束：要在等待期間到 Cloudflare 加上 ACM 給的驗證記錄 (CNAME)，
+# 而且那筆記錄要一直留著，ACM 每次續簽都會再檢查。做法見 infra/README.md 的「首次建立網站主機」。
+
+Parameters:
+  # 憑證的網域。使用萬用字元，是因為 naver-blog.leoho.app 還指向 GitHub Pages 時，
+  # 憑證機構檢查 CAA 記錄會跟著 CNAME 查到 github.io，而它不允許 Amazon 簽發；*.leoho.app 檢查的是 leoho.app，沒有這個限制。
+  DomainName:
+    Type: String
+    AllowedPattern: '^\*\.[a-z0-9-]+(\.[a-z0-9-]+)+$'
+    ConstraintDescription: 必須是萬用字元網域，例如 *.example.com。
+    Description: 憑證涵蓋的網域。
+
+Resources:
+  # stack 被刪除時保留：distribution 還在使用的憑證本來就不能刪除。
+  WebCertificate:
+    Type: AWS::CertificateManager::Certificate
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+
+# 不 export：使用它的 prod-web-hosting 在另一個區域，匯入不到，改以參數 CertificateArn 傳入。
+Outputs:
+  CertificateArn:
+    Description: 憑證的 ARN，第一次建立 prod-web-hosting 時傳入；含帳號 ID，不要寫進 repo 或貼到公開處。
+    Value: !Ref WebCertificate

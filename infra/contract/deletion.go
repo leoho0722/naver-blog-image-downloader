@@ -26,11 +26,13 @@ type deletionRule struct {
 	Class deletionClass
 }
 
-// deletionClassification 是刪除政策分類表，photo-resources、photo-storage、API Gateway 與 AI 解析器四份模板的所有資源都必須落在這張表裡
-// (四份模板共用這一張表，只在這裡維護)。
+// deletionClassification 是刪除政策分類表，photo-resources、photo-storage、API Gateway、AI 解析器、網站主機、憑證與網站部署權限模板的所有資源都必須落在這張表裡
+// (這些模板共用這一張表，只在這裡維護)。
 // 新增資源類型時要先決定它屬於哪一類，再把它加進來；沒有分類的資源類型會讓檢查失敗，避免漏掉防誤刪設定。
 // AWS::Lambda::Url 列為預設刪除行為：它只會出現在匯入用與匯入後的過渡版本 (之後會被移除)，最終的模板不含這個資源。
 // AWS::Lambda::EventInvokeConfig (函式的非同步呼叫設定) 不持有資料也沒有對外識別，列為預設刪除行為：從模板移除時就從函式上移除，回到 Lambda 的預設。
+// 網站主機的儲存桶政策、存取控制與 CloudFront Function 和 distribution 一起保留：distribution 保留下來時仍在使用它們，
+// CloudFront 會拒絕刪除使用中的存取控制與函式，stack 的刪除會因此失敗；儲存桶政策被刪掉則會讓保留下來的網站讀不到檔案。
 var deletionClassification = []deletionRule{
 	{"AWS::S3::Bucket", deletionKeepData},
 	{"AWS::ApiGatewayV2::Api", deletionKeepData},
@@ -40,6 +42,11 @@ var deletionClassification = []deletionRule{
 	{"AWS::IAM::ManagedPolicy", deletionKeepData},
 	{"AWS::Logs::LogGroup", deletionKeepData},
 	{"AWS::ECR::Repository", deletionKeepData},
+	{"AWS::S3::BucketPolicy", deletionKeepData},
+	{"AWS::CloudFront::Distribution", deletionKeepData},
+	{"AWS::CloudFront::OriginAccessControl", deletionKeepData},
+	{"AWS::CloudFront::Function", deletionKeepData},
+	{"AWS::CertificateManager::Certificate", deletionKeepData},
 	{"AWS::ApiGatewayV2::Route", deletionDefault},
 	{"AWS::ApiGatewayV2::Integration", deletionDefault},
 	{"AWS::Lambda::Permission", deletionDefault},
