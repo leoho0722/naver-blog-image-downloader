@@ -52,7 +52,7 @@ tests:
 
 不符合任何路由的路徑 SHALL 由 `*` 路由在 `PublicLayout` 裡顯示 `NotFoundPage`。
 
-`/app` 與 `/intro/` 開頭的路徑 SHALL 只有轉址，不顯示任何頁面；`LandingPage`、`IntroRootPage`、`IntroWebPage` 與 `IntroMobilePage` SHALL NOT 存在。
+`web-legacy-redirects` 列出的舊路徑（例如 `/app` 與 `/intro/web`）SHALL 只有轉址，不顯示任何頁面；沒有列出的路徑仍由 `*` 路由處理。`LandingPage`、`IntroRootPage`、`IntroWebPage` 與 `IntroMobilePage` SHALL NOT 存在。
 
 舊路徑的轉址 SHALL 依 `web-legacy-redirects` 的規定定義。
 
@@ -1202,7 +1202,7 @@ tests:
 
 #### Scenario: 從自訂網域載入網站
 
-<!-- 只能在真實環境驗證，沒有自動化測試。證據：change merge-landing-into-downloader-home 任務 3.2。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change merge-landing-into-downloader-home 任務 3.2（顯示首頁）、serve-web-on-custom-domain 任務 3.2 與 3.3（憑證與資源載入）。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **WHEN** 使用者開啟 `https://naver-blog.leoho.app/`
 - **THEN** 瀏覽器顯示 `HomePage`（首次造訪先顯示歡迎卡），憑證對這個網域有效，網站自己的 JS 與 CSS 都從 `https://naver-blog.leoho.app/assets/` 成功載入
