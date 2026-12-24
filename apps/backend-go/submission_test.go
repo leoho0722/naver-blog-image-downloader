@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
@@ -158,20 +160,22 @@ func TestSubmitAnswersFromJobServiceResult(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	pending := fixtures["new_pending"]
 	claimed := fixtures["claimed"]
-	rejectedDispatch := &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("權限不足")}
-	unknownDispatch := &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("回應遺失")}
+	rejectedDispatch := &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: errors.New("權限不足")}
+	unknownDispatch := &DispatchFailure{Kind: DispatchFailureKindOutcomeUnknown, Cause: errors.New("回應遺失")}
 	createThenConfirm := []JobServiceOperation{JobServiceOperationCreate, JobServiceOperationConfirmDispatch}
 	createThenReject := []JobServiceOperation{JobServiceOperationCreate, JobServiceOperationRejectDispatch}
 	createOnly := []JobServiceOperation{JobServiceOperationCreate}
 	cases := []submissionOutcomeCase{
 		{name: "next dispatch, dispatch confirmed, confirm_dispatch returns accepted", create: createdReply(true, JobSubmissionNextDispatch, pending), confirm: dispatchOutcomeReply(JobSubmissionNextAccepted, claimed), wantStatus: http.StatusAccepted, wantDispatches: 1, wantOperations: createThenConfirm},
 		{name: "next dispatch, dispatch rejected, reject_dispatch returns failed", create: createdReply(true, JobSubmissionNextDispatch, pending), dispatchError: rejectedDispatch, reject: dispatchOutcomeReply(JobSubmissionNextFailed, failedJobWithMessage(pending, wantDispatchRejectedMessage)), wantStatus: http.StatusInternalServerError, wantMessage: wantDispatchRejectedMessage, wantDispatches: 1, wantOperations: createThenReject},
+		{name: "next dispatch for a repeated submission, dispatch rejected", create: createdReply(false, JobSubmissionNextDispatch, pending), dispatchError: rejectedDispatch, wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantDispatches: 1, wantOperations: createOnly},
 		{name: "next dispatch, dispatch outcome unknown", create: createdReply(true, JobSubmissionNextDispatch, pending), dispatchError: unknownDispatch, wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantDispatches: 1, wantOperations: createOnly},
 		{name: "next accepted", create: createdReply(false, JobSubmissionNextAccepted, claimed), wantStatus: http.StatusAccepted, wantOperations: createOnly},
 		{name: "next failed with the timeout explanation", create: createdReply(false, JobSubmissionNextFailed, failedJobWithMessage(pending, wantExpiredJobMessage)), wantStatus: http.StatusInternalServerError, wantMessage: wantExpiredJobMessage, wantOperations: createOnly},
 		{name: "conflict with field blog_url", create: createErrorReply(stubConflictError(JobServiceOperationCreate, ConflictFieldBlogURL)), wantStatus: http.StatusConflict, wantMessage: wantConflictOtherArticleMessage, wantOperations: createOnly},
+		{name: "conflict with a field that Go does not know", create: createErrorReply(stubConflictError(JobServiceOperationCreate, "expires_at")), wantStatus: http.StatusConflict, wantMessage: wantConflictOtherJobMessage, wantOperations: createOnly},
 		{name: "unavailable", create: createErrorReply(stubRuleError(JobServiceOperationCreate, JobServiceErrorCodeUnavailable)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperations: createOnly},
-		{name: "the invocation is throttled", create: createErrorReply(stubCallFailure(JobServiceOperationCreate, CallFailureThrottled)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperations: createOnly},
+		{name: "the invocation is throttled", create: createErrorReply(stubCallFailure(JobServiceOperationCreate, CallFailureKindThrottled)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperations: createOnly},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -196,9 +200,11 @@ func TestSubmitAnswersFromJobServiceResult(t *testing.T) {
 }
 
 // TestSubmitAnswersConflictFromTheFieldThatDiffers 驗證 create 回 conflict 時，依不符的欄位 (field) 決定 409 的說明：
-// parser 不同是「這次送出與先前的請求衝突」，blog_url 不同是「這次送出與先前另一篇文章的請求衝突」；兩種都不派送，
-// 紀錄寫明原因 (綁定其他任務或用於另一篇文章) 與任務 ID。
+// parser 不同是「這次送出與先前的請求衝突」，blog_url 不同是「這次送出與先前另一篇文章的請求衝突」，Go 不認得的欄位用前一種說明；
+// 三種都不派送，也不回可重試的 503，紀錄寫明原因 (綁定其他任務、用於另一篇文章，或不認得的欄位) 與任務 ID；
+// 前兩種是使用端的正常情況，等級是 info，不認得的欄位代表 Go 沒有跟上任務服務，等級是 warn。
 // spectra-scenario: backend-ai-photo-parser / Reject conflicting use of the same request key
+// spectra-scenario: backend-ai-photo-parser / Answer a conflict that names an unknown field
 func TestSubmitAnswersConflictFromTheFieldThatDiffers(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	existing := fixtures["completed"]
@@ -212,9 +218,12 @@ func TestSubmitAnswersConflictFromTheFieldThatDiffers(t *testing.T) {
 		wantMessage string
 		// wantReason 是預期寫進紀錄的 reason。
 		wantReason string
+		// wantLevel 是預期的紀錄等級。
+		wantLevel string
 	}{
-		{name: "parser differs", field: ConflictFieldParser, wantMessage: wantConflictOtherJobMessage, wantReason: "key_bound_to_other_job"},
-		{name: "blog_url differs", field: ConflictFieldBlogURL, wantMessage: wantConflictOtherArticleMessage, wantReason: "key_used_for_other_article"},
+		{name: "parser differs", field: ConflictFieldParser, wantMessage: wantConflictOtherJobMessage, wantReason: "key_bound_to_other_job", wantLevel: "INFO"},
+		{name: "blog_url differs", field: ConflictFieldBlogURL, wantMessage: wantConflictOtherArticleMessage, wantReason: "key_used_for_other_article", wantLevel: "INFO"},
+		{name: "a field that Go does not know differs", field: "expires_at", wantMessage: wantConflictOtherJobMessage, wantReason: "key_conflict_unknown_field", wantLevel: "WARN"},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -227,7 +236,7 @@ func TestSubmitAnswersConflictFromTheFieldThatDiffers(t *testing.T) {
 			if harness.dispatcher.CallCount() != 0 {
 				t.Fatalf("衝突的 Idempotency-Key 不應派送：%d", harness.dispatcher.CallCount())
 			}
-			requireLogRecord(t, harness.logs, map[string]string{"event": "submit_rejected", "reason": testCase.wantReason, "job_id": existing.JobID})
+			requireLogRecord(t, harness.logs, map[string]string{"event": "submit_rejected", "reason": testCase.wantReason, "job_id": existing.JobID, "level": testCase.wantLevel})
 		})
 	}
 }
@@ -367,7 +376,7 @@ func TestUnknownDispatchOutcomeKeepsJobProcessing(t *testing.T) {
 		createdReply(true, JobSubmissionNextDispatch, pending),
 		createdReply(false, JobSubmissionNextDispatch, pending),
 	}
-	harness.dispatcher.err = &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("回應遺失")}
+	harness.dispatcher.err = &DispatchFailure{Kind: DispatchFailureKindOutcomeUnknown, Cause: errors.New("回應遺失")}
 
 	requireErrorBody(t, harness.submit(pending.JobID, pending.BlogURL), http.StatusServiceUnavailable, wantServiceBusyMessage)
 	requireOperations(t, harness.jobService, JobServiceOperationCreate)
@@ -402,7 +411,7 @@ func TestExplicitDispatchRejectionAsksJobServiceToFailTheJob(t *testing.T) {
 			harness := newSubmissionHarness(t)
 			harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
 			harness.jobService.rejectDispatchReplies = []dispatchReply{testCase.reject}
-			harness.dispatcher.err = &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("明確拒絕")}
+			harness.dispatcher.err = &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: errors.New("明確拒絕")}
 
 			response := harness.submit(pending.JobID, pending.BlogURL)
 			if testCase.wantStatus == http.StatusAccepted {
@@ -432,7 +441,7 @@ func TestRetryAfterUnknownDispatchRedispatchesSameJob(t *testing.T) {
 		createdReply(false, JobSubmissionNextDispatch, pending),
 	}
 	harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, claimed)}
-	harness.dispatcher.err = &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("呼叫逾時")}
+	harness.dispatcher.err = &DispatchFailure{Kind: DispatchFailureKindOutcomeUnknown, Cause: errors.New("呼叫逾時")}
 
 	requireErrorBody(t, harness.submit(pending.JobID, pending.BlogURL), http.StatusServiceUnavailable, wantServiceBusyMessage)
 	requireOperations(t, harness.jobService, JobServiceOperationCreate)
@@ -458,8 +467,8 @@ func TestRetryAfterUnknownDispatchRedispatchesSameJob(t *testing.T) {
 
 // TestReplayOfUnconfirmedJobRedispatchesAndClassifiesOutcome 驗證任務服務回報重送的任務還要派送 (created 是 false、next 是 dispatch) 時，
 // 提交入口重新派送同一個任務，並沿用同樣的三類結果：已確認呼叫 confirm_dispatch 回 202、結果不明不呼叫任務服務回 503、
-// 確定拒絕呼叫 reject_dispatch 回 500。
-// spectra-scenario: backend-ai-photo-parser / Report a background dispatch failure
+// 確定拒絕也不呼叫 reject_dispatch，任務維持處理中，回可重試的 503 (先前的派送可能已經送達)，紀錄照實寫 rejected。
+// spectra-scenario: backend-ai-photo-parser / Keep the job when the dispatch of a repeated submission is rejected
 // spectra-scenario: backend-ai-photo-parser / Keep a throttled dispatch retryable
 func TestReplayOfUnconfirmedJobRedispatchesAndClassifiesOutcome(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
@@ -476,24 +485,21 @@ func TestReplayOfUnconfirmedJobRedispatchesAndClassifiesOutcome(t *testing.T) {
 		wantOperations []JobServiceOperation
 	}{
 		{name: "confirmed", wantStatus: http.StatusAccepted, wantOperations: []JobServiceOperation{JobServiceOperationCreate, JobServiceOperationConfirmDispatch}},
-		{name: "unknown outcome", dispatchError: &DispatchFailure{Kind: DispatchOutcomeUnknown, Cause: errors.New("回應遺失")}, wantStatus: http.StatusServiceUnavailable, wantOperations: []JobServiceOperation{JobServiceOperationCreate}},
+		{name: "unknown outcome", dispatchError: &DispatchFailure{Kind: DispatchFailureKindOutcomeUnknown, Cause: errors.New("回應遺失")}, wantStatus: http.StatusServiceUnavailable, wantOperations: []JobServiceOperation{JobServiceOperationCreate}},
 		{name: "unclassified error is unknown", dispatchError: errors.New("無法分類的錯誤"), wantStatus: http.StatusServiceUnavailable, wantOperations: []JobServiceOperation{JobServiceOperationCreate}},
-		{name: "definite rejection", dispatchError: &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("權限不足")}, wantStatus: http.StatusInternalServerError, wantOperations: []JobServiceOperation{JobServiceOperationCreate, JobServiceOperationRejectDispatch}},
+		{name: "definite rejection", dispatchError: &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: errors.New("權限不足")}, wantStatus: http.StatusServiceUnavailable, wantOperations: []JobServiceOperation{JobServiceOperationCreate}},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			harness := newSubmissionHarness(t)
 			harness.jobService.createReplies = []createReply{createdReply(false, JobSubmissionNextDispatch, pending)}
 			harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, claimed)}
-			harness.jobService.rejectDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextFailed, failedJobWithMessage(pending, wantDispatchRejectedMessage))}
 			harness.dispatcher.err = testCase.dispatchError
 
 			response := harness.submit(pending.JobID, pending.BlogURL)
 			switch testCase.wantStatus {
 			case http.StatusAccepted:
 				requireAcceptedBody(t, response, pending.JobID)
-			case http.StatusInternalServerError:
-				requireErrorBody(t, response, http.StatusInternalServerError, wantDispatchRejectedMessage)
 			default:
 				requireErrorBody(t, response, http.StatusServiceUnavailable, wantServiceBusyMessage)
 			}
@@ -503,6 +509,33 @@ func TestReplayOfUnconfirmedJobRedispatchesAndClassifiesOutcome(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRejectedReplayKeepsTheJobAndSucceedsLater 驗證重送時派送被確定拒絕，任務維持處理中：回 503、不呼叫 reject_dispatch，
+// 只寫一筆 failure_kind 是 rejected 的 dispatch_failure (error 等級)，訊息不說任務將失敗，也不寫 submit_rejected；
+// 同一把 key 再送一次、這次派送成功時，照常確認派送並回 202。
+// spectra-scenario: backend-ai-photo-parser / Keep the job when the dispatch of a repeated submission is rejected
+func TestRejectedReplayKeepsTheJobAndSucceedsLater(t *testing.T) {
+	fixtures := loadAIPhotoJobFixtures(t)
+	pending := fixtures["new_pending"]
+	harness := newSubmissionHarness(t)
+	harness.jobService.createReplies = []createReply{createdReply(false, JobSubmissionNextDispatch, pending)}
+	harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
+	harness.dispatcher.err = &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: errors.New("權限不足")}
+
+	requireErrorBody(t, harness.submit(pending.JobID, pending.BlogURL), http.StatusServiceUnavailable, wantServiceBusyMessage)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate)
+	record := requireLogRecord(t, harness.logs, map[string]string{"event": "dispatch_failure", "job_id": pending.JobID, "failure_kind": "rejected", "level": "ERROR"})
+	if message, _ := record["msg"].(string); !strings.Contains(message, "維持處理中") || strings.Contains(message, "保存為失敗") {
+		t.Fatalf("訊息應說明任務維持處理中：%q", message)
+	}
+	if rejected := recordsWithEvent(harness.logs.records(t), "submit_rejected"); len(rejected) != 0 {
+		t.Fatalf("派送沒有被確認時只寫 dispatch_failure：%v", rejected)
+	}
+
+	harness.dispatcher.err = nil
+	requireAcceptedBody(t, harness.submit(pending.JobID, pending.BlogURL), pending.JobID)
+	requireOperations(t, harness.jobService, JobServiceOperationCreate, JobServiceOperationCreate, JobServiceOperationConfirmDispatch)
 }
 
 // TestDispatchOutcomeAnswersFollowTheJobService 驗證派送之後呼叫的 confirm_dispatch 與 reject_dispatch，提交入口都依任務服務的回應處理：
@@ -516,7 +549,7 @@ func TestDispatchOutcomeAnswersFollowTheJobService(t *testing.T) {
 	failed := failedJobWithMessage(pending, failedMessage)
 	confirm := JobServiceOperationConfirmDispatch
 	reject := JobServiceOperationRejectDispatch
-	rejectedDispatch := &DispatchFailure{Kind: DispatchRejected, Cause: errors.New("權限不足")}
+	rejectedDispatch := &DispatchFailure{Kind: DispatchFailureKindRejected, Cause: errors.New("權限不足")}
 	cases := []struct {
 		// name 是子測試名稱，說明這個案例的派送結果與任務服務的回應。
 		name string
@@ -538,11 +571,11 @@ func TestDispatchOutcomeAnswersFollowTheJobService(t *testing.T) {
 		{name: "confirm_dispatch reads a failed job without acceptance records", reply: dispatchOutcomeReply(JobSubmissionNextFailed, failed), wantStatus: http.StatusInternalServerError, wantMessage: failedMessage},
 		{name: "confirm_dispatch reports the job missing", reply: dispatchErrorReply(stubRuleError(confirm, JobServiceErrorCodeNotFound)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantOutcome: "not_found", wantReason: "job_service_rule_error"},
 		{name: "confirm_dispatch is unavailable", reply: dispatchErrorReply(stubRuleError(confirm, JobServiceErrorCodeUnavailable)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantOutcome: "unavailable", wantReason: "job_service_rule_error"},
-		{name: "confirm_dispatch times out", reply: dispatchErrorReply(stubCallFailure(confirm, CallFailureTimeout)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantOutcome: "timeout", wantReason: "job_service_call_failed"},
-		{name: "confirm_dispatch hits a function error", reply: dispatchErrorReply(stubCallFailure(confirm, CallFailureFunctionError)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantOutcome: "function_error", wantReason: "job_service_call_failed"},
+		{name: "confirm_dispatch times out", reply: dispatchErrorReply(stubCallFailure(confirm, CallFailureKindTimeout)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantOutcome: "timeout", wantReason: "job_service_call_failed"},
+		{name: "confirm_dispatch hits a function error", reply: dispatchErrorReply(stubCallFailure(confirm, CallFailureKindFunctionError)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantOutcome: "function_error", wantReason: "job_service_call_failed"},
 		{name: "confirm_dispatch answers with an unexpected next", reply: dispatchOutcomeReply(JobSubmissionNextDispatch, pending), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: confirm, wantReason: "job_service_unexpected_next"},
 		{name: "reject_dispatch finds the job already accepted", dispatchError: rejectedDispatch, reply: dispatchOutcomeReply(JobSubmissionNextAccepted, claimed), wantStatus: http.StatusAccepted},
-		{name: "reject_dispatch is throttled", dispatchError: rejectedDispatch, reply: dispatchErrorReply(stubCallFailure(reject, CallFailureThrottled)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: reject, wantOutcome: "throttled", wantReason: "job_service_call_failed"},
+		{name: "reject_dispatch is throttled", dispatchError: rejectedDispatch, reply: dispatchErrorReply(stubCallFailure(reject, CallFailureKindThrottled)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: reject, wantOutcome: "throttled", wantReason: "job_service_call_failed"},
 		{name: "reject_dispatch reports a bad request", dispatchError: rejectedDispatch, reply: dispatchErrorReply(stubRuleError(reject, JobServiceErrorCodeBadRequest)), wantStatus: http.StatusServiceUnavailable, wantMessage: wantServiceBusyMessage, wantOperation: reject, wantOutcome: "bad_request", wantReason: "job_service_rule_error"},
 	}
 	for _, testCase := range cases {
@@ -609,17 +642,16 @@ func TestSubmitBoundsEveryJobServiceCallByTheOverallTimeLimit(t *testing.T) {
 	claimed := fixtures["claimed"]
 	t.Run("default limit is 25 seconds", func(t *testing.T) {
 		harness := newSubmissionHarness(t)
+		started := time.Now()
 		harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
 		harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, claimed)}
 
 		requireAcceptedBody(t, harness.submit(pending.JobID, pending.BlogURL), pending.JobID)
+		finished := time.Now()
+		// 期限是「提交開始的時間 + 25 秒」，提交開始一定在 started 與 finished 之間，所以機器再慢，期限也一定落在這個範圍。
 		for _, call := range harness.jobService.Calls() {
-			if !call.hasDeadline {
-				t.Fatalf("%s 收到的 context 沒有期限", call.operation)
-			}
-			remaining := call.deadline.Sub(call.startedAt)
-			if remaining > 25*time.Second || remaining < 24*time.Second {
-				t.Fatalf("%s 的期限應是提交開始起算的 25 秒：剩餘 %v", call.operation, remaining)
+			if !call.hasDeadline || call.deadline.Before(started.Add(25*time.Second)) || call.deadline.After(finished.Add(25*time.Second)) {
+				t.Fatalf("%s 的期限應是提交開始起算的 25 秒：deadline=%v started=%v finished=%v", call.operation, call.deadline, started, finished)
 			}
 		}
 	})
@@ -642,35 +674,37 @@ func TestSubmitBoundsEveryJobServiceCallByTheOverallTimeLimit(t *testing.T) {
 
 // TestSubmitGivesLaterCallsOnlyTheRemainingTime 驗證第一個呼叫用掉大部分時間時，下一個呼叫拿到的期限沒有超過剩下的時間：
 // 兩個呼叫共用同一個整體期限，第二個呼叫收到呼叫時，距離期限最多只剩「整體上限減去第一個呼叫花掉的時間」。
-// 測試把整體上限縮短，第一個呼叫真的等一段時間，不必等 25 秒。
+// 整個測試在 testing/synctest 的假時鐘裡執行：等待不花真實時間，經過的時間也不受機器快慢影響，所以剩下的時間可以比對到剛好相等。
 // spectra-scenario: backend-ai-photo-parser / Answer a submission from the job service result
 func TestSubmitGivesLaterCallsOnlyTheRemainingTime(t *testing.T) {
 	const (
-		// overallLimit 是這個測試縮短後的整體時間上限。
-		overallLimit = 400 * time.Millisecond
-		// firstCallDuration 是第一個呼叫 (create) 實際花掉的時間。
-		firstCallDuration = 300 * time.Millisecond
+		// overallLimit 是整體時間上限，和正式的預設值相同。
+		overallLimit = 25 * time.Second
+		// firstCallDuration 是第一個呼叫 (create) 在假時鐘上花掉的時間。
+		firstCallDuration = 14 * time.Second
 	)
-	fixtures := loadAIPhotoJobFixtures(t)
-	pending := fixtures["new_pending"]
-	harness := newSubmissionHarness(t, WithSubmissionTimeLimit(overallLimit))
-	harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
-	harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
-	harness.jobService.onCall = func(_ context.Context, record jobServiceRequestRecord) {
-		if record.operation == JobServiceOperationCreate {
-			time.Sleep(firstCallDuration)
+	synctest.Test(t, func(t *testing.T) {
+		fixtures := loadAIPhotoJobFixtures(t)
+		pending := fixtures["new_pending"]
+		harness := newSubmissionHarness(t)
+		harness.jobService.createReplies = []createReply{createdReply(true, JobSubmissionNextDispatch, pending)}
+		harness.jobService.confirmDispatchReplies = []dispatchReply{dispatchOutcomeReply(JobSubmissionNextAccepted, fixtures["claimed"])}
+		harness.jobService.onCall = func(_ context.Context, record jobServiceRequestRecord) {
+			if record.operation == JobServiceOperationCreate {
+				time.Sleep(firstCallDuration)
+			}
 		}
-	}
 
-	requireAcceptedBody(t, harness.submit(pending.JobID, pending.BlogURL), pending.JobID)
-	create := harness.jobService.CallsOf(JobServiceOperationCreate)[0]
-	confirm := harness.jobService.CallsOf(JobServiceOperationConfirmDispatch)[0]
-	if !create.hasDeadline || !confirm.hasDeadline || !confirm.deadline.Equal(create.deadline) {
-		t.Fatalf("兩個呼叫應共用同一個整體期限：create=%v confirm=%v", create.deadline, confirm.deadline)
-	}
-	if remaining := confirm.deadline.Sub(confirm.startedAt); remaining > overallLimit-firstCallDuration {
-		t.Fatalf("第二個呼叫拿到的期限不可超過剩下的時間：剩餘 %v，上限 %v", remaining, overallLimit-firstCallDuration)
-	}
+		requireAcceptedBody(t, harness.submit(pending.JobID, pending.BlogURL), pending.JobID)
+		create := harness.jobService.CallsOf(JobServiceOperationCreate)[0]
+		confirm := harness.jobService.CallsOf(JobServiceOperationConfirmDispatch)[0]
+		if !create.hasDeadline || !confirm.hasDeadline || !confirm.deadline.Equal(create.deadline) {
+			t.Fatalf("兩個呼叫應共用同一個整體期限：create=%v confirm=%v", create.deadline, confirm.deadline)
+		}
+		if remaining := confirm.deadline.Sub(confirm.startedAt); remaining != overallLimit-firstCallDuration {
+			t.Fatalf("第二個呼叫拿到的期限應剛好是剩下的時間：剩餘 %v，預期 %v", remaining, overallLimit-firstCallDuration)
+		}
+	})
 }
 
 // TestSubmitReturnsRetryable503WhenTheOverallLimitRunsOut 驗證整體時間用完時 (任務服務的呼叫一直等到期限才回逾時)，
@@ -679,7 +713,7 @@ func TestSubmitGivesLaterCallsOnlyTheRemainingTime(t *testing.T) {
 func TestSubmitReturnsRetryable503WhenTheOverallLimitRunsOut(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
 	harness := newSubmissionHarness(t, WithSubmissionTimeLimit(50*time.Millisecond))
-	harness.jobService.createReplies = []createReply{createErrorReply(stubCallFailure(JobServiceOperationCreate, CallFailureTimeout))}
+	harness.jobService.createReplies = []createReply{createErrorReply(stubCallFailure(JobServiceOperationCreate, CallFailureKindTimeout))}
 	// 模擬任務服務一直沒有回應：呼叫等到整體上限用完才結束。
 	harness.jobService.onCall = func(ctx context.Context, _ jobServiceRequestRecord) { <-ctx.Done() }
 

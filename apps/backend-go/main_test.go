@@ -75,9 +75,12 @@ func TestRuntimeHandlerWiresParserSetupFailureIntoSubmitter(t *testing.T) {
 	}
 }
 
-// TestLambdaHandlerDirectErrorsUsePlainLanguage 驗證 Lambda 入口自己回的兩種錯誤（提交入口尚未設定、請求格式無法解讀）
-// 也使用白話說明，不提到 HTTP API 版本等內部用語。
+// TestLambdaHandlerDirectErrorsUsePlainLanguage 驗證 Lambda 入口自己回的兩種錯誤（提交入口尚未設定、事件讀不成請求格式）
+// 也使用白話說明，不提到 HTTP API 版本等內部用語；讀不成請求格式時和其他 400 一樣帶錯誤代碼，並寫一筆 submit_rejected 紀錄，不含事件的內容。
+// 提交入口沒有設定任務服務與派送器，所以真的去呼叫它們時測試會當掉。
+// spectra-scenario: photo-jobs / Name the reason for an event that is not an API Gateway request
 func TestLambdaHandlerDirectErrorsUsePlainLanguage(t *testing.T) {
+	logger, logs := newCapturedLogs()
 	cases := []struct {
 		// name 是子測試名稱，說明這個案例的情況。
 		name string
@@ -89,9 +92,12 @@ func TestLambdaHandlerDirectErrorsUsePlainLanguage(t *testing.T) {
 		wantStatus int
 		// wantMessage 是預期的錯誤說明。
 		wantMessage string
+		// wantRejected 是預期寫進 submit_rejected 紀錄的欄位；nil 代表這個案例不寫紀錄。
+		wantRejected map[string]any
 	}{
 		{name: "submitter missing", handler: &lambdaHandler{}, raw: `{}`, wantStatus: http.StatusServiceUnavailable, wantMessage: serviceBusyMessage},
-		{name: "request unreadable", handler: &lambdaHandler{submitter: &Submitter{}}, raw: `{"headers":"x"}`, wantStatus: http.StatusBadRequest, wantMessage: requestFormatMessage},
+		{name: "request unreadable", handler: &lambdaHandler{submitter: &Submitter{logger: logger}}, raw: `{"headers":"private-header-text"}`, wantStatus: http.StatusBadRequest, wantMessage: requestFormatMessage + "（錯誤代碼：2042）",
+			wantRejected: map[string]any{"level": "WARN", "http_status": 400.0, "reason": "unreadable_event", "error_code": 2042.0, "error_meaning": "事件不是 API Gateway 的請求格式"}},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -111,6 +117,19 @@ func TestLambdaHandlerDirectErrorsUsePlainLanguage(t *testing.T) {
 				t.Fatalf("狀態碼或說明不符：got=%d %q want=%d %q", response.StatusCode, body.Error, testCase.wantStatus, testCase.wantMessage)
 			}
 			requirePlainLanguage(t, response.Body)
+			if testCase.wantRejected == nil {
+				return
+			}
+			rejected := recordsWithEvent(logs.records(t), "submit_rejected")
+			if len(rejected) != 1 {
+				t.Fatalf("應寫一筆 submit_rejected：%s", logs.text())
+			}
+			requireNoSecretsInLogs(t, logs, "private-header-text", "json")
+			for key, want := range testCase.wantRejected {
+				if rejected[0][key] != want {
+					t.Errorf("submit_rejected 的欄位 %q 不符：got=%v want=%v", key, rejected[0][key], want)
+				}
+			}
 		})
 	}
 }

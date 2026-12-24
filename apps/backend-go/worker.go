@@ -37,6 +37,8 @@ const (
 	failureCategoryPhotosUnverifiable = "photos_unverifiable"
 	// failureCategoryModelUnavailable 代表 AI 解析服務暫時無法完成，例如解析器缺少必要依賴，或模型的回應無法使用。
 	failureCategoryModelUnavailable = "model_unavailable"
+	// failureCategoryArticleURLInvalid 代表認領回來的任務，文章網址不是正規化的結果，只有任務資料被改壞時才會發生；沒有開始解析。
+	failureCategoryArticleURLInvalid = "article_url_invalid"
 	// failureCategoryExtractionDeadline 代表解析期限已到，任務以逾時失敗收斂。
 	failureCategoryExtractionDeadline = "extraction_deadline"
 	// failureCategoryOther 代表其餘沒有對應分類的失敗；這類失敗的原因尚未歸類，值得開發者留意。
@@ -326,6 +328,8 @@ func (w *Worker) Handle(ctx context.Context, event WorkerEvent) error {
 	}
 	normalizedURL, normalizeErr := NormalizeBlogURL(claimedJob.BlogURL)
 	if normalizeErr != nil || normalizedURL != claimedJob.BlogURL {
+		// 提交入口只會保存正規化的網址，走到這裡代表任務資料被改壞：不解析，記下分類 (不含網址) 再寫回失敗。
+		logParseFailure(w.logger, jobID, failureCategoryArticleURLInvalid)
 		return w.sendFailure(ctx, claimedJob, claimToken, FailureWithResult(JobResult{Errors: []string{failedJobFallbackMessage}}), ParseDiagnostics{})
 	}
 
@@ -370,7 +374,7 @@ func (w *Worker) claimJob(ctx context.Context, jobID, claimToken, requestID stri
 // 要以同一個認領代號再呼叫一次。沒有錯誤、任務服務依規則回的錯誤與被節流 (這次呼叫沒有執行) 都不用再呼叫。
 func isRepeatableClaimFailure(err error) bool {
 	var callFailure *JobServiceCallFailure
-	return errors.As(err, &callFailure) && callFailure.Kind != CallFailureThrottled
+	return errors.As(err, &callFailure) && callFailure.Kind != CallFailureKindThrottled
 }
 
 // parseBeforeDeadline 在解析期限內呼叫解析器：
@@ -438,7 +442,7 @@ func (w *Worker) publishResult(ctx context.Context, claimedJob Job, claimToken s
 	result = normalizeJobResult(result)
 	err := w.jobService.Complete(ctx, claimedJob.JobID, claimToken, result)
 	var callFailure *JobServiceCallFailure
-	if errors.As(err, &callFailure) && callFailure.Kind == CallFailureRequestTooLarge {
+	if errors.As(err, &callFailure) && callFailure.Kind == CallFailureKindRequestTooLarge {
 		logResultTooLarge(w.logger, claimedJob.JobID, len(result.ImageURLs))
 		return w.sendFailure(ctx, claimedJob, claimToken, FailureWithResult(JobResult{Errors: []string{resultTooLargeMessage}}), diagnostics)
 	}
@@ -493,13 +497,13 @@ func classifyParseFailure(parseErr error) (category, message string) {
 
 // logParseFailure 在解析失敗、任務即將改存為失敗時寫入一筆紀錄，帶任務 ID 與失敗分類代號 (failure_category)。
 // 只記錄分類代號，不記錄底層錯誤文字，避免網址、金鑰或遠端回應內容出現在紀錄裡。
-// 分類為 other (原因尚未歸類) 時等級為 error，其餘已知原因為 warn。沒有 logger 時不寫紀錄。
+// 分類為 other (原因尚未歸類) 或 article_url_invalid (任務資料被改壞) 時等級為 error，都需要開發者查；其餘已知原因為 warn。沒有 logger 時不寫紀錄。
 func logParseFailure(logger *slog.Logger, jobID, category string) {
 	if logger == nil {
 		return
 	}
 	level := slog.LevelWarn
-	if category == failureCategoryOther {
+	if category == failureCategoryOther || category == failureCategoryArticleURLInvalid {
 		level = slog.LevelError
 	}
 	logger.LogAttrs(context.Background(), level, "AI 解析未能完成，任務將保存為失敗",
@@ -521,18 +525,6 @@ func logResultTooLarge(logger *slog.Logger, jobID string, imageCount int) {
 		slog.Int("image_url_count", imageCount),
 		slog.Int("max_request_bytes", maxAsyncRequestBytes),
 	)
-}
-
-// normalizeJobResult 確保結果裡的照片清單與錯誤清單不是 nil，寫成 JSON 時固定是 [] 而不是 null，
-// Python 與 Web 讀取時才不必特別處理。
-func normalizeJobResult(result JobResult) JobResult {
-	if result.ImageURLs == nil {
-		result.ImageURLs = []string{}
-	}
-	if result.Errors == nil {
-		result.Errors = []string{}
-	}
-	return result
 }
 
 // workerEventFromJSON 判斷 Lambda 收到的原始事件是不是背景 worker 事件：有 _worker_type 欄位就是，並回傳解析出的事件；

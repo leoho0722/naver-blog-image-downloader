@@ -33,14 +33,15 @@ const (
 	// logEventJobSummary 是任務進入終態時那一筆合計紀錄的事件名稱。
 	logEventJobSummary = "job_summary"
 	// logEventParserUnavailable 是解析器無法使用時那一筆紀錄的事件名稱；
-	// 任務可能已改為失敗（設定本身有誤），也可能維持處理中等待重送（暫時讀不到金鑰）。
+	// 任務之後會改為失敗（設定本身有誤），或維持處理中等待重送（暫時讀不到金鑰）。
 	logEventParserUnavailable = "parser_unavailable"
 )
 
 // 解析器無法使用時，紀錄訊息依任務的去向分成兩種。
 const (
-	// parserUnavailableFailedMessage 是設定本身有誤、任務已改為失敗時的紀錄訊息。
-	parserUnavailableFailedMessage = "AI 解析器無法使用，任務已改為失敗"
+	// parserUnavailableFailedMessage 是設定本身有誤、任務將改為失敗時的紀錄訊息。這筆紀錄在送出 fail 之前寫，送出失敗時仍留得住原因，
+	// 所以說「將」；任務真的改為失敗要看之後的 job_summary。
+	parserUnavailableFailedMessage = "AI 解析器無法使用，任務將改為失敗"
 	// parserUnavailableRedeliverMessage 是暫時讀不到金鑰、任務維持處理中並等待背景事件重送時的紀錄訊息。
 	parserUnavailableRedeliverMessage = "AI 解析器暫時無法使用，任務維持處理中並等待背景事件重送"
 )
@@ -301,7 +302,7 @@ func logJobSummary(logger *slog.Logger, jobID, terminalStatus string, diagnostic
 
 // logParserUnavailable 在解析器無法使用時，記錄設定錯誤的分類。
 // willRedeliver 為 true 代表暫時性問題：任務維持處理中、等待 Lambda 重送背景事件，紀錄等級為 warn；
-// 為 false 代表設定本身有誤、任務已改為失敗，紀錄等級為 error。
+// 為 false 代表設定本身有誤、任務將改為失敗，紀錄等級為 error；這時在送出 fail 之前寫，送出失敗時仍查得到原因。
 // 只記錄分類，不記錄錯誤文字，避免設定內容出現在紀錄裡。
 func logParserUnavailable(logger *slog.Logger, jobID, category string, willRedeliver bool) {
 	if logger == nil {

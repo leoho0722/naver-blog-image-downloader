@@ -32,7 +32,7 @@ const (
 	apiGatewayTemplateFile = "platform/api-gateway.yaml"
 	// aiParserTemplateFile 是 AI 解析器模板的檔名，內含 Go 函式、執行角色與日誌群組，模型與圖片主機清單直接寫在裡面。
 	aiParserTemplateFile = "ai-parser.yaml"
-	// photoResourcesTemplateFile 是照片服務資源模板的檔名，內含照片函式與打包服務函式兩支 Python 函式 (只有打包服務函式帶有圖片主機清單)。
+	// photoResourcesTemplateFile 是照片服務資源模板的檔名，內含三支 Python 函式：照片函式、打包服務函式與任務服務函式 (只有打包服務函式帶有圖片主機清單)。
 	photoResourcesTemplateFile = "photo-resources.yaml"
 )
 
@@ -54,10 +54,10 @@ const (
 
 // 以下兩個環境變數名稱沒有對應的 Go 常數，所以在這裡各寫一份：Go 程式 (parser.go) 都是以字面值讀取它們。
 const (
-	// modelEnvName 是函式讀取 Anthropic 模型名稱的環境變數。
-	modelEnvName = "ANTHROPIC_MODEL"
-	// imageHostsEnvName 是圖片主機清單 (逗號分隔) 的環境變數名稱：兩份模板的值都必須剛好等於 Go 程式的核准清單 approvedImageHosts (三個主機)。
-	imageHostsEnvName = "IMAGE_HOSTS"
+	// modelEnvironmentName 是函式讀取 Anthropic 模型名稱的環境變數。
+	modelEnvironmentName = "ANTHROPIC_MODEL"
+	// imageHostsEnvironmentName 是圖片主機清單 (逗號分隔) 的環境變數名稱：兩份模板的值都必須剛好等於 Go 程式的核准清單 approvedImageHosts (三個主機)。
+	imageHostsEnvironmentName = "IMAGE_HOSTS"
 )
 
 // jobServiceExportName 是任務服務函式 ARN 的 export 名稱，在 AI 解析器模板裡匯入時的寫法 (Fn::Sub 的樣板字串)：
@@ -327,14 +327,14 @@ func invokePermissionPath(t *testing.T, template yamlNode, permissionID string) 
 	return "/" + strings.Join(segments[3:], "/")
 }
 
-// imageHostsValue 取出函式環境變數 envName (圖片主機清單的環境變數名稱，也就是 imageHostsEnvName) 在模板裡寫的圖片主機清單 (逗號分隔的字面值)。
+// imageHostsValue 取出函式環境變數 environmentName (圖片主機清單的環境變數名稱，也就是 imageHostsEnvironmentName) 在模板裡寫的圖片主機清單 (逗號分隔的字面值)。
 // Go 函式與打包服務函式都沒有開關，兩個環境一律設定，所以值必須直接寫在同一行；
 // 寫成「!If」或其他內建函式 (代表又有條件才設定) 時讓測試失敗；找不到這個名稱 (被刪掉或只有名稱沒有值) 也讓測試失敗。
-func imageHostsValue(t *testing.T, variables yamlNode, envName string) string {
+func imageHostsValue(t *testing.T, variables yamlNode, environmentName string) string {
 	t.Helper()
-	value := variables.scalar(t, envName)
+	value := variables.scalar(t, environmentName)
 	if strings.HasPrefix(value, "!") {
-		t.Fatalf("%s 的 %s 寫成 %q，必須直接寫成圖片主機清單的字面值：兩個函式都沒有開關，不能用 !If 或其他內建函式", variables.path, envName, value)
+		t.Fatalf("%s 的 %s 寫成 %q，必須直接寫成圖片主機清單的字面值：兩個函式都沒有開關，不能用 !If 或其他內建函式", variables.path, environmentName, value)
 	}
 	return unquoteYAMLScalar(value)
 }
@@ -349,10 +349,9 @@ func sortedHosts(csv string) []string {
 	return hosts
 }
 
-// spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
-//
 // TestInfraAIRouteMatchesGoHandler 驗證 API 模板的 AI 路由 (HTTP 方法與路徑)，與 Go 程式受理的方法 (POST) 和路徑 agentPhotoPath 一致，
 // 否則請求進得了 API Gateway，卻會被程式回 404 或 405。
+// spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
 func TestInfraAIRouteMatchesGoHandler(t *testing.T) {
 	template := loadInfraTemplate(t, apiGatewayTemplateFile)
 
@@ -366,10 +365,9 @@ func TestInfraAIRouteMatchesGoHandler(t *testing.T) {
 	}
 }
 
-// spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
-//
 // TestInfraAIInvokePermissionMatchesAgentPhotoPath 驗證 API 模板中，允許 API Gateway 呼叫 Go 函式的權限所指的路徑，
 // 等於 Go 程式處理的路徑 agentPhotoPath，否則 API Gateway 會被拒絕呼叫函式。
+// spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
 func TestInfraAIInvokePermissionMatchesAgentPhotoPath(t *testing.T) {
 	template := loadInfraTemplate(t, apiGatewayTemplateFile)
 
@@ -380,12 +378,11 @@ func TestInfraAIInvokePermissionMatchesAgentPhotoPath(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
-//
 // TestInfraAIResourcesHaveNoSwitch 驗證 AI 路由沒有關閉的開關：API 模板的 AI 路由、整合與呼叫權限都沒有 Condition
 // (兩個環境一律建立)，兩份共用模板 (API 模板與照片服務資源模板) 的有效程式行 (不含整行註解與行尾註解) 也沒有任何地方引用
 // 已移除的參數 EnableAiParser 與條件 AiParserEnabled。打包服務函式的 IMAGE_HOSTS 必須是字面值，由 imageHostsValue 檢查。
 // 求值後兩個環境實際建立的資源，由 infra/contract/shared 檢查。
+// spectra-scenario: infrastructure-environments / Keep Go resources out of the shared templates
 func TestInfraAIResourcesHaveNoSwitch(t *testing.T) {
 	apiGateway := loadInfraTemplate(t, apiGatewayTemplateFile)
 	resources := apiGateway.child(t, "Resources")
@@ -438,27 +435,25 @@ func TestRemovedSwitchesIgnoreTrailingComments(t *testing.T) {
 	}
 }
 
-// spectra-scenario: infrastructure-environments / Change a fixed value through the template
-//
 // TestInfraGoModelMatchesGoPattern 驗證 AI 解析器模板直接寫在 Go 函式環境變數裡的模型名稱，符合 Go 程式實際用來檢查模型名稱的規則 modelNamePattern，
 // 避免有人改了模板裡的模型名稱、部署後才發現程式拒絕它 (函式設定有誤，AI 功能整個無法使用)。
 // 模型名稱是設計上固定的值，不再是模板參數，所以這裡比對的是字面值本身。
+// spectra-scenario: infrastructure-environments / Change a fixed value through the template
 func TestInfraGoModelMatchesGoPattern(t *testing.T) {
 	template := loadInfraTemplate(t, aiParserTemplateFile)
 
-	model := unquoteYAMLScalar(functionEnvironment(t, template, goFunctionID).scalar(t, modelEnvName))
+	model := unquoteYAMLScalar(functionEnvironment(t, template, goFunctionID).scalar(t, modelEnvironmentName))
 
 	if !modelNamePattern.MatchString(model) {
-		t.Errorf("%s 的 %s 是 %q，不符合 Go 程式的 modelNamePattern %q；模型名稱必須直接寫成字面值，並符合這個規則", goFunctionID, modelEnvName, model, modelNamePattern.String())
+		t.Errorf("%s 的 %s 是 %q，不符合 Go 程式的 modelNamePattern %q；模型名稱必須直接寫成字面值，並符合這個規則", goFunctionID, modelEnvironmentName, model, modelNamePattern.String())
 	}
 }
 
+// TestInfraGoFunctionPassesSecretARNAndNoAPIKey 驗證 Go 函式的環境變數只透過 secret ARN 取得金鑰：參照 AnthropicSecretArn 參數的變數名稱，
+// 就是 Go 程式讀取 secret ARN 的環境變數名稱 anthropicSecretARNEnvironmentName，而且函式設定裡沒有直接放金鑰的 ANTHROPIC_API_KEY。
+// 兩個環境共用同一份 AI 解析器模板，所以這個檢查同時適用正式函式 (正式參數檔求值後的檢查在 infra/contract/aiparser)。
 // spectra-scenario: backend-ai-photo-parser / Keep the API key out of the function configuration
 // spectra-scenario: backend-ai-photo-parser / Keep the API key out of the production function configuration
-//
-// TestInfraGoFunctionPassesSecretARNAndNoAPIKey 驗證 Go 函式的環境變數只透過 secret ARN 取得金鑰：參照 AnthropicSecretArn 參數的變數名稱，
-// 就是 Go 程式讀取 secret ARN 的環境變數名稱 anthropicSecretARNEnv，而且函式設定裡沒有直接放金鑰的 ANTHROPIC_API_KEY。
-// 兩個環境共用同一份 AI 解析器模板，所以這個檢查同時適用正式函式 (正式參數檔求值後的檢查在 infra/contract/aiparser)。
 func TestInfraGoFunctionPassesSecretARNAndNoAPIKey(t *testing.T) {
 	template := loadInfraTemplate(t, aiParserTemplateFile)
 	variables := functionEnvironment(t, template, goFunctionID)
@@ -471,23 +466,22 @@ func TestInfraGoFunctionPassesSecretARNAndNoAPIKey(t *testing.T) {
 	}
 
 	if len(secretVariables) != 1 {
-		t.Fatalf("%s 的環境變數中，參照 %s 的變數有 %d 個 (%v)，應該剛好 1 個，名稱是 %q", goFunctionID, secretARNParameterID, len(secretVariables), secretVariables, anthropicSecretARNEnv)
+		t.Fatalf("%s 的環境變數中，參照 %s 的變數有 %d 個 (%v)，應該剛好 1 個，名稱是 %q", goFunctionID, secretARNParameterID, len(secretVariables), secretVariables, anthropicSecretARNEnvironmentName)
 	}
-	if secretVariables[0] != anthropicSecretARNEnv {
-		t.Errorf("%s 的環境變數中，參照 %s 的變數名稱是 %q，但 Go 程式讀取的名稱 anthropicSecretARNEnv 是 %q，兩邊必須一致", goFunctionID, secretARNParameterID, secretVariables[0], anthropicSecretARNEnv)
+	if secretVariables[0] != anthropicSecretARNEnvironmentName {
+		t.Errorf("%s 的環境變數中，參照 %s 的變數名稱是 %q，但 Go 程式讀取的名稱 anthropicSecretARNEnvironmentName 是 %q，兩邊必須一致", goFunctionID, secretARNParameterID, secretVariables[0], anthropicSecretARNEnvironmentName)
 	}
-	if variables.hasKey(anthropicAPIKeyEnv) {
-		t.Errorf("%s 的環境變數不可設定 %s，金鑰只能從 Secrets Manager 讀取", goFunctionID, anthropicAPIKeyEnv)
+	if variables.hasKey(anthropicAPIKeyEnvironmentName) {
+		t.Errorf("%s 的環境變數不可設定 %s，金鑰只能從 Secrets Manager 讀取", goFunctionID, anthropicAPIKeyEnvironmentName)
 	}
 }
 
-// spectra-scenario: backend-ai-photo-parser / Keep the Go template away from the photo bucket
-//
 // TestInfraGoFunctionPassesJobServiceFunctionName 驗證 AI 解析器模板放任務服務函式 ARN 的環境變數名稱，
-// 就是 Go 程式讀取任務服務函式的環境變數名稱 jobServiceFunctionEnvName：
+// 就是 Go 程式讀取任務服務函式的環境變數名稱 jobServiceFunctionEnvironmentName：
 // 找出 Go 函式的環境變數中，值是匯入 ${Environment}-JobServiceFunctionArn 的那一個，剛好一個，而且名稱要和 Go 程式讀取的相同。
 // 兩邊名稱不一致時，函式部署後讀不到任務服務，提交一律回 503、背景工作一律回錯誤。
 // 這裡只核對名稱；匯入的名稱有沒有提供方、角色有沒有呼叫權限，由 infra/contract/aiparser 檢查。
+// spectra-scenario: backend-ai-photo-parser / Keep the Go template away from the photo bucket
 func TestInfraGoFunctionPassesJobServiceFunctionName(t *testing.T) {
 	template := loadInfraTemplate(t, aiParserTemplateFile)
 	variables := functionEnvironment(t, template, goFunctionID)
@@ -508,10 +502,10 @@ func TestInfraGoFunctionPassesJobServiceFunctionName(t *testing.T) {
 	}
 
 	if len(jobServiceVariables) != 1 {
-		t.Fatalf("%s 的環境變數中，匯入 %s 的變數有 %d 個 (%v)，應該剛好 1 個，名稱是 %q", goFunctionID, jobServiceExportName, len(jobServiceVariables), jobServiceVariables, jobServiceFunctionEnvName)
+		t.Fatalf("%s 的環境變數中，匯入 %s 的變數有 %d 個 (%v)，應該剛好 1 個，名稱是 %q", goFunctionID, jobServiceExportName, len(jobServiceVariables), jobServiceVariables, jobServiceFunctionEnvironmentName)
 	}
-	if jobServiceVariables[0] != jobServiceFunctionEnvName {
-		t.Errorf("%s 的環境變數中，匯入 %s 的變數名稱是 %q，但 Go 程式讀取的名稱 jobServiceFunctionEnvName 是 %q，兩邊必須一致", goFunctionID, jobServiceExportName, jobServiceVariables[0], jobServiceFunctionEnvName)
+	if jobServiceVariables[0] != jobServiceFunctionEnvironmentName {
+		t.Errorf("%s 的環境變數中，匯入 %s 的變數名稱是 %q，但 Go 程式讀取的名稱 jobServiceFunctionEnvironmentName 是 %q，兩邊必須一致", goFunctionID, jobServiceExportName, jobServiceVariables[0], jobServiceFunctionEnvironmentName)
 	}
 }
 
@@ -541,15 +535,15 @@ func TestInfraImageHostsMatchGoApprovedList(t *testing.T) {
 
 			variables := functionEnvironment(t, template, c.functionID)
 
-			hosts := imageHostsValue(t, variables, imageHostsEnvName)
+			hosts := imageHostsValue(t, variables, imageHostsEnvironmentName)
 
 			if got := sortedHosts(hosts); !slices.Equal(got, want) {
-				t.Errorf("%s 的 %s 是 %q，但 Go 程式的核准清單 approvedImageHosts 是 %q，兩邊必須一致", c.templateFile, imageHostsEnvName, hosts, want)
+				t.Errorf("%s 的 %s 是 %q，但 Go 程式的核准清單 approvedImageHosts 是 %q，兩邊必須一致", c.templateFile, imageHostsEnvironmentName, hosts, want)
 			}
 
 			// 圖片主機清單只能用 IMAGE_HOSTS 這個名稱：名稱結尾相同但不完全相同的環境變數 (也就是舊名稱) 一律失敗。
 			for _, entry := range variables.entries() {
-				if strings.HasSuffix(entry.key, imageHostsEnvName) && entry.key != imageHostsEnvName {
+				if strings.HasSuffix(entry.key, imageHostsEnvironmentName) && entry.key != imageHostsEnvironmentName {
 					t.Errorf("%s 有環境變數 %s：圖片主機清單只能用 IMAGE_HOSTS 這個名稱，舊名稱已移除", c.templateFile, entry.key)
 				}
 			}

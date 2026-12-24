@@ -42,7 +42,7 @@ func (h *lambdaHandler) Handle(ctx context.Context, raw json.RawMessage) (any, e
 	}
 	var request events.APIGatewayV2HTTPRequest
 	if err := json.Unmarshal(raw, &request); err != nil {
-		return errorResponse(400, requestFormatMessage), nil
+		return h.submitter.rejectUnreadableEvent(), nil
 	}
 	return h.submitter.Handle(ctx, request), nil
 }
@@ -52,7 +52,7 @@ func (h *lambdaHandler) Handle(ctx context.Context, raw json.RawMessage) (any, e
 // AWS 憑證使用 Lambda 執行角色的預設憑證鏈；接著建立任務服務客戶端、Lambda 派送器與 worker (含 AI 解析器，
 // 讀取 secret 暫時失敗時由 worker 在冷卻時間過後自行重讀，不必重新啟動 Lambda)。
 func newRuntimeHandler(ctx context.Context) (*lambdaHandler, error) {
-	jobServiceFunctionName := strings.TrimSpace(os.Getenv(jobServiceFunctionEnvName))
+	jobServiceFunctionName := strings.TrimSpace(os.Getenv(jobServiceFunctionEnvironmentName))
 	if jobServiceFunctionName == "" {
 		return nil, ErrJobServiceFunctionRequired
 	}

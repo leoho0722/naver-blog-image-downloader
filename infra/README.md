@@ -2037,7 +2037,7 @@ filter event = "dispatch_failure"
 
   這兩種紀錄的 `reason` 常是 `deadline_passed` 時，對照打包服務函式的 `Throttles` 指標，確認是不是並行名額被節流、拉長了事件排隊；必要時調長 `PACKAGE_LIFETIME_SECONDS`（合約測試要求它至少比函式的 `Timeout` 長 60 秒）。
 
-- **打包 log 存不進 S3 的次數**：打包本身不受影響，只少一份除錯用的 log。照片函式的日誌群組以 `extraction_log_not_saved` 查同樣的情況。
+- **打包 log 存不進 S3 的次數**：打包本身不受影響，只少一份除錯用的 log，所以只留查詢、不建告警。照片函式的日誌群組以 `extraction_log_not_saved` 查同樣的情況。
 
   ```text
   filter event = "package_log_not_saved"

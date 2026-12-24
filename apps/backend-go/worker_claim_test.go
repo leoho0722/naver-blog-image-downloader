@@ -151,9 +151,9 @@ func TestWorkerAnswersFromJobServiceResult(t *testing.T) {
 		{name: "ready, claim succeeds, extraction passes its deadline", newWorker: readyWith(&waitingParser{}, shortDeadlineClock), claimReplies: []claimReply{claimedReply(shortDeadlineJob)}, wantOperations: []JobServiceOperation{JobServiceOperationClaim, JobServiceOperationFail}, wantTimedOut: true, wantSummaryStatus: "failed"},
 		{name: "ready, claim returns already_claimed", newWorker: readyWith(&countingParser{}, clock), claimReplies: []claimReply{claimErrorReply(stubRuleError(claimOperation, JobServiceErrorCodeAlreadyClaimed))}, wantOperations: []JobServiceOperation{claimOperation}},
 		{name: "ready, claim returns expired", newWorker: readyWith(&countingParser{}, clock), claimReplies: []claimReply{claimErrorReply(stubRuleError(claimOperation, JobServiceErrorCodeExpired))}, wantOperations: []JobServiceOperation{claimOperation}, wantSummaryStatus: "failed"},
-		{name: "ready, the claim invocation is throttled", newWorker: readyWith(&countingParser{}, clock), claimReplies: []claimReply{claimErrorReply(stubCallFailure(claimOperation, CallFailureThrottled))}, wantOperations: []JobServiceOperation{claimOperation}, wantError: true},
-		{name: "ready, claim times out and then succeeds with the same token", newWorker: readyWith(&stateTestParser{result: workerTwoPhotoResult}, clock), claimReplies: []claimReply{claimErrorReply(stubCallFailure(claimOperation, CallFailureTimeout)), claimedReply(claimed)}, wantOperations: []JobServiceOperation{claimOperation, claimOperation, JobServiceOperationComplete}, wantComplete: true, wantSummaryStatus: "completed"},
-		{name: "ready, claim fails with a function error on both calls with the same token", newWorker: readyWith(&countingParser{}, clock), claimReplies: []claimReply{claimErrorReply(stubCallFailure(claimOperation, CallFailureFunctionError))}, wantOperations: []JobServiceOperation{claimOperation, claimOperation}, wantError: true},
+		{name: "ready, the claim invocation is throttled", newWorker: readyWith(&countingParser{}, clock), claimReplies: []claimReply{claimErrorReply(stubCallFailure(claimOperation, CallFailureKindThrottled))}, wantOperations: []JobServiceOperation{claimOperation}, wantError: true},
+		{name: "ready, claim times out and then succeeds with the same token", newWorker: readyWith(&stateTestParser{result: workerTwoPhotoResult}, clock), claimReplies: []claimReply{claimErrorReply(stubCallFailure(claimOperation, CallFailureKindTimeout)), claimedReply(claimed)}, wantOperations: []JobServiceOperation{claimOperation, claimOperation, JobServiceOperationComplete}, wantComplete: true, wantSummaryStatus: "completed"},
+		{name: "ready, claim fails with a function error on both calls with the same token", newWorker: readyWith(&countingParser{}, clock), claimReplies: []claimReply{claimErrorReply(stubCallFailure(claimOperation, CallFailureKindFunctionError))}, wantOperations: []JobServiceOperation{claimOperation, claimOperation}, wantError: true},
 		{name: "permanently invalid parser, claim succeeds", newWorker: func(_ *testing.T, jobService *fakeJobService, logger *slog.Logger) *Worker {
 			return workerWithProductionParser(jobService, clock, nil, errors.New("缺少 AI 設定"), WithWorkerLogger(logger))
 		}, claimReplies: []claimReply{claimedReply(claimed)}, wantOperations: []JobServiceOperation{claimOperation, JobServiceOperationFail}, wantFailMessage: wantParserUnavailableMessage, wantSummaryStatus: "failed"},
@@ -319,7 +319,7 @@ func TestWorkerReturnsErrorWithoutLambdaRequestID(t *testing.T) {
 func TestWorkerRepeatsClaimWithSameTokenAfterUnknownOutcome(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
 	claimed := claimedJobOf(pending, pending.CreatedAt+30)
-	kinds := []CallFailureKind{CallFailureTimeout, CallFailureConnection, CallFailureFunctionError, CallFailureMalformedResponse, CallFailureNotJSONObject}
+	kinds := []CallFailureKind{CallFailureKindTimeout, CallFailureKindConnection, CallFailureKindFunctionError, CallFailureKindMalformedResponse, CallFailureKindNotJSONObject}
 	for _, kind := range kinds {
 		t.Run(string(kind)+" then success", func(t *testing.T) {
 			parser := &countingParser{}
@@ -363,11 +363,11 @@ func TestWorkerDoesNotRepeatThrottledClaim(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
 	parser := &countingParser{}
 	harness := newWorkerHarness(t, parser, fixedClock{now: time.Unix(pending.CreatedAt+30, 0).UTC()}, claimedJobOf(pending, pending.CreatedAt+30))
-	harness.jobService.claimReplies = []claimReply{claimErrorReply(stubCallFailure(JobServiceOperationClaim, CallFailureThrottled))}
+	harness.jobService.claimReplies = []claimReply{claimErrorReply(stubCallFailure(JobServiceOperationClaim, CallFailureKindThrottled))}
 
 	err := harness.handle(pending.JobID)
 	var callFailure *JobServiceCallFailure
-	if !errors.As(err, &callFailure) || callFailure.Kind != CallFailureThrottled {
+	if !errors.As(err, &callFailure) || callFailure.Kind != CallFailureKindThrottled {
 		t.Fatalf("被節流應回傳錯誤：%v", err)
 	}
 	requireOperations(t, harness.jobService, JobServiceOperationClaim)
@@ -449,16 +449,16 @@ func TestWorkerReturnsErrorAndNoSummaryWhenResultCannotBeSent(t *testing.T) {
 		wantOperation JobServiceOperation
 	}{
 		{name: "complete is throttled", parser: &countingParser{}, configure: func(jobService *fakeJobService) {
-			jobService.completeReplies = []error{stubCallFailure(JobServiceOperationComplete, CallFailureThrottled)}
+			jobService.completeReplies = []error{stubCallFailure(JobServiceOperationComplete, CallFailureKindThrottled)}
 		}, wantOperation: JobServiceOperationComplete},
 		{name: "complete fails to invoke", parser: &countingParser{}, configure: func(jobService *fakeJobService) {
-			jobService.completeReplies = []error{stubCallFailure(JobServiceOperationComplete, CallFailureInvokeError)}
+			jobService.completeReplies = []error{stubCallFailure(JobServiceOperationComplete, CallFailureKindInvokeError)}
 		}, wantOperation: JobServiceOperationComplete},
 		{name: "fail after a parse error fails to invoke", parser: errorReturningParser{err: errArticleRead}, configure: func(jobService *fakeJobService) {
-			jobService.failReplies = []error{stubCallFailure(JobServiceOperationFail, CallFailureConnection)}
+			jobService.failReplies = []error{stubCallFailure(JobServiceOperationFail, CallFailureKindConnection)}
 		}, wantOperation: JobServiceOperationFail},
 		{name: "fail after the deadline fails to invoke", parser: errorReturningParser{err: errExtractionDeadline}, configure: func(jobService *fakeJobService) {
-			jobService.failReplies = []error{stubCallFailure(JobServiceOperationFail, CallFailureTimeout)}
+			jobService.failReplies = []error{stubCallFailure(JobServiceOperationFail, CallFailureKindTimeout)}
 		}, wantOperation: JobServiceOperationFail},
 	}
 	for _, testCase := range cases {
@@ -479,8 +479,9 @@ func TestWorkerReturnsErrorAndNoSummaryWhenResultCannotBeSent(t *testing.T) {
 }
 
 // TestWorkerFailsJobWhenClaimedArticleURLIsNotNormalized 驗證認領回來的文章網址不是 NormalizeBlogURL 的結果 (只有資料被改壞時才會發生) 時，
-// worker 不解析，送 fail，結果只有通用的失敗說明，不含網址。
+// worker 不解析，送 fail，結果只有通用的失敗說明，不含網址；另寫一筆 error 等級的 parse_failed，分類是 article_url_invalid，紀錄也不含網址。
 // spectra-scenario: backend-ai-photo-parser / Run a worker through the job service
+// spectra-scenario: backend-ai-photo-parser / Record a claimed job whose article URL is not normalized
 func TestWorkerFailsJobWhenClaimedArticleURLIsNotNormalized(t *testing.T) {
 	pending := loadAIPhotoJobFixtures(t)["new_pending"]
 	for _, blogURL := range []string{"https://m.blog.naver.com/fixture-user/225000000001", "https://example.com/not-a-naver-article", ""} {
@@ -498,7 +499,11 @@ func TestWorkerFailsJobWhenClaimedArticleURLIsNotNormalized(t *testing.T) {
 			if parser.calls.Load() != 0 || fail.timedOut || fail.result == nil || !reflect.DeepEqual(fail.result.Errors, []string{wantFailedFallbackMessage}) {
 				t.Fatalf("應不解析並送出通用的失敗說明：parser=%d fail=%+v", parser.calls.Load(), fail)
 			}
+			requireOneParseFailureRecord(t, harness.logs, pending.JobID, "article_url_invalid", "ERROR")
 			requireOneSummary(t, harness.logs, pending.JobID, "failed")
+			if blogURL != "" {
+				requireNoSecretsInLogs(t, harness.logs, blogURL)
+			}
 		})
 	}
 }
@@ -524,8 +529,9 @@ type oversizedResultCase struct {
 // TestWorkerSendsFailWhenCompleteRequestIsLargerThan256KiB 驗證 complete 的請求內容 (實際送出的 JSON) 剛好 256 KiB 時仍送 complete，
 // 多 1 個位元組就改送 fail，說明是 resultTooLargeMessage，並寫一筆 result_too_large 紀錄 (帶任務 ID、照片數量與大小上限)；
 // 兩種情況事件都正常結束，任務合計紀錄的狀態分別是 completed 與 failed。這個測試用真正的任務服務客戶端接 Lambda 用戶端替身，
-// 才看得到實際送出的請求內容。
+// 才看得到實際送出的請求內容；沒有送出的 complete 記一筆 warn 的 job_service_call，改送的 fail 記一筆 info。
 // spectra-scenario: backend-ai-photo-parser / Run a worker through the job service
+// spectra-scenario: backend-ai-photo-parser / Record a result too large to send as a warning
 func TestWorkerSendsFailWhenCompleteRequestIsLargerThan256KiB(t *testing.T) {
 	// maxRequestBytes 是非同步呼叫的請求大小上限 256 KiB，以位元組計。
 	const maxRequestBytes = 262144
@@ -618,6 +624,14 @@ func TestWorkerSendsFailWhenCompleteRequestIsLargerThan256KiB(t *testing.T) {
 				numberField(t, tooLarge[0], "image_url_count") != 1 || numberField(t, tooLarge[0], "max_request_bytes") != maxRequestBytes {
 				t.Fatalf("應記錄一筆帶任務 ID、照片數量與大小上限的 warn 紀錄：%s", logs.text())
 			}
+			// 依呼叫順序：認領成功、沒有送出的 complete、改送的 fail
+			calls := make([]string, 0)
+			for _, record := range recordsWithEvent(logs.records(t), "job_service_call") {
+				calls = append(calls, fmt.Sprintf("%v %v %v", record["op"], record["outcome"], record["level"]))
+			}
+			if want := []string{"claim ok INFO", "complete request_too_large WARN", "fail queued INFO"}; !reflect.DeepEqual(calls, want) {
+				t.Fatalf("任務服務呼叫的紀錄不符：got=%v want=%v", calls, want)
+			}
 			requireNoSecretsInLogs(t, logs, strings.Repeat("a", 64))
 		})
 	}
@@ -689,7 +703,7 @@ func TestWorkerFailsClaimedJobWhenParserSetupIsPermanentlyInvalid(t *testing.T) 
 	// 紀錄只含設定錯誤的分類，不含設定錯誤的內容。
 	unavailable := recordsWithEvent(logs.records(t), "parser_unavailable")
 	if len(unavailable) == 1 && (unavailable[0]["level"] != "ERROR" || unavailable[0]["msg"] != parserUnavailableFailedMessage) {
-		t.Errorf("設定錯誤的紀錄應為 error 且說明任務已改為失敗：level=%v msg=%v", unavailable[0]["level"], unavailable[0]["msg"])
+		t.Errorf("設定錯誤的紀錄應為 error 且說明任務將改為失敗：level=%v msg=%v", unavailable[0]["level"], unavailable[0]["msg"])
 	}
 	if len(unavailable) != 1 || unavailable[0]["job_id"] != pending.JobID || unavailable[0]["config_error"] != "invalid_model" {
 		t.Fatalf("應記錄一筆帶任務 ID 與設定錯誤分類的紀錄：%s", logs.text())
@@ -811,7 +825,7 @@ func TestWorkerRedeliversJobAfterTransientSecretReadFailure(t *testing.T) {
 	if len(unavailable) != 1 || unavailable[0]["job_id"] != pending.JobID || unavailable[0]["config_error"] != "secret_read_failed" {
 		t.Fatalf("紀錄應帶任務 ID 與暫時性分類 secret_read_failed：%s", logs.text())
 	}
-	// 任務沒有失敗，紀錄要說明「維持處理中、等待重送」，等級為 warn，不能寫成「已改為失敗」
+	// 任務沒有失敗，紀錄要說明「維持處理中、等待重送」，等級為 warn，不能寫成「將改為失敗」
 	if unavailable[0]["level"] != "WARN" || unavailable[0]["msg"] != parserUnavailableRedeliverMessage {
 		t.Fatalf("暫時性錯誤的紀錄應為 warn 且說明任務等待重送：level=%v msg=%v", unavailable[0]["level"], unavailable[0]["msg"])
 	}
@@ -892,9 +906,9 @@ func TestWorkerFailsJobWhenSecretAccessDeniedWithoutRereading(t *testing.T) {
 	if len(unavailable) != 1 || unavailable[0]["job_id"] != pending.JobID || unavailable[0]["config_error"] != secretDeniedTestCategory {
 		t.Fatalf("紀錄應帶任務 ID 與永久性分類 %s：%s", secretDeniedTestCategory, logs.text())
 	}
-	// 任務已改為失敗，紀錄等級為 error，說明任務已改為失敗，不是「等待重送」。
+	// 任務將改為失敗，紀錄等級為 error，說明任務將改為失敗，不是「等待重送」。
 	if unavailable[0]["level"] != "ERROR" || unavailable[0]["msg"] != parserUnavailableFailedMessage {
-		t.Fatalf("永久性錯誤的紀錄應為 error 且說明任務已改為失敗：level=%v msg=%v", unavailable[0]["level"], unavailable[0]["msg"])
+		t.Fatalf("永久性錯誤的紀錄應為 error 且說明任務將改為失敗：level=%v msg=%v", unavailable[0]["level"], unavailable[0]["msg"])
 	}
 	requireOneSummary(t, logs, pending.JobID, "failed")
 	requireNoSecretsInLogs(t, logs, secretDeniedTestErrorMessage, secretDeniedTestLeakedRoleName, testSecretAPIKey)
