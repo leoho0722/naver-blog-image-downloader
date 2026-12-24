@@ -1,0 +1,159 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: 網站主機的部署權限 (naver-web-account-bootstrap)：附加到正式執行角色的網站政策，以及發布網站檔案的角色。由本機部署，不由 CD 部署。
+
+# 和 infra/account-bootstrap.yaml 分開，是因為那份模板已經接近直接送出模板的上限 (51,200 位元組)。
+# 必須先有 naver-account-bootstrap：這裡把政策附加到它建立的正式執行角色 naver-cfn-exec-prod。
+# 帳號 ID 與 partition 一律用虛擬參數組成，不寫死。
+#
+# 每個 CloudFront 動作能不能限定範圍，以 AWS 的服務授權參考 (Service Authorization Reference) 為準：
+#   - 函式：建立時不能限定名稱，只能要求標籤；其他動作以名稱前綴限定。
+#   - distribution：ARN 只有隨機 ID，以標籤 Component=prod-web-hosting 限定。
+#   - 存取控制 (origin access control)：ARN 只有隨機 ID，也不支援標籤，無法限定。
+
+Parameters:
+  GitHubSubjectPrefix:
+    Type: String
+    Description: GitHub OIDC sub 的不可變前綴 (擁有者與 repo 都帶數字 ID)，必須和 naver-account-bootstrap 相同。
+    AllowedPattern: '^repo:[A-Za-z0-9-]{1,39}@[0-9]{1,20}/[A-Za-z0-9._-]{1,100}@[0-9]{1,20}$'
+    ConstraintDescription: 必須是 repo:<擁有者>@<擁有者 ID>/<repo>@<repo ID> 的不可變格式。
+
+Resources:
+  # ------------
+  # 網站政策 naver-cfn-exec-prod-web：CloudFormation 建立與更新 prod-web-hosting 時需要的權限，附加到既有的正式執行角色。
+  # 只能管理網站的 bucket 本身與 CloudFront 資源；不能讀寫 bucket 裡的檔案，上傳由下面的發布角色負責。
+  # ------------
+  WebExecutionPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      ManagedPolicyName: naver-cfn-exec-prod-web
+      # IAM 的 Description 只接受 Latin-1 字元，故用英文；中文：讓正式執行角色管理網站主機，不含網站檔案。
+      Description: Lets the production execution role manage the web hosting bucket and CloudFront resources, not the site files.
+      Roles:
+        - naver-cfn-exec-prod
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # 網站 bucket：都是 bucket 本身的設定類動作，沒有任何讀寫物件的動作。
+          - Sid: ManageSiteBucket
+            Effect: Allow
+            Action:
+              - s3:CreateBucket
+              - s3:DeleteBucket
+              - s3:ListBucket
+              - s3:PutBucketVersioning
+              - s3:PutBucketTagging
+              - s3:PutBucketPublicAccessBlock
+              - s3:PutBucketOwnershipControls
+              - s3:PutEncryptionConfiguration
+              - s3:PutLifecycleConfiguration
+              - s3:PutBucketPolicy
+              - s3:DeleteBucketPolicy
+              - s3:GetBucket*
+              - s3:Get*Configuration
+            Resource: !Sub arn:${AWS::Partition}:s3:::prod-web-hosting-*
+          # 建立函式與 distribution：這兩個動作不能限定資源，所以要求請求帶上網站的標籤。
+          - Sid: CreateTaggedSiteResources
+            Effect: Allow
+            Action:
+              - cloudfront:CreateFunction
+              - cloudfront:CreateDistribution
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestTag/Component: prod-web-hosting
+          # 網站的函式：以名稱前綴限定。
+          - Sid: ManageSiteFunctions
+            Effect: Allow
+            Action:
+              - cloudfront:DescribeFunction
+              - cloudfront:GetFunction
+              - cloudfront:UpdateFunction
+              - cloudfront:PublishFunction
+              - cloudfront:DeleteFunction
+              - cloudfront:ListTagsForResource
+              - cloudfront:TagResource
+              - cloudfront:UntagResource
+            Resource: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:function/prod-web-hosting-*
+          # 建立 distribution 時會同時檢查加標籤的權限，那時資源還沒有標籤，只能檢查請求要加上的標籤值。
+          # 因此這條規則擋不住「替別的 distribution 加上網站標籤」；執行角色只由 CloudFormation 使用，模板都經過 PR 審查。
+          - Sid: TagSiteDistribution
+            Effect: Allow
+            Action: cloudfront:TagResource
+            Resource: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*
+            Condition:
+              StringEquals:
+                aws:RequestTag/Component: prod-web-hosting
+          # 網站的 distribution：只能操作已經有網站標籤的。
+          - Sid: ManageSiteDistribution
+            Effect: Allow
+            Action:
+              - cloudfront:GetDistribution
+              - cloudfront:GetDistributionConfig
+              - cloudfront:UpdateDistribution
+              - cloudfront:DeleteDistribution
+              - cloudfront:ListTagsForResource
+              - cloudfront:UntagResource
+            Resource: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/Component: prod-web-hosting
+          # 建立存取控制：不能限定資源，也不支援標籤，所以沒有條件。
+          - Sid: CreateOriginAccessControl
+            Effect: Allow
+            Action: cloudfront:CreateOriginAccessControl
+            Resource: "*"
+          # 管理存取控制：ARN 只有建立時隨機產生的 ID，也不支援標籤，所以涵蓋帳戶內所有的存取控制。
+          - Sid: ManageOriginAccessControls
+            Effect: Allow
+            Action:
+              - cloudfront:GetOriginAccessControl
+              - cloudfront:GetOriginAccessControlConfig
+              - cloudfront:UpdateOriginAccessControl
+              - cloudfront:DeleteOriginAccessControl
+            Resource: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:origin-access-control/*
+
+  # ------------
+  # 發布角色 naver-publish-prod-web：GitHub Actions 發布網站時使用，信任條件和正式部署角色 naver-deploy-prod 相同。
+  # 只能查網站 stack 的輸出 (取得 bucket 名稱)，以及列出、讀取、寫入網站檔案；不能刪除檔案，也不能改 bucket、CloudFront 或任何 stack。
+  # ------------
+  WebPublishRole:
+    Type: AWS::IAM::Role
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      RoleName: naver-publish-prod-web
+      # 中文：GitHub Actions 以 OIDC 取得的網站發布角色，只能上傳網站檔案。
+      Description: Site publishing role assumed by GitHub Actions through OIDC; uploads web files only.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                "token.actions.githubusercontent.com:sub": !Sub ${GitHubSubjectPrefix}:environment:production
+      Policies:
+        - PolicyName: WebPublishPermissions
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # 從 stack 的輸出 SiteBucketName 取得 bucket 名稱。
+              - Sid: ReadWebHostingOutputs
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/prod-web-hosting/*
+              - Sid: ListSiteFiles
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::prod-web-hosting-*
+              - Sid: ReadAndWriteSiteFiles
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::prod-web-hosting-*/*

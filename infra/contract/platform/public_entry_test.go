@@ -8,7 +8,7 @@ import (
 
 // spectra-scenario: infrastructure-environments / Define no public function URL in the templates
 //
-// TestPlatformTemplatesDefineNoPublicEntryPoints 確認平台資料夾的兩份模板 (api-gateway 與 photo-storage) 都沒有公開入口：
+// TestPlatformTemplatesDefineNoPublicEntryPoints 確認平台資料夾裡 api-gateway 與 photo-storage 兩份模板都沒有公開入口 (網站主機模板沒有 Lambda 與 API 路由，不在這裡檢查)：
 // 以正式參數檔求值時 (本變更要求的情境)，實際會建立的資源不含 AWS::Lambda::Url、Principal 為 * 的 AWS::Lambda::Permission，
 // 也不含 RouteKey 以「ANY 」開頭或等於 $default 的路由；以測試參數檔求值時也檢查一次。
 // 另外不論條件是否成立，模板裡「宣告的」每個資源都檢查一次：不能把公開入口藏在關閉的開關後面再靠參數檔打開。

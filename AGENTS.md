@@ -43,7 +43,7 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 - `apps/backend/` — Python AWS Lambda（詳見 [apps/backend/CLAUDE.md](apps/backend/CLAUDE.md)）
 - `apps/backend-go/` — Go AWS Lambda（AI 解析器，詳見 [apps/backend-go/CLAUDE.md](apps/backend-go/CLAUDE.md)）
 - `apps/web/` — Vite + React 19 + TypeScript Web app（詳見 [apps/web/CLAUDE.md](apps/web/CLAUDE.md)）
-- `infra/platform/` — 照片 bucket 與 API Gateway 的 CloudFormation 模板（platform）；其他元件的模板也在 `infra/`，部署與回復程序見 [infra/README.md](infra/README.md)
+- `infra/platform/` — 照片 bucket、API Gateway 與網站主機（CloudFront）的 CloudFormation 模板（platform）；其他元件的模板也在 `infra/`，部署與回復程序見 [infra/README.md](infra/README.md)
 
 行動版 App（Flutter iOS/Android）已停止維護並自 repo 移除，最後一版保存在 `mobile-v1.6.1` tag。
 

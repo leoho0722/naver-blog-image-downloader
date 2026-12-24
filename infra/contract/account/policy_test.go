@@ -48,7 +48,7 @@ const (
 	testPythonEcrRepositoryID = "TestPythonEcrRepository"
 )
 
-// bootstrap 是載入後的帳戶基礎模板與它的參數檔，測試用它把 !Sub、!Ref、!GetAtt 展開成純文字後再做斷言。
+// bootstrap 是載入後的帳戶層級模板 (帳戶基礎或網站部署權限) 與它的參數檔，測試用它把 !Sub、!Ref、!GetAtt 展開成純文字後再做斷言。
 type bootstrap struct {
 	// tpl 是解析後的模板，各區段都保留 yaml.Node。
 	tpl *contract.Template
@@ -61,21 +61,28 @@ type bootstrap struct {
 // loadBootstrap 載入帳戶基礎模板與參數檔，載入失敗時讓測試立刻失敗。
 func loadBootstrap(t *testing.T) *bootstrap {
 	t.Helper()
-	templatePath, err := contract.RepoPath(AccountBootstrapTemplate)
+	return loadBootstrapFiles(t, AccountBootstrapTemplate, accountParameterFile)
+}
+
+// loadBootstrapFiles 載入指定的模板與參數檔 (都是以 repo 根目錄起算的路徑)，載入失敗時讓測試立刻失敗；
+// 帳戶基礎模板與網站部署權限模板共用同一套展開與政策模擬。
+func loadBootstrapFiles(t *testing.T, templateFile, parameterFile string) *bootstrap {
+	t.Helper()
+	templatePath, err := contract.RepoPath(templateFile)
 	if err != nil {
-		t.Fatalf("找不到帳戶基礎模板的路徑：%v", err)
+		t.Fatalf("找不到模板 %s 的路徑：%v", templateFile, err)
 	}
 	tpl, err := contract.LoadTemplate(templatePath)
 	if err != nil {
-		t.Fatalf("載入帳戶基礎模板失敗：%v", err)
+		t.Fatalf("載入模板 %s 失敗：%v", templateFile, err)
 	}
-	parameterPath, err := contract.RepoPath(accountParameterFile)
+	parameterPath, err := contract.RepoPath(parameterFile)
 	if err != nil {
-		t.Fatalf("找不到帳戶基礎參數檔的路徑：%v", err)
+		t.Fatalf("找不到參數檔 %s 的路徑：%v", parameterFile, err)
 	}
 	params, err := contract.LoadParameterFile(parameterPath)
 	if err != nil {
-		t.Fatalf("載入帳戶基礎參數檔失敗：%v", err)
+		t.Fatalf("載入參數檔 %s 失敗：%v", parameterFile, err)
 	}
 	return &bootstrap{tpl: tpl, params: params, templatePath: templatePath}
 }
