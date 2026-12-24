@@ -797,7 +797,7 @@ workflow 層級權限是 `{}`，各 job 只宣告自己需要的權限，三個 
 - 重跑只適用版號還沒有 tag 的 run：tag 已存在時（例如 `release` 已成功），重跑會因 tag 已存在而略過，不會部署任何東西，所以**不能當成回復方式**。已經上線的網站要再修正（包含回復成舊內容）時，修正後 bump 版號，經 PR 合併，由 Web CD 部署。
 - 接線錯誤（例如漏傳 secret、輸入名稱打錯）：重跑沿用原本那次執行的 workflow 檔（巢狀呼叫的 `./.github/workflows/...` 也取自同一個 commit），把修正合併到 `main` 之後重跑舊的 run 仍會用錯誤的接線，要讓含修正的 commit 觸發新的 Web CD run。Web CD 由 Web CI 觸發，而 Web CI 只在 `apps/web/**`、`contracts/job/**` 或 `web-ci.yml` 變動時執行，所以只改 `web-cd.yml`、`deploy-pages.yml` 或 `release-component.yml` 的修正，合併後不會自動觸發 Web CD：要在同一個 PR 一併放進會觸發 Web CI 的變動（例如 bump 版號），或等下一個改到 `apps/web/**` 或 `contracts/job/**` 的 commit 合併，它的 Web CD run 才會載入修正。版號還沒有 tag 時不必再 bump，新的 run 照常通過版號關卡、部署並建立 tag；`release` 失敗而網站已更新的情況，新的 run 會以修正 commit 再部署一次相同的網站內容，tag 建在修正 commit 上。
 
-**網站的路徑前綴要和 Pages 的網域設定一致**：Web 1.11.0 起，`deploy-pages.yml` 的 `VITE_BASE_PATH` 是 `/`，只適用於自訂網域 `naver-blog.leoho.app`（repo 的 Settings → Pages）。只清掉自訂網域，舊網址 `https://leoho0722.github.io/naver-blog-image-downloader/` 會載入不到 JS 與 CSS。要退回舊網址時：正式 API 要先允許 `https://leoho0722.github.io`，再清掉自訂網域，並把 `VITE_BASE_PATH` 與看守測試的 `deployPagesBasePath` 改回 `/naver-blog-image-downloader/`、bump `apps/web/package.json` 後由 Web CD 部署。
+**網站的路徑前綴要和 Pages 的網域設定一致**：Web 1.11.0 起，`deploy-pages.yml` 的 `VITE_BASE_PATH` 是 `/`，只適用於自訂網域 `naver-blog.leoho.app`（repo 的 Settings → Pages）。只清掉自訂網域，舊網址 `https://leoho0722.github.io/naver-blog-image-downloader/` 會載入不到 JS 與 CSS。要退回舊網址時：正式 API 要先同時允許 `https://leoho0722.github.io`（模板與測試的寫法參考 `platform-v1.4.0`，並把它從測試的 `refusedOrigins` 移除），再清掉自訂網域，並把 `VITE_BASE_PATH` 與看守測試的 `deployPagesBasePath` 改回 `/naver-blog-image-downloader/`、bump `apps/web/package.json` 後由 Web CD 部署。
 
 **建置網站用的 `VITE_API_BASE_URL` 與 `VITE_API_STAGE` 是 repo 的 secret**：`pages` job 以指名方式傳入 `deploy-pages.yml`（不使用 `secrets: inherit`，發版用的 `LKAI_*` 不會交給建置網站的程式）。它們不在 repo 裡，部署內容的比對看不到，改了 secret 也不會觸發任何 run：**改了這兩個 secret 要重新發版（bump 版號，經 PR 合併）才會生效**，已發布的版號重跑會因為 tag 已存在而略過，不會用新的值重新建置。`deploy-pages.yml` 把兩個 secret 宣告成必填，但 `required: true` 只檢查有沒有傳入、不檢查值（repo 的 secret 沒有設定時傳入的是空字串），所以 build job 在安裝套件之前以 `Require API settings` 步驟確認兩者都有值：缺任何一個就失敗，錯誤訊息只列缺少的名稱，不建置、不部署、不建立 tag。設定好之後到那次 Web CD 的 run 頁面選「Re-run all jobs」即可（這時版號還沒有 tag）。
 
@@ -1484,7 +1484,7 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
    - 程式：把 #184 刪掉的 `apps/backend/tests/test_photo_submission_forward.py` 加回來並通過（它用到的 `flow_wiring.py` 也是 #184 改的，要一起處理），它驗證照片函式會把 `POST /api/photos` 轉送給任務服務。
    - 合約測試：`infra/contract/shared/photo_resources_test.go` 也要跟著改回。現在的測試不允許照片函式有 S3 權限、呼叫自己或打包服務，也不允許 `PythonFunctionArn` 輸出，只改模板 CI 不會通過。
    - 合併前先在測試環境演練（做法見「改模板的 PR：演練與預覽」）。
-2. 把 `prod-api-gateway` 回復到 `platform-v1.3.0`，並在它的模板加上 `DependsOn`（做法見「平台的緊急回復」），提交才會回到照片函式。第 1 步還沒做就回復平台，會因為匯入不到 `PythonFunctionArn` 而失敗。`main` 也要跟著回到同樣的狀態，否則下一次平台發版會把 `POST /api/photos` 接回任務服務：這要把平台 1.3.1 的 PR（#182）改掉的模板和路由的合約測試一起改回去（合約測試只認得任務服務、打包服務與 Go 三個 export，只改模板 CI 不會通過），但保留 `DependsOn` 與它的測試；它同樣不能直接 revert（2026-12-21 試過，`api_gateway_test.go`、`exports_test.go` 與 `VERSION` 會衝突）。
+2. 把 `prod-api-gateway` 回復到 `platform-v1.3.0`，並在它的模板加上 `DependsOn`、把正式的 `CorsAllowOrigin` 改成 `https://naver-blog.leoho.app`（做法見「平台的緊急回復」），提交才會回到照片函式。第 1 步還沒做就回復平台，會因為匯入不到 `PythonFunctionArn` 而失敗。`main` 也要跟著回到同樣的狀態，否則下一次平台發版會把 `POST /api/photos` 接回任務服務：這要把平台 1.3.1 的 PR（#182）改掉的模板和路由的合約測試一起改回去（合約測試只認得任務服務、打包服務與 Go 三個 export，只改模板 CI 不會通過），但保留 `DependsOn`、現在的 CORS 來源與它們的測試；它同樣不能直接 revert（2026-12-21 試過，`api_gateway_test.go`、`exports_test.go` 與 `VERSION` 會衝突）。
 3. 最後才回復 Python。前兩步做完後，上表 Python 的第 1、2 個理由不再成立，但第 3 個仍然成立，所以不能早於 `backend-v2.3.2`。
 
 ### 標準回復
@@ -1637,7 +1637,7 @@ git diff <要退回的 tag> <最新的 platform-v tag> -- infra/platform/api-gat
 
 之後的平台版本改了這兩份模板的內容時，更新或刪掉這兩點。
 
-回復 `prod-api-gateway`。只有照「回復的下限」的三步回到後端 3.0.0 以前時，才會用到 `platform-v1.3.0`；它的模板沒有 `PhotosIntegration` 的 `DependsOn: PhotosInvokePermission`，要在取出模板之後、部署之前加上（指令會暫停，讓你修改），否則整合可能比照片函式的新權限先切回去，那幾秒的提交會失敗（見「要分多個 PR 上線的變更」）：
+回復 `prod-api-gateway`。只有照「回復的下限」的三步回到後端 3.0.0 以前時，才會用到 `platform-v1.3.0`；它的模板沒有 `PhotosIntegration` 的 `DependsOn: PhotosInvokePermission`，要在取出模板之後、部署之前加上（指令會暫停，讓你修改），否則整合可能比照片函式的新權限先切回去，那幾秒的提交會失敗（見「要分多個 PR 上線的變更」）。它的正式 `CorsAllowOrigin` 也還是舊網址，要一起改成 `https://naver-blog.leoho.app`，否則網站的請求全部被 CORS 擋下：
 
 ```bash
 # 假設已設定 AWS_PROFILE、AWS_REGION、AWS_ACCOUNT_ID、PROD_EXEC_ROLE_ARN（見「緊急回復（Python）」的第一個區塊）
@@ -1647,8 +1647,9 @@ PLATFORM_TAG="<前一個 platform-v tag>"
 (
   set -euo pipefail
   # 還沒填 tag、填到別條發版線的 tag，或版本太舊時，在這裡就停下
-  { [[ "$PLATFORM_TAG" == platform-v* ]] && git merge-base --is-ancestor platform-v1.3.0 "$PLATFORM_TAG"; } \
-    || { echo "PLATFORM_TAG 要填 platform-v1.3.0 或之後的 tag，目前是：$PLATFORM_TAG" >&2; exit 1; }
+  { [[ "$PLATFORM_TAG" == platform-v1.3.0 ]] \
+    || { [[ "$PLATFORM_TAG" == platform-v* ]] && git merge-base --is-ancestor platform-v1.4.0 "$PLATFORM_TAG"; }; } \
+    || { echo "PLATFORM_TAG 要填 platform-v1.4.0 或之後的 tag（例外只有 platform-v1.3.0），目前是：$PLATFORM_TAG" >&2; exit 1; }
   : "${PROD_EXEC_ROLE_ARN:?請先在同一個終端機執行「緊急回復（Python）」的第一個區塊}"
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "$WORK_DIR"' EXIT
@@ -1657,11 +1658,15 @@ PLATFORM_TAG="<前一個 platform-v tag>"
   git show "${PLATFORM_TAG}:infra/platform/api-gateway.yaml" > "$WORK_DIR/api-gateway.yaml"
   git show "${PLATFORM_TAG}:infra/params/prod-api-gateway.json" > "$WORK_DIR/prod-api-gateway.json"
 
-  # 回到 platform-v1.3.0 時，要先在模板加上 DependsOn：到另一個終端機編輯下面印出的暫存目錄裡的 api-gateway.yaml，
-  # 在 PhotosIntegration 底下（和 Type 同一層）加上「DependsOn:」與「- PhotosInvokePermission」兩行，存檔後回到這裡按 Enter；其他情況直接按 Enter
+  # 回到 platform-v1.3.0 時，要先改模板的兩個地方：到另一個終端機編輯下面印出的暫存目錄裡的 api-gateway.yaml，
+  # 在 PhotosIntegration 底下（和 Type 同一層）加上「DependsOn:」與「- PhotosInvokePermission」兩行，
+  # 並把 Mappings 的正式 CorsAllowOrigin 改成 "https://naver-blog.leoho.app"，存檔後回到這裡按 Enter；其他情況直接按 Enter
   echo "暫存目錄：$WORK_DIR"
   printf '%s' "確認模板與參數檔無誤後按 Enter 繼續部署："
   read -r _
+  # 模板沒有放行現在的網站來源時就停下，否則部署後網站的請求全部會被 CORS 擋下
+  grep -q '^ *CorsAllowOrigin: "https://naver-blog.leoho.app"' "$WORK_DIR/api-gateway.yaml" \
+    || { echo "模板的正式 CorsAllowOrigin 不是 https://naver-blog.leoho.app，沒有部署" >&2; exit 1; }
 
   # 2. 更新 prod-api-gateway（和 Platform CD 相同的做法；沒有映像，不用查 ECR，也不傳其他參數）
   aws cloudformation deploy --stack-name prod-api-gateway \
@@ -1702,7 +1707,7 @@ PLATFORM_TAG="<前一個 platform-v tag>"
 
 1. 做漂移偵測與正式 API 的提交、狀態查詢確認功能恢復（見「驗證與漂移偵測」）。
 2. **仍要用 revert 加 bump `infra/platform/VERSION` 讓 `main` 跟上**（版號要比最新的 `platform-v*` tag 更新，做法見「標準回復」），否則下次 Platform CD 會再把有問題的版本部署回去。
-   - **例外：回復正式 CORS 的來源時不要直接 revert**。例如 `platform-v1.1.0` 起正式只允許網站自己的來源，部署後網站被擋下時，revert 那次改動會把模板恢復成 `*`，同時刪掉擋 `*` 的看守測試（`TestAPIGatewayProductionCorsRefusesOtherOrigins`、`TestBrowserOriginProblem`），看守就在沒人察覺的情況下消失。這時改成修正來源：從瀏覽器開發者工具的請求標頭找出網站實際送出的 `Origin`，把 `infra/platform/api-gateway.yaml` 的 `Mappings` 正式 `CorsAllowOrigin` 與 `infra/contract/platform/api_gateway_test.go` 的 `prodCorsOrigin` 改成它，保留兩個看守測試，再 bump `infra/platform/VERSION`。確實需要暫時恢復 `*` 時，要在 PR 寫明這個決定與理由，測試同步改成明確期望 `*`，不能只刪掉看守測試。
+   - **例外：回復正式 CORS 的來源時不要直接 revert**。例如 `platform-v1.1.0` 起正式只允許網站自己的來源，部署後網站被擋下時，revert 那次改動會把模板恢復成 `*`，同時刪掉擋 `*` 的看守測試（`TestAPIGatewayProductionCorsRefusesOtherOrigins`、`TestBrowserOriginProblem`），看守就在沒人察覺的情況下消失。這時改成修正來源：從瀏覽器開發者工具的請求標頭找出網站實際送出的 `Origin`，把 `infra/platform/api-gateway.yaml` 的 `Mappings` 正式 `CorsAllowOrigin` 與 `infra/contract/platform/api_gateway_test.go` 的 `prodCorsOrigin` 改成它（這個來源若列在測試的 `refusedOrigins`，例如舊網址，也要從那裡移除），保留兩個看守測試，再 bump `infra/platform/VERSION`。確實需要暫時恢復 `*` 時，要在 PR 寫明這個決定與理由，測試同步改成明確期望 `*`，不能只刪掉看守測試。
 3. 立刻停用 `naver-prod-deployer` 的 access key。
 
 ### AI 費用的緊急關閉
