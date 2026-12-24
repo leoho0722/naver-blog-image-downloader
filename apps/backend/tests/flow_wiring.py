@@ -104,14 +104,14 @@ with mock.patch.object(boto3, "client", return_value=mock.MagicMock(name="匯入
 # 這樣寫的話，app.py 沒有匯入它時，這裡就會出現 KeyError，所有流程測試都跑不起來。
 _extraction_naver = sys.modules["extraction.naver"]
 
+# 擷取的清理模組，同樣從 app 已載入的模組裡取：要換掉它讀的行程資訊目錄與停止行程的函式
+_browser_cleanup = sys.modules["extraction.browser_cleanup"]
+
 # Python 與 Go 共用的任務案例檔，放在 repo 根目錄的 contracts/job/cases.json（不屬於任何一個後端）。
 # 這個檔案位於 apps/backend/tests 底下，往上數三層（依序經過 backend、apps）就是 repo 根目錄，所以用 parents[3]。
 SHARED_JOB_CASES_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "cases.json"
 # 任務服務寫入操作的請求與回應範例，放在 repo 根目錄的 contracts/job/operations.json，Python 的範例測試與之後 Go 的客戶端測試共用這一份。
 SHARED_JOB_OPERATIONS_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "operations.json"
-# 單篇文章網址的共用案例（網址 → 判斷結果），放在 repo 根目錄的 contracts/job/blog_urls.json，Python、Go 與 Web 三邊的測試都讀這一份。
-# 路徑的算法和上面兩個檔案相同，Python 這邊由 tests/test_blog_url.py 逐筆比對 blog_url.normalize_blog_url。
-SHARED_BLOG_URL_CASES_PATH = Path(__file__).resolve().parents[3] / "contracts" / "job" / "blog_urls.json"
 
 
 class Entry(StrEnum):
@@ -228,7 +228,7 @@ class Backend:
             valid_entries = [member.value for member in Entry]
             raise ValueError(f"不認得的入口 {entry!r}，只能是 {valid_entries}") from None
         if target is Entry.PHOTO:
-            return app.lambda_handler(event, context or lambda_context())
+            return _invoke_photo_function(event, context or lambda_context())
         if target is Entry.PACKAGER:
             return packager_app.lambda_handler(event, context or packager_context())
         return job_service_app.lambda_handler(event, context or job_service_context())
@@ -258,7 +258,7 @@ class Backend:
             if invocation.error is not None:
                 continue
             if invocation.function_name == EXTRACTION_FUNCTION_NAME:
-                app.lambda_handler(invocation.payload, lambda_context())
+                _invoke_photo_function(invocation.payload, lambda_context())
             elif invocation.function_name == PACKAGER_FUNCTION_ARN:
                 packager_app.lambda_handler(invocation.payload, packager_context())
             elif invocation.function_name in (JOB_SERVICE_FUNCTION_NAME, JOB_SERVICE_FUNCTION_ARN):
@@ -272,6 +272,27 @@ class Backend:
 def _make_extraction_result(total_images, successful_downloads, failure_downloads, image_urls, errors, elapsed_time):
     """以後端的擷取結果類別建立擷取替身要回傳的結果"""
     return DownloadResult(total_images, successful_downloads, failure_downloads, image_urls, errors, elapsed_time)
+
+
+def _invoke_photo_function(event: Any, context: Any) -> Any:
+    """執行照片函式的入口，期間移除 IMAGE_HOSTS：正式環境只有打包服務有它，照片函式的程式又讀到它時測試才會失敗
+
+    所有經這裡執行照片函式的測試都適用，包括擷取失敗與逾時處理。
+
+    Args:
+        event: 照片函式收到的事件
+        context: 照片函式的 Lambda context
+
+    Returns:
+        照片函式入口的回傳值
+    """
+    # 只移除並還原 IMAGE_HOSTS，不還原整個環境：照片函式改了別的環境變數卻沒有還原時，後面的檢查才看得到。
+    saved_image_hosts = os.environ.pop("IMAGE_HOSTS", None)
+    try:
+        return app.lambda_handler(event, context)
+    finally:
+        if saved_image_hosts is not None:
+            os.environ["IMAGE_HOSTS"] = saved_image_hosts
 
 
 def _invoke_packager(event: Any) -> Any:
@@ -353,6 +374,8 @@ def install_backend_fakes(test_case) -> Backend:
     - 系統暫存目錄（tempfile.tempdir）換成這個測試自己的暫存目錄：擷取 worker 每次執行都會清理並量測它，
       流程測試不能碰到開發機真正的暫存目錄。這個暫存目錄一律建在模組匯入時記下的原本系統暫存目錄底下，
       同一個測試呼叫好幾次也不會一層疊一層
+    - 擷取清理模組讀的行程資訊目錄（PROC_ROOT）換成空目錄，停止行程的函式（stop_process）換成替身：
+      在 Lambda 裡（或環境剛好有 AWS_LAMBDA_FUNCTION_NAME）執行擷取 worker 時，不會讀真的 /proc，也不會停止真的行程
     """
     events = EventLog()
     s3 = FakeS3(events)
@@ -368,12 +391,17 @@ def install_backend_fakes(test_case) -> Backend:
     # 同一個測試呼叫好幾次也不會一層疊一層。清理先登記，會在 patcher 還原之後才執行
     tmp_dir = tempfile.TemporaryDirectory(dir=SYSTEM_TEMPORARY_DIRECTORY)
     test_case.addCleanup(tmp_dir.cleanup)
+    # 空的行程資訊目錄：不放在上面那個暫存目錄裡，否則會被算進暫存空間的量測
+    proc_dir = tempfile.TemporaryDirectory(dir=SYSTEM_TEMPORARY_DIRECTORY)
+    test_case.addCleanup(proc_dir.cleanup)
 
     patchers = [mock.patch.object(_storage_s3, "_client", s3)]
     patchers.append(mock.patch.object(boto3, "client", new=aws.client))
     patchers.append(mock.patch.object(_extraction_naver, "download_images_from_naver_blog", new=extraction))
     patchers.append(mock.patch.object(httpx, "AsyncClient", new=images.client_factory))
     patchers.append(mock.patch.object(tempfile, "tempdir", new=tmp_dir.name))
+    patchers.append(mock.patch.object(_browser_cleanup, "PROC_ROOT", new=proc_dir.name))
+    patchers.append(mock.patch.object(_browser_cleanup, "stop_process", new=mock.Mock(name="stop_process")))
     for patcher in patchers:
         patcher.start()
         test_case.addCleanup(patcher.stop)

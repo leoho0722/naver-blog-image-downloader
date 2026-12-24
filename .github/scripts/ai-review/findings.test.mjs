@@ -45,7 +45,7 @@ test('嚴重程度與段落結論的常數依序由重到輕', () => {
   assert.deepEqual(CHUNK_VERDICTS, ['blocker', 'changes_suggested', 'no_concerns']);
 });
 
-// spectra-scenario: pr-ai-review / Synthesis failure falls back to chunk summaries / overall verdict
+// spectra-scenario: pr-ai-review / Optional suggestions alone keep the verdict clear / overall verdict
 // spectra-scenario: pr-ai-review / Optional suggestions alone keep the verdict clear
 test('整體結論：只依意見與仍未收掉的上一輪討論串的嚴重程度、失敗段落數計算', () => {
   // spec「overall verdict」的每一列；各段的 verdict 不影響結果，所以這裡不傳入

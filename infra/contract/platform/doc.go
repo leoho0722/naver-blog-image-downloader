@@ -23,7 +23,7 @@
 //
 // 第三個例外是 go_handler_path_test.go：它以 go/parser 讀 Go 處理器原始碼 (apps/backend-go/http.go) 的常數 agentPhotoPath (不執行 Go)，
 // api_gateway_test.go 用讀到的路徑組出 AI 路由的路由鍵與呼叫權限的路徑，所以 Go 的路徑與模板的 AI 路由對不上時，Platform CI 與 Backend Go CI 都會在各自的部署前失敗；
-// 讀不到常數 (找不到、或值不是單一個字串字面值) 時整個套件失敗並說明怎麼改，不略過。
+// 讀不到常數 (找不到、或值不是單一個字串字面值) 時，用到 AI 路由的測試失敗並說明怎麼改，不略過；和 AI 路由無關的測試照常執行。
 //
 // 載入模板與參數檔、化簡屬性、公開入口偵測、刪除政策分類表與帳號 ID 偵測等不依賴 testing 的檢查邏輯，
 // 和 infra/contract/shared 共用根套件 infra/contract 的同一份程式 (刪除政策分類表連 infra/contract/aiparser 也共用)，

@@ -21,10 +21,9 @@ func samplePythonSource(lines ...string) string {
 // spectra-scenario: backend-image-packaging / Compare the package lifetime with the function timeout
 //
 // TestReadPythonIntegerConstant 以內嵌的 Python 原始碼樣本確認 ReadPythonIntegerConstant：
-// 寫法正確的那一行 (含夾在註解與其他程式之間、Windows 換行、沒有結尾換行、名稱只是開頭相同的其他常數、用兩個等號的比較) 讀得到整數值；
-// 沒有那一行、被註解掉、只有使用處、有不只一行在設定、值不是單純的整數 (運算式、字串、小數、帶底線或前導零、負數、十六進位、函式呼叫、數字太大)、
+// 寫法正確的那一行 (含夾在註解與其他程式之間、Windows 換行、沒有結尾換行、名稱只是開頭相同的其他常數、用兩個等號的比較、docstring 等多行字串裡的同名行) 讀得到整數值；
+// 沒有那一行、被註解掉、只有使用處、只寫在 docstring 裡、有不只一行在設定、多行字串沒有關閉、值不是單純的整數 (運算式、字串、小數、帶底線或前導零、負數、十六進位、函式呼叫、數字太大)、
 // 行首有縮排、帶型別註記、帶行尾註解、等號旁沒有空格、增量指定都讀不到，而且失敗訊息要寫出檔案、常數名稱與改法。
-// 樣本原本在 shared 套件檢查打包期限的讀取，搬到這裡後改用任務期限的常數名稱，規則與結果不變。
 func TestReadPythonIntegerConstant(t *testing.T) {
 	cases := []struct {
 		// name 是子測試的名稱，失敗時用來分辨是哪一個樣本。
@@ -77,6 +76,24 @@ func TestReadPythonIntegerConstant(t *testing.T) {
 			name:        "值是 0 (讀得到，值合不合理由呼叫端判斷)",
 			source:      samplePythonSource("SUBMISSION_LIFETIME_SECONDS = 0"),
 			want:        0,
+			wantFailure: false,
+		},
+		{
+			name:        "docstring 裡縮排的說明行不算設定",
+			source:      samplePythonSource("SUBMISSION_LIFETIME_SECONDS = 480", "def submit():", "    \"\"\"提交任務。", "", "    SUBMISSION_LIFETIME_SECONDS: 任務期限（秒）", "    SUBMISSION_LIFETIME_SECONDS = 600", "    \"\"\""),
+			want:        480,
+			wantFailure: false,
+		},
+		{
+			name:        "模組 docstring 裡不縮排的同名行不算設定",
+			source:      samplePythonSource("\"\"\"任務規則。", "", "SUBMISSION_LIFETIME_SECONDS = 600", "\"\"\"", "SUBMISSION_LIFETIME_SECONDS = 480"),
+			want:        480,
+			wantFailure: false,
+		},
+		{
+			name:        "三個單引號的多行字串裡的同名行不算設定，裡面的三個雙引號與跳脫的引號不會讓它提早結束",
+			source:      samplePythonSource("SUBMISSION_LIFETIME_SECONDS = 480", "TEXT = '''說明 \"\"\" \\'''", "SUBMISSION_LIFETIME_SECONDS = 600", "'''"),
+			want:        480,
 			wantFailure: false,
 		},
 
@@ -132,6 +149,24 @@ func TestReadPythonIntegerConstant(t *testing.T) {
 		{
 			name:        "一行寫法正確，另一行有縮排",
 			source:      samplePythonSource("SUBMISSION_LIFETIME_SECONDS = 480", "    SUBMISSION_LIFETIME_SECONDS = 600"),
+			want:        0,
+			wantFailure: true,
+		},
+		{
+			name:        "單行 docstring、註解與單行字串裡的三個引號不會開始多行字串，後面有縮排的設定仍然算",
+			source:      samplePythonSource("SUBMISSION_LIFETIME_SECONDS = 480", "\"\"\"單行說明。\"\"\"", "# 註解裡的 \"\"\"", "QUOTES = '\"\"\"'", "    SUBMISSION_LIFETIME_SECONDS = 600"),
+			want:        0,
+			wantFailure: true,
+		},
+		{
+			name:        "只有 docstring 裡有寫法正確的那一行",
+			source:      samplePythonSource("\"\"\"任務規則。", "SUBMISSION_LIFETIME_SECONDS = 480", "\"\"\""),
+			want:        0,
+			wantFailure: true,
+		},
+		{
+			name:        "多行字串到檔案結束都沒有關閉",
+			source:      samplePythonSource("SUBMISSION_LIFETIME_SECONDS = 480", "TEXT = \"\"\"說明", "SUBMISSION_LIFETIME_SECONDS = 600"),
 			want:        0,
 			wantFailure: true,
 		},
@@ -245,6 +280,11 @@ func TestReadPythonIntegerConstantPointsAtTheWrongLines(t *testing.T) {
 		_, err := ReadPythonIntegerConstant(samplePythonSourceName, samplePythonConstantName, []byte(source))
 		requireErrorContains(t, err, "2 行", "第 1 行 `SUBMISSION_LIFETIME_SECONDS = 480`", "第 3 行 `SUBMISSION_LIFETIME_SECONDS += 30`")
 	})
+	t.Run("多行字串沒有關閉", func(t *testing.T) {
+		source := samplePythonSource("SUBMISSION_LIFETIME_SECONDS = 480", "TEXT = \"\"\"說明", "還是說明")
+		_, err := ReadPythonIntegerConstant(samplePythonSourceName, samplePythonConstantName, []byte(source))
+		requireErrorContains(t, err, "第 2 行開始的多行字串", "沒有關閉")
+	})
 	t.Run("數字太大", func(t *testing.T) {
 		source := samplePythonSource("", "SUBMISSION_LIFETIME_SECONDS = 99999999999999999999999999")
 		_, err := ReadPythonIntegerConstant(samplePythonSourceName, samplePythonConstantName, []byte(source))
@@ -265,4 +305,21 @@ func TestReadPythonIntegerConstantRejectsInvalidNames(t *testing.T) {
 			requireErrorContains(t, err, samplePythonSourceName, "不是合法的 Python 識別字")
 		})
 	}
+}
+
+// spectra-scenario: infrastructure-environments / Keep the maximum event age equal to the work lifetime
+// spectra-scenario: backend-image-packaging / Compare the package lifetime with the function timeout
+//
+// TestReadRepoPythonIntegerConstant 確認 ReadRepoPythonIntegerConstant 讀得到真實檔案裡的任務期限；
+// 檔案不存在時 (搬了位置或改了名) 回傳 0 與錯誤，錯誤訊息寫出檔案、常數名稱與改法。
+func TestReadRepoPythonIntegerConstant(t *testing.T) {
+	seconds, err := ReadRepoPythonIntegerConstant(SubmissionLifetimeSourceFile, SubmissionLifetimeConstantName)
+	if err != nil || seconds <= 0 {
+		t.Errorf("應該讀到正的秒數，實際是 %d，錯誤：%v", seconds, err)
+	}
+	seconds, err = ReadRepoPythonIntegerConstant("apps/backend/src/jobs/moved.py", SubmissionLifetimeConstantName)
+	if seconds != 0 {
+		t.Errorf("檔案不存在時應回傳 0，實際是 %d", seconds)
+	}
+	requireErrorContains(t, err, "apps/backend/src/jobs/moved.py", SubmissionLifetimeConstantName, "請同步修改")
 }

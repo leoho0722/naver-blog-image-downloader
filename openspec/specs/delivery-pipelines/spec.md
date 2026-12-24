@@ -170,6 +170,8 @@ The platform release line SHALL keep its semantic version in `infra/platform/VER
 
 ##### Example: Take over the imported photo storage stack without changes
 
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change move-photo-bucket-to-storage-stack 任務 4.6。delta spec 帶到這個範例時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
 - **GIVEN** `prod-photo-storage` was imported and then updated locally from the same `infra/platform/photo-storage.yaml` and `infra/params/prod-photo-storage.json` as a commit that declares platform version `1.1.1`
 - **WHEN** Platform CD deploys version `1.1.1`
 - **THEN** CloudFormation reports no changes for `prod-photo-storage`, the run succeeds, and the `platform-v1.1.1` tag and Release exist

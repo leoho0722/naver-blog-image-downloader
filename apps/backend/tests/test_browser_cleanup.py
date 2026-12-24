@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import playwright
 from browser_fakes import FakeSyncPlaywright, PageBehavior
 from flow_fakes import event_json_lines, freeze_time
 from flow_wiring import install_backend_fakes
@@ -60,6 +61,14 @@ LAMBDA_FUNCTION_NAME = "photos"
 LEFTOVER_PID = 424242
 # 假 /proc 裡「與瀏覽器無關的行程」的 pid
 UNRELATED_PID = 313131
+# 假 /proc 裡「上一次擷取留下的 Playwright driver 行程」的 pid
+DRIVER_PID = 525252
+# Playwright 套件內附的 driver 目錄：driver 的 Node.js 與指令檔都在這裡
+DRIVER_DIR = os.path.join(os.path.dirname(playwright.__file__), "driver")
+# 上一次擷取留下的 driver 行程的命令列：沒有提到 PLAYWRIGHT_BROWSERS_PATH，只提到套件內附的 driver 目錄
+DRIVER_CMDLINE = (f"{DRIVER_DIR}/node", f"{DRIVER_DIR}/package/cli.js", "run-driver")
+# 不能當成瀏覽器目錄的 PLAYWRIGHT_BROWSERS_PATH：0 是 Playwright 的特殊值，/ 是根目錄，照字面比對會誤停幾乎所有行程
+UNSAFE_BROWSERS_PATHS = ("0", "/", "//")
 # 上一次擷取留下的瀏覽器行程的命令列：第一個參數在 PLAYWRIGHT_BROWSERS_PATH 底下
 LEFTOVER_CMDLINE = (
     f"{BROWSERS_PATH}/chromium_headless_shell-1255/chrome-linux/headless_shell",
@@ -273,6 +282,27 @@ class CloseBrowserOnEveryPathTest(unittest.TestCase):
         with self.subTest(case_name="tmpdir_was_unset_before_extraction"):
             self.assert_extraction_path(EXTRACTION_PATH_CASES[0], None)
 
+    def test_extract_when_the_core_limit_cannot_be_set(self):
+        """core 檔案大小的上限設定失敗：記進擷取 log，照常擷取到圖片網址，而且不嘗試還原沒有設定成功的上限"""
+        helper.clear_logs()
+        self.addCleanup(helper.clear_logs)
+        # 暫存目錄要在替換 tempfile.tempdir 之前先建好
+        with tempfile.TemporaryDirectory() as tmp_root:
+            fake = FakeSyncPlaywright(EXTRACTION_PATH_CASES[0].behavior)
+            with (
+                mock.patch.object(tempfile, "tempdir", tmp_root),
+                mock.patch.dict(os.environ),
+                mock.patch.object(naver_module, "sync_playwright", fake),
+                mock.patch.object(resource, "setrlimit", side_effect=OSError("測試用的失敗")) as set_limit,
+            ):
+                result = naver_module.download_images_from_naver_blog(BLOG_URL, JOB_ID)
+
+        self.assertEqual(len(result.image_urls), EXTRACTION_PATH_CASES[0].expected_image_count)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(set_limit.call_count, 1)
+        messages = [entry.get("message", "") for entry in helper.get_logs()]
+        self.assertTrue(any("上限設成 0 失敗" in message for message in messages), messages)
+
     # spectra-scenario: backend-photo-extraction / Start the browser without core dumps
     def test_start_browser_without_core_dumps(self):
         """driver 啟動當下 core 檔案大小的 soft limit 是 0、hard limit 不變，擷取結束後 soft limit 回到原本的值
@@ -356,6 +386,8 @@ class OpenArticleWithoutRecordingUrlTest(unittest.TestCase):
             ):
                 result = naver_module.download_images_from_naver_blog(MARKED_BLOG_URL, JOB_ID)
 
+        # 瀏覽器只開啟過交給擷取函式的那個網址，沒有改寫、也沒有另外開啟其他網址
+        self.assertEqual(fake.only_page.opened_urls, [MARKED_BLOG_URL])
         # 擷取確實開啟了頁面並取得兩張照片，後面的檢查才不是對一個空的 log 在確認「沒有網址」
         self.assertEqual(result.errors, [])
         self.assertEqual(result.image_urls, list(MARKED_IMAGE_URLS))
@@ -552,6 +584,71 @@ class CleanupFlowTest(unittest.TestCase):
         # 專用目錄的 20000 位元組在 start 時被刪掉；end 時已經沒有東西可刪
         self.assertEqual(records[0]["removed_bytes"], 20_000)
         self.assertEqual(records[1]["removed_bytes"], 0)
+
+    def test_stop_the_driver_left_by_an_earlier_extraction(self):
+        """在 Lambda 裡：命令列只提到 Playwright 套件內附 driver 目錄的行程也會被停止，無關的行程不會
+
+        拿掉 PLAYWRIGHT_BROWSERS_PATH，確定只靠 driver 目錄比對。
+        """
+        self.enter_lambda()
+        os.environ.pop("PLAYWRIGHT_BROWSERS_PATH")
+        self.write_proc_entry(str(DRIVER_PID), DRIVER_CMDLINE)
+        self.write_proc_entry(str(UNRELATED_PID), UNRELATED_CMDLINE)
+
+        output = self.run_worker()
+
+        self.assertEqual({stop_call.args for stop_call in self.stop_process.call_args_list}, {(DRIVER_PID,)})
+        self.assertEqual(self.resource_records(output)[0]["stopped_processes"], 1)
+
+    def test_stop_no_unrelated_process_when_the_browsers_path_is_unsafe(self):
+        """PLAYWRIGHT_BROWSERS_PATH 是 0 或根目錄時不拿來比對：就算在 Lambda 裡，無關的行程也不會被停止"""
+        self.enter_lambda()
+        self.write_proc_entry(str(UNRELATED_PID), UNRELATED_CMDLINE)
+        for browsers_path in UNSAFE_BROWSERS_PATHS:
+            with self.subTest(browsers_path=browsers_path):
+                self.seed_processing_job()
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = browsers_path
+
+                output = self.run_worker()
+
+                self.stop_process.assert_not_called()
+                self.assertEqual([record["stopped_processes"] for record in self.resource_records(output)], [0, 0])
+
+    def assert_job_completed(self):
+        """把 worker 送出的 complete 交給任務服務執行，檢查任務是 completed：清理出錯不影響擷取結果"""
+        self.backend.run_dispatched_workers()
+        self.assertEqual(self.backend.s3.read_json(f"jobs/{JOB_ID}/{JOB_ID}_results.json")["status"], "completed")
+
+    def test_complete_the_job_when_disk_usage_cannot_be_measured(self):
+        """量不到暫存空間時：兩行紀錄照印、欄位不變，兩個空間欄位是 null，其他數字照常，任務照樣完成"""
+        failure = OSError("測試用的失敗")
+        with mock.patch.object(self.browser_cleanup, "measure_disk_usage", side_effect=failure):
+            output = self.run_worker()
+
+        records = self.resource_records(output)
+        self.assertEqual([record["phase"] for record in records], ["start", "end"])
+        for record in records:
+            with self.subTest(phase=record["phase"]):
+                self.assertEqual(set(record), RESOURCE_FIELDS)
+                self.assertIsNone(record["tmp_used_bytes"])
+                self.assertIsNone(record["tmp_free_bytes"])
+                self.assertEqual((record["removed_bytes"], record["stopped_processes"]), (0, 0))
+        self.assert_job_completed()
+
+    def test_remove_core_dumps_when_the_dedicated_dir_cannot_be_removed(self):
+        """專用目錄刪除失敗時：core 檔照樣刪掉並計入 start 的 removed_bytes，任務照樣完成"""
+        self.enter_lambda()
+        core_dump = Path(self.tmp_root, CORE_DUMP_NAME)
+        core_dump.write_bytes(b"c" * CORE_DUMP_BYTES)
+        failure = OSError("測試用的失敗")
+        with mock.patch.object(self.browser_cleanup, "remove_dedicated_dir", side_effect=failure):
+            output = self.run_worker()
+
+        records = self.resource_records(output)
+        self.assertEqual([record["phase"] for record in records], ["start", "end"])
+        self.assertEqual([record["removed_bytes"] for record in records], [CORE_DUMP_BYTES, 0])
+        self.assertFalse(core_dump.exists())
+        self.assert_job_completed()
 
     def reset_tmp_root(self):
         """清空系統暫存目錄（測試自己的那個）底下的所有項目，讓每個子測試都從乾淨的內容開始"""

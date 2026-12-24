@@ -219,6 +219,8 @@ class FakePage(FakeEventTarget):
         self.article_frame = FakeFrame(behavior, self)
         # 依序跳出過的提示視窗，測試用它檢查每一個都有關閉
         self.dialogs: list[FakeDialog] = []
+        # 依序開啟過的網址，測試用它確認瀏覽器開啟的就是呼叫端交來的網址
+        self.opened_urls: list[str] = []
 
     def emit_page_events(self, events: tuple[PageEvent, ...]) -> None:
         """依序把描述換成假的請求、回應或提示視窗，交給登記在頁面與瀏覽器環境的處理函式"""
@@ -238,7 +240,8 @@ class FakePage(FakeEventTarget):
             self._context.emit(name, payload)
 
     def goto(self, url: str, *args: Any, **kwargs: Any) -> None:
-        """模擬載入網址：框架停在設定好的網址並送出安排好的事件，設定了錯誤就拋出，沒有設定就直接回傳；多餘的參數一律接受"""
+        """模擬載入網址：記下網址，框架停在設定好的網址並送出安排好的事件，設定了錯誤就拋出，沒有設定就直接回傳；多餘的參數一律接受"""
+        self.opened_urls.append(url)
         self.main_frame.url = url
         self.article_frame.url = url if self.behavior.frame_url is None else self.behavior.frame_url
         self.emit_page_events(self.behavior.events_on_goto)

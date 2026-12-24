@@ -11,6 +11,7 @@
 - 任務服務的處理函式用自己的 log 清單：呼叫端在同一個行程裡收集的紀錄，不會被任務服務入口的清空動作清掉
 - flow_wiring 的入口分派：run_dispatched_workers 依函式 ARN 或名稱選入口（跳過失敗的呼叫），
   任務服務的非同步呼叫也交給它的入口；handle_event 依 worker 事件類型選入口
+- 擷取清理的隔離：接好替身之後，就算環境有 AWS_LAMBDA_FUNCTION_NAME，清理也不會讀真的 /proc、不會停止真的行程
 """
 
 import json
@@ -32,7 +33,6 @@ from flow_fakes import (
     SYNC_THROTTLED,
     SYNC_TIMED_OUT,
     FakeLambda,
-    FakeTooManyRequestsException,
     api_request,
     freeze_time,
     lambda_client_error,
@@ -54,6 +54,7 @@ from flow_wiring import (
 import helper
 import workers
 from data_models import CallFailureKind
+from extraction import browser_cleanup
 from jobs import client as job_client
 from jobs.errors import MalformedJobError
 
@@ -203,16 +204,18 @@ class FakeLambdaSyncCallTest(unittest.TestCase):
         self.assertIsNone(record.result)
 
     def test_throttle_only_the_next_call(self):
-        """安排節流後，下一次呼叫拋出替身的 TooManyRequestsException，處理函式不執行；再下一次恢復正常"""
+        """安排節流後，下一次呼叫拋出 exceptions.TooManyRequestsException（帶 429），處理函式不執行；再下一次恢復正常"""
         fake = FakeLambda()
         calls = []
         fake.register(FUNCTION_NAME, lambda event: calls.append(event) or {"ok": True})
-        self.assertIs(fake.exceptions.TooManyRequestsException, FakeTooManyRequestsException)
         fake.throttle_next_call()
 
-        with self.assertRaises(fake.exceptions.TooManyRequestsException):
+        with self.assertRaises(fake.exceptions.TooManyRequestsException) as raised:
             sync_invoke(fake, {"n": 1})
 
+        self.assertIsInstance(raised.exception, ClientError)
+        self.assertEqual(raised.exception.response["Error"]["Code"], "TooManyRequestsException")
+        self.assertEqual(raised.exception.response["ResponseMetadata"]["HTTPStatusCode"], 429)
         self.assertEqual(calls, [])
         self.assertEqual(fake.sync_invocations[0].outcome, SYNC_THROTTLED)
         response = sync_invoke(fake, {"n": 2})
@@ -586,8 +589,23 @@ class FakeLambdaEventFailureTest(unittest.TestCase):
         with self.assertRaises(ClientError) as raised:
             async_invoke(fake, {})
 
+        self.assertIs(type(raised.exception), type(expected))
         self.assertEqual(raised.exception.response, expected.response)
         self.assertEqual(raised.exception.operation_name, expected.operation_name)
+
+    def test_client_error_class_follows_the_lambda_service_definition(self):
+        """Lambda 服務定義裡有的錯誤代碼是同名的 ClientError 子類別，沒有的（AccessDeniedException）就是 ClientError"""
+        for code, http_status, class_name in (
+            ("TooManyRequestsException", 429, "TooManyRequestsException"),
+            ("ResourceConflictException", 409, "ResourceConflictException"),
+            ("ResourceNotFoundException", 404, "ResourceNotFoundException"),
+            ("AccessDeniedException", 403, "ClientError"),
+        ):
+            with self.subTest(code=code):
+                error = lambda_client_error(code, http_status)
+
+                self.assertIsInstance(error, ClientError)
+                self.assertEqual(type(error).__name__, class_name)
 
     def test_raise_a_read_timeout_error(self):
         """安排逾時：拋出 botocore 的 ReadTimeoutError，也記進 invocations"""
@@ -866,23 +884,24 @@ class WorkersInvokeAsyncByNameThroughFakeTest(unittest.TestCase):
         self.assertEqual(backend.s3.calls, [])
 
     def test_map_the_arranged_aws_errors_to_the_workers_failures(self):
-        """帶錯誤代碼與狀態碼的 AWS 錯誤變成 invoke_error 的 ServiceCallFailure：400、403、404、413 是確定拒絕，429 與 409 不是
+        """帶錯誤代碼與狀態碼的 AWS 錯誤變成 ServiceCallFailure：400、403、404、413 是確定拒絕，其他是結果不明
 
-        替身的 TooManyRequestsException 是一般的 ClientError，不是 boto3 client.exceptions 的子類別，
-        所以分類是 invoke_error，不是 throttled；兩者都不是確定拒絕，都是結果不明。
+        429 的 TooManyRequestsException 分類成 throttled，其他都是 invoke_error。error_type 是 boto3 例外的類別名稱：
+        Lambda 服務定義裡有的代碼是同名的類別，AccessDeniedException 沒有專屬類別，所以是 ClientError。
         """
         backend = install_backend_fakes(self)
+        invoke_error = CallFailureKind.INVOKE_ERROR
         aws_errors = (
-            ("InvalidParameterValueException", 400, True),
-            ("AccessDeniedException", 403, True),
-            ("ResourceNotFoundException", 404, True),
-            ("RequestTooLargeException", 413, True),
-            ("TooManyRequestsException", 429, False),
-            ("ResourceConflictException", 409, False),
-            ("ServiceException", 500, False),
+            ("InvalidParameterValueException", 400, True, invoke_error, "InvalidParameterValueException"),
+            ("AccessDeniedException", 403, True, invoke_error, "ClientError"),
+            ("ResourceNotFoundException", 404, True, invoke_error, "ResourceNotFoundException"),
+            ("RequestTooLargeException", 413, True, invoke_error, "RequestTooLargeException"),
+            ("TooManyRequestsException", 429, False, CallFailureKind.THROTTLED, "TooManyRequestsException"),
+            ("ResourceConflictException", 409, False, invoke_error, "ResourceConflictException"),
+            ("ServiceException", 500, False, invoke_error, "ServiceException"),
         )
 
-        for code, http_status, definite in aws_errors:
+        for code, http_status, definite, kind, error_type in aws_errors:
             with self.subTest(code=code):
                 backend.lambda_client.fail_next_event_call_with_aws_error(code, http_status)
 
@@ -890,11 +909,11 @@ class WorkersInvokeAsyncByNameThroughFakeTest(unittest.TestCase):
                     workers.invoke_async_by_name(EXTRACTION_FUNCTION_NAME, {})
 
                 failure = raised.exception
-                self.assertEqual(failure.kind, CallFailureKind.INVOKE_ERROR)
+                self.assertEqual(failure.kind, kind)
                 self.assertEqual(failure.error_code, code)
                 self.assertEqual(failure.error_http_status, http_status)
                 self.assertIs(failure.is_definite_rejection, definite)
-                self.assertEqual(failure.error_type, "ClientError")
+                self.assertEqual(failure.error_type, error_type)
 
         self.assertEqual(len(backend.lambda_client.invocations), len(aws_errors), "每次安排的失敗只呼叫一次，沒有重試")
         self.assertEqual(backend.pending_invocations(), [])
@@ -1246,6 +1265,26 @@ class HandleEventRoutingTest(unittest.TestCase):
         self.assertIs(contexts[1], given_context)
         photo_entry.assert_not_called()
         packager_entry.assert_not_called()
+
+
+class BrowserCleanupIsolationTest(unittest.TestCase):
+    """接好替身之後，擷取 worker 的清理碰不到這台機器真正的行程"""
+
+    def test_cleanup_reads_no_real_process_and_stops_none(self):
+        """環境有 AWS_LAMBDA_FUNCTION_NAME（清理會當成在 Lambda 裡）時：
+
+        行程資訊目錄是空的替代目錄，不是真的 /proc；停止行程的函式是替身，不會真的送出停止訊號。
+        """
+        self.enterContext(mock.patch.dict(os.environ, {"AWS_LAMBDA_FUNCTION_NAME": "photos"}))
+        kill = self.enterContext(mock.patch.object(os, "kill"))
+
+        install_backend_fakes(self)
+        browser_cleanup.stop_process(os.getpid())
+
+        self.assertNotEqual(browser_cleanup.PROC_ROOT, "/proc")
+        self.assertEqual(os.listdir(browser_cleanup.PROC_ROOT), [])
+        self.assertEqual(browser_cleanup.stop_leftover_browsers(), 0)
+        kill.assert_not_called()
 
 
 if __name__ == "__main__":

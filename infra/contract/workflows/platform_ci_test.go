@@ -235,15 +235,13 @@ func TestPlatformCICheckoutsDropCredentials(t *testing.T) {
 // (不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令，否則檢查沒有真的執行、或沒有決定步驟的結果，CI 仍然顯示成功，Platform CD 照樣部署；共用的比對規則見 exactRunProblem)；
 // 步驟實際的工作目錄必須是 repo 根目錄：以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
 // 所以只在 workflow 層級設了預設目錄也會被抓到；job 另外不能設定 defaults。
-// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
+// checkout 只取觸發這次 CI 的 commit、不保存憑證，由 required_checks_rules_test.go 的單一清單套用。
 func TestPlatformCITemplateLintJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, platformCIFile)
 	names, steps := platformCIJobSteps(t, workflow)
 	if lintJobs := platformCIJobsRunning(names, steps, "cfn-lint"); !slices.Equal(lintJobs, []string{platformCITemplateLintJob}) {
 		t.Fatalf("Platform CI 必須剛好有一個 job (%s) 執行 cfn-lint，實際執行的 job 是 %q", platformCITemplateLintJob, lintJobs)
 	}
-	// 模板檢查是 Platform CD 部署前的必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
-	requireCheckoutsUseTriggeringCommit(t, workflow, platformCITemplateLintJob)
 	own := steps[platformCITemplateLintJob]
 	job := mustJob(t, workflow, platformCITemplateLintJob)
 	if _, has := contract.Lookup(job, "defaults"); has {
@@ -283,15 +281,13 @@ func TestPlatformCITemplateLintJob(t *testing.T) {
 // (不能少掉 -count=1，也不能多加 -run、-short 等選項，套件不能多列、少列或換順序；
 // run 去掉前後空白、把反斜線續行接回一行之後也必須逐字等於這行，不能在前面加 exit 0 或 set +e、後面加 || true 或 ; true、多一行其他指令；共用的比對規則見 goTestStepProblems)；
 // go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)；
-// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
+// checkout 只取觸發這次 CI 的 commit、不保存憑證，由 required_checks_rules_test.go 的單一清單套用。
 func TestPlatformCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, platformCIFile)
 	names, steps := platformCIJobSteps(t, workflow)
 	if testJobs := platformCIJobsRunning(names, steps, "go", "test"); !slices.Equal(testJobs, []string{platformCIContractTestsJob}) {
 		t.Fatalf("Platform CI 必須剛好有一個 job (%s) 執行 go test，實際執行的 job 是 %q", platformCIContractTestsJob, testJobs)
 	}
-	// 契約測試是 Platform CD 部署前的必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
-	requireCheckoutsUseTriggeringCommit(t, workflow, platformCIContractTestsJob)
 	own := steps[platformCIContractTestsJob]
 
 	setupGo, ok := findStep(own, func(step stepView) bool {

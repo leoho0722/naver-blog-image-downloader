@@ -84,6 +84,109 @@ func requireAutofixFallback(t *testing.T, workflow *contract.Workflow, jobName, 
 	}
 }
 
+// skippableCheckProblems 檢查「結果交給修正 job 與最後失敗步驟判斷」的檢查步驟 (id 是 lint_check、format_check、gofmt_check)，回傳不符之處 (符合時是空清單)：
+// 不能有 if。條件不成立時步驟被略過，outcome 是 skipped 而不是 failure，job 的輸出是 false，
+// 最後的失敗步驟與修正 job 都不會執行，格式問題就沒有任何地方會回報。訊息不印出 if 的原文。
+func skippableCheckProblems(step stepView) []string {
+	if step.If == "" {
+		return nil
+	}
+	return []string{fmt.Sprintf("%s 步驟不能有 if：條件不成立時步驟被略過，outcome 是 skipped 而不是 failure，最後的失敗步驟與修正 job 都不會執行", redactDigits(step.ID))}
+}
+
+// TestSkippableCheckProblems 確認檢查步驟不能有 if：沒有 if 才通過，限定 PR、限定 push、always() 都不通過。
+func TestSkippableCheckProblems(t *testing.T) {
+	check := stepView{Name: "Check gofmt", ID: "gofmt_check", Run: "gofmt -l .", ContinueOnError: "true"}
+	withIf := func(condition string) []string {
+		step := check
+		step.If = condition
+		return skippableCheckProblems(step)
+	}
+	expectProblem(t, "沒有 if", withIf(""), "")
+	for _, condition := range []string{"github.event_name == 'pull_request'", "github.event_name == 'push'", "always()"} {
+		expectProblem(t, "if: "+condition, withIf(condition), "gofmt_check 步驟不能有 if")
+	}
+}
+
+// isGofmtWriteInvocation 判斷一串 token 是不是會改寫檔案的 gofmt：任何位置有程式名稱剛好是 gofmt 的 token，
+// 後面有 -w (Go 的 flag 套件也接受 --w 與 -w=true)；go fmt 等同 gofmt -l -w，也算。
+func isGofmtWriteInvocation(tokens []string) bool {
+	for index, token := range tokens {
+		rest := tokens[index+1:]
+		switch programName(token) {
+		case "gofmt":
+			if slices.ContainsFunc(rest, func(option string) bool {
+				name, value, hasValue := strings.Cut(strings.TrimPrefix(option, "-"), "=")
+				return (name == "-w" || name == "w") && strings.HasPrefix(option, "-") && (!hasValue || value != "false")
+			}) {
+				return true
+			}
+		case "go":
+			if len(rest) > 0 && rest[0] == "fmt" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// gofmtWriteProblems 檢查 Go 版修正 job 的所有步驟，回傳所有不符之處 (全部符合時是空清單)：
+// 跨所有步驟收集會改寫檔案的 gofmt (含引號內的命令替換)，必須剛好一個，而且完整指令就是 gofmt -w .；
+// 帶 -s、-r 這類會改到程式內容的選項、只修正部分檔案，或在另一個步驟再寫一次都不行：修正 commit 推回之前沒有人審查。
+func gofmtWriteProblems(steps []stepView) []string {
+	// writes 是所有步驟裡會改寫檔案的 gofmt 指令，依出現順序
+	var writes [][]string
+	for _, step := range steps {
+		for _, command := range shellCommands(step.Run) {
+			if isGofmtWriteInvocation(command) || slices.ContainsFunc(command, func(token string) bool {
+				return isGofmtWriteInvocation(quotedSubstitutionCommand(token))
+			}) {
+				writes = append(writes, command)
+			}
+		}
+	}
+	if len(writes) == 1 && slices.Equal(writes[0], []string{"gofmt", "-w", "."}) {
+		return nil
+	}
+	return []string{fmt.Sprintf("整個 job 必須剛好有一個改寫檔案的指令，而且完整指令是 gofmt -w . (不加 -s、-r 這類會改到程式內容的選項，也不在別的步驟再寫一次)，實際有 %d 個：%s", len(writes), redactCommands(writes))}
+}
+
+// requireSingleGofmtWrite 確認 workflow 裡 jobName 這個 Go 版修正 job 剛好以一個 gofmt -w . 修正格式 (見 gofmtWriteProblems)。
+func requireSingleGofmtWrite(t *testing.T, workflow *contract.Workflow, jobName string) {
+	t.Helper()
+	for _, problem := range gofmtWriteProblems(jobSteps(t, mustJob(t, workflow, jobName), jobName)) {
+		t.Errorf("job %s：%s", jobName, problem)
+	}
+}
+
+// TestGofmtWriteProblems 確認 Go 版修正 job 只能有一個 gofmt -w .：前後有只列出檔案的 gofmt -l 也通過；
+// 沒有寫入指令、第二個步驟又寫一次、同一步驟寫兩次、帶 -s 或 -r、選項寫成 -w=true 或 --w、只修正部分檔案、
+// 以 find、xargs 或命令替換呼叫、改用 go fmt 都不通過。
+func TestGofmtWriteProblems(t *testing.T) {
+	fix := stepView{Name: "Auto-fix gofmt", Run: "gofmt -w ."}
+	verify := stepView{Name: "Verify", Run: "unformatted=\"$(gofmt -l .)\""}
+	// run 回傳執行指定指令的步驟
+	run := func(command string) stepView { return stepView{Name: "Other", Run: command} }
+	cases := []stepProblemCase{
+		{"剛好一個 gofmt -w .", []stepView{fix, verify}, ""},
+		{"-w=false 不會改寫檔案", []stepView{fix, run("gofmt -w=false -l .")}, ""},
+		{"沒有寫入指令", []stepView{verify}, "實際有 0 個"},
+		{"第二個步驟又寫一次", []stepView{fix, verify, run("gofmt -w ./platform")}, "實際有 2 個"},
+		{"同一步驟寫兩次", []stepView{run("gofmt -w .\ngofmt -w ."), verify}, "實際有 2 個"},
+		{"帶 -r 改寫程式", []stepView{fix, run("gofmt -r 'a -> b' -w .")}, "實際有 2 個"},
+		{"唯一的一個帶 -s", []stepView{run("gofmt -s -w ."), verify}, "完整指令是 gofmt -w ."},
+		{"寫成 -w=true", []stepView{fix, run("gofmt -w=true .")}, "實際有 2 個"},
+		{"寫成 --w", []stepView{fix, run("gofmt --w .")}, "實際有 2 個"},
+		{"只修正部分檔案", []stepView{run("gofmt -w main.go"), verify}, "完整指令是 gofmt -w ."},
+		{"以 xargs 呼叫", []stepView{fix, run("find . -name '*.go' | xargs gofmt -w")}, "實際有 2 個"},
+		{"引號內的命令替換", []stepView{fix, run("out=\"$(gofmt -w .)\"")}, "實際有 2 個"},
+		{"改用 go fmt", []stepView{fix, run("go fmt ./...")}, "實際有 2 個"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, gofmtWriteProblems(c.steps), c.wantProblem)
+	}
+}
+
 // needsOutputConditionProblems 檢查修正 job 的 if 條件原文，回傳所有不符之處 (全部符合時是空清單)：
 // 修正 job 靠 needs.<檢查 job>.outputs.<輸出名稱> 判斷檢查有沒有問題；檢查 job 若把輸出改名而沒改修正 job 的 if，
 // 那個運算式會變成空字串，條件永遠不成立，修正 job 永遠被略過，其他測試卻都通過。所以規則是：

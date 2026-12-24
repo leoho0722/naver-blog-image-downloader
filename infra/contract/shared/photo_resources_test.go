@@ -227,7 +227,7 @@ func TestPhotoResourcesResourceSet(t *testing.T) {
 			// 非同步呼叫設定是附屬資源，不在 photoResourceTypes 裡 (那份清單也被保留正式資料的檢查使用)，這裡另外加進預期的資源。
 			wantRules := slices.Clone(photoResourceTypes)
 			for _, config := range photoEventInvokeConfigs {
-				wantRules = append(wantRules, resourceTypeRule{config.Lifetime.ConfigID, eventInvokeConfigType})
+				wantRules = append(wantRules, resourceTypeRule{config.Lifetime.ConfigID, contract.EventInvokeConfigType})
 			}
 			wantIDs := make([]string, 0, len(wantRules))
 			for _, rule := range wantRules {
@@ -859,7 +859,7 @@ func requirePhotoPolicyAllowsOnlyJobService(t *testing.T, view *environmentView,
 
 	for _, statement := range statements {
 		for _, action := range statement.Actions {
-			if strings.HasPrefix(action, "s3:") || action == "*" {
+			if contract.ActionMatchesService(action, "s3") {
 				t.Errorf("%s：statement %q 多出動作 %s：照片函式不讀寫任何 S3 物件，政策不能有任何 S3 動作或萬用動作", what, statement.Sid, action)
 			}
 		}
@@ -886,6 +886,8 @@ func requirePhotoPolicyAllowsOnlyJobService(t *testing.T, view *environmentView,
 // 能呼叫的函式剛好一組：同一個 stack 的任務服務函式 (Sid 是 LambdaJobServiceInvoke)，不帶版本與加上 :* 的兩個 ARN 都有，
 // 所以呼叫自己、打包服務函式或 Go 函式都會被拒絕；
 // lambda:InvokeFunction 不分同步與非同步呼叫，所以呼叫任務服務的兩種方式 (RequestResponse 與 Event) 都被涵蓋。
+// 標註 Provision test workers and storage from source control 時，這個測試只涵蓋「Python 函式只經任務服務讀寫任務」那一部分；
+// 四個 stack 的部署、路由與其他角色由 aiparser 與 apps/backend-go 的同名標註涵蓋。
 func TestPhotoFunctionRoleAllowsOnlyJobServiceInvoke(t *testing.T) {
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {
@@ -902,7 +904,7 @@ func TestPhotoFunctionRoleAllowsOnlyJobServiceInvoke(t *testing.T) {
 			statements := view.roleStatements(t, pythonRoleID)
 			for _, statement := range statements {
 				for _, action := range statement.Actions {
-					if strings.HasPrefix(action, "s3:") || action == "*" {
+					if contract.ActionMatchesService(action, "s3") {
 						t.Errorf("%s：statement %q 多出動作 %s：照片函式角色不能有任何 S3 動作或萬用動作", what, statement.Sid, action)
 					}
 				}
@@ -912,54 +914,6 @@ func TestPhotoFunctionRoleAllowsOnlyJobServiceInvoke(t *testing.T) {
 			jobServiceArns := []string{functionArnPrefix + derivedJobServiceName, functionArnPrefix + derivedJobServiceName + ":*"}
 			invokable := invokeAccessBySid(t, what, statements)
 			requireEqual(t, what+" 能呼叫的函式", invokable, map[string][]string{"LambdaJobServiceInvoke": jobServiceArns})
-
-			// 逐一指名不能呼叫的函式：照片函式自己與打包服務函式，不論帶不帶版本；失敗訊息才看得出是哪一條權限被加回來。
-			name := expectedFunctionName(stack)
-			refused := map[string][]string{
-				"照片函式自己": {functionArnPrefix + name, functionArnPrefix + name + ":*"},
-				"打包服務函式": {functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"},
-			}
-			for label, arns := range refused {
-				for _, arn := range arns {
-					for sid, resources := range invokable {
-						if slices.Contains(resources, arn) {
-							t.Errorf("%s：statement %q 允許呼叫%s (%s)：照片函式只能呼叫任務服務函式", what, sid, label, arn)
-						}
-					}
-				}
-			}
-		})
-	}
-}
-
-// spectra-scenario: infrastructure-environments / Self-invoke through a qualified ARN
-//
-// TestPhotoResourcesSelfInvokeCoversQualifiedArns 確認打包服務函式的角色能自呼叫，而且同時涵蓋不帶版本與帶版本或別名的 ARN：
-// 角色裡 Sid 是 LambdaSelfInvoke 的 statement，資源剛好是打包服務函式名稱的兩個 ARN (不帶版本，以及加上 :* 的形式)，
-// 所以打包服務以 context.invoked_function_arn (可能是別名或版本的 ARN) 呼叫自己時不會被拒絕；
-// 角色能呼叫的函式剛好兩組：自呼叫 (LambdaSelfInvoke) 與同一個 stack 的任務服務函式 (LambdaJobServiceInvoke)，每一組都含兩個 ARN，不能多出別的呼叫權限，也不能用萬用動作 *。
-// 照片函式不再自呼叫 (擷取 worker 由任務服務派送)，它的角色只能呼叫任務服務，由 TestPhotoFunctionRoleAllowsOnlyJobServiceInvoke 檢查；
-// 打包服務角色的逐項比對由 TestPackagerInvokePermissions 檢查，任務服務角色只能呼叫照片函式則由 TestJobServiceRoleInvokesOnlyExtractionFunction 檢查。
-func TestPhotoResourcesSelfInvokeCoversQualifiedArns(t *testing.T) {
-	for _, stack := range photoResourcesStacks {
-		t.Run(stack, func(t *testing.T) {
-			view := loadPhotoResources(t, stack, nil)
-
-			what := stack + " 的打包服務角色"
-			statements := view.roleStatements(t, packagerRoleID)
-
-			// 角色的任何 statement 都不能用萬用的動作 *，否則上面兩組以外的函式也能被呼叫。
-			for _, statement := range statements {
-				if slices.Contains(statement.Actions, "*") {
-					t.Errorf("%s：statement %q 用了萬用的動作 *，打包服務角色能呼叫的函式就不只兩組", what, statement.Sid)
-				}
-			}
-
-			// 兩組都要有不帶版本的函式 ARN 與 :* 形式的 ARN；剛好兩組，多一組或少一組、或 Sid 重複，比對都會失敗。
-			requireEqual(t, what+" 能呼叫的函式", invokeAccessBySid(t, what, statements), map[string][]string{
-				"LambdaSelfInvoke":       {functionArnPrefix + derivedPackagerName, functionArnPrefix + derivedPackagerName + ":*"},
-				"LambdaJobServiceInvoke": {functionArnPrefix + derivedJobServiceName, functionArnPrefix + derivedJobServiceName + ":*"},
-			})
 		})
 	}
 }
@@ -1058,7 +1012,7 @@ func TestPhotoResourcesExports(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s：化簡輸出 %s 的值失敗：%v", stack, name, err)
 				}
-				if text, isText := value.(string); isText && strings.Contains(text, "${"+pythonFunctionID) {
+				if text, isText := value.(string); isText && refersToPhotoFunction(text) {
 					t.Errorf("%s：輸出 %s 的值 %q 指向照片函式 %s：不能輸出照片函式的 ARN", stack, name, text, pythonFunctionID)
 				}
 				if output.ExportName == nil {
@@ -1463,7 +1417,7 @@ func TestPackagerRoleInlinePolicy(t *testing.T) {
 
 // s3AccessByResource 把一組 statement 允許的 S3 動作，依動作作用的資源分成三組：
 // jobs/* 底下的物件 (鍵 s3JobsKey)、packages/* 底下的物件 (鍵 s3PackagesKey) 與整個儲存桶 (鍵 s3BucketKey)。
-// 每一組的動作排序並去除重複，沒有任何動作的組不會出現在結果裡；只看以 s3: 開頭的動作。
+// 每一組的動作排序並去除重複，沒有任何動作的組不會出現在結果裡；只看會涵蓋 S3 的動作 (不分大小寫，也含萬用字元)。
 // 下列情況都回報錯誤：S3 動作與其他服務的動作混在同一個 statement、Effect 不是 Allow，
 // 或資源不是上面三種 (例如整個儲存桶所有物件的 /*，或其他前綴)。
 // stack 用來組出這個環境的儲存桶 ARN，what 說明這是哪個角色，只用在失敗訊息。
@@ -1474,7 +1428,7 @@ func s3AccessByResource(t *testing.T, what, stack string, statements []policySta
 	for _, statement := range statements {
 		var s3Actions []string
 		for _, action := range statement.Actions {
-			if strings.HasPrefix(action, "s3:") {
+			if contract.ActionMatchesService(action, "s3") {
 				s3Actions = append(s3Actions, action)
 			}
 		}
@@ -1606,7 +1560,7 @@ func invokeAccessBySid(t *testing.T, what string, statements []policyStatement) 
 	for _, statement := range statements {
 		hasLambdaAction := false
 		for _, action := range statement.Actions {
-			if strings.HasPrefix(action, "lambda:") {
+			if contract.ActionMatchesService(action, "lambda") {
 				hasLambdaAction = true
 			}
 		}
@@ -1633,7 +1587,8 @@ func invokeAccessBySid(t *testing.T, what string, statements []policyStatement) 
 // spectra-scenario: infrastructure-environments / Call the job service from the packaging service
 // spectra-scenario: infrastructure-environments / Let the job service invoke only the extraction worker
 //
-// TestPackagerInvokePermissions 逐項比對三個執行角色可以呼叫的函式 (每一項都含不帶版本的 ARN 與帶版本或別名的 :* ARN)：
+// TestPackagerInvokePermissions 逐項比對三個執行角色可以呼叫的函式 (每一項都含不帶版本的 ARN 與帶版本或別名的 :* ARN；
+// 打包服務角色的自呼叫也只在這裡檢查，動作寫成萬用動作時 invokeAccessBySid 會失敗)：
 // 打包服務角色只能呼叫自己 (自呼叫，打包 worker 用) 與同一個 stack 的任務服務函式 (Sid 是 LambdaJobServiceInvoke)，不能呼叫照片函式或 Go 函式；
 // 照片函式角色只能呼叫同一個 stack 的任務服務函式 (Sid 是 LambdaJobServiceInvoke)，不能呼叫自己、打包服務函式或其他函式 (例如 Go 函式)，完整的逐項檢查見 TestPhotoFunctionRoleAllowsOnlyJobServiceInvoke；
 // 任務服務角色只能呼叫同一個 stack 的照片函式 (Sid 是 LambdaExtractionInvoke，更完整的檢查見 TestJobServiceRoleInvokesOnlyExtractionFunction)；
@@ -1687,7 +1642,7 @@ func requireOnlyLogWriteActions(t *testing.T, what string, statements []policySt
 	t.Helper()
 	for _, statement := range statements {
 		for _, action := range statement.Actions {
-			if strings.HasPrefix(action, "logs:") && action != "logs:CreateLogStream" && action != "logs:PutLogEvents" {
+			if contract.ActionMatchesService(action, "logs") && action != "logs:CreateLogStream" && action != "logs:PutLogEvents" {
 				t.Errorf("%s不應該有日誌動作 %s (statement %q)：日誌群組由模板建立，角色只需要寫入自己的日誌群組", what, action, statement.Sid)
 			}
 		}
@@ -1985,6 +1940,29 @@ func TestJobServiceRoleInlinePolicy(t *testing.T) {
 	}
 }
 
+// refersToPhotoFunction 判斷化簡後的文字有沒有以 ${PythonFunction} 或 ${PythonFunction.…} 指向照片函式資源；
+// 名稱只是開頭相同的資源或參數 (例如 ${PythonFunctionName}) 不算。
+func refersToPhotoFunction(text string) bool {
+	return strings.Contains(text, "${"+pythonFunctionID+"}") || strings.Contains(text, "${"+pythonFunctionID+".")
+}
+
+// TestRefersToPhotoFunction 確認 refersToPhotoFunction 認得兩種指向照片函式的寫法，也不會誤認名稱相近的資源或參數。
+func TestRefersToPhotoFunction(t *testing.T) {
+	cases := map[string]bool{
+		"${" + pythonFunctionID + "}":         true,
+		"${" + pythonFunctionID + ".Arn}":     true,
+		"arn:x:${" + pythonFunctionID + "}:*": true,
+		"${" + pythonFunctionID + "Name}":     false,
+		"${" + packagerFunctionID + ".Arn}":   false,
+		pythonFunctionID:                      false,
+	}
+	for text, want := range cases {
+		if got := refersToPhotoFunction(text); got != want {
+			t.Errorf("文字 %q 是否指向照片函式：預期 %v，實際是 %v", text, want, got)
+		}
+	}
+}
+
 // requireNoReferenceToPhotoFunction 確認 node 底下沒有用 Ref 或 Fn::GetAtt 指向照片函式資源，也沒有 Fn::Sub 的變數 ${PythonFunction} 或 ${PythonFunction.…} 指向它；
 // 有的話每一處都回報錯誤，並列出行號。任務服務的名稱與 ARN 只靠照片函式的名稱組成，照片函式之後就能以 Ref 取得任務服務，兩支函式不會互相依賴。
 // what 說明這是哪個資源或屬性，只用在失敗訊息。
@@ -2011,7 +1989,7 @@ func requireNoReferenceToPhotoFunction(t *testing.T, what string, node *yaml.Nod
 	}
 	walk(node)
 	for _, text := range contract.CollectStrings(node) {
-		if strings.Contains(text, "${"+pythonFunctionID+"}") || strings.Contains(text, "${"+pythonFunctionID+".") {
+		if refersToPhotoFunction(text) {
 			t.Errorf("%s 的文字 %q 用 Fn::Sub 的變數指向照片函式 %s：任務服務要用函式名稱組出 ARN", what, text, pythonFunctionID)
 		}
 	}
@@ -2043,7 +2021,7 @@ func TestJobServiceRoleInvokesOnlyExtractionFunction(t *testing.T) {
 					}
 				}
 				for _, action := range statement.Actions {
-					if strings.HasPrefix(action, "lambda:") || action == "*" {
+					if contract.ActionMatchesService(action, "lambda") {
 						invokeStatements = append(invokeStatements, statement)
 						break
 					}

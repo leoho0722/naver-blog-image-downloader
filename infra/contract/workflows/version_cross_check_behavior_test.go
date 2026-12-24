@@ -67,7 +67,7 @@ type crossCheckRun struct {
 	env map[string]string
 	// files 是工作目錄裡要先建立的檔案 (路徑以 / 分隔、從工作目錄起算 -> 內容)，沒有時可以是 nil。
 	files map[string]string
-	// fakePython 為 true 時，PATH 的最前面放一個假的 python3 (見 crossCheckFakePythonScript)，用來確認腳本有沒有執行 python3。
+	// fakePython 為 true 時，PATH 只有一個目錄，裡面只有假的 python3 (見 crossCheckFakePythonScript)，用來確認腳本有沒有執行 python3。
 	fakePython bool
 }
 
@@ -102,7 +102,7 @@ func runCrossCheck(t *testing.T, bash string, run crossCheckRun) crossCheckOutco
 		t.Fatalf("寫出步驟腳本失敗：%v", err)
 	}
 
-	// scriptEnv 是這次執行腳本的完整環境變數：隔離的基本環境，加上呼叫端給的變數；需要假的 python3 時，PATH 的最前面是放它的 bin 目錄
+	// scriptEnv 是這次執行腳本的完整環境變數：隔離的基本環境，加上呼叫端給的變數；需要假的 python3 時，PATH 只有放它的 bin 目錄
 	scriptEnv := isolatedEnv(root, home)
 	fakeMarker := filepath.Join(root, "python3-called")
 	if run.fakePython {
@@ -115,7 +115,9 @@ func runCrossCheck(t *testing.T, bash string, run crossCheckRun) crossCheckOutco
 			t.Fatalf("寫出假的 python3 失敗：%v", err)
 		}
 		scriptEnv = slices.DeleteFunc(scriptEnv, func(entry string) bool { return strings.HasPrefix(entry, "PATH=") })
-		scriptEnv = append(scriptEnv, "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), crossCheckFakePythonMarkerEnv+"="+fakeMarker)
+		// PATH 只有放假的 python3 的目錄，不接測試機原本的 PATH：腳本改成呼叫 python、python3.12 或其他外部指令時，會因找不到指令而失敗，
+		// 不會悄悄用到測試機上真正的 Python，讓「假的 python3 沒有被呼叫」誤判成「沒有執行 Python」
+		scriptEnv = append(scriptEnv, "PATH="+bin, crossCheckFakePythonMarkerEnv+"="+fakeMarker)
 	}
 	for _, name := range slices.Sorted(maps.Keys(run.env)) {
 		scriptEnv = append(scriptEnv, name+"="+run.env[name])
@@ -265,7 +267,7 @@ var crossCheckPyprojectCases = []crossCheckPyprojectCase{
 //   - tomllib_module_in_working_directory：工作目錄放一個 tomllib.py (被載入時會寫出記號檔)，步驟仍通過，記號檔不存在 (-I 讓 Python 不從工作目錄載入模組)；
 //     同一個工作目錄以不加 -I 的 python3 -c 載入 tomllib 時，記號檔會出現 (控制組，確認這個檢查真的偵測得到載入)；
 //   - not_pyproject：版號檔的讀取方式是 plain-text (Platform CD 的 infra/platform/VERSION) 或 package-json 時，步驟成功結束而且沒有執行 python3
-//     (PATH 最前面是會寫記號的假 python3，記號沒有出現)；控制組：同一個假 python3 在 pyproject 時會被呼叫。
+//     (PATH 只有會寫記號的假 python3，記號沒有出現)；控制組：同一個假 python3 在 pyproject 時會被呼叫。
 //
 // 步驟還不存在時 (加步驟之前)，mustStepByName 找不到它，整個測試立刻失敗，sed 誤讀的失敗案例沒有任何步驟會擋下；
 // 把步驟的 python3 -I -c 暫時改成 python3 -c，tomllib_module_in_working_directory 就會失敗 (工作目錄的 tomllib.py 被載入，記號檔出現，步驟也因為讀不到版號而失敗)。
@@ -381,7 +383,7 @@ func TestDeployComponentCrossCheckRejectsMisreadPyprojectVersion(t *testing.T) {
 		// 控制組：同一個假的 python3，在讀取方式是 pyproject 時會被呼叫。這確認上面「沒有執行 python3」是步驟沒有執行，不是假的 python3 沒有生效
 		outcome := runCrossCheckStep(t, bash, step, stepEnv(versionFile, pyprojectCrossCheckFormat, "3.0.6"), map[string]string{versionFile: crossCheckSamePyproject}, true)
 		if !outcome.fakePythonCalled {
-			t.Errorf("控制組：版號檔的讀取方式是 %s 時，步驟必須執行 python3 (假的 python3 在 PATH 最前面)，實際沒有被呼叫：這個測試偵測不到 python3 被執行", pyprojectCrossCheckFormat)
+			t.Errorf("控制組：版號檔的讀取方式是 %s 時，步驟必須執行 python3 (PATH 只有假的 python3)，實際沒有被呼叫：這個測試偵測不到 python3 被執行", pyprojectCrossCheckFormat)
 		}
 	})
 }

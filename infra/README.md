@@ -56,7 +56,7 @@
 - **Go 的資源另放在 `ai-parser.yaml`，不放進共用模板**。照片 bucket、Python、Go 與 API Gateway 由各自的流程與版號部署：bucket 與 API Gateway 屬於平台發版線（`infra/platform/VERSION` 與 Platform CD，一次依序更新 photo-storage 與 API Gateway 兩個 stack），Python 是 `apps/backend/pyproject.toml` 與 Backend CD，Go 是 `apps/backend-go/VERSION` 與 Backend Go CD：只改其中一條線，不會重新部署另外兩條線，例如只改 Go 不牽動 Python 與平台的正式部署，只改 API 路由或 bucket 的設定也不必 bump 後端版號。
 - **每個 stack 都有對應的參數檔** `infra/params/<stack 名稱>.json`，內容是 `ParameterKey`／`ParameterValue` 的 JSON 清單，每次部署都明確傳入。
 - 模板裡的 **條件一律以「功能」命名**（例如 `UsePermissionsBoundary`、`ThrottleWholeStage`、`ThrottleAiRouteOnly`），只在 `Conditions` 區段由 `Environment` 或參數推得一次，資源只引用條件名稱，不直接比對環境名稱。新增環境或調整差異時，只需要改 `Conditions` 區段。
-- **打包服務函式與照片函式在同一個 stack**（`photo-resources.yaml`）：打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`）與照片函式用同一個映像，模板以 `ImageConfig.Command` 把入口換成 `packager_app.lambda_handler`（照片函式用映像預設的 `app.lambda_handler`）；記憶體 2048 MB、逾時 120 秒，與照片函式相同；`/tmp` 是 2048 MB（後端 3.0.6 起，打包時 ZIP 寫在這裡，照片函式與任務服務函式仍是 512 MB），有自己的執行角色（`<stack 名稱>-python-packager-role`，只有內嵌政策）與日誌群組，並匯出 `<環境>-PackagerFunctionArn`。維運時要知道：
+- **打包服務函式與照片函式在同一個 stack**（`photo-resources.yaml`）：打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`）與照片函式用同一個映像，模板以 `ImageConfig.Command` 把入口換成 `packager_app.lambda_handler`（照片函式用映像預設的 `app.lambda_handler`）；記憶體 2048 MB、逾時 120 秒，與照片函式相同；`/tmp` 是 2048 MB（後端 3.0.6 起，打包時 ZIP 寫在這裡，照片函式與任務服務函式仍是 512 MB；超過 512 MB 的部分依設定大小乘上執行時間計費，每次呼叫都算，包括輪詢，以每月 1,000 次打包加 10 萬次輪詢估計，每月不到 0.01 美元，這是估計值，尚未以帳單核對），有自己的執行角色（`<stack 名稱>-python-packager-role`，只有內嵌政策）與日誌群組，並匯出 `<環境>-PackagerFunctionArn`。維運時要知道：
   - **`packages/*` 權限與 `IMAGE_HOSTS` 只在打包服務函式**：照片函式的受管政策只有呼叫任務服務的權限（沒有任何 S3 權限），所以沒有任何 `packages/*` 的權限，也沒有 `IMAGE_HOSTS`；打包 ZIP 的讀寫與核准圖片主機清單都在打包服務函式（角色的內嵌政策與環境變數）。照片函式收到 `package` 的 worker 事件會直接忽略。
   - **日誌在打包服務的日誌群組**：打包 worker 與 API 路由的紀錄寫在 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組。被擋圖片主機的 `image_host_blocked` 紀錄也在這裡：用 CloudWatch Logs Insights 查詢時要選這個日誌群組，以 `event = "image_host_blocked"` 篩選。
   - **並行名額**：帳戶的 Lambda 並行上限只有 10、由所有函式共用，打包服務函式和其他函式一樣沒有設保留並行數（見「不設定保留並行數」）。`POST /api/packages`、`GET /api/packages/{package_id}` 由 API Gateway 直接接到打包服務，打包服務沒有名額時的回應見「API 路由一覽」。
@@ -171,6 +171,7 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 
 - `POST /api/photos` 的本文只能有 `blog_url`，必須帶 `Idempotency-Key`；帶 `action` 的請求（Web 1.8.2 以前的舊頁面）得到 400「這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2015）」。查詢任務進度與打包走表中的另外三條路由。照片函式不接任何 API 路由，只執行背景的擷取 worker（由任務服務以 `EXTRACTION_FUNCTION_NAME` 派送）。
 - **函式沒有並行名額時，由 API Gateway 回應**：任務服務或打包服務被 Lambda 節流時，函式不會執行，API Gateway 回 HTTP 503 `{"message":"Service Unavailable"}` 並帶 `access-control-allow-origin`，函式的日誌群組沒有任何紀錄。這是 2026-12-16 在測試環境把保留並行數暫時設成 0 的實測結果（`GET /api/jobs/{job_id}`、`POST /api/packages`、`GET /api/packages/{package_id}` 三條）；`POST /api/photos` 是同一種整合，依此推論也一樣，沒有另外實測。Web 的提交會以同一把 `Idempotency-Key` 自動重送，GET 查詢最多送 3 次，`POST /api/packages` 只送一次，仍失敗都顯示「伺服器暫時無法使用，請稍後再試」。這和任務服務自己回的 503「服務暫時忙碌，請稍後再試一次。」（派送結果不明之類的情況）不同，後者有日誌可查。
+  - **怎麼確認是這種 503**：函式的日誌查不到，要對照同一段時間的兩個 CloudWatch 指標（`naver-readonly` 就能讀）。任務服務或打包服務函式的 `Throttles`（`AWS/Lambda`）有值，而且 API 的 `5xx`（`AWS/ApiGateway`，維度 `ApiId`）同時增加，才是名額不足。HTTP API 的指標名稱是 `5xx`，不是 REST API 的 `5XXError`。只看其中一個不夠：任務失敗（文章不存在除外，那是 404）或打包失敗時，兩條 GET 本來就回 500，也算進 `5xx`；`Throttles` 也包含其他函式的內部呼叫被節流。正式環境開了詳細指標，`5xx` 可以再依路由細分（維度 `ApiId`、`Stage`、`Method`、`Resource`）；測試環境沒開，只能看整個 API。
 - 每條路由各有自己的整合與呼叫權限。模板的邏輯名稱是 `JobStatusRoute`、`JobStatusIntegration`、`JobStatusInvokePermission`，以及 `PackageCreate*`、`PackageStatus*` 開頭的同類資源。呼叫權限的 `SourceArn` 把路徑參數寫成 `*`：`/*/*/api/jobs/*`、`/*/*/api/packages`、`/*/*/api/packages/*`，因為 execute-api 的 ARN 用的是實際請求的路徑（例如 `job_id` 的實際值），不是模板裡的 `{job_id}`。
 - 路由名稱要和後端的路由對照表一致：任務服務與打包服務依 API Gateway 事件的 `routeKey` 找處理函式，模板裡接到這兩支函式（匯入 `<環境>-JobServiceFunctionArn` 或 `<環境>-PackagerFunctionArn`）的路由，路由鍵都必須在 Python 後端對應的路由對照表（`apps/backend/src/routes/jobs.py` 與 `packages.py` 的 `_ROUTES`）裡；對照表多出來的鍵允許，所以新增路由要先合併後端。`POST /api/photos` 從平台 1.3.1 起接任務服務，由這個一般的服務比對涵蓋。模板裡路由可以匯入的函式 ARN 只有三個：`<環境>-JobServiceFunctionArn` 與 `<環境>-PackagerFunctionArn`（這兩個和路由對照表比對），以及 `<環境>-GoFunctionArn`（認得、但不比對）。照片函式不接任何 API 路由（後端 3.0.2 起連這個匯出也移除了），所以 `<環境>-PythonFunctionArn` 和其他不認得的匯出一樣：任何路由匯入它，下面兩個測試都會失敗，提醒要決定這條路由接到哪支函式。Go 函式的路由不在這個比對裡（由 `apps/backend-go/infra_contract_test.go` 比對）。兩邊各有一個測試：`infra/contract/platform/route_tables_test.go` 的 `TestAPIGatewayRoutesMatchServiceRouteTables`（Platform CI 與 Infra CI 執行，讀 Python 原始碼，擋下只改模板的 PR），以及 `apps/backend/tests/test_route_table_template.py`（Backend CI 執行，擋下只改 Python 的 PR，並檢查處理函式讀取的路徑參數名和路由鍵 `{...}` 裡的名稱一致；另外有一個測試 `test_each_example_route_is_wired_through_template_route_table_and_handler`，把四個範例寫死，逐列確認模板的匯出、對照表的鍵與處理函式讀的路徑參數：任務服務的 `POST /api/photos`（不讀路徑參數）與 `GET /api/jobs/{job_id}`（讀 `job_id`），打包服務的 `POST /api/packages`（不讀）與 `GET /api/packages/{package_id}`（讀 `package_id`），這樣模板與對照表被一起改錯時也擋得住）。兩個 CI 的觸發路徑都不改：Backend CI 不監聽平台檔案，Platform CI 不監聽 Python 後端，各自在自己這一邊有變更時執行，再讀另一邊的檔案比對。
 
@@ -205,7 +206,7 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 - Lambda 呼叫權限的 `SourceArn` 一律是 `<API>/*/*/<路徑>`，且不帶 `SourceAccount`（如實重現正式現況，要收緊是獨立的變更）。
 - 兩個環境都用兩個客戶受管政策，不再是「正式用受管政策、測試用內嵌政策」。
 - 打包服務函式與任務服務函式的執行角色在兩個環境都有整個 bucket 的 `s3:ListBucket`，讀不到物件時 S3 回 `NoSuchKey`（不是 `AccessDenied`）。照片函式的角色在兩個環境都沒有任何 S3 權限。
-- 自呼叫權限一律涵蓋不帶版本與帶版本的函式 ARN（見「其他設計決策」）。
+- 自呼叫權限（打包服務與 Go）一律涵蓋不帶版本與帶版本的函式 ARN（見「其他設計決策」）。
 - 兩個環境都由 API Gateway 處理 CORS，允許的標頭相同（`content-type`、`idempotency-key`）。
 - `POST /api/photos/agent` 的路由、整合與呼叫權限，以及打包服務函式（`PackagerFunction`）與 Go 函式共用的 `IMAGE_HOSTS`，兩個環境一律存在，沒有開關（見上方「重點」）。
 - photo-storage 的 bucket 保留規則（需求「Photo bucket keeps only temporary data」）：版本控制兩個環境都是 `Suspended`；`packages/` 兩個環境都 1 天到期，並在 1 天後清除中斷的分段上傳；第三條規則 `clean-up-old-versions` 涵蓋整個 bucket，舊版本在變成舊版本 1 天後永久刪除，只剩刪除標記的物件會把刪除標記也清掉。模板沒有 `Mappings` 與條件 `ExpireTemporaryPackages`。唯一還有差異的是 `jobs/` 清除中斷的分段上傳（見上方表格）。
@@ -468,46 +469,11 @@ workflow 層級權限是 `{}`（什麼都沒有），`concurrency` 設在呼叫�
 - CloudFormation 更新開始後失敗會自動回滾，CD 失敗且不建立 tag。
 - **更新失敗時，重試或提交修正之前，先確認 stack 狀態**：以 `naver-readonly` 執行 `AWS_PROFILE=naver-readonly aws cloudformation describe-stacks --stack-name prod-photo-resources --region ap-northeast-1 --query 'Stacks[0].StackStatus' --output text`。失敗發生在更新開始之前（例如取得憑證或建立變更集時），stack 沒有被改動，會維持原本的穩定狀態：更新過的是 `UPDATE_COMPLETE`，建立或匯入後沒更新過的是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`；更新開始後失敗會回滾到 `UPDATE_ROLLBACK_COMPLETE`（已回到更新前的狀態）。`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗、不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS`（或其他 `_IN_PROGRESS`）要等它結束，再看一次；`UPDATE_ROLLBACK_FAILED` 代表回滾也失敗，要先以 `AWS_PROFILE=naver-readonly aws cloudformation describe-stack-events --stack-name prod-photo-resources --region ap-northeast-1` 找出失敗事件（`UPDATE_FAILED` 或 `UPDATE_ROLLBACK_FAILED`）的原因並排除，再以暫時啟用的 `naver-prod-deployer` 執行 `AWS_PROFILE=naver-prod-deployer aws cloudformation continue-update-rollback --stack-name prod-photo-resources --region ap-northeast-1 --role-arn arn:aws:iam::<帳號 ID>:role/naver-cfn-exec-prod` 繼續回滾（`--role-arn` 要用 CD 相同的 `naver-cfn-exec-prod`，之後的操作都會沿用它；不要加 `--resources-to-skip`，跳過的資源會被標成 `UPDATE_COMPLETE`，與模板不一致）。確認狀態是上面列出可以再更新的狀態之一（處理過回滾失敗的話會是 `UPDATE_ROLLBACK_COMPLETE`）且正式 API 可用之後，才依失敗原因重跑或提交修正。
 - `deploy` 失敗時，確認狀態是上面列出可以再更新的狀態之一後，若距離這個 run 的 `build` 完成不到 1 天，在 GitHub 的 run 頁面選「Re-run failed jobs」即可重試：映像標籤已存在而沿用 digest。超過 1 天（映像 artifact 只保留 1 天，見 `deploy-component.yml` 的 `retention-days`），或重跑時在下載映像的步驟失敗，先確認這個候選版本仍是要部署的版本（`main` 宣告的版號沒有變），再選「Re-run all jobs」重新建置並產生 artifact；平台線（Platform CD）沒有映像，不受映像 artifact 保存期限的限制。
-- **更新成功但 `release` 失敗而沒有 tag 時**：在這個 run 頁面選「**Re-run all jobs**」。只重跑 release（選「Re-run failed jobs」）在沒有 tag 時會被 `Refuse a re-run of only the release` 直接拒絕（在撰寫 Release Notes 之前失敗），release 不再自行從 git 歷史推斷哪個 commit 最後部署了這個版號。選「Re-run all jobs」會重新跑過版號與部署內容的關卡：通過時，對同一個 commit 會沿用 ECR 既有的映像 digest、CloudFormation 變更集為空，並在同一次執行裡建立 tag 與 Release；若 `main` 已改用新的版號，版號關卡會失敗，舊版號不會有 tag 與 Release，這是預期的結果，不要自行補 tag。失敗步驟是 `Verify deployed content still matches main before release` 時先看錯誤訊息：說明部署內容和 `main` 目前的內容不同時不要重跑，照下面「部署內容和 `main` 不同時失敗」處理；說明無法取得 `main`、讀不到 `main` 的版號或無法比對時，排除原因後同樣選「Re-run all jobs」重新判斷。
+- **更新成功但 `release` 失敗而沒有 tag 時**：在這個 run 頁面選「**Re-run all jobs**」。只重跑 release（選「Re-run failed jobs」）在沒有 tag 時會被 `Refuse a re-run of only the release` 直接拒絕（在撰寫 Release Notes 之前失敗），release 不再自行從 git 歷史推斷哪個 commit 最後部署了這個版號。**2026-12-20 之前觸發的 run 一律不要重跑**（四條發版線都一樣）：重跑沿用當時的 workflow，沒有這個拒絕步驟，tag 可能建在目前沒有部署的 commit 上。它們的版號都已經有 tag，或已被較新的版號取代，沒有需要補的（2026-12-23 核對）；過了 2027-01-19，這些 run 都超過 30 天的重跑期限，這幾句就可以刪掉。選「Re-run all jobs」會重新跑過版號與部署內容的關卡：通過時，對同一個 commit 會沿用 ECR 既有的映像 digest、CloudFormation 變更集為空，並在同一次執行裡建立 tag 與 Release；若 `main` 已改用新的版號，版號關卡會失敗，舊版號不會有 tag 與 Release，這是預期的結果，不要自行補 tag。失敗步驟是 `Verify deployed content still matches main before release` 時先看錯誤訊息：說明部署內容和 `main` 目前的內容不同時不要重跑，照下面「部署內容和 `main` 不同時失敗」處理；說明無法取得 `main`、讀不到 `main` 的版號或無法比對時，排除原因後同樣選「Re-run all jobs」重新判斷。
 
   **步驟拒絕建立 tag 時**：不要自行補 tag。先到 Actions 頁面看這條發版線還有沒有排隊中或執行中的 CD run，以及 `main` 上還沒跑完的 CI：有的話等它們結束，較新的修正會由它們部署並建立這個版號的 tag。都結束了仍沒有這個版號的 tag 時，bump 版號再合併：新版號的 run 會部署 `main` 目前的內容並建立新版號的 tag（Platform CD 會依序更新每個 stack，讓它們回到同一個 commit 的內容），舊版號不會有 tag 與 Release，和「版號不是 `main` 目前宣告的版號時失敗」那項的結果相同。
 
   **tag 已存在、只缺 Release 時**（例如 `Create release` 推送 tag 之後建立 Release 失敗）：在這個 run 頁面選「**Re-run failed jobs**」。`Check existing release tag` 排在拒絕只重跑之前，會確認遠端 tag 指向這次部署的 commit 且 Release 不存在（HTTP 404），接著略過拒絕判斷與內容比對，由 `Create release for existing tag` 以 `--verify-tag` 自動補建 Release，不移動也不重建 tag（這種情況不要選「Re-run all jobs」，重跑全部會在部署關卡看到 tag 已存在而略過，補不回 Release）。如果 `Check existing release tag` 因讀不到遠端 tag 而失敗，排除原因後先以 `git ls-remote` 確認 tag 是否存在（tag 已存在時選「Re-run failed jobs」，tag 不存在時改選「Re-run all jobs」）；如果是在已確認 tag 指向這次部署 commit 之後查詢 Release 失敗，排除原因後選「Re-run failed jobs」重新檢查。若超過初次執行 30 天已無法在 Actions 重跑，才改在本機執行 `gh release create <tag> --verify-tag --title "<元件> v<版號>" --generate-notes` 手動補建 Release（`--verify-tag` 讓遠端沒有這個 tag 時直接失敗，避免打錯版號時從預設分支建立新的 tag；元件是 `Backend`、`Backend Go` 或 `Platform`，和自動建立的 Release 標題相同；`--generate-notes` 由 GitHub 產生內容，不是 LKAIKit 撰寫的 Release Notes），不要移動或重建 tag。維持「不要自行補 tag」的規則。
-- **只重跑 release 之前，先核對 stack 目前部署的內容、tag 與 Release**（**只適用於拒絕只重跑 release 的變更合併之前觸發的舊 run**：重跑沿用原本那次執行的 workflow 檔，所以舊 run 只重跑 release 時仍走舊的歷史比對流程；新 run 在沒有 tag 時會直接拒絕只重跑 release，不需要走這份核對；Backend Go CD、Platform CD 與 Web CD 的舊 run 也照這一項）：舊版 `release` 不會去看 stack 實際部署了什麼，所以重跑舊 run 的 release 之前要自己確認 tag 會建在真正部署的那個 commit 上。核對一律用唯讀的 `naver-readonly`，每個 AWS 指令都明確帶 `--profile` 與 `--region`，紀錄裡的帳號 ID 一律遮蔽：
-  1. **找出要重跑的 run 部署的 commit**：到那個 run 的 `build` job，看 `Verify commit is on main` 步驟印出的「commit <完整 SHA> 位於 main」，那個 SHA 就是這個 run 部署的 commit（run 頁面標示的 commit 可能是 `main` 較新的 commit，不要拿它當依據）；映像標籤 `<版號>-<commit 前 12 碼>` 的後半也是它。
-  2. **tag 與 Release 是否已經存在**：`<版號>` 換成這個 run 的版號，Backend Go CD 的 tag 是 `backend-go-v<版號>`，Platform CD 是 `platform-v<版號>`。`git ls-remote` 有輸出代表 tag 已經推上去；`gh release view` 找得到會印出 Release 的內容，找不到會以錯誤結束。
-
-     ```bash
-     git ls-remote --tags origin backend-v<版號>
-     gh release view backend-v<版號>
-     ```
-
-  3. **stack 目前部署的內容，是不是這個 commit 的**：
-     - Python 與 Go 比對映像的 digest：stack 的映像參數記著目前使用的映像（帶 digest），和這個 run 的 `deploy` job 摘要（「Backend image」，列出標籤與 digest）寫的 digest 比對。Python 看 `prod-photo-resources` 的 `PythonImageUri`，Go 看 `prod-ai-parser` 的 `GoImageUri`；下面的指令以 Python 為例，Go 把 stack 名稱與參數名稱換掉。指令只印出 `@` 後面的 digest，不會印出帳號 ID。兩個 digest 相同，代表 stack 目前部署的就是這個 run 的 commit。
-
-       ```bash
-       aws cloudformation describe-stacks --stack-name prod-photo-resources \
-         --profile naver-readonly --region ap-northeast-1 \
-         --query "Stacks[0].Parameters[?ParameterKey=='PythonImageUri'].ParameterValue | [0]" --output text | sed 's/.*@//'
-       ```
-
-     - Platform CD 沒有映像，改比對模板：把 `prod-photo-storage` 與 `prod-api-gateway` 部署中的模板，和這個 run 的 commit 上對應的模板比對，兩份都沒有差異，才代表 stack 目前部署的是這個 run 的 commit。CloudFormation 保存的模板裡，中文這類非 ASCII 字元都已變成 `?`（2026-12-19 以 `naver-readonly` 查 `prod-photo-storage`、`prod-api-gateway`、`prod-photo-resources` 確認），所以比對前先把 repo 模板的非 ASCII 字元同樣換成 `?`（下面的 `perl`），不換的話每一行中文註解都會被列成差異；`diff -B` 忽略結尾空行的差異。這樣比對，2026-12-19 的正式環境和最新的 tag 沒有任何差異；有差異時先看差在哪裡再判斷。
-
-       ```bash
-       diff -B \
-         <(aws cloudformation get-template --stack-name prod-photo-storage \
-           --profile naver-readonly --region ap-northeast-1 --query TemplateBody --output text) \
-         <(git show <這個 run 的 commit>:infra/platform/photo-storage.yaml | perl -CS -pe 's/[^\x00-\x7F]/?/g')
-       diff -B \
-         <(aws cloudformation get-template --stack-name prod-api-gateway \
-           --profile naver-readonly --region ap-northeast-1 --query TemplateBody --output text) \
-         <(git show <這個 run 的 commit>:infra/platform/api-gateway.yaml | perl -CS -pe 's/[^\x00-\x7F]/?/g')
-       ```
-
-  4. **依核對結果處理**：
-     - tag 不存在，而且 stack 目前部署的就是這個 run 的 commit：可以重跑這個 run 的 release。
-     - tag 已經存在：舊 run 的 `create-release` 重跑會在建立 tag 時失敗；只缺 Release 時，改照上面「tag 已存在、只缺 Release 時」的手動 `gh release create --verify-tag` 做法補建（新 run 則直接選「Re-run failed jobs」自動補建）。
-     - **stack 目前部署的是別的內容（已有後續部署）**：不要重跑這個 run 的 release，否則 tag 會建在沒有部署的 commit 上。依歷史發版處理：後續部署沿用同一個版號時，改重跑那個後續 run 的 release（先對它做同樣的核對）；後續部署用的是較新的版號時，這個版號不補 tag 與 Release，和上面「步驟拒絕建立 tag 時」的「舊版號不會有 tag 與 Release」相同，不要自行補 tag。
 - 同一個版號、不同 commit 的部署（例如第一次部署失敗、修正後沒有 bump 版號）會推送新標籤與新映像，不會沿用修正前的映像。
 - **photo-resources 模板或它的正式參數檔的變更和程式變更一樣，要 bump 後端版號才會部署**；`infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json` 由 Backend Go CD 部署（要 bump `apps/backend-go/VERSION`），photo-storage 與 API Gateway 的模板與它們的正式參數檔由 Platform CD 部署（要 bump `infra/platform/VERSION`；測試參數檔由 Deploy Test 與本機部署使用），它們的變更都不觸發 Backend CD，也不部署 Python 的正式 stack。沒有 bump 時 Backend CD 不會失敗，而是略過並輸出 notice，逐一註明三個路徑（`apps/backend`、`infra/photo-resources.yaml`、`infra/params/prod-photo-resources.json`）自 `backend-v<version>` tag 以來有沒有變更；看到某個路徑「有 N 個 commit 的變更」，代表它的變更還沒部署，要 bump 版號才會套用。只改測試環境參數檔或 photo-resources 模板一致性檢查（`infra/contract/shared/**` 與根套件 `infra/contract/*.go`、`go.mod`、`go.sum`）的合併，也會觸發 Backend CI 與 Backend CD，CD 只是略過（`infra/contract` 的其他子套件，例如 `platform`、`workflows`、`account`、`aiparser`，不觸發 Backend CI）；測試環境參數檔不列在 notice 裡，因為 Backend CD 不部署它們（要經 Deploy Test 或本機部署才會套用到測試環境）。
 - **版號不是 `main` 目前宣告的版號時失敗**（這個比對只在 `backend-v<version>` tag 不存在、要部署時進行；tag 已存在就略過，不比對）：例如先後合併 `1.6.2` 與 `1.6.3` 兩個 commit，若 `1.6.3` 的 Backend CI 先跑完並完成部署，`1.6.2` 的 run 之後才輪到時會在版號檢查失敗，不會把正式環境換回 `1.6.2`。這時什麼都不用做；`1.6.2` 的變更已包含在 `1.6.3` 的 commit 裡，但不會有 `backend-v1.6.2` 的 tag 與 Release。
@@ -546,7 +512,7 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 
 - **版號已發布時略過，不是失敗**：Backend Go CI 的觸發路徑涵蓋 Go 程式、AI 解析器模板、正式參數檔，以及 `infra/photo-resources.yaml` 與 `infra/platform/api-gateway.yaml`（Go 的一致性測試會讀取它們），只改它們卻沒有 bump `apps/backend-go/VERSION` 的合併也會讓 Backend Go CD 跑起來。這時它不建置、不推送映像、不更新 stack，只在 log 輸出 notice，逐一註明自上一個 `backend-go-v*` tag 以來，Go 程式（`apps/backend-go`）、AI 解析器模板（`infra/ai-parser.yaml`）與正式參數檔（`infra/params/prod-ai-parser.json`）各自有沒有變更，每個路徑一行，讀 notice 就分得出是哪個路徑有變更。**看到某個路徑「有 N 個 commit 的變更」的 notice，代表那個路徑的程式、模板或正式參數檔改了但還沒部署，要 bump `apps/backend-go/VERSION` 才會套用**；三個路徑都沒有變更就是單純的略過。（Backend Go CD 先檢查 tag：tag 已存在就略過，不比對 `main` 的版號，所以沒有 bump 版號的 commit 不會因為 `main` 剛好有人 bump 了版號而失敗，仍然輸出略過的 notice；tag 不存在才是要部署，這時版號必須等於 `main` 宣告的版號，不相等時失敗。）
 - **更新 `prod-ai-parser` 時沿用 Anthropic secret 的 ARN**：參數檔只有 `Environment`，`deploy` 只補上 `GoImageUri`（`<repository>@<digest>`），`AnthropicSecretArn` 不傳，沿用 stack 上的現值（依據見「受保護值」）。`prod-ai-parser` 不存在時 Backend Go CD 無法建立它（缺少 `AnthropicSecretArn`），要先依「首次建立 `prod-ai-parser`」在本機建立。
-- **更新失敗不發版**：CloudFormation 更新開始後失敗會自動回滾，Backend Go CD 失敗，不建立 `backend-go-v<version>` tag 與 Release。重試或提交修正之前，先依「Backend CD」的「失敗時」確認 stack 狀態（stack 名稱換成 `prod-ai-parser`，判讀與 `continue-update-rollback` 的做法都相同）。`deploy` 失敗時，「Re-run failed jobs」可以重試：同一個 commit 的映像標籤已在 ECR，沿用它的 digest（距離 `build` 完成超過 1 天時映像 artifact 已過期，改用「Re-run all jobs」，見「Backend CD」的「失敗時」）。更新成功但 `release` 失敗而沒有 tag 時，改選「Re-run all jobs」；tag 已存在、只缺 Release 時選「Re-run failed jobs」自動補建（超過 30 天才手動補建，見「Backend CD」的「失敗時」）。只有拒絕只重跑 release 的變更合併之前觸發的舊 run，才需要照「只重跑 release 之前，先核對 stack 目前部署的內容、tag 與 Release」核對：tag 是 `backend-go-v<版號>`，stack 目前部署的內容看 `prod-ai-parser` 的 `GoImageUri` 的 digest。
+- **更新失敗不發版**：CloudFormation 更新開始後失敗會自動回滾，Backend Go CD 失敗，不建立 `backend-go-v<version>` tag 與 Release。重試或提交修正之前，先依「Backend CD」的「失敗時」確認 stack 狀態（stack 名稱換成 `prod-ai-parser`，判讀與 `continue-update-rollback` 的做法都相同）。`deploy` 失敗時，「Re-run failed jobs」可以重試：同一個 commit 的映像標籤已在 ECR，沿用它的 digest（距離 `build` 完成超過 1 天時映像 artifact 已過期，改用「Re-run all jobs」，見「Backend CD」的「失敗時」）。更新成功但 `release` 失敗而沒有 tag 時，改選「Re-run all jobs」；tag 已存在、只缺 Release 時選「Re-run failed jobs」自動補建（超過 30 天才手動補建，見「Backend CD」的「失敗時」）。
 - **只更新 `prod-ai-parser`**：Go 映像更新不改函式 ARN，不牽動 `prod-photo-storage`、`prod-photo-resources` 與 `prod-api-gateway`；反過來，Python 發版與平台發版也不會重新部署 Go。
 - **要部署（tag 不存在）時，版號必須是 `main` 目前宣告的版號**，處理方式與 Backend CD 相同（較舊版號的 run 失敗不是問題；較新版號的 run 被取消時要重跑它）；tag 已存在而略過時不比對。
 - **部署內容的比對與略過時的 warning 和 Backend CD 相同**（見「Backend CD」的「失敗時」）：沿用同一個版號修正時，較舊 commit 的 run 因部署內容和 `main` 不同而失敗，由同一個版號較新的 commit 的 run 部署；版號已有 tag 時，部署內容的修正要再 bump `apps/backend-go/VERSION`。Go 的部署內容是 `prod-ai-parser` 的模板與正式參數檔，加上 `apps/backend-go` 底下除了 `*_test.go`、`testdata` 與 `*.md` 以外的檔案（Go 的 Dockerfile 以 `COPY . .` 複製整個資料夾，但測試與文件不影響建置出來的執行檔）。改 Dockerfile 的複製範圍時，要一起改 `backend-go-cd.yml` 的 `image_source_paths` 與合約測試的對照表。
@@ -581,7 +547,7 @@ Backend Go CD（`backend-go-cd.yml`）接在 Backend Go CI 之後（`workflow_ru
 - **略過說明以整個 `infra/platform` 資料夾為單位（已知限制，追蹤在 #197）**：notice 分不出是哪份模板有未發布的變更，所以只為 API Gateway bump 版號，也會把 `photo-storage.yaml` 裡還沒發布的 bucket 變更一起部署出去（背景見「其他設計決策」的「照片 bucket 放在平台線」）。bump 平台版號之前，先用 `git log <最新的 platform-v* tag>..main -- infra/platform/photo-storage.yaml infra/params/prod-photo-storage.json` 確認 bucket 有沒有未發布的變更，有的話確認那是要一起發布的。
 - **只更新 `prod-photo-storage` 與 `prod-api-gateway`，而且 photo-storage 在前**：`prod-photo-resources`（Python）匯入 photo-storage 匯出的 `<環境>-PhotoBucketName`，`prod-api-gateway` 匯入 `prod-GoFunctionArn`、`prod-PackagerFunctionArn` 與 `prod-JobServiceFunctionArn`，匯入不到時更新失敗並回滾（見「stack 之間的介面與建立順序」）。Python 或 Go 換映像不改變函式 ARN，不需要重新部署 API Gateway。**這兩個 stack 必須已經存在**：Platform CD 不檢查 stack 是否存在，不存在時 `deploy` 會嘗試建立；`prod-photo-storage` 不存在時建立會因 bucket 名稱重複而失敗（見「重新匯入正式資源」的「photo-storage 的匯入」）。
 - **更新失敗不發版**：CloudFormation 更新開始後失敗會自動回滾，回滾完成（`UPDATE_ROLLBACK_COMPLETE`）時失敗的那個 stack 會回到更新前的狀態，Platform CD 失敗，不建立 tag 與 Release。兩個 stack 依序更新：`prod-photo-storage` 失敗時，`prod-api-gateway` 完全沒有被更新；`prod-photo-storage` 成功、`prod-api-gateway` 失敗時，bucket 的變更已經生效但沒有 tag（重跑時 photo-storage 的變更集為空）。下面的指令以 `prod-api-gateway` 為例，失敗的是 `prod-photo-storage` 時，把指令裡的 stack 名稱換成它，判讀與 `continue-update-rollback` 的做法都相同。**重試或提交修正之前，先確認 stack 狀態**：以 `naver-readonly` 執行 `AWS_PROFILE=naver-readonly aws cloudformation describe-stacks --stack-name prod-api-gateway --region ap-northeast-1 --query 'Stacks[0].StackStatus' --output text`。失敗發生在更新開始之前（例如取得憑證或建立變更集時），stack 沒有被改動，會維持原本的穩定狀態：更新過的是 `UPDATE_COMPLETE`，建立或匯入後沒更新過的是 `CREATE_COMPLETE` 或 `IMPORT_COMPLETE`；更新開始後失敗會回滾到 `UPDATE_ROLLBACK_COMPLETE`（已回到更新前的狀態）。`CREATE_COMPLETE`、`UPDATE_COMPLETE`、`UPDATE_ROLLBACK_COMPLETE`、`IMPORT_COMPLETE`、`IMPORT_ROLLBACK_COMPLETE` 都可以再更新（`ROLLBACK_COMPLETE` 是建立失敗、不能更新）；`UPDATE_ROLLBACK_IN_PROGRESS`（或其他 `_IN_PROGRESS`）要等它結束，再看一次；`UPDATE_ROLLBACK_FAILED` 代表回滾也失敗，要先以 `AWS_PROFILE=naver-readonly aws cloudformation describe-stack-events --stack-name prod-api-gateway --region ap-northeast-1` 找出失敗事件（`UPDATE_FAILED` 或 `UPDATE_ROLLBACK_FAILED`）的原因並排除，再以暫時啟用的 `naver-prod-deployer` 執行 `AWS_PROFILE=naver-prod-deployer aws cloudformation continue-update-rollback --stack-name prod-api-gateway --region ap-northeast-1 --role-arn arn:aws:iam::<帳號 ID>:role/naver-cfn-exec-prod` 繼續回滾（`--role-arn` 要用 CD 相同的 `naver-cfn-exec-prod`，之後的操作都會沿用它；不要加 `--resources-to-skip`，跳過的資源會被標成 `UPDATE_COMPLETE`，與模板不一致）。確認狀態是上面列出可以再更新的狀態之一（處理過回滾失敗的話會是 `UPDATE_ROLLBACK_COMPLETE`）且正式 API 可用之後，才依下面的處理方式重跑或提交修正。處理方式分兩種：
-  - **暫時性的失敗**（例如 AWS 或 GitHub 暫時出錯，程式與設定都沒有問題）：`deploy` 失敗時，先確認狀態是上面列出可以再更新的狀態之一，再在原本的 run 頁面選「Re-run failed jobs」重跑（它使用原本的 commit 與 workflow 檔，不含之後的修正）。更新成功但 `release` 失敗而沒有 tag 時，改選「Re-run all jobs」（兩個 stack 的變更集都會為空，release 在同一次執行建立 tag 與 Release）；tag 已存在、只缺 Release 時，選「Re-run failed jobs」自動補建 Release（見「Backend CD」的「失敗時」）。只有拒絕只重跑 release 的變更合併之前觸發的舊 run，才需要照「只重跑 release 之前，先核對 stack 目前部署的內容、tag 與 Release」核對：tag 是 `platform-v<版號>`，平台沒有映像，stack 目前部署的內容改比對 `prod-photo-storage` 與 `prod-api-gateway` 部署中的模板（那一項有指令）。
+  - **暫時性的失敗**（例如 AWS 或 GitHub 暫時出錯，程式與設定都沒有問題）：`deploy` 失敗時，先確認狀態是上面列出可以再更新的狀態之一，再在原本的 run 頁面選「Re-run failed jobs」重跑（它使用原本的 commit 與 workflow 檔，不含之後的修正）。更新成功但 `release` 失敗而沒有 tag 時，改選「Re-run all jobs」（兩個 stack 的變更集都會為空，release 在同一次執行建立 tag 與 Release）；tag 已存在、只缺 Release 時，選「Re-run failed jobs」自動補建 Release（見「Backend CD」的「失敗時」）。
   - **需要新 commit 的修正**：合併後會不會觸發 Platform CI，要看改到的檔案。改到觸發路徑內的檔案（`infra/platform/` 底下的檔案、`infra/params/prod-api-gateway.json`、`infra/params/test-api-gateway.json`、`infra/params/prod-photo-storage.json`、`infra/params/test-photo-storage.json`、`infra/contract/platform/` 底下的檔案、`infra/contract/` 根目錄的 Go 檔與 `go.mod`、`go.sum`、`.github/workflows/platform-ci.yml`）時，合併後會觸發 Platform CI，它成功後接著觸發 Platform CD，版號沒有發布過就會再部署。只改到觸發路徑以外的檔案（例如 `.github/workflows/platform-cd.yml`、`.github/workflows/deploy-component.yml`）時，合併不會觸發 Platform CI，也就不會有 Platform CD。這時要在同一個 PR bump `infra/platform/VERSION`，也就是改成一個還沒有 tag 的新版號（做法見「標準回復」），合併後由新的 Platform CI 觸發 Platform CD，部署修正後的 commit。
 - **要部署（tag 不存在）時，版號必須是 `main` 目前宣告的版號**，處理方式與 Backend CD 相同（較舊版號的 run 失敗不是問題；較新版號的 run 被取消時要重跑它）；合併 bump 平台版號的 PR 之後，確認 `main` 宣告的版號有對應的 `platform-v` tag 與 Release。
 - **部署內容的比對與略過時的 warning 和 Backend CD 相同**（見「Backend CD」的「失敗時」）：平台線沒有映像，不傳 `image_source_paths`，部署內容只有兩個 stack 的模板與正式參數檔（`infra/platform/photo-storage.yaml`、`infra/params/prod-photo-storage.json`、`infra/platform/api-gateway.yaml`、`infra/params/prod-api-gateway.json`）。略過時的 warning 逐行列出不同的檔案，看得出是哪份模板有未發布的變更；notice 仍以整個 `infra/platform` 資料夾為單位（見上面 #197 的已知限制）。
@@ -623,10 +589,10 @@ Backend CD（Python）、Backend Go CD 與 Platform CD 各自獨立、可能同�
 
 **預覽正式 stack 的變更清單**。確定「只改了預期的資源」才合併。預覽的內容必須是 CI 已通過的那個 commit，不是工作目錄裡的檔案：工作目錄可能有還沒提交、還沒通過 CI 的改動，預覽的清單就和之後部署的內容對不上。
 
-1. 確認這個 PR 的 CI 全部通過，而且通過的就是目前的 head commit（`gh pr checks <PR 編號>`）。PR 分支要已包含最新的 `main`：`pull_request` 觸發的 CI 測的是 PR 合併進 `main` 的結果，分支已包含 `main` 時，head commit 的內容才等於那個結果。預覽之後、合併之前 `main` 又合併了別的 PR 時，重做一次。
+1. 確認這個 PR 的 CI 全部通過（`gh pr checks <PR 編號>`）。下面的指令會在同一次查詢再確認一次，檢查沒有全部通過時不會取得 commit；它只看得到已經出現的檢查，剛推新 commit 時，先等這個 PR 該跑的 workflow 都出現在 `gh pr checks` 而且跑完，再執行指令。PR 分支要已包含最新的 `main`：`pull_request` 觸發的 CI 測的是 PR 合併進 `main` 的結果，分支已包含 `main` 時，head commit 的內容才等於那個結果。預覽之後、合併之前，`main` 又合併了別的 PR，或 PR 又有新的 commit 時，重做一次。
 2. 經擁有者同意後，暫時啟用 `naver-prod-deployer`（見「本機操作身分」）。
 3. 執行下面的指令：以 head commit 建立乾淨的 worktree（`--detach`，不建立也不移動分支），從裡面取模板與正式參數檔，建立一份**不執行**的變更集。把印出的 commit 記進 PR 說明或 change 的 `tasks.md`，之後才對得上「預覽的是哪一版」。
-4. 逐項向擁有者說明變更集後刪除它，停用 `naver-prod-deployer` 並確認金鑰狀態是 `Inactive`，最後才合併。
+4. 逐項向擁有者說明變更集後刪除它，停用 `naver-prod-deployer` 並確認金鑰狀態是 `Inactive`，最後才合併。合併時帶上預覽的 commit：`gh pr merge <PR 編號> --squash --match-head-commit <預覽的 commit>`，PR 在預覽之後有新的 commit 時會拒絕合併。
 
 | `STACK_NAME` | `TEMPLATE_PATH` | `IMAGE_PARAMETER` |
 | --- | --- | --- |
@@ -639,8 +605,12 @@ Backend CD（Python）、Backend Go CD 與 Platform CD 各自獨立、可能同�
 export AWS_PROFILE=naver-prod-deployer
 export AWS_REGION=ap-northeast-1
 
-# 這個 PR 的 head commit（完整 SHA）；先確認它的 CI 已經通過
-PREVIEW_COMMIT="$(gh pr view <PR 編號> --json headRefOid --jq .headRefOid)"
+# 一次查詢同時取得 PR 的 head commit（完整 SHA）與它的檢查結果；全部通過才會有值，
+# 避免「看 CI」和「取得 commit」之間，有人或自動修正 job 又推了新的 commit
+PREVIEW_COMMIT="$(gh pr view <PR 編號> --json headRefOid,statusCheckRollup --jq '
+  if (.statusCheckRollup | length) > 0
+    and all(.statusCheckRollup[]; (.conclusion // .state) as $result | $result == "SUCCESS" or $result == "SKIPPED" or $result == "NEUTRAL")
+  then .headRefOid else empty end')"
 # 要預覽的 stack，對照上表填寫
 STACK_NAME=prod-photo-resources
 TEMPLATE_PATH=infra/photo-resources.yaml
@@ -657,7 +627,7 @@ PREVIEW_IMAGE_URI=""
 
   git fetch --quiet origin
   # 先確認本機有這個 commit：不在本機時 merge-base 也會失敗，訊息會誤報成「沒有包含 main」
-  git cat-file -e "${PREVIEW_COMMIT:?請先設定 PREVIEW_COMMIT}^{commit}" 2>/dev/null \
+  git cat-file -e "${PREVIEW_COMMIT:?沒有取得 commit：PR 的檢查還沒全部通過，先執行 gh pr checks 查看}^{commit}" 2>/dev/null \
     || { echo "本機沒有 commit ${PREVIEW_COMMIT}：fork 的 PR 先執行 git fetch origin pull/<PR 編號>/head" >&2; exit 1; }
   git merge-base --is-ancestor origin/main "$PREVIEW_COMMIT" \
     || { echo "PR 分支還沒包含最新的 main：先把 main 合併進 PR 分支（或 rebase），等 CI 重跑通過再預覽" >&2; exit 1; }
@@ -713,7 +683,7 @@ aws cloudformation delete-change-set --change-set-name <變更集 ARN>
   - 在原本那支函式的日誌群組以 Logs Insights 查 `filter event = "worker_event_ignored"`。
 
   第一個 PR 部署後又 revert 時也有同樣的損失：已經排給新函式的事件，revert 之後沒有程式處理，對應的任務或打包停在 `processing` 到期限為止，使用者要重新送出。
-- **移除 export**：先讓每個匯入方停止匯入並部署成功，再移除 export。CloudFormation 不允許移除仍被匯入的 export，順序錯了，更新會失敗並回滾。合併前先確認兩個環境都沒有匯入方。`naver-readonly` 沒有 `cloudformation:ListImports` 權限（2026-12-19 實測回 `AccessDenied`），所以兩個環境的做法不同：測試環境直接查；正式環境讀每個 stack 目前部署的模板，export 的名稱只能出現在註解與提供方自己的輸出，不能出現在 `Fn::ImportValue`。
+- **移除 export**：先讓每個匯入方停止匯入並部署成功，再移除 export。CloudFormation 不允許移除仍被匯入的 export，順序錯了，更新會失敗並回滾。合併前先確認兩個環境都沒有匯入方。`naver-readonly` 沒有 `cloudformation:ListImports` 權限（2026-12-19 實測回 `AccessDenied`），所以兩個環境的做法不同：測試環境直接查；正式環境讀每個 stack 目前部署的模板，export 的名稱只能出現在註解與提供方自己的輸出，不能出現在 `Fn::ImportValue`（`-B2` 一起印出前兩行，`Fn::ImportValue:` 和名稱寫在不同行時也看得到）。
 
   ```bash
   # export 名稱去掉環境前綴，例如 PackagerFunctionArn
@@ -727,7 +697,7 @@ aws cloudformation delete-change-set --change-set-name <變更集 ARN>
       --query 'StackSummaries[?StackStatus!=`DELETE_COMPLETE`].StackName' --output text); do
     echo "== $stack"
     AWS_PROFILE=naver-readonly aws cloudformation get-template --stack-name "$stack" --region ap-northeast-1 \
-      --query TemplateBody --output text | grep -n "$EXPORT_NAME"
+      --query TemplateBody --output text | grep -n -B2 "$EXPORT_NAME"
   done
   ```
 
@@ -800,7 +770,7 @@ workflow 層級權限是 `{}`，各 job 只宣告自己需要的權限，三個 
 
 - 暫時性的失敗（網路、GitHub Pages 暫時不可用、LKAIKit 暫時不可用）：到那次 Web CD 的 run 頁面選「**Re-run all jobs**」。`version` 會重新判斷版號關卡（tag 是否已存在、版號是否仍是 `main` 宣告的版號、部署內容是否仍等於 `main`），通過才建置、部署，再建立 tag 與 Release。`pages` 成功、只有 `release` 失敗時（網站已更新、沒有 tag）也一樣，會再部署一次相同的網站內容，再補上 tag 與 Release。
 - 沒有 tag 時不要選「Re-run failed jobs」：它不會重跑已成功的 `version`，會沿用第一次執行的判斷。例如 run A 的部署失敗之後，run B 已部署並發布了較新的版本，這時只重跑 A 失敗的 job，會把 A 的內容蓋回網站。所以 `deploy-pages.yml` 的 build 與 deploy 的第一步都會確認版號關卡是這次執行做的判斷（`version` job 傳入的 `version_run_attempt` 等於這次的 `github.run_attempt`），不是就失敗並要求改選「Re-run all jobs」，網站與 tag 都不變。只有 `release` 失敗而沒有 tag 時，只重跑 release 一樣會被 `Refuse a re-run of only the release` 拒絕（若拿不到 `pages` 的輸出，則在更前面的 `Validate release inputs` 失敗），不建立 tag，請改選「Re-run all jobs」。
-- `release` 失敗時，先看這個版號的 tag 與 Release 是否已存在（`git ls-remote --tags origin web-v<版號>` 與 `gh release view web-v<版號>`；只有拒絕只重跑 release 的變更合併之前觸發的舊 run，才需要照「Backend CD」的「失敗時」的「只重跑 release 之前，先核對 stack 目前部署的內容、tag 與 Release」核對線上網站的 commit，也就是最後一次成功的 `pages` job 中 `Verify commit is on main` 印出的完整 SHA）：
+- `release` 失敗時，先看這個版號的 tag 與 Release 是否已存在（`git ls-remote --tags origin web-v<版號>` 與 `gh release view web-v<版號>`）：
   - 沒有 tag：照上面選「Re-run all jobs」。`main` 這時若已宣告較新的版號，重跑會在 `version` 因版號不是 `main` 宣告的版號而失敗，這個版號就不會有 tag 與 Release：網站會由較新版號的 run 部署並建立它的 tag，和另外三條發版線的「舊版號不會有 tag 與 Release」相同，不要自行補 tag。
   - 已有 tag、缺 Release：共用的 `create-release` 先推送 tag 再建立 Release，兩步之間失敗時會這樣。這時選「Re-run all jobs」會在 `version` 因 tag 已存在而略過，補不回 Release；**先選「Re-run failed jobs」**，`release-component.yml` 的 `Check existing release tag` 會確認遠端 tag 指向這次部署的 commit、略過拒絕判斷與內容比對，由 `Create release for existing tag` 以 `--verify-tag` 自動補建 Release（不重新部署、不移動 tag）。若因為 `Validate release inputs` 拿不到 `pages` 傳出的執行次數而失敗，或超過初次執行 30 天已無法重跑，才改手動補建：先確認遠端 tag 指向那次 Web CD 實際建置的 commit（run 頁面顯示的 commit 可能是 `main` 較新的 commit，要以那次 run 的「pages / Build Pages artifact」裡 `Verify commit is on main` 印出的完整 SHA 為準），再以 `gh release create web-v<版號> --verify-tag --title "Web v<版號>" --notes-file <Release Notes 檔案>` 補建 Release（`--verify-tag` 讓 tag 不存在時直接失敗，不會另外建立 tag）；不重新部署、不移動 tag。
 - **切換時確認沒有舊的 Deploy Pages run 還在進行**：合併這個流程的 PR 之前，確認沒有排隊、等待或執行中的 Deploy Pages run（`gh run list --workflow deploy-pages.yml` 列出的每個 run 的狀態都要是 `completed`）；有的話等它結束再合併，否則它可能在新的 Web CD 部署並建立 tag 之後，才把舊內容部署上去。
@@ -822,15 +792,15 @@ workflow 層級權限是 `{}`，各 job 只宣告自己需要的權限，三個 
 
 | 子套件 | 檢查內容 | 由誰執行 |
 | --- | --- | --- |
-| `infra/contract`（根套件） | 各子套件共用的載入與求值工具本身：模板與參數檔的載入（保留 `!Ref`、`!If` 等簡寫標籤，拒絕未知標籤、重複的鍵、錨點與合併鍵）、條件求值、依參數化簡 `!If` 與資源求值、內建函式簡寫的辨識、workflow 載入、repo 路徑；以及 `shared` 與 `platform` 共用的檢查邏輯（模板在各環境的取值與化簡 `EnvironmentView`，含 `Fn::Sub`；取值輔助；公開入口偵測；帳號 ID 偵測），和 `shared`、`platform`、`aiparser` 三者共用的刪除政策分類表與檢查，它們自己的測試只在這裡做一次（`TestDeletionClassificationTable`、`TestPublicEntryDetectorFindsKnownPatterns`）；這些工具出錯會讓所有子套件的檢查失真，所以也要執行測試 | Infra CI（`./...`）；Backend CI、Platform CI 與 Backend Go CI 因它變動而觸發（`push` 與 `pull_request` 都是），分別執行 `. ./shared ./platform`、`. ./platform` 與 `. ./aiparser ./platform`，三條發版線的 CI 都會執行根套件 |
+| `infra/contract`（根套件） | 各子套件共用的載入與求值工具本身：模板與參數檔的載入（保留 `!Ref`、`!If` 等簡寫標籤，拒絕未知標籤、重複的鍵、錨點與合併鍵）、條件求值、依參數化簡 `!If` 與資源求值、內建函式簡寫的辨識、workflow 載入、repo 路徑；以及 `shared` 與 `platform` 共用的檢查邏輯（模板在各環境的取值與化簡 `EnvironmentView`，含 `Fn::Sub`；取值輔助；公開入口偵測；帳號 ID 偵測），和 `shared`、`platform`、`aiparser` 三者共用的刪除政策分類表與檢查，以及 `shared` 與 `aiparser` 共用的非同步呼叫設定檢查（`CheckEventInvokeConfigs`）與 Python 期限常數讀取（`ReadRepoPythonIntegerConstant`，略過 docstring），它們自己的測試只在這裡做一次（`TestDeletionClassificationTable`、`TestPublicEntryDetectorFindsKnownPatterns`）；這些工具出錯會讓所有子套件的檢查失真，所以也要執行測試 | Infra CI（`./...`）；Backend CI、Platform CI 與 Backend Go CI 因它變動而觸發（`push` 與 `pull_request` 都是），分別執行 `. ./shared ./platform`、`. ./platform` 與 `. ./aiparser ./platform`，三條發版線的 CI 都會執行根套件 |
 | `infra/contract/shared` | photo-resources 模板（照片服務）：不含 Go 資源、沒有 bucket（沒有 `AWS::S3::Bucket`，bucket 屬性的檢查在 `platform`）、輸出只有 `PackagerFunctionArn` 與 `JobServiceFunctionArn`（照片函式不匯出 ARN）、沒有參數 `PhotoBucketName` 與 `WebOrigin`，打包服務函式與任務服務函式的 `S3_BUCKET_NAME` 與 S3 權限的 ARN 都以 `Fn::ImportValue` 匯入 `<環境>-PhotoBucketName`（照片函式沒有 `S3_BUCKET_NAME`），而且這個名稱由 `infra/platform/photo-storage.yaml` 匯出（為此只讀它的輸出與 bucket 名稱，不檢查它的其他內容）、沒有 `EnableAiParser`／`AiParserEnabled`、打包服務函式一律有 `IMAGE_HOSTS`（值是三個核准主機，直接寫成純文字字面值，不能用 `Fn::If` 等內建函式），照片函式與任務服務函式沒有 `IMAGE_HOSTS`、`JOB_SERVICE_FUNCTION_NAME` 只在打包服務函式與照片函式（值都是任務服務函式的 `Ref`，任務服務函式自己沒有）、照片函式的受管政策與角色只能呼叫同一個 stack 的任務服務（Sid `LambdaJobServiceInvoke`，含不帶版本與 `:*` 兩個 ARN），沒有任何 S3 動作與其他函式（`TestPhotoFunctionRoleAllowsOnlyJobServiceInvoke`；`packages/*` 的權限只在打包服務的角色）、任務服務的角色只能呼叫同一個 stack 的照片函式（Sid `LambdaExtractionInvoke`，兩個 ARN 都由名稱組成，不能用 `Ref`、`Fn::GetAtt` 指向照片函式）且 S3 只有 `jobs/*` 與儲存桶列舉、任務服務函式的環境變數 `EXTRACTION_FUNCTION_NAME` 是照片函式的名稱（只有任務服務函式有）、打包服務的角色沒有任何 `jobs/*` 的 S3 動作（任務只經任務服務讀取）、沒有任何資源用到 `s3:HeadObject` 或忽略 cfn-lint 規則、刪除政策分類、自呼叫權限（只有打包服務）、export 名稱、權限邊界條件、正式環境沒有公開入口（Function URL、principal 為 `*` 的呼叫權限）、兩個參數檔不含帳號 ID 與 `PhotoBucketName` | Backend CI 的模板檢查 job（`./shared`）與 Infra CI（`./...`） |
-| `infra/contract/platform` | **照片儲存模板**（`infra/platform/photo-storage.yaml`，檔案是 `photo_storage_test.go`）：只放 S3 資源（不放函式與 IAM）、bucket 的屬性（加密含禁止 SSE-C、擁有權、公開存取封鎖、CORS；兩個環境的版本控制都是 `Suspended`、生命週期都剛好三條規則 `expire-jobs`、`expire-packages`、`clean-up-old-versions`，模板沒有 `Mappings` 與條件 `ExpireTemporaryPackages`）、刪除政策分類與正式環境保留資料、沒有帳號識別值、輸出與 export 名稱（`<環境>-PhotoBucketName`）、參數檔（正式檔含 `naver-blog-download-jobs`，測試檔只有 `Environment`）、沒有公開入口。**API Gateway 模板**（`infra/platform/api-gateway.yaml`）：沒有 `EnableAiParser`／`AiParserEnabled`、AI 路由資源在兩個環境一律建立且 stage 依賴它、正式 CORS 只允許 GitHub Pages 的來源（`https://leoho0722.github.io`，不得是 `*`、不得帶路徑或結尾斜線），允許的方法剛好是 `GET`、`POST`、`OPTIONS`，標頭（含 `idempotency-key`）不變、沒有 `OPTIONS` 路由、AI 路由的 `RouteSettings` 只在正式存在且 stage 其他節流不變、路由與整合都掛在同一份模板的 API、匯入的 export 名稱符合命名規則（只匯入任務服務、打包服務與 Go 函式三個函式的 ARN，平台 1.3.1 起不再匯入照片函式的）、`POST /api/photos` 的整合 `PhotosIntegration` 的 `DependsOn` 要含它自己的呼叫權限 `PhotosInvokePermission`（`TestAPIGatewayPhotosIntegrationWaitsForInvokePermission`，兩個環境都檢查）、刪除政策分類、正式環境沒有公開入口（`ANY` 路由、`$default` 路由、principal 為 `*` 的呼叫權限）、參數檔不含帳號 ID；AI 路由的 `RouteKey`（`POST ` 加路徑）與呼叫權限的路徑，取自 `apps/backend-go/http.go` 的常數 `agentPhotoPath`（`go_handler_path_test.go` 以 `go/parser` 讀原始碼，不寫死 `/api/photos/agent`；找不到這個常數、或它的值不是單一個字串字面值時，整個套件在 `TestMain` 印出指出檔案與常數的訊息後失敗，不略過，`TestReadGoStringConstant` 有固定原始碼的案例）。另有三個對照測試。`TestAPIGatewayImportsMatchExportedNames`：對 `test`、`prod` 各以自己的參數檔求出有效的匯入與 export（條件不成立的資源與輸出不算，`Fn::If` 只算被選中的分支；條件或名稱求值不出來時失敗並列出模板與項目，不略過），API Gateway 匯入的名稱，都必須是同一個環境的 photo-resources、photo-storage 或 AI 解析器三份模板其中一份 export 的，三個提供方在同一個環境 export 的名稱兩兩不重複（photo-storage 的 `PhotoBucketName` 不被 API Gateway 匯入，只參與名稱重複檢查；平台 1.3.1 起不再要求 photo-resources 的 `PythonFunctionArn` 被 API Gateway 匯入，因為照片函式不接任何路由，後端 3.0.2（change `06-retire-photo-function-routes`）已移除這個匯出）。`TestPhotoStorageExportMatchesBackendImports`：photo-storage 匯出的 bucket 名稱沒有條件，photo-resources 必須匯入它；AI 解析器模板不匯入 photo-storage 匯出的任何名稱（它只經任務服務函式的 ARN 取得任務，那個 ARN 由 photo-resources 匯出，不在這裡檢查）。前兩個測試讀多份模板，才擋得住只改其中一邊的名稱；三條發版線的 CI 都執行整個 `platform`，所以只改其中一邊時，那一邊的 CI 就會失敗。`TestAPIGatewayRoutesMatchServiceRouteTables`：讀 Python 兩支路由檔（`apps/backend/src/routes/jobs.py` 與 `packages.py`）的 `_ROUTES`（逐行讀原始碼，寫法改了就失敗，有 `TestReadRouteTableKeys` 的固定字串案例）；測試與正式兩個環境的每條路由，都要歸到三個已知匯入名稱（`JobServiceFunctionArn`、`PackagerFunctionArn`、`GoFunctionArn`）之一，匯入 `PythonFunctionArn`（照片函式不接任何 API 路由）或其他不認得的名稱都算失敗，任務服務與打包服務在兩個環境都至少要有一條路由（否則比對會空轉）；接到任務服務與打包服務的路由鍵（含平台 1.3.1 起的 `POST /api/photos`），都要在對應的對照表裡，對照表多出的鍵允許；`GoFunctionArn` 認得、但不比對；change 04 加的「接到照片函式的路由鍵也要在任務服務的對照表裡」轉送比對已刪除；只改 Python 的那一邊，由 Backend CI 的 `apps/backend/tests/test_route_table_template.py` 擋下（它也用同一套逐行規則讀 `_ROUTES`，這裡讀不懂的寫法在 Backend CI 就會失敗）；兩個 CI 的觸發路徑都不改 | Platform CI（`. ./platform`）、Backend CI（`. ./shared ./platform`）、Backend Go CI（`. ./aiparser ./platform`）與 Infra CI（`./...`）；只改 photo-resources、AI 解析器模板或 Go 的 `agentPhotoPath` 時，由 Backend CI 或 Backend Go CI 在部署前擋下 |
+| `infra/contract/platform` | **照片儲存模板**（`infra/platform/photo-storage.yaml`，檔案是 `photo_storage_test.go`）：只放 S3 資源（不放函式與 IAM）、bucket 的屬性（加密含禁止 SSE-C、擁有權、公開存取封鎖、CORS；兩個環境的版本控制都是 `Suspended`、生命週期都剛好三條規則 `expire-jobs`、`expire-packages`、`clean-up-old-versions`，模板沒有 `Mappings` 與條件 `ExpireTemporaryPackages`）、刪除政策分類與正式環境保留資料、沒有帳號識別值、輸出與 export 名稱（`<環境>-PhotoBucketName`）、參數檔（正式檔含 `naver-blog-download-jobs`，測試檔只有 `Environment`）、沒有公開入口。**API Gateway 模板**（`infra/platform/api-gateway.yaml`）：沒有 `EnableAiParser`／`AiParserEnabled`、AI 路由資源在兩個環境一律建立且 stage 依賴它、正式 CORS 只允許 GitHub Pages 的來源（`https://leoho0722.github.io`，不得是 `*`、不得帶路徑或結尾斜線），允許的方法剛好是 `GET`、`POST`、`OPTIONS`，標頭（含 `idempotency-key`）不變、沒有 `OPTIONS` 路由、AI 路由的 `RouteSettings` 只在正式存在且 stage 其他節流不變、路由與整合都掛在同一份模板的 API、匯入的 export 名稱符合命名規則（只匯入任務服務、打包服務與 Go 函式三個函式的 ARN，平台 1.3.1 起不再匯入照片函式的）、`POST /api/photos` 的整合 `PhotosIntegration` 的 `DependsOn` 要含它自己的呼叫權限 `PhotosInvokePermission`（`TestAPIGatewayPhotosIntegrationWaitsForInvokePermission`，兩個環境都檢查）、刪除政策分類、正式環境沒有公開入口（`ANY` 路由、`$default` 路由、principal 為 `*` 的呼叫權限）、參數檔不含帳號 ID；AI 路由的 `RouteKey`（`POST ` 加路徑）與呼叫權限的路徑，取自 `apps/backend-go/http.go` 的常數 `agentPhotoPath`（`go_handler_path_test.go` 以 `go/parser` 讀原始碼，不寫死 `/api/photos/agent`；找不到這個常數、或它的值不是單一個字串字面值時，用到 AI 路由的測試（經由 `goHandlerAgentPath` 取得路徑）會失敗並指出檔案與常數，不略過，其他測試照常執行，`TestReadGoStringConstant` 有固定原始碼的案例）。另有三個對照測試。`TestAPIGatewayImportsMatchExportedNames`：對 `test`、`prod` 各以自己的參數檔求出有效的匯入與 export（條件不成立的資源與輸出不算，`Fn::If` 只算被選中的分支；條件或名稱求值不出來時失敗並列出模板與項目，不略過），API Gateway 匯入的名稱，都必須是同一個環境的 photo-resources、photo-storage 或 AI 解析器三份模板其中一份 export 的，三個提供方在同一個環境 export 的名稱兩兩不重複（photo-storage 的 `PhotoBucketName` 不被 API Gateway 匯入，只參與名稱重複檢查；平台 1.3.1 起不再要求 photo-resources 的 `PythonFunctionArn` 被 API Gateway 匯入，因為照片函式不接任何路由，後端 3.0.2（change `06-retire-photo-function-routes`）已移除這個匯出）。`TestPhotoStorageExportMatchesBackendImports`：photo-storage 匯出的 bucket 名稱沒有條件，photo-resources 必須匯入它；AI 解析器模板不匯入 photo-storage 匯出的任何名稱（它只經任務服務函式的 ARN 取得任務，那個 ARN 由 photo-resources 匯出，不在這裡檢查）。前兩個測試讀多份模板，才擋得住只改其中一邊的名稱；三條發版線的 CI 都執行整個 `platform`，所以只改其中一邊時，那一邊的 CI 就會失敗。`TestAPIGatewayRoutesMatchServiceRouteTables`：讀 Python 兩支路由檔（`apps/backend/src/routes/jobs.py` 與 `packages.py`）的 `_ROUTES`（逐行讀原始碼，寫法改了就失敗，有 `TestReadRouteTableKeys` 的固定字串案例）；測試與正式兩個環境的每條路由，都要歸到三個已知匯入名稱（`JobServiceFunctionArn`、`PackagerFunctionArn`、`GoFunctionArn`）之一，匯入 `PythonFunctionArn`（照片函式不接任何 API 路由）或其他不認得的名稱都算失敗，任務服務與打包服務在兩個環境都至少要有一條路由（否則比對會空轉）；接到任務服務與打包服務的路由鍵（含平台 1.3.1 起的 `POST /api/photos`），都要在對應的對照表裡，對照表多出的鍵允許；`GoFunctionArn` 認得、但不比對；change 04 加的「接到照片函式的路由鍵也要在任務服務的對照表裡」轉送比對已刪除；只改 Python 的那一邊，由 Backend CI 的 `apps/backend/tests/test_route_table_template.py` 擋下（它也用同一套逐行規則讀 `_ROUTES`，這裡讀不懂的寫法在 Backend CI 就會失敗）；兩個 CI 的觸發路徑都不改 | Platform CI（`. ./platform`）、Backend CI（`. ./shared ./platform`）、Backend Go CI（`. ./aiparser ./platform`）與 Infra CI（`./...`）；只改 photo-resources、AI 解析器模板或 Go 的 `agentPhotoPath` 時，由 Backend CI 或 Backend Go CI 在部署前擋下 |
 | `infra/contract/aiparser` | AI 解析器模板：Go 角色只對單一 secret 授權、角色沒有任何 S3 動作與 S3 ARN、角色呼叫任務服務的權限（Sid `InvokeJobService`）只有 `lambda:InvokeFunction` 與匯入的任務服務函式 ARN（不帶版本與別名）、刪除政策分類、export 名稱、權限邊界、環境變數與固定值（Go 函式的環境變數是 `JOB_SERVICE_FUNCTION_NAME`、`IMAGE_HOSTS`、`ANTHROPIC_MODEL`、`ANTHROPIC_SECRET_ARN` 四個，沒有 `S3_BUCKET_NAME`）；兩個參數檔都只有 `Environment`、不含 `PhotoBucketName`、儲存桶名稱或 S3 ARN；環境變數 `JOB_SERVICE_FUNCTION_NAME` 與角色的呼叫權限都以 `Fn::ImportValue` 匯入 `<環境>-JobServiceFunctionArn`（模板沒有自己用 stack 名稱推導任務服務的函式名稱），這個名稱由 `infra/photo-resources.yaml` 匯出（為此只讀它的輸出）；模板匯入的名稱只有任務服務函式 ARN 這一個，模板沒有 `AWS::S3::Bucket`、儲存桶名稱或 S3 ARN（`TestAIParserTemplateHasNoBucket`）；正式函式設定只放 secret ARN 不放金鑰、參數檔不含帳號 ID | Backend Go CI（`./aiparser`；`infra/photo-resources.yaml` 變動時也會執行）與 Infra CI（`./...`） |
 | `infra/contract/account` | 帳戶模板：信任條件（含沒有 OIDC provider 資源、provider ARN 由 `AWS::AccountId` 組成、只接受不可變格式的 `sub`）、權限範圍（含 `prod-photo-storage`、`test-photo-storage` 兩個 stack）、沒有 `DeleteStack`（含這兩個 stack）、`infra/*.yaml`、`infra/platform/*.yaml` 與 `infra/params/*.json` 都不含 12 位數帳號 ID 或含帳號 ID 的 ARN | Infra CI（`./...`） |
 | `infra/contract/workflows` | workflow 的結構：觸發條件、來源條件、權限分配、`needs`、environment、concurrency（Backend CD、Backend Go CD、Platform CD 與 Web CD 的 group 依來源條件決定，不合格的 run 各自一組，四個 group 互不相同）、映像標籤格式、可重複使用的 workflow 的 `build` 與 `deploy` 都比對 `origin/main` 的版號、每次部署都傳入參數檔、測試 API ID 不出現在 `env:` 與步驟輸出、持有 OIDC 權限的 `deploy` job 的 `docker` 指令只能是 `load`、`image inspect`、`tag`、`push`；三個呼叫端傳入的輸入與 secret（區域由呼叫端以輸入傳入，三份必須相同；`AWS_ACCOUNT_ID` 在可重複使用的 workflow 是 `required: true`，三個呼叫端的 secret 剛好是它加四個 `LKAI_*`、值都是同名運算式，只有宣告 `environment: production` 的 job 引用它）；可重複使用的 workflow 的映像輸入選填（三個都填或都不填）、略過時的 warning 步驟、四份讀版號的 `read_version`（`deploy-component.yml` 三份、`release-component.yml` 一份）逐字相同，而且 `package-json` 讀法只讀頂層的 `version`；Backend Go CD 與 Platform CD 的略過（含 notice 的路徑）、Platform CD 沒有映像輸入、依序更新 `prod-photo-storage` 與 `prod-api-gateway`（實際執行更新步驟，確認 photo-storage 失敗時不會更新 API Gateway）、Deploy Test 依序更新四個測試 stack 並在摘要列出四個（受保護的參數只有 `AnthropicSecretArn` 與 `WebOrigin`）、Platform CI 的觸發路徑（`push` 與 `pull_request` 相同，含兩個 photo-storage 參數檔）與每個 Release Notes 路徑都有觸發、photo-storage 的模板與兩個參數檔不會觸發 Backend CI（模板與正式參數檔也不會觸發 Backend Go CI）、Infra CI 的 `cfn-lint` 涵蓋 photo-storage 模板、`prod-ai-parser` 的正式參數檔沒有 `AnthropicSecretArn`、Backend Go CI 的觸發路徑含 `infra/params/prod-ai-parser.json`、Python、Go、平台與 Web 四條發版線（發版線表 `release_lines_test.go`）的元件名稱、tag 前綴、版號檔、concurrency group、Release Notes 路徑互不重疊，三條 AWS 線另外檢查 stack（Web 沒有 stack、映像與區域，這些欄位必須是空的；Python 與 Go 之間另外檢查 ECR repository）、三個 CI 的模板檢查都用 `.github/actions/setup-cfn-lint` 安裝 cfn-lint（版號只鎖在那個 action 的一處，`.github/workflows/` 沒有任何步驟直接以 pip 安裝 cfn-lint）、`Dockerfile` 與 `linux/amd64` 建置方式相容；Web 發版線：Deploy Pages 只接受 `workflow_call`（沒有 `push`、手動執行與 concurrency），build 與 deploy 的第一步都拒絕沿用較早一次執行的版號關卡（以 bash 實際執行比對），只有 Web CD 呼叫它，整個 `.github/workflows/` 只有它使用 `actions/deploy-pages`、只有它的 job 與 Web CD 呼叫它的 job 宣告 `pages: write`；`deploy-component.yml` 的 `build` job 在版號步驟之後，以 `python3 -I -c` 與 `tomllib` 再讀一次 `pyproject.toml` 的版號，和 `sed` 讀到的不同或讀不到時失敗（只對 `pyproject` 讀法執行，看守與實際執行步驟的行為測試在 `deploy_component_test.go`、`version_cross_check_behavior_test.go`，含工作目錄裡的 `tomllib.py` 不會被載入）；必要檢查的 job 的 `actions/checkout` 只接受觸發的 commit（不設 `repository`，`ref` 只能不寫或是 `${{ github.sha }}`）、必要檢查步驟實際生效的 shell 只能是預設或 `bash`（依步驟、job、workflow 的 `defaults.run.shell` 求出）、四條 CD 的 `workflow_run` 各自只等自己那條線的 CI；Web CD 的 job 順序（`version` → `pages` → `release`）、權限、concurrency、傳給 `release-component.yml` 的輸入、`version` job 的版號關卡步驟與 `deploy-component.yml` 的 `build` job 逐字相同、Web 的部署內容與 Node.js 的版號交叉比對；Web CI 的 `push` 路徑涵蓋 Web 的每一個部署內容路徑，所有 workflow 的 Node 與 pnpm 版本都不寫死，改讀 `apps/web/.node-version` 與 `apps/web/package.json` 的 `packageManager`（`github-scripts-test.yml` 例外，它測的是 `.github/scripts`） | Infra CI（`./...`） |
 | `apps/backend-go/infra_contract_test.go` | 只核對 Go 常數與模板字面值：AI 路由路徑（讀 `infra/platform/api-gateway.yaml`）、AI 路由沒有開關、模型名稱規則、Go 函式的環境變數只有 `ANTHROPIC_SECRET_ARN`、模板裡匯入任務服務函式 ARN 的環境變數名稱等於 Go 讀取的 `JOB_SERVICE_FUNCTION_NAME`、兩份模板（Go 函式與打包服務函式 `PackagerFunction`）的 `IMAGE_HOSTS` 都等於 Go 的核准清單（三個主機，不看順序，值必須是字面值），而且函式的環境變數裡不能有其他以 `IMAGE_HOSTS` 結尾的名稱 | Backend Go CI |
 
-**`shared` 與 `platform` 共用根套件 `infra/contract` 的輔助函式**（載入模板與參數檔、化簡屬性、取值輔助、公開入口偵測、帳號 ID 偵測），刪除政策分類表與檢查連 `aiparser` 也共用同一份，只在根套件維護；各子套件的 `helpers_test.go` 只留接 `testing.T` 的薄包裝與自己專用的輔助函式。根套件的檔案變動會觸發 Backend CI、Backend Go CI、Platform CI 與 Infra CI，所以共用程式的改動會被各條線自己執行的根套件與子套件測試一起檢查，不會有一邊修了、另一邊沒跟上卻沒人發現的情形。`aiparser` 其餘的輔助函式（含多處理 `Fn::ImportValue` 的 `Fn::Sub` 化簡）仍是自己的一份。
+**`shared` 與 `platform` 共用根套件 `infra/contract` 的輔助函式**（載入模板與參數檔、化簡屬性、取值輔助、公開入口偵測、帳號 ID 偵測），刪除政策分類表與檢查連 `aiparser` 也共用同一份，非同步呼叫設定的檢查與 Python 期限常數的讀取由 `shared` 與 `aiparser` 共用，都只在根套件維護；各子套件的 `helpers_test.go` 只留接 `testing.T` 的薄包裝與自己專用的輔助函式。根套件的檔案變動會觸發 Backend CI、Backend Go CI、Platform CI 與 Infra CI，所以共用程式的改動會被各條線自己執行的根套件與子套件測試一起檢查，不會有一邊修了、另一邊沒跟上卻沒人發現的情形。`aiparser` 其餘的輔助函式（含多處理 `Fn::ImportValue` 的 `Fn::Sub` 化簡）仍是自己的一份。
 
 所有 `go test` 都加上 `-count=1`，因為 Go 的測試快取不會因為模組之外的檔案改變而失效，模板、參數檔與 workflow 都在 `infra/contract` 模組之外，不加的話只改模板時可能直接沿用上次的成功結果。
 
@@ -1220,6 +1190,17 @@ aws lambda get-policy --function-name "$PROD_FUNCTION" --query Policy --output t
   | jq '.Statement[].Principal'
 ```
 
+**確認部署中的模板是哪個 commit 的**：以 `naver-readonly` 取出 stack 部署中的模板，和那個 commit 的模板比對，沒有輸出就是相同。CloudFormation 保存的模板裡，中文這類非 ASCII 字元都已變成 `?`（2026-12-19 以 `naver-readonly` 查三個正式 stack 確認），所以比對前先把 repo 模板的非 ASCII 字元同樣換成 `?`（下面的 `perl`），不換的話每一行中文註解都會被列成差異；`diff -B` 忽略結尾空行的差異。下面以 `prod-api-gateway` 為例，其他 stack 換掉名稱與模板路徑（`prod-photo-storage` 是 `infra/platform/photo-storage.yaml`、`prod-photo-resources` 是 `infra/photo-resources.yaml`、`prod-ai-parser` 是 `infra/ai-parser.yaml`）：
+
+```bash
+diff -B \
+  <(aws cloudformation get-template --stack-name prod-api-gateway \
+    --profile naver-readonly --region ap-northeast-1 --query TemplateBody --output text) \
+  <(git show <commit 或 tag>:infra/platform/api-gateway.yaml | perl -CS -pe 's/[^\x00-\x7F]/?/g')
+```
+
+Python 與 Go 還要看映像：stack 的參數 `PythonImageUri`、`GoImageUri` 記著目前使用的映像。以目前的模板搭配舊映像回復過時，模板與映像可能來自不同的 commit，兩者都要比對。
+
 ## 重新匯入正式資源
 
 「匯入」是把已經存在的資源交給 stack 管理，不重建、不停機、API 網址與 bucket 內的資料都不變。適用情境：正式 stack 不見了（例如被誤刪，資源因 `Retain` 保留下來）、或要把資源重新接管。正式 stack 的第一次接管用的就是同一套做法（先匯入並對齊，再套用差異）；2026-12-09 照片 bucket 搬到 photo-storage 時，`prod-photo-storage` 與 `test-photo-storage` 也是這樣建立的（見下方「photo-storage 的匯入」）。
@@ -1510,8 +1491,22 @@ export AWS_REGION=ap-northeast-1
 AWS_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 PROD_EXEC_ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/naver-cfn-exec-prod"
 
+# 列出最近 10 個發版 tag，看過再選要退回哪一版
+git fetch --tags
+git for-each-ref --count=10 --sort=-version:refname --format='%(refname:short)' 'refs/tags/backend-v*'
+```
+
+選好之後填進 `ROLLBACK_TAG`，再執行：
+
+```bash
+# 上面選的 tag，不早於 backend-v2.5.0
+ROLLBACK_TAG="<前一個 backend-v tag>"
+
 (
   set -euo pipefail
+  # 還沒填 tag、填到別條發版線的 tag，或版本太舊時，在這裡就停下
+  { [[ "$ROLLBACK_TAG" == backend-v* ]] && git merge-base --is-ancestor backend-v2.5.0 "$ROLLBACK_TAG"; } \
+    || { echo "ROLLBACK_TAG 要填 backend-v2.5.0 或之後的 tag，目前是：$ROLLBACK_TAG" >&2; exit 1; }
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "$WORK_DIR"' EXIT
 
@@ -1519,15 +1514,13 @@ PROD_EXEC_ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/naver-cfn-exec-prod"
     infra/params/naver-account-bootstrap.json)"
   ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
 
-  # 1. 找前一個發版 tag，取出該版的模板與參數檔（放在 repo 外；只會用到 photo-resources 的模板與參數檔）
-  git fetch --tags
-  git tag --list 'backend-v*' --sort=-version:refname | head
-  git archive <前一個 backend-v tag> infra | tar -x -C "$WORK_DIR"
+  # 1. 取出該版的模板與參數檔（放在 repo 外；只會用到 photo-resources 的模板與參數檔）
+  git archive "$ROLLBACK_TAG" infra | tar -x -C "$WORK_DIR"
 
   # 2. 找該版的映像：標籤是 <版號>-<commit 前 12 碼>
-  SHA12="$(git rev-parse --short=12 '<前一個 backend-v tag>^{commit}')"
+  SHA12="$(git rev-parse "${ROLLBACK_TAG}^{commit}" | cut -c1-12)"
   DIGEST="$(aws ecr describe-images --repository-name "$PROD_REPOSITORY" \
-    --image-ids "imageTag=<版號>-${SHA12}" --query 'imageDetails[0].imageDigest' --output text)"
+    --image-ids "imageTag=${ROLLBACK_TAG#backend-v}-${SHA12}" --query 'imageDetails[0].imageDigest' --output text)"
 
   # 3. 更新 prod-photo-resources（和 Backend CD 相同的做法；不更新平台的 stack）
   jq --arg image "${ECR_REGISTRY}/${PROD_REPOSITORY}@${DIGEST}" \
@@ -1554,23 +1547,36 @@ PROD_EXEC_ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/naver-cfn-exec-prod"
 
 **每個 `backend-go-v*` tag 的模板都可用**（見「回復的下限」），下面的指令取出整個 tag 的 `infra`，可以直接用；但那一版的映像要還在 ECR（最近 10 個），已經被清除的版本要走標準回復，由 CD 重新建置。也可以用**目前的模板搭配舊映像**，但映像不能早於 `backend-go-v1.0.7`：把指令的模板與參數檔換成目前 `main` 的 `infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json`，`GoImageUri` 用舊映像的 digest。
 
+先列出最近 10 個發版 tag，看過再選：
+
+```bash
+git fetch --tags
+git for-each-ref --count=10 --sort=-version:refname --format='%(refname:short)' 'refs/tags/backend-go-v*'
+```
+
+選好之後填進 `ROLLBACK_TAG`，再執行：
+
 ```bash
 # 假設已設定 AWS_PROFILE、AWS_REGION、AWS_ACCOUNT_ID、ECR_REGISTRY、PROD_EXEC_ROLE_ARN、GO_REPOSITORY（見「首次建立 prod-ai-parser」）
+# 上面選的 tag
+ROLLBACK_TAG="<前一個 backend-go-v tag>"
+
 (
   set -euo pipefail
+  # 還沒填 tag，或填到別條發版線的 tag 時，在這裡就停下
+  { [[ "$ROLLBACK_TAG" == backend-go-v* ]] && git rev-parse --quiet --verify "refs/tags/$ROLLBACK_TAG" >/dev/null; } \
+    || { echo "ROLLBACK_TAG 要填現有的 backend-go-v tag，目前是：$ROLLBACK_TAG" >&2; exit 1; }
   : "${ECR_REGISTRY:?請先在同一個終端機執行「首次建立 prod-ai-parser」開頭的環境設定（只要設定段，不要執行整個區塊）}"
   : "${PROD_EXEC_ROLE_ARN:?請先在同一個終端機執行「首次建立 prod-ai-parser」開頭的環境設定（只要設定段，不要執行整個區塊）}"
   : "${GO_REPOSITORY:?請先在同一個終端機執行「首次建立 prod-ai-parser」開頭的環境設定（只要設定段，不要執行整個區塊）}"
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "$WORK_DIR"' EXIT
 
-  git fetch --tags
-  git tag --list 'backend-go-v*' --sort=-version:refname | head
-  git archive <前一個 backend-go-v tag> infra | tar -x -C "$WORK_DIR"
+  git archive "$ROLLBACK_TAG" infra | tar -x -C "$WORK_DIR"
 
-  SHA12="$(git rev-parse --short=12 '<前一個 backend-go-v tag>^{commit}')"
+  SHA12="$(git rev-parse "${ROLLBACK_TAG}^{commit}" | cut -c1-12)"
   DIGEST="$(aws ecr describe-images --repository-name "$GO_REPOSITORY" \
-    --image-ids "imageTag=<版號>-${SHA12}" --query 'imageDetails[0].imageDigest' --output text)"
+    --image-ids "imageTag=${ROLLBACK_TAG#backend-go-v}-${SHA12}" --query 'imageDetails[0].imageDigest' --output text)"
 
   jq --arg image "${ECR_REGISTRY}/${GO_REPOSITORY}@${DIGEST}" \
     '. + [{ParameterKey: "GoImageUri", ParameterValue: $image}]' \
@@ -1595,20 +1601,38 @@ PROD_EXEC_ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/naver-cfn-exec-prod"
 
 photo-storage 的問題出在到期規則時，回復模板也找不回已經過期被刪除的物件。
 
+**先列出 tag，再確認退版有沒有用**：前一個 tag 的模板可能和正式環境現在的內容相同，退回去什麼都不會變。以 `prod-api-gateway` 為例（`prod-photo-storage` 換成表格裡它的兩個檔案），沒有輸出，或只差註解與 `Description`，就代表退到那一版沒有作用：
+
+```bash
+git fetch --tags
+git for-each-ref --count=10 --sort=-version:refname --format='%(refname:short)' 'refs/tags/platform-v*'
+git diff <要退回的 tag> <最新的 platform-v tag> -- infra/platform/api-gateway.yaml infra/params/prod-api-gateway.json
+```
+
+2026-12-23 比對的結果：
+
+- **`prod-api-gateway` 沒有可以退的前一版**：從最早可用的 `platform-v1.3.1` 起，之後的版本最多只改過這份模板的註解。出問題時往前修：revert 有問題的 commit 或直接修正，bump `infra/platform/VERSION`，由 Platform CD 部署（做法見「標準回復」）。
+- **`prod-photo-storage` 只有退到 `platform-v1.1.1` 才有作用**：`platform-v1.2.0` 起只改過註解與 `Description`。`platform-v1.1.1` 的正式 bucket 會保留舊版本，`packages/` 也沒有到期規則。
+
+之後的平台版本改了這兩份模板的內容時，更新或刪掉這兩點。
+
 回復 `prod-api-gateway`。只有照「回復的下限」的三步回到後端 3.0.0 以前時，才會用到 `platform-v1.3.0`；它的模板沒有 `PhotosIntegration` 的 `DependsOn: PhotosInvokePermission`，要在取出模板之後、部署之前加上（指令會暫停，讓你修改），否則整合可能比照片函式的新權限先切回去，那幾秒的提交會失敗（見「要分多個 PR 上線的變更」）：
 
 ```bash
-# 假設已設定 AWS_PROFILE、AWS_REGION、AWS_ACCOUNT_ID、PROD_EXEC_ROLE_ARN（見「緊急回復（Python）」）
+# 假設已設定 AWS_PROFILE、AWS_REGION、AWS_ACCOUNT_ID、PROD_EXEC_ROLE_ARN（見「緊急回復（Python）」的第一個區塊）
+# 上面選的 tag，不早於 platform-v1.3.1；只有照「回復的下限」的三步回到後端 3.0.0 以前時，才填 platform-v1.3.0
+PLATFORM_TAG="<前一個 platform-v tag>"
+
 (
   set -euo pipefail
-  : "${PROD_EXEC_ROLE_ARN:?請先在同一個終端機執行「緊急回復（Python）」開頭的環境設定（只要設定段，不要執行整個區塊）}"
+  # 還沒填 tag、填到別條發版線的 tag，或版本太舊時，在這裡就停下
+  { [[ "$PLATFORM_TAG" == platform-v* ]] && git merge-base --is-ancestor platform-v1.3.0 "$PLATFORM_TAG"; } \
+    || { echo "PLATFORM_TAG 要填 platform-v1.3.0 或之後的 tag，目前是：$PLATFORM_TAG" >&2; exit 1; }
+  : "${PROD_EXEC_ROLE_ARN:?請先在同一個終端機執行「緊急回復（Python）」的第一個區塊}"
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "$WORK_DIR"' EXIT
 
-  # 1. 找前一個平台發版 tag，取出該版的模板與參數檔（放在 repo 外）
-  git fetch --tags
-  git tag --list 'platform-v*' --sort=-version:refname | head
-  PLATFORM_TAG="<前一個 platform-v tag，不早於 platform-v1.3.1；只有照「回復的下限」的三步回到後端 3.0.0 以前時，才填 platform-v1.3.0>"
+  # 1. 取出該版的模板與參數檔（放在 repo 外）
   git show "${PLATFORM_TAG}:infra/platform/api-gateway.yaml" > "$WORK_DIR/api-gateway.yaml"
   git show "${PLATFORM_TAG}:infra/params/prod-api-gateway.json" > "$WORK_DIR/prod-api-gateway.json"
 
@@ -1626,18 +1650,21 @@ photo-storage 的問題出在到期規則時，回復模板也找不回已經過
 )
 ```
 
-回復 `prod-photo-storage`（前一個 tag 必須不早於 `platform-v1.1.1`；變數沿用上面的設定）：
+回復 `prod-photo-storage`（`PLATFORM_TAG` 要在這裡重新設定，它的下限和 `prod-api-gateway` 不同；其他變數沿用上面的設定）：
 
 ```bash
+# 選好的 tag，不早於 platform-v1.1.1
+PLATFORM_TAG="<前一個 platform-v tag>"
+
 (
   set -euo pipefail
-  : "${PROD_EXEC_ROLE_ARN:?請先在同一個終端機執行「緊急回復（Python）」開頭的環境設定（只要設定段，不要執行整個區塊）}"
+  # 還沒填 tag、填到別條發版線的 tag，或版本太舊時，在這裡就停下
+  { [[ "$PLATFORM_TAG" == platform-v* ]] && git merge-base --is-ancestor platform-v1.1.1 "$PLATFORM_TAG"; } \
+    || { echo "PLATFORM_TAG 要填 platform-v1.1.1 或之後的 tag，目前是：$PLATFORM_TAG" >&2; exit 1; }
+  : "${PROD_EXEC_ROLE_ARN:?請先在同一個終端機執行「緊急回復（Python）」的第一個區塊}"
   WORK_DIR="$(mktemp -d)"
   trap 'rm -rf "$WORK_DIR"' EXIT
 
-  git fetch --tags
-  git tag --list 'platform-v*' --sort=-version:refname | head
-  PLATFORM_TAG="<前一個 platform-v tag，不早於 platform-v1.1.1>"
   git show "${PLATFORM_TAG}:infra/platform/photo-storage.yaml" > "$WORK_DIR/photo-storage.yaml"
   git show "${PLATFORM_TAG}:infra/params/prod-photo-storage.json" > "$WORK_DIR/prod-photo-storage.json"
 
@@ -1874,6 +1901,13 @@ repo:<owner>@<ownerId>/<repo>@<repoId>:environment:<production 或 test>
 
 3. 任務服務函式的 Lambda 指標 `Throttles`、`Errors`、`AsyncEventsDropped`（`AWS/Lambda` 命名空間）。`AsyncEventsDropped` 是重試用完，或在佇列待滿 480 秒而被丟棄的事件；待滿 480 秒的 `complete` 處理的任務已經逾期，不會再印第 1 項的紀錄，只算進這個指標。
 
+   這個指標不分 `complete` 與 `fail`，也不分 AI 與一般任務，所以它的數字不等於付費損失的筆數。要估付費損失時，對照同一段時間任務服務的 `Throttles`，以及 Go 函式已經送出的 `complete` 筆數（在 Go 的日誌群組查；它是上限，大部分都正常寫入）：
+
+   ```text
+   filter event = "job_service_call" and op = "complete" and outcome = "queued"
+   | stats count() by bin(1h)
+   ```
+
 三個訊號持續出現時，先看「其他設計決策」的「不設定保留並行數」裡「任務服務的並行名額會被擠掉」那一項。
 
 ### 呼叫任務服務的往返時間
@@ -1884,6 +1918,21 @@ repo:<owner>@<ownerId>/<repo>@<repoId>:environment:<production 或 test>
 filter event = "job_service_call"
 | stats count(), avg(duration_ms), max(duration_ms) by op, outcome
 ```
+
+### 派送擷取 worker 失敗
+
+任務服務派送擷取 worker 沒有被確認時，在任務服務的日誌群組印一行 `dispatch_failure`：
+
+```text
+filter event = "dispatch_failure"
+| stats count() by failure_kind, error_type, error_code
+```
+
+- **`failure_kind` 是 `rejected`**：AWS 以 400、403、404 或 413 確定拒絕。第一次提交時任務標成失敗、使用者看到 500；同一把 `Idempotency-Key` 重送時任務維持處理中、使用者看到 503。看 `error_code`：`AccessDeniedException` 查權限，`ResourceNotFoundException` 查函式名稱，其他查送出的內容。
+- **`failure_kind` 是 `outcome_unknown`**：不確定有沒有送到，任務維持處理中、使用者看到 503。再分成三種：
+  - 有 `error_code`：AWS 回的其他錯誤。`TooManyRequestsException` 是節流，`ResourceConflictException` 是函式正在更新。
+  - 沒有 `error_code`，`error_type` 是逾時或連線類（`ReadTimeoutError`、`ConnectTimeoutError`、`EndpointConnectionError`、`ConnectionClosedError`、`SSLError` 等）：網路問題。`ServiceCallFailure` 是回應的狀態碼不是 202。
+  - 沒有 `error_code` 的其他名稱（例如 `TypeError`、`ValueError`、`ParamValidationError`、`NoCredentialsError`）：程式或設定有問題。這些例外也當成結果不明，不會出現在 Lambda 的 `Errors` 指標，只有這裡看得到。
 
 ### 文章頁面離開 Naver，或很多文章同時讀不到
 
@@ -1934,6 +1983,13 @@ filter event = "job_service_call"
 
   這兩種紀錄的 `reason` 常是 `deadline_passed` 時，對照打包服務函式的 `Throttles` 指標，確認是不是並行名額被節流、拉長了事件排隊；必要時調長 `PACKAGE_LIFETIME_SECONDS`（合約測試要求它至少比函式的 `Timeout` 長 60 秒）。
 
+- **打包 log 存不進 S3 的次數**：打包本身不受影響，只少一份除錯用的 log。照片函式的日誌群組以 `extraction_log_not_saved` 查同樣的情況。
+
+  ```text
+  filter event = "package_log_not_saved"
+  | stats count() by error_type
+  ```
+
 - **被 Lambda 強制結束的執行**沒有打包 log，原因要看同一個 request id 的 `REPORT` 行：撞到執行時限時帶 `Status: timeout`（不會另外印 `Task timed out`），記憶體用完時帶 `Status: error` 與 `Error Type: Runtime.OutOfMemory`。之後這個打包會由期限收斂，印一行 1004 的 `package_failed`。
 
 ## 其他設計決策
@@ -1949,9 +2005,11 @@ Go 函式（測試與正式）與 Python 函式（含打包服務函式與任務
 - 日後在 Service Quotas 把帳戶的並行上限調高之後，可以用模板加回保留並行數。
 - **任務服務的並行名額會被擠掉**：任務服務同時承接沒有節流的 `GET /api/jobs/{job_id}` 輪詢、一般任務的提交，以及 Go 函式與擷取 worker 的內部呼叫，又不能保留並行數。輪詢量大時會擠掉 `create` 與 `claim`（回 503，可以恢復）和 `complete`（結果可能被丟掉，見「期限之後送到的結果會被丟掉」）。那一節的三個訊號持續出現時，再評估兩個對策：對 `GET /api/jobs/{job_id}` 加節流（平台 patch），或用同一個映像拆出只收內部呼叫的函式。
 
-### Python 自呼叫權限涵蓋帶版本的函式 ARN
+### 自呼叫權限涵蓋帶版本的函式 ARN
 
-Python 函式會以非同步方式呼叫自己來跑背景工作：後端 3.0.2 之前，照片函式與打包服務函式都這樣做；3.0.2 起只剩打包服務函式（照片函式的擷取 worker 由任務服務派送，它的自呼叫權限 `LambdaSelfInvoke` 已收回）。當時兩個環境的 Python 執行角色（與 Go 的角色）都允許對 `function:<名稱>` 與 `function:<名稱>:*` 呼叫，這樣日後改用 alias 或版本 ARN 時，自呼叫才不會被拒絕。這是這次基礎設施變更中，唯一主動擴大的正式權限。打包服務函式的角色同樣允許呼叫自己（不帶版本與 `:*` 兩種 ARN），因為打包 worker 由打包服務以自己的函式 ARN 非同步派送。
+打包服務函式與 Go 函式以非同步方式呼叫自己來跑背景工作，兩個環境的執行角色都允許對自己的 `function:<名稱>` 與 `function:<名稱>:*` 兩種 ARN 呼叫。派送用的是「這次呼叫使用的函式 ARN」：API Gateway 匯入的 ARN 不帶版本，所以目前只用到前一種；日後路由改接別名或版本時，這個 ARN 會帶著別名或版本，少了 `:*`，自呼叫就會被拒絕。
+
+照片函式不呼叫自己，也沒有這個權限：擷取 worker 由任務服務派送，原本的自呼叫權限在後端 3.0.2 收回。
 
 ### API Gateway 是獨立的平台發版線
 
@@ -1966,12 +2024,13 @@ API Gateway 原本跟著 Backend CD 一起部署，所以只改路由、CORS 或
 
 ### 照片 bucket 放在平台線
 
-照片 bucket（正式是 `naver-blog-download-jobs`）原本是 Python 與 Go 兩個後端共用的資料層。Go 改經任務服務之後，Go 的 stack 不再碰它（Go 1.0.8 起模板也沒有儲存桶的權限），只剩 Python 會直接讀寫它。2026-12-09 它從 Python 的 stack（`prod-photo-resources`、`test-photo-resources`）搬到 `prod-photo-storage`、`test-photo-storage`（模板是 `infra/platform/photo-storage.yaml`），由平台發版線部署：正式環境由 Platform CD，測試環境由 Deploy Test。搬的是**同一個** bucket：以 CloudFormation 的資源匯入接管，名稱、物件與設定都沒有改變。這樣放的理由：
+照片 bucket（正式是 `naver-blog-download-jobs`）由平台發版線管理：模板是 `infra/platform/photo-storage.yaml`，正式環境由 Platform CD 部署，測試環境由 Deploy Test 部署。只有 `photo-resources` 匯入它的名稱，Go 的 stack 不碰它。這樣放的理由：
 
 - 改 bucket 的設定（到期規則、加密、版本控制、CORS）是照片資料的約定，不該綁在 Python 的版號與 Backend CD 上；每次 Python 發版，也不會再對裝著正式資料的 stack 跑變更集。
-- Go 的 stack 不再依賴 Python 的 stack 取得 bucket 名稱，兩條函式線之間沒有不必要的耦合。
-- 平台線因此同時在函式線的上游（photo-storage 提供 bucket 名稱，只有 Python 的 photo-resources 匯入它）與下游（API Gateway 匯入函式的 ARN）；stack 之間的依賴仍是單向：photo-storage → photo-resources → api-gateway。對應的部署先後規則見「三條發版線的部署順序」。
+- 平台線因此同時在函式線的上游（photo-storage 提供 bucket 名稱，只有 Python 的 photo-resources 匯入它）與下游（API Gateway 匯入函式的 ARN）；stack 之間的依賴仍是單向：photo-storage → photo-resources → ai-parser → api-gateway。對應的部署先後規則見「三條發版線的部署順序」。
 - 到期規則因此由平台線發版：ZIP 的保存期（`packages/` 的到期規則）在平台模板，預簽網址的效期在 Python 程式，拆服務時要寫明每個前綴的規則由誰審查。
+
+**歷史**：bucket 原本在 Python 的 stack（`prod-photo-resources`、`test-photo-resources`），2026-12-09 以 CloudFormation 的資源匯入搬到現在的 stack。搬的是同一個 bucket，名稱、物件與設定都沒有改變。當時 Go 也直接讀寫它，搬出來還有一個理由：`ai-parser` 不必為了 bucket 名稱依賴 Python 的 stack。這個理由現在已經不適用：Go 1.0.7 起改經任務服務存取任務，`ai-parser` 改為匯入 `photo-resources` 的 `<環境>-JobServiceFunctionArn`；Go 1.0.8 起也不再匯入 bucket 名稱。
 
 **為什麼不自成一條發版線**：每條線都要多一組 workflow 與看守測試。等 #63 讓新增發版線變便宜、bucket 設定變更變頻繁，或拆服務後出現更多儲存資源時再評估。
 

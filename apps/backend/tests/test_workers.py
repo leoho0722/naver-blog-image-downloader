@@ -284,13 +284,13 @@ class DispatchTests(unittest.TestCase):
 
     def test_worker_types_is_required(self):
         """worker_types 沒有預設值：漏傳會立刻失敗，每個入口都得明確列出自己負責的類型"""
-        with self.assertRaises(TypeError):
-            workers.dispatch({"_async_worker": True}, self.context)
+        with self.assertRaisesRegex(TypeError, "worker_types"):
+            workers.dispatch({"_async_worker": True}, context=self.context)
         self.assert_no_handler_called()
 
     def test_context_is_required(self):
         """context 沒有預設值：漏傳會立刻失敗，入口一定要把自己收到的 Lambda context 交給 dispatch"""
-        with self.assertRaises(TypeError):
+        with self.assertRaisesRegex(TypeError, "context"):
             workers.dispatch({"_async_worker": True}, frozenset({"photos"}))
         self.assert_no_handler_called()
 

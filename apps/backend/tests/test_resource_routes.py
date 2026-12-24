@@ -11,7 +11,7 @@ API Gateway 的 HTTP 請求（事件裡有 requestContext.http）送進服務的
 - 不讀請求內容：body 不是合法 JSON 也照常回應
 - 未知路由：routeKey 不認得（或不是字串）回 404，沒有讀 S3，並留下一筆 http_route_unknown 紀錄
 - Cache-Control 不外漏：同一個行程裡，任務服務回應過 GET 之後，回應 POST /api/photos（帶 Idempotency-Key 的提交）仍然沒有 Cache-Control
-- 內部請求照舊：沒有 requestContext.http 的事件仍然交給任務服務的內部 API
+- 內部請求：沒有 requestContext.http 的事件交給任務服務的內部 API
 
 打包服務（routes.packages）的測試把事件交給打包服務的入口（Backend.handle_event_at(Entry.PACKAGER, ...)），涵蓋：
 - 十一種結果：範例表 Package route responses 的十一列，狀態碼與內容等於表中列的值；建立或重用打包、派送 worker、
@@ -696,15 +696,15 @@ class CacheHeaderScopeTests(unittest.TestCase):
 
 
 class InternalRequestTests(unittest.TestCase):
-    """加入 HTTP 路由之後，任務服務仍然只把沒有 requestContext.http 的事件當成內部請求"""
+    """任務服務只把沒有 requestContext.http 的事件當成內部請求"""
 
     def setUp(self):
         """固定時間在任務建立的時間，並換上全部替身"""
         freeze_time(self, CREATED_AT)
         self.backend = install_backend_fakes(self)
 
-    def test_internal_request_still_goes_to_the_internal_api(self):
-        """不是 HTTP 請求的事件（{"op": "get_packageable", "job_id": ...}）照舊交給內部 API：回 ok 與任務文件，不是 HTTP 回應"""
+    def test_internal_request_goes_to_the_internal_api(self):
+        """不是 HTTP 請求的事件（{"op": "get_packageable", "job_id": ...}）交給內部 API：回 ok 與任務文件，不是 HTTP 回應"""
         job = build_regular_job(status="completed", result=completed_result())
         self.backend.s3.seed_json(job_key(JOB_ID), job)
 
@@ -935,7 +935,7 @@ def mask_package_id(text: str, package_id: str | None) -> str:
     """把文字裡新建立的打包 ID 換成固定標記，讓兩個各自產生隨機 ID 的後端可以互相比對
 
     使用者：test_body_fields_other_than_job_id_and_indices_are_ignored（同一個打包請求多帶欄位與不帶欄位，各用一個全新的後端，
-    比對兩邊的回應、S3 內容與派送的 worker），不是已移除的新舊路徑比對留下的。
+    比對兩邊的回應、S3 內容與派送的 worker）。
 
     Args:
         text: 要處理的文字，例如 S3 的 key、保存的內容或派送的事件
@@ -953,7 +953,7 @@ def storage_snapshot(backend: Backend, package_id: str | None) -> dict[str, str]
     """拍下 S3 目前保存的全部物件：key 對應內容，新建立的打包 ID 以標記取代
 
     使用者：test_body_fields_other_than_job_id_and_indices_are_ignored（同一個打包請求多帶欄位與不帶欄位，各用一個全新的後端，
-    比對兩邊的回應、S3 內容與派送的 worker），不是已移除的新舊路徑比對留下的。
+    比對兩邊的回應、S3 內容與派送的 worker）。
     """
     return {
         mask_package_id(key, package_id): mask_package_id(backend.s3.read_bytes(key).decode("utf-8"), package_id)
@@ -965,7 +965,7 @@ def dispatched_workers(backend: Backend, package_id: str | None) -> list[tuple[s
     """列出所有派送的 worker（非同步呼叫）：被呼叫的函式與事件內容，新建立的打包 ID 以標記取代
 
     使用者：test_body_fields_other_than_job_id_and_indices_are_ignored（同一個打包請求多帶欄位與不帶欄位，各用一個全新的後端，
-    比對兩邊的回應、S3 內容與派送的 worker），不是已移除的新舊路徑比對留下的。
+    比對兩邊的回應、S3 內容與派送的 worker）。
     """
     return [
         (invocation.function_name, mask_package_id(json.dumps(invocation.payload, sort_keys=True), package_id))

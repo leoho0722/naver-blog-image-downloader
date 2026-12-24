@@ -11,7 +11,8 @@
 - `cases.json`：六個任務案例（任務文件本身），兩邊的測試都讀這一份。
 - `operations.json`：任務服務寫入操作（建立提交、記錄派送、認領、寫回結果、保存擷取 log）的請求與回應範例，每個範例都附上呼叫前後保存的任務文件。Python 與 Go 的範例測試都讀它：Python 以任務服務的實際行為執行每個範例，Go 以它檢查任務服務客戶端組出的請求與對回應的解讀；Go 客戶端不會送出的範例（一般任務與保存擷取 log 的範例）由 Go 的測試列名略過，見下面「讀取它的測試」。
 - `blog_urls.json`：文章網址案例，每個案例是一個提交的網址，加上它該得到的判斷結果。Python 後端、Go 後端與 Web 的測試都讀這一份，逐筆比對。
-- `submission_request_errors.json`：提交照片任務（`POST /api/photos` 與 `POST /api/photos/agent`）被拒絕時的錯誤代碼表，以及一批「請求 → 該得到的代碼」案例。Python 後端與 Go 後端的測試都讀這一份。
+- `submission_request_errors.json`：提交照片任務（`POST /api/photos` 與 `POST /api/photos/agent`）被拒絕時的錯誤代碼表，以及一批「請求 → 該得到的代碼」案例。Python 後端與 Go 後端的測試都讀這一份。這個檔案由下面的產生器寫出，不要手改。
+- `scripts/generate_submission_request_errors.py`：從 `photo-jobs` spec 的代碼表與範例表產生 `submission_request_errors.json`，加上 `--check` 時只比對。用法見下面「修改案例時」。
 
 ## cases.json 的格式
 
@@ -84,12 +85,13 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 - `normalized`：這個網址該得到的結果。
   - **接受**：寫出正規網址，也就是 `https://blog.naver.com/`，接著是部落格 ID 以 UTF-8 編碼的結果（除了 ASCII 字母、數字、`-`、`_` 以外的每個位元組，都寫成 `%` 加兩位大寫十六進位），再接 `/` 與文章編號（原樣保留，前導零不去掉）。
   - **拒絕**：寫 `null`。
-- `note`：用英文短句說明這筆案例測的是哪一條規則，例如 `mobile host in upper case`、`empty port`。
+- `note`：用英文短句說明這筆案例測的是哪一條規則，例如 `mobile host in upper case`、`empty port`。不能重複，也只能用可顯示的 ASCII 字元：Web 的測試用它當標題，重複時看不出是哪一筆失敗；Go 讀檔時會檢查。
 
 收案例的原則：
 
 - **只收三種語言都能表達成同一個字串的輸入**：不是字串的輸入（`None`、數字、位元組、清單），以及含落單代理字元（U+D800 到 U+DFFF 單獨出現）的字串，不放在這裡，留在各語言自己的測試。原因是 JSON 解碼時，Go 會把落單代理字元換成 U+FFFD，JavaScript 與 Python 則原樣保留，三邊收到的不是同一個字串。
 - **案例涵蓋規則的每一條邊界**：長度上限剛好與超過、通訊協定與主機的各種寫法（帳號密碼、連接埠、相似字元、編碼繞過）、`%` 的跳脫、路徑與查詢的限制、三種單篇文章寫法、部落格 ID 與文章編號的格式，每條都同時有接受與拒絕的案例。
+- **不收各版本 Unicode 分類不同的字元**：三邊用各自內建的 Unicode 資料判斷字母與數字，版本不一定相同（Python 3.12 是 15.0，Go 1.27 是 17.0，Web 依使用者的瀏覽器）。較新版本才加入的字元，例如 U+2EBF0，可能一邊接受、一邊拒絕；這種差異來自執行環境，補案例也修不好，所以不放進來。查版本：Python 是 `unicodedata.unidata_version`，Go 是 `unicode.Version`，Node 是 `process.versions.unicode`；瀏覽器沒有查詢方式，只能直接測該字元。
 
 ## submission_request_errors.json 的格式
 
@@ -113,11 +115,11 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 }
 ```
 
-- `codes`：每個錯誤代碼一筆，共 15 個，和 spec 的代碼表逐字相同。
+- `codes`：每個錯誤代碼一筆，和 spec 的代碼表逐字相同。
   - `value`：代碼的數值（整數），例如 `2011`。數值一旦上線就不能改，使用者回報與紀錄會引用它。
   - `name`：程式裡的成員名稱，大寫加底線，例如 `BODY_NOT_JSON`。Python 的 `SubmissionRequestErrorCode` 直接用這個名稱；Go 的常數是型別名稱加上這個名稱的大小寫駝峰寫法，例如 `SubmissionRequestErrorCodeBodyNotJSON`。
   - `meaning`：代碼的白話說明，也就是 `submit_rejected` 紀錄的 `error_meaning`。
-- `cases`：每筆是一個提交請求和它該得到的代碼，收錄 spec 那個需求三張範例表（「requests and their codes」、「requests with several problems」、「numbers at the top level」）的每一列，目前 58 + 10 + 45 = 113 筆。
+- `cases`：每筆是一個提交請求和它該得到的代碼，收錄 spec 那個需求三張範例表（「requests and their codes」、「requests with several problems」、「numbers at the top level」）的每一列，一列一筆，由產生器從 spec 產生；測試會確認檔案和 spec 一致。
   - `name`：案例名稱，不能空白，也不能重複。開頭是範例表的簡稱（`codes`、`order`、`numbers`），後面是 spec 表格裡對本文的描述；標頭不是有效的 `Idempotency-Key` 時，再加上 `/ key:` 與標頭的描述。
   - `body`：請求本文的文字，一個字元都不差。
   - `headers`：請求的標頭，是「標頭名稱 → 值」的物件。大多數案例只有一個有效的 `Idempotency-Key`（`00000000-0000-4000-8000-000000000011`）；`{}` 代表沒有帶任何標頭；同時帶 `Idempotency-Key` 與 `idempotency-key` 的案例有兩個鍵。
@@ -136,17 +138,17 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
   - 事件裡本來就帶著落單代理字元（不是跳脫）的本文：Python 回 2017，Go 的執行環境收到事件時已經把它換成 U+FFFD。
   - 只有在 Unicode 大小寫對應下才等於 `Idempotency-Key` 的標頭名稱：只有 Go 會把它算進去。
   - API Gateway 事件版本不是 `2.0`（2041）：只有 Go 檢查。
-- **spec 的範例表多了一列，這裡就跟著多一筆**，筆數要等於三張範例表的列數總和。
+- **spec 的範例表多了一列，這裡就跟著多一筆**：重新執行產生器就會補上。
 
 ## 讀取它的測試
 
 - **Python**：`apps/backend/tests/flow_wiring.py` 的 `load_shared_job_cases()` 會讀 `cases.json`，回傳「案例名稱 → 任務文件」，供 `test_ai_job_state.py` 等 AI 任務狀態測試使用。檔案位置由 `flow_wiring.py` 的 `SHARED_JOB_CASES_PATH` 指向這裡。
-- **Python**（寫入操作範例）：`apps/backend/tests/test_job_operation_contracts.py` 逐一以任務服務入口執行 `operations.json` 的範例，比對回應與保存的任務；並檢查每個寫入操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail`、`save_extraction_log`），以及 `conflict`、`not_processing`、`already_claimed`、`claim_mismatch`、`expired`、`not_found`、`malformed`、`bad_request` 這八個錯誤代號，都至少有一個範例，`create` 與 `claim` 也都至少有一個 `parser` 是 `regular` 的範例；`unavailable` 除外（理由見上面「operations.json 的格式」）。檔案位置由 `flow_wiring.py` 的 `SHARED_JOB_OPERATIONS_PATH` 指向這裡。
+- **Python**（寫入操作範例）：`apps/backend/tests/test_job_operation_contracts.py` 逐一以任務服務入口執行 `operations.json` 的範例，比對回應與保存的任務；並檢查每個寫入操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`、`complete`、`fail`、`save_extraction_log`），以及 `conflict`、`not_processing`、`already_claimed`、`claim_mismatch`、`expired`、`not_found`、`malformed`、`bad_request` 這八個錯誤代號，以及 `next` 的三個值 `dispatch`、`accepted`、`failed`，都至少有一個範例，`create` 與 `claim` 也都至少有一個 `parser` 是 `regular` 的範例；`unavailable` 除外（理由見上面「operations.json 的格式」）。另外把提交、確認派送、認領與寫回四個範例依序套在同一個任務上，確認前一步寫下的任務下一步真的能接著用。檔案位置由 `flow_wiring.py` 的 `SHARED_JOB_OPERATIONS_PATH` 指向這裡。
 - **Go**：`apps/backend-go/helpers_test.go` 的 `loadAIPhotoJobFixtures` 會讀 `cases.json`，並要求五個案例名稱都存在，少一個就讓測試失敗。認領、背景 worker 與觀測紀錄的測試也透過它取得案例。
 - **Python**（文章網址案例）：`apps/backend/tests/test_blog_url.py` 讀 `blog_urls.json`，逐筆以 `subTest` 比對 `blog_url.normalize_blog_url(input)` 與 `normalized`（`normalized` 是 `null` 時要回 `None`）。
 - **Go**（文章網址案例）：`apps/backend-go/http_test.go` 讀 `blog_urls.json`（讀檔的輔助函式在 `helpers_test.go`），逐筆比對 `NormalizeBlogURL`，`normalized` 是 `null` 時要回錯誤；拒絕的案例另外抽幾筆經 `Submitter.Handle` 確認回 400。
 - **Web**（文章網址案例）：`apps/web/src/__tests__/lib/services/url-validator.test.ts` 讀 `blog_urls.json`，逐筆確認 `isValid(input)` 等於 `normalized !== null`；Web 的 `isValid` 只回答接受或拒絕，不產生正規網址。
-- **Python**（提交請求的錯誤代碼）：`apps/backend/tests/test_submission_request_errors.py` 讀 `submission_request_errors.json`，確認 `SubmissionRequestErrorCode` 的成員名稱、數值與說明和 `codes` 逐一相同、不多也不少；再把 `cases` 逐筆組成 `POST /api/photos` 的事件送進任務服務的路由，斷言 HTTP 400、訊息後面的代碼、`submit_rejected` 紀錄的 `error_code` 與 `error_meaning`，而且沒有呼叫任何任務服務操作或 Lambda。
+- **Python**（提交請求的錯誤代碼）：`apps/backend/tests/test_submission_request_errors.py` 讀 `submission_request_errors.json`，確認 `SubmissionRequestErrorCode` 的成員名稱、數值與說明和 `codes` 逐一相同、不多也不少；再把 `cases` 逐筆組成 `POST /api/photos` 的事件送進任務服務的路由，斷言 HTTP 400、訊息後面的代碼、`submit_rejected` 紀錄的 `error_code` 與 `error_meaning`，而且沒有呼叫任何任務服務操作或 Lambda。同一個檔案也確認 `submission_request_errors.json` 等於產生器從 spec 產生的內容。
 - **Go**（提交請求的錯誤代碼）：`apps/backend-go/submission_error_codes_test.go` 讀 `submission_request_errors.json`，確認 `SubmissionRequestErrorCode` 的常數名稱（去掉型別前綴、轉成大寫底線之後）、數值與說明和 `codes` 逐一相同、不多也不少；`apps/backend-go/http_test.go` 把 `cases` 逐筆組成 `POST /api/photos/agent` 的事件送進 `Submitter.Handle`，斷言的內容和 Python 相同。
 - **Go**（寫入操作範例）：`apps/backend-go/job_service_client_test.go` 的 `TestJobServiceClientMatchesSharedExamples` 逐一比對 `operations.json` 的範例，只有 `examplesNotSentByGoClient` 列名的八個範例不比對（Go 從 1.0.7 起經任務服務客戶端存取任務，客戶端的六個操作都以它檢查）：
   - **請求**：客戶端以範例 `request` 裡的輸入（任務 ID、文章網址、認領代號等）呼叫對應的方法，送出的請求內容必須和範例的 `request` 完全相同；同步操作（`create`、`confirm_dispatch`、`reject_dispatch`、`claim`）用 `RequestResponse` 並停用 SDK 重試，非同步操作（`complete`、`fail`）用 `Event` 並沿用 SDK 的預設重試。
@@ -193,12 +195,20 @@ Go 的 `loadAIPhotoJobFixtures` 仍只要求原本五個名稱（`new_pending`�
 - 欄位格式是 Python 與 Go 共用的約定，改動前要確認兩邊的任務讀寫程式都跟得上。
 - 新增 `blog_urls.json` 的案例時：
   - **預期值以 spec 為準**：`normalized` 照 `photo-jobs` spec 的規則寫，不要為了讓某一邊的測試通過而改預期值；三邊有一邊的結果和它不同，就是那一邊的實作要修。
-  - **`input` 不能重複**，也不能放不是字串的輸入或落單代理字元（理由見上面「blog_urls.json 的格式」）。
+  - **`input` 與 `note` 都不能重複**，也不能放不是字串的輸入或落單代理字元（理由見上面「blog_urls.json 的格式」）。
   - **用腳本產生檔案**，不要手打 JSON：控制字元與看起來像空白的字元（例如 U+0000、U+001F、U+00A0、U+3000）要保持 `\uXXXX` 的跳脫寫法，直接貼進編輯器容易被轉成看不見的實際字元。寫完用 `grep` 確認跳脫寫法還在。
   - 要補的是新發現的不一致時，先把案例加進這份檔案，再修實作，才不會再漏。
 - 改 `submission_request_errors.json` 時：
   - **預期值以 spec 為準**：`codes` 與 `cases` 都照 `photo-jobs` spec 的代碼表與範例表寫，不要為了讓某一邊的測試通過而改預期代碼；兩個後端有一邊的結果和它不同，就是那一邊的實作要修。
   - **代碼的數值不能改**；新增代碼時，Python 的 `SubmissionRequestErrorCode` 與 Go 的常數都要一起加，否則兩邊讀 `codes` 的測試會失敗。
-  - **用腳本產生檔案**，不要手打 JSON，寫完用 `grep -n 'ud800' contracts/job/submission_request_errors.json` 確認每一處都是反斜線重複過的寫法，再用 `od -c` 抽看一筆，確認工具沒有把跳脫轉成實際的字元（理由見上面「submission_request_errors.json 的格式」）。
+  - **用產生器產生檔案**，不要手改 JSON。先改 spec 的代碼表或範例表，再在 repo 根目錄執行（只用標準函式庫，不必安裝套件）：
+
+    ```bash
+    uv run --no-project python contracts/job/scripts/generate_submission_request_errors.py          # 重新產生檔案
+    uv run --no-project python contracts/job/scripts/generate_submission_request_errors.py --check  # 只比對，不同就以結束代碼 1 結束
+    ```
+
+    需求還在沒封存的 change 裡時，兩個指令都加上 `--spec openspec/changes/<change>/specs/photo-jobs/spec.md`。產生器會處理跳脫寫法（理由見上面「submission_request_errors.json 的格式」）；範例表出現它不認得的寫法時會直接失敗，不會猜。
+  - 範例表的標題與儲存格描述（例如 `the valid key`、`followed by`）是產生器解析的依據，spec 改寫成中文時這些要照抄。
   - 兩個後端的測試都要通過：Python 的 `apps/backend` 單元測試，以及 Go 的 `apps/backend-go` 測試。
 - 改 `operations.json` 時，Python 的範例測試與 Go 的範例測試（`apps/backend-go/job_service_client_test.go`）都要通過；任務服務的規則改了，範例要一起改。新增範例時，Go 要二選一：在 `sharedJobExampleExpectations` 補上這個範例的預期結果（客戶端要怎麼解讀它），或確定 Go 客戶端不會送出它時，把名稱加進 `examplesNotSentByGoClient`；兩個都沒做，Go 的測試會失敗並列出範例名稱。

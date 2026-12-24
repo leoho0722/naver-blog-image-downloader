@@ -26,6 +26,7 @@ import tempfile
 import unittest
 import uuid
 import zipfile
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -41,6 +42,8 @@ from flow_fakes import (
     expected_bucket_name,
     freeze_time,
     response_body,
+    s3_client_error,
+    stored_claim_token,
 )
 from flow_wiring import (
     PACKAGER_FUNCTION_ARN,
@@ -141,6 +144,8 @@ REGULAR_PROCESSING_MESSAGE = "照片擷取尚未完成，請稍後再試。"
 REGULAR_FAILED_MESSAGE = "照片擷取已失敗，無法打包，請重新提交文章。"
 # 圖片網址或轉址目的地被核准主機檢查擋下時，寫進標準輸出與打包 log 的事件名稱
 BLOCKED_EVENT = "image_host_blocked"
+# 呼叫任務服務時印出的紀錄的事件名稱（jobs/client.py，每次呼叫一行）
+JOB_SERVICE_CALL_EVENT = "job_service_call"
 # 入口忽略 worker 事件時，寫進標準輸出的那一行紀錄的事件名稱
 IGNORED_EVENT = "worker_event_ignored"
 # 打包 worker 沒有認領到打包而略過這次執行時，寫進標準輸出的那一行紀錄的事件名稱
@@ -359,7 +364,7 @@ def build_finished_package_document(
         cache_key: 打包文件記的快取鍵
         status: worker 結束時打包文件的狀態
         result: worker 結束時打包文件的結果
-        claim_token: 這次執行的認領代號；每次執行都是新產生的 UUID，所以由呼叫端從保存的打包文件取出（見 claim_token_of）
+        claim_token: 這次執行的認領代號；每次執行都是新產生的 UUID，所以由呼叫端從保存的打包文件取出（見 flow_fakes.stored_claim_token）
     """
     document = build_package_document(package_id, job_id, indices, cache_key, status, result)
     document["updated_at"] = WORKER_TIME
@@ -935,25 +940,6 @@ class PackagingFlowTestCase(unittest.TestCase):
     def assert_single_bucket(self, backend: Backend):
         """檢查所有 S3 呼叫用的都是同一個 bucket，而且符合 S3_BUCKET_NAME 的預設規則"""
         self.assertEqual(backend.s3.buckets_used(), {expected_bucket_name()})
-
-    def claim_token_of(self, backend: Backend, package_id: str) -> str:
-        """取出保存的打包文件裡 worker 的認領代號，並確認它是小寫的 UUID 第 4 版
-
-        認領代號是每次執行新產生的，測試事先不知道它的值，所以從保存的打包文件取出，再用來組出預期的打包文件。
-
-        Args:
-            backend: 接上替身的後端
-            package_id: 打包 ID
-
-        Returns:
-            保存的 worker_claim_token
-        """
-        claim_token = backend.s3.read_json(package_state_key(package_id))["worker_claim_token"]
-        self.assertIsInstance(claim_token, str)
-        # str(uuid.UUID(...)) 是小寫、帶連字號的標準寫法，等於原值就代表原值是小寫的標準 UUID
-        self.assertEqual(str(uuid.UUID(claim_token)), claim_token)
-        self.assertEqual(uuid.UUID(claim_token).version, 4)
-        return claim_token
 
     def submit_package(self, backend: Backend, indices: list[int] | None = None) -> tuple[str, str]:
         """送出打包請求並確認回 HTTP 202，回傳新打包的 package_id 與 cache key
@@ -1651,7 +1637,7 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
             cache_key,
             "completed",
             expected_result,
-            self.claim_token_of(backend, package_id),
+            stored_claim_token(self, backend.s3, package_state_key(package_id)),
         )
         self.assertEqual(backend.s3.read_json(state_key), expected_document)
 
@@ -1686,7 +1672,7 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
             cache_key,
             "failed",
             {"error": error},
-            self.claim_token_of(backend, package_id),
+            stored_claim_token(self, backend.s3, package_state_key(package_id)),
         )
         self.assertEqual(backend.s3.read_json(package_state_key(package_id)), expected_document)
         self.assertNotIn(package_zip_key(package_id), backend.s3.keys())
@@ -1734,8 +1720,8 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
     def test_keep_only_the_zip_in_the_temporary_directory(self):
         """10 張圖片（分成兩批下載）：每次寫入 ZIP 之後，打包 worker 的暫存目錄裡都只有 images.zip
 
-        從外面觀察：記下打包 worker 建立的暫存目錄，並在每次 zipfile.ZipFile.write 與 writestr 執行完之後，
-        列出那個目錄裡的檔案。
+        從外面觀察：每次 zipfile.ZipFile.write 與 writestr 執行完之後，列出那個 ZIP 檔所在目錄裡的檔案。
+        要看哪個目錄由 ZIP 檔自己的路徑決定，其他程式（例如標準函式庫）也建立暫存目錄時不受影響。
         """
         image_urls = [f"https://postfiles.pstatic.net/blog/photo-{number}.jpg?type=w3840" for number in range(1, 11)]
         image_contents = [f"image-{number}".encode() for number in range(1, 11)]
@@ -1743,10 +1729,10 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
         backend = install_backend_fakes(self)
         seed_job_with_images(backend, image_urls)
         serve_images(backend, image_urls, image_contents)
-        # 打包 worker 在測試期間建立的暫存目錄路徑
-        worker_directories: list[str] = []
-        # 每次寫入 ZIP 之後，worker 暫存目錄裡的檔名（已排序）
-        listings_after_each_write: list[list[str]] = []
+        # 測試期間建立的所有暫存目錄路徑
+        temporary_directories: list[str] = []
+        # 每次寫入 ZIP 之後，ZIP 檔所在的目錄，以及那個目錄裡的檔名（已排序）
+        listings_after_each_write: list[tuple[str, list[str]]] = []
         # 替換之前的原本類別：記錄用的子類別要繼承它，才能照常建立與清除暫存目錄
         real_temporary_directory = tempfile.TemporaryDirectory
         real_write = zipfile.ZipFile.write
@@ -1757,14 +1743,15 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
 
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
-                worker_directories.append(self.name)
+                temporary_directories.append(self.name)
 
         def observe_after_write(real_method):
-            """包住 ZipFile 的寫入方法：先照常寫入，再記下 worker 暫存目錄裡的檔名"""
+            """包住 ZipFile 的寫入方法：先照常寫入，再記下 ZIP 檔所在的目錄與裡面的檔名"""
 
             def observing_method(zip_file, *args, **kwargs):
                 result = real_method(zip_file, *args, **kwargs)
-                listings_after_each_write.append(sorted(os.listdir(worker_directories[-1])))
+                zip_directory = os.path.dirname(zip_file.filename)
+                listings_after_each_write.append((zip_directory, sorted(os.listdir(zip_directory))))
                 return result
 
             return observing_method
@@ -1776,9 +1763,12 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
         ):
             package_id, cache_key = self.submit_and_run_worker(backend)
 
-        self.assertEqual(len(worker_directories), 1)
         self.assertGreaterEqual(len(listings_after_each_write), len(image_urls))
-        for listing in listings_after_each_write:
+        # 全部寫進同一個 ZIP，而且它放在用完就刪的暫存目錄裡
+        zip_directories = {directory for directory, _ in listings_after_each_write}
+        self.assertEqual(len(zip_directories), 1)
+        self.assertLessEqual(zip_directories, set(temporary_directories))
+        for _, listing in listings_after_each_write:
             self.assertEqual(listing, ["images.zip"])
         self.assert_package_completed(backend, package_id, JOB_ID, None, cache_key, expected_entries)
 
@@ -1914,11 +1904,10 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
                     {"stage": blocked_case.stage, "scheme": blocked_case.scheme, "host": blocked_case.host},
                 )
                 if debug_mode is None:
-                    # 沒有開 debug：標準輸出每一行都是 JSON 紀錄，沒有 [DEBUG] 前綴的純文字。
-                    # 除了被擋的那一行，還有打包請求與 worker 每次呼叫任務服務時印出的 job_service_call 紀錄，
-                    # 所以只檢查每一行都能解析成 JSON 物件，不逐一列出事件名稱
-                    for line in output.splitlines():
-                        self.assertIsInstance(json.loads(line), dict, f"沒開 debug 時不該有純文字輸出：{line}")
+                    # 沒有開 debug：標準輸出只有已知的紀錄，沒有 [DEBUG] 前綴的純文字（純文字在這裡會解析失敗）。
+                    # 除了被擋的那一行，還有打包請求與 worker 各呼叫任務服務一次時印出的 job_service_call 紀錄
+                    event_counts = Counter(json.loads(line)["event"] for line in output.splitlines())
+                    self.assertEqual(event_counts, {JOB_SERVICE_CALL_EVENT: 2, BLOCKED_EVENT: 1})
                 else:
                     self.assertIn("[DEBUG]", output)
 
@@ -2162,6 +2151,20 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
                 self.assert_json_writes(backend)
                 self.assert_single_bucket(backend)
 
+    def assert_single_log_not_saved_line(self, output: str, package_id: str) -> None:
+        """標準輸出剛好一行 package_log_not_saved，欄位只有 event、package_id 與 error_type
+
+        Args:
+            output: 執行 worker 期間印到標準輸出的文字
+            package_id: 打包 ID
+        """
+        lines = event_json_lines(output, LOG_NOT_SAVED_EVENT)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(
+            json.loads(lines[0]),
+            {"event": LOG_NOT_SAVED_EVENT, "package_id": package_id, "error_type": "ClientError"},
+        )
+
     # spectra-scenario: backend-image-packaging / Finish the package worker when the log cannot be stored
     def test_finish_package_worker_when_log_cannot_be_stored(self):
         """打包 log 存不進 S3 時，打包照常完成、worker 不拋出例外，標準輸出留下一行 package_log_not_saved 紀錄"""
@@ -2184,13 +2187,63 @@ class PackageWorkerFlowTest(PackagingFlowTestCase):
         self.assertEqual(backend.s3.read_json(package_state_key(package_id))["status"], "completed")
         self.assertIn(package_zip_key(package_id), backend.s3.keys())
         self.assertNotIn(log_key, backend.s3.keys())
-        # 標準輸出剛好一行 package_log_not_saved，欄位只有 event、package_id 與 error_type
-        lines = event_json_lines(output.getvalue(), LOG_NOT_SAVED_EVENT)
-        self.assertEqual(len(lines), 1)
-        self.assertEqual(
-            json.loads(lines[0]),
-            {"event": LOG_NOT_SAVED_EVENT, "package_id": package_id, "error_type": "ClientError"},
-        )
+        self.assert_single_log_not_saved_line(output.getvalue(), package_id)
+
+    def test_finish_failed_package_when_log_cannot_be_stored(self):
+        """打包失敗（所有圖片都下載不到）而且 log 也存不進 S3：worker 不拋出例外，打包文件留著原本的失敗訊息
+
+        log 存不進去只多印一行 package_log_not_saved，不能蓋掉已經寫好的失敗結果。
+        """
+        backend = install_backend_fakes(self)
+        # 不提供任何圖片：三張都下載失敗
+        seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
+        self.clock.set(SUBMIT_TIME)
+        package_id, _cache_key = self.submit_package(backend)
+        log_key = package_log_key(package_id)
+        backend.s3.fail("put_object", log_key, "AccessDenied", 403)
+        self.clock.set(WORKER_TIME)
+
+        # worker 若拋出例外，這裡會直接讓測試失敗
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            executed = backend.run_dispatched_workers()
+
+        self.assertEqual([invocation.payload for invocation in executed], [worker_payload(package_id, None)])
+        stored_state = backend.s3.read_json(package_state_key(package_id))
+        self.assertEqual(stored_state["status"], "failed")
+        self.assertEqual(stored_state["result"]["error"], ALL_DOWNLOADS_FAILED_ERROR)
+        self.assertNotIn(log_key, backend.s3.keys())
+        self.assert_single_log_not_saved_line(output.getvalue(), package_id)
+
+    def test_raise_the_result_write_error_when_the_log_cannot_be_stored_either(self):
+        """打包結果寫不進 S3、log 也存不進去：往外拋的是寫結果的錯誤（SlowDown），不是存 log 的錯誤（AccessDenied）
+
+        認領的寫入要成功，才會走到寫結果那一步，所以只擋內容不是 processing 的打包文件。
+        """
+        backend = install_backend_fakes(self)
+        seed_job_with_images(backend, PACKAGE_IMAGE_URLS)
+        serve_images(backend, PACKAGE_IMAGE_URLS, PACKAGE_IMAGE_CONTENTS)
+        self.clock.set(SUBMIT_TIME)
+        package_id, _cache_key = self.submit_package(backend)
+        state_key = package_state_key(package_id)
+        log_key = package_log_key(package_id)
+
+        def reject_result_writes(_s3, operation, key, params, _call_number):
+            """寫入已結束的打包文件時拋出 SlowDown；認領（仍是 processing）與其他物件照常進行"""
+            if operation == "put_object" and key == state_key and json.loads(params["Body"])["status"] != "processing":
+                raise s3_client_error("SlowDown", 503, "put_object")
+
+        backend.s3.before_operation = reject_result_writes
+        backend.s3.fail("put_object", log_key, "AccessDenied", 403)
+        self.clock.set(WORKER_TIME)
+
+        with contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(ClientError) as raised:
+            backend.run_dispatched_workers()
+
+        self.assertEqual(raised.exception.response["Error"]["Code"], "SlowDown")
+        # 打包文件停在認領之後的 processing，之後由期限收斂；log 沒有存進去
+        self.assertEqual(backend.s3.read_json(state_key)["status"], "processing")
+        self.assertNotIn(log_key, backend.s3.keys())
+        self.assert_single_log_not_saved_line(output.getvalue(), package_id)
 
     # spectra-scenario: backend-image-packaging / Hide the error of an unexpected packaging failure
     # spectra-scenario: backend-image-packaging / Hide the error of an unexpected packaging failure / unexpected failures

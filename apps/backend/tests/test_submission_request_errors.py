@@ -12,10 +12,12 @@ S3 與 Lambda 都是記憶體替身，不會連到真正的 AWS；斷言回應�
 """
 
 import contextlib
+import importlib.util
 import io
 import json
 import unittest
 from pathlib import Path
+from types import ModuleType
 from unittest import mock
 
 from flow_fakes import api_request, event_json_lines, response_body
@@ -32,6 +34,9 @@ from submission_request_errors import (
 SHARED_SUBMISSION_REQUEST_ERRORS_PATH = (
     Path(__file__).resolve().parents[3] / "contracts" / "job" / "submission_request_errors.json"
 )
+
+# 產生共用檔的腳本；contracts/ 不是 Python 套件，所以依路徑載入
+GENERATOR_PATH = SHARED_SUBMISSION_REQUEST_ERRORS_PATH.parent / "scripts" / "generate_submission_request_errors.py"
 
 # 查不到代碼時，應該回傳的說明文字：逐字寫出，不從被測模組取得
 UNKNOWN_CODE_MEANING = "未知的錯誤代碼"
@@ -69,6 +74,108 @@ def load_shared_cases() -> list[dict]:
     """
     shared_file = json.loads(SHARED_SUBMISSION_REQUEST_ERRORS_PATH.read_text(encoding="utf-8"))
     return shared_file["cases"]
+
+
+def load_generator() -> ModuleType:
+    """依路徑載入產生共用檔的腳本，回傳模組物件"""
+    module_spec = importlib.util.spec_from_file_location("generate_submission_request_errors", GENERATOR_PATH)
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    return module
+
+
+def source_spec_paths(generator: ModuleType) -> list[Path]:
+    """列出共用檔可以依據的 spec：主 spec，加上還沒封存、改了這個需求的 delta spec
+
+    change 實作完到封存之前，共用檔依 delta spec 產生；change 還沒實作時，共用檔仍依主 spec 產生。兩種都算一致。
+    限制：只要和其中一份相同就算一致，分不出是不是正要上線的那一份。擱置的 change 留在 openspec/changes/ 時，
+    共用檔照它產生也會通過；不打算實作的 change 要移走。
+    """
+    changes = generator.REPOSITORY_ROOT / "openspec" / "changes"
+    return [generator.DEFAULT_SPEC_PATH] + [
+        path
+        for path in sorted(changes.glob("*/specs/photo-jobs/spec.md"))
+        if generator.REQUIREMENT_HEADING in path.read_text(encoding="utf-8").splitlines()
+    ]
+
+
+class SharedFileMatchesSpecTests(unittest.TestCase):
+    """共用檔和 spec 一致：檔案等於產生器從 spec 產生的內容，本文裡也沒有真正的代理字元"""
+
+    def test_the_shared_file_is_what_the_generator_produces(self):
+        """逐字元比對；不同時照 contracts/job/README.md 的指令重新產生，不要手改 JSON
+
+        先比主 spec，一致就通過，進行中的 change 寫到一半也不影響別的 PR；
+        不一致時才看 delta spec，解析不了的只列在失敗訊息裡。
+        """
+        generator = load_generator()
+        shared_file = SHARED_SUBMISSION_REQUEST_ERRORS_PATH.read_text(encoding="utf-8")
+        main_spec, *delta_specs = source_spec_paths(generator)
+        main_content = generator.generate(main_spec)
+        if shared_file == main_content:
+            return
+        checked = []
+        for path in delta_specs:
+            try:
+                if shared_file == generator.generate(path):
+                    return
+                checked.append(f"{path}：內容不同")
+            except SystemExit as error:
+                checked.append(f"{path}：無法解析（{error}）")
+        self.assertEqual(shared_file, main_content, f"也和這些 delta spec 不一致：{checked}")
+
+    def test_no_body_holds_a_real_surrogate(self):
+        """本文只能有代理字元的跳脫寫法，不能有真正的代理字元，否則兩個後端讀到的不是同一段文字"""
+        for case in load_shared_cases():
+            with self.subTest(name=case["name"]):
+                self.assertFalse(any("\ud800" <= character <= "\udfff" for character in case["body"]))
+
+
+class GeneratorRejectsUnknownSpecTests(unittest.TestCase):
+    """產生器遇到不認得的 spec 寫法時明確失敗，不猜測，也不默默產生錯的共用檔"""
+
+    def setUp(self):
+        """載入產生器，並讀出主 spec 的內容，讓每個測試各改一處"""
+        self.generator = load_generator()
+        self.spec_text = self.generator.DEFAULT_SPEC_PATH.read_text(encoding="utf-8")
+
+    def assert_changed_spec_is_rejected(self, old: str, new: str, message: str):
+        """把 spec 裡的 old 換成 new，產生器要以帶說明的訊息結束
+
+        Args:
+            old: 要換掉的文字，主 spec 裡一定要有
+            new: 換上去的文字
+            message: 失敗訊息要包含的文字
+        """
+        self.assertIn(old, self.spec_text, "主 spec 裡找不到要換掉的文字，這個案例等於沒有測")
+        with self.assertRaises(SystemExit) as raised:
+            self.generator.shared_file(self.spec_text.replace(old, new))
+        self.assertIn(message, str(raised.exception))
+
+    def test_reject_text_descriptions_that_are_not_defined(self):
+        """括號不成對的碼位，以及說是 Tab 但碼位不是 U+0009 的寫法，都不接受"""
+        for description in ("U+000B)", "a tab character (U+0009", "a tab character (U+0041)"):
+            with self.subTest(description=description):
+                with self.assertRaises(SystemExit) as raised:
+                    self.generator.text_of(description)
+                self.assertIn("不認得的寫法", str(raised.exception))
+
+    def test_reject_a_spec_whose_tables_changed_shape(self):
+        """代碼表的標題列、範例表的標題或某一列的欄數改變時，訊息要指出是哪一張表"""
+        cases = (
+            ("代碼表的欄位改名", "| Value | Member | Meaning (", "| Code | Member | Meaning (", "找不到標題列"),
+            ("範例表的標題改名", "##### Example: requests and their codes", "##### Example: renamed", "找不到範例表"),
+            ("某一列多一欄", "| cut off after the decimal point |", "| cut off | after the point |", "應該每列"),
+        )
+        for name, old, new, message in cases:
+            with self.subTest(name=name):
+                self.assert_changed_spec_is_rejected(old, new, message)
+
+    def test_reject_values_that_would_not_be_valid_json(self):
+        """布林值與 None 照 str() 寫出來不是合法的 JSON，所以直接失敗；小數也不在產生的內容裡"""
+        for value in (True, None, 1.5):
+            with self.subTest(value=value), self.assertRaises(TypeError):
+                self.generator.json_text({"value": value})
 
 
 class SubmissionRequestErrorCodeTableTests(unittest.TestCase):

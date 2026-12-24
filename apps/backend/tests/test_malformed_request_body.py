@@ -183,6 +183,8 @@ LONE_SURROGATE_CASES = (
     SurrogateCase("落單代理字元藏在 3000 層巢狀陣列裡", Entry.PACKAGER, NESTED_SURROGATE_BODY_TEXT),
 )
 
+# 任務服務收到空的本文（空字串、沒有 body 欄位、null）時回的錯誤代碼
+EMPTY_BODY_ERROR_CODE = 2001
 # 任務服務收到重複的成員名稱時回的錯誤代碼：同一個物件裡有重複的成員名稱
 REPEATED_MEMBER_NAME_ERROR_CODE = 2014
 # 任務服務收到落單代理字元（跳脫文字）時回的錯誤代碼：無法以 UTF-8 表示的文字；打包服務的訊息不帶代碼，這個值對它沒有作用
@@ -226,7 +228,13 @@ def raw_body_event(entry: Entry, body_text: str | None, *, is_base64: bool = Fal
 
     Returns:
         符合 API Gateway v2 格式的事件 dict
+
+    Raises:
+        ValueError: entry 不是任務服務或打包服務的 Entry 成員
     """
+    # 名稱文字（例如 "job_service"）和 Entry 成員相等，卻不是同一個物件，會讓下面的 is 判斷悄悄少帶標頭，所以也擋下
+    if not isinstance(entry, Entry) or entry not in ROUTE_PATHS:
+        raise ValueError(f"raw_body_event 只能組任務服務或打包服務的請求，收到的是 {entry!r}")
     headers = {"Idempotency-Key": IDEMPOTENCY_KEY} if entry is Entry.JOB_SERVICE else None
     event = api_request({}, path=ROUTE_PATHS[entry], method="POST", headers=headers)
     event["body"] = body_text
@@ -493,6 +501,36 @@ class MalformedRequestBodyTests(unittest.TestCase):
             response = self._send(Entry.PACKAGER, event)
 
             self._assert_empty_body_is_treated_as_empty_object(response)
+
+    def test_empty_body_is_rejected_by_the_job_service_with_its_error_code(self):
+        """三種空 body 送給任務服務的 POST /api/photos：都回 400 與錯誤代碼 2001（本文是空的），不碰 S3、不呼叫任何函式
+
+        任務服務不把空 body 當成空物件，和打包服務不同。規則在 spec photo-jobs，不屬於上面那個情境，所以不標 spectra-scenario。
+        """
+        event_without_body = raw_body_event(Entry.JOB_SERVICE, "")
+        del event_without_body["body"]
+        cases = (
+            ("空字串 body", raw_body_event(Entry.JOB_SERVICE, "")),
+            ("事件沒有 body 欄位", event_without_body),
+            ("body 是 null（None）", raw_body_event(Entry.JOB_SERVICE, None)),
+        )
+        for description, event in cases:
+            with self.subTest(description):
+                self.backend = install_backend_fakes(self)
+
+                response = self._send(Entry.JOB_SERVICE, event)
+
+                self._assert_malformed_body_rejection(Entry.JOB_SERVICE, response, EMPTY_BODY_ERROR_CODE)
+
+
+class RawBodyEventTests(unittest.TestCase):
+    """組事件的輔助函式 raw_body_event 只接受任務服務與打包服務的入口"""
+
+    def test_raw_body_event_rejects_other_entries(self):
+        """照片函式的入口、名稱文字都直接拋出 ValueError，不會組出少了標頭的事件"""
+        for entry in (Entry.PHOTO, "job_service"):
+            with self.subTest(entry=repr(entry)), self.assertRaises(ValueError):
+                raw_body_event(entry, "{}")
 
 
 # 換頁字元 U+000C：不是 JSON 空白，放在本文開頭是「不是合法 JSON」，放在第一個值後面是「多餘的資料」。

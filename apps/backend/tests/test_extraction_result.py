@@ -35,6 +35,7 @@ import re
 import resource
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import dataclass
 from pathlib import Path
@@ -198,6 +199,9 @@ class ExtractionResultTest(unittest.TestCase):
 
         不是 Linux、讀不到 /proc/self/status、找不到 VmSize，或 resource.setrlimit 拋出錯誤時，
         整個測試以 skipTest 略過（這個函式不會回來），呼叫端因此一定不會在沒有上限的情況下執行擷取。
+
+        上限管的是整個行程，所以調低之前先確認沒有別的執行緒：前面的測試留下的執行緒（例如沒有取消的 threading.Timer）
+        在這段期間配置記憶體也會失敗，還會占用多留的位址空間。有的話測試直接失敗並列出它們，要去修留下執行緒的測試。
         """
         if not sys.platform.startswith("linux"):
             self.skipTest(f"位址空間上限只在 Linux 上可靠，目前的平台是 {sys.platform}，略過這個測試")
@@ -208,6 +212,11 @@ class ExtractionResultTest(unittest.TestCase):
         virtual_memory_size_match = VIRTUAL_MEMORY_SIZE_PATTERN.search(status_text)
         if virtual_memory_size_match is None:
             self.skipTest(f"{PROCESS_STATUS_PATH} 裡找不到 VmSize，沒辦法算出位址空間上限，略過這個測試")
+        self.assertEqual(
+            threading.active_count(),
+            1,
+            f"調低位址空間上限時不能有別的執行緒，請修正留下它們的測試：{threading.enumerate()}",
+        )
         # 測試行程目前的位址空間大小（位元組）：/proc 裡的單位是 kB，一 kB 是 1024 位元組
         virtual_memory_size_bytes = int(virtual_memory_size_match.group(1)) * 1024
         original_soft, original_hard = resource.getrlimit(resource.RLIMIT_AS)
@@ -249,6 +258,11 @@ class ExtractionResultTest(unittest.TestCase):
             )
         )
 
+        self.assertTrue(
+            result.image_urls,
+            "沒有取得任何照片：可能是又依檔名的數字推算張數而用完記憶體，也可能是位址空間上限太緊"
+            f"（目前多留 {ADDRESS_SPACE_MARGIN_BYTES} 位元組，擷取多開執行緒或延遲匯入大型套件時要調大），完整結果：{result}",
+        )
         self.assert_extraction_result(
             result,
             image_urls=[

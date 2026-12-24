@@ -163,16 +163,22 @@ The test and production API Gateway deployments SHALL each route `POST /api/phot
 
 #### Scenario: Accept AI submission in production
 
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change 02-launch-ai-parser-in-production 任務 5.4；改由任務服務寫入之後是 02-switch-go-to-job-service 任務 1.10、2.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
 - **WHEN** a client submits a valid public Naver Blog article with an `Idempotency-Key` to the production AI endpoint and background dispatch succeeds
 - **THEN** the endpoint returns HTTP 202 with a job ID and `status: "processing"`, and the production job service stores the job in the production bucket
 
 #### Scenario: Test extraction and packaging stay in the test environment
+
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change add-go-agent-photo-parser 任務 4.2、5.12。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **GIVEN** the test Web build uses the independent test API
 - **WHEN** a tester runs both extraction modes and downloads a selected subset
 - **THEN** each request and worker uses the corresponding test Lambda and its test IAM role, and the jobs and ZIP files are stored in the shared test bucket
 
 #### Scenario: Production extraction and packaging stay in the production environment
+
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change 02-launch-ai-parser-in-production 任務 5.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **GIVEN** the production Web build uses the production API
 - **WHEN** a user runs both extraction modes and downloads a selected subset
@@ -335,6 +341,8 @@ CloudFormation SHALL provision a shared private S3 bucket from the photo storage
 - **THEN** its environment contains the secret ARN and no API key value
 
 #### Scenario: Rotate the API key without redeploying
+
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change add-go-agent-photo-parser 任務 5.12。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **GIVEN** the Go function reads its key from the test secret
 - **WHEN** an operator stores a new key value in the same secret and a new execution environment starts
@@ -1171,6 +1179,8 @@ CloudFormation SHALL provision the production Go Lambda function, its execution 
 
 #### Scenario: Package an AI job in production
 
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change 02-launch-ai-parser-in-production 任務 5.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
 - **GIVEN** the production AI parser stack is deployed and a production AI job has completed
 - **WHEN** a user requests a ZIP of that job's photos
 - **THEN** the production Python function packages the photos from the production bucket and returns a signed URL for the ZIP
@@ -1193,6 +1203,8 @@ CloudFormation SHALL provision the production Go Lambda function, its execution 
 - **THEN** its environment contains the secret ARN and no API key value
 
 #### Scenario: Stop AI extraction in an emergency
+
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change 02-launch-ai-parser-in-production 任務 5.4 的止血演練，步驟見 infra/README.md「AI 費用的緊急關閉」。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **GIVEN** the production AI route is deployed
 - **WHEN** an operator sets the reserved concurrency of the production Go function to 0 and a client submits an article to the AI endpoint

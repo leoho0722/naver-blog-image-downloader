@@ -24,6 +24,7 @@ S3、Lambda、擷取與圖片下載都是記憶體替身，不會連到真正的
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import unittest
@@ -102,7 +103,7 @@ IGNORED_EVENT_CASES = (
 
 # 照片函式不負責的 worker 事件：每一列是子測試名稱、交給入口的事件，以及預期紀錄裡 event 以外的欄位。
 # 對應 spec backend-image-packaging 範例表「Ignored worker events」照片函式的三列（不認得的類型、package、類型不是字串），
-# 加上一個補充（_async_worker 是 False）。照片函式只執行 photos，所以 accepted_types 都是 ["photos"]；
+# 加上兩個補充（_async_worker 是 False、job_id 是 UTF-8 無法編碼的落單代理字元）。照片函式只執行 photos，所以 accepted_types 都是 ["photos"]；
 # package 那一列的打包 worker 是打包服務函式的工作，同一個行程裡 packager_app 已經註冊了 package worker，
 # 照片函式仍要忽略它，靠的是自己負責的類型清單
 IGNORED_WORKER_EVENT_CASES = (
@@ -131,6 +132,11 @@ IGNORED_WORKER_EVENT_CASES = (
         "async_worker_false",
         {"_async_worker": False, "_worker_type": "thumbnail", "job_id": "abc"},
         {"reason": "not_accepted", "worker_type": "thumbnail", "accepted_types": ["photos"], "job_id": "abc"},
+    ),
+    (
+        "lone_surrogate_job_id",
+        {"_async_worker": True, "_worker_type": "thumbnail", "job_id": "\ud800"},
+        {"reason": "not_accepted", "worker_type": "thumbnail", "accepted_types": ["photos"], "job_id": "\ud800"},
     ),
 )
 
@@ -189,16 +195,19 @@ class PhotoFunctionEntryTests(unittest.TestCase):
     def call_photo_function(self, backend: Backend, event: Any, *, debug_mode: bool = False) -> tuple[Any, str]:
         """把事件交給照片函式的入口，回傳入口的回傳值與這次呼叫印到標準輸出的全文
 
-        呼叫期間的環境變數 DEBUG_MODE 由這個函式決定，不受開發者本機環境的影響：
-        debug_mode 是 False 時把它移除（標準輸出才只有 helper.log_event 印的純 JSON 行），是 True 時設成 1。
-        環境變數在呼叫結束後還原。入口拋出例外時，測試直接失敗。
+        呼叫期間的環境變數 DEBUG_MODE 由這個函式決定，不受開發者本機環境的影響，呼叫結束後還原：
+        debug_mode 是 False 時移除（標準輸出才只有 helper.log_event 印的純 JSON 行），是 True 時設成 1。
+        IMAGE_HOSTS 由 flow_wiring 在執行照片函式的入口時移除。
+        標準輸出換成嚴格的 UTF-8 串流，和 Lambda 一樣：印出無法編碼的字元會拋出錯誤，io.StringIO 測不出來。
+        入口拋出例外時，測試直接失敗。
 
         Args:
             backend: 接好替身的後端
             event: 要交給入口的事件
             debug_mode: 呼叫期間是否開著 DEBUG_MODE
         """
-        output = io.StringIO()
+        buffer = io.BytesIO()
+        output = io.TextIOWrapper(buffer, encoding="utf-8")
         with mock.patch.dict(os.environ):
             if debug_mode:
                 os.environ["DEBUG_MODE"] = "1"
@@ -206,7 +215,8 @@ class PhotoFunctionEntryTests(unittest.TestCase):
                 os.environ.pop("DEBUG_MODE", None)
             with contextlib.redirect_stdout(output):
                 result = backend.handle_event_at(Entry.PHOTO, event)
-        return result, output.getvalue()
+        output.flush()
+        return result, buffer.getvalue().decode("utf-8")
 
     def assert_no_call_made(self, backend: Backend):
         """檢查照片函式沒有碰任何外部資源：沒有 S3 呼叫、沒有同步或非同步的 Lambda 呼叫、沒有建立 AWS client，也沒有擷取
@@ -339,6 +349,12 @@ class PhotoFunctionEntryTests(unittest.TestCase):
         """_async_worker 是 False：照片函式只看鍵是否存在，所以照常認領、擷取、寫回，不因為值是 False 而忽略"""
         self.assert_extraction_worker_runs({"_async_worker": False, "_worker_type": "photos", "job_id": WORKER_JOB_ID})
 
+    # spectra-scenario: backend-photo-extraction / Keep running the extraction worker
+    # spectra-scenario: backend-photo-extraction / Keep running the extraction worker / worker events whatever the marker value
+    def test_keep_running_the_extraction_worker_when_the_marker_is_null(self):
+        """_async_worker 是 null（Python 的 None）：照片函式只看鍵是否存在，所以照常認領、擷取、寫回，不當成沒有這個鍵"""
+        self.assert_extraction_worker_runs({"_async_worker": None, "_worker_type": "photos", "job_id": WORKER_JOB_ID})
+
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run
     # spectra-scenario: backend-image-packaging / Ignore a worker event that the entry does not run / Ignored worker events
     def test_ignore_a_worker_event_that_the_photo_function_does_not_run(self):
@@ -347,14 +363,17 @@ class PhotoFunctionEntryTests(unittest.TestCase):
         沒有任何 S3 呼叫、沒有任何函式呼叫（同步與非同步都沒有），也沒有擷取或下載圖片。
         這一行是 workers.dispatch 印的，不是入口的 event_ignored：不負責的 worker 事件是 worker 事件，不屬於被入口忽略的事件。
         事先保存了一份已完成的任務，事件結束後沒有被改動。
+        每一列在關閉與開著 DEBUG_MODE 時各跑一次：正式環境開著它，入口會多印一行事件摘要，那一行也不能因為識別碼的內容而出錯。
         """
         stored_job = build_completed_job(STORED_JOB_ID)
-        for case_name, event, logged_fields in IGNORED_WORKER_EVENT_CASES:
-            with self.subTest(case_name=case_name):
+        for (case_name, event, logged_fields), debug_mode in itertools.product(
+            IGNORED_WORKER_EVENT_CASES, (False, True)
+        ):
+            with self.subTest(case_name=case_name, debug_mode=debug_mode):
                 backend = install_backend_fakes(self)
                 backend.s3.seed_json(job_results_key(STORED_JOB_ID), stored_job)
 
-                result, output = self.call_photo_function(backend, event)
+                result, output = self.call_photo_function(backend, event, debug_mode=debug_mode)
 
                 self.assertIsNone(result)
                 self.assertEqual(backend.s3.calls, [])

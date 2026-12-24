@@ -71,8 +71,8 @@ STORED_JOB = {
 
 # spec 範例使用的 AI 任務 ID（小寫 UUID）
 AI_JOB_ID = "00000000-0000-4000-8000-000000000010"
-# 「任務不存在」的測試使用的任務 ID：S3 裡沒有這個任務
-MISSING_AI_JOB_ID = "00000000-0000-4000-8000-000000000011"
+# 「任務不存在」的測試使用的任務 ID：S3 裡沒有這個任務，值也和這個檔案的其他任務 ID 都不同
+MISSING_AI_JOB_ID = "00000000-0000-4000-8000-000000000099"
 # spec 範例使用的一般任務 ID（小寫 UUID）
 REGULAR_JOB_ID = "00000000-0000-4000-8000-000000000011"
 # spec 範例使用的一般任務所屬的文章網址
@@ -1577,12 +1577,15 @@ class DispatchOutcomeTest(WriteOperationTestCase):
 
     # spectra-scenario: backend-job-service / Report a missing job when recording the dispatch outcome
     def test_report_a_missing_job(self):
-        """沒有這個任務：兩個操作都回 not_found，沒有寫入任何 S3 物件，也沒有呼叫 Lambda"""
+        """沒有這個任務：兩個操作都回 not_found，沒有寫入任何 S3 物件，也沒有呼叫 Lambda
+
+        spec 這個情境寫的不存在的任務是 …000000000011，值和 REGULAR_JOB_ID 相同；S3 沒有任何任務，所以它就是不存在。
+        """
         for op in DISPATCH_OPS:
             with self.subTest(op=op):
                 backend, _ = self.arrange(None)
 
-                result = self.call_job_service(dispatch_event(op, MISSING_AI_JOB_ID))
+                result = self.call_job_service(dispatch_event(op, REGULAR_JOB_ID))
 
                 self.assert_error_result(result, error_result("not_found", NOT_FOUND_MESSAGE))
                 self.assertEqual(backend.s3.calls_to("put_object"), [])
@@ -2980,8 +2983,10 @@ class ResultTest(WriteOperationTestCase):
                 self.assert_no_lambda_calls(backend)
 
     def test_leave_out_the_job_id_that_is_not_a_string_in_the_failed_line(self):
-        """job_result_failed 的 job_id 只在請求的 job_id 是字串時才帶：job_id 是數字或 null 的 complete 與 fail 會先回 bad_request，
-        走不到例外，所以直接呼叫 jobs.api 的私有函式確認；空字串仍是字串，照樣帶 ""；其他操作與不是物件的事件不印
+        """job_result_failed 的 job_id 只在請求的 job_id 是字串時才帶；空字串仍是字串，照樣帶 ""；其他操作與不是物件的事件不印
+
+        job_id 是數字或 null 的 complete 與 fail 會先回 bad_request，走不到例外，所以把 _answer 換成直接拋出例外的替身，
+        再經 handle_request 送進去：這樣也確認原本的例外照樣往外拋。
         """
         error = RuntimeError("測試用的例外")
         rows = (
@@ -2998,9 +3003,14 @@ class ResultTest(WriteOperationTestCase):
             with self.subTest(case_name=name):
                 output = io.StringIO()
 
-                with contextlib.redirect_stdout(output):
-                    job_api._log_failed_result(event, error)
+                with (
+                    mock.patch.object(job_api, "_answer", side_effect=error),
+                    contextlib.redirect_stdout(output),
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    job_api.handle_request(event, None)
 
+                self.assertIs(raised.exception, error)
                 self.assertEqual(failed_entries(output.getvalue()), expected)
                 self.assertEqual(ignored_entries(output.getvalue()), [])
 

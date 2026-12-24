@@ -20,7 +20,6 @@ import io
 import json
 import os
 import unittest
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from unittest import mock
@@ -29,6 +28,7 @@ from botocore.exceptions import ClientError
 from flow_fakes import (
     LAMBDA_REQUEST_ID,
     api_request,
+    assert_lowercase_uuid_version_4,
     event_json_lines,
     expected_bucket_name,
     freeze_time,
@@ -717,8 +717,7 @@ class ExtractionFlowTest(unittest.TestCase):
         self.assertEqual(request["request_id"], request_id)
         self.assertEqual(request["parser"], "regular")
         claim_token = request["claim_token"]
-        self.assertEqual(claim_token, str(uuid.UUID(claim_token)))
-        self.assertEqual(uuid.UUID(claim_token).version, 4)
+        assert_lowercase_uuid_version_4(self, claim_token)
         return claim_token
 
     def run_worker(self, backend: Backend, event: dict, *, context=None) -> str:

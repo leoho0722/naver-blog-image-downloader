@@ -1,6 +1,7 @@
 package workflows
 
 import (
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -558,7 +559,7 @@ func TestDeployPagesRefuseStepComparesAttempts(t *testing.T) {
 
 // TestDeployPagesDeployJobRunsNoRepositoryCode 是安全看守：deploy job 持有部署 Pages 與申請 OIDC token 的權限，
 // 所以它不能 checkout 任何程式碼，也不能執行 repo 裡的程式。唯一的 run 步驟是第一個步驟 Refuse a version check from an earlier attempt：
-// 它只比較兩個以 env 傳入的數字 (版號關卡的執行次數與這次的執行次數)，不讀 repo 的任何檔案；其餘的步驟一律只用 GitHub 提供的 action 完成部署。
+// 它只比較兩個以 env 傳入的數字 (版號關卡的執行次數與這次的執行次數)，不讀 repo 的任何檔案；其餘的步驟只能使用 deployPagesAllowedActions 列出的 action。
 func TestDeployPagesDeployJobRunsNoRepositoryCode(t *testing.T) {
 	workflow, steps := deployPagesLoadSteps(t)
 	stepsNode, ok := contract.Lookup(mustJob(t, workflow, deployPagesDeployJob), "steps")
@@ -574,10 +575,50 @@ func TestDeployPagesDeployJobRunsNoRepositoryCode(t *testing.T) {
 			t.Errorf("job %s 的第 %d 個步驟 (%s) 不能有 run：deploy job 持有部署與 OIDC 權限，不能執行 shell 指令，只有第一個步驟 %s 可以 (它只比較兩個數字，不讀 repo 的檔案)", deployPagesDeployJob, index+1, redactDigits(name), deployPagesRefuseStepName)
 		}
 	}
-	for _, step := range steps[deployPagesDeployJob] {
-		if strings.HasPrefix(step.Uses, deployPagesCheckoutAction+"@") {
-			t.Errorf("job %s 的第 %d 個步驟 (%s) 是 checkout：deploy job 不能取得 repo 的程式碼", deployPagesDeployJob, step.Index+1, redactDigits(step.Name))
+	for _, problem := range deployPagesActionProblems(steps[deployPagesDeployJob]) {
+		t.Errorf("job %s：%s", deployPagesDeployJob, problem)
+	}
+}
+
+// deployPagesAllowedActions 是 deploy job 唯一可以使用的 action (不含 @ 與版本)：讀取 Pages 設定與部署 artifact，都由 GitHub 官方提供。
+var deployPagesAllowedActions = []string{"actions/configure-pages", "actions/deploy-pages"}
+
+// deployPagesActionProblems 檢查 deploy job 的步驟使用的 action，回傳所有不符之處 (全部符合時是空清單)：
+// 每個有 uses 的步驟，action 名稱 (@ 之前) 都必須剛好在 deployPagesAllowedActions 裡；比對不分大小寫，因為 GitHub 解析 action 名稱時不分大小寫。
+// 用白名單而不是逐一禁止：這個 job 持有 pages: write 與 id-token: write，新加入的任何 action 都拿得到這兩個權限，必須先有人決定能不能用。
+// 沒有 uses 的步驟 (run) 由 TestDeployPagesDeployJobRunsNoRepositoryCode 檢查。
+func deployPagesActionProblems(steps []stepView) []string {
+	var problems []string
+	for index, step := range steps {
+		if step.Uses == "" {
+			continue
 		}
+		action, _, _ := strings.Cut(step.Uses, "@")
+		if !slices.ContainsFunc(deployPagesAllowedActions, func(allowed string) bool { return strings.EqualFold(action, allowed) }) {
+			problems = append(problems, fmt.Sprintf("第 %d 個步驟 (%s) 使用了 %s：這個 job 持有部署 Pages 與申請 OIDC token 的權限，只能使用 %q", index+1, redactDigits(step.Name), redactDigits(action), deployPagesAllowedActions))
+		}
+	}
+	return problems
+}
+
+// TestDeployPagesActionProblems 確認 deploy job 的 action 白名單：只有 actions/configure-pages 與 actions/deploy-pages (不分大小寫) 通過；
+// 第三方 action、checkout、repo 內的本地 action、名稱只是前綴相同的 action 與白名單 action 的子目錄都不通過。
+func TestDeployPagesActionProblems(t *testing.T) {
+	refuse := stepView{Name: deployPagesRefuseStepName, Run: "exit 1"}
+	configure := stepView{Name: "Setup Pages", Uses: "actions/configure-pages@v6"}
+	deploy := stepView{Name: "Deploy", Uses: "actions/deploy-pages@v5"}
+	cases := []stepProblemCase{
+		{"目前的步驟", []stepView{refuse, configure, deploy}, ""},
+		{"大小寫不同仍是同一個 action", []stepView{refuse, configure, {Name: "Deploy", Uses: "Actions/Deploy-Pages@v5"}}, ""},
+		{"第三方 action", []stepView{refuse, configure, {Name: "Notify", Uses: "someone/notify@v1"}, deploy}, "第 3 個步驟 (Notify)"},
+		{"以 SHA 固定的第三方 action 也不行", []stepView{refuse, {Name: "Notify", Uses: "someone/notify@" + strings.Repeat("a", 40)}, deploy}, "someone/notify"},
+		{"checkout", []stepView{refuse, {Name: "Checkout", Uses: "actions/checkout@v6"}, deploy}, "actions/checkout"},
+		{"repo 內的本地 action", []stepView{refuse, {Name: "Local", Uses: "./.github/actions/setup-lkai"}, deploy}, "./.github/actions/setup-lkai"},
+		{"名稱只是前綴相同", []stepView{refuse, {Name: "Deploy", Uses: "actions/deploy-pages-extra@v1"}}, "actions/deploy-pages-extra"},
+		{"白名單 action 的子目錄", []stepView{refuse, {Name: "Deploy", Uses: "actions/deploy-pages/sub@v5"}}, "actions/deploy-pages/sub"},
+	}
+	for _, c := range cases {
+		expectProblem(t, c.name, deployPagesActionProblems(c.steps), c.wantProblem)
 	}
 }
 

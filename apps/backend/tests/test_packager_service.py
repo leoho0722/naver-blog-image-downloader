@@ -765,6 +765,11 @@ EXTRA_IGNORED_WORKER_EVENTS = (
         {"_async_worker": False, "op": "request_package", "job_id": JOB_ID},
         {"reason": "not_accepted", "worker_type": "photos", "accepted_types": ["package"], "job_id": "abc"},
     ),
+    (
+        "async_worker_null_with_op",
+        {"_async_worker": None, "op": "request_package", "job_id": JOB_ID},
+        {"reason": "not_accepted", "worker_type": "photos", "accepted_types": ["package"], "job_id": "abc"},
+    ),
 )
 
 

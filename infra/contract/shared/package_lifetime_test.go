@@ -2,7 +2,6 @@ package shared
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -11,7 +10,7 @@ import (
 )
 
 const (
-	// packageLifetimeSourceFile 是 Python 打包規則的原始碼檔案，以 repo 根目錄起算，測試用 contract.RepoPath 組出實際的檔案位置；
+	// packageLifetimeSourceFile 是 Python 打包規則的原始碼檔案，以 repo 根目錄起算，測試用 readLifetimeConstant 讀它；
 	// 它屬於 Python 後端發版線，不在這個套件的檢查範圍，這個套件只以文字讀它的 packageLifetimeConstantName 那一行，不執行 Python。
 	packageLifetimeSourceFile = "apps/backend/src/packager/service.py"
 	// packageLifetimeConstantName 是 packageLifetimeSourceFile 裡存放「打包從建立起算的期限 (秒)」的常數名稱。
@@ -66,20 +65,7 @@ func pythonSource(lines ...string) string {
 // 再以正式與測試兩個環境的參數檔求出打包服務函式 (PackagerFunction) 的 Timeout，要求期限至少比 Timeout 長 60 秒。
 // 讀不到那一行常數時，測試以寫明檔案、常數與改法的錯誤失敗。
 func TestPackageLifetimeOutlastsPackagerTimeout(t *testing.T) {
-	path, err := contract.RepoPath(packageLifetimeSourceFile)
-	if err != nil {
-		t.Fatalf("找不到 %s 的位置 (要從裡面讀常數 %s)：%v；請確認檔案還在，搬位置或改名時請同步修改 infra/contract/shared/package_lifetime_test.go 的 packageLifetimeSourceFile",
-			packageLifetimeSourceFile, packageLifetimeConstantName, err)
-	}
-	source, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("讀取 %s 失敗 (要從裡面讀常數 %s)：%v；請確認檔案還在，搬位置或改名時請同步修改 infra/contract/shared/package_lifetime_test.go 的 packageLifetimeSourceFile",
-			packageLifetimeSourceFile, packageLifetimeConstantName, err)
-	}
-	lifetimeSeconds, err := contract.ReadPythonIntegerConstant(packageLifetimeSourceFile, packageLifetimeConstantName, source)
-	if err != nil {
-		t.Fatal(err)
-	}
+	lifetimeSeconds := readLifetimeConstant(t, packageLifetimeSourceFile, packageLifetimeConstantName)
 
 	for _, stack := range photoResourcesStacks {
 		t.Run(stack, func(t *testing.T) {

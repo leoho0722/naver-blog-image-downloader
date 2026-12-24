@@ -39,7 +39,7 @@ const localActionPrefix = "./"
 const dockerActionPrefix = "docker://"
 
 // unpinnedActionReason 是「第三方 action 沒有以 commit SHA 固定」失敗訊息共用的原因說明。
-const unpinnedActionReason = "tag 與分支都可以被移動或覆寫，上游被入侵時，可寫入的 job (permissions 有 write，或讀得到 App 私鑰) 手上握有推送用的憑證 (保留在 .git/config 的 token，或能產生寫入 token 的私鑰)，這個步驟就讀得到它、能推送到本 repo 的任何分支；commit SHA 不會被移動"
+const unpinnedActionReason = "tag 與分支都可以被移動或覆寫，上游被入侵時，可寫入的 job (permissions 有 write，或讀得到 App 私鑰) 手上握有寫入用的憑證 (保留在 .git/config 的 token、能產生寫入 token 的私鑰，或以 id-token: write 換到的 AWS 部署權限)，這個步驟就讀得到它、能推送到本 repo 或改動雲端資源；commit SHA 不會被移動"
 
 // isWritableJob 判斷一個 job 是不是「可寫入的 job」：workflowGrants 是 workflow 層級的 permissions，jobGrants 是 job 層級的 (沒寫時傳 nil)，
 // readsPrivateKey 表示這個 job 讀不讀得到 App 的私鑰 (見 jobReadsPrivateKey)。
@@ -88,7 +88,8 @@ func unpinnedActionProblems(steps []stepView) []string {
 // 或 job 讀得到 App 的私鑰，也就是 job 底下的文字引用了 secret AUTOFIX_APP_PRIVATE_KEY 或整包取用 secrets；workflow 層級讀得到私鑰時所有 job 都算)，
 // 它的第三方 action 都以 commit SHA 固定 (見 unpinnedActionProblems)；既沒有 write 也讀不到私鑰的唯讀 job 不檢查。
 // 整份 workflow 找不到任何可寫入的 job 時也算失敗，避免掃描範圍不對、檢查等於沒有做。
-// 可寫入的 job 必須有 steps：沒有 steps 的 job (例如呼叫 reusable workflow) 會讓測試立刻失敗，不會悄悄略過。
+// 呼叫 repo 內 reusable workflow 的 job (uses 以 localActionPrefix 開頭) 沒有 steps，它呼叫的 workflow 由那個檔案自己的測試檢查，這裡略過；
+// 其他沒有 steps 的可寫入 job (例如呼叫別的 repo 的 workflow) 會讓測試立刻失敗，不會悄悄略過。
 func requireWriteJobsPinThirdPartyActions(t *testing.T, workflow *contract.Workflow) {
 	t.Helper()
 	names, err := workflow.JobNames()
@@ -108,12 +109,45 @@ func requireWriteJobsPinThirdPartyActions(t *testing.T, workflow *contract.Workf
 			continue
 		}
 		writable++
+		if uses, _ := textAt(job, "uses"); strings.HasPrefix(uses, localActionPrefix) {
+			continue
+		}
 		for _, problem := range unpinnedActionProblems(jobSteps(t, job, name)) {
 			t.Errorf("job %s：%s", name, problem)
 		}
 	}
 	if writable == 0 {
 		t.Errorf("%s 找不到任何可寫入的 job (job 層級或 workflow 層級的 permissions 有 write，或 job 讀得到 App 的私鑰 %s)：掃描範圍不對的話，第三方 action 是否以 commit SHA 固定的檢查等於沒有做", workflow.Path, autofixPrivateKeySecret)
+	}
+}
+
+// deploymentWorkflowFiles 是直接引用 action、而且持有部署、發版或寫入 repo 權限的 workflow；
+// 四份會推回修正的 CI 由各自的測試檢查，各 CD 只呼叫這裡的 deploy-component.yml 與 release-component.yml。
+var deploymentWorkflowFiles = []string{backendDeployWorkflowFile, deployTestFile, releaseComponentFile, deployPagesFile, "pr-ai-review.yml"}
+
+// TestDeploymentWorkflowsPinThirdPartyActions 確認持有部署、發版或寫入 repo 權限的 job，第三方 action 都以 commit SHA 固定：
+// aws-actions/configure-aws-credentials 與 aws-actions/amazon-ecr-login 所在的 deploy job 拿得到 AWS 的部署權限，tag 被移動時，換掉的程式也拿得到。
+func TestDeploymentWorkflowsPinThirdPartyActions(t *testing.T) {
+	for _, file := range deploymentWorkflowFiles {
+		t.Run(file, func(t *testing.T) { requireWriteJobsPinThirdPartyActions(t, loadWorkflowFile(t, file)) })
+	}
+}
+
+// TestDeploymentAwsActionsSameRef 確認正式部署 (deploy-component.yml) 與測試部署 (deploy-test.yml) 用的 AWS action 版本相同：
+// 升級時兩份一起改，測試環境驗證過的版本才是正式環境用的版本。
+func TestDeploymentAwsActionsSameRef(t *testing.T) {
+	for _, action := range []string{"aws-actions/configure-aws-credentials", "aws-actions/amazon-ecr-login"} {
+		// usages 是兩份 workflow 的 deploy job 使用這個 action 的紀錄
+		var usages []actionUsage
+		for _, file := range []string{backendDeployWorkflowFile, deployTestFile} {
+			usages = append(usages, actionUsagesIn(file+" 的 deploy", jobSteps(t, mustJob(t, loadWorkflowFile(t, file), "deploy"), "deploy"), action+"@")...)
+		}
+		if len(usages) != 2 {
+			t.Errorf("%s 必須在兩份 workflow 的 deploy job 各出現一次，實際共 %d 次", action, len(usages))
+		}
+		for _, problem := range actionRefMismatchProblems(action, usages) {
+			t.Error(problem)
+		}
 	}
 }
 

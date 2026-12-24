@@ -232,6 +232,9 @@ func requireInfraCIFormatSetupGo(t *testing.T, workflow *contract.Workflow, jobN
 // 步驟若不會失敗，outcome 永遠不是 failure，format-autofix 與最後的失敗步驟都不會被觸發，格式問題會被悄悄放過。
 func requireInfraCIGofmtCheckStep(t *testing.T, workflow *contract.Workflow, jobName string, check stepView) {
 	t.Helper()
+	for _, problem := range skippableCheckProblems(check) {
+		t.Errorf("job %s 的 %s", jobName, problem)
+	}
 	if check.ContinueOnError != "true" {
 		t.Errorf("job %s 的 %s 步驟必須設 continue-on-error: true (格式不符時先不讓 job 失敗，是否失敗由 outputs 與最後一步決定)，實際是 %q", jobName, infraCIFormatCheckStepID, redactDigits(check.ContinueOnError))
 	}
@@ -343,7 +346,7 @@ func TestInfraCICheckoutsDoNotPersistCredentials(t *testing.T) {
 // cfn-lint 的安裝方式與版本不在這裡看守，由 TestSetupCfnLintActionPinsOneVersion、TestTemplateLintJobsUseSetupCfnLintAction 與 TestWorkflowsDoNotInstallCfnLintDirectly 負責。
 // 執行 cfn-lint 的步驟的 run 全文必須逐字等於 cfn-lint 加上 infraCICfnLintPattern (見 requireExactRun)。
 // 執行 cfn-lint 的步驟實際的工作目錄必須是 repo 根目錄：以實際生效的值判斷 (步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)。
-// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
+// checkout 只取觸發這次 CI 的 commit、不保存憑證，由 required_checks_rules_test.go 的單一清單套用。
 func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	lintJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "cfn-lint")
@@ -351,8 +354,6 @@ func TestInfraCICfnLintCoversAllTemplates(t *testing.T) {
 		t.Fatalf("Infra CI 必須剛好有一個 job 執行 cfn-lint，實際有 %d 個", len(lintJobs))
 	}
 	job := lintJobs[0]
-	// 模板檢查是必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
-	requireCheckoutsUseTriggeringCommit(t, workflow, job.Name)
 
 	lintStep, ok := findStep(job.Steps, func(step stepView) bool {
 		return len(findCommands(step.Run, "cfn-lint")) > 0
@@ -458,7 +459,7 @@ func TestInfraCIActionlintJob(t *testing.T) {
 // 它所在步驟實際的工作目錄是 infra/contract (以實際生效的值判斷：步驟自己指定，沒指定時取自 job 層級、再取自 workflow 層級的 defaults.run.working-directory，見 workflowStepWorkingDirectory)，
 // Go 版本取自 infra/contract/go.mod，而且安裝 Go 在測試之前；
 // go test 所在的 workflow、job 與步驟三層的 env 都不能設 GOFLAGS，job 裡任何步驟的 run 也不能提到它 (見 goFlagsProblems)；
-// checkout 只能取觸發這次 CI 的 commit：不設 repository，ref 不寫或逐字是 ${{ github.sha }} (見 requiredCheckoutProblems)。
+// checkout 只取觸發這次 CI 的 commit、不保存憑證，由 required_checks_rules_test.go 的單一清單套用。
 func TestInfraCIContractTestsJob(t *testing.T) {
 	workflow := loadWorkflowFile(t, infraCIFile)
 	testJobs := infraCIJobsRunning(infraCIJobs(t, workflow), "go", "test")
@@ -466,8 +467,6 @@ func TestInfraCIContractTestsJob(t *testing.T) {
 		t.Fatalf("Infra CI 必須剛好有一個 job 執行 go test，實際有 %d 個", len(testJobs))
 	}
 	job := testJobs[0]
-	// 契約測試是必要檢查：checkout 改取別的版本，CI 通過就不代表觸發的 commit 通過
-	requireCheckoutsUseTriggeringCommit(t, workflow, job.Name)
 
 	setupGo, ok := findStep(job.Steps, func(step stepView) bool {
 		return strings.HasPrefix(step.Uses, "actions/setup-go@")
@@ -699,16 +698,13 @@ func TestInfraCIFormatAutofixRunsGofmtInContract(t *testing.T) {
 	job := mustJob(t, workflow, infraCIFormatAutofixJob)
 	steps := jobSteps(t, job, infraCIFormatAutofixJob)
 	requireInfraCIFormatSetupGo(t, workflow, infraCIFormatAutofixJob)
+	requireSingleGofmtWrite(t, workflow, infraCIFormatAutofixJob)
 
 	fixStep, hasFix := findStep(steps, func(step stepView) bool { return len(findCommands(step.Run, "gofmt", "-w")) > 0 })
 	verifyStep, hasVerify := findStep(steps, infraCIRunsGofmtList)
 	if !hasFix {
 		t.Errorf("job %s 必須有執行 gofmt -w . 的步驟，沒有的話格式不符的檔案不會被修正", infraCIFormatAutofixJob)
 	} else {
-		fixCommands := findCommands(fixStep.Run, "gofmt", "-w")
-		if len(fixCommands) != 1 || !slices.Equal(fixCommands[0], []string{"gofmt", "-w", "."}) {
-			t.Errorf("job %s 的修正步驟 %q 必須剛好執行一次 gofmt -w . (只修正格式，不加 -s、-r 這類會改到程式內容的選項)，實際是 %s", infraCIFormatAutofixJob, redactDigits(fixStep.Name), redactCommands(fixCommands))
-		}
 		requireStepWorkingDirectory(t, workflow, infraCIFormatAutofixJob, fixStep, "gofmt -w", infraCIContractDirectory)
 	}
 	if !hasVerify {

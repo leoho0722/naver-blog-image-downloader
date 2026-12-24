@@ -28,7 +28,7 @@ func (p *stateTestParser) Parse(context.Context, string) (JobResult, ParseDiagno
 
 // TestWorkerSendsCompletedResultBeforeDeadline 驗證期限內解析成功時，worker 只解析一次，認領後送一次 complete，
 // 帶解析器回傳的完整且保序的結果與認領時的認領代號，不送 fail；送出成功後寫一筆狀態為 completed 的合計紀錄。
-// spectra-scenario: backend-ai-photo-parser / Poll an AI job through Python
+// spectra-scenario: backend-ai-photo-parser / Poll an AI job through the job status route
 func TestWorkerSendsCompletedResultBeforeDeadline(t *testing.T) {
 	fixtures := loadAIPhotoJobFixtures(t)
 	pending := fixtures["new_pending"]

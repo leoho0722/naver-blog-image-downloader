@@ -194,7 +194,7 @@ func requireNoS3Permission(t *testing.T, view *environmentView) {
 	t.Helper()
 	for _, statement := range view.inlinePolicyStatements(t, goRoleID, goRolePolicyName) {
 		for _, action := range statement.Actions {
-			if strings.HasPrefix(action, "s3:") {
+			if contract.ActionMatchesService(action, "s3") {
 				t.Errorf("%s：statement %s 含有 S3 動作 %q，Go 角色不能有任何 S3 動作", view.Name, statement.Sid, action)
 			}
 		}
@@ -219,7 +219,7 @@ func TestAIParserResourceSet(t *testing.T) {
 		t.Run(environment, func(t *testing.T) {
 			view := loadAIParser(t, environment)
 			// 非同步呼叫設定是附屬資源，不在 aiParserResources 裡 (那份清單代表持有資料或對外識別的資源)，這裡另外加進預期的資源。
-			wantRules := append(slices.Clone(aiParserResources), resourceTypeRule{goEventInvokeConfigID, eventInvokeConfigType})
+			wantRules := append(slices.Clone(aiParserResources), resourceTypeRule{goEventInvokeConfigID, contract.EventInvokeConfigType})
 			wantIDs := make([]string, 0, len(wantRules))
 			for _, rule := range wantRules {
 				wantIDs = append(wantIDs, rule.LogicalID)
@@ -485,6 +485,7 @@ func TestAIParserFunctionProperties(t *testing.T) {
 
 // spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
 // spectra-scenario: backend-ai-photo-parser / Keep the Go template away from the photo bucket
+// spectra-scenario: backend-ai-photo-parser / Reach jobs through the production job service
 //
 // TestAIParserFunctionEnvironment 確認 Go 函式的環境變數剛好是四個：
 // 任務服務函式的 ARN (JOB_SERVICE_FUNCTION_NAME，匯入 <環境>-JobServiceFunctionArn，Go 經它存取任務)、
@@ -687,6 +688,7 @@ func TestAIParserProductionFunctionConfigHasNoAPIKey(t *testing.T) {
 
 // spectra-scenario: backend-ai-photo-parser / Provision test workers and storage from source control
 // spectra-scenario: backend-ai-photo-parser / Keep the Go template away from the photo bucket
+// spectra-scenario: backend-ai-photo-parser / Reach jobs through the production job service
 //
 // TestAIParserRole 確認兩個環境的 Go 執行角色：只信任 Lambda、只有一份內嵌政策且內容與預期的 statement 完全相同、
 // 沒有附加受管政策；測試環境另外帶權限邊界，正式環境不帶。
@@ -747,7 +749,7 @@ func TestAIParserRoleReadsOnlyTheSingleSecret(t *testing.T) {
 				if slices.Contains(statement.Resources, "*") {
 					t.Errorf("%s：statement %s 的資源含有萬用字元 *，權限範圍必須限定", view.Name, statement.Sid)
 				}
-				if slices.ContainsFunc(statement.Actions, func(action string) bool { return strings.HasPrefix(action, "secretsmanager:") }) {
+				if slices.ContainsFunc(statement.Actions, func(action string) bool { return contract.ActionMatchesService(action, "secretsmanager") }) {
 					secretStatements = append(secretStatements, statement)
 				}
 			}
