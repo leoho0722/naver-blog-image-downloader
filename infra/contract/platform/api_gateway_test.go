@@ -101,11 +101,9 @@ func aiRouteKey(t *testing.T) string {
 }
 
 const (
-	// prodCorsOrigin 是正式 API 長期允許的 CORS 來源：網站自訂網域的來源 (協定加主機，沒有路徑也沒有結尾斜線)，
+	// prodCorsOrigin 是正式 API 唯一允許的 CORS 來源：網站自訂網域的來源 (協定加主機，沒有路徑也沒有結尾斜線)，
 	// 不是任何來源 (*)，本機開發用的 localhost 也不放行 (本機改連測試 API)；這是公開資訊，所以直接寫在模板。
 	prodCorsOrigin = "https://naver-blog.leoho.app"
-	// prodCorsTransitionOrigin 是切換網域期間另外允許的舊來源 (GitHub Pages 的預設網域)；網站確認在自訂網域正常之後就移除。
-	prodCorsTransitionOrigin = "https://leoho0722.github.io"
 	// prodCorsPreflightMethod 是正式 API 的預檢請求使用的 HTTP 方法，必須出現在允許的方法裡。
 	prodCorsPreflightMethod = "OPTIONS"
 	// prodCorsGetMethod 是正式 API 的任務查詢與打包狀態查詢路由使用的 HTTP 方法，必須出現在允許的方法裡。
@@ -122,8 +120,8 @@ const (
 var apiGatewayStacks = []string{apiGatewayStackTest, apiGatewayStackProd}
 
 var (
-	// prodCorsOrigins 是正式 API 目前允許的全部來源，順序與模板相同：自訂網域、切換期間的舊來源。
-	prodCorsOrigins = []string{prodCorsOrigin, prodCorsTransitionOrigin}
+	// prodCorsOrigins 是正式 API 允許的全部來源：只有網站自訂網域這一個。
+	prodCorsOrigins = []string{prodCorsOrigin}
 	// prodCorsMethods 是正式 API 允許的方法，順序與模板的 Mappings 相同：GET、POST、OPTIONS。
 	prodCorsMethods = []string{prodCorsGetMethod, prodCorsPostMethod, prodCorsPreflightMethod}
 	// testCorsMethods 是測試 API 允許的方法，順序與模板的 Mappings 相同：GET、POST。
@@ -467,7 +465,7 @@ func TestAPIGatewayReferenceOnlyFunctionalConditions(t *testing.T) {
 }
 
 // TestAPIGatewayProductionApi 確認正式 HTTP API 等於盤點結果 (prod-inventory.md)：
-// 名稱、描述、IpAddressType、Environment 標籤與 CORS (來源只有自訂網域與切換期間的舊來源、方法 GET、POST 與 OPTIONS、標頭 content-type 與 idempotency-key)，屬性不多也不少；
+// 名稱、描述、IpAddressType、Environment 標籤與 CORS (來源只有網站的自訂網域、方法 GET、POST 與 OPTIONS、標頭 content-type 與 idempotency-key)，屬性不多也不少；
 // 正式的 CORS 來源固定寫在 Mappings，不受網頁來源參數影響：就算額外傳入網頁來源，來源仍然只有 prodCorsOrigins。
 // 標頭的 idempotency-key 是加入 AI 路由時才多允許的 (見 TestAPIGatewayProductionCorsAnswersAiPreflight)，
 // 來源是限縮正式 CORS 時才從任何來源改成只有網站自己的來源 (見 TestAPIGatewayProductionCorsRefusesOtherOrigins)，其餘都是盤點結果。
@@ -506,18 +504,16 @@ func TestAPIGatewayTestEnvironmentApi(t *testing.T) {
 	requireEqual(t, what+" 的 Tags", api["Tags"], map[string]any{"Environment": "test"})
 	requireCors(t, view, []string{fakeWebOrigin}, testCorsMethods, []string{"content-type", "idempotency-key"})
 
-	// 模板本身不能寫出任何網站來源：測試的來源只能來自參數，Mappings 裡測試列的兩個固定來源都是空字串。
-	for _, key := range []string{"CorsAllowOrigin", "CorsTransitionOrigin"} {
-		testOrigin, err := view.Template.FindInMap("EnvironmentSettings", "test", key)
-		if err != nil {
-			t.Fatalf("查測試環境的 %s 失敗：%v", key, err)
-		}
-		if testOrigin.Kind != yaml.ScalarNode {
-			t.Fatalf("測試環境的 Mappings 的 %s 應為純文字 (空字串)，實際是別種寫法 (第 %d 行)", key, testOrigin.Line)
-		}
-		if testOrigin.Value != "" {
-			t.Errorf("測試環境的 Mappings 的 %s 不應該寫固定的 CORS 來源 (來源是受保護的參數)，實際是 %q", key, testOrigin.Value)
-		}
+	// 模板本身不能寫出任何網站來源：測試的來源只能來自參數，Mappings 裡測試列的固定來源是空字串。
+	testOrigin, err := view.Template.FindInMap("EnvironmentSettings", "test", "CorsAllowOrigin")
+	if err != nil {
+		t.Fatalf("查測試環境的 CorsAllowOrigin 失敗：%v", err)
+	}
+	if testOrigin.Kind != yaml.ScalarNode {
+		t.Fatalf("測試環境的 Mappings 的 CorsAllowOrigin 應為純文字 (空字串)，實際是別種寫法 (第 %d 行)", testOrigin.Line)
+	}
+	if testOrigin.Value != "" {
+		t.Errorf("測試環境的 Mappings 不應該寫固定的 CORS 來源 (來源是受保護的參數)，實際是 %q", testOrigin.Value)
 	}
 }
 
@@ -560,7 +556,7 @@ func TestAPIGatewayOmitsCorsWithoutWebOrigin(t *testing.T) {
 // spectra-scenario: backend-ai-photo-parser / Answer the AI preflight in production / Preflight response headers
 //
 // TestAPIGatewayProductionCorsAnswersAiPreflight 確認正式 API 由 API Gateway 的 CORS 設定回應 AI 路由的預檢：
-// 允許的來源只有自訂網域與切換期間的舊來源 (prodCorsOrigins)、方法 GET、OPTIONS 與 POST、
+// 允許的來源只有網站的自訂網域 (prodCorsOrigins)、方法 GET、OPTIONS 與 POST、
 // 請求標頭 content-type 與 idempotency-key (瀏覽器預檢要求 Content-Type 與 Idempotency-Key 時才會得到允許)；
 // 模板沒有任何 OPTIONS 或 ANY 路由 (不論條件是否成立都檢查每一條路由，包含任務查詢與打包的路由)，所以預檢由 API Gateway 直接回應、不會交給 Go 函式，
 // Go 也不需要輸出 CORS 標頭。預檢實際回傳 HTTP 204 與標頭是 API Gateway 的行為，需要真實部署才能觀察，
@@ -609,7 +605,7 @@ func TestAPIGatewayProductionCorsCoversPythonRoutes(t *testing.T) {
 	cors := mustObject(t, what, mustDig(t, "正式 API", view.properties(t, httpAPIID), "CorsConfiguration"))
 
 	requireFieldNames(t, what, cors, "AllowHeaders", "AllowMethods", "AllowOrigins")
-	requireStrings(t, what+" 的 AllowOrigins (只能是自訂網域與切換期間的舊來源)", cors["AllowOrigins"], prodCorsOrigins...)
+	requireStrings(t, what+" 的 AllowOrigins (只能是網站的自訂網域)", cors["AllowOrigins"], prodCorsOrigins...)
 	requireStrings(t, what+" 的 AllowMethods", cors["AllowMethods"], prodCorsMethods...)
 	requireStrings(t, what+" 的 AllowHeaders", cors["AllowHeaders"], prodCorsContentType, prodCorsIdempotencyKey)
 
@@ -624,49 +620,38 @@ func TestAPIGatewayProductionCorsCoversPythonRoutes(t *testing.T) {
 // spectra-scenario: backend-ai-photo-parser / Refuse other origins in production
 // spectra-scenario: backend-ai-photo-parser / Refuse other origins in production / Origins the production API refuses
 //
-// TestAPIGatewayProductionCorsRefusesOtherOrigins 確認正式 API 的 CORS 設定只放行自訂網域與切換期間的舊來源，沒有留下放行其他來源的空隙：
-// Mappings 的兩個正式固定來源 (CorsAllowOrigin、CorsTransitionOrigin) 都必須是純文字，而且是瀏覽器會送出的那種來源 (由 browserOriginProblem 檢查：
+// TestAPIGatewayProductionCorsRefusesOtherOrigins 確認正式 API 的 CORS 設定只放行網站的自訂網域，沒有留下放行其他來源的空隙：
+// Mappings 的正式固定來源必須是純文字，而且是瀏覽器會送出的那種來源 (由 browserOriginProblem 檢查：
 // 不含 *、以小寫的 https:// 開頭、主機全小寫、沒有帳號密碼、連接埠、路徑、結尾斜線、問號或井號；
-// 瀏覽器送出的來源只有協定加主機，多任何一個字元就永遠對不上)，而且分別剛好等於 prodCorsOrigin 與 prodCorsTransitionOrigin；
-// 正式 HttpApi 的 CorsConfiguration.AllowOrigins 剛好只有這兩個元素，
-// 而且 spec 範例列出的其他來源 (http://localhost:5173、http://localhost:4173、https://other.example) 逐一確認不在清單裡；
+// 瀏覽器送出的來源只有協定加主機，多任何一個字元就永遠對不上)，而且剛好等於 prodCorsOrigin；
+// 正式 HttpApi 的 CorsConfiguration.AllowOrigins 剛好只有這一個元素，
+// 而且 spec 範例列出的其他來源 (http://localhost:5173、http://localhost:4173、https://other.example、https://leoho0722.github.io) 逐一確認不在清單裡；
 // 沒有傳入網頁來源、額外傳入假的網頁來源、額外傳入測試環境實際的網頁來源 (網頁來源是測試用的受保護參數，正式不使用)，結果都一樣。
 // 實際上「這些來源的預檢拿不到 access-control-allow-origin」是 API Gateway 的行為，需要真實部署才能觀察，這裡只檢查模板的設定。
 func TestAPIGatewayProductionCorsRefusesOtherOrigins(t *testing.T) {
 	// why 是來源檢查失敗時共用的原因說明，讓看到失敗訊息的人知道為什麼不能放寬。
-	const why = "正式 API 只能允許自訂網域與切換期間的舊來源，不能是 *、http:// 或帶連接埠、路徑、結尾斜線、問號、井號的來源：任何網站都能借訪客的瀏覽器呼叫並讀取結果，寫錯格式則會擋掉自己的網站"
+	const why = "正式 API 只能允許網站的自訂網域，不能是 *、http:// 或帶連接埠、路徑、結尾斜線、問號、井號的來源：任何網站都能借訪客的瀏覽器呼叫並讀取結果，寫錯格式則會擋掉自己的網站"
 
 	// 第一部分：Mappings 的正式固定來源，直接檢查模板裡寫的文字 (還沒經過任何化簡)。
 	view := loadAPIGateway(t, apiGatewayStackProd, nil)
-	fixedOrigins := []struct {
-		// key 是 Mappings 裡的鍵。
-		key string
-		// want 是這個鍵應有的來源。
-		want string
-	}{
-		{"CorsAllowOrigin", prodCorsOrigin},
-		{"CorsTransitionOrigin", prodCorsTransitionOrigin},
+	// mappingWhat 是正式固定來源在失敗訊息裡的名稱。
+	const mappingWhat = "Mappings 的正式 CorsAllowOrigin"
+	fixedOrigin, err := view.Template.FindInMap("EnvironmentSettings", "prod", "CorsAllowOrigin")
+	if err != nil {
+		t.Fatalf("查正式環境的 CorsAllowOrigin 失敗：%v", err)
 	}
-	for _, fixed := range fixedOrigins {
-		// mappingWhat 是這個固定來源在失敗訊息裡的名稱。
-		mappingWhat := "Mappings 的正式 " + fixed.key
-		fixedOrigin, err := view.Template.FindInMap("EnvironmentSettings", "prod", fixed.key)
-		if err != nil {
-			t.Fatalf("查正式環境的 %s 失敗：%v", fixed.key, err)
-		}
-		if fixedOrigin.Kind != yaml.ScalarNode {
-			t.Fatalf("%s 應為純文字，實際是別種寫法 (第 %d 行)：%s", mappingWhat, fixedOrigin.Line, why)
-		}
-		origin := fixedOrigin.Value
-		if problem := browserOriginProblem(origin); problem != "" {
-			t.Errorf("%s %q (第 %d 行) 不是瀏覽器會送出的來源，%s：%s", mappingWhat, origin, fixedOrigin.Line, problem, why)
-		}
-		if origin != fixed.want {
-			t.Errorf("%s 應為 %q，實際是 %q：%s", mappingWhat, fixed.want, origin, why)
-		}
+	if fixedOrigin.Kind != yaml.ScalarNode {
+		t.Fatalf("%s 應為純文字，實際是別種寫法 (第 %d 行)：%s", mappingWhat, fixedOrigin.Line, why)
+	}
+	origin := fixedOrigin.Value
+	if problem := browserOriginProblem(origin); problem != "" {
+		t.Errorf("%s %q (第 %d 行) 不是瀏覽器會送出的來源，%s：%s", mappingWhat, origin, fixedOrigin.Line, problem, why)
+	}
+	if origin != prodCorsOrigin {
+		t.Errorf("%s 應為 %q，實際是 %q：%s", mappingWhat, prodCorsOrigin, origin, why)
 	}
 
-	// 第二部分：套用參數後實際送給 API Gateway 的 AllowOrigins，沒傳網頁來源與額外傳入網頁來源都要是同一組來源，
+	// 第二部分：套用參數後實際送給 API Gateway 的 AllowOrigins，沒傳網頁來源與額外傳入網頁來源都要是同一個來源，
 	// 而且 spec 範例列出的來源都不在清單裡。
 
 	// refusedOrigins 是 spec 範例「Origins the production API refuses」列出的來源，正式 API 的 AllowOrigins 都不能包含它們。
@@ -677,6 +662,8 @@ func TestAPIGatewayProductionCorsRefusesOtherOrigins(t *testing.T) {
 		"http://localhost:4173",
 		// 第三方網站。
 		"https://other.example",
+		// 網站以前的來源 (GitHub Pages 的預設網域)，已由自訂網域取代。
+		"https://leoho0722.github.io",
 	}
 	cases := []struct {
 		// name 是案例的說明，也是子測試的名稱。

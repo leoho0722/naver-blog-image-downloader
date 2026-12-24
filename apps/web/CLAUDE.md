@@ -28,7 +28,7 @@ pnpm format:check                      # 檢查格式是否正確（CI 用）
 
 ## 開發規範
 
-1. **環境變數**：以 `VITE_` 前綴暴露至客戶端，定義於 `.env`（參考 `.env.example`）。**本機的 `.env` 一律填測試環境的 API**：正式 API 的 CORS 只允許網站自己的來源（`https://naver-blog.leoho.app`，以及切換網域期間的 `https://leoho0722.github.io`），本機網頁直接連正式 API 會被瀏覽器擋下，畫面會顯示成網路錯誤。
+1. **環境變數**：以 `VITE_` 前綴暴露至客戶端，定義於 `.env`（參考 `.env.example`）。**本機的 `.env` 一律填測試環境的 API**：正式 API 的 CORS 只允許網站自己的來源（`https://naver-blog.leoho.app`），本機網頁直接連正式 API 會被瀏覽器擋下，畫面會顯示成網路錯誤。
    - `VITE_API_BASE_URL` 填測試 API 的基底網址 `https://<測試 API ID>.execute-api.ap-northeast-1.amazonaws.com`（不含 stage），`VITE_API_STAGE` 填 `test`。
    - 測試 API ID 只從 `test-api-gateway` stack 的 Outputs 取得（指令見 [`infra/README.md`](../../infra/README.md) 的「以 Web 預覽連到測試 API」），不要寫進 repo、PR 或公開的 log。
    - 測試 API 只放行 `http://localhost:4173`，所以 `pnpm dev` 與 `pnpm preview` 都要加 `--port 4173 --strictPort`：`--strictPort` 讓連接埠被占用時直接失敗，不會悄悄換到別的連接埠、再被 CORS 擋下。
