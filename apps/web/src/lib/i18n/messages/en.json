@@ -122,7 +122,7 @@
         "body": [
           "To deliver the core feature — fetching, packaging, and downloading Naver Blog images.",
           "The project explicitly does not: profile users, serve ads, sell data, or track users across websites.",
-          "The project does not use any collected data for AI model training. How third-party services may process data on their own side is subject to their respective privacy policies."
+          "The project does not use any collected data for AI model training. How third-party services may process data on their own side is subject to their respective privacy policies, except for Anthropic, which is covered under \"Third-party services\"."
         ]
       },
       {
@@ -131,7 +131,7 @@
         "body": [
           "AWS Lambda + S3 (Amazon Web Services, Inc.): backend packaging pipeline and transient ZIP storage, operated by the project maintainer.",
           "Naver: the URLs you provide point to Naver Blog. You are responsible for ensuring your use complies with Naver's Terms of Service. The project provides a technical tool only; it does not endorse any particular use and has no commercial or licensing relationship with Naver.",
-          "Anthropic: used only when you turn on \"Use AI photo extraction\", to decide which images in an article are content photos. What is sent is described under \"What this project collects\"; when the option is off, Anthropic is not called. For how Anthropic itself handles the data it receives, please refer to its own privacy policy."
+          "Anthropic: used only when you turn on \"Use AI photo extraction\", to decide which images in an article are content photos. What is sent is described under \"What this project collects\"; when the option is off, Anthropic is not called. Anthropic handles the data it receives under its Commercial Terms of Service and Data Processing Addendum; see \"Cross-border data transfers\" for details."
         ]
       },
       {
@@ -139,7 +139,8 @@
         "title": "Cross-border data transfers",
         "body": [
           "The backend packaging pipeline runs in an AWS region chosen by the project maintainer. Beyond that, the project does not transfer user data to any other region or third party, with one exception: when you choose to turn on \"Use AI photo extraction\", the text features described under \"What this project collects\" are sent to the third-party service Anthropic for processing (nothing is sent when the option is off).",
-          "For users located in the EU/EEA, the cross-border transfers involving AWS rely on the Standard Contractual Clauses (SCC) published by Amazon Web Services as the appropriate safeguard under GDPR Article 46 (this safeguard concerns AWS only and does not cover what is sent to Anthropic); for other users, continued use of this product indicates awareness of the above transfers."
+          "When you turn on \"Use AI photo extraction\", the content sent to Anthropic may be processed outside the EU/EEA, including in the United States. For users located in the EU/EEA, this transfer relies on the Standard Contractual Clauses (SCC) incorporated in Anthropic's Data Processing Addendum as the appropriate safeguard under GDPR Article 46. The addendum is part of Anthropic's Commercial Terms of Service; the full text is available at https://www.anthropic.com/legal/data-processing-addendum .",
+          "For users located in the EU/EEA, the cross-border transfers involving AWS rely on the Standard Contractual Clauses (SCC) published by Amazon Web Services as the appropriate safeguard under GDPR Article 46; for other users, continued use of this product indicates awareness of the above transfers."
         ]
       },
       {

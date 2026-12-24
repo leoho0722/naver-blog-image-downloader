@@ -8,7 +8,7 @@ import { API_BASE_URL } from "../config/api";
 export type ApiFailureType =
   /** 網路錯誤：連不上伺服器，例如斷線、DNS 失敗，或跨來源請求被瀏覽器擋下。 */
   | "network"
-  /** 請求逾時：等了 30 秒，伺服器都沒有回應。 */
+  /** 請求逾時：等了 30 秒，伺服器都沒有回應，或回應的內容一直沒傳完。 */
   | "timeout"
   /** 伺服器暫時無法使用：HTTP 502、503、504，而且自動重試後仍然失敗。 */
   | "serverUnavailable"
@@ -19,7 +19,7 @@ export type ApiFailureType =
 
 /** 建立 ApiError 時可以附帶的補充資料。 */
 export interface ApiErrorOptions {
-  /** HTTP 狀態碼；沒有收到 HTTP 回應（網路錯誤、逾時）時不用給。 */
+  /** 因為 HTTP 狀態碼而失敗時的狀態碼；網路錯誤與逾時不給，即使狀態碼已經收到、只是內容沒傳完也一樣。 */
   statusCode?: number;
   /** 後端回應 JSON 裡的 error 字串；回應沒有這個字串時不用給。 */
   serverMessage?: string;
@@ -29,7 +29,7 @@ export interface ApiErrorOptions {
 
 /** API 請求失敗時丟出的錯誤，帶有失敗類型與後端回傳的說明。 */
 export class ApiError extends Error {
-  /** HTTP 狀態碼；沒有收到 HTTP 回應（網路錯誤、逾時）時為 undefined。 */
+  /** 因為 HTTP 狀態碼而失敗時的狀態碼；網路錯誤與逾時一律為 undefined，即使狀態碼已經收到、只是內容沒傳完也一樣。 */
   statusCode?: number;
   /** 後端回應 JSON 裡的 error 字串（語言由後端決定）；回應沒有這個字串時為 undefined。 */
   serverMessage?: string;
@@ -70,7 +70,7 @@ export class ApiError extends Error {
   }
 }
 
-/** 單次請求的等待上限（毫秒），超過就中止並視為逾時。 */
+/** 單次請求的等待上限（毫秒），從送出算到內容讀完，超過就中止並視為逾時。 */
 const TIMEOUT_MS = 30_000;
 /** 單一請求最多嘗試的次數（含第一次）。 */
 const MAX_RETRIES = 3;
@@ -119,8 +119,8 @@ async function sleep(ms: number): Promise<void> {
  * 它也不設定 fetch 的 cache 選項：後端已經對 GET 路由的每個回應（含錯誤回應）回 Cache-Control: no-store，
  * 而 no-store 模式可能讓瀏覽器自己加上 Cache-Control、Pragma 請求標頭，重複做後端已經做的事，還可能觸發預檢。
  * 重送 GET 不會改變伺服器上的任何狀態，所以遇到網路錯誤、逾時或 HTTP 502、503、504 時一律自動重送。
- * 只有 fetch() 本身失敗（逾時、斷線）才會包成連線層的 ApiError 並依規則重試；
- * 取得回應後處理內容時拋出的例外（例如 TypeError）會原樣丟出，不歸為網路錯誤、也不重送。
+ * 只有 fetch() 本身失敗（逾時、斷線），以及內容讀到一半滿 30 秒，才會包成連線層的 ApiError 並依規則重試；
+ * 取得回應後處理內容時拋出的其他例外（例如 TypeError）會原樣丟出，不歸為網路錯誤、也不重送。
  */
 export async function apiGet<T>(path: string): Promise<T> {
   return sendRequest<T>(path, { method: "GET" }, true);
@@ -130,8 +130,8 @@ export async function apiGet<T>(path: string): Promise<T> {
  * 對後端送出 POST 請求，並解開 Lambda proxy 的外層回應。
  * 失敗時一律丟出 ApiError（或程式本身的例外），畫面不需要也不應該讀它的 message 來顯示。
  * 只有帶 Idempotency-Key 的請求才會在結果不確定時自動重送，其他 POST 請求只送一次。
- * 只有 fetch() 本身失敗（逾時、斷線）才會包成連線層的 ApiError 並依規則重試；
- * 取得回應後處理內容時拋出的例外（例如 TypeError）會原樣丟出，不歸為網路錯誤、也不重送。
+ * 只有 fetch() 本身失敗（逾時、斷線），以及內容讀到一半滿 30 秒，才會包成連線層的 ApiError 並依規則重試；
+ * 取得回應後處理內容時拋出的其他例外（例如 TypeError）會原樣丟出，不歸為網路錯誤、也不重送。
  */
 export async function apiPost<T>(
   path: string,
@@ -182,7 +182,7 @@ async function sendRequest<T>(
     // 取得的回應；只有 fetch() 成功回來後才會有值
     let response: Response;
     // 只有 fetch() 本身失敗（逾時或斷線）才算連線層的失敗，所以 try 區塊只包這一個呼叫。
-    // 取得回應之後（讀取內容、解析 JSON、解開 Lambda proxy）才拋出的例外，
+    // 取得回應之後（讀取內容、解析 JSON、解開 Lambda proxy）才拋出的例外，除了下方另外處理的內容逾時，
     // 代表伺服器已經回應了，不是連線問題，不能被歸類成網路錯誤，更不能因此重送請求，
     // 否則帶 Idempotency-Key 的提交可能因為回應處理失敗而被重送。
     try {
@@ -205,15 +205,16 @@ async function sendRequest<T>(
       }
       throw transportError;
     }
-    // 已取得回應，逾時計時器不再需要；在這之後的任何例外都不會經過上面的 catch
-    clearTimeout(timeoutId);
-
-    // 以下是取得回應後的處理：除了 502、503、504 對可安全重送的請求會重試之外，
+    // 取得回應時只收到狀態碼與標頭，內容還在傳，所以逾時計時器要留到內容讀完才停；
+    // 太早停的話，內容傳到一半停住時會一直等下去，畫面就卡在處理中。
+    // 以下是取得回應後的處理：除了 502、503、504 與內容逾時對可安全重送的請求會重試之外，
     // 其餘例外（含 TypeError）一律原樣往外丟，不包成 network 類型，也不重送請求
     if (!response.ok) {
       const statusCode = response.status;
       // 先讀出回應文字，若是 JSON 且帶有字串型別的 error，就記錄成後端說明
+      // 內容讀不完（包括滿 30 秒被中止）時當成沒有內容，仍依狀態碼處理
       const text = await response.text().catch(() => "");
+      clearTimeout(timeoutId);
       const payload = parseErrorPayload(text);
       const serverMessage = extractServerError(payload?.value);
 
@@ -231,7 +232,7 @@ async function sendRequest<T>(
       // 其他內容（例如 API Gateway 的 {"message":"Internal Server Error"}）一律視為錯誤，
       // 失敗類型為 serverError，由 store 決定要顯示後端字串還是對應語系的訊息
       if (statusCode === 500) {
-        if (payload && hasJobStatus(payload.value)) {
+        if (payload && hasStatusField(payload.value)) {
           return payload.value as T;
         }
         throw buildHttpError(statusCode, serverMessage);
@@ -239,7 +240,23 @@ async function sendRequest<T>(
       throw buildHttpError(statusCode, serverMessage);
     }
 
-    const json = await response.json();
+    // 成功回應解析後的內容；讀取期間逾時計時器仍在計時
+    let json: unknown;
+    try {
+      json = await response.json();
+    } catch (error) {
+      // 只有自己的計時器中止的讀取算逾時；內容壞掉、傳到一半斷線等其他例外原樣丟出。
+      // 看中止訊號，不看例外的名稱：各瀏覽器中止讀取時丟出的例外不一定相同
+      if (!controller.signal.aborted) throw error;
+      lastError = new ApiError("請求逾時", "timeout", { cause: error });
+      if (retryWhenOutcomeUncertain && attempt < MAX_RETRIES - 1) {
+        await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt));
+        continue;
+      }
+      throw lastError;
+    } finally {
+      clearTimeout(timeoutId);
+    }
     return parseLambdaProxyResponse<T>(json);
   }
 
@@ -298,7 +315,7 @@ function parseErrorPayload(text: string): { value: unknown } | null {
   }
 }
 
-/** 是否為 30 秒逾時（自己的計時器呼叫 abort 所造成的 AbortError）。 */
+/** fetch() 本身拋出的錯誤是否為 30 秒逾時（自己的計時器呼叫 abort 所造成的 AbortError）。 */
 function isTimeoutError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
 }
@@ -326,7 +343,7 @@ function extractServerError(payload: unknown): string | undefined {
 }
 
 /** 回應是否帶有任務或打包的狀態（後端對失敗的任務或打包回 HTTP 500 並帶 status）。 */
-function hasJobStatus(payload: unknown): boolean {
+function hasStatusField(payload: unknown): boolean {
   return isRecord(payload) && typeof payload.status === "string";
 }
 

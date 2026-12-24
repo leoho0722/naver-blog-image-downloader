@@ -33,7 +33,8 @@ export default function PrivacyPolicySection({
       >
         {title}
       </h2>
-      <div className="space-y-3 text-sm leading-relaxed text-[var(--color-on-surface-variant)] sm:text-base">
+      {/* break-words：內文的長網址在窄螢幕換行，頁面才不會被撐出水平捲軸 */}
+      <div className="space-y-3 text-sm leading-relaxed break-words text-[var(--color-on-surface-variant)] sm:text-base">
         {paragraphs.map((paragraph, index) => (
           <p key={index}>{paragraph}</p>
         ))}

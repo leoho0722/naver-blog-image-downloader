@@ -134,3 +134,201 @@ describe("i18n privacy 四語系 key 對齊", () => {
     }
   });
 });
+
+/** 檢查隱私政策內容時，一個語系需要的資料。 */
+interface PrivacyContentCase {
+  /** 語系代碼，用來當測試名稱。 */
+  locale: string;
+  /** 這個語系的翻譯。 */
+  messages: Locale;
+  /** 這個語系「使用 AI 解析」開關的文字；政策裡要用同一句，使用者才對得起來。 */
+  aiParserLabel: string;
+  /** 只存在於已停止維護的行動版 App 的說法（匿名裝置識別碼、解除安裝 App、App 設定），政策裡不能出現。 */
+  mobileOnlyPhrases: string[];
+  /** 這個語系寫明「內容可能在 EU/EEA 以外的地區處理」的片語。 */
+  outsideRegionPhrase: string;
+  /** 這個語系寫明「沒有開啟 AI 解析就不會傳送」的片語。 */
+  notSentWhenOffPhrase: string;
+}
+
+/** 四個語系的檢查資料；行動版的說法用完整的片語，避免誤擋現有內容裡正常的字詞。 */
+const PRIVACY_CONTENT_CASES: PrivacyContentCase[] = [
+  {
+    locale: "zh-TW",
+    messages: zhTW as unknown as Locale,
+    aiParserLabel: zhTW.blogInputAiPhotoParser,
+    mobileOnlyPhrases: ["裝置識別碼", "解除安裝", "App 設定"],
+    outsideRegionPhrase: "可能在 EU/EEA 以外的地區",
+    notSentWhenOffPhrase: "未開啟時不會傳送",
+  },
+  {
+    locale: "en",
+    messages: en as unknown as Locale,
+    aiParserLabel: en.blogInputAiPhotoParser,
+    mobileOnlyPhrases: [
+      "device identifier",
+      "device ID",
+      "uninstall",
+      "app settings",
+    ],
+    outsideRegionPhrase: "may be processed outside the EU/EEA",
+    notSentWhenOffPhrase: "nothing is sent when the option is off",
+  },
+  {
+    locale: "ja",
+    messages: ja as unknown as Locale,
+    aiParserLabel: ja.blogInputAiPhotoParser,
+    mobileOnlyPhrases: [
+      "デバイス識別子",
+      "端末識別子",
+      "アンインストール",
+      "アプリの設定",
+    ],
+    outsideRegionPhrase: "EU/EEA 域外（米国を含む）で処理されることがあります",
+    notSentWhenOffPhrase: "オフのときは送信されません",
+  },
+  {
+    locale: "ko",
+    messages: ko as unknown as Locale,
+    aiParserLabel: ko.blogInputAiPhotoParser,
+    mobileOnlyPhrases: ["기기 식별자", "앱을 삭제", "앱 삭제", "앱 설정"],
+    outsideRegionPhrase: "EU/EEA 이외의 지역(미국 포함)에서 처리될 수 있습니다",
+    notSentWhenOffPhrase: "옵션을 끄면 전송되지 않습니다",
+  },
+];
+
+/** 規格列出的必要章節。 */
+const REQUIRED_SECTION_IDS = [
+  "dataCollection",
+  "dataUsage",
+  "thirdParty",
+  "dataTransfer",
+  "retention",
+  "security",
+  "userRights",
+  "children",
+  "legalBasis",
+  "changes",
+];
+
+/** Anthropic 資料處理附約全文的網址。 */
+const DATA_PROCESSING_ADDENDUM_URL =
+  "https://www.anthropic.com/legal/data-processing-addendum";
+
+/** 取出某個語系裡指定的章節；找不到就讓測試直接失敗。 */
+function sectionOf(messages: Locale, sectionId: string): PrivacySection {
+  const section = getSections(messages).find(({ id }) => id === sectionId);
+  if (!section) throw new Error(`找不到章節 ${sectionId}`);
+  return section;
+}
+
+/** 取出某個語系裡指定章節的內文，一律整理成段落清單。 */
+function paragraphsOf(messages: Locale, sectionId: string): string[] {
+  const section = sectionOf(messages, sectionId);
+  return Array.isArray(section.body) ? section.body : [section.body];
+}
+
+describe("隱私政策的必要內容", () => {
+  // spectra-scenario: web-privacy-policy / All required section ids present
+  it("zh-TW 的章節涵蓋規格列出的每一項", () => {
+    const ids = getSections(zhTW as unknown as Locale).map(({ id }) => id);
+
+    expect(ids).toEqual(expect.arrayContaining(REQUIRED_SECTION_IDS));
+  });
+
+  // spectra-scenario: web-privacy-policy / No mobile-only data practice is claimed
+  it.each(PRIVACY_CONTENT_CASES)(
+    "$locale 沒有宣稱只存在於行動版 App 的資料蒐集",
+    ({ messages, mobileOnlyPhrases }) => {
+      const text = getSections(messages)
+        .flatMap(({ id }) => paragraphsOf(messages, id))
+        .join("\n")
+        .toLowerCase();
+
+      const forbidden = [
+        "Firebase",
+        "Crashlytics",
+        "Firestore",
+        ...mobileOnlyPhrases,
+      ];
+      expect(
+        forbidden.filter((phrase) => text.includes(phrase.toLowerCase())),
+      ).toEqual([]);
+    },
+  );
+
+  // spectra-scenario: web-privacy-policy / Third-party list matches the surviving stack
+  it.each(PRIVACY_CONTENT_CASES)(
+    "$locale 的第三方服務列出 AWS、Naver 與 Anthropic，並寫明 Anthropic 依哪些條款處理資料",
+    ({ messages, aiParserLabel }) => {
+      const text = paragraphsOf(messages, "thirdParty").join("\n");
+
+      for (const expected of [
+        "AWS Lambda",
+        "S3",
+        "Naver",
+        "Anthropic",
+        aiParserLabel,
+        "Commercial Terms of Service",
+        "Data Processing Addendum",
+      ]) {
+        expect(text).toContain(expected);
+      }
+      expect(text).not.toContain("Google LLC");
+      expect(text).not.toContain("Firebase");
+    },
+  );
+
+  // spectra-scenario: web-privacy-policy / 資料用途把 Anthropic 的資料處理指到第三方服務章節
+  it.each(PRIVACY_CONTENT_CASES)(
+    "$locale 的資料用途把 Anthropic 指到第三方服務章節，不讓人以為要看它的隱私政策",
+    ({ messages }) => {
+      const anthropicParagraphs = paragraphsOf(messages, "dataUsage").filter(
+        (paragraph) => paragraph.includes("Anthropic"),
+      );
+
+      expect(anthropicParagraphs).toHaveLength(1);
+      // 標題要連同引號一起找：這句話的主詞也是「第三方服務」，只找標題文字一定找得到
+      const { title } = sectionOf(messages, "thirdParty");
+      expect(anthropicParagraphs[0]).toMatch(
+        new RegExp(`「${title}」|"${title}"`),
+      );
+    },
+  );
+
+  // spectra-scenario: web-privacy-policy / 寫出傳送到 Anthropic 的保障措施
+  it.each(PRIVACY_CONTENT_CASES)(
+    "$locale 的跨境資料傳輸分別寫出 Anthropic 與 AWS 的保障措施，各剛好一段",
+    ({
+      messages,
+      aiParserLabel,
+      outsideRegionPhrase,
+      notSentWhenOffPhrase,
+    }) => {
+      const paragraphs = paragraphsOf(messages, "dataTransfer");
+
+      const anthropicParagraphs = paragraphs.filter((paragraph) =>
+        paragraph.includes(DATA_PROCESSING_ADDENDUM_URL),
+      );
+      expect(anthropicParagraphs).toHaveLength(1);
+      for (const expected of [
+        "Anthropic",
+        "Data Processing Addendum",
+        "Standard Contractual Clauses",
+        "SCC",
+        aiParserLabel,
+        outsideRegionPhrase,
+      ]) {
+        expect(anthropicParagraphs[0]).toContain(expected);
+      }
+      expect(paragraphs.join("\n")).toContain(notSentWhenOffPhrase);
+
+      const awsParagraphs = paragraphs.filter((paragraph) =>
+        paragraph.includes("Amazon Web Services"),
+      );
+      expect(awsParagraphs).toHaveLength(1);
+      expect(awsParagraphs[0]).toContain("SCC");
+      expect(awsParagraphs[0]).not.toContain("Anthropic");
+    },
+  );
+});

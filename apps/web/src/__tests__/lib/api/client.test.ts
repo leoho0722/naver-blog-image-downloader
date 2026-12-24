@@ -1910,6 +1910,192 @@ describe("打包請求與輪詢的路由", () => {
       summarizeRequests(fetchSpy.mock.calls).map((request) => request.route),
     ).toEqual(["/api/jobs/a%2Fb%20c%3Fd%23e", "/api/packages/..%2Fx"]);
   });
+
+  // spectra-scenario: web-app-foundation / 識別碼會改變請求路徑時不送出請求
+  it.each(["", ".", ".."])(
+    "識別碼是「%s」時直接丟錯，不送出任何請求（放進路徑之後會指到別的路徑）",
+    async (identifier) => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+      await expect(checkJobStatus(identifier)).rejects.toMatchObject({
+        name: "ApiError",
+        failureType: "other",
+      });
+      await expect(checkPackageStatus(identifier)).rejects.toMatchObject({
+        name: "ApiError",
+        failureType: "other",
+      });
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+});
+
+/** 規格範例表「內容沒傳完時的結果」的一列：送出的請求、收到的狀態碼與預期的結果。 */
+interface StalledBodyCase {
+  /** 這一列的說明，用來當測試名稱。 */
+  name: string;
+  /** 送出這一列的請求。 */
+  send: () => Promise<unknown>;
+  /** 伺服器回的 HTTP 狀態碼。 */
+  status: number;
+  /** 預期每次送出的請求所帶的 Idempotency-Key，個數就是預期的送出次數；沒帶時為 null。 */
+  idempotencyKeys: (string | null)[];
+  /** 預期丟出的 ApiError 應有的欄位。 */
+  failure: Pick<ApiError, "failureType" | "statusCode" | "serverMessage">;
+}
+
+/** 規格範例表「內容沒傳完時的結果」的五列。 */
+const STALLED_BODY_CASES: StalledBodyCase[] = [
+  {
+    name: "GET 請求收到 200",
+    send: () => apiGet("/api/packages/p1"),
+    status: 200,
+    idempotencyKeys: [null, null, null],
+    failure: {
+      failureType: "timeout",
+      statusCode: undefined,
+      serverMessage: undefined,
+    },
+  },
+  {
+    name: "帶 Idempotency-Key 的 POST 請求收到 202",
+    send: () =>
+      apiPost(
+        "/api/photos",
+        { blog_url: ARTICLE_URL },
+        { headers: { "Idempotency-Key": RETRY_TEST_KEY } },
+      ),
+    status: 202,
+    idempotencyKeys: [RETRY_TEST_KEY, RETRY_TEST_KEY, RETRY_TEST_KEY],
+    failure: {
+      failureType: "timeout",
+      statusCode: undefined,
+      serverMessage: undefined,
+    },
+  },
+  {
+    name: "沒有 Idempotency-Key 的 POST 請求收到 202",
+    send: () => apiPost("/api/packages", { job_id: JOB_ID }),
+    status: 202,
+    idempotencyKeys: [null],
+    failure: {
+      failureType: "timeout",
+      statusCode: undefined,
+      serverMessage: undefined,
+    },
+  },
+  {
+    name: "GET 請求收到 503",
+    send: () => apiGet("/api/packages/p1"),
+    status: 503,
+    idempotencyKeys: [null, null, null],
+    failure: {
+      failureType: "serverUnavailable",
+      statusCode: 503,
+      serverMessage: undefined,
+    },
+  },
+  {
+    name: "GET 請求收到 400",
+    send: () => apiGet("/api/packages/p1"),
+    status: 400,
+    idempotencyKeys: [null],
+    failure: {
+      failureType: "other",
+      statusCode: 400,
+      serverMessage: undefined,
+    },
+  },
+];
+
+/**
+ * 模擬「狀態碼和標頭都到了，內容卻一直沒傳完」的 fetch：讀取內容會一直等，
+ * 直到請求的中止訊號觸發，才像瀏覽器一樣讓讀取失敗。
+ * @param status 回應的 HTTP 狀態碼。
+ * @param abortError 中止時讀取丟出的例外；各瀏覽器丟出的不一定相同，預設是最常見的 AbortError。
+ */
+function stalledBodyFetch(
+  status: number,
+  abortError: Error = new DOMException("aborted", "AbortError"),
+): typeof fetch {
+  return (_input, init) =>
+    Promise.resolve(
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () =>
+              controller.error(abortError),
+            );
+          },
+        }),
+        { status },
+      ),
+    );
+}
+
+describe("回應內容傳到一半停住", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // spectra-scenario: web-app-foundation / 回應內容一直沒傳完時視為逾時
+  // spectra-scenario: web-app-foundation / 回應內容一直沒傳完時視為逾時 / 內容沒傳完時的結果
+  it.each(STALLED_BODY_CASES)(
+    "$name、內容一直沒傳完時，每次滿 30 秒就中止，送出次數與結果和規格相同",
+    async ({ send, status, idempotencyKeys, failure }) => {
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(stalledBodyFetch(status));
+      const outcome = send().catch((error: unknown) => error);
+
+      // 第一次滿 30 秒之前，不會提早放棄或重送
+      await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS - 1);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(
+        1 + REQUEST_TIMEOUT_MS * 2 + FIRST_BACKOFF_MS + SECOND_BACKOFF_MS,
+      );
+
+      const error = await outcome;
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject(failure);
+      expect(idempotencyKeysOf(fetchSpy.mock.calls)).toEqual(idempotencyKeys);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("中止讀取時丟出的不是 AbortError，也一樣算逾時（各瀏覽器丟出的例外不一定相同）", async () => {
+    const abortError = new TypeError("Load failed");
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      stalledBodyFetch(202, abortError),
+    );
+    const outcome = apiPost("/api/packages", { job_id: JOB_ID }).catch(
+      (error: unknown) => error,
+    );
+
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+
+    await expect(outcome).resolves.toMatchObject({
+      name: "ApiError",
+      failureType: "timeout",
+      cause: abortError,
+    });
+  });
+
+  it("內容順利讀完之後，不留下還在計時的逾時計時器", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      Promise.resolve(new Response(JSON.stringify({ ok: true }))),
+    );
+
+    await expect(apiGet("/api/packages/p1")).resolves.toEqual({ ok: true });
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe("回應處理失敗不歸為連線錯誤", () => {

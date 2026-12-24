@@ -15,7 +15,9 @@ interface DownloadProgressProps {
  * 打包進度對話框（原生 <dialog> 強制回應模式）。
  *
  * 由 GalleryPage 在下載狀態不是 idle 時才掛載，掛載當下就會打開。
- * - 打包中：顯示「處理中」進度條，Esc 與返回手勢都關不掉，避免打包到一半被中斷
+ * - 打包中：顯示「處理中」進度條，按 Esc 關不掉，避免打包到一半被中斷；
+ *   返回手勢可能離開相簿頁，但打包會繼續，完成時仍會下載；
+ *   只有在那之前又擷取了另一篇文章時，前一次打包才會作廢
  * - 完成／失敗：顯示結果，按鈕或 Esc 都能關閉
  */
 export default function DownloadProgress({ onClose }: DownloadProgressProps) {
@@ -28,16 +30,19 @@ export default function DownloadProgress({ onClose }: DownloadProgressProps) {
 
   const { dialogRef, close } = useModalDialog({
     onClose,
-    // Safari 還不支援下方的 closedby，按 Esc 時改由這裡擋下（打包中才擋）
+    // 不支援下方 closedby 的瀏覽器（Safari 27.3、Chrome 134、Firefox 141 之前的版本），
+    // 按 Esc 時改由這裡擋下（打包中才擋）
     onCancel: (event) => {
       if (isPackaging) event.preventDefault();
     },
+    // Chrome 126 到 133 連按 Esc 時擋不住，打包中被關掉就立刻重新打開，打包不會中斷
+    shouldReopen: () => isPackaging,
   });
 
   return (
     <dialog
       ref={dialogRef}
-      // 打包中完全不接受 Esc／返回手勢；打包結束後恢復成一般對話框的關閉方式
+      // 打包中不接受任何關閉要求（例如 Esc）；打包結束後恢復成一般對話框的關閉方式
       closedby={isPackaging ? "none" : "closerequest"}
       aria-labelledby={titleId}
       // dialog-scrim 提供半透明遮罩與模糊；只在打開時才設成 flex，m-auto 讓卡片置中。

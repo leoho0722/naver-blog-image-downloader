@@ -1,9 +1,10 @@
 /**
  * 判斷一段文字是不是「單篇 Naver Blog 文章」的網址。
  *
- * 規則照 Go 後端的文章網址檢查（apps/backend-go/http.go 的 NormalizeBlogURL）撰寫：
- * 網頁端先擋掉不對的輸入，使用者馬上就看得到提示；
- * 但網頁端絕不能放行後端會拒絕的網址，所以兩邊寫法有出入時，一律取比較嚴格的那一邊。
+ * 規則以 `photo-jobs` spec 的「Photo jobs accept only single Naver blog article URLs」為準，
+ * 網頁、Go 後端與 Python 後端用的是同一套：網頁端先檢查，使用者貼錯時馬上看得到提示。
+ * 網頁端不能放行後端會拒絕的網址，也不能擋下後端接受的網址；
+ * 三邊是否一致，由測試逐筆比對共用案例 contracts/job/blog_urls.json。
  *
  * 這裡刻意不用瀏覽器內建的 URL 解析器：它會悄悄改寫網址
  * （例如把 `\` 當成 `/`、先算掉 `.` 與 `..`、把全形字元換成半形主機名稱），

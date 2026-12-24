@@ -11,7 +11,7 @@ import {
   type DownloadError,
   type DownloadPhase,
 } from "../../../lib/stores/use-download-store";
-import { pressEscapeOn } from "../../test-utils/dialog";
+import { forceCloseByEscape, pressEscapeOn } from "../../test-utils/dialog";
 
 /** 模擬 react-i18next 時用的設定；各測試可以直接改它 */
 const mockI18n = vi.hoisted(() => ({
@@ -233,6 +233,27 @@ describe("DownloadProgress", () => {
 
     expect(dialog).toHaveAttribute("open");
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  // spectra-scenario: web-download-flow / 打包中連按 Escape 不會中斷打包
+  it("打包中即使瀏覽器強制關閉對話框，也會立刻重新打開，不通知 onClose", () => {
+    const onClose = vi.fn();
+    const { rerender } = render(<DownloadProgress onClose={onClose} />);
+    const dialog = getDialog();
+
+    forceCloseByEscape(dialog);
+    forceCloseByEscape(dialog);
+
+    expect(dialog).toHaveAttribute("open");
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 打包結束後同樣的關閉就會真的關掉，並通知一次
+    mockState = { downloadPhase: "completed", error: null, fileCount: 1 };
+    rerender(<DownloadProgress onClose={onClose} />);
+    forceCloseByEscape(dialog);
+
+    expect(dialog).not.toHaveAttribute("open");
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   // spectra-scenario: web-download-flow / Completion triggers the download and shows a summary

@@ -9,3 +9,12 @@ export function pressEscapeOn(dialog: HTMLDialogElement) {
   const notPrevented = dialog.dispatchEvent(cancelEvent);
   if (notPrevented) dialog.close();
 }
+
+/**
+ * 模擬瀏覽器不讓網頁擋下的關閉：Chrome 126 到 133 在使用者沒有其他操作時連按 Esc，
+ * 會派發「不能取消」的 cancel 事件，不論 preventDefault() 有沒有被呼叫都直接關閉。
+ */
+export function forceCloseByEscape(dialog: HTMLDialogElement) {
+  dialog.dispatchEvent(new Event("cancel", { cancelable: false }));
+  dialog.close();
+}

@@ -4,6 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react-swc";
 import { defineConfig } from "vite";
 
+import { BROWSER_TARGETS } from "./browser-targets.ts";
 import { createLeoKitScopePlugin } from "./leokit-scope-plugin.ts";
 import pkg from "./package.json" with { type: "json" };
 
@@ -32,6 +33,10 @@ function readPackageNameFromDisk(packageJsonPath: string): string | undefined {
 
 export default defineConfig({
   base: process.env.VITE_BASE_PATH ?? "/",
+  build: {
+    // 最低瀏覽器版本，說明見 browser-targets.ts
+    target: BROWSER_TARGETS,
+  },
   plugins: [react(), tailwindcss()],
   css: {
     postcss: {
