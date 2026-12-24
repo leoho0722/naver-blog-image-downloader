@@ -276,7 +276,7 @@ const deployPagesBasePath = "/"
 //
 // TestDeployPagesBuildUsesRootBasePath 確認建置網站的步驟明確把 VITE_BASE_PATH 設成根目錄。
 // 值是別的路徑 (例如 repo 名稱) 時，自訂網域上的 JS 與 CSS 都會是 404，網站只剩空白頁；
-// 建置結果實際引用 /assets/ 由部署後的檢查確認，這裡只檢查 workflow 的設定。
+// 這裡只檢查 workflow 的設定；建置結果實際引用 /assets/ 沒有自動檢查，切換網域時以人工確認一次。
 func TestDeployPagesBuildUsesRootBasePath(t *testing.T) {
 	_, steps := deployPagesLoadSteps(t)
 	built, found := deployPagesStepRunning(steps[deployPagesBuildJob], deployPagesBuildWords...)
