@@ -39,39 +39,39 @@
 
 ### Requirement: Home-screen and PWA icons in the HTML shell
 
-The web app `index.html` SHALL declare an iOS `apple-touch-icon` (PNG) and a web app manifest in the `<head>`, in addition to the existing SVG favicon, so that "Add to Home Screen" on iOS and Android displays the branded app icon rather than a page screenshot or a generic placeholder.
+網站的 `index.html` SHALL 在 `<head>` 宣告 iOS 的 `apple-touch-icon`（PNG）與 web app manifest，並保留既有的 SVG favicon，讓 iOS 與 Android 的「加入主畫面」顯示品牌圖示，而不是網頁截圖或通用的預設圖示。
 
-The following PNG assets SHALL exist in `apps/web/public/` and SHALL each use an opaque, edge-to-edge background with no transparent corners (iOS applies its own rounded-corner mask, and transparent pixels render as black):
+下列 PNG SHALL 存在於 `apps/web/public/`，而且背景 SHALL 不透明、填滿到邊緣、沒有透明的角落（iOS 會自己套用圓角，透明的像素會變成黑色）：
 
-- `apple-touch-icon.png` — 180×180, referenced by `<link rel="apple-touch-icon">`
-- `icon-192.png` — 192×192, referenced by the manifest
-- `icon-512.png` — 512×512, referenced by the manifest
+- `apple-touch-icon.png`：180×180，由 `<link rel="apple-touch-icon">` 引用
+- `icon-192.png`：192×192，由 manifest 引用
+- `icon-512.png`：512×512，由 manifest 引用
 
-The `<head>` SHALL include `<link rel="apple-touch-icon" href="/apple-touch-icon.png">` and `<link rel="manifest" href="/manifest.webmanifest">`, using root-absolute `href` values so Vite rewrites them to the deployment `base` path (matching the existing favicon declaration).
+`<head>` SHALL 包含 `<link rel="apple-touch-icon" href="/apple-touch-icon.png">` 與 `<link rel="manifest" href="/manifest.webmanifest">`，`href` 使用從根目錄開始的路徑，讓 Vite 改寫成部署的 `base` 路徑（和既有的 favicon 宣告相同）。
 
-`apps/web/public/manifest.webmanifest` SHALL define `name`, `short_name`, an `icons` array referencing `icon-192.png` (192×192) and `icon-512.png` (512×512), `theme_color`, `background_color`, `display: "standalone"`, and `start_url`. Every URL inside the manifest (`icons[].src`, `start_url`, `scope`) SHALL be a relative path so the manifest resolves correctly under any deployment `base` path, including the production root `/` and a sub-path.
+`apps/web/public/manifest.webmanifest` SHALL 定義 `name`、`short_name`、引用 `icon-192.png`（192×192）與 `icon-512.png`（512×512）的 `icons` 陣列、`theme_color`、`background_color`、`display: "standalone"` 與 `start_url`。manifest 裡的每個網址（`icons[].src`、`start_url`、`scope`）SHALL 是相對路徑，讓它在任何部署的 `base` 路徑都能正確解析，包括正式網站的根目錄 `/` 與子路徑。
 
-The existing SVG favicon (`favicon.svg`) SHALL remain unchanged and continue to serve as the browser-tab icon on desktop browsers.
+既有的 SVG favicon（`favicon.svg`）SHALL 維持不變，繼續作為桌面瀏覽器的分頁圖示。
 
 #### Scenario: iOS home-screen icon shows the branded design
 
-- **GIVEN** the web app is deployed with `apple-touch-icon.png` present and linked in the `<head>`
-- **WHEN** a user opens the site in Safari or Chrome on iPhone and chooses "Add to Home Screen"
-- **THEN** the home-screen icon displays the branded 180×180 PNG icon instead of a page screenshot or a generic placeholder
+- **GIVEN** 部署的網站有 `apple-touch-icon.png`，並在 `<head>` 引用
+- **WHEN** 使用者在 iPhone 的 Safari 或 Chrome 開啟網站，選擇「加入主畫面」
+- **THEN** 主畫面的圖示是 180×180 的品牌 PNG 圖示，不是網頁截圖或通用的預設圖示
 
 #### Scenario: Manifest URLs resolve under sub-path deployment
 
-- **GIVEN** the app is deployed at a sub-path such as `/naver-blog-image-downloader/`
-- **WHEN** a browser fetches `manifest.webmanifest` and resolves its `icons[].src` and `start_url`
-- **THEN** each URL resolves relative to the manifest location under `/naver-blog-image-downloader/` and returns the corresponding asset, not a 404 at the domain root
+- **GIVEN** 網站部署在子路徑，例如 `/naver-blog-image-downloader/`
+- **WHEN** 瀏覽器讀取 `manifest.webmanifest`，並解析 `icons[].src` 與 `start_url`
+- **THEN** 每個網址都以 manifest 的位置解析到 `/naver-blog-image-downloader/` 底下並取得對應的檔案，不會在網域根目錄得到 404
 
 ##### Example: manifest URL resolution
 
-| Manifest field  | Declared value  | Resolved URL under sub-path                          |
+| manifest 欄位 | 宣告的值 | 在子路徑解析後的網址 |
 | --------------- | --------------- | ---------------------------------------------------- |
-| `icons[0].src`  | `icon-192.png`  | `/naver-blog-image-downloader/icon-192.png`          |
-| `icons[1].src`  | `icon-512.png`  | `/naver-blog-image-downloader/icon-512.png`          |
-| `start_url`     | `.`             | `/naver-blog-image-downloader/`                      |
+| `icons[0].src` | `icon-192.png` | `/naver-blog-image-downloader/icon-192.png` |
+| `icons[1].src` | `icon-512.png` | `/naver-blog-image-downloader/icon-512.png` |
+| `start_url` | `.` | `/naver-blog-image-downloader/` |
 
 #### Scenario: 正式網站的 manifest 網址解析到根目錄
 
@@ -81,5 +81,5 @@ The existing SVG favicon (`favicon.svg`) SHALL remain unchanged and continue to 
 
 #### Scenario: Production build emits icon assets and rewritten links
 
-- **WHEN** `pnpm build` runs in `apps/web/`
-- **THEN** `dist/` contains `apple-touch-icon.png`, `icon-192.png`, `icon-512.png`, and `manifest.webmanifest`, and the built `index.html` `<head>` contains `apple-touch-icon` and `manifest` links whose `href` values are prefixed with the configured `base` path
+- **WHEN** 在 `apps/web/` 執行 `pnpm build`
+- **THEN** `dist/` 包含 `apple-touch-icon.png`、`icon-192.png`、`icon-512.png` 與 `manifest.webmanifest`，建置後的 `index.html` 的 `<head>` 有 `apple-touch-icon` 與 `manifest` 的連結，`href` 以設定的 `base` 路徑開頭

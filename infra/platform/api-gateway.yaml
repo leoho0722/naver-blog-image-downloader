@@ -86,7 +86,8 @@ Mappings:
       # 這個來源是公開資訊 (任何人打開網站都看得到網址)，所以直接寫在模板；測試環境的來源才是受保護的參數 WebOrigin。
       # 本機開發改連測試 API (測試 API 只放行 http://localhost:4173)，正式 API 不為 localhost 放行。
       # 網站日後再換網域，來源就會跟著變：
-      # 要先改這個值並 bump infra/platform/VERSION，否則網站會被自己的 API 擋掉。
+      # 要先把這個值改成新來源、把目前的來源放進 CorsTransitionOrigin，並 bump infra/platform/VERSION，部署後才切換；
+      # 直接換掉而不保留目前的來源，切換完成之前網站會被自己的 API 擋掉。
       # 方法含 GET (任務查詢與打包狀態查詢用) 與 OPTIONS；標頭除了原有的 content-type，再加上 AI 提交會帶的 idempotency-key (標頭一律小寫)。
       # 這是 API 層級的設定，任務提交路由 (POST /api/photos)、AI 路由、任務查詢路由與兩條打包路由允許相同的來源、方法與標頭。
       # API 設定了 CORS 時，API Gateway 會忽略後端回傳的 CORS 標頭，所以 Python 回應自帶的「任何來源」標頭不會生效，以這裡的設定為準。

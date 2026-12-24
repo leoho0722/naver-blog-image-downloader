@@ -183,7 +183,7 @@ stack 之間只透過 CloudFormation 的 export 傳遞值，名稱一律以 `<�
 
 | 項目 | 正式 | 測試 | 為什麼不同 | 什麼時候可以收斂 |
 | --- | --- | --- | --- | --- |
-| API 的 CORS 來源與方法 | 來源只有網站自訂網域的 `https://naver-blog.leoho.app`，以及切換網域期間的舊來源 `https://leoho0722.github.io`（寫在 `Mappings` 的 `CorsAllowOrigin` 與 `CorsTransitionOrigin`，平台 1.4.0 起）；方法 `GET`、`POST`、`OPTIONS` | 來源是受保護參數 `WebOrigin`；方法 `GET`、`POST` | 正式只服務自己的網站，本機開發改連測試 API（見「以 Web 預覽連到測試 API」）；測試的來源是受保護值。兩個環境的允許標頭已經相同（`content-type`、`idempotency-key`：AI 路由上線時，正式加上 AI 提交會帶的 `idempotency-key`；預檢由 API Gateway 回應，模板沒有 `OPTIONS` 路由） | 不收斂。網站更換網域之前，先改 `infra/platform/api-gateway.yaml` 的 `Mappings` 的正式來源並 bump 平台版號，部署完成後再切換；確認網站在自訂網域正常之後，移除 `CorsTransitionOrigin` |
+| API 的 CORS 來源與方法 | 來源只有網站自訂網域的 `https://naver-blog.leoho.app`，以及切換網域期間的舊來源 `https://leoho0722.github.io`（寫在 `Mappings` 的 `CorsAllowOrigin` 與 `CorsTransitionOrigin`，平台 1.4.0 起）；方法 `GET`、`POST`、`OPTIONS` | 來源是受保護參數 `WebOrigin`；方法 `GET`、`POST` | 正式只服務自己的網站，本機開發改連測試 API（見「以 Web 預覽連到測試 API」）；測試的來源是受保護值。兩個環境的允許標頭已經相同（`content-type`、`idempotency-key`：AI 路由上線時，正式加上 AI 提交會帶的 `idempotency-key`；預檢由 API Gateway 回應，模板沒有 `OPTIONS` 路由） | 不收斂。網站更換網域之前，先把 `infra/platform/api-gateway.yaml` 的 `Mappings` 的 `CorsAllowOrigin` 改成新來源、`CorsTransitionOrigin` 放目前的來源，並 bump 平台版號，部署完成後再切換；確認網站在新網域正常之後，移除 `CorsTransitionOrigin` |
 | stage 名稱、API 與 stage 描述、詳細指標 | `default`、`Created by AWS Lambda`、開啟 | `test`、自訂描述、關閉 | stage 名稱是正式網址的一部分，改名會改網址 | stage 名稱不收斂；描述與詳細指標可隨時改 `Mappings` |
 | 節流的範圍 | 只對 AI 路由 `POST /api/photos/agent`：每秒 2 個請求、突發 5 個（stage 的 `RouteSettings`，條件 `ThrottleAiRouteOnly`）；stage 預設與其他路由沒有節流 | 整個 stage 每秒 2 個請求、突發 5 個（`ThrottleWholeStage`） | 兩邊的網址都公開、模型呼叫有費用；正式 stage 還承載一般任務的提交、任務查詢與打包等不節流的路由，不能整個 stage 節流 | 不收斂：節流值相同，範圍不同是為了不擋到正式的這些路由；要調整節流值，改 API Gateway 模板並 bump 平台版號 |
 | 資源名稱 | 固定名稱，寫在參數檔（與既有資源一致，不能改） | 由 stack 名稱衍生；bucket 由 CloudFormation 產生名稱 | 正式名稱已在使用 | 不收斂 |
@@ -1467,7 +1467,7 @@ aws cloudformation wait stack-delete-complete --stack-name <stack 名稱>
 | Python（`prod-photo-resources`），取舊 tag 的模板，或用目前的模板搭配舊映像 | `backend-v2.5.0` | 更早的映像和現在的其他元件對不上，三個理由各自成立：（1）API Gateway 直接把 `POST /api/photos` 交給任務服務，但 `backend-v2.4.1` 的任務服務派送的事件只帶 `job_id`，同一個映像的擷取 worker 卻要讀事件裡的 `blog_url`；`backend-v2.4.1` 之前的任務服務沒有這條路由，提交全部回 404。（2）目前模板的照片函式沒有任何 `jobs/*` 權限，更早的擷取 worker 直接讀寫 `jobs/`，會被 S3 以 `AccessDenied` 擋下。（3）`backend-v2.3.2` 之前的任務服務沒有 Go 需要的寫入操作，或不印結果被丟掉的紀錄：AI 提交全部回 503，或付費解析的結果不見了卻查不出來。`backend-v2.5.0` 到 `backend-v3.0.1` 的映像搭配目前的模板也能執行（2026-12-21 以 `backend-v3.1.4` 的模板，比對這幾個 tag 的原始碼與模板差異確認，沒有實測；之後模板有改動時要重新確認）。要注意後端 3.1.0 之前的映像沒有打包期限：打包事件在佇列待滿 180 秒被丟掉時（見「非同步呼叫設定」），那個打包會一直停在處理中 |
 | Go（`prod-ai-parser`），取舊 tag 的模板 | `backend-go-v1.0.1`（每個 tag 的模板都可用） | `backend-go-v1.0.7` 與更早的模板匯入 `<環境>-PhotoBucketName`（由 `prod-photo-storage` 提供），或以參數取得 bucket 名稱（`backend-go-v1.0.2`，它的正式參數檔有值），都仍然成立 |
 | Go（`prod-ai-parser`），用目前的模板搭配舊映像 | `backend-go-v1.0.7` | 更早的映像直接讀寫 `jobs/`，目前的模板已沒有 S3 權限，會因為權限不足而失敗（推論，未實測）。要用更早的映像，必須取那個 tag 的模板，S3 權限才會回來 |
-| 平台的 `prod-api-gateway` | `platform-v1.3.1` | 更早的模板把 `POST /api/photos` 接到照片函式，並匯入 `<環境>-PythonFunctionArn`。後端 3.0.2 起照片函式不處理這條路由，這個 export 也已不存在：部署會因為匯入不到而失敗，就算改成不匯入的寫法，提交也會全部失敗。`platform-v1.3.0` 之前的模板另外還沒有 Web 呼叫的三條路由（查詢任務、送出打包、查詢打包） |
+| 平台的 `prod-api-gateway` | `platform-v1.3.1`；網站改用 `https://naver-blog.leoho.app` 之後是 `platform-v1.4.0` | `platform-v1.4.0` 之前的模板只允許來源 `https://leoho0722.github.io`，網站換到自訂網域之後，退回去會讓網站的請求全部被 CORS 擋下。`platform-v1.3.1` 之前的模板把 `POST /api/photos` 接到照片函式，並匯入 `<環境>-PythonFunctionArn`。後端 3.0.2 起照片函式不處理這條路由，這個 export 也已不存在：部署會因為匯入不到而失敗，就算改成不匯入的寫法，提交也會全部失敗。`platform-v1.3.0` 之前的模板另外還沒有 Web 呼叫的三條路由（查詢任務、送出打包、查詢打包） |
 | 平台的 `prod-photo-storage` | `platform-v1.1.1` | photo-storage 的模板與參數檔從這一版才存在 |
 | Web（網站） | `web-v1.9.0` | 更早的版本以 `action` 呼叫 `POST /api/photos`，後端 3.0.0 起不再接受，提交、查詢與打包都只會得到 400 |
 
@@ -1615,7 +1615,7 @@ ROLLBACK_TAG="<前一個 backend-go-v tag>"
 
 | stack | 取自前一個 `platform-v*` tag 的檔案 | 最早可用的 tag（原因見「回復的下限」） |
 | --- | --- | --- |
-| `prod-api-gateway` | `infra/platform/api-gateway.yaml`、`infra/params/prod-api-gateway.json` | `platform-v1.3.1`；只有照「回復的下限」的三步回到後端 3.0.0 以前時，才用 `platform-v1.3.0` |
+| `prod-api-gateway` | `infra/platform/api-gateway.yaml`、`infra/params/prod-api-gateway.json` | `platform-v1.3.1`，網站改用 `https://naver-blog.leoho.app` 之後是 `platform-v1.4.0`；只有照「回復的下限」的三步回到後端 3.0.0 以前時，才用 `platform-v1.3.0` |
 | `prod-photo-storage` | `infra/platform/photo-storage.yaml`、`infra/params/prod-photo-storage.json` | `platform-v1.1.1` |
 
 photo-storage 的問題出在到期規則時，回復模板也找不回已經過期被刪除的物件。
@@ -1628,9 +1628,9 @@ git for-each-ref --count=10 --sort=-version:refname --format='%(refname:short)' 
 git diff <要退回的 tag> <最新的 platform-v tag> -- infra/platform/api-gateway.yaml infra/params/prod-api-gateway.json
 ```
 
-2026-12-23 比對的結果：
+比對的結果（`prod-api-gateway` 是 2026-12-25，`prod-photo-storage` 是 2026-12-23）：
 
-- **`prod-api-gateway` 沒有可以退的前一版**：從最早可用的 `platform-v1.3.1` 起，之後的版本最多只改過這份模板的註解。出問題時往前修：revert 有問題的 commit 或直接修正，bump `infra/platform/VERSION`，由 Platform CD 部署（做法見「標準回復」）。
+- **`prod-api-gateway` 只有網站還在 `https://leoho0722.github.io` 時才能從 `platform-v1.4.0` 退版**：退到 `platform-v1.3.3` 會移除允許的來源 `https://naver-blog.leoho.app`，其他設定不變（`platform-v1.3.1` 到 `platform-v1.3.3` 只差註解）。網站改用自訂網域之後不能這樣退，出問題時往前修：revert 有問題的 commit 或直接修正，bump `infra/platform/VERSION`，由 Platform CD 部署（做法見「標準回復」）。
 - **`prod-photo-storage` 只有退到 `platform-v1.1.1` 才有作用**：`platform-v1.2.0` 起只改過註解與 `Description`。`platform-v1.1.1` 的正式 bucket 會保留舊版本，`packages/` 也沒有到期規則。
 
 之後的平台版本改了這兩份模板的內容時，更新或刪掉這兩點。
@@ -1639,7 +1639,7 @@ git diff <要退回的 tag> <最新的 platform-v tag> -- infra/platform/api-gat
 
 ```bash
 # 假設已設定 AWS_PROFILE、AWS_REGION、AWS_ACCOUNT_ID、PROD_EXEC_ROLE_ARN（見「緊急回復（Python）」的第一個區塊）
-# 上面選的 tag，不早於 platform-v1.3.1；只有照「回復的下限」的三步回到後端 3.0.0 以前時，才填 platform-v1.3.0
+# 上面選的 tag，不早於 platform-v1.3.1（網站改用 https://naver-blog.leoho.app 之後不早於 platform-v1.4.0）；只有照「回復的下限」的三步回到後端 3.0.0 以前時，才填 platform-v1.3.0
 PLATFORM_TAG="<前一個 platform-v tag>"
 
 (
@@ -1700,7 +1700,7 @@ PLATFORM_TAG="<前一個 platform-v tag>"
 
 1. 做漂移偵測與正式 API 的提交、狀態查詢確認功能恢復（見「驗證與漂移偵測」）。
 2. **仍要用 revert 加 bump `infra/platform/VERSION` 讓 `main` 跟上**（版號要比最新的 `platform-v*` tag 更新，做法見「標準回復」），否則下次 Platform CD 會再把有問題的版本部署回去。
-   - **例外：回復正式 CORS 的來源時不要直接 revert**。例如 `platform-v1.1.0` 起正式只允許網站自己的來源，部署後網站被擋下時，revert 那次改動會把模板恢復成 `*`，同時刪掉擋 `*` 的看守測試（`TestAPIGatewayProductionCorsRefusesOtherOrigins`、`TestBrowserOriginProblem`），看守就在沒人察覺的情況下消失。這時改成修正來源：從瀏覽器開發者工具的請求標頭找出網站實際送出的 `Origin`，把 `infra/platform/api-gateway.yaml` 的 `Mappings` 正式 `CorsAllowOrigin` 與 `infra/contract/platform/api_gateway_test.go` 的 `prodCorsOrigin` 改成它，保留兩個看守測試，再 bump `infra/platform/VERSION`。確實需要暫時恢復 `*` 時，要在 PR 寫明這個決定與理由，測試同步改成明確期望 `*`，不能只刪掉看守測試。
+   - **例外：回復正式 CORS 的來源時不要直接 revert**。例如 `platform-v1.1.0` 起正式只允許網站自己的來源，部署後網站被擋下時，revert 那次改動會把模板恢復成 `*`，同時刪掉擋 `*` 的看守測試（`TestAPIGatewayProductionCorsRefusesOtherOrigins`、`TestBrowserOriginProblem`），看守就在沒人察覺的情況下消失。這時改成修正來源：從瀏覽器開發者工具的請求標頭找出網站實際送出的 `Origin`，對照 `infra/platform/api-gateway.yaml` 的 `Mappings` 正式來源修正寫錯的那一個：自訂網域是 `CorsAllowOrigin`（測試的常數是 `infra/contract/platform/api_gateway_test.go` 的 `prodCorsOrigin`），切換期間的舊來源是 `CorsTransitionOrigin`（常數是 `prodCorsTransitionOrigin`）；不要用其中一個蓋掉另一個。保留兩個看守測試，再 bump `infra/platform/VERSION`。確實需要暫時恢復 `*` 時，要在 PR 寫明這個決定與理由，測試同步改成明確期望 `*`，不能只刪掉看守測試。
 3. 立刻停用 `naver-prod-deployer` 的 access key。
 
 ### AI 費用的緊急關閉
