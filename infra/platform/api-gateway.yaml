@@ -8,7 +8,7 @@ Description: 測試與正式共用的 API Gateway 資源 (HTTP API、stage、這
 #   3. Conditions：每個條件都以「功能」命名，只在這個區段由 Environment 或參數推得一次，資源只引用條件名稱。
 # 節流值、整合的逾時與路由路徑等設計上固定的值直接寫在資源裡，要改就改模板、經 PR 審查後由 Platform CD 部署 (版號檔 infra/platform/VERSION)。
 # 節流的範圍依環境不同：測試對整個 stage 節流 (ThrottleWholeStage)，正式只對 AI 路由節流 (ThrottleAiRouteOnly)，
-# 因為正式 stage 還承載既有的 Python 路由，不能整個 stage 節流。
+# 因為正式 stage 還承載一般任務的提交、任務查詢與打包等不節流的路由，不能整個 stage 節流。
 #
 # 這份模板擁有這個 API 的全部路由：每條路由各有自己的整合與呼叫權限，從模板刪掉一條路由，它的整合與權限也會一起從 AWS 移除。
 # 函式本身不在這份模板裡：任務服務函式與打包函式的 ARN 由 photo-resources stack 匯出，Go 函式的 ARN 由 ai-parser stack 匯出，
@@ -105,7 +105,7 @@ Conditions:
   # 測試環境的 stage 對整個 stage 節流，限制公開網址被濫用時的模型費用；正式環境的 stage 預設沒有節流設定。
   ThrottleWholeStage: !Equals [!Ref Environment, test]
   # 正式環境只對 AI 路由 (POST /api/photos/agent) 節流，限制公開網址被濫用時的模型費用；
-  # 正式 stage 還承載既有的 Python 路由，所以不能整個 stage 節流。測試環境改用上面的整個 stage 節流。
+  # 正式 stage 還承載一般任務的提交、任務查詢與打包等不節流的路由，所以不能整個 stage 節流。測試環境改用上面的整個 stage 節流。
   ThrottleAiRouteOnly: !Equals [!Ref Environment, prod]
   # Mappings 的 CorsAllowOrigin 不是空字串時，CORS 來源用這個固定值 (正式：只有 GitHub Pages 網站的來源，不是任何來源)；
   # 是空字串時改用受保護的參數 WebOrigin (測試)。
