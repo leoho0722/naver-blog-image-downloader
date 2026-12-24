@@ -1342,6 +1342,8 @@ tests:
 
 #### Scenario: 修正 job 被取消時仍看得到格式問題
 
+<!-- GitHub 不會再改已結束的 job 的結果，這一段沒有自動化測試；檢查 job 會失敗由情境「本 repo 的 PR 格式不符時檢查失敗，修正推回後通過」的測試看守。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
 - **GIVEN** 本 repo 分支的 PR 格式不符，檢查 job 已經失敗
 - **WHEN** 修正 job 在推回之前被取消
 - **THEN** PR 上的檢查 job 仍是失敗，不會顯示成通過

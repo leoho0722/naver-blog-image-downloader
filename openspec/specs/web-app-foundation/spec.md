@@ -635,10 +635,14 @@ App SHALL 在 `apps/web/src/index.css` 的 `:root` 以 CSS 自訂屬性定義亮
 
 #### Scenario: Default follows the OS preference
 
+<!-- 只能在瀏覽器觀察，沒有自動化測試。證據：change harden-web-client-edge-cases 任務 4.1。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
 - **WHEN** meta 的內容是 `light dark`，而作業系統偏好暗色
 - **THEN** 每個 `--color-*` token 都是暗色的值，根元素計算後的 `color-scheme` 以暗色顯示原生元件
 
 #### Scenario: Meta override pins the scheme
+
+<!-- 只能在瀏覽器觀察，沒有自動化測試；範例表的組合也是。證據：change harden-web-client-edge-cases 任務 4.1。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **WHEN** meta 的內容設成 `light`，而作業系統偏好暗色
 - **THEN** 每個 `--color-*` token 都是亮色的值
@@ -664,6 +668,8 @@ App SHALL 在 `apps/web/src/index.css` 的 `:root` 以 CSS 自訂屬性定義亮
 - **THEN** `<html>` 元素的 class 清單始終沒有 `dark`
 
 #### Scenario: Page follows the OS when scripts fail
+
+<!-- 只能在瀏覽器觀察，沒有自動化測試。證據：change harden-web-client-edge-cases 任務 4.1。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **WHEN** JavaScript 載入失敗，而作業系統偏好暗色
 - **THEN** 頁面仍以暗色 token 顯示，因為 meta 保持預設的 `light dark`

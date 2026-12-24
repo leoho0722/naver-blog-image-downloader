@@ -510,6 +510,8 @@ tests:
 
 #### Scenario: Block a test deployment started from a feature branch
 
+<!-- 由 GitHub environment 的部署分支規則執行，沒有自動化測試。證據：change 01-manage-all-environments-with-cloudformation 任務 6.2。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
 - **WHEN** 操作者從功能分支觸發測試部署 workflow
 - **THEN** GitHub 在部署 job 能要求 OIDC token 之前擋下它
 
@@ -1149,9 +1151,11 @@ tests:
 ---
 ### Requirement: 函式沒有並行名額時由 API Gateway 回 503
 
-任務服務與打包服務的 API 路由，因為函式沒有並行名額而被 Lambda 拒絕時，函式不會執行，用戶端 SHALL 收到 API Gateway 回的 HTTP 503。這個回應的本文不是函式的 `{"error": <訊息>}`，所以用戶端 SHALL 以狀態碼 503 判斷，SHALL NOT 依賴本文的內容。這次請求 SHALL NOT 建立或改變任何任務與打包，所以提交以同一把 `Idempotency-Key` 重送是安全的。
+任務服務與打包服務的 API 路由，因為函式沒有並行名額而被 Lambda 拒絕時，函式不會執行，用戶端 SHALL 收到 API Gateway 回的 HTTP 503。這個回應的本文不是函式的 `{"error": <訊息>}`，所以用戶端 SHALL 以狀態碼 503 判斷，SHALL NOT 依賴本文的內容。這次請求 SHALL NOT 建立或改變任何任務與打包。照片任務的提交（`POST /api/photos`）以同一把 `Idempotency-Key` 重送是安全的；`POST /api/packages` 沒有 `Idempotency-Key`，用戶端只看狀態碼分不出 503 是不是這種情況，所以 SHALL NOT 自動重送。
 
 #### Scenario: 函式被節流時收到 API Gateway 的 503
+
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change switch-web-to-resource-routes 任務 2.3 實測了三條資源路由；`POST /api/photos` 依同一種整合推論，沒有實測。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **GIVEN** 表列路由的函式沒有並行名額
 - **WHEN** 允許的網站來源對這條路由送出請求
