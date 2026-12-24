@@ -66,8 +66,6 @@ Mappings:
       DetailedMetrics: "false"
       # CORS 允許的來源。空字串代表「沒有固定來源」：測試環境的來源是受保護的值，改用參數 WebOrigin，不寫在模板裡。
       CorsAllowOrigin: ""
-      # 切換網域期間另外允許的來源，只有正式環境使用，測試環境一律是空字串。
-      CorsTransitionOrigin: ""
       # CORS 允許的方法與標頭 (標頭一律小寫，API Gateway 的設定也是小寫)；測試的前端會帶 Idempotency-Key 標頭。
       # 方法含 GET：任務查詢 (GET /api/jobs/{job_id}) 與打包狀態查詢 (GET /api/packages/{package_id}) 用 GET，其餘路由用 POST。
       CorsAllowMethods:
@@ -82,20 +80,17 @@ Mappings:
       StageDescription: Created by AWS Lambda
       DetailedMetrics: "true"
       # 正式 API 的 CORS：只允許網站自訂網域的來源 (https://naver-blog.leoho.app，只有協定加主機，
-      # 沒有路徑也沒有結尾斜線)，以及下方 CorsTransitionOrigin 的舊來源，不開放任何來源 (*)，避免任何網站都能借訪客的瀏覽器呼叫這支 API 並讀取結果。
+      # 沒有路徑也沒有結尾斜線)，不開放任何來源 (*)，避免任何網站都能借訪客的瀏覽器呼叫這支 API 並讀取結果。
       # 這個來源是公開資訊 (任何人打開網站都看得到網址)，所以直接寫在模板；測試環境的來源才是受保護的參數 WebOrigin。
       # 本機開發改連測試 API (測試 API 只放行 http://localhost:4173)，正式 API 不為 localhost 放行。
       # 網站日後再換網域，來源就會跟著變：
-      # 要先把這個值改成新來源、把目前的來源放進 CorsTransitionOrigin，並 bump infra/platform/VERSION，部署後才切換；
+      # 要先同時允許新來源與目前的來源 (做法可參考 platform-v1.4.0 的 CorsTransitionOrigin)，並 bump infra/platform/VERSION，部署後才切換；
       # 直接換掉而不保留目前的來源，切換完成之前網站會被自己的 API 擋掉。
       # 方法含 GET (任務查詢與打包狀態查詢用) 與 OPTIONS；標頭除了原有的 content-type，再加上 AI 提交會帶的 idempotency-key (標頭一律小寫)。
       # 這是 API 層級的設定，任務提交路由 (POST /api/photos)、AI 路由、任務查詢路由與兩條打包路由允許相同的來源、方法與標頭。
       # API 設定了 CORS 時，API Gateway 會忽略後端回傳的 CORS 標頭，所以 Python 回應自帶的「任何來源」標頭不會生效，以這裡的設定為準。
       # 預檢由 API Gateway 直接回應，不呼叫 Go 函式，所以模板不需要 OPTIONS 路由。
       CorsAllowOrigin: "https://naver-blog.leoho.app"
-      # 切換網域期間另外允許的舊來源 (GitHub Pages 的預設網域)：網站切換到自訂網域之前仍從這裡提供，
-      # 切換後需要退回時也不必先重新部署平台。確認網站在自訂網域正常之後就移除。
-      CorsTransitionOrigin: "https://leoho0722.github.io"
       CorsAllowMethods:
         - GET
         - POST
@@ -113,7 +108,7 @@ Conditions:
   # 正式環境只對 AI 路由 (POST /api/photos/agent) 節流，限制公開網址被濫用時的模型費用；
   # 正式 stage 還承載一般任務的提交、任務查詢與打包等不節流的路由，所以不能整個 stage 節流。測試環境改用上面的整個 stage 節流。
   ThrottleAiRouteOnly: !Equals [!Ref Environment, prod]
-  # Mappings 的 CorsAllowOrigin 不是空字串時，CORS 來源用固定值 (正式：CorsAllowOrigin 與 CorsTransitionOrigin，不是任何來源)；
+  # Mappings 的 CorsAllowOrigin 不是空字串時，CORS 來源用這個固定值 (正式：只有網站自訂網域的來源，不是任何來源)；
   # 是空字串時改用受保護的參數 WebOrigin (測試)。
   HasFixedCorsOrigin: !Not [!Equals [!FindInMap [EnvironmentSettings, !Ref Environment, CorsAllowOrigin], ""]]
 
@@ -152,18 +147,18 @@ Resources:
       ProtocolType: HTTP
       Description: !FindInMap [EnvironmentSettings, !Ref Environment, ApiDescription]
       IpAddressType: ipv4
-      # 由 API Gateway 處理 CORS：正式的來源固定寫在 Mappings (只有網站的自訂網域與切換期間的舊來源，不是任何來源，
+      # 由 API Gateway 處理 CORS：正式的來源固定寫在 Mappings (只有網站自訂網域的來源，不是任何來源，
       # 也不為本機的 localhost 放行，本機開發改連測試 API)，測試的來源取自受保護的參數 WebOrigin。
       # 設定了 CORS 之後，API Gateway 會忽略後端回傳的 CORS 標頭，所以後端回應自帶的標頭不會生效，以這裡的設定為準。
       # 方法與標頭是 Mappings 裡的字串清單，不再另外寫條件。
       # 固定來源與網頁來源都沒有時 (HasCorsOrigin 不成立)，整個 CorsConfiguration 不設，不會送出 [""] 這種空來源。
       CorsConfiguration: !If
         - HasCorsOrigin
-        - AllowOrigins: !If
-            - HasFixedCorsOrigin
-            - - !FindInMap [EnvironmentSettings, !Ref Environment, CorsAllowOrigin]
-              - !FindInMap [EnvironmentSettings, !Ref Environment, CorsTransitionOrigin]
-            - - !Ref WebOrigin
+        - AllowOrigins:
+            - !If
+              - HasFixedCorsOrigin
+              - !FindInMap [EnvironmentSettings, !Ref Environment, CorsAllowOrigin]
+              - !Ref WebOrigin
           AllowMethods: !FindInMap [EnvironmentSettings, !Ref Environment, CorsAllowMethods]
           AllowHeaders: !FindInMap [EnvironmentSettings, !Ref Environment, CorsAllowHeaders]
         - !Ref AWS::NoValue
