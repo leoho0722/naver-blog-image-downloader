@@ -94,6 +94,8 @@ class CallFailureKind(StrEnum):
     workers.ServiceCallFailure 以它說明失敗的原因，呼叫端依它決定要不要重試、紀錄裡的 outcome 寫什麼。
     名稱與值和 Go 的 CallFailureKind（apps/backend-go/job_service_client.go）一致；
     Go 另外有 canceled、request_not_built 兩種，Python 用到時再加，現在不先列出。
+    Go 的分類也包含 request_too_large；Python 沒有：請求沒有送出，不算呼叫失敗，由 jobs.client 直接寫進紀錄的 outcome，
+    並拋出 jobs.client.RequestTooLargeError。
     """
 
     # Lambda 因並行名額不足拒絕這次呼叫（TooManyRequestsException，HTTP 429），被呼叫的函式沒有執行
@@ -113,9 +115,6 @@ class CallFailureKind(StrEnum):
     MALFORMED_RESPONSE = "malformed_response"
     # 任務服務回了呼叫端不認得的錯誤代號；由 jobs.client 判斷，不是 Lambda 呼叫本身的失敗
     UNKNOWN_ERROR_CODE = "unknown_error_code"
-    # 非同步呼叫的請求內容超過上限，jobs.client 不送出它，所以完全沒有呼叫任務服務；
-    # 只用在 job_service_call 紀錄的 outcome，不會出現在 ServiceCallFailure 的 kind 上
-    REQUEST_TOO_LARGE = "request_too_large"
 
 
 class JobFailureCategory(StrEnum):
@@ -141,9 +140,9 @@ class DownloadResult:
     total_images: int
     # 去重後取得的圖片網址數（等於 image_urls 的長度）
     successful_downloads: int
-    # 讀不到可用網址的圖片元素數
+    # 讀不到可用網址的圖片元素數；不去重，因為沒有網址可以比對是不是同一張
     failure_downloads: int
-    # 成功擷取的圖片 URL 列表
+    # 成功擷取的圖片網址，依文章裡的順序排列，重複的只留第一次出現的那個
     image_urls: list[str]
     # 錯誤訊息列表
     errors: list[str]

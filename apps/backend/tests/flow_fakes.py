@@ -48,6 +48,8 @@ SYNC_THROTTLED = "throttled"
 SYNC_ARRANGED_CONTENT = "arranged_content"
 # 同步呼叫的紀錄狀態：被安排成等不到回應（讀取逾時），處理函式沒有執行
 SYNC_TIMED_OUT = "timed_out"
+# 同步呼叫的紀錄狀態：被安排成遭 AWS 拒絕（例如沒有權限），處理函式沒有執行
+SYNC_REJECTED = "rejected"
 # 安排非同步呼叫逾時時，ReadTimeoutError 帶的端點網址：只是讓例外長得和真的一樣，不是任何真實的位址
 _FAKE_LAMBDA_ENDPOINT_URL = "https://lambda.invalid/2015-03-31/functions/fake/invocations"
 # 替換 httpx.AsyncClient 之前先記住真正的類別，替身建立用戶端時才不會呼叫到被替換後的自己
@@ -450,7 +452,7 @@ class FakeLambda:
       事件與回傳值都經過 JSON 序列化再解析，處理函式拋出例外時改回帶 FunctionError 的回應，不讓例外穿出 invoke。
     - 其他呼叫方式：沒有替身的行為，直接讓測試失敗。
 
-    throttle_next_call、respond_to_next_call_with 與 time_out_next_call 可以為「下一次同步呼叫」安排結果，
+    throttle_next_call、respond_to_next_call_with、time_out_next_call 與 fail_next_call_with_aws_error 可以為「下一次同步呼叫」安排結果，
     各自帶一個可省略的 function_name：
     - 沒帶（None）：下一次同步呼叫就套用，不論呼叫的是哪個函式
     - 帶了：只有下一次呼叫「那個函式」的同步呼叫才套用，呼叫其他函式的同步呼叫照常執行處理函式，也不會用掉這個安排。
@@ -554,6 +556,25 @@ class FakeLambda:
             raise lambda_read_timeout_error()
 
         self._arrange_next_call(function_name, time_out)
+
+    def fail_next_call_with_aws_error(self, code: str, http_status: int, function_name: str | None = None):
+        """安排下一次同步呼叫被 AWS 拒絕：拋出帶指定錯誤代碼與 HTTP 狀態碼的 ClientError，處理函式不執行；只用一次
+
+        Args:
+            code: AWS 錯誤代碼，例如 AccessDeniedException、ResourceNotFoundException
+            http_status: HTTP 狀態碼，例如 403、404
+            function_name: 只有呼叫這個函式的同步呼叫才被拒絕，其他函式的同步呼叫照常執行；
+                要和後端呼叫時的 FunctionName 完全相同（與 register 相同）。沒帶時，下一次同步呼叫就被拒絕，不論哪個函式
+
+        Raises:
+            AssertionError: 同一個目標（這個函式名稱，或沒帶時的「不限函式」）已經有還沒用掉的安排
+        """
+
+        def reject(record: SyncInvocation) -> dict[str, Any]:
+            record.outcome = SYNC_REJECTED
+            raise lambda_client_error(code, http_status)
+
+        self._arrange_next_call(function_name, reject)
 
     def fail_next_event_call(self, error: BaseException, function_name: str | None = None):
         """安排下一次非同步呼叫（Event）失敗：invoke 拋出指定的例外，事件不會排進佇列；只用一次

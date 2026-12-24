@@ -25,12 +25,12 @@
     not_found 是 JobNotFoundError、not_processing 是帶 status 的 JobNotProcessingError、
     already_claimed 是 JobAlreadyClaimedError、expired 是 JobExpiredError、claim_mismatch 是 ClaimMismatchError、
     conflict 是帶 field 的 JobRequestMismatchError、malformed 是 MalformedJobError、unavailable 是 JobConflictError；
-    認得、但 jobs.errors 沒有對應例外的代號（目前只有 bad_request）是 JobServiceRuleError，帶 code
+    認得、但 jobs.errors 沒有對應例外的代號（目前只有 bad_request）是 UnmappedJobServiceRuleError，帶 code
 - 節流（任務服務沒有並行名額）：workers.invoke_sync 拋出 workers.ServiceThrottledError，這裡原樣往外拋
 - 呼叫失敗（函式執行失敗、回傳的內容不是 JSON 物件、逾時、連線錯誤、其他 AWS 錯誤）：
   workers.ServiceInvocationError 或 workers.ServiceCallFailure，這裡原樣往外拋
 - 回答不能採信：這裡拋出 workers.ServiceInvocationError，不猜測欄位、不默默當成成功
-  - 結果的形狀不對：kind 是 malformed_response
+  - 結果的形狀不對：kind 是 malformed_response；認領成功卻沒有整數的 expires_at 也算（擷取 worker 用它計算完成期限）
   - 錯誤代號不認得（不在 data_models.JobServiceErrorCode 裡；not_ready 只有 get_packageable 認得）：kind 是 unknown_error_code
 - 函式名稱沒設定：這裡拋出 RuntimeError，而且不呼叫 Lambda
 
@@ -38,7 +38,8 @@ job_service_call 紀錄：每次呼叫任務服務（五個函式都一樣）都
 事件名稱、欄位名稱與 outcome 的值都和 Go 客戶端的 job_service_call 相同，同一個 CloudWatch Logs Insights 查詢可以換日誌群組直接用：
 
 - 欄位依序是 event、op、job_id（請求的 job_id 是字串才有）、outcome、duration_ms（整數毫秒），
-  呼叫失敗帶有 AWS 錯誤代碼或 HTTP 狀態碼時，另加 error_code 與 error_http_status（各自有才寫）
+  AWS 錯誤帶有錯誤代碼或 HTTP 狀態碼時，另加 error_code 與 error_http_status（各自有才寫）；
+  Lambda 以 202 以外的狀態碼回應非同步呼叫不是 AWS 錯誤，沒有這兩個欄位
 - outcome：同步呼叫成功是 ok；非同步呼叫已排進佇列是 queued；任務服務依規則回答失敗時是它的錯誤代號
   （例如 not_found、already_claimed）；呼叫失敗時是 workers.ServiceCallFailure 的 kind；
   回答的形狀不對是 malformed_response，錯誤代號不認得是 unknown_error_code，請求太大沒有送出是 request_too_large
@@ -80,7 +81,8 @@ _READ_TIMEOUT_SECONDS = 15
 # 保存擷取 log 時，連上 Lambda 服務的逾時秒數：連不上就趕快放棄，保存 log 只是除錯資料，不能拖慢逾時處理
 _SAVE_LOG_CONNECT_TIMEOUT_SECONDS = 1
 
-# 保存擷取 log 時，等待任務服務回應的秒數：和連線逾時加起來最多 4 秒，逾時處理的三個步驟合計仍在主執行緒等候的 10 秒內
+# 保存擷取 log 時，等待任務服務回應的秒數：和連線逾時加起來最多 4 秒，逾時處理的三個步驟合計約 10 秒，
+# 比主執行緒最多等的 12 秒短（見 extraction.naver 的 _TIMEOUT_HANDLER_WAIT_SECONDS）
 _SAVE_LOG_READ_TIMEOUT_SECONDS = 3
 
 # 寫回結果（complete 與 fail）的總嘗試次數（第一次加上重試）：只送一次的話，偶發的連線逾時或節流就會丟掉已經擷取好的結果；
@@ -114,6 +116,10 @@ _OUTCOME_OK = "ok"
 # job_service_call 紀錄的 outcome：非同步呼叫已排進佇列（任務服務有沒有寫入，要看任務服務日誌的 job_result_ignored 與 job_result_failed）
 _OUTCOME_QUEUED = "queued"
 
+# job_service_call 紀錄的 outcome：非同步呼叫的請求超過 MAX_ASYNC_REQUEST_BYTES，沒有送出，所以完全沒有呼叫任務服務。
+# 它不是呼叫失敗，不在 data_models.CallFailureKind 裡；值和 Go 的 request_too_large 相同
+_OUTCOME_REQUEST_TOO_LARGE = "request_too_large"
+
 # 只需要把代號和訊息放進例外就能還原的規則錯誤：錯誤代號對應到 jobs.errors 的例外類別。
 # not_processing（要帶 status）、conflict（要帶 field）與 bad_request（沒有具名例外）要另外處理，不在這裡
 _SIMPLE_RULE_ERRORS: dict[JobServiceErrorCode, type[Exception]] = {
@@ -126,9 +132,11 @@ _SIMPLE_RULE_ERRORS: dict[JobServiceErrorCode, type[Exception]] = {
 }
 
 
-class JobServiceRuleError(Exception):
+class UnmappedJobServiceRuleError(Exception):
     """任務服務依規則拒絕了請求，錯誤代號是認得、但 jobs.errors 沒有對應具名例外的那幾個（目前只有 bad_request）
 
+    名稱和 Go 的 JobServiceRuleError 不同，因為意思不同：Go 的那個代表所有規則錯誤，這個只代表沒有具名例外的代號，
+    照 Go 的寫法只攔它的話，會漏掉其他規則錯誤。
     只有 claim 與 save_extraction_log 這兩個同步操作會拋出它。重送同一個請求一樣會被拒絕，
     呼叫端不必讓 Lambda 重送事件，記錄原因後正常結束就好。例外的訊息帶任務服務的固定訊息與任務 ID。
     """
@@ -171,8 +179,11 @@ class _MalformedResponse(Exception):
 
 
 @dataclass(frozen=True)
-class _Answer:
-    """解讀任務服務一次回答的結果：紀錄要寫的 outcome、成功時的任務文件，以及失敗時呼叫端要拋出的例外"""
+class _InterpretedAnswer:
+    """解讀任務服務一次回答的結果：紀錄要寫的 outcome、成功時的任務文件，以及失敗時呼叫端要拋出的例外
+
+    和 jobs.api 的 _RequestAnswer 是兩回事：那裡是任務服務算出來的回答，這裡是呼叫端解讀收到的回答。
+    """
 
     # job_service_call 紀錄的 outcome：成功是 ok；任務規則失敗是任務服務回報的錯誤代號；
     # 回答的形狀不對是 malformed_response，錯誤代號不認得是 unknown_error_code
@@ -211,7 +222,7 @@ def _log_call(
     """印一行 job_service_call 紀錄，每次呼叫剛好一行；不受 DEBUG_MODE 影響
 
     欄位依序是 event、op、job_id（請求的 job_id 是字串才放）、outcome、duration_ms，
-    呼叫失敗帶有 AWS 錯誤代碼或 HTTP 狀態碼時，再加 error_code 與 error_http_status（各自有才放）。
+    AWS 錯誤帶有錯誤代碼或 HTTP 狀態碼時，再加 error_code 與 error_http_status（各自有才放）。
     紀錄只有這幾個欄位，不放請求的內容、函式名稱或例外訊息。
 
     Args:
@@ -355,7 +366,7 @@ def _restore_packageable_error(code: JobServiceErrorCode, error: dict, message: 
 def _restore_worker_error(code: JobServiceErrorCode, error: dict, message: str, job_id: str) -> Exception:
     """把 claim 與 save_extraction_log 的規則失敗還原成例外
 
-    對應見模組說明：每個認得的代號各有 jobs.errors 的具名例外，只有 bad_request 沒有，拋出 JobServiceRuleError。
+    對應見模組說明：每個認得的代號各有 jobs.errors 的具名例外，只有 bad_request 沒有，拋出 UnmappedJobServiceRuleError。
 
     Args:
         code (JobServiceErrorCode): 任務服務回報的錯誤代號，已確認是這兩個操作認得的
@@ -377,10 +388,10 @@ def _restore_worker_error(code: JobServiceErrorCode, error: dict, message: str, 
     if code == JobServiceErrorCode.CONFLICT:
         return _conflict_error(error)
     # 其餘認得的代號沒有具名例外（目前只有 bad_request）
-    return JobServiceRuleError(code, f"{message}: {job_id}")
+    return UnmappedJobServiceRuleError(code, f"{message}: {job_id}")
 
 
-def _read_rule_failure(operation: JobServiceOperation, job_id: str, result: dict) -> _Answer:
+def _read_rule_failure(operation: JobServiceOperation, job_id: str, result: dict) -> _InterpretedAnswer:
     """解讀任務服務回報的失敗（ok 為 False）：還原成例外，或判定回答不能採信
 
     Args:
@@ -389,7 +400,7 @@ def _read_rule_failure(operation: JobServiceOperation, job_id: str, result: dict
         result (dict): 任務服務回傳、ok 為 False 的結果物件
 
     Returns:
-        _Answer: outcome 是錯誤代號（認得時）或 unknown_error_code（不認得時），error 是要拋出的例外
+        _InterpretedAnswer: outcome 是錯誤代號（認得時）或 unknown_error_code（不認得時），error 是要拋出的例外
 
     Raises:
         _MalformedResponse: 結果沒有 error 物件、code 或 message 不是字串，或認得的代號帶的欄位型別不對
@@ -404,7 +415,7 @@ def _read_rule_failure(operation: JobServiceOperation, job_id: str, result: dict
 
     error_code = _recognized_error_code(operation, code)
     if error_code is None:
-        return _Answer(
+        return _InterpretedAnswer(
             outcome=CallFailureKind.UNKNOWN_ERROR_CODE.value,
             job=None,
             error=ServiceInvocationError(
@@ -416,14 +427,28 @@ def _read_rule_failure(operation: JobServiceOperation, job_id: str, result: dict
         restored = _restore_packageable_error(error_code, error, message, job_id)
     else:
         restored = _restore_worker_error(error_code, error, message, job_id)
-    return _Answer(outcome=error_code.value, job=None, error=restored)
+    return _InterpretedAnswer(outcome=error_code.value, job=None, error=restored)
 
 
-def _read_answer(operation: JobServiceOperation, job_id: str, result: dict) -> _Answer:
+def _is_integer(value: object) -> bool:
+    """判斷一個值是不是整數；布林值在 Python 也是整數，這裡不算
+
+    Args:
+        value (object): 任務服務回答裡的欄位值
+
+    Returns:
+        bool: 是整數時為 True
+    """
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _read_answer(operation: JobServiceOperation, job_id: str, result: dict) -> _InterpretedAnswer:
     """解讀任務服務回傳的結果物件：成功、規則失敗或形狀不對
 
     ok 只認布林：用 is 比對，字串 "true"、數字 1 與 0、null、欄位缺少都不算。
     成功時，除了 save_extraction_log 以外都要帶 job 物件；save_extraction_log 的成功只有 {"ok": true}，不改任務文件，沒有 job。
+    claim 的 job 還要有整數的 expires_at：擷取 worker 用它計算完成期限，缺了它的話，worker 之後會以看不出原因的錯誤結束。
+    任務服務回答認領之前已經檢查過期限，正常不會少。get_packageable 不檢查，因為已完成的任務不論 expires_at 是什麼都能打包。
 
     Args:
         operation (JobServiceOperation): 這次呼叫的操作
@@ -431,7 +456,7 @@ def _read_answer(operation: JobServiceOperation, job_id: str, result: dict) -> _
         result (dict): 任務服務回傳的 JSON 物件
 
     Returns:
-        _Answer: 解讀的結果
+        _InterpretedAnswer: 解讀的結果
 
     Raises:
         _MalformedResponse: 回答的形狀不對
@@ -439,17 +464,19 @@ def _read_answer(operation: JobServiceOperation, job_id: str, result: dict) -> _
     ok = result.get("ok")
     if ok is True:
         if operation == JobServiceOperation.SAVE_EXTRACTION_LOG:
-            return _Answer(outcome=_OUTCOME_OK, job=None, error=None)
+            return _InterpretedAnswer(outcome=_OUTCOME_OK, job=None, error=None)
         job = result.get("job")
         if not isinstance(job, dict):
             raise _MalformedResponse("任務服務的成功結果沒有 job 物件")
-        return _Answer(outcome=_OUTCOME_OK, job=job, error=None)
+        if operation == JobServiceOperation.CLAIM and not _is_integer(job.get("expires_at")):
+            raise _MalformedResponse("任務服務認領成功的結果沒有整數的 expires_at")
+        return _InterpretedAnswer(outcome=_OUTCOME_OK, job=job, error=None)
     if ok is False:
         return _read_rule_failure(operation, job_id, result)
     raise _MalformedResponse(f"任務服務的結果缺少布林的 ok 欄位（實際型別 {type(ok).__name__}）")
 
 
-def _interpret_answer(operation: JobServiceOperation, job_id: str, result: dict) -> _Answer:
+def _interpret_answer(operation: JobServiceOperation, job_id: str, result: dict) -> _InterpretedAnswer:
     """解讀任務服務的回答；形狀不對時換成 malformed_response 的失敗，不讓內部例外漏出去
 
     Args:
@@ -458,12 +485,12 @@ def _interpret_answer(operation: JobServiceOperation, job_id: str, result: dict)
         result (dict): 任務服務回傳的 JSON 物件
 
     Returns:
-        _Answer: 解讀的結果
+        _InterpretedAnswer: 解讀的結果
     """
     try:
         return _read_answer(operation, job_id, result)
     except _MalformedResponse as problem:
-        return _Answer(
+        return _InterpretedAnswer(
             outcome=CallFailureKind.MALFORMED_RESPONSE.value,
             job=None,
             error=ServiceInvocationError(str(problem), kind=CallFailureKind.MALFORMED_RESPONSE),
@@ -503,7 +530,7 @@ def _call_sync(
     try:
         result = invoke_sync(function_name, request, **timeouts)
     except ServiceCallFailure as failure:
-        _log_call(operation, job_id, started_nanoseconds, str(failure.kind), failure)
+        _log_call(operation, job_id, started_nanoseconds, failure.kind.value, failure)
         raise
     answer = _interpret_answer(operation, job_id, result)
     _log_call(operation, job_id, started_nanoseconds, answer.outcome)
@@ -532,7 +559,7 @@ def _call_async(operation: JobServiceOperation, job_id: str, request: dict) -> N
     started_nanoseconds = time.monotonic_ns()
     request_bytes = len(json.dumps(request).encode("utf-8"))
     if request_bytes > MAX_ASYNC_REQUEST_BYTES:
-        _log_call(operation, job_id, started_nanoseconds, CallFailureKind.REQUEST_TOO_LARGE.value)
+        _log_call(operation, job_id, started_nanoseconds, _OUTCOME_REQUEST_TOO_LARGE)
         raise RequestTooLargeError(operation, request_bytes)
     try:
         invoke_async_by_name(
@@ -543,7 +570,7 @@ def _call_async(operation: JobServiceOperation, job_id: str, request: dict) -> N
             read_timeout_seconds=_ASYNC_READ_TIMEOUT_SECONDS,
         )
     except ServiceCallFailure as failure:
-        _log_call(operation, job_id, started_nanoseconds, str(failure.kind), failure)
+        _log_call(operation, job_id, started_nanoseconds, failure.kind.value, failure)
         raise
     _log_call(operation, job_id, started_nanoseconds, _OUTCOME_QUEUED)
 
@@ -597,7 +624,7 @@ def claim(job_id: str, claim_token: str, request_id: str) -> dict:
         JobRequestMismatchError: 已保存任務的 parser 不是 regular，帶 field
         MalformedJobError: 任務資料格式錯誤（例如處理中任務的 expires_at 不是整數）
         JobConflictError: 任務服務的條件寫入連續被搶先（unavailable），稍後重試才有機會成功
-        JobServiceRuleError: 任務服務回了認得、但沒有具名例外的代號（bad_request），帶 code
+        UnmappedJobServiceRuleError: 任務服務回了認得、但沒有具名例外的代號（bad_request），帶 code
         workers.ServiceThrottledError: 任務服務被節流，這次呼叫沒有執行
         workers.ServiceInvocationError: 任務服務執行失敗、回傳的內容不是 JSON 物件、結果的形狀不對（malformed_response）
             或錯誤代號不認得（unknown_error_code）
@@ -629,7 +656,7 @@ def save_extraction_log(job_id: str, claim_token: str, logs: list) -> None:
         RuntimeError: JOB_SERVICE_FUNCTION_NAME 沒設定，這時不會呼叫 Lambda
         JobNotFoundError: 任務不存在
         ClaimMismatchError: 任務不是由這個認領代號認領
-        JobServiceRuleError: 任務服務回了認得、但沒有具名例外的代號（bad_request），帶 code
+        UnmappedJobServiceRuleError: 任務服務回了認得、但沒有具名例外的代號（bad_request），帶 code
         workers.ServiceThrottledError: 任務服務被節流，這次呼叫沒有執行
         workers.ServiceInvocationError: 任務服務執行失敗、回傳的內容不是 JSON 物件、結果的形狀不對（malformed_response）
             或錯誤代號不認得（unknown_error_code）

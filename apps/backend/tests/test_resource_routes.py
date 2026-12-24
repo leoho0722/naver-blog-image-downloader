@@ -4,7 +4,7 @@
 API Gateway 的 HTTP 請求（事件裡有 requestContext.http）送進服務的入口後，由該服務的路由模組依 routeKey 處理。
 
 任務服務（routes.jobs）的測試直接把事件交給任務服務的入口（Backend.handle_event_at(Entry.JOB_SERVICE, ...)），涵蓋：
-- 任務進度：範例表 Job status responses 的九列（含三列沒有 parser 的任務），狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store，
+- 任務進度：範例表 Job status responses 的十一列（含三列沒有 parser 的任務），狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store，
   逾期的處理中任務被收斂成失敗並寫回，其餘列沒有任何 S3 寫入
 - 文章不存在：失敗種類是 article_not_found 的任務回 404 並帶 error，其他失敗種類與形狀不對的結果照舊回 500
 - 缺少任務識別碼：pathParameters 缺少、是空物件、job_id 是空字串（以及其他不能用的形狀）都回 400，而且完全沒有讀 S3
@@ -142,12 +142,13 @@ def timeout_result(elapsed_time: int) -> dict:
     }
 
 
-def build_regular_job(*, status: str = "processing", result: dict | None = None) -> dict:
-    """組出事先放進 S3 的一般任務文件（parser 是 regular，期限 expires_at 是整數）
+def build_regular_job(*, status: str = "processing", result: dict | None = None, expires_at: Any = EXPIRES_AT) -> dict:
+    """組出事先放進 S3 的一般任務文件（parser 是 regular）
 
     Args:
         status: 任務狀態，預設是處理中
         result: 任務結果，預設是還沒有結果
+        expires_at: 期限，預設是整數；可以放整數以外的值，模擬格式錯誤的任務文件
     """
     return {
         "job_id": JOB_ID,
@@ -156,7 +157,7 @@ def build_regular_job(*, status: str = "processing", result: dict | None = None)
         "result": result,
         "created_at": CREATED_AT,
         "parser": "regular",
-        "expires_at": EXPIRES_AT,
+        "expires_at": expires_at,
     }
 
 
@@ -260,7 +261,8 @@ class StatusCase:
     settles_job: bool = False
 
 
-# 範例表「Job status responses」的九列，順序與 spec 相同：處理中、已完成、逾期、不存在、任務資料格式錯誤（AI 任務與一般任務各一列），
+# 範例表「Job status responses」的十一列，順序與 spec 相同：處理中、已完成、逾期、不存在、任務資料格式錯誤
+# （AI 任務一列，一般任務三列：expires_at 缺少、是布林值、是字串），
 # 再加上三列沒有 parser 的任務：已完成、已失敗、處理中而沒有 expires_at（任務資料格式錯誤）
 STATUS_CASES = (
     StatusCase(
@@ -307,6 +309,22 @@ STATUS_CASES = (
     StatusCase(
         name="processing_regular_job_without_expires_at",
         stored_job=build_regular_job_without_expires_at(),
+        job_id=JOB_ID,
+        now=PAST_DEADLINE,
+        status_code=500,
+        body={"error": MALFORMED_MESSAGE},
+    ),
+    StatusCase(
+        name="processing_regular_job_with_a_boolean_expires_at",
+        stored_job=build_regular_job(expires_at=True),
+        job_id=JOB_ID,
+        now=PAST_DEADLINE,
+        status_code=500,
+        body={"error": MALFORMED_MESSAGE},
+    ),
+    StatusCase(
+        name="processing_regular_job_with_a_text_expires_at",
+        stored_job=build_regular_job(expires_at="1300"),
         job_id=JOB_ID,
         now=PAST_DEADLINE,
         status_code=500,
@@ -488,7 +506,7 @@ class JobStatusRouteTests(unittest.TestCase):
     # spectra-scenario: backend-job-service / Answer the job status route for each stored job
     # spectra-scenario: backend-job-service / Answer the job status route for each stored job / Job status responses
     def test_job_status_route_answers_each_stored_job(self):
-        """範例表九列各用一個全新的後端：回應的狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store
+        """範例表十一列各用一個全新的後端：回應的狀態碼與內容等於表中列的值，每個回應都帶 Cache-Control: no-store
 
         其餘標頭只有一般的 CORS 標頭。逾期的處理中任務被收斂成失敗並寫回（只寫任務文件這一份物件），
         其他列的 S3 沒有任何寫入，保存的任務原樣不變；任務服務沒有呼叫任何 Lambda。

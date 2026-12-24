@@ -20,7 +20,7 @@
 | 在測試環境試我的分支 | CI／CD 與一致性檢查（Deploy Test）、本機部署測試環境 |
 | 從零建立測試環境，或重新給定測試的受保護值 | 本機部署測試環境 |
 | 發版前確認該做哪些事 | 發版檢查清單 |
-| 查被丟掉的付費結果、打包為什麼失敗、呼叫任務服務花多久，或很多文章同時讀不到 | 日常觀察 |
+| 查被丟掉的付費結果、打包為什麼失敗、呼叫任務服務花多久、有沒有漏抓照片，或很多文章同時讀不到 | 日常觀察 |
 | 正式環境部署成功但功能壞了，或想知道最早能退回到哪個版本 | 回復與緊急程序（含「回復的下限」） |
 | 正式的 AI 解析讓模型費用失控，要立刻或長期關掉 | 回復與緊急程序（AI 費用的緊急關閉） |
 | 第一次建立正式的 `prod-ai-parser`，或了解 Go 怎麼發版 | 本機操作正式環境與帳戶基礎 stack（首次建立 `prod-ai-parser`）、CI／CD 與一致性檢查（Backend Go CD、三條發版線的部署順序） |
@@ -1893,7 +1893,7 @@ repo:<owner>@<ownerId>/<repo>@<repoId>:environment:<production 或 test>
 
 ### 期限之後送到的結果會被丟掉
 
-任務服務被節流或執行失敗時，`complete` 的非同步重試可能拖過任務期限：任務改成逾時失敗，已付費的 AI 解析結果被丟掉。這是「期限之後不會出現 `completed`」的取捨，接受。
+任務服務被節流或執行失敗時，`complete` 的非同步重試可能拖過任務期限：任務改成逾時失敗，已付費的 AI 解析結果被丟掉。這是「期限之後不會把結果存成 `completed`」的取捨，接受。
 
 - 任務服務的非同步呼叫設定（`JobServiceEventInvokeConfig`）是重試 2 次、事件最多保留 480 秒。被節流時 Lambda 會在之後重送，直到事件待滿 480 秒；函式錯誤之後的重試要等更久（AWS 文件寫第一次重試約在 1 分鐘後，沒有實測），所以期限前最後一分多鐘送出的結果只要失敗一次就會逾期。
 - 結果拖過期限才送到時，任務多半已經被輪詢收斂成 `failed`，任務服務回的是 `not_processing`，不是 `expired`；只查 `expired` 會漏掉最擔心的情況。
@@ -1974,6 +1974,34 @@ filter event = "dispatch_failure"
 
   兩種都要在映像裡跑過真實瀏覽器的測試（指令見 `apps/backend/CLAUDE.md`）再發版。要先恢復服務時，照「緊急回復（Python）」退回 3.2.0 以前的映像；那一版沒有主機限制，看不到的文章也會回傳文章列表的照片，只當作暫時的措施。
 
+### 漏抓照片，或擷取仍寫出 core dump
+
+後端 3.2.1 起，在照片函式的日誌群組查：
+
+- **有照片沒有被擷取的任務**：擷取只讀有可見標記（`egjs-visible`）的圖片，沒有標記的只記下數量。查詢列出有這種圖片的擷取：
+
+  ```text
+  filter @message like /張沒有 egjs-visible 標記、不擷取/
+  | parse @message "找到 * 張圖片，另有 * 張沒有" as found_photos, skipped_photos
+  | filter skipped_photos > 0
+  | sort @timestamp desc
+  | display @timestamp, @logStream, found_photos, skipped_photos
+  ```
+
+  最後一行用 `display`：`parse` 取出的欄位再列進 `fields`，Logs Insights 會以「Ephemeral field is already defined」拒絕這個查詢。
+
+  這一行是 debug 訊息，沒有任務 ID：在同一個 log stream 往前找最近的「Worker 開始處理任務」，就是這個任務。整篇文章的圖片都沒有標記時不會有這一行，任務會以「等待圖片元素超時」失敗。偶爾一兩張可能是文章裡的裝飾圖；很多文章都有、張數又多時，代表 Naver 改了頁面，要更新 `apps/backend/src/extraction/naver.py` 的選擇器。
+
+- **擷取之後仍寫出 core dump 的任務**：瀏覽器啟動時已經關掉 core dump，正常不會有任何結果。有結果代表瀏覽器當掉，而且關閉的設定沒有生效；一個檔案實測佔約 260 MB，會佔用 `/tmp`：
+
+  ```text
+  filter event = "extraction_resources" and phase = "end" and removed_core_dumps > 0
+  | fields @timestamp, job_id, removed_core_dumps, removed_bytes
+  | sort @timestamp desc
+  ```
+
+  只看 `phase` 是 `end` 的紀錄：`start` 那一行刪掉的，是更早的呼叫留下的檔案。
+
 ### 打包為什麼失敗或被略過
 
 在打包服務的日誌群組查。紀錄的意思與 `reason` 的值見 `apps/backend/src/packager/worker.py` 與 `apps/backend/src/packager/service.py` 的 `PackageClaimOutcome`、`PackageResultOutcome`。
@@ -1985,6 +2013,11 @@ filter event = "dispatch_failure"
   | stats earliest(error_code) as cause_code by package_id
   | stats count() by cause_code
   ```
+
+  日誌算出來的數量可能偏多，也可能偏少；某一個打包到底有沒有失敗，以 S3 的打包文件（`packages/{package_id}/{package_id}_results.json`）的 `status` 為準：
+
+  - 少印一行 1004：打包文件已收斂成失敗，但沒有印紀錄。只有兩種情況：收斂時連續被別的寫入搶先，第三次（最後一次）寫入其實成功、卻沒收到回應；或寫入成功後連線中斷，讓那次呼叫以錯誤結束（worker 會再試一次，兩次都出錯才會漏）。
+  - 多印一行 1000：打包其實已完成。保存 `completed` 兩次都出錯，但其中一次其實已經寫入，worker 只好當成非預期的失敗。
 
 - **沒有認領到打包的執行**（例如 Lambda 重試或同一個事件重複送達，得到 `already_claimed`）：
 
@@ -1999,6 +2032,8 @@ filter event = "dispatch_failure"
   filter event = "package_result_ignored"
   | stats count() by status, reason
   ```
+
+  `reason` 是 `write_conflict` 時，結果可能其實已經寫入：第三次（最後一次）寫入成功、卻沒收到回應時也會印這一行。以 S3 的打包文件的 `status` 為準。
 
   這兩種紀錄的 `reason` 常是 `deadline_passed` 時，對照打包服務函式的 `Throttles` 指標，確認是不是並行名額被節流、拉長了事件排隊；必要時調長 `PACKAGE_LIFETIME_SECONDS`（合約測試要求它至少比函式的 `Timeout` 長 60 秒）。
 

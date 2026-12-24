@@ -17,7 +17,7 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 
 ## 架構上不能改變的事
 
-- **期限之後不會出現 `completed`**：任務服務以它處理呼叫當下的時間比對期限，逾期的結果一律收斂成逾時失敗。代價是期限前後送到的付費結果會被丟掉，這是接受的取捨（觀察方式見 infra/README「日常觀察」的「期限之後送到的結果會被丟掉」）。
+- **期限之後不會把結果存成 `completed`**：任務服務與打包服務都以自己判斷當下的時間比對期限，判斷時已到期限的任務或打包一律收斂成逾時失敗；判斷時還沒到期限的 `completed`，寫入時可能剛好過了期限，仍然有效。代價是期限前後送到的付費結果會被丟掉，這是接受的取捨（觀察方式見 infra/README「日常觀察」的「期限之後送到的結果會被丟掉」）。
 - **每個任務最多擷取或付費解析一次**：worker 每次執行產生新的認領代號，Lambda 重送的事件得到 `already_claimed` 就結束。同一個認領代號重送要得到相同結果。
 - **任務文件的寫入一律以 ETag 條件寫入**，被搶先就重讀重判，最多 3 次；呼叫端不做條件寫入。
 - **跨函式呼叫只經 `workers.py`**（`invoke_sync`、非同步派送），預設不重試；內層的逾時要比外層短，最外層是 API Gateway 的 30 秒。
@@ -25,7 +25,7 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 - **HTTP 的狀態碼與回應形狀只在 `routes/` 決定**：`jobs/`、`packager/`、`storage/` 不碰 HTTP，規則的結果以具名例外回報。
 - **匯入方向由上往下**：routes／worker → service → repository → storage。只有 `storage/s3.py` 建立 S3 client，只有它和 `workers.py` 能匯入 boto3；S3 路徑只在 `storage/keys.py` 定義。每支函式的入口只載入自己需要的模組（例如打包服務不載入 Playwright、照片函式不載入 `routes` 與 `storage`）。完整規則與理由在 `tests/test_architecture_boundaries.py` 的模組說明，它會擋下違規。
 - **擷取用的瀏覽器只連得到核准網域**：`extraction/browser_hosts.py` 的 `APPROVED_DOMAINS`（`naver.com`、`pstatic.net`）經 `LAUNCH_ARGUMENTS` 的兩個啟動參數生效，不能做成環境變數，也不能只留一個：`--host-resolver-rules` 管所有主機名稱，WebRTC 送往 IP 位址的 UDP 要靠另一個。不要換成 Playwright 的 `route`：它擋不住 HTTP 重新導向與 WebSocket。
-- **照片只從這篇文章的框架讀取**：Naver 會把看不到的文章帶到文章列表，所以查完圖片元素、讀出網址之前，一定要以 `extraction/article_page.py` 的 `is_article_url` 確認框架仍停在這篇文章。
+- **照片只從這篇文章的框架讀取**：Naver 會把看不到的文章帶到文章列表，所以查完圖片元素、讀出網址之前，一定要以 `extraction/article_page.py` 的 `is_article_url` 確認框架仍停在這篇文章。確認之前一定要重新取得框架（`page.frame(name="mainFrame") or page`）：等待期間整個頁面可能被帶走，原本拿到的框架會停在舊網址。讀取途中出錯時，先等一小段時間讓網址更新，並在關閉瀏覽器之前判斷。
 - **路由呼叫規則**：路由模組直接呼叫規則層；唯一的例外是任務服務的 `POST /api/photos` 經 `jobs.submission` → `jobs.api` 呼叫 `create`，因為 `create` 的欄位檢查只寫在 `jobs/api.py`，Go 也經同一段檢查。等 Go 不再呼叫 `create`，或欄位檢查搬進規則層，就改成直接呼叫 `jobs.service`。
 
 ## 改動時要一起改的地方
@@ -35,7 +35,7 @@ Go 函式（`apps/backend-go`）也只經任務服務的內部 API 存取任務�
 - **新增 Lambda 入口**：入口開頭要呼叫 `helper.clear_logs()`，否則寫進 S3 的 log 會混到前一次呼叫的紀錄。
 - **改任務服務內部 API 的形狀**：改 `contracts/job/operations.json`，Python（`tests/test_job_operation_contracts.py`、`tests/test_job_service_client_calls.py`）與 Go（`job_service_client_test.go`）的測試都要通過；新增範例時 Go 要二選一（見 [apps/backend-go/CLAUDE.md](../backend-go/CLAUDE.md)）。
 - **Python 與 Go 共用的名稱**：`src/data_models.py` 的 `JobServiceOperation`、`JobServiceErrorCode`、`JobSubmissionNext` 新增或改名時，Go 的同名常數一起改。文章不存在的失敗也是兩邊共用：`JobFailureCategory.ARTICLE_NOT_FOUND`、`ARTICLE_NOT_FOUND_MESSAGE` 與 `extraction/article_page.py` 的刪除說明，對應 Go 的 `failureCategoryArticleNotFound`、`failureMessageArticleNotFound` 與 `deletedArticleNotice`。
-- **升級 Playwright，或修改瀏覽器的啟動參數與設定、導覽、等待步驟、核准網域、文章頁的判斷**：在新的映像裡跑 `tests/test_extraction_in_chromium.py`。CI 不會跑它，漏跑時主機限制可能已經失效卻沒有人發現。在主機的 `apps/backend` 執行，約 1 分鐘，要看到 `OK` 而且沒有 `skipped`。內部網路連不到外網；不能改用 `--network none`，沒有網卡時測不出 WebRTC 有沒有被擋：
+- **升級 Playwright，或修改瀏覽器的啟動參數與設定、暫存目錄與清理、導覽、等待步驟、核准網域、文章頁的判斷**：在新的映像裡跑 `tests/test_extraction_in_chromium.py`。CI 不會跑它，漏跑時主機限制可能已經失效卻沒有人發現。在主機的 `apps/backend` 執行，要跑兩次：第二次在 `docker run` 加上 `-e AWS_LAMBDA_FUNCTION_NAME=chromium-test`，因為 Lambda 裡外用的暫存目錄不同。每次約 1 分多鐘，兩次都要看到 `OK` 而且沒有 `skipped`。內部網路連不到外網；不能改用 `--network none`，沒有網卡時測不出 WebRTC 有沒有被擋：
 
   ```bash
   docker build -t naver-backend-chromium-test:local .

@@ -6,7 +6,7 @@ jobs 套件裡只有這個檔案可以匯入 storage，其他模組都要經由�
 
 from storage import keys, s3
 
-# 條件寫入時「物件已被別人更新」的例外，從 storage.s3 原樣轉出，
+# 條件寫入時「物件在讀取之後已被別人更新或刪除」的例外，從 storage.s3 原樣轉出，
 # 讓 jobs.service 接得到這個例外，卻不必直接匯入 storage
 ConditionalWriteConflict = s3.ConditionalWriteConflict
 
@@ -46,7 +46,7 @@ def write_job_if_match(job_id: str, job: dict, etag: str):
         etag (str): 讀取任務時取得的 ETag
 
     Raises:
-        ConditionalWriteConflict: 任務文件在讀取之後已被別人更新時
+        ConditionalWriteConflict: 任務文件在讀取之後已被別人更新，或已被刪除時（已被刪除的不會重新建立）
     """
     s3.write_json_if_match(keys.job_result_key(job_id), job, etag)
 

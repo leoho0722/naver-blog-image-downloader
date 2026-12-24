@@ -339,7 +339,7 @@ class BusyJobServiceTest(unittest.TestCase):
 
         打包文件沒有 ZIP、沒有簽發下載網址，任務服務只被嘗試呼叫一次。保存的 log 是 worker 這次執行的紀錄，
         包含 worker 開始時記下的那一筆，也包含被節流之後才記下的那一筆，代表 log 是在標成失敗之後才保存的。
-        worker 沒有拋出例外：交給 Lambda 重試的話，重試都失敗後事件會被丟棄，打包會一直停在處理中。
+        worker 沒有拋出例外：交給 Lambda 重試的話，重試只會在認領時得到 already_claimed 而結束，打包要等到期限才會收斂成失敗。
         """
         backend = install_backend_fakes(self)
         seed_completed_job(backend)

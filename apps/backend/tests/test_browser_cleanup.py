@@ -8,14 +8,15 @@
 - 開啟文章頁面不記網址：同樣用假的 sync_playwright 直接呼叫 download_images_from_naver_blog，
   驗證 spec backend-photo-extraction 的「The extraction worker does not record the article URL」：
   開著 DEBUG_MODE，擷取 log 與標準輸出都不含文章網址，照片網址照常記錄
-- 清理與資源紀錄：經由 app.lambda_handler 送進擷取 worker 事件（擷取函式照舊換成替身），
-  檢查開始前就刪掉上次留下的檔案與行程、不在 Lambda 裡就不停止任何行程、
-  只在 Lambda 裡刪除系統暫存目錄的 core 檔，以及開始與結束各印一行資源紀錄
+- 清理與資源紀錄：經由 app.lambda_handler 送進擷取 worker 事件（除了特別註明的測試，擷取函式照舊換成替身），
+  檢查開始前先停止上次留下的行程、再刪掉它的檔案（刪除失敗會再試一次），不在 Lambda 裡就不停止任何行程、
+  不碰別的擷取的檔案，只在 Lambda 裡刪除系統暫存目錄的 core 檔並記下數量，以及開始與結束各印一行資源紀錄
 
 不碰真的行程與真的 /tmp：/proc 換成暫存目錄做的假目錄，停止行程的函式換成替身，系統暫存目錄換成測試自己的暫存目錄。假的 Playwright 放在 browser_fakes.py，與其他擷取測試共用。
 """
 
 import contextlib
+import errno
 import importlib
 import io
 import json
@@ -24,6 +25,7 @@ import resource
 import shutil
 import tempfile
 import unittest
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,19 +40,23 @@ import helper
 
 # 擷取模組要在 flow_wiring 匯入之後才取得：flow_wiring 經由 app 載入它，這裡只是取同一個模組，不會重複註冊 worker
 naver_module = importlib.import_module("extraction.naver")
+# 正式的擷取函式：install_backend_fakes 會把模組裡的它換成替身，要驗證 worker 真的啟動瀏覽器的測試再換回來
+REAL_EXTRACTION = naver_module.download_images_from_naver_blog
 
 # 測試用的部落格文章網址
 BLOG_URL = "https://blog.naver.com/user/1"
 # 擷取替身回報的圖片網址：只放一個，worker 的流程測試不在乎內容
 IMAGE_URL = "https://postfiles.pstatic.net/blog/1.jpg?type=w3840"
-# 這支測試使用的任務 ID
-JOB_ID = "cleanup-job"
+# 這支測試使用的任務 ID；認領與寫回結果只接受小寫 UUID
+JOB_ID = "00000000-0000-4000-8000-000000000041"
 # 固定時鐘的時間（UTC 秒），也是任務文件的 created_at
 NOW = 1_700_000_000
 # 一般任務的有效秒數：任務文件的 expires_at 是 created_at 再加這麼多秒
 JOB_LIFETIME_SECONDS = 300
-# 專用暫存目錄的名稱：位於系統暫存目錄底下
+# 在 Lambda 裡使用的專用暫存目錄的名稱：位於系統暫存目錄底下
 DEDICATED_DIR_NAME = "naver-extraction"
+# Lambda 以外，每次擷取自己建立的專用暫存目錄的名稱開頭，後面接隨機文字
+OWN_DEDICATED_DIR_PREFIX = "naver-extraction-"
 # 測試開始前先放進 TMPDIR 的哨兵值：擷取結束後 TMPDIR 必須恢復成它；它不是真的目錄，所以沒人該拿它來建檔案
 ORIGINAL_TMPDIR = "/sentinel/original-tmpdir"
 # 模擬在 Lambda 裡時，PLAYWRIGHT_BROWSERS_PATH 環境變數的值（與正式映像相同）
@@ -59,6 +65,8 @@ BROWSERS_PATH = "/ms-playwright"
 LAMBDA_FUNCTION_NAME = "photos"
 # 假 /proc 裡「上一次擷取留下的瀏覽器行程」的 pid
 LEFTOVER_PID = 424242
+# 假 /proc 裡「上一次擷取留下的另一個瀏覽器行程」的 pid
+OTHER_LEFTOVER_PID = 434343
 # 假 /proc 裡「與瀏覽器無關的行程」的 pid
 UNRELATED_PID = 313131
 # 假 /proc 裡「上一次擷取留下的 Playwright driver 行程」的 pid
@@ -85,14 +93,15 @@ RESOURCE_FIELDS = frozenset(
         "phase",
         "job_id",
         "removed_bytes",
+        "removed_core_dumps",
         "stopped_processes",
         "tmp_used_bytes",
         "tmp_free_bytes",
         "largest_tmp_entries",
     }
 )
-# 資源紀錄裡必須是整數（而且不能是布林值）的四個欄位
-INTEGER_FIELDS = ("removed_bytes", "stopped_processes", "tmp_used_bytes", "tmp_free_bytes")
+# 資源紀錄裡必須是整數（而且不能是布林值）的五個欄位
+INTEGER_FIELDS = ("removed_bytes", "removed_core_dumps", "stopped_processes", "tmp_used_bytes", "tmp_free_bytes")
 # largest_tmp_entries 最多列出幾筆
 LARGEST_ENTRY_LIMIT = 5
 # 「Start the browser without core dumps」測試先設定的 core 檔案大小 soft limit（位元組）：1 MiB
@@ -101,6 +110,10 @@ CORE_LIMIT_BYTES = 1_048_576
 CORE_DUMP_NAME = "core.chrome-headless.17"
 # 上面那個 core dump 檔案的大小（位元組）
 CORE_DUMP_BYTES = 8192
+# 擷取途中才寫出的 core dump 檔名
+LATE_CORE_DUMP_NAME = "core.chrome-headless.18"
+# 上一次擷取留在專用目錄裡的檔案的大小（位元組）
+LEFTOVER_FILE_BYTES = 4096
 # 系統暫存目錄裡一個名稱以 core. 開頭的資料夾：不是一般檔案，任何環境都不能刪
 CORE_DIR_NAME = "core.cache"
 # 上面那個資料夾裡唯一檔案的名稱
@@ -177,7 +190,7 @@ EXTRACTION_PATH_CASES = (
 
 @dataclass(frozen=True)
 class CoreDumpCleanupCase:
-    """範例表「core dump cleanup by environment」的一列：執行環境，以及擷取開始時應該剩下的項目與 removed_bytes"""
+    """範例表「core dump cleanup by environment」的一列：執行環境，以及擷取開始時應該剩下的項目與刪除的大小、數量"""
 
     # 子測試名稱
     name: str
@@ -187,6 +200,8 @@ class CoreDumpCleanupCase:
     entries_left: tuple[str, ...]
     # start 資源紀錄應該報出的 removed_bytes
     removed_bytes: int
+    # start 資源紀錄應該報出的 removed_core_dumps
+    removed_core_dumps: int
 
 
 # 範例表「core dump cleanup by environment」的全部兩列
@@ -197,6 +212,7 @@ CORE_DUMP_CLEANUP_CASES = (
         inside_lambda=True,
         entries_left=(CORE_DIR_NAME, NOTES_NAME),
         removed_bytes=CORE_DUMP_BYTES,
+        removed_core_dumps=1,
     ),
     # 不在 Lambda 裡：什麼都不刪，三個項目都留著
     CoreDumpCleanupCase(
@@ -204,6 +220,7 @@ CORE_DUMP_CLEANUP_CASES = (
         inside_lambda=False,
         entries_left=(CORE_DUMP_NAME, CORE_DIR_NAME, NOTES_NAME),
         removed_bytes=0,
+        removed_core_dumps=0,
     ),
 )
 
@@ -211,22 +228,22 @@ CORE_DUMP_CLEANUP_CASES = (
 class CloseBrowserOnEveryPathTest(unittest.TestCase):
     """用假的 sync_playwright 直接呼叫擷取函式，驗證瀏覽器在每條路徑都會關閉、暫存目錄與 TMPDIR 都處理乾淨"""
 
-    def assert_extraction_path(self, case: ExtractionPathCase, original_tmpdir: str | None):
+    def assert_extraction_path(self, case: ExtractionPathCase, original_tmpdir: str | None, inside_lambda: bool):
         """執行範例表的一列，依序檢查五件事
 
         1. 擷取結果符合這一列
         2. 瀏覽器剛好啟動一個，而且只關閉一次
-        3. 專用目錄在結束後不存在
-        4. driver 啟動當下的 TMPDIR 是專用目錄，而且那時它已經存在
+        3. driver 啟動當下的 TMPDIR 是專用目錄，而且那時它已經存在：在 Lambda 裡是固定的名稱，Lambda 以外後面接隨機文字
+        4. 專用目錄在結束後不存在
         5. 結束後 TMPDIR 已還原成開始前的值
 
         Args:
             case: 範例表的一列
             original_tmpdir: 擷取開始前的 TMPDIR；None 代表開始前沒有設定
+            inside_lambda: 是否模擬在 Lambda 裡（設定 AWS_LAMBDA_FUNCTION_NAME）
         """
         # 暫存目錄要在替換 tempfile.tempdir 與環境變數之前先建好，否則它會建在被替換的位置
         with tempfile.TemporaryDirectory() as tmp_root:
-            dedicated_dir = os.path.join(tmp_root, DEDICATED_DIR_NAME)
             fake = FakeSyncPlaywright(case.behavior)
             with (
                 mock.patch.object(tempfile, "tempdir", tmp_root),
@@ -237,12 +254,16 @@ class CloseBrowserOnEveryPathTest(unittest.TestCase):
                     os.environ.pop("TMPDIR", None)
                 else:
                     os.environ["TMPDIR"] = original_tmpdir
+                if inside_lambda:
+                    os.environ["AWS_LAMBDA_FUNCTION_NAME"] = LAMBDA_FUNCTION_NAME
+                else:
+                    os.environ.pop("AWS_LAMBDA_FUNCTION_NAME", None)
 
                 result = naver_module.download_images_from_naver_blog(BLOG_URL, JOB_ID)
 
                 # 要在環境變數還沒被 mock.patch.dict 還原之前讀，否則程式沒有還原 TMPDIR 的錯誤會被蓋掉
                 tmpdir_after = os.environ.get("TMPDIR")
-                dedicated_dir_exists_after = os.path.exists(dedicated_dir)
+                entries_after = os.listdir(tmp_root)
 
             # (1) 擷取結果符合這一列
             self.assertEqual(len(result.image_urls), case.expected_image_count, f"圖片網址數量不符，結果：{result}")
@@ -260,11 +281,17 @@ class CloseBrowserOnEveryPathTest(unittest.TestCase):
                 [1],
                 "應該只啟動一個瀏覽器，而且 browser.close() 剛好被呼叫一次",
             )
-            # (3) 專用目錄在結束後不存在
-            self.assertFalse(dedicated_dir_exists_after, "擷取結束後專用目錄應該已經刪除")
-            # (4) driver 啟動當下的 TMPDIR 是專用目錄，而且那時它已經存在
-            self.assertEqual(fake.tmpdir_at_start, [dedicated_dir], "driver 啟動當下的 TMPDIR 應該是專用目錄")
+            # (3) driver 啟動當下的 TMPDIR 是專用目錄，而且那時它已經存在
+            self.assertEqual(len(fake.tmpdir_at_start), 1, "driver 應該只啟動一次")
+            tmpdir_parent, tmpdir_name = os.path.split(fake.tmpdir_at_start[0])
+            self.assertEqual(tmpdir_parent, tmp_root, "專用目錄應該在系統暫存目錄底下")
+            if inside_lambda:
+                self.assertEqual(tmpdir_name, DEDICATED_DIR_NAME)
+            else:
+                self.assertRegex(tmpdir_name, f"^{OWN_DEDICATED_DIR_PREFIX}.+")
             self.assertEqual(fake.tmpdir_was_directory_at_start, [True], "driver 啟動當下專用目錄應該已經存在")
+            # (4) 專用目錄在結束後不存在：系統暫存目錄本來是空的，所以什麼都不該留下
+            self.assertEqual(entries_after, [], "擷取結束後專用目錄應該已經刪除")
             # (5) 結束後 TMPDIR 已還原成開始前的值（原本沒有就仍然沒有）
             self.assertEqual(tmpdir_after, original_tmpdir, "擷取結束後 TMPDIR 應該還原成開始前的值")
 
@@ -273,14 +300,15 @@ class CloseBrowserOnEveryPathTest(unittest.TestCase):
     def test_close_browser_on_every_path_out_of_extraction(self):
         """範例表五列各一個子測試：瀏覽器剛好關閉一次、專用目錄結束後不存在、TMPDIR 的處理正確
 
-        TMPDIR 的處理：driver 啟動當下是專用目錄，結束後還原成開始前的值。
+        TMPDIR 的處理：driver 啟動當下是專用目錄，結束後還原成開始前的值。專用目錄在 Lambda 裡外的名稱不同，所以每列各跑一次。
         另外多一個子測試：擷取開始前原本沒有 TMPDIR 時，結束後仍然沒有。
         """
         for case in EXTRACTION_PATH_CASES:
-            with self.subTest(case_name=case.name):
-                self.assert_extraction_path(case, ORIGINAL_TMPDIR)
+            for inside_lambda in (True, False):
+                with self.subTest(case_name=case.name, inside_lambda=inside_lambda):
+                    self.assert_extraction_path(case, ORIGINAL_TMPDIR, inside_lambda)
         with self.subTest(case_name="tmpdir_was_unset_before_extraction"):
-            self.assert_extraction_path(EXTRACTION_PATH_CASES[0], None)
+            self.assert_extraction_path(EXTRACTION_PATH_CASES[0], None, False)
 
     def test_extract_when_the_core_limit_cannot_be_set(self):
         """core 檔案大小的上限設定失敗：記進擷取 log，照常擷取到圖片網址，而且不嘗試還原沒有設定成功的上限"""
@@ -526,6 +554,174 @@ class CleanupFlowTest(unittest.TestCase):
         self.assertEqual(end_record["removed_bytes"], 0)
         self.assertFalse(os.path.exists(self.dedicated_dir))
 
+    def observe_dedicated_dir_at_start(self) -> dict[str, Any]:
+        """安排擷取開始（瀏覽器啟動）的當下記下專用目錄還在不在，回傳存放結果的 dict；擷取沒有開始時是空的"""
+        observed: dict[str, Any] = {}
+
+        def observe(blog_url: str):
+            """擷取開始的當下：記下專用目錄還在不在；worker 會吞掉這裡的例外，所以只記錄、不斷言"""
+            observed["dedicated_dir_exists"] = os.path.exists(self.dedicated_dir)
+
+        self.backend.extraction.before_call = observe
+        return observed
+
+    # spectra-scenario: backend-photo-extraction / 行程停止之前一直寫檔時仍刪得掉
+    # spectra-scenario: backend-photo-extraction / 行程停止之前一直寫檔時仍刪得掉 / 刪除的情況
+    def test_remove_the_dedicated_dir_that_a_leftover_process_keeps_writing_to(self):
+        """留下的行程還在寫檔時，刪除目錄會因為「目錄不是空的」而失敗：先停止行程再刪，仍失敗就再刪一次
+
+        刪除目錄的函式換成替身，依範例表的兩種情況決定要不要失敗；等待 0.1 秒那一步也換成替身，只檢查秒數。
+        """
+        real_rmtree = shutil.rmtree
+        # 行程停止之後，刪除專用目錄被呼叫過幾次
+        attempts_after_stop = 0
+
+        def fail_until_the_process_stops() -> bool:
+            """留下的行程被停止之前，每次刪除都失敗"""
+            return not self.stop_process.called
+
+        def fail_once_after_the_process_stops() -> bool:
+            """留下的行程被停止之前都失敗，停止之後的第一次也失敗"""
+            nonlocal attempts_after_stop
+            if not self.stop_process.called:
+                return True
+            attempts_after_stop += 1
+            return attempts_after_stop == 1
+
+        cases: tuple[tuple[str, Callable[[], bool], list[Any]], ...] = (
+            ("行程停止之前都失敗", fail_until_the_process_stops, []),
+            ("行程停止之後第一次仍失敗", fail_once_after_the_process_stops, [mock.call(0.1)]),
+        )
+        self.enter_lambda()
+        self.write_proc_entry(str(LEFTOVER_PID), LEFTOVER_CMDLINE)
+        for case_name, should_fail, expected_sleeps in cases:
+            with self.subTest(case_name=case_name):
+                attempts_after_stop = 0
+                self.stop_process.reset_mock()
+                self.seed_processing_job()
+                os.makedirs(self.dedicated_dir)
+                Path(self.dedicated_dir, "leftover.bin").write_bytes(b"x" * LEFTOVER_FILE_BYTES)
+                observed = self.observe_dedicated_dir_at_start()
+
+                def remove_tree(path: str, should_fail: Callable[[], bool] = should_fail):
+                    """刪除專用目錄時依這個子測試的情況失敗，其他目錄照常刪除"""
+                    if path == self.dedicated_dir and should_fail():
+                        raise OSError(errno.ENOTEMPTY, "目錄不是空的")
+                    real_rmtree(path)
+
+                with (
+                    mock.patch.object(self.browser_cleanup.shutil, "rmtree", remove_tree),
+                    mock.patch.object(self.browser_cleanup.time, "sleep") as sleep,
+                ):
+                    output = self.run_worker()
+
+                self.assertEqual(observed, {"dedicated_dir_exists": False})
+                start_record = self.resource_records(output)[0]
+                self.assertEqual(start_record["phase"], "start")
+                self.assertEqual(start_record["removed_bytes"], LEFTOVER_FILE_BYTES)
+                self.assertEqual(start_record["stopped_processes"], 1)
+                self.assertEqual(sleep.call_args_list, expected_sleeps)
+
+    def test_report_null_when_the_dedicated_dir_cannot_be_removed_twice(self):
+        """兩次刪除都失敗才算失敗：start 的 removed_bytes 是 null（core 檔也列不出來時），任務照樣完成
+
+        這是需求「Extraction worker leaves no browser files or processes behind」的補充，沒有對應的情境，所以不標 spectra-scenario。
+        """
+        self.enter_lambda()
+        os.makedirs(self.dedicated_dir)
+        failure = OSError(errno.ENOTEMPTY, "目錄不是空的")
+        with (
+            mock.patch.object(self.browser_cleanup.shutil, "rmtree", side_effect=failure) as remove_tree,
+            mock.patch.object(self.browser_cleanup.time, "sleep"),
+            mock.patch.object(self.browser_cleanup, "remove_core_dumps", side_effect=failure),
+        ):
+            output = self.run_worker()
+
+        # 開始與結束的清理各試兩次；擷取函式是替身，不會另外刪除
+        self.assertEqual(remove_tree.call_args_list, [mock.call(self.dedicated_dir)] * 4)
+        for record in self.resource_records(output):
+            self.assertEqual((record["removed_bytes"], record["removed_core_dumps"]), (None, None))
+        self.assert_job_completed()
+
+    def test_stop_no_more_processes_after_being_told_to_give_up(self):
+        """有兩個留下的行程，停止第一個之後被告知放棄：第二個不會被停止，也不寫任何 debug 訊息
+
+        擷取的逾時處理靠它放棄剩下的步驟（見 test_extraction_deadline.py）：那時看到的可能是下一次呼叫的瀏覽器。
+        """
+        self.enter_lambda()
+        self.write_proc_entry(str(LEFTOVER_PID), LEFTOVER_CMDLINE)
+        self.write_proc_entry(str(OTHER_LEFTOVER_PID), LEFTOVER_CMDLINE)
+        failures: tuple[tuple[str, Exception | None, int], ...] = (
+            ("第一個停止成功", None, 1),
+            ("第一個停止失敗", PermissionError("測試用的失敗"), 0),
+        )
+        for case_name, failure, expected_count in failures:
+            with self.subTest(case_name=case_name):
+                self.stop_process.reset_mock()
+                self.stop_process.side_effect = failure
+                helper.clear_logs()
+                self.addCleanup(helper.clear_logs)
+
+                stopped_count = self.browser_cleanup.stop_leftover_browsers(
+                    should_continue=lambda: not self.stop_process.called
+                )
+
+                self.assertEqual(self.stop_process.call_count, 1)
+                self.assertEqual(stopped_count, expected_count)
+                self.assertEqual(helper.get_logs(), [])
+
+    # spectra-scenario: backend-photo-extraction / 擷取途中寫出的 core 檔記在 end
+    def test_report_the_core_dump_written_during_the_extraction_at_the_end(self):
+        """在 Lambda 裡：擷取途中才寫出一個 core 檔，start 的 removed_core_dumps 是 0、end 是 1，看得出擷取仍會寫出 core dump"""
+        self.enter_lambda()
+        late_core_dump = Path(self.tmp_root, LATE_CORE_DUMP_NAME)
+        self.backend.extraction.before_call = lambda blog_url: late_core_dump.write_bytes(b"c" * CORE_DUMP_BYTES)
+
+        output = self.run_worker()
+
+        records = self.resource_records(output)
+        self.assertEqual(
+            [(record["phase"], record["removed_core_dumps"], record["removed_bytes"]) for record in records],
+            [("start", 0, 0), ("end", 1, CORE_DUMP_BYTES)],
+        )
+        self.assertFalse(late_core_dump.exists())
+
+    # spectra-scenario: backend-photo-extraction / 不在 Lambda 裡時不碰別的擷取的檔案
+    def test_leave_the_files_of_other_extractions_outside_lambda(self):
+        """不在 Lambda 裡：連續兩次擷取各用自己的目錄、只刪自己的，也不把系統暫存目錄的檔名寫進紀錄與保存的 log
+
+        這裡執行正式的擷取函式，只有瀏覽器是假的，才看得到每次啟動瀏覽器用的 TMPDIR。
+        """
+        self.assertNotIn("AWS_LAMBDA_FUNCTION_NAME", os.environ)
+        files_of_others = [
+            Path(self.tmp_root, "naver-extraction", "other.bin"),
+            Path(self.tmp_root, "naver-extraction-other", "other.bin"),
+            Path(self.tmp_root, "private-notes.txt"),
+        ]
+        for path in files_of_others:
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"x")
+        entries_before = sorted(os.listdir(self.tmp_root))
+        fake = FakeSyncPlaywright(EXTRACTION_PATH_CASES[0].behavior)
+        self.enterContext(mock.patch.object(naver_module, "download_images_from_naver_blog", REAL_EXTRACTION))
+        self.enterContext(mock.patch.object(naver_module, "sync_playwright", fake))
+
+        for _ in range(2):
+            self.seed_processing_job()
+            output = self.run_worker()
+
+            self.assertEqual([record["largest_tmp_entries"] for record in self.resource_records(output)], [[], []])
+            stored_log = self.backend.s3.read_bytes(f"jobs/{JOB_ID}/{JOB_ID}_logs.json").decode("utf-8")
+            self.assertNotIn("private-notes.txt", stored_log)
+            # 擷取之後，自己的目錄已經刪除，別人的三個檔案都還在
+            self.assertEqual(sorted(os.listdir(self.tmp_root)), entries_before)
+            self.assertEqual([path.exists() for path in files_of_others], [True, True, True])
+
+        self.assertEqual(len(fake.tmpdir_at_start), 2)
+        self.assertEqual(len(set(fake.tmpdir_at_start)), 2, "兩次擷取應該各用自己的目錄")
+        for tmpdir in fake.tmpdir_at_start:
+            self.assertRegex(os.path.basename(tmpdir), f"^{OWN_DEDICATED_DIR_PREFIX}.+")
+
     # spectra-scenario: backend-photo-extraction / Stop no process outside Lambda
     def test_stop_no_process_outside_lambda(self):
         """不在 Lambda 裡時，命令列提到瀏覽器目錄的行程不會被停止，start 與 end 的 stopped_processes 都是 0
@@ -549,8 +745,9 @@ class CleanupFlowTest(unittest.TestCase):
     def test_report_resources_at_start_and_end_of_extraction(self):
         """標準輸出剛好兩行 extraction_resources：start 在前、end 在後，欄位齊全
 
-        最大的暫存項目最多 5 筆，依大小由大到小，而且是事先放進去的 6 個項目裡最大的 5 個。
+        最大的暫存項目最多 5 筆，依大小由大到小，而且是事先放進去的 6 個項目裡最大的 5 個；只有在 Lambda 裡才會列出，所以先模擬 Lambda。
         """
+        self.enter_lambda()
         self.assertIsNone(os.environ.get("DEBUG_MODE"))
         expected_largest = self.create_tmp_entries()
         # 專用目錄裡放一個比其他項目都大的檔案：清理會先刪掉它，量測在清理之後，所以它不會出現在最大項目的清單裡
@@ -641,12 +838,13 @@ class CleanupFlowTest(unittest.TestCase):
         core_dump = Path(self.tmp_root, CORE_DUMP_NAME)
         core_dump.write_bytes(b"c" * CORE_DUMP_BYTES)
         failure = OSError("測試用的失敗")
-        with mock.patch.object(self.browser_cleanup, "remove_dedicated_dir", side_effect=failure):
+        with mock.patch.object(self.browser_cleanup, "remove_leftover_dedicated_directory", side_effect=failure):
             output = self.run_worker()
 
         records = self.resource_records(output)
         self.assertEqual([record["phase"] for record in records], ["start", "end"])
         self.assertEqual([record["removed_bytes"] for record in records], [CORE_DUMP_BYTES, 0])
+        self.assertEqual([record["removed_core_dumps"] for record in records], [1, 0])
         self.assertFalse(core_dump.exists())
         self.assert_job_completed()
 
@@ -676,7 +874,7 @@ class CleanupFlowTest(unittest.TestCase):
         """只在 Lambda 裡刪除系統暫存目錄第一層的 core. 一般檔案，資料夾與其他檔案不動；Lambda 以外什麼都不刪
 
         範例表每列一個子測試，每列都從乾淨的系統暫存目錄與處理中的任務開始。
-        擷取開始時（before_call）觀察系統暫存目錄第一層（專用目錄除外）剩下哪些項目，並檢查 start 紀錄的 removed_bytes。
+        擷取開始時（before_call）觀察系統暫存目錄第一層（專用目錄除外）剩下哪些項目，並檢查 start 紀錄的大小與數量。
         """
         # 擷取開始的當下記下外部狀態；worker 會吞掉擷取替身的例外，所以這裡只記錄，不斷言。每個子測試開始時清空
         observed: dict[str, Any] = {}
@@ -709,8 +907,9 @@ class CleanupFlowTest(unittest.TestCase):
                 self.assertEqual([record["phase"] for record in records], ["start", "end"])
                 start_record, end_record = records
                 self.assertEqual(start_record["removed_bytes"], case.removed_bytes)
+                self.assertEqual(start_record["removed_core_dumps"], case.removed_core_dumps)
                 # 開始前的清理已經處理完，擷取替身又沒有放新的 core 檔，所以結束時沒有東西可刪
-                self.assertEqual(end_record["removed_bytes"], 0)
+                self.assertEqual((end_record["removed_bytes"], end_record["removed_core_dumps"]), (0, 0))
                 # 資料夾與一般檔案兩個環境都不能動，連資料夾裡的檔案也還在
                 self.assertTrue(os.path.isfile(os.path.join(self.tmp_root, CORE_DIR_NAME, CORE_DIR_FILE_NAME)))
                 self.assertTrue(os.path.isfile(os.path.join(self.tmp_root, NOTES_NAME)))

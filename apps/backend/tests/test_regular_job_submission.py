@@ -1370,17 +1370,15 @@ class DispatchOutcomeTests(SubmissionTestCase):
         self.assertNotIn("訊息不該進紀錄", output)
 
     def test_treat_a_status_code_other_than_202_as_an_unknown_outcome(self):
-        """Lambda 回了 200 而不是 202（不是約定的回應）：結果不明，回 503，任務維持處理中"""
+        """Lambda 回了 200 而不是 202（不是約定的回應）：結果不明，回 503，任務維持處理中；這不是 AWS 錯誤，紀錄沒有錯誤代碼與狀態碼"""
         with mock.patch.object(self.backend.lambda_client, "invoke", return_value={"StatusCode": 200}) as invoke:
             response, output = self.submit(valid_event())
 
         self.assert_response(response, 503, {"error": SERVICE_BUSY_MESSAGE})
         self.assertEqual(invoke.call_count, 1)
         self.assertEqual(self.backend.s3.read_json(job_key()), new_job())
-        [failure] = self.printed_entries(output, DISPATCH_FAILURE_EVENT)
-        self.assertEqual(failure["failure_kind"], "outcome_unknown")
-        self.assertEqual(failure["error_type"], "ServiceCallFailure")
-        self.assertEqual(self.printed_entries(output, SUBMIT_REJECTED_EVENT), [])
+        failure = dispatch_failure_entry("outcome_unknown", "ServiceCallFailure")
+        self.assert_log_lines(output, submit_rejected=[], dispatch_failure=[failure])
 
     def test_answer_accepted_when_a_worker_claimed_the_job_while_the_dispatch_was_rejected(self):
         """派送被確定拒絕，但 reject_dispatch 重讀時發現 worker 已經認領：任務不標成失敗，回 202；dispatch_failure 照樣印"""

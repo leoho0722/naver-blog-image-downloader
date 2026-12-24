@@ -102,7 +102,7 @@ class DispatchFailure:
     error_type: str
     # Lambda 服務回的 AWS 錯誤代碼；失敗不是來自 AWS 的錯誤，或代碼沒通過檢查時是 None
     error_code: str | None = None
-    # Lambda 服務回的 HTTP 狀態碼；沒有時是 None
+    # AWS 錯誤帶的 HTTP 狀態碼；不是 AWS 錯誤時是 None，包括 Lambda 以 202 以外的狀態碼回應派送
     error_http_status: int | None = None
 
 

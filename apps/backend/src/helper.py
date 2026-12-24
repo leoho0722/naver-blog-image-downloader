@@ -56,6 +56,8 @@ def log_event(entry: dict) -> None:
     標準輸出是 UTF-8 編碼，遇到這種字元時 print 會拋出 UnicodeEncodeError；印紀錄不應該因為內容出錯，
     否則呼叫它的程式（例如 workers.dispatch 忽略事件時）也會跟著失敗。跳脫後整行仍是合法 JSON，
     json.loads 解回的內容與傳入的 entry 相同；中文、韓文等其他字元照舊原樣印出。
+    唯一的例外是值裡有「高位代理字元緊接著低位代理字元」這樣的兩個字元（例如 \\ud83d 接 \\ude00）：
+    JSON 把連在一起的這一對跳脫讀成一個字元，所以解回的是合成後的那一個字元（😀），不是原本的兩個。
     收進 log list 的仍是原本的值，不是跳脫後的文字。
 
     Args:
