@@ -225,6 +225,25 @@ describe("HomePage", () => {
     expect(privacyLink).toHaveAttribute("href", "/privacy");
   });
 
+  it.each([true, false])(
+    "分頁標題使用目前語系的網站名稱（看過歡迎卡：%s）",
+    (seen) => {
+      mockHasSeenOnboarding = seen;
+      document.title = "STATIC_TITLE";
+      render(<HomePage />);
+
+      expect(document.title).toBe("appTitle");
+    },
+  );
+
+  it("下載器標題是頁面唯一的第一層標題", () => {
+    render(<HomePage />);
+
+    expect(
+      screen.getAllByRole("heading", { level: 1 }).map((h) => h.textContent),
+    ).toEqual(["blogInputTitle"]);
+  });
+
   it("擷取進行中仍顯示介紹區塊", () => {
     useBlogInputStore.setState({ fetchPhase: "processing" });
     render(<HomePage />);

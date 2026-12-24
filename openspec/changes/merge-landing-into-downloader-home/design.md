@@ -33,7 +33,7 @@
 
 ### 介紹內容改成首頁的區塊元件
 
-`LandingPage` 的內容搬到 `components/intro/IntroSection.tsx`，由 `HomePage` 顯示在下載器之後，再接 `IntroFooter`。標題從 `h1` 改成 `h2`，因為它不再是頁面的主標題；移除主要按鈕與 `intro.root.cta`；分頁標題沿用 `index.html` 的「Naver Blog 照片下載器」，不再由介紹內容改寫。
+`LandingPage` 的內容搬到 `components/intro/IntroSection.tsx`，由 `HomePage` 顯示在下載器之後，再接 `IntroFooter`。標題從 `h1` 改成 `h2`，因為它不再是頁面的主標題；移除主要按鈕與 `intro.root.cta`；下載器的標題改成 `h1`，讓首頁仍有主標題；分頁標題改由 `HomePage` 以 `appTitle` 設定，跟著語系切換。
 
 區塊放在 `HomePage` 而不是 `AppLayout`，相簿才不會出現介紹內容，頁尾也不會和相簿底部固定的選取工具列重疊。
 
@@ -59,7 +59,7 @@
 
 ### 404 頁面離開時還原分頁標題
 
-首頁不再自己設定分頁標題，所以 404 頁面改用 `usePageMeta`，離開時還原；否則按「回首頁」後，分頁標題仍是 404。說明文字也從「選擇繼續的方向」改成回首頁，因為只剩一顆按鈕。
+相簿不設定分頁標題，沿用 `index.html` 的標題，所以 404 頁面改用 `usePageMeta`，離開時還原，不會把 404 的標題留給其他頁面。說明文字也從「選擇繼續的方向」改成回首頁，因為只剩一顆按鈕。
 
 ## Implementation Contract
 
@@ -76,7 +76,7 @@
 
 版號：`apps/web/package.json` 從 1.11.0 升到 1.12.0（使用者可見的行為變更）。
 
-驗收：`apps/web` 的 Vitest、ESLint、格式檢查與型別檢查通過；本機因缺少 LeoKit 跑不了的測試與建置由 CI 執行；部署後以 Chrome 確認正式網站。
+驗收：`apps/web` 的 Vitest、格式檢查與型別檢查通過；本機因缺少 LeoKit 跑不了的測試與建置由 CI 執行；部署後以 Chrome 確認正式網站。
 
 範圍外：`infra/`、後端與 `.github/` 都不改。
 

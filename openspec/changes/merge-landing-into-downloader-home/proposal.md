@@ -43,6 +43,8 @@
     - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
     - apps/web/package.json
     - openspec/specs/web-landing/spec.md
+    - openspec/specs/web-legacy-redirects/spec.md
+    - README.md
   - New:
     - apps/web/src/components/intro/IntroSection.tsx
     - apps/web/src/components/layout/ScrollToTopOutlet.tsx

@@ -8,6 +8,7 @@ import IntroFooter from "../components/intro/IntroFooter";
 import IntroSection from "../components/intro/IntroSection";
 import OnboardingCard from "../components/onboarding/OnboardingCard";
 import { useClipboard } from "../lib/hooks/use-clipboard";
+import { usePageMeta } from "../lib/hooks/use-page-meta";
 import { useBlogInputStore } from "../lib/stores/use-blog-input-store";
 import { useSettingsStore } from "../lib/stores/use-settings-store";
 
@@ -31,6 +32,9 @@ export default function HomePage() {
       reset();
     }
   }, [fetchPhase, fetchResult, jobId, navigate, reset]);
+
+  // index.html 的標題固定是中文，這裡換成目前語系的網站名稱
+  usePageMeta(t("appTitle"));
 
   useClipboard({
     onNaverUrlDetected: (url) => setUrl(url),
@@ -56,12 +60,12 @@ export default function HomePage() {
             <span className="h-[7px] w-[7px] rounded-full bg-[var(--color-secondary)]" />
             <span className="h-3 w-3 rounded-full bg-[#a5788f]" />
           </div>
-          <h2
+          <h1
             className="animate-fade-in-up stagger-1 mb-3.5 text-center text-[32px] leading-tight tracking-tight sm:text-4xl"
             style={{ fontFamily: "var(--font-display)", fontWeight: 700 }}
           >
             {t("blogInputTitle")}
-          </h2>
+          </h1>
           <p className="animate-fade-in-up stagger-2 mb-9 text-center text-[15px] leading-relaxed text-[var(--color-on-surface-variant)]">
             {t("blogInputSubtitle")}
           </p>

@@ -5,11 +5,11 @@
 
 ## 2. 收尾檢查
 
-- [x] 2.1 [after: 1.2] 完成需求「Build-time app version injection」在新路徑的顯示，把 `apps/web/package.json` 升到 1.12.0；驗證：`apps/web` 的全部 Vitest、ESLint、格式檢查與型別檢查通過，只因本機缺少 LeoKit 而失敗的項目由 CI 確認。
+- [x] 2.1 [after: 1.2] 完成需求「Build-time app version injection」在新路徑的顯示，把 `apps/web/package.json` 升到 1.12.0；驗證：`apps/web` 的全部 Vitest、格式檢查與型別檢查通過，只因本機缺少 LeoKit 而失敗的項目由 CI 確認。
 - [x] 2.2 [after: 1.2] 以本機 dev server 與 Chrome 確認需求「Landing page theme and responsive design」：首頁的下載器、介紹區塊與頁尾，以及 404 頁面，在桌面與 375 像素寬、亮色與暗色主題都沒有重疊或左右捲動；驗證：檢查每種組合的截圖，畫面因缺少 LeoKit 無法在本機顯示時，改在 3.2 確認並記下原因。
   - spectra-exclude: web-landing / Dark theme applies M3 tokens | 只能以實際瀏覽器的畫面確認顏色與版面
   - spectra-exclude: web-landing / Narrow viewport stacks feature cards | 只能以實際瀏覽器的畫面確認顏色與版面
-- [x] 2.3 [after: 1.2] `openspec/specs/web-landing/spec.md` 的 Purpose 寫明介紹內容是首頁 `/` 下載器下方的區塊，不再提到獨立頁面與主要按鈕；驗證：檢查 Purpose 內容和 delta spec 一致。Purpose 不在 delta spec 的範圍，封存時不會自動更新。
+- [x] 2.3 [after: 1.2] `openspec/specs/web-legacy-redirects/spec.md` 的 Purpose 寫明所有舊路徑都轉到 `/`，`openspec/specs/web-landing/spec.md` 的 Purpose 寫明介紹內容是首頁 `/` 下載器下方的區塊，不再提到獨立頁面與主要按鈕；驗證：檢查 Purpose 內容和 delta spec 一致。Purpose 不在 delta spec 的範圍，封存時不會自動更新。
 
 ## 3. 部署與確認
 
