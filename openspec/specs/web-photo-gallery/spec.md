@@ -289,39 +289,39 @@ tests:
 ---
 ### Requirement: Empty gallery state
 
-The gallery SHALL display a centered message when no photos are available. A successfully completed fetch with an empty photo list SHALL open the gallery and show the localized empty state without download actions. Opening the gallery without an available result for the requested article SHALL return to the blog input. A failed fetch SHALL show its error on the blog input and SHALL NOT open the empty gallery.
+沒有照片可以顯示時，相簿 SHALL 在畫面中央顯示訊息。擷取成功但照片清單是空的時，SHALL 開啟相簿並顯示翻譯過的空白狀態，不提供下載操作。開啟相簿時沒有該文章的結果，SHALL 回到輸入網址的頁面。擷取失敗時，SHALL 在輸入網址的頁面顯示錯誤，SHALL NOT 開啟空白的相簿。
 
 #### Scenario: No photos returned from fetch
 
-- **WHEN** the gallery page loads with an empty photos array from a completed fetch
-- **THEN** a centered localized "No photos" message is displayed and download actions are unavailable
+- **WHEN** 相簿以已完成擷取的空照片清單開啟
+- **THEN** 畫面中央顯示翻譯過的「沒有照片」訊息，而且沒有下載操作
 
 #### Scenario: Open the gallery without a result
 
-- **WHEN** the user opens a gallery URL without a result for that article
-- **THEN** the Web app returns to the blog input
+- **WHEN** 使用者開啟相簿網址，但沒有該文章的結果
+- **THEN** 網站回到輸入網址的頁面
 
 ##### Example: Open a gallery URL in a fresh tab
 
-- **GIVEN** the tab has no result for `sample-post`
-- **WHEN** the user opens `/app/gallery/sample-post`
-- **THEN** the Web app returns to `/app`
+- **GIVEN** 分頁裡沒有 `sample-post` 的結果
+- **WHEN** 使用者開啟 `/gallery/sample-post`
+- **THEN** 網站回到 `/`
 
 #### Scenario: Show a failed read on the blog input
 
-- **WHEN** the user submits an article and extraction reports failure
-- **THEN** the Web app stays on the blog input and displays the extraction error
+- **WHEN** 使用者送出文章，而擷取回報失敗
+- **THEN** 網站停在輸入網址的頁面，並顯示擷取錯誤
 
 ##### Example: Display the failed task error
 
-- **GIVEN** the user has submitted a public article with the AI switch enabled
-- **WHEN** the status response contains `status: "failed"` and `result.errors: ["無法讀取文章"]`
-- **THEN** the blog input displays `無法讀取文章`
+- **GIVEN** 使用者開啟 AI 開關並送出一篇公開文章
+- **WHEN** 狀態回應有 `status: "failed"` 與 `result.errors: ["無法讀取文章"]`
+- **THEN** 輸入網址的頁面顯示 `無法讀取文章`
 
 
 <!-- @trace
-source: add-go-agent-photo-parser
-updated: 2026-12-01
+source: merge-landing-into-downloader-home
+updated: 2026-12-25
 code:
   - .devcontainer/devcontainer.json
   - .github/workflows/backend-ci.yml
@@ -334,18 +334,13 @@ code:
   - apps/backend-go/candidates.go
   - apps/backend-go/go.mod
   - apps/backend-go/go.sum
-  - apps/backend-go/job_store.go
   - apps/backend-go/main.go
   - apps/backend-go/observability.go
   - apps/backend-go/parser.go
   - apps/backend-go/secret.go
-  - apps/backend-go/submit.go
   - apps/backend-go/testdata/naver_smarteditor_mobile.html
   - apps/backend-go/worker.go
   - apps/backend/pyproject.toml
-  - apps/backend/src/job_store/base.py
-  - apps/backend/src/job_store/job.py
-  - apps/backend/src/routes/photos.py
   - apps/web/.env.example
   - apps/web/.npmrc
   - apps/web/leokit-scope-plugin.ts
@@ -354,6 +349,13 @@ code:
   - apps/web/src/components/blog-input/LeoKitBlogControls.tsx
   - apps/web/src/components/blog-input/leokit-blog-controls.css
   - apps/web/src/components/download/DownloadProgress.tsx
+  - apps/web/src/components/intro/FeatureCard.tsx
+  - apps/web/src/components/intro/IntroFooter.tsx
+  - apps/web/src/components/intro/IntroNav.tsx
+  - apps/web/src/components/intro/IntroSection.tsx
+  - apps/web/src/components/layout/AppLayout.tsx
+  - apps/web/src/components/layout/PublicLayout.tsx
+  - apps/web/src/components/layout/ScrollToTopOutlet.tsx
   - apps/web/src/lib/api/client.ts
   - apps/web/src/lib/api/photos.ts
   - apps/web/src/lib/config/api.ts
@@ -361,14 +363,16 @@ code:
   - apps/web/src/lib/i18n/messages/ja.json
   - apps/web/src/lib/i18n/messages/ko.json
   - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/services/blog-id.ts
   - apps/web/src/lib/stores/use-blog-input-store.ts
   - apps/web/src/lib/stores/use-download-store.ts
   - apps/web/src/pages/GalleryPage.tsx
+  - apps/web/src/pages/HomePage.tsx
+  - apps/web/src/pages/NotFoundPage.tsx
+  - apps/web/src/routes.tsx
   - apps/web/src/vite-env.d.ts
   - apps/web/vite.config.ts
   - infra/README.md
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
 tests:
   - apps/backend-go/candidates_test.go
   - apps/backend-go/infra_contract_test.go
@@ -376,18 +380,20 @@ tests:
   - apps/backend-go/observability_test.go
   - apps/backend-go/parser_test.go
   - apps/backend-go/secret_test.go
-  - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
-  - apps/backend/tests/fixtures/ai-photo-jobs.json
   - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
   - apps/web/src/__tests__/build/leokit-scope-plugin.test.ts
   - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
+  - apps/web/src/__tests__/components/intro/IntroSection.test.tsx
+  - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
   - apps/web/src/__tests__/pages/GalleryPage.test.tsx
   - apps/web/src/__tests__/pages/HomePage.test.tsx
+  - apps/web/src/__tests__/routes.test.tsx
 -->
 
 ---

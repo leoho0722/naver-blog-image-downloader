@@ -42,365 +42,101 @@ tests:
 ---
 ### Requirement: React Router v7 routing with two routes
 
-The app SHALL use React Router v7 with `createBrowserRouter`. Routes SHALL be organized under two layout components: `PublicLayout` (for the landing, privacy-policy, and not-found pages) and `AppLayout` (for the Web SPA). The router's `basename` SHALL be set to `import.meta.env.BASE_URL` so route paths automatically track the deployment base path.
+網站 SHALL 使用 React Router v7 的 `createBrowserRouter`。路由 SHALL 分在兩個版面元件底下：`PublicLayout` 放隱私權政策與 404 頁面，`AppLayout` 放首頁（下載器與介紹內容）與相簿。路由器的 `basename` SHALL 是 `import.meta.env.BASE_URL`，讓路徑自動跟著部署的路徑前綴。
 
-The routable paths SHALL be:
+可以開啟的路徑 SHALL 是：
 
-- `/` — renders `LandingPage` within `PublicLayout`
-- `/privacy` — renders `PrivacyPolicyPage` within `PublicLayout`
-- `/app` — renders `HomePage` within `AppLayout`
-- `/app/gallery/:blogId` — renders `GalleryPage` within `AppLayout`
+- `/`：在 `AppLayout` 裡顯示 `HomePage`
+- `/gallery/:blogId`：在 `AppLayout` 裡顯示 `GalleryPage`
+- `/privacy`：在 `PublicLayout` 裡顯示 `PrivacyPolicyPage`
 
-Unmatched routes SHALL render `NotFoundPage` within `PublicLayout` via a `*` catch-all.
+不符合任何路由的路徑 SHALL 由 `*` 路由在 `PublicLayout` 裡顯示 `NotFoundPage`。
 
-No route SHALL exist under an `/intro/` prefix, and no route SHALL render `IntroRootPage`, `IntroWebPage`, or `IntroMobilePage`; those components are deleted.
+`web-legacy-redirects` 列出的舊路徑（例如 `/app` 與 `/intro/web`）SHALL 只有轉址，不顯示任何頁面；沒有列出的路徑仍由 `*` 路由處理。`LandingPage`、`IntroRootPage`、`IntroWebPage` 與 `IntroMobilePage` SHALL NOT 存在。
 
-Legacy redirect routes SHALL also be defined (see the `web-legacy-redirects` capability for details).
-
-#### Scenario: Navigate to root landing page
-
-- **WHEN** user navigates to `/`
-- **THEN** the `LandingPage` component is rendered within `PublicLayout`
-
-#### Scenario: Navigate to privacy policy page
-
-- **WHEN** user navigates to `/privacy`
-- **THEN** the `PrivacyPolicyPage` component is rendered within `PublicLayout`
+舊路徑的轉址 SHALL 依 `web-legacy-redirects` 的規定定義。
 
 #### Scenario: Navigate to web app home
 
-- **WHEN** user navigates to `/app`
-- **THEN** the `HomePage` component is rendered within `AppLayout`
+- **WHEN** 使用者開啟 `/`
+- **THEN** `AppLayout` 裡顯示 `HomePage`
+
+#### Scenario: Navigate to privacy policy page
+
+- **WHEN** 使用者開啟 `/privacy`
+- **THEN** `PublicLayout` 裡顯示 `PrivacyPolicyPage`
 
 #### Scenario: Navigate to gallery with blogId after in-app fetch
 
-- **WHEN** the user has just fetched photos via `HomePage` (so `GalleryStore` holds the photos array for `blogId="abc123def456"`) and `HomePage` calls `navigate("/app/gallery/abc123def456", { state: { fetchResult, jobId } })`
-- **THEN** the `GalleryPage` component is rendered within `AppLayout` with `blogId` param value `abc123def456` and displays the photos from store
+- **GIVEN** 使用者在 `HomePage` 剛擷取完 `blogId` 是 `abc123def456` 的文章
+- **WHEN** `HomePage` 呼叫 `navigate("/gallery/abc123def456", { state: { fetchResult, jobId } })`
+- **THEN** `AppLayout` 裡顯示 `GalleryPage`，並列出這篇文章的照片
 
 #### Scenario: Direct deep-link to gallery without state
 
-- **WHEN** the user opens `/app/gallery/abc123def456` directly (reload, external link, or cold start) with no photos in `GalleryStore`
-- **THEN** the `GalleryPage` component mounts, detects the empty state, and immediately calls `navigate("/app")` as a fallback; the user lands on `HomePage` where they can paste a URL to fetch photos. Cold-start deep linking is NOT supported in this spec; see `web-legacy-redirects` for the matching redirect rule
+- **GIVEN** 分頁裡沒有任何擷取結果
+- **WHEN** 使用者直接開啟 `/gallery/abc123def456`（重新整理、外部連結或新分頁）
+- **THEN** `GalleryPage` 發現沒有結果，立即導到 `/`，使用者可以在 `HomePage` 重新貼上網址
 
 #### Scenario: Navigate to a removed intro path
 
-- **WHEN** user navigates to `/intro/web` or `/intro/mobile`
-- **THEN** the route matches a legacy redirect and the browser navigates to `/` via `replace`; `NotFoundPage` is NOT rendered
+- **WHEN** 使用者開啟 `/intro/web` 或 `/intro/mobile`
+- **THEN** 瀏覽器以 `replace` 轉到 `/`，不顯示 `NotFoundPage`
 
 #### Scenario: Navigate to unknown route
 
-- **WHEN** user navigates to `/something-that-does-not-exist`
-- **THEN** the `NotFoundPage` component is rendered within `PublicLayout`
+- **WHEN** 使用者開啟 `/something-that-does-not-exist`
+- **THEN** `PublicLayout` 裡顯示 `NotFoundPage`
 
 #### Scenario: Router basename tracks Vite base path
 
-- **WHEN** `VITE_BASE_PATH` is set to `/naver-blog-image-downloader/` at build time
-- **THEN** `createBrowserRouter` uses `basename: "/naver-blog-image-downloader/"` and all route paths are resolved relative to that base
+- **WHEN** 建置時的 `VITE_BASE_PATH` 是 `/naver-blog-image-downloader/`
+- **THEN** `createBrowserRouter` 使用 `basename: "/naver-blog-image-downloader/"`，所有路由都以這個前綴解析
 
 
 <!-- @trace
-source: remove-mobile-app-flatten-web-routes
-updated: 2026-08-31
+source: merge-landing-into-downloader-home
+updated: 2026-12-25
 code:
-  - apps/mobile/.claude/settings.json
-  - .agents/skills/spectra-drift/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-40x40@2x.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-60x60@2x.png
-  - apps/mobile/lib/data/models/dtos/photo_download_response.dart
-  - apps/mobile/lib/ui/photo_detail/widgets/photo_detail_view.dart
-  - apps/mobile/scripts/screenshot_matrix.json
-  - .github/workflows/mobile-cd.yml
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/routes.tsx
-  - apps/mobile/ios/Runner/Configurations/Info.plist
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-29x29@2x.png
-  - apps/mobile/lib/screenshot/screenshot_scenarios.dart
-  - apps/web/src/pages/HomePage.tsx
-  - apps/mobile/ios/Podfile
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/ZoomableImageView.swift
-  - apps/mobile/l10n.yaml
-  - apps/mobile/lib/amplifyconfiguration.dart
-  - apps/mobile/ios/Runner/Services/PhotoService.swift
-  - apps/mobile/android/app/src/main/res/mipmap-hdpi/ic_launcher.png
-  - apps/mobile/lib/ui/core/app_error.dart
-  - apps/mobile/.claude/skills/store-assets/frames/.gitkeep
-  - apps/mobile/android/gradle.properties
-  - apps/mobile/README.md
-  - apps/mobile/lib/data/services/photo_service.dart
-  - apps/web/src/components/intro/FeatureCard.tsx
-  - apps/web/src/components/intro/ScreenshotCarousel.tsx
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-76x76@2x.png
-  - apps/mobile/android/app/src/main/res/values-night/styles.xml
-  - apps/mobile/lib/data/services/whats_new_data_source.dart
-  - apps/mobile/.claude/skills/store-assets/SKILL.md
-  - apps/mobile/assets/samples/sample_photo_03.jpg
-  - apps/mobile/ios/RunnerTests/PhotoFileInfoTests.swift
-  - .agents/skills/spectra-commit/SKILL.md
-  - apps/mobile/.claude/skills/spectra-audit/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-20x20@3x.png
-  - apps/mobile/lib/l10n/app_localizations_ko.dart
-  - apps/web/src/pages/intro/IntroWebPage.tsx
-  - apps/mobile/ios/Runner/Applications/AppDelegate.swift
-  - apps/mobile/ios/Runner/Applications/Channels/Features/GalleryChannel.swift
-  - apps/mobile/ios/Runner/Features/Base.lproj/LaunchScreen.storyboard
-  - apps/mobile/lib/data/services/auth_service.dart
-  - apps/mobile/lib/ui/photo_gallery/widgets/photo_gallery_view.dart
-  - apps/mobile/lib/app.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/channels/features/GalleryChannel.kt
-  - apps/web/public/intro/mobile/setting_view_ios_snapshot.png
-  - apps/mobile/.claude/skills/spectra-debug/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-20x20@2x.png
-  - apps/mobile/lib/config/whats_new_icon_resolver.dart
-  - apps/mobile/lib/data/services/photo_viewer_service.dart
-  - apps/mobile/lib/data/repositories/cache_repository.dart
-  - apps/mobile/CLAUDE.md
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/MainActivity.kt
-  - apps/mobile/lib/data/services/api_service.dart
-  - apps/web/public/intro/mobile/setting_view_android_snapshot.png
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/viewmodel/PhotoViewerViewModel.kt
-  - apps/mobile/lib/ui/core/naver_url_validator.dart
-  - apps/mobile/ios/Runner/Applications/Channels/Features/AppIconChannel.swift
-  - apps/mobile/assets/store/google-play-feature-graphic.png
-  - apps/mobile/lib/ui/photo_gallery/view_model/photo_gallery_view_model.dart
-  - apps/mobile/android/app/src/main/res/mipmap-mdpi/ic_launcher.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-1024x1024.png
-  - apps/mobile/lib/l10n/app_localizations.dart
-  - apps/mobile/android/app/build.gradle.kts
-  - apps/mobile/lib/screenshot/app_runtime_mode.dart
-  - apps/web/src/components/intro/DownloadBadge.tsx
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/LaunchImage.png
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/FileInfoContent.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-40x40@3x.png
-  - apps/mobile/lib/ui/core/view_model/app_settings_view_model.dart
-  - apps/web/src/lib/config/privacy-policy.ts
-  - apps/mobile/android/app/src/main/res/drawable/launch_background.xml
-  - apps/mobile/ios/Runner.xcodeproj/project.pbxproj
-  - apps/mobile/lib/ui/settings/widgets/settings_view.dart
-  - apps/mobile/lib/l10n/app_zh_TW.arb
-  - apps/mobile/lib/config/app_config.dart
-  - apps/mobile/lib/routing/app_router.dart
-  - apps/mobile/lib/screenshot/screenshot_config.dart
-  - apps/mobile/ios/Runner/GoogleService-Info.plist
-  - apps/mobile/scripts/generate_maestro_matrix.dart
-  - apps/mobile/ios/Runner/Headers/Runner-Bridging-Header.h
   - .agents/skills/spectra-apply/SKILL.md
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
-  - apps/web/src/pages/PrivacyPolicyPage.tsx
-  - README.md
-  - apps/mobile/scripts/run_ios_screenshot_matrix.sh
-  - AGENTS.md
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/AsyncButton.swift
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-60x60@3x.png
-  - apps/mobile/lib/data/services/crashlytics_service.dart
-  - apps/mobile/lib/data/services/local_storage_service.dart
-  - apps/mobile/.claude/skills/spectra-ingest/SKILL.md
-  - apps/mobile/lib/data/models/dtos/whats_new_request.dart
-  - apps/mobile/assets/screenshots/store_listings.json
-  - apps/mobile/assets/samples/sample_photo_06.jpg
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/PhotoViewerNavigationBar.swift
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/services/PhotoService.kt
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/PhotoViewerView.swift
-  - .agents/skills/spectra-ingest/SKILL.md
-  - apps/mobile/.claude/skills/store-assets/.python-version
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-1024x1024.png
-  - apps/mobile/lib/data/models/blog_cache_metadata.dart
-  - apps/mobile/lib/screenshot/widgets/screenshot_scaffold.dart
-  - apps/mobile/lib/ui/photo_gallery/widgets/photo_card.dart
-  - apps/mobile/lib/ui/whats_new/widgets/whats_new_dialog.dart
-  - apps/mobile/assets/samples/sample_photo_04.jpg
-  - apps/web/public/intro/mobile/photo_gallery_view_ios_snapshot.png
-  - apps/web/public/intro/mobile/blog_input_view_ios_snapshot.png
-  - apps/mobile/lib/ui/photo_detail/view_model/photo_detail_view_model.dart
-  - apps/mobile/.claude/skills/spectra-ask/SKILL.md
-  - apps/mobile/lib/data/models/download_batch_result.dart
-  - apps/mobile/lib/l10n/app_en.arb
-  - .agents/skills/spectra-discuss/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/Contents.json
-  - apps/mobile/lib/screenshot/screenshot_app.dart
-  - apps/mobile/lib/utils/constants.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-  - apps/mobile/.maestro/screenshot_matrix.yaml
-  - apps/mobile/lib/ui/whats_new/widgets/whats_new_view.dart
-  - apps/mobile/.claude/skills/screenshot-workflow/SKILL.md
-  - apps/mobile/devtools_options.yaml
-  - apps/mobile/scripts/screenshot_common.sh
-  - apps/mobile/lib/data/services/log_service.dart
-  - apps/web/src/components/layout/PublicLayout.tsx
-  - apps/mobile/ios/Runner/Features/PhotoViewer/Model/PhotoFileInfo.swift
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/PhotoViewerActivity.kt
-  - apps/mobile/scripts/run_android_screenshot_matrix.sh
-  - apps/mobile/ios/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme
-  - apps/mobile/pubspec.yaml
-  - CLAUDE.md
-  - apps/mobile/assets/samples/sample_photo_09.jpg
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-60x60@2x.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-76x76@2x.png
-  - apps/web/CLAUDE.md
-  - apps/mobile/lib/data/repositories/photo_repository.dart
-  - apps/web/public/intro/mobile/photo_gallery_view_android_snapshot.png
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/channels/features/PhotoViewerChannel.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-83.5x83.5@2x.png
-  - apps/web/src/components/layout/AppLayout.tsx
-  - apps/mobile/.claude/skills/spectra-propose/SKILL.md
-  - apps/mobile/ios/Runner/Features/Base.lproj/Main.storyboard
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-38x38@3x.png
-  - apps/mobile/ios/Runner/Features/PhotoViewer/ViewModel/PhotoViewerViewModel.swift
-  - apps/mobile/analysis_options.yaml
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/LaunchImage@2x.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/LaunchImage@3x.png
-  - apps/mobile/android/app/src/main/AndroidManifest.xml
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-29x29@2x.png
-  - apps/mobile/.claude/skills/spectra-apply/SKILL.md
-  - apps/mobile/android/app/src/main/res/drawable-v21/launch_background.xml
-  - apps/mobile/ios/Flutter/Debug.xcconfig
-  - .agents/skills/spectra-propose/SKILL.md
-  - apps/web/src/pages/intro/IntroRootPage.tsx
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-76x76.png
-  - apps/mobile/lib/ui/blog_input/view_model/blog_input_view_model.dart
-  - apps/mobile/lib/config/whats_new_registry.dart
-  - apps/mobile/ios/Podfile.lock
-  - .github/workflows/mobile-ci.yml
-  - apps/mobile/assets/samples/sample_photo_02.jpg
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/contents.xcworkspacedata
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-38x38@2x.png
-  - apps/mobile/android/app/src/main/res/mipmap-hdpi/ic_launcher_new.png
-  - apps/mobile/lib/data/repositories/log_repository.dart
-  - apps/mobile/lib/l10n/app_ja.arb
-  - apps/mobile/android/app/google-services.json
-  - apps/mobile/lib/data/models/dtos/whats_new_response.dart
-  - apps/mobile/lib/ui/download/widgets/download_view.dart
-  - apps/web/public/intro/mobile/blog_input_view_android_snapshot.png
-  - apps/web/public/intro/mobile/photo_detail_view_android_snapshot.png
-  - apps/mobile/android/app/src/profile/AndroidManifest.xml
-  - apps/mobile/android/build.gradle.kts
-  - apps/mobile/lib/data/models/dtos/photo_download_request.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xhdpi/ic_launcher_new.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-20x20@2x.png
-  - apps/web/src/components/intro/IntroNav.tsx
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/Contents.json
-  - apps/mobile/lib/screenshot/screenshot_mock_data.dart
-  - apps/mobile/lib/data/models/photo_entity.dart
-  - apps/mobile/.claude/skills/store-assets/pyproject.toml
-  - apps/mobile/assets/icons/icon_default.png
-  - apps/mobile/lib/data/services/app_icon_service.dart
-  - apps/web/src/pages/intro/IntroMobilePage.tsx
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/Contents.json
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/CapsuleBottomBar.swift
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-29x29@3x.png
-  - apps/web/src/pages/NotFoundPage.tsx
-  - apps/mobile/lib/data/services/file_download_service.dart
-  - apps/mobile/ios/Runner/Services/PhotoSaveable.swift
-  - apps/web/public/intro/mobile/photo_detail_view_ios_snapshot.png
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/CapsuleBottomBar.kt
-  - apps/web/src/lib/i18n/messages/zh-TW.json
   - .agents/skills/spectra-archive/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-40x40.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/README.md
-  - apps/mobile/lib/config/app_settings_keys.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/PhotoFileInfo.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-40x40@2x.png
-  - apps/mobile/lib/utils/extensions.dart
-  - apps/mobile/ios/Runner.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
-  - apps/mobile/ios/Runner/Applications/SceneDelegate.swift
-  - apps/mobile/assets/samples/sample_photo_08.jpg
-  - apps/mobile/.claude/skills/spectra-discuss/SKILL.md
-  - apps/mobile/lib/config/privacy_policy_url.dart
-  - apps/mobile/.claude/skills/spectra-archive/SKILL.md
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/ZoomableImage.kt
-  - apps/web/src/pages/LandingPage.tsx
-  - apps/mobile/lib/data/models/whats_new_item.dart
-  - apps/mobile/lib/ui/blog_input/widgets/blog_input_view.dart
-  - apps/mobile/.claude/skills/store-assets/uv.lock
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-20x20.png
-  - apps/mobile/scripts/sync_scenarios.dart
+  - .agents/skills/spectra-commit/SKILL.md
+  - .agents/skills/spectra-discuss/SKILL.md
+  - .agents/skills/spectra-drift/SKILL.md
+  - .agents/skills/spectra-ingest/SKILL.md
+  - .agents/skills/spectra-propose/SKILL.md
+  - AGENTS.md
+  - CLAUDE.md
+  - README.md
+  - apps/web/CLAUDE.md
   - apps/web/package.json
-  - apps/mobile/lib/l10n/app_localizations_ja.dart
-  - apps/mobile/lib/data/models/dtos/job_status_response.dart
-  - apps/mobile/.metadata
-  - apps/mobile/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_new.png
-  - apps/mobile/assets/icons/icon_new.png
-  - apps/mobile/lib/ui/settings/view_model/settings_view_model.dart
-  - apps/mobile/pubspec.lock
-  - apps/mobile/lib/l10n/app_localizations_zh.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/ThemeColors.kt
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/services/PhotoSaveable.kt
-  - apps/mobile/.maestro/take_screenshot.yaml
-  - apps/mobile/lib/data/repositories/settings_repository.dart
-  - apps/mobile/.claude/skills/store-assets/config.json
-  - apps/mobile/ios/Flutter/Release.xcconfig
-  - apps/mobile/ios/Runner.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
-  - apps/mobile/assets/samples/sample_photo_05.jpg
-  - apps/mobile/lib/data/models/fetch_result.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
-  - apps/mobile/assets/samples/sample_photo_01.jpg
-  - apps/mobile/assets/samples/sample_photo_07.jpg
-  - apps/mobile/.claude/skills/store-assets/generate.py
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/FileInfoSheet.swift
-  - apps/mobile/lib/config/app_icon.dart
-  - apps/mobile/android/app/src/debug/AndroidManifest.xml
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-29x29@3x.png
-  - apps/mobile/lib/ui/whats_new/view_model/whats_new_view_model.dart
-  - apps/mobile/android/app/src/main/res/mipmap-mdpi/ic_launcher_new.png
-  - apps/mobile/android/app/src/main/res/mipmap-xxhdpi/ic_launcher_new.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-20x20@3x.png
-  - apps/mobile/lib/ui/download/view_model/download_view_model.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/channels/features/AppIconChannel.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-29x29.png
-  - apps/mobile/lib/config/supported_locale.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/PhotoViewerScreen.kt
-  - apps/mobile/.claude/skills/store-assets/fonts/.gitkeep
-  - apps/mobile/lib/l10n/app_localizations_en.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
-  - apps/mobile/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
-  - apps/mobile/android/settings.gradle.kts
-  - apps/mobile/ios/Flutter/AppFrameworkInfo.plist
-  - apps/mobile/ios/RunnerTests/ThemeColorsTests.swift
-  - apps/mobile/lib/screenshot/screenshot_scenario_definitions.dart
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-40x40@3x.png
-  - apps/mobile/ios/RunnerTests/PhotoViewerViewModelTests.swift
-  - apps/mobile/android/app/src/main/res/values/styles.xml
-  - apps/mobile/lib/l10n/app_ko.arb
-  - apps/mobile/lib/main.dart
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-60x60@3x.png
-  - apps/mobile/ios/Runner.xcworkspace/contents.xcworkspacedata
+  - apps/web/src/components/intro/FeatureCard.tsx
+  - apps/web/src/components/intro/IntroFooter.tsx
+  - apps/web/src/components/intro/IntroNav.tsx
+  - apps/web/src/components/intro/IntroSection.tsx
+  - apps/web/src/components/layout/AppLayout.tsx
+  - apps/web/src/components/layout/PublicLayout.tsx
+  - apps/web/src/components/layout/ScrollToTopOutlet.tsx
+  - apps/web/src/lib/config/privacy-policy.ts
   - apps/web/src/lib/config/public-navigation.ts
-  - apps/mobile/ios/Runner/Applications/Channels/Features/PhotoViewerChannel.swift
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/PhotoViewerController.swift
-  - apps/mobile/lib/config/bottom_sheet_animation.dart
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/ZoomableScrollView.swift
-  - apps/mobile/lib/config/theme.dart
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-83.5x83.5@2x.png
-  - apps/mobile/ios/Runner/Features/PhotoViewer/Model/ThemeColors.swift
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
-  - apps/mobile/lib/l10n/app_zh.arb
-  - apps/mobile/android/gradle/wrapper/gradle-wrapper.properties
-  - apps/web/src/components/intro/StepCard.tsx
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/services/blog-id.ts
+  - apps/web/src/pages/GalleryPage.tsx
+  - apps/web/src/pages/HomePage.tsx
+  - apps/web/src/pages/NotFoundPage.tsx
+  - apps/web/src/pages/PrivacyPolicyPage.tsx
+  - apps/web/src/routes.tsx
 tests:
-  - apps/web/src/__tests__/components/layout/PublicLayout.test.tsx
-  - apps/mobile/android/app/src/test/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/viewmodel/PhotoViewerViewModelTest.kt
-  - apps/mobile/test/widget_test.dart
-  - apps/mobile/test/ui/blog_input/blog_input_view_model_test.dart
-  - apps/mobile/android/app/src/test/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/ThemeColorsTest.kt
-  - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
-  - apps/mobile/test/ui/core/naver_url_validator_test.dart
-  - apps/web/src/__tests__/components/intro/DownloadBadge.test.tsx
-  - apps/mobile/test/data/services/api_service_test.dart
-  - apps/web/src/__tests__/pages/LandingPage.test.tsx
-  - apps/mobile/test/ui/photo_detail/photo_detail_view_model_test.dart
-  - apps/mobile/test/data/repositories/photo_repository_test.dart
+  - apps/web/src/__tests__/components/intro/IntroSection.test.tsx
   - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
-  - apps/mobile/test/ui/download/download_view_model_test.dart
+  - apps/web/src/__tests__/components/layout/PublicLayout.test.tsx
+  - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
+  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
+  - apps/web/src/__tests__/pages/HomePage.test.tsx
   - apps/web/src/__tests__/routes.test.tsx
-  - apps/mobile/test/config/privacy_policy_url_test.dart
-  - apps/mobile/android/app/src/test/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/PhotoFileInfoTest.kt
-  - apps/mobile/test/data/repositories/cache_repository_test.dart
-  - apps/mobile/test/ui/photo_gallery/photo_gallery_view_model_test.dart
 -->
 
 ---
@@ -988,756 +724,211 @@ tests:
 ---
 ### Requirement: Build-time app version injection
 
-The Vite build configuration SHALL define a global constant `__APP_VERSION__` injected at build time from the `version` field of `apps/web/package.json`. A TypeScript declaration SHALL exist so that `__APP_VERSION__` is typed as `string`. The `AppLayout` header SHALL display the version as `v<semver>` next to the app title, using subdued styling (`text-xs`, `color-on-surface-variant`) that is visible on all pages rendered under `AppLayout`.
+Vite 的建置設定 SHALL 定義全域常數 `__APP_VERSION__`，值是建置時 `apps/web/package.json` 的 `version`，並有 TypeScript 宣告把它的型別標成 `string`。`AppLayout` 的頁首 SHALL 在網站名稱旁以 `v<semver>` 顯示版號，使用較不顯眼的樣式（`text-xs`、`color-on-surface-variant`），`AppLayout` 底下的每一頁都看得到。
 
 #### Scenario: Version displayed in AppLayout header
 
-- **WHEN** the user opens any page rendered under `AppLayout` (such as `/app/web` or `/app/web/gallery/:blogId`)
-- **THEN** the header displays the current version string in the format `v<semver>` (e.g., `v1.2.0`)
+- **WHEN** 使用者開啟 `AppLayout` 底下的任何頁面（例如 `/` 或 `/gallery/:blogId`）
+- **THEN** 頁首以 `v<semver>` 的格式顯示目前版號（例如 `v1.2.0`）
 
 #### Scenario: Version matches package.json
 
-- **WHEN** `apps/web/package.json` has `"version": "1.2.0"`
-- **THEN** the header displays `v1.2.0`
+- **WHEN** `apps/web/package.json` 有 `"version": "1.2.0"`
+- **THEN** 頁首顯示 `v1.2.0`
 
 
 <!-- @trace
-source: unify-landing-in-apps-web
-updated: 2026-04-18
+source: merge-landing-into-downloader-home
+updated: 2026-12-25
 code:
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/pages/HomePage.tsx
-  - apps/web/public/intro/mobile/photo_gallery_view_android_snapshot.png
-  - apps/web/src/routes.tsx
-  - docs/mobile/images/setting_view_ios_snapshot.png
-  - apps/web/src/components/intro/ScreenshotCarousel.tsx
-  - docs/web/index.html
-  - apps/web/public/intro/mobile/photo_detail_view_ios_snapshot.png
-  - apps/web/public/intro/mobile/setting_view_ios_snapshot.png
-  - docs/mobile/images/photo_gallery_view_android_snapshot.png
-  - docs/mobile/images/photo_gallery_view_ios_snapshot.png
-  - apps/web/public/intro/mobile/blog_input_view_ios_snapshot.png
-  - docs/mobile/index.html
-  - apps/web/src/pages/intro/IntroRootPage.tsx
-  - apps/web/public/intro/mobile/blog_input_view_android_snapshot.png
-  - apps/web/src/components/layout/AppLayout.tsx
-  - docs/mobile/css/style.css
-  - docs/mobile/js/main.js
-  - docs/mobile/images/photo_detail_view_android_snapshot.png
   - .github/workflows/deploy-pages.yml
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/web/src/lib/stores/use-settings-store.ts
-  - apps/web/src/components/intro/DownloadBadge.tsx
-  - apps/web/public/intro/mobile/setting_view_android_snapshot.png
-  - apps/web/public/intro/mobile/photo_detail_view_android_snapshot.png
-  - apps/web/src/pages/intro/IntroMobilePage.tsx
-  - apps/web/src/components/intro/FeatureCard.tsx
-  - docs/mobile/images/setting_view_android_snapshot.png
-  - docs/mobile/images/blog_input_view_android_snapshot.png
-  - docs/mobile/images/blog_input_view_ios_snapshot.png
-  - apps/web/src/components/layout/ThemeLocaleControls.tsx
   - README.md
   - apps/web/CLAUDE.md
-  - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/web/src/components/layout/PublicLayout.tsx
-  - docs/mobile/images/photo_detail_view_ios_snapshot.png
-  - apps/web/src/App.tsx
   - apps/web/package.json
-  - docs/index.html
-  - docs/mobile/mobile-architecture.md
+  - apps/web/src/App.tsx
+  - apps/web/src/components/intro/FeatureCard.tsx
   - apps/web/src/components/intro/IntroFooter.tsx
-  - apps/web/src/pages/NotFoundPage.tsx
-  - docs/mobile/js/i18n.js
-  - apps/web/src/lib/config/ui-controls.ts
   - apps/web/src/components/intro/IntroNav.tsx
-  - apps/web/src/components/intro/StepCard.tsx
-  - apps/web/src/pages/intro/IntroWebPage.tsx
-  - apps/web/public/intro/mobile/photo_gallery_view_ios_snapshot.png
+  - apps/web/src/components/intro/IntroSection.tsx
+  - apps/web/src/components/layout/AppLayout.tsx
+  - apps/web/src/components/layout/PublicLayout.tsx
+  - apps/web/src/components/layout/ScrollToTopOutlet.tsx
+  - apps/web/src/components/layout/ThemeLocaleControls.tsx
   - apps/web/src/lib/config/public-navigation.ts
+  - apps/web/src/lib/config/ui-controls.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/services/blog-id.ts
+  - apps/web/src/lib/stores/use-settings-store.ts
+  - apps/web/src/pages/GalleryPage.tsx
+  - apps/web/src/pages/HomePage.tsx
+  - apps/web/src/pages/NotFoundPage.tsx
+  - apps/web/src/routes.tsx
 tests:
-  - apps/web/src/__tests__/components/intro/DownloadBadge.test.tsx
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
-  - apps/web/src/__tests__/routes.test.tsx
-  - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
+  - apps/web/src/__tests__/components/intro/IntroSection.test.tsx
   - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
   - apps/web/src/__tests__/components/layout/PublicLayout.test.tsx
+  - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
+  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
+  - apps/web/src/__tests__/pages/HomePage.test.tsx
+  - apps/web/src/__tests__/routes.test.tsx
 -->
 
 ---
 ### Requirement: Two-layer layout separation
 
-The app SHALL define two layout components under `apps/web/src/components/layout/`:
+網站 SHALL 在 `apps/web/src/components/layout/` 定義兩個版面元件：
 
-- `PublicLayout` — for the landing, privacy-policy, and not-found pages. Structure SHALL be `<IntroNav /> <main><Outlet /></main> <IntroFooter />`. The layout SHALL consume `useSettingsStore` for theme and locale, and SHALL NOT manage theme state independently. `PublicLayout` SHALL render `<IntroNav />` with no props and SHALL NOT call `useMatches` to look up route-supplied anchor links.
-- `AppLayout` — for the Web SPA pages (`/app` and `/app/gallery/:blogId`). The header brand link SHALL point to `/app` instead of `/`.
+- `PublicLayout`：用於隱私權政策與 404 頁面，結構 SHALL 是 `<IntroNav /> <main><Outlet /></main> <IntroFooter />`。主題與語言 SHALL 來自 `useSettingsStore`，不自行管理主題狀態。`PublicLayout` SHALL 不帶任何 props 渲染 `<IntroNav />`，也 SHALL NOT 呼叫 `useMatches` 尋找路由提供的頁內連結。
+- `AppLayout`：用於首頁與相簿（`/` 與 `/gallery/:blogId`）。
+
+兩個版面頁首的網站名稱 SHALL 都連到 `/`。
 
 #### Scenario: PublicLayout renders child route
 
-- **WHEN** a child route such as `/` or `/privacy` is matched
-- **THEN** `PublicLayout` renders `<IntroNav />`, the matched child component in `<main>`, and `<IntroFooter />`
+- **WHEN** 網址符合 `/privacy` 這類子路由
+- **THEN** `PublicLayout` 依序渲染 `<IntroNav />`、`<main>` 裡的對應頁面與 `<IntroFooter />`
 
 #### Scenario: PublicLayout renders no anchor navigation
 
-- **WHEN** any `PublicLayout` page is rendered
-- **THEN** the header contains the brand link and the theme/locale controls only, and contains no in-page anchor links whose `href` begins with `#`
+- **WHEN** 顯示任何 `PublicLayout` 頁面
+- **THEN** 頁首只有網站名稱連結與主題、語言控制項，沒有 `href` 以 `#` 開頭的頁內連結
 
 #### Scenario: AppLayout header brand links to app root
 
-- **WHEN** the user views any page rendered under `AppLayout` and clicks the brand/title link in the header
-- **THEN** the browser navigates to `/app`
+- **WHEN** 使用者在 `AppLayout` 底下的任何頁面按頁首的網站名稱
+- **THEN** 瀏覽器導到 `/`，顯示 `HomePage`
+
+#### Scenario: PublicLayout 的網站名稱連到首頁
+
+- **WHEN** 使用者在 `PublicLayout` 底下的任何頁面按頁首的網站名稱
+- **THEN** 瀏覽器導到 `/`，顯示 `HomePage`
 
 #### Scenario: Both layouts share theme and locale state
 
-- **WHEN** the user switches theme from light to dark while viewing a `PublicLayout` page
-- **THEN** navigating to an `AppLayout` page shows the same dark theme without re-toggling
+- **WHEN** 使用者在 `PublicLayout` 的頁面把主題從亮色切換成暗色
+- **THEN** 移到 `AppLayout` 的頁面後仍是暗色，不必再切換一次
 
 
 <!-- @trace
-source: remove-mobile-app-flatten-web-routes
-updated: 2026-08-31
+source: merge-landing-into-downloader-home
+updated: 2026-12-25
 code:
-  - apps/mobile/.claude/settings.json
-  - .agents/skills/spectra-drift/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-40x40@2x.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-60x60@2x.png
-  - apps/mobile/lib/data/models/dtos/photo_download_response.dart
-  - apps/mobile/lib/ui/photo_detail/widgets/photo_detail_view.dart
-  - apps/mobile/scripts/screenshot_matrix.json
-  - .github/workflows/mobile-cd.yml
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/routes.tsx
-  - apps/mobile/ios/Runner/Configurations/Info.plist
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-29x29@2x.png
-  - apps/mobile/lib/screenshot/screenshot_scenarios.dart
-  - apps/web/src/pages/HomePage.tsx
-  - apps/mobile/ios/Podfile
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/ZoomableImageView.swift
-  - apps/mobile/l10n.yaml
-  - apps/mobile/lib/amplifyconfiguration.dart
-  - apps/mobile/ios/Runner/Services/PhotoService.swift
-  - apps/mobile/android/app/src/main/res/mipmap-hdpi/ic_launcher.png
-  - apps/mobile/lib/ui/core/app_error.dart
-  - apps/mobile/.claude/skills/store-assets/frames/.gitkeep
-  - apps/mobile/android/gradle.properties
-  - apps/mobile/README.md
-  - apps/mobile/lib/data/services/photo_service.dart
-  - apps/web/src/components/intro/FeatureCard.tsx
-  - apps/web/src/components/intro/ScreenshotCarousel.tsx
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-76x76@2x.png
-  - apps/mobile/android/app/src/main/res/values-night/styles.xml
-  - apps/mobile/lib/data/services/whats_new_data_source.dart
-  - apps/mobile/.claude/skills/store-assets/SKILL.md
-  - apps/mobile/assets/samples/sample_photo_03.jpg
-  - apps/mobile/ios/RunnerTests/PhotoFileInfoTests.swift
-  - .agents/skills/spectra-commit/SKILL.md
-  - apps/mobile/.claude/skills/spectra-audit/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-20x20@3x.png
-  - apps/mobile/lib/l10n/app_localizations_ko.dart
-  - apps/web/src/pages/intro/IntroWebPage.tsx
-  - apps/mobile/ios/Runner/Applications/AppDelegate.swift
-  - apps/mobile/ios/Runner/Applications/Channels/Features/GalleryChannel.swift
-  - apps/mobile/ios/Runner/Features/Base.lproj/LaunchScreen.storyboard
-  - apps/mobile/lib/data/services/auth_service.dart
-  - apps/mobile/lib/ui/photo_gallery/widgets/photo_gallery_view.dart
-  - apps/mobile/lib/app.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/channels/features/GalleryChannel.kt
-  - apps/web/public/intro/mobile/setting_view_ios_snapshot.png
-  - apps/mobile/.claude/skills/spectra-debug/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-20x20@2x.png
-  - apps/mobile/lib/config/whats_new_icon_resolver.dart
-  - apps/mobile/lib/data/services/photo_viewer_service.dart
-  - apps/mobile/lib/data/repositories/cache_repository.dart
-  - apps/mobile/CLAUDE.md
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/MainActivity.kt
-  - apps/mobile/lib/data/services/api_service.dart
-  - apps/web/public/intro/mobile/setting_view_android_snapshot.png
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/viewmodel/PhotoViewerViewModel.kt
-  - apps/mobile/lib/ui/core/naver_url_validator.dart
-  - apps/mobile/ios/Runner/Applications/Channels/Features/AppIconChannel.swift
-  - apps/mobile/assets/store/google-play-feature-graphic.png
-  - apps/mobile/lib/ui/photo_gallery/view_model/photo_gallery_view_model.dart
-  - apps/mobile/android/app/src/main/res/mipmap-mdpi/ic_launcher.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-1024x1024.png
-  - apps/mobile/lib/l10n/app_localizations.dart
-  - apps/mobile/android/app/build.gradle.kts
-  - apps/mobile/lib/screenshot/app_runtime_mode.dart
-  - apps/web/src/components/intro/DownloadBadge.tsx
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/LaunchImage.png
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/FileInfoContent.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-40x40@3x.png
-  - apps/mobile/lib/ui/core/view_model/app_settings_view_model.dart
-  - apps/web/src/lib/config/privacy-policy.ts
-  - apps/mobile/android/app/src/main/res/drawable/launch_background.xml
-  - apps/mobile/ios/Runner.xcodeproj/project.pbxproj
-  - apps/mobile/lib/ui/settings/widgets/settings_view.dart
-  - apps/mobile/lib/l10n/app_zh_TW.arb
-  - apps/mobile/lib/config/app_config.dart
-  - apps/mobile/lib/routing/app_router.dart
-  - apps/mobile/lib/screenshot/screenshot_config.dart
-  - apps/mobile/ios/Runner/GoogleService-Info.plist
-  - apps/mobile/scripts/generate_maestro_matrix.dart
-  - apps/mobile/ios/Runner/Headers/Runner-Bridging-Header.h
   - .agents/skills/spectra-apply/SKILL.md
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
-  - apps/web/src/pages/PrivacyPolicyPage.tsx
-  - README.md
-  - apps/mobile/scripts/run_ios_screenshot_matrix.sh
-  - AGENTS.md
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/AsyncButton.swift
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-60x60@3x.png
-  - apps/mobile/lib/data/services/crashlytics_service.dart
-  - apps/mobile/lib/data/services/local_storage_service.dart
-  - apps/mobile/.claude/skills/spectra-ingest/SKILL.md
-  - apps/mobile/lib/data/models/dtos/whats_new_request.dart
-  - apps/mobile/assets/screenshots/store_listings.json
-  - apps/mobile/assets/samples/sample_photo_06.jpg
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/PhotoViewerNavigationBar.swift
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/services/PhotoService.kt
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/PhotoViewerView.swift
-  - .agents/skills/spectra-ingest/SKILL.md
-  - apps/mobile/.claude/skills/store-assets/.python-version
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-1024x1024.png
-  - apps/mobile/lib/data/models/blog_cache_metadata.dart
-  - apps/mobile/lib/screenshot/widgets/screenshot_scaffold.dart
-  - apps/mobile/lib/ui/photo_gallery/widgets/photo_card.dart
-  - apps/mobile/lib/ui/whats_new/widgets/whats_new_dialog.dart
-  - apps/mobile/assets/samples/sample_photo_04.jpg
-  - apps/web/public/intro/mobile/photo_gallery_view_ios_snapshot.png
-  - apps/web/public/intro/mobile/blog_input_view_ios_snapshot.png
-  - apps/mobile/lib/ui/photo_detail/view_model/photo_detail_view_model.dart
-  - apps/mobile/.claude/skills/spectra-ask/SKILL.md
-  - apps/mobile/lib/data/models/download_batch_result.dart
-  - apps/mobile/lib/l10n/app_en.arb
-  - .agents/skills/spectra-discuss/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/Contents.json
-  - apps/mobile/lib/screenshot/screenshot_app.dart
-  - apps/mobile/lib/utils/constants.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-  - apps/mobile/.maestro/screenshot_matrix.yaml
-  - apps/mobile/lib/ui/whats_new/widgets/whats_new_view.dart
-  - apps/mobile/.claude/skills/screenshot-workflow/SKILL.md
-  - apps/mobile/devtools_options.yaml
-  - apps/mobile/scripts/screenshot_common.sh
-  - apps/mobile/lib/data/services/log_service.dart
-  - apps/web/src/components/layout/PublicLayout.tsx
-  - apps/mobile/ios/Runner/Features/PhotoViewer/Model/PhotoFileInfo.swift
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/PhotoViewerActivity.kt
-  - apps/mobile/scripts/run_android_screenshot_matrix.sh
-  - apps/mobile/ios/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme
-  - apps/mobile/pubspec.yaml
-  - CLAUDE.md
-  - apps/mobile/assets/samples/sample_photo_09.jpg
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-60x60@2x.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-76x76@2x.png
-  - apps/web/CLAUDE.md
-  - apps/mobile/lib/data/repositories/photo_repository.dart
-  - apps/web/public/intro/mobile/photo_gallery_view_android_snapshot.png
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/channels/features/PhotoViewerChannel.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-83.5x83.5@2x.png
-  - apps/web/src/components/layout/AppLayout.tsx
-  - apps/mobile/.claude/skills/spectra-propose/SKILL.md
-  - apps/mobile/ios/Runner/Features/Base.lproj/Main.storyboard
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-38x38@3x.png
-  - apps/mobile/ios/Runner/Features/PhotoViewer/ViewModel/PhotoViewerViewModel.swift
-  - apps/mobile/analysis_options.yaml
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/LaunchImage@2x.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/LaunchImage@3x.png
-  - apps/mobile/android/app/src/main/AndroidManifest.xml
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-29x29@2x.png
-  - apps/mobile/.claude/skills/spectra-apply/SKILL.md
-  - apps/mobile/android/app/src/main/res/drawable-v21/launch_background.xml
-  - apps/mobile/ios/Flutter/Debug.xcconfig
-  - .agents/skills/spectra-propose/SKILL.md
-  - apps/web/src/pages/intro/IntroRootPage.tsx
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-76x76.png
-  - apps/mobile/lib/ui/blog_input/view_model/blog_input_view_model.dart
-  - apps/mobile/lib/config/whats_new_registry.dart
-  - apps/mobile/ios/Podfile.lock
-  - .github/workflows/mobile-ci.yml
-  - apps/mobile/assets/samples/sample_photo_02.jpg
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/contents.xcworkspacedata
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-38x38@2x.png
-  - apps/mobile/android/app/src/main/res/mipmap-hdpi/ic_launcher_new.png
-  - apps/mobile/lib/data/repositories/log_repository.dart
-  - apps/mobile/lib/l10n/app_ja.arb
-  - apps/mobile/android/app/google-services.json
-  - apps/mobile/lib/data/models/dtos/whats_new_response.dart
-  - apps/mobile/lib/ui/download/widgets/download_view.dart
-  - apps/web/public/intro/mobile/blog_input_view_android_snapshot.png
-  - apps/web/public/intro/mobile/photo_detail_view_android_snapshot.png
-  - apps/mobile/android/app/src/profile/AndroidManifest.xml
-  - apps/mobile/android/build.gradle.kts
-  - apps/mobile/lib/data/models/dtos/photo_download_request.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xhdpi/ic_launcher_new.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-20x20@2x.png
-  - apps/web/src/components/intro/IntroNav.tsx
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/Contents.json
-  - apps/mobile/lib/screenshot/screenshot_mock_data.dart
-  - apps/mobile/lib/data/models/photo_entity.dart
-  - apps/mobile/.claude/skills/store-assets/pyproject.toml
-  - apps/mobile/assets/icons/icon_default.png
-  - apps/mobile/lib/data/services/app_icon_service.dart
-  - apps/web/src/pages/intro/IntroMobilePage.tsx
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/Contents.json
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/CapsuleBottomBar.swift
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-29x29@3x.png
-  - apps/web/src/pages/NotFoundPage.tsx
-  - apps/mobile/lib/data/services/file_download_service.dart
-  - apps/mobile/ios/Runner/Services/PhotoSaveable.swift
-  - apps/web/public/intro/mobile/photo_detail_view_ios_snapshot.png
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/CapsuleBottomBar.kt
-  - apps/web/src/lib/i18n/messages/zh-TW.json
   - .agents/skills/spectra-archive/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-40x40.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/README.md
-  - apps/mobile/lib/config/app_settings_keys.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/PhotoFileInfo.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-40x40@2x.png
-  - apps/mobile/lib/utils/extensions.dart
-  - apps/mobile/ios/Runner.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
-  - apps/mobile/ios/Runner/Applications/SceneDelegate.swift
-  - apps/mobile/assets/samples/sample_photo_08.jpg
-  - apps/mobile/.claude/skills/spectra-discuss/SKILL.md
-  - apps/mobile/lib/config/privacy_policy_url.dart
-  - apps/mobile/.claude/skills/spectra-archive/SKILL.md
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/ZoomableImage.kt
-  - apps/web/src/pages/LandingPage.tsx
-  - apps/mobile/lib/data/models/whats_new_item.dart
-  - apps/mobile/lib/ui/blog_input/widgets/blog_input_view.dart
-  - apps/mobile/.claude/skills/store-assets/uv.lock
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-20x20.png
-  - apps/mobile/scripts/sync_scenarios.dart
+  - .agents/skills/spectra-commit/SKILL.md
+  - .agents/skills/spectra-discuss/SKILL.md
+  - .agents/skills/spectra-drift/SKILL.md
+  - .agents/skills/spectra-ingest/SKILL.md
+  - .agents/skills/spectra-propose/SKILL.md
+  - AGENTS.md
+  - CLAUDE.md
+  - README.md
+  - apps/web/CLAUDE.md
   - apps/web/package.json
-  - apps/mobile/lib/l10n/app_localizations_ja.dart
-  - apps/mobile/lib/data/models/dtos/job_status_response.dart
-  - apps/mobile/.metadata
-  - apps/mobile/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_new.png
-  - apps/mobile/assets/icons/icon_new.png
-  - apps/mobile/lib/ui/settings/view_model/settings_view_model.dart
-  - apps/mobile/pubspec.lock
-  - apps/mobile/lib/l10n/app_localizations_zh.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/ThemeColors.kt
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/services/PhotoSaveable.kt
-  - apps/mobile/.maestro/take_screenshot.yaml
-  - apps/mobile/lib/data/repositories/settings_repository.dart
-  - apps/mobile/.claude/skills/store-assets/config.json
-  - apps/mobile/ios/Flutter/Release.xcconfig
-  - apps/mobile/ios/Runner.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
-  - apps/mobile/assets/samples/sample_photo_05.jpg
-  - apps/mobile/lib/data/models/fetch_result.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
-  - apps/mobile/assets/samples/sample_photo_01.jpg
-  - apps/mobile/assets/samples/sample_photo_07.jpg
-  - apps/mobile/.claude/skills/store-assets/generate.py
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/FileInfoSheet.swift
-  - apps/mobile/lib/config/app_icon.dart
-  - apps/mobile/android/app/src/debug/AndroidManifest.xml
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-29x29@3x.png
-  - apps/mobile/lib/ui/whats_new/view_model/whats_new_view_model.dart
-  - apps/mobile/android/app/src/main/res/mipmap-mdpi/ic_launcher_new.png
-  - apps/mobile/android/app/src/main/res/mipmap-xxhdpi/ic_launcher_new.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-20x20@3x.png
-  - apps/mobile/lib/ui/download/view_model/download_view_model.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/channels/features/AppIconChannel.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-29x29.png
-  - apps/mobile/lib/config/supported_locale.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/PhotoViewerScreen.kt
-  - apps/mobile/.claude/skills/store-assets/fonts/.gitkeep
-  - apps/mobile/lib/l10n/app_localizations_en.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
-  - apps/mobile/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
-  - apps/mobile/android/settings.gradle.kts
-  - apps/mobile/ios/Flutter/AppFrameworkInfo.plist
-  - apps/mobile/ios/RunnerTests/ThemeColorsTests.swift
-  - apps/mobile/lib/screenshot/screenshot_scenario_definitions.dart
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-40x40@3x.png
-  - apps/mobile/ios/RunnerTests/PhotoViewerViewModelTests.swift
-  - apps/mobile/android/app/src/main/res/values/styles.xml
-  - apps/mobile/lib/l10n/app_ko.arb
-  - apps/mobile/lib/main.dart
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-60x60@3x.png
-  - apps/mobile/ios/Runner.xcworkspace/contents.xcworkspacedata
+  - apps/web/src/components/intro/FeatureCard.tsx
+  - apps/web/src/components/intro/IntroFooter.tsx
+  - apps/web/src/components/intro/IntroNav.tsx
+  - apps/web/src/components/intro/IntroSection.tsx
+  - apps/web/src/components/layout/AppLayout.tsx
+  - apps/web/src/components/layout/PublicLayout.tsx
+  - apps/web/src/components/layout/ScrollToTopOutlet.tsx
+  - apps/web/src/lib/config/privacy-policy.ts
   - apps/web/src/lib/config/public-navigation.ts
-  - apps/mobile/ios/Runner/Applications/Channels/Features/PhotoViewerChannel.swift
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/PhotoViewerController.swift
-  - apps/mobile/lib/config/bottom_sheet_animation.dart
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/ZoomableScrollView.swift
-  - apps/mobile/lib/config/theme.dart
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-83.5x83.5@2x.png
-  - apps/mobile/ios/Runner/Features/PhotoViewer/Model/ThemeColors.swift
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
-  - apps/mobile/lib/l10n/app_zh.arb
-  - apps/mobile/android/gradle/wrapper/gradle-wrapper.properties
-  - apps/web/src/components/intro/StepCard.tsx
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/services/blog-id.ts
+  - apps/web/src/pages/GalleryPage.tsx
+  - apps/web/src/pages/HomePage.tsx
+  - apps/web/src/pages/NotFoundPage.tsx
+  - apps/web/src/pages/PrivacyPolicyPage.tsx
+  - apps/web/src/routes.tsx
 tests:
-  - apps/web/src/__tests__/components/layout/PublicLayout.test.tsx
-  - apps/mobile/android/app/src/test/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/viewmodel/PhotoViewerViewModelTest.kt
-  - apps/mobile/test/widget_test.dart
-  - apps/mobile/test/ui/blog_input/blog_input_view_model_test.dart
-  - apps/mobile/android/app/src/test/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/ThemeColorsTest.kt
-  - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
-  - apps/mobile/test/ui/core/naver_url_validator_test.dart
-  - apps/web/src/__tests__/components/intro/DownloadBadge.test.tsx
-  - apps/mobile/test/data/services/api_service_test.dart
-  - apps/web/src/__tests__/pages/LandingPage.test.tsx
-  - apps/mobile/test/ui/photo_detail/photo_detail_view_model_test.dart
-  - apps/mobile/test/data/repositories/photo_repository_test.dart
+  - apps/web/src/__tests__/components/intro/IntroSection.test.tsx
   - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
-  - apps/mobile/test/ui/download/download_view_model_test.dart
+  - apps/web/src/__tests__/components/layout/PublicLayout.test.tsx
+  - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
+  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
+  - apps/web/src/__tests__/pages/HomePage.test.tsx
   - apps/web/src/__tests__/routes.test.tsx
-  - apps/mobile/test/config/privacy_policy_url_test.dart
-  - apps/mobile/android/app/src/test/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/PhotoFileInfoTest.kt
-  - apps/mobile/test/data/repositories/cache_repository_test.dart
-  - apps/mobile/test/ui/photo_gallery/photo_gallery_view_model_test.dart
 -->
 
 ---
 ### Requirement: NotFoundPage as a first-class page
 
-`NotFoundPage` SHALL be rendered under `PublicLayout` and SHALL include:
+`NotFoundPage` SHALL 在 `PublicLayout` 裡渲染，並包含：
 
-- A hero area with a large `404` numeral using `var(--font-display)`
-- A lucide icon (such as `MapPinOff` or `SearchX`) paired with the numeral
-- A main heading and subheading sourced from i18n keys `notFound.title` and `notFound.desc`
-- Two calls-to-action as links:
-  - Primary "Go home" → `/` (label from `notFound.ctaHome`)
-  - Secondary "Go to Web app" → `/app` (label from `notFound.ctaWebApp`)
-- Responsive layout: CTAs stacked on narrow viewports, horizontal on desktop
+- 使用 `var(--font-display)` 的大型 `404` 數字
+- 搭配數字的 lucide 圖示（例如 `MapPinOff` 或 `SearchX`）
+- 來自 i18n 鍵 `notFound.title` 與 `notFound.desc` 的標題與說明
+- 一個連結按鈕，到 `/`，文字來自 `notFound.ctaHome`
+- 響應式版面：窄螢幕不會左右捲動
 
-The page SHALL be visually consistent with `LandingPage` and SHALL NOT appear as a minimal placeholder. The page SHALL NOT render a CTA pointing at a mobile intro page, and the i18n key `notFound.ctaMobileIntro` SHALL NOT exist in any locale file.
+頁面的視覺 SHALL 和首頁的介紹區塊一致，SHALL NOT 只是簡單的佔位內容。頁面 SHALL NOT 有連到行動版介紹頁的按鈕，任何語系檔 SHALL NOT 有 `notFound.ctaMobileIntro` 或 `notFound.ctaWebApp`。
 
 #### Scenario: NotFoundPage renders under PublicLayout
 
-- **WHEN** user navigates to an unknown path such as `/nonexistent`
-- **THEN** `NotFoundPage` is rendered within `PublicLayout` with the hero 404, icon, heading, subheading, and exactly two CTA links
+- **WHEN** 使用者開啟 `/nonexistent` 這類不存在的路徑
+- **THEN** `PublicLayout` 裡顯示 `NotFoundPage`，有 404 數字、圖示、標題、說明與剛好一個連結按鈕
 
 #### Scenario: NotFoundPage "Go home" CTA navigates to root
 
-- **WHEN** user clicks the primary CTA labeled from `notFound.ctaHome` on `NotFoundPage`
-- **THEN** the browser navigates to `/`
-
-#### Scenario: NotFoundPage "Go to Web app" CTA navigates to SPA
-
-- **WHEN** user clicks the secondary CTA labeled from `notFound.ctaWebApp` on `NotFoundPage`
-- **THEN** the browser navigates to `/app`
+- **WHEN** 使用者在 `NotFoundPage` 按 `notFound.ctaHome` 的按鈕
+- **THEN** 瀏覽器導到 `/`，顯示 `HomePage`
 
 #### Scenario: NotFoundPage has no mobile intro CTA
 
-- **WHEN** `NotFoundPage` is rendered under any locale
-- **THEN** no CTA navigating to `/intro/mobile` is present and no text resolved from `notFound.ctaMobileIntro` appears
+- **WHEN** 以任何語系顯示 `NotFoundPage`
+- **THEN** 沒有連到 `/intro/mobile` 的按鈕，也沒有 `notFound.ctaMobileIntro` 的文字
 
 
 <!-- @trace
-source: remove-mobile-app-flatten-web-routes
-updated: 2026-08-31
+source: merge-landing-into-downloader-home
+updated: 2026-12-25
 code:
-  - apps/mobile/.claude/settings.json
-  - .agents/skills/spectra-drift/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-40x40@2x.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-60x60@2x.png
-  - apps/mobile/lib/data/models/dtos/photo_download_response.dart
-  - apps/mobile/lib/ui/photo_detail/widgets/photo_detail_view.dart
-  - apps/mobile/scripts/screenshot_matrix.json
-  - .github/workflows/mobile-cd.yml
-  - apps/web/src/lib/i18n/messages/ko.json
-  - apps/web/src/routes.tsx
-  - apps/mobile/ios/Runner/Configurations/Info.plist
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-29x29@2x.png
-  - apps/mobile/lib/screenshot/screenshot_scenarios.dart
-  - apps/web/src/pages/HomePage.tsx
-  - apps/mobile/ios/Podfile
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/ZoomableImageView.swift
-  - apps/mobile/l10n.yaml
-  - apps/mobile/lib/amplifyconfiguration.dart
-  - apps/mobile/ios/Runner/Services/PhotoService.swift
-  - apps/mobile/android/app/src/main/res/mipmap-hdpi/ic_launcher.png
-  - apps/mobile/lib/ui/core/app_error.dart
-  - apps/mobile/.claude/skills/store-assets/frames/.gitkeep
-  - apps/mobile/android/gradle.properties
-  - apps/mobile/README.md
-  - apps/mobile/lib/data/services/photo_service.dart
-  - apps/web/src/components/intro/FeatureCard.tsx
-  - apps/web/src/components/intro/ScreenshotCarousel.tsx
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-76x76@2x.png
-  - apps/mobile/android/app/src/main/res/values-night/styles.xml
-  - apps/mobile/lib/data/services/whats_new_data_source.dart
-  - apps/mobile/.claude/skills/store-assets/SKILL.md
-  - apps/mobile/assets/samples/sample_photo_03.jpg
-  - apps/mobile/ios/RunnerTests/PhotoFileInfoTests.swift
-  - .agents/skills/spectra-commit/SKILL.md
-  - apps/mobile/.claude/skills/spectra-audit/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-20x20@3x.png
-  - apps/mobile/lib/l10n/app_localizations_ko.dart
-  - apps/web/src/pages/intro/IntroWebPage.tsx
-  - apps/mobile/ios/Runner/Applications/AppDelegate.swift
-  - apps/mobile/ios/Runner/Applications/Channels/Features/GalleryChannel.swift
-  - apps/mobile/ios/Runner/Features/Base.lproj/LaunchScreen.storyboard
-  - apps/mobile/lib/data/services/auth_service.dart
-  - apps/mobile/lib/ui/photo_gallery/widgets/photo_gallery_view.dart
-  - apps/mobile/lib/app.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/channels/features/GalleryChannel.kt
-  - apps/web/public/intro/mobile/setting_view_ios_snapshot.png
-  - apps/mobile/.claude/skills/spectra-debug/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-20x20@2x.png
-  - apps/mobile/lib/config/whats_new_icon_resolver.dart
-  - apps/mobile/lib/data/services/photo_viewer_service.dart
-  - apps/mobile/lib/data/repositories/cache_repository.dart
-  - apps/mobile/CLAUDE.md
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/MainActivity.kt
-  - apps/mobile/lib/data/services/api_service.dart
-  - apps/web/public/intro/mobile/setting_view_android_snapshot.png
-  - apps/web/src/pages/GalleryPage.tsx
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/viewmodel/PhotoViewerViewModel.kt
-  - apps/mobile/lib/ui/core/naver_url_validator.dart
-  - apps/mobile/ios/Runner/Applications/Channels/Features/AppIconChannel.swift
-  - apps/mobile/assets/store/google-play-feature-graphic.png
-  - apps/mobile/lib/ui/photo_gallery/view_model/photo_gallery_view_model.dart
-  - apps/mobile/android/app/src/main/res/mipmap-mdpi/ic_launcher.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-1024x1024.png
-  - apps/mobile/lib/l10n/app_localizations.dart
-  - apps/mobile/android/app/build.gradle.kts
-  - apps/mobile/lib/screenshot/app_runtime_mode.dart
-  - apps/web/src/components/intro/DownloadBadge.tsx
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/LaunchImage.png
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/FileInfoContent.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-40x40@3x.png
-  - apps/mobile/lib/ui/core/view_model/app_settings_view_model.dart
-  - apps/web/src/lib/config/privacy-policy.ts
-  - apps/mobile/android/app/src/main/res/drawable/launch_background.xml
-  - apps/mobile/ios/Runner.xcodeproj/project.pbxproj
-  - apps/mobile/lib/ui/settings/widgets/settings_view.dart
-  - apps/mobile/lib/l10n/app_zh_TW.arb
-  - apps/mobile/lib/config/app_config.dart
-  - apps/mobile/lib/routing/app_router.dart
-  - apps/mobile/lib/screenshot/screenshot_config.dart
-  - apps/mobile/ios/Runner/GoogleService-Info.plist
-  - apps/mobile/scripts/generate_maestro_matrix.dart
-  - apps/mobile/ios/Runner/Headers/Runner-Bridging-Header.h
   - .agents/skills/spectra-apply/SKILL.md
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
-  - apps/web/src/pages/PrivacyPolicyPage.tsx
-  - README.md
-  - apps/mobile/scripts/run_ios_screenshot_matrix.sh
-  - AGENTS.md
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/AsyncButton.swift
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-60x60@3x.png
-  - apps/mobile/lib/data/services/crashlytics_service.dart
-  - apps/mobile/lib/data/services/local_storage_service.dart
-  - apps/mobile/.claude/skills/spectra-ingest/SKILL.md
-  - apps/mobile/lib/data/models/dtos/whats_new_request.dart
-  - apps/mobile/assets/screenshots/store_listings.json
-  - apps/mobile/assets/samples/sample_photo_06.jpg
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/PhotoViewerNavigationBar.swift
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/services/PhotoService.kt
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/PhotoViewerView.swift
-  - .agents/skills/spectra-ingest/SKILL.md
-  - apps/mobile/.claude/skills/store-assets/.python-version
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-1024x1024.png
-  - apps/mobile/lib/data/models/blog_cache_metadata.dart
-  - apps/mobile/lib/screenshot/widgets/screenshot_scaffold.dart
-  - apps/mobile/lib/ui/photo_gallery/widgets/photo_card.dart
-  - apps/mobile/lib/ui/whats_new/widgets/whats_new_dialog.dart
-  - apps/mobile/assets/samples/sample_photo_04.jpg
-  - apps/web/public/intro/mobile/photo_gallery_view_ios_snapshot.png
-  - apps/web/public/intro/mobile/blog_input_view_ios_snapshot.png
-  - apps/mobile/lib/ui/photo_detail/view_model/photo_detail_view_model.dart
-  - apps/mobile/.claude/skills/spectra-ask/SKILL.md
-  - apps/mobile/lib/data/models/download_batch_result.dart
-  - apps/mobile/lib/l10n/app_en.arb
-  - .agents/skills/spectra-discuss/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/Contents.json
-  - apps/mobile/lib/screenshot/screenshot_app.dart
-  - apps/mobile/lib/utils/constants.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-  - apps/mobile/.maestro/screenshot_matrix.yaml
-  - apps/mobile/lib/ui/whats_new/widgets/whats_new_view.dart
-  - apps/mobile/.claude/skills/screenshot-workflow/SKILL.md
-  - apps/mobile/devtools_options.yaml
-  - apps/mobile/scripts/screenshot_common.sh
-  - apps/mobile/lib/data/services/log_service.dart
-  - apps/web/src/components/layout/PublicLayout.tsx
-  - apps/mobile/ios/Runner/Features/PhotoViewer/Model/PhotoFileInfo.swift
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/PhotoViewerActivity.kt
-  - apps/mobile/scripts/run_android_screenshot_matrix.sh
-  - apps/mobile/ios/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme
-  - apps/mobile/pubspec.yaml
-  - CLAUDE.md
-  - apps/mobile/assets/samples/sample_photo_09.jpg
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-60x60@2x.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-76x76@2x.png
-  - apps/web/CLAUDE.md
-  - apps/mobile/lib/data/repositories/photo_repository.dart
-  - apps/web/public/intro/mobile/photo_gallery_view_android_snapshot.png
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/channels/features/PhotoViewerChannel.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-83.5x83.5@2x.png
-  - apps/web/src/components/layout/AppLayout.tsx
-  - apps/mobile/.claude/skills/spectra-propose/SKILL.md
-  - apps/mobile/ios/Runner/Features/Base.lproj/Main.storyboard
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-38x38@3x.png
-  - apps/mobile/ios/Runner/Features/PhotoViewer/ViewModel/PhotoViewerViewModel.swift
-  - apps/mobile/analysis_options.yaml
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/LaunchImage@2x.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/LaunchImage@3x.png
-  - apps/mobile/android/app/src/main/AndroidManifest.xml
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-29x29@2x.png
-  - apps/mobile/.claude/skills/spectra-apply/SKILL.md
-  - apps/mobile/android/app/src/main/res/drawable-v21/launch_background.xml
-  - apps/mobile/ios/Flutter/Debug.xcconfig
-  - .agents/skills/spectra-propose/SKILL.md
-  - apps/web/src/pages/intro/IntroRootPage.tsx
-  - apps/web/src/lib/i18n/messages/en.json
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-76x76.png
-  - apps/mobile/lib/ui/blog_input/view_model/blog_input_view_model.dart
-  - apps/mobile/lib/config/whats_new_registry.dart
-  - apps/mobile/ios/Podfile.lock
-  - .github/workflows/mobile-ci.yml
-  - apps/mobile/assets/samples/sample_photo_02.jpg
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/contents.xcworkspacedata
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-38x38@2x.png
-  - apps/mobile/android/app/src/main/res/mipmap-hdpi/ic_launcher_new.png
-  - apps/mobile/lib/data/repositories/log_repository.dart
-  - apps/mobile/lib/l10n/app_ja.arb
-  - apps/mobile/android/app/google-services.json
-  - apps/mobile/lib/data/models/dtos/whats_new_response.dart
-  - apps/mobile/lib/ui/download/widgets/download_view.dart
-  - apps/web/public/intro/mobile/blog_input_view_android_snapshot.png
-  - apps/web/public/intro/mobile/photo_detail_view_android_snapshot.png
-  - apps/mobile/android/app/src/profile/AndroidManifest.xml
-  - apps/mobile/android/build.gradle.kts
-  - apps/mobile/lib/data/models/dtos/photo_download_request.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xhdpi/ic_launcher_new.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-20x20@2x.png
-  - apps/web/src/components/intro/IntroNav.tsx
-  - apps/web/src/lib/i18n/messages/ja.json
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/Contents.json
-  - apps/mobile/lib/screenshot/screenshot_mock_data.dart
-  - apps/mobile/lib/data/models/photo_entity.dart
-  - apps/mobile/.claude/skills/store-assets/pyproject.toml
-  - apps/mobile/assets/icons/icon_default.png
-  - apps/mobile/lib/data/services/app_icon_service.dart
-  - apps/web/src/pages/intro/IntroMobilePage.tsx
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/Contents.json
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/CapsuleBottomBar.swift
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-29x29@3x.png
-  - apps/web/src/pages/NotFoundPage.tsx
-  - apps/mobile/lib/data/services/file_download_service.dart
-  - apps/mobile/ios/Runner/Services/PhotoSaveable.swift
-  - apps/web/public/intro/mobile/photo_detail_view_ios_snapshot.png
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/CapsuleBottomBar.kt
-  - apps/web/src/lib/i18n/messages/zh-TW.json
   - .agents/skills/spectra-archive/SKILL.md
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-40x40.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/LaunchImage.imageset/README.md
-  - apps/mobile/lib/config/app_settings_keys.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/PhotoFileInfo.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-40x40@2x.png
-  - apps/mobile/lib/utils/extensions.dart
-  - apps/mobile/ios/Runner.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
-  - apps/mobile/ios/Runner/Applications/SceneDelegate.swift
-  - apps/mobile/assets/samples/sample_photo_08.jpg
-  - apps/mobile/.claude/skills/spectra-discuss/SKILL.md
-  - apps/mobile/lib/config/privacy_policy_url.dart
-  - apps/mobile/.claude/skills/spectra-archive/SKILL.md
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/ZoomableImage.kt
-  - apps/web/src/pages/LandingPage.tsx
-  - apps/mobile/lib/data/models/whats_new_item.dart
-  - apps/mobile/lib/ui/blog_input/widgets/blog_input_view.dart
-  - apps/mobile/.claude/skills/store-assets/uv.lock
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-20x20.png
-  - apps/mobile/scripts/sync_scenarios.dart
+  - .agents/skills/spectra-commit/SKILL.md
+  - .agents/skills/spectra-discuss/SKILL.md
+  - .agents/skills/spectra-drift/SKILL.md
+  - .agents/skills/spectra-ingest/SKILL.md
+  - .agents/skills/spectra-propose/SKILL.md
+  - AGENTS.md
+  - CLAUDE.md
+  - README.md
+  - apps/web/CLAUDE.md
   - apps/web/package.json
-  - apps/mobile/lib/l10n/app_localizations_ja.dart
-  - apps/mobile/lib/data/models/dtos/job_status_response.dart
-  - apps/mobile/.metadata
-  - apps/mobile/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_new.png
-  - apps/mobile/assets/icons/icon_new.png
-  - apps/mobile/lib/ui/settings/view_model/settings_view_model.dart
-  - apps/mobile/pubspec.lock
-  - apps/mobile/lib/l10n/app_localizations_zh.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/ThemeColors.kt
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/services/PhotoSaveable.kt
-  - apps/mobile/.maestro/take_screenshot.yaml
-  - apps/mobile/lib/data/repositories/settings_repository.dart
-  - apps/mobile/.claude/skills/store-assets/config.json
-  - apps/mobile/ios/Flutter/Release.xcconfig
-  - apps/mobile/ios/Runner.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
-  - apps/mobile/assets/samples/sample_photo_05.jpg
-  - apps/mobile/lib/data/models/fetch_result.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
-  - apps/mobile/assets/samples/sample_photo_01.jpg
-  - apps/mobile/assets/samples/sample_photo_07.jpg
-  - apps/mobile/.claude/skills/store-assets/generate.py
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/FileInfoSheet.swift
-  - apps/mobile/lib/config/app_icon.dart
-  - apps/mobile/android/app/src/debug/AndroidManifest.xml
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-29x29@3x.png
-  - apps/mobile/lib/ui/whats_new/view_model/whats_new_view_model.dart
-  - apps/mobile/android/app/src/main/res/mipmap-mdpi/ic_launcher_new.png
-  - apps/mobile/android/app/src/main/res/mipmap-xxhdpi/ic_launcher_new.png
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-20x20@3x.png
-  - apps/mobile/lib/ui/download/view_model/download_view_model.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/applications/channels/features/AppIconChannel.kt
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-29x29.png
-  - apps/mobile/lib/config/supported_locale.dart
-  - apps/mobile/android/app/src/main/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/view/PhotoViewerScreen.kt
-  - apps/mobile/.claude/skills/store-assets/fonts/.gitkeep
-  - apps/mobile/lib/l10n/app_localizations_en.dart
-  - apps/mobile/android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
-  - apps/mobile/ios/Runner.xcworkspace/xcshareddata/swiftpm/Package.resolved
-  - apps/mobile/android/settings.gradle.kts
-  - apps/mobile/ios/Flutter/AppFrameworkInfo.plist
-  - apps/mobile/ios/RunnerTests/ThemeColorsTests.swift
-  - apps/mobile/lib/screenshot/screenshot_scenario_definitions.dart
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/NewAppIcon.appiconset/ic_appicon_new-40x40@3x.png
-  - apps/mobile/ios/RunnerTests/PhotoViewerViewModelTests.swift
-  - apps/mobile/android/app/src/main/res/values/styles.xml
-  - apps/mobile/lib/l10n/app_ko.arb
-  - apps/mobile/lib/main.dart
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-60x60@3x.png
-  - apps/mobile/ios/Runner.xcworkspace/contents.xcworkspacedata
+  - apps/web/src/components/intro/FeatureCard.tsx
+  - apps/web/src/components/intro/IntroFooter.tsx
+  - apps/web/src/components/intro/IntroNav.tsx
+  - apps/web/src/components/intro/IntroSection.tsx
+  - apps/web/src/components/layout/AppLayout.tsx
+  - apps/web/src/components/layout/PublicLayout.tsx
+  - apps/web/src/components/layout/ScrollToTopOutlet.tsx
+  - apps/web/src/lib/config/privacy-policy.ts
   - apps/web/src/lib/config/public-navigation.ts
-  - apps/mobile/ios/Runner/Applications/Channels/Features/PhotoViewerChannel.swift
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/PhotoViewerController.swift
-  - apps/mobile/lib/config/bottom_sheet_animation.dart
-  - apps/mobile/ios/Runner/Features/PhotoViewer/View/ZoomableScrollView.swift
-  - apps/mobile/lib/config/theme.dart
-  - apps/mobile/ios/Runner/Resources/Assets.xcassets/AppIcon.appiconset/ic_appicon-83.5x83.5@2x.png
-  - apps/mobile/ios/Runner/Features/PhotoViewer/Model/ThemeColors.swift
-  - apps/mobile/ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings
-  - apps/mobile/lib/l10n/app_zh.arb
-  - apps/mobile/android/gradle/wrapper/gradle-wrapper.properties
-  - apps/web/src/components/intro/StepCard.tsx
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/services/blog-id.ts
+  - apps/web/src/pages/GalleryPage.tsx
+  - apps/web/src/pages/HomePage.tsx
+  - apps/web/src/pages/NotFoundPage.tsx
+  - apps/web/src/pages/PrivacyPolicyPage.tsx
+  - apps/web/src/routes.tsx
 tests:
-  - apps/web/src/__tests__/components/layout/PublicLayout.test.tsx
-  - apps/mobile/android/app/src/test/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/viewmodel/PhotoViewerViewModelTest.kt
-  - apps/mobile/test/widget_test.dart
-  - apps/mobile/test/ui/blog_input/blog_input_view_model_test.dart
-  - apps/mobile/android/app/src/test/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/ThemeColorsTest.kt
-  - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
-  - apps/web/src/__tests__/pages/HomePage.test.tsx
-  - apps/mobile/test/ui/core/naver_url_validator_test.dart
-  - apps/web/src/__tests__/components/intro/DownloadBadge.test.tsx
-  - apps/mobile/test/data/services/api_service_test.dart
-  - apps/web/src/__tests__/pages/LandingPage.test.tsx
-  - apps/mobile/test/ui/photo_detail/photo_detail_view_model_test.dart
-  - apps/mobile/test/data/repositories/photo_repository_test.dart
+  - apps/web/src/__tests__/components/intro/IntroSection.test.tsx
   - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
-  - apps/mobile/test/ui/download/download_view_model_test.dart
+  - apps/web/src/__tests__/components/layout/PublicLayout.test.tsx
+  - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
+  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
+  - apps/web/src/__tests__/pages/HomePage.test.tsx
   - apps/web/src/__tests__/routes.test.tsx
-  - apps/mobile/test/config/privacy_policy_url_test.dart
-  - apps/mobile/android/app/src/test/kotlin/com/leoho/naverBlogImageDownloader/android/features/photoviewer/model/PhotoFileInfoTest.kt
-  - apps/mobile/test/data/repositories/cache_repository_test.dart
-  - apps/mobile/test/ui/photo_gallery/photo_gallery_view_model_test.dart
 -->
 
 ---
@@ -2011,36 +1202,59 @@ tests:
 
 #### Scenario: 從自訂網域載入網站
 
-<!-- 只能在真實環境驗證，沒有自動化測試。證據：change serve-web-on-custom-domain 任務 3.2、3.3、3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change merge-landing-into-downloader-home 任務 3.2（顯示首頁）、serve-web-on-custom-domain 任務 3.2 與 3.3（憑證與資源載入）。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **WHEN** 使用者開啟 `https://naver-blog.leoho.app/`
-- **THEN** 瀏覽器顯示 `LandingPage`，憑證對這個網域有效，網站自己的 JS 與 CSS 都從 `https://naver-blog.leoho.app/assets/` 成功載入
+- **THEN** 瀏覽器顯示 `HomePage`（首次造訪先顯示歡迎卡），憑證對這個網域有效，網站自己的 JS 與 CSS 都從 `https://naver-blog.leoho.app/assets/` 成功載入
 
 #### Scenario: 舊網址轉到自訂網域
 
-<!-- 只能在真實環境驗證，沒有自動化測試；範例表的組合也是。證據：change serve-web-on-custom-domain 任務 3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+<!-- 只能在真實環境驗證，沒有自動化測試；範例表的組合也是。證據：change merge-landing-into-downloader-home 任務 3.2。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **WHEN** 使用者開啟舊網址底下的路徑
-- **THEN** 瀏覽器最後停在自訂網域的相同路徑，並顯示對應的頁面
+- **THEN** 瀏覽器轉到自訂網域的相同路徑，並顯示對應的頁面；這個路徑在 `web-legacy-redirects` 有轉址時，最後停在轉址目的地
 
 ##### Example: 轉址前後的網址
 
 | 開啟的網址 | 最後的網址 |
 | --- | --- |
 | `https://leoho0722.github.io/naver-blog-image-downloader/` | `https://naver-blog.leoho.app/` |
-| `https://leoho0722.github.io/naver-blog-image-downloader/app` | `https://naver-blog.leoho.app/app` |
+| `https://leoho0722.github.io/naver-blog-image-downloader/app` | `https://naver-blog.leoho.app/` |
 
 <!-- @trace
-source: serve-web-on-custom-domain
+source: merge-landing-into-downloader-home
 updated: 2026-12-25
 code:
   - .github/workflows/deploy-pages.yml
+  - README.md
   - apps/web/CLAUDE.md
   - apps/web/package.json
+  - apps/web/src/components/intro/FeatureCard.tsx
+  - apps/web/src/components/intro/IntroFooter.tsx
+  - apps/web/src/components/intro/IntroNav.tsx
+  - apps/web/src/components/intro/IntroSection.tsx
+  - apps/web/src/components/layout/AppLayout.tsx
+  - apps/web/src/components/layout/PublicLayout.tsx
+  - apps/web/src/components/layout/ScrollToTopOutlet.tsx
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/lib/services/blog-id.ts
+  - apps/web/src/pages/GalleryPage.tsx
+  - apps/web/src/pages/HomePage.tsx
+  - apps/web/src/pages/NotFoundPage.tsx
+  - apps/web/src/routes.tsx
   - infra/README.md
   - infra/platform/VERSION
   - infra/platform/api-gateway.yaml
 tests:
+  - apps/web/src/__tests__/components/intro/IntroSection.test.tsx
+  - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
+  - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
+  - apps/web/src/__tests__/pages/GalleryPage.test.tsx
+  - apps/web/src/__tests__/pages/HomePage.test.tsx
+  - apps/web/src/__tests__/routes.test.tsx
   - infra/contract/platform/api_gateway_test.go
   - infra/contract/workflows/deploy_pages_test.go
 -->
