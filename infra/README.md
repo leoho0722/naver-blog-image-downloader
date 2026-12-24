@@ -1984,9 +1984,11 @@ filter event = "dispatch_failure"
   filter @message like /張沒有 egjs-visible 標記、不擷取/
   | parse @message "找到 * 張圖片，另有 * 張沒有" as found_photos, skipped_photos
   | filter skipped_photos > 0
-  | fields @timestamp, @logStream, found_photos, skipped_photos
   | sort @timestamp desc
+  | display @timestamp, @logStream, found_photos, skipped_photos
   ```
+
+  最後一行用 `display`：`parse` 取出的欄位再列進 `fields`，Logs Insights 會以「Ephemeral field is already defined」拒絕這個查詢。
 
   這一行是 debug 訊息，沒有任務 ID：在同一個 log stream 往前找最近的「Worker 開始處理任務」，就是這個任務。整篇文章的圖片都沒有標記時不會有這一行，任務會以「等待圖片元素超時」失敗。偶爾一兩張可能是文章裡的裝飾圖；很多文章都有、張數又多時，代表 Naver 改了頁面，要更新 `apps/backend/src/extraction/naver.py` 的選擇器。
 

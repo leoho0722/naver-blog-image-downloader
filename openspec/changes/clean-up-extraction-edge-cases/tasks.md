@@ -43,9 +43,10 @@
 
 ## 4. 文件與整體驗證
 
-- [ ] 4.1 [after: 3.2, 3.3] `infra/README.md` 的日常觀察有兩個新的查詢：漏抓的照片，以及擷取之後仍寫出 core dump 的任務。
+- [x] 4.1 [after: 3.2, 3.3] `infra/README.md` 的日常觀察有兩個新的查詢：漏抓的照片，以及擷取之後仍寫出 core dump 的任務。
   - 漏抓照片的那一行沒有任務 ID，所以查詢帶 `@logStream`，並寫明：在同一個 log stream 往前找最近的「Worker 開始處理任務」，就是這個任務。整篇都沒有可見標記的文章不會有這一行，要看「等待圖片元素超時」的失敗。
   - 驗證：兩個查詢以唯讀身分在正式環境的日誌群組執行，沒有語法錯誤；部署 3.2.1 之前查不到新的欄位是正常的。
+  - 結果（2026-12-24，`naver-readonly`，正式環境照片函式最近 7 天的日誌，部署 3.2.1 之前）：漏抓照片的查詢原本以 `fields` 列出 `parse` 取出的欄位，被 Logs Insights 拒絕；改用 `display` 之後兩個查詢都執行成功，結果都是 0 列。另外以同樣的寫法解析目前版本的「找到 N 張圖片」，取得 40 列；以新訊息的文字模擬時，兩個張數都解析得到。
 - [x] 4.2 [after: 4.1] 以正式映像與真實的 Chromium 驗證：
   - 依 `apps/backend/CLAUDE.md` 的指令執行 `test_extraction_in_chromium.py`，再加上 `-e AWS_LAMBDA_FUNCTION_NAME=chromium-test` 執行一次；兩次都全部通過、沒有略過，把結果記在這個任務下方。
   - `apps/backend/CLAUDE.md` 的 Chromium 測試指令寫明要跑這兩次，因為 Lambda 裡外用的暫存目錄不同。
