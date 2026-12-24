@@ -163,7 +163,7 @@ jobs:
       - name: Build web app
         working-directory: apps/web
         env:
-          VITE_BASE_PATH: /naver-blog-image-downloader/
+          VITE_BASE_PATH: /
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
           VITE_API_STAGE: ${{ secrets.VITE_API_STAGE }}
         run: pnpm build
