@@ -269,7 +269,7 @@ tests:
 ---
 ### Requirement: Photo job submissions name the reason for a rejected request with an error code
 
-Both photo job submission routes, the job service's `POST /api/photos` and the Go backend's `POST /api/photos/agent`, SHALL answer every HTTP 400 with exactly one submission request error code from the table below, and SHALL answer the same request with the same code, except for the differences this requirement lists. The `error` of the response SHALL be the code's message followed by `（錯誤代碼：<value>）`, where `<value>` is the code's decimal value, for example `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2015）`; the response SHALL NOT carry any field other than `error`. The `submit_rejected` line that accompanies the response SHALL carry, next to its other fields, `error_code`, the code's value as a JSON integer, and `error_meaning`, the code's meaning from the table. Each backend SHALL define the codes as an enumeration named `SubmissionRequestErrorCode` with the listed member names and values, including the codes that the backend never produces, and SHALL provide a lookup that returns the meaning of a listed value and `未知的錯誤代碼` for any other value without raising. A released value SHALL NOT change.
+兩條照片任務的提交路由，任務服務的 `POST /api/photos` 與 Go 後端的 `POST /api/photos/agent`，每一個 HTTP 400 SHALL 剛好帶下表的一個提交請求錯誤代碼，而且 SHALL 對相同的請求回相同的代碼，這個需求列出的差異除外。回應的 `error` SHALL 是代碼的訊息，後面接 `（錯誤代碼：<value>）`，其中 `<value>` 是代碼的十進位數值，例如 `這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2015）`；回應 SHALL NOT 帶 `error` 以外的欄位。隨回應寫下的 `submit_rejected` SHALL 在其他欄位之外，帶 `error_code`（代碼的數值，JSON 整數）與 `error_meaning`（表裡的意思）。兩個後端 SHALL 各自以名稱是 `SubmissionRequestErrorCode` 的列舉定義這些代碼，成員名稱與數值照下表，包括自己不會產生的代碼，並 SHALL 提供查詢函式：表列的數值回傳它的意思，其他數值回傳 `未知的錯誤代碼`，不發生錯誤。已經發布的數值 SHALL NOT 改變。
 
 | Value | Member | Meaning (`error_meaning`) | Message | Produced by |
 | --- | --- | --- | --- | --- |
@@ -288,30 +288,37 @@ Both photo job submission routes, the job service's `POST /api/photos` and the G
 | 2031 | `IDEMPOTENCY_KEY_MISSING_OR_REPEATED` | `沒有剛好一個 Idempotency-Key 標頭` | request format | both |
 | 2032 | `IDEMPOTENCY_KEY_NOT_UUID` | `Idempotency-Key 不是標準寫法的 UUID` | request format | both |
 | 2041 | `EVENT_VERSION_UNSUPPORTED` | `API Gateway 的事件版本不是 2.0` | request format | the Go backend only |
+| 2042 | `EVENT_UNREADABLE` | `事件不是 API Gateway 的請求格式` | request format | the Go backend only |
 
-The request format message is `這次送出的內容無法處理，請重新整理頁面後再試一次。` and the article URL message is `請貼上單篇 Naver 部落格文章的網址。`. When a request has several problems, its code SHALL be the first one that applies in this order:
+表裡的 request format 訊息是 `這次送出的內容無法處理，請重新整理頁面後再試一次。`，article URL 訊息是 `請貼上單篇 Naver 部落格文章的網址。`。請求有好幾個問題時，代碼 SHALL 是下列順序裡第一個符合的：
 
-1. The API Gateway event version is not `2.0` (2041; only the Go backend checks it).
-2. The body itself: it is missing or empty (2001), larger than 16384 bytes in UTF-8 (2002), or marked `isBase64Encoded` and unusable (2003); the job service also answers body text holding a surrogate code point that cannot be encoded in UTF-8 with 2017 at this step. The job service checks these in the order 2003, 2001, 2017, 2002.
-3. The first JSON value of the body, after leading JSON whitespace, is not valid JSON, including `NaN`, `Infinity`, `-Infinity`, a body of only whitespace, and a truncated value (2011). JSON whitespace is only space, tab (U+0009), line feed (U+000A), and carriage return (U+000D); any other character before the first value, such as U+000B, U+000C, U+00A0, or U+3000, makes the value invalid. A number SHALL be read as far as its characters can continue it: after the integer part, `.` SHALL start a fraction, and `e` or `E`, with an optional `+` or `-`, SHALL start an exponent, each of which SHALL hold at least one digit, so a number cut off after its decimal point, after `e` or `E`, or after the sign of its exponent, such as `1.`, `1.e5`, `1e`, or `1e+`, is a truncated value even when it is the whole body. A number SHALL NOT by itself make the value invalid: `1e400`, `1e9999999999999999999`, and an integer of any length are valid JSON wherever they appear.
-4. Anything other than JSON whitespace follows the first value (2012), such as `1.5.`, where the complete number `1.5` is followed by `.`.
-5. A string anywhere in the value, member names included, and including a string inside a value that a repeated member name replaces, holds a `\u` escape, in either letter case, of a code point in U+D800–U+DFFF that does not form a valid surrogate pair with the escape next to it (2017). A valid pair such as `\ud83d\ude00` or `\uD83D\uDE00` is not a problem, and an escaped backslash followed by the text `ud800`, which the body text writes as `\\ud800`, holds no escape of a code point.
-6. The value is not a JSON object (2013).
-7. An object at any depth names a member twice, comparing the decoded names, whether or not the values are equal (2014).
-8. The top-level object has a member whose name is not exactly `blog_url`, including a name such as `BLOG_URL` that differs only in letter case (2015).
-9. The `blog_url` value is neither a string nor null (2016).
-10. `blog_url` is absent or null (2021), or is a string that the article URL check of the requirement "Photo jobs accept only single Naver blog article URLs" rejects, including the empty string (2022).
-11. The number of headers whose name equals `Idempotency-Key` without regard to letter case is not exactly one (2031), or the value of that header with surrounding whitespace removed is not a UUID that the backend accepts, including an empty value (2032).
+1. 事件是 JSON 物件、不是背景 worker 的事件，卻讀不成 API Gateway 的請求格式（2042），例如標頭不是物件；或 API Gateway 的事件版本不是 `2.0`（2041）。兩者都只有 Go 後端檢查。
+2. 本文本身：缺少或是空的（2001）、以 UTF-8 計算超過 16384 位元組（2002），或標成 `isBase64Encoded` 而且無法使用（2003）；本文文字含有無法以 UTF-8 編碼的代理字元時，任務服務也在這一步回 2017。任務服務檢查的順序是 2003、2001、2017、2002。
+3. 略過開頭的 JSON 空白字元之後，本文的第一個 JSON 值不是合法的 JSON（2011），包括 `NaN`、`Infinity`、`-Infinity`、只有空白字元的本文，以及中斷的值。JSON 空白字元只有空格、tab（U+0009）、換行（U+000A）與歸位（U+000D）；第一個值之前有其他任何字元，例如 U+000B、U+000C、U+00A0 或 U+3000，都讓這個值不合法。數字 SHALL 一直讀到後面的字元不能再延續它為止：整數部分之後的 `.` SHALL 開始小數，`e` 或 `E`（後面可以有 `+` 或 `-`）SHALL 開始指數，兩者都 SHALL 至少有一個數字，所以在小數點之後、`e` 或 `E` 之後，或指數的正負號之後中斷的數字，例如 `1.`、`1.e5`、`1e` 或 `1e+`，即使是整個本文也算中斷的值。數字 SHALL NOT 因為本身的大小讓值不合法：`1e400`、`1e9999999999999999999` 與任何長度的整數，出現在哪裡都是合法的 JSON。
+4. 第一個值之後還有 JSON 空白字元以外的內容（2012），例如 `1.5.`，完整的數字 `1.5` 後面接著 `.`。
+5. 值裡任何地方的字串，包括成員名稱，也包括被重複的成員名稱取代的值裡的字串，含有 `\u` 跳脫（不分大小寫）寫出的 U+D800–U+DFFF 碼位，而且沒有和相鄰的跳脫組成有效的代理對（2017）。有效的一對，例如 `\ud83d\ude00` 或 `\uD83D\uDE00`，不算問題；跳脫過的反斜線後面接文字 `ud800`，也就是本文寫成 `\\ud800`，不是碼位的跳脫。
+6. 值不是 JSON 物件（2013）。
+7. 任何深度的物件有兩個相同的成員名稱，以解碼後的名稱比較，不論值是否相同（2014）。
+8. 最外層的物件有名稱不是剛好 `blog_url` 的成員，包括只有大小寫不同的名稱，例如 `BLOG_URL`（2015）。
+9. `blog_url` 的值不是字串也不是 null（2016）。
+10. `blog_url` 沒有出現或是 null（2021），或是需求「Photo jobs accept only single Naver blog article URLs」的文章網址檢查拒絕的字串，包括空字串（2022）。
+11. 名稱不分大小寫等於 `Idempotency-Key` 的標頭不是剛好一個（2031），或那個標頭的值去掉前後空白之後不是後端接受的 UUID，包括空的值（2032）。
 
-The two backends SHALL differ only in these requests: a request whose API Gateway event version is not `2.0`, which the Go backend answers with 2041 while the job service does not check the version; a body marked `isBase64Encoded`, which the job service always answers with 2003 while the Go backend decodes it, answers an empty encoded or decoded body with 2001, an encoded or decoded body over the limit with 2002, text that is not valid base64 with 2003, and otherwise handles the decoded body; body text that holds a surrogate code point itself rather than an escape, which the Go backend never receives; and a header name that equals `Idempotency-Key` only under Unicode case folding beyond ASCII, which only the Go backend counts.
+兩個後端 SHALL 只在這些請求上不同：
 
-`contracts/job/submission_request_errors.json` SHALL list every code in `codes`, each with `value`, `name`, and `meaning`, and SHALL list in `cases` every row of the examples of this requirement and other requests that both backends answer with the same code, each with a unique non-empty `name`, the body text in `body`, the headers in `headers`, and the expected code in `error_code`; it SHALL NOT contain a request from the differences above. The Python and Go unit tests SHALL read the file, SHALL fail when their enumeration differs from `codes` in any member name, value, or meaning, and SHALL submit every case to their own route and fail when the response or the `submit_rejected` line differs from the case's expected code. When the file and this requirement disagree, this requirement SHALL decide.
+- 事件是 JSON 物件、不是背景 worker 的事件，卻讀不成 API Gateway 的請求格式時，Go 後端回 2042，任務服務不做這個檢查。
+- API Gateway 事件版本不是 `2.0` 的請求，Go 後端回 2041，任務服務不檢查版本。
+- 標成 `isBase64Encoded` 的本文，任務服務一律回 2003；Go 後端會解碼：編碼或解碼後是空的本文回 2001，編碼或解碼後超過上限的回 2002，不是合法 base64 的文字回 2003，其他情況處理解碼後的本文。
+- 本文文字含有代理字元本身而不是跳脫，Go 後端不會收到這種請求。
+- 只有在 ASCII 以外的 Unicode 大小寫轉換下才等於 `Idempotency-Key` 的標頭名稱，只有 Go 後端會計入。
+
+`contracts/job/submission_request_errors.json` SHALL 在 `codes` 列出每一個代碼，各帶 `value`、`name` 與 `meaning`；`cases` SHALL 剛好是這個需求三張範例表的每一列，各帶不重複、不是空的 `name`，本文文字 `body`、標頭 `headers`，以及預期的代碼 `error_code`；這個檔案 SHALL NOT 包含上述差異裡的請求。Python 與 Go 的單元測試 SHALL 讀取這個檔案；自己的列舉和 `codes` 有任何成員名稱、數值或意思不同時 SHALL 失敗；SHALL 把每一個案例送到自己的路由，回應或 `submit_rejected` 和案例預期的代碼不同時 SHALL 失敗。這個檔案和這個需求不一致時，SHALL 以這個需求為準。
 
 #### Scenario: Name the reason for each rejected submission
 
-- **GIVEN** no stored jobs, the article URL `https://blog.naver.com/user/12345`, and the valid key `00000000-0000-4000-8000-000000000011`; each code span in the table holds the body text character for character, so `\ud800` stands for the six characters of that JSON escape and `\\ud800` for an escaped backslash followed by the text `ud800`
-- **WHEN** a client submits the listed body with the listed `Idempotency-Key` header to `POST /api/photos` or `POST /api/photos/agent`
-- **THEN** the response is HTTP 400 with the listed code's message followed by `（錯誤代碼：<code>）`, the `submit_rejected` line carries that `error_code` and its `error_meaning`, no job service operation is called, and no background event is dispatched
+- **GIVEN** 沒有保存的任務，文章網址是 `https://blog.naver.com/user/12345`，有效的 key（表裡的 the valid key）是 `00000000-0000-4000-8000-000000000011`；表裡每一段程式碼文字都逐字元是本文文字，所以 `\ud800` 代表那個 JSON 跳脫的六個字元，`\\ud800` 代表跳脫過的反斜線後面接文字 `ud800`
+- **WHEN** 使用端帶表列的 `Idempotency-Key` 標頭，把表列的本文送到 `POST /api/photos` 或 `POST /api/photos/agent`
+- **THEN** 回應是 HTTP 400，內容是表列代碼的訊息後面接 `（錯誤代碼：<code>）`，`submit_rejected` 帶那個 `error_code` 與它的 `error_meaning`，沒有呼叫任務服務的操作，也沒有派送背景事件
 
 ##### Example: requests and their codes
 
@@ -378,9 +385,9 @@ The two backends SHALL differ only in these requests: a request whose API Gatewa
 
 #### Scenario: Pick the first problem in the fixed order
 
-- **GIVEN** no stored jobs
-- **WHEN** a client submits a listed request that has more than one problem to either submission route
-- **THEN** the response carries the listed code, which belongs to the problem that comes first in the order of this requirement
+- **GIVEN** 沒有保存的任務
+- **WHEN** 使用端把表列、有好幾個問題的請求送到任何一條提交路由
+- **THEN** 回應帶表列的代碼，也就是照這個需求的順序最先遇到的問題
 
 ##### Example: requests with several problems
 
@@ -399,9 +406,9 @@ The two backends SHALL differ only in these requests: a request whose API Gatewa
 
 #### Scenario: Read a number cut off before its digits as malformed JSON
 
-- **GIVEN** no stored jobs and the valid key `00000000-0000-4000-8000-000000000011`
-- **WHEN** a client submits the listed body text, with that key, to `POST /api/photos` or `POST /api/photos/agent`
-- **THEN** the response is HTTP 400 with the request format message followed by `（錯誤代碼：<code>）` for the listed code, and no job service operation is called
+- **GIVEN** 沒有保存的任務，有效的 key 是 `00000000-0000-4000-8000-000000000011`
+- **WHEN** 使用端帶那把 key，把表列的本文文字送到 `POST /api/photos` 或 `POST /api/photos/agent`
+- **THEN** 回應是 HTTP 400，內容是 request format 訊息後面接表列代碼的 `（錯誤代碼：<code>）`，沒有呼叫任務服務的操作
 
 ##### Example: numbers at the top level
 
@@ -453,20 +460,28 @@ The two backends SHALL differ only in these requests: a request whose API Gatewa
 | `-0` | 2013 | a complete number |
 | `1.0` | 2013 | a complete number |
 
+#### Scenario: Name the reason for an event that is not an API Gateway request
+
+- **GIVEN** 一個讀不成 API Gateway 請求格式的事件，例如 `headers` 是字串
+- **WHEN** Go 後端的 Lambda 入口收到這個事件
+- **THEN** 回應是 HTTP 400 與 `{"error": "這次送出的內容無法處理，請重新整理頁面後再試一次。（錯誤代碼：2042）"}`，沒有呼叫任務服務的操作，也沒有派送背景事件
+- **AND** 日誌有一筆等級是 warn 的 `submit_rejected`，帶 `error_code: 2042`、它的 `error_meaning` 與 `reason: "unreadable_event"`，不含事件的內容
+
 #### Scenario: Every implementation agrees on the shared submission cases
 
 - **GIVEN** `contracts/job/submission_request_errors.json`
-- **WHEN** the Python and Go unit tests run
-- **THEN** each test checks every entry of `codes` against its `SubmissionRequestErrorCode` and every entry of `cases` against its own submission route, and an entry that differs fails that test
+- **WHEN** 執行 Python 與 Go 的單元測試
+- **THEN** 每個測試以自己的 `SubmissionRequestErrorCode` 檢查 `codes` 的每一筆，以自己的提交路由檢查 `cases` 的每一筆，有任何一筆不同就讓那個測試失敗
 
 #### Scenario: Look up the meaning of an unknown code
 
-- **WHEN** the lookup of either backend receives the value 2000 or 1001
-- **THEN** it returns `未知的錯誤代碼` without raising
+- **WHEN** 任何一個後端的查詢函式收到數值 2000 或 1001
+- **THEN** 回傳 `未知的錯誤代碼`，不發生錯誤
+
 
 <!-- @trace
-source: fix-go-submission-edge-cases
-updated: 2026-12-20
+source: align-go-submission-outcomes
+updated: 2026-12-24
 code:
   - apps/backend-go/CLAUDE.md
   - apps/backend-go/README.md
@@ -477,7 +492,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/request_body.py
   - apps/backend/src/routes/jobs.py
@@ -485,6 +499,15 @@ code:
   - apps/backend/uv.lock
   - contracts/job/README.md
   - contracts/job/submission_request_errors.json
+  - apps/backend-go/main.go
+  - apps/backend-go/submission.go
+  - apps/backend-go/dispatch.go
+  - apps/backend-go/worker.go
+  - apps/backend-go/observability.go
+  - apps/backend-go/job_service_client.go
+  - apps/backend-go/secret.go
+  - infra/ai-parser.yaml
+  - infra/README.md
 tests:
   - apps/backend-go/article_test.go
   - apps/backend-go/helpers_test.go
@@ -496,6 +519,11 @@ tests:
   - apps/backend/tests/test_photo_job_routes.py
   - apps/backend/tests/test_regular_job_submission.py
   - apps/backend/tests/test_submission_request_errors.py
+  - apps/backend-go/submission_test.go
+  - apps/backend-go/dispatch_test.go
+  - apps/backend-go/job_service_client_test.go
+  - apps/backend-go/worker_claim_test.go
+  - apps/backend-go/infra_contract_test.go
 -->
 
 ---

@@ -406,78 +406,104 @@ tests:
 ---
 ### Requirement: API client with timeout, retry, and dual-layer JSON parsing
 
-The API client at `lib/api/client.ts` SHALL provide a POST request and a read-only GET request. Both SHALL wrap `fetch()` with a 30-second timeout via `AbortController` and dual-layer JSON parsing for API Gateway Lambda proxy responses where the `body` field is a JSON string. A GET request SHALL send no request body and no request header set by the client, so that the browser sends it without a CORS preflight. A GET request, and a POST request that carries an `Idempotency-Key`, SHALL be retried automatically on HTTP 502, HTTP 503, HTTP 504, a network error, or a timeout (max 3 attempts, exponential backoff 1s/2s), reusing the same headers. Any other request SHALL be sent once when it receives HTTP 502, HTTP 503, or HTTP 504, and SHALL NOT be retried after a network error or a timeout. An HTTP 500 response SHALL be returned to the caller only when its body carries a job or package `status`; otherwise the client SHALL throw. Every error the client throws SHALL be an `ApiError` that records the failure type (network, timeout, server unavailable, server error, or other), the HTTP status when present, and the server's `error` string when present. The `ApiError` message SHALL be for debugging only and SHALL NOT be displayed to users. Only an error thrown by the `fetch()` call itself SHALL be classified as a network failure; an error raised while reading or parsing a received response SHALL propagate unchanged and SHALL NOT be retried as a network failure.
+`lib/api/client.ts` 的 API client SHALL 提供 POST 請求與唯讀的 GET 請求。兩者 SHALL 以 `fetch()` 送出，並解開 API Gateway Lambda proxy 的雙層 JSON，也就是 `body` 欄位是 JSON 字串的回應。GET 請求 SHALL NOT 帶請求內容，也 SHALL NOT 帶 client 自己設定的請求標頭，讓瀏覽器不必先送 CORS 預檢。
+
+**時限**：每一次請求 SHALL 以 `AbortController` 設 30 秒時限，從送出請求算到讀完回應內容。讀取成功回應的內容時被這個時限中止，SHALL 視為逾時，並適用和其他逾時相同的重送規則；錯誤回應的內容讀不完（包括超過時限與連線中斷）或不是 JSON 時，SHALL 當成沒有內容，依 HTTP 狀態碼處理。
+
+**重送**：GET 請求，以及帶 `Idempotency-Key` 的 POST 請求，遇到 HTTP 502、503、504、網路錯誤或逾時時 SHALL 自動重送，最多嘗試 3 次，間隔 1 秒與 2 秒，沿用相同的標頭。其他請求遇到 HTTP 502、503 或 504 時 SHALL 只送一次，網路錯誤或逾時之後也 SHALL NOT 重送。
+
+**識別碼**：任務與打包的識別碼放進路徑之前 SHALL 先做百分比編碼。識別碼是空字串、`.` 或 `..` 時，client SHALL 丟出失敗類型是 other 的 `ApiError`，SHALL NOT 送出請求，因為放進路徑之後會指到別的路徑：空字串讓那一段路徑空白，瀏覽器則把 `.` 與 `..`（包括編碼後的 `%2E`）當成同一層或上一層路徑。
+
+**錯誤**：HTTP 500 的回應只有在內容帶有任務或打包的 `status` 時 SHALL 回傳給呼叫端，否則 client SHALL 丟出錯誤。client 丟出的錯誤 SHALL 是 `ApiError`，記下失敗類型（network、timeout、server unavailable、server error 或 other）、因為 HTTP 狀態碼而失敗時的狀態碼，以及伺服器有回的 `error` 字串；網路錯誤與逾時不帶狀態碼。`ApiError` 的訊息 SHALL 只供除錯，SHALL NOT 顯示給使用者。只有 `fetch()` 本身丟出的錯誤 SHALL 歸為連線失敗；讀取或解析成功回應的內容時發生的錯誤，除了上述的內容逾時，SHALL 原樣丟出，SHALL NOT 當成連線失敗而重送。
 
 #### Scenario: Successful API call with dual-layer JSON
 
-- **WHEN** the API returns `{ "statusCode": 200, "body": "{\"job_id\": \"abc\"}" }`
-- **THEN** the client parses the outer JSON, detects the string `body` field, and returns `{ "job_id": "abc" }`
+- **WHEN** API 回傳 `{ "statusCode": 200, "body": "{\"job_id\": \"abc\"}" }`
+- **THEN** client 解析外層 JSON，發現 `body` 欄位是字串，回傳 `{ "job_id": "abc" }`
 
 #### Scenario: Request timeout after 30 seconds
 
-- **WHEN** the API does not respond within 30 seconds
-- **THEN** the client aborts the request and throws a timeout error
+- **WHEN** API 在 30 秒內沒有回應
+- **THEN** client 中止請求並丟出逾時錯誤
+
+#### Scenario: 回應內容一直沒傳完時視為逾時
+
+- **GIVEN** 伺服器已送出狀態碼與標頭，內容卻一直沒有傳完
+- **WHEN** client 送出表列的請求
+- **THEN** 每次滿 30 秒就中止，送出的次數與最後的結果如表列
+
+##### Example: 內容沒傳完時的結果
+
+| 請求 | 狀態碼 | 送出次數 | 結果 |
+| --- | --- | --- | --- |
+| GET | 200 | 3 | 失敗類型是 timeout 的 `ApiError` |
+| 帶 `Idempotency-Key` 的 POST | 202 | 3，每次同一把 key | 失敗類型是 timeout 的 `ApiError` |
+| 沒有 `Idempotency-Key` 的 POST | 202 | 1 | 失敗類型是 timeout 的 `ApiError` |
+| GET | 503 | 3 | 失敗類型是 server unavailable、狀態碼是 503 的 `ApiError`，沒有伺服器的 `error` 字串 |
+| GET | 400 | 1 | 失敗類型是 other、狀態碼是 400 的 `ApiError`，沒有伺服器的 `error` 字串 |
+
+#### Scenario: 識別碼會改變請求路徑時不送出請求
+
+- **WHEN** 以空字串、`.` 或 `..` 當成識別碼，查詢任務狀態或打包狀態
+- **THEN** client 丟出失敗類型是 other 的 `ApiError`，沒有送出任何請求
 
 #### Scenario: Send a status query as a simple GET request
 
-- **WHEN** the client sends a GET request for `/api/jobs/abc`
-- **THEN** the request uses method `GET`, has no body, and carries no `Content-Type` or `Idempotency-Key` header
+- **WHEN** client 對 `/api/jobs/abc` 送出 GET 請求
+- **THEN** 請求的方法是 `GET`，沒有內容，也沒有 `Content-Type` 或 `Idempotency-Key` 標頭
 
 #### Scenario: Retry on 503 with exponential backoff
 
-- **GIVEN** a GET request or a POST request that carries an `Idempotency-Key`
-- **WHEN** the API returns HTTP 503 on the first two attempts and HTTP 200 on the third
-- **THEN** the client retries after 1s and 2s delays, then returns the successful response
+- **GIVEN** GET 請求，或帶 `Idempotency-Key` 的 POST 請求
+- **WHEN** API 前兩次回 HTTP 503，第三次回 HTTP 200
+- **THEN** client 在 1 秒與 2 秒之後重送，並回傳成功的回應
 
 #### Scenario: Exhaust retries on persistent 502
 
-- **GIVEN** a GET request or a POST request that carries an `Idempotency-Key`
-- **WHEN** the API returns HTTP 502 on all 3 attempts
-- **THEN** the client throws an error after the third failed attempt
+- **GIVEN** GET 請求，或帶 `Idempotency-Key` 的 POST 請求
+- **WHEN** API 3 次都回 HTTP 502
+- **THEN** client 在第三次失敗之後丟出錯誤
 
 #### Scenario: Send an unkeyed submission once on 504
 
-- **GIVEN** a POST request that carries no `Idempotency-Key`
-- **WHEN** the API returns HTTP 504, HTTP 503, or HTTP 502
-- **THEN** the client sends the request once and throws an `ApiError` with failure type server unavailable and the received HTTP status
+- **GIVEN** 沒有帶 `Idempotency-Key` 的 POST 請求
+- **WHEN** API 回 HTTP 504、503 或 502
+- **THEN** client 只送一次，並丟出失敗類型是 server unavailable、帶收到的 HTTP 狀態碼的 `ApiError`
 
 #### Scenario: Keep polling through a brief network error
 
-- **GIVEN** the Web client is polling a job status
-- **WHEN** one status request fails with a network error and its retry succeeds
-- **THEN** polling continues without showing an error and the job result is used when it completes
+- **GIVEN** 網頁正在輪詢任務狀態
+- **WHEN** 其中一次查詢發生網路錯誤，而重送成功
+- **THEN** 輪詢繼續，沒有顯示錯誤，任務完成時使用它的結果
 
 #### Scenario: Return a failed status carried by HTTP 500 from a GET request
 
-- **WHEN** a GET request receives HTTP 500 with body `{"package_id": "p1", "status": "failed", "error": "打包失敗"}`
-- **THEN** the client returns that body to the caller instead of throwing
+- **WHEN** GET 請求收到 HTTP 500，內容是 `{"package_id": "p1", "status": "failed", "error": "打包失敗"}`
+- **THEN** client 把那份內容回傳給呼叫端，沒有丟出錯誤
 
 #### Scenario: Record the failure type of a thrown error
 
-- **WHEN** the API returns HTTP 404 with a non-JSON body
-- **THEN** the client throws an `ApiError` with failure type other, HTTP status 404, and no server `error` string
+- **WHEN** API 回 HTTP 404，內容不是 JSON
+- **THEN** client 丟出失敗類型是 other、HTTP 狀態碼是 404、沒有伺服器 `error` 字串的 `ApiError`
 
 #### Scenario: Keep response processing errors out of the network category
 
-- **GIVEN** a GET request whose response body cannot be processed and raises a `TypeError`
-- **WHEN** the client handles the response
-- **THEN** the client sends the request once and rethrows that error instead of an `ApiError` with failure type network
+- **GIVEN** GET 請求的回應內容無法處理，並引發 `TypeError`
+- **WHEN** client 處理這個回應
+- **THEN** client 只送一次請求，並原樣丟出那個錯誤，不是失敗類型為 network 的 `ApiError`
 
 
 <!-- @trace
-source: switch-web-to-resource-routes
-updated: 2026-12-16
+source: harden-web-client-edge-cases
+updated: 2026-12-24
 code:
   - .github/workflows/web-ci.yml
   - README.md
   - apps/backend-go/README.md
-  - apps/backend-go/submit.go
   - apps/backend-go/worker.go
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
-  - apps/backend/src/routes/photos.py
   - apps/web/.npmrc
   - apps/web/CLAUDE.md
   - apps/web/package.json
@@ -492,9 +518,12 @@ code:
   - apps/web/src/lib/stores/use-blog-input-store.ts
   - apps/web/src/lib/stores/use-download-store.ts
   - infra/README.md
+  - apps/web/src/lib/hooks/use-modal-dialog.ts
+  - apps/web/src/components/download/DownloadProgress.tsx
+  - apps/web/vite.config.ts
+  - apps/web/browser-targets.ts
 tests:
   - apps/backend-go/observability_test.go
-  - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
   - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_ai_packaging.py
@@ -502,6 +531,8 @@ tests:
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
   - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/lib/services/url-validator.test.ts
+  - apps/web/src/__tests__/test-utils/dialog.ts
+  - apps/web/src/__tests__/build/browser-support.test.ts
 -->
 
 ---
@@ -594,41 +625,53 @@ tests:
 ---
 ### Requirement: M3 color theme with dark mode support
 
-The app SHALL define light and dark color tokens as CSS custom properties on `:root` in `apps/web/src/index.css`, keeping the Material 3 token names (`--color-primary`, `--color-surface`, `--color-scrim`, and the rest). Each color token SHALL resolve through the CSS `light-dark()` function so that one declaration carries both the light and the dark value. `apps/web/index.html` SHALL declare `<meta name="color-scheme" content="light dark">`. The `:root` `color-scheme` property SHALL default to `light dark` and SHALL switch to `dark` or `light` when the meta content is `dark` or `light`, so that color tokens, scrollbars, and native form controls follow the meta. The `<html>` element SHALL NOT carry a `dark` class. Styles that branch on non-color values SHALL key off a `--color-scheme` custom property on `:root` that is derived from the same meta and from the `prefers-color-scheme` media query.
+App SHALL 在 `apps/web/src/index.css` 的 `:root` 以 CSS 自訂屬性定義亮色與暗色的色彩 token，沿用 Material 3 的名稱（`--color-primary`、`--color-surface`、`--color-scrim` 等）。每個色彩 token 在原始碼 SHALL 以 `light-dark()` 一次寫出亮色與暗色兩個值。`apps/web/index.html` SHALL 宣告 `<meta name="color-scheme" content="light dark">`。
+
+**跟著 meta 切換**：`:root` 的 `color-scheme` SHALL 預設是 `light dark`。根元素宣告了 `color-scheme` 之後，瀏覽器不再採用 meta 的值，所以 CSS SHALL 以 `:has()` 比對這個 meta 的 `content` 屬性：值是 `dark` 或 `light` 時，把 `:root` 的 `color-scheme` 改成同一個值，讓色彩 token、捲軸與原生表單元件跟著 meta。`<html>` 元素 SHALL NOT 帶 `dark` class。
+
+**色彩以外的樣式**：要分亮暗的非色彩樣式 SHALL 依 `:root` 的 `--color-scheme` 判斷。這個自訂屬性 SHALL 由 CSS 產生：預設是 `light`，`prefers-color-scheme: dark` 時是 `dark`，meta 的 `content` 是 `light` 或 `dark` 時以同一組 `:has()` 規則改成那個值。瀏覽器不支援 style query 時，這類樣式 SHALL 維持亮色的值，內容仍可閱讀。
+
+**支援的瀏覽器**：網站支援的最低版本 SHALL 是 Chrome 111、Edge 111、Safari 16.4（含 iOS 16.4）與 Firefox 128，並 SHALL 明列在建置設定的 `build.target`，不使用 Vite 的預設值。建置出的 CSS SHALL NOT 含有 `light-dark()`，讓支援範圍內不認得它的瀏覽器也能顯示顏色。
 
 #### Scenario: Default follows the OS preference
 
-- **WHEN** the meta content is `light dark` and the OS prefers dark
-- **THEN** every `--color-*` token resolves to its dark value and the root computed `color-scheme` renders native UI in dark
+- **WHEN** meta 的內容是 `light dark`，而作業系統偏好暗色
+- **THEN** 每個 `--color-*` token 都是暗色的值，根元素計算後的 `color-scheme` 以暗色顯示原生元件
 
 #### Scenario: Meta override pins the scheme
 
-- **WHEN** the meta content is set to `light` while the OS prefers dark
-- **THEN** every `--color-*` token resolves to its light value
+- **WHEN** meta 的內容設成 `light`，而作業系統偏好暗色
+- **THEN** 每個 `--color-*` token 都是亮色的值
 
 ##### Example: resolved scheme by meta content and OS preference
 
-| Meta content | OS preference | Resolved scheme |
-| ------------ | ------------- | --------------- |
-| `light dark` | light         | light           |
-| `light dark` | dark          | dark            |
-| `light`      | dark          | light           |
-| `dark`       | light         | dark            |
+| meta 的內容 | 作業系統偏好 | 結果 |
+| --- | --- | --- |
+| `light dark` | 亮色 | 亮色 |
+| `light dark` | 暗色 | 暗色 |
+| `light` | 暗色 | 亮色 |
+| `dark` | 亮色 | 暗色 |
+
+#### Scenario: 瀏覽器不支援 light-dark() 時仍有顏色
+
+- **GIVEN** 支援範圍內、不認得 `light-dark()` 的瀏覽器，例如 Safari 16.4
+- **WHEN** 使用者開啟正式建置的頁面
+- **THEN** 每個 `--color-*` token 都有值，並依 meta 與系統設定顯示亮色或暗色
 
 #### Scenario: No dark class on the root element
 
-- **WHEN** the user switches between system, light, and dark themes
-- **THEN** the `<html>` element's class list never contains `dark`
+- **WHEN** 使用者在跟隨系統、亮色與暗色主題之間切換
+- **THEN** `<html>` 元素的 class 清單始終沒有 `dark`
 
 #### Scenario: Page follows the OS when scripts fail
 
-- **WHEN** JavaScript fails to load and the OS prefers dark
-- **THEN** the page still renders with the dark tokens because the meta keeps its default `light dark` content
+- **WHEN** JavaScript 載入失敗，而作業系統偏好暗色
+- **THEN** 頁面仍以暗色 token 顯示，因為 meta 保持預設的 `light dark`
 
 
 <!-- @trace
-source: web-modern-platform-refresh
-updated: 2026-11-26
+source: harden-web-client-edge-cases
+updated: 2026-12-24
 code:
   - apps/web/CLAUDE.md
   - apps/web/index.html
@@ -653,6 +696,11 @@ code:
   - apps/web/src/lib/polyfills/popover.ts
   - apps/web/src/lib/stores/use-settings-store.ts
   - apps/web/src/main.tsx
+  - apps/web/src/lib/api/client.ts
+  - apps/web/src/lib/api/photos.ts
+  - apps/web/src/lib/services/url-validator.ts
+  - apps/web/vite.config.ts
+  - apps/web/browser-targets.ts
 tests:
   - apps/web/src/__tests__/components/blog-input/BlogInputForm.test.tsx
   - apps/web/src/__tests__/components/download/DownloadProgress.test.tsx
@@ -670,6 +718,8 @@ tests:
   - apps/web/src/__tests__/routes.test.tsx
   - apps/web/src/__tests__/setup.ts
   - apps/web/src/__tests__/test-utils/dialog.ts
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/build/browser-support.test.ts
 -->
 
 ---

@@ -483,38 +483,62 @@ tests:
 ---
 ### Requirement: Test environment deploys on demand
 
-A test deployment workflow SHALL run only when triggered manually from `main` with a branch or commit to deploy, which it SHALL resolve to a commit SHA. The resolved commit SHALL be reachable from a branch or tag of this repository; a commit that exists only on a fork or a pull request SHALL be rejected before any image is built. It SHALL use the templates and parameter files from `main`, build the Go and Python images from that commit in a job without deployment credentials, push them to the test ECR repositories with tags unique to the run, and update the test photo storage, test photo resources, test AI parser, and test API Gateway stacks in that order. The test API ID SHALL NOT be passed through workflow environment variables, step outputs, or stack exports. The run summary SHALL report the deployed commit SHA, image digests, and stack states, and SHALL NOT include the test API ID or base URL. The test stage SHALL be throttled. Merging to `main` SHALL NOT deploy the test environment.
+測試部署 workflow SHALL 只在從 `main` 手動觸發時執行，輸入是要部署的分支或 commit，workflow SHALL 把它解析成 commit SHA。
+
+- **可以部署的 commit**：解析出來的 commit SHALL 能從這個 repository 的某個分支或 tag 到達；只存在於 fork 或 PR 的 commit SHALL 在建置任何映像之前被拒絕。
+- **建置與推送**：workflow SHALL 使用 `main` 的模板與參數檔，在沒有部署憑證的 job 裡從那個 commit 建置 Go 與 Python 映像，並以這次 run 獨有的標籤推送到測試 ECR repository。
+- **測試 stack 要先存在**：取得 AWS 憑證之後，workflow SHALL 在推送映像與更新任何 stack 之前，逐一確認四個測試 stack 都已經存在。任何一個不存在、只有還沒執行的變更集（狀態是 `REVIEW_IN_PROGRESS`），或讀不到狀態時，SHALL 失敗並指出是哪個 stack，SHALL NOT 推送映像或更新任何 stack。第一次建立這四個測試 stack SHALL 依序在本機進行，因為其中三個建立時要給受保護的參數。
+- **更新順序**：SHALL 依序更新測試的 photo storage、photo resources、AI 解析器與 API Gateway stack。
+- **測試 API ID**：SHALL NOT 經由 workflow 的環境變數、步驟輸出或 stack 匯出傳遞。run 的摘要 SHALL 說明部署的 commit SHA、映像 digest 與 stack 狀態，SHALL NOT 包含測試 API ID 或 base URL。
+- 測試 stage SHALL 設定節流。合併到 `main` SHALL NOT 部署測試環境。
 
 #### Scenario: Deploy a feature branch to the test environment
 
-- **WHEN** an operator triggers the test deployment workflow from `main` with a feature branch as input
-- **THEN** the test stacks run images built from that branch's commit with templates from `main`, and the run summary shows the deployed commit SHA without the test API ID or base URL
+- **WHEN** 操作者從 `main` 觸發測試部署 workflow，輸入一個功能分支
+- **THEN** 測試 stack 使用 `main` 的模板，執行從那個分支的 commit 建置的映像；run 的摘要寫出部署的 commit SHA，不含測試 API ID 或 base URL
 
 ##### Example: Order of the test stack updates
 
-- **GIVEN** the four test stacks exist
-- **WHEN** the test deployment workflow updates them
-- **THEN** it updates `test-photo-storage`, then `test-photo-resources`, then `test-ai-parser`, then `test-api-gateway`, and the run summary reports the state of all four
+- **GIVEN** 四個測試 stack 都存在
+- **WHEN** 測試部署 workflow 更新它們
+- **THEN** 依序更新 `test-photo-storage`、`test-photo-resources`、`test-ai-parser`、`test-api-gateway`，run 的摘要寫出四個 stack 的狀態
 
 #### Scenario: Reject a commit that exists only on a fork
 
-- **WHEN** an operator triggers the test deployment workflow from `main` with the SHA of a commit that is not on any branch or tag of this repository
-- **THEN** the workflow fails before building an image and no test stack is updated
+- **WHEN** 操作者從 `main` 觸發測試部署 workflow，輸入的 commit SHA 不在這個 repository 的任何分支或 tag 上
+- **THEN** workflow 在建置映像之前失敗，不更新任何測試 stack
 
 #### Scenario: Block a test deployment started from a feature branch
 
-- **WHEN** an operator triggers the test deployment workflow from a feature branch
-- **THEN** GitHub blocks the deployment job before it can request an OIDC token
+- **WHEN** 操作者從功能分支觸發測試部署 workflow
+- **THEN** GitHub 在部署 job 能要求 OIDC token 之前擋下它
 
 #### Scenario: Leave the test environment unchanged on merge
 
-- **WHEN** a commit is merged to `main`
-- **THEN** no workflow updates the test stacks
+- **WHEN** 一個 commit 合併到 `main`
+- **THEN** 沒有任何 workflow 更新測試 stack
+
+#### Scenario: 測試 stack 不存在時停止
+
+- **GIVEN** 表列的測試 stack 是表列的狀態，其他三個測試 stack 都存在
+- **WHEN** 測試部署 workflow 執行部署
+- **THEN** 結果如表列；失敗時錯誤訊息指出那個 stack，沒有推送映像，也沒有更新任何測試 stack
+
+##### Example: 測試 stack 的狀態
+
+| stack | 狀態 | 結果 |
+| --- | --- | --- |
+| `test-photo-storage` | `UPDATE_COMPLETE` | 照常部署 |
+| `test-photo-storage` | 不存在 | 失敗 |
+| `test-photo-storage` | `REVIEW_IN_PROGRESS` | 失敗 |
+| `test-photo-resources` | 不存在 | 失敗 |
+| `test-ai-parser` | 不存在 | 失敗 |
+| `test-api-gateway` | 不存在 | 失敗 |
 
 
 <!-- @trace
-source: move-photo-bucket-to-storage-stack
-updated: 2026-12-09
+source: tighten-ci-and-deploy-guards
+updated: 2026-12-24
 code:
   - .github/workflows/deploy-test.yml
   - .github/workflows/platform-cd.yml
@@ -539,6 +563,16 @@ code:
   - infra/photo-resources.yaml
   - infra/platform/VERSION
   - infra/platform/photo-storage.yaml
+  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/infra-ci.yml
+  - .github/workflows/web-ci.yml
+  - .github/workflows/web-cd.yml
+  - .github/workflows/deploy-component.yml
+  - README.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/web/CLAUDE.md
 tests:
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/aiparser/ai_parser_test.go
@@ -560,6 +594,23 @@ tests:
   - infra/contract/workflows/platform_cd_behavior_test.go
   - infra/contract/workflows/platform_cd_test.go
   - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/autofix_rules_test.go
+  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/web_ci_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/permission_rules_test.go
+  - infra/contract/workflows/push_verification_rules_test.go
+  - infra/contract/workflows/required_checks_rules_test.go
+  - infra/contract/workflows/version_cross_check_behavior_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/deploy_component_test.go
+  - infra/contract/workflows/main_snapshot_behavior_test.go
+  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/autofix_scope_behavior_test.go
+  - infra/contract/workflows/web_version_cross_check_behavior_test.go
+  - infra/contract/workflows/stack_exists_behavior_test.go
+  - infra/contract/workflows/web_release_gate_behavior_test.go
 -->
 
 ---
@@ -1093,4 +1144,67 @@ tests:
   - infra/contract/shared/event_invoke_config_test.go
   - infra/contract/shared/package_lifetime_test.go
   - infra/contract/shared/photo_resources_test.go
+-->
+
+---
+### Requirement: 函式沒有並行名額時由 API Gateway 回 503
+
+任務服務與打包服務的 API 路由，因為函式沒有並行名額而被 Lambda 拒絕時，函式不會執行，用戶端 SHALL 收到 API Gateway 回的 HTTP 503。這個回應的本文不是函式的 `{"error": <訊息>}`，所以用戶端 SHALL 以狀態碼 503 判斷，SHALL NOT 依賴本文的內容。這次請求 SHALL NOT 建立或改變任何任務與打包，所以提交以同一把 `Idempotency-Key` 重送是安全的。
+
+#### Scenario: 函式被節流時收到 API Gateway 的 503
+
+- **GIVEN** 表列路由的函式沒有並行名額
+- **WHEN** 允許的網站來源對這條路由送出請求
+- **THEN** 回應是 HTTP 503，帶 `access-control-allow-origin`，函式沒有執行，它的日誌群組沒有這次請求的紀錄
+
+##### Example: 各路由的函式
+
+| 路由 | 函式 |
+| --- | --- |
+| `POST /api/photos` | 任務服務 |
+| `GET /api/jobs/{job_id}` | 任務服務 |
+| `POST /api/packages` | 打包服務 |
+| `GET /api/packages/{package_id}` | 打包服務 |
+
+<!-- @trace
+source: tighten-ci-and-deploy-guards
+updated: 2026-12-24
+code:
+  - .github/workflows/backend-ci.yml
+  - .github/workflows/backend-go-ci.yml
+  - .github/workflows/infra-ci.yml
+  - .github/workflows/web-ci.yml
+  - .github/workflows/web-cd.yml
+  - .github/workflows/platform-cd.yml
+  - .github/workflows/deploy-component.yml
+  - .github/workflows/deploy-test.yml
+  - README.md
+  - infra/README.md
+  - apps/backend/README.md
+  - apps/backend/docs/README_en-US.md
+  - apps/web/CLAUDE.md
+tests:
+  - infra/contract/workflows/autofix_rules_test.go
+  - infra/contract/workflows/backend_ci_test.go
+  - infra/contract/workflows/backend_go_ci_test.go
+  - infra/contract/workflows/infra_ci_test.go
+  - infra/contract/workflows/web_ci_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/permission_rules_test.go
+  - infra/contract/workflows/push_verification_rules_test.go
+  - infra/contract/workflows/required_checks_rules_test.go
+  - infra/contract/workflows/version_cross_check_behavior_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/deploy_component_test.go
+  - infra/contract/workflows/deploy_test_test.go
+  - infra/contract/workflows/main_snapshot_behavior_test.go
+  - infra/contract/workflows/image_inputs_behavior_test.go
+  - infra/contract/workflows/platform_cd_behavior_test.go
+  - infra/contract/workflows/helpers_test.go
+  - infra/contract/workflows/autofix_scope_behavior_test.go
+  - infra/contract/workflows/web_version_cross_check_behavior_test.go
+  - infra/contract/workflows/stack_exists_behavior_test.go
+  - infra/contract/workflows/web_release_gate_behavior_test.go
 -->
