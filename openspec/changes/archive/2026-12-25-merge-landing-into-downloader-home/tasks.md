@@ -13,8 +13,8 @@
 
 ## 3. 部署與確認
 
-- [ ] 3.1 [after: 2.1, 2.2, 2.3] 合併 PR 並由 Web CD 部署 1.12.0；驗證：`web-v1.12.0` tag 存在，正式網站頁首顯示 `v1.12.0`。
-- [ ] 3.2 [after: 3.1] 確認需求「正式網站以自訂網域提供」與「SPA fallback for direct URL entry on GitHub Pages」在正式環境成立；驗證：以 Chrome 開啟 `/`、`/app`、`/intro/mobile`、`/web/app`、`/app/gallery/abc123def456` 與 `/nonexistent`，得到 spec 寫的頁面與網址，從 `/` 完成一次擷取並進到 `/gallery/:blogId`，舊網址的首頁與 `/app` 最後都停在 `https://naver-blog.leoho.app/`。
+- [x] 3.1 [after: 2.1, 2.2, 2.3] 合併 PR 並由 Web CD 部署 1.12.0；驗證：`web-v1.12.0` tag 存在，正式網站頁首顯示 `v1.12.0`。
+- [x] 3.2 [after: 3.1] 確認需求「正式網站以自訂網域提供」與「SPA fallback for direct URL entry on GitHub Pages」在正式環境成立；驗證：以 Chrome 開啟 `/`、`/app`、`/intro/mobile`、`/web/app`、`/app/gallery/abc123def456` 與 `/nonexistent`，得到 spec 寫的頁面與網址，從 `/` 完成一次擷取並進到 `/gallery/:blogId`，舊網址的首頁與 `/app` 最後都停在 `https://naver-blog.leoho.app/`。
   - spectra-exclude: web-app-foundation / 從自訂網域載入網站 | 只能在部署後的真實環境觀察
   - spectra-exclude: web-app-foundation / 舊網址轉到自訂網域 | 只能在部署後的真實環境觀察
   - spectra-exclude: web-app-foundation / 舊網址轉到自訂網域 / 轉址前後的網址 | 只能在部署後的真實環境觀察
