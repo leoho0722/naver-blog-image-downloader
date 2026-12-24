@@ -269,6 +269,25 @@ func TestDeployPagesBuildReadsDeclaredSecrets(t *testing.T) {
 	}
 }
 
+// deployPagesBasePath 是正式網站的路徑前綴：網站在自訂網域 https://naver-blog.leoho.app 的根目錄。
+const deployPagesBasePath = "/"
+
+// spectra-scenario: web-app-foundation / Production build uses root base path
+//
+// TestDeployPagesBuildUsesRootBasePath 確認建置網站的步驟明確把 VITE_BASE_PATH 設成根目錄。
+// 值是別的路徑 (例如 repo 名稱) 時，自訂網域上的 JS 與 CSS 都會是 404，網站只剩空白頁；
+// 這裡只檢查 workflow 的設定；建置結果實際引用 /assets/ 沒有自動檢查，切換網域時以人工確認一次。
+func TestDeployPagesBuildUsesRootBasePath(t *testing.T) {
+	_, steps := deployPagesLoadSteps(t)
+	built, found := deployPagesStepRunning(steps[deployPagesBuildJob], deployPagesBuildWords...)
+	if !found {
+		t.Fatalf("job %s 沒有執行 pnpm build 的步驟", deployPagesBuildJob)
+	}
+	if got := built.Env["VITE_BASE_PATH"]; got != deployPagesBasePath {
+		t.Errorf("建置步驟的 VITE_BASE_PATH 必須是 %q (網站在自訂網域的根目錄)，實際是 %q：路徑不對時，網站的 JS 與 CSS 都會是 404", deployPagesBasePath, got)
+	}
+}
+
 // deployPagesRequireSettingsStepName 是建置前確認兩個 API 設定都有值的步驟名稱。
 const deployPagesRequireSettingsStepName = "Require API settings"
 
