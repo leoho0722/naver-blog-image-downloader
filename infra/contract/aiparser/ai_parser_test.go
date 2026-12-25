@@ -455,7 +455,7 @@ func TestAIParserNamesDerivedFromStackName(t *testing.T) {
 //
 // TestAIParserFunctionProperties 確認 Go 函式的每個屬性等於測試 Go 函式現況 (prod-inventory.md)，且屬性不多也不少：
 // 容器映像、x86_64、2048 MB、360 秒、文字格式日誌並指向模板建立的日誌群組、使用自己的執行角色；
-// 保留並行數是 10，讓 AI 解析同時執行的數量有固定上限，不隨帳戶的 Lambda 並行上限改變；整份模板都不設定預先佈建並行數。
+// 保留並行數是 10，讓 AI 解析同時執行的數量有固定上限，不隨帳戶的 Lambda 並行上限改變；整份模板只有這支函式設定保留並行數，也都不設定預先佈建並行數。
 func TestAIParserFunctionProperties(t *testing.T) {
 	for _, environment := range aiParserEnvironments {
 		t.Run(environment, func(t *testing.T) {
@@ -479,10 +479,17 @@ func TestAIParserFunctionProperties(t *testing.T) {
 		})
 	}
 
+	reservedCount := 0
 	for _, text := range collectStrings(loadAIParser(t, "test").Template.Document) {
+		if text == "ReservedConcurrentExecutions" {
+			reservedCount++
+		}
 		if text == "ProvisionedConcurrencyConfig" {
 			t.Errorf("模板含有 %s：AI 解析函式只設定保留並行數，不設定預先佈建並行數", text)
 		}
+	}
+	if reservedCount != 1 {
+		t.Errorf("模板出現 %d 次 ReservedConcurrentExecutions，應剛好 1 次 (只有 AI 解析函式設定)，其他函式也保留會減少帳戶共用的名額", reservedCount)
 	}
 }
 

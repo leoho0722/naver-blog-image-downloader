@@ -1694,7 +1694,9 @@ ROLLBACK_TAG="<前一個 backend-v tag>"
 
 做法與 Python 的緊急回復相同，只是對象換成 `prod-ai-parser`：在使用者同意後，以暫時啟用的 `naver-prod-deployer`，取前一個 `backend-go-v*` tag 的模板與參數檔，用該版映像的 digest（標籤是 `<版號>-<commit 前 12 碼>`，正式 Go repository 保留最近 10 個映像），經正式執行角色更新 `prod-ai-parser`。**不傳 `AnthropicSecretArn`**，沿用 stack 上的現值。`prod-ai-parser` 開啟了 termination protection，它只擋刪除，不影響這裡的更新。Go 依賴後端的任務服務，回復 Go 不需要動後端。
 
-**每個 `backend-go-v*` tag 的模板都可用**（見「回復的下限」），但 `backend-go-v1.1.2` 之前的模板沒有保留並行數，用它更新會移除同時執行的上限（見「只有 AI 解析函式設定保留並行數」），**緊急關閉期間設成的 0 也會一起消失，AI 會立刻恢復**，所以關閉期間要改用目前的模板搭配舊映像；下面的指令取出整個 tag 的 `infra`，可以直接用；但那一版的映像要還在 ECR（最近 10 個），已經被清除的版本要走標準回復，由 CD 重新建置。也可以用**目前的模板搭配舊映像**，但映像不能早於 `backend-go-v1.0.7`：把指令的模板與參數檔換成目前 `main` 的 `infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json`，`GoImageUri` 用舊映像的 digest。
+**每個 `backend-go-v*` tag 的模板都可用**（見「回復的下限」），下面的指令取出整個 tag 的 `infra`，可以直接用；但那一版的映像要還在 ECR（最近 10 個），已經被清除的版本要走標準回復，由 CD 重新建置。也可以用**目前的模板搭配舊映像**，但映像不能早於 `backend-go-v1.0.7`：把指令的模板與參數檔換成目前 `main` 的 `infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json`，`GoImageUri` 用舊映像的 digest。
+
+**`backend-go-v1.1.2` 之前的模板沒有保留並行數**：用它更新會移除同時執行的上限（見「只有 AI 解析函式設定保留並行數」），緊急關閉期間設成的 0 也會一起消失，AI 會立刻恢復。所以緊急關閉期間不要用這些模板，改用目前的模板搭配舊映像，更新後立刻再設一次 0。
 
 先列出最近 10 個發版 tag，看過再選：
 
@@ -1858,7 +1860,7 @@ aws lambda put-function-concurrency \
 
 效果：AI 的提交與背景 worker 的呼叫都被 Lambda 節流而失敗，不會再呼叫模型；Python 路由不受影響（已經在執行中的解析會跑完）。**這是 stack 外的手動變更**，關閉期間要注意：
 
-- **每次更新 `prod-ai-parser` 之後，都要重新確認值仍是 0**，不是就立刻再設一次。保留並行數寫在模板裡，Go 每次發版又都會更新同一支函式（映像位址會變），CloudFormation 會不會順便把它改回模板的 10，還沒有實測。
+- **先不要更新 `prod-ai-parser`，包含不要合併會讓 Backend Go CD 部署的 PR**。非更新不可時（例如發布修正版），更新一完成就立刻再設一次 0，並以 `get-function-concurrency` 確認；更新完成到重設之間，AI 可能會短暫恢復。保留並行數寫在模板裡，Go 每次發版又都會更新同一支函式（映像位址會變），CloudFormation 會不會順便把它改回模板的 10，還沒有實測。
 - **不要用 `backend-go-v1.1.2` 之前的模板做緊急回復**：那些模板沒有保留並行數，更新時會移除這個設定，AI 立刻恢復呼叫模型。要退回程式時，改用目前的模板搭配舊映像。
 - `prod-ai-parser` 的漂移偵測會顯示 Go 函式和模板不同，這是止血造成的，不要因此改回去（依漂移偵測比對模板屬性的規則推論，未實測）。
 

@@ -35,5 +35,5 @@
     - apps/backend/CLAUDE.md
     - apps/backend/README.md
   - Removed:（無）
-- AWS：更新 `prod-ai-parser` 與 `test-ai-parser` 兩個 stack，各只改 Go 函式的一個屬性。兩個執行角色已有 `lambda:PutFunctionConcurrency`，不必改權限。
+- AWS：更新 `prod-ai-parser` 與 `test-ai-parser` 兩個 stack，各只改 Go 函式的一個屬性。兩個執行角色已有 `lambda:PutFunctionConcurrency` 與退回時要用的 `lambda:DeleteFunctionConcurrency`，不必改權限。
 - 其他函式可以共用的名額從 1000 變成 980。

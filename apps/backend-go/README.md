@@ -462,7 +462,7 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
        aws lambda get-function-concurrency --function-name prod-ai-parser-go-photo-parser
        ```
 
-     - 關閉期間每次更新 `prod-ai-parser` 之後，都要重新確認保留並行數仍是 0：發版會不會把它改回模板的值，還沒有實測。也不要用 `backend-go-v1.1.2` 之前的模板做緊急回復，它會移除這個設定，AI 立刻恢復呼叫模型。
+     - 關閉期間先不要更新 `prod-ai-parser`（包含 Backend Go 發版）；非更新不可時，更新一完成就立刻再設一次 0 並確認。發版會不會把它改回模板的值，還沒有實測。也不要用 `backend-go-v1.1.2` 之前的模板做緊急回復，它會移除這個設定，AI 立刻恢復呼叫模型。
      - 恢復要自己做，不要期待 CD 自動恢復；完成後對 `prod-ai-parser` 做漂移偵測，確認沒有差異。
      - 備案：恢復一律以 `update-stage` 把節流設回模板的值（每秒 2 個請求、突發 5 個，詳細指標與 stage 預設相同），以 `aws apigatewayv2 get-stage` 確認與模板相同，再對 `prod-api-gateway` 做漂移偵測確認沒有差異。
      - **備案的節流，CD 不會自動恢復**：CloudFormation 只更新模板中屬性有變的資源，模板沒有變更時重新部署只會得到空的變更集，有發版也不會恢復（只有 `ApiStage` 本身的設定在模板中改變時才會重新套用 stage 的設定），所以不要期待 CD 自動恢復，也不必因此凍結其他發版。
