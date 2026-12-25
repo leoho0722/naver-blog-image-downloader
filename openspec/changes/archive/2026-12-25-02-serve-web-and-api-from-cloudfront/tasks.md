@@ -14,13 +14,17 @@
 
 ## 3. 發布與切換
 
-- [ ] 3.1 [after: 2.4] 合併 PR 並由 Web CD 部署 1.13.0；驗證：`web-v1.13.0` tag 存在，網站 bucket 有 `index.html` 與 `assets/`，三類檔案的 `Cache-Control` 符合 spec，目前的網域仍提供 GitHub Pages 上的前一版。
-- [ ] 3.2 [after: 3.1] 依決策「先發布到 CloudFront，驗證後才切換 DNS」，在切換之前測試新主機；驗證：以 `curl --connect-to` 確認首頁、深層路徑、不存在的檔案與 API 錯誤的回應，再以 Chrome 開啟 distribution 網域完成一次擷取與打包，請求都送到同一個網域的 `/api/`。
-- [ ] 3.3 [after: 3.2] 取得使用者同意後，擁有者把 Cloudflare 的 `naver-blog` CNAME 改成 distribution 網域（DNS only），確認需求「正式網站以自訂網域提供」、「SPA fallback for direct URL entry」與「正式網站以同一個網域呼叫 API」成立；驗證：`dig` 得到 distribution 網域，以 Chrome 完成一次擷取與 ZIP 下載，網路請求沒有 `execute-api`，直接開啟 `/privacy`、`/app`、`/nonexistent` 得到 spec 寫的頁面，並記錄切換前後查詢任務狀態的時間。
+- [x] 3.1 [after: 2.4] 合併 PR 並由 Web CD 部署 1.13.0；驗證：`web-v1.13.0` tag 存在，網站 bucket 有 `index.html` 與 `assets/`，三類檔案的 `Cache-Control` 符合 spec，目前的網域仍提供 GitHub Pages 上的前一版。
+- [x] 3.2 [after: 3.1] 依決策「先發布到 CloudFront，驗證後才切換 DNS」，在切換之前測試新主機；驗證：以 `curl --connect-to` 確認首頁、深層路徑、不存在的檔案與 API 錯誤的回應，再以 Chrome 開啟 distribution 網域完成一次擷取與打包，請求都送到同一個網域的 `/api/`。
+  - 2026-12-25 切換前的基準（同一台電腦各查 20 次不存在的任務，重複使用連線）：直接呼叫 API Gateway 中位數 69 ms，經 CloudFront 中位數 129 ms，每次查詢約多 60 ms。
+- [x] 3.3 [after: 3.2] 取得使用者同意後，擁有者把 Cloudflare 的 `naver-blog` CNAME 改成 distribution 網域（DNS only），確認需求「正式網站以自訂網域提供」、「SPA fallback for direct URL entry」與「正式網站以同一個網域呼叫 API」成立；驗證：`dig` 得到 distribution 網域，以 Chrome 完成一次擷取與 ZIP 下載，網路請求沒有 `execute-api`，直接開啟 `/privacy`、`/app`、`/nonexistent` 得到 spec 寫的頁面，並記錄切換前後查詢任務狀態的時間。
+  - 2026-12-25 切換後的結果：公開 DNS 都指向 distribution；以正式網址擷取 23 張照片並下載 ZIP（23 個檔案，沒有損壞），API 請求都送到 `naver-blog.leoho.app/api/`；`/privacy` 顯示隱私政策，`/app` 與 `/nonexistent` 顯示 `NotFoundPage`。查詢不存在的任務 19 次（重複使用連線），中位數 135 ms；切換前直接呼叫 API Gateway 是 69 ms。
   - spectra-exclude: web-app-foundation / 完成一次擷取與下載 | 只能在部署後的真實環境觀察
   - spectra-exclude: web-app-foundation / 從自訂網域載入網站 | 只能在部署後的真實環境觀察
   - spectra-exclude: web-legacy-redirects / 直接開啟隱私政策 | 只能在部署後的真實環境觀察
   - spectra-exclude: web-legacy-redirects / Unknown path renders custom NotFoundPage | 只能在部署後的真實環境觀察
-- [ ] 3.4 [after: 3.3] 依決策「切換確認後停用 GitHub Pages，不保留舊網址」，取得使用者同意後，移除 repo 的 GitHub Pages 自訂網域設定並停用 Pages；驗證：查詢 repo 的 Pages 設定得到 404，舊網址的首頁與 `/app` 都回傳 404 而且沒有轉址，`https://naver-blog.leoho.app/` 仍正常開啟並能呼叫 `/api/`。
+- [x] 3.4 [after: 3.3] 依決策「切換確認後停用 GitHub Pages，不保留舊網址」，取得使用者同意後，移除 repo 的 GitHub Pages 自訂網域設定並停用 Pages；驗證：查詢 repo 的 Pages 設定得到 404，舊網址的首頁與 `/app` 都回傳 404 而且沒有轉址，`https://naver-blog.leoho.app/` 仍正常開啟並能呼叫 `/api/`。
+  - 2026-12-25 停用後的結果：Pages 設定查詢得到 404；舊網址的首頁與 `/app` 都是 404，沒有轉址；正式網站的首頁與 `/privacy` 是 200，`/api/jobs/` 查詢不存在的任務回傳 JSON 的 404。
   - spectra-exclude: web-app-foundation / 舊網址不再提供網站 | 只能在部署後的真實環境觀察
-- [ ] 3.5 [after: 3.4] 取得使用者同意後，刪除 repo 的 `VITE_API_BASE_URL` 與 `VITE_API_STAGE` secret；驗證：`gh secret list` 沒有這兩個名稱，而且沒有任何 workflow 引用它們。
+- [x] 3.5 [after: 3.4] 取得使用者同意後，刪除 repo 的 `VITE_API_BASE_URL` 與 `VITE_API_STAGE` secret；驗證：`gh secret list` 沒有這兩個名稱，而且沒有任何 workflow 引用它們。
+  - 2026-12-25 刪除後的結果：`gh secret list` 已沒有這兩個名稱，`.github/` 裡沒有 `secrets.VITE_API` 的引用。

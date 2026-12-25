@@ -52,9 +52,9 @@ tests:
 
 不符合任何路由的路徑 SHALL 由 `*` 路由在 `PublicLayout` 裡顯示 `NotFoundPage`。
 
-`web-legacy-redirects` 列出的舊路徑（例如 `/app` 與 `/intro/web`）SHALL 只有轉址，不顯示任何頁面；沒有列出的路徑仍由 `*` 路由處理。`LandingPage`、`IntroRootPage`、`IntroWebPage` 與 `IntroMobilePage` SHALL NOT 存在。
+路由 SHALL NOT 包含任何舊路徑的轉址；`/app`、`/web` 與 `/intro/` 底下的舊路徑和其他不存在的路徑一樣，顯示 `NotFoundPage`。`LandingPage`、`IntroRootPage`、`IntroWebPage` 與 `IntroMobilePage` SHALL NOT 存在。
 
-舊路徑的轉址 SHALL 依 `web-legacy-redirects` 的規定定義。
+在網站內開啟新頁面時，頁面 SHALL 從頂端開始顯示。按上一頁、下一頁時 SHALL NOT 強制捲回頂端，由瀏覽器還原原本的位置。
 
 #### Scenario: Navigate to web app home
 
@@ -81,7 +81,13 @@ tests:
 #### Scenario: Navigate to a removed intro path
 
 - **WHEN** 使用者開啟 `/intro/web` 或 `/intro/mobile`
-- **THEN** 瀏覽器以 `replace` 轉到 `/`，不顯示 `NotFoundPage`
+- **THEN** 網址不變，`PublicLayout` 裡顯示 `NotFoundPage`
+
+#### Scenario: 開啟新頁面時從頂端開始
+
+- **GIVEN** 使用者在首頁往下捲動
+- **WHEN** 使用者從首頁開啟相簿，再按上一頁
+- **THEN** 相簿從頂端開始顯示；回到首頁時網站不會強制捲回頂端
 
 #### Scenario: Navigate to unknown route
 
@@ -95,7 +101,7 @@ tests:
 
 
 <!-- @trace
-source: merge-landing-into-downloader-home
+source: 02-serve-web-and-api-from-cloudfront
 updated: 2026-12-25
 code:
   - .agents/skills/spectra-apply/SKILL.md
@@ -129,6 +135,13 @@ code:
   - apps/web/src/pages/NotFoundPage.tsx
   - apps/web/src/pages/PrivacyPolicyPage.tsx
   - apps/web/src/routes.tsx
+  - .github/workflows/deploy-web.yml
+  - .github/workflows/release-component.yml
+  - .github/workflows/web-cd.yml
+  - .github/workflows/web-ci.yml
+  - apps/web/.env.example
+  - apps/web/src/lib/config/api.ts
+  - infra/README.md
 tests:
   - apps/web/src/__tests__/components/intro/IntroSection.test.tsx
   - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
@@ -137,6 +150,15 @@ tests:
   - apps/web/src/__tests__/pages/GalleryPage.test.tsx
   - apps/web/src/__tests__/pages/HomePage.test.tsx
   - apps/web/src/__tests__/routes.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/web_ci_test.go
 -->
 
 ---
@@ -274,17 +296,35 @@ tests:
 ---
 ### Requirement: Environment variable configuration
 
-The API base URL and stage SHALL be configured via Vite environment variables `VITE_API_BASE_URL` and `VITE_API_STAGE`, accessed via `import.meta.env`. An `.env.example` file SHALL document the required variables.
+API 的位址 SHALL 以 Vite 環境變數設定，由 `import.meta.env` 讀取，`.env.example` SHALL 列出這些變數：
+
+- `VITE_API_BASE_URL`：必填。值是 `/` 時，API 請求 SHALL 送到網站自己的網域；其他值 SHALL 是 API 的基底網址。沒有設定時 SHALL 丟出錯誤，不能靜默使用同一個網域。
+- `VITE_API_STAGE`：選填。有值時接在基底網址後面，沒有值時省略。
+
+正式網站 SHALL 以 `VITE_API_BASE_URL=/` 建置，不設定 `VITE_API_STAGE`；這個值 SHALL 寫在 workflow 裡，不使用 secret。
 
 #### Scenario: API client uses environment variables
 
-- **WHEN** `VITE_API_BASE_URL` is set to `https://example.com` and `VITE_API_STAGE` is set to `prod`
-- **THEN** the API client sends requests to `https://example.com/prod/api/photos`
+- **WHEN** 以下表的環境變數建置網站，並送出一般擷取
+- **THEN** 請求送到表列的網址
+
+##### Example: API 位址的組合
+
+| `VITE_API_BASE_URL` | `VITE_API_STAGE` | 請求網址 |
+| --- | --- | --- |
+| `https://example.com` | `prod` | `https://example.com/prod/api/photos` |
+| `https://example.com` | 沒有設定 | `https://example.com/api/photos` |
+| `/` | 沒有設定 | `/api/photos`（網站自己的網域） |
+
+#### Scenario: 缺少 API 位址
+
+- **WHEN** 沒有設定 `VITE_API_BASE_URL`
+- **THEN** 載入 API 設定時丟出指出 `VITE_API_BASE_URL` 的錯誤
 
 
 <!-- @trace
-source: web-app-with-backend-packaging
-updated: 2026-04-12
+source: 02-serve-web-and-api-from-cloudfront
+updated: 2026-12-25
 code:
   - apps/web/src/pages/GalleryPage.tsx
   - apps/web/tsconfig.tsbuildinfo
@@ -298,9 +338,7 @@ code:
   - apps/backend/src/data_models.py
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/backend/src/routes/photos.py
   - apps/web/package.json
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
   - apps/web/src/lib/api/photos.ts
   - apps/web/src/pages/NotFoundPage.tsx
   - apps/web/public/icons.svg
@@ -316,26 +354,18 @@ code:
   - apps/web/src/lib/api/client.ts
   - apps/web/src/App.tsx
   - apps/backend/README.md
-  - apps/web/src/components/settings/SettingsDrawer.tsx
   - apps/backend/CLAUDE.md
   - apps/web/src/index.css
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
   - apps/web/src/routes.tsx
   - apps/web/src/lib/config/api.ts
   - apps/web/src/lib/stores/use-settings-store.ts
   - apps/web/tsconfig.json
-  - apps/backend/requirements.txt
-  - apps/web/.gitkeep
-  - apps/web/public/icons/icon_new.png
   - README.md
   - apps/web/src/lib/i18n/messages/en.json
-  - apps/backend/src/job_store/package.py
   - apps/web/.env.example
-  - apps/web/public/icons/icon_default.png
   - apps/web/src/main.tsx
   - apps/web/src/lib/i18n/messages/ko.json
   - apps/web/src/pages/HomePage.tsx
-  - apps/backend/.envExample
   - apps/web/public/favicon.svg
   - apps/web/src/lib/stores/use-gallery-store.ts
   - apps/web/src/components/gallery/PhotoGrid.tsx
@@ -344,9 +374,14 @@ code:
   - apps/web/src/lib/stores/use-download-store.ts
   - apps/web/src/lib/hooks/use-polling.ts
   - apps/backend/.env.example
-  - apps/backend/src/job_store/__init__.py
   - apps/web/src/components/download/DownloadProgress.tsx
   - apps/web/src/components/gallery/PhotoCard.tsx
+  - .github/workflows/deploy-web.yml
+  - .github/workflows/release-component.yml
+  - .github/workflows/web-cd.yml
+  - AGENTS.md
+  - apps/web/src/lib/config/privacy-policy.ts
+  - infra/README.md
 tests:
   - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
   - apps/web/src/__tests__/lib/services/blog-id.test.ts
@@ -356,6 +391,15 @@ tests:
   - apps/web/src/__tests__/lib/stores/use-gallery-store.test.ts
   - apps/web/src/__tests__/lib/api/client.test.ts
   - apps/web/src/__tests__/setup.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - apps/web/src/__tests__/routes.test.tsx
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/web_ci_test.go
 -->
 
 ---
@@ -870,6 +914,8 @@ tests:
 
 頁面的視覺 SHALL 和首頁的介紹區塊一致，SHALL NOT 只是簡單的佔位內容。頁面 SHALL NOT 有連到行動版介紹頁的按鈕，任何語系檔 SHALL NOT 有 `notFound.ctaMobileIntro` 或 `notFound.ctaWebApp`。
 
+顯示這個頁面時，瀏覽器的分頁標題 SHALL 含有 `404`；離開頁面後 SHALL 還原成原本的標題。
+
 #### Scenario: NotFoundPage renders under PublicLayout
 
 - **WHEN** 使用者開啟 `/nonexistent` 這類不存在的路徑
@@ -878,7 +924,7 @@ tests:
 #### Scenario: NotFoundPage "Go home" CTA navigates to root
 
 - **WHEN** 使用者在 `NotFoundPage` 按 `notFound.ctaHome` 的按鈕
-- **THEN** 瀏覽器導到 `/`，顯示 `HomePage`
+- **THEN** 瀏覽器導到 `/`，顯示 `HomePage`，分頁標題還原成進入 404 頁面之前的標題
 
 #### Scenario: NotFoundPage has no mobile intro CTA
 
@@ -887,7 +933,7 @@ tests:
 
 
 <!-- @trace
-source: merge-landing-into-downloader-home
+source: 02-serve-web-and-api-from-cloudfront
 updated: 2026-12-25
 code:
   - .agents/skills/spectra-apply/SKILL.md
@@ -921,6 +967,13 @@ code:
   - apps/web/src/pages/NotFoundPage.tsx
   - apps/web/src/pages/PrivacyPolicyPage.tsx
   - apps/web/src/routes.tsx
+  - .github/workflows/deploy-web.yml
+  - .github/workflows/release-component.yml
+  - .github/workflows/web-cd.yml
+  - .github/workflows/web-ci.yml
+  - apps/web/.env.example
+  - apps/web/src/lib/config/api.ts
+  - infra/README.md
 tests:
   - apps/web/src/__tests__/components/intro/IntroSection.test.tsx
   - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
@@ -929,10 +982,19 @@ tests:
   - apps/web/src/__tests__/pages/GalleryPage.test.tsx
   - apps/web/src/__tests__/pages/HomePage.test.tsx
   - apps/web/src/__tests__/routes.test.tsx
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/web_ci_test.go
 -->
 
 ---
-### Requirement: Vite base path for GitHub Pages root deployment
+### Requirement: Vite base path for root deployment
 
 正式建置 SHALL 設定 `VITE_BASE_PATH=/`，因為網站位於自訂網域的根目錄。`vite.config.ts` 的 `base` SHALL 讀取 `process.env.VITE_BASE_PATH`，沒有設定時（本機開發）預設為 `/`。
 
@@ -948,10 +1010,9 @@ tests:
 
 
 <!-- @trace
-source: serve-web-on-custom-domain
+source: 02-serve-web-and-api-from-cloudfront
 updated: 2026-12-25
 code:
-  - .github/workflows/deploy-pages.yml
   - README.md
   - apps/web/CLAUDE.md
   - apps/web/package.json
@@ -976,6 +1037,14 @@ code:
   - infra/README.md
   - infra/platform/VERSION
   - infra/platform/api-gateway.yaml
+  - .github/workflows/deploy-web.yml
+  - .github/workflows/release-component.yml
+  - .github/workflows/web-cd.yml
+  - .github/workflows/web-ci.yml
+  - AGENTS.md
+  - apps/web/.env.example
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/config/privacy-policy.ts
 tests:
   - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
   - apps/web/src/__tests__/components/layout/PublicLayout.test.tsx
@@ -983,8 +1052,17 @@ tests:
   - apps/web/src/__tests__/pages/HomePage.test.tsx
   - apps/web/src/__tests__/routes.test.tsx
   - infra/contract/platform/api_gateway_test.go
-  - infra/contract/workflows/deploy_pages_test.go
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/web_ci_test.go
 -->
+
 
 ---
 ### Requirement: Home-screen and PWA icons in the HTML shell
@@ -1198,34 +1276,27 @@ tests:
 ---
 ### Requirement: 正式網站以自訂網域提供
 
-正式網站 SHALL 以 `https://naver-blog.leoho.app/` 提供，而且 SHALL 只以 HTTPS 提供內容。舊網址 `https://leoho0722.github.io/naver-blog-image-downloader/` 底下的路徑 SHALL 轉到新網址的相同路徑。
+正式網站 SHALL 以 `https://naver-blog.leoho.app/` 提供，由 CloudFront 與 S3 提供檔案，而且 SHALL 只以 HTTPS 提供內容。舊網址 `https://leoho0722.github.io/naver-blog-image-downloader/` SHALL NOT 提供網站，也 SHALL NOT 轉到自訂網域。
 
 #### Scenario: 從自訂網域載入網站
 
-<!-- 只能在真實環境驗證，沒有自動化測試。證據：change merge-landing-into-downloader-home 任務 3.2（顯示首頁）、serve-web-on-custom-domain 任務 3.2 與 3.3（憑證與資源載入）。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change 02-serve-web-and-api-from-cloudfront 任務 3.3。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
 - **WHEN** 使用者開啟 `https://naver-blog.leoho.app/`
 - **THEN** 瀏覽器顯示 `HomePage`（首次造訪先顯示歡迎卡），憑證對這個網域有效，網站自己的 JS 與 CSS 都從 `https://naver-blog.leoho.app/assets/` 成功載入
 
-#### Scenario: 舊網址轉到自訂網域
+#### Scenario: 舊網址不再提供網站
 
-<!-- 只能在真實環境驗證，沒有自動化測試；範例表的組合也是。證據：change merge-landing-into-downloader-home 任務 3.2。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change 02-serve-web-and-api-from-cloudfront 任務 3.4。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
 
-- **WHEN** 使用者開啟舊網址底下的路徑
-- **THEN** 瀏覽器轉到自訂網域的相同路徑，並顯示對應的頁面；這個路徑在 `web-legacy-redirects` 有轉址時，最後停在轉址目的地
+- **WHEN** 使用者開啟 `https://leoho0722.github.io/naver-blog-image-downloader/` 或它底下的路徑
+- **THEN** GitHub 回傳狀態碼 404，瀏覽器不會轉到 `https://naver-blog.leoho.app`，也不會顯示網站
 
-##### Example: 轉址前後的網址
-
-| 開啟的網址 | 最後的網址 |
-| --- | --- |
-| `https://leoho0722.github.io/naver-blog-image-downloader/` | `https://naver-blog.leoho.app/` |
-| `https://leoho0722.github.io/naver-blog-image-downloader/app` | `https://naver-blog.leoho.app/` |
 
 <!-- @trace
-source: merge-landing-into-downloader-home
+source: 02-serve-web-and-api-from-cloudfront
 updated: 2026-12-25
 code:
-  - .github/workflows/deploy-pages.yml
   - README.md
   - apps/web/CLAUDE.md
   - apps/web/package.json
@@ -1248,6 +1319,14 @@ code:
   - infra/README.md
   - infra/platform/VERSION
   - infra/platform/api-gateway.yaml
+  - .github/workflows/deploy-web.yml
+  - .github/workflows/release-component.yml
+  - .github/workflows/web-cd.yml
+  - .github/workflows/web-ci.yml
+  - AGENTS.md
+  - apps/web/.env.example
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/config/privacy-policy.ts
 tests:
   - apps/web/src/__tests__/components/intro/IntroSection.test.tsx
   - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
@@ -1256,5 +1335,64 @@ tests:
   - apps/web/src/__tests__/pages/HomePage.test.tsx
   - apps/web/src/__tests__/routes.test.tsx
   - infra/contract/platform/api_gateway_test.go
-  - infra/contract/workflows/deploy_pages_test.go
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/web_ci_test.go
+-->
+
+---
+### Requirement: 正式網站以同一個網域呼叫 API
+
+正式網站的所有 API 請求 SHALL 送到 `https://naver-blog.leoho.app/api/` 底下，SHALL NOT 直接連到 API Gateway 的網址。建置結果的檔案 SHALL NOT 含有 `execute-api` 網址。
+
+#### Scenario: 完成一次擷取與下載
+
+<!-- 只能在真實環境驗證，沒有自動化測試。證據：change 02-serve-web-and-api-from-cloudfront 任務 3.3。delta spec 帶到這個情境時，要保留這則註解，並在 tasks.md 寫 spectra-exclude。 -->
+
+- **WHEN** 使用者在 `https://naver-blog.leoho.app/` 擷取一篇公開文章，並下載 ZIP
+- **THEN** 送出任務、查詢狀態與打包的請求都送到 `https://naver-blog.leoho.app/api/`，沒有 CORS 預檢，也沒有請求送到 `execute-api` 網址
+
+#### Scenario: 建置結果不含 API Gateway 網址
+
+- **WHEN** Web CD 建置正式網站，而產生的任何檔案含有 `execute-api`
+- **THEN** 建置失敗，不發布網站
+
+<!-- @trace
+source: 02-serve-web-and-api-from-cloudfront
+updated: 2026-12-25
+code:
+  - .github/workflows/deploy-web.yml
+  - .github/workflows/release-component.yml
+  - .github/workflows/web-cd.yml
+  - .github/workflows/web-ci.yml
+  - AGENTS.md
+  - README.md
+  - apps/web/.env.example
+  - apps/web/CLAUDE.md
+  - apps/web/package.json
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/config/privacy-policy.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/routes.tsx
+  - infra/README.md
+tests:
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - apps/web/src/__tests__/routes.test.tsx
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/web_ci_test.go
 -->

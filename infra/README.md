@@ -26,7 +26,7 @@
 | 第一次建立正式的 `prod-ai-parser`，或了解 Go 怎麼發版 | 本機操作正式環境與帳戶基礎 stack（首次建立 `prod-ai-parser`）、CI／CD 與一致性檢查（Backend Go CD、三條發版線的部署順序） |
 | 第一次建立網站主機（S3 與 CloudFront），或了解網站憑證與發布權限 | 本機操作正式環境與帳戶基礎 stack（首次建立網站主機）、其他設計決策（網站憑證使用萬用字元網域） |
 | 新增或調整 API 路由（Python 或 Go 的路由都一樣），或了解 API Gateway 怎麼發版 | CI／CD 與一致性檢查（Platform CI 與 Platform CD、三條發版線的部署順序） |
-| 讓 Web 的修改上線、重新部署網站，或切換、退回網站的網域 | CI／CD 與一致性檢查（Web CD） |
+| 讓 Web 的修改上線、重新部署網站，或了解網站為什麼不能靠改 DNS 退回 | CI／CD 與一致性檢查（Web CD） |
 | 刪掉測試 stack 之後清理留下來的資源 | 刪除政策與清除保留資源 |
 | 部署帳戶基礎 stack（角色、ECR） | 本機操作正式環境與帳戶基礎 stack |
 | 正式 stack 不見了或要重新接管 | 重新匯入正式資源、災難復原 |
@@ -819,20 +819,10 @@ workflow 層級權限是 `{}`，各 job 只宣告自己需要的權限，三個 
 - 重跑只適用版號還沒有 tag 的 run：tag 已存在時（例如 `release` 已成功），重跑會因 tag 已存在而略過，不會部署任何東西，所以**不能當成回復方式**。已經上線的網站要再修正（包含回復成舊內容）時，修正後 bump 版號，經 PR 合併，由 Web CD 部署。
 - 接線錯誤（例如漏傳 secret、輸入名稱打錯）：重跑沿用原本那次執行的 workflow 檔（巢狀呼叫的 `./.github/workflows/...` 也取自同一個 commit），把修正合併到 `main` 之後重跑舊的 run 仍會用錯誤的接線，要讓含修正的 commit 觸發新的 Web CD run。Web CD 由 Web CI 觸發，而 Web CI 只在 `apps/web/**`、`contracts/job/**` 或 `web-ci.yml` 變動時執行，所以只改 `web-cd.yml`、`deploy-web.yml` 或 `release-component.yml` 的修正，合併後不會自動觸發 Web CD：要在同一個 PR 一併放進會觸發 Web CI 的變動（例如 bump 版號），或等下一個改到 `apps/web/**` 或 `contracts/job/**` 的 commit 合併，它的 Web CD run 才會載入修正。版號還沒有 tag 時不必再 bump，新的 run 照常通過版號關卡、部署並建立 tag；`release` 失敗而網站已更新的情況，新的 run 會以修正 commit 再部署一次相同的網站內容，tag 建在修正 commit 上。
 
-**切換到 CloudFront 與退回**：Web 1.13.0 是第一個發布到 S3 的版本。發布它不影響使用者，因為 `naver-blog.leoho.app` 還指向 GitHub Pages 上的 1.12.0。依序執行，每一步確認後才做下一步；改 DNS、停用 GitHub Pages 與刪除 secret 都要先取得使用者同意。
+**網站主機的切換已在 2026-12-25 完成**：Web 1.13.0 是第一個發布到 S3 的版本，`naver-blog.leoho.app` 的 CNAME 已從 GitHub Pages 改成 CloudFront distribution 的網域（Cloudflare 的 **Proxy status 是 DNS only**）。GitHub Pages 與它的自訂網域設定已停用，舊網址顯示 GitHub 的 404 頁面，不會轉址；repo secret `VITE_API_BASE_URL` 與 `VITE_API_STAGE` 也已刪除。切換的步驟與驗證結果見 `openspec/changes/archive/` 的 `02-serve-web-and-api-from-cloudfront`。
 
-停用 GitHub Pages 之前，**不要重跑任何舊的 Deploy Pages run**（改由 Web CD 部署之前、由 push 觸發的那些）：它們沿用舊的 workflow 檔，不經過版號關卡，會把更舊的內容部署上去，影響切換前的網站，也讓退回的目的地不再是 1.12.0。
-
-1. Web CD 部署 1.13.0 之後，用 `curl --connect-to` 測試新主機（指令見「首次建立網站主機」），確認首頁、`/privacy`、不存在的檔案與 `/api/` 的回應。再以瀏覽器開啟 distribution 的網域，完成一次擷取與下載。
-2. 先確認 GitHub Pages 上仍是 1.12.0（開啟目前的正式網站，看頁首的版號），退回時才有正確的版本。網域擁有者再到 Cloudflare 把 `naver-blog` 的 CNAME 改成 distribution 的網域，**Proxy status 選 DNS only**。DNS 快取過期之前，使用者可能連到新的或舊的主機，兩邊都能正常開啟。
-3. 用正式網址確認首頁、擷取與下載都正常，網路請求只送到 `naver-blog.leoho.app/api/` 與照片來源。
-4. 到 repo 的 Settings → Pages 移除自訂網域並停用 GitHub Pages。順序不能反過來：先停用的話，網域會在切換完成前中斷。停用後，舊網址顯示 GitHub 的 404 頁面，不會轉址。
-5. 刪除 repo secret `VITE_API_BASE_URL` 與 `VITE_API_STAGE`，沒有任何 workflow 再使用它們。
-
-出問題時的退回方式，看 GitHub Pages 停用了沒有：
-
-- **停用之前**：把 CNAME 改回 `leoho0722.github.io`（同樣是 DNS only），網站回到 1.12.0。它直接呼叫 API Gateway，正式 API 的 CORS 仍允許它。已經開著 1.13.0 的分頁會把 API 請求送到 GitHub Pages 而失敗，要重新整理才會恢復。
-- **停用之後**：不能再靠改 DNS 退回。修正或還原程式後 bump 版號，由 Web CD 重新部署（最早可以還原到哪一版，見「回復的下限」）。
+- **不能靠改 DNS 退回**：GitHub Pages 上已經沒有網站。修正或還原程式後 bump 版號，由 Web CD 重新部署（最早可以還原到哪一版，見「回復的下限」）。
+- **不要重跑任何舊的 Deploy Pages run**（改由 Web CD 部署之前、由 push 觸發的那些）：GitHub Pages 已停用，而且它們的 workflow 檔是舊的，不經過版號關卡。
 
 **部署網站只需要一個 secret**：`site` job 以指名方式把 `AWS_ACCOUNT_ID` 傳入 `deploy-web.yml`（不使用 `secrets: inherit`，發版用的 `LKAI_*` 不會交給建置網站的程式），只有 `publish` job 引用它。它存在 `production` environment，`publish` 在取得 AWS 憑證之前先檢查它是 12 位數字。
 
