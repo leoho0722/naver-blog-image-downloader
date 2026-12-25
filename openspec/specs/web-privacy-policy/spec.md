@@ -416,8 +416,8 @@ tests:
 
 - `dataCollection`：蒐集哪些類別的資料
 - `dataUsage`：使用資料的目的。說明第三方服務自身怎麼處理資料時，Anthropic 的部分 SHALL 指到 `thirdParty` 章節
-- `thirdParty`：處理資料的第三方服務，逐一寫出名稱。Anthropic 的部分 SHALL 寫明它依商業服務條款（Commercial Terms of Service）與資料處理附約（Data Processing Addendum）處理收到的資料，SHALL NOT 請使用者參閱它的隱私政策，因為那份政策不適用於代客戶處理的內容
-- `dataTransfer`：說明資料的跨境傳輸（GDPR 第 13 條第 1 項 (f)、PIPA 第 17 條），並 SHALL 分別寫出 AWS 與 Anthropic 的傳輸保障措施。Anthropic 的部分 SHALL 寫明只在使用者開啟「使用 AI 解析」時傳送、內容可能在 EU/EEA 以外的地區處理、保障措施是 Anthropic 資料處理附約（Data Processing Addendum）納入的 Standard Contractual Clauses（SCC），以及附約全文的網址
+- `thirdParty`：處理資料的第三方服務，逐一寫出名稱。AWS 的部分 SHALL 寫明網站與 API 經由 Amazon CloudFront 提供。Anthropic 的部分 SHALL 寫明它依商業服務條款（Commercial Terms of Service）與資料處理附約（Data Processing Addendum）處理收到的資料，SHALL NOT 請使用者參閱它的隱私政策，因為那份政策不適用於代客戶處理的內容
+- `dataTransfer`：說明資料的跨境傳輸（GDPR 第 13 條第 1 項 (f)、PIPA 第 17 條），並 SHALL 分別寫出 AWS 與 Anthropic 的傳輸保障措施。Anthropic 的部分 SHALL 寫明只在使用者開啟「使用 AI 解析」時傳送、內容可能在 EU/EEA 以外的地區處理、保障措施是 Anthropic 資料處理附約（Data Processing Addendum）納入的 Standard Contractual Clauses（SCC），以及附約全文的網址。SHALL 寫明使用者的請求會經過離使用者較近的 CloudFront 節點，節點可能不在後端所在的 AWS 區域，擷取與打包仍在維運者選定的 AWS 區域執行
 - `retention`：資料保存多久、怎麼刪除，包括專案停止時會刪除雲端上所有紀錄的承諾
 - `security`：基本的安全措施（傳輸加密，以及依平台預設的靜態加密）
 - `userRights`：使用者可以自己做的事，並明確說明專案沒有蒐集可識別身分的資料，所以無法逐一依使用者履行 GDPR 第 15 至 20 條的權利
@@ -458,10 +458,15 @@ tests:
 - **AND** 同一個章節寫明沒有開啟「使用 AI 解析」時不會傳送
 - **AND** 剛好有另一段寫出 Amazon Web Services 與它的 SCC，那一段沒有提到 Anthropic
 
+#### Scenario: 說明 CloudFront 的處理地區
+
+- **WHEN** 在任一語系讀取 `thirdParty` 與 `dataTransfer` 章節
+- **THEN** `thirdParty` 寫出 Amazon CloudFront；`dataTransfer` 寫明使用者的請求會經過離使用者較近的 CloudFront 節點，節點可能不在後端所在的 AWS 區域，擷取與打包仍在維運者選定的 AWS 區域執行
+
 
 <!-- @trace
-source: disclose-anthropic-transfer-safeguard
-updated: 2026-12-24
+source: 02-serve-web-and-api-from-cloudfront
+updated: 2026-12-25
 code:
   - .agents/skills/spectra-drift/SKILL.md
   - apps/web/src/lib/i18n/messages/ko.json
@@ -488,18 +493,31 @@ code:
   - apps/web/src/pages/NotFoundPage.tsx
   - apps/web/src/lib/i18n/messages/zh-TW.json
   - .agents/skills/spectra-archive/SKILL.md
-  - apps/web/src/pages/LandingPage.tsx
   - apps/web/package.json
   - apps/web/src/lib/config/public-navigation.ts
   - apps/web/src/components/privacy/PrivacyPolicySection.tsx
+  - .github/workflows/deploy-web.yml
+  - .github/workflows/release-component.yml
+  - .github/workflows/web-cd.yml
+  - .github/workflows/web-ci.yml
+  - apps/web/.env.example
+  - apps/web/src/lib/config/api.ts
+  - infra/README.md
 tests:
   - apps/web/src/__tests__/components/layout/PublicLayout.test.tsx
   - apps/web/src/__tests__/lib/i18n/intro-parity.test.ts
   - apps/web/src/__tests__/pages/HomePage.test.tsx
-  - apps/web/src/__tests__/pages/LandingPage.test.tsx
   - apps/web/src/__tests__/components/layout/AppLayout.test.tsx
   - apps/web/src/__tests__/routes.test.tsx
   - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/web_ci_test.go
 -->
 
 ---

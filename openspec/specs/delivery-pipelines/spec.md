@@ -379,7 +379,7 @@ tests:
 ---
 ### Requirement: Skipped releases warn when the version declared on main has no tag
 
-When Backend CD, Backend Go CD, Platform CD, or Web CD skips a run because the version of the verified commit already has a release tag, the run SHALL read the version declared in the same version file on the latest `main`. When that version has no tag with the same release-line prefix, the run SHALL report a warning that names that version and its missing tag, tells the operator to wait first for any CI run of the latest `main` commit and any CD run that is still in progress or waiting, and otherwise to re-run the cancelled or failed CD run for that version. When the version file on the latest `main` cannot be read as a three-part version, the run SHALL instead report a warning that names the version file and states that whether the version declared on `main` is released cannot be confirmed. The skipped run SHALL still succeed without building an image or a GitHub Pages artifact, updating a stack, deploying GitHub Pages, or creating a tag or Release, whether or not the warning is reported. When the version declared on `main` already has a tag, the skipped run SHALL NOT report that warning.
+When Backend CD, Backend Go CD, Platform CD, or Web CD skips a run because the version of the verified commit already has a release tag, the run SHALL read the version declared in the same version file on the latest `main`. When that version has no tag with the same release-line prefix, the run SHALL report a warning that names that version and its missing tag, tells the operator to wait first for any CI run of the latest `main` commit and any CD run that is still in progress or waiting, and otherwise to re-run the cancelled or failed CD run for that version. When the version file on the latest `main` cannot be read as a three-part version, the run SHALL instead report a warning that names the version file and states that whether the version declared on `main` is released cannot be confirmed. The skipped run SHALL still succeed without building an image or a production website artifact, updating a stack, deploying the production website, or creating a tag or Release, whether or not the warning is reported. When the version declared on `main` already has a tag, the skipped run SHALL NOT report that warning.
 
 #### Scenario: Warn after a skipped run replaces a waiting deployment
 
@@ -397,7 +397,7 @@ When Backend CD, Backend Go CD, Platform CD, or Web CD skips a run because the v
 
 - **GIVEN** the tag `web-v1.8.2` exists, `apps/web/package.json` on the latest `main` declares `1.8.3`, and no `web-v1.8.3` tag exists
 - **WHEN** a Web CD run for a commit that declares `1.8.2` skips
-- **THEN** the run succeeds, deploys nothing to GitHub Pages, and reports a warning that names `1.8.3` and `web-v1.8.3`
+- **THEN** the run succeeds, deploys nothing to the production website, and reports a warning that names `1.8.3` and `web-v1.8.3`
 
 #### Scenario: Stay quiet when the version on main is released
 
@@ -413,15 +413,14 @@ When Backend CD, Backend Go CD, Platform CD, or Web CD skips a run because the v
 
 
 <!-- @trace
-source: 02-align-web-delivery-pipeline
-updated: 2026-12-14
+source: 02-serve-web-and-api-from-cloudfront
+updated: 2026-12-25
 code:
   - .github/workflows/backend-cd.yml
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
   - .github/workflows/deploy-component.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/deploy-test.yml
   - .github/workflows/infra-ci.yml
   - .github/workflows/platform-cd.yml
@@ -435,7 +434,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/web/.node-version
   - apps/web/CLAUDE.md
   - apps/web/package.json
@@ -456,6 +454,16 @@ code:
   - infra/contract/values.go
   - infra/platform/VERSION
   - infra/platform/api-gateway.yaml
+  - .github/workflows/deploy-web.yml
+  - AGENTS.md
+  - apps/web/.env.example
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/config/privacy-policy.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/routes.tsx
 tests:
   - apps/backend-go/infra_contract_test.go
   - infra/contract/account/identifiers_test.go
@@ -476,7 +484,6 @@ tests:
   - infra/contract/workflows/backend_go_ci_test.go
   - infra/contract/workflows/content_check_behavior_test.go
   - infra/contract/workflows/deploy_component_test.go
-  - infra/contract/workflows/deploy_pages_test.go
   - infra/contract/workflows/deploy_test_test.go
   - infra/contract/workflows/helpers_test.go
   - infra/contract/workflows/image_build_rules_test.go
@@ -493,6 +500,13 @@ tests:
   - infra/contract/workflows/skip_steps_behavior_test.go
   - infra/contract/workflows/web_cd_test.go
   - infra/contract/workflows/web_ci_test.go
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - apps/web/src/__tests__/routes.test.tsx
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
 -->
 
 ---
@@ -508,12 +522,12 @@ tests:
 
 **部署之前**：驗證的 commit 的版號沒有 release tag，而且和最新 `main` 宣告的版號相同時：
 
-- 部署內容和最新 `main` 不同時，建置 SHALL 在建置或推送映像之前，或在建置 GitHub Pages 的檔案之前失敗。
+- 部署內容和最新 `main` 不同時，建置 SHALL 在建置或推送映像之前，或在建置正式網站的檔案之前失敗。
 - 會更新 stack 的發版線，部署 SHALL 在取得 AWS 憑證之前重新取得 `main` 再檢查一次，內容不同時失敗，不推送映像，也不更新 stack。
-- Web CD 在部署 GitHub Pages 之前 SHALL NOT 再檢查一次，因為它的部署 job 沒有取出 repository 的內容。
+- Web CD 在部署正式網站之前 SHALL NOT 再檢查一次，因為它的部署 job 沒有取出 repository 的內容。
 - 失敗的 run SHALL NOT 建立 tag 或 Release；錯誤訊息 SHALL 列出不同的檔案，並告訴操作者這個版號會由最新 `main` commit 的 CD run 部署。
 
-**建立 release tag 之前**：stack 更新完成或 GitHub Pages 部署完成之後，release SHALL 再取得一次最新的 `main`：
+**建立 release tag 之前**：stack 更新完成或正式網站部署完成之後，release SHALL 再取得一次最新的 `main`：
 
 - `main` 宣告的版號不同，而且 release 和部署在同一次嘗試執行時，SHALL 建立這次部署的版號的 release tag 與 Release。
 - `main` 宣告的版號相同時，SHALL 比對部署內容；不同時 SHALL 失敗，不建立 release tag 或 Release。錯誤訊息 SHALL 說明正式環境已經在執行驗證的 commit 的內容、這個版號會由 `main` 上較新 commit 的 CD run 部署並建立 release tag，並列出不同的檔案。
@@ -535,7 +549,7 @@ tests:
 
 - **GIVEN** commit A 宣告沒有 release tag 的版號，A 之後合併到 `main` 的 commit B 宣告相同的版號並改了部署內容
 - **WHEN** commit A 的 CD run 在 commit B 已經在 `main` 之後才開始
-- **THEN** A 的 run 失敗，不建置或推送映像、不更新 stack、不建置或部署 GitHub Pages，也不建立 tag；錯誤訊息列出 B 改的檔案，由 B 的 run 部署並在 B 建立 release tag
+- **THEN** A 的 run 失敗，不建置或推送映像、不更新 stack、不建置或部署正式網站，也不建立 tag；錯誤訊息列出 B 改的檔案，由 B 的 run 部署並在 B 建立 release tag
 
 ##### Example: A parameter fix merged before the platform release
 
@@ -559,7 +573,7 @@ tests:
 
 - **GIVEN** commit A 把 `apps/web/package.json` 改成 `1.8.2`，commit B 維持 `1.8.2` 並改了 `apps/web/src/App.tsx`，兩者都在 `main`，而且沒有 `web-v1.8.2` tag
 - **WHEN** Web CD 對 commit A 執行
-- **THEN** 它在建置 GitHub Pages 的檔案之前失敗，不部署任何東西，不建立 `web-v1.8.2` tag，錯誤訊息列出 `apps/web/src/App.tsx`
+- **THEN** 它在建置正式網站的檔案之前失敗，不部署任何東西，不建立 `web-v1.8.2` tag，錯誤訊息列出 `apps/web/src/App.tsx`
 
 #### Scenario: Check the content again before deploying
 
@@ -569,7 +583,7 @@ tests:
 
 #### Scenario: Do not create the release when main changed during the deployment
 
-- **GIVEN** commit A 的部署通過內容檢查，也已經更新 stack 或部署 GitHub Pages，而且它的版號沒有 release tag
+- **GIVEN** commit A 的部署通過內容檢查，也已經更新 stack 或部署正式網站，而且它的版號沒有 release tag
 - **WHEN** A 的 release 在建立 release tag 之前取得的 `main` 包含版號相同、部署內容不同的 commit B
 - **THEN** A 的 release 失敗，不建立 release tag 或 Release，錯誤訊息列出 B 改的檔案；由 B 的 run 部署並在 B 建立 release tag
 
@@ -579,9 +593,9 @@ tests:
 - **WHEN** A 的 release 在 commit B 已經在 `main` 之後執行
 - **THEN** 它失敗，不建立 `backend-go-v1.0.7` tag 或 Release，錯誤訊息列出 `apps/backend-go/article.go`
 
-##### Example: A page fix merged during the GitHub Pages deployment
+##### Example: A page fix merged during the website deployment
 
-- **GIVEN** commit A 把 `apps/web/package.json` 改成 `1.8.2`，Web CD 已把 A 部署到 GitHub Pages，commit B 維持 `1.8.2` 並改了 `apps/web/src/App.tsx`
+- **GIVEN** commit A 把 `apps/web/package.json` 改成 `1.8.2`，Web CD 已把 A 部署到正式網站，commit B 維持 `1.8.2` 並改了 `apps/web/src/App.tsx`
 - **WHEN** A 的 release 在 commit B 已經在 `main` 之後執行
 - **THEN** 它失敗，不建立 `web-v1.8.2` tag 或 Release，錯誤訊息列出 `apps/web/src/App.tsx`；B 的 Web CD run 部署 B，並在 B 建立 `web-v1.8.2`
 
@@ -613,13 +627,13 @@ tests:
 
 - **GIVEN** commit A 把 `apps/web/package.json` 改成 `1.8.2`，commit B 維持 `1.8.2` 而且只改 `apps/web/src/__tests__/routes.test.tsx` 與 `apps/web/CLAUDE.md`
 - **WHEN** Web CD 在 commit B 已經在 `main` 之後對 commit A 執行
-- **THEN** 它把 commit A 部署到 GitHub Pages，並在 commit A 建立 `web-v1.8.2`
+- **THEN** 它把 commit A 部署到正式網站，並在 commit A 建立 `web-v1.8.2`
 
 #### Scenario: Warn when a released version's deployed content changed
 
 - **GIVEN** 這個版號的 release tag 指到 commit A，A 之後合併的 commit B 維持那個版號並改了部署內容
 - **WHEN** commit B 的 CD run 因為 release tag 已存在而略過
-- **THEN** run 成功結束，不建置映像或 GitHub Pages 的檔案、不更新 stack、不部署 GitHub Pages，也不建立 tag；輸出一則 warning，指出 release tag 並列出 B 改的檔案
+- **THEN** run 成功結束，不建置映像或正式網站的檔案、不更新 stack、不部署正式網站，也不建立 tag；輸出一則 warning，指出 release tag 並列出 B 改的檔案
 
 ##### Example: A template fix after backend-v2.1.7
 
@@ -643,7 +657,7 @@ tests:
 
 - **GIVEN** tag `web-v1.8.2` 指到 commit A，commit B 維持 `1.8.2` 並改了 `apps/web/src/App.tsx`
 - **WHEN** Web CD 對 commit B 執行
-- **THEN** run 成功結束，不部署任何東西到 GitHub Pages，輸出的 warning 指出 `web-v1.8.2` 並列出 `apps/web/src/App.tsx`
+- **THEN** run 成功結束，不部署任何東西到正式網站，輸出的 warning 指出 `web-v1.8.2` 並列出 `apps/web/src/App.tsx`
 
 #### Scenario: Stay quiet when only content outside the deployed content changed after a release
 
@@ -676,13 +690,12 @@ tests:
 
 
 <!-- @trace
-source: tighten-ci-and-deploy-guards
-updated: 2026-12-24
+source: 02-serve-web-and-api-from-cloudfront
+updated: 2026-12-25
 code:
   - .github/workflows/backend-cd.yml
   - .github/workflows/backend-go-cd.yml
   - .github/workflows/deploy-component.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/platform-cd.yml
   - .github/workflows/release-component.yml
   - .github/workflows/web-cd.yml
@@ -699,12 +712,21 @@ code:
   - .github/workflows/deploy-test.yml
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
+  - .github/workflows/deploy-web.yml
+  - AGENTS.md
+  - apps/web/.env.example
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/config/privacy-policy.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/routes.tsx
 tests:
   - infra/contract/workflows/backend_cd_test.go
   - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/content_check_behavior_test.go
   - infra/contract/workflows/deploy_component_test.go
-  - infra/contract/workflows/deploy_pages_test.go
   - infra/contract/workflows/helpers_test.go
   - infra/contract/workflows/image_inputs_behavior_test.go
   - infra/contract/workflows/platform_cd_test.go
@@ -728,14 +750,21 @@ tests:
   - infra/contract/workflows/web_version_cross_check_behavior_test.go
   - infra/contract/workflows/stack_exists_behavior_test.go
   - infra/contract/workflows/web_release_gate_behavior_test.go
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - apps/web/src/__tests__/routes.test.tsx
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
 -->
 
 ---
-### Requirement: Web CD deploys GitHub Pages only for a new web version
+### Requirement: Web CD deploys the website only for a new web version
 
-GitHub Pages SHALL 只由 Web CD 部署，而且和每個 release workflow 一樣，只在 Web CI 對推送到 `main` 的 `push` 成功之後才部署。推送到 `main` 本身 SHALL NOT 部署 GitHub Pages，手動啟動的 workflow 也 SHALL NOT 部署 GitHub Pages。
+正式網站 SHALL 只由 Web CD 部署，而且和每個 release workflow 一樣，只在 Web CI 對推送到 `main` 的 `push` 成功之後才部署。推送到 `main` 本身 SHALL NOT 部署正式網站，手動啟動的 workflow 也 SHALL NOT 部署正式網站。
 
-Web CD SHALL 讀取驗證的 commit 裡 `apps/web/package.json` 頂層的 `version`。這個版號沒有 `web-v<version>` tag 時，才 SHALL 從驗證的 commit 建置並部署 GitHub Pages；部署成功之後，才 SHALL 在驗證的 commit 建立 `web-v<version>` tag 與標題是 `Web v<version>` 的 Release。版號已有 tag 時，Web CD SHALL 成功結束，不建置或部署網站，也不建立 tag 或 Release，網站 SHALL 繼續提供上次部署的內容。部署失敗時，Web CD SHALL NOT 建立 tag 或 Release。
+Web CD SHALL 讀取驗證的 commit 裡 `apps/web/package.json` 頂層的 `version`。這個版號沒有 `web-v<version>` tag 時，才 SHALL 從驗證的 commit 建置並發布正式網站；部署成功之後，才 SHALL 在驗證的 commit 建立 `web-v<version>` tag 與標題是 `Web v<version>` 的 Release。版號已有 tag 時，Web CD SHALL 成功結束，不建置或部署網站，也不建立 tag 或 Release，網站 SHALL 繼續提供上次部署的內容。部署失敗時，Web CD SHALL NOT 建立 tag 或 Release。
 
 下列任一情況，Web CD SHALL 在建置網站之前失敗：
 
@@ -743,41 +772,45 @@ Web CD SHALL 讀取驗證的 commit 裡 `apps/web/package.json` 頂層的 `versi
 - 檔案不是合法的 JSON，或頂層的 `version` 不是剛好一個；鍵名以 JSON 的跳脫寫法表示時也 SHALL 算同一個鍵。
 - 以 Node.js 再讀一次同一個檔案，得到的值不同；比對時 SHALL 保留值結尾的換行。
 
-每次會建置或部署 GitHub Pages 的嘗試，SHALL 使用同一次嘗試裡做的版號檢查：重跑時沿用較早嘗試的版號檢查，Web CD SHALL 在建置或部署網站之前失敗，網站與 `web-v` tag SHALL 維持不變。
+每次會建置或部署正式網站的嘗試，SHALL 使用同一次嘗試裡做的版號檢查：重跑時沿用較早嘗試的版號檢查，Web CD SHALL 在建置或部署網站之前失敗，網站與 `web-v` tag SHALL 維持不變。
+
+每次部署 SHALL 先上傳 `index.html` 以外的檔案，全部成功之後才上傳 `index.html`；SHALL NOT 刪除網站 bucket 裡既有的檔案，讓已經開啟舊版網頁的分頁仍能載入它的檔案。`index.html` SHALL 帶 `Cache-Control: no-cache`，`/assets/` 底下檔名含雜湊的檔案 SHALL 帶一年期的 `immutable` 快取，其他檔案的快取時間 SHALL 不超過 5 分鐘。
+
+取得 AWS 憑證的 job SHALL 只使用發布角色 `naver-publish-prod-web`，SHALL NOT 取出 repository 的內容、安裝套件或執行 repository 的程式，只能上傳同一次執行建置好的檔案。
 
 #### Scenario: Release a new web version
 
 - **GIVEN** 驗證的 commit 宣告的 web 版號沒有 `web-v` tag
 - **WHEN** Web CI 對那個 commit 推送到 `main` 的檢查成功之後，Web CD 執行
-- **THEN** Web CD 從那個 commit 建置網站、部署到 GitHub Pages，接著在那個 commit 建立 release tag 與 Release
+- **THEN** Web CD 從那個 commit 建置並部署正式網站，接著在那個 commit 建立 release tag 與 Release
 
 ##### Example: Web 1.8.2 after web-v1.8.1
 
 - **GIVEN** tag `web-v1.8.1` 已存在，驗證的 commit 在 `apps/web/package.json` 宣告 `"version": "1.8.2"`
 - **WHEN** Web CD 對那個 commit 執行
-- **THEN** GitHub Pages 提供從那個 commit 建置的網站，tag `web-v1.8.2` 與 Release `Web v1.8.2` 指到那個 commit
+- **THEN** 正式網站提供從那個 commit 建置的網站，tag `web-v1.8.2` 與 Release `Web v1.8.2` 指到那個 commit
 
 #### Scenario: Keep the released site when the web version is unchanged
 
 - **GIVEN** 驗證的 commit 改了網站，但維持已有 `web-v` tag 的 web 版號
 - **WHEN** Web CD 對那個 commit 執行
-- **THEN** run 成功結束，不建置也不部署任何東西，不建立 tag 或 Release，GitHub Pages 繼續提供上次部署的內容
+- **THEN** run 成功結束，不建置也不部署任何東西，不建立 tag 或 Release，正式網站繼續提供上次部署的內容
 
 ##### Example: A page change without a bump after web-v1.8.2
 
 - **GIVEN** tag `web-v1.8.2` 已存在，驗證的 commit 維持 `1.8.2` 並改了 `apps/web/src/App.tsx`
 - **WHEN** Web CD 對那個 commit 執行
-- **THEN** run 成功結束，GitHub Pages 仍提供 `web-v1.8.2` 的內容，不建立 `web-v` tag
+- **THEN** run 成功結束，正式網站仍提供 `web-v1.8.2` 的內容，不建立 `web-v` tag
 
-#### Scenario: Do not deploy GitHub Pages directly from a push
+#### Scenario: Do not deploy the website directly from a push
 
 - **WHEN** 改了 `apps/web` 的 commit 推送到 `main`
-- **THEN** 在 Web CI 對那個 commit 成功，而且 Web CD 確認它的 web 版號沒有 tag 之前，沒有任何 workflow run 部署 GitHub Pages
+- **THEN** 在 Web CI 對那個 commit 成功，而且 Web CD 確認它的 web 版號沒有 tag 之前，沒有任何 workflow run 部署正式網站
 
-#### Scenario: Do not release after a failed GitHub Pages deployment
+#### Scenario: Do not release after a failed website deployment
 
 - **GIVEN** 驗證的 commit 的 web 版號沒有 tag
-- **WHEN** Web CD 的 GitHub Pages 部署失敗
+- **WHEN** Web CD 的正式網站部署失敗
 - **THEN** Web CD 不建立 `web-v` tag 或 Release
 
 #### Scenario: Refuse a web version that cannot be read consistently
@@ -797,25 +830,43 @@ Web CD SHALL 讀取驗證的 commit 裡 `apps/web/package.json` 頂層的 `versi
 | 頂層先有 `"\u0076ersion": "9.9.9"`，再有 `"version": "1.8.2"` | 建置前失敗 | 跳脫寫法是同一個鍵，頂層有兩個 `version` |
 | 頂層的 `version` 是 `1.8.2` 加結尾的換行，另一行的文字讀到 `1.8.2` | 建置前失敗 | 兩次讀到的值不同 |
 
-#### Scenario: Refuse to deploy GitHub Pages with a version check from an earlier attempt
+#### Scenario: Refuse to deploy the website with a version check from an earlier attempt
 
-- **GIVEN** 一個 Web CD run 的版號檢查成功，但 GitHub Pages 部署失敗
+- **GIVEN** 一個 Web CD run 的版號檢查成功，但正式網站部署失敗
 - **WHEN** 只重跑那個 run 失敗的 job，沿用較早嘗試的版號檢查
 - **THEN** Web CD 在建置或部署網站之前失敗，並要求重跑所有 job，網站與 `web-v` tag 維持不變
 
-##### Example: Re-running only the failed Pages job after web-v1.8.3 was released
+##### Example: Re-running only the failed publish job after web-v1.8.3 was released
 
-- **GIVEN** web `1.8.2` 的 run A 在 GitHub Pages 部署失敗，之後 run B 部署了 web `1.8.3` 並建立 `web-v1.8.3`
+- **GIVEN** web `1.8.2` 的 run A 在正式網站部署失敗，之後 run B 部署了 web `1.8.3` 並建立 `web-v1.8.3`
 - **WHEN** 有人只重跑 run A 失敗的 job
-- **THEN** run A 在建置網站之前失敗，GitHub Pages 仍提供 `1.8.3`，不建立 `web-v1.8.2` tag
+- **THEN** run A 在建置網站之前失敗，正式網站仍提供 `1.8.3`，不建立 `web-v1.8.2` tag
+
+#### Scenario: 檔案上傳到一半失敗時保留原本的網站
+
+- **GIVEN** 正式網站提供 `web-v1.13.0` 的內容
+- **WHEN** Web CD 部署 `1.13.1`，上傳 `/assets/` 底下的檔案時失敗
+- **THEN** `index.html` 沒有被更換，正式網站仍提供 `1.13.0` 的內容，不建立 `web-v1.13.1` tag
+
+#### Scenario: 上傳檔案的快取設定
+
+- **WHEN** 檢查 Web CD 上傳檔案的步驟
+- **THEN** 上傳順序與每類檔案的 `Cache-Control` 如表列，而且沒有刪除檔案的動作
+
+##### Example: 檔案類別
+
+| 順序 | 檔案 | `Cache-Control` |
+| --- | --- | --- |
+| 1 | `assets/` 底下的檔案 | `public, max-age=31536000, immutable` |
+| 2 | `index.html` 以外的其他檔案 | `public, max-age=300` |
+| 3 | `index.html` | `no-cache` |
 
 
 <!-- @trace
-source: tighten-ci-and-deploy-guards
-updated: 2026-12-24
+source: 02-serve-web-and-api-from-cloudfront
+updated: 2026-12-25
 code:
   - .github/workflows/deploy-component.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/release-component.yml
   - .github/workflows/web-cd.yml
   - .github/workflows/web-ci.yml
@@ -832,9 +883,18 @@ code:
   - .github/workflows/deploy-test.yml
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
+  - .github/workflows/deploy-web.yml
+  - AGENTS.md
+  - apps/web/.env.example
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/config/privacy-policy.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/routes.tsx
 tests:
   - infra/contract/workflows/deploy_component_test.go
-  - infra/contract/workflows/deploy_pages_test.go
   - infra/contract/workflows/release_component_test.go
   - infra/contract/workflows/release_lines_test.go
   - infra/contract/workflows/web_cd_test.go
@@ -859,7 +919,15 @@ tests:
   - infra/contract/workflows/web_version_cross_check_behavior_test.go
   - infra/contract/workflows/stack_exists_behavior_test.go
   - infra/contract/workflows/web_release_gate_behavior_test.go
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - apps/web/src/__tests__/routes.test.tsx
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
 -->
+
 
 ---
 ### Requirement: Release lines run the cross-line contract checks before deployment
@@ -1075,7 +1143,7 @@ tests:
 ---
 ### Requirement: Deployment gates decide on one snapshot of main
 
-The build and the deployment of the shared deployment workflow used by Backend CD, Backend Go CD, and Platform CD, and the version job of Web CD, are deployment gates. In each deployment gate, the version check SHALL perform the single fetch of `main` shared by the version check and the content check, record the commit that `main` pointed to, and check the version of the verified commit against that recorded commit, while the content check SHALL compare the deployed content against the same recorded commit (`Verify commit is on main` fetches `main` separately solely to verify that the commit is contained in `main`). The content check of a gate SHALL NOT fetch `main` again. When the content check receives no recorded commit, or a value that is not a full commit SHA, it SHALL fail without building or pushing an image, updating a stack, or building or deploying GitHub Pages, and its error SHALL state that the content could not be compared. A commit that reaches `main` after a gate fetched it SHALL be checked by the next gate or by the release before the release tag is created, as defined by the requirement "Release workflows deploy only the latest content of a version". The release of `release-component.yml` already reads the version and the deployed content from one fetch of `main` and SHALL keep doing so.
+The build and the deployment of the shared deployment workflow used by Backend CD, Backend Go CD, and Platform CD, and the version job of Web CD, are deployment gates. In each deployment gate, the version check SHALL perform the single fetch of `main` shared by the version check and the content check, record the commit that `main` pointed to, and check the version of the verified commit against that recorded commit, while the content check SHALL compare the deployed content against the same recorded commit (`Verify commit is on main` fetches `main` separately solely to verify that the commit is contained in `main`). The content check of a gate SHALL NOT fetch `main` again. When the content check receives no recorded commit, or a value that is not a full commit SHA, it SHALL fail without building or pushing an image, updating a stack, or building or deploying the production website, and its error SHALL state that the content could not be compared. A commit that reaches `main` after a gate fetched it SHALL be checked by the next gate or by the release before the release tag is created, as defined by the requirement "Release workflows deploy only the latest content of a version". The release of `release-component.yml` already reads the version and the deployed content from one fetch of `main` and SHALL keep doing so.
 
 #### Scenario: Keep the gate on its snapshot when main bumps only the version file
 
@@ -1105,7 +1173,7 @@ The build and the deployment of the shared deployment workflow used by Backend C
 
 - **GIVEN** the version job of Web CD for commit A fetched `main` at a commit that declares the version of A and has the deployed content of A, and that version has no release tag
 - **WHEN** commit C that declares a newer version and changes the deployed content reaches `main` before the content check of that version job runs
-- **THEN** the content check compares A with the recorded commit and passes, Web CD deploys A to GitHub Pages, and the release of A, running in the same attempt, creates the release tag and Release of the version of A on A
+- **THEN** the content check compares A with the recorded commit and passes, Web CD deploys A to the production website, and the release of A, running in the same attempt, creates the release tag and Release of the version of A on A
 
 ##### Example: A web bump to 1.8.3 during the version job of 1.8.2
 
@@ -1116,15 +1184,31 @@ The build and the deployment of the shared deployment workflow used by Backend C
 #### Scenario: Fail the content check without a recorded commit
 
 - **WHEN** the content check of a deployment gate runs without a recorded commit of `main`, or with a value that is not a full commit SHA
-- **THEN** it fails without building or pushing an image, updating a stack, or building or deploying GitHub Pages, and its error states that the deployed content could not be compared
+- **THEN** it fails without building or pushing an image, updating a stack, or building or deploying the production website, and its error states that the deployed content could not be compared
+
 
 <!-- @trace
-source: 01-share-main-snapshot-in-deploy-gates
-updated: 2026-12-20
+source: 02-serve-web-and-api-from-cloudfront
+updated: 2026-12-25
 code:
   - .github/workflows/deploy-component.yml
   - .github/workflows/web-cd.yml
   - infra/README.md
+  - .github/workflows/deploy-web.yml
+  - .github/workflows/release-component.yml
+  - .github/workflows/web-ci.yml
+  - AGENTS.md
+  - README.md
+  - apps/web/.env.example
+  - apps/web/CLAUDE.md
+  - apps/web/package.json
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/config/privacy-policy.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/routes.tsx
 tests:
   - infra/contract/workflows/backend_cd_test.go
   - infra/contract/workflows/backend_go_cd_test.go
@@ -1133,6 +1217,16 @@ tests:
   - infra/contract/workflows/main_snapshot_behavior_test.go
   - infra/contract/workflows/platform_cd_test.go
   - infra/contract/workflows/skip_steps_behavior_test.go
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - apps/web/src/__tests__/routes.test.tsx
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/web_ci_test.go
 -->
 
 ---
@@ -1204,7 +1298,7 @@ When the release tag does not exist when the release starts and the release does
 ##### Example: Re-run only the web release
 
 - **GIVEN** Web CD deployed commit A for `apps/web/package.json` version `1.8.2` in attempt 1, its release failed, and no `web-v1.8.2` tag exists
-- **WHEN** only the release is re-run as attempt 2 and receives attempt 1 of the GitHub Pages deployment
+- **WHEN** only the release is re-run as attempt 2 and receives attempt 1 of the website deployment
 - **THEN** it fails and creates no `web-v1.8.2` tag
 
 #### Scenario: Refuse a re-run of only the release after main moved to a newer version
@@ -1231,18 +1325,43 @@ When the release tag does not exist when the release starts and the release does
 - **WHEN** all jobs of that run are re-run and the deployment and the release both run as attempt 2
 - **THEN** the release creates `platform-v1.0.2` on commit A
 
+
 <!-- @trace
-source: 03-refuse-release-only-reruns
-updated: 2026-12-20
+source: 02-serve-web-and-api-from-cloudfront
+updated: 2026-12-25
 code:
   - .github/workflows/release-component.yml
   - .github/workflows/web-cd.yml
   - infra/README.md
+  - .github/workflows/deploy-web.yml
+  - .github/workflows/web-ci.yml
+  - AGENTS.md
+  - README.md
+  - apps/web/.env.example
+  - apps/web/CLAUDE.md
+  - apps/web/package.json
+  - apps/web/src/lib/config/api.ts
+  - apps/web/src/lib/config/privacy-policy.ts
+  - apps/web/src/lib/i18n/messages/en.json
+  - apps/web/src/lib/i18n/messages/ja.json
+  - apps/web/src/lib/i18n/messages/ko.json
+  - apps/web/src/lib/i18n/messages/zh-TW.json
+  - apps/web/src/routes.tsx
 tests:
   - infra/contract/workflows/release_component_test.go
   - infra/contract/workflows/release_existing_tag_behavior_test.go
   - infra/contract/workflows/release_rerun_behavior_test.go
   - infra/contract/workflows/skip_steps_behavior_test.go
+  - apps/web/src/__tests__/lib/api/client.test.ts
+  - apps/web/src/__tests__/lib/config/api.test.ts
+  - apps/web/src/__tests__/lib/i18n/privacy-parity.test.ts
+  - apps/web/src/__tests__/routes.test.tsx
+  - infra/contract/workflows/action_pinning_rules_test.go
+  - infra/contract/workflows/deploy_web_test.go
+  - infra/contract/workflows/deploy_web_upload_behavior_test.go
+  - infra/contract/workflows/release_lines_test.go
+  - infra/contract/workflows/web_cd_test.go
+  - infra/contract/workflows/web_ci_test.go
 -->
 
 ---
