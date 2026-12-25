@@ -707,3 +707,27 @@ func TestWebToolStepProblems(t *testing.T) {
 		expectProblem(t, "pnpm/action-setup："+c.name, webToolPnpmProblems(stepView{Name: "Setup pnpm", Uses: "pnpm/action-setup@v5", With: c.with}), c.wantProblem)
 	}
 }
+
+// TestWebCIUsesProductionAPISetting 確認 Web CI 的測試與建置使用和正式建置相同的 API 設定：
+// VITE_API_BASE_URL 是 / (API 在網站自己的網域)，沒有 VITE_API_STAGE。值不是秘密，直接寫在 workflow，
+// 所以 build-and-test 不引用任何 secret，來自 fork 的 PR 也能用同樣的設定檢查。
+func TestWebCIUsesProductionAPISetting(t *testing.T) {
+	workflow := loadWorkflowFile(t, webCIFile)
+	// jobName 是唯讀的檢查 job
+	const jobName = "build-and-test"
+	job := mustJob(t, workflow, jobName)
+	want := map[string]string{"VITE_API_BASE_URL": deployWebBuildEnv["VITE_API_BASE_URL"]}
+	for _, words := range [][]string{{"pnpm", "test"}, {"pnpm", "build"}} {
+		step, found := findStep(jobSteps(t, job, jobName), func(step stepView) bool { return len(findCommands(step.Run, words...)) > 0 })
+		if !found {
+			t.Errorf("job %s 沒有執行 %q 的步驟", jobName, words)
+			continue
+		}
+		if !maps.Equal(step.Env, want) {
+			t.Errorf("步驟 %q 的環境變數必須剛好是 %v，實際是 %v", step.Name, want, step.Env)
+		}
+	}
+	if secrets := referencedNames(secretReference, allTexts(job)); len(secrets) != 0 {
+		t.Errorf("job %s 不能引用任何 secret，實際引用了 %q", jobName, secrets)
+	}
+}

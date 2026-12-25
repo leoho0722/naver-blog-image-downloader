@@ -56,15 +56,11 @@ vi.mock("../components/onboarding/OnboardingCard", () => ({
   default: () => null,
 }));
 
-/**
- * 以記憶體路由器從指定路徑開始渲染整個網站的路由，回傳路由器讓測試檢查導向後的位置。
- *
- * 瀏覽紀錄的前一筆固定是 /privacy，用來確認轉址後按上一頁不會回到舊路徑。
- */
+/** 以記憶體路由器從指定路徑開始渲染整個網站的路由，回傳路由器讓測試檢查目前的位置。 */
 async function renderAt(path: string) {
   const { appRoutes } = await import("../routes");
   const router = createMemoryRouter(appRoutes, {
-    initialEntries: ["/privacy", path],
+    initialEntries: [path],
   });
   render(<RouterProvider router={router} />);
   return router;
@@ -73,12 +69,13 @@ async function renderAt(path: string) {
 /** 取代 jsdom 沒有實作的 window.scrollTo，並記錄換頁時有沒有捲回頂端 */
 const mockScrollTo = vi.fn();
 
-describe("routes.tsx 路由與 redirect 行為", () => {
+describe("routes.tsx 的路由", () => {
   beforeEach(() => {
     mockScrollTo.mockClear();
     vi.stubGlobal("scrollTo", mockScrollTo);
   });
 
+  // spectra-scenario: web-app-foundation / 開啟新頁面時從頂端開始
   it("開啟新頁面時捲回頂端，按上一頁時交給瀏覽器還原位置", async () => {
     const router = await renderAt("/");
     await screen.findByTestId("home-page");
@@ -162,13 +159,8 @@ describe("routes.tsx 路由與 redirect 行為", () => {
   });
 
   // spectra-scenario: web-app-foundation / Navigate to a removed intro path
-  // spectra-scenario: web-legacy-redirects / /web redirects to the landing page
-  // spectra-scenario: web-legacy-redirects / /intro/web redirects to the landing page
-  // spectra-scenario: web-legacy-redirects / /intro/mobile redirects to the landing page
-  // spectra-scenario: web-legacy-redirects / 舊的下載器路徑轉到首頁
-  // spectra-scenario: web-legacy-redirects / Legacy gallery deep links redirect to the SPA entry without blogId
-  // spectra-scenario: web-legacy-redirects / Legacy gallery deep links redirect to the SPA entry without blogId / full redirect table
-  // spectra-scenario: web-legacy-redirects / Redirecting to a deep path with required state is forbidden
+  // spectra-scenario: web-legacy-redirects / 舊路徑顯示 404 頁面
+  // spectra-scenario: web-legacy-redirects / 舊路徑顯示 404 頁面 / 不再轉址的舊路徑
   it.each([
     "/app",
     "/app/web",
@@ -179,12 +171,31 @@ describe("routes.tsx 路由與 redirect 行為", () => {
     "/app/gallery/abc123def456",
     "/app/web/gallery/abc123def456",
     "/web/app/gallery/abc123def456",
-  ])("舊路徑 %s 轉到 /，上一頁不會回到舊路徑", async (from) => {
-    const router = await renderAt(from);
-    expect(await screen.findByTestId("home-page")).toBeInTheDocument();
-    expect(router.state.location.pathname).toBe("/");
-
-    await act(() => router.navigate(-1));
-    expect(router.state.location.pathname).toBe("/privacy");
+  ])("舊路徑 %s 不轉址，顯示有回首頁按鈕的 404 頁面", async (path) => {
+    const router = await renderAt(path);
+    expect(await screen.findByText("notFound.title")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe(path);
+    expect(
+      screen.getByRole("link", { name: "notFound.ctaHome" }),
+    ).toHaveAttribute("href", "/");
   });
+
+  // spectra-scenario: web-app-foundation / Router basename tracks Vite base path
+  // spectra-scenario: web-app-foundation / Local dev build uses root base path
+  it.each(["/naver-blog-image-downloader/", "/"])(
+    "建置時的路徑前綴是 %s 時，路由器使用同一個前綴",
+    async (basePath) => {
+      vi.stubEnv("BASE_URL", basePath);
+      window.history.replaceState(null, "", `${basePath}privacy`);
+      const { createAppRouter } = await import("../routes");
+      const router = createAppRouter();
+
+      expect(router.basename).toBe(basePath);
+      expect(router.state.matches.at(-1)?.route.path).toBe("/privacy");
+
+      router.dispose();
+      window.history.replaceState(null, "", "/");
+      vi.unstubAllEnvs();
+    },
+  );
 });

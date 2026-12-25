@@ -712,9 +712,10 @@ type versionFileKind struct {
 	unreadable string
 }
 
-// warnVersionFileKinds 是 Warn 步驟的測試涵蓋的兩種版號檔：
-// pyproject (Backend CD：apps/backend/pyproject.toml、backend-v，只讀 [project] 區段雙引號的 version)
-// 與純文字 (Platform CD：infra/platform/VERSION、platform-v，第一行就是版號)。
+// warnVersionFileKinds 是 Warn 步驟的測試涵蓋的三種版號檔：
+// pyproject (Backend CD：apps/backend/pyproject.toml、backend-v，只讀 [project] 區段雙引號的 version)、
+// 純文字 (Platform CD：infra/platform/VERSION、platform-v，第一行就是版號)
+// 與 package-json (Web CD：apps/web/package.json、web-v，只讀頂層的 version；Web CD 的步驟和這裡執行的逐字相同，見 TestWebCDVersionStepsAreIdentical)。
 var warnVersionFileKinds = []versionFileKind{
 	{
 		name:       "pyproject",
@@ -735,6 +736,16 @@ var warnVersionFileKinds = []versionFileKind{
 		next:       "1.0.1",
 		render:     func(version string) string { return version + "\n" },
 		unreadable: "v1.0.1\n",
+	},
+	{
+		name:       "package-json",
+		path:       "apps/web/package.json",
+		format:     "package-json",
+		tagPrefix:  "web-v",
+		released:   "1.8.2",
+		next:       "1.8.3",
+		render:     func(version string) string { return "{\n  \"name\": \"web\",\n  \"version\": \"" + version + "\"\n}\n" },
+		unreadable: "{\n  \"name\": \"web\",\n  \"version\": \"v1.8.3\"\n}\n",
 	},
 }
 
@@ -794,10 +805,12 @@ func newWarnFixture(t *testing.T, tools scriptTools, kind versionFileKind, chang
 
 // spectra-scenario: delivery-pipelines / Warn after a skipped run replaces a waiting deployment
 // spectra-scenario: delivery-pipelines / Warn after a skipped run replaces a waiting deployment / Main declares 2.0.3 after backend-v2.0.2
+// spectra-scenario: delivery-pipelines / Warn after a skipped run replaces a waiting deployment / Main declares 1.8.3 after web-v1.8.2
 // TestSkipStepWarnReportsUnreleasedMainVersion 實際執行 Warn if main's version is unreleased 步驟，確認 main 宣告的版號沒有 tag 時：
 // 結束碼 0 (略過照常成功)、標準輸出剛好一行 ::warning::，而且寫出 main 宣告的版號與缺少的 tag (前綴加版號)。
 // pyproject 的案例就是 Example Main declares 2.0.3 after backend-v2.0.2 (backend-v2.0.2 存在、main 的 apps/backend/pyproject.toml 宣告 2.0.3、
-// 沒有 backend-v2.0.3，檢查宣告 2.0.2 的 commit)；純文字的版號檔 (infra/platform/VERSION、platform-v) 也是同樣的結果。
+// 沒有 backend-v2.0.3，檢查宣告 2.0.2 的 commit)；package-json 的案例是 Example Main declares 1.8.3 after web-v1.8.2；
+// 純文字的版號檔 (infra/platform/VERSION、platform-v) 也是同樣的結果。
 // 另外確認只有「另一條發版線」有同版號的 tag 時仍然要提醒：比對的是完整的 tag (同一個前綴)，不是只看版號。
 func TestSkipStepWarnReportsUnreleasedMainVersion(t *testing.T) {
 	tools := requireScriptTools(t)
@@ -831,7 +844,7 @@ func TestSkipStepWarnReportsUnreleasedMainVersion(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Stay quiet when the version on main is released
 // TestSkipStepWarnStaysQuietWhenMainVersionIsReleased 實際執行 Warn if main's version is unreleased 步驟，確認 main 宣告的版號已經有 tag 時：
-// 結束碼 0，而且沒有任何輸出 (略過說明由 Report skipped release 步驟輸出，這個步驟不能再提醒沒有部署的版號)；pyproject 與純文字兩種版號檔都涵蓋。
+// 結束碼 0，而且沒有任何輸出 (略過說明由 Report skipped release 步驟輸出，這個步驟不能再提醒沒有部署的版號)；三種版號檔都涵蓋。
 func TestSkipStepWarnStaysQuietWhenMainVersionIsReleased(t *testing.T) {
 	tools := requireScriptTools(t)
 	step := loadSkipStep(t, backendWarnStepName)
@@ -849,7 +862,7 @@ func TestSkipStepWarnStaysQuietWhenMainVersionIsReleased(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Warn when the version on main cannot be read
 // TestSkipStepWarnReportsUnreadableMainVersion 實際執行 Warn if main's version is unreleased 步驟，
-// 確認 main 的版號檔讀不出三段版號時 (檔案不存在，或內容不是三段版號：pyproject 用單引號書寫、純文字寫成 v1.0.1)：
+// 確認 main 的版號檔讀不出三段版號時 (檔案不存在，或內容不是三段版號：pyproject 用單引號書寫、純文字與 package-json 在版號前多寫 v)：
 // 結束碼 0 (略過照常成功)、標準輸出剛好一行 ::warning::，而且寫出版號檔的路徑。
 func TestSkipStepWarnReportsUnreadableMainVersion(t *testing.T) {
 	tools := requireScriptTools(t)

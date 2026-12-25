@@ -138,7 +138,7 @@ pnpm dev --port 4173 --strictPort   # 開發伺服器 http://localhost:4173（�
 | 元件    | 技術棧                                                   | 部署                         |
 | ------- | -------------------------------------------------------- | ---------------------------- |
 | Backend | Python 3.12 + Playwright + uv + Docker                   | AWS Lambda (Container) + ECR，經 CloudFormation 部署 |
-| Web     | Vite + React 19 + React Router v7 + Zustand + Tailwind 4 | GitHub Pages（靜態檔）       |
+| Web     | Vite + React 19 + React Router v7 + Zustand + Tailwind 4 | AWS S3 + CloudFront（靜態檔） |
 
 ## 版號管理與發布流程
 
@@ -170,9 +170,9 @@ pnpm dev --port 4173 --strictPort   # 開發伺服器 http://localhost:4173（�
 | Infra CI | `infra/**`、`.github/workflows/**` 或 `.github/actions/setup-cfn-lint/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、`infra/contract` 的 gofmt 格式檢查（不符就失敗；來自本 repo 的 PR 會自動修正並推回，再重新檢查）與 `go vet`、整個 `infra/contract` 模組的測試（只檢查，不部署） |
 | Deploy Test | 手動執行（`workflow_dispatch`） | 輸入要部署的分支或 commit，建置 Go 與 Python 映像並更新四個測試 stack（缺任何一個就在更新前失敗）；模板與參數檔一律取自 `main`，合併到 `main` 不會部署測試環境 |
 | Web CI | `apps/web/**` 變動 | TypeScript 檢查 + Vitest 測試 + Vite build + Prettier 格式檢查 |
-| Web CD | Web CI 成功（限本 repo 推送到 `main` 的 commit） | 版號檢查 → 呼叫 Deploy Pages 建置並部署 GitHub Pages → git tag（`web-v<version>`）+ Release；Pages 部署失敗時不建立 tag；版號已發布時略過、不部署網站，並輸出 notice，註明 `apps/web` 有沒有尚未部署的變更，所以任何 Web 修改都要 bump `apps/web/package.json` 的版號才會上線 |
+| Web CD | Web CI 成功（限本 repo 推送到 `main` 的 commit） | 版號檢查 → 呼叫 Deploy Web 建置網站並上傳到 S3 → git tag（`web-v<version>`）+ Release；網站部署失敗時不建立 tag；版號已發布時略過、不部署網站，並輸出 notice，註明 `apps/web` 有沒有尚未部署的變更，所以任何 Web 修改都要 bump `apps/web/package.json` 的版號才會上線 |
 | PR AI Review | PR 開啟／更新 | 以 LKAIKit 審查 PR diff，以一次 PR review 發布正體中文審查意見：總評放在本文，問題以 inline comment 標在程式碼行上（詳見下方說明） |
-| Deploy Pages | 只由 Web CD 呼叫（版號沒有 tag 時）；push 與手動執行都不會直接部署 | Build web app → 產出 `apps/web/dist/` → 複製為 Pages artifact（附 404.html SPA fallback）→ 部署至 GitHub Pages |
+| Deploy Web | 只由 Web CD 呼叫（版號沒有 tag 時）；push 與手動執行都不會直接部署 | Build web app → 確認 `apps/web/dist/` 不含 API Gateway 的網址 → 以 GitHub OIDC 取得只能上傳網站檔案的角色 → 上傳到 S3（`index.html` 最後才換），由 CloudFront 提供 |
 
 ### PR AI Review 的運作方式
 

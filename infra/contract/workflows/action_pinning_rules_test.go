@@ -123,7 +123,7 @@ func requireWriteJobsPinThirdPartyActions(t *testing.T, workflow *contract.Workf
 
 // deploymentWorkflowFiles 是直接引用 action、而且持有部署、發版或寫入 repo 權限的 workflow；
 // 四份會推回修正的 CI 由各自的測試檢查，各 CD 只呼叫這裡的 deploy-component.yml 與 release-component.yml。
-var deploymentWorkflowFiles = []string{backendDeployWorkflowFile, deployTestFile, releaseComponentFile, deployPagesFile, "pr-ai-review.yml"}
+var deploymentWorkflowFiles = []string{backendDeployWorkflowFile, deployTestFile, releaseComponentFile, deployWebFile, "pr-ai-review.yml"}
 
 // TestDeploymentWorkflowsPinThirdPartyActions 確認持有部署、發版或寫入 repo 權限的 job，第三方 action 都以 commit SHA 固定：
 // aws-actions/configure-aws-credentials 與 aws-actions/amazon-ecr-login 所在的 deploy job 拿得到 AWS 的部署權限，tag 被移動時，換掉的程式也拿得到。
@@ -133,17 +133,25 @@ func TestDeploymentWorkflowsPinThirdPartyActions(t *testing.T) {
 	}
 }
 
-// TestDeploymentAwsActionsSameRef 確認正式部署 (deploy-component.yml) 與測試部署 (deploy-test.yml) 用的 AWS action 版本相同：
-// 升級時兩份一起改，測試環境驗證過的版本才是正式環境用的版本。
+// TestDeploymentAwsActionsSameRef 確認各個部署用的 AWS action 版本相同：
+// 升級時一起改，測試環境 (deploy-test.yml) 驗證過的版本才是正式環境 (deploy-component.yml 與發布網站的 deploy-web.yml) 用的版本。
 func TestDeploymentAwsActionsSameRef(t *testing.T) {
-	for _, action := range []string{"aws-actions/configure-aws-credentials", "aws-actions/amazon-ecr-login"} {
-		// usages 是兩份 workflow 的 deploy job 使用這個 action 的紀錄
+	// deployJobs 是取得 AWS 權限的 job (workflow 檔名 -> job 名稱)
+	deployJobs := map[string]string{backendDeployWorkflowFile: "deploy", deployTestFile: "deploy", deployWebFile: deployWebPublishJob}
+	// wantFiles 是每個 action 必須各出現一次的 workflow；網站沒有映像，不登入 ECR
+	wantFiles := map[string][]string{
+		"aws-actions/configure-aws-credentials": {backendDeployWorkflowFile, deployTestFile, deployWebFile},
+		"aws-actions/amazon-ecr-login":          {backendDeployWorkflowFile, deployTestFile},
+	}
+	for action, files := range wantFiles {
+		// usages 是這些 workflow 的部署 job 使用這個 action 的紀錄
 		var usages []actionUsage
-		for _, file := range []string{backendDeployWorkflowFile, deployTestFile} {
-			usages = append(usages, actionUsagesIn(file+" 的 deploy", jobSteps(t, mustJob(t, loadWorkflowFile(t, file), "deploy"), "deploy"), action+"@")...)
+		for _, file := range files {
+			job := deployJobs[file]
+			usages = append(usages, actionUsagesIn(file+" 的 "+job, jobSteps(t, mustJob(t, loadWorkflowFile(t, file), job), job), action+"@")...)
 		}
-		if len(usages) != 2 {
-			t.Errorf("%s 必須在兩份 workflow 的 deploy job 各出現一次，實際共 %d 次", action, len(usages))
+		if len(usages) != len(files) {
+			t.Errorf("%s 必須在 %q 各出現一次，實際共 %d 次", action, files, len(usages))
 		}
 		for _, problem := range actionRefMismatchProblems(action, usages) {
 			t.Error(problem)

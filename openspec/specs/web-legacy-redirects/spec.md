@@ -2,7 +2,7 @@
 
 ## Purpose
 
-舊 URL 相容規則：對使用者可能存成書籤或被外部引用的舊路徑，以 React Router `<Navigate replace>` 轉到現在的路徑。下載器、介紹頁與相簿的所有舊路徑都轉到首頁 `/`；舊的相簿路徑不帶 blogId，因為直接開啟的相簿沒有照片資料。並定義 GitHub Pages 所需的 `404.html` SPA fallback。
+使用者直接開啟網址時的規則：正式網站對 SPA 的任何路徑都回傳 `index.html`，由 React Router 顯示對應的頁面；沒有對應路由的路徑（包含以前的舊路徑 `/app`、`/web` 與 `/intro/`）顯示自訂的 404 頁面，不轉址。
 
 ## Requirements
 

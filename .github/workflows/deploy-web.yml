@@ -1,0 +1,257 @@
+name: Deploy Web
+
+# 發布正式網站的 reusable workflow（可以被別的 workflow 呼叫的 workflow）：建置網站，再上傳到 S3，由 CloudFront 提供給使用者。
+# 它只能由 Web CD（web-cd.yml）的 site job 呼叫，而且只在版號關卡（Web CD 的 version job）通過之後才會被呼叫。
+# 沒有手動執行的入口，也不會被任何事件直接觸發（on 只有 workflow_call）：手動執行會繞過版號關卡，讓沒有對應 tag 的內容上線。
+#
+# 兩個 job：
+# 1. build：安裝套件並建置網站，沒有任何 AWS 權限與 secret，因為安裝與建置會執行第三方套件的程式。
+# 2. publish：只下載 build 的結果並上傳到 S3。它拿得到 AWS 憑證，所以不取出 repo、不安裝套件，也不執行下載的任何檔案。
+#
+# 重新部署時，到 Web CD 那次 run 的頁面一律選「Re-run all jobs」，不要選「Re-run failed jobs」：
+# 只重跑失敗的 job 會沿用上一次執行的版號判斷。例如 run A 的 version 成功、site 失敗，之後 run B 發布了較新的網站；
+# 這時只重跑 A 失敗的 job，會把 A 較舊的內容發布上去，蓋掉 B 的網站。
+# 所以兩個 job 的第一個步驟都會比對：版號關卡是第幾次執行（輸入 version_run_attempt）要等於這次的 github.run_attempt，不同就失敗。
+# 重跑沿用原本那次執行的 workflow 檔：暫時性的失敗（網路、AWS 暫時不可用）重跑就能過；
+# workflow 本身的錯誤修好之後，要讓含修正的 commit 觸發新的 Web CD run。
+#
+# 這裡刻意不設任何 concurrency：排隊由呼叫端 Web CD 在 workflow 層級負責，兩邊都設會互相等待
+# （理由和 deploy-component.yml 檔頭「這裡刻意不設任何 concurrency」相同）。
+#
+# 建置的是 Web CI 驗證過的那個 commit（workflow_run.head_sha），建置前先確認它位於 main。
+# 兩個 job 的 if 是四個來源條件（觸發端 CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main），和 deploy-component.yml 的 build job 相同。
+on:
+  workflow_call:
+    inputs:
+      # Web CD 的 version job（版號關卡）是第幾次執行，呼叫端取自 version job 的輸出 run_attempt
+      version_run_attempt:
+        description: "Web CD 的 version job（版號關卡）是第幾次執行，必須等於這次的執行次數"
+        required: true
+        type: string
+    secrets:
+      # 帳號 ID，用來組出發布角色的 ARN，只有 publish job 引用。它只存在 production environment，
+      # 呼叫端仍要以同名的運算式指名傳入，宣告 environment: production 的 job 才會拿到值（說明見 deploy-component.yml 檔頭）。
+      # required: true 只檢查有沒有傳入，值由 publish job 的 Check account ID secret 步驟檢查
+      AWS_ACCOUNT_ID:
+        description: "帳號 ID：呼叫端必須以同名的 secrets 運算式指名傳入；它只存在 production environment"
+        required: true
+    outputs:
+      # 發布那次的執行次數；Web CD 拿它判斷是不是只重跑了 release
+      run_attempt:
+        description: "publish job 的執行次數，用來分辨 release 是不是和發布在同一次執行"
+        value: ${{ jobs.publish.outputs.run_attempt }}
+
+# workflow 層級不授予任何權限，由各 job 只宣告自己需要的權限
+permissions: {}
+
+jobs:
+  build:
+    name: Build website
+    # 來源條件（見檔頭）
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    # 只需要讀取 repo 內容，以及從 GitHub Packages 安裝 LeoKit
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      # 確認版號關卡的判斷是這次執行做的，否則在 checkout 與建置之前就失敗。
+      # 和 publish job 的同名步驟逐字相同（deploy_web_test.go 會比對），改一邊要兩邊一起改。
+      # 兩個 job 各檢查一次：只有 publish 失敗時，「Re-run failed jobs」可能只重跑 publish、沿用舊的 artifact。
+      - name: Refuse a version check from an earlier attempt
+        env:
+          # 版號關卡（Web CD 的 version job）是第幾次執行，取自呼叫端傳入的輸入
+          VERSION_RUN_ATTEMPT: ${{ inputs.version_run_attempt }}
+          # 這個 job 這次是第幾次執行
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ "$VERSION_RUN_ATTEMPT" != "$RUN_ATTEMPT" ]; then
+            echo "::error::這次是第 ${RUN_ATTEMPT} 次執行，但版號關卡（Web CD 的 version job）的判斷來自第 ${VERSION_RUN_ATTEMPT:-（空白）} 次執行。只重跑失敗的 job 會沿用舊的判斷，main 之後若已部署較新的網站，會被這次覆蓋，所以這次不建置也不部署。請到這次 Web CD 的 run 頁面選「Re-run all jobs」，讓版號關卡重新判斷"
+            exit 1
+          fi
+          echo "版號關卡是這次（第 ${RUN_ATTEMPT} 次）執行的判斷"
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          # 取觸發端 CI 驗證過的那個 commit，不是 main 當下最新的 commit
+          ref: ${{ github.event.workflow_run.head_sha }}
+          # 取完整歷史，之後的確認步驟才能判斷這個 commit 是不是 main 的一部分
+          fetch-depth: 0
+          # 不把 token 存進 .git/config，安裝腳本讀不到任何憑證
+          persist-credentials: false
+
+      # 確認 commit 位於 main，不在 main 上就失敗。和 deploy-component.yml 的 build job 的同名步驟逐字相同（deploy_web_test.go 會比對），改一邊要兩邊一起改
+      - name: Verify commit is on main
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # checkout 沒有保存憑證，公開 repo 仍可匿名 fetch；取不到 origin/main 時這個步驟會失敗，不會放行
+          git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+          if ! git merge-base --is-ancestor "$HEAD_SHA" origin/main; then
+            echo "::error::commit ${HEAD_SHA} 不在 main 分支上，拒絕建置、部署與發版"
+            exit 1
+          fi
+          echo "commit ${HEAD_SHA} 位於 main"
+
+      # pnpm 的版本不寫在這裡，由 apps/web/package.json 的 packageManager 欄位決定（要升級 pnpm 只改那一處）
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          package_json_file: apps/web/package.json
+
+      # Node 的版本不寫在這裡，由 apps/web/.node-version 決定（要升級 Node 只改那一處）
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: apps/web/.node-version
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+          registry-url: https://npm.pkg.github.com
+          scope: '@leoho0722'
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        env:
+          # 這個 job 只有唯讀權限，token 只能讀取套件
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web app
+        working-directory: apps/web
+        env:
+          # 網站在自訂網域的根目錄
+          VITE_BASE_PATH: /
+          # API 在網站自己的網域（https://naver-blog.leoho.app/api/...），由 CloudFront 轉給 API Gateway。這不是秘密，直接寫在這裡
+          VITE_API_BASE_URL: /
+        run: pnpm build
+
+      # 網站不能直接連 API Gateway：API 的 CORS 與隱私政策都以「請求送到網站自己的網域」為前提。
+      # 只列出檔名，不印出網址
+      - name: Refuse API Gateway URLs in the website
+        run: |
+          SITE_DIR=apps/web/dist
+          if [ ! -s "$SITE_DIR/index.html" ]; then
+            echo "::error::找不到建置結果 ${SITE_DIR}/index.html，不發布網站"
+            exit 1
+          fi
+          # grep 找到時結束碼是 0、沒找到是 1，其他值代表讀取失敗
+          STATUS=0
+          FILES="$(grep -rl 'execute-api' "$SITE_DIR")" || STATUS=$?
+          if [ "$STATUS" -ne 1 ]; then
+            echo "::error::建置結果含有 API Gateway 的網址（或無法檢查），不發布網站：${FILES//$'\n'/、}"
+            exit 1
+          fi
+          echo "建置結果不含 API Gateway 的網址"
+
+      # 名稱帶上這次是第幾次執行：「Re-run all jobs」沿用同一個 run，publish job 才只會拿到這次建置的那一份
+      - name: Upload website artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: website-${{ github.run_attempt }}
+          path: apps/web/dist
+          # 只在 build 與 publish 之間傳遞，保存 1 天即可
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish website to S3
+    needs: build
+    # 來源條件（見檔頭），和 build job 相同
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    # 發布角色只信任使用 production environment 的 workflow（environment 只允許 main 部署）
+    environment: production
+    # 只需要申請 OIDC token 換取 AWS 憑證；沒有讀 repo 的權限
+    permissions:
+      id-token: write
+    outputs:
+      # 這個 job 是第幾次執行：Web CD 拿它和 release 自己的執行次數比，判斷是不是只重跑了 release
+      run_attempt: ${{ github.run_attempt }}
+    steps:
+      # 和 build job 的同名步驟逐字相同（原因見那裡的說明）
+      - name: Refuse a version check from an earlier attempt
+        env:
+          # 版號關卡（Web CD 的 version job）是第幾次執行，取自呼叫端傳入的輸入
+          VERSION_RUN_ATTEMPT: ${{ inputs.version_run_attempt }}
+          # 這個 job 這次是第幾次執行
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ "$VERSION_RUN_ATTEMPT" != "$RUN_ATTEMPT" ]; then
+            echo "::error::這次是第 ${RUN_ATTEMPT} 次執行，但版號關卡（Web CD 的 version job）的判斷來自第 ${VERSION_RUN_ATTEMPT:-（空白）} 次執行。只重跑失敗的 job 會沿用舊的判斷，main 之後若已部署較新的網站，會被這次覆蓋，所以這次不建置也不部署。請到這次 Web CD 的 run 頁面選「Re-run all jobs」，讓版號關卡重新判斷"
+            exit 1
+          fi
+          echo "版號關卡是這次（第 ${RUN_ATTEMPT} 次）執行的判斷"
+
+      # 呼叫端沒有傳入，或 production environment 沒有設定時，secret 會是空字串而不是錯誤，這裡先擋下來。
+      # 和 deploy-component.yml 的 deploy job 的同名步驟逐字相同（deploy_web_test.go 會比對），改一邊要兩邊一起改
+      - name: Check account ID secret
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+        run: |
+          if ! [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+            echo "::error::AWS_ACCOUNT_ID 不是 12 位數字：呼叫端沒有傳入這個 secret，或 production environment 沒有設定它、內容不正確"
+            exit 1
+          fi
+
+      - name: Download website artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: website-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/website
+
+      # 發布角色只能查網站 stack 的輸出，以及列出、讀取與寫入網站檔案，不能刪除檔案，也不能改 CloudFront（權限說明見 infra/README.md）。
+      # action 的版本和 deploy-component.yml、deploy-test.yml 相同，升級時一起改
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/naver-publish-prod-web
+          aws-region: ap-northeast-1
+          # 遮蔽 log 裡的帳號 ID
+          mask-aws-account-id: true
+
+      # index.html 最後才上傳：它決定網頁載入哪些檔案，前面任何一步失敗時不會更換它，使用者仍看到完整的舊網站。
+      # 不刪除舊檔案：已經開著舊版網頁的分頁，之後還會載入舊的檔案。
+      # 不清除 CloudFront 快取：index.html 每次都會向來源確認，assets/ 的檔名含雜湊，內容改變就是新的檔名。
+      - name: Upload website to S3
+        run: |
+          set -euo pipefail
+
+          SITE_DIR="$RUNNER_TEMP/website"
+          if [ ! -s "$SITE_DIR/index.html" ] || [ ! -s "$SITE_DIR/manifest.webmanifest" ] || [ ! -d "$SITE_DIR/assets" ]; then
+            echo "::error::下載的網站缺少 index.html、manifest.webmanifest 或 assets/，不上傳任何檔案"
+            exit 1
+          fi
+
+          # bucket 名稱由 CloudFormation 產生，從 stack 的輸出取得；確認是網站的 bucket 之後先遮蔽再使用
+          BUCKET="$(aws cloudformation describe-stacks --stack-name prod-web-hosting \
+            --query "Stacks[0].Outputs[?OutputKey=='SiteBucketName'].OutputValue | [0]" --output text)"
+          if [[ "$BUCKET" != prod-web-hosting-* ]]; then
+            echo "::error::prod-web-hosting 的輸出 SiteBucketName 不是網站的 bucket，不上傳任何檔案"
+            exit 1
+          fi
+          echo "::add-mask::${BUCKET}"
+
+          # 1. 檔名含雜湊的資源：內容不會改變，快取一年
+          aws s3 cp "$SITE_DIR/assets" "s3://${BUCKET}/assets" --recursive --only-show-errors \
+            --cache-control "public, max-age=31536000, immutable"
+
+          # 2. 其他檔案：檔名固定，快取 5 分鐘。PWA 設定檔的類型不一定猜得到，另外指定
+          aws s3 cp "$SITE_DIR" "s3://${BUCKET}" --recursive --only-show-errors \
+            --exclude "assets/*" --exclude "index.html" --exclude "manifest.webmanifest" \
+            --cache-control "public, max-age=300"
+          aws s3 cp "$SITE_DIR/manifest.webmanifest" "s3://${BUCKET}/manifest.webmanifest" --only-show-errors \
+            --content-type "application/manifest+json" --cache-control "public, max-age=300"
+
+          # 3. 前面都成功，才更換網頁
+          aws s3 cp "$SITE_DIR/index.html" "s3://${BUCKET}/index.html" --only-show-errors \
+            --content-type "text/html; charset=utf-8" --cache-control "no-cache"
+          echo "網站已上傳到 S3"
