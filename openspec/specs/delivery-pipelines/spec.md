@@ -190,21 +190,21 @@ tests:
 ---
 ### Requirement: Platform CD deploys the shared infrastructure through CloudFormation
 
-**檔案位置**：平台發版線的語意化版號 SHALL 寫在 `infra/platform/VERSION`，CloudFormation 模板 SHALL 放在 `infra/platform/` 底下：photo storage 模板是 `infra/platform/photo-storage.yaml`，API Gateway 模板是 `infra/platform/api-gateway.yaml`；參數檔 SHALL 留在 `infra/params/`。
+**檔案位置**：平台發版線的語意化版號 SHALL 寫在 `infra/platform/VERSION`，CloudFormation 模板 SHALL 放在 `infra/platform/` 底下：photo storage 模板是 `infra/platform/photo-storage.yaml`，API Gateway 模板是 `infra/platform/api-gateway.yaml`，網站主機模板是 `infra/platform/web-hosting.yaml`；參數檔 SHALL 留在 `infra/params/`。
 
-**部署新版本**：推送到 `main` 的 commit 通過 Platform CI，而且平台版號沒有 `platform-v<version>` tag 時，Platform CD SHALL 取出 Platform CI 驗證過的那個 commit，以正式部署角色與正式執行角色，先更新正式 photo storage stack，再更新正式 API Gateway stack，各自帶入那個 commit 的模板與正式參數檔；SHALL NOT 建置、載入或推送任何映像，也 SHALL NOT 更新正式的 photo resources stack 或 AI 解析器 stack。正式 photo storage stack 更新失敗時，workflow SHALL NOT 更新正式 API Gateway stack。兩個 stack 都更新成功之後，workflow 才 SHALL 在部署的 commit 上建立 `platform-v<version>` tag 與 Release。Platform CD 的 run SHALL 以整個 run 為單位依序執行，並使用自己的排隊群組，不等待也不取代 Backend CD 或 Backend Go CD 的 run。
+**部署新版本**：推送到 `main` 的 commit 通過 Platform CI，而且平台版號沒有 `platform-v<version>` tag 時，Platform CD SHALL 取出 Platform CI 驗證過的那個 commit，以正式部署角色與正式執行角色，先更新正式 photo storage stack，再更新正式 API Gateway stack，最後更新正式網站主機 stack，各自帶入那個 commit 的模板與正式參數檔；SHALL NOT 建置、載入或推送任何映像，也 SHALL NOT 更新正式的 photo resources stack、AI 解析器 stack 或憑證 stack。任何一個 stack 更新失敗時，workflow SHALL NOT 更新排在它後面的 stack。三個 stack 都更新成功之後，workflow 才 SHALL 在部署的 commit 上建立 `platform-v<version>` tag 與 Release。Platform CD 的 run SHALL 以整個 run 為單位依序執行，並使用自己的排隊群組，不等待也不取代 Backend CD 或 Backend Go CD 的 run。
 
-**版號已經發布過**：平台版號已有 tag 時，workflow SHALL 成功結束，不更新 stack，也不建立 tag 或 Release；SHALL 以 notice 說明這個版號已經發布過，並對 photo storage 模板、photo storage 的正式參數檔、API Gateway 模板與 API Gateway 的正式參數檔這四個檔案，各自說明 release tag 之後有沒有變更。release tag 所在的 commit 是這次驗證的 commit 的祖先，而且兩者的部署內容不同時，SHALL 輸出 warning，判定規則見需求「Release workflows deploy only the latest content of a version」。
+**版號已經發布過**：平台版號已有 tag 時，workflow SHALL 成功結束，不更新 stack，也不建立 tag 或 Release；SHALL 以 notice 說明這個版號已經發布過，並對 photo storage 模板、photo storage 的正式參數檔、API Gateway 模板、API Gateway 的正式參數檔、網站主機模板與網站主機的正式參數檔這六個檔案，各自說明 release tag 之後有沒有變更。release tag 所在的 commit 是這次驗證的 commit 的祖先，而且兩者的部署內容不同時，SHALL 輸出 warning，判定規則見需求「Release workflows deploy only the latest content of a version」。
 
 **版號或內容不是最新**：驗證的 commit 的平台版號沒有 tag，而且和最新 `main` 宣告的版號不同時，workflow SHALL 失敗，不更新 stack。版號沒有 tag、和最新 `main` 相同，但部署內容和最新 `main` 不同時，workflow SHALL 依需求「Release workflows deploy only the latest content of a version」失敗，不更新 stack。
 
-**Platform CI**：推送到 `main` 與 PR SHALL 使用同一組路徑過濾，涵蓋平台模板與版號檔、兩個環境的 photo storage 與 API Gateway 參數檔、平台合約檢查，以及合約檢查的根套件；SHALL 在部署之前檢查平台模板並執行它們的合約檢查。這些檢查 SHALL 確認 photo storage 模板匯出的 bucket 名稱就是 photo resources 模板匯入的名稱，而且 AI 解析器模板沒有從 photo storage 模板匯入任何東西。photo storage 模板或它的參數檔變更時 SHALL NOT 觸發 Backend CI 或 Backend Go CI。Platform CI SHALL 只讀取 repository，SHALL NOT 部署任何東西。
+**Platform CI**：推送到 `main` 與 PR SHALL 使用同一組路徑過濾，涵蓋平台模板與版號檔、兩個環境的 photo storage 與 API Gateway 參數檔、網站主機的正式參數檔、平台合約檢查，以及合約檢查的根套件；SHALL 在部署之前檢查平台模板並執行它們的合約檢查。這些檢查 SHALL 確認 photo storage 模板匯出的 bucket 名稱就是 photo resources 模板匯入的名稱，而且 AI 解析器模板沒有從 photo storage 模板匯入任何東西。photo storage 模板或它的參數檔變更時 SHALL NOT 觸發 Backend CI 或 Backend Go CI。Platform CI SHALL 只讀取 repository，SHALL NOT 部署任何東西。
 
 #### Scenario: Release a platform version
 
 - **GIVEN** `infra/platform/VERSION` 宣告的版號沒有 `platform-v` tag
 - **WHEN** 通過 Platform CI 的 commit 推送到 `main`
-- **THEN** Platform CD 先以 `infra/platform/photo-storage.yaml` 與 `infra/params/prod-photo-storage.json` 更新 `prod-photo-storage` stack，再以 `infra/platform/api-gateway.yaml` 與 `infra/params/prod-api-gateway.json` 更新 `prod-api-gateway` stack，不推送映像，並在那個 commit 建立 `platform-v<version>` tag 與 Release
+- **THEN** Platform CD 先以 `infra/platform/photo-storage.yaml` 與 `infra/params/prod-photo-storage.json` 更新 `prod-photo-storage` stack，再以 `infra/platform/api-gateway.yaml` 與 `infra/params/prod-api-gateway.json` 更新 `prod-api-gateway` stack，最後以 `infra/platform/web-hosting.yaml` 與 `infra/params/prod-web-hosting.json` 更新 `prod-web-hosting` stack，不推送映像，並在那個 commit 建立 `platform-v<version>` tag 與 Release
 
 ##### Example: Take over the imported photo storage stack without changes
 
@@ -216,15 +216,15 @@ tests:
 
 #### Scenario: Skip an unchanged platform version
 
-- **GIVEN** 平台版號已有 `platform-v` tag，而且 tag 之後、這次 commit 之前，沒有 commit 改過 `infra/platform/` 與兩個正式參數檔
+- **GIVEN** 平台版號已有 `platform-v` tag，而且 tag 之後、這次 commit 之前，沒有 commit 改過 `infra/platform/` 與三個正式參數檔
 - **WHEN** 只改 `infra/params/prod-api-gateway.json` 的 commit 推送到 `main`，並通過 Platform CI
-- **THEN** Platform CD 成功結束，不更新 stack，也不建立 tag 或 Release；notice 寫 `infra/params/prod-api-gateway.json` 有變更，`infra/platform/photo-storage.yaml`、`infra/params/prod-photo-storage.json` 與 `infra/platform/api-gateway.yaml` 在 release tag 之後沒有變更；warning 指出 release tag 並列出 `infra/params/prod-api-gateway.json`
+- **THEN** Platform CD 成功結束，不更新 stack，也不建立 tag 或 Release；notice 寫 `infra/params/prod-api-gateway.json` 有變更，`infra/platform/photo-storage.yaml`、`infra/params/prod-photo-storage.json`、`infra/platform/api-gateway.yaml`、`infra/platform/web-hosting.yaml` 與 `infra/params/prod-web-hosting.json` 在 release tag 之後沒有變更；warning 指出 release tag 並列出 `infra/params/prod-api-gateway.json`
 
 ##### Example: 逐份說明 platform-v1.0.0 之後哪個檔案有變更
 
 - **GIVEN** tag `platform-v1.0.0` 已存在，之後只有一個 commit，改了表格第一欄的檔案，沒有 bump 平台版號
 - **WHEN** Platform CD 對那個 commit 執行
-- **THEN** 只有第二欄的那個路徑寫「有 1 個 commit 的變更」，其他三個路徑寫沒有變更
+- **THEN** 只有第二欄的那個路徑寫「有 1 個 commit 的變更」，其他五個路徑寫沒有變更
 
 | 改了哪個檔案 | 寫有變更的路徑 |
 | --- | --- |
@@ -232,6 +232,8 @@ tests:
 | `infra/params/prod-photo-storage.json` | `infra/params/prod-photo-storage.json` |
 | `infra/platform/api-gateway.yaml` | `infra/platform/api-gateway.yaml` |
 | `infra/params/prod-api-gateway.json` | `infra/params/prod-api-gateway.json` |
+| `infra/platform/web-hosting.yaml` | `infra/platform/web-hosting.yaml` |
+| `infra/params/prod-web-hosting.json` | `infra/params/prod-web-hosting.json` |
 
 #### Scenario: Leave the Python release line untouched by API Gateway changes
 
@@ -245,8 +247,8 @@ tests:
 
 #### Scenario: Do not release the platform after a failed stack update
 
-- **WHEN** 正式 photo storage stack 或正式 API Gateway stack 更新失敗，CloudFormation 復原
-- **THEN** Platform CD 失敗，不建立 `platform-v` tag 或 Release；失敗的是 photo storage stack 時，正式 API Gateway stack 不會更新
+- **WHEN** 三個正式 stack 的其中一個更新失敗，CloudFormation 復原
+- **THEN** Platform CD 失敗，不建立 `platform-v` tag 或 Release；排在失敗的 stack 後面的 stack 不會更新
 
 #### Scenario: Do not deploy an outdated platform commit
 
@@ -256,15 +258,31 @@ tests:
 
 
 <!-- @trace
-source: tighten-ci-and-deploy-guards
-updated: 2026-12-24
+source: 01-add-web-hosting-on-cloudfront
+updated: 2026-12-25
 code:
+  - .github/workflows/platform-cd.yml
+  - .github/workflows/platform-ci.yml
+  - AGENTS.md
+  - README.md
+  - infra/README.md
+  - infra/contract/account/doc.go
+  - infra/contract/account/paths.go
+  - infra/contract/deletion.go
+  - infra/contract/doc.go
+  - infra/contract/platform/doc.go
+  - infra/contract/platform/paths.go
+  - infra/params/naver-web-account-bootstrap.json
+  - infra/params/prod-web-certificate.json
+  - infra/params/prod-web-hosting.json
+  - infra/platform/VERSION
+  - infra/platform/web-hosting.yaml
+  - infra/web-account-bootstrap.yaml
+  - infra/web-certificate.yaml
   - .github/workflows/backend-cd.yml
   - .github/workflows/backend-go-cd.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
-  - .github/workflows/platform-cd.yml
-  - .github/workflows/platform-ci.yml
   - .github/workflows/release-component.yml
   - CLAUDE.md
   - apps/backend-go/CLAUDE.md
@@ -283,14 +301,9 @@ code:
   - apps/backend/uv.lock
   - contracts/job/README.md
   - contracts/job/operations.json
-  - infra/README.md
   - infra/ai-parser.yaml
   - infra/contract/aiparser/doc.go
   - infra/contract/aiparser/paths.go
-  - infra/contract/deletion.go
-  - infra/contract/doc.go
-  - infra/contract/platform/doc.go
-  - infra/contract/platform/paths.go
   - infra/contract/shared/doc.go
   - infra/contract/shared/paths.go
   - infra/params/prod-ai-parser.json
@@ -298,18 +311,29 @@ code:
   - infra/params/prod-photo-storage.json
   - infra/params/test-photo-storage.json
   - infra/photo-resources.yaml
-  - infra/platform/VERSION
   - infra/platform/photo-storage.yaml
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-ci.yml
   - .github/workflows/infra-ci.yml
   - .github/workflows/web-ci.yml
   - .github/workflows/web-cd.yml
-  - README.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
   - apps/web/CLAUDE.md
 tests:
+  - infra/contract/account/policy_test.go
+  - infra/contract/account/web_account_bootstrap_test.go
+  - infra/contract/account/web_certificate_test.go
+  - infra/contract/deletion_test.go
+  - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/photo_storage_test.go
+  - infra/contract/platform/web_hosting_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
+  - infra/contract/workflows/platform_cd_behavior_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/stack_exists_behavior_test.go
   - apps/backend-go/dispatch_test.go
   - apps/backend-go/helpers_test.go
   - apps/backend-go/http_test.go
@@ -324,25 +348,18 @@ tests:
   - infra/contract/account/account_bootstrap_test.go
   - infra/contract/aiparser/ai_parser_test.go
   - infra/contract/aiparser/helpers_test.go
-  - infra/contract/deletion_test.go
-  - infra/contract/platform/api_gateway_test.go
   - infra/contract/platform/exports_test.go
   - infra/contract/platform/helpers_test.go
-  - infra/contract/platform/photo_storage_test.go
   - infra/contract/platform/public_entry_test.go
   - infra/contract/shared/helpers_test.go
   - infra/contract/shared/photo_resources_test.go
   - infra/contract/workflows/backend_cd_test.go
   - infra/contract/workflows/backend_go_cd_test.go
   - infra/contract/workflows/backend_go_ci_test.go
-  - infra/contract/workflows/content_check_behavior_test.go
   - infra/contract/workflows/deploy_component_test.go
   - infra/contract/workflows/deploy_test_test.go
   - infra/contract/workflows/image_inputs_behavior_test.go
   - infra/contract/workflows/infra_ci_test.go
-  - infra/contract/workflows/platform_cd_behavior_test.go
-  - infra/contract/workflows/platform_cd_test.go
-  - infra/contract/workflows/platform_ci_test.go
   - infra/contract/workflows/release_lines_test.go
   - infra/contract/workflows/autofix_rules_test.go
   - infra/contract/workflows/backend_ci_test.go
@@ -352,12 +369,10 @@ tests:
   - infra/contract/workflows/push_verification_rules_test.go
   - infra/contract/workflows/required_checks_rules_test.go
   - infra/contract/workflows/version_cross_check_behavior_test.go
-  - infra/contract/workflows/skip_steps_behavior_test.go
   - infra/contract/workflows/main_snapshot_behavior_test.go
   - infra/contract/workflows/helpers_test.go
   - infra/contract/workflows/autofix_scope_behavior_test.go
   - infra/contract/workflows/web_version_cross_check_behavior_test.go
-  - infra/contract/workflows/stack_exists_behavior_test.go
   - infra/contract/workflows/web_release_gate_behavior_test.go
 -->
 
@@ -1476,9 +1491,9 @@ Backend CD、Backend Go CD 與 Platform CD 取得 AWS 憑證之後，SHALL 在�
 
 #### Scenario: 正式 stack 不存在時不部署
 
-- **GIVEN** 平台版號沒有 `platform-v` tag，`prod-api-gateway` 存在，`prod-photo-storage` 的狀態如表列
+- **GIVEN** 平台版號沒有 `platform-v` tag，`prod-api-gateway` 與 `prod-web-hosting` 存在，`prod-photo-storage` 的狀態如表列
 - **WHEN** Platform CD 執行部署
-- **THEN** 結果如表列；失敗時錯誤訊息指出 `prod-photo-storage`，兩個 stack 都沒有更新，也沒有建立 tag 或 Release
+- **THEN** 結果如表列；失敗時錯誤訊息指出 `prod-photo-storage`，三個 stack 都沒有更新，也沒有建立 tag 或 Release
 
 ##### Example: photo storage stack 的狀態
 
@@ -1489,23 +1504,51 @@ Backend CD、Backend Go CD 與 Platform CD 取得 AWS 憑證之後，SHALL 在�
 | `REVIEW_IN_PROGRESS` | 失敗 |
 
 <!-- @trace
-source: tighten-ci-and-deploy-guards
-updated: 2026-12-24
+source: 01-add-web-hosting-on-cloudfront
+updated: 2026-12-25
 code:
+  - .github/workflows/platform-cd.yml
+  - .github/workflows/platform-ci.yml
+  - AGENTS.md
+  - README.md
+  - infra/README.md
+  - infra/contract/account/doc.go
+  - infra/contract/account/paths.go
+  - infra/contract/deletion.go
+  - infra/contract/doc.go
+  - infra/contract/platform/doc.go
+  - infra/contract/platform/paths.go
+  - infra/params/naver-web-account-bootstrap.json
+  - infra/params/prod-web-certificate.json
+  - infra/params/prod-web-hosting.json
+  - infra/platform/VERSION
+  - infra/platform/web-hosting.yaml
+  - infra/web-account-bootstrap.yaml
+  - infra/web-certificate.yaml
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-ci.yml
   - .github/workflows/infra-ci.yml
   - .github/workflows/web-ci.yml
   - .github/workflows/web-cd.yml
-  - .github/workflows/platform-cd.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
-  - README.md
-  - infra/README.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
   - apps/web/CLAUDE.md
 tests:
+  - infra/contract/account/policy_test.go
+  - infra/contract/account/web_account_bootstrap_test.go
+  - infra/contract/account/web_certificate_test.go
+  - infra/contract/deletion_test.go
+  - infra/contract/platform/api_gateway_test.go
+  - infra/contract/platform/photo_storage_test.go
+  - infra/contract/platform/web_hosting_test.go
+  - infra/contract/workflows/content_check_behavior_test.go
+  - infra/contract/workflows/platform_cd_behavior_test.go
+  - infra/contract/workflows/platform_cd_test.go
+  - infra/contract/workflows/platform_ci_test.go
+  - infra/contract/workflows/skip_steps_behavior_test.go
+  - infra/contract/workflows/stack_exists_behavior_test.go
   - infra/contract/workflows/autofix_rules_test.go
   - infra/contract/workflows/backend_ci_test.go
   - infra/contract/workflows/backend_go_ci_test.go
@@ -1516,17 +1559,12 @@ tests:
   - infra/contract/workflows/push_verification_rules_test.go
   - infra/contract/workflows/required_checks_rules_test.go
   - infra/contract/workflows/version_cross_check_behavior_test.go
-  - infra/contract/workflows/platform_cd_test.go
-  - infra/contract/workflows/content_check_behavior_test.go
-  - infra/contract/workflows/skip_steps_behavior_test.go
   - infra/contract/workflows/deploy_component_test.go
   - infra/contract/workflows/deploy_test_test.go
   - infra/contract/workflows/main_snapshot_behavior_test.go
   - infra/contract/workflows/image_inputs_behavior_test.go
-  - infra/contract/workflows/platform_cd_behavior_test.go
   - infra/contract/workflows/helpers_test.go
   - infra/contract/workflows/autofix_scope_behavior_test.go
   - infra/contract/workflows/web_version_cross_check_behavior_test.go
-  - infra/contract/workflows/stack_exists_behavior_test.go
   - infra/contract/workflows/web_release_gate_behavior_test.go
 -->

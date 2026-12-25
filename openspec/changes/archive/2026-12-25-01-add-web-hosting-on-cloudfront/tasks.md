@@ -19,4 +19,5 @@
 ## 3. PR B：納入平台發版線
 
 - [x] 3.1 [after: 2.4] 依決策「網站主機放在平台發版線」，完成需求「Platform CD deploys the shared infrastructure through CloudFormation」與「部署前確認正式 stack 已經存在」：Platform CD 依序更新 `prod-photo-storage`、`prod-api-gateway`、`prod-web-hosting`，Platform CI 在網站主機的模板或參數檔變更時執行，`infra/platform/VERSION` 升到 1.5.0。先更新 `infra/contract/workflows/platform_cd_test.go` 與 `platform_ci_test.go` 並確認先失敗；驗證：Dev Container 內 `infra/contract` 的 `go test -race -count=1 ./...` 與主機的 `actionlint` 通過，`infra/README.md` 的「Platform CI 與 Platform CD」列出三個 stack。
-- [ ] 3.2 [after: 3.1] 合併 PR B 並由 Platform CD 部署 1.5.0；驗證：`platform-v1.5.0` tag 存在，`prod-web-hosting` 回報沒有變更或只有預期的變更，再確認一次 2.4 的回應，目前的網站仍可擷取與下載。
+  - spectra-exclude: delivery-pipelines / Release a platform version / Take over the imported photo storage stack without changes | 只能在真實環境驗證；證據是 change move-photo-bucket-to-storage-stack 任務 4.6。
+- [x] 3.2 [after: 3.1] 合併 PR B 並由 Platform CD 部署 1.5.0；驗證：`platform-v1.5.0` tag 存在，`prod-web-hosting` 回報沒有變更或只有預期的變更，再確認一次 2.4 的回應，目前的網站仍可擷取與下載。
