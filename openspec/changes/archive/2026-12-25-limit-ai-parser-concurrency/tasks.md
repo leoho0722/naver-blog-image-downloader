@@ -7,6 +7,8 @@
 
 ## 2. 部署與驗證
 
-- [ ] 2.1 [after: 1.2] 取得使用者同意後合併 PR，由 Backend Go CD 部署 1.1.2；驗證：`backend-go-v1.1.2` tag 存在，以 `naver-readonly` 讀到 `prod-ai-parser-go-photo-parser` 的保留並行數是 10，並在正式網站完成一次 AI 解析。
+- [x] 2.1 [after: 1.2] 取得使用者同意後合併 PR，由 Backend Go CD 部署 1.1.2；驗證：`backend-go-v1.1.2` tag 存在，以 `naver-readonly` 讀到 `prod-ai-parser-go-photo-parser` 的保留並行數是 10，並在正式網站完成一次 AI 解析。
+  - 2026-12-25 的結果：Backend Go CD 成功，`backend-go-v1.1.2` tag 與 Release 已建立，正式函式的保留並行數是 10；在正式網站以 AI 解析擷取 23 張照片成功。
   - spectra-exclude: backend-ai-photo-parser / 部署後函式的上限 | 只能在真實環境觀察
-- [ ] 2.2 [after: 2.1] 取得使用者同意後，以 Deploy Test 把 `main` 部署到測試環境；驗證：workflow 成功，讀到 `test-ai-parser-go-photo-parser` 的保留並行數是 10。
+- [x] 2.2 [after: 2.1] 取得使用者同意後，以 Deploy Test 把 `main` 部署到測試環境；驗證：workflow 成功，讀到 `test-ai-parser-go-photo-parser` 的保留並行數是 10。
+  - 2026-12-25 的結果：Deploy Test 成功，測試函式的保留並行數是 10。
