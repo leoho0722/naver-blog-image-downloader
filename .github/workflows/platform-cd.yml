@@ -1,7 +1,7 @@
 name: Platform CD
 
-# 平台發版線的正式部署：Platform CI 在 main 通過後，以 CloudFormation 依序更新正式的 prod-photo-storage（共用的照片儲存桶）
-# 與 prod-api-gateway（共用的 API Gateway）兩個 stack，兩個都更新成功才建立 tag 與 Release。
+# 平台發版線的正式部署：Platform CI 在 main 通過後，以 CloudFormation 依序更新正式的 prod-photo-storage（共用的照片儲存桶）、
+# prod-api-gateway（共用的 API Gateway）與 prod-web-hosting（網站主機）三個 stack，三個都更新成功才建立 tag 與 Release。
 # 平台有自己的版號檔（infra/platform/VERSION）與 tag（platform-v<版號>），
 # 和 Backend CD、Backend Go CD 各自獨立：只改平台不必 bump Python 或 Go 的版號，只改 Python 或 Go 也不會重新部署平台。
 #
@@ -12,10 +12,10 @@ name: Platform CD
 #
 # 和 Backend Go CD 的差異：
 # - 沒有映像：不傳 dockerfile_path、build_context、ecr_repository 三個輸入，所以不建置、不載入、不推送任何映像，
-#   只用 photo-storage 與 API Gateway 的模板與各自的正式參數檔更新 stack；deploy-component.yml 的映像步驟在沒有映像時都會略過。
-# - 只更新兩個 stack，依序是 prod-photo-storage 與 prod-api-gateway。Python 與 Go 兩個函式的 stack 不在這裡更新，各由自己的發版線負責。
+#   只用 photo-storage、API Gateway 與網站主機的模板與各自的正式參數檔更新 stack；deploy-component.yml 的映像步驟在沒有映像時都會略過。
+# - 只更新三個 stack，依序是 prod-photo-storage、prod-api-gateway 與 prod-web-hosting。Python 與 Go 兩個函式的 stack 不在這裡更新，各由自己的發版線負責。
 #   photo-storage 排在前面：Python 函式的 stack 會匯入它匯出的儲存桶名稱。deploy-component.yml 依 stacks 清單的順序逐一更新，
-#   任何一個失敗整個步驟就失敗：photo-storage 更新失敗時不會更新 API Gateway，也不會建立 tag 與 Release。
+#   任何一個失敗整個步驟就失敗：排在失敗的 stack 後面的 stack 不會更新，也不會建立 tag 與 Release。
 # - 版號已經發布時是「略過」而不是「失敗」：Platform CI 的觸發路徑涵蓋平台模板與版號檔（infra/platform）、
 #   photo-storage 與 API Gateway 的四個參數檔（正式與測試各兩個），以及網站主機的正式參數檔，
 #   只改它們卻沒有 bump 版號的合併會讓這個 workflow 跑起來，這時不部署，只輸出 notice，
@@ -67,7 +67,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # 呼叫可重複使用的部署 workflow：驗證輸入、依序更新正式的 prod-photo-storage 與 prod-api-gateway 兩個 stack、建立 tag 與 Release（沒有映像，不建置也不推送）
+  # 呼叫可重複使用的部署 workflow：驗證輸入、依序更新正式的 prod-photo-storage、prod-api-gateway 與 prod-web-hosting 三個 stack、建立 tag 與 Release（沒有映像，不建置也不推送）
   platform:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
@@ -97,14 +97,16 @@ jobs:
       # 區域沒有單一來源：backend-cd.yml 與 backend-go-cd.yml 也各寫了一份，三份必須相同，
       # 由 infra/contract/workflows/release_lines_test.go 的發版線表檢查（有區域的線區域都相同），改區域時三個檔案一起改
       aws_region: ap-northeast-1
-      # 依序更新兩個正式 stack：先 prod-photo-storage（照片儲存桶，Python 函式的 stack 會匯入它匯出的儲存桶名稱），
-      # 再 prod-api-gateway，各自以自己的模板與正式參數檔部署。清單的順序就是更新順序，photo-storage 更新失敗時不會更新 API Gateway。
-      # 網站主機（prod-web-hosting）還沒有列在這裡：stack 要先在本機建立，才能由 CD 更新。
-      # 兩個 stack 都不接收映像，映像參數欄位留空，行尾保留最後一個 |。
+      # 依序更新三個正式 stack：先 prod-photo-storage（照片儲存桶，Python 函式的 stack 會匯入它匯出的儲存桶名稱），
+      # 再 prod-api-gateway，最後是把 /api/* 轉給它的 prod-web-hosting，各自以自己的模板與正式參數檔部署。
+      # 清單的順序就是更新順序，前面的 stack 更新失敗時不會更新後面的 stack。
+      # 網站主機的憑證 ARN（CertificateArn）不在參數檔裡，沿用 stack 上的現值（見下一則）。
+      # 三個 stack 都不接收映像，映像參數欄位留空，行尾保留最後一個 |。
       # 參數檔沒有列出的參數，aws cloudformation deploy 會沿用 stack 上的現值
       stacks: |
         prod-photo-storage|infra/platform/photo-storage.yaml|infra/params/prod-photo-storage.json|
         prod-api-gateway|infra/platform/api-gateway.yaml|infra/params/prod-api-gateway.json|
+        prod-web-hosting|infra/platform/web-hosting.yaml|infra/params/prod-web-hosting.json|
       # 平台版本涵蓋的路徑：版號檔、三份平台模板、photo-storage 與 API Gateway 的正式與測試參數檔，以及網站主機的正式參數檔。
       # 版號檔也要列：只為了重新部署而 bump 版號的 commit 只改這個檔案，沒有列出來就不會進入 Release Notes
       release_notes_paths: |
@@ -120,7 +122,7 @@ jobs:
       # 版號對應的 tag 已存在時略過（不是失敗）：只改模板或正式參數檔、沒有 bump 版號的合併不會被擋下，也不會部署
       on_tag_exists: skip
       # 略過時，notice 會逐一註明自該 tag 以來這六個路徑各自有沒有變更（三份平台模板與各自的正式參數檔，逐份列出才看得出是哪個 stack），
-      # 有變更代表要 bump 版號才會部署；例外是網站主機的兩個檔案，它的 stack 加入上面的 stacks 之前，bump 版號也不會部署。刻意不列 release_notes_paths 裡的測試環境參數檔，因為它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它
+      # 有變更代表要 bump 版號才會部署。刻意不列 release_notes_paths 裡的測試環境參數檔，因為它由 Deploy Test 或本機部署套用，bump 平台版號也不會部署它
       skip_notice_paths: |
         infra/platform/photo-storage.yaml
         infra/params/prod-photo-storage.json
