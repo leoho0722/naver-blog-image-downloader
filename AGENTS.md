@@ -94,7 +94,7 @@ bump 幾號遵循 semver：
 | platform   | `infra/platform/VERSION`      | `platform-v<version>`   | Skip（notice）             |
 | web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice），不部署網站 |
 
-`<version>` 為 semver 三段。CD workflow 會依此產生對應 tag 與 GitHub Release。web 的 CD 先部署網站（GitHub Pages）才建立 tag，所以任何 Web 修改（`apps/web` 的部署內容，不含測試、`CLAUDE.md` 與 `.env.example`）都要 bump 才會上線，沒 bump 時網站不會更新。
+`<version>` 為 semver 三段。CD workflow 會依此產生對應 tag 與 GitHub Release。web 的 CD 先部署網站（上傳到 S3，由 CloudFront 提供）才建立 tag，所以任何 Web 修改（`apps/web` 的部署內容，不含測試、`CLAUDE.md` 與 `.env.example`）都要 bump 才會上線，沒 bump 時網站不會更新。
 
 同一個版號的修正（四條發版線都適用：backend、backend-go、platform 的建置前比對在 `.github/workflows/deploy-component.yml`；web 的建置前比對在 `.github/workflows/web-cd.yml` 的 `version` job，步驟和 `deploy-component.yml` 的 `build` job 逐字相同；四條線建立 tag 之前的比對都在 `.github/workflows/release-component.yml`。web 沒有 stack，所以下文的「部署內容」對 web 是網站的檔案，「部署」是部署網站）：版號已有 tag 時，部署內容（模板、正式參數檔與映像的原始碼；web 是 `apps/web` 底下會進到建置結果的檔案）的修正要再 bump 才會部署，略過的 CD run 會以 warning 列出還沒部署的檔案；版號還沒有 tag 時沿用同一個版號，會由改了部署內容的較新 commit 的 CD run 部署，較舊 commit 的 run 最晚在建立 tag 之前因部署內容和 `main` 不同而失敗；只有在較舊 commit 的 run 建立 tag 前的最後一次比對之後才合併的修正，會被略過並以 warning 列出，這時要再 bump（細節見 `infra/README.md` 的「Backend CD」與「Web CD」）。
 

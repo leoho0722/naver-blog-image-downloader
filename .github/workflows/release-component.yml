@@ -159,7 +159,7 @@ jobs:
           VERSION_FORMAT: ${{ inputs.version_format }}
           # 部署內容，每行一個 git pathspec
           DEPLOY_CONTENT_PATHS: ${{ inputs.deploy_content_paths }}
-          # 部署那次的執行次數（deploy-component.yml 的 deploy job，或 web-cd.yml 的 pages job）
+          # 部署那次的執行次數（deploy-component.yml 的 deploy job，或 web-cd.yml 的 site job）
           DEPLOY_RUN_ATTEMPT: ${{ inputs.deploy_run_attempt }}
         run: |
           set -euo pipefail
@@ -343,7 +343,7 @@ jobs:
         env:
           # 這次 release 是第幾次執行（只重跑 release 時會比 DEPLOY_RUN_ATTEMPT 大）
           RUN_ATTEMPT: ${{ github.run_attempt }}
-          # 部署那次的執行次數（deploy-component.yml 取自 deploy job，web-cd.yml 取自 pages job）
+          # 部署那次的執行次數（deploy-component.yml 取自 deploy job，web-cd.yml 取自 site job）
           DEPLOY_RUN_ATTEMPT: ${{ inputs.deploy_run_attempt }}
           # 這次部署的 commit SHA，拒絕時寫進錯誤訊息供維運者核對
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}

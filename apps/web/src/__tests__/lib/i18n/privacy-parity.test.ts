@@ -149,6 +149,12 @@ interface PrivacyContentCase {
   outsideRegionPhrase: string;
   /** 這個語系寫明「沒有開啟 AI 解析就不會傳送」的片語。 */
   notSentWhenOffPhrase: string;
+  /** 這個語系寫明「請求會經過離使用者較近的節點」的片語。 */
+  nearbyEdgePhrase: string;
+  /** 這個語系寫明「節點可能不在後端所在的 AWS 區域」的片語。 */
+  edgeOutsideRegionPhrase: string;
+  /** 這個語系寫明「擷取與打包仍在維運者選定的 AWS 區域執行」的片語。 */
+  processingRegionPhrase: string;
 }
 
 /** 四個語系的檢查資料；行動版的說法用完整的片語，避免誤擋現有內容裡正常的字詞。 */
@@ -160,6 +166,9 @@ const PRIVACY_CONTENT_CASES: PrivacyContentCase[] = [
     mobileOnlyPhrases: ["裝置識別碼", "解除安裝", "App 設定"],
     outsideRegionPhrase: "可能在 EU/EEA 以外的地區",
     notSentWhenOffPhrase: "未開啟時不會傳送",
+    nearbyEdgePhrase: "經過離您較近的 CloudFront 節點",
+    edgeOutsideRegionPhrase: "節點可能不在後端所在的 AWS 區域",
+    processingRegionPhrase: "擷取與打包仍在維運者選定的 AWS 區域中執行",
   },
   {
     locale: "en",
@@ -173,6 +182,11 @@ const PRIVACY_CONTENT_CASES: PrivacyContentCase[] = [
     ],
     outsideRegionPhrase: "may be processed outside the EU/EEA",
     notSentWhenOffPhrase: "nothing is sent when the option is off",
+    nearbyEdgePhrase: "pass through a CloudFront edge location near you",
+    edgeOutsideRegionPhrase:
+      "may be outside the AWS region where the backend runs",
+    processingRegionPhrase:
+      "Fetching and packaging still run in the AWS region chosen by the project maintainer",
   },
   {
     locale: "ja",
@@ -186,6 +200,11 @@ const PRIVACY_CONTENT_CASES: PrivacyContentCase[] = [
     ],
     outsideRegionPhrase: "EU/EEA 域外（米国を含む）で処理されることがあります",
     notSentWhenOffPhrase: "オフのときは送信されません",
+    nearbyEdgePhrase: "お近くの CloudFront のエッジロケーションを経由します",
+    edgeOutsideRegionPhrase:
+      "バックエンドのある AWS リージョンの外にある場合があります",
+    processingRegionPhrase:
+      "取得とパッケージ化の処理は、引き続きプロジェクト運営者が選択した AWS リージョンで実行されます",
   },
   {
     locale: "ko",
@@ -194,6 +213,10 @@ const PRIVACY_CONTENT_CASES: PrivacyContentCase[] = [
     mobileOnlyPhrases: ["기기 식별자", "앱을 삭제", "앱 삭제", "앱 설정"],
     outsideRegionPhrase: "EU/EEA 이외의 지역(미국 포함)에서 처리될 수 있습니다",
     notSentWhenOffPhrase: "옵션을 끄면 전송되지 않습니다",
+    nearbyEdgePhrase: "가까운 CloudFront 엣지 로케이션을 거칩니다",
+    edgeOutsideRegionPhrase: "백엔드가 있는 AWS 리전 밖에 있을 수 있습니다",
+    processingRegionPhrase:
+      "수집과 패키징은 계속 프로젝트 운영자가 선택한 AWS 리전에서 실행됩니다",
   },
 ];
 
@@ -329,6 +352,33 @@ describe("隱私政策的必要內容", () => {
       expect(awsParagraphs).toHaveLength(1);
       expect(awsParagraphs[0]).toContain("SCC");
       expect(awsParagraphs[0]).not.toContain("Anthropic");
+    },
+  );
+
+  // spectra-scenario: web-privacy-policy / 說明 CloudFront 的處理地區
+  it.each(PRIVACY_CONTENT_CASES)(
+    "$locale 寫明網站與 API 經由 CloudFront，以及節點與處理的地區",
+    ({
+      messages,
+      nearbyEdgePhrase,
+      edgeOutsideRegionPhrase,
+      processingRegionPhrase,
+    }) => {
+      expect(paragraphsOf(messages, "thirdParty").join("\n")).toContain(
+        "Amazon CloudFront",
+      );
+
+      const edgeParagraphs = paragraphsOf(messages, "dataTransfer").filter(
+        (paragraph) => paragraph.includes("CloudFront"),
+      );
+      expect(edgeParagraphs).toHaveLength(1);
+      for (const expected of [
+        nearbyEdgePhrase,
+        edgeOutsideRegionPhrase,
+        processingRegionPhrase,
+      ]) {
+        expect(edgeParagraphs[0]).toContain(expected);
+      }
     },
   );
 });

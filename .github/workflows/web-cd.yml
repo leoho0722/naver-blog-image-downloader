@@ -1,16 +1,16 @@
 name: Web CD
 
-# Web 的正式部署與發版：Web CI 在 main 通過後，先判斷這次要不要上線，再部署 GitHub Pages，最後建立 tag 與 Release。
+# Web 的正式部署與發版：Web CI 在 main 通過後，先判斷這次要不要上線，再把網站上傳到 S3，最後建立 tag 與 Release。
 # 三個 job 依序是：
 # 1. version：讀 apps/web/package.json 的版號，判斷這個版號的 tag（web-v<版號>）是不是已經存在，並確認部署內容沒有被 main 上較新的 commit 取代。
-# 2. pages：呼叫 deploy-pages.yml，建置網站並部署到 GitHub Pages。
+# 2. site：呼叫 deploy-web.yml，建置網站並上傳到 S3，由 CloudFront 提供。
 # 3. release：呼叫 release-component.yml，建立 web-v<版號> 的 tag 與 GitHub Release「Web v<版號>」，
 #    Release Notes 涵蓋自上一個 web-v tag 以來 apps/web 的 commit。
-# pages 失敗時 release 不會執行，所以不會建立 tag 與 Release，網站維持原本的內容。
+# site 失敗時 release 不會執行，所以不會建立 tag 與 Release，網站維持原本的內容。
 #
 # 任何 Web 修改都要 bump apps/web/package.json 的版號才會上線：
 # 這裡的「Web 修改」指部署內容的變更：apps/web 底下的檔案，扣掉測試、CLAUDE.md 與 .env.example（見 version job 的 Declare deployed content 步驟）。
-# 版號對應的 tag 已經存在（也就是沒有 bump 版號）時，pages 與 release 都會略過，Web CD 仍是成功結束，網站內容不變，並以 notice 與 warning 提醒：
+# 版號對應的 tag 已經存在（也就是沒有 bump 版號）時，site 與 release 都會略過，Web CD 仍是成功結束，網站內容不變，並以 notice 與 warning 提醒：
 # - notice：說明這次略過，並註明自該 tag 以來 apps/web 有沒有變更；
 # - warning：部署內容自該 tag 以來有變更時，列出還沒部署的檔案，要再 bump 版號才會部署；main 宣告的版號還沒有 tag 時也會有 warning。
 # 只改測試、CLAUDE.md 或 .env.example（不算部署內容）時，不會有關於部署內容的 warning。
@@ -21,21 +21,21 @@ name: Web CD
 # 另外多了兩個步驟：Declare deployed content（寫出 Web 的部署內容）與 Cross-check web version with Node.js（先用 python3 確認頂層剛好有一個 version，再用 Node.js 讀一次版號交叉比對）。
 # 反過來，build job 的 Cross-check pyproject version with tomllib（用 tomllib 再讀一次 Python 的版號）只比對 pyproject.toml，這裡沒有。
 #
-# 這個檔案只剩觸發條件、來源條件、版號關卡與呼叫：建置與部署的步驟在 deploy-pages.yml，tag 與 Release 的步驟在 release-component.yml。
-# push 到 main 不會直接部署：deploy-pages.yml 只能被這裡的 pages job 呼叫，沒有手動執行的入口（手動執行會繞過版號關卡，讓沒有對應 tag 的內容上線）。
+# 這個檔案只剩觸發條件、來源條件、版號關卡與呼叫：建置與部署的步驟在 deploy-web.yml，tag 與 Release 的步驟在 release-component.yml。
+# push 到 main 不會直接部署：deploy-web.yml 只能被這裡的 site job 呼叫，沒有手動執行的入口（手動執行會繞過版號關卡，讓沒有對應 tag 的內容上線）。
 #
 # 重新部署：沒有 tag 時，到這次 Web CD 的 run 頁面一律選「Re-run all jobs」，不要選「Re-run failed jobs」。
 # 原因：只重跑失敗的 job 時，已成功的 job（例如 version）不會重跑，沿用上一次執行的輸出。
-# 例如 run A 的 version 成功、pages 失敗，之後 run B 部署並發布了較新的網站；這時只重跑 A 失敗的 pages，會沿用 A 當時「要部署」的判斷，把 A 較舊的內容部署上去，蓋掉 B 的網站。
-# 所以 version job 多輸出 run_attempt（版號關卡是第幾次執行），pages job 傳給 deploy-pages.yml 的輸入 version_run_attempt；
-# deploy-pages.yml 的兩個 job 都比對它和自己這次的 github.run_attempt，不同就在建置與部署之前失敗，並要求改選「Re-run all jobs」。
+# 例如 run A 的 version 成功、site 失敗，之後 run B 部署並發布了較新的網站；這時只重跑 A 失敗的 site，會沿用 A 當時「要部署」的判斷，把 A 較舊的內容部署上去，蓋掉 B 的網站。
+# 所以 version job 多輸出 run_attempt（版號關卡是第幾次執行），site job 傳給 deploy-web.yml 的輸入 version_run_attempt；
+# deploy-web.yml 的兩個 job 都比對它和自己這次的 github.run_attempt，不同就在建置與部署之前失敗，並要求改選「Re-run all jobs」。
 # Re-run all jobs 會重跑 version，A 的版號或部署內容已被 main 取代時，在建置之前就失敗或略過，網站與 tag 都不會被蓋掉。
-# 只有 release 失敗而沒有 tag（pages 已經成功）時，只重跑 release 也會被 release-component.yml 拒絕（拿不到 pages 輸出時在 Validate release inputs 失敗），同樣選「Re-run all jobs」（會再部署一次相同的內容並建立 tag）。
+# 只有 release 失敗而沒有 tag（site 已經成功）時，只重跑 release 也會被 release-component.yml 拒絕（拿不到 site 輸出時在 Validate release inputs 失敗），同樣選「Re-run all jobs」（會再部署一次相同的內容並建立 tag）。
 # tag 已存在、只缺 Release 時，選「Re-run all jobs」會在 version 關卡因 tag 已存在而略過，補不回 Release：請先選「Re-run failed jobs」讓 release-component.yml 自動補建 Release；
-# 若 Validate release inputs 因拿不到 pages 傳出的執行次數而失敗（或超過 30 天無法重跑），才照 infra/README.md 以人工 gh release create --verify-tag 補建。
-# 重跑沿用原本那次執行的 workflow 檔：暫時性的失敗（網路、GitHub Pages 暫時不可用）重跑就能過；
-# 接線錯誤（例如漏傳 secret）修好之後，重跑舊的 run 不會載入修正，要讓含修正的 commit 觸發新的 Web CD run。
-# 建置網站用的 VITE_API_BASE_URL 與 VITE_API_STAGE 是 secret，不在 repo 裡，不在部署內容的比對範圍：改了 secret 要靠重新發版才會生效。
+# 若 Validate release inputs 因拿不到 site 傳出的執行次數而失敗（或超過 30 天無法重跑），才照 infra/README.md 以人工 gh release create --verify-tag 補建。
+# 重跑沿用原本那次執行的 workflow 檔：暫時性的失敗（網路、AWS 暫時不可用）重跑就能過；
+# 接線錯誤（例如角色名稱寫錯）修好之後，重跑舊的 run 不會載入修正，要讓含修正的 commit 觸發新的 Web CD run。
+# 建置網站用的 API 位址寫在 deploy-web.yml，不在部署內容的比對範圍：改了它要再 bump 版號才會生效。
 #
 # 呼叫的 job 要符合四個來源條件：Web CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
 on:
@@ -47,21 +47,21 @@ on:
 # workflow 層級不授予任何權限，由各 job 只宣告需要的權限
 permissions: {}
 
-# 以整個 run 為單位序列化，不取消進行中的部署（取消到一半的 GitHub Pages 部署與發版，風險比等待更高）。
-# 只有「合格的 run」才放進共用的 group web-cd。合格條件和下面三個 job 的 if（以及 deploy-pages.yml 兩個 job 的 if、release-component.yml 的 release job 的 if）的四個來源條件完全相同：
+# 以整個 run 為單位序列化，不取消進行中的部署（取消到一半的網站發布與發版，風險比等待更高）。
+# 只有「合格的 run」才放進共用的 group web-cd。合格條件和下面三個 job 的 if（以及 deploy-web.yml 兩個 job 的 if、release-component.yml 的 release job 的 if）的四個來源條件完全相同：
 # Web CI 成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main。
 # 不合格的 run（例如 fork 從自己的 main 分支發的 PR、手動觸發的 Web CI、main 上失敗的 Web CI）也會觸發這個 workflow，
 # 但三個 job 都會被略過、什麼都不做；而 concurrency 在 job 的 if 判斷之前就生效，
 # 如果它們也進入 web-cd，就會取代正在等待的合法部署，外部人士只要開 fork PR 就能反覆取消正式部署。
 # 所以不合格的 run 改以 run_id 各自放進獨立的 group（web-cd-skipped-<run_id>），不會和任何 run 互相取代。
-# 修改合格條件時，這裡、三個 job 的 if、deploy-pages.yml 兩個 job 的 if 與 release-component.yml 的 release job 的 if 必須一起改。
+# 修改合格條件時，這裡、三個 job 的 if、deploy-web.yml 兩個 job 的 if 與 release-component.yml 的 release job 的 if 必須一起改。
 # group 的名稱和 Backend CD 的 backend-cd、Backend Go CD 的 backend-go-cd、Platform CD 的 platform-cd 都不同：四條發版線各自序列化，互不等待。
 # 同一個 group 同時只有一個執行中與一個等待中的 run：較新的等待 run 會取代較舊的等待 run。
 # run 的排隊順序取決於 Web CI 跑完的先後，不是 commit 的先後，所以被取代或排在後面的 run，部署的不一定是較新的 commit。
 # 因此要部署時（版號的 tag 還不存在），version job 的版號步驟會比對「這次要部署的版號」和「main 目前宣告的版號」：
 # 不是 main 目前宣告的版號就失敗，不會把網站換回較舊的內容。tag 已存在時直接略過，不部署，所以不比對。
 # 副作用：如果 main 目前宣告的版號對應的 run 剛好被取代而取消，沒有任何 run 會部署它，要到 Actions 頁面重跑那個 run。
-# concurrency 只能放在這裡：deploy-pages.yml 與 release-component.yml 都不設 concurrency，避免兩邊的 group 互相卡死。
+# concurrency 只能放在這裡：deploy-web.yml 與 release-component.yml 都不設 concurrency，避免兩邊的 group 互相卡死。
 concurrency:
   group: >-
     ${{
@@ -89,7 +89,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      # tag 已存在時為 true：pages 與 release 都會被略過
+      # tag 已存在時為 true：site 與 release 都會被略過
       skip: ${{ steps.version.outputs.skip }}
       # 這次要建立的 tag，web-v<版號>
       tag: ${{ steps.version.outputs.tag }}
@@ -97,7 +97,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       # 部署內容：多行，每行一個 git pathspec；由 Declare deployed content 步驟寫出，release 在建立 tag 之前用它再比對一次
       deploy_content_paths: ${{ steps.inputs.outputs.deploy_content_paths }}
-      # 版號關卡（這個 version job）這次是第幾次執行；pages 把它傳給 deploy-pages.yml，讓它拒絕沿用較早一次執行的版號關卡（只重跑失敗的 job 時 version 不會重跑，這個值會是舊的）
+      # 版號關卡（這個 version job）這次是第幾次執行；site 把它傳給 deploy-web.yml，讓它拒絕沿用較早一次執行的版號關卡（只重跑失敗的 job 時 version 不會重跑，這個值會是舊的）
       run_attempt: ${{ github.run_attempt }}
     steps:
       - name: Checkout code
@@ -132,7 +132,7 @@ jobs:
       # - 排除 apps/web/CLAUDE.md：給 AI 工具讀的說明文件，不會進到建置結果；
       # - 排除 apps/web/.env.example：環境變數的範例檔，不會進到建置結果。
       # 只改 vite.config.ts 裡的測試設定也會被當成部署內容的變更，這是保守的取捨：漏算會讓修正永遠不上線，多算只會多一次提醒。
-      # 建置用的 VITE_API_BASE_URL 與 VITE_API_STAGE 是 secret，不在 repo 裡，比對不到。
+      # 正式網站的 API 位置（VITE_API_BASE_URL）寫在 deploy-web.yml，不在部署內容裡，比對不到；改了它也要 bump 版號才會上線。
       # id 刻意叫 inputs：後面步驟的 env 與 job 的輸出用 steps.inputs.outputs.deploy_content_paths 取得它，
       # 這樣寫法才會和 deploy-component.yml 的 build job 逐字相同。
       - name: Declare deployed content
@@ -154,7 +154,7 @@ jobs:
       # 讀版號並判斷這個版號的 tag 是否已經存在，輸出 skip、tag、version 與 main_sha。
       # 這個步驟和 deploy-component.yml 的 build job 的同名步驟逐字相同（run 腳本連註解也一樣，看守測試確認）；
       # 差別只在 env：build job 的值取自呼叫端傳入的輸入，這裡沒有輸入可以取，所以寫成字面值。
-      # tag 已存在（版號沒有 bump）時，skip 是 true，不是失敗：pages 與 release 都會略過，Web CD 成功結束。
+      # tag 已存在（版號沒有 bump）時，skip 是 true，不是失敗：site 與 release 都會略過，Web CD 成功結束。
       # tag 不存在時，這次的版號必須等於 main 目前宣告的版號，否則失敗，不會把網站換回較舊的內容。
       - name: Extract version and check release tag
         id: version
@@ -297,7 +297,7 @@ jobs:
       # 版號步驟只比對版號：前面的 Verify commit is on main 已確認這次的 commit 是 main 的祖先，
       # 所以內容不同，只可能是 main 上之後的 commit 以同一個版號改了部署內容（部署內容見 Declare deployed content 步驟）。
       # 這個步驟和 deploy-component.yml 的 build job 的同名步驟逐字相同（看守測試確認）。
-      # deploy-pages.yml 在建置前只確認 commit 位於 main，不再比對部署內容；release-component.yml 在建立 tag 之前會再比對一次，縮小建置與部署期間 main 又前進的時間窗。
+      # deploy-web.yml 在建置前只確認 commit 位於 main，不再比對部署內容；release-component.yml 在建立 tag 之前會再比對一次，縮小建置與部署期間 main 又前進的時間窗。
       - name: Verify deployed content matches main
         if: steps.version.outputs.skip == 'false'
         env:
@@ -501,11 +501,11 @@ jobs:
           # 一律以 0 結束：只輸出提醒，不讓略過的 run 失敗
           exit 0
 
-  # 部署 GitHub Pages：呼叫可重複使用的 deploy-pages.yml，建置網站並部署（建置與部署的步驟都在 deploy-pages.yml）。
+  # 發布網站：呼叫可重複使用的 deploy-web.yml，建置網站並上傳到 S3（步驟都在 deploy-web.yml）。
   # 只依賴 version job：版號讀不出來、Node.js 的交叉比對不同、部署內容已被 main 取代（version job 失敗），
   # 或版號已經有 tag（skip 是 true）時，這個 job 不會執行，不建置也不部署。
-  # if 是四個來源條件（和 version job 的 if 逐字相同）再加上 skip 是 false；deploy-pages.yml 的兩個 job 也有同樣的四個來源條件，修改來源條件時要一起改。
-  pages:
+  # if 是四個來源條件（和 version job 的 if 逐字相同）再加上 skip 是 false；deploy-web.yml 的兩個 job 也有同樣的四個來源條件，修改來源條件時要一起改。
+  site:
     needs: version
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
@@ -514,31 +514,29 @@ jobs:
       github.event.workflow_run.head_branch == 'main' &&
       needs.version.outputs.skip == 'false'
     # 授予被呼叫的 workflow 各 job 需要的最大權限：權限只能沿呼叫鏈維持或縮小，少了這裡的權限，被呼叫的 job 就無法啟動。
-    # contents: read 與 packages: read 給建置的 job（讀 repo、從 GitHub Packages 安裝 LeoKit），pages: write 與 id-token: write 給部署的 job。
-    # deploy-pages.yml 的各 job 只會拿到自己需要的部分：建置的 job 沒有部署的權限，部署的 job 沒有讀 repo 的權限。
+    # contents: read 與 packages: read 給建置的 job（讀 repo、從 GitHub Packages 安裝 LeoKit），id-token: write 給上傳的 job。
+    # deploy-web.yml 的各 job 只會拿到自己需要的部分：建置的 job 不能申請 AWS 憑證，上傳的 job 沒有讀 repo 的權限。
     permissions:
       contents: read
       packages: read
-      pages: write
       id-token: write
-    uses: ./.github/workflows/deploy-pages.yml
+    uses: ./.github/workflows/deploy-web.yml
     with:
-      # 版號關卡（version job）是第幾次執行，取自 version job 的輸出 run_attempt；deploy-pages.yml 的兩個 job 都拿它和自己這次的 github.run_attempt 比對，
-      # 不同（只重跑失敗的 job，沿用較早一次執行的版號關卡）就在建置與部署之前失敗，要求改選「Re-run all jobs」。這是 deploy-pages.yml 唯一的輸入，網站內容仍只來自觸發的 commit。
+      # 版號關卡（version job）是第幾次執行，取自 version job 的輸出 run_attempt；deploy-web.yml 的兩個 job 都拿它和自己這次的 github.run_attempt 比對，
+      # 不同（只重跑失敗的 job，沿用較早一次執行的版號關卡）就在建置與部署之前失敗，要求改選「Re-run all jobs」。這是 deploy-web.yml 唯一的輸入，網站內容仍只來自觸發的 commit。
       version_run_attempt: ${{ needs.version.outputs.run_attempt }}
-    # 以指名的方式傳入建置網站用的兩個 secret，不使用 inherit：發版用的 LKAI_* 金鑰與帳號 ID 等其他 secret 不會交給建置網站的程式（安裝套件時會執行相依套件的安裝腳本）。
-    # deploy-pages.yml 把兩個都宣告成必填（只檢查有沒有傳入、不檢查值）；repo 的 secret 沒有設定時，傳入的會是空字串，所以要在 repo 的 secret 設定確認它們有值。
+    # 以指名的方式只傳入帳號 ID，不使用 inherit：發版用的 LKAI_* 金鑰等其他 secret 不會交給 deploy-web.yml。
+    # 它只存在 production environment，所以這裡的運算式是空的；deploy-web.yml 宣告 environment: production 的 publish job 會拿到值並檢查。
     secrets:
-      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
-      VITE_API_STAGE: ${{ secrets.VITE_API_STAGE }}
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
 
   # 發版交給共用的 release-component.yml：Release Notes 由 LKAIKit 的 lkai 撰寫，而 lkai 只能在 macOS runner 執行，
   # 所以這個 job 只負責呼叫，沒有 runs-on 與 steps；macOS runner、逾時與全部步驟都在 release-component.yml。
-  # 這個 job 只在 pages 成功之後才會執行（needs 有 pages；pages 失敗或被略過時，release 也不會執行），
-  # 所以 GitHub Pages 部署失敗時不會建立 tag 與 Release；if 沒有 always()、failure() 這類會繞過「前一個 job 失敗就不執行」的條件。
-  # if 和 pages job 相同：四個來源條件再加上 skip 是 false。release-component.yml 的 release job 也有同樣的四個來源條件，修改來源條件時要一起改。
+  # 這個 job 只在 site 成功之後才會執行（needs 有 site；site 失敗或被略過時，release 也不會執行），
+  # 所以網站發布失敗時不會建立 tag 與 Release；if 沒有 always()、failure() 這類會繞過「前一個 job 失敗就不執行」的條件。
+  # if 和 site job 相同：四個來源條件再加上 skip 是 false。release-component.yml 的 release job 也有同樣的四個來源條件，修改來源條件時要一起改。
   release:
-    needs: [version, pages]
+    needs: [version, site]
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
@@ -567,9 +565,9 @@ jobs:
       version_format: package-json
       # 部署內容，取自 version job 的輸出；release-component.yml 在建立 tag 之前用它再比對一次 main
       deploy_content_paths: ${{ needs.version.outputs.deploy_content_paths }}
-      # 部署那次的執行次數，取自 pages job 的輸出 run_attempt；release-component.yml 拿它和 release 自己的執行次數比，判斷是不是只重跑了 release
-      deploy_run_attempt: ${{ needs.pages.outputs.run_attempt }}
-    # 以指名方式傳入 release 撰寫 Release Notes 用的四個金鑰（LKAI_*），不使用 secrets: inherit，不把建置網站用的 secret 交給發版流程
+      # 部署那次的執行次數，取自 site job 的輸出 run_attempt；release-component.yml 拿它和 release 自己的執行次數比，判斷是不是只重跑了 release
+      deploy_run_attempt: ${{ needs.site.outputs.run_attempt }}
+    # 以指名方式傳入 release 撰寫 Release Notes 用的四個金鑰（LKAI_*），不使用 secrets: inherit，不把帳號 ID 交給發版流程
     secrets:
       # lkai 使用的 Anthropic API 金鑰
       LKAI_ANTHROPIC_API_KEY: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}

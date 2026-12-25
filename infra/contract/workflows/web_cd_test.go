@@ -18,14 +18,14 @@ import (
 // 這個檔案的測試檢查 .github/workflows/web-cd.yml，也就是 Web CD 的呼叫端。它和另外三條發版線是同一個形狀：
 //   - 只由 Web CI 在 main 完成後觸發 (workflow_run)，workflow 層級 permissions: {}，concurrency 的 group 和 Platform CD 同一個寫法
 //     (符合來源條件時是 web-cd，不符合時是 web-cd-skipped-<run_id>)，不取消進行中的 run；
-//   - 三個 job 依序是 version、pages、release：
+//   - 三個 job 依序是 version、site、release：
 //     version 判斷版號 (步驟逐字沿用 deploy-component.yml build job 的版號關卡，另外加上 Declare deployed content 與 Node.js 的交叉比對)，
-//     pages 以 uses 呼叫 deploy-pages.yml 建置並部署 GitHub Pages，release 以 uses 呼叫 release-component.yml 建立 tag 與 Release；
-//   - pages 與 release 只在 version 判斷版號還沒有 tag (skip 是 false) 時執行，release 要等 pages 成功才執行。
+//     site 以 uses 呼叫 deploy-web.yml 建置網站並上傳到 S3，release 以 uses 呼叫 release-component.yml 建立 tag 與 Release；
+//   - site 與 release 只在 version 判斷版號還沒有 tag (skip 是 false) 時執行，release 要等 site 成功才執行。
 //
-// pages 與 release 所呼叫的 reusable workflow 本身 (介面、步驟與權限) 由 deploy_pages_test.go 與 release_component_test.go 檢查，這裡只檢查 Web CD 傳進去的值；
+// site 與 release 所呼叫的 reusable workflow 本身 (介面、步驟與權限) 由 deploy_web_test.go 與 release_component_test.go 檢查，這裡只檢查 Web CD 傳進去的值；
 // 版號關卡的步驟實際怎麼判斷、輸出什麼，由 build job 那一份的行為測試檢查，這裡確認 Web CD 的步驟和它逐字相同 (連註解也一樣)，兩份不會悄悄分岔。
-// 看守的是安全邊界：pages 只拿到指名的兩個 secret，release 只拿到指名的四個 LKAI_* secret，workflow 層級不授予任何權限，version 只有唯讀。
+// 看守的是安全邊界：site 只拿到帳號 ID 一個 secret，release 只拿到指名的四個 LKAI_* secret，workflow 層級不授予任何權限，version 只有唯讀。
 
 const (
 	// webCDFile 是 Web CD workflow 的檔名。
@@ -36,13 +36,13 @@ const (
 	webCDVersionFile = "apps/web/package.json"
 	// webCDVersionJob 是 Web CD 的第一個 job：判斷版號、決定要不要部署與發版。
 	webCDVersionJob = "version"
-	// webCDPagesJob 是 Web CD 的第二個 job：以 uses 呼叫 deploy-pages.yml，建置並部署 GitHub Pages。
-	webCDPagesJob = "pages"
+	// webCDSiteJob 是 Web CD 的第二個 job：以 uses 呼叫 deploy-web.yml，建置網站並上傳到 S3。
+	webCDSiteJob = "site"
 	// webCDReleaseJob 是 Web CD 的第三個 job：以 uses 呼叫 release-component.yml，建立 tag 與 Release。
 	webCDReleaseJob = "release"
 	// webCDRunsOn 是 version job 的執行環境：ubuntu，不必開 macOS runner 就能判斷版號。
 	webCDRunsOn = "ubuntu-latest"
-	// webCDSkipClause 是 pages 與 release 的 if 在四個來源條件之外多的條件：version job 判斷 tag 還不存在 (skip 是 false) 才部署與發版。
+	// webCDSkipClause 是 site 與 release 的 if 在四個來源條件之外多的條件：version job 判斷 tag 還不存在 (skip 是 false) 才部署與發版。
 	webCDSkipClause = "needs.version.outputs.skip == 'false'"
 	// webCDVerifyContentCondition 是 Verify deployed content matches main 步驟的 if：版號步驟輸出 skip 是 false (要部署) 時才比對部署內容，和 build job 相同。
 	webCDVerifyContentCondition = "steps.version.outputs.skip == 'false'"
@@ -74,8 +74,8 @@ const (
 	webCDDeployContentPathsOutput = "deploy_content_paths"
 )
 
-// webCDJobs 是 Web CD 依序擁有的三個 job，不多也不少：version 先判斷版號，pages 部署 GitHub Pages，release 才建立 tag 與 Release。
-var webCDJobs = []string{webCDVersionJob, webCDPagesJob, webCDReleaseJob}
+// webCDJobs 是 Web CD 依序擁有的三個 job，不多也不少：version 先判斷版號，site 發布網站，release 才建立 tag 與 Release。
+var webCDJobs = []string{webCDVersionJob, webCDSiteJob, webCDReleaseJob}
 
 // webCDVersionStepNames 是 version job 依序擁有的九個步驟名稱，不多也不少 (design 的步驟 1 到 7，第 7 項包含三個略過時才執行的步驟)。
 var webCDVersionStepNames = []string{
@@ -125,7 +125,7 @@ var webCDDeployContentPaths = []string{
 }
 
 // webCDVersionOutputs 是 version job 的五個輸出 (名稱 -> 運算式)，不多也不少：skip、tag、version 取自版號步驟，部署內容取自 Declare deployed content 步驟，
-// run_attempt 是版號關卡這次是第幾次執行 (github.run_attempt)：pages job 把它傳給 deploy-pages.yml，讓它拒絕沿用較早一次執行的版號關卡 (見 webCDPagesCallWith)。
+// run_attempt 是版號關卡這次是第幾次執行 (github.run_attempt)：site job 把它傳給 deploy-web.yml，讓它拒絕沿用較早一次執行的版號關卡 (見 webCDSiteCallWith)。
 var webCDVersionOutputs = map[string]string{
 	"skip":                 "${{ steps.version.outputs.skip }}",
 	"tag":                  "${{ steps.version.outputs.tag }}",
@@ -134,28 +134,27 @@ var webCDVersionOutputs = map[string]string{
 	"run_attempt":          "${{ github.run_attempt }}",
 }
 
-// webCDPagesCallWith 是 pages job 以 with 傳給 deploy-pages.yml 的輸入，剛好一個 (鍵是輸入名稱，值是傳入的值)：
-// version_run_attempt 取自 version job 的輸出 run_attempt。deploy-pages.yml 的兩個 job 都拿它和自己這次的 github.run_attempt 比對，
+// webCDSiteCallWith 是 site job 以 with 傳給 deploy-web.yml 的輸入，剛好一個 (鍵是輸入名稱，值是傳入的值)：
+// version_run_attempt 取自 version job 的輸出 run_attempt。deploy-web.yml 的兩個 job 都拿它和自己這次的 github.run_attempt 比對，
 // 不同就在建置與部署之前失敗，所以「只重跑失敗的 job」沿用較早一次執行的版號關卡時，不會把網站換成較舊的內容。
-var webCDPagesCallWith = map[string]string{
+var webCDSiteCallWith = map[string]string{
 	"version_run_attempt": "${{ needs.version.outputs.run_attempt }}",
 }
 
-// webCDPagesPermissions 是 pages job 授予被呼叫的 deploy-pages.yml 的權限，剛好這四個 (權限只能沿呼叫鏈維持或縮小，少了會讓被呼叫的 job 無法啟動，多了就是多授權)：
-// contents 與 packages 給建置的 job 讀 repo 與從 GitHub Packages 安裝 LeoKit，pages 與 id-token 給部署的 job。
-var webCDPagesPermissions = map[string]string{
+// webCDSitePermissions 是 site job 授予被呼叫的 deploy-web.yml 的權限，剛好這三個 (權限只能沿呼叫鏈維持或縮小，少了會讓被呼叫的 job 無法啟動，多了就是多授權)：
+// contents 與 packages 給建置的 job 讀 repo 與從 GitHub Packages 安裝 LeoKit，id-token 給上傳的 job。
+var webCDSitePermissions = map[string]string{
 	"contents": "read",
 	"packages": "read",
-	"pages":    "write",
 	"id-token": "write",
 }
 
-// webCDPagesSecrets 是 pages job 以指名方式傳入 deploy-pages.yml 的兩個 secret：建置網站時要用的 API 位址與 stage。
-// 不使用 secrets: inherit，其他 secret (LKAI_* 金鑰、帳號 ID 等) 不會交給建置的程式。
-var webCDPagesSecrets = []string{"VITE_API_BASE_URL", "VITE_API_STAGE"}
+// webCDSiteSecrets 是 site job 以指名方式傳入 deploy-web.yml 的 secret：只有上傳網站時用的帳號 ID。
+// 不使用 secrets: inherit，其他 secret (例如 LKAI_* 金鑰) 不會交給 deploy-web.yml。
+var webCDSiteSecrets = []string{"AWS_ACCOUNT_ID"}
 
 // webCDReleaseSecrets 是 release job 以指名方式傳入 release-component.yml 的四個 secret：lkai 撰寫 Release Notes 用的金鑰 (三個 API 金鑰與 Codex 的 access token)。
-// 不使用 secrets: inherit，建置網站用的 secret 與帳號 ID 不會交給發版流程。
+// 不使用 secrets: inherit，帳號 ID 不會交給發版流程。
 var webCDReleaseSecrets = []string{
 	"LKAI_ANTHROPIC_API_KEY",
 	"LKAI_OPENAI_API_KEY",
@@ -165,7 +164,7 @@ var webCDReleaseSecrets = []string{
 
 // webCDReleaseCallWith 是 release job 以 with 傳給 release-component.yml 的九個輸入 (design 的表)：鍵是輸入名稱，值是傳入的值。
 // 元件名稱、tag 前綴、Release Notes 路徑、版號檔與讀取方式是寫死的字面值 (release-component.yml 不檢查後兩者的格式，由這個測試逐值確認)，
-// tag、版號與部署內容取自 version job 的輸出，部署時的執行次數取自 pages job 的輸出。
+// tag、版號與部署內容取自 version job 的輸出，部署時的執行次數取自 site job 的輸出。
 var webCDReleaseCallWith = map[string]string{
 	"component_name":       "Web",
 	"tag":                  "${{ needs.version.outputs.tag }}",
@@ -175,7 +174,7 @@ var webCDReleaseCallWith = map[string]string{
 	"version_file":         webCDVersionFile,
 	"version_format":       "package-json",
 	"deploy_content_paths": "${{ needs.version.outputs.deploy_content_paths }}",
-	"deploy_run_attempt":   "${{ needs.pages.outputs.run_attempt }}",
+	"deploy_run_attempt":   "${{ needs.site.outputs.run_attempt }}",
 }
 
 // webCDInstallTools 是 version job 的步驟不能執行的程式：套件管理工具與語言環境的安裝指令。
@@ -196,7 +195,7 @@ var webCDInputReference = regexp.MustCompile(`(^|[^.A-Za-z0-9_])inputs\.`)
 var webCDProcessExit = regexp.MustCompile(`process\.exit\(\s*1\s*\)`)
 
 // loadWebCD 載入 Web CD workflow，並解析有自己步驟的 job 的步驟 (回傳的 map 以 job 名稱為鍵)。
-// 以 uses 呼叫別的 reusable workflow 的 job (pages 與 release) 沒有 steps，不解析：回傳的 map 沒有它們的鍵，取它們的步驟會得到空的清單。
+// 以 uses 呼叫別的 reusable workflow 的 job (site 與 release) 沒有 steps，不解析：回傳的 map 沒有它們的鍵，取它們的步驟會得到空的清單。
 func loadWebCD(t *testing.T) (*contract.Workflow, map[string][]stepView) {
 	t.Helper()
 	workflow := loadWorkflowFile(t, webCDFile)
@@ -218,7 +217,7 @@ func webCDBuildSteps(t *testing.T) []stepView {
 	return jobSteps(t, mustJob(t, workflow, "build"), "build")
 }
 
-// webCDWantClauses 回傳 job 的 if 必須剛好是的條件清單 (順序也相同)：四個來源條件，pages 與 release 再多一個「版號還沒有 tag」的條件。
+// webCDWantClauses 回傳 job 的 if 必須剛好是的條件清單 (順序也相同)：四個來源條件，site 與 release 再多一個「版號還沒有 tag」的條件。
 func webCDWantClauses(jobName string) []string {
 	clauses := slices.Clone(mainPushSourceClauses)
 	if jobName != webCDVersionJob {
@@ -361,10 +360,10 @@ func webCDRequireCallOnly(t *testing.T, job *yaml.Node, jobName string) {
 	}
 }
 
-// spectra-scenario: delivery-pipelines / Do not deploy GitHub Pages directly from a push
-// TestWebCDTriggerAndJobs 確認 Web CD 只由 Web CI 完成後觸發 (workflow_run，分支是 main，沒有 push 與手動觸發，所以 push 到 main 不會直接部署 GitHub Pages)，
-// 而且只有 version、pages、release 三個 job，順序也是這樣 (任何新增的 job 都要補上來源條件與測試)。
-// 部署 GitHub Pages 的 deploy-pages.yml 本身也只能被呼叫、不能被 push 或手動觸發，那一邊由 deploy_pages_test.go 檢查。
+// spectra-scenario: delivery-pipelines / Do not deploy the website directly from a push
+// TestWebCDTriggerAndJobs 確認 Web CD 只由 Web CI 完成後觸發 (workflow_run，分支是 main，沒有 push 與手動觸發，所以 push 到 main 不會直接部署網站)，
+// 而且只有 version、site、release 三個 job，順序也是這樣 (任何新增的 job 都要補上來源條件與測試)。
+// 發布網站的 deploy-web.yml 本身也只能被呼叫、不能被 push 或手動觸發，那一邊由 deploy_web_test.go 檢查。
 func TestWebCDTriggerAndJobs(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCDFile)
 	ci := loadWorkflowFile(t, webCIFile)
@@ -404,7 +403,7 @@ func TestWebCDTriggerAndJobs(t *testing.T) {
 
 // TestWebCDWorkflowSettings 確認 Web CD workflow 層級的設定：不授予任何權限 (permissions: {}，由各 job 只宣告自己需要的權限)，
 // concurrency 設在 workflow 層級而且不取消進行中的 run，各 job 沒有自己的 concurrency
-// (序列化要以整個 run 為單位；被呼叫的 deploy-pages.yml 與 release-component.yml 也不設，避免兩邊的 group 互相卡死)。
+// (序列化要以整個 run 為單位；被呼叫的 deploy-web.yml 與 release-component.yml 也不設，避免兩邊的 group 互相卡死)。
 // group 的寫法由 TestWebCDConcurrencyGroupSeparatesSkippedRuns 檢查。
 func TestWebCDWorkflowSettings(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCDFile)
@@ -435,7 +434,7 @@ func TestWebCDWorkflowSettings(t *testing.T) {
 
 // TestWebCDConcurrencyGroupSeparatesSkippedRuns 確認 workflow 層級的 concurrency.group 把不合格的 run 放進各自獨立的 group (原因與 Backend CD 相同，
 // 見 TestBackendCDConcurrencyGroupSeparatesSkippedRuns)：合格的 run 用字面值 web-cd，不合格的 run 用 format('web-cd-skipped-{0}', github.run_id) 各自一組；
-// group 裡的來源條件必須和三個 job 的 if 是同一組 (順序可以不同，pages 與 release 多出的「版號還沒有 tag」條件不算來源條件)。
+// group 裡的來源條件必須和三個 job 的 if 是同一組 (順序可以不同，site 與 release 多出的「版號還沒有 tag」條件不算來源條件)。
 // group 和別條發版線的 group 不同，由 release_lines_test.go 的發版線表檢查。
 func TestWebCDConcurrencyGroupSeparatesSkippedRuns(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCDFile)
@@ -496,9 +495,9 @@ func TestWebCDGroupProblems(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Ignore a fork pull request that passes CI
 // TestWebCDOnlyRunsForMainPushes 確認 Web CD 的三個 job 的 if 都帶四個來源條件 (CI 成功、push 觸發、來自本 repo、分支是 main)，順序和其他 CD 的 job 逐字相同：
-// version 剛好是這四個，pages 與 release 在後面多一個 webCDSkipClause；任何一個 job 的 if 都沒有 || 或 always() 之類會改變預設行為的狀態函式。
+// version 剛好是這四個，site 與 release 在後面多一個 webCDSkipClause；任何一個 job 的 if 都沒有 || 或 always() 之類會改變預設行為的狀態函式。
 // version job 唯一自己 checkout 觸發的 commit，checkout 之後先確認它位於 origin/main，而且不保存憑證 (persist-credentials: false，和 build job 相同，版號關卡用不到憑證)；
-// pages 與 release 的 checkout 與確認 main 在被呼叫的 deploy-pages.yml 與 release-component.yml 裡，由各自的測試檢查。
+// site 與 release 的 checkout 與確認 main 在被呼叫的 deploy-web.yml 與 release-component.yml 裡，由各自的測試檢查。
 func TestWebCDOnlyRunsForMainPushes(t *testing.T) {
 	workflow, steps := loadWebCD(t)
 	for _, jobName := range webCDJobs {
@@ -513,7 +512,7 @@ func TestWebCDOnlyRunsForMainPushes(t *testing.T) {
 	requireMainCommitVerified(t, webCDVersionJob, steps[webCDVersionJob], true)
 }
 
-// spectra-scenario: delivery-pipelines / Refuse to deploy GitHub Pages with a version check from an earlier attempt
+// spectra-scenario: delivery-pipelines / Refuse to deploy the website with a version check from an earlier attempt
 // TestWebCDVersionJobSettings 確認 version job 的設定：在 ubuntu-latest 執行 (不必開 macOS runner)，permissions 只有 contents: read，不使用 environment，
 // 輸出剛好是 webCDVersionOutputs 的五個 (skip、tag、version 取自版號步驟，deploy_content_paths 取自 Declare deployed content 步驟，run_attempt 取自 github.run_attempt)；
 // 這個 job 只讀 repo：不引用任何 secret，不安裝套件 (不呼叫 checkout 以外的 action，也不執行套件管理工具)，不執行 repo 裡的程式；
@@ -723,7 +722,7 @@ func TestWebCDDeclaresDeployedContent(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Refuse a web version that cannot be read consistently
 // TestWebCDCrossChecksVersionWithNode 確認 Cross-check web version with Node.js 步驟：
-//   - 位置在版號步驟 (Extract version and check release tag) 之後、部署內容的比對之前，而且 pages 只在 version job 成功之後才建置 (見 TestWebCDPagesJobCallsDeployPages)，所以它失敗時不建置網站；
+//   - 位置在版號步驟 (Extract version and check release tag) 之後、部署內容的比對之前，而且 site 只在 version job 成功之後才建置 (見 TestWebCDSiteJobCallsDeployWeb)，所以它失敗時不建置網站；
 //   - 是沒有 if、沒有 continue-on-error 的 run 步驟，每次都執行；
 //   - 只用一個 node -e (直接執行一段程式文字，不執行 repo 裡的檔案) 讀 apps/web/package.json 的 version，env 取版號步驟輸出的版號 (sed 讀到的值) 來比對，
 //     腳本裡不展開任何 ${{ }} 運算式；
@@ -780,10 +779,10 @@ func TestWebCDCrossChecksVersionWithNode(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Keep the released site when the web version is unchanged
-// TestWebCDSkipsPagesAndReleaseWhenVersionIsReleased 確認版號已有 tag 時，Web CD 成功結束而且不建置、不部署、不建立 tag 或 Release：
+// TestWebCDSkipsSiteAndReleaseWhenVersionIsReleased 確認版號已有 tag 時，Web CD 成功結束而且不建置、不部署、不建立 tag 或 Release：
 // version job 的 skip 輸出取自版號步驟 (tag 已存在時版號步驟輸出 skip=true，on_tag_exists 是 skip 所以不失敗)，
-// pages 與 release 的 if 都帶 webCDSkipClause (skip 是 false 才執行)，沒有 || 可以繞過；版號步驟的 ON_TAG_EXISTS 是 skip。
-func TestWebCDSkipsPagesAndReleaseWhenVersionIsReleased(t *testing.T) {
+// site 與 release 的 if 都帶 webCDSkipClause (skip 是 false 才執行)，沒有 || 可以繞過；版號步驟的 ON_TAG_EXISTS 是 skip。
+func TestWebCDSkipsSiteAndReleaseWhenVersionIsReleased(t *testing.T) {
 	workflow, steps := loadWebCD(t)
 
 	if got, _ := textAt(mustJob(t, workflow, webCDVersionJob), "outputs", "skip"); got != webCDVersionOutputs["skip"] {
@@ -793,7 +792,7 @@ func TestWebCDSkipsPagesAndReleaseWhenVersionIsReleased(t *testing.T) {
 	if got := extract.Env["ON_TAG_EXISTS"]; got != webCDLiteralEnv["ON_TAG_EXISTS"] {
 		t.Errorf("步驟 %q 的 ON_TAG_EXISTS 必須是 %q (tag 已存在時略過而不是失敗)，實際是 %q", webCDExtractStepName, webCDLiteralEnv["ON_TAG_EXISTS"], got)
 	}
-	for _, jobName := range []string{webCDPagesJob, webCDReleaseJob} {
+	for _, jobName := range []string{webCDSiteJob, webCDReleaseJob} {
 		expression, has := textAt(mustJob(t, workflow, jobName), "if")
 		if !has {
 			t.Errorf("job %s 沒有 if 條件，tag 已存在時也會建置、部署或發版", jobName)
@@ -810,56 +809,56 @@ func TestWebCDSkipsPagesAndReleaseWhenVersionIsReleased(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Release a new web version
 // spectra-scenario: delivery-pipelines / Refuse a web version that cannot be read consistently
-// spectra-scenario: delivery-pipelines / Refuse to deploy GitHub Pages with a version check from an earlier attempt
-// TestWebCDPagesJobCallsDeployPages 確認 pages job 以 ./.github/workflows/deploy-pages.yml 呼叫部署 GitHub Pages 的 reusable workflow，而且只是呼叫：
-//   - 只依賴 version job (版號讀不出來、Node.js 比對不同或 tag 已存在時，version 失敗或 skip 是 true，pages 不會建置網站)；
-//   - 沒有 runs-on、steps、environment、timeout-minutes 與 continue-on-error；with 剛好是 webCDPagesCallWith 的一個輸入 version_run_attempt (取自 version job 的輸出 run_attempt，
-//     deploy-pages.yml 用它拒絕沿用較早一次執行的版號關卡)，而且是 deploy-pages.yml 宣告過的必填輸入；
-//   - permissions 剛好是 webCDPagesPermissions 的四個 (contents: read、packages: read、pages: write、id-token: write)，
-//     這是被呼叫的 build 與 deploy 兩個 job 需要的最大權限，權限只能沿呼叫鏈維持或縮小；
-//   - secret 以指名方式逐一傳入，剛好是 VITE_API_BASE_URL 與 VITE_API_STAGE，每個都是同名的 ${{ secrets.<名稱> }}，不使用 secrets: inherit，
-//     而且 job 沒有引用其他 secret (LKAI_* 金鑰與帳號 ID 不會交給建置網站的程式)。
+// spectra-scenario: delivery-pipelines / Refuse to deploy the website with a version check from an earlier attempt
+// TestWebCDSiteJobCallsDeployWeb 確認 site job 以 ./.github/workflows/deploy-web.yml 呼叫發布網站的 reusable workflow，而且只是呼叫：
+//   - 只依賴 version job (版號讀不出來、Node.js 比對不同或 tag 已存在時，version 失敗或 skip 是 true，site 不會建置網站)；
+//   - 沒有 runs-on、steps、environment、timeout-minutes 與 continue-on-error；with 剛好是 webCDSiteCallWith 的一個輸入 version_run_attempt (取自 version job 的輸出 run_attempt，
+//     deploy-web.yml 用它拒絕沿用較早一次執行的版號關卡)，而且是 deploy-web.yml 宣告過的必填輸入；
+//   - permissions 剛好是 webCDSitePermissions 的三個 (contents: read、packages: read、id-token: write)，
+//     這是被呼叫的 build 與 publish 兩個 job 需要的最大權限，權限只能沿呼叫鏈維持或縮小；
+//   - secret 以指名方式逐一傳入，剛好是 AWS_ACCOUNT_ID，是同名的 ${{ secrets.<名稱> }}，不使用 secrets: inherit，
+//     而且 job 沒有引用其他 secret (例如 LKAI_* 金鑰)。
 //
-// deploy-pages.yml 的介面、觸發、步驟與各 job 的權限不在這裡檢查，由 deploy_pages_test.go 檢查。
-func TestWebCDPagesJobCallsDeployPages(t *testing.T) {
+// deploy-web.yml 的介面、觸發、步驟與各 job 的權限不在這裡檢查，由 deploy_web_test.go 檢查。
+func TestWebCDSiteJobCallsDeployWeb(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCDFile)
-	pages := loadWorkflowFile(t, deployPagesFile)
-	job := mustJob(t, workflow, webCDPagesJob)
+	deployWeb := loadWorkflowFile(t, deployWebFile)
+	job := mustJob(t, workflow, webCDSiteJob)
 
-	given := requireReusableCall(t, workflow, webCDPagesJob, deployPagesFile, pages)
-	if !maps.Equal(given, webCDPagesCallWith) {
-		t.Errorf("pages job 的 with 必須剛好是 %v (版號關卡這次是第幾次執行，取自 version job 的輸出；deploy-pages.yml 拿它和自己這次的執行次數比對，不同就不建置也不部署)，實際是 %v", webCDPagesCallWith, given)
+	given := requireReusableCall(t, workflow, webCDSiteJob, deployWebFile, deployWeb)
+	if !maps.Equal(given, webCDSiteCallWith) {
+		t.Errorf("site job 的 with 必須剛好是 %v (版號關卡這次是第幾次執行，取自 version job 的輸出；deploy-web.yml 拿它和自己這次的執行次數比對，不同就不建置也不部署)，實際是 %v", webCDSiteCallWith, given)
 	}
-	webCDRequireCallOnly(t, job, webCDPagesJob)
+	webCDRequireCallOnly(t, job, webCDSiteJob)
 
-	if needs := jobNeeds(t, job, webCDPagesJob); !slices.Equal(needs, []string{webCDVersionJob}) {
-		t.Errorf("pages job 必須只依賴 %s (取得 skip，版號關卡失敗時不建置)，實際的 needs 是 %q", webCDVersionJob, needs)
+	if needs := jobNeeds(t, job, webCDSiteJob); !slices.Equal(needs, []string{webCDVersionJob}) {
+		t.Errorf("site job 必須只依賴 %s (取得 skip，版號關卡失敗時不建置)，實際的 needs 是 %q", webCDVersionJob, needs)
 	}
-	if grants, present := permissionsOf(t, job, webCDPagesJob); !present || !maps.Equal(grants, webCDPagesPermissions) {
-		t.Errorf("pages job 的 permissions 必須剛好是 %v (被呼叫的 build 與 deploy 兩個 job 需要的最大權限)，實際是 %v (有寫 permissions：%v)", webCDPagesPermissions, grants, present)
+	if grants, present := permissionsOf(t, job, webCDSiteJob); !present || !maps.Equal(grants, webCDSitePermissions) {
+		t.Errorf("site job 的 permissions 必須剛好是 %v (被呼叫的 build 與 publish 兩個 job 需要的最大權限)，實際是 %v (有寫 permissions：%v)", webCDSitePermissions, grants, present)
 	}
-	webCDRequireNamedSecrets(t, job, webCDPagesJob, webCDPagesSecrets)
+	webCDRequireNamedSecrets(t, job, webCDSiteJob, webCDSiteSecrets)
 }
 
 // spectra-scenario: delivery-pipelines / Release a new web version
-// spectra-scenario: delivery-pipelines / Do not release after a failed GitHub Pages deployment
+// spectra-scenario: delivery-pipelines / Do not release after a failed website deployment
 // spectra-scenario: delivery-pipelines / Release from a push to main
-// TestWebCDReleasesAfterPages 確認 tag 與 Release 只在 GitHub Pages 部署成功之後才建立：
-// release job 依賴 version 與 pages 兩個 job (pages 失敗或被略過時 release 不會執行)，if 沒有 always()、failure()、cancelled() 這類會繞過「前一個 job 失敗就不執行」的狀態函式，
-// 也沒有 || 可以繞過條件；pages job 的 if 也一樣。tag 與版號取自 version job 的輸出，所以 tag 打在 version job 讀到的版號上 (web-v<版號>，見 TestWebCDVersionStepsAreIdentical)；
+// TestWebCDReleasesAfterSite 確認 tag 與 Release 只在網站部署成功之後才建立：
+// release job 依賴 version 與 site 兩個 job (site 失敗或被略過時 release 不會執行)，if 沒有 always()、failure()、cancelled() 這類會繞過「前一個 job 失敗就不執行」的狀態函式，
+// 也沒有 || 可以繞過條件；site job 的 if 也一樣。tag 與版號取自 version job 的輸出，所以 tag 打在 version job 讀到的版號上 (web-v<版號>，見 TestWebCDVersionStepsAreIdentical)；
 // 建立 tag 與 Release 的步驟在 release-component.yml，release job 只傳入這些值 (見 TestWebCDReleaseJobCallsReleaseComponent)。
-func TestWebCDReleasesAfterPages(t *testing.T) {
+func TestWebCDReleasesAfterSite(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCDFile)
 
 	release := mustJob(t, workflow, webCDReleaseJob)
-	if got, want := slices.Sorted(slices.Values(jobNeeds(t, release, webCDReleaseJob))), []string{webCDPagesJob, webCDVersionJob}; !slices.Equal(got, want) {
-		t.Errorf("release job 必須依賴 %q (pages 成功之後才建立 tag 與 Release)，實際的 needs 是 %q", want, got)
+	if got, want := slices.Sorted(slices.Values(jobNeeds(t, release, webCDReleaseJob))), []string{webCDSiteJob, webCDVersionJob}; !slices.Equal(got, want) {
+		t.Errorf("release job 必須依賴 %q (site 成功之後才建立 tag 與 Release)，實際的 needs 是 %q", want, got)
 	}
-	for _, jobName := range []string{webCDPagesJob, webCDReleaseJob} {
+	for _, jobName := range []string{webCDSiteJob, webCDReleaseJob} {
 		expression, _ := textAt(mustJob(t, workflow, jobName), "if")
 		for _, function := range statusFunctions {
 			if strings.Contains(expression, function) {
-				t.Errorf("job %s 的 if 使用了 %s：前一個 job 失敗時它仍可能執行，GitHub Pages 部署失敗後還是會建立 tag 與 Release", jobName, function)
+				t.Errorf("job %s 的 if 使用了 %s：前一個 job 失敗時它仍可能執行，網站部署失敗後還是會建立 tag 與 Release", jobName, function)
 			}
 		}
 		if strings.Contains(expression, "||") {
@@ -869,15 +868,15 @@ func TestWebCDReleasesAfterPages(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Release from a push to main
-// spectra-scenario: delivery-pipelines / Do not create the release when main changed during the deployment / A page fix merged during the GitHub Pages deployment
+// spectra-scenario: delivery-pipelines / Do not create the release when main changed during the deployment / A page fix merged during the website deployment
 // TestWebCDReleaseJobCallsReleaseComponent 確認 release job 以 ./.github/workflows/release-component.yml 呼叫共用的發版流程，而且只是呼叫：
 //   - 沒有 runs-on、steps、environment、timeout-minutes 與 continue-on-error；Web CD 不再直接使用 ./.github/actions 底下的本地 action (發版的步驟都在 release-component.yml)；
 //   - with 剛好是 webCDReleaseCallWith 的九個輸入，逐值比對 design 的表：component_name 是 Web、tag_prefix 是 web-v、release_notes_paths 是 apps/web、
 //     version_file 是 apps/web/package.json、version_format 是 package-json (release-component.yml 不檢查後兩者與 release_notes_paths 的格式，由這裡確認)，
-//     tag、version、deploy_content_paths 取自 version job 的輸出，deploy_run_attempt 取自 pages job 的輸出 run_attempt
+//     tag、version、deploy_content_paths 取自 version job 的輸出，deploy_run_attempt 取自 site job 的輸出 run_attempt
 //     (只重跑 release 時，發版流程靠它判斷同一版號之後有沒有較新的部署)；
 //   - secret 以指名方式逐一傳入，剛好是四個 LKAI_*，每個都是同名的 ${{ secrets.<名稱> }}，不使用 secrets: inherit，
-//     而且 job 沒有引用其他 secret (建置網站用的 VITE_* secret 不會交給發版流程)；
+//     而且 job 沒有引用其他 secret (帳號 ID 不會交給發版流程)；
 //   - permissions 只有 contents: write (推送 tag 與建立 Release)，沒有 id-token。
 func TestWebCDReleaseJobCallsReleaseComponent(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCDFile)
@@ -913,14 +912,14 @@ func TestWebCDReleaseJobCallsReleaseComponent(t *testing.T) {
 }
 
 // TestWebCDJobsUseOnlyTheirOwnSecrets 確認每個 job 引用的 secret 剛好是自己需要的 (最小權限)：
-// version 不引用任何 secret，pages 只引用 VITE_API_BASE_URL 與 VITE_API_STAGE，release 只引用四個 LKAI_*；
-// 整個 workflow 沒有 secrets: inherit。這是安全看守：建置網站的程式拿不到發版金鑰，發版流程拿不到建置用的 secret，版號關卡拿不到任何 secret。
+// version 不引用任何 secret，site 只引用 AWS_ACCOUNT_ID，release 只引用四個 LKAI_*；
+// 整個 workflow 沒有 secrets: inherit。這是安全看守：發布網站的流程拿不到發版金鑰，發版流程拿不到帳號 ID，版號關卡拿不到任何 secret。
 func TestWebCDJobsUseOnlyTheirOwnSecrets(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCDFile)
 	// allowed 是每個 job 可以引用的 secret 名稱
 	allowed := map[string][]string{
 		webCDVersionJob: nil,
-		webCDPagesJob:   webCDPagesSecrets,
+		webCDSiteJob:    webCDSiteSecrets,
 		webCDReleaseJob: webCDReleaseSecrets,
 	}
 	for _, jobName := range webCDJobs {

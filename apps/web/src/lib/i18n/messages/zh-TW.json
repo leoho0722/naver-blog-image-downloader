@@ -127,7 +127,7 @@
         "id": "thirdParty",
         "title": "第三方服務",
         "body": [
-          "AWS Lambda + S3（Amazon Web Services, Inc.）：後端打包流程與圖片 ZIP 的暫存，由本專案維運者管理。",
+          "AWS Lambda + S3 + Amazon CloudFront（Amazon Web Services, Inc.）：後端打包流程與圖片 ZIP 的暫存；網站與 API 經由 Amazon CloudFront 提供。由本專案維運者管理。",
           "Naver：使用者所提供的網址指向 Naver Blog。使用者有責任確認其使用情境符合 Naver 服務條款。本專案僅提供技術工具，不對抓取行為背書，亦未與 Naver 建立商業或授權關係。",
           "Anthropic：僅在您開啟「使用 AI 解析」時使用，用來判斷文章中哪些圖片是內容照片；送出的內容詳見「本專案蒐集哪些資料」，未開啟時不會呼叫 Anthropic。Anthropic 依其商業服務條款（Commercial Terms of Service）與資料處理附約（Data Processing Addendum）處理收到的資料，詳見「跨境資料傳輸」。"
         ]
@@ -136,7 +136,8 @@
         "id": "dataTransfer",
         "title": "跨境資料傳輸",
         "body": [
-          "本專案後端的打包流程於維運者選定的 AWS 區域中執行；除此之外，本專案不會將使用者資料移轉至其他地區或第三方，唯一的例外是您自行開啟「使用 AI 解析」時，會把「本專案蒐集哪些資料」所述的文字特徵傳送給第三方服務 Anthropic 處理（未開啟時不會傳送）。",
+          "網站與 API 經由 Amazon CloudFront 提供：您的請求會先經過離您較近的 CloudFront 節點，節點可能不在後端所在的 AWS 區域；擷取與打包仍在維運者選定的 AWS 區域中執行。",
+          "除此之外，本專案不會將使用者資料移轉至其他地區或第三方，唯一的例外是您自行開啟「使用 AI 解析」時，會把「本專案蒐集哪些資料」所述的文字特徵傳送給第三方服務 Anthropic 處理（未開啟時不會傳送）。",
           "您開啟「使用 AI 解析」時，傳送給 Anthropic 的內容可能在 EU/EEA 以外的地區（包括美國）處理。對於 EU/EEA 使用者，這部分的跨境傳輸以 Anthropic 資料處理附約（Data Processing Addendum）所納入的 Standard Contractual Clauses（SCC）作為 GDPR 第 46 條下的適當保障措施；該附約是 Anthropic 商業服務條款（Commercial Terms of Service）的一部分，全文見 https://www.anthropic.com/legal/data-processing-addendum 。",
           "對於 EU/EEA 使用者，AWS 部分的跨境傳輸依循 Amazon Web Services 公布之 Standard Contractual Clauses（SCC）作為 GDPR 第 46 條下的適當保障措施；對一般使用者而言，繼續使用本產品即表示知悉前述傳輸。"
         ]

@@ -83,14 +83,14 @@ jobs:
 
       - name: Run tests
         env:
-          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
-          VITE_API_STAGE: ${{ secrets.VITE_API_STAGE }}
+          # 和正式建置（deploy-web.yml）相同：API 在網站自己的網域
+          VITE_API_BASE_URL: /
         run: pnpm test
 
       - name: Build
         env:
-          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
-          VITE_API_STAGE: ${{ secrets.VITE_API_STAGE }}
+          # 和正式建置（deploy-web.yml）相同：API 在網站自己的網域
+          VITE_API_BASE_URL: /
         run: pnpm build
 
       # 格式不符時先不讓 job 失敗，由最後一步失敗；結果也經由 job 的輸出交給 format-autofix

@@ -127,7 +127,7 @@
         "id": "thirdParty",
         "title": "제3자 서비스",
         "body": [
-          "AWS Lambda + S3(Amazon Web Services, Inc.): 백엔드 패키징 파이프라인과 ZIP 파일 임시 보관. 프로젝트 운영자가 관리합니다.",
+          "AWS Lambda + S3 + Amazon CloudFront(Amazon Web Services, Inc.): 백엔드 패키징 파이프라인과 ZIP 파일 임시 보관. 웹사이트와 API는 Amazon CloudFront를 통해 제공됩니다. 프로젝트 운영자가 관리합니다.",
           "Naver: 사용자가 입력한 URL은 Naver Blog를 가리킵니다. 해당 이용이 Naver의 이용약관에 부합하는지는 사용자 본인이 확인해야 합니다. 본 프로젝트는 기술적 도구만을 제공할 뿐, 특정 이용을 권장하지 않으며 Naver와 어떠한 상업적 또는 라이선스 관계도 없습니다.",
           "Anthropic: \"AI로 사진 분석\"을 켠 경우에만 사용되며, 기사 속 어떤 이미지가 본문 사진인지 판단하는 데 쓰입니다. 전송되는 내용은 \"본 프로젝트가 수집하는 데이터\"를 참조하시기 바랍니다. 옵션을 끄면 Anthropic을 호출하지 않습니다. Anthropic은 전달받은 데이터를 상용 서비스 약관(Commercial Terms of Service)과 데이터 처리 부록(Data Processing Addendum)에 따라 처리합니다. 자세한 내용은 \"개인정보의 국외 이전\"을 참조하시기 바랍니다."
         ]
@@ -136,7 +136,8 @@
         "id": "dataTransfer",
         "title": "개인정보의 국외 이전",
         "body": [
-          "백엔드 패키징 파이프라인은 프로젝트 운영자가 선택한 AWS 리전에서 실행됩니다. 그 외에 본 프로젝트가 사용자 데이터를 다른 지역이나 제3자에게 이전하는 일은 없으며, 유일한 예외는 사용자가 직접 \"AI로 사진 분석\"을 켠 경우 \"본 프로젝트가 수집하는 데이터\"에 설명한 텍스트 특징이 제3자 서비스인 Anthropic으로 전송되어 처리되는 것입니다(옵션을 끄면 전송되지 않습니다).",
+          "웹사이트와 API는 Amazon CloudFront를 통해 제공됩니다. 사용자의 요청은 먼저 가까운 CloudFront 엣지 로케이션을 거칩니다. 이 엣지 로케이션은 백엔드가 있는 AWS 리전 밖에 있을 수 있습니다. 수집과 패키징은 계속 프로젝트 운영자가 선택한 AWS 리전에서 실행됩니다.",
+          "그 외에 본 프로젝트가 사용자 데이터를 다른 지역이나 제3자에게 이전하는 일은 없으며, 유일한 예외는 사용자가 직접 \"AI로 사진 분석\"을 켠 경우 \"본 프로젝트가 수집하는 데이터\"에 설명한 텍스트 특징이 제3자 서비스인 Anthropic으로 전송되어 처리되는 것입니다(옵션을 끄면 전송되지 않습니다).",
           "\"AI로 사진 분석\"을 켠 경우 Anthropic으로 전송되는 내용은 EU/EEA 이외의 지역(미국 포함)에서 처리될 수 있습니다. EU 또는 EEA 거주 사용자의 경우, 이 국외 이전은 Anthropic의 데이터 처리 부록(Data Processing Addendum)에 포함된 Standard Contractual Clauses(SCC)를 GDPR 제46조에 따른 적절한 보호조치로 삼습니다. 해당 부록은 Anthropic 상용 서비스 약관(Commercial Terms of Service)의 일부이며, 전문은 https://www.anthropic.com/legal/data-processing-addendum 에서 확인하실 수 있습니다.",
           "EU 또는 EEA 거주 사용자의 경우, AWS 관련 국외 이전은 Amazon Web Services가 공표한 Standard Contractual Clauses(SCC)를 GDPR 제46조에 따른 적절한 보호조치로 삼습니다. 그 외 사용자는 본 제품을 지속적으로 이용함으로써 위 이전을 인지한 것으로 간주됩니다."
         ]

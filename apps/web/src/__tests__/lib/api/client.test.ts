@@ -928,7 +928,7 @@ describe("apiPost", () => {
     await apiPost("/api/test", { blog_url: ARTICLE_URL });
 
     const [input, init] = fetchSpy.mock.calls[0];
-    expect(new URL(String(input)).pathname.endsWith("/api/test")).toBe(true);
+    expect(input).toBe(`${API_BASE_URL}/api/test`);
     expect(init?.method).toBe("POST");
     expect(JSON.parse(String(init?.body))).toEqual({ blog_url: ARTICLE_URL });
     const headers = new Headers(init?.headers);
@@ -1026,8 +1026,7 @@ describe("apiGet", () => {
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const [input, init] = fetchSpy.mock.calls[0];
-    const path = new URL(String(input)).pathname;
-    expect(path.endsWith("/api/jobs/abc")).toBe(true);
+    expect(input).toBe(`${API_BASE_URL}/api/jobs/abc`);
     expect(init?.method).toBe("GET");
     expect(init?.body).toBeUndefined();
     const headers = new Headers(init?.headers);
