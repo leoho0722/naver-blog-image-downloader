@@ -819,7 +819,7 @@ workflow 層級權限是 `{}`，各 job 只宣告自己需要的權限，三個 
 - 重跑只適用版號還沒有 tag 的 run：tag 已存在時（例如 `release` 已成功），重跑會因 tag 已存在而略過，不會部署任何東西，所以**不能當成回復方式**。已經上線的網站要再修正（包含回復成舊內容）時，修正後 bump 版號，經 PR 合併，由 Web CD 部署。
 - 接線錯誤（例如漏傳 secret、輸入名稱打錯）：重跑沿用原本那次執行的 workflow 檔（巢狀呼叫的 `./.github/workflows/...` 也取自同一個 commit），把修正合併到 `main` 之後重跑舊的 run 仍會用錯誤的接線，要讓含修正的 commit 觸發新的 Web CD run。Web CD 由 Web CI 觸發，而 Web CI 只在 `apps/web/**`、`contracts/job/**` 或 `web-ci.yml` 變動時執行，所以只改 `web-cd.yml`、`deploy-web.yml` 或 `release-component.yml` 的修正，合併後不會自動觸發 Web CD：要在同一個 PR 一併放進會觸發 Web CI 的變動（例如 bump 版號），或等下一個改到 `apps/web/**` 或 `contracts/job/**` 的 commit 合併，它的 Web CD run 才會載入修正。版號還沒有 tag 時不必再 bump，新的 run 照常通過版號關卡、部署並建立 tag；`release` 失敗而網站已更新的情況，新的 run 會以修正 commit 再部署一次相同的網站內容，tag 建在修正 commit 上。
 
-**網站主機的切換已在 2026-12-25 完成**：Web 1.13.0 是第一個發布到 S3 的版本，`naver-blog.leoho.app` 的 CNAME 已從 GitHub Pages 改成 CloudFront distribution 的網域（Cloudflare 的 **Proxy status 是 DNS only**）。GitHub Pages 與它的自訂網域設定已停用，舊網址顯示 GitHub 的 404 頁面，不會轉址；repo secret `VITE_API_BASE_URL` 與 `VITE_API_STAGE` 也已刪除。切換的步驟與驗證結果見 `openspec/changes/archive/` 的 `02-serve-web-and-api-from-cloudfront`。
+**網站主機的切換已在 2026-12-25 完成**：Web 1.13.0 是第一個發布到 S3 的版本，`naver-blog.leoho.app` 的 CNAME 已從 GitHub Pages 改成 CloudFront distribution 的網域（Cloudflare 的 **Proxy status 是 DNS only**）。GitHub Pages 與它的自訂網域設定已停用，舊網址顯示 GitHub 的 404 頁面，不會轉址；repo secret `VITE_API_BASE_URL` 與 `VITE_API_STAGE` 也已刪除。切換的步驟與驗證結果見 `openspec/changes/archive/2026-12-25-02-serve-web-and-api-from-cloudfront/`。
 
 - **不能靠改 DNS 退回**：GitHub Pages 上已經沒有網站。修正或還原程式後 bump 版號，由 Web CD 重新部署（最早可以還原到哪一版，見「回復的下限」）。
 - **不要重跑任何舊的 Deploy Pages run**（改由 Web CD 部署之前、由 push 觸發的那些）：GitHub Pages 已停用，而且它們的 workflow 檔是舊的，不經過版號關卡。
