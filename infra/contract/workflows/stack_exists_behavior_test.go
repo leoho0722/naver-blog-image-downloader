@@ -156,7 +156,7 @@ func requireStackExistsResult(t *testing.T, bash string, check stepView, stepEnv
 // spectra-scenario: delivery-pipelines / 正式 stack 不存在時不部署 / photo storage stack 的狀態
 // TestDeployComponentWorkflowRequiresExistingStacks 確認三條後端發版線共用的 deploy job 在登入 ECR、推送映像與更新任何 stack 之前，
 // 先確認清單裡的每個正式 stack 都存在：全部存在時成功；任何一個不存在、讀不到狀態，或只有變更集 (REVIEW_IN_PROGRESS) 時失敗。
-// 清單使用 Platform CD 呼叫端真正傳入的兩個 stack。步驟失敗時 deploy job 失敗，release job 就不會建立 tag 與 Release。
+// 清單使用 Platform CD 呼叫端真正傳入的三個 stack。步驟失敗時 deploy job 失敗，release job 就不會建立 tag 與 Release。
 func TestDeployComponentWorkflowRequiresExistingStacks(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {
@@ -166,16 +166,21 @@ func TestDeployComponentWorkflowRequiresExistingStacks(t *testing.T) {
 	check := mustStepByName(t, steps["deploy"], "deploy", productionStacksCheckStepName)
 	requireStackCheckBeforeChanges(t, steps["deploy"], check)
 
-	// 兩個 stack 的名稱，依清單的順序
-	storage, gateway := platformPhotoStorageStackName, platformAPIGatewayStackName
+	// 三個 stack 的名稱，依清單的順序
+	storage, gateway, hosting := platformPhotoStorageStackName, platformAPIGatewayStackName, platformWebHostingStackName
+	// statuses 回傳指定 photo-storage 狀態、另外兩個 stack 都存在時的狀態
+	statuses := func(storageStatus string) map[string]string {
+		return map[string]string{storage: storageStatus, gateway: "UPDATE_COMPLETE", hosting: "CREATE_COMPLETE"}
+	}
 	cases := []stackExistsCase{
-		{"both_exist", map[string]string{storage: "UPDATE_COMPLETE", gateway: "UPDATE_COMPLETE"}, []string{storage, gateway}, ""},
-		{"photo_storage_was_imported", map[string]string{storage: "IMPORT_COMPLETE", gateway: "UPDATE_COMPLETE"}, []string{storage, gateway}, ""},
-		{"photo_storage_missing", map[string]string{gateway: "UPDATE_COMPLETE"}, []string{storage}, storage},
-		{"photo_storage_only_has_change_set", map[string]string{storage: "REVIEW_IN_PROGRESS", gateway: "UPDATE_COMPLETE"}, []string{storage}, storage},
-		{"photo_storage_status_is_empty", map[string]string{storage: "", gateway: "UPDATE_COMPLETE"}, []string{storage}, storage},
-		{"photo_storage_has_no_status", map[string]string{storage: "None", gateway: "UPDATE_COMPLETE"}, []string{storage}, storage},
-		{"api_gateway_missing", map[string]string{storage: "UPDATE_COMPLETE"}, []string{storage, gateway}, gateway},
+		{"all_exist", statuses("UPDATE_COMPLETE"), []string{storage, gateway, hosting}, ""},
+		{"photo_storage_was_imported", statuses("IMPORT_COMPLETE"), []string{storage, gateway, hosting}, ""},
+		{"photo_storage_missing", map[string]string{gateway: "UPDATE_COMPLETE", hosting: "CREATE_COMPLETE"}, []string{storage}, storage},
+		{"photo_storage_only_has_change_set", statuses("REVIEW_IN_PROGRESS"), []string{storage}, storage},
+		{"photo_storage_status_is_empty", statuses(""), []string{storage}, storage},
+		{"photo_storage_has_no_status", statuses("None"), []string{storage}, storage},
+		{"api_gateway_missing", map[string]string{storage: "UPDATE_COMPLETE", hosting: "CREATE_COMPLETE"}, []string{storage, gateway}, gateway},
+		{"web_hosting_missing", map[string]string{storage: "UPDATE_COMPLETE", gateway: "UPDATE_COMPLETE"}, []string{storage, gateway, hosting}, hosting},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

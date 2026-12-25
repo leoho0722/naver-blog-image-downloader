@@ -146,7 +146,7 @@ var (
 			"apps/backend-go/testdata/sample.json",
 		),
 	}
-	// contentPlatform 是 Platform CD 的測試資料 (沒有映像，部署內容只有兩個 stack 的模板與正式參數檔)。
+	// contentPlatform 是 Platform CD 的測試資料 (沒有映像，部署內容只有三個 stack 的模板與正式參數檔)。
 	// 部署內容之外的檔案有：兩個測試環境的參數檔。
 	contentPlatform = contentLine{
 		name:          "platform",
@@ -159,6 +159,8 @@ var (
 			platformPhotoStorageParameterFile,
 			platformAPIGatewayTemplate,
 			platformAPIGatewayParameterFile,
+			platformWebHostingTemplate,
+			platformWebHostingParameterFile,
 			platformPhotoStorageTestParameterFile,
 			platformAPIGatewayTestParameterFile,
 		),
@@ -784,7 +786,7 @@ func TestContentWarnStaysQuietForContractOnlyChange(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Skip an unchanged platform version
 // TestContentWarnForSkippedPlatformVersion 以略過步驟實際執行「平台版號已經有 platform-v tag，之後的 commit 只改了 infra/params/prod-api-gateway.json」：
-// 既有的 Report skipped release 步驟照舊輸出 notice (只有 infra/params/prod-api-gateway.json 有 1 個 commit 的變更，兩份平台模板與 infra/params/prod-photo-storage.json 沒有變更)，
+// 既有的 Report skipped release 步驟照舊輸出 notice (只有 infra/params/prod-api-gateway.json 有 1 個 commit 的變更，其他五個路徑沒有變更)，
 // 新的提醒步驟結束碼 0、輸出一行 ::warning:: 並寫出 platform-v1.0.0，再列出 infra/params/prod-api-gateway.json。
 func TestContentWarnForSkippedPlatformVersion(t *testing.T) {
 	tools := requireScriptTools(t)

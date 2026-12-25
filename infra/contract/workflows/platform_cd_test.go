@@ -15,7 +15,7 @@ import (
 // Platform CD 和 Backend CD、Backend Go CD 一樣由兩個檔案組成，這個檔案的測試依下面的分工檢查：
 //   - platform-cd.yml 是呼叫端：只有觸發條件 (workflow_run，接在 Platform CI 之後)、workflow 層級的權限與 concurrency、
 //     一個帶來源條件的呼叫 job，以及傳入平台元件的輸入與 secret。它不傳三個映像輸入 (dockerfile_path、build_context、ecr_repository)，
-//     所以不建置、不載入、不推送任何映像，只依序更新 prod-photo-storage 與 prod-api-gateway 兩個 stack。
+//     所以不建置、不載入、不推送任何映像，只依序更新 prod-photo-storage、prod-api-gateway 與 prod-web-hosting 三個 stack。
 //   - deploy-component.yml 是被呼叫的 reusable workflow，build 與 deploy 的步驟、輸入、secret 與權限的保護由 deploy_component_test.go 檢查；
 //     它的 release job 只剩呼叫 release-component.yml，發版的步驟與接線由 release_component_test.go 檢查；
 //     這個檔案只檢查平台這一邊傳進去的值、平台才有的設定 (沒有映像、版號已發布時略過、版號檔放在 infra/platform)；
@@ -48,8 +48,10 @@ const (
 	webTagPrefix = "web-v"
 	// platformPhotoStorageStackName 是 Platform CD 更新的第一個正式 stack：照片儲存桶，Python 函式的 stack 會匯入它匯出的儲存桶名稱。
 	platformPhotoStorageStackName = "prod-photo-storage"
-	// platformAPIGatewayStackName 是 Platform CD 更新的第二個 (最後一個) 正式 stack。
+	// platformAPIGatewayStackName 是 Platform CD 更新的第二個正式 stack。
 	platformAPIGatewayStackName = "prod-api-gateway"
+	// platformWebHostingStackName 是 Platform CD 更新的第三個 (最後一個) 正式 stack：網站主機。
+	platformWebHostingStackName = "prod-web-hosting"
 	// platformTemplateDirectory 是平台模板與版號檔所在的資料夾；Release Notes 與略過說明逐一列出裡面的檔案，不列整個資料夾。
 	platformTemplateDirectory = "infra/platform"
 	// platformPhotoStorageTemplate 是 prod-photo-storage 使用的照片儲存桶模板。
@@ -70,11 +72,12 @@ const (
 	platformWebHostingParameterFile = "infra/params/prod-web-hosting.json"
 )
 
-// platformCDProductionStacks 是 Platform CD 更新的 stack 清單，順序就是更新順序：恰好兩個，第一個是 prod-photo-storage，第二個是 prod-api-gateway，
-// 兩個都不接收映像參數 (最後一個欄位是空字串)。photo-storage 排在前面，更新失敗時不會更新 API Gateway。
+// platformCDProductionStacks 是 Platform CD 更新的 stack 清單，順序就是更新順序：恰好三個，依序是 prod-photo-storage、prod-api-gateway 與 prod-web-hosting，
+// 三個都不接收映像參數 (最後一個欄位是空字串)。前面的 stack 更新失敗時，不會更新排在後面的 stack。
 var platformCDProductionStacks = []productionStack{
 	{platformPhotoStorageStackName, platformPhotoStorageTemplate, platformPhotoStorageParameterFile, ""},
 	{platformAPIGatewayStackName, platformAPIGatewayTemplate, platformAPIGatewayParameterFile, ""},
+	{platformWebHostingStackName, platformWebHostingTemplate, platformWebHostingParameterFile, ""},
 }
 
 // platformCDReleaseNotesPaths 是平台版本涵蓋的路徑：版號檔、三份平台模板、photo-storage 與 API Gateway 的正式與測試參數檔，以及網站主機的正式參數檔。
@@ -103,7 +106,7 @@ var platformCDSkipNoticePaths = []string{
 }
 
 // platformDeployContentPaths 是 Platform CD 的部署內容 (design 的表格)，也就是驗證輸入的步驟輸出的 deploy_content_paths：
-// 沒有映像，所以只有 stacks 每一行的模板與正式參數檔，依 stacks 的順序 (photo-storage 在前，API Gateway 在後)。
+// 沒有映像，所以只有 stacks 每一行的模板與正式參數檔，依 stacks 的順序 (photo-storage、API Gateway、網站主機)。
 var platformDeployContentPaths = []string{
 	// photo-storage 的模板
 	platformPhotoStorageTemplate,
@@ -113,6 +116,10 @@ var platformDeployContentPaths = []string{
 	platformAPIGatewayTemplate,
 	// API Gateway 的正式參數檔
 	platformAPIGatewayParameterFile,
+	// 網站主機的模板
+	platformWebHostingTemplate,
+	// 網站主機的正式參數檔
+	platformWebHostingParameterFile,
 }
 
 // platformCDInputNames 是 Platform CD 呼叫端傳給 reusable workflow 的輸入名稱，不多也不少：
@@ -292,7 +299,7 @@ func TestPlatformCDCallsReusableWorkflow(t *testing.T) {
 // spectra-scenario: delivery-pipelines / Release a platform version
 // TestPlatformCDCallerPassesPlatformInputs 確認呼叫端傳給 reusable workflow 的平台元件輸入，輸入的名稱剛好是 platformCDInputNames (不多也不少)：
 // 元件名稱 Platform (Release 標題是 Platform v<版號>)、版號檔 infra/platform/VERSION 以純文字方式讀取、tag 前綴 platform-v、區域、
-// 版號已發布時略過 (不是失敗)，依序更新 prod-photo-storage 與 prod-api-gateway 兩個 stack (各自的模板與正式參數檔，都不接收映像)，
+// 版號已發布時略過 (不是失敗)，依序更新 prod-photo-storage、prod-api-gateway 與 prod-web-hosting 三個 stack (各自的模板與正式參數檔，都不接收映像)，
 // Release Notes 涵蓋版號檔、三份平台模板、photo-storage 與 API Gateway 的正式與測試參數檔，以及網站主機的正式參數檔 (共九個)；而且這些檔案都真的存在。
 // 沒有 dockerfile_path、build_context、ecr_repository 三個映像輸入 (沒有映像，由 TestPlatformCDPassesNoImageInputs 檢查影響)。
 func TestPlatformCDCallerPassesPlatformInputs(t *testing.T) {
@@ -321,7 +328,7 @@ func TestPlatformCDCallerPassesPlatformInputs(t *testing.T) {
 		t.Errorf("呼叫端傳入的 stacks 不符規定：%s", problem)
 	}
 	if !slices.Equal(stacks, platformCDProductionStacks) {
-		t.Errorf("呼叫端必須依序只更新 %v (photo-storage 在前，兩者都用自己的模板與正式參數檔，不接收映像)，實際傳入的是 %v", platformCDProductionStacks, stacks)
+		t.Errorf("呼叫端必須依序只更新 %v (photo-storage 在前，每個都用自己的模板與正式參數檔，不接收映像)，實際傳入的是 %v", platformCDProductionStacks, stacks)
 	}
 
 	notes := inputLines(inputs["release_notes_paths"])
@@ -426,19 +433,19 @@ func TestPlatformImageInputProblems(t *testing.T) {
 
 // TestPlatformCDDoesNotUpdateFunctionStacks 確認 Platform CD 不更新 Python 與 Go 的函式 stack，也不碰函式的映像：
 // 呼叫端的任何文字都不含 photo-resources、ai-parser 與兩個函式的映像參數名稱 (PythonImageUri、GoImageUri)，
-// stacks 輸入恰好兩行，第一行是 prod-photo-storage，第二行是 prod-api-gateway，各自使用自己的模板，沒有任何 stack 接收映像參數。
+// stacks 輸入恰好三行，依序是 prod-photo-storage、prod-api-gateway 與 prod-web-hosting，各自使用自己的模板，沒有任何 stack 接收映像參數。
 func TestPlatformCDDoesNotUpdateFunctionStacks(t *testing.T) {
 	caller := loadPlatformCaller(t)
 	for _, text := range allTexts(caller.Document) {
 		lowered := strings.ToLower(text)
 		for _, forbidden := range []string{"photo-resources", "ai-parser", "aiparser", strings.ToLower(backendImageParameter), strings.ToLower(backendGoImageParameter)} {
 			if strings.Contains(lowered, forbidden) {
-				t.Errorf("Platform CD 不能提到 %s：平台發版只更新 photo-storage 與 API Gateway 的 stack，但出現了 %q", forbidden, redactDigits(text))
+				t.Errorf("Platform CD 不能提到 %s：平台發版只更新 photo-storage、API Gateway 與網站主機的 stack，但出現了 %q", forbidden, redactDigits(text))
 			}
 		}
 	}
 
-	// wantStacks 是預期的兩個 stack，依序是 photo-storage 與 API Gateway：stack 名稱與各自的模板
+	// wantStacks 是預期的三個 stack，依序是 photo-storage、API Gateway 與網站主機：stack 名稱與各自的模板
 	wantStacks := []struct {
 		// name 是預期的 stack 名稱。
 		name string
@@ -447,14 +454,15 @@ func TestPlatformCDDoesNotUpdateFunctionStacks(t *testing.T) {
 	}{
 		{platformPhotoStorageStackName, platformPhotoStorageTemplate},
 		{platformAPIGatewayStackName, platformAPIGatewayTemplate},
+		{platformWebHostingStackName, platformWebHostingTemplate},
 	}
 	lines := inputLines(platformCallerInputs(t)["stacks"])
 	if len(lines) != len(wantStacks) {
-		t.Fatalf("stacks 輸入必須恰好兩行 (第一行是 %s，第二行是 %s)，實際有 %d 行：%q", platformPhotoStorageStackName, platformAPIGatewayStackName, len(lines), lines)
+		t.Fatalf("stacks 輸入必須恰好三行 (依序是 %s、%s、%s)，實際有 %d 行：%q", platformPhotoStorageStackName, platformAPIGatewayStackName, platformWebHostingStackName, len(lines), lines)
 	}
 	stacks, _ := parseStackLinesWithImage(strings.Join(lines, "\n"), false)
 	if len(stacks) != len(wantStacks) {
-		t.Fatalf("stacks 輸入的兩行都必須符合格式，實際解析出 %d 個 stack：%v", len(stacks), stacks)
+		t.Fatalf("stacks 輸入的三行都必須符合格式，實際解析出 %d 個 stack：%v", len(stacks), stacks)
 	}
 	for i, want := range wantStacks {
 		if stacks[i].Name != want.name {
@@ -470,9 +478,9 @@ func TestPlatformCDDoesNotUpdateFunctionStacks(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Release a platform version
-// TestPlatformCDParameterFileMatchesTemplate 確認 Platform CD 傳入的每個正式參數檔 (photo-storage 與 API Gateway) 和各自的模板對得上 (比照 TestBackendCDParameterFilesMatchTemplates)：
+// TestPlatformCDParameterFileMatchesTemplate 確認 Platform CD 傳入的每個正式參數檔 (photo-storage、API Gateway 與網站主機) 和各自的模板對得上 (比照 TestBackendCDParameterFilesMatchTemplates)：
 // 參數檔存在、是正式環境 (Environment 是 prod)、每個參數都是模板宣告過的參數 (CloudFormation 才不會拒絕這次部署)；
-// 兩個函式的映像參數 (PythonImageUri、GoImageUri) 不在參數檔裡，模板也沒有宣告它們 (平台的兩個 stack 都不接收映像)。
+// 兩個函式的映像參數 (PythonImageUri、GoImageUri) 不在參數檔裡，模板也沒有宣告它們 (平台的三個 stack 都不接收映像)。
 func TestPlatformCDParameterFileMatchesTemplate(t *testing.T) {
 	stacks, _ := parseStackLinesWithImage(platformCallerInputs(t)["stacks"], false)
 	for _, stack := range stacks {
@@ -776,22 +784,25 @@ func TestPlatformChangesDoNotReachPythonReleaseLine(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Release a platform version
 // spectra-scenario: delivery-pipelines / Do not release the platform after a failed stack update
-// TestPlatformCDUpdatesPhotoStorageBeforeAPIGateway 確認 Platform CD 依序先更新 prod-photo-storage、再更新 prod-api-gateway，而且 photo-storage 失敗時沒有機會更新 API Gateway：
-// 呼叫端的 stacks 輸入恰好兩行，第一行是 prod-photo-storage (photo-storage 模板與它的正式參數檔)，第二行是 prod-api-gateway (API Gateway 模板與它的正式參數檔)，都不接收映像；
+// TestPlatformCDUpdatesStacksInOrder 確認 Platform CD 依序更新 prod-photo-storage、prod-api-gateway 與 prod-web-hosting，而且前面的 stack 失敗時沒有機會更新後面的 stack：
+// 呼叫端的 stacks 輸入恰好三行，依序是 prod-photo-storage、prod-api-gateway 與 prod-web-hosting (各自的模板與正式參數檔)，都不接收映像；
 // reusable workflow 以同一個步驟依清單的順序逐行更新 (done 3<<< "$STACKS" 讀入清單，迴圈裡只有一個 aws cloudformation deploy)，
 // 步驟以 set -euo pipefail 開頭而且沒有 continue-on-error、|| true 之類吞掉失敗的寫法，所以清單裡前面的 stack 更新失敗，整個步驟就失敗，後面的 stack 不會更新；
-// release 只依賴 deploy，兩個 stack 都更新成功才會建立 tag 與 Release。
-// (實際執行更新步驟、確認失敗時不會呼叫後面的 stack，由 TestPlatformCDStopsAfterFailedPhotoStorageUpdate 檢查。)
-func TestPlatformCDUpdatesPhotoStorageBeforeAPIGateway(t *testing.T) {
+// release 只依賴 deploy，三個 stack 都更新成功才會建立 tag 與 Release。
+// (實際執行更新步驟、確認失敗時不會呼叫後面的 stack，由 TestPlatformCDStopsAfterFailedStackUpdate 檢查。)
+func TestPlatformCDUpdatesStacksInOrder(t *testing.T) {
 	lines := inputLines(platformCallerInputs(t)["stacks"])
-	if len(lines) != 2 {
-		t.Fatalf("stacks 輸入必須恰好兩行 (第一行 %s，第二行 %s)，實際有 %d 行：%q", platformPhotoStorageStackName, platformAPIGatewayStackName, len(lines), lines)
+	if len(lines) != 3 {
+		t.Fatalf("stacks 輸入必須恰好三行 (依序是 %s、%s、%s)，實際有 %d 行：%q", platformPhotoStorageStackName, platformAPIGatewayStackName, platformWebHostingStackName, len(lines), lines)
 	}
 	if !strings.HasPrefix(lines[0], platformPhotoStorageStackName+"|") {
 		t.Errorf("stacks 輸入的第一行必須是 %s：photo-storage 先更新，Python 函式的 stack 才匯入得到它匯出的儲存桶名稱，實際是 %q", platformPhotoStorageStackName, lines[0])
 	}
 	if !strings.HasPrefix(lines[1], platformAPIGatewayStackName+"|") {
 		t.Errorf("stacks 輸入的第二行必須是 %s：photo-storage 更新成功後才更新 API Gateway，實際是 %q", platformAPIGatewayStackName, lines[1])
+	}
+	if !strings.HasPrefix(lines[2], platformWebHostingStackName+"|") {
+		t.Errorf("stacks 輸入的第三行必須是 %s：API Gateway 更新成功後才更新把 /api/* 轉給它的網站主機，實際是 %q", platformWebHostingStackName, lines[2])
 	}
 	stacks, problems := parseStackLinesWithImage(strings.Join(lines, "\n"), false)
 	for _, problem := range problems {
@@ -812,24 +823,24 @@ func TestPlatformCDUpdatesPhotoStorageBeforeAPIGateway(t *testing.T) {
 		t.Errorf("更新 stack 的步驟必須以 done 3<<< \"$STACKS\" 依 stacks 輸入的順序逐行更新 (STACKS 取自 ${{ inputs.stacks }})")
 	}
 	if commandIndex(update.Run, "set", "-euo", "pipefail") != 0 {
-		t.Errorf("更新 stack 的步驟必須以 set -euo pipefail 開頭：photo-storage 更新失敗時整個步驟失敗，API Gateway 不會更新")
+		t.Errorf("更新 stack 的步驟必須以 set -euo pipefail 開頭：前面的 stack 更新失敗時整個步驟失敗，後面的 stack 不會更新")
 	}
 	if update.ContinueOnError != "" || commandIndex(update.Run, "true") >= 0 || commandIndex(update.Run, ":") >= 0 {
-		t.Errorf("更新 stack 的步驟不能以 continue-on-error 或 || true 吞掉失敗：photo-storage 更新失敗時不能繼續更新 API Gateway")
+		t.Errorf("更新 stack 的步驟不能以 continue-on-error 或 || true 吞掉失敗：前面的 stack 更新失敗時不能繼續更新後面的 stack")
 	}
 	if needs := jobNeeds(t, mustJob(t, reusable, "release"), "release"); !slices.Equal(needs, []string{"deploy"}) {
-		t.Errorf("release job 必須只依賴 deploy：兩個 stack 都更新成功才能建立 tag 與 Release，實際是 %q", needs)
+		t.Errorf("release job 必須只依賴 deploy：三個 stack 都更新成功才能建立 tag 與 Release，實際是 %q", needs)
 	}
 }
 
 // spectra-scenario: delivery-pipelines / Do not release the platform after a failed stack update
-// TestPlatformCDReleasesOnlyAfterStackUpdate 確認 prod-photo-storage 或 prod-api-gateway 更新失敗時 (CloudFormation 回滾)，Platform CD 失敗而且不建立 tag 與 Release：
+// TestPlatformCDReleasesOnlyAfterStackUpdate 確認任何一個平台 stack 更新失敗時 (CloudFormation 回滾)，Platform CD 失敗而且不建立 tag 與 Release：
 // 呼叫端只有呼叫 reusable workflow 的一個 job (沒有另一個 job 可以建立 tag 或 Release)，job 沒有 continue-on-error；
 // reusable workflow 的 release job 只依賴 deploy，更新 stack 的步驟以 set -euo pipefail 開頭、帶 --role-arn (正式執行角色 naver-cfn-exec-prod)，
 // 沒有 continue-on-error 或 || true，取得 AWS 憑證的角色是正式部署角色 naver-deploy-prod，
 // 建立 tag 與 Release 是 release-component.yml 的 release job 的最後一個步驟，標題是「Platform v<版號>」
 // (各步驟的細節由 TestBackendCDReleasesOnlyAfterDeploy 與 TestBackendCDUpdatesProductionStacksInOrder 檢查，這裡確認 Platform CD 走的是同一條路並沿用這些保護；
-// photo-storage 失敗時不會更新 API Gateway，由 TestPlatformCDUpdatesPhotoStorageBeforeAPIGateway 與 TestPlatformCDStopsAfterFailedPhotoStorageUpdate 檢查)。
+// 前面的 stack 失敗時不會更新後面的 stack，由 TestPlatformCDUpdatesStacksInOrder 與 TestPlatformCDStopsAfterFailedStackUpdate 檢查)。
 // on_tag_exists 是 skip 只影響「tag 已存在」的情況，不會讓 deploy 失敗被略過。
 func TestPlatformCDReleasesOnlyAfterStackUpdate(t *testing.T) {
 	caller := loadPlatformCaller(t)

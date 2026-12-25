@@ -13,10 +13,10 @@ import (
 )
 
 // 這個檔案的測試會真的執行 deploy-component.yml 更新正式 stack 的步驟 (Update production stacks) 的 run 腳本，
-// 確認 Platform CD 的兩個 stack 實際上依序更新，而且前一個失敗時不會更新後一個。
+// 確認 Platform CD 的三個 stack 實際上依序更新，而且前面的失敗時不會更新後面的。
 //
-// 為什麼要執行：TestPlatformCDUpdatesPhotoStorageBeforeAPIGateway 讀的是腳本的「文字」，只能確認有逐行讀入清單、有 set -euo pipefail、沒有吞掉失敗的寫法，
-// 看不出腳本實際跑起來，photo-storage 失敗時是不是真的停下來、API Gateway 是不是真的沒有被更新。所以這裡實際在暫存目錄執行腳本，看結束碼與每個 stack 有沒有被更新。
+// 為什麼要執行：TestPlatformCDUpdatesStacksInOrder 讀的是腳本的「文字」，只能確認有逐行讀入清單、有 set -euo pipefail、沒有吞掉失敗的寫法，
+// 看不出腳本實際跑起來，前面的 stack 失敗時是不是真的停下來、後面的 stack 是不是真的沒有被更新。所以這裡實際在暫存目錄執行腳本，看結束碼與每個 stack 有沒有被更新。
 //
 // 做法 (和 image_inputs_behavior_test.go 一樣，用同一個 runCommand 與 isolatedEnv)：
 //   - 從 deploy-component.yml 的 deploy job 取出更新 stack 的步驟 (含唯一一個 aws cloudformation deploy 的步驟)，寫成檔案，
@@ -125,13 +125,14 @@ func runPlatformStackUpdate(t *testing.T, bash string, step stepView, stacks, fa
 
 // spectra-scenario: delivery-pipelines / Release a platform version
 // spectra-scenario: delivery-pipelines / Do not release the platform after a failed stack update
-// TestPlatformCDStopsAfterFailedPhotoStorageUpdate 實際執行更新正式 stack 的步驟 (stacks 輸入取自 Platform CD 呼叫端，aws 以假的取代)，確認：
-//   - 兩個 stack 都成功：步驟以結束碼 0 結束，依序更新 prod-photo-storage 與 prod-api-gateway (先 photo-storage，再 API Gateway)；
-//   - photo-storage 更新失敗：步驟以非 0 結束碼結束，只更新了 prod-photo-storage，prod-api-gateway 完全沒有被更新；
-//   - API Gateway 更新失敗：步驟以非 0 結束碼結束，photo-storage 已更新、API Gateway 也有嘗試更新 (整個步驟失敗，release job 因此不會執行)。
+// TestPlatformCDStopsAfterFailedStackUpdate 實際執行更新正式 stack 的步驟 (stacks 輸入取自 Platform CD 呼叫端，aws 以假的取代)，確認：
+//   - 三個 stack 都成功：步驟以結束碼 0 結束，依序更新 prod-photo-storage、prod-api-gateway 與 prod-web-hosting；
+//   - photo-storage 更新失敗：步驟以非 0 結束碼結束，只更新了 prod-photo-storage，另外兩個完全沒有被更新；
+//   - API Gateway 更新失敗：步驟以非 0 結束碼結束，photo-storage 已更新、API Gateway 有嘗試更新，網站主機完全沒有被更新；
+//   - 網站主機更新失敗：步驟以非 0 結束碼結束，三個都有嘗試更新 (整個步驟失敗，release job 因此不會執行)。
 //
-// 步驟失敗時 release job 不會執行 (release 只依賴 deploy)，由 TestPlatformCDUpdatesPhotoStorageBeforeAPIGateway 檢查。
-func TestPlatformCDStopsAfterFailedPhotoStorageUpdate(t *testing.T) {
+// 步驟失敗時 release job 不會執行 (release 只依賴 deploy)，由 TestPlatformCDUpdatesStacksInOrder 檢查。
+func TestPlatformCDStopsAfterFailedStackUpdate(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skipf("找不到 bash，無法執行 workflow 步驟的腳本，略過這個行為測試：%v", err)
@@ -144,8 +145,8 @@ func TestPlatformCDStopsAfterFailedPhotoStorageUpdate(t *testing.T) {
 	update := deploys[0].Step
 	stacks := platformCallerInputs(t)["stacks"]
 
-	// 預期的更新順序：Platform CD 的兩個 stack 名稱
-	wantOrder := []string{platformPhotoStorageStackName, platformAPIGatewayStackName}
+	// 預期的更新順序：Platform CD 的三個 stack 名稱
+	wantOrder := []string{platformPhotoStorageStackName, platformAPIGatewayStackName, platformWebHostingStackName}
 	cases := []struct {
 		// name 是子測試名稱，說明哪一個 stack 失敗。
 		name string
@@ -156,9 +157,10 @@ func TestPlatformCDStopsAfterFailedPhotoStorageUpdate(t *testing.T) {
 		// wantUpdated 是預期假的 aws 依序被呼叫的 stack 名稱。
 		wantUpdated []string
 	}{
-		{"both_succeed", "", true, wantOrder},
+		{"all_succeed", "", true, wantOrder},
 		{"photo_storage_fails", platformPhotoStorageStackName, false, []string{platformPhotoStorageStackName}},
-		{"api_gateway_fails", platformAPIGatewayStackName, false, wantOrder},
+		{"api_gateway_fails", platformAPIGatewayStackName, false, wantOrder[:2]},
+		{"web_hosting_fails", platformWebHostingStackName, false, wantOrder},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
