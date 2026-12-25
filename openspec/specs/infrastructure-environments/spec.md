@@ -1218,7 +1218,7 @@ tests:
 
 正式網站主機 SHALL 定義在 `infra/platform/web-hosting.yaml`，只有正式環境，`Environment` 參數只接受 `prod`。模板 SHALL 定義一個放網站檔案的 S3 bucket 與一個 CloudFront distribution，distribution 的網域別名 SHALL 只有 `naver-blog.leoho.app`。
 
-- **網站檔案**：bucket SHALL 封鎖所有公開存取，只有這個 distribution 能讀取。最後一段沒有副檔名的路徑 SHALL 提供 `index.html`；有副檔名但不存在的檔案 SHALL 回 404。
+- **網站檔案**：bucket SHALL 封鎖所有公開存取，bucket 政策 SHALL 只允許這個 distribution 讀取（發布角色的權限見需求「網站的部署權限以最小範圍授予」）。最後一段沒有副檔名的路徑 SHALL 提供 `index.html`；有副檔名但不存在的檔案 SHALL 回 404。
 - **API**：`/api/*` SHALL 轉到正式 API Gateway 的 `default` stage 的相同路徑。瀏覽器送出的方法、內容、查詢字串與 `Host` 以外的標頭 SHALL 照樣轉送。成功與錯誤的回應都 SHALL NOT 快取，API 的狀態碼與內容 SHALL 原樣送回，SHALL NOT 換成網頁。
 - **連線**：`http://` 的請求 SHALL 轉到 `https://`，TLS 最低版本 SHALL 是 1.2。
 
@@ -1358,8 +1358,8 @@ tests:
 
 網站主機的部署權限 SHALL 定義在 `infra/web-account-bootstrap.yaml`，由本機部署，SHALL NOT 由任何 CD workflow 部署。
 
-- 正式執行角色 SHALL 只能管理名稱是 `prod-web-hosting-` 開頭的 bucket 本身、同樣前綴的 CloudFront Function，以及網站主機的其他 CloudFront 資源；SHALL NOT 能讀寫 bucket 裡的物件。
-- 發布角色 `naver-publish-prod-web` SHALL 只信任這個 repository 的 `production` environment，條件和正式部署角色相同。它 SHALL 只能讀取 `prod-web-hosting` stack，以及列出、讀取與寫入網站 bucket 的物件；SHALL NOT 能刪除物件、修改 bucket 設定、修改 CloudFront 或更新任何 stack。
+- 附加到正式執行角色的網站政策 SHALL 只允許管理名稱是 `prod-web-hosting-` 開頭的 bucket 本身、同樣前綴的 CloudFront Function，以及網站主機的其他 CloudFront 資源；SHALL NOT 允許讀寫 bucket 裡的物件。AWS 無法再縮小的例外有兩個：存取控制（origin access control）涵蓋帳戶內全部；替 distribution 加標籤時只能檢查標籤值，所以擋不住替其他 distribution 加上網站標籤。
+- 發布角色 `naver-publish-prod-web` SHALL 只信任這個 repository 的 `production` environment，條件和正式部署角色相同。它只用來上傳網站檔案，不是需求「Deployments use short-lived role credentials」所說的 deployment role，不傳遞執行角色；該需求對短期憑證與持有 OIDC 權限的 job 的限制仍然適用。它 SHALL 只能讀取 `prod-web-hosting` stack，以及列出、讀取與寫入網站 bucket 的物件；SHALL NOT 能刪除物件、修改 bucket 設定、修改 CloudFront 或更新任何 stack。
 
 #### Scenario: 發布角色只能寫入網站檔案
 
