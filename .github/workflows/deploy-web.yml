@@ -244,7 +244,9 @@ jobs:
           aws s3 cp "$SITE_DIR/assets" "s3://${BUCKET}/assets" --recursive --only-show-errors \
             --cache-control "public, max-age=31536000, immutable"
 
-          # 2. 其他檔案：檔名固定，快取 5 分鐘。PWA 設定檔的類型不一定猜得到，另外指定
+          # 2. 其他檔案：檔名固定，快取 5 分鐘。PWA 設定檔的類型不一定猜得到，另外指定。
+          #    前提是網站沒有 service worker（在背景替網頁快取檔案的程式）。日後要加的話，它的檔案必須排在 index.html 之後上傳，
+          #    而且使用 no-cache，否則它會把舊的 index.html 當成新版存起來
           aws s3 cp "$SITE_DIR" "s3://${BUCKET}" --recursive --only-show-errors \
             --exclude "assets/*" --exclude "index.html" --exclude "manifest.webmanifest" \
             --cache-control "public, max-age=300"

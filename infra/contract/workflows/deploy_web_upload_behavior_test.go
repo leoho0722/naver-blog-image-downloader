@@ -172,8 +172,9 @@ func TestDeployWebRefusesIncompleteUpload(t *testing.T) {
 		{"no_bucket_output", "None", webUploadFiles},
 		{"empty_bucket_output", "", webUploadFiles},
 		{"other_bucket", "naver-blog-download-jobs", webUploadFiles},
-		{"no_index", webUploadBucket, []string{"favicon.svg", "assets/app-abc123.js"}},
-		{"no_assets", webUploadBucket, []string{"index.html", "favicon.svg"}},
+		{"no_index", webUploadBucket, []string{"favicon.svg", "manifest.webmanifest", "assets/app-abc123.js"}},
+		{"no_assets", webUploadBucket, []string{"index.html", "favicon.svg", "manifest.webmanifest"}},
+		{"no_manifest", webUploadBucket, []string{"index.html", "favicon.svg", "assets/app-abc123.js"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

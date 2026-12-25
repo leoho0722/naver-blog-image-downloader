@@ -132,7 +132,7 @@ jobs:
       # - 排除 apps/web/CLAUDE.md：給 AI 工具讀的說明文件，不會進到建置結果；
       # - 排除 apps/web/.env.example：環境變數的範例檔，不會進到建置結果。
       # 只改 vite.config.ts 裡的測試設定也會被當成部署內容的變更，這是保守的取捨：漏算會讓修正永遠不上線，多算只會多一次提醒。
-      # 建置用的 VITE_API_BASE_URL 與 VITE_API_STAGE 是 secret，不在 repo 裡，比對不到。
+      # 正式網站的 API 位置（VITE_API_BASE_URL）寫在 deploy-web.yml，不在部署內容裡，比對不到；改了它也要 bump 版號才會上線。
       # id 刻意叫 inputs：後面步驟的 env 與 job 的輸出用 steps.inputs.outputs.deploy_content_paths 取得它，
       # 這樣寫法才會和 deploy-component.yml 的 build job 逐字相同。
       - name: Declare deployed content

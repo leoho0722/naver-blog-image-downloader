@@ -19,7 +19,7 @@ TO: `### Requirement: SPA fallback for direct URL entry`
 
 ### Requirement: SPA fallback for direct URL entry
 
-使用者直接開啟 SPA 的任何路徑時，正式網站 SHALL 以狀態碼 200 回傳 `index.html`，讓 React Router 在瀏覽器端顯示對應的頁面。沒有對應路由的路徑（包含以前的舊路徑）SHALL 顯示自訂的 `NotFoundPage`。使用者 SHALL NOT 看到 CloudFront 或 S3 的錯誤頁面。
+使用者直接開啟最後一段沒有副檔名的路徑時（SPA 的路徑都是這種形式），正式網站 SHALL 以狀態碼 200 回傳 `index.html`，讓 React Router 在瀏覽器端顯示對應的頁面。沒有對應路由的路徑（包含以前的舊路徑）SHALL 顯示自訂的 `NotFoundPage`。這些路徑 SHALL NOT 顯示 CloudFront 或 S3 的錯誤頁面。最後一段有副檔名的路徑視為檔案，檔案不存在時回 404（見 `infrastructure-environments`）。
 
 #### Scenario: 直接開啟隱私政策
 

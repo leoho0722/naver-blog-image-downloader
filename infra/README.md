@@ -822,14 +822,14 @@ workflow 層級權限是 `{}`，各 job 只宣告自己需要的權限，三個 
 **切換到 CloudFront 與退回**：Web 1.13.0 是第一個發布到 S3 的版本。發布它不影響使用者，因為 `naver-blog.leoho.app` 還指向 GitHub Pages 上的 1.12.0。依序執行，每一步確認後才做下一步；改 DNS、停用 GitHub Pages 與刪除 secret 都要先取得使用者同意：
 
 1. Web CD 部署 1.13.0 之後，用 `curl --connect-to` 測試新主機（指令見「首次建立網站主機」），確認首頁、`/privacy`、不存在的檔案與 `/api/` 的回應。再以瀏覽器開啟 distribution 的網域，完成一次擷取與下載。
-2. 網域擁有者在 Cloudflare 把 `naver-blog` 的 CNAME 改成 distribution 的網域，**Proxy status 選 DNS only**。DNS 快取過期之前，使用者可能連到新的或舊的主機，兩邊都能用。
+2. 網域擁有者在 Cloudflare 把 `naver-blog` 的 CNAME 改成 distribution 的網域，**Proxy status 選 DNS only**。DNS 快取過期之前，使用者可能連到新的或舊的主機，兩邊都能正常開啟。
 3. 用正式網址確認首頁、擷取與下載都正常，網路請求只送到 `naver-blog.leoho.app/api/` 與照片來源。
 4. 到 repo 的 Settings → Pages 移除自訂網域並停用 GitHub Pages。順序不能反過來：先停用的話，網域會在切換完成前中斷。停用後，舊網址顯示 GitHub 的 404 頁面，不會轉址。
 5. 刪除 repo secret `VITE_API_BASE_URL` 與 `VITE_API_STAGE`，沒有任何 workflow 再使用它們。
 
 出問題時的退回方式，看 GitHub Pages 停用了沒有：
 
-- **停用之前**：把 CNAME 改回 `leoho0722.github.io`（同樣是 DNS only），網站回到 1.12.0。它直接呼叫 API Gateway，正式 API 的 CORS 仍允許它。
+- **停用之前**：把 CNAME 改回 `leoho0722.github.io`（同樣是 DNS only），網站回到 1.12.0。它直接呼叫 API Gateway，正式 API 的 CORS 仍允許它。已經開著 1.13.0 的分頁會把 API 請求送到 GitHub Pages 而失敗，要重新整理才會恢復。
 - **停用之後**：不能再靠改 DNS 退回。修正或還原程式後 bump 版號，由 Web CD 重新部署（最早可以還原到哪一版，見「回復的下限」）。
 
 **部署網站只需要一個 secret**：`site` job 以指名方式把 `AWS_ACCOUNT_ID` 傳入 `deploy-web.yml`（不使用 `secrets: inherit`，發版用的 `LKAI_*` 不會交給建置網站的程式），只有 `publish` job 引用它。它存在 `production` environment，`publish` 在取得 AWS 憑證之前先檢查它是 12 位數字。
@@ -1773,7 +1773,7 @@ git diff <要退回的 tag> <最新的 platform-v tag> -- infra/platform/api-gat
 
 之後的平台版本改了這兩份模板的內容時，更新或刪掉這兩點。
 
-回復 `prod-api-gateway`。只有照「回復的下限」的三步回到後端 3.0.0 以前時，才會用到 `platform-v1.3.0`；它的模板沒有 `PhotosIntegration` 的 `DependsOn: PhotosInvokePermission`，要在取出模板之後、部署之前加上（指令會暫停，讓你修改），否則整合可能比照片函式的新權限先切回去，那幾秒的提交會失敗（見「要分多個 PR 上線的變更」）。它的正式 `CorsAllowOrigin` 也還是舊網址，要一起改成 `https://naver-blog.leoho.app`，否則網站的請求全部被 CORS 擋下：
+回復 `prod-api-gateway`。只有照「回復的下限」的三步回到後端 3.0.0 以前時，才會用到 `platform-v1.3.0`；它的模板沒有 `PhotosIntegration` 的 `DependsOn: PhotosInvokePermission`，要在取出模板之後、部署之前加上（指令會暫停，讓你修改），否則整合可能比照片函式的新權限先切回去，那幾秒的提交會失敗（見「要分多個 PR 上線的變更」）。它的正式 `CorsAllowOrigin` 也還是舊網址，要一起改成 `https://naver-blog.leoho.app`，否則直接呼叫 API Gateway 的舊網站（Web 1.12.0 以前）會被 CORS 擋下；1.13.0 起網站與 API 同網域，不受影響：
 
 ```bash
 # 假設已設定 AWS_PROFILE、AWS_REGION、AWS_ACCOUNT_ID、PROD_EXEC_ROLE_ARN（見「緊急回復（Python）」的第一個區塊）

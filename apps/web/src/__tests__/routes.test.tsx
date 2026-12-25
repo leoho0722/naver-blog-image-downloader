@@ -189,13 +189,14 @@ describe("routes.tsx 的路由", () => {
       window.history.replaceState(null, "", `${basePath}privacy`);
       const { createAppRouter } = await import("../routes");
       const router = createAppRouter();
-
-      expect(router.basename).toBe(basePath);
-      expect(router.state.matches.at(-1)?.route.path).toBe("/privacy");
-
-      router.dispose();
-      window.history.replaceState(null, "", "/");
-      vi.unstubAllEnvs();
+      try {
+        expect(router.basename).toBe(basePath);
+        expect(router.state.matches.at(-1)?.route.path).toBe("/privacy");
+      } finally {
+        router.dispose();
+        window.history.replaceState(null, "", "/");
+        vi.unstubAllEnvs();
+      }
     },
   );
 });

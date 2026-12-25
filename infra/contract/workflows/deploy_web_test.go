@@ -29,7 +29,7 @@ const (
 	deployWebRole = "naver-publish-prod-web"
 	// deployWebVerifyStepName 是 build job 裡確認 commit 位於 main 的步驟名稱，和 deploy-component.yml 的 build job 的同名步驟逐字相同。
 	deployWebVerifyStepName = "Verify commit is on main"
-	// deployWebAccountStepName 是 publish job 確認帳號 ID 的步驟名稱，和 deploy-component.yml 的 publish job 的同名步驟逐字相同。
+	// deployWebAccountStepName 是 publish job 確認帳號 ID 的步驟名稱，和 deploy-component.yml 的 deploy job 的同名步驟逐字相同。
 	deployWebAccountStepName = "Check account ID secret"
 	// deployWebCheckOutputStepName 是 build job 檢查建置結果的步驟名稱：不能含有 API Gateway 的網址。
 	deployWebCheckOutputStepName = "Refuse API Gateway URLs in the website"

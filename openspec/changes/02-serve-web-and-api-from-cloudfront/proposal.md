@@ -35,13 +35,16 @@ Web 目前直接呼叫 API Gateway 的網址。使用者希望改成呼叫 `http
   - New:
     - .github/workflows/deploy-web.yml
     - infra/contract/workflows/deploy_web_test.go
+    - infra/contract/workflows/deploy_web_upload_behavior_test.go
     - apps/web/src/__tests__/lib/config/api.test.ts
   - Modified:
     - .github/workflows/web-cd.yml
     - .github/workflows/web-ci.yml
+    - .github/workflows/release-component.yml
     - apps/web/src/lib/config/api.ts
     - apps/web/src/routes.tsx
     - apps/web/src/__tests__/routes.test.tsx
+    - apps/web/src/__tests__/lib/api/client.test.ts
     - openspec/specs/web-legacy-redirects/spec.md
     - apps/web/src/lib/config/privacy-policy.ts
     - apps/web/src/lib/i18n/messages/zh-TW.json
@@ -56,7 +59,7 @@ Web 目前直接呼叫 API Gateway 的網址。使用者希望改成呼叫 `http
     - infra/contract/workflows/web_ci_test.go
     - infra/contract/workflows/action_pinning_rules_test.go
     - infra/contract/workflows/release_lines_test.go
-    - infra/contract/workflows/paths.go
+    - infra/contract/workflows/skip_steps_behavior_test.go
     - infra/README.md
     - README.md
     - AGENTS.md
