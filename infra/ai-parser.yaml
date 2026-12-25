@@ -163,6 +163,7 @@ Resources:
         LogGroup: !Ref GoLogGroup
       MemorySize: 2048
       # 同一時間最多執行 10 個，提交與背景解析合計。名額用完時，新的提交由 API Gateway 回 503，排隊中的解析由 Lambda 稍後重試。
+      # 排隊也算在任務的 480 秒期限內，排太久的解析可能來不及完成。
       # 這 10 個名額只給這支函式用，會從帳戶共用的名額扣除；選 10 的理由見 infra/README.md 的「只有 AI 解析函式設定保留並行數」。
       ReservedConcurrentExecutions: 10
       Role: !GetAtt GoRole.Arn

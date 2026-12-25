@@ -172,6 +172,7 @@ filter event = "job_result_failed" and op = "complete"
 | 409 | 這把 `Idempotency-Key` 已綁定其他任務，或綁定的不是 AI 任務（`create` 回 `conflict`，`field` 是 `parser`，或是 Go 還不認得的欄位）。用同一把 key 重送不會成功，所以不回可重試的 503。 | 「這次送出與先前的請求衝突，請重新送出一次。」 |
 | 409 | 這把 `Idempotency-Key` 已用於另一篇文章（`create` 回 `conflict`，`field` 是 `blog_url`）。 | 「這次送出與先前另一篇文章的請求衝突，請重新送出一次。」 |
 | 503 | 暫時無法處理。可能是解析器尚未就緒、任務服務暫時無法使用（被節流、函式錯誤、逾時、連線錯誤、回應形狀不對、不認得的錯誤代號，或寫入反覆競爭而回 `unavailable`）、整個提交的 25 秒用完、派送結果不明、重送時派送被確定拒絕（任務維持處理中），或提交入口自己出錯（檢查請求時回了沒有錯誤代碼的錯誤，這是程式錯誤，提交入口不猜測代碼，改回可重試的 503，紀錄的 `reason` 是 `uncoded_rejection`，等級是 error）。 | 「服務暫時忙碌，請稍後再試一次。」 |
+| 503 | Go 函式同時執行的數量達到上限（10 個，提交與背景解析合計）。函式不會執行，由 API Gateway 回應，Go 的日誌沒有紀錄，要看這支函式的 `Throttles` 指標。 | API Gateway 的 `{"message":"Service Unavailable"}`，不是 Go 的 `error` 格式 |
 | 500 | 任務已確定失敗（任務服務回報 `next` 是 `failed`，例如第一次提交的派送被確定拒絕，或重送時發現任務已逾期且從未被受理），回傳已保存的錯誤說明；任務沒有任何可顯示的說明時，回「文章解析失敗，請稍後再重新提交。」。 | 例如「服務暫時無法開始處理這篇文章，請稍後再重新提交。」 |
 
 Web 會自動重試 502、503、504，重試沿用同一次提交的 `Idempotency-Key`，所以不會建立重複任務；Web 不會自動重試 500，並會直接顯示回應中的 `error`。
@@ -313,7 +314,7 @@ worker、提交入口與任務服務客戶端以 JSON 格式把紀錄寫到標�
 | `job_summary` | 任務進入終態時一筆：worker 的 `complete` 或 `fail` 送出成功之後（狀態是送出的狀態），或 `claim` 回 `expired` 時（狀態是 `failed`）；送出失敗時不寫 | `job_id`、`terminal_status`、`photo_count`、`failed_photo_count`、`total_input_tokens`、`total_output_tokens`、`total_cache_creation_input_tokens`、`total_cache_read_input_tokens`、`elapsed_seconds`，以及挑選結果的欄位（見下表） |
 | `parser_unavailable` | 解析器無法使用時。**暫時性**（`config_error` 為 `secret_read_failed`）：warn，任務維持處理中，回傳錯誤讓 Lambda 重送背景事件。**永久性**（其他分類，包含 `secret_inaccessible`）：error，在送出 `fail` 之前先寫，訊息是「任務將改為失敗」；`fail` 送出成功後另有一筆 `job_summary` | `job_id`、`config_error`（設定錯誤的分類） |
 | `parse_failed` | 解析失敗、任務即將改存為失敗時（包含解析期限已到，以及任務保存的網址不對而沒有解析）。分類 `other` 與 `article_url_invalid` 為 error，其他分類為 warn | `job_id`、`failure_category`（失敗分類：`article_not_found`、`article_unreadable`、`no_body_photo`、`photos_unverifiable`、`model_unavailable`、`article_url_invalid`、`extraction_deadline`、`other`，意思見[背景 worker](#背景-worker)） |
-| `submit_rejected` | 提交入口沒有受理請求（回 400、404、405、409 或 503）時。三種 503 不寫這一筆：派送結果不明、重送時派送被確定拒絕（兩者改查 `dispatch_failure`），以及函式初始化失敗、沒有提交入口（查啟動時的「Lambda 初始化失敗」）。依情況為 info 或 warn；`reason` 為 `uncoded_rejection`（檢查請求時回了沒有錯誤代碼的錯誤，是程式錯誤，回 503）時為 error | `job_id`（已知才有）、`http_status`、`reason`（沒有受理的原因分類；與任務服務有關的六個原因見[任務服務客戶端](#任務服務客戶端)）、`error_code`（JSON 整數）與 `error_meaning`（代碼的白話意思；只有回 400 的紀錄才帶，見[回應碼與錯誤訊息](#回應碼與錯誤訊息)，404、405、409、503 不帶）、`detail`（`reason` 為 `invalid_request` 時，說明哪一項驗證沒通過）、`job_service_operation` 與 `job_service_outcome`（`reason` 為 `job_service_rule_error`、`job_service_call_failed` 或 `job_service_unexpected_next` 時，呼叫的操作與錯誤代號或失敗分類） |
+| `submit_rejected` | 提交入口沒有受理請求（回 400、404、405、409 或 503）時。三種 503 不寫這一筆：派送結果不明、重送時派送被確定拒絕（兩者改查 `dispatch_failure`），以及函式初始化失敗、沒有提交入口（查啟動時的「Lambda 初始化失敗」）。同時執行數達到上限時函式不會執行，也沒有任何紀錄（查 `Throttles` 指標）。依情況為 info 或 warn；`reason` 為 `uncoded_rejection`（檢查請求時回了沒有錯誤代碼的錯誤，是程式錯誤，回 503）時為 error | `job_id`（已知才有）、`http_status`、`reason`（沒有受理的原因分類；與任務服務有關的六個原因見[任務服務客戶端](#任務服務客戶端)）、`error_code`（JSON 整數）與 `error_meaning`（代碼的白話意思；只有回 400 的紀錄才帶，見[回應碼與錯誤訊息](#回應碼與錯誤訊息)，404、405、409、503 不帶）、`detail`（`reason` 為 `invalid_request` 時，說明哪一項驗證沒通過）、`job_service_operation` 與 `job_service_outcome`（`reason` 為 `job_service_rule_error`、`job_service_call_failed` 或 `job_service_unexpected_next` 時，呼叫的操作與錯誤代號或失敗分類） |
 | `dispatch_failure` | 背景任務派送失敗時 | `job_id`、`failure_kind`（`rejected` 為 error：第一次提交時任務將保存為失敗，重送時任務維持處理中，看訊息分辨；`outcome_unknown` 為 warn，任務維持處理中）、`error_type`、`error_code`、`error_http_status`（有才輸出） |
 | `job_service_call` | 每次呼叫任務服務結束時一筆。`ok` 與 `queued` 為 info，任務服務回規則錯誤為 warn，呼叫失敗為 error（只有 `request_too_large` 為 warn） | `op`、`job_id`、`outcome`、`duration_ms`，以及選用的 `next`、`error_code`、`error_http_status`（欄位的意思見[任務服務客戶端](#任務服務客戶端)） |
 | `result_too_large` | 解析結果太大、`complete` 的請求內容超過 256 KiB，worker 改送 `fail` 時（warn） | `job_id`、`image_url_count`、`max_request_bytes`（大小上限，單位是位元組） |
@@ -461,9 +462,10 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
        aws lambda get-function-concurrency --function-name prod-ai-parser-go-photo-parser
        ```
 
-     - 保留並行數是 stack 外改的，CD 部署不會改回來，所以恢復一定要自己確認。
+     - 關閉期間每次更新 `prod-ai-parser` 之後，都要重新確認保留並行數仍是 0：發版會不會把它改回模板的值，還沒有實測。也不要用 `backend-go-v1.1.2` 之前的模板做緊急回復，它會移除這個設定，AI 立刻恢復呼叫模型。
+     - 恢復要自己做，不要期待 CD 自動恢復；完成後對 `prod-ai-parser` 做漂移偵測，確認沒有差異。
      - 備案：恢復一律以 `update-stage` 把節流設回模板的值（每秒 2 個請求、突發 5 個，詳細指標與 stage 預設相同），以 `aws apigatewayv2 get-stage` 確認與模板相同，再對 `prod-api-gateway` 做漂移偵測確認沒有差異。
-     - **CD 不會自動恢復**：CloudFormation 只更新模板中屬性有變的資源，模板沒有變更時重新部署只會得到空的變更集，有發版也不會恢復（只有 `ApiStage` 本身的設定在模板中改變時才會重新套用 stage 的設定），所以不要期待 CD 自動恢復，也不必因此凍結其他發版。
+     - **備案的節流，CD 不會自動恢復**：CloudFormation 只更新模板中屬性有變的資源，模板沒有變更時重新部署只會得到空的變更集，有發版也不會恢復（只有 `ApiStage` 本身的設定在模板中改變時才會重新套用 stage 的設定），所以不要期待 CD 自動恢復，也不必因此凍結其他發版。
 
    - **所需權限**：`lambda:PutFunctionConcurrency`、`lambda:DeleteFunctionConcurrency`、`apigateway:PATCH` 都來自上線 AI 解析時新增的 `NaverProdDeployerPolicy` 版本；兩個 Lambda 權限已在演練中確認足夠，備案的 `apigateway:PATCH` 尚未實測。
 
