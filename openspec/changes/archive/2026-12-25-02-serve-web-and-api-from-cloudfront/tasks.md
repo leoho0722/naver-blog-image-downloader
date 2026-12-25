@@ -15,10 +15,12 @@
 ## 3. 發布與切換
 
 - [x] 3.1 [after: 2.4] 合併 PR 並由 Web CD 部署 1.13.0；驗證：`web-v1.13.0` tag 存在，網站 bucket 有 `index.html` 與 `assets/`，三類檔案的 `Cache-Control` 符合 spec，目前的網域仍提供 GitHub Pages 上的前一版。
+  - 2026-12-25 部署後的結果：Web CD 全部成功，`web-v1.13.0` tag 與 Release 已建立；`index.html` 是 `no-cache`，`manifest.webmanifest` 快取 300 秒，JS 是一年期的 `immutable`。
 - [x] 3.2 [after: 3.1] 依決策「先發布到 CloudFront，驗證後才切換 DNS」，在切換之前測試新主機；驗證：以 `curl --connect-to` 確認首頁、深層路徑、不存在的檔案與 API 錯誤的回應，再以 Chrome 開啟 distribution 網域完成一次擷取與打包，請求都送到同一個網域的 `/api/`。
+  - 2026-12-25 切換前的結果：`/`、`/privacy`、`/app`、`/nonexistent` 都是 200 的 `index.html`，不存在的 `.js` 是 404，API 的錯誤維持 JSON 的 404；以 Chrome 開啟 distribution 網域擷取 23 張照片並打包成功，請求都在同一個網域。
   - 2026-12-25 切換前的基準（同一台電腦各查 20 次不存在的任務，重複使用連線）：直接呼叫 API Gateway 中位數 69 ms，經 CloudFront 中位數 129 ms，每次查詢約多 60 ms。
 - [x] 3.3 [after: 3.2] 取得使用者同意後，擁有者把 Cloudflare 的 `naver-blog` CNAME 改成 distribution 網域（DNS only），確認需求「正式網站以自訂網域提供」、「SPA fallback for direct URL entry」與「正式網站以同一個網域呼叫 API」成立；驗證：`dig` 得到 distribution 網域，以 Chrome 完成一次擷取與 ZIP 下載，網路請求沒有 `execute-api`，直接開啟 `/privacy`、`/app`、`/nonexistent` 得到 spec 寫的頁面，並記錄切換前後查詢任務狀態的時間。
-  - 2026-12-25 切換後的結果：公開 DNS 都指向 distribution；以正式網址擷取 23 張照片並下載 ZIP（23 個檔案，沒有損壞），API 請求都送到 `naver-blog.leoho.app/api/`；`/privacy` 顯示隱私政策，`/app` 與 `/nonexistent` 顯示 `NotFoundPage`。查詢不存在的任務 19 次（重複使用連線），中位數 135 ms；切換前直接呼叫 API Gateway 是 69 ms。
+  - 2026-12-25 切換後的結果：公開 DNS 都指向 distribution；憑證是 Amazon 簽發的 `*.leoho.app`，驗證通過；首頁的 JS 與 CSS 都從 `/assets/` 以 200 載入；以正式網址擷取 23 張照片並下載 ZIP（23 個檔案，沒有損壞），API 請求都送到 `naver-blog.leoho.app/api/`；`/privacy` 顯示隱私政策，`/app` 與 `/nonexistent` 顯示 `NotFoundPage`。查詢不存在的任務 19 次（重複使用連線），中位數 135 ms；切換前直接呼叫 API Gateway 是 69 ms。
   - spectra-exclude: web-app-foundation / 完成一次擷取與下載 | 只能在部署後的真實環境觀察
   - spectra-exclude: web-app-foundation / 從自訂網域載入網站 | 只能在部署後的真實環境觀察
   - spectra-exclude: web-legacy-redirects / 直接開啟隱私政策 | 只能在部署後的真實環境觀察

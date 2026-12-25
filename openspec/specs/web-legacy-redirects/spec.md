@@ -2,13 +2,13 @@
 
 ## Purpose
 
-使用者直接開啟網址時的規則：正式網站對最後一段沒有副檔名的路徑都回傳 `index.html`，由 React Router 顯示對應的頁面；沒有對應路由的路徑（包含以前的舊路徑 `/app`、`/web` 與 `/intro/`）顯示自訂的 404 頁面，不轉址。
+使用者直接開啟網址時的規則：正式網站對 `/api/` 以外、最後一段沒有副檔名的路徑都回傳 `index.html`，由 React Router 顯示對應的頁面；沒有對應路由的路徑（包含以前的舊路徑 `/app`、`/web` 與 `/intro/`）顯示自訂的 404 頁面，不轉址。
 
 ## Requirements
 
 ### Requirement: SPA fallback for direct URL entry
 
-使用者直接開啟最後一段沒有副檔名的路徑時（SPA 的路徑都是這種形式），正式網站 SHALL 以狀態碼 200 回傳 `index.html`，讓 React Router 在瀏覽器端顯示對應的頁面。沒有對應路由的路徑（包含以前的舊路徑）SHALL 顯示自訂的 `NotFoundPage`。這些路徑 SHALL NOT 顯示 CloudFront 或 S3 的錯誤頁面。最後一段有副檔名的路徑視為檔案，檔案不存在時回 404（見 `infrastructure-environments`）。
+使用者直接開啟 `/api/` 以外、最後一段沒有副檔名的路徑時（SPA 的路徑都是這種形式），正式網站 SHALL 以狀態碼 200 回傳 `index.html`，讓 React Router 在瀏覽器端顯示對應的頁面。沒有對應路由的路徑（包含以前的舊路徑）SHALL 顯示自訂的 `NotFoundPage`。這些路徑 SHALL NOT 顯示 CloudFront 或 S3 的錯誤頁面。最後一段有副檔名的路徑視為檔案，檔案不存在時回 404（見 `infrastructure-environments`）。`/api/` 底下的路徑由 API 回應，不回傳 `index.html`。
 
 #### Scenario: 直接開啟隱私政策
 

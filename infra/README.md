@@ -1157,7 +1157,7 @@ GO_REPOSITORY="$(jq -r '.[] | select(.ParameterKey=="ProdGoEcrRepositoryName") |
 
 ### 首次建立網站主機
 
-依序建立三個 stack，每一步都先給使用者看過內容並取得同意。整個過程不影響目前的網站與 API：切換網域之前，沒有使用者會連到新的主機。
+依序建立三個 stack，每一步都先給使用者看過內容並取得同意。這些步驟已在 2026-12-25 切換網域之前執行完成，當時沒有使用者連到新的主機。現在 `naver-blog.leoho.app` 由 `prod-web-hosting` 提供，對它的任何操作都會直接影響使用者。
 
 前提：帳戶擁有者已讓 `naver-prod-deployer` 能操作 `naver-web-account-bootstrap` 與 `us-east-1` 的 `prod-web-certificate`（含它的 ACM 憑證）。
 
@@ -1246,7 +1246,7 @@ curl -sS -i --connect-to "naver-blog.leoho.app:443:${DISTRIBUTION_DOMAIN}:443" \
   https://naver-blog.leoho.app/api/not-a-route
 ```
 
-放測試用的 `index.html` 時要加 `--cache-control no-cache`（`aws s3 cp index.html "s3://<bucket 名稱>/index.html" --cache-control no-cache`）：沒有這個標頭的檔案，CloudFront 會快取一天，之後發布的正式網站會被測試頁蓋住。
+**現在不要上傳測試用的 `index.html`**：它會直接取代正式網站的首頁，直到 Web CD 部署新的版號。只有網站主機重建之後、還沒有使用者連到它時才可以，而且要加 `--cache-control no-cache`（`aws s3 cp index.html "s3://<bucket 名稱>/index.html" --cache-control no-cache`）：沒有這個標頭的檔案，CloudFront 會快取一天，之後發布的正式網站會被測試頁蓋住。
 
 建立失敗時，新建的資源會回滾刪除；補上原因後，先刪除停在 `ROLLBACK_COMPLETE` 的 stack 再重試（見「建立失敗的 stack」，`--role-arn` 換成 `$PROD_EXEC_ROLE_ARN`；憑證與權限的 stack 不帶 `--role-arn`，憑證的刪除與等待指令都要加 `--region us-east-1`）。
 
