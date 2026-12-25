@@ -201,7 +201,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 - 任務服務印 `submit_rejected`（400、409，以及任務服務回了錯誤代號的 503；`reason` 是 `invalid_request`、`key_bound_to_other_job`、`key_used_for_other_article` 或 `job_service_rule_error`；400 的紀錄多帶 `error_code`（錯誤代碼，整數）與 `error_meaning`（代碼的白話說明），409 與 503 的紀錄不帶）與 `dispatch_failure`（派送沒有被確認時；`failure_kind` 是 `rejected` 或 `outcome_unknown`，另有 `error_type`，以及 AWS 錯誤才有的 `error_code`、`error_http_status`），欄位與事件名稱和 Go 相同；`dispatch_failure` 在派送失敗的當下就印（後端 3.0.1 起，早於 `reject_dispatch`），所以 `reject_dispatch` 之後以例外結束（例如 S3 的 `AccessDenied`）時，這一行也已經在日誌裡；派送結果不明，以及重送時派送被確定拒絕（兩種都回 503）時，只印 `dispatch_failure`，不印 `submit_rejected`。寫在任務服務函式的日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`。
 
-**API Gateway 的接法**：`POST /api/photos` 直接接到任務服務，一筆提交佔任務服務一個並行名額（帳戶上限 10；任務服務在回應前派送擷取 worker，worker 執行時另佔一個）。
+**API Gateway 的接法**：`POST /api/photos` 直接接到任務服務，一筆提交佔任務服務一個並行名額（帳戶上限 1000；任務服務在回應前派送擷取 worker，worker 執行時另佔一個）。
 
 #### 文章網址的後續檢查
 

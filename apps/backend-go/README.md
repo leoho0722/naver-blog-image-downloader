@@ -435,7 +435,7 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
 
 ### AI 費用的緊急關閉
 
-正式 AI 路由有節流（每秒 2 個請求、突發 5 個，只限這一條路由），但沒有總量上限；建議同時在 Anthropic Console 設定用量上限（Anthropic 帳戶的設定，不在 repo）。需要立刻停止 AI 解析時：
+正式 AI 路由有節流（每秒 2 個請求、突發 5 個，只限這一條路由），Go 函式最多同時執行 10 個（保留並行數），但都沒有總量上限；建議同時在 Anthropic Console 設定用量上限（Anthropic 帳戶的設定，不在 repo）。需要立刻停止 AI 解析時：
 
 1. **立即止血（stack 外的手動變更，立刻生效、不需要發版）**：由使用者決定，或在使用者同意後，以暫時啟用的 `naver-prod-deployer` 執行。AI 提交會被節流而失敗，不會呼叫模型；Python 路由不受影響。依下面四項處理，完整指令與詳細原因見 [`infra/README.md`](../../infra/README.md) 的「AI 費用的緊急關閉」。
 
@@ -447,19 +447,21 @@ Go 有自己的版號與正式部署流程，和 Python 後端各自獨立：
        --reserved-concurrent-executions 0
      ```
 
-     演練結果（2026-12-03 的上線驗收，已成功）：帳戶的 Lambda 並行上限雖然只有 10，仍允許把保留並行數設為 0；設為 0 之後 AI 請求回 HTTP 503（被 Lambda 節流，不會呼叫模型），Python 路由維持正常。
+     演練結果（2026-12-03 的上線驗收，已成功）：當時帳戶的 Lambda 並行上限雖然只有 10，仍允許把保留並行數設為 0；設為 0 之後 AI 請求回 HTTP 503（被 Lambda 節流，不會呼叫模型），Python 路由維持正常。
 
    - **備案（尚未實測）**：只在上面的做法失敗時才使用。改以 `aws apigatewayv2 update-stage` 把正式 stage 中 AI 路由的節流暫時設為每秒 0 個請求、突發 0；預期 AI 提交一律回 HTTP 429，但 API Gateway 是否接受 0 尚未確認。
 
    - **恢復與確認**：
-     - 保留並行數（已驗證的做法）：以 `delete-function-concurrency` 移除設定，再以 `get-function-concurrency` 確認沒有殘留（回應裡不應該再有 `ReservedConcurrentExecutions`；演練時恢復後沒有輸出）：
+     - 保留並行數（已驗證的做法）：設回部署中的模板的值（目前是 10，讀取方式見 `infra/README.md`），再以 `get-function-concurrency` 確認。不要用 `delete-function-concurrency`，它會把同時執行的上限一起移除：
 
        ```bash
-       aws lambda delete-function-concurrency --function-name prod-ai-parser-go-photo-parser
+       aws lambda put-function-concurrency \
+         --function-name prod-ai-parser-go-photo-parser \
+         --reserved-concurrent-executions 10
        aws lambda get-function-concurrency --function-name prod-ai-parser-go-photo-parser
        ```
 
-     - 模板沒有設定保留並行數，漂移偵測看不到這個屬性，所以恢復一定要自己確認。
+     - 保留並行數是 stack 外改的，CD 部署不會改回來，所以恢復一定要自己確認。
      - 備案：恢復一律以 `update-stage` 把節流設回模板的值（每秒 2 個請求、突發 5 個，詳細指標與 stage 預設相同），以 `aws apigatewayv2 get-stage` 確認與模板相同，再對 `prod-api-gateway` 做漂移偵測確認沒有差異。
      - **CD 不會自動恢復**：CloudFormation 只更新模板中屬性有變的資源，模板沒有變更時重新部署只會得到空的變更集，有發版也不會恢復（只有 `ApiStage` 本身的設定在模板中改變時才會重新套用 stage 的設定），所以不要期待 CD 自動恢復，也不必因此凍結其他發版。
 

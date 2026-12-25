@@ -63,14 +63,14 @@
 - **打包服務函式與照片函式在同一個 stack**（`photo-resources.yaml`）：打包服務函式 `<stack 名稱>-python-packager`（正式是 `prod-photo-resources-python-packager`）與照片函式用同一個映像，模板以 `ImageConfig.Command` 把入口換成 `packager_app.lambda_handler`（照片函式用映像預設的 `app.lambda_handler`）；記憶體 2048 MB、逾時 120 秒，與照片函式相同；`/tmp` 是 2048 MB（後端 3.0.6 起，打包時 ZIP 寫在這裡，照片函式與任務服務函式仍是 512 MB；超過 512 MB 的部分依設定大小乘上執行時間計費，每次呼叫都算，包括輪詢，以每月 1,000 次打包加 10 萬次輪詢估計，每月不到 0.01 美元，這是估計值，尚未以帳單核對），有自己的執行角色（`<stack 名稱>-python-packager-role`，只有內嵌政策）與日誌群組，並匯出 `<環境>-PackagerFunctionArn`。維運時要知道：
   - **`packages/*` 權限與 `IMAGE_HOSTS` 只在打包服務函式**：照片函式的受管政策只有呼叫任務服務的權限（沒有任何 S3 權限），所以沒有任何 `packages/*` 的權限，也沒有 `IMAGE_HOSTS`；打包 ZIP 的讀寫與核准圖片主機清單都在打包服務函式（角色的內嵌政策與環境變數）。照片函式收到 `package` 的 worker 事件會直接忽略。
   - **日誌在打包服務的日誌群組**：打包 worker 與 API 路由的紀錄寫在 `/aws/lambda/<stack 名稱>-python-packager`，不在照片函式的日誌群組。被擋圖片主機的 `image_host_blocked` 紀錄也在這裡：用 CloudWatch Logs Insights 查詢時要選這個日誌群組，以 `event = "image_host_blocked"` 篩選。
-  - **並行名額**：帳戶的 Lambda 並行上限只有 10、由所有函式共用，打包服務函式和其他函式一樣沒有設保留並行數（見「不設定保留並行數」）。`POST /api/packages`、`GET /api/packages/{package_id}` 由 API Gateway 直接接到打包服務，打包服務沒有名額時的回應見「API 路由一覽」。
+  - **並行名額**：帳戶的 Lambda 並行上限是 1000，打包服務函式沒有設保留並行數，和其他沒有設定的函式共用扣除保留後的名額（見「只有 AI 解析函式設定保留並行數」）。`POST /api/packages`、`GET /api/packages/{package_id}` 由 API Gateway 直接接到打包服務，打包服務沒有名額時的回應見「API 路由一覽」。
 - **任務服務函式與照片函式在同一個 stack**（`photo-resources.yaml`）：任務服務函式 `<stack 名稱>-python-jobs`（正式是 `prod-photo-resources-python-jobs`）與另外兩支函式用同一個映像，模板以 `ImageConfig.Command` 把入口換成 `job_service_app.lambda_handler`；記憶體 1024 MB、逾時 10 秒（比呼叫端同步呼叫的 15 秒讀取逾時短：打包服務的 `get_packageable` 與擷取 worker 的 `claim` 都等 15 秒，任務服務卡住時會先以函式錯誤結束；擷取 worker 的 `save_extraction_log` 只等 3 秒，等不到就放棄，只少一份除錯資料）、`/tmp` 512 MB，有自己的執行角色（`<stack 名稱>-python-jobs-role`，只有內嵌政策）與日誌群組，並匯出 `<環境>-JobServiceFunctionArn`。它是唯一讀寫 `jobs/` 任務文件的函式，讀到逾期的處理中任務時把它收斂成 `failed`。它回應兩種呼叫：API 路由 `POST /api/photos`（建立一般任務，並派送照片函式的擷取 worker）與 `GET /api/jobs/{job_id}`（見「API 路由一覽」），以及打包服務、Go 函式與擷取 worker 經 Lambda Invoke 的內部呼叫；沒有背景 worker。維運時要知道：
   - **`JOB_SERVICE_FUNCTION_NAME`**：打包服務函式、照片函式與 Go 函式有，任務服務函式本身沒有；都不要手動改。打包服務函式與照片函式的值是任務服務函式的名稱（`photo-resources.yaml` 以 `!Ref` 提供）：打包服務用它同步呼叫任務服務；照片函式的擷取 worker 用它同步呼叫（`claim`、`save_extraction_log`）與非同步呼叫（`complete`、`fail`）任務服務。兩支函式的角色政策（打包服務角色的內嵌政策，與照片函式的受管政策 `PythonPolicy`）都有 Sid `LambdaJobServiceInvoke`，只允許呼叫這支函式（不帶版本與帶 `:*` 兩種 ARN）。Go 函式的值是任務服務函式的 ARN（`ai-parser.yaml` 以 `Fn::ImportValue` 匯入 `<環境>-JobServiceFunctionArn`），Go 角色的內嵌政策（Sid `InvokeJobService`）也只允許呼叫這個 ARN（不帶版本與別名）；Lambda Invoke 的函式名稱可以直接放 ARN。
   - **任務服務的角色只有 `jobs/*`，加上呼叫照片函式**：內嵌政策有四個 statement：寫自己的日誌、`jobs/*` 的 `s3:GetObject` 與 `s3:PutObject`、整個 bucket 的 `s3:ListBucket`，以及 `LambdaExtractionInvoke`（只有 `lambda:InvokeFunction`，資源是同一個 stack 的照片函式，不帶版本的 ARN 與加上 `:*` 的 ARN 兩個）。除此之外不能呼叫任何函式（不能呼叫打包服務或 Go 函式），沒有任何 `packages/*` 的權限，函式也沒有 `IMAGE_HOSTS`。測試環境套用權限邊界。
   - **`EXTRACTION_FUNCTION_NAME`**：只有任務服務函式有，值是照片函式的名稱（測試 `test-photo-resources-python-photo-parser`，正式 `naver-blog-image-downloader`），不要手動改。名稱與上一項的政策資源都是用名稱組成（`PythonFunctionName` 有值時用它，否則用 `${AWS::StackName}-python-photo-parser`，與照片函式的 `FunctionName` 相同），**不用 `Ref` 或 `Fn::GetAtt` 指向照片函式的資源**：照片函式以 `!Ref JobServiceFunction` 取得任務服務的名稱，若任務服務這邊也引用照片函式，兩支函式就會互相依賴，CloudFormation 會拒絕整個模板；合約測試看守這一點。沒設定或是空字串時，任務服務的 `POST /api/photos` 在建立任務之前就以函式錯誤結束。
   - **只有任務服務函式能讀寫 `jobs/`**：打包服務與照片函式都經任務服務存取任務，角色沒有任何 `jobs/*` 權限（照片函式沒有任何 S3 權限）；程式若又直接讀寫 `jobs/`，會被 S3 以 `AccessDenied` 擋下。
   - **日誌在任務服務的日誌群組**：任務服務的紀錄寫在 `/aws/lambda/<stack 名稱>-python-jobs`，不在另外兩支函式的日誌群組。逾期的一般任務在打包路徑上由任務服務收斂（寫入發生在任務服務），打包服務的日誌看不到這筆寫入。
-  - **並行名額**：任務服務函式和其他函式一樣沒有設保留並行數，帳戶的 10 個名額由所有函式共用。各種操作佔用的名額：
+  - **並行名額**：任務服務函式沒有設保留並行數，和其他沒有設定的函式共用名額（見「只有 AI 解析函式設定保留並行數」）。各種操作佔用的名額：
     - 一次一般任務的提交（`POST /api/photos`）佔任務服務 1 個；任務服務在回應之前派送擷取 worker，worker 執行時另佔照片函式 1 個。
     - 一次 AI 提交同時佔 Go 與任務服務各 1 個（`create` 與 `confirm_dispatch` 各呼叫一次，都很短）。
     - 背景 worker 的 `claim`、擷取 worker 的 `save_extraction_log`，以及非同步的 `complete`、`fail`，每次呼叫各佔任務服務 1 個。
@@ -85,7 +85,7 @@
 
 | 性質 | 放在哪裡 | 例子 | 怎麼改 |
 | --- | --- | --- | --- |
-| 設計上固定的值 | 模板本身（兩個環境不同時，放在以 `Environment` 為鍵的 `Mappings`） | Python 照片函式與打包服務函式的記憶體 2048 MB 與逾時 120 秒、任務服務函式的記憶體 1024 MB 與逾時 10 秒；Go 記憶體 2048 MB 與逾時 360 秒；Go 的模型 `claude-sonnet-5-5`；核准的圖片主機清單；節流（測試整個 stage、正式只有 AI 路由，都是每秒 2 個請求、突發 5 個）；bucket 的生命週期規則與版本控制；日誌保留天數；兩個環境的 CORS（含允許的標頭）；API、stage 與函式的描述；詳細指標開關；`DEBUG_MODE` | 改模板，經 PR 審查後由對應的流程部署 |
+| 設計上固定的值 | 模板本身（兩個環境不同時，放在以 `Environment` 為鍵的 `Mappings`） | Python 照片函式與打包服務函式的記憶體 2048 MB 與逾時 120 秒、任務服務函式的記憶體 1024 MB 與逾時 10 秒；Go 記憶體 2048 MB、逾時 360 秒與保留並行數 10；Go 的模型 `claude-sonnet-5-5`；核准的圖片主機清單；節流（測試整個 stage、正式只有 AI 路由，都是每秒 2 個請求、突發 5 個）；bucket 的生命週期規則與版本控制；日誌保留天數；兩個環境的 CORS（含允許的標頭）；API、stage 與函式的描述；詳細指標開關；`DEBUG_MODE` | 改模板，經 PR 審查後由對應的流程部署 |
 | 公開的環境識別與名稱 | `infra/params/<stack 名稱>.json` | `Environment`（photo-storage、photo-resources、api-gateway 與 `ai-parser` 的測試與正式參數檔都有）、正式資源名稱（函式、角色與路徑、兩個受管政策、API 名稱、stage 名稱）、正式 bucket 的名稱（`PhotoBucketName`，只寫在 `prod-photo-storage.json`；`prod-photo-resources.json` 與 `prod-ai-parser.json` 都沒有，Python 的模板匯入 `<環境>-PhotoBucketName`）；帳戶 stack 的 `GitHubSubjectPrefix`、正式 API ID、正式 bucket 名稱（`ProdPhotoBucketName`，用來限定正式執行角色的 S3 權限）、四個 ECR repository 名稱（正式與測試各一個 Python 與 Go 的 repository） | 改參數檔，經 PR 審查；參數檔的變動會觸發對應的 CI |
 | 每次部署才確定的值 | 部署時傳入，不寫進參數檔 | `PythonImageUri`、`GoImageUri`（映像的完整位址，以 `@sha256:` digest 固定版本） | CD、Deploy Test 與本機部署各自在部署時產生 |
 | 含帳號 ID 或需要保護的值 | 只存在 stack 裡，只在本機第一次建立 stack 時給定 | Anthropic secret 的 ARN（`AnthropicSecretArn`，測試與正式各一個）、測試的 Web 來源（`WebOrigin`，用在 `test-photo-storage` 與 `test-api-gateway`）、測試 bucket 的名稱（`PhotoBucketName`，只存在 `test-photo-storage` 一個 stack） | 見下方「受保護值」 |
@@ -1694,7 +1694,7 @@ ROLLBACK_TAG="<前一個 backend-v tag>"
 
 做法與 Python 的緊急回復相同，只是對象換成 `prod-ai-parser`：在使用者同意後，以暫時啟用的 `naver-prod-deployer`，取前一個 `backend-go-v*` tag 的模板與參數檔，用該版映像的 digest（標籤是 `<版號>-<commit 前 12 碼>`，正式 Go repository 保留最近 10 個映像），經正式執行角色更新 `prod-ai-parser`。**不傳 `AnthropicSecretArn`**，沿用 stack 上的現值。`prod-ai-parser` 開啟了 termination protection，它只擋刪除，不影響這裡的更新。Go 依賴後端的任務服務，回復 Go 不需要動後端。
 
-**每個 `backend-go-v*` tag 的模板都可用**（見「回復的下限」），下面的指令取出整個 tag 的 `infra`，可以直接用；但那一版的映像要還在 ECR（最近 10 個），已經被清除的版本要走標準回復，由 CD 重新建置。也可以用**目前的模板搭配舊映像**，但映像不能早於 `backend-go-v1.0.7`：把指令的模板與參數檔換成目前 `main` 的 `infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json`，`GoImageUri` 用舊映像的 digest。
+**每個 `backend-go-v*` tag 的模板都可用**（見「回復的下限」），但 `backend-go-v1.1.2` 之前的模板沒有保留並行數，用它更新會移除同時執行的上限（見「只有 AI 解析函式設定保留並行數」）；下面的指令取出整個 tag 的 `infra`，可以直接用；但那一版的映像要還在 ECR（最近 10 個），已經被清除的版本要走標準回復，由 CD 重新建置。也可以用**目前的模板搭配舊映像**，但映像不能早於 `backend-go-v1.0.7`：把指令的模板與參數檔換成目前 `main` 的 `infra/ai-parser.yaml` 與 `infra/params/prod-ai-parser.json`，`GoImageUri` 用舊映像的 digest。
 
 先列出最近 10 個發版 tag，看過再選：
 
@@ -1840,7 +1840,7 @@ PLATFORM_TAG="<前一個 platform-v tag>"
 
 ### AI 費用的緊急關閉
 
-正式 API 的 `POST /api/photos/agent` 會呼叫 Anthropic 的模型，模型費用依用量計算。現有的防護有兩層：AI 路由的節流（每秒 2 個請求、突發 5 個，只限這一條路由，Python 路由不受影響），以及 Anthropic Console 的用量上限（Anthropic 帳戶的設定，不在 repo，建議一定要設）。節流只限制速度，沒有總量上限，所以需要一套可以立刻動手的關閉程序。程序分成「立即止血」與「長期關閉」：立即止血有兩種做法（1a 首選、1b 備案），都是 stack 外的手動變更，立刻生效、不需要發版：1a 已在 2026-12-03 的上線驗收演練成功，1b 沒有演練、是尚未實測的備案，只在 1a 失敗時才使用；長期關閉（2）要改模板並發版。
+正式 API 的 `POST /api/photos/agent` 會呼叫 Anthropic 的模型，模型費用依用量計算。現有的防護有三層：AI 路由的節流（每秒 2 個請求、突發 5 個，只限這一條路由，Python 路由不受影響）、Go 函式最多同時執行 10 個（保留並行數），以及 Anthropic Console 的用量上限（Anthropic 帳戶的設定，不在 repo，建議一定要設）。前兩層只限制速度，沒有總量上限，所以需要一套可以立刻動手的關閉程序。程序分成「立即止血」與「長期關閉」：立即止血有兩種做法（1a 首選、1b 備案），都是 stack 外的手動變更，立刻生效、不需要發版：1a 已在 2026-12-03 的上線驗收演練成功，1b 沒有演練、是尚未實測的備案，只在 1a 失敗時才使用；長期關閉（2）要改模板並發版。
 
 **1a. 立即止血（首選）：把 Go 函式的保留並行數設為 0**
 
@@ -1856,17 +1856,26 @@ aws lambda put-function-concurrency \
   --reserved-concurrent-executions 0
 ```
 
-效果：AI 的提交與背景 worker 的呼叫都被 Lambda 節流而失敗，不會再呼叫模型；Python 路由不受影響（已經在執行中的解析會跑完）。**這是 stack 外的手動變更**：模板沒有設定保留並行數，漂移偵測也看不到這個屬性，所以恢復一定要自己做並確認，否則 AI 會一直失敗：
+效果：AI 的提交與背景 worker 的呼叫都被 Lambda 節流而失敗，不會再呼叫模型；Python 路由不受影響（已經在執行中的解析會跑完）。**這是 stack 外的手動變更**：模板的值沒有改變時，CD 部署也不會把它改回來，所以恢復一定要自己做並確認，否則 AI 會一直失敗。恢復是把保留並行數**設回部署中的模板的值**，目前是 10；先以 `naver-readonly` 讀出 `prod-ai-parser` 部署中的模板，值不同時以讀到的為準：
 
 ```bash
-# 恢復：移除保留並行數的設定
-aws lambda delete-function-concurrency --function-name prod-ai-parser-go-photo-parser
+# 讀出部署中的模板的值
+aws cloudformation get-template --stack-name prod-ai-parser \
+  --profile naver-readonly --region ap-northeast-1 \
+  --query TemplateBody --output text | grep 'ReservedConcurrentExecutions:'
 
-# 確認沒有殘留設定：回應裡不應該再有 ReservedConcurrentExecutions
+# 恢復：設回模板的值
+aws lambda put-function-concurrency \
+  --function-name prod-ai-parser-go-photo-parser \
+  --reserved-concurrent-executions 10
+
+# 確認：ReservedConcurrentExecutions 等於模板的值
 aws lambda get-function-concurrency --function-name prod-ai-parser-go-photo-parser
 ```
 
-演練結果（2026-12-03，取得使用者同意後對正式 Go 函式執行）：帳戶的 Lambda 並行上限只有 10（見「不設定保留並行數」），但這個帳戶允許把保留並行數設為 0。設為 0 之後，AI 請求回 HTTP 503，Python 路由維持正常；以 `delete-function-concurrency` 恢復後，`get-function-concurrency` 沒有輸出（沒有殘留設定）。所以 1a 可以直接使用；只有日後指令被拒絕（例如帳戶設定改變）時，才改用 1b。
+**不要用 `delete-function-concurrency` 恢復**：它會把同時執行的上限一起移除，AI 解析看起來正常，但少了一層費用防護。
+
+演練結果（2026-12-03，取得使用者同意後對正式 Go 函式執行）：當時帳戶的 Lambda 並行上限只有 10、模板沒有設定保留並行數，帳戶允許把保留並行數設為 0。設為 0 之後，AI 請求回 HTTP 503，Python 路由維持正常；以 `delete-function-concurrency` 恢復後，`get-function-concurrency` 沒有輸出（沒有殘留設定）。現在的恢復指令改成設回 10，用的是和止血相同的 `put-function-concurrency`，還沒有重新演練。1a 可以直接使用；只有日後指令被拒絕（例如帳戶設定改變）時，才改用 1b。
 
 **1b. 立即止血（備案，尚未實測）：1a 失敗時，以 `update-stage` 把 AI 路由的節流暫時設為 0**
 
@@ -1921,9 +1930,9 @@ API Gateway 是否接受節流值 0 尚未實測（見上）；兩種做法都�
    - `infra/contract/aiparser/ai_parser_test.go`：`TestAIParserInterfaceMatchesOtherTemplates`（要求 API 模板的 `AiAgentIntegration` 與 `AiAgentInvokePermission` 存在，並匯入 Go 函式的 ARN）。
 3. 經 PR 審查，bump `infra/platform/VERSION`（純文字，第一行就是版號，例如 `1.0.0` 改成 `1.0.1`），由 Platform CD 部署。
 4. 同時發布 Web 版本，移除網站的「使用 AI 解析」開關（bump `apps/web/package.json` 的版號，由 Web CD 部署網站並建立 tag；開關不再有建置旗標，要改程式才能隱藏）。
-5. 在這些完成之前，立即止血的設定維持不動；完成後再恢復（`delete-function-concurrency`），或保留。`prod-ai-parser` 本身可以留著（沒有路由就不會被呼叫），之後要不要刪除另行決定（它的 export 被 API stack 匯入時不能刪，路由移除後才可以）。
+5. 在這些完成之前，立即止血的設定維持不動；完成後再恢復（設回模板的值，見 1a），或保留。`prod-ai-parser` 本身可以留著（沒有路由就不會被呼叫），之後要不要刪除另行決定（它的 export 被 API stack 匯入時不能刪，路由移除後才可以）。
 
-1a 的立即止血與恢復已在 2026-12-03 的上線驗收演練過一次（結果見 1a）；1b 沒有演練。測試環境的 AI 費用則由整個 stage 的節流限制（見「不設定保留並行數」），測試 stage 本來就只承載測試用的路由，所以整個 stage 節流是安全的。
+1a 的立即止血與恢復已在 2026-12-03 的上線驗收演練過一次（結果見 1a）；1b 沒有演練。測試環境的 AI 費用則由整個 stage 的節流與測試函式自己的保留並行數限制（見「只有 AI 解析函式設定保留並行數」），測試 stage 本來就只承載測試用的路由，所以整個 stage 節流是安全的。
 
 ## 發版檢查清單
 
@@ -2062,7 +2071,7 @@ repo:<owner>@<ownerId>/<repo>@<repoId>:environment:<production 或 test>
    | stats count() by bin(1h)
    ```
 
-三個訊號持續出現時，先看「其他設計決策」的「不設定保留並行數」裡「任務服務的並行名額會被擠掉」那一項。
+三個訊號持續出現時，先看「其他設計決策」的「只有 AI 解析函式設定保留並行數」裡「任務服務的並行名額會被擠掉」那一項。
 
 ### 呼叫任務服務的往返時間
 
@@ -2183,16 +2192,17 @@ filter event = "dispatch_failure"
 
 ## 其他設計決策
 
-### 不設定保留並行數
+### 只有 AI 解析函式設定保留並行數
 
-Go 函式（測試與正式）與 Python 函式（含打包服務函式與任務服務函式）都沒有設定 Lambda 的「保留並行數」（`ReservedConcurrentExecutions`）：
+測試與正式的 Go 函式各設定 Lambda 的「保留並行數」（`ReservedConcurrentExecutions`）10，同一時間最多執行 10 個，提交與背景解析合計。Python 的三支函式（照片、打包服務、任務服務）都沒有設定：
 
-- 帳戶的 Lambda 並行上限只有 10，由帳戶內所有函式共用；Lambda 一律保留 100 個未保留並行數，所以上限 10 的帳戶無法替任何函式設定大於 0 的保留並行數。這條限制只針對大於 0 的值：保留並行數會從未保留的並行數池扣除，而未保留的部分必須至少留下上面說的 100 個，上限 10 做不到；設為 0 不會占用任何並行數，不受這條限制，所以可以用於緊急止血（2026-12-03 已演練，見「AI 費用的緊急關閉」）。
-- AI 費用改由 API stage 的節流限制：**測試環境整個 stage 節流**（每秒 2 個請求、突發 5 個），因為測試 stage 只有測試用的路由；**正式環境只對 AI 路由節流**（同樣每秒 2 個請求、突發 5 個），因為正式 stage 還承載一般任務的提交、任務查詢與打包等不節流的路由，不能整個 stage 節流（HTTP API 不支援 AWS WAF，路由層級的節流只能以 stage 的 `RouteSettings` 設定）。
-- 代價：10 個並行數是共用的，Go 函式（測試或正式）大量執行時，可能讓正式的 Python 函式或其他專案的函式被節流。
-- 要立刻停掉正式的 AI 解析時，保留並行數是「緊急止血」才用的手動設定，不由模板管理（見「AI 費用的緊急關閉」）；2026-12-03 的演練確認這個帳戶允許把正式 Go 函式的保留並行數設為 0。
-- 日後在 Service Quotas 把帳戶的並行上限調高之後，可以用模板加回保留並行數。
-- **任務服務的並行名額會被擠掉**：任務服務同時承接沒有節流的 `GET /api/jobs/{job_id}` 輪詢、一般任務的提交，以及 Go 函式與擷取 worker 的內部呼叫，又不能保留並行數。輪詢量大時會擠掉 `create` 與 `claim`（回 503，可以恢復）和 `complete`（結果可能被丟掉，見「期限之後送到的結果會被丟掉」）。那一節的三個訊號持續出現時，再評估兩個對策：對 `GET /api/jobs/{job_id}` 加節流（平台 patch），或用同一個映像拆出只收內部呼叫的函式。
+- **帳戶的 Lambda 並行上限是 1000**（`ap-northeast-1`，2026-12-25 從 10 提高）。保留並行數同時是下限與上限：這些名額只給那支函式用，那支函式也不能用更多。兩支 Go 函式共保留 20 個，其他函式共用剩下的 980 個。
+- **為什麼要設定**：以前整個帳戶只有 10 個名額，間接限制了 AI 解析。上限提高後，只剩 API stage 的節流；解析變慢時（函式最長執行 360 秒），同時執行數可以累積到約 720 個（每秒 2 個乘上 360 秒的估計值）。
+- **為什麼是 10**：等於以前整個帳戶的上限，不會比以前更受限。2026-12-25 查近 30 天的指標，正式函式平常最多同時執行 2 個，只有一天達到 10 個。`Throttles` 指標持續大於 0 時再調高。
+- **API stage 的節流仍然需要**：**測試環境整個 stage 節流**（每秒 2 個請求、突發 5 個），因為測試 stage 只有測試用的路由；**正式環境只對 AI 路由節流**（同樣每秒 2 個請求、突發 5 個），因為正式 stage 還承載一般任務的提交、任務查詢與打包等不節流的路由，不能整個 stage 節流（HTTP API 不支援 AWS WAF，路由層級的節流只能以 stage 的 `RouteSettings` 設定）。解析很快時，主要由節流限制；解析變慢時，由保留並行數限制。兩者都不限制總費用，總量由 Anthropic Console 的用量上限控制。
+- **帳戶上限不能低於 120**：Lambda 要求至少留 100 個名額給沒有設定的函式，加上兩支函式保留的 20 個。低於這個值時，設定保留並行數的部署會失敗（依 AWS 文件推論，未實測）。
+- 要立刻停掉正式的 AI 解析時，把正式函式的保留並行數暫時設為 0，恢復時設回模板的值（見「AI 費用的緊急關閉」）。
+- **任務服務的並行名額會被擠掉**：任務服務同時承接沒有節流的 `GET /api/jobs/{job_id}` 輪詢、一般任務的提交，以及 Go 函式與擷取 worker 的內部呼叫，也沒有保留並行數。帳戶上限提高到 1000 之後很難發生，但輪詢量極大時仍會擠掉 `create` 與 `claim`（回 503，可以恢復）和 `complete`（結果可能被丟掉，見「期限之後送到的結果會被丟掉」）。那一節的三個訊號持續出現時，再評估三個對策：替任務服務設定保留並行數、對 `GET /api/jobs/{job_id}` 加節流（平台 patch），或用同一個映像拆出只收內部呼叫的函式。
 
 ### 自呼叫權限涵蓋帶版本的函式 ARN
 
