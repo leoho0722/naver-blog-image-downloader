@@ -450,9 +450,12 @@ func TestAIParserNamesDerivedFromStackName(t *testing.T) {
 	}
 }
 
+// spectra-scenario: backend-ai-photo-parser / 兩個環境都設定上限
+// spectra-scenario: backend-ai-photo-parser / 兩個環境都設定上限 / 各環境的值
+//
 // TestAIParserFunctionProperties 確認 Go 函式的每個屬性等於測試 Go 函式現況 (prod-inventory.md)，且屬性不多也不少：
 // 容器映像、x86_64、2048 MB、360 秒、文字格式日誌並指向模板建立的日誌群組、使用自己的執行角色；
-// 整份模板都不設定保留並行數與預先佈建並行數 (帳戶的 Lambda 並行上限只有 10，無法保留)。
+// 保留並行數是 10，讓 AI 解析同時執行的數量有固定上限，不隨帳戶的 Lambda 並行上限改變；整份模板只有這支函式設定保留並行數，也都不設定預先佈建並行數。
 func TestAIParserFunctionProperties(t *testing.T) {
 	for _, environment := range aiParserEnvironments {
 		t.Run(environment, func(t *testing.T) {
@@ -460,8 +463,8 @@ func TestAIParserFunctionProperties(t *testing.T) {
 			properties := view.properties(t, goFunctionID)
 			what := view.Name + " 的 Go 函式"
 
-			requireFieldNames(t, what, properties, "Architectures", "Code", "Description", "Environment", "FunctionName", "LoggingConfig", "MemorySize", "PackageType", "Role", "Timeout")
-			requireKeyMissing(t, what, properties, "ReservedConcurrentExecutions")
+			requireFieldNames(t, what, properties, "Architectures", "Code", "Description", "Environment", "FunctionName", "LoggingConfig", "MemorySize", "PackageType", "ReservedConcurrentExecutions", "Role", "Timeout")
+			requireString(t, what+" 的 ReservedConcurrentExecutions", properties["ReservedConcurrentExecutions"], "10")
 			requireString(t, what+" 的 PackageType", properties["PackageType"], "Image")
 			requireStrings(t, what+" 的 Architectures", properties["Architectures"], "x86_64")
 			requireString(t, what+" 的 Code.ImageUri", mustDig(t, what, properties, "Code", "ImageUri"), "${GoImageUri}")
@@ -476,10 +479,17 @@ func TestAIParserFunctionProperties(t *testing.T) {
 		})
 	}
 
+	reservedCount := 0
 	for _, text := range collectStrings(loadAIParser(t, "test").Template.Document) {
-		if text == "ReservedConcurrentExecutions" || text == "ProvisionedConcurrencyConfig" {
-			t.Errorf("模板含有 %s：不設定保留並行數 (見 design 的「不設定保留並行數」)", text)
+		if text == "ReservedConcurrentExecutions" {
+			reservedCount++
 		}
+		if text == "ProvisionedConcurrencyConfig" {
+			t.Errorf("模板含有 %s：AI 解析函式只設定保留並行數，不設定預先佈建並行數", text)
+		}
+	}
+	if reservedCount != 1 {
+		t.Errorf("模板出現 %d 次 ReservedConcurrentExecutions，應剛好 1 次 (只有 AI 解析函式設定)，其他函式也保留會減少帳戶共用的名額", reservedCount)
 	}
 }
 
