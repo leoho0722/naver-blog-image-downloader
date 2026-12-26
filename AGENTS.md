@@ -88,8 +88,17 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
   - `max` 與 `ultra` 只在使用者指定時使用。
 - **AI 審查失敗**：LKAIKit 可能因為 API Key 額度用完而失敗，不能當成唯一的審查；log 寫「已達到用量上限」時不必重跑。
 - **兩邊的 🟡 意思不同**：`/code-review` 的 🟡 是 Nit，不必在合併前修正；LKAIKit 的 🟡 是「建議修正」，合併前已經出來的會擋住合併。
-- **要修的意見**：`/code-review` 的 Important、LKAIKit 的 🔴 與 🟡，以及兩邊指出文件寫錯事實的意見。其他意見列給使用者決定，不為它們再推送。
-- **需要再審一輪時只審新的差異**：例如 `/code-review <等級> <上次審查的 commit>..HEAD`，等級依新的差異決定。同一個 PR 審滿三輪還有要修的意見時，停下來向使用者回報，先檢討做法再繼續。
+- **要修的意見**：`/code-review` 的 Important、LKAIKit 的 🔴 與 🟡，以及兩邊指出文件寫錯事實的意見。
+- **可選的意見由你判斷**：其他意見（例如 `/code-review` 的 Nit、LKAIKit 的 🟢）值得改的，和要修的意見放在同一次推送；不改的，在最後回報時各用一句話說明理由。不為它們停下來問，也不為它們另外推送；這一輪沒有要修的意見時，只在回報中說明。
+- **需要再審一輪時只審新的差異**：例如 `/code-review <等級> <上次審查的 commit>..HEAD`，等級依新的差異決定。修正改到規則、指令、數值或程式行為時要再審一輪，只改措辭或排版時不必。同一個 PR 審滿三輪還有要修的意見時，停下來向使用者回報，先檢討做法再繼續。
+
+### 合併 PR
+
+- **合併前的條件**（不論有沒有事先授權）：`/code-review` 跑完，已經出來的要修意見都處理好，最新 commit 觸發的 CI 全部跑完並通過。CI 要自己查，不能只看 GitHub 准不准合併。PR AI Review（LKAIKit）除外：不必等它跑完，因為額度用完而失敗也不影響合併，但它已經出來的 🔴 與 🟡 仍要處理。
+- **事先授權只涵蓋下列內容**：使用者交代任務時說「審查沒問題就直接合併」這類話，而且整個 PR 只有下列內容時，條件成立就直接合併，再回報結果。只對這個任務有效，不沿用到下一個任務。
+  - 給人看的文件（例如各層的 `README.md`）與 `openspec/`。規範 agent 行為的檔案不算：`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`.claude/`、`.agents/` 與 `openspec/config.yaml`。
+  - 新增或修改測試檔；刪除或略過測試、放寬檢查，以及改測試設定或 CI workflow 都不算。
+- **其他 PR 都要使用者同意才合併**，除非使用者授權時明講包含它，例如「合併並部署」。PR 可以合併了才問，而且只問一次；問過之後又推送修正時不必重問，但使用者同意後，要先確認最新的 commit 仍符合條件；做法和問的時候說的不同時，要重新問。
 
 ### 驗證在 Dev Container 內執行
 
@@ -99,7 +108,7 @@ backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Conta
 
 - **uv**：版本必須等於 `apps/backend/pyproject.toml` 的 `required-version`。不符時，在 `apps/backend` 以外的目錄執行 `UV_TOOL_BIN_DIR=<暫存目錄> uv tool install uv==<版本>`，再把那個目錄放到 `PATH` 最前面。
 - **Python 虛擬環境**：雲端的檔案沒有和 macOS 共用，可以直接使用預設的 `apps/backend/.venv`，不必設定 `UV_PROJECT_ENVIRONMENT`。
-- **Go**：滿足 `go.mod` 的 `go` 那一行要求的最低版本即可，不必和 `toolchain` 那一行完全相同。本機版本低於 `toolchain` 時，`go` 預設會自動下載並改用那個版本，讓它下載即可；下載失敗、但本機版本已滿足 `go` 那一行時，在指令前加上 `GOTOOLCHAIN=local`，直接用本機版本執行。
+- **Go**：滿足 `go.mod` 的 `go` 那一行要求的最低版本即可，不必和 `toolchain` 那一行完全相同。本機版本低於 `toolchain` 時，`go` 預設會自動下載並改用那個版本，讓它下載即可；下載失敗、但本機版本已滿足 `go` 那一行時，在指令前加上 `GOTOOLCHAIN=local`，直接用本機版本執行，並在回報中寫明實際使用的 Go 版本和 `toolchain` 不同，CI 的結果可能不一樣。
 - **其他工具**：版本要符合 `.devcontainer/` 與各元件的設定。
 - **Docker**：可能已安裝但服務沒有啟動，要先啟動才能使用。
 - **做不到時**：工具裝不起來、版本不符或指令無法執行時，照實回報哪些沒有驗證，不改用不符合要求的版本，也不修改版本設定。
