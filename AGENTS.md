@@ -80,7 +80,7 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 根目錄的 `REVIEW.md` 是 Claude Code `/code-review` 的審查指示，讀的是 `origin/main` 上的版本，所以修改要合併並 `git fetch` 之後才生效。CI 的 PR AI Review（LKAIKit）不讀這個檔案，它的提示詞在 `.github/scripts/ai-review/prompts.mjs`。
 
-- **每次開 PR 都要審查**：開完 PR 就執行一次 `/code-review <等級>`，只改文件的 PR 也一樣。等級依 PR 內容決定，符合多項時取最高的，並在回報時寫明選了哪一級與理由：
+- **每次開 PR 都要審查**：開完 PR 就執行一次 `/code-review <等級>`，只改文件的 PR 也一樣。合併前必須跑完，並依下方「要修的意見」處理。等級依 PR 內容決定，符合多項時取最高的，並在回報時寫明選了哪一級與理由：
   - `low`：只改措辭、排版或註解，不改變規則、指令與數值。
   - `medium`：改到規則或操作步驟的文件、測試、開發工具，或單一元件內影響範圍小的修正。
   - `high`：新功能、行為或 API 變更、執行時依賴升級，或跨元件的改動。
@@ -95,7 +95,7 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Container（`.devcontainer/`）裡執行，不在 macOS 本機直接跑，指令見各元件的 CLAUDE.md。例外是 `cfn-lint` 與 Docker 指令：Dev Container 不保證提供，在主機執行（見 `infra/README.md`）。Python 在容器內使用 `containerEnv` 的 `UV_PROJECT_ENVIRONMENT` 指定的環境，不能用到 `apps/backend/.venv`：那是本機 macOS 建立、經掛載共用的，容器內的 uv 用到它會換成 Linux 版，本機就不能再用。
 
-雲端 session（例如 Claude Code on the web）本身就是隔離的 Linux 環境，不必另外啟動這個 Dev Container，直接在裡面執行各元件 CLAUDE.md 的指令。工具版本要符合 `.devcontainer/` 與各元件的設定；裝不起來或版本不符時照實回報，不改用其他版本，也不修改版本設定。
+雲端 session（例如 Claude Code on the web）本身就是隔離的 Linux 環境，不必另外啟動這個 Dev Container，直接在裡面執行各元件 CLAUDE.md 的指令，包括寫明要在主機執行的 `cfn-lint` 與 Docker 指令；無法執行時照實回報哪些沒有驗證。工具版本要符合 `.devcontainer/` 與各元件的設定；裝不起來或版本不符時照實回報，不改用其他版本，也不修改版本設定。
 
 ### 版號管理與發布流程
 
