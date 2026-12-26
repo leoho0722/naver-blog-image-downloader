@@ -94,10 +94,10 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 ### 合併 PR
 
-- **合併前的條件**（不論有沒有事先授權）：`/code-review` 跑完，已經出來的要修意見都處理好，最新 commit 觸發的 CI 全部跑完並通過。CI 要自己查：`main` 沒有設定必要檢查，CI 失敗或還沒跑完時 GitHub 也不會擋。PR AI Review（LKAIKit）除外：不必等它跑完，因為額度用完而失敗也不影響合併，但它已經出來的 🔴 與 🟡 仍要處理。
+- **合併前的條件**（不論有沒有事先授權）：`/code-review` 跑完，已經出來的要修意見都處理好，最新 commit 觸發的 CI 全部跑完並通過。CI 要自己查，不能只看 GitHub 准不准合併。PR AI Review（LKAIKit）除外：不必等它跑完，因為額度用完而失敗也不影響合併，但它已經出來的 🔴 與 🟡 仍要處理。
 - **事先授權只涵蓋下列內容**：使用者交代任務時說「審查沒問題就直接合併」這類話，而且整個 PR 只有下列內容時，條件成立就直接合併，再回報結果。只對這個任務有效，不沿用到下一個任務。
-  - 文件（`*.md`）與 `openspec/`。
-  - 新增或修改測試；刪除或略過測試、放寬檢查不算。
+  - 給人看的文件（例如各層的 `README.md`）與 `openspec/`。規範 agent 行為的檔案不算：`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`.claude/`、`.agents/` 與 `openspec/config.yaml`。
+  - 新增或修改測試檔；刪除或略過測試、放寬檢查，以及改測試設定或 CI workflow 都不算。
 - **其他 PR 都要使用者同意才合併**，除非使用者授權時明講包含它，例如「合併並部署」。PR 可以合併了才問，而且只問一次；問過之後又推送修正時不必重問，但使用者同意後，要先確認最新的 commit 仍符合條件；做法和問的時候說的不同時，要重新問。
 
 ### 驗證在 Dev Container 內執行
