@@ -95,7 +95,14 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Container（`.devcontainer/`）裡執行，不在 macOS 本機直接跑，指令見各元件的 CLAUDE.md。例外是 `cfn-lint` 與 Docker 指令：Dev Container 不保證提供，在主機執行（見 `infra/README.md`）。Python 在容器內使用 `containerEnv` 的 `UV_PROJECT_ENVIRONMENT` 指定的環境，不能用到 `apps/backend/.venv`：那是本機 macOS 建立、經掛載共用的，容器內的 uv 用到它會換成 Linux 版，本機就不能再用。
 
-雲端 session（例如 Claude Code on the web）本身就是隔離的 Linux 環境，不必另外啟動這個 Dev Container，直接在裡面執行各元件 CLAUDE.md 的指令，包括寫明要在主機執行的 `cfn-lint` 與 Docker 指令；無法執行時照實回報哪些沒有驗證。工具版本要符合 `.devcontainer/` 與各元件的設定；裝不起來或版本不符時照實回報，不改用其他版本，也不修改版本設定。
+雲端 session（例如 Claude Code on the web）本身就是隔離的 Linux 環境，不必另外啟動這個 Dev Container，直接在裡面執行各元件 CLAUDE.md 的指令，包括寫明要在主機執行的 `cfn-lint` 與 Docker 指令。元件文件寫「在 Dev Container 內」或「在主機」時，雲端以這一段為準：
+
+- **uv**：版本必須等於 `apps/backend/pyproject.toml` 的 `required-version`。不符時，在 `apps/backend` 以外的目錄執行 `UV_TOOL_BIN_DIR=<暫存目錄> uv tool install uv==<版本>`，再把那個目錄放到 `PATH` 最前面。
+- **Python 虛擬環境**：雲端的檔案沒有和 macOS 共用，可以直接使用預設的 `apps/backend/.venv`，不必設定 `UV_PROJECT_ENVIRONMENT`。
+- **Go**：滿足 `go.mod` 的 `go` 那一行要求的最低版本即可，不必和 `toolchain` 那一行完全相同。本機版本低於 `toolchain` 時，`go` 預設會自動下載並改用那個版本，讓它下載即可；下載失敗、但本機版本已滿足 `go` 那一行時，在指令前加上 `GOTOOLCHAIN=local`，直接用本機版本執行。
+- **其他工具**：版本要符合 `.devcontainer/` 與各元件的設定。
+- **Docker**：可能已安裝但服務沒有啟動，要先啟動才能使用。
+- **做不到時**：工具裝不起來、版本不符或指令無法執行時，照實回報哪些沒有驗證，不改用不符合要求的版本，也不修改版本設定。
 
 ### 版號管理與發布流程
 
