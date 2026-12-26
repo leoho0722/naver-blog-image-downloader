@@ -80,10 +80,16 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 根目錄的 `REVIEW.md` 是 Claude Code `/code-review` 的審查指示，讀的是 `origin/main` 上的版本，所以修改要合併並 `git fetch` 之後才生效。CI 的 PR AI Review（LKAIKit）不讀這個檔案，它的提示詞在 `.github/scripts/ai-review/prompts.mjs`。
 
-- **每次開 PR 都要審查**：開完 PR 就執行一次 `/code-review high`，只改文件的 PR 也一樣。LKAIKit 可能因為 API Key 額度用完而失敗，不能當成唯一的審查；log 寫「已達到用量上限」時不必重跑。
+- **每次開 PR 都要審查**：開完 PR 就執行一次 `/code-review <等級>`，只改文件的 PR 也一樣。等級依 PR 內容決定，符合多項時取最高的，並在回報時寫明選了哪一級與理由：
+  - `low`：只改措辭、排版或註解，不改變規則、指令與數值。
+  - `medium`：改到規則或操作步驟的文件、測試、開發工具，或單一元件內影響範圍小的修正。
+  - `high`：新功能、行為或 API 變更、執行時依賴升級，或跨元件的改動。
+  - `xhigh`：部署與發版流程、CloudFormation 與權限、secret、資料刪除或覆蓋、並行與重試。
+  - `max` 與 `ultra` 只在使用者指定時使用。
+- **AI 審查失敗**：LKAIKit 可能因為 API Key 額度用完而失敗，不能當成唯一的審查；log 寫「已達到用量上限」時不必重跑。
 - **兩邊的 🟡 意思不同**：`/code-review` 的 🟡 是 Nit，不必在合併前修正；LKAIKit 的 🟡 是「建議修正」，合併前已經出來的會擋住合併。
 - **要修的意見**：`/code-review` 的 Important、LKAIKit 的 🔴 與 🟡，以及兩邊指出文件寫錯事實的意見。其他意見列給使用者決定，不為它們再推送。
-- **需要再審一輪時只審新的差異**：例如 `/code-review high <上次審查的 commit>..HEAD`。同一個 PR 審滿三輪還有要修的意見時，停下來向使用者回報，先檢討做法再繼續。
+- **需要再審一輪時只審新的差異**：例如 `/code-review <等級> <上次審查的 commit>..HEAD`，等級依新的差異決定。同一個 PR 審滿三輪還有要修的意見時，停下來向使用者回報，先檢討做法再繼續。
 
 ### 驗證在 Dev Container 內執行
 
