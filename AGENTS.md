@@ -88,8 +88,15 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
   - `max` 與 `ultra` 只在使用者指定時使用。
 - **AI 審查失敗**：LKAIKit 可能因為 API Key 額度用完而失敗，不能當成唯一的審查；log 寫「已達到用量上限」時不必重跑。
 - **兩邊的 🟡 意思不同**：`/code-review` 的 🟡 是 Nit，不必在合併前修正；LKAIKit 的 🟡 是「建議修正」，合併前已經出來的會擋住合併。
-- **要修的意見**：`/code-review` 的 Important、LKAIKit 的 🔴 與 🟡，以及兩邊指出文件寫錯事實的意見。其他意見列給使用者決定，不為它們再推送。
+- **要修的意見**：`/code-review` 的 Important、LKAIKit 的 🔴 與 🟡，以及兩邊指出文件寫錯事實的意見。
+- **可選的意見由你判斷**：其他意見（例如 `/code-review` 的 Nit、LKAIKit 的 🟢）值得改的，和要修的意見放在同一次推送；不改的，在最後回報時各用一句話說明理由。不為它們停下來問，也不為它們另外推送。
 - **需要再審一輪時只審新的差異**：例如 `/code-review <等級> <上次審查的 commit>..HEAD`，等級依新的差異決定。同一個 PR 審滿三輪還有要修的意見時，停下來向使用者回報，先檢討做法再繼續。
+
+### 合併 PR
+
+- **開頭就授權的，做到合併為止**：使用者交代任務時說「審查沒問題就直接合併」這類話，就涵蓋這個任務開的 PR。`/code-review` 跑完、已經出來的要修意見都處理好、必要的檢查通過後直接合併，再回報結果。只對這個任務有效，不沿用到下一個任務。
+- **沒有事先授權時只問一次**：PR 可以合併了才問。問過之後又推送修正時，不必每次重問，等使用者回覆即可。
+- **以下仍要個別問**，除非使用者在授權時明講包含它：改到部署內容（合併後 CD 會部署到正式環境）、改到權限或 secret、刪除資料，以及做法和當初說的不同。
 
 ### 驗證在 Dev Container 內執行
 
@@ -99,7 +106,7 @@ backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Conta
 
 - **uv**：版本必須等於 `apps/backend/pyproject.toml` 的 `required-version`。不符時，在 `apps/backend` 以外的目錄執行 `UV_TOOL_BIN_DIR=<暫存目錄> uv tool install uv==<版本>`，再把那個目錄放到 `PATH` 最前面。
 - **Python 虛擬環境**：雲端的檔案沒有和 macOS 共用，可以直接使用預設的 `apps/backend/.venv`，不必設定 `UV_PROJECT_ENVIRONMENT`。
-- **Go**：滿足 `go.mod` 的 `go` 那一行要求的最低版本即可，不必和 `toolchain` 那一行完全相同。本機版本低於 `toolchain` 時，`go` 預設會自動下載並改用那個版本，讓它下載即可；下載失敗、但本機版本已滿足 `go` 那一行時，在指令前加上 `GOTOOLCHAIN=local`，直接用本機版本執行。
+- **Go**：滿足 `go.mod` 的 `go` 那一行要求的最低版本即可，不必和 `toolchain` 那一行完全相同。本機版本低於 `toolchain` 時，`go` 預設會自動下載並改用那個版本，讓它下載即可；下載失敗、但本機版本已滿足 `go` 那一行時，在指令前加上 `GOTOOLCHAIN=local`，直接用本機版本執行，並在回報中寫明實際使用的 Go 版本和 `toolchain` 不同，CI 的結果可能不一樣。
 - **其他工具**：版本要符合 `.devcontainer/` 與各元件的設定。
 - **Docker**：可能已安裝但服務沒有啟動，要先啟動才能使用。
 - **做不到時**：工具裝不起來、版本不符或指令無法執行時，照實回報哪些沒有驗證，不改用不符合要求的版本，也不修改版本設定。
