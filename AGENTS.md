@@ -71,6 +71,14 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 
 使用正體中文撰寫 Conventional Commits：`<type>(<scope>): <描述>`，body 使用列點格式。
 
+### 程式碼審查
+
+根目錄的 `REVIEW.md` 是 Claude Code `/code-review` 的審查指示，讀的是 `origin/main` 上的版本，所以修改要合併並 `git fetch` 之後才生效。CI 的 PR AI Review（LKAIKit）不讀這個檔案，它的提示詞在 `.github/scripts/ai-review/prompts.mjs`。
+
+- **兩邊的 🟡 意思不同**：`/code-review` 的 🟡 是 Nit，不必在合併前修正；LKAIKit 的 🟡 是「建議修正」，會擋住合併。
+- **要修的意見**：`/code-review` 的 Important、LKAIKit 的 🔴 與 🟡，以及兩邊指出文件寫錯事實的意見。其他意見列給使用者決定，不為它們再推送。
+- **需要再審一輪時只審新的差異**：例如 `/code-review high <上次審查的 commit>..HEAD`。同一個 PR 審滿三輪還有要修的意見時，停下來向使用者回報，先檢討做法再繼續。
+
 ### 驗證在 Dev Container 內執行
 
 backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Container（`.devcontainer/`）裡執行，不在 macOS 本機直接跑，指令見各元件的 CLAUDE.md。例外是 `cfn-lint` 與 Docker 指令：Dev Container 不保證提供，在主機執行（見 `infra/README.md`）。Python 在容器內使用 `containerEnv` 的 `UV_PROJECT_ENVIRONMENT` 指定的環境，不能用到 `apps/backend/.venv`：那是本機 macOS 建立、經掛載共用的，容器內的 uv 用到它會換成 Linux 版，本機就不能再用。
