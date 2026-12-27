@@ -10,6 +10,8 @@
 # Spectra CLI 產生的 skill
 .agents/skills/** linguist-generated
 .claude/skills/** linguist-generated
+# verify 是手寫的 skill，PR 中要正常顯示差異並接受審查
+.claude/skills/verify/** -linguist-generated
 
 # archify 產生的架構圖
 .archify/** linguist-generated
