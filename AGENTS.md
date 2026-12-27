@@ -53,6 +53,21 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 - **單一元件的規則**寫在該元件的 `CLAUDE.md`。修改某個元件之前，先讀它的 `CLAUDE.md`：`apps/backend/`、`apps/backend-go/`、`apps/web/` 各有一份，有些工具不會自動載入子資料夾的規則。
 - 開頭的 Spectra 區塊由 `spectra update` 產生，不要手動修改。
 
+## 產品、設計與安全原則
+
+提案、實作或審查需要取捨時，以這裡為準；細節以連結的文件與規格為準。
+
+- **產品**：讓使用者不必安裝，就能取得一篇公開 Naver Blog 文章的照片。只處理看得到的公開文章，不繞過登入或權限。
+- **隱私**：
+  - 只保留完成任務需要的資料，任務與打包檔以 S3 到期規則清除。隱私政策要如實描述實際做法，改變蒐集、保存或第三方服務時同一個 PR 一起更新（規則見 `openspec/specs/web-privacy-policy/spec.md`）。
+  - 文章內容只在使用者開啟「使用 AI 解析」時送到 Anthropic。
+- **設計**：四種語言與亮暗主題要一起完成；優先用瀏覽器原生元件；錯誤訊息用使用者看得懂的白話，技術原因只寫進紀錄。
+- **安全**：下面是不能直接信任的來源，以及對應的保護，新增或修改功能時不可繞過或放寬：
+  - 使用者送來的網址，以及 Naver 回傳的內容與重新導向：程式下載文章或照片時只連核准的主機，重新導向的目的地也要檢查。
+  - AI 模型的輸出：當成資料檢查後才使用。
+  - PR 的程式碼：執行它的 job 拿不到 AWS 權限；有寫入權限的 GitHub token 只交給需要它的步驟，不留在 checkout 裡；正式部署只接受 `main` 上的 commit。能合併到 `main` 就等同擁有帳戶管理權限（見 [infra/README.md](infra/README.md) 的「信任假設與已接受的殘餘風險」），所以 IAM 與 workflow 的變更要以這個前提審查。
+  - repo 與紀錄都當成公開的：不寫帳號 ID、測試 API 的 ID 與網址、secret 或使用者送來的內容。
+
 ## 共用開發規範
 
 ### 程式碼註解與 log 語言
@@ -151,3 +166,5 @@ backend 改版號請在 `apps/backend` 執行 `uv version --bump patch`（或 `m
 proposal、design、spec 與 tasks 一律以正體中文撰寫。Spectra skill 寫的「specs are always English」不適用於這個專案，spec 的寫法見 `openspec/config.yaml` 的 `rules`。
 
 建立 change 時，若 `openspec/specs/` 已有相關 spec，須在 proposal 的 Modified Capabilities 中自動關聯，確保 archive 時 delta spec 能同步回主 spec。詳細工具用法請參考頂部 Spectra 區塊。
+
+**封存後要補回 `@trace`**：`spectra archive` 會把被修改的需求的 `@trace` 換成只有這次 change 的檔案。提交前，把每個被修改的需求的 `code:` 與 `tests:` 和 `git show origin/main:<spec 路徑>` 的同一個需求取聯集，去掉已經不存在的路徑；`source` 與 `updated` 保留新值。多個 change 一起封存時，工具會把期間所有改過的檔案寫進每個需求，這時不用工具的清單，改用封存前的清單加上該 change 的 proposal 在 Impact 列出的檔案。
