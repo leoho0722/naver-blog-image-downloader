@@ -60,12 +60,12 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 - **產品**：讓使用者不必安裝，就能取得一篇公開 Naver Blog 文章的照片。只處理看得到的公開文章，不繞過登入或權限。
 - **隱私**：
   - 只保留完成任務需要的資料，任務與打包檔以 S3 到期規則清除。隱私政策要如實描述實際做法，改變蒐集、保存或第三方服務時同一個 PR 一起更新（規則見 `openspec/specs/web-privacy-policy/spec.md`）。
-  - 文章內容只在使用者開啟「使用 AI 解析」時送到 Anthropic。
+  - 只有使用者開啟「使用 AI 解析」時才把資料送到 Anthropic，而且只送隱私政策列出的候選圖片文字特徵，不送文章網址、整篇正文與圖片檔案。
 - **設計**：四種語言與亮暗主題要一起完成；優先用瀏覽器原生元件；錯誤訊息用使用者看得懂的白話，技術原因只寫進紀錄。
 - **安全**：下面是不能直接信任的來源，以及對應的保護，新增或修改功能時不可繞過或放寬：
   - 使用者送來的網址，以及 Naver 回傳的內容與重新導向：程式下載文章或照片時只連核准的主機，重新導向的目的地也要檢查。
   - AI 模型的輸出：當成資料檢查後才使用。
-  - PR 的程式碼：執行它的 job 拿不到 AWS 權限；有寫入權限的 GitHub token 只交給需要它的步驟，不留在 checkout 裡；正式部署只接受 `main` 上的 commit。能合併到 `main` 就等同擁有帳戶管理權限（見 [infra/README.md](infra/README.md) 的「信任假設與已接受的殘餘風險」），所以 IAM 與 workflow 的變更要以這個前提審查。
+  - PR 的程式碼：執行它的 job 拿不到 AWS 權限；有寫入權限的 GitHub token 只交給需要它的步驟，預設不留在 checkout 裡，例外是要把格式修正推回 PR 的自動修正 job；正式部署只接受 `main` 上的 commit。能合併到 `main` 就等同擁有帳戶管理權限（見 [infra/README.md](infra/README.md) 的「信任假設與已接受的殘餘風險」），所以 IAM 與 workflow 的變更要以這個前提審查。
   - repo 與紀錄都當成公開的：不寫帳號 ID、測試 API 的 ID 與網址、secret 或使用者送來的內容。
 
 ## 共用開發規範
