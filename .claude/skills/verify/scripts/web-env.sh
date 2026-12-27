@@ -39,7 +39,7 @@ start() {
   image=$(run_docker images --format '{{.Repository}}:{{.Tag}}' | grep -m1 '^vsc-naver-blog-image-downloader-' || true)
   [ -n "$image" ] || fail "找不到這個 repo 的 Dev Container 映像，先在編輯器建立 Dev Container"
   run_docker volume inspect "$MODULES_VOLUME" >/dev/null 2>&1 ||
-    fail "找不到套件區 $MODULES_VOLUME，需要由使用者依 README 的「安裝 GitHub Packages 的 LeoKit」安裝"
+    fail "找不到套件區 $MODULES_VOLUME，需要由使用者建立，做法見 verify skill 的「啟動網站」"
 
   # 掛載點要先存在，docker 才能把套件區掛到唯讀的原始碼底下。
   mkdir -p "$root/apps/web/node_modules"
@@ -60,7 +60,7 @@ start() {
   ')
   if [ -n "$modules_check" ]; then
     stop
-    fail "$modules_check；需要由使用者重新安裝套件"
+    fail "$modules_check；需要由使用者更新套件區，做法見 verify skill 的「啟動網站」"
   fi
 
   for _ in $(seq 1 30); do

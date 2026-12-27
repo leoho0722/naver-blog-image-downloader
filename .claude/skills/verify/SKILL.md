@@ -24,9 +24,10 @@ argument-hint: "[要驗證的行為或畫面]"
 .claude/skills/verify/scripts/web-env.sh start
 ```
 
-它用 Dev Container 的映像另開一個容器，同時啟動網站（`http://localhost:4173`）與假 API（`http://localhost:4174`）。原始碼以唯讀掛載，存檔後網站會自動更新。LeoKit 取自本機預覽容器的套件區，不需要 token。
+它用 Dev Container 的映像另開一個容器，同時啟動網站（`http://localhost:4173`）與假 API（`http://localhost:4174`）。原始碼以唯讀掛載，存檔後網站會自動更新。LeoKit 取自本機預覽容器的套件區（Docker volume `naver-web-preview-nm`），套件區已裝好時不需要 token。
 
-- 腳本回報錯誤時照訊息處理。套件區不存在、沒有 LeoKit 或和 lockfile 不一致時，要由使用者安裝，不要拿其他憑證代替，也不要改 `node_modules`。
+- 腳本回報錯誤時照訊息處理。不要拿其他憑證代替，也不要改 `node_modules`。
+- 套件區不存在、沒有 LeoKit 或和 `pnpm-lock.yaml` 不一致時，腳本會停下，不會用舊套件繼續。這時要由使用者在掛載這個 volume 到 `apps/web/node_modules` 的容器裡（例如預覽容器 `naver-web-test-preview`），以 `NODE_AUTH_TOKEN` 執行 README 的「安裝 GitHub Packages 的 LeoKit」；裝在 checkout 或 Dev Container 裡不會更新這個 volume。
 - 容器已存在或連接埠被占用時，先確認是不是別的工作在用，不要直接停掉。
 - 雲端 session 沒有這個套件區，不能用這份流程，回報「無法驗證」。
 
