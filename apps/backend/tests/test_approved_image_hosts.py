@@ -1,12 +1,14 @@
 """核准圖片主機清單的比對測試：模板、打包程式與測試共用的清單必須是同一份
 
-打包服務的圖片主機寫在三個地方，改了其中一個卻漏改其他的，要到正式環境打包時才會發現：
-- 模板 infra/photo-resources.yaml 的 IMAGE_HOSTS：打包服務實際允許下載的主機
-- 打包程式 packager/fetcher.py 的核准清單：模板列出清單以外的主機時，每次打包都會以錯誤代碼 1003 失敗
+打包服務實際允許下載的主機，由模板 infra/photo-resources.yaml 的 IMAGE_HOSTS 決定。這個檔案檢查 Python 的兩份清單和它相同：
+- 打包程式 packager/fetcher.py 的核准清單：模板列出清單以外的主機時，每次打包都會以錯誤代碼 1003 失敗；
+  沒有這個檢查時，漏改它要到實際打包才會發現
 - flow_wiring.PRODUCTION_IMAGE_HOSTS：流程測試使用的清單，和模板不同時，流程測試測的就不是正式環境的設定
 
-Go 的核准清單由 apps/backend-go/infra_contract_test.go 的 TestInfraImageHostsMatchGoApprovedList 和同一份模板比對，
-所以 Python 與 Go 的清單也會一致。
+新增或移除主機時，另外兩份清單也要一起改，它們由 Go 的測試和模板比對：
+- apps/backend-go/parser.go 的 approvedImageHosts（TestInfraImageHostsMatchGoApprovedList，
+  它同時比對 AI 解析器的模板 infra/ai-parser.yaml）
+- infra/contract/shared/photo_resources_test.go 的 approvedImageHosts（TestPackagerFunctionSettings）
 """
 
 import re
