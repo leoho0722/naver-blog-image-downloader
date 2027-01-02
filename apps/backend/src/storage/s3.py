@@ -9,8 +9,31 @@ import boto3
 from boto3.exceptions import S3UploadFailedError
 from botocore.exceptions import BotoCoreError, ClientError
 
-# 存放任務與打包檔案的 S3 bucket 名稱，沒設定環境變數時使用預設的正式 bucket 名稱（載入模組時讀取一次）
-BUCKET_NAME = os.environ.get("S3_BUCKET_NAME", "naver-blog-download-jobs")
+# 放 S3 bucket 名稱的環境變數，由 infra/photo-resources.yaml 設定在任務服務與打包服務（照片函式沒有，它不載入這個模組）
+_BUCKET_NAME_ENV = "S3_BUCKET_NAME"
+
+
+def _read_bucket_name() -> str:
+    """讀出存放任務與打包檔案的 S3 bucket 名稱
+
+    沒設定，或設成空字串，都視同沒設定，直接以錯誤結束，不用任何預設名稱：
+    預設名稱會讓漏掉設定的函式悄悄去讀寫另一個環境的 bucket。
+
+    Returns:
+        str: S3 bucket 名稱
+
+    Raises:
+        RuntimeError: S3_BUCKET_NAME 沒設定或是空字串
+    """
+    bucket_name = os.environ.get(_BUCKET_NAME_ENV, "")
+    if not bucket_name:
+        raise RuntimeError(f"{_BUCKET_NAME_ENV} 未設定")
+    return bucket_name
+
+
+# 存放任務與打包檔案的 S3 bucket 名稱。載入模組時讀取一次，而且排在建立 S3 client 之前：
+# 沒有 bucket 名稱時這兩支函式什麼都做不了，所以在載入時就失敗，不等到做了一半才出錯
+BUCKET_NAME = _read_bucket_name()
 
 # 整個後端唯一的 S3 client（載入模組時建立一次）；每個函式在呼叫時才讀取它，測試可以直接替換成假的
 _client = boto3.client("s3")

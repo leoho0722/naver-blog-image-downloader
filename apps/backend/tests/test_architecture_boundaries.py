@@ -114,8 +114,8 @@ PHOTO_ENTRY_MODULE = "app"
 # S3 存取層（storage 套件本身與它底下的任何模組）、任務規則（jobs.service）、任務儲存（jobs.repository），
 # 以及 packager 套件本身與它底下的任何模組（包括打包 worker、打包規則、打包儲存）。
 # 照片函式不再服務任何 API 路由，也沒有 S3 設定與任何 S3 權限：收到的事件只有 worker 事件會被處理，其他事件一律忽略。
-# 匯入這些模組，照片函式就又帶著路由、回應與儲存相關的程式；一旦被匯入的 storage 讀寫 S3，
-# 還會因為沒有 S3_BUCKET_NAME 而指向正式儲存桶的預設名稱，在正式環境被 AWS 擋下。
+# 匯入這些模組，照片函式就又帶著路由、回應與儲存相關的程式；而且照片函式沒有 S3_BUCKET_NAME，
+# storage 沒有這個變數就無法載入，一旦被匯入，整支照片函式都無法啟動。
 # 比對時子模組也算（見 walk_imports 的 _matches_module）：routes 會擋下 routes.jobs、routes.packages 等底下所有模組，
 # storage 會擋下 storage.s3、storage.keys；名稱只是開頭相同的模組（例如 routes_extra、router_extra、packager_app）不算。
 PHOTO_ENTRY_FORBIDDEN_MODULES = (
@@ -785,7 +785,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
 
         照片函式不再服務任何 API 路由：收到的事件只有 worker 事件會被處理，其他事件一律忽略，
         所以它不需要路由器、路由模組、請求內容檢查與回應組裝。它也沒有 S3 設定與任何 S3 權限，
-        匯入 storage 或任務儲存，一旦讀寫 S3，會因為沒有 S3_BUCKET_NAME 而指向正式儲存桶的預設名稱，在正式環境被 AWS 擋下。
+        匯入 storage 或任務儲存，會因為沒有 S3_BUCKET_NAME 而載入失敗，整支照片函式都無法啟動。
         從 src/app.py 出發，沿著 src 內部模組的匯入（含函式裡的匯入與上層套件的 __init__.py）遞迴展開，
         違反時失敗訊息會列出違規的模組，以及完整的匯入鏈與每一步的位置。
         """

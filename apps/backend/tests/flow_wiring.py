@@ -36,14 +36,13 @@ from data_models import DownloadResult
 # 所以要在任何替換發生之前記下原本的位置，之後每個測試的暫存目錄都建在它底下。
 SYSTEM_TEMPORARY_DIRECTORY = tempfile.gettempdir()
 
-# 流程測試用的 bucket 名稱，刻意不同於正式的預設名稱，這樣才分得出後端有沒有照環境變數去讀
+# 流程測試用的 bucket 名稱，刻意不同於任何真實環境的名稱，這樣才分得出後端有沒有照環境變數去讀
 TEST_BUCKET_NAME = "naver-flow-test-bucket"
 
-# 後端在匯入時就會讀取 S3_BUCKET_NAME，所以這行必須放在匯入後端之前，之後才設定就來不及了。
-# 不能沿用預設名稱，因為預設名稱就是正式 bucket 的名稱。後端搬移時若讀錯變數名，
-# 或直接寫死預設值，用預設名稱測試仍會通過，bucket 檢查就抓不到這個錯誤。
+# 後端在匯入時就會讀取 S3_BUCKET_NAME，沒有設定就無法載入，所以這行必須放在匯入後端之前，之後才設定就來不及了。
+# 不能用正式 bucket 的名稱：後端若把它寫死，用同一個名稱測試仍會通過，bucket 檢查就抓不到這個錯誤。
 # 這裡直接指定，即使開發者的環境已設定變數也會換成測試名稱；不用 setdefault，
-# 否則環境若已設成預設名稱，setdefault 不會覆蓋，bucket 檢查就會悄悄失效。
+# 否則環境若已設成正式 bucket 的名稱，setdefault 不會覆蓋，bucket 檢查就會悄悄失效。
 os.environ["S3_BUCKET_NAME"] = TEST_BUCKET_NAME
 
 # 正式模板 infra/photo-resources.yaml 為打包 worker 設定的 IMAGE_HOSTS：三個核准的圖片主機。

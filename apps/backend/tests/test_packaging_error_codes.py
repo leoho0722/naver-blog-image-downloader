@@ -9,13 +9,10 @@ import os
 import unittest
 from unittest import mock
 
-import boto3
+import flow_wiring  # noqa: F401 — 匯入 packager.error_codes 會連帶載入 storage.s3，所以先讓 flow_wiring 設好 bucket 名稱並換掉 S3 client
 from boto3.exceptions import S3UploadFailedError
 
-# 匯入 packager.error_codes 會連帶載入 storage.s3，那個模組載入時會建立 S3 client。
-# 這裡只測分類函式，所以匯入時先換成假的 client，和 flow_wiring、test_ai_image_download 的做法相同
-with mock.patch.object(boto3, "client", return_value=object()):
-    from packager import error_codes, fetcher
+from packager import error_codes, fetcher
 
 
 class PackagingErrorMeaningTests(unittest.TestCase):

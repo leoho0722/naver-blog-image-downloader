@@ -2,9 +2,8 @@
 
 Python 程式裡的存放位置只在這裡定義。要調整存放位置時，
 Python 這邊只改這個檔案，但下列地方也寫了 jobs/、packages/ 這些前綴，要一起確認：
-- infra/photo-resources.yaml 與 infra/ai-parser.yaml：兩個後端可以讀寫哪些位置的 IAM 權限
+- infra/photo-resources.yaml：任務服務與打包服務可以讀寫哪些位置的 IAM 權限
 - infra/platform/photo-storage.yaml：bucket 的生命週期規則（幾天後自動刪除；只有列出的前綴會被清掉）
-- apps/backend-go/job_store.go：Go 後端的任務文件位置
 """
 
 

@@ -718,7 +718,7 @@ class ExtractionFlowTest(unittest.TestCase):
         self.clock = freeze_time(self, SUBMIT_TIME)
 
     def assert_single_bucket(self, backend: Backend):
-        """檢查所有 S3 呼叫用的都是同一個 bucket，而且符合 S3_BUCKET_NAME 的預設規則"""
+        """檢查所有 S3 呼叫用的都是同一個 bucket，而且就是 S3_BUCKET_NAME 指定的那一個"""
         self.assertEqual(backend.s3.buckets_used(), {expected_bucket_name()})
 
     def assert_claim_request(self, request: dict, job_id: str, *, request_id: str = REQUEST_ID) -> str:
