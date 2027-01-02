@@ -81,7 +81,7 @@
 
 **驗收**
 
-- 新測試檔 `apps/backend/tests/test_s3_bucket_name.py` 涵蓋第一張表的每一格，並以 `spectra-scenario` 標記對應 spec 的情境。
+- 新測試檔 `apps/backend/tests/test_s3_bucket_name.py` 涵蓋第一張表中兩支服務的每一格，以及照片函式沒有設定與空字串的兩格，並以 `spectra-scenario` 標記對應 spec 的情境；照片函式有設定變數的那一格由流程測試涵蓋（`flow_wiring.py` 設好變數之後才載入 `app`）。
 - 後端完整的單元測試、`ruff check` 與 `ruff format --check` 在 Dev Container 通過。
 - `git grep -n "naver-blog-download-jobs" -- apps/backend` 沒有結果。
 - 每個後端測試模組在沒有 `S3_BUCKET_NAME` 的環境單獨執行都能載入。
