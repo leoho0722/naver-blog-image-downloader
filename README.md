@@ -124,7 +124,7 @@ pnpm install --frozen-lockfile
 pnpm dev --port 4173 --strictPort   # 開發伺服器 http://localhost:4173（測試 API 只放行這個來源）
 ```
 
-後端沒有本機部署指令：正式環境在合併到 `main` 後經 CloudFormation 自動部署（Python 由 Backend CD，Go AI 解析器由 Backend Go CD，平台的 API Gateway 由 Platform CD，三者各有自己的版號），測試環境由手動觸發的 Deploy Test workflow 部署，細節見 [`infra/README.md`](infra/README.md)。
+後端沒有本機部署指令：正式環境在合併到 `main` 後自動部署（Python 由 Backend CD，Go AI 解析器由 Backend Go CD，照片 bucket、API Gateway 與網站主機由 Platform CD，網站由 Web CD，四者各有自己的版號），測試環境由手動觸發的 Deploy Test workflow 部署，細節見 [`infra/README.md`](infra/README.md)。
 
 各元件的完整設定、部署流程與細節請參閱：
 
