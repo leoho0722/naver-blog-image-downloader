@@ -30,7 +30,7 @@ func refuseRerunEnv(runAttempt, deployRunAttempt, headSHA, tag string) map[strin
 // spectra-scenario: delivery-pipelines / Refuse a re-run of only the release / A backend release that failed while writing the release notes
 // spectra-scenario: delivery-pipelines / Refuse a re-run of only the release / Re-run only the web release
 // TestReleaseRerunRefusesReleaseOnlyRerun 確認尚無 tag 時只重跑 release (attempt 2，部署是 attempt 1)，
-// Backend 與 Web 都在撰寫 Release Notes 之前以結束碼 1 失敗、不建立 tag，
+// Backend 與 Web 都在產生 Release Notes 之前以結束碼 1 失敗、不建立 tag，
 // 剛好一行 ::error:: 寫出部署的 commit、run 網址、部署的執行次數與「Re-run all jobs」。
 func TestReleaseRerunRefusesReleaseOnlyRerun(t *testing.T) {
 	tools := requireScriptTools(t)

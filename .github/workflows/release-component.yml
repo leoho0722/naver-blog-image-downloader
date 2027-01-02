@@ -1,7 +1,8 @@
 name: Release Component
 
-# 共用的發版流程：在已經部署的 commit 上，整理自上一個 tag 以來的 commit、撰寫 Release Notes，最後建立 tag 與 GitHub Release。
-# Release Notes 由 LKAIKit 的 lkai 撰寫，而 lkai 只能在 macOS runner 執行，所以發版和部署分成不同的 job，這個 workflow 只有 release 一個 job。
+# 共用的發版流程：在已經部署的 commit 上，整理自上一個 tag 以來的 commit、產生 Release Notes，最後建立 tag 與 GitHub Release。
+# Release Notes 直接列出 commit 記錄，不呼叫 AI 服務，也不需要金鑰；發版後要改寫成分類好的內容時，在本機使用 release-notes skill（.claude/skills/release-notes/SKILL.md）。
+# 發版只需要 contents: write，和需要 AWS 權限的部署分成不同的 job；這個 workflow 只有 release 一個 job。
 #
 # 被誰呼叫：
 # - 這個 workflow 只能被別的 workflow 以 workflow_call 呼叫，自己不會被任何事件觸發。
@@ -13,9 +14,9 @@ name: Release Component
 #   所以這裡建立 tag 之前的比對步驟一律來自 main，不是被部署的那個 commit
 #   （這也是選擇 reusable workflow 而不是本地 composite action 的原因：composite action 會從 job checkout 的目錄載入，等於執行被部署版本的程式）。
 #
-# 唯一的例外是這個 job 的 ./.github/actions/generate-release-notes 與 ./.github/actions/create-release 兩個本地 composite action：
-# 它們從 job 以 head_sha 檢出的目錄載入，也就是被部署的那個 commit 版本，並不是 main 最新的版本。
-# 這是從原本的 Backend CD 沿用下來的例外，搬到這個檔案之後沒有改變：這個 job 在執行這兩個 action 之前，
+# 唯一的例外是這個 job 的 ./.github/actions/create-release 本地 composite action：
+# 它從 job 以 head_sha 檢出的目錄載入，也就是被部署的那個 commit 版本，並不是 main 最新的版本。
+# 這是從原本的 Backend CD 沿用下來的例外，搬到這個檔案之後沒有改變：這個 job 在執行這個 action 之前，
 # 已先確認 commit 位於 main（Verify commit is on main 步驟），代表它已經過 main 的審查；
 # 而且這個 job 沒有任何 AWS 權限，只有 contents: write，所以風險有限。
 #
@@ -23,7 +24,7 @@ name: Release Component
 # - 只在部署成功之後才呼叫它：deploy-component.yml 的 release job 設了 needs: deploy，deploy 被略過（版號已發布）時，這裡也跟著不執行。
 # - 來源條件（job 的 if）與 workflow 層級的 concurrency。這裡刻意不設任何 concurrency，避免和呼叫端的 group 互相卡死。
 # - 授予 contents: write；權限只能沿呼叫鏈維持或縮小，所以這裡的 workflow 層級縮成 {}，job 再各自宣告需要的權限。
-# - 以指名方式傳入四個 secret（LKAI_*），不使用 secrets: inherit，這樣不會把帳號 ID 之類 release 用不到的 secret 交給這個 workflow。
+# - 不傳入任何 secret，也不使用 secrets: inherit：這裡用不到，不該拿到帳號 ID 之類的值。
 # - 以輸入傳入九個值：原本在 deploy-component.yml 裡可以直接讀 deploy job 輸出的 tag、版號、部署內容與執行次數，
 #   跨過 reusable workflow 的邊界之後只能由呼叫端明確傳入。
 #
@@ -34,22 +35,19 @@ name: Release Component
 # 不合格就在動到任何 tag 之前失敗；version_file、release_notes_paths 的格式不在這裡檢查，仍由呼叫端負責（見上面的說明）。
 # 錯誤訊息只寫是哪個輸入不合格，不印出輸入的原始值：輸入來自呼叫端，log 是公開的，不能保證裡面沒有不該出現的內容。
 #
-# 這個 job 在 GitHub 託管的 macOS 映像（xcode-27）執行，系統內建的 bash 是 3.2 版，所以所有 run 腳本都只用 3.2 也有的語法
-# （不使用 mapfile、readarray、關聯陣列、nameref 與 ${變數,,} 這類 bash 4 以後才有的寫法），新步驟也不使用 jq。
-#
 # release job 的步驟順序與處理路徑：
 # 1. Validate release inputs → Checkout code → Verify commit is on main：先驗輸入、檢出已部署 commit、確認位於 main。
 # 2. Check existing release tag（id: existing）：先查遠端是否已有這次的 tag（annotated tag 取 ^{} 指向的 commit）與 GitHub Release，
-#    早於拒絕只重跑、撰寫 Release Notes 與內容比對：
-#    - 遠端尚無 tag（state=new）：走完整路徑（拒絕只重跑 → 整理 commit → 撰寫 Release Notes → 比對部署內容 → Create release）；
+#    早於拒絕只重跑、產生 Release Notes 與內容比對：
+#    - 遠端尚無 tag（state=new）：走完整路徑（拒絕只重跑 → 整理 commit → 產生 Release Notes → 比對部署內容 → Create release）；
 #    - tag 指向這次部署的 commit、但 Release 不存在（HTTP 404，state=backfill）：略過拒絕只重跑、內容比對與 Create release，
-#      整理 commit 並撰寫 Release Notes 後，由 Create release for existing tag 以 gh release create --verify-tag 只補建 Release（不移動 tag）；
+#      整理 commit 並產生 Release Notes 後，由 Create release for existing tag 以 gh release create --verify-tag 只補建 Release（不移動 tag）；
 #    - tag 指向這次部署的 commit、且 Release 已存在（HTTP 200，state=done）：略過其餘步驟，不做任何變更並成功；
 #    - tag 指向其他 commit：失敗並寫出該 commit；
 #    - 遠端 tag 讀取失敗：失敗，排除原因後先確認 tag 是否存在（已存在時選「Re-run failed jobs」，不存在時選「Re-run all jobs」）；
 #    - Release 讀取失敗（此時已確認 tag 指向這次部署的 commit）：失敗，排除原因後選「Re-run failed jobs」重新檢查。
-# 3. Refuse a re-run of only the release（state 不是 backfill 也不是 done 時執行）：排在整理 commit 與撰寫 Release Notes 之前，
-#    比較 github.run_attempt 與 inputs.deploy_run_attempt；不同時一律拒絕並要求改選「Re-run all jobs」，不花時間跑 LKAI，也不從 git 歷史推斷。
+# 3. Refuse a re-run of only the release（state 不是 backfill 也不是 done 時執行）：排在整理 commit 與產生 Release Notes 之前，
+#    比較 github.run_attempt 與 inputs.deploy_run_attempt；不同時一律拒絕並要求改選「Re-run all jobs」，也不從 git 歷史推斷。
 # 4. Get commits since last release tag → Generate release notes（state 不是 done 時執行）：上一個 tag 只從 HEAD 追溯得到的同前綴 tag 選（--merged HEAD），排除這次的 tag。
 # 5. Create release for existing tag（只在 state=backfill 時執行）：以 --verify-tag 補建 Release。
 # 6. Verify deployed content still matches main before release → Create release（state 不是 backfill 也不是 done 時執行）：
@@ -104,25 +102,6 @@ on:
         description: "部署那次的執行次數，正整數，用來分辨是不是只重跑了 release"
         required: true
         type: string
-    secrets:
-      # 以下四個是 lkai 撰寫 Release Notes 用的金鑰（三個 API 金鑰與 Codex 的 access token），都是選填：
-      # 主要供應商沒有回答時，lkai 會改用 fallback 供應商重送一次；沒有傳入、或兩次都失敗時，Release Notes 改用原始的 commit 記錄，不讓發版失敗
-      # lkai 使用的 Anthropic API 金鑰
-      LKAI_ANTHROPIC_API_KEY:
-        description: "lkai 使用的 Anthropic API 金鑰"
-        required: false
-      # lkai 使用的 OpenAI API 金鑰
-      LKAI_OPENAI_API_KEY:
-        description: "lkai 使用的 OpenAI API 金鑰"
-        required: false
-      # lkai 使用的 Gemini API 金鑰
-      LKAI_GEMINI_API_KEY:
-        description: "lkai 使用的 Gemini API 金鑰"
-        required: false
-      # lkai 使用的 Codex access token（Codex auth.json 的 tokens.access_token，約 10 天到期），只有 fallback 供應商是 codex 時才用得到
-      LKAI_CODEX_ACCESS_TOKEN:
-        description: "lkai 使用的 Codex access token（Codex auth.json 的 tokens.access_token，約 10 天到期）"
-        required: false
 
 # workflow 層級不授予任何權限，由 job 只宣告自己需要的權限
 permissions: {}
@@ -136,14 +115,14 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_branch == 'main'
-    runs-on: xcode-27
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     # 只有建立 tag 與 Release 需要的寫入權限
     permissions:
       contents: write
     steps:
       # 呼叫端傳入的輸入先檢查格式：不合格就在 checkout 之前失敗，不動到任何 tag（說明見檔頭）。
-      # 這個步驟不需要 repo 的內容，所以放在最前面。macOS 內建的 bash 是 3.2 版，只用 3.2 也有的語法。
+      # 這個步驟不需要 repo 的內容，所以放在最前面。
       # 錯誤訊息只寫輸入的名稱，不引用任何環境變數，所以不會印出輸入的原始值
       - name: Validate release inputs
         env:
@@ -248,14 +227,14 @@ jobs:
           fi
           echo "commit ${HEAD_SHA} 位於 main"
 
-      # 在拒絕只重跑、撰寫 Release Notes 與內容比對之前，先確認遠端是否已有這次的 tag：
+      # 在拒絕只重跑、產生 Release Notes 與內容比對之前，先確認遠端是否已有這次的 tag：
       # - 尚無 tag：state=new，走完整發版流程；
       # - tag 指向這次部署的 commit，且 Release 不存在（HTTP 404）：state=backfill，只產生 Release Notes 並以 --verify-tag 補建 Release，不移動 tag；
       # - tag 指向這次部署的 commit，且 Release 已存在（HTTP 200）：state=done，略過其餘步驟並成功；
       # - tag 指向其他 commit：失敗並寫出該 commit，不移動 tag、也不建立 Release；
       # - 讀不到遠端 tag：失敗，排除原因後先確認 tag 是否存在（已存在時選「Re-run failed jobs」，不存在時選「Re-run all jobs」）；
       # - 讀不到 Release（此時已確認 tag 指向這次部署的 commit）：失敗，排除原因後選「Re-run failed jobs」重新檢查。
-      # macOS 內建 bash 是 3.2 版，只用 3.2 也有的語法；只讀第一行的 HTTP 狀態列，不使用 jq。
+      # 只讀第一行的 HTTP 狀態列。
       - name: Check existing release tag
         id: existing
         env:
@@ -334,10 +313,9 @@ jobs:
           echo "::error::無法確認 tag ${TAG} 的 GitHub Release 是否存在（gh 結束碼 ${GH_STATUS}、HTTP 狀態「${HTTP_STATUS:-無}」），不建立 tag 與 Release。請排除原因後在這個 run 頁面選「Re-run failed jobs」重新檢查"
           exit 1
 
-      # 只重跑 release（RUN_ATTEMPT 與 DEPLOY_RUN_ATTEMPT 不同）而遠端尚無 tag 時，在撰寫 Release Notes 之前直接拒絕：
+      # 只重跑 release（RUN_ATTEMPT 與 DEPLOY_RUN_ATTEMPT 不同）而遠端尚無 tag 時，在產生 Release Notes 之前直接拒絕：
       # release 不再從 git 歷史推斷這個版號最後部署的是哪個 commit，改要求在這個 run 頁面選「Re-run all jobs」，
       # 讓版號與部署內容的關卡重新判斷；tag 已存在時（state 為 backfill 或 done）略過這個步驟，讓只重跑 release 仍可補建缺少的 Release。
-      # macOS 內建 bash 是 3.2 版，只用 3.2 也有的語法，不呼叫 gh、不使用 jq。
       - name: Refuse a re-run of only the release
         if: steps.existing.outputs.state != 'backfill' && steps.existing.outputs.state != 'done'
         env:
@@ -361,7 +339,6 @@ jobs:
           echo "::error::這次只重跑了 release（release 是第 ${RUN_ATTEMPT} 次執行，部署是第 ${DEPLOY_RUN_ATTEMPT} 次執行），release 不自行判斷這個版號最後部署的是哪個 commit，所以不建立 ${TAG} 的 tag 與 Release。部署的 commit 是 ${HEAD_SHA}，部署的 run 是 ${RUN_URL}（第 ${DEPLOY_RUN_ATTEMPT} 次執行）。請在這個 run 頁面選「Re-run all jobs」，讓版號與部署內容的關卡重新判斷，通過時那次執行會重新部署相同的內容並建立 tag；若 main 已改用新的版號，版號關卡會失敗，舊版號不會有 tag 與 Release，這是預期的結果，請不要自行補 tag"
           exit 1
 
-      # macOS 內建的 bash 是 3.2 版，這個步驟只用 3.2 也有的語法（不使用 mapfile 與關聯陣列）
       # 上一個 tag 只從 HEAD 追溯得到的同前綴 tag 之中選（--merged HEAD），避免較新版已發布後才補發舊版時選到 HEAD 之後的 tag
       - name: Get commits since last release tag
         if: steps.existing.outputs.state != 'done'
@@ -389,23 +366,20 @@ jobs:
           done <<< "$RELEASE_NOTES_PATHS"
           git log --pretty=format:"- %s (%h)" "$RANGE" -- "${PATHS[@]}" > "$RUNNER_TEMP/commits.txt"
 
-      # 檔頭說明過的例外：這個本地 composite action 從上面以 head_sha 檢出的目錄載入（被部署的那個 commit 版本），
-      # 不是 main 最新的版本。這是沿用的做法；commit 已在前面的 Verify commit is on main 步驟確認位於 main，所以風險有限
+      # 內容是標題「## 變更記錄」、空行與上一步整理好的 commit 清單。
+      # 步驟寫在這裡而不是本地 composite action，所以一律使用 main 的版本，不會載入被部署的那個 commit 的舊寫法。
+      # 不把內容印到 log：commit 標題裡的文字可能被當成 workflow 指令執行
       - name: Generate release notes
         if: steps.existing.outputs.state != 'done'
-        uses: ./.github/actions/generate-release-notes
-        with:
-          tag: ${{ inputs.tag }}
-          commits_file: ${{ runner.temp }}/commits.txt
-          output_file: ${{ runner.temp }}/release_notes.md
-          anthropic_api_key: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
-          openai_api_key: ${{ secrets.LKAI_OPENAI_API_KEY }}
-          gemini_api_key: ${{ secrets.LKAI_GEMINI_API_KEY }}
-          codex_access_token: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          {
+            printf '## 變更記錄\n\n'
+            cat "$RUNNER_TEMP/commits.txt"
+          } > "$RUNNER_TEMP/release_notes.md"
 
       # tag 已指向這次部署的 commit、只缺 GitHub Release 時（state=backfill），從 main 載入的這個步驟直接補建 Release：
       # 帶 --verify-tag 讓 tag 不存在時直接失敗，絕不另外建立或移動 tag。
-      # macOS 內建 bash 是 3.2 版，只用 3.2 也有的語法，不使用 jq。
       - name: Create release for existing tag
         if: steps.existing.outputs.state == 'backfill'
         env:
@@ -424,17 +398,16 @@ jobs:
       # 建立 tag 之前，最後一次比對部署內容和 main 最新的內容。
       # 這個步驟只在通過 Refuse a re-run of only the release 之後執行（而且遠端尚無 tag），
       # 所以此時一定是和部署同一次執行，同一條線的 run 在 concurrency group 裡依序執行，不會有別的 run 在這期間更新正式環境。
-      # deploy job 的比對在取得 AWS 憑證之前，之後還有推送映像、更新 stack 與撰寫 Release Notes，可能要好幾分鐘。
+      # deploy job 的比對在取得 AWS 憑證之前，之後還有推送映像、更新 stack，可能要好幾分鐘。
       # 這段時間 main 合併了同一個版號、改了部署內容的 commit 時，若照樣把 tag 建在這次的 commit，
       # main 上較新的 commit 的 run（在 concurrency group 裡等這個 run 結束）之後看到 tag 就略過，正式環境會停在這次的舊內容。
       # 內容不同就讓步驟失敗、不建立 tag 與 Release：正式環境暫時是這次的內容，較新的 commit 的 run 接著會部署並建立 tag。
-      # 放在 Create release 的前一步：Generate release notes 可能要好幾分鐘，放在它之後，剩下的時間窗只有建立 tag 與 Release 的時間
+      # 放在 Create release 的前一步，剩下的時間窗只有建立 tag 與 Release 的時間
       # （這段時間合併的 commit，它的 run 會略過並以 warning 列出檔案，要再 bump 版號，見 infra/README.md）。
       # 先比對版號再比對內容：main 改用了不同的版號時（例如部署期間合併了下一版的 bump），因為這次一定是和部署同一次執行，
       # 這次部署的內容已經在正式環境，照常建立這個版號的 tag 與 Release；較新的版號由它自己的 run 部署。
       # 錯誤訊息和 build、deploy 的比對步驟不同（這時 stack 已經更新），所以不要求和它們逐字相同；
       # 只有「同一個版號、內容已被取代」的失敗不要重跑，其他失敗（取不到 main、讀不到版號、比對失敗）排除原因後選「Re-run all jobs」重跑（只重跑 release 會被前面的拒絕步驟擋下）。
-      # 這個 job 在 macOS runner 執行，系統的 bash 是 3.2 版，只用 3.2 也有的語法（陣列與 +=、here-string、[[ =~ ]]；不使用 mapfile 與關聯陣列）
       - name: Verify deployed content still matches main before release
         if: steps.existing.outputs.state != 'backfill' && steps.existing.outputs.state != 'done'
         env:
@@ -449,7 +422,7 @@ jobs:
           set -euo pipefail
 
           # 從標準輸入讀出版號。這份 read_version 與 build job 的版號步驟、略過時輸出 warning 的步驟、
-          # deploy job 的 Verify version is still declared on main 逐字相同（看守測試確認四份一致），用 sed 讀，macOS 內建的 sed 也支援這個寫法
+          # deploy job 的 Verify version is still declared on main 逐字相同（看守測試確認四份一致），用 sed 讀
           read_version() {
             case "$VERSION_FORMAT" in
               pyproject)

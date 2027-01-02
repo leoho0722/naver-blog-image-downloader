@@ -536,10 +536,7 @@ func TestReleaseExistingTagBackfillSkipsRefuseStepOnReleaseOnlyRerun(t *testing.
 				})
 				requireExitCode(t, result, 0)
 			case backendGenerateNotesStepName:
-				notesPath := filepath.Join(f.runnerTemp, "release_notes.md")
-				if err := os.WriteFile(notesPath, []byte("## Backend v2.1.8\n"), 0o600); err != nil {
-					t.Fatalf("寫出模擬的 Release Notes 失敗：%v", err)
-				}
+				requireExitCode(t, f.run(step, nil), 0)
 			case releaseComponentCreateExistingReleaseStepName:
 				result := f.runWithPath(step, createExistingReleaseEnv("backend-v2.1.8", "Backend", "2.1.8"), createGH.binDir)
 				requireExitCode(t, result, 0)
@@ -626,7 +623,7 @@ func TestReleaseExistingTagBackfillSkipsRefuseStepOnReleaseOnlyRerun(t *testing.
 			}
 		}
 		if want := []string{releaseComponentRefuseRerunStepName}; !slices.Equal(ran, want) {
-			t.Errorf("尚無 tag 且只重跑 release 時必須先在拒絕步驟停止 (不跑到撰寫 Release Notes)，實際執行了 %q", ran)
+			t.Errorf("尚無 tag 且只重跑 release 時必須先在拒絕步驟停止 (不跑到產生 Release Notes)，實際執行了 %q", ran)
 		}
 	})
 

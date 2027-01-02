@@ -15,16 +15,16 @@ import (
 // 這個檔案的測試檢查 .github/workflows/release-component.yml，也就是共用的發版流程 (release job)，
 // 以及 deploy-component.yml 的 release job 呼叫它的接線：
 //   - release-component.yml 只能被別的 workflow 以 workflow_call 呼叫，只有一個 release job，輸入、secret 與權限都照 design 的「release-component.yml 的介面」；
-//   - job 的 if 是四個來源條件 (和 build、deploy 的逐字相同)，runs-on 是 xcode-27；
+//   - job 的 if 是四個來源條件 (和 build、deploy 的逐字相同)，runs-on 是 ubuntu-latest；
 //   - 步驟依序是 Validate release inputs、Checkout code、Verify commit is on main、Get commits since last release tag、Generate release notes、
 //     Verify deployed content still matches main before release、Create release；
-//   - Validate release inputs 是新步驟：放在 checkout 之前，只用 bash 3.2 也有的語法，不合格式的輸入讓它失敗，錯誤訊息只列輸入名稱、不含原始值
+//   - Validate release inputs 是新步驟：放在 checkout 之前，不合格式的輸入讓它失敗，錯誤訊息只列輸入名稱、不含原始值
 //     (除了讀腳本的文字，也會真的執行它，確認每一種不合格的輸入都失敗、合格的輸入都通過)；
-//   - 其餘六個步驟是從 deploy-component.yml 原樣搬過來的，只有 env 與 with 的來源從 needs.deploy.outputs.* 改成輸入 (inputs.*)；
+//   - Generate release notes 以外的步驟是從 deploy-component.yml 原樣搬過來的，只有 env 與 with 的來源從 needs.deploy.outputs.* 改成輸入 (inputs.*)；
 //     run 腳本是否逐字沒變，由任務 1.3 以 git diff 確認，這裡檢查步驟的位置、env 與 with，腳本的行為由 content_check_behavior_test.go 執行檢查；
 //   - deploy-component.yml 的 release job 只剩呼叫：needs: deploy、uses: ./.github/workflows/release-component.yml、
 //     if 保留四個來源條件 (和 build 的逐字相同)、with 逐一對應 deploy job 的輸出與 deploy-component.yml 的輸入、
-//     四個 LKAI_* secret 以指名方式傳入、permissions 只有 contents: write。
+//     不傳入任何 secret、permissions 只有 contents: write。
 //
 // 原本在 deploy_component_test.go 的五個讀 release job 的測試 (名稱不變) 也搬到這裡，改讀 release-component.yml：
 // TestBackendCDReleasesOnlyAfterDeploy、TestBackendCDReleaseNotesCoverDeployedPaths、
@@ -38,8 +38,8 @@ const (
 	releaseComponentJob = "release"
 	// releaseComponentJobName 是 release job 顯示的名稱，搬移前後不變。
 	releaseComponentJobName = "Release Notes & GitHub Release"
-	// releaseComponentRunner 是 release job 的執行環境：macOS 的 runner，系統內建的 bash 是 3.2 版。
-	releaseComponentRunner = "xcode-27"
+	// releaseComponentRunner 是 release job 的執行環境。
+	releaseComponentRunner = "ubuntu-latest"
 	// releaseComponentTimeout 是 release job 的逾時分鐘數，搬移前後不變。
 	releaseComponentTimeout = "30"
 	// releaseComponentValidateStepName 是 release-component.yml 新增的第一個步驟：檢查呼叫端傳入的輸入格式。
@@ -165,18 +165,6 @@ var releaseComponentNeedsReference = regexp.MustCompile(`\bneeds\.[A-Za-z0-9_-]+
 
 // releaseComponentDeployOutputReference 比對運算式裡的 needs.deploy.outputs.<名稱>，第一個括號是 deploy job 的輸出名稱。
 var releaseComponentDeployOutputReference = regexp.MustCompile(`\bneeds\.deploy\.outputs\.([A-Za-z0-9_]+)`)
-
-// releaseComponentBash4Patterns 是 bash 4 以後才有的寫法 (macOS 內建的 bash 是 3.2 版)：
-// 用正規表示式比對去掉註解行之後的腳本，補足 commandIndex 只看得到指令開頭的限制。
-var releaseComponentBash4Patterns = []struct {
-	// pattern 是要找的寫法。
-	pattern *regexp.Regexp
-	// shown 是顯示在失敗訊息的寫法。
-	shown string
-}{
-	{regexp.MustCompile(`\$\{[A-Za-z_][A-Za-z0-9_]*[,^]`), "${變數,,} 與 ${變數^^} (轉換大小寫)"},
-	{regexp.MustCompile(`\[\[\s+-v\s`), "[[ -v 變數 ]]"},
-}
 
 // releaseValidInputCase 是 Validate release inputs 的一組合法輸入。
 type releaseValidInputCase struct {
@@ -376,8 +364,7 @@ func TestReleaseComponentWorkflowIsOnlyCallable(t *testing.T) {
 // TestReleaseComponentWorkflowInterface 確認 release-component.yml 宣告的輸入、secret 與 design 的「release-component.yml 的介面」相同：
 //   - 輸入剛好是 releaseComponentCallWith 的九個 (原本的 workflow 輸入五個，加上原本 deploy job 的輸出四個)，
 //     都是 type: string、required: true，沒有預設值 (呼叫端一律明確傳入，少傳一個就在呼叫端被擋下，不會悄悄用預設值)；
-//   - secret 剛好是 lkai 撰寫 Release Notes 用的四個 LKAI_* 金鑰，都是選填 (沒有金鑰時 Release Notes 改用 commit 記錄，不能讓發版失敗)，
-//     沒有 AWS_ACCOUNT_ID 或其他 secret：release 不碰 AWS。
+//   - 沒有宣告任何 secret：Release Notes 直接列出 commit 記錄，release 也不碰 AWS。
 func TestReleaseComponentWorkflowInterface(t *testing.T) {
 	workflow, _ := loadReleaseComponent(t)
 
@@ -399,18 +386,13 @@ func TestReleaseComponentWorkflowInterface(t *testing.T) {
 	}
 
 	secrets := workflowCallDeclarations(workflow, "secrets")
-	if got, want := slices.Sorted(maps.Keys(secrets)), slices.Sorted(slices.Values(backendReleaseSecrets)); !slices.Equal(got, want) {
-		t.Errorf("共用的發版流程宣告的 secret 必須是 %q，實際是 %q", want, got)
-	}
-	for _, name := range slices.Sorted(maps.Keys(secrets)) {
-		if secrets[name].Required {
-			t.Errorf("secret %s 必須是選填：沒有金鑰時 Release Notes 改用 commit 記錄，不能讓發版失敗", name)
-		}
+	if len(secrets) != 0 {
+		t.Errorf("共用的發版流程不能宣告任何 secret，實際宣告了 %q", slices.Sorted(maps.Keys(secrets)))
 	}
 }
 
 // TestReleaseComponentWorkflowJobSettings 確認 release job 的設定和搬移前相同：
-// 名稱是 Release Notes & GitHub Release，runs-on 是 xcode-27 (macOS)，逾時 30 分鐘，
+// 名稱是 Release Notes & GitHub Release，runs-on 是 ubuntu-latest，逾時 30 分鐘，
 // permissions 只有 contents: write (建立 tag 與 Release 要寫入，沒有任何 AWS 權限)，
 // if 是四個來源條件 (CI 成功、push 觸發、來自本 repo、分支是 main)，而且和 deploy-component.yml 的 build job 的 if 逐字相同
 // (不含 deploy 才有的「skip 不是 true」條件：版號已發布而略過時，deploy 不執行，release 依賴 deploy 所以也跟著略過)；
@@ -423,7 +405,7 @@ func TestReleaseComponentWorkflowJobSettings(t *testing.T) {
 		t.Errorf("job 的名稱必須是 %q (搬移前後不變)，實際是 %q", releaseComponentJobName, name)
 	}
 	if runner, _ := textAt(job, "runs-on"); runner != releaseComponentRunner {
-		t.Errorf("job 的 runs-on 必須是 %s (macOS，系統內建的 bash 是 3.2 版)，實際是 %q", releaseComponentRunner, runner)
+		t.Errorf("job 的 runs-on 必須是 %s，實際是 %q", releaseComponentRunner, runner)
 	}
 	if timeout, _ := textAt(job, "timeout-minutes"); timeout != releaseComponentTimeout {
 		t.Errorf("job 的 timeout-minutes 必須是 %s (搬移前後不變)，實際是 %q", releaseComponentTimeout, timeout)
@@ -516,60 +498,10 @@ func TestReleaseComponentWorkflowGHTokenOnlyInExistingTagSteps(t *testing.T) {
 	}
 }
 
-// requireBash32RunStep 確認 release job 的一個 run 步驟只使用 macOS 內建 bash 3.2 也支援的語法，且不使用 jq (減少依賴)。
-func requireBash32RunStep(t *testing.T, step stepView, forbidJQ bool) {
-	t.Helper()
-	if step.Uses != "" || step.Run == "" {
-		t.Fatalf("步驟 %q 必須是 run 步驟，不能呼叫 action (uses：%q)", step.Name, step.Uses)
-	}
-	// forbidden 是 bash 3.2 沒有的指令：每一項是指令開頭的字，與顯示在失敗訊息的寫法
-	forbidden := []struct {
-		// words 是指令開頭的字。
-		words []string
-		// shown 是顯示在失敗訊息的寫法。
-		shown string
-	}{
-		{[]string{"mapfile"}, "mapfile"},
-		{[]string{"readarray"}, "readarray"},
-		{[]string{"declare", "-A"}, "declare -A"},
-		{[]string{"typeset", "-A"}, "typeset -A"},
-		{[]string{"declare", "-n"}, "declare -n"},
-		{[]string{"local", "-n"}, "local -n"},
-		{[]string{"coproc"}, "coproc"},
-	}
-	if forbidJQ {
-		forbidden = append(forbidden, struct {
-			// words 是要找的指令字詞。
-			words []string
-			// shown 是失敗訊息裡顯示的寫法。
-			shown string
-		}{[]string{"jq"}, "jq"})
-	}
-	for _, syntax := range forbidden {
-		if commandIndex(step.Run, syntax.words...) >= 0 {
-			t.Errorf("%s 在 macOS runner 執行，不能使用 %s", step.Name, syntax.shown)
-		}
-	}
-	script := releaseScriptWithoutComments(step.Run)
-	for _, syntax := range releaseComponentBash4Patterns {
-		if syntax.pattern.MatchString(script) {
-			t.Errorf("%s 在 macOS runner 執行，內建的 bash 是 3.2 版，不能使用 %s", step.Name, syntax.shown)
-		}
-	}
-}
-
-// TestReleaseComponentExistingTagStepsUseBash32Syntax 確認 Check existing release tag 與 Create release for existing tag 只用 bash 3.2 語法且不使用 jq。
-func TestReleaseComponentExistingTagStepsUseBash32Syntax(t *testing.T) {
-	_, steps := loadReleaseComponent(t)
-	for _, name := range []string{releaseComponentCheckExistingTagStepName, releaseComponentCreateExistingReleaseStepName} {
-		requireBash32RunStep(t, mustStepByName(t, steps, releaseComponentJob, name), true)
-	}
-}
-
 // TestReleaseComponentRefuseRerunStepSettings 確認 Refuse a re-run of only the release 的 env、if、權限與語法符合設計：
 //   - env 剛好是 RUN_ATTEMPT、DEPLOY_RUN_ATTEMPT、HEAD_SHA、TAG (run 網址由 runner 提供的環境變數組成，不放進步驟 env，也沒有 GH_TOKEN)；
 //   - if 是 releaseComponentFullPathCondition (state 不是 backfill 也不是 done)；
-//   - 不呼叫 gh、只用 bash 3.2 語法且不使用 jq。
+//   - 不呼叫 gh。
 func TestReleaseComponentRefuseRerunStepSettings(t *testing.T) {
 	_, steps := loadReleaseComponent(t)
 	step := mustStepByName(t, steps, releaseComponentJob, releaseComponentRefuseRerunStepName)
@@ -589,7 +521,9 @@ func TestReleaseComponentRefuseRerunStepSettings(t *testing.T) {
 	if calls := findCommands(step.Run, "gh"); len(calls) != 0 {
 		t.Errorf("步驟 %q 不能呼叫 gh，實際呼叫了 %q", step.Name, calls)
 	}
-	requireBash32RunStep(t, step, true)
+	if step.Uses != "" || step.Run == "" {
+		t.Fatalf("步驟 %q 必須是 run 步驟，不能呼叫 action (uses：%q)", step.Name, step.Uses)
+	}
 }
 
 // TestReleaseComponentWorkflowVerifiesCommitOnMain 確認 Validate release inputs 之後的兩個步驟是「checkout 已部署的 commit」與「確認它位於 origin/main」，
@@ -604,13 +538,13 @@ func TestReleaseComponentWorkflowVerifiesCommitOnMain(t *testing.T) {
 	requireMainCommitVerified(t, releaseComponentJob, steps[1:], false)
 }
 
-// TestReleaseComponentWorkflowStepsReadInputs 確認搬過來的六個步驟的 env 與 with 只有來源改了：
-// 原本取自 deploy job 輸出 (needs.deploy.outputs.*) 的值，現在取自輸入 (inputs.*)；其餘 (checkout 的 with、runner.temp 的路徑、四個 LKAI_* secret) 不變。
+// TestReleaseComponentWorkflowStepsReadInputs 確認每個步驟的 env 與 with 只有來源改了：
+// 原本取自 deploy job 輸出 (needs.deploy.outputs.*) 的值，現在取自輸入 (inputs.*)；其餘 (checkout 的 with、runner.temp 的路徑) 不變。
 // 每個步驟的 env 與 with 的鍵與值都剛好是下面列出的 (不多也不少)：
 //   - Checkout code：ref 是 workflow_run.head_sha (tag 建在已部署的那個 commit 上)，fetch-depth 是 0，沒有 persist-credentials；
 //   - Verify commit is on main：env 只有 HEAD_SHA；
 //   - Get commits since last release tag：env 是 TAG (輸入 tag)、TAG_PREFIX 與 RELEASE_NOTES_PATHS；
-//   - Generate release notes：本地 action generate-release-notes，tag 取自輸入 tag，四個金鑰取自同名的 LKAI_* secret；
+//   - Generate release notes：寫在 workflow 裡的 run 步驟 (不從被部署的 commit 載入)，沒有 env 與 with，內容由 release_notes_content_behavior_test.go 執行檢查；
 //   - Create release：本地 action create-release，tag 取自輸入 tag，標題是「<component_name> v<version>」(tag 名稱與 Release 標題搬移前後不變)。
 //
 // Verify deployed content still matches main before release 的 env 由 TestDeployComponentWorkflowReleaseContentCheckPlacement 檢查。
@@ -658,20 +592,11 @@ func TestReleaseComponentWorkflowStepsReadInputs(t *testing.T) {
 	}
 
 	notes := mustStepByName(t, steps, releaseComponentJob, backendGenerateNotesStepName)
-	if notes.Uses != "./.github/actions/generate-release-notes" {
-		t.Errorf("步驟 %q 必須沿用本地 action generate-release-notes，實際是 %q", notes.Name, notes.Uses)
+	if notes.Uses != "" || notes.Run == "" {
+		t.Errorf("步驟 %q 必須是寫在 workflow 裡的 run 步驟，不能從被部署的 commit 載入 action，實際的 uses 是 %q", notes.Name, notes.Uses)
 	}
-	wantNotes := map[string]string{
-		"tag":                releaseComponentTagExpression,
-		"commits_file":       "${{ runner.temp }}/commits.txt",
-		"output_file":        "${{ runner.temp }}/release_notes.md",
-		"anthropic_api_key":  "${{ secrets.LKAI_ANTHROPIC_API_KEY }}",
-		"openai_api_key":     "${{ secrets.LKAI_OPENAI_API_KEY }}",
-		"gemini_api_key":     "${{ secrets.LKAI_GEMINI_API_KEY }}",
-		"codex_access_token": "${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}",
-	}
-	if !maps.Equal(notes.With, wantNotes) {
-		t.Errorf("步驟 %q 的 with 必須剛好是 %v，實際是 %v", notes.Name, wantNotes, notes.With)
+	if len(notes.Env) != 0 || len(notes.With) != 0 {
+		t.Errorf("步驟 %q 不需要 env 與 with，實際是 %v 與 %v", notes.Name, notes.Env, notes.With)
 	}
 
 	backfill := mustStepByName(t, steps, releaseComponentJob, releaseComponentCreateExistingReleaseStepName)
@@ -701,7 +626,7 @@ func TestReleaseComponentWorkflowStepsReadInputs(t *testing.T) {
 
 // TestReleaseComponentWorkflowReferencesOnlyItsInterface 確認 release job 引用的輸入、secret 與其他來源都在自己宣告的介面內：
 //   - 引用的輸入剛好是宣告的九個：引用沒宣告的輸入會讀到空字串，宣告了卻沒有引用的輸入代表接線漏了；
-//   - 引用的 secret 剛好是四個 LKAI_* 金鑰，沒有 AWS_ACCOUNT_ID，也不讀任何 variable；
+//   - 不引用任何 secret，也不讀任何 variable；
 //   - 不引用 needs.<job>.*：這個 workflow 只有一個 job，部署的結果一律從輸入取得。
 func TestReleaseComponentWorkflowReferencesOnlyItsInterface(t *testing.T) {
 	workflow, _ := loadReleaseComponent(t)
@@ -711,8 +636,8 @@ func TestReleaseComponentWorkflowReferencesOnlyItsInterface(t *testing.T) {
 	if got := referencedNames(inputReference, texts); !slices.Equal(got, declared) {
 		t.Errorf("release job 引用的輸入必須剛好是宣告的 %q，實際引用了 %q", declared, got)
 	}
-	if got, want := referencedNames(secretReference, texts), slices.Sorted(slices.Values(backendReleaseSecrets)); !slices.Equal(got, want) {
-		t.Errorf("release job 引用的 secret 必須剛好是 %q，實際是 %q", want, got)
+	if names := referencedNames(secretReference, texts); len(names) != 0 {
+		t.Errorf("release job 不能引用任何 secret，實際引用了 %q", names)
 	}
 	if names := referencedNames(varReference, texts); len(names) != 0 {
 		t.Errorf("release job 不能讀取 variable，實際讀取了 %q", names)
@@ -788,41 +713,6 @@ func TestReleaseComponentValidateInputsPlacement(t *testing.T) {
 	for _, input := range releaseComponentValidatedInputs {
 		if !covered[input] {
 			t.Errorf("步驟 %q 的 env 必須有一個取自輸入 %s，才檢查得到它", step.Name, input)
-		}
-	}
-}
-
-// TestReleaseComponentValidateInputsUsesBash32Syntax 確認 Validate release inputs 只用 bash 3.2 也有的語法：
-// release job 在 macOS runner 執行，系統內建的 bash 是 3.2 版，沒有 mapfile、readarray、關聯陣列 (declare -A、typeset -A)、nameref (declare -n、local -n)、
-// coproc、轉換大小寫的 ${變數,,} 與 ${變數^^}，也沒有 [[ -v 變數 ]]；
-// 合約測試在 Linux 的 bash 5 執行，行為測試看不出這種差異，所以由這個測試禁止這些寫法 (腳本裡的註解不算)。
-func TestReleaseComponentValidateInputsUsesBash32Syntax(t *testing.T) {
-	step := loadReleaseValidateStep(t)
-
-	// forbidden 是 bash 3.2 沒有的指令：每一項是指令開頭的字，與顯示在失敗訊息的寫法
-	forbidden := []struct {
-		// words 是指令開頭的字。
-		words []string
-		// shown 是顯示在失敗訊息的寫法。
-		shown string
-	}{
-		{[]string{"mapfile"}, "mapfile"},
-		{[]string{"readarray"}, "readarray"},
-		{[]string{"declare", "-A"}, "declare -A"},
-		{[]string{"typeset", "-A"}, "typeset -A"},
-		{[]string{"declare", "-n"}, "declare -n"},
-		{[]string{"local", "-n"}, "local -n"},
-		{[]string{"coproc"}, "coproc"},
-	}
-	for _, syntax := range forbidden {
-		if commandIndex(step.Run, syntax.words...) >= 0 {
-			t.Errorf("%s 在 macOS runner 執行，內建的 bash 是 3.2 版，不能使用 %s", step.Name, syntax.shown)
-		}
-	}
-	script := releaseScriptWithoutComments(step.Run)
-	for _, syntax := range releaseComponentBash4Patterns {
-		if syntax.pattern.MatchString(script) {
-			t.Errorf("%s 在 macOS runner 執行，內建的 bash 是 3.2 版，不能使用 %s", step.Name, syntax.shown)
 		}
 	}
 }
@@ -960,7 +850,7 @@ func TestReleaseComponentValidateInputsRejectsUnsafeTagPrefix(t *testing.T) {
 //   - uses 是 ./.github/workflows/release-component.yml，沒有 runs-on、steps、environment、timeout-minutes 與 continue-on-error (這些都在被呼叫的 workflow 裡)；
 //   - with 剛好是 releaseComponentCallWith 的九個：原本的 workflow 輸入五個，原本讀 needs.deploy.outputs.* 的四個 (tag、version、deploy_content_paths，
 //     以及 deploy 部署時的執行次數 run_attempt 對應到輸入 deploy_run_attempt)；with 引用的 deploy job 輸出都有宣告，引用的輸入都是 deploy-component.yml 自己宣告的；
-//   - secrets 剛好是四個 LKAI_* 以指名方式傳入，每個都是同名的 ${{ secrets.<名稱> }} (不用 inherit：不把 AWS_ACCOUNT_ID 交給 release)；
+//   - 沒有 secrets：發版不需要金鑰，AWS_ACCOUNT_ID 也不交給 release；
 //   - permissions 只有 contents: write (權限沿呼叫鏈只能維持或縮小，少了會讓被呼叫的 job 無法啟動)。
 //
 // 不需要 release-component.yml 存在：這個測試只看呼叫的那一邊，和被呼叫的 workflow 介面是否相符由 TestDeployComponentWorkflowReleaseJobMatchesReleaseComponent 檢查。
@@ -1014,23 +904,7 @@ func TestDeployComponentWorkflowReleaseJobCallsReleaseComponent(t *testing.T) {
 		}
 	}
 
-	secretsNode, hasSecrets := contract.Lookup(job, "secrets")
-	switch {
-	case !hasSecrets:
-		t.Errorf("release job 必須以指名方式傳入 secret %q，實際沒有 secrets (沒有傳入時，被呼叫的 workflow 讀到的是空字串)", backendReleaseSecrets)
-	case secretsNode.Kind != yaml.MappingNode:
-		t.Errorf("release job 的 secrets 必須以指名的方式逐一傳入，不能寫成 %q (例如 inherit)：AWS_ACCOUNT_ID 不能交給 release", secretsNode.Value)
-	default:
-		passed := stringMap(t, secretsNode, "release job 的 secrets")
-		if got, want := slices.Sorted(maps.Keys(passed)), slices.Sorted(slices.Values(backendReleaseSecrets)); !slices.Equal(got, want) {
-			t.Errorf("release job 必須以指名方式傳入的 secret 剛好是 %q，實際是 %q", want, got)
-		}
-		for _, name := range backendReleaseSecrets {
-			if want := "${{ secrets." + name + " }}"; passed[name] != want {
-				t.Errorf("release job 傳入的 secret %s 必須是同名運算式 %s，實際是 %q", name, want, redactDigits(passed[name]))
-			}
-		}
-	}
+	requireNoSecretsPassed(t, job, backendDeployWorkflowFile+" 的 release job")
 
 	grants, present := permissionsOf(t, job, releaseComponentJob)
 	if !present || !maps.Equal(grants, contentsWriteOnly) {
@@ -1119,10 +993,10 @@ func TestBackendCDReleasesOnlyAfterDeploy(t *testing.T) {
 	}
 
 	notes, ok := findStep(releaseSteps, func(step stepView) bool {
-		return step.Uses == "./.github/actions/generate-release-notes"
+		return step.Name == backendGenerateNotesStepName
 	})
 	if !ok {
-		t.Fatalf("release job 必須沿用本地 action generate-release-notes 產生 Release Notes")
+		t.Fatalf("release job 必須有步驟 %q 產生 Release Notes", backendGenerateNotesStepName)
 	}
 	create, ok := findStep(releaseSteps, func(step stepView) bool {
 		return step.Uses == "./.github/actions/create-release"
@@ -1133,11 +1007,9 @@ func TestBackendCDReleasesOnlyAfterDeploy(t *testing.T) {
 	if notes.Index >= create.Index || create.Index != len(releaseSteps)-1 {
 		t.Errorf("release job 必須先產生 Release Notes，建立 tag 與 Release 是最後一個步驟")
 	}
-	for _, step := range []stepView{notes, create} {
-		requireActionInputs(t, step)
-		if step.With["tag"] != releaseComponentTagExpression {
-			t.Errorf("步驟 %q 的 tag 必須取自輸入 tag (%s)，實際是 %q", step.Name, releaseComponentTagExpression, step.With["tag"])
-		}
+	requireActionInputs(t, create)
+	if create.With["tag"] != releaseComponentTagExpression {
+		t.Errorf("步驟 %q 的 tag 必須取自輸入 tag (%s)，實際是 %q", create.Name, releaseComponentTagExpression, create.With["tag"])
 	}
 	if create.With["title"] != releaseComponentTitleExpression {
 		t.Errorf("Release 標題必須是 %s (元件名稱與版號都取自輸入)，實際是 %q", releaseComponentTitleExpression, create.With["title"])
@@ -1182,10 +1054,6 @@ func TestBackendCDReleaseNotesCoverDeployedPaths(t *testing.T) {
 	}
 	if len(findCommands(step.Run, "git", "tag", "--list", "${TAG_PREFIX}*")) != 1 {
 		t.Errorf("找上一個 tag 必須以 git tag --list \"${TAG_PREFIX}*\" 只在同一個元件的 tag 之中找")
-	}
-	// release 在 macOS runner 執行，內建的 bash 是 3.2 版：不能使用 mapfile 與關聯陣列
-	if commandIndex(step.Run, "mapfile") >= 0 || commandIndex(step.Run, "readarray") >= 0 || strings.Contains(step.Run, "declare -A") {
-		t.Errorf("release job 在 macOS runner 執行，內建的 bash 是 3.2 版，收集 commit 的步驟不能使用 mapfile、readarray 與關聯陣列")
 	}
 
 	paths := inputLines(backendCallerInputs(t)["release_notes_paths"])
@@ -1251,32 +1119,6 @@ func TestDeployComponentWorkflowReleaseContentCheckPlacement(t *testing.T) {
 	}
 	if needs := jobNeeds(t, mustJob(t, workflow, "release"), "release"); !slices.Equal(needs, []string{"deploy"}) {
 		t.Errorf("release job 必須只依賴 deploy (部署內容經 deploy job 的輸出轉交)，實際是 %q", needs)
-	}
-}
-
-// TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax 確認 release job 的比對步驟只用 bash 3.2 也有的語法：
-// release job 在 macOS runner 執行，系統內建的 bash 是 3.2 版，沒有 mapfile、readarray、關聯陣列 (declare -A) 與 nameref (local -n)；
-// 合約測試在 Linux 的 bash 5 執行，行為測試看不出這種差異，所以由這個測試禁止這四種寫法 (腳本裡的註解不算)。
-func TestDeployComponentWorkflowReleaseContentCheckUsesBash32Syntax(t *testing.T) {
-	_, steps := loadReleaseComponent(t)
-	check := mustStepByName(t, steps, releaseComponentJob, backendVerifyContentBeforeReleaseStepName)
-
-	// forbidden 是 bash 3.2 沒有的寫法：每一項是指令開頭的字，與顯示在失敗訊息的寫法
-	forbidden := []struct {
-		// words 是指令開頭的字。
-		words []string
-		// shown 是顯示在失敗訊息的寫法。
-		shown string
-	}{
-		{[]string{"mapfile"}, "mapfile"},
-		{[]string{"readarray"}, "readarray"},
-		{[]string{"declare", "-A"}, "declare -A"},
-		{[]string{"local", "-n"}, "local -n"},
-	}
-	for _, syntax := range forbidden {
-		if commandIndex(check.Run, syntax.words...) >= 0 {
-			t.Errorf("%s 在 macOS runner 執行，內建的 bash 是 3.2 版，不能使用 %s", backendVerifyContentBeforeReleaseStepName, syntax.shown)
-		}
 	}
 }
 
