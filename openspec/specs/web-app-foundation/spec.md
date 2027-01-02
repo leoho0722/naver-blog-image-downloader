@@ -341,7 +341,6 @@ code:
   - apps/web/package.json
   - apps/web/src/lib/api/photos.ts
   - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
   - apps/web/src/components/gallery/ImageViewer.tsx
   - apps/web/src/components/gallery/SelectionToolbar.tsx
   - apps/backend/pyproject.toml
@@ -540,7 +539,6 @@ code:
   - apps/web/src/components/settings/LanguageSwitcher.tsx
   - apps/web/src/lib/api/photos.ts
   - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
   - apps/web/src/components/gallery/ImageViewer.tsx
   - apps/web/src/components/gallery/SelectionToolbar.tsx
   - apps/backend/pyproject.toml
@@ -703,7 +701,6 @@ code:
   - apps/web/index.html
   - apps/web/package.json
   - apps/web/public/favicon.svg
-  - apps/web/public/icons.svg
   - apps/web/public/icons/icon_default.png
   - apps/web/public/icons/icon_new.png
   - apps/web/src/App.tsx

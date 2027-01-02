@@ -119,15 +119,6 @@
   }
 }
 
-@keyframes slide-in-right {
-  from {
-    transform: translateX(100%);
-  }
-  to {
-    transform: translateX(0);
-  }
-}
-
 /* 進行中的步驟脈動點 */
 @keyframes pulse-dot {
   0%,
@@ -223,10 +214,6 @@
   animation: fade-in 0.3s ease both;
 }
 
-.animate-slide-in-right {
-  animation: slide-in-right 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
 .stagger-1 {
   animation-delay: 0.05s;
 }
@@ -236,14 +223,10 @@
 .stagger-3 {
   animation-delay: 0.15s;
 }
-.stagger-4 {
-  animation-delay: 0.2s;
-}
 
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-in-up,
   .animate-fade-in,
-  .animate-slide-in-right,
   .animate-pulse-dot,
   .dialog-scrim::backdrop {
     animation: none;

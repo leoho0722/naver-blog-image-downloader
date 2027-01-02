@@ -1,7 +1,5 @@
 {
   "appTitle": "Naver Blog Photo Downloader",
-  "commonCancel": "Cancel",
-  "commonConfirm": "Confirm",
   "commonOk": "OK",
   "settingsTitle": "Settings",
   "settingsThemeSystem": "System",
@@ -47,7 +45,6 @@
   "viewerClose": "Close",
   "viewerPrev": "Previous",
   "viewerNext": "Next",
-  "viewerCounter": "{{current}} / {{total}}",
   "viewerLabel": "Image viewer",
   "viewerZoomIn": "Zoom in",
   "viewerZoomOut": "Zoom out",

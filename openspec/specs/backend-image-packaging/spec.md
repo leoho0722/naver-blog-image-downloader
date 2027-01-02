@@ -257,7 +257,6 @@ code:
   - apps/web/index.html
   - apps/web/package.json
   - apps/web/public/favicon.svg
-  - apps/web/public/icons.svg
   - apps/web/public/icons/icon_default.png
   - apps/web/public/icons/icon_new.png
   - apps/web/src/App.tsx
@@ -448,7 +447,6 @@ code:
   - apps/web/index.html
   - apps/web/package.json
   - apps/web/public/favicon.svg
-  - apps/web/public/icons.svg
   - apps/web/src/App.tsx
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/components/blog-input/FetchProgress.tsx

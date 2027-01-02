@@ -87,7 +87,6 @@ code:
   - apps/web/src/components/settings/LanguageSwitcher.tsx
   - apps/web/src/lib/api/photos.ts
   - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
   - apps/web/src/components/gallery/ImageViewer.tsx
   - apps/web/src/components/gallery/SelectionToolbar.tsx
   - apps/backend/pyproject.toml
@@ -175,7 +174,6 @@ code:
   - apps/web/src/components/settings/LanguageSwitcher.tsx
   - apps/web/src/lib/api/photos.ts
   - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
   - apps/web/src/components/gallery/ImageViewer.tsx
   - apps/web/src/components/gallery/SelectionToolbar.tsx
   - apps/backend/pyproject.toml
@@ -277,7 +275,6 @@ code:
   - apps/web/src/components/settings/LanguageSwitcher.tsx
   - apps/web/src/lib/api/photos.ts
   - apps/web/src/pages/NotFoundPage.tsx
-  - apps/web/public/icons.svg
   - apps/web/src/components/gallery/ImageViewer.tsx
   - apps/web/src/components/gallery/SelectionToolbar.tsx
   - apps/backend/pyproject.toml

@@ -1,7 +1,5 @@
 {
   "appTitle": "Naver Blog 照片下載器",
-  "commonCancel": "取消",
-  "commonConfirm": "確認",
   "commonOk": "確定",
   "settingsTitle": "設定",
   "settingsThemeSystem": "系統",
@@ -47,7 +45,6 @@
   "viewerClose": "關閉",
   "viewerPrev": "上一張",
   "viewerNext": "下一張",
-  "viewerCounter": "{{current}} / {{total}}",
   "viewerLabel": "圖片檢視器",
   "viewerZoomIn": "放大",
   "viewerZoomOut": "縮小",
