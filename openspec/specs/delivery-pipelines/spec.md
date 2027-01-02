@@ -1723,6 +1723,7 @@ tests:
 source: remove-lkaikit
 updated: 2027-01-02
 code:
+  - .claude/skills/release-notes/SKILL.md
   - docs/SECURITY.md
   - .github/workflows/backend-cd.yml
   - AGENTS.md
