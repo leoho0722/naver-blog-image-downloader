@@ -327,7 +327,6 @@ source: 02-serve-web-and-api-from-cloudfront
 updated: 2026-12-25
 code:
   - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/tsconfig.tsbuildinfo
   - apps/web/src/lib/i18n/messages/ja.json
   - CLAUDE.md
   - apps/web/src/lib/services/url-validator.ts
@@ -523,7 +522,6 @@ source: web-app-with-backend-packaging
 updated: 2026-04-12
 code:
   - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/tsconfig.tsbuildinfo
   - apps/web/src/lib/i18n/messages/ja.json
   - CLAUDE.md
   - apps/web/src/lib/services/url-validator.ts
@@ -534,9 +532,7 @@ code:
   - apps/backend/src/data_models.py
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/backend/src/routes/photos.py
   - apps/web/package.json
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
   - apps/web/src/lib/api/photos.ts
   - apps/web/src/pages/NotFoundPage.tsx
   - apps/web/src/components/gallery/ImageViewer.tsx
@@ -551,26 +547,18 @@ code:
   - apps/web/src/lib/api/client.ts
   - apps/web/src/App.tsx
   - apps/backend/README.md
-  - apps/web/src/components/settings/SettingsDrawer.tsx
   - apps/backend/CLAUDE.md
   - apps/web/src/index.css
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
   - apps/web/src/routes.tsx
   - apps/web/src/lib/config/api.ts
   - apps/web/src/lib/stores/use-settings-store.ts
   - apps/web/tsconfig.json
-  - apps/backend/requirements.txt
-  - apps/web/.gitkeep
-  - apps/web/public/icons/icon_new.png
   - README.md
   - apps/web/src/lib/i18n/messages/en.json
-  - apps/backend/src/job_store/package.py
   - apps/web/.env.example
-  - apps/web/public/icons/icon_default.png
   - apps/web/src/main.tsx
   - apps/web/src/lib/i18n/messages/ko.json
   - apps/web/src/pages/HomePage.tsx
-  - apps/backend/.envExample
   - apps/web/public/favicon.svg
   - apps/web/src/lib/stores/use-gallery-store.ts
   - apps/web/src/components/gallery/PhotoGrid.tsx
@@ -579,7 +567,6 @@ code:
   - apps/web/src/lib/stores/use-download-store.ts
   - apps/web/src/lib/hooks/use-polling.ts
   - apps/backend/.env.example
-  - apps/backend/src/job_store/__init__.py
   - apps/web/src/components/download/DownloadProgress.tsx
   - apps/web/src/components/gallery/PhotoCard.tsx
 tests:
@@ -679,30 +666,21 @@ code:
   - apps/backend-go/VERSION
   - apps/backend-go/http.go
   - apps/backend/.env.example
-  - apps/backend/.envExample
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
-  - apps/backend/requirements.txt
   - apps/backend/src/app.py
   - apps/backend/src/blog_url.py
   - apps/backend/src/data_models.py
   - apps/backend/src/extraction/naver.py
-  - apps/backend/src/job_store/__init__.py
-  - apps/backend/src/job_store/package.py
   - apps/backend/src/response_builder.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
   - apps/web/.env.example
-  - apps/web/.gitkeep
   - apps/web/CLAUDE.md
   - apps/web/index.html
   - apps/web/package.json
   - apps/web/public/favicon.svg
-  - apps/web/public/icons/icon_default.png
-  - apps/web/public/icons/icon_new.png
   - apps/web/src/App.tsx
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/components/blog-input/FetchProgress.tsx
@@ -711,9 +689,6 @@ code:
   - apps/web/src/components/gallery/PhotoCard.tsx
   - apps/web/src/components/gallery/PhotoGrid.tsx
   - apps/web/src/components/gallery/SelectionToolbar.tsx
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
-  - apps/web/src/components/settings/SettingsDrawer.tsx
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
   - apps/web/src/index.css
   - apps/web/src/lib/api/client.ts
   - apps/web/src/lib/api/photos.ts
@@ -738,7 +713,6 @@ code:
   - apps/web/src/pages/NotFoundPage.tsx
   - apps/web/src/routes.tsx
   - apps/web/tsconfig.json
-  - apps/web/tsconfig.tsbuildinfo
   - apps/web/vite.config.ts
   - contracts/job/README.md
   - contracts/job/blog_urls.json
@@ -782,7 +756,6 @@ Vite 的建置設定 SHALL 定義全域常數 `__APP_VERSION__`，值是建置�
 source: merge-landing-into-downloader-home
 updated: 2026-12-25
 code:
-  - .github/workflows/deploy-pages.yml
   - README.md
   - apps/web/CLAUDE.md
   - apps/web/package.json
@@ -1116,7 +1089,6 @@ tests:
 source: serve-web-on-custom-domain
 updated: 2026-12-25
 code:
-  - .github/workflows/deploy-pages.yml
   - apps/web/CLAUDE.md
   - apps/web/index.html
   - apps/web/package.json
@@ -1129,7 +1101,6 @@ code:
   - infra/platform/api-gateway.yaml
 tests:
   - infra/contract/platform/api_gateway_test.go
-  - infra/contract/workflows/deploy_pages_test.go
 -->
 
 ---

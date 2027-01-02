@@ -52,13 +52,11 @@ code:
   - apps/web/src/lib/i18n/messages/ja.json
   - apps/web/src/pages/HomePage.tsx
   - apps/web/vite.config.ts
-  - apps/web/src/components/layout/RootLayout.tsx
   - apps/web/package.json
   - apps/web/src/lib/stores/use-settings-store.ts
   - apps/web/src/components/onboarding/OnboardingCard.tsx
 tests:
   - apps/web/src/__tests__/components/onboarding/OnboardingCard.test.tsx
-  - apps/web/src/__tests__/components/layout/RootLayout.test.tsx
   - apps/web/src/__tests__/pages/HomePage.test.tsx
 -->
 
@@ -94,12 +92,10 @@ code:
   - apps/web/src/lib/i18n/messages/ja.json
   - apps/web/src/pages/HomePage.tsx
   - apps/web/vite.config.ts
-  - apps/web/src/components/layout/RootLayout.tsx
   - apps/web/package.json
   - apps/web/src/lib/stores/use-settings-store.ts
   - apps/web/src/components/onboarding/OnboardingCard.tsx
 tests:
   - apps/web/src/__tests__/components/onboarding/OnboardingCard.test.tsx
-  - apps/web/src/__tests__/components/layout/RootLayout.test.tsx
   - apps/web/src/__tests__/pages/HomePage.test.tsx
 -->

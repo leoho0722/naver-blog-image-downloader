@@ -198,7 +198,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/data_models.py
   - apps/backend/src/job_service_app.py
@@ -251,7 +250,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -261,7 +259,6 @@ code:
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
@@ -269,11 +266,8 @@ code:
   - apps/backend/src/response_builder.py
   - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
@@ -297,7 +291,6 @@ tests:
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_photo_function_entry.py
   - apps/backend/tests/test_photo_job_routes.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
   - apps/backend/tests/test_workers.py
@@ -588,7 +581,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/data_models.py
   - apps/backend/src/extraction/naver.py
@@ -1001,7 +993,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/data_models.py
   - apps/backend/src/job_service_app.py

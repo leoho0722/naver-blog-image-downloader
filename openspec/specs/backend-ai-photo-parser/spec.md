@@ -216,7 +216,6 @@ code:
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-cd.yml
   - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
   - CLAUDE.md
   - README.md
@@ -382,7 +381,6 @@ code:
   - apps/backend-go/go.sum
   - apps/backend-go/http.go
   - apps/backend-go/job_service_client.go
-  - apps/backend-go/job_store.go
   - apps/backend-go/main.go
   - apps/backend-go/parser.go
   - apps/backend-go/submission.go
@@ -390,7 +388,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -402,16 +399,12 @@ code:
   - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - contracts/job/README.md
@@ -461,7 +454,6 @@ tests:
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_photo_function_entry.py
   - apps/backend/tests/test_photo_job_routes.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
   - apps/backend/tests/test_workers.py
@@ -532,7 +524,6 @@ code:
   - .devcontainer/devcontainer.json
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
   - README.md
   - apps/backend-go/Dockerfile
@@ -741,7 +732,6 @@ code:
   - .devcontainer/devcontainer.json
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
   - README.md
   - apps/backend-go/CLAUDE.md
@@ -753,25 +743,19 @@ code:
   - apps/backend-go/go.mod
   - apps/backend-go/go.sum
   - apps/backend-go/http.go
-  - apps/backend-go/job_store.go
   - apps/backend-go/main.go
   - apps/backend-go/observability.go
   - apps/backend-go/parser.go
   - apps/backend-go/secret.go
   - apps/backend-go/submission_error_codes.go
-  - apps/backend-go/submit.go
   - apps/backend-go/testdata/naver_smarteditor_mobile.html
   - apps/backend-go/worker.go
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
-  - apps/backend/src/job_store/base.py
-  - apps/backend/src/job_store/job.py
   - apps/backend/src/request_body.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/src/submission_request_errors.py
   - apps/backend/uv.lock
   - apps/web/.env.example
@@ -797,8 +781,6 @@ code:
   - contracts/job/README.md
   - contracts/job/submission_request_errors.json
   - infra/README.md
-  - infra/test-api-gateway.yaml
-  - infra/test-photo-resources.yaml
 tests:
   - apps/backend-go/article_test.go
   - apps/backend-go/candidates_test.go
@@ -811,9 +793,8 @@ tests:
   - apps/backend-go/parser_test.go
   - apps/backend-go/secret_test.go
   - apps/backend-go/submission_error_codes_test.go
-  - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
-  - apps/backend/tests/fixtures/ai-photo-jobs.json
+  - contracts/job/cases.json
   - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_ai_job_state.py
   - apps/backend/tests/test_ai_packaging.py
@@ -1052,7 +1033,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -1168,9 +1148,7 @@ updated: 2026-12-01
 code:
   - .github/workflows/web-ci.yml
   - apps/backend-go/README.md
-  - apps/backend-go/submit.go
   - apps/backend-go/worker.go
-  - apps/backend/src/routes/photos.py
   - apps/web/.npmrc
   - apps/web/src/lib/api/client.ts
   - apps/web/src/lib/api/types.ts
@@ -1178,7 +1156,6 @@ code:
   - apps/web/src/lib/stores/use-download-store.ts
 tests:
   - apps/backend-go/observability_test.go
-  - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
   - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_ai_packaging.py
@@ -1211,14 +1188,11 @@ code:
   - apps/backend-go/go.sum
   - apps/backend-go/http.go
   - apps/backend-go/job_service_client.go
-  - apps/backend-go/job_store.go
   - apps/backend-go/main.go
   - apps/backend-go/parser.go
   - apps/backend-go/submission.go
-  - apps/backend-go/submit.go
   - apps/backend-go/worker.go
   - apps/backend/CLAUDE.md
-  - apps/backend/src/routes/photos.py
   - apps/web/.npmrc
   - apps/web/src/lib/api/client.ts
   - apps/web/src/lib/api/types.ts
@@ -1242,7 +1216,6 @@ tests:
   - apps/backend-go/parser_test.go
   - apps/backend-go/secret_test.go
   - apps/backend-go/submission_test.go
-  - apps/backend-go/submit_test.go
   - apps/backend-go/worker_claim_test.go
   - apps/backend/tests/test_ai_image_download.py
   - apps/backend/tests/test_ai_packaging.py
@@ -1308,7 +1281,6 @@ code:
   - apps/backend-go/go.sum
   - apps/backend-go/http.go
   - apps/backend-go/job_service_client.go
-  - apps/backend-go/job_store.go
   - apps/backend-go/main.go
   - apps/backend-go/parser.go
   - apps/backend-go/submission.go
@@ -1444,7 +1416,6 @@ tests:
 source: serve-web-on-custom-domain
 updated: 2026-12-25
 code:
-  - .github/workflows/deploy-pages.yml
   - README.md
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
@@ -1474,7 +1445,6 @@ tests:
   - apps/backend/tests/test_invocation_log_scope.py
   - apps/backend/tests/test_resource_routes.py
   - infra/contract/platform/api_gateway_test.go
-  - infra/contract/workflows/deploy_pages_test.go
 -->
 
 ---
@@ -1812,7 +1782,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/data_models.py
   - apps/backend/src/extraction/article_page.py
