@@ -2101,7 +2101,12 @@ filter @message like /S3_BUCKET_NAME 未設定/
 - 經 API 呼叫時回 500；其他函式同步呼叫任務服務時得到函式錯誤。
 - 任務服務無法啟動時，新的任務不會開始擷取或付費解析，因為 worker 要先認領成功。已經認領的任務會遺失結果，包括已付費的 AI 結果：`complete` 與 `fail` 是非同步呼叫，呼叫端只看到「已排進佇列」，日誌看起來正常。事件重試 2 次或待滿 480 秒後被丟棄，任務等到期限才變成逾時失敗。被丟掉的事件算進任務服務的 `AsyncEventsDropped` 指標。
 
-**怎麼恢復**：重新部署不會恢復。模板沒有變更時變更集是空的，版號已有 tag 時 Backend CD 也會略過。要把變數設回部署中的模板的值，也就是 export `<環境>-PhotoBucketName` 的值，再以漂移偵測確認（見「驗證與漂移偵測」）。`aws lambda update-function-configuration --environment` 會整組取代環境變數，所以要先讀出這支函式現有的全部變數，加上 `S3_BUCKET_NAME` 之後一起送出。
+**怎麼恢復**：重新部署不會恢復。模板沒有變更時變更集是空的，版號已有 tag 時 Backend CD 也會略過。要直接改函式的設定，把環境變數設回部署中的模板的內容（以下依文件整理，還沒有實際演練過）：
+
+1. **準備身分**：改設定需要 `lambda:UpdateFunctionConfiguration`，`naver-readonly`、`naver-test-deployer` 與 `naver-prod-deployer` 依「本機操作身分」列出的範圍都沒有這個權限。先取得使用者同意，再由帳戶擁有者以管理身分（過渡期間是 `naver-root`）執行，或先替 `naver-prod-deployer` 新增只限這兩支函式的權限。
+2. **列出應有的全部變數**：以部署中的模板（`aws cloudformation get-template`）這支函式 `Environment` 底下的每一個變數為準，不能只看函式現有的變數，因為被拿掉的可能不只 `S3_BUCKET_NAME`。`S3_BUCKET_NAME` 的值是 export `<環境>-PhotoBucketName` 的值；模板裡以條件或資源參照決定的值（例如 `DEBUG_MODE`、`JOB_SERVICE_FUNCTION_NAME`），要依這個 stack 的參數與資源換成實際的值。這一步與讀取函式現有的設定用 `naver-readonly` 就能做。
+3. **整組送出**：`aws lambda update-function-configuration --environment` 會整組取代環境變數，漏掉的會被刪除，所以要把第 2 步的全部變數一起送出。
+4. **確認**：再讀一次函式設定，和第 2 步的清單逐一核對，並做漂移偵測（見「驗證與漂移偵測」）。`naver-readonly` 不能啟動漂移偵測：測試環境用 `naver-test-deployer`，正式環境經同意後暫時啟用 `naver-prod-deployer`。
 
 ### 呼叫任務服務的往返時間
 
