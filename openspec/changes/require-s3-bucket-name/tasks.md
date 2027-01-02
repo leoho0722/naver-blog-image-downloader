@@ -19,5 +19,5 @@
 
 - [x] 3.1 [after: 1.1, 1.2, 1.3, 1.4, 2.1, 2.2] 後端完整檢查通過：在 Dev Container 執行 `apps/backend/CLAUDE.md`「驗證」一節的單元測試、`ruff check` 與 `ruff format --check`。驗證：三個指令都成功，並記錄測試數量與執行時間。
 - [x] 3.2 [after: 1.1, 1.4, 2.2] 實際的部署映像符合 spec：在主機以 `apps/backend/Dockerfile` 建出映像，用映像裡的 Python 載入三個入口。驗證：`job_service_app` 與 `packager_app` 在沒有 `S3_BUCKET_NAME` 時失敗並印出「S3_BUCKET_NAME 未設定」，設定 `example-photo-bucket` 時成功；`app` 在沒有這個變數時成功。
-- [ ] 3.3 合併不會讓正式環境停擺：以唯讀身分 `naver-readonly` 查詢 `prod-photo-resources-python-jobs` 與 `prod-photo-resources-python-packager` 的 `S3_BUCKET_NAME`，只讀這一個變數。登入過期時請帳戶擁有者授權。驗證：兩支函式的值都等於 `infra/params/prod-photo-storage.json` 的 bucket 名稱；任何一支缺少時停下來回報，先恢復設定，不合併。
+- [x] 3.3 合併不會讓正式環境停擺：以唯讀身分 `naver-readonly` 查詢 `prod-photo-resources-python-jobs` 與 `prod-photo-resources-python-packager` 的 `S3_BUCKET_NAME`，只讀這一個變數。登入過期時請帳戶擁有者授權。驗證：兩支函式的值都等於 `infra/params/prod-photo-storage.json` 的 bucket 名稱；任何一支缺少時停下來回報，先恢復設定，不合併。
 - [ ] 3.4 [after: 3.1, 3.2, 3.3] PR 合併並由 Backend CD 部署後，正式環境照常運作。驗證：CD 成功並建立 tag `backend-v3.2.3`；在正式網站完成一次一般任務的照片擷取與打包下載；任務服務與打包服務的日誌群組在部署之後沒有「S3_BUCKET_NAME 未設定」。
