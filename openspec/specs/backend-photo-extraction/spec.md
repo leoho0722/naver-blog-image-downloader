@@ -353,7 +353,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -463,7 +462,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -745,7 +743,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/blog_url.py
   - apps/backend/src/data_models.py
@@ -759,7 +756,6 @@ code:
   - apps/backend/src/jobs/service.py
   - apps/backend/src/jobs/submission.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - apps/web/CLAUDE.md
@@ -829,7 +825,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/extraction/naver.py
@@ -1036,7 +1031,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/data_models.py
   - apps/backend/src/extraction/naver.py
@@ -1121,7 +1115,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/data_models.py
   - apps/backend/src/extraction/article_page.py
@@ -1218,7 +1211,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/data_models.py
   - apps/backend/src/extraction/article_page.py

@@ -418,7 +418,7 @@ go test -race -count=1 ./...
 
 ### 測試環境的部署
 
-測試環境由手動觸發的 **Deploy Test** workflow（`.github/workflows/deploy-test.yml`）部署：輸入要部署的分支或 commit，workflow 以該 commit 建置 Go 與 Python 映像，再以 `main` 上的模板與參數檔依序更新 `test-photo-resources`、`test-ai-parser` 與 `test-api-gateway`；Anthropic secret 與測試 Web 來源是受保護的值，不經過這個 workflow，由 stack 沿用前值。合併到 `main` 不會部署測試環境。
+測試環境由手動觸發的 **Deploy Test** workflow（`.github/workflows/deploy-test.yml`）部署：輸入要部署的分支或 commit，workflow 以該 commit 建置 Go 與 Python 映像，再以 `main` 上的模板與參數檔依序更新 `test-photo-storage`、`test-photo-resources`、`test-ai-parser` 與 `test-api-gateway`；Anthropic secret 與測試 Web 來源是受保護的值，不經過這個 workflow，由 stack 沿用前值。合併到 `main` 不會部署測試環境。
 
 測試環境的首次建立、受保護值的給定方式、金鑰輪替與其他操作，請見 [`infra/README.md`](../../infra/README.md)。測試的 AI 費用由整個 stage 的節流限制。
 

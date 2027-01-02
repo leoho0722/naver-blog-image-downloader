@@ -86,7 +86,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -97,7 +96,6 @@ code:
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/fetcher.py
   - apps/backend/src/packager/filenames.py
   - apps/backend/src/packager/service.py
@@ -105,11 +103,8 @@ code:
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
   - infra/README.md
   - infra/ai-parser.yaml
@@ -133,7 +128,6 @@ tests:
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
   - infra/contract/aiparser/ai_parser_test.go
@@ -148,7 +142,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -158,16 +151,12 @@ code:
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
   - infra/README.md
 tests:
@@ -183,7 +172,6 @@ tests:
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
 -->
@@ -222,43 +210,31 @@ code:
   - CLAUDE.md
   - README.md
   - apps/backend/.env.example
-  - apps/backend/.envExample
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
-  - apps/backend/requirements.txt
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
   - apps/backend/src/extraction/naver.py
   - apps/backend/src/job_service_app.py
-  - apps/backend/src/job_store/__init__.py
-  - apps/backend/src/job_store/package.py
   - apps/backend/src/jobs/__init__.py
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/response_builder.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
   - apps/web/.env.example
-  - apps/web/.gitkeep
   - apps/web/CLAUDE.md
   - apps/web/index.html
   - apps/web/package.json
   - apps/web/public/favicon.svg
-  - apps/web/public/icons/icon_default.png
-  - apps/web/public/icons/icon_new.png
   - apps/web/src/App.tsx
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/components/blog-input/FetchProgress.tsx
@@ -267,10 +243,6 @@ code:
   - apps/web/src/components/gallery/PhotoCard.tsx
   - apps/web/src/components/gallery/PhotoGrid.tsx
   - apps/web/src/components/gallery/SelectionToolbar.tsx
-  - apps/web/src/components/layout/RootLayout.tsx
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
-  - apps/web/src/components/settings/SettingsDrawer.tsx
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
   - apps/web/src/index.css
   - apps/web/src/lib/api/client.ts
   - apps/web/src/lib/api/photos.ts
@@ -295,7 +267,6 @@ code:
   - apps/web/src/pages/NotFoundPage.tsx
   - apps/web/src/routes.tsx
   - apps/web/tsconfig.json
-  - apps/web/tsconfig.tsbuildinfo
   - apps/web/vite.config.ts
   - infra/README.md
 tests:
@@ -311,7 +282,6 @@ tests:
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
   - apps/web/src/__tests__/components/gallery/PhotoCard.test.tsx
@@ -425,7 +395,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -455,9 +424,6 @@ code:
   - apps/web/src/components/gallery/PhotoCard.tsx
   - apps/web/src/components/gallery/PhotoGrid.tsx
   - apps/web/src/components/gallery/SelectionToolbar.tsx
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
-  - apps/web/src/components/settings/SettingsDrawer.tsx
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
   - apps/web/src/index.css
   - apps/web/src/lib/api/client.ts
   - apps/web/src/lib/api/photos.ts
@@ -482,7 +448,6 @@ code:
   - apps/web/src/pages/NotFoundPage.tsx
   - apps/web/src/routes.tsx
   - apps/web/tsconfig.json
-  - apps/web/tsconfig.tsbuildinfo
   - apps/web/vite.config.ts
   - contracts/job/README.md
   - contracts/job/submission_request_errors.json
@@ -588,7 +553,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -598,16 +562,12 @@ code:
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
   - infra/README.md
 tests:
@@ -624,7 +584,6 @@ tests:
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
@@ -638,7 +597,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -648,16 +606,12 @@ code:
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
   - infra/README.md
 tests:
@@ -673,7 +627,6 @@ tests:
   - apps/backend/tests/test_job_service_packaging.py
   - apps/backend/tests/test_malformed_request_body.py
   - apps/backend/tests/test_packaging_flow.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
 -->
@@ -742,7 +695,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/packager/error_codes.py
   - apps/backend/src/packager/repository.py
@@ -1022,7 +974,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/helper.py
   - apps/backend/src/jobs/service.py
@@ -1030,7 +981,6 @@ code:
   - apps/backend/src/packager/filenames.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/uv.lock
   - infra/README.md
   - infra/ai-parser.yaml
@@ -1107,7 +1057,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/packager/error_codes.py
   - apps/backend/src/packager/repository.py
@@ -1222,7 +1171,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -1326,7 +1274,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -1336,18 +1283,14 @@ code:
   - apps/backend/src/jobs/client.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/response_builder.py
   - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/src/storage/s3.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
@@ -1376,7 +1319,6 @@ tests:
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_photo_function_entry.py
   - apps/backend/tests/test_photo_job_routes.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
@@ -1540,7 +1482,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -1643,7 +1584,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -1655,18 +1595,14 @@ code:
   - apps/backend/src/jobs/errors.py
   - apps/backend/src/jobs/repository.py
   - apps/backend/src/jobs/service.py
-  - apps/backend/src/packager/api.py
   - apps/backend/src/packager/service.py
   - apps/backend/src/packager/worker.py
   - apps/backend/src/packager_app.py
   - apps/backend/src/request_body.py
   - apps/backend/src/router.py
   - apps/backend/src/routes/__init__.py
-  - apps/backend/src/routes/job_responses.py
   - apps/backend/src/routes/jobs.py
-  - apps/backend/src/routes/package_responses.py
   - apps/backend/src/routes/packages.py
-  - apps/backend/src/routes/photos.py
   - apps/backend/src/workers.py
   - apps/backend/uv.lock
   - infra/README.md
@@ -1691,7 +1627,6 @@ tests:
   - apps/backend/tests/test_packaging_flow.py
   - apps/backend/tests/test_photo_function_entry.py
   - apps/backend/tests/test_photo_job_routes.py
-  - apps/backend/tests/test_photo_submission_forward.py
   - apps/backend/tests/test_regular_job_expiry.py
   - apps/backend/tests/test_resource_routes.py
   - apps/backend/tests/test_routes.py
@@ -1781,7 +1716,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -1874,7 +1808,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/app.py
   - apps/backend/src/data_models.py
@@ -2527,7 +2460,6 @@ code:
   - apps/backend/CLAUDE.md
   - apps/backend/README.md
   - apps/backend/docs/README_en-US.md
-  - apps/backend/docs/README_zh-TW.md
   - apps/backend/pyproject.toml
   - apps/backend/src/packager/error_codes.py
   - apps/backend/src/packager/repository.py

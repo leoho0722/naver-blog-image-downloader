@@ -116,7 +116,6 @@ source: web-app-with-backend-packaging
 updated: 2026-04-12
 code:
   - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/tsconfig.tsbuildinfo
   - apps/web/src/lib/i18n/messages/ja.json
   - CLAUDE.md
   - apps/web/src/lib/services/url-validator.ts
@@ -127,9 +126,7 @@ code:
   - apps/backend/src/data_models.py
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/backend/src/routes/photos.py
   - apps/web/package.json
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
   - apps/web/src/lib/api/photos.ts
   - apps/web/src/pages/NotFoundPage.tsx
   - apps/web/src/components/gallery/ImageViewer.tsx
@@ -139,32 +136,23 @@ code:
   - apps/web/src/components/blog-input/FetchProgress.tsx
   - apps/web/src/lib/api/types.ts
   - apps/web/vite.config.ts
-  - apps/web/src/components/layout/RootLayout.tsx
   - .github/workflows/web-ci.yml
   - apps/web/src/lib/hooks/use-clipboard.ts
   - apps/web/src/lib/api/client.ts
   - apps/web/src/App.tsx
   - apps/backend/README.md
-  - apps/web/src/components/settings/SettingsDrawer.tsx
   - apps/backend/CLAUDE.md
   - apps/web/src/index.css
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
   - apps/web/src/routes.tsx
   - apps/web/src/lib/config/api.ts
   - apps/web/src/lib/stores/use-settings-store.ts
   - apps/web/tsconfig.json
-  - apps/backend/requirements.txt
-  - apps/web/.gitkeep
-  - apps/web/public/icons/icon_new.png
   - README.md
   - apps/web/src/lib/i18n/messages/en.json
-  - apps/backend/src/job_store/package.py
   - apps/web/.env.example
-  - apps/web/public/icons/icon_default.png
   - apps/web/src/main.tsx
   - apps/web/src/lib/i18n/messages/ko.json
   - apps/web/src/pages/HomePage.tsx
-  - apps/backend/.envExample
   - apps/web/public/favicon.svg
   - apps/web/src/lib/stores/use-gallery-store.ts
   - apps/web/src/components/gallery/PhotoGrid.tsx
@@ -173,7 +161,6 @@ code:
   - apps/web/src/lib/stores/use-download-store.ts
   - apps/web/src/lib/hooks/use-polling.ts
   - apps/backend/.env.example
-  - apps/backend/src/job_store/__init__.py
   - apps/web/src/components/download/DownloadProgress.tsx
   - apps/web/src/components/gallery/PhotoCard.tsx
 tests:
@@ -213,7 +200,6 @@ source: web-app-with-backend-packaging
 updated: 2026-04-12
 code:
   - apps/web/src/pages/GalleryPage.tsx
-  - apps/web/tsconfig.tsbuildinfo
   - apps/web/src/lib/i18n/messages/ja.json
   - CLAUDE.md
   - apps/web/src/lib/services/url-validator.ts
@@ -224,9 +210,7 @@ code:
   - apps/backend/src/data_models.py
   - apps/web/src/components/blog-input/BlogInputForm.tsx
   - apps/web/src/lib/i18n/messages/zh-TW.json
-  - apps/backend/src/routes/photos.py
   - apps/web/package.json
-  - apps/web/src/components/settings/LanguageSwitcher.tsx
   - apps/web/src/lib/api/photos.ts
   - apps/web/src/pages/NotFoundPage.tsx
   - apps/web/src/components/gallery/ImageViewer.tsx
@@ -236,32 +220,23 @@ code:
   - apps/web/src/components/blog-input/FetchProgress.tsx
   - apps/web/src/lib/api/types.ts
   - apps/web/vite.config.ts
-  - apps/web/src/components/layout/RootLayout.tsx
   - .github/workflows/web-ci.yml
   - apps/web/src/lib/hooks/use-clipboard.ts
   - apps/web/src/lib/api/client.ts
   - apps/web/src/App.tsx
   - apps/backend/README.md
-  - apps/web/src/components/settings/SettingsDrawer.tsx
   - apps/backend/CLAUDE.md
   - apps/web/src/index.css
-  - apps/web/src/components/settings/ThemeSwitcher.tsx
   - apps/web/src/routes.tsx
   - apps/web/src/lib/config/api.ts
   - apps/web/src/lib/stores/use-settings-store.ts
   - apps/web/tsconfig.json
-  - apps/backend/requirements.txt
-  - apps/web/.gitkeep
-  - apps/web/public/icons/icon_new.png
   - README.md
   - apps/web/src/lib/i18n/messages/en.json
-  - apps/backend/src/job_store/package.py
   - apps/web/.env.example
-  - apps/web/public/icons/icon_default.png
   - apps/web/src/main.tsx
   - apps/web/src/lib/i18n/messages/ko.json
   - apps/web/src/pages/HomePage.tsx
-  - apps/backend/.envExample
   - apps/web/public/favicon.svg
   - apps/web/src/lib/stores/use-gallery-store.ts
   - apps/web/src/components/gallery/PhotoGrid.tsx
@@ -270,7 +245,6 @@ code:
   - apps/web/src/lib/stores/use-download-store.ts
   - apps/web/src/lib/hooks/use-polling.ts
   - apps/backend/.env.example
-  - apps/backend/src/job_store/__init__.py
   - apps/web/src/components/download/DownloadProgress.tsx
   - apps/web/src/components/gallery/PhotoCard.tsx
 tests:
@@ -324,7 +298,6 @@ code:
   - .devcontainer/devcontainer.json
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-ci.yml
-  - .github/workflows/deploy-pages.yml
   - .github/workflows/web-ci.yml
   - README.md
   - apps/backend-go/Dockerfile

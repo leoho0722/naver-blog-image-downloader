@@ -30,7 +30,7 @@ graph TD
 
 ## 為何採非同步 Polling
 
-Lambda 執行 Playwright 爬蟲時間常超過 API Gateway 29 秒硬限制，因此改為三段式流程：
+Lambda 執行 Playwright 爬蟲時間常超過 API Gateway 的 30 秒上限，因此改為三段式流程：
 
 1. **Submit**：Web `POST /api/photos`，內容只有 `blog_url`（不帶 `action`），標頭帶 `Idempotency-Key`；任務服務函式立即建立 S3 job → HTTP 202 + `job_id`
 2. **背景執行**：任務服務以非同步呼叫派送照片函式的擷取 worker，Playwright 抓圖，結果經任務服務寫入 S3
@@ -54,7 +54,7 @@ openspec/         — Spectra SDD specs 與 change proposals
 
 ## 開發環境（Dev Container）
 
-repo 根目錄的 Dev Container 會掛載整個工作區，提供 Node.js 26、pnpm 10、Python 3.12、uv、Go 1.27 與 AWS CLI v2；uv 的版本和 `apps/backend/pyproject.toml` 的 `[tool.uv] required-version` 相同。官方 Anthropic Go SDK v2.15.0 要求 Go 1.25 以上，Go 1.27 可供後續 Go 實作使用。
+repo 根目錄的 Dev Container 會掛載整個工作區，提供 Node.js 26、pnpm 10、Python 3.12、uv、Go 1.27 與 AWS CLI v2；uv 的版本和 `apps/backend/pyproject.toml` 的 `[tool.uv] required-version` 相同。Go 的主次版號和 `apps/backend-go/go.mod` 相同。
 
 ### 使用 VS Code
 
@@ -135,43 +135,20 @@ pnpm dev --port 4173 --strictPort   # 開發伺服器 http://localhost:4173（�
 
 ## 技術棧速覽
 
-| 元件    | 技術棧                                                   | 部署                         |
-| ------- | -------------------------------------------------------- | ---------------------------- |
-| Backend | Python 3.12 + Playwright + uv + Docker                   | AWS Lambda (Container) + ECR，經 CloudFormation 部署 |
-| Web     | Vite + React 19 + React Router v7 + Zustand + Tailwind 4 | AWS S3 + CloudFront（靜態檔） |
+| 元件       | 技術棧                                                   | 部署                                                 |
+| ---------- | -------------------------------------------------------- | ---------------------------------------------------- |
+| Backend    | Python 3.12 + Playwright + uv + Docker                   | AWS Lambda (Container) + ECR，經 CloudFormation 部署 |
+| Backend Go | Go 1.27 + Anthropic Go SDK + Docker                      | AWS Lambda (Container) + ECR，經 CloudFormation 部署 |
+| Web        | Vite + React 19 + React Router v7 + Zustand + Tailwind 4 | AWS S3 + CloudFront（靜態檔）                        |
 
-## 版號管理與發布流程
+## 版號、CI/CD 與發布
 
-各元件獨立管理 semver，CD workflow 依 version 檔案產生對應 tag 與 GitHub Release：
+四個元件（backend、backend-go、platform、web）各自管理 semver。合併到 `main` 後，對應的 CI 成功會觸發 CD；版號已 bump 時才部署並建立 tag 與 GitHub Release，沒有 bump 時略過。
 
-| 元件       | Version 檔案                  | Tag 格式                | 未 bump 時的 CD 行為       |
-| ---------- | ----------------------------- | ----------------------- | -------------------------- |
-| backend    | `apps/backend/pyproject.toml` | `backend-v<version>`    | Skip（notice）             |
-| backend-go | `apps/backend-go/VERSION`     | `backend-go-v<version>` | Skip（notice）             |
-| platform   | `infra/platform/VERSION`      | `platform-v<version>`   | Skip（notice）             |
-| web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice），不部署網站 |
-
-`<version>` 為 semver 三段。每次發版前須先 bump 對應元件的 version 檔案；沒有 bump 時，CD 不會建立 tag 與 Release，只輸出 notice；backend 與 backend-go 也不會建置與部署，platform 與 web 也不會部署（web 的任何修改都要 bump 才會上線），notice 還會逐一列出尚未部署的變更。backend 請在 `apps/backend` 執行 `uv version --bump patch`（或 `minor`、`major`），`uv.lock` 裡記錄的專案版號會一併更新；只改 `pyproject.toml` 會讓 CI 的 `uv sync --locked` 失敗。
-
-## CI/CD（GitHub Actions）
-
-各元件皆有獨立的 CI/CD workflow，CI 成功後自動觸發 CD。Backend CD、Backend Go CD、Platform CD 與 Web CD 只處理「本 repo 推送到 `main` 的 commit」：fork 或 PR 觸發的 CI 就算成功，CD 的 job 也不會執行。發版時，Release Notes 直接列出這次範圍內的 commit，不需要 AI 金鑰；發版後在本機以 `release-notes` skill（`.claude/skills/release-notes/SKILL.md`）改寫成分類好的正體中文內容。PR 的審查使用 `/code-review`，規則見 [AGENTS.md](AGENTS.md) 的「程式碼審查」。
-
-| Workflow | 觸發條件 | 說明 |
-|----------|----------|------|
-| Backend CI | `apps/backend/**`、photo-resources 模板（`infra/photo-resources.yaml`）與其參數檔（測試與正式）、`infra/contract` 的一致性檢查（`shared` 子套件與根套件）變動；`push` 與 PR 的觸發路徑相同 | Ruff lint + format 檢查、Python 單元測試、photo-resources 模板的 `cfn-lint` 與一致性測試 |
-| Backend CD | Backend CI 成功（限本 repo 推送到 `main` 的 commit） | 呼叫可重複使用的部署 workflow：建置映像（無 AWS 權限）→ 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 只更新 `prod-photo-resources`（API Gateway 由 Platform CD 部署）→ git tag（`backend-v<version>`）+ Release；版號已發布時略過並輸出 notice，逐一註明後端程式、photo-resources 模板（`infra/photo-resources.yaml`）與它的正式參數檔有沒有尚未部署的變更 |
-| Backend Go CI | `apps/backend-go/**`（含版號檔 `VERSION`）、AI 解析器模板與參數檔（測試與正式）、photo-resources 模板（`infra/photo-resources.yaml`）與平台的 API Gateway 模板（`infra/platform/api-gateway.yaml`）或 `infra/contract/**` 變動 | Go 格式、靜態檢查與測試，以及 AI 解析器模板的一致性測試 |
-| Backend Go CD | Backend Go CI 成功（限本 repo 推送到 `main` 的 commit） | 呼叫同一個可重複使用的部署 workflow：建置 Go 映像（無 AWS 權限）→ 以 GitHub OIDC 取得正式部署角色，經 CloudFormation 更新 `prod-ai-parser` → git tag（`backend-go-v<version>`）+ Release；版號已發布時略過並輸出 notice，逐一註明 Go 程式、模板與正式參數檔有沒有尚未部署的變更 |
-| Platform CI | `infra/platform/**`、API Gateway 與 photo-storage 的參數檔（測試與正式）、網站主機的正式參數檔、`infra/contract` 的平台一致性檢查（`platform` 子套件與根套件）變動；`push` 與 PR 的觸發路徑相同 | 平台模板的 `cfn-lint` 與一致性測試；只讀取、不部署 |
-| Platform CD | Platform CI 成功（限本 repo 推送到 `main` 的 commit） | 呼叫可重複使用的部署 workflow：不建置映像 → 以 GitHub OIDC 取得正式部署角色，確認 stack 都存在之後，經 CloudFormation 依序更新 `prod-photo-storage`、`prod-api-gateway` 與 `prod-web-hosting` → git tag（`platform-v<version>`）+ Release；版號已發布時略過並輸出 notice，逐一註明三份平台模板（`infra/platform/photo-storage.yaml`、`infra/platform/api-gateway.yaml`、`infra/platform/web-hosting.yaml`）與各自的正式參數檔有沒有尚未部署的變更 |
-| 可重複使用的部署 workflow（`deploy-component.yml`） | 只能被 Backend CD、Backend Go CD 與 Platform CD 呼叫，不會被事件直接觸發 | `build` 與 `deploy` 兩個 job 的全部步驟，`release` job 再呼叫 `release-component.yml`；元件的設定（版號檔、tag 前綴、Dockerfile、stack 清單等）由呼叫端傳入；映像相關輸入選填（Platform CD 不建置映像） |
-| 可重複使用的發版 workflow（`release-component.yml`） | 只能被 `deploy-component.yml` 的 `release` job 與 Web CD 的 `release` job 呼叫 | 先檢查發版輸入的格式（不合格就在動到 tag 之前失敗），再整理 commit、產生 Release Notes、建立 tag 之前比對部署內容與 `main`，最後建立 git tag 與 GitHub Release |
-| Infra CI | `infra/**`、`.github/workflows/**` 或 `.github/actions/setup-cfn-lint/**` 變動 | 全部模板的 `cfn-lint`、全部 workflow 的 `actionlint`、`infra/contract` 的 gofmt 格式檢查（不符就失敗；來自本 repo 的 PR 會自動修正並推回，再重新檢查）與 `go vet`、整個 `infra/contract` 模組的測試（只檢查，不部署） |
-| Deploy Test | 手動執行（`workflow_dispatch`） | 輸入要部署的分支或 commit，建置 Go 與 Python 映像並更新四個測試 stack（缺任何一個就在更新前失敗）；模板與參數檔一律取自 `main`，合併到 `main` 不會部署測試環境 |
-| Web CI | `apps/web/**` 變動 | TypeScript 檢查 + Vitest 測試 + Vite build + Prettier 格式檢查 |
-| Web CD | Web CI 成功（限本 repo 推送到 `main` 的 commit） | 版號檢查 → 呼叫 Deploy Web 建置網站並上傳到 S3 → git tag（`web-v<version>`）+ Release；網站部署失敗時不建立 tag；版號已發布時略過、不部署網站，並輸出 notice，註明 `apps/web` 有沒有尚未部署的變更，所以任何 Web 修改都要 bump `apps/web/package.json` 的版號才會上線 |
-| Deploy Web | 只由 Web CD 呼叫（版號沒有 tag 時）；push 與手動執行都不會直接部署 | Build web app → 確認 `apps/web/dist/` 不含 API Gateway 的網址 → 以 GitHub OIDC 取得只能上傳網站檔案的角色 → 上傳到 S3（`index.html` 最後才換），由 CloudFront 提供 |
+- **版號檔、tag 格式與何時要 bump**：見 [AGENTS.md](AGENTS.md) 的「版號管理與發布流程」。
+- **每個 workflow 的觸發條件、步驟與權限**：見 [`infra/README.md`](infra/README.md) 的「workflow 一覽」。
+- **Release Notes**：CD 直接列出這次範圍內的 commit；發版後在本機以 `release-notes` skill（`.claude/skills/release-notes/SKILL.md`）改寫成分類好的正體中文內容。
+- **PR 審查**：使用 `/code-review`，規則見 [AGENTS.md](AGENTS.md) 的「程式碼審查」。
 
 ## 開發規範與共用準則
 
