@@ -88,11 +88,11 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
 ### 和使用者的溝通與等待
 
 - **一律用正體中文**：回覆、進度回報、詢問、PR 與審查留言都是，技術名詞、識別字、指令與檔名保留原文。對話內容被摘要後接續工作的第一則回覆，以及轉述英文的工具輸出時，送出前再確認一次語言。
-- **不要自行加上等待**：不設「連續幾天」這類觀察期，CI 的 PR AI Review（LKAIKit）還沒跑完時可以繼續下一步，包括合併；但合併前已經出來的意見，仍要照「程式碼審查」一節處理；合併後才出來的，要修的另開 PR 修正，並回報使用者。步驟本身的依賴仍要等，例如必要的 CI 檢查，或部署完成後才能做的確認。確實需要觀察時，寫清楚理由與代價，先問使用者。
+- **不要自行加上等待**：不設「連續幾天」這類觀察期。步驟本身的依賴仍要等，例如必要的 CI 檢查，或部署完成後才能做的確認。確實需要觀察時，寫清楚理由與代價，先問使用者。
 
 ### 程式碼審查
 
-根目錄的 `REVIEW.md` 是 Claude Code `/code-review` 的審查指示，讀的是 `origin/main` 上的版本，所以修改要合併並 `git fetch` 之後才生效。CI 的 PR AI Review（LKAIKit）不讀這個檔案，它的提示詞在 `.github/scripts/ai-review/prompts.mjs`。
+根目錄的 `REVIEW.md` 是 Claude Code `/code-review` 的審查指示，讀的是 `origin/main` 上的版本，所以修改要合併並 `git fetch` 之後才生效。CI 不做 AI 審查，PR 的審查只靠 `/code-review`。
 
 - **每次開 PR 都要審查**：開完 PR 就執行一次 `/code-review <等級>`，只改文件的 PR 也一樣。合併前必須跑完，並依下方「要修的意見」處理。等級依 PR 內容決定，符合多項時取最高的，並在回報時寫明選了哪一級與理由：
   - `low`：只改措辭、排版或註解，不改變規則、指令與數值。
@@ -100,15 +100,13 @@ Changes can be parked（暫存）— temporarily moved out of `openspec/changes/
   - `high`：新功能、行為或 API 變更、執行時依賴升級，或跨元件的改動。
   - `xhigh`：部署與發版流程、CloudFormation 與權限、secret、資料刪除或覆蓋、並行與重試。
   - `max` 與 `ultra` 只在使用者指定時使用。
-- **AI 審查失敗**：LKAIKit 可能因為 API Key 額度用完而失敗，不能當成唯一的審查；log 寫「已達到用量上限」時不必重跑。
-- **兩邊的 🟡 意思不同**：`/code-review` 的 🟡 是 Nit，不必在合併前修正；LKAIKit 的 🟡 是「建議修正」，合併前已經出來的會擋住合併。
-- **要修的意見**：`/code-review` 的 Important、LKAIKit 的 🔴 與 🟡，以及兩邊指出文件寫錯事實的意見。
-- **可選的意見由你判斷**：其他意見（例如 `/code-review` 的 Nit、LKAIKit 的 🟢）值得改的，和要修的意見放在同一次推送；不改的，在最後回報時各用一句話說明理由。不為它們停下來問，也不為它們另外推送；這一輪沒有要修的意見時，只在回報中說明。
+- **要修的意見**：Important，以及指出文件寫錯事實的意見。🟡 是 Nit，除了指出文件寫錯事實的以外，不必在合併前修正。
+- **可選的意見由你判斷**：其他意見（例如 Nit）值得改的，和要修的意見放在同一次推送；不改的，在最後回報時各用一句話說明理由。不為它們停下來問，也不為它們另外推送；這一輪沒有要修的意見時，只在回報中說明。
 - **需要再審一輪時只審新的差異**：例如 `/code-review <等級> <上次審查的 commit>..HEAD`，等級依新的差異決定。修正改到規則、指令、數值或程式行為時要再審一輪，只改措辭或排版時不必。同一個 PR 審滿三輪還有要修的意見時，停下來向使用者回報，先檢討做法再繼續。
 
 ### 合併 PR
 
-- **合併前的條件**（不論有沒有事先授權）：`/code-review` 跑完，已經出來的要修意見都處理好，最新 commit 觸發的 CI 全部跑完並通過。CI 要自己查，不能只看 GitHub 准不准合併。PR AI Review（LKAIKit）除外：不必等它跑完，因為額度用完而失敗也不影響合併，但它已經出來的 🔴 與 🟡 仍要處理。
+- **合併前的條件**（不論有沒有事先授權）：`/code-review` 跑完，要修的意見都處理好，最新 commit 觸發的 CI 全部跑完並通過。CI 要自己查，不能只看 GitHub 准不准合併。
 - **事先授權只涵蓋下列內容**：使用者交代任務時說「審查沒問題就直接合併」這類話，而且整個 PR 只有下列內容時，條件成立就直接合併，再回報結果。只對這個任務有效，不沿用到下一個任務。
   - 給人看的文件（例如各層的 `README.md`）與 `openspec/`。規範 agent 行為的檔案不算：`AGENTS.md`、`CLAUDE.md`、`REVIEW.md`、`.claude/`、`.agents/` 與 `openspec/config.yaml`。
   - 新增或修改測試檔；刪除或略過測試、放寬檢查，以及改測試設定或 CI workflow 都不算。
@@ -129,7 +127,7 @@ backend 與 backend-go 的測試、lint 與格式檢查都在 repo 的 Dev Conta
 
 ### 版號管理與發布流程
 
-改了某個元件的**部署內容**（範圍見下文與各元件的 CLAUDE.md）就要 bump 該元件的 version 檔案，沒改到就不 bump；屬於部署內容的檔案即使只改註解也算改到，要 bump patch（測試檔不在部署內容裡，只改測試的註解不必）。只改 `.github/` 底下的 workflow、action、script 或 `.github/lkai.json`、看守它們的測試，或只改不屬於部署內容的文件（例如根目錄的 `AGENTS.md`、各元件的 `CLAUDE.md`、`apps/backend/README.md`、`infra/README.md`）時，各元件都不 bump：CD 不會執行，或執行後以 notice 略過。
+改了某個元件的**部署內容**（範圍見下文與各元件的 CLAUDE.md）就要 bump 該元件的 version 檔案，沒改到就不 bump；屬於部署內容的檔案即使只改註解也算改到，要 bump patch（測試檔不在部署內容裡，只改測試的註解不必）。只改 `.github/` 底下的 workflow 與 action、看守它們的測試，或只改不屬於部署內容的文件（例如根目錄的 `AGENTS.md`、各元件的 `CLAUDE.md`、`apps/backend/README.md`、`infra/README.md`）時，各元件都不 bump：CD 不會執行，或執行後以 notice 略過。
 
 bump 幾號遵循 semver：
 
@@ -146,7 +144,7 @@ bump 幾號遵循 semver：
 | platform   | `infra/platform/VERSION`      | `platform-v<version>`   | Skip（notice）             |
 | web        | `apps/web/package.json`       | `web-v<version>`        | Skip（notice），不部署網站 |
 
-`<version>` 為 semver 三段。CD workflow 會依此產生對應 tag 與 GitHub Release。web 的 CD 先部署網站（上傳到 S3，由 CloudFront 提供）才建立 tag，所以任何 Web 修改（`apps/web` 的部署內容，不含測試、`CLAUDE.md` 與 `.env.example`）都要 bump 才會上線，沒 bump 時網站不會更新。
+`<version>` 為 semver 三段。CD workflow 會依此產生對應 tag 與 GitHub Release，Release 的內容是 commit 清單；發版完成後，用 `release-notes` skill（`.claude/skills/release-notes/SKILL.md`）改寫成分類好的 Release Notes，使用者同意草稿後才更新。改寫不是發版的條件，不必為它擋住其他工作。web 的 CD 先部署網站（上傳到 S3，由 CloudFront 提供）才建立 tag，所以任何 Web 修改（`apps/web` 的部署內容，不含測試、`CLAUDE.md` 與 `.env.example`）都要 bump 才會上線，沒 bump 時網站不會更新。
 
 同一個版號的修正（四條發版線都適用：backend、backend-go、platform 的建置前比對在 `.github/workflows/deploy-component.yml`；web 的建置前比對在 `.github/workflows/web-cd.yml` 的 `version` job，步驟和 `deploy-component.yml` 的 `build` job 逐字相同；四條線建立 tag 之前的比對都在 `.github/workflows/release-component.yml`。web 沒有 stack，所以下文的「部署內容」對 web 是網站的檔案，「部署」是部署網站）：版號已有 tag 時，部署內容（模板、正式參數檔與映像的原始碼；web 是 `apps/web` 底下會進到建置結果的檔案）的修正要再 bump 才會部署，略過的 CD run 會以 warning 列出還沒部署的檔案；版號還沒有 tag 時沿用同一個版號，會由改了部署內容的較新 commit 的 CD run 部署，較舊 commit 的 run 最晚在建立 tag 之前因部署內容和 `main` 不同而失敗；只有在較舊 commit 的 run 建立 tag 前的最後一次比對之後才合併的修正，會被略過並以 warning 列出，這時要再 bump（細節見 `infra/README.md` 的「Backend CD」與「Web CD」）。
 

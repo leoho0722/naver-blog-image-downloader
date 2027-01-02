@@ -33,7 +33,7 @@ const (
 	backendDigestOutput = "${{ steps.push_image.outputs.digest }}"
 	// backendVersionOutput 是 deploy job 取得這次要部署的版號的運算式，版號由 build job 輸出。
 	backendVersionOutput = "${{ needs.build.outputs.version }}"
-	// backendGenerateNotesStepName 是 release-component.yml 的 release job 裡產生 Release Notes 的步驟名稱，新的比對步驟排在它之後 (它可能要數分鐘，放在它之後才能把殘留的時間窗縮到最短)。
+	// backendGenerateNotesStepName 是 release-component.yml 的 release job 裡產生 Release Notes 的步驟名稱，新的比對步驟排在它之後，緊接著建立 tag，把殘留的時間窗縮到最短。
 	backendGenerateNotesStepName = "Generate release notes"
 	// backendCreateReleaseStepName 是 release-component.yml 的 release job 裡建立 tag 與 Release 的步驟名稱，新的比對步驟緊接在它的前一步。
 	backendCreateReleaseStepName = "Create release"
@@ -226,21 +226,13 @@ func TestDeployComponentWorkflowImageInputsAreOptional(t *testing.T) {
 // TestDeployComponentWorkflowDeclaresSecrets 確認 reusable workflow 在 on.workflow_call.secrets 宣告 AWS_ACCOUNT_ID 為必填
 // (required: true)：呼叫端沒傳入時，secret 會解析為空字串而不是錯誤，必填才能讓沒傳的呼叫端在被呼叫的 workflow 一開始就失敗；
 // required: true 只檢查呼叫端有沒有傳入、不檢查值，值是否正確由 deploy job 的檢查步驟負責 (見 TestBackendCDChecksAccountIDSecret)。
-// 另外宣告 release 撰寫 Release Notes 用的四個金鑰 (三個 API 金鑰與 Codex 的 access token，選填，沒有金鑰時 Release Notes 改用 commit 記錄，不能讓發版失敗)，沒有其他 secret。
+// 沒有其他 secret：發版不需要金鑰。
 func TestDeployComponentWorkflowDeclaresSecrets(t *testing.T) {
 	workflow, _ := loadBackendCD(t)
 	secrets := workflowCallDeclarations(workflow, "secrets")
 
 	if account, ok := secrets[backendAccountIDSecret]; !ok || !account.Required {
 		t.Errorf("%s 必須宣告為必填的 secret (required: true)：呼叫端沒傳入時 secret 會是空字串而不報錯，實際是 %+v (有宣告：%v)", backendAccountIDSecret, account, ok)
-	}
-	for _, name := range backendReleaseSecrets {
-		declaration, ok := secrets[name]
-		if !ok {
-			t.Errorf("reusable workflow 必須宣告 secret %s：release job 要用它撰寫 Release Notes", name)
-		} else if declaration.Required {
-			t.Errorf("secret %s 必須是選填：沒有金鑰時 Release Notes 改用 commit 記錄，不能讓發版失敗", name)
-		}
 	}
 	if got, want := slices.Sorted(maps.Keys(secrets)), slices.Sorted(slices.Values(backendCallerSecrets)); !slices.Equal(got, want) {
 		t.Errorf("reusable workflow 宣告的 secret 必須是 %q，實際是 %q", want, got)

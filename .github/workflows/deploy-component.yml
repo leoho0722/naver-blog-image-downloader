@@ -35,9 +35,9 @@ name: Deploy Component
 # 所以這裡的部署步驟與發版建立 tag 之前的比對步驟一律來自 main，不是被部署的那個 commit
 # （這也是選擇 reusable workflow 而不是本地 composite action 的原因：composite action 會從 job checkout 的目錄載入，等於執行被部署版本的程式）。
 #
-# 唯一的例外是發版：release-component.yml 的 release job 裡，./.github/actions/generate-release-notes 與 ./.github/actions/create-release 是本地 composite action，
+# 唯一的例外是發版：release-component.yml 的 release job 裡，./.github/actions/create-release 是本地 composite action，
 # 從那個 job 以 head_sha 檢出的目錄載入，也就是被部署的那個 commit 版本，並不是 main 最新的版本。
-# 這是從原本的 Backend CD 沿用下來的例外，release 搬到 release-component.yml 之後仍然適用，沒有改變：那個 job 在執行這兩個 action 之前，
+# 這是從原本的 Backend CD 沿用下來的例外，release 搬到 release-component.yml 之後仍然適用，沒有改變：那個 job 在執行這個 action 之前，
 # 已先確認 commit 位於 main（Verify commit is on main 步驟），代表它已經過 main 的審查；
 # 而且它沒有任何 AWS 權限，只有 contents: write，所以風險有限。
 #
@@ -46,8 +46,7 @@ name: Deploy Component
 #   這裡刻意不設任何 concurrency，避免和呼叫端的 group 互相卡死。
 # - 授予這裡各 job 需要的最大權限（contents: write、id-token: write）；權限只能沿呼叫鏈維持或縮小，
 #   所以這裡的 workflow 與各 job 再各自縮小。
-# - 以指名方式傳入五個 secret，不使用 secrets: inherit：帳號 ID（AWS_ACCOUNT_ID）與 release 撰寫 Release Notes 用的四個金鑰
-#   （LKAI_*：三個 API 金鑰與 Codex 的 access token）。
+# - 以指名方式只傳入帳號 ID（AWS_ACCOUNT_ID）一個 secret，不使用 secrets: inherit。
 #   依 GitHub 文件（Reuse workflows 的 environment secret 一節）：呼叫端仍須傳入 secret，
 #   即使 secret 只存在 environment，也要以同名運算式指名傳入（AWS_ACCOUNT_ID 就是這樣，它只存在 production environment）；
 #   被呼叫的 workflow 裡宣告 environment 的 job（這裡是 deploy job 的 environment: production）會拿到該 environment 的值。
@@ -62,7 +61,7 @@ name: Deploy Component
 #   再依序更新正式 stack（沒有映像時直接更新 stack），不安裝任何套件，也不執行該 commit 裡的腳本（checkout 只為了取得模板與參數檔）。
 #   推送與更新之前先確認清單裡的每個 stack 都已經存在：這個流程只更新既有的 stack，不建立新的。
 # - release：只呼叫 release-component.yml（needs: deploy），把 deploy job 的輸出與這個 workflow 的輸入傳給它，
-#   並以指名方式傳入四個 LKAI_* secret（不使用 secrets: inherit，不把 AWS_ACCOUNT_ID 交給 release）。
+#   不傳入任何 secret（發版不需要金鑰，也不把 AWS_ACCOUNT_ID 交給 release）。
 #   實際的步驟在 release-component.yml：只有 contents: write，只負責在已部署的 commit 上建立 tag 與 Release。
 #
 # 三個 job（以及 release-component.yml 的 release job）都要求：Backend CI 之類的觸發端成功、由 push 觸發、來自本 repo 而不是 fork、分支是 main；
@@ -180,21 +179,6 @@ on:
       AWS_ACCOUNT_ID:
         description: "帳號 ID：呼叫端必須以同名的 secrets 運算式指名傳入；它只存在 production environment，宣告 environment: production 的 deploy job 會拿到 environment 的值"
         required: true
-      # 以下四個是 lkai 撰寫 Release Notes 用的金鑰（三個 API 金鑰與 Codex 的 access token），只有 release job 讀取；
-      # 主要供應商沒有回答時，lkai 會改用 fallback 供應商重送一次；Codex 的 access token 只有 fallback 供應商是 codex 時才用得到；
-      # 沒有傳入、或兩次都失敗時，Release Notes 改用原始的 commit 記錄，不讓發版失敗
-      LKAI_ANTHROPIC_API_KEY:
-        description: "lkai 使用的 Anthropic API 金鑰"
-        required: false
-      LKAI_OPENAI_API_KEY:
-        description: "lkai 使用的 OpenAI API 金鑰"
-        required: false
-      LKAI_GEMINI_API_KEY:
-        description: "lkai 使用的 Gemini API 金鑰"
-        required: false
-      LKAI_CODEX_ACCESS_TOKEN:
-        description: "lkai 使用的 Codex access token（Codex auth.json 的 tokens.access_token，約 10 天到期）"
-        required: false
 
 # workflow 層級不授予任何權限，由各 job 只宣告自己需要的權限
 permissions: {}
@@ -1205,8 +1189,8 @@ jobs:
               --no-fail-on-empty-changeset
           done 3<<< "$STACKS"
 
-  # 發版交給共用的 release-component.yml（巢狀的 reusable workflow）：Release Notes 由 LKAIKit 的 lkai 撰寫，而 lkai 只能在 macOS runner 執行，
-  # 所以發版和部署分成不同的 job。這個 job 只負責呼叫，沒有 runs-on 與 steps；macOS runner、逾時與全部步驟都在 release-component.yml。
+  # 發版交給共用的 release-component.yml（巢狀的 reusable workflow）：部署需要 AWS 權限，發版只需要 contents: write，
+  # 所以分成不同的 job，讓兩邊都只拿到自己需要的權限。這個 job 只負責呼叫，沒有 runs-on 與 steps；runner、逾時與全部步驟都在 release-component.yml。
   # 這個 job 只在所有 stack 都更新成功後才會執行（needs: deploy；deploy 被略過時也會跟著略過），沒有任何 AWS 權限。
   # if 保留四個來源條件，和 build job 的 if 逐字相同；release-component.yml 的 release job 也有同樣的 if，修改來源條件時要一起改。
   release:
@@ -1240,13 +1224,4 @@ jobs:
       deploy_content_paths: ${{ needs.deploy.outputs.deploy_content_paths }}
       # 部署那次的執行次數，取自 deploy job 的輸出 run_attempt；release-component.yml 拿它和 release 自己的執行次數比，判斷是不是只重跑了 release
       deploy_run_attempt: ${{ needs.deploy.outputs.run_attempt }}
-    # 以指名方式傳入 release 撰寫 Release Notes 用的四個金鑰（LKAI_*），不使用 secrets: inherit，不把帳號 ID（AWS_ACCOUNT_ID）交給 release
-    secrets:
-      # lkai 使用的 Anthropic API 金鑰
-      LKAI_ANTHROPIC_API_KEY: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
-      # lkai 使用的 OpenAI API 金鑰
-      LKAI_OPENAI_API_KEY: ${{ secrets.LKAI_OPENAI_API_KEY }}
-      # lkai 使用的 Gemini API 金鑰
-      LKAI_GEMINI_API_KEY: ${{ secrets.LKAI_GEMINI_API_KEY }}
-      # lkai 使用的 Codex access token
-      LKAI_CODEX_ACCESS_TOKEN: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}
+    # 不傳入 secrets：發版流程不需要任何金鑰，也不把帳號 ID（AWS_ACCOUNT_ID）交給它

@@ -526,7 +526,7 @@ func TestCfnLintActionUseProblems(t *testing.T) {
 		{"前後還有其他步驟", numberedSteps(stepView{Name: "Prepare", Run: "echo ready"}, checkout, stepView{Name: "Other", Run: "echo other"}, useAction, lint, stepView{Name: "Report", Run: "echo done"}), ""},
 
 		{"沒有使用 action", numberedSteps(checkout, lint), "必須有一個步驟使用 " + setupCfnLintActionUses + " 安裝 cfn-lint"},
-		{"使用的是別的本地 action", numberedSteps(checkout, stepView{Name: "Set up lkai", Uses: "./.github/actions/setup-lkai"}, lint), "必須有一個步驟使用 " + setupCfnLintActionUses},
+		{"使用的是別的本地 action", numberedSteps(checkout, stepView{Name: "Create release", Uses: "./.github/actions/create-release"}, lint), "必須有一個步驟使用 " + setupCfnLintActionUses},
 		{"uses 後面多寫了版本", numberedSteps(checkout, stepView{Name: "Set up cfn-lint", Uses: setupCfnLintActionUses + "@v1"}, lint), "必須有一個步驟使用 " + setupCfnLintActionUses},
 		{"使用兩次", numberedSteps(checkout, useAction, useAction, lint), "只能有一個步驟使用 " + setupCfnLintActionUses + "，實際有 2 個"},
 		{"排在 checkout 之前", numberedSteps(useAction, checkout, lint), "必須先 checkout (第 2 個步驟，Checkout code) 再使用 " + setupCfnLintActionUses + " (第 1 個步驟，Set up cfn-lint)"},

@@ -1219,7 +1219,7 @@ func TestContentReleaseVerifyPassesWhenMainMovedPastSameVersionFix(t *testing.T)
 
 // spectra-scenario: delivery-pipelines / Do not create the release when main changed during the deployment
 // TestContentReleaseVerifyFetchesMainItself 確認 release job 的比對步驟自己重新取得 origin/main，不依賴前面的步驟取得的結果：
-// release job 的 Verify commit is on main 步驟早就取得過 origin/main，之後 Generate release notes 要數分鐘，這段時間 main 可能已經前進。
+// release job 的 Verify commit is on main 步驟已經取得過 origin/main，但從那時到建立 tag 之前，main 仍可能前進。
 // 臨時 repo 的 clone 是在 B 合併進 main 之前建立的 (比對通過，版號與部署內容都相同)，之後 B (同一個版號、不同的部署內容) 才合併進 main，clone 裡的 origin/main 還是舊的；
 // 同一個步驟再跑一次必須失敗：結束碼 1、剛好一行 ::error::，列出 B 改的檔案。沒有重新 fetch 的腳本會拿舊的 origin/main 比對，結果仍然是通過，這個測試會失敗。
 func TestContentReleaseVerifyFetchesMainItself(t *testing.T) {
