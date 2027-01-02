@@ -46,9 +46,12 @@
     - infra/contract/workflows/backend_cd_test.go
     - infra/contract/workflows/backend_go_cd_test.go
     - infra/contract/workflows/cfn_lint_rules_test.go
+    - infra/contract/workflows/content_check_behavior_test.go
+    - infra/contract/workflows/deploy_component_test.go
     - infra/contract/workflows/platform_cd_test.go
     - infra/contract/workflows/release_component_test.go
-    - infra/contract/workflows/release_lines_test.go
+    - infra/contract/workflows/release_existing_tag_behavior_test.go
+    - infra/contract/workflows/release_rerun_behavior_test.go
     - infra/contract/workflows/web_cd_test.go
     - infra/contract/workflows/web_ci_test.go
     - AGENTS.md

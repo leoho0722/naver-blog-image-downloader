@@ -252,7 +252,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # 以 Node.js 再讀一次版號，和上一個步驟用 sed 讀到的版號交叉比對，兩個值不同就失敗，不建置也不部署網站。
-      # 為什麼要比對：共用的版號讀法（read_version）用 sed，四處逐字相同，不必為了讀版號安裝 Node.js；
+      # 為什麼要比對：共用的版號讀法（read_version）用 sed，四處逐字相同，因為 deploy job 持有 AWS 憑證，不能執行語言環境；
       # 但 sed 讀 JSON 仍有誤讀的可能（例如 package.json 的排版改變），所以在有 Node.js 的地方（這個 ubuntu job）再用 JSON 解析器讀一次。
       # 比對之前先用 python3 -I -c 數頂層有幾個 version：Node.js 遇到重複的欄位只留最後一個，不會回報。
       # 這個步驟不安裝任何套件，也不執行 repo 裡的程式：python3 -I -c 與 node -p 都只執行下面這一小段程式文字，讀的是 apps/web/package.json；

@@ -1080,7 +1080,7 @@ func TestBackendCDReleaseNotesCoverDeployedPaths(t *testing.T) {
 
 // spectra-scenario: delivery-pipelines / Do not create the release when main changed during the deployment
 // TestDeployComponentWorkflowReleaseContentCheckPlacement 確認 release 的比對步驟 Verify deployed content still matches main before release 的位置、環境變數與資料來源：
-//   - 在 release-component.yml 裡緊接在 Generate release notes 之後、Create release 之前 (產生 Release Notes 可能要數分鐘，放在它之後才能把建立 tag 前的時間窗縮到最短；
+//   - 在 release-component.yml 裡緊接在 Generate release notes 之後、Create release 之前 (部署與推送映像期間 main 仍可能前進，緊接在建立 tag 之前比對，才能把時間窗縮到最短；
 //     Create release 仍是 release job 的最後一個步驟，由 TestBackendCDReleasesOnlyAfterDeploy 檢查)；
 //   - 是 run 步驟，if 是 releaseComponentFullPathCondition，沒有 continue-on-error，env 剛好四個：
 //     DEPLOY_CONTENT_PATHS 取自輸入 deploy_content_paths (呼叫端把 deploy job 的輸出轉交過來)，
