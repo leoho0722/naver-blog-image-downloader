@@ -331,8 +331,6 @@ const (
 	webToolPnpmPackageJSONInput = "package_json_file"
 	// webToolPackageManagerKey 是 package.json 頂層記錄套件管理工具與版本的欄位名稱。
 	webToolPackageManagerKey = "packageManager"
-	// webToolScriptsTestFile 是 github-scripts-test.yml，它測的是 .github/scripts 的 Node 腳本，不跟著 Web 的 Node 版本走，所以不受 Node 版本只寫一處的規則約束。
-	webToolScriptsTestFile = "github-scripts-test.yml"
 	// webCIReachesExcludePrefix 是部署內容裡排除用的路徑寫法開頭 (:(exclude))，排除的行不會進到建置結果，不需要產生樣本檔案。
 	webCIReachesExcludePrefix = ":(exclude)"
 )
@@ -520,11 +518,11 @@ func webToolPackageManagerProblems(data []byte) []string {
 	return nil
 }
 
-// TestWebToolSetupNodeReadsNodeVersionFile 確認除了 github-scripts-test.yml 以外，所有 workflow 的每個 actions/setup-node 步驟都用 node-version-file 讀 apps/web/.node-version，而且不寫 node-version。
+// TestWebToolSetupNodeReadsNodeVersionFile 確認所有 workflow 的每個 actions/setup-node 步驟都用 node-version-file 讀 apps/web/.node-version，而且不寫 node-version。
 // 為什麼：Node 的版本只寫在版本檔一處，升級時只改那個檔案，不會有某個 workflow 還停在舊版本。
-// github-scripts-test.yml 測的是 .github/scripts 的 Node 腳本，不跟著 Web 的版本走，所以例外；其他 workflow (含之後新增的) 都要照規定寫。
+// 這項檢查沒有例外，之後新增的 workflow 也要照規定寫。
 func TestWebToolSetupNodeReadsNodeVersionFile(t *testing.T) {
-	for _, found := range webToolAllActionSteps(t, webCISetupNodeActionPrefix, webToolScriptsTestFile) {
+	for _, found := range webToolAllActionSteps(t, webCISetupNodeActionPrefix) {
 		for _, problem := range webToolSetupNodeProblems(found.step) {
 			t.Errorf("%s：%s", found.where(), problem)
 		}

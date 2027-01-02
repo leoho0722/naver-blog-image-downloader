@@ -74,7 +74,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # 先在 ubuntu 判斷要不要部署與發版：版號已經有 tag 時就此結束，不必建置網站，也不必開 macOS runner。
+  # 先在 ubuntu 判斷要不要部署與發版：版號已經有 tag 時就此結束，不必建置網站，也不必啟動後面的 job。
   # 這個 job 只讀 repo：不引用任何 secret，不安裝任何套件，不執行 repo 裡的程式（Node.js 的交叉比對只執行一小段寫在這裡的程式文字）。
   version:
     name: Check Version
@@ -252,7 +252,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # 以 Node.js 再讀一次版號，和上一個步驟用 sed 讀到的版號交叉比對，兩個值不同就失敗，不建置也不部署網站。
-      # 為什麼要比對：共用的版號讀法（read_version）用 sed，因為 release 在 macOS runner 執行，沒有保證可用的 Node.js；
+      # 為什麼要比對：共用的版號讀法（read_version）用 sed，四處逐字相同，因為 deploy job 持有 AWS 憑證，不能執行語言環境；
       # 但 sed 讀 JSON 仍有誤讀的可能（例如 package.json 的排版改變），所以在有 Node.js 的地方（這個 ubuntu job）再用 JSON 解析器讀一次。
       # 比對之前先用 python3 -I -c 數頂層有幾個 version：Node.js 遇到重複的欄位只留最後一個，不會回報。
       # 這個步驟不安裝任何套件，也不執行 repo 裡的程式：python3 -I -c 與 node -p 都只執行下面這一小段程式文字，讀的是 apps/web/package.json；
@@ -525,13 +525,13 @@ jobs:
       # 版號關卡（version job）是第幾次執行，取自 version job 的輸出 run_attempt；deploy-web.yml 的兩個 job 都拿它和自己這次的 github.run_attempt 比對，
       # 不同（只重跑失敗的 job，沿用較早一次執行的版號關卡）就在建置與部署之前失敗，要求改選「Re-run all jobs」。這是 deploy-web.yml 唯一的輸入，網站內容仍只來自觸發的 commit。
       version_run_attempt: ${{ needs.version.outputs.run_attempt }}
-    # 以指名的方式只傳入帳號 ID，不使用 inherit：發版用的 LKAI_* 金鑰等其他 secret 不會交給 deploy-web.yml。
+    # 以指名的方式只傳入帳號 ID，不使用 inherit：其他 secret 不會交給 deploy-web.yml。
     # 它只存在 production environment，所以這裡的運算式是空的；deploy-web.yml 宣告 environment: production 的 publish job 會拿到值並檢查。
     secrets:
       AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
 
-  # 發版交給共用的 release-component.yml：Release Notes 由 LKAIKit 的 lkai 撰寫，而 lkai 只能在 macOS runner 執行，
-  # 所以這個 job 只負責呼叫，沒有 runs-on 與 steps；macOS runner、逾時與全部步驟都在 release-component.yml。
+  # 發版交給共用的 release-component.yml：步驟和其他發版線相同，
+  # 所以這個 job 只負責呼叫，沒有 runs-on 與 steps；runner、逾時與全部步驟都在 release-component.yml。
   # 這個 job 只在 site 成功之後才會執行（needs 有 site；site 失敗或被略過時，release 也不會執行），
   # 所以網站發布失敗時不會建立 tag 與 Release；if 沒有 always()、failure() 這類會繞過「前一個 job 失敗就不執行」的條件。
   # if 和 site job 相同：四個來源條件再加上 skip 是 false。release-component.yml 的 release job 也有同樣的四個來源條件，修改來源條件時要一起改。
@@ -567,13 +567,4 @@ jobs:
       deploy_content_paths: ${{ needs.version.outputs.deploy_content_paths }}
       # 部署那次的執行次數，取自 site job 的輸出 run_attempt；release-component.yml 拿它和 release 自己的執行次數比，判斷是不是只重跑了 release
       deploy_run_attempt: ${{ needs.site.outputs.run_attempt }}
-    # 以指名方式傳入 release 撰寫 Release Notes 用的四個金鑰（LKAI_*），不使用 secrets: inherit，不把帳號 ID 交給發版流程
-    secrets:
-      # lkai 使用的 Anthropic API 金鑰
-      LKAI_ANTHROPIC_API_KEY: ${{ secrets.LKAI_ANTHROPIC_API_KEY }}
-      # lkai 使用的 OpenAI API 金鑰
-      LKAI_OPENAI_API_KEY: ${{ secrets.LKAI_OPENAI_API_KEY }}
-      # lkai 使用的 Gemini API 金鑰
-      LKAI_GEMINI_API_KEY: ${{ secrets.LKAI_GEMINI_API_KEY }}
-      # lkai 使用的 Codex access token
-      LKAI_CODEX_ACCESS_TOKEN: ${{ secrets.LKAI_CODEX_ACCESS_TOKEN }}
+    # 不傳入 secrets：發版流程不需要任何金鑰，也不把帳號 ID 交給它

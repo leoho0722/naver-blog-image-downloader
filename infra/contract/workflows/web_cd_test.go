@@ -25,7 +25,7 @@ import (
 //
 // site 與 release 所呼叫的 reusable workflow 本身 (介面、步驟與權限) 由 deploy_web_test.go 與 release_component_test.go 檢查，這裡只檢查 Web CD 傳進去的值；
 // 版號關卡的步驟實際怎麼判斷、輸出什麼，由 build job 那一份的行為測試檢查，這裡確認 Web CD 的步驟和它逐字相同 (連註解也一樣)，兩份不會悄悄分岔。
-// 看守的是安全邊界：site 只拿到帳號 ID 一個 secret，release 只拿到指名的四個 LKAI_* secret，workflow 層級不授予任何權限，version 只有唯讀。
+// 看守的是安全邊界：site 只拿到帳號 ID 一個 secret，release 拿不到任何 secret，workflow 層級不授予任何權限，version 只有唯讀。
 
 const (
 	// webCDFile 是 Web CD workflow 的檔名。
@@ -40,7 +40,7 @@ const (
 	webCDSiteJob = "site"
 	// webCDReleaseJob 是 Web CD 的第三個 job：以 uses 呼叫 release-component.yml，建立 tag 與 Release。
 	webCDReleaseJob = "release"
-	// webCDRunsOn 是 version job 的執行環境：ubuntu，不必開 macOS runner 就能判斷版號。
+	// webCDRunsOn 是 version job 的執行環境：ubuntu。
 	webCDRunsOn = "ubuntu-latest"
 	// webCDSkipClause 是 site 與 release 的 if 在四個來源條件之外多的條件：version job 判斷 tag 還不存在 (skip 是 false) 才部署與發版。
 	webCDSkipClause = "needs.version.outputs.skip == 'false'"
@@ -150,17 +150,8 @@ var webCDSitePermissions = map[string]string{
 }
 
 // webCDSiteSecrets 是 site job 以指名方式傳入 deploy-web.yml 的 secret：只有上傳網站時用的帳號 ID。
-// 不使用 secrets: inherit，其他 secret (例如 LKAI_* 金鑰) 不會交給 deploy-web.yml。
+// 不使用 secrets: inherit，其他 secret 不會交給 deploy-web.yml。
 var webCDSiteSecrets = []string{"AWS_ACCOUNT_ID"}
-
-// webCDReleaseSecrets 是 release job 以指名方式傳入 release-component.yml 的四個 secret：lkai 撰寫 Release Notes 用的金鑰 (三個 API 金鑰與 Codex 的 access token)。
-// 不使用 secrets: inherit，帳號 ID 不會交給發版流程。
-var webCDReleaseSecrets = []string{
-	"LKAI_ANTHROPIC_API_KEY",
-	"LKAI_OPENAI_API_KEY",
-	"LKAI_GEMINI_API_KEY",
-	"LKAI_CODEX_ACCESS_TOKEN",
-}
 
 // webCDReleaseCallWith 是 release job 以 with 傳給 release-component.yml 的九個輸入 (design 的表)：鍵是輸入名稱，值是傳入的值。
 // 元件名稱、tag 前綴、Release Notes 路徑、版號檔與讀取方式是寫死的字面值 (release-component.yml 不檢查後兩者的格式，由這個測試逐值確認)，
@@ -513,7 +504,7 @@ func TestWebCDOnlyRunsForMainPushes(t *testing.T) {
 }
 
 // spectra-scenario: delivery-pipelines / Refuse to deploy the website with a version check from an earlier attempt
-// TestWebCDVersionJobSettings 確認 version job 的設定：在 ubuntu-latest 執行 (不必開 macOS runner)，permissions 只有 contents: read，不使用 environment，
+// TestWebCDVersionJobSettings 確認 version job 的設定：在 ubuntu-latest 執行，permissions 只有 contents: read，不使用 environment，
 // 輸出剛好是 webCDVersionOutputs 的五個 (skip、tag、version 取自版號步驟，deploy_content_paths 取自 Declare deployed content 步驟，run_attempt 取自 github.run_attempt)；
 // 這個 job 只讀 repo：不引用任何 secret，不安裝套件 (不呼叫 checkout 以外的 action，也不執行套件管理工具)，不執行 repo 裡的程式；
 // 唯一的例外是交叉比對步驟的那一個 python3 -I -c，它只執行引號裡的一小段程式文字 (見 TestWebCDCrossChecksVersionWithNode)。
@@ -817,7 +808,7 @@ func TestWebCDSkipsSiteAndReleaseWhenVersionIsReleased(t *testing.T) {
 //   - permissions 剛好是 webCDSitePermissions 的三個 (contents: read、packages: read、id-token: write)，
 //     這是被呼叫的 build 與 publish 兩個 job 需要的最大權限，權限只能沿呼叫鏈維持或縮小；
 //   - secret 以指名方式逐一傳入，剛好是 AWS_ACCOUNT_ID，是同名的 ${{ secrets.<名稱> }}，不使用 secrets: inherit，
-//     而且 job 沒有引用其他 secret (例如 LKAI_* 金鑰)。
+//     而且 job 沒有引用其他 secret。
 //
 // deploy-web.yml 的介面、觸發、步驟與各 job 的權限不在這裡檢查，由 deploy_web_test.go 檢查。
 func TestWebCDSiteJobCallsDeployWeb(t *testing.T) {
@@ -875,8 +866,7 @@ func TestWebCDReleasesAfterSite(t *testing.T) {
 //     version_file 是 apps/web/package.json、version_format 是 package-json (release-component.yml 不檢查後兩者與 release_notes_paths 的格式，由這裡確認)，
 //     tag、version、deploy_content_paths 取自 version job 的輸出，deploy_run_attempt 取自 site job 的輸出 run_attempt
 //     (只重跑 release 時，發版流程靠它判斷同一版號之後有沒有較新的部署)；
-//   - secret 以指名方式逐一傳入，剛好是四個 LKAI_*，每個都是同名的 ${{ secrets.<名稱> }}，不使用 secrets: inherit，
-//     而且 job 沒有引用其他 secret (帳號 ID 不會交給發版流程)；
+//   - 不傳入也不引用任何 secret (發版不需要金鑰，帳號 ID 也不會交給發版流程)；
 //   - permissions 只有 contents: write (推送 tag 與建立 Release)，沒有 id-token。
 func TestWebCDReleaseJobCallsReleaseComponent(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCDFile)
@@ -905,22 +895,22 @@ func TestWebCDReleaseJobCallsReleaseComponent(t *testing.T) {
 		}
 	}
 
-	webCDRequireNamedSecrets(t, job, webCDReleaseJob, webCDReleaseSecrets)
+	requireNoSecretsPassed(t, job, webCDFile+" 的 release job")
 	if grants, present := permissionsOf(t, job, webCDReleaseJob); !present || !maps.Equal(grants, contentsWriteOnly) {
 		t.Errorf("release job 的 permissions 必須只有 %v，實際是 %v (有寫 permissions：%v)", contentsWriteOnly, grants, present)
 	}
 }
 
 // TestWebCDJobsUseOnlyTheirOwnSecrets 確認每個 job 引用的 secret 剛好是自己需要的 (最小權限)：
-// version 不引用任何 secret，site 只引用 AWS_ACCOUNT_ID，release 只引用四個 LKAI_*；
-// 整個 workflow 沒有 secrets: inherit。這是安全看守：發布網站的流程拿不到發版金鑰，發版流程拿不到帳號 ID，版號關卡拿不到任何 secret。
+// version 不引用任何 secret，site 只引用 AWS_ACCOUNT_ID，release 也不引用；
+// 整個 workflow 沒有 secrets: inherit。這是安全看守：發版流程與版號關卡都拿不到任何 secret。
 func TestWebCDJobsUseOnlyTheirOwnSecrets(t *testing.T) {
 	workflow := loadWorkflowFile(t, webCDFile)
 	// allowed 是每個 job 可以引用的 secret 名稱
 	allowed := map[string][]string{
 		webCDVersionJob: nil,
 		webCDSiteJob:    webCDSiteSecrets,
-		webCDReleaseJob: webCDReleaseSecrets,
+		webCDReleaseJob: nil,
 	}
 	for _, jobName := range webCDJobs {
 		got := referencedNames(secretReference, allTexts(mustJob(t, workflow, jobName)))
