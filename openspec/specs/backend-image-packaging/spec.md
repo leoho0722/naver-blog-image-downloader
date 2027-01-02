@@ -405,7 +405,7 @@ updated: 2026-12-20
 code:
   - .archify/architecture-naver-backend-20261220-110258/naver-backend.html
   - .archify/architecture-naver-backend-go-20261220-110258/naver-backend-go.html
-  - .archify/architecture-naver-overview-20261220-114300/naver-overview.html
+  - .archify/architecture-naver-overview-20270102-194216/naver-overview.html
   - .github/workflows/backend-cd.yml
   - .github/workflows/backend-ci.yml
   - .github/workflows/backend-go-ci.yml
@@ -728,7 +728,7 @@ updated: 2026-12-20
 code:
   - .archify/architecture-naver-backend-20261220-110258/naver-backend.html
   - .archify/architecture-naver-backend-go-20261220-110258/naver-backend-go.html
-  - .archify/architecture-naver-overview-20261220-114300/naver-overview.html
+  - .archify/architecture-naver-overview-20270102-194216/naver-overview.html
   - .github/workflows/backend-cd.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
@@ -1093,7 +1093,7 @@ updated: 2026-12-20
 code:
   - .archify/architecture-naver-backend-20261220-110258/naver-backend.html
   - .archify/architecture-naver-backend-go-20261220-110258/naver-backend-go.html
-  - .archify/architecture-naver-overview-20261220-114300/naver-overview.html
+  - .archify/architecture-naver-overview-20270102-194216/naver-overview.html
   - .github/workflows/backend-cd.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
@@ -1206,7 +1206,7 @@ updated: 2026-12-20
 code:
   - .archify/architecture-naver-backend-20261220-110258/naver-backend.html
   - .archify/architecture-naver-backend-go-20261220-110258/naver-backend-go.html
-  - .archify/architecture-naver-overview-20261220-114300/naver-overview.html
+  - .archify/architecture-naver-overview-20270102-194216/naver-overview.html
   - .github/workflows/backend-cd.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
@@ -2018,7 +2018,7 @@ updated: 2026-12-24
 code:
   - .archify/architecture-naver-backend-20261220-110258/naver-backend.html
   - .archify/architecture-naver-backend-go-20261220-110258/naver-backend-go.html
-  - .archify/architecture-naver-overview-20261220-114300/naver-overview.html
+  - .archify/architecture-naver-overview-20270102-194216/naver-overview.html
   - .github/workflows/backend-cd.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
@@ -2233,7 +2233,7 @@ updated: 2026-12-24
 code:
   - .archify/architecture-naver-backend-20261220-110258/naver-backend.html
   - .archify/architecture-naver-backend-go-20261220-110258/naver-backend-go.html
-  - .archify/architecture-naver-overview-20261220-114300/naver-overview.html
+  - .archify/architecture-naver-overview-20270102-194216/naver-overview.html
   - .github/workflows/backend-cd.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
@@ -2407,7 +2407,7 @@ updated: 2026-12-24
 code:
   - .archify/architecture-naver-backend-20261220-110258/naver-backend.html
   - .archify/architecture-naver-backend-go-20261220-110258/naver-backend-go.html
-  - .archify/architecture-naver-overview-20261220-114300/naver-overview.html
+  - .archify/architecture-naver-overview-20270102-194216/naver-overview.html
   - .github/workflows/backend-cd.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml
@@ -2513,7 +2513,7 @@ updated: 2026-12-20
 code:
   - .archify/architecture-naver-backend-20261220-110258/naver-backend.html
   - .archify/architecture-naver-backend-go-20261220-110258/naver-backend-go.html
-  - .archify/architecture-naver-overview-20261220-114300/naver-overview.html
+  - .archify/architecture-naver-overview-20270102-194216/naver-overview.html
   - .github/workflows/backend-cd.yml
   - .github/workflows/deploy-component.yml
   - .github/workflows/deploy-test.yml

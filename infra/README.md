@@ -2277,6 +2277,26 @@ API Gateway 原本跟著 Backend CD 一起部署，所以只改路由、CORS 或
 
 代價是這張憑證涵蓋所有一層子網域；它沒有開放匯出私鑰，只能用在同一個 AWS 帳戶的服務上。
 
+### 映像建置的指令寫在四個 workflow，不抽成共用的 action
+
+`docker build` 寫在 Backend CI、Backend Go CI、`deploy-component.yml` 與 Deploy Test，內容大同小異。沒有抽成本地的 composite action，理由是：
+
+- **正式部署不能用**：composite action 從 job checkout 的目錄載入，正式部署用它等於執行被部署那個版本的程式（見 `deploy-component.yml` 開頭的說明）。抽出來之後，正式部署那一份仍要另外維護。
+- **抽出來省不了多少**：每一處只有一個指令。不同的地方都有原因，例如正式部署加 `--no-cache`、Deploy Test 從獨立資料夾建置，抽成 action 反而要多傳參數。
+- **不一致會被擋下**：`infra/contract/workflows` 的測試逐處檢查必要的選項（`--provenance=false`、`--sbom=false`、`linux/amd64`）、Dockerfile 與建置目錄。
+
+建置變成好幾個步驟，或這些測試已經擋不住差異時，再重新評估。
+
+### Python 與 uv 的版本寫在多處
+
+Web 的 Node 與 pnpm、cfn-lint 與 ruff，在 CI 與 CD 都只有一處寫版號。Python 3.12 與 uv 做不到，因為各工具只讀自己的設定檔，沒有共同的來源；改成建置時再傳入版號，直接執行 `docker build` 就不保證得到正確的版本。所以維持寫在多處，靠測試比對：
+
+| 版本 | 寫在哪裡 | 有沒有測試比對 |
+| --- | --- | --- |
+| Python | `apps/backend` 的 `.python-version`、`pyproject.toml`（`requires-python` 與 ruff 的 `target-version`）、`Dockerfile`（`UV_PYTHON`） | 有，不一致時 Backend CI 失敗 |
+| Python | `.github/actions/setup-cfn-lint/action.yml`、`.devcontainer/devcontainer.json` | **沒有，升級時要自己記得改**。前者只用來執行 cfn-lint，後者只用在開發環境，漏改不影響正式環境 |
+| uv | `apps/backend` 的 `pyproject.toml`（`required-version`）與 `Dockerfile`、`.devcontainer/Dockerfile` | 有，不一致時 Backend CI 失敗 |
+
 ### 已移除正式環境未使用的公開入口
 
 正式環境原本有兩個由 Lambda 主控台建立觸發器時留下的入口，在接管後已經透過 stack 移除（最終模板不含它們）：
