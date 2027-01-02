@@ -1,7 +1,7 @@
 ## 1. 發版流程
 
-- [x] 1.1 完成「Release Notes 直接列出 commit 記錄」需求，依設計「Release Notes 直接列出 commit 記錄，步驟寫在 release-component.yml」與「發版 job 改用 ubuntu-latest，仍和部署分開」：`release-component.yml` 在 `ubuntu-latest` 以 workflow 內的步驟產生「## 變更記錄」加 commit 清單，並刪除 `generate-release-notes` action；同步更新 `release_component_test.go`，移除只因 macOS 而有的 bash 3.2 與 jq 限制，並更新 `web-cd.yml`、`deploy-component.yml` 中說明 macOS 的註解。驗證：新增的 `release_notes_content_behavior_test.go` 實際執行該步驟，確認內容逐字相符、缺少 commit 清單時失敗；`infra/contract/workflows` 的發版相關測試通過。
-- [x] 1.2 [after: 1.1] 依設計「發版流程不再接收任何 secret」，讓 `release-component.yml` 宣告與引用的 secret 都是零個、兩個呼叫端不傳入 secret，`deploy-component.yml` 與三條後端 CD 只保留 `AWS_ACCOUNT_ID`。驗證：更新 `release_component_test.go`、`deploy_component_test.go`、`release_existing_tag_behavior_test.go`、`release_rerun_behavior_test.go`、`backend_cd_test.go`、`backend_go_cd_test.go`、`platform_cd_test.go` 與 `web_cd_test.go` 的 secret 斷言並通過，其中一項測試確認四條發版線傳給發版流程的 secret 都是零個。
+- [x] 1.1 完成「Release Notes 直接列出 commit 記錄」需求，依設計「Release Notes 直接列出 commit 記錄，步驟寫在 release-component.yml」與「發版 job 改用 ubuntu-latest，仍和部署分開」：`release-component.yml` 在 `ubuntu-latest` 以 workflow 內的步驟產生「## 變更記錄」加 commit 清單，並刪除 `generate-release-notes` action；同步更新 `release_component_test.go`、`release_existing_tag_behavior_test.go` 與 `release_rerun_behavior_test.go`，移除只因 macOS 而有的 bash 3.2 與 jq 限制，並更新 `web-cd.yml`、`deploy-component.yml` 中說明 macOS 的註解。驗證：新增的 `release_notes_content_behavior_test.go` 實際執行該步驟，確認內容逐字相符、缺少 commit 清單時失敗；`infra/contract/workflows` 的發版相關測試通過。
+- [x] 1.2 [after: 1.1] 依設計「發版流程不再接收任何 secret」，讓 `release-component.yml` 宣告與引用的 secret 都是零個、兩個呼叫端不傳入 secret，`deploy-component.yml` 與三條後端 CD 只保留 `AWS_ACCOUNT_ID`。驗證：更新 `release_component_test.go`、`deploy_component_test.go`、`backend_cd_test.go`、`backend_go_cd_test.go`、`platform_cd_test.go` 與 `web_cd_test.go` 的 secret 斷言並通過，其中一項測試確認四條發版線傳給發版流程的 secret 都是零個。
 
 ## 2. 移除 PR 審查與共用檔案
 
