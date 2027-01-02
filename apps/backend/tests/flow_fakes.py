@@ -32,8 +32,6 @@ from botocore.model import ServiceModel
 INVOKED_FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:photos:test"
 # Lambda context 替身預設的 request id（context.aws_request_id）：擷取 worker 認領任務時把它記成 request_id
 LAMBDA_REQUEST_ID = "test-request-id"
-# 沒有設定 S3_BUCKET_NAME 環境變數時，後端使用的 bucket 名稱
-DEFAULT_BUCKET_NAME = "naver-blog-download-jobs"
 # 同步呼叫的處理函式拋出例外時，Lambda 回應裡 FunctionError 欄位的值（與真正的 Lambda 相同）
 FUNCTION_ERROR_UNHANDLED = "Unhandled"
 # 同步呼叫的紀錄狀態：處理函式還沒有結束（或在結束前測試就失敗了，例如沒有登記處理函式）
@@ -65,8 +63,8 @@ _S3_OPERATION_NAMES = {
 
 
 def expected_bucket_name() -> str:
-    """回傳後端應該使用的 bucket 名稱：環境變數 S3_BUCKET_NAME，沒設定時用預設名稱"""
-    return os.environ.get("S3_BUCKET_NAME", DEFAULT_BUCKET_NAME)
+    """回傳後端應該使用的 bucket 名稱：環境變數 S3_BUCKET_NAME 的值（flow_wiring 在匯入後端之前就設好）"""
+    return os.environ["S3_BUCKET_NAME"]
 
 
 def s3_client_error(code: str, http_status: int, operation: str = "get_object") -> ClientError:

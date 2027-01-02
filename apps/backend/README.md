@@ -88,6 +88,8 @@ API_GATEWAY_ID=your_api_gateway_id
 S3_BUCKET_NAME=your_s3_bucket_name
 ```
 
+**後端程式不會自動讀取 `.env`。** 這個檔案目前只有 `tests/api.http` 會讀（`AWS_REGION` 與 `API_GATEWAY_ID`）。要在本機執行任務服務或打包服務的程式時，先自己把 `S3_BUCKET_NAME` 匯出成環境變數；沒有設定時，程式一載入就以「S3_BUCKET_NAME 未設定」失敗。單元測試會自己設定測試用的名稱，不必匯出。
+
 **`.env` 不放 AWS 金鑰。** 部署已全面改走 CloudFormation 與 GitHub OIDC，本機不再需要部署用的金鑰。Lambda 執行時用的環境變數由 `infra/photo-resources.yaml` 設定，不在這個檔案裡：照片函式只有 `DEBUG_MODE`（只有正式環境）與 `JOB_SERVICE_FUNCTION_NAME`（擷取 worker 用它呼叫任務服務，認領任務、寫回結果與保存 log），沒有 `S3_BUCKET_NAME`（照片函式不讀寫任何 S3 物件）；打包服務函式有 `S3_BUCKET_NAME`、`DEBUG_MODE`（只有正式環境）、讀任務用的 `JOB_SERVICE_FUNCTION_NAME`，以及只設定在它的 `IMAGE_HOSTS`；任務服務函式有 `S3_BUCKET_NAME`、`DEBUG_MODE`（只有正式環境），以及只設定在它、派送擷取 worker 用的 `EXTRACTION_FUNCTION_NAME`。
 
 ## 部署
@@ -406,6 +408,7 @@ Idempotency-Key: 3f6c1a52-8d47-4b0e-9a1c-5e2b7d9f0a14
 
 打包服務與任務服務相關的注意事項：
 
+- **`S3_BUCKET_NAME`**：任務服務函式與打包服務函式的環境變數（照片函式沒有，它不讀寫任何 S3 物件），值是照片 bucket 的名稱，由模板從照片儲存 stack 匯入。沒設定或是空字串時，這兩支函式載入就失敗，日誌寫「S3_BUCKET_NAME 未設定」，不讀寫任何 bucket，API 回 500（推論，未實測）；程式裡沒有預設的 bucket 名稱。怎麼發現與恢復見 [infra/README.md](../../infra/README.md) 的「任務服務或打包服務無法啟動」。
 - **`JOB_SERVICE_FUNCTION_NAME`**：打包服務函式與照片函式的環境變數（任務服務函式本身沒有），值是任務服務函式的名稱，由模板提供；兩者都靠它找到任務服務，並有呼叫它的權限（Sid `LambdaJobServiceInvoke`，打包服務的角色與照片函式的角色各有一個）。打包服務沒設定或是空字串時，打包請求會以未處理的錯誤結束（API 回 500），打包 worker 會把打包標成失敗；照片函式沒設定或是空字串時，擷取 worker 的認領會以錯誤結束（`RuntimeError`），任務等期限才收斂成逾時失敗。
 - **`EXTRACTION_FUNCTION_NAME`**：任務服務函式的環境變數（只有任務服務函式有），值是照片函式的名稱，由模板提供（用名稱組成，不用 `Ref` 或 `Fn::GetAtt` 指向照片函式，照片函式引用任務服務，互相引用會讓兩支函式互相依賴）；任務服務靠它派送擷取 worker，並有呼叫它的權限（Sid `LambdaExtractionInvoke`，兩個 ARN：不帶版本與加上 `:*`）。沒設定或是空字串時，`POST /api/photos` 通過請求檢查之後會以函式錯誤結束，不建立任務。
 - **任務服務的日誌**：任務服務函式的紀錄寫在自己的日誌群組 `/aws/lambda/<stack 名稱>-python-jobs`，不在照片函式或打包服務函式的日誌群組；逾期任務的收斂寫入在打包路徑上由任務服務執行，打包服務的日誌看不到這筆寫入。

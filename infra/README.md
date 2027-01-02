@@ -66,6 +66,7 @@
   - **並行名額**：帳戶的 Lambda 並行上限是 1000，打包服務函式沒有設保留並行數，和其他沒有設定的函式共用扣除保留後的名額（見「只有 AI 解析函式設定保留並行數」）。`POST /api/packages`、`GET /api/packages/{package_id}` 由 API Gateway 直接接到打包服務，打包服務沒有名額時的回應見「API 路由一覽」。
 - **任務服務函式與照片函式在同一個 stack**（`photo-resources.yaml`）：任務服務函式 `<stack 名稱>-python-jobs`（正式是 `prod-photo-resources-python-jobs`）與另外兩支函式用同一個映像，模板以 `ImageConfig.Command` 把入口換成 `job_service_app.lambda_handler`；記憶體 1024 MB、逾時 10 秒（比呼叫端同步呼叫的 15 秒讀取逾時短：打包服務的 `get_packageable` 與擷取 worker 的 `claim` 都等 15 秒，任務服務卡住時會先以函式錯誤結束；擷取 worker 的 `save_extraction_log` 只等 3 秒，等不到就放棄，只少一份除錯資料）、`/tmp` 512 MB，有自己的執行角色（`<stack 名稱>-python-jobs-role`，只有內嵌政策）與日誌群組，並匯出 `<環境>-JobServiceFunctionArn`。它是唯一讀寫 `jobs/` 任務文件的函式，讀到逾期的處理中任務時把它收斂成 `failed`。它回應兩種呼叫：API 路由 `POST /api/photos`（建立一般任務，並派送照片函式的擷取 worker）與 `GET /api/jobs/{job_id}`（見「API 路由一覽」），以及打包服務、Go 函式與擷取 worker 經 Lambda Invoke 的內部呼叫；沒有背景 worker。維運時要知道：
   - **`JOB_SERVICE_FUNCTION_NAME`**：打包服務函式、照片函式與 Go 函式有，任務服務函式本身沒有；都不要手動改。打包服務函式與照片函式的值是任務服務函式的名稱（`photo-resources.yaml` 以 `!Ref` 提供）：打包服務用它同步呼叫任務服務；照片函式的擷取 worker 用它同步呼叫（`claim`、`save_extraction_log`）與非同步呼叫（`complete`、`fail`）任務服務。兩支函式的角色政策（打包服務角色的內嵌政策，與照片函式的受管政策 `PythonPolicy`）都有 Sid `LambdaJobServiceInvoke`，只允許呼叫這支函式（不帶版本與帶 `:*` 兩種 ARN）。Go 函式的值是任務服務函式的 ARN（`ai-parser.yaml` 以 `Fn::ImportValue` 匯入 `<環境>-JobServiceFunctionArn`），Go 角色的內嵌政策（Sid `InvokeJobService`）也只允許呼叫這個 ARN（不帶版本與別名）；Lambda Invoke 的函式名稱可以直接放 ARN。
+  - **`S3_BUCKET_NAME`**：只有任務服務函式與打包服務函式有，值由模板匯入 `<環境>-PhotoBucketName`，不要手動改。沒設定或是空字串時，這兩支函式載入就失敗，不讀寫任何 bucket，也沒有預設的 bucket 名稱可用；怎麼發現與恢復見「日常觀察」的「任務服務或打包服務無法啟動」。
   - **任務服務的角色只有 `jobs/*`，加上呼叫照片函式**：內嵌政策有四個 statement：寫自己的日誌、`jobs/*` 的 `s3:GetObject` 與 `s3:PutObject`、整個 bucket 的 `s3:ListBucket`，以及 `LambdaExtractionInvoke`（只有 `lambda:InvokeFunction`，資源是同一個 stack 的照片函式，不帶版本的 ARN 與加上 `:*` 的 ARN 兩個）。除此之外不能呼叫任何函式（不能呼叫打包服務或 Go 函式），沒有任何 `packages/*` 的權限，函式也沒有 `IMAGE_HOSTS`。測試環境套用權限邊界。
   - **`EXTRACTION_FUNCTION_NAME`**：只有任務服務函式有，值是照片函式的名稱（測試 `test-photo-resources-python-photo-parser`，正式 `naver-blog-image-downloader`），不要手動改。名稱與上一項的政策資源都是用名稱組成（`PythonFunctionName` 有值時用它，否則用 `${AWS::StackName}-python-photo-parser`，與照片函式的 `FunctionName` 相同），**不用 `Ref` 或 `Fn::GetAtt` 指向照片函式的資源**：照片函式以 `!Ref JobServiceFunction` 取得任務服務的名稱，若任務服務這邊也引用照片函式，兩支函式就會互相依賴，CloudFormation 會拒絕整個模板；合約測試看守這一點。沒設定或是空字串時，任務服務的 `POST /api/photos` 在建立任務之前就以函式錯誤結束。
   - **只有任務服務函式能讀寫 `jobs/`**：打包服務與照片函式都經任務服務存取任務，角色沒有任何 `jobs/*` 權限（照片函式沒有任何 S3 權限）；程式若又直接讀寫 `jobs/`，會被 S3 以 `AccessDenied` 擋下。
@@ -2083,6 +2084,24 @@ repo:<owner>@<ownerId>/<repo>@<repoId>:environment:<production 或 test>
    ```
 
 三個訊號持續出現時，先看「其他設計決策」的「只有 AI 解析函式設定保留並行數」裡「任務服務的並行名額會被擠掉」那一項。
+
+### 任務服務或打包服務無法啟動
+
+後端 3.2.3 起，這兩支函式的環境變數 `S3_BUCKET_NAME` 沒設定或是空字串時，函式載入就失敗（之前會悄悄改用正式 bucket 的名稱）。模板在兩個環境都有設定，由 `infra/contract/shared` 看守，所以只有在 stack 以外的修改拿掉變數時才會發生。
+
+**怎麼發現**：處理函式沒有執行，所以不會印任何事件紀錄，包括上面「期限之後送到的結果會被丟掉」第 2 項查的 `job_result_failed`。看這支函式的 Lambda 指標 `Errors`，並在它的日誌群組查：
+
+```text
+filter @message like /S3_BUCKET_NAME 未設定/
+| stats count() by bin(5m)
+```
+
+**影響**（推論，未實測）：
+
+- 經 API 呼叫時回 500；其他函式同步呼叫任務服務時得到函式錯誤。
+- 任務服務無法啟動時，新的任務不會開始擷取或付費解析，因為 worker 要先認領成功。已經認領的任務會遺失結果，包括已付費的 AI 結果：`complete` 與 `fail` 是非同步呼叫，呼叫端只看到「已排進佇列」，日誌看起來正常。事件重試 2 次或待滿 480 秒後被丟棄，任務等到期限才變成逾時失敗。被丟掉的事件算進任務服務的 `AsyncEventsDropped` 指標。
+
+**怎麼恢復**：重新部署不會恢復。模板沒有變更時變更集是空的，版號已有 tag 時 Backend CD 也會略過。要把變數設回部署中的模板的值，也就是 export `<環境>-PhotoBucketName` 的值，再以漂移偵測確認（見「驗證與漂移偵測」）。`aws lambda update-function-configuration --environment` 會整組取代環境變數，所以要先讀出這支函式現有的全部變數，加上 `S3_BUCKET_NAME` 之後一起送出。
 
 ### 呼叫任務服務的往返時間
 
