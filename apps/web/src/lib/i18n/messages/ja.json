@@ -1,7 +1,5 @@
 {
   "appTitle": "Naver Blog 写真ダウンローダー",
-  "commonCancel": "キャンセル",
-  "commonConfirm": "確認",
   "commonOk": "OK",
   "settingsTitle": "設定",
   "settingsThemeSystem": "システム",
@@ -47,7 +45,6 @@
   "viewerClose": "閉じる",
   "viewerPrev": "前へ",
   "viewerNext": "次へ",
-  "viewerCounter": "{{current}} / {{total}}",
   "viewerLabel": "画像ビューアー",
   "viewerZoomIn": "拡大",
   "viewerZoomOut": "縮小",

@@ -1,7 +1,5 @@
 {
   "appTitle": "Naver Blog 사진 다운로더",
-  "commonCancel": "취소",
-  "commonConfirm": "확인",
   "commonOk": "확인",
   "settingsTitle": "설정",
   "settingsThemeSystem": "시스템",
@@ -47,7 +45,6 @@
   "viewerClose": "닫기",
   "viewerPrev": "이전",
   "viewerNext": "다음",
-  "viewerCounter": "{{current}} / {{total}}",
   "viewerLabel": "이미지 뷰어",
   "viewerZoomIn": "확대",
   "viewerZoomOut": "축소",
